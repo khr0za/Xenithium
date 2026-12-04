@@ -8,7 +8,7 @@ int4 experts fit on one card, so the decode needs no CPU expert pool.
 
 ## What the branch adds
 
-Two commits on top of upstream `ac916e7`:
+Four commits on top of upstream `ac916e7`:
 
 1. Our integration head (squashed): the B70 work that the port builds on (Qwen3.8 decode and spec-decode changes,
    bounded GPU waits, pinned dependency install, and the upstream commits up to 5b6c031 that we took over).
@@ -24,6 +24,8 @@ Two commits on top of upstream `ac916e7`:
    - the detokenizer keeps Qwen4's special chat markup (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`),
      so with thinking on the server splits reasoning and content;
    - a model preset: `models/presets/qwen4-35b-a3b.env`.
+3. Faster long prefill: `XEN_QSA_PFSEL` (the QSA block score and top-k select of each prompt batch read the keys
+   once). The fourth commit turns it on by default for `qwen4_moe`. Same greedy text; decode does not change.
 
 ## Build
 
@@ -95,5 +97,13 @@ Quality: a fed-token check against the BF16 model (top-1 506 of 512 the same); G
 with spec off, MTP and DFlash 2, and the full texts of MTP and DFlash 2 are the same as spec off (50/50). Against the
 BF16 model on wiki text the int4 file has KL 0.081 and top-1 88.7 % (llama.cpp Q4_K_M: KL 0.072, top-1 88.8 %).
 
-Long prompts (spec off / DFlash 2 decode tok/s, 275 W): 32K 133.8 / 184.5, 128K 129.9 / 174.4, 1M (1,047,555
-tokens, the model's full context, default int8 KV) 109.7 / 172.6. At 1M the prompt read takes 7.3 min.
+Long prompts, 1 call, 512 out, 275 W, default int8 KV; the full 1M context fits on the one card. Before = build
+78ba270, after = with `XEN_QSA_PFSEL` (the rows ran back to back):
+
+| Prompt | Decode tok/s, spec off / DFlash 2 | Prompt tok/s, before -> after | Time to first token, before -> after |
+|---|---|---|---|
+| 4K | 140.5 / 205.1 | 6,430 -> 6,432 | 0.6 s -> 0.6 s |
+| 32K | 135.7 / 192.5 | 6,010 -> 6,062 | 5.5 s -> 5.4 s |
+| 128K | 131.5 / 188.8 | 5,468 -> 5,689 | 24.0 s -> 23.0 s |
+| 512K | 120.3 / 187.2 | 3,826 -> 5,018 | 137 s -> 105 s |
+| 1M (1,047,556 tokens) | 111.1 / 166.9 | 2,384 -> 4,465 | 439 s -> 235 s |
