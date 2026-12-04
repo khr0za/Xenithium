@@ -32,8 +32,8 @@
 
 namespace {
 // qwen4_moe's default switches (see the model constructor): HC norm in registers at hidden 2048, the 256-expert full route,
-// the 1-row MoE step in 3 launches (XEN_MOE_GEMV1).
-constexpr const char *kQwen4Defaults[] = {"XEN_HC_REG2048", "XEN_MOE_FULL256", "XEN_MOE_GEMV1"};
+// the 1-row MoE step in 3 launches (XEN_MOE_GEMV1), the prefill's QSA score and select in one key read (XEN_QSA_PFSEL).
+constexpr const char *kQwen4Defaults[] = {"XEN_HC_REG2048", "XEN_MOE_FULL256", "XEN_MOE_GEMV1", "XEN_QSA_PFSEL"};
 }  // namespace
 
 namespace xenithium::arch::qwen38 {
@@ -122,7 +122,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   df_tap_mix_ = mc.model_type() == "qwen4_moe";
   if (const char *v = std::getenv("XEN_DF_TAP"); v && *v) df_tap_mix_ = std::string(v) == "mix";
   // Qwen4-35B-A3B (qwen4_moe): its decode fast paths on by default (fed check and spec-decode equality on card B,
-  // 2026-12-04). The list: kQwen4Defaults. An explicit XEN_...=0 turns one off. The kernels read these switches on first
+  // 2026-12-04), and the prefill's XEN_QSA_PFSEL (the same bits: test_qsa's pf_compare). The list: kQwen4Defaults. An explicit XEN_...=0 turns one off. The kernels read these switches on first
   // use, after this point; the MoE ones are read at library load, so they are set here as well.
   if (mc.model_type() == "qwen4_moe") {
     for (const char *k : kQwen4Defaults) setenv(k, "1", 0);
