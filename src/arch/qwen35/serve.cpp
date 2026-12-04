@@ -209,7 +209,7 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   if (o.drafter != 0 && !o.drafter_model.empty() && !llama) {
     if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
     const DFlashConfig dc = DFlashConfig::load(o.drafter_model, o.seg_rows >= 16 ? 16 : 8);
-    if (dc.hidden != c.hidden || dc.vocab != c.vocab || dc.target_layers_total != c.layers)  // (the load's check: DFlash's constructor)
+    if (dc.hidden != c.hidden || dc.vocab != c.vocab || (dc.target_layers_total > 0 && dc.target_layers_total != c.layers))  // (the load's check: DFlash's constructor)
       throw serve::OptionError("another model's drafter (its hidden size, vocabulary or layer count differ)");
     block = dc.kind == DFlashConfig::Kind::dspine ? 2 : 1;
   }

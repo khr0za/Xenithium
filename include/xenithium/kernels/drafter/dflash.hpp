@@ -2,7 +2,7 @@
 //
 // DFlash 2 (z-lab / Inco AI, `DFlash2DraftModel`) drafts a whole block in one pass: block row 0 holds the last verified
 // token (the anchor), rows 1..B-1 the mask token; five Qwen3-style decoder layers whose attention reads the block itself
-// (non-causal) plus the "context": the fc-projected target hidden states of every verified position in a sliding window.
+// (non-causal, or causal with is_causal) plus the "context": the fc-projected target hidden states of every verified position in a sliding window.
 // Each row j >= 1 of the final hidden gives logits (the target's lm_head) for the token AT position start + j; the top
 // candidates per row and a pairwise path selector pick the drafts. Semantics from the checkpoint's config.json and
 // tensors. The GEMMs run on the engine's dense kernels (dense.hpp, pf_dense.hpp); this file holds what is particular to
@@ -84,8 +84,8 @@ sycl::event df_prep(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, 
                     const df_bf16 *kn, float eps, const DfRope &rope, df_bf16 *qo, df_bf16 *kb, df_bf16 *vb, const DfRing &ring);
 
 // Attention of rows in segments of seg_rows: block row j of a segment (start s) reads the ring keys at positions
-// (s + j - window, s) clipped at 0, then the segment's seg_rows block keys (kb / vb); causal (DSpine): block
-// row j reads block keys 0..j only. part: df_attn_part_floats.
+// (s + j - window, s) clipped at 0, then the segment's seg_rows block keys (kb / vb); causal (DSpine, DFlash 2 with
+// is_causal): block row j reads block keys 0..j only. part: df_attn_part_floats.
 size_t df_attn_part_floats(int rows, int seg_rows, int hq, int window);
 sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, int hq, int hkv, const df_bf16 *qb, const df_bf16 *kb, const df_bf16 *vb,
                     const DfRing &ring, int window, float *part, df_bf16 *out, bool causal = false);

@@ -1339,6 +1339,179 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
       });
 }
 
+// ---- XEN_MOE_GEMV1: the 1-row step (one card, tp, bf16 x, no rot, no CPU path) ------------------------------
+// Three launches where the default path has four after the router: route1 (the route on one sub-group), the default
+// gate_up launch, and down_comb1 (down + the combine in one launch: no partial buffer, no combine launch). Every sum is
+// formed as on the default path (the same k parts, the same DPAS order, the same SLM sums, the combine's slot order):
+// the same bits. Test (test_moe, 1 row, eager, 40 layers of weights spread as in a step, us per layer): route 5.16 ->
+// 3.08, down + combine 11.21 + 1.51 -> 12.44; gate_up as before (a variant with the loads before the DPAS and the
+// shared calls 16 per batch ran 0.2 us slower). Model (sw, graph): 7.00 -> 6.90 ms per 1-row step, the same XLP bits.
+// Not kept: down_comb1 with item 0's combine operands loaded before the barrier and the shared calls 4 per batch
+// matched the default path in test_moe but not in the model's 1-row XLP (deterministic, KL 0.0009-0.0014; unexplained).
+//
+// route1: route<4, PER, false, true> for one row. The same keys, top-k passes, softmax and sub-group sums; the
+// presence table, its scan and the work-group barriers are gone: one row names K distinct experts, every one listed
+// (tp: the list covers all experts), so an expert's slot is its rank among the row's K ids (ascending id = the
+// table's order). The record's row 0 and slots [0, K) are written as route<4> writes them (weight rows 1-3 = 0).
+template <int PER>
+class MoeRoute1K;
+template <int PER>
+sycl::event route1(sycl::queue &q, const MoeShape &s, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt, uint32_t *hits) {
+  constexpr int kM = 4;  // the record's rows: route<4>'s
+  const int E = s.experts, K = s.topk, T = s.shared_inter / kW, card = s.card, cards = s.cards;
+  return q.parallel_for<MoeRoute1K<PER>>(
+      sycl::nd_range<1>(kRouteLanes, kRouteLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kRouteLanes)]] {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        uint32_t key[PER];
+        const float *lr = logits + lane * PER;
+#pragma unroll
+        for (int x = 0; x < PER; x += 4) {
+          const sycl::vec<float, 4> v4 = *reinterpret_cast<const sycl::vec<float, 4> *>(lr + x);
+#pragma unroll
+          for (int c = 0; c < 4; ++c)
+            key[x + c] = (ordered16(sycl::bit_cast<uint16_t>(bf16(v4[c]))) << 16) | (0xffffu - static_cast<uint32_t>(lane * PER + x + c));
+        }
+        int my_e = 0;
+        float my_v = 0.f, top = 0.f;
+        for (int j = 0; j < K; ++j) {
+          uint32_t m = 0;
+#pragma unroll
+          for (int x = 0; x < PER; ++x) m = key[x] > m ? key[x] : m;
+          m = sycl::reduce_over_group(sg, m, sycl::maximum<uint32_t>());
+#pragma unroll
+          for (int x = 0; x < PER; ++x) key[x] = key[x] == m ? 0u : key[x];
+          const uint32_t o = m >> 16;
+          const uint16_t vb = static_cast<uint16_t>((o & 0x8000u) ? (o ^ 0x8000u) : (~o & 0xffffu));
+          const float v = static_cast<float>(sycl::bit_cast<bf16>(vb));
+          if (j == 0) top = v;
+          if (lane == j) {
+            my_e = static_cast<int>(0xffffu - (m & 0xffffu));
+            my_v = v;
+          }
+        }
+        const float ex = lane < K ? sycl::exp(my_v - top) : 0.f;
+        const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
+        const float wv = ex / z;
+        const bool in = lane < K;
+        const int me = in ? my_e : -1;
+        int rank = 0;
+        for (int k2 = 0; k2 < K; ++k2) {
+          const int o = sycl::select_from_group(sg, me, k2);
+          rank += o >= 0 && o < me ? 1 : 0;
+        }
+        if (in) {
+          rt->ids[0][lane] = my_e;
+          rt->topw[0][lane] = wv;
+          rt->expert[rank] = my_e;
+          rt->blob[rank] = blobs ? blobs[my_e] : nullptr;
+          rt->mask[rank] = 1u;
+          rt->weight[0][rank] = wv;
+#pragma unroll
+          for (int rr = 1; rr < kM; ++rr) rt->weight[rr][rank] = 0.f;
+          rt->row_slot[0][rank] = static_cast<int16_t>(rank);
+          if (hits) hits[my_e] += 1u;
+        }
+        if (lane == 0) {
+          const float g = static_cast<float>(bf16(logits[E]));
+          rt->shared_gate[0] = 1.f / (1.f + sycl::exp(-g));
+          rt->row_n[0] = K;
+          rt->count = K;
+          rt->shared_lo = card * T / cards;
+          rt->shared_hi = (card + 1) * T / cards;
+        }
+        if (lane >= 1 && lane < kM) rt->row_n[lane] = 0;
+      });
+}
+
+// down_comb1: down<4, 2, false, false, 1, kHalf> and combine<4, local> for one row in one launch. A work-group owns
+// TW = 2 output tiles (32 columns): items [0, 2K) = (routed slot, k part) over both tiles (a piece of two adjacent
+// tiles is two adjacent 512-byte loads), items [2K, 2K + 4) = (shared tile, k part) on the int8 calls SNP per load
+// batch (i8_dot: the same DPAS order; 1 tile per work-group ran as 2). Each
+// (slot, part, tile) sum is down's; item 0 forms each slot's partial as down does ((0 + part 0) + part 1, bf16 under
+// down_bf16; the shared slot's times its column scales), then the combine's sum over the row's slots in its order,
+// the shared expert last, rounded to bf16.
+template <int KS, bool RY, int TW, int SNP>
+class MoeDownComb1K;
+template <int KS, bool RY, int TW = 2, int SNP = 16>
+sycl::event down_comb1(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const MoeScratch &sc, bf16 *out) {
+  constexpr int kM = 4, PK = kHalf, kPB = kPieceBytes<PK>, kC = TW * kW;
+  const int H = s.hidden, I = s.inter_local(), SI = s.shared_inter, slots = kM * s.topk, K = s.topk;
+  const int tiles = H / kW, HW = std::max(s.inter, SI);
+  const int NP = I / PK, PG = kGroup / PK, pg0 = s.card * NP;
+  const int items = KS * K + KS * TW;
+  const MoeRoute *rt = sc.route;
+  const bf16 *hbuf = sc.h;
+  const MoeBlobLayout lay = w.blob;
+  const int8_t *sdn = static_cast<const int8_t *>(w.shared_down.w);
+  const float *sdn_scale = w.shared_down.scale;
+  return q.parallel_for<MoeDownComb1K<KS, RY, TW, SNP>>(
+      sycl::nd_range<1>(static_cast<size_t>(tiles / TW) * items, static_cast<size_t>(items)), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<(kMoeMaxTopk + 1) * KS * kC * sizeof(float)>();
+        const int t0 = static_cast<int>(it.get_group(0)) * TW, lid = static_cast<int>(it.get_local_id(0));
+        if (lid < KS * K) {
+          const int u = lid / KS, p = lid % KS;
+          esimd::simd<float, kC> acc(0.f);
+          const int count = rt->count;
+          const uint8_t *blob = rt->blob[u];
+          const uint32_t mask = rt->mask[u];
+          if (u < count && blob) {
+            const RowPack<1> pk = pack_rows<1>(mask);
+            const bf16 *hp = hbuf + static_cast<size_t>(u) * kM * HW;
+            const uint8_t *codes = blob + lay.dn_codes;
+            const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
+            for (int g = p * NP / KS; g < (p + 1) * NP / KS; ++g) {
+              const uint8_t *pp = codes + (static_cast<size_t>(g) * tiles + t0) * kPB;
+              esimd::simd<uint8_t, TW * kPB> raw;
+#pragma unroll
+              for (int tt = 0; tt < TW; ++tt) raw.template select<kPB, 1>(tt * kPB) = wload<kPB>(pp + tt * kPB);  // 512-byte loads
+              const int row = (pg0 + g) / PG - pg0 / PG;
+              esimd::simd<float, kC> scale = esimd::block_load<sycl::half, kC>(scales + static_cast<size_t>(row) * H + t0 * kW);
+              const esimd::simd<bf16, PK> a = a_piece<1, PK>(hp, HW, g * PK, pk);
+#pragma unroll
+              for (int tt = 0; tt < TW; ++tt) {
+                esimd::simd<float, kW> at = acc.template select<kW, 1>(tt * kW);
+                w4::apply_scale<1>(at, piece_dot<1, PK>(raw.template select<kPB, 1>(tt * kPB), a), scale.template select<kW, 1>(tt * kW));
+                acc.template select<kW, 1>(tt * kW) = at;
+              }
+            }
+          }
+          esimd::slm_block_store<float, kC>(static_cast<uint32_t>((u * KS + p) * kC * sizeof(float)), acc);
+        } else {
+          const int i = lid - KS * K, tt = i / KS, p = i % KS;
+          const int s_lo = rt->shared_lo, n_sh = rt->shared_hi - s_lo;
+          const bf16 *hp = hbuf + static_cast<size_t>(slots) * kM * HW;
+          const esimd::simd<float, kW> acc = i8_dot<1, SNP>(sdn, tiles, t0 + tt, hp, HW, s_lo + p * n_sh / KS, s_lo + (p + 1) * n_sh / KS);
+          esimd::slm_block_store<float, kW>(static_cast<uint32_t>(((K * KS + p) * kC + tt * kW) * sizeof(float)), acc);
+        }
+        esimd::barrier();
+        if (lid != 0) return;
+        const int n = rt->row_n[0];
+        const int16_t *rs = &rt->row_slot[0][0];
+        const float *wrow = &rt->weight[0][0];
+        esimd::simd<float, kC> acc(0.f);
+        for (int j = 0; j < n; ++j) {
+          const int u = rs[j];
+          const float wj = wrow[u];
+          esimd::simd<float, kC> pv(0.f);
+#pragma unroll
+          for (int p = 0; p < KS; ++p) pv += esimd::slm_block_load<float, kC>(static_cast<uint32_t>((u * KS + p) * kC * sizeof(float)));
+          if constexpr (RY) pv = esimd::simd<bf16, kC>(pv);
+          if (wj != 0.f) acc = pv * wj + acc;
+        }
+        {
+          esimd::simd<float, kC> sp(0.f);
+#pragma unroll
+          for (int p = 0; p < KS; ++p) sp += esimd::slm_block_load<float, kC>(static_cast<uint32_t>((K * KS + p) * kC * sizeof(float)));
+          sp *= esimd::block_load<float, kC>(sdn_scale + t0 * kW);
+          const float g = rt->shared_gate[0];
+          acc = sp * g + acc;
+        }
+        const esimd::simd<bf16, kC> o = acc;
+        o.copy_to(out + t0 * kW);
+      });
+}
+
 }  // namespace
 
 MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride) {
@@ -1391,29 +1564,47 @@ void moe_split_tp(const MoeBlobLayout &fl, int hidden, int inter, int cards, int
 }
 
 namespace {
+// XEN_MOE_FULL256=1: 256 experts take the full route (16 keys per lane, no guards; the same bits); default 0 = the generic one.
+bool g_full256 = [] {
+  const char *v = std::getenv("XEN_MOE_FULL256");
+  return v && std::atoi(v) != 0;
+}();
+// XEN_MOE_GEMV1=1: a 1-row step on one card (tp, bf16 x, no rot, no CPU path) runs route1, gate_up and down_comb1
+// (above: the same bits, one launch fewer); default 0 = the default path.
+bool g_gemv1 = [] {
+  const char *v = std::getenv("XEN_MOE_GEMV1");
+  return v && std::atoi(v) != 0;
+}();
 template <int kM>
 sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
                         uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, const MoeCpuLink &cpu = {}) {
   // The CPU path and the key guards compiled only where needed; with the select-only ordered16 the 512-expert
   constexpr int kBig = kMoeMaxExperts / kRouteLanes;
   const bool full = s.experts == 32 * kRouteLanes || s.experts == kBig * kRouteLanes;
+  const bool full16 = g_full256 && s.experts == 16 * kRouteLanes;
   auto go = [&](auto per, auto cpu_t, auto full_t) {
     return route<kM, decltype(per)::value, decltype(cpu_t)::value, decltype(full_t)::value>(q, s, rows, logits, ld, blobs, rt, hits, xin, cold, cpu);
   };
   using T = std::true_type;
   using F = std::false_type;
+  using P16 = std::integral_constant<int, 16>;
   using P32 = std::integral_constant<int, 32>;
   using PB = std::integral_constant<int, kBig>;
   if constexpr (kM <= kMoeCpuRows) {  // the CPU path's launches
     if (cpu.mail) {
+      if (full16) return go(P16{}, T{}, T{});
       if (s.experts <= 32 * kRouteLanes) return full ? go(P32{}, T{}, T{}) : go(P32{}, T{}, F{});
       return full ? go(PB{}, T{}, T{}) : go(PB{}, T{}, F{});
     }
   }
+  if (full16) return go(P16{}, F{}, T{});
   if (s.experts <= 32 * kRouteLanes) return full ? go(P32{}, F{}, T{}) : go(P32{}, F{}, F{});
   return full ? go(PB{}, F{}, T{}) : go(PB{}, F{}, F{});
 }
 }  // namespace
+
+void moe_set_full256(bool on) { g_full256 = on; }
+void moe_set_gemv1(bool on) { g_gemv1 = on; }
 
 sycl::event moe_cpu_state_init(sycl::queue &q, uint32_t *state) {
   return q.single_task([=] {
@@ -1573,11 +1764,25 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   }
   if (sc.stamps) stamp(q, sc.stamps);
   const MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
-  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link);
-  if (sc.stamps) stamp(q, sc.stamps + 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   // TP4's 160-column quarters read no faster with another split; gate_up ks 4 / 16 are no better than 8.
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
+  if constexpr (kM == 4) {
+    // XEN_MOE_GEMV1: down_comb1 runs the default down's k split (2) only, so every sum is the default one's
+    if (g_gemv1 && rows == 1 && !wire && s.cards == 1 && s.tp && !s.a8 && !s.rot && !link.mail && dks == 2 && moe_tp_piece(s.inter_local()) == kHalf &&
+        (s.inter_local() / kHalf) % 2 == 0 && (s.hidden / kW) % 2 == 0 && (s.experts == 16 * kRouteLanes || s.experts == 32 * kRouteLanes)) {
+      e.route = s.experts == 16 * kRouteLanes ? route1<16>(q, s, sc.logits, w.router.n, w.blobs, sc.route, sc.hits)
+                                              : route1<32>(q, s, sc.logits, w.router.n, w.blobs, sc.route, sc.hits);
+      if (sc.stamps) stamp(q, sc.stamps + 1);
+      e.gate_up = gate_up_ks<4, false, 1>(q, s, x, x, w, sc, ks, s.topk);  // the default path's launch
+      e.down = s.down_bf16 ? down_comb1<2, true>(q, s, w, sc, out) : down_comb1<2, false>(q, s, w, sc, out);
+      if (sc.stamps) stamp(q, sc.stamps + 2);
+      e.combine = e.down;
+      return e;
+    }
+  }
+  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link);
+  if (sc.stamps) stamp(q, sc.stamps + 1);
   const int HW = std::max(s.inter, s.shared_inter), hrows = kM * s.topk * kM;  // the routed slots x kM rows
   // A 1-2-row step runs the W4A8 gate_up / down at compute shape 2 (the h / partial layout keeps kM rows; rows >= 2
   // are not written), bit-identical to shape 8. Shape 1 (s8 x s4 DPAS repeat count 1, 2 and 3) changed row 0's bits,

@@ -550,7 +550,10 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
       written[c] = k::hc_mixer_rows_part(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, attention ? K.pf.xa : K.pf.xm).up;
       // the feature = the streams' mean: the card's own rows of the whole mean into pf.ya (free until this layer's
       // GDN / QSA sum), shared below; pf_lane_attention then takes each card's columns of it
-      if (feature >= 0)
+      if (feature >= 0 && df_tap_mix_)
+        written[c] = k::df_copy_cols(fab_.compute(c), own.rows(), (attention ? K.pf.xa : K.pf.xm) + static_cast<size_t>(own.lo) * H, H, 0,
+                                     K.pf.ya + static_cast<size_t>(own.lo) * H, H, 0, H);
+      else if (feature >= 0)
         written[c] = k::df_mean_cols(fab_.compute(c), own.rows(), st.residual() + static_cast<size_t>(own.lo) * W, hs_.shape.streams, H, 0,
                                      K.pf.ya + static_cast<size_t>(own.lo) * H, H, 0, H);
     }
@@ -869,7 +872,9 @@ void Model::pf_layers(int count) {
       Card &K = *cards_[static_cast<size_t>(c)];
       const bf16 *blk = l > 0 && l != ps_.layer ? K.pf.ym : nullptr;
       pf_mix_rows(c, blk, hs_.attn[c][l], K.pf.xa);
-      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature of every chunk row
+      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0 && df_tap_mix_)
+        dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(l)], K.pf.xa, m, dflash_->prefill_features(c));
+      else if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature of every chunk row
         dflash_->capture_mean(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(l)], cs[static_cast<size_t>(c)].residual(), hs_.shape.streams, m,
                               dflash_->prefill_features(c));
     }

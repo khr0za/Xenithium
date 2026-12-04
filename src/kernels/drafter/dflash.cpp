@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -75,9 +76,20 @@ sycl::event df_mean_cols(sycl::queue &q, int rows, const df_bf16 *src, int strea
   if (rows < 1 || n < 1 || streams < 1 || src_col < 0 || src_col + n > hidden) throw std::invalid_argument("df_mean_cols: rows / columns");
   const float inv = 1.f / static_cast<float>(streams);  // exact for 4 (a power of two); the division's rounding otherwise
   const bool pow2 = (streams & (streams - 1)) == 0;
+  // tap experiment (XEN_DF_TAP=s0..s3): one stream alone instead of the mean
+  static const int one = [] {
+    const char *v = std::getenv("XEN_DF_TAP");
+    return v && v[0] == 's' && v[1] >= '0' && v[1] <= '9' && !v[2] ? v[1] - '0' : -1;
+  }();
+  if (one >= streams) throw std::invalid_argument("df_mean_cols: XEN_DF_TAP stream past the streams");
+  const int tap = one;  // a kernel reads no dynamic-initialized static
   return q.parallel_for<DfMeanCols>(sycl::range<1>(static_cast<size_t>(rows) * n), [=](sycl::id<1> id) {
     const int r = static_cast<int>(id[0]) / n, i = static_cast<int>(id[0]) % n;
     const df_bf16 *p = src + static_cast<size_t>(r) * streams * hidden + src_col + i;
+    if (tap >= 0) {
+      dst[static_cast<size_t>(r) * ldd + dst_col + i] = p[static_cast<size_t>(tap) * hidden];
+      return;
+    }
     float acc = 0.f;
     for (int s = 0; s < streams; ++s) acc += static_cast<float>(p[static_cast<size_t>(s) * hidden]);
     dst[static_cast<size_t>(r) * ldd + dst_col + i] = df_bf16(pow2 ? acc * inv : acc / static_cast<float>(streams));

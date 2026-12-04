@@ -938,18 +938,19 @@ bool Tokenizer::strips_leading_space() const { return impl_->sp && impl_->sp_str
 // skipped special token is dropped before the decoder, so a run continues across it. The first non-empty text loses
 // one leading ' ' (Strip). pending_ holds only resolved text there.
 void Detokenizer::push(int32_t id) {
+  const bool skip = skip_special_ && std::find(keep_.begin(), keep_.end(), id) == keep_.end();
   if (!tok_->byte_fallback()) {
-    tok_->decode_piece(id, pending_, skip_special_);
+    tok_->decode_piece(id, pending_, skip);
     return;
   }
-  if (id < 0 || id >= tok_->vocab_size() || (skip_special_ && tok_->is_special(id))) return;
+  if (id < 0 || id >= tok_->vocab_size() || (skip && tok_->is_special(id))) return;
   const int b = tok_->byte_value(id);
   if (b >= 0) {
     run_.push_back(static_cast<char>(b));
     return;
   }
   end_run();
-  tok_->decode_piece(id, pending_, skip_special_);
+  tok_->decode_piece(id, pending_, skip);
 }
 
 void Detokenizer::end_run() {

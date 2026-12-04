@@ -176,7 +176,7 @@ class Qwen38 final : public model::Arch {
 
   std::string describe() const override {
     std::ostringstream o;
-    o << "qwen38 (Qwen3.8-Flash-Next, qwen4_exp): " << c_.layers << " layers (" << c_.full_layers() << " full-attention QSA, "
+    o << "qwen38 (Qwen4 family: qwen4_exp, qwen4_moe): " << c_.layers << " layers (" << c_.full_layers() << " full-attention QSA, "
       << c_.layers - c_.full_layers() << " Gated DeltaNet), hidden " << c_.hidden << ", vocab " << c_.vocab << "\n"
       << "  QSA: " << c_.q_heads << " q / " << c_.kv_heads << " kv heads x " << c_.head_dim << ", rotary "
       << static_cast<int>(c_.head_dim * c_.partial_rotary) << " dims, theta " << c_.rope_theta << ", gate " << c_.output_gate
@@ -624,13 +624,13 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
 model::ArchEntry entry() {
   return {
       "qwen38",
-      "Qwen3.8-Flash-Next (qwen4_exp): hybrid GDN + sparse-indexed GQA, 512-expert int4 MoE, hyper-connections, PLE",
+      "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4-35B-A3B (qwen4_moe): hybrid GDN + sparse-indexed GQA, int4 MoE, hyper-connections, PLE",
       "Flash-Next MoE",
       "qwen4_exp",
       [](const ModelConfig &mc) {
-        if (mc.model_type() == "qwen4_exp") return true;
+        if (mc.model_type() == "qwen4_exp" || mc.model_type() == "qwen4_moe") return true;
         for (const auto &a : mc.architectures())
-          if (a.rfind("Qwen4Exp", 0) == 0) return true;
+          if (a.rfind("Qwen4Exp", 0) == 0 || a.rfind("Qwen4Moe", 0) == 0) return true;
         return false;
       },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> {

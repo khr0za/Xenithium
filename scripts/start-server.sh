@@ -227,7 +227,7 @@ cmd+=(--select-heads "$XEN_SELECT_HEADS")
 # decoding and at exit; the next start places the hot set from it. auto = the model's own folder in .cache/experts/ of
 # this repo (nothing has to exist: the first run creates it).
 moe=0
-grep -qE '"model_type": *"qwen4_exp"' "${XEN_MODEL/#\~/$HOME}/config.json" 2>/dev/null && moe=1
+grep -qE '"model_type": *"qwen4_(exp|moe)"' "${XEN_MODEL/#\~/$HOME}/config.json" 2>/dev/null && moe=1
 expert_dir=$PWD/.cache/experts/$(basename "${XEN_MODEL%/}")
 if [[ "$XEN_HOT_RANK" == auto ]]; then
   XEN_HOT_RANK=""

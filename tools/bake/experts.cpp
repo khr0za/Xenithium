@@ -46,6 +46,20 @@ std::pair<int, int> layer_range(const Args &a, int layers) {
 
 const std::string kPrefix = "model.language_model.";
 
+// The routed experts' shape and the layer count from the checkpoint's fused BF16 tensors (layer 0).
+q::ArShape shape_of(const m::Checkpoint &ck, int &layers) {
+  const std::string P = kPrefix + "layers.0.mlp.experts.";
+  const auto &tgu = ck.at(P + "gate_up_proj");
+  if (tgu.shape.size() != 3) throw std::runtime_error(P + "gate_up_proj: want [experts][2 x inter][hidden]");
+  q::ArShape s;
+  s.experts = static_cast<int>(tgu.dim(0));
+  s.inter = static_cast<int>(tgu.dim(1) / 2);
+  s.hidden = static_cast<int>(tgu.dim(2));
+  layers = 0;
+  while (ck.find(kPrefix + "layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
+  return s;
+}
+
 }  // namespace
 
 // The layer's fused BF16 experts: gate_up [E][2I][H], down [E][H][I].
@@ -100,8 +114,10 @@ int cmd_rtn(const Args &a) {
   if (out.empty()) throw std::runtime_error("--out DIR is required");
   std::filesystem::create_directories(out);
   const int threads = static_cast<int>(a.num("threads", std::thread::hardware_concurrency()));
-  q::ArShape s;
-  const auto [l0, l1] = layer_range(a, 48);
+  int layers = 0;
+  const q::ArShape s = shape_of(ck, layers);
+  const auto [l0, l1] = layer_range(a, layers);
+  std::printf("rtn: %d layers, %d experts, hidden %d, inter %d\n", layers, s.experts, s.hidden, s.inter);
   std::vector<uint16_t> gu, dn;
   for (int l = l0; l < l1; ++l) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -126,7 +142,8 @@ int cmd_check_layout(const Args &a) {
   const auto src = m::Checkpoint::open(a.str("src", home() + "/models/Qwen3.8-Flash-Next"));
   const auto ref = m::Checkpoint::open(a.str("ref", home() + "/models/qwen38-w4a16"));
   const int layer = static_cast<int>(a.num("layer", 0)), n_ex = static_cast<int>(a.num("experts", 8));
-  q::ArShape s;
+  int layers = 0;
+  const q::ArShape s = shape_of(src, layers);
   const int H = s.hidden, I = s.inter;
   std::vector<uint16_t> gu, dn;
   read_layer_experts(src, layer, s, gu, dn);

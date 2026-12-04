@@ -1,6 +1,8 @@
 // xenithium-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
-// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4]
+// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--native 0] [--bake NAME]
 // DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.tp2; `tune`).
+// --native 0: the native blobs are not needed (an `rtn` bake; only XEN_COLD_MAP reads them; pack-native makes
+// them later). --bake NAME: the quantization_config's xenithium_bake value (default round-64).
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
 // PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
@@ -37,11 +39,12 @@ int cmd_assemble(const Args &a) {
   const auto ck = m::Checkpoint::open(src);
   int layers = 0;
   while (ck.find("model.language_model.layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
+  const bool native = a.num("native", 1) != 0;
   for (int l = 0; l < layers; ++l) {
     char e[64], n[64];
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     std::snprintf(n, sizeof n, "/native/experts-L%02d.tp2", l);
-    if (!fs::exists(out + e) || !fs::exists(out + n)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
+    if (!fs::exists(out + e) || (native && !fs::exists(out + n))) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
   // the PLE files
   std::vector<std::string> ples;
@@ -92,7 +95,7 @@ int cmd_assemble(const Args &a) {
   const std::string qc = std::string() +
       ",\n  \"quantization_config\": {\"quant_method\": \"auto-round\", \"bits\": 4, \"group_size\": 128, \"sym\": true, \"data_type\": \"int\", "
       "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": 8, \"act_group_size\": 128, \"act_dynamic\": true, "
-      "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"round-64\", " +
+      "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"" + a.str("bake", "round-64") + "\", " +
       std::string(a.num("rotate", 0) != 0 ? "\"xenithium_rotation\": \"hadamard-x128-h64\", " : "") +
       "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
   // the PLE rows are int8 now: text_config.ple_embedding_dtype (absent in a BF16 source)

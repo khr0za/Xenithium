@@ -68,6 +68,9 @@ class Detokenizer {
  public:
   Detokenizer(const Tokenizer &tok, bool skip_special) : tok_(&tok), skip_special_(skip_special) {}
   void push(int32_t id);
+  // Decode this special token as text even when skip_special (chat markup the output parser reads: Qwen4 marks
+  // <think>, </think> and <tool_call> special; Qwen3.8 does not).
+  void keep(int32_t id) { keep_.push_back(id); }
   // Appends the text that is final now (keeps an incomplete trailing sequence back).
   void take(std::string &out);
   // Appends everything left (an incomplete tail becomes U+FFFD).
@@ -76,6 +79,7 @@ class Detokenizer {
  private:
   const Tokenizer *tok_;
   bool skip_special_;
+  std::vector<int32_t> keep_;
   std::string pending_;
   // SentencePiece-style decoding (byte_fallback): the open run of byte tokens, and whether text was released yet
   std::string run_;

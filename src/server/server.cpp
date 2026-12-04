@@ -334,7 +334,11 @@ struct Server::Impl final : core::EventSink {
     bool token_ids = false;  // return_tokens_as_token_ids: logprob tokens as "token_id:N"
     std::string lp_tokens, lp_values, lp_top, lp_offsets;  // completions, comma-joined JSON items
     std::string lp_content;  // chat: comma-joined content entries
-    explicit Choice(const text::Tokenizer& tok) : detok(tok, true) {}
+    explicit Choice(const text::Tokenizer& tok) : detok(tok, true) {
+      // the output parser reads these as text: decode them even where the tokenizer marks them special (Qwen4)
+      for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})
+        if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) detok.keep(id);
+    }
   };
 
   struct Gen {

@@ -1,9 +1,9 @@
 // Gate for the MoE decode block (kernels/moe/moe.hpp): router, top-k, routed int4 experts, int8
 // shared expert, weighted combine, and the two-card all-reduce through the mailbox.
-// Synthetic weights at the model's dims (hidden 2560, inter 640, 512 experts, top-10) and at a
-// small shape. Experts alias a few distinct blobs through the pointer table (the kernel reads
-// whatever the table names), so the host reference only dequantises those. Not exact: the
-// device sums fp32 in its own order where the reference sums in double, and device exp differs
+// Synthetic weights at the model's dims (hidden 2560, inter 640, 512 experts, top-10), at a
+// small shape, and at Qwen4's (hidden 2048, inter 512, 256 experts, top-8: the two routes of 256 experts).
+// Experts alias a few distinct blobs through the pointer table (the kernel reads whatever the table
+// names), so the host reference only dequantises those. Not exact: the device sums fp32 in its own order where the reference sums in double, and device exp differs
 // by an ulp, so outputs get the bound of the other step gates (2 bf16 ulps of max(|ref|, row
 // rms), <= 1 % of elements off). Routing must equal the reference exactly; two cards must agree
 // bit for bit; repeated steps must be bit-identical.
@@ -500,6 +500,221 @@ void test_wide(xenithium::Fabric &f, const Model &m0, const char *tag) {
     rotated.rot = true;
     expect(refused(small) && refused(rotated), std::string(tag) + " one card: 33 rows refused on a 32-row scratch and with rotated experts");
   }
+  free_card(f, d);
+}
+
+// 256 experts (XEN_MOE_FULL256, k::moe_set_full256): the full route (16 keys per lane, no guards) == the generic route
+// (32 keys per lane, guarded), the route record and out bit for bit at every row shape: the keys are the same and unique, so
+// every pass's maximum and the softmax's sub-group sum see the same values. Routing == the reference at 1-8 rows (test_one's).
+void test_full256(xenithium::Fabric &f, const Model &m0, const char *tag) {
+  Model m = m0;
+  m.s.rows_cap = k::kMoeRows;
+  Card d = make_card(f, 0, m, 1);
+  k::MoeShape s = m.s;
+  s.cards = 1;
+  s.card = 0;
+  const size_t H = static_cast<size_t>(s.hidden);
+  auto run = [&](bool full, int rows, std::vector<uint8_t> &rec) {
+    k::moe_set_full256(full);
+    d.q->memset(d.sc.route, 0, sizeof(k::MoeRoute)).wait();
+    d.q->fill(d.out, bf16(-777.f), static_cast<size_t>(k::kMoeRows) * H).wait();
+    k::moe_decode(*d.q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out);
+    d.q->wait_and_throw();
+    rec.resize(sizeof(k::MoeRoute));
+    d.q->memcpy(rec.data(), d.sc.route, rec.size()).wait();
+    return read16(*d.q, d.out, static_cast<size_t>(rows) * H);
+  };
+  for (int rows : {1, 3, 4, 5, 8, 12, 16, 24, 32, 48, 64}) {
+    const auto x = make_x(s.hidden, 1500u + rows, k::kMoeRows);
+    const auto xb = bits_of(x);
+    d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+    std::vector<uint8_t> rg, rf;
+    const auto og = run(false, rows, rg);
+    const auto of = run(true, rows, rf);
+    bool ref_ok = true;
+    if (rows <= 8) {
+      k::MoeRefOut o;
+      k::moe_route_ref(s, rows, x.data(), m.ref, o);
+      ref_ok = routes_equal(*d.q, d.sc.route, s, rows, o);
+    }
+    char what[240];
+    std::snprintf(what, sizeof what, "%s one card rows %d: full route == generic route (route record, out) bit for bit%s", tag, rows,
+                  rows <= 8 ? ", routing == reference" : "");
+    expect(rf == rg && of == og && ref_ok, what);
+  }
+  k::moe_set_full256(false);
+  free_card(f, d);
+}
+
+// XEN_MOE_GEMV1 (k::moe_set_gemv1): the 1-row path (route1, the default gate_up, down_comb1) == the default path bit for bit: out,
+// h (routed slots and the shared slot) and the route record's row 0 and slots, over many x, under both routes of 256
+// experts and with down outputs in bf16. Then a timing on 256 distinct blobs (every routed read from VRAM): the
+// kernels' summed event time per step, the default path against GEMV1 (no pass / fail; the graph step time is the gate).
+void test_gemv1(xenithium::Fabric &f, const Model &m0, const char *tag) {
+  Model m = m0;
+  m.s.tp = true;
+  Card d = make_card(f, 0, m, 1);
+  k::MoeShape s = m.s;
+  s.cards = 1;
+  s.card = 0;
+  const size_t H = static_cast<size_t>(s.hidden);
+  const int HW = std::max(s.inter, s.shared_inter);
+  const size_t hn = static_cast<size_t>(4 * s.topk + 1) * 4 * HW;  // [slots + shared][4 rows][HW]
+  struct Res {
+    std::vector<uint16_t> out, h;
+    k::MoeRoute rt;
+  };
+  auto run = [&](bool g1, const k::MoeShape &sh, Res &r) {
+    k::moe_set_gemv1(g1);
+    d.q->memset(d.sc.route, 0, sizeof(k::MoeRoute)).wait();
+    d.q->fill(d.out, bf16(-777.f), H).wait();
+    d.q->fill(d.sc.h, bf16(-555.f), hn).wait();
+    k::moe_decode(*d.q, sh, 1, d.x, d.w, d.sc, nullptr, 0, d.out);
+    d.q->wait_and_throw();
+    r.out = read16(*d.q, d.out, H);
+    r.h = read16(*d.q, d.sc.h, hn);
+    d.q->memcpy(&r.rt, d.sc.route, sizeof r.rt).wait();
+  };
+  auto same_route = [&](const k::MoeRoute &a, const k::MoeRoute &b) {
+    bool ok = a.count == b.count && a.row_n[0] == b.row_n[0] && a.shared_lo == b.shared_lo && a.shared_hi == b.shared_hi &&
+              std::memcmp(&a.shared_gate[0], &b.shared_gate[0], 4) == 0;
+    for (int j = 0; j < s.topk; ++j) ok &= a.ids[0][j] == b.ids[0][j] && std::memcmp(&a.topw[0][j], &b.topw[0][j], 4) == 0 && a.row_slot[0][j] == b.row_slot[0][j];
+    for (int u = 0; u < a.count && u < k::kMoeMaxSlots; ++u) {
+      ok &= a.expert[u] == b.expert[u] && a.blob[u] == b.blob[u] && a.mask[u] == b.mask[u];
+      for (int rr = 0; rr < 4; ++rr) ok &= std::memcmp(&a.weight[rr][u], &b.weight[rr][u], 4) == 0;
+    }
+    return ok;
+  };
+  for (int variant = 0; variant < 3; ++variant) {  // full route, generic route, full route + bf16 down outputs
+    k::MoeShape sh = s;
+    sh.down_bf16 = variant == 2;
+    k::moe_set_full256(variant != 1);
+    int bad_out = 0, bad_h = 0, bad_rt = 0, ok_ref = 1;
+    const int n = 24;
+    for (int i = 0; i < n; ++i) {
+      const auto x = make_x(s.hidden, 7100u + 31u * i + 1000u * variant, 1);
+      const auto xb = bits_of(x);
+      d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+      Res a, b;
+      run(false, sh, a);
+      run(true, sh, b);
+      bad_out += a.out != b.out;
+      bad_h += a.h != b.h;
+      bad_rt += !same_route(a.rt, b.rt);
+      if (i < 4) {
+        k::MoeRefOut o;
+        k::moe_route_ref(sh, 1, x.data(), m.ref, o);
+        ok_ref &= routes_equal(*d.q, d.sc.route, sh, 1, o) ? 1 : 0;
+      }
+    }
+    char what[300];
+    std::snprintf(what, sizeof what, "%s, TP, 1 row, %s%s: GEMV1 == default path bit for bit over %d x (out %d, h %d, route %d differ), routing == reference",
+                  tag, variant == 1 ? "generic route" : "full route", variant == 2 ? ", down outputs bf16" : "", n, bad_out, bad_h, bad_rt);
+    expect(bad_out == 0 && bad_h == 0 && bad_rt == 0 && ok_ref, what);
+  }
+  // Timing: 256 distinct blobs (copies of the distinct ones), 1-row steps on varied x.
+  {
+    k::moe_set_full256(true);
+    size_t stride = 0;
+    k::moe_tp_layout(s.hidden, s.inter, 1, &stride);
+    std::vector<const uint8_t *> table(static_cast<size_t>(s.experts));
+    d.q->memcpy(table.data(), d.w.blobs, table.size() * sizeof(void *)).wait();
+    auto *big = static_cast<uint8_t *>(f.alloc(0, stride * s.experts));
+    for (int e = 0; e < s.experts; ++e) d.q->memcpy(big + static_cast<size_t>(e) * stride, table[static_cast<size_t>(e)], stride);
+    d.q->wait();
+    std::vector<const uint8_t *> t2(static_cast<size_t>(s.experts));
+    for (int e = 0; e < s.experts; ++e) t2[static_cast<size_t>(e)] = big + static_cast<size_t>(e) * stride;
+    auto *tab = static_cast<const uint8_t **>(f.alloc(0, t2.size() * sizeof(void *)));
+    d.q->memcpy(tab, t2.data(), t2.size() * sizeof(void *)).wait();
+    k::MoeWeights w2 = d.w;
+    w2.blobs = tab;
+    const int nx = 16;
+    auto *xs = static_cast<bf16 *>(f.alloc(0, nx * H * 2));
+    for (int i = 0; i < nx; ++i) {
+      const auto xb = bits_of(make_x(s.hidden, 9100u + i, 1));
+      d.q->memcpy(xs + i * H, xb.data(), H * 2).wait();
+    }
+    auto us = [](const sycl::event &e) {
+      return 1e-3 * static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                                        e.get_profiling_info<sycl::info::event_profiling::command_start>());
+    };
+    for (int pass = 0; pass < 2; ++pass)
+      for (int g1 = 0; g1 < 2; ++g1) {
+        k::moe_set_gemv1(g1 != 0);
+        double t_route = 0, t_gu = 0, t_dn = 0, t_cb = 0, t_span = 0;
+        const int iters = 200;
+        std::vector<k::MoeEvents> ev;
+        for (int i = 0; i < iters; ++i) {
+          ev.push_back(k::moe_decode(*d.q, s, 1, xs + (i % nx) * H, w2, d.sc, nullptr, 0, d.out));
+          if (ev.size() == 20) {
+            d.q->wait();
+            for (auto &e : ev) {
+              t_route += us(e.route), t_gu += us(e.gate_up), t_dn += us(e.down);
+              if (!g1) t_cb += us(e.combine);
+              t_span += 1e-3 * static_cast<double>(e.combine.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                                                   e.route.get_profiling_info<sycl::info::event_profiling::command_start>());
+            }
+            ev.clear();
+          }
+        }
+        if (pass == 1)
+          std::printf("[TIME] %s 1 row, %s: route %.2f, gate_up %.2f, down %.2f, combine %.2f, sum %.2f us; route start -> combine end %.2f us (eager)\n", tag,
+                      g1 ? "GEMV1  " : "default", t_route / iters, t_gu / iters, t_dn / iters, t_cb / iters, (t_route + t_gu + t_dn + t_cb) / iters,
+                      t_span / iters);
+      }
+    // The model's spread: 40 layers' copies of the blobs and of the shared expert (every read from VRAM, 16 GB of
+    // routed weights as in a step), the layer advancing per step.
+    {
+      const int L = 40;
+      const size_t gu_n = k::dense_packed_elems(2 * s.shared_inter, s.hidden), dn_n = k::dense_packed_elems(s.hidden, s.shared_inter);
+      std::vector<void *> lm;
+      std::vector<k::MoeWeights> lw(L, d.w);
+      for (int l = 0; l < L; ++l) {
+        auto *bl = static_cast<uint8_t *>(f.alloc(0, stride * s.experts));
+        d.q->memcpy(bl, big, stride * s.experts);
+        std::vector<const uint8_t *> tl(static_cast<size_t>(s.experts));
+        for (int e = 0; e < s.experts; ++e) tl[static_cast<size_t>(e)] = bl + static_cast<size_t>(e) * stride;
+        auto *tb = static_cast<const uint8_t **>(f.alloc(0, tl.size() * sizeof(void *)));
+        d.q->memcpy(tb, tl.data(), tl.size() * sizeof(void *)).wait();
+        auto *gu = f.alloc(0, gu_n), *dn = f.alloc(0, dn_n);
+        d.q->memcpy(gu, d.w.shared_gu.w, gu_n);
+        d.q->memcpy(dn, d.w.shared_down.w, dn_n);
+        d.q->wait();
+        lw[static_cast<size_t>(l)].blobs = tb;
+        lw[static_cast<size_t>(l)].shared_gu.w = gu;
+        lw[static_cast<size_t>(l)].shared_down.w = dn;
+        lm.insert(lm.end(), {bl, static_cast<void *>(tb), gu, dn});
+      }
+      for (int pass = 0; pass < 2; ++pass)
+        for (int g1 = 0; g1 < 2; ++g1) {
+          k::moe_set_gemv1(g1 != 0);
+          double t_route = 0, t_gu = 0, t_dn = 0, t_cb = 0;
+          const int iters = 400;
+          std::vector<k::MoeEvents> ev;
+          for (int i = 0; i < iters; ++i) {
+            ev.push_back(k::moe_decode(*d.q, s, 1, xs + (i % nx) * H, lw[static_cast<size_t>(i % L)], d.sc, nullptr, 0, d.out));
+            if (ev.size() == 40) {
+              d.q->wait();
+              for (auto &e : ev) {
+                t_route += us(e.route), t_gu += us(e.gate_up), t_dn += us(e.down);
+                if (!g1) t_cb += us(e.combine);
+              }
+              ev.clear();
+            }
+          }
+          if (pass == 1)
+            std::printf("[TIME] %s 1 row, 40-layer spread, %s: route %.2f, gate_up %.2f, down %.2f, combine %.2f, sum %.2f us\n", tag,
+                        g1 ? "GEMV1  " : "default", t_route / iters, t_gu / iters, t_dn / iters, t_cb / iters,
+                        (t_route + t_gu + t_dn + t_cb) / iters);
+        }
+      for (void *p : lm) f.release(p);
+    }
+    f.release(xs);
+    f.release(tab);
+    f.release(big);
+  }
+  k::moe_set_gemv1(false);
+  k::moe_set_full256(false);
   free_card(f, d);
 }
 
@@ -1699,6 +1914,13 @@ int main() {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
+    const char *only = std::getenv("XEN_TEST_MOE_GEMV1");  // "only": the GEMV1 case alone
+    if (only && std::strcmp(only, "only") == 0) {
+      const Model q4 = make_model(2048, 512, 512, 256, 8, 12, 13u);
+      test_gemv1(f, q4, "Qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
+      std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
+      return g_failures ? 1 : 0;
+    }
     {
       const Model small = make_model(512, 256, 256, 32, 4, 6, 7u);
       test_one(f, small, "small (h 512, inter 256, 32 experts, top-4)");
@@ -1751,6 +1973,11 @@ int main() {
       test_a8(f, a8p, "model dims, TP");
       a8p.s.rot = true;
       test_a8(f, a8p, "model dims, TP, rotated");
+    }
+    {
+      const Model q4 = make_model(2048, 512, 512, 256, 8, 12, 13u);
+      test_full256(f, q4, "Qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
+      test_gemv1(f, q4, "Qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
     }
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});

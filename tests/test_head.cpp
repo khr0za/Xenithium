@@ -277,7 +277,11 @@ void test_hc(xenithium::Device &dev, const k::HcShape &s, int rows, bool combine
 void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned seed) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
-  const int W = s.width(), R = s.lowrank, S = s.streams, H = s.hidden, RI = R + S, RP = (RI + 15) / 16 * 16, M4 = (m + 7) / 8 * 8;  // rows rounded up to the 8-row shape
+  const int W = s.width(), R = s.lowrank, S = s.streams, H = s.hidden, RI = R + S, RP = (RI + 15) / 16 * 16,
+            // rows rounded up to 32: the 16- and 32-row shapes of hc_mixer work on every row of the shape, so 32-row slices
+            // of m = 17 touch rows 17..31 (8-row rounding gave 24: a read and write past the buffer end; 2026-12-04 a CAT
+            // page fault and an engine reset on card B). The model's buffers have kRows rows (qwen38/head.cpp).
+            M4 = (m + 31) / 32 * 32;
   auto rnd_bits = [&](size_t n, float sd) {
     std::vector<uint16_t> v(n);
     for (auto &x : v) x = k::bf16_bits(nd(rng) * sd);
@@ -875,6 +879,8 @@ int main() {
       test_hc(dev, real, rows, false, 10u + rows);
       test_hc(dev, real, rows, true, 20u + rows);
     }
+    // Qwen4 (hidden 2048): norm_fast, or norm_reg<256> under XEN_HC_REG2048=1 (run both ways)
+    for (int rows : {1, 4}) test_hc(dev, k::HcShape{4, 2048, 256, 1e-6f}, rows, true, 80u + rows);
     test_hc(dev, small, 4, true, 30u);
     test_hc(dev, k::HcShape{4, 512, 80, 1e-6f}, 2, true, 40u);  // fused path with a k tail only (no full group)
     // 16 / 17: the one-launch up + mix threshold; 5 / 16 / 17 / 30: a step's rows by owner (hc_mixer_at: 1-8 rows a card)

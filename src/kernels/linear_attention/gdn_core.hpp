@@ -27,18 +27,22 @@ constexpr int kAbItems = 32;
 // out_proj into L2 while the core runs (no net gain measured on card B, 2026-11-30).
 // XEN_GDN_SWB (default 1): the committed S store goes write-back to L2; 0 = uncached (the old store, 3-5x slower core);
 // 2 = upstream cadc95f's pair (kStateStore: L1 streaming, L2 uncached). XEN_GDN_NO2D=1: the a / b rows by
-// 1D loads even when aligned. SWB, PF and NO2D keep the same bits.
+// 1D loads even when aligned. SWB, PF and NO2D keep the same bits. XEN_GDN_ABI4=1: hidden 2048 (Qwen4-35B-A3B) runs
+// the a / b dots in the compile-time form (ABI 4, as 4096 and 5120 do) instead of the runtime loop. The FMA order is the
+// loop's, but fast math picks the contraction per instance: the bits are not promised equal to the loop form's.
+// test_gdn sets abi4 through core_tune() to hold both forms to the reference in one process.
 struct CoreTune {
-  int vr2 = 0, pf = 0, swb = 1, no2d = 0;
+  int vr2 = 0, pf = 0, swb = 1, no2d = 0, abi4 = 0;
 };
-inline const CoreTune &core_tune() {
-  static const CoreTune t = [] {
+inline CoreTune &core_tune() {
+  static CoreTune t = [] {
     auto g = [](const char *n) { const char *v = std::getenv(n); return v ? std::atoi(v) : 0; };
     CoreTune c;
     c.vr2 = g("XEN_GDN_VR2");
     c.pf = g("XEN_GDN_PF");
     if (const char *v = std::getenv("XEN_GDN_SWB")) c.swb = std::atoi(v);  // default 1 (write-back); 0 = the old uncached store; 2 = kStateStore
     c.no2d = g("XEN_GDN_NO2D");
+    c.abi4 = g("XEN_GDN_ABI4");
     return c;
   }();
   return t;
@@ -610,13 +614,14 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
       });
 }
 
-// The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 8 or 10 (q38's 2560 = 5 runs the loop form: same bits as the base).
+// The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 8 or 10, or 4 with XEN_GDN_ABI4 (q38's 2560 = 5 runs the loop form: same bits as the base).
 template <int VR, bool SWISH, int NR, int NP, int KM, bool TREE>
 sycl::event core_abi_vr(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                         bf16 *core_out, const CoreExtra &ex) {
   constexpr int kPerIter = kAbItems * 16;  // a / b elements per iteration of the work-group
   if (s.hidden == 10 * kPerIter) return core<VR, SWISH, NR, NP, 10, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
   if (s.hidden == 8 * kPerIter) return core<VR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
+  if (s.hidden == 4 * kPerIter && core_tune().abi4) return core<VR, SWISH, NR, NP, 4, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
   return core<VR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
 }
 template <bool SWISH, int NR, int NP, int KM, bool TREE = false>

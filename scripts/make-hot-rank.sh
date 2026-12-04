@@ -39,7 +39,7 @@ out=${out:-$PWD/.cache/experts/$name/hot-rank.xrc}
 out=${out/#\~/$HOME}
 
 [[ -f "$model/config.json" ]] || { echo "make-hot-rank: $model has no config.json" >&2; exit 1; }
-if ! grep -qE '"model_type": *"qwen4_exp"' "$model/config.json"; then
+if ! grep -qE '"model_type": *"qwen4_(exp|moe)"' "$model/config.json"; then
   echo "make-hot-rank: $name is not a MoE model with a hot-expert placement (qwen38): nothing to rank" >&2
   exit 1
 fi

@@ -17,6 +17,8 @@
 // two cards: bit-identical outputs; each card's y equals the one-card y of its heads; out
 // vs the sum of the per-card references from the device's y (each card quantises
 // its own out_proj slice, so a one-card run is a different model: no comparison)
+// qwen4 dims (hidden 2048, 16 key / 32 value heads): the one-card gate twice, the a / b loop form and ABI 4
+// (XEN_GDN_ABI4), each against the reference: the two forms need not give the same bits
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +32,8 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/fabric.hpp"
+
+#include "../src/kernels/linear_attention/gdn_core.hpp"  // core_tune(): XEN_GDN_ABI4 per case
 
 namespace {
 namespace k = xenithium::kernels;
@@ -1342,6 +1346,16 @@ int main() {
     const Model small = make_model(512, 2, 8, 11), model = make_model(2560, 16, 48, 12);
     test_one(f, small, "small (h 512, 2 key / 8 value heads)");
     test_one(f, model, "model dims (h 2560, 16 key / 48 value heads)");
+    {  // Qwen4-35B-A3B's GDN (one card): the a / b loop form, then ABI 4
+      auto &tune = k::gdn_detail::core_tune();
+      const int abi4 = tune.abi4;
+      const Model q4 = make_model(2048, 16, 32, 13);
+      tune.abi4 = 0;
+      test_one(f, q4, "qwen4 dims (h 2048, 16 key / 32 value heads), a / b loop form");
+      tune.abi4 = 1;
+      test_one(f, q4, "qwen4 dims, ABI 4 (XEN_GDN_ABI4)");
+      tune.abi4 = abi4;
+    }
     {  // the swish output gate (y = norm(o) x silu(z)) through the same protocol
       Model swish = small;
       swish.s.swish = true;

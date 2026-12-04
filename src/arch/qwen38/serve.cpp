@@ -85,11 +85,12 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json does not name DFlash2DraftModel");
     const auto dc = arch::DFlashConfig::load(o.drafter_model);
     const auto tc = Config::parse(cfg);
-    if (dc.hidden != tc.hidden || dc.target_layers_total != tc.layers)  // e.g. the 27B's drafter from an env shared with qwen35
+    if (dc.hidden != tc.hidden || (dc.target_layers_total > 0 && dc.target_layers_total != tc.layers))  // e.g. the 27B's drafter from an env shared with qwen35
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": a drafter for another target (hidden " + std::to_string(dc.hidden) + ", " +
                                std::to_string(dc.target_layers_total) + " target layers; this model: " + std::to_string(tc.hidden) + ", " +
                                std::to_string(tc.layers) + ")");
     mo.dflash_dir = o.drafter_model;
+    if (const char *v = std::getenv("XEN_DF_SHIFT")) mo.dflash_feat_shift = std::atoi(v);  // tap experiment
     if (o.drafter_mtp_from > 0 && !o.mtp.empty()) mo.mtp_from = o.drafter_mtp_from;
     else mo.mtp_dir.clear();
     mo.dflash_ctx_defer = o.drafter_defer;

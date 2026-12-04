@@ -13,8 +13,10 @@
 //   a block   of B rows at positions s .. s + B - 1: row 0 = the last verified token (the anchor), rows 1.. = mask_token_id;
 //             x = embed(ids) (the target's embedding), then 5 Qwen3 decoder layers (plain RMSNorm, q / k norms, rope theta
 //             theta from config.json over all 128 dims (27B 1e7, Flash-Next 1e4), 32 q / 8 kv heads, SwiGLU (17,408 / 7,680)), each sublayer wrapped in the grouped dynamic two-tap
-//             convolution (prepare on its input, finish on its output; kernels::df_conv); attention is NON-causal over the
-//             block and reads the context keys at positions (s + j - 2,048, s) for row j
+//             convolution (prepare on its input, finish on its output; kernels::df_conv); attention reads the context keys
+//             at positions (s + j - 2,048, s) for row j and the block's keys: all of them (is_causal false: the 27B,
+//             Flash-Next), or rows 0..j (is_causal true: Qwen4-35B-A3B, as SGLang's DECODER attention and SpecForge's
+//             q >= k mask)
 //   drafts    h = rms_norm(x, norm); logits = the target's lm_head (h); per row j >= 1 the 16 best tokens, then the candidate
 //             selector walks from the anchor: draft_j = argmax_b logit_j(b) + <P[draft_{j-1}] * proj(h_j), S[b]> (greedy:
 //             the drafts are deterministic, so the engine's acceptance rule p(draft) keeps sampling exact)
@@ -57,12 +59,13 @@ struct DFlashConfig {
   enum class Kind : uint8_t { dflash2, dspine };
   Kind kind = Kind::dflash2;
   int hidden = 0, layers = 0, q_heads = 0, kv_heads = 0, head_dim = 0, inter = 0;
-  int block = 0, conv_taps = 0, conv_group = 0, sel_rank = 0, sel_topk = 0, window = 0, target_layers_total = 0;
+  int block = 0, conv_taps = 0, conv_group = 0, sel_rank = 0, sel_topk = 0, window = 0;
+  int target_layers_total = 0;  // 0: config.json does not say (null)
   int trained_block = 0;  // the checkpoint's block_size; block = the rows a pass may draft here (<= trained_block)
   double bridge_eps = 0;  // DSpine: selected_prefix_code_bridge.eps
   int64_t vocab = 0, mask_id = -1, max_positions = 0;
   double eps = 0, theta = 0;
-  bool causal = false;
+  bool causal = false;  // config.json is_causal: block row j attends to block rows 0..j only
   std::vector<int> target_layers;
   // Throws naming the key or the broken invariant (the kernels' constants: head dim 128, two taps, top-16, ...).
   // max_block: the rows a pass may draft here (8: the 27B's verify per sequence; 16 with DFlashOptions::wide)

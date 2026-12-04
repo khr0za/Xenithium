@@ -84,13 +84,17 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   c.max_positions = ModelConfig::need_int(t, "max_position_embeddings");
   c.eps = ModelConfig::need_num(t, "rms_norm_eps");
   c.window = as_int(ModelConfig::need_int(t, "sliding_window"), "sliding_window");
-  c.target_layers_total = as_int(ModelConfig::need_int(t, "num_target_layers"), "num_target_layers");
+  // null in SpecForge's exports (Qwen4-35B's drafter): 0, the target's layer count is not checked
+  c.target_layers_total = as_int(ModelConfig::int_or(t, "num_target_layers", 0), "num_target_layers");
   c.causal = ModelConfig::need_bool(t, "is_causal");
   const json::Value &rope = ModelConfig::need(t, "rope_parameters");
   c.theta = ModelConfig::need_num(rope, "rope_theta");
   need(ModelConfig::str_or(rope, "rope_type", "default") == "default", "rope_type other than default is not implemented");
   need(ModelConfig::num_or(t, "partial_rotary_factor", 1.0) == 1.0, "partial rotary is not implemented");
   if (const json::Value *b = t.get("attention_bias")) need(!(b->is_bool() && b->b), "attention_bias true is not implemented");
+  if (const json::Value *b = t.get("use_gemma_norm")) need(!(b->is_bool() && b->b), "use_gemma_norm true is not implemented");
+  if (const json::Value *b = t.get("has_embed_tokens")) need(!(b->is_bool() && b->b), "has_embed_tokens true (the drafter's own embedding) is not implemented");
+  if (const json::Value *b = t.get("rope_is_neox_style")) need(!b->is_bool() || b->b, "rope_is_neox_style false is not implemented");
   need(ModelConfig::str_or(t, "hidden_act", "silu") == "silu", "hidden_act other than silu");
   for (const auto &s : ModelConfig::need_strs(t, "layer_types")) need(s == "sliding_attention", "layer type '" + s + "' (sliding_attention expected)");
   const json::Value &d = ModelConfig::need(t, "dflash_config");
@@ -117,7 +121,6 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
     c.conv_taps = as_int(ModelConfig::need_int(d, "conv_kernel_size"), "conv_kernel_size");
     c.sel_rank = as_int(ModelConfig::need_int(d, "selector_rank"), "selector_rank");
     c.sel_topk = as_int(ModelConfig::need_int(d, "selector_top_k"), "selector_top_k");
-    need(!c.causal, "is_causal true (a causal block) is not implemented");
     need(c.conv_taps == 2, "conv_kernel_size 2 (kernel constant)");
     need(c.sel_rank % 16 == 0, "selector_rank a multiple of 16");
     need(c.conv_group > 0 && c.hidden % c.conv_group == 0, "hidden a multiple of conv_group_size");
@@ -125,14 +128,22 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   c.mask_id = ModelConfig::need_int(d, "mask_token_id");
   for (const int64_t v : ModelConfig::need_ints(d, "target_layer_ids")) c.target_layers.push_back(as_int(v, "target_layer_ids"));
   if (const json::Value *s = d.get("input_embedding_scale")) need(!s->is_number() || s->num == 1.0, "input_embedding_scale != 1 is not implemented");
-  if (const json::Value *s = t.get("output_multiplier")) need(!s->is_number() || s->num == 1.0, "output_multiplier != 1 is not implemented");
-  if (const json::Value *s = t.get("final_logit_softcapping")) need(s->is_null() || (s->is_number() && s->num <= 0), "final_logit_softcapping is not implemented");
+  // SGLang reads the logit transform and the attention options from dflash_config; older exports put the transform at the
+  // top level
+  for (const json::Value *o : {&t, &d}) {
+    if (const json::Value *s = o->get("output_multiplier")) need(!s->is_number() || s->num == 1.0, "output_multiplier != 1 is not implemented");
+    if (const json::Value *s = o->get("final_logit_softcapping")) need(s->is_null() || (s->is_number() && s->num <= 0), "final_logit_softcapping is not implemented");
+  }
+  need(ModelConfig::str_or(d, "attention_mode", "gqa") == "gqa", "attention_mode other than gqa is not implemented");
+  if (const json::Value *b = d.get("attention_sink_bias")) need(!(b->is_bool() && b->b), "attention_sink_bias true is not implemented");
+  if (const json::Value *s = d.get("attention_value_scale")) need(s->is_null(), "attention_value_scale is not implemented");
+  if (const json::Value *s = d.get("projector_type")) need(s->is_null(), "projector_type is not implemented");
   need(c.head_dim == k::kDfDim, "head_dim 128 (kernel constant)");
   need(c.sel_topk == k::kDfTopK, "selector_top_k 16 (kernel constant)");
   need(c.hidden % 128 == 0, "hidden a multiple of 128");
   need(c.q_heads % c.kv_heads == 0 && c.q_heads / c.kv_heads <= k::kDfMaxGroup, "q heads per kv head <= 8");
-  // a pass drafts at most a verify's rows per sequence; DSpine's block is causal, so its first rows are exactly what the
-  // trained block gives
+  // a pass drafts at most a verify's rows per sequence; a causal block's first rows are exactly what the trained block
+  // gives (DSpine, and DFlash 2 drafters with is_causal true: the convolution is causal in both kinds)
   c.trained_block = c.block;
   // the 27B verifies <= 8 rows per sequence (qwen35 kGdnMaxRows); 16 with the 16-row trees (kGdnWideRows)
   c.block = std::min(c.block, max_block);
@@ -159,7 +170,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     throw std::invalid_argument("dflash: tree noise (--drafter-tree-noise on) scores DSpine trees; " + dir + " is a DFlash 2 drafter");
   if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && static_cast<int>(tcfg.lm.size()) != C))
     throw std::invalid_argument("dflash: the target's embedding table (or gather) and lm_head rows per card");
-  if (cfg_.hidden != tcfg.hidden || cfg_.vocab != tcfg.vocab || cfg_.target_layers_total != tcfg.layers)
+  if (cfg_.hidden != tcfg.hidden || cfg_.vocab != tcfg.vocab || (cfg_.target_layers_total > 0 && cfg_.target_layers_total != tcfg.layers))
     throw std::runtime_error("dflash: the drafter's hidden / vocabulary / target layers do not match the target");
   for (int l : cfg_.target_layers)
     if (l < 0 || l + 1 >= tcfg.layers) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
@@ -793,7 +804,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     });
     each(4, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       k::df_prep(q, rb, block_rows, cd.rec, hq_, hkv_, cd.yq, cd.ykv_b, ly.qn, ly.kn, eps, k::DfRope{cd.cos, cd.sin, rope.positions}, cd.qb, cd.kb, cd.vb, ly.ring);
-      k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn);
+      k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn, cfg_.causal);
     });
     each(5, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       lm_gemm(q, rb, cd.attn, ly.o, cd.part);

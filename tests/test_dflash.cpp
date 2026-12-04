@@ -157,8 +157,9 @@ struct Ring {
   std::vector<uint16_t> k, v;
 };
 
-void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int sr, unsigned seed, bool causal = false, int window = 2048) {
-  const int hq = 16, hkv = 4, D = k::kDfDim, R = window + 512, slots = 2, P = window > 2048 ? 16384 : 8192;
+void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int sr, unsigned seed, bool causal = false, int window = 2048, int hq = 16,
+                    int hkv = 4) {
+  const int D = k::kDfDim, R = window + 512, slots = 2, P = window > 2048 ? 16384 : 8192;
   const int ns = static_cast<int>(starts.size()), rows = ns * sr;
   std::mt19937 rng(seed);
   // rope tables for P positions (any finite values serve the gate)
@@ -215,7 +216,7 @@ void test_prep_attn(xenithium::Device &dev, const std::vector<int> &starts, int 
   }
   const auto gq = down(dev, d_qo, qo.size()), gk = down(dev, d_kb, kb.size()), gv = down(dev, d_vb, vb.size());
   const auto grk = down(dev, d_rk, ring.k.size()), grv = down(dev, d_rv, ring.v.size());
-  std::string tag = std::to_string(ns) + " x " + std::to_string(sr) + " rows at";
+  std::string tag = std::to_string(ns) + " x " + std::to_string(sr) + " rows, " + std::to_string(hq) + " / " + std::to_string(hkv) + " heads, at";
   for (int s0 : starts) tag += " " + std::to_string(s0);
   const Cmp cq = compare(gq, qo, D), ck = compare(gk, kb, D), cv = compare(gv, vb, D), crk = compare(grk, ring.k, D), crv = compare(grv, ring.v, D);
   expect(ok2(cq) && ok2(ck) && cv.off == 0, "df_prep block " + tag + ": q " + text(cq) + "; k " + text(ck) + "; v " + text(cv));
@@ -688,6 +689,8 @@ int main() {
     test_prep_attn(dev, {5000}, 8, 5u, true);  // DSpine: causal inside the block
     test_prep_attn(dev, {9000, 300}, 4, 6u, true, 8192);  // DSpine's window 8,192 (one segment wraps the ring)
     test_prep_attn(dev, {3000}, 16, 7u, true);  // DSpine's 16-row block: two query tiles per kv head
+    test_prep_attn(dev, {5000, 40}, 8, 8u, true, 2048, 16, 2);  // Qwen4-35B's causal DFlash 2: 8 q heads per kv head (TP1)
+    test_prep_attn(dev, {2600}, 8, 9u, true, 2048, 8, 1);  // the same at TP2 (one kv head per card)
     test_dspine(dev, 1, 8, 0);
     test_dspine(dev, 2, 4, 96);
     test_dspine(dev, 1, 16, 96);  // DSpine's whole 16-row block, trees of up to 15 nodes

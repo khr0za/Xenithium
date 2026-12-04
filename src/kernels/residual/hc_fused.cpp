@@ -2,6 +2,7 @@
 // silu + up GEMM + gate mix in another. Same rounding points as the unfused kernels in hc.cpp;
 // the transcendental functions are the hardware ones (exp, sqrt), so the results stay within
 // the mixer bound of the host reference rather than bit-equal to the SYCL path.
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 #include <sycl/ext/intel/esimd.hpp>
@@ -460,6 +461,11 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
   if (s.hidden == 2560)  // 320 values per item in registers
     return block ? norm_reg<true, 320>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 320>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
+  // XEN_HC_REG2048=1: norm_reg at hidden 2048 too (Qwen4, 256 values per item). Off until the gate passes on the cards.
+  static const bool reg2048 = [] { const char *v = std::getenv("XEN_HC_REG2048"); return v && std::atoi(v) != 0; }();
+  if (s.hidden == 2048 && reg2048)
+    return block ? norm_reg<true, 256>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
+                 : norm_reg<false, 256>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
   return block ? norm_fast<true>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                : norm_fast<false>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
 }

@@ -251,6 +251,8 @@ void moe_split_tp(const MoeBlobLayout &full_lay, int hidden, int inter, int card
 
 // Launch 2 alone (tests): logits fp32 [4][ld] (column E = the shared gate logit).
 sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt);
+void moe_set_full256(bool on);  // XEN_MOE_FULL256's value (tests: the 256-expert full route vs the generic one, bit for bit)
+void moe_set_gemv1(bool on);  // XEN_MOE_GEMV1's value (tests: the 1-row path vs the default one, bit for bit)
 
 // ---- host reference ----------------------------------------------------------------------------
 // One expert as the checkpoint stores it, dequantised: w[k][n] = (q - 8) * scale (float).

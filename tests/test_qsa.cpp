@@ -160,9 +160,9 @@ struct Model {
   std::vector<float> o;  // [H][24 x 256]
   std::vector<float> qn, kn, iqn, ikn;
 };
-Model make_model(int H, uint32_t seed) {
+Model make_model(int H, uint32_t seed, int qh = 24) {  // qh 16: Qwen4 (8 q heads per kv head)
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, qh, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
   auto fill = [&](std::vector<float> &v, size_t n, float sd) {
@@ -906,9 +906,9 @@ void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
 // (o_proj over arbitrary bf16 attn values, another k order) gets the step bound. Chunks: at 6
 // (inside the first blocks: the ring), and at 2,000 across the 512-block budget (batches with and
 // without score / select).
-Model make_int_model(int H, uint32_t seed) {
+Model make_int_model(int H, uint32_t seed, int qh = 24) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, qh, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> c127(-127, 127), c3(-3, 3);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -2003,6 +2003,21 @@ int main(int argc, char **argv) {
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
     test_select(f);
+    {  // Qwen4 dims (h 2048, 16 q / 2 kv heads: 8 q heads per kv head); XEN_TEST_QSA_Q4=only: these alone
+      const Model q4 = make_model(2048, 31, 16);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, q4, kv, "Qwen4 dims (h 2048, 16 q / 2 kv heads)");
+      test_segments(f, q4, k::QsaKv::i8v4, "Qwen4 dims, int8-v4 KV:");
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f, 1, q4, kv, {3000, 16400}, "Qwen4 trees");
+      if (f.size() > 1) test_cards(f, q4, k::QsaKv::i8v4, "Qwen4 int8-v4 KV");
+      const Model q4i = make_int_model(2048, 33, 16);
+      test_rows(f, q4i, k::QsaKv::i8, 2000, 300, "Qwen4 integer data,");
+      test_rows(f, q4i, k::QsaKv::i8v4, 2000, 300, "Qwen4 integer data,");
+      const char *only = std::getenv("XEN_TEST_QSA_Q4");
+      if (only && std::string(only) == "only") {
+        std::printf("%s: %d failure(s) (XEN_TEST_QSA_Q4=only: the other cases skipped)\n", g_failures ? "FAILED" : "OK", g_failures);
+        return g_failures ? 1 : 0;
+      }
+    }
     const Model model = make_model(2560, 21);
     test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
     test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");

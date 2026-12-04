@@ -248,7 +248,7 @@ std::vector<uint16_t> block(const HostDrafter &h, const Ctx &c, const std::vecto
           ks.push_back(&c.k[l][(static_cast<size_t>(p) * hkv + kvh) * D]);
           vs.push_back(&c.v[l][(static_cast<size_t>(p) * hkv + kvh) * D]);
         }
-        for (int b = 0; b < B; ++b) {
+        for (int b = 0; b < (h.cfg.causal ? j + 1 : B); ++b) {  // is_causal: block rows 0..j
           ks.push_back(&ko[(static_cast<size_t>(b) * hkv + kvh) * D]);
           vs.push_back(&vv[(static_cast<size_t>(b) * hkv + kvh) * D]);
         }

@@ -1102,6 +1102,7 @@ class Model {
   std::vector<std::vector<int>> draft_par_;  // per slot, its last drafts' tree (draft_parents)
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
+  bool df_tap_mix_ = false;  // the feature = the attention mixer's output (Qwen4-35B-A3B's drafter), else the streams' mean
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;

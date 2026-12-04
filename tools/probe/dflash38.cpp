@@ -52,7 +52,7 @@ struct Q38Target final : DfCheckTarget {
   xenithium::Fabric &fab;
   Q38Target(q38::Model &mm, xenithium::Fabric &f) : m(mm), fab(f) {}
   xenithium::arch::DFlash *dflash() override { return m.dflash(); }
-  int cards() override { return 2; }
+  int cards() override { return static_cast<int>(fab.size()); }
   int chunk = 512;
   int vocab = 0;
   int prefill_chunk() override { return chunk; }
