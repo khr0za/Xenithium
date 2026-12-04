@@ -312,6 +312,7 @@ struct QsaRowsScratch {
   uint32_t *cand_key = nullptr;  // [kQsaRowsBatch][16][512]
   int32_t *cand_id = nullptr;    // [kQsaRowsBatch][16][512]
   int32_t *cand_n = nullptr;     // [kQsaRowsBatch][16]
+  uint32_t *gmax = nullptr;      // [kQsaRowsBatch][qsa_score_words(cap) / 64]: page maxima (XEN_QSA_PFSEL; null = not used)
   float *part = nullptr;         // qsa_part_floats(s) / 4 x kQsaRowsBatch
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
   QsaTrace *trace = nullptr;     // prefill profiling: every launch's event by stage (stage_trace.hpp); null = none

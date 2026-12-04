@@ -1987,9 +1987,146 @@ int bench(int iters, int pos0) {
   free_card(f, d);
   return bad ? 1 : 0;
 }
+
+// ---------------------------------------------------------------- pfbench: test_qsa pfbench <position>[:rows[:iters[:ties]]]...
+// One card, Qwen4 dims (h 2048, 16 q / 2 kv heads), int8-v4 KV, a cache of random history up to `position`: one qsa_rows
+// call of `rows` rows at `position` per XEN_QSA_PFSEL mode (0, then 1), card kernel ms per stage (the last of `iters`
+// calls; x 4096 / rows = per 4,096-row chunk) and FNV hashes of every row's selection, o_proj input and out and the last
+// batch's score keys. The modes must give the same hashes (pf_compare; also a Q4 gate case at small sizes).
+// ties: every compressed key zero but one in 997 (most keys tie at 0: sel_rows' heavy-tie form).
+bool pf_compare(xenithium::Fabric &f, int pos0, int M, int iters, bool print, bool ties = false) {
+  const Model m = make_model(2048, 31, 16);
+  const int cap = (pos0 + M + 63) / 64 * 64;
+  Card d = make_card(f, 0, m, 1, k::QsaKv::i8v4, 1, false, 7, cap);
+  auto &q = *d.q;
+  const auto &s = d.s;
+  const int H = s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
+  {
+    const size_t P = d.pool_pages;
+    std::vector<float> ks(P * k::qsa_page_scale_floats(s), 1.f / 64);
+    q.memcpy(d.c.ks, ks.data(), ks.size() * 4).wait();
+    std::vector<uint16_t> vs(P * k::qsa_page_vscale_floats(s) * 2, k::bf16_bits(1.f / 64));
+    q.memcpy(d.c.vs, vs.data(), vs.size() * 2).wait();
+    std::mt19937_64 rng(88172645463325252ull);
+    std::vector<uint8_t> kvh(std::min<size_t>(P * k::qsa_page_kv_bytes(s), 64ull << 20));
+    for (auto &b : kvh) b = static_cast<uint8_t>(rng() & 0x77);  // int8 K codes and int4 V nibbles in range
+    for (size_t o = 0; o < P * k::qsa_page_kv_bytes(s); o += kvh.size()) q.memcpy(d.c.k + o, kvh.data(), std::min(kvh.size(), P * k::qsa_page_kv_bytes(s) - o)).wait();
+    for (size_t o = 0; o < P * k::qsa_page_v_bytes(s); o += kvh.size()) q.memcpy(d.c.v + o, kvh.data(), std::min(kvh.size(), P * k::qsa_page_v_bytes(s) - o)).wait();
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::mt19937 r2(3);
+    std::vector<uint16_t> kc(P * k::qsa_page_kc_elems()), ring(k::kQsaRing * 128);
+    for (auto &v : kc) v = k::bf16_bits(nd(r2));
+    for (auto &v : ring) v = k::bf16_bits(nd(r2));
+    if (ties)
+      for (size_t i = 0; i < kc.size(); ++i)
+        if ((i / 128) % 997) kc[i] = 0;
+    q.memcpy(d.c.kc, kc.data(), kc.size() * 2).wait();
+    q.memcpy(d.c.ring, ring.data(), ring.size() * 2).wait();
+  }
+  auto dev = [&](size_t bytes) { return d.dev(f, 0, bytes); };
+  k::QsaRowsScratch rs;
+  rs.y = static_cast<float *>(dev(static_cast<size_t>(R4) * d.w.qkv.n * 4));
+  rs.yi = static_cast<float *>(dev(static_cast<size_t>(R4) * d.w.idx.n * 4));
+  rs.attn = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * s.o_k() * 2));
+  rs.partial = static_cast<float *>(dev(static_cast<size_t>(M) * H * 4));
+  rs.q = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * s.hq() * 256 * 2));
+  rs.iq = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * 4 * 128 * 2));
+  rs.nblk = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
+  rs.sel = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 512 * 4));
+  rs.sel_n = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
+  rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(cap) / 4 * B * 4));
+  rs.cand_key = static_cast<uint32_t *>(dev(static_cast<size_t>(B) * 16 * 512 * 4));
+  rs.cand_id = static_cast<int32_t *>(dev(static_cast<size_t>(B) * 16 * 512 * 4));
+  rs.cand_n = static_cast<int32_t *>(dev(static_cast<size_t>(B) * 16 * 4));
+  rs.gmax = static_cast<uint32_t *>(dev(k::qsa_score_words(cap) / 64 * B * 4));
+  rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
+  k::QsaTrace trace;
+  rs.trace = &trace;
+  auto *xc = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
+  auto *out = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
+  {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::mt19937 r3(5);
+    std::vector<uint16_t> x(static_cast<size_t>(R4) * H);
+    for (auto &v : x) v = k::bf16_bits(0.5f * nd(r3));
+    q.memcpy(xc, x.data(), x.size() * 2).wait();
+  }
+  const int slices = (M + 3) / 4;
+  std::vector<int32_t> words(static_cast<size_t>(slices) * 2, 0);
+  for (int sl = 0; sl < slices; ++sl) words[static_cast<size_t>(sl) * 2] = pos0 + 4 * sl;
+  auto *wd = up(f, 0, words, d.mem);
+  const int stride = static_cast<int>(k::qsa_score_words(pos0 + M) / k::kQsaRows);
+  const char *env = std::getenv("XEN_QSA_PFSEL");
+  const std::string keep = env ? env : "";
+  const double per = 4096.0 / M;
+  uint64_t ref[4] = {};
+  bool same = true;
+  for (const int mode : {0, 1}) {
+    setenv("XEN_QSA_PFSEL", std::to_string(mode).c_str(), 1);
+    for (int i = 0; i < iters; ++i) {
+      trace.clear();
+      k::qsa_rows(q, s, M, xc, d.w, d.c, d.rope, wd, 2, pos0, d.sc, rs, nullptr, 0, out);
+      q.wait_and_throw();
+    }
+    std::vector<int32_t> seln(M), sel(static_cast<size_t>(M) * 512);
+    std::vector<uint16_t> at(static_cast<size_t>(M) * s.o_k()), o(static_cast<size_t>(M) * H);
+    q.memcpy(seln.data(), rs.sel_n, M * 4ull).wait();
+    q.memcpy(sel.data(), rs.sel, sel.size() * 4).wait();
+    q.memcpy(at.data(), rs.attn, at.size() * 2).wait();
+    q.memcpy(o.data(), out, o.size() * 2).wait();
+    const int bl = (M - 1) / B * B;
+    std::vector<uint32_t> sk(static_cast<size_t>(M - bl) * stride);
+    q.memcpy(sk.data(), rs.score, sk.size() * 4).wait();
+    uint64_t h[4] = {fnv(seln.data(), seln.size() * 4), 0, fnv(at.data(), at.size() * 2), fnv(o.data(), o.size() * 2)};
+    h[1] = 1469598103934665603ull;
+    for (int r = 0; r < M; ++r) h[1] = fnv(sel.data() + static_cast<size_t>(r) * 512, std::max(0, std::min(seln[r], 512)) * 4ull, h[1]);
+    h[0] = 1469598103934665603ull;
+    for (int r = bl; r < M; ++r) h[0] = fnv(sk.data() + static_cast<size_t>(r - bl) * stride, ((pos0 + r + 1) / 4) * 4ull, h[0]);
+    if (print) {
+      std::printf("pfbench XEN_QSA_PFSEL=%d, %d rows at %d (ms per 4,096 rows):", mode, M, pos0);
+      double sum = 0;
+      for (int st = 0; st < static_cast<int>(k::QsaStage::kCount); ++st) {
+        std::printf(" %s %.2f", k::qsa_stage_name(static_cast<k::QsaStage>(st)), trace.ms(st) * per);
+        sum += trace.ms(st) * per;
+      }
+      std::printf(" = %.2f | hashes: last batch's score %016llx, sel %016llx, attn %016llx, out %016llx\n", sum, (unsigned long long)h[0], (unsigned long long)h[1],
+                  (unsigned long long)h[2], (unsigned long long)h[3]);
+      std::fflush(stdout);
+    }
+    if (mode == 0) std::copy(h, h + 4, ref);
+    else same = same && std::equal(h, h + 4, ref);
+  }
+  if (env) setenv("XEN_QSA_PFSEL", keep.c_str(), 1);
+  else unsetenv("XEN_QSA_PFSEL");
+  char what[200];
+  std::snprintf(what, sizeof what, "qsa_rows %d rows at %d%s: XEN_QSA_PFSEL=1 gives the same score keys, selection, o_proj input and out as 0, bit for bit", M, pos0,
+                ties ? " (most keys tie)" : "");
+  expect(same, what);
+  free_card(f, d);
+  return same;
+}
+int pfbench(int pos0, int M, int iters, bool ties) {
+  const auto loader = xenithium::l0::Loader::open();
+  xenithium::Fabric f(loader, {0});
+  return pf_compare(f, pos0, M, iters, true, ties) ? 0 : 1;
+}
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "pfbench") {
+    try {
+      int rc = 0;
+      for (int i = 2; i < argc; ++i) {  // pfbench pos[:rows[:iters]] ...
+        int pos = 0, rows = 4096, iters = 2, ties = 0;
+        std::sscanf(argv[i], "%d:%d:%d:%d", &pos, &rows, &iters, &ties);
+        rc |= pfbench(pos, rows, iters, ties != 0);
+      }
+      return rc;
+    } catch (const std::exception &e) {
+      std::printf("[FAIL] exception: %s\n", e.what());
+      return 1;
+    }
+  }
   if (argc > 1 && std::string(argv[1]) == "bench") {
     try {
       return bench(argc > 2 ? std::atoi(argv[2]) : 400, argc > 3 ? std::atoi(argv[3]) : 4600);
@@ -2012,6 +2149,8 @@ int main(int argc, char **argv) {
       const Model q4i = make_int_model(2048, 33, 16);
       test_rows(f, q4i, k::QsaKv::i8, 2000, 300, "Qwen4 integer data,");
       test_rows(f, q4i, k::QsaKv::i8v4, 2000, 300, "Qwen4 integer data,");
+      for (const int p : {2100, 65500, 140000}) pf_compare(f, p, p == 2100 ? 300 : 129, 1, false);  // XEN_QSA_PFSEL's bits
+      pf_compare(f, 140000, 66, 1, false, true);
       const char *only = std::getenv("XEN_TEST_QSA_Q4");
       if (only && std::string(only) == "only") {
         std::printf("%s: %d failure(s) (XEN_TEST_QSA_Q4=only: the other cases skipped)\n", g_failures ? "FAILED" : "OK", g_failures);

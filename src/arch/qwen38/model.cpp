@@ -595,6 +595,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.cand_key = static_cast<uint32_t *>(dev(B * 16 * k::kQsaTopBlocks * 4));
         r.cand_id = static_cast<int32_t *>(dev(B * 16 * k::kQsaTopBlocks * 4));
         r.cand_n = static_cast<int32_t *>(dev(B * 16 * 4));
+        r.gmax = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_)) / 64 * B * 4));
         r.part = static_cast<float *>(dev(k::qsa_part_floats(qs_.shape_of(c)) / k::kQsaRows * B * 4));
         if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
           const int RR = static_cast<int>(rr);
