@@ -24,11 +24,20 @@ namespace xenithium::kernels {
 // byte e / 4); scales [k / 128][n]. k % 128 == 0.
 enum class DenseKind : uint8_t { bf16, i8, i2 };
 
+// How dense_gemm's 1-8-row calls (the decode steps of one or two streams) load the weights. keep: through L2 (L1 and L2
+// cached). stream: past L2 (L1 cached, L2 uncached), for a matrix a decode step reads once among far more bytes of other
+// weights than the 24 MiB L2 holds: its lines then no longer evict the data the step re-reads from L2 (qwen38 TP4: a
+// 1-row step -2.0 %, a 4-row step -2.5 %, 8 rows -2.8 %). Not for a matrix whose prefetched lines L1 cannot hold until
+// they are used (qwen38's lm_head read slower past L2). The same values either way; 9+ rows always load through L2
+// (the many-row forms read slower past L2).
+enum class DenseL2 : uint8_t { keep, stream };
+
 struct DenseWeights {
   const void *w = nullptr;        // packed tiles
   const float *scale = nullptr;   // int8: one fp32 per output row; i2: [k / 128][n]; bf16: null
   DenseKind kind = DenseKind::bf16;
   int n = 0, k = 0;
+  DenseL2 l2 = DenseL2::keep;
   bool valid() const {
     return w && n > 0 && k > 0 && n % 16 == 0 && k % 16 == 0 && (kind == DenseKind::bf16 || scale) && (kind != DenseKind::i2 || k % 128 == 0);
   }
@@ -41,6 +50,11 @@ struct DenseWeights {
     }
   }
 };
+// The same matrix, its 1-8-row loads past L2 (DenseL2::stream).
+[[nodiscard]] inline DenseWeights streamed(DenseWeights w) {
+  w.l2 = DenseL2::stream;
+  return w;
+}
 
 // W8A8 prefill (pf_dense.hpp): the caller-owned scratch of a many-row GEMM's int8 activations, q
 // [m][k] int8 (row stride k) and s = the fp32 group scales, group-major [ceil(k / 128)][pf_a8_ld(m)] (the

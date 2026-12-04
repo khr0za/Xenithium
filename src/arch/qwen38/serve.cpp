@@ -65,6 +65,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
+  mo.decode_wire_bf16 = o.decode_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -96,6 +97,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     // draft trees (XEN_DRAFTER_TREE / _SEQS); chains beside the MTP layer (its pass 1 writes KV over the verify's rows)
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
+    mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
@@ -188,6 +190,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
 
 class Backend final : public serve::Backend {
  public:
+  // 53df6d5d (lead 08:51 UTC): the server never read the wire error words, so a mailbox timeout gave NaN with no log
+  // line. Print them once at exit (sticky words, OR of both cards; 0 = none), so each bench row can be judged.
+  ~Backend() override {
+    try {
+      if (model_) std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout)\n", model_->wire_errors());
+    } catch (...) {
+      std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
+    }
+  }
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
     if (o_.drafter != 0 && !o_.drafter_model.empty()) o_.mtp_depth = 7;  // DFlash drafts its block - 1 (the adapter caps it)
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))
@@ -265,6 +276,7 @@ class Backend final : public serve::Backend {
     const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
+    serve::log_warm_up_wire_errors(m.wire_errors());
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
     // tokens (131,072, ...) does not record them. Bucket by bucket, ascending, while the tighter card keeps
     // kGraphVramFloorGiB free: the graphs hold VRAM outside the placement budget. Buckets past the floor record on

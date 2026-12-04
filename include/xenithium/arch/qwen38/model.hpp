@@ -225,6 +225,7 @@ struct ModelOptions {
   double dflash_tree_cut = 0;
   int dflash_tree_seqs = 1;
   double dflash_tree_temp = 1.5;
+  arch::DFlashOptions::TreeNoise dflash_tree_noise = arch::DFlashOptions::TreeNoise::off;  // DFlashOptions::tree_noise
   // The target state a feature is (the capture point): 0 = the completed output of layer id (the multi-stream residual
   // right after layer id + 1's attention mixer combined it), 1 = one layer earlier (after layer id's attention mixer).
   // The checkpoint's features are completed, zero-based layer outputs: 0.
@@ -257,6 +258,9 @@ struct ModelOptions {
   // and a row's bits must not depend on the call size). A numerics change (KL-gated); false = fp32 partials. Server
   // `--prefill-wire` (qwen38's auto = fp32).
   bool prefill_wire_bf16 = false;
+  // The decode's two-card sums (GDN, QSA, MoE combine) on the bf16 wire (PairWire::bf16 / MoeWire::bf16): half the
+  // link bytes per exchange. A numerics change: opt-in, false = fp32 partials. Server `--decode-wire` (auto = fp32).
+  bool decode_wire_bf16 = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget
@@ -666,6 +670,7 @@ class Model {
     double span[kMaxCards] = {};             // first -> last stamp per step
     double moe[kMaxCards][4] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
     double qsa[kMaxCards][static_cast<int>(kernels::QsaStage::kCount)] = {};  // [card][stage] QSA (kernels::qsa_stage_name)
+    double gdn[kMaxCards][4] = {};           // [card] GDN: qkvz | core | out | all-reduce
     int launches[kMaxCards][StepProfile::kParts] = {};  // [card][part] in the last replayed graph (its nodes; the stamps excluded)
     double ghz = 0;                          // the GPU timestamp clock (card 0, mean over the steps)
   };
@@ -701,8 +706,13 @@ class Model {
   void multi_hidden(int rows, std::vector<uint16_t> &out);
   // Do the two cards hold bit-identical residuals and final-mixer outputs now?
   bool cards_agree();
-  // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
+  // Mailbox timeouts on any wire (pick, pair sums, MoE, the drafter's << 4), OR over the cards; 0 = none.
   uint32_t wire_errors();
+  // After a call's sync: a set wait error word (comm/wait_bound.hpp, the PLE rows' words too) -> drain the cards, put
+  // the mailboxes back (Fabric::mail_restore) and throw core::WaitTimeout naming the call. No error: nothing.
+  void check_waits(const char *call);
+  // Calls that met a timed-out wait since the load.
+  int wait_recoveries() const { return wait_recoveries_; }
 
   // The last step's routing (card 0's records; both cards route identically): ids
   // [layer][rows][topk], global expert ids, descending weight.
@@ -721,6 +731,7 @@ class Model {
     double busy_us = 0;
   };
   MoeCpuStats moe_cpu_stats() const;
+  void cold_map_check() const;  // XEN_COLD_MAP: throws after a timed-out CPU wait or host stage (no fallback on the card)
   void set_learning(bool on);
   void save_ranking();
 
@@ -865,6 +876,7 @@ class Model {
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending
   void pf_lane_sum(int lane);                    // the lane's pending sum, each card's own rows
+  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other cards (two or four cards)
   // each card's own rows of the lane to the other cards; written: per card the event of its last kernel that writes them
   // (empty = the copies follow everything on the card's queue so far)
   void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {});
@@ -896,6 +908,7 @@ class Model {
   // The step's PLE rows are read while it runs (kernels::ple_wait_rows): pinned words [0] the step's number (before the
   // submission), [16] the number published after the rows, [32 + 16 c] card c's timeout flag
   uint32_t *ple_words_ = nullptr;
+  int wait_recoveries_ = 0;
   uint32_t ple_seq_ = 0;
   int64_t bound_bucket(int64_t need) const;  // the QSA grid bound a graph is recorded for (>= need)
   void load_mtp(const std::string &dir);
@@ -1115,12 +1128,15 @@ class Model {
   uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
-  static constexpr int kDecStampWords = 1024;
+  static constexpr int kDecStampWords = 2048;
   // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts
-  // (kMarkMoe - j, j < kMoeStamped) and the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped).
+  // (kMarkMoe - j, j < kMoeStamped), the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped)
+  // and the GDN layer's qkvz | core | out (kMarkGdn - j, j < kGdnStamped).
   static constexpr int kMoeStamped = 3;
   static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
+  static constexpr int kGdnStamped = 3;
+  static constexpr int kMarkGdn = kMarkQsaLast - 1, kMarkGdnLast = kMarkGdn - (kGdnStamped - 1);
   bool dsprof_ = false;
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
@@ -1150,6 +1166,11 @@ class Model {
   std::unique_ptr<model::RouteRecord> rec_;
   // the CPU path per card (the pool reads the link's host buffers: destroyed before them)
   bool cpu_on_ = false, cpu_timeout_seen_ = false;
+  // XEN_COLD_MAP=1: the cold experts stay in a file map of the baked blobs (ExpertStoreOptions::cold_map), not in pinned
+  // host memory. Every decode read of one goes to the CPU path (no fallback on the card), every prefill read through the
+  // host stage (MoeRowsScratch::hs_mail), every lend copy through lend_bounce_.
+  bool cold_map_ = false;
+  uint8_t *lend_bounce_[kMaxCards] = {};
   kernels::MoeCpuLink cpu_link_[kMaxCards];
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[kMaxCards];
   void setup_moe_cpu(const ModelOptions &opt);

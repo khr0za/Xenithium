@@ -8,7 +8,9 @@
 #include <sycl/sycl.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "xenithium/rt/l0.hpp"
@@ -49,7 +51,26 @@ class Fabric {
   // device is lost. Mailboxes only: peer residency may mirror the buffer
   // into host RAM (compute-runtime #968), so keep these small.
   void *alloc_mailbox(size_t r, size_t bytes);
-  void release(void *ptr) { ctx_.free(ptr); }
+  // Readies device memory of rank r (from alloc, at least kPeerCopyReadyBytes) for copies that the other ranks' queues
+  // make into it (the four-card copy path, kernels/comm/wire.hpp). The first copy a card makes into another card's
+  // plain allocation has the runtime export it, import and bind it on the copying card, and the host blocks until the
+  // owner card's queue is idle; in a step the owner is then spinning on that copy's own flag, so the exchange waits out
+  // its spin limit and reports a timeout (measured: a 1,000 ms submit, the owner's wait limit, on the first copy of
+  // each buffer). Here every other card copies kPeerCopyReadyBytes out of p and back while the queues are idle, so the
+  // step's copies find p mapped (one 64-byte copy each way took 0.2-1.2 ms). p keeps its contents; it must have no
+  // write pending on another queue than rank r's compute queue (that one is waited).
+  void ready_for_peer_copies(size_t r, void *p) { ready_for_peer_copies(r, std::span<void *const>(&p, 1)); }
+  // The same for several buffers of rank r: one wait for its queue, one line and one wait per other rank.
+  void ready_for_peer_copies(size_t r, std::span<void *const> ps);
+  static constexpr size_t kPeerCopyReadyBytes = 64;  // one cache line
+  void release(void *ptr);
+  // The mailbox regions after a wait timeout. A card that gives up empties its slot, and the peer's late message then
+  // lands in it: the next take on that slot reads an old message. mail_seal() keeps the contents of every region that has
+  // none kept yet (call it with the cards idle, after the load's fills); mail_restore() writes them back (cards idle).
+  // Valid because between two calls a mailbox holds its load contents again (every slot emptied) or flag lines whose
+  // sequence numbers are never 0. A region that holds one 32-bit value keeps only that value.
+  void mail_seal();
+  void mail_restore();
 
   // Driver's answer, not a promise: a peer copy across VMM blocks can still hang
   // (compute-runtime #995), which is exactly what the probe is for.
@@ -66,6 +87,14 @@ class Fabric {
   l0::Context ctx_;
   std::vector<sycl::queue> compute_;
   std::vector<l0::Queue> copy_;
+  struct MailRegion {
+    void *ptr = nullptr;
+    size_t bytes = 0;
+    bool sealed = false;
+    uint32_t fill = 0;           // uniform contents (image empty)
+    std::vector<uint8_t> image;  // otherwise
+  };
+  std::vector<MailRegion> mail_;
 };
 
 }  // namespace xenithium

@@ -138,13 +138,24 @@ class StepModelAdapter final : public core::StepModel {
   static constexpr double kDfPassMs = 1.6, kDfCtxMs = 0.05;  // a DFlash pass / a deferred context pass
   // For A/B gates (probe serve --two-deep 1): 2 sequences at MTP-3 each in the 8-row shape.
   void set_two_deep(bool on) { two_deep_ = on; }
-  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
+  // (the drafter's waits checked after its passes: Model::check_waits)
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
+    auto d = first_drafts_run(slot, first, depth, sequences);
+    m_.check_waits("draft");
+    return d;
+  }
+  std::vector<int32_t> first_drafts_run(int slot, int32_t first, int depth, int sequences);
   // DFlash draft trees (ModelOptions::dflash_tree; the QSA / PLE / GDN tree rows verify them at any context: the
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
   void verify(const std::vector<SpecSeg> &segs) override;
-  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    auto d = accept_run(a);
+    m_.check_waits("draft");
+    return d;
+  }
+  std::vector<std::vector<int32_t>> accept_run(const std::vector<SpecAccept> &a);
   int32_t prefill_pick() override;
   void prefill_logits(std::vector<float> &row) override;
   void step(const std::vector<int> &slots, const int32_t *tokens) override;

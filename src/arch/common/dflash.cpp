@@ -1,4 +1,5 @@
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/dspine_head.hpp"
 
@@ -154,6 +155,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   const int C = static_cast<int>(fab.size());
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("dflash: runs on one card (TP1), two (TP2) or four (TP4)");
   if (opt.slots < 1 || opt.slots > k::kMaxSegs) throw std::invalid_argument("dflash: slots 1..64");
+  if (opt.tree_noise == DFlashOptions::TreeNoise::always && cfg_.kind != DFlashConfig::Kind::dspine)
+    throw std::invalid_argument("dflash: tree noise (--drafter-tree-noise on) scores DSpine trees; " + dir + " is a DFlash 2 drafter");
   if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && static_cast<int>(tcfg.lm.size()) != C))
     throw std::invalid_argument("dflash: the target's embedding table (or gather) and lm_head rows per card");
   if (cfg_.hidden != tcfg.hidden || cfg_.vocab != tcfg.vocab || cfg_.target_layers_total != tcfg.layers)
@@ -311,7 +314,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     q.memset(cd.attn, 0, R * hq_ * D * 2);
     q.memset(cd.h, 0, R * ipc_ * 2);
     q.memset(cd.rec, 0, k::kMaxSegs * k::kSegRec * 4);
-    cd.wire.error = static_cast<uint32_t *>(dev(64));
+    cd.wire.error = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 64));  // wait_check.hpp
+    cd.mem.push_back(cd.wire.error);
     q.memset(cd.wire.error, 0, 64);
     if (C > 1) {  // TP1: no wire (the sums are the card's own partials, the top-k its own list)
       const size_t tw_words = C == 4 ? k::kDfTopkWireWords4 : k::kDfTopkWireWords;  // two hops at four cards
@@ -426,6 +430,12 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       cd.own_share.mail.card = c;
       cd.own_share.copy.flags.lines = share_lines;
       cd.own_share.copy.flags.count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes, false));
+    }
+    // Every buffer the peers' copies land in (the sums' receive buffers, the shared outputs), mapped on them now: a
+    // pass's first copy into an unmapped one stalls until the owner's wait times out (Fabric::ready_for_peer_copies).
+    for (int c = 0; c < C; ++c) {
+      const Card &cd = cards_[static_cast<size_t>(c)];
+      fab.ready_for_peer_copies(static_cast<size_t>(c), std::array<void *, 4>{recv[static_cast<size_t>(c)], cd.t, cd.mix, cd.mlp});
     }
   }
   host_ = static_cast<int32_t *>(fab.alloc_host(kHostWords * 4));
@@ -645,6 +655,19 @@ const char *const *DFlash::stage_names() {
   return n;
 }
 
+namespace {
+// ds_tree's noise for a DFlashOptions::tree_noise mode over the segments' records
+k::DsTreeNoise ds_tree_noise(DFlashOptions::TreeNoise mode, const k::DraftNoiseRec *rec) {
+  switch (mode) {
+    case DFlashOptions::TreeNoise::off: return {};
+    case DFlashOptions::TreeNoise::always: return {rec};
+    case DFlashOptions::TreeNoise::by_temperature:  // core::Sampler's inv_t is 1.0f / T: equal at T = the bound
+      return {rec, 1.0f / static_cast<float>(kTreeNoiseFromTemperature)};
+  }
+  return {};
+}
+}  // namespace
+
 // Every GPU operation of a pass (pass() fills the pinned words first). Recorded into graphs, or run directly with
 // DFlashOptions::profile (each stage waited and timed).
 void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree) {
@@ -810,7 +833,8 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       const k::DsTail tail{cd.res, H, eps, cd.brms, cd.bmsg};
       if (tree > 0)  // DSpine's best-first tree
         k::ds_tree(q, ns, block_rows, cd.keys, cd.bpacked, cd.tsv, cd.tg, cd.bbias, tail, sub_k_, sub_s0_, tree, static_cast<float>(opt_.tree_cut), cd.drafts,
-                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.5)));  // DSpine's auto 1.5
+                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.5)),  // DSpine's auto 1.5
+                   ds_tree_noise(opt_.tree_noise, cd.noise));
       else
         k::ds_select(q, ns, block_rows, cd.keys, cd.bpacked, cd.tsv, cd.tg, cd.bbias, tail, sub_k_, sub_s0_, cd.drafts, cd.noise);
     } else {
@@ -851,9 +875,9 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the pinned words of the last pass are free
   const auto t0 = std::chrono::steady_clock::now();
   // A tree for one greedy sequence (DFlash 2's selector or DSpine's), or a tree per segment for steps of up to tree_seqs
-  // sequences. Sampled segments draft the same tree (their noise unused: the engine walks the tree with the sampler's
-  // draws). The tree holds at most the step's depth (block_rows - 1 drafts): a best-first tree of that budget, not the
-  // preorder prefix of a larger one (several sequences draft shallower blocks).
+  // sequences. Sampled segments draft the same tree (the engine walks it with the sampler's draws); with
+  // DFlashOptions::tree_noise (DSpine) their tree scores also carry those draws. The tree holds at most the step's depth (block_rows - 1 drafts):
+  // a best-first tree of that budget, not the preorder prefix of a larger one (several sequences draft shallower blocks).
   const int tree = opt_.tree > 0 && std::max(ns, step_seqs) <= std::max(1, opt_.tree_seqs) && block_rows >= 2
                        ? std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1})
                        : 0;
@@ -1092,11 +1116,7 @@ void DFlash::flush(int slot, int m) {
 uint32_t DFlash::wire_error() {
   uint32_t e = 0;
   for (size_t c = 0; c < cards_.size(); ++c) {
-    uint32_t v = 0;
-    uint32_t v2[2] = {0, 0};
-    fab_.compute(c).memcpy(v2, cards_[c].wire.error, 8).wait();
-    v = (v2[0] ? 1u : 0u) | (v2[1] ? 2u : 0u);
-    e |= v;
+    e |= (k::wait_error(cards_[c].wire.error) ? 1u : 0u) | (k::wait_error(cards_[c].wire.error + 1) ? 2u : 0u);
   }
   return e;
 }

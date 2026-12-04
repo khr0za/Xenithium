@@ -6,17 +6,17 @@
 namespace xenithium::kernels {
 
 sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows,
-                            const gqa_bf16 *qb, float *part, int ns, int rm, bool pf, bool tree) {
+                            const gqa_bf16 *qb, float *part, int ns, int rm, bool pf, bool tree, int mt) {
   using namespace gqa_detail;
   const bool i8 = s.kv == QsaKv::i8;
   if (s.kv == QsaKv::i8v4) {  // int8-v4 KV, grp 6 at head_dim 256 (the dense 27B)
     if (s.grp() != 6 || s.head_dim != 256) throw std::invalid_argument("gqa_attn_seg_xl: int8-v4 KV is built for 6 q heads per kv head at head_dim 256");
-#define XEN_V4(RM, QK, LO) return attn_seg<QsaKv::i8v4, 6, RM, 1, false, 256, QK, LO>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+#define XEN_V4(RM, QK, LO) return attn_seg<QsaKv::i8v4, 6, RM, 1, false, 256, QK, LO>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
     if (!s.dec_exact()) {
       // tree steps on int8-fast: the tree instance on 2- / 4-row groups (same as int8 KV)
       if (tree && s.dec_qk == 1 && !s.dec_p_lo && (rm == 2 || rm == 4)) {
-        if (rm == 2) return attn_seg<QsaKv::i8v4, 6, 2, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
-        return attn_seg<QsaKv::i8v4, 6, 4, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+        if (rm == 2) return attn_seg<QsaKv::i8v4, 6, 2, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
+        return attn_seg<QsaKv::i8v4, 6, 4, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
       }
 #define XEN_V4N(RM)                          \
   if (rm == RM) {                            \
@@ -33,8 +33,8 @@ sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const G
     }
     // exact trees on 2- / 4-row groups: the tree instance, int4 V + its bf16 scales
     if (tree && (rm == 2 || rm == 4)) {
-      if (rm == 2) return attn_seg<QsaKv::i8v4, 6, 2, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
-      return attn_seg<QsaKv::i8v4, 6, 4, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+      if (rm == 2) return attn_seg<QsaKv::i8v4, 6, 2, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
+      return attn_seg<QsaKv::i8v4, 6, 4, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
     }
     if (rm == 1) XEN_V4(1, 0, true)
     if (rm == 2) XEN_V4(2, 0, true)
@@ -47,16 +47,16 @@ sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const G
     // tree steps on int8-fast run the tree instance on the served row groups, as the exact
     // numerics below (side rows in work-groups of their own); the other modes keep the side rows' units in the row group
     if (tree && i8 && s.dec_qk == 1 && !s.dec_p_lo && (rm == 2 || rm == 4)) {
-      if (rm == 2) return attn_seg<QsaKv::i8, 6, 2, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
-      return attn_seg<QsaKv::i8, 6, 4, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+      if (rm == 2) return attn_seg<QsaKv::i8, 6, 2, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
+      return attn_seg<QsaKv::i8, 6, 4, 1, false, 256, 1, false, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
     }
 #define XEN_SEGN(RM)                                                                                                           \
   if (rm == RM) {                                                                                                              \
-    if (!i8) return attn_seg<QsaKv::bf16, 6, RM, 1, false, 256, 0, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf); \
-    if (s.dec_qk == 0) return attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 0, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf); \
-    if (s.dec_qk == 2) return attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 2, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf); \
-    return s.dec_p_lo ? attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 1, true>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf)      \
-                      : attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 1, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);    \
+    if (!i8) return attn_seg<QsaKv::bf16, 6, RM, 1, false, 256, 0, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt); \
+    if (s.dec_qk == 0) return attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 0, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt); \
+    if (s.dec_qk == 2) return attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 2, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt); \
+    return s.dec_p_lo ? attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 1, true>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt)      \
+                      : attn_seg<QsaKv::i8, 6, RM, 1, false, 256, 1, false>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);    \
   }
     XEN_SEGN(1)
     XEN_SEGN(2)
@@ -67,15 +67,15 @@ sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const G
   // tree steps on the served row groups (2 / 4 rows) run the tree instance
   // (side rows in work-groups of their own); other groups keep the side rows' units in the row group (TR 0)
   if (tree && s.grp() == 6 && s.head_dim == 256 && (rm == 2 || rm == 4)) {
-    if (rm == 2) return i8 ? attn_seg<QsaKv::i8, 6, 2, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf)
-                           : attn_seg<QsaKv::bf16, 6, 2, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
-    return i8 ? attn_seg<QsaKv::i8, 6, 4, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf)
-              : attn_seg<QsaKv::bf16, 6, 4, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+    if (rm == 2) return i8 ? attn_seg<QsaKv::i8, 6, 2, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt)
+                           : attn_seg<QsaKv::bf16, 6, 2, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
+    return i8 ? attn_seg<QsaKv::i8, 6, 4, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt)
+              : attn_seg<QsaKv::bf16, 6, 4, 1, false, 256, 0, true, 1>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
   }
 #define XEN_SEG(G, RM, D)                                                                                                \
   if (s.grp() == G && rm == RM && s.head_dim == D)                                                                       \
-    return i8 ? attn_seg<QsaKv::i8, G, RM, 1, false, D>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf)             \
-              : attn_seg<QsaKv::bf16, G, RM, 1, false, D>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf);
+    return i8 ? attn_seg<QsaKv::i8, G, RM, 1, false, D>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt)             \
+              : attn_seg<QsaKv::bf16, G, RM, 1, false, D>(q, s, rows, c, rec, stride, seg_rows, qb, part, ns, nullptr, nullptr, pf, mt);
   XEN_SEG(6, 1, 256)
   XEN_SEG(6, 2, 256)
   XEN_SEG(6, 4, 256)

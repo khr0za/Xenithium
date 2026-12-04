@@ -25,7 +25,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
       const std::string L = std::string(kPrefix) + "layers." + std::to_string(l) + ".mlp.";
       kernels::MoeWeights w;
       const auto &r = dense.at(c, L + "gate.weight");
-      w.router = r.dense();
+      w.router = kernels::streamed(r.dense());  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
       w.shared_gu = dense.at(c, L + "shared_expert.gate_proj.weight").dense();
       w.shared_down = dense.at(c, L + "shared_expert.down_proj.weight").dense();
       w.blob = blob;

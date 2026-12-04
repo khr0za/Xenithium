@@ -26,6 +26,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/core/wait_timeout.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -721,6 +722,7 @@ class FakeModel final : public core::StepModel {
   }
   std::vector<int> held_pages_;
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
+    maybe_timeout({s});
     if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s)) ++errors;
     auto &h = hist_[static_cast<size_t>(s)];
     check_resume(s, t[0]);
@@ -760,6 +762,29 @@ class FakeModel final : public core::StepModel {
   // Split prefill calls: split_layers > 0 enables them; the call commits (as prefill) when
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
+  // A gate for tests that must act at a known point, not after a sleep: hold_part = n holds the engine thread in the
+  // n-th prefill_advance (split_parts == n), hold_step in the next decode step or verify. wait_held() waits until the
+  // engine thread holds; release() lets it go on. Each hold fires once.
+  std::atomic<int> hold_part{0};
+  std::atomic<bool> hold_step{false};
+  std::mutex gate_mu_;
+  std::condition_variable gate_cv_;
+  bool holding_ = false;
+  void gate_hold() {
+    std::unique_lock<std::mutex> lk(gate_mu_);
+    holding_ = true;
+    gate_cv_.notify_all();
+    gate_cv_.wait(lk, [&] { return !holding_; });
+  }
+  bool wait_held(double s = 20) {
+    std::unique_lock<std::mutex> lk(gate_mu_);
+    return gate_cv_.wait_for(lk, std::chrono::duration<double>(s), [&] { return holding_; });
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(gate_mu_);
+    holding_ = false;
+    gate_cv_.notify_all();
+  }
   int prefill_layers() const override { return split_layers; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0) ++errors;
@@ -774,6 +799,7 @@ class FakeModel final : public core::StepModel {
   bool prefill_advance(int layers) override {
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
+    if (const int h = hold_part.load(); h > 0 && split_parts == h && hold_part.exchange(0) == h) gate_hold();
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
     if (!many_.empty() && pend_done_ > 0 && layers >= split_layers) ++merge_rushed;  // run to its end mid-call
     pend_steps_ = steps;
@@ -920,6 +946,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void step(const std::vector<int> &slots, const int32_t *t) override {
+    maybe_timeout(slots);
     std::set<int> u(slots.begin(), slots.end());
     if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
     for (const auto &mb : many_) errors += u.count(mb.slot) > 0;  // a step on a member of the pending call
@@ -937,6 +964,7 @@ class FakeModel final : public core::StepModel {
     held_ = picks_;
     max_batch = std::max(max_batch, static_cast<int>(slots.size()));
     ++steps;
+    if (hold_step.exchange(false)) gate_hold();
     if (step_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
   }
   void picks(int rows, int32_t *out) override {
@@ -1051,6 +1079,11 @@ class FakeModel final : public core::StepModel {
     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
   }
   void verify(const std::vector<SpecSeg> &segs) override {
+    {
+      std::vector<int> ss;
+      for (const auto &g : segs) ss.push_back(g.slot);
+      maybe_timeout(ss);
+    }
     many_pick_.clear();  // the head is the step's now
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
@@ -1113,6 +1146,7 @@ class FakeModel final : public core::StepModel {
     one_row_verifies += sr == 1;
     if (verify_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(verify_us + verify_us_row * rows));
     ++steps;
+    if (hold_step.exchange(false)) gate_hold();
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
     if (on_accept) on_accept();
@@ -1161,6 +1195,30 @@ class FakeModel final : public core::StepModel {
   // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call)
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
+  // core::WaitTimeout (a two-card wait timed out: the TP2 models' check_waits) at these model calls (prefill, step and
+  // verify calls counted together from 1), or at every call while timeout_all; the call's slots keep a wrong token first
+  // (a state the engine must not reuse)
+  std::set<int> timeout_calls;
+  std::atomic<bool> timeout_all{false};
+  int calls_n = 0, timeouts = 0;
+  void maybe_timeout(const std::vector<int> &slots) {
+    ++calls_n;
+    if (!timeout_all && !timeout_calls.count(calls_n)) return;
+    ++timeouts;
+    dirty_.resize(hist_.size(), false);
+    if (pend_) {  // as the TP2 models: a pending split call ends (wait_timeout.hpp)
+      pend_ = false;
+      dirty_[static_cast<size_t>(pend_slot_)] = true;
+      for (const auto &mb : many_) dirty_[static_cast<size_t>(mb.slot)] = true;
+      many_.clear();
+    }
+    for (int s : slots) {
+      hist_.at(static_cast<size_t>(s)).push_back(kWrongToken);
+      dirty_[static_cast<size_t>(s)] = true;
+    }
+    throw core::WaitTimeout("fake model: a two-card wait timed out");
+  }
+  static constexpr int32_t kWrongToken = 3;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
   struct PfCall {
@@ -1786,12 +1844,22 @@ void test_prefill_merge() {
       p.temperature = 0;
       p.max_tokens = 4000;
       e.submit(1, prompt_of(0, 6), p);
-      for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      {  // request 1 decodes
+        std::unique_lock<std::mutex> lk(c.mu);
+        c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return c.toks[1].size() >= 3; });
+      }
+      // The three prompts arrive together (the engine thread holds in a decode step), and the cancel lands a few parts
+      // into their call (the engine thread holds in its third part): no sleeps, so no timing (53df6d5d, 2026-11-30: 1
+      // failure on integ 46bc23b, 3 calls or members).
+      fm.hold_step = true;
+      fm.wait_held();
       p.max_tokens = 10;
+      fm.hold_part = fm.split_parts + 3;
       for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
-      for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
-      std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
+      fm.release();
+      fm.wait_held();
       e.cancel(3);
+      fm.release();
       {
         std::unique_lock<std::mutex> lk(c.mu);
         c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return c.fin.count(2) && c.fin.count(4); });
@@ -3988,6 +4056,88 @@ void test_kv_lend_park() {
          "kv lend pressure idle: only a sequence parked past the grace is dropped");
 }
 
+// A model call that throws core::WaitTimeout (a two-card wait timed out; the TP2 models' check_waits): the engine computes
+// every running request again (preempted: a re-prefill of prompt + output), and every output == the run without
+// timeouts, plain and with a drafter. At its kWaitTimeoutsMax-th timeout a request ends with Finish::error, and the engine
+// serves the next request. Without a KV pool (the output is not kept) a request with output ends with Finish::error, the
+// others complete as without the timeout.
+void test_wait_timeouts() {
+  const int V = kVocab, N = 6;
+  const int lens[N] = {5, 40, 17, 90, 3, 61};
+  struct Out {
+    std::map<uint64_t, std::vector<int32_t>> toks;
+    std::map<uint64_t, core::Finish> fin;
+    int errors = 0, timeouts = 0;
+    bool ok = false, next_ok = false;
+  };
+  auto run = [&](int pool_pages, int depth, std::set<int> calls, bool all) {
+    FakeModel fm(4, 256, 16, V);
+    fm.pool_pages = pool_pages;
+    fm.depth = depth;
+    fm.timeout_calls = std::move(calls);
+    fm.timeout_all = all;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    auto params = [](int i) {
+      core::SamplingParams p;
+      p.temperature = 0.0f;
+      p.ignore_eos = true;
+      p.max_tokens = 30 + 7 * i;
+      return p;
+    };
+    for (int i = 0; i < N; ++i) e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, lens[i]), params(i));
+    Out o;
+    o.ok = c.wait(N, 60);
+    if (all) {  // the stalls end: the engine serves again
+      fm.timeout_all = false;
+      e.submit(100, prompt_of(9, 20), params(0));
+      o.next_ok = c.wait(N + 1, 60);
+    }
+    e.stop();
+    o.toks = c.toks, o.fin = c.fin, o.errors = fm.errors, o.timeouts = fm.timeouts;
+    return o;
+  };
+  auto all_len = [&](const Out &o) {
+    bool ok = o.ok;
+    for (int i = 0; i < N; ++i) {
+      const auto id = static_cast<uint64_t>(i + 1);
+      ok &= o.fin.count(id) && o.fin.at(id) == core::Finish::length && o.toks.count(id) && o.toks.at(id).size() == static_cast<size_t>(30 + 7 * i);
+    }
+    return ok;
+  };
+  for (const int depth : {0, 3}) {
+    const std::string tag = std::string("wait timeouts (") + (depth ? "drafter" : "plain") + "): ";
+    const Out ref = run(128, depth, {}, false);
+    const Out got = run(128, depth, {2, 9, 30, 31, 47}, false);  // a prompt call, decode steps, two in a row
+    expect(all_len(ref) && all_len(got), tag + "every request runs to max_tokens");
+    expect(got.toks == ref.toks, tag + "every output == the run without timeouts (" + std::to_string(got.timeouts) + " timeouts)");
+    expect(got.timeouts == 5 && got.errors == 0 && ref.errors == 0, tag + "5 timeouts, no model misuse");
+  }
+  {
+    const Out o = run(128, 0, {}, true);
+    bool all_err = o.ok;
+    for (int i = 0; i < N; ++i) all_err &= o.fin.count(static_cast<uint64_t>(i + 1)) && o.fin.at(static_cast<uint64_t>(i + 1)) == core::Finish::error;
+    expect(all_err && o.errors == 0, "wait timeouts: a model call that always times out ends every request with Finish::error (" + std::to_string(o.timeouts) + " timeouts)");
+    expect(o.next_ok && o.fin.count(100) && o.fin.at(100) == core::Finish::length, "wait timeouts: then the engine serves the next request");
+  }
+  {
+    const Out ref = run(0, 0, {}, false);
+    const Out o = run(0, 0, {14}, false);  // a decode step: some requests have output then
+    int err = 0, same = 0;
+    for (int i = 0; i < N; ++i) {
+      const auto id = static_cast<uint64_t>(i + 1);
+      if (o.fin.count(id) && o.fin.at(id) == core::Finish::error) ++err;
+      else if (o.fin.count(id) && o.fin.at(id) == core::Finish::length && o.toks.count(id) && ref.toks.count(id) && o.toks.at(id) == ref.toks.at(id)) ++same;
+    }
+    expect(o.ok && err > 0 && err + same == N && o.errors == 0,
+           "wait timeouts (no KV pool): " + std::to_string(err) + " requests with output end with Finish::error, the other " + std::to_string(same) + " == without the timeout");
+  }
+}
+
 void test_kv_pool() {
   const int V = kVocab;
   const int N = 8;
@@ -4312,23 +4462,28 @@ void test_prefix_cache() {
     lp.max_tokens = 100000;
     fm.step_us = 300;
     e.submit(9, prompt_of(9, 30), lp);  // decodes beside: the next prompt runs in parts
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+      std::unique_lock<std::mutex> lk(c.mu);
+      c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return !c.toks[9].empty(); });
+    }
+    // The cancel lands inside the split call: the engine thread holds in the call's second part (of 4) until the cancel
+    // is in (no sleeps, so no timing; 53df6d5d, 2026-11-30: 1 failure in 3 runs, and again on integ 46bc23b).
+    const int parts0 = fm.split_parts;
+    fm.hold_part = parts0 + 2;
     e.submit(1, pr, p);
-    for (int k = 0; k < 400 && fm.split_parts < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    fm.wait_held();
     e.cancel(1);
+    fm.release();
     c.wait(1);
     e.submit(2, pr, p);
-    for (int k = 0; k < 2000; ++k) {
-      {
-        std::lock_guard<std::mutex> lk(c.mu);
-        if (c.fin.count(2)) break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    {
+      std::unique_lock<std::mutex> lk(c.mu);
+      c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return c.fin.count(2) > 0; });
     }
     e.cancel(9);
     c.wait(3);
     e.stop();
-    expect(fm.split_aborts >= 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
+    expect(fm.split_aborts == 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
            "prefix cache: a request cancelled inside a split call (" + std::to_string(fm.split_aborts) +
                " aborts) leaves no live state to resume; the same prompt again gives the uncancelled output");
   }
@@ -4589,31 +4744,40 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// XEN_TEST_ONLY=name,name: run only those test groups (for repeat runs of one group); unset: all
+static bool only(const char *name) {
+  const char *v = std::getenv("XEN_TEST_ONLY");
+  if (!v || !*v) return true;
+  const std::string list = std::string(",") + v + ",";
+  return list.find(std::string(",") + name + ",") != std::string::npos;
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
-  test_env_flags();
-  test_sampler();
-  test_sampler_fast();
-  test_batch_engine();
-  test_cands();
-  test_tree_spec();
-  test_early_events();
-  test_join_step();
-  test_prefill_merge();
-  test_kv_pool();
-  test_kv_lend_park();
-  test_yarn_tiers();
-  test_prefix_cache();
-  test_prefill_fit();
-  test_warm_up();
-  test_constraint(dir);
-  test_server(dir);
-  test_prefix_mark(dir);
-  test_images(dir);
-  test_responses(dir);
-  test_responses_tools(dir);
-  test_cached_usage(dir);
-  test_prepare(dir);
+  if (only("test_env_flags")) test_env_flags();
+  if (only("test_sampler")) test_sampler();
+  if (only("test_sampler_fast")) test_sampler_fast();
+  if (only("test_batch_engine")) test_batch_engine();
+  if (only("test_cands")) test_cands();
+  if (only("test_tree_spec")) test_tree_spec();
+  if (only("test_early_events")) test_early_events();
+  if (only("test_join_step")) test_join_step();
+  if (only("test_prefill_merge")) test_prefill_merge();
+  if (only("test_kv_pool")) test_kv_pool();
+  if (only("test_wait_timeouts")) test_wait_timeouts();
+  if (only("test_kv_lend_park")) test_kv_lend_park();
+  if (only("test_yarn_tiers")) test_yarn_tiers();
+  if (only("test_prefix_cache")) test_prefix_cache();
+  if (only("test_prefill_fit")) test_prefill_fit();
+  if (only("test_warm_up")) test_warm_up();
+  if (only("test_constraint")) test_constraint(dir);
+  if (only("test_server")) test_server(dir);
+  if (only("test_prefix_mark")) test_prefix_mark(dir);
+  if (only("test_images")) test_images(dir);
+  if (only("test_responses")) test_responses(dir);
+  if (only("test_responses_tools")) test_responses_tools(dir);
+  if (only("test_cached_usage")) test_cached_usage(dir);
+  if (only("test_prepare")) test_prepare(dir);
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

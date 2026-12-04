@@ -1,4 +1,5 @@
 #include "xenithium/arch/qwen35/mlp.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -27,7 +28,7 @@ Mlp::Mlp(Fabric &fab, const Config &cfg, int rows) : fab_(fab), cfg_(cfg), step_
     k.silu = static_cast<float *>(dev(static_cast<size_t>(kernels::kSiluTabSize) * 4));
     if (C > 1) {
       k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kernels::pair_wire_words(hidden_) * 4));
-      k.wire.error = static_cast<uint32_t *>(dev(64));
+      k.wire.error = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 64));
     }
   }
   for (int c = 0; c < C; ++c) {
@@ -79,7 +80,7 @@ void Mlp::reserve_rows(int rows_max, const std::vector<bf16 *> &h, const std::ve
       r.wire = {};  // run_rows reads the caller's wire at each call (its bf16 flag stays the MLP's own: fp32)
     } else if (C > 1) {
       r.wire.inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), kernels::pair_rows_wire_words(rows_max, hidden_) * 4));
-      r.wire.error = static_cast<uint32_t *>(dev(64));
+      r.wire.error = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), 64));
       r.wire.rows_max = rows_max;
       r.wire.n_max = hidden_;
     }
@@ -196,11 +197,7 @@ void Mlp::wait() {
 }
 
 uint32_t Mlp::wire_error(int c) {
-  uint32_t e = 0, f = 0;
-  if (cards_[static_cast<size_t>(c)].wire.error) fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
-  if (!rows_.empty() && rows_[static_cast<size_t>(c)].wire.error)
-    fab_.compute(static_cast<size_t>(c)).memcpy(&f, rows_[static_cast<size_t>(c)].wire.error, 4).wait();
-  return e | f;
+  return kernels::wait_error(cards_[static_cast<size_t>(c)].wire.error) | (rows_.empty() ? 0u : kernels::wait_error(rows_[static_cast<size_t>(c)].wire.error));
 }
 
 }  // namespace xenithium::arch::qwen35

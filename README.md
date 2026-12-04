@@ -163,9 +163,15 @@ sudo usermod -aG render,video "$USER"   # access to /dev/dri/renderD*; log out a
 by sha256): Intel's oneAPI repository (`apt.repos.intel.com/oneapi`) and the `kobuk-team/intel-graphics` PPA (the Level
 Zero loader `libze1` / `libze-dev`, the user-mode driver `libze-intel-gpu1` and `intel-opencl-icd`, `intel-ocloc`;
 oneDNN builds its GPU kernels through the OpenCL device, so without `intel-opencl-icd` every oneDNN call fails with
-"OpenCL device not found"). The compiler is pinned to `2026.2.0-863` and oneDNN to `2026.1.0-617`
-(`ONEAPI_VERSION=...` / `DNNL_VERSION=...` for others); the PPA keeps only its newest driver build, so the driver is
-not pinned. `scripts/install-deps.sh --runtime` installs only what running needs (SYCL runtime, oneDNN, Level Zero,
+"OpenCL device not found"). Every package these two sources provide is installed at the version the engine is tested
+with, named in `docker/deps.lock`: the compiler and SYCL runtime `2026.2.0-863`, oneDNN `2026.1.0-617`, the GPU
+compute runtime `26.35.39758.17` with `libigc2` `2.41.15`, the Level Zero loader `1.32.0`, and what they depend on.
+The script writes them as apt pins (`/etc/apt/preferences.d/xenithium-deps.pref`), so a later `apt upgrade` leaves them
+alone; delete that file to let them move again. The PPA's index keeps only its newest driver build, so a locked build
+that has left it is fetched from the PPA's file store as `.deb` files, each checked by sha256.
+`XEN_DEPS=latest scripts/install-deps.sh` installs the sources' newest versions instead, without pins; the engine is
+not tested with those. Packages of Ubuntu's own archive (cmake, ffmpeg, ...) follow the distribution.
+`scripts/install-deps.sh --runtime` installs only what running needs (SYCL runtime, oneDNN, Level Zero,
 driver, ffmpeg).
 
 `scripts/oneapi-env.sh` (sourced by the build and test scripts) sets up oneAPI from `/opt/intel/oneapi/2026.2` and its
@@ -242,9 +248,9 @@ lists; the server itself never reads it. `--models DIR` to `scripts/launch.sh` o
 ## Run with Docker Compose
 
 The image (`docker/Dockerfile`) builds the engine with the same toolchain as the host (oneAPI 2026.2 with its oneDNN,
-Level Zero and the GPU driver from the same apt sources, via `scripts/install-deps.sh`), runs the host test gates during
-the build, and ships a runtime image without the compiler. The host needs only Docker with Compose v2, the `xe` kernel
-driver and `/dev/dri`; no oneAPI.
+Level Zero and the GPU driver from the same apt sources at the same locked versions, via `scripts/install-deps.sh`),
+runs the host test gates during the build, and ships a runtime image without the compiler. The host needs only Docker
+with Compose v2, the `xe` kernel driver and `/dev/dri`; no oneAPI.
 
 ```bash
 mkdir -p .cache build/launch         # folders the containers write to (else Docker creates them owned by root)

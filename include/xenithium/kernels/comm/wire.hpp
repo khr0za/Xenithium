@@ -16,6 +16,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/rows.hpp"  // kMaxRows (kPairRows)
+#include "xenithium/kernels/comm/wait_bound.hpp"
 
 namespace xenithium::kernels {
 
@@ -110,7 +111,7 @@ struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words
   uint32_t *peer_inbox = nullptr;  // the other card's
   uint32_t *error = nullptr;       // device word, 1 after a timed-out wait
-  uint64_t wait_cycles = 2800000000ull;
+  uint64_t wait_cycles = step_wait_ticks();  // comm/wait_bound.hpp
   // The bf16 wire: each card sends bf16(p_self) and both write bf16(bf16(p_self) + bf16(p_peer))
   // (fp32 add): an all-reduce of bf16 partials, half the bytes. Both cards must agree.
   // Four cards (quad): hop 1 sends bf16(p), hop 2 the pair's fp32 sum: bf16((bf16 p0 + bf16 p1) + (bf16 p2 + bf16 p3)).
@@ -145,7 +146,7 @@ sycl::event owner_mail_init(sycl::queue &q, uint32_t *inbox, size_t words);
 struct OwnerShare {
   OwnerMail mail;             // inboxes of owner_share_words(n_max) each
   uint32_t *error = nullptr;  // device word, 1 after a timed-out wait
-  uint64_t wait_cycles = 2800000000ull;
+  uint64_t wait_cycles = step_wait_ticks();  // comm/wait_bound.hpp
   OwnerCopy copy{};           // on: shares of kOwnerCopyMinRows rows and more go by copies (the mailbox is not touched)
 };
 // buf bf16 [rows][n] on every card: this card's own rows (owner_rows) go to the other cards, their rows arrive in buf.
@@ -166,7 +167,7 @@ struct PairRowsWire {
   uint32_t *peer_inbox = nullptr;
   uint32_t *error = nullptr;
   int rows_max = 0, n_max = 0;
-  uint64_t wait_cycles = 11200000000ull;  // >= 4 s at 2.8 GHz
+  uint64_t wait_cycles = prompt_wait_ticks();  // comm/wait_bound.hpp
   bool split = false;  // see pair_reduce_rows
   const PairSplitSend *send = nullptr;  // (split only): see PairSplitSend
   // the bf16 wire (bf16(own) sent packed, bf16(own) + bf16(peer) summed in fp32), as
@@ -215,7 +216,7 @@ struct PairSplit {
   // stalls the compute queue behind the copy.
   const uint32_t *seq_tab = nullptr;
   int rows_max = 0, n_max = 0;
-  uint64_t wait_cycles = 11200000000ull;
+  uint64_t wait_cycles = prompt_wait_ticks();  // comm/wait_bound.hpp
   // Diagnostic: null, or 4 words per split sum for the waits' own spans, as
   // GT-clock cycles (rdtsc): [0, 1] the wait for the peer's partial (entry, exit), [2, 3] the wait for
   // the peer's rows (pair_split_wait). Written by the wait kernels themselves: no events, no barriers.
@@ -297,5 +298,8 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
 // rdtsc; it runs at the GT frequency, so convert with a calibration over a known span) into *at, in
 // order on q. No event or barrier is needed to read it.
 sycl::event stamp(sycl::queue &q, uint64_t *at);
+// Diagnostic: one work-item spins until the counter has moved `cycles` (the unit of every mailbox wait bound), then
+// writes the cycles it saw into *out. Its event time / cycles = the counter's rate, as the bounds see it.
+sycl::event spin_cycles(sycl::queue &q, uint64_t cycles, uint64_t *out);
 
 }  // namespace xenithium::kernels

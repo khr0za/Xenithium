@@ -33,9 +33,9 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
         return m;
       };
       if (tq.store == model::DenseSpec::Store::w4) w.qkvz4 = w4(tq, w.qkvz);
-      else w.qkvz = tq.dense();
+      else w.qkvz = kernels::streamed(tq.dense());  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
       if (to.store == model::DenseSpec::Store::w4) w.out4 = w4(to, w.out);
-      else w.out = to.dense();
+      else w.out = kernels::streamed(to.dense());
       w.a = raw("in_proj_a.weight");
       w.b = raw("in_proj_b.weight");
       w.conv = raw("conv1d.weight");

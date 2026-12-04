@@ -147,6 +147,10 @@ void log_rope_tiers(const std::vector<std::pair<int64_t, double>> &tiers);
 // The MoE servers' recorded hot-expert ranking: where it came from and where it is saved (--hot-rank FILE;
 // rec null = not recorded: no file given, or a file of another model).
 void log_ranking(const model::RouteRecord *rec, const std::string &file);
+// After the warm-up: the model's wire error words, OR-ed (0 = no cross-card wait timed out). A timed-out wait sets its
+// word and gives up, so the call goes on with what had arrived: without this line the only trace is a slow warm-up.
+// Silent at 0.
+void log_warm_up_wire_errors(uint32_t bits);
 
 // The tighter card's free VRAM (sysman) in GiB, -1 when unknown.
 double vram_free_gib(const l0::Loader &loader, const Fabric &fab);

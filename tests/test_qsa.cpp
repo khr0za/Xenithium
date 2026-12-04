@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -1880,7 +1881,123 @@ void test_every(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
   free_card(f, e);
 }
 
-int main() {
+// ---------------------------------------------------------------- bench (not a gate): test_qsa bench [iters] [position]
+// One card (card B with ZE_AFFINITY_MASK=1), model dims (24 q / 2 kv heads: the attention's 12 q heads per kv head),
+// int8-v4 KV, a 64K cache of random history. A decode step at `position` (1 and 4 rows) with the grid bound at the eager
+// position + rows, the 16,384 bucket and the 65,536 bucket (a 4K context in the server). Prints per-kernel medians (us)
+// and FNV hashes of the step's score keys, selection, attn and out: equal across bounds (a bucket changes no result)
+// and between two builds (the same bits).
+namespace {
+uint64_t fnv(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
+  const auto *b = static_cast<const uint8_t *>(p);
+  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+double ev_us(const sycl::event &e) {
+  const auto a = e.get_profiling_info<sycl::info::event_profiling::command_start>();
+  const auto b = e.get_profiling_info<sycl::info::event_profiling::command_end>();
+  return static_cast<double>(b - a) * 1e-3;
+}
+double median_of(std::vector<double> v) {
+  if (v.empty()) return 0;
+  std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+  return v[v.size() / 2];
+}
+int bench(int iters, int pos0) {
+  const auto loader = xenithium::l0::Loader::open();
+  xenithium::Fabric f(loader, {0});
+  const Model m = make_model(2560, 21);
+  constexpr int cap = 65536;
+  Card d = make_card(f, 0, m, 1, k::QsaKv::i8v4, 1, false, 7, cap);
+  auto &q = *d.q;
+  const auto &s = d.s;
+  {  // random history: K / V codes, scales 1 / 64, compressed keys and the raw-key ring N(0, 1), x N(0, 0.25)
+    const size_t P = d.pool_pages;
+    std::mt19937_64 rng(88172645463325252ull);
+    std::vector<uint8_t> kvh(P * k::qsa_page_kv_bytes(s));
+    for (auto &b : kvh) b = static_cast<uint8_t>(rng());
+    q.memcpy(d.c.k, kvh.data(), kvh.size()).wait();
+    q.memcpy(d.c.v, kvh.data(), P * k::qsa_page_v_bytes(s)).wait();
+    std::vector<float> ks(P * k::qsa_page_scale_floats(s), 1.f / 64);
+    q.memcpy(d.c.ks, ks.data(), ks.size() * 4).wait();
+    std::vector<uint16_t> vs(P * k::qsa_page_vscale_floats(s) * 2, k::bf16_bits(1.f / 64));
+    q.memcpy(d.c.vs, vs.data(), vs.size() * 2).wait();
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::mt19937 r2(3);
+    std::vector<uint16_t> kc(P * k::qsa_page_kc_elems()), ring(k::kQsaRing * 128), x(static_cast<size_t>(k::kStepRows32) * s.hidden);
+    for (auto &v : kc) v = k::bf16_bits(nd(r2));
+    for (auto &v : ring) v = k::bf16_bits(nd(r2));
+    for (auto &v : x) v = k::bf16_bits(0.5f * nd(r2));
+    q.memcpy(d.c.kc, kc.data(), kc.size() * 2).wait();
+    q.memcpy(d.c.ring, ring.data(), ring.size() * 2).wait();
+    q.memcpy(d.x, x.data(), x.size() * 2).wait();
+  }
+  q.memcpy(d.pos, &pos0, 4).wait();
+  const size_t stride = (static_cast<size_t>(cap) / k::kQsaCompress + 63) / 64 * 64;
+  std::printf("bench: one card, h 2560, 24 q / 2 kv heads, int8-v4 KV, cache %d, position %d, %d iterations\n", cap, pos0, iters);
+  std::printf("rows  bound |   prep  score select smerge   attn  merge |  mid sum (us, medians) | hashes: score, sel, attn, out\n");
+  int bad = 0;
+  for (const int R : {1, 4}) {
+    uint64_t ref[4] = {};
+    for (const int bound : {pos0 + R, 16384, 65536}) {
+      if (bound < pos0 + R) continue;  // a bucket below the position: not a bound
+      const k::QsaStep st{d.pos, bound};
+      auto run = [&] { return k::qsa_decode(q, s, R, d.x, d.w, d.c, d.rope, st, d.sc, nullptr, 0, d.out); };
+      for (int i = 0; i < 50; ++i) run();
+      q.wait_and_throw();
+      std::vector<double> t[6], mid;
+      for (int done = 0; done < iters;) {
+        std::vector<k::QsaEvents> ev;
+        for (int i = 0; i < 50 && done < iters; ++i, ++done) ev.push_back(run());
+        q.wait_and_throw();
+        for (const auto &e : ev) {
+          const sycl::event *es[6] = {&e.prep, &e.score, &e.select, &e.merge_sel, &e.attn, &e.merge};
+          double sum = 0;
+          for (int j = 0; j < 6; ++j) {
+            const double v = j == 3 && e.merge_sel == e.select ? 0.0 : ev_us(*es[j]);  // one select launch: no merge
+            t[j].push_back(v);
+            sum += v;
+          }
+          mid.push_back(sum);
+        }
+      }
+      // the step's results
+      std::vector<int32_t> seln(R), sel(static_cast<size_t>(R) * k::kQsaTopBlocks);
+      std::vector<uint32_t> sc(static_cast<size_t>(R) * stride);
+      std::vector<uint16_t> at(static_cast<size_t>(R) * s.o_k()), out(static_cast<size_t>(R) * s.hidden);
+      q.memcpy(seln.data(), d.sc.sel_n, R * 4ull).wait();
+      q.memcpy(sel.data(), d.sc.sel, sel.size() * 4).wait();
+      q.memcpy(sc.data(), d.sc.score, sc.size() * 4).wait();
+      q.memcpy(at.data(), d.sc.attn, at.size() * 2).wait();
+      q.memcpy(out.data(), d.out, out.size() * 2).wait();
+      uint64_t h[4] = {fnv(seln.data(), seln.size() * 4), 0, fnv(at.data(), at.size() * 2), fnv(out.data(), out.size() * 2)};
+      for (int r = 0; r < R; ++r) {
+        const int nb = (pos0 + r + 1) / k::kQsaCompress;
+        h[0] = fnv(sc.data() + static_cast<size_t>(r) * stride, nb * 4ull, h[0]);
+        h[1] = fnv(sel.data() + static_cast<size_t>(r) * k::kQsaTopBlocks, std::max(0, std::min<int>(seln[r], k::kQsaTopBlocks)) * 4ull, h[1]);
+      }
+      std::printf("%4d %6d | %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f | %8.2f              | %016llx %016llx %016llx %016llx\n", R, bound,
+                  median_of(t[0]), median_of(t[1]), median_of(t[2]), median_of(t[3]), median_of(t[4]), median_of(t[5]), median_of(mid),
+                  (unsigned long long)h[0], (unsigned long long)h[1], (unsigned long long)h[2], (unsigned long long)h[3]);
+      if (bound == pos0 + R) std::copy(h, h + 4, ref);
+      else if (!std::equal(h, h + 4, ref)) ++bad;
+    }
+  }
+  expect(bad == 0, "bench: the same score keys, selection, attn and out at every bound");
+  free_card(f, d);
+  return bad ? 1 : 0;
+}
+}  // namespace
+
+int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "bench") {
+    try {
+      return bench(argc > 2 ? std::atoi(argv[2]) : 400, argc > 3 ? std::atoi(argv[3]) : 4600);
+    } catch (const std::exception &e) {
+      std::printf("[FAIL] exception: %s\n", e.what());
+      return 1;
+    }
+  }
   try {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;

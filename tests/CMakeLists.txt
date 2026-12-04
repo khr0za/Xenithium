@@ -47,6 +47,10 @@ target_link_libraries(xenithium-check-trained-qsa-storage PRIVATE xenithium_arch
 add_executable(xenithium-xrv-qsa-trained-score xrv_qsa_trained_score.cpp)
 xenithium_sycl(xenithium-xrv-qsa-trained-score)
 target_link_libraries(xenithium-xrv-qsa-trained-score PRIVATE xenithium_kernels)
+# The GDN decode block's launch times and output bits on one card (synthetic weights, the servers' call shapes). Not a ctest.
+add_executable(xenithium-bench-gdn-core bench_gdn_core.cpp)
+xenithium_sycl(xenithium-bench-gdn-core)
+target_link_libraries(xenithium-bench-gdn-core PRIVATE xenithium_kernels)
 xenithium_test(gqa GPU LIBS xenithium_kernels)
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)

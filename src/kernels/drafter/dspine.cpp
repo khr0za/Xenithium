@@ -313,7 +313,7 @@ void ds_select_ref(int seg_rows, const uint64_t *keys, const float *packed, cons
 // log-softmaxed and ranked by the same expressions as the serial walk's node expansion (the same work-group shape, so
 // the same reductions and bits). DsTreePickK: one item per segment walks the best-first frontier over that table.
 sycl::event ds_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *packed, const bf16 *tsv, const bf16 *tg, const bf16 *bias,
-                    const DsTail &tail, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp) {
+                    const DsTail &tail, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp, DsTreeNoise tree_noise) {
   constexpr int kParts = 16, kItems = kDfTopK * kParts, R = kDsRank, per = R / kParts, kN = kTreeRows;
   if (segs < 1 || segs > kMaxSegs || seg_rows < 2 || seg_rows > kN || segs * seg_rows > kMaxRows || !tail.out || !tail.rms || !tail.msg || tail.hidden < 1 ||
       budget < 1 || budget >= kN)
@@ -324,6 +324,8 @@ sycl::event ds_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys
   const int slots = 1 + (D - 1) * kDfTopK;  // the candidate lists a segment's nodes can need
   const float lcut = cut > 0.f ? std::log(cut) : -std::numeric_limits<float>::infinity();
   const float tscale = inv_temp;
+  const DraftNoiseRec *noise = tree_noise.rec;
+  const float noise_inv_t_max = tree_noise.inv_t_max;
   DsTreeTab tab = ds_tree_tab(q);  // [segs][slots][16]: (the candidate's key slot, its log-probability), best first
   int32_t *tc = tab.cand;
   float *tl = tab.lp;
@@ -362,7 +364,16 @@ sycl::event ds_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys
       if (lid < kDfTopK) {
         float t = 0.f;
         for (int i = 0; i < kParts; ++i) t += part[lid * kParts + i];
-        score[lid] = (ratio * key_logit(keys[static_cast<size_t>(row) * kDfTopK + lid]) + t) * tscale;  // the tree's temperature
+        const uint64_t kl = keys[static_cast<size_t>(row) * kDfTopK + lid];
+        const float raw = ratio * key_logit(kl) + t;
+        float val = raw * tscale;  // the tree's temperature
+        if (noise && noise[s].inv_t > 0.0f && noise[s].inv_t <= noise_inv_t_max) {  // DICE: logit / T + its draw (ds_select's score)
+          const DraftNoiseRec nz = noise[s];
+          const int32_t vl = key_index(kl);
+          const int32_t tok = sub_k > 0 && vl >= sub_k ? vl - sub_k + sub_s0 : vl;
+          val = raw * nz.inv_t + util::gumbel(nz.key, nz.pos + static_cast<uint64_t>(j - 1), tok);
+        }
+        score[lid] = val;
       }
       sycl::group_barrier(it.get_group());
       if (lid < kDfTopK) {
@@ -417,8 +428,10 @@ sycl::event ds_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys
 }
 
 void ds_tree_ref(int seg_rows, const uint64_t *keys, const float *packed, const uint16_t *tsv, const uint16_t *tg, const uint16_t *bias, const uint16_t *out, int hidden,
-                 float eps, const float *rms, const uint16_t *msg, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp) {
+                 float eps, const float *rms, const uint16_t *msg, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp,
+                 DsTreeNoise tree_noise) {
   constexpr int R = kDsRank, kN = kTreeRows;
+  const DraftNoiseRec *nz = tree_noise.rec;
   const int D = seg_rows - 1;
   auto tok_of = [&](int32_t v) { return sub_k > 0 && v >= sub_k ? v - sub_k + sub_s0 : v; };
   int32_t ncand[kN] = {-1}, npar[kN] = {-1}, ndep[kN] = {0}, nnext[kN] = {0};
@@ -442,7 +455,10 @@ void ds_tree_ref(int seg_rows, const uint64_t *keys, const float *packed, const 
         a += (static_cast<double>(sigmoid_host(hbf(qr[i]) + g + bf16_value(bias[i]))) * vv - bf16_value(msg[static_cast<size_t>(j) * R + i])) *
              bf16_value(tg[static_cast<size_t>(v) * R + i]);
       }
-      sc[b] = static_cast<float>(ratio * df_key_value(kr[b]) + a) * inv_temp;
+      const float raw = static_cast<float>(ratio * df_key_value(kr[b]) + a);
+      sc[b] = raw * inv_temp;
+      if (nz && nz->inv_t > 0.0f && nz->inv_t <= tree_noise.inv_t_max)  // DICE: block row j as ds_select_ref (position pos + j - 1)
+        sc[b] = raw * nz->inv_t + util::gumbel(nz->key, nz->pos + static_cast<uint64_t>(j - 1), tok_of(v));
     }
     float mx = sc[0];
     for (int i = 1; i < kDfTopK; ++i) mx = std::fmax(mx, sc[i]);

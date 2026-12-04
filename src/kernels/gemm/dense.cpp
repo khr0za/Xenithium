@@ -1,6 +1,7 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -19,13 +20,35 @@ constexpr int kCallElems = kDenseCallElems;   // 256
 constexpr int kGroup = 128;
 constexpr int kMaxKSplit = 16, kMinItems = 512;
 
-// One 16-k call's weights as bf16 (VNNI order).
-template <DenseKind KIND>
+// Experiment switch (WP4): XEN_DENSE_PFD=N prefetches the weight groups up to N ahead in launch() (default 1: the next
+// group only). More bytes in flight per thread for the 1-thread work-groups of k split 1 (GDN qkvz). Same bits.
+inline int dense_pfd() {
+  static const int d = [] {
+    const char *v = std::getenv("XEN_DENSE_PFD");
+    const int n = v ? std::atoi(v) : 1;
+    return n < 1 ? 1 : n > 4 ? 4 : n;
+  }();
+  return d;
+}
+
+// The weight loads' cache hints: through L2 (the prefetch's default), or past it (DenseL2::stream: L1 cached, L2
+// uncached). A hinted message of 256 bf16 / int8 elements needs the 16-byte alignment property (the tiles are 512-byte
+// aligned).
+constexpr auto kThroughL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+constexpr auto kPastL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
+// The 1-8-row shapes (kernels/rows.hpp) take DenseWeights:l2; the many-row forms load through L2.
+constexpr int kStreamMaxShape = 8;
+
+// One 16-k call's weights as bf16 (VNNI order). STREAM: the load past L2.
+template <DenseKind KIND, bool STREAM = false>
 inline esimd::simd<bf16, kCallElems> load_call(const void *w, size_t elem) SYCL_ESIMD_FUNCTION {
   if constexpr (KIND == DenseKind::bf16) {
-    return esimd::block_load<bf16, kCallElems>(static_cast<const bf16 *>(w) + elem);
+    if constexpr (STREAM) return esimd::block_load<bf16, kCallElems>(static_cast<const bf16 *>(w) + elem, kPastL2);
+    else return esimd::block_load<bf16, kCallElems>(static_cast<const bf16 *>(w) + elem);
   } else {
-    const esimd::simd<int8_t, kCallElems> c = esimd::block_load<int8_t, kCallElems>(static_cast<const int8_t *>(w) + elem);
+    esimd::simd<int8_t, kCallElems> c;
+    if constexpr (STREAM) c = esimd::block_load<int8_t, kCallElems>(static_cast<const int8_t *>(w) + elem, kPastL2);
+    else c = esimd::block_load<int8_t, kCallElems>(static_cast<const int8_t *>(w) + elem);
     const esimd::simd<float, kCallElems> f = c;  // exact
     return f;
   }
@@ -34,14 +57,16 @@ inline esimd::simd<bf16, kCallElems> load_call(const void *w, size_t elem) SYCL_
 // M: the kernel's row shape (kernels/rows.hpp: 4, 8 or 16). Every row's sum is formed alone in the
 // systolic array over the same k order, so row r of an 8-row launch == row r of a 4-row one. 16 rows run
 // as two 8-row halves of one work-group (launch()).
-template <int M, DenseKind KIND, int KS, bool RQ, int MC>
+template <int M, DenseKind KIND, int KS, bool RQ, int MC, bool STREAM>
 class DenseM4;
 
 
 // RQ: the launch also runs a RotQuantJob (rot_quant.hpp, 128-blocks) in extra work-groups
 // after the GEMM's tiles: the decode MoE's x rotate + quantise rides in the router's launch.
-template <int M, DenseKind KIND, int KS, bool RQ = false, int MC = M>
+// STREAM: the weight loads and prefetches past L2 (DenseL2::stream; the 1-8-row shapes only).
+template <int M, DenseKind KIND, int KS, bool RQ = false, int MC = M, bool STREAM = false>
 sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, float *yout, RotQuantJob rq = {}) {
+  static_assert(!STREAM || M <= kStreamMaxShape, "dense: weights past L2 at the 1-8-row shapes only");
   const int n = dw.n, k = dw.k, tiles = n / kW, groups = k / kGroup, tail = (k % kGroup) / kKCall;
   const void *w = dw.w;
   const float *scale = dw.scale;
@@ -55,8 +80,9 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
   constexpr int kAcc = kM * kW;
   const size_t rq_nb = RQ ? static_cast<size_t>(rq.cols / kGroup) : 0, rq_n = RQ ? static_cast<size_t>(rq.rows) * rq_nb : 0;
   const int rq_wgs = RQ ? static_cast<int>((rq_n + KS * HS - 1) / (KS * HS)) : 0;
+  const int pfd = dense_pfd();
   return q.submit([&](sycl::handler &h) {
-    h.parallel_for<DenseM4<M, KIND, KS, RQ, MC>>(sycl::nd_range<1>(static_cast<size_t>(tiles + rq_wgs) * KS * HS, KS * HS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    h.parallel_for<DenseM4<M, KIND, KS, RQ, MC, STREAM>>(sycl::nd_range<1>(static_cast<size_t>(tiles + rq_wgs) * KS * HS, KS * HS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
       if constexpr (KS > 1) esimd::slm_init<HS * KS * kAcc * sizeof(float)>();
       const int t = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0)), half = lid / KS, part = lid % KS;
       const bf16 *x = xin + static_cast<size_t>(half) * kM * k;
@@ -76,14 +102,17 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
       esimd::simd<float, kAcc> acc(0.f);
       for (int g = g0; g < g1; ++g) {
         if constexpr (KIND != DenseKind::i2) {
-          // The next group's weight tiles into L1 / L2 while this group computes (no registers held).
-          if (g + 1 < g1) {
+          // The next group's weight tiles into L1 / L2 while this group computes (no registers held); with
+          // XEN_DENSE_PFD = d the groups up to d ahead (the first group fetches g0+1..g0+d, each later one g+d).
+          for (int gp = g == g0 ? g + 1 : g + pfd; gp <= g + pfd && gp < g1; ++gp) {
             constexpr int kEB = KIND == DenseKind::bf16 ? 2 : 1, kBytes = kDenseCalls * kCallElems * kEB;
-            const uint8_t *nb = static_cast<const uint8_t *>(w) + ((static_cast<size_t>(g) + 1) * tiles + t) * (kDenseCalls * kCallElems) * kEB;
+            const uint8_t *nb = static_cast<const uint8_t *>(w) + (static_cast<size_t>(gp) * tiles + t) * (kDenseCalls * kCallElems) * kEB;
 #pragma unroll
-            for (int j = 0; j < kBytes / 256; ++j)
-              esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nb + j * 256),
-                                            esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+            for (int j = 0; j < kBytes / 256; ++j) {
+              const uint32_t *line = reinterpret_cast<const uint32_t *>(nb + j * 256);
+              if constexpr (STREAM) esimd::prefetch<uint32_t, 64>(line, kPastL2);
+              else esimd::prefetch<uint32_t, 64>(line, kThroughL2);
+            }
           }
         }
         esimd::simd<bf16, kM * kGroup> a;
@@ -118,7 +147,7 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
             esimd::simd<bf16, kM * kKCall> at;
 #pragma unroll
             for (int r = 0; r < kM; ++r) at.template select<kKCall, 1>(r * kKCall) = a.template select<kKCall, 1>(r * kGroup + j * kKCall);
-            acc = xmx::dpas<8, kM, float, float, bf16, bf16>(acc, load_call<KIND>(w, base + j * kCallElems), at);
+            acc = xmx::dpas<8, kM, float, float, bf16, bf16>(acc, load_call<KIND, STREAM>(w, base + j * kCallElems), at);
           }
         }
       }
@@ -130,7 +159,7 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
           for (int r = 0; r < kM; ++r)
             at.template select<kKCall, 1>(r * kKCall) =
                 esimd::block_load<bf16, kKCall>(x + static_cast<size_t>(r) * k + groups * kGroup + j * kKCall);
-          acc = xmx::dpas<8, kM, float, float, bf16, bf16>(acc, load_call<KIND>(w, base + j * kCallElems), at);
+          acc = xmx::dpas<8, kM, float, float, bf16, bf16>(acc, load_call<KIND, STREAM>(w, base + j * kCallElems), at);
         }
       }
       auto store = [&](int r, esimd::simd<float, kW> v) SYCL_ESIMD_FUNCTION {
@@ -263,31 +292,39 @@ sycl::event dispatch_c(sycl::queue &q, int live, const bf16 *x, const DenseWeigh
 // the 2D A loads want a 64-byte aligned base (the row pitch, 2 k bytes, is a multiple of 32)
 bool a2d_ok(const bf16 *x) { return reinterpret_cast<uintptr_t>(x) % 64 == 0; }
 
-template <int M, DenseKind KIND, int MC = M>
+template <int M, DenseKind KIND, int MC = M, bool STREAM = false>
 sycl::event dispatch(sycl::queue &q, const bf16 *x, const DenseWeights &w, float *y, int ks) {
-  if (ks >= 32) return launch<M, KIND, 32, false, MC>(q, x, w, y);
-  if (ks >= 16) return launch<M, KIND, 16, false, MC>(q, x, w, y);
-  if (ks >= 8) return launch<M, KIND, 8, false, MC>(q, x, w, y);
-  if (ks >= 4) return launch<M, KIND, 4, false, MC>(q, x, w, y);
-  if (ks >= 2) return launch<M, KIND, 2, false, MC>(q, x, w, y);
-  return launch<M, KIND, 1, false, MC>(q, x, w, y);
+  if (ks >= 32) return launch<M, KIND, 32, false, MC, STREAM>(q, x, w, y);
+  if (ks >= 16) return launch<M, KIND, 16, false, MC, STREAM>(q, x, w, y);
+  if (ks >= 8) return launch<M, KIND, 8, false, MC, STREAM>(q, x, w, y);
+  if (ks >= 4) return launch<M, KIND, 4, false, MC, STREAM>(q, x, w, y);
+  if (ks >= 2) return launch<M, KIND, 2, false, MC, STREAM>(q, x, w, y);
+  return launch<M, KIND, 1, false, MC, STREAM>(q, x, w, y);
 }
-template <int M, DenseKind KIND>
+template <int M, DenseKind KIND, bool STREAM = false>
 sycl::event dispatch_rows(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ks) {
   // A 1-3-row step computes only its live rows (DPAS repeat count = rows; row r's sum is formed
   // alone, so its bits do not change; the y rows past `rows` are not written).
   if constexpr (M == 4) {
-    if (rows == 1) return dispatch<4, KIND, 1>(q, x, w, y, ks);
-    if (rows == 2) return dispatch<4, KIND, 2>(q, x, w, y, ks);
-    if (rows == 3) return dispatch<4, KIND, 3>(q, x, w, y, ks);
+    if (rows == 1) return dispatch<4, KIND, 1, STREAM>(q, x, w, y, ks);
+    if (rows == 2) return dispatch<4, KIND, 2, STREAM>(q, x, w, y, ks);
+    if (rows == 3) return dispatch<4, KIND, 3, STREAM>(q, x, w, y, ks);
   }
   // The 8-row shape likewise for 5-7 rows (3 x 2 MTP-1 rows, 5-7 plain streams).
   if constexpr (M == 8) {
-    if (rows == 5) return dispatch<8, KIND, 5>(q, x, w, y, ks);
-    if (rows == 6) return dispatch<8, KIND, 6>(q, x, w, y, ks);
-    if (rows == 7) return dispatch<8, KIND, 7>(q, x, w, y, ks);
+    if (rows == 5) return dispatch<8, KIND, 5, STREAM>(q, x, w, y, ks);
+    if (rows == 6) return dispatch<8, KIND, 6, STREAM>(q, x, w, y, ks);
+    if (rows == 7) return dispatch<8, KIND, 7, STREAM>(q, x, w, y, ks);
   }
-  return dispatch<M, KIND>(q, x, w, y, ks);
+  return dispatch<M, KIND, M, STREAM>(q, x, w, y, ks);
+}
+// The matrix's kind and, at the 1-8-row shapes, its DenseWeights:l2.
+template <int M, DenseKind KIND>
+sycl::event dispatch_l2(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ks) {
+  if constexpr (M <= kStreamMaxShape) {
+    if (w.l2 == DenseL2::stream) return dispatch_rows<M, KIND, true>(q, rows, x, w, y, ks);
+  }
+  return dispatch_rows<M, KIND>(q, rows, x, w, y, ks);
 }
 // bf16 weights only (the MoE router), with the extra rotate + quantise job.
 template <int M>
@@ -306,7 +343,7 @@ sycl::event run(sycl::queue &q, const bf16 *x, const DenseWeights &w, float *y, 
   if (ksplit <= 0) ksplit = dense_auto_ksplit(w.n, w.k);
   ksplit = std::max(1, std::min({ksplit, 32, std::max(1, w.k / kGroup)}));
   if (w.kind == DenseKind::i2) return dispatch<M, DenseKind::i2>(q, x, w, y, ksplit);
-  return w.kind == DenseKind::i8 ? dispatch_rows<M, DenseKind::i8>(q, rows, x, w, y, ksplit) : dispatch_rows<M, DenseKind::bf16>(q, rows, x, w, y, ksplit);
+  return w.kind == DenseKind::i8 ? dispatch_l2<M, DenseKind::i8>(q, rows, x, w, y, ksplit) : dispatch_l2<M, DenseKind::bf16>(q, rows, x, w, y, ksplit);
 }
 
 }  // namespace

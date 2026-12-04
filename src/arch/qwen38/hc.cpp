@@ -15,8 +15,8 @@ HcSet HcSet::from(const load::DenseStore &dense, const Config &cfg, int cards) {
     kernels::HcWeights w;
     w.norm = reinterpret_cast<const kernels::hc_bf16 *>(dense.at(c, pre + "hc_norm.weight").ptr);
     const auto &d = dense.at(c, pre + "input_mix_weight_down.weight");
-    w.down = d.dense();
-    w.up = dense.at(c, pre + "input_mix_weight_up.weight").dense();
+    w.down = kernels::streamed(d.dense());  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
+    w.up = kernels::streamed(dense.at(c, pre + "input_mix_weight_up.weight").dense());
     const int want_rows = inject ? cfg.hc_lowrank + cfg.hc : cfg.hc_lowrank;
     if (d.rows != want_rows || w.down.k != h.shape.width() || w.up.n != h.shape.width() || w.up.k != cfg.hc_lowrank)
       throw std::runtime_error("qwen38 hc: unexpected shapes for " + pre);

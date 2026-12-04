@@ -116,6 +116,9 @@ struct GdnScratch {
   gdn_bf16 *core = nullptr;  // [8][val_w] (the row shape's rows)
   float *partial = nullptr;  // [8][hidden]
   float *y = nullptr;  // [8][qkvz.n]: the step's projections (several sequences only)
+  // XEN_DEC_PROFILE, decode only: cycle stamps (comm/wire.hpp stamp) after qkvz (word 0), the core (1) and out (2);
+  // the cross-card sum runs from the last stamp to the caller's next one. Null = no stamps.
+  uint64_t *stamps = nullptr;
 };
 
 struct GdnEvents {

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -104,7 +105,8 @@ Cmp compare(const std::vector<uint16_t> &a, const std::vector<float> &ref, size_
 
 }  // namespace
 
-int cmd_moe_run(const std::string &model, const std::string &layers_arg, int iters, int threads) {
+int cmd_moe_run(const std::string &model, const std::string &layers_arg, int iters, int threads, int rows_arg) {
+  if (rows_arg < 1 || rows_arg > 4) throw std::invalid_argument("probe moe: --rows 1..4");
   const auto mc = m::ModelConfig::load(model);
   const auto arch = m::open_arch(mc);
   const q38::Config cfg = q38::Config::parse(mc);
@@ -135,8 +137,8 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
   const q38::HcSet hs = q38::HcSet::from(dense, cfg, 2);
   const q38::MoeSet ms = q38::MoeSet::from(dense, cfg, 2);
   const auto &sh = hs.shape;
-  const int rows = q38::Head::kRows, H = sh.hidden;
-  const int32_t ids[rows] = {11, 1000, 50000, 248043};
+  const int rows = rows_arg, H = sh.hidden;  // --rows (default 4; Head::kRows is 64 at ac916e7)
+  const int32_t ids[4] = {11, 1000, 50000, 248043};
   head.set_ids(ids, rows);
 
   // MoE inputs: the MLP mixer output of each requested layer on the identity-block chain.
@@ -273,14 +275,14 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
       fab.compute(c).memcpy(hb.data(), scr[c].h, hb.size() * 2).wait();
       auto vec = [&](int slot, int r, int n0, int n1, int n) {
         std::vector<float> v(n, 0.f);
-        // h is [slot][row_shape(rows)][HW]: 8 rows per slot since Head:kRows = 8 (this read assumed 4)
+        // h is [slot][row_shape(rows)][HW]; the shared slot is the launch grid index row_shape(rows) x topk (moe.cpp slot_of_group), not s.slots()
         for (int i = n0; i < n1; ++i) v[i] = k::bf16_value(hb[(static_cast<size_t>(slot) * k::row_shape(rows) + r) * HW + i]);
         return v;
       };
       for (int u = 0; u < rt[c].count; ++u)
         for (int r = 0; r < rows; ++r)
           if ((rt[c].mask[u] >> r) & 1u) dh[{r, rt[c].expert[u]}] = vec(u, r, 0, I, I);
-      for (int r = 0; r < rows; ++r) dh[{r, -1 - c}] = vec(s2.slots(), r, c * SI / 2, (c + 1) * SI / 2, SI);
+      for (int r = 0; r < rows; ++r) dh[{r, -1 - c}] = vec(k::row_shape(rows) * cfg.topk, r, c * SI / 2, (c + 1) * SI / 2, SI);
     }
     bool route_ok = true;
     int near_tie = 0;
@@ -345,6 +347,24 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
       for (int i = 0; i < per; ++i) tab[i] = vram[1] + static_cast<size_t>(i) * lay.stride;
       fab.compute(1).memcpy(table_d[1], tab.data(), per * 8).wait();
     }
+    // The bf16 wire (MoeWire::bf16): both cards bit-identical, close to the fp32 wire. Two calls, so the parities
+    // still alternate (cold above: 1, these: 0 and 1, the timing below starts at 0).
+    {
+      for (int c = 0; c < 2; ++c) wire[c].bf16 = true;
+      run(0, 0, nullptr);
+      run(1, 0, nullptr);
+      for (int c = 0; c < 2; ++c) fab.compute(c).wait_and_throw();
+      for (int c = 0; c < 2; ++c) wire[c].bf16 = false;
+      std::vector<uint16_t> ob[2];
+      for (int c = 0; c < 2; ++c) {
+        ob[c].resize(o[0].size());
+        fab.compute(c).memcpy(ob[c].data(), out[c], ob[c].size() * 2).wait();
+      }
+      const Cmp cb = compare(ob[0], f32_of_bf16(o[0].data(), o[0].size()), H);
+      std::snprintf(what, sizeof what, "layer %d bf16 wire: both cards bit-identical; vs the fp32 wire worst %.2e of max(|ref|, rms), %zu / %zu differ",
+                    L, cb.scaled, cb.off, cb.n);
+      check(ob[0] == ob[1] && cb.scaled <= 1.0 / 64, what);
+    }
 
     // Floor per card: its unique experts + router + its shared half + x / out.
     double bytes[2];
@@ -396,7 +416,7 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
     // host's submission skew between the cards is paid once, not per call.
     {
       constexpr int kChain = 48;
-      std::vector<double> per_call, gspan[2];
+      std::vector<double> per_call, gspan[2], lt[2][5];  // lt: each launch's GPU time per card, steady calls
       for (int rep = 0; rep < 12; ++rep) {
         std::vector<k::MoeEvents> ev0(kChain), ev1(kChain);
         const auto a = std::chrono::steady_clock::now();
@@ -415,10 +435,21 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
           const auto s0 = evs[7].combine.get_profiling_info<sycl::info::event_profiling::command_end>();
           const auto s1 = evs[kChain - 1].combine.get_profiling_info<sycl::info::event_profiling::command_end>();
           gspan[c].push_back(static_cast<double>(s1 - s0) * 1e-3 / (kChain - 8));
+          for (int i = 8; i < kChain; ++i) {
+            const sycl::event *e[5] = {&evs[i].router, &evs[i].route, &evs[i].gate_up, &evs[i].down, &evs[i].combine};
+            for (int j = 0; j < 5; ++j) lt[c][j].push_back(ev_us(*e[j]));
+          }
         }
       }
       std::printf("chained x48 (default): host wall %.1f us per call; GPU per call (steady, calls 9-48) card 0 %.1f us, card 1 %.1f us -> x floor %.2f\n",
                   median(per_call), median(gspan[0]), median(gspan[1]), std::max(median(gspan[0]), median(gspan[1])) / floor_us);
+      // A card's combine holds its wait for the peer: the card whose combine is shorter is the later one.
+      for (int c = 0; c < 2; ++c) {
+        double sum = 0;
+        for (int j = 0; j < 5; ++j) sum += median(lt[c][j]);
+        std::printf("chained x48 card %d launches (median us): router %.2f route %.2f gate_up %.2f down %.2f combine %.2f; sum %.1f, gaps %.1f\n", c,
+                    median(lt[c][0]), median(lt[c][1]), median(lt[c][2]), median(lt[c][3]), median(lt[c][4]), sum, median(gspan[c]) - sum);
+      }
     }
     uint32_t err[2];
     for (int c = 0; c < 2; ++c) fab.compute(c).memcpy(&err[c], wire[c].error, 4).wait();

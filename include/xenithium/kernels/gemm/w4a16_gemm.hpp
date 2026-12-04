@@ -94,7 +94,9 @@ void w4_set_affine(const uint8_t *w_packed, const uint16_t *biases);
 void w4_clear_affine(const uint8_t *w_packed);
 const uint16_t *w4_affine(const uint8_t *w_packed);  // nullptr: not affine
 
-// A/B switch for 5-8 rows (process-wide): 1 = one M = 8 launch (default), 0 = two M = 4 launches.
+// A/B switch for 5-8 rows (process-wide): 1 = one M = 8 launch (default), 0 = two M = 4 launches, 2 = the C8 body (one
+// M = 8 launch, A by 2D block loads, the next weight block in flight; symmetric g128, else 1). 2 gives 1's bits. The
+// start value comes from XEN_W4_ROWS8.
 void w4a16_rows8_mode(int on);
 // The auto k split's work-item target (process-wide; <= 0 = kW4MinWorkItems; the qwen38-27b server's XEN_W4_ITEMS,
 // StepOptions:w4_items).

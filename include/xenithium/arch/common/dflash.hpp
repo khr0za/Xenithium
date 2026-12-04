@@ -36,6 +36,7 @@
 #include <memory>
 #include <tuple>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
@@ -85,6 +86,11 @@ struct DFlashTarget {
   std::function<sycl::event(sycl::queue &, int, const int32_t *, int, sycl::ext::oneapi::bfloat16 *)> gather;
 };
 
+// DFlashOptions::TreeNoise::by_temperature: the lowest sampling temperature whose DSpine trees take the noise. Served
+// A/B (dense 27B + DSpine b16, 1-2 streams, seeded maths / code / chat): tokens per step with the noise vs without
+// -1.5 % at T 0.7, -0.2 % at 0.8, +1.3 % at 0.9, +3.1 % at 1.0 (the first clear gain from 0.9).
+inline constexpr double kTreeNoiseFromTemperature = 0.9;
+
 struct DFlashOptions {
   // drafter matrices: 1 = int8 per row, 2 = bf16, 4 = int4 by round-to-nearest at load (q, o, gate | up and down as W4
   // g128 on the W4A16 decode GEMM, the rest int8 per row: fc and k | v also run the many-row context passes, the
@@ -118,12 +124,25 @@ struct DFlashOptions {
   // The tree's temperature (each node's 16 candidate scores / tree_temp before their log-softmax: the weights that
   // decide breadth vs depth). 0 = by drafter: DSpine 1.5, DFlash 2 1.
   double tree_temp = 0;
+  // DSpine trees (kernels::ds_tree's noise): a noised segment scores each candidate as the chain does, score x inv_t +
+  // the sampler's Gumbel noise at that output position, in place of tree_temp. Only which nodes are verified changes,
+  // so the output distribution stays the target's. off: never; by_temperature: the segments sampled at a temperature
+  // of at least kTreeNoiseFromTemperature (below it the noised tree accepts fewer tokens than the tree_temp one);
+  // always: every sampled segment. Greedy segments keep the tree_temp scores. A DFlash 2 drafter (df_tree has no such
+  // score) ignores by_temperature and refuses always.
+  enum class TreeNoise { off, by_temperature, always };
+  TreeNoise tree_noise = TreeNoise::off;
   // > 0 = passes of up to 16 block rows (DSpine's whole trained block; a 16-row verify of one sequence) and their trees
   // of up to tree_wide nodes (a pass of more than 8 block rows; 1..15). The model's 16-row GDN log goes with it
   // (ModelOptions::seg_rows 16).
   int wide = 0;
   int tree_wide = 15;
 };
+
+// --drafter-tree-noise's value (auto | on | off, checked by the server's options) as DFlashOptions::TreeNoise
+inline DFlashOptions::TreeNoise tree_noise_of(std::string_view v) {
+  return v == "on" ? DFlashOptions::TreeNoise::always : v == "auto" ? DFlashOptions::TreeNoise::by_temperature : DFlashOptions::TreeNoise::off;
+}
 
 class DFlash {
  public:

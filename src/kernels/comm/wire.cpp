@@ -1,9 +1,13 @@
 // Xenithium · two-card sum of fp32 partials (see wire.hpp).
 #include "xenithium/kernels/comm/wire.hpp"
 
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -258,6 +262,17 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
   });
 }
 
+class SpinK;
+sycl::event spin_cycles(sycl::queue &q, uint64_t cycles, uint64_t *out) {
+  return q.parallel_for<SpinK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    const uint64_t t0 = esimd::rdtsc();
+    uint64_t t = t0;
+    while (t - t0 < cycles) t = esimd::rdtsc();
+    esimd::simd<uint64_t, 1> v(t - t0);
+    v.copy_to(out);
+  });
+}
+
 namespace {
 }  // namespace
 
@@ -317,10 +332,39 @@ sycl::event to_bf16(sycl::queue &q, const float *part, bf16 *st, int lo, int hi,
 }
 // a source card's slot in a four-card recv
 size_t quad_slot(const PairSplit &sp, int src) { return static_cast<size_t>(src) * ((sp.rows_max + sp.cards - 1) / sp.cards) * sp.n_max; }
+// XEN_SPLIT_FLUSH (default 1 since 2026-11-30; 0 = upstream): before a flag that follows a copy into another card's VRAM, read 4 bytes of
+// that copy back on the same queue. The flag lines are in host memory (the hostmail patch: alloc_mailbox) and the
+// data is in the peer's VRAM, so the two writes take different PCIe paths and nothing orders them: the receiver can
+// see the flag before the data has landed. A read is non-posted and does not pass the earlier posted writes on its
+// own path, so when it completes the data is in the peer's memory; only then is the flag written.
+bool split_flush() {
+  static const bool on = [] {
+    const char *e = std::getenv("XEN_SPLIT_FLUSH");
+    return !(e && *e == '0');  // lead 08:51 UTC: on by default (27B TP2 dumps bit-equal with it)
+  }();
+  return on;
+}
+// a 64-byte host buffer per SYCL context for the read-backs (never freed: one per card for the process)
+void *flush_scratch(sycl::queue &q) {
+  static std::mutex mu;
+  static std::vector<std::pair<sycl::context, void *>> bufs;
+  const sycl::context c = q.get_context();
+  std::lock_guard<std::mutex> lock(mu);
+  for (const auto &b : bufs)
+    if (b.first == c) return b.second;
+  void *p = sycl::malloc_host(64, c);
+  if (!p) throw std::runtime_error("XEN_SPLIT_FLUSH: no host buffer for the read-back");
+  bufs.emplace_back(c, p);
+  return p;
+}
+
 // The flag after a copy: on the side queue a 16-byte copy of the table's line (the copy engine, in
 // order after the data's copy); on the compute queue the store kernel.
 // after (side only): an event of another queue the copy follows.
-sycl::event flag_after(sycl::queue &q, uint32_t *peer_line, uint32_t seq, bool side, const uint32_t *tab, const sycl::event *after = nullptr) {
+// flush: an address in the peer's VRAM that the copy just before wrote (XEN_SPLIT_FLUSH: read back first); nullptr = no copy.
+sycl::event flag_after(sycl::queue &q, uint32_t *peer_line, uint32_t seq, bool side, const uint32_t *tab, const sycl::event *after = nullptr,
+                       const void *flush = nullptr) {
+  if (flush && split_flush()) q.memcpy(flush_scratch(q), flush, 4);
   if (!side) return flag_store(q, peer_line, seq);
   return after ? q.memcpy(peer_line, tab + static_cast<size_t>(seq) * 4, 16, *after) : q.memcpy(peer_line, tab + static_cast<size_t>(seq) * 4, 16);
 }
@@ -350,6 +394,7 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
     // card + 1, + 2, + 3 (pair_split_send_order): no card is every sender's last
     for (int k = 1; k < sp.cards; ++k) {
       const int d = pair_split_send_order(card, k, sp.cards);
+      const void *sent = nullptr;
       int r0 = 0, r1 = 0;
       pair_split_owner_rows(d, m, &r0, &r1, sp.cards);
       if (r1 > r0) {
@@ -358,8 +403,9 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
         const size_t bytes = static_cast<size_t>(r1 - r0) * n * (sp.bf16 ? 2 : 4);
         e = after_open ? cq.memcpy(dst, src, bytes, after) : cq.memcpy(dst, src, bytes);
         after_open = false;
+        sent = dst;
       }
-      flag_after(cq, sp.flags_of[d] + kPairSplitRecvWord + 4 * card, seq, side != nullptr, sp.seq_tab, after_open ? &after : nullptr);
+      flag_after(cq, sp.flags_of[d] + kPairSplitRecvWord + 4 * card, seq, side != nullptr, sp.seq_tab, after_open ? &after : nullptr, sent);
       after_open = false;
     }
     return e;
@@ -392,7 +438,7 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
     else
       e = cq.memcpy(sp.peer_recv, part + static_cast<size_t>(lo) * n, static_cast<size_t>(hi - lo) * n * 4);
   }
-  flag_after(cq, sp.peer_flags + kPairSplitRecvWord, seq, side != nullptr, sp.seq_tab);
+  flag_after(cq, sp.peer_flags + kPairSplitRecvWord, seq, side != nullptr, sp.seq_tab, nullptr, hi > lo ? static_cast<const void *>(sp.peer_recv) : nullptr);
   return e;
 }
 
@@ -489,6 +535,7 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
       for (int k = 1; k < C; ++k) {  // (rotated as the sends)
         const int d = pair_split_send_order(c, k, C);
         ev.back[c] = cq.memcpy(out[d] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
+        if (split_flush()) cq.memcpy(flush_scratch(cq), out[d] + static_cast<size_t>(r0) * n, 4);  // (each peer's path: see split_flush)
       }
     } else if (rows == SplitRows::owner) {
       continue;
@@ -573,6 +620,7 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
       if (rows == SplitRows::owner) continue;  // the sum stays with its owner
       if (&cq != q[c]) cq.ext_oneapi_submit_barrier({ev.sum[c]});
       ev.back[c] = cq.memcpy(out[1 - c] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
+      if (split_flush()) cq.memcpy(flush_scratch(cq), out[1 - c] + static_cast<size_t>(r0) * n, 4);  // (see split_flush)
     } else if (rows == SplitRows::owner) {
       continue;
     } else if (&cq != q[c]) {
@@ -608,6 +656,7 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
   sycl::event last;
   for (int k = 1; k < sp.cards; ++k) {
     const int d = pair_split_send_order(card, k, sp.cards);
+    const void *sent = nullptr;
     for (const SplitShare &set : sets) {
       if (hi <= lo) break;
       const size_t at = static_cast<size_t>(lo) * set.row_bytes, bytes = static_cast<size_t>(hi - lo) * set.row_bytes;
@@ -615,10 +664,11 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
       std::byte *dst = static_cast<std::byte *>(set.bufs[d]) + at;
       last = dep_open ? cq.memcpy(dst, src, bytes, dep) : cq.memcpy(dst, src, bytes);
       dep_open = false;
+      sent = dst;
     }
     uint32_t *line = quad ? sp.flags_of[d] + kPairSplitOutWord + 4 * card : sp.peer_flags + kPairSplitOutWord;
     if (!line) throw std::invalid_argument("pair_split_share: the destination card's flag line");
-    last = flag_after(cq, line, seq, side != nullptr, sp.seq_tab, dep_open ? &dep : nullptr);
+    last = flag_after(cq, line, seq, side != nullptr, sp.seq_tab, dep_open ? &dep : nullptr, sent);
     dep_open = false;
   }
   return last;

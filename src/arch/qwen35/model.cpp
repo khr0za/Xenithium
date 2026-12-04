@@ -18,12 +18,16 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/flint/moe.hpp"
 #include "xenithium/arch/llama/arch.hpp"
+#include "xenithium/core/wait_timeout.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
@@ -508,7 +512,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
       cd->wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H) * 4));
       cd->mem.push_back(cd->wire.inbox);
     }
-    cd->wire.error = static_cast<uint32_t *>(dev(64));
+    cd->wire.error = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 64));
+    cd->mem.push_back(cd->wire.error);
     q.memset(cd->wire.error, 0, 64);
     q.wait();
     cards_.push_back(std::move(cd));
@@ -525,6 +530,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
       k::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, H, cards_[c]->pf_wire.inbox).wait();
     }
   }
+  pf_ready_peer_targets();
   if (!opt_.prefill_slices) {  // h in the cards' stage arenas, the reduce on the mixers' wire
     std::vector<bf16 *> h;
     std::vector<const k::PairRowsWire *> w;
@@ -548,7 +554,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     dop.ctx_defer = opt.dflash_ctx_defer;
     dop.conf_cut = opt.dflash_conf_cut;
     dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
-    dop.tree_seqs = opt.dflash_tree_seqs, dop.tree_temp = opt.dflash_tree_temp;
+    dop.tree_seqs = opt.dflash_tree_seqs, dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
     dop.wide = rows_max_ >= k::kGdnWideRows ? 1 : 0, dop.tree_wide = opt.dflash_tree_wide;
     DFlashTarget tg;  // the shared drafter takes the target's sizes, embedding tables and lm_head rows
     tg.hidden = cfg_.hidden, tg.layers = cfg_.layers, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
@@ -690,6 +696,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   slot_ = 0;
   a8_rows_init();
   load_seq();
+  for (size_t c = 0; c < fab_.size(); ++c) fab_.compute(c).wait_and_throw();
+  fab_.mail_seal();  // the mailboxes' load contents, for check_waits
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1105,6 +1113,19 @@ double Model::vram_free_gib() {
   return lo < 1e30 ? lo / 1073741824.0 : -1;
 }
 
+// Frees every card's K / V (+ scales, bounds, rings) once the compute queues drained. The recorded step graphs and the
+// kept layouts point into them: they go first.
+void Model::kv_release() {
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  graphs_.reset();
+  lend_forget();
+  for (auto &mem : kv_mem_) {
+    for (void *p : mem) fab_.release(p);
+    mem.clear();
+  }
+  std::fill(kv_bytes_.begin(), kv_bytes_.end(), size_t{0});
+}
+
 // (Re)allocates the K / V (+ scales) of every attention layer and the drafter for `pool` physical pages per card; the
 // page table (slots x capacity / 64 ints per card) once. Every slot holds no page afterwards (or every page: fixed).
 void Model::kv_alloc(int64_t pool) {
@@ -1114,9 +1135,7 @@ void Model::kv_alloc(int64_t pool) {
   // kernel offsets are int element indices: pages x kv heads x 64 tokens x 256 dims stays below 2^31
   if (static_cast<double>(pool) * attn_.shape_of(0).hkv() * k::kQsaPage * k::kQsaDim >= 2147483648.0)
     throw std::runtime_error("qwen35 model: the KV pool exceeds the kernels' int offsets (2^31 elements per layer)");
-  for (int c = 0; c < C; ++c) fab_.compute(static_cast<size_t>(c)).wait();
-  graphs_.reset();  // recorded step graphs point at the KV buffers freed below (kv_fit after a warm-up)
-  lend_forget();  // and so do the kept layouts
+  kv_release();
   if (opt_.kv_pool_tokens == 0) kvp_ = model::KvPages(opt_.slots, slot_pages, static_cast<int>(pool), false);
   else kvp_ = model::KvPages(opt_.slots, slot_pages, static_cast<int>(pool), true, opt_.kv_pool_scramble);
   const size_t P = static_cast<size_t>(pool);
@@ -1124,8 +1143,6 @@ void Model::kv_alloc(int64_t pool) {
   kv_mem_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     Card &cd = *cards_[static_cast<size_t>(c)];
-    for (void *p : kv_mem_[static_cast<size_t>(c)]) fab_.release(p);
-    kv_mem_[static_cast<size_t>(c)].clear();
     auto dev = [&](size_t bytes, bool kv) {
       bytes = std::max<size_t>(bytes, 4096);
       void *p = fab_.alloc(static_cast<size_t>(c), bytes);
@@ -1192,17 +1209,25 @@ int64_t Model::kv_fit(double reserve_gib) {
   if (pf_.active) throw std::logic_error("qwen35 model: kv_fit with a prefill call pending");
   for (int s = 0; s < slots(); ++s)
     if (kvp_.held_pages(s) > 0) throw std::logic_error("qwen35 model: kv_fit with sequences holding pages (reset every slot first)");
+  // Free the load's pool first and size from the free VRAM read then. The pool counts as used only as far as it is
+  // resident (pages never written are not), so the free reading already counted its unwritten part as free, and its
+  // bytes + the free reading counted that part twice: freeing a 4.32 GiB pool of the 27B TP1 gave 1.63 GiB back, and
+  // the pool sized from the sum (11.33 GiB on ~8.8 free) overcommitted the card or ran out of device memory at the next
+  // submit.
+  kv_release();
   const double free = vram_free_gib();
   if (free < 0) throw std::runtime_error("qwen35 model: sysman free VRAM unavailable; pass kv_pool_tokens");
-  // the tighter card: what the pool holds now + what is free beyond the reserve
+  // the tighter card: the free VRAM beyond the reserve, less the sliding layers' rings (allocated again at their size)
   int64_t fit = INT64_MAX;
   for (size_t c = 0; c < cards_.size(); ++c) {
-    const double have = static_cast<double>(kv_bytes_[c] - ring_bytes_of(static_cast<int>(c))) + (free - reserve_gib) * 1073741824.0;
+    const double have = (free - reserve_gib) * 1073741824.0 - static_cast<double>(ring_bytes_of(static_cast<int>(c)));
     fit = std::min<int64_t>(fit, have > 0 ? static_cast<int64_t>(have / static_cast<double>(kv_page_bytes(static_cast<int>(c)))) : 0);
   }
   const int64_t slot_pages = cap_ / k::kQsaPage;
-  if (fit < slot_pages)
+  if (fit < slot_pages) {
+    kv_alloc(slot_pages);  // the load's one context again, so the model stays whole
     throw std::runtime_error("qwen35 model: the VRAM left (" + std::to_string(free) + " GiB free) holds less than one context of KV");
+  }
   kv_alloc(fit);
   for (int s = 0; s < slots(); ++s) seqs_[static_cast<size_t>(s)] = Seq{}, self_reset(s);
   std::fill(qsa_covered_.begin(), qsa_covered_.end(), -1);  // the trained history described the freed KV
@@ -1774,7 +1799,10 @@ void Model::run_graph(int rows, int seg_rows, int pb) {
   }
   graphs_->used[key] = ++graphs_->tick;
   // both cards' graphs in flight together: the mailbox waits inside them pair up across the cards
-  for (size_t c = 0; c < C; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
+  for (size_t c = 0; c < C; ++c) {
+    if (c == 1 && fault_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::exchange(fault_ms_, 0)));
+    fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
+  }
   mix_parity_ = it->second.end_mix;
   mlp_->set_parity(it->second.end_mlp);
   if (moe_) moe_->set_parity(it->second.end_moe);
@@ -1782,6 +1810,7 @@ void Model::run_graph(int rows, int seg_rows, int pb) {
 
 void Model::run_layers(int rows, int seg_rows, int pb) {
   prof_ = StepProfile{};
+  fault_ms_ = cards_.size() > 1 ? k::fault_stall_ms() : 0;  // tests only (XEN_FAULT_STALL)
   if (graph_step()) {
     run_graph(rows, seg_rows, pb);
     submit_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_submit_).count();
@@ -1841,6 +1870,8 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
   for (int l = 0; l < cfg_.layers; attn_row += cfg_.full_attention[l] ? 1 : 0, ++l) {
     const bool full = cfg_.full_attention[l];
     for (size_t c = 0; c < C; ++c) {
+      if (c == 1 && fault_ms_ > 0 && l == cfg_.layers / 2)  // card 0 already waits in layer l's sums
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::exchange(fault_ms_, 0)));
       auto &q = fab_.compute(c);
       Card &cd = *cards_[c];
       bf16 *res = head_->card(static_cast<int>(c)).res, *x = head_->card(static_cast<int>(c)).xn;
@@ -2167,6 +2198,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   batch_tree_ = is_tree;
   last_tree_ = std::any_of(is_tree.begin(), is_tree.end(), [](uint8_t t) { return t != 0; });
   load_seq();
+  check_waits("decode step");
 }
 
 void Model::accept_batch(const std::vector<int> &n) {
@@ -2520,6 +2552,20 @@ void Model::pf_wait_pending() {
   if (!pend_seq_) return;
   for (size_t c = 0; c < cards_.size(); ++c) k::pair_split_wait(fab_.compute(c), cards_[c]->pf_split, pend_seq_);
   pend_seq_ = 0;
+}
+
+// Every prefill buffer the other card's copies land in, mapped on it at load (Fabric::ready_for_peer_copies): a prompt
+// call's first copy into an unmapped one stalls until the owner's split-sum wait times out (measured on the 27B, two
+// cards: the warm-up took 9.7 s, 1.7 s with the buffers ready).
+void Model::pf_ready_peer_targets() {
+  if (cards_.size() < 2) return;
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    const Card &cd = *cards_[c];
+    // the split sum's receive buffer, its back copies' outputs (pf_mix, pf_mlp) and the owner rows pf_norm shares
+    std::vector<void *> targets{cd.pf_split.recv, cd.pf_mix, cd.pf_mlp, cd.pf_res, cd.pf_xq, cd.pf_xs_rows};
+    std::erase(targets, nullptr);  // the buffers of a path this setup does not run
+    fab_.ready_for_peer_copies(c, targets);
+  }
 }
 
 // One chunk of m rows at pos_, layer-major. Slice s = rows [4 s, 4 s + r_s) at position pos_ + 4 s; its GDN parity and
@@ -3085,6 +3131,7 @@ bool Model::pf_step(int layers) {
       fab_.compute(c).wait_and_throw();
       if (cards_[c]->side) cards_[c]->side->wait_and_throw();
     }
+    pf_check_waits();
     pf_prof_.split += split_ms;
     return false;
   }
@@ -3159,6 +3206,7 @@ bool Model::pf_step(int layers) {
     fab_.compute(c).wait_and_throw();  // pos / acc host arrays live until here
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
+  pf_check_waits();
   mark(pf_prof_.head);
   pf_prof_.split += split_ms;
   if (snap >= 0 && cfg_.flint) {  // arch flint: the ring windows at snap (the rings still hold them: ring_rows_ >= the chunk)
@@ -3367,6 +3415,7 @@ void Model::pf_tail_many(double split_ms) {
     fab_.compute(c).wait_and_throw();  // pos / acc host arrays live until here
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
+  pf_check_waits();
   pf_prof_.split += split_ms;
   for (int i = 0; i < K; ++i) {  // the GDN committed every row: the next step replays none
     const auto &sg = pf_.segs[static_cast<size_t>(i)];
@@ -3561,6 +3610,7 @@ std::vector<std::vector<int32_t>> Model::run_drafts(const std::vector<const bf16
     for (size_t i = 0; i < out.size(); ++i)
       if (static_cast<int>(out[i].size()) > depth_of(depth, i)) out[i].resize(static_cast<size_t>(std::max(0, depth_of(depth, i))));
     draft_ms_ += mtp_ms;
+    check_waits("draft");
     return out;
   }
   auto out = mtp_run(h, code, segs, next, dmax);
@@ -3573,6 +3623,7 @@ std::vector<std::vector<int32_t>> Model::run_drafts(const std::vector<const bf16
     dflash_drafts(segs, code, anc.data(), {0});
     draft_ms_ += mtp_ms;
   }
+  check_waits("draft");
   return out;
 }
 
@@ -3706,10 +3757,13 @@ std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int se
     }
     auto d = dflash_drafts({DSeg{slot_, pos_, 0}}, 0, &first, {depth})[0];
     draft_ms_ += mtp_ms;
+    check_waits("draft");
     return d;
   }
   if (depth < 1) throw std::invalid_argument("qwen35 model: draft depth >= 1");
-  return mtp_run(h, 1, {DSeg{slot_, pos_ - 1, 1}}, &first, depth)[0];  // both: the prompt is in the DFlash context too
+  auto d = mtp_run(h, 1, {DSeg{slot_, pos_ - 1, 1}}, &first, depth)[0];  // both: the prompt is in the DFlash context too
+  check_waits("draft");
+  return d;
 }
 
 std::vector<std::vector<int32_t>> Model::draft_batch(const int32_t *next, int depth) { return draft_batch(next, std::vector<int>{depth}); }
@@ -3817,13 +3871,56 @@ std::vector<uint16_t> Model::final_hidden(int card, int rows) {
 uint32_t Model::wire_errors() {
   uint32_t e = 0;
   for (size_t c = 0; c < cards_.size(); ++c) {
-    uint32_t w = 0;
-    fab_.compute(c).memcpy(&w, cards_[c]->wire.error, 4).wait();
-    e |= w | mlp_->wire_error(static_cast<int>(c)) | head_->wire_error(static_cast<int>(c)) | (moe_ ? moe_->wire_error(static_cast<int>(c)) : 0u);
+    e |= kernels::wait_error(cards_[c]->wire.error) | mlp_->wire_error(static_cast<int>(c)) | head_->wire_error(static_cast<int>(c)) | (moe_ ? moe_->wire_error(static_cast<int>(c)) : 0u);
   }
   if (mtp_) e |= mtp_->wire_error();
   if (dflash_) e |= dflash_->wire_error();
   return e;
+}
+
+// A prompt call's (or part's) end: a timed-out wait -> every sequence of the call broken (reset before reuse), then throw.
+void Model::pf_check_waits() {
+  if (wire_errors() == 0) return;
+  if (pf_.active) {
+    prefill_abort();
+  } else {  // the call's last part: pf_step already ended it
+    pf_wait_pending();
+    save_seq();
+    seqs_[static_cast<size_t>(pf_.slot)].broken = true;
+    for (const auto &sg : pf_.segs) seqs_[static_cast<size_t>(sg.slot)].broken = true;
+    pf_.segs.clear();
+  }
+  check_waits("prompt call");
+}
+
+void Model::check_waits(const char *call) {
+  const uint32_t e = wire_errors();
+  if (e == 0) return;
+  std::string parts;  // which waits ran out (the words are read again: the log line names them)
+  auto part = [&](const char *name, int c, uint32_t w) {
+    if (w) parts += (parts.empty() ? "" : ",") + std::string(name) + (c >= 0 ? std::to_string(c) : std::string()) + "=" + std::to_string(w);
+  };
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    const int ci = static_cast<int>(c);
+    part("layers", ci, kernels::wait_error(cards_[c]->wire.error));
+    part("mlp", ci, mlp_->wire_error(ci));
+    part("head", ci, head_->wire_error(ci));
+    if (moe_) part("moe", ci, moe_->wire_error(ci));
+  }
+  if (mtp_) part("mtp", -1, mtp_->wire_error());
+  if (dflash_) part("dflash", -1, dflash_->wire_error());
+  if (pf_.active) prefill_abort();  // a split prompt call pending (a decode step between its parts): it ends here
+  for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
+    fab_.compute(c).wait_and_throw();
+    if (cards_[c]->side) cards_[c]->side->wait_and_throw();
+  }
+  for (auto &q : snap_q_)
+    if (q) q->wait_and_throw();
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a peer store may still be on the link after its kernel ended
+  fab_.mail_restore();
+  ++wait_recoveries_;
+  throw core::WaitTimeout(std::string("qwen35 model: a two-card wait timed out in a ") + call + " (wire error words " + parts +
+                          "); its sequences must be computed again");
 }
 
 }  // namespace xenithium::arch::qwen35

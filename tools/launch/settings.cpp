@@ -341,6 +341,17 @@ const char *brief_of(std::string_view key) {
        "Gives: + decode speed at 2 streams on code and chat.\n"
        "Takes: - nothing at higher stream counts: they keep chains.\n"
        "Output: the same."},
+      {"XEN_DRAFTER_TREE_NOISE",
+       "DSpine draft trees (`XEN_DRAFTER_TREE`), sampled requests: rank each candidate of the tree with the request's own random draw at that position (its score / temperature + the sampler's noise, as the drafted lines do) instead of the tree temperature. Greedy requests are unchanged.\n"
+       "\n"
+       "`auto`  the default: requests sampled at temperature 0.9 or higher\n"
+       "`on`  every sampled request\n"
+       "`off`  the tree temperature's scores only\n"
+       "\n"
+       "Gives: + tokens per step at 1-2 streams: +1.3 % at temperature 0.9, +3 % at 1.0 (the checkpoint's default; +5 % on maths and code).\n"
+       "Takes (`on`): - tokens per step below 0.9: -0.2 % at 0.8, -1.5 % at 0.7 (chat -3 to -5 %).\n"
+       "Output: the same distribution (the sampler's draw decides every token). A seeded reply can differ from a run with `off`: other verify rows can flip a near-tie.\n"
+       "Note: DSpine drafters only. A DFlash 2 drafter ignores `auto` and refuses `on`."},
       {"XEN_STEP_ROWS",
        "The most rows one decode step runs over all streams. A row is one token being checked.\n"
        "\n"
@@ -512,6 +523,15 @@ const char *brief_of(std::string_view key) {
        "`fp32`  exact sums\n"
        "\n"
        "Gives (bf16): + prompt reading speed.\n"
+       "Takes (bf16): - exactness: a small numerics change."},
+      {"XEN_DECODE_WIRE",
+       "qwen38: precision of the numbers the cards exchange while generating (qwen35: `XEN_WIRE`).\n"
+       "\n"
+       "`auto`  fp32\n"
+       "`bf16`  half the traffic\n"
+       "`fp32`  exact sums\n"
+       "\n"
+       "Gives (bf16): + decode speed, most on wide steps (DFlash, several streams).\n"
        "Takes (bf16): - exactness: a small numerics change."},
       {"XEN_YARN_TIERS",
        "qwen35, qwen38 and Nanbeige, for a max context past the trained length (262,144 tokens; Nanbeige 524,288): YaRN per request. flint needs no YaRN.\n"
@@ -1474,6 +1494,11 @@ std::vector<Spec> schema() {
     s.unit = "streams";
   }
   {
+    auto &s = add("XEN_DRAFTER_TREE_NOISE", "Draws in the draft tree", spec, Kind::Choice);
+    s.scope = Scope::Qwen35;
+    s.choices = {"auto", "on", "off"};
+  }
+  {
     auto &s = add("XEN_STEP_ROWS", "Step rows (all sequences)", spec, Kind::Choice);
     s.scope = Scope::Qwen35;
     s.choices = {"0", "32", "16", "8", "64"};  // 32 0 = the model's 64
@@ -1573,6 +1598,11 @@ std::vector<Spec> schema() {
   {
     auto &s = add("XEN_PREFILL_WIRE", "Two-card wire (prompts)", num, Kind::Choice);
     s.scope = Scope::Qwen35;  // + qwen38)
+    s.choices = {"auto", "bf16", "fp32"};
+  }
+  {
+    auto &s = add("XEN_DECODE_WIRE", "Two-card wire (qwen38 decode)", num, Kind::Choice);
+    s.scope = Scope::Qwen38;
     s.choices = {"auto", "bf16", "fp32"};
   }
   {
@@ -2469,7 +2499,7 @@ std::string scope_name(Scope s) {
 // int4 switches (its zero-point matrices always run the dequantised W4A16 prefill GEMM), the two-stage head's tiles and the
 // page-selected attention (head_dim 256 only). XEN_PREFILL_ATTN applies (auto = exact for llama: tools/server).
 bool llama_skips(std::string_view key) {
-  static const char *const skip[] = {"XEN_DRAFTER", "XEN_DRAFTER_MODEL", "XEN_DRAFTER_DEFER", "XEN_DRAFTER_CUT", "XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS", "XEN_DRAFTER_WIDE",
+  static const char *const skip[] = {"XEN_DRAFTER", "XEN_DRAFTER_MODEL", "XEN_DRAFTER_DEFER", "XEN_DRAFTER_CUT", "XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS", "XEN_DRAFTER_TREE_NOISE", "XEN_DRAFTER_WIDE",
                                      "XEN_DRAFTER_TREE_WIDE", "XEN_SEG_ROWS", "XEN_DRAFT_DEPTHS", "XEN_DRAFTER_MTP_FROM", "XEN_DRAFTER_INT4",
                                      "XEN_DRAFT_HEAD", "XEN_DRAFT_VOCAB", "XEN_ADAPTIVE_DEPTH", "XEN_LOOKUP", "XEN_PREFILL_W4", "XEN_PREFILL_GEMM", "XEN_PREFILL_GEMM_ROWS",
                                      "XEN_PREFILL_A8_KEEP", "XEN_PREFILL_A8_BODY", "XEN_PREFILL_SHORT", "XEN_ATTN_SELECT", "XEN_SELECT_HEADS", "XEN_PREFILL_SELECT", "XEN_PREFILL_MERGE", "XEN_DECODE_ATTN", "XEN_DECODE_W4", "XEN_LM_HEAD_TILES"};
@@ -2610,7 +2640,7 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
   if (s.key == "XEN_DRAFTER_MODEL" && v("XEN_DRAFTER") != "1") return "needs the drafter on";
   if (s.key == "XEN_DRAFTER_DEFER" && v("XEN_DRAFTER") != "1") return "needs the drafter on";  // MTP's KV rows too
   if ((s.key == "XEN_DRAFTER_CUT" || s.key == "XEN_DRAFTER_TREE" || s.key == "XEN_DRAFTER_TREE_SEQS" || s.key == "XEN_DRAFTER_MTP_FROM" || s.key == "XEN_DRAFTER_WIDE" ||
-       s.key == "XEN_DRAFTER_TREE_WIDE" || s.key == "XEN_DRAFTER_INT4") && (v("XEN_DRAFTER") != "1" || v("XEN_DRAFTER_MODEL").empty()))
+       s.key == "XEN_DRAFTER_TREE_WIDE" || s.key == "XEN_DRAFTER_TREE_NOISE" || s.key == "XEN_DRAFTER_INT4") && (v("XEN_DRAFTER") != "1" || v("XEN_DRAFTER_MODEL").empty()))
     return "needs the DFlash drafter";
   if ((s.key == "XEN_SEG_ROWS" || s.key == "XEN_DRAFT_DEPTHS") && v("XEN_DRAFTER") != "1") return "needs the drafter on";
   // Qwen38 drafts chains beside the MTP layer (src/arch/qwen38/serve.cpp)
@@ -2619,7 +2649,7 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
     return "chains beside the MTP layer (XEN_DRAFTER_MTP_FROM)";
   if ((s.key == "XEN_DRAFTER_WIDE" || s.key == "XEN_DRAFTER_TREE_WIDE") && v("XEN_SEG_ROWS") == "8") return "only with 16-row segments (XEN_SEG_ROWS 16, the default)";
   if (s.key == "XEN_DRAFTER_TREE_WIDE" && v("XEN_DRAFTER_WIDE") == "0") return "only with 16-row drafts (XEN_DRAFTER_WIDE)";
-  if (s.key == "XEN_DRAFTER_TREE_WIDE" && v("XEN_DRAFTER_TREE") == "0") return "only with draft trees (XEN_DRAFTER_TREE)";
+  if ((s.key == "XEN_DRAFTER_TREE_WIDE" || s.key == "XEN_DRAFTER_TREE_NOISE") && v("XEN_DRAFTER_TREE") == "0") return "only with draft trees (XEN_DRAFTER_TREE)";
   if (s.key == "XEN_QUEUE_AGING" && v("XEN_QUEUE_POLICY") != "sjf") return "only with queue policy sjf";
   // Qwen38 TP4's experts are in 32-column quarters; the CPU kernels read 64-column halves (and on the
   // B70s every expert fits in VRAM at TP4: nothing is cold)
@@ -2650,7 +2680,7 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
   if (s.key == "XEN_CARD" && v("XEN_TP") != "1") return "only with TP1 (TP2 runs on cards 0 and 1)";
   if (s.key == "XEN_KV_SPLIT" && v("XEN_Q38_TP") != "4") return "only with TP4 (at TP1 / TP2 each card holds whole KV heads)";
   if (s.key == "XEN_Q38_CARD" && v("XEN_Q38_TP") != "1") return "only with TP1 (TP2 runs on cards 0 and 1, TP4 on 0-3)";
-  if (s.key == "XEN_PREFILL_WIRE" && arch == "qwen38") return v("XEN_Q38_TP") == "1" ? "TP1 has no two-card sums" : "";
+  if ((s.key == "XEN_PREFILL_WIRE" || s.key == "XEN_DECODE_WIRE") && arch == "qwen38") return v("XEN_Q38_TP") == "1" ? "TP1 has no two-card sums" : "";
   if ((s.key == "XEN_WIRE" || s.key == "XEN_PREFILL_WIRE") && v("XEN_TP") == "1") return "TP1 has no two-card sums";
   return "";
 }

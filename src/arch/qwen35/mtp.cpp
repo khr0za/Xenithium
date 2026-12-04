@@ -1,4 +1,5 @@
 #include "xenithium/arch/qwen35/mtp.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -117,7 +118,8 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
       cd.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H) * 4));
       cd.mem.push_back(cd.wire.inbox);
     }
-    cd.wire.error = static_cast<uint32_t *>(dev(64));
+    cd.wire.error = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 64));  // wait_check.hpp
+    cd.mem.push_back(cd.wire.error);
     q.memset(cd.wire.error, 0, 64);
     cd.noise = static_cast<k::DraftNoiseRec *>(dev(static_cast<size_t>(opt.slots) * sizeof(k::DraftNoiseRec)));
     q.memset(cd.noise, 0, static_cast<size_t>(opt.slots) * sizeof(k::DraftNoiseRec));
@@ -491,11 +493,7 @@ void Mtp::concat(sycl::queue &q, int rows, const bf16 *e, const bf16 *hn) {
 
 uint32_t Mtp::wire_error() {
   uint32_t e = 0;
-  for (size_t c = 0; c < cards_.size(); ++c) {
-    uint32_t w = 0;
-    fab_.compute(c).memcpy(&w, cards_[c].wire.error, 4).wait();
-    e |= w;
-  }
+  for (const auto &cd : cards_) e |= k::wait_error(cd.wire.error);
   return e;
 }
 

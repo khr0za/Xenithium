@@ -1,0 +1,44 @@
+# The versions the engine is built and tested with, for every package scripts/install-deps.sh takes from Intel's oneAPI
+# apt repository and from the kobuk-team intel-graphics PPA: "package version [sha256]" per line.
+# A sha256 marks a PPA package: the checksum of its amd64 .deb, which install-deps.sh fetches from the PPA's file store
+# once the build has left the PPA's apt index. Moving to a new stack: install it, run the gates and the served checks
+# on it, then replace the versions here (and the sha256 of each .deb).
+
+# GPU user-mode stack (PPA): Level Zero loader, compute runtime 26.35, its compiler libraries, its memory library
+libze1 1.32.0-1~26.04~ppa1 ddd80bf4c5cef21716bc1d7370cc055dc8803451c6e644a98d3dd534d91bc1b2
+libze-dev 1.32.0-1~26.04~ppa1 a6910d320ea8ba101819c747d13967c3f05cff6bada2fcb4eecd3ad8f43ece2e
+libze-intel-gpu1 26.35.39758.17-1~26.04~ppa1 57d52c023327d1864b6c78115357cadbf7f0f96742cf80a13bf2632b2922a9b8
+intel-opencl-icd 26.35.39758.17-1~26.04~ppa1 b2c259559787d4f28482b1248a32cb18c5655080575a3db8e55b491a22fd4ef9
+intel-ocloc 26.35.39758.17-1~26.04~ppa1 b11f2d7ccf6b97e53ce7934b658eb0ebce499c6839b38ff19a3636541b2981ff
+libigc2 2.41.15-1~26.04 13ee1bf87f90f02acebf19b01488cd6e98dacf3c34f20c0cfc74a395921ff615
+libigdfcl2 2.41.15-1~26.04 dc7f400dbd1ff03d13774f3398a0241fb4778deedbfabea97ff59e0d2e7c7ba3
+libigdgmm12 22.10.2-1~26.04~ppa1 11602874b828dabbc72dba83be32939fd28b934d056d8c864d87b55bd1b91744
+
+# oneAPI 2026.2 DPC++ compiler and SYCL runtime (Intel's repository keeps every version in its index)
+intel-oneapi-compiler-dpcpp-cpp-2026.2 2026.2.0-863
+intel-oneapi-compiler-dpcpp-cpp-common-2026.2 2026.2.0-863
+intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 2026.2.0-863
+intel-oneapi-compiler-dpcpp-eclipse-cfg-2026.2 2026.2.0-863
+intel-oneapi-compiler-cpp-eclipse-cfg-2026.2 2026.2.0-863
+intel-oneapi-compiler-shared-2026.2 2026.2.0-863
+intel-oneapi-compiler-shared-common-2026.2 2026.2.0-863
+intel-oneapi-compiler-shared-runtime-2026.2 2026.2.0-863
+intel-oneapi-dpcpp-cpp-2026.2 2026.2.0-863
+intel-oneapi-dpcpp-debugger-2026.2 2026.2.0-138
+intel-oneapi-icc-eclipse-plugin-cpp-2026.2 2026.2.0-863
+intel-oneapi-openmp-2026.2 2026.2.0-863
+intel-oneapi-openmp-common-2026.2 2026.2.0-863
+intel-oneapi-dev-utilities-2026.2 2026.2.0-51
+intel-oneapi-dev-utilities-eclipse-cfg-2026.2 2026.2.0-51
+intel-oneapi-libdpstd-devel-2022.14 2022.14.0-154
+intel-oneapi-tbb-2023.2 2023.2.0-492
+intel-oneapi-tbb-devel-2023.2 2023.2.0-492
+intel-oneapi-tcm-1.6 1.6.0-178
+intel-oneapi-umf-1.2 1.2.0-116
+intel-oneapi-common-vars 2026.2.0-35
+intel-oneapi-common-licensing-2026.2 2026.2.0-35
+intel-oneapi-common-oneapi-vars-2026.2 2026.2.0-35
+
+# oneDNN 3.13.2
+intel-oneapi-dnnl-2026.1 2026.1.0-617
+intel-oneapi-dnnl-devel-2026.1 2026.1.0-617

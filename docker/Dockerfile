@@ -15,11 +15,16 @@ ARG BASE=ubuntu:26.04
 
 # ---------------------------------------------------------------- deps
 FROM ${BASE} AS deps
-ARG ONEAPI_VERSION=2026.2.0-863
+# locked = the versions in docker/deps.lock (the tested ones); latest = the apt sources' newest
+ARG XEN_DEPS=locked
+# a mirror of the locked GPU-driver .deb files, tried before the PPA's file store (scripts/install-deps.sh)
+ARG XEN_DEPS_MIRROR=
 WORKDIR /opt/xenithium
 COPY docker/keys/ docker/keys/
+COPY docker/deps.lock docker/
 COPY scripts/install-deps.sh scripts/
-RUN ONEAPI_VERSION=${ONEAPI_VERSION} scripts/install-deps.sh && rm -rf /var/lib/apt/lists/*
+RUN XEN_DEPS=${XEN_DEPS} XEN_DEPS_MIRROR=${XEN_DEPS_MIRROR} XEN_DEPS_STRICT=1 scripts/install-deps.sh && \
+    rm -rf /var/lib/apt/lists/*
 # No oneCCL, by design (the two-card exchange is the engine's own): fail if anything pulls it in.
 RUN if dpkg -l | grep -qi 'intel-oneapi-ccl'; then echo "oneCCL must not be in this image" >&2; exit 1; fi
 
@@ -43,11 +48,14 @@ RUN mkdir -p /stage/build && \
 FROM ${BASE} AS runtime
 # marks this project's containers: the "containers hold the cards" checks skip them (their servers are seen as processes)
 LABEL org.xenithium=1
-ARG ONEAPI_VERSION=2026.2.0-863
+ARG XEN_DEPS=locked
+ARG XEN_DEPS_MIRROR=
 WORKDIR /opt/xenithium
 COPY docker/keys/ docker/keys/
+COPY docker/deps.lock docker/
 COPY scripts/install-deps.sh scripts/
-RUN ONEAPI_VERSION=${ONEAPI_VERSION} scripts/install-deps.sh --runtime && rm -rf /var/lib/apt/lists/*
+RUN XEN_DEPS=${XEN_DEPS} XEN_DEPS_MIRROR=${XEN_DEPS_MIRROR} XEN_DEPS_STRICT=1 scripts/install-deps.sh --runtime && \
+    rm -rf /var/lib/apt/lists/*
 COPY --from=build /stage/build/ build/
 COPY scripts/ scripts/
 COPY models/presets/ models/presets/

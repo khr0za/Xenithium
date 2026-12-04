@@ -99,7 +99,7 @@ void StepModelAdapter::prefill_logits(std::vector<float> &row) {
              all.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_ + 1) * v));
 }
 
-std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int depth, int sequences) {
+std::vector<int32_t> StepModelAdapter::first_drafts_run(int slot, int32_t first, int depth, int sequences) {
   m_.use_slot(slot);
   const int seqs = std::max(1, sequences);
   if (!m_.mtp_drafts(seqs)) {  // the prompt is in the DFlash drafter's context; depth 0 drafts nothing
@@ -153,7 +153,7 @@ int StepModelAdapter::pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) 
   return row;
 }
 
-std::vector<std::vector<int32_t>> StepModelAdapter::accept(const std::vector<SpecAccept> &a) {
+std::vector<std::vector<int32_t>> StepModelAdapter::accept_run(const std::vector<SpecAccept> &a) {
   if (static_cast<int>(a.size()) != vsegs_) throw std::invalid_argument("qwen38 adapter: one accept per verified segment");
   return m_.mtp_drafts(vsegs_) ? accept_mtp(a) : accept_dflash(a);
 }

@@ -316,6 +316,20 @@ static void test_owner(const xenithium::l0::Loader &loader) {
     share_mail.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::owner_share_words(kNMax) * 4));
     k::owner_mail_init(q, share_mail.inbox[c], k::owner_share_words(kNMax)).wait();
   }
+  // The copy path's targets readied on every peer, as the model readies them (Fabric::ready_for_peer_copies; without it
+  // the first copy into each waits out the owner's spin limit). Readying keeps a buffer's contents.
+  bool kept = true;
+  for (int c = 0; c < kC; ++c) {
+    constexpr size_t kPatternWords = 256;
+    std::vector<uint16_t> pattern(kPatternWords), back(kPatternWords);
+    for (size_t i = 0; i < kPatternWords; ++i) pattern[i] = static_cast<uint16_t>(0x3c00 + 97 * c + i);
+    f.compute(c).memcpy(out[c], pattern.data(), kPatternWords * 2).wait();
+    f.ready_for_peer_copies(c, out[c]);
+    f.ready_for_peer_copies(c, recv[c]);
+    f.compute(c).memcpy(back.data(), out[c], kPatternWords * 2).wait();
+    kept = kept && back == pattern;
+  }
+  expect(kept, "ready_for_peer_copies: every card's buffer keeps its contents");
   auto sum_wire = [&](int c) {
     k::PairWire w;
     w.error = err[c];
@@ -400,6 +414,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
         for (int c = 0; c < kC; ++c) {
           uint32_t x = 0;
           f.compute(c).memcpy(&x, err[c], 4).wait();
+          f.compute(c).memset(err[c], 0, 4).wait();  // per check: one timed-out wait must not fail every check after it
           e |= x;
         }
         expect(bad_sum == 0 && touched == 0 && bad_share == 0 && e == 0,

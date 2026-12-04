@@ -22,9 +22,10 @@ QsaSet QsaSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
       const std::string L = std::string(kPrefix) + "layers." + std::to_string(l) + ".self_attn.";
       auto raw = [&](const std::string &t) { return reinterpret_cast<const kernels::qsa_bf16 *>(dense.at(c, L + t).ptr); };
       kernels::QsaWeights w;
-      w.qkv = dense.at(c, L + "q_proj.weight").dense();
-      w.idx = dense.at(c, L + "indexer.index_qk_proj.weight").dense();
-      w.o = dense.at(c, L + "o_proj.weight").dense();
+      // read once a step among the other layers' weights: their 1-8-row loads past L2 (kernels::DenseL2)
+      w.qkv = kernels::streamed(dense.at(c, L + "q_proj.weight").dense());
+      w.idx = kernels::streamed(dense.at(c, L + "indexer.index_qk_proj.weight").dense());
+      w.o = kernels::streamed(dense.at(c, L + "o_proj.weight").dense());
       w.q_norm = raw("q_norm.weight");
       w.k_norm = raw("k_norm.weight");
       w.iq_norm = raw("indexer.q_layernorm.weight");

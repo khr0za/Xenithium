@@ -141,6 +141,15 @@ void log_ranking(const model::RouteRecord *rec, const std::string &file) {
                rec->loaded() ? "the hot set placed from it" : "none yet (the default placement this run)");
 }
 
+void log_warm_up_wire_errors(uint32_t bits) {
+  if (bits == 0) return;
+  std::fprintf(stderr,
+               "server: warning: a cross-card wait timed out in the warm-up (wire error bits 0x%x): a call waited out its limit for another "
+               "card's rows or flag, and the sums of that call were wrong. Usual cause: a buffer another card copies into, not readied at load "
+               "(Fabric::ready_for_peer_copies); otherwise a card that stalled. Please report it with this log.\n",
+               bits);
+}
+
 void log_rope(int64_t context, int64_t trained, double yarn_factor, const char *why_none, bool tiers) {
   if (trained <= 0 || context <= trained) return;
   if (yarn_factor > 1.0)

@@ -94,14 +94,14 @@ XEN_HOT_RANK=${XEN_HOT_RANK-auto}
 XEN_MOE_CPU=${XEN_MOE_CPU:-off}
 XEN_MOE_CPU_THREADS=${XEN_MOE_CPU_THREADS:-8}
 XEN_MOE_CPU_CORES=${XEN_MOE_CPU_CORES:-}
-XEN_MOE_CPU_PCT=${XEN_MOE_CPU_PCT:-70}
+XEN_MOE_CPU_PCT=${XEN_MOE_CPU_PCT:-100}  # every cold read to the CPU pool (2x B70: +6 % spec off, +11 % DFlash2 at 4K x1 against 70)
 XEN_MOE_CPU_MIN_ROWS=${XEN_MOE_CPU_MIN_ROWS:-1}
-XEN_MOE_CPU_MIN_COLD=${XEN_MOE_CPU_MIN_COLD:-2}
+XEN_MOE_CPU_MIN_COLD=${XEN_MOE_CPU_MIN_COLD:-1}
 XEN_MOE_CPU_TIMEOUT_MS=${XEN_MOE_CPU_TIMEOUT_MS:-500}
 XEN_RESERVE=${XEN_RESERVE:-0.25}
 XEN_GRAPHS=${XEN_GRAPHS:-1}
 XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-0}
-XEN_PREFILL_STALL_MS=${XEN_PREFILL_STALL_MS:-100}
+XEN_PREFILL_STALL_MS=${XEN_PREFILL_STALL_MS:-0}  # 0: prompts run whole beside decoding streams (4K x5 total 35.9 -> 103.7 tok/s; the streams wait during a prompt); upstream 100
 XEN_PREFILL_PART_MS=${XEN_PREFILL_PART_MS:--1}
 XEN_PREFILL_MERGE=${XEN_PREFILL_MERGE:-16}
 XEN_PREFILL_MOE=${XEN_PREFILL_MOE:-w4a16}
@@ -133,6 +133,7 @@ XEN_DRAFTER_DEFER=${XEN_DRAFTER_DEFER:-64}
 XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0.02}
 XEN_DRAFTER_TREE=${XEN_DRAFTER_TREE:-7}
 XEN_DRAFTER_TREE_SEQS=${XEN_DRAFTER_TREE_SEQS:-2}
+XEN_DRAFTER_TREE_NOISE=${XEN_DRAFTER_TREE_NOISE:-auto}
 # 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards)
 XEN_STEP_ROWS=${XEN_STEP_ROWS:-0}
 XEN_SEG_ROWS=${XEN_SEG_ROWS:-16}
@@ -143,6 +144,7 @@ XEN_DRAFTER_MTP_FROM=${XEN_DRAFTER_MTP_FROM:-9}
 XEN_DRAFTER_INT4=${XEN_DRAFTER_INT4:-1}
 XEN_WIRE=${XEN_WIRE:-bf16}
 XEN_PREFILL_WIRE=${XEN_PREFILL_WIRE:-auto}
+XEN_DECODE_WIRE=${XEN_DECODE_WIRE:-auto}
 XEN_YARN_TIERS=${XEN_YARN_TIERS:-on}
 XEN_TP=${XEN_TP:-2}
 XEN_CARD=${XEN_CARD:-0}
@@ -198,11 +200,11 @@ XEN_VISION_FFMPEG=${XEN_VISION_FFMPEG-ffmpeg}
 XEN_VIDEO_MAX_PIXELS=${XEN_VIDEO_MAX_PIXELS:-25165824}
 XEN_VIDEO_FPS=${XEN_VIDEO_FPS:-2}
 
-cmd=(./build/xenithium-server --model "$XEN_MODEL" --host "$XEN_HOST" --port "$XEN_PORT" --served-model-name "$XEN_SERVED_NAME"
+cmd=("${XEN_SERVER_BIN:-./build/xenithium-server}" --model "$XEN_MODEL" --host "$XEN_HOST" --port "$XEN_PORT" --served-model-name "$XEN_SERVED_NAME"
      --slots "$XEN_SLOTS" --context "$XEN_CONTEXT" --kv-pool-tokens "$XEN_KV_POOL_TOKENS" --kv "$XEN_KV" --kv-split "$XEN_KV_SPLIT" --reserve "$XEN_RESERVE" --graphs "$XEN_GRAPHS"
      --prefill-chunk "$XEN_PREFILL_CHUNK" --prefill-stall-ms "$XEN_PREFILL_STALL_MS" --prefill-part-ms "$XEN_PREFILL_PART_MS" --prefill-merge "$XEN_PREFILL_MERGE" --prefill-moe "$XEN_PREFILL_MOE" --prefill-dense "$XEN_PREFILL_DENSE" --decode-moe "$XEN_DECODE_MOE" --gdn-w4 "$XEN_GDN_W4" --prefill-cold-stage "$XEN_PREFILL_COLD_STAGE" --prefill-fetch "$XEN_PREFILL_FETCH" --prefill-graphs "$XEN_PREFILL_GRAPHS" --sample-threads "$XEN_SAMPLE_THREADS" --warmup "$XEN_WARMUP" --max-queue "$XEN_MAX_QUEUE" --queue-policy "$XEN_QUEUE_POLICY"
      --queue-aging "$XEN_QUEUE_AGING" --queue-timeout "$XEN_QUEUE_TIMEOUT" --idle-timeout "$XEN_IDLE_TIMEOUT"
-     --log-interval "$XEN_LOG_INTERVAL" --drafter "$XEN_DRAFTER" --draft-vocab "$XEN_DRAFT_VOCAB" --drafter-defer "$XEN_DRAFTER_DEFER" --drafter-cut "$XEN_DRAFTER_CUT" --drafter-tree "$XEN_DRAFTER_TREE" --drafter-tree-seqs "$XEN_DRAFTER_TREE_SEQS" --step-rows "$XEN_STEP_ROWS" --seg-rows "$XEN_SEG_ROWS" --drafter-wide "$XEN_DRAFTER_WIDE" --drafter-tree-wide "$XEN_DRAFTER_TREE_WIDE" --drafter-mtp-from "$XEN_DRAFTER_MTP_FROM" --drafter-int4 "$XEN_DRAFTER_INT4" --wire "$XEN_WIRE" --prefill-wire "$XEN_PREFILL_WIRE" --yarn-tiers "$XEN_YARN_TIERS" --tp "$tp" --card "$card" --emu-card "$XEN_EMU_CARD" --w4-items "$XEN_W4_ITEMS" --attn-select "$XEN_ATTN_SELECT" --prefill-select "$XEN_PREFILL_SELECT" --decode-attn "$XEN_DECODE_ATTN" --decode-w4 "$XEN_DECODE_W4"
+     --log-interval "$XEN_LOG_INTERVAL" --drafter "$XEN_DRAFTER" --draft-vocab "$XEN_DRAFT_VOCAB" --drafter-defer "$XEN_DRAFTER_DEFER" --drafter-cut "$XEN_DRAFTER_CUT" --drafter-tree "$XEN_DRAFTER_TREE" --drafter-tree-seqs "$XEN_DRAFTER_TREE_SEQS" --drafter-tree-noise "$XEN_DRAFTER_TREE_NOISE" --step-rows "$XEN_STEP_ROWS" --seg-rows "$XEN_SEG_ROWS" --drafter-wide "$XEN_DRAFTER_WIDE" --drafter-tree-wide "$XEN_DRAFTER_TREE_WIDE" --drafter-mtp-from "$XEN_DRAFTER_MTP_FROM" --drafter-int4 "$XEN_DRAFTER_INT4" --wire "$XEN_WIRE" --prefill-wire "$XEN_PREFILL_WIRE" --decode-wire "$XEN_DECODE_WIRE" --yarn-tiers "$XEN_YARN_TIERS" --tp "$tp" --card "$card" --emu-card "$XEN_EMU_CARD" --w4-items "$XEN_W4_ITEMS" --attn-select "$XEN_ATTN_SELECT" --prefill-select "$XEN_PREFILL_SELECT" --decode-attn "$XEN_DECODE_ATTN" --decode-w4 "$XEN_DECODE_W4"
      --prefill-attn "$XEN_PREFILL_ATTN" --prefill-w4 "$XEN_PREFILL_W4" --prefill-gemm "$XEN_PREFILL_GEMM" --attn-tail "$XEN_ATTN_TAIL" --prefill-short "$XEN_PREFILL_SHORT" --prefill-a8-body "$XEN_PREFILL_A8_BODY" --lm-head "$XEN_LM_HEAD" --lm-head-tiles "$XEN_LM_HEAD_TILES" --draft-head "$XEN_DRAFT_HEAD"
      --prefill-gemm-rows "$XEN_PREFILL_GEMM_ROWS" --kv-lend "$XEN_KV_LEND" --kv-lend-keep "$XEN_KV_LEND_KEEP" --kv-lend-park-s "$XEN_KV_LEND_PARK_S" --kv-lend-pressure "$XEN_KV_LEND_PRESSURE" --kv-lend-grace-s "$XEN_KV_LEND_GRACE_S" --expert-exchange "$XEN_EXPERT_EXCHANGE" --prefix-cache "$XEN_PREFIX_CACHE" --prefix-cache-gib "$XEN_PREFIX_CACHE_GIB" --prefix-mark-min "$XEN_PREFIX_MARK_MIN" --prefix-live "$XEN_PREFIX_LIVE"
      --adaptive-depth "$XEN_ADAPTIVE_DEPTH" --unequal-segments "$XEN_UNEQUAL_SEGMENTS" --lookup "$XEN_LOOKUP" --mtp-depth "$XEN_MTP_DEPTH" --chat-template "${XEN_CHAT_TEMPLATE/#\~/$HOME}"
@@ -266,7 +268,7 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$XEN_PORT") 2>/dev/null; then
 fi
 # other containers hold the cards; this project's own (label org.xenithium, docker/Dockerfile) share the host's
 # process table, so a server in one was caught by the check above
-others=$(docker ps --format '{{.Label "org.xenithium"}}	{{.Names}}' 2>/dev/null | awk -F'\t' '$1 != "1" {print $2}' | tr '\n' ' ')
+others=$(docker ps --format '{{.Label "org.xenithium"}}	{{.Names}}' 2>/dev/null | awk -F'\t' '$1 != "1" {print $2}' | tr '\n' ' ' || true)
 if [[ "$XEN_STUB" != 1 && -n "$others" ]]; then
   echo "start-server: containers hold the cards ($others); stop them first" >&2
   exit 1

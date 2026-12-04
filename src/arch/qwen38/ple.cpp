@@ -17,7 +17,7 @@ PleSet PleSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
     auto raw = [&](const char *t) { return reinterpret_cast<const kernels::ple_bf16 *>(dense.at(c, L + t).ptr); };
     kernels::PleWeights w;
     const auto &kv = dense.at(c, L + "key_proj.weight");
-    w.kv = kv.dense();
+    w.kv = kernels::streamed(kv.dense());  // read once a step: 1-8-row loads past L2 (kernels::DenseL2)
     w.nk = raw("norm_key.weight");
     w.nq = raw("norm_query.weight");
     w.ncw = raw("norm_conv.weight");

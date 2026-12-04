@@ -33,6 +33,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/comm/wait_bound.hpp"
 
 namespace xenithium::kernels {
 
@@ -85,6 +86,21 @@ struct MoeRowsScratch {
   int32_t *stage_list = nullptr;
   int stage_cap = 0, stage_min_segs = 2, stage_min_rows = 64;
   size_t stage_stride = 0;
+  // The host stage (ExpertStoreOptions::cold_map: the cold blobs are in a file map, which no kernel can read). With hs_mail
+  // and MoeWeights:cold, every cold expert the call routes to (any m) gets a stage slot: the plan launch lists the blobs
+  // in hs_mail, the CPU pool (MoeCpuStage) copies them into hs_ring, a host task waits for the pool's done word (no GPU
+  // kernel waits: the launches after it start when it ends), and a copy launch moves the ring into `stage` (uncached loads: the ring is reused every layer). stage_cap must hold the most
+  // cold experts of a layer on this card; a call past it reads a wrong blob (never the map) and sets hs_state[2].
+  MoeStageMail *hs_mail = nullptr;
+  const uint8_t *hs_ring = nullptr;
+  uint32_t *hs_state = nullptr;  // device [16]: [0] request counter, [1] this call's request (0: none), [2] error bits, [3] blobs, [4] calls
+  const MoeStageMail *hs_peer = nullptr;  // TP2: the peer card's mailbox; the host task waits for both cards' copies of the call
+  int hs_wait_ms = 2000;  // the host task's bound on both pools' copies (evicted pages come from the drive)
+  // With hs_mail: device [experts] (nullptr: off). The hot experts' gate_up / down run before the host task, from this table
+  // (a cold expert: nullptr, which the kernels skip), while the pool copies the cold blobs; after the copy, the same
+  // launches run the cold experts from tab2 (a hot expert: nullptr). The same bits: each expert's rows are computed once.
+  // Not with MoeShape::rot under W4A16 (the h rotation runs in place, twice would be wrong): there the call runs as one pass.
+  const uint8_t **tab_hot = nullptr;
 };
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries
@@ -106,7 +122,7 @@ struct MoeRowsWire {
   uint32_t *peer_inbox = nullptr;
   uint32_t *error = nullptr;
   int rows_max = 0;
-  uint64_t wait_cycles = 11200000000ull;  // >= 4 s at 2.8 GHz (a chunk's launches are long)
+  uint64_t wait_cycles = prompt_wait_ticks();  // comm/wait_bound.hpp (a chunk's launches are long)
   bool split = false;  // no exchange here; combine leaves the card's fp32 sum in MoeRowsScratch:part
   // Split only: the peer's rows of part are combined first and sent (pair_split_send) while
   // the shared expert and the own rows run; the caller then calls pair_split_finish.

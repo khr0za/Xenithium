@@ -513,8 +513,9 @@ class GqaMergeK;
 class GqaTrainedMergeK;
 // sel_n = the page selection's counts per (segment, kv head) (gqa_select): a segment with a count
 // cut its splits by it; 0 / null = by the row's position. D: head_dim (part rows D + 16 floats); Gate: the sigmoid gate (llama: none).
+// mt: the attention's least tiles per split (attn_seg's; 0 = cut_tps).
 template <int D, bool Gate, bool Trained = false>
-sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const SegW &sw, const GqaScratch &sc, const int32_t *sel_n) {
+sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const SegW &sw, const GqaScratch &sc, const int32_t *sel_n, int mt = 0) {
   constexpr int kMI = 16, kMD = D / kMI, kL = 32, kPartStride = D + 16;  // items, dims per item, gather lanes
   static_assert(kGqaSplits == 2 * kL, "two 32-lane gathers cover the splits");
   const int hq = s.hq(), hkv = s.hkv(), G = s.grp();
@@ -533,7 +534,8 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
     const int ntok = seg_vpos(rec, rstride, sr) + 1, ntiles = nsel > 0 ? nsel : (ntok + kTile - 1) / kTile;  // a tree row's splits by its depth
     // windowed: the row's tiles lo .. its last, tile t in split t % kGqaWinSplits (in tile order)
     const int wlo = win > 0 ? (ntok > win ? ntok - win : 0) / kTile : 0;
-    const int nt = win > 0 ? (ntok - 1) / kTile - wlo + 1 : cut_nsp(ntiles, (Trained && nsel > 0) ? sel_tps(ntiles) : cut_tps(ntiles));
+    const int ct = cut_tps(ntiles);
+    const int nt = win > 0 ? (ntok - 1) / kTile - wlo + 1 : cut_nsp(ntiles, (Trained && nsel > 0) ? sel_tps(ntiles) : (ct > mt ? ct : mt));
     auto split_of = [=](int t) SYCL_ESIMD_FUNCTION { return win > 0 ? (wlo + t) % kGqaWinSplits : t; };
     const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kGqaSplits * G + hh) * kPartStride;
     const uint32_t ts = static_cast<uint32_t>(G * kPartStride);  // floats between splits
@@ -665,13 +667,13 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw
   });
 }
 
-sycl::event merge(sycl::queue &q, const GqaShape &s, int rows, int ldy, const SegW &sw, const GqaScratch &sc, const int32_t *sel_n = nullptr) {
+sycl::event merge(sycl::queue &q, const GqaShape &s, int rows, int ldy, const SegW &sw, const GqaScratch &sc, const int32_t *sel_n = nullptr, int mt = 0) {
   if (s.split_merge) {
-    if (s.head_dim != 128 || s.gate || sel_n) throw std::invalid_argument("gqa merge: the split merge is built for head_dim 128 without the gate or selection");
+    if (s.head_dim != 128 || s.gate || sel_n || mt > 1) throw std::invalid_argument("gqa merge: the split merge is built for head_dim 128 without the gate or selection");
     return merge_sp<128>(q, s, rows, sw, sc);
   }
-  if (s.head_dim == 256 && s.gate) return merge_d<256, true>(q, s, rows, ldy, sw, sc, sel_n);
-  if (s.head_dim == 128 && !s.gate) return merge_d<128, false>(q, s, rows, ldy, sw, sc, sel_n);
+  if (s.head_dim == 256 && s.gate) return merge_d<256, true>(q, s, rows, ldy, sw, sc, sel_n, mt);
+  if (s.head_dim == 128 && !s.gate) return merge_d<128, false>(q, s, rows, ldy, sw, sc, sel_n, mt);
   throw std::invalid_argument("gqa merge: head_dim 256 with the gate or 128 without");
 }
 
@@ -699,13 +701,13 @@ sycl::event attn_kv(sycl::queue &q, const GqaShape &s, int rows, const GqaCache 
 }
 
 // the group attention at 128 GRF (gqa_seg.hpp; the 256-GRF instances are gqa_seg.cpp's)
-sycl::event attn_seg128(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const SegW &sw, const GqaScratch &sc, int ns, int rm, bool pf) {
+sycl::event attn_seg128(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const SegW &sw, const GqaScratch &sc, int ns, int rm, bool pf, int mt = 0) {
   using namespace gqa_detail;
   const bool i8 = s.kv == QsaKv::i8;
   if (s.kv == QsaKv::i8v4) {  // int8-v4 KV, grp 6 at head_dim 256 (the dense 27B)
     if (s.grp() != 6 || s.head_dim != 256) throw std::invalid_argument("gqa_decode: int8-v4 KV is built for 6 q heads per kv head at head_dim 256");
     const int32_t *rec = sw.rec;
-#define XEN_V4(RM, QK, LO) return attn_seg<QsaKv::i8v4, 6, RM, 0, false, 256, QK, LO>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
+#define XEN_V4(RM, QK, LO) return attn_seg<QsaKv::i8v4, 6, RM, 0, false, 256, QK, LO>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt);
     if (!s.dec_exact()) {
       if (rm != 1) throw std::invalid_argument("gqa_decode: the decode attention numerics run 1-row groups at 128 GRF");
       if (s.dec_qk == 0) XEN_V4(1, 0, false)
@@ -722,16 +724,16 @@ sycl::event attn_seg128(sycl::queue &q, const GqaShape &s, int rows, const GqaCa
   if (!s.dec_exact()) {  // the decode attention numerics, one row per group (the 128-GRF pick: gqa_attn_group)
     if (rm != 1) throw std::invalid_argument("gqa_decode: the decode attention numerics run 1-row groups at 128 GRF");
     const int32_t *rec = sw.rec;
-    if (!i8) return attn_seg<QsaKv::bf16, 6, 1, 0, false, 256, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
-    if (s.dec_qk == 0) return attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
-    if (s.dec_qk == 2) return attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 2, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
-    return s.dec_p_lo ? attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 1, true>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf)
-                      : attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 1, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
+    if (!i8) return attn_seg<QsaKv::bf16, 6, 1, 0, false, 256, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt);
+    if (s.dec_qk == 0) return attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 0, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt);
+    if (s.dec_qk == 2) return attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 2, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt);
+    return s.dec_p_lo ? attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 1, true>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt)
+                      : attn_seg<QsaKv::i8, 6, 1, 0, false, 256, 1, false>(q, s, rows, c, rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt);
   }
 #define XEN_SEG(G, RM, D)                                                                                                  \
   if (s.grp() == G && rm == RM && s.head_dim == D)                                                                         \
-    return i8 ? attn_seg<QsaKv::i8, G, RM, 0, false, D>(q, s, rows, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf)  \
-              : attn_seg<QsaKv::bf16, G, RM, 0, false, D>(q, s, rows, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf);
+    return i8 ? attn_seg<QsaKv::i8, G, RM, 0, false, D>(q, s, rows, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt)  \
+              : attn_seg<QsaKv::bf16, G, RM, 0, false, D>(q, s, rows, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, nullptr, nullptr, pf, mt);
   XEN_SEG(6, 1, 256)
   XEN_SEG(6, 2, 256)
   XEN_SEG(6, 4, 256)
@@ -761,6 +763,16 @@ sycl::event attn_sel(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     return attn_seg<QsaKv::i8, 6, 1, 0, true, 256, 1, false>(q, s, rows, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, sc.sel, sc.sel_n, group.pf);
   return gqa_attn_seg_sel_xl(q, s, rows, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.part, ns, group_rows, sc.sel, sc.sel_n, group.pf);
 }
+
+// XEN_ATTN_TPS (WP8, a numerics change: off by default): the dense decode attention of a step whose segments hold >=
+// XEN_ATTN_TPS_ROWS rows (default 2) cuts each row's context into splits of at least XEN_ATTN_TPS tiles (64 tokens
+// each), not ceil(ntiles / 64): fewer work-groups, each paying its q load, its partial store and the merge's read for
+// more tiles. Below 64 x XEN_ATTN_TPS tiles of context only; the merge cuts the same way. 0 / 1 = off.
+int env_int(const char *k, int d) {
+  const char *e = std::getenv(k);
+  return e && *e ? std::atoi(e) : d;
+}
+const int g_attn_tps = env_int("XEN_ATTN_TPS", 0), g_attn_tps_rows = env_int("XEN_ATTN_TPS_ROWS", 2);
 
 }  // namespace
 
@@ -973,20 +985,24 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
   if (step.select > 0 && s.head_dim != kD) throw std::invalid_argument("gqa_decode: page selection is built for head_dim 256");
   if (sel && (!c.kmin || !sc.sel_key)) throw std::invalid_argument("gqa_decode: page selection needs the cache's bounds and the selection scratch");
   if (sel) gqa_select(q, s, rows, c, step.pos, step.stride, step.seg_rows, sc.q, step.select, step.pos_bound, sc, step.select_slots);
+  int mt = 0;  // XEN_ATTN_TPS (below)
   {
     const int seg = seg_size(rows, step.seg_rows);
     GqaGroup gg = gqa_attn_group(s, seg, step.pos_bound);
     if (step.attn_rows != 0) gg.rows = step.attn_rows;
     if (step.attn_grf > 0) gg.grf = step.attn_grf;
     if (step.attn_pf >= 0) gg.pf = step.attn_pf != 0;
+    // XEN_ATTN_TPS: the dense group kernel only (not the per-row kernel, selection, trained QSA, windows, split merge)
+    if (g_attn_tps > 1 && seg >= g_attn_tps_rows && !trained && !sel && gg.rows >= 0 && s.window <= 0 && !s.split_merge) mt = g_attn_tps;
+    const int nsm = mt > 1 ? std::min(ns, (step.pos_bound + kTile * mt - 1) / (kTile * mt)) : ns;  // the most splits a row can use
     if (trained) e.attn = gqa_attn_seg_trained_xl(q, s, rows, c, step, sc.q, sc.part, ns);
     else if (sel) e.attn = attn_sel(q, s, rows, c, sw, sc, ns, gg);
     else if (gg.rows < 0) e.attn = attn_kv(q, s, rows, c, sw, sc, ns);
-    else if (gg.grf == 128) e.attn = attn_seg128(q, s, rows, c, sw, sc, ns, gg.rows, gg.pf);
-    else e.attn = gqa_attn_seg_xl(q, s, rows, c, step.pos, step.stride, step.seg_rows, sc.q, sc.part, ns, gg.rows, gg.pf, step.tree);
+    else if (gg.grf == 128) e.attn = attn_seg128(q, s, rows, c, sw, sc, nsm, gg.rows, gg.pf, mt);
+    else e.attn = gqa_attn_seg_xl(q, s, rows, c, step.pos, step.stride, step.seg_rows, sc.q, sc.part, nsm, gg.rows, gg.pf, step.tree, mt);
   }
   e.merge = trained ? merge_d<256, true, true>(q, s, rows, w.qkv_n(), sw, sc, step.trained_qsa.counts)
-                    : merge(q, s, rows, w.qkv_n(), sw, sc, sel ? sc.sel_n : nullptr);
+                    : merge(q, s, rows, w.qkv_n(), sw, sc, sel ? sc.sel_n : nullptr, mt);
   e.o = w.dense() ? dense_gemm(q, rows, sc.attn, w.o_d, sc.partial, o_ks) : w4a16_gemm_rows(q, rows, sc.attn, w.o.w, w.o.scales, sc.partial, w.o.n, w.o.k, o_ks);
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;

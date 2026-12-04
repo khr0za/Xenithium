@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 
 #include <sycl/sycl.hpp>
 
@@ -71,12 +72,21 @@ void ds_select_ref(int seg_rows, const uint64_t *keys, const float *packed, cons
 // DDTree's best-first draft tree with DSpine's scores (df_tree's walk and output words,
 // kDfTreeInts per segment): a node at depth d < seg_rows - 1 has block row d + 1's 16 candidates, each scored as
 // ds_select scores it given the node's pick (the root: the anchor's packed row 0), as log-softmax over the 16, best
-// first; then up to `budget` times the frontier's best joins (cut > 0: not below log(cut)). Greedy only (no noise).
+// first; then up to `budget` times the frontier's best joins (cut > 0: not below log(cut)).
 // inv_temp: df_tree's (the scores x inv_temp before the log-softmax).
+// noise (DICE): segment s is noised when rec is set and 0 < rec[s].inv_t <= inv_t_max (sampled at a temperature of at
+// least 1 / inv_t_max). It scores each candidate of block row j as ds_select does, score x inv_t + gumbel(key, pos + j -
+// 1, token), in place of the inv_temp score (the log-softmax and the walk are unchanged). The other segments (greedy,
+// or sampled cooler than the bound) and a null rec are the inv_temp tree bit for bit.
+struct DsTreeNoise {
+  const DraftNoiseRec *rec = nullptr;  // per segment (ds_tree) / this segment's (ds_tree_ref); null: no noise
+  float inv_t_max = std::numeric_limits<float>::infinity();
+};
 sycl::event ds_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *packed, const ds_bf16 *tsv, const ds_bf16 *tg, const ds_bf16 *bias,
-                    const DsTail &tail, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f);
+                    const DsTail &tail, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f, DsTreeNoise noise = {});
 void ds_tree_ref(int seg_rows, const uint64_t *keys, const float *packed, const uint16_t *tsv, const uint16_t *tg, const uint16_t *bias, const uint16_t *out, int hidden,
-                 float eps, const float *rms, const uint16_t *msg, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f);
+                 float eps, const float *rms, const uint16_t *msg, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f,
+                 DsTreeNoise noise = {});
 // The table build's activations: dst[r][i] = bf16(bf16(src[r][i]) x w[i]) (w null: x scale); bf16 [rows][n].
 sycl::event ds_scale_rows(sycl::queue &q, int rows, int n, const ds_bf16 *src, const ds_bf16 *w, float scale, ds_bf16 *dst);
 

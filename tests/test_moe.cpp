@@ -61,6 +61,11 @@ std::string cmp_text(const Cmp &c) {
   return b;
 }
 bool cmp_ok(const Cmp &c) { return c.scaled <= 1.0 / 128 && c.off * 100 <= c.n; }
+// moe_rows against moe_decode (test_rows): both round each expert's y_e to bf16, after another fp32 sum order (and the
+// rotated decode rounds h, rotates and rounds it again), so one y_e can round 1 ulp the other way. Weighted, that ulp can
+// be larger than 1/128 of the output when the experts' terms cancel (card B: 1.08e-2 in one row of 37, the other rows
+// bit-identical), so this check allows 2/128. A real error (a doubled scale) fails it: test_rows checks that too.
+bool cmp_rows_ok(const Cmp &c) { return c.scaled <= 2.0 / 128 && c.off * 100 <= c.n; }
 
 // One synthetic expert: GPTQ tensors + its packed blob + the dequantised reference.
 struct Expert {
@@ -1373,6 +1378,22 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   const Cmp cmp = compare(a, dec, H);
   bool same = true;
   if (C > 1) same = read16(f.compute(1), orow[1], a.size()) == a;
+  // A real error must still fail cmp_rows_ok: one fp16 down scale (group 0, column 0) of row 0's first expert on card 0
+  // doubled (+0.5, so a zero scale changes too); restored, the output is the first run's again, bit for bit.
+  Cmp bad;
+  bool restored = false;
+  {
+    std::vector<const uint8_t *> tab(static_cast<size_t>(m.s.experts));
+    f.compute(0).memcpy(tab.data(), d[0].w.blobs, tab.size() * sizeof(tab[0])).wait();
+    auto *sp = reinterpret_cast<sycl::half *>(const_cast<uint8_t *>(tab[static_cast<size_t>(rids[0])]) + d[0].w.blob.dn_scales);
+    sycl::half old_s;
+    f.compute(0).memcpy(&old_s, sp, 2).wait();
+    const sycl::half new_s = sycl::half(static_cast<float>(old_s) * 2.f + 0.5f);
+    f.compute(0).memcpy(sp, &new_s, 2).wait();
+    bad = compare(run_rows(1), dec, H);
+    f.compute(0).memcpy(sp, &old_s, 2).wait();
+    restored = run_rows(0) == a;
+  }
   const auto again = run_rows(1);
   // the work-group-per-block gate_up / down == the segment kernels, bit for bit (two calls:
   // the wire's parity keeps alternating)
@@ -1484,8 +1505,10 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   char what[300];
   std::snprintf(what, sizeof what, "%s rows %d (%d card%s): routing == the decode path's (ids exact, weights 1e-5)", tag, M, C, C > 1 ? "s" : "");
   expect(route, what);
-  std::snprintf(what, sizeof what, "%s rows %d: out vs the decode path on 4-row slices %s", tag, M, cmp_text(cmp).c_str());
-  expect(cmp_ok(cmp), what);
+  std::snprintf(what, sizeof what, "%s rows %d: out vs the decode path on 4-row slices %s (bound 2/128)", tag, M, cmp_text(cmp).c_str());
+  expect(cmp_rows_ok(cmp), what);
+  std::snprintf(what, sizeof what, "%s rows %d: one doubled down scale fails that bound (%s); restored, bit-identical", tag, M, cmp_text(bad).c_str());
+  expect(!cmp_rows_ok(bad) && restored, what);
   std::snprintf(what, sizeof what, "%s rows %d: both cards bit-identical, run-to-run bit-identical, no mailbox error", tag, M);
   expect(same && again == a && err == 0, what);
   std::snprintf(what, sizeof what, "%s rows %d: split into two calls (at M / 4, at about M / 2) == one call, bit for bit", tag, M);

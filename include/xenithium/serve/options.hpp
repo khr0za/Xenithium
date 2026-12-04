@@ -34,6 +34,7 @@ struct Options {
   std::string emu_card = "off";  // off | b60 | b65: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
+  std::string decode_wire = "auto";  // qwen38: the decode two-card sums: bf16 partials or fp32; auto = fp32 (qwen35: --wire)
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
   int threads = 16;
   bool graphs = true;
@@ -83,9 +84,9 @@ struct Options {
   std::string moe_cpu = "off";  // off | auto | avx512 | avx2
   int moe_cpu_threads = 8;  // per card
   std::string moe_cpu_cores;  // first core per card, "A,B" (empty = 0 and threads; -1 = unpinned)
-  int moe_cpu_pct = 70;
+  int moe_cpu_pct = 100;  // 53df6d5d 2026-11-30: 100 beat 70 on the 2x B70 + 9950X (Flash-Next TP2 4K x1 +6 %, DFlash2 +11 %)
   int moe_cpu_min_rows = 1;
-  int moe_cpu_min_cold = 2;
+  int moe_cpu_min_cold = 1;
   int moe_cpu_timeout_ms = 500;
 
   // ---- drafters ----
@@ -98,6 +99,9 @@ struct Options {
   double drafter_cut = 0.02;
   int drafter_tree = 7;  // DDTree: qwen35's DFlash 2 tree nodes per pass, one greedy stream (0 = the chain)
   int drafter_tree_seqs = 2;  // trees in steps of up to this many sequences (1 = one stream only)
+  // auto | on | off: a sampled request's DSpine tree scores carry its draws (DFlashOptions::tree_noise: by_temperature,
+  // always, off)
+  std::string drafter_tree_noise = "auto";
   // qwen35 step rows:
   // step_rows: a step's rows in all, 8, 16 or 32 (llama / flint run 8 at any setting; 8 needs slots <= 8);
   // seg_rows: one sequence's verify, 8 or 16 (16 = the default: a drafter trained on a 16-token block, DSpine b16;

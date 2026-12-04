@@ -1,4 +1,5 @@
 #include "xenithium/arch/qwen35/head.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -59,7 +60,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     if (C > 1) {
       k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096));
       k.wire.step = static_cast<int32_t *>(dev(4));
-      k.wire.error = static_cast<uint32_t *>(dev(4));
+      k.wire.error = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 64));
     }
   }
   mode_ = lm_[0].is_w4() ? (lm8_.empty() ? HeadMode::int4 : HeadMode::rescore) : HeadMode::int8;
@@ -76,7 +77,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
       std::vector<uint32_t> empty(1024, kernels::kMailEmpty);
       q.memcpy(k.wire.inbox, empty.data(), 4096);
       q.memset(k.wire.step, 0, 4);
-      q.memset(k.wire.error, 0, 4);
+      q.memset(k.wire.error, 0, 64);
     }
     q.wait();
   }
@@ -176,9 +177,7 @@ std::vector<int32_t> Head::tokens(int card, int rows) {
 }
 
 uint32_t Head::wire_error(int c) {
-  uint32_t e = 0;
-  if (cards_[static_cast<size_t>(c)].wire.error) fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
-  return e;
+  return kernels::wait_error(cards_[static_cast<size_t>(c)].wire.error);
 }
 
 }  // namespace xenithium::arch::qwen35

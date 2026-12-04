@@ -362,6 +362,49 @@ void test_dspine(xenithium::Device &dev, int segs, int sr, int sub_k) {
     expect(bad == 0 && branched > 0 && first_ok == trees && (sr < 8 || cut_short > 0),
            "ds_tree " + tag + (sub_k ? " (draft vocabulary)" : "") + ", budgets 1..15, cut 0 / 0.3, temperature 1 / 2: " + std::to_string(trees) + " trees == the host reference (" +
                std::to_string(bad) + " differ; " + std::to_string(branched) + " branch, " + std::to_string(cut_short) + " cut short), the first node == ds_select's first draft");
+    {  // DICE: the noise argument. No record (null, or inv_t 0 in every record) is the no-noise tree bit for bit; a sampled
+       // segment (inv_t > 0) matches the host reference with its record, a greedy one beside it stays the no-noise tree.
+       // The bound: a sampled segment cooler than it (inv_t > inv_t_max) is the no-noise tree, one at it is noised.
+      std::vector<k::DraftNoiseRec> none(static_cast<size_t>(segs)), mixed(static_cast<size_t>(segs));
+      for (int i = 0; i < segs; ++i)
+        mixed[static_cast<size_t>(i)] = i % 2 == 0 ? k::DraftNoiseRec{0x2345u + static_cast<uint64_t>(i), 91u, 1.3f} : k::DraftNoiseRec{};
+      auto *d_none = up(dev, none), *d_mixed = up(dev, mixed);
+      auto tree_of = [&](k::DsTreeNoise nz, float it, float cut, int budget) {
+        k::ds_tree(q, segs, sr, d_keys, d_pk, reinterpret_cast<const bf16 *>(d_tsv), reinterpret_cast<const bf16 *>(d_tg), reinterpret_cast<const bf16 *>(d_bias),
+                   k::DsTail{reinterpret_cast<const bf16 *>(d_res), H, 1e-6f, d_rms, reinterpret_cast<const bf16 *>(d_msg)}, sub_k, 3840, budget, cut, d_tr, it, nz)
+            .wait_and_throw();
+        return down(dev, d_tr, static_cast<size_t>(segs) * k::kDfTreeInts);
+      };
+      int off_bad = 0, greedy_bad = 0, ref_bad = 0, changed = 0, sampled = 0, total = 0, bound_bad = 0;
+      for (const float it : {1.0f, 0.5f})
+        for (const float cut : {0.f, 0.3f})
+          for (int budget = 1; budget < k::kTreeRows; ++budget) {
+            const auto base = tree_of({}, it, cut, budget), off = tree_of({d_none}, it, cut, budget), got = tree_of({d_mixed}, it, cut, budget);
+            off_bad += base != off;
+            bound_bad += tree_of({d_mixed, 1.0f / 1.5f}, it, cut, budget) != base;  // every sampled segment at T 0.77: cooler
+            bound_bad += tree_of({d_mixed, 1.3f}, it, cut, budget) != got;          // the bound itself is noised
+            for (int i = 0; i < segs; ++i) {
+              int32_t want[k::kDfTreeInts];
+              k::ds_tree_ref(sr, keys.data() + static_cast<size_t>(i) * sr * k::kDfTopK, packed.data() + static_cast<size_t>(i) * sr * 3 * Rk, tsv.data(), tg.data(),
+                             bias.data(), g_ro.data() + static_cast<size_t>(i) * sr * H, H, 1e-6f, g_rms.data() + static_cast<size_t>(i) * sr,
+                             msg.data() + static_cast<size_t>(i) * sr * Rk, sub_k, 3840, budget, cut, want, it, k::DsTreeNoise{&mixed[static_cast<size_t>(i)]});
+              const auto seg_of = [&](const std::vector<int32_t> &v) { return v.begin() + static_cast<std::ptrdiff_t>(i) * k::kDfTreeInts; };
+              const bool same_ref = std::equal(want, want + k::kDfTreeInts, seg_of(got));
+              const bool same_base = std::equal(seg_of(base), seg_of(base) + k::kDfTreeInts, seg_of(got));
+              ref_bad += !same_ref;
+              ++total;
+              if (mixed[static_cast<size_t>(i)].inv_t > 0.0f) sampled += 1, changed += !same_base;
+              else greedy_bad += !same_base;
+            }
+          }
+      expect(off_bad == 0 && greedy_bad == 0 && ref_bad == 0 && changed > 0 && bound_bad == 0,
+             "ds_tree " + tag + (sub_k ? " (draft vocabulary)" : "") + ", noise (DICE): " + std::to_string(off_bad) + " of the inv_t 0 trees differ from the no-noise tree, " +
+                 std::to_string(ref_bad) + " of " + std::to_string(total) + " differ from the host reference (" + std::to_string(sampled) + " sampled, " +
+                 std::to_string(changed) + " of them changed by the draws), " + std::to_string(greedy_bad) + " greedy beside a sampled segment changed, " +
+                 std::to_string(bound_bad) + " trees off the temperature bound's rule");
+      dev.release(d_none);
+      dev.release(d_mixed);
+    }
     dev.release(d_tr);
   }
   for (void *pp : {(void *)d_res, (void *)d_add, (void *)d_rms, (void *)d_xr, (void *)d_delta, (void *)d_cb, (void *)d_pj, (void *)d_anc, (void *)d_code, (void *)d_pk,
