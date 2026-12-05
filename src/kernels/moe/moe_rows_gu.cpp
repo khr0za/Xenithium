@@ -1,9 +1,12 @@
 // Xenithium · moe_rows' W4A16 gate_up and down. Their own TU because they need 256 GRF (gate_up
 // spills at 128): built in xenithium_kernels_xl (-doubleGRF). gate_up is one item for both projections, down two tiles
 // per item.
+#include <cstdlib>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
+
+#include "xenithium/util/env.hpp"
 
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -203,22 +206,26 @@ sycl::event down2(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeig
 // tiles once, widens each call's codes once and runs four 8-row blocks x (gate, up) independent DPAS chains. Each (row,
 // column) keeps gate_up_both's chain - per group the eight dpas<8, 8> calls from zero in k order, w4:apply_scale with the
 // group's fp16 scale, bf16 g and u, the same swiglu - so h has the same bits.
-template <int TI>
+// SP > 1 (XEN_PF_MOE2, one card's 32 tile pairs): SP work-groups of TI threads per block, work-group h of the block
+// taking tile pairs h x TI + j (each stages the block's x itself); each (row, column) keeps the same chain: the same bits.
+template <int TI, int SP>
 class MrGateUpBlkT;
-template <int TI>
+template <int TI, int SP = 1>
 sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
   constexpr int NB = kMoeBlkRows / 8, R = kMoeBlkRows;
   constexpr int kABytes = R * kGroup * 2;
   constexpr int kMine = (R + TI - 1) / TI;
+  constexpr int TT = TI * SP;  // tile pairs per card
   const int H = s.hidden, I = s.inter_local(), G = H / kGroup;
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
   const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
   bf16 *hbuf = sc.h;
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrGateUpBlkT<TI>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    cgh.parallel_for<MrGateUpBlkT<TI, SP>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * SP * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<2 * kABytes>();
-      const int b = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
+      const int b = static_cast<int>(it.get_group(0)) / SP, j = static_cast<int>(it.get_local_id(0));
+      const int jt = static_cast<int>(it.get_group(0)) % SP * TI + j;  // this thread's tile pair
       if (b >= blk_n[0]) return;  // the whole work-group
       const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
       const int e = bp[0], p0 = bp[1], n = bp[2];
@@ -251,10 +258,10 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
       esimd::barrier();
       for (int g = 0; g < G; ++g) {
         if (g + 1 < G) stage(g + 1, (g + 1) & 1);
-        const auto rg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + j) * kW4BlockBytes);
-        const auto ru = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + TI + j) * kW4BlockBytes);
-        const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + j * kW);
-        const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (TI + j) * kW);
+        const auto rg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TT + jt) * kW4BlockBytes);
+        const auto ru = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TT + TT + jt) * kW4BlockBytes);
+        const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + jt * kW);
+        const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (TT + jt) * kW);
         const uint32_t base = static_cast<uint32_t>((g & 1) * kABytes);
         esimd::simd<float, NB * 8 * kW> pg(0.f), pu(0.f);
 #pragma unroll
@@ -295,7 +302,7 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
         for (int r = 0; r < 8; ++r) {
           if (rb * 8 + r >= n) break;
           const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
-          v.copy_to(hbuf + static_cast<size_t>(p0 + rb * 8 + r) * I + j * kW);
+          v.copy_to(hbuf + static_cast<size_t>(p0 + rb * 8 + r) * I + jt * kW);
         }
       }
     });
@@ -413,9 +420,21 @@ sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, cons
   return moe_tp_piece(s.inter_local()) == 32 ? down2<32>(q, s, max_segs, w, sc) : down2<64>(q, s, max_segs, w, sc);
 }
 
+// XEN_PF_MOE2 (default off): the block kernels also at one card's 32 tile pairs (inter 512), gate_up as 2 x 16 threads
+// per block. The same bits as the segment kernels (test_moe: Qwen4 dims, moe_rows).
+namespace {
+int g_pf_moe2 = [] {
+  const char *v = util::env_value("XEN_PF_MOE2");
+  return v ? std::atoi(v) : 0;
+}();
+}  // namespace
+void moe_rows_set_moe2(int v) { g_pf_moe2 = v; }
+int moe_rows_moe2() { return g_pf_moe2; }
+
 bool moe_rows_blk_shape(const MoeShape &s) {
   const int I = s.inter_local(), ti = I / kW, PK = moe_tp_piece(I);
-  return I % kW == 0 && (ti == 8 || ti == 10 || ti == 16 || ti == 20) && s.hidden % 32 == 0 && s.hidden % kGroup == 0 && I % PK == 0 && I / PK <= 10;
+  return I % kW == 0 && (ti == 8 || ti == 10 || ti == 16 || ti == 20 || (ti == 32 && g_pf_moe2 != 0)) && s.hidden % 32 == 0 && s.hidden % kGroup == 0 &&
+         I % PK == 0 && I / PK <= 10;
 }
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
   switch (s.inter_local() / kW) {
@@ -423,6 +442,7 @@ sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks
     case 10: return gate_up_blk<10>(q, s, max_blks, x, w, sc);
     case 16: return gate_up_blk<16>(q, s, max_blks, x, w, sc);
     case 20: return gate_up_blk<20>(q, s, max_blks, x, w, sc);
+    case 32: return gate_up_blk<16, 2>(q, s, max_blks, x, w, sc);  // XEN_PF_MOE2 (32 x 1 threads: the same time)
     default: throw std::invalid_argument("moe_rows_gate_up_blk: tile pairs per card");
   }
 }

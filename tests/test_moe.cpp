@@ -1907,6 +1907,55 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   }
 }
 
+// XEN_TEST_MOE_PF2=only: moe_rows at Qwen4 dims on one card over M rows: the segment kernels (0) against the
+// XEN_PF_MOE2 block form (1), the device time of each launch kind (profiling events, the mean of 5 calls after a
+// warm-up) and the outputs bit for bit.
+void bench_pf2(xenithium::Fabric &f, const Model &m0, int M) {
+  Model m = m0;
+  m.s.tp = true;
+  m.s.down_bf16 = true;
+  const k::MoeShape s = m.s;
+  Card d = make_card(f, 0, m, 1);
+  std::vector<void *> mem;
+  k::MoeRowsScratch rs = rows_scratch(f, 0, s, M, m.router_n, mem);
+  rows_blocks(f, 0, s, M, m.router_n, mem, rs);
+  std::mt19937 rng(777u);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> xv(static_cast<size_t>(M) * s.hidden);
+  for (auto &v : xv) v = k::bf16_value(k::bf16_bits(nd(rng)));
+  const auto xb = bits_of(xv);
+  auto *x = static_cast<bf16 *>(f.alloc(0, xb.size() * 2));
+  auto *o = static_cast<bf16 *>(f.alloc(0, xb.size() * 2));
+  f.compute(0).memcpy(x, xb.data(), xb.size() * 2).wait();
+  auto ms = [](const sycl::event &e) {
+    return static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1e6;
+  };
+  const int moe2 = k::moe_rows_moe2();
+  std::vector<uint16_t> ref;
+  for (int v : {0, 1}) {
+    k::moe_rows_set_moe2(v);
+    k::moe_rows(f.compute(0), s, M, x, d.w, rs, nullptr, 0, o);
+    f.compute(0).wait_and_throw();
+    double t[5] = {};
+    constexpr int kRuns = 5;
+    for (int i = 0; i < kRuns; ++i) {
+      const auto ev = k::moe_rows(f.compute(0), s, M, x, d.w, rs, nullptr, 0, o);
+      f.compute(0).wait_and_throw();
+      t[0] += ms(ev.router) / kRuns, t[1] += ms(ev.route) / kRuns, t[2] += ms(ev.gate_up) / kRuns, t[3] += ms(ev.down) / kRuns, t[4] += ms(ev.combine) / kRuns;
+    }
+    const auto out = read16(f.compute(0), o, static_cast<size_t>(M) * s.hidden);
+    if (v == 0) ref = out;
+    std::printf("[PF2] %d rows, XEN_PF_MOE2=%d: router %.3f group %.3f gate_up %.3f down %.3f combine %.3f ms%s\n", M, v, t[0], t[1], t[2], t[3], t[4],
+                v == 0 ? "" : (out == ref ? ", output == segment kernels bit for bit" : ", OUTPUT DIFFERS"));
+    if (v != 0) expect(out == ref, "XEN_PF_MOE2=" + std::to_string(v) + " at " + std::to_string(M) + " rows: output == the segment kernels bit for bit");
+  }
+  k::moe_rows_set_moe2(moe2);
+  f.release(x);
+  f.release(o);
+  for (void *p : mem) f.release(p);
+  free_card(f, d);
+}
+
 }  // namespace
 
 int main() {
@@ -1915,6 +1964,12 @@ int main() {
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
     const char *only = std::getenv("XEN_TEST_MOE_GEMV1");  // "only": the GEMV1 case alone
+    if (const char *pf2 = std::getenv("XEN_TEST_MOE_PF2"); pf2 && std::strcmp(pf2, "only") == 0) {
+      const Model q4 = make_model(2048, 512, 512, 256, 8, 64, 13u);
+      bench_pf2(f, q4, 4096);
+      std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
+      return g_failures ? 1 : 0;
+    }
     if (only && std::strcmp(only, "only") == 0) {
       const Model q4 = make_model(2048, 512, 512, 256, 8, 12, 13u);
       test_gemv1(f, q4, "Qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
@@ -1978,6 +2033,14 @@ int main() {
       const Model q4 = make_model(2048, 512, 512, 256, 8, 12, 13u);
       test_full256(f, q4, "Qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
       test_gemv1(f, q4, "Qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
+      // XEN_PF_MOE2: the block kernels at one card's 32 tile pairs == the segment kernels (test_rows; at 1000 rows the
+      // segment kernels' own comparison with the decode path passes the 2/128 bound only for M <= a few hundred), and at
+      // 1024 rows in bench_pf2
+      const int moe2 = k::moe_rows_moe2();
+      k::moe_rows_set_moe2(1);
+      test_rows(f, q4, "Qwen4 dims, moe_rows, XEN_PF_MOE2", 37);
+      k::moe_rows_set_moe2(moe2);
+      bench_pf2(f, q4, 1024);
     }
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
