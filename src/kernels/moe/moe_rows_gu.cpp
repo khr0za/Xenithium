@@ -1,6 +1,7 @@
 // Xenithium · moe_rows' W4A16 gate_up and down. Their own TU because they need 256 GRF (gate_up
 // spills at 128): built in xenithium_kernels_xl (-doubleGRF). gate_up is one item for both projections, down two tiles
 // per item.
+#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -30,6 +31,21 @@ class MrDown2;
 template <int N>
 inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
   return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
+}
+
+// One 32-k call's B operand from its 128 code bytes (byte p x 16 + lane: k 2p in the low nibble, 2p + 1 in the high), as
+// w4:call_codes: q - 8 as bf16 in VNNI pairs. Four bytes per 32-bit lane: q - 8 as a signed byte is ((q + 120) ^ 128)
+// (no carry between bytes), then one conversion to float and one to bf16 per value. The same bf16 values (exact).
+inline esimd::simd<bf16, 2 * w4::kCallBytes> codes_swar(esimd::simd<uint8_t, w4::kCallBytes> bytes) SYCL_ESIMD_FUNCTION {
+  constexpr int kWords = w4::kCallBytes / 4;
+  static_assert(kW4Zero == 8, "codes_swar: zero point 8");
+  esimd::simd<uint32_t, kWords> wv = bytes.template bit_cast_view<uint32_t>();
+  esimd::simd<uint32_t, kWords> lo = ((wv & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+  esimd::simd<uint32_t, kWords> hi = (((wv >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
+  esimd::simd<bf16, 2 * w4::kCallBytes> b;
+  b.template select<w4::kCallBytes, 2>(0) = esimd::simd<float, w4::kCallBytes>(lo.template bit_cast_view<int8_t>());
+  b.template select<w4::kCallBytes, 2>(1) = esimd::simd<float, w4::kCallBytes>(hi.template bit_cast_view<int8_t>());
+  return b;
 }
 
 // ---- 4: gate_up -> h --------------------------------------------------------------------------------
@@ -208,9 +224,12 @@ sycl::event down2(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeig
 // group's fp16 scale, bf16 g and u, the same swiglu - so h has the same bits.
 // SP > 1 (XEN_PF_MOE2, one card's 32 tile pairs): SP work-groups of TI threads per block, work-group h of the block
 // taking tile pairs h x TI + j (each stages the block's x itself); each (row, column) keeps the same chain: the same bits.
-template <int TI, int SP>
+// PF (XEN_PF_MOE2): the next group's x rows are loaded into registers before this group's DPAS and stored into SLM
+// after it, and the next group's int4 tiles are prefetched into L1; DEC: codes_swar widens the codes (the same bf16
+// values as w4:call_codes). Only the loads and the widening's instructions change: the same bits.
+template <int TI, int SP, bool PF, bool DEC>
 class MrGateUpBlkT;
-template <int TI, int SP = 1>
+template <int TI, int SP = 1, bool PF = false, bool DEC = false>
 sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
   constexpr int NB = kMoeBlkRows / 8, R = kMoeBlkRows;
   constexpr int kABytes = R * kGroup * 2;
@@ -222,7 +241,7 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
   const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
   bf16 *hbuf = sc.h;
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrGateUpBlkT<TI, SP>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * SP * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    cgh.parallel_for<MrGateUpBlkT<TI, SP, PF, DEC>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * SP * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<2 * kABytes>();
       const int b = static_cast<int>(it.get_group(0)) / SP, j = static_cast<int>(it.get_local_id(0));
       const int jt = static_cast<int>(it.get_group(0)) % SP * TI + j;  // this thread's tile pair
@@ -253,20 +272,65 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
                                                          a.template select<w4::kKPerCall, 1>(jc * w4::kKPerCall));
         }
       };
+      // PF: the x rows of a group in registers between their load and their SLM store
+      auto load_rows = [&](int g, esimd::simd<bf16, kMine * kGroup> &xa) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+        for (int i = 0; i < kMine; ++i) {
+          if (rr[i] < 0) break;
+          xa.template select<kGroup, 1>(i * kGroup) = esimd::block_load<bf16, kGroup>(x + static_cast<size_t>(rr[i]) * H + g * kGroup);
+        }
+      };
+      auto store_rows = [&](esimd::simd<bf16, kMine * kGroup> &xa, int buf) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+        for (int i = 0; i < kMine; ++i) {
+          const int r = j + i * TI;
+          if (rr[i] < 0) break;
+          const int rb = r / 8, rl = r % 8;
+#pragma unroll
+          for (int jc = 0; jc < w4::kCalls; ++jc)
+            esimd::slm_block_store<bf16, w4::kKPerCall>(static_cast<uint32_t>(buf * kABytes + (((rb * w4::kCalls + jc) * 8 + rl) * w4::kKPerCall) * 2),
+                                                         xa.template select<w4::kKPerCall, 1>(i * kGroup + jc * w4::kKPerCall));
+        }
+      };
+      const uint8_t *gcodes = codes + static_cast<size_t>(jt) * kW4BlockBytes, *ucodes = codes + static_cast<size_t>(TT + jt) * kW4BlockBytes;
+      const size_t gstep = static_cast<size_t>(2 * TT) * kW4BlockBytes;
+      auto prefetch_block = [&](const uint8_t *p) SYCL_ESIMD_FUNCTION {
+        constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+#pragma unroll
+        for (int o = 0; o < kW4BlockBytes; o += 256) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(p + o), pfp);
+      };
       esimd::simd<float, NB * 8 * kW> ag(0.f), au(0.f);
+      esimd::simd<bf16, kMine * kGroup> xn;
       stage(0, 0);
       esimd::barrier();
       for (int g = 0; g < G; ++g) {
-        if (g + 1 < G) stage(g + 1, (g + 1) & 1);
-        const auto rg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TT + jt) * kW4BlockBytes);
-        const auto ru = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TT + TT + jt) * kW4BlockBytes);
+        if constexpr (!PF) {
+          if (g + 1 < G) stage(g + 1, (g + 1) & 1);
+        } else {
+          if (g + 1 < G) load_rows(g + 1, xn);
+        }
+        auto rg = w4::load_block(gcodes + g * gstep);  // not const: select() below
+        auto ru = w4::load_block(ucodes + g * gstep);
+        if constexpr (PF) {
+          if (g + 1 < G) {
+            prefetch_block(gcodes + (g + 1) * gstep);
+            prefetch_block(ucodes + (g + 1) * gstep);
+          }
+        }
         const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + jt * kW);
         const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (TT + jt) * kW);
         const uint32_t base = static_cast<uint32_t>((g & 1) * kABytes);
         esimd::simd<float, NB * 8 * kW> pg(0.f), pu(0.f);
 #pragma unroll
         for (int jc = 0; jc < w4::kCalls; ++jc) {
-          const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::call_codes(rg, jc), bu = w4::call_codes(ru, jc);
+          esimd::simd<bf16, 2 * w4::kCallBytes> bg, bu;
+          if constexpr (DEC) {
+            bg = codes_swar(rg.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
+            bu = codes_swar(ru.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
+          } else {
+            bg = w4::call_codes(rg, jc);
+            bu = w4::call_codes(ru, jc);
+          }
 #pragma unroll
           for (int rb = 0; rb < NB; ++rb) {
             if (rb >= nrb) break;
@@ -290,6 +354,9 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
           w4::apply_scale<8>(t, pu.template select<8 * kW, 1>(rb * 8 * kW), su);
           au.template select<8 * kW, 1>(rb * 8 * kW) = t;
         }
+        if constexpr (PF) {
+          if (g + 1 < G) store_rows(xn, (g + 1) & 1);
+        }
         esimd::barrier();  // group g's SLM reads are done and group g + 1 is staged
       }
 #pragma unroll
@@ -298,11 +365,12 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
         const esimd::simd<float, 8 * kW> gb = esimd::simd<bf16, 8 * kW>(ag.template select<8 * kW, 1>(rb * 8 * kW));
         const esimd::simd<float, 8 * kW> ub = esimd::simd<bf16, 8 * kW>(au.template select<8 * kW, 1>(rb * 8 * kW));
         esimd::simd<bf16, 8 * kW> hv = gb * sigmoid_v<8 * kW>(gb) * ub;
+        const int r0 = rb * 8;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          if (rb * 8 + r >= n) break;
+          if (r0 + r >= n) break;
           const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
-          v.copy_to(hbuf + static_cast<size_t>(p0 + rb * 8 + r) * I + jt * kW);
+          v.copy_to(hbuf + static_cast<size_t>(p0 + r0 + r) * I + jt * kW);
         }
       }
     });
@@ -314,9 +382,10 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
 // tiles x four 8-row blocks of independent DPAS chains, each call's codes widened once for the four blocks. Each (row,
 // column) keeps down2's chain (per k piece: its calls from zero, w4:apply_scale with the piece's group scale) and its
 // bf16 store: the same bits. NPMAX: the most k pieces per card (NP = I / PK at run time).
-template <int PK, int NPMAX>
+// DEC (XEN_PF_MOE2): codes_swar instead of the widening below (the same bf16 values).
+template <int PK, int NPMAX, bool DEC>
 class MrDownBlk;
-template <int PK, int NPMAX>
+template <int PK, int NPMAX, bool DEC = false>
 sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
   constexpr int kPB = PK * kW4BlockBytes / kGroup, PG = kGroup / PK, kCB = w4::kCallBytes, kKC = w4::kKPerCall, kJC = PK / kKC;
   constexpr int NB = kMoeBlkRows / 8, R = kMoeBlkRows, T = 16;
@@ -329,7 +398,7 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
   const bf16 *hbuf = sc.h;
   bf16 *y = sc.y;
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrDownBlk<PK, NPMAX>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    cgh.parallel_for<MrDownBlk<PK, NPMAX, DEC>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<kABytes>();
       const int b = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
       if (b >= blk_n[0]) return;
@@ -355,6 +424,7 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
       constexpr auto hint = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<32>};
       auto widen = [&](esimd::simd<uint8_t, kPB> &raw, int jc) SYCL_ESIMD_FUNCTION {
         esimd::simd<uint8_t, kCB> bytes = raw.template select<kCB, 1>(jc * kCB);
+        if constexpr (DEC) return codes_swar(bytes);
         const esimd::simd<int16_t, kCB> lo = esimd::simd<int16_t, kCB>(bytes & 15) - kW4Zero;
         const esimd::simd<int16_t, kCB> hi = esimd::simd<int16_t, kCB>(bytes >> 4) - kW4Zero;
         esimd::simd<bf16, 2 * kCB> bb;
@@ -421,19 +491,26 @@ sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, cons
 }
 
 // XEN_PF_MOE2 (default off): the block kernels also at one card's 32 tile pairs (inter 512), gate_up as 2 x 16 threads
-// per block. The same bits as the segment kernels (test_moe: Qwen4 dims, moe_rows).
+// per block. The same bits as the segment kernels (test_moe: Qwen4 dims, moe_rows). Read on first use (not at library
+// load), so a model's default set with setenv before its first prefill takes effect.
 namespace {
-int g_pf_moe2 = [] {
-  const char *v = util::env_value("XEN_PF_MOE2");
-  return v ? std::atoi(v) : 0;
-}();
+std::atomic<int> g_pf_moe2_v{-1};  // -1: not read yet
+int pf_moe2() {
+  int v = g_pf_moe2_v.load(std::memory_order_relaxed);
+  if (v < 0) {
+    const char *e = util::env_value("XEN_PF_MOE2");
+    v = e ? std::atoi(e) : 0;
+    g_pf_moe2_v.store(v, std::memory_order_relaxed);
+  }
+  return v;
+}
 }  // namespace
-void moe_rows_set_moe2(int v) { g_pf_moe2 = v; }
-int moe_rows_moe2() { return g_pf_moe2; }
+void moe_rows_set_moe2(int v) { g_pf_moe2_v.store(v, std::memory_order_relaxed); }
+int moe_rows_moe2() { return pf_moe2(); }
 
 bool moe_rows_blk_shape(const MoeShape &s) {
   const int I = s.inter_local(), ti = I / kW, PK = moe_tp_piece(I);
-  return I % kW == 0 && (ti == 8 || ti == 10 || ti == 16 || ti == 20 || (ti == 32 && g_pf_moe2 != 0)) && s.hidden % 32 == 0 && s.hidden % kGroup == 0 &&
+  return I % kW == 0 && (ti == 8 || ti == 10 || ti == 16 || ti == 20 || (ti == 32 && pf_moe2() != 0)) && s.hidden % 32 == 0 && s.hidden % kGroup == 0 &&
          I % PK == 0 && I / PK <= 10;
 }
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
@@ -442,7 +519,7 @@ sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks
     case 10: return gate_up_blk<10>(q, s, max_blks, x, w, sc);
     case 16: return gate_up_blk<16>(q, s, max_blks, x, w, sc);
     case 20: return gate_up_blk<20>(q, s, max_blks, x, w, sc);
-    case 32: return gate_up_blk<16, 2>(q, s, max_blks, x, w, sc);  // XEN_PF_MOE2 (32 x 1 threads: the same time)
+    case 32: return gate_up_blk<16, 2, true, true>(q, s, max_blks, x, w, sc);  // XEN_PF_MOE2: L1 prefetch one group ahead, codes_swar
     default: throw std::invalid_argument("moe_rows_gate_up_blk: tile pairs per card");
   }
 }
@@ -450,6 +527,7 @@ sycl::event moe_rows_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, c
   const int I = s.inter_local(), PK = moe_tp_piece(I), NP = I / PK;
   if (PK == 32 && NP <= 5) return down_blk<32, 5>(q, s, max_blks, w, sc);
   if (PK == 64 && NP <= 5) return down_blk<64, 5>(q, s, max_blks, w, sc);
+  if (PK == 64 && NP == 8 && pf_moe2() != 0) return down_blk<64, 8, true>(q, s, max_blks, w, sc);  // XEN_PF_MOE2 (inter 512): codes_swar
   if (PK == 64 && NP <= 10) return down_blk<64, 10>(q, s, max_blks, w, sc);
   throw std::invalid_argument("moe_rows_down_blk: k pieces per card");
 }

@@ -160,7 +160,7 @@ sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, cons
 // moe_rows_blk_shape: this card's columns and k take them (16-column tile pairs per card 8, 10, 16 or 20; hidden % 32;
 // down pieces of at most 10 per card; 32 with XEN_PF_MOE2, one card at inter 512).
 bool moe_rows_blk_shape(const MoeShape &s);
-// XEN_PF_MOE2's value (read at library load; default 0 = off). The setter is for tests (blk vs segment kernels).
+// XEN_PF_MOE2's value (read on first use; default 0 = off). The setter is for tests (blk vs segment kernels).
 int moe_rows_moe2();
 void moe_rows_set_moe2(int v);
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);

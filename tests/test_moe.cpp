@@ -1908,7 +1908,7 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
 }
 
 // XEN_TEST_MOE_PF2=only: moe_rows at Qwen4 dims on one card over M rows: the segment kernels (0) against the
-// XEN_PF_MOE2 block form (1), the device time of each launch kind (profiling events, the mean of 5 calls after a
+// XEN_PF_MOE2 block forms (1), the device time of each launch kind (profiling events, the mean of 5 calls after a
 // warm-up) and the outputs bit for bit.
 void bench_pf2(xenithium::Fabric &f, const Model &m0, int M) {
   Model m = m0;
