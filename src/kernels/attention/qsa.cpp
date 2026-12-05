@@ -1,5 +1,6 @@
 // Xenithium · QSA decode (see qsa.hpp for the semantics, the cache layout and the row protocol).
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/attention/gqa.hpp"  // GqaShape / GqaCache of qsa_dense_fa (XEN_PF_ATTN2)
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 
 #include <algorithm>
@@ -19,6 +20,26 @@
 #include "comm/mailbox_esimd.hpp"
 
 namespace xenithium::kernels {
+
+// The QSA prefill's dense rows (qsa_rows with XEN_PF_ATTN2; defined in gqa_fa.cpp, the 256-GRF library): gqa_attn_fa's
+// body (exact numerics: bf16 q.k, P hi + lo) on a QSA cache (int8-v4, grp 8, head_dim 256, gate), rows 0 .. m - 1 at
+// positions rec[kSegPos] + r, each attending every position up to its own (the rows whose selection is every block).
+// rec: the chunk's slice-0 segment record (the slot's page table c.pages + rec[kSegSlot] x c.slot_pages; c.slot_pages 0 =
+// one slot). q [m][hq][256], y the projections (gate columns, ldy), attn [m][hq x 256] =
+// bf16(bf16(o / l) bf16(sigmoid(bf16(gate)))). rows_per_group 16 or 32. Not the bits of attn + merge (one online
+// softmax over the row, q.k chained over the dims).
+sycl::event qsa_dense_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, const float *y, int ldy,
+                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group);
+// The dense rows bit for bit (XEN_PF_ATTN2=1; qsa_fa.cpp, 256 GRF): rows r0 .. r0 + n - 1 of the chunk (at most
+// kQsaMaxSel tokens each), attn<int8-v4, 8, kQsaPfTiles>'s partials into part [n][hkv][kQsaDenseXG][8][kPartStride]
+// (merge with row_tiles kQsaDenseXG finishes); q rows from qb's row 0 (aq heads per row).
+constexpr int kQsaDenseXG = (kQsaTiles + kQsaPfTiles - 1) / kQsaPfTiles;
+sycl::event qsa_dense_x(sycl::queue &q, int hkv, int aq, int r0, int n, const GqaCache &c, const int32_t *rec, const gqa_bf16 *qb, float *part);
+// The sparse rows (XEN_PF_ATTN2=3; qsa_fa.cpp, 256 GRF): rows r0 .. r0 + n - 1 of the chunk, each on one work-group per
+// kv head walking its own selection (sel [row][kQsaTopBlocks], sel_n [row] of the chunk's rows; a row of at most
+// kQsaTopBlocks complete blocks walks every position) with an online softmax, the gate fused: attn as qsa_dense_fa's.
+sycl::event qsa_sparse_fa(sycl::queue &q, const GqaShape &s, int r0, int n, const GqaCache &c, const int32_t *rec, const int32_t *sel,
+                          const int32_t *sel_n, const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn);
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -797,6 +818,30 @@ sycl::event sel_rows(sycl::queue &q, int rows, const uint32_t *score, int stride
   });
 }
 
+// XEN_PF_ATTN2 (default 0 = off), the prefill attention of the chunk's whole 64-row batches of dense rows (every row
+// of the batch sees at most kQsaTopBlocks complete blocks: positions <= 4 x kQsaTopBlocks + 2), not while a graph
+// records (bound), not with the split by tokens or the decode's tiling:
+//   1: qsa_dense_x (qsa_fa.cpp: K / V of a tile staged once in SLM per 16 rows, attn's arithmetic per row) + merge:
+//      bit-identical to 0 (the same partials, the same merge).
+//   2: one causal flash attention (qsa_dense_fa, gqa_fa.cpp: 16 / 32-row blocks, one online softmax per row, the gate
+//      fused) instead of attn + merge. Another fp32 order: NOT bit-identical.
+//   3: 2, and the other rows, after every batch's select, on qsa_sparse_fa (qsa_fa.cpp: one work-group per row and kv
+//      head over the row's selection, no partials, no merge). NOT bit-identical.
+// Read at every call (host, once per layer), so a setenv before the first prefill takes effect.
+// XEN_PF_ATTN2_QB: qsa_dense_fa's rows per work-group (16 or 32, default 32).
+int pf_attn2_mode() {
+  const char *e = std::getenv("XEN_PF_ATTN2");
+  return e ? std::atoi(e) : 0;
+}
+// qsa_dense_x's rows per call: its partials (kQsaDenseXG groups per row and kv head) fit the batch's attn partials
+// (kQsaRowsBatch rows x kT tiles, qsa_rows' scratch part)
+constexpr int kDenseXRows = kQsaRowsBatch * kT / kQsaDenseXG / 16 * 16;
+static_assert(kDenseXRows >= 64 && kDenseXRows % kM == 0, "whole 16-row blocks, the merge's words on a row slice");
+int pf_attn2_qb() {
+  const char *b = std::getenv("XEN_PF_ATTN2_QB");
+  return b && std::atoi(b) == 16 ? 16 : 32;
+}
+
 // ---- attention: one work-group per (row, kv head, 64-token tile of the row's selection).
 // 16 items x 16 dims: each K / V byte is read once; partial q.k per item, summed in SLM in item
 // order; softmax per head over the tile; P V per item; (o, max, sum) per head to `part`.
@@ -1240,7 +1285,8 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
 template <bool TREE>
 class QsaMergeK;
 template <bool TREE = false>
-sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
+// row_tiles: partial slots per (row, kv head) in sc.part (attn's kT; qsa_dense_x's kXG)
+sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const SegW &sw, const QsaScratch &sc, int tpw = 1, int row_tiles = kT) {
   const int hq = s.hq(), hkv = s.hkv(), G = s.lgrp();  // this card's q heads per kv head (6 at TP4)
   const float *part = sc.part, *y = sc.y;
   const int32_t *sel_n = sc.sel_n, *rec = sw.rec;
@@ -1256,7 +1302,7 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
     const int nblk = (p + 1) / kQsaCompress;
     const int ntok = (nblk <= kQsaTopBlocks ? nblk : sel_n[r]) * kQsaCompress + (p + 1 - nblk * kQsaCompress);
     const int nt = ((ntok + kTile - 1) / kTile + tpw - 1) / tpw;  // partials: one per tpw tiles
-    const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kT * G + hh) * kPartStride;
+    const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * row_tiles * G + hh) * kPartStride;
     const size_t ts = static_cast<size_t>(G) * kPartStride;
     // loads first (8 tiles per round, dead slots re-read the last tile with weight 0): the
     // sum order is fixed, the loads overlap.
@@ -1808,11 +1854,36 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
   const bool split = s.kv_ways() > 1, whole = split && tpw != 1;
+  // XEN_PF_ATTN2 (above): rows [0, dense_end) on qsa_dense_x + merge (1) or qsa_dense_fa (2, 3). Not while a graph
+  // records (bound: the position is the replay's) nor with the split by tokens / the decode's tiling.
+  int dense_end = 0;
+  bool sparse_fa = false;  // XEN_PF_ATTN2=3: rows [dense_end, m) on qsa_sparse_fa after the loop's selects
+  GqaShape gs;
+  GqaCache gc;
+  if (const int mode = pf_attn2_mode(); mode >= 1 && !bound && !split && tpw == kQsaPfTiles && s.kv == QsaKv::i8v4 && s.lgrp() == 8 && s.hkv() <= 2) {
+    const int qb = pf_attn2_qb();
+    gs.hidden = s.hidden, gs.q_heads = s.attn_hq(), gs.kv_heads = s.hkv(), gs.cards = 1, gs.kv = s.kv, gs.head_dim = kD, gs.gate = true;
+    gc.k = c.k, gc.v = c.v, gc.ks = c.ks, gc.vs = c.vs, gc.pages = c.pages, gc.max_tokens = c.max_tokens;
+    gc.slot_pages = rec_stride >= kSegRec ? c.slot_pages : 0;  // bare position words: slot 0
+    sparse_fa = mode >= 3 && rec_stride >= kSegRec;            // (it reads the slot from the record)
+    const int64_t nd = std::clamp<int64_t>(int64_t{kQsaTopBlocks} * kQsaCompress + kQsaCompress - 1 - pos0, 0, m);
+    dense_end = static_cast<int>(nd / kQsaRowsBatch * kQsaRowsBatch);
+    if (dense_end > 0 && mode >= 2) e.attn = traced(QsaStage::attention, qsa_dense_fa(q, gs, dense_end, gc, words, rs.y, w.qkv.n, rs.q, rs.attn, qb));
+    if (dense_end > 0 && mode == 1) {  // bit for bit: attn's partials (K / V staged once per 16 rows), then merge
+      for (int c0 = 0; c0 < dense_end; c0 += kDenseXRows) {
+        const int n = std::min(kDenseXRows, dense_end - c0);
+        e.attn = traced(QsaStage::attention, qsa_dense_x(q, s.hkv(), s.attn_hq(), c0, n, gc, words, rs.q, rs.part));
+        const SegW pos{words + static_cast<size_t>(c0 / kM) * word_stride, rec_stride, 0};  // == pos0 + c0
+        const QsaScratch u = batch_of(c0);  // (u.part = rs.part)
+        e.merge = traced(QsaStage::attention, merge(q, s, n, w.qkv.n, pos, u, tpw, kQsaDenseXG));
+      }
+    }
+  }
   for (int b = 0; b < m; b += kQsaRowsBatch) {
     const int rows = std::min(kQsaRowsBatch, m - b);
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b
     if (!owner) select_rows(b, rows);
-    if (whole) continue;
+    if (whole || b < dense_end || sparse_fa) continue;  // (a dense batch selects nothing: its rows hold <= kQsaTopBlocks blocks)
     const QsaScratch u = batch_of(b);
     e.attn = traced(QsaStage::attention, attn_kv(q, s, rows, c, pos, u, tpw));
     if (split)  // the batch's states to the partner / pend
@@ -1820,6 +1891,8 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     else
       e.merge = traced(QsaStage::attention, merge(q, s, rows, w.qkv.n, pos, u, tpw));
   }
+  if (sparse_fa && dense_end < m)
+    e.attn = traced(QsaStage::attention, qsa_sparse_fa(q, gs, dense_end, m - dense_end, gc, words, rs.sel, rs.sel_n, rs.y, w.qkv.n, rs.q, rs.attn));
   if (whole) {
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;

@@ -56,7 +56,7 @@ constexpr int kOp8 = 512;                    // bytes of one s8 B operand (32 di
 
 // D: head_dim (256: qwen35 with the sigmoid output gate; 128: arch llama, no gate, q.k scale 1 / sqrt(128)); the
 // per-D sizes below follow it (SLM 64 KB at D 256, 32 KB at 128; o accumulators D / 2 GRF)
-template <QsaKv KV, int G, int QB, bool LO, int QK, int D, bool FL, bool SEL, bool TRAINED = false, bool SKIP = false>
+template <QsaKv KV, int G, int QB, bool LO, int QK, int D, bool FL, bool SEL, bool TRAINED = false, bool SKIP = false, bool REC = false>
 class GqaAttnFaK;
 
 // 16 tokens x 16 dims bf16 (row-major [tok][dim]) -> the q.k B operand (k = dims, n = tokens): dword pairs transposed
@@ -96,7 +96,10 @@ struct FaTail {
   float *buf = nullptr;  // [tail][split][NI][8 x D o + 8 m + 8 l] fp32
 };
 
-template <QsaKv KV, int G, int QB, bool LO, int QK = 0, int D = 256, bool FL = false, bool SEL = false, bool TRAINED = false, bool SKIP = false>
+// REC (qsa_dense_fa, the QSA prefill's dense rows): pos_word is the chunk's slice-0 segment record; the slot's page table
+// is c.pages + rec[kSegSlot] x c.slot_pages (read on the device), row 0's position rec[kSegPos].
+template <QsaKv KV, int G, int QB, bool LO, int QK = 0, int D = 256, bool FL = false, bool SEL = false, bool TRAINED = false, bool SKIP = false,
+          bool REC = false>
 sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
                     bf16 *attn, const bf16 *sinks = nullptr, FaTail tp = {}, const GqaPageSets *sets = nullptr,
                     GqaTrainedPrefill trained = {}) {
@@ -131,16 +134,18 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   const int hq = s.hq(), hkv = s.hkv(), blocks = (m + QB - 1) / QB;
   const uint8_t *kp = c.k, *vp = c.v;
   const float *ksp = c.ks, *vsp = c.vs;
-  const int32_t *pages = c.pages;
+  const int32_t *pages0 = c.pages;
+  const int slot_pages = c.slot_pages;
   const int win = FL ? s.window : 0, ring = FL ? c.ring_pages : 0;
   const int W = blocks * hkv, tail = FL ? 0 : tp.tail, split = tail ? tp.split : 1, whole = W - tail;
   float *tbuf = tp.buf;
   const int32_t *sel_pages = SEL ? sets->pages : nullptr, *sel_counts = SEL ? sets->counts : nullptr;  // [block][kv head]..., as g below
   constexpr int kPart = 8 * kD + 16;  // floats per item's partial: o [dc][row][16], m [8], l [8]
-  return q.parallel_for<GqaAttnFaK<KV, G, QB, LO, QK, D, FL, SEL, TRAINED, SKIP>>(
+  return q.parallel_for<GqaAttnFaK<KV, G, QB, LO, QK, D, FL, SEL, TRAINED, SKIP, REC>>(
       sycl::nd_range<1>(static_cast<size_t>(whole + tail * split) * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmQ>();
         const int gg = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+        const int32_t *pages = REC ? pages0 + static_cast<size_t>(pos_word[kSegSlot]) * slot_pages : pages0;
         const bool part = gg >= whole;  // a tail unit (uniform per work-group)
         const int tu = part ? (gg - whole) / split : 0, sp = part ? (gg - whole) % split : 0;
         const int g = part ? whole + tu : gg;
@@ -733,6 +738,22 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
     if (rows_per_group == 8) return fa_kv<12, 8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
   }
   throw std::invalid_argument("gqa_attn_fa: built for 6 (16 / 32 / 40 rows per group) or 12 (8 / 16) q heads per kv head");
+}
+
+
+sycl::event qsa_dense_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, const float *y, int ldy,
+                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group) {
+  if (s.kv != QsaKv::i8v4 || s.head_dim != 256 || s.grp() != 8 || !s.gate || s.window > 0 || c.ring_pages > 0 || m < 1)
+    throw std::invalid_argument("qsa_dense_fa: built for the int8-v4 KV, 8 q heads per kv head at head_dim 256 with the gate");
+  auto run = [&]<int QB>() {
+    constexpr int NI = (QB / 8) * 8;
+    const FaTail tp = fa_tail_plan<NI>(q, (m + QB - 1) / QB * s.hkv());
+    sycl::event e = attn_fa<QsaKv::i8v4, 8, QB, true, 0, 256, false, false, false, false, true>(q, s, m, c, rec, y, ldy, qb, attn, nullptr, tp);
+    if (tp.tail) e = attn_fa_merge<8, QB, 256>(q, s, m, rec, y, ldy, attn, tp);
+    return e;
+  };
+  if (rows_per_group == 16) return run.template operator()<16>();
+  return run.template operator()<32>();
 }
 
 }  // namespace xenithium::kernels
