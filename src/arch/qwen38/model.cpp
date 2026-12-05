@@ -32,8 +32,10 @@
 
 namespace {
 // qwen4_moe's default switches (see the model constructor): HC norm in registers at hidden 2048, the 256-expert full route,
-// the 1-row MoE step in 3 launches (XEN_MOE_GEMV1), the prefill's QSA score and select in one key read (XEN_QSA_PFSEL).
-constexpr const char *kQwen4Defaults[] = {"XEN_HC_REG2048", "XEN_MOE_FULL256", "XEN_MOE_GEMV1", "XEN_QSA_PFSEL"};
+// the 1-row MoE step in 3 launches (XEN_MOE_GEMV1), the prefill's QSA score and select in one key read (XEN_QSA_PFSEL),
+// the prefill's MoE block kernels at one card's inter 512 (XEN_PF_MOE2: the same bits as the segment kernels), and the
+// prefill's QSA rows at positions <= 2050 with K/V staged once per 16 rows (XEN_PF_ATTN2=1: the same bits as attn + merge).
+constexpr const char *kQwen4Defaults[] = {"XEN_HC_REG2048", "XEN_MOE_FULL256", "XEN_MOE_GEMV1", "XEN_QSA_PFSEL", "XEN_PF_MOE2", "XEN_PF_ATTN2"};
 }  // namespace
 
 namespace xenithium::arch::qwen38 {
