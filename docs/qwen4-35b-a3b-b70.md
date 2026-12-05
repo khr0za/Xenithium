@@ -27,8 +27,8 @@ On top of upstream `ac916e7` (the doc commits not counted):
 3. Faster long prefill: `XEN_QSA_PFSEL` (the QSA block score and top-k select of each prompt batch read the keys
    once). The fourth commit turns it on by default for `qwen4_moe`. Same greedy text; decode does not change.
 4. Faster prefill at all prompt lengths (four commits; the last one turns both switches on by default for
-   `qwen4_moe`, `=0` turns one off). Both give the same bits as the paths that they replace (fed-check logits
-   byte-identical, greedy text identical):
+   `qwen4_moe`, `=0` turns one off). Both give the same bits as the paths that they replace (greedy text identical;
+   fed-check logits byte-identical for `XEN_PF_MOE2`):
    - `XEN_PF_MOE2`: the prefill MoE block kernels (gate||up and down) now also run at one card's expert width 512.
      Before, only 16-row segment kernels ran there. gate||up runs as 2 x 16 threads, prefetches the next group's
      int4 tiles to L1 and widens int4 with SWAR. MoE per 4,096-row chunk: 199.5 to 142.4 ms.
@@ -109,7 +109,10 @@ spec off; at 8 calls MTP gives the most (612 tok/s total).
 
 Quality: a fed-token check against the BF16 model (top-1 506 of 512 the same); GSM8K 50 questions, 8-shot: 48/50
 with spec off, MTP and DFlash 2, and the full texts of MTP and DFlash 2 are the same as spec off (50/50). Against the
-BF16 model on wiki text the int4 file has KL 0.081 and top-1 88.7 % (llama.cpp Q4_K_M: KL 0.072, top-1 88.8 %).
+BF16 model on wiki text the int4 file has KL 0.081 and top-1 88.7 %, and on code KL 0.033-0.034 (llama.cpp Q4_K_M:
+wiki KL 0.072, top-1 88.8 %). These numbers used the test tool's default int8 KV cache. With the int8-v4 KV cache
+that the server uses (`xenithium-probe --kv-v4 1`, build ff37584, prefill rows): wiki KL 0.0841, top-1 88.62 %;
+code KL 0.0353, top-1 93.35 %. A quality gate must pass `--kv-v4 1` to test the served KV cache.
 
 Long prompts, 1 call, 512 out, 275 W, default int8 KV; the full 1M context fits on the one card. Before = build
 78ba270, after = with `XEN_QSA_PFSEL` (the rows ran back to back):
@@ -152,5 +155,7 @@ compare only rows that ran together:
 Gate: the greedy text is the same before and after at every size, with spec off and with DFlash 2, in both reps
 (and the DFlash 2 text is the same as the spec-off text). GSM8K 50 questions, 8-shot: 48/50 before and after, with
 spec off and with DFlash 2. Fed-token check against the BF16 model: top-1 506 of 512 before and after, and the logits
-files are byte-identical. test_moe and test_qsa: 0 failures (on each part's own branch). Decode does not change.
+files are byte-identical. That check used the test tool's int8 KV cache, where `XEN_PF_ATTN2` does not run (it needs
+int8-v4), so it proves the bits for `XEN_PF_MOE2` only; for `XEN_PF_ATTN2=1` the proof is the server's greedy text.
+test_moe and test_qsa: 0 failures (on each part's own branch). Decode does not change.
 DFlash 2 at 512K was not measured in this set.
