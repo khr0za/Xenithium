@@ -8,7 +8,7 @@ int4 experts fit on one card, so the decode needs no CPU expert pool.
 
 ## What the branch adds
 
-Four commits on top of upstream `ac916e7`:
+On top of upstream `ac916e7` (the doc commits not counted):
 
 1. Our integration head (squashed): the B70 work that the port builds on (Qwen3.8 decode and spec-decode changes,
    bounded GPU waits, pinned dependency install, and the upstream commits up to 5b6c031 that we took over).
@@ -26,6 +26,20 @@ Four commits on top of upstream `ac916e7`:
    - a model preset: `models/presets/qwen4-35b-a3b.env`.
 3. Faster long prefill: `XEN_QSA_PFSEL` (the QSA block score and top-k select of each prompt batch read the keys
    once). The fourth commit turns it on by default for `qwen4_moe`. Same greedy text; decode does not change.
+4. Faster prefill at all prompt lengths (four commits; the last one turns both switches on by default for
+   `qwen4_moe`, `=0` turns one off). Both give the same bits as the paths that they replace (fed-check logits
+   byte-identical, greedy text identical):
+   - `XEN_PF_MOE2`: the prefill MoE block kernels (gate||up and down) now also run at one card's expert width 512.
+     Before, only 16-row segment kernels ran there. gate||up runs as 2 x 16 threads, prefetches the next group's
+     int4 tiles to L1 and widens int4 with SWAR. MoE per 4,096-row chunk: 199.5 to 142.4 ms.
+   - `XEN_PF_ATTN2=1`: QSA prefill rows at positions up to 2,050 (where the top-k select keeps all keys) run as
+     dense flash attention, with K/V staged once per 16 rows, and the merge then joins them with the selected-key
+     rows. Attention of the first 4,096-row chunk: 127.7 to 94.4 ms. Modes 2 and 3 (flash attention over the
+     selected keys) are faster but change the bits, so they stay off.
+   The techniques come from urakozz's
+   [intel-arc-inference-server](https://github.com/urakozz/intel-arc-inference-server) (its docs and its profile:
+   dense attention for the short rows, a gather-free MoE gate||up kernel). The code is our own; none of its code
+   was used.
 
 ## Build
 
@@ -107,3 +121,36 @@ Long prompts, 1 call, 512 out, 275 W, default int8 KV; the full 1M context fits 
 | 128K | 131.5 / 188.8 | 5,468 -> 5,689 | 24.0 s -> 23.0 s |
 | 512K | 120.3 / 187.2 | 3,826 -> 5,018 | 137 s -> 105 s |
 | 1M (1,047,556 tokens) | 111.1 / 166.9 | 2,384 -> 4,465 | 439 s -> 235 s |
+
+Faster prefill at all lengths (the fourth group of commits above: `XEN_PF_MOE2` and `XEN_PF_ATTN2=1`). Before =
+0a00c7a, after = this branch's head. 1 call, 512 out, greedy, 275 W, context 1,048,576 for every row. For each size
+and spec the before and after rows ran back to back; the whole set ran twice (rep 1, rep 2), 2026-12-05. Gain =
+after / before - 1 of the prompt tok/s (calculated). Our prompt tok/s moved by up to 11 % between sessions, so
+compare only rows that ran together:
+
+| Prompt | Spec | Rep | Prompt tok/s | Gain (calculated) | TTFT s | Decode tok/s | E2E tok/s | Mean W | tok/J |
+|---|---|---|---|---|---|---|---|---|---|
+| 4K | off | 1 | 6,430 -> 7,412 | +15.3 % | 0.64 -> 0.55 | 140.4 -> 140.2 | 119.6 -> 121.9 | 201 -> 202 | 0.594 -> 0.603 |
+| 4K | off | 2 | 6,329 -> 7,439 | +17.5 % | 0.65 -> 0.55 | 140.0 -> 140.5 | 119.1 -> 122.2 | 202 -> 201 | 0.590 -> 0.609 |
+| 4K | DFlash 2 | 1 | 6,292 -> 7,409 | +17.8 % | 0.65 -> 0.55 | 205.0 -> 205.1 | 163.1 -> 167.9 | 218 -> 216 | 0.747 -> 0.776 |
+| 4K | DFlash 2 | 2 | 6,324 -> 7,394 | +16.9 % | 0.65 -> 0.55 | 204.8 -> 205.2 | 163.1 -> 167.9 | 218 -> 216 | 0.747 -> 0.777 |
+| 32K | off | 1 | 6,053 -> 6,660 | +10.0 % | 5.41 -> 4.92 | 135.6 -> 135.4 | 55.8 -> 58.9 | 235 -> 232 | 0.237 -> 0.254 |
+| 32K | off | 2 | 5,991 -> 6,662 | +11.2 % | 5.47 -> 4.92 | 135.0 -> 135.4 | 55.3 -> 58.9 | 237 -> 235 | 0.234 -> 0.251 |
+| 32K | DFlash 2 | 1 | 5,979 -> 6,659 | +11.4 % | 5.48 -> 4.92 | 186.2 -> 188.6 | 62.2 -> 67.1 | 247 -> 248 | 0.252 -> 0.270 |
+| 32K | DFlash 2 | 2 | 6,010 -> 6,637 | +10.4 % | 5.45 -> 4.94 | 187.9 -> 188.3 | 62.7 -> 66.9 | 247 -> 248 | 0.253 -> 0.270 |
+| 128K | off | 1 | 5,668 -> 6,185 | +9.1 % | 23.12 -> 21.19 | 131.5 -> 131.1 | 19.0 -> 20.4 | 255 -> 253 | 0.074 -> 0.081 |
+| 128K | off | 2 | 5,633 -> 6,188 | +9.9 % | 23.27 -> 21.18 | 131.0 -> 131.5 | 18.8 -> 20.4 | 255 -> 253 | 0.074 -> 0.081 |
+| 128K | DFlash 2 | 1 | 5,648 -> 6,172 | +9.3 % | 23.21 -> 21.24 | 183.5 -> 192.9 | 19.7 -> 21.4 | 261 -> 262 | 0.075 -> 0.082 |
+| 128K | DFlash 2 | 2 | 5,659 -> 6,150 | +8.7 % | 23.16 -> 21.31 | 192.7 -> 187.9 | 19.8 -> 21.3 | 264 -> 259 | 0.075 -> 0.082 |
+| 512K | off | 1 | 5,004 -> 5,389 | +7.7 % | 104.77 -> 97.29 | 120.1 -> 120.0 | 4.7 -> 5.0 | 263 -> 260 | 0.018 -> 0.019 |
+| 512K | off | 2 | 4,975 -> 5,396 | +8.5 % | 105.39 -> 97.16 | 119.9 -> 120.2 | 4.7 -> 5.0 | 262 -> 260 | 0.018 -> 0.019 |
+| 1M | off | 1 | 4,447 -> 4,742 | +6.6 % | 235.55 -> 220.91 | 110.8 -> 110.7 | 2.1 -> 2.3 | 263 -> 259 | 0.008 -> 0.009 |
+| 1M | off | 2 | 4,451 -> 4,759 | +6.9 % | 235.33 -> 220.13 | 111.0 -> 110.9 | 2.1 -> 2.3 | 263 -> 259 | 0.008 -> 0.009 |
+| 1M | DFlash 2 | 1 | 4,449 -> 4,730 | +6.3 % | 235.44 -> 221.46 | 169.6 -> 166.7 | 2.1 -> 2.3 | 265 -> 261 | 0.008 -> 0.009 |
+| 1M | DFlash 2 | 2 | 4,450 -> 4,732 | +6.3 % | 235.40 -> 221.37 | 168.1 -> 169.3 | 2.1 -> 2.3 | 265 -> 261 | 0.008 -> 0.009 |
+
+Gate: the greedy text is the same before and after at every size, with spec off and with DFlash 2, in both reps
+(and the DFlash 2 text is the same as the spec-off text). GSM8K 50 questions, 8-shot: 48/50 before and after, with
+spec off and with DFlash 2. Fed-token check against the BF16 model: top-1 506 of 512 before and after, and the logits
+files are byte-identical. test_moe and test_qsa: 0 failures (on each part's own branch). Decode does not change.
+DFlash 2 at 512K was not measured in this set.
