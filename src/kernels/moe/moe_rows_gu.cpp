@@ -48,6 +48,7 @@ sycl::event gate_up_both(sycl::queue &q, const MoeShape &s, int max_segs, const 
       const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
       const int e = sp[0], p0 = sp[1], n = sp[2];
       const uint8_t *blob = blobs[e];
+      if (!blob) return;  // the other pass of a split call (MoeRowsScratch::tab_hot); e is uniform per work-group where a barrier follows
       const uint8_t *codes = blob + lay.gu_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
       int rr[kSeg];
@@ -134,6 +135,7 @@ sycl::event down2(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeig
       const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
       const int e = sp[0], p0 = sp[1], n = sp[2];
       const uint8_t *blob = blobs[e];
+      if (!blob) return;  // the other pass of a split call (MoeRowsScratch::tab_hot); e is uniform per work-group where a barrier follows
       const uint8_t *codes = blob + lay.dn_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
       esimd::simd<float, kSeg * kW> acc0(0.f), acc1(0.f);
@@ -222,6 +224,7 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
       const int e = bp[0], p0 = bp[1], n = bp[2];
       const int nrb = (n + 7) / 8;
       const uint8_t *blob = blobs[e];
+      if (!blob) return;  // the other pass of a split call (MoeRowsScratch::tab_hot); e is uniform per work-group where a barrier follows
       const uint8_t *codes = blob + lay.gu_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
       int rr[kMine];  // this thread's staged rows r = j, j + TI... below nrb x 8 (past n: the last row)
@@ -327,6 +330,7 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
       const int e = bp[0], p0 = bp[1], n = bp[2];
       const int nrb = (n + 7) / 8;
       const uint8_t *blob = blobs[e];
+      if (!blob) return;  // the other pass of a split call (MoeRowsScratch::tab_hot); e is uniform per work-group where a barrier follows
       const uint8_t *codes = blob + lay.dn_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
       // stage: row r (past n: the last row), piece g, call jc -> [rb][g][jc][rl][16]

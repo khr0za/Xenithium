@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -51,6 +52,7 @@
 
 #include "xenithium/arch/qwen35/dflash.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
+#include "xenithium/core/wait_timeout.hpp"
 #include "xenithium/eval/logprobs.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"  // w4a16_pf_set_a8_shape (--pf-ab key a8s)
 #include "xenithium/rt/fabric.hpp"
@@ -558,21 +560,48 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
             }
           });
         };
-        if (R == 0) {
-          const auto ts = std::chrono::steady_clock::now();
-          m.prefill(tk.data(), len, [&](int64_t p0, int rows) { score(static_cast<int>(p0), rows); });
-          drain();
-          step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
-        } else {
-          for (int p0 = 0; p0 < len; p0 += R) {
-            const int rows = std::min(R, len - p0);
-            const auto ts = std::chrono::steady_clock::now();
-            m.step(&tk[static_cast<size_t>(p0)], rows);
-            step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
-            score(p0, rows);
-            m.accept(rows);
+        // a timed-out two-card wait (core::WaitTimeout; the model put its mailboxes back): the chunk again from its
+        // start, with the run's sums as before it, so every dump row and sum is a clean run's
+        const int64_t pick_diff0 = pick_diff;
+        double b_nll0[kB];
+        int64_t b_n0[kB];
+        std::copy(b_nll, b_nll + kB, b_nll0);
+        std::copy(b_n, b_n + kB, b_n0);
+        const size_t step_ms0 = step_ms.size();
+        std::optional<ev::KlStats> kls0;
+        if (want_kl) kls0 = kls;
+        for (int attempt = 0;; ++attempt) {
+          try {
+            if (attempt > 0) m.reset();
+            if (R == 0) {
+              const auto ts = std::chrono::steady_clock::now();
+              m.prefill(tk.data(), len, [&](int64_t p0, int rows) { score(static_cast<int>(p0), rows); });
+              drain();
+              step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+            } else {
+              for (int p0 = 0; p0 < len; p0 += R) {
+                const int rows = std::min(R, len - p0);
+                const auto ts = std::chrono::steady_clock::now();
+                m.step(&tk[static_cast<size_t>(p0)], rows);
+                step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+                score(p0, rows);
+                m.accept(rows);
+              }
+              drain();
+            }
+            break;
+          } catch (const xenithium::core::WaitTimeout &x) {
+            drain();
+            nll = 0, n = 0, hits = 0;
+            pick_diff = pick_diff0;
+            std::copy(b_nll0, b_nll0 + kB, b_nll);
+            std::copy(b_n0, b_n0 + kB, b_n);
+            step_ms.resize(step_ms0);
+            if (kls0) kls = *kls0;
+            if (want_dump) dump.chunks.back().clear();
+            std::printf("  %s rows %s chunk %zu: %s: the chunk again (attempt %d)\n", files[si].c_str(), rl(R).c_str(), ci, x.what(), attempt + 2);
+            if (attempt >= 2) throw;
           }
-          drain();
         }
         if (C > 1) disagree += m.residual(0, 1) != m.residual(1, 1);
         chunk_nll.push_back(nll);
@@ -585,10 +614,10 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       const double ppl_v = std::exp(nll_all / static_cast<double>(n_all));
       const uint32_t we = m.wire_errors();
       std::printf("ppl %s (rows %s): %.4f over %lld tokens (%zu chunks, %.1f s, step median %.2f ms host), greedy hits %lld/%lld; device pick != host argmax "
-                  "in %lld rows; cards disagree after %lld chunks; wire errors %u\n",
+                  "in %lld rows; cards disagree after %lld chunks; wire errors %u; wait recoveries %d\n",
                   files[si].c_str(), rl(R).c_str(), ppl_v, static_cast<long long>(n_all), chunks.size(),
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), median(step_ms), static_cast<long long>(hits_all),
-                  static_cast<long long>(n_all), static_cast<long long>(pick_diff), static_cast<long long>(disagree), we);
+                  static_cast<long long>(n_all), static_cast<long long>(pick_diff), static_cast<long long>(disagree), we, m.wait_recoveries());
       {
         std::string bl = "  ppl by position:";
         for (int b = 0; b < kB; ++b)

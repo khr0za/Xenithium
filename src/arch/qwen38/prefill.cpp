@@ -29,6 +29,7 @@
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "model_internal.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -98,6 +99,7 @@ bool Model::prefill_advance(int layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
     // last part waits in the head
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    if (wire_errors() != 0) check_waits("prompt call");  // (it ends the pending call before it throws)
     return false;
   }
   pf_finish();
@@ -1364,8 +1366,8 @@ void Model::pf_finish() {
     static const char *names[4] = {"gdn", "qsa", "moe", "rows shared"};  // (the last: kPfSpanShared, pf_lane_wait)
     for (int kind = 0; kind < 4; ++kind)
       for (int c = 0; c < nc_; ++c) {
-        double recv = 0, rows = 0;
-        int n = 0, spun = 0;
+        double recv = 0, rows = 0, max_a = 0, max_b = 0;
+        int n = 0, spun = 0, at_a = -1, at_b = -1;
         for (const auto &s : R.split_span) {
           if (s.kind != kind) continue;
           const uint64_t *w = st[c].data() + s.at[c];
@@ -1373,12 +1375,17 @@ void Model::pf_finish() {
           recv += a;
           rows += b;
           spun += (a > 0.002) + (b > 0.002);
+          if (a > max_a) max_a = a, at_a = n;
+          if (b > max_b) max_b = b, at_b = n;
           ++n;
         }
-        if (n)
-          std::printf("  split %s card %d, %d sums (stamps): wait recv %.3f, wait rows %.3f ms (%.4f per sum); %d of %d waits > 2 us\n", names[kind], c, n, recv, rows,
-                      (recv + rows) / n, spun, 2 * n);
+        if (n)  // the longest wait of each side, and its sum's index among this kind's sums (in layer order)
+          std::printf("  split %s card %d, %d sums (stamps): wait recv %.3f, wait rows %.3f ms (%.4f per sum); %d of %d waits > 2 us; longest recv %.3f ms at #%d, rows %.3f ms at #%d\n",
+                      names[kind], c, n, recv, rows, (recv + rows) / n, spun, 2 * n, max_a, at_a, max_b, at_b);
       }
+    std::printf("  split error words after the call: card 0 %u, card 1 %u\n", nc_ > 0 ? k::wait_error(cards_[0]->pf.split.error) : 0u,
+                nc_ > 1 ? k::wait_error(cards_[1]->pf.split.error) : 0u);
+    std::fflush(stdout);
   }
   if (dprof && R.dmarks.size() > 1) {
     fab_.compute(0).wait();
@@ -1418,6 +1425,14 @@ void Model::pf_finish() {
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now
   pf_run_.reset();
+  if (cold_map_) {  // a host stage that timed out or ran out of slots left wrong outputs (model.cpp cold_map_check)
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    cold_map_check();
+  }
+  if (wire_errors() != 0) {  // (the heads above waited: their picks' inputs are covered)
+    sq.broken = true;
+    check_waits("prompt call");
+  }
 }
 
 int Model::pf_run_slot() const { return pf_run_ ? pf_run_->slot : -1; }

@@ -1,4 +1,5 @@
 #include "xenithium/arch/flint/moe.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -50,7 +51,8 @@ MoeSet::MoeSet(Fabric &fab, const model::Checkpoint &ck, const load::DenseStore 
       cd.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H) * 4));
       cd.mem.push_back(cd.wire.inbox);
     }
-    cd.wire.error = static_cast<uint32_t *>(dev(64));
+    cd.wire.error = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 64));  // wait_check.hpp
+    cd.mem.push_back(cd.wire.error);
     q.memset(cd.wire.error, 0, 64);
     q.wait();
   }
@@ -218,9 +220,7 @@ void MoeSet::run_rows(int layer, int m, const std::vector<const bf16 *> &x, cons
 }
 
 uint32_t MoeSet::wire_error(int c) {
-  uint32_t e = 0;
-  fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
-  return e;
+  return k::wait_error(cards_[static_cast<size_t>(c)].wire.error);
 }
 
 }  // namespace xenithium::arch::flint

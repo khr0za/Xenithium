@@ -1,5 +1,9 @@
 #include "xenithium/rt/fabric.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
@@ -59,15 +63,55 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
 }
 
 void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
-  void *p = alloc(r, bytes);
-  for (size_t o = 0; o < devs_.size(); ++o) {
-    if (o == r) continue;
-    if (zeContextMakeMemoryResident(ctx_.handle(), devs_[o], p, bytes) != ZE_RESULT_SUCCESS) {
-      release(p);
-      throw std::runtime_error("fabric: zeContextMakeMemoryResident failed for a mailbox");
-    }
-  }
+  // [hostmail patch] Pinned host USM instead of peer-resident device VRAM. On xe 7.3.x
+  // a peer store into another card's VRAM can be partially visible to the owner's
+  // spin-read (some lane runs land, others read back zero), so mail_take accepted a
+  // half-written message: wrong sums, non-finite drafter activations, CCS page faults.
+  // Host USM is coherent behind the system-scope fence in mail_take (cf. PR #2).
+  (void)r;
+  void *p = alloc_host(bytes);
+  mail_.push_back({p, bytes, false, 0u, {}});
   return p;
+}
+
+void Fabric::release(void *ptr) {
+  std::erase_if(mail_, [&](const MailRegion &m) { return m.ptr == ptr; });
+  ctx_.free(ptr);
+}
+
+void Fabric::mail_seal() {
+  for (MailRegion &m : mail_) {
+    if (m.sealed) continue;
+    m.sealed = true;
+    const auto *b = static_cast<const uint8_t *>(m.ptr);
+    const size_t words = m.bytes / 4;
+    uint32_t w0 = 0;
+    std::memcpy(&w0, b, 4);
+    bool uniform = m.bytes >= 4 && m.bytes % 4 == 0;
+    for (size_t i = 1; uniform && i < words; ++i) uniform = std::memcmp(b + 4 * i, &w0, 4) == 0;
+    if (uniform)
+      m.fill = w0;
+    else
+      m.image.assign(b, b + m.bytes);
+  }
+}
+
+void Fabric::mail_restore() {
+  size_t unsealed = 0;
+  for (const MailRegion &m : mail_) {
+    if (!m.sealed) {  // allocated after the last mail_seal (no caller does that now): left as it is
+      ++unsealed;
+      continue;
+    }
+    if (!m.image.empty()) {
+      std::memcpy(m.ptr, m.image.data(), m.bytes);
+      continue;
+    }
+    auto *w = static_cast<uint32_t *>(m.ptr);
+    std::fill(w, w + m.bytes / 4, m.fill);
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (unsealed) std::fprintf(stderr, "fabric: mail_restore left %zu mailbox regions as they are (allocated after mail_seal)\n", unsealed);
 }
 
 bool Fabric::can_access(size_t from, size_t to) const {

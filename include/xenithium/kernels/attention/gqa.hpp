@@ -227,8 +227,10 @@ struct GqaGroup {
 GqaGroup gqa_attn_group(const GqaShape &s, int seg, int pos_bound);
 // The 256-GRF instances of the group attention (gqa_seg.cpp); gqa_decode calls it. rm 1 / 2 / 4 / 8. tree (GqaStep::tree):
 // the step may hold draft trees; 2- / 4-row groups then run the tree instance (same bits, side rows apart).
+// mt: the least tiles per context split (0 = the cut of gqa.hpp; > 1: max(ceil(ntiles / kGqaSplits), mt), a numerics
+// change: gqa_decode's switch XEN_ATTN_TPS, the merge cuts the same way).
 sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows,
-                            const gqa_bf16 *qb, float *part, int ns, int rm, bool pf = false, bool tree = false);
+                            const gqa_bf16 *qb, float *part, int ns, int rm, bool pf = false, bool tree = false, int mt = 0);
 // The page-selected instances (grp 6), and the stages before them (gqa_sel.cpp): the bounds of the pages
 // of positions [pos0, pos0 + m) of one sequence (prefill), of one whole page of a slot in up to kGqaMoveCaches caches
 // (decode, below), and the score + select of every segment's pages per kv head.

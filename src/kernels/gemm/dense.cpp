@@ -1,6 +1,7 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -18,6 +19,17 @@ constexpr int kKCall = 16;                    // k per bf16 DPAS call
 constexpr int kCallElems = kDenseCallElems;   // 256
 constexpr int kGroup = 128;
 constexpr int kMaxKSplit = 16, kMinItems = 512;
+
+// Experiment switch (WP4): XEN_DENSE_PFD=N prefetches the weight groups up to N ahead in launch() (default 1: the next
+// group only). More bytes in flight per thread for the 1-thread work-groups of k split 1 (GDN qkvz). Same bits.
+inline int dense_pfd() {
+  static const int d = [] {
+    const char *v = std::getenv("XEN_DENSE_PFD");
+    const int n = v ? std::atoi(v) : 1;
+    return n < 1 ? 1 : n > 4 ? 4 : n;
+  }();
+  return d;
+}
 
 // One 16-k call's weights as bf16 (VNNI order).
 template <DenseKind KIND>
@@ -55,6 +67,7 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
   constexpr int kAcc = kM * kW;
   const size_t rq_nb = RQ ? static_cast<size_t>(rq.cols / kGroup) : 0, rq_n = RQ ? static_cast<size_t>(rq.rows) * rq_nb : 0;
   const int rq_wgs = RQ ? static_cast<int>((rq_n + KS * HS - 1) / (KS * HS)) : 0;
+  const int pfd = dense_pfd();
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<DenseM4<M, KIND, KS, RQ, MC>>(sycl::nd_range<1>(static_cast<size_t>(tiles + rq_wgs) * KS * HS, KS * HS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
       if constexpr (KS > 1) esimd::slm_init<HS * KS * kAcc * sizeof(float)>();
@@ -76,10 +89,11 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
       esimd::simd<float, kAcc> acc(0.f);
       for (int g = g0; g < g1; ++g) {
         if constexpr (KIND != DenseKind::i2) {
-          // The next group's weight tiles into L1 / L2 while this group computes (no registers held).
-          if (g + 1 < g1) {
+          // The next group's weight tiles into L1 / L2 while this group computes (no registers held); with
+          // XEN_DENSE_PFD = d the groups up to d ahead (the first group fetches g0+1..g0+d, each later one g+d).
+          for (int gp = g == g0 ? g + 1 : g + pfd; gp <= g + pfd && gp < g1; ++gp) {
             constexpr int kEB = KIND == DenseKind::bf16 ? 2 : 1, kBytes = kDenseCalls * kCallElems * kEB;
-            const uint8_t *nb = static_cast<const uint8_t *>(w) + ((static_cast<size_t>(g) + 1) * tiles + t) * (kDenseCalls * kCallElems) * kEB;
+            const uint8_t *nb = static_cast<const uint8_t *>(w) + (static_cast<size_t>(gp) * tiles + t) * (kDenseCalls * kCallElems) * kEB;
 #pragma unroll
             for (int j = 0; j < kBytes / 256; ++j)
               esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nb + j * 256),

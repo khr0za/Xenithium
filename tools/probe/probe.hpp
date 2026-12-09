@@ -118,7 +118,9 @@ extern int g_p1_kv_a, g_p1_kv_b;
 extern bool g_bucket_pre;
 
 // ---- subcommands ---------------------------------------------------------------------------------------------------
-int cmd_moe_run(const std::string &model, const std::string &layers, int iters, int threads);  // moe.cpp
+int cmd_moe_run(const std::string &model, const std::string &layers, int iters, int threads, int rows);  // moe.cpp (rows 1..4)
+int cmd_wirelat(int iters);  // wirelat.cpp
+int cmd_launch(int iters);   // launch.cpp
 int cmd_gdn_run(const std::string &model, const std::string &layers, int iters, int threads);  // gdn.cpp
 int cmd_w4load(const std::string &model, const std::string &layers, int iters, int threads);  // qwen35.cpp
 int cmd_w4load_llama(const std::string &model, const std::string &layers, int iters, int threads, int tp);  // llama.cpp

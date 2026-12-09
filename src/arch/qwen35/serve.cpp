@@ -336,6 +336,15 @@ std::string plan(const serve::Options &opt, const model::ModelConfig &cfg, std::
 
 class Backend final : public serve::Backend {
  public:
+  // 53df6d5d (lead 08:51 UTC): the server never read the wire error words, so a mailbox timeout gave NaN with no log
+  // line. Print them once at exit (sticky words, OR of both cards; 0 = none), so each bench row can be judged.
+  ~Backend() override {
+    try {
+      if (model_) std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout)\n", model_->wire_errors());
+    } catch (...) {
+      std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
+    }
+  }
   Backend(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) : o_(resolve(opt, arch_id)), arch_(arch_id) {
     const bool flint = arch_id == "flint";
     if (o_.vision && arch_id != "qwen35")  // llama / flint checkpoints carry no vision tower

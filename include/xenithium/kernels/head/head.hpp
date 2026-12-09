@@ -23,6 +23,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/rows.hpp"  // kMaxRows (kPickMaxRows)
+#include "xenithium/kernels/comm/wait_bound.hpp"
 
 namespace xenithium::kernels {
 
@@ -53,7 +54,7 @@ struct PickWire {
   uint32_t *peer_inbox = nullptr;
   int32_t *step = nullptr;
   uint32_t *error = nullptr;
-  uint64_t wait_cycles = 2800000000ull;  // >= 1 s at 2.8 GHz
+  uint64_t wait_cycles = step_wait_ticks();  // comm/wait_bound.hpp
   uint32_t *peer2_inbox = nullptr;  // four cards: card ^ 2's inbox (null = two cards)
 };
 inline constexpr size_t kPickWireWords = 2 * kPickMaxRows * 2;

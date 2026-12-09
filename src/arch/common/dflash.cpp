@@ -1,4 +1,5 @@
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/dspine_head.hpp"
 
@@ -311,7 +312,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     q.memset(cd.attn, 0, R * hq_ * D * 2);
     q.memset(cd.h, 0, R * ipc_ * 2);
     q.memset(cd.rec, 0, k::kMaxSegs * k::kSegRec * 4);
-    cd.wire.error = static_cast<uint32_t *>(dev(64));
+    cd.wire.error = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 64));  // wait_check.hpp
+    cd.mem.push_back(cd.wire.error);
     q.memset(cd.wire.error, 0, 64);
     if (C > 1) {  // TP1: no wire (the sums are the card's own partials, the top-k its own list)
       const size_t tw_words = C == 4 ? k::kDfTopkWireWords4 : k::kDfTopkWireWords;  // two hops at four cards
@@ -1092,11 +1094,7 @@ void DFlash::flush(int slot, int m) {
 uint32_t DFlash::wire_error() {
   uint32_t e = 0;
   for (size_t c = 0; c < cards_.size(); ++c) {
-    uint32_t v = 0;
-    uint32_t v2[2] = {0, 0};
-    fab_.compute(c).memcpy(v2, cards_[c].wire.error, 8).wait();
-    v = (v2[0] ? 1u : 0u) | (v2[1] ? 2u : 0u);
-    e |= v;
+    e |= (k::wait_error(cards_[c].wire.error) ? 1u : 0u) | (k::wait_error(cards_[c].wire.error + 1) ? 2u : 0u);
   }
   return e;
 }

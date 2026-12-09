@@ -65,6 +65,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
+  mo.decode_wire_bf16 = o.decode_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -188,6 +189,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
 
 class Backend final : public serve::Backend {
  public:
+  // 53df6d5d (lead 08:51 UTC): the server never read the wire error words, so a mailbox timeout gave NaN with no log
+  // line. Print them once at exit (sticky words, OR of both cards; 0 = none), so each bench row can be judged.
+  ~Backend() override {
+    try {
+      if (model_) std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout)\n", model_->wire_errors());
+    } catch (...) {
+      std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
+    }
+  }
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
     if (o_.drafter != 0 && !o_.drafter_model.empty()) o_.mtp_depth = 7;  // DFlash drafts its block - 1 (the adapter caps it)
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))

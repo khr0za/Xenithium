@@ -8,6 +8,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -49,7 +50,14 @@ class Fabric {
   // device is lost. Mailboxes only: peer residency may mirror the buffer
   // into host RAM (compute-runtime #968), so keep these small.
   void *alloc_mailbox(size_t r, size_t bytes);
-  void release(void *ptr) { ctx_.free(ptr); }
+  void release(void *ptr);
+  // The mailbox regions after a wait timeout. A card that gives up empties its slot, and the peer's late message then
+  // lands in it: the next take on that slot reads an old message. mail_seal() keeps the contents of every region that has
+  // none kept yet (call it with the cards idle, after the load's fills); mail_restore() writes them back (cards idle).
+  // Valid because between two calls a mailbox holds its load contents again (every slot emptied) or flag lines whose
+  // sequence numbers are never 0. A region that holds one 32-bit value keeps only that value.
+  void mail_seal();
+  void mail_restore();
 
   // Driver's answer, not a promise: a peer copy across VMM blocks can still hang
   // (compute-runtime #995), which is exactly what the probe is for.
@@ -66,6 +74,14 @@ class Fabric {
   l0::Context ctx_;
   std::vector<sycl::queue> compute_;
   std::vector<l0::Queue> copy_;
+  struct MailRegion {
+    void *ptr = nullptr;
+    size_t bytes = 0;
+    bool sealed = false;
+    uint32_t fill = 0;           // uniform contents (image empty)
+    std::vector<uint8_t> image;  // otherwise
+  };
+  std::vector<MailRegion> mail_;
 };
 
 }  // namespace xenithium

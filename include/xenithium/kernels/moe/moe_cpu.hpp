@@ -59,6 +59,32 @@ struct MoeCpuMail {
 };
 static_assert(sizeof(MoeCpuMail) % 64 == 0, "MoeCpuMail: cache-line multiple");
 
+// The prefill's host stage (ExpertStoreOptions::cold_map: the cold blobs are in a file map, which no kernel can read).
+// moe_rows' plan launch lists a layer's cold blobs that the call routes to; the pool copies blob k into the ring (pinned
+// host, slot k at k x stride), then done = req; the card's wait launch then copies the ring into VRAM. Same field
+// layout rules as MoeCpuMail.
+inline constexpr int kMoeStageMax = 1024;  // kMoeMaxExperts
+struct MoeStageMail {
+  uint32_t req;
+  uint32_t pad0[15];
+  uint32_t done;
+  uint32_t pad1[15];
+  uint32_t timeouts;  // set by the card when its wait timed out (the ring then holds stale blobs)
+  uint32_t pad3[15];
+  uint32_t gen;  // the plan launch's call count (every call, also with no blob): the peer's host task waits for it
+  uint32_t pad4[15];
+  int32_t n;  // blobs in this request
+  int32_t pad2[15];
+  uint64_t src[kMoeStageMax];  // blob k's address (the file map)
+};
+static_assert(sizeof(MoeStageMail) % 64 == 0, "MoeStageMail: cache-line multiple");
+struct MoeCpuStage {
+  MoeStageMail *mail = nullptr;  // null: no host stage
+  uint8_t *ring = nullptr;
+  size_t stride = 0;
+  int cap = 0;  // ring slots
+};
+
 // One card's blob shape (MoeShape:tp, per-card half blobs) as the pool sees it.
 struct MoeCpuShape {
   int hidden = 0, inter_c = 0;  // inter_c = inter / cards (this card's h columns)
@@ -90,7 +116,7 @@ struct MoeCpuOptions {
 // by the caller: pinned host USM the card reads and writes.
 class MoeCpuPool {
  public:
-  MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y);
+  MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y, const MoeCpuStage &stage = {});
   ~MoeCpuPool();
   MoeCpuPool(const MoeCpuPool &) = delete;
   MoeCpuPool &operator=(const MoeCpuPool &) = delete;
@@ -98,6 +124,11 @@ class MoeCpuPool {
   uint64_t served() const { return served_.load(std::memory_order_relaxed); }
   uint64_t experts() const { return experts_.load(std::memory_order_relaxed); }
   double busy_us() const { return static_cast<double>(busy_ns_.load(std::memory_order_relaxed)) * 1e-3; }
+  double max_us() const { return static_cast<double>(max_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the longest request
+  // The host stage's requests, blobs copied and busy time.
+  uint64_t staged() const { return staged_.load(std::memory_order_relaxed); }
+  uint64_t staged_blobs() const { return staged_blobs_.load(std::memory_order_relaxed); }
+  double stage_us() const { return static_cast<double>(stage_ns_.load(std::memory_order_relaxed)) * 1e-3; }
   // Runs one request now on the calling thread plus the pool (tests and the micro: no card involved).
   void run_once(int n, int rows, const uint32_t *mask, const uint8_t *const *blob);
 
@@ -106,8 +137,9 @@ class MoeCpuPool {
   // a slot thread 0 is filling for G + 1 (`users` counts the workers inside a slot).
   struct Req {
     int n = 0;
+    bool copy = false;  // a host-stage request: blob[i] -> the ring's slot i, in pieces (next_gu / left_gu count pieces)
     uint32_t mask[kMoeCpuMax] = {};
-    const uint8_t *blob[kMoeCpuMax] = {};
+    const uint8_t *blob[kMoeStageMax] = {};
     alignas(64) std::atomic<int> next_gu{0};
     alignas(64) std::atomic<int> next_dn{0};
     alignas(64) std::atomic<int> left_gu{0};
@@ -117,6 +149,9 @@ class MoeCpuPool {
   void worker(int t);
   void compute(Req &q);
   void serve(uint32_t r);  // thread 0: one request of the mailbox
+  void serve_stage(uint32_t r);  // thread 0: one request of the stage mailbox
+  void copy(Req &q);
+  void run(Req &q) { q.copy ? copy(q) : compute(q); }
   MoeCpuShape s_;
   MoeCpuOptions o_;
   MoeCpuMail *mail_;
@@ -125,10 +160,11 @@ class MoeCpuPool {
   std::vector<std::thread> th_;
   std::vector<uint16_t> h_;  // [kMoeCpuMax][kStepRows32][inter_c]
   Req req_[2];
-  uint32_t seen0_ = 0;  // the mailbox's request number when the pool started
+  MoeCpuStage st_;
+  uint32_t seen0_ = 0, sseen0_ = 0;  // the mailboxes' request numbers when the pool started
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
-  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0};
+  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0};
 };
 
 }  // namespace xenithium:kernels

@@ -174,7 +174,7 @@ constexpr int seg_hc(int nh) {
 // Each group's one row still reads its segment's slot table.
 template <QsaKv KV, int G, int RM, int Lib, bool Sel = false, int D = 256, int QK = 0, bool LO = true, int TR = 0, bool Blocks = false>
 sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int rstride, int seg_rows, const bf16 *qb,
-                     float *part, int ns, const int32_t *sel = nullptr, const int32_t *sel_n = nullptr, bool pf = false) {
+                     float *part, int ns, const int32_t *sel = nullptr, const int32_t *sel_n = nullptr, bool pf = false, int mt = 0) {
   constexpr bool V4 = KV == QsaKv::i8v4;  // K int8, V int4 codes + a bf16 scale per 32 dims (head_dim 256)
   constexpr bool I8 = KV != QsaKv::bf16;  // K int8 with a scale per token (and V int8 unless V4)
   static_assert(!V4 || D == 256, "int8-v4 KV: head_dim 256");
@@ -210,6 +210,8 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
   using Kernel = std::conditional_t<Blocks, GqaTrainedBlockSegK<QK, LO>, GqaAttnSegK<KV, G, RM, Lib, Sel, D, QK, LO, TR>>;
   return q.parallel_for<Kernel>(sycl::nd_range<1>(groups * kI, kI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kSlm>();
+    // the cut with at least mt tiles per split (mt 0 / 1: cut_tps; gqa_decode's XEN_ATTN_TPS)
+    auto ctps = [=](int n) SYCL_ESIMD_FUNCTION { const int t = cut_tps(n); return t > mt ? t : mt; };
     int g = static_cast<int>(it.get_group(0));
     const int i = static_cast<int>(it.get_local_id(0));
     const int dq = i % kDQ, tq = i / kDQ;
@@ -272,12 +274,12 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     if constexpr (TR != 0) {
       if (sidewg) {  // the side row's split: the first (se 0) / second (se 1) one holding a tile of it from p0 on
         if (!treeg || !side[0]) return;
-        const int nt0 = (vpos[0] + 1 + kTile - 1) / kTile, ts = cut_tps(nt0);
+        const int nt0 = (vpos[0] + 1 + kTile - 1) / kTile, ts = ctps(nt0);
         if (se && (nt0 - 1) / ts == tb / ts) return;
         sp = tb / ts + se;
       }
     }
-    const int tps0 = (Blocks && pick) ? sel_tps(nsel) : cut_tps(pick ? nsel : (vpos[0] + 1 + kTile - 1) / kTile);
+    const int tps0 = (Blocks && pick) ? sel_tps(nsel) : ctps(pick ? nsel : (vpos[0] + 1 + kTile - 1) / kTile);
     int tps = 0, ntok_max = 0, ntl_max = 0;
     bool any = false;
     // windowed (arch flint): split sp = the one tile wt of the group with wt % kGqaWinSplits == sp (the group's tiles
@@ -295,7 +297,7 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     for (int p = 0; p < RM; ++p) {
       const bool live = r_lo + p < r_hi;
       const int ntok = vpos[p] + 1, lo = winl && ntok > win ? ntok - win : 0;
-      const int ntiles = winl ? wt + 1 : (pick ? nsel : (ntok + kTile - 1) / kTile), t = winl ? 1 : ((Blocks && pick) ? sel_tps(ntiles) : cut_tps(ntiles));
+      const int ntiles = winl ? wt + 1 : (pick ? nsel : (ntok + kTile - 1) / kTile), t = winl ? 1 : ((Blocks && pick) ? sel_tps(ntiles) : ctps(ntiles));
       const bool in = live && (winl ? (wt >= lo / kTile && wt <= (ntok - 1) / kTile) : ((t == tps0) == (cls == 0)));
       if (!winl && in) tps = t;
       ntk[p] = ntok;
