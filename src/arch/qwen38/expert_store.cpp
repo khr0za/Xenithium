@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <atomic>
 #include <condition_variable>
@@ -106,12 +109,16 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabr
 }
 
 ExpertStore::~ExpertStore() {
+  stop_populate_ = true;
+  if (populate_.joinable()) populate_.join();
   reader_.reset();
   for (int c = 0; c < cards_; ++c) fab_.copy(c).wait();
   for (auto *p : dev_)
     if (p) fab_.release(p);
   for (auto *p : cold_)
     if (p) fab_.release(p);
+  for (auto *p : map_)
+    if (p) ::munmap(p, map_bytes_);
 }
 
 int64_t ExpertStore::hot_total(int card) const {
@@ -133,17 +140,17 @@ void ExpertStore::relocate(int card, int layer, int expert, uint8_t *to, bool ho
   moved_ = true;
 }
 
-void ExpertStore::place(int64_t want, const std::vector<double> *rank) {
+std::vector<uint8_t> ExpertStore::hot_set(int64_t want, const std::vector<double> *rank) const {
   const size_t LE = static_cast<size_t>(layers_) * experts_;
   if (rank && rank->size() != LE) throw std::runtime_error("expert store: routing counts must be [layers][experts]");
-  is_hot_.assign(LE, 0);
+  std::vector<uint8_t> is_hot(LE, 0);
   // EP: each card ranks its own experts; TP: one ranking over all experts, shared by the cards.
   const int base_of = tp_ ? 0 : per_card_;
   for (int c = 0; c < (tp_ ? 1 : cards_); ++c) {
     if (!rank) {  // even split per layer, the lowest local ids
       for (int l = 0; l < layers_; ++l) {
         const int h = std::min(static_cast<int>(want / layers_ + (l < want % layers_ ? 1 : 0)), per_card_);
-        for (int i = 0; i < h; ++i) is_hot_[static_cast<size_t>(l) * experts_ + c * base_of + i] = 1;
+        for (int i = 0; i < h; ++i) is_hot[static_cast<size_t>(l) * experts_ + c * base_of + i] = 1;
       }
       continue;
     }
@@ -155,8 +162,28 @@ void ExpertStore::place(int64_t want, const std::vector<double> *rank) {
       return (*rank)[static_cast<size_t>(a.first) * experts_ + a.second] > (*rank)[static_cast<size_t>(b.first) * experts_ + b.second];
     });
     for (int64_t j = 0; j < want && j < static_cast<int64_t>(pairs.size()); ++j)
-      is_hot_[static_cast<size_t>(pairs[static_cast<size_t>(j)].first) * experts_ + pairs[static_cast<size_t>(j)].second] = 1;
+      is_hot[static_cast<size_t>(pairs[static_cast<size_t>(j)].first) * experts_ + pairs[static_cast<size_t>(j)].second] = 1;
   }
+  return is_hot;
+}
+
+int ExpertStore::max_cold_if(int64_t want, const std::vector<double> *rank) const {
+  const std::vector<uint8_t> hot = hot_set(std::clamp<int64_t>(want, 0, static_cast<int64_t>(per_card_) * layers_), rank);
+  const int base_of = tp_ ? 0 : per_card_;
+  int most = 0;
+  for (int c = 0; c < cards_; ++c)
+    for (int l = 0; l < layers_; ++l) {
+      int n = 0;
+      for (int i = 0; i < per_card_; ++i) n += hot[static_cast<size_t>(l) * experts_ + c * base_of + i] ? 0 : 1;
+      most = std::max(most, n);
+    }
+  return most;
+}
+
+void ExpertStore::place(int64_t want, const std::vector<double> *rank) {
+  const size_t LE = static_cast<size_t>(layers_) * experts_;
+  is_hot_ = hot_set(want, rank);
+  const int base_of = tp_ ? 0 : per_card_;
   slot_.assign(LE, 0);
   for (int c = 0; c < cards_; ++c)
     for (int l = 0; l < layers_; ++l) {
@@ -181,13 +208,14 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   int max_hot = 0;
   for (const int h : hot_) max_hot = std::max(max_hot, h);
 
+  if (opt.cold_map && opt.native_dir.empty()) throw std::runtime_error("expert store: cold_map needs the prepacked blobs (native_dir)");
   const auto t_alloc = clock_t_::now();
-  // ---- memory: hot per (card, layer) in VRAM, cold in pinned host, 2 staging slots per card ----
+  // ---- memory: hot per (card, layer) in VRAM, cold in pinned host (or the file map), 2 staging slots per card ----
   for (int c = 0; c < cards_; ++c)
     for (int l = 0; l < layers_; ++l) {
       const int h = hot_[idx(c, l)], cold = per_card_ - h;
       if (h) dev_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(h) * S));
-      if (cold) {
+      if (cold && !opt.cold_map) {
         cold_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(cold) * S));
         stats_.pinned_bytes += static_cast<uint64_t>(cold) * S;
       }
@@ -198,8 +226,9 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
       p = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(max_hot) * S));
       stats_.pinned_bytes += static_cast<uint64_t>(max_hot) * S;
     }
+  if (opt.cold_map) map_cold(opt.native_dir);
   stats_.alloc_s = secs(t_alloc);
-  // where every blob lives (EP: on its owner card only)
+  // where every blob lives (EP: on its owner card only); a mapped cold blob at its place in the layer's file
   loc_.assign(static_cast<size_t>(cards_) * layers_ * experts_, nullptr);
   moved_ = false;
   for (int c = 0; c < cards_; ++c)
@@ -207,7 +236,8 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
       for (int e = 0; e < experts_; ++e) {
         if (!tp_ && owner(e) != c) continue;
         const size_t k = static_cast<size_t>(l) * experts_ + e;
-        loc_[loc_idx(c, l, e)] = (is_hot_[k] ? dev_ : cold_)[idx(c, l)] + static_cast<size_t>(slot_[k]) * S;
+        if (!is_hot_[k] && !map_.empty()) loc_[loc_idx(c, l, e)] = map_[l] + (static_cast<size_t>(c) * experts_ + e) * S;
+        else loc_[loc_idx(c, l, e)] = (is_hot_[k] ? dev_ : cold_)[idx(c, l)] + static_cast<size_t>(slot_[k]) * S;
       }
   if (opt.hash) hash_.assign(static_cast<size_t>(layers_) * experts_ * (tp_ ? cards_ : 1), 0);
 
@@ -294,7 +324,58 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   for (auto *p : stage)
     if (p) fab_.release(p);
   stats_.pinned_bytes -= max_hot ? static_cast<uint64_t>(max_hot) * S * stage.size() : 0;  // staging is gone
+  if (!map_.empty()) {
+    const auto t_pop = clock_t_::now();
+    populate_cold();
+    stats_.populate_s = secs(t_pop);
+  }
   stats_.total_s = secs(t_all);
+}
+
+// The native files mapped read-only, whole (a cold blob's address does not depend on the placement). The blobs stay in
+// the page cache: clean file pages, which the kernel reclaims under memory pressure and reads again on the next use.
+void ExpertStore::map_cold(const std::string &dir) {
+  map_bytes_ = stride_ * static_cast<size_t>(experts_) * cards_;
+  map_.assign(static_cast<size_t>(layers_), nullptr);
+  for (int l = 0; l < layers_; ++l) {
+    char n[32];
+    std::snprintf(n, sizeof n, "/experts-L%02d.tp2", l);
+    const std::string path = dir + n;
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("expert store: cannot open " + path);
+    struct stat st {};
+    void *p = ::fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) == map_bytes_ ? ::mmap(nullptr, map_bytes_, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    ::close(fd);
+    if (p == MAP_FAILED) throw std::runtime_error("expert store: cannot map " + path + " (" + std::to_string(map_bytes_) + " bytes expected)");
+    map_[static_cast<size_t>(l)] = static_cast<uint8_t *>(p);
+  }
+  for (int c = 0; c < cards_; ++c)
+    for (int l = 0; l < layers_; ++l) stats_.mapped_bytes += static_cast<uint64_t>(per_card_ - hot_[idx(c, l)]) * stride_;
+}
+
+// At the end of the load, map every cold blob's pages (MADV_POPULATE_READ: read from the drive when they are not in the
+// page cache), so that the CPU path's first use of a blob takes no page faults. Inline, not beside the serving: a CPU
+// request that waits for the drive can pass the cards' short wait bound (XEN_COLD_MAP_WAIT_MS), which stops the model.
+void ExpertStore::populate_cold() {
+  {
+    constexpr int kPopulateRead = 22;  // MADV_POPULATE_READ (Linux 5.14)
+    const size_t S = stride_, page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    for (int l = 0; l < layers_ && !stop_populate_; ++l)
+      for (int c = 0; c < cards_ && !stop_populate_; ++c)
+        for (int e = 0; e < experts_ && !stop_populate_;) {
+          const size_t k = static_cast<size_t>(l) * experts_ + e;
+          int n = 0;
+          while (e + n < experts_ && !is_hot_[k + n]) ++n;
+          if (n == 0) {
+            ++e;
+            continue;
+          }
+          const uintptr_t a = reinterpret_cast<uintptr_t>(map_[static_cast<size_t>(l)] + (static_cast<size_t>(c) * experts_ + e) * S);
+          const uintptr_t lo = a & ~(page - 1), hi = a + static_cast<size_t>(n) * S;
+          ::madvise(reinterpret_cast<void *>(lo), hi - lo, kPopulateRead);
+          e += n;
+        }
+  }
 }
 
 // The bake's per-card TP blobs, read straight into their destinations: each run of experts
@@ -348,6 +429,10 @@ void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t
         const bool h = is_hot_[k] != 0;
         int n = 1;
         while (e + n < experts_ && (is_hot_[k + n] != 0) == h && slot_[k + n] == slot_[k] + n) ++n;
+        if (!h && !map_.empty()) {  // read in place through the map
+          e += n;
+          continue;
+        }
         uint8_t *dst = (h ? stage[static_cast<size_t>(c) * 2 + l % 2] : cold_[idx(c, l)]) + static_cast<size_t>(slot_[k]) * S;
         const uint64_t off = static_cast<uint64_t>(c) * region + static_cast<uint64_t>(e) * S, len = static_cast<uint64_t>(n) * S;
         for (uint64_t o = 0; o < len; o += piece) jobs.push_back({dst + o, off + o, std::min(piece, len - o), l, h});
@@ -419,7 +504,7 @@ void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t
         parallel_for(experts_, opt.pack_threads, [&](int e) {
           const size_t k = static_cast<size_t>(l) * experts_ + e;
           for (int c = 0; c < cards_; ++c)
-            hash_[k * cards_ + c] = blob_hash((is_hot_[k] ? stage[static_cast<size_t>(c) * 2 + s] : cold_[idx(c, l)]) + static_cast<size_t>(slot_[k]) * S, S);
+            hash_[k * cards_ + c] = blob_hash(is_hot_[k] ? stage[static_cast<size_t>(c) * 2 + s] + static_cast<size_t>(slot_[k]) * S : loc_[loc_idx(c, l, e)], S);
         });
         stats_.pack_s += secs(t0);
       }
@@ -469,7 +554,7 @@ int64_t ExpertStore::verify(int threads) const {
       parallel_for(per_card_, threads, [&](int local) {
         const int e = tp_ ? local : c * per_card_ + local;
         const size_t k = static_cast<size_t>(l) * experts_ + e;
-        const uint8_t *p = (is_hot_[k] ? back.data() : cold_[idx(c, l)]) + static_cast<size_t>(slot_[k]) * S;
+        const uint8_t *p = is_hot_[k] ? back.data() + static_cast<size_t>(slot_[k]) * S : loc_[loc_idx(c, l, e)];
         if (blob_hash(p, S) != hash_[tp_ ? k * cards_ + c : k]) bad.fetch_add(1);
       });
       (void)cold;

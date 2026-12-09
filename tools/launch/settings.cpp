@@ -513,6 +513,15 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives (bf16): + prompt reading speed.\n"
        "Takes (bf16): - exactness: a small numerics change."},
+      {"XEN_DECODE_WIRE",
+       "qwen38: precision of the numbers the cards exchange while generating (qwen35: `XEN_WIRE`).\n"
+       "\n"
+       "`auto`  fp32\n"
+       "`bf16`  half the traffic\n"
+       "`fp32`  exact sums\n"
+       "\n"
+       "Gives (bf16): + decode speed, most on wide steps (DFlash, several streams).\n"
+       "Takes (bf16): - exactness: a small numerics change."},
       {"XEN_YARN_TIERS",
        "qwen35, qwen38 and Nanbeige, for a max context past the trained length (262,144 tokens; Nanbeige 524,288): YaRN per request. flint needs no YaRN.\n"
        "\n"
@@ -1573,6 +1582,11 @@ std::vector<Spec> schema() {
   {
     auto &s = add("XEN_PREFILL_WIRE", "Two-card wire (prompts)", num, Kind::Choice);
     s.scope = Scope::Qwen35;  // + qwen38)
+    s.choices = {"auto", "bf16", "fp32"};
+  }
+  {
+    auto &s = add("XEN_DECODE_WIRE", "Two-card wire (qwen38 decode)", num, Kind::Choice);
+    s.scope = Scope::Qwen38;
     s.choices = {"auto", "bf16", "fp32"};
   }
   {
@@ -2650,7 +2664,7 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
   if (s.key == "XEN_CARD" && v("XEN_TP") != "1") return "only with TP1 (TP2 runs on cards 0 and 1)";
   if (s.key == "XEN_KV_SPLIT" && v("XEN_Q38_TP") != "4") return "only with TP4 (at TP1 / TP2 each card holds whole KV heads)";
   if (s.key == "XEN_Q38_CARD" && v("XEN_Q38_TP") != "1") return "only with TP1 (TP2 runs on cards 0 and 1, TP4 on 0-3)";
-  if (s.key == "XEN_PREFILL_WIRE" && arch == "qwen38") return v("XEN_Q38_TP") == "1" ? "TP1 has no two-card sums" : "";
+  if ((s.key == "XEN_PREFILL_WIRE" || s.key == "XEN_DECODE_WIRE") && arch == "qwen38") return v("XEN_Q38_TP") == "1" ? "TP1 has no two-card sums" : "";
   if ((s.key == "XEN_WIRE" || s.key == "XEN_PREFILL_WIRE") && v("XEN_TP") == "1") return "TP1 has no two-card sums";
   return "";
 }

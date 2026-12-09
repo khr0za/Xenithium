@@ -34,6 +34,7 @@ struct Options {
   std::string emu_card = "off";  // off | b60 | b65: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
+  std::string decode_wire = "auto";  // qwen38: the decode two-card sums: bf16 partials or fp32; auto = fp32 (qwen35: --wire)
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
   int threads = 16;
   bool graphs = true;
@@ -83,9 +84,9 @@ struct Options {
   std::string moe_cpu = "off";  // off | auto | avx512 | avx2
   int moe_cpu_threads = 8;  // per card
   std::string moe_cpu_cores;  // first core per card, "A,B" (empty = 0 and threads; -1 = unpinned)
-  int moe_cpu_pct = 70;
+  int moe_cpu_pct = 100;  // 53df6d5d 2026-11-30: 100 beat 70 on the 2x B70 + 9950X (Flash-Next TP2 4K x1 +6 %, DFlash2 +11 %)
   int moe_cpu_min_rows = 1;
-  int moe_cpu_min_cold = 2;
+  int moe_cpu_min_cold = 1;
   int moe_cpu_timeout_ms = 500;
 
   // ---- drafters ----

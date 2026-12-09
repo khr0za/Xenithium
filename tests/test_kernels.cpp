@@ -2232,9 +2232,14 @@ void test_w4_rows_swiglu(xenithium::Device &dev) {
           kernels::w4a16_gemm_rows(q, rows, wa, ww, ws, wc, n, k, ks).wait_and_throw();
           q.memcpy(two.data(), wc, two.size() * 4).wait();
           for (size_t i = 0; i < static_cast<size_t>(rows) * n; ++i) same &= std::memcmp(&one[i], &two[i], 4) == 0;
+          kernels::w4a16_rows8_mode(2);  // the C8 body
+          q.fill(wc, 0.f, want.size()).wait();
+          kernels::w4a16_gemm_rows(q, rows, wa, ww, ws, wc, n, k, ks).wait_and_throw();
+          q.memcpy(two.data(), wc, two.size() * 4).wait();
+          for (size_t i = 0; i < static_cast<size_t>(rows) * n; ++i) same &= std::memcmp(&one[i], &two[i], 4) == 0;
         }
       kernels::w4a16_rows8_mode(1);
-      expect(same, "w4a16_gemm_rows 5-8 rows: one M = 8 pass == two M = 4 launches bit for bit (random inputs, k splits 1-8 and auto)");
+      expect(same, "w4a16_gemm_rows 5-8 rows: one M = 8 pass == two M = 4 launches == the C8 body bit for bit (random inputs, k splits 1-8 and auto)");
     }
     dev.release(wa);
     dev.release(ww);

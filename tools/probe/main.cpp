@@ -1864,7 +1864,9 @@ int main(int argc, char **argv) {
     if (cmd == "pf") return cmd_pf(o);
     if (cmd == "head") return cmd_head(o);
     if (cmd == "hc") return cmd_hc(o);
-    if (cmd == "moe") return cmd_moe_run(o.model, o.layers, o.iters, o.threads);
+    if (cmd == "moe") return cmd_moe_run(o.model, o.layers, o.iters, o.threads, o.rows == "1,4" ? 4 : std::atoi(o.rows.c_str()));
+    if (cmd == "wirelat") return cmd_wirelat(o.iters);
+    if (cmd == "launch") return cmd_launch(o.iters);
     if (cmd == "w4pf") return cmd_w4pf_llama(o.model, o.layers, o.rows, o.iters, o.threads, g_tp);
     if (cmd == "gqaflint") return cmd_gqa_flint(o.iters, o.context_set ? static_cast<int>(o.context) : 0);
     if (cmd == "moeflint") return cmd_moe_flint(o.model, o.layers == "0,24,47" ? 24 : std::atoi(o.layers.c_str()), o.iters);

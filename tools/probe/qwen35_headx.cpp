@@ -1,5 +1,5 @@
 // xenithium-probe head35x: the lm_head's inputs at generation time, for the int4 head's GPTQ.
-// xenithium-probe head35x --model DIR --ppl TRAIN.bin,HELDOUT.bin [--generate 128] --head-x-out FILE
+// xenithium-probe head35x --model DIR --ppl TRAIN.bin,HELDOUT.bin [--generate 128] [--tp 1|2] --head-x-out FILE
 // Per prompt of each token file (`xenithium-bake prompts`): reset, prefill the prompt, then greedy decode, 1 row per
 // step, until `generate` tokens are out; the final-normed hidden state (the lm_head's input, card 0's copy) of every
 // row whose pick is a generated token is kept: the prompt's last row, then each step's row = `generate` rows per
@@ -69,7 +69,7 @@ int cmd_head35x(const std::string &model, const std::string &ppl, int generate, 
   mo.threads = threads;
   q35_apply_r26_options(mo);
   const auto loader = xenithium::l0::Loader::open();
-  xenithium::Fabric fab(loader, {0, 1});
+  xenithium::Fabric fab(loader, tp_devices("head35x", false));  // --tp 1 (device 0) or 2 (default)
   mo.loader = &loader;
   q35::Model m(fab, model, mo);
   const int H = m.config().hidden;

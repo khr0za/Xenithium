@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -116,6 +117,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kMaxRows)
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32 or 64");
   step_cap_ = opt.step_rows_cap > 0 ? opt.step_rows_cap : k::kStepRows32;
+  cold_map_ = util::env_flag("XEN_COLD_MAP");
+  if (cold_map_ && opt.prefill_graphs)  // the host stage waits in a host task, which a recorded graph cannot hold
+    throw std::invalid_argument("qwen38 model: XEN_COLD_MAP does not work with --prefill-graphs 1");
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
   const size_t NS = static_cast<size_t>(opt.slots);
@@ -302,6 +306,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.mw.inbox);
     }
     K.mw.error = static_cast<uint32_t *>(dev(64));
+    K.pw.bf16 = K.mw.bf16 = opt.decode_wire_bf16;
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
     K.gsc.core = static_cast<bf16 *>(dev(R8 * gsh.val_w() * 2));
@@ -437,7 +442,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         }
         mr.part = static_cast<float *>(dev(static_cast<size_t>(R) * H * 4));  // split mode
         // Staging for the multi-segment cold experts of a call, out of the hot budget.
-        if (opt.prefill_cold_stage > 0) {
+        if (cold_map_) {  // the host stage: its VRAM slots come with the hot fit (setup_cold_map's cap), its mailbox with the CPU path
+          size_t st = ExpertLayout::of(cfg_).stride;
+          k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, &st);
+          mr.stage_stride = st;
+          mr.tab2 = static_cast<const uint8_t **>(dev(static_cast<size_t>(cfg_.experts) * 8));
+          mr.stage_list = static_cast<int32_t *>(dev(static_cast<size_t>(k::kMoeStageMax + 1) * 4));
+          mr.hs_state = static_cast<uint32_t *>(dev(64));
+          // The hot experts run while the pool copies the cold blobs (MoeRowsScratch::tab_hot). XEN_COLD_MAP_SPLIT=0: one pass.
+          const char *sp = std::getenv("XEN_COLD_MAP_SPLIT");  // not util::env_value: it maps "0" to nullptr (= on)
+          if (!sp || std::strcmp(sp, "0") != 0) mr.tab_hot = static_cast<const uint8_t **>(dev(static_cast<size_t>(cfg_.experts) * 8));
+        } else if (opt.prefill_cold_stage > 0) {
           size_t st = ExpertLayout::of(cfg_).stride;
           k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, &st);
           mr.stage_cap = opt.prefill_cold_stage;
@@ -782,6 +797,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // A baked model's prepacked TP blobs (<model>/native/experts-LNN.tp2), when they match
   // this load (TP over 2 cards); otherwise the GPTQ tensors are read and packed.
   if (opt.moe_tp && nc_ == 2 && std::filesystem::exists(dir + "/native/experts-L00.tp2")) so.native_dir = dir + "/native";  // TP2's halves only
+  if (cold_map_) {
+    if (so.native_dir.empty() || opt.moe_cpu.mode == "off" || opt.moe_cpu.mode.empty() || opt.calib)
+      throw std::runtime_error("qwen38 model: XEN_COLD_MAP needs the baked TP2 blobs (<model>/native/experts-LNN.tp2) and the MoE CPU path on");
+    so.cold_map = true;
+  }
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
@@ -857,11 +877,30 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     so.hot_per_card = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
     if (opt.hot >= 0 && so.hot_per_card < std::min(opt.hot, per_total)) ls_.hot_asked = opt.hot;
+    if (cold_map_) {
+      // The host stage's VRAM slots: the most cold experts of a (card, layer), out of the hot fit (no VRAM is free after
+      // the load). Fewer hot experts make more cold ones: down until hot + slots fit.
+      if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
+      int64_t h = so.hot_per_card;
+      int cap = experts_->max_cold_if(h, so.rank);
+      while (known && h > 0 && h + cap > fit) {
+        h = std::max<int64_t>(0, fit - cap);
+        cap = experts_->max_cold_if(h, so.rank);
+      }
+      if (cap > k::kMoeStageMax) throw std::runtime_error("qwen38 model: XEN_COLD_MAP: a layer has more cold experts than the host stage holds");
+      so.hot_per_card = h;
+      for (int c = 0; c < nc_ && cap > 0; ++c) {
+        Card &K = *cards_[static_cast<size_t>(c)];
+        K.pf.moe.stage_cap = cap;
+        K.pf.moe.stage = static_cast<uint8_t *>(fab.alloc(c, K.pf.moe.stage_stride * static_cast<size_t>(cap)));
+        K.mem.push_back(K.pf.moe.stage);
+      }
+    }
   }
   if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
   {  // the cold experts are pinned (never swapped): a plan past the host's RAM gets the process OOM-killed mid-load
     const util::HostMem hm = util::host_mem();
-    const double need = static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(stride) * nc_;  // a blob per card
+    const double need = cold_map_ ? 0.0 : static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(stride) * nc_;  // a blob per card
     // (the early reader's buffers are part of the load overhead, not of what the process keeps)
     const double avail = static_cast<double>(hm.available) + static_cast<double>(experts_->reader_bytes()) -
                          (util::kHostKeepGib + util::kLoadHostOverheadGib) * 1073741824.0;
@@ -907,7 +946,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // The CPU path's fixed set (flag 2), per layer pct % of its cold experts interleaved in ranking order
         // (most routed first; no ranking: by id), so the set carries about pct % of the cold reads. A row hands its
         // set experts to the pool by its own count (MoeCpuLink::min_cold): batch-invariant, unlike a per-step pick.
-        const int pct = std::clamp(opt.moe_cpu.pct, 0, 100);
+        // XEN_MOE_CPU_PCT1: card 1's own value (plan item 1: card B, on its x4 link, sends every cold read to its pool)
+        const char *p1 = c == 1 ? util::env_value("XEN_MOE_CPU_PCT1") : nullptr;
+        const int pct = cold_map_ ? 100 : std::clamp(p1 ? std::atoi(p1) : opt.moe_cpu.pct, 0, 100);
         for (int l = 0; l < L; ++l) {
           std::vector<int> cl;
           for (int i = 0; i < per; ++i)
@@ -925,6 +966,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       fab.compute(c).memcpy(K.cold, cf.data(), cf.size()).wait();
     }
   }
+  if (cold_map_)
+    for (int c = 0; c < nc_; ++c)
+      for (int l = 0; l < L; ++l)
+        if (per - experts_->hot_count(c, l) > cards_[static_cast<size_t>(c)]->pf.moe.stage_cap)
+          throw std::logic_error("qwen38 model: XEN_COLD_MAP: a layer's cold experts past the host stage's slots");
   setup_moe_cpu(opt);
   lend_setup(opt, so.rank);
   exchange_setup(opt, so.rank);
@@ -957,7 +1003,12 @@ Model::~Model() {
     const auto st = moe_cpu_stats();
     std::fprintf(stderr, "qwen38: MoE CPU path: %llu requests, %llu experts (%.1f us per request)%s\n", static_cast<unsigned long long>(st.requests),
                  static_cast<unsigned long long>(st.experts), st.requests ? st.busy_us / static_cast<double>(st.requests) : 0.0,
-                 st.timed_out ? "; switched off after a timeout" : "");
+                 st.timed_out ? (cold_map_ ? "; a wait TIMED OUT (cold map: those outputs are wrong)" : "; switched off after a timeout") : "");
+    for (int c = 0; c < nc_ && cold_map_; ++c)
+      if (cpu_pool_[c])
+        std::fprintf(stderr, "qwen38: cold map, card %d: decode requests %llu (longest %.0f us), host stage %llu requests, %llu blobs, %.1f ms\n", c,
+                     static_cast<unsigned long long>(cpu_pool_[c]->served()), cpu_pool_[c]->max_us(), static_cast<unsigned long long>(cpu_pool_[c]->staged()),
+                     static_cast<unsigned long long>(cpu_pool_[c]->staged_blobs()), cpu_pool_[c]->stage_us() * 1e-3);
   }
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers K.mem frees below
   if (pf_graphs_n_ > 0)
@@ -1113,6 +1164,31 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
 void Model::lend_copy(int from, int to) {
   const int per = experts_->per_card();
   const size_t stride = experts_->stride();
+  if (experts_->cold_mapped()) {  // the file map: no copy reads it; through a pinned bounce, kLendBounce blobs at a time
+    constexpr int kLendBounce = 32;
+    for (int c = 0; c < nc_; ++c) {
+      if (!lend_bounce_[c]) {
+        lend_bounce_[c] = static_cast<uint8_t *>(fab_.alloc_host(stride * kLendBounce));
+        cards_[static_cast<size_t>(c)]->mem.push_back(lend_bounce_[c]);
+      }
+      for (int k0 = from; k0 < to; k0 += kLendBounce) {
+        fab_.compute(c).wait();  // the bounce's previous batch is on the card
+        for (int k = k0; k < std::min(to, k0 + kLendBounce); ++k) {
+          const auto &sl = lend_.slots()[static_cast<size_t>(k)];
+          const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
+          const size_t e = static_cast<size_t>(l) * per + i;
+          uint8_t *dst = lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off, *b = lend_bounce_[c] + static_cast<size_t>(k - k0) * stride;
+          std::memcpy(b, experts_->blob(l, i, nullptr, c), stride);
+          fab_.compute(c).memcpy(dst, b, stride);
+          tab_host_[c][e] = dst;
+          if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
+        }
+      }
+      fab_.compute(c).wait();
+    }
+    lend_st_.filled += static_cast<uint64_t>(std::max(0, to - from));
+    return;
+  }
   for (int k = from; k < to; ++k) {
     const auto &sl = lend_.slots()[static_cast<size_t>(k)];
     const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
@@ -1450,7 +1526,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   }
   for (const auto &g : segs) kv_need(g.slot, seqs_[static_cast<size_t>(g.slot)].pos + g.rows);  // the rows' KV pages
   // The PLE row ids: each segment's from its own n-gram context, which advances only at commit (rejected rows must
-  // not enter it). The rows themselves are read from the drive after the step is submitted, while its first layers
+  // not enter it). The rows are read from the drive while the step is submitted (see ple_early) and its first layers
   // run (the PLE layer's kernels::ple_wait_rows waits for them).
   int32_t tokens[Head::kRows];
   const int heads = ple_tab_->heads();
@@ -1522,17 +1598,35 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // (a lone sequence drafts chains, tree_step_seqs: its steps keep the chain kernels)
   const bool tree_kind = drafts_trees() && sr >= 2 && tree_step_seqs(ns) != arch::DFlash::kChainsOnly;
   const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind);
-  if (t_.replayed)
-    run_graph(rows, sk, need);
-  else
-    submit_step(rows, sk, static_cast<int>(need));
+  // Queuing a read costs the host ~1 us for a page-cache hit and ~10 us for a miss (CPU test, bc126423). A step of many
+  // rows starts its reads before the submission (the drive's queue fills sooner). A step of few rows starts them after
+  // it (the GPU starts sooner). XEN_PLE_EARLY_MIN: the fewest reads that start before (default 128 = 8 rows).
+  static const size_t ple_early_min = [] {
+    const char *v = std::getenv("XEN_PLE_EARLY_MIN");
+    return v ? std::strtoull(v, nullptr, 10) : size_t{128};
+  }();
+  const bool ple_early = ple_ids.size() >= ple_early_min;
+  std::vector<uint8_t> ple_codes(ple_ids.size() * ple_tab_->row_bytes());
+  if (ple_early) ple_tab_->reader().start(ple_ids.data(), ple_ids.size(), ple_codes.data());
+  try {
+    if (t_.replayed)
+      run_graph(rows, sk, need);
+    else
+      submit_step(rows, sk, static_cast<int>(need));
+  } catch (...) {
+    try {
+      if (ple_early) ple_tab_->reader().finish();  // the drive must not write into ple_codes after it is freed
+    } catch (...) {
+    }
+    throw;
+  }
   const auto t2 = std::chrono::steady_clock::now();
   {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
     std::exception_ptr err;
     try {
-      std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
-      ple_tab_->read(ple_ids.data(), rows, codes.data());
-      ple_tab_->dequant(codes.data(), rows, ple_pinned_);
+      if (!ple_early) ple_tab_->reader().start(ple_ids.data(), ple_ids.size(), ple_codes.data());
+      ple_tab_->reader().finish();
+      ple_tab_->dequant(ple_codes.data(), rows, ple_pinned_);
     } catch (...) {
       err = std::current_exception();
     }
@@ -1553,13 +1647,14 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.wait = since_ms(t2);
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
-  if (cpu_on_ && !cpu_timeout_seen_)  // a card gave up waiting for the pool (two host words per step)
+  if (cpu_on_ && !cpu_timeout_seen_ && !cold_map_)  // a card gave up waiting for the pool (two host words per step)
     for (int c = 0; c < nc_; ++c)
       if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u && !cpu_timeout_seen_) {
         cpu_timeout_seen_ = true;
         std::fprintf(stderr, "qwen38: card %d's wait for the MoE CPU pool timed out (> %d ms); it computed those experts itself and the CPU path is off "
                              "from here (cold experts on the cards)\n", c, opt_.moe_cpu.timeout_ms);
       }
+  if (cold_map_) cold_map_check();
   batch_slots_.clear();
   for (int i = 0; i < ns; ++i) {
     const auto &g = segs[static_cast<size_t>(i)];
@@ -1633,6 +1728,7 @@ void Model::dec_owner_init() {
     K.own.pw.owner = on_card(attn_sum);
     K.own.mw = K.mw;
     K.own.mw.owner = on_card(moe_sum);
+    K.own.pw.bf16 = K.own.mw.bf16 = false;  // an owner sum takes fp32 partials (--decode-wire bf16 covers the pair wires only)
     K.own.xa = share(xa), K.own.xm = share(xm), K.own.out = share(out), K.own.feat = share(feat), K.own.res = share(res), K.own.sel = share(sel);
   }
   // The copy path (kernels::OwnerFlags; steps of kOwnerCopyMinRows rows and more): per use every card's flag lines
@@ -1806,7 +1902,9 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.accept_max = accept_max;
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, K.ya);
+        k::GdnScratch gsc = K.gsc;
+        gsc.stamps = dec_inner_stamps(c, kMarkGdn, kGdnStamped);
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya);
         mark(c, StepProfile::gdn, e.qkvz, e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }
@@ -2159,6 +2257,16 @@ void Model::dec_finish() {
       line += b;
     }
     std::fprintf(stderr, "%s\n", line.c_str());
+    static const char *moe_n[] = {"router", "route", "experts", "combine + all-reduce"}, *gdn_n[] = {"qkvz", "core", "out", "all-reduce"};
+    for (int m = 0; m < 2; ++m) {
+      line = m == 0 ? "decode stamps, MoE split (ms per step, card 0 / 1):" : "decode stamps, GDN split (ms per step, card 0 / 1):";
+      for (int j = 0; j < 4; ++j) {
+        std::snprintf(b, sizeof b, " %s %.3f / %.3f;", m == 0 ? moe_n[j] : gdn_n[j], (m == 0 ? d.moe : d.gdn)[0][j] / d.steps,
+                      (m == 0 ? d.moe : d.gdn)[1][j] / d.steps);
+        line += b;
+      }
+      std::fprintf(stderr, "%s\n", line.c_str());
+    }
     dec_profile_reset();
   }
 }
@@ -2193,6 +2301,11 @@ void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards],
         dp_.qsa[c][kMarkQsa - p] += v;
       } else if (p == StepProfile::qsa && prev == kMarkQsaLast) {
         dp_.qsa[c][static_cast<int>(k::QsaStage::out)] += v;
+      } else if (p <= kMarkGdn && p >= kMarkGdnLast) {  // the GDN layer's qkvz | core | out
+        dp_.ms[c][StepProfile::gdn] += v;
+        dp_.gdn[c][kMarkGdn - p] += v;
+      } else if (p == StepProfile::gdn && prev == kMarkGdnLast) {
+        dp_.gdn[c][kGdnStamped] += v;  // all-reduce
       }
     }
     dp_.span[c] += ms(0, marks[c].size() - 1);
@@ -2322,7 +2435,10 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     ls_.moe_cpu = "off";
     return;
   }
-  auto refuse = [&](const std::string &why) { ls_.moe_cpu = "off (" + why + ")"; };
+  auto refuse = [&](const std::string &why) {
+    if (cold_map_ && experts_ && ls_.cold[0] > 0) throw std::runtime_error("qwen38 model: XEN_COLD_MAP needs the MoE CPU path, which is off: " + why);
+    ls_.moe_cpu = "off (" + why + ")";
+  };
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
   if (!opt.moe_tp) return refuse("needs the expert TP layout");
   if (ms_.shape.rot || ms_.shape.a8) return refuse("needs the W4A16 decode experts without rotation");
@@ -2337,7 +2453,17 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
-  const uint64_t cycles = static_cast<uint64_t>(std::max(1, o.timeout_ms)) * 2800000ull;  // GPU timestamps, ~2.8 GHz
+  // cold map: a timeout cannot fall back to the card, so it stops the model. The bound stays far below the xe driver's
+  // preempt timeout (640 ms on desktop's B70s): a GPU kernel that waits long can end in a GT reset. XEN_COLD_MAP_WAIT_MS
+  // (1..200, default 100: well below the 640 ms preempt timeout and the 500 ms step cap; 20 ms stopped 2 of 4 x5 runs with
+  // the game VM on, 06:30 UTC 2026-11-30); a request takes 0.1-3 ms when its pages are in memory.
+  int timeout_ms = o.timeout_ms;
+  if (cold_map_) {
+    const char *w = util::env_value("XEN_COLD_MAP_WAIT_MS");
+    timeout_ms = std::clamp(w ? std::atoi(w) : 100, 1, 200);
+  }
+  // GPU ticks for timeout_ms at the lowest measured rate, capped at the step bound (comm/wait_bound.hpp)
+  const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, timeout_ms))), k::step_wait_ticks());
   std::string cores;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -2357,17 +2483,61 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     po.isa = isa, po.threads = threads, po.pct = o.pct, po.min_rows = o.min_rows, po.timeout_ms = o.timeout_ms, po.spin_us = o.spin_us;
     po.first_core = static_cast<size_t>(c) < o.cores.size() ? o.cores[static_cast<size_t>(c)] : c * threads;
     if (po.first_core >= 0 && po.first_core + threads > static_cast<int>(hw)) po.first_core = -1;  // past the CPU's cores: unpinned
-    cpu_pool_[c] = std::make_unique<k::MoeCpuPool>(cs, po, mail, reinterpret_cast<const uint16_t *>(xh), yh);
+    k::MoeCpuStage stage;
+    if (cold_map_ && K.pf.moe.stage_cap > 0) {  // the prefill's host stage: its mailbox and ring
+      auto *sm = static_cast<k::MoeStageMail *>(fab_.alloc_host(sizeof(k::MoeStageMail)));
+      std::memset(sm, 0, sizeof(k::MoeStageMail));
+      auto *ring = static_cast<uint8_t *>(fab_.alloc_host(K.pf.moe.stage_stride * static_cast<size_t>(K.pf.moe.stage_cap)));
+      K.mem.push_back(sm), K.mem.push_back(ring);
+      stage.mail = sm, stage.ring = ring, stage.stride = K.pf.moe.stage_stride, stage.cap = K.pf.moe.stage_cap;
+      K.pf.moe.hs_mail = sm, K.pf.moe.hs_ring = ring;
+    }
+    cpu_pool_[c] = std::make_unique<k::MoeCpuPool>(cs, po, mail, reinterpret_cast<const uint16_t *>(xh), yh, stage);
     k::MoeCpuLink &lk = cpu_link_[c];
     lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state, lk.min_rows = std::max(1, o.min_rows), lk.wait_cycles = cycles;
     lk.min_cold = std::max(1, o.min_cold);
+    if (const char *m1 = c == 1 ? util::env_value("XEN_MOE_CPU_MIN_COLD1") : nullptr) lk.min_cold = std::max(1, std::atoi(m1));  // card 1's own
+    if (cold_map_) lk.min_rows = 1, lk.min_cold = 1, lk.no_fallback = true;  // every cold read off the card
     cores += (c ? ", " : "") + (po.first_core >= 0 ? "cores " + std::to_string(po.first_core) + "-" + std::to_string(po.first_core + threads - 1) : std::string("unpinned"));
   }
+  // XEN_COLD_MAP_PEER_WAIT=1: each host task also waits for the peer's copy. Opt-in: the first GPU run (06:15 UTC) timed
+  // out in the prompt's host stage on card 0 with it on (cause not found yet; the split prompt path may order the peer's
+  // plan after this card's send).
+  if (cold_map_ && nc_ == 2 && util::env_flag("XEN_COLD_MAP_PEER_WAIT") && cards_[0]->pf.moe.hs_mail && cards_[1]->pf.moe.hs_mail)
+    cards_[0]->pf.moe.hs_peer = cards_[1]->pf.moe.hs_mail, cards_[1]->pf.moe.hs_peer = cards_[0]->pf.moe.hs_mail;
   cpu_on_ = true;
   char b[256];
   std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), a fixed %d %% of each layer's cold experts, a row's from %d of them, from %d rows, wait bound %d ms",
-                k::moe_cpu_isa_name(isa), threads, cores.c_str(), std::clamp(o.pct, 0, 100), std::max(1, o.min_cold), std::max(1, o.min_rows), o.timeout_ms);
+                k::moe_cpu_isa_name(isa), threads, cores.c_str(), cold_map_ ? 100 : std::clamp(o.pct, 0, 100), cold_map_ ? 1 : std::max(1, o.min_cold),
+                cold_map_ ? 1 : std::max(1, o.min_rows), timeout_ms);
   ls_.moe_cpu = b;
+  if (!cold_map_ && nc_ == 2 && (util::env_value("XEN_MOE_CPU_PCT1") || util::env_value("XEN_MOE_CPU_MIN_COLD1"))) {
+    char c1[96];
+    std::snprintf(c1, sizeof c1, "; card 1: %d %% of the cold experts, a row's from %d", std::clamp(util::env_value("XEN_MOE_CPU_PCT1") ? std::atoi(util::env_value("XEN_MOE_CPU_PCT1")) : o.pct, 0, 100),
+                  cpu_link_[1].min_cold);
+    ls_.moe_cpu += c1;
+  }
+  if (cold_map_) {
+    char cm[256];
+    std::snprintf(cm, sizeof cm, "; cold map: %llu MiB of cold blobs in the file map (pages read in %.1f s), wait bound %d ms, host stage %d slots per card, %s",
+                  static_cast<unsigned long long>(experts_->stats().mapped_bytes >> 20), experts_->stats().populate_s, timeout_ms, cards_[0]->pf.moe.stage_cap,
+                  cards_[0]->pf.moe.tab_hot ? "hot experts before the copy wait" : "one pass (XEN_COLD_MAP_SPLIT=0)");
+    ls_.moe_cpu += cm;
+  }
+}
+
+// XEN_COLD_MAP has no fallback on the card: a timed-out wait (or a host stage past its slots) left wrong outputs, so the
+// model stops. After each step and each prompt call (prefill.cpp pf_finish), with the cards' queues done.
+void Model::cold_map_check() const {
+  for (int c = 0; c < nc_; ++c) {
+    const k::MoeStageMail *sm = cards_[static_cast<size_t>(c)]->pf.moe.hs_mail;
+    const uint32_t dec = cpu_link_[c].mail ? __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) : 0u;
+    const uint32_t hs = sm ? __atomic_load_n(&sm->timeouts, __ATOMIC_RELAXED) : 0u;
+    if (dec != 0u || hs != 0u)
+      throw std::runtime_error("qwen38 model: XEN_COLD_MAP: card " + std::to_string(c) +
+                               (dec ? " timed out waiting for the MoE CPU pool (decode experts)" : hs == 2u ? " had more cold experts in a prompt layer than host-stage slots"
+                                                                                                         : " timed out waiting for the prompt's host stage"));
+  }
 }
 
 Model::MoeCpuStats Model::moe_cpu_stats() const {
@@ -2378,6 +2548,7 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
     st.experts += cpu_pool_[c]->experts();
     st.busy_us += cpu_pool_[c]->busy_us();
     st.timed_out = st.timed_out || __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u;
+    if (const k::MoeStageMail *sm = cards_[static_cast<size_t>(c)]->pf.moe.hs_mail) st.timed_out = st.timed_out || __atomic_load_n(&sm->timeouts, __ATOMIC_RELAXED) != 0u;
   }
   return st;
 }

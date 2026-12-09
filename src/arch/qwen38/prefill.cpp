@@ -1418,6 +1418,10 @@ void Model::pf_finish() {
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now
   pf_run_.reset();
+  if (cold_map_) {  // a host stage that timed out or ran out of slots left wrong outputs (model.cpp cold_map_check)
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    cold_map_check();
+  }
 }
 
 int Model::pf_run_slot() const { return pf_run_ ? pf_run_->slot : -1; }

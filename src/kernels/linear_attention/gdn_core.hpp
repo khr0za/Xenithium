@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -105,6 +106,12 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int32_t *accept = st.accept, *rec = st.seg;
   const int hpar = parity;
   const bool commit_new = st.commit;
+  // The committed S store: write-back to L2 (default) or uncached (XEN_GDN_SWB=0, the old store). Same bits.
+  static const bool swb_env = [] {
+    const char *e = std::getenv("XEN_GDN_SWB");
+    return !(e && e[0] == '0');
+  }();
+  const bool swb = swb_env;  // a local: the kernel captures it by value
   const int seg_code = st.seg_rows;  // seg_het = unequal segments (records give each one's rows)
   const bf16 *conv = w.conv, *alog = w.a_log, *dtb = w.dt_bias, *nw = w.norm, *wa = w.a, *wb = w.b;
   float *treeS = st.tree_S;
@@ -389,13 +396,18 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           if (t == last) {
 #pragma unroll
             for (int j = 0; j < VR; ++j) {
-              // the committed S bypasses L1 and L2 (uncached; LSC hint stores take <= 64 elements):
-              // nothing reads it before the next step, and the 1.5 MB per layer does not drain through L2 into the next
-              // GEMM's weight stream. Same bits.
+              // the committed S skips L1 and goes write-back to L2 (LSC hint stores take <= 64 elements). The uncached store
+              // (XEN_GDN_SWB=0) made the core 3-5x slower on the B70 (bench: q38 r1 core 29.7 -> 8.8 us, span 84 -> 73 us;
+              // x5 core 132 -> 28 us): the L2 drains the dirty lines later, under the next GEMMs. Same bits.
 #pragma unroll
-              for (int h = 0; h < kD; h += 64)
-                esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h),
-                                              esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>});
+              for (int h = 0; h < kD; h += 64) {
+                if (swb)
+                  esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h),
+                                                esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::write_back>});
+                else
+                  esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h),
+                                                esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>});
+              }
             }
           }
           if constexpr (TREE) {
