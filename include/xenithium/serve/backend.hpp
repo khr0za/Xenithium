@@ -52,6 +52,9 @@ class Backend {
   virtual double prefill_part_ms() const = 0;
   // Everything between the batch engine's creation and listening: the warm-up when `warmup, and what depends on it.
   virtual void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) = 0;
+  // A clean stop, after the engine stopped: waits until every queue on every card is idle, so that nothing the model
+  // frees next is still read by a copy or a kernel.
+  virtual void drain() = 0;
   // Image input (--vision 1 on a checkpoint with a vision tower): the hook the server hands decoded images to;
   // nullptr = text only (image parts answer 400).
   virtual server::MediaHook *media() { return nullptr; }

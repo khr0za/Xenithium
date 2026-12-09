@@ -51,6 +51,9 @@ class Fabric {
   // into host RAM (compute-runtime #968), so keep these small.
   void *alloc_mailbox(size_t r, size_t bytes);
   void release(void *ptr);
+  // Waits until each card's compute queue and copy queue are idle. A model's own queues (side, snapshot) are the
+  // model's to wait (Model::drain).
+  void drain();
   // The mailbox regions after a wait timeout. A card that gives up empties its slot, and the peer's late message then
   // lands in it: the next take on that slot reads an old message. mail_seal() keeps the contents of every region that has
   // none kept yet (call it with the cards idle, after the load's fills); mail_restore() writes them back (cards idle).

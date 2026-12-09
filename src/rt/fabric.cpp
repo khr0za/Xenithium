@@ -79,6 +79,13 @@ void Fabric::release(void *ptr) {
   ctx_.free(ptr);
 }
 
+void Fabric::drain() {
+  for (size_t r = 0; r < compute_.size(); ++r) {
+    compute_[r].wait();
+    copy_[r].wait();
+  }
+}
+
 void Fabric::mail_seal() {
   for (MailRegion &m : mail_) {
     if (m.sealed) continue;

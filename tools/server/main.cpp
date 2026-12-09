@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -44,10 +45,25 @@ namespace json = xenithium::json;
 
 namespace {
 
-xenithium::server::Server *g_server = nullptr;
+std::atomic<xenithium::server::Server *> g_server{nullptr};
+volatile std::sig_atomic_t g_stop_signal = 0;
 
-void on_signal(int) {
-  if (g_server) g_server->stop();
+// SIGTERM / SIGINT: a clean stop (stop_cleanly). The handler is set before the load, so a stop during the load waits for
+// the load to end: the default action killed the process with copies in flight. A second signal exits at once, without
+// that wait.
+void on_signal(int sig) {
+  if (g_stop_signal != 0) {
+    const char msg[] = "\nserver: a second stop signal: exiting now, before the cards are idle (the kernel can log a GPU fault)\n";
+    (void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+    std::_Exit(128 + sig);
+  }
+  g_stop_signal = sig;
+  if (xenithium::server::Server *s = g_server.load()) s->stop();
+}
+
+void install_stop_handlers() {
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
 }
 
 // A crash (segfault, abort, bus error, illegal instruction, FP trap) says so in the log with a backtrace before the
@@ -162,6 +178,39 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   return bc;
 }
 
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The rest of a stop, once the engine stopped (its step ended, its open requests dropped) at t0 or before: every queue
+// on every card becomes idle, then the model frees its memory and the cards' contexts close. An exit with work on a card
+// made the xe driver log a copy-engine page fault and reset the engine ("Fault response: Unsuccessful", "Engine reset:
+// engine_class=bcs"). A wait of more than kStopLimitS (a hung card) exits without the free, as a kill would.
+void stop_cleanly(std::unique_ptr<core::Engine> &engine, std::unique_ptr<serve::Backend> &backend, std::chrono::steady_clock::time_point t0) {
+  constexpr int kStopLimitS = 30;
+  const double engine_ms = ms_since(t0);
+  std::promise<void> idle;
+  std::future<void> idle_f = idle.get_future();
+  std::thread waiter([&] {
+    try {
+      if (backend) backend->drain();
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "server: stop: a card's queue wait failed: %s\n", e.what());
+    }
+    idle.set_value();
+  });
+  if (idle_f.wait_for(std::chrono::seconds(kStopLimitS)) != std::future_status::ready) {
+    std::fprintf(stderr, "server: stop: the cards were not idle after %d s: exiting without freeing (the kernel can log a GPU fault)\n", kStopLimitS);
+    std::_Exit(1);
+  }
+  waiter.join();
+  const double idle_ms = ms_since(t0);
+  engine.reset();
+  backend.reset();
+  std::fprintf(stderr, "server: stopped cleanly: engine stopped in %.0f ms, cards idle in %.0f ms, memory freed in %.0f ms\n", engine_ms, idle_ms - engine_ms,
+               ms_since(t0) - idle_ms);
+}
+
 }  // namespace
 
 int server_main(int argc, char **argv) {
@@ -244,6 +293,10 @@ int server_main(int argc, char **argv) {
   }
   const auto eos = eos_ids(o.model_dir, tok);
 
+  if (g_stop_signal != 0) {
+    std::fprintf(stderr, "server: signal %d before the load: not loading\n", static_cast<int>(g_stop_signal));
+    return 0;
+  }
   std::unique_ptr<serve::Backend> backend;  // owns the model the engine steps (declared first: destroyed last)
   std::unique_ptr<core::Engine> engine;
   int64_t vocab = 0;
@@ -297,23 +350,32 @@ int server_main(int argc, char **argv) {
                    o.media_domains.empty() ? "any host" : ("hosts " + o.media_domains).c_str());
     if (scfg.fetch.enabled && !https) std::fprintf(stderr, "server: %s\n", why.c_str());
   }
-  xenithium::server::Server server(scfg, *engine, tok, chat.get());
-  if (!server.listen(err)) {
-    std::fprintf(stderr, "server: %s\n", err.c_str());
-    return 1;
+  if (g_stop_signal != 0) {
+    std::fprintf(stderr, "server: signal %d during the load: stopping\n", static_cast<int>(g_stop_signal));
+    stop_cleanly(engine, backend, std::chrono::steady_clock::now());
+    return 0;
   }
-  g_server = &server;
-  MemWatch mem_watch;
-  std::signal(SIGINT, on_signal);
-  std::signal(SIGTERM, on_signal);
-  std::signal(SIGPIPE, SIG_IGN);
-  engine->start(server.sink());
-  std::fprintf(stderr, "server: %s on http://%s:%d (model %s, max_model_len %d)%s\n", o.stub ? "stub engine" : "serving", o.host.c_str(), server.port(),
-               o.served_name.c_str(), engine->model().max_model_len, chat ? "" : "; no chat format for this arch");
-  server.run();
-  g_server = nullptr;  // qwen38-27b: a second SIGINT during shutdown hit the destroyed server (segfault after "stopped")
-  engine->stop();
-  std::fprintf(stderr, "server: stopped\n");
+  std::chrono::steady_clock::time_point stop_t0;
+  {
+    xenithium::server::Server server(scfg, *engine, tok, chat.get());
+    if (!server.listen(err)) {
+      std::fprintf(stderr, "server: %s\n", err.c_str());
+      return 1;
+    }
+    g_server = &server;
+    if (g_stop_signal != 0) server.stop();  // the signal came before g_server was set
+    MemWatch mem_watch;
+    std::signal(SIGPIPE, SIG_IGN);
+    engine->start(server.sink());
+    std::fprintf(stderr, "server: %s on http://%s:%d (model %s, max_model_len %d)%s\n", o.stub ? "stub engine" : "serving", o.host.c_str(), server.port(),
+                 o.served_name.c_str(), engine->model().max_model_len, chat ? "" : "; no chat format for this arch");
+    server.run();
+    stop_t0 = std::chrono::steady_clock::now();
+    g_server = nullptr;  // qwen38-27b: a second SIGINT during shutdown hit the destroyed server (segfault after "stopped")
+    std::fprintf(stderr, "server: stopping (signal %d): no new requests; the open ones end at this step\n", static_cast<int>(g_stop_signal));
+    engine->stop();  // before the server goes: the engine's events go to it
+  }
+  stop_cleanly(engine, backend, stop_t0);
   return 0;
 }
 
@@ -322,6 +384,7 @@ int server_main(int argc, char **argv) {
 // unwinding: catching it in main hung in the destructors of the half-built devices and threads.
 int main(int argc, char **argv) {
   install_crash_handlers();
+  install_stop_handlers();
   std::set_terminate([] {
     if (const std::exception_ptr e = std::current_exception()) {
       try {

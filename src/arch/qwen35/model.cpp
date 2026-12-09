@@ -700,16 +700,22 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void Model::drain() {
+  for (auto &cd : cards_)
+    if (cd->side) cd->side->wait();
+  for (auto &q : snap_q_)
+    if (q) q->wait();
+  fab_.drain();
+}
+
 Model::~Model() {
-  for (size_t c = 0; c < fab_.size(); ++c) fab_.compute(c).wait();
+  drain();
   if (a8_rows_) {  // the registry holds this model's matrix pointers
     k::w4a8_rows_set(false);
     for (const uint8_t *w : a8_mats_) k::w4a8_rows_unregister(w);
   }
   graphs_.reset();  // the recorded graphs reference the buffers below
   lend_forget();  // the kernels' kept layouts point into the KV buffers
-  for (auto &q : snap_q_)
-    if (q) q->wait();
   for (auto &r : snaps_)
     for (void *p : r.host)
       if (p) fab_.release(p);
@@ -720,8 +726,6 @@ Model::~Model() {
   if (lg_host_) fab_.release(lg_host_);
   for (float *p : lp_raw_) fab_.release(p);
   for (float *p : lp_dev_) fab_.release(p);
-  for (auto &cd : cards_)
-    if (cd->side) cd->side->wait();
   for (auto &cd : cards_)
     for (void *p : cd->mem) fab_.release(p);
   for (auto &m : kv_mem_)
