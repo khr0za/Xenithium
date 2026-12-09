@@ -1031,10 +1031,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   fab_.mail_seal();  // the mailboxes' load contents, for check_waits
 }
 
+void Model::drain() {
+  for (auto &K : cards_)
+    if (K->pf.side) K->pf.side->wait();
+  fab_.drain();
+}
+
 Model::~Model() {
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  drain();
   if (xpl_) {
-    for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
                  static_cast<long long>(x_st_.swaps), static_cast<long long>(x_st_.rounds), static_cast<long long>(x_st_.deferred), x_st_.host_ms);
   }

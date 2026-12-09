@@ -346,6 +346,7 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
     }
   }
+  void drain() override { model_->drain(); }
   Backend(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) : o_(resolve(opt, arch_id)), arch_(arch_id) {
     const bool flint = arch_id == "flint";
     if (o_.vision && arch_id != "qwen35")  // llama / flint checkpoints carry no vision tower

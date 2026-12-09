@@ -395,6 +395,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until every queue of every card is idle: compute, side (the split's copies and the layer-ahead fetch) and
+  // copy. No call may run. The destructor calls it before it frees anything.
+  void drain();
 
   const Config &config() const { return cfg_; }
   const ModelLoadStats &load_stats() const { return ls_; }

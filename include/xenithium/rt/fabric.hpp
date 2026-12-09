@@ -63,7 +63,12 @@ class Fabric {
   // The same for several buffers of rank r: one wait for its queue, one line and one wait per other rank.
   void ready_for_peer_copies(size_t r, std::span<void *const> ps);
   static constexpr size_t kPeerCopyReadyBytes = 64;  // one cache line
+  // Frees at once: the caller makes sure that no queue still reads or writes ptr (a model's drain() first). Memory freed
+  // under a running copy made the copy engine fault ("Fault response: Unsuccessful", then "Engine reset: bcs").
   void release(void *ptr);
+  // Waits until each card's compute queue and copy queue are idle. A model's own queues (side, snapshot) are the
+  // model's to wait (Model::drain).
+  void drain();
   // The mailbox regions after a wait timeout. A card that gives up empties its slot, and the peer's late message then
   // lands in it: the next take on that slot reads an old message. mail_seal() keeps the contents of every region that has
   // none kept yet (call it with the cards idle, after the load's fills); mail_restore() writes them back (cards idle).
