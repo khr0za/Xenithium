@@ -68,6 +68,13 @@ void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
   return alloc_host(bytes);
 }
 
+void Fabric::drain() {
+  for (size_t r = 0; r < compute_.size(); ++r) {
+    compute_[r].wait();
+    copy_[r].wait();
+  }
+}
+
 bool Fabric::can_access(size_t from, size_t to) const {
   ze_bool_t can = 0;
   if (zeDeviceCanAccessPeer(ze_device(from), ze_device(to), &can) != ZE_RESULT_SUCCESS) return false;

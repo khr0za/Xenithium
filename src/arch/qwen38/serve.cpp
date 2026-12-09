@@ -198,6 +198,7 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
     }
   }
+  void drain() override { model_->drain(); }
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
     if (o_.drafter != 0 && !o_.drafter_model.empty()) o_.mtp_depth = 7;  // DFlash drafts its block - 1 (the adapter caps it)
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))

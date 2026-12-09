@@ -49,7 +49,12 @@ class Fabric {
   // device is lost. Mailboxes only: peer residency may mirror the buffer
   // into host RAM (compute-runtime #968), so keep these small.
   void *alloc_mailbox(size_t r, size_t bytes);
+  // Frees at once: the caller makes sure that no queue still reads or writes ptr (a model's drain() first). Memory freed
+  // under a running copy made the copy engine fault ("Fault response: Unsuccessful", then "Engine reset: bcs").
   void release(void *ptr) { ctx_.free(ptr); }
+  // Waits until each card's compute queue and copy queue are idle. A model's own queues (side, snapshot) are the
+  // model's to wait (Model::drain).
+  void drain();
 
   // Driver's answer, not a promise: a peer copy across VMM blocks can still hang
   // (compute-runtime #995), which is exactly what the probe is for.
