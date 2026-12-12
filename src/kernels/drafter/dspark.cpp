@@ -299,21 +299,45 @@ namespace {
 int64_t tiles_of(int64_t n) { return (n + 31) / 32; }
 int64_t token_of(int64_t r, int64_t tiles) { return (r & 31) * tiles + (r >> 5); }
 
+// The screen's activation, Basalt's X81 (ggml block_q8_1) per 32 values: d = amax / 127 stored FP16, code = round(x / d)
+// with the FP32 d, and the scaled sum d_FP16 * sum(code).
+struct XQ8 {
+  std::vector<int8_t> q;
+  std::vector<float> d, s;
+};
+XQ8 quant_x(const float *x, int n) {
+  XQ8 o;
+  o.q.resize(static_cast<size_t>(n));
+  o.d.resize(static_cast<size_t>(n / 32));
+  o.s.resize(static_cast<size_t>(n / 32));
+  for (int g = 0; g < n / 32; ++g) {
+    float amax = 0.f;
+    for (int l = 0; l < 32; ++l) amax = std::max(amax, std::fabs(x[g * 32 + l]));
+    const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+    int sum = 0;
+    for (int l = 0; l < 32; ++l) {
+      const int c = static_cast<int>(std::lround(x[g * 32 + l] * id));
+      o.q[static_cast<size_t>(g * 32 + l)] = static_cast<int8_t>(c);
+      sum += c;
+    }
+    o.d[static_cast<size_t>(g)] = f16_to_f32(f32_to_f16(d));
+    o.s[static_cast<size_t>(g)] = o.d[static_cast<size_t>(g)] * static_cast<float>(sum);
+  }
+  return o;
+}
+
 // Copy row r's 32-weight group g: codes at ((g * rows + r) * 8), scale at (g * rows + r): adjacent rows are adjacent in
-// memory, so a work-item per row reads coalesced.
-float screen_dot(const DsparkScreen &s, int64_t r, const float *x) {
+// memory. Basalt score_tile: scale * (d * sum(code * q) - 1.5 * s), the integer dot exact.
+float screen_dot(const DsparkScreen &s, int64_t r, const XQ8 &x) {
   const int groups = s.cols / 32;
   const int64_t rows = s.tiles * 32;
   float acc = 0.f;
   for (int g = 0; g < groups; ++g) {
     const uint8_t *c = s.codes.data() + (static_cast<size_t>(g) * rows + r) * 8;
-    float dot = 0.f, sum = 0.f;
-    for (int l = 0; l < 32; ++l) {
-      const int code = (c[l / 4] >> (2 * (l % 4))) & 3;
-      dot += static_cast<float>(code) * x[g * 32 + l];
-      sum += x[g * 32 + l];
-    }
-    acc += f16_to_f32(s.scales[static_cast<size_t>(g) * rows + r]) * (dot - 1.5f * sum);
+    int dot = 0;
+    for (int l = 0; l < 32; ++l) dot += ((c[l / 4] >> (2 * (l % 4))) & 3) * x.q[static_cast<size_t>(g * 32 + l)];
+    acc += f16_to_f32(s.scales[static_cast<size_t>(g) * rows + r]) *
+           (x.d[static_cast<size_t>(g)] * static_cast<float>(dot) - 1.5f * x.s[static_cast<size_t>(g)]);
   }
   return acc;
 }
@@ -380,10 +404,11 @@ DsparkPick head_screen_ref(const DsparkHeadArgs &a, const float *h, const float 
   const int64_t tiles = a.head_sc->tiles;
   const float ninf = -std::numeric_limits<float>::infinity();
   std::vector<float> approx(static_cast<size_t>(tiles) * 32, ninf);
+  const XQ8 hq = quant_x(h, a.head_sc->cols), lq = quant_x(latent, a.fold_sc->cols);
   for (int64_t r = 0; r < tiles * 32; ++r) {
     const int64_t tok = token_of(r, tiles);
     if (tok >= a.n_vocab) continue;
-    const float z = screen_dot(*a.head_sc, r, h) + screen_dot(*a.fold_sc, r, latent) + a.fold_b[tok];
+    const float z = screen_dot(*a.head_sc, r, hq) + screen_dot(*a.fold_sc, r, lq) + a.fold_b[tok];
     approx[static_cast<size_t>(r)] = a.cap * std::tanh(z / a.cap);
   }
   // Basalt px::collect: per tile the best `screen_keep` rows (ties to the lower copy row); those within screen_margin of
@@ -436,7 +461,7 @@ class DsMixE;
 class DsQkPrep;
 class DsBlockAttn;
 class DsMarkovE;
-class DsGemm8;
+class DsPackMat8;
 class DsRmsRows;
 class DsSwiglu;
 class DsBlockIn;
@@ -452,7 +477,6 @@ class DsScreenPack;
 constexpr int kChunk = 32;
 constexpr int kSg = 16;           // the SIMT kernels' sub-group (B70 native SIMD16)
 constexpr int kPickItems = 1024;
-constexpr int kWgRows = 4;        // gemm8: sub-groups (output rows) per work-group
 
 using local_atomic = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                       sycl::access::address_space::local_space>;
@@ -532,35 +556,101 @@ sycl::event mix(sycl::queue &q, const float *tap, int64_t tap_stride, int rows, 
   });
 }
 
-sycl::event gemm8(sycl::queue &q, const uint16_t *w, int64_t ld, int n_out, int k, const float *x, int64_t x_stride, int rows,
-                  float *out, int64_t out_stride, bool accumulate) {
-  const size_t groups = (static_cast<size_t>(n_out) + kWgRows - 1) / kWgRows;
-  return q.parallel_for<DsGemm8>(
-      sycl::nd_range<1>(groups * kWgRows * kSg, kWgRows * kSg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
-        const auto sg = it.get_sub_group();
-        const int n = static_cast<int>(it.get_group(0)) * kWgRows + static_cast<int>(sg.get_group_linear_id());
-        if (n >= n_out) return;
-        const int lane = static_cast<int>(sg.get_local_linear_id());
-        const uint16_t *row = w + static_cast<int64_t>(n) * ld;
-        float acc[kBlock] = {};
-        for (int c = lane * 8; c < k; c += kSg * 8) {   // 16 bytes of weights a lane, read once for all rows
-          const sycl::vec<uint16_t, 8> wv = *reinterpret_cast<const sycl::vec<uint16_t, 8> *>(row + c);
-          float wf[8];
-          for (int e = 0; e < 8; ++e) wf[e] = bf16f(wv[e]);
-          for (int r = 0; r < kBlock; ++r) {
-            if (r >= rows) break;
-            const float *xr = x + r * x_stride + c;
-            float s = 0.f;
-            for (int e = 0; e < 8; ++e) s += wf[e] * xr[e];
-            acc[r] += s;
+namespace {
+constexpr int kT8 = 32;      // gemm8: output rows per tile, one per SIMD lane
+constexpr int kSplit = 16;   // gemm8: threads per work-group, each a k slice
+template <bool Q8>
+class DsGemm8E;
+
+template <bool Q8>
+sycl::event gemm8_impl(sycl::queue &q, const DsMat8 m, const float *x, int64_t x_stride, int rows, float *out, int64_t out_stride,
+                       bool accumulate) {
+  const size_t tiles = static_cast<size_t>(m.n_out / kT8);
+  const int nb = m.k / 32;
+  return q.parallel_for<DsGemm8E<Q8>>(sycl::nd_range<1>(tiles * kSplit, kSplit), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<kSplit * kBlock * kT8 * sizeof(float)>();
+    const int64_t t = static_cast<int64_t>(it.get_group(0));
+    const int s = static_cast<int>(it.get_local_id(0));
+    esimd::simd<float, kT8> acc[kBlock];
+#pragma unroll
+    for (int r = 0; r < kBlock; ++r) acc[r] = 0.f;
+    for (int b = s; b < nb; b += kSplit) {   // the group's threads read adjacent 32-column blocks of the tile
+      esimd::simd<float, 32> xr[kBlock];
+#pragma unroll
+      for (int r = 0; r < kBlock; ++r) {
+        if (r < rows) xr[r] = esimd::block_load<float, 32>(x + r * x_stride + b * 32);
+        else xr[r] = 0.f;
+      }
+      const int64_t base = (t * m.k + static_cast<int64_t>(b) * 32) * kT8;   // element offset of column b*32, lane 0
+      if constexpr (Q8) {
+        const auto *wq = static_cast<const int8_t *>(m.w) + base;
+        const esimd::simd<float, kT8> sc = esimd::block_load<sycl::half, kT8>(m.scales + (t * nb + b) * kT8);
+#pragma unroll
+        for (int c = 0; c < 32; c += 4) {   // 4 columns of the 32 rows: 128 bytes
+          esimd::simd<int8_t, 4 * kT8> qv = esimd::block_load<int8_t, 4 * kT8>(wq + c * kT8);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const esimd::simd<float, kT8> w = esimd::simd<float, kT8>(qv.template select<kT8, 1>(e * kT8)) * sc;
+#pragma unroll
+            for (int r = 0; r < kBlock; ++r) acc[r] += w * static_cast<float>(xr[r][c + e]);
           }
         }
-        for (int r = 0; r < kBlock; ++r) {
-          if (r >= rows) break;
-          const float v = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
-          if (lane == 0) out[r * out_stride + n] = accumulate ? out[r * out_stride + n] + v : v;
+      } else {
+        const auto *wb = static_cast<const uint16_t *>(m.w) + base;
+#pragma unroll
+        for (int c = 0; c < 32; c += 2) {   // 2 columns of the 32 rows: 128 bytes
+          esimd::simd<uint16_t, 2 * kT8> wv = esimd::block_load<uint16_t, 2 * kT8>(wb + c * kT8);
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            esimd::simd<uint32_t, kT8> u = wv.template select<kT8, 1>(e * kT8);
+            u <<= 16;
+            const esimd::simd<float, kT8> w = u.template bit_cast_view<float>().read();
+#pragma unroll
+            for (int r = 0; r < kBlock; ++r) acc[r] += w * static_cast<float>(xr[r][c + e]);
+          }
         }
-      });
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kBlock; ++r) esimd::slm_block_store<float, kT8>(((s * kBlock + r) * kT8) * sizeof(float), acc[r]);
+    esimd::barrier();
+    if (s < rows) {   // thread s sums row s over the k slices
+      esimd::simd<float, kT8> tot = 0.f;
+      for (int j = 0; j < kSplit; ++j) tot += esimd::slm_block_load<float, kT8>(((j * kBlock + s) * kT8) * sizeof(float));
+      float *o = out + s * out_stride + t * kT8;
+      if (accumulate) tot += esimd::block_load<float, kT8>(o);
+      esimd::block_store<float, kT8>(o, tot);
+    }
+  });
+}
+}  // namespace
+
+sycl::event pack_mat8(sycl::queue &q, const uint16_t *src, int64_t ld, const DsMat8 &dst) {
+  const DsMat8 m = dst;
+  const int nb = m.k / 32;
+  return q.parallel_for<DsPackMat8>(sycl::range<2>(static_cast<size_t>(m.n_out), static_cast<size_t>(nb)), [=](sycl::item<2> it) {
+    const int64_t n = static_cast<int64_t>(it[0]), b = static_cast<int64_t>(it[1]);
+    const int64_t t = n / kT8, j = n % kT8;
+    const uint16_t *row = src + n * ld + b * 32;
+    const int64_t at = (t * m.k + b * 32) * kT8 + j;   // column b*32 of row n
+    if (m.type == DType::Q8_0) {
+      float amax = 0.f;
+      for (int c = 0; c < 32; ++c) amax = sycl::fmax(amax, sycl::fabs(bf16f(row[c])));
+      const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+      auto *w = static_cast<int8_t *>(const_cast<void *>(m.w));
+      for (int c = 0; c < 32; ++c) w[at + c * kT8] = static_cast<int8_t>(sycl::round(bf16f(row[c]) * id));
+      const_cast<sycl::half *>(m.scales)[(t * nb + b) * kT8 + j] = static_cast<sycl::half>(d);
+    } else {
+      auto *w = static_cast<uint16_t *>(const_cast<void *>(m.w));
+      for (int c = 0; c < 32; ++c) w[at + c * kT8] = row[c];
+    }
+  });
+}
+
+sycl::event gemm8(sycl::queue &q, const DsMat8 &m, const float *x, int64_t x_stride, int rows, float *out, int64_t out_stride,
+                  bool accumulate) {
+  return m.type == DType::Q8_0 ? gemm8_impl<true>(q, m, x, x_stride, rows, out, out_stride, accumulate)
+                               : gemm8_impl<false>(q, m, x, x_stride, rows, out, out_stride, accumulate);
 }
 
 sycl::event rms_rows(sycl::queue &q, const float *x, const float *w, float *out, int rows) {
@@ -785,48 +875,90 @@ sycl::event head_pick(sycl::queue &q, const float *logits, int64_t n_vocab, int3
 }
 
 namespace {
-inline float screen_group(const uint8_t *codes, const uint16_t *scales, int64_t rows, int g, int64_t r, const float *x) {
-  const uint8_t *c = codes + (static_cast<int64_t>(g) * rows + r) * 8;
-  float d = 0.f, s = 0.f;
-  for (int b = 0; b < 8; ++b) {
-    const int byte = c[b];
-    for (int l = 0; l < 4; ++l) {
-      const float xv = x[g * 32 + b * 4 + l];
-      d += static_cast<float>((byte >> (2 * l)) & 3) * xv;
-      s += xv;
+class DsScreenQuant;
+// The 2-bit code words of a group, 4 codes a byte: word d >> 2 s & 0x03030303 holds the codes of values 16 d + s + 4 b.
+inline int screen_group_dot(uint32_t w0, uint32_t w1, const int32_t *rec) {
+  int p = 0;
+  for (int d = 0; d < 2; ++d)
+    for (int sh = 0; sh < 4; ++sh) {
+      const uint32_t c = ((d ? w1 : w0) >> (2 * sh)) & 0x03030303u;
+      const uint32_t x = static_cast<uint32_t>(rec[d * 4 + sh]);
+      for (int b = 0; b < 4; ++b) p += static_cast<int>((c >> (8 * b)) & 3u) * static_cast<int8_t>((x >> (8 * b)) & 0xffu);
     }
-  }
-  return static_cast<float>(sycl::bit_cast<sycl::half>(scales[static_cast<int64_t>(g) * rows + r])) * (d - 1.5f * s);
+  return p;
 }
 }  // namespace
 
-sycl::event head_screen_base(sycl::queue &q, const DsHeadDev &hd, const float *h, int rows, float *base) {
-  const DsHeadDev a = hd;
-  const int64_t n = a.tiles * 32;
-  return q.parallel_for<DsScreenBase>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
-    const int64_t r = static_cast<int64_t>(id[0]);
-    float acc[kMaxDrafts] = {};
-    for (int g = 0; g < kWidth / 32; ++g) {   // each group's codes read once for every draft row
-      const uint8_t *c = a.head_codes + (static_cast<int64_t>(g) * n + r) * 8;
-      const float sc = static_cast<float>(sycl::bit_cast<sycl::half>(a.head_scales[static_cast<int64_t>(g) * n + r]));
-      float lv[32];
-      for (int b = 0; b < 8; ++b)
-        for (int l = 0; l < 4; ++l) lv[b * 4 + l] = static_cast<float>((c[b] >> (2 * l)) & 3) - 1.5f;
-      for (int i = 0; i < kMaxDrafts; ++i) {
-        if (i >= rows) break;
-        const float *x = h + static_cast<int64_t>(i) * kWidth + g * 32;
-        float s = 0.f;
-        for (int l = 0; l < 32; ++l) s += lv[l] * x[l];
-        acc[i] += sc * s;
-      }
+sycl::event screen_quant(sycl::queue &q, const float *x, int64_t x_stride, int rows, int n, int32_t *rec) {
+  const int groups = n / 32;
+  return q.parallel_for<DsScreenQuant>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(groups)), [=](sycl::item<2> it) {
+    const int i = static_cast<int>(it[0]), g = static_cast<int>(it[1]);
+    const float *v = x + i * x_stride + g * 32;
+    float amax = 0.f;
+    for (int l = 0; l < 32; ++l) amax = sycl::fmax(amax, sycl::fabs(v[l]));
+    const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+    int32_t *o = rec + (static_cast<int64_t>(i) * groups + g) * kXRec;
+    uint32_t words[8] = {};
+    int sum = 0;
+    for (int l = 0; l < 32; ++l) {
+      const int c = static_cast<int>(sycl::round(v[l] * id));
+      sum += c;
+      const int dd = l / 16, sh = l % 4, b = (l % 16) / 4;   // value 16 dd + 4 b + sh
+      words[dd * 4 + sh] |= (static_cast<uint32_t>(c) & 0xffu) << (8 * b);
     }
-    for (int i = 0; i < kMaxDrafts; ++i)
-      if (i < rows) base[static_cast<int64_t>(i) * n + r] = acc[i];
+    for (int w = 0; w < 8; ++w) o[w] = static_cast<int32_t>(words[w]);
+    const float dh = static_cast<float>(static_cast<sycl::half>(d));
+    o[8] = sycl::bit_cast<int32_t>(dh);
+    o[9] = sycl::bit_cast<int32_t>(dh * static_cast<float>(sum));
+    for (int w = 10; w < kXRec; ++w) o[w] = 0;
   });
 }
 
-sycl::event head_screen_step(sycl::queue &q, const DsHeadDev &hd, const float *base_i, const float *latent, float *approx, float2_t *cand,
-                             float2_t *part) {
+sycl::event head_screen_base(sycl::queue &q, const DsHeadDev &hd, const int32_t *h_rec, int rows, float *base) {
+  const DsHeadDev a = hd;
+  const int64_t n = a.tiles * 32;
+  constexpr int G = kWidth / 32;
+  return q.parallel_for<DsScreenBase>(sycl::range<1>(static_cast<size_t>(a.tiles)), [=](sycl::item<1> it) SYCL_ESIMD_KERNEL {
+    const int64_t r0 = static_cast<int64_t>(it[0]) * 32;   // 32 copy rows, one a lane
+    esimd::simd<float, 32> acc[kMaxDrafts];
+#pragma unroll
+    for (int i = 0; i < kMaxDrafts; ++i) acc[i] = 0.f;
+    for (int g = 0; g < G; ++g) {   // each group's codes read once for every draft row
+      const uint32_t *cw = reinterpret_cast<const uint32_t *>(a.head_codes + (static_cast<int64_t>(g) * n + r0) * 8);
+      esimd::simd<uint32_t, 64> words;
+      words.template select<32, 1>(0) = esimd::block_load<uint32_t, 32>(cw);
+      words.template select<32, 1>(32) = esimd::block_load<uint32_t, 32>(cw + 32);
+      const esimd::simd<uint32_t, 32> w0 = words.template select<32, 2>(0), w1 = words.template select<32, 2>(1);
+      esimd::simd<uint32_t, 32> u[8];
+#pragma unroll
+      for (int sh = 0; sh < 4; ++sh) {
+        u[sh] = (w0 >> (2 * sh)) & 0x03030303u;
+        u[4 + sh] = (w1 >> (2 * sh)) & 0x03030303u;
+      }
+      const esimd::simd<float, 32> sc = esimd::block_load<sycl::half, 32>(reinterpret_cast<const sycl::half *>(a.head_scales) + static_cast<int64_t>(g) * n + r0);
+#pragma unroll
+      for (int i = 0; i < kMaxDrafts; ++i) {
+        if (i >= rows) break;
+        esimd::simd<int32_t, kXRec> rec = esimd::block_load<int32_t, kXRec>(h_rec + (static_cast<int64_t>(i) * G + g) * kXRec);
+        esimd::simd<int32_t, 32> p = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          const esimd::simd<int32_t, 32> xb = static_cast<int32_t>(rec[w]);
+          p = esimd::dp4a<int32_t, int32_t, uint32_t, int32_t, 32>(p, u[w], xb);
+        }
+        const esimd::simd<float, 2> ds = rec.template select<2, 1>(8).template bit_cast_view<float>().read();
+        const esimd::simd<float, 32> pf = p;
+        acc[i] += sc * (pf * static_cast<float>(ds[0]) - 1.5f * static_cast<float>(ds[1]));
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kMaxDrafts; ++i)
+      if (i < rows) esimd::block_store<float, 32>(base + static_cast<int64_t>(i) * n + r0, acc[i]);
+  });
+}
+
+sycl::event head_screen_step(sycl::queue &q, const DsHeadDev &hd, const float *base_i, const int32_t *latent_rec, float *approx,
+                             float2_t *cand, float2_t *part) {
   const DsHeadDev a = hd;
   const int64_t n = a.tiles * 32;
   return q.parallel_for<DsScreenStep>(sycl::nd_range<1>(static_cast<size_t>(n), 32), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -839,7 +971,13 @@ sycl::event head_screen_step(sycl::queue &q, const DsHeadDev &hd, const float *b
     float v = ninf;
     if (tok < a.n_vocab) {
       float z = base_i[r] + a.fold_b[tok];
-      for (int g = 0; g < kRank / 32; ++g) z += screen_group(a.fold_codes, a.fold_scales, n, g, r, latent);
+      for (int g = 0; g < kRank / 32; ++g) {
+        const uint32_t *cw = reinterpret_cast<const uint32_t *>(a.fold_codes + (static_cast<int64_t>(g) * n + r) * 8);
+        const int32_t *rec = latent_rec + g * kXRec;
+        const int p = screen_group_dot(cw[0], cw[1], rec);
+        const float sc = static_cast<float>(sycl::bit_cast<sycl::half>(a.fold_scales[static_cast<int64_t>(g) * n + r]));
+        z += sc * (sycl::bit_cast<float>(rec[8]) * static_cast<float>(p) - 1.5f * sycl::bit_cast<float>(rec[9]));
+      }
       v = a.cap * sycl::tanh(z / a.cap);
     }
     approx[r] = v;

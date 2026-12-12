@@ -45,11 +45,15 @@ struct DsparkWeightsDesc {
 };
 
 enum class DsparkHeadMode : uint8_t { Exhaustive, Screen };
+/// The block layers' 9 projection matrices: BF16 as the pack stores them (the exact reference), or Q8_0 quantized at
+/// init() (ggml block_q8_0 of the BF16 values): ~263 MB read per draft instead of ~495 MB.
+enum class DsparkBlockQuant : uint8_t { Bf16, Q8_0 };
 
 struct DsparkConfig {
   int64_t context = 0;      // target positions; the global draft cache holds context + 8 cells
   int64_t n_vocab = 200058;
   DsparkHeadMode head_mode = DsparkHeadMode::Exhaustive;
+  DsparkBlockQuant block_quant = DsparkBlockQuant::Q8_0;
   int screen_keep = 4;         // Basalt px::kPer
   int screen_max = 64;         // px::kMaxCand
   float screen_margin = 5.f;   // px::kDelta
@@ -90,6 +94,7 @@ class DsparkHostDrafter {
   float coeff_[ds::kMixes * ds::kTaps] = {};
   std::array<Cache, ds::kLayers> cache_;
   std::vector<float> ring_;   // [16][2304]
+  std::vector<std::vector<uint8_t>> q8_;   // the Q8_0 block matrices (block_quant Q8_0)
   std::vector<float> w_sp_, w_h_, w_f_;   // the RNN matrix split by columns, FP32
   ds::DsparkTensorView w_sp_v_, w_h_v_, w_f_v_;
   std::vector<uint8_t> fold_q8_;
@@ -187,11 +192,15 @@ class DsparkDeviceDrafter {
   template <class T>
   T *alloc(size_t n);
   const uint16_t *upload_bf16(const DsparkTensorView &m);
+  /// m (host) packed for gemm8 as `type`, through a temporary BF16 upload.
+  ds::DsMat8 upload_mat8(const DsparkTensorView &m, ds::DType type);
+  /// Columns [col0, col0 + k) of a device BF16 matrix [n_out][ld] packed for gemm8.
+  ds::DsMat8 pack_slice(const uint16_t *src, int64_t ld, int64_t col0, int n_out, int k, ds::DType type);
   const float *upload_f32(const float *v, size_t n);
   bool run_draft(int32_t anchor, int64_t pos, int k, DsparkDraftResult &out, bool want_h, std::string &err);
 
   struct Layer {
-    const uint16_t *wq, *wk, *wv, *wo, *gate, *up, *down, *k_ctx, *v_ctx;
+    ds::DsMat8 wq, wk, wv, wo, gate, up, down, k_ctx, v_ctx;
     const float *attn_norm, *post_norm, *q_norm, *k_norm, *k_ctx_norm;
     sycl::half *kc = nullptr, *vc = nullptr;
     int64_t cap = 0;
@@ -203,6 +212,7 @@ class DsparkDeviceDrafter {
   const float *coeff_ = nullptr, *norm_ = nullptr, *mask_ = nullptr, *rnn_b_ = nullptr;
   const float **gamma_ = nullptr;
   const uint16_t *rnn_w_ = nullptr, *w1_ = nullptr;
+  ds::DsMat8 w_h_, w_f_;   // the RNN matrix's h and f columns (BF16)
   ds::DsHeadDev hd_;
   float *ring_ = nullptr, *mix_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
   float *x_ = nullptr, *y_ = nullptr, *qb_ = nullptr, *kbb_ = nullptr, *vbb_ = nullptr, *att_ = nullptr, *g_ = nullptr, *u_ = nullptr,
@@ -210,6 +220,7 @@ class DsparkDeviceDrafter {
   float *ctx_h_ = nullptr, *ctx_f_ = nullptr, *state_ = nullptr, *latent_ = nullptr, *logits_ = nullptr, *base_ = nullptr,
         *approx_ = nullptr;
   ds::float2_t *cand_ = nullptr, *part_ = nullptr;
+  int32_t *xrec_h_ = nullptr, *xrec_l_ = nullptr;   // the screen's q8_1 activation records
   int32_t *pos_ = nullptr, *posb_ = nullptr, *prev_ = nullptr, *ids_ = nullptr;
   float *conf_ = nullptr;
   uint16_t *w1_row_ = nullptr;

@@ -168,10 +168,25 @@ struct DsHeadDev {
 sycl::event mix(sycl::queue &q, const float *tap, int64_t tap_stride, int rows, const float *coeff /*[4][4]*/,
                 const float *const *gamma /*device array of 4*/, float *out, int64_t out_stride, const int32_t *pos, float *ring,
                 int ring_cap);
-/// out[r][n] (+)= W[n] . x[r] for rows <= 8: BF16 W with row stride ld (a column slice when ld > k), a sub-group per output
-/// row, each weight read once for all rows.
-sycl::event gemm8(sycl::queue &q, const uint16_t *w, int64_t ld, int n_out, int k, const float *x, int64_t x_stride, int rows,
-                  float *out, int64_t out_stride, bool accumulate);
+/// A matrix [n_out][k] packed for gemm8 (n_out and k multiples of 32): tiles of 32 output rows, k-major inside a tile, so
+/// one k step of a tile is 32 adjacent values (one per SIMD lane). BF16: w[(t * k + c) * 32 + j]. Q8_0: int8 codes at
+/// w[(t * k + c) * 32 + j] and FP16 scales at scales[(t * (k / 32) + c / 32) * 32 + j], ggml's block_q8_0 values
+/// (d = amax / 127, code = round(x / d)) of row 32 t + j, columns c..c+31.
+struct DsMat8 {
+  DType type = DType::BF16;   // BF16 or Q8_0
+  const void *w = nullptr;
+  const sycl::half *scales = nullptr;
+  int n_out = 0, k = 0;
+};
+/// Bytes of a packed matrix's weights (BF16 values or int8 codes) and of its FP16 scales (Q8_0 only).
+inline size_t mat8_weight_bytes(DType t, int n_out, int k) { return static_cast<size_t>(n_out) * k * (t == DType::Q8_0 ? 1 : 2); }
+inline size_t mat8_scale_count(DType t, int n_out, int k) { return t == DType::Q8_0 ? static_cast<size_t>(n_out) * (k / 32) : 0; }
+/// Once at load: pack BF16 rows (row stride ld, a column slice when ld > k) into DsMat8's layout, quantized when Q8_0.
+sycl::event pack_mat8(sycl::queue &q, const uint16_t *src, int64_t ld, const DsMat8 &dst);
+/// out[r][n] (+)= W[n] . x[r] for rows <= 8 (ESIMD): a work-group of 16 threads per tile of 32 output rows, each thread a
+/// k slice with the 32 rows on its SIMD lanes, every weight read once for all rows, the slices summed through SLM.
+sycl::event gemm8(sycl::queue &q, const DsMat8 &m, const float *x, int64_t x_stride, int rows, float *out, int64_t out_stride,
+                  bool accumulate);
 /// out[r] = w * RMS(x[r]) over kWidth, eps 1e-6.
 sycl::event rms_rows(sycl::queue &q, const float *x, const float *w, float *out, int rows);
 /// gate = SiLU(gate) * up.
@@ -200,11 +215,19 @@ sycl::event head_exact(sycl::queue &q, const DsHeadDev &hd, const float *h, cons
 /// for the next step. Every work-item reads the pick from the group reduction, never from *prev (Basalt ee91017).
 sycl::event head_pick(sycl::queue &q, const float *logits, int64_t n_vocab, int32_t *prev, int32_t *ids, float *conf, int i,
                       const uint16_t *w1, uint16_t *w1_row);
-/// The screen's head term for `rows` draft rows in one pass over the head copy: base[i][r] = H~[r] . h[i].
-sycl::event head_screen_base(sycl::queue &q, const DsHeadDev &hd, const float *h, int rows, float *base);
-/// One draft's screen: approx[r] = cap tanh((base_i[r] + F~[r] . latent + b_F[tok]) / cap); per tile of 32 (a sub-group)
-/// its best kScreenKeep rows into cand[tile][k] = (score, copy row bits) and (max, sum exp) into part[tile].
-sycl::event head_screen_step(sycl::queue &q, const DsHeadDev &hd, const float *base_i, const float *latent, float *approx,
+/// Int32 words per 32-value group of a screen activation record.
+constexpr int kXRec = 16;
+/// The screen's activations as Basalt's X81 (q8_1, the CPU reference's rule): for row i < rows of n values (stride
+/// x_stride) and group g, rec[(i * n / 32 + g) * kXRec]: 8 words of int8 codes in the 2-bit codes' order (word 4 d + s
+/// holds the codes of values 16 d + s, + 4, + 8, + 12), then the FP16-rounded scale d and the scaled sum as float bits.
+sycl::event screen_quant(sycl::queue &q, const float *x, int64_t x_stride, int rows, int n, int32_t *rec);
+/// The screen's head term for `rows` draft rows in one pass over the head copy (ESIMD, dp4a, 32 copy rows a thread):
+/// base[i][r] = H~[r] . h[i], from h's records (screen_quant).
+sycl::event head_screen_base(sycl::queue &q, const DsHeadDev &hd, const int32_t *h_rec, int rows, float *base);
+/// One draft's screen: approx[r] = cap tanh((base_i[r] + F~[r] . latent + b_F[tok]) / cap) from the latent's record; per
+/// tile of 32 (a sub-group) its best kScreenKeep rows into cand[tile][k] = (score, copy row bits) and (max, sum exp) into
+/// part[tile].
+sycl::event head_screen_step(sycl::queue &q, const DsHeadDev &hd, const float *base_i, const int32_t *latent_rec, float *approx,
                              float2_t *cand, float2_t *part);
 /// Basalt px::collect + pick in one work-group: candidates within kScreenDelta of the best (over kScreenMaxCand: the best
 /// kScreenMaxCand by approximate score, radix-selected), rescored exactly, the lowest-ID exact best is the pick, its

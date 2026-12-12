@@ -238,6 +238,58 @@ void test_prev_chain(Synth &s) {
   std::printf("\n");
 }
 
+// Q8_0 block weights against BF16 block weights: the same commits and anchors, the drafts and confidences compared.
+void test_block_quant(Synth &s) {
+  ik::DsparkConfig cb, cq;
+  cb.context = cq.context = 64;
+  cb.n_vocab = cq.n_vocab = s.vocab;
+  cb.block_quant = ik::DsparkBlockQuant::Bf16;
+  cq.block_quant = ik::DsparkBlockQuant::Q8_0;
+  ik::DsparkHostDrafter db, dq;
+  std::string err;
+  CHECK(db.init(s.desc, cb, err), "init bf16: %s", err.c_str());
+  CHECK(dq.init(s.desc, cq, err), "init q8_0: %s", err.c_str());
+  const int64_t pos = 24;
+  std::vector<std::vector<float>> taps(4);
+  for (auto &t : taps) t = randv(static_cast<size_t>(pos) * ds::kWidth, 1.f);
+  const float *tp[4] = {taps[0].data(), taps[1].data(), taps[2].data(), taps[3].data()};
+  db.commit(tp, static_cast<int>(pos), 0);
+  dq.commit(tp, static_cast<int>(pos), 0);
+  int equal = 0, total = 0, prefix_cases = 0;
+  float max_dc = 0.f, max_h = 0.f;
+  const int32_t anchors[4] = {7, 100, 311, 499};
+  const int64_t at[4] = {24, 24, 20, 17};   // a rollback before the last two: their blocks reuse committed cells
+  for (int c = 0; c < 4; ++c) {
+    if (at[c] < pos) {
+      db.rollback(at[c]);
+      dq.rollback(at[c]);
+    }
+    ik::DsparkDraftResult rb, rq;
+    CHECK(db.draft(anchors[c], at[c], 7, rb, err), "draft bf16: %s", err.c_str());
+    CHECK(dq.draft(anchors[c], at[c], 7, rq, err), "draft q8_0: %s", err.c_str());
+    int pre = 0;
+    while (pre < 7 && rb.ids[pre] == rq.ids[pre]) ++pre;
+    prefix_cases += pre == 7;
+    for (int i = 0; i < 7; ++i) {
+      equal += rb.ids[i] == rq.ids[i];
+      ++total;
+      if (i < pre) max_dc = std::max(max_dc, std::fabs(rb.conf[i] - rq.conf[i]));
+    }
+    float hm = 0.f, dm = 0.f;
+    for (size_t e = 0; e < rb.h.size(); ++e) {
+      hm = std::max(hm, std::fabs(rb.h[e]));
+      dm = std::max(dm, std::fabs(rb.h[e] - rq.h[e]));
+    }
+    max_h = std::max(max_h, dm / hm);
+  }
+  std::printf("q8_0 vs bf16 block weights: %d / %d drafts equal, %d / 4 cases equal in all 7, max conf delta %.4f, max h error "
+              "%.4f of max |h|\n",
+              equal, total, prefix_cases, max_dc, max_h);
+  CHECK(equal == total, "q8_0 drafts differ from bf16: %d / %d", equal, total);
+  CHECK(max_dc < 0.02f, "q8_0 confidence delta %g", max_dc);
+  CHECK(max_h < 0.02f, "q8_0 block rows error %g", max_h);
+}
+
 void test_screen_parity() {
   const int64_t vocab = 4096;
   const auto head = randv(static_cast<size_t>(vocab) * ds::kWidth, 0.05f);
@@ -339,6 +391,7 @@ int main() {
   test_screen_parity();
   Synth s;
   test_prev_chain(s);
+  test_block_quant(s);
   if (g_fail) {
     std::printf("test_dspark_host: %d failures\n", g_fail);
     return 1;

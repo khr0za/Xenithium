@@ -35,6 +35,23 @@ bool DsparkHostDrafter::init(const DsparkWeightsDesc &w, const DsparkConfig &cfg
   }
   w_ = w;
   cfg_ = cfg;
+  q8_.clear();
+  if (cfg.block_quant == DsparkBlockQuant::Q8_0) {   // as the device packs them: BF16 values, then ggml Q8_0 rows
+    std::vector<float> row;
+    auto quant = [&](DsparkTensorView &m) {
+      const size_t rb = static_cast<size_t>(m.cols / 32) * ds::kQ8Block;
+      std::vector<uint8_t> &buf = q8_.emplace_back(static_cast<size_t>(m.rows) * rb);
+      row.resize(static_cast<size_t>(m.cols));
+      for (int64_t r = 0; r < m.rows; ++r) {
+        for (int64_t c = 0; c < m.cols; ++c) row[static_cast<size_t>(c)] = ds::bf16_to_f32(ds::f32_to_bf16(ds::view_at(m, r, c)));
+        ds::quantize_q8_0(row.data(), m.cols, buf.data() + static_cast<size_t>(r) * rb);
+      }
+      m = {buf.data(), ds::DType::Q8_0, m.rows, m.cols};
+    };
+    q8_.reserve(ds::kLayers * 9);
+    for (DsparkLayerDesc &L : w_.layer)
+      for (DsparkTensorView *m : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.up, &L.down, &L.k_ctx, &L.v_ctx}) quant(*m);
+  }
   ds::fuse_coeffs(w.fuse_weight, coeff_);
   for (int l = 0; l < ds::kLayers; ++l) {
     cache_[static_cast<size_t>(l)].cap = l == 1 ? cfg.context + ds::kBlock : ds::kLocalCells;
@@ -284,6 +301,28 @@ const uint16_t *DsparkDeviceDrafter::upload_bf16(const DsparkTensorView &m) {
   return d;
 }
 
+ds::DsMat8 DsparkDeviceDrafter::pack_slice(const uint16_t *src, int64_t ld, int64_t col0, int n_out, int k, ds::DType type) {
+  ds::DsMat8 m;
+  m.type = type;
+  m.n_out = n_out;
+  m.k = k;
+  m.w = alloc<uint8_t>(ds::mat8_weight_bytes(type, n_out, k));
+  if (type == ds::DType::Q8_0) m.scales = alloc<sycl::half>(ds::mat8_scale_count(type, n_out, k));
+  ds::pack_mat8(*q_, src + col0, ld, m);
+  return m;
+}
+
+ds::DsMat8 DsparkDeviceDrafter::upload_mat8(const DsparkTensorView &m, ds::DType type) {
+  const uint16_t *tmp = upload_bf16(m);
+  const ds::DsMat8 out = pack_slice(tmp, m.cols, 0, static_cast<int>(m.rows), static_cast<int>(m.cols), type);
+  q_->wait();
+  auto *p = const_cast<uint16_t *>(tmp);   // the temporary BF16 copy leaves the owned list
+  allocs_.erase(std::find(allocs_.begin(), allocs_.end(), static_cast<void *>(p)));
+  bytes_ -= static_cast<uint64_t>(m.rows) * m.cols * 2;
+  sycl::free(p, *q_);
+  return out;
+}
+
 const float *DsparkDeviceDrafter::upload_f32(const float *v, size_t n) {
   float *d = alloc<float>(n);
   q_->memcpy(d, v, n * sizeof(float)).wait();
@@ -312,15 +351,16 @@ bool DsparkDeviceDrafter::init(sycl::queue &q, const DsparkWeightsDesc &w, const
     for (int l = 0; l < ds::kLayers; ++l) {
       const DsparkLayerDesc &d = w.layer[static_cast<size_t>(l)];
       Layer &L = L_[static_cast<size_t>(l)];
-      L.wq = upload_bf16(d.wq);
-      L.wk = upload_bf16(d.wk);
-      L.wv = upload_bf16(d.wv);
-      L.wo = upload_bf16(d.wo);
-      L.gate = upload_bf16(d.gate);
-      L.up = upload_bf16(d.up);
-      L.down = upload_bf16(d.down);
-      L.k_ctx = upload_bf16(d.k_ctx);
-      L.v_ctx = upload_bf16(d.v_ctx);
+      const ds::DType bt = cfg.block_quant == DsparkBlockQuant::Q8_0 ? ds::DType::Q8_0 : ds::DType::BF16;
+      L.wq = upload_mat8(d.wq, bt);
+      L.wk = upload_mat8(d.wk, bt);
+      L.wv = upload_mat8(d.wv, bt);
+      L.wo = upload_mat8(d.wo, bt);
+      L.gate = upload_mat8(d.gate, bt);
+      L.up = upload_mat8(d.up, bt);
+      L.down = upload_mat8(d.down, bt);
+      L.k_ctx = upload_mat8(d.k_ctx, bt);
+      L.v_ctx = upload_mat8(d.v_ctx, bt);
       L.attn_norm = upload_f32(d.attn_norm, ds::kWidth);
       L.post_norm = upload_f32(d.post_norm, ds::kWidth);
       gam[l] = upload_f32(d.dflare_norm, ds::kWidth);
@@ -337,6 +377,8 @@ bool DsparkDeviceDrafter::init(sycl::queue &q, const DsparkWeightsDesc &w, const
     norm_ = upload_f32(w.norm, ds::kWidth);
     mask_ = upload_f32(w.mask_embed, ds::kWidth);
     rnn_w_ = upload_bf16(w.rnn_w);
+    w_h_ = pack_slice(rnn_w_, ds::kRnnIn, 2 * ds::kRank, ds::kRnn, ds::kWidth, ds::DType::BF16);
+    w_f_ = pack_slice(rnn_w_, ds::kRnnIn, 2 * ds::kRank + ds::kWidth, ds::kRnn, ds::kWidth, ds::DType::BF16);
     rnn_b_ = upload_f32(w.rnn_b, ds::kRnn);
     DsparkTensorView w1 = w.w1;
     w1.rows = cfg.n_vocab;
@@ -369,6 +411,8 @@ bool DsparkDeviceDrafter::init(sycl::queue &q, const DsparkWeightsDesc &w, const
       approx_ = alloc<float>(static_cast<size_t>(rows));
       cand_ = alloc<ds::float2_t>(static_cast<size_t>(tiles) * ds::kScreenKeep);
       part_ = alloc<ds::float2_t>(static_cast<size_t>(tiles));
+      xrec_h_ = alloc<int32_t>(static_cast<size_t>(ds::kMaxDrafts) * (ds::kWidth / 32) * ds::kXRec);
+      xrec_l_ = alloc<int32_t>(static_cast<size_t>(ds::kRank / 32) * ds::kXRec);
     } else {
       logits_ = alloc<float>(static_cast<size_t>(V));
     }
@@ -421,8 +465,8 @@ void DsparkDeviceDrafter::commit(const float *taps, int64_t tap_stride, int rows
     for (int j = 0; j < ds::kLayers; ++j) {
       const Layer &L = L_[static_cast<size_t>(j)];
       const float *m = mix_ + static_cast<size_t>(j) * ds::kBlock * ds::kWidth;
-      ds::gemm8(q, L.k_ctx, ds::kWidth, ds::kKV, ds::kWidth, m, ds::kWidth, n, kb_, ds::kKV, false);
-      ds::gemm8(q, L.v_ctx, ds::kWidth, ds::kKV, ds::kWidth, m, ds::kWidth, n, vb_, ds::kKV, false);
+      ds::gemm8(q, L.k_ctx, m, ds::kWidth, n, kb_, ds::kKV, false);
+      ds::gemm8(q, L.v_ctx, m, ds::kWidth, n, vb_, ds::kKV, false);
       ds::qk_prepare(q, nullptr, nullptr, kb_, L.k_ctx_norm, vb_, pos_, n, L.kc, L.vc, L.cap);
     }
   }
@@ -445,36 +489,39 @@ bool DsparkDeviceDrafter::run_draft(int32_t anchor, int64_t pos, int k, DsparkDr
   for (int l = 0; l < ds::kLayers; ++l) {
     const Layer &L = L_[static_cast<size_t>(l)];
     ds::rms_rows(q, x_, L.attn_norm, y_, B);
-    ds::gemm8(q, L.wq, ds::kWidth, ds::kQ, ds::kWidth, y_, ds::kWidth, B, qb_, ds::kQ, false);
-    ds::gemm8(q, L.wk, ds::kWidth, ds::kKV, ds::kWidth, y_, ds::kWidth, B, kbb_, ds::kKV, false);
-    ds::gemm8(q, L.wv, ds::kWidth, ds::kKV, ds::kWidth, y_, ds::kWidth, B, vbb_, ds::kKV, false);
+    ds::gemm8(q, L.wq, y_, ds::kWidth, B, qb_, ds::kQ, false);
+    ds::gemm8(q, L.wk, y_, ds::kWidth, B, kbb_, ds::kKV, false);
+    ds::gemm8(q, L.wv, y_, ds::kWidth, B, vbb_, ds::kKV, false);
     ds::qk_prepare(q, qb_, L.q_norm, kbb_, L.k_norm, vbb_, posb_, B, L.kc, L.vc, L.cap);
     ds::block_attn(q, qb_, L.kc, L.vc, L.cap, l, pos, att_scr_, att_);
-    ds::gemm8(q, L.wo, ds::kQ, ds::kWidth, ds::kQ, att_, ds::kQ, B, x_, ds::kWidth, true);
+    ds::gemm8(q, L.wo, att_, ds::kQ, B, x_, ds::kWidth, true);
     ds::rms_rows(q, x_, L.post_norm, y_, B);
-    ds::gemm8(q, L.gate, ds::kWidth, ds::kFfn, ds::kWidth, y_, ds::kWidth, B, g_, ds::kFfn, false);
-    ds::gemm8(q, L.up, ds::kWidth, ds::kFfn, ds::kWidth, y_, ds::kWidth, B, u_, ds::kFfn, false);
+    ds::gemm8(q, L.gate, y_, ds::kWidth, B, g_, ds::kFfn, false);
+    ds::gemm8(q, L.up, y_, ds::kWidth, B, u_, ds::kFfn, false);
     ds::swiglu(q, g_, u_, static_cast<int64_t>(B) * ds::kFfn);
-    ds::gemm8(q, L.down, ds::kFfn, ds::kWidth, ds::kFfn, g_, ds::kFfn, B, x_, ds::kWidth, true);
+    ds::gemm8(q, L.down, g_, ds::kFfn, B, x_, ds::kWidth, true);
   }
   ds::rms_rows(q, x_, norm_, h_, B);
   const float *h1 = h_ + ds::kWidth;
   if (k > 0) {
     // the recurrence's context terms: W_h for every draft row at once, W_f for f at pos - 1 (columns 512.. and 2816..)
-    ds::gemm8(q, rnn_w_ + 2 * ds::kRank, ds::kRnnIn, ds::kRnn, ds::kWidth, h1, ds::kWidth, k, ctx_h_, ds::kRnn, false);
-    ds::gemm8(q, rnn_w_ + 2 * ds::kRank + ds::kWidth, ds::kRnnIn, ds::kRnn, ds::kWidth,
-              ring_ + static_cast<size_t>((pos - 1) % ds::kMarkovRing) * ds::kWidth, ds::kWidth, 1, ctx_f_, ds::kRnn, false);
+    ds::gemm8(q, w_h_, h1, ds::kWidth, k, ctx_h_, ds::kRnn, false);
+    ds::gemm8(q, w_f_, ring_ + static_cast<size_t>((pos - 1) % ds::kMarkovRing) * ds::kWidth, ds::kWidth, 1, ctx_f_, ds::kRnn, false);
     q.memcpy(w1_row_, w1_ + static_cast<size_t>(anchor) * ds::kRank, ds::kRank * sizeof(uint16_t));
     q.memset(state_, 0, ds::kRank * sizeof(float));
     const bool screen = cfg_.head_mode == DsparkHeadMode::Screen;
-    if (screen) ds::head_screen_base(q, hd_, h1, k, base_);
+    if (screen) {
+      ds::screen_quant(q, h1, ds::kWidth, k, ds::kWidth, xrec_h_);
+      ds::head_screen_base(q, hd_, xrec_h_, k, base_);
+    }
     for (int i = 0; i < k; ++i) {
       const float *st_in = state_ + (i & 1) * ds::kRank;
       float *st_out = state_ + ((i + 1) & 1) * ds::kRank;
       ds::markov_step(q, ctx_h_ + static_cast<size_t>(i) * ds::kRnn, ctx_f_, rnn_b_, rnn_w_, ds::kRnnIn, w1_row_, st_in, st_out, latent_);
       const float *hi = h1 + static_cast<size_t>(i) * ds::kWidth;
       if (screen) {
-        ds::head_screen_step(q, hd_, base_ + static_cast<size_t>(i) * hd_.tiles * 32, latent_, approx_, cand_, part_);
+        ds::screen_quant(q, latent_, ds::kRank, 1, ds::kRank, xrec_l_);
+        ds::head_screen_step(q, hd_, base_ + static_cast<size_t>(i) * hd_.tiles * 32, xrec_l_, approx_, cand_, part_);
         ds::head_rescore_pick(q, hd_, cand_, part_, hi, latent_, prev_, ids_, conf_, i, w1_, w1_row_);
       } else {
         ds::head_exact(q, hd_, hi, latent_, logits_);
