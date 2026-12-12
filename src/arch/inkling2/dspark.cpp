@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 namespace xenithium::arch::inkling2 {
 
@@ -250,5 +251,300 @@ int DsparkDepthPolicy::choose(const float *conf, int n, int room) const {
   }
   return best;
 }
+
+#if defined(SYCL_LANGUAGE_VERSION)
+// ---- the drafter on the device --------------------------------------------------------------------------------------------
+
+DsparkDeviceDrafter::~DsparkDeviceDrafter() {
+  if (q_ == nullptr) return;
+  q_->wait();
+  for (void *p : allocs_) sycl::free(p, *q_);
+}
+
+template <class T>
+T *DsparkDeviceDrafter::alloc(size_t n) {
+  T *p = sycl::malloc_device<T>(n, *q_);
+  if (p == nullptr) throw std::runtime_error("dspark: device allocation of " + std::to_string(n * sizeof(T)) + " bytes failed");
+  allocs_.push_back(p);
+  bytes_ += n * sizeof(T);
+  return p;
+}
+
+const uint16_t *DsparkDeviceDrafter::upload_bf16(const DsparkTensorView &m) {
+  const size_t n = static_cast<size_t>(m.rows) * m.cols;
+  uint16_t *d = alloc<uint16_t>(n);
+  if (m.type == ds::DType::BF16) {
+    q_->memcpy(d, m.data, n * 2).wait();
+  } else {   // a test's F32 weights: rounded as the pack would store them
+    std::vector<uint16_t> b(n);
+    for (int64_t r = 0; r < m.rows; ++r)
+      for (int64_t c = 0; c < m.cols; ++c) b[static_cast<size_t>(r * m.cols + c)] = ds::f32_to_bf16(ds::view_at(m, r, c));
+    q_->memcpy(d, b.data(), n * 2).wait();
+  }
+  return d;
+}
+
+const float *DsparkDeviceDrafter::upload_f32(const float *v, size_t n) {
+  float *d = alloc<float>(n);
+  q_->memcpy(d, v, n * sizeof(float)).wait();
+  return d;
+}
+
+bool DsparkDeviceDrafter::init(sycl::queue &q, const DsparkWeightsDesc &w, const DsparkDeviceShared &shared, const DsparkConfig &cfg,
+                               std::string &err) {
+  if (!q.is_in_order()) {
+    err = "dspark: the device drafter needs an in-order queue";
+    return false;
+  }
+  if (w.rnn_w.rows != ds::kRnn || w.rnn_w.cols != ds::kRnnIn || w.w1.cols != ds::kRank || w.out_w.rows != ds::kWidth ||
+      w.out_w.cols != ds::kRank || cfg.context <= 0 || shared.head == nullptr || shared.token_embd == nullptr) {
+    err = "dspark: the weights do not match the Inkling 2 Mini drafter geometry";
+    return false;
+  }
+  q_ = &q;
+  cfg_ = cfg;
+  shared_ = shared;
+  try {
+    float coeff[ds::kMixes * ds::kTaps];
+    ds::fuse_coeffs(w.fuse_weight, coeff);
+    coeff_ = upload_f32(coeff, ds::kMixes * ds::kTaps);
+    const float *gam[ds::kMixes];
+    for (int l = 0; l < ds::kLayers; ++l) {
+      const DsparkLayerDesc &d = w.layer[static_cast<size_t>(l)];
+      Layer &L = L_[static_cast<size_t>(l)];
+      L.wq = upload_bf16(d.wq);
+      L.wk = upload_bf16(d.wk);
+      L.wv = upload_bf16(d.wv);
+      L.wo = upload_bf16(d.wo);
+      L.gate = upload_bf16(d.gate);
+      L.up = upload_bf16(d.up);
+      L.down = upload_bf16(d.down);
+      L.k_ctx = upload_bf16(d.k_ctx);
+      L.v_ctx = upload_bf16(d.v_ctx);
+      L.attn_norm = upload_f32(d.attn_norm, ds::kWidth);
+      L.post_norm = upload_f32(d.post_norm, ds::kWidth);
+      gam[l] = upload_f32(d.dflare_norm, ds::kWidth);
+      L.q_norm = upload_f32(d.q_norm, ds::kHeadDim);
+      L.k_norm = upload_f32(d.k_norm, ds::kHeadDim);
+      L.k_ctx_norm = upload_f32(d.k_ctx_norm, ds::kHeadDim);
+      L.cap = l == 1 ? cfg.context + ds::kBlock : ds::kLocalCells;
+      L.kc = alloc<sycl::half>(static_cast<size_t>(L.cap) * ds::kKV);
+      L.vc = alloc<sycl::half>(static_cast<size_t>(L.cap) * ds::kKV);
+    }
+    gam[3] = upload_f32(w.markov_dflare_norm, ds::kWidth);
+    gamma_ = alloc<const float *>(ds::kMixes);
+    q.memcpy(gamma_, gam, sizeof(gam)).wait();
+    norm_ = upload_f32(w.norm, ds::kWidth);
+    mask_ = upload_f32(w.mask_embed, ds::kWidth);
+    rnn_w_ = upload_bf16(w.rnn_w);
+    rnn_b_ = upload_f32(w.rnn_b, ds::kRnn);
+    DsparkTensorView w1 = w.w1;
+    w1.rows = cfg.n_vocab;
+    w1_ = upload_bf16(w1);
+    const uint16_t *out_w = upload_bf16(w.out_w);
+    const float *out_b = upload_f32(w.out_b, ds::kWidth);
+
+    const int64_t V = cfg.n_vocab, tiles = (V + 31) / 32, rows = tiles * 32;
+    hd_.head = shared.head;
+    hd_.head_type = shared.head_type;
+    hd_.n_vocab = V;
+    hd_.tiles = tiles;
+    uint8_t *fold = alloc<uint8_t>(static_cast<size_t>(V) * (ds::kRank / 32) * ds::kQ8Block);
+    float *fold_b = alloc<float>(static_cast<size_t>(V));
+    ds::fold(q, shared.head, shared.head_type, V, out_w, out_b, fold, fold_b);
+    hd_.fold = fold;
+    hd_.fold_b = fold_b;
+    if (cfg.head_mode == DsparkHeadMode::Screen) {
+      uint8_t *hc = alloc<uint8_t>(static_cast<size_t>(rows) * (ds::kWidth / 32) * 8);
+      uint16_t *hs = alloc<uint16_t>(static_cast<size_t>(rows) * (ds::kWidth / 32));
+      uint8_t *fc = alloc<uint8_t>(static_cast<size_t>(rows) * (ds::kRank / 32) * 8);
+      uint16_t *fs = alloc<uint16_t>(static_cast<size_t>(rows) * (ds::kRank / 32));
+      ds::screen_pack(q, shared.head, shared.head_type, V, ds::kWidth, hc, hs);
+      ds::screen_pack(q, fold, ds::DType::Q8_0, V, ds::kRank, fc, fs);
+      hd_.head_codes = hc;
+      hd_.head_scales = hs;
+      hd_.fold_codes = fc;
+      hd_.fold_scales = fs;
+      base_ = alloc<float>(static_cast<size_t>(ds::kMaxDrafts) * rows);
+      approx_ = alloc<float>(static_cast<size_t>(rows));
+      cand_ = alloc<ds::float2_t>(static_cast<size_t>(tiles) * ds::kScreenKeep);
+      part_ = alloc<ds::float2_t>(static_cast<size_t>(tiles));
+    } else {
+      logits_ = alloc<float>(static_cast<size_t>(V));
+    }
+    constexpr size_t B = ds::kBlock;
+    ring_ = alloc<float>(static_cast<size_t>(ds::kMarkovRing) * ds::kWidth);
+    mix_ = alloc<float>(3 * B * ds::kWidth);
+    kb_ = alloc<float>(B * ds::kKV);
+    vb_ = alloc<float>(B * ds::kKV);
+    x_ = alloc<float>(B * ds::kWidth);
+    y_ = alloc<float>(B * ds::kWidth);
+    h_ = alloc<float>(B * ds::kWidth);
+    qb_ = alloc<float>(B * ds::kQ);
+    att_ = alloc<float>(B * ds::kQ);
+    kbb_ = alloc<float>(B * ds::kKV);
+    vbb_ = alloc<float>(B * ds::kKV);
+    g_ = alloc<float>(B * ds::kFfn);
+    u_ = alloc<float>(B * ds::kFfn);
+    att_scr_ = alloc<float>(ds::block_attn_scratch_floats(cfg.context + ds::kBlock));
+    ctx_h_ = alloc<float>(static_cast<size_t>(ds::kMaxDrafts) * ds::kRnn);
+    ctx_f_ = alloc<float>(ds::kRnn);
+    state_ = alloc<float>(2 * ds::kRank);
+    latent_ = alloc<float>(ds::kRank);
+    pos_ = alloc<int32_t>(B);
+    posb_ = alloc<int32_t>(B);
+    prev_ = alloc<int32_t>(1);
+    ids_ = alloc<int32_t>(ds::kMaxDrafts);
+    conf_ = alloc<float>(ds::kMaxDrafts);
+    w1_row_ = alloc<uint16_t>(ds::kRank);
+    ids_h_ = sycl::malloc_host<int32_t>(ds::kMaxDrafts, q);
+    conf_h_ = sycl::malloc_host<float>(ds::kMaxDrafts, q);
+    allocs_.push_back(ids_h_);
+    allocs_.push_back(conf_h_);
+    q.memset(ring_, 0, static_cast<size_t>(ds::kMarkovRing) * ds::kWidth * sizeof(float));
+    q.wait();
+  } catch (const std::exception &e) {
+    err = e.what();
+    return false;
+  }
+  hi_ = 0;
+  return true;
+}
+
+void DsparkDeviceDrafter::commit(const float *taps, int64_t tap_stride, int rows, int64_t pos0) {
+  sycl::queue &q = *q_;
+  for (int c = 0; c < rows; c += ds::kBlock) {
+    const int n = std::min(ds::kBlock, rows - c);
+    ds::iota_pos(q, pos_, pos0 + c, n);
+    ds::mix(q, taps + static_cast<int64_t>(c) * ds::kWidth, tap_stride, n, coeff_, gamma_, mix_,
+            static_cast<int64_t>(ds::kBlock) * ds::kWidth, pos_, ring_, ds::kMarkovRing);
+    for (int j = 0; j < ds::kLayers; ++j) {
+      const Layer &L = L_[static_cast<size_t>(j)];
+      const float *m = mix_ + static_cast<size_t>(j) * ds::kBlock * ds::kWidth;
+      ds::gemm8(q, L.k_ctx, ds::kWidth, ds::kKV, ds::kWidth, m, ds::kWidth, n, kb_, ds::kKV, false);
+      ds::gemm8(q, L.v_ctx, ds::kWidth, ds::kKV, ds::kWidth, m, ds::kWidth, n, vb_, ds::kKV, false);
+      ds::qk_prepare(q, nullptr, nullptr, kb_, L.k_ctx_norm, vb_, pos_, n, L.kc, L.vc, L.cap);
+    }
+  }
+  hi_ = pos0 + rows;
+}
+
+bool DsparkDeviceDrafter::run_draft(int32_t anchor, int64_t pos, int k, DsparkDraftResult &out, bool want_h, std::string &err) {
+  if (k < 0 || k > ds::kMaxDrafts) {
+    err = "dspark: 0 to 7 drafts";
+    return false;
+  }
+  if (pos < 1 || pos > hi_ || pos - 1 < hi_ - ds::kMarkovRing || pos > cfg_.context) {
+    err = "dspark: the features before the block are not committed";
+    return false;
+  }
+  sycl::queue &q = *q_;
+  constexpr int B = ds::kBlock;
+  ds::block_inputs(q, shared_.token_embd, anchor, shared_.token_embd_norm, mask_, x_);
+  ds::iota_pos(q, posb_, pos, B);
+  for (int l = 0; l < ds::kLayers; ++l) {
+    const Layer &L = L_[static_cast<size_t>(l)];
+    ds::rms_rows(q, x_, L.attn_norm, y_, B);
+    ds::gemm8(q, L.wq, ds::kWidth, ds::kQ, ds::kWidth, y_, ds::kWidth, B, qb_, ds::kQ, false);
+    ds::gemm8(q, L.wk, ds::kWidth, ds::kKV, ds::kWidth, y_, ds::kWidth, B, kbb_, ds::kKV, false);
+    ds::gemm8(q, L.wv, ds::kWidth, ds::kKV, ds::kWidth, y_, ds::kWidth, B, vbb_, ds::kKV, false);
+    ds::qk_prepare(q, qb_, L.q_norm, kbb_, L.k_norm, vbb_, posb_, B, L.kc, L.vc, L.cap);
+    ds::block_attn(q, qb_, L.kc, L.vc, L.cap, l, pos, att_scr_, att_);
+    ds::gemm8(q, L.wo, ds::kQ, ds::kWidth, ds::kQ, att_, ds::kQ, B, x_, ds::kWidth, true);
+    ds::rms_rows(q, x_, L.post_norm, y_, B);
+    ds::gemm8(q, L.gate, ds::kWidth, ds::kFfn, ds::kWidth, y_, ds::kWidth, B, g_, ds::kFfn, false);
+    ds::gemm8(q, L.up, ds::kWidth, ds::kFfn, ds::kWidth, y_, ds::kWidth, B, u_, ds::kFfn, false);
+    ds::swiglu(q, g_, u_, static_cast<int64_t>(B) * ds::kFfn);
+    ds::gemm8(q, L.down, ds::kFfn, ds::kWidth, ds::kFfn, g_, ds::kFfn, B, x_, ds::kWidth, true);
+  }
+  ds::rms_rows(q, x_, norm_, h_, B);
+  const float *h1 = h_ + ds::kWidth;
+  if (k > 0) {
+    // the recurrence's context terms: W_h for every draft row at once, W_f for f at pos - 1 (columns 512.. and 2816..)
+    ds::gemm8(q, rnn_w_ + 2 * ds::kRank, ds::kRnnIn, ds::kRnn, ds::kWidth, h1, ds::kWidth, k, ctx_h_, ds::kRnn, false);
+    ds::gemm8(q, rnn_w_ + 2 * ds::kRank + ds::kWidth, ds::kRnnIn, ds::kRnn, ds::kWidth,
+              ring_ + static_cast<size_t>((pos - 1) % ds::kMarkovRing) * ds::kWidth, ds::kWidth, 1, ctx_f_, ds::kRnn, false);
+    q.memcpy(w1_row_, w1_ + static_cast<size_t>(anchor) * ds::kRank, ds::kRank * sizeof(uint16_t));
+    q.memset(state_, 0, ds::kRank * sizeof(float));
+    const bool screen = cfg_.head_mode == DsparkHeadMode::Screen;
+    if (screen) ds::head_screen_base(q, hd_, h1, k, base_);
+    for (int i = 0; i < k; ++i) {
+      const float *st_in = state_ + (i & 1) * ds::kRank;
+      float *st_out = state_ + ((i + 1) & 1) * ds::kRank;
+      ds::markov_step(q, ctx_h_ + static_cast<size_t>(i) * ds::kRnn, ctx_f_, rnn_b_, rnn_w_, ds::kRnnIn, w1_row_, st_in, st_out, latent_);
+      const float *hi = h1 + static_cast<size_t>(i) * ds::kWidth;
+      if (screen) {
+        ds::head_screen_step(q, hd_, base_ + static_cast<size_t>(i) * hd_.tiles * 32, latent_, approx_, cand_, part_);
+        ds::head_rescore_pick(q, hd_, cand_, part_, hi, latent_, prev_, ids_, conf_, i, w1_, w1_row_);
+      } else {
+        ds::head_exact(q, hd_, hi, latent_, logits_);
+        ds::head_pick(q, logits_, hd_.n_vocab, prev_, ids_, conf_, i, w1_, w1_row_);
+      }
+    }
+    q.memcpy(ids_h_, ids_, sizeof(int32_t) * k);
+    q.memcpy(conf_h_, conf_, sizeof(float) * k);
+  }
+  if (want_h) {
+    out.h.resize(static_cast<size_t>(ds::kMaxDrafts) * ds::kWidth);
+    q.memcpy(out.h.data(), h1, out.h.size() * sizeof(float));
+  }
+  q.wait();   // the one host sync of a draft
+  out.n = k;
+  for (int i = 0; i < k; ++i) {
+    out.ids[static_cast<size_t>(i)] = ids_h_[i];
+    out.conf[static_cast<size_t>(i)] = conf_h_[i];
+  }
+  return true;
+}
+
+bool DsparkDeviceDrafter::draft(int32_t anchor, int64_t pos, int k, DsparkDraftResult &out, std::string &err) {
+  try {
+    return run_draft(anchor, pos, k, out, false, err);
+  } catch (const sycl::exception &e) {
+    err = std::string("dspark: ") + e.what();
+    return false;
+  }
+}
+
+bool DsparkDeviceDrafter::commit_and_draft(const float *taps, int64_t tap_stride, int rows, int64_t pos0, int32_t anchor, int k,
+                                           DsparkDraftResult &out, std::string &err) {
+  commit(taps, tap_stride, rows, pos0);
+  return draft(anchor, pos0 + rows, k, out, err);
+}
+
+DsparkDeviceDrafter::Check DsparkDeviceDrafter::verify_against_host(DsparkHostDrafter &host, const float *const taps_host[ds::kTaps],
+                                                                    int rows, int64_t pos0, int32_t anchor, int k) {
+  Check c;
+  const int64_t stride = static_cast<int64_t>(rows) * ds::kWidth;
+  float *taps = sycl::malloc_device<float>(static_cast<size_t>(ds::kTaps) * stride, *q_);
+  for (int i = 0; i < ds::kTaps; ++i) q_->memcpy(taps + i * stride, taps_host[i], static_cast<size_t>(stride) * sizeof(float));
+  DsparkDraftResult dev, ref;
+  commit(taps, stride, rows, pos0);
+  host.commit(taps_host, rows, pos0);
+  std::string err;
+  try {
+    if (!run_draft(anchor, pos0 + rows, k, dev, true, err)) c.err = err;
+  } catch (const sycl::exception &e) {
+    c.err = e.what();
+  }
+  sycl::free(taps, *q_);
+  if (!c.err.empty()) return c;
+  if (!host.draft(anchor, pos0 + rows, k, ref, err)) {
+    c.err = err;
+    return c;
+  }
+  c.n = k;
+  while (c.ids_equal < k && dev.ids[static_cast<size_t>(c.ids_equal)] == ref.ids[static_cast<size_t>(c.ids_equal)]) ++c.ids_equal;
+  for (int i = 0; i < c.ids_equal; ++i)
+    c.max_conf_diff = std::max(c.max_conf_diff, std::fabs(dev.conf[static_cast<size_t>(i)] - ref.conf[static_cast<size_t>(i)]));
+  float hmax = 0.f, dmax = 0.f;
+  for (size_t i = 0; i < ref.h.size(); ++i) {
+    hmax = std::max(hmax, std::fabs(ref.h[i]));
+    dmax = std::max(dmax, std::fabs(dev.h[i] - ref.h[i]));
+  }
+  c.max_h_rel = hmax > 0.f ? dmax / hmax : dmax;
+  return c;
+}
+#endif
 
 }  // namespace xenithium::arch::inkling2

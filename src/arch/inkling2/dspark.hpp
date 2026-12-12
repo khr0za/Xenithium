@@ -6,6 +6,7 @@
 // fills a DsparkWeightsDesc with views of the pack's dspark.* tensors and the target's head and embedding.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -49,9 +50,9 @@ struct DsparkConfig {
   int64_t context = 0;      // target positions; the global draft cache holds context + 8 cells
   int64_t n_vocab = 200058;
   DsparkHeadMode head_mode = DsparkHeadMode::Exhaustive;
-  int screen_keep = 5;
-  int screen_max = 64;
-  float screen_margin = 4.f;
+  int screen_keep = 4;         // Basalt px::kPer
+  int screen_max = 64;         // px::kMaxCand
+  float screen_margin = 5.f;   // px::kDelta
 };
 
 struct DsparkDraftResult {
@@ -140,5 +141,84 @@ class DsparkDepthPolicy {
   double draft_ = 0.0;
   std::array<double, ds::kMaxDrafts> pred_{}, seen_{};   // EWMA of confidence and of acceptance, by depth
 };
+
+#if defined(SYCL_LANGUAGE_VERSION)
+/// What the drafter reads from the target on the device: its output head H [n_vocab][kWidth] (BF16 or Q8_0) and its BF16
+/// embedding rows with the embedding norm (F32 [kWidth]).
+struct DsparkDeviceShared {
+  const void *head = nullptr;
+  ds::DType head_type = ds::DType::Q8_0;
+  const uint16_t *token_embd = nullptr;
+  const float *token_embd_norm = nullptr;
+};
+
+/// The drafter on one card. The queue must be in order: every launch follows the previous one, and draft() reads back
+/// once (the 7 ids and confidences) at its end. The pack stores every dspark.* matrix in BF16 and the vectors in F32
+/// (Inkling-2-Mini-NVFP4-q8.basalt's manifest); init() uploads BF16 views as they are and rounds F32 matrix views to BF16.
+class DsparkDeviceDrafter {
+ public:
+  ~DsparkDeviceDrafter();
+  /// `w`: host views of the dspark.* tensors (its head and token_embd are not read). Builds F, b_F and, in Screen mode,
+  /// the 2-bit copies of H and F on the device.
+  bool init(sycl::queue &q, const DsparkWeightsDesc &w, const DsparkDeviceShared &shared, const DsparkConfig &cfg, std::string &err);
+  /// Step 1 on the device: taps (device) holds 4 slices of tap_stride floats, each `rows` contiguous kWidth rows.
+  void commit(const float *taps, int64_t tap_stride, int rows, int64_t pos0);
+  void rollback(int64_t end) { hi_ = std::min(hi_, end); }
+  /// Steps 2-4 on the device for the anchor at `pos`; one host readback at the end.
+  bool draft(int32_t anchor, int64_t pos, int k, DsparkDraftResult &out, std::string &err);
+  /// commit() of the rows the target just ran, then draft() at pos0 + rows.
+  bool commit_and_draft(const float *taps, int64_t tap_stride, int rows, int64_t pos0, int32_t anchor, int k, DsparkDraftResult &out,
+                        std::string &err);
+
+  /// The device path against the host reference on the same inputs (`host` initialized from the same weights, and the same
+  /// head and embedding as `shared`). For Step 4 on a card: commits `rows` host tap rows to both, drafts k at pos0 + rows.
+  struct Check {
+    int n = 0;
+    int ids_equal = 0;          // drafts equal to the host's, a prefix count
+    float max_conf_diff = 0.f;
+    float max_h_rel = 0.f;      // block rows 1..7, max |device - host| / max |host|
+    std::string err;
+  };
+  Check verify_against_host(DsparkHostDrafter &host, const float *const taps_host[ds::kTaps], int rows, int64_t pos0, int32_t anchor,
+                            int k);
+  uint64_t device_bytes() const { return bytes_; }
+
+ private:
+  template <class T>
+  T *alloc(size_t n);
+  const uint16_t *upload_bf16(const DsparkTensorView &m);
+  const float *upload_f32(const float *v, size_t n);
+  bool run_draft(int32_t anchor, int64_t pos, int k, DsparkDraftResult &out, bool want_h, std::string &err);
+
+  struct Layer {
+    const uint16_t *wq, *wk, *wv, *wo, *gate, *up, *down, *k_ctx, *v_ctx;
+    const float *attn_norm, *post_norm, *q_norm, *k_norm, *k_ctx_norm;
+    sycl::half *kc = nullptr, *vc = nullptr;
+    int64_t cap = 0;
+  };
+  sycl::queue *q_ = nullptr;
+  DsparkConfig cfg_;
+  DsparkDeviceShared shared_;
+  std::array<Layer, ds::kLayers> L_{};
+  const float *coeff_ = nullptr, *norm_ = nullptr, *mask_ = nullptr, *rnn_b_ = nullptr;
+  const float **gamma_ = nullptr;
+  const uint16_t *rnn_w_ = nullptr, *w1_ = nullptr;
+  ds::DsHeadDev hd_;
+  float *ring_ = nullptr, *mix_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
+  float *x_ = nullptr, *y_ = nullptr, *qb_ = nullptr, *kbb_ = nullptr, *vbb_ = nullptr, *att_ = nullptr, *g_ = nullptr, *u_ = nullptr,
+        *h_ = nullptr, *att_scr_ = nullptr;
+  float *ctx_h_ = nullptr, *ctx_f_ = nullptr, *state_ = nullptr, *latent_ = nullptr, *logits_ = nullptr, *base_ = nullptr,
+        *approx_ = nullptr;
+  ds::float2_t *cand_ = nullptr, *part_ = nullptr;
+  int32_t *pos_ = nullptr, *posb_ = nullptr, *prev_ = nullptr, *ids_ = nullptr;
+  float *conf_ = nullptr;
+  uint16_t *w1_row_ = nullptr;
+  int32_t *ids_h_ = nullptr;   // pinned host
+  float *conf_h_ = nullptr;
+  std::vector<void *> allocs_;
+  uint64_t bytes_ = 0;
+  int64_t hi_ = 0;
+};
+#endif
 
 }  // namespace xenithium::arch::inkling2

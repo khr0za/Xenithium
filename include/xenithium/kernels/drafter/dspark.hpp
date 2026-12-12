@@ -61,11 +61,13 @@ struct DsparkTensorView {
   bool empty() const { return data == nullptr; }
 };
 
-/// The 2-bit screen copy of a Q8_0 matrix: rows in tile-transposed order (copy row r is token (r % 32) * tiles + r / 32),
-/// for each row and 32-wide group one FP16 scale and 8 bytes of 2-bit codes. A weight is scale * (code - 1.5).
+/// The 2-bit screen copy of a matrix (Basalt head_proxy.cuh's levels and scale fit, its own layout): rows in
+/// tile-transposed order (copy row r is token (r % 32) * tiles + r / 32), group-major so adjacent rows are adjacent in
+/// memory. Each 32-wide group has one FP16 scale and 8 bytes of 2-bit codes (weight l at bits 2 (l % 4) of byte l / 4).
+/// A weight is scale * (code - 1.5).
 struct DsparkScreen {
-  std::vector<uint8_t> codes;    // [tiles * 32][cols / 32][8]
-  std::vector<uint16_t> scales;  // [tiles * 32][cols / 32], FP16 bits
+  std::vector<uint8_t> codes;    // [cols / 32][tiles * 32][8]
+  std::vector<uint16_t> scales;  // [cols / 32][tiles * 32], FP16 bits
   int64_t n_rows = 0;
   int64_t tiles = 0;
   int cols = 0;
@@ -118,9 +120,9 @@ struct DsparkHeadArgs {
   float cap = kSoftcap;
   const DsparkScreen *head_sc = nullptr;   // the screen copies (screen mode only)
   const DsparkScreen *fold_sc = nullptr;
-  int screen_keep = 5;     // best rows kept per tile of 32
-  int screen_max = 64;     // most candidates rescored
-  float screen_margin = 4.f;   // rescore rows within this many logits of the best approximate one
+  int screen_keep = 4;         // best rows kept per tile of 32 (Basalt px::kPer)
+  int screen_max = 64;         // most candidates rescored (px::kMaxCand)
+  float screen_margin = 5.f;   // rescore rows within this of the best approximate score (px::kDelta)
 };
 
 struct DsparkPick {
@@ -133,48 +135,87 @@ struct DsparkPick {
 float head_logit_ref(const DsparkHeadArgs &a, int64_t v, const float *h, const float *latent);
 /// Exhaustive head: every row's logit, the lowest-ID argmax and its exact softmax probability. `logits` may be null.
 DsparkPick head_exact_ref(const DsparkHeadArgs &a, const float *h, const float *latent, float *logits);
-/// Screen head: 2-bit approximate scores of every row, the best `screen_keep` of each tile, candidates within the
-/// approximate margin rescored exactly, the lowest-ID exact maximum picked. The confidence uses the approximate softmax
-/// sum with the rescored rows made exact.
+/// Screen head (Basalt px::collect and px::pick): 2-bit approximate scores of every row, the best `screen_keep` of each
+/// tile, those within `screen_margin` of the best (over `screen_max`: the best `screen_max` by approximate score) rescored
+/// exactly, the lowest-ID exact maximum picked. The confidence is 1 / max(1, the approximate softmax sum relative to the
+/// pick with the rescored rows made exact).
 DsparkPick head_screen_ref(const DsparkHeadArgs &a, const float *h, const float *latent);
 /// The screen copy of a Q8_0 (or any type) matrix.
 DsparkScreen screen_pack(const DsparkTensorView &m);
 
 #if defined(SYCL_LANGUAGE_VERSION)
 // ---- the B70 launchers (USM device pointers, FP32 activations unless named) ------------------------------------------------
+constexpr int kScreenKeep = 4;
+constexpr int kScreenMaxCand = 64;
+constexpr float kScreenDelta = 5.f;
+using float2_t = sycl::float2;
+
+/// The draft head on the device. head: the target's H [n_vocab][kWidth], BF16 or Q8_0. fold: F Q8_0 [n_vocab][kRank].
+/// The screen copies are group-major (DsparkScreen's layout) over tiles * 32 copy rows.
+struct DsHeadDev {
+  const void *head = nullptr;
+  DType head_type = DType::Q8_0;
+  const uint8_t *fold = nullptr;
+  const float *fold_b = nullptr;
+  int64_t n_vocab = 0;
+  int64_t tiles = 0;
+  float cap = kSoftcap;
+  const uint8_t *head_codes = nullptr, *fold_codes = nullptr;
+  const uint16_t *head_scales = nullptr, *fold_scales = nullptr;
+};
+
 /// Row r, mix j (grid rows x 4, ESIMD): j < 3 into out[j][r], j == 3 into the Markov ring at pos[r] % ring.
 sycl::event mix(sycl::queue &q, const float *tap, int64_t tap_stride, int rows, const float *coeff /*[4][4]*/,
                 const float *const *gamma /*device array of 4*/, float *out, int64_t out_stride, const int32_t *pos, float *ring,
                 int ring_cap);
+/// out[r][n] (+)= W[n] . x[r] for rows <= 8: BF16 W with row stride ld (a column slice when ld > k), a sub-group per output
+/// row, each weight read once for all rows.
+sycl::event gemm8(sycl::queue &q, const uint16_t *w, int64_t ld, int n_out, int k, const float *x, int64_t x_stride, int rows,
+                  float *out, int64_t out_stride, bool accumulate);
+/// out[r] = w * RMS(x[r]) over kWidth, eps 1e-6.
+sycl::event rms_rows(sycl::queue &q, const float *x, const float *w, float *out, int rows);
+/// gate = SiLU(gate) * up.
+sycl::event swiglu(sycl::queue &q, float *gate, const float *up, int64_t n);
+/// Block rows: row 0 = embd_norm * RMS(bf16 embd[anchor]), rows 1..7 = mask.
+sycl::event block_inputs(sycl::queue &q, const uint16_t *embd, int32_t anchor, const float *embd_norm, const float *mask, float *x);
+/// pos[i] = pos0 + i.
+sycl::event iota_pos(sycl::queue &q, int32_t *pos, int64_t pos0, int rows);
 /// Per-head learned RMS, NeoX RoPE (theta 1e6) and FP16 store of K and V for `rows` rows at pos[r] into cell pos % cap.
 /// q may be null (context K/V). With q: q heads normed and rotated in place.
 sycl::event qk_prepare(sycl::queue &q, float *qv, const float *q_norm, float *k, const float *k_norm, const float *v,
                        const int32_t *pos, int rows, sycl::half *k_cache, sycl::half *v_cache, int64_t cap);
-/// The block attention of one layer for the 8 rows at `pos` (out [8][kQ]).
+/// Scratch floats block_attn needs for a layer whose rows see up to `max_keys` keys.
+size_t block_attn_scratch_floats(int64_t max_keys);
+/// The block attention of one layer for the 8 rows at `pos` (out [8][kQ]): a work-group per (KV head, 256-key split)
+/// shares each key across its 3 query heads and 8 rows, then a log-sum-exp merge.
 sycl::event block_attn(sycl::queue &q, const float *qv, const sycl::half *k_cache, const sycl::half *v_cache, int64_t cap, int layer,
-                       int64_t pos, float *out);
-/// One Markov step (ESIMD): ctx [kRnn], w_sp BF16 [kRnn][2 kRank], w1_row BF16 [kRank]; state_in -> state_out, latent.
-sycl::event markov_step(sycl::queue &q, const float *ctx, const uint16_t *w_sp, const uint16_t *w1_row, const float *state_in,
-                        float *state_out, float *latent);
-/// Exhaustive head logits into logits[n_vocab] (H, F Q8_0, a work-group per 8 rows).
-sycl::event head_exact(sycl::queue &q, const uint8_t *head_q8, const uint8_t *fold_q8, const float *fold_b, int64_t n_vocab, float cap,
-                       const float *h, const float *latent, float *logits);
+                       int64_t pos, float *scratch, float *out);
+/// One Markov step (ESIMD): r = ctx_h + ctx_f + bias + W_sp [state ; w1_row], W_sp BF16 rows of stride ld (the RNN matrix's
+/// first 512 columns), w1_row BF16 [kRank]; state_in -> state_out, latent.
+sycl::event markov_step(sycl::queue &q, const float *ctx_h, const float *ctx_f, const float *bias, const uint16_t *w_sp, int64_t ld,
+                        const uint16_t *w1_row, const float *state_in, float *state_out, float *latent);
+/// Exhaustive head logits into logits[n_vocab], a sub-group per row.
+sycl::event head_exact(sycl::queue &q, const DsHeadDev &hd, const float *h, const float *latent, float *logits);
 /// The pick over logits[n_vocab] in one work-group: lowest-ID argmax, its exact probability, and the pick's w1 row copied
-/// for the next step. Every work-item reads the pick from the group broadcast, never from *prev (Basalt ee91017).
+/// for the next step. Every work-item reads the pick from the group reduction, never from *prev (Basalt ee91017).
 sycl::event head_pick(sycl::queue &q, const float *logits, int64_t n_vocab, int32_t *prev, int32_t *ids, float *conf, int i,
                       const uint16_t *w1, uint16_t *w1_row);
-/// 2-bit screen scores of every copy row: approx[r] = cap tanh((H~[r].h + F~[r].latent + b_F[tok]) / cap).
-sycl::event head_screen(sycl::queue &q, const uint8_t *head_codes, const uint16_t *head_scales, const uint8_t *fold_codes,
-                        const uint16_t *fold_scales, const float *fold_b, int64_t n_vocab, int64_t tiles, float cap, const float *h,
-                        const float *latent, float *approx);
-/// Rescore the screen's candidates exactly and pick: per tile the best `keep` rows of approx, those within `margin` of the
-/// best rescored (the margin halved until at most kScreenMaxCand remain), the lowest-ID exact best is the pick. The pick's w1 row is copied by all lanes
-/// from the broadcast pick (Basalt ee91017).
-constexpr int kScreenMaxCand = 64;
-sycl::event head_rescore_pick(sycl::queue &q, const float *approx, int64_t n_vocab, int64_t tiles, int keep, float margin,
-                              const uint8_t *head_q8, const uint8_t *fold_q8, const float *fold_b, float cap, const float *h,
-                              const float *latent, int32_t *prev, int32_t *ids, float *conf, int i, const uint16_t *w1,
-                              uint16_t *w1_row);
+/// The screen's head term for `rows` draft rows in one pass over the head copy: base[i][r] = H~[r] . h[i].
+sycl::event head_screen_base(sycl::queue &q, const DsHeadDev &hd, const float *h, int rows, float *base);
+/// One draft's screen: approx[r] = cap tanh((base_i[r] + F~[r] . latent + b_F[tok]) / cap); per tile of 32 (a sub-group)
+/// its best kScreenKeep rows into cand[tile][k] = (score, copy row bits) and (max, sum exp) into part[tile].
+sycl::event head_screen_step(sycl::queue &q, const DsHeadDev &hd, const float *base_i, const float *latent, float *approx,
+                             float2_t *cand, float2_t *part);
+/// Basalt px::collect + pick in one work-group: candidates within kScreenDelta of the best (over kScreenMaxCand: the best
+/// kScreenMaxCand by approximate score, radix-selected), rescored exactly, the lowest-ID exact best is the pick, its
+/// probability 1 / max(1, sum). All items copy the pick's w1 row from the group's reduction (Basalt ee91017).
+sycl::event head_rescore_pick(sycl::queue &q, const DsHeadDev &hd, const float2_t *cand, const float2_t *part, const float *h,
+                              const float *latent, int32_t *prev, int32_t *ids, float *conf, int i, const uint16_t *w1, uint16_t *w1_row);
+/// Once at load: F = H x out_w (BF16 [kWidth][kRank]) as Q8_0 and b_F = H x out_b, a work-group per vocabulary row.
+sycl::event fold(sycl::queue &q, const void *head, DType head_type, int64_t n_vocab, const uint16_t *out_w, const float *out_b,
+                 uint8_t *fold_q8, float *fold_b);
+/// Once at load: the 2-bit screen copy of a BF16 or Q8_0 matrix (DsparkScreen's layout and Basalt's scale fit).
+sycl::event screen_pack(sycl::queue &q, const void *m, DType type, int64_t n_rows, int cols, uint8_t *codes, uint16_t *scales);
 #endif
 
 }  // namespace xenithium::kernels::dspark
