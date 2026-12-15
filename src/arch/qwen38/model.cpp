@@ -68,6 +68,7 @@ double onednn_cap_gib(const load::DenseStore &dense, int cards) {
     dense.max_i8(c, &b, &r, {"lm_head"});
     mb = std::max(mb, b);
   }
+  if (mb == 0) return 0;
   k::pf_dense_set_onednn_cap(mb);
   return static_cast<double>(k::onednn_dense_scratch_bytes(mb)) / kGiB;
 }
@@ -169,6 +170,7 @@ int to_bf16(std::vector<model::DenseSpec> &plan, const std::vector<std::string> 
 // The arch's plan stores in_proj_qkv as int8 (DeployParams' default dense bytes); dense_plan_of's overrides, in its
 // order, are the only way it leaves int8.
 bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt) {
+  if (opt.dense_bytes != 1) return false;
   for (int l = 0; l < cfg.layers; ++l) {
     if (cfg.full_attention[static_cast<size_t>(l)]) continue;
     const std::string name = std::string(kPrefix) + "layers." + std::to_string(l) + ".linear_attn.in_proj_qkv.weight";
@@ -178,12 +180,14 @@ bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt) {
 }
 
 DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt, int cards) {
+  if (opt.dense_bytes != 1 && opt.dense_bytes != 2) throw std::invalid_argument("qwen38 model: dense_bytes must be 1 or 2");
   model::DeployParams p;
   p.cards = cards;
   p.context = slot_capacity(opt);
   p.kv_shard = opt.kv_split == k::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   p.kv_bytes = opt.kv == k::QsaKv::bf16 ? 2 : 1;
   p.kv_v4 = k::qsa_kv_v4(opt.kv);
+  p.dense_bytes = opt.dense_bytes;
   DensePlan out{.specs = arch.dense_plan(ck, p)};
   auto &plan = out.specs;
   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
@@ -488,7 +492,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.pf.hc.s = static_cast<bf16 *>(dev(pz.hc_s));
       K.pf.hc.gate = static_cast<float *>(dev(pz.hc_gate));
       K.pf.hc.part = static_cast<float *>(dev(pz.hc_part));  // (with the MTP drafter also its prompt pass's front output)
-      if (opt.prefill_dense_a8) {  // one W8A8 scratch per card, sized for the widest input (the HC down's S x hidden)
+      if (opt.prefill_dense_a8 && opt.dense_bytes == 1) {  // one W8A8 scratch per card, sized for the widest input (the HC down's S x hidden)
         K.pf.a8.q = static_cast<int8_t *>(dev(pz.a8_q));
         K.pf.a8.s = static_cast<float *>(dev(pz.a8_s));
         K.pf.a8.row = opt.prefill_dense_a8_row;

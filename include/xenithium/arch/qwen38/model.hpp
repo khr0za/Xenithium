@@ -192,6 +192,7 @@ struct ModelOptions {
     int spin_us = 20000;          // the pool spins this long after a request before it naps
   } moe_cpu;
   // Numerics switches, for KL against the shipped path:
+  int dense_bytes = 1;  // dense trunk and lm_head precision: 1 = per-row int8 (default), 2 = bf16
   std::vector<std::string> bf16_tensors;  // int8 plan matrices whose name contains one of these load as bf16
   // Int8 plan matrices whose name contains one of these load as int4 g128 by RTN from the BF16 checkpoint
   // (DenseSpec::Store::w4r); consumers with a W4 path only (the GDN in_proj_qkv | z and out_proj: gdn_decode / gdn_rows

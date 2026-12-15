@@ -555,6 +555,13 @@ sycl::event launch_a8(sycl::queue &q, const Args &A, const int8_t *aq, const flo
         for (int j = 0; j < KB; ++j) {
           const int g = s * KB + j;
           if (g >= G || m0 >= a.m) break;
+          constexpr auto spf = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+          esimd::prefetch<float, MB>(as + static_cast<size_t>(g) * lds + m0, spf);
+#pragma unroll
+          for (int t = 0; t < NT; ++t) {
+            const int tt = tile_ok(cl, t) ? tile_of(cl, t) : tiles_all - 1;
+            esimd::prefetch<uint32_t, kW / 2>(reinterpret_cast<const uint32_t *>(a.s + static_cast<size_t>(g) * a.n + tt * kW), spf);
+          }
           esimd::simd<int32_t, NT * MB * kW> gs(0);
 #pragma unroll
           for (int c = 0; c < kCalls8; ++c) {
@@ -699,8 +706,10 @@ sycl::event launch_a8n(sycl::queue &q, const Args &A, const int8_t *aq, const fl
           for (int t = 0; t < NT; ++t)
 #pragma unroll
             for (int c = 0; c < kCalls8; ++c) esimd::prefetch<uint32_t, 64>(unit(g + 1, t, c), pfp);
-          esimd::prefetch_2d<uint32_t, 8, MB, 2>(a32, sw, sh, sw, ((g + 1) * kG) / 4, m0, pfp);
-          esimd::prefetch_2d<uint32_t, 8, MB, 2>(a32, sw, sh, sw, ((g + 1) * kG) / 4 + 16, m0, pfp);
+          if (cl == 0) {
+            esimd::prefetch_2d<uint32_t, 8, MB, 2>(a32, sw, sh, sw, ((g + 1) * kG) / 4, m0, pfp);
+            esimd::prefetch_2d<uint32_t, 8, MB, 2>(a32, sw, sh, sw, ((g + 1) * kG) / 4 + 16, m0, pfp);
+          }
         }
         esimd::simd<int32_t, NT * MB * kW> gs(0);
 #pragma unroll
@@ -902,6 +911,8 @@ constexpr int kA8nSmallM = 128;
 inline bool a8_half_pays(int m) { return 20 * ((m + 383) / 384 * 384) < 23 * ((m + 255) / 256 * 256); }
 sycl::event a8_shape(sycl::queue &q, const Args &A, const int8_t *dq, const float *ds, int lds, bool glu, int shape) {
   if (g_a8_shape < 0 && (g_a8_body == 1 || (g_a8_body == 2 && A.n >= kA8nMinN) || (g_a8_body == 3 && A.m <= kA8nSmallM))) {
+    if (A.m <= 8) return glu ? launch_a8n<8, 2, true>(q, A, dq, ds, lds) : launch_a8n<8, 1, false>(q, A, dq, ds, lds);
+    if (A.m <= 32) return glu ? launch_a8n<16, 2, true>(q, A, dq, ds, lds) : launch_a8n<16, 1, false>(q, A, dq, ds, lds);
     if (A.m <= 64) return glu ? launch_a8n<16, 2, true>(q, A, dq, ds, lds) : launch_a8n<16, 2, false>(q, A, dq, ds, lds);
     return glu ? launch_a8n<32, 2, true>(q, A, dq, ds, lds) : launch_a8n<32, 2, false>(q, A, dq, ds, lds);
   }

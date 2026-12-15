@@ -289,18 +289,25 @@ sycl::event up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora
           acc.template select<kAccH, 1>(hh * kAccH) = ah;
         };
         if constexpr (KS == 1) {
-          // One item per stream: silu a whole 128-k group at once (fewer, larger loads).
           for (int g = 0; g < groups; ++g) {
             const size_t gb = (static_cast<size_t>(g) * tiles + t) * (kDenseCalls * kCallElems);
-#pragma unroll
-            for (int hh = 0; hh < kHS; ++hh) {
-              esimd::simd<bf16, kR * kGroup> a = silu_rows<kR, kGroup>(lora + static_cast<size_t>(hh * kR) * lora_ld, lora_ld, g * kGroup, inv_s);
+            if constexpr (kHS == 1) {
+              esimd::simd<bf16, kR * kGroup> a = silu_rows<kR, kGroup>(lora, lora_ld, g * kGroup, inv_s);
 #pragma unroll
               for (int j = 0; j < kDenseCalls; ++j) {
                 esimd::simd<bf16, kR * kKCall> at;
 #pragma unroll
                 for (int r = 0; r < kR; ++r) at.template select<kKCall, 1>(r * kKCall) = a.template select<kKCall, 1>(r * kGroup + j * kKCall);
-                dpas_h(hh, load_call<KIND>(w, gb + j * kCallElems), at);
+                dpas_h(0, load_call<KIND>(w, gb + j * kCallElems), at);
+              }
+            } else {
+              // Multi-half shapes (16 / 32 rows): load each weight call once across halves and form 16-col silu per call to keep 0 spills.
+#pragma unroll
+              for (int j = 0; j < kDenseCalls; ++j) {
+                const esimd::simd<bf16, kCallElems> bw = load_call<KIND>(w, gb + j * kCallElems);
+#pragma unroll
+                for (int hh = 0; hh < kHS; ++hh)
+                  dpas_h(hh, bw, silu_rows<kR, kKCall>(lora + static_cast<size_t>(hh * kR) * lora_ld, lora_ld, g * kGroup + j * kKCall, inv_s));
               }
             }
           }

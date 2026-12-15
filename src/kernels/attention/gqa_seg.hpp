@@ -642,82 +642,89 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
             dpas_rows<NH, kDc * NH * 16>(spd, bk, qa, dc * NH * 16);
           }
         } else {
-          // the raw K codes [16 tokens][kDW bytes]; per 32-dim call the [16][8 dwords] block transposed = the s8 B operand
-          esimd::simd<uint8_t, kTW * kDW> raw;
-          // TR: a side work-group's quarter on its row's path, row by row from the lanes'
-          // slots as the bf16 branch above: the K codes as stored (the s8 operand's rows), V widened as load_tile's;
-          // each table's 16 row loads issued before their use
           bool rowsq8 = false;
           if constexpr (TR != 0) {
             const int qv = tq * kTW + t0 - tp0;  // the quarter's first virtual index
             rowsq8 = pu >= 0 && qv + kTW > ilo && qv < ihi;
           }
-          if (rowsq8) {
-            if constexpr (TR != 0) {
-              const esimd::simd<uint32_t, kTW> sq = lane_slots(std::integral_constant<int, kTW>{}, tq * kTW);  // this quarter's rows
-              esimd::simd<uint8_t, kDW> kr[kTW];
+          esimd::simd<int32_t, NH * 16> si(0), sl(0);
+          if (!rowsq8 && !gat && (TR != 0 || ilo >= ihi)) {
+            if constexpr (V4) vt = load_v4(vp + slot * (kD / 2));
+            else vt = load_tile(vp + slot * kD * kEB);
+            const uint32_t *k32 = reinterpret_cast<const uint32_t *>(kp + slot * kD);
 #pragma unroll
-              for (int r = 0; r < kTW; ++r) kr[r] = esimd::block_load<uint8_t, kDW>(kp + static_cast<size_t>(sq[r]) * kD + dq * kDW);
+            for (int cc = 0; cc < kC8; ++cc) {
+              esimd::simd<uint32_t, 128> bd = esimd::load_2d<uint32_t, 8, 16, 1, true, false>(k32, kD - 1, kPage - 1, kD - 1, dq * (kDW / 4) + cc * 8, tq * kTW);
+              esimd::simd<int8_t, 512> b8 = bd.template bit_cast_view<int8_t>();
+              dpas_rows8<NH, kC8 * NH * 32>(si, b8, qa8, cc * NH * 32);
+              if constexpr (QK == 2) dpas_rows8<NH, kC8 * NH * 32>(sl, b8, ql8, cc * NH * 32);
+            }
+          } else {
+            esimd::simd<uint8_t, kTW * kDW> raw;
+            if (rowsq8) {
+              if constexpr (TR != 0) {
+                const esimd::simd<uint32_t, kTW> sq = lane_slots(std::integral_constant<int, kTW>{}, tq * kTW);  // this quarter's rows
+                esimd::simd<uint8_t, kDW> kr[kTW];
 #pragma unroll
-              for (int r = 0; r < kTW; ++r) raw.template select<kDW, 1>(r * kDW) = kr[r];
-              if constexpr (V4) {
-                vt = load_v4(vp + slot * (kD / 2));
+                for (int r = 0; r < kTW; ++r) kr[r] = esimd::block_load<uint8_t, kDW>(kp + static_cast<size_t>(sq[r]) * kD + dq * kDW);
 #pragma unroll
-                for (int r = 0; r < kTW; ++r)
-                  if (static_cast<size_t>(sq[r]) != slot + static_cast<size_t>(tq * kTW + r))
-                    overlay_v4_lane(vt, static_cast<size_t>(sq[r]), r);
-              } else {
-                esimd::simd<int8_t, kDW> vr[kTW];
+                for (int r = 0; r < kTW; ++r) raw.template select<kDW, 1>(r * kDW) = kr[r];
+                if constexpr (V4) {
+                  vt = load_v4(vp + slot * (kD / 2));
 #pragma unroll
-                for (int r = 0; r < kTW; ++r) vr[r] = esimd::block_load<int8_t, kDW>(reinterpret_cast<const int8_t *>(vp) + static_cast<size_t>(sq[r]) * kD + dq * kDW);
+                  for (int r = 0; r < kTW; ++r)
+                    if (static_cast<size_t>(sq[r]) != slot + static_cast<size_t>(tq * kTW + r))
+                      overlay_v4_lane(vt, static_cast<size_t>(sq[r]), r);
+                } else {
+                  esimd::simd<int8_t, kDW> vr[kTW];
 #pragma unroll
-                for (int r = 0; r < kTW; ++r) {
-                  esimd::simd<bf16, kDW> w = esimd::simd<float, kDW>(vr[r]);
+                  for (int r = 0; r < kTW; ++r) vr[r] = esimd::block_load<int8_t, kDW>(reinterpret_cast<const int8_t *>(vp) + static_cast<size_t>(sq[r]) * kD + dq * kDW);
 #pragma unroll
-                  for (int dc = 0; dc < kDc; ++dc) vt.template select<16, 1>(dc * 256 + r * 16) = w.template select<16, 1>(dc * 16);
+                  for (int r = 0; r < kTW; ++r) {
+                    esimd::simd<bf16, kDW> w = esimd::simd<float, kDW>(vr[r]);
+#pragma unroll
+                    for (int dc = 0; dc < kDc; ++dc) vt.template select<16, 1>(dc * 256 + r * 16) = w.template select<16, 1>(dc * 16);
+                  }
+                }
+              }
+            } else if (gat) {
+              if constexpr (Blocks) {
+                esimd::simd<uint8_t, kTW * kDW / 2> rv;
+                gather_kv(raw, rv);
+                vt = unpack_v4(rv);
+              }
+            } else {
+              raw = esimd::load_2d<uint8_t, kDW, kTW>(kp + slot * kD, kD - 1, kPage - 1, kD - 1, dq * kDW, tq * kTW);
+              if constexpr (V4) vt = load_v4(vp + slot * (kD / 2));
+              else vt = load_tile(vp + slot * kD * kEB);
+            }
+            if constexpr (TR == 0) {
+              for (int pi = ilo; pi < ihi; ++pi) {
+                const int L = tp0 + pi - t0;
+                if (L / kTW != tq || ((uanc >> (4 * pi)) & 15u) == static_cast<uint64_t>(pi)) continue;  // not mine / in place
+                const size_t ps = path_slot(uanc, pi);
+                const int tr = L % kTW;
+                raw.template select<kDW, 1>(tr * kDW) = esimd::block_load<uint8_t, kDW>(kp + ps * kD + dq * kDW);
+                if constexpr (V4) {
+                  overlay_v4_lane(vt, ps, tr);
+                } else {
+                  esimd::simd<bf16, kDW> vr = esimd::simd<float, kDW>(esimd::block_load<int8_t, kDW>(reinterpret_cast<const int8_t *>(vp) + ps * kD + dq * kDW));
+#pragma unroll
+                  for (int dc = 0; dc < kDc; ++dc) vt.template select<16, 1>(dc * 256 + tr * 16) = vr.template select<16, 1>(dc * 16);
                 }
               }
             }
-          } else if (gat) {
-            if constexpr (Blocks) {
-              esimd::simd<uint8_t, kTW * kDW / 2> rv;
-              gather_kv(raw, rv);
-              vt = unpack_v4(rv);
+            auto r32 = raw.template bit_cast_view<uint32_t, kTW, kDW / 4>();
+#pragma unroll
+            for (int cc = 0; cc < kC8; ++cc) {
+              esimd::simd<uint32_t, 128> kd = r32.template select<16, 1, 8, 1>(0, cc * 8);
+              esimd::simd<uint32_t, 128> bd;
+#pragma unroll
+              for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
+              esimd::simd<int8_t, 512> b8 = bd.template bit_cast_view<int8_t>();
+              dpas_rows8<NH, kC8 * NH * 32>(si, b8, qa8, cc * NH * 32);
+              if constexpr (QK == 2) dpas_rows8<NH, kC8 * NH * 32>(sl, b8, ql8, cc * NH * 32);
             }
-          } else {
-            raw = esimd::load_2d<uint8_t, kDW, kTW>(kp + slot * kD, kD - 1, kPage - 1, kD - 1, dq * kDW, tq * kTW);
-            if constexpr (V4) vt = load_v4(vp + slot * (kD / 2));
-            else vt = load_tile(vp + slot * kD * kEB);
-          }
-          if constexpr (TR == 0) {
-            // a side row's unit on the int8 q.k, as the bf16 branch above: its path's K codes
-            // (the raw bytes: the s8 operand's rows) and V rows (int8 widened, or int8-v4 at stride kD/2)
-            for (int pi = ilo; pi < ihi; ++pi) {
-              const int L = tp0 + pi - t0;
-              if (L / kTW != tq || ((uanc >> (4 * pi)) & 15u) == static_cast<uint64_t>(pi)) continue;  // not mine / in place
-              const size_t ps = path_slot(uanc, pi);
-              const int tr = L % kTW;
-              raw.template select<kDW, 1>(tr * kDW) = esimd::block_load<uint8_t, kDW>(kp + ps * kD + dq * kDW);
-              if constexpr (V4) {
-                overlay_v4_lane(vt, ps, tr);
-              } else {
-                esimd::simd<bf16, kDW> vr = esimd::simd<float, kDW>(esimd::block_load<int8_t, kDW>(reinterpret_cast<const int8_t *>(vp) + ps * kD + dq * kDW));
-#pragma unroll
-                for (int dc = 0; dc < kDc; ++dc) vt.template select<16, 1>(dc * 256 + tr * 16) = vr.template select<16, 1>(dc * 16);
-              }
-            }
-          }
-          auto r32 = raw.template bit_cast_view<uint32_t, kTW, kDW / 4>();
-          esimd::simd<int32_t, NH * 16> si(0), sl(0);
-#pragma unroll
-          for (int cc = 0; cc < kC8; ++cc) {
-            esimd::simd<uint32_t, 128> kd = r32.template select<16, 1, 8, 1>(0, cc * 8);
-            esimd::simd<uint32_t, 128> bd;
-#pragma unroll
-            for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
-            esimd::simd<int8_t, 512> b8 = bd.template bit_cast_view<int8_t>();
-            dpas_rows8<NH, kC8 * NH * 32>(si, b8, qa8, cc * NH * 32);
-            if constexpr (QK == 2) dpas_rows8<NH, kC8 * NH * 32>(sl, b8, ql8, cc * NH * 32);
           }
           if constexpr (QK == 2) si = si * 127 + sl;
           spd = si.template bit_cast_view<float>();  // int32 bits through SLM: the quarters summed exactly
@@ -756,11 +763,11 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
             for (int h2 = 0; h2 < 2; ++h2) {
               const esimd::simd<uint32_t, 32> o = bo.template select<32, 1>(h2 * 32);
               ks.template select<32, 1>(h2 * 32) = esimd::gather<float, 32>(ksp, o);
-              vs.template select<32, 1>(h2 * 32) = esimd::gather<float, 32>(vsp, o);
+              if constexpr (!V4) vs.template select<32, 1>(h2 * 32) = esimd::gather<float, 32>(vsp, o);
             }
           } else {
             ks = esimd::block_load<float, kTile>(ksp + slot);
-            vs = esimd::block_load<float, kTile>(vsp + slot);
+            if constexpr (!V4) vs = esimd::block_load<float, kTile>(vsp + slot);
           }
         } else if (gat) {
 #pragma unroll
@@ -842,8 +849,10 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
 #pragma unroll
         for (int h = 0; h < NH; ++h) {
           const float a = al[h];
+          if (a != 1.f) {
 #pragma unroll
-          for (int dc = 0; dc < kDc; ++dc) oa.template select<16, 1>((dc * NH + h) * 16) *= a;
+            for (int dc = 0; dc < kDc; ++dc) oa.template select<16, 1>((dc * NH + h) * 16) *= a;
+          }
         }
       }
       // ---- P . V over this item's 16 tokens for its 64 dims ----
@@ -856,13 +865,16 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
           // P x the token's scale of each 32-dim group (fp32, before the hi / lo split: qsa.cpp's fold); this item's
           // 64 dims are groups 2 dq (chunks 0-1) and 2 dq + 1 (chunks 2-3): dword dq of each token's 8 bf16 scales
           const esimd::simd<int32_t, 16> tk(0, 1);
-          // side path: remapped slots; chains and the shared tree unit: the tile is contiguous (coalesced)
-          const esimd::simd<uint32_t, 16> soff =
-              gat ? esimd::simd<uint32_t, 16>(gsl.template select<16, 1>(tq * kTW)) * 16u + static_cast<uint32_t>(dq * 4) :
-              pu >= 0 ? lane_slots(std::integral_constant<int, kTW>{}, tq * kTW) * 16u + static_cast<uint32_t>(dq * 4)
-                      : (esimd::simd<uint32_t, 16>(tk) + static_cast<uint32_t>(slot + tq * kTW)) * 16u +
-                            static_cast<uint32_t>(dq * 4);
-          const esimd::simd<uint32_t, 16> sw2 = esimd::gather<uint32_t, 16>(reinterpret_cast<const uint32_t *>(vsp), soff);
+          esimd::simd<uint32_t, 16> sw2;
+          if (!gat && pu < 0) {
+            esimd::simd<uint32_t, 64> sw_all = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(vsp) + (slot + tq * kTW) * 4);
+            sw2 = sw_all.template select<16, 4>(dq);
+          } else {
+            const esimd::simd<uint32_t, 16> soff =
+                gat ? esimd::simd<uint32_t, 16>(gsl.template select<16, 1>(tq * kTW)) * 16u + static_cast<uint32_t>(dq * 4)
+                    : lane_slots(std::integral_constant<int, kTW>{}, tq * kTW) * 16u + static_cast<uint32_t>(dq * 4);
+            sw2 = esimd::gather<uint32_t, 16>(reinterpret_cast<const uint32_t *>(vsp), soff);
+          }
 #pragma unroll
           for (int g2 = 0; g2 < 2; ++g2) {
             esimd::simd<uint32_t, 16> sb = g2 == 0 ? esimd::simd<uint32_t, 16>(sw2 << 16) : esimd::simd<uint32_t, 16>(sw2 & 0xFFFF0000u);

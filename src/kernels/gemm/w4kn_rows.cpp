@@ -102,7 +102,12 @@ class W4KnRepack;
 
 sycl::event w4kn_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_kn, const sycl::half *scales, float *c, int n, int k, int ksplit) {
   if (rows < 1 || rows > 8 || n % kW || k % kG) throw std::invalid_argument("w4kn_gemm_rows: rows 1..8, n % 16, k % 128");
-  if (ksplit <= 0) ksplit = n >= 8192 ? 16 : (rows == 1 ? 2 : 4);  // the default split per shape class
+  if (ksplit <= 0) {
+    const int tiles = n / kW;
+    int ks = 1;
+    while (ks < 8 && tiles * ks < 2048) ks *= 2;
+    ksplit = ks;
+  }
   ksplit = std::min(ksplit, k / kG);
   switch (rows) {  // the DPAS repeat count = the live rows (as w4a16_gemm_rows' 1 / 2 / 4 / 8, here every count)
     case 1: return by_split<1>(q, ksplit, a, w_kn, scales, c, n, k);

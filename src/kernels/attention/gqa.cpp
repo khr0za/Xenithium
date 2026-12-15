@@ -139,12 +139,16 @@ sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &
         namespace imf = sycl::ext::intel::math;
         constexpr bool V4 = KV == QsaKv::i8v4;
         const float ka = sycl::reduce_over_group(grp, sycl::fabs(kn), sycl::maximum<float>());
-        const float va = sycl::reduce_over_group(grp, sycl::fabs(vv), sycl::maximum<float>());
-        const bool kz = !(ka > 0.f), vz = !(va > 0.f);
+        const bool kz = !(ka > 0.f);
+        [[maybe_unused]] bool vz = true;
         if (d == 0) qd[0] = kz ? 0.f : imf::fdiv_rn(127.f, ka);
-        if (!V4 && d == D / 4) qd[1] = vz ? 0.f : imf::fdiv_rn(127.f, va);
         if (d == D / 2) qd[2] = kz ? 0.f : imf::fdiv_rn(ka, 127.f);
-        if (!V4 && d == 3 * D / 4) qd[3] = vz ? 0.f : imf::fdiv_rn(va, 127.f);
+        if constexpr (!V4) {
+          const float va = sycl::reduce_over_group(grp, sycl::fabs(vv), sycl::maximum<float>());
+          vz = !(va > 0.f);
+          if (d == D / 4) qd[1] = vz ? 0.f : imf::fdiv_rn(127.f, va);
+          if (d == 3 * D / 4) qd[3] = vz ? 0.f : imf::fdiv_rn(va, 127.f);
+        }
         sycl::group_barrier(grp);
         reinterpret_cast<int8_t *>(kp)[slot * D + d] = kz ? int8_t(0) : i8_enc(kn, qd[0]);
         if constexpr (V4) {  // qsa.cpp's int8-v4 V (== qsa_ref_v4), head_dim 256: the row rotated per 32-dim block
@@ -841,7 +845,7 @@ GqaGroup gqa_attn_group(const GqaShape &s, int seg, int pos_bound) {
   // tiles) from 32K in every mode; segments of 2-4 rows with int8 q.k (dec_qk 1) from 131K, with hi + lo q codes
   // (dec_qk 2) from 196K; exact q.k never on 2-4 rows.
   const bool pf_seg = (seg > 4 && pos_bound >= 32768) || (seg > 1 && ((s.dec_qk == 1 && pos_bound >= 131072) || (s.dec_qk == 2 && pos_bound >= 196608)));
-  if (seg <= 1) return {1, pos_bound >= 32768 && s.dec_exact() ? 256 : 128, false};
+  if (seg <= 1) return {1, pos_bound >= 32768 && s.dec_exact() ? 256 : 128, s.kv == QsaKv::i8v4 && pos_bound >= 65536};
   // bf16 KV, 3-4 rows below 64K: 2-row groups (4-row groups from there); 8-row segments keep 4-row groups
   const bool bf2 = s.kv == QsaKv::bf16 && seg <= 4 && pos_bound < 65536;
   if (seg <= 2 || s.grp() > 6 || bf2) return {2, 256, pf_seg && s.grp() == 6};
