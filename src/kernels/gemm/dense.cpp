@@ -343,10 +343,13 @@ sycl::event launch_tiles(sycl::queue &q, int rows, const bf16 *x, const DenseWei
   const int n = dw.n, k = dw.k, tiles = n / kW, groups = k / kGroup, tail = (k % kGroup) / kKCall;
   const void *w = dw.w;
   const float *scale = dw.scale;
+  constexpr int kTileWg = 8;
+  const size_t per_pad = static_cast<size_t>((per_row + kTileWg - 1) / kTileWg) * kTileWg;
   return q.submit([&](sycl::handler &h) {
-    h.parallel_for<DenseTiles<KIND>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(per_row)}, {1, 1}), [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
-      // a (row, listed tile) grid: the row comes from the launch, not from a division by the run-time tile count in every item
-      const int r = static_cast<int>(it.get_group(0)), gid = r * per_row + static_cast<int>(it.get_group(1));
+    h.parallel_for<DenseTiles<KIND>>(sycl::nd_range<2>({static_cast<size_t>(rows), per_pad}, {1, kTileWg}), [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+      const int r = static_cast<int>(it.get_group(0)), p = static_cast<int>(it.get_global_id(1));
+      if (p >= per_row) return;
+      const int gid = r * per_row + p;
       const int t = list[gid];
       const bf16 *xr = x + static_cast<size_t>(r) * k;
       esimd::simd<float, kW> acc(0.f);

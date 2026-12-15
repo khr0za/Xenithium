@@ -168,14 +168,17 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           // sub-group, broadcast through SLM (not once per lane).
           namespace imf = sycl::ext::intel::math;
           constexpr bool V4 = KV == QsaKv::i8v4;
-          constexpr float vq = V4 ? 7.f : 127.f;  // V's largest code
           const float ka = sycl::reduce_over_group(grp, sycl::fabs(kn), sycl::maximum<float>());
-          const float va = sycl::reduce_over_group(grp, sycl::fabs(vv), sycl::maximum<float>());
-          const bool kz = !(ka > 0.f), vz = !(va > 0.f);
+          const bool kz = !(ka > 0.f);
+          [[maybe_unused]] bool vz = true;
           if (d == 0) qd[0] = kz ? 0.f : imf::fdiv_rn(127.f, ka);
-          if (!V4 && d == 64) qd[1] = vz ? 0.f : imf::fdiv_rn(vq, va);
           if (d == 128) qd[2] = kz ? 0.f : imf::fdiv_rn(ka, 127.f);
-          if (!V4 && d == 192) qd[3] = vz ? 0.f : imf::fdiv_rn(va, vq);
+          if constexpr (!V4) {
+            const float va = sycl::reduce_over_group(grp, sycl::fabs(vv), sycl::maximum<float>());
+            vz = !(va > 0.f);
+            if (d == 64) qd[1] = vz ? 0.f : imf::fdiv_rn(127.f, va);
+            if (d == 192) qd[3] = vz ? 0.f : imf::fdiv_rn(va, 127.f);
+          }
           sycl::group_barrier(grp);
           reinterpret_cast<int8_t *>(kp)[slot * kD + d] = kz ? int8_t(0) : i8_enc(kn, qd[0]);
           if constexpr (V4) {  // the row rotated per 32-dim block (vrot.hpp), then two codes per byte: dim d (even)
@@ -273,9 +276,11 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
   return q.parallel_for<QsaScoreK<TREE>>(
       sycl::nd_range<3>({static_cast<size_t>(nseg), static_cast<size_t>(gps), static_cast<size_t>(wgs) * kScoreItems}, {1, 1, kScoreItems}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<1024 * sizeof(uint32_t)>();
         // a (segment, group, work-group) grid: the ids come from the launch, not from divisions by run-time counts in every item
         const int sg = static_cast<int>(it.get_group(0)), gi = static_cast<int>(it.get_group(1));
-        const int b0 = (static_cast<int>(it.get_group(2)) * kScoreItems + static_cast<int>(it.get_local_id(2))) * bpi;
+        const int wg2 = static_cast<int>(it.get_group(2)), lid = static_cast<int>(it.get_local_id(2));
+        const int wg_b0 = wg2 * kScoreItems * bpi, b0 = (wg2 * kScoreItems + lid) * bpi;
         int sg0 = 0, seg_n = 0;  // the segment's first row and rows (any layout)
         seg_span(seg_rows, rows, sg, sg0, seg_n);
         const int r0 = sg0 + gi * kM;  // the group's first row
@@ -284,23 +289,21 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
         const SegRow srw = seg_row(rec, rstride, seg_rows, r0);
         const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
         const int nmax = (srw.pos + rows_g) / kQsaCompress;
-        if (b0 >= nmax) return;
+        if (wg_b0 >= nmax) return;
         const bf16 *iq = iq0 + static_cast<size_t>(r0) * kQsaIdxHeads * kID;
         uint32_t *out = out0 + static_cast<size_t>(r0) * stride;
-        // B: the indexer queries packed for DPAS: dword (t, lane) at t * 16 + lane, t = k / 2.
-        esimd::simd<uint32_t, 1024> bq;
+        // Stage B (16 query columns x 64 dwords = 4 KB) once in SLM across the 16 items:
+        // item lid packs lane lid into bq[t * 16 + lid], freeing 128 GRF and cutting iq loads 16x.
         {
-          esimd::simd<uint32_t, 1024> raw;
+          static_assert(kScoreItems == 16, "one item per DPAS lane");
           const uint32_t *src = reinterpret_cast<const uint32_t *>(iq);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) raw.template select<128, 1>(j * 128) = esimd::block_load<uint32_t, 128>(src + j * 128);
-#pragma unroll
-          for (int L = 0; L < 16; ++L) {
-            esimd::simd<uint32_t, 64> col = raw.template select<64, 1>(L * 64);
-            if (L >= rows_g * kQsaIdxHeads) col = 0u;
-            bq.template select<64, 16>(L) = col;
-          }
+          esimd::simd<uint32_t, 64> col(0u);
+          if (lid < rows_g * kQsaIdxHeads) col = esimd::block_load<uint32_t, 64>(src + lid * 64);
+          esimd::slm_scatter<uint32_t, 32>(esimd::simd<uint32_t, 32>(static_cast<uint32_t>(lid) * 4u, 64u), col.template select<32, 1>(0));
+          esimd::slm_scatter<uint32_t, 32>(esimd::simd<uint32_t, 32>(static_cast<uint32_t>(32 * 16 + lid) * 4u, 64u), col.template select<32, 1>(32));
+          esimd::barrier();
         }
+        if (b0 >= nmax) return;
         const float inv = 1.f / sycl::sqrt(static_cast<float>(kID));
         // C (8 blocks x 16 query columns) = A (8 keys) . B
         auto dpas8 = [&](esimd::simd<bf16, 1024> &A) SYCL_ESIMD_FUNCTION {
@@ -310,7 +313,7 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
             esimd::simd<bf16, 128> a;
 #pragma unroll
             for (int m = 0; m < 8; ++m) a.template select<16, 1>(m * 16) = A.template select<16, 1>(m * kID + j * 16);
-            esimd::simd<uint32_t, 128> bj = bq.template select<128, 1>(j * 128);
+            esimd::simd<uint32_t, 128> bj = esimd::slm_block_load<uint32_t, 128>(static_cast<uint32_t>(j * 128 * sizeof(uint32_t)));
             esimd::simd<bf16, 256> b = bj.template bit_cast_view<bf16>();
             acc = xmx::dpas<8, 8, float, float, bf16, bf16>(acc, b, a);
           }

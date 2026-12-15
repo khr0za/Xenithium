@@ -1086,7 +1086,6 @@ sycl::event launch_a8_quant_row(sycl::queue &q, const bf16 *a, int lda, int m, i
 // `gid`: the work-item's (tile, part) index; items past tiles * ks return (no barrier here).
 template <int MB, DenseKind KIND, int EPI>
 inline void direct_body(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
-  using Raw = std::conditional_t<KIND == DenseKind::i8, int8_t, bf16>;
   constexpr int kEB = KIND == DenseKind::i8 ? 1 : 2;
   constexpr int kBB = kDenseCalls * kCall * kEB;
   constexpr int kCB = kCall * kEB;
@@ -1098,27 +1097,31 @@ inline void direct_body(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
   const unsigned sw = static_cast<unsigned>(a.lda * 2 - 1), sh = static_cast<unsigned>(a.m - 1);
   const uint8_t *wb = static_cast<const uint8_t *>(a.w);
   esimd::simd<float, MB * kW> acc(0.f);
-  auto load = [&](int g, esimd::simd<Raw, kDenseCalls * kCall> &r) SYCL_ESIMD_FUNCTION {
-    const bool is_tail = g >= a.full;
-    const int calls = is_tail ? a.tail : kDenseCalls;
-    const uint8_t *src = is_tail ? wb + static_cast<size_t>(a.full) * a.tiles * kBB + static_cast<size_t>(tt) * a.tail * kCB
-                                 : wb + (static_cast<size_t>(g) * a.tiles + tt) * kBB;
-#pragma unroll
-    for (int j = 0; j < kDenseCalls; ++j)
-      if (j < calls) r.template select<kCall, 1>(j * kCall) = esimd::block_load<Raw, kCall>(reinterpret_cast<const Raw *>(src + static_cast<size_t>(j) * kCB));
+  constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  auto group_ptr = [&](int g) SYCL_ESIMD_FUNCTION -> const uint8_t * {
+    return g >= a.full ? wb + static_cast<size_t>(a.full) * a.tiles * kBB + static_cast<size_t>(tt) * a.tail * kCB
+                       : wb + (static_cast<size_t>(g) * a.tiles + tt) * kBB;
   };
-  auto compute = [&](int g, esimd::simd<Raw, kDenseCalls * kCall> &r) SYCL_ESIMD_FUNCTION {
+  for (int g = g_begin; g < g_end; ++g) {
+    if (g + 1 < g_end) {
+      const int ncalls = (g + 1 >= a.full) ? a.tail : kDenseCalls;
+      const uint8_t *nsrc = group_ptr(g + 1);
+      const int nlines = (ncalls * kCB) / 256;
+      for (int c = 0; c < nlines; ++c) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nsrc + static_cast<size_t>(c) * 256), pfp);
+    }
     const int calls = g >= a.full ? a.tail : kDenseCalls;
+    const uint8_t *src = group_ptr(g);
     for (int j = 0; j < calls; ++j) {
       const int k0 = g * kGroup + j * 16;
       esimd::simd<uint16_t, MB * 16> au = esimd::load_2d<uint16_t, 16, MB>(a16, sw, sh, sw, k0, 0);
       esimd::simd<bf16, MB * 16> av = au.template bit_cast_view<bf16>();
       esimd::simd<bf16, kCall> b;
       if constexpr (KIND == DenseKind::i8) {
-        const esimd::simd<float, kCall> f = r.template select<kCall, 1>(j * kCall);  // exact
+        const esimd::simd<int8_t, kCall> raw = esimd::block_load<int8_t, kCall>(reinterpret_cast<const int8_t *>(src + static_cast<size_t>(j) * kCB));
+        const esimd::simd<float, kCall> f = raw;  // exact
         b = f;  // exact (|q| <= 127)
       } else {
-        b = r.template select<kCall, 1>(j * kCall);
+        b = esimd::block_load<bf16, kCall>(reinterpret_cast<const bf16 *>(src + static_cast<size_t>(j) * kCB));
       }
 #pragma unroll
       for (int rr = 0; rr < MB / 8; ++rr) {
@@ -1128,15 +1131,6 @@ inline void direct_body(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
         cv = xmx::dpas<8, 8, float, float, bf16, bf16>(c, b, ar);
       }
     }
-  };
-  esimd::simd<Raw, kDenseCalls * kCall> r0, r1;
-  if (g_begin < g_end) load(g_begin, r0);
-  for (int g = g_begin; g < g_end; g += 2) {
-    if (g + 1 < g_end) load(g + 1, r1);
-    compute(g, r0);
-    if (g + 1 >= g_end) break;
-    if (g + 2 < g_end) load(g + 2, r0);
-    compute(g + 1, r1);
   }
   esimd::simd<float, kW> s(1.f);
   if constexpr (KIND == DenseKind::i8 && EPI == kStore) s = esimd::block_load<float, kW>(a.scale + tt * kW);

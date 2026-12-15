@@ -53,6 +53,7 @@ xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scor
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(qwen38-dense-bf16-host LIBS xenithium_model xenithium_pack)  # Qwen4-35B-A3B BF16 dense-trunk mode (--dense-bytes 2): plan, VRAM delta, pack parity, settings
+xenithium_test(track-b-parity-host LIBS xenithium_pack)  # Track B kernel optimizations host numerical parity (V4 stage fold, HW K transpose, vsp block_load, QsaScoreK SLM, MoE W8A8 SLM, MTP batch)
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
