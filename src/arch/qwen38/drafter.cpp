@@ -470,9 +470,9 @@ void Model::load_mtp(const std::string &dir) {
     model::DenseSpec sp;
     sp.name = "lm_head.weight";
     sp.split = model::DenseSpec::Split::rows;
-    // as the target's lm_head (DeployParams' default dense bytes). Engine (mtp_head_w4): int4 - the target
+    // as the target's lm_head (opt_.dense_bytes). Engine (mtp_head_w4): int4 - the target
     // directory's GPTQ rows (`lm_head.qweight`, xenithium-bake head4-calib) when it has them, else RTN at load
-    sp.store = model::DenseSpec::Store::i8;
+    sp.store = opt_.dense_bytes == 1 ? model::DenseSpec::Store::i8 : model::DenseSpec::Store::bf16;
     if (opt_.mtp_head_w4) {
       if (ck_.find("lm_head.qweight")) {
         sp.name = "lm_head.qweight";

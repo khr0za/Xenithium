@@ -105,8 +105,8 @@ inline int slot_entry(const MoeRoute *rt, bool wide, int shape, int topk, int u,
 // (moe.cpp's shared slot computes every row of the shape; a row's sums do not depend on its DPAS call's other rows).
 // The 8-bit files are compiled with -fp-model=precise, so the part sums and silu keep the order written here.
 struct Shared {
-  const int8_t *gu = nullptr, *dn = nullptr;            // MoeWeights::shared_gu / shared_down: the codes
-  const float *gu_scale = nullptr, *dn_scale = nullptr;  // and their row scales
+  const void *gu = nullptr, *dn = nullptr;               // MoeWeights::shared_gu / shared_down: int8 or bf16 tiles
+  const float *gu_scale = nullptr, *dn_scale = nullptr;  // int8 row scales (nullptr for bf16)
   int st = 0;      // shared_inter / 16: the gate tiles (the up tiles follow them)
   int tiles = 0;   // a card's shared tiles (a fixed 1 / cards; the route record names which)
   int entry0 = 0;  // row r's h / partial entry is entry0 + r x pitch
@@ -114,8 +114,8 @@ struct Shared {
 };
 inline Shared shared_of(const MoeShape &s, const MoeWeights &w, int shape) {
   Shared sh;
-  sh.gu = static_cast<const int8_t *>(w.shared_gu.w), sh.gu_scale = w.shared_gu.scale;
-  sh.dn = static_cast<const int8_t *>(w.shared_down.w), sh.dn_scale = w.shared_down.scale;
+  sh.gu = w.shared_gu.w, sh.gu_scale = w.shared_gu.kind == DenseKind::i8 ? w.shared_gu.scale : nullptr;
+  sh.dn = w.shared_down.w, sh.dn_scale = w.shared_down.kind == DenseKind::i8 ? w.shared_down.scale : nullptr;
   sh.st = s.shared_inter / kW, sh.tiles = sh.st / s.cards;
   if (shape > kStepRows32) sh.entry0 = moed::ranked_entry(0, s.topk, s.topk), sh.pitch = s.topk + 1;
   else sh.entry0 = shape * s.topk * shape;
@@ -136,10 +136,8 @@ inline void shared_gate_up(const Shared &sh, const Geo &gm, const MoeRoute *rt, 
     constexpr int kA = M * kW;
     [[maybe_unused]] constexpr uint32_t kSlot = RC * kW * sizeof(float);
     const bf16 *xp = x + static_cast<size_t>(row0) * gm.H;
-    esimd::simd<float, kA> g = moed::i8_dot<M>(sh.gu, 2 * sh.st, jt, xp, gm.H, c0, c1);
-    esimd::simd<float, kA> u = moed::i8_dot<M>(sh.gu, 2 * sh.st, sh.st + jt, xp, gm.H, c0, c1);
-    const esimd::simd<float, kA> sg = per_row<M>(esimd::block_load<float, kW>(sh.gu_scale + jt * kW));
-    const esimd::simd<float, kA> su = per_row<M>(esimd::block_load<float, kW>(sh.gu_scale + (sh.st + jt) * kW));
+    esimd::simd<float, kA> g = moed::shared_dot<M>(sh.gu, sh.gu_scale, 2 * sh.st, jt, xp, gm.H, c0, c1);
+    esimd::simd<float, kA> u = moed::shared_dot<M>(sh.gu, sh.gu_scale, 2 * sh.st, sh.st + jt, xp, gm.H, c0, c1);
     if constexpr (KS > 1) {
       esimd::slm_block_store<float, kA>(2 * part * kSlot, g);
       esimd::slm_block_store<float, kA>((2 * part + 1) * kSlot, u);
@@ -152,7 +150,11 @@ inline void shared_gate_up(const Shared &sh, const Geo &gm, const MoeRoute *rt, 
         u = u + esimd::slm_block_load<float, kA>((2 * p + 1) * kSlot);
       }
     }
-    esimd::simd<bf16, kA> hv = silu_mul<kA>(g * sg, u * su);
+    if (sh.gu_scale) {
+      g = g * per_row<M>(esimd::block_load<float, kW>(sh.gu_scale + jt * kW));
+      u = u * per_row<M>(esimd::block_load<float, kW>(sh.gu_scale + (sh.st + jt) * kW));
+    }
+    esimd::simd<bf16, kA> hv = silu_mul<kA>(g, u);
     bf16 *hp = hbuf + static_cast<size_t>(sh.entry0 + row0 * sh.pitch) * gm.HW + jt * kW;
 #pragma unroll
     for (int r = 0; r < M; ++r) {
@@ -175,9 +177,9 @@ inline void shared_down(const Shared &sh, const Geo &gm, const MoeRoute *rt, int
     constexpr int kA = M * kW;
     const bf16 *hp = hbuf + static_cast<size_t>(e0) * gm.HW;
     const int ld = sh.pitch * gm.HW;
-    esimd::simd<float, kA> acc = moed::i8_dot<M>(sh.dn, gm.T, t, hp, ld, s_lo, s_lo + n_sh / parts);
-    for (int pt = 1; pt < parts; ++pt) acc = acc + moed::i8_dot<M>(sh.dn, gm.T, t, hp, ld, s_lo + pt * n_sh / parts, s_lo + (pt + 1) * n_sh / parts);
-    acc = acc * per_row<M>(esimd::block_load<float, kW>(sh.dn_scale + t * kW));
+    esimd::simd<float, kA> acc = moed::shared_dot<M>(sh.dn, sh.dn_scale, gm.T, t, hp, ld, s_lo, s_lo + n_sh / parts);
+    for (int pt = 1; pt < parts; ++pt) acc = acc + moed::shared_dot<M>(sh.dn, sh.dn_scale, gm.T, t, hp, ld, s_lo + pt * n_sh / parts, s_lo + (pt + 1) * n_sh / parts);
+    if (sh.dn_scale) acc = acc * per_row<M>(esimd::block_load<float, kW>(sh.dn_scale + t * kW));
     float *pp = partial + static_cast<size_t>(e0) * gm.H + t * kW;
 #pragma unroll
     for (int r = 0; r < M; ++r) {

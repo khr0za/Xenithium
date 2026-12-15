@@ -70,4 +70,38 @@ inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, con
   return acc;
 }
 
+template <int kM, int NP = 2>
+inline esimd::simd<float, kM * kW> bf16_dot(const bf16 *w, int tiles, int t, const bf16 *x, int ld, int c0, int c1) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, kM * kW> acc(0.f);
+  for (int cb = c0; cb < c1; cb += NP) {
+    const int n = c1 - cb < NP ? c1 - cb : NP;
+    esimd::simd<bf16, NP * kCallElems> wv;
+    esimd::simd<bf16, NP * kM * kKCall> av;
+#pragma unroll
+    for (int i = 0; i < NP; ++i)
+      if (i < n) {
+        const int ci = cb + i, g = ci / kDenseCalls, j = ci % kDenseCalls;
+        const size_t base = (static_cast<size_t>(g) * tiles + t) * (kDenseCalls * kCallElems) + static_cast<size_t>(j) * kCallElems;
+        wv.template select<kCallElems, 1>(i * kCallElems) = esimd::block_load<bf16, kCallElems>(w + base);
+#pragma unroll
+        for (int r = 0; r < kM; ++r)
+          av.template select<kKCall, 1>((i * kM + r) * kKCall) = esimd::block_load<bf16, kKCall>(x + static_cast<size_t>(r) * ld + ci * kKCall);
+      }
+#pragma unroll
+    for (int i = 0; i < NP; ++i)
+      if (i < n) {
+        const esimd::simd<bf16, kCallElems> b = wv.template select<kCallElems, 1>(i * kCallElems);
+        const esimd::simd<bf16, kM * kKCall> at = av.template select<kM * kKCall, 1>(i * kM * kKCall);
+        acc = xmx::dpas<8, kM, float, float, bf16, bf16>(acc, b, at);
+      }
+  }
+  return acc;
+}
+
+template <int kM, int NP = 2>
+inline esimd::simd<float, kM * kW> shared_dot(const void *w, const float *scale, int tiles, int t, const bf16 *x, int ld, int c0, int c1) SYCL_ESIMD_FUNCTION {
+  return scale ? i8_dot<kM, NP>(static_cast<const int8_t *>(w), tiles, t, x, ld, c0, c1)
+               : bf16_dot<kM, NP>(static_cast<const bf16 *>(w), tiles, t, x, ld, c0, c1);
+}
+
 }  // namespace xenithium::kernels::moed

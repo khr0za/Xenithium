@@ -130,6 +130,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg));
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
+  mo.dense_bytes = o.dense_bytes;
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
@@ -241,6 +242,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
   p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4", p.drafter = !mo.mtp_dir.empty();
+  p.dense_bytes = o.dense_bytes;
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   const model::Budget b = arch->budget(ck, p);
   size_t stride = 0;
@@ -275,7 +277,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
     // target's pieces)
     if (mo.snap_gib > 0) runtime_gib += static_cast<double>(dv.snap_ring_bytes) / G;
   }
-  if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
+  if (mo.prefill_dense_onednn > 0 && mo.dense_bytes == 1)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     runtime_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
   // the KV pool in 64-token pages (Model::kv_pool_pages_for): a pool of a set size holds at most every slot's context
   constexpr int64_t kPage = 64;
@@ -341,6 +343,8 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: --hot %lld cut to %lld: that is what the VRAM left after the KV pool, drafter and states holds minus --reserve %.2f GiB "
                            "(more would make the driver evict and page: every step many times slower)\n",
                    static_cast<long long>(ls.hot_asked), static_cast<long long>(ls.hot[0]), o_.reserve_gib);
+    if (o_.dense_bytes == 2)
+      std::fprintf(stderr, "server: dense trunk and lm_head in bf16 (--dense-bytes 2)\n");
     if (ls.onednn_gib > 0)
       std::fprintf(stderr, "server: prefill trunk GEMMs on oneDNN from %d rows per call (--prefill-gemm onednn; %.3f GiB per card of repack slots)\n",
                    mo.prefill_dense_onednn, ls.onednn_gib);
