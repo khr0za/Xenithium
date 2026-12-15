@@ -20,7 +20,7 @@ xenithium_kernel_family(linear_attention
   REF     kda_ref.cpp)
 xenithium_kernel_family(moe
   SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_i8.cpp moe_iq.cpp moe_pairs.cpp inkling2.cpp
-  XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_iq_rows.cpp
+  XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_iq_rows.cpp moe_rows_fp8_blk.cpp
   REF     moe_cpu.cpp fp8_experts.cpp i8_experts.cpp moe_iq_ref.cpp moe_cpu_iq.cpp inkling2_ref.cpp)
 # the IQ MoE kernels keep the written order of their products and sums (no reassociation; contraction stays): a row has
 # the same bits in every kernel that computes it (moe_iq.cpp, "one row, the same bits")

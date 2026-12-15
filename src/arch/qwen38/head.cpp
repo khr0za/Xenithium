@@ -22,7 +22,7 @@ int Head::lora_ld_of(const Config &cfg) { return std::max(cfg.hc_lowrank, hc_dow
 
 int Head::vocab_per_card_of(const Config &cfg, int cards) { return static_cast<int>(cfg.vocab / cards); }
 
-Head::Bytes Head::bytes_of(const Config &cfg, int cards, int buf_rows) {
+Head::Bytes Head::bytes_of(const Config &cfg, int cards, int buf_rows, int rescore) {
   const kernels::HcShape hc = qwen38::hc_shape(cfg);
   const size_t rows = static_cast<size_t>(buf_rows), W = static_cast<size_t>(hc.width());
   const int vpc = vocab_per_card_of(cfg, cards);
@@ -36,17 +36,24 @@ Head::Bytes Head::bytes_of(const Config &cfg, int cards, int buf_rows) {
           .tokens = static_cast<size_t>(kernels::kPickMaxRows) * sizeof(int32_t),
           .scratch = kernels::pick_scratch_bytes(vpc)};
   if (cards > 1) b.wire_inbox = kPickInboxBytes, b.wire_step = sizeof(int32_t), b.wire_error = sizeof(uint32_t);
+  if (rescore > 0) {
+    b.sel_scratch = kernels::head_select_scratch_bytes(vpc);
+    b.tiles = rows * static_cast<size_t>(kernels::kHeadTilesMax) * static_cast<size_t>(kernels::head_select_parts(vpc)) * 4;
+  }
   return b;
 }
 
 size_t Head::Bytes::card_bytes() const {
   auto f = [](size_t bytes) { return floored(bytes, kPageFloorBytes); };
   size_t sum = kStateBuffers * (f(res) + f(lora)) + f(xn) + f(s) + f(gate) + f(out) + f(logits) + f(tokens) + f(scratch);
+  if (sel_scratch > 0) sum += f(sel_scratch) + f(tiles);
   if (wire_inbox > 0) sum += wire_inbox + f(wire_step) + f(wire_error);
   return sum;
 }
 
-Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows) : fab_(fab), buf_rows_(buf_rows) {
+Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows, int rescore)
+    : fab_(fab), buf_rows_(buf_rows), rescore_(rescore) {
+  if (rescore < 0 || rescore > kernels::kHeadTilesMax) throw std::invalid_argument("qwen38 head: rescore 0.." + std::to_string(kernels::kHeadTilesMax) + " tiles");
   if (buf_rows < 1 || buf_rows > kRows) throw std::invalid_argument("qwen38 head: buffers of 1.." + std::to_string(kRows) + " rows, got " + std::to_string(buf_rows));
   hc_ = qwen38::hc_shape(cfg);
   const int C = static_cast<int>(fab.size());
@@ -55,7 +62,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
   vpc_ = vocab_per_card_of(cfg, C);
   const int W = hc_.width(), R = hc_.lowrank;
   lora_ld_ = lora_ld_of(cfg);
-  const Bytes z = bytes_of(cfg, C, buf_rows);
+  const Bytes z = bytes_of(cfg, C, buf_rows, rescore);
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
@@ -69,6 +76,13 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
     mix_.push_back(m);
     lm_.push_back(get("lm_head.weight").dense());
     if (lm_.back().n != vpc_ || m.down.n != R || m.up.n != W) throw std::runtime_error("qwen38 head: unexpected weight shapes");
+    if (rescore_) {
+      lm4_.push_back(lm_mat(get(kHeadW4Key)));
+      if (!lm4_.back().is_w4() || lm4_.back().n != vpc_ || lm4_.back().k != hc_.hidden) throw std::runtime_error("qwen38 head: unexpected int4 lm_head copy");
+      if ((lm_.back().kind != kernels::DenseKind::i8 && lm_.back().kind != kernels::DenseKind::bf16) || kernels::dense_auto_ksplit(vpc_, hc_.hidden) != 1)
+        throw std::runtime_error("qwen38 head: the rescore needs int8 or bf16 rows in one k item");
+      if (16 * rescore_ > vpc_ / 16 / kernels::head_select_parts(vpc_)) throw std::runtime_error("qwen38 head: too many rescore tiles for the slice");
+    }
 
     Card &k = cards_[static_cast<size_t>(c)];
     auto dev = [&](size_t bytes) { return fab.alloc(static_cast<size_t>(c), floored(bytes, kPageFloorBytes)); };
@@ -83,6 +97,10 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
     k.logits = static_cast<float *>(dev(z.logits));
     k.tokens = static_cast<int32_t *>(dev(z.tokens));
     k.scratch = dev(z.scratch);
+    if (rescore_) {
+      k.sel_scratch = dev(z.sel_scratch);
+      k.tiles = static_cast<int32_t *>(dev(z.tiles));
+    }
     if (C > 1) {
       k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), z.wire_inbox));
       k.wire.step = static_cast<int32_t *>(dev(z.wire_step));
@@ -119,7 +137,7 @@ Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
     for (void *p : {(void *)k.st.res[0], (void *)k.st.res[1], (void *)k.st.lora[0], (void *)k.st.lora[1], (void *)k.xn, (void *)k.s, (void *)k.gate, (void *)k.out, (void *)k.logits,
-                    (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step, (void *)k.wire.error})
+                    (void *)k.tokens, k.scratch, k.sel_scratch, (void *)k.tiles, (void *)k.wire.inbox, (void *)k.wire.step, (void *)k.wire.error})
       if (p) fab_.release(p);
   if (ids_host_) fab_.release(ids_host_);
 }
@@ -163,7 +181,17 @@ void Head::final_mix_own(int rows, const std::vector<bf16 *> &block) {
 
 void Head::lm_pick(int rows) {
   const size_t C = cards_.size();
-  for (size_t c = 0; c < C; ++c) ev_[c].lm = kernels::dense_gemm(fab_.compute(c), rows, cards_[c].out, lm_[c], cards_[c].logits);
+  for (size_t c = 0; c < C; ++c) {
+    auto &q = fab_.compute(c);
+    Card &k = cards_[c];
+    if (!rescore_) {
+      ev_[c].lm = kernels::dense_gemm(q, rows, k.out, lm_[c], k.logits);
+      continue;
+    }
+    lm_gemm(q, rows, k.out, lm4_[c], k.logits);
+    kernels::head_select_tiles(q, k.logits, vpc_, rows, vpc_, rescore_, k.sel_scratch, k.tiles);
+    ev_[c].lm = kernels::dense_gemm_tiles(q, rows, k.out, lm_[c], k.logits, k.tiles, rescore_ * kernels::head_select_parts(vpc_));
+  }
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);

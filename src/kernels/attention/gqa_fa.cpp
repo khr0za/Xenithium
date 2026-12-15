@@ -761,7 +761,7 @@ sycl::event fa_selected(sycl::queue &q, const GqaShape &s, int m, const GqaCache
 
 template <int G, int QB, int D = 256>
 sycl::event fa_kv(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
-                  bf16 *attn, bool p_lo, int qk, const GqaPageSets *sets = nullptr) {
+                  bf16 *attn, bool p_lo, int qk, const GqaPageSets *sets = nullptr, sycl::event *merge_ev = nullptr) {
   constexpr int NI = (QB / 8) * G;
   const FaTail tp = fa_tail_plan<NI>(q, (m + QB - 1) / QB * s.hkv());
   auto body = [&]() -> sycl::event {
@@ -790,21 +790,34 @@ sycl::event fa_kv(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, c
                 : attn_fa<QsaKv::bf16, G, QB, false, 0, D>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp);
   };
   sycl::event e = body();
-  if (tp.tail) e = attn_fa_merge<G, QB, D>(q, s, m, pos_word, y, ldy, attn, tp);
+  if (tp.tail) {
+    sycl::event me = attn_fa_merge<G, QB, D>(q, s, m, pos_word, y, ldy, attn, tp);
+    if (merge_ev) *merge_ev = me;
+    else e = me;
+  } else if (merge_ev) {
+    *merge_ev = e;
+  }
   return e;
 }
 
 }  // namespace
 
 sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word,
-                               const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn, const GqaTrainedPrefill &plan) {
+                               const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn, const GqaTrainedPrefill &plan,
+                               sycl::event *merge_ev) {
   if (s.kv != QsaKv::i8v4 || s.head_dim != 256 || s.grp() != 6 || !s.gate || s.window || s.rope_rows || c.slot_pages || c.ring_pages ||
       !plan.pages || !plan.counts || !plan.masks || plan.pitch != c.max_tokens / kPage)
     throw std::invalid_argument("gqa_attn_fa_trained: expected one text K8V4 slot and a valid per-row plan");
   auto run = [&]<int QB,bool Skip=false>() {
     const FaTail tp = fa_tail_plan<(QB / 8) * 6>(q, (m + QB - 1) / QB * s.hkv());
     auto e = attn_fa<QsaKv::i8v4, 6, QB, false, 1, 256, false, false, true,Skip>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr, tp, nullptr, plan);
-    if (tp.tail) e = attn_fa_merge<6, QB, 256>(q, s, m, pos_word, y, ldy, attn, tp);
+    if (tp.tail) {
+      auto me = attn_fa_merge<6, QB, 256>(q, s, m, pos_word, y, ldy, attn, tp);
+      if (merge_ev) *merge_ev = me;
+      else e = me;
+    } else if (merge_ev) {
+      *merge_ev = e;
+    }
     return e;
   };
   if(plan.subtiles) {
@@ -820,7 +833,7 @@ sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const 
 }
 
 sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
-                               const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree) {
+                               const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree, sycl::event *merge_ev) {
   if (tree && stride < kSegRec) throw std::invalid_argument("gqa_attn_fa_decode: a tree segment needs its record");
   if (s.head_dim != 256 || s.grp() != 6 || !s.gate || s.window > 0 || c.ring_pages > 0 || m < 1 || m > 16)
     throw std::invalid_argument("gqa_attn_fa_decode: grp 6 at head_dim 256 with the gate, 1..16 rows of one segment");
@@ -831,8 +844,8 @@ sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const G
   } guard(stride >= kSegRec && c.slot_pages ? rec + kSegSlot : nullptr, c.slot_pages, tree ? rec : nullptr);
   GqaCache c0 = c;
   c0.slot_pages = 0;
-  return m <= 8 ? fa_kv<6, 8>(q, s, m, c0, rec + kSegPos, y, ldy, qb, attn, p_lo, qk)
-                : fa_kv<6, 16>(q, s, m, c0, rec + kSegPos, y, ldy, qb, attn, p_lo, qk);
+  return m <= 8 ? fa_kv<6, 8>(q, s, m, c0, rec + kSegPos, y, ldy, qb, attn, p_lo, qk, nullptr, merge_ev)
+                : fa_kv<6, 16>(q, s, m, c0, rec + kSegPos, y, ldy, qb, attn, p_lo, qk, nullptr, merge_ev);
 }
 
 void gqa_attn_fa_set_tail(int mode) { g_tail_on = std::clamp(mode, 0, 2); }
@@ -845,7 +858,8 @@ int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
 }
 
 sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
-                        const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group, bool p_lo, int qk, const gqa_bf16 *sinks, const GqaPageSets *page_sets) {
+                        const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group, bool p_lo, int qk, const gqa_bf16 *sinks, const GqaPageSets *page_sets,
+                        sycl::event *merge_ev) {
   if (c.slot_pages) throw std::invalid_argument("gqa_attn_fa: one slot (page table without slot stride)");
   if (page_sets) {
     if (s.head_dim != 256 || s.grp() != 6 || s.window > 0 || sinks || c.ring_pages > 0)
@@ -859,9 +873,13 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
     if (qk != 0 && (qk != 2 || p_lo || s.kv != QsaKv::i8)) throw std::invalid_argument("gqa_attn_fa: grp 8 (flint): qk 0, or 2 on the int8 KV with P hi only");
     if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
       throw std::invalid_argument("gqa_attn_fa: the KV ring must hold the window and the call's rows");
-    if (rows_per_group == 0 || rows_per_group == 32) return fa_flint<32>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks);
-    if (rows_per_group == 16) return fa_flint<16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks);
-    if (rows_per_group == 24) return fa_flint<24>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks);
+    auto ret_flint = [&](sycl::event e) {
+      if (merge_ev) *merge_ev = e;
+      return e;
+    };
+    if (rows_per_group == 0 || rows_per_group == 32) return ret_flint(fa_flint<32>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks));
+    if (rows_per_group == 16) return ret_flint(fa_flint<16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks));
+    if (rows_per_group == 24) return ret_flint(fa_flint<24>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks));
     throw std::invalid_argument("gqa_attn_fa: grp 8 runs 16 / 24 / 32 rows per group");
   }
   if (s.window > 0 || sinks || c.ring_pages > 0) throw std::invalid_argument("gqa_attn_fa: windows / sinks / rings are built for grp 8 at head_dim 128");
@@ -870,19 +888,19 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
   if (qk == 2 && p_lo) throw std::invalid_argument("gqa_attn_fa: qk 2 runs with P hi only (p_lo false)");
   if (s.head_dim == 128) {  // arch llama: grp 7 (Nanbeige4.3), no gate; 4 x 7 = 28 items at 32 rows, 2 x 7 at 16
     if (s.grp() != 7 || s.gate || s.qk_norm) throw std::invalid_argument("gqa_attn_fa: head_dim 128 is built for 7 q heads per kv head without gate");
-    if (rows_per_group == 0 || rows_per_group == 32) return fa_kv<7, 32, 128>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
-    if (rows_per_group == 16) return fa_kv<7, 16, 128>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
-    if (rows_per_group == 24) return fa_kv<7, 24, 128>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
+    if (rows_per_group == 0 || rows_per_group == 32) return fa_kv<7, 32, 128>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, nullptr, merge_ev);
+    if (rows_per_group == 16) return fa_kv<7, 16, 128>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, nullptr, merge_ev);
+    if (rows_per_group == 24) return fa_kv<7, 24, 128>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, nullptr, merge_ev);
     throw std::invalid_argument("gqa_attn_fa: head_dim 128 runs 16 / 24 / 32 rows per group");
   }
   if (s.grp() == 6) {
-    if (rows_per_group == 0 || rows_per_group == 40) return fa_kv<6, 40>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets);
-    if (rows_per_group == 32) return fa_kv<6, 32>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets);
-    if (rows_per_group == 16) return fa_kv<6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets);
+    if (rows_per_group == 0 || rows_per_group == 40) return fa_kv<6, 40>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets, merge_ev);
+    if (rows_per_group == 32) return fa_kv<6, 32>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets, merge_ev);
+    if (rows_per_group == 16) return fa_kv<6, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, page_sets, merge_ev);
   }
   if (s.grp() == 12) {
-    if (rows_per_group == 0 || rows_per_group == 16) return fa_kv<12, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
-    if (rows_per_group == 8) return fa_kv<12, 8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
+    if (rows_per_group == 0 || rows_per_group == 16) return fa_kv<12, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, nullptr, merge_ev);
+    if (rows_per_group == 8) return fa_kv<12, 8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, nullptr, merge_ev);
   }
   throw std::invalid_argument("gqa_attn_fa: built for 6 (16 / 32 / 40 rows per group) or 12 (8 / 16) q heads per kv head");
 }

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
@@ -169,6 +170,10 @@ HcEvents hc_mixer_rows(sycl::queue &q, const HcShape &s, int m, HcState &st, con
 HcEvents hc_mixer_rows_part(sycl::queue &q, const HcShape &s, int r0, int r1, const HcState &st, const hc_bf16 *block, const HcWeights &w,
                             const HcRowsScratch &sc, hc_bf16 *out, const QuadOwnerSum *block_sum = nullptr);
 void hc_mixer_rows_flip(HcState &st, const HcWeights &w);
+// Rows of one pass of the many-row mixer: keeps xn (8-10 MB) and residual rows L2-resident across down and up+mix.
+inline constexpr int kHcRowsPass = 512;
+HcEvents hc_mixer_rows_passes(sycl::queue &q, const HcShape &s, int r0, int r1, const HcState &st, const hc_bf16 *block, const HcWeights &w,
+                              const HcRowsScratch &sc, hc_bf16 *out, std::vector<HcEvents> *ev = nullptr);
 
 // ---- host reference ------------------------------------------------------------------------
 // A matrix as the device holds it, for the reference: value(n, k) = w[n * k_dim + k] * scale[n]

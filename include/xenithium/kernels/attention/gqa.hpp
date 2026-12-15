@@ -437,16 +437,17 @@ void gqa_decode_fa_set(bool on);
 // split's units then share a block's selected pages instead of its tiles.
 sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group = 0, bool p_lo = true, int qk = 0, const gqa_bf16 *sinks = nullptr,
-                        const GqaPageSets *page_sets = nullptr);
-// gqa_attn_fa (16 rows per group) on a decode step's one segment of m <= 16 rows: positions and slot from the
+                        const GqaPageSets *page_sets = nullptr, sycl::event *merge_ev = nullptr);
+// gqa_attn_fa (8 or 16 rows per group) on a decode step's one segment of m <= 16 rows: positions and slot from the
 // segment record rec (stride >= kSegRec; stride 0: rec is a bare position word, slot 0) over c's slot page table.
 // tree: the segment may be a DDTree (record kSegTree): each row reads the context below the segment and its ancestors.
 sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
-                               const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree = false);
+                               const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree = false, sycl::event *merge_ev = nullptr);
 // The rows per work-group gqa_attn_fa runs for rows_per_group (0 = the shape's default): the row block that shares a page set.
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group);
 sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word,
-                               const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn, const GqaTrainedPrefill &plan);
+                               const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn, const GqaTrainedPrefill &plan,
+                               sycl::event *merge_ev = nullptr);
 // gqa_attn_sdpa (gqa_sdpa.cpp, oneDNN Graph): the prefill attention on oneDNN's fused GQA kernel
 // (`sdpa,ocl:micro`), one kv head per call: gather the head's context [0, pos0 + m) from the pages into contiguous f16
 // K | V (int8: f16(code x scale); bf16: f16(value)), q to f16, then softmax(q . K^T / 16) . V with oneDNN's bottom-right

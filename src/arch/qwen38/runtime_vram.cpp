@@ -48,7 +48,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   const DecodeBytes dec = decode_bytes(cfg, opt, d, card);
   const PrefillBytes pf = prefill_bytes(cfg, opt, d, card);
   ModelVram v{.state_bytes = dec.state_bytes() + pf.state_bytes(),
-              .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows).card_bytes() +
+              .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows, opt.head_rescore).card_bytes() +
                                HeadCands::card_bytes(d.vocab_per_card, d.buf_rows)};
   if (d.cards == kMaxCards) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();

@@ -7,6 +7,7 @@
 #include <future>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -32,6 +33,7 @@
 #include "model_internal.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -193,7 +195,7 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
   if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // GDN projections from the directory's int4 GPTQ tensors (xenithium-bake gdn4-calib)
     for (auto &sp : plan) {
-      if (sp.store != model::DenseSpec::Store::i8 || !gdn_w4_takes(sp.name, opt.gdn_w4)) continue;
+      if ((sp.store != model::DenseSpec::Store::i8 && sp.store != model::DenseSpec::Store::bf16) || !gdn_w4_takes(sp.name, opt.gdn_w4)) continue;
       auto packed = [](const std::string &n) { return n.substr(0, n.size() - 6) + "qweight"; };  // "...weight" -> "...qweight"
       if (!ck.find(packed(sp.name)))
         throw std::runtime_error("qwen38 model: gdn_w4: " + packed(sp.name) + " missing (make the directory with xenithium-bake gdn4-calib)");
@@ -205,13 +207,26 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
       ++out.w4_overrides;
     }
   for (auto &sp : plan)  // int4 RTN for the matrices whose consumer has a W4 path
-    if (sp.store == model::DenseSpec::Store::i8 && name_matches(sp.name, opt.w4_tensors)) {
+    if ((sp.store == model::DenseSpec::Store::i8 || sp.store == model::DenseSpec::Store::bf16) && name_matches(sp.name, opt.w4_tensors)) {
       if (sp.name.find(".linear_attn.in_proj_qkv.") == std::string::npos && sp.name.find(".linear_attn.out_proj.") == std::string::npos)
         throw std::invalid_argument("qwen38 model: w4_tensors: " + sp.name + " has no W4 consumer (GDN in_proj_qkv / out_proj only)");
       sp.store = model::DenseSpec::Store::w4r;
       sp.w4_mse = opt.w4_mse;
       ++out.w4_overrides;
     }
+  if (opt.head_rescore > 0) {  // int4 RTN copy of lm_head beside the int8 / bf16 rows (Head::kHeadW4Key)
+    std::vector<model::DenseSpec> extra;
+    for (const auto &sp : plan)
+      if (sp.name == "lm_head.weight" && sp.key.empty()) {
+        model::DenseSpec w = sp;
+        w.key = Head::kHeadW4Key;
+        w.store = model::DenseSpec::Store::w4r;
+        w.w4_mse = true;
+        extra.push_back(w);
+      }
+    if (extra.size() != 1) throw std::runtime_error("qwen38 model: head_rescore: no plain lm_head.weight in the plan");
+    plan.insert(plan.end(), extra.begin(), extra.end());
+  }
   return out;
 }
 
@@ -296,7 +311,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
-  head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows());
+  head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
@@ -325,6 +340,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   std::memset(seg_pin_, 0, sizeof(seg_words_));
   if (opt.prefill_chunk < 4 || opt.prefill_chunk % 4) throw std::invalid_argument("qwen38 model: prefill_chunk must be a positive multiple of 4");
   if (opt.prefill_dense_onednn >= 0) k::pf_dense_set_onednn(opt.prefill_dense_onednn);  // (process-wide)
+  if (opt.gdn_w4 & 3) {
+    k::w4a16_pf_set_a8(opt.gdn_pf_a8);
+    if (opt.gdn_pf_a8)
+      for (int c = 0; c < nc_; ++c)
+        k::w4a16_pf_a8_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, std::max(cfg_.hidden, cfg_.lin_v_heads * cfg_.lin_v_dim));
+  }
   pf_ple_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(opt.prefill_chunk + 4) * ps_.shape.emb * 2));
   std::memset(pf_ple_, 0, static_cast<size_t>(opt.prefill_chunk + 4) * ps_.shape.emb * 2);
 
@@ -615,6 +636,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.sel = static_cast<int32_t *>(dev(pz.qsa_sel));
         r.sel_n = static_cast<int32_t *>(dev(pz.qsa_sel_n));
         r.score = static_cast<uint32_t *>(dev(pz.qsa_score));
+        r.score_words = pz.qsa_score / 4;
         // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): its partials at the
         // 8-tile tiling and 64 rows' at the decode's tiling; xmx: q's codes for the batch
         constexpr int B = k::kQsaRowsBatch;
@@ -1891,8 +1913,13 @@ void Model::dec_owner_init() {
 
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
+  static const std::pair<int, int> hc_ks = [] {
+    std::pair<int, int> v{0, 0};
+    if (const auto e = util::env_text("XEN_HC_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &v.first, &v.second);
+    return v;
+  }();
   if (!dec_by_owner(rows))
-    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, 0, 0, m.pending);
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, hc_ks.first, hc_ks.second, m.pending);
   k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
@@ -2044,7 +2071,12 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.tree = gdn_tree, g.tree_S = K.tree_S;
         k::GdnScratch gsc = K.gsc;
         if (attn_hc) gsc.pending = &attn_sum[c];
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya);
+        static const std::pair<int, int> gks = [] {
+          std::pair<int, int> v{0, 0};
+          if (const auto e = util::env_text("XEN_GDN_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &v.first, &v.second);
+          return v;
+        }();
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya, gks.first, gks.second);
         mark(c, StepProfile::gdn, e.qkvz, attn_hc ? e.out : e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }

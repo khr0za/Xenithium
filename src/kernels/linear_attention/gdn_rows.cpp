@@ -42,6 +42,37 @@ template <int MODE, bool NORM>
 class GrState;
 class GrNorm;
 class GrNormRc;
+template <int VH>
+class GrNormQuant;
+
+// Step 6 and the out projection's per-row int8 quantiser (pf_dense's PfA8::row form) in one launch: one work-group of
+// VH items per row, item hv computes value head hv's gated norm, rounds to bf16, reduces row amax in SLM, and writes
+// int8 codes + row scale identical to pf_a8_quantize on y.
+template <int VH, class NormValue>
+sycl::event norm_quant_rows(sycl::queue &q, int m, NormValue norm_value, int8_t *codes, float *row_scale) {
+  constexpr int kRowW = VH * kD;
+  return q.parallel_for<GrNormQuant<VH>>(sycl::nd_range<1>(static_cast<size_t>(m) * VH, VH), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<VH * sizeof(float)>();
+    const int r = static_cast<int>(it.get_group(0)), hv = static_cast<int>(it.get_local_id(0));
+    const esimd::simd<float, kD> v = esimd::simd<bf16, kD>(norm_value(r, hv));
+    esimd::slm_scalar_store<float>(static_cast<uint32_t>(hv * sizeof(float)), esimd::hmax<float>(esimd::abs(v)));
+    esimd::barrier();
+    const float amax = esimd::hmax<float>(esimd::slm_block_load<float, VH>(0));
+    esimd::simd<int8_t, kD> qv(0);
+    if (amax > 0.f) {
+      const float inv = esimd::div_ieee(127.f, amax);
+      const esimd::simd<float, kD> t = esimd::rnde<float, kD>(v * inv);
+      qv = esimd::simd<int8_t, kD>(esimd::max(esimd::min(t, 127.f), -127.f));
+    }
+    esimd::block_store<int8_t, kD>(codes + static_cast<size_t>(r) * kRowW + hv * kD, qv);
+    if (hv == 0) row_scale[r] = amax > 0.f ? esimd::div_ieee(amax, 127.f) : 0.f;
+  });
+}
+
+constexpr bool norm_quant_heads(int vh) { return vh == 16 || vh == 32; }
+
+GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &w, const GdnRowsScratch &sc, const PfA8 *a8, const PairRowsWire *wire,
+                    int wire_parity, bf16 *out);
 
 // GdnRowsState's buffers in a kernel: its pointers, or (rec set) the slot's buffers of bufs at the record's parity,
 // read on the device.
@@ -228,10 +259,11 @@ sycl::event row_core(sycl::queue &q, const GdnShape &s, int m, int pos, const Gd
   });
 }
 
-// GdnRowsScratch::fused_norm picks the kernel. Two kernels: the row core that stores o has no SLM and no barrier.
+// Two kernels: the row core that stores o has no SLM and no barrier.
 template <int MODE>
-sycl::event launch_row_core(sycl::queue &q, const GdnShape &s, int m, int pos, const GdnRowsState &st, const GdnRowsScratch &sc, const GdnScanNorm &nm) {
-  return sc.fused_norm ? row_core<MODE, true>(q, s, m, pos, st, sc, nm) : row_core<MODE, false>(q, s, m, pos, st, sc, nm);
+sycl::event launch_row_core(sycl::queue &q, const GdnShape &s, int m, int pos, const GdnRowsState &st, const GdnRowsScratch &sc, const GdnScanNorm &nm,
+                            bool fuse_norm) {
+  return fuse_norm ? row_core<MODE, true>(q, s, m, pos, st, sc, nm) : row_core<MODE, false>(q, s, m, pos, st, sc, nm);
 }
 }  // namespace
 
@@ -487,13 +519,18 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   // and, with sc.fused_norm, the row core its own, so no o row reaches memory. Without sc.fused_norm the row core
   // stores its rows' o and step 6 norms them.
   const bool fold = st.pos >= 0 && gdn_scan_max_chunks(m) > 0;
+  // One card's int8 out projection on W8A8 per row takes its codes from norm_quant_rows: both the scan and the row core
+  // store o so norm_quant_rows norms every row directly into the out GEMM's int8 codes (y is never written).
+  const bool w4o = w.out4.w != nullptr;
+  const bool norm_quant = fold && !wire && !sc.out_later && !w4o && sc.a8.q && sc.a8.row && w.out.kind == DenseKind::i8 && norm_quant_heads(vh);
+  const bool rc_fuse = sc.fused_norm && !norm_quant;
   if (st.snap_pos >= 0 && (!fold || st.snap_pos % kGdnChunk || st.snap_pos <= st.pos || st.snap_pos >= st.pos + m || !st.snap_S || !st.snap_win))
     throw std::invalid_argument("gdn_rows: a snapshot at a multiple of 64 inside a call on the chunked scan");
   if (st.snap_pos >= 0 && st.rec) throw std::invalid_argument("gdn_rows: a snapshot takes the host's position and state (no rec)");
-  GdnScanNorm nm{sc.yq + CC, ldy, w.norm, eps, sc.y, s.swish};
+  GdnScanNorm nm{sc.yq + CC, ldy, w.norm, eps, norm_quant ? nullptr : sc.y, s.swish};
   if (y16) nm.z16 = yh + CC;
   if (fold) {
-    traced(GdnStage::state, launch_row_core<kRcLead>(q, s, m, st.pos, st, sc, nm));
+    traced(GdnStage::state, launch_row_core<kRcLead>(q, s, m, st.pos, st, sc, nm, rc_fuse));
     sycl::event pre;  // the scan's precompute, its own stage
     if (st.snap_pos >= 0) {  // the scan in two parts around snap_pos, S copied out between them
       traced(GdnStage::state, gdn_scan(q, s, m, st.pos, accept, sc.qn, sc.kn, sc.cv, sc.gate, sc.lgate, st.S, sc.o, sc.scan, nm, 1, st.snap_pos, &pre));
@@ -506,18 +543,18 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
                                                       st.bufs.slot_S));
       traced(GdnStage::scan_pre, pre);
     }
-    traced(GdnStage::state, launch_row_core<kRcTrail>(q, s, m, st.pos, st, sc, nm));
+    traced(GdnStage::state, launch_row_core<kRcTrail>(q, s, m, st.pos, st, sc, nm, rc_fuse));
   } else {
-    traced(GdnStage::state, launch_row_core<kRcAll>(q, s, m, 0, st, sc, nm));
+    traced(GdnStage::state, launch_row_core<kRcAll>(q, s, m, 0, st, sc, nm, rc_fuse));
   }
 
-  // 6 gated norm per (row, value head) of the row core's rows, as a launch of its own
-  if (!sc.fused_norm) {
+  // 6 gated norm per (row, value head): fused norm + quant into int8 codes when norm_quant, else standalone when !rc_fuse
+  if (norm_quant || !rc_fuse) {
     const bf16 *o = sc.o, *nw = w.norm;
     const float *yq = sc.yq;
     bf16 *y = sc.y;
     const bool swish = s.swish;
-    auto norm = [=](int r, int hv) SYCL_ESIMD_FUNCTION {
+    auto norm_value = [=](int r, int hv) SYCL_ESIMD_FUNCTION {
       const esimd::simd<float, kD> ov = esimd::block_load<bf16, kD>(o + static_cast<size_t>(r) * VW + hv * kD);
       const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
       const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
@@ -525,10 +562,14 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
       const esimd::simd<float, kD> z = y16 ? esimd::simd<float, kD>(esimd::block_load<bf16, kD>(yh + zat)) : round_bf16<kD>(esimd::block_load<float, kD>(yq + zat));
       esimd::simd<float, kD> gate = sigmoid_v<kD>(z);
       if (swish) gate = z * gate;  // qwen35: silu(z) = z sigmoid(z), the decode core's expression
-      const esimd::simd<float, kD> yv = ov * rr * wn * gate;
-      esimd::block_store<bf16, kD>(y + static_cast<size_t>(r) * VW + hv * kD, esimd::simd<bf16, kD>(yv));
+      return esimd::simd<float, kD>(ov * rr * wn * gate);
     };
-    if (!fold) {
+    auto norm = [=](int r, int hv) SYCL_ESIMD_FUNCTION {
+      esimd::block_store<bf16, kD>(y + static_cast<size_t>(r) * VW + hv * kD, esimd::simd<bf16, kD>(norm_value(r, hv)));
+    };
+    if (norm_quant) {
+      traced(GdnStage::norm, vh == 32 ? norm_quant_rows<32>(q, m, norm_value, sc.a8.q, sc.a8.s) : norm_quant_rows<16>(q, m, norm_value, sc.a8.q, sc.a8.s));
+    } else if (!fold) {
       traced(GdnStage::norm, q.parallel_for<GrNorm>(sycl::range<1>(static_cast<size_t>(m) * vh), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
         norm(static_cast<int>(id[0] / vh), static_cast<int>(id[0] % vh));
       }));
@@ -551,13 +592,21 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
 
   // 7 out projection + the two-card sum
   if (sc.out_later) return ev;  // the caller runs gdn_rows_out over the rows of several calls
-  const GdnEvents t = gdn_rows_out(q, s, m, w, sc, wire, wire_parity, out);
+  PfA8 codes_ready = sc.a8;
+  codes_ready.ready = true;
+  const GdnEvents t = out_stage(q, s, m, w, sc, norm_quant ? &codes_ready : sc.a8.on(), wire, wire_parity, out);
   ev.out = t.out, ev.send = t.send, ev.reduce = t.reduce;
   return ev;
 }
 
 GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &w, const GdnRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
                        bf16 *out) {
+  return out_stage(q, s, m, w, sc, sc.a8.on(), wire, wire_parity, out);
+}
+
+namespace {
+GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &w, const GdnRowsScratch &sc, const PfA8 *a8, const PairRowsWire *wire,
+                    int wire_parity, bf16 *out) {
   if (m < 1) throw std::invalid_argument("gdn_rows_out: rows");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gdn_rows_out: a wire is needed exactly with more than one card");
   if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("gdn_rows_out: the split sum is two- or four-card");
@@ -573,7 +622,10 @@ GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeight
   auto out_gemm = [&](int lo, int rows) {
     const bf16 *ya = sc.y + static_cast<size_t>(lo) * VW;
     float *pp = sc.partial + static_cast<size_t>(lo) * H;
-    return traced(w4o ? w4a16_gemm_pf(q, rows, ya, VW, w.out4.w, w.out4.scales, pp, H, H, VW) : pf_dense(q, rows, w.out, ya, VW, PfOut{pp, nullptr, H}, sc.a8.on()));
+    PfA8 at{};
+    if (a8 && a8->ready) at = PfA8{.q = a8->q + static_cast<size_t>(lo) * VW, .s = a8->s + lo, .row = true, .ready = true};
+    const PfA8 *a8_rows = a8 && a8->ready ? &at : a8;
+    return traced(w4o ? w4a16_gemm_pf(q, rows, ya, VW, w.out4.w, w.out4.scales, pp, H, H, VW) : pf_dense(q, rows, w.out, ya, VW, PfOut{pp, nullptr, H}, a8_rows));
   };
   if (wire && wire->split && wire->send) {
     // the peer's rows first, their copy beside the own rows
@@ -590,5 +642,6 @@ GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeight
   if (!wire || !wire->split) ev.reduce = traced(pair_reduce_rows(q, m, H, sc.partial, wire, wire_parity, out));
   return ev;
 }
+}  // namespace
 
 }  // namespace xenithium:kernels

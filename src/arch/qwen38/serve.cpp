@@ -24,6 +24,7 @@
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
 #include "xenithium/model/arch.hpp"
@@ -56,7 +57,11 @@ int step_rows_cap_of(const serve::Options &o) {
 // one form, W8A16 (experts_option_conflict refuses the int4 forms); int8 experts take theirs from --w8-expert-act.
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
-  return o.tp == 4 && !c.w8_experts() ? "w4a8" : "w4a16";
+  if (c.w8_experts()) return "w4a16";
+  kernels::MoeShape card = moe_shape(c, o.tp, true);
+  card.rot = c.w_rotate;
+  const bool a8_blocks = o.tp == 4 || (o.tp == 1 && kernels::moe_rows_blk8_shape(card));
+  return a8_blocks ? "w4a8" : "w4a16";
 }
 
 // ModelOptions::prefill_moe_a8: the int4 experts' W4A8 (--prefill-moe), or the int8 experts' W8A8 (--w8-expert-act int8).
@@ -141,9 +146,13 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_cold_stage = o.prefill_cold_stage;
   mo.prefill_fetch = o.prefill_fetch;
   mo.ple_dir = o.ple_dir;  // --ple-dir: the n-gram table from another folder (empty: the model's)
+  if (o.lm_head == "int4") throw std::invalid_argument("qwen38: --lm-head int4 alone is not served (use int4-rescore)");
+  mo.head_rescore = o.lm_head == "int4-rescore" ? Head::kRescoreTiles : 0;  // auto / int8 = the int8 / bf16 head
+  if (const auto e = util::env_text("XEN_MOE_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &mo.moe_gu_ksplit, &mo.moe_dn_ksplit);
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
   mo.exchange = o.expert_exchange == "on";
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
+  mo.gdn_pf_a8 = o.prefill_w4 == "a8";
   mo.threads = o.threads;
   mo.mtp_dir = mtp_dir_of(o);
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
@@ -262,9 +271,31 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
   double state_gib = static_cast<double>(mv.state_bytes) / G;
   double runtime_gib = static_cast<double>(mv.scratch_bytes) / G + vision_plan(o, cfg).max_gib() + kTargetUnsized.gib(split);
   if (!mo.mtp_dir.empty()) {
-    if (model::Checkpoint::open(mo.mtp_dir).find(kMtpDraftHeadCodes)) {  // the int2 draft head beside the dense store
+    const auto mck = model::Checkpoint::open(mo.mtp_dir);
+    if (mck.find(kMtpDraftHeadCodes)) {  // the int2 draft head beside the dense store
       const MtpDraftHeadBytes h = mtp_draft_head_bytes(c, cards);
       weights_gib += static_cast<double>(h.codes + h.scales) / G;
+    } else if (mo.mtp_vocab > 0 && mo.mtp_vocab % 64 == 0 && !c.eos.empty()) {
+      const int64_t e0 = *std::min_element(c.eos.begin(), c.eos.end()), s0 = e0 / 64 * 64;
+      if (mo.mtp_vocab <= s0 && s0 + 128 <= c.vocab) {
+        model::DenseSpec sp;
+        sp.name = "lm_head.weight";
+        sp.split = model::DenseSpec::Split::rows;
+        sp.store = mo.dense_bytes == 1 ? model::DenseSpec::Store::i8 : model::DenseSpec::Store::bf16;
+        if (mo.mtp_head_w4) {
+          if (ck.find("lm_head.qweight")) {
+            sp.name = "lm_head.qweight";
+            sp.store = model::DenseSpec::Store::w4;
+            sp.w4_layout = model::DenseSpec::W4Layout::gptq;
+          } else {
+            sp.store = model::DenseSpec::Store::w4r;
+          }
+        }
+        sp.comp = model::Component::lm_head;
+        sp.row_ranges = {{0, mo.mtp_vocab}, {s0, s0 + 128}};
+        sp.key = "mtp.draft_vocab_head";
+        weights_gib += static_cast<double>(std::ranges::max(load::dense_card_bytes(ck, {sp}, cards))) / G;
+      }
     }
     runtime_gib += kMtpUnsized.gib(split);
   }
