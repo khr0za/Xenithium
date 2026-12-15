@@ -9,6 +9,7 @@ namespace {
 
 constexpr Choice kPrefillMoeChoices[] = {{"auto"}, {"w4a8"}, {"w4a16"}, {"w4a16-fast"}};
 constexpr Choice kW8ExpertActChoices[] = {{"bf16", "bf16 (W8A16, the same numerics as generation)"}, {"int8", "int8 (W8A8, numerics change)"}};
+constexpr Choice kDenseBytesChoices[] = {{"1", "int8 per row (default)"}, {"2", "bf16 dense trunk and lm_head"}};
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
@@ -73,6 +74,17 @@ constexpr Setting kEntries[] = {
          "Takes (int8): - exactness: the output changes slightly; VRAM for the codes and scales.\n"
          "Note: the server refuses `int8` on a checkpoint whose experts are not int8. Generation always runs W8A16.\n"
          "Output: a numerics change with `int8`."},
+    {.key = "XEN_DENSE_BYTES", .flag = "--dense-bytes", .label = "Dense trunk precision", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kDenseBytesChoices}, .bind = bind<&serve::Options::dense_bytes>(), .value_hint = "1|2",
+     .needs = {Capability::moe_numerics}, .output = Output::numerics, .moves_memory = true,
+     .brief = "qwen38: precision of the dense trunk and `lm_head` weights in VRAM.\n"
+         "\n"
+         "`1`  per-row int8 converted at load (the default)\n"
+         "`2`  bf16 dense trunk, shared experts, and `lm_head` while routed experts keep their checkpoint format\n"
+         "\n"
+         "Gives (`2`): + quality closer to the BF16 model, especially with 8-bit routed experts.\n"
+         "Takes (`2`): - VRAM for the wider dense trunk and `lm_head` weights, leaving less room for hot experts or KV.\n"
+         "Output: a numerics change with `2`."},
     {.key = "XEN_PREFILL_DENSE", .flag = "--prefill-dense", .label = "Prefill dense trunk", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillDenseChoices}, .bind = bind<&serve::Options::prefill_dense>(), .value_hint = "w8a8|w8a8-row|w8a16",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,

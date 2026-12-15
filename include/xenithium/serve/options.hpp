@@ -65,6 +65,7 @@ struct Options {
   std::string prefill_a8_body = "auto";  // auto | slm | direct: qwen35 W4A8 prefill GEMM body
   std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on four cards, else w4a16)
   std::string w8_expert_act = "bf16";  // qwen38 int8 experts: bf16 | int8, their activations while reading the prompt
+  int dense_bytes = 1;  // qwen38: dense trunk and lm_head precision (1 = int8 per row, 2 = bf16)
   std::string prefill_dense = "w8a8-row";  // qwen38
   // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 8 or 6 q heads per
   // kv head on a card), and its rows per launch (a multiple of 64)
