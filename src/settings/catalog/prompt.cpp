@@ -200,6 +200,30 @@ constexpr Setting kEntries[] = {
          "Takes: - a long prompt can take longer to read while others generate (it gets at most its share).\n"
          "Note: every model. 0 and 1 also mean off.\n"
          "Output: the same."},
+    {.key = "XEN_PREFILL_COHORT", .label = "Cohort prefill draining", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "When two or more prompts wait while nothing decodes, finish prefilling that bounded cohort in full chunks before entering decode.\n"
+         "\n"
+         "`1` or empty  on (the default)\n"
+         "`0`  off: interleave decode as soon as the first prompt finishes\n"
+         "\n"
+         "Gives (1): + cohort prompt speed and + batched decode throughput when several requests arrive together.\n"
+         "Takes (1): - time to first token of the shortest prompt in a burst.\n"
+         "Output: identical."},
+    {.key = "XEN_PF_COALESCE_MS", .label = "Short-prompt coalesce window", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 2000, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment,
+     .brief = "With `XEN_PREFILL_MERGE` above 1 while other streams decode, hold a small waiting set of short mergeable prompts up to this many ms so staggered arrivals share one merged prefill call.\n"
+         "\n"
+         "`0` or empty  off (the default)\n"
+         "\n"
+         "Gives: + merged prefill batch size on staggered short bursts.\n"
+         "Takes: - time to first token up to the coalesce window while other streams decode.\n"
+         "Output: identical."},
+    {.key = "XEN_PF_COALESCE_MIN", .label = "Short-prompt coalesce target", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 2, .hi = 16, .empty_ok = true}, .unit = "prompts", .delivery = Delivery::environment,
+     .brief = "With `XEN_PF_COALESCE_MS` above 0, release the coalesce hold early once at least this many mergeable short prompts are waiting. Empty: 4.\n"
+         "\n"
+         "Output: identical."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
     {.key = "XEN_PROMPT_GROUP", .label = "Prompt group rows (GLM-5.3)", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true},
      .unit = "rows", .delivery = Delivery::environment, .hidden = true,

@@ -378,6 +378,47 @@ constexpr Setting kEntries[] = {
         "off by default.<br><br>Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps. A low "
         "single-digit gain in steps per second (2 x Arc B60, 1-4 streams); a step of more than 16 sequences or 16 rows a sequence runs as "
         "without.<br>Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
+    {.key = "XEN_DEPTH_RESET", .label = "Reset depth on new lone request", .group = Group::speculative, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "With `XEN_ADAPTIVE_DEPTH` on at one stream, reset the adaptive draft depth to full depth when a new single request starts instead of carrying the previous request's lowered depth.\n"
+         "\n"
+         "`1` or empty  on (the default)\n"
+         "`0`  off: keep the previous lone request's depth\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DEPTH_HOLD", .label = "Adaptive depth hold steps", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .unit = "steps", .delivery = Delivery::environment,
+     .brief = "Minimum speculative steps at one stream count between two adaptive draft depth changes. Empty: 32.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DEPTH_MARGIN", .label = "Adaptive depth switch margin", .group = Group::speculative, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1, .empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "Relative expected-rate improvement another draft depth must beat the current depth by before adaptive depth switches. Empty: 0.10.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DEPTH_EXPLORE", .label = "Adaptive depth explore cadence", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .unit = "steps", .delivery = Delivery::environment,
+     .brief = "Speculative step cadence at which adaptive depth probes full depth so higher positions stay measured. `0` turns exploration off. Empty: 16.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_BATCH_DEPTHS", .label = "Batch-aware draft depth caps", .group = Group::speculative, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "Optional per-batch upper caps on speculative draft depth, written as `N:D` pairs (`1:8,2:7,4:6,8:5`) or a positional comma list (`7,7,5,4`). Empty: use the model table unchanged.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DRAFT_CONF_CUT", .label = "Chain draft confidence cutoff", .group = Group::speculative, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1, .empty_ok = true, .hi_open = true}, .delivery = Delivery::environment,
+     .brief = "When above `0`, trim trailing chain drafts from the first draft whose drafter probability falls below this threshold before verification. Empty or `0`: off.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_CONF_LOGIT_BINS", .label = "Logit-spaced confidence bins", .group = Group::speculative, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "With `XEN_CONF_ROWS` on, bin drafter probabilities on `logit(q)` (16 bins over [-4, 9]) instead of 10 linear bins for finer resolution above `q = 0.9`.\n"
+         "\n"
+         "`1` or empty  on (the default)\n"
+         "`0`  off: use linear bins\n"
+         "\n"
+         "Output: the same."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
     {.key = "XEN_MTP_BATCH_DEPTH", .label = "Batched MTP depth (GLM-5.3)", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,

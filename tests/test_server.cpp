@@ -756,6 +756,7 @@ class FakeModel final : public core::StepModel {
     if (positions > static_cast<size_t>(held_pages_.at(static_cast<size_t>(s))) * kPage) ++errors, ++kv_misses;
   }
   std::vector<int> held_pages_;
+  std::function<void(int, int)> on_prefill;
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
     if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s)) ++errors;
     auto &h = hist_[static_cast<size_t>(s)];
@@ -773,6 +774,7 @@ class FakeModel final : public core::StepModel {
     if (!many_quiet_ && (pf_us_fixed > 0 || pf_us_row > 0)) std::this_thread::sleep_for(std::chrono::microseconds(pf_us_fixed + pf_us_row * n));
     if (const int once = pf_us_once.exchange(0); once > 0) std::this_thread::sleep_for(std::chrono::microseconds(once));
     pf_log.push_back({s, n, steps});
+    if (on_prefill) on_prefill(s, n);
   }
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int s, const int32_t *t, int n, int32_t next, const RowsFn &on_rows) override {
@@ -6164,18 +6166,57 @@ void test_track_a_optimizations(const std::string &dir) {
            "track-a: cohort prefill drains all 4 prompts whole (0 split calls vs " + std::to_string(split_calls_legacy) +
                " legacy) and decodes at batch 4 with bit-identical greedy output");
   }
-  // 3. Batch-aware depth cap + confidence early-stop trim + logit(q) conf_rows: lossless output parity
+  // 2b. Cohort prefill starvation guard (P1-2): newly arriving short prompts (id > cohort_max_id_) must not
+  //     jump ahead of a longer cohort member and hold already-prefilled decoders indefinitely.
+  {
+    constexpr int V = 256;
+    FakeModel fm(4, 512, 16, V);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_cohort = true;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 8;
+    bool injected = false;
+    fm.on_prefill = [&](int, int n) {
+      if (!injected && n == 8) {
+        injected = true;
+        e.submit(3, {31, 32, 33, 34}, p);
+        e.submit(4, {41, 42, 43, 44}, p);
+      }
+    };
+    e.start(&c);
+    std::vector<int32_t> long_pr(64);
+    for (size_t j = 0; j < long_pr.size(); ++j) long_pr[j] = 50 + static_cast<int32_t>(j % 80);
+    e.submit(1, {11, 12, 13, 14, 15, 16, 17, 18}, p);
+    e.submit(2, std::move(long_pr), p);
+    expect(c.wait(4, 15.0), "track-a: cohort + arriving short prompts all complete");
+    e.stop();
+    bool cohort_first = fm.pf_log.size() == 7 && fm.pf_log[0].n == 8 && fm.pf_log[0].steps_before == 0;
+    for (size_t k = 1; k <= 4 && cohort_first; ++k) cohort_first &= fm.pf_log[k].n == 16 && fm.pf_log[k].steps_before == 0;
+    cohort_first &= fm.pf_log.size() == 7 && fm.pf_log[5].n == 4 && fm.pf_log[5].steps_before >= 1 && fm.pf_log[6].n == 4 && fm.pf_log[6].steps_before >= 1;
+    expect(cohort_first, "track-a: cohort finishes long member and enters decode before newly arrived short prompts prefill");
+  }
+  // 3. Batch-aware depth cap + confidence early-stop trim + logit(q) conf_rows + wide_depth cap: lossless output parity
   {
     constexpr int V = 256;
     std::vector<int32_t> ref_out, opt_out;
+    int max_seg_capped = 0;
     for (int mode = 0; mode < 2; ++mode) {
       FakeModel fm(4, 512, 32, V);
+      fm.rows_max = 16;
       fm.depth = 6;
+      fm.wide_d = 15;
+      fm.wide_f = 1;
       fm.conf_d = 3;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
       bc.adaptive_depth = true;
+      bc.depth_hold = 4;  // exercises P2-3 (hold <= 8 grace steps on request reset)
       bc.conf_rows = mode == 1;
       bc.conf_logit_bins = mode == 1;
       bc.depth_reset_on_new_req = mode == 1;
@@ -6192,10 +6233,12 @@ void test_track_a_optimizations(const std::string &dir) {
       e.submit(1, {11, 22, 33, 44, 55, 66}, p);
       expect(c.wait(1, 10.0), mode == 0 ? "track-a: ref spec completes" : "track-a: batch-cap + conf-cut spec completes");
       e.stop();
+      if (mode == 1) max_seg_capped = fm.max_seg_rows;
       (mode == 0 ? ref_out : opt_out) = c.toks[1];
     }
-    expect(ref_out == opt_out && opt_out.size() == 24,
-           "track-a: batch depth cap + confidence early-stop + logit bins keep exact greedy output");
+    expect(ref_out == opt_out && opt_out.size() == 24 && max_seg_capped <= 5,
+           "track-a: batch depth cap (including wide_depth) + confidence early-stop + logit bins keep exact greedy output (max_seg=" +
+               std::to_string(max_seg_capped) + ")");
   }
   // 4. Upstream 2421f2f per-request timings (unit + HTTP chat/completions)
   {

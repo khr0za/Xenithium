@@ -15,12 +15,15 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -37,6 +40,7 @@
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
+#include "xenithium/settings/setting.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/cards.hpp"
@@ -197,8 +201,18 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   // Auto prefill_part_ms (< 0): follow the arch's latency slice when stall budgeting is on, or 0 (whole chunks) when
   // the caller disabled stall budgeting (--prefill-stall-ms 0) for batch throughput.
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : (o.prefill_stall_ms <= 0 ? 0.0 : arch_part_ms);
-  bc.prefill_cohort = std::getenv("XEN_PREFILL_COHORT") ? xenithium::util::env_flag("XEN_PREFILL_COHORT") : true;
-  core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, bc.pf_coalesce_ms, bc.pf_coalesce_min);
+  bc.prefill_cohort = xenithium::util::env_unless_zero("XEN_PREFILL_COHORT");
+  {
+    const std::string coalesce_ms(xenithium::util::env_text("XEN_PF_COALESCE_MS").value_or(""));
+    const std::string coalesce_min(xenithium::util::env_text("XEN_PF_COALESCE_MIN").value_or(""));
+    core::pf_coalesce_parse(
+        [&](const char *n) -> const char * {
+          if (std::strcmp(n, "XEN_PF_COALESCE_MS") == 0) return coalesce_ms.empty() ? nullptr : coalesce_ms.c_str();
+          if (std::strcmp(n, "XEN_PF_COALESCE_MIN") == 0) return coalesce_min.empty() ? nullptr : coalesce_min.c_str();
+          return nullptr;
+        },
+        bc.pf_coalesce_ms, bc.pf_coalesce_min);
+  }
   bc.prefill_merge = o.prefill_merge;  // (a model whose calls take one sequence runs as with 1)
   bc.sample_threads = std::max(1, o.sample_threads);
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
@@ -211,17 +225,37 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.lend_pressure = o.kv_lend_pressure;
   bc.lend_grace_s = o.kv_lend_grace_s;
   bc.adaptive_depth = o.adaptive_depth != 0;
-  bc.depth_reset_on_new_req = std::getenv("XEN_DEPTH_RESET") ? xenithium::util::env_flag("XEN_DEPTH_RESET") : true;
-  if (const char *v = std::getenv("XEN_DEPTH_HOLD"); v && *v) bc.depth_hold = std::max(1, std::atoi(v));
-  if (const char *v = std::getenv("XEN_DEPTH_MARGIN"); v && *v) bc.depth_margin = std::clamp(std::atof(v), 0.0, 1.0);
-  if (const char *v = std::getenv("XEN_DEPTH_EXPLORE"); v && *v) bc.depth_explore = std::max(0, std::atoi(v));
-  bc.batch_depth_cap = core::batch_depths_parse(std::getenv("XEN_BATCH_DEPTHS"));
-  if (const char *v = std::getenv("XEN_DRAFT_CONF_CUT"); v && *v) bc.draft_conf_cut = static_cast<float>(std::clamp(std::atof(v), 0.0, 0.999));
+  bc.depth_reset_on_new_req = xenithium::util::env_unless_zero("XEN_DEPTH_RESET");
+  auto parse_env_int = [](const char *name, const std::optional<std::string_view> &v, int lo, int &out) {
+    if (!v || v->empty()) return;
+    int parsed = 0;
+    if (!settings::parse_value(*v, parsed) || parsed < lo)
+      throw std::invalid_argument(std::string(name) + "=" + std::string(*v) + ": integer >= " + std::to_string(lo));
+    out = parsed;
+  };
+  auto parse_env_real = [](const char *name, const std::optional<std::string_view> &v, double lo, double hi, bool hi_open, double &out) {
+    if (!v || v->empty()) return;
+    double parsed = 0.0;
+    if (!settings::parse_value(*v, parsed) || parsed < lo || (hi_open ? parsed >= hi : parsed > hi))
+      throw std::invalid_argument(std::string(name) + "=" + std::string(*v) + ": finite number in [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                                  (hi_open ? ")" : "]"));
+    out = parsed;
+  };
+  parse_env_int("XEN_DEPTH_HOLD", xenithium::util::env_text("XEN_DEPTH_HOLD"), 1, bc.depth_hold);
+  parse_env_real("XEN_DEPTH_MARGIN", xenithium::util::env_text("XEN_DEPTH_MARGIN"), 0.0, 1.0, false, bc.depth_margin);
+  parse_env_int("XEN_DEPTH_EXPLORE", xenithium::util::env_text("XEN_DEPTH_EXPLORE"), 0, bc.depth_explore);
+  if (const auto v = xenithium::util::env_text("XEN_BATCH_DEPTHS"); v && !v->empty())
+    bc.batch_depth_cap = core::batch_depths_parse(std::string(*v).c_str());
+  {
+    double conf_cut = bc.draft_conf_cut;
+    parse_env_real("XEN_DRAFT_CONF_CUT", xenithium::util::env_text("XEN_DRAFT_CONF_CUT"), 0.0, 1.0, true, conf_cut);
+    bc.draft_conf_cut = static_cast<float>(conf_cut);
+  }
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
   bc.conf_rows = o.conf_rows != 0;
-  bc.conf_logit_bins = bc.conf_rows && (std::getenv("XEN_CONF_LOGIT_BINS") ? xenithium::util::env_flag("XEN_CONF_LOGIT_BINS") : true);
+  bc.conf_logit_bins = bc.conf_rows && xenithium::util::env_unless_zero("XEN_CONF_LOGIT_BINS");
   return bc;
 }
 

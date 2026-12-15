@@ -763,7 +763,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int> req_depth;
   int depth = going > 0 ? pick_depth(going_i, eff_draft_depth(going)) : 0;
   // one going request that accepted wide_from() or more drafts drafts the wide block next
-  if (going == 1 && depth > 0 && m_.wide_from() > 0 && m_.wide_depth() > depth && wide_acc >= m_.wide_from()) depth = m_.wide_depth();
+  int wide = m_.wide_depth();
+  if (cfg_.batch_depth_cap.size() > 1 && cfg_.batch_depth_cap[1] >= 0) wide = std::min(wide, eff_draft_depth(1));
+  if (going == 1 && depth > 0 && m_.wide_from() > 0 && wide > depth && wide_acc >= m_.wide_from()) depth = wide;
   explore_now_ = false;
   lay_steady_ = true;  // every request drafting after this step drafted after the last one too
   if (uneq && going > 0 && depth == 0) {
@@ -984,7 +986,7 @@ int BatchEngine::eff_draft_depth(int n) const {
 }
 
 void BatchEngine::trim_drafts_by_conf(Req &r) const {
-  if (cfg_.draft_conf_cut <= 0.0f || !r.tree.empty() || r.drafts.empty() || r.conf.empty()) return;
+  if (!std::isfinite(cfg_.draft_conf_cut) || cfg_.draft_conf_cut <= 0.0f || !r.tree.empty() || r.drafts.empty() || r.conf.empty()) return;
   size_t keep = 0;
   while (keep < r.drafts.size() && keep < r.conf.size() && r.conf[keep] >= cfg_.draft_conf_cut) ++keep;
   if (keep < r.drafts.size()) {
@@ -1005,7 +1007,7 @@ int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
       cur = depth_max;
       // Allow ~8 steps for the new request to observe its own acceptance before permitting a drop.
       const uint64_t hold = static_cast<uint64_t>(std::max(0, cfg_.depth_hold));
-      depth_since_[1] = hold > 8 && spec_steps_ > hold - 8 ? spec_steps_ - (hold - 8) : 0;
+      depth_since_[1] = hold > 8 ? (spec_steps_ > hold - 8 ? spec_steps_ - (hold - 8) : 0) : spec_steps_;
     }
   }
   if (cur < 0 || cur > depth_max) cur = depth_max;
@@ -2323,6 +2325,7 @@ void BatchEngine::loop() {
       const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
       size_t best = active_.size();
       bool decoding = false;
+      bool any_cohort_pf = false;
       int pf_waiting = 0;
       uint64_t max_pf_id = 0;
       for (size_t i = 0; i < active_.size(); ++i) {
@@ -2333,26 +2336,24 @@ void BatchEngine::loop() {
         }
         ++pf_waiting;
         max_pf_id = std::max(max_pf_id, r.id);
+        if (cohort_prefill_ && r.id <= cohort_max_id_) any_cohort_pf = true;
+      }
+      if (cfg_.prefill_cohort) {
+        if (cohort_prefill_ && !any_cohort_pf) cohort_prefill_ = false;
+        if (!decoding && pf_waiting >= 2 && !cohort_prefill_) {
+          cohort_prefill_ = true;
+          cohort_max_id_ = max_pf_id;
+        }
+      }
+      for (size_t i = 0; i < active_.size(); ++i) {
+        const Req &r = *active_[i];
+        if (r.prefilled == r.prompt.size()) continue;
+        if (cohort_prefill_ && r.id > cohort_max_id_) continue;
         if (best == active_.size()) best = i;
         else {
           const Req &b = *active_[best];
           const size_t lr = r.prompt.size() - r.prefilled, lb = b.prompt.size() - b.prefilled;
           if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
-        }
-      }
-      if (cfg_.prefill_cohort) {
-        if (!decoding && pf_waiting >= 2 && !cohort_prefill_) {
-          cohort_prefill_ = true;
-          cohort_max_id_ = max_pf_id;
-        }
-        if (cohort_prefill_) {
-          bool any_cohort_pf = false;
-          for (const auto &q : active_)
-            if (q->id <= cohort_max_id_ && q->prefilled < q->prompt.size()) {
-              any_cohort_pf = true;
-              break;
-            }
-          if (!any_cohort_pf) cohort_prefill_ = false;
         }
       }
       const bool pf_decoding = decoding && !cohort_prefill_;
@@ -2574,6 +2575,7 @@ void BatchEngine::loop() {
             bool unmergeable_waiting = false;
             for (size_t k = 0; k < active_.size(); ++k)
               if (k != i && active_[k]->prefilled < active_[k]->prompt.size()) {
+                if (cohort_prefill_ && active_[k]->id > cohort_max_id_) continue;
                 if (active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed) unmergeable_waiting = true;
                 else cand.push_back(k);
               }
