@@ -32,6 +32,7 @@
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/serve/stop.hpp"
+#include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -6101,6 +6102,137 @@ void test_trace(const std::string &tokdir) {
          "trace: a level string and a non-object get 400; unknown fields are ignored; a body without streaming carries no trace");
 }
 
+void test_track_a_optimizations(const std::string &dir) {
+  // 1. batch_depths_parse + pf_coalesce_parse + conf::bin_logit resolution above q = 0.9
+  {
+    const auto caps = core::batch_depths_parse("1:8,2:7,4:6,8:5");
+    expect(caps.size() == 9 && caps[1] == 8 && caps[2] == 7 && caps[3] == 7 && caps[4] == 6 && caps[7] == 6 && caps[8] == 5,
+           "track-a: batch_depths_parse interpolates sparse batch caps (1:8,2:7,4:6,8:5)");
+    const auto pos = core::batch_depths_parse("7,5,3");
+    expect(pos.size() == 4 && pos[1] == 7 && pos[2] == 5 && pos[3] == 3,
+           "track-a: batch_depths_parse accepts positional list");
+    double ms = -1;
+    int min_n = -1;
+    core::pf_coalesce_parse([](const char *k) -> const char * {
+      return std::strcmp(k, "XEN_PF_COALESCE_MS") == 0 ? "15" : std::strcmp(k, "XEN_PF_COALESCE_MIN") == 0 ? "3" : nullptr;
+    }, ms, min_n);
+    expect(ms == 15.0 && min_n == 3, "track-a: pf_coalesce_parse parses valid window and min count");
+    const int b90 = core::conf::bin_logit(0.90f), b97 = core::conf::bin_logit(0.97f), b995 = core::conf::bin_logit(0.995f);
+    expect(b90 < b97 && b97 < b995 && core::conf::bin_logit(std::nanf("")) == 0,
+           "track-a: logit(q) bins resolve 0.90 < 0.97 < 0.995 and map NaN to bin 0");
+  }
+  // 2. Cohort prefill draining: 4 prompts submitted together finish prefilling without split parts or interleaved
+  //    decode, then enter lockstep N=4 decode with identical greedy outputs to legacy mode.
+  {
+    constexpr int V = 256;
+    std::vector<int32_t> out_legacy[4], out_cohort[4];
+    int split_calls_legacy = 0, split_calls_cohort = 0, prefill_calls_cohort = 0, max_batch_cohort = 0;
+    for (int mode = 0; mode < 2; ++mode) {
+      FakeModel fm(4, 512, 32, V);
+      fm.split_layers = 8;
+      fm.pf_us_fixed = 1000;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.prefill_stall_ms = 0;
+      bc.prefill_part_ms = 1e-6;  // legacy mode slices reqs 1..3 once req 0 finishes; cohort mode keeps all 4 whole
+      bc.prefill_cohort = mode == 1;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 12;
+      for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> pr(32);
+        for (size_t j = 0; j < pr.size(); ++j) pr[j] = 10 + static_cast<int32_t>((i * 17 + j) % 100);
+        e.submit(static_cast<uint64_t>(i + 1), std::move(pr), p);
+      }
+      expect(c.wait(4, 15.0), mode == 0 ? "track-a: legacy 4-stream batch completes" : "track-a: cohort 4-stream batch completes");
+      e.stop();
+      if (mode == 0) split_calls_legacy = fm.split_begins;
+      else {
+        split_calls_cohort = fm.split_begins;
+        prefill_calls_cohort = fm.prefills;
+        max_batch_cohort = fm.max_batch;
+      }
+      for (int i = 0; i < 4; ++i) (mode == 0 ? out_legacy[i] : out_cohort[i]) = c.toks[static_cast<uint64_t>(i + 1)];
+    }
+    bool same = true;
+    for (int i = 0; i < 4; ++i) same &= out_legacy[i] == out_cohort[i] && out_cohort[i].size() == 12;
+    expect(same && split_calls_legacy > 0 && split_calls_cohort == 0 && prefill_calls_cohort == 4 && max_batch_cohort == 4,
+           "track-a: cohort prefill drains all 4 prompts whole (0 split calls vs " + std::to_string(split_calls_legacy) +
+               " legacy) and decodes at batch 4 with bit-identical greedy output");
+  }
+  // 3. Batch-aware depth cap + confidence early-stop trim + logit(q) conf_rows: lossless output parity
+  {
+    constexpr int V = 256;
+    std::vector<int32_t> ref_out, opt_out;
+    for (int mode = 0; mode < 2; ++mode) {
+      FakeModel fm(4, 512, 32, V);
+      fm.depth = 6;
+      fm.conf_d = 3;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.adaptive_depth = true;
+      bc.conf_rows = mode == 1;
+      bc.conf_logit_bins = mode == 1;
+      bc.depth_reset_on_new_req = mode == 1;
+      if (mode == 1) {
+        bc.batch_depth_cap = core::batch_depths_parse("1:4,2:3,4:2");
+        bc.draft_conf_cut = 0.5f;
+      }
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 24;
+      e.submit(1, {11, 22, 33, 44, 55, 66}, p);
+      expect(c.wait(1, 10.0), mode == 0 ? "track-a: ref spec completes" : "track-a: batch-cap + conf-cut spec completes");
+      e.stop();
+      (mode == 0 ? ref_out : opt_out) = c.toks[1];
+    }
+    expect(ref_out == opt_out && opt_out.size() == 24,
+           "track-a: batch depth cap + confidence early-stop + logit bins keep exact greedy output");
+  }
+  // 4. Upstream 2421f2f per-request timings (unit + HTTP chat/completions)
+  {
+    using clock = std::chrono::steady_clock;
+    xenithium::server::RequestClock rc;
+    const auto t0 = clock::now();
+    rc.submitted = t0;
+    rc.first_token = t0 + std::chrono::milliseconds(50);
+    rc.last_token = t0 + std::chrono::milliseconds(250);
+    rc.queue_s = 0.010;
+    rc.prompt_tokens = 100;
+    rc.cached_tokens = 20;
+    rc.completion_tokens = 21;
+    rc.choices_with_tokens = 1;
+    rc.drafted_tokens = 30;
+    rc.accepted_tokens = 15;
+    const auto t = xenithium::server::timings_of(rc);
+    expect(t && t->cached_tokens == 20 && t->computed_prompt_tokens == 80 && std::fabs(t->prompt_ms - 40.0) < 0.5 &&
+               std::fabs(t->decode_tokens_per_s - 100.0) < 0.5 && t->drafts && t->drafts->drafted_tokens == 30 && t->drafts->accepted_tokens == 15,
+           "track-a: request timings_of computes cache/prompt/predicted/draft rates accurately");
+    text::Tokenizer tok;
+    std::string err;
+    if (tok.load(dir, err)) {
+      const auto chat = text::open_chat_format("qwen38");
+      core::StubConfig sc = console_stub(tok, 1, 1);
+      sc.prefix_cache = false;
+      core::StubEngine stub(sc);
+      Running r;
+      start_server(r, stub, tok, chat.get());
+      int st = 0;
+      const json::Value body = post(r.base + "/v1/chat/completions", kChatBody + ",\"max_tokens\":4}", &st);
+      expect(st == 200 && num_at(body, {"timings", "predicted_n"}) == 4 && num_at(body, {"timings", "prompt_n"}) > 0,
+             "track-a: /v1/chat/completions body carries top-level timings matching usage");
+    }
+  }
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -6140,6 +6272,7 @@ int main() {
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);
+  test_track_a_optimizations(dir);
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

@@ -328,7 +328,8 @@ json::Value usage(long long input, long long cached, long long output, long long
   return u;
 }
 
-std::string response_json(const Meta &m, const char *status, const json::Value *output, const json::Value *usage_v) {
+std::string response_json(const Meta &m, const char *status, const json::Value *output, const json::Value *usage_v,
+                          const json::Value *timings) {
   const Value &r = m.request;
   auto echo = [&](const char *k) -> Value {
     const Value *v = r.get(k);
@@ -369,6 +370,7 @@ std::string response_json(const Meta &m, const char *status, const json::Value *
   o.set("top_logprobs", Value::integer(m.top_logprobs));
   o.set("truncation", Value::string("disabled"));
   o.set("usage", usage_v ? *usage_v : Value());
+  if (timings) o.set("timings", *timings);
   o.set("user", echo("user"));
   return json::dump(o);
 }
@@ -585,12 +587,14 @@ void Stream::tool_args(std::string_view args, std::string &sse) {
   emit("response.function_call_arguments.delta", std::move(d), sse);
 }
 
-void Stream::completed(const Meta &m, const char *status, const json::Value &output, const json::Value &usage_v, std::string &sse) {
+void Stream::completed(const Meta &m, const char *status, const json::Value &output, const json::Value &usage_v,
+                       const json::Value *timings, std::string &sse) {
   close(sse);
   Value ev = Value::object();
   Value resp;
-  json::parse(response_json(m, status, &output, &usage_v), resp);
+  json::parse(response_json(m, status, &output, &usage_v, timings), resp);
   ev.set("response", std::move(resp));
+  if (timings) ev.set("timings", *timings);
   emit("response.completed", std::move(ev), sse);  // also when the status is incomplete
 }
 

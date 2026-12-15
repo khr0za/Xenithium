@@ -38,7 +38,9 @@ struct Meta {
   int top_logprobs = 0;
 };
 // status: "in_progress", "completed" or "incomplete" (the token limit ended it). output / usage: null when absent.
-std::string response_json(const Meta &m, const char *status, const json::Value *output, const json::Value *usage);
+// timings: the request's `timings` object after `usage` (an extension), left out when null.
+std::string response_json(const Meta &m, const char *status, const json::Value *output, const json::Value *usage,
+                          const json::Value *timings = nullptr);
 // cached: the input tokens the prefix cache served (input_tokens_details.cached_tokens)
 json::Value usage(long long input, long long cached, long long output, long long reasoning);
 
@@ -52,7 +54,10 @@ class Stream {
   void tool_start(std::string_view name, int index, std::string &sse);
   void tool_args(std::string_view args, std::string &sse);
   void close(std::string &sse);  // closes the open item, if any
-  void completed(const Meta &m, const char *status, const json::Value &output, const json::Value &usage, std::string &sse);
+  // timings (or null): in the response object as response_json puts it, and beside it on the event, where readers
+  // that take `timings` from any stream event's top level find it.
+  void completed(const Meta &m, const char *status, const json::Value &output, const json::Value &usage,
+                 const json::Value *timings, std::string &sse);
   void error(int code, std::string_view message, std::string &sse);
   int sequence() const { return seq_; }
 

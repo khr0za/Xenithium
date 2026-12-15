@@ -43,6 +43,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -50,12 +51,14 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "xenithium/core/admission.hpp"
+#include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/sampler.hpp"
 
@@ -443,7 +446,88 @@ struct BatchConfig {
   // chance is learned per (draft position, the drafter's probability of it). Lossless: the rows only decide how many
   // drafts a verify can keep. false = off.
   bool conf_rows = false;
+  // env XEN_CONF_LOGIT_BINS (with conf_rows): bin draft probabilities on logit(q) (16 bins over [-4, 9]) instead of
+  // 10 linear q bins, giving resolution above q = 0.9. Lossless.
+  bool conf_logit_bins = false;
+  // Cohort prefill draining (XEN_PREFILL_COHORT): when >= 2 prompts arrive together while nothing is decoding, finish
+  // prefilling that cohort in full chunks without slicing or interleaving decode, then enter lockstep batched decode.
+  // Never delays already-decoding streams; bounded to requests admitted in the cohort. false = legacy loop.
+  bool prefill_cohort = false;
+  // Short-prompt prefill coalescing (XEN_PF_COALESCE_MS 0..2000, XEN_PF_COALESCE_MIN 2..16): while other streams
+  // decode, briefly hold a small waiting set of short mergeable prompts so staggered arrivals coalesce into one merged
+  // prefill call. Never holds when nothing decodes (0 ms at 1u), when an unmergeable prompt waits, or past the cap.
+  double pf_coalesce_ms = 0;
+  int pf_coalesce_min = 4;
+  // Batch-aware draft depth cap per active batch size N (1-indexed: batch_depth_cap[N] >= 0 caps m_.draft_depth(N)),
+  // parsed from XEN_BATCH_DEPTHS (e.g. "1:8,2:7,4:6,8:5" or positional "7,7,5,4"). Empty = use model table unchanged.
+  std::vector<int> batch_depth_cap;
+  // Confidence early-stop threshold for chain verify steps (XEN_DRAFT_CONF_CUT in [0, 1)): when > 0 and drafter
+  // probabilities are present, trim trailing chain drafts from the first position with prob < draft_conf_cut. Lossless.
+  float draft_conf_cut = 0.0f;
+  // Reset lone-stream (N = 1) adaptive draft depth to full depth when the active single request changes, avoiding
+  // carrying a previous low-acceptance prompt's lowered depth into a new prompt for depth_hold steps. Lossless.
+  bool depth_reset_on_new_req = false;
 };
+
+// Parse XEN_PF_COALESCE_MS (integer 0..2000, default 0) and XEN_PF_COALESCE_MIN (integer 2..16, default 4).
+template <class Get>
+void pf_coalesce_parse(Get get, double &ms, int &min_n) {
+  ms = 0;
+  min_n = 4;
+  auto parse_int = [](const char *name, const char *v, long lo, long hi) -> int {
+    char *end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < lo || n > hi)
+      throw std::invalid_argument(std::string(name) + "=" + v + ": integer in " + std::to_string(lo) + ".." + std::to_string(hi));
+    return static_cast<int>(n);
+  };
+  if (const char *v = get("XEN_PF_COALESCE_MS"); v && *v) ms = static_cast<double>(parse_int("XEN_PF_COALESCE_MS", v, 0, 2000));
+  if (const char *v = get("XEN_PF_COALESCE_MIN"); v && *v) min_n = parse_int("XEN_PF_COALESCE_MIN", v, 2, 16);
+}
+
+// Parse XEN_BATCH_DEPTHS ("1:8,2:7,4:6,8:5" or positional "7,7,5,4") into a 1-indexed depth-cap table (size <= 65).
+inline std::vector<int> batch_depths_parse(const char *s) {
+  std::vector<int> out;
+  if (s == nullptr || s[0] == '\0') return out;
+  std::vector<std::pair<int, int>> pairs;
+  int pos = 1;
+  const char *p = s;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+    if (!*p) break;
+    char *end = nullptr;
+    const long a = std::strtol(p, &end, 10);
+    if (end == p) throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": expected integer");
+    p = end;
+    int batch = pos, depth = static_cast<int>(a);
+    if (*p == ':') {
+      ++p;
+      const long b = std::strtol(p, &end, 10);
+      if (end == p) throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": expected depth after ':'");
+      p = end;
+      batch = static_cast<int>(a);
+      depth = static_cast<int>(b);
+    } else {
+      ++pos;
+    }
+    if (batch < 1 || batch > 64 || depth < 0 || depth > 15)
+      throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": batch in 1..64, depth in 0..15");
+    pairs.emplace_back(batch, depth);
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p && *p != ',') throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": expected ','");
+  }
+  if (pairs.empty()) return out;
+  std::sort(pairs.begin(), pairs.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+  const int max_b = pairs.back().first;
+  out.assign(static_cast<size_t>(max_b + 1), -1);
+  for (const auto &[b, d] : pairs) out[static_cast<size_t>(b)] = d;
+  int carry = -1;
+  for (int b = 1; b <= max_b; ++b) {
+    if (out[static_cast<size_t>(b)] >= 0) carry = out[static_cast<size_t>(b)];
+    else out[static_cast<size_t>(b)] = carry;
+  }
+  return out;
+}
 
 // A scratch request of the warm-up: its output is dropped.
 struct WarmRequest {
@@ -624,11 +708,13 @@ class BatchEngine final : public Engine {
   // unseen; the position's engine-wide mean glob_p_ then stands in); conf_tokens: a request's expected tokens at d
   // drafts by them; conf_observe: a verify's outcome; conf_layout: the step's rows per request (dec's order) from the
   // model's layout set, false = the mode does not apply to this step (rr stays).
-  static constexpr int kConfBins = 10;
-  float conf_p_[kDepthMax][kConfBins];
+  static constexpr int kConfBins = 10;  // (BatchConfig::conf_logit_bins: conf::kLogitBins, 16; the table holds the larger)
+  float conf_p_[kDepthMax][conf::kBinsMax];
   double conf_tokens(const Req &r, int d) const;
   void conf_observe(const Req &r, int drafted, int accepted);
   bool conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const;
+  int eff_draft_depth(int n) const;
+  void trim_drafts_by_conf(Req &r) const;
   // lookup drafting: index r.lk_hist's new windows, score the pending proposals, and propose up to k tokens after it
   void lk_index(Req &r);
   void lk_score(Req &r);
@@ -640,6 +726,9 @@ class BatchEngine final : public Engine {
   uint64_t depth_since_[kSeqMax + 1] = {};  // spec_steps_ at the last change
   float glob_p_[kDepthMax] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};  // every request's, the prior of a new one
   uint64_t spec_steps_ = 0;
+  uint64_t last_lone_id_ = 0;  // previous N = 1 decoding request id (BatchConfig::depth_reset_on_new_req)
+  bool cohort_prefill_ = false;  // BatchConfig::prefill_cohort active
+  uint64_t cohort_max_id_ = 0;   // highest request id in the current prefill cohort
   // The prefix cache. place: a free slot for a prompt (positions [0, need) of pages), continuing the longest
   // cached prefix when use_cache: returns the slot and sets start (prompt tokens already on it), or -1 (the pages are not
   // free even after evicting parked sequences: nothing changed).

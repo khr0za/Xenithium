@@ -263,6 +263,9 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   pc_stats();
   pf_samples_.clear();
   pf_skipped_ = false;
+  cohort_prefill_ = false;
+  cohort_max_id_ = 0;
+  last_lone_id_ = 0;
   step_ms_.clear();
   log_prefill_tokens_ = 0;
   log_prefill_s_ = 0;
@@ -421,7 +424,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   if (!uneq) {
     // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
     // has (segments are the same size) and as fit in each one's capacity
-    sr = 1 + (N == 1 ? std::max(m_.draft_depth(1), m_.wide_depth()) : m_.draft_depth(N));  // a held wide block
+    sr = 1 + (N == 1 ? std::max(eff_draft_depth(1), m_.wide_depth()) : eff_draft_depth(N));  // a held wide block
     for (size_t i : dec) {
       const Req &r = *active_[i];
       sr = std::min<int>(sr, 1 + static_cast<int>(r.drafts.size()));
@@ -758,7 +761,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // one depth for all (pick_depth); where that is no drafts and the model takes unequal segments, each going
   // request its own depth (pick_layout: some draft, the rest run one row)
   std::vector<int> req_depth;
-  int depth = going > 0 ? pick_depth(going_i, m_.draft_depth(going)) : 0;
+  int depth = going > 0 ? pick_depth(going_i, eff_draft_depth(going)) : 0;
   // one going request that accepted wide_from() or more drafts drafts the wide block next
   if (going == 1 && depth > 0 && m_.wide_from() > 0 && m_.wide_depth() > depth && wide_acc >= m_.wide_from()) depth = m_.wide_depth();
   explore_now_ = false;
@@ -849,7 +852,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
     else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
-    r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+    r.conf = (cfg_.conf_rows || cfg_.draft_conf_cut > 0.0f) && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+    if (!r.lk_used) trim_drafts_by_conf(r);
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
       e.finish = fin[static_cast<size_t>(k)];
@@ -971,11 +975,39 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
 // any); ms per step: this engine's measured time of the shape, else a measured neighbour scaled by the model's relative
 // cost (StepModel::spec_cost), else no change. Held unless another depth wins by depth_margin; every depth_explore-th step
 // drafts depth_max (StepModel::depth_probe: each depth in turn). StepModel::depth_fixed: always depth_max.
+int BatchEngine::eff_draft_depth(int n) const {
+  const int md = m_.draft_depth(n);
+  if (md <= 0 || n < 1 || cfg_.batch_depth_cap.empty()) return md;
+  const size_t idx = std::min<size_t>(static_cast<size_t>(n), cfg_.batch_depth_cap.size() - 1);
+  const int cap = cfg_.batch_depth_cap[idx];
+  return cap >= 0 ? std::min(md, cap) : md;
+}
+
+void BatchEngine::trim_drafts_by_conf(Req &r) const {
+  if (cfg_.draft_conf_cut <= 0.0f || !r.tree.empty() || r.drafts.empty() || r.conf.empty()) return;
+  size_t keep = 0;
+  while (keep < r.drafts.size() && keep < r.conf.size() && r.conf[keep] >= cfg_.draft_conf_cut) ++keep;
+  if (keep < r.drafts.size()) {
+    r.drafts.resize(keep);
+    if (r.conf.size() > keep) r.conf.resize(keep);
+  }
+}
+
 int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
   const int N = static_cast<int>(going.size());
   if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax || m_.depth_fixed(N)) return depth_max;
   depth_max = std::min(depth_max, kDepthMax);
   int &cur = cur_depth_[N];
+  if (cfg_.depth_reset_on_new_req && N == 1) {
+    const uint64_t lone_id = active_[going[0]]->id;
+    if (lone_id != last_lone_id_) {
+      last_lone_id_ = lone_id;
+      cur = depth_max;
+      // Allow ~8 steps for the new request to observe its own acceptance before permitting a drop.
+      const uint64_t hold = static_cast<uint64_t>(std::max(0, cfg_.depth_hold));
+      depth_since_[1] = hold > 8 && spec_steps_ > hold - 8 ? spec_steps_ - (hold - 8) : 0;
+    }
+  }
   if (cur < 0 || cur > depth_max) cur = depth_max;
   if (const uint64_t ex = static_cast<uint64_t>(std::max(0, cfg_.depth_explore)); ex > 0) {
     if (m_.depth_probe(N)) {  // StepModel::depth_probe: each depth in turn, two steps in a row
@@ -1037,15 +1069,12 @@ double BatchEngine::expected_tokens(const Req &r, int d) const {
 }
 
 // Rows by the drafts' confidence (BatchConfig::conf_rows). A draft's chance is the acceptance learned for its position
-// and the bin of its probability under the drafter (the position's engine-wide mean until that bin is seen).
-namespace {
-int conf_bin(float p, int bins) { return std::clamp(static_cast<int>(p * static_cast<float>(bins)), 0, bins - 1); }
-}  // namespace
-
+// and the bin of its probability under the drafter (the position's engine-wide mean until that bin is seen). The bins:
+// q in 10 linear bins, or with BatchConfig::conf_logit_bins logit(q) in 16 (conf_rows.hpp).
 double BatchEngine::conf_tokens(const Req &r, int d) const {
   double e = 1, run = 1;
   for (int j = 0; j < d && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
-    const float c = conf_p_[j][conf_bin(r.conf[static_cast<size_t>(j)], kConfBins)];
+    const float c = conf_p_[j][conf::bin_of(r.conf[static_cast<size_t>(j)], cfg_.conf_logit_bins)];
     run *= c >= 0 ? c : glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
     e += run;
   }
@@ -1057,7 +1086,7 @@ double BatchEngine::conf_tokens(const Req &r, int d) const {
 void BatchEngine::conf_observe(const Req &r, int drafted, int accepted) {
   constexpr float kConfAlpha = 0.01f;
   for (int j = 0; j < drafted && j <= accepted && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
-    float &p = conf_p_[j][conf_bin(r.conf[static_cast<size_t>(j)], kConfBins)];
+    float &p = conf_p_[j][conf::bin_of(r.conf[static_cast<size_t>(j)], cfg_.conf_logit_bins)];
     if (p < 0) p = glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
     p += ((j < accepted ? 1.f : 0.f) - p) * kConfAlpha;
   }
@@ -1066,10 +1095,10 @@ void BatchEngine::conf_observe(const Req &r, int drafted, int accepted) {
 // The step's rows per request (dec's order) from the model's layout set at N requests: for each layout (k requests b
 // rows, the rest b2), the k requests whose expected tokens gain most from b rows over b2 take b; among the layouts
 // that fit every request's capacity and replay a recorded step graph (StepModel::conf_replays, checked in the order
-// the verify lays them out: the widest first), the one of the most expected tokens per ms of its update. A request's
-// expected tokens come from its drafts' probabilities (conf_tokens), or from its acceptance history when it has none
-// (a fresh prompt's drafts). drafts_held[k]: the drafts request k may verify. false: no request holds probabilities
-// (a lookup step) or no layout qualifies; rr stays.
+// the verify lays them out: the widest first), the one of the most expected tokens per ms of its update (conf::pick).
+// A request's expected tokens come from its drafts' probabilities (conf_tokens), or from its acceptance history when it
+// has none (a fresh prompt's drafts). drafts_held[k]: the drafts request k may verify. false: no request holds
+// probabilities (a lookup step) or no layout qualifies; rr stays.
 bool BatchEngine::conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const {
   const int N = static_cast<int>(dec.size());
   const std::vector<StepModel::RowClasses> set = m_.conf_layouts(N);
@@ -1085,33 +1114,18 @@ bool BatchEngine::conf_layout(const std::vector<size_t> &dec, const std::vector<
     const int d = std::min(drafts_held[static_cast<size_t>(k)], rows - 1);
     return r.conf.empty() ? expected_tokens(r, d) : conf_tokens(r, d);
   };
-  double best = -1;
-  std::vector<int> best_rr, cand(static_cast<size_t>(N)), ord(static_cast<size_t>(N)), slots, rows;
-  for (const StepModel::RowClasses &L : set) {
-    if (L.k < 0 || L.k > N || L.b2 < 1 || L.b < L.b2) continue;
-    const double ms = m_.conf_update_ms(N, L.rows(N));
-    if (ms <= 0) continue;
-    std::iota(ord.begin(), ord.end(), 0);
-    std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return value(x, L.b) - value(x, L.b2) > value(y, L.b) - value(y, L.b2); });
-    double tok = 0;
-    bool fits = true;
-    for (int i = 0; i < N && fits; ++i) {
-      const int k = ord[static_cast<size_t>(i)], r = i < L.k ? L.b : L.b2;
-      cand[static_cast<size_t>(k)] = r;
-      tok += value(k, r);
-      fits = r <= m_.capacity() - active_[dec[static_cast<size_t>(k)]]->pos;
-    }
-    if (!fits) continue;
-    slots.clear(), rows.clear();
-    for (const bool wide : {true, false})  // spec_step's verify order: the widest segments first, stable
-      for (int k = 0; k < N; ++k)
-        if ((cand[static_cast<size_t>(k)] == L.b) == wide) slots.push_back(active_[dec[static_cast<size_t>(k)]]->slot), rows.push_back(cand[static_cast<size_t>(k)]);
-    if (!m_.conf_replays(slots, rows)) continue;
-    if (tok / ms > best * (1 + 1e-9)) best = tok / ms, best_rr = cand;
-  }
-  if (best < 0) return false;
-  rr = std::move(best_rr);
-  return true;
+  std::vector<int> slots, rows;
+  return conf::pick(
+      set, N, value, [&](const StepModel::RowClasses &L) { return m_.conf_update_ms(N, L.rows(N)); },
+      [&](int k, int r) { return r <= m_.capacity() - active_[dec[static_cast<size_t>(k)]]->pos; },
+      [&](const std::vector<int> &cand, const StepModel::RowClasses &L) {
+        slots.clear(), rows.clear();
+        for (const bool wide : {true, false})  // spec_step's verify order: the widest segments first, stable
+          for (int k = 0; k < N; ++k)
+            if ((cand[static_cast<size_t>(k)] == L.b) == wide) slots.push_back(active_[dec[static_cast<size_t>(k)]]->slot), rows.push_back(cand[static_cast<size_t>(k)]);
+        return m_.conf_replays(slots, rows);
+      },
+      rr);
 }
 
 double BatchEngine::ver_est(int N, int rows) const {
@@ -2304,16 +2318,21 @@ void BatchEngine::loop() {
 
     // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
     //    admitted); sized to the stall budget while other requests decode
+    bool cohort_hold_decode = false;
     {
       const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
       size_t best = active_.size();
       bool decoding = false;
+      int pf_waiting = 0;
+      uint64_t max_pf_id = 0;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         if (r.prefilled == r.prompt.size()) {
           decoding |= r.next >= 0;
           continue;
         }
+        ++pf_waiting;
+        max_pf_id = std::max(max_pf_id, r.id);
         if (best == active_.size()) best = i;
         else {
           const Req &b = *active_[best];
@@ -2321,6 +2340,22 @@ void BatchEngine::loop() {
           if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
         }
       }
+      if (cfg_.prefill_cohort) {
+        if (!decoding && pf_waiting >= 2 && !cohort_prefill_) {
+          cohort_prefill_ = true;
+          cohort_max_id_ = max_pf_id;
+        }
+        if (cohort_prefill_) {
+          bool any_cohort_pf = false;
+          for (const auto &q : active_)
+            if (q->id <= cohort_max_id_ && q->prefilled < q->prompt.size()) {
+              any_cohort_pf = true;
+              break;
+            }
+          if (!any_cohort_pf) cohort_prefill_ = false;
+        }
+      }
+      const bool pf_decoding = decoding && !cohort_prefill_;
       // The call's tail: the prompt's position advances; the last prompt row gives the first token.
       // ms: the model's call alone (the parts' sum of a split call). The first token's sampling and the first drafts
       // below are not prefill rows, so they stay out of the fit.
@@ -2390,11 +2425,19 @@ void BatchEngine::loop() {
             // the drafts for the step it joins: as many as a step of the decoding requests allows
             int dec_n = 0;
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
+            int target_n = std::max(1, dec_n);
+            if (cohort_prefill_) {
+              int cohort_n = 0;
+              for (const auto &q : active_)
+                if (q->id <= cohort_max_id_) ++cohort_n;
+              target_n = std::max(target_n, cohort_n);
+            }
             const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
             m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
-            r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
+            r.drafts = m_.first_drafts(r.slot, pk[0].tok, eff_draft_depth(target_n), target_n);
             r.tree = m_.draft_parents(r.slot);
-            r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+            r.conf = (cfg_.conf_rows || cfg_.draft_conf_cut > 0.0f) && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+            trim_drafts_by_conf(r);
           }
           r.resumed = false;
           ++gen_add;
@@ -2434,17 +2477,17 @@ void BatchEngine::loop() {
       // XEN_PREFILL_SHARE=s (0<s<1): while other requests decode, prefill gets about s of the loop's wall time (a credit
       // earned at s x loop time and spent by each prefill call / part); unset: one prefill call or part every loop.
       static const double pf_share = util::env_real_or("XEN_PREFILL_SHARE", 0.0);
-      const bool pf_shared = decoding && pf_share > 0 && pf_share < 1;
+      const bool pf_shared = pf_decoding && pf_share > 0 && pf_share < 1;
       const auto pf_now = clock::now();
       if (!pf_shared) pf_credit_ms_ = 0;
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
-      const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
+      bool pf_hold = pf_shared && pf_credit_ms_ < 0;
       if (pf_hold) {
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
           const auto ta = clock::now();
-          pf_pend_.finished = m_.prefill_advance(decoding ? pf_pend_.layers : m_.prefill_layers());
+          pf_pend_.finished = m_.prefill_advance(pf_decoding ? pf_pend_.layers : m_.prefill_layers());
           pf_pend_.ms += dsec(clock::now() - ta).count() * 1e3;
           ++pf_pend_.parts;
         }
@@ -2459,7 +2502,7 @@ void BatchEngine::loop() {
           if (active_[k]->id == pf_pend_.id) i = k;
         if (i == active_.size()) throw std::logic_error("batch engine: a split prefill call lost its request");
         const auto ta = clock::now();
-        const bool fin = m_.prefill_advance(decoding ? pf_pend_.layers : m_.prefill_layers());
+        const bool fin = m_.prefill_advance(pf_decoding ? pf_pend_.layers : m_.prefill_layers());
         pf_pend_.ms += dsec(clock::now() - ta).count() * 1e3;
         static const bool part_log = util::env_flag("XEN_PF_LOG");  // each part of a split call
         if (part_log)
@@ -2476,13 +2519,13 @@ void BatchEngine::loop() {
         const bool rows_lp = r.params.prompt_logprobs >= 0 && !r.resumed;  // a resumed prompt sent them already
         const int L = m_.prefill_layers();
         // whole calls in parts for every prompt (StepModel:prefill_long_parts)
-        const bool long_parts = decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
+        const bool long_parts = pf_decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
         // the next call of a request: its rows (the call it runs alone: who else waits changes nothing)
         auto call_rows = [&](const Req &q, bool lp_rows) {
-        const bool lp_long = decoding && !lp_rows && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
+        const bool lp_long = pf_decoding && !lp_rows && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
-        if (decoding && !lp_long) n = std::min(n, budget_rows());
-        if (decoding && !lp_long) {
+        if (pf_decoding && !lp_long) n = std::min(n, budget_rows());
+        if (pf_decoding && !lp_long) {
           // a budgeted call keeps snap_align's rule too (a multiple of it, no tail under it left behind): the model's
           // calls of fewer rows run another GDN path (the chunked scan needs 64-row chunks), which gives other bits than
           // one call
@@ -2495,7 +2538,7 @@ void BatchEngine::loop() {
           }
           n = static_cast<int>(nn);
         }
-        if (!decoding) {
+        if (!pf_decoding) {
           n = pf_call_rows(q);
         } else {
           const int64_t p = static_cast<int64_t>(q.prefilled);
@@ -2521,14 +2564,19 @@ void BatchEngine::loop() {
         // (StepModel::prefill_mergeable); the members' rows are their own calls', so a reply does not depend on who waited.
         std::vector<std::pair<size_t, int>> grp;  // (active index, rows), the best request first
         int grp_rows = 0;                         // the call's rows with the padding
+        bool coalesce_hold = false;
         if (const int mmax = std::min(cfg_.prefill_merge, m_.prefill_merge_max()); mmax > 1 && !rows_lp) {
           auto whole = [&](const Req &q, int nq) {
             return static_cast<size_t>(nq) == q.prompt.size() - q.prefilled && arm_pos(q, nq) < 0 && m_.prefill_mergeable(q.slot, q.prompt.data() + q.prefilled, nq);
           };
           if (whole(r, n)) {
             std::vector<size_t> cand;
+            bool unmergeable_waiting = false;
             for (size_t k = 0; k < active_.size(); ++k)
-              if (k != i && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
+              if (k != i && active_[k]->prefilled < active_[k]->prompt.size()) {
+                if (active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed) unmergeable_waiting = true;
+                else cand.push_back(k);
+              }
             std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
               const Req &x = *active_[a], &y = *active_[b];
               const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
@@ -2536,20 +2584,42 @@ void BatchEngine::loop() {
             });
             const int pad = std::max(1, m_.prefill_merge_pad()), cap = m_.prefill_merge_rows();
             int total = n;
+            bool hit_cap = false;
             grp.push_back({i, n});
             for (size_t k : cand) {
-              if (static_cast<int>(grp.size()) >= mmax) break;
+              if (static_cast<int>(grp.size()) >= mmax) {
+                hit_cap = true;
+                break;
+              }
               const Req &q = *active_[k];
               const int nq = call_rows(q, false);
               const int at = (total + pad - 1) / pad * pad;
-              if (at + nq > cap || !whole(q, nq)) continue;
+              if (at + nq > cap) {
+                hit_cap = true;
+                continue;
+              }
+              if (!whole(q, nq)) {
+                unmergeable_waiting = true;
+                continue;
+              }
               grp.push_back({k, nq});
               total = at + nq;
+            }
+            if (pf_decoding && cfg_.pf_coalesce_ms > 0 && m_.slots() >= 2 && !unmergeable_waiting && !hit_cap && total < cap) {
+              const int target = std::min(std::max(2, cfg_.pf_coalesce_min), mmax);
+              if (static_cast<int>(grp.size()) < target) {
+                clock::time_point oldest = r.t_admit;
+                for (const auto &[k, _] : grp) oldest = std::min(oldest, active_[k]->t_admit);
+                if (dsec(pf_now - oldest).count() * 1e3 < cfg_.pf_coalesce_ms) coalesce_hold = true;
+              }
             }
             if (grp.size() < 2 || total > cap) grp.clear();
             grp_rows = total;
           }
         }
+        if (coalesce_hold) {
+          pf_hold = true;
+        } else {
         r.snap_armed = -1;
         if (const int64_t arm = arm_pos(r, n); arm > 0) {
           m_.snap_arm(r.slot, arm);
@@ -2568,12 +2638,12 @@ void BatchEngine::loop() {
         // is predicted longer than prefill_part_ms runs in parts of whole layers, a decode step between
         // them (bit-identical to one call). Longer prompts keep their stall-budget calls whole.
         int parts = 1;
-        if (decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
+        if (pf_decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
           parts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * n) / cfg_.prefill_part_ms)), 1, L);
         if (!grp.empty()) {  // one call for the group, in parts while others decode
           const int total = grp_rows;
           int gparts = 1;
-          if (decoding && cfg_.prefill_part_ms > 0 && L > 1)
+          if (pf_decoding && cfg_.prefill_part_ms > 0 && L > 1)
             gparts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * total) / cfg_.prefill_part_ms)), 1, L);
           pf_pend_ = PfPending{};
           pf_pend_.active = true;
@@ -2658,12 +2728,23 @@ void BatchEngine::loop() {
         }
         complete(i, n, depth, rows_lp, fit, t0, dsec(clock::now() - t0).count() * 1e3, 1);
         }
+        }
       }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;
+      if (cohort_prefill_) {
+        bool any_cohort_pf = false;
+        for (const auto &q : active_)
+          if (q->id <= cohort_max_id_ && q->prefilled < q->prompt.size()) {
+            any_cohort_pf = true;
+            break;
+          }
+        if (any_cohort_pf) cohort_hold_decode = true;
+        else cohort_prefill_ = false;
+      }
     }
 
-    // 4. one decode step over every request with a token to feed
-    {
+    // 4. one decode step over every request with a token to feed (deferred while a prefill cohort finishes)
+    if (!cohort_hold_decode) {
       std::vector<size_t> dec;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];

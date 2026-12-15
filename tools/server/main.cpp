@@ -194,7 +194,11 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
-  bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : arch_part_ms;
+  // Auto prefill_part_ms (< 0): follow the arch's latency slice when stall budgeting is on, or 0 (whole chunks) when
+  // the caller disabled stall budgeting (--prefill-stall-ms 0) for batch throughput.
+  bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : (o.prefill_stall_ms <= 0 ? 0.0 : arch_part_ms);
+  bc.prefill_cohort = std::getenv("XEN_PREFILL_COHORT") ? xenithium::util::env_flag("XEN_PREFILL_COHORT") : true;
+  core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, bc.pf_coalesce_ms, bc.pf_coalesce_min);
   bc.prefill_merge = o.prefill_merge;  // (a model whose calls take one sequence runs as with 1)
   bc.sample_threads = std::max(1, o.sample_threads);
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
@@ -207,10 +211,17 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.lend_pressure = o.kv_lend_pressure;
   bc.lend_grace_s = o.kv_lend_grace_s;
   bc.adaptive_depth = o.adaptive_depth != 0;
+  bc.depth_reset_on_new_req = std::getenv("XEN_DEPTH_RESET") ? xenithium::util::env_flag("XEN_DEPTH_RESET") : true;
+  if (const char *v = std::getenv("XEN_DEPTH_HOLD"); v && *v) bc.depth_hold = std::max(1, std::atoi(v));
+  if (const char *v = std::getenv("XEN_DEPTH_MARGIN"); v && *v) bc.depth_margin = std::clamp(std::atof(v), 0.0, 1.0);
+  if (const char *v = std::getenv("XEN_DEPTH_EXPLORE"); v && *v) bc.depth_explore = std::max(0, std::atoi(v));
+  bc.batch_depth_cap = core::batch_depths_parse(std::getenv("XEN_BATCH_DEPTHS"));
+  if (const char *v = std::getenv("XEN_DRAFT_CONF_CUT"); v && *v) bc.draft_conf_cut = static_cast<float>(std::clamp(std::atof(v), 0.0, 0.999));
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
   bc.conf_rows = o.conf_rows != 0;
+  bc.conf_logit_bins = bc.conf_rows && (std::getenv("XEN_CONF_LOGIT_BINS") ? xenithium::util::env_flag("XEN_CONF_LOGIT_BINS") : true);
   return bc;
 }
 
