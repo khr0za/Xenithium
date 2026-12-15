@@ -54,14 +54,14 @@ constexpr Setting kEntries[] = {
      .needs = {Capability::moe_numerics},
      .brief = "qwen38: precision of the expert activations while reading the prompt.\n"
          "\n"
-         "`auto`  `w4a8` on four cards, `w4a16` on one or two (the default)\n"
+         "`auto`  `w4a8` on four cards and on one card where its block kernels serve the experts (Qwen4-35B-A3B), else `w4a16` (the default)\n"
          "`w4a8`  int8 activations\n"
          "`w4a16`  the same numerics as generation\n"
          "`w4a16-fast`  bf16 activations, the 4-bit weights unpacked in fewer steps\n"
          "\n"
-         "Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`.\n"
+         "Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`; on one card with Qwen4-35B-A3B about 9 %.\n"
          "Takes (`w4a8`, `w4a16-fast`): - exactness: the output changes slightly.\n"
-         "Note: on two cards `w4a8` reads the prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card slower."},
+         "Note: on two cards `w4a8` reads Flash-Next's prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card (640 expert columns, no W4A8 block kernels) slower."},
     {.key = "XEN_W8_EXPERT_ACT", .flag = "--w8-expert-act", .label = "Prefill int8 expert activations", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kW8ExpertActChoices}, .bind = bind<&serve::Options::w8_expert_act>(), .value_hint = "bf16|int8",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,
@@ -257,7 +257,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_W4", .flag = "--prefill-w4", .label = "Prefill int4 GEMMs", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillW4Choices}, .bind = bind<&serve::Options::prefill_w4>(), .value_hint = "exact|dequant|a8",
      .needs = {Capability::int4_prefill_numerics}, .output = Output::numerics, .moves_memory = true,
-     .brief = "qwen35 / flint: numerics of the int4 matrices while reading the prompt.\n"
+     .brief = "qwen35 / flint / qwen38: numerics of the int4 matrices while reading the prompt (qwen38: the int4 GDN projections of "
+         "`--gdn-w4`).\n"
          "\n"
          "`a8`  int8 activations: the fastest\n"
          "`dequant`  bf16 activations, a little faster than exact\n"
@@ -266,7 +267,8 @@ constexpr Setting kEntries[] = {
          "Gives (a8): + prompt reading speed (the largest single gain for prompts).\n"
          "Takes (a8): - exactness: a small numerics change. - KV pool on the 27B: 0.18 GiB of VRAM per card for its buffers, which `exact` leaves "
          "to the auto KV pool.\n"
-         "Note: flint takes exact or dequant; a8 runs as dequant there."},
+         "Note: flint takes exact or dequant; a8 runs as dequant there. qwen38: exact and dequant both keep W4A16.\n"
+         "Gives (a8, qwen38 on one Arc Pro B65): Qwen4-35B-A3B prompt reading +8 %."},
     {.key = "XEN_ATTN_DEC_FA", .flag = "--attn-dec-fa", .label = "Decode attention: fa body", .group = Group::numerics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::attn_dec_fa>(), .value_hint = "0|1", .needs = {Capability::dense_step}, .output = Output::numerics,
      .brief = "qwen35: a decode step with one long chain of guesses (9 or more rows from 1,024 tokens of context, 5 or more from 4,096) or "
@@ -369,7 +371,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_LM_HEAD", .flag = "--lm-head", .label = "lm_head format", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kLmHeadChoices}, .bind = bind<&serve::Options::lm_head>(), .value_hint = "auto|int8|int4|int4-rescore",
      .needs = {Capability::lm_head_formats}, .moves_memory = true,
-     .brief = "qwen35: format of the output layer.\n"
+     .brief = "qwen35 / qwen38: format of the output layer.\n"
          "\n"
          "`auto`  the best the folder offers: int4-rescore with both heads, int4 when int4-only, else int8\n"
          "`int8`  converted at load\n"
@@ -379,7 +381,9 @@ constexpr Setting kEntries[] = {
          "Gives (int4): + decode speed, + VRAM: 0.5 GiB per card more for the auto KV pool than `int8`.\n"
          "Takes (int4): - quality: the 4-bit scores pick differently.\n"
          "Gives (int4-rescore): + decode speed at int8's quality.\n"
-         "Takes (int4-rescore): - VRAM: it keeps both heads, 0.1 GiB per card more than `int8`."},
+         "Takes (int4-rescore): - VRAM: it keeps both heads, 0.1 GiB per card more than `int8`.\n"
+         "Note: qwen38 takes auto (int8), int8 and int4-rescore; its int4 copy is made at load (about 0.27 GiB per card for "
+         "Qwen4-35B-A3B's vocabulary) and it rescores 16 tiles per card (in bf16 when `--dense-bytes 2`)."},
     {.key = "XEN_LM_HEAD_TILES", .flag = "--lm-head-tiles", .label = "Two-stage head: tiles per card", .group = Group::numerics, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 32, .choices = kLmHeadTilesChoices}, .bind = bind<&serve::Options::lm_head_tiles>(), .unit = "tiles",
      .value_hint = "1..32", .needs = {Capability::two_stage_head}, .hidden = true,
