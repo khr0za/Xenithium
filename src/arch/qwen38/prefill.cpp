@@ -404,21 +404,14 @@ void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *o
   // the event profiles keep cards 0 and 1's mixer launches (pf_finish prints their kernel ms)
   std::vector<k::HcEvents> *hev = (pf_eprof() && fab_.profiling() && c < 2) ? &R.hc_ev[c] : nullptr;
   if (!R.pend_seq || !block) {
-    if (!hev) {
-      k::hc_mixer_rows(q, hs_.shape, R.m, st, block, w, K.pf.hc, out);
-      return;
-    }
-    hev->push_back(k::hc_mixer_rows_part(q, hs_.shape, 0, R.m, st, block, w, K.pf.hc, out));
+    k::hc_mixer_rows_passes(q, hs_.shape, 0, R.m, st, block, w, K.pf.hc, out, hev);
     k::hc_mixer_rows_flip(st, w);
     return;
   }
   // block's own rows are this card's sum (ordered on q); the peer's arrive by its back copy
   int lo = 0, hi = 0;
   k::pair_split_owner_rows(c, R.m, &lo, &hi, nc_);
-  auto part = [&](int r0, int r1) {
-    const k::HcEvents he = k::hc_mixer_rows_part(q, hs_.shape, r0, r1, st, block, w, K.pf.hc, out);
-    if (hev) hev->push_back(he);
-  };
+  auto part = [&](int r0, int r1) { k::hc_mixer_rows_passes(q, hs_.shape, r0, r1, st, block, w, K.pf.hc, out, hev); };
   part(lo, hi);
   const sycl::event e = k::pair_split_wait(q, K.pf.split, R.pend_seq);
   if (R.pend_rec >= 0) R.split_ev[static_cast<size_t>(R.pend_rec)].ev.done[c] = e;
@@ -627,9 +620,9 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
       const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
       const k::HcState &st = R.cs[static_cast<size_t>(c)];
       const bf16 *block = has_block ? (attention ? K.pf.ym : K.pf.ya) : nullptr;
-      written[c] = k::hc_mixer_rows_part(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, attention ? K.pf.xa : K.pf.xm,
-                                         sum_taken ? &block_sum[c] : nullptr)
-                       .up;
+      bf16 *out = attention ? K.pf.xa : K.pf.xm;
+      written[c] = sum_taken ? k::hc_mixer_rows_part(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, out, &block_sum[c]).up
+                             : k::hc_mixer_rows_passes(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, out).up;
       // a streams'-mean feature: the card's own rows of the whole mean into pf.ya (free until this layer's GDN / QSA
       // sum), shared below; pf_lane_attention then takes each card's columns of it
       if (feature >= 0 && !df_feature_xa())

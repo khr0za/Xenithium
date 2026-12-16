@@ -2122,7 +2122,7 @@ void Model::run_layers(int rows, int seg_rows, int pb) {
     for (int i = 0; i < 4; ++i) prof_.gdn_parts[i] += p[i], prof_.gdn += p[i];
   }
   for (const auto &e : ev.aev) {
-    const double p[6] = {ev_us(e.qkv), ev_us(e.prep), ev_us(e.attn), ev_us(e.merge), ev_us(e.o), ev_us(e.reduce)};
+    const double p[6] = {ev_us(e.qkv), ev_us(e.prep), ev_us(e.attn), e.merge == e.attn ? 0.0 : ev_us(e.merge), ev_us(e.o), ev_us(e.reduce)};
     for (int i = 0; i < 6; ++i) prof_.attn_parts[i] += p[i], prof_.attn += p[i];
   }
   for (const auto &e : ev.mev) {

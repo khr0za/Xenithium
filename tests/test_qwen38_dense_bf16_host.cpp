@@ -208,8 +208,7 @@ fs::path make_synthetic_qwen4_w8r1() {
   return dir;
 }
 
-void test_plan_and_vram() {
-  const fs::path dir = make_synthetic_qwen4_w8r1();
+void test_plan_and_vram(const fs::path &dir) {
   const auto mc = m::ModelConfig::load(dir.string());
   const auto ck = m::Checkpoint::open(dir.string());
   const auto arch = m::open_arch(mc);
@@ -246,6 +245,44 @@ void test_plan_and_vram() {
          "dense_bytes=2 switches all " + std::to_string(switched) + " trunk/lm_head/shared/ple matrices i8->bf16 (" +
              std::to_string(stayed_bf16) + " stayed bf16, " + std::to_string(stayed_raw) + " stayed raw)");
 
+  // P2-4 & head_rescore eligibility: under dense_bytes=2 all 30 GDN in_proj_qkv + 30 out_proj specs are bf16
+  // (accepted by gdn_w4 / w4_tensors override loops) and plain lm_head.weight is bf16 for head_rescore cloning.
+  int gdn_bf16 = 0;
+  bool plain_lm = false;
+  for (const auto &sp : plan2) {
+    if ((sp.name.find(".linear_attn.in_proj_qkv.") != std::string::npos ||
+         sp.name.find(".linear_attn.out_proj.") != std::string::npos) &&
+        sp.store == m::DenseSpec::Store::bf16)
+      ++gdn_bf16;
+    if (sp.name == "lm_head.weight" && sp.key.empty() && sp.store == m::DenseSpec::Store::bf16) plain_lm = true;
+  }
+  expect(gdn_bf16 == 60 && plain_lm,
+         "P2-4/head_rescore: dense_bytes=2 exposes all 60 GDN specs (" + std::to_string(gdn_bf16) +
+             ") and plain lm_head.weight as bf16");
+
+  // P2-5: MTP --draft-vocab vhead VRAM growth under dense_bytes=1 vs 2 matches serve::demand() sizing.
+  for (int cards : {1, 2, 4}) {
+    auto mk_vhead = [](m::DenseSpec::Store st) {
+      m::DenseSpec sp;
+      sp.name = "lm_head.weight";
+      sp.split = m::DenseSpec::Split::rows;
+      sp.store = st;
+      sp.comp = m::Component::lm_head;
+      sp.row_ranges = {{0, 98304}, {248000, 248128}};
+      sp.key = "mtp.draft_vocab_head";
+      return sp;
+    };
+    const size_t vh1 = xenithium::load::dense_card_bytes(ck, {mk_vhead(m::DenseSpec::Store::i8)}, cards)[0];
+    const size_t vh2 = xenithium::load::dense_card_bytes(ck, {mk_vhead(m::DenseSpec::Store::bf16)}, cards)[0];
+    const size_t vdelta = vh2 - vh1;
+    const size_t expect_min = (180ull << 20) / static_cast<size_t>(cards);
+    const size_t expect_max = (210ull << 20) / static_cast<size_t>(cards);
+    char vmsg[200];
+    std::snprintf(vmsg, sizeof vmsg, "P2-5 TP%d MTP draft_vocab_head VRAM/card: i8 %.1f MiB -> bf16 %.1f MiB (+%.1f MiB)",
+                  cards, vh1 / 1048576.0, vh2 / 1048576.0, vdelta / 1048576.0);
+    expect(vh2 > vh1 && vdelta >= expect_min && vdelta <= expect_max, vmsg);
+  }
+
   // Exact per-card dense VRAM deltas across TP1, TP2, TP4 (real load::dense_card_bytes + arch::budget).
   for (int cards : {1, 2, 4}) {
     m::DeployParams d1, d2;
@@ -267,7 +304,6 @@ void test_plan_and_vram() {
     // Budget and packed dense_card_bytes agree within 16 MiB (alignment/padding).
     expect(b2[0] > b1[0] && std::fabs(static_cast<double>(delta) - bdelta) < 16.0 * 1048576.0, msg);
   }
-  fs::remove_all(dir);
 }
 
 void test_bf16_dense_pack_and_shared_parity() {
@@ -326,7 +362,7 @@ void test_bf16_dense_pack_and_shared_parity() {
   expect(i8_err > 1e-2 && max_dpas_diff == 0.0, "BF16 dense packing eliminates INT8 outlier error (i8 max err " + std::to_string(i8_err) + ")");
 }
 
-void test_settings_wiring() {
+void test_settings_wiring(const fs::path &model_dir) {
   const auto &cat = xenithium::settings::catalog();
   const auto *e = cat.find("XEN_DENSE_BYTES");
   expect(e != nullptr && e->flag == "--dense-bytes", "catalog registers XEN_DENSE_BYTES / --dense-bytes");
@@ -349,14 +385,38 @@ void test_settings_wiring() {
   auto r_bad = xenithium::settings::resolve(in_bad);
   expect(xenithium::settings::check_value(*e, "4").has_value() && !xenithium::settings::check_value(*e, "2").has_value(),
          "check_value accepts 2 and rejects 4 for XEN_DENSE_BYTES");
+
+  // Track B2 qwen38 profile rules: accepts --prefill-w4 a8 and --lm-head int4-rescore + --dense-bytes 2, refuses --lm-head int4.
+  const auto &prof = m::arch_settings("qwen38");
+  const auto r_ok = xenithium::settings::check(
+      {.values = {{"XEN_MODEL", model_dir.string()}, {"XEN_DENSE_BYTES", "2"}, {"XEN_PREFILL_W4", "a8"}, {"XEN_LM_HEAD", "int4-rescore"}},
+       .profile = prof});
+  const auto r_no_i4 = xenithium::settings::check({.values = {{"XEN_MODEL", model_dir.string()}, {"XEN_LM_HEAD", "int4"}}, .profile = prof});
+  bool has_narrow_lm = false;
+  for (const auto &f : r_no_i4.findings)
+    if (f.rule == "model.narrow" && !f.keys.empty() && f.keys.front() == "XEN_LM_HEAD") has_narrow_lm = true;
+  std::string fmsg;
+  if (!r_ok.ok())
+    for (const auto &f : r_ok.findings) fmsg += " [" + f.rule + ":" + f.message + "]";
+  expect(r_ok.ok() && !r_no_i4.ok() && has_narrow_lm,
+         "qwen38 profile accepts dense_bytes=2 + prefill_w4=a8 + lm_head=int4-rescore and refuses lm_head=int4" + fmsg);
+
+  bool diag_ok = true;
+  for (const char *key : {"XEN_GDN_SCAN_PF", "XEN_GDN_SCAN_SLM80", "XEN_QSA_SCORE_Q", "XEN_QSA_SEL_BATCH",
+                          "XEN_MOE_COMBINE_CI", "XEN_MOE_DEC_KS", "XEN_HC_DEC_KS", "XEN_GDN_DEC_KS"}) {
+    if (!cat.find(key)) diag_ok = false;
+  }
+  expect(diag_ok, "catalog registers all 8 Track B2 hidden diagnostic switches");
 }
 
 }  // namespace
 
 int main() {
-  test_plan_and_vram();
+  const fs::path dir = make_synthetic_qwen4_w8r1();
+  test_plan_and_vram(dir);
   test_bf16_dense_pack_and_shared_parity();
-  test_settings_wiring();
+  test_settings_wiring(dir);
+  fs::remove_all(dir);
   std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

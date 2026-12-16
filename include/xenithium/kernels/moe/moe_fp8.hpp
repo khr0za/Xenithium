@@ -40,4 +40,10 @@ sycl::event moe_fp8_down(sycl::queue &q, const MoeShape &s, int shape, int live,
 sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 
+// moe_rows with the block list (MoeRowsScratch::blk): a work-group per block of <= kMoeBlkRows list rows of one expert
+// (moe_rows_fp8_blk.cpp), each FP8 tile loaded and widened once per block.
+[[nodiscard]] bool moe_rows_fp8_blk_shape(const MoeShape &s);
+sycl::event moe_rows_fp8_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
+sycl::event moe_rows_fp8_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
+
 }  // namespace xenithium::kernels

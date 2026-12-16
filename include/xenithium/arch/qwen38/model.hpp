@@ -167,6 +167,8 @@ struct ModelOptions {
   // starts and the engine's hint queues the next call's (StepModel::prefill_ahead), read on a second reader while the
   // cards compute. The table's bytes either way.
   bool ple_read_ahead = true;
+  // head_rescore T > 0: two-stage lm_head on decode steps (--lm-head int4-rescore).
+  int head_rescore = 0;
   bool verify_experts = false;        // hash every expert blob at load and verify after
   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
@@ -203,6 +205,7 @@ struct ModelOptions {
   // `xenithium-bake gdn4-calib`) instead of int8 from BF16: bit 1 = in_proj_qkv | z, bit 2 = out_proj (0 = none). A
   // numerics switch, off by default (server --gdn-w4).
   int gdn_w4 = 0;
+  bool gdn_pf_a8 = true;  // with gdn_w4: prompt reads run the int4 GDN projections W4A8 (server --prefill-w4 a8)
   bool moe_down_bf16 = false;             // routed experts' down outputs rounded to bf16 (MoeShape::down_bf16)
   // Step graphs: each step shape is recorded once per card as a SYCL graph and replayed
   // (one submission per card instead of ~800 launches). Keys: rows, the parities, and the QSA grid

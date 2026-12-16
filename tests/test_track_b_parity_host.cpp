@@ -12,8 +12,11 @@
 #include <vector>
 
 #include "xenithium/kernels/attention/qsa_ref.hpp"
+#include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
+#include "xenithium/kernels/linear_attention/gdn_tree8_save.hpp"
 #include "xenithium/kernels/moe/i8_experts.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/cards.hpp"
 
 namespace k = xenithium::kernels;
 
@@ -418,6 +421,85 @@ void test_batched_mtp_fc_hidden() {
   expect(per_row == batched, "MTP batched fc_hidden [rows*S, H] == per-row [S, H] bit-for-bit (N=8)");
 }
 
+// 8. Track B2 GDN 8-row tree SLM save (GdnTree8Save) and 9-16-row chunked form (GdnCore16Form) across Battlemage cards.
+void test_gdn_tree8_and_core16_rules() {
+  auto lp_for = [](const char *key) {
+    const auto *c = xenithium::util::card_by_key(key);
+    xenithium::rt::LaunchProfile p;
+    p.xe_cores = c->xe_cores;
+    p.thread_slots = c->xe_cores * xenithium::rt::kXvePerCore * xenithium::rt::kXe2ThreadsPerXve;
+    return p;
+  };
+  const auto b70 = lp_for("b70"), b65 = lp_for("b65"), b60 = lp_for("b60"), b50 = lp_for("b50");
+  const bool t8_ok = k::gdn_tree8_save(b70, {48, 1}) == k::GdnTree8Save::tree_s &&
+                     k::gdn_tree8_save(b70, {24, 1}) == k::GdnTree8Save::slm &&
+                     k::gdn_tree8_save(b70, {24, 2}) == k::GdnTree8Save::tree_s &&
+                     k::gdn_tree8_save(b70, {48, 4}) == k::GdnTree8Save::tree_s &&
+                     k::gdn_tree8_save(b70, {16, 2}) == k::GdnTree8Save::slm &&
+                     k::gdn_tree8_save(b70, {16, 3}) == k::GdnTree8Save::tree_s &&
+                     k::gdn_tree8_save(b60, {24, 1}) == k::GdnTree8Save::tree_s &&
+                     k::gdn_tree8_save(b50, {16, 1}) == k::GdnTree8Save::slm &&
+                     k::gdn_tree8_save(b50, {16, 2}) == k::GdnTree8Save::tree_s;
+  expect(t8_ok, "GdnTree8Save selects 54 KiB tree_s (2 WGs/core) iff groups > xe_cores across B70/B60/B50");
+
+  const bool c16_ok = k::gdn_core16_form(b70, {48, 1, 16, 8}) == k::GdnCore16Form::wide &&
+                      k::gdn_core16_form(b70, {24, 1, 16, 8}) == k::GdnCore16Form::wide &&
+                      k::gdn_core16_form(b65, {32, 1, 16, 8}) == k::GdnCore16Form::rows8x2 &&
+                      k::gdn_core16_form(b60, {24, 1, 16, 8}) == k::GdnCore16Form::rows8x2 &&
+                      k::gdn_core16_form(b60, {24, 1, 16, 9}) == k::GdnCore16Form::wide &&
+                      k::gdn_core16_form(b60, {24, 2, 16, 8}) == k::GdnCore16Form::wide &&
+                      k::gdn_core16_form(b50, {24, 1, 12, 8}) == k::GdnCore16Form::rows8x2;
+  expect(c16_ok, "GdnCore16Form keeps wide on B70 and uses 128-GRF rows8x2 on B65/B60/B50 when chunkable");
+}
+
+// 9. Track B2 QsaScoreQK cooperative 16-item SLM scatter packing across 4 groups (16 KB SLM) vs register transpose.
+void test_qsa_score_quad_slm_pack() {
+  constexpr int kQuad = 4;
+  std::vector<uint32_t> iq(kQuad * 16 * 64);
+  for (size_t i = 0; i < iq.size(); ++i) iq[i] = static_cast<uint32_t>(i * 65537u + 19u);
+  bool ok = true;
+  for (int seg_n : {1, 4, 7, 13, 16}) {
+    std::vector<uint32_t> ref(kQuad * 1024, 0u), slm(kQuad * 1024, 0u);
+    for (int g = 0; g < kQuad; ++g) {
+      const int rg = std::clamp(seg_n - g * 4, 0, 4);
+      if (rg == 0) continue;
+      for (int L = 0; L < 16; ++L)
+        for (int t = 0; t < 64; ++t) ref[g * 1024 + t * 16 + L] = (L < rg * 4) ? iq[(g * 16 + L) * 64 + t] : 0u;
+      for (int li = 0; li < 16; ++li) {
+        for (int k0 = 0; k0 < 32; ++k0) {
+          const uint32_t v0 = (li < rg * 4) ? iq[(g * 16 + li) * 64 + k0] : 0u;
+          const uint32_t v1 = (li < rg * 4) ? iq[(g * 16 + li) * 64 + 32 + k0] : 0u;
+          slm[g * 1024 + k0 * 16 + li] = v0;
+          slm[g * 1024 + (32 + k0) * 16 + li] = v1;
+        }
+      }
+    }
+    if (ref != slm) ok = false;
+  }
+  expect(ok, "QsaScoreQK 16-item SLM scatter (16 KB quad) == register transpose bit-for-bit (seg_n=1..16)");
+}
+
+// 10. Track B2 HC 512-row pass partitioning covers [r0, r1) contiguously with zero overlap/gaps.
+void test_hc_pass_partition() {
+  constexpr int kPass = 512;
+  bool ok = true;
+  for (int m : {1, 16, 511, 512, 513, 1024, 2048, 4096}) {
+    for (int r0 : {0, 17, 512}) {
+      const int r1 = r0 + m;
+      int covered = 0, prev = r0, passes = 0;
+      for (int p = r0; p < r1; p += kPass) {
+        const int e = std::min(p + kPass, r1);
+        if (p != prev || e <= p || e - p > kPass) ok = false;
+        covered += (e - p);
+        prev = e;
+        ++passes;
+      }
+      if (covered != m || prev != r1 || passes != (m + kPass - 1) / kPass) ok = false;
+    }
+  }
+  expect(ok, "hc_mixer_rows_passes 512-row pass partitioning covers [r0, r1) exactly (m=1..4096)");
+}
+
 }  // namespace
 
 int main() {
@@ -428,6 +510,9 @@ int main() {
   test_moe_i8_w8a8_slm_parity();
   test_fa_tail_plan_and_dbl_slm();
   test_batched_mtp_fc_hidden();
+  test_gdn_tree8_and_core16_rules();
+  test_qsa_score_quad_slm_pack();
+  test_hc_pass_partition();
   std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

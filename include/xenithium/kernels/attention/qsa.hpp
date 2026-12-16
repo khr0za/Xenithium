@@ -192,10 +192,6 @@ struct QsaScratch {
   float *pend = nullptr;
   QsaPairMail pair{};
   int pair_parity = 0;
-  // The prefill's 8-tile attention (qsa_rows sets both from QsaRowsScratch): xmx reads q's codes from xmx_qcodes
-  // ([rows][hkv][kQsaPfXmxQcodeBytes]); the decode and simd never read it.
-  QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
-  uint8_t *xmx_qcodes = nullptr;
 };
 // The stages of a QSA decode layer in launch order (QsaScratch::stamps).
 enum class QsaStage : int { projections, prep, score, select, attention, out, kCount };
@@ -288,13 +284,16 @@ struct QsaRowsScratch {
   int32_t *sel_n = nullptr;  // [rows_max + 4]
   // per batch (reused):
   uint32_t *score = nullptr;     // [kQsaRowsBatch][qsa_score_words(cap) / 4]
+  // words score holds (0 = unknown: 64-row batches); XEN_QSA_SEL_BATCH=0 keeps 64.
+  size_t score_words = 0;
   float *part = nullptr;         // >= qsa_part_floats_tiles(s, part_rows, kQsaPfTiles) and qsa_part_floats(s, kQsaRowsBatch)
   // The rows `part` holds (a multiple of kQsaRowsBatch; server --qsa-prefill-rows): the prefill attention's batch at the
   // 8-tile tiling without the split (score / select stay per kQsaRowsBatch rows). A launch of 64 rows fills about one
   // wave of the device's threads, so its time is the longest work-group's chain; more rows per launch amortise that
   // tail. The same bits.
   int part_rows = kQsaRowsBatch;
-  // The 8-tile attention's kernel; xmx: q's codes for part_rows rows ([part_rows][hkv][kQsaPfXmxQcodeBytes]).
+  // The 8-tile attention's kernel (xmx: one work-group per row ends the row, `part` unused); xmx: q's codes for
+  // part_rows rows ([part_rows][hkv][kQsaPfXmxQcodeBytes]).
   QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
   uint8_t *xmx_qcodes = nullptr;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)

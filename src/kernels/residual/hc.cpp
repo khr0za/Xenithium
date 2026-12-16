@@ -219,9 +219,21 @@ void hc_mixer_rows_flip(HcState &st, const HcWeights &w) {
   st.lora_ld = w.down.n;
 }
 
+HcEvents hc_mixer_rows_passes(sycl::queue &q, const HcShape &s, int r0, int r1, const HcState &st, const hc_bf16 *block, const HcWeights &w,
+                              const HcRowsScratch &sc, hc_bf16 *out, std::vector<HcEvents> *ev) {
+  if (r0 < 0 || r1 <= r0) throw std::invalid_argument("hc_mixer_rows_passes: row range");
+  const int rows = r1 - r0, passes = (rows + kHcRowsPass - 1) / kHcRowsPass, per_pass = (rows + passes - 1) / passes;
+  HcEvents e;
+  for (int p0 = r0; p0 < r1; p0 += per_pass) {
+    e = hc_mixer_rows_part(q, s, p0, std::min(r1, p0 + per_pass), st, block, w, sc, out);
+    if (ev) ev->push_back(e);
+  }
+  return e;
+}
+
 HcEvents hc_mixer_rows(sycl::queue &q, const HcShape &s, int m, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcRowsScratch &sc,
                        hc_bf16 *out) {
-  const HcEvents e = hc_mixer_rows_part(q, s, 0, m, st, block, w, sc, out);
+  const HcEvents e = hc_mixer_rows_passes(q, s, 0, m, st, block, w, sc, out);
   hc_mixer_rows_flip(st, w);
   return e;
 }

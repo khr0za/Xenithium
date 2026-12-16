@@ -70,6 +70,30 @@ constexpr Setting kEntries[] = {
          "model is unloaded or the server stops.\n"
          "\n"
          "Takes: - decode speed. Never use it to measure speed."},
+    {.key = "XEN_MOE_DEC_KS", .label = "Decode MoE k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's MoE k splits as `gate_up,down` (0 = the kernel's own: 8 and 2).\n"
+         "\n"
+         "`empty`  the kernel's splits (the default)\n"
+         "`8,1`  one Arc Pro B65 with Qwen4-35B-A3B: MoE 3.56 -> 3.32 ms per 9-row verify step\n"
+         "\n"
+         "Output: a down split of 1 sums in another fp32 order; gate_up splits keep the bits."},
+    {.key = "XEN_HC_DEC_KS", .label = "Decode HC mixer k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's HC mixer k splits as `down,up` (0 = the mixer's own).\n"
+         "\n"
+         "`empty`  the mixer's splits (the default)\n"
+         "`0,1`  one Arc Pro B65 with Qwen4-35B-A3B: HC 1.215 -> 1.178 ms per 9-row verify step\n"
+         "\n"
+         "Output: identical."},
+    {.key = "XEN_GDN_DEC_KS", .label = "Decode GDN k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's GDN projection k splits as `qkvz,out` (0 = the automatic split).\n"
+         "\n"
+         "`empty`  the automatic splits (the default)\n"
+         "`8,0`  one Arc Pro B65 with Qwen4-35B-A3B, int4 GDN: GDN 1.894 -> 1.786 ms per 9-row verify step\n"
+         "\n"
+         "Output: another fp32 summation order per split."},
     {.key = "XEN_DEC_PROFILE_LAYER", .label = "Decode profile layer", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = -1, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 diagnostic (XEN_DEC_PROFILE 1): the one layer whose modules get the clock stamps: its two mixers, its attention and its MoE. "
@@ -217,6 +241,45 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::moe_numerics}, .hidden = true,
      .brief = "Probe switch: the rows per call from which the int8 dense prefill GEMMs try oneDNN (0 = off). Servers set the route themselves; a value "
          "here is only its initial state."},
+    {.key = "XEN_GDN_SCAN_PF", .label = "GDN scan L1 prefetch", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Prompt GDN scan: L1 prefetch of the fused norm's z rows and of the next chunk's staged blocks.\n"
+         "\n"
+         "`empty`  on (the default)\n"
+         "`0`  off\n"
+         "\n"
+         "Output: identical (prefetches only)."},
+    {.key = "XEN_GDN_SCAN_SLM80", .label = "GDN scan 80 KB staging", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Prompt GDN scan state kernel: the old 80 KB SLM staging (one work-group an Xe-core) instead of 64 KB (two).\n"
+         "\n"
+         "`empty`  64 KB (the default)\n"
+         "`1`  80 KB\n"
+         "\n"
+         "Output: identical."},
+    {.key = "XEN_QSA_SCORE_Q", .label = "QSA prompt score in quads", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
+     .brief = "qwen38 prompt QSA score: a work-group scores 4 consecutive 4-row groups from one K load.\n"
+         "\n"
+         "`empty`  on (the default)\n"
+         "`0`  one group a work-group\n"
+         "\n"
+         "Output: identical (the same DPAS sequence)."},
+    {.key = "XEN_QSA_SEL_BATCH", .label = "QSA prompt select batches", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
+     .brief = "qwen38 prompt QSA score + select: as many 64-row batches a launch as the score buffer holds at the call's stride.\n"
+         "\n"
+         "`empty`  on (the default)\n"
+         "`0`  64 rows a launch\n"
+         "\n"
+         "Output: identical."},
+    {.key = "XEN_MOE_COMBINE_CI", .label = "MoE prompt combine chunks", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 8, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::moe_numerics}, .hidden = true,
+     .brief = "The one-card MoE prompt combine: 64-column chunks per work item (1, 2, 4 or 8).\n"
+         "\n"
+         "`empty`  4 (the default)\n"
+         "\n"
+         "Output: identical."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
     {.key = "XEN_STEP_WAIT_MS", .label = "GPU wait bound in a step", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 10000, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
