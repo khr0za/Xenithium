@@ -301,7 +301,7 @@ void test_hc(xenithium::Device &dev, const k::HcShape &s, int rows, bool combine
 void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned seed) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
-  const int W = s.width(), R = s.lowrank, S = s.streams, H = s.hidden, RI = R + S, RP = (RI + 15) / 16 * 16, M4 = (m + 7) / 8 * 8;  // rows rounded up to the 8-row shape
+  const int W = s.width(), R = s.lowrank, S = s.streams, H = s.hidden, RI = R + S, RP = (RI + 15) / 16 * 16, M4 = (m + 31) / 32 * 32;  // rows rounded up to the 32-row shape
   auto rnd_bits = [&](size_t n, float sd) {
     std::vector<uint16_t> v(n);
     for (auto &x : v) x = k::bf16_bits(nd(rng) * sd);
