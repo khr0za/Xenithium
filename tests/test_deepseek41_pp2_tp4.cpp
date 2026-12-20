@@ -4,6 +4,7 @@
 #include "../src/arch/deepseek41/step_graph.hpp"
 #include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/kernels/tile/inkling2.hpp"
 #include "xenithium/model/config.hpp"
 
 #include <bit>
@@ -109,6 +110,29 @@ struct Reference {
     return out;
   }
 
+  // The head collapses with F39's lagged pre weights. Exercise all vocabulary
+  // shards, including ties between ranks with different vocabulary offsets.
+  std::pair<std::vector<float>, uint64_t> project(const State &state) const {
+    std::array<float, W> res;
+    std::transform(state.res.begin(), state.res.end(), res.begin(), unpack);
+    Row x;
+    k::mhc_collapse_ref(mhc, 1, res.data(), &state.mix, norm.data(), x.data());
+    for (auto &v : x) v = unpack(bf16(v));
+    const int per_card = cfg.vocab / seq.size();
+    std::vector<float> logits(cfg.vocab);
+    uint64_t best = 0;
+    for (int c = 0; c < int(seq.size()); ++c) {
+      uint64_t local = 0;
+      for (int i = 0; i < per_card; ++i) {
+        const int token = c * per_card + i;
+        for (int j = 0; j < H; ++j) logits[token] += x[j] * data[(token * H + j) % data.size()];
+        local = std::max(local, k::i2_head_pick_key(logits[token], token));
+      }
+      best = std::max(best, local);
+    }
+    return {std::move(logits), best};
+  }
+
   State run(State state, Trace &trace) {
     std::array<float, W> res;
     for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
@@ -199,13 +223,14 @@ void parity(const d::Config &cfg, int n, bool chain) {
       auto final = dec.run(s, got[consumed]);
       check(expected[consumed] == got[consumed], "TP8 and PP2 differ in a layer");
       check(!std::memcmp(&final.mix, &result[consumed].mix, sizeof final.mix), "head collapse coefficients");
+      check(tp8.project(result[consumed]) == dec.project(final), "vocabulary logits or pick differ");
       ++consumed;
     }
   };
   pp::pipeline(n, chain ? n : (n + 1) / 2, encode, copy, decode);
   check(consumed == n, "missing output");
   for (auto &q : src.q) check(q.copies == (chain || n == 1 ? 1 : 2), "one copy per rank and microbatch");
-  std::printf("40-layer BF16 residual parity, %s rows %d\n", chain ? "verify" : "slot", n);
+  std::printf("40-layer BF16 residuals, logits and picks match, %s rows %d\n", chain ? "verify" : "slot", n);
 }
 
 void schedule() {
