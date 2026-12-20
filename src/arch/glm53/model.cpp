@@ -103,7 +103,7 @@ void start_cold_prewarm(common::IqExpertStore &st, uint64_t cold) {
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
-  if (fab.size() != 2 && fab.size() != static_cast<size_t>(kMaxCards)) throw std::runtime_error("glm53 model: runs on two cards (TP2) or four (TP4)");
+  if (fab.size() != 2 && fab.size() != 4 && fab.size() != static_cast<size_t>(kMaxCards)) throw std::runtime_error("glm53 model: runs on 2, 4, or 8 cards (TP2/TP4/TP8)");
   nc_ = static_cast<int>(fab.size());
   if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("glm53 model: step_rows_cap 1..32");
   step_cap_ = opt.step_rows_cap;
@@ -193,7 +193,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
     K.err = static_cast<uint32_t *>(dev(256));
-    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, true));
+    const bool host_mail = true;
+    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, host_mail));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
     // KDA
@@ -264,7 +265,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(routes)));
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
-    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
+    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, host_mail));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
     // the first timed-out take's record of each wire (comm/wire.hpp): armed here (dev zeroed the words between), read
@@ -274,14 +275,50 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     q.wait();
     cards_.push_back(std::move(card));
   }
-  k::WireQuad pq, mq;  // TP4: the four-card wires name every card's inbox (comm/wire.hpp)
-  for (int c = 0; c < nc_ && nc_ == kMaxCards; ++c) pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
+  k::WireQuad pq, mq;  // TP4/TP8: multi-card recursive-doubling wires
+  pq.cards = mq.cards = nc_;
+  for (int c = 0; c < nc_ && (nc_ == 4 || nc_ == 8); ++c) pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
+  std::array<float *, k::kWireOctMax> pw_hold{}, mw_hold{};
+  std::array<uint32_t *, k::kWireOctMax> pw_sent{}, mw_sent{};
+  if (nc_ == 8) {
+    pq.dma.n_max = mq.dma.n_max = H;
+    const size_t db = k::oct_dma_buf_elems(H) * sizeof(float), hb = 2ull * static_cast<size_t>(k::kPairRows) * static_cast<size_t>(H) * sizeof(float);
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      auto &q = fab.compute(static_cast<size_t>(c));
+      auto dalloc = [&](size_t bytes) {
+        void *p = fab.alloc(static_cast<size_t>(c), bytes);
+        K.mem.push_back(p);
+        q.memset(p, 0, bytes);
+        return p;
+      };
+      auto halloc = [&](size_t bytes) {
+        void *p = fab.alloc_host(bytes);
+        K.mem.push_back(p);
+        std::memset(p, 0, bytes);
+        return p;
+      };
+      pq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(halloc(db));
+      mq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(halloc(db));
+      pq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
+      mq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
+      pw_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(hb));
+      mw_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(hb));
+      pw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
+      mw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
+      q.wait();
+    }
+  }
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    if (nc_ == kMaxCards) {
+    if (nc_ == 4 || nc_ == 8) {
       K.pw.quad = pq, K.mw.quad = mq;
       K.pw.quad.card = K.mw.quad.card = c;
+      if (nc_ == 8) {
+        K.pw.quad.dma.hold = pw_hold[static_cast<size_t>(c)], K.pw.quad.dma.sent = pw_sent[static_cast<size_t>(c)];
+        K.mw.quad.dma.hold = mw_hold[static_cast<size_t>(c)], K.mw.quad.dma.sent = mw_sent[static_cast<size_t>(c)];
+      }
     } else {
       K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
       K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;

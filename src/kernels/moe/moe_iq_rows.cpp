@@ -255,6 +255,7 @@ sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_
     case IqType::iq3_s: return iq_dp_nt<DecIq3s, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq1_m: return iq_dp_nt<DecIq1m, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::iq1_s: return iq_dp_nt<DecIq1s, false>(q, a, max_lst, tiles, blocks, blk_rows);
     default:
       throw std::invalid_argument("moe_iq_rows_gate_up_dpas: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_xs, iq2_s, iq3_s, iq4_xs, iq1_m)");
   }
@@ -269,13 +270,19 @@ sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst
   if (s.hidden % (kTi * 16)) throw std::invalid_argument("moe_iq_rows_down_dpas: hidden must be a multiple of 256");
   const int tiles = s.hidden / (kTi * 16);
   switch (l.dn) {
-    case IqType::iq3_xxs: return iq_dp_nt<DecIq3xxs, true>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::iq3_xxs: return (a.row_bytes % 4 != 0) ? iq_dp_nt<DecIq3xxs, true, true>(q, a, max_lst, tiles, blocks, blk_rows)
+                                                        : iq_dp_nt<DecIq3xxs, true, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, true>(q, a, max_lst, tiles, blocks, blk_rows);
-    case IqType::q6_k: return iq_dp_nt<DecQ6k, true>(q, a, max_lst, tiles, blocks, blk_rows);
-    // DeepSeek: 5 super-blocks per card row (iq2_xxs 330, iq2_xs 370 bytes: ODD; iq1_m 280)
-    case IqType::iq2_xxs: return iq_dp_nt<DecIq2xxs, true, true>(q, a, max_lst, tiles, blocks, blk_rows);
-    case IqType::iq2_xs: return iq_dp_nt<DecIq2xs, true, true>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::q6_k: return (a.row_bytes % 4 != 0) ? iq_dp_nt<DecQ6k, true, true>(q, a, max_lst, tiles, blocks, blk_rows)
+                                                     : iq_dp_nt<DecQ6k, true, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    // DeepSeek: 5 or 3 super-blocks per card row (ODD), or 2 super-blocks on TP8 (even)
+    case IqType::iq2_xxs: return (a.row_bytes % 4 != 0) ? iq_dp_nt<DecIq2xxs, true, true>(q, a, max_lst, tiles, blocks, blk_rows)
+                                                        : iq_dp_nt<DecIq2xxs, true, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::iq2_xs: return (a.row_bytes % 4 != 0) ? iq_dp_nt<DecIq2xs, true, true>(q, a, max_lst, tiles, blocks, blk_rows)
+                                                       : iq_dp_nt<DecIq2xs, true, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq1_m: return iq_dp_nt<DecIq1m, true>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::iq1_s: return (a.row_bytes % 4 != 0) ? iq_dp_nt<DecIq1s, true, true>(q, a, max_lst, tiles, blocks, blk_rows)
+                                                      : iq_dp_nt<DecIq1s, true, false>(q, a, max_lst, tiles, blocks, blk_rows);
     default:
       throw std::invalid_argument("moe_iq_rows_down_dpas: down type " + std::to_string(static_cast<int>(l.dn)) +
                                   " has no kernel (iq3_xxs, iq4_xs, q6_k; DeepSeek's odd rows: iq2_xxs, iq2_xs, iq1_m)");

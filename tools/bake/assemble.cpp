@@ -42,34 +42,68 @@ int cmd_assemble(const Args &a) {
   if (expert_bits != 4 && expert_bits != 8) throw std::runtime_error("--expert-bits 4 (int4 g128, the default) or 8 (int8 rows)");
   const bool int8 = expert_bits == 8;
   const auto ck = m::Checkpoint::open(src);
-  int layers = 0;
-  while (ck.find("model.language_model.layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
+  const auto qcfg = xenithium::arch::qwen38::Config::parse(m::ModelConfig::load(src));
+  const int layers = qcfg.layers;
   for (int l = 0; l < layers; ++l) {
     char e[64];
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     const std::string n = "/native" + xenithium::arch::qwen38::native_expert_file(l);
     if (!fs::exists(out + e) || (!int8 && !fs::exists(out + n))) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
-  if (int8 && ck.find(xenithium::arch::qwen38::mtp_experts_prefix() + "gate_up_proj") && !fs::exists(out + "/experts-mtp.safetensors"))
+  const std::string mp = xenithium::arch::qwen38::mtp_experts_prefix();
+  if (int8 && (ck.find(mp + "gate_up_proj") || ck.find(mp + "0.gate_proj.weight")) && !fs::exists(out + "/experts-mtp.safetensors"))
     throw std::runtime_error("assemble: the MTP layer's experts are not baked (" + out + "/experts-mtp.safetensors; run rtn --bits 8 without --layers)");
-  // the PLE files
-  std::vector<std::string> ples;
-  for (const auto &f : fs::directory_iterator(ple))
-    if (f.path().filename().string().rfind("ple-int8-", 0) == 0 && f.path().extension() == ".safetensors") ples.push_back(f.path().string());
-  if (ples.empty()) throw std::runtime_error("assemble: no ple-int8-*.safetensors in " + ple);
-  for (const auto &p : ples) {
-    const fs::path dst = fs::path(out) / fs::path(p).filename();
-    if (fs::exists(dst)) fs::remove(dst);
-    std::error_code ec;
-    fs::create_hard_link(p, dst, ec);
-    if (ec) fs::copy_file(p, dst);
-  }
-  // the trunk
-  const uint64_t cap = static_cast<uint64_t>(a.num("trunk-per-file-gib", 4)) << 30;
   auto is_ple_tab = [](const std::string &n) {
     return n.find("ple.ple_embedding.ngram_embedding.") != std::string::npos || n.find("ple.ple_embedding.layer_multipliers") != std::string::npos ||
            n.find("ple.ple_embedding.ngram_heads_") != std::string::npos;
   };
+  // the PLE files ("--ple src" keeps the source checkpoint's existing PLE tensors without re-quantizing)
+  const bool keep_src_ple = (ple == "src");
+  std::vector<std::string> ples;
+  if (keep_src_ple) {
+    std::vector<bool> shard_has_ple(ck.shards().size(), false), shard_has_other(ck.shards().size(), false);
+    for (const auto &t : ck.tensors()) {
+      if (is_ple_tab(t.name)) shard_has_ple[t.shard] = true;
+      else shard_has_other[t.shard] = true;
+    }
+    for (size_t si = 0; si < ck.shards().size(); ++si) {
+      if (shard_has_ple[si] && !shard_has_other[si]) {
+        const fs::path p = ck.shards()[si].path;
+        const fs::path dst = fs::path(out) / p.filename();
+        if (fs::exists(dst)) fs::remove(dst);
+        std::error_code ec;
+        fs::create_hard_link(p, dst, ec);
+        if (ec) fs::copy_file(p, dst);
+        ples.push_back(dst.string());
+      }
+    }
+    std::vector<std::vector<uint8_t>> pstore;
+    std::vector<q::StTensor> pts;
+    for (const auto &t : ck.tensors()) {
+      if (is_ple_tab(t.name) && shard_has_other[t.shard]) {
+        pstore.emplace_back(t.bytes);
+        read_tensor_range(ck, t, 0, t.bytes, pstore.back().data());
+        pts.push_back({t.name, t.dtype_str, t.shape, pstore.back().data(), t.bytes});
+      }
+    }
+    if (!pts.empty()) {
+      q::write_safetensors(out + "/ple-src-rest.safetensors", pts, {{"format", "pt"}, {"xenithium_scheme", "ple-src"}});
+      ples.push_back(out + "/ple-src-rest.safetensors");
+    }
+  } else {
+    for (const auto &f : fs::directory_iterator(ple))
+      if (f.path().filename().string().rfind("ple-int8-", 0) == 0 && f.path().extension() == ".safetensors") ples.push_back(f.path().string());
+    if (ples.empty()) throw std::runtime_error("assemble: no ple-int8-*.safetensors in " + ple);
+    for (const auto &p : ples) {
+      const fs::path dst = fs::path(out) / fs::path(p).filename();
+      if (fs::exists(dst)) fs::remove(dst);
+      std::error_code ec;
+      fs::create_hard_link(p, dst, ec);
+      if (ec) fs::copy_file(p, dst);
+    }
+  }
+  // the trunk
+  const uint64_t cap = static_cast<uint64_t>(a.num("trunk-per-file-gib", 4)) << 30;
   std::vector<const m::TensorInfo *> trunk;
   uint64_t trunk_bytes = 0;
   for (const auto &t : ck.tensors())
@@ -95,7 +129,29 @@ int cmd_assemble(const Args &a) {
   std::stringstream ss;
   ss << cf.rdbuf();
   std::string cfg = ss.str();
-  if (cfg.find("\"quantization_config\"") != std::string::npos) throw std::runtime_error("assemble: the source config already has a quantization_config");
+  if (const size_t qpos = cfg.find("\"quantization_config\""); qpos != std::string::npos) {
+    // Strip existing top-level quantization_config object (e.g. FP8 source -> w8r1)
+    size_t start = qpos;
+    while (start > 0 && (cfg[start - 1] == ' ' || cfg[start - 1] == '\t' || cfg[start - 1] == '\n' || cfg[start - 1] == '\r')) --start;
+    bool leading_comma = (start > 0 && cfg[start - 1] == ',');
+    if (leading_comma) --start;
+    size_t brace = cfg.find('{', qpos);
+    int depth = 0;
+    size_t end = brace;
+    bool in_str = false;
+    for (; end < cfg.size(); ++end) {
+      if (cfg[end] == '"' && (end == 0 || cfg[end - 1] != '\\')) in_str = !in_str;
+      if (!in_str) {
+        if (cfg[end] == '{') ++depth;
+        else if (cfg[end] == '}') { if (--depth == 0) { ++end; break; } }
+      }
+    }
+    if (!leading_comma) {
+      while (end < cfg.size() && (cfg[end] == ' ' || cfg[end] == '\t' || cfg[end] == '\n' || cfg[end] == '\r')) ++end;
+      if (end < cfg.size() && cfg[end] == ',') ++end;
+    }
+    cfg.erase(start, end - start);
+  }
   const size_t close = cfg.rfind('}');
   if (close == std::string::npos) throw std::runtime_error("assemble: config.json is not an object");
   const std::string qc = int8 ? std::string(",\n  \"quantization_config\": {\"quant_method\": \"xenithium-int8-row\", \"bits\": 8, \"sym\": true, "
@@ -109,8 +165,8 @@ int cmd_assemble(const Args &a) {
       "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"round-64\", " +
       std::string(a.num("rotate", 0) != 0 ? "\"xenithium_rotation\": \"hadamard-x128-h64\", " : "") +
       "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
-  // the PLE rows are int8 now: text_config.ple_embedding_dtype (absent in a BF16 source)
-  {
+  // the PLE rows are int8 now unless --ple src kept the source PLE format
+  if (!keep_src_ple) {
     const size_t tc = cfg.find("\"text_config\"");
     if (tc == std::string::npos) throw std::runtime_error("assemble: config.json has no text_config");
     const size_t pd = cfg.find("\"ple_embedding_dtype\"");
@@ -131,6 +187,11 @@ int cmd_assemble(const Args &a) {
   int copied = 0;
   for (const auto &f : fs::directory_iterator(src)) {
     const std::string nm = f.path().filename().string();
+    if (f.is_directory() && nm == "tokenizer-compat") {
+      fs::copy(f.path(), fs::path(out) / nm, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+      ++copied;
+      continue;
+    }
     if (!f.is_regular_file() || f.path().extension() == ".safetensors" || nm == "model.safetensors.index.json" || nm == "config.json") continue;
     fs::copy_file(f.path(), fs::path(out) / nm, fs::copy_options::overwrite_existing);
     ++copied;

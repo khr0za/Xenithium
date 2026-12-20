@@ -2121,6 +2121,24 @@ sycl::event combine_quad_rest(sycl::queue &q, int H, int rows, float *hold, cons
     pair.copy_to(h);
     mail::quad_send2<C>(pair, qp, at, hop_words, kMoeMailEmpty);
   });
+  if (qp.hops == kOctHops) {
+    q.parallel_for<class MoeOctQuadK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * C;
+      const size_t at = pair_slot_at(parity, r, H, c0);
+      float *h = hold + static_cast<size_t>(r) * H + c0;
+      const esimd::simd<float, C> pair = esimd::block_load<float, C>(h);
+      const esimd::simd<float, C> quad = mail::quad_take2<C>(pair, qp, at, hop_words, kMoeMailEmpty, wait_cycles, error);
+      quad.copy_to(h);
+      mail::quad_send3<C>(quad, qp, at, hop_words, kMoeMailEmpty);
+    });
+    return q.parallel_for<class MoeOctFinishK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * C;
+      const size_t at = pair_slot_at(parity, r, H, c0);
+      const esimd::simd<float, C> quad = esimd::block_load<float, C>(hold + static_cast<size_t>(r) * H + c0);
+      const esimd::simd<bf16, C> o = mail::quad_take3<C>(quad, qp, at, hop_words, kMoeMailEmpty, wait_cycles, error);
+      o.copy_to(out + static_cast<size_t>(r) * H + c0);
+    });
+  }
   return q.parallel_for<MoeQuadFinishK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * C;
     const size_t at = pair_slot_at(parity, r, H, c0);
@@ -2159,6 +2177,14 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
     return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);
   }
   if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
+  if (wire->quad.on() && wire->quad.cards == kWireOctMax && wire->quad.dma.on() && s.hidden <= wire->quad.dma.n_max && rows >= oct_dma_min_rows()) {
+    MoeScratch sc_dma = sc;
+    sc_dma.acc = wire->quad.dma.hold;
+    combine<kM, CombineSum::fp32>(q, s, rows, sc_dma, MoeWire{}, 0, out);
+    PairWire pw;
+    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.quad = wire->quad;
+    return pair_reduce(q, rows, s.hidden, wire->quad.dma.hold, &pw, parity, out);
+  }
   if (wire->quad.on()) return combine_quad<kM>(q, s, rows, sc, *wire, parity & 1, out);
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }
@@ -2347,10 +2373,10 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (s.rot && !s.a8 && (!sc.xr || s.hidden % kGroup || s.inter_local() % kHalf)) throw std::invalid_argument("moe_decode: rot needs sc.xr and 128 / 64-aligned shapes");
   if (s.a8 && (!s.tp || !sc.xq || !sc.xs || !sc.hq || !sc.hs || s.hidden % kGroup || s.inter_local() % kHalf))
     throw std::invalid_argument("moe_decode: a8 needs tp, sc.xq / xs / hq / hs and 128 / 64-aligned shapes");
-  if ((s.cards != 1 && s.cards != 2 && s.cards != kWireCardsMax) || s.card < 0 || s.card >= s.cards || s.experts % s.cards ||
+  if ((s.cards != 1 && s.cards != 2 && s.cards != kWireCardsMax && s.cards != kWireOctMax) || s.card < 0 || s.card >= s.cards || s.experts % s.cards ||
       s.experts > kMoeMaxExperts || s.topk < 1 || s.topk > kMoeMaxTopk || s.experts % 4)
     throw std::invalid_argument("moe_decode: shape");
-  if (s.cards == kWireCardsMax && !s.tp) throw std::invalid_argument("moe_decode: four cards run the expert TP layout only (no EP4)");
+  if ((s.cards == kWireCardsMax || s.cards == kWireOctMax) && !s.tp) throw std::invalid_argument("moe_decode: 4/8 cards run the expert TP layout only");
   if (s.hidden % kGroup || s.inter % kGroup || s.shared_inter % (kKCall * s.cards) || (s.shared_inter / kW) % s.cards ||
       s.hidden % kCombineCols)
     throw std::invalid_argument("moe_decode: hidden and inter must be multiples of 128 (shared inter split by 16-k calls)");
@@ -2368,7 +2394,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
     throw std::invalid_argument("moe_decode: shared expert must be int8 or bf16 gate|up [2 si][hidden] and down [hidden][si] (si = MoeShape::shared_w())");
   if (s.shared_split && s.shared_w() % kGroup) throw std::invalid_argument("moe_decode: shared_split needs 128-column cards (shared_inter / cards)");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("moe_decode: a wire is needed exactly with more than one card");
-  if (wire && (wire->quad.on() != (s.cards == kWireCardsMax) || (wire->quad.on() && !wire->quad.complete())))
+  if (wire && (wire->quad.on() != (s.cards == kWireCardsMax || s.cards == kWireOctMax) || (wire->quad.on() && !wire->quad.complete())))
     throw std::invalid_argument("moe_decode: four cards take the four-card wire (MoeWire::quad, every card's inbox), two cards the pair wire");
   // the owner mailbox holds kOwnerRowsMax rows per card, kPairRows / 4: the quad wire carries a step
   // above kPairRows rows until that capacity grows)

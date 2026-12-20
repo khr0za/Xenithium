@@ -900,7 +900,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   if (s.act_clamp > 0.f && !s.iq) throw std::invalid_argument("moe_rows: act_clamp in the int4 routed experts is not implemented (iq only)");
   if (wire && m > wire->rows_max) throw std::invalid_argument("moe_rows: more rows than the wire holds");
   if (wire && wire->split && !sc.part) throw std::invalid_argument("moe_rows: split mode without its partial buffer");
-  if (wire && wire->quad.on() && (s.cards != kWireCardsMax || !wire->quad.complete()))
+  if (wire && wire->quad.on() && ((s.cards != kWireCardsMax && s.cards != kWireOctMax) || !wire->quad.complete()))
     throw std::invalid_argument("moe_rows: the four-card wire needs MoeShape::cards 4 and every card's inbox");
   // The split's parts (one over every row for a single send)
   const MoeSplitPart whole{0, m, wire ? wire->send : nullptr};

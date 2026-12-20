@@ -4,6 +4,7 @@
 // A card blob = [gate rows][up rows][down rows] at the offsets of IqBlobLayout.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -47,7 +48,11 @@ struct IqBlobLayout {
   int inter_c() const { return inter / cards; }
   int dn_nb() const { return dn_blocks ? dn_blocks : inter_c() / 256; }
   int dn_k() const { return dn_nb() * 256; }  // k of one card's part of a down row
-  int dn_first(int card) const { return card * inter_c() / 256; }  // first super-block of the card's part of a down row
+  int dn_first(int card) const {
+    const int f = card * inter_c() / 256;
+    const int mx = inter / 256 - dn_nb();
+    return f > mx ? mx : f;
+  }  // first super-block of the card's part of a down row
   // The card's first h column in its dn_k() window. 2 cards: card x h_pad. DeepSeek on 4 cards: 0, 64, 128, 192
   int h_off(int card) const { return card * inter_c() - dn_first(card) * 256; }
   int gu_row_bytes() const { return hidden / 256 * iq_block_bytes(gu); }  // one gate or up row (k = hidden)
@@ -60,16 +65,33 @@ inline int iq_h_cols(int inter_c) { return (inter_c + 255) / 256 * 256; }
 // True when every card's inter / cards columns are inside its dn_nb() whole super-blocks of a down row (iq_tp_layout's
 // requirement on inter): inter_c % 256 == 0 (GLM), 2 cards with inter_c % 256 == 128 (DeepSeek), or 4 cards with
 // inter_c % 256 == 64 (DeepSeek: 576) or 128.
+inline int iq_tp_dn_blocks(int inter, int cards) {
+  const int ic = inter / cards;
+  if (ic % 256 == 0) return ic / 256;
+  int nb = ic / 256 + 1;
+  const int total_sb = inter / 256;
+  for (int c = 0; c < cards; ++c) {
+    const int f = std::min(c * ic / 256, total_sb - nb);
+    if (f < 0 || c * ic - f * 256 + ic > nb * 256) {
+      ++nb;
+      break;
+    }
+  }
+  return nb;
+}
+
 inline bool iq_tp_split_ok(int inter, int cards) {
   if (cards < 1 || inter <= 0 || inter % 256 || inter % cards) return false;
-  const int ic = inter / cards, nb = (ic + 255) / 256;
-  for (int c = 0; c < cards; ++c)
-    if (c * ic % 256 + ic > nb * 256) return false;
+  const int ic = inter / cards, nb = iq_tp_dn_blocks(inter, cards), total_sb = inter / 256;
+  if (nb > total_sb) return false;
+  for (int c = 0; c < cards; ++c) {
+    const int f = std::min(c * ic / 256, total_sb - nb);
+    if (f < 0 || c * ic - f * 256 < 0 || c * ic - f * 256 + ic > nb * 256) return false;
+  }
   return true;
 }
 
-// Requirements: hidden % 256 == 0 and iq_tp_split_ok(inter, cards). An inter_c that is not a multiple of 256 (DeepSeek):
-// dn_blocks = inter_c / 256 + 1, h_pad = dn_k - inter_c.
+// Requirements: hidden % 256 == 0 and iq_tp_split_ok(inter, cards).
 inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, IqType dn) {
   auto up64 = [](size_t v) { return (v + 63) / 64 * 64; };
   IqBlobLayout l;
@@ -79,7 +101,7 @@ inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, Iq
   l.inter = inter;
   l.cards = cards;
   if (l.inter_c() % 256) {
-    l.dn_blocks = l.inter_c() / 256 + 1;
+    l.dn_blocks = iq_tp_dn_blocks(inter, cards);
     l.h_pad = l.dn_k() - l.inter_c();
   }
   const size_t gu_bytes = size_t(l.inter_c()) * l.gu_row_bytes();
@@ -95,7 +117,7 @@ inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, Iq
 // (h_pad != 0, DeepSeek) of 3 super-blocks only (4 cards: moe_iq.cpp's dn_pad). The 5-block rows of 2 cards have none.
 inline bool iq_tp_down_runs(const IqBlobLayout &l) {
   const bool four_bit = l.dn == IqType::iq4_xs || l.dn == IqType::q4_k || l.dn == IqType::q6_k;
-  return !(four_bit && l.h_pad && l.dn_nb() != 3);
+  return !(four_bit && l.h_pad && l.dn_nb() != 3 && l.dn_nb() != 2);
 }
 
 // ---- the shapes of the decode launches (moe_iq.cpp); host-checked by tests/test_moe_iq_host.cpp --------------------------
@@ -112,7 +134,7 @@ inline constexpr int iq_grid_rows(int live, int rows) {
 
 // Row groups of one down work-group. cfg_groups > 0 (the groups field of XEN_IQ_DN) is taken as given. Default: 16 on a
 // card shard of 512 columns without padding (GLM on 4 cards: one work-item along k per group), else 4.
-inline constexpr int iq_dn_groups(int inter_c, int h_pad, int cfg_groups) { return cfg_groups > 0 ? cfg_groups : h_pad == 0 && inter_c == 512 ? 16 : 4; }
+inline constexpr int iq_dn_groups(int inter_c, int h_pad, int cfg_groups) { return cfg_groups > 0 ? cfg_groups : h_pad == 0 && (inter_c == 512 || inter_c == 256) ? 16 : 4; }
 
 // The pre-quantised record of an h row of HW bf16 columns with K = dn_k values: K int8 codes at byte 2 K, K / 32 fp32
 // scales at byte 3 K. False = the row has no room for it.

@@ -73,6 +73,29 @@ sycl::event reduce_quad_split(sycl::queue &q, int rows, int n, const float *part
     const esimd::simd<uint32_t, W> got = mail::mail_wait_words<W>(qp.own + at, kPairMailEmpty, wait_cycles, error, kNan1);
     mail::quad_send2<COLS>(hop1_own<B16, COLS>(acc) + hop1_peer<B16, COLS>(got), qp, at, hop_words, kPairMailEmpty);
   });
+  if (qp.hops == kOctHops) {
+    q.parallel_for<QuadSplitK<B16, COLS, 4>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+      const size_t at = (base + r) * n_cap + c0;
+      const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+      const esimd::simd<uint32_t, W> g1 = mail::mail_wait_words<W>(qp.own + at, kPairMailEmpty, wait_cycles, error, kNan1);
+      const esimd::simd<float, COLS> pair = mail::opaque<COLS>(hop1_own<B16, COLS>(acc) + hop1_peer<B16, COLS>(g1), zero);
+      esimd::simd<uint32_t, COLS> g2 = mail::mail_wait_words<COLS>(qp.own + at + hop_words, kPairMailEmpty, wait_cycles, error, mail::kNanWord);
+      const esimd::simd<float, COLS> quad = mail::opaque<COLS>(pair + esimd::simd<float, COLS>(g2.template bit_cast_view<float>().read()), zero);
+      mail::quad_send3<COLS>(quad, qp, at, hop_words, kPairMailEmpty);
+    });
+    return q.parallel_for<QuadSplitK<B16, COLS, 5>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+      const size_t at = (base + r) * n_cap + c0;
+      const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+      const esimd::simd<uint32_t, W> g1 = mail::mail_drain_words<W>(qp.own + at, kPairMailEmpty);
+      const esimd::simd<float, COLS> pair = mail::opaque<COLS>(hop1_own<B16, COLS>(acc) + hop1_peer<B16, COLS>(g1), zero);
+      esimd::simd<uint32_t, COLS> g2 = mail::mail_drain_words<COLS>(qp.own + at + hop_words, kPairMailEmpty);
+      const esimd::simd<float, COLS> quad = mail::opaque<COLS>(pair + esimd::simd<float, COLS>(g2.template bit_cast_view<float>().read()), zero);
+      const esimd::simd<bf16, COLS> o = mail::quad_take3<COLS>(quad, qp, at, hop_words, kPairMailEmpty, wait_cycles, error);
+      o.copy_to(out + static_cast<size_t>(r) * n + c0);
+    });
+  }
   return q.parallel_for<QuadSplitK<B16, COLS, 3>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
     const size_t at = (base + r) * n_cap + c0;
@@ -945,6 +968,106 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
 }
 }  // namespace
 
+class OctDmaFlagK;
+class OctDmaWaitK;
+template <bool FINISH, int COLS>
+class OctDmaAddK;
+
+sycl::event oct_dma_flag(sycl::queue &q, uint32_t *sent_line, uint32_t *peer_flag_line) {
+  return q.parallel_for<OctDmaFlagK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    esimd::simd<uint32_t, 16> v = esimd::block_load<uint32_t, 16>(sent_line);
+    v += 1u;
+    esimd::block_store<uint32_t, 16>(sent_line, v);
+    esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+    esimd::block_store<uint32_t, 16>(peer_flag_line, v, kLineUc);
+  });
+}
+
+sycl::event oct_dma_wait(sycl::queue &q, const uint32_t *own_flag, const uint32_t *sent_line, uint64_t wait_cycles, uint32_t *error) {
+  return q.parallel_for<OctDmaWaitK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    const uint32_t want = esimd::block_load<uint32_t, 16>(sent_line)[0];
+    uint32_t got = esimd::block_load<uint32_t, 16>(own_flag, kLineUc)[0];
+    if (got != want) {
+      const uint64_t t0 = esimd::rdtsc();
+      while (got != want) {
+        const uint64_t t1 = esimd::rdtsc();
+        while (esimd::rdtsc() - t1 < split::kQuadPollBackoff) {
+        }
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+        got = esimd::block_load<uint32_t, 16>(own_flag, kLineUc)[0];
+        if (got != want && esimd::rdtsc() - t0 > wait_cycles) {
+          error[0] = 1u;
+          break;
+        }
+      }
+    }
+  });
+}
+
+template <bool FINISH, int COLS>
+sycl::event oct_dma_add(sycl::queue &q, int rows, int n, const float *a_in, const float *peer_in, float *f_out, bf16 *b_out) {
+  static_assert(COLS % kCols == 0, "oct_dma_add columns");
+  const int chunks = n / COLS;
+  return q.parallel_for<OctDmaAddK<FINISH, COLS>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}),
+                                                  [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const size_t at = it.get_global_id(0) * static_cast<size_t>(n) + it.get_global_id(1) * COLS;
+#pragma unroll
+    for (int c = 0; c < COLS / kCols; ++c) {
+      const esimd::simd<float, kCols> a = esimd::block_load<float, kCols>(a_in + at + c * kCols);
+      const esimd::simd<float, kCols> b = esimd::block_load<float, kCols>(peer_in + at + c * kCols);
+      const esimd::simd<float, kCols> s = a + b;
+      if constexpr (FINISH) {
+        const esimd::simd<bf16, kCols> o = s;
+        o.copy_to(b_out + at + c * kCols);
+      } else {
+        s.copy_to(f_out + at + c * kCols);
+      }
+    }
+  });
+}
+
+sycl::event reduce_oct_dma(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
+  const OctDma &d = wire.quad.dma;
+  const int card = wire.quad.card;
+  const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(n) * sizeof(float);
+  const size_t slot_elems = static_cast<size_t>(kM) * static_cast<size_t>(d.n_max);
+  float *peer_tmp = d.hold + slot_elems;
+  auto off = [&](int hop) -> size_t { return (static_cast<size_t>(hop) * 2ull + static_cast<size_t>(parity)) * slot_elems; };
+  auto run_add = [&](bool finish, const float *a, float *fo, bf16 *bo) {
+    if (finish) {
+      return n % 256 == 0 ? oct_dma_add<true, 256>(q, rows, n, a, peer_tmp, fo, bo)
+                          : oct_dma_add<true, kCols>(q, rows, n, a, peer_tmp, fo, bo);
+    }
+    return n % 256 == 0 ? oct_dma_add<false, 256>(q, rows, n, a, peer_tmp, fo, bo)
+                        : oct_dma_add<false, kCols>(q, rows, n, a, peer_tmp, fo, bo);
+  };
+  // Hop 1: card ^ 1 (pinned host staging DMA, zero cross-socket P2P)
+  q.memcpy(d.buf[static_cast<size_t>(card ^ 1)] + off(0), part, bytes);
+  oct_dma_flag(q, d.sent + 0, d.flags[static_cast<size_t>(card ^ 1)] + 0);
+  oct_dma_wait(q, d.flags[static_cast<size_t>(card)] + 0, d.sent + 0, wire.wait_cycles, wire.error);
+  q.memcpy(peer_tmp, d.buf[static_cast<size_t>(card)] + off(0), bytes);
+  run_add(false, part, d.hold, nullptr);
+  // Hop 2: card ^ 2
+  q.memcpy(d.buf[static_cast<size_t>(card ^ 2)] + off(1), d.hold, bytes);
+  oct_dma_flag(q, d.sent + 16, d.flags[static_cast<size_t>(card ^ 2)] + 16);
+  oct_dma_wait(q, d.flags[static_cast<size_t>(card)] + 16, d.sent + 16, wire.wait_cycles, wire.error);
+  q.memcpy(peer_tmp, d.buf[static_cast<size_t>(card)] + off(1), bytes);
+  run_add(false, d.hold, d.hold, nullptr);
+  // Hop 3: card ^ 4 (cross-socket via 16-ch DDR4 pinned host DMA)
+  q.memcpy(d.buf[static_cast<size_t>(card ^ 4)] + off(2), d.hold, bytes);
+  oct_dma_flag(q, d.sent + 32, d.flags[static_cast<size_t>(card ^ 4)] + 32);
+  oct_dma_wait(q, d.flags[static_cast<size_t>(card)] + 32, d.sent + 32, wire.wait_cycles, wire.error);
+  q.memcpy(peer_tmp, d.buf[static_cast<size_t>(card)] + off(2), bytes);
+  return run_add(true, d.hold, nullptr, out);
+}
+
+int oct_dma_min_rows() {
+  static const int v = [] {
+    const char *e = util::env_value("XEN_TP8_DMA_MIN_ROWS");
+    return e && *e ? std::atoi(e) : 2;
+  }();
+  return v;
+}
 size_t owner_sum_words(int n_max) { return 2ull * kWireCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
 size_t owner_share_words(int n_max) { return 2ull * kM * static_cast<size_t>(n_max / 2); }
 size_t owner_sum_copy_elems(int n_max) { return 2ull * kWireCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
@@ -975,6 +1098,8 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
   if (wire->quad.on()) {
     check_quad(wire->quad, "pair_reduce");
     if (wire->i8) throw std::invalid_argument("pair_reduce: the int8 wire is two-card only");
+    if (wire->quad.cards == kWireOctMax && !wire->bf16 && wire->quad.dma.on() && n <= wire->quad.dma.n_max && rows >= oct_dma_min_rows())
+      return reduce_oct_dma(q, rows, n, part, *wire, p, out);
     return reduce_wire<true>(q, rows, n, part, *wire, p, out);
   }
   if (wire->i8) {

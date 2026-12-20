@@ -46,7 +46,7 @@ constexpr int kStepRowsCap = 32;    // rows a step may carry (the decode entries
 constexpr int kExchangeMaxLimit = 8;  // common::ExpertExchange::kMaxLimit
 constexpr int kExchangeDefaultLimit = 2;
 constexpr int kRecoverWaitMs = 10000;  // the most a recovery waits for the CPU pools' late jobs
-constexpr int kServeMaxSlots = 4;      // deepseek41::kMaxSlots (serve.cpp asserts it)
+constexpr int kServeMaxSlots = 16;     // deepseek41::kMaxSlots (serve.cpp asserts it)
 
 // The settings that check_options passes on to the model.
 struct ServeSettings {

@@ -88,7 +88,7 @@ class Backend final : public serve::Backend {
     const bool rank_from_env = rank_env != nullptr && rank_env[0] != '\0';
     const ModelOptions mo = model_options(o_);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false, true);  // TP2 or TP4
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false, true, true);  // TP2, TP4 or TP8
     // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);

@@ -434,6 +434,34 @@ struct DecIq1m {
   }
 };
 
+// IQ1_S, 50 bytes: d[2] | qs[32] | qh[8] (u16). Each 32-group ib = 0..7 has qh[ib]: bits 12..14 = 3-bit scale s,
+// bit 15 = delta sign (-0.125f if set else +0.125f), bits 3 l .. 3 l + 2 = high 3 bits of the 11-bit iq1s_grid index.
+struct DecIq1s {
+  static constexpr IqType kType = IqType::iq1_s;
+  static constexpr int BX = 50, NS = 8, kTableBytes = 2048 * 4;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return iq::iq1s_grid_gpu; }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &c, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    static_assert(LK != 5, "iq1_s: the 8 KB table does not fit tg");
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2 + iq::kIq1sD / 2])));
+    const simd<uint16_t, 8> qh = x16.template select<8, 1>(o / 2 + iq::kIq1sQh / 2);
+    const simd<uint32_t, 8> ls = (simd<uint32_t, 8>(qh) >> 12u) & 7u;
+    sc = (simd<float, 8>(ls) * 2.f + 1.f) * (0.125f * d);
+    const simd<uint16_t, 32> qs = simd<uint8_t, 32>(x8.template select<32, 1>(o + iq::kIq1sQs));
+    const simd<uint16_t, 32> qh32 = qh.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+    const simd<uint16_t, 32> sh = (simd<uint16_t, 32>(0, 1) & static_cast<uint16_t>(3)) * static_cast<uint16_t>(3);
+    const simd<uint16_t, 32> idx = qs | (((qh32 >> sh) & static_cast<uint16_t>(7)) << static_cast<uint16_t>(8));
+    const simd<uint32_t, 32> g = iq_lookup32<LK == 3 || LK == 4 ? 3 : 1>(idx, iq::iq1s_grid_gpu);
+    const simd<uint32_t, 32> c7 = 0x79797979u - simd<uint32_t, 32>(qh32 >> static_cast<uint16_t>(15)) * 0x02020202u;
+    simd<uint32_t, 64> v;
+    v.template select<32, 2>(0) = ((g << 3) & 0x78787878u) + c7;
+    v.template select<32, 2>(1) = ((g >> 1) & 0x78787878u) + c7;
+    v ^= 0x80808080u;
+    w = v.template bit_cast_view<int32_t>();
+  }
+};
+
 // LK 5: the grid table into IqCtx tg (iq2_xxs and iq3_s 512 dwords, iq3_xxs 256).
 template <typename DEC>
 inline void iq_reg_table(IqCtx &c) SYCL_ESIMD_FUNCTION {

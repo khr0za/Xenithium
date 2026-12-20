@@ -329,8 +329,10 @@ const char *iq_name(GgmlType t) {
     case GgmlType::iq2_xs: return "iq2_xs";
     case GgmlType::iq2_s: return "iq2_s";
     case GgmlType::iq3_xxs: return "iq3_xxs";
+    case GgmlType::iq3_s: return "iq3_s";
     case GgmlType::iq4_xs: return "iq4_xs";
     case GgmlType::iq1_m: return "iq1_m";
+    case GgmlType::iq1_s: return "iq1_s";
     case GgmlType::q6_k: return "q6_k";  // not an IQ type: the engine has kernels for Q6_K down experts (UD-IQ4_XS)
     default: break;
   }

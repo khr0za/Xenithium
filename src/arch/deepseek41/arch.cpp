@@ -250,6 +250,7 @@ int64_t xiq_int(const json::Value &o, const std::string &key, const std::string 
 kernels::IqType xiq_type(const std::string &s, const std::string &where, bool down) {
   using kernels::IqType;
   if (s == "iq1_m") return IqType::iq1_m;
+  if (s == "iq1_s") return IqType::iq1_s;
   if (s == "iq2_xxs") return IqType::iq2_xxs;
   if (s == "iq2_xs") return IqType::iq2_xs;
   if (s == "iq3_s" && !down) return IqType::iq3_s;
