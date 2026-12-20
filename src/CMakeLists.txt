@@ -16,7 +16,7 @@
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint glm53 deepseek41 inkling2 CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint glm53 deepseek4 deepseek41 inkling2 CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
 endforeach()

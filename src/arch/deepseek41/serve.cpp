@@ -1,10 +1,10 @@
-// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 or TP4, --slots sequences at once (1..4, each
+// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2, TP4 or TP8, --slots sequences at once (1..16, each
 // with the whole --context; a decode step carries one row of each sequence that decodes).
 // The hot experts fill the VRAM that the dense weights, the slots' states and --reserve leave. The MoE CPU pool computes every
 // cold expert from the GGUF page cache (the cold tier). The live expert exchange is on by default (limit 2;
 // XEN_EXCHANGE_LIMIT=0 or --expert-exchange off turns it off).
 // Prompts run as prompt groups (model_group.cpp), or with XEN_DS_PROMPT_GROUP=0 through the decode entries in steps of up
-// to 32 rows. No drafter, no prefix cache, no vision, no step graphs (each step runs eagerly). The warm-up runs two
+// to 32 rows. Optional host DSpark or TP8 one-row graph replay. No prefix cache or vision. The warm-up runs two
 // short requests.
 // For each request the server logs: the hit rate, the decode steps (tok/s, median, p90, the longest step), the drive MB
 // for each decode token, the exchange's copies and late boundaries, the CPU pool's counts, the anonymous memory and
@@ -58,6 +58,8 @@ ModelOptions model_options(const serve::Options &o) {
   mo.context = o.context;
   mo.slots = s.slots;
   mo.step_rows_cap = s.step_rows;
+  mo.dspark_path = s.dspark_path;
+  mo.step_graphs = o.graphs && util::env_is_one("XEN_STEP_GRAPHS");
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
   // The server's --reserve default (0.25) is too small here: the prompt group's scratch is placed after the hot experts.
   // Unset, the model's default applies.
@@ -88,7 +90,7 @@ class Backend final : public serve::Backend {
     const bool rank_from_env = rank_env != nullptr && rank_env[0] != '\0';
     const ModelOptions mo = model_options(o_);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false, true);  // TP2 or TP4
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false, true, true);  // TP2, TP4 or TP8
     // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
@@ -140,7 +142,7 @@ class Backend final : public serve::Backend {
                  adapter_->prefill_chunk(),
                  o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows)" : "the default 512",
                  m.slots());
-    std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for each slot\n");
+    std::fprintf(stderr, "server: drafter %s, depth %d. Prefix cache off. KV fixed for each slot\n", drafter().c_str(), m.draft_depth());
     std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call); with several requests at once they are the counts of all of them between two starts\n");
     // --wait-warm S, else XEN_WAIT_WARM_S: the first request waits for the cold experts' warm read (at most S s)
     const char *ww = util::env_value("XEN_WAIT_WARM_S");
@@ -176,7 +178,7 @@ class Backend final : public serve::Backend {
 
   core::StepModel &step_model() override { return *adapter_; }
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
-  std::string drafter() const override { return "none"; }
+  std::string drafter() const override { return model_->draft_depth() ? "dspark-1017-host" : "none"; }
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 0; }  // prompt calls never split (prefill_layers 0)
   std::vector<int32_t> stop_ids() const override {

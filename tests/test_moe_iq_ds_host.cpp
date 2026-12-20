@@ -8,7 +8,7 @@
 //      bytes in place (dn_stride = 9 blocks), rows 1, 4 and 32, act_clamp 10.
 //   3. moe_iq_ref against a plain computation (full fp32 matrices from whole GGUF rows, double sums, the same bf16
 //      rounding points): rel L2 and max-norm relative difference <= 1e-6.
-// No data: prints [SKIP] and passes.
+// The layout and packed IQ1_S tests always run. The remaining checks need external data.
 // --golden-moe: moe_iq_ref against llama.cpp (a golden dump of all layers): for layers 0, 10, 23, 39 and
 //   the 32 golden tokens, sum over the 6 golden experts of w x moe_iq_ref(x) (x = ffn_norm-L, ids = ffn_moe_topk-L,
 //   w = ffn_moe_weights_scaled-L) vs ffn_moe_out-L: rel L2 <= 2e-2 (llama.cpp rounds the activations to Q8_K). Experts:
@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "../src/kernels/moe/moe_iq_dec.hpp"
 
 namespace k = xenithium::kernels;
 
@@ -50,6 +51,59 @@ const int kGateRef[2][2] = {{0, 64}, {1152, 1216}}, kUpRef[1][2] = {{0, 64}}, kD
 // Both sides of check 3 use the same rounding points and double sums in the same k order (the zero h values of the
 // copied middle block add exact zeros). The expected difference is 0. 1e-6 leaves room for a 1-ulp fp32 flip of y.
 constexpr double kPlainBound = 1e-6;
+
+// Compare the packed GPU grid and arithmetic against the llama.cpp scalar
+// decoder (iq_dequant_row, signed byte grid). Cover every index with each
+// scale and delta sign. Permute index bits so adjacent lanes have distinct qh.
+void check_iq1s() {
+  float max_diff = 0.f;
+  int bad = 0;
+  for (int code = 0; code < 16; ++code) {
+    for (int b = 0; b < 64; ++b) {
+      uint8_t raw[50] = {0, 0x38};  // fp16 d = 0.5
+      float actual[256], ref[256];
+      for (int g = 0; g < 8; ++g) {
+        uint16_t qh = ((code + g) & 15) << 12;
+        for (int l = 0; l < 4; ++l) {
+          const int index = ((32 * b + 4 * g + l) * 769) & 2047;
+          raw[2 + 4 * g + l] = static_cast<uint8_t>(index);
+          qh |= (index >> 8) << (3 * l);
+        }
+        std::memcpy(raw + 34 + 2 * g, &qh, 2);
+        const float scale = (2 * ((qh >> 12) & 7) + 1) * (0.125f * 0.5f);
+        const uint32_t bias = k::iqk::iq1s_bias(uint32_t{qh});
+        for (int l = 0; l < 4; ++l) {
+          const uint16_t index = k::iqk::iq1s_index<uint16_t>(raw[2 + 4 * g + l], qh, 3 * l);
+          uint32_t packed[2];
+          k::iqk::iq1s_unpack(k::iq::iq1s_grid_gpu[index], bias, packed[0], packed[1]);
+          for (int j = 0; j < 8; ++j)
+            actual[32 * g + 8 * l + j] = scale * static_cast<int8_t>(packed[j / 4] >> (8 * (j % 4)));
+        }
+      }
+      k::iq_dequant_row(k::IqType::iq1_s, raw, ref, 256);
+      bad += std::memcmp(actual, ref, sizeof ref) != 0;
+      for (int j = 0; j < 256; ++j) max_diff = std::max(max_diff, std::abs(actual[j] - ref[j]));
+    }
+  }
+  std::printf("DecIq1s vs llama.cpp reference: 1024 blocks, max_abs_diff=%g\n", max_diff);
+  CHECK(!bad, "IQ1_S: %d blocks differ in fp32 bits", bad);
+
+  // Each card's gate columns and its two padding regions must partition
+  // the down window. TP8 also has a partial final 128-column gate tile.
+  for (int cards : {2, 4, 8}) {
+    const auto layout = k::iq_tp_layout(H, I, cards, k::IqType::iq1_s, k::IqType::iq1_s);
+    const int width = I / cards;
+    CHECK(layout.dn_row_bytes() == (cards == 2 ? 250 : cards == 4 ? 150 : 100), "TP%d IQ1_S down stride", cards);
+    for (int c = 0; c < cards; ++c) {
+      const int first = layout.h_off(c);
+      CHECK(k::iqk::iq_dp_window_ok(layout, c) && 256 * layout.dn_first(c) + first == c * width, "TP%d card %d gate window", cards, c);
+      std::vector<int> writes(layout.dn_k() / 32);
+      for (int z = 0; z < width; z += 32) ++writes.at((first + z) / 32);
+      for (int z = 0; z < layout.h_pad; z += 32) ++writes.at(k::iqk::iq_pad_column(z, first, width) / 32);
+      CHECK(std::all_of(writes.begin(), writes.end(), [](int n) { return n == 1; }), "TP%d card %d h coverage", cards, c);
+    }
+  }
+}
 
 bool read_file(const std::string &path, std::vector<uint8_t> &out) {
   FILE *f = std::fopen(path.c_str(), "rb");
@@ -352,6 +406,7 @@ int run_golden_moe() {
 
 int main(int argc, char **argv) {
   if (argc > 1 && std::string(argv[1]) == "--golden-moe") return run_golden_moe();
+  check_iq1s();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
   {
     const auto m = k::iq_tp_layout(H, I, 2, k::IqType::iq1_m, k::IqType::iq1_m);

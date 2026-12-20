@@ -2,6 +2,7 @@
 // The dequantisers give the values of llama.cpp's dequantize_row_iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq4_xs /
 // iq1_m / q6_K / q4_K bit for bit: the same fp32 operations in the same order (layouts and tables: kernels/tile/iq_tile.hpp).
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+#include "xenithium/kernels/moe/mxfp4.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/tile/iq_tile.hpp"
 
@@ -83,6 +84,22 @@ void dq_iq2_xs(const uint8_t *b, float *y) {
       for (int j = 0; j < 8; ++j) y[j] = db[l / 2] * grid_byte(g, j) * sgn(s, j);
       y += 8;
     }
+  }
+}
+
+void dq_iq1_s(const uint8_t *b, float *y) {
+  const float d = half2f(ld16(b + iq::kIq1sD));
+  const uint8_t *qs = b + iq::kIq1sQs;
+  for (int ib = 0; ib < 8; ++ib) {
+    const uint16_t qh = ld16(b + iq::kIq1sQh + 2 * ib);
+    const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+    const float delta = (qh & 0x8000u) ? -iq::kIq1sDelta : iq::kIq1sDelta;
+    for (int l = 0; l < 4; ++l) {
+      const uint64_t g = iq::iq1s_grid[qs[l] | (((qh >> (3 * l)) & 7) << 8)];
+      for (int j = 0; j < 8; ++j) y[j] = dl * (static_cast<float>(static_cast<int8_t>((g >> (8 * j)) & 0xffu)) + delta);
+      y += 8;
+    }
+    qs += 4;
   }
 }
 
@@ -216,8 +233,10 @@ void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
     case IqType::iq3_s: f = dq_iq3_s; break;
     case IqType::iq4_xs: f = dq_iq4_xs; break;
     case IqType::q6_k: f = dq_q6_k; break;
+    case IqType::mxfp4: f = DecMxfp4::decode; break;
     case IqType::q4_k: f = dq_q4_k; break;
     case IqType::iq1_m: f = dq_iq1_m; break;
+    case IqType::iq1_s: f = dq_iq1_s; break;
     default: throw std::invalid_argument("iq_dequant_row: type not supported (iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq1_m, q6_k, q4_k only)");
   }
   const int bs = iq_block_bytes(t);

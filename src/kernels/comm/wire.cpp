@@ -73,6 +73,29 @@ sycl::event reduce_quad_split(sycl::queue &q, int rows, int n, const float *part
     const esimd::simd<uint32_t, W> got = mail::mail_wait_words<W>(qp.own + at, kPairMailEmpty, wait_cycles, error, kNan1);
     mail::quad_send2<COLS>(hop1_own<B16, COLS>(acc) + hop1_peer<B16, COLS>(got), qp, at, hop_words, kPairMailEmpty);
   });
+  if (qp.hops == kOctHops) {
+    q.parallel_for<QuadSplitK<B16, COLS, 4>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+      const size_t at = (base + r) * n_cap + c0;
+      const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+      const esimd::simd<uint32_t, W> g1 = mail::mail_wait_words<W>(qp.own + at, kPairMailEmpty, wait_cycles, error, kNan1);
+      const esimd::simd<float, COLS> pair = mail::opaque<COLS>(hop1_own<B16, COLS>(acc) + hop1_peer<B16, COLS>(g1), zero);
+      esimd::simd<uint32_t, COLS> g2 = mail::mail_wait_words<COLS>(qp.own + at + hop_words, kPairMailEmpty, wait_cycles, error, mail::kNanWord);
+      const esimd::simd<float, COLS> quad = mail::opaque<COLS>(pair + esimd::simd<float, COLS>(g2.template bit_cast_view<float>().read()), zero);
+      mail::quad_send3<COLS>(quad, qp, at, hop_words, kPairMailEmpty);
+    });
+    return q.parallel_for<QuadSplitK<B16, COLS, 5>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+      const size_t at = (base + r) * n_cap + c0;
+      const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+      const esimd::simd<uint32_t, W> g1 = mail::mail_drain_words<W>(qp.own + at, kPairMailEmpty);
+      const esimd::simd<float, COLS> pair = mail::opaque<COLS>(hop1_own<B16, COLS>(acc) + hop1_peer<B16, COLS>(g1), zero);
+      esimd::simd<uint32_t, COLS> g2 = mail::mail_drain_words<COLS>(qp.own + at + hop_words, kPairMailEmpty);
+      const esimd::simd<float, COLS> quad = mail::opaque<COLS>(pair + esimd::simd<float, COLS>(g2.template bit_cast_view<float>().read()), zero);
+      const esimd::simd<bf16, COLS> o = mail::quad_take3<COLS>(quad, qp, at, hop_words, kPairMailEmpty, wait_cycles, error);
+      o.copy_to(out + static_cast<size_t>(r) * n + c0);
+    });
+  }
   return q.parallel_for<QuadSplitK<B16, COLS, 3>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
     const size_t at = (base + r) * n_cap + c0;
@@ -945,6 +968,132 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
 }
 }  // namespace
 
+class OctDmaFlagK;
+template <int COLS>
+class OctIntraQuadK;
+template <int COLS, int LAUNCH>
+class OctIntraSplitK;
+template <int COLS>
+class OctDmaWaitAddK;
+
+sycl::event oct_dma_flag(sycl::queue &q, uint32_t *sent_line, uint32_t *peer_flag_line) {
+  return q.parallel_for<OctDmaFlagK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    esimd::simd<uint32_t, 16> v = esimd::block_load<uint32_t, 16>(sent_line);
+    v += 1u;
+    esimd::block_store<uint32_t, 16>(sent_line, v);
+    esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+    esimd::block_store<uint32_t, 16>(peer_flag_line, v, kLineUc);
+  });
+}
+
+template <int COLS>
+void oct_intra_quad(sycl::queue &q, int rows, int n, const float *part, mail::QuadPeers qp, uint64_t wait_cycles,
+                    uint32_t *error, int parity, float *qout) {
+  const int chunks = n / COLS;
+  const size_t hop_words = pair_hop_words(n);
+  const size_t items = static_cast<size_t>(rows) * static_cast<size_t>(chunks);
+  if (!mail::quad_split(rows, items)) {
+    q.parallel_for<OctIntraQuadK<COLS>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}),
+                                        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+      esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+      acc = exchange_quad<false, COLS>(acc, qp, pair_slot_at(parity, r, n, c0), hop_words, wait_cycles, error);
+      acc.copy_to(qout + static_cast<size_t>(r) * n + c0);
+    });
+    return;
+  }
+  const size_t base = static_cast<size_t>(parity) * kM;
+  const uint32_t zero = static_cast<uint32_t>(rows < 0);
+  const sycl::nd_range<2> range({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1});
+  q.parallel_for<OctIntraSplitK<COLS, 1>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+    esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+    mail::mail_send_words<COLS>(qp.partner + (base + r) * n + c0, acc.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
+  });
+  q.parallel_for<OctIntraSplitK<COLS, 2>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+    const size_t at = (base + r) * n + c0;
+    const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+    esimd::simd<uint32_t, COLS> got = mail::mail_wait_words<COLS>(qp.own + at, kPairMailEmpty, wait_cycles, error, mail::kNanWord);
+    mail::quad_send2<COLS>(acc + got.template bit_cast_view<float>().read(), qp, at, hop_words, kPairMailEmpty);
+  });
+  q.parallel_for<OctIntraSplitK<COLS, 3>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+    const size_t at = (base + r) * n + c0;
+    const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
+    esimd::simd<uint32_t, COLS> got = mail::mail_drain_words<COLS>(qp.own + at, kPairMailEmpty);
+    const esimd::simd<float, COLS> pair = mail::opaque<COLS>(acc + got.template bit_cast_view<float>().read(), zero);
+    const esimd::simd<float, COLS> quad = mail::quad_take2<COLS>(pair, qp, at, hop_words, kPairMailEmpty, wait_cycles, error);
+    quad.copy_to(qout + static_cast<size_t>(r) * n + c0);
+  });
+}
+
+template <int COLS>
+sycl::event oct_dma_wait_add(sycl::queue &q, int rows, int n, const float *a_in, const float *peer_in,
+                             const uint32_t *own_flag, const uint32_t *sent_line, uint64_t wait_cycles,
+                             uint32_t *error, bf16 *b_out) {
+  static_assert(COLS % kCols == 0, "oct_dma_wait_add columns");
+  const int chunks = n / COLS;
+  return q.parallel_for<OctDmaWaitAddK<COLS>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}),
+                                              [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const uint32_t want = esimd::block_load<uint32_t, 16>(sent_line)[0];
+    uint32_t got = esimd::block_load<uint32_t, 16>(own_flag, kLineUc)[0];
+    if (static_cast<int32_t>(got - want) < 0) {
+      const uint64_t t0 = esimd::rdtsc();
+      while (static_cast<int32_t>(got - want) < 0) {
+        const uint64_t t1 = esimd::rdtsc();
+        while (esimd::rdtsc() - t1 < split::kQuadPollBackoff) {
+        }
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+        got = esimd::block_load<uint32_t, 16>(own_flag, kLineUc)[0];
+        if (static_cast<int32_t>(got - want) < 0 && esimd::rdtsc() - t0 > wait_cycles) {
+          error[0] = 1u;
+          return;
+        }
+      }
+    }
+    const size_t at = it.get_global_id(0) * static_cast<size_t>(n) + it.get_global_id(1) * COLS;
+#pragma unroll
+    for (int c = 0; c < COLS / kCols; ++c) {
+      const esimd::simd<float, kCols> a = esimd::block_load<float, kCols>(a_in + at + c * kCols);
+      const esimd::simd<float, kCols> b = esimd::block_load<float, kCols>(peer_in + at + c * kCols, kPeerLd);
+      const esimd::simd<bf16, kCols> o = a + b;
+      o.copy_to(b_out + at + c * kCols);
+    }
+  });
+}
+
+sycl::event reduce_oct_dma(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
+  const OctDma &d = wire.quad.dma;
+  const int card = wire.quad.card;
+  const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(n) * sizeof(float);
+  const size_t slot_elems = static_cast<size_t>(kM) * static_cast<size_t>(d.n_max);
+  float *qout = (part == d.hold) ? (d.hold + slot_elems) : d.hold;
+  // Hops 1 and 2 (^1, ^2): strictly intra-socket direct VRAM ESIMD mailbox (zero host RAM, zero cross-socket BAR writes).
+  mail::QuadPeers qp = mail::quad_peers(wire.quad);
+  qp.far = nullptr;
+  qp.hops = kQuadHops;
+  const int ic = pair_cols(rows, n, false);
+  if (ic == 256) oct_intra_quad<256>(q, rows, n, part, qp, wire.wait_cycles, wire.error, parity, qout);
+  else if (ic == 128) oct_intra_quad<128>(q, rows, n, part, qp, wire.wait_cycles, wire.error, parity, qout);
+  else oct_intra_quad<kCols>(q, rows, n, part, qp, wire.wait_cycles, wire.error, parity, qout);
+  // Hop 3 (^4, cross-socket): single bulk Copy-Engine VRAM->VRAM q.memcpy + Host-RAM monotonic flag + fused WaitAdd.
+  const size_t off = static_cast<size_t>(parity) * slot_elems;
+  q.memcpy(d.buf[static_cast<size_t>(card ^ 4)] + off, qout, bytes);
+  oct_dma_flag(q, d.sent, d.flags[static_cast<size_t>(card ^ 4)]);
+  const float *peer_in = d.buf[static_cast<size_t>(card)] + off;
+  return n % 256 == 0
+      ? oct_dma_wait_add<256>(q, rows, n, qout, peer_in, d.flags[static_cast<size_t>(card)], d.sent, wire.wait_cycles, wire.error, out)
+      : oct_dma_wait_add<kCols>(q, rows, n, qout, peer_in, d.flags[static_cast<size_t>(card)], d.sent, wire.wait_cycles, wire.error, out);
+}
+
+int oct_dma_min_rows() {
+  static const int v = [] {
+    const char *e = util::env_value("XEN_TP8_DMA_MIN_ROWS");
+    return e && *e ? std::atoi(e) : 1;
+  }();
+  return v;
+}
 size_t owner_sum_words(int n_max) { return 2ull * kWireCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
 size_t owner_share_words(int n_max) { return 2ull * kM * static_cast<size_t>(n_max / 2); }
 size_t owner_sum_copy_elems(int n_max) { return 2ull * kWireCardsMax * kOwnerRowsMax * static_cast<size_t>(n_max); }
@@ -975,6 +1124,8 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
   if (wire->quad.on()) {
     check_quad(wire->quad, "pair_reduce");
     if (wire->i8) throw std::invalid_argument("pair_reduce: the int8 wire is two-card only");
+    if (wire->quad.cards == kWireOctMax && !wire->bf16 && wire->quad.dma.on() && n <= wire->quad.dma.n_max)
+      return reduce_oct_dma(q, rows, n, part, *wire, p, out);
     return reduce_wire<true>(q, rows, n, part, *wire, p, out);
   }
   if (wire->i8) {

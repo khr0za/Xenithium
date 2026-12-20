@@ -378,7 +378,8 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     if (c == 0) K.picks = static_cast<int32_t *>(dev(static_cast<size_t>(kPinInts) * 4));
     K.keep = static_cast<bf16 *>(dev(NS * Hs * 2));
     K.err = static_cast<uint32_t *>(dev(256));
-    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc) * 4, true));
+    const bool host_mail = true;
+    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc) * 4, host_mail));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
     // the MLA caches and the scratch, as the trunk's (model.cpp): state s owns the pages [s P, s P + P) (with one state:
@@ -423,7 +424,7 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute)));
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
-    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
+    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, host_mail));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
     std::vector<const uint8_t *> t(static_cast<size_t>(E));
@@ -436,12 +437,13 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     mw.iq = experts->layout(0);
     q.wait();
   }
-  k::WireQuad pq, mq;  // TP4: the four-card wires name every card's inbox (comm/wire.hpp)
-  for (int c = 0; c < nc && nc == 4; ++c) pq.inbox[static_cast<size_t>(c)] = cards[static_cast<size_t>(c)].pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards[static_cast<size_t>(c)].mw.inbox;
+  k::WireQuad pq, mq;  // TP4/TP8: multi-card recursive-doubling wires
+  pq.cards = mq.cards = nc;
+  for (int c = 0; c < nc && (nc == 4 || nc == 8); ++c) pq.inbox[static_cast<size_t>(c)] = cards[static_cast<size_t>(c)].pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards[static_cast<size_t>(c)].mw.inbox;
   for (int c = 0; c < nc; ++c) {
     Card &K = cards[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    if (nc == 4) {
+    if (nc == 4 || nc == 8) {
       K.pw.quad = pq, K.mw.quad = mq;
       K.pw.quad.card = K.mw.quad.card = c;
     } else {
