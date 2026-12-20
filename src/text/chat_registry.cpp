@@ -41,8 +41,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "flint") return make_chat_format(ChatTemplate::flint);
   // Qwen4 (model_type qwen4_moe, served by arch qwen38): its Python encoder, segment-wise
   if (format_id == "qwen4") return make_chat_format(ChatTemplate::qwen4);
-  // GLM-5.3-Flash: [gMASK]<sop> + role markers, reasoning always open, GLM-4.7-style tool calls
-  if (format_id == "glm53") return make_glm53_chat_format();
+  // GLM-5.3-Flash / GLM-5.3 (glm_dsa): [gMASK]<sop> + role markers, GLM-4.7-style tool calls, --thinking off
+  if (format_id == "glm53" || format_id == "glm_dsa" || format_id == "glm-dsa") return make_glm53_chat_format();
   // DeepSeek-V4.1-Flash: its chat_template.jinja through the Jinja interpreter, DSML tool calls, <think> reasoning
   if (format_id == "deepseek41") return make_deepseek41_chat_format();
   // Inkling 2 Mini: the pack's chat_template.jinja through the Jinja interpreter, <think> reasoning + XML tool calls

@@ -5,6 +5,7 @@
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/glm53/arch.hpp"
+#include "xenithium/arch/glm_dsa/arch.hpp"
 #include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
@@ -74,6 +75,7 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::llama::entry(),
       arch::flint::entry(),
       arch::glm53::entry(),
+      arch::glm_dsa::entry(),
       arch::deepseek41::entry(),
       arch::inkling2::entry(),
   };
