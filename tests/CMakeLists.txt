@@ -76,7 +76,13 @@ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize,
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-arch LIBS xenithium_model)  # GLM-5.3-Flash arch module: config, tensor roles, validate / dense plan / budget on a synthetic pack
 target_compile_definitions(xenithium-test-glm53-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(deepseek4-arch LIBS xenithium_model xenithium_text)
+xenithium_test(deepseek4-batch LIBS xenithium_model)
+xenithium_test(deepseek4-launch LIBS xenithium_model)
+xenithium_test(deepseek4-serve LIBS xenithium_serve xenithium_model)
+xenithium_test(deepseek4-mxfp4 LIBS xenithium_pack)
 xenithium_test(deepseek41-arch LIBS xenithium_model)  # DeepSeek-V4.1-Flash arch module: config, tensor roles, validate / dense plan / budget on a synthetic pack
+xenithium_test(deepseek41-dspark LIBS xenithium_model)
 target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
 xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches

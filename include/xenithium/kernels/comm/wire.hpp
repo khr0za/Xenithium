@@ -29,7 +29,9 @@ inline constexpr uint32_t kPairMailEmpty = 0xFFFFFFFFu;
 // writes bf16((p0 + p1) + (p2 + p3)), the same bits on all four whatever the rows or the columns per item. An inbox then
 // holds a slot region per hop (its words x kQuadHops, hop 2's region after hop 1's).
 inline constexpr int kWireCardsMax = 4;
+inline constexpr int kWireOctMax = 8;
 inline constexpr int kQuadHops = 2;
+inline constexpr int kOctHops = 3;
 
 // The first timed-out take's record (diagnostics; no cost on a take that succeeds). A host that keeps 16 words at a
 // wire's `error` arms it: error[kWireCapAt] = kWireCapArmed, the words between 0. The first take that times out on that
@@ -38,20 +40,34 @@ inline constexpr int kQuadHops = 2;
 // word that is not armed gets no record (mailbox_esimd.hpp: mail_capture).
 inline constexpr int kWireCapAt = 8, kWireCapWords = 8;
 inline constexpr uint32_t kWireCapArmed = 0xca970a11u, kWireCapDone = 0xca97d0e5u;
+struct OctDma {
+  std::array<float *, kWireOctMax> buf{};       // [card]: 3 hops x 2 parities x kPairRows x n_max fp32 (ready_for_peer_copies)
+  std::array<uint32_t *, kWireOctMax> flags{};  // [card]: 3 hops x 16 words (256 B device mailbox, zeroed once)
+  float *hold = nullptr;                        // this card's [kPairRows][n_max] fp32 scratch
+  uint32_t *sent = nullptr;                     // this card's 3 hops x 16 words monotonic counters (zeroed once)
+  int n_max = 0;
+  bool on() const { return hold != nullptr && sent != nullptr && n_max > 0 && buf[0] != nullptr && flags[0] != nullptr; }
+};
+inline size_t oct_dma_buf_elems(int n_max) { return 3ull * 2ull * kPairRows * static_cast<size_t>(n_max); }
+inline constexpr size_t kOctDmaFlagBytes = 256;
+int oct_dma_min_rows();
+
 struct WireQuad {
-  int card = -1;                                  // this card in [0, 4); -1 = off (the two-card wire: peer_inbox)
-  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox, this card's included
+  int card = -1;                                // this card in [0, cards); -1 = off (the two-card wire: peer_inbox)
+  int cards = kWireCardsMax;                    // 4 (TP4, 2 hops) or 8 (TP8, 3 hops)
+  std::array<uint32_t *, kWireOctMax> inbox{};  // every card's inbox, this card's included
+  OctDma dma{};                                 // TP8 copy-engine DMA path (optional)
   bool on() const { return card >= 0; }
   // on, with this card in range and every card's inbox named (a null peer inbox would fault the device)
   bool complete() const {
-    if (card < 0 || card >= kWireCardsMax) return false;
-    for (const uint32_t *ib : inbox)
-      if (!ib) return false;
+    if (card < 0 || (cards != kWireCardsMax && cards != kWireOctMax) || card >= cards) return false;
+    for (int c = 0; c < cards; ++c)
+      if (!inbox[static_cast<size_t>(c)]) return false;
     return true;
   }
 };
-// The slot regions an inbox needs for `cards` cards (1 or 2: one; 4: one per hop).
-inline constexpr int wire_hops(int cards) { return cards == kWireCardsMax ? kQuadHops : 1; }
+// The slot regions an inbox needs for `cards` cards (1 or 2: one; 4: 2 hops; 8: 3 hops).
+inline constexpr int wire_hops(int cards) { return cards == kWireOctMax ? kOctHops : cards == kWireCardsMax ? kQuadHops : 1; }
 
 // ---- a decode step's rows by owner (four cards) --------------------------------------------
 // Work that is the same on every card (qwen38's residual mixers) runs each row of a step on one card,

@@ -1,6 +1,7 @@
 // Xenithium · fp32 decoders of the dense GGUF types: the arithmetic of llama.cpp's dequantize_row_* (ggml-quants.c),
 // in the same order, so the values are equal bit for bit (no FMA contraction: -fp-model=precise / -ffp-contract=off).
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+#include "xenithium/kernels/moe/mxfp4.hpp"
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -198,6 +199,9 @@ void gguf_dequant_row(GgmlType t, const void *src, float *dst, int64_t n) {
         uint32_t b = static_cast<uint32_t>(x[2 * i]) << 16 | static_cast<uint32_t>(x[2 * i + 1]) << 24;
         std::memcpy(dst + i, &b, 4);
       }
+      return;
+    case GgmlType::mxfp4:
+      for (int64_t i = 0; i < n / 32; ++i) kernels::DecMxfp4::block(x + 17 * i, dst + 32 * i);
       return;
     case GgmlType::q8_0: row_q8_0(x, dst, n); return;
     case GgmlType::q2_k: row_q2_k(x, dst, n); return;
