@@ -1,4 +1,5 @@
 #include "head.hpp"
+#include "xenithium/util/env.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -14,7 +15,7 @@ namespace k = xenithium::kernels;
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc) {
   const int C = static_cast<int>(fab.size());
-  if (C != 2 && C != 4) throw std::runtime_error("deepseek41 head: runs on two or four cards");
+  if (C != 2 && C != 4 && C != 8) throw std::runtime_error("deepseek41 head: runs on 2, 4, or 8 cards");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("deepseek41 head: vocab does not split into 16-row tiles per card");
   vpc_ = static_cast<int>(cfg.vocab / C);
   const size_t H = static_cast<size_t>(hidden_), R = static_cast<size_t>(kRows);
@@ -37,14 +38,14 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     K.logits = static_cast<float *>(dev(R * vpc_ * 4));
     K.tokens = static_cast<int32_t *>(dev(k::kPickMaxRows * 4));
     K.scratch = dev(k::pick_scratch_bytes(vpc_));
-    K.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096, true));
+    K.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 8192, true));
     K.wire.step = static_cast<int32_t *>(dev(4));
-    K.wire.error = static_cast<uint32_t *>(dev(4));
+    K.wire.error = static_cast<uint32_t *>(dev(3 * 64));  // pick, attention and MoE captures, one cache line each
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(ids_host_, 0, 4096);
-  static_assert(k::kPickWireWords4 * 4 <= 4096, "the pick inbox holds both hops' regions");
-  const std::vector<uint32_t> empty(1024, k::kMailEmpty);
+  static_assert(k::kPickWireWords8 * 4 <= 8192, "the pick inbox holds all three hops' regions");
+  const std::vector<uint32_t> empty(2048, k::kMailEmpty);
   for (int c = 0; c < C; ++c) {
     Card &K = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
@@ -52,8 +53,9 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     q.memset(K.res, 0, R * streams_ * H * 2);
     q.memset(K.out, 0, R * H * 2);
     K.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
-    if (C == 4) K.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
-    q.memcpy(K.wire.inbox, empty.data(), 4096);
+    if (C >= 4) K.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
+    if (C == 8) K.wire.peer3_inbox = cards_[static_cast<size_t>(c ^ 4)].wire.inbox;  // the third hop
+    q.memcpy(K.wire.inbox, empty.data(), 8192);
     q.memset(K.wire.step, 0, 4);
     q.memset(K.wire.error, 0, 64);
     q.fill(K.wire.error + k::kWireCapAt, k::kWireCapArmed, 1);  // the first timed-out pick's record (comm/wire.hpp)
@@ -71,7 +73,6 @@ Head::~Head() {
 
 void Head::set_ids(const int32_t *ids, int rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("deepseek41 head: rows");
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   std::memcpy(ids_host_, ids, static_cast<size_t>(rows) * 4);
 }
 
@@ -80,8 +81,37 @@ void Head::embed(int rows) {
     ev_[c].embed = k::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hidden_, streams_, cards_[c].res);
 }
 
+void Head::embed_group(int c, const int32_t *ids, int rows, bf16 *res) {
+  ev_[c].embed = k::embed_gather(fab_.compute(c), embed_[c], ids, rows, hidden_, streams_, res);
+}
+
 void Head::final_norm(int rows, const kernels::MhcShape &shape, const kernels::MhcMix *const *prev) {
   for (size_t c = 0; c < cards_.size(); ++c) ev_[c].norm = k::mhc_collapse(fab_.compute(c), shape, rows, cards_[c].res, prev[c], norm_[c], cards_[c].out);
+}
+
+std::vector<float> Head::embedding(int id) const {
+  const bf16 *row = embed_.front() + static_cast<size_t>(id) * hidden_;
+  return std::vector<float>(row, row + hidden_);
+}
+
+void Head::project_draft(const std::vector<std::vector<float>> &rows) {
+  // Called after the engine consumed all target logits. Keep the host source
+  // alive until all vocabulary shards have read it.
+  std::vector<bf16> x;
+  x.reserve(rows.size() * hidden_);
+  for (const auto &r : rows)
+    for (float v : r) x.emplace_back(v);
+  try {
+    for (size_t c = 0; c < cards_.size(); ++c) {
+      auto &q = fab_.compute(c);
+      q.memcpy(cards_[c].out, x.data(), x.size() * sizeof(bf16));
+      k::dense_gemm(q, static_cast<int>(rows.size()), cards_[c].out, lm_[c], cards_[c].logits);
+    }
+    wait();
+  } catch (...) {
+    for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+    throw;
+  }
 }
 
 void Head::lm_pick(int rows) {

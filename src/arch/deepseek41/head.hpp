@@ -39,13 +39,16 @@ class Head {
   Head &operator=(const Head &) = delete;
   ~Head();
 
-  // ids: `rows` token ids for the next embed, written into the pinned host buffer the embed reads. Waits for the queues
-  // first (an earlier embed may still be queued).
+  // The caller must have completed the previous embed before reusing these pinned ids.
   void set_ids(const int32_t *ids, int rows);
   // Each stage submits on both cards and returns without waiting.
   void embed(int rows);
+  // ids stay pinned through completion. Group rows go directly into the layer-major residual.
+  void embed_group(int c, const int32_t *ids, int rows, bf16 *res);
   // out = rmsnorm(sum_s prev[c].pre[s] x stream s) x output_norm (mhc_collapse); prev[c]: card c's mix of the last FFN
   void final_norm(int rows, const kernels::MhcShape &shape, const kernels::MhcMix *const *prev);
+  std::vector<float> embedding(int id) const;
+  void project_draft(const std::vector<std::vector<float>> &rows);
   void lm_pick(int rows);
   void wait();
   std::vector<int32_t> tokens(int card, int rows);

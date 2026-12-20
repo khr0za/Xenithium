@@ -1,0 +1,81 @@
+#include "layers.hpp"
+#include "xenithium/arch/deepseek4/hash.hpp"
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace xenithium::arch::deepseek4 {
+
+namespace k = xenithium::kernels;
+using Store = model::DenseSpec::Store;
+
+namespace {
+
+const load::DeviceTensor &raw(const load::DenseStore &d, int c, const std::string &name, size_t bytes) {
+  const auto &t = d.at(c, name);
+  if (t.store != Store::raw) throw std::runtime_error("deepseek4: " + name + " must be raw in the dense plan");
+  if (t.bytes != bytes)
+    throw std::runtime_error("deepseek4: " + name + " holds " + std::to_string(t.bytes) + " bytes on card " + std::to_string(c) + ", want " +
+                             std::to_string(bytes));
+  return t;
+}
+
+template <typename T>
+const T *as(const load::DeviceTensor &t) {
+  return reinterpret_cast<const T *>(t.ptr);
+}
+
+const float *f32(const load::DenseStore &d, int c, const std::string &name, size_t n) { return as<float>(raw(d, c, name, n * 4)); }
+
+}  // namespace
+
+MhcSet MhcSet::from(const load::DenseStore &dense, const Config &cfg, int cards) {
+  MhcSet m;
+  const MhcDims d = cfg.mhc_dims();
+  m.shape.hidden = d.hidden;
+  m.shape.streams = d.streams;
+  m.shape.sinkhorn = d.sinkhorn;
+  m.shape.eps = d.eps;
+  m.shape.norm_eps = d.norm_eps;
+  m.shape.lag_pre = d.lag_pre;
+  m.shape.rows_cap = k::kStepRows32;
+  if (cfg.hc != k::kMhcStreams || cfg.hc_mixes() != k::kMhcMixes || m.shape.width() % k::kMhcKChunk)
+    throw std::runtime_error("deepseek4 mhc: requires 4 streams (24 mixes) and width a multiple of 512");
+  const size_t fn_bytes = static_cast<size_t>(k::kMhcMixes) * m.shape.width() * 2;
+  for (auto *v : {&m.attn, &m.ffn}) v->assign(static_cast<size_t>(cards), std::vector<k::MhcWeights>(static_cast<size_t>(cfg.layers)));
+  for (auto *v : {&m.attn_norm, &m.ffn_norm}) v->assign(static_cast<size_t>(cards), std::vector<const float *>(static_cast<size_t>(cfg.layers)));
+  for (int c = 0; c < cards; ++c)
+    for (int l = 0; l < cfg.layers; ++l) {
+      auto weights = [&](const std::string &p) {
+        k::MhcWeights w;
+        w.fn = as<k::mhc_bf16>(raw(dense, c, block_name(l, p + "fn.weight"), fn_bytes));
+        w.base = f32(dense, c, block_name(l, p + "base.weight"), k::kMhcMixes);
+        w.scale = f32(dense, c, block_name(l, p + "scale.weight"), 3);
+        return w;
+      };
+      const size_t C = static_cast<size_t>(c), L = static_cast<size_t>(l);
+      m.attn[C][L] = weights("hc_attn_");
+      m.ffn[C][L] = weights("hc_ffn_");
+      m.attn_norm[C][L] = f32(dense, c, block_name(l, "attn_norm.weight"), static_cast<size_t>(cfg.hidden));
+      m.ffn_norm[C][L] = f32(dense, c, block_name(l, "ffn_norm.weight"), static_cast<size_t>(cfg.hidden));
+    }
+  return m;
+}
+
+HashRouteSet HashRouteSet::from(const load::DenseStore &dense, const Config &cfg) {
+  HashRouteSet hs;
+  hs.tid2eid.resize(static_cast<size_t>(cfg.hash_layers));
+  const size_t elems = static_cast<size_t>(cfg.vocab) * static_cast<size_t>(cfg.topk);
+  for (int l = 0; l < cfg.hash_layers; ++l) {
+    const std::string name = block_name(l, "ffn_gate_tid2eid.weight");
+    // Split::host is pinned once by DenseStore. All cards can read the same row.
+    const auto *table = as<int32_t>(raw(dense, 0, name, elems * sizeof(int32_t)));
+    hs.tid2eid[static_cast<size_t>(l)] = table;
+    for (size_t i = 0; i < elems; i += cfg.topk)
+      validate_hash_route(table + i, cfg.topk, cfg.experts);
+  }
+  return hs;
+}
+
+}  // namespace xenithium::arch::deepseek4

@@ -144,9 +144,16 @@ xenithium_tool(xenithium-glm53-mtp-pack HOST SOURCES glm53_mtp_pack/main.cpp LIB
 target_compile_options(xenithium-glm53-mtp-pack PRIVATE -O3)
 
 # Offline bake (docs: references/offline-bake.md in the engine skill).
-xenithium_tool(xenithium-bake
-  SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp bake/gguf_pack.cpp bake/gguf_pack_ds41.cpp
-  LIBS xenithium_quant_gpu xenithium_quant xenithium_arch xenithium_model xenithium_eval)
+option(XENITHIUM_BAKE_GGUF_ONLY "Build xenithium-bake with the host-only GGUF packers" OFF)
+set(gguf_packers bake/gguf_pack.cpp bake/gguf_pack_ds4.cpp bake/gguf_pack_ds41.cpp)
+if(XENITHIUM_BAKE_GGUF_ONLY)
+  xenithium_tool(xenithium-bake HOST SOURCES bake/main.cpp ${gguf_packers} LIBS xenithium_model)
+  target_compile_definitions(xenithium-bake PRIVATE XENITHIUM_BAKE_GGUF_ONLY)
+else()
+  xenithium_tool(xenithium-bake
+    SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp ${gguf_packers}
+    LIBS xenithium_quant_gpu xenithium_quant xenithium_arch xenithium_model xenithium_eval)
+endif()
 
 # Host reference of the MTP drafter, scored on the target's hiddens (probe --hidden-out).
 xenithium_tool(xenithium-mtp-ref SOURCES mtp_ref/main.cpp LIBS xenithium_kernels xenithium_model)
