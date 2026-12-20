@@ -91,6 +91,13 @@ inline esimd::simd<sycl::ext::oneapi::bfloat16, N> unpack_bf16(esimd::simd<uint3
 
 // N words of a slot, sent / taken in messages of at most 128 words (the LSC block limit).
 inline constexpr int kMailMsgWords = 128;
+// At H=4096 one full LSC message per item gives 32 items per row.
+// This halves the B1/B2 message count and lets both halves of a former
+// 256-column item poll independently at B6..16, within the one-launch cap.
+constexpr int quad_cols(int rows, int n, bool bf16) {
+  return !bf16 && n == 4096 && rows <= kStepRows16 ? kMailMsgWords : pair_cols(rows, n, bf16);
+}
+
 template <int N>
 inline void mail_send_words(uint32_t *peer_slot, esimd::simd<uint32_t, N> words, uint32_t empty, uint32_t nan_word) SYCL_ESIMD_FUNCTION {
   constexpr int P = N < kMailMsgWords ? N : kMailMsgWords;
