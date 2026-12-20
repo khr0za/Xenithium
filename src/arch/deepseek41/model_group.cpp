@@ -54,7 +54,8 @@ void Model::setup_group(const l0::Loader &loader) {
     ls_.prompt_group = "off (XEN_DS_PROMPT_GROUP=0)";
     return;
   }
-  const PromptStreamEnv pse = prompt_stream_env();
+  auto pse = prompt_stream_env();
+  if (sets_->moe.layout.ep() && !util::env_set("XEN_DS_PROMPT_STREAM")) pse.on = true;
   const bool resident = !cpu_on_ && nc_ == 8 && pse.on;
   if (!cpu_on_ && !resident) {
     ls_.prompt_group = "off (no CPU pool: every expert is in VRAM)";
@@ -180,11 +181,7 @@ void Model::setup_group(const l0::Loader &loader) {
     bool supported = nc_ == 2;
     if (nc_ == 8) {
       supported = cfg_.hidden == 5120 && cfg_.moe_inter == 2304 && cfg_.experts == 384 && util::env_text("XEN_IQ_ROWS") != "dp4a";
-      for (int m = 0; m < cfg_.moe_layers(); ++m) {
-        const auto &layout = experts_->layout(m);
-        auto has_dpas = [](k::IqType t) { return t == k::IqType::iq1_s || t == k::IqType::iq2_xxs; };
-        supported &= has_dpas(layout.gu) && has_dpas(layout.dn);
-      }
+      for (int m = 0; m < cfg_.moe_layers(); ++m) supported &= MoeLayout::xmx_types(experts_->layout(m));
     }
     if (!supported) {
       stream_note = "; stream off (unsupported IQ rows layout)";
@@ -195,10 +192,11 @@ void Model::setup_group(const l0::Loader &loader) {
       for (int m = 0; m < M; ++m) grp->stride = std::max(grp->stride, experts_->layout(m).stride);
       const size_t xpb = pse.experts ? Rg * K * 4 * 2 + static_cast<size_t>(E) * 8 : 0;
       const size_t router = resident ? Rg * sets_->moe.w[0][0].router.n * 4 : 0;
-      const size_t fixed = router + Rg * H * 4 + Rg * K * 8 + Rg * 4 + static_cast<size_t>(M) * E * 8 + xpb;
+      const size_t fixed = router + (Rg + R32) * H * 4 + Rg * K * 8 + Rg * 4 +
+                           (resident ? Rg * 4 : static_cast<size_t>(M) * E * 8) + xpb;
       // At least four blobs per half. Budget the largest possible table count.
       const size_t tables = resident ? 0 : static_cast<size_t>(E) * 8 * ((E + 3) / 4);
-      auto buffers = [&](int rows) { return k::moe_rows_sizes(sets_->moe.shape_of(0), rows, sets_->moe.w[0][0].router.n); };
+      auto buffers = [&](int rows) { return k::moe_rows_sizes(sets_->moe.prefill_shape(0), rows, sets_->moe.w[0][0].router.n); };
       auto bytes = [&](const k::MoeRowsSizes &z) {
         const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 256 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
         return fixed + tables + scratch + 64 * 64;
@@ -244,12 +242,18 @@ void Model::setup_group(const l0::Loader &loader) {
             pin_bytes += c == 0 ? bytes : 0;
             return p;
           };
-          T.yf = static_cast<float *>(dev(Rg * H * 4));
+          T.yf = static_cast<float *>(dev((Rg + R32) * H * 4));
+          q.memset(T.yf, 0, (Rg + R32) * H * 4);
           T.ids = static_cast<int32_t *>(dev(Rg * K * 4));
           T.topw = static_cast<float *>(dev(Rg * K * 4));
           T.sg = static_cast<float *>(dev(Rg * 4));
           k::MoeRowsScratch &r = T.rsc;
           if (resident) {
+            // The mixer finishes before CSA or the routed experts write
+            // their partials. Its per-row counters stay zero between calls.
+            T.hsc.part = T.yf;
+            T.hsc.count = static_cast<uint32_t *>(dev(Rg * 4));
+            q.memset(T.hsc.count, 0, Rg * 4);
             r.logits = static_cast<float *>(dev(router));
             r.ids = T.ids, r.topw = T.topw, r.sg = T.sg;
           }
@@ -269,13 +273,16 @@ void Model::setup_group(const l0::Loader &loader) {
           r.sgu = static_cast<float *>(dev(z.sgu * 4));
           r.sh = static_cast<bf16 *>(dev(z.sh * 2));
           r.sy = static_cast<float *>(dev(z.sy * 4));
+          if (resident) {
+            T.hot = cards_[c]->tab;
+            continue;
+          }
           std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E, nullptr);
           for (int m = 0; m < M; ++m)
             for (int e = 0; e < E; ++e)
               if (experts_->hot(m, e)) hot[static_cast<size_t>(m) * E + e] = experts_->card_blob(m, e, c);
           T.hot = static_cast<const uint8_t **>(dev(hot.size() * 8));
           q.memcpy(T.hot, hot.data(), hot.size() * 8).wait();
-          if (resident) continue;
           const size_t tb = static_cast<size_t>(grp->pieces_max) * E * 8;
           T.tab = static_cast<const uint8_t **>(dev(tb));
           T.tab_host = static_cast<const uint8_t **>(pin(tb));
@@ -285,6 +292,9 @@ void Model::setup_group(const l0::Loader &loader) {
           }
           T.cold.reserve(static_cast<size_t>(E));
         }
+        if (resident && cap == k::row_shape(cap) && !fab_.profiling() && !util::env_int_or("XEN_DS_GROUP_CHECK", 0) &&
+            !util::env_int_or("XEN_DS_PASSB_DRAIN", 0))
+          dev_bytes += grp->setup_wire(*this, ring);
         gst_.ring_bytes = 2 * static_cast<size_t>(slots) * grp->stride;
         char b[520];
         std::snprintf(b, sizeof b, "; stream on: ring 2 x %d blobs of %.2f MiB per card (%.1f MiB; stream VRAM %.1f MiB of the %.2f GiB kept from the hot set), pass %d rows (%s), copies on the %s, "
@@ -292,7 +302,8 @@ void Model::setup_group(const l0::Loader &loader) {
                       static_cast<double>(gst_.ring_bytes) / 1048576.0, static_cast<double>(dev_bytes - dev0) / 1048576.0, static_cast<double>(stream_reserve_) / 1073741824.0, PR,
                       pse.experts ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio,
                       grp->rehot ? ", hot tables rebuilt at each group call (live exchange)" : "");
-        stream_note = resident ? "; stream on (resident TP8 experts, grouped XMX), pass " + std::to_string(PR) + " rows" : b;
+        stream_note = resident ? "; stream on (resident experts, grouped XMX), pass " + std::to_string(PR) + " rows, reduction capacity " +
+                                 std::to_string(grp->fold * k::kPairRows) + " rows" : b;
       }
     }
     char hb[160];
@@ -368,7 +379,8 @@ void Model::stream_layer(int m, int n) {
     Group::StreamCard &T = G.st[c];
     k::MoeWeights w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
     w.blobs = T.hot + static_cast<size_t>(m) * E, w.cold = nullptr;
-    k::moe_rows_picks(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
+    w.iq = S.moe.layout.kernel_layout(w.iq);
+    k::moe_rows_picks(fab_.compute(static_cast<size_t>(c)), S.moe.prefill_shape(c), n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
   }
   // piece k's table (pinned host): each of its experts -> its blob in VRAM half k & 1
   auto piece_tab = [&](int c, int k) {
@@ -502,7 +514,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
   }
   Sets &S = *sets_;
-  const auto &hs = S.mhc.shape;
+  auto hs = S.mhc.shape;
   const int L = cfg_.layers, H = cfg_.hidden, cap = step_cap_, NC = (n + cap - 1) / cap;
   const size_t W = hs.width();
   const size_t eng_chunk = static_cast<size_t>(kEngramLayers) * cap * kEngramDim;  // G.eng: [chunk][table layer][cap][E]
@@ -550,7 +562,13 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   const bool resident = !cpu_on_ && nc_ == 8 && cards_[0]->pw.quad.dma.on() && !profiling_ && !fab_.profiling() && !part_prof_;
   const int chk = env_int("XEN_DS_GROUP_CHECK", resident ? 0 : nc_ >= 4 ? 2 : 1);
   const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !resident && nc_ >= 4 ? 1 : 0) != 0;
-  const bool parallel = resident && NC > 1 && chk == 0 && !drain_b;
+  const bool parallel = resident && NC > 1 && chk == 0 && !drain_b && cap == k::row_shape(cap);
+  const auto sum = PromptSum::plan(n, G.fold);
+  if (parallel) {
+    hs.rows_cap = n;
+    if (k::mhc_part_floats(hs) > static_cast<size_t>(n) * H)
+      throw std::logic_error("deepseek41: prompt mixer exceeds the FP32 partial buffer");
+  }
   // (failure path only) The first chunk whose block output y holds a NaN on card c, -1 = none: a timed-out take gives
   // NaN words and a chunk reads no later chunk, so it is the chunk of the first failure.
   auto nan_chunk = [&](int c) {
@@ -592,32 +610,46 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     if (m < 0) throw std::logic_error("deepseek41 model: every layer is MoE (Config::moe_slot)");
     // pass A
     auto t0 = std::chrono::steady_clock::now();
-    pair_parity_ = prefill_chunks(nc_, NC, pair_parity_, parallel, [&](int c, int ch, int parity) {
-      const int rows = rows_of(ch);
-      const int64_t bound = pos0 + static_cast<int64_t>(ch) * cap + rows;
-      auto &q = fab_.compute(static_cast<size_t>(c));
-      Card &K = *cards_[static_cast<size_t>(c)];
-      const size_t cs = static_cast<size_t>(c);
+    auto attention_input = [&](int c, int ch) {
+      const int rows = parallel ? n : rows_of(ch);
+      auto &q = fab_.compute(c);
+      Card &K = *cards_[c];
+      const auto &scratch = parallel ? G.st[c].hsc : K.hsc;
       bf16 *res = res_of(c, ch);
       k::MhcMix *mix = mix_of(c, ch);
       const k::MhcMix *prev = l == 0 ? nullptr : mix;
       if (ei >= 0) {
         if (l > 0) k::mhc_post(q, hs, rows, res, y_of(c, ch), mix);
-        const auto *e = reinterpret_cast<const k::engram_bf16 *>(G.eng + static_cast<size_t>(ch) * eng_chunk + static_cast<size_t>(ei) * cap * kEngramDim);
-        k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
-        k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
-      } else if (l == 0) {
-        k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
-      } else {
-        k::mhc_post_pre(q, hs, rows, res, y_of(c, ch), S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
+        for (int i = ch; i < (parallel ? NC : ch + 1); ++i) {
+          const auto *e = reinterpret_cast<const k::engram_bf16 *>(G.eng + static_cast<size_t>(i) * eng_chunk + static_cast<size_t>(ei) * cap * kEngramDim);
+          k::engram_add(q, S.eng.shape, rows_of(i), e, S.eng.w[c][ei], K.esc, res_of(c, i));
+        }
       }
+      if (l == 0 || ei >= 0)
+        k::mhc_pre(q, hs, rows, res, S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x_of(c, ch), mix, prev);
+      else
+        k::mhc_post_pre(q, hs, rows, res, y_of(c, ch), S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x_of(c, ch), mix, prev);
+    };
+    auto attention = [&](int c, int ch, int parity, float *partial) {
+      const int rows = rows_of(ch);
+      const int64_t bound = pos0 + static_cast<int64_t>(ch) * cap + rows;
+      auto &q = fab_.compute(c);
+      Card &K = *cards_[c];
+      bf16 *res = res_of(c, ch);
       if (head_->spark && l >= DSpark::first_layer)
         head_->spark->capture(c, l - DSpark::first_layer, rows, static_cast<int>(bound) - rows, nullptr, res);
       if (dspark_ && c == 0) capture(l, rows, static_cast<int>(bound) - rows, res);
       K.submit_attention(q, cfg_, S.csa, c, l, rows, bound, x_of(c, ch), y_of(c, ch),
-                         G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0, parity);
-      k::mhc_post_pre(q, hs, rows, res_of(c, ch), y_of(c, ch), S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], x_of(c, ch), mix_of(c, ch),
-                      mix_of(c, ch));
+                         G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0, parity, partial);
+    };
+    auto ffn_input = [&](int c, int ch) {
+      const int rows = parallel ? n : rows_of(ch);
+      const size_t cs = static_cast<size_t>(c);
+      auto &q = fab_.compute(cs);
+      Card &K = *cards_[cs];
+      const auto &scratch = parallel ? G.st[c].hsc : K.hsc;
+      k::mhc_post_pre(q, hs, rows, res_of(c, ch), y_of(c, ch), S.mhc.ffn[cs][ls], scratch, S.mhc.ffn_norm[cs][ls],
+                      x_of(c, ch), mix_of(c, ch), mix_of(c, ch));
       if (!cpu_on_) return;
       // In-order queue: the route and its optional picks finish before
       // the next chunk writes the record. Only mail and x outlive pass A.
@@ -633,6 +665,50 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         const size_t r0 = static_cast<size_t>(ch) * cap;
         k::moe_route_picks(q, S.moe.shape_of(c), sc.route, rows, T.ids + r0 * cfg_.topk, T.topw + r0 * cfg_.topk, T.sg + r0);
       }
+    };
+    if (parallel) {
+      // Submit both passes on one thread per card. In-order queues keep the
+      // 32-row CSA window intact and let attention and MoE reuse yf. The two
+      // sums consume an even number of slots, leaving pair_parity_ unchanged.
+      each_card(nc_, [&](int c) {
+        auto &q = fab_.compute(c);
+        auto &T = G.st[c];
+        auto reduce = [&](int pass) {
+          const auto &wire = sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
+          const int width = sum.fold * H;
+          for (int i = 0; i < sum.calls; ++i) {
+            const size_t off = static_cast<size_t>(sum.start(i)) * width;
+            const int parity = sum.slot(pair_parity_, pass, i);
+            k::pair_reduce(q, sum.start(i + 1) - sum.start(i), width, T.yf + off, &wire, parity, G.card[c].y + off);
+          }
+        };
+        attention_input(c, 0);
+        for (int ch = 0; ch < NC; ++ch) attention(c, ch, 0, T.yf + static_cast<size_t>(ch) * cap * H);
+        reduce(0);
+        ffn_input(c, 0);
+        auto w = S.moe.w[c][m];
+        w.iq = S.moe.layout.kernel_layout(w.iq);
+        const auto shape = S.moe.prefill_shape(c);
+        k::moe_rows_route(q, shape, 0, n, G.card[c].x, w, T.rsc, false);
+        const auto stream = std::chrono::steady_clock::now();
+        k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
+        const auto pass_b = std::chrono::steady_clock::now();
+        reduce(1);
+        if (c == 0) {
+          ta += std::chrono::duration<double, std::milli>(stream - t0).count();
+          const double ms = std::chrono::duration<double, std::milli>(pass_b - stream).count();
+          gst_.stream_ms += ms;
+          tp += ms;
+          tb += ms_since(pass_b);
+        }
+      });
+      ++gst_.stream_layers;
+      continue;
+    }
+    pair_parity_ = prefill_chunks(nc_, NC, pair_parity_, false, [&](int c, int ch, int parity) {
+      attention_input(c, ch);
+      attention(c, ch, parity, nullptr);
+      ffn_input(c, ch);
     });
     if (!cpu_on_) {
       for (int c = 0; c < nc_; ++c)
@@ -678,12 +754,9 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         gst_.stream_ms += ms_since(tsl);
         tp += ms_since(t0);
         t0 = std::chrono::steady_clock::now();
-        // CSA needs the 32-row window guard. The contiguous expert output
-        // can use the entire 128-row Hybrid TP8 mailbox in one transfer.
-        const int tile = parallel ? k::kPairRows : cap;
-        pair_parity_ = prefill_chunks(nc_, (n + tile - 1) / tile, pair_parity_, parallel, [&](int c, int ch, int parity) {
-          const size_t off = static_cast<size_t>(ch) * tile * H;
-          k::pair_reduce(fab_.compute(c), std::min(tile, n - ch * tile), H, G.st[c].yf + off,
+        pair_parity_ = prefill_chunks(nc_, NC, pair_parity_, false, [&](int c, int ch, int parity) {
+          const size_t off = static_cast<size_t>(ch) * cap * H;
+          k::pair_reduce(fab_.compute(c), rows_of(ch), H, G.st[c].yf + off,
                          &cards_[c]->pw, parity, G.card[c].y + off);
         });
         finish_b(l);

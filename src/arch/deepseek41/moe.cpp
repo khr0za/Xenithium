@@ -11,6 +11,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   MoeSet m;
   const MoeDims d = cfg.moe_dims();
   m.shape = k::MoeShape{d.hidden, d.inter, d.experts, d.topk, d.shared_inter, cards, 0};
+  m.layout = MoeLayout::from_env(cards, d.experts, d.inter);
   m.shape.tp = true;
   m.shape.rows_cap = k::kStepRows32;
   m.shape.route = k::MoeRouteMode::sqrt_softplus_norm;  // p = sqrt(softplus(logit)), select by p + exp_probs_b

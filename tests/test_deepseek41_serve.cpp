@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <latch>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -27,6 +28,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/settings/check.hpp"
 #include "../src/arch/deepseek41/step_graph.hpp"
+#include "../src/arch/deepseek41/grouped_steps.hpp"
 
 namespace core = xenithium::core;
 namespace d = xenithium::arch::deepseek41;
@@ -134,7 +136,8 @@ struct FakeModel {
 // deepseek41::Model's interface of several sequences: each slot has its own history, so a row's pick depends only on
 // the tokens of its own sequence. step_slots records the slots of every decode step.
 struct FakeMultiModel {
-  static constexpr int kSlots = 4;
+  static constexpr int kSlots = 16;
+  int live_slots = 4;
   FakeConfig cfg;
   int64_t cap = 4096;
   int64_t pos[kSlots] = {};
@@ -145,13 +148,13 @@ struct FakeMultiModel {
   int most = 0;                          // the most sequences in one decode step
   int errors = 0;
   FakeMultiModel() { cfg.vocab = kVocab; }
-  int slots() const { return kSlots; }
+  int slots() const { return live_slots; }
   int64_t capacity() const { return cap; }
   const FakeConfig &config() const { return cfg; }
   int step_rows_cap() const { return kRowsCap; }
   void begin_sequence(int slot) { pos[slot] = 0, h[slot] = kSeed, begun[slot] = true; }
   void step(const int32_t *t, int rows, int slot) {
-    if (slot < 0 || slot >= kSlots || !begun[slot] || rows < 1 || rows > kRowsCap || pos[slot] + rows > cap) ++errors;
+    if (slot < 0 || slot >= slots() || !begun[slot] || rows < 1 || rows > kRowsCap || pos[slot] + rows > cap) ++errors;
     picks.assign(static_cast<size_t>(rows), 0);
     for (int r = 0; r < rows; ++r) {
       h[slot] = mix(h[slot], t[r]);
@@ -160,14 +163,14 @@ struct FakeMultiModel {
     pos[slot] += rows;
   }
   void step_slots(const int *slot, const int32_t *t, int n) {
-    if (n < 1 || n > kSlots) ++errors;
+    if (n < 1 || n > slots()) ++errors;
     decode.emplace_back(slot, slot + n);
     most = std::max(most, n);
     picks.assign(static_cast<size_t>(n), 0);
     uint32_t seen = 0;
     for (int r = 0; r < n; ++r) {
       const int sl = slot[r];
-      if (sl < 0 || sl >= kSlots || !begun[sl] || (seen >> sl & 1u) || pos[sl] + 1 > cap) {
+      if (sl < 0 || sl >= slots() || !begun[sl] || (seen >> sl & 1u) || pos[sl] + 1 > cap) {
         ++errors;
         continue;
       }
@@ -378,6 +381,55 @@ void adapter_alone() {
   a.prefill(0, p.data(), 1, -1);
   expect(a.prefill_pick() == reference({p[0]}, 1)[0], "adapter: begin starts a fresh sequence");
   expect(fm.errors == 0, "adapter: the model saw no bad call");
+}
+
+// Reproduce staggered admission with the engine's stall budget at its
+// 64-row minimum. All but the first prompt run beside decode.
+void grouped_slots(int slots) {
+  struct FakeGroups : FakeMultiModel {
+    std::vector<int> calls;
+    int prompt_group_rows() const { return 4096; }
+    void prompt(const int32_t *t, int n, bool, const std::function<void(int, int)> &each, int slot) {
+      calls.push_back(n);
+      for (int i = 0; i < n; i += kRowsCap) {
+        const int rows = std::min(n - i, kRowsCap);
+        step(t + i, rows, slot);
+        each(i, rows);
+      }
+    }
+  } fm;
+  fm.live_slots = slots;
+  serve::Options opts;
+  auto alignment = [&](int rows) { return d::prompt_alignment(opts, 8, fm.slots(), rows, true); };
+  const int align = alignment(fm.prompt_group_rows());
+  opts.prefill_chunk = 256;
+  bool limits = alignment(4096) == 1;
+  opts.prefill_chunk = 0;
+  limits &= alignment(512) == 1 && d::prompt_alignment(opts, 8, 4, 4096, false) == 1;
+  opts.prefill_stall_ms = 20;
+  expect(align == 512 && limits && alignment(4096) == 1, "resident groups respect smaller chunks, explicit stall limits and cold placement");
+
+  d::GroupedSteps<FakeGroups> a(fm, fm.prompt_group_rows(), align);
+  std::latch admitted(1);
+  a.steps.on_begin([&] { admitted.wait(); });
+  auto cfg = batch_config();
+  cfg.prefill_stall_ms = 0.000001;
+  core::BatchEngine engine(a, cfg);
+  Collect c;
+  engine.start(&c);
+  core::SamplingParams params;
+  params.temperature = 0;
+  params.max_tokens = 48;
+  for (int i = 1; i <= fm.slots(); ++i) engine.submit(i, prompt_of(i, 1297), params);
+  admitted.count_down();
+  bool same = c.wait(fm.slots());
+  engine.stop();
+  for (int i = 1; i <= fm.slots(); ++i) same &= c.toks[i] == reference(prompt_of(i, 1297), params.max_tokens);
+  std::vector<int> calls{1297};
+  for (int i = 1; i < slots; ++i) calls.insert(calls.end(), {512, 785});
+  const auto label = "mixed prefill B=" + std::to_string(slots);
+  expect(fm.calls == calls, label + " uses aligned groups and absorbs short tails");
+  expect(same && fm.errors == 0 && fm.most == slots, label + " fills all decode slots and keeps independent greedy replies");
 }
 
 // A model of 4 sequences. The adapter alone: each slot keeps its own sequence through steps of several slots in any
@@ -647,6 +699,7 @@ int main() {
     adapter_alone();
     speculative_chain();
     multi_slots();
+    for (int slots : {4, 8, 16}) grouped_slots(slots);
     engine_greedy();
     meter();
     options();

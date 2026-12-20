@@ -35,7 +35,8 @@ struct Model::Card {
   kernels::PairWire pw;                  // the attention two-card sums
   // CSA (device attention)
   void submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
-                        bf16 *input, bf16 *output, int32_t *record, kernels::CsaSel *selections, int seg_rows, int parity);
+                        bf16 *input, bf16 *output, int32_t *record, kernels::CsaSel *selections, int seg_rows, int parity,
+                        float *partial = nullptr);
   kernels::CsaScratch csc;
   std::vector<kernels::CsaWin> win;      // [layer]
   std::vector<kernels::CsaKv> kv;        // [layer]: set at the kv sources
@@ -58,6 +59,9 @@ struct Model::Card {
 // Pinned host: per card the chunks' mailboxes and the group's x rows (the route launch writes both); the chunks' n-gram rows.
 struct Model::Group {
   int rows = 0, chunks = 0;
+  int fold = 1;
+  kernels::PairWire wide[kMaxCards];
+  size_t setup_wire(Model &model, size_t room);
   struct PerCard {
     sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
     kernels::MhcMix *mix = nullptr;
@@ -85,6 +89,7 @@ struct Model::Group {
   size_t stride = 0;
   struct StreamCard {
     float *yf = nullptr;
+    kernels::MhcScratch hsc;  // resident prompts reuse yf between reductions
     int32_t *ids = nullptr;
     float *topw = nullptr, *sg = nullptr;
     kernels::MoeRowsScratch rsc;

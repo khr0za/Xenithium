@@ -80,6 +80,9 @@ CsaSet CsaSet::from(Fabric &fab, const load::DenseStore &dense, const Config &cf
   const int H = cfg.hidden, D = cfg.head_dim, hq = cfg.heads / cards, R = cfg.q_rank;
   if (D != k::kCsaLat || cfg.heads % (cards * k::kCsaHeadGroup) || cfg.o_groups * k::kCsaHeadGroup != cfg.heads)
     throw std::runtime_error("deepseek41 csa: head_dim 512 and whole groups of 8 heads per card");
+  s.local = s.shape;
+  s.local.heads = hq;
+  s.local.groups = hq / k::kCsaHeadGroup;
   const int oa_n = hq / k::kCsaHeadGroup * cfg.o_rank, oa_k = k::kCsaHeadGroup * D;
   // the two rope tables [positions][32 cos | 32 sin] on each card
   std::vector<const float *> rope_plain(static_cast<size_t>(cards)), rope_comp(static_cast<size_t>(cards));

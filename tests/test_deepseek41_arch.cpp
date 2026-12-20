@@ -13,14 +13,18 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <unistd.h>
 
+#include "../src/arch/deepseek41/moe_layout.hpp"
 #include "../src/arch/deepseek41/prefill_schedule.hpp"
 #include "xenithium/kernels/comm/row_sum.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
@@ -357,6 +361,7 @@ double expert_bytes_per_card(int cards = 2) {
 }
 
 void synthetic_checkpoint() {
+  unsetenv("XEN_DS41_MOE_LAYOUT");
   const Pack pk = make_pack("ck");
   const auto ck = m::Checkpoint::open(pk.dir.string());
   const auto arch = m::open_arch(m::ModelConfig::load(pk.dir.string()));
@@ -498,6 +503,40 @@ void synthetic_checkpoint() {
     for (const auto &r : b4.rows) std::printf("    4 cards: %-40s %9.1f MiB\n", r.name.c_str(), r.resident_bytes / (1 << 20));
   }
   fs::remove_all(pk.dir);
+
+  // A mixed IQ1_S / IQ2_XXS pack. Count gate/up rows and whole down
+  // blocks directly, including duplicated boundary blocks and page rounding.
+  {
+    PackOpts o;
+    o.xiq = make_xiq([](json::Value &x) {
+      for (auto &layer : x.get("layers")->arr) {
+        layer.set("gu", json::Value::string("iq1_s"));
+        layer.set("dn", json::Value::string("iq2_xxs"));
+      }
+    });
+    const auto pack = make_pack("ep", o);
+    const auto mixed = m::Checkpoint::open(pack.dir.string());
+    m::DeployParams dp;
+    dp.cards = 8;
+    dp.seqs = 16;
+    dp.context = 65536;
+    dp.rows = 1;
+    dp.vram_gib = 31.891;
+    double tp8 = 0;
+    for (const std::string name : {"tp8", "tp4ep2", "ep8"}) {
+      setenv("XEN_DS41_MOE_LAYOUT", name.c_str(), 1);
+      const auto b = arch->budget(mixed, dp);
+      const int tp = name == "tp8" ? 8 : name == "tp4ep2" ? 4 : 1;
+      const int bytes = 2 * (2304 / tp) * 20 * 50 + 5120 * ((9 + tp - 1) / tp) * 66;
+      const auto per_card = b.experts_per_card * b.expert_bytes;
+      if (tp == 8) tp8 = per_card;
+      expect(b.experts_per_card == 40 * 48 * tp && b.expert_bytes == (bytes + 4095) / 4096 * 4096 &&
+                 per_card <= tp8 && b.hot_experts_fit == b.experts_per_card,
+             name + " budget fits 16 slots with " + std::to_string(static_cast<int64_t>(per_card)) + " routed bytes per card");
+    }
+    unsetenv("XEN_DS41_MOE_LAYOUT");
+    fs::remove_all(pack.dir);
+  }
 
   // ---- validate finds what is wrong, by name ----
   auto one_problem = [&](const std::string &tag, const PackOpts &o, const std::string &start, const std::string &what) {
@@ -648,6 +687,27 @@ void prompt_stream_switches() {
 // The last attention chunk and the first wide expert sum must use different
 // slots. The next layer continues from the actual number of submissions.
 void prefill_order() {
+  for (int fold : {1, 7, 17, 32}) {
+    bool valid = true;
+    for (int n : {1, 32, 64, 127, 128, 129, 511, 512, 2048, 2108, 2113, 4096, 4097}) {
+      const auto sum = d::PromptSum::plan(n, fold);
+      int slot = 1;
+      for (int pass = 0; pass < 2; ++pass) {
+        int offset = 0;
+        for (int i = 0; i < sum.calls; ++i) {
+          const int rows = sum.start(i + 1) - sum.start(i);
+          valid &= rows > 0 && rows <= xenithium::kernels::kPairRows && sum.start(i) * sum.fold == offset;
+          valid &= sum.slot(1, pass, i) == slot;
+          slot ^= 1;
+          offset += rows * sum.fold;
+        }
+        valid &= offset >= n && offset < n + sum.fold;
+      }
+      valid &= slot == 1;
+      if (n == 2113 && fold >= 17) valid &= 2 * sum.calls * 40 == 80;
+    }
+    expect(valid, "FP32 attention and MoE sums cover each row once and alternate slots, fold " + std::to_string(fold));
+  }
   for (int n : {2108, 2113}) {
     for (bool parallel : {false, true}) {
       std::vector<int> submitted[8];
@@ -708,6 +768,167 @@ void prefill_iq1_s() {
   expect(max_diff == 0, "IQ1_S TP8 prefill uses each live column once across all down windows");
 }
 
+// One output column per expert. A gate of 8 and up of +/-1 give BF16 SwiGLU
+// values of +/-8. With one such entry per 288 columns and unit IQ subscales
+// even the widest prefill down partial is exactly representable in BF16.
+void moe_layout_parity() {
+  namespace k = xenithium::kernels;
+  constexpr int width = 2304, rows = 65, experts = 384, picks = 6;
+  constexpr auto type = k::IqType::iq1_s;
+  constexpr int bytes = k::iq_block_bytes(type), stride = width / 256 * bytes;
+  std::vector<uint8_t> data(experts * stride);
+  for (int e = 0; e < experts; ++e)
+    for (int b = 0; b < width / 256; ++b) {
+      auto *p = data.data() + e * stride + b * bytes;
+      p[1] = 0x38;  // fp16 scale = 0.5
+      for (int j = k::iq::kIq1sQs; j < k::iq::kIq1sQh; ++j)
+        p[j] = static_cast<uint8_t>(59 * e + 71 * b + 43 * j);
+    }
+  constexpr float weight[picks] = {0.5f, 0.3125f, 0.25f, 0.1875f, 0.125f, 0.125f};
+  int ids[rows][picks];
+  std::vector<int> grouped[experts];
+  auto activation = [](int r, int e, int col) {
+    if (col % 288 != (r * 37 + e * 11 + col / 288 * 17) % 288) return 0.f;
+    return ((r + e + col / 288) & 1) ? -8.f : 8.f;
+  };
+  auto shared = [](int r) { return static_cast<float>(r + 1); };
+  float reference[rows] = {};
+  for (int r = 0; r < rows; ++r) {
+    reference[r] = shared(r);
+    for (int j = 0; j < picks; ++j) {
+      // First row on one rank, second across both socket and shard boundaries.
+      constexpr int edges[picks] = {383, 47, 192, 191, 0, 48};
+      const int e = r == 0 ? j : r == 1 ? edges[j] : (r * 43 + j * 67) % experts;
+      ids[r][j] = e;
+      grouped[e].push_back(r * picks + j);
+      float w[width];
+      k::iq_dequant_row(type, data.data() + e * stride, w, width);
+      for (int col = 0; col < width; ++col) reference[r] += weight[j] * activation(r, e, col) * w[col];
+    }
+  }
+
+  expect(d::MoeLayout::parse("", 8).tp == 8 && throws([] { d::MoeLayout::parse("other", 8); }) &&
+             throws([] { d::MoeLayout::parse("ep8", 4); }) && throws([] { d::MoeLayout::parse("tp4ep2", 2); }),
+         "MoE defaults to TP8 and rejects invalid layout and card combinations");
+  for (const std::string name : {"tp8", "tp4ep2", "ep8"}) {
+    const auto layout = d::MoeLayout::parse(name, 8);
+    const int tp = name == "tp8" ? 8 : name == "tp4ep2" ? 4 : 1;
+    const auto physical = k::iq_tp_layout(5120, width, tp, type, type);
+    const auto kernel = layout.kernel_layout(physical);
+    bool valid = layout.tp == tp && layout.count() == 48 * tp && kernel.cards == 8 &&
+                 layout.groups() == 8 / tp &&
+                 kernel.inter_c() == width / tp && kernel.stride == physical.stride;
+    for (int c = 0; c < 8; ++c) {
+      valid &= layout.lane(c) == c % tp && layout.first(c) == c / tp * 48 * tp &&
+               k::iqk::iq_dp_window_ok(kernel, c) && kernel.h_off(c) == physical.h_off(c % tp);
+      for (int e = 0; e < experts; ++e)
+        valid &= (e >= layout.first(c) && e < layout.first(c) + layout.count()) == (e / (48 * tp) == c / tp);
+    }
+    expect(valid, name + " partitions every expert and its IQ window across eight ranks");
+    if (!valid) continue;
+
+    float prefill[rows] = {}, decode[16][16] = {};
+    for (int c = 0; c < 8; ++c) {
+      struct {
+        const uint8_t *blob[experts];
+        int row_n[16], row_slot[16][picks];
+        float weight[16][experts], shared_gate[16];
+      } route{};
+      const int lane = layout.lane(c);
+      for (int e = layout.first(c); e < layout.first(c) + layout.count(); ++e)
+        route.blob[e] = data.data() + e * stride + physical.dn_first(lane) * bytes;
+      auto down = [&](int r, int e) {
+        float w[width];
+        k::iq_dequant_row(type, route.blob[e], w, kernel.dn_k());
+        float sum = 0;
+        for (int j = 0; j < kernel.inter_c(); ++j)
+          sum += w[kernel.h_off(c) + j] * activation(r, e, lane * kernel.inter_c() + j);
+        return sum;
+      };
+      // Grouped XMX skips null blobs. A card owns the shared expert on its rows.
+      for (int e = 0; e < experts; ++e)
+        if (route.blob[e])
+          for (int p : grouped[e]) prefill[p / picks] += weight[p % picks] * down(p / picks, e);
+      for (int r = rows * c / kernel.cards; r < rows * (c + 1) / kernel.cards; ++r) prefill[r] += shared(r);
+      // Decode keeps global picks and weights. Only the local slots may read
+      // partials. The shared expert keeps one column shard on each rank.
+      for (int batch = 1; batch <= 16; ++batch)
+        for (int r = 0; r < batch; ++r) {
+          route.row_n[r] = 0;
+          for (int e : ids[r])
+            if (e / (experts / layout.groups()) == layout.group(c)) route.row_slot[r][route.row_n[r]++] = e;
+          std::sort(route.row_slot[r], route.row_slot[r] + route.row_n[r]);
+          route.shared_gate[r] = 1.f;
+          float partial[experts * 2] = {};
+          for (int i = 0; i < route.row_n[r]; ++i) {
+            const int e = route.row_slot[r][i];
+            const int j = static_cast<int>(std::find(ids[r], ids[r] + picks, e) - ids[r]);
+            if (j == picks || !route.blob[e]) throw std::runtime_error("decode read a stale or remote slot");
+            route.weight[r][e] = weight[j];
+            partial[e * 2] = down(r, e);
+          }
+          decode[batch - 1][r] += d::ep_sum(route, r, partial, 2, shared(r) / kernel.cards);
+        }
+    }
+    expect(std::equal(prefill, prefill + rows, reference), name + " grouped prefill sums 65 rows exactly with one shared expert");
+    bool exact = true;
+    for (int batch = 1; batch <= 16; ++batch) exact &= std::equal(decode[batch - 1], decode[batch - 1] + batch, reference);
+    expect(exact, name + " decode sums B=1..16 exactly with zero and multiple local hits");
+  }
+
+  // Dense grouped XMX rounds each down weight and each rank's down result to
+  // BF16 before weighting. Moving a TP boundary changes the latter rounding.
+  std::mt19937 rng(41);
+  std::vector<float> h(rows * picks * width);
+  for (float &v : h) v = (static_cast<int>(rng() % 255) - 127) / 64.f;
+  for (const auto dn : {type, k::IqType::iq2_xxs}) {
+    const int block = k::iq_block_bytes(dn), row_bytes = width / 256 * block;
+    std::vector<uint8_t> raw(experts * row_bytes);
+    for (int at = 0; at < experts * row_bytes; at += block) {
+      raw[at + 1] = dn == type ? 0x30 : 0x28;
+      for (int j = 2; j < block; ++j) raw[at + j] = static_cast<uint8_t>(rng());
+    }
+    float tp8[rows] = {};
+    for (const std::string name : {"tp8", "tp4ep2", "ep8"}) {
+      const auto layout = d::MoeLayout::parse(name, 8);
+      const auto physical = k::iq_tp_layout(5120, width, layout.tp, type, dn);
+      const auto kernel = layout.kernel_layout(physical);
+      float out[rows] = {};
+      for (int c = 0; c < 8; ++c) {
+        float rank[rows] = {};
+        const int lane = layout.lane(c);
+        for (int e = layout.first(c); e < layout.first(c) + layout.count(); ++e) {
+          float w[width];
+          const auto *src = raw.data() + e * row_bytes + physical.dn_first(lane) * block;
+          k::iq_dequant_row(dn, src, w, kernel.dn_k());
+          k::bf16_round_floats(w, w, kernel.dn_k());
+          for (int p : grouped[e]) {
+            const auto *x = h.data() + p * width + lane * kernel.inter_c();
+            float sum = 0;
+            for (int j = 0; j < kernel.inter_c(); ++j) sum += w[kernel.h_off(c) + j] * x[j];
+            k::bf16_round_floats(&sum, &sum, 1);
+            rank[p / picks] += weight[p % picks] * sum;
+          }
+        }
+        for (int r = 0; r < rows; ++r) out[r] += rank[r];
+      }
+      if (!layout.ep()) {
+        std::copy_n(out, rows, tp8);
+        continue;
+      }
+      double error = 0, norm = 0;
+      for (int r = 0; r < rows; ++r) {
+        const double delta = out[r] - tp8[r];
+        error += delta * delta;
+        norm += tp8[r] * tp8[r];
+      }
+      const double rel = std::sqrt(error / norm);
+      expect(rel < 0.004, name + (dn == type ? " IQ1_S" : " IQ2_XXS") +
+             " dense BF16 prefill relative L2 vs TP8 = " + std::to_string(rel));
+    }
+  }
+}
+
 // XEN_DS_WARM_STOP_DECODE (warm_hold.hpp): unset or 0 = off (no pause, the load and decode as before); 1 = 500 ms per
 // decode step; XEN_DS_WARM_HOLD_MS sets it (at least 10).
 void warm_hold_switch() {
@@ -738,6 +959,7 @@ int main() {
     prompt_stream_switches();
     prefill_order();
     prefill_iq1_s();
+    moe_layout_parity();
     warm_hold_switch();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

@@ -19,6 +19,7 @@
 #include "head.hpp"
 #include "model_internal.hpp"
 #include "step_graph.hpp"
+#include "prefill_schedule.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 #include "xenithium/arch/deepseek41/dspark.hpp"
@@ -82,7 +83,7 @@ void release_intra_socket_ipc(xenithium::Fabric &fab, const void *owner) {
   }
 }
 
-void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf, std::array<float *, 8> &mbuf) {
+void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf, std::array<float *, 8> *mbuf = nullptr) {
   for (int c = 0; c < 8; ++c) fab.compute(static_cast<size_t>(c)).wait();
   for (int c = 0; c < 8; ++c) {
     const int p = c ^ 4;
@@ -90,8 +91,10 @@ void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf
     auto &q = fab.compute(static_cast<size_t>(c));
     q.memcpy(tmp, pbuf[static_cast<size_t>(p)], 64).wait();
     q.memcpy(pbuf[static_cast<size_t>(p)], tmp, 64).wait();
-    q.memcpy(tmp, mbuf[static_cast<size_t>(p)], 64).wait();
-    q.memcpy(mbuf[static_cast<size_t>(p)], tmp, 64).wait();
+    if (mbuf) {
+      q.memcpy(tmp, (*mbuf)[p], 64).wait();
+      q.memcpy((*mbuf)[p], tmp, 64).wait();
+    }
     fab.release(tmp);
   }
 }
@@ -191,6 +194,47 @@ struct Model::StepGraph {
   static void snapshot(Model &m, bool pick);
   static uint32_t finish(Model &m, bool pick);
 };
+
+// The prompt and step wires share the in-order queue, error word and
+// monotonic DMA counters. Wider inboxes need their own peer mappings.
+// Like the step inboxes, they live until the IPC handles are released.
+size_t Model::Group::setup_wire(Model &model, size_t room) {
+  const int H = model.cfg_.hidden;
+  const size_t inbox = k::pair_wire_words(H, 8) * sizeof(uint32_t);
+  const size_t recv = k::oct_dma_buf_elems(H) * sizeof(float);
+  const size_t hold = static_cast<size_t>(k::kPairRows) * H * sizeof(float);
+  const size_t unit = inbox + recv + hold;
+  const int want = std::min(k::kStepRows32, (rows + k::kPairRows - 1) / k::kPairRows);
+  if (want <= 1 || room < 2 * unit) return 0;
+  fold = std::min<size_t>(want, room / unit);
+  auto &fab = model.fab_;
+  const bool host = util::env_is_one("XEN_TP8_HOP3_HOST");
+  std::array<float *, 8> buffers{};
+  for (int c = 0; c < 8; ++c) {
+    auto &card = *model.cards_[c];
+    auto &w = wide[c];
+    w = card.pw;
+    w.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, &model, c, 8, fold * inbox));
+    card.mem.push_back(w.inbox);
+    k::pair_wire_init(fab.compute(c), fold * H, w.inbox, 8);
+    auto &dma = w.quad.dma;
+    dma.n_max = fold * H;
+    dma.hold = static_cast<float *>(fab.alloc(c, fold * hold));
+    card.mem.push_back(dma.hold);
+    buffers[c] = static_cast<float *>(host ? fab.alloc_host(fold * recv) : fab.alloc(c, fold * recv));
+    card.mem.push_back(buffers[c]);
+  }
+  if (host) {
+    for (int c = 0; c < 8; ++c) fab.compute(c).wait_and_throw();  // all peer inbox fills
+  } else {
+    ready_hop3_peer_copies(fab, buffers);
+  }
+  for (auto &w : wide) {
+    w.quad.dma.buf = buffers;
+    for (int c = 0; c < 8; ++c) w.quad.inbox[c] = wide[c].inbox;
+  }
+  return fold * unit;
+}
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
@@ -410,7 +454,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       mw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
       q.wait();
     }
-    if (!util::env_is_one("XEN_TP8_HOP3_HOST")) ready_hop3_peer_copies(fab, pq.dma.buf, mq.dma.buf);
+    if (!util::env_is_one("XEN_TP8_HOP3_HOST")) ready_hop3_peer_copies(fab, pq.dma.buf, &mq.dma.buf);
   }
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -431,6 +475,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
 
   // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
+  const auto layout = S.moe.layout;
+  const auto load_start = std::chrono::steady_clock::now();
   std::vector<double> rank;  // [MoE slot][expert] (every layer is a slot)
   {
     // A hot expert is on every card (TP), so the card with the least room after its reserve sets the hot budget.
@@ -456,7 +502,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const PromptStreamEnv pse = prompt_stream_env();
       const bool group_may = util::env_int("XEN_DS_PROMPT_GROUP").value_or(1) > 0 && !opt.host_attention && opt.dump_dir.empty();
       // with the exchange on, the stream runs only with XEN_DS_PROMPT_STREAM_XCHG=1 (setup_group): no ring otherwise
-      if (pse.on && group_may && (!opt.exchange.on || pse.xchg) && hot >= 0 && (nc_ == 2 || nc_ == 8)) {
+      if (!layout.ep() && pse.on && group_may && (!opt.exchange.on || pse.xchg) && hot >= 0 && (nc_ == 2 || nc_ == 8)) {
         stream_reserve_ = std::min<int64_t>(hot, pse.reserve_bytes());
         hot -= stream_reserve_;
       }
@@ -467,46 +513,85 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       for (size_t i = 0; i < rank.size(); ++i) rank[i] = i < static_cast<size_t>(L) * E ? rank[i] + 1e12 : 0.0;
     }
     common::IqStoreConfig sc;
-    sc.first_layer = 0, sc.layers = full_layers, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
-    experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
+    sc.first_layer = 0, sc.layers = full_layers, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = layout.tp;
+    // EP uses the host store only for validated GGUF views. Its gather()
+    // slices by lane within a group, independently of the global rank.
+    experts_ = layout.ep() ? std::make_unique<common::IqExpertStore>(sc) : std::make_unique<common::IqExpertStore>(fab, sc);
     common::IqStoreOptions so;
     so.model_dir = dir;
-    so.hot_bytes_per_card = hot;
+    so.hot_bytes_per_card = layout.ep() ? 0 : hot;
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
     so.populate = false;  // MADV_POPULATE_READ reads only about 1.3 GB/s; the warm read after load is faster
-    so.warm_gib = opt.warm_gib;
-    so.direct_lru = true;  // XEN_DIRECT_LRU and the cold experts' size decide (iq_expert_store.hpp)
-    if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
+    so.warm_gib = layout.ep() ? 0 : opt.warm_gib;
+    so.direct_lru = !layout.ep();  // XEN_DIRECT_LRU and the cold experts' size decide (iq_expert_store.hpp)
+    if (!layout.ep() && opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     warm_hold_ms_ = so.warm_gib > 0 ? warm_hold_ms_env() : 0;
     if (warm_hold_ms_ > 0)
       std::fprintf(stderr, "deepseek41: XEN_DS_WARM_STOP_DECODE: each decode step pauses the warm read for %.0f ms\n", warm_hold_ms_);
-    ls_.cold_bytes = experts_->stats().cold_bytes;
+    if (layout.ep()) {
+      int64_t bytes = 0;
+      for (int m = 0; m < M; ++m) {
+        const auto &iq = experts_->layout(m);
+        layout.check_types(iq);
+        bytes += layout.count() * iq.stride;
+      }
+      if (bytes > hot)
+        throw std::runtime_error("deepseek41 expert parallelism needs " + std::to_string(bytes) +
+                                 " bytes per rank for resident experts, available " + std::to_string(hot));
+      ls_.hot_bytes.fill(bytes);
+      std::fprintf(stderr, "deepseek41: %s, %d resident experts per layer per rank, %d columns each, %.2f GiB per rank\n",
+                   layout.tp == 1 ? "ep8" : "tp4ep2", layout.count(), S.moe.prefill_shape(0).inter_local(), bytes / kGiB);
+    } else {
+      ls_.cold_bytes = experts_->stats().cold_bytes;
+    }
   }
   for (int m = 0; m < M; ++m) {
-    if (experts_->layout(m).inter_c() != S.moe.shape.inter_local())
+    if (experts_->layout(m).inter_c() != S.moe.prefill_shape(0).inter_local())
       throw std::runtime_error("deepseek41 model: XIQ card blobs of slot " + std::to_string(m) + " do not split the inner size as the MoE shape does");
-    ls_.hot_experts += experts_->hot_count(m);
+    ls_.hot_experts += layout.ep() ? E : experts_->hot_count(m);
   }
   ls_.cold_experts = static_cast<int64_t>(M) * E - ls_.hot_experts;
-  for (int c = 0; c < nc_; ++c) {
+  auto load_card = [&](int c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    ls_.hot_bytes[static_cast<size_t>(c)] = experts_->hot_bytes(c);
+    if (!layout.ep()) ls_.hot_bytes[static_cast<size_t>(c)] = experts_->hot_bytes(c);
     std::vector<const uint8_t *> t(static_cast<size_t>(M) * E);
     std::vector<uint8_t> cf(t.size(), 0);
-    for (int m = 0; m < M; ++m)
-      for (int e = 0; e < E; ++e) {
-        const size_t i = static_cast<size_t>(m) * E + e;
-        if (experts_->hot(m, e)) {
-          t[i] = experts_->card_blob(m, e, c);
-        } else {  // the pool's (flag 2): the route hands the handle to the pool, no kernel reads it
-          t[i] = reinterpret_cast<const uint8_t *>(common::IqExpertStore::handle(m, e));
-          cf[i] = 2;
+    if (layout.ep()) {
+      // A null entry excludes the pick from grouped XMX. Decode routes
+      // into this rank's contiguous range after global normalization.
+      std::vector<uint8_t> stage;
+      for (int m = 0; m < M; ++m) {
+        const size_t stride = experts_->layout(m).stride;
+        auto *base = static_cast<uint8_t *>(fab.alloc(c, layout.count() * stride));
+        K.mem.push_back(base);
+        const int batch = std::max<int>(1, (64u << 20) / stride);
+        stage.resize(batch * stride);
+        for (int i = 0; i < layout.count(); i += batch) {
+          const int n = std::min(batch, layout.count() - i);
+          for (int j = 0; j < n; ++j) {
+            const int e = layout.first(c) + i + j;
+            experts_->gather(m, e, layout.lane(c), stage.data() + j * stride);
+            t[static_cast<size_t>(m) * E + e] = base + (i + j) * stride;
+          }
+          q.memcpy(base + i * stride, stage.data(), n * stride).wait_and_throw();
         }
       }
+    } else {
+      for (int m = 0; m < M; ++m)
+        for (int e = 0; e < E; ++e) {
+          const size_t i = static_cast<size_t>(m) * E + e;
+          if (experts_->hot(m, e)) {
+            t[i] = experts_->card_blob(m, e, c);
+          } else {  // the pool's (flag 2): the route hands the handle to the pool, no kernel reads it
+            t[i] = reinterpret_cast<const uint8_t *>(common::IqExpertStore::handle(m, e));
+            cf[i] = 2;
+          }
+        }
+    }
     K.tab = static_cast<const uint8_t **>(fab.alloc(static_cast<size_t>(c), t.size() * 8));
     K.cold = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(c), std::max<size_t>(cf.size(), 4096)));
     K.mem.push_back(K.tab);
@@ -519,6 +604,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       w.cold = K.cold + static_cast<size_t>(m) * E;
       w.iq = experts_->layout(m);
     }
+  };
+  if (layout.ep()) {
+    each_card(nc_, load_card);
+    ls_.experts_s = since_s(load_start);
+  } else {
+    for (int c = 0; c < nc_; ++c) load_card(c);
   }
   setup_moe_cpu();
   if (opt.exchange.on) setup_exchange(rank);
@@ -824,7 +915,8 @@ void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf1
 }
 
 void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
-                                   bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity) {
+                                   bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity,
+                                   float *partial) {
   const auto &cs = csa.shape;
   const auto &role = cs.layers[static_cast<size_t>(l)];
   // Below top-k all indexers select the same ordered prefix. The candidate source
@@ -845,6 +937,17 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
   if (source) k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
   const k::CsaKv *src_kv = role.ratio > 0 ? &kv[static_cast<size_t>(role.kv_src)] : nullptr;
   const k::CsaSel *src_sel = role.ratio > 0 ? &selections[static_cast<size_t>(reuse ? cand : role.topk_src)] : nullptr;
+  if (partial) {
+    // Q and both output projections already hold only this card's heads. Slice
+    // the replicated sinks too. The prompt sum reads the projection in fp32
+    // and overwrites the local bf16 output before mHC reads it.
+    auto local = w;
+    local.sinks += c * csa.local.heads;
+    auto scratch = csc;
+    scratch.partial = partial;
+    k::csa_decode(q, csa.local, k::CsaTp{1, 0}, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    return;
+  }
   k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, csc, &pw, parity, output);
 }
 
@@ -924,8 +1027,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
       if (c == 0 && hits_ && (rows == 1 || seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
-      const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
-                                    cpu_on_ ? &cpu_link_[c] : nullptr);
+      const auto ev = S.moe.decode(q, c, m, rows, K.x, sc, K.mw, moe_parity_, K.y, cpu_on_ ? &cpu_link_[c] : nullptr);
       if (prun_ && c == 0) {
         prun_->moe.push_back(ev);
         part_mark(kPartMoe);
@@ -1147,7 +1249,7 @@ void Model::part_collect(int rows) {
   one.total = static_cast<double>(static_cast<int64_t>(t.back() - t.front())) * 1e-6;
   for (const auto &e : prun_->moe) {
     one.moe_route += span_ms(e.router) + span_ms(e.route);
-    one.moe_shared += span_ms(e.gate_up) + span_ms(e.down);
+    one.moe_shared += sets_->moe.layout.ep() ? span_ms(e.shared_gu) + span_ms(e.shared_down) : span_ms(e.gate_up) + span_ms(e.down);
     one.moe_cpu_wait += span_ms(e.cpu_wait);
     one.moe_combine += span_ms(e.combine);
   }
@@ -1267,7 +1369,7 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
   return st;
 }
 
-bool Model::expert_hot(int slot, int expert) const { return experts_->hot(slot, expert); }
+bool Model::expert_hot(int slot, int expert) const { return experts_->hot(slot, expert) || sets_->moe.layout.ep(); }
 
 // The table's drive reads (each row a 4 KiB direct read; 8 KiB at a page border is not counted) and the expert store's
 // background reads (the warm read and the prefetch).
@@ -1312,9 +1414,8 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
       if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads, as in a step
-      const auto e = k::moe_decode(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), rows, K.bx + m * slot,
-                                   S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.by + m * slot, 0, 0,
-                                   cpu_on_ ? &cpu_link_[c] : nullptr);
+      const auto e = S.moe.decode(fab_.compute(c), c, m, rows, K.bx + m * slot, sc, K.mw, moe_parity_, K.by + m * slot,
+                                  cpu_on_ ? &cpu_link_[c] : nullptr);
       if (c == 0) ev[static_cast<size_t>(m)] = e;
     }
     moe_parity_ ^= 1;

@@ -7,7 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 
-#include "xenithium/kernels/moe/moe_iq.hpp"  // IqType, iq_block_bytes (host-only header)
+#include "moe_layout.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
@@ -597,8 +597,8 @@ namespace {
 
 // ---------------------------------------------------------------- budget
 // Per-card bytes: TP over the cards for the attention heads and the vocab; the compressor, indexer,
-// router, mHC, n-gram add and the shared expert on every card; every routed expert as one card blob per card (an expert
-// is hot on both cards or cold on both), with the types of each layer from XIQ.json.
+// router, mHC, n-gram add and the shared expert on every card. Each rank
+// stores its own slice of its assigned experts, with types from XIQ.json.
 model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
   const int C = p.cards;
   // iq_tp_layout: a card's part of the inner size is whole super-blocks, or a part of one more (2 cards 4.5, 4 cards 2.25)
@@ -688,23 +688,27 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
         std::to_string(c_.kv_sources.size()) + " kv sources, bf16 rows of 640, every row on every card; + the 128-row windows of every layer");
   }
 
-  // Routed experts: one card blob per expert per card, types by layer from XIQ.json.
+  // The budget counts only the experts assigned to this rank.
+  const auto layout = MoeLayout::from_env(C, c_.experts, c_.moe_inter);
+  const int local = c_.experts / layout.groups();
   double expert_total = 0, blob_min = 0, blob_max = 0;
   for (int l = 0; l < c_.layers; ++l) {
     const LayerTypes &t = types[static_cast<size_t>(l)];
-    const kernels::IqBlobLayout lay = kernels::iq_tp_layout(c_.hidden, c_.moe_inter, C, xiq_type(t.gu, "", false), xiq_type(t.dn, "", true));
+    const kernels::IqBlobLayout lay = kernels::iq_tp_layout(c_.hidden, c_.moe_inter, layout.tp, xiq_type(t.gu, "", false), xiq_type(t.dn, "", true));
+    layout.check_types(lay);
     if (!kernels::iq_tp_down_runs(lay))
       xiq_fail("layer " + std::to_string(l) + ": down type '" + t.dn + "' runs on 4 cards only (no kernel for the " + std::to_string(lay.dn_nb()) +
                " super-blocks per card row of " + std::to_string(C) + " cards)");
     const double stride = static_cast<double>(lay.stride);
-    expert_total += stride * c_.experts;
+    expert_total += stride * local;
     blob_min = blob_min == 0 ? stride : std::min(blob_min, stride);
     blob_max = std::max(blob_max, stride);
   }
-  b.experts_per_card = static_cast<int64_t>(c_.layers) * c_.experts;
+  b.experts_per_card = static_cast<int64_t>(c_.layers) * local;
   b.expert_bytes = expert_total / static_cast<double>(b.experts_per_card);
   b.unique_experts = p.unique_experts > 0 ? p.unique_experts
                                           : c_.experts * (1.0 - std::pow(1.0 - static_cast<double>(c_.topk) / c_.experts, p.rows * p.seqs));
+  b.unique_experts /= layout.groups();
   b.expert_step_bytes = b.unique_experts * L * b.expert_bytes;
 
   double resident = 0, step = 0;
@@ -725,7 +729,9 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
   if (p.unique_experts <= 0)
     b.notes.push_back("unique experts per layer per step from independent routing (" + std::to_string(p.rows * p.seqs) +
                       " rows); real routing is correlated and touches fewer - pass a measured value to replace it");
-  if (b.hot_experts_fit < b.experts_per_card)
+  if (layout.ep())
+    b.notes.push_back("Expert parallelism requires all local experts in VRAM. The step estimate assumes balanced routing.");
+  else if (b.hot_experts_fit < b.experts_per_card)
     b.notes.push_back(std::to_string(b.experts_per_card - b.hot_experts_fit) + " experts stay cold (read from the GGUF page cache by the CPU pool)");
   b.notes.push_back("not modelled: activation scratch, mailboxes, the exchange spares (covered by the reserve)");
   return b;

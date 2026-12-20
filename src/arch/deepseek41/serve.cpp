@@ -9,7 +9,7 @@
 // For each request the server logs: the hit rate, the decode steps (tok/s, median, p90, the longest step), the drive MB
 // for each decode token, the exchange's copies and late boundaries, the CPU pool's counts, the anonymous memory and
 // MemAvailable. A thread logs MemAvailable every 10 s.
-#include "xenithium/arch/deepseek41/serve.hpp"
+#include "grouped_steps.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -130,10 +130,13 @@ class Backend final : public serve::Backend {
     const int chunk = o_.prefill_chunk > 0         ? o_.prefill_chunk
                       : m.prompt_group_rows() > 0 ? std::max(kDefaultPrefillChunk, m.prompt_group_rows())
                                                   : kDefaultPrefillChunk;
-    auto a = std::make_unique<StepAdapter<Model>>(m, chunk);
-    a->on_begin([this] { request_begin(); });
+    const int align = prompt_alignment(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts);
+    auto a = std::make_unique<GroupedSteps<Model>>(m, chunk, align);
+    if (align > 1)
+      std::fprintf(stderr, "server: grouped prefill during decode aligns to %d rows (set --prefill-chunk for latency control)\n", align);
+    a->steps.on_begin([this] { request_begin(); });
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
-    a->meter(meter_.get());
+    a->steps.meter(meter_.get());
     adapter_ = std::move(a);
     if (o_.slots != m.slots())
       std::fprintf(stderr, "server: --slots %d: arch deepseek41 holds 1..%d sequences, so %d slots (other requests wait in the queue)\n", o_.slots, kMaxSlots, m.slots());
