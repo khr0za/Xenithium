@@ -176,6 +176,7 @@ const char *ggml_type_name(GgmlType t) {
     case GgmlType::f64: return "f64";
     case GgmlType::iq1_m: return "iq1_m";
     case GgmlType::bf16: return "bf16";
+    case GgmlType::mxfp4: return "mxfp4";
   }
   return "?";
 }
@@ -186,6 +187,7 @@ int ggml_block_elems(GgmlType t) {
     case GgmlType::i32: case GgmlType::i64: case GgmlType::f64: return 1;
     case GgmlType::q4_0: case GgmlType::q4_1: case GgmlType::q5_0: case GgmlType::q5_1: case GgmlType::q8_0:
     case GgmlType::q8_1: case GgmlType::iq4_nl: return 32;
+    case GgmlType::mxfp4: return 32;
     case GgmlType::q2_k: case GgmlType::q3_k: case GgmlType::q4_k: case GgmlType::q5_k: case GgmlType::q6_k:
     case GgmlType::q8_k: case GgmlType::iq2_xxs: case GgmlType::iq2_xs: case GgmlType::iq3_xxs: case GgmlType::iq1_s:
     case GgmlType::iq3_s: case GgmlType::iq2_s: case GgmlType::iq4_xs: case GgmlType::iq1_m: return 256;
@@ -198,6 +200,7 @@ int ggml_block_bytes(GgmlType t) {
     case GgmlType::f32: return 4;
     case GgmlType::f16: return 2;
     case GgmlType::bf16: return 2;
+    case GgmlType::mxfp4: return 17;
     case GgmlType::i8: return 1;
     case GgmlType::i16: return 2;
     case GgmlType::i32: return 4;

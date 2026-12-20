@@ -3,6 +3,7 @@
 
 #include <vector>
 
+#include "attn.hpp"
 #include "layers.hpp"
 #include "moe.hpp"
 #include "xenithium/arch/deepseek4/model.hpp"
@@ -24,9 +25,9 @@ struct Model::Card {
   bf16 *y = nullptr;
   kernels::MhcMix *mix = nullptr;
   kernels::MhcScratch hsc;
-  int32_t *seg = nullptr;
+  std::unique_ptr<DeviceAttn> d_attn;
   uint32_t *err = nullptr;
-  float *zero_bias = nullptr;  // [experts] zero bias for hash-routed layers (< hash_layers)
+  float *hash_bias = nullptr;
   kernels::PairWire pw;
   kernels::MoeScratch msc;
   kernels::MoeWire mw;

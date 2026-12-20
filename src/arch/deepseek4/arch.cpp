@@ -1,6 +1,7 @@
 #include "xenithium/arch/deepseek4/arch.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <map>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/load/dense_layout.hpp"
 
 namespace xenithium::arch::deepseek4 {
 
@@ -19,38 +21,22 @@ namespace {
 
 [[noreturn]] void invariant(const std::string &what) { throw std::runtime_error("deepseek4 config: " + what); }
 
-int as_int(int64_t v, const char *key) {
-  if (v < 0 || v > (1ll << 31) - 1) invariant(std::string(key) + " out of range");
-  return static_cast<int>(v);
-}
-
-std::vector<int> as_ints(const std::vector<int64_t> &v, const char *key) {
-  std::vector<int> out;
-  for (const int64_t x : v) out.push_back(as_int(x, key));
-  return out;
-}
-
 constexpr int kLayers = 43;
-constexpr int kMaxExperts = 1024, kMaxTopk = 16;
+constexpr int kHidden = 4096, kExperts = 256, kInter = 2048, kTopk = 6;
 
 }  // namespace
 
 int64_t slot_state_bytes(const Config &c, int64_t context) {
-  const int64_t lat = kernels::kCsaLat, idx = kIdxDim;
-  int64_t bytes = static_cast<int64_t>(c.layers) * kSlotRing * lat * 2;
+  if (context < 1 || context > c.max_position_embeddings) invariant("context outside max_position_embeddings");
+  const int64_t lat = c.head_dim;
+  int64_t bytes = static_cast<int64_t>(c.layers) * c.window * lat * 2;
   for (int l = 0; l < c.layers; ++l) {
     const int r = c.ratio_of(l);
-    if (r == 0) continue;
-    const int64_t pages = (context / r + kSlotPage - 1) / kSlotPage;
-    if (r == kCsaRatio) {
-      // Overlap CSA (ratio 4): compressed KV latents (512) + LID indexer keys (128), plus overlap buffers
-      bytes += pages * kSlotPage * (lat + idx) * 2;
-      bytes += static_cast<int64_t>(2 * kCsaRatio) * (2 * lat + 2 * idx) * 4;
-    } else if (r == kHcaRatio) {
-      // HCA (ratio 128): compressed KV latents (512) + open block buffer (128 x 2 x 512 fp32)
-      bytes += pages * kSlotPage * lat * 2;
-      bytes += static_cast<int64_t>(kHcaRatio) * 2 * lat * 4;
-    }
+    if (!r) continue;
+    const int64_t width = lat + (r == kCsaRatio ? c.idx_dim : 0);
+    bytes += context / r * width * 2;
+    // Two FP32 streams (KV and gating). Overlap CSA keeps the previous block as well.
+    bytes += 2 * 4 * r * width * (r == kCsaRatio ? 4 : 1);
   }
   return bytes;
 }
@@ -84,89 +70,69 @@ kernels::CsaRope Config::rope_comp() const {
                                 static_cast<float>(yarn_beta_slow), yarn_orig_ctx);
 }
 
-Config Config::parse(const ModelConfig &mc) {
-  const json::Value &t = mc.text();
-  Config c;
-  if (mc.model_type() != "deepseek4") invariant("model_type '" + mc.model_type() + "' (want deepseek4)");
-  auto I = [&](const char *key) { return as_int(ModelConfig::need_int(t, key), key); };
-  auto N = [&](const char *key) { return ModelConfig::need_num(t, key); };
-  auto V = [&](const char *key) { return as_ints(ModelConfig::need_ints(t, key), key); };
-  c.hidden = I("hidden_size");
-  c.vocab = ModelConfig::need_int(t, "vocab_size");
-  c.layers = I("num_hidden_layers");
-  c.rms_eps = N("rms_norm_eps");
-  c.experts = I("n_routed_experts");
-  c.topk = I("num_experts_per_tok");
-  c.moe_inter = I("moe_intermediate_size");
-  c.shared_experts = I("n_shared_experts");
-  c.hash_layers = I("hash_layer_count");
-  c.route_scale = N("routed_scaling_factor");
-  c.route_floor = N("router_norm_floor");
-  const std::string score = ModelConfig::need_str(t, "router_score");
-  c.act_clamp = N("swiglu_clamp");
-  c.hc = I("hc_mult");
-  c.hc_sinkhorn = I("hc_sinkhorn_iters");
-  c.hc_eps = N("hc_eps");
-  c.hc_lag_pre = ModelConfig::need_bool(t, "hc_lag_pre");
-  c.heads = I("num_attention_heads");
-  c.head_dim = I("head_dim");
-  c.q_rank = I("q_lora_rank");
-  c.o_groups = I("o_groups");
-  c.o_rank = I("o_lora_rank");
-  c.window = I("sliding_window");
-  c.rope_dims = I("rope_dims");
-  c.rope_base = N("rope_base");
-  c.comp_rope_base = N("compress_rope_base");
-  c.yarn_factor = N("yarn_factor");
-  c.yarn_orig_ctx = I("yarn_original_context");
-  c.yarn_beta_fast = N("yarn_beta_fast");
-  c.yarn_beta_slow = N("yarn_beta_slow");
-  c.ratios = V("compress_ratios");
-  c.idx_heads = I("index_n_heads");
-  c.idx_dim = I("index_head_dim");
-  c.idx_topk = I("index_topk");
-  c.bos = ModelConfig::need_int(t, "bos_token_id");
-  c.eos = ModelConfig::need_int(t, "eos_token_id");
+Config Config::parse(const ModelConfig &mc) { return parse(mc.root()); }
 
-  if (c.layers != kLayers) invariant("num_hidden_layers " + std::to_string(c.layers) + " (this build serves the 43 trunk layers)");
-  if (c.hidden <= 0 || c.hidden % 256) invariant("hidden_size " + std::to_string(c.hidden) + " is not a multiple of 256");
-  if (c.vocab <= 0 || c.vocab % 32) invariant("vocab_size " + std::to_string(c.vocab) + " (want a multiple of 32)");
-  if (!(c.rms_eps > 0)) invariant("rms_norm_eps must be > 0");
-  if (c.moe_inter <= 0 || c.moe_inter % 256) invariant("moe_intermediate_size " + std::to_string(c.moe_inter) + " is not a multiple of 256");
-  if (c.experts < 1 || c.experts > kMaxExperts) invariant("n_routed_experts " + std::to_string(c.experts) + " (want 1..1024)");
-  if (c.topk < 1 || c.topk > kMaxTopk || c.topk > c.experts) invariant("num_experts_per_tok " + std::to_string(c.topk) + " (want 1..16, <= n_routed_experts)");
-  if (c.shared_experts != 1) invariant("n_shared_experts " + std::to_string(c.shared_experts) + " (want 1)");
-  if (c.hash_layers < 0 || c.hash_layers > c.layers) invariant("hash_layer_count " + std::to_string(c.hash_layers) + " out of range");
-  if (!(c.route_scale > 0)) invariant("routed_scaling_factor must be > 0");
-  if (!(c.route_floor > 0)) invariant("router_norm_floor must be > 0");
-  if (score != "sqrt_softplus") invariant("router_score '" + score + "' (want sqrt_softplus)");
-  if (!(c.act_clamp > 0)) invariant("swiglu_clamp must be > 0");
-  if (c.hc != 4) invariant("hc_mult " + std::to_string(c.hc) + " (want 4)");
-  if (c.hc_sinkhorn < 1) invariant("hc_sinkhorn_iters must be >= 1");
-  if (!(c.hc_eps > 0)) invariant("hc_eps must be > 0");
-  if (c.hc_lag_pre) invariant("hc_lag_pre true (DeepSeek-V4-0731 uses standard non-lagged mHC + output_hc head)");
-  if (c.heads < 2 * kernels::kCsaHeadGroup || c.heads % (2 * kernels::kCsaHeadGroup))
-    invariant("num_attention_heads " + std::to_string(c.heads) + " (want a multiple of 16)");
-  if (c.head_dim != kernels::kCsaLat) invariant("head_dim " + std::to_string(c.head_dim) + " (want 512)");
-  if (c.window != kernels::kCsaWin) invariant("sliding_window " + std::to_string(c.window) + " (want 128)");
-  if (c.rope_dims != kernels::kCsaRot) invariant("rope_dims " + std::to_string(c.rope_dims) + " (want 64)");
-  if (c.o_groups * kernels::kCsaHeadGroup != c.heads) invariant("o_groups " + std::to_string(c.o_groups) + " (want num_attention_heads / 8)");
-  if (c.q_rank <= 0 || c.q_rank % 16) invariant("q_lora_rank " + std::to_string(c.q_rank) + " is not a multiple of 16");
-  if (c.o_rank <= 0 || c.o_rank % 16) invariant("o_lora_rank " + std::to_string(c.o_rank) + " is not a multiple of 16");
-  if (!(c.rope_base > 0) || !(c.comp_rope_base > 0)) invariant("rope_base and compress_rope_base must be > 0");
-  if (!(c.yarn_factor >= 1) || c.yarn_orig_ctx < 1) invariant("yarn_factor must be >= 1 and yarn_original_context >= 1");
-  if (static_cast<int>(c.ratios.size()) != c.layers)
-    invariant("compress_ratios has " + std::to_string(c.ratios.size()) + " entries (want " + std::to_string(c.layers) + ")");
+Config Config::parse(const json::Value &root) {
+  if (ModelConfig::need_str(root, "model_type") != "deepseek4") invariant("model_type must be deepseek4");
+  const auto *text_config = root.get_object("text_config");
+  const auto &t = text_config ? *text_config : root;
+  // The device kernels and the hash router implement the Flash-0731 geometry only.
+  auto integer = [&](const char *key, int expected) {
+    const auto n = ModelConfig::need_int(t, key);
+    if (n != expected) invariant(std::string(key) + " " + std::to_string(n) + " (want " + std::to_string(expected) + ")");
+    return expected;
+  };
+  auto number = [&](const char *key, float expected) {
+    const double n = ModelConfig::need_num(t, key);
+    if (static_cast<float>(n) != expected) invariant(std::string(key) + " does not match DeepSeek-V4-Flash-0731");
+    return n;
+  };
+  Config c;
+  c.hidden = integer("hidden_size", kHidden);
+  c.vocab = integer("vocab_size", 129280);
+  c.layers = integer("num_hidden_layers", kLayers);
+  c.max_position_embeddings = integer("max_position_embeddings", 1048576);
+  c.rms_eps = number("rms_norm_eps", 1e-6f);
+  c.experts = integer("n_routed_experts", kExperts);
+  c.topk = integer("num_experts_per_tok", kTopk);
+  c.moe_inter = integer("moe_intermediate_size", kInter);
+  c.shared_experts = integer("n_shared_experts", 1);
+  c.hash_layers = integer("hash_layer_count", 3);
+  c.route_scale = number("routed_scaling_factor", 1.5f);
+  c.route_floor = number("router_norm_floor", 1e-20f);
+  if (ModelConfig::need_str(t, "router_score") != "sqrt_softplus") invariant("router_score must be sqrt_softplus");
+  c.act_clamp = number("swiglu_clamp", 10.f);
+  c.hc = integer("hc_mult", 4);
+  c.hc_sinkhorn = integer("hc_sinkhorn_iters", 20);
+  c.hc_eps = number("hc_eps", 1e-6f);
+  c.hc_lag_pre = ModelConfig::need_bool(t, "hc_lag_pre");
+  if (c.hc_lag_pre) invariant("hc_lag_pre must be false");
+  c.heads = integer("num_attention_heads", 64);
+  c.kv_heads = integer("num_key_value_heads", 1);
+  c.head_dim = integer("head_dim", kernels::kCsaLat);
+  c.q_rank = integer("q_lora_rank", 1024);
+  c.o_groups = integer("o_groups", c.heads / kernels::kCsaHeadGroup);
+  c.o_rank = integer("o_lora_rank", 1024);
+  c.window = integer("sliding_window", kernels::kCsaWin);
+  c.rope_dims = integer("rope_dims", kernels::kCsaRot);
+  c.rope_base = number("rope_base", 10000.f);
+  c.comp_rope_base = number("compress_rope_base", 160000.f);
+  c.yarn_factor = number("yarn_factor", 16.f);
+  c.yarn_orig_ctx = integer("yarn_original_context", 65536);
+  c.yarn_beta_fast = number("yarn_beta_fast", 32.f);
+  c.yarn_beta_slow = number("yarn_beta_slow", 1.f);
+  const auto ratios = ModelConfig::need_ints(t, "compress_ratios");
+  if (ratios.size() != kLayers) invariant("compress_ratios must have 43 entries");
   for (int l = 0; l < c.layers; ++l) {
-    const int r = c.ratios[static_cast<size_t>(l)];
-    if (r != 0 && r != kCsaRatio && r != kHcaRatio)
-      invariant("compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) + " (want 0, 4, or 128)");
+    const int expected = l < 2 ? 0 : (l % 2 ? kHcaRatio : kCsaRatio);
+    if (ratios[l] != expected) invariant("compress_ratios[" + std::to_string(l) + "] must be " + std::to_string(expected));
+    c.ratios.push_back(expected);
   }
-  if (c.idx_heads != kIdxHeads) invariant("index_n_heads " + std::to_string(c.idx_heads) + " (want 64)");
-  if (c.idx_dim != kIdxDim) invariant("index_head_dim " + std::to_string(c.idx_dim) + " (want 128)");
-  if (c.idx_topk < 1) invariant("index_topk must be >= 1");
-  for (const auto &[key, id] : {std::pair<const char *, int64_t>{"bos_token_id", c.bos}, {"eos_token_id", c.eos}})
-    if (id < 0 || id >= c.vocab) invariant(std::string(key) + " " + std::to_string(id) + " is outside the vocabulary");
+  c.idx_heads = integer("index_n_heads", kIdxHeads);
+  c.idx_dim = integer("index_head_dim", kIdxDim);
+  c.idx_topk = integer("index_topk", 512);
+  c.bos = integer("bos_token_id", 0);
+  c.eos = integer("eos_token_id", 1);
   return c;
 }
 
@@ -185,71 +151,96 @@ json::Value read_xiq(const std::string &dir) {
   return root;
 }
 
-int64_t xiq_int(const json::Value &o, const std::string &key, const std::string &where) {
-  const json::Value *x = o.get(key);
-  if (!x || !x->is_number() || !x->is_int()) xiq_fail(where + "key '" + key + "' missing or not an integer");
-  return static_cast<int64_t>(x->num);
+int64_t xiq_int(const json::Value &o, const char *key, const std::string &where) {
+  const auto *x = o.get(key);
+  if (!x || !x->is_int()) xiq_fail(where + key + " is missing or not an integer");
+  int64_t n = 0;
+  const auto result = std::from_chars(x->str.data(), x->str.data() + x->str.size(), n);
+  if (result.ec != std::errc{} || n < 0) xiq_fail(where + key + " out of range");
+  return n;
 }
 
-// TODO(deepseek4-mxfp4): DeepSeek-V4-Flash-0731-UD-Q4_K_XL stores routed experts as MXFP4 (ggml type 39, 17 B / 32 w).
-// Adding IqType::mxfp4 + ESIMD/CPU dequant kernels (or repacking MXFP4 -> IQ4_XS/Q4_K at pack time) enables loading it.
+// These are the gate/up and down dispatch sets of moe_iq.cpp, respectively.
 kernels::IqType xiq_type(const std::string &s, const std::string &where, bool down) {
   using kernels::IqType;
+  if (s == "mxfp4") return IqType::mxfp4;
   if (s == "iq1_m") return IqType::iq1_m;
   if (s == "iq1_s") return IqType::iq1_s;
   if (s == "iq2_xxs") return IqType::iq2_xxs;
   if (s == "iq2_xs") return IqType::iq2_xs;
+  if (s == "iq2_s" && !down) return IqType::iq2_s;
+  if (s == "iq3_xxs" && down) return IqType::iq3_xxs;
   if (s == "iq3_s" && !down) return IqType::iq3_s;
   if (s == "iq4_xs") return IqType::iq4_xs;
   if (s == "q4_k") return IqType::q4_k;
   if (s == "q6_k" && down) return IqType::q6_k;
-  if (s == "mxfp4")
-    xiq_fail(where + "type 'mxfp4' needs MXFP4 MoE kernels (ggml type 39, 17 B / 32 weights) or repack to IQ4_XS/Q4_K");
-  xiq_fail(where + "type '" + s + "' (supported: iq1_m, iq1_s, iq2_xxs, iq2_xs, iq4_xs, q4_k, and " +
-           (down ? "q6_k for down)" : "iq3_s for gate and up)"));
+  xiq_fail(where + "unsupported " + (down ? "down" : "gate/up") + " type '" + s + "'");
 }
 
 }  // namespace
 
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers) {
   const json::Value root = read_xiq(dir);
-  const json::Value *arr = root.get("layers");
-  if (!arr || !arr->is_array()) xiq_fail("key 'layers' missing or not an array");
-  std::vector<LayerTypes> out(static_cast<size_t>(layers));
-  std::vector<bool> seen(static_cast<size_t>(layers), false);
-  for (const json::Value &e : arr->arr) {
-    const int l = static_cast<int>(xiq_int(e, "layer", "layers[]: "));
-    const std::string where = "layer " + std::to_string(l) + ": ";
-    if (l < 0 || l >= layers) xiq_fail(where + "outside the trunk");
-    if (seen[static_cast<size_t>(l)]) xiq_fail(where + "listed twice");
-    seen[static_cast<size_t>(l)] = true;
-    const json::Value *gu = e.get("gu"), *dn = e.get("dn");
-    if (!gu || !gu->is_string() || !dn || !dn->is_string()) xiq_fail(where + "key 'gu' or 'dn' missing or not a string");
-    (void)xiq_type(gu->str, where, false);
-    (void)xiq_type(dn->str, where, true);
-    out[static_cast<size_t>(l)] = {gu->str, dn->str};
+  const std::string *fmt = root.get_string("format");
+  if (!fmt || *fmt != "XIQ1") xiq_fail("format must be XIQ1");
+  for (const auto &[key, expected] : {std::pair{"first_layer", 0}, {"hidden", kHidden}, {"inter", kInter},
+                                      {"experts", kExperts}, {"topk", kTopk}})
+    if (xiq_int(root, key, "") != expected) xiq_fail(std::string(key) + " must be " + std::to_string(expected));
+
+  struct Shard {
+    int64_t size;
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+  };
+  std::map<std::string, Shard> shards;
+  const auto *files = root.get_array("shards");
+  if (!files || files->arr.empty()) xiq_fail("missing or empty shards");
+  for (const auto &f : files->arr) {
+    const auto *file = f.get_string("file");
+    if (!file || file->empty()) xiq_fail("missing shard file");
+    const int64_t size = xiq_int(f, "size", *file + " ");
+    xiq_int(f, "mtime", *file + " ");
+    if (!shards.emplace(*file, Shard{size, {}}).second) xiq_fail("duplicate shard " + *file);
   }
-  for (int l = 0; l < layers; ++l)
-    if (!seen[static_cast<size_t>(l)]) xiq_fail("layer " + std::to_string(l) + " is not listed");
+
+  const auto *arr = root.get_array("layers");
+  if (!arr || layers != kLayers || arr->arr.size() != kLayers) xiq_fail("expected 43 layers");
+  std::vector<LayerTypes> out(kLayers);
+  for (const auto &e : arr->arr) {
+    const int64_t l = xiq_int(e, "layer", "layers[]: ");
+    const std::string where = "layer " + std::to_string(l) + ": ";
+    if (l >= kLayers || xiq_int(e, "m", where) != l) xiq_fail(where + "invalid layer or slot");
+    if (!out[l].gu.empty()) xiq_fail(where + "listed twice");
+    const auto *gu = e.get_string("gu"), *dn = e.get_string("dn");
+    if (!gu || !dn) xiq_fail(where + "missing gu or dn type");
+    const auto gate_up = xiq_type(*gu, where, false);
+    const auto down = xiq_type(*dn, where, true);
+    auto part = [&](const char *name, kernels::IqType type) {
+      const std::string id = where + name + " ";
+      const auto *p = e.get_object(name);
+      const auto *file = p ? p->get_string("file") : nullptr;
+      if (!file || !shards.contains(*file)) xiq_fail(id + "references an unknown shard");
+      auto &shard = shards.at(*file);
+      const int64_t offset = xiq_int(*p, "offset", id), bytes = xiq_int(*p, "bytes", id);
+      constexpr int64_t blocks = int64_t{kExperts} * kHidden * kInter / 256;
+      if (bytes != blocks * kernels::iq_block_bytes(type)) xiq_fail(id + "bytes disagree with the quantization type");
+      if (offset > shard.size - bytes) xiq_fail(id + "extends past its shard");
+      shard.ranges.emplace_back(offset, offset + bytes);
+    };
+    part("gate", gate_up);
+    part("up", gate_up);
+    part("down", down);
+    out[l] = {*gu, *dn};
+  }
+  for (auto &[path, shard] : shards) {
+    auto &ranges = shard.ranges;
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i)
+      if (ranges[i].first < ranges[i - 1].second) xiq_fail("overlapping expert ranges in " + path);
+  }
   return out;
 }
 
 namespace {
-
-bool eat(std::string_view &s, std::string_view p) {
-  if (s.substr(0, p.size()) != p) return false;
-  s.remove_prefix(p.size());
-  return true;
-}
-
-int eat_int(std::string_view &s) {
-  int v = 0;
-  size_t i = 0;
-  while (i < s.size() && i < 6 && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
-  if (i == 0) return -1;
-  s.remove_prefix(i);
-  return v;
-}
 
 std::string fmt_shape(const std::vector<int64_t> &v) {
   std::string s = "[";
@@ -257,22 +248,82 @@ std::string fmt_shape(const std::vector<int64_t> &v) {
   return s + "]";
 }
 
-struct Want {
-  std::string rest;
-  Component comp;
-  DType dtype;
-  std::vector<int64_t> shape;
-};
+}  // namespace
 
-bool is_expert_rest(std::string_view rest) {
-  return rest == "ffn_gate_exps.weight" || rest == "ffn_up_exps.weight" || rest == "ffn_down_exps.weight";
+std::vector<TensorSpec> tensor_specs(const Config &c) {
+  std::vector<TensorSpec> out = {{"token_embd.weight", Component::embedding, DType::bf16, {c.vocab, c.hidden}},
+            {"output.weight", Component::lm_head, DType::bf16, {c.vocab, c.hidden}},
+            {"output_norm.weight", Component::norm, DType::f32, {c.hidden}},
+            {"output_hc_fn.weight", Component::hyper_connection, DType::bf16, {c.hc, c.hc_width()}},
+            {"output_hc_base.weight", Component::hyper_connection, DType::f32, {c.hc}},
+            {"output_hc_scale.weight", Component::hyper_connection, DType::f32, {1}}};
+  for (int l = 0; l < c.layers; ++l) {
+    const auto A = Component::attention;
+    const DType bf = DType::bf16, f32 = DType::f32;
+    const int64_t H = c.hidden, D = c.head_dim, R = c.q_rank, IH = c.idx_heads, ID = c.idx_dim;
+    std::vector<TensorSpec> w = {
+        {"attn_norm.weight", Component::norm, f32, {H}},
+        {"ffn_norm.weight", Component::norm, f32, {H}},
+    };
+    for (const char *hc : {"hc_attn_", "hc_ffn_"}) {
+      const std::string p = hc;
+      w.push_back({p + "fn.weight", Component::hyper_connection, bf, {c.hc_mixes(), c.hc_width()}});
+      w.push_back({p + "base.weight", Component::hyper_connection, f32, {c.hc_mixes()}});
+      w.push_back({p + "scale.weight", Component::hyper_connection, f32, {3}});
+    }
+    for (const TensorSpec &x : std::initializer_list<TensorSpec>{
+             {"attn_q_a.weight", A, bf, {R, H}},
+             {"attn_q_a_norm.weight", A, f32, {R}},
+             {"attn_q_b.weight", A, bf, {c.q_width(), R}},
+             {"attn_kv.weight", A, bf, {D, H}},
+             {"attn_kv_a_norm.weight", A, f32, {D}},
+             {"attn_sinks.weight", A, f32, {c.heads}},
+             {"attn_output_a.weight", A, bf, {c.o_width(), kernels::kCsaHeadGroup * D}},
+             {"attn_output_b.weight", A, bf, {H, c.o_width()}},
+         })
+      w.push_back(x);
+    const int ratio = c.ratio_of(l);
+    if (ratio != 0) {
+      const int64_t coff = ratio == kCsaRatio ? 2 : 1;
+      w.push_back({"attn_compressor_kv.weight", A, bf, {coff * D, H}});
+      w.push_back({"attn_compressor_gate.weight", A, bf, {coff * D, H}});
+      w.push_back({"attn_compressor_ape.weight", A, f32, {ratio, coff * D}});
+      w.push_back({"attn_compressor_norm.weight", A, f32, {D}});
+      if (ratio == kCsaRatio) {
+        w.push_back({"indexer.attn_q_b.weight", A, bf, {IH * ID, R}});
+        w.push_back({"indexer.proj.weight", A, bf, {IH, H}});
+        w.push_back({"indexer_compressor_kv.weight", A, bf, {2 * ID, H}});
+        w.push_back({"indexer_compressor_gate.weight", A, bf, {2 * ID, H}});
+        w.push_back({"indexer_compressor_ape.weight", A, f32, {ratio, 2 * ID}});
+        w.push_back({"indexer_compressor_norm.weight", A, f32, {ID}});
+      }
+    }
+    const int64_t S = c.shared_inter();
+    w.push_back({"ffn_gate_inp.weight", Component::router, bf, {c.experts, H}});
+    if (c.is_hash_layer(l)) w.push_back({"ffn_gate_tid2eid.weight", Component::router, DType::i32, {c.vocab, c.topk}});
+    else w.push_back({"exp_probs_b.bias", Component::router, f32, {c.experts}});
+    w.push_back({"ffn_gate_shexp.weight", Component::shared_expert, bf, {S, H}});
+    w.push_back({"ffn_up_shexp.weight", Component::shared_expert, bf, {S, H}});
+    w.push_back({"ffn_down_shexp.weight", Component::shared_expert, bf, {H, S}});
+    for (auto &t : w) {
+      t.name = block_name(l, t.name);
+      t.layer = l;
+      out.push_back(std::move(t));
+    }
+  }
+  return out;
 }
 
-constexpr std::string_view kVlBias = "exp_probs_b_vl.bias";
+namespace {
 
 class Deepseek4 final : public model::Arch {
  public:
-  explicit Deepseek4(Config c) : c_(std::move(c)) {}
+  explicit Deepseek4(Config c) : c_(std::move(c)), tensors_(tensor_specs(c_)) {
+    for (const auto &t : tensors_) roles_.emplace(t.name, model::TensorRole{t.comp, t.layer, -1});
+    for (int l = 0; l < c_.layers; ++l)
+      for (const char *name : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+        roles_.emplace(block_name(l, name), model::TensorRole{Component::routed_experts, l, -1});
+  }
 
   std::string_view id() const override { return "deepseek4"; }
 
@@ -296,126 +347,29 @@ class Deepseek4 final : public model::Arch {
     return o.str();
   }
 
-  std::vector<Want> block_tensors(int l) const {
-    const auto A = Component::attention;
-    const DType bf = DType::bf16, f32 = DType::f32;
-    const int64_t H = c_.hidden, D = c_.head_dim, R = c_.q_rank, IH = c_.idx_heads, ID = c_.idx_dim;
-    std::vector<Want> w = {
-        {"attn_norm.weight", Component::norm, f32, {H}},
-        {"ffn_norm.weight", Component::norm, f32, {H}},
-    };
-    for (const char *hc : {"hc_attn_", "hc_ffn_"}) {
-      const std::string p = hc;
-      w.push_back({p + "fn.weight", Component::hyper_connection, bf, {c_.hc_mixes(), c_.hc_width()}});
-      w.push_back({p + "base.weight", Component::hyper_connection, f32, {c_.hc_mixes()}});
-      w.push_back({p + "scale.weight", Component::hyper_connection, f32, {3}});
-    }
-    for (const Want &x : std::initializer_list<Want>{
-             {"attn_q_a.weight", A, bf, {R, H}},
-             {"attn_q_a_norm.weight", A, f32, {R}},
-             {"attn_q_b.weight", A, bf, {c_.q_width(), R}},
-             {"attn_kv.weight", A, bf, {D, H}},
-             {"attn_kv_a_norm.weight", A, f32, {D}},
-             {"attn_sinks.weight", A, f32, {c_.heads}},
-             {"attn_output_a.weight", A, bf, {c_.o_width(), kernels::kCsaHeadGroup * D}},
-             {"attn_output_b.weight", A, bf, {H, c_.o_width()}},
-         })
-      w.push_back(x);
-    const int ratio = c_.ratio_of(l);
-    if (ratio != 0) {
-      const int64_t coff = ratio == kCsaRatio ? 2 : 1;
-      w.push_back({"attn_compressor_kv.weight", A, bf, {coff * D, H}});
-      w.push_back({"attn_compressor_gate.weight", A, bf, {coff * D, H}});
-      w.push_back({"attn_compressor_ape.weight", A, f32, {ratio, coff * D}});
-      w.push_back({"attn_compressor_norm.weight", A, f32, {D}});
-      if (ratio == kCsaRatio) {
-        w.push_back({"indexer.attn_q_b.weight", A, bf, {IH * ID, R}});
-        w.push_back({"indexer.proj.weight", A, bf, {IH, H}});
-        w.push_back({"indexer_compressor_kv.weight", A, bf, {2 * ID, H}});
-        w.push_back({"indexer_compressor_gate.weight", A, bf, {2 * ID, H}});
-        w.push_back({"indexer_compressor_ape.weight", A, f32, {ratio, 2 * ID}});
-        w.push_back({"indexer_compressor_norm.weight", A, f32, {ID}});
-      }
-    }
-    const int64_t S = c_.shared_inter();
-    w.push_back({"ffn_gate_inp.weight", Component::router, bf, {c_.experts, H}});
-    if (c_.is_hash_layer(l)) w.push_back({"ffn_gate_tid2eid.weight", Component::router, DType::i32, {c_.vocab, c_.topk}});
-    else w.push_back({"exp_probs_b.bias", Component::router, f32, {c_.experts}});
-    w.push_back({"ffn_gate_shexp.weight", Component::shared_expert, bf, {S, H}});
-    w.push_back({"ffn_up_shexp.weight", Component::shared_expert, bf, {S, H}});
-    w.push_back({"ffn_down_shexp.weight", Component::shared_expert, bf, {H, S}});
-    return w;
-  }
-
-  std::vector<Want> global_tensors() const {
-    return {{"token_embd.weight", Component::embedding, DType::bf16, {c_.vocab, c_.hidden}},
-            {"output.weight", Component::lm_head, DType::bf16, {c_.vocab, c_.hidden}},
-            {"output_norm.weight", Component::norm, DType::f32, {c_.hidden}},
-            {"output_hc_fn.weight", Component::hyper_connection, DType::bf16, {c_.hc, c_.hc_width()}},
-            {"output_hc_base.weight", Component::hyper_connection, DType::f32, {c_.hc}},
-            {"output_hc_scale.weight", Component::hyper_connection, DType::f32, {1}}};
-  }
-
   model::TensorRole classify(std::string_view name) const override {
-    for (const Want &g : global_tensors())
-      if (name == g.rest) return {g.comp, -1, -1};
-    std::string_view s = name;
-    if (!eat(s, "blk.")) return {};
-    const int l = eat_int(s);
-    if (l < 0 || !eat(s, ".") || l >= c_.layers) return {};
-    if (is_expert_rest(s)) return {Component::routed_experts, l, -1};
-    if (s == kVlBias) return {Component::router, l, -1};
-    for (const Want &w : block_tensors(l))
-      if (s == w.rest) return {w.comp, l, -1};
-    return {Component::other, l, -1};
+    const auto it = roles_.find(name);
+    return it == roles_.end() ? model::TensorRole{} : it->second;
   }
 
-  std::vector<std::string> validate(const model::Checkpoint &ck, std::vector<std::string> *warnings) const override {
+  std::vector<std::string> validate(const model::Checkpoint &ck, std::vector<std::string> *) const override {
     std::vector<std::string> bad;
-    auto want = [&](const std::string &name, const Want &w) {
-      const model::TensorInfo *t = ck.find(name);
-      if (!t) {
-        bad.push_back("missing " + name);
-        return;
-      }
-      if (t->dtype != w.dtype || t->shape != w.shape)
-        bad.push_back(name + ": " + t->dtype_str + " " + fmt_shape(t->shape) + ", want " + std::string(model::dtype_name(w.dtype)) + " " + fmt_shape(w.shape));
-    };
-    for (const Want &g : global_tensors()) want(g.rest, g);
-    for (int l = 0; l < c_.layers; ++l)
-      for (const Want &w : block_tensors(l)) want(block_name(l, w.rest), w);
-
+    for (const auto &w : tensors_) {
+      const model::TensorInfo *t = ck.find(w.name);
+      if (!t) bad.push_back("missing " + w.name);
+      else if (t->dtype != w.dtype || t->shape != w.shape)
+        bad.push_back(w.name + ": " + t->dtype_str + " " + fmt_shape(t->shape) + ", want " +
+                      std::string(model::dtype_name(w.dtype)) + " " + fmt_shape(w.shape));
+    }
+    for (const auto &t : ck.tensors()) {
+      const auto comp = classify(t.name).comp;
+      if (comp == Component::other || comp == Component::routed_experts) bad.push_back("unexpected trunk tensor " + t.name);
+    }
     try {
-      const json::Value root = read_xiq(ck.dir());
-      const std::pair<const char *, int64_t> keys[] = {{"hidden", c_.hidden}, {"inter", c_.moe_inter}, {"experts", c_.experts}, {"topk", c_.topk}};
-      for (const auto &[key, v] : keys) {
-        const json::Value *x = root.get(key);
-        if (!x || !x->is_number() || !x->is_int()) bad.push_back(std::string(kXiqManifest) + ": key '" + key + "' missing or not an integer");
-        else if (static_cast<int64_t>(x->num) != v)
-          bad.push_back(std::string(kXiqManifest) + ": " + key + " " + x->str + ", config.json says " + std::to_string(v));
-      }
       (void)read_layer_types(ck.dir(), c_.layers);
     } catch (const std::exception &e) {
       bad.push_back(e.what());
     }
-
-    size_t other = 0, experts = 0, vl = 0;
-    std::map<std::string, int> other_names;
-    for (const auto &t : ck.tensors()) {
-      const auto role = classify(t.name);
-      if (role.comp == Component::routed_experts) ++experts;
-      if (t.name.size() > kVlBias.size() && t.name.compare(t.name.size() - kVlBias.size(), kVlBias.size(), kVlBias) == 0) ++vl;
-      if (role.comp == Component::other) {
-        ++other;
-        if (other_names.size() < 8) other_names[t.name] = 1;
-      }
-    }
-    if (warnings) {
-      if (experts) warnings->push_back(std::to_string(experts) + " routed-expert tensors in the safetensors: not read (loaded from " + kXiqManifest + ")");
-      if (vl) warnings->push_back(std::to_string(vl) + " image-token router biases (exp_probs_b_vl): not loaded");
-    }
-    for (const auto &kv : other_names) bad.push_back("unclassified tensor " + kv.first);
-    if (other > other_names.size()) bad.push_back("... " + std::to_string(other - other_names.size()) + " more unclassified");
     return bad;
   }
 
@@ -425,7 +379,10 @@ class Deepseek4 final : public model::Arch {
     return deepseek4::dense_plan(c_, ck, p);
   }
 
+ private:
   Config c_;
+  std::vector<TensorSpec> tensors_;
+  std::map<std::string, model::TensorRole, std::less<>> roles_;
 };
 
 }  // namespace

@@ -20,9 +20,6 @@ struct MhcSet {
 
 // Host copy of blk.{0..hash_layers-1}.ffn_gate_tid2eid.weight [vocab][topk] int32.
 struct HashRouteSet {
-  int hash_layers = 0;
-  int64_t vocab = 0;
-  int topk = 0;
   std::vector<std::vector<int32_t>> tid2eid;  // [layer][vocab * topk]
   static HashRouteSet from(const model::Checkpoint &ck, const Config &cfg);
 };

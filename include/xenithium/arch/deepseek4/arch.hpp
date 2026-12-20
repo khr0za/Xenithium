@@ -2,7 +2,7 @@
 //
 // The model folder (`xenithium-bake gguf-pack-ds4`): config.json, trunk-NN.safetensors with every non-expert
 // tensor under its GGUF name (shape = the GGUF dims reversed = [out][in]; matrices BF16, vectors and APE tables F32,
-// hash-route lookup tables I32), and native/XIQ.json: the manifest of the 43 layers' routed experts in the GGUF shards.
+// hash-route lookup tables I32), and native/XIQ.json: the 43 layers' routed expert ranges and packed types.
 //
 // Model: 43 layers, all MoE, hidden 4096, vocab 129,280. Residual: standard (non-lagged) mHC, 4 streams, dedicated
 // output_hc_* head collapse. Attention: 64 heads x 512 on one latent row per token with per-head Q RMSNorm and window
@@ -42,7 +42,7 @@ struct MhcDims {
 
 struct Config {
   // trunk
-  int hidden = 0, layers = 0;
+  int hidden = 0, layers = 0, max_position_embeddings = 0;
   int64_t vocab = 0;
   double rms_eps = 0;
 
@@ -57,7 +57,7 @@ struct Config {
   bool hc_lag_pre = false;
 
   // attention (raw SWA on 0..1, overlap CSA ratio-4 + LID on even 2..42, HCA ratio-128 on odd 3..41)
-  int heads = 0, head_dim = 0, q_rank = 0, o_groups = 0, o_rank = 0, window = 0;
+  int heads = 0, kv_heads = 0, head_dim = 0, q_rank = 0, o_groups = 0, o_rank = 0, window = 0;
   int rope_dims = 0;
   double rope_base = 0, comp_rope_base = 0, yarn_factor = 0, yarn_beta_fast = 0, yarn_beta_slow = 0;
   int yarn_orig_ctx = 0;
@@ -87,14 +87,25 @@ struct Config {
 
   // Throws std::runtime_error naming the key or the broken invariant.
   static Config parse(const model::ModelConfig &mc);
+  static Config parse(const json::Value &root);
   // First n layers only (layers and ratios cut; hash_layers clamped to n).
   Config truncated(int n) const;
 };
 
+// One schema for the packer and the checkpoint loader. Shapes are in safetensors order.
+struct TensorSpec {
+  std::string name;
+  model::Component comp;
+  model::DType dtype;
+  std::vector<int64_t> shape;
+  int layer = -1;
+};
+std::vector<TensorSpec> tensor_specs(const Config &c);
+
 // The dense tensors of `c`.
 std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoint &ck, const model::DeployParams &p);
 
-inline constexpr int kSlotRing = 160, kSlotPage = 64;
+inline constexpr int kSlotPage = 64;
 // Per-card attention state bytes for one sequence at `context` tokens.
 int64_t slot_state_bytes(const Config &c, int64_t context);
 
@@ -105,7 +116,7 @@ std::string block_name(int layer, const std::string &rest);
 inline constexpr const char *kXiqManifest = "native/XIQ.json";
 
 struct LayerTypes {
-  std::string gu, dn;  // XIQ types ("iq1_m", "iq2_xxs", "iq2_xs", "iq3_s", "iq4_xs", "q4_k", "q6_k") or "mxfp4"
+  std::string gu, dn;  // XIQ types of the fused gate/up matrix and the down matrix
 };
 // Reads `layers` entries of XIQ.json in the folder `dir`. Throws naming the file and the key.
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers);

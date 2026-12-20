@@ -13,7 +13,7 @@ namespace xenithium::kernels {
 
 // q6_k and q4_k are not IQ types: UD-IQ4_XS stores some routed down experts as Q6_K super-blocks, Q4_K_M stores the routed
 // experts as Q4_K (gate, up, down) and Q6_K (down) super-blocks (256 weights, as the IQ types).
-enum class IqType : uint8_t { none = 0, iq2_xxs = 1, iq2_xs = 2, iq2_s = 3, iq3_xxs = 4, iq3_s = 5, iq4_xs = 6, iq1_s = 7, iq1_m = 8, q6_k = 9, q4_k = 10 };
+enum class IqType : uint8_t { none = 0, iq2_xxs = 1, iq2_xs = 2, iq2_s = 3, iq3_xxs = 4, iq3_s = 5, iq4_xs = 6, iq1_s = 7, iq1_m = 8, q6_k = 9, q4_k = 10, mxfp4 = 11 };
 
 // Bytes of one super-block (256 weights): 66, 74, 82, 98, 110, 136, 50, 56, 210, 144. 0 for none.
 constexpr int iq_block_bytes(IqType t) {
@@ -28,6 +28,7 @@ constexpr int iq_block_bytes(IqType t) {
     case IqType::iq1_m: return 56;
     case IqType::q6_k: return 210;
     case IqType::q4_k: return 144;
+    case IqType::mxfp4: return 8 * 17;  // eight GGML blocks of 32 weights
     case IqType::none: return 0;
   }
   return 0;

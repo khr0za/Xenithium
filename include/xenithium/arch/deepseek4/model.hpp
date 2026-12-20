@@ -8,16 +8,13 @@
 //     mHC post (F_l)
 //   hc_head (output_hc_*) + output_norm -> lm_head -> greedy pick (Head)
 //
-// Attention: host_attention defaults to true (exact fp32 reference of SWA / overlap CSA-4+LID / HCA-128 with per-head
-// Q RMSNorm). Device CSA-4/HCA-128 kernels are tracked under TODO(deepseek4-device-attn).
-// Hash routing: layers 0..2 use ffn_gate_tid2eid; device moe_decode override is tracked under TODO(deepseek4-hash-route).
+// One step advances one token. The first three routers use the token-to-expert tables.
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -38,7 +35,7 @@ class IqExpertStore;
 namespace xenithium::arch::deepseek4 {
 
 inline constexpr int kMaxCards = 8;
-inline constexpr int kMaxSlots = 16;
+inline constexpr int kMaxSlots = 1;
 
 class Head;
 class HostAttn;
@@ -54,20 +51,18 @@ struct MoeCpuOptions {
 struct ModelOptions {
   int64_t context = 4096;
   int slots = 1;
-  int step_rows_cap = 32;
+  int step_rows_cap = 1;
   int64_t hot_bytes_per_card = -1;
   double reserve_gib = 3.5;
   std::string rank_file;
   MoeCpuOptions moe_cpu;
   common::ExchangeOptions exchange;
-  // Default true until device CSA-4/HCA-128 + per-head Q RMSNorm kernels are implemented.
-  bool host_attention = true;
-  std::string dump_dir;
+  bool host_attention = false;  // optional fp32 reference
   int threads = 16;
   double warm_gib = 61;
   int layers = 0;       // 0 = all 43 layers
   int dense_bytes = 1;  // 1 = int8, 2 = bf16
-  double min_mem_avail_gib = 60;
+  double min_mem_avail_gib = 0;
 };
 
 struct ModelLoadStats {
@@ -143,7 +138,6 @@ class Model {
   static HitStats hit_delta(const HitStats &now, const HitStats &before);
   static std::string hit_line(const HitStats &h);
 
-  void set_profiling(bool on) { profiling_ = on; }
   bool expert_hot(int slot, int expert) const;
   bool wait_warm(double max_s) const;
   uint64_t background_read_bytes() const;
@@ -152,17 +146,14 @@ class Model {
  private:
   struct Card;
   struct Sets;
-  void submit_step(int rows, int64_t bound, int seg_rows = 0);
-  void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows);
-  void submit_attention(int l, int rows, int64_t bound, int seg_rows);
+  void submit_step(int rows, int pos);
+  void submit_attention(int l, int pos);
   void host_attention(int l);
   void count_hits(int rows, uint64_t pool0, bool decode);
   void setup_moe_cpu();
   void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
   std::string wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const;
-  void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
-  void dump_host(const std::string &name, int layer, const float *v, size_t n, const char *ext = ".f32");
 
   Fabric &fab_;
   ModelOptions opt_;
@@ -173,14 +164,14 @@ class Model {
   int nc_ = 2;
   int slots_ = 1;
   int64_t cap_ = 0, pos_[kMaxSlots] = {};
-  int step_cap_ = 32;
+  static constexpr int step_cap_ = 1;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;
   std::unique_ptr<Sets> sets_;
   std::unique_ptr<common::IqExpertStore> experts_;
   std::unique_ptr<HostAttn> hattn_;
   std::vector<std::unique_ptr<Card>> cards_;
-  int32_t *seg_pin_ = nullptr;
+  float *hash_pin_ = nullptr;
   int pair_parity_ = 0, moe_parity_ = 0;
   bool cpu_on_ = false;
   uint32_t *hits_ = nullptr;
@@ -190,8 +181,6 @@ class Model {
   kernels::MoeCpuLink cpu_link_[kMaxCards];
   uint64_t timeouts_cleared_ = 0;
   uint64_t recoveries_ = 0;
-  bool profiling_ = false;
-  std::set<std::string> dumped_;
   HitStats hit_;
   std::vector<int32_t> ids_host_;
   bool in_prompt_ = false;

@@ -1,4 +1,5 @@
 #include "layers.hpp"
+#include "xenithium/arch/deepseek4/hash.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -83,18 +84,19 @@ MhcSet MhcSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
 
 HashRouteSet HashRouteSet::from(const model::Checkpoint &ck, const Config &cfg) {
   HashRouteSet hs;
-  hs.hash_layers = cfg.hash_layers;
-  hs.vocab = cfg.vocab;
-  hs.topk = cfg.topk;
   hs.tid2eid.resize(static_cast<size_t>(cfg.hash_layers));
   const size_t elems = static_cast<size_t>(cfg.vocab) * static_cast<size_t>(cfg.topk);
+  std::vector<float> bias(static_cast<size_t>(cfg.experts));
   for (int l = 0; l < cfg.hash_layers; ++l) {
     const std::string name = block_name(l, "ffn_gate_tid2eid.weight");
     const model::TensorInfo &t = ck.at(name);
-    if (t.dtype != model::DType::i32 || static_cast<size_t>(t.numel()) != elems)
+    if (t.dtype != model::DType::i32 || t.shape != std::vector<int64_t>{cfg.vocab, cfg.topk})
       throw std::runtime_error("deepseek4 hash route: " + name + " must be I32 [vocab][topk]");
-    hs.tid2eid[static_cast<size_t>(l)].resize(elems);
-    read_at(ck.shards().at(t.shard).path, t.offset, elems * sizeof(int32_t), hs.tid2eid[static_cast<size_t>(l)].data());
+    auto &table = hs.tid2eid[static_cast<size_t>(l)];
+    table.resize(elems);
+    read_at(ck.shards().at(t.shard).path, t.offset, t.bytes, table.data());
+    for (size_t i = 0; i < elems; i += cfg.topk)
+      hash_route_bias(table.data() + i, cfg.topk, bias.data(), cfg.experts);
   }
   return hs;
 }

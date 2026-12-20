@@ -1,6 +1,5 @@
 // Xenithium · deepseek4 MoE layers' dense weights (router, selection bias, shared expert) and kernel shape.
-// Every layer is MoE: slot m = layer. Layers 0..hash_layers-1 have no exp_probs_b in the checkpoint and receive a
-// zeroed bias buffer until moe_decode adds a selected_experts override for hash-routed layers.
+// Slot m = layer. Hash layers select by the current token's expert list. Later layers use exp_probs_b.
 #pragma once
 
 #include <vector>
@@ -19,8 +18,8 @@ struct MoeSet {
     s.card = card;
     return s;
   }
-  // zero_bias[card]: device fp32[experts] zero buffer used for hash-routed layers (< hash_layers).
-  static MoeSet from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<const float *> &zero_bias);
+  // hash_bias[card]: device fp32[hash_layers][experts] for the current token.
+  static MoeSet from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<const float *> &hash_bias);
 };
 
 }  // namespace xenithium::arch::deepseek4
