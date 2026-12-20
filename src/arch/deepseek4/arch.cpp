@@ -99,7 +99,7 @@ Config Config::parse(const json::Value &root) {
   c.shared_experts = integer("n_shared_experts", 1);
   c.hash_layers = integer("hash_layer_count", 3);
   c.route_scale = number("routed_scaling_factor", 1.5f);
-  c.route_floor = number("router_norm_floor", 1e-20f);
+  c.route_floor = number("router_norm_floor", 6.103515625e-5f);
   if (ModelConfig::need_str(t, "router_score") != "sqrt_softplus") invariant("router_score must be sqrt_softplus");
   c.act_clamp = number("swiglu_clamp", 10.f);
   c.hc = integer("hc_mult", 4);
@@ -180,7 +180,10 @@ kernels::IqType xiq_type(const std::string &s, const std::string &where, bool do
 }  // namespace
 
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers) {
-  const json::Value root = read_xiq(dir);
+  return parse_layer_types(read_xiq(dir), layers);
+}
+
+std::vector<LayerTypes> parse_layer_types(const json::Value &root, int layers) {
   const std::string *fmt = root.get_string("format");
   if (!fmt || *fmt != "XIQ1") xiq_fail("format must be XIQ1");
   for (const auto &[key, expected] : {std::pair{"first_layer", 0}, {"hidden", kHidden}, {"inter", kInter},
@@ -251,12 +254,13 @@ std::string fmt_shape(const std::vector<int64_t> &v) {
 }  // namespace
 
 std::vector<TensorSpec> tensor_specs(const Config &c) {
-  std::vector<TensorSpec> out = {{"token_embd.weight", Component::embedding, DType::bf16, {c.vocab, c.hidden}},
-            {"output.weight", Component::lm_head, DType::bf16, {c.vocab, c.hidden}},
-            {"output_norm.weight", Component::norm, DType::f32, {c.hidden}},
-            {"output_hc_fn.weight", Component::hyper_connection, DType::bf16, {c.hc, c.hc_width()}},
-            {"output_hc_base.weight", Component::hyper_connection, DType::f32, {c.hc}},
-            {"output_hc_scale.weight", Component::hyper_connection, DType::f32, {1}}};
+  std::vector<TensorSpec> out = {
+      {"token_embd.weight", Component::embedding, DType::bf16, {c.vocab, c.hidden}},
+      {"output.weight", Component::lm_head, DType::bf16, {c.vocab, c.hidden}},
+      {"output_norm.weight", Component::norm, DType::f32, {c.hidden}},
+      {"output_hc_fn.weight", Component::hyper_connection, DType::bf16, {c.hc, c.hc_width()}},
+      {"output_hc_base.weight", Component::hyper_connection, DType::f32, {c.hc}},
+      {"output_hc_scale.weight", Component::hyper_connection, DType::f32, {1}}};
   for (int l = 0; l < c.layers; ++l) {
     const auto A = Component::attention;
     const DType bf = DType::bf16, f32 = DType::f32;
@@ -271,17 +275,16 @@ std::vector<TensorSpec> tensor_specs(const Config &c) {
       w.push_back({p + "base.weight", Component::hyper_connection, f32, {c.hc_mixes()}});
       w.push_back({p + "scale.weight", Component::hyper_connection, f32, {3}});
     }
-    for (const TensorSpec &x : std::initializer_list<TensorSpec>{
-             {"attn_q_a.weight", A, bf, {R, H}},
-             {"attn_q_a_norm.weight", A, f32, {R}},
-             {"attn_q_b.weight", A, bf, {c.q_width(), R}},
-             {"attn_kv.weight", A, bf, {D, H}},
-             {"attn_kv_a_norm.weight", A, f32, {D}},
-             {"attn_sinks.weight", A, f32, {c.heads}},
-             {"attn_output_a.weight", A, bf, {c.o_width(), kernels::kCsaHeadGroup * D}},
-             {"attn_output_b.weight", A, bf, {H, c.o_width()}},
-         })
-      w.push_back(x);
+    w.insert(w.end(), {
+        {"attn_q_a.weight", A, bf, {R, H}},
+        {"attn_q_a_norm.weight", A, f32, {R}},
+        {"attn_q_b.weight", A, bf, {c.q_width(), R}},
+        {"attn_kv.weight", A, bf, {D, H}},
+        {"attn_kv_a_norm.weight", A, f32, {D}},
+        {"attn_sinks.weight", A, f32, {c.heads}},
+        {"attn_output_a.weight", A, bf, {c.o_width(), kernels::kCsaHeadGroup * D}},
+        {"attn_output_b.weight", A, bf, {H, c.o_width()}},
+    });
     const int ratio = c.ratio_of(l);
     if (ratio != 0) {
       const int64_t coff = ratio == kCsaRatio ? 2 : 1;
@@ -312,6 +315,39 @@ std::vector<TensorSpec> tensor_specs(const Config &c) {
     }
   }
   return out;
+}
+
+void validate_gguf(const Config &cfg, const std::vector<model::GgufTensor> &tensors) {
+  using model::GgmlType;
+  std::map<std::string, const model::GgufTensor *> by_name;
+  for (const auto &t : tensors)
+    if (!by_name.emplace(t.name, &t).second) invariant("duplicate GGUF tensor " + t.name);
+  auto take = [&](const std::string &name, const std::vector<int64_t> &dims) {
+    const auto it = by_name.find(name);
+    if (it == by_name.end()) invariant("missing GGUF tensor " + name);
+    const auto &t = *it->second;
+    by_name.erase(it);
+    if (t.dims != dims) invariant(name + " has GGUF dimensions " + fmt_shape(t.dims) + ", expected " + fmt_shape(dims));
+    return t.type;
+  };
+  for (const auto &t : tensor_specs(cfg)) {
+    const auto type = take(t.name, {t.shape.rbegin(), t.shape.rend()});
+    const auto expected = t.dtype == DType::i32 ? GgmlType::i32
+                        : t.dtype == DType::f32 || t.comp == Component::hyper_connection ? GgmlType::f32
+                        : t.comp == Component::router ? GgmlType::bf16 : GgmlType::q8_0;
+    if (type != expected)
+      invariant(t.name + " has GGUF type " + model::ggml_type_name(type) + ", expected " + model::ggml_type_name(expected));
+  }
+  for (int l = 0; l < cfg.layers; ++l) {
+    const auto prefix = block_name(l, "ffn_");
+    const std::vector<int64_t> gu{cfg.hidden, cfg.moe_inter, cfg.experts};
+    const auto gate = take(prefix + "gate_exps.weight", gu);
+    if (gate != take(prefix + "up_exps.weight", gu)) invariant(prefix + "gate and up types differ");
+    const auto down = take(prefix + "down_exps.weight", {cfg.moe_inter, cfg.hidden, cfg.experts});
+    xiq_type(model::ggml_type_name(gate), prefix, false);
+    xiq_type(model::ggml_type_name(down), prefix, true);
+  }
+  if (!by_name.empty()) invariant("unexpected GGUF tensor " + by_name.begin()->first);
 }
 
 namespace {
@@ -387,52 +423,56 @@ class Deepseek4 final : public model::Arch {
 
 }  // namespace
 
-std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoint &ck, const model::DeployParams &p) {
+std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoint &ck, const model::DeployParams &p) {
   using S = model::DenseSpec;
+  const int cards = p.cards;
+  if (cards != 2 && cards != 4 && cards != 8) invariant("supported card counts are 2, 4 and 8");
+  if (c.heads % (cards * kernels::kCsaHeadGroup) || c.o_groups % cards || c.vocab % (cards * 16) ||
+      c.experts % cards || c.shared_inter() % (cards * 128) || !kernels::iq_tp_split_ok(c.moe_inter, cards))
+    invariant("head groups, vocabulary or expert dimensions do not split across " + std::to_string(cards) + " cards");
+  if (p.dense_bytes != 1 && p.dense_bytes != 2) invariant("dense_bytes must be 1 or 2");
+  const auto mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
   std::vector<S> out;
-  const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
-  const S::Store i8 = S::Store::i8;
-  auto need = [&](const std::string &name) {
-    if (!ck.find(name)) throw std::runtime_error("deepseek4 dense plan: missing " + name);
-    return name;
-  };
-  auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer) {
+  for (const auto &t : tensor_specs(c)) {
+    const auto *src = ck.find(t.name);
+    if (!src) throw std::runtime_error("deepseek4 dense plan: missing " + t.name);
+    if (src->shape != t.shape || src->dtype != t.dtype)
+      throw std::runtime_error("deepseek4 dense plan: wrong shape or dtype for " + t.name);
     S sp;
-    sp.name = need(name);
-    sp.split = split;
-    sp.store = store;
-    sp.comp = comp;
-    sp.layer = layer;
-    out.push_back(std::move(sp));
-  };
-  auto append = [&](std::initializer_list<std::string> names) {
-    for (const auto &n : names) out.back().append.push_back(need(n));
-  };
-  const auto R = S::Split::replicate, ROWS = S::Split::rows;
-  const auto RAW = S::Store::raw, BF = S::Store::bf16;
-  add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
-  add("output.weight", ROWS, mat, Component::lm_head, -1);
-  add("output_norm.weight", R, RAW, Component::norm, -1);
-  add("output_hc_fn.weight", R, RAW, Component::hyper_connection, -1);
-  add("output_hc_base.weight", R, RAW, Component::hyper_connection, -1);
-  add("output_hc_scale.weight", R, RAW, Component::hyper_connection, -1);
-  for (int l = 0; l < c_.layers; ++l) {
-    auto B = [&](const char *rest) { return block_name(l, rest); };
-    add(B("attn_norm.weight"), R, RAW, Component::norm, l);
-    add(B("ffn_norm.weight"), R, RAW, Component::norm, l);
-    for (const char *hc : {"hc_attn_", "hc_ffn_"}) {
-      const std::string h = hc;
-      add(block_name(l, h + "fn.weight"), R, RAW, Component::hyper_connection, l);
-      add(block_name(l, h + "base.weight"), R, RAW, Component::hyper_connection, l);
-      add(block_name(l, h + "scale.weight"), R, RAW, Component::hyper_connection, l);
+    sp.name = t.name;
+    sp.comp = t.comp;
+    sp.layer = t.layer;
+    switch (t.comp) {
+      case Component::lm_head:
+        sp.split = S::Split::rows;
+        sp.store = mat;
+        break;
+      case Component::attention:
+        // Q and grouped O_A keep the same whole groups. O_B reduces their contributions.
+        if (t.name == block_name(t.layer, "attn_q_b.weight") || t.name == block_name(t.layer, "attn_output_a.weight"))
+          sp.split = S::Split::rows;
+        else if (t.name == block_name(t.layer, "attn_output_b.weight"))
+          sp.split = S::Split::cols;
+        if (t.dtype == DType::bf16) sp.store = mat;
+        break;
+      case Component::shared_expert:
+        if (t.name.ends_with(".ffn_up_shexp.weight")) continue;
+        if (t.name.ends_with(".ffn_gate_shexp.weight")) {
+          sp.split = S::Split::rows;
+          sp.append.push_back(block_name(t.layer, "ffn_up_shexp.weight"));
+        } else {
+          sp.split = S::Split::cols;
+        }
+        sp.store = mat;
+        break;
+      case Component::router:
+        if (t.dtype == DType::i32) sp.split = S::Split::host;
+        if (t.dtype == DType::bf16) sp.store = S::Store::bf16;
+        break;
+      default: break;  // embeddings, norms and mHC are replicated in their original layout
     }
-    // Attention tensors stay on host for HostAttn until device CSA-4/HCA-128 kernels are added.
-    // TODO(deepseek4-device-attn): place attn_{q_a,kv,q_b,output_a,output_b,sinks} and compressor/indexer tensors on cards.
-    add(B("ffn_gate_inp.weight"), R, BF, Component::router, l);
-    if (!c_.is_hash_layer(l)) add(B("exp_probs_b.bias"), R, RAW, Component::router, l);
-    add(B("ffn_gate_shexp.weight"), R, i8, Component::shared_expert, l);
-    append({B("ffn_up_shexp.weight")});
-    add(B("ffn_down_shexp.weight"), R, i8, Component::shared_expert, l);
+    sp.row_scale_all = sp.split == S::Split::cols && sp.store == S::Store::i8;
+    out.push_back(std::move(sp));
   }
   return out;
 }
@@ -441,61 +481,37 @@ namespace {
 
 model::Budget Deepseek4::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
   const int C = p.cards;
-  if (C < 1 || c_.heads % (kernels::kCsaHeadGroup * C) || c_.vocab % (16 * C) || !kernels::iq_tp_split_ok(c_.moe_inter, C))
-    throw std::runtime_error("deepseek4 budget: the head groups / vocab / inner size do not split over " + std::to_string(C) + " cards");
-  if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
-  if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("deepseek4 budget: the attention cache is bf16 (kv_bytes 2) in this build");
+  if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("deepseek4 budget: the attention cache is bf16 (kv_bytes 2)");
   if (p.kv_shard == model::DeployParams::KvShard::tokens) throw std::runtime_error("deepseek4 budget: no token split");
   if (p.drafter) throw std::runtime_error("deepseek4 budget: no MTP block in this build");
-  const std::vector<LayerTypes> types = read_layer_types(ck.dir(), c_.layers);
-
-  const double Cd = C, db = p.dense_bytes;
-  auto dense = [&](double rows, double cols, double split) { return rows * cols * db / split + (db == 1 ? rows / split * 4 : 0); };
-  auto dense8 = [&](double rows, double cols, double split) { return rows * cols / split + rows / split * 4; };
-  auto bf16 = [&](double rows, double cols) { return rows * cols * 2; };
-  auto f32 = [&](double n, double split) { return n * 4 / split; };
+  // least_decode_step_bytes requests zero prior tokens.
+  if (p.context < 0 || p.context > c_.max_position_embeddings || p.seqs != 1 || p.rows < 1)
+    throw std::runtime_error("deepseek4 budget: expected one sequence, context 0..1048576 and positive rows");
+  const auto plan = dense_plan(ck, p);
+  const auto types = read_layer_types(ck.dir(), c_.layers);
 
   model::Budget b;
-  auto row = [&](std::string name, double resident, double step, std::string note) { b.rows.push_back({std::move(name), resident, step, std::move(note)}); };
-  const double H = c_.hidden, L = c_.layers, D = c_.head_dim;
-
-  if (p.embed_on_host) row("embedding", 0, 0, "host table (bf16 rows)");
-  else row("embedding", bf16(static_cast<double>(c_.vocab), H), 0, "replicated bf16 table");
-  {
-    const double lm = dense(static_cast<double>(c_.vocab), H, Cd);
-    row("lm_head", lm, lm, "vocab rows split");
+  // Include row, scale and allocation padding from the same slices the device loader uses.
+  std::map<Component, model::BudgetRow> dense;
+  for (const auto &s : load::dense_slices(ck, plan, C)) {
+    const auto &sp = plan[s.spec];
+    if (s.card != 0 || sp.split == model::DenseSpec::Split::host) continue;
+    auto &row = dense[sp.comp];
+    row.name = model::component_name(sp.comp);
+    row.resident_bytes += s.bytes;
+    row.step_bytes += sp.comp == Component::embedding ? 2.0 * p.rows * c_.hidden : s.payload;
   }
-  {
-    const double per = bf16(c_.experts, H) + f32(c_.experts, 1);
-    row("router x" + std::to_string(c_.layers), per * L, per * L, "replicated bf16 router (+ exp_probs_b on layers >= hash_layers)");
-  }
-  {
-    const double S = c_.shared_inter(), per = dense8(2 * S, H, 1) + dense8(H, S, 1);
-    row("shared expert x" + std::to_string(c_.layers), per * L, per * L / Cd, "replicated; each card computes 1/cards of columns");
-  }
-  {
-    const double per = 2 * (bf16(c_.hc_mixes(), c_.hc_width()) + f32(c_.hc_mixes() + 3, 1));
-    const double head_hc = bf16(c_.hc, c_.hc_width()) + f32(c_.hc + 1, 1);
-    row("mHC x" + std::to_string(c_.layers) + " + head", per * L + head_hc, per * L + head_hc, "replicated non-lagged mHC + output_hc head");
-  }
-  {
-    const double norms = f32((2.0 * c_.layers + 1) * H, 1);
-    row("norms", norms, norms, "replicated fp32");
-  }
-
-  double kv_tok = 0;
+  for (auto &[comp, row] : dense) b.rows.push_back(std::move(row));
+  const int64_t context = std::max<int64_t>(kSlotPage, (p.context + kSlotPage - 1) / kSlotPage * kSlotPage);
+  const double L = c_.layers, D = c_.head_dim;
   for (int l = 0; l < c_.layers; ++l) {
-    if (c_.is_csa(l)) kv_tok += (D + c_.idx_dim) * 2.0 / kCsaRatio;
-    else if (c_.is_hca(l)) kv_tok += D * 2.0 / kHcaRatio;
+    if (c_.is_csa(l)) b.kv_bytes_per_token += (D + c_.idx_dim) * 2.0 / kCsaRatio;
+    if (c_.is_hca(l)) b.kv_bytes_per_token += D * 2.0 / kHcaRatio;
   }
-  b.kv_bytes_per_token = kv_tok;
-  {
-    const double ctx = static_cast<double>(p.context);
-    const double tokens = p.kv_tokens > 0 ? static_cast<double>(p.kv_tokens) : ctx * p.seqs;
-    const double win = L * kernels::kCsaWin * D * 2.0;
-    row("attention cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot)", kv_tok * tokens + win * p.seqs, win * p.seqs,
-        "21 CSA-4+LID layers + 20 HCA-128 layers + 43 raw SWA windows");
-  }
+  const double win = L * std::min<int64_t>(p.context, c_.window) * D * 2.0;
+  b.rows.push_back({"attention cache", static_cast<double>(slot_state_bytes(c_, context)), win,
+                    "per-layer SWA windows, compressed latents, index keys and open blocks"});
+  b.rows.push_back({"RoPE", 2.0 * context * c_.rope_dims * 4, 2.0 * c_.rope_dims * 4, "plain and compressed tables"});
 
   double expert_total = 0, blob_min = 0, blob_max = 0;
   for (int l = 0; l < c_.layers; ++l) {

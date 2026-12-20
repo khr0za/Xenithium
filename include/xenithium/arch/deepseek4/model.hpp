@@ -146,7 +146,7 @@ class Model {
  private:
   struct Card;
   struct Sets;
-  void submit_step(int rows, int pos);
+  void submit_step(int rows, int pos, int32_t token);
   void submit_attention(int l, int pos);
   void host_attention(int l);
   void count_hits(int rows, uint64_t pool0, bool decode);
@@ -171,7 +171,6 @@ class Model {
   std::unique_ptr<common::IqExpertStore> experts_;
   std::unique_ptr<HostAttn> hattn_;
   std::vector<std::unique_ptr<Card>> cards_;
-  float *hash_pin_ = nullptr;
   int pair_parity_ = 0, moe_parity_ = 0;
   bool cpu_on_ = false;
   uint32_t *hits_ = nullptr;
@@ -182,7 +181,6 @@ class Model {
   uint64_t timeouts_cleared_ = 0;
   uint64_t recoveries_ = 0;
   HitStats hit_;
-  std::vector<int32_t> ids_host_;
   bool in_prompt_ = false;
 };
 

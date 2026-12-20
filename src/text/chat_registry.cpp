@@ -8,6 +8,7 @@
 #include "xenithium/text/jinja.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "chat/chat_internal.hpp"
+#include "../arch/deepseek4/chat.hpp"
 
 namespace xenithium::text {
 
@@ -44,7 +45,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   // GLM-5.3-Flash: [gMASK]<sop> + role markers, reasoning always open, GLM-4.7-style tool calls
   if (format_id == "glm53") return make_glm53_chat_format();
   // DeepSeek-V4-Flash / DeepSeek-V4.1-Flash: chat_template.jinja through Jinja, DSML tool calls, <think> reasoning
-  if (format_id == "deepseek4" || format_id == "deepseek41") return make_deepseek41_chat_format();
+  if (format_id == "deepseek4") return std::make_unique<arch::deepseek4::Chat>(make_deepseek41_chat_format());
+  if (format_id == "deepseek41") return make_deepseek41_chat_format();
   // Inkling 2 Mini: the pack's chat_template.jinja through the Jinja interpreter, <think> reasoning + XML tool calls
   if (format_id == "inkling2") return make_inkling2_chat_format();
   return nullptr;

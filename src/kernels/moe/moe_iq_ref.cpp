@@ -2,6 +2,7 @@
 // The dequantisers give the values of llama.cpp's dequantize_row_iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq4_xs /
 // iq1_m / q6_K / q4_K bit for bit: the same fp32 operations in the same order (layouts and tables: kernels/tile/iq_tile.hpp).
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+#include "xenithium/kernels/moe/mxfp4.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/tile/iq_tile.hpp"
 
@@ -232,6 +233,7 @@ void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
     case IqType::iq3_s: f = dq_iq3_s; break;
     case IqType::iq4_xs: f = dq_iq4_xs; break;
     case IqType::q6_k: f = dq_q6_k; break;
+    case IqType::mxfp4: f = DecMxfp4::decode; break;
     case IqType::q4_k: f = dq_q4_k; break;
     case IqType::iq1_m: f = dq_iq1_m; break;
     case IqType::iq1_s: f = dq_iq1_s; break;

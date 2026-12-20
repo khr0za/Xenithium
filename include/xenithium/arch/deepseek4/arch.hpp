@@ -17,6 +17,7 @@
 
 #include "xenithium/kernels/attention/csa_ref.hpp"  // CsaRope, kCsaLat, kCsaRot, kCsaWin, kCsaHeadGroup
 #include "xenithium/model/arch.hpp"
+#include "xenithium/model/gguf.hpp"
 
 namespace xenithium::arch::deepseek4 {
 
@@ -66,7 +67,6 @@ struct Config {
 
   int64_t bos = -1, eos = -1;
 
-  int dense_layers = 0;
   int moe_slot(int layer) const { return layer >= 0 && layer < layers ? layer : -1; }
   int moe_layers() const { return layers; }
   int shared_inter() const { return shared_experts * moe_inter; }
@@ -118,7 +118,9 @@ inline constexpr const char *kXiqManifest = "native/XIQ.json";
 struct LayerTypes {
   std::string gu, dn;  // XIQ types of the fused gate/up matrix and the down matrix
 };
-// Reads `layers` entries of XIQ.json in the folder `dir`. Throws naming the file and the key.
+void validate_gguf(const Config &cfg, const std::vector<model::GgufTensor> &tensors);
+std::vector<LayerTypes> parse_layer_types(const json::Value &root, int layers);
+// Validate all XIQ1 ranges, including those beyond a truncated model's last active layer.
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers);
 
 model::ArchEntry entry();

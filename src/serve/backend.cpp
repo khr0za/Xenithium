@@ -70,9 +70,9 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
 
 std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok, bool tp8_ok) {
   char b[160];
-  if (tp == 8) {  // glm53, deepseek41 at TP8 (devices 0-7)
+  if (tp == 8) {  // glm53, deepseek4, deepseek41 at TP8 (devices 0-7)
     if (!tp8_ok) {
-      std::snprintf(b, sizeof b, "--tp 8: %.*s does not support TP8 (TP8: glm53 and deepseek41)", static_cast<int>(arch.size()), arch.data());
+      std::snprintf(b, sizeof b, "--tp 8: %.*s does not support TP8 (TP8: glm53, deepseek4 and deepseek41)", static_cast<int>(arch.size()), arch.data());
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 8) {
@@ -81,9 +81,9 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
     }
     return {0, 1, 2, 3, 4, 5, 6, 7};
   }
-  if (tp == 4) {  // qwen38, glm53, deepseek41 at TP4 (devices 0-3)
+  if (tp == 4) {  // qwen38, glm53, deepseek4, deepseek41 at TP4 (devices 0-3)
     if (!tp4_ok) {
-      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38, glm53 and deepseek41)", static_cast<int>(arch.size()), arch.data());
+      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38, glm53, deepseek4 and deepseek41)", static_cast<int>(arch.size()), arch.data());
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 4) {

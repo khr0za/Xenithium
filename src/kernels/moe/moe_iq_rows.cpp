@@ -16,6 +16,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "moe/moe_iq_dec.hpp"
+#include "moe/moe_mxfp4_dec.hpp"
 #include "moe/moe_iq_launch.hpp"
 
 namespace xenithium::kernels {
@@ -253,6 +254,7 @@ sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_
     case IqType::iq2_xs: return iq_dp_nt<DecIq2xs, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq2_s: return iq_dp_nt<DecIq2s, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq3_s: return iq_dp_nt<DecIq3s, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::mxfp4: return iq_dp_nt<DecMxfp4Device, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq1_m: return iq_dp_nt<DecIq1m, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq1_s: return iq_dp_nt<DecIq1s, false>(q, a, max_lst, tiles, blocks, blk_rows);
@@ -272,6 +274,7 @@ sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst
   switch (l.dn) {
     case IqType::iq3_xxs: return (a.row_bytes % 4 != 0) ? iq_dp_nt<DecIq3xxs, true, true>(q, a, max_lst, tiles, blocks, blk_rows)
                                                         : iq_dp_nt<DecIq3xxs, true, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::mxfp4: return iq_dp_nt<DecMxfp4Device, true>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, true>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::q6_k: return (a.row_bytes % 4 != 0) ? iq_dp_nt<DecQ6k, true, true>(q, a, max_lst, tiles, blocks, blk_rows)
                                                      : iq_dp_nt<DecQ6k, true, false>(q, a, max_lst, tiles, blocks, blk_rows);

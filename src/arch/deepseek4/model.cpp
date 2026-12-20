@@ -71,13 +71,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto t_all = std::chrono::steady_clock::now();
   if (fab.size() != 2 && fab.size() != 4 && fab.size() != kMaxCards) throw std::runtime_error("deepseek4 model: runs on 2, 4, or 8 cards (TP2/TP4/TP8)");
   nc_ = static_cast<int>(fab.size());
-  if (!opt.host_attention) {
-    // TODO(deepseek4-device-attn): implement device kernels for per-head Q RMSNorm, overlap CSA-4+LID (64 heads), and HCA-128.
-    throw std::runtime_error("deepseek4 model: device CSA-4/HCA-128 attention kernels are not implemented yet; use host_attention=true");
-  }
-  if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("deepseek4 model: step_rows_cap 1..32");
-  step_cap_ = 1;  // host_attention processes one position at a time
-  if (opt.slots != 1) throw std::invalid_argument("deepseek4 model: host_attention holds 1 sequence (slots=1)");
+  if (opt.step_rows_cap != step_cap_) throw std::invalid_argument("deepseek4 model: one token per step");
+  if (opt.slots != 1) throw std::invalid_argument("deepseek4 model: this model holds 1 sequence (slots=1)");
   slots_ = opt.slots;
   if (opt.min_mem_avail_gib > 0) {
     const double avail = static_cast<double>(util::host_mem().available) / (1ull << 30);
@@ -93,8 +88,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   cfg_ = Config::parse(mc);
   const int full_layers = cfg_.layers;
-  if (opt.layers > 0) cfg_ = cfg_.truncated(opt.layers);
-  cap_ = std::max<int64_t>(kSlotPage, (opt.context + kSlotPage - 1) / kSlotPage * kSlotPage);
+  read_layer_types(dir, full_layers);
+  if (opt.layers != 0) cfg_ = cfg_.truncated(opt.layers);
+  if (opt.context < 1 || opt.context > cfg_.max_position_embeddings)
+    throw std::invalid_argument("deepseek4 model: context outside the trained range");
+  cap_ = opt.context;
+  const int64_t cache_capacity = (cap_ + kSlotPage - 1) / kSlotPage * kSlotPage;
   const int H = cfg_.hidden, M = cfg_.moe_layers(), E = cfg_.experts;
 
   model::DeployParams p;
@@ -103,18 +102,18 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   p.context = cap_;
   p.seqs = 1;
   p.dense_bytes = opt.dense_bytes;
-  if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::invalid_argument("deepseek4 model: dense_bytes must be 1 or 2");
   const auto plan = dense_plan(cfg_, ck_, p);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
   for (int c = 0; c < nc_; ++c) ls_.dense_bytes[static_cast<size_t>(c)] = dense_->stats().card_alloc.at(static_cast<size_t>(c));
+  sets_ = std::make_unique<Sets>(Sets{MhcSet::from(*dense_, cfg_, nc_), HashRouteSet::from(*dense_, cfg_), MoeSet::from(*dense_, cfg_, nc_)});
+  Sets &S = *sets_;
   head_ = std::make_unique<Head>(fab, *dense_, cfg_);
 
-  // Per-card step buffers, zero_bias for hash layers, and wires
+  // Per-card step buffers and wires
   const size_t R = static_cast<size_t>(k::kStepRows32);
-  ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cap_));
-  std::vector<const float *> zero_bias(static_cast<size_t>(nc_), nullptr);
+  ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cache_capacity));
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
@@ -129,29 +128,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.x = static_cast<bf16 *>(dev(R * H * 2));
     K.y = static_cast<bf16 *>(dev(R * H * 2));
     K.mix = static_cast<k::MhcMix *>(dev(R * sizeof(k::MhcMix)));
-    K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
+    if (!opt.host_attention) K.d_attn = std::make_unique<DeviceAttn>(q, *dense_, cfg_, nc_, c, static_cast<int>(cache_capacity), dev);
     K.err = static_cast<uint32_t *>(dev(256));
-    K.zero_bias = static_cast<float *>(dev(static_cast<size_t>(E) * 4));
-    zero_bias[static_cast<size_t>(c)] = K.zero_bias;
-    q.wait();
-    cards_.push_back(std::move(card));
-  }
-
-  sets_ = std::make_unique<Sets>(Sets{MhcSet::from(*dense_, cfg_, nc_), HashRouteSet::from(ck_, cfg_), MoeSet::from(*dense_, cfg_, nc_, zero_bias)});
-  Sets &S = *sets_;
-  seg_pin_ = static_cast<int32_t *>(fab.alloc_host(4096));
-  std::memset(seg_pin_, 0, 4096);
-
-  for (int c = 0; c < nc_; ++c) {
-    Card &K = *cards_[static_cast<size_t>(c)];
-    auto &q = fab.compute(static_cast<size_t>(c));
-    auto dev = [&](size_t bytes) {
-      bytes = std::max<size_t>(bytes, 64);
-      void *ptr = fab.alloc(static_cast<size_t>(c), bytes);
-      q.memset(ptr, 0, bytes);
-      K.mem.push_back(ptr);
-      return ptr;
-    };
     K.hsc.part = static_cast<float *>(dev(k::mhc_part_floats(S.mhc.shape) * 4));
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));
     K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, true));
@@ -165,17 +143,49 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
-    q.memset(K.err, 0, 256);
     q.fill(K.err + k::kWireCapAt, k::kWireCapArmed, 1);
     q.fill(K.err + 16 + k::kWireCapAt, k::kWireCapArmed, 1);
-    q.wait();
+    q.wait_and_throw();
+    cards_.push_back(std::move(card));
   }
 
-  k::WireQuad pq, mq;
+  k::WireQuad pq, mq;  // TP4/TP8: multi-card recursive-doubling wires
   pq.cards = mq.cards = nc_;
-  for (int c = 0; c < nc_ && (nc_ == 4 || nc_ == 8); ++c) {
-    pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox;
-    mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    pq.inbox[c] = cards_[c]->pw.inbox;
+    mq.inbox[c] = cards_[c]->mw.inbox;
+  }
+  std::array<float *, k::kWireOctMax> pw_hold{}, mw_hold{};
+  std::array<uint32_t *, k::kWireOctMax> pw_sent{}, mw_sent{};
+  const bool use_dma = nc_ == k::kWireOctMax && step_cap_ >= k::oct_dma_min_rows();
+  if (use_dma) {
+    pq.dma.n_max = mq.dma.n_max = H;
+    const size_t db = k::oct_dma_buf_elems(H) * sizeof(float), hb = 2ull * static_cast<size_t>(k::kPairRows) * static_cast<size_t>(H) * sizeof(float);
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      auto &q = fab.compute(static_cast<size_t>(c));
+      auto dalloc = [&](size_t bytes) {
+        void *p = fab.alloc(static_cast<size_t>(c), bytes);
+        K.mem.push_back(p);
+        q.memset(p, 0, bytes);
+        return p;
+      };
+      auto halloc = [&](size_t bytes) {
+        void *p = fab.alloc_host(bytes);
+        K.mem.push_back(p);
+        std::memset(p, 0, bytes);
+        return p;
+      };
+      pq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(halloc(db));
+      mq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(halloc(db));
+      pq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
+      mq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
+      pw_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(hb));
+      mw_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(hb));
+      pw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
+      mw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
+      q.wait();
+    }
   }
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -183,6 +193,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (nc_ == 4 || nc_ == 8) {
       K.pw.quad = pq, K.mw.quad = mq;
       K.pw.quad.card = K.mw.quad.card = c;
+      if (use_dma) {
+        K.pw.quad.dma.hold = pw_hold[static_cast<size_t>(c)], K.pw.quad.dma.sent = pw_sent[static_cast<size_t>(c)];
+        K.mw.quad.dma.hold = mw_hold[static_cast<size_t>(c)], K.mw.quad.dma.sent = mw_sent[static_cast<size_t>(c)];
+      }
     } else {
       K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
       K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;
@@ -194,25 +208,27 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // Routed experts (hot in VRAM, cold via IqExpertStore + MoeCpuPool)
   std::vector<double> rank;
   {
-    double free_now = -1, room_now = -1;
+    double free_now = -1;
     for (int c = 0; c < nc_; ++c) {
       const auto v = l0::vram_state(loader.info(fab.rank_index(static_cast<size_t>(c))));
       if (!v.ok) {
         free_now = -1;
         break;
       }
-      const double reserve = opt.reserve_gib * kGiB;
       free_now = free_now < 0 ? static_cast<double>(v.free) : std::min(free_now, static_cast<double>(v.free));
-      room_now = room_now < 0 ? v.free - reserve : std::min(room_now, v.free - reserve);
     }
     if (free_now < 0 && opt.hot_bytes_per_card < 0) throw std::runtime_error("deepseek4 model: sysman free VRAM unavailable; set hot_bytes_per_card");
     int64_t hot = opt.hot_bytes_per_card;
     if (free_now >= 0) {
       ls_.free_after_dense_gib = free_now / kGiB;
-      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(room_now));
+      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
       hot = hot < 0 ? room : std::min(hot, room);
     }
     if (!opt.rank_file.empty()) rank = model::read_route_counts(opt.rank_file, full_layers, E);
+    if (M < full_layers) {  // a truncated trunk: the store keeps every layer of XIQ.json; the first M layers rank first
+      if (rank.empty()) rank.assign(static_cast<size_t>(full_layers) * E, 0.0);
+      for (size_t i = 0; i < rank.size(); ++i) rank[i] = i < static_cast<size_t>(M) * E ? rank[i] + 1e12 : 0.0;
+    }
     common::IqStoreConfig sc;
     sc.first_layer = 0, sc.layers = full_layers, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
     experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
@@ -267,8 +283,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   setup_moe_cpu();
   if (opt.exchange.on) setup_exchange(rank);
 
-  hattn_ = std::make_unique<HostAttn>(ck_, cfg_, opt.threads);
-  ls_.attention = "host (DeepSeek-V4 fp32 reference: SWA / CSA-4+LID / HCA-128)";
+  if (opt.host_attention) {
+    hattn_ = std::make_unique<HostAttn>(ck_, cfg_, opt.threads);
+    ls_.attention = "host (fp32 reference)";
+  } else {
+    ls_.attention = "device (SWA / CSA-4 + LID / HCA-128)";
+  }
   fab_.mail_seal();
   ls_.total_s = since_s(t_all);
   for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
@@ -284,7 +304,6 @@ Model::~Model() {
   head_.reset();
   for (auto &card : cards_)
     for (void *ptr : card->mem) fab_.release(ptr);
-  if (seg_pin_) fab_.release(seg_pin_);
 }
 
 void Model::setup_exchange(const std::vector<double> &rank) {
@@ -322,6 +341,7 @@ void Model::setup_moe_cpu() {
   }
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2")
     throw std::invalid_argument("deepseek4 model: moe_cpu mode must be auto, avx512 or avx2");
+  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("deepseek4 model: top-k exceeds CPU pool capacity");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
@@ -370,15 +390,31 @@ void Model::step(const int32_t *tokens, int rows, int slot) {
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("deepseek4 model: rows 1.." + std::to_string(step_cap_));
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek4 model: slot out of range");
   if (pos_[slot] + rows > cap_) throw std::runtime_error("deepseek4 model: step passes context (" + std::to_string(cap_) + ")");
-  run_step(tokens, rows, &slot, 0);
+  if (!tokens || tokens[0] < 0 || tokens[0] >= cfg_.vocab) throw std::invalid_argument("deepseek4 model: token id outside vocabulary");
+  experts_->scan(in_prompt_);
+  head_->set_ids(tokens, rows);
+  const uint64_t pool0 = cpu_on_ ? cpu_pool_[0]->row_picks() : 0;
+  const auto t1 = std::chrono::steady_clock::now();
+  submit_step(rows, static_cast<int>(pos_[slot]), tokens[0]);
+  const auto t2 = std::chrono::steady_clock::now();
+  head_->wait();
+  t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  t_.wait = since_ms(t2);
+  cpu_timeout_check();
+  if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek4 model: wire timeout (" + std::to_string(e) + ")" + wire_captures());
+  pos_[slot] += rows;
+  count_hits(rows, pool0, !in_prompt_);
+  if (exchange_) exchange_->tick(rows);
 }
 
 void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
-  if (n != 1) throw std::invalid_argument("deepseek4 model: host_attention supports 1 slot per step");
+  if (n != 1 || !slot) throw std::invalid_argument("deepseek4 model: a decode step needs one slot");
   step(tokens, 1, slot[0]);
 }
 
 void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek4 model: slot out of range");
+  if (!tokens || n < 1 || n > cap_ - pos_[slot]) throw std::invalid_argument("deepseek4 model: prompt outside context");
   in_prompt_ = true;
   try {
     for (int i = 0; i < n; i += step_cap_) {
@@ -393,35 +429,16 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
   in_prompt_ = false;
 }
 
-void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows) {
-  for (int r = 0; r < rows; ++r)
-    if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek4 model: token id outside vocabulary");
-  const bool decode = rows == 1 || seg_rows != 0;
-  if (experts_) experts_->scan(!decode || in_prompt_);
-  head_->set_ids(tokens, rows);
-  t_ = StepTimes{};
-  seg_pin_[k::kSegPos] = static_cast<int32_t>(pos_[slot[0]]);
-  seg_pin_[k::kSegSlot] = slot[0];
-  const int64_t need = pos_[slot[0]] + rows;
-  const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;
-  const auto t1 = std::chrono::steady_clock::now();
-  submit_step(rows, need, seg_rows);
-  const auto t2 = std::chrono::steady_clock::now();
-  head_->wait();
-  t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
-  t_.wait = since_ms(t2);
-  pos_[slot[0]] += rows;
-  cpu_timeout_check();
-  if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek4 model: wire timeout (" + std::to_string(e) + ")" + wire_captures());
-  count_hits(rows, pool0, decode);
-  if (exchange_) exchange_->tick(decode ? 1 : rows);
-}
-
-void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows) {
-  (void)rows;
-  (void)bound;
-  (void)seg_rows;
-  host_attention(l);
+void Model::submit_attention(int l, int pos) {
+  if (hattn_) {
+    host_attention(l);
+    return;
+  }
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    Card &card = *cards_[c];
+    card.d_attn->step(fab_.compute(c), l, pos, card.x, card.y, &card.pw, pair_parity_);
+  }
+  pair_parity_ ^= 1;
 }
 
 void Model::host_attention(int l) {
@@ -436,12 +453,10 @@ void Model::host_attention(int l) {
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->y, yb.data(), yb.size() * 2).wait();
 }
 
-void Model::submit_step(int rows, int64_t bound, int seg_rows) {
+void Model::submit_step(int rows, int pos, int32_t token) {
   Sets &S = *sets_;
   const int L = cfg_.layers;
   const auto &hs = S.mhc.shape;  // lag_pre = false (standard DeepSeek-V4 mHC)
-  for (int c = 0; c < nc_; ++c)
-    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, k::kSegRec * 4);
   head_->embed(rows);
   for (int l = 0; l < L; ++l) {
     for (int c = 0; c < nc_; ++c) {
@@ -451,7 +466,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       if (l == 0) k::mhc_pre(q, hs, rows, head_->res(c), S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
       else k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
     }
-    submit_attention(l, rows, bound, seg_rows);
+    submit_attention(l, pos);
     const int m = cfg_.moe_slot(l);
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
@@ -460,10 +475,13 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix);
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
-      if (c == 0 && hits_ && (rows == 1 || seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;
-      // TODO(deepseek4-hash-route): for l < cfg_.hash_layers, pass selected_experts = S.hash.tid2eid[l][token_id]
-      // into moe_decode so layers 0..2 route by token hash instead of top-k over router logits.
-      k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
+      if (c == 0 && hits_ && !in_prompt_) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;
+      auto shape = S.moe.shape_of(c);
+      if (cfg_.is_hash_layer(l)) {
+        shape.route_bias = false;
+        shape.selected_experts = S.hash.tid2eid[ls] + static_cast<size_t>(token) * cfg_.topk;
+      }
+      k::moe_decode(q, shape, rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                     cpu_on_ ? &cpu_link_[c] : nullptr);
     }
     moe_parity_ ^= 1;
@@ -479,49 +497,31 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
 std::vector<int32_t> Model::tokens(int rows) { return head_->tokens(0, rows); }
 
 void Model::logits(int rows, std::vector<float> &out) {
-  if (rows < 0 || rows > Head::kRows) throw std::invalid_argument("deepseek4 model logits: rows 0..32");
+  if (rows != 1) throw std::invalid_argument("deepseek4 model: logits requires one row");
   const size_t V = static_cast<size_t>(head_->vocab_per_card());
-  std::vector<float> part(static_cast<size_t>(rows) * V);
-  out.resize(static_cast<size_t>(rows) * nc_ * V);
+  out.resize(static_cast<size_t>(cfg_.vocab));
   for (int c = 0; c < nc_; ++c) {
-    fab_.compute(static_cast<size_t>(c)).memcpy(part.data(), head_->card(c).logits, part.size() * 4).wait();
-    for (int r = 0; r < rows; ++r)
-      std::copy_n(part.data() + static_cast<size_t>(r) * V, V, out.data() + (static_cast<size_t>(r) * nc_ + c) * V);
+    const size_t rank = static_cast<size_t>(c);
+    fab_.compute(rank).memcpy(out.data() + rank * V, head_->card(c).logits, V * sizeof(float));
   }
+  head_->wait();
 }
 
 void Model::route_ids(int rows, std::vector<int32_t> &ids) {
-  const int M = cfg_.moe_layers(), K = cfg_.topk, T = k::kMoeMaxTopk;
-  std::vector<int32_t> raw(static_cast<size_t>(M) * rows * T);
+  if (rows != 1) throw std::invalid_argument("deepseek4 model: route_ids requires one row");
+  const size_t M = cfg_.moe_layers(), K = cfg_.topk;
   auto &q = fab_.compute(0);
-  const auto *base = reinterpret_cast<const char *>(cards_[0]->msc.route);
-  for (int m = 0; m < M; ++m)
-    q.memcpy(raw.data() + static_cast<size_t>(m) * rows * T, base + static_cast<size_t>(m) * sizeof(k::MoeRoute) + offsetof(k::MoeRoute, ids),
-             static_cast<size_t>(rows) * T * sizeof(int32_t));
-  q.wait();
-  ids.resize(static_cast<size_t>(M) * rows * K);
-  for (int m = 0; m < M; ++m)
-    for (int r = 0; r < rows; ++r)
-      for (int j = 0; j < K; ++j) ids[(static_cast<size_t>(m) * rows + r) * K + j] = raw[(static_cast<size_t>(m) * rows + r) * T + j];
+  ids.resize(M * K);
+  for (size_t m = 0; m < M; ++m)
+    q.memcpy(ids.data() + m * K, cards_[0]->msc.route[m].ids[0], K * sizeof(int32_t));
+  q.wait_and_throw();
 }
 
 void Model::count_hits(int rows, uint64_t pool0, bool decode) {
-  const int M = cfg_.moe_layers(), K = cfg_.topk, E = cfg_.experts;
+  const int M = cfg_.moe_layers(), K = cfg_.topk;
   const uint64_t picks = static_cast<uint64_t>(M) * K * rows;
-  if (decode && cpu_on_ && cpu_pool_[0]) {
-    const uint64_t cold = std::min(cpu_pool_[0]->row_picks() - pool0, picks);
-    ++hit_.decode_steps;
-    hit_.decode_picks += picks;
-    hit_.decode_hot += picks - cold;
-    return;
-  }
-  route_ids(rows, ids_host_);
-  uint64_t hot = 0;
-  for (int m = 0; m < M; ++m)
-    for (size_t i = 0; i < static_cast<size_t>(rows) * K; ++i) {
-      const int e = ids_host_[static_cast<size_t>(m) * rows * K + i];
-      hot += e >= 0 && e < E && experts_->hot(m, e);
-    }
+  const uint64_t cold = cpu_on_ ? std::min(cpu_pool_[0]->row_picks() - pool0, picks) : 0;
+  const uint64_t hot = picks - cold;
   if (decode) ++hit_.decode_steps, hit_.decode_picks += picks, hit_.decode_hot += hot;
   else ++hit_.prompt_steps, hit_.prompt_picks += picks, hit_.prompt_hot += hot;
 }
@@ -568,71 +568,117 @@ uint32_t Model::wire_errors() {
 }
 
 std::string Model::wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const {
-  (void)c;
-  (void)w;
-  (void)hw;
-  return "";
+  const Card &K = *cards_[static_cast<size_t>(c)];
+  std::string d;
+  auto one = [&](const char *wire, const uint32_t *r, const uint32_t *inbox, size_t words, bool moe) {
+    if (r[0] != k::kWireCapDone) return;
+    const uint64_t a = (static_cast<uint64_t>(r[2]) << 32) | r[1], b = reinterpret_cast<uint64_t>(inbox);
+    char t[320];
+    if (a < b || a >= b + words * 4) {
+      std::snprintf(t, sizeof t, " [first failure, %s: slot 0x%llx outside this card's inbox, %u words, first word 0x%08x, last 0x%08x]", wire,
+                    static_cast<unsigned long long>(a), r[3], r[4], r[5]);
+    } else if (moe) {
+      const size_t off = (a - b) / 4, H = static_cast<size_t>(cfg_.hidden), hop = 2 * k::kMoeRows * H;
+      std::snprintf(t, sizeof t, " [first failure, %s: hop %zu, parity %zu, row %zu, column %zu (slot word %zu of %zu), %u words, first word 0x%08x, last 0x%08x]",
+                    wire, off / hop + 1, off % hop / (k::kMoeRows * H), off % (k::kMoeRows * H) / H, off % H, off, words, r[3], r[4], r[5]);
+    } else {
+      std::snprintf(t, sizeof t, " [first failure, %s: slot word %zu of %zu, %u words, first word 0x%08x, last 0x%08x]", wire, static_cast<size_t>((a - b) / 4),
+                    words, r[3], r[4], r[5]);
+    }
+    d += t;
+  };
+  one("pair wire", w + k::kWireCapAt, K.pw.inbox, k::pair_wire_words(cfg_.hidden, nc_), false);
+  one("MoE wire", w + 16 + k::kWireCapAt, K.mw.inbox, k::moe_wire_words(sets_->moe.shape_of(c)), true);
+  one("head pick", hw, head_->card(c).wire.inbox, k::kPickWireWords8, false);
+  return d;
 }
 
-std::string Model::wire_captures() { return ""; }
+std::string Model::wire_captures() {
+  std::string d;
+  for (int c = 0; c < nc_; ++c) {
+    uint32_t w[32] = {}, hw[k::kWireCapWords] = {};
+    head_->wire_error(c, hw);
+    fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
+    if (const std::string t = wire_capture_text(c, w, hw); !t.empty()) d += " card " + std::to_string(c) + ":" + t;
+  }
+  return d;
+}
 
-double Model::gpu_span_ms() const { return -1.0; }
+double Model::gpu_span_ms() const {
+  if (!fab_.profiling()) return -1;
+  const auto &e = head_->events(0);
+  return static_cast<double>(e.pick.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                             e.embed.get_profiling_info<sycl::info::event_profiling::command_start>()) /
+         1e6;
+}
 
 Model::MoeCpuStats Model::moe_cpu_stats() const {
-  MoeCpuStats s;
+  MoeCpuStats st;
   for (int c = 0; c < nc_; ++c) {
     if (!cpu_pool_[c]) continue;
-    const auto st = cpu_pool_[c]->stats();
-    s.requests += st.requests;
-    s.experts += st.experts;
-    s.timeouts += st.timeouts;
-    s.slow += st.slow;
-    s.late += st.late;
-    s.stolen += st.stolen;
-    s.steal = s.steal || st.steal;
-    s.busy_us += st.busy_us;
-    s.max_us = std::max(s.max_us, st.max_us);
+    st.requests += cpu_pool_[c]->served();
+    st.experts += cpu_pool_[c]->experts();
+    st.slow += cpu_pool_[c]->slow();
+    st.late += cpu_pool_[c]->late();
+    st.busy_us += cpu_pool_[c]->busy_us();
+    st.stolen += cpu_pool_[c]->stolen();
+    st.steal = st.steal || cpu_pool_[c]->steal();
+    st.max_us = std::max(st.max_us, cpu_pool_[c]->max_us());
+    st.timeouts += __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED);
   }
-  return s;
-}
-
-void Model::cpu_timeout_check() const {
-  if (!cpu_on_) return;
-  uint64_t t = 0;
-  for (int c = 0; c < nc_; ++c)
-    if (cpu_link_[c].mail) t += cpu_link_[c].mail->timeouts.load(std::memory_order_relaxed);
-  if (t > timeouts_cleared_) throw std::runtime_error("deepseek4 model: MoE CPU pool timed out");
+  st.timeouts += timeouts_cleared_;  // the words recover_after_pool_timeout cleared
+  return st;
 }
 
 bool Model::recover_after_pool_timeout(int wait_ms) {
-  if (!cpu_on_) return false;
   try {
-    drain();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
-    for (int c = 0; c < nc_; ++c) {
-      while (cpu_link_[c].mail && cpu_link_[c].mail->done.load(std::memory_order_acquire) != cpu_link_[c].mail->req.load(std::memory_order_relaxed)) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
-    }
-    uint64_t t = 0;
-    for (int c = 0; c < nc_; ++c)
-      if (cpu_link_[c].mail) t += cpu_link_[c].mail->timeouts.load(std::memory_order_relaxed);
-    timeouts_cleared_ = t;
-    ++recoveries_;
-    for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
-    return true;
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+    if (wire_errors() != 0u) return false;
   } catch (...) {
     return false;
   }
+  bool timed_out = false;  // only the mailbox's timeout is recovered: any other error stops the model
+  for (int c = 0; c < nc_ && cpu_on_; ++c)
+    timed_out = timed_out || (cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_ACQUIRE) != 0u);
+  if (!timed_out) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    k::MoeCpuMail *mail = cpu_link_[c].mail;
+    if (!cpu_pool_[c] || !mail) continue;
+    // the cards are idle, so req is the last request; the poller serves the newest req and then writes done = req
+    while (__atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE)) {
+      if (since_ms(t0) > wait_ms) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
+  }
+  fab_.mail_restore();
+  std::fprintf(stderr, "deepseek4 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
+  for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
+  ++recoveries_;
+  return true;
+}
+
+// no_fallback: a timed-out wait left a layer's cold experts out of its sum, so the model stops (after the step's wait).
+void Model::cpu_timeout_check() const {
+  for (int c = 0; c < nc_ && cpu_on_; ++c)
+    if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u) {
+      // the bound in force is the link's tick count; it lasts the stated ms at the lowest GT clock and less at a higher one
+      const uint64_t ticks = cpu_link_[c].wait_cycles;
+      throw std::runtime_error("deepseek4 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (bound " +
+                               std::to_string(ticks / k::kGtTicksPerMsMin) + " ms = " + std::to_string(ticks) +
+                               " GT ticks; less time at a GT clock above the lowest): the step's output is wrong");
+    }
 }
 
 bool Model::expert_hot(int slot, int expert) const { return experts_ && experts_->hot(slot, expert); }
-bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s); }
-uint64_t Model::background_read_bytes() const { return experts_ ? experts_->background_read_bytes() : 0; }
+bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s, "deepseek4"); }
+uint64_t Model::background_read_bytes() const {
+  const auto st = experts_->stats();
+  return st.warm_bytes + st.prefetch_bytes;
+}
 common::IqDirectStats Model::direct_stats(bool take_max) const { return experts_ ? experts_->direct_stats(take_max) : common::IqDirectStats{}; }
-
-void Model::dump_dev(const std::string &, int, const void *, size_t, bool) {}
-void Model::dump_host(const std::string &, int, const float *, size_t, const char *) {}
 
 }  // namespace xenithium::arch::deepseek4

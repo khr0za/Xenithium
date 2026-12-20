@@ -18,8 +18,7 @@ struct MoeSet {
     s.card = card;
     return s;
   }
-  // hash_bias[card]: device fp32[hash_layers][experts] for the current token.
-  static MoeSet from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<const float *> &hash_bias);
+  static MoeSet from(const load::DenseStore &dense, const Config &cfg, int cards);
 };
 
 }  // namespace xenithium::arch::deepseek4

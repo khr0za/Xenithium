@@ -40,6 +40,7 @@ ModelOptions model_options(const serve::Options &o) {
   const ServeSettings s = check_options(o);
   ModelOptions mo;
   mo.context = o.context;
+  mo.dense_bytes = o.dense_bytes;
   mo.slots = s.slots;
   mo.step_rows_cap = s.step_rows;
   mo.hot_bytes_per_card = -1;
@@ -74,6 +75,8 @@ class Backend final : public serve::Backend {
     const auto &ls = m.load_stats();
     std::fprintf(stderr, "server: deepseek4 loaded in %.1f s (TP%d); %d slots x %lld tokens; attention %s\n",
                  ls.total_s, m.cards(), m.slots(), static_cast<long long>(m.capacity()), ls.attention.c_str());
+    std::fprintf(stderr, "server: deepseek4 MoE CPU path %s, exchange %s, hot %lld, cold %lld\n",
+                 ls.moe_cpu.c_str(), ls.exchange.c_str(), static_cast<long long>(ls.hot_experts), static_cast<long long>(ls.cold_experts));
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk);
     a->on_begin([this] { request_begin(); });
@@ -115,14 +118,14 @@ class Backend final : public serve::Backend {
   }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
-    if (!warmup) return;
+    if (!warmup || model_->capacity() < 2) return;
     Model &m = *model_;
     const auto para = tok.encode("The river runs past the old mill, where the miller kept a ledger of every sack of grain. ");
     std::vector<int32_t> text(para.begin(), para.begin() + std::min<size_t>(para.size(), static_cast<size_t>(std::max<int64_t>(1, m.capacity() / 2))));
     core::WarmRequest g;
     g.prompt = text;
     g.params.temperature = 0;
-    g.params.max_tokens = 4;
+    g.params.max_tokens = static_cast<int>(std::min<int64_t>(4, m.capacity() - static_cast<int64_t>(text.size())));
     g.params.ignore_eos = true;
     warm_ = true;
     const double ms = warm_up_or_recover(be, m, {{g}});
@@ -134,22 +137,9 @@ class Backend final : public serve::Backend {
   }
 
  private:
-  struct Counts {
-    Model::HitStats hit;
-    Model::MoeCpuStats cpu;
-    common::IqDirectStats direct;
-  };
-  Counts counts() const {
-    Counts c;
-    c.hit = model_->hit_stats();
-    c.cpu = model_->moe_cpu_stats();
-    c.direct = model_->direct_stats();
-    return c;
-  }
   void request_begin() {
     request_end();
-    req0_ = counts();
-    model_->direct_stats(true);
+    req0_ = model_->hit_stats();
     meter_->reset();
     req_open_ = true;
     ++req_n_;
@@ -157,8 +147,7 @@ class Backend final : public serve::Backend {
   void request_end() {
     if (!req_open_) return;
     req_open_ = false;
-    const Counts now = counts();
-    const auto d = Model::hit_delta(now.hit, req0_.hit);
+    const auto d = Model::hit_delta(model_->hit_stats(), req0_);
     if (d.decode_steps + d.prompt_steps == 0) return;
     const char *w = warm_ ? "warm-up " : "";
     std::fprintf(stderr, "server: %srequest %d: deepseek4: %s\n", w, req_n_, Model::hit_line(d).c_str());
@@ -177,7 +166,7 @@ class Backend final : public serve::Backend {
   std::unique_ptr<Model> model_;
   std::unique_ptr<StepMeter> meter_;
   std::unique_ptr<core::StepModel> adapter_;
-  Counts req0_;
+  Model::HitStats req0_;
   int req_n_ = 0;
   bool req_open_ = false, warm_ = false;
   std::mutex mu_;

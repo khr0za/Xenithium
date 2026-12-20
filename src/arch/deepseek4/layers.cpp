@@ -1,9 +1,6 @@
 #include "layers.hpp"
 #include "xenithium/arch/deepseek4/hash.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -30,22 +27,6 @@ const T *as(const load::DeviceTensor &t) {
 }
 
 const float *f32(const load::DenseStore &d, int c, const std::string &name, size_t n) { return as<float>(raw(d, c, name, n * 4)); }
-
-void read_at(const std::string &path, uint64_t offset, size_t bytes, void *dst) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) throw std::runtime_error("deepseek4: cannot open " + path);
-  auto *p = static_cast<uint8_t *>(dst);
-  size_t done = 0;
-  while (done < bytes) {
-    const ssize_t n = ::pread(fd, p + done, bytes - done, static_cast<off_t>(offset + done));
-    if (n <= 0) {
-      ::close(fd);
-      throw std::runtime_error("deepseek4: short read of " + path);
-    }
-    done += static_cast<size_t>(n);
-  }
-  ::close(fd);
-}
 
 }  // namespace
 
@@ -82,21 +63,17 @@ MhcSet MhcSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   return m;
 }
 
-HashRouteSet HashRouteSet::from(const model::Checkpoint &ck, const Config &cfg) {
+HashRouteSet HashRouteSet::from(const load::DenseStore &dense, const Config &cfg) {
   HashRouteSet hs;
   hs.tid2eid.resize(static_cast<size_t>(cfg.hash_layers));
   const size_t elems = static_cast<size_t>(cfg.vocab) * static_cast<size_t>(cfg.topk);
-  std::vector<float> bias(static_cast<size_t>(cfg.experts));
   for (int l = 0; l < cfg.hash_layers; ++l) {
     const std::string name = block_name(l, "ffn_gate_tid2eid.weight");
-    const model::TensorInfo &t = ck.at(name);
-    if (t.dtype != model::DType::i32 || t.shape != std::vector<int64_t>{cfg.vocab, cfg.topk})
-      throw std::runtime_error("deepseek4 hash route: " + name + " must be I32 [vocab][topk]");
-    auto &table = hs.tid2eid[static_cast<size_t>(l)];
-    table.resize(elems);
-    read_at(ck.shards().at(t.shard).path, t.offset, t.bytes, table.data());
+    // Split::host is pinned once by DenseStore. All cards can read the same row.
+    const auto *table = as<int32_t>(raw(dense, 0, name, elems * sizeof(int32_t)));
+    hs.tid2eid[static_cast<size_t>(l)] = table;
     for (size_t i = 0; i < elems; i += cfg.topk)
-      hash_route_bias(table.data() + i, cfg.topk, bias.data(), cfg.experts);
+      validate_hash_route(table + i, cfg.topk, cfg.experts);
   }
   return hs;
 }

@@ -7,7 +7,6 @@
 #include "xenithium/arch/deepseek4/arch.hpp"
 #include "xenithium/kernels/residual/mhc.hpp"
 #include "xenithium/load/dense_store.hpp"
-#include "xenithium/model/checkpoint.hpp"
 
 namespace xenithium::arch::deepseek4 {
 
@@ -20,8 +19,8 @@ struct MhcSet {
 
 // Host copy of blk.{0..hash_layers-1}.ffn_gate_tid2eid.weight [vocab][topk] int32.
 struct HashRouteSet {
-  std::vector<std::vector<int32_t>> tid2eid;  // [layer][vocab * topk]
-  static HashRouteSet from(const model::Checkpoint &ck, const Config &cfg);
+  std::vector<const int32_t *> tid2eid;  // [layer][vocab * topk]
+  static HashRouteSet from(const load::DenseStore &dense, const Config &cfg);
 };
 
 }  // namespace xenithium::arch::deepseek4

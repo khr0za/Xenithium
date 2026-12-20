@@ -1,39 +1,20 @@
 #include "attn_host.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <numeric>
 #include <stdexcept>
-#include <thread>
+
+#include "xenithium/model/bulk_read.hpp"
 
 namespace xenithium::arch::deepseek4 {
 
 namespace k = xenithium::kernels;
 
 namespace {
-
-void read_at(const std::string &path, uint64_t offset, size_t bytes, void *dst) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) throw std::runtime_error("deepseek4 host attention: cannot open " + path);
-  auto *p = static_cast<uint8_t *>(dst);
-  size_t done = 0;
-  while (done < bytes) {
-    const ssize_t n = ::pread(fd, p + done, bytes - done, static_cast<off_t>(offset + done));
-    if (n <= 0) {
-      ::close(fd);
-      throw std::runtime_error("deepseek4 host attention: short read of " + path);
-    }
-    done += static_cast<size_t>(n);
-  }
-  ::close(fd);
-}
 
 void matvec(const float *w, int out_n, int in_n, const float *x, float *y) {
   for (int r = 0; r < out_n; ++r) {
@@ -53,6 +34,18 @@ void rms_norm(float *v, int n, const float *w, float eps) {
   } else {
     for (int i = 0; i < n; ++i) v[i] *= s;
   }
+}
+
+void index_rotate(float *v) {
+  for (int stride = 1; stride < kIdxDim; stride *= 2)
+    for (int base = 0; base < kIdxDim; base += 2 * stride)
+      for (int j = base; j < base + stride; ++j) {
+        const float a = v[j], b = v[j + stride];
+        v[j] = a + b;
+        v[j + stride] = a - b;
+      }
+  const float scale = 1.f / std::sqrt(float(kIdxDim));
+  for (int j = 0; j < kIdxDim; ++j) v[j] *= scale;
 }
 
 void apply_rope(float *v, int n_nope, const float *cos32, const float *sin32, bool inverse) {
@@ -163,33 +156,19 @@ const float *HostAttn::tensor(int layer, const std::string &rest, size_t numel) 
   const model::TensorInfo &t = ck_.at(name);
   if (static_cast<size_t>(t.numel()) != numel || (t.dtype != model::DType::bf16 && t.dtype != model::DType::f32))
     throw std::runtime_error("deepseek4 host attention: " + name + " is not BF16 or F32 of " + std::to_string(numel) + " values");
+  model::BulkOptions opt;
+  opt.threads = threads_;
+  opt.direct = false;
+  const auto raw = model::bulk_read(ck_, {&t}, opt);
   auto &v = buf_[static_cast<size_t>(layer)].emplace_back(numel);
-  const std::string &path = ck_.shards().at(t.shard).path;
   if (t.dtype == model::DType::f32) {
-    read_at(path, t.offset, numel * 4, v.data());
+    std::memcpy(v.data(), raw.data(t), t.bytes);
   } else {
-    const size_t per = (numel + static_cast<size_t>(threads_) - 1) / static_cast<size_t>(threads_);
-    std::vector<std::thread> th;
-    std::vector<std::exception_ptr> err(static_cast<size_t>(threads_));
-    for (int i = 0; i < threads_; ++i) {
-      const size_t a = std::min(numel, per * static_cast<size_t>(i)), b = std::min(numel, a + per);
-      if (a == b) break;
-      th.emplace_back([&, i, a, b] {
-        try {
-          std::vector<uint16_t> raw(b - a);
-          read_at(path, t.offset + a * 2, (b - a) * 2, raw.data());
-          for (size_t j = 0; j < b - a; ++j) {
-            const uint32_t u = static_cast<uint32_t>(raw[j]) << 16;
-            std::memcpy(&v[a + j], &u, 4);
-          }
-        } catch (...) {
-          err[static_cast<size_t>(i)] = std::current_exception();
-        }
-      });
+    const auto *bits = raw.as<uint16_t>(t);
+    for (size_t j = 0; j < numel; ++j) {
+      const uint32_t u = static_cast<uint32_t>(bits[j]) << 16;
+      std::memcpy(&v[j], &u, sizeof(float));
     }
-    for (auto &x : th) x.join();
-    for (auto &e : err)
-      if (e) std::rethrow_exception(e);
   }
   bytes_ += numel * 4;
   return v.data();
@@ -231,6 +210,7 @@ void HostAttn::load_layer(int l) {
 
 void HostAttn::step(int layer, const float *x, float *out) {
   if (layer < 0 || layer >= cfg_.layers) throw std::invalid_argument("deepseek4 host attention: layer");
+  if (st_[layer].n >= cfg_.max_position_embeddings) throw std::out_of_range("deepseek4 host attention: context exhausted");
   if (!loaded_[static_cast<size_t>(layer)]) load_layer(layer);
   const LayerW &w = w_[static_cast<size_t>(layer)];
   LayerState &st = st_[static_cast<size_t>(layer)];
@@ -284,6 +264,7 @@ void HostAttn::step(int layer, const float *x, float *out) {
       const int block_pos = pos - (kCsaRatio - 1);
       compress_overlap(st.prev_kv, st.prev_sc, st.has_prev, st.open_kv, st.open_sc, kCsaRatio, D, w.c_norm, eps, rope_comp_, block_pos, st.comp_kv);
       compress_overlap(st.iprev_kv, st.iprev_sc, st.has_prev, st.iopen_kv, st.iopen_sc, kCsaRatio, idim, w.ic_norm, eps, rope_comp_, block_pos, st.comp_ik);
+      index_rotate(st.comp_ik.data() + st.comp_ik.size() - idim);
       for (int j = 0; j < kCsaRatio; ++j) {
         std::memcpy(st.prev_kv.data() + static_cast<size_t>(j) * D, st.open_kv.data() + static_cast<size_t>(j) * dim2, static_cast<size_t>(D) * 4);
         std::memcpy(st.prev_sc.data() + static_cast<size_t>(j) * D, st.open_sc.data() + static_cast<size_t>(j) * dim2, static_cast<size_t>(D) * 4);
@@ -319,7 +300,11 @@ void HostAttn::step(int layer, const float *x, float *out) {
       const int IH = cfg_.idx_heads, ID = cfg_.idx_dim;
       std::vector<float> iq(static_cast<size_t>(IH) * ID), iw(static_cast<size_t>(IH));
       matvec(w.iq_b, IH * ID, R, qr.data(), iq.data());
-      for (int h = 0; h < IH; ++h) apply_rope(iq.data() + static_cast<size_t>(h) * ID, ID - k::kCsaRot, c32, s32, false);
+      for (int h = 0; h < IH; ++h) {
+        auto *query = iq.data() + static_cast<size_t>(h) * ID;
+        apply_rope(query, ID - k::kCsaRot, c32, s32, false);
+        index_rotate(query);
+      }
       matvec(w.iproj, IH, H, x, iw.data());
       const float iw_scale = 1.0f / std::sqrt(static_cast<float>(IH * ID));
       for (float &v : iw) v *= iw_scale;
@@ -356,7 +341,7 @@ void HostAttn::step(int layer, const float *x, float *out) {
       mx = std::max(mx, logits[j]);
     }
     double denom = std::exp(static_cast<double>(w.sinks[h] - mx));
-    std::vector<double> acc(static_cast<size_t>(D), 0.0);
+    double acc[k::kCsaLat] = {};
     for (size_t j = 0; j < keys.size(); ++j) {
       const double p = std::exp(static_cast<double>(logits[j] - mx));
       denom += p;

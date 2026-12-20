@@ -7,7 +7,7 @@ namespace xenithium::arch::deepseek4 {
 
 namespace k = xenithium::kernels;
 
-MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<const float *> &hash_bias) {
+MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards) {
   MoeSet m;
   const MoeDims d = cfg.moe_dims();
   m.shape = k::MoeShape{d.hidden, d.inter, d.experts, d.topk, d.shared_inter, cards, 0};
@@ -17,6 +17,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
   m.shape.route = k::MoeRouteMode::sqrt_softplus_norm;
   m.shape.route_scale = d.route_scale;
   m.shape.route_floor = d.route_floor;
+  m.shape.clamp_route_sum = true;
   m.shape.route_bias = d.route_bias;
   m.shape.shared_gate = d.shared_gate;
   m.shape.act_clamp = d.act_clamp;
@@ -27,9 +28,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
       const int l = s;
       k::MoeWeights w;
       w.router = dense.at(c, block_name(l, "ffn_gate_inp.weight")).dense();
-      if (cfg.is_hash_layer(l)) {
-        w.route_bias = hash_bias.at(static_cast<size_t>(c)) + static_cast<size_t>(l) * d.experts;
-      } else {
+      if (!cfg.is_hash_layer(l)) {
         const auto &bias = dense.at(c, block_name(l, "exp_probs_b.bias"));
         if (bias.bytes != static_cast<size_t>(d.experts) * 4)
           throw std::runtime_error("deepseek4 moe: unexpected exp_probs_b size for layer " + std::to_string(l));

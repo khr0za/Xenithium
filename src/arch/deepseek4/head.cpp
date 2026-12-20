@@ -176,6 +176,7 @@ void Head::wait() {
 }
 
 std::vector<int32_t> Head::tokens(int card, int rows) {
+  if (rows != 1) throw std::invalid_argument("deepseek4 head: tokens requires one row");
   std::vector<int32_t> t(static_cast<size_t>(rows));
   fab_.compute(static_cast<size_t>(card)).memcpy(t.data(), cards_[static_cast<size_t>(card)].tokens, t.size() * 4).wait();
   return t;

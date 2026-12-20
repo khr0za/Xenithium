@@ -1,4 +1,4 @@
-// Xenithium · DeepSeek-V4-Flash-0731's serving backend (arch deepseek4): TP2, TP4, or TP8, 1..16 slots (serve.cpp).
+// Xenithium · DeepSeek-V4-Flash-0731's serving backend (arch deepseek4): TP2, TP4, or TP8, one slot (serve.cpp).
 #pragma once
 
 #include <algorithm>
@@ -15,7 +15,6 @@
 #include <utility>
 #include <vector>
 
-#include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/serve/backend.hpp"
 
@@ -23,11 +22,11 @@ namespace xenithium::arch::deepseek4 {
 
 serve::BackendEntry serve_entry();
 
-constexpr int kStepRowsCap = 32;
+constexpr int kStepRowsCap = 1;
 constexpr int kExchangeMaxLimit = 8;
 constexpr int kExchangeDefaultLimit = 2;
 constexpr int kRecoverWaitMs = 10000;
-constexpr int kServeMaxSlots = 16;
+constexpr int kServeMaxSlots = 1;
 
 struct ServeSettings {
   int step_rows = kStepRowsCap;
@@ -56,10 +55,9 @@ inline ServeSettings check_options(const serve::Options &o) {
     throw serve::OptionError(option_rule(), "--mtp / --drafter-model: arch deepseek4 runs without a drafter in this build");
   if (o.vision != 0) throw serve::OptionError(option_rule(), "--vision 1: arch deepseek4 has no vision tower");
   ServeSettings s;
-  s.step_rows = o.step_rows_or(kStepRowsCap);
-  s.slots = std::clamp(o.slots, 1, kServeMaxSlots);
-  if (s.step_rows < 1 || s.step_rows > kStepRowsCap)
-    throw serve::OptionError(option_rule(), "--step-rows " + std::to_string(o.step_rows) + ": arch deepseek4 steps carry 1.." + std::to_string(kStepRowsCap) + " rows");
+  // A DeepSeek-V4 step advances one token, including each position of a prefill chunk.
+  if (o.slots < 1 || o.step_rows < 0)
+    throw serve::OptionError(option_rule(), "deepseek4 requires positive --slots and non-negative --step-rows");
   if (!o.moe_cpu_cores.empty())
     throw serve::OptionError(option_rule(), "--moe-cpu-cores: arch deepseek4 places its CPU pools itself (card c on cores c x --moe-cpu-threads and up)");
   if (!o.hot_rank.empty() && !std::filesystem::is_regular_file(o.hot_rank))
@@ -97,22 +95,6 @@ inline int64_t proc_field(const char *path, const char *key) {
 inline int64_t drive_read_bytes() { return proc_field("/proc/self/io", "read_bytes:"); }
 inline int64_t anon_kib() { return proc_field("/proc/self/status", "RssAnon:"); }
 inline int64_t mem_available_kib() { return proc_field("/proc/meminfo", "MemAvailable:"); }
-
-inline std::string direct_line(const common::IqDirectStats &now, const common::IqDirectStats &was, uint64_t decode_tokens) {
-  const uint64_t hits = now.hits - was.hits, shared = now.shared - was.shared, misses = now.misses - was.misses, over = now.overflow - was.overflow;
-  const uint64_t pins = hits + shared + misses + over;
-  const double mb = static_cast<double>(now.read_bytes - was.read_bytes) / 1e6, busy = now.busy_s - was.busy_s;
-  char b[400];
-  std::snprintf(b, sizeof b,
-                "direct cache: %llu pins: %llu RAM hits (%.1f %%), %llu shared reads, %llu O_DIRECT misses, %llu overflow; O_DIRECT %.1f MB (%.1f MB for "
-                "each of %llu decode tokens), %.0f MB/s, longest read %.1f ms; %d of %d slots free",
-                static_cast<unsigned long long>(pins), static_cast<unsigned long long>(hits),
-                pins > 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(pins) : 0.0, static_cast<unsigned long long>(shared),
-                static_cast<unsigned long long>(misses), static_cast<unsigned long long>(over), mb,
-                decode_tokens > 0 ? mb / static_cast<double>(decode_tokens) : 0.0, static_cast<unsigned long long>(decode_tokens),
-                busy > 0 ? mb / busy : 0.0, now.max_read_ms, now.free_slots, now.slots);
-  return b;
-}
 
 class StepMeter {
  public:
@@ -191,14 +173,8 @@ class StepMeter {
 template <class M>
 class StepAdapter final : public core::StepModel {
  public:
-  StepAdapter(M &m, int prefill_chunk) : m_(m) {
-    const int cap = std::max(1, m_.step_rows_cap());
-    chunk_ = std::max(cap, (prefill_chunk + cap - 1) / cap * cap);
-  }
-  int slots() const override {
-    if constexpr (kMulti) return m_.slots();
-    return 1;
-  }
+  StepAdapter(M &m, int prefill_chunk) : m_(m), chunk_(std::max(1, prefill_chunk)) {}
+  int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
   int max_rows() const override { return slots(); }
@@ -208,8 +184,7 @@ class StepAdapter final : public core::StepModel {
   void begin(int slot) override {
     check_slot(slot);
     if (on_begin_) on_begin_();
-    if constexpr (kMulti) m_.begin_sequence(slot);
-    else m_.begin_sequence();
+    m_.begin_sequence(slot);
   }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
     (void)next;
@@ -220,25 +195,14 @@ class StepAdapter final : public core::StepModel {
     (void)next;
     run_prompt(slot, tokens, n, &on_rows);
   }
-  int32_t prefill_pick() override { return m_.tokens(last_ + 1)[static_cast<size_t>(last_)]; }
-  void prefill_logits(std::vector<float> &row) override {
-    m_.logits(last_ + 1, all_);
-    const auto v = static_cast<size_t>(m_.config().vocab);
-    row.assign(all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_) * v),
-               all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_ + 1) * v));
-  }
+  int32_t prefill_pick() override { return m_.tokens(1).front(); }
+  void prefill_logits(std::vector<float> &row) override { m_.logits(1, row); }
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
-    if constexpr (kMulti) {
-      const int n = static_cast<int>(slots.size());
-      for (const int sl : slots) check_slot(sl);
-      if (meter_) meter_->before();
-      m_.step_slots(slots.data(), tokens, n);
-      if (meter_) meter_->after(n, n);
-    } else {
-      if (slots.size() != 1) throw std::invalid_argument("deepseek4 adapter: a decode step carries one sequence, not " + std::to_string(slots.size()));
-      check_slot(slots[0]);
-      model_step(tokens, 1, 0);
-    }
+    if (slots.size() != 1) throw std::invalid_argument("deepseek4 adapter: expected one slot");
+    check_slot(slots[0]);
+    if (meter_) meter_->before();
+    m_.step(tokens, 1, slots[0]);
+    if (meter_) meter_->after(1);
   }
   void picks(int rows, int32_t *out) override {
     const auto t = m_.tokens(rows);
@@ -256,35 +220,23 @@ class StepAdapter final : public core::StepModel {
   }
 
  private:
-  static constexpr bool kMulti = requires(M &m, const int *sl, const int32_t *t) { m.step_slots(sl, t, 1); };
   void check_slot(int slot) const {
     if (slot < 0 || slot >= slots()) throw std::invalid_argument("deepseek4 adapter: slot " + std::to_string(slot) + " (the model holds " + std::to_string(slots()) + ")");
   }
   void run_prompt(int slot, const int32_t *tokens, int n, const RowsFn *on_rows) {
     check_slot(slot);
     if (n < 1 || n > chunk_) throw std::invalid_argument("deepseek4 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
-    const int cap = m_.step_rows_cap();
-    for (int i = 0; i < n; i += cap) {
-      const int rows = std::min(cap, n - i);
-      model_step(tokens + i, rows, slot);
-      last_ = rows - 1;
+    m_.prompt(tokens, n, on_rows != nullptr, [&](int i, int rows) {
       if (on_rows) {
         m_.logits(rows, all_);
         (*on_rows)(i, rows, all_.data());
       }
-    }
-  }
-  void model_step(const int32_t *tokens, int rows, int slot) {
-    if (meter_) meter_->before();
-    if constexpr (kMulti) m_.step(tokens, rows, slot);
-    else m_.step(tokens, rows);
-    if (meter_) meter_->after(rows);
+    }, slot);
   }
 
   M &m_;
   StepMeter *meter_ = nullptr;
   int chunk_ = 0;
-  int last_ = 0;
   std::vector<float> all_;
   std::function<void()> on_begin_;
 };

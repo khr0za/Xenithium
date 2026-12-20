@@ -1,14 +1,12 @@
 // xenithium-bake gguf-pack-ds4: a DeepSeek-V4-Flash-0731 model folder from its GGUF files (routed experts stay in GGUF).
-// xenithium-bake gguf-pack-ds4 --gguf SHARD1.gguf --out OUT [--layers 0-3] [--threads 16] [--trunk-per-file-gib 4] [--dry-run] [--allow-mxfp4]
+// xenithium-bake gguf-pack-ds4 --gguf SHARD1.gguf --out OUT [--layers 0-3] [--threads 16] [--trunk-per-file-gib 4] [--dry-run]
 // From the GGUF files (arch deepseek4):
 //   config.json, tokenizer.json (pre-tokenizer joyai-llm), chat_template.jinja, trunk-NN.safetensors (every non-expert
 //   tensor of blocks 0-42 + global tensors: matrices BF16, vectors and compressor APE tables F32, ffn_gate_tid2eid I32),
 //   native/XIQ.json (43 MoE layers' routed experts), SOURCE.txt.
 //
-// NOTE on MXFP4: DeepSeek-V4-Flash-0731-UD-Q4_K_XL stores routed experts as GGML type 39 (MXFP4, 17 B / 32 weights).
-// Opening those shards requires adding GgmlType::mxfp4 = 39 to gguf.hpp/gguf.cpp (block_elems=32, block_bytes=17),
-// and serving them requires MXFP4 MoE kernels or repacking routed experts to IQ4_XS / Q4_K.
-#include <fcntl.h>
+#include <algorithm>
+#include <charconv>
 #include <unistd.h>
 
 #include <chrono>
@@ -16,11 +14,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <thread>
 
 #include "bake.hpp"
+#include "xenithium/arch/deepseek4/arch.hpp"
 #include "xenithium/model/gguf.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -30,12 +31,19 @@ namespace {
 
 namespace fs = std::filesystem;
 using json::Value;
-using model::GgmlType;
 using model::GgufModel;
 using model::GgufTensor;
 
 constexpr int kLayers = 43;
-constexpr uint32_t kGgmlTypeMxfp4 = 39;
+namespace ds4 = arch::deepseek4;
+
+int parse_number(std::string_view s, const char *key, int lo, int hi) {
+  int value = 0;
+  const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), value);
+  if (error != std::errc{} || end != s.data() + s.size() || value < lo || value > hi)
+    throw std::invalid_argument(std::string("--") + key + " expects an integer in " + std::to_string(lo) + ".." + std::to_string(hi));
+  return value;
+}
 
 std::set<int> parse_layers(const std::string &s) {
   std::set<int> out;
@@ -44,35 +52,20 @@ std::set<int> parse_layers(const std::string &s) {
     return out;
   }
   size_t i = 0;
-  while (i < s.size()) {
+  while (i <= s.size()) {
     size_t j = s.find(',', i);
     if (j == std::string::npos) j = s.size();
     const std::string part = s.substr(i, j - i);
     const size_t dash = part.find('-');
-    const int a = std::stoi(part.substr(0, dash)), b = dash == std::string::npos ? a : std::stoi(part.substr(dash + 1));
-    if (a < 0 || b < a || b >= kLayers) throw std::invalid_argument("--layers: " + part + " is not a range in 0-" + std::to_string(kLayers - 1));
+    const int a = parse_number(part.substr(0, dash), "layers", 0, kLayers - 1);
+    const int b = dash == std::string::npos ? a : parse_number(part.substr(dash + 1), "layers", a, kLayers - 1);
     for (int l = a; l <= b; ++l) out.insert(l);
     i = j + 1;
   }
   return out;
 }
 
-int block_of(const std::string &name) {
-  if (name.rfind("blk.", 0) != 0) return -1;
-  return std::stoi(name.substr(4, name.find('.', 4) - 4));
-}
-
-bool is_expert(const std::string &name) {
-  return name.size() > 13 && name.compare(name.size() - 12, 12, "_exps.weight") == 0;
-}
-
 enum class OutDtype { bf16, f32, i32 };
-
-OutDtype out_dtype(const GgufTensor &t) {
-  if (t.type == GgmlType::i32 || t.name.find(".ffn_gate_tid2eid.") != std::string::npos) return OutDtype::i32;
-  if (t.dims.size() == 1 || t.name.find("_compressor_ape.") != std::string::npos) return OutDtype::f32;
-  return OutDtype::bf16;
-}
 
 const char *out_dtype_str(OutDtype d) {
   switch (d) {
@@ -118,6 +111,7 @@ void write_bytes(const std::string &path, const void *data, size_t bytes) {
   {
     std::ofstream f(part, std::ios::binary);
     f.write(static_cast<const char *>(data), static_cast<std::streamsize>(bytes));
+    f.close();
     if (!f) throw std::runtime_error("cannot write " + part);
   }
   fs::rename(part, path);
@@ -171,8 +165,6 @@ void write_trunk(const GgufModel &g, const std::string &out, const std::vector<P
     files.back().push_back(&p);
     cur += p.bytes;
   }
-  std::vector<int> src_fd;
-  for (const auto &sh : g.shards()) src_fd.push_back(::open(sh.path.c_str(), O_RDONLY | O_CLOEXEC));
   for (size_t fi = 0; fi < files.size(); ++fi) {
     char name[64];
     std::snprintf(name, sizeof name, "trunk-%02zu.safetensors", fi);
@@ -198,24 +190,31 @@ void write_trunk(const GgufModel &g, const std::string &out, const std::vector<P
     }
     std::string hs = json::dump(h);
     while (hs.size() % 8) hs += ' ';
-    const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) throw std::runtime_error("cannot write " + part);
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(part.c_str(), "wbx"), &std::fclose);
+    if (!file) throw std::runtime_error("cannot write " + part);
+    const int fd = ::fileno(file.get());
     const uint64_t hl = hs.size();
     pwrite_all(fd, &hl, 8, 0, part);
     pwrite_all(fd, hs.data(), hs.size(), 8, part);
     uint64_t pos = 8 + hl;
     for (const Planned *p : files[fi]) {
-      std::vector<uint8_t> buf(p->bytes);
       const int64_t rows = p->t->rows();
       const int nt = static_cast<int>(std::min<int64_t>(threads, std::max<int64_t>(1, rows / 64)));
       const uint64_t out_row = p->bytes / static_cast<uint64_t>(rows);
-      std::vector<std::thread> pool;
       std::vector<std::string> errors(static_cast<size_t>(nt));
+      std::vector<std::jthread> pool;
       for (int w = 0; w < nt; ++w) {
         pool.emplace_back([&, w] {
           const int64_t r0 = rows * w / nt, r1 = rows * (w + 1) / nt;
           try {
-            convert_rows(g, *p->t, p->dtype, r0, r1, buf.data() + static_cast<size_t>(r0) * out_row);
+            // Bound memory even for the vocabulary matrices. Each worker owns a disjoint range.
+            constexpr int64_t chunk = 256;
+            std::vector<uint8_t> buf(std::min(chunk, r1 - r0) * out_row);
+            for (int64_t r = r0; r < r1; r += chunk) {
+              const int64_t end = std::min(r + chunk, r1);
+              convert_rows(g, *p->t, p->dtype, r, end, buf.data());
+              pwrite_all(fd, buf.data(), (end - r) * out_row, pos + r * out_row, part);
+            }
           } catch (const std::exception &e) {
             errors[static_cast<size_t>(w)] = e.what();
           }
@@ -224,20 +223,13 @@ void write_trunk(const GgufModel &g, const std::string &out, const std::vector<P
       for (auto &th : pool) th.join();
       for (const auto &e : errors)
         if (!e.empty()) throw std::runtime_error(p->t->name + ": " + e);
-      pwrite_all(fd, buf.data(), buf.size(), pos, part);
-      if (::fdatasync(fd) != 0) throw std::runtime_error("write failed: " + part);
-      ::posix_fadvise(fd, static_cast<off_t>(pos), static_cast<off_t>(buf.size()), POSIX_FADV_DONTNEED);
-      const int sfd = src_fd[p->t->shard];
-      if (sfd >= 0) ::posix_fadvise(sfd, static_cast<off_t>(p->t->offset), static_cast<off_t>(p->t->bytes), POSIX_FADV_DONTNEED);
-      pos += buf.size();
+      pos += p->bytes;
     }
-    if (::fsync(fd) != 0 || ::close(fd) != 0) throw std::runtime_error("write failed: " + part);
+    if (::fsync(fd) != 0 || std::fclose(file.release()) != 0) throw std::runtime_error("write failed: " + part);
     fs::rename(part, path);
     std::printf("gguf-pack-ds4: %s: %zu tensors, %.2f GB\n", name, files[fi].size(), static_cast<double>(pos) / 1e9);
     std::fflush(stdout);
   }
-  for (const int fd : src_fd)
-    if (fd >= 0) ::close(fd);
 }
 
 Value make_config(const GgufModel &g) {
@@ -253,13 +245,24 @@ Value make_config(const GgufModel &g) {
   I("hidden_size", g.get_int(A + "embedding_length"));
   I("vocab_size", static_cast<int64_t>(g.get_strs("tokenizer.ggml.tokens").size()));
   I("num_hidden_layers", kLayers);
+  I("max_position_embeddings", g.get_int(A + "context_length"));
+  I("num_key_value_heads", g.get_int(A + "attention.head_count_kv"));
+  if (g.get_int(A + "attention.value_length") != g.get_int(A + "attention.key_length"))
+    throw std::runtime_error("attention key and value lengths must match");
+  if (g.get_str(A + "rope.scaling.type") != "yarn") throw std::runtime_error("expected YaRN RoPE");
+  if (g.get_int(A + "expert_weights_norm") != 1) throw std::runtime_error("expected normalized expert weights");
+  for (const auto *key : {"swiglu_clamp_exp", "swiglu_clamp_shexp"}) {
+    const auto &v = g.get_nums(A + key);
+    if (v.size() != kLayers || !std::all_of(v.begin(), v.end(), [](double x) { return x == 10; }))
+      throw std::runtime_error(A + key + " must be 10 on every layer");
+  }
   I("n_routed_experts", g.get_int(A + "expert_count"));
   I("num_experts_per_tok", g.get_int(A + "expert_used_count"));
   I("moe_intermediate_size", g.get_int(A + "expert_feed_forward_length"));
   I("n_shared_experts", g.get_int(A + "expert_shared_count"));
   I("hash_layer_count", g.get_int(A + "hash_layer_count"));
   F("routed_scaling_factor", g.get_num(A + "expert_weights_scale"));
-  F("router_norm_floor", 1e-20);
+  F("router_norm_floor", 6.103515625e-5);
   c.set("router_score", Value::string("sqrt_softplus"));
   F("swiglu_clamp", g.get_nums(A + "swiglu_clamp_exp").at(0));
   F("rms_norm_eps", g.get_num(A + "attention.layer_norm_rms_epsilon"));
@@ -355,26 +358,6 @@ std::string make_tokenizer(const GgufModel &g) {
   return s;
 }
 
-const char *iq_name(GgmlType t, bool allow_mxfp4) {
-  if (static_cast<uint32_t>(t) == kGgmlTypeMxfp4) {
-    if (allow_mxfp4) return "mxfp4";
-    throw std::runtime_error("routed experts are MXFP4 (ggml type 39): pass --allow-mxfp4 to write manifest, or add MXFP4 MoE kernels / repack to IQ4_XS");
-  }
-  switch (t) {
-    case GgmlType::iq2_xxs: return "iq2_xxs";
-    case GgmlType::iq2_xs: return "iq2_xs";
-    case GgmlType::iq2_s: return "iq2_s";
-    case GgmlType::iq1_m: return "iq1_m";
-    case GgmlType::iq1_s: return "iq1_s";
-    case GgmlType::iq3_s: return "iq3_s";
-    case GgmlType::iq4_xs: return "iq4_xs";
-    case GgmlType::q4_k: return "q4_k";
-    case GgmlType::q6_k: return "q6_k";
-    default: break;
-  }
-  throw std::runtime_error(std::string("routed experts of type ") + model::ggml_type_name(t) + " are not an XIQ type of this pack");
-}
-
 Value file_range(const GgufModel &g, const GgufTensor &t) {
   Value r = Value::object();
   r.set("file", Value::string(g.shards()[t.shard].path));
@@ -383,7 +366,7 @@ Value file_range(const GgufModel &g, const GgufTensor &t) {
   return r;
 }
 
-std::string make_xiq(const GgufModel &g, bool allow_mxfp4) {
+Value make_xiq(const GgufModel &g) {
   const std::string A = "deepseek4.";
   const int64_t hidden = g.get_int(A + "embedding_length"), inter = g.get_int(A + "expert_feed_forward_length");
   const int64_t experts = g.get_int(A + "expert_count");
@@ -399,14 +382,11 @@ std::string make_xiq(const GgufModel &g, bool allow_mxfp4) {
   for (int64_t l = 0; l < kLayers; ++l) {
     const std::string P = "blk." + std::to_string(l) + ".ffn_";
     const GgufTensor &G = g.at(P + "gate_exps.weight"), &U = g.at(P + "up_exps.weight"), &D = g.at(P + "down_exps.weight");
-    if (G.type != U.type) throw std::runtime_error(P + ": gate and up types differ");
-    const std::vector<int64_t> gu_dims{hidden, inter, experts}, dn_dims{inter, hidden, experts};
-    if (G.dims != gu_dims || U.dims != gu_dims || D.dims != dn_dims) throw std::runtime_error(P + "*_exps: unexpected dims");
     Value e = Value::object();
     e.set("m", Value::integer(l));
     e.set("layer", Value::integer(l));
-    e.set("gu", Value::string(iq_name(G.type, allow_mxfp4)));
-    e.set("dn", Value::string(iq_name(D.type, allow_mxfp4)));
+    e.set("gu", Value::string(model::ggml_type_name(G.type)));
+    e.set("dn", Value::string(model::ggml_type_name(D.type)));
     e.set("gate", file_range(g, G));
     e.set("up", file_range(g, U));
     e.set("down", file_range(g, D));
@@ -424,7 +404,7 @@ std::string make_xiq(const GgufModel &g, bool allow_mxfp4) {
   }
   x.set("shards", std::move(shards));
   x.set("layers", std::move(layers));
-  return json::dump(x) + "\n";
+  return x;
 }
 
 void source_lines(const GgufModel &g, std::string &out) {
@@ -441,24 +421,33 @@ void source_lines(const GgufModel &g, std::string &out) {
 int cmd_gguf_pack_ds4(const Args &a) {
   const std::string src = a.str("gguf"), out = a.str("out");
   if (src.empty() || out.empty()) throw std::runtime_error("--gguf SHARD1.gguf and --out DIR are required");
-  const int threads = static_cast<int>(a.num("threads", 16));
-  const uint64_t per_file = static_cast<uint64_t>(a.num("trunk-per-file-gib", 4)) << 30;
-  const bool allow_mxfp4 = a.has("allow-mxfp4");
-  if (threads < 1 || per_file == 0) throw std::runtime_error("--threads and --trunk-per-file-gib must be at least 1");
+  const int threads = parse_number(a.str("threads", "16"), "threads", 1, 1024);
+  const int gib = parse_number(a.str("trunk-per-file-gib", "4"), "trunk-per-file-gib", 1, std::numeric_limits<int>::max());
+  const uint64_t per_file = static_cast<uint64_t>(gib) << 30;
   const std::set<int> layers = parse_layers(a.str("layers"));
   const auto t0 = std::chrono::steady_clock::now();
 
   const GgufModel g = GgufModel::open(src);
   const Value config = make_config(g);
+  const auto cfg = ds4::Config::parse(config);
+  ds4::validate_gguf(cfg, g.tensors());
+  const Value manifest = make_xiq(g);
+  const auto types = ds4::parse_layer_types(manifest, cfg.layers);
+  const auto tokenizer = make_tokenizer(g);
+  const auto &tokens = g.get_strs("tokenizer.ggml.tokens");
+  Value special = Value::object();
+  special.set("bos_token", Value::string(tokens.at(cfg.bos)));
+  special.set("eos_token", Value::string(tokens.at(cfg.eos)));
+  special.set("pad_token", Value::string(tokens.at(g.get_int("tokenizer.ggml.padding_token_id"))));
+  const auto &tmpl = g.get_str("tokenizer.chat_template");
+  if (tmpl.empty()) throw std::runtime_error("empty tokenizer.chat_template");
 
   std::vector<Planned> plan;
   uint64_t total = 0, read = 0;
-  for (const GgufTensor &t : g.tensors()) {
-    const int b = block_of(t.name);
-    if (is_expert(t.name) || t.name.find(".exp_probs_b_vl.") != std::string::npos) continue;
-    if (b >= kLayers) continue;  // skip any trailing MTP blocks if present
-    if (b >= 0 && !layers.count(b)) continue;
-    const OutDtype dt = out_dtype(t);
+  for (const auto &spec : ds4::tensor_specs(cfg)) {
+    if (spec.layer >= 0 && !layers.count(spec.layer)) continue;
+    const auto &t = g.at(spec.name);
+    const auto dt = spec.dtype == model::DType::i32 ? OutDtype::i32 : spec.dtype == model::DType::f32 ? OutDtype::f32 : OutDtype::bf16;
     Planned p{&t, dt, static_cast<uint64_t>(t.numel()) * out_elem_bytes(dt)};
     total += p.bytes;
     read += t.bytes;
@@ -469,28 +458,30 @@ int cmd_gguf_pack_ds4(const Args &a) {
   const auto free_bytes = fs::space(at).available;
   std::printf("gguf-pack-ds4: %zu tensors, %.2f GB read, %.2f GB to write, %.1f GB free\n", plan.size(), static_cast<double>(read) / 1e9,
               static_cast<double>(total) / 1e9, static_cast<double>(free_bytes) / 1e9);
-  const bool room = total + (50ull << 30) <= free_bytes;
+  std::printf("gguf-pack-ds4: verified %zu GGUF tensors on %zu shards, %zu XIQ layers (%s/%s at layer 0)\n",
+              g.tensors().size(), g.shards().size(), types.size(), types.front().gu.c_str(), types.front().dn.c_str());
+  const bool room = total + tokenizer.size() + (16ull << 20) <= free_bytes;
   std::fflush(stdout);
   if (a.has("dry-run")) {
-    if (!room) std::printf("gguf-pack-ds4: not enough free space: the pack must leave 50 GiB free\n");
+    if (!room) std::printf("gguf-pack-ds4: not enough free space for the pack\n");
     return 0;
   }
-  if (!room) throw std::runtime_error("not enough free space: the pack must leave 50 GiB free");
+  if (!room) throw std::runtime_error("not enough free space for the pack");
 
+  if (fs::exists(out) && !fs::is_empty(out)) throw std::runtime_error("--out must be empty to avoid mixing packs");
   fs::create_directories(out + "/native");
-  write_text(out + "/config.json", json::dump(config, json::Style::python) + "\n");
-  write_text(out + "/tokenizer.json", make_tokenizer(g));
-  const fs::path tmpl = fs::path(g.shards()[0].path).parent_path() / "chat_template.jinja";
-  if (fs::exists(tmpl)) fs::copy_file(tmpl, out + "/chat_template.jinja", fs::copy_options::overwrite_existing);
-  else write_text(out + "/chat_template.jinja", g.get_str("tokenizer.chat_template"));
-  write_text(out + "/native/XIQ.json", make_xiq(g, allow_mxfp4));
   write_trunk(g, out, plan, per_file, threads);
+  write_text(out + "/tokenizer.json", tokenizer);
+  write_text(out + "/tokenizer_config.json", json::dump(special) + "\n");
+  write_text(out + "/chat_template.jinja", tmpl);
+  write_text(out + "/native/XIQ.json", json::dump(manifest) + "\n");
 
   std::string s = "xenithium-bake gguf-pack-ds4\n";
   s += "layers " + (a.str("layers").empty() ? std::string("0-42") : a.str("layers")) + "\n";
-  s += std::string("chat_template ") + (fs::exists(tmpl) ? tmpl.string() : "tokenizer.chat_template of the GGUF") + "\n";
+  s += "chat_template tokenizer.chat_template of the GGUF\n";
   source_lines(g, s);
   write_text(out + "/SOURCE.txt", s);
+  write_text(out + "/config.json", json::dump(config, json::Style::python) + "\n");
   std::printf("gguf-pack-ds4: %s done in %.1f s\n", out.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   return 0;
 }

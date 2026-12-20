@@ -1,4 +1,4 @@
-// Xenithium · deepseek4 attention on the host: exact fp32 reference of DeepSeek-V4-Flash-0731 attention
+// Xenithium · deepseek4 attention on the host: fp32 reference of DeepSeek-V4-Flash-0731 attention
 // (llama.cpp src/models/deepseek4.cpp): per-head Q RMSNorm, ratio-0 raw SWA (128), ratio-4 overlap CSA + 64-head LID
 // indexer with APE, ratio-128 HCA with APE, inverse RoPE, grouped wo_a + wo_b.
 #pragma once

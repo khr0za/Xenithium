@@ -72,10 +72,14 @@ struct RowsRoute {
   bool sq = false;  // sqrt_softplus_norm (sig is also true): p = sqrt(softplus(l)), w = p / (sum + floor) * scale
   const float *bias = nullptr;  // sigmoid_norm with route_bias: device fp32 [experts]
   float scale = 1.f, floor = 0.f;
+  bool clamp_sum = false;
+  const int32_t *selected = nullptr;
 };
 inline RowsRoute rows_route(const MoeShape &s, const MoeWeights &w) {
   RowsRoute r;
   r.sq = s.route == MoeRouteMode::sqrt_softplus_norm;
+  r.clamp_sum = s.clamp_route_sum;
+  r.selected = r.sq ? s.selected_experts : nullptr;
   r.sig = s.route == MoeRouteMode::sigmoid_norm || r.sq, r.sg_on = s.shared_gate;
   r.bias = s.route_bias ? w.route_bias : nullptr, r.scale = s.route_scale, r.floor = s.route_floor;
   return r;
@@ -211,8 +215,8 @@ inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const f
     key[x] = k;
   }
   constexpr int kNone = 0x7fffffff;
-  int my_e = 0;
-  for (int j = 0; j < K; ++j) {
+  int my_e = rp.selected && lane < K ? rp.selected[static_cast<size_t>(r) * K + lane] : 0;
+  for (int j = 0; !rp.selected && j < K; ++j) {
     uint32_t m = 0;
 #pragma unroll
     for (int x = 0; x < PER; ++x) m = key[x] > m ? key[x] : m;
@@ -228,7 +232,7 @@ inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const f
   const float pv = lane < K ? (rp.sq ? route_sqrt_softplus(lr[my_e]) : route_sigmoid(lr[my_e])) : 0.f;
   float z = 0.f;
   for (int k2 = 0; k2 < K; ++k2) z += sycl::select_from_group(sg, pv, k2);
-  const float d = rp.sq ? z + rp.floor : z < rp.floor ? rp.floor : z;
+  const float d = rp.sq && !rp.clamp_sum ? z + rp.floor : z < rp.floor ? rp.floor : z;
   if (lane < K) {
     ids[static_cast<size_t>(r) * K + lane] = my_e;
     topw[static_cast<size_t>(r) * K + lane] = pv / d * rp.scale;

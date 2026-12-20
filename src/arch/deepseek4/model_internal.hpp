@@ -27,7 +27,6 @@ struct Model::Card {
   kernels::MhcScratch hsc;
   std::unique_ptr<DeviceAttn> d_attn;
   uint32_t *err = nullptr;
-  float *hash_bias = nullptr;
   kernels::PairWire pw;
   kernels::MoeScratch msc;
   kernels::MoeWire mw;

@@ -529,6 +529,8 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
   const int H = s.hidden;
   const bool sg_on = s.shared_gate;  // false: the shared expert's weight is 1
   const float r_scale = s.route_scale, r_floor = s.route_floor;
+  const bool clamp_sum = s.clamp_route_sum;
+  const int32_t *selected = kSqrt ? s.selected_experts : nullptr;
   const int E = s.experts, K = s.topk, card = s.card, cards = s.cards, per_ep = E / s.cards;
   const int l0 = s.tp ? 0 : card * per_ep, l1 = s.tp ? E : (card + 1) * per_ep;  // the list's experts
   const int T = s.shared_inter / kW;
@@ -584,7 +586,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
 #pragma unroll
               for (int x = 0; x < PER; ++x) {
                 const int e = x * kRouteLanes + lane;
-                const bool live = e < E;
+                const bool live = !selected && e < E;
                 const float pe = route_p<kSqrt>(lr[live ? x * kRouteLanes : 0]);  // the fp32 logit, as llama.cpp
                 const float kv = pe + (bias && live ? bias[e] : 0.f);  // + 0 without a bias: p >= +0, so the same bits
                 key[x] = live ? ordered32(sycl::bit_cast<uint32_t>(kv)) : 0u;
@@ -601,8 +603,8 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             const float gate_logit = sg_on ? logits[static_cast<size_t>(r) * ld + E] : 0.f;
             if constexpr (kSig) {
               constexpr int kNone = 0x7fffffff;
-              int my_e = 0;
-              for (int j = 0; j < K; ++j) {
+              int my_e = selected && r < rows && lane < K ? selected[static_cast<size_t>(r) * K + lane] : 0;
+              for (int j = 0; !selected && j < K; ++j) {
                 const uint32_t m = sycl::reduce_over_group(sg, tree_max(key), sycl::maximum<uint32_t>());
                 int xi = PER;  // this lane's first expert at the key (its lowest id: a lane's ids ascend with x)
 #pragma unroll
@@ -616,7 +618,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
               const float pv = lane < K ? route_p<kSqrt>(logits[static_cast<size_t>(r) * ld + my_e]) : 0.f;
               float z = 0.f;  // rank order on every lane: the same bits on every lane and card
               for (int k2 = 0; k2 < K; ++k2) z += sycl::select_from_group(sg, pv, k2);
-              const float d = kSqrt ? z + r_floor : z < r_floor ? r_floor : z;
+              const float d = kSqrt && !clamp_sum ? z + r_floor : z < r_floor ? r_floor : z;
               p.weight = pv / d * r_scale;
             } else {
               uint32_t mine = 0u, top = 0u;  // lane j < K: the j-th largest key; top: the largest
@@ -2503,9 +2505,11 @@ void moe_route_ref_logits(const MoeShape &s, int rows, const float *logits, int 
         if (an != bn) return bn;  // NaN last
         return a.first > b.first;
       });
+      if (sq && s.selected_experts)
+        for (int j = 0; j < K; ++j) v[j].second = s.selected_experts[static_cast<size_t>(r) * K + j];
       float z = 0.f;
       for (int j = 0; j < K; ++j) z += p[v[j].second];
-      const float d = sq ? z + s.route_floor : z < s.route_floor ? s.route_floor : z;
+      const float d = sq && !s.clamp_route_sum ? z + s.route_floor : z < s.route_floor ? s.route_floor : z;
       for (int j = 0; j < K; ++j) {
         o.ids[static_cast<size_t>(r) * K + j] = v[j].second;
         o.topw[static_cast<size_t>(r) * K + j] = p[v[j].second] / d * s.route_scale;

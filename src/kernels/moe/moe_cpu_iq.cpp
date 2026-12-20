@@ -16,6 +16,7 @@
 // an activation row do not depend on the weights, so they are made once per call (group_sums) and a weight row adds 8
 // products per super-block.
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+#include "xenithium/kernels/moe/mxfp4.hpp"
 #include <immintrin.h>
 
 #include <algorithm>
@@ -126,6 +127,10 @@ void scales<IqType::iq1_s>(const uint8_t *b, float *sh) {
     const uint16_t qh = ld<uint16_t>(b + iq::kIq1sQh + 2 * ib);
     sh[2 * ib] = sh[2 * ib + 1] = d * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
   }
+}
+template <>
+void scales<IqType::mxfp4>(const uint8_t *b, float *sh) {
+  for (int g = 0; g < 8; ++g) sh[2 * g] = sh[2 * g + 1] = DecMxfp4::scale(b[17 * g]);
 }
 template <>
 void scales<IqType::iq4_xs>(const uint8_t *b, float *sh) {  // ls - 32
@@ -244,6 +249,15 @@ void weights<IqType::iq1_s>(const uint8_t *b, int8_t *w) {
       for (int j = 0; j < 8; ++j) w[32 * ib + 8 * l + j] = static_cast<int8_t>(8 * static_cast<int8_t>((grid >> (8 * j)) & 255) + delta);
     }
   }
+}
+template <>
+void weights<IqType::mxfp4>(const uint8_t *b, int8_t *w) {
+  for (int g = 0; g < 8; ++g)
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t q = b[17 * g + 1 + i];
+      w[32 * g + i] = DecMxfp4::values[q & 15];
+      w[32 * g + i + 16] = DecMxfp4::values[q >> 4];
+    }
 }
 template <>
 void weights<IqType::iq4_xs>(const uint8_t *b, int8_t *w) {
@@ -613,6 +627,27 @@ struct Dec512<IqType::iq1_s> {
   }
 };
 
+template <>
+struct Dec512<IqType::mxfp4> {
+  __m512i tbl;
+  XEN_IQ512 Dec512() {
+    alignas(64) uint16_t t[32] = {};
+    for (int e = 0; e < 16; ++e) t[e] = bf_int(DecMxfp4::values[e]);
+    tbl = _mm512_load_si512(t);
+  }
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) { scales<IqType::mxfp4>(b, sh); }
+  XEN_IQ512 void chunk(const uint8_t *b, int c, __m512i &lo, __m512i &hi) const {
+    const auto *p = b + 34 * c + 1;
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+    const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 17));
+    const __m256i q = _mm256_set_m128i(d, a);
+    const __m256i mask = _mm256_set1_epi8(15);
+    const __m256i nl = _mm256_and_si256(q, mask), nh = _mm256_and_si256(_mm256_srli_epi16(q, 4), mask);
+    const __m512i pairs = _mm512_inserti64x4(_mm512_castsi256_si512(nl), nh, 1);
+    to_bf16(_mm512_shuffle_i64x2(pairs, pairs, 0xd8), tbl, lo, hi);
+  }
+};
+
 // IQ4_XS: qs[128]: sub-block ib = the low nibbles of qs[16 ib .. 16 ib + 15], then their high nibbles.
 template <>
 struct Dec512<IqType::iq4_xs> {
@@ -814,6 +849,7 @@ Rows16 pick(IqType t, bool simd, int r) {
     case IqType::iq2_xs: return pick_r<IqType::iq2_xs>(simd, r);
     case IqType::iq1_m: return pick_r<IqType::iq1_m>(simd, r);
     case IqType::iq1_s: return pick_r<IqType::iq1_s>(simd, r);
+    case IqType::mxfp4: return pick_r<IqType::mxfp4>(simd, r);
     case IqType::q4_k: return pick_r<IqType::q4_k>(simd, r);
     default: throw std::invalid_argument("moe_cpu_iq: expert type not supported on the CPU");
   }

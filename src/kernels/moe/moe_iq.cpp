@@ -26,6 +26,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "moe/moe_iq_dec.hpp"
+#include "moe/moe_mxfp4_dec.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -610,7 +611,7 @@ void iq_check(const MoeShape &s, const MoeWeights &w, int kM) {
 // down: iq3_xxs 3,2 (1 row: 55.1 us against 85.8 us for 1,1), iq4_xs its one form.
 template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, IqConfig c) {
-  if constexpr (std::is_same_v<DEC, DecIq4xs>) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);  // its one form
+  if constexpr (std::is_same_v<DEC, DecMxfp4Device> || std::is_same_v<DEC, DecIq4xs>) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);  // its one form
   if constexpr (std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s>) {  // no signs. lookup 3 (SLM, the default with PQ) or 1 (global)
     // 1 row x 6 experts: 3,1 71.1 us, 1,1 87.3 us.
     if constexpr (PQ)
@@ -787,6 +788,12 @@ sycl::event gu_list(sycl::queue &q, const IqGuArgs &a, int segs, int inter_c) {
 }
 template <typename DEC>
 sycl::event dn_list(sycl::queue &q, IqDnArgs a, int segs, int inter_c) {
+  if constexpr (std::is_same_v<DEC, DecMxfp4Device>) {
+    if (inter_c == kQK) {
+      a.S = 1;
+      return iq_down<DEC, 1, 1, 1, 8, 4, true>(q, a, segs);
+    }
+  }
   a.S = inter_c / (2 * kQK);
   if constexpr (std::is_same_v<DEC, DecQ6k>) return iq_down<DEC, 1, 1, 2, 4, 4, true>(q, a, segs);
   return iq_down<DEC, 1, 1, 2, 8, 4, true>(q, a, segs);
@@ -828,6 +835,7 @@ sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs,
     case IqType::iq2_xxs: return gu_list<DecIq2xxs>(q, a, max_segs, l.inter_c());
     case IqType::iq2_s: return gu_list<DecIq2s>(q, a, max_segs, l.inter_c());
     case IqType::iq3_s: return gu_list<DecIq3s>(q, a, max_segs, l.inter_c());
+    case IqType::mxfp4: return gu_list<DecMxfp4Device>(q, a, max_segs, l.inter_c());
     case IqType::iq4_xs: return gu_list<DecIq4xs>(q, a, max_segs, l.inter_c());
     default: throw std::invalid_argument("moe_iq_rows_gate_up: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_s, iq3_s, iq4_xs)");
   }
@@ -846,6 +854,7 @@ sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, co
   a.row_bytes = static_cast<uint32_t>(l.dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
   switch (l.dn) {
     case IqType::iq3_xxs: return dn_list<DecIq3xxs>(q, a, max_segs, l.inter_c());
+    case IqType::mxfp4: return dn_list<DecMxfp4Device>(q, a, max_segs, l.inter_c());
     case IqType::iq4_xs: return dn_list<DecIq4xs>(q, a, max_segs, l.inter_c());
     case IqType::q6_k: return dn_list<DecQ6k>(q, a, max_segs, l.inter_c());
     default: throw std::invalid_argument("moe_iq_rows_down: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs, q6_k)");
@@ -876,7 +885,7 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
   a.nl = nl, a.cap = iq_grid_cap(c, nl, std::min(rows, kM)), a.row2 = iq_row2_on() ? 1 : 0;
   a.hq = iq_hq_mode(l, a.HW), a.hK = l.dn_k();
   if (l.gu != IqType::iq2_xxs && l.gu != IqType::iq2_s && l.gu != IqType::iq2_xs && l.gu != IqType::iq1_m && l.gu != IqType::iq1_s && l.gu != IqType::iq3_s && l.gu != IqType::iq4_xs &&
-      l.gu != IqType::q4_k)
+      l.gu != IqType::mxfp4 && l.gu != IqType::q4_k)
     throw std::invalid_argument("moe_iq_gate_up: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_xs, iq2_s, iq3_s, iq4_xs, iq1_m, iq1_s, q4_k)");
   // x pre-quantised into the shared slot's partial rows (slot kM x topk: written only by the shared down, after this
   // launch; kM rows x hidden fp32 hold kM records of 1.125 hidden bytes)
@@ -897,6 +906,7 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
     case IqType::iq2_s: e = gu_by_type<DecIq2s>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::iq2_xs: e = gu_by_type<DecIq2xs>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::iq3_s: e = gu_by_type<DecIq3s>(q, a, nl, l.inter_c(), rows, c); break;
+    case IqType::mxfp4: e = gu_by_type<DecMxfp4Device>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::iq4_xs: e = gu_by_type<DecIq4xs>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::q4_k: e = gu_q4k(q, a, nl, l.inter_c(), rows); break;
     case IqType::iq1_m: e = gu_by_type<DecIq1m>(q, a, nl, l.inter_c(), rows, c); break;
@@ -922,7 +932,7 @@ sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, con
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = iq_grid_cap(c, nl, std::min(rows, kM)), a.row2 = iq_row2_on() ? 1 : 0;
   if (l.dn != IqType::iq3_xxs && l.dn != IqType::iq4_xs && l.dn != IqType::q6_k && l.dn != IqType::iq1_m && l.dn != IqType::iq1_s && l.dn != IqType::iq2_xxs && l.dn != IqType::iq2_xs &&
-      l.dn != IqType::q4_k)
+      l.dn != IqType::mxfp4 && l.dn != IqType::q4_k)
     throw std::invalid_argument("moe_iq_down: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs, q6_k, iq1_m, iq1_s, iq2_xxs, iq2_xs, q4_k)");
   // h pre-quantised into each h row's unused columns [K, HW) (a TP card's h row has max(inter, shared_inter) columns.
   // K = dn_k: inter_c, DeepSeek inter_c + h_pad): codes at byte 2 K, scales at byte 3 K. Needs HW >= 1.5625 K, else
@@ -945,6 +955,7 @@ sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, con
   const bool use_pad3 = l.h_pad && l.dn_nb() == 3;
   switch (l.dn) {
     case IqType::iq3_xxs: e = dn_by_type<DecIq3xxs>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::mxfp4: e = dn_by_type<DecMxfp4Device>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
     case IqType::iq4_xs: e = use_pad3 ? dn_pad<DecIq4xs>(q, a, nl, l.dn_nb(), c) : dn_by_type<DecIq4xs>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
     case IqType::q6_k: e = use_pad3 ? dn_pad<DecQ6k>(q, a, nl, l.dn_nb(), c) : dn_by_type<DecQ6k>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
     case IqType::q4_k: e = use_pad3 ? dn_pad<DecQ4k>(q, a, nl, l.dn_nb(), c) : dn_q4k(q, a, nl, l.dn_k(), l.dn_nb(), rows); break;
