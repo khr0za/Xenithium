@@ -11,7 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 
-#include "xenithium/arch/deepseek4/arch.hpp"
+#include "../src/arch/deepseek4/cache.hpp"
 #include "xenithium/arch/deepseek4/hash.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
@@ -302,6 +302,34 @@ void check_model() {
   for (int c = 0; c < 8; ++c) require(l.h_off(c) == 0 && l.dn_first(c) == c, "MXFP4 card offsets");
   check_cpu_expert(l);
   require(arch->budget(ck, p).expert_bytes == l.stride, "XIQ budget");
+  p.context = 65536;
+  const auto one = arch->budget(ck, p);
+  p.seqs = 16;
+  const auto many = arch->budget(ck, p);
+  const auto bf = d::slot_state_bytes(cfg, p.context), fp = d::cache_bytes(cfg, p.context, true);
+  require(many.resident_non_expert - one.resident_non_expert == 15 * bf, "slot budget");
+  require(bf == 468729856 && fp == 243286016, "BF16/FP8 compressed KV budget");
+  std::printf("16 x 65536 KV per card: BF16 %.3f GiB, FP8 %.3f GiB\n", 16.0 * bf / (1 << 30), 16.0 * fp / (1 << 30));
+  auto compressed = mc.root();
+  compressed.set("compressed_kv_dtype", Value::string("fp8"));
+  std::ofstream(pack.path / "config.json") << json::dump(compressed);
+  const auto fp_arch = m::open_arch(m::ModelConfig::load(pack.path));
+  const auto reduced = fp_arch->budget(ck, p);
+  require(many.resident_non_expert - reduced.resident_non_expert == 16 * (bf - fp), "FP8 model configuration");
+  p.context *= 2;
+  const auto pooled = fp_arch->budget(ck, p);
+  require(pooled.resident_non_expert - reduced.resident_non_expert == 2 * 65536 * cfg.rope_dims * 4,
+          "shared pool keeps the same KV storage when context grows");
+  compressed.set("compressed_kv_dtype", Value::string("bad"));
+  std::ofstream(pack.path / "config.json") << json::dump(compressed);
+  reject([&] { m::open_arch(m::ModelConfig::load(pack.path)); }, "compressed_kv_dtype");
+  std::ofstream(pack.path / "config.json") << json::dump(mc.root());
+  p.seqs = 17;
+  reject([&] { arch->budget(ck, p); }, "1..16");
+  p.seqs = 1;
+  p.dense_bytes = 2;
+  for (const auto &w : arch->dense_plan(ck, p))
+    if (w.comp == m::Component::shared_expert) require(w.store == m::DenseSpec::Store::i8, "shared decode projection");
   p.cards = 3;
   reject([&] { arch->dense_plan(ck, p); }, "card counts");
   p.cards = 8;
