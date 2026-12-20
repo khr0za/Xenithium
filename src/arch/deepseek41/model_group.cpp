@@ -23,6 +23,8 @@
 
 #include "head.hpp"
 #include "model_internal.hpp"
+#include "prefill_schedule.hpp"
+#include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/model.hpp"
@@ -45,29 +47,6 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
 
-// The pools' group requests at the same time (glm53's each_pool): fn(c) for each card, cards 1.. on their own threads and
-// card 0 on the caller's. Every thread ends before the first error is thrown again.
-template <class Fn>
-void each_pool(int nc, Fn fn) {
-  std::exception_ptr err[kMaxCards];
-  std::thread t[kMaxCards];
-  for (int c = 1; c < nc; ++c)
-    t[c] = std::thread([&, c] {
-      try {
-        fn(c);
-      } catch (...) {
-        err[c] = std::current_exception();
-      }
-    });
-  try {
-    fn(0);
-  } catch (...) {
-    err[0] = std::current_exception();
-  }
-  for (int c = 1; c < nc; ++c) t[c].join();
-  for (int c = 0; c < nc; ++c)
-    if (err[c]) std::rethrow_exception(err[c]);
-}
 }  // namespace
 
 void Model::setup_group(const l0::Loader &loader) {
@@ -212,16 +191,28 @@ void Model::setup_group(const l0::Loader &loader) {
     } else if (exchange_ && !pse.xchg) {
       stream_note = "; stream off (the live expert exchange is on; XEN_DS_PROMPT_STREAM_XCHG=1 keeps it on)";
     } else if (sbudget > 0) {
-      const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk, PR = pse.pass_rows;
-      grp->ratio = pse.ratio, grp->pass_rows = PR;
+      const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
       for (int m = 0; m < M; ++m) grp->stride = std::max(grp->stride, experts_->layout(m).stride);
-      const auto z = k::moe_rows_sizes(sets_->moe.shape_of(0), PR, sets_->moe.w[0][0].router.n);
-      const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 256 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
       const size_t xpb = pse.experts ? Rg * K * 4 * 2 + static_cast<size_t>(E) * 8 : 0;
       const size_t router = resident ? Rg * sets_->moe.w[0][0].router.n * 4 : 0;
-      const size_t fixed = router + Rg * H * 4 + Rg * K * 8 + Rg * 4 + scratch + static_cast<size_t>(M) * E * 8 + xpb;
+      const size_t fixed = router + Rg * H * 4 + Rg * K * 8 + Rg * 4 + static_cast<size_t>(M) * E * 8 + xpb;
       // At least four blobs per half. Budget the largest possible table count.
-      const size_t used = fixed + (resident ? 0 : static_cast<size_t>(E) * 8 * ((E + 3) / 4)) + 64 * 64;
+      const size_t tables = resident ? 0 : static_cast<size_t>(E) * 8 * ((E + 3) / 4);
+      auto buffers = [&](int rows) { return k::moe_rows_sizes(sets_->moe.shape_of(0), rows, sets_->moe.w[0][0].router.n); };
+      auto bytes = [&](const k::MoeRowsSizes &z) {
+        const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 256 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
+        return fixed + tables + scratch + 64 * 64;
+      };
+      // A single resident pass reuses decoded IQ blocks across the group. Keep
+      // the VRAM floor and an explicit pass size, including for low-memory tests.
+      int PR = pse.pass_rows;
+      if (resident && !util::env_set("XEN_DS_PROMPT_STREAM_PASS")) {
+        PR = G;
+        while (PR > cap && bytes(buffers(PR)) > sbudget) PR = std::max(cap, PR / 2 / cap * cap);
+      }
+      grp->ratio = pse.ratio, grp->pass_rows = PR;
+      const auto z = buffers(PR);
+      const size_t used = bytes(z);
       const size_t ring = sbudget > used ? sbudget - used : 0;
       const int slots = !resident && grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
       if (resident && sbudget < used) {
@@ -301,7 +292,7 @@ void Model::setup_group(const l0::Loader &loader) {
                       static_cast<double>(gst_.ring_bytes) / 1048576.0, static_cast<double>(dev_bytes - dev0) / 1048576.0, static_cast<double>(stream_reserve_) / 1073741824.0, PR,
                       pse.experts ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio,
                       grp->rehot ? ", hot tables rebuilt at each group call (live exchange)" : "");
-        stream_note = resident ? "; stream on (resident TP8 experts, grouped XMX)" : b;
+        stream_note = resident ? "; stream on (resident TP8 experts, grouped XMX), pass " + std::to_string(PR) + " rows" : b;
       }
     }
     char hb[160];
@@ -377,7 +368,7 @@ void Model::stream_layer(int m, int n) {
     Group::StreamCard &T = G.st[c];
     k::MoeWeights w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
     w.blobs = T.hot + static_cast<size_t>(m) * E, w.cold = nullptr;
-    k::moe_rows_picks(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), n, G.pass_rows, G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
+    k::moe_rows_picks(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
   }
   // piece k's table (pinned host): each of its experts -> its blob in VRAM half k & 1
   auto piece_tab = [&](int c, int k) {
@@ -400,7 +391,7 @@ void Model::stream_layer(int m, int n) {
     q.memcpy(T.tab + static_cast<size_t>(k) * E, tab, static_cast<size_t>(E) * 8);
     k::MoeWeights w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
     w.blobs = T.tab + static_cast<size_t>(k) * E, w.cold = nullptr;
-    k::moe_rows_picks(q, S.moe.shape_of(c), n, G.pass_rows, G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, true);
+    k::moe_rows_picks(q, S.moe.shape_of(c), n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, true);
     if (c == 0) gst_.streamed += static_cast<uint64_t>(piece_n(c, k)), gst_.stream_bytes += static_cast<uint64_t>(piece_n(c, k)) * stride;
   };
   if (G.overlap) {
@@ -544,18 +535,22 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   });
   uint64_t cold_pairs = 0;
   double ta = 0, tp = 0, tb = 0;
-  // XEN_DS_GROUP_CHECK (default 1 at 2 cards, 2 at 4 or 8 cards): after each layer's pass A wait, read every card's wire
+  // XEN_DS_GROUP_CHECK (default 1 at 2 cards, 2 at 4 or 8 cards with a CPU pool): after each layer's pass A wait, read every card's wire
   // error words. A timed-out mailbox wait then stops the call at its layer, with the cards and wires in the message.
   // 2: also a wait and a check after each pass B. 0: only the check at the end.
   // 4 cards need the wait after pass B: without it the first 3,555-token prompt on core5's cards 0-3 ended with "a
   // mailbox wait timed out (wire error bits 1)" (344c81b, 2026-12-09); with it 6 of 6 prompts of 3,782 tokens ran
   // (0b462cc, XEN_DS_GROUP_CHECK=2: 125-127 tok/s). The likely cause: the four-card sum's one launch, which now runs as
   // three (kernels/comm/mailbox_esimd.hpp); not yet run on the cards without the wait.
-  // XEN_DS_PASSB_DRAIN (default 1 at 4 or 8 cards, else 0): the wait after each pass B without the check's reads, so
+  // XEN_DS_PASSB_DRAIN (default 1 at 4 or 8 cards except resident hybrid TP8): the wait after each pass B without the check's reads, so
   // XEN_DS_GROUP_CHECK=0 or 1 keeps it at 4 cards. 0 with XEN_DS_GROUP_CHECK below 2 gives the order without the wait
   // (the test of the three launches alone); XEN_DS_GROUP_CHECK=2 always waits.
-  const int chk = env_int("XEN_DS_GROUP_CHECK", nc_ >= 4 ? 2 : 1);
-  const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", nc_ >= 4 ? 1 : 0) != 0;
+  // Fully resident hybrid TP8 has no host mailbox consumer. Each card submits
+  // in order on its own queue. The final head still checks all sticky errors.
+  const bool resident = !cpu_on_ && nc_ == 8 && cards_[0]->pw.quad.dma.on() && !profiling_ && !fab_.profiling() && !part_prof_;
+  const int chk = env_int("XEN_DS_GROUP_CHECK", resident ? 0 : nc_ >= 4 ? 2 : 1);
+  const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !resident && nc_ >= 4 ? 1 : 0) != 0;
+  const bool parallel = resident && NC > 1 && chk == 0 && !drain_b;
   // (failure path only) The first chunk whose block output y holds a NaN on card c, -1 = none: a timed-out take gives
   // NaN words and a chunk reads no later chunk, so it is the chunk of the first failure.
   auto nan_chunk = [&](int c) {
@@ -597,60 +592,48 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     if (m < 0) throw std::logic_error("deepseek41 model: every layer is MoE (Config::moe_slot)");
     // pass A
     auto t0 = std::chrono::steady_clock::now();
-    for (int ch = 0; ch < NC; ++ch) {
+    pair_parity_ = prefill_chunks(nc_, NC, pair_parity_, parallel, [&](int c, int ch, int parity) {
       const int rows = rows_of(ch);
       const int64_t bound = pos0 + static_cast<int64_t>(ch) * cap + rows;
-      for (int c = 0; c < nc_; ++c) {  // as submit_step: the previous layer's FFN post (and the n-gram add), this layer's attention pre
-        auto &q = fab_.compute(static_cast<size_t>(c));
-        Card &K = *cards_[static_cast<size_t>(c)];
-        const size_t cs = static_cast<size_t>(c);
-        bf16 *res = res_of(c, ch);
-        k::MhcMix *mix = mix_of(c, ch);
-        const k::MhcMix *prev = l == 0 ? nullptr : mix;
-        if (ei >= 0) {
-          if (l > 0) k::mhc_post(q, hs, rows, res, y_of(c, ch), mix);
-          const auto *e = reinterpret_cast<const k::engram_bf16 *>(G.eng + static_cast<size_t>(ch) * eng_chunk + static_cast<size_t>(ei) * cap * kEngramDim);
-          k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
-          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
-        } else if (l == 0) {
-          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
-        } else {
-          k::mhc_post_pre(q, hs, rows, res, y_of(c, ch), S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
-        }
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      Card &K = *cards_[static_cast<size_t>(c)];
+      const size_t cs = static_cast<size_t>(c);
+      bf16 *res = res_of(c, ch);
+      k::MhcMix *mix = mix_of(c, ch);
+      const k::MhcMix *prev = l == 0 ? nullptr : mix;
+      if (ei >= 0) {
+        if (l > 0) k::mhc_post(q, hs, rows, res, y_of(c, ch), mix);
+        const auto *e = reinterpret_cast<const k::engram_bf16 *>(G.eng + static_cast<size_t>(ch) * eng_chunk + static_cast<size_t>(ei) * cap * kEngramDim);
+        k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
+        k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
+      } else if (l == 0) {
+        k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
+      } else {
+        k::mhc_post_pre(q, hs, rows, res, y_of(c, ch), S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], x_of(c, ch), mix, prev);
       }
-      {
-        bf16 *xs[kMaxCards] = {}, *ys[kMaxCards] = {};
-        int32_t *segs[kMaxCards] = {};
-        k::CsaSel *sels[kMaxCards] = {};
-        for (int c = 0; c < nc_; ++c)
-          xs[c] = x_of(c, ch), ys[c] = y_of(c, ch), segs[c] = G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec,
-          sels[c] = G.card[c].sel[static_cast<size_t>(ch)].data();
-        if (dspark_) capture(l, rows, static_cast<int>(bound) - rows, res_of(0, ch));
-        submit_attention(l, rows, bound, xs, ys, segs, sels);
+      if (head_->spark && l >= DSpark::first_layer)
+        head_->spark->capture(c, l - DSpark::first_layer, rows, static_cast<int>(bound) - rows, nullptr, res);
+      if (dspark_ && c == 0) capture(l, rows, static_cast<int>(bound) - rows, res);
+      K.submit_attention(q, cfg_, S.csa, c, l, rows, bound, x_of(c, ch), y_of(c, ch),
+                         G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0, parity);
+      k::mhc_post_pre(q, hs, rows, res_of(c, ch), y_of(c, ch), S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], x_of(c, ch), mix_of(c, ch),
+                      mix_of(c, ch));
+      if (!cpu_on_) return;
+      // In-order queue: the route and its optional picks finish before
+      // the next chunk writes the record. Only mail and x outlive pass A.
+      k::MoeScratch sc = K.msc;
+      sc.hits = nullptr;
+      k::MoeCpuLink lk = cpu_link_[c];
+      lk.mail = G.card[c].mail + ch;
+      lk.x = G.card[c].xh + static_cast<size_t>(ch) * k::kMoeCpuRows * H;
+      lk.state = G.card[c].state;
+      k::moe_route_group(q, S.moe.shape_of(c), rows, x_of(c, ch), S.moe.w[cs][static_cast<size_t>(m)], sc, lk);
+      if (G.stream) {  // the chunk's picks for moe_rows_picks (rows [ch x cap, ...) of the group)
+        Group::StreamCard &T = G.st[c];
+        const size_t r0 = static_cast<size_t>(ch) * cap;
+        k::moe_route_picks(q, S.moe.shape_of(c), sc.route, rows, T.ids + r0 * cfg_.topk, T.topw + r0 * cfg_.topk, T.sg + r0);
       }
-      for (int c = 0; c < nc_; ++c) {
-        auto &q = fab_.compute(static_cast<size_t>(c));
-        Card &K = *cards_[static_cast<size_t>(c)];
-        const size_t cs = static_cast<size_t>(c);
-        k::mhc_post_pre(q, hs, rows, res_of(c, ch), y_of(c, ch), S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], x_of(c, ch), mix_of(c, ch),
-                        mix_of(c, ch));
-        if (!cpu_on_) continue;
-        // In-order queue: the route and its optional picks finish before
-        // the next chunk writes the record. Only mail and x outlive pass A.
-        k::MoeScratch sc = K.msc;
-        sc.hits = nullptr;
-        k::MoeCpuLink lk = cpu_link_[c];
-        lk.mail = G.card[c].mail + ch;
-        lk.x = G.card[c].xh + static_cast<size_t>(ch) * k::kMoeCpuRows * H;
-        lk.state = G.card[c].state;
-        k::moe_route_group(q, S.moe.shape_of(c), rows, x_of(c, ch), S.moe.w[cs][static_cast<size_t>(m)], sc, lk);
-        if (G.stream) {  // the chunk's picks for moe_rows_picks (rows [ch x cap, ...) of the group)
-          Group::StreamCard &T = G.st[c];
-          const size_t r0 = static_cast<size_t>(ch) * cap;
-          k::moe_route_picks(q, S.moe.shape_of(c), sc.route, rows, T.ids + r0 * cfg_.topk, T.topw + r0 * cfg_.topk, T.sg + r0);
-        }
-      }
-    }
+    });
     if (!cpu_on_) {
       for (int c = 0; c < nc_; ++c)
         k::moe_rows_route(fab_.compute(c), S.moe.shape_of(c), 0, n, G.card[c].x, S.moe.w[c][m], G.st[c].rsc, false);
@@ -695,13 +678,14 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         gst_.stream_ms += ms_since(tsl);
         tp += ms_since(t0);
         t0 = std::chrono::steady_clock::now();
-        for (int ch = 0; ch < NC; ++ch) {  // pass B: the two cards' partials -> the block output (bf16)
-          const int rows = rows_of(ch);
-          for (int c = 0; c < nc_; ++c)
-            k::pair_reduce(fab_.compute(static_cast<size_t>(c)), rows, H, G.st[c].yf + static_cast<size_t>(ch) * cap * H, &cards_[static_cast<size_t>(c)]->pw,
-                           pair_parity_, y_of(c, ch));
-          pair_parity_ ^= 1;
-        }
+        // CSA needs the 32-row window guard. The contiguous expert output
+        // can use the entire 128-row Hybrid TP8 mailbox in one transfer.
+        const int tile = parallel ? k::kPairRows : cap;
+        pair_parity_ = prefill_chunks(nc_, (n + tile - 1) / tile, pair_parity_, parallel, [&](int c, int ch, int parity) {
+          const size_t off = static_cast<size_t>(ch) * tile * H;
+          k::pair_reduce(fab_.compute(c), std::min(tile, n - ch * tile), H, G.st[c].yf + off,
+                         &cards_[c]->pw, parity, G.card[c].y + off);
+        });
         finish_b(l);
         tb += ms_since(t0);
         ++gst_.stream_layers;
@@ -709,7 +693,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       }
       ++gst_.pool_layers;
     }
-    each_pool(nc_, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
+    each_card(nc_, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(&G.pool[c]);  // pass A is done: no request is in flight
     tp += ms_since(t0);
     // pass B

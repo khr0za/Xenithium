@@ -3,6 +3,7 @@
 // pick over both cards' vocabulary halves).
 #pragma once
 
+#include "dspark_gpu.hpp"
 #include <cstdint>
 #include <vector>
 #include <sycl/sycl.hpp>
@@ -38,6 +39,8 @@ class Head {
   Head(const Head &) = delete;
   Head &operator=(const Head &) = delete;
   ~Head();
+  friend class DSparkGpu;
+  std::unique_ptr<DSparkGpu> spark;
 
   // The caller must have completed the previous embed before reusing these pinned ids.
   void set_ids(const int32_t *ids, int rows);

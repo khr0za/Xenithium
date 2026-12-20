@@ -26,6 +26,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/settings/check.hpp"
+#include "../src/arch/deepseek41/step_graph.hpp"
 
 namespace core = xenithium::core;
 namespace d = xenithium::arch::deepseek41;
@@ -247,6 +248,49 @@ core::BatchConfig batch_config() {
   bc.eos_ids = {0};
   bc.log_interval_s = 0;
   return bc;
+}
+
+void graph_steps() {
+  namespace k = xenithium::kernels;
+  using Key = d::StepGraphKey;
+  int32_t records[16 * k::kSegRec]{};
+  int64_t pos[16]{};
+  int slot[16];
+  for (int i = 0; i < 16; ++i) slot[i] = i;
+  expect(d::stage_segments(records, pos, slot, 16, 1) == 16, "TP8 graph: a fresh B16 grid covers all rows");
+
+  bool used[Key::buckets]{};
+  bool distinct = true, live = true;
+  for (int n = 1; n <= 16; ++n) {
+    const int seg = n == 1 ? 0 : 1;
+    for (int i = 0; i < n; ++i) pos[i] = 91 + i * 17;
+    const auto need = d::stage_segments(records, pos, slot, n, seg);
+    const auto key = Key::make(n, seg, need, 8192, 0, 0);
+    const int b = key.bucket();
+    if (b < 0 || b >= Key::buckets || used[b]) distinct = false;
+    else used[b] = true;
+    std::reverse(slot, slot + n);
+    for (int i = 0; i < n; ++i) ++pos[i];
+    const auto next = d::stage_segments(records, pos, slot, n, seg);
+    live &= need == 92 + 17 * (n - 1) && next == need + 1 && key == Key::make(n, seg, next, 8192, 0, 0);
+    for (int i = 0; i < n; ++i) {
+      const auto row = k::seg_row(records, k::kSegRec, key.seg_rows, i);
+      live &= row.slot == slot[i] && row.pos == pos[slot[i]];
+    }
+  }
+  expect(distinct && Key::max_rows >= 16, "TP8 graph: B1 through B16 have distinct decode buckets");
+  expect(live, "TP8 graph: reuse reads fresh positions and reordered slot IDs");
+
+  const int only = 0;
+  pos[0] = 1020;
+  const auto chain = d::stage_segments(records, pos, &only, 5, 0);
+  const auto verify = Key::make(5, 0, chain, 8192, 0, 0);
+  expect(chain == 1025 && verify.bound == 2048 && !used[verify.bucket()] &&
+         k::seg_row(records, k::kSegRec, verify.seg_rows, 4).pos == 1024,
+         "DSpark graph: five consecutive positions cross the CSA bound and stay separate from B5 decode");
+  expect(verify != Key::make(5, 0, 1024, 8192, 0, 0) && verify != Key::make(5, 0, chain, 8192, 1, 0) &&
+         verify != Key::make(5, 0, chain, 8192, 0, 1) && Key::make(6, 0, 1472, 1472, 0, 0).bound == 1472,
+         "TP8 graph: new bounds and either wire parity invalidate replay, and the last bound fits the context");
 }
 
 // Vary the first wrong proposal. A stale target history after
@@ -599,6 +643,7 @@ void exchange() {
 
 int main() {
   try {
+    graph_steps();
     adapter_alone();
     speculative_chain();
     multi_slots();

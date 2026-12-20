@@ -4,7 +4,7 @@
 // cold expert from the GGUF page cache (the cold tier). The live expert exchange is on by default (limit 2;
 // XEN_EXCHANGE_LIMIT=0 or --expert-exchange off turns it off).
 // Prompts run as prompt groups (model_group.cpp), or with XEN_DS_PROMPT_GROUP=0 through the decode entries in steps of up
-// to 32 rows. Optional host DSpark or TP8 one-row graph replay. No prefix cache or vision. The warm-up runs two
+// to 32 rows. Optional DSpark and TP8 graph replay. No prefix cache or vision. The warm-up runs two
 // short requests.
 // For each request the server logs: the hit rate, the decode steps (tok/s, median, p90, the longest step), the drive MB
 // for each decode token, the exchange's copies and late boundaries, the CPU pool's counts, the anonymous memory and
@@ -178,7 +178,10 @@ class Backend final : public serve::Backend {
 
   core::StepModel &step_model() override { return *adapter_; }
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
-  std::string drafter() const override { return model_->draft_depth() ? "dspark-1017-host" : "none"; }
+  std::string drafter() const override {
+    if (!model_->draft_depth()) return "none";
+    return model_->cards() == 8 && !util::env_is_one("XEN_DS_DSPARK_HOST") ? "dspark-1017-tp8" : "dspark-1017-host";
+  }
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 0; }  // prompt calls never split (prefill_layers 0)
   std::vector<int32_t> stop_ids() const override {

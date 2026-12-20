@@ -1,4 +1,4 @@
-#include "xenithium/arch/deepseek41/dspark.hpp"
+#include "dspark_weights.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -124,6 +124,13 @@ void decode(uint32_t type, const uint8_t *p, float *out, int cols) {
 }  // namespace
 
 DSpark::DSpark(const std::string &path) {
+  spark::File f(path);
+  file_ = std::move(f.mapping);
+  for (const auto &[name, t] : f.tensors) tensors_[name] = {t.data, t.type, t.rows, t.cols};
+}
+
+spark::File::File(const std::string &path) {
+  constexpr int width = DSpark::width, vocab = DSpark::vocab;
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   require(fd >= 0, "cannot open " + path);
   struct stat st{};
@@ -131,8 +138,8 @@ DSpark::DSpark(const std::string &path) {
   void *base = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
   ::close(fd);
   require(base != MAP_FAILED, "cannot map " + path);
-  file_.reset(static_cast<const uint8_t *>(base), [base, size](auto) { ::munmap(base, size); });
-  Header h{file_.get(), size};
+  mapping.reset(static_cast<const uint8_t *>(base), [base, size](auto) { ::munmap(base, size); });
+  Header h{mapping.get(), size};
   require(h.read<uint32_t>() == 0x46554747 && h.read<uint32_t>() == 3 && h.read<uint64_t>() == 78, "expected GGUF v3 with 78 tensors");
   h.metadata(h.read<uint64_t>());
   struct Desc {
@@ -159,7 +166,7 @@ DSpark::DSpark(const std::string &path) {
     const int cols = static_cast<int>(dims.front());
     const int rows = std::accumulate(dims.begin() + 1, dims.end(), 1, std::multiplies<>());
     require(start <= size && off % 32 == 0 && off <= size - start && stride(type, cols) * rows <= size - start - off, "bad extent " + name);
-    tensors_[name] = {file_.get() + start + off, type, rows, cols};
+    tensors[name] = {mapping.get() + start + off, type, rows, cols};
   };
   add("fc.weight", q8, {3 * width, width});
   add("enc.output_norm.weight", f32, {width});

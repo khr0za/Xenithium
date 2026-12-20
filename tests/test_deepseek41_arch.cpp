@@ -19,6 +19,9 @@
 
 #include <unistd.h>
 
+#include "../src/arch/deepseek41/prefill_schedule.hpp"
+#include "xenithium/kernels/comm/row_sum.hpp"
+#include "../src/kernels/moe/moe_iq_dec.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/arch/deepseek41/warm_hold.hpp"
@@ -642,6 +645,69 @@ void prompt_stream_switches() {
   for (const char *n : names) unsetenv(n);
 }
 
+// The last attention chunk and the first wide expert sum must use different
+// slots. The next layer continues from the actual number of submissions.
+void prefill_order() {
+  for (int n : {2108, 2113}) {
+    for (bool parallel : {false, true}) {
+      std::vector<int> submitted[8];
+      int parity = 1, count = 0;
+      for (int tile : {32, parallel ? xenithium::kernels::kPairRows : 32}) {
+        const int chunks = (n + tile - 1) / tile;
+        parity = d::prefill_chunks(8, chunks, parity, parallel, [&](int c, int ch, int slot) {
+          submitted[c].push_back(2 * (count + ch) + slot);
+        });
+        count += chunks;
+      }
+      bool ordered = parity == (1 ^ (count & 1));
+      for (const auto &queue : submitted) {
+        ordered &= static_cast<int>(queue.size()) == count;
+        for (int i = 0; i < static_cast<int>(queue.size()); ++i)
+          ordered &= queue[i] == 2 * i + (1 - i % 2);
+      }
+      expect(ordered, std::string(parallel ? "parallel" : "serial") + " TP8 prefill preserves each card's wire order for " +
+                          std::to_string(n) + " tokens");
+    }
+  }
+}
+
+// One full IQ1_S down row versus eight overlapping TP8 windows. These
+// weights and activations are exact BF16 values and all partial sums fit FP32.
+void prefill_iq1_s() {
+  namespace k = xenithium::kernels;
+  constexpr int width = 2304, rows = 65;
+  constexpr auto type = k::IqType::iq1_s;
+  const auto layout = k::iq_tp_layout(5120, width, 8, type, type);
+  const int bytes = k::iq_block_bytes(type);
+  std::vector<uint8_t> raw(width / 256 * bytes);
+  for (int b = 0; b < width / 256; ++b) {
+    raw[b * bytes + 1] = 0x38;  // fp16 scale = 0.5
+    for (int j = 2; j < bytes; ++j) raw[b * bytes + j] = static_cast<uint8_t>(71 * b + 43 * j);
+  }
+  auto activation = [](int row, int col) { return static_cast<float>((row * 7 + col * 11) % 17 - 8); };
+  float partial[8][rows] = {};
+  d::prefill_chunks(8, 3, 0, true, [&](int card, int ch, int) {
+    const int live = layout.inter_c(), first = layout.h_off(card);
+    std::vector<float> weights(layout.dn_k()), h(layout.dn_k(), 1.f);
+    k::iq_dequant_row(type, raw.data() + layout.dn_first(card) * bytes, weights.data(), layout.dn_k());
+    for (int j = 0; j < layout.h_pad; ++j) h[k::iqk::iq_pad_column(j, first, live)] = 0;
+    for (int r = ch * 32; r < std::min(rows, (ch + 1) * 32); ++r) {
+      for (int j = 0; j < live; ++j) h[first + j] = activation(r, card * live + j);
+      for (int j = 0; j < layout.dn_k(); ++j) partial[card][r] += h[j] * weights[j];
+    }
+  });
+  float full[width], max_diff = 0;
+  k::iq_dequant_row(type, raw.data(), full, width);
+  for (int r = 0; r < rows; ++r) {
+    float sum = 0, ref = 0;
+    for (const auto &p : partial) sum += p[r];
+    for (int j = 0; j < width; ++j) ref += activation(r, j) * full[j];
+    max_diff = std::max(max_diff, std::abs(sum - ref));
+  }
+  std::printf("IQ1_S TP8 prefill down projection, 65 rows: max_abs_diff=%g\n", max_diff);
+  expect(max_diff == 0, "IQ1_S TP8 prefill uses each live column once across all down windows");
+}
+
 // XEN_DS_WARM_STOP_DECODE (warm_hold.hpp): unset or 0 = off (no pause, the load and decode as before); 1 = 500 ms per
 // decode step; XEN_DS_WARM_HOLD_MS sets it (at least 10).
 void warm_hold_switch() {
@@ -670,6 +736,8 @@ int main() {
     classify_real();
     synthetic_checkpoint();
     prompt_stream_switches();
+    prefill_order();
+    prefill_iq1_s();
     warm_hold_switch();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

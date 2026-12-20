@@ -43,6 +43,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     K.wire.error = static_cast<uint32_t *>(dev(3 * 64));  // pick, attention and MoE captures, one cache line each
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
+  static_assert(2 * kRows * sizeof(int32_t) <= 4096);
   std::memset(ids_host_, 0, 4096);
   static_assert(k::kPickWireWords8 * 4 <= 8192, "the pick inbox holds all three hops' regions");
   const std::vector<uint32_t> empty(2048, k::kMailEmpty);
@@ -65,6 +66,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
 
 Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  spark.reset();  // the draft graphs reference the target buffers below
   for (Card &K : cards_)
     for (void *p : {(void *)K.res, (void *)K.out, (void *)K.logits, (void *)K.tokens, K.scratch, (void *)K.wire.inbox, (void *)K.wire.step, (void *)K.wire.error})
       if (p) fab_.release(p);
@@ -119,6 +121,9 @@ void Head::lm_pick(int rows) {
   for (size_t c = 0; c < cards_.size(); ++c)
     ev_[c].pick = k::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch, &cards_[c].wire,
                                  cards_[c].tokens, &ev_[c].chunks);
+  // Put the result in a separate range of the pinned ID page. This copy
+  // runs inside replay and completes with the wire check.
+  fab_.compute(0).memcpy(ids_host_ + kRows, cards_[0].tokens, static_cast<size_t>(rows) * sizeof(int32_t));
 }
 
 void Head::wait() {
@@ -126,6 +131,7 @@ void Head::wait() {
 }
 
 std::vector<int32_t> Head::tokens(int card, int rows) {
+  if (card == 0) return {ids_host_ + kRows, ids_host_ + kRows + rows};
   std::vector<int32_t> t(static_cast<size_t>(rows));
   fab_.compute(static_cast<size_t>(card)).memcpy(t.data(), cards_[static_cast<size_t>(card)].tokens, t.size() * 4).wait();
   return t;

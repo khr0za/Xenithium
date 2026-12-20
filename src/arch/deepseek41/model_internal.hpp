@@ -34,6 +34,8 @@ struct Model::Card {
   uint32_t *err = nullptr;               // the wires' error words: [0] pw, [16] mw
   kernels::PairWire pw;                  // the attention two-card sums
   // CSA (device attention)
+  void submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
+                        bf16 *input, bf16 *output, int32_t *record, kernels::CsaSel *selections, int seg_rows, int parity);
   kernels::CsaScratch csc;
   std::vector<kernels::CsaWin> win;      // [layer]
   std::vector<kernels::CsaKv> kv;        // [layer]: set at the kv sources

@@ -2,5 +2,5 @@
 # table; TP2): the arch module, the device model and the serving backend.
 xenithium_arch_sources(
   HOST   arch.cpp engram_table.cpp dspark.cpp dspark_block.cpp
-  DEVICE layers.cpp head.cpp moe.cpp attn_host.cpp model.cpp model_group.cpp
+  DEVICE dspark_gpu.cpp layers.cpp head.cpp moe.cpp attn_host.cpp model.cpp model_group.cpp
   SERVE  serve.cpp)
