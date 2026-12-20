@@ -11,6 +11,7 @@
 // DeepSeek (IqBlobLayout h_pad > 0): a card's down rows hold 5 super-blocks (k = dn_k = inter_c + h_pad). gate_up writes
 // h at column card x h_pad of a dn_k-column window and zeros the rest of the window. down runs NB 5, S 1.
 // On 4 cards: 3 super-blocks, h at column h_off(card) (0, 64, 128, 192), down runs NB 3 (also q4_k, q6_k, iq4_xs: dn_pad).
+// On 8 cards: 2 super-blocks, 288 h columns starting at 32 x card, zero padding on both sides.
 // Four launch forms have a switch each (default on; =0 gives the form before it, with the same bits): XEN_IQ_ROW2,
 // XEN_IQ_GRID6, XEN_IQ_HPQ (below) and the groups field of XEN_IQ_DN (IqConfig).
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
@@ -602,7 +603,7 @@ void iq_check(const MoeShape &s, const MoeWeights &w, int kM) {
       s.hidden % 512 || s.hidden / 512 > kIqSMax || !k_ok)
     throw std::invalid_argument("moe_iq: needs MoeShape iq + tp (no rot / a8 / down_bf16), steps of up to 32 rows, MoeWeights::iq of this shape, "
                                 "hidden a multiple of 512, inter / cards a multiple of 512 or (h_pad > 0) of 16 with 5 down super-blocks on 2 cards, "
-                                "or of 64 with 3 on 4 cards");
+                                "or of 64 with 3 on 4 cards, or of 32 with 2 on 8 cards");
 }
 
 // Pre-quantised activations (PQ): every lookup and sign variant (IqConfig). Work-items quantise: the default variant
@@ -676,12 +677,21 @@ constexpr bool kDsDown = std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, Dec
 // NB 5, card B, 00:49-00:53, 1 row x 6 experts, rows 2 / 4 / 8: iq2_xs 34 / 55 / 189-440 us, iq2_xxs 31 / 50 / 198-408 us,
 // iq1_m 29 / 46 / 64-112 us (rows 8: two levels from run to run). NB 3: not timed.
 template <typename DEC, int NB>
-sycl::event dn_ds(sycl::queue &q, IqDnArgs a, int nl, IqConfig c) {
+sycl::event dn_ds(sycl::queue &q, IqDnArgs a, int nl, IqConfig c, int rows) {
   a.S = 1;
   constexpr bool kNoSign = std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s>;
   constexpr int LK = kNoSign ? 1 : 2, SG = kNoSign ? 1 : 2;
   if (!a.pq.base) return iq_down<DEC, LK, SG, NB, 2, 1, false, false>(q, a, nl);
   if (c.rows == 8 || c.lookup != 0) return dn_by_variant<DEC, NB, 8, 1, true>(q, a, nl, c);
+  // TP8's two blocks fit a 4x4 pass. Reuse each h record across four output
+  // columns and each decoded block across up to four routed rows. iq_down
+  // still uses exact 1/2-row passes for sparse expert masks.
+  if constexpr (NB == 2) {
+    if (c.rows == 0) {
+      if (rows == 1) return iq_down<DEC, LK, SG, NB, 4, 1, false, true>(q, a, nl);
+      return iq_down<DEC, LK, SG, NB, 4, 4, false, true>(q, a, nl);
+    }
+  }
   if (c.rows == 4) return iq_down<DEC, LK, SG, NB, 4, 1, false, true>(q, a, nl);
   return iq_down<DEC, LK, SG, NB, 2, 1, false, true>(q, a, nl);
 }
@@ -713,11 +723,11 @@ sycl::event dn_by_type(sycl::queue &q, IqDnArgs a, int nl, int dn_k, int dn_nb, 
     return rows == 1 ? iq_down<DEC, 1, 1, 2, 4, 1, false, false>(q, a, nl) : iq_down<DEC, 1, 1, 2, 4, 4, false, false>(q, a, nl);
   }
   if constexpr (kDsDown<DEC>) {
-    if (dn_nb == 5) return dn_ds<DEC, 5>(q, a, nl, c);
-    if (dn_nb == 3) return dn_ds<DEC, 3>(q, a, nl, c);
-    if (dn_nb == 2) return dn_ds<DEC, 2>(q, a, nl, c);
-    if (dn_nb == 1) return dn_ds<DEC, 1>(q, a, nl, c);
-    throw std::invalid_argument("moe_iq_down: iq1_m / iq2_xxs / iq2_xs down needs 1, 2, 3 or 5 super-blocks per card row");
+    if (dn_nb == 5) return dn_ds<DEC, 5>(q, a, nl, c, rows);
+    if (dn_nb == 3) return dn_ds<DEC, 3>(q, a, nl, c, rows);
+    if (dn_nb == 2) return dn_ds<DEC, 2>(q, a, nl, c, rows);
+    if (dn_nb == 1) return dn_ds<DEC, 1>(q, a, nl, c, rows);
+    throw std::invalid_argument("moe_iq_down: iq1_s / iq1_m / iq2_xxs / iq2_xs down needs 1, 2, 3 or 5 super-blocks per card row");
   } else {
   if (dn_nb == 1) {
     a.S = 1;
@@ -795,13 +805,12 @@ sycl::event dn_list(sycl::queue &q, IqDnArgs a, int segs, int inter_c) {
 // XEN_IQ_ROWS=dp4a: moe_rows takes the decode kernels' list form (int8 activations); the tests compare the two paths.
 bool iq_rows_dp4a() { return util::env_text("XEN_IQ_ROWS") == "dp4a"; }
 
-// GLM (h_pad 0): inter_c a multiple of 512, both paths. DeepSeek (h_pad > 0: 5 down super-blocks, h rows of dn_k
-// columns): the DPAS path only (inter_c a multiple of 128); XEN_IQ_ROWS=dp4a refuses it.
+// The DPAS path accepts padded windows on TP2/4/8. The dp4a list kernels require unpadded rows.
 void iq_rows_check(const MoeShape &s, const MoeWeights &w, const MoeRowsScratch &sc) {
   const IqBlobLayout &l = w.iq;
   const int ic = l.inter_c();
   const bool k_ok = l.h_pad == 0 ? ic % 256 == 0 && 4 * std::max(1, ic / 512) <= kIqDnItems
-                                 : ic % 128 == 0 && l.dn_nb() == 5 && l.dn_k() == ic + l.h_pad;
+                                 : iq_dp_window_ok(l, s.card);
   if (!s.iq || !s.tp || s.rot || l.hidden != s.hidden || l.inter != s.inter || l.cards != s.cards || s.hidden % 512 || s.hidden / 512 > kIqSMax || !k_ok ||
       !w.blobs || !sc.seg || !sc.seg_n || !sc.row || !sc.h || !sc.y)
     throw std::invalid_argument("moe_iq_rows: needs MoeShape iq + tp (no rot), MoeWeights::iq of this shape and blobs, the segment list, h and y");

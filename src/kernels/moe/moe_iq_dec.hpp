@@ -5,11 +5,47 @@
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
 #pragma once
 
+#include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/kernels/tile/iq_tile.hpp"
+
+namespace xenithium::kernels::iqk {
+
+// moe_rows reserves iq_h_cols(inter_c) columns per list position. The gate
+// tile and both zero regions must end on 32-column boundaries in that row.
+inline bool iq_dp_window_ok(const IqBlobLayout &l, int card) {
+  if (card < 0 || card >= l.cards) return false;
+  const int width = l.inter_c(), first = l.h_off(card);
+  return width % 32 == 0 && first % 32 == 0 && first >= 0 && first <= l.h_pad &&
+         l.dn_k() == iq_h_cols(width) && l.dn_k() == width + l.h_pad;
+}
+
+inline constexpr int iq_pad_column(int z, int first, int width) { return z < first ? z : z + width; }
+
+// Scalar in the host parity check, ESIMD vectors in DecIq1s. One delta per 32 weights.
+template <typename U32>
+inline U32 iq1s_bias(U32 qh) {
+  return 0x79797979u - (qh >> 15u) * 0x02020202u;
+}
+
+template <typename U16>
+inline U16 iq1s_index(U16 qs, U16 qh, U16 shift) {
+  return qs | (((qh >> shift) & uint16_t{7}) << uint16_t{8});
+}
+
+// Each byte holds grid + 1 for two weights. Adding the bias stays within a byte
+// and flipping the sign bit gives 8 * grid +/- 1 (see DecIq1m).
+template <typename U32>
+inline void iq1s_unpack(U32 g, U32 bias, U32 &lo, U32 &hi) {
+  lo = (((g << 3) & 0x78787878u) + bias) ^ 0x80808080u;
+  hi = (((g >> 1) & 0x78787878u) + bias) ^ 0x80808080u;
+}
+
+}  // namespace xenithium::kernels::iqk
+
+#if defined(SYCL_LANGUAGE_VERSION)
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/kernels/moe/moe.hpp"
-#include "xenithium/kernels/moe/moe_iq.hpp"
-#include "xenithium/kernels/tile/iq_tile.hpp"
 
 namespace xenithium::kernels::iqk {
 
@@ -451,13 +487,15 @@ struct DecIq1s {
     const simd<uint16_t, 32> qs = simd<uint8_t, 32>(x8.template select<32, 1>(o + iq::kIq1sQs));
     const simd<uint16_t, 32> qh32 = qh.template replicate_vs_w_hs<8, 1, 4, 0>(0);
     const simd<uint16_t, 32> sh = (simd<uint16_t, 32>(0, 1) & static_cast<uint16_t>(3)) * static_cast<uint16_t>(3);
-    const simd<uint16_t, 32> idx = qs | (((qh32 >> sh) & static_cast<uint16_t>(7)) << static_cast<uint16_t>(8));
+    const simd<uint16_t, 32> idx = iq1s_index(qs, qh32, sh);
     const simd<uint32_t, 32> g = iq_lookup32<LK == 3 || LK == 4 ? 3 : 1>(idx, iq::iq1s_grid_gpu);
-    const simd<uint32_t, 32> c7 = 0x79797979u - simd<uint32_t, 32>(qh32 >> static_cast<uint16_t>(15)) * 0x02020202u;
+    const simd<uint32_t, 8> bias = iq1s_bias(simd<uint32_t, 8>(qh));
+    const simd<uint32_t, 32> c7 = bias.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+    simd<uint32_t, 32> lo, hi;
+    iq1s_unpack(g, c7, lo, hi);
     simd<uint32_t, 64> v;
-    v.template select<32, 2>(0) = ((g << 3) & 0x78787878u) + c7;
-    v.template select<32, 2>(1) = ((g >> 1) & 0x78787878u) + c7;
-    v ^= 0x80808080u;
+    v.template select<32, 2>(0) = lo;
+    v.template select<32, 2>(1) = hi;
     w = v.template bit_cast_view<int32_t>();
   }
 };
@@ -482,3 +520,4 @@ inline void iq_slm_table(int lid, int items) SYCL_ESIMD_FUNCTION {
 }
 
 }  // namespace xenithium::kernels::iqk
+#endif
