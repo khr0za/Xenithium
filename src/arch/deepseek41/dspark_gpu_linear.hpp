@@ -1,113 +1,199 @@
-// The TP8 down shard is nine 32-value blocks. Keep it at exactly 288 columns
-// instead of padding each routed expert to two 256-value super-blocks.
 #pragma once
 
+#include <vector>
 #include "xenithium/kernels/moe/mxfp4.hpp"
 #include "xenithium/kernels/tile/inkling2.hpp"
 
 #if defined(SYCL_LANGUAGE_VERSION)
 #include <sycl/sycl.hpp>
 #include "../../kernels/moe/moe_mxfp4_dec.hpp"
-#include "xenithium/kernels/gemm/block_scaled.hpp"
 #endif
 
 namespace xenithium::arch::deepseek41::spark {
 
-// One subgroup per output. Lane i consumes columns i and i+16 in every block.
-template <bool Q8>
-inline float down_lane(const uint8_t *w, const float *x, int lane) {
-  using MX = kernels::DecMxfp4;
-  float sum = 0;
-  for (int b = 0; b < 9; ++b) {
-    float scale;
-    int lo, hi;
-    if constexpr (Q8) {
-#if defined(__SYCL_DEVICE_ONLY__)
-      scale = reinterpret_cast<const sycl::half *>(w)[b];
-#else
-      scale = kernels::i2_half_to_float(w[2 * b] | w[2 * b + 1] << 8);
-#endif
-      const auto *codes = reinterpret_cast<const int8_t *>(w + 18 + b * 32);
-      lo = codes[lane];
-      hi = codes[lane + 16];
-    } else {
-      scale = MX::scale(w[b * 17]);
-      const uint8_t pair = w[b * 17 + 1 + lane];
-      lo = MX::values[pair & 15];
-      hi = MX::values[pair >> 4];
-    }
-    sum += scale * lo * x[b * 32 + lane];
-    sum += scale * hi * x[b * 32 + lane + 16];
+// Keep the narrow shared down rows in native GGUF order. The fused expert
+// kernel consumes exactly 9 or 18 blocks, including the last partial tile.
+inline void pack_q8_tiles(std::vector<uint8_t> &native, int rows, int cols) {
+  if (cols == 288 || cols == 576) return;
+  if (rows % 16) throw std::invalid_argument("DSpark: expected complete XMX output tiles");
+  const size_t stride = kernels::i2_q8_packed_row_bytes(cols);
+  std::vector<uint8_t> tile(16 * stride);
+  for (int n = 0; n < rows; n += 16) {
+    const uint8_t *src[16];
+    for (int j = 0; j < 16; ++j) src[j] = native.data() + (n + j) * stride;
+    kernels::i2_pack_dpas_tile(kernels::kI2PackQ8, src, 0, cols, tile.data());
+    std::memcpy(native.data() + n * stride, tile.data(), tile.size());
   }
-  return sum;
 }
+
+// TP4 has two independent output-A groups in each activation row.
+struct Q8Tile {
+  static constexpr int height = 4;
+  int row, group, col;
+
+  Q8Tile(int index, int groups, int width)
+      : row(index / (width / 16 * groups) * height),
+        group(index / (width / 16) % groups), col(index % (width / 16) * 16) {}
+};
 
 #if defined(SYCL_LANGUAGE_VERSION)
-class DSparkGateUp;
+namespace es = sycl::ext::intel::esimd;
+template <bool Gate> class DSparkQ8;
+template <int TP> class DSparkGateUp;
+template <int TP> class DSparkDown;
 
-inline void q8(sycl::queue &q, const uint8_t *w, const float *x, float *out, int rows, int N, int K) {
-  if (K != 288) {
-    kernels::i2_q8_gemv(q, rows, x, K, w, 0, N, K, out, N, 0);
-    return;
-  }
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * N * 16, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-    const auto sg = it.get_sub_group();
-    const int i = it.get_global_linear_id() / 16;
-    const float part = down_lane<true>(w + i % N * (9 * 34), x + i / N * 288, sg.get_local_linear_id());
-    const float dot = sycl::reduce_over_group(sg, part, sycl::plus<float>());
-    if (sg.leader()) out[i] = dot;
+// As in Inkling's packed_dpas_rows, the second DPAS accumulates the low
+// component of the FP32 input. The int8 codes are exact in both half tiles.
+template <bool Gate>
+inline void project(sycl::queue &q, const uint8_t *w, const uint8_t *up, const float *x, float *out,
+                    int rows, int N, int K, int groups) {
+  constexpr int M = Q8Tile::height, tile = M * 16;
+  constexpr int matrices = Gate ? 2 : 1;
+  constexpr int bytes = kernels::i2_dpas_block_bytes(kernels::kI2PackQ8);
+  const int tiles = (rows + M - 1) / M * groups * (N / 16);
+  const int splits = tiles < 256 ? 8 : 4;
+  const int wg = matrices * splits;
+  q.parallel_for<DSparkQ8<Gate>>(sycl::nd_range<1>(size_t(tiles) * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<matrices * 8 * tile * sizeof(float)>();
+    const Q8Tile t(it.get_group(0), groups, N);
+    const int lid = it.get_local_id(0);
+    const int blocks = K / 64, split = lid % splits;
+    const auto *weights = (lid < splits ? w : up) + (t.group * N + t.col) / 16 * blocks * bytes;
+    es::simd<float, tile> acc(0.f);
+    for (int b = blocks * split / splits; b < blocks * (split + 1) / splits; ++b) {
+      const auto *p = weights + b * bytes;
+#pragma unroll
+      for (int s = 0; s < 2; ++s) {
+        const es::simd<float, 16> scale = es::block_load<sycl::half, 16>(reinterpret_cast<const sycl::half *>(p) + s * 16);
+        es::simd<float, tile> dot(0.f);
+#pragma unroll
+        for (int j = 0; j < 32; j += 16) {
+          const int k = s * 32 + j;
+          const auto code = es::block_load<int8_t, 256>(reinterpret_cast<const int8_t *>(p + 64 + k * 16));
+          const es::simd<sycl::half, 256> right(code);
+          es::simd<sycl::half, tile> hi, lo;
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            const int r = t.row + m < rows ? t.row + m : rows - 1;
+            const auto v = es::block_load<float, 16>(x + (r * groups + t.group) * K + b * 64 + k);
+            const es::simd<sycl::half, 16> main(v);
+            hi.select<16, 1>(m * 16) = main;
+            lo.select<16, 1>(m * 16) = es::simd<sycl::half, 16>(v - es::simd<float, 16>(main));
+          }
+          dot = es::xmx::dpas<8, M, float, float, sycl::half, sycl::half>(dot, right, hi);
+          dot = es::xmx::dpas<8, M, float, float, sycl::half, sycl::half>(dot, right, lo);
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc.select<16, 1>(16 * m) += dot.select<16, 1>(16 * m) * scale;
+      }
+    }
+    es::slm_block_store<float, tile>(lid * tile * sizeof(float), acc);
+    es::barrier();
+    if (lid >= M || t.row + lid >= rows) return;
+    es::simd<float, 16> v(0.f), u(0.f);
+    for (int i = 0; i < splits; ++i) {
+      const int addr = (i * tile + lid * 16) * sizeof(float);
+      v += es::slm_block_load<float, 16>(addr);
+      if constexpr (Gate) u += es::slm_block_load<float, 16>(addr + splits * tile * sizeof(float));
+    }
+    if constexpr (Gate) {
+      v = es::min<float>(v, 10.f);
+      u = es::max<float>(-10.f, es::min<float>(u, 10.f));
+      v = v / (1.f + es::exp(-v)) * u;
+    }
+    es::block_store<float, 16>(out + ((t.row + lid) * groups + t.group) * N + t.col, v);
   });
 }
 
-// Reuse the XIQ decoder. The host reference retains FP32 activations, so
-// requantising them for the usual dp4a expert kernel would change routing.
-inline float gate_dot(const uint8_t *row, const float *x) SYCL_ESIMD_FUNCTION {
+inline void q8(sycl::queue &q, const uint8_t *w, const float *x, float *out, int rows, int N, int K, int groups = 1) {
+  project<false>(q, w, nullptr, x, out, rows, N, K, groups);
+}
+
+inline void shared_gate_up(sycl::queue &q, const uint8_t *gate, const uint8_t *up, const float *x, float *out, int rows, int width) {
+  project<true>(q, gate, up, x, out, rows, width, 5120, 1);
+}
+
+// MXFP4 block starts are byte aligned. Explicit alignment avoids an
+// implicit DWORD alignment promise on the ninth block and odd rows.
+template <bool Q8>
+inline float down_dot(const uint8_t *w, const float *x, int cols) SYCL_ESIMD_FUNCTION {
+  es::simd<float, 32> sum(0.f);
+  es::simd<int16_t, 16> lut;
+  if constexpr (!Q8) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) lut[i] = kernels::DecMxfp4::values[i];
+  }
+  for (int k = 0; k < cols; k += 32, w += Q8 ? 34 : 17) {
+    float scale;
+    es::simd<float, 32> values;
+    if constexpr (Q8) {
+      scale = float(*reinterpret_cast<const sycl::half *>(w));
+      values = es::block_load<int8_t, 32>(reinterpret_cast<const int8_t *>(w + 2), es::properties{es::alignment<2>});
+    } else {
+      scale = sycl::bit_cast<float>(kernels::DecMxfp4::scale_bits(w[0]));
+      const es::simd<uint16_t, 16> codes = es::block_load<uint8_t, 16>(w + 1, es::properties{es::alignment<1>});
+      values.select<16, 1>(0) = lut.iselect(es::simd<uint16_t, 16>(codes & 15u));
+      values.select<16, 1>(16) = lut.iselect(es::simd<uint16_t, 16>(codes >> 4));
+    }
+    sum += (values * scale) * es::block_load<float, 32>(x + k);
+  }
+  return es::reduce<float>(sum, std::plus<>());
+}
+
+inline float routed_gate_up(const uint8_t *gate, const uint8_t *up, const float *x) SYCL_ESIMD_FUNCTION {
   using namespace kernels::iqk;
-  simd<float, 32> sum(0.f);
+  simd<float, 32> sum[] = {simd<float, 32>(0.f), simd<float, 32>(0.f)};
   IqCtx context;
   for (int k = 0; k < 5120; k += 256) {
-    auto raw = iq_load<34>(reinterpret_cast<const uint32_t *>(row + k / 32 * 17));
-    simd<int32_t, 64> packed;
-    simd<float, 8> scales;
-    DecMxfp4Device::weights<1, 1>(raw.bit_cast_view<uint8_t>(), raw.bit_cast_view<uint16_t>(), 0, context, packed, scales);
-    auto codes = packed.bit_cast_view<int8_t>();
+    simd<int32_t, 64> packed[2];
+    simd<float, 8> scales[2];
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      const auto *row = m ? up : gate;
+      auto raw = iq_load<34>(reinterpret_cast<const uint32_t *>(row + k / 32 * 17));
+      DecMxfp4Device::weights<1, 1>(raw.bit_cast_view<uint8_t>(), raw.bit_cast_view<uint16_t>(), 0, context, packed[m], scales[m]);
+    }
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
-      const simd<int8_t, 32> bytes = codes.select<32, 1>(b * 32);
-      const simd<float, 32> weights = simd<float, 32>(bytes) * float(scales[b]);
-      sum += weights * esimd::block_load<float, 32>(x + k + b * 32);
+      const auto v = esimd::block_load<float, 32>(x + k + b * 32);
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const simd<int8_t, 32> bytes = packed[m].bit_cast_view<int8_t>().select<32, 1>(b * 32);
+        sum[m] += (simd<float, 32>(bytes) * float(scales[m][b])) * v;
+      }
     }
   }
-  return esimd::reduce<float>(sum, std::plus<>());
+  const float g = esimd::reduce<float>(sum[0], std::plus<>());
+  const float u = esimd::reduce<float>(sum[1], std::plus<>());
+  const float v = g < 10.f ? g : 10.f;
+  const float clamped = u < -10.f ? -10.f : u > 10.f ? 10.f : u;
+  const simd<float, 1> e = esimd::exp(simd<float, 1>(-v));
+  return v / (1.f + float(e[0])) * clamped;
 }
 
-// gate/up [128,288,5120], down [128,5120,288], ids and weights [rows,3].
-// The destination already contains the shared expert's TP contribution.
+// The three routed and one shared down projections share the output
+// accumulator, so the shared projection needs no intermediate buffer.
+template <int TP = 8>
 inline void experts(sycl::queue &q, const uint8_t *gate, const uint8_t *up, const uint8_t *down, const float *x,
-                    const int *ids, const float *weights, float *scratch, float *out, int rows) {
-  q.parallel_for<DSparkGateUp>(sycl::nd_range<1>(size_t(rows) * 3 * 288, 8), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    namespace es = sycl::ext::intel::esimd;
+                    const int *ids, const float *weights, float *scratch, float *out, int rows,
+                    const uint8_t *shared_down, const float *shared) {
+  static_assert(TP == 8 || TP == 4);
+  constexpr int width = 2304 / TP, hidden = 5120;
+  q.parallel_for<DSparkGateUp<TP>>(sycl::nd_range<1>(size_t(rows) * 3 * width, 8), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const int i = it.get_global_id(0);
-    const int offset = (ids[i / 288] * 288 + i % 288) * (5120 / 32 * 17);
-    const float *input = x + i / (3 * 288) * 5120;
-    const float g = gate_dot(gate + offset, input);
-    const float u = gate_dot(up + offset, input);
-    const float v = g < 10.f ? g : 10.f;
-    const float clamped = u < -10.f ? -10.f : u > 10.f ? 10.f : u;
-    const es::simd<float, 1> e = es::exp(es::simd<float, 1>(-v));
-    scratch[i] = v / (1.f + float(e[0])) * clamped;
+    const int offset = (ids[i / width] * width + i % width) * (hidden / 32 * 17);
+    const float *input = x + i / (3 * width) * hidden;
+    scratch[i] = routed_gate_up(gate + offset, up + offset, input);
   });
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * 5120 * 16, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-    const auto sg = it.get_sub_group();
-    const int i = it.get_global_linear_id() / 16;
+  q.parallel_for<DSparkDown<TP>>(sycl::nd_range<1>(size_t(rows) * hidden, 8), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int i = it.get_global_id(0), r = i / hidden, col = i % hidden;
     float sum = 0.f;
     for (int j = 0; j < 3; ++j) {
-      const int route = i / 5120 * 3 + j;
-      const auto *w = down + (ids[route] * 5120 + i % 5120) * (9 * 17);
-      const float part = down_lane<false>(w, scratch + route * 288, sg.get_local_linear_id());
-      sum += weights[route] * sycl::reduce_over_group(sg, part, sycl::plus<float>());
+      const int route = r * 3 + j;
+      const auto *w = down + (ids[route] * hidden + col) * (width / 32 * 17);
+      sum += weights[route] * down_dot<false>(w, scratch + route * width, width);
     }
-    if (sg.leader()) out[i] += sum;
+    out[i] = sum + down_dot<true>(shared_down + col * (width / 32 * 34), shared + r * width, width);
   });
 }
 #endif

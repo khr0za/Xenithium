@@ -4,6 +4,7 @@
 #include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/model/gguf.hpp"
 #include "../src/arch/deepseek41/dspark_gpu_linear.hpp"
+#include "../src/arch/deepseek41/dspark_attention.hpp"
 #include "../src/arch/deepseek41/dspark_gpu_markov.hpp"
 #include "../src/arch/deepseek41/dspark_weights.hpp"
 
@@ -18,24 +19,182 @@
 
 using xenithium::arch::deepseek41::DSpark;
 
+// Replay the device ring addressing and FP32 reductions against the
+// reference's contiguous, chronological keys and FP64 accumulators.
+static void check_attention() {
+  using xenithium::arch::deepseek41::spark::Position;
+  using xenithium::arch::deepseek41::spark::attention_ref;
+  constexpr int D = 512, W = DSpark::window;
+  float error = 0;
+  for (int batch : {1, 4, 8, 16}) {
+    const int depth = batch == 1 ? 5 : batch == 4 ? 4 : batch == 8 ? 3 : 2;
+    DSpark::Block cache(batch * W), draft(batch * depth);
+    std::vector<Position> positions;
+    for (int i = 0; i < batch; ++i) {
+      const int end = i == 1 ? 0 : i == 2 ? 7 : 16384 + 37 * i;
+      const int slot = batch - 1 - i;
+      positions.push_back({slot, end});
+      for (int t = std::max(0, end - W); t < end + depth; ++t) {
+        DSpark::Row key(D);
+        for (int j = 0; j < D; ++j) key[j] = float((j * 7 + t * 5 + i * 3) % 53 - 26) / 32;
+        if (t < end) cache[slot * W + t % W] = std::move(key);
+        else draft[i * depth + t - end] = std::move(key);
+      }
+    }
+    for (int r = 0; r < batch * depth; ++r) {
+      const auto p = positions[r / depth];
+      DSpark::Block keys;
+      for (int t = std::max(0, p.pos - W); t < p.pos; ++t) keys.push_back(cache[p.slot * W + t % W]);
+      for (int j = 0; j < depth; ++j) keys.push_back(draft[r / depth * depth + j]);
+      DSpark::Row q(D);
+      for (int j = 0; j < D; ++j) q[j] = float((j * 11 + 3 * r) % 29 - 14) / 16;
+      const float sink = r % 3 ? -1.f : 3.f;
+      auto ref = q;
+      // Position zero isolates the attention from the separate RoPE passes.
+      attention_ref(ref, keys, {sink}, 0);
+      auto value = [&](int t) -> const DSpark::Row & {
+        return t < p.history() ? cache.at(p.past(t)) : draft.at(r / depth * depth + t - p.history());
+      };
+      std::vector<float> weights(p.history() + depth);
+      float peak = sink;
+      for (int t = 0; t < int(weights.size()); ++t) {
+        float acc[64]{};
+        for (int j = 0; j < D; ++j) acc[j % 64] += q[j] * value(t).at(j);
+        weights[t] = std::accumulate(acc, acc + 64, 0.f) / std::sqrt(float(D));
+        peak = std::max(peak, weights[t]);
+      }
+      float den = std::exp(sink - peak);
+      for (auto &w : weights) den += (w = std::exp(w - peak));
+      DSpark::Row out(D);
+      for (int t = 0; t < int(weights.size()); ++t)
+        for (int j = 0; j < D; ++j) out[j] += value(t)[j] * (weights[t] / den);
+      for (int j = 0; j < D; ++j) {
+        const float diff = std::abs(out[j] - ref[j]);
+        if (!(diff < 1e-5f)) throw std::runtime_error("DSpark ring attention mismatch");
+        error = std::max(error, diff);
+      }
+    }
+  }
+  std::cout << "DSpark host ring attention B=1,4,8,16 max_abs_diff=" << error << '\n';
+}
+
+static void check_markov_batch() {
+  namespace k = xenithium::kernels;
+  using namespace xenithium::arch::deepseek41::spark;
+  constexpr int n = 32, width = 256, depth = DSpark::max_depth;
+  std::vector<uint16_t> w1(n * width), w2(n * width);
+  for (int i = 0; i < n * width; ++i) {
+    w1[i] = k::bf16_bits(float((i * 3 + i / 7) % 17 - 8) / 8);
+    w2[i] = k::bf16_bits(float((i * 5 + i / 11) % 23 - 11) / 16);
+  }
+  auto packed = w2;
+  pack_markov_w2(reinterpret_cast<uint8_t *>(packed.data()), n);
+  for (int batch : {1, 4, 8, 16}) {
+    std::vector<int32_t> inputs(batch * depth, DSpark::mask), tokens(batch * depth, -1);
+    std::vector<int32_t> prev(batch);
+    for (int s = 0; s < batch; ++s) inputs[s * depth] = prev[s] = s * 2 + 1;
+    for (int step = 0; step < depth; ++step) {
+      for (int s = 0; s < batch; ++s) {
+        const int row = s * depth + step;
+        const int id = markov_previous(row, step, inputs.data(), tokens.data());
+        if (id != prev[s]) throw std::runtime_error("Markov latent crossed slot boundary");
+        float x[width];
+        for (int j = 0; j < width; ++j) x[j] = k::bf16_value(w1[id * width + j]);
+        double reference[n];
+        k::dense_ref_bf16(x, w2.data(), 1, n, width, reference);
+        uint64_t keys[n];
+        int order[n];
+        for (int i = 0; i < n; ++i) {
+          float score = 0;
+          for (int j = 0; j < width; ++j) {
+            const int off = markov_tile(n / 16, j / 128, i / 16) + j % 128 / 2 * 32 + i % 16 * 2 + j % 2;
+            score += x[j] * k::bf16_value(packed[off]);
+          }
+          if (score != reference[i]) throw std::runtime_error("Markov W2 VNNI dot mismatch");
+          const float logit = float((row + i) % 7) / 8;
+          reference[i] += logit;
+          keys[i] = markov_key(score + logit, i);
+          order[i] = i;
+        }
+        std::partial_sort(keys, keys + 2, keys + n, std::greater<>());
+        std::stable_sort(order, order + n, [&](int a, int b) { return reference[a] > reference[b]; });
+        for (int j = 0; j < 2; ++j)
+          if (markov_token(uint32_t(keys[j])) != order[j]) throw std::runtime_error("Markov top two mismatch");
+        tokens[row] = markov_token(uint32_t(keys[0]));
+        prev[s] = order[0];
+      }
+    }
+  }
+  std::cout << "DSpark packed BF16 Markov B=1,4,8,16 max_abs_diff=0, top two exact\n";
+}
+
 static void check_markov_key() {
   using xenithium::arch::deepseek41::spark::markov_key;
+  using xenithium::arch::deepseek41::spark::markov_token;
   const auto token0 = markov_key(-0.f, 0);
-  if (uint32_t(token0) != 0xfffffffeu || token0 <= markov_key(+0.f, 16160) ||
+  if (markov_token(0) != 0 || markov_token(0xffffffffu) != 0 ||
+      uint32_t(token0) != 0xfffffffeu || token0 <= markov_key(+0.f, 16160) ||
       markov_key(-2.f, 16159) <= markov_key(-2.f, 16160) ||
       markov_key(1.f, 0) >= markov_key(1.00001f, DSpark::vocab - 1))
     throw std::runtime_error("DSpark Markov FP32 ranking, cross-shard tie or mailbox sentinel");
 }
 
-// Exact dyadic inputs keep the result independent of the reduction order.
-// The last 32 values of each shard must survive the 256-column tile boundary.
+// Host replay of the VNNI tile addressing. The small dyadic inputs fit
+// exactly in FP16 and the FP32 reduction order does not affect the sum.
+static void check_q8_tiles(int batch, int groups) {
+  namespace spark = xenithium::arch::deepseek41::spark;
+  namespace k = xenithium::kernels;
+  namespace m = xenithium::model;
+  constexpr int K = 4096, N = 32, stride = K / 32 * 34;
+  std::vector<uint8_t> raw(groups * N * stride);
+  for (int b = 0; b < groups * N * K / 32; ++b) {
+    raw[34 * b + 1] = 0x34 + 4 * (b % 3);
+    for (int j = 0; j < 32; ++j) raw[34 * b + j + 2] = uint8_t((31 * b + 11 * j) % 255 - 127);
+  }
+  std::vector<uint8_t> packed(raw.size());
+  spark::Shard{{raw.data(), 8, groups * N, K}, 0, spark::Split::replicate}.pack(packed.data(), true);
+  spark::pack_q8_tiles(packed, groups * N, K);
+  std::vector<float> x(batch * groups * K), out(batch * groups * N, NAN), decoded(K);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 13) - 6) / 8;
+  constexpr int M = spark::Q8Tile::height;
+  for (int index = 0; index < (batch + M - 1) / M * groups * (N / 16); ++index) {
+    const spark::Q8Tile t(index, groups, N);
+    const auto *tile = packed.data() + (t.group * N + t.col) * stride;
+    for (int r = t.row; r < std::min(t.row + M, batch); ++r) {
+      const int row = r * groups + t.group;
+      for (int n = 0; n < 16; ++n) {
+        float sum = 0;
+        for (int b = 0; b < K / 32; ++b) {
+          const auto *p = tile + (b / 2) * k::i2_dpas_block_bytes(k::kI2PackQ8);
+          const int scale = (b % 2 * 16 + n) * 2;
+          const float d = k::i2_half_to_float(p[scale] | (p[scale + 1] << 8));
+          float dot = 0;
+          for (int j = 0; j < 32; ++j) {
+            const int offset = 64 + ((b % 2 * 16 + j / 2) * 16 + n) * 2 + j % 2;
+            dot += int8_t(p[offset]) * x[row * K + b * 32 + j];
+          }
+          sum += d * dot;
+        }
+        out[row * N + t.col + n] = sum;
+      }
+    }
+  }
+  for (int i = 0; i < groups * N; ++i) {
+    m::gguf_dequant_row(m::GgmlType::q8_0, raw.data() + i * stride, decoded.data(), K);
+    for (int r = 0; r < batch; ++r) {
+      const float ref = std::inner_product(decoded.begin(), decoded.end(), x.data() + (r * groups + i / N) * K, 0.f);
+      if (out[r * groups * N + i] != ref) throw std::runtime_error("DSpark grouped Q8 VNNI tile mismatch");
+    }
+  }
+}
+
 static void check_linear() {
   namespace spark = xenithium::arch::deepseek41::spark;
   namespace m = xenithium::model;
-  constexpr int cols = 2304, shard = cols / 8;
-  uint8_t q8[cols / 32 * 34], mx[cols / 32 * 17], packed[sizeof q8];
-  float x[cols], decoded[cols];
-  for (int i = 0; i < cols; ++i) x[i] = float(i % 13 - 6) / 8;
+  namespace k = xenithium::kernels;
+  constexpr int cols = 2304;
+  uint8_t q8[cols / 32 * 34], mx[cols / 32 * 17];
+  float qref[cols], mref[cols];
   for (int b = 0; b < cols / 32; ++b) {
     q8[34 * b] = 0;
     q8[34 * b + 1] = 0x34 + 4 * (b % 3);
@@ -43,27 +202,40 @@ static void check_linear() {
     for (int j = 0; j < 32; ++j) q8[34 * b + j + 2] = uint8_t((31 * b + 11 * j) % 255 - 127);
     for (int j = 0; j < 16; ++j) mx[17 * b + j + 1] = uint8_t(79 * b + 13 * j);
   }
-  auto dot = [&](m::GgmlType type, const uint8_t *data) {
-    m::gguf_dequant_row(type, data, decoded, cols);
-    return std::inner_product(decoded, decoded + cols, x, 0.f);
-  };
-  const float qref = dot(m::GgmlType::q8_0, q8), mref = dot(m::GgmlType::mxfp4, mx);
-  const spark::Tensor qw{q8, 8, 1, cols}, mw{mx, 39, 1, cols};
-  spark::Shard{qw, 0, spark::Split::replicate}.pack(packed);
-  float dense;
-  xenithium::kernels::i2_q8_gemv_ref(1, x, cols, packed, 0, 1, cols, &dense, 1, 0);
-  float qsum = 0, msum = 0;
-  for (int c = 0; c < 8; ++c) {
-    uint8_t local[9 * 17];
-    spark::Shard{qw, c, spark::Split::columns}.pack(packed);
-    spark::Shard{mw, c, spark::Split::columns}.pack(local);
-    for (int i = 0; i < 16; ++i) {
-      qsum += spark::down_lane<true>(packed, x + c * shard, i);
-      msum += spark::down_lane<false>(local, x + c * shard, i);
+  m::gguf_dequant_row(m::GgmlType::q8_0, q8, qref, cols);
+  m::gguf_dequant_row(m::GgmlType::mxfp4, mx, mref, cols);
+  for (int batch : {1, 4, 8, 16}) {
+    for (int tp : {4, 8}) {
+      check_q8_tiles(batch, 8 / tp);
+      const int shard = cols / tp;
+      std::vector<uint8_t> shared(shard / 32 * 34), routed(shard / 32 * 17);
+      std::vector<float> x(batch * cols), qsum(batch), msum(batch);
+      for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 13) - 6) / 8;
+      for (int c = 0; c < tp; ++c) {
+        spark::Shard{{q8, 8, 1, cols}, c, spark::Split::columns, tp}.pack(shared.data(), true);
+        spark::Shard{{mx, 39, 1, cols}, c, spark::Split::columns, tp}.pack(routed.data());
+        spark::pack_q8_tiles(shared, 1, shard);
+        for (int b = 0; b < shard / 32; ++b) {
+          const float d = k::i2_half_to_float(shared[b * 34] | shared[b * 34 + 1] << 8);
+          float values[32];
+          k::DecMxfp4::block(routed.data() + 17 * b, values);
+          for (int r = 0; r < batch; ++r) {
+            for (int j = 0; j < 32; ++j) {
+              const float v = x[r * cols + c * shard + 32 * b + j];
+              qsum[r] += d * int8_t(shared[b * 34 + 2 + j]) * v;
+              msum[r] += values[j] * v;
+            }
+          }
+        }
+      }
+      for (int r = 0; r < batch; ++r) {
+        if (qsum[r] != std::inner_product(qref, qref + cols, x.data() + r * cols, 0.f) ||
+            msum[r] != std::inner_product(mref, mref + cols, x.data() + r * cols, 0.f))
+          throw std::runtime_error("DSpark native expert down shard mismatch");
+      }
     }
   }
-  if (dense != qref || qsum != qref || msum != mref) throw std::runtime_error("TP8 down or packed Q8 mismatch");
-  std::cout << "DSpark Q8_0 and MXFP4 down, 8 x 288 columns vs GGUF, max_abs_diff=0\n";
+  std::cout << "DSpark host Q8_0 VNNI, Q8_0/MXFP4 down, TP4/TP8 B=1,4,8,16 vs GGUF max_abs_diff=0\n";
 }
 
 // Every tap contributes to every output. Taking a single contiguous eighth
@@ -108,8 +280,7 @@ static void check_features() {
   std::cout << "DSpark TP8 three-tap Q8 projection max_abs_diff=0, MXFP4 expert slices exact\n";
 }
 
-// Model the three XOR merges with the same FP32 key and BF16 payload as
-// the device. The synthetic target returns zero logits to isolate the chain.
+// The original sharded Markov recurrence with zero target logits.
 static std::vector<int32_t> sharded_chain(const std::string &path, int anchor, int depth) {
   using namespace xenithium::arch::deepseek41::spark;
   namespace m = xenithium::model;
@@ -144,7 +315,9 @@ static std::vector<int32_t> sharded_chain(const std::string &path, int anchor, i
 }
 
 int main(int argc, char **argv) try {
+  check_attention();
   check_markov_key();
+  check_markov_batch();
   check_linear();
   check_features();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
@@ -188,7 +361,7 @@ int main(int argc, char **argv) try {
   q8_one(7257890048LL + 8192 / 32 * 34);
   put(7971628032LL + 4, 1.f);
   // The first two proposals keep the original 7 -> 11 -> 13 fixture.
-  // Then the winning latent crosses all three hops and a shard boundary.
+  // Then the winning token crosses all three hops and a shard boundary.
   constexpr int V = xenithium::arch::deepseek41::spark::local_vocab;
   const std::vector<int32_t> expected{11, 13, 8 * V - 1, 4 * V, V};
   int prev = 7;

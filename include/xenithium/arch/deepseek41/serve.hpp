@@ -5,7 +5,7 @@
 //   exchange_limit  the live expert exchange's switches (--expert-exchange, XEN_EXCHANGE_LIMIT)
 //   StepAdapter     core::StepModel over the device model. Every row goes through the decode entries: a prefill call
 //                   runs in steps of up to Model::step_rows_cap rows (32) of one sequence, a decode step carries one row
-//                   of each sequence that decodes (Model::step_slots). Optional single-slot DSpark, no prefix cache, no KV pool (each
+//                   of each sequence that decodes (Model::step_slots). Optional batched DSpark, no prefix cache, no KV pool (each
 //                   slot owns a whole context). Greedy requests read the device picks. Sampling, penalties and logprobs
 //                   read the logits on the host (core::Sampler).
 // StepAdapter is a template, so that the test can use a fake model. M has these members, as deepseek41::Model has them:
@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "../../../../src/arch/deepseek41/dspark_schedule.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/serve/backend.hpp"
 
@@ -79,8 +80,8 @@ inline ServeSettings check_options(const serve::Options &o) {
   if (s.step_rows < 1 || s.step_rows > kStepRowsCap)
     throw serve::OptionError(option_rule(),"--step-rows " + std::to_string(o.step_rows) + ": arch deepseek41 steps carry 1.." + std::to_string(kStepRowsCap) + " rows");
   if (!o.mtp.empty()) {
-    if (o.slots != 1 || s.step_rows < 2)
-      throw serve::OptionError(option_rule(), "deepseek41 DSpark needs --slots 1 and at least two step rows");
+    if (s.step_rows < 2)
+      throw serve::OptionError(option_rule(), "deepseek41 DSpark needs at least two step rows");
     const std::filesystem::path dir = o.mtp == "dspark" ? o.model_dir : o.mtp;
     s.dspark_path = (dir / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf").string();
     if (!std::filesystem::is_regular_file(s.dspark_path))
@@ -241,7 +242,7 @@ template <class M>
 class StepAdapter final : public core::StepModel {
  public:
   // prefill_chunk: the most prompt tokens one prefill call takes; rounded up to whole steps.
-  StepAdapter(M &m, int prefill_chunk) : m_(m) {
+  StepAdapter(M &m, int prefill_chunk, DSparkOptions opt = {}) : m_(m), spark_(m, slots(), std::move(opt)) {
     const int cap = std::max(1, m_.step_rows_cap());
     chunk_ = std::max(cap, (prefill_chunk + cap - 1) / cap * cap);
   }
@@ -251,37 +252,40 @@ class StepAdapter final : public core::StepModel {
   }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
-  int max_rows() const override { return std::max(slots(), 1 + draft_depth(1)); }
-  int draft_depth(int sequences) const override {
-    if constexpr (kDraft) return sequences == 1 ? m_.draft_depth() : 0;
-    return 0;
-  }
+  int max_rows() const override { return slots() * seg_rows_max(); }
+  bool unequal_segments() const override { return spark_.limit() > 0; }
+  int layout_depth(int sequences) const override { return draft_depth(sequences); }
+  int step_rows_at(int sequences) const override { return sequences * (1 + draft_depth(sequences)); }
+  int seg_rows_max() const override { return 1 + spark_.limit(); }
+  bool verifies_trees(std::span<const int> slots, std::span<const int>) const override { return spark_.trees(int(slots.size())); }
+  int draft_depth(int sequences) const override { return spark_.depth(sequences); }
   int64_t kv_ahead(int depth) const override { return 1 + depth; }
+  std::vector<int> draft_parents(int slot) const override { return spark_.parents(slot); }
+  std::vector<float> draft_probs(int slot) const override { return spark_.confidence(slot); }
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
     check_slot(slot);
-    if constexpr (kDraft) {
-      if (draft_depth(sequences)) return m_.draft(first, depth);
-    }
+    if constexpr (kDraft) return spark_.first(slot, first, depth, sequences);
     return {};
   }
+  bool step_recorded() const override {
+    if constexpr (requires { m_.step_recorded(); }) return m_.step_recorded();
+    return false;
+  }
   void verify(const std::vector<SpecSeg> &segs) override {
-    if (!draft_depth(1) || segs.size() != 1 || segs[0].slot != 0 || segs[0].parent || segs[0].rows < 1 || segs[0].rows > max_rows())
-      throw std::invalid_argument("deepseek41 DSpark expects one chain");
+    if constexpr (requires { m_.begin_verify(); }) m_.begin_verify();
     if (meter_) meter_->before();
-    verified_ = segs[0].rows;
-    if constexpr (kMulti) m_.step(segs[0].tokens, verified_, 0);
-    else m_.step(segs[0].tokens, verified_);
+    if constexpr (kDraft) spark_.verify(segs);
+    else throw std::invalid_argument("DSpark is off");
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
-    if (a.size() != 1 || a[0].path || !a[0].next || a[0].n < 1 || a[0].n > verified_)
-      throw std::invalid_argument("deepseek41 DSpark expects a verified prefix");
     if constexpr (kDraft) {
-      const auto &prefix = a.front();
-      m_.discard_suffix(verified_ - prefix.n);
-      verified_ = 0;
-      auto ids = m_.draft(prefix.next[prefix.n - 1], prefix.depth);
-      if (meter_) meter_->after(prefix.n, prefix.n);
-      return {std::move(ids)};
+      auto result = spark_.accept(a);
+      if (meter_) {
+        int kept = 0;
+        for (const auto &p : a) kept += p.n;
+        meter_->after(kept, kept);
+      }
+      return result;
     }
     return {};
   }
@@ -292,7 +296,7 @@ class StepAdapter final : public core::StepModel {
   void meter(StepMeter *m) { meter_ = m; }
   void begin(int slot) override {
     check_slot(slot);
-    verified_ = 0;
+    spark_.begin(slot);
     if (on_begin_) on_begin_();
     if constexpr (kMulti) m_.begin_sequence(slot);
     else m_.begin_sequence();
@@ -308,6 +312,7 @@ class StepAdapter final : public core::StepModel {
   }
   int32_t prefill_pick() override { return m_.tokens(last_ + 1)[static_cast<size_t>(last_)]; }
   void prefill_logits(std::vector<float> &row) override {
+    spark_.host_logits();
     m_.logits(last_ + 1, all_);
     const auto v = static_cast<size_t>(m_.config().vocab);
     row.assign(all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_) * v),
@@ -327,10 +332,16 @@ class StepAdapter final : public core::StepModel {
     }
   }
   void picks(int rows, int32_t *out) override {
+    if (spark_.verified()) return spark_.picks(rows, out);
     const auto t = m_.tokens(rows);
     std::copy(t.begin(), t.begin() + rows, out);
   }
-  void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+  void logits(int rows, std::vector<float> &out) override {
+    if constexpr (kDraft) {
+      if (spark_.verified()) return spark_.logits(rows, out);
+    }
+    m_.logits(rows, out);
+  }
   // A CPU-pool timeout ends the request, not the server: the model waits for the pools' late jobs (they write only
   // before this returns) and drops the sequence; the engine ends the running request with Finish::error.
   bool recover(const std::exception &e) override {
@@ -345,8 +356,7 @@ class StepAdapter final : public core::StepModel {
 
  private:
   // The model holds several sequences (deepseek41::Model); a fake model with the one-sequence members holds one.
-  static constexpr bool kDraft = requires(M &m) { m.draft_depth(); m.draft(0, 0); m.discard_suffix(0); };
-  int verified_ = 0;
+  static constexpr bool kDraft = requires(M &m) { m.draft_depth(); };
   static constexpr bool kMulti = requires(M &m, const int *sl, const int32_t *t) { m.step_slots(sl, t, 1); };
   void check_slot(int slot) const {
     if (slot < 0 || slot >= slots()) throw std::invalid_argument("deepseek41 adapter: slot " + std::to_string(slot) + " (the model holds " + std::to_string(slots()) + ")");
@@ -356,6 +366,7 @@ class StepAdapter final : public core::StepModel {
   void run_prompt(int slot, const int32_t *tokens, int n, const RowsFn *on_rows) {
     check_slot(slot);
     if (n < 1 || n > chunk_) throw std::invalid_argument("deepseek41 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
+    spark_.prompt(slot, tokens, n);
     if constexpr (requires { m_.prompt_group_rows(); }) {
       const auto each = [&](int i, int rows) {
         last_ = rows - 1;
@@ -390,6 +401,7 @@ class StepAdapter final : public core::StepModel {
   }
 
   M &m_;
+  DSparkSchedule<M> spark_;
   StepMeter *meter_ = nullptr;
   int chunk_ = 0;
   int last_ = 0;            // row of the last prompt token in the last step of the last prefill call

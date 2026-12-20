@@ -1,6 +1,6 @@
 // DSpark host reference for llama.cpp's graph_dsv41. The draft block shares one
 // noncausal mask. Its temporary keys never enter the target feature cache.
-#include "xenithium/arch/deepseek41/dspark.hpp"
+#include "dspark_attention.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,7 +35,9 @@ void rotary(Row &heads, int pos) {
   }
 }
 
-void attend(Row &q, const Block &kv, const Row &sinks, int pos) {
+}  // namespace
+
+void spark::attention_ref(Row &q, const Block &kv, const Row &sinks, int pos) {
   rotary(q, pos);
   std::vector<double> scores(kv.size());
   const double scale = 1.f / std::sqrt(static_cast<float>(D));
@@ -59,8 +61,6 @@ void attend(Row &q, const Block &kv, const Row &sinks, int pos) {
   }
   rotary(q, -pos);
 }
-
-}  // namespace
 
 void DSpark::norm(Row &x, const Row &weight) {
   double ss = 0;
@@ -109,7 +109,7 @@ DSpark::Block DSpark::forward(const Block &embeddings, int pos) const {
       Row qr = mv(p + "attn_q_a.weight", x[r]);
       norm(qr, q_norm);
       Row heads = mv(p + "attn_q_b.weight", qr);
-      attend(heads, kv, sinks, pos + r);
+      spark::attention_ref(heads, kv, sinks, pos + r);
       Row oa;
       for (int g = 0; g < groups; ++g) {
         const auto start = heads.begin() + g * group_width;
