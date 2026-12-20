@@ -28,11 +28,12 @@ static void check_markov_key() {
 }
 
 // Exact dyadic inputs keep the result independent of the reduction order.
-// The last 32 values of each shard must survive the 256-column tile boundary.
+// Each shard's tail must survive the 256-column tile boundary.
+template <int cards>
 static void check_linear() {
   namespace spark = xenithium::arch::deepseek41::spark;
   namespace m = xenithium::model;
-  constexpr int cols = 2304, shard = cols / 8;
+  constexpr int cols = 2304, shard = cols / cards;
   uint8_t q8[cols / 32 * 34], mx[cols / 32 * 17], packed[sizeof q8];
   float x[cols], decoded[cols];
   for (int i = 0; i < cols; ++i) x[i] = float(i % 13 - 6) / 8;
@@ -49,28 +50,30 @@ static void check_linear() {
   };
   const float qref = dot(m::GgmlType::q8_0, q8), mref = dot(m::GgmlType::mxfp4, mx);
   const spark::Tensor qw{q8, 8, 1, cols}, mw{mx, 39, 1, cols};
-  spark::Shard{qw, 0, spark::Split::replicate}.pack(packed);
+  spark::Shard{qw, 0, spark::Split::replicate, cards}.pack(packed);
   float dense;
   xenithium::kernels::i2_q8_gemv_ref(1, x, cols, packed, 0, 1, cols, &dense, 1, 0);
   float qsum = 0, msum = 0;
-  for (int c = 0; c < 8; ++c) {
-    uint8_t local[9 * 17];
-    spark::Shard{qw, c, spark::Split::columns}.pack(packed);
-    spark::Shard{mw, c, spark::Split::columns}.pack(local);
+  for (int c = 0; c < cards; ++c) {
+    uint8_t local[shard / 32 * 17];
+    spark::Shard{qw, c, spark::Split::columns, cards}.pack(packed);
+    spark::Shard{mw, c, spark::Split::columns, cards}.pack(local);
     for (int i = 0; i < 16; ++i) {
-      qsum += spark::down_lane<true>(packed, x + c * shard, i);
-      msum += spark::down_lane<false>(local, x + c * shard, i);
+      qsum += spark::down_lane<true>(packed, x + c * shard, i, shard / 32);
+      msum += spark::down_lane<false>(local, x + c * shard, i, shard / 32);
     }
   }
-  if (dense != qref || qsum != qref || msum != mref) throw std::runtime_error("TP8 down or packed Q8 mismatch");
-  std::cout << "DSpark Q8_0 and MXFP4 down, 8 x 288 columns vs GGUF, max_abs_diff=0\n";
+  if (dense != qref || qsum != qref || msum != mref) throw std::runtime_error("sharded down or packed Q8 mismatch");
+  std::cout << "DSpark Q8_0 and MXFP4 down, " << cards << " x " << shard << " columns vs GGUF, max_abs_diff=0\n";
 }
 
-// Every tap contributes to every output. Taking a single contiguous eighth
+// Every tap contributes to every output. Taking a single contiguous slice
 // of the input would pair two of the taps with the wrong feature channels.
+template <int cards>
 static void check_features() {
   using namespace xenithium::arch::deepseek41::spark;
   namespace m = xenithium::model;
+  constexpr int slice = H / cards, inter = 2304 / cards;
   constexpr int width = DSpark::taps * H, local = DSpark::taps * slice;
   std::vector<uint8_t> raw(width / 32 * 34), packed(raw.size() / cards);
   DSpark::Row x(width), w(width), x_c(local);
@@ -85,7 +88,7 @@ static void check_features() {
   const float ref = std::inner_product(w.begin(), w.end(), x.begin(), 0.f);
   float sum = 0;
   for (int c = 0; c < cards; ++c) {
-    Shard{{raw.data(), 8, 1, width}, c, Split::taps}.pack(packed.data());
+    Shard{{raw.data(), 8, 1, width}, c, Split::taps, cards}.pack(packed.data());
     for (int tap = 0; tap < DSpark::taps; ++tap)
       std::copy_n(x.data() + tap * H + c * slice, slice, x_c.data() + tap * slice);
     float y;
@@ -100,24 +103,26 @@ static void check_features() {
   for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t(i * 37 + i / 257);
   packed.resize(raw.size() / cards);
   for (int c = 0; c < cards; ++c) {
-    Shard{{raw.data(), 39, count * cards * inter, 32}, c, Split::experts}.pack(packed.data());
+    Shard{{raw.data(), 39, count * cards * inter, 32}, c, Split::experts, cards}.pack(packed.data());
     for (int e = 0; e < count; ++e)
       if (std::memcmp(raw.data() + (e * cards + c) * inter * 17, packed.data() + e * inter * 17, inter * 17))
         throw std::runtime_error("MXFP4 gate/up expert split");
   }
-  std::cout << "DSpark TP8 three-tap Q8 projection max_abs_diff=0, MXFP4 expert slices exact\n";
+  std::cout << "DSpark TP" << cards << " three-tap Q8 projection max_abs_diff=0, MXFP4 expert slices exact\n";
 }
 
-// Model the three XOR merges with the same FP32 key and BF16 payload as
+// Model the XOR merges with the same FP32 key and BF16 payload as
 // the device. The synthetic target returns zero logits to isolate the chain.
+template <int cards>
 static std::vector<int32_t> sharded_chain(const std::string &path, int anchor, int depth) {
   using namespace xenithium::arch::deepseek41::spark;
   namespace m = xenithium::model;
   File file(path);
+  constexpr int local_vocab = DSpark::vocab / cards;
   std::vector<uint8_t> w1[cards], w2[cards];
   for (int c = 0; c < cards; ++c) {
     auto pack = [&](const char *name, std::vector<uint8_t> &dst) {
-      const Shard shard{file.tensors.at(name), c, Split::rows};
+      const Shard shard{file.tensors.at(name), c, Split::rows, cards};
       dst.resize(shard.bytes());
       shard.pack(dst.data());
     };
@@ -135,7 +140,7 @@ static std::vector<int32_t> sharded_chain(const std::string &path, int anchor, i
         const float dot = std::inner_product(weight, weight + 256, latent, 0.f);
         best[c] = std::max(best[c], markov_key(dot, c * local_vocab + i));
       }
-    for (int hop : {1, 2, 4})
+    for (int hop = 1; hop < cards; hop *= 2)
       for (int c = 0; c < cards; ++c) best[c] = std::max(best[c], best[c ^ hop]);
     anchor = static_cast<int>(0xfffffffeu - uint32_t(best[0]));
     result.push_back(anchor);
@@ -145,8 +150,10 @@ static std::vector<int32_t> sharded_chain(const std::string &path, int anchor, i
 
 int main(int argc, char **argv) try {
   check_markov_key();
-  check_linear();
-  check_features();
+  check_linear<4>();
+  check_linear<8>();
+  check_features<4>();
+  check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
   std::ifstream input(header, std::ios::binary);
   std::unique_ptr<FILE, decltype(&std::fclose)> tmp(std::tmpfile(), std::fclose);
@@ -189,7 +196,7 @@ int main(int argc, char **argv) try {
   put(7971628032LL + 4, 1.f);
   // The first two proposals keep the original 7 -> 11 -> 13 fixture.
   // Then the winning latent crosses all three hops and a shard boundary.
-  constexpr int V = xenithium::arch::deepseek41::spark::local_vocab;
+  constexpr int V = DSpark::vocab / 8;
   const std::vector<int32_t> expected{11, 13, 8 * V - 1, 4 * V, V};
   int prev = 7;
   for (int r = 0; r < DSpark::max_depth; ++r) {
@@ -211,8 +218,9 @@ int main(int argc, char **argv) try {
   });
   if (result.ids != expected || std::abs(result.confidence.at(0) - 0.7310586f) > 1e-6f ||
       result.confidence.at(1) != 0.5f) throw std::runtime_error("Markov chain or confidence mismatch");
-  if (sharded_chain(path, 7, DSpark::max_depth) != result.ids) throw std::runtime_error("TP8 vs host Markov mismatch");
-  std::cout << "DSpark TP8 matches host on all five Markov picks\n";
+  if (sharded_chain<4>(path, 7, DSpark::max_depth) != result.ids) throw std::runtime_error("TP4 vs host Markov mismatch");
+  if (sharded_chain<8>(path, 7, DSpark::max_depth) != result.ids) throw std::runtime_error("TP8 vs host Markov mismatch");
+  std::cout << "DSpark TP4 and TP8 match host on all five Markov picks\n";
   std::cout << "DSpark 1017: 78 tensors, Q8_0 injection, MXFP4 expert, anchor 7 -> 11 -> 13, confidence and truncation passed\n";
   return 0;
 } catch (const std::exception &e) {

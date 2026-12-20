@@ -20,7 +20,7 @@ class DSparkGpu {
  private:
   struct Card;
   Fabric &fab_;
-  std::array<std::unique_ptr<Card>, 8> cards_;
+  std::vector<std::unique_ptr<Card>> cards_;
   int end_ = 0;
   int32_t *ids_ = nullptr;
   bool graphs_;

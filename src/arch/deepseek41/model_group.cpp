@@ -456,6 +456,7 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
     bool &f;
     ~InPrompt() { f = false; }
   } in_prompt{in_prompt_};
+  if (pp_) return pipeline_step(tokens, n, &slot, false, true, all_heads, each);
   if (group_) {
     for (int i = 0; i < n; i += group_rows_) {
       const int g = std::min(group_rows_, n - i);

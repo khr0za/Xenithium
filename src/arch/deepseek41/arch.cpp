@@ -40,8 +40,9 @@ constexpr int kMaxExperts = 1024, kMaxTopk = 16;  // kernels::kMoeMaxExperts / k
 
 int64_t slot_state_bytes(const Config &c, int64_t context) {
   const int64_t lat = kernels::kCsaLat, idx = kernels::kCsaIdxDim;
-  int64_t bytes = static_cast<int64_t>(c.layers) * kSlotRing * lat * 2;
+  int64_t bytes = static_cast<int64_t>(c.layer_end() - c.first_layer) * kSlotRing * lat * 2;
   for (const int l : c.kv_sources) {
+    if (!c.owns(l)) continue;
     const int ratio = c.ratios[static_cast<size_t>(l)];
     const int64_t pages = (context / ratio + kSlotPage - 1) / kSlotPage;
     bytes += pages * kSlotPage * (lat + idx) * 2;
@@ -543,10 +544,13 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
   const auto R = S::Split::replicate, ROWS = S::Split::rows, COLS = S::Split::cols;
   const auto RAW = S::Store::raw, BF = S::Store::bf16;
   const auto A = Component::attention;
-  add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
-  add("output.weight", ROWS, mat, Component::lm_head, -1);
-  add("output_norm.weight", R, RAW, Component::norm, -1);
-  for (int l = 0; l < c_.layers; ++l) {
+  if (c_.owns(0)) add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
+  else if (p.drafter) add("token_embd.weight", R, RAW, Component::embedding, -1);
+  if (c_.owns(c_.layers - 1)) {
+    add("output.weight", ROWS, mat, Component::lm_head, -1);
+    add("output_norm.weight", R, RAW, Component::norm, -1);
+  }
+  for (int l = c_.first_layer; l < c_.layer_end(); ++l) {
     auto B = [&](const char *rest) { return block_name(l, rest); };
     add(B("attn_norm.weight"), R, RAW, Component::norm, l);
     add(B("ffn_norm.weight"), R, RAW, Component::norm, l);
@@ -586,7 +590,8 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
     append({B("ffn_up_shexp.weight")});
     add(B("ffn_down_shexp.weight"), R, i8, Component::shared_expert, l);
   }
-  for (const int l : c_.engram.layers) {  // every table layer, also past a truncated trunk (Config::truncated)
+  for (const int l : c_.engram.layers) {
+    if (!c_.owns_engram(l)) continue;
     add(block_name(l, "engram_kv.weight"), R, mat, Component::ple, l);
     add(block_name(l, "engram_gate.weight"), R, RAW, Component::ple, l);
   }

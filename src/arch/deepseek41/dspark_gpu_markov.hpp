@@ -22,12 +22,13 @@ class DSparkMerge;
 constexpr int markov_groups = 128;
 constexpr size_t markov_scratch_bytes = 256 * 2 + 2 * markov_groups * sizeof(uint32_t);
 
-inline void markov(sycl::queue &q, int card, int depth, const int32_t *anchor, const sycl::ext::oneapi::bfloat16 *w1,
+inline void markov(sycl::queue &q, int card, int cards, int depth, const int32_t *anchor, const sycl::ext::oneapi::bfloat16 *w1,
                    const sycl::ext::oneapi::bfloat16 *w2, const float *logits, const kernels::PickWire &wire,
                    int32_t *tokens, void *scratch) {
   namespace es = sycl::ext::intel::esimd;
   namespace mail = kernels::mail;
-  constexpr int vocab = local_vocab, groups = markov_groups, width = 256;
+  const int vocab = DSpark::vocab / cards;
+  constexpr int groups = markov_groups, width = 256;
   constexpr int half = kernels::kPickWireWords / 2;
   static_assert(32 + width / 2 <= half);
   auto *latent = static_cast<sycl::ext::oneapi::bfloat16 *>(scratch);
@@ -95,7 +96,7 @@ inline void markov(sycl::queue &q, int card, int depth, const int32_t *anchor, c
       };
       hop(wire.peer_inbox, 0);
       hop(wire.peer2_inbox, kernels::kPickWireWords);
-      hop(wire.peer3_inbox, 2 * kernels::kPickWireWords);
+      if (cards == 8) hop(wire.peer3_inbox, 2 * kernels::kPickWireWords);
       if (next) es::block_store<uint32_t, 128>(reinterpret_cast<uint32_t *>(latent), payload);
       if (r >= 0) tokens[r] = int32_t(0xfffffffeu - uint32_t(best));
       ++*wire.step;

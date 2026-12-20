@@ -92,7 +92,8 @@ struct ModelOptions {
                                      // Woa and the shared expert stay int8 (their kernels take int8 only)
   double min_mem_avail_gib = 60;     // refuse to load below this MemAvailable: the cold experts are read through the page
                                      // cache, and with less room most of them come from the drive at every step. 0 = no check
-  bool step_graphs = false;          // TP8 one-row replay
+  bool step_graphs = false;
+  bool pp2_tp4 = false;             // eight cards, two separate four-rank stages
   std::string dspark_path;           // optional 1017 GGUF host drafter, one slot
 };
 
@@ -262,6 +263,11 @@ class Model {
   common::IqDirectStats direct_stats(bool take_max = false) const;
 
  private:
+  Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder);
+  struct Pipeline;
+  std::unique_ptr<Pipeline> pp_;
+  void pipeline_step(const int32_t *tokens, int n, const int *slots, bool segmented, bool prompt = false,
+                     bool all_heads = true, const std::function<void(int, int)> &each = {});
   struct Card;
   struct Sets;
   struct PartRun;
@@ -273,7 +279,7 @@ class Model {
   void replay_one(int64_t need);
   uint32_t check_queues(bool pick);
   void submit_step(int rows, int64_t bound, int seg_rows, bool pending, bool project = true);
-  void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project = true);
+  void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project = true, const std::function<void()> &lookahead = {});
   void submit_attention(int l, int rows, int64_t bound, int seg_rows);
   void submit_attention(int l, int rows, int64_t bound, sycl::ext::oneapi::bfloat16 *const *x, sycl::ext::oneapi::bfloat16 *const *y,
                         int32_t *const *seg, kernels::CsaSel *const *sel, int seg_rows = 0);

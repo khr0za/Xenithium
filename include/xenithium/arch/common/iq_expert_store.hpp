@@ -131,6 +131,9 @@ struct IqStoreOptions {
                                               // populate = false: when no direct cache is made, load() populates
   uint64_t host_reserve_bytes = 0;            // host memory that the caller takes later (prefix-cache snapshots): the
                                               // direct cache's size is smaller by this
+  // Pipeline stage: own MoE slots [first_layer, end_layer). Zero end means all remaining slots.
+  // The manifest, ranks and cold handles keep their original slot numbers.
+  int first_layer = 0, end_layer = 0;
 };
 
 // The direct cache's counters, from load on. A pin counts once for each card that asks.
@@ -242,12 +245,13 @@ IqAdviseEnd iq_advise_ranges(const std::vector<IqFileRange> &ranges, uint64_t ma
 
 // The placement rule alone (no I/O). blob_bytes[m] = one card blob of slot m (IqBlobLayout::stride); experts per slot;
 // budget = bytes of card blobs for each card (-1 = all). Returns hot flags [m][expert].
+// Only slots in [first, end) compete for this budget. Zero end extends to the last slot.
 // rank given: sort (m, e) by rank[m][e] / (cards * blob_bytes[m]), highest first; ties: lower m, then lower e. Take
 // experts in that order and stop at the first one that does not fit (so the hot set is always a prefix of the order).
 // rank null: an even split. Round robin over m (m = 0, 1, ...), each slot takes its next lowest expert id; stop at the
 // first one that does not fit.
 std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
-                                const std::vector<double> *rank);
+                                const std::vector<double> *rank, int first = 0, int end = 0);
 
 // One blob of a staging batch: its destination allocation (an id, e.g. the slot m), dst and src address, bytes.
 struct IqCopyBlob {
@@ -396,6 +400,7 @@ class IqExpertStore {
   void read_manifest(const std::string &path);
   void open_shards();
   void gather_hot(const IqStoreOptions &opt);
+  std::vector<size_t> cold_keys() const;
   void populate_cold(const IqStoreOptions &opt);
   void start_warm(const IqStoreOptions &opt);
   // ---- the direct cache ----
@@ -432,6 +437,7 @@ class IqExpertStore {
   Fabric *fab_ = nullptr;
   IqStoreConfig cfg_;
   int cards_ = 0;
+  int first_ = 0, end_ = 0;
   bool loaded_ = false;
   std::vector<Slot> slots_;          // [m]
   std::vector<Shard> shards_;

@@ -53,7 +53,7 @@ MhcSet MhcSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   for (auto *v : {&m.attn, &m.ffn}) v->assign(static_cast<size_t>(cards), std::vector<k::MhcWeights>(static_cast<size_t>(cfg.layers)));
   for (auto *v : {&m.attn_norm, &m.ffn_norm}) v->assign(static_cast<size_t>(cards), std::vector<const float *>(static_cast<size_t>(cfg.layers)));
   for (int c = 0; c < cards; ++c)
-    for (int l = 0; l < cfg.layers; ++l) {
+    for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
       auto weights = [&](const std::string &p) {
         k::MhcWeights w;
         w.fn = as<k::mhc_bf16>(raw(dense, c, block_name(l, p + "fn.weight"), fn_bytes));
@@ -97,7 +97,7 @@ CsaSet CsaSet::from(Fabric &fab, const load::DenseStore &dense, const Config &cf
   s.w.assign(static_cast<size_t>(cards), std::vector<k::CsaWeights>(static_cast<size_t>(cfg.layers)));
   s.iw.assign(static_cast<size_t>(cards), std::vector<k::CsaIndexWeights>(static_cast<size_t>(cfg.layers)));
   for (int c = 0; c < cards; ++c)
-    for (int l = 0; l < cfg.layers; ++l) {
+    for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
       auto B = [&](const char *rest) { return block_name(l, rest); };
       const int ratio = s.shape.layers[static_cast<size_t>(l)].ratio;
       k::CsaWeights &w = s.w[static_cast<size_t>(c)][static_cast<size_t>(l)];
@@ -138,7 +138,8 @@ EngramSet EngramSet::from(const load::DenseStore &dense, const Config &cfg, int 
   e.shape.streams = cfg.hc;
   e.shape.emb = cfg.engram.width();
   e.shape.eps = static_cast<float>(cfg.rms_eps);
-  e.layers = cfg.engram.layers;
+  for (int l : cfg.engram.layers)
+    if (cfg.owns_engram(l)) e.layers.push_back(l);
   e.w.assign(static_cast<size_t>(cards), std::vector<k::EngramWeights>(e.layers.size()));
   for (int c = 0; c < cards; ++c)
     for (size_t i = 0; i < e.layers.size(); ++i) {

@@ -68,6 +68,21 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
   }
 }
 
+Fabric::Fabric(Fabric &parent, size_t first, size_t count)
+    : profiling_(parent.profiling()), sctx_(std::make_unique<sycl::context>(parent.sycl_context())),
+      ctx_(l0::Context::borrow(parent.ze_context())) {
+  if (!count || first >= parent.size() || count > parent.size() - first) throw std::invalid_argument("fabric: invalid rank range");
+  for (size_t r = first; r < first + count; ++r) {
+    ranks_.push_back(parent.rank_index(r));
+    devs_.push_back(parent.ze_device(r));
+    sdevs_.push_back(parent.device(r));
+    cctx_.push_back(parent.card_context(r));
+    compute_.push_back(parent.compute(r));
+    const auto fam = l0::query_queue_families(devs_.back());
+    copy_.emplace_back(ctx_.handle(), devs_.back(), static_cast<uint32_t>(fam.copy), "copy");
+  }
+}
+
 void *Fabric::alloc_mailbox(size_t r, size_t bytes, bool host_mailbox) {
   if (host_mailbox) {
     void *p = alloc_host(bytes);

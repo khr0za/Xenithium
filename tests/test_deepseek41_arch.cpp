@@ -20,6 +20,8 @@
 #include <unistd.h>
 
 #include "../src/arch/deepseek41/prefill_schedule.hpp"
+#include "../src/arch/deepseek41/pp2_tp4.hpp"
+#include "xenithium/load/dense_layout.hpp"
 #include "xenithium/kernels/comm/row_sum.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
@@ -375,6 +377,31 @@ void synthetic_checkpoint() {
                std::all_of(c3.kv_sources.begin(), c3.kv_sources.end(), [](int l) { return l < 3; }),
            "truncated(3): 3 layers, sources cut, both table layers kept, plan has no block 3+ tensor (" + std::to_string(past) + ", " +
                std::to_string(eng) + " engram)");
+  }
+  for (int stage : {0, 1}) {
+    auto cfg = d::Config::parse(m::ModelConfig::load(pk.dir.string()));
+    d::pp2::select_stage(cfg, stage);
+    m::DeployParams dp;
+    dp.cards = 4;
+    dp.dense_bytes = 1;
+    const auto plan = d::dense_plan(cfg, ck, dp);
+    const auto bytes = xenithium::load::dense_card_bytes(ck, plan, dp.cards);
+    if (stage == 1) {
+      dp.drafter = true;
+      const auto draft = xenithium::load::dense_card_bytes(ck, d::dense_plan(cfg, ck, dp), dp.cards);
+      expect(draft == std::vector<size_t>(4, bytes.front() + cfg.vocab * cfg.hidden * 2),
+             "PP2 DSpark reads a local BF16 embedding on each Stage 1 rank");
+    }
+    int heads = 0, table = 0;
+    bool local = true;
+    for (const auto &spec : plan) {
+      if (spec.layer >= 0) local &= cfg.owns(spec.layer);
+      heads += spec.name == "output.weight";
+      table += spec.name.find("engram_") != std::string::npos;
+    }
+    expect(local && heads == stage && table == (stage ? 0 : 4) &&
+               bytes == std::vector<size_t>(4, stage ? 1825304576 : 1979482112),
+           "PP2 dense plan stage " + std::to_string(stage) + " per card bytes " + std::to_string(bytes.front()));
   }
   const auto problems = arch->validate(ck, &warnings);
   expect(problems.empty() && warnings.empty(), "validate: no problems, no warnings on the full pack (" + std::to_string(problems.size()) + ")");

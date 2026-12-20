@@ -35,7 +35,7 @@ class Head {
     sycl::event embed, norm, lm, chunks, pick;
   };
 
-  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg);
+  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool drafter = false);
   Head(const Head &) = delete;
   Head &operator=(const Head &) = delete;
   ~Head();
@@ -67,7 +67,7 @@ class Head {
  private:
   Fabric &fab_;
   int hidden_ = 0, streams_ = 0, vpc_ = 0;
-  std::vector<const bf16 *> embed_;   // [card]: the host table (pinned)
+  std::vector<const bf16 *> embed_;   // [card]: pinned host table or the local PP2 draft table
   std::vector<const float *> norm_;   // [card]: output_norm fp32 [hidden]
   std::vector<kernels::DenseWeights> lm_;  // [card]: this card's vocabulary rows
   std::vector<Card> cards_;
