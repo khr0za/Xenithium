@@ -12,11 +12,10 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "comm/mailbox_esimd.hpp"  // mail_capture
+#include "head/head_esimd.hpp"
 
 namespace xenithium::kernels {
 namespace {
-
-constexpr int kPickItems = 256;
 
 // Order-preserving 16-bit image of a bf16 (bits b): -0 -> +0, NaN -> lowest.
 inline uint32_t ordered_bf16(uint16_t b) {
@@ -34,7 +33,6 @@ inline uint64_t make_key(float logit, uint32_t global_index) {
 
 class EmbedGather;
 class EmbedGatherExt;
-class PickChunks;
 template <bool WIRE>
 class PickMerge;
 
@@ -107,6 +105,8 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
 }  // namespace
 
 sycl::event embed_gather(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res) {
+  if (hidden > 0 && hidden % head_esimd::kEmbedChunk == 0)
+    return head_esimd::embed_gather_esimd(q, table, ids, rows, hidden, streams, res);
   return q.parallel_for<EmbedGather>(sycl::range<1>(static_cast<size_t>(rows) * hidden), [=](sycl::id<1> id) {
     const int r = static_cast<int>(id[0]) / hidden, c = static_cast<int>(id[0]) % hidden;
     const head_bf16 v = table[static_cast<size_t>(ids[r]) * hidden + c];
@@ -117,6 +117,8 @@ sycl::event embed_gather(sycl::queue &q, const head_bf16 *table, const int32_t *
 sycl::event embed_gather_ext(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res, const head_bf16 *extra,
                              int32_t base) {
   if (!extra) return embed_gather(q, table, ids, rows, hidden, streams, res);
+  if (hidden > 0 && hidden % head_esimd::kEmbedChunk == 0)
+    return head_esimd::embed_gather_ext_esimd(q, table, ids, rows, hidden, streams, res, extra, base);
   return q.parallel_for<EmbedGatherExt>(sycl::range<1>(static_cast<size_t>(rows) * hidden), [=](sycl::id<1> id) {
     const int r = static_cast<int>(id[0]) / hidden, c = static_cast<int>(id[0]) % hidden;
     const int32_t t = ids[r];
@@ -131,19 +133,15 @@ size_t pick_scratch_bytes(int n) { return static_cast<size_t>(kPickMaxRows) * pi
 sycl::event greedy_pick(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, void *scratch, const PickWire *wire,
                         int32_t *tokens, sycl::event *chunks_event) {
   if (rows < 1 || rows > kPickMaxRows || n < 1 || ld < n) throw std::invalid_argument("greedy_pick: shape");
+  if (rows <= head_esimd::kPickFusedMaxRows && n <= head_esimd::kPickFusedMaxN) {
+    const sycl::event ev = wire ? head_esimd::pick_fused_esimd<true>(q, logits, ld, rows, n, col_base, *wire, tokens)
+                                : head_esimd::pick_fused_esimd<false>(q, logits, ld, rows, n, col_base, PickWire{}, tokens);
+    if (chunks_event) *chunks_event = ev;
+    return ev;
+  }
   const int chunks = pick_chunks(n);
   auto *keys = static_cast<uint64_t *>(scratch);
-  sycl::event ce = q.parallel_for<PickChunks>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks) * kPickItems}, {1, kPickItems}), [=](sycl::nd_item<2> it) {
-    const int r = static_cast<int>(it.get_group(0)), ch = static_cast<int>(it.get_group(1)), lid = static_cast<int>(it.get_local_id(1));  // a (row, chunk) grid
-    const int c0 = ch * kPickChunk, c1 = sycl::min(n, c0 + kPickChunk);
-    uint64_t best = 0;
-    for (int c = c0 + lid; c < c1; c += kPickItems) {
-      const uint64_t k = make_key(logits[static_cast<size_t>(r) * ld + c], static_cast<uint32_t>(col_base + c));
-      best = k > best ? k : best;
-    }
-    best = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<uint64_t>());
-    if (lid == 0) keys[static_cast<size_t>(r) * chunks + ch] = best;
-  });
+  const sycl::event ce = head_esimd::pick_chunks_esimd(q, logits, ld, rows, n, col_base, chunks, keys);
   if (chunks_event) *chunks_event = ce;
   return wire ? merge<true>(q, keys, rows, chunks, *wire, tokens) : merge<false>(q, keys, rows, chunks, PickWire{}, tokens);
 }
