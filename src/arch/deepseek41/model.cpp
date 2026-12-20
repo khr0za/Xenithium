@@ -20,6 +20,7 @@
 #include "model_internal.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
+#include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -114,6 +115,13 @@ std::string table_gguf(const std::string &dir) {
 
 }  // namespace
 
+namespace sx = sycl::ext::oneapi::experimental;
+struct Model::StepGraph {
+  int64_t bound;
+  int pair, moe;
+  std::vector<sx::command_graph<sx::graph_state::executable>> exec;
+};
+
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
@@ -146,6 +154,14 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   constexpr int64_t kMaxContext = int64_t{32767} * k::kCsaBlock / k::kCsaPage * k::kCsaPage;
   if (cap_ > kMaxContext) throw std::invalid_argument("deepseek41 model: context too large (at most " + std::to_string(kMaxContext) + " tokens)");
   const int H = cfg_.hidden, L = cfg_.layers, M = cfg_.moe_layers(), E = cfg_.experts;
+
+  if (!opt.dspark_path.empty()) {
+    if (slots_ != 1 || step_cap_ < 2 || H != DSpark::width || cfg_.vocab != DSpark::vocab || L != 40 || cfg_.hc != 4)
+      throw std::invalid_argument("DSpark requires the full 1017 target, one slot and at least two step rows");
+    dspark_ = std::make_unique<DSpark>(opt.dspark_path);
+    features_ = static_cast<float *>(fab.alloc_host(DSpark::feature_rows * DSpark::taps * H * sizeof(float)));
+    set_mem_.push_back(features_);
+  }
 
   // ---- dense weights, the head, the layer sets ----
   model::DeployParams p;
@@ -205,7 +221,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.hsc.part = static_cast<float *>(dev(k::mhc_part_floats(S.mhc.shape) * 4));
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
-    K.err = static_cast<uint32_t *>(dev(256));
+    K.err = head_->card(c).wire.error + 16;
+    K.err_host = static_cast<uint32_t *>(fab.alloc_host(3 * 64));
+    K.mem.push_back(K.err_host);
     const bool host_mail = true;
     K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, host_mail));
     K.mem.push_back(K.pw.inbox);
@@ -278,7 +296,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
     // the first timed-out take's record of each wire (comm/wire.hpp): armed here, read with the error words
-    q.memset(K.err, 0, 256);
+    q.memset(K.err, 0, 128);
     q.fill(K.err + k::kWireCapAt, k::kWireCapArmed, 1);
     q.fill(K.err + 16 + k::kWireCapAt, k::kWireCapArmed, 1);
     q.wait();
@@ -362,7 +380,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const PromptStreamEnv pse = prompt_stream_env();
       const bool group_may = util::env_int("XEN_DS_PROMPT_GROUP").value_or(1) > 0 && !opt.host_attention && opt.dump_dir.empty();
       // with the exchange on, the stream runs only with XEN_DS_PROMPT_STREAM_XCHG=1 (setup_group): no ring otherwise
-      if (pse.on && group_may && (!opt.exchange.on || pse.xchg) && hot >= 0 && nc_ == 2) {  // two cards only (setup_group)
+      if (pse.on && group_may && (!opt.exchange.on || pse.xchg) && hot >= 0 && (nc_ == 2 || nc_ == 8)) {
         stream_reserve_ = std::min<int64_t>(hot, pse.reserve_bytes());
         hot -= stream_reserve_;
       }
@@ -447,6 +465,7 @@ void Model::drain() { fab_.drain(); }
 
 Model::~Model() {
   drain();  // with the CPU pools alive: a kernel still on a card may wait for a pool's answer
+  graph_.reset();
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
   // the pools' threads end before the group goes: they read its mailboxes, x rows and pinned ring halves, and the host
   // buffers freed below
@@ -561,13 +580,14 @@ void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   if (hattn_) hattn_->reset();
+  if (dspark_) dspark_->reset();
   seq_[slot].clear();
   pos_[slot] = 0;
 }
 
 // The step's n-gram rows, on the host before the submission: ids from the last 4 tokens of the row's sequence, the 48
 // rows per token from the cache or the drive, decoded to bf16, then split by table layer into the pinned buffer the
-// engram_add launches copy from. (The read is not overlapped with layer 0: it takes about 0.4 ms per token.)
+// engram_add launches copy from. The step submits the first layer while the reads run.
 void Model::table_ids(const int32_t *tokens, int rows, int64_t pos, int slot, int row0) {
   std::vector<int32_t> &seq = seq_[slot];
   seq.resize(static_cast<size_t>(pos));  // the tokens of the steps so far
@@ -575,9 +595,9 @@ void Model::table_ids(const int32_t *tokens, int rows, int64_t pos, int slot, in
   table_->ids(seq.data(), pos, rows, eng_ids_.data() + static_cast<size_t>(row0) * kEngramRowsPerToken);
 }
 
-void Model::table_gather(int rows, uint16_t *dst, int ld_rows) {
+void Model::table_finish(int rows, uint16_t *dst, int ld_rows) {
   eng_rows_.resize(static_cast<size_t>(rows) * kEngramLayers * kEngramDim);
-  table_->gather(eng_ids_.data(), rows, eng_rows_.data());
+  table_->finish(eng_rows_.data());
   const size_t E = static_cast<size_t>(kEngramDim), R = static_cast<size_t>(ld_rows);  // dst: [table layer][ld_rows][E]
   for (int i = 0; i < kEngramLayers; ++i)
     for (int r = 0; r < rows; ++r)
@@ -588,7 +608,8 @@ void Model::table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *d
   const auto t0 = std::chrono::steady_clock::now();
   eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
   table_ids(tokens, rows, pos, slot, 0);
-  table_gather(rows, dst, ld_rows);
+  table_->start(eng_ids_.data(), rows);
+  table_finish(rows, dst, ld_rows);
   t_.table += since_ms(t0);
 }
 
@@ -612,7 +633,8 @@ void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
 }
 
 // slot: seg_rows 0 = the one sequence of the rows; seg_rows 1 = each row's sequence.
-void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows) {
+void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project) {
+  project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
     std::fprintf(stderr, "deepseek41 model: TEST: %s found: the next pool request sleeps %d ms\n", test_stall_file_.c_str(), 2 * opt_.moe_cpu.timeout_ms + 100);
@@ -631,12 +653,14 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
                    static_cast<double>(ws.warm_bytes) * 1e-9, ws.warm_done ? 1 : 0);
     }
   }
-  head_->set_ids(tokens, rows);  // (waits for the queues: the pinned buffers below are free)
+  // begin_sequence or the previous step's check_queues already completed
+  // the pinned reads. No second wait on each of the eight queues.
+  head_->set_ids(tokens, rows);
   t_ = StepTimes{};
   int64_t need = 0;  // the highest position of the step + 1
+  const auto id_start = std::chrono::steady_clock::now();
+  eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
   if (seg_rows) {  // one record and one n-gram row per sequence
-    const auto t0 = std::chrono::steady_clock::now();
-    eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
     for (int r = 0; r < rows; ++r) {
       int32_t *rec = seg_pin_ + static_cast<size_t>(r) * k::kSegRec;
       rec[k::kSegPos] = static_cast<int32_t>(pos_[slot[r]]);
@@ -644,15 +668,14 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
       need = std::max(need, pos_[slot[r]] + 1);
       table_ids(tokens + r, 1, pos_[slot[r]], slot[r], r);
     }
-    table_gather(rows, eng_pin_, k::kStepRows32);
-    t_.table += since_ms(t0);
     need = std::max<int64_t>(need, rows);  // the kernels' grids take a bound of at least the step's rows
   } else {
-    table_rows(tokens, rows, pos_[slot[0]], eng_pin_, k::kStepRows32, slot[0]);
+    table_ids(tokens, rows, pos_[slot[0]], slot[0], 0);
     seg_pin_[k::kSegPos] = static_cast<int32_t>(pos_[slot[0]]);
     seg_pin_[k::kSegSlot] = slot[0];
     need = pos_[slot[0]] + rows;
   }
+  t_.table += since_ms(id_start);
   prun_.reset();
   const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;  // the pool is idle between steps
   const auto t1 = std::chrono::steady_clock::now();
@@ -661,13 +684,20 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     part_mark(-1);
   }
   try {
-    submit_step(rows, need, seg_rows);
+    const auto read_start = std::chrono::steady_clock::now();
+    table_->start(eng_ids_.data(), rows);
+    const bool replay = project && opt_.step_graphs && rows == 1 && !seg_rows && nc_ == 8 && cfg_.layers == 40 &&
+                        !profiling_ && !fab_.profiling() && !part_prof_ && !dspark_ && !hattn_ && opt_.dump_dir.empty();
+    if (replay) table_finish(rows, eng_pin_, k::kStepRows32);
+    t_.table += since_ms(read_start);
+    if (replay) replay_one(need);
+    else submit_step(rows, need, seg_rows, true, project);
   } catch (...) {
     prun_.reset();
     throw;
   }
   const auto t2 = std::chrono::steady_clock::now();
-  head_->wait();
+  const uint32_t wire_bits = check_queues(project);
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
   if (seg_rows)
@@ -675,7 +705,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   else
     pos_[slot[0]] += rows;
   cpu_timeout_check();
-  if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
+  if (wire_bits) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
   count_hits(rows, pool0, decode);
   if (exchange_) exchange_->tick(decode ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
   if (prun_) {
@@ -717,7 +747,12 @@ void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf1
   Sets &S = *sets_;
   const auto &cs = S.csa.shape;
   const auto &role = cs.layers[static_cast<size_t>(l)];
-  const bool source = cfg_.is_kv_source(l) || cfg_.is_index_source(l);
+  // Below top-k all indexers select the same ordered prefix. The candidate source
+  // already wrote it for this chunk, including the per-slot counts in segmented steps.
+  const int cand = cs.cand_src;
+  const bool reuse = role.ratio > 0 && cand >= 0 && role.topk_src > cand &&
+                     cs.layers[cand].ratio == role.ratio && bound / role.ratio <= cs.top_k;
+  const bool source = cfg_.is_kv_source(l) || (cfg_.is_index_source(l) && !reuse);
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -732,7 +767,7 @@ void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf1
     k::csa_prep(q, cs, tp, l, rows, x[c], w, K.win[ls], st, K.csc);
     if (source) k::csa_index(q, cs, l, rows, x[c], K.csc.qr, S.csa.iw[cc][ls], K.kv.data(), selc[c], st, K.isc);
     const k::CsaKv *kv = role.ratio > 0 ? &K.kv[static_cast<size_t>(role.kv_src)] : nullptr;
-    const k::CsaSel *sel = role.ratio > 0 ? &selc[c][static_cast<size_t>(role.topk_src)] : nullptr;
+    const k::CsaSel *sel = role.ratio > 0 ? &selc[c][static_cast<size_t>(reuse ? cand : role.topk_src)] : nullptr;
     k::csa_decode(q, cs, tp, l, rows, w, K.win[ls], kv, sel, st, K.csc, &K.pw, pair_parity_, y[c]);
   }
   pair_parity_ ^= 1;
@@ -754,7 +789,7 @@ void Model::host_attention(int l) {
 // One step on both cards. Both cards' launches of a block are queued before the next block's, so each card's mailbox
 // waits find the partner's launch queued. One mix buffer per card carries the lagged chain: each pre reads the pre
 // weights of the mix before it (prev = mix) and then writes its own.
-void Model::submit_step(int rows, int64_t bound, int seg_rows) {
+void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, bool project) {
   Sets &S = *sets_;
   const int L = cfg_.layers, H = cfg_.hidden;
   const auto &hs = S.mhc.shape;
@@ -767,6 +802,12 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
   if (dump) dump_dev("hc_init", -1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
   for (int l = 0; l < L; ++l) {
     const int ei = S.eng.index_of(l);
+    if (pending && (ei >= 0 || l == L - 1)) {
+      const auto t0 = std::chrono::steady_clock::now();
+      table_finish(rows, eng_pin_, k::kStepRows32);
+      t_.table += since_ms(t0);
+      pending = false;
+    }
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
       Card &K = *cards_[static_cast<size_t>(c)];
@@ -787,6 +828,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       }
       if (prun_ && c == 0) part_mark(kPartMhc);
     }
+    if (dspark_) capture(l, rows, static_cast<int>(bound) - rows, head_->res(0));
     if (dump) {
       if (l > 0 && ei < 0) dump_dev("l_out", l - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
       if (ei >= 0) dump_dev("engram_out", l, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
@@ -818,6 +860,9 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       dump_dev("ffn_out", l, cards_[0]->y, static_cast<size_t>(rows) * H, true);
     }
   }
+  // The CSA stores and feature captures are complete. Intermediate prompt
+  // chunks without logprobs need neither the final residual nor a vocab pick.
+  if (!project) return;
   std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -830,6 +875,91 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
   if (dump) dump_dev("result_norm", -1, head_->card(0).out, static_cast<size_t>(rows) * H, true);
   head_->lm_pick(rows);
   if (prun_) part_mark(kPartHead);
+}
+
+// Only the full 40-layer one-row step is recorded. Its 40 sums on each
+// wire leave both parity bits unchanged. Counters, ids, positions, Engram
+// rows and the expert table are read through stable addresses on replay.
+void Model::replay_one(int64_t need) {
+  int64_t bound = 1024;
+  while (bound < need) bound *= 2;
+  bound = std::min(bound, cap_);
+  if (!graph_ || graph_->bound != bound || graph_->pair != pair_parity_ || graph_->moe != moe_parity_) {
+    graph_.reset();  // one bound resident at a time
+    const int pair = pair_parity_, moe = moe_parity_;
+    std::vector<sx::command_graph<sx::graph_state::modifiable>> recording;
+    int active = 0;
+    auto end = [&] {
+      while (active) recording[--active].end_recording();
+      pair_parity_ = pair;
+      moe_parity_ = moe;
+    };
+    try {
+      auto next = std::make_unique<StepGraph>();
+      next->bound = bound, next->pair = pair, next->moe = moe;
+      for (int c = 0; c < nc_; ++c)
+        recording.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
+      for (int c = 0; c < nc_; ++c) {
+        recording[c].begin_recording(fab_.compute(c));
+        ++active;
+      }
+      submit_step(1, bound, 0, false);
+      end();
+      for (auto &g : recording) next->exec.push_back(g.finalize());
+      graph_ = std::move(next);
+      std::fprintf(stderr, "deepseek41: recorded TP8 one-row graph, CSA bound %lld\n", static_cast<long long>(bound));
+    } catch (const sycl::exception &e) {
+      end();
+      opt_.step_graphs = false;
+      std::fprintf(stderr, "deepseek41: step graph unavailable (%s), using eager steps\n", e.what());
+      submit_step(1, need, 0, false);
+      return;
+    } catch (...) {
+      end();
+      throw;
+    }
+  }
+  // Never retry after a partial launch. A peer can already be waiting.
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).ext_oneapi_graph(graph_->exec[c]);
+}
+
+void Model::capture(int layer, int rows, int pos, const bf16 *res) {
+  const int tap = layer - DSpark::first_layer;
+  if (tap < 0 || tap >= DSpark::taps) return;
+  float *dst = features_;
+  constexpr int H = DSpark::width;
+  fab_.compute(0).parallel_for(sycl::range<1>(rows * H), [=](sycl::id<1> id) {
+    const int r = id[0] / H, j = id[0] % H;
+    const auto *x = res + r * 4 * H + j;
+    float sum = 0;
+    for (int s = 0; s < 4; ++s) sum += static_cast<float>(x[s * H]);
+    dst[(((pos + r) % DSpark::feature_rows) * DSpark::taps + tap) * H + j] = sum * 0.25f;
+  });
+}
+
+int Model::draft_depth() const { return dspark_ ? std::min(DSpark::max_depth, step_cap_ - 1) : 0; }
+
+std::vector<int32_t> Model::draft(int32_t anchor, int depth) {
+  if (!dspark_ || anchor < 0 || anchor >= cfg_.vocab) throw std::invalid_argument("DSpark: invalid anchor or no drafter");
+  depth = std::min({depth, draft_depth(), static_cast<int>(cap_ - pos_[0] - 1)});
+  if (depth <= 0) return {};
+  dspark_->commit(static_cast<int>(pos_[0]), features_);
+  auto project = [&](const DSpark::Block &rows) {
+    head_->project_draft(rows);
+    std::vector<float> result;
+    logits(static_cast<int>(rows.size()), result);
+    return result;
+  };
+  return dspark_->draft(anchor, depth, head_->embedding(anchor), head_->embedding(DSpark::mask), project).ids;
+}
+
+void Model::discard_suffix(int rows) {
+  if (!dspark_ || rows < 0 || rows > draft_depth() || rows > pos_[0]) throw std::invalid_argument("DSpark: invalid suffix");
+  // CSA's window has 32 spare rows, and the compressor keeps 32 even
+  // positions. A verify writes at most six rows, so no retained row is
+  // overwritten. Future compressed rows are hidden by position until reuse.
+  pos_[0] -= rows;
+  seq_[0].resize(static_cast<size_t>(pos_[0]));
 }
 
 // ---- reads after a step ----------------------------------------------------------------------------------------------
@@ -866,24 +996,12 @@ void Model::route_ids(int rows, std::vector<int32_t> &ids) {
 // ---- hit counts and the prompt-time split ------------------------------------------------------------------------------
 
 void Model::count_hits(int rows, uint64_t pool0, bool decode) {
-  const int M = cfg_.moe_layers(), K = cfg_.topk, E = cfg_.experts;
-  const uint64_t picks = static_cast<uint64_t>(M) * K * rows;
-  if (decode && cpu_on_ && cpu_pool_[0]) {
-    // Card 0's route sends the pool each cold expert of a layer with its rows' mask, and the pool adds the masks' bits
-    // before the request's done word (MoeCpuPool::row_picks): the difference is the step's cold picks. No card read.
-    const uint64_t cold = std::min(cpu_pool_[0]->row_picks() - pool0, picks);
-    ++hit_.decode_steps;
-    hit_.decode_picks += picks;
-    hit_.decode_hot += picks - cold;
-    return;
-  }
-  route_ids(rows, ids_host_);
-  uint64_t hot = 0;
-  for (int m = 0; m < M; ++m)
-    for (size_t i = 0; i < static_cast<size_t>(rows) * K; ++i) {
-      const int e = ids_host_[static_cast<size_t>(m) * rows * K + i];
-      hot += e >= 0 && e < E && experts_->hot(m, e);
-    }
+  // Every cold pick goes to the pool (no device fallback). Its count is
+  // published before the done word on both prompt and decode requests.
+  // Resident steps have no cold picks. Avoid M small readbacks plus q.wait().
+  const uint64_t picks = static_cast<uint64_t>(cfg_.moe_layers()) * cfg_.topk * rows;
+  const uint64_t cold = cpu_on_ ? std::min(cpu_pool_[0]->row_picks() - pool0, picks) : 0;
+  const uint64_t hot = picks - cold;
   if (decode) {
     ++hit_.decode_steps;
     hit_.decode_picks += picks;
@@ -1009,16 +1127,24 @@ std::string Model::wire_captures() {
   return d;
 }
 
-uint32_t Model::wire_errors() {
+// Enqueue all snapshots before the barrier. The in-order queues place each copy
+// after its last wire operation. Only the head stage can change the pick error.
+uint32_t Model::check_queues(bool pick) {
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[c];
+    const int first = pick ? 0 : 16;
+    fab_.compute(c).memcpy(K.err_host + first, head_->card(c).wire.error + first, (48 - first) * sizeof(uint32_t));
+  }
+  head_->wait();
   uint32_t e = 0;
   for (int c = 0; c < nc_; ++c) {
-    e |= head_->wire_error(c);
-    uint32_t w[32] = {};
-    fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
-    e |= w[0] | w[16];
+    const auto *w = cards_[c]->err_host;
+    e |= (pick ? w[0] : 0) | w[16] | w[32];
   }
   return e;
 }
+
+uint32_t Model::wire_errors() { return check_queues(true); }
 
 double Model::gpu_span_ms() const {
   if (!fab_.profiling()) return -1;

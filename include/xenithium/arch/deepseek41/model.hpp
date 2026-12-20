@@ -68,6 +68,8 @@ struct MoeCpuOptions {
   int timeout_ms = 100;       // the card's wait bound per MoE layer (alone: the step bound does not cut it); a timeout stops the model
 };
 
+class DSpark;
+
 struct ModelOptions {
   int64_t context = 4096;            // tokens of each sequence (rounded up to 64)
   int slots = 1;                     // sequences (1..kMaxSlots), each with the whole context (host_attention: 1)
@@ -90,6 +92,8 @@ struct ModelOptions {
                                      // Woa and the shared expert stay int8 (their kernels take int8 only)
   double min_mem_avail_gib = 60;     // refuse to load below this MemAvailable: the cold experts are read through the page
                                      // cache, and with less room most of them come from the drive at every step. 0 = no check
+  bool step_graphs = false;          // TP8 one-row replay
+  std::string dspark_path;           // optional 1017 GGUF host drafter, one slot
 };
 
 struct ModelLoadStats {
@@ -136,6 +140,9 @@ class Model {
   int cards() const { return nc_; }
   int slots() const { return slots_; }
   int64_t position(int slot = 0) const { return pos_[slot]; }
+  int draft_depth() const;
+  std::vector<int32_t> draft(int32_t anchor, int depth);
+  void discard_suffix(int rows);
   int step_rows_cap() const { return step_cap_; }
 
   // A fresh sequence on the slot: position 0, no tokens (the attention states are rewritten as the positions come).
@@ -157,11 +164,12 @@ class Model {
   // then read that chunk, as after a step of `rows` rows); all_heads false: only for the last chunk.
   void prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot = 0);
   // The prompt group pass (as glm53's, model_group.cpp). On by default; env XEN_DS_PROMPT_GROUP=0 turns it off (the
-  // step path). Also off with the host attention, a dump or no CPU pool. XEN_DS_PROMPT_GROUP_ROWS (4096): the group's
+  // step path). Also off with host attention, a dump or no CPU pool unless using resident TP8 streaming.
+  // XEN_DS_PROMPT_GROUP_ROWS (4096): the group's
   // rows, lowered to whole steps that fit XEN_DS_PROMPT_GROUP_MIB (512) of VRAM per card above the floor
   // XEN_DS_PROMPT_GROUP_FLOOR_GIB (3.0). Per layer: every chunk's attention and router (moe_route_group: the chunk's cold list into its own mailbox),
   // ONE pool request per card with all the chunks' rows (MoeCpuGroup), then every chunk's moe_decode, whose pool requests
-  // are answered from that store. The step path's bits. prefill_group takes 1..prompt_group_rows tokens.
+  // are answered from that store. Streaming uses bf16 DPAS on eligible layers. prefill_group takes 1..prompt_group_rows tokens.
   int prompt_group_rows() const { return group_rows_; }
   void prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot = 0);
   struct GroupStats {
@@ -257,8 +265,15 @@ class Model {
   struct Card;
   struct Sets;
   struct PartRun;
-  void submit_step(int rows, int64_t bound, int seg_rows = 0);  // seg_rows 1: one sequence per row (step_slots)
-  void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows);  // from the token ids to the waits and checks
+  struct StepGraph;
+  std::unique_ptr<StepGraph> graph_;
+  std::unique_ptr<DSpark> dspark_;
+  float *features_ = nullptr;
+  void capture(int layer, int rows, int pos, const sycl::ext::oneapi::bfloat16 *res);
+  void replay_one(int64_t need);
+  uint32_t check_queues(bool pick);
+  void submit_step(int rows, int64_t bound, int seg_rows, bool pending, bool project = true);
+  void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project = true);
   void submit_attention(int l, int rows, int64_t bound, int seg_rows);
   void submit_attention(int l, int rows, int64_t bound, sycl::ext::oneapi::bfloat16 *const *x, sycl::ext::oneapi::bfloat16 *const *y,
                         int32_t *const *seg, kernels::CsaSel *const *sel, int seg_rows = 0);
@@ -267,9 +282,9 @@ class Model {
   void stream_layer(int m, int n);
   void host_attention(int l);
   // The n-gram rows: table_ids = the ids of `rows` tokens of the slot's sequence at pos, into eng_ids_ from row0;
-  // table_gather = the rows of eng_ids_'s first `rows` tokens into dst; table_rows = both, one sequence.
+  // table_finish consumes the pending gather. table_rows runs both for one sequence.
   void table_ids(const int32_t *tokens, int rows, int64_t pos, int slot, int row0);
-  void table_gather(int rows, uint16_t *dst, int ld_rows);
+  void table_finish(int rows, uint16_t *dst, int ld_rows);
   void table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows = 32, int slot = 0);
   void count_hits(int rows, uint64_t pool0, bool decode);
   void part_mark(int part);
@@ -318,7 +333,6 @@ class Model {
   bool profiling_ = false;
   std::set<std::string> dumped_;
   HitStats hit_;
-  std::vector<int32_t> ids_host_;
   bool part_prof_ = false;
   std::unique_ptr<PartRun> prun_;
   PartProfile prof_all_, prof_full_;
