@@ -13,8 +13,6 @@ namespace xenithium::arch::deepseek4 {
 
 namespace k = xenithium::kernels;
 
-namespace {
-
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 // DeepSeek-V4 output_hc head collapse (llama.cpp build_hc_head) + output_norm:
@@ -78,8 +76,6 @@ sycl::event launch_hc_head_norm(sycl::queue &q, const k::MhcShape &shape, int ro
     }
   });
 }
-
-}  // namespace
 
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, const HashRouteSet &hash)
     : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc), hash_layers_(cfg.hash_layers), topk_(cfg.topk) {
@@ -180,6 +176,36 @@ void Head::final_norm(int rows, const kernels::MhcShape &shape, int first) {
   const size_t offset = static_cast<size_t>(first) * streams_ * hidden_;
   for (size_t c = 0; c < cards_.size(); ++c)
     ev_[c].norm = launch_hc_head_norm(fab_.compute(c), shape, rows, cards_[c].res + offset, hc_fn_[c], hc_base_[c], hc_scale_[c], norm_[c], cards_[c].out);
+}
+
+// Only the host reference transfers embeddings and logits across PCIe.
+std::vector<float> Head::embedding(int id) {
+  std::vector<bf16> x(hidden_);
+  fab_.compute(0).memcpy(x.data(), embed_[0] + size_t(id) * hidden_, x.size() * sizeof(bf16)).wait_and_throw();
+  return {x.begin(), x.end()};
+}
+
+std::vector<float> Head::project_draft(const std::vector<std::vector<float>> &rows) {
+  const int n = static_cast<int>(rows.size());
+  std::vector<bf16> x;
+  x.reserve(rows.size() * hidden_);
+  for (const auto &row : rows)
+    for (float v : row) x.emplace_back(v);
+  std::vector<float> out(rows.size() * cards_.size() * vpc_);
+  try {
+    for (size_t c = 0; c < cards_.size(); ++c) {
+      auto &q = fab_.compute(c);
+      q.memcpy(cards_[c].out, x.data(), x.size() * sizeof(bf16));
+      k::dense_gemm(q, n, cards_[c].out, lm_[c], cards_[c].logits);
+      for (int r = 0; r < n; ++r)
+        q.memcpy(out.data() + (r * cards_.size() + c) * vpc_, cards_[c].logits + r * vpc_, vpc_ * sizeof(float));
+    }
+    wait();
+  } catch (...) {
+    for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+    throw;
+  }
+  return out;
 }
 
 void Head::lm_pick(int rows) {

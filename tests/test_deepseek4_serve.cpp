@@ -1,5 +1,7 @@
 #include "../src/arch/deepseek4/serve_batch.hpp"
 
+#include <future>
+
 namespace d = xenithium::arch::deepseek4;
 namespace serve = xenithium::serve;
 
@@ -47,9 +49,69 @@ struct Fake {
   }
 };
 
+// A rejected token changes every subsequent pick if the adapter retains it.
+void speculate(int wrong) {
+  namespace core = xenithium::core;
+  struct Target : Fake {
+    int slots() const { return 1; }
+    int verified = 0, discarded = 0;
+    void step(const int32_t *tokens, int rows, int slot) {
+      largest = std::max(largest, rows);
+      verified += rows;
+      prompt(tokens, rows, true, [](int, int) {}, slot);
+    }
+  } target;
+  auto propose = [&](int rejected, int32_t anchor, int depth) {
+    if (rejected) {
+      target.discarded += rejected;
+      target.state[0] = target.out.at(target.out.size() - rejected - 1);
+    }
+    require(anchor == target.state[0]);
+    std::vector<int32_t> drafts;
+    for (int j = 0; j < depth; ++j) {
+      anchor = (anchor * 2 + (j == wrong)) % target.vocab;
+      drafts.push_back(anchor);
+    }
+    return drafts;
+  };
+  d::BatchAdapter<Target> adapter(target, 512, 5, propose);
+  core::BatchConfig cfg;
+  cfg.adaptive_depth = false;
+  cfg.log_interval_s = 0;
+  core::BatchEngine engine(adapter, cfg);
+  struct Reply final : core::EventSink {
+    std::vector<int32_t> ids;
+    std::promise<bool> done;
+    void on_events(const core::Event *events, size_t n) override {
+      for (size_t i = 0; i < n; ++i) {
+        const auto &e = events[i];
+        ids.insert(ids.end(), e.tokens, e.tokens + e.n);
+        if (e.finish != core::Finish::none) done.set_value(e.error.empty());
+      }
+    }
+  } reply;
+  auto done = reply.done.get_future();
+  engine.start(&reply);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.ignore_eos = true;
+  p.max_tokens = 19;
+  engine.submit(1, {3, 7, 1}, p);
+  const bool ok = done.wait_for(std::chrono::seconds(5)) == std::future_status::ready && done.get();
+  engine.stop();
+  require(ok && target.largest == 6 && (wrong < 0 || target.discarded > 0));
+  require(reply.ids.size() == 19 && target.verified - target.discarded == 18);
+  int want = 11;
+  for (auto id : reply.ids) {
+    require(id == want);
+    want = want * 2 % target.vocab;
+  }
+}
+
 }  // namespace
 
 int main() {
+  for (int wrong : {-1, 0, 1, 4}) speculate(wrong);
   serve::Options o;
   o.slots = 16;
   require(d::batch_settings(o).slots == 16);

@@ -78,6 +78,7 @@ xenithium_test(glm53-arch LIBS xenithium_model)  # GLM-5.3-Flash arch module: co
 target_compile_definitions(xenithium-test-glm53-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(deepseek4-arch LIBS xenithium_model xenithium_text)
 xenithium_test(deepseek4-batch LIBS xenithium_model)
+xenithium_test(deepseek4-dspark LIBS xenithium_model)
 xenithium_test(deepseek4-launch LIBS xenithium_model)
 xenithium_test(deepseek4-serve LIBS xenithium_serve xenithium_model)
 xenithium_test(deepseek4-mxfp4 LIBS xenithium_pack)

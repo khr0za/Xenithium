@@ -25,19 +25,19 @@ struct Batch {
     if (slot < 0 || slot >= slots) throw std::invalid_argument("deepseek4: slot outside active range");
   }
 
-  // A prompt advances one slot by n tokens. Decode advances n distinct slots once.
+  // A prompt or verify chain advances one slot by n tokens. Decode advances n distinct slots once.
   // Validate the entire batch before any queue can write to the cache.
-  int prepare(StepRow *meta, const int *ids, const int32_t *tokens, int n, bool prompt, int rows) const {
-    if (!ids || !tokens || n < 1 || n > (prompt ? kPromptRows : slots) || rows < n || rows > kPromptRows)
+  int prepare(StepRow *meta, const int *ids, const int32_t *tokens, int n, bool contiguous, int rows) const {
+    if (!ids || !tokens || n < 1 || n > (contiguous ? kPromptRows : slots) || rows < n || rows > kPromptRows)
       throw std::invalid_argument("deepseek4: invalid batch");
     unsigned used = 0;
     int need = 0;
     for (int i = 0; i < n; ++i) {
-      const int slot = ids[prompt ? 0 : i];
+      const int slot = ids[contiguous ? 0 : i];
       check(slot);
-      if (!prompt && (used & (1u << slot))) throw std::invalid_argument("deepseek4: duplicate decode slot");
+      if (!contiguous && (used & (1u << slot))) throw std::invalid_argument("deepseek4: duplicate decode slot");
       used |= 1u << slot;
-      const int pos = positions[slot] + (prompt ? i : 0);
+      const int pos = positions[slot] + (contiguous ? i : 0);
       if (pos >= capacity) throw std::runtime_error("deepseek4: step exceeds slot context");
       if (tokens[i] < 0 || tokens[i] >= vocab) throw std::invalid_argument("deepseek4: token outside vocabulary");
       meta[i] = {slot, pos, tokens[i]};
@@ -45,6 +45,14 @@ struct Batch {
     }
     std::fill(meta + n, meta + rows, StepRow{-1, 0, 0});
     return need;
+  }
+
+  // Rejected compressed blocks become inaccessible through block_count.
+  // The next chain overwrites them before they become visible again.
+  int rewind(int rejected, int margin) {
+    if (slots != 1 || rejected < 0 || rejected > margin || rejected > positions[0])
+      throw std::invalid_argument("deepseek4: invalid speculative suffix");
+    return positions[0] -= rejected;
   }
 
   void commit(const StepRow *meta, int n) {

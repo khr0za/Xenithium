@@ -32,17 +32,18 @@ constexpr int kHidden = 4096, kExperts = 256, kInter = 2048, kTopk = 6;
 
 int64_t slot_state_bytes(const Config &c, int64_t context) { return cache_bytes(c, context, false); }
 
-int64_t cache_bytes(const Config &c, int64_t context, bool fp8) {
+int64_t cache_bytes(const Config &c, int64_t context, bool fp8, int extra) {
   if (context < 1 || context > c.max_position_embeddings) invariant("context outside max_position_embeddings");
   const int64_t lat = c.head_dim;
-  int64_t bytes = static_cast<int64_t>(c.layers) * c.window * lat * 2;
+  int64_t bytes = static_cast<int64_t>(c.layers) * (c.window + extra) * lat * 2;
   for (int l = 0; l < c.layers; ++l) {
     const int r = c.ratio_of(l);
     if (!r) continue;
     const int64_t width = lat + (r == kCsaRatio ? c.idx_dim : 0);
     bytes += context / r * width * (fp8 ? 1 : 2);
     // Two FP32 streams (KV and gating). Overlap CSA keeps the previous block as well.
-    bytes += 2 * 4 * r * width * (r == kCsaRatio ? 4 : 1);
+    const int overlap = r == kCsaRatio ? 2 : 1;
+    bytes += 2 * 4 * (r * overlap + extra) * width * overlap;
   }
   return bytes;
 }
@@ -491,7 +492,7 @@ model::Budget Deepseek4::budget(const model::Checkpoint &ck, const model::Deploy
   const int C = p.cards;
   if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("deepseek4 budget: the attention cache is bf16 (kv_bytes 2)");
   if (p.kv_shard == model::DeployParams::KvShard::tokens) throw std::runtime_error("deepseek4 budget: no token split");
-  if (p.drafter) throw std::runtime_error("deepseek4 budget: no MTP block in this build");
+  if (p.drafter && (C != 8 || p.seqs != 1)) throw std::runtime_error("deepseek4 budget: DSpark requires TP8 and one slot");
   // least_decode_step_bytes requests zero prior tokens.
   if (p.context < 0 || p.context > c_.max_position_embeddings || p.seqs < 1 || p.seqs > kBatchSlots || p.rows < 1)
     throw std::runtime_error("deepseek4 budget: expected 1..16 sequences, context 0..1048576 and positive rows");
@@ -518,11 +519,19 @@ model::Budget Deepseek4::budget(const model::Checkpoint &ck, const model::Deploy
     if (c_.is_hca(l)) b.kv_bytes_per_token += D * bytes / kHcaRatio;
   }
   const double win = L * std::min<int64_t>(p.context, c_.window) * D * 2.0;
-  const double fixed = cache_bytes(c_, context, fp8_) - context * b.kv_bytes_per_token;
+  const double fixed = cache_bytes(c_, context, fp8_, rollback_rows(C, p.seqs)) - context * b.kv_bytes_per_token;
   const double pool = pool_pages(p.seqs, context) * kPage * b.kv_bytes_per_token;
   b.rows.push_back({"attention cache", fixed * p.seqs + pool, win * p.seqs,
                     "per-layer SWA windows, compressed latents, index keys and open blocks"});
   b.rows.push_back({"RoPE", 2.0 * context * c_.rope_dims * 4, 2.0 * c_.rope_dims * 4, "plain and compressed tables"});
+
+  if (p.drafter) {
+    // One draft reads the dense weights and up to six routed experts per row and layer.
+    constexpr double experts = 3.0 * 3 * 256 * 4096 * 256 * 17 / 32;
+    const double active = std::min(DSpark::max_depth, std::max(1, p.rows - 1)) * 6.0 / 256;
+    b.rows.push_back({"DSpark", DSpark::reserve_gib * (1ull << 30), 1388173724.0 - experts + experts * active,
+                      "TP8 0731 weights, cache and scratch. Assumes distinct routes."});
+  }
 
   double expert_total = 0, blob_min = 0, blob_max = 0;
   for (int l = 0; l < c_.layers; ++l) {
@@ -567,7 +576,7 @@ settings::Profile settings_profile(const ModelConfig *) {
   p.arch = "deepseek4";
   using C = settings::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::step_graphs};
-  p.reads = {"XEN_SPLIT_FLUSH"};
+  p.reads = {"XEN_MTP", "XEN_SPLIT_FLUSH"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = 1048576;
   p.narrow = {

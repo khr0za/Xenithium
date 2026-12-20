@@ -182,7 +182,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   constexpr size_t R = kPromptRows;
   static_assert(R == k::kPairRows && R == Head::kRows);
   const bool fp8 = fp8_cache(mc);
-  ls_.slot_bytes = static_cast<uint64_t>(cache_bytes(cfg_, cache_capacity, fp8));
+  ls_.slot_bytes = static_cast<uint64_t>(cache_bytes(cfg_, cache_capacity, fp8, rollback_rows(nc_, slots_)));
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
@@ -475,9 +475,64 @@ void Model::setup_moe_cpu() {
   ls_.moe_cpu = std::string("on: ") + k::moe_cpu_isa_name(isa) + ", " + std::to_string(threads) + " threads per card";
 }
 
+Propose Model::Sets::attach(Model &m, const std::string &path, bool host_reference) {
+  auto &s = *m.sets_;
+  if (m.nc_ != 8 || m.slots_ != 1 || m.hattn_ || m.cfg_.layers != DSpark::first_layer + DSpark::taps - 1 ||
+      m.cfg_.hidden != DSpark::width || m.cfg_.vocab != DSpark::vocab || s.drafting() || m.position())
+    throw std::invalid_argument("deepseek4: enable DSpark on a fresh TP8 Flash-0731 model with one slot");
+  if (host_reference) {
+    s.reference = std::make_unique<DSpark>(path);
+    s.features = static_cast<float *>(m.fab_.alloc_host(DSpark::feature_rows * DSpark::taps * DSpark::width * sizeof(float)));
+    m.cards_[0]->mem.push_back(s.features);
+  } else {
+    s.gpu = std::make_unique<DSparkGpu>(m.fab_, path, s.graphs);
+  }
+  return [&m, &s](int rejected, int32_t anchor, int depth) { return s.propose(m, rejected, anchor, depth); };
+}
+
+void Model::Sets::capture(Model &m, int layer, int card) {
+  const int tap = layer - DSpark::first_layer;
+  const auto *meta = m.cards_[card]->meta;
+  const auto *res = m.head_->res(card);
+  if (gpu) {
+    gpu->capture(card, tap, rows, meta, res);
+  } else if (reference && !card) {
+    constexpr int H = DSpark::width;
+    float *dst = features;
+    m.fab_.compute(0).parallel_for(sycl::range<1>(rows * H), [=](sycl::id<1> id) {
+      const int r = id[0] / H, j = id[0] % H;
+      if (meta[r].slot < 0) return;
+      const auto *x = res + r * 4 * H + j;
+      float sum = 0;
+      for (int i = 0; i < 4; ++i) sum += float(x[i * H]);
+      dst[((meta[r].pos % DSpark::feature_rows) * DSpark::taps + tap) * H + j] = sum * 0.25f;
+    });
+  }
+}
+
+std::vector<int32_t> Model::Sets::propose(Model &m, int rejected, int32_t anchor, int depth) {
+  const int end = batch.rewind(rejected, DSpark::max_depth);
+  m.pos_[0] = end;
+  depth = std::min({depth, DSpark::max_depth, batch.capacity - end - 1});
+  if (depth <= 0) return {};
+  if (anchor < 0 || anchor >= DSpark::vocab) throw std::invalid_argument("deepseek4: invalid DSpark anchor");
+  if (gpu) {
+    std::array<const k::PairWire *, 8> wires;
+    for (int c = 0; c < 8; ++c) wires[c] = &m.cards_[c]->pw;
+    gpu->submit(*m.head_, wires, end, anchor, depth);
+    check_wires(m);
+    return gpu->result(depth);
+  }
+  reference->commit(end, features);
+  auto project = [&](const DSpark::Block &block) { return m.head_->project_draft(block); };
+  return reference->draft(anchor, depth, m.head_->embedding(anchor), m.head_->embedding(DSpark::mask), project).ids;
+}
+
 void Model::begin_sequence(int slot) {
   sets_->batch.check(slot);
   if (hattn_) hattn_->reset();
+  if (sets_->gpu) sets_->gpu->reset();
+  if (sets_->reference) sets_->reference->reset();
   if (sets_->pages.shared()) sets_->pages.release(slot);
   sets_->batch.positions[slot] = 0;
   if (slot == 0) pos_[0] = 0;
@@ -531,7 +586,7 @@ void Model::Sets::replay(Model &m, int need) {
 void Model::Sets::run(Model &m, const int *slots, const int32_t *tokens, int n, int heads) {
   const bool capture = graphs && !m.in_prompt_ && n <= m.opt_.step_rows_cap;
   rows = capture ? decode_bucket(n) : n;
-  const int need = batch.prepare(host, slots, tokens, n, m.in_prompt_, rows);
+  const int need = batch.prepare(host, slots, tokens, n, m.in_prompt_ || drafting(), rows);
   if (pages.shared()) {
     // KvPages counts 64-token units. Scale the request in whole HCA pages.
     for (int i = m.in_prompt_ ? n - 1 : 0; i < n; ++i)
@@ -555,20 +610,10 @@ void Model::Sets::run(Model &m, const int *slots, const int32_t *tokens, int n, 
   if (capture) replay(m, need);
   else m.submit_step(rows, need, heads);
   if (heads) m.head_->copy_tokens(heads);
-  for (int c = 0; c < m.nc_; ++c) {
-    auto &card = *m.cards_[c];
-    m.fab_.compute(c).memcpy(card.status, card.err, 17 * sizeof(uint32_t));
-    m.head_->copy_error(c, card.status + 17);
-  }
   const auto submitted = std::chrono::steady_clock::now();
-  m.head_->wait();
+  check_wires(m);
   m.t_.submit = std::chrono::duration<double, std::milli>(submitted - start).count();
   m.t_.wait = since_ms(submitted);
-  m.cpu_timeout_check();
-  for (const auto &card : m.cards_) {
-    const auto *w = card->status;
-    if (w[0] || w[16] || w[17]) throw std::runtime_error("deepseek4: wire timeout" + m.wire_captures());
-  }
   batch.commit(host, n);
   m.pos_[0] = batch.positions[0];
   rows = n;
@@ -577,8 +622,25 @@ void Model::Sets::run(Model &m, const int *slots, const int32_t *tokens, int n, 
   if (m.exchange_) m.exchange_->tick(n);
 }
 
+void Model::Sets::check_wires(Model &m) {
+  for (int c = 0; c < m.nc_; ++c) {
+    auto &card = *m.cards_[c];
+    m.fab_.compute(c).memcpy(card.status, card.err, 17 * sizeof(uint32_t));
+    m.head_->copy_error(c, card.status + 17);
+  }
+  m.head_->wait();
+  m.cpu_timeout_check();
+  for (const auto &card : m.cards_) {
+    const auto *w = card->status;
+    if (w[0] || w[16] || w[17]) throw std::runtime_error("deepseek4: wire timeout" + m.wire_captures());
+  }
+}
+
 void Model::step(const int32_t *tokens, int rows, int slot) {
-  if (rows == 1) step_slots(&slot, tokens, 1);
+  if (sets_->drafting()) {
+    if (rows < 1 || rows > 1 + DSpark::max_depth) throw std::invalid_argument("deepseek4: invalid verify width");
+    sets_->run(*this, &slot, tokens, rows, rows);
+  } else if (rows == 1) step_slots(&slot, tokens, 1);
   else {
     if (rows < 1 || rows > sets_->prompt_limit) throw std::invalid_argument("deepseek4: invalid step width");
     prompt(tokens, rows, true, {}, slot);
@@ -615,7 +677,7 @@ void Model::submit_attention(int l, int bound) {
   }
   for (size_t c = 0; c < cards_.size(); ++c) {
     Card &card = *cards_[c];
-    card.d_attn->step(fab_.compute(c), l, sets_->rows, card.meta, in_prompt_, card.x, card.y, &card.pw, pair_parity_, bound);
+    card.d_attn->step(fab_.compute(c), l, sets_->rows, card.meta, in_prompt_, card.x, card.y, &card.pw, pair_parity_, bound, sets_->drafting());
   }
   pair_parity_ ^= 1;
 }
@@ -644,6 +706,7 @@ void Model::submit_step(int rows, int bound, int32_t heads) {
       const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
       if (l == 0) k::mhc_pre(q, hs, rows, head_->res(c), S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
       else k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
+      if (S.drafting() && l >= DSpark::first_layer) S.capture(*this, l, c);
     }
     submit_attention(l, bound);
     const int m = cfg_.moe_slot(l);
@@ -669,11 +732,14 @@ void Model::submit_step(int rows, int bound, int32_t heads) {
     }
     moe_parity_ ^= 1;
   }
-  if (!heads) return;
+  // Tap 43 is the final residual, including on a headless prompt chunk.
+  if (!heads && !S.drafting()) return;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     k::mhc_post(fab_.compute(static_cast<size_t>(c)), hs, rows, head_->res(c), K.y, K.mix);
+    if (S.drafting()) S.capture(*this, L, c);
   }
+  if (!heads) return;
   head_->final_norm(heads, hs, rows - heads);
   head_->lm_pick(heads);
 }

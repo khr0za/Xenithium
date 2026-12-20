@@ -19,6 +19,10 @@ namespace xenithium::arch::deepseek4 {
 
 struct HashRouteSet;
 
+sycl::event launch_hc_head_norm(sycl::queue &q, const kernels::MhcShape &shape, int rows,
+                                const sycl::ext::oneapi::bfloat16 *res, const sycl::ext::oneapi::bfloat16 *hc_fn,
+                                const float *hc_base, const float *hc_scale, const float *out_norm, sycl::ext::oneapi::bfloat16 *out);
+
 class Head {
  public:
   static constexpr int kRows = kernels::kMaxRows;
@@ -42,6 +46,10 @@ class Head {
   Head(const Head &) = delete;
   Head &operator=(const Head &) = delete;
   ~Head();
+
+  friend class DSparkGpu;
+  std::vector<float> embedding(int id);
+  std::vector<float> project_draft(const std::vector<std::vector<float>> &rows);
 
   void embed(int c, int rows, const StepRow *meta);
   const int32_t *selected_experts(int c, int layer) const {

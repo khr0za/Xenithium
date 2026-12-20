@@ -1,4 +1,5 @@
 #include "attn.hpp"
+#include "cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -101,7 +102,7 @@ void normalize(sycl::queue &q, const float *src, T *dst, int rows, int heads, in
 struct DeviceAttn::AttentionStep {
   int rows;
   const StepRow *meta;
-  bool prompt;
+  bool prompt, contiguous;
   int bound;
 
   void gemm(sycl::queue &q, const bf16 *x, const Matrix &w, float *out, int groups = 1) const {
@@ -116,6 +117,8 @@ DeviceAttn::DeviceAttn(sycl::queue &q, const load::DenseStore &dense, const Conf
     : capacity_(capacity), rank_(cfg.q_rank), o_rank_(cfg.o_rank), hidden_(cfg.hidden), eps_(static_cast<float>(cfg.rms_eps)), fp8_(fp8), pages_(pages) {
   if ((cards != 2 && cards != 4 && cards != 8) || card < 0 || card >= cards)
     throw std::invalid_argument("deepseek4 attention: invalid TP rank");
+  // Reserve the rollback margin only on the single-sequence TP8 path.
+  extra_ = rollback_rows(cards, slots);
   heads_ = cfg.heads / cards;
   groups_ = cfg.o_groups / cards;
   if (slots < 1 || capacity < 1 || capacity > k::kQsaMaxTokens || cfg.heads % (cards * Group) || groups_ < 1 || groups_ > k::kDenseRows ||
@@ -159,7 +162,7 @@ DeviceAttn::DeviceAttn(sycl::queue &q, const load::DenseStore &dense, const Conf
     w.qn = raw("attn_q_a_norm", rank_);
     w.kvn = raw("attn_kv_a_norm", D);
     w.sinks = raw("attn_sinks", cfg.heads) + card * heads_;
-    w.window = bf(slots * W * D);
+    w.window = bf(slots * (W + extra_) * D);
     if (!w.ratio) continue;
 
     const bool overlap = w.ratio == kCsaRatio;
@@ -169,7 +172,7 @@ DeviceAttn::DeviceAttn(sycl::queue &q, const load::DenseStore &dense, const Conf
       c.gate = mat(prefix + "_gate", width, hidden_);
       c.ape = raw(prefix + "_ape", w.ratio * width);
       c.norm = raw(prefix + "_norm", dim);
-      const int history = slots * AttnLayout{capacity, w.ratio}.ring_size();
+      const int history = slots * AttnLayout{capacity, w.ratio, pages, extra_}.ring_size();
       c.values = f32(history * width);
       c.scores = f32(history * width);
       const size_t tokens = pool_pages(slots, capacity) * kPage;
@@ -213,7 +216,7 @@ DeviceAttn::DeviceAttn(sycl::queue &q, const load::DenseStore &dense, const Conf
 template <class Stored>
 void DeviceAttn::compress(sycl::queue &q, const Layer &l, const Compressor &c, AttentionStep batch, int dim, const bf16 *x) {
   const int ratio = l.ratio, width = c.kv.n;
-  const AttnLayout layout{capacity_, ratio, pages_};
+  const AttnLayout layout{capacity_, ratio, pages_, extra_};
   float *v = value_, *s = gate_, *values = c.values, *scores = c.scores, *pool = pooled_;
   const float *ape = c.ape;
   batch.gemm(q, x, c.kv, v);
@@ -224,7 +227,7 @@ void DeviceAttn::compress(sycl::queue &q, const Layer &l, const Compressor &c, A
     const int r = static_cast<int>(i[0]), d = static_cast<int>(i[1]);
     const auto row = batch.meta[r];
     if (row.slot < 0 || (row.pos + 1) % ratio) return;
-    pool[r * dim + d] = input.pool(row, r, batch.prompt, d);
+    pool[r * dim + d] = input.pool(row, r, batch.contiguous, d);
   });
   // Multiple rows of a prompt can alias a ring entry. Only the latest wins.
   const int keep = batch.prompt ? std::min(batch.rows, layout.ring_size()) : batch.rows;
@@ -244,7 +247,7 @@ void DeviceAttn::compress(sycl::queue &q, const Layer &l, const Compressor &c, A
 
 template <class Stored>
 void DeviceAttn::select(sycl::queue &q, const Layer &l, AttentionStep batch, const bf16 *x) {
-  const AttnLayout layout{capacity_, kCsaRatio, pages_};
+  const AttnLayout layout{capacity_, kCsaRatio, pages_, extra_};
   const int bound = batch.bound / kCsaRatio;
   if (bound <= Top) return;
   float *iq = iq_, *iw = iw_;
@@ -289,14 +292,14 @@ void DeviceAttn::select(sycl::queue &q, const Layer &l, AttentionStep batch, con
 
 template <class Stored>
 void DeviceAttn::attend(sycl::queue &q, const Layer &l, AttentionStep batch) {
-  const AttnLayout layout{capacity_, l.ratio, pages_};
+  const AttnLayout layout{capacity_, l.ratio, pages_, extra_};
   const int pitch = W + (l.ratio == kCsaRatio ? std::min(Top, batch.bound / kCsaRatio) : layout.block_count(batch.bound - 1));
   const int heads = heads_;
   const size_t work = static_cast<size_t>(batch.rows) * heads;
   const auto *blocks = static_cast<const Stored *>(l.attn.rows);
   const auto *selected = top_.sel;
   bf16 *window = l.window, *raw = raw_;
-  const CausalKeys<D, Top, bf16, Stored> keys{layout, batch.prompt, window, raw, blocks, selected};
+  const CausalKeys<D, Top, bf16, Stored> keys{layout, batch.contiguous, window, raw, blocks, selected};
 
   const float scale = 1.f / std::sqrt(static_cast<float>(D));
   const float *query = query_, *sinks = l.sinks, *rope = l.rope;
@@ -357,10 +360,10 @@ void DeviceAttn::attend(sycl::queue &q, const Layer &l, AttentionStep batch) {
 }
 
 void DeviceAttn::step(sycl::queue &q, int layer, int rows, const StepRow *meta, bool prompt, const bf16 *x, bf16 *out,
-                      const k::PairWire *wire, int parity, int pos_bound) {
+                      const k::PairWire *wire, int parity, int pos_bound, bool verify) {
   if (rows < 1 || rows > (prompt ? Rows : kBatchSlots) || pos_bound < 0 || pos_bound > capacity_)
     throw std::out_of_range("deepseek4 attention: invalid batch size or position bound");
-  const AttentionStep batch{rows, meta, prompt, pos_bound ? pos_bound : capacity_};
+  const AttentionStep batch{rows, meta, prompt, prompt || verify, pos_bound ? pos_bound : capacity_};
   const auto &l = layers_.at(layer);
   batch.gemm(q, x, l.qa, value_);
   normalize(q, value_, qr_, rows, 1, rank_, l.qn, eps_, meta, nullptr);

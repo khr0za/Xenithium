@@ -81,8 +81,54 @@ Finishing a sequence releases its pages.
 
 Use the server's batch adapter for multiple sessions. The public
 single-sequence adapter and the inline `Model::position()` accessor still
-describe slot zero. The pack uses the GGUF chat template. This backend
-does not use the separate DSpark drafter.
+describe slot zero. The pack uses the GGUF chat template.
+
+## DSpark for one sequence on eight cards
+
+Put `dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf` beside the packed model's
+`config.json` and use
+
+```sh
+XEN_MODEL_ENV= build/xenithium-server --model "$OUT" --tp 8 --slots 1 --mtp dspark \
+    --step-rows 8 --graphs 1 --kv bf16 --hot-rank ''
+```
+
+Use `--mtp DIR` to select a different directory. Omit `--mtp` to disable
+drafting. The server verifies the anchor and up to five proposed tokens
+together. A full six-row verify uses the eight-row graph bucket.
+Set `XEN_DS4_DSPARK_HOST=1` in the server process to use the slow
+host reference. The target, embedding lookup and vocabulary projection
+still use the cards in that mode.
+
+The 0731 GGUF v3 file has 59 metadata entries and 81 tensors. Its aligned
+header ends at byte 5,253,152 of 10,896,057,440. The architecture is
+`dflash`, with three uncompressed layers, a five-position block, mask
+token 128799, hidden width 4096 and a 128-token window. The 25 Q8_0
+matrices include the feature projection, attention and shared experts.
+Nine MXFP4 tensors hold the routed experts. Six BF16 tensors hold the
+routers, Markov tables and confidence projection. The other 41 tensors
+use F32. The loader checks shapes in GGUF order.
+
+Per rank, the weights take about 1.293 GiB including replicated matrices
+and the BF16 copies of the mHC projections. The server reserves 1.31 GiB
+for weights and work buffers before it sizes the target expert store.
+Only the host reference computes confidence. The GPU selects the greedy
+Markov chain and returns token IDs to the scheduler.
+
+The [DSpark graph](https://github.com/ggml-org/llama.cpp/blob/master/src/models/dspark.cpp)
+uses the [target stream means](https://github.com/ggml-org/llama.cpp/blob/master/src/models/deepseek4.cpp)
+at layer inputs 41 and 42 and the final residual at 43. Each rank captures
+512 channels per tap on device. The [router](https://github.com/ggml-org/llama.cpp/blob/master/src/llama-graph.cpp)
+ranks 256 experts with biased sqrt-softplus scores. For the six winners
+it uses `1.5 * weight / max(sum, 2^-14)` with unbiased weights.
+
+Verification uses contiguous causal rows in the target decode graph.
+Five extra rows in the single-slot TP8 window and compressor rings protect
+live history during verification. On rejection the target rewinds to the
+accepted position. This hides future compressed blocks until replacement.
+The drafter projects only accepted features into its own KV ring.
+
+## Host checks
 
 Run `ctest --test-dir build -L host -R '^deepseek4-' --output-on-failure`
 after building the DeepSeek 4 tests. Host tests check indexing, numerical

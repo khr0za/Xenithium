@@ -15,7 +15,11 @@ struct AttnLayout {
   int capacity, ratio;
   const int32_t *pages = nullptr;
 
-  constexpr int window(int slot, int pos) const { return slot * kernels::kCsaWin + pos % kernels::kCsaWin; }
+  // Extra physical rows protect live history from a speculative suffix.
+  // The logical attention span and completed-block count never grow.
+  int extra = 0;
+  constexpr int window_size() const { return kernels::kCsaWin + extra; }
+  constexpr int window(int slot, int pos) const { return slot * window_size() + pos % window_size(); }
   constexpr int raw_begin(int pos) const { return pos < kernels::kCsaWin ? 0 : pos + 1 - kernels::kCsaWin; }
   constexpr int block_count(int pos) const { return ratio ? (pos + 1) / ratio : 0; }
   constexpr int compressed(int slot, int block) const {
@@ -24,14 +28,14 @@ struct AttnLayout {
     const int page = pages[slot * (capacity / kPage) + block / blocks];
     return page * blocks + block % blocks;
   }
-  constexpr int ring_size() const { return ratio == kCsaRatio ? 2 * ratio : ratio; }
+  constexpr int ring_size() const { return (ratio == kCsaRatio ? 2 * ratio : ratio) + extra; }
   constexpr int ring(int slot, int pos) const { return slot * ring_size() + pos % ring_size(); }
 };
 
-// A prompt is contiguous. Each decode row is a separate sequence. Negative
+// Prompt and verify rows are contiguous. Other rows use distinct slots. Negative
 // results refer to committed history, which must survive until all reads end.
-constexpr int chunk_row(int row, bool prompt, int pos, int t) {
-  if (!prompt && t < pos) return -1;
+constexpr int chunk_row(int row, bool contiguous, int pos, int t) {
+  if (!contiguous && t < pos) return -1;
   return row + t - pos;
 }
 
@@ -40,7 +44,7 @@ constexpr int chunk_row(int row, bool prompt, int pos, int t) {
 template <int D, int Top, class Raw, class Stored>
 struct CausalKeys {
   AttnLayout layout;
-  bool prompt;
+  bool contiguous;
   const Raw *window, *raw;
   const Stored *blocks;
   const int32_t *selected;
@@ -54,7 +58,7 @@ struct CausalKeys {
   float get(int r, StepRow row, int j, int d) const {
     const int t = layout.raw_begin(row.pos) + j;
     if (t <= row.pos) {
-      const int i = chunk_row(r, prompt, row.pos, t);
+      const int i = chunk_row(r, contiguous, row.pos, t);
       return float(i < 0 ? window[layout.window(row.slot, t) * D + d] : raw[i * D + d]);
     }
     const int b = t - row.pos - 1;
@@ -72,14 +76,14 @@ struct CompressorInput {
   int dim;
   const float *values, *scores, *v, *s, *ape;
 
-  float pool(StepRow row, int r, bool prompt, int d) const {
+  float pool(StepRow row, int r, bool contiguous, int d) const {
     const int ratio = layout.ratio;
     const bool overlap = ratio == kCsaRatio;
     const int width = overlap ? 2 * dim : dim;
     const int start = row.pos + 1 - ratio;
     const int first = overlap && start ? start - ratio : start;
     auto read = [&](int t, bool score) {
-      const int j = chunk_row(r, prompt, row.pos, t);
+      const int j = chunk_row(r, contiguous, row.pos, t);
       const int col = overlap && t >= start ? d + dim : d;
       if (j < 0) return (score ? scores : values)[layout.ring(row.slot, t) * width + col];
       const int a = j * width + col;

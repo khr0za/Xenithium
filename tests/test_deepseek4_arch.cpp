@@ -304,10 +304,15 @@ void check_model() {
   require(arch->budget(ck, p).expert_bytes == l.stride, "XIQ budget");
   p.context = 65536;
   const auto one = arch->budget(ck, p);
+  p.drafter = true;
+  const auto draft = arch->budget(ck, p);
+  require(std::abs((draft.resident_non_expert - one.resident_non_expert) / (1ull << 30) - 1.31) < 1e-6, "TP8 sidecar budget");
+  p.drafter = false;
   p.seqs = 16;
   const auto many = arch->budget(ck, p);
   const auto bf = d::slot_state_bytes(cfg, p.context), fp = d::cache_bytes(cfg, p.context, true);
-  require(many.resident_non_expert - one.resident_non_expert == 15 * bf, "slot budget");
+  constexpr int margin = 5 * (43 * 512 * 2 + 21 * 1280 * 8 + 20 * 512 * 8);
+  require(many.resident_non_expert - one.resident_non_expert == 15 * bf - margin, "slot budget with TP8 rollback");
   require(bf == 468729856 && fp == 243286016, "BF16/FP8 compressed KV budget");
   std::printf("16 x 65536 KV per card: BF16 %.3f GiB, FP8 %.3f GiB\n", 16.0 * bf / (1 << 30), 16.0 * fp / (1 << 30));
   auto compressed = mc.root();

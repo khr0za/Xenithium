@@ -22,10 +22,10 @@ class DeviceAttn {
   DeviceAttn(sycl::queue &q, const load::DenseStore &dense, const Config &cfg, int cards, int card, int capacity,
              int slots, const int32_t *pages, const std::function<void *(size_t)> &alloc, bool fp8);
 
-  // A contiguous prompt or one decode token per distinct slot. pos_bound is
+  // A contiguous prompt, a verify chain, or one token per slot. pos_bound is
   // exclusive, shared by all rows in a replay bucket. Positions live on device.
   void step(sycl::queue &q, int layer, int rows, const StepRow *meta, bool prompt, const bf16 *x, bf16 *out,
-            const kernels::PairWire *wire, int parity, int pos_bound = 0);
+            const kernels::PairWire *wire, int parity, int pos_bound = 0, bool verify = false);
 
  private:
   struct AttentionStep;
@@ -54,6 +54,7 @@ class DeviceAttn {
   int capacity_, heads_, groups_, rank_, o_rank_, hidden_;
   float eps_;
   bool fp8_;
+  int extra_;
   const int32_t *pages_;
 
   // The card owns and releases every allocation. All layers reuse these buffers

@@ -1,5 +1,6 @@
 // Xenithium · DeepSeek-V4-Flash-0731's serving backend (arch deepseek4): TP2, TP4, or TP8.
 #include "serve_batch.hpp"
+#include "model_internal.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -35,8 +36,7 @@ double checked_env_number(const char *name, double def, double lo, double hi, co
   return x;
 }
 
-ModelOptions model_options(const serve::Options &o) {
-  const ServeSettings s = batch_settings(o);
+ModelOptions model_options(const serve::Options &o, const BatchSettings &s) {
   ModelOptions mo;
   mo.context = o.context;
   mo.dense_bytes = o.dense_bytes;
@@ -66,7 +66,11 @@ class Backend final : public serve::Backend {
     const std::optional<std::string_view> rank_text = util::env_text("XEN_HOT_RANK_FILE");
     const char *rank_env = rank_text && !rank_text->empty() && *rank_text != "0" ? rank_text->data() : nullptr;
     o_.hot_rank = rank_file(o_.hot_rank, rank_env);
-    const ModelOptions mo = model_options(o_);
+    const auto settings = batch_settings(o_);
+    auto mo = model_options(o_, settings);
+    const bool host_reference = settings.depth && checked_env_number("XEN_DS4_DSPARK_HOST", 0, 0, 1, "1 selects the host reference") == 1;
+    // The expert store sizes itself before the sidecar loads.
+    if (settings.depth && !host_reference) mo.reserve_gib += DSpark::reserve_gib;
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek4", false, true, true);
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
@@ -78,7 +82,13 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: deepseek4 MoE CPU path %s, exchange %s, hot %lld, cold %lld\n",
                  ls.moe_cpu.c_str(), ls.exchange.c_str(), static_cast<long long>(ls.hot_experts), static_cast<long long>(ls.cold_experts));
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
-    auto a = std::make_unique<BatchAdapter<Model>>(m, chunk);
+    Propose propose;
+    if (settings.depth) {
+      propose = enable_dspark(m, settings.dspark_path, host_reference);
+      drafter_ = host_reference ? "dspark-0731-host" : "dspark-0731-tp8";
+      std::fprintf(stderr, "server: %s, depth %d, %s\n", drafter_.c_str(), settings.depth, settings.dspark_path.c_str());
+    }
+    auto a = std::make_unique<BatchAdapter<Model>>(m, chunk, settings.depth, std::move(propose));
     if (m.slots() == 1) a->on_begin([this] { request_begin(); });
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
     if (m.slots() == 1) a->meter(meter_.get());
@@ -107,7 +117,7 @@ class Backend final : public serve::Backend {
 
   core::StepModel &step_model() override { return *adapter_; }
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
-  std::string drafter() const override { return "none"; }
+  std::string drafter() const override { return drafter_; }
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 0; }
   std::vector<int32_t> stop_ids() const override {
@@ -161,6 +171,7 @@ class Backend final : public serve::Backend {
   }
 
   serve::Options o_;
+  std::string drafter_ = "none";
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<Model> model_;

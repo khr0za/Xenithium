@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../src/arch/deepseek4/attn_layout.hpp"
+#include "../src/arch/deepseek4/dspark.hpp"
 
 namespace d = xenithium::arch::deepseek4;
 
@@ -197,6 +198,51 @@ void attention(int ratio) {
   require(diff < 2.e-6f, "batched causal attention");
 }
 
+// Verify six rows, accept every possible prefix, then replace the suffix.
+// Cross both block ends and every alignment in the overlapping CSA ring.
+void rollback(int ratio) {
+  constexpr int margin = d::DSpark::max_depth, rows = margin + 1, slot = 0;
+  const d::AttnLayout l{512, ratio, nullptr, margin};
+  d::StepRow meta[8];
+  int32_t tokens[rows]{};
+  for (int begin = 248; begin <= 256; ++begin) {
+    for (int keep = 1; keep <= rows; ++keep) {
+      d::Batch b{{}, 1, 512, 129280};
+      std::vector<float> window(l.window_size()), ring(l.ring_size()), blocks(512 / ratio);
+      auto append = [&](int pos, float value) {
+        window[l.window(0, pos)] = ring[l.ring(0, pos)] = value;
+        if ((pos + 1) % ratio == 0) blocks[l.compressed(0, pos / ratio)] = value;
+      };
+      for (int t = 0; t < begin; ++t) append(t, t);
+      b.positions[0] = begin;
+      b.prepare(meta, &slot, tokens, rows, true, 8);
+      for (auto row : meta)
+        if (row.slot >= 0) append(row.pos, row.pos < begin + keep ? row.pos : -1);
+      b.commit(meta, rows);
+      const int end = b.rewind(rows - keep, margin);
+      require(end == begin + keep, "wrong accepted prefix");
+      for (int t = end - (ratio == 4 ? 8 : 128); t < end; ++t)
+        require(ring[l.ring(0, t)] == t, "rejection destroyed compressor history");
+      b.prepare(meta, &slot, tokens, rows, true, 8);
+      float raw[rows];
+      for (int r = 0; r < rows; ++r) {
+        const int pos = end + r;
+        raw[r] = pos;
+        if ((pos + 1) % ratio == 0) blocks[l.compressed(0, pos / ratio)] = pos;
+      }
+      d::CausalKeys<1, 512, float, float> keys{l, true, window.data(), raw, blocks.data(), nullptr};
+      for (int r = 0; r < rows; ++r) {
+        const int pos = end + r;
+        require(meta[r].pos == pos && keys.count(meta[r]) == 128 + (pos + 1) / ratio, "stale block count");
+        for (int j = 0; j < keys.count(meta[r]); ++j) {
+          const int want = j < 128 ? pos - 127 + j : (j - 127) * ratio - 1;
+          require(keys.get(r, meta[r], j, 0) == want, "rejected key visible after rollback");
+        }
+      }
+    }
+  }
+}
+
 void fp8() {
   for (int i = 0; i < 256; ++i) {
     d::KvFp8 v;
@@ -217,5 +263,7 @@ int main() {
   prefill(4);
   prefill(128);
   for (int ratio : {0, 4, 128}) attention(ratio);
+  rollback(4);
+  rollback(128);
   fp8();
 }

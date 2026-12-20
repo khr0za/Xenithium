@@ -5,6 +5,8 @@
 
 #include "attn.hpp"
 #include "batch.hpp"
+#include "dspark.hpp"
+#include "dspark_gpu.hpp"
 #include "layers.hpp"
 #include "moe.hpp"
 #include "pages.hpp"
@@ -21,6 +23,8 @@ struct DecodeGraph {
   std::vector<sx::command_graph<sx::graph_state::executable>> exec;
 };
 
+Propose enable_dspark(Model &m, const std::string &path, bool host_reference);
+
 struct Model::Sets {
   MhcSet mhc;
   HashRouteSet hash;
@@ -34,6 +38,19 @@ struct Model::Sets {
   int prompt_limit = kPromptRows;
   bool graphs = false;
   std::array<std::array<DecodeGraph, 2>, 5> cache{};
+
+  std::unique_ptr<DSparkGpu> gpu{};
+  std::unique_ptr<DSpark> reference{};
+  float *features = nullptr;
+
+  bool drafting() const { return gpu || reference; }
+  void capture(Model &m, int layer, int card);
+  void check_wires(Model &m);
+  std::vector<int32_t> propose(Model &m, int rejected, int32_t anchor, int depth);
+  static Propose attach(Model &m, const std::string &path, bool host_reference);
+  friend Propose enable_dspark(Model &m, const std::string &path, bool host_reference) {
+    return attach(m, path, host_reference);
+  }
 
   void run(Model &m, const int *slots, const int32_t *tokens, int n, int heads);
   void replay(Model &m, int need);
