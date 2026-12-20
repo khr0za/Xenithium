@@ -697,7 +697,7 @@ namespace {
 // The wire's instance by its slot columns (pair_cols): the two-card or the four-card exchange.
 template <bool QUAD>
 sycl::event reduce_rows_wire(sycl::queue &q, int m, int n, const float *part, const PairRowsWire &w, int p, bf16 *out) {
-  const int cols = pair_cols(m, n, w.bf16);
+  const int cols = QUAD ? mail::quad_cols(m, n, w.bf16) : pair_cols(m, n, w.bf16);
   if (QUAD && mail::quad_split(m, static_cast<size_t>(m) * (n / cols)))  // reduce_rows' launch shape and slots
     return reduce_quad_split_cols(q, m, n, part, w.quad, w.wait_cycles, w.error, w.bf16, cols, w.rows_max, w.n_max, static_cast<size_t>(cols == kCols && (n / cols) % 8 == 0 ? 8 : 1), p, out);
   if (w.bf16) {
@@ -712,7 +712,7 @@ sycl::event reduce_rows_wire(sycl::queue &q, int m, int n, const float *part, co
 }
 template <bool QUAD>
 sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, const PairWire &w, int p, bf16 *out) {
-  const int cols = pair_cols(rows, n, w.bf16);
+  const int cols = QUAD ? mail::quad_cols(rows, n, w.bf16) : pair_cols(rows, n, w.bf16);
   if (QUAD && mail::quad_split(rows, static_cast<size_t>(rows) * (n / cols)))  // reduce's launch shape and slots
     return reduce_quad_split_cols(q, rows, n, part, w.quad, w.wait_cycles, w.error, w.bf16, cols, kM, n, 1, p, out);
   if (w.bf16) {
@@ -946,47 +946,20 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
 }
 }  // namespace
 
-template <int COLS>
+template <int COLS, bool I8>
 class OctIntraQuadK;
 template <int COLS, int LAUNCH>
 class OctIntraSplitK;
-template <int COLS>
+template <int COLS, bool I8>
 class OctDmaWaitAddK;
 
-// Only item zero advances the device epoch. The in-order copy waits for all
-// items, including this store, on every replay of the recorded graph.
+// Wide grids must send before any group waits (mail::quad_split).
 template <int COLS>
-inline void oct_stage(esimd::simd<float, COLS> quad, size_t at, float *qout, bf16 *packed, uint32_t *sent) SYCL_ESIMD_FUNCTION {
-  quad.copy_to(qout + at);
-  if (packed) {
-    const esimd::simd<bf16, COLS> v = quad;
-    v.copy_to(packed + at);
-  }
-  if (at == 0) {
-    esimd::simd<uint32_t, 16> epoch = esimd::block_load<uint32_t, 16>(sent);
-    epoch += 1u;
-    esimd::block_store<uint32_t, 16>(sent, epoch);
-  }
-}
-
-template <int COLS>
-void oct_intra_quad(sycl::queue &q, int rows, int n, const float *part, mail::QuadPeers qp, uint64_t wait_cycles,
-                    uint32_t *error, int parity, float *qout, bf16 *packed, uint32_t *sent) {
+void oct_split_send(sycl::queue &q, int rows, int n, const float *part, mail::QuadPeers qp, uint64_t wait_cycles,
+                    uint32_t *error, int parity) {
   const int chunks = n / COLS;
   const size_t hop_words = pair_hop_words(n);
-  const size_t items = static_cast<size_t>(rows) * static_cast<size_t>(chunks);
-  if (!mail::quad_split(rows, items)) {
-    q.parallel_for<OctIntraQuadK<COLS>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}),
-                                        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-      const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
-      esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
-      acc = exchange_quad<false, COLS>(acc, qp, pair_slot_at(parity, r, n, c0), hop_words, wait_cycles, error);
-      oct_stage<COLS>(acc, static_cast<size_t>(r) * n + c0, qout, packed, sent);
-    });
-    return;
-  }
   const size_t base = static_cast<size_t>(parity) * kM;
-  const uint32_t zero = static_cast<uint32_t>(rows < 0);
   const sycl::nd_range<2> range({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1});
   q.parallel_for<OctIntraSplitK<COLS, 1>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
@@ -1000,14 +973,70 @@ void oct_intra_quad(sycl::queue &q, int rows, int n, const float *part, mail::Qu
     esimd::simd<uint32_t, COLS> got = mail::mail_wait_words<COLS>(qp.own + at, kPairMailEmpty, wait_cycles, error, mail::kNanWord);
     mail::quad_send2<COLS>(acc + got.template bit_cast_view<float>().read(), qp, at, hop_words, kPairMailEmpty);
   });
-  q.parallel_for<OctIntraSplitK<COLS, 3>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-    const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
-    const size_t at = (base + r) * n + c0;
-    const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
-    esimd::simd<uint32_t, COLS> got = mail::mail_drain_words<COLS>(qp.own + at, kPairMailEmpty);
-    const esimd::simd<float, COLS> pair = mail::opaque<COLS>(acc + got.template bit_cast_view<float>().read(), zero);
-    const esimd::simd<float, COLS> quad = mail::quad_take2<COLS>(pair, qp, at, hop_words, kPairMailEmpty, wait_cycles, error);
-    oct_stage<COLS>(quad, static_cast<size_t>(r) * n + c0, qout, packed, sent);
+}
+
+template <int COLS, bool I8 = false>
+void oct_intra_quad(sycl::queue &q, const hop3::Plan &plan, const float *part, mail::QuadPeers qp, uint64_t wait_cycles,
+                    uint32_t *error, float *qout, float *send, uint32_t *sent) {
+  const int rows = plan.rows, n = plan.n, parity = plan.parity, chunks = n / COLS;
+  const size_t hop_words = pair_hop_words(n);
+  const uint32_t zero = static_cast<uint32_t>(rows < 0);
+  const bool packed = plan.format == hop3::Format::bf16;
+  constexpr int wg = I8 ? 32 : 1;
+  const size_t width = I8 ? wg : chunks;
+  const bool split = mail::quad_split(rows, rows * width);
+  if (split) oct_split_send<COLS>(q, rows, n, part, qp, wait_cycles, error, parity);
+  const sycl::nd_range<2> range({static_cast<size_t>(rows), width}, {1, wg});
+  q.parallel_for<OctIntraQuadK<COLS, I8>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    if constexpr (I8) esimd::slm_init<wg * sizeof(float)>();
+    const int r = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
+    const size_t row = static_cast<size_t>(r) * n;
+    auto sum = [&](int col) SYCL_ESIMD_FUNCTION {
+      const size_t at = pair_slot_at(parity, r, n, col);
+      const esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + row + col);
+      if (!split) return exchange_quad<false, COLS>(acc, qp, at, hop_words, wait_cycles, error);
+      auto got = mail::mail_drain_words<COLS>(qp.own + at, kPairMailEmpty);
+      const auto pair = mail::opaque<COLS>(acc + got.template bit_cast_view<float>().read(), zero);
+      return mail::quad_take2<COLS>(pair, qp, at, hop_words, kPairMailEmpty, wait_cycles, error);
+    };
+    if constexpr (I8) {
+      // One group owns a row. At H=4096 each lane keeps its 128 values in
+      // registers across the reduction. Wider rows use the FP32 scratch.
+      float peak = 0.f;
+      esimd::simd<float, COLS> v(0.f);
+      for (int c = lane; c < chunks; c += wg) {
+        v = sum(c * COLS);
+        peak = esimd::max(peak, esimd::hmax<float>(esimd::abs(v)));
+        if (chunks > wg) v.copy_to(qout + row + c * COLS);
+      }
+      esimd::slm_scalar_store<float>(lane * sizeof(float), peak);
+      esimd::barrier();
+      const float amax = esimd::hmax<float>(esimd::slm_block_load<float, wg>(0));
+      const float scale = hop3::row_scale(amax);
+      if (lane == 0) plan.scales(send)[r] = scale;
+      const float inv = amax > 0.f ? esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(amax))[0] : 0.f;
+      for (int c = lane; c < chunks; c += wg) {
+        const size_t at = row + c * COLS;
+        if (chunks > wg) v = esimd::block_load<float, COLS>(qout + at);
+        const auto rounded = esimd::rnde<float, COLS>(v * inv);
+        const esimd::simd<int8_t, COLS> codes = esimd::max(esimd::min(rounded, 127.f), -127.f);
+        codes.copy_to(reinterpret_cast<int8_t *>(send) + at);
+      }
+    } else {
+      const auto quad = sum(lane * COLS);
+      const size_t at = row + lane * COLS;
+      quad.copy_to(qout + at);
+      if (packed) {
+        const esimd::simd<bf16, COLS> v = quad;
+        v.copy_to(reinterpret_cast<bf16 *>(send) + at);
+      }
+    }
+    // The in-order copy waits for this increment on every graph replay.
+    if (r == 0 && lane == 0) {
+      esimd::simd<uint32_t, 16> epoch = esimd::block_load<uint32_t, 16>(sent);
+      epoch += 1u;
+      esimd::block_store<uint32_t, 16>(sent, epoch);
+    }
   });
 }
 
@@ -1035,17 +1064,18 @@ inline bool oct_notify_wait(uint32_t *sent, uint32_t *peer_flag, const uint32_t 
   return false;
 }
 
-template <int COLS>
+template <int COLS, bool I8 = false>
 sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float *a_in, const float *peer_in,
                              const uint32_t *own_flag, uint32_t *peer_flag, uint32_t *sent, uint64_t wait_cycles,
                              uint32_t *error, bf16 *b_out) {
   static_assert(COLS % kCols == 0, "oct_dma_wait_add columns");
   const size_t items = static_cast<size_t>(plan.rows) * (plan.n / COLS);
-  const bool packed = plan.bf16;
+  const bool packed = plan.format == hop3::Format::bf16;
+  const uint32_t zero = static_cast<uint32_t>(plan.rows < 0);
   // One host-line poller per 16 items (one per 4096-wide decode row).
   constexpr size_t wg = 16;
   const sycl::nd_range<1> range(((items + wg - 1) / wg) * wg, wg);
-  return q.parallel_for<OctDmaWaitAddK<COLS>>(range, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<OctDmaWaitAddK<COLS, I8>>(range, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<sizeof(uint32_t)>();
     if (it.get_local_id(0) == 0) {
       const bool ready = oct_notify_wait(sent, peer_flag, own_flag, wait_cycles);
@@ -1055,19 +1085,35 @@ sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float
     esimd::barrier();
     if (!esimd::slm_scalar_load<uint32_t>(0) || it.get_global_id(0) >= items) return;
     const size_t at = it.get_global_id(0) * COLS;
+    if constexpr (I8) {
+      // Round both products before the add. Fusing just one product can
+      // leave a residual even when opposite codes should cancel exactly.
+      const uint32_t r = static_cast<uint32_t>(it.get_global_id(0)) / (plan.n / COLS);
+      constexpr auto uncached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                   esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
+      auto decode = [&](const float *payload) SYCL_ESIMD_FUNCTION {
+        const float scale = esimd::block_load<float, 1>(plan.scales(payload) + r, uncached)[0];
+        auto words = esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + at / 4, uncached);
+        const esimd::simd<float, COLS> codes = words.template bit_cast_view<int8_t>().read();
+        return mail::opaque<COLS>(codes * scale, zero);
+      };
+      const esimd::simd<bf16, COLS> o = decode(a_in) + decode(peer_in);
+      o.copy_to(b_out + at);
+    } else {
 #pragma unroll
-    for (int c = 0; c < COLS / kCols; ++c) {
-      const size_t off = at + c * kCols;
-      const esimd::simd<float, kCols> a = esimd::block_load<float, kCols>(a_in + off);
-      esimd::simd<float, kCols> b;
-      if (packed) {
-        const auto words = esimd::block_load<uint32_t, kCols / 2>(reinterpret_cast<const uint32_t *>(peer_in) + off / 2, kPeerLd);
-        b = mail::unpack_bf16<kCols>(words);
-      } else {
-        b = esimd::block_load<float, kCols>(peer_in + off, kPeerLd);
+      for (int c = 0; c < COLS / kCols; ++c) {
+        const size_t off = at + c * kCols;
+        const esimd::simd<float, kCols> a = esimd::block_load<float, kCols>(a_in + off);
+        esimd::simd<float, kCols> b;
+        if (packed) {
+          const auto words = esimd::block_load<uint32_t, kCols / 2>(reinterpret_cast<const uint32_t *>(peer_in) + off / 2, kPeerLd);
+          b = mail::unpack_bf16<kCols>(words);
+        } else {
+          b = esimd::block_load<float, kCols>(peer_in + off, kPeerLd);
+        }
+        const esimd::simd<bf16, kCols> o = a + b;
+        o.copy_to(b_out + off);
       }
-      const esimd::simd<bf16, kCols> o = a + b;
-      o.copy_to(b_out + off);
     }
   });
 }
@@ -1081,20 +1127,28 @@ sycl::event reduce_oct_dma(sycl::queue &q, int rows, int n, const float *part, c
   if (!q.is_in_order() || sycl::get_pointer_type(d.flags[peer], ctx) != sycl::usm::alloc::host ||
       sycl::get_pointer_type(d.buf[card], ctx) != sycl::usm::alloc::device)
     throw std::invalid_argument("TP8 requires an in-order queue, host flags and VRAM payloads");
-  static const bool compressed = hop3::compressed();
-  const hop3::Plan plan{rows, n, d.n_max, parity, compressed};
+  static const auto format = hop3::format();
+  const hop3::Plan plan{rows, n, d.n_max, parity, format};
   float *qout = part == d.hold ? d.hold + plan.slot() : d.hold;
   float *send = plan.send(d.buf[card], qout);
-  bf16 *packed = compressed ? reinterpret_cast<bf16 *>(send) : nullptr;
   // Only intra-socket inboxes reach the ESIMD exchange. The peer's VRAM
   // address goes exclusively to the copy engine, in either precision.
   const mail::QuadPeers qp = mail::intra_quad_peers(wire.quad);
+  const bool i8 = format == hop3::Format::i8;
   const int ic = pair_cols(rows, n, false);
-  if (ic == 256) oct_intra_quad<256>(q, rows, n, part, qp, wire.wait_cycles, wire.error, parity, qout, packed, d.sent);
-  else if (ic == 128) oct_intra_quad<128>(q, rows, n, part, qp, wire.wait_cycles, wire.error, parity, qout, packed, d.sent);
-  else oct_intra_quad<kCols>(q, rows, n, part, qp, wire.wait_cycles, wire.error, parity, qout, packed, d.sent);
+  if (i8 && n % 128 == 0) oct_intra_quad<128, true>(q, plan, part, qp, wire.wait_cycles, wire.error, qout, send, d.sent);
+  else if (i8) oct_intra_quad<kCols, true>(q, plan, part, qp, wire.wait_cycles, wire.error, qout, send, d.sent);
+  else if (ic == 256) oct_intra_quad<256>(q, plan, part, qp, wire.wait_cycles, wire.error, qout, send, d.sent);
+  else if (ic == 128) oct_intra_quad<128>(q, plan, part, qp, wire.wait_cycles, wire.error, qout, send, d.sent);
+  else oct_intra_quad<kCols>(q, plan, part, qp, wire.wait_cycles, wire.error, qout, send, d.sent);
   q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
   const float *peer_in = plan.receive(d.buf[card]);
+  if (i8) {
+    const float *lo = card < peer ? send : peer_in, *hi = card < peer ? peer_in : send;
+    return n % 256 == 0
+        ? oct_dma_wait_add<256, true>(q, plan, lo, hi, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out)
+        : oct_dma_wait_add<kCols, true>(q, plan, lo, hi, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out);
+  }
   return n % 256 == 0
       ? oct_dma_wait_add<256>(q, plan, qout, peer_in, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out)
       : oct_dma_wait_add<kCols>(q, plan, qout, peer_in, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out);
