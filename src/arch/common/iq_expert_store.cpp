@@ -113,10 +113,10 @@ const std::string &json_str(const json::Value &o, const char *key, const std::st
 
 kernels::IqType type_of(const std::string &s) {
   using kernels::IqType;
-  // the types the CPU pool can decode (moe_cpu_iq.cpp); iq1_s has no decoder
   static const std::pair<const char *, IqType> names[] = {{"iq2_xxs", IqType::iq2_xxs}, {"iq2_xs", IqType::iq2_xs}, {"iq2_s", IqType::iq2_s},
                                                           {"iq3_xxs", IqType::iq3_xxs}, {"iq3_s", IqType::iq3_s},   {"iq4_xs", IqType::iq4_xs},
-                                                          {"iq1_m", IqType::iq1_m},     {"q6_k", IqType::q6_k},     {"q4_k", IqType::q4_k}};
+                                                          {"iq1_m", IqType::iq1_m},     {"iq1_s", IqType::iq1_s},   {"q6_k", IqType::q6_k},
+                                                          {"q4_k", IqType::q4_k}, {"mxfp4", IqType::mxfp4}};
   for (const auto &[n, t] : names)
     if (s == n) return t;
   fail("XIQ.json: type \"" + s + "\" has no IQ decoder here");

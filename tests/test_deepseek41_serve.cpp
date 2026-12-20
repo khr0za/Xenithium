@@ -24,6 +24,9 @@
 
 #include "xenithium/arch/deepseek41/serve.hpp"
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/model/arch.hpp"
+#include "xenithium/settings/check.hpp"
+#include "../src/arch/deepseek41/step_graph.hpp"
 
 namespace core = xenithium::core;
 namespace d = xenithium::arch::deepseek41;
@@ -245,6 +248,104 @@ core::BatchConfig batch_config() {
   bc.eos_ids = {0};
   bc.log_interval_s = 0;
   return bc;
+}
+
+void graph_steps() {
+  namespace k = xenithium::kernels;
+  using Key = d::StepGraphKey;
+  int32_t records[16 * k::kSegRec]{};
+  int64_t pos[16]{};
+  int slot[16];
+  for (int i = 0; i < 16; ++i) slot[i] = i;
+  expect(d::stage_segments(records, pos, slot, 16, 1) == 16, "TP8 graph: a fresh B16 grid covers all rows");
+
+  bool used[Key::buckets]{};
+  bool distinct = true, live = true;
+  for (int n = 1; n <= 16; ++n) {
+    const int seg = n == 1 ? 0 : 1;
+    for (int i = 0; i < n; ++i) pos[i] = 91 + i * 17;
+    const auto need = d::stage_segments(records, pos, slot, n, seg);
+    const auto key = Key::make(n, seg, need, 8192, 0, 0);
+    const int b = key.bucket();
+    if (b < 0 || b >= Key::buckets || used[b]) distinct = false;
+    else used[b] = true;
+    std::reverse(slot, slot + n);
+    for (int i = 0; i < n; ++i) ++pos[i];
+    const auto next = d::stage_segments(records, pos, slot, n, seg);
+    live &= need == 92 + 17 * (n - 1) && next == need + 1 && key == Key::make(n, seg, next, 8192, 0, 0);
+    for (int i = 0; i < n; ++i) {
+      const auto row = k::seg_row(records, k::kSegRec, key.seg_rows, i);
+      live &= row.slot == slot[i] && row.pos == pos[slot[i]];
+    }
+  }
+  expect(distinct && Key::max_rows >= 16, "TP8 graph: B1 through B16 have distinct decode buckets");
+  expect(live, "TP8 graph: reuse reads fresh positions and reordered slot IDs");
+
+  const int only = 0;
+  pos[0] = 1020;
+  const auto chain = d::stage_segments(records, pos, &only, 5, 0);
+  const auto verify = Key::make(5, 0, chain, 8192, 0, 0);
+  expect(chain == 1025 && verify.bound == 2048 && !used[verify.bucket()] &&
+         k::seg_row(records, k::kSegRec, verify.seg_rows, 4).pos == 1024,
+         "DSpark graph: five consecutive positions cross the CSA bound and stay separate from B5 decode");
+  expect(verify != Key::make(5, 0, 1024, 8192, 0, 0) && verify != Key::make(5, 0, chain, 8192, 1, 0) &&
+         verify != Key::make(5, 0, chain, 8192, 0, 1) && Key::make(6, 0, 1472, 1472, 0, 0).bound == 1472,
+         "TP8 graph: new bounds and either wire parity invalidate replay, and the last bound fits the context");
+}
+
+// Vary the first wrong proposal. A stale target history after
+// rejection changes the next greedy pick, even if the new anchor is correct.
+void speculative_chain() {
+  struct DraftModel : FakeModel {
+    std::vector<uint64_t> history;
+    int wrong = -1, rejected = 0, verified = 0;
+    int draft_depth() const { return 5; }
+    void step(const int32_t *t, int rows) {
+      history.clear();
+      uint64_t state = h;
+      for (int i = 0; i < rows; ++i) history.push_back(state = mix(state, t[i]));
+      FakeModel::step(t, rows);
+    }
+    void discard_suffix(int n) {
+      ++verified;
+      h = history.at(history.size() - n - 1);
+      pos -= n;
+      rejected += n;
+    }
+    std::vector<int32_t> draft(int32_t anchor, int depth) {
+      std::vector<int32_t> ids;
+      uint64_t state = mix(h, anchor);
+      for (int i = 0; i < depth; ++i) {
+        int id = pick_of(state);
+        if (i == wrong) id = id % (kVocab - 1) + 1;
+        ids.push_back(id);
+        state = mix(state, id);
+      }
+      return ids;
+    }
+  };
+  for (int wrong : {-1, 0, 1, 4}) {
+    DraftModel fm;
+    fm.wrong = wrong;
+    d::StepAdapter<DraftModel> a(fm, 128);
+    core::BatchEngine engine(a, batch_config());
+    Collect c;
+    engine.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 18;
+    const auto prompt = prompt_of(1, 137);
+    engine.submit(1, prompt, p);
+    const bool first = c.wait(1);
+    p.max_tokens = 3;
+    const auto next = prompt_of(2, 33);
+    engine.submit(2, next, p);
+    const bool done = c.wait(2);
+    engine.stop();
+    expect(first && done && fm.verified > 0 && (wrong < 0 || fm.rejected > 0) && c.toks[1] == reference(prompt, 18) &&
+           c.toks[2] == reference(next, 3) && !fm.errors,
+           "DSpark: greedy target continuation, reset and short budget, first wrong index " + std::to_string(wrong));
+  }
 }
 
 void adapter_alone() {
@@ -503,7 +604,15 @@ void options() {
     return throws([&] { d::check_options(x); });
   };
   expect(refused([](serve::Options &x) { x.hot = 100; }), "options: --hot N is refused (the hot set fills the free VRAM)");
-  expect(refused([](serve::Options &x) { x.mtp = "/m"; }) && refused([](serve::Options &x) { x.drafter_model = "/m"; }), "options: a drafter is refused");
+  expect(refused([](serve::Options &x) { x.slots = 1; x.mtp = "/no/such/sidecar"; }) &&
+         refused([](serve::Options &x) { x.drafter_model = "/m"; }) && refused([](serve::Options &x) { x.mtp = "dspark"; }),
+         "options: missing sidecar, block drafter and multiple DSpark slots are refused");
+  namespace st = xenithium::settings;
+  const st::Values values = {{"XEN_MTP", "dspark"}, {"XEN_Q38_TP", "8"}, {"XEN_SLOTS", "1"}, {"XEN_GRAPHS", "0"}};
+  const std::vector<std::string> flags = {"XEN_MTP", "XEN_Q38_TP", "XEN_SLOTS", "XEN_GRAPHS"};
+  const auto report = st::check({.values = values, .profile = xenithium::model::arch_settings("deepseek41"), .command_line = flags});
+  for (const auto &f : report.findings)
+    if (f.severity == st::Severity::error && !f.keys.empty() && values.count(f.keys.front())) expect(false, f.headline(f.keys.front()));
   expect(refused([](serve::Options &x) { x.vision = 1; }), "options: --vision 1 is refused");
   expect(refused([](serve::Options &x) { x.step_rows = 33; }), "options: --step-rows 33 is refused");
   expect(!refused([](serve::Options &x) { x.moe_cpu_pct = 70; }) && !refused([](serve::Options &x) { x.moe_cpu_min_cold = 2; }),
@@ -516,7 +625,7 @@ void options() {
   sl.slots = 1;
   const int one = d::check_options(sl).slots;
   sl.slots = 16;
-  expect(one == 1 && d::check_options(sl).slots == 4, "options: --slots 1 is kept, --slots 16 gives the model's 4");
+  expect(one == 1 && d::check_options(sl).slots == 16, "options: --slots 1 and 16 are kept");
   expect(d::rank_file("/m/hot-rank-0.xrc", nullptr) == "/m/hot-rank-0.xrc" && d::rank_file("/m/hot-rank-0.xrc", "") == "/m/hot-rank-0.xrc" &&
              d::rank_file("/m/hot-rank-0.xrc", "/t/new.xrc") == "/t/new.xrc" && d::rank_file("", "/t/new.xrc") == "/t/new.xrc",
          "options: XEN_HOT_RANK_FILE takes the place of --hot-rank, which is kept when the variable is unset or empty");
@@ -534,7 +643,9 @@ void exchange() {
 
 int main() {
   try {
+    graph_steps();
     adapter_alone();
+    speculative_chain();
     multi_slots();
     engine_greedy();
     meter();
