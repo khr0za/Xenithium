@@ -5,9 +5,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <filesystem>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -22,15 +19,11 @@ namespace xenithium::arch::glm_dsa {
 serve::BackendEntry serve_entry();
 
 constexpr int kStepRowsCap = 32;
-constexpr int kExchangeMaxLimit = 8;
-constexpr int kExchangeDefaultLimit = 2;
-constexpr int kRecoverWaitMs = 10000;
 constexpr int kServeMaxSlots = 16;
 
 struct ServeSettings {
   int step_rows = kStepRowsCap;
   int slots = 1;
-  std::string moe_cpu = "auto";
 };
 
 inline const settings::Rule &option_rule() {
@@ -43,35 +36,23 @@ inline const settings::Rule &option_rule() {
 }
 
 inline ServeSettings check_options(const serve::Options &o) {
-  if (o.hot > 0)
-    throw serve::OptionError(option_rule(), "--hot " + std::to_string(o.hot) +
-                                                ": arch glm_dsa fills free VRAM less --reserve GIB automatically");
+  if (o.tp != 2 && o.tp != 4 && o.tp != 8)
+    throw serve::OptionError(option_rule(), "glm_dsa requires --tp 2, 4 or 8");
+  if (o.slots < 1 || o.slots > kServeMaxSlots)
+    throw serve::OptionError(option_rule(), "glm_dsa requires --slots 1..16");
+  if (o.kv_pool_tokens != -1 || o.kv_split != "heads")
+    throw serve::OptionError(option_rule(), "glm_dsa allocates a dedicated MLA cache for each slot. Remove KV pool and token split options.");
+  if (o.hot != 0 || !o.hot_rank.empty() || o.moe_cpu != "off" || !o.moe_cpu_cores.empty())
+    throw serve::OptionError(option_rule(), "glm_dsa keeps all experts in VRAM. Remove --hot, --hot-rank and CPU expert options.");
   if (!o.mtp.empty() || !o.drafter_model.empty())
     throw serve::OptionError(option_rule(), "--mtp / --drafter-model: arch glm_dsa does not support speculative drafting in this build");
   if (o.vision != 0) throw serve::OptionError(option_rule(), "--vision 1: arch glm_dsa has no vision tower");
   ServeSettings s;
   s.step_rows = o.step_rows_or(kStepRowsCap);
-  s.slots = std::clamp(o.slots, 1, kServeMaxSlots);
-  if (s.step_rows < 1 || s.step_rows > kStepRowsCap)
-    throw serve::OptionError(option_rule(), "--step-rows " + std::to_string(o.step_rows) +
-                                                ": arch glm_dsa steps carry 1.." + std::to_string(kStepRowsCap) + " rows");
-  if (!o.moe_cpu_cores.empty())
-    throw serve::OptionError(option_rule(), "--moe-cpu-cores: arch glm_dsa places its CPU pools automatically");
-  if (!o.hot_rank.empty() && !std::filesystem::is_regular_file(o.hot_rank))
-    throw serve::OptionError(option_rule(), "--hot-rank " + o.hot_rank + ": no such file");
-  if (o.moe_cpu != "off") s.moe_cpu = o.moe_cpu;
+  s.slots = o.slots;
+  if (s.step_rows < s.slots || s.step_rows > kStepRowsCap)
+    throw serve::OptionError(option_rule(), "glm_dsa requires --step-rows between the slot count and 32");
   return s;
-}
-
-inline int exchange_limit(const std::string &expert_exchange, const char *limit_env) {
-  if (expert_exchange == "off") return -1;
-  if (expert_exchange != "on") throw serve::OptionError(option_rule(), "--expert-exchange " + expert_exchange + ": on or off");
-  if (limit_env == nullptr || limit_env[0] == '\0') return kExchangeDefaultLimit;
-  char *end = nullptr;
-  const long n = std::strtol(limit_env, &end, 10);
-  if (*end != '\0' || n < 0 || n > kExchangeMaxLimit)
-    throw serve::OptionError(option_rule(), "XEN_EXCHANGE_LIMIT=" + std::string(limit_env) + ": 0.." + std::to_string(kExchangeMaxLimit));
-  return n == 0 ? -1 : static_cast<int>(n);
 }
 
 template <class M>
@@ -119,11 +100,6 @@ class StepAdapter final : public core::StepModel {
     std::copy(t.begin(), t.begin() + rows, out);
   }
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
-  bool recover(const std::exception &e) override {
-    if (!m_.recover_after_pool_timeout(kRecoverWaitMs)) return false;
-    std::fprintf(stderr, "server: glm_dsa: request ended on pool timeout, server continues: %s\n", e.what());
-    return true;
-  }
 
  private:
   void check_slot(int slot) const {
@@ -150,17 +126,5 @@ class StepAdapter final : public core::StepModel {
   std::vector<float> all_;
   std::function<void()> on_begin_;
 };
-
-template <class M>
-double warm_up_or_recover(core::BatchEngine &be, M &m, const std::vector<std::vector<core::WarmRequest>> &waves) {
-  const uint64_t r0 = m.pool_recoveries();
-  try {
-    return be.warm_up(waves);
-  } catch (const std::exception &e) {
-    if (m.pool_recoveries() == r0) throw;
-    std::fprintf(stderr, "server: glm_dsa warm-up recovered from pool timeout: %s\n", e.what());
-    return -1;
-  }
-}
 
 }  // namespace xenithium::arch::glm_dsa

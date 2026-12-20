@@ -2,27 +2,26 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 #include "attn.hpp"
 #include "ffn.hpp"
 #include "layers.hpp"
 #include "lm_head.hpp"
 #include "moe_set.hpp"
+#include "step.hpp"
+#include "xenithium/load/dense_layout.hpp"
 #include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/config.hpp"
-#include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/l0.hpp"
-#include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 
 namespace xenithium::arch::glm_dsa {
@@ -46,18 +45,18 @@ std::string grouped(uint64_t v) {
   return s;
 }
 
-k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
-  return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
-}
-k::IqPin pin_cold(void *ctx, uint64_t handle, int card) {
-  return static_cast<common::IqExpertStore *>(ctx)->pin(handle, card);
-}
-void unpin_cold(void *ctx, int slot) { static_cast<common::IqExpertStore *>(ctx)->unpin(slot); }
-void advise_cold(void *ctx, const uint64_t *handles, int n) {
-  static_cast<const common::IqExpertStore *>(ctx)->advise_cold(handles, n);
-}
-
 }  // namespace
+
+namespace sx = sycl::ext::oneapi::experimental;
+
+struct Model::Graphs {
+  struct Entry {
+    std::vector<sx::command_graph<sx::graph_state::executable>> exec;
+    int end_pair = 0, end_moe = 0;
+  };
+  int64_t bound = 0;
+  Entry entries[2][2];
+};
 
 struct Model::Sets {
   NormSet norm;
@@ -79,7 +78,7 @@ struct Model::Card {
   FfnScratch fsc;
   k::MoeScratch msc;
   const uint8_t **tab = nullptr;
-  uint8_t *cold = nullptr;
+  uint32_t *status = nullptr;
 };
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
@@ -100,13 +99,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       throw std::runtime_error("glm_dsa model: MemAvailable " + std::to_string(avail) + " GiB < " +
                                std::to_string(opt.min_mem_avail_gib) + " GiB");
   }
-  if (opt.moe_cpu.pct != 100 || opt.moe_cpu.min_cold != 1)
-    throw std::invalid_argument("glm_dsa model: moe_cpu pct must be 100 and min_cold 1");
+  if (!std::isfinite(opt.reserve_gib) || opt.reserve_gib < 0)
+    throw std::invalid_argument("glm_dsa model: invalid VRAM reserve");
 
   const auto mc = model::ModelConfig::load(dir);
   cfg_ = Config::parse(mc);
   const int full_moe = cfg_.moe_layers();
   if (opt.layers > 0) cfg_ = cfg_.truncated(opt.layers);
+  if (opt.context < 1 || opt.context > cfg_.max_position_embeddings)
+    throw std::invalid_argument("glm_dsa model: context outside the checkpoint range");
   cap_ = std::max<int64_t>(kPageAlign, (opt.context + kPageAlign - 1) / kPageAlign * kPageAlign);
 
   const int H = cfg_.hidden, L = cfg_.layers, M = cfg_.moe_layers(), E = cfg_.experts;
@@ -118,6 +119,23 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   p.dense_bytes = opt.dense_bytes;
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::invalid_argument("glm_dsa model: dense_bytes must be 1 or 2");
   const auto plan = dense_plan(cfg_, ck_, p);
+  // Check the full slot allocation before touching VRAM. The generic server
+  // context can exceed a B70's entire memory even with no weights loaded.
+  ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cap_));
+  const auto required = expert_bytes_per_card(cfg_, dir, nc_);
+  const auto dense_bytes = load::dense_card_bytes(ck_, plan, nc_);
+  if (opt.hot_bytes_per_card >= 0 && required > opt.hot_bytes_per_card)
+    throw std::runtime_error("glm_dsa: XEN_HOT_GIB must cover all active experts");
+  for (int c = 0; c < nc_; ++c) {
+    const auto v = l0::vram_state(loader.info(fab.rank_index(c)));
+    if (!v.ok && M && opt.hot_bytes_per_card < 0)
+      throw std::runtime_error("glm_dsa: no free VRAM reading. Set XEN_HOT_GIB to the expert budget per rank.");
+    const auto bytes = dense_bytes[c] + required + slots_ * ls_.slot_bytes;
+    if (v.ok && bytes + opt.reserve_gib * kGiB > v.free)
+      throw std::runtime_error("glm_dsa: rank " + std::to_string(c) + " needs at least " +
+                               std::to_string(bytes / kGiB + opt.reserve_gib) +
+                               " GiB for weights, caches and reserve. Reduce --context or --slots.");
+  }
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
@@ -139,7 +157,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
   const size_t R = static_cast<size_t>(k::kStepRows32);
   const size_t NS = static_cast<size_t>(slots_);
-  ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cap_));
 
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
@@ -156,6 +173,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.y = static_cast<bf16 *>(dev(R * H * 2));
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
     K.err = static_cast<uint32_t *>(dev(256));
+    K.status = static_cast<uint32_t *>(fab.alloc_host(4096));
+    std::memset(K.status, 0, 4096);
+    K.mem.push_back(K.status);
     K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, true));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
@@ -177,6 +197,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.asc.iw = static_cast<float *>(dev(R * static_cast<size_t>(ad.idx_heads) * 4));
     K.asc.idx_scores = static_cast<float *>(dev(R * static_cast<size_t>(cap_) * 4));
     K.asc.sel = static_cast<int32_t *>(dev(R * static_cast<size_t>(ad.idx_topk) * 4));
+    K.asc.part = static_cast<float *>(dev(mla_dsa_part_floats(R, hq) * sizeof(float)));
     K.asc.sel_n = static_cast<int32_t *>(dev(R * 4));
 
     K.caches.resize(static_cast<size_t>(L));
@@ -199,7 +220,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (M > 0) {
       const auto msh = S.moe.shape_of(c);
       K.msc.logits = static_cast<float *>(dev(R * static_cast<size_t>(S.moe.w[static_cast<size_t>(c)][0].router.n) * 4));
-      K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(M)));
+      K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute)));
       K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
       K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
       K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
@@ -278,29 +299,23 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // ---- XIQ routed experts ----
   std::vector<double> rank;
   if (M > 0) {
-    double free_now = -1, room_now = -1;
+    // Recheck after scratch, mailbox and allocation overhead on each rank.
+    ls_.free_after_dense_gib = -1;
     for (int c = 0; c < nc_; ++c) {
-      const auto v = l0::vram_state(loader.info(fab.rank_index(static_cast<size_t>(c))));
+      const auto v = l0::vram_state(loader.info(fab.rank_index(c)));
       if (!v.ok) {
-        free_now = -1;
-        break;
+        if (opt.hot_bytes_per_card < 0) throw std::runtime_error("glm_dsa: lost free VRAM reading");
+        continue;
       }
-      const double reserve = opt.reserve_gib * kGiB;
-      free_now = free_now < 0 ? static_cast<double>(v.free) : std::min(free_now, static_cast<double>(v.free));
-      room_now = room_now < 0 ? v.free - reserve : std::min(room_now, v.free - reserve);
+      const double free = v.free / kGiB;
+      if (ls_.free_after_dense_gib < 0 || free < ls_.free_after_dense_gib) ls_.free_after_dense_gib = free;
+      if (required / kGiB + opt.reserve_gib > free)
+        throw std::runtime_error("glm_dsa: insufficient VRAM for all experts. Reduce --context or --slots.");
     }
-    if (free_now < 0 && opt.hot_bytes_per_card < 0)
-      throw std::runtime_error("glm_dsa model: sysman free VRAM unavailable; set hot_bytes_per_card");
-    int64_t hot = opt.hot_bytes_per_card;
-    if (free_now >= 0) {
-      ls_.free_after_dense_gib = free_now / kGiB;
-      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(room_now));
-      hot = hot < 0 ? room : std::min(hot, room);
-    }
-    if (!opt.rank_file.empty()) rank = model::read_route_counts(opt.rank_file, full_moe, E);
     if (M < full_moe) {
-      if (rank.empty()) rank.assign(static_cast<size_t>(full_moe) * E, 0.0);
-      for (size_t i = 0; i < rank.size(); ++i) rank[i] = i < static_cast<size_t>(M) * E ? rank[i] + 1e12 : 0.0;
+      // The store reads the full manifest. Only the active prefix gets VRAM.
+      rank.resize(static_cast<size_t>(full_moe) * E);
+      std::fill_n(rank.begin(), static_cast<size_t>(M) * E, 1.0);
     }
     common::IqStoreConfig sc;
     sc.first_layer = cfg_.dense_layers;
@@ -312,14 +327,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
     common::IqStoreOptions so;
     so.model_dir = dir;
-    so.hot_bytes_per_card = hot;
+    so.hot_bytes_per_card = required;
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
     so.populate = false;
-    so.warm_gib = opt.warm_gib;
-    so.direct_lru = true;
-    so.direct_full = true;
-    if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     ls_.cold_bytes = experts_->stats().cold_bytes;
@@ -329,54 +340,37 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         throw std::runtime_error("glm_dsa model: XIQ slot " + std::to_string(m) + " inter_c mismatch");
       ls_.hot_experts += experts_->hot_count(m);
     }
-    ls_.cold_experts = static_cast<int64_t>(M) * E - ls_.hot_experts;
+    if (ls_.hot_experts != static_cast<int64_t>(M) * E)
+      throw std::runtime_error("glm_dsa: incomplete device expert placement");
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       auto &q = fab.compute(static_cast<size_t>(c));
       ls_.hot_bytes[static_cast<size_t>(c)] = experts_->hot_bytes(c);
       std::vector<const uint8_t *> t(static_cast<size_t>(M) * E);
-      std::vector<uint8_t> cf(t.size(), 0);
-      for (int m = 0; m < M; ++m) {
-        for (int e = 0; e < E; ++e) {
-          const size_t i = static_cast<size_t>(m) * E + e;
-          if (experts_->hot(m, e)) {
-            t[i] = experts_->card_blob(m, e, c);
-          } else {
-            t[i] = reinterpret_cast<const uint8_t *>(common::IqExpertStore::handle(m, e));
-            cf[i] = 2;
-          }
-        }
-      }
-      K.tab = static_cast<const uint8_t **>(fab.alloc(static_cast<size_t>(c), t.size() * 8));
-      K.cold = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(c), std::max<size_t>(cf.size(), 4096)));
+      for (int m = 0; m < M; ++m)
+        for (int e = 0; e < E; ++e)
+          t[static_cast<size_t>(m) * E + e] = experts_->card_blob(m, e, c);
+      const size_t bytes = t.size() * sizeof(t[0]);
+      K.tab = static_cast<const uint8_t **>(fab.alloc(static_cast<size_t>(c), bytes));
       K.mem.push_back(K.tab);
-      K.mem.push_back(K.cold);
-      q.memcpy(K.tab, t.data(), t.size() * 8);
-      q.memcpy(K.cold, cf.data(), cf.size()).wait();
+      q.memcpy(K.tab, t.data(), bytes).wait();
       for (int m = 0; m < M; ++m) {
         k::MoeWeights &w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
         w.blobs = K.tab + static_cast<size_t>(m) * E;
-        w.cold = K.cold + static_cast<size_t>(m) * E;
         w.iq = experts_->layout(m);
       }
     }
-    setup_moe_cpu();
-    if (opt.exchange.on) setup_exchange(rank);
-  } else {
-    ls_.moe_cpu = "off (no MoE layers)";
   }
 
   fab_.mail_seal();
   ls_.total_s = since_s(t_all);
-  for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
 }
 
 void Model::drain() { fab_.drain(); }
 
 Model::~Model() {
   drain();
-  exchange_.reset();
-  for (auto &p : cpu_pool_) p.reset();
+  graphs_.reset();
   experts_.reset();
   head_.reset();
   for (auto &card : cards_)
@@ -385,166 +379,116 @@ Model::~Model() {
   if (seg_pin_) fab_.release(seg_pin_);
 }
 
-void Model::setup_exchange(const std::vector<double> &rank) {
-  if (!cpu_on_) {
-    ls_.exchange = "off (every expert is in VRAM)";
-    return;
-  }
-  const int M = cfg_.moe_layers(), E = cfg_.experts;
-  const size_t n = static_cast<size_t>(M) * E;
-  auto &q = fab_.compute(0);
-  hits_ = static_cast<uint32_t *>(fab_.alloc(0, n * 4));
-  cards_[0]->mem.push_back(hits_);
-  q.memset(hits_, 0, n * 4).wait();
-  common::ExchangeTables t;
-  t.slots = M, t.experts = E, t.topk = cfg_.topk;
-  for (int c = 0; c < nc_; ++c) {
-    t.tab.push_back(cards_[static_cast<size_t>(c)]->tab);
-    t.cold.push_back(cards_[static_cast<size_t>(c)]->cold);
-  }
-  t.hits = hits_;
-  t.rank = rank.empty() ? nullptr : &rank;
-  common::ExchangeOptions o = opt_.exchange;
-  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-  const int first_free = nc_ * std::clamp(opt_.moe_cpu.threads, 1, 64);
-  if (o.worker_cpu < 0 && first_free < hw) o.worker_cpu = first_free;
-  exchange_ = std::make_unique<common::ExpertExchange>(fab_, *experts_, t, o);
-  ls_.exchange = exchange_->setup_line();
-}
-
-void Model::setup_moe_cpu() {
-  MoeCpuOptions o = opt_.moe_cpu;
-  if (ls_.cold_experts == 0) {
-    ls_.moe_cpu = "off (every expert is in VRAM)";
-    return;
-  }
-  if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2")
-    throw std::invalid_argument("glm_dsa model: moe_cpu mode must be auto, avx512, or avx2");
-  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax)
-    throw std::runtime_error("glm_dsa model: top-k exceeds CPU pool request size");
-  const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
-  const int threads = std::clamp(o.threads, 1, 64);
-  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-  const uint64_t cycles = k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms)));
-  const int M = cfg_.moe_layers(), H = cfg_.hidden;
-  iq_lay_.clear();
-  for (int m = 0; m < M; ++m) iq_lay_.push_back(experts_->layout(m));
-  for (int c = 0; c < nc_; ++c) {
-    Card &K = *cards_[static_cast<size_t>(c)];
-    auto *mail = static_cast<k::MoeCpuMail *>(fab_.alloc_host(std::max<size_t>(4096, sizeof(k::MoeCpuMail))));
-    std::memset(mail, 0, sizeof(k::MoeCpuMail));
-    auto *xh = static_cast<bf16 *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuRows) * H * 2));
-    std::memset(static_cast<void *>(xh), 0, static_cast<size_t>(k::kMoeCpuRows) * H * 2);
-    auto *yh = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuMax) * k::kMoeCpuRows * H * 4));
-    auto *state = static_cast<uint32_t *>(fab_.alloc(static_cast<size_t>(c), 4096));
-    K.mem.push_back(mail), K.mem.push_back(xh), K.mem.push_back(yh), K.mem.push_back(state);
-    k::moe_cpu_state_init(fab_.compute(static_cast<size_t>(c)), state).wait();
-    k::MoeCpuShape cs;
-    cs.hidden = H, cs.inter_c = iq_lay_[0].inter_c(), cs.card = c, cs.cards = nc_;
-    cs.iq = iq_lay_.data();
-    cs.resolve = &resolve_cold;
-    cs.resolve_ctx = experts_.get();
-    if (experts_->direct()) cs.pin = &pin_cold, cs.unpin = &unpin_cold;
-    else cs.advise = &advise_cold, cs.advise_ctx = experts_.get();
-    cs.act_clamp = sets_->moe.shape.act_clamp;
-    k::MoeCpuOptions po;
-    po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
-    po.first_core = (c + 1) * threads <= hw ? c * threads : -1;
-    cpu_pool_[c] = std::make_unique<k::MoeCpuPool>(cs, po, mail, reinterpret_cast<const uint16_t *>(xh), yh);
-    k::MoeCpuLink &lk = cpu_link_[c];
-    lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state;
-    lk.min_rows = 1, lk.min_cold = 1, lk.wait_cycles = cycles, lk.no_fallback = true;
-  }
-  cpu_on_ = true;
-  char b[256];
-  std::snprintf(b, sizeof b, "on: %s, %d threads/card, %lld cold experts, timeout %d ms",
-                k::moe_cpu_isa_name(isa), threads, static_cast<long long>(ls_.cold_experts), o.timeout_ms);
-  ls_.moe_cpu = b;
-}
-
 void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_)
     throw std::invalid_argument("glm_dsa model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
-  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   pos_[slot] = 0;
 }
 
 void Model::step(const int32_t *tokens, int rows, int slot) {
-  if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm_dsa model: rows 1.." + std::to_string(step_cap_));
-  if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm_dsa model: invalid slot");
-  if (pos_[slot] + rows > cap_) throw std::runtime_error("glm_dsa model: step exceeds context " + std::to_string(cap_));
   run_step(tokens, rows, &slot, 0);
 }
 
 void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
   if (n < 1 || n > slots_) throw std::invalid_argument("glm_dsa model: invalid batch slot count");
-  if (n == 1) return step(tokens, 1, slot[0]);
-  uint32_t seen = 0;
-  for (int r = 0; r < n; ++r) {
-    if (slot[r] < 0 || slot[r] >= slots_ || (seen >> slot[r] & 1u))
-      throw std::invalid_argument("glm_dsa model: duplicate or invalid slot");
-    seen |= 1u << slot[r];
-    if (pos_[slot[r]] + 1 > cap_) throw std::runtime_error("glm_dsa model: step exceeds context");
-  }
-  run_step(tokens, n, slot, 1);
+  run_step(tokens, n, slot, n > 1 ? 1 : 0);
 }
 
 void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
-  if (n < 1) throw std::invalid_argument("glm_dsa model: empty prompt");
-  in_prompt_ = true;
-  try {
-    for (int i = 0; i < n; i += step_cap_) {
-      const int rows = std::min(step_cap_, n - i);
-      step(tokens + i, rows, slot);
-      if (each && (all_heads || i + rows >= n)) each(i, rows);
-    }
-  } catch (...) {
-    in_prompt_ = false;
-    throw;
+  if (slot < 0 || slot >= slots_ || n < 1 || pos_[slot] + n > cap_)
+    throw std::invalid_argument("glm_dsa model: invalid prompt slot or length");
+  for (int i = 0; i < n; i += step_cap_) {
+    const int rows = std::min(step_cap_, n - i);
+    const bool output = all_heads || i + rows >= n;
+    run_step(tokens + i, rows, &slot, 0, output);
+    if (each && output) each(i, rows);
   }
-  in_prompt_ = false;
 }
 
-void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows) {
+void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool output) {
+  if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm_dsa model: invalid step size");
+  const int64_t need = prepare_segments(seg_pin_, pos_, slots_, cap_, slot, rows, seg_rows != 0);
   for (int r = 0; r < rows; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm_dsa model: token id outside vocab");
   const bool decode = rows == 1 || seg_rows != 0;
-  if (experts_) experts_->scan(!decode || in_prompt_);
   head_->set_ids(tokens, rows);
   t_ = StepTimes{};
-  int64_t need = 0;
-  if (seg_rows) {
-    for (int r = 0; r < rows; ++r) {
-      int32_t *rec = seg_pin_ + static_cast<size_t>(r) * k::kSegRec;
-      rec[k::kSegPos] = static_cast<int32_t>(pos_[slot[r]]);
-      rec[k::kSegSlot] = slot[r];
-      need = std::max(need, pos_[slot[r]] + 1);
-    }
-    need = std::max<int64_t>(need, rows);
-  } else {
-    seg_pin_[k::kSegPos] = static_cast<int32_t>(pos_[slot[0]]);
-    seg_pin_[k::kSegSlot] = slot[0];
-    need = pos_[slot[0]] + rows;
-  }
-  const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;
   const auto t1 = std::chrono::steady_clock::now();
-  submit_step(rows, need, seg_rows);
+  if (opt_.graphs && rows == 1 && output) run_graph(need);
+  else submit_step(rows, need, seg_rows, output);
   const auto t2 = std::chrono::steady_clock::now();
   head_->wait();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
+  if (const uint32_t e = wire_errors())
+    throw std::runtime_error("glm_dsa model: mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
   if (seg_rows)
     for (int r = 0; r < rows; ++r) ++pos_[slot[r]];
   else
     pos_[slot[0]] += rows;
-  cpu_timeout_check();
-  if (const uint32_t e = wire_errors())
-    throw std::runtime_error("glm_dsa model: mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
-  if (cfg_.moe_layers() > 0) count_hits(rows, pool0, decode);
-  if (exchange_) exchange_->tick(decode ? 1 : rows);
+  const uint64_t picks = static_cast<uint64_t>(cfg_.moe_layers()) * cfg_.topk * rows;
+  if (decode) {
+    ++hit_.decode_steps;
+    hit_.decode_picks += picks;
+    hit_.decode_hot += picks;
+  } else {
+    ++hit_.prompt_steps;
+    hit_.prompt_picks += picks;
+    hit_.prompt_hot += picks;
+  }
 }
 
-void Model::submit_step(int rows, int64_t bound, int seg_rows) {
+// Only the score grid and wire parities vary on the host. Each replay reads the
+// new slot, position and token from stable pinned buffers. Keep one bucket at a time.
+void Model::run_graph(int64_t need) {
+  int64_t bound = cfg_.idx_topk;
+  while (bound < need) bound *= 2;
+  bound = std::min(bound, cap_);
+  if (!graphs_ || graphs_->bound != bound) {
+    graphs_ = std::make_unique<Graphs>();
+    graphs_->bound = bound;
+  }
+  const int pp = pair_parity_, mp = moe_parity_;
+  auto &entry = graphs_->entries[pp][mp];
+  if (entry.exec.empty()) {
+    std::vector<sx::command_graph<sx::graph_state::modifiable>> recording;
+    int active = 0;
+    try {
+      // A device without the graph extension can reject construction itself.
+      recording.reserve(nc_);
+      for (int c = 0; c < nc_; ++c) {
+        auto &q = fab_.compute(c);
+        recording.emplace_back(q.get_context(), q.get_device());
+      }
+      for (; active < nc_; ++active) recording[active].begin_recording(fab_.compute(active));
+      submit_step(1, bound);
+      entry.end_pair = pair_parity_;
+      entry.end_moe = moe_parity_;
+      pair_parity_ = pp;
+      moe_parity_ = mp;
+      while (active) recording[--active].end_recording();
+      for (auto &g : recording) entry.exec.push_back(g.finalize());
+    } catch (const sycl::exception &e) {
+      while (active) recording[--active].end_recording();
+      pair_parity_ = pp;
+      moe_parity_ = mp;
+      graphs_.reset();
+      opt_.graphs = false;
+      std::fprintf(stderr, "glm_dsa: graph recording failed (%s), using direct SYCL submission\n", e.what());
+      return submit_step(1, need);
+    } catch (...) {
+      pair_parity_ = pp;
+      moe_parity_ = mp;
+      while (active) recording[--active].end_recording();
+      throw;
+    }
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).ext_oneapi_graph(entry.exec[c]);
+  pair_parity_ = entry.end_pair;
+  moe_parity_ = entry.end_moe;
+}
+
+void Model::submit_step(int rows, int64_t bound, int seg_rows, bool output) {
   Sets &S = *sets_;
   const int L = cfg_.layers, H = cfg_.hidden;
   const float eps = S.norm.eps;
@@ -600,84 +544,41 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         Card &K = *cards_[static_cast<size_t>(c)];
-        k::MoeScratch sc = K.msc;
-        sc.route = K.msc.route + m;
-        if (c == 0 && hits_ && (rows == 1 || seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;
-        k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc,
-                      &K.mw, moe_parity_, K.y, 0, 0, cpu_on_ ? &cpu_link_[c] : nullptr);
+        k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], K.msc,
+                      &K.mw, moe_parity_, K.y);
       }
       moe_parity_ ^= 1;
     }
   }
 
-  // Final residual add + output RMSNorm + vocab-parallel LM head + greedy pick
-  for (int c = 0; c < nc_; ++c)
-    residual_add(fab_.compute(static_cast<size_t>(c)), rows, H, head_->res(c), cards_[static_cast<size_t>(c)]->y);
-  head_->final_norm(rows, eps);
-  head_->lm_pick(rows);
+  // Intermediate prefill chunks need only the KV and index caches.
+  if (output) {
+    for (int c = 0; c < nc_; ++c)
+      residual_add(fab_.compute(c), rows, H, head_->res(c), cards_[c]->y);
+    head_->final_norm(rows, eps);
+    head_->lm_pick(rows);
+  }
+  // Collect all error words before the one step fence, including on graph replay.
+  for (int c = 0; c < nc_; ++c) {
+    const Card &card = *cards_[c];
+    auto &q = fab_.compute(c);
+    q.memcpy(card.status, card.err, 17 * sizeof(uint32_t));
+    q.memcpy(card.status + 17, head_->card(c).wire.error, sizeof(uint32_t));
+  }
 }
 
-std::vector<int32_t> Model::tokens(int rows) { return head_->tokens(0, rows); }
+std::vector<int32_t> Model::tokens(int rows) { return head_->tokens(rows); }
 
 void Model::logits(int rows, std::vector<float> &out) {
   if (rows < 0 || rows > LmHead::kRows) throw std::invalid_argument("glm_dsa model logits: rows 0..32");
   const size_t V = static_cast<size_t>(head_->vocab_per_card());
-  std::vector<float> part(static_cast<size_t>(rows) * V);
   out.resize(static_cast<size_t>(rows) * nc_ * V);
   for (int c = 0; c < nc_; ++c) {
-    fab_.compute(static_cast<size_t>(c)).memcpy(part.data(), head_->card(c).logits, part.size() * 4).wait();
+    auto &q = fab_.compute(c);
     for (int r = 0; r < rows; ++r)
-      std::copy_n(part.data() + static_cast<size_t>(r) * V, V, out.data() + (static_cast<size_t>(r) * nc_ + c) * V);
+      q.memcpy(out.data() + (static_cast<size_t>(r) * nc_ + c) * V, head_->card(c).logits + r * V, V * sizeof(float));
   }
-}
-
-void Model::route_ids(int rows, std::vector<int32_t> &ids) {
-  const int M = cfg_.moe_layers(), K = cfg_.topk, T = k::kMoeMaxTopk;
-  if (M == 0) {
-    ids.clear();
-    return;
-  }
-  std::vector<int32_t> raw(static_cast<size_t>(M) * rows * T);
-  auto &q = fab_.compute(0);
-  const auto *base = reinterpret_cast<const char *>(cards_[0]->msc.route);
-  for (int m = 0; m < M; ++m)
-    q.memcpy(raw.data() + static_cast<size_t>(m) * rows * T,
-             base + static_cast<size_t>(m) * sizeof(k::MoeRoute) + offsetof(k::MoeRoute, ids),
-             static_cast<size_t>(rows) * T * sizeof(int32_t));
-  q.wait();
-  ids.resize(static_cast<size_t>(M) * rows * K);
-  for (int m = 0; m < M; ++m)
-    for (int r = 0; r < rows; ++r)
-      for (int j = 0; j < K; ++j)
-        ids[(static_cast<size_t>(m) * rows + r) * K + j] = raw[(static_cast<size_t>(m) * rows + r) * T + j];
-}
-
-void Model::count_hits(int rows, uint64_t pool0, bool decode) {
-  const int M = cfg_.moe_layers(), K = cfg_.topk, E = cfg_.experts;
-  const uint64_t picks = static_cast<uint64_t>(M) * K * rows;
-  if (decode && cpu_on_ && cpu_pool_[0]) {
-    const uint64_t cold = std::min(cpu_pool_[0]->row_picks() - pool0, picks);
-    ++hit_.decode_steps;
-    hit_.decode_picks += picks;
-    hit_.decode_hot += picks - cold;
-    return;
-  }
-  route_ids(rows, ids_host_);
-  uint64_t hot = 0;
-  for (int m = 0; m < M; ++m)
-    for (size_t i = 0; i < static_cast<size_t>(rows) * K; ++i) {
-      const int e = ids_host_[static_cast<size_t>(m) * rows * K + i];
-      hot += e >= 0 && e < E && experts_->hot(m, e);
-    }
-  if (decode) {
-    ++hit_.decode_steps;
-    hit_.decode_picks += picks;
-    hit_.decode_hot += hot;
-  } else {
-    ++hit_.prompt_steps;
-    hit_.prompt_picks += picks;
-    hit_.prompt_hot += hot;
-  }
+  head_->wait();
 }
 
 Model::HitStats Model::hit_delta(const HitStats &a, const HitStats &b) {
@@ -719,77 +620,10 @@ bool Model::cards_agree() {
   return true;
 }
 
-uint32_t Model::wire_errors() {
+uint32_t Model::wire_errors() const {
   uint32_t bits = 0;
-  for (int c = 0; c < nc_; ++c) {
-    uint32_t w[32] = {};
-    fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
-    bits |= w[0] | w[16] | head_->wire_error(c);
-  }
+  for (const auto &card : cards_) bits |= card->status[0] | card->status[16] | card->status[17];
   return bits;
-}
-
-Model::MoeCpuStats Model::moe_cpu_stats() const {
-  MoeCpuStats s;
-  for (int c = 0; c < nc_; ++c) {
-    if (!cpu_pool_[c]) continue;
-    s.requests += cpu_pool_[c]->served();
-    s.experts += cpu_pool_[c]->experts();
-    s.slow += cpu_pool_[c]->slow();
-    s.late += cpu_pool_[c]->late();
-    s.stolen += cpu_pool_[c]->stolen();
-    s.steal = s.steal || cpu_pool_[c]->steal();
-    s.busy_us += cpu_pool_[c]->busy_us();
-    s.max_us = std::max(s.max_us, cpu_pool_[c]->max_us());
-    s.timeouts += __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED);
-  }
-  s.timeouts += timeouts_cleared_;
-  return s;
-}
-
-void Model::cpu_timeout_check() const {
-  for (int c = 0; c < nc_ && cpu_on_; ++c) {
-    if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u) {
-      const uint64_t ticks = cpu_link_[c].wait_cycles;
-      throw std::runtime_error("glm_dsa model: MoE CPU pool timeout on card " + std::to_string(c) +
-                               " (bound " + std::to_string(ticks / k::kGtTicksPerMsMin) + " ms)");
-    }
-  }
-}
-
-bool Model::recover_after_pool_timeout(int wait_ms) {
-  try {
-    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
-    if (wire_errors() != 0u) return false;
-  } catch (...) {
-    return false;
-  }
-  bool timed_out = false;
-  for (int c = 0; c < nc_ && cpu_on_; ++c)
-    timed_out = timed_out || (cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_ACQUIRE) != 0u);
-  if (!timed_out) return false;
-  const auto t0 = std::chrono::steady_clock::now();
-  for (int c = 0; c < nc_ && cpu_on_; ++c) {
-    k::MoeCpuMail *mail = cpu_link_[c].mail;
-    if (!cpu_pool_[c] || !mail) continue;
-    while (__atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE)) {
-      if (since_ms(t0) > wait_ms) return false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-  }
-  for (int c = 0; c < nc_ && cpu_on_; ++c)
-    if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
-  fab_.mail_restore();
-  for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
-  ++recoveries_;
-  return true;
-}
-
-bool Model::expert_hot(int slot, int expert) const { return experts_ && experts_->hot(slot, expert); }
-bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s, "glm_dsa"); }
-uint64_t Model::background_read_bytes() const { return experts_ ? experts_->stats().warm_bytes : 0; }
-common::IqDirectStats Model::direct_stats(bool take_max) const {
-  return experts_ ? experts_->direct_stats(take_max) : common::IqDirectStats{};
 }
 
 }  // namespace xenithium::arch::glm_dsa

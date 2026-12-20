@@ -58,6 +58,7 @@ struct Modes {
   std::optional<std::string> settings{};  // --settings FILE
   serve::Options::Plan plan = serve::Options::Plan::off;  // --plan [idle] / --check
   bool print_command = false;
+  bool glm_reasoning = false;
   std::optional<bool> explain{};  // --explain [all]: true = every value
   std::vector<std::string> flags{};  // the rest: catalog flags and their values
 };
@@ -165,6 +166,7 @@ int resolve_settings(const Modes &m, char **argv, serve::Options &o, Provenance 
       if (f.severity == st::Severity::notice) std::fprintf(stderr, "server: %s\n", f.message.c_str());
   }
   if (const st::Finding *f = r.report.first_error()) return refuse(f->message);
+  if (m.glm_reasoning && r.profile.arch != "glm_dsa") return refuse("--reasoning requires glm_dsa. Use --thinking for other models.");
   if (m.print_command) {
     std::printf("%s\n", st::command_line(r, st::kServerProgram).c_str());
     return 0;
@@ -186,10 +188,21 @@ int resolve_settings(const Modes &m, char **argv, serve::Options &o, Provenance 
 int parse(int argc, char **argv, serve::Options &o, std::vector<std::string> &command_line, Provenance &provenance) {
   Modes m;
   if (const int rc = split(argc, argv, m); rc >= 0) return rc;
+  // Accept llama.cpp's spelling only on GLM-DSA. Leave flag values such as a served name untouched.
+  for (size_t i = 0; i < m.flags.size(); ++i) {
+    if (m.flags[i] == "--reasoning") {
+      m.glm_reasoning = true;
+      m.flags[i] = "--thinking";
+    }
+    const auto *s = st::catalog().find_flag(m.flags[i]);
+    if (s && !s->presence_flag) ++i;
+  }
   if (!m.settings && (m.print_command || m.explain)) return refuse("--print-command and --explain read the layers of --settings FILE (\"\" = none)");
   if (const int rc = m.settings ? resolve_settings(m, argv, o, provenance) : parse_flags(m.flags, o); rc >= 0) return rc;
   o.plan = m.plan;
   if (o.model_dir.empty()) return refuse("--model DIR is required (the tokenizer and chat format come from it, also with --stub)");
+  if (m.glm_reasoning && !m.settings && model::arch_settings_of(o.model_dir).arch != "glm_dsa")
+    return refuse("--reasoning requires glm_dsa. Use --thinking for other models.");
   command_line = flag_ids(m.flags);
   if (!m.settings)
     for (const std::string &id : command_line) provenance.sources.emplace(id, server::SettingSource::flag);

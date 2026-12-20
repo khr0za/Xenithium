@@ -39,9 +39,7 @@ class LmHead {
   void final_norm(int rows, float eps);
   void lm_pick(int rows);
   void wait();
-  std::vector<int32_t> tokens(int card, int rows);
-  uint32_t wire_error(int c, uint32_t *capture = nullptr);
-
+  std::vector<int32_t> tokens(int rows) const;
   bf16 *res(int c) const { return cards_[static_cast<size_t>(c)].res; }
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }
   int vocab_per_card() const { return vpc_; }

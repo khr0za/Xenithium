@@ -45,6 +45,31 @@ target_compile_definitions(xenithium-test-docker-health PRIVATE XEN_SOURCE_DIR="
 add_dependencies(xenithium-test-docker-health xenithium-server)
 xenithium_test(bench LIBS xenithium_bench)  # the benchmark tool: decoders, corpus pin, suites, run file, a local endpoint end to end
 xenithium_test(quant-host LIBS xenithium_quant)
+# Link only the CPU reference from the MoE translation unit. No device discovery or AOT.
+xenithium_test(glm-dsa-router LIBS xenithium_model)
+target_sources(xenithium-test-glm-dsa-router PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels/moe/moe.cpp)
+target_include_directories(xenithium-test-glm-dsa-router PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels)
+target_compile_options(xenithium-test-glm-dsa-router PRIVATE -fsycl -fsycl-host-only -ffunction-sections -fdata-sections)
+target_link_options(xenithium-test-glm-dsa-router PRIVATE -Wl,--gc-sections)
+xenithium_test(glm-dsa-chat LIBS xenithium_serve xenithium_model xenithium_launch)
+target_sources(xenithium-test-glm-dsa-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(glm-dsa-math LIBS xenithium_util)
+# For direct reference comparisons, point these at llama.cpp's ggml/include
+# and the bin directory of a CPU-only build of ggml-cpu and ggml-base.
+if(XENITHIUM_GLM_DSA_GGML_LIBDIR)
+  find_path(GLM_DSA_GGML_HEADERS ggml-cpu.h PATHS "${XENITHIUM_GLM_DSA_GGML_INCLUDE}" NO_DEFAULT_PATH NO_CACHE REQUIRED)
+  find_library(GLM_DSA_GGML_CPU ggml-cpu PATHS "${XENITHIUM_GLM_DSA_GGML_LIBDIR}" NO_DEFAULT_PATH NO_CACHE REQUIRED)
+  find_library(GLM_DSA_GGML_BASE ggml-base PATHS "${XENITHIUM_GLM_DSA_GGML_LIBDIR}" NO_DEFAULT_PATH NO_CACHE REQUIRED)
+  foreach(target IN ITEMS xenithium-test-glm-dsa-router xenithium-test-glm-dsa-math)
+    target_compile_definitions(${target} PRIVATE GLM_DSA_GGML_REFERENCE=1)
+    target_include_directories(${target} SYSTEM PRIVATE "${GLM_DSA_GGML_HEADERS}")
+    target_link_libraries(${target} PRIVATE "${GLM_DSA_GGML_CPU}" "${GLM_DSA_GGML_BASE}")
+  endforeach()
+endif()
+xenithium_test(glm-dsa-pack LIBS xenithium_model xenithium_text Threads::Threads)
+target_sources(xenithium-test-glm-dsa-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/bake/gguf_pack_glmdsa.cpp)
+set_tests_properties(glm-dsa-pack PROPERTIES WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
+target_compile_definitions(xenithium-test-glm-dsa-pack PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(mhc-host LIBS xenithium_model)  # GLM-5.3 mHC reference vs the golden llama.cpp states (skips without them)
 xenithium_test(gguf-host LIBS xenithium_model)  # GGUF reader, dense decoders vs gguf-py
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving

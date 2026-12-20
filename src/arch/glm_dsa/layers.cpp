@@ -1,4 +1,5 @@
 #include "layers.hpp"
+#include "attn_math.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -34,23 +35,6 @@ k::DenseWeights mat(const load::DenseStore &d, int c, const std::string &name, i
   return w;
 }
 
-// Orthonormal Walsh-Hadamard matrix [n][n], matching llama.cpp ggml_gen_hadamard (H^2 = I).
-std::vector<float> make_hadamard(int n) {
-  std::vector<float> h(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0f);
-  h[0] = 1.0f / std::sqrt(static_cast<float>(n));
-  for (int s = 1; s < n; s *= 2) {
-    for (int i = 0; i < s; ++i) {
-      for (int j = 0; j < s; ++j) {
-        const float v = h[static_cast<size_t>(i) * n + j];
-        h[static_cast<size_t>(i) * n + (j + s)] = v;
-        h[static_cast<size_t>(i + s) * n + j] = v;
-        h[static_cast<size_t>(i + s) * n + (j + s)] = -v;
-      }
-    }
-  }
-  return h;
-}
-
 }  // namespace
 
 NormSet NormSet::from(const load::DenseStore &dense, const Config &cfg, int cards) {
@@ -78,10 +62,8 @@ MlaDsaSet MlaDsaSet::from(Fabric &fab, const load::DenseStore &dense, const Conf
   const int H = cfg.hidden, R = cfg.q_rank, K = cfg.latent, DN = cfg.qk_nope(), DV = cfg.v_dim, D = cfg.qk_dim;
   const int KVA = cfg.kv_a_width(), IH = cfg.idx_heads, ID = cfg.idx_dim;
 
-  const std::vector<float> hd = make_hadamard(ID);
-  std::vector<float> inv_f(static_cast<size_t>(cfg.rope_dims / 2));
-  for (int i = 0; i < cfg.rope_dims / 2; ++i)
-    inv_f[static_cast<size_t>(i)] = static_cast<float>(std::pow(cfg.rope_base, -2.0 * static_cast<double>(i) / static_cast<double>(cfg.rope_dims)));
+  const auto hd = mla::make_hadamard(ID);
+  const auto inv_f = mla::inverse_frequencies(static_cast<float>(cfg.rope_base));
 
   s.w.assign(static_cast<size_t>(cards), std::vector<MlaDsaWeights>(static_cast<size_t>(cfg.layers)));
   s.hadamard.resize(static_cast<size_t>(cards));

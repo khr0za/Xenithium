@@ -2,7 +2,7 @@
 //
 // The model folder (`xenithium-bake gguf-pack-glmdsa`): config.json, trunk-NN.safetensors with every non-expert
 // tensor of trunk blocks 0..77 + token_embd, output, output_norm under their GGUF names (shape = GGUF dims reversed
-// = [out][in]; matrices BF16, vectors and indexer.proj F32), and native/XIQ.json, the manifest of the routed experts
+// = [out][in]; matrices BF16, vectors F32), and native/XIQ.json, the manifest of the routed experts
 // (layers 3..77), which stay in the GGUF shards. Block 78 (MTP) is not loaded in this build.
 //
 // Model: 78 trunk layers, hidden 6144, vocab 154,880, plain pre-norm residual (RMSNorm, eps 1e-5).
@@ -31,7 +31,7 @@ struct MoeDims {
 struct MlaDsaDims {
   int hidden = 0, heads = 0, q_rank = 0, latent = 0, qk_dim = 0, v_dim = 0, rope_dims = 0;
   int idx_heads = 0, idx_dim = 0, idx_topk = 0;
-  float eps = 1e-5f, idx_eps = 1e-6f, rope_base = 8000000.0f;
+  float eps = 1e-5f, idx_eps = 0, rope_base = 8000000.0f;
   int qk_nope() const { return qk_dim - rope_dims; }
 };
 
@@ -41,7 +41,7 @@ struct Config {
   int layers = 0;  // trunk layers (78; MTP block 78 is not counted)
   int64_t vocab = 0;
   double rms_eps = 0;
-  double idx_ln_eps = 1e-6;
+  double idx_ln_eps = 0;
   int dense_layers = 0;  // first_k_dense_replace (3)
   int inter = 0;         // dense SwiGLU intermediate size (12,288)
 
@@ -73,6 +73,7 @@ struct Config {
   MlaDsaDims mla_dims() const;
 
   static Config parse(const model::ModelConfig &mc);
+  static Config from_text(const json::Value &t);
   Config truncated(int n) const;
 };
 
@@ -89,6 +90,8 @@ struct LayerTypes {
   std::string gu, dn;
 };
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int moe_layers);
+
+int64_t expert_bytes_per_card(const Config &c, const std::string &dir, int cards);
 
 model::ArchEntry entry();
 

@@ -7,7 +7,7 @@
 //   config.json           model_type "glm_dsa" and full MLA/DSA/MoE/RoPE/indexer hyperparameters
 //   tokenizer.json        byte-level BPE (glm4 pre-tokenizer, ignore_merges = true)
 //   chat_template.jinja   from tokenizer.chat_template (or sibling file if present)
-//   trunk-NN.safetensors  all non-expert tensors of trunk blocks 0..77 + token_embd, output, output_norm
+//   trunk-NN.safetensors  active non-expert tensors of trunk blocks 0..77 + token_embd, output, output_norm
 //                         (matrices BF16, 1-D norms/biases F32; block 78 MTP is skipped)
 //   native/XIQ.json       manifest of routed experts for trunk MoE layers 3..77 (IQ1_M, IQ2_XXS, IQ3_XXS, IQ4_XS, ...)
 //   SOURCE.txt            shard sizes, mtimes, and header hashes
@@ -23,7 +23,9 @@
 #include <stdexcept>
 #include <thread>
 
+#include "../../src/arch/glm_dsa/gguf.hpp"
 #include "bake.hpp"
+#include "xenithium/arch/glm_dsa/arch.hpp"
 #include "xenithium/model/gguf.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -32,6 +34,7 @@ namespace xenithium::bake {
 namespace {
 
 namespace fs = std::filesystem;
+using glm_dsa::Planned;
 using json::Value;
 using model::GgmlType;
 using model::GgufModel;
@@ -129,12 +132,34 @@ void convert_rows(const GgufModel &g, const GgufTensor &t, bool f32, int64_t r0,
   }
 }
 
-struct Planned {
-  const GgufModel *src;
-  const GgufTensor *t;
-  bool f32;
-  uint64_t bytes;
-};
+}  // namespace
+
+std::string glm_dsa::trunk_header(const std::vector<const Planned *> &file) {
+  Value h = Value::object();
+  Value meta = Value::object();
+  meta.set("format", Value::string("pt"));
+  meta.set("source", Value::string("gguf"));
+  h.set("__metadata__", std::move(meta));
+  uint64_t off = 0;
+  for (const Planned *p : file) {
+    Value e = Value::object();
+    e.set("dtype", Value::string(p->f32 ? "F32" : "BF16"));
+    Value sh = Value::array();
+    for (size_t d = p->t->dims.size(); d-- > 0;) sh.push(Value::integer(p->t->dims[d]));
+    e.set("shape", std::move(sh));
+    Value o = Value::array();
+    o.push(Value::integer(static_cast<int64_t>(off)));
+    o.push(Value::integer(static_cast<int64_t>(off + p->bytes)));
+    e.set("data_offsets", std::move(o));
+    h.set(p->t->name, std::move(e));
+    off += p->bytes;
+  }
+  std::string hs = json::dump(h);
+  while (hs.size() % 8) hs += ' ';
+  return hs;
+}
+
+namespace {
 
 void write_trunk(const std::string &out, const std::vector<Planned> &all, uint64_t per_file, int threads) {
   std::vector<std::vector<const Planned *>> files(1);
@@ -148,27 +173,7 @@ void write_trunk(const std::string &out, const std::vector<Planned> &all, uint64
     char name[64];
     std::snprintf(name, sizeof name, "trunk-%02zu.safetensors", fi);
     const std::string path = out + "/" + name, part = path + ".part";
-    Value h = Value::object();
-    Value meta = Value::object();
-    meta.set("format", Value::string("pt"));
-    meta.set("source", Value::string("gguf"));
-    h.set("__metadata__", std::move(meta));
-    uint64_t off = 0;
-    for (const Planned *p : files[fi]) {
-      Value e = Value::object();
-      e.set("dtype", Value::string(p->f32 ? "F32" : "BF16"));
-      Value sh = Value::array();
-      for (size_t d = p->t->dims.size(); d-- > 0;) sh.push(Value::integer(p->t->dims[d]));
-      e.set("shape", std::move(sh));
-      Value o = Value::array();
-      o.push(Value::integer(static_cast<int64_t>(off)));
-      o.push(Value::integer(static_cast<int64_t>(off + p->bytes)));
-      e.set("data_offsets", std::move(o));
-      h.set(p->t->name, std::move(e));
-      off += p->bytes;
-    }
-    std::string hs = json::dump(h);
-    while (hs.size() % 8) hs += ' ';
+    const std::string hs = glm_dsa::trunk_header(files[fi]);
     const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) throw std::runtime_error("cannot write " + part);
     const uint64_t hl = hs.size();
@@ -217,13 +222,21 @@ Value make_config(const GgufModel &g, int trunk_layers) {
   if (A != "glm-dsa.") throw std::runtime_error("general.architecture is " + A + " (expected glm-dsa)");
   const int64_t gating = g.get_int(A + "expert_gating_func", 2);
   if (gating != 2) throw std::runtime_error("expert_gating_func is " + std::to_string(gating) + " (expected 2 = sigmoid)");
-  const int64_t ctx_train = g.get_int(A + "context_length", 1048576);
+  if (g.get_int(A + "expert_weights_norm", 0) != 1 || g.get_int(A + "expert_group_count", 1) != 1 ||
+      g.get_int(A + "expert_group_used_count", 1) != 1)
+    throw std::runtime_error("glm-dsa requires normalized expert weights and one expert group");
+  if (g.get_int(A + "attention.head_count_kv") != 1 ||
+      g.get_int(A + "attention.key_length") != g.get_int(A + "attention.kv_lora_rank") + g.get_int(A + "rope.dimension_count") ||
+      g.get_int(A + "attention.value_length") != g.get_int(A + "attention.kv_lora_rank"))
+    throw std::runtime_error("glm-dsa requires one latent KV head with RoPE in its key");
+  const int64_t ctx_train = g.get_int(A + "context_length");
   Value c = Value::object();
   auto I = [&](const char *k, int64_t v) { c.set(k, Value::integer(v)); };
   auto F = [&](const char *k, double v) { c.set(k, float_value(v)); };
   c.set("model_type", Value::string("glm_dsa"));
   I("hidden_size", g.get_int(A + "embedding_length"));
-  I("vocab_size", g.get_int(A + "vocab_size", static_cast<int64_t>(g.get_strs("tokenizer.ggml.tokens").size())));
+  I("vocab_size", g.get(A + "vocab_size") ? g.get_int(A + "vocab_size")
+                                          : static_cast<int64_t>(g.get_strs("tokenizer.ggml.tokens").size()));
   I("num_hidden_layers", trunk_layers);
   I("first_k_dense_replace", g.get_int(A + "leading_dense_block_count", 0));
   I("intermediate_size", g.get_int(A + "feed_forward_length"));
@@ -231,10 +244,10 @@ Value make_config(const GgufModel &g, int trunk_layers) {
   I("num_experts_per_tok", g.get_int(A + "expert_used_count"));
   I("moe_intermediate_size", g.get_int(A + "expert_feed_forward_length"));
   I("n_shared_experts", g.get_int(A + "expert_shared_count"));
-  F("routed_scaling_factor", g.get_num(A + "expert_weights_scale", 2.5));
+  F("routed_scaling_factor", g.get_num(A + "expert_weights_scale"));
   F("router_norm_floor", 6.103515625e-5);  // llama.cpp build_moe_ffn sigmoid norm clamp
   F("rms_norm_eps", g.get_num(A + "attention.layer_norm_rms_epsilon"));
-  F("layer_norm_eps", g.get_num(A + "attention.layer_norm_epsilon", 1e-6));
+  F("layer_norm_eps", g.get_num(A + "attention.layer_norm_epsilon", 0));
   I("num_attention_heads", g.get_int(A + "attention.head_count"));
   I("q_lora_rank", g.get_int(A + "attention.q_lora_rank"));
   I("kv_lora_rank", g.get_int(A + "attention.kv_lora_rank"));
@@ -247,18 +260,14 @@ Value make_config(const GgufModel &g, int trunk_layers) {
   I("index_head_dim", g.get_int(A + "attention.indexer.key_length"));
   I("index_topk", g.get_int(A + "attention.indexer.top_k"));
 
-  // Indexer full/shared schedule: read glm-dsa.attention.indexer.types when present, else GLM-5.2/5.3 default.
-  Value idx_types = Value::array();
-  if (const auto *v = g.get(A + "attention.indexer.types"); v && v->kind == model::GgufValue::array &&
-                                                             static_cast<int>(v->ints.size()) >= trunk_layers) {
-    for (int l = 0; l < trunk_layers; ++l) idx_types.push(Value::integer(v->ints[static_cast<size_t>(l)] ? 1 : 0));
-  } else {
-    for (int l = 0; l < trunk_layers; ++l) {
-      const bool full = ctx_train < 1048576 || l < 2 || (l - 2) % 4 == 0;
-      idx_types.push(Value::integer(full ? 1 : 0));
-    }
+  // If omitted, Config uses the llama.cpp schedule for the training context.
+  if (g.get(A + "attention.indexer.types")) {
+    const auto &types = g.get_ints(A + "attention.indexer.types");
+    if (static_cast<int>(types.size()) < trunk_layers) throw std::runtime_error("short attention.indexer.types array");
+    Value idx_types = Value::array();
+    for (int l = 0; l < trunk_layers; ++l) idx_types.push(Value::integer(types[static_cast<size_t>(l)]));
+    c.set("indexer_types", std::move(idx_types));
   }
-  c.set("indexer_types", std::move(idx_types));
 
   I("bos_token_id", g.get_int("tokenizer.ggml.bos_token_id"));
   I("eos_token_id", g.get_int("tokenizer.ggml.eos_token_id"));
@@ -267,8 +276,10 @@ Value make_config(const GgufModel &g, int trunk_layers) {
   return c;
 }
 
+}  // namespace
+
 // Hugging Face tokenizer.json for GLM-4/GLM-5 byte-level BPE (matches gguf_pack.cpp).
-std::string make_tokenizer(const GgufModel &g) {
+std::string glm_dsa::make_tokenizer(const GgufModel &g) {
   if (g.get_str("tokenizer.ggml.model") != "gpt2") throw std::runtime_error("tokenizer.ggml.model is not gpt2");
   const std::string pre = g.get_str("tokenizer.ggml.pre");
   if (pre != "glm4" && pre != "glm5") throw std::runtime_error("tokenizer.ggml.pre is " + pre + " (expected glm4)");
@@ -319,22 +330,7 @@ std::string make_tokenizer(const GgufModel &g) {
   return s;
 }
 
-const char *iq_name(GgmlType t) {
-  switch (t) {
-    case GgmlType::iq1_m: return "iq1_m";
-    case GgmlType::iq1_s: return "iq1_s";
-    case GgmlType::iq2_xxs: return "iq2_xxs";
-    case GgmlType::iq2_xs: return "iq2_xs";
-    case GgmlType::iq2_s: return "iq2_s";
-    case GgmlType::iq3_xxs: return "iq3_xxs";
-    case GgmlType::iq3_s: return "iq3_s";
-    case GgmlType::iq4_xs: return "iq4_xs";
-    case GgmlType::q4_k: return "q4_k";
-    case GgmlType::q6_k: return "q6_k";
-    default: break;
-  }
-  throw std::runtime_error(std::string("routed experts of type ") + model::ggml_type_name(t) + " are not an XIQ type of this pack");
-}
+namespace {
 
 std::string make_xiq(const GgufModel &g, int trunk_layers) {
   const std::string A = g.get_str("general.architecture") + ".";
@@ -358,8 +354,16 @@ std::string make_xiq(const GgufModel &g, int trunk_layers) {
     Value e = Value::object();
     e.set("m", Value::integer(l - first));
     e.set("layer", Value::integer(l));
-    e.set("gu", Value::string(iq_name(G.type)));
-    e.set("dn", Value::string(iq_name(D.type)));
+    // The gate/up and down kernels support different type sets in moe_iq.cpp.
+    const auto gu = G.type, dn = D.type;
+    if (gu != GgmlType::iq1_m && gu != GgmlType::iq1_s && gu != GgmlType::iq2_xxs && gu != GgmlType::iq2_xs &&
+        gu != GgmlType::iq2_s && gu != GgmlType::iq3_s && gu != GgmlType::iq4_xs && gu != GgmlType::q4_k)
+      throw std::runtime_error(P + "gate_exps: no device kernel for " + model::ggml_type_name(gu));
+    if (dn != GgmlType::iq1_m && dn != GgmlType::iq1_s && dn != GgmlType::iq2_xxs && dn != GgmlType::iq2_xs &&
+        dn != GgmlType::iq3_xxs && dn != GgmlType::iq4_xs && dn != GgmlType::q4_k && dn != GgmlType::q6_k)
+      throw std::runtime_error(P + "down_exps: no device kernel for " + model::ggml_type_name(dn));
+    e.set("gu", Value::string(model::ggml_type_name(gu)));
+    e.set("dn", Value::string(model::ggml_type_name(dn)));
     for (const auto &[key, t] : {std::pair<const char *, const GgufTensor *>{"gate", &G}, {"up", &U}, {"down", &D}}) {
       Value r = Value::object();
       r.set("file", Value::string(g.shards()[t->shard].path));
@@ -396,6 +400,31 @@ void source_lines(const GgufModel &g, const char *role, std::string &out) {
 
 }  // namespace
 
+glm_dsa::Plan glm_dsa::plan_gguf(const GgufModel &g, const GgufModel &dg, const std::string &selection) {
+  const std::string A = g.get_str("general.architecture") + ".";
+  if (A != "glm-dsa.") throw std::runtime_error("general.architecture is " + A + " (expected glm-dsa)");
+  const int blocks = static_cast<int>(g.get_int(A + "block_count"));
+  const int mtp = static_cast<int>(g.get_int(A + "nextn_predict_layers", 0));
+  const int trunk_layers = blocks - mtp;
+  if (mtp < 0 || trunk_layers < 1) throw std::runtime_error("invalid trunk layer count " + std::to_string(trunk_layers));
+  const auto layers = parse_layers(selection, trunk_layers);
+  Plan plan;
+  plan.config = make_config(g, trunk_layers);
+  const auto cfg = arch::glm_dsa::Config::from_text(plan.config);
+  plan.xiq = make_xiq(g, trunk_layers);
+  for (const GgufTensor &t : g.tensors()) {
+    const int b = block_of(t.name);
+    if (is_expert(t.name) || b >= trunk_layers || (b >= 0 && !layers.count(b))) continue;
+    if (b >= 0 && !cfg.is_indexer_full(b) && t.name.find(".indexer.") != std::string::npos) continue;
+    const GgufTensor *dt = dg.find(t.name);
+    if (!dt) throw std::runtime_error("--dense-from has no tensor " + t.name);
+    if (dt->dims != t.dims) throw std::runtime_error("--dense-from: " + t.name + " has different dims");
+    const bool f32 = keep_f32(*dt);
+    plan.trunk.push_back({&dg, dt, f32, static_cast<uint64_t>(dt->numel()) * (f32 ? 4 : 2)});
+  }
+  return plan;
+}
+
 int cmd_gguf_pack_glmdsa(const Args &a) {
   const std::string src = a.str("gguf"), out = a.str("out"), dense_from = a.str("dense-from");
   if (src.empty() || out.empty()) throw std::runtime_error("--gguf DIR_OR_SHARD1.gguf and --out DIR are required");
@@ -405,40 +434,24 @@ int cmd_gguf_pack_glmdsa(const Args &a) {
   const auto t0 = std::chrono::steady_clock::now();
 
   const GgufModel g = GgufModel::open(src);
-  const std::string A = g.get_str("general.architecture") + ".";
-  if (A != "glm-dsa.") throw std::runtime_error("general.architecture is " + A + " (expected glm-dsa)");
-  const int blocks = static_cast<int>(g.get_int(A + "block_count"));
-  const int mtp = static_cast<int>(g.get_int(A + "nextn_predict_layers", 0));
-  const int trunk_layers = blocks - mtp;
-  if (trunk_layers < 1) throw std::runtime_error("invalid trunk layer count " + std::to_string(trunk_layers));
-  const std::set<int> layers = parse_layers(a.str("layers"), trunk_layers);
-
   GgufModel dense_model;
   if (!dense_from.empty()) dense_model = GgufModel::open(dense_from);
   const GgufModel &dg = dense_from.empty() ? g : dense_model;
 
-  const Value config = make_config(g, trunk_layers);
-
-  std::vector<Planned> plan;
+  const auto plan = glm_dsa::plan_gguf(g, dg, a.str("layers"));
+  const int trunk_layers = static_cast<int>(model::ModelConfig::need_int(plan.config, "num_hidden_layers"));
+  const int mtp = static_cast<int>(g.get_int("glm-dsa.nextn_predict_layers", 0));
   uint64_t total = 0, read = 0;
-  for (const GgufTensor &t : g.tensors()) {
-    const int b = block_of(t.name);
-    if (is_expert(t.name) || b >= trunk_layers || (b >= 0 && !layers.count(b))) continue;
-    const GgufTensor *dt = dg.find(t.name);
-    if (!dt) throw std::runtime_error("--dense-from has no tensor " + t.name);
-    if (dt->dims != t.dims) throw std::runtime_error("--dense-from: " + t.name + " has different dims");
-    Planned p{&dg, dt, keep_f32(*dt), 0};
-    p.bytes = static_cast<uint64_t>(dt->numel()) * (p.f32 ? 4 : 2);
+  for (const auto &p : plan.trunk) {
     total += p.bytes;
-    read += dt->bytes;
-    plan.push_back(p);
+    read += p.t->bytes;
   }
 
   fs::path at = fs::absolute(out);
   while (!fs::exists(at) && at.has_parent_path() && at != at.parent_path()) at = at.parent_path();
   const auto free_bytes = fs::space(at).available;
   std::printf("gguf-pack-glmdsa: %d trunk layers (skip %d MTP), %zu tensors, %.2f GB read, %.2f GB to write, %.1f GB free\n",
-              trunk_layers, mtp, plan.size(), static_cast<double>(read) / 1e9, static_cast<double>(total) / 1e9,
+              trunk_layers, mtp, plan.trunk.size(), static_cast<double>(read) / 1e9, static_cast<double>(total) / 1e9,
               static_cast<double>(free_bytes) / 1e9);
   const bool room = total + (50ull << 30) <= free_bytes;
   std::fflush(stdout);
@@ -449,13 +462,13 @@ int cmd_gguf_pack_glmdsa(const Args &a) {
   if (!room) throw std::runtime_error("not enough free space: the pack must leave 50 GiB free");
 
   fs::create_directories(out + "/native");
-  write_text(out + "/config.json", json::dump(config, json::Style::python) + "\n");
-  write_text(out + "/tokenizer.json", make_tokenizer(g));
+  write_text(out + "/config.json", json::dump(plan.config, json::Style::python) + "\n");
+  write_text(out + "/tokenizer.json", glm_dsa::make_tokenizer(g));
   const fs::path tmpl = fs::path(g.shards()[0].path).parent_path() / "chat_template.jinja";
   if (fs::exists(tmpl)) fs::copy_file(tmpl, out + "/chat_template.jinja", fs::copy_options::overwrite_existing);
   else write_text(out + "/chat_template.jinja", g.get_str("tokenizer.chat_template"));
-  write_text(out + "/native/XIQ.json", make_xiq(g, trunk_layers));
-  write_trunk(out, plan, per_file, threads);
+  write_text(out + "/native/XIQ.json", plan.xiq);
+  write_trunk(out, plan.trunk, per_file, threads);
 
   std::string s = "xenithium-bake gguf-pack-glmdsa\n";
   s += "layers " + (a.str("layers").empty() ? ("0-" + std::to_string(trunk_layers - 1)) : a.str("layers")) + "\n";

@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/load/dense_layout.hpp"
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::arch::glm_dsa {
@@ -108,16 +109,20 @@ MlaDsaDims Config::mla_dims() const {
 }
 
 Config Config::parse(const ModelConfig &mc) {
-  const json::Value &t = mc.text();
-  Config c;
   if (mc.model_type() != "glm_dsa" && mc.model_type() != "glm-dsa")
     invariant("model_type '" + mc.model_type() + "' (want glm_dsa or glm-dsa)");
+  return from_text(mc.text());
+}
+
+Config Config::from_text(const json::Value &t) {
+  Config c;
   auto I = [&](const char *key) { return as_int(ModelConfig::need_int(t, key), key); };
   c.hidden = I("hidden_size");
   c.vocab = ModelConfig::need_int(t, "vocab_size");
   c.layers = I("num_hidden_layers");
   c.rms_eps = ModelConfig::need_num(t, "rms_norm_eps");
-  c.idx_ln_eps = ModelConfig::num_or(t, "layer_norm_eps", 1e-6);
+  // llama.cpp glm-dsa initializes only f_norm_rms_eps. LLM_NORM uses f_norm_eps, which remains zero.
+  c.idx_ln_eps = ModelConfig::num_or(t, "layer_norm_eps", 0);
   c.dense_layers = I("first_k_dense_replace");
   c.inter = I("intermediate_size");
   c.experts = I("n_routed_experts");
@@ -142,11 +147,16 @@ Config Config::parse(const ModelConfig &mc) {
   c.eot = ModelConfig::int_or(t, "eot_token_id", -1);
   c.eom = ModelConfig::int_or(t, "eom_token_id", -1);
 
-  if (const json::Value *it = t.get("indexer_types"); it && it->is_array()) {
+  if (const json::Value *it = t.get("indexer_types")) {
+    if (!it->is_array()) invariant("indexer_types must be an array");
     if (static_cast<int>(it->arr.size()) != c.layers)
       invariant("indexer_types length " + std::to_string(it->arr.size()) + " differs from num_hidden_layers " + std::to_string(c.layers));
     c.indexer_full.reserve(static_cast<size_t>(c.layers));
-    for (const json::Value &v : it->arr) c.indexer_full.push_back(v.is_number() ? v.num != 0 : (v.is_bool() ? v.b : false));
+    for (const json::Value &v : it->arr) {
+      if (v.is_bool()) c.indexer_full.push_back(v.b);
+      else if (v.is_number() && (v.num == 0 || v.num == 1)) c.indexer_full.push_back(v.num != 0);
+      else invariant("indexer_types entries must be boolean or 0/1");
+    }
   } else {
     c.indexer_full.resize(static_cast<size_t>(c.layers));
     for (int l = 0; l < c.layers; ++l) c.indexer_full[static_cast<size_t>(l)] = default_indexer_full(l, c.max_position_embeddings);
@@ -158,24 +168,20 @@ Config Config::parse(const ModelConfig &mc) {
   if (c.dense_layers < 0 || c.dense_layers >= c.layers) invariant("first_k_dense_replace out of range");
   if (c.hidden <= 0 || c.hidden % 256) invariant("hidden_size " + std::to_string(c.hidden) + " must be a multiple of 256");
   if (c.vocab <= 0 || c.vocab % 16) invariant("vocab_size " + std::to_string(c.vocab) + " must be a positive multiple of 16");
-  if (!(c.rms_eps > 0) || !(c.idx_ln_eps > 0)) invariant("norm eps must be > 0");
+  if (!(c.rms_eps > 0) || !(c.idx_ln_eps >= 0)) invariant("rms_norm_eps must be positive and layer_norm_eps nonnegative");
   if (c.dense_layers > 0 && (c.inter <= 0 || c.inter % 128)) invariant("intermediate_size must be a multiple of 128");
   if (c.moe_inter <= 0 || c.moe_inter % 256) invariant("moe_intermediate_size must be a multiple of 256");
   if (c.experts < 1 || c.experts > kMaxExperts) invariant("n_routed_experts out of range 1..1024");
   if (c.topk < 1 || c.topk > kMaxTopk || c.topk > c.experts) invariant("num_experts_per_tok out of range");
   if (c.shared_experts != 1) invariant("n_shared_experts must be 1");
   if (!(c.route_scale > 0) || !(c.route_floor > 0)) invariant("router scale and floor must be > 0");
-  if (c.heads < 2 || c.heads % 2) invariant("num_attention_heads must be a positive even count");
+  if (c.heads < 8 || c.heads % 8) invariant("num_attention_heads must be a positive multiple of 8");
   if (c.q_rank <= 0 || c.q_rank % 16) invariant("q_lora_rank must be a multiple of 16");
-  if (c.latent <= 0 || c.latent % 16) invariant("kv_lora_rank must be a multiple of 16");
-  if (c.qk_dim <= 0 || c.qk_dim % 16 || c.v_dim <= 0 || c.v_dim % 16) invariant("qk_head_dim and v_head_dim must be multiples of 16");
-  if (c.rope_dims <= 0 || c.rope_dims % 16 || c.rope_dims >= c.qk_dim || c.rope_dims > c.idx_dim)
-    invariant("rope_dims must be a positive multiple of 16 smaller than qk_head_dim and <= index_head_dim");
+  if (c.latent != 512 || c.qk_dim != 256 || c.v_dim != 256 || c.rope_dims != 64)
+    invariant("the MLA kernel requires KV rank 512, QK and V widths 256, and 64 RoPE dimensions");
   if (!(c.rope_base > 0)) invariant("rope_base must be > 0");
-  if (c.idx_heads < 1 || c.idx_heads % 16) invariant("index_n_heads must be a positive multiple of 16");
-  if (c.idx_dim <= 0 || (c.idx_dim & (c.idx_dim - 1)) != 0 || c.idx_dim < 16)
-    invariant("index_head_dim must be a power of 2 >= 16 (Walsh-Hadamard)");
-  if (c.idx_topk < 1) invariant("index_topk must be >= 1");
+  if (c.idx_heads != 32 || c.idx_dim != 128 || c.idx_topk < 1 || c.idx_topk > 2048)
+    invariant("the indexer requires 32 heads of width 128 and top-k in 1..2048");
   if (c.bos < 0 || c.bos >= c.vocab || c.eos < 0 || c.eos >= c.vocab) invariant("bos_token_id / eos_token_id outside vocab");
   return c;
 }
@@ -217,7 +223,29 @@ std::vector<LayerTypes> read_layer_types(const std::string &dir, int moe_layers)
   return out;
 }
 
+int64_t expert_bytes_per_card(const Config &c, const std::string &dir, int cards) {
+  if (c.moe_layers() == 0) return 0;
+  if (!kernels::iq_tp_split_ok(c.moe_inter, cards)) invariant("expert width does not split over the cards");
+  int64_t bytes = 0;
+  for (const auto &t : read_layer_types(dir, c.moe_layers())) {
+    const auto layout = kernels::iq_tp_layout(c.hidden, c.moe_inter, cards, parse_iq_type(t.gu), parse_iq_type(t.dn));
+    bytes += static_cast<int64_t>(layout.stride) * c.experts;
+  }
+  return bytes;
+}
+
+namespace {
+
+void check_split(const Config &c, int cards) {
+  if (cards != 2 && cards != 4 && cards != 8) invariant("TP must be 2, 4 or 8");
+  if (c.heads % (8 * cards) || c.inter % (16 * cards) || c.vocab % (16 * cards) || !kernels::iq_tp_split_ok(c.moe_inter, cards))
+    invariant("each rank needs whole groups of 8 heads and complete FFN, vocabulary and expert tiles");
+}
+
+}  // namespace
+
 std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoint &ck, const model::DeployParams &p) {
+  check_split(c, p.cards);
   using S = model::DenseSpec;
   std::vector<S> out;
   const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
@@ -239,7 +267,7 @@ std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoin
   };
   const auto R = S::Split::replicate, ROWS = S::Split::rows, COLS = S::Split::cols;
   const auto RAW = S::Store::raw, BF = S::Store::bf16;
-  add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
+  add("token_embd.weight", p.embed_on_host ? S::Split::host : R, RAW, Component::embedding, -1);
   add("output.weight", ROWS, mat, Component::lm_head, -1);
   add("output_norm.weight", R, RAW, Component::norm, -1);
   for (int l = 0; l < c.layers; ++l) {
@@ -288,8 +316,6 @@ class GlmDsa final : public model::Arch {
   explicit GlmDsa(Config c) : c_(std::move(c)) {}
 
   std::string_view id() const override { return "glm_dsa"; }
-  // Reuses GLM-5.3 chat template ([gMASK]<sop>, Reasoning Effort, GLM-4.7 tool calls, --thinking off).
-  std::string_view chat_format() const override { return "glm53"; }
 
   std::string describe() const override {
     std::ostringstream o;
@@ -427,79 +453,44 @@ class GlmDsa final : public model::Arch {
 
   model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     const int C = p.cards;
-    if (C < 1 || c_.heads % C || c_.inter % C || c_.vocab % (16 * C) || !kernels::iq_tp_split_ok(c_.moe_inter, C))
-      throw std::runtime_error("glm_dsa budget: head / inner / vocab counts do not split over " + std::to_string(C) + " cards");
+    if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("glm_dsa budget: KV cache must use bf16");
     if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
     if (p.drafter) throw std::runtime_error("glm_dsa budget: MTP block is not loaded in this build");
 
-    const double Cd = C, db = p.dense_bytes;
-    auto dense = [&](double rows, double cols, double split) { return rows * cols * db / split + (db == 1 ? rows / split * 4 : 0); };
-    auto bf16 = [&](double rows, double cols, double split) { return rows * cols * 2 / split; };
-    auto f32 = [&](double n, double split) { return n * 4 / split; };
-
+    if (p.kv_shard == model::DeployParams::KvShard::tokens)
+      throw std::runtime_error("glm_dsa budget: each rank holds every token's latent");
     model::Budget b;
-    auto row = [&](std::string name, double resident, double step, std::string note) {
-      b.rows.push_back({std::move(name), resident, step, std::move(note)});
-    };
-    const double H = c_.hidden;
-    const int L = c_.layers, M = c_.moe_layers(), D = c_.dense_layers, FI = c_.full_indexer_layers();
-
-    if (p.embed_on_host) row("embedding", 0, 0, "host table (bf16 rows)");
-    else row("embedding", bf16(static_cast<double>(c_.vocab), H, 1), 0, "replicated bf16 table");
-    {
-      const double lm = dense(static_cast<double>(c_.vocab), H, Cd);
-      row("lm_head", lm, lm, "vocab rows split");
+    const int L = c_.layers, M = c_.moe_layers(), FI = c_.full_indexer_layers();
+    // The loader aligns data and int8 scales separately. In a column split each rank needs all row scales.
+    const auto plan = dense_plan(ck, p);
+    std::map<Component, model::BudgetRow> weights;
+    for (const auto &s : load::dense_slices(ck, plan, C)) {
+      if (s.card != 0) continue;
+      const auto &sp = plan[s.spec];
+      auto &r = weights[sp.comp];
+      r.name = model::component_name(sp.comp);
+      if (sp.split == model::DenseSpec::Split::host) {
+        r.note = "host embedding table";
+        continue;
+      }
+      r.resident_bytes += static_cast<double>(s.bytes);
+      r.step_bytes += sp.comp == Component::embedding ? 2.0 * c_.hidden * p.seqs : static_cast<double>(s.payload);
     }
-    {
-      const double Q = c_.q_width(), V = c_.v_width(), R = c_.q_rank, K = c_.latent, DN = c_.qk_nope(), DV = c_.v_dim, KVA = c_.kv_a_width();
-      const double per_mla = dense(R + KVA, H, 1) + dense(Q, R, Cd) + bf16(c_.heads * K, DN, Cd) + bf16(c_.heads * DV, K, Cd) +
-                             dense(H, V, Cd) + f32(R + K, 1);
-      const double per_idx = bf16(c_.idx_heads * c_.idx_dim, R, 1) + bf16(c_.idx_dim + c_.idx_heads, H, 1) + f32(2 * c_.idx_dim, 1);
-      const double tot = per_mla * L + per_idx * FI;
-      row("attention (MLA x" + std::to_string(L) + " + full DSA x" + std::to_string(FI) + ")", tot, tot,
-          "q/k_b/v_b/o split by head; q_a|kv_a and full indexers replicated");
-    }
-    if (D > 0) {
-      const double per = dense(2.0 * c_.inter, H, Cd) + dense(H, c_.inter, Cd);
-      row("dense FFN x" + std::to_string(D), per * D, per * D, "inner columns split");
-    }
-    {
-      const double per = bf16(c_.experts, H, 1) + f32(c_.experts, 1);
-      row("router x" + std::to_string(M), per * M, per * M, "replicated bf16 + exp_probs_b");
-    }
-    {
-      const double S = c_.shared_inter(), per = dense(2 * S, H, Cd) + dense(H, S, Cd);
-      row("shared expert x" + std::to_string(M), per * M, per * M, "inner columns split");
-    }
-    {
-      const double norms = f32((2.0 * L + 1) * H, 1);
-      row("norms", norms, norms, "replicated fp32");
-    }
+    for (auto &[_, r] : weights) b.rows.push_back(std::move(r));
 
     const double kv_tok = static_cast<double>(slot_state_bytes(c_, 1));
     b.kv_bytes_per_token = kv_tok;
     {
       const double ctx = static_cast<double>(p.context);
-      const double tokens = p.kv_tokens > 0 ? static_cast<double>(p.kv_tokens) : ctx * p.seqs;
+      // Each slot has its own 64-token-aligned cache. There is no shared token pool.
+      const double tokens = std::max(1.0, std::ceil(ctx / 64)) * 64 * p.seqs;
       const double attended = std::min(ctx, static_cast<double>(c_.idx_topk));
       const double step = (L * attended * c_.kv_a_width() * 2.0 + FI * ctx * c_.idx_dim * 2.0) * p.seqs;
-      row("MLA + DSA cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot)", kv_tok * tokens, step,
-          std::to_string(L) + " MLA bf16 caches + " + std::to_string(FI) + " full indexer bf16 caches");
+      b.rows.push_back({"MLA + DSA cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot)", kv_tok * tokens, step,
+          std::to_string(L) + " MLA bf16 caches + " + std::to_string(FI) + " full indexer bf16 caches"});
     }
 
-    double expert_total = 0;
-    std::vector<LayerTypes> lt;
-    try {
-      lt = read_layer_types(ck.dir(), M);
-    } catch (...) {
-      // Fallback estimate (UD-IQ1_M mix: IQ1_M gate/up, IQ3_XXS down) when XIQ.json is absent.
-      lt.assign(static_cast<size_t>(M), {"iq1_m", "iq3_xxs"});
-    }
-    for (int m = 0; m < M; ++m) {
-      const auto gu = parse_iq_type(lt[static_cast<size_t>(m)].gu);
-      const auto dn = parse_iq_type(lt[static_cast<size_t>(m)].dn);
-      expert_total += static_cast<double>(kernels::iq_tp_layout(c_.hidden, c_.moe_inter, C, gu, dn).stride) * c_.experts;
-    }
+    const double expert_total = static_cast<double>(expert_bytes_per_card(c_, ck.dir(), C));
     b.experts_per_card = static_cast<int64_t>(M) * c_.experts;
     b.expert_bytes = expert_total / static_cast<double>(b.experts_per_card);
     b.unique_experts = p.unique_experts > 0
@@ -527,7 +518,11 @@ settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "glm_dsa";
   using C = settings::Capability;
-  p.has = {C::moe_runtime_cards, C::expert_tiering};
+  p.has = {C::moe_runtime_cards, C::step_graphs};
+  p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = 16},
+              {.key = "XEN_STEP_ROWS", .hi = 32},
+              {.key = "XEN_Q38_TP", .without = {"1"}, .why = "glm_dsa requires TP2, TP4 or TP8"}};
+  p.refuses_unread = {{.key = "XEN_MOE_CPU", .why = "glm_dsa keeps all experts in VRAM"}};
   p.setup_key = "XEN_Q38_TP";
   return p;
 }

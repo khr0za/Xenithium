@@ -8,6 +8,7 @@
 #include "xenithium/text/jinja.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "chat/chat_internal.hpp"
+#include "../arch/glm_dsa/chat.hpp"
 
 namespace xenithium::text {
 
@@ -41,8 +42,9 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "flint") return make_chat_format(ChatTemplate::flint);
   // Qwen4 (model_type qwen4_moe, served by arch qwen38): its Python encoder, segment-wise
   if (format_id == "qwen4") return make_chat_format(ChatTemplate::qwen4);
-  // GLM-5.3-Flash / GLM-5.3 (glm_dsa): [gMASK]<sop> + role markers, GLM-4.7-style tool calls, --thinking off
-  if (format_id == "glm53" || format_id == "glm_dsa" || format_id == "glm-dsa") return make_glm53_chat_format();
+  // GLM-5.3-Flash: [gMASK]<sop> + role markers, reasoning always open, GLM-4.7-style tool calls
+  if (format_id == "glm53") return make_glm53_chat_format();
+  if (format_id == "glm_dsa" || format_id == "glm-dsa") return std::make_unique<arch::glm_dsa::Chat>(make_glm53_chat_format());
   // DeepSeek-V4.1-Flash: its chat_template.jinja through the Jinja interpreter, DSML tool calls, <think> reasoning
   if (format_id == "deepseek41") return make_deepseek41_chat_format();
   // Inkling 2 Mini: the pack's chat_template.jinja through the Jinja interpreter, <think> reasoning + XML tool calls
@@ -51,6 +53,10 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
 }
 
 std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const std::string &model_dir, std::string_view source, std::string *note) {
+  if (format_id == "glm_dsa" || format_id == "glm-dsa") {
+    auto format = open_chat_format("glm53", model_dir, source, note);
+    return format ? std::make_unique<arch::glm_dsa::Chat>(std::move(format)) : nullptr;
+  }
   auto base = open_chat_format(format_id);
   auto say = [&](const std::string &s) {
     if (note) *note = s;

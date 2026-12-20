@@ -1,8 +1,11 @@
 #include "attn.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
+#include <sycl/ext/intel/esimd.hpp>
+
+#include "../../kernels/attention/topk_wg.hpp"
 
 namespace xenithium::arch::glm_dsa {
 
@@ -11,13 +14,9 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
 
-// Normal paired RoPE (LLAMA_ROPE_TYPE_NORM): rotates consecutive pairs (2*i, 2*i+1) for i < rope_dims/2.
-inline void apply_rope_pair(float x0, float x1, int pos, float inv_f, float &y0, float &y1) {
-  const float ang = static_cast<float>(pos) * inv_f;
-  const float cs = sycl::cos(ang), sn = sycl::sin(ang);
-  y0 = x0 * cs - x1 * sn;
-  y1 = x0 * sn + x1 * cs;
-}
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = esimd::xmx;
+using namespace mla;
 
 class GlmDsaPrepK;
 sycl::event launch_prep(sycl::queue &q, const MlaDsaDims &d, int rows, const MlaDsaWeights &w, const float *inv_freq,
@@ -56,46 +55,10 @@ sycl::event launch_prep(sycl::queue &q, const MlaDsaDims &d, int rows, const Mla
           const float *kpe = kv + K;
           for (int p = lid; p < RD / 2; p += kWg) {
             float y0, y1;
-            apply_rope_pair(kpe[2 * p], kpe[2 * p + 1], srw.pos, inv_freq[p], y0, y1);
+            rotate(kpe[2 * p], kpe[2 * p + 1], srw.pos, inv_freq[p], y0, y1);
             dst[K + 2 * p] = bf16(y0);
             dst[K + 2 * p + 1] = bf16(y1);
           }
-        }
-      });
-}
-
-// Per (row, head): absorb q_nope [192] via Wkb[h][512][192] -> q_abs[0..511], and RoPE q_pe [64] -> q_abs[512..575].
-class GlmDsaAbsorbRopeK;
-sycl::event launch_absorb_rope(sycl::queue &q, const MlaDsaDims &d, int hq, int rows, const MlaDsaWeights &w,
-                               const float *inv_freq, const MlaDsaStep &st, const MlaDsaScratch &sc) {
-  const int K = d.latent, DN = d.qk_nope(), RD = d.rope_dims, D = d.qk_dim, KVA = K + RD;
-  const int rstride = st.stride, seg_rows = st.seg_rows;
-  const float *yq = sc.yq;
-  const bf16 *kb = w.kb;
-  const int32_t *rec = st.seg;
-  bf16 *qabs = sc.qabs;
-  constexpr int kWg = 128;
-  return q.parallel_for<GlmDsaAbsorbRopeK>(
-      sycl::nd_range<2>({static_cast<size_t>(rows) * static_cast<size_t>(hq), kWg}, {1, kWg}), [=](sycl::nd_item<2> it) {
-        const int rh = static_cast<int>(it.get_group(0));
-        const int r = rh / hq, h = rh % hq;
-        const int lid = static_cast<int>(it.get_local_id(1));
-        const k::SegRow srw = k::seg_row(rec, rstride, seg_rows, r);
-        const float *qh = yq + (static_cast<size_t>(r) * static_cast<size_t>(hq) + static_cast<size_t>(h)) * static_cast<size_t>(D);
-        bf16 *dst = qabs + (static_cast<size_t>(r) * static_cast<size_t>(hq) + static_cast<size_t>(h)) * static_cast<size_t>(KVA);
-        const bf16 *wkb = kb + static_cast<size_t>(h) * static_cast<size_t>(K) * static_cast<size_t>(DN);
-        for (int o = lid; o < K; o += kWg) {
-          const bf16 *wrow = wkb + static_cast<size_t>(o) * static_cast<size_t>(DN);
-          float acc = 0.0f;
-          for (int i = 0; i < DN; ++i) acc += static_cast<float>(wrow[i]) * static_cast<float>(bf16(qh[i]));
-          dst[o] = bf16(acc);
-        }
-        const float *qpe = qh + DN;
-        for (int p = lid; p < RD / 2; p += kWg) {
-          float y0, y1;
-          apply_rope_pair(qpe[2 * p], qpe[2 * p + 1], srw.pos, inv_freq[p], y0, y1);
-          dst[K + 2 * p] = bf16(y0);
-          dst[K + 2 * p + 1] = bf16(y1);
         }
       });
 }
@@ -109,7 +72,7 @@ sycl::event launch_idx_prep(sycl::queue &q, const MlaDsaDims &d, int rows, const
   const int IH = d.idx_heads, ID = d.idx_dim, RD = d.rope_dims, IKP = ID + IH;
   const int max_tok = c.max_tokens, rstride = st.stride, seg_rows = st.seg_rows;
   const float ieps = d.idx_eps;
-  const float iw_scale = 1.0f / std::sqrt(static_cast<float>(IH * ID));
+  const int units = st.pos_bound > d.idx_topk ? 1 + IH : 1;
   const float *yikp = sc.yikp, *yiq = sc.yiq, *ikw = w.ik_w, *ikb = w.ik_b;
   const int32_t *rec = st.seg;
   bf16 *ik_cache = c.ik, *iq_rot = sc.iq_rot;
@@ -117,7 +80,7 @@ sycl::event launch_idx_prep(sycl::queue &q, const MlaDsaDims &d, int rows, const
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> tmp(sycl::range<1>(static_cast<size_t>(ID)), h);
     h.parallel_for<GlmDsaIdxPrepK>(
-        sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(1 + IH) * static_cast<size_t>(ID)},
+        sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(units) * static_cast<size_t>(ID)},
                           {1, static_cast<size_t>(ID)}),
         [=](sycl::nd_item<2> it) {
           const int r = static_cast<int>(it.get_group(0));
@@ -125,207 +88,286 @@ sycl::event launch_idx_prep(sycl::queue &q, const MlaDsaDims &d, int rows, const
           const int i = static_cast<int>(it.get_local_id(1));
           const auto g = it.get_group();
           const k::SegRow srw = k::seg_row(rec, rstride, seg_rows, r);
+          bf16 *dst;
           if (u == 0) {
-            const float *row = yikp + static_cast<size_t>(r) * static_cast<size_t>(IKP);
+            const float *row = yikp + static_cast<size_t>(r) * IKP;
             const float v = row[i];
             const float mean = sycl::reduce_over_group(g, v, sycl::plus<float>()) / static_cast<float>(ID);
             const float dv = v - mean;
             const float var = sycl::reduce_over_group(g, dv * dv, sycl::plus<float>()) / static_cast<float>(ID);
-            tmp[i] = dv * sycl::rsqrt(var + ieps) * ikw[i] + ikb[i];
-            if (i < IH) iw_out[static_cast<size_t>(r) * static_cast<size_t>(IH) + i] = row[ID + i] * iw_scale;
-            sycl::group_barrier(g);
-            if (i < RD / 2) {
-              float y0, y1;
-              apply_rope_pair(tmp[2 * i], tmp[2 * i + 1], srw.pos, inv_freq[i], y0, y1);
-              tmp[2 * i] = y0;
-              tmp[2 * i + 1] = y1;
-            }
-            sycl::group_barrier(g);
-            float acc = 0.0f;
-            const float *hrow = hadamard + static_cast<size_t>(i) * static_cast<size_t>(ID);
-            for (int j = 0; j < ID; ++j) acc += hrow[j] * tmp[j];
-            bf16 *dst = ik_cache + (static_cast<size_t>(srw.slot) * static_cast<size_t>(max_tok) + static_cast<size_t>(srw.pos)) *
-                                       static_cast<size_t>(ID);
-            dst[i] = bf16(acc);
+            tmp[i] = index_key(dv, var, ieps, ikw[i], ikb[i]);
+            if (i < IH) iw_out[r * IH + i] = row[ID + i] * index_scale;
+            dst = ik_cache + (static_cast<size_t>(srw.slot) * max_tok + srw.pos) * ID;
           } else {
-            const int head = u - 1;
-            const float *qrow = yiq + (static_cast<size_t>(r) * static_cast<size_t>(IH) + static_cast<size_t>(head)) *
-                                          static_cast<size_t>(ID);
-            tmp[i] = qrow[i];
-            sycl::group_barrier(g);
-            if (i < RD / 2) {
-              float y0, y1;
-              apply_rope_pair(tmp[2 * i], tmp[2 * i + 1], srw.pos, inv_freq[i], y0, y1);
-              tmp[2 * i] = y0;
-              tmp[2 * i + 1] = y1;
-            }
-            sycl::group_barrier(g);
-            float acc = 0.0f;
-            const float *hrow = hadamard + static_cast<size_t>(i) * static_cast<size_t>(ID);
-            for (int j = 0; j < ID; ++j) acc += hrow[j] * tmp[j];
-            iq_rot[(static_cast<size_t>(r) * static_cast<size_t>(IH) + static_cast<size_t>(head)) * static_cast<size_t>(ID) + i] =
-                bf16(acc);
+            if (srw.pos < d.idx_topk) return;
+            const size_t off = (static_cast<size_t>(r) * IH + u - 1) * ID;
+            tmp[i] = yiq[off + i];
+            dst = iq_rot + off;
           }
+          sycl::group_barrier(g);
+          if (i < RD / 2) {
+            float y0, y1;
+            rotate(tmp[2 * i], tmp[2 * i + 1], srw.pos, inv_freq[i], y0, y1);
+            tmp[2 * i] = y0;
+            tmp[2 * i + 1] = y1;
+          }
+          sycl::group_barrier(g);
+          dst[i] = bf16(hadamard_element(hadamard, &tmp[0], i));
         });
   });
 }
 
-// Score every causal token t <= pos: score[r][t] = sum_{h=0..IH-1} max(dot(iq_rot[r][h], ik_cache[slot][t]), 0) * iw[r][h].
-class GlmDsaIdxScoreK;
-sycl::event launch_idx_score(sycl::queue &q, const MlaDsaDims &d, int rows, const MlaDsaCache &c, const MlaDsaStep &st,
-                             const MlaDsaScratch &sc) {
-  const int IH = d.idx_heads, ID = d.idx_dim, max_tok = c.max_tokens;
-  const int bound = st.pos_bound, rstride = st.stride, seg_rows = st.seg_rows;
-  const bf16 *iq_rot = sc.iq_rot, *ik_cache = c.ik;
-  const float *iw = sc.iw;
-  const int32_t *rec = st.seg;
-  float *scores = sc.idx_scores;
-  return q.parallel_for<GlmDsaIdxScoreK>(
-      sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(bound)), [=](sycl::id<2> idx) {
-        const int r = static_cast<int>(idx[0]);
-        const int t = static_cast<int>(idx[1]);
-        const k::SegRow srw = k::seg_row(rec, rstride, seg_rows, r);
-        float *srow = scores + static_cast<size_t>(r) * static_cast<size_t>(max_tok);
-        if (t > srw.pos) {
-          srow[t] = -std::numeric_limits<float>::infinity();
-          return;
+// DPAS B operand for 16 row-major keys. Each pair of bf16 values is one VNNI word.
+inline esimd::simd<bf16, 256> transpose_keys(esimd::simd<bf16, 256> keys) SYCL_ESIMD_FUNCTION {
+  esimd::simd<uint32_t, 128> src = keys.bit_cast_view<uint32_t>(), dst;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) dst.select<16, 1>(i * 16) = src.select<16, 8>(i);
+  return dst.bit_cast_view<bf16>();
+}
+
+// Wkb absorbs the first 192 coordinates of each 256-wide Q into 512 dimensions.
+// Wvb expands the attended latent to 256. Each item owns a 64-column slice of 16 outputs.
+template <int KD, class X>
+class GlmDsaHeadK;
+template <int KD, class X>
+void head_product(sycl::queue &q, int rows, int hq, int n, const bf16 *weights, const X *x, int in_stride,
+                  bf16 *y, int out_stride) {
+  constexpr int slices = KD / 64;
+  const size_t groups = static_cast<size_t>(hq) * (n / 16);
+  q.parallel_for<GlmDsaHeadK<KD, X>>(
+      sycl::nd_range<2>({static_cast<size_t>((rows + 7) / 8), groups * slices}, {1, slices}),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<slices * 128 * 4>();
+        const int r0 = static_cast<int>(it.get_group(0)) * 8;
+        const int first = static_cast<int>(it.get_group(1)) * 16;
+        const int h = first / n, o = first % n;
+        const int slice = static_cast<int>(it.get_local_id(1));
+        esimd::simd<float, 128> block(0.f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int col = slice * 64 + j * 16;
+          esimd::simd<bf16, 256> wk;
+#pragma unroll
+          for (int i = 0; i < 16; ++i)
+            wk.template select<16, 1>(i * 16) = esimd::block_load<bf16, 16>(weights + (first + i) * KD + col);
+          esimd::simd<bf16, 128> a(0.f);
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            if (r0 + i < rows)
+              a.template select<16, 1>(i * 16) = esimd::block_load<X, 16>(x + ((r0 + i) * hq + h) * in_stride + col);
+          block = xmx::dpas<8, 8, float, float, bf16, bf16>(block, transpose_keys(wk), a);
         }
-        const bf16 *krow = ik_cache + (static_cast<size_t>(srw.slot) * static_cast<size_t>(max_tok) + static_cast<size_t>(t)) *
-                                          static_cast<size_t>(ID);
-        const bf16 *qbase = iq_rot + static_cast<size_t>(r) * static_cast<size_t>(IH * ID);
-        const float *wrow = iw + static_cast<size_t>(r) * static_cast<size_t>(IH);
-        float total = 0.0f;
-        for (int h = 0; h < IH; ++h) {
-          const bf16 *qh = qbase + static_cast<size_t>(h) * static_cast<size_t>(ID);
-          float dot = 0.0f;
-          for (int i = 0; i < ID; ++i) dot += static_cast<float>(qh[i]) * static_cast<float>(krow[i]);
-          if (dot > 0.0f) total += dot * wrow[h];
+        esimd::slm_block_store<float, 128>(slice * 128 * 4, block);
+        esimd::barrier();
+        if (slice != 0) return;
+#pragma unroll
+        for (int i = 1; i < slices; ++i) block += esimd::slm_block_load<float, 128>(i * 128 * 4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (r0 + i < rows) {
+            const esimd::simd<float, 16> v = block.template select<16, 1>(i * 16);
+            esimd::block_store<bf16, 16>(y + ((r0 + i) * hq + h) * out_stride + o, esimd::simd<bf16, 16>(v));
+          }
         }
-        srow[t] = total;
       });
 }
 
-// Select top-k causal token indices per row (deterministic tie-break: lower token index wins).
-class GlmDsaIdxTopkK;
-sycl::event launch_idx_topk(sycl::queue &q, const MlaDsaDims &d, int rows, const MlaDsaCache &c, const MlaDsaStep &st,
-                            const MlaDsaScratch &sc) {
-  const int topk = d.idx_topk, max_tok = c.max_tokens;
-  const int rstride = st.stride, seg_rows = st.seg_rows;
-  const float *scores = sc.idx_scores;
-  const int32_t *rec = st.seg;
-  int32_t *sel = sc.sel, *sel_n = sc.sel_n;
-  return q.parallel_for<GlmDsaIdxTopkK>(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> idx) {
-    const int r = static_cast<int>(idx[0]);
-    const k::SegRow srw = k::seg_row(rec, rstride, seg_rows, r);
-    const int n = srw.pos + 1;
-    int32_t *out = sel + static_cast<size_t>(r) * static_cast<size_t>(topk);
-    if (n <= topk) {
-      sel_n[r] = n;
-      for (int t = 0; t < n; ++t) out[t] = t;
-      return;
-    }
-    sel_n[r] = topk;
-    const float *srow = scores + static_cast<size_t>(r) * static_cast<size_t>(max_tok);
-    // Min-heap of size topk over (score, -index) so lowest score (or largest index on tie) is at root 0.
-    auto worse = [&](int32_t a, int32_t b) {
-      const float sa = srow[a], sb = srow[b];
-      return sa != sb ? (sa < sb) : (a > b);
-    };
-    for (int i = 0; i < topk; ++i) out[i] = i;
-    auto sift = [&](int i) {
-      while (true) {
-        int best = i;
-        const int l = 2 * i + 1, ri = 2 * i + 2;
-        if (l < topk && worse(out[l], out[best])) best = l;
-        if (ri < topk && worse(out[ri], out[best])) best = ri;
-        if (best == i) break;
-        const int32_t tmp = out[i];
-        out[i] = out[best];
-        out[best] = tmp;
-        i = best;
-      }
-    };
-    for (int i = topk / 2 - 1; i >= 0; --i) sift(i);
-    for (int t = topk; t < n; ++t) {
-      if (worse(out[0], t)) {
-        out[0] = t;
-        sift(0);
-      }
-    }
+class GlmDsaRopeK;
+void launch_q_rope(sycl::queue &q, int rows, int hq, const float *inv_freq, const MlaDsaStep &st, const MlaDsaScratch &sc) {
+  q.parallel_for<GlmDsaRopeK>(sycl::range<2>(rows * hq, rope / 2), [=](sycl::id<2> id) {
+    const int rh = static_cast<int>(id[0]), pair = static_cast<int>(id[1]);
+    const auto srw = k::seg_row(st.seg, st.stride, st.seg_rows, rh / hq);
+    const float *src = sc.yq + rh * 256 + 192 + 2 * pair;
+    bf16 *dst = sc.qabs + rh * width + latent + 2 * pair;
+    float a, b;
+    rotate(src[0], src[1], srw.pos, inv_freq[pair], a, b);
+    dst[0] = bf16(a);
+    dst[1] = bf16(b);
   });
 }
 
-// Absorbed MLA attention per (row, head): online softmax over causal (or top-k selected) tokens, output ol [K].
-class GlmDsaAttnK;
-sycl::event launch_attn(sycl::queue &q, const MlaDsaDims &d, int hq, int rows, bool use_sel, const MlaDsaCache &c,
-                        const MlaDsaStep &st, const MlaDsaScratch &sc) {
-  const int K = d.latent, RD = d.rope_dims, KVA = K + RD, topk = d.idx_topk, max_tok = c.max_tokens;
-  const int rstride = st.stride, seg_rows = st.seg_rows;
-  const float kq_scale = 1.0f / std::sqrt(static_cast<float>(d.qk_dim));
-  const bf16 *qabs = sc.qabs, *kv_cache = c.kv;
-  const int32_t *rec = st.seg, *sel = sc.sel, *sel_n = sc.sel_n;
-  bf16 *ol = sc.ol;
-  constexpr int kWg = 128;
-  return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float, 1> acc(sycl::range<1>(static_cast<size_t>(K)), h);
-    h.parallel_for<GlmDsaAttnK>(
-        sycl::nd_range<2>({static_cast<size_t>(rows) * static_cast<size_t>(hq), kWg}, {1, kWg}), [=](sycl::nd_item<2> it) {
-          const int rh = static_cast<int>(it.get_group(0));
-          const int r = rh / hq, head = rh % hq;
-          const int lid = static_cast<int>(it.get_local_id(1));
-          const auto g = it.get_group();
-          const k::SegRow srw = k::seg_row(rec, rstride, seg_rows, r);
-          const bf16 *qh = qabs + (static_cast<size_t>(r) * static_cast<size_t>(hq) + static_cast<size_t>(head)) *
-                                      static_cast<size_t>(KVA);
-          const bf16 *slot_kv = kv_cache + static_cast<size_t>(srw.slot) * static_cast<size_t>(max_tok) * static_cast<size_t>(KVA);
-          const int n_att = use_sel ? sel_n[r] : (srw.pos + 1);
-          const int32_t *srow = use_sel ? (sel + static_cast<size_t>(r) * static_cast<size_t>(topk)) : nullptr;
-
-          for (int i = lid; i < K; i += kWg) acc[i] = 0.0f;
-          float m_val = -std::numeric_limits<float>::infinity();
-          float l_sum = 0.0f;
-          for (int idx = 0; idx < n_att; ++idx) {
-            const int t = use_sel ? srow[idx] : idx;
-            const bf16 *kt = slot_kv + static_cast<size_t>(t) * static_cast<size_t>(KVA);
-            float part = 0.0f;
-            for (int i = lid; i < KVA; i += kWg) part += static_cast<float>(qh[i]) * static_cast<float>(kt[i]);
-            const float score = sycl::reduce_over_group(g, part, sycl::plus<float>()) * kq_scale;
-            const float m_new = sycl::fmax(m_val, score);
-            const float alpha = m_val == -std::numeric_limits<float>::infinity() ? 0.0f : sycl::exp(m_val - m_new);
-            const float p = sycl::exp(score - m_new);
-            l_sum = l_sum * alpha + p;
-            for (int i = lid; i < K; i += kWg) acc[i] = acc[i] * alpha + p * static_cast<float>(kt[i]);
-            m_val = m_new;
+// One group handles the 32 index heads and 16 causal tokens. Reduce in head order
+// on all cards so a near tie cannot cause different TP ranks to attend to different keys.
+class GlmDsaIdxScoreK;
+void launch_idx_score(sycl::queue &q, int rows, int topk, const MlaDsaCache &c, const MlaDsaStep &st,
+                      const MlaDsaScratch &sc) {
+  const size_t chunks = (st.pos_bound + 15) / 16;
+  q.parallel_for<GlmDsaIdxScoreK>(
+      sycl::nd_range<2>({static_cast<size_t>(rows), chunks * 4}, {1, 4}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<32 * 16 * 4>();
+        const int r = static_cast<int>(it.get_group(0)), t0 = static_cast<int>(it.get_group(1)) * 16;
+        const int h0 = static_cast<int>(it.get_local_id(1)) * 8;
+        const auto srw = k::seg_row(st.seg, st.stride, st.seg_rows, r);
+        if (srw.pos < topk || t0 > srw.pos) return;
+        const bf16 *keys = c.ik + (static_cast<size_t>(srw.slot) * c.max_tokens + t0) * 128;
+        const bf16 *queries = sc.iq_rot + (r * 32 + h0) * 128;
+        esimd::simd<float, 128> dots(0.f);
+#pragma unroll 2
+        for (int j = 0; j < 128; j += 16) {
+          esimd::simd<bf16, 256> kt;
+#pragma unroll
+          for (int t = 0; t < 16; ++t) {
+            const int token = t0 + t <= srw.pos ? t : 0;
+            kt.select<16, 1>(t * 16) = esimd::block_load<bf16, 16>(keys + token * 128 + j);
           }
-          const float inv_l = l_sum > 0.0f ? 1.0f / l_sum : 0.0f;
-          bf16 *dst = ol + (static_cast<size_t>(r) * static_cast<size_t>(hq) + static_cast<size_t>(head)) * static_cast<size_t>(K);
-          for (int i = lid; i < K; i += kWg) dst[i] = bf16(acc[i] * inv_l);
-        });
+          esimd::simd<bf16, 128> qt;
+#pragma unroll
+          for (int h = 0; h < 8; ++h) qt.select<16, 1>(h * 16) = esimd::block_load<bf16, 16>(queries + h * 128 + j);
+          dots = xmx::dpas<8, 8, float, float, bf16, bf16>(dots, transpose_keys(kt), qt);
+        }
+        const esimd::simd<float, 8> weight = esimd::block_load<float, 8>(sc.iw + r * 32 + h0);
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+          esimd::simd<float, 16> v;
+#pragma unroll
+          for (int t = 0; t < 16; ++t) v[t] = index_term(dots[h * 16 + t], weight[h]);
+          esimd::slm_block_store<float, 16>((h0 + h) * 16 * 4, v);
+        }
+        esimd::barrier();
+        if (h0 != 0) return;
+        esimd::simd<float, 16> total(0.f);
+#pragma unroll
+        for (int h = 0; h < 32; ++h) total += esimd::slm_block_load<float, 16>(h * 16 * 4);
+        float *dst = sc.idx_scores + static_cast<size_t>(r) * c.max_tokens + t0;
+        if (t0 + 15 <= srw.pos) esimd::block_store<float, 16>(dst, total);
+        else {
+          const esimd::simd<uint32_t, 16> ix(0u, 1u);
+          esimd::scatter<float, 16>(dst, ix * 4u, total, ix <= static_cast<uint32_t>(srw.pos - t0));
+        }
+      });
+}
+
+class GlmDsaIdxTopkK;
+void launch_idx_topk(sycl::queue &q, int rows, int topk, const MlaDsaCache &c, const MlaDsaStep &st,
+                     const MlaDsaScratch &sc) {
+  constexpr int wg = k::topk::kSelItems;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(512), h);
+    sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
+    h.parallel_for<GlmDsaIdxTopkK>(sycl::nd_range<1>(rows * wg, wg), [=](sycl::nd_item<1> it) {
+      const int r = static_cast<int>(it.get_group(0));
+      const auto srw = k::seg_row(st.seg, st.stride, st.seg_rows, r);
+      if (srw.pos < topk) return;
+      const float *scores = sc.idx_scores + static_cast<size_t>(r) * c.max_tokens;
+      k::topk::topk_wg<true>(
+          it, {&hist[0], &sh[0]}, srw.pos + 1, [](int) { return true; },
+          [&](int t) { return score_key(scores[t]); }, [](int t) { return t; }, topk,
+          sc.sel + static_cast<size_t>(r) * topk, sc.sel_n + r);
+    });
   });
 }
 
-// Per (row, head): expand ol [512] via Wvb[h][256][512] -> attn[r][h][0..255].
-class GlmDsaExpandK;
-sycl::event launch_expand(sycl::queue &q, const MlaDsaDims &d, int hq, int rows, const MlaDsaWeights &w,
-                          const MlaDsaScratch &sc) {
-  const int K = d.latent, DV = d.v_dim;
-  const bf16 *ol = sc.ol, *vb = w.vb;
-  bf16 *attn = sc.attn;
-  constexpr int kWg = 128;
-  return q.parallel_for<GlmDsaExpandK>(
-      sycl::nd_range<2>({static_cast<size_t>(rows) * static_cast<size_t>(hq), kWg}, {1, kWg}), [=](sycl::nd_item<2> it) {
-        const int rh = static_cast<int>(it.get_group(0));
-        const int r = rh / hq, h = rh % hq;
-        const int lid = static_cast<int>(it.get_local_id(1));
-        const bf16 *oh = ol + (static_cast<size_t>(r) * static_cast<size_t>(hq) + static_cast<size_t>(h)) * static_cast<size_t>(K);
-        bf16 *dst = attn + (static_cast<size_t>(r) * static_cast<size_t>(hq) + static_cast<size_t>(h)) * static_cast<size_t>(DV);
-        const bf16 *wvb = vb + static_cast<size_t>(h) * static_cast<size_t>(DV) * static_cast<size_t>(K);
-        for (int o = lid; o < DV; o += kWg) {
-          const bf16 *wrow = wvb + static_cast<size_t>(o) * static_cast<size_t>(K);
-          float acc = 0.0f;
-          for (int i = 0; i < K; ++i) acc += static_cast<float>(wrow[i]) * static_cast<float>(oh[i]);
-          dst[o] = bf16(acc);
+// One work-group per (row, 8 heads, 64 tokens). All 36 items contribute 16 QK dimensions.
+// The first 32 also use their latent values for PV. The final four hold only RoPE coordinates.
+class GlmDsaAttnK;
+void launch_attn(sycl::queue &q, int hq, int rows, int topk, const MlaDsaCache &c, const MlaDsaStep &st,
+                 const MlaDsaScratch &sc) {
+  constexpr int items = width / 16, subtiles = tile / 16;
+  constexpr int partial = tile, logits = partial + items * 128, probs = logits + 8 * tile;
+  const int tiles = (std::min(topk, st.pos_bound) + tile - 1) / tile;
+  q.parallel_for<GlmDsaAttnK>(
+      sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hq / 8), static_cast<size_t>(tiles * items)},
+                        {1, 1, items}),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<(probs + 8 * tile) * 4>();
+        const int r = static_cast<int>(it.get_group(0)), h0 = static_cast<int>(it.get_group(1)) * 8;
+        const int ti = static_cast<int>(it.get_group(2)), i = static_cast<int>(it.get_local_id(2));
+        const int t0 = ti * tile;
+        const auto srw = k::seg_row(st.seg, st.stride, st.seg_rows, r);
+        const bool sparse = srw.pos >= topk;
+        const int count = sparse ? sc.sel_n[r] : srw.pos + 1;
+        if (t0 >= count) return;
+        const int nt = count - t0 < tile ? count - t0 : tile;
+        const size_t head0 = static_cast<size_t>(r) * hq + h0;
+        const bf16 *kv = c.kv + static_cast<size_t>(srw.slot) * c.max_tokens * width;
+        if (i < tile / 4) {
+          esimd::simd<int32_t, 4> ids;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int t = i * 4 + j;
+            const int ix = t0 + (t < nt ? t : nt - 1);
+            ids[j] = sparse ? sc.sel[r * topk + ix] : ix;
+          }
+          esimd::slm_block_store<int32_t, 4>(i * 16, ids);
         }
+        esimd::barrier();
+        esimd::simd<bf16, 128> qa;
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+          qa.select<16, 1>(h * 16) = esimd::block_load<bf16, 16>(sc.qabs + (head0 + h) * width + i * 16);
+        esimd::simd<bf16, 256> kt[subtiles];
+#pragma unroll
+        for (int s = 0; s < subtiles; ++s) {
+          if (s * 16 < nt) {
+            const esimd::simd<int32_t, 16> ids = esimd::slm_block_load<int32_t, 16>(s * 16 * 4);
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+              kt[s].select<16, 1>(j * 16) = esimd::block_load<bf16, 16>(kv + static_cast<size_t>(ids[j]) * width + i * 16);
+            esimd::simd<float, 128> dot(0.f);
+            dot = xmx::dpas<8, 8, float, float, bf16, bf16>(dot, transpose_keys(kt[s]), qa);
+            esimd::slm_block_store<float, 128>((partial + i * 128) * 4, dot);
+            esimd::barrier();
+            if (i < 32) {
+              esimd::simd<float, 4> acc(0.f);
+#pragma unroll
+              for (int j = 0; j < items; ++j) acc += esimd::slm_block_load<float, 4>((partial + j * 128 + i * 4) * 4);
+              esimd::slm_block_store<float, 4>((logits + (i / 4) * tile + s * 16 + (i % 4) * 4) * 4, acc * qk_scale);
+            }
+            esimd::barrier();
+          }
+        }
+
+        float *part = sc.part + (head0 * max_tiles + ti) * part_stride;
+        if (i < 8) {
+          esimd::simd<float, tile> scores = esimd::slm_block_load<float, tile>((logits + i * tile) * 4);
+          const esimd::simd<int32_t, tile> idx(0, 1);
+          scores.merge(esimd::simd<float, tile>(-INFINITY), idx >= nt);
+          const float peak = esimd::hmax<float>(scores);
+          esimd::simd<float, tile> p = esimd::exp(scores - peak);
+          p.merge(esimd::simd<float, tile>(0.f), idx >= nt);
+          esimd::slm_block_store<float, tile>((probs + i * tile) * 4, p);
+          esimd::simd<float, 2> stats;
+          stats[0] = peak;
+          stats[1] = esimd::reduce<float>(p, std::plus<>());
+          esimd::block_store<float, 2>(part + i * max_tiles * part_stride + latent, stats);
+        }
+        esimd::barrier();
+        if (i >= latent / 16) return;
+        esimd::simd<float, 128> out(0.f);
+#pragma unroll
+        for (int s = 0; s < subtiles; ++s) {
+          if (s * 16 < nt) {
+            esimd::simd<bf16, 256> values;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              values.select<16, 2>(j * 32) = kt[s].select<16, 1>(j * 32);
+              values.select<16, 2>(j * 32 + 1) = kt[s].select<16, 1>(j * 32 + 16);
+            }
+            esimd::simd<float, 128> p;
+#pragma unroll
+            for (int h = 0; h < 8; ++h) p.select<16, 1>(h * 16) = esimd::slm_block_load<float, 16>((probs + h * tile + s * 16) * 4);
+            // Two bf16 terms retain the low bits of the softmax probabilities in the DPAS product.
+            const esimd::simd<bf16, 128> hi = p;
+            const esimd::simd<bf16, 128> lo = p - esimd::simd<float, 128>(hi);
+            out = xmx::dpas<8, 8, float, float, bf16, bf16>(out, values, hi);
+            out = xmx::dpas<8, 8, float, float, bf16, bf16>(out, values, lo);
+          }
+        }
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+          esimd::block_store<float, 16>(part + h * max_tiles * part_stride + i * 16, out.select<16, 1>(h * 16));
+      });
+}
+
+class GlmDsaMergeK;
+void launch_merge(sycl::queue &q, int hq, int rows, int topk, const MlaDsaStep &st, const MlaDsaScratch &sc) {
+  q.parallel_for<GlmDsaMergeK>(sycl::nd_range<2>({static_cast<size_t>(rows * hq), latent}, {1, latent}),
+      [=](sycl::nd_item<2> it) {
+        const int rh = static_cast<int>(it.get_group(0)), dim = static_cast<int>(it.get_local_id(1));
+        const auto srw = k::seg_row(st.seg, st.stride, st.seg_rows, rh / hq);
+        const int count = srw.pos >= topk ? sc.sel_n[rh / hq] : srw.pos + 1;
+        const float *part = sc.part + static_cast<size_t>(rh) * max_tiles * part_stride;
+        sc.ol[rh * latent + dim] = bf16(merge_tiles(part, (count + tile - 1) / tile, dim));
       });
 }
 
@@ -335,27 +377,32 @@ sycl::event mla_dsa_decode(sycl::queue &q, const MlaDsaDims &d, int hq, int rows
                            const float *inv_freq, const float *hadamard, const MlaDsaCache &c, const MlaDsaStep &step,
                            const MlaDsaScratch &sc, const k::PairWire *wire, int wire_parity, bf16 *out) {
   if (rows < 1 || rows > k::kStepRows32) throw std::invalid_argument("glm_dsa mla_dsa_decode: rows must be 1..32");
-  if (step.pos_bound < rows || step.pos_bound > c.max_tokens)
-    throw std::invalid_argument("glm_dsa mla_dsa_decode: pos_bound outside [rows, max_tokens]");
+  if (step.pos_bound < 1 || step.pos_bound > c.max_tokens)
+    throw std::invalid_argument("glm_dsa mla_dsa_decode: invalid position bound");
+  if (hq < 8 || hq % 8 || d.latent != mla::latent || d.qk_dim != 256 || d.v_dim != 256 || d.rope_dims != mla::rope ||
+      d.idx_dim != 128 || d.idx_heads != 32 || d.idx_topk < 1 || d.idx_topk > mla::max_tiles * mla::tile)
+    throw std::invalid_argument("glm_dsa mla_dsa_decode: incompatible GLM-5.3 Full attention dimensions");
 
   k::dense_gemm(q, rows, x, w.a, sc.ya);
   launch_prep(q, d, rows, w, inv_freq, c, step, sc);
   k::dense_gemm(q, rows, sc.qr, w.qb, sc.yq);
-  launch_absorb_rope(q, d, hq, rows, w, inv_freq, step, sc);
+  head_product<192>(q, rows, hq, mla::latent, w.kb, sc.yq, d.qk_dim, sc.qabs, mla::width);
+  launch_q_rope(q, rows, hq, inv_freq, step, sc);
 
   const bool select = step.pos_bound > d.idx_topk;
   if (w.full_indexer) {
     k::dense_gemm(q, rows, x, w.ikp, sc.yikp);
-    k::dense_gemm(q, rows, sc.qr, w.iqb, sc.yiq);
+    if (select) k::dense_gemm(q, rows, sc.qr, w.iqb, sc.yiq);
     launch_idx_prep(q, d, rows, w, inv_freq, hadamard, c, step, sc);
     if (select) {
-      launch_idx_score(q, d, rows, c, step, sc);
-      launch_idx_topk(q, d, rows, c, step, sc);
+      launch_idx_score(q, rows, d.idx_topk, c, step, sc);
+      launch_idx_topk(q, rows, d.idx_topk, c, step, sc);
     }
   }
 
-  launch_attn(q, d, hq, rows, select, c, step, sc);
-  launch_expand(q, d, hq, rows, w, sc);
+  launch_attn(q, hq, rows, d.idx_topk, c, step, sc);
+  launch_merge(q, hq, rows, d.idx_topk, step, sc);
+  head_product<512>(q, rows, hq, d.v_dim, w.vb, sc.ol, mla::latent, sc.attn, d.v_dim);
   k::dense_gemm(q, rows, sc.attn, w.o, sc.partial);
   return k::pair_reduce(q, rows, d.hidden, sc.partial, wire, wire_parity, out);
 }

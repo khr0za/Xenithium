@@ -9,6 +9,21 @@
 
 namespace xenithium::arch::glm_dsa {
 
+inline kernels::MoeShape moe_shape(const MoeDims &d, int cards) {
+  kernels::MoeShape shape{d.hidden, d.inter, d.experts, d.topk, d.shared_inter, cards, 0};
+  shape.tp = true;
+  shape.rows_cap = kernels::kStepRows32;
+  shape.route = kernels::MoeRouteMode::sigmoid_norm;
+  shape.route_scale = d.route_scale;
+  shape.route_floor = d.route_floor;
+  shape.route_bias = d.route_bias;
+  shape.shared_gate = d.shared_gate;
+  shape.act_clamp = d.act_clamp;
+  shape.iq = true;
+  shape.shared_split = true;
+  return shape;
+}
+
 struct MoeSet {
   kernels::MoeShape shape;                          // card = 0; use shape_of(c)
   std::vector<std::vector<kernels::MoeWeights>> w;  // [card][moe_slot]

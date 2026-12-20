@@ -39,19 +39,11 @@ ModelOptions model_options(const serve::Options &o) {
   mo.slots = s.slots;
   mo.step_rows_cap = s.step_rows;
   mo.hot_bytes_per_card = -1;
-  if (o.reserve_gib != serve::Options{}.reserve_gib) mo.reserve_gib = o.reserve_gib;
+  mo.reserve_gib = o.reserve_gib;
   if (const double gib = checked_env_number("XEN_HOT_GIB", -1, 0, 1e6, "GiB per card"); gib >= 0)
     mo.hot_bytes_per_card = static_cast<int64_t>(gib * kGiB);
-  mo.rank_file = o.hot_rank;
-  mo.moe_cpu.mode = s.moe_cpu;
-  mo.moe_cpu.threads = o.moe_cpu_threads;
-  mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;
+  mo.graphs = o.graphs;
   mo.threads = o.threads;
-  const std::optional<std::string_view> limit_env = util::env_text("XEN_EXCHANGE_LIMIT");
-  const int limit = exchange_limit(o.expert_exchange, limit_env ? limit_env->data() : nullptr);
-  mo.exchange.on = limit >= 0;
-  mo.exchange.limit = std::max(0, limit);
-  mo.exchange.cache_gib = checked_env_number("XEN_EXCHANGE_CACHE_GIB", mo.exchange.cache_gib, 0, 1e6, "GiB, 0 = no limit");
   return mo;
 }
 
@@ -81,14 +73,11 @@ class Backend final : public serve::Backend {
                  dense_gib.c_str(), static_cast<long long>(ls.hot_experts), hot_gib.c_str(),
                  static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / kGiB,
                  ls.free_after_dense_gib, mo.reserve_gib);
-    std::fprintf(stderr, "server: glm_dsa MoE CPU path %s; expert exchange %s\n", ls.moe_cpu.c_str(), ls.exchange.c_str());
+    std::fprintf(stderr, "server: glm_dsa one-row step graphs %s\n", mo.graphs ? "on" : "off");
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk);
     a->on_begin([this] { request_begin(); });
     adapter_ = std::move(a);
-    const char *ww = util::env_value("XEN_WAIT_WARM_S");
-    const int wait_s = o_.wait_warm_s > 0 ? o_.wait_warm_s : ww != nullptr ? std::atoi(ww) : 0;
-    if (wait_s > 0) m.wait_warm(wait_s);
   }
 
   void drain() override {
@@ -100,13 +89,9 @@ class Backend final : public serve::Backend {
     request_end();
     std::fprintf(stderr, "server: all requests: glm_dsa: %s\n", Model::hit_line(model_->hit_stats()).c_str());
     try {
-      const auto cs = model_->moe_cpu_stats();
-      std::fprintf(stderr,
-                   "server: glm_dsa exit: wire errors %u; MoE CPU pool %llu requests, %llu experts, %llu timeouts\n",
-                   model_->wire_errors(), static_cast<unsigned long long>(cs.requests),
-                   static_cast<unsigned long long>(cs.experts), static_cast<unsigned long long>(cs.timeouts));
-    } catch (...) {
-      std::fprintf(stderr, "server: glm_dsa exit: wire/pool read failed\n");
+      std::fprintf(stderr, "server: glm_dsa exit: wire errors %u\n", model_->wire_errors());
+    } catch (const std::exception &) {
+      std::fprintf(stderr, "server: glm_dsa exit: wire read failed\n");
     }
   }
 
@@ -137,7 +122,7 @@ class Backend final : public serve::Backend {
     g.params.max_tokens = 4;
     g.params.ignore_eos = true;
     warm_ = true;
-    const double ms = warm_up_or_recover(be, m, {{g}});
+    const double ms = be.warm_up({{g}});
     request_end();
     warm_ = false;
     m.reset_hit_stats();

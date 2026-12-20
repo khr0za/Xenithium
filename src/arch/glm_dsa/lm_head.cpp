@@ -72,7 +72,6 @@ LmHead::~LmHead() {
 
 void LmHead::set_ids(const int32_t *ids, int rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("glm_dsa lm_head: rows out of range");
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   std::memcpy(ids_host_, ids, static_cast<size_t>(rows) * 4);
 }
 
@@ -91,23 +90,18 @@ void LmHead::lm_pick(int rows) {
   for (size_t c = 0; c < cards_.size(); ++c)
     k::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                    &cards_[c].wire, cards_[c].tokens, nullptr);
+  // The reduced ids on rank zero are final. Reuse the pinned step buffer after
+  // the input ids so the caller can read them immediately after the step fence.
+  fab_.compute(0).memcpy(ids_host_ + kRows, cards_[0].tokens, rows * sizeof(int32_t));
 }
 
 void LmHead::wait() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
 }
 
-std::vector<int32_t> LmHead::tokens(int card, int rows) {
-  std::vector<int32_t> t(static_cast<size_t>(rows));
-  fab_.compute(static_cast<size_t>(card)).memcpy(t.data(), cards_[static_cast<size_t>(card)].tokens, t.size() * 4).wait();
-  return t;
-}
-
-uint32_t LmHead::wire_error(int c, uint32_t *capture) {
-  uint32_t w[16] = {};
-  fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)].wire.error, sizeof w).wait();
-  if (capture) std::memcpy(capture, w + k::kWireCapAt, k::kWireCapWords * 4);
-  return w[0];
+std::vector<int32_t> LmHead::tokens(int rows) const {
+  if (rows < 0 || rows > kRows) throw std::invalid_argument("glm_dsa lm_head: invalid pick count");
+  return {ids_host_ + kRows, ids_host_ + kRows + rows};
 }
 
 }  // namespace xenithium::arch::glm_dsa

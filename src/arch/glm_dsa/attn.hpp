@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <sycl/sycl.hpp>
 
+#include "attn_math.hpp"
 #include "layers.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -36,7 +37,12 @@ struct MlaDsaCache {
   int max_tokens = 0;
 };
 
+inline size_t mla_dsa_part_floats(size_t rows, int hq) {
+  return rows * hq * mla::max_tiles * mla::part_stride;
+}
+
 struct MlaDsaScratch {
+  float *part = nullptr;                              // [R][hq][max_tiles][part_stride]
   float *ya = nullptr;                                // [R][q_rank + latent + rope_dims]
   sycl::ext::oneapi::bfloat16 *qr = nullptr;          // [R][q_rank]
   float *yq = nullptr;                                // [R][hq * qk_dim]
