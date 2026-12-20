@@ -455,6 +455,35 @@ void speculative_adaptive() {
          "DSpark: rejection shortens the next batch");
 }
 
+// Exercise the engine's segment reordering and shrinking batches with
+// both host logits and greedy picks. The last requests reuse freed slots.
+void speculative_engine() {
+  DraftModel fm;
+  fm.wrong = 1;
+  d::StepAdapter<DraftModel> a(fm, 128, {.tree = 1, .tree_seqs = 16, .lookup = 4});
+  auto config = batch_config();
+  config.lookup = 4;
+  core::BatchEngine engine(a, config);
+  Collect sink;
+  engine.start(&sink);
+  std::vector<std::vector<int32_t>> expected;
+  for (int i = 0; i < 20; ++i) {
+    auto prompt = prompt_of(3 + i, 20 + i);
+    core::SamplingParams p;
+    p.max_tokens = 32 + i;
+    p.temperature = 0;
+    if (i % 3 == 0) p.logprobs = 1;
+    expected.push_back(reference(prompt, p.max_tokens));
+    engine.submit(i + 1, prompt, p);
+  }
+  bool same = sink.wait(20);
+  engine.stop();
+  for (int i = 0; i < 20; ++i)
+    same &= sink.fin[i + 1] == core::Finish::length && sink.toks[i + 1] == expected[i];
+  expect(same && !fm.errors && fm.largest > 1 && fm.rejected > 0,
+         "DSpark engine: 20 mixed requests preserve individual continuations through rejection and slot reuse");
+}
+
 void speculative_schedule() {
   DraftModel fm;
   d::StepAdapter<DraftModel> a(fm, 128, {.tree = 1, .lookup = 4});
@@ -804,6 +833,7 @@ int main() {
     speculative_batch();
     speculative_schedule();
     speculative_adaptive();
+    speculative_engine();
     multi_slots();
     engine_greedy();
     meter();
