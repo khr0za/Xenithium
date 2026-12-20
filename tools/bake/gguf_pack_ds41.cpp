@@ -380,6 +380,7 @@ const char *iq_name(GgmlType t) {
     case GgmlType::iq2_xs: return "iq2_xs";
     case GgmlType::iq2_s: return "iq2_s";
     case GgmlType::iq1_m: return "iq1_m";
+    case GgmlType::iq1_s: return "iq1_s";
     case GgmlType::iq3_s: return "iq3_s";
     case GgmlType::iq4_xs: return "iq4_xs";
     case GgmlType::q4_k: return "q4_k";  // Q4_K_M: gate, up and half of the down tensors

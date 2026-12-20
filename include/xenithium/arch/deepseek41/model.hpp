@@ -49,10 +49,10 @@ class IqExpertStore;
 
 namespace xenithium::arch::deepseek41 {
 
-inline constexpr int kMaxCards = 4;
+inline constexpr int kMaxCards = 8;
 // The most sequences the model holds (ModelOptions::slots): each one has its own attention state (every layer's window
 // ring, the kv sources' compressed rows and open blocks) and its own token history for the n-gram rows.
-inline constexpr int kMaxSlots = 4;
+inline constexpr int kMaxSlots = 16;
 
 class Head;
 class HostAttn;

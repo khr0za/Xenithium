@@ -86,6 +86,22 @@ void dq_iq2_xs(const uint8_t *b, float *y) {
   }
 }
 
+void dq_iq1_s(const uint8_t *b, float *y) {
+  const float d = half2f(ld16(b + iq::kIq1sD));
+  const uint8_t *qs = b + iq::kIq1sQs;
+  for (int ib = 0; ib < 8; ++ib) {
+    const uint16_t qh = ld16(b + iq::kIq1sQh + 2 * ib);
+    const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+    const float delta = (qh & 0x8000u) ? -iq::kIq1sDelta : iq::kIq1sDelta;
+    for (int l = 0; l < 4; ++l) {
+      const uint64_t g = iq::iq1s_grid[qs[l] | (((qh >> (3 * l)) & 7) << 8)];
+      for (int j = 0; j < 8; ++j) y[j] = dl * (static_cast<float>(static_cast<int8_t>((g >> (8 * j)) & 0xffu)) + delta);
+      y += 8;
+    }
+    qs += 4;
+  }
+}
+
 void dq_iq1_m(const uint8_t *b, float *y) {
   uint16_t sc[4];
   for (int i = 0; i < 4; ++i) sc[i] = ld16(b + iq::kIq1mScales + 2 * i);
@@ -218,6 +234,7 @@ void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
     case IqType::q6_k: f = dq_q6_k; break;
     case IqType::q4_k: f = dq_q4_k; break;
     case IqType::iq1_m: f = dq_iq1_m; break;
+    case IqType::iq1_s: f = dq_iq1_s; break;
     default: throw std::invalid_argument("iq_dequant_row: type not supported (iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq1_m, q6_k, q4_k only)");
   }
   const int bs = iq_block_bytes(t);

@@ -164,7 +164,7 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab);
 
 // The cards of the deployment checked against the visible devices; throws OptionError. tp1_ok: the arch runs TP1 too
 // (--tp / --card); else it is TP2 on cards 0 and 1. tp4_ok: --tp 4 = cards 0-3 (qwen38, glm53, deepseek41).
-std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok = false);
+std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok = false, bool tp8_ok = false);
 // The fabric's cards in rank order, as the server reports them (Backend:devices).
 std::vector<server::Device> devices_of(const l0::Loader &loader, const Fabric &fab);
 // The drafter a backend runs, as Backend:drafter names it: `block_dir` = a block drafter's checkpoint (empty = none; its

@@ -93,6 +93,7 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
         };
         hop(w.peer_inbox, 0);
         if (w.peer2_inbox) hop(w.peer2_inbox, kPickWireWords);
+        if (w.peer3_inbox) hop(w.peer3_inbox, 2 * kPickWireWords);
       }
       tokens[r] = static_cast<int32_t>(0xFFFFFFFEu - static_cast<uint32_t>(best));
     }

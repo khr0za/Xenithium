@@ -297,8 +297,9 @@ GgufModel GgufModel::open(const std::string &path) {
     {
       std::vector<uint8_t> buf(1 << 20);
       uint64_t h = 1469598103934665603ull;
-      for (uint64_t off = 0; off < sh.data_offset; off += buf.size()) {
-        const uint64_t n = std::min<uint64_t>(buf.size(), sh.data_offset - off);
+      const uint64_t hash_end = std::min(sh.data_offset, sh.file_bytes);
+      for (uint64_t off = 0; off < hash_end; off += buf.size()) {
+        const uint64_t n = std::min<uint64_t>(buf.size(), hash_end - off);
         pread_all(fd, buf.data(), n, off, p);
         for (uint64_t k = 0; k < n; ++k) h = (h ^ buf[k]) * 1099511628211ull;
       }

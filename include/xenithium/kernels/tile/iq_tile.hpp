@@ -73,6 +73,8 @@ inline constexpr int kQ4kD = 0, kQ4kDmin = 2, kQ4kScales = 4, kQ4kQs = 16;      
 inline constexpr int kIq2xsQs = 2, kIq2xsScales = 66;                   // 32 x u16 + 8 bytes
 inline constexpr int kIq1mQs = 0, kIq1mQh = 32, kIq1mScales = 48;       // 32 + 16 + 8 bytes (no d field)
 inline constexpr float kIq1mDelta = 0.125f;                             // IQ1M_DELTA
+inline constexpr int kIq1sD = 0, kIq1sQs = 2, kIq1sQh = 34;             // 2 + 32 + 16 = 50 bytes
+inline constexpr float kIq1sDelta = 0.125f;                             // IQ1S_DELTA
 
 inline constexpr uint8_t kmask_iq2xs[8] = {
     1, 2, 4, 8, 16, 32, 64, 128
