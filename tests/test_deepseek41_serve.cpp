@@ -896,7 +896,9 @@ void options() {
                              {"XEN_DRAFTER_TREE", "3"}, {"XEN_LOOKUP", "4"}, {"XEN_DRAFT_DEPTHS", "5,4,3"}};
   std::vector<std::string> flags;
   for (const auto &entry : values) flags.push_back(entry.first);
-  const auto report = st::check({.values = values, .profile = xenithium::model::arch_settings("deepseek41"), .command_line = flags});
+  const auto profile = xenithium::model::arch_settings("deepseek41");
+  expect(st::applies(*st::catalog().find("XEN_STEP_GRAPHS"), profile), "settings deliver XEN_STEP_GRAPHS to DeepSeek 4.1");
+  const auto report = st::check({.values = values, .profile = profile, .command_line = flags});
   for (const auto &f : report.findings)
     if (f.severity == st::Severity::error && !f.keys.empty() && values.count(f.keys.front())) expect(false, f.headline(f.keys.front()));
   expect(refused([](serve::Options &x) { x.vision = 1; }), "options: --vision 1 is refused");

@@ -68,8 +68,8 @@ The target verifies each anchor and its proposals together. A batch can use seve
 
 - `XEN_DRAFT_DEPTHS` overrides the adaptive depth by active batch size.
 - `XEN_DRAFT_CONF_CUT` stops proposals at the first DICE confidence below the threshold. Zero disables the cutoff.
-- `XEN_DRAFTER_TREE=1` uses the last proposal row for an alternate at the weakest eligible prediction. `XEN_DRAFTER_TREE_SEQS` limits the batch size for trees.
-- `XEN_LOOKUP=1` searches the completed prompt using the configured match length. Values 2 through 8 specify a match length.
+- A positive `XEN_DRAFTER_TREE` uses the last proposal row for an alternate at the weakest eligible prediction. Set it to zero for chains only. `XEN_DRAFTER_TREE_SEQS` limits the batch size for trees.
+- `XEN_LOOKUP` sets the match length for prompt lookup. Use 2 through 8 tokens or 0 to disable it.
 
 ## Host evidence
 

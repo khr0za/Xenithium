@@ -117,6 +117,18 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (int4): + decode speed in long contexts.\n"
          "Takes (int4): - quality: further from the full-precision model than int8. `int4-qkvz` sits between the two on both."},
+    {.key = "XEN_WIRE_HOP3_INT8", .label = "TP8 INT8 DMA", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Use symmetric INT8 payloads with a scale per row for the third hop. This overrides XEN_WIRE_HOP3_BF16."},
+    {.key = "XEN_WIRE_HOP3_BF16", .label = "TP8 BF16 DMA", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "The third hop uses BF16 by default. Set 0 for FP32."},
+    {.key = "XEN_TP8_DMA_MIN_ROWS", .label = "DeepSeek V4 DMA threshold", .group = Group::numerics, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Minimum rows for DeepSeek V4 TP8 DMA. DeepSeek V4.1 uses DMA at every row count."},
+    {.key = "XEN_TP8_HOP3_HOST", .label = "Legacy TP8 host payloads", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Leave unset. The third hop requires device payloads and host flags."},
     {.key = "XEN_WIRE", .flag = "--wire", .label = "Two-card wire", .group = Group::numerics, .kind = Kind::choice, .bounds = {.choices = kWireChoices},
      .bind = bind<&serve::Options::wire>(), .value_hint = "bf16|fp32|int8", .needs = {Capability::dense_step}, .output = Output::numerics,
      .brief = "Precision of the numbers the cards exchange while generating.\n"

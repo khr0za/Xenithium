@@ -41,7 +41,7 @@ using PathCheck = std::optional<PathVerdict> (*)(PathRole role, const std::strin
 struct Profile {
   std::string_view arch{};  // "" = no model: every setting applies, no arch rule runs
   Capabilities has{};
-  std::vector<std::string_view> reads{};  // keys it reads beyond its capabilities (a setting that needs arch_listed)
+  std::vector<std::string_view> reads{};  // individual keys it reads beyond its capabilities
   std::vector<Narrow> narrow{};
   std::vector<Unread> refuses_unread{};
   std::vector<Rule> rules{};  // the arch's rules, evaluated before the generic ones

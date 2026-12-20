@@ -26,7 +26,7 @@ Stage 1 owns the target head, tap inputs 37–39 and all three DSpark layers. Wi
 
 ## Per-card allocation estimate
 
-These are requested bytes for the UD-IQ1_S mix in TP8.md, int8 dense matrices, all experts hot, a 4,096-token context and 32-row step buffers. Driver allocations, allocator rounding and graph storage are additional. The embedding on Stage 0 occupies 1,323,827,200 bytes of pinned host RAM. The Engram table stays on disk.
+These are requested bytes for the UD-IQ1_S mix in TP8.md, int8 dense matrices, all experts hot, a 4,096-token context and 32-row step buffers. Driver allocations, allocator rounding and graph storage are additional. The embedding on Stage 0 occupies 1,323,827,200 bytes of pinned host RAM. The Engram table uses the host page cache when available RAM exceeds the table size plus 64 GiB. Set `XEN_ENGRAM_PREWARM=0` to skip prewarming.
 
 | Allocation | Cards 0–3 each | Cards 4–7 each |
 |---|---:|---:|

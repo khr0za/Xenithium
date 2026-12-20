@@ -140,10 +140,10 @@ class Backend final : public serve::Backend {
       if (!spark.depths.empty() && !spark.depths.front() &&
           std::any_of(spark.depths.begin(), spark.depths.end(), [](int d) { return d > 0; }))
         throw serve::OptionError(option_rule(), "DSpark requires a positive first depth to enable speculative decoding");
-      spark.tree = util::env_int_or("XEN_DRAFTER_TREE", 0);
+      spark.tree = util::env_int_or("XEN_DRAFTER_TREE", o_.drafter_tree);
       spark.tree_seqs = util::env_int_or("XEN_DRAFTER_TREE_SEQS", o_.drafter_tree_seqs);
       spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
-      const int lookup = util::env_int_or("XEN_LOOKUP", 0);
+      const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);
       spark.lookup = lookup == 1 ? o_.lookup : std::clamp(lookup, 0, 8);
     }
     const int align = prompt_alignment(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts);

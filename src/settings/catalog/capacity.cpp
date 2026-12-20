@@ -9,7 +9,7 @@ namespace {
 
 constexpr Choice kSlotsChoices[] = {{"1"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}, {"64"}};
 constexpr Choice kContextChoices[] = {{"8192"}, {"32768"}, {"65536"}, {"131072"}, {"262144"}, {"524288"}, {"1048576"}};
-constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"4", "TP4 (cards 0-3)"}, {"8", "TP8 (cards 0-7)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kCardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
@@ -409,6 +409,12 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DS_WARM_HOLD_MS", .label = "Warm read pause (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::real,
      .bounds = {.lo = 10, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with XEN_DS_WARM_STOP_DECODE: how long each decode step pauses the warm read. Empty: 500 ms. At least 10."},
+    {.key = "XEN_DS41_PP2_TP4", .label = "DeepSeek V4.1 pipeline", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "Split 40 layers across two groups of four cards. Cards 4–7 run DSpark."},
+    {.key = "XEN_DS_DSPARK_HOST", .label = "DeepSeek V4.1 host drafter", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "Use the single-slot host drafter on ordinary TP. The two-stage pipeline always drafts on the second socket."},
     {.key = "XEN_ENGRAM_PREWARM", .label = "Engram page-cache pre-warm (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash: pre-warm the Engram n-gram table into the Linux page cache at load using parallel posix_fadvise(WILLNEED) and "
