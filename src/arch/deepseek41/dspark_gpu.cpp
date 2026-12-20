@@ -1,5 +1,4 @@
-// DSpark 1017 on TP8. A rank owns one output group (eight query heads),
-// 288 neurons of each expert and one eighth of the Markov vocabulary.
+// DSpark 1017. A rank owns one output group on TP8 or two on TP4.
 #include "dspark_gpu.hpp"
 #include "dspark_gpu_linear.hpp"
 #include "dspark_gpu_markov.hpp"
@@ -21,9 +20,8 @@ using namespace spark;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
-constexpr int D = 512, heads = 8, rank_q = 1280, rank_o = 1024;
+constexpr int D = 512, group_heads = 8, rank_q = 1280, group_rank = 1024;
 constexpr int window = DSpark::window, depth_max = DSpark::max_depth;
-constexpr int feature_width = DSpark::taps * slice;
 constexpr int batch = DSpark::window;
 static_assert(batch <= k::kPairRows);
 constexpr int wg = 256;
@@ -73,7 +71,7 @@ void rotary(sycl::queue &q, float *x, int rows, int count, const int32_t *positi
 
 // One work-group per query head. All queries see the entire draft block
 // and the same committed window. The sink contributes only to the denominator.
-void attend(sycl::queue &q, int depth, const int32_t *position, float *query, const float *cache, const float *sinks) {
+void attend(sycl::queue &q, int depth, int heads, const int32_t *position, float *query, const float *cache, const float *sinks) {
   q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float> scores(window + depth_max, h);
     h.parallel_for(sycl::nd_range<1>(size_t(depth) * heads * wg, wg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -143,7 +141,7 @@ void route(sycl::queue &q, int rows, const float *x, const float *router, const 
 
 struct DSparkGpu::Card {
   Fabric &fab;
-  int c;
+  const int c, cards, groups, heads, rank_o, inter;
   std::vector<void *> allocations;
   size_t bytes = 0;
   std::array<Layer, 3> layer;
@@ -160,9 +158,10 @@ struct DSparkGpu::Card {
   // Entry zero holds the full draft. Entries 1..6 commit the accepted
   // prefix, which can include the anchor and all five proposals.
   std::array<std::optional<sx::command_graph<sx::graph_state::executable>>, depth_max + 2> graphs;
-  int32_t *input;  // pinned [anchor, mask x 4, position]
+  int32_t *host, *input;  // [anchor, mask x 4, position]
 
-  Card(Fabric &f, int i) : fab(f), c(i) {}
+  Card(Fabric &f, int i) : fab(f), c(i), cards(f.size()), groups(8 / cards), heads(groups * group_heads),
+                           rank_o(groups * group_rank), inter(2304 / cards) {}
   ~Card() {
     for (auto &g : graphs) g.reset();
     for (auto *p : allocations) fab.release(p);
@@ -178,7 +177,7 @@ struct DSparkGpu::Card {
     auto &q = fab.compute(c);
     std::vector<uint8_t> buffer;
     auto matrix = [&](const std::string &name, Split split) {
-      const Shard shard{file.tensors.at(name + ".weight"), c, split};
+      const Shard shard{file.tensors.at(name + ".weight"), c, split, cards};
       buffer.resize(shard.bytes());
       shard.pack(buffer.data());
       auto *dst = alloc<uint8_t>(buffer.size());
@@ -234,6 +233,7 @@ struct DSparkGpu::Card {
     hc.count = alloc<uint32_t>(k::mhc_count_words(shape));
     q.memset(hc.count, 0, k::mhc_count_words(shape) * sizeof(uint32_t)).wait_and_throw();
     mix = alloc<k::MhcMix>(depth_max);
+    const int feature_width = DSpark::taps * (H / cards);
     ring = alloc<float>(DSpark::feature_rows * feature_width);
     features = alloc<float>(batch * feature_width);
     part = alloc<float>(batch * H);
@@ -250,9 +250,17 @@ struct DSparkGpu::Card {
     weights = alloc<float>(depth_max * 3);
     expert = alloc<float>(depth_max * 3 * inter);
     scratch = alloc<uint8_t>(markov_scratch_bytes);
-    input = static_cast<int32_t *>(fab.alloc_host(4096));
-    allocations.push_back(input);
-    std::fill_n(input, depth_max, DSpark::mask);
+    host = static_cast<int32_t *>(fab.alloc_host(4096));
+    allocations.push_back(host);
+    std::fill_n(host, depth_max, DSpark::mask);
+    input = cards == 4 ? alloc<int32_t>(depth_max + 1) : host;
+  }
+
+  // The TP4 graph reads only local VRAM, including the target embedding table.
+  void stage(int anchor, int end) {
+    host[0] = anchor;
+    host[depth_max] = end;
+    if (input != host) fab.compute(c).memcpy(input, host, (depth_max + 1) * sizeof(int32_t));
   }
 
   void commit(const k::PairWire *wire, int n) {
@@ -260,8 +268,9 @@ struct DSparkGpu::Card {
     const auto *pos = input + depth_max;
     const float *src = ring;
     float *dst = features;
+    const int feature_width = DSpark::taps * (H / cards);
     q.parallel_for(sycl::range<1>(n * feature_width), [=](sycl::id<1> i) {
-      dst[i] = src[((*pos - n) * feature_width + i[0]) % (DSpark::feature_rows * feature_width)];
+      dst[i] = src[(((*pos - n) % DSpark::feature_rows) * feature_width + i[0]) % (DSpark::feature_rows * feature_width)];
     });
     q8(q, fc, features, part, n, H, feature_width);
     k::pair_reduce(q, n, H, part, wire, 1, block);
@@ -302,9 +311,13 @@ struct DSparkGpu::Card {
       norm(q, n, rank_q, qr, L.q_norm, qr);
       q8(q, L.qb, qr, query, n, heads * D, rank_q);
       rotary(q, query, n, heads, pos, 0, 1);
-      attend(q, n, pos, query, L.cache, L.sinks);
+      attend(q, n, heads, pos, query, L.cache, L.sinks);
       rotary(q, query, n, heads, pos, 0, -1);
-      q8(q, L.oa, query, oa, n, rank_o, heads * D);
+      // Output A is block diagonal. Each 1,024-row group consumes only
+      // its own eight heads. Output B consumes the concatenated groups.
+      for (int g = 0; g < groups; ++g)
+        k::i2_q8_gemv(q, n, query + g * group_heads * D, heads * D, L.oa, g * group_rank,
+                      group_rank, group_heads * D, oa, rank_o, g * group_rank);
       q8(q, L.ob, oa, part, n, H, rank_o);
       k::pair_reduce(q, n, H, part, wire, 0, block);
 
@@ -318,30 +331,33 @@ struct DSparkGpu::Card {
         g[i] = v / (1.f + sycl::exp(-v)) * sycl::clamp(u[i], -10.f, 10.f);
       });
       q8(q, L.shared_down, gate, part, n, H, inter);
-      experts(q, L.gate, L.up, L.down, x, ids, weights, expert, part, n);
+      experts(q, L.gate, L.up, L.down, x, ids, weights, expert, part, n, inter);
       k::pair_reduce(q, n, H, part, wire, 1, block);
     }
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
     k::dense_gemm(q, n, target.out, lm, target.logits);
-    markov(q, c, n, input, w1, w2, target.logits, target.wire, target.tokens, scratch);
+    markov(q, c, cards, n, input, w1, w2, target.logits, target.wire, target.tokens, scratch);
   }
 };
 
-DSparkGpu::DSparkGpu(Fabric &fab, const std::string &path, bool graphs) : fab_(fab), graphs_(graphs) {
+DSparkGpu::DSparkGpu(Fabric &fab, const std::string &path, bool graphs) : fab_(fab), cards_(fab.size()), graphs_(graphs) {
+  const int cards = fab.size();
+  if (cards != 4 && cards != 8) throw std::invalid_argument("DSpark GPU requires four or eight ranks");
   const File file(path);
   for (int c = 0; c < cards; ++c) {
     cards_[c] = std::make_unique<Card>(fab, c);
     cards_[c]->load(file);
   }
   ids_ = static_cast<int32_t *>(fab.alloc_host(4096));
-  std::fprintf(stderr, "DSpark 1017 TP8: %.3f GiB per card including cache and scratch\n", cards_[0]->bytes / 1073741824.);
+  std::fprintf(stderr, "DSpark 1017 TP%d: %zu bytes per card including cache and scratch\n", cards, cards_[0]->bytes);
 }
 
 DSparkGpu::~DSparkGpu() { fab_.release(ids_); }
 
 void DSparkGpu::capture(int card, int tap, int rows, int pos, const int32_t *seg, const bf16 *res) {
   auto *dst = cards_[card]->ring;
+  const int slice = H / cards_.size(), feature_width = DSpark::taps * slice;
   fab_.compute(card).parallel_for(sycl::range<1>(rows * slice), [=](sycl::id<1> id) {
     const int r = id[0] / slice, j = id[0] % slice;
     const int first = pos < 0 ? seg[k::kSegPos] : pos;
@@ -353,12 +369,10 @@ void DSparkGpu::capture(int card, int tap, int rows, int pos, const int32_t *seg
 }
 
 void DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wires, int end, int anchor, int depth) {
-  if (end < end_ || end + depth > 1048576) throw std::invalid_argument("DSpark TP8: invalid committed position");
+  const int cards = cards_.size();
+  if (end < end_ || end + depth > 1048576) throw std::invalid_argument("DSpark: invalid committed position");
   const int accepted = std::min(end - end_, window);
-  for (auto &card : cards_) {
-    card->input[0] = anchor;
-    card->input[depth_max] = end;
-  }
+  for (int c = 0; c < cards; ++c) cards_[c]->stage(anchor, end);
   auto commit = [&](int c) { cards_[c]->commit(wires[c], accepted); };
   auto forward = [&](int c) {
     cards_[c]->forward(head.card(c), head.embed_[c], head.lm_[c], wires[c], depth);
@@ -384,7 +398,7 @@ void DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wir
     } catch (const sycl::exception &e) {
       for (auto &card : cards_) card->graphs[slot].reset();
       graphs_ = false;
-      std::fprintf(stderr, "DSpark: using eager TP8 draft (%s)\n", e.what());
+      std::fprintf(stderr, "DSpark: using eager TP%d draft (%s)\n", cards, e.what());
     }
   };
   if (accepted && accepted <= depth_max + 1) record(accepted, commit);

@@ -192,8 +192,13 @@ struct Model::StepGraph {
   static uint32_t finish(Model &m, bool pick);
 };
 
-Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
-    : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
+Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt)
+    : Model(loader, parent, dir, opt, false) {}
+
+Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder)
+    : pp_(opt.pp2_tp4 && !encoder ? std::make_unique<Pipeline>(loader, parent, dir, opt) : nullptr),
+      fab_(pp_ ? pp_->second : parent), opt_(opt), ck_(model::Checkpoint::open(dir)) {
+  Fabric &fab = fab_;
   const auto t_all = std::chrono::steady_clock::now();
   if (fab.size() != 2 && fab.size() != 4 && fab.size() != kMaxCards) throw std::runtime_error("deepseek41 model: runs on 2, 4, or 8 cards (TP2/TP4/TP8)");
   nc_ = static_cast<int>(fab.size());
@@ -217,6 +222,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     throw std::invalid_argument("deepseek41 model: moe_cpu pct must be 100 and min_cold 1 (no kernel may read a cold expert)");
   const auto mc = model::ModelConfig::load(dir);
   cfg_ = Config::parse(mc);
+  if (opt.pp2_tp4) {
+    if (nc_ != pp2::ranks || opt.layers || opt.exchange.on || opt.host_attention || !opt.dump_dir.empty())
+      throw std::invalid_argument("deepseek41 PP2 requires two TP4 groups, full device attention, no exchange or dumps");
+    pp2::select_stage(cfg_, encoder ? 0 : 1);
+  }
   const int full_layers = cfg_.layers;
   if (opt.layers > 0) cfg_ = cfg_.truncated(opt.layers);
   cap_ = std::max<int64_t>(k::kCsaPage, (opt.context + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage);
@@ -228,7 +238,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (!opt.dspark_path.empty()) {
     if (slots_ != 1 || step_cap_ < 2 || H != DSpark::width || cfg_.vocab != DSpark::vocab || L != 40 || cfg_.hc != 4)
       throw std::invalid_argument("DSpark requires the full 1017 target, one slot and at least two step rows");
-    if (nc_ != 8 || util::env_is_one("XEN_DS_DSPARK_HOST")) {
+    if (!pp_ && (nc_ != 8 || util::env_is_one("XEN_DS_DSPARK_HOST"))) {
       dspark_ = std::make_unique<DSpark>(opt.dspark_path);
       features_ = static_cast<float *>(fab.alloc_host(DSpark::feature_rows * DSpark::taps * H * sizeof(float)));
       set_mem_.push_back(features_);
@@ -242,13 +252,14 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   p.context = cap_;
   p.seqs = 1;
   p.dense_bytes = opt.dense_bytes;
+  p.drafter = !opt.dspark_path.empty();
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::invalid_argument("deepseek41 model: dense_bytes must be 1 or 2");
   const auto plan = dense_plan(cfg_, ck_, p);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
   for (int c = 0; c < nc_; ++c) ls_.dense_bytes[static_cast<size_t>(c)] = dense_->stats().card_alloc.at(static_cast<size_t>(c));
-  head_ = std::make_unique<Head>(fab, *dense_, cfg_);
+  head_ = std::make_unique<Head>(fab, *dense_, cfg_, p.drafter);
   if (!opt.dspark_path.empty() && !dspark_) {
     head_->spark = std::make_unique<DSparkGpu>(fab, opt.dspark_path, opt.step_graphs && !fab.profiling());
   }
@@ -260,19 +271,22 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   sets_ = std::make_unique<Sets>(Sets{MhcSet::from(*dense_, cfg_, nc_), CsaSet::from(fab, *dense_, cfg_, nc_, static_cast<int>(cap_), set_alloc),
                                       EngramSet::from(*dense_, cfg_, nc_), MoeSet::from(*dense_, cfg_, nc_)});
   Sets &S = *sets_;
-  if (static_cast<int>(S.eng.layers.size()) != kEngramLayers || S.eng.shape.emb != kEngramDim)
+  if (!pp_ && (static_cast<int>(S.eng.layers.size()) != kEngramLayers || S.eng.shape.emb != kEngramDim))
     throw std::runtime_error("deepseek41 model: the n-gram table serves 2 layers of 6,144 values (engram_table.hpp)");
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(seg_pin_, 0, 4096);
   const size_t R = static_cast<size_t>(k::kStepRows32);
-  const size_t eng_bytes = static_cast<size_t>(kEngramLayers) * R * kEngramDim * 2;
-  eng_pin_ = static_cast<uint16_t *>(fab.alloc_host(eng_bytes));
-  std::memset(eng_pin_, 0, eng_bytes);
+  if (!pp_) {
+    const size_t eng_bytes = static_cast<size_t>(kEngramLayers) * R * kEngramDim * 2;
+    eng_pin_ = static_cast<uint16_t *>(fab.alloc_host(eng_bytes));
+    std::memset(eng_pin_, 0, eng_bytes);
+  }
 
   // ---- per card: step buffers, attention states and scratch, wires ----
   const auto &cs = S.csa.shape;
   int max_rows_all = k::kCsaPage;  // the most compressed rows of any kv source
   for (int l : cfg_.kv_sources) {
+    if (!cfg_.owns(l)) continue;
     const int64_t rows = (cap_ / cfg_.ratios[static_cast<size_t>(l)] + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
     max_rows_all = std::max(max_rows_all, static_cast<int>(rows));
   }
@@ -292,7 +306,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     };
     K.x = static_cast<bf16 *>(dev(R * H * 2));
     K.y = static_cast<bf16 *>(dev(R * H * 2));
-    K.mix = static_cast<k::MhcMix *>(dev(R * sizeof(k::MhcMix)));
+    if (!opt.pp2_tp4) K.mix = static_cast<k::MhcMix *>(dev(R * sizeof(k::MhcMix)));
+    if (pp_ && slots_ > 1) K.prefix_logits = static_cast<float *>(dev(((slots_ + 1) / 2) * head_->vocab_per_card() * sizeof(float)));
     K.hsc.part = static_cast<float *>(dev(k::mhc_part_floats(S.mhc.shape) * 4));
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
@@ -319,7 +334,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.csc.ol = static_cast<bf16 *>(dev(R * hq * k::kCsaLat * 2));
       K.csc.oa = static_cast<bf16 *>(dev(R * (hq / k::kCsaHeadGroup) * cs.o_rank * 2));
       K.csc.partial = static_cast<float *>(dev(R * H * 4));
-      for (int l = 0; l < L; ++l) K.win[static_cast<size_t>(l)].rows = static_cast<bf16 *>(dev(NS * k::csa_win_elems() * 2));
+      for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) K.win[static_cast<size_t>(l)].rows = static_cast<bf16 *>(dev(NS * k::csa_win_elems() * 2));
       {
         std::vector<int32_t> ident(NS * P);
         for (size_t i = 0; i < ident.size(); ++i) ident[i] = static_cast<int32_t>(i);
@@ -327,6 +342,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         q.memcpy(K.pages, ident.data(), ident.size() * 4).wait();
       }
       for (int l : cfg_.kv_sources) {
+        if (!cfg_.owns(l)) continue;
         const int ratio = cfg_.ratios[static_cast<size_t>(l)];
         const int64_t rows = (cap_ / ratio + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
         const size_t pg = static_cast<size_t>(rows / k::kCsaPage);
@@ -339,6 +355,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         kv.slot_pages = slots_ > 1 ? static_cast<int>(pg) : 0;
       }
       for (int l : cfg_.index_sources) {
+        if (!cfg_.owns(l)) continue;
         k::CsaSel &sl = K.sel[static_cast<size_t>(l)];
         sl.ids = static_cast<int32_t *>(dev(R * cs.top_k * 4));
         sl.n = static_cast<int32_t *>(dev(R * 4));
@@ -358,11 +375,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       is.cand_n = static_cast<int32_t *>(dev(R * 16 * 4));
     }
     // the n-gram add
-    K.esc.emb = static_cast<bf16 *>(dev(R * S.eng.shape.emb * 2));
-    K.esc.kv = static_cast<float *>(dev(R * S.eng.shape.kv_n() * 4));
+    if (!pp_) K.esc.emb = static_cast<bf16 *>(dev(R * S.eng.shape.emb * 2));
+    if (!pp_) K.esc.kv = static_cast<float *>(dev(R * S.eng.shape.kv_n() * 4));
     // MoE: one routing record per slot (route_ids and the dumps read them after the step)
     const auto msh = S.moe.shape_of(c);
-    K.msc.logits = static_cast<float *>(dev(R * S.moe.w[static_cast<size_t>(c)][0].router.n * 4));
+    K.msc.logits = static_cast<float *>(dev(R * S.moe.w[static_cast<size_t>(c)][cfg_.first_layer].router.n * 4));
     K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(M)));
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
@@ -471,6 +488,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
     common::IqStoreOptions so;
     so.model_dir = dir;
+    so.first_layer = cfg_.first_layer;
+    so.end_layer = cfg_.end_layer;
     so.hot_bytes_per_card = hot;
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
@@ -485,19 +504,19 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       std::fprintf(stderr, "deepseek41: XEN_DS_WARM_STOP_DECODE: each decode step pauses the warm read for %.0f ms\n", warm_hold_ms_);
     ls_.cold_bytes = experts_->stats().cold_bytes;
   }
-  for (int m = 0; m < M; ++m) {
+  for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
     if (experts_->layout(m).inter_c() != S.moe.shape.inter_local())
       throw std::runtime_error("deepseek41 model: XIQ card blobs of slot " + std::to_string(m) + " do not split the inner size as the MoE shape does");
     ls_.hot_experts += experts_->hot_count(m);
   }
-  ls_.cold_experts = static_cast<int64_t>(M) * E - ls_.hot_experts;
+  ls_.cold_experts = static_cast<int64_t>(cfg_.layer_end() - cfg_.first_layer) * E - ls_.hot_experts;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
     ls_.hot_bytes[static_cast<size_t>(c)] = experts_->hot_bytes(c);
     std::vector<const uint8_t *> t(static_cast<size_t>(M) * E);
     std::vector<uint8_t> cf(t.size(), 0);
-    for (int m = 0; m < M; ++m)
+    for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
       for (int e = 0; e < E; ++e) {
         const size_t i = static_cast<size_t>(m) * E + e;
         if (experts_->hot(m, e)) {
@@ -513,7 +532,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.mem.push_back(K.cold);
     q.memcpy(K.tab, t.data(), t.size() * 8);
     q.memcpy(K.cold, cf.data(), cf.size()).wait();
-    for (int m = 0; m < M; ++m) {
+    for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
       k::MoeWeights &w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
       w.blobs = K.tab + static_cast<size_t>(m) * E;
       w.cold = K.cold + static_cast<size_t>(m) * E;
@@ -524,20 +543,29 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (opt.exchange.on) setup_exchange(rank);
 
   // ---- the n-gram table (direct reads from its GGUF shard) and the host attention ----
-  table_ = std::make_unique<EngramTable>(model::GgufModel::open(table_gguf(dir)));
+  if (!pp_) table_ = std::make_unique<EngramTable>(model::GgufModel::open(table_gguf(dir)));
   if (opt.host_attention) {
     hattn_ = std::make_unique<HostAttn>(ck_, cfg_, opt.threads);
     ls_.attention = "host (csa_ref, fp32 weights read at each layer's first use)";
   } else {
     ls_.attention = "device (csa_prep, csa_index, csa_decode)";
   }
-  setup_group(loader);
+  if (!opt.pp2_tp4) setup_group(loader);
+  if (pp_) {
+    ls_.prompt_group = "PP2 pipelined chunks";
+    std::fprintf(stderr, "deepseek41 PP2: cards 4-7 layers 20-39, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
+                 static_cast<unsigned long long>(ls_.dense_bytes[0]), static_cast<long long>(ls_.hot_bytes[0]),
+                 static_cast<unsigned long long>(ls_.slot_bytes), static_cast<long long>(ls_.cold_experts));
+  }
   fab_.mail_seal();  // all peer inbox fills have completed
   ls_.total_s = since_s(t_all);
   for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
 }
 
-void Model::drain() { fab_.drain(); }
+void Model::drain() {
+  if (pp_) pp_->encoder.drain();
+  fab_.drain();
+}
 
 Model::~Model() {
   drain();  // with the CPU pools alive: a kernel still on a card may wait for a pool's answer
@@ -633,7 +661,8 @@ void Model::setup_moe_cpu() {
     cs.act_clamp = sets_->moe.shape.act_clamp;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
-    po.first_core = (c + 1) * threads <= hw ? c * threads : -1;
+    const int core_group = pp_ ? c + pp2::ranks : c;
+    po.first_core = (core_group + 1) * threads <= hw ? core_group * threads : -1;
     cpu_pool_[c] = std::make_unique<k::MoeCpuPool>(cs, po, mail, reinterpret_cast<const uint16_t *>(xh), yh);
     k::MoeCpuLink &lk = cpu_link_[c];
     lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state;
@@ -656,6 +685,10 @@ void Model::setup_moe_cpu() {
 void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  if (pp_) {
+    pp_->encoder.begin_sequence(slot);
+    pp_->prefix.clear();
+  }
   if (hattn_) hattn_->reset();
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset();
@@ -695,6 +728,7 @@ void Model::step(const int32_t *tokens, int rows, int slot) {
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("deepseek41 model: rows 1.." + std::to_string(step_cap_));
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   if (pos_[slot] + rows > cap_) throw std::runtime_error("deepseek41 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
+  if (pp_) return pipeline_step(tokens, rows, &slot, false);
   run_step(tokens, rows, &slot, 0);
 }
 
@@ -707,11 +741,12 @@ void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
     seen |= 1u << slot[r];
     if (pos_[slot[r]] + 1 > cap_) throw std::runtime_error("deepseek41 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   }
+  if (pp_) return pipeline_step(tokens, n, slot, true);
   run_step(tokens, n, slot, 1);
 }
 
 // slot: seg_rows 0 = the one sequence of the rows; seg_rows 1 = each row's sequence.
-void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project) {
+void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project, const std::function<void()> &lookahead) {
   project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
@@ -733,17 +768,19 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   }
   // begin_sequence or the previous step's check_queues already completed
   // the pinned reads. No second wait on each of the eight queues.
-  head_->set_ids(tokens, rows);
+  if (!pp_) head_->set_ids(tokens, rows);
   t_ = StepTimes{};
   const int64_t need = stage_segments(seg_pin_, pos_, slot, rows, seg_rows);
-  const auto id_start = std::chrono::steady_clock::now();
-  eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
-  if (seg_rows) {  // one record and one n-gram row per sequence
-    for (int r = 0; r < rows; ++r) table_ids(tokens + r, 1, pos_[slot[r]], slot[r], r);
-  } else {
-    table_ids(tokens, rows, pos_[slot[0]], slot[0], 0);
+  if (table_) {
+    const auto id_start = std::chrono::steady_clock::now();
+    eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
+    if (seg_rows) {  // one record and one n-gram row per sequence
+      for (int r = 0; r < rows; ++r) table_ids(tokens + r, 1, pos_[slot[r]], slot[r], r);
+    } else {
+      table_ids(tokens, rows, pos_[slot[0]], slot[0], 0);
+    }
+    t_.table += since_ms(id_start);
   }
-  t_.table += since_ms(id_start);
   prun_.reset();
   const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;  // the pool is idle between steps
   const auto t1 = std::chrono::steady_clock::now();
@@ -752,25 +789,26 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     part_mark(-1);
   }
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
-                      nc_ == 8 && cfg_.layers == 40 && !profiling_ && !fab_.profiling() &&
+                      (nc_ == 8 || opt_.pp2_tp4) && cfg_.layers == 40 && !profiling_ && !fab_.profiling() &&
                       !part_prof_ && !hattn_ && opt_.dump_dir.empty();
   try {
     const auto read_start = std::chrono::steady_clock::now();
-    table_->start(eng_ids_.data(), rows);
-    if (replay) table_finish(rows, eng_pin_, k::kStepRows32);
+    if (table_) table_->start(eng_ids_.data(), rows);
+    if (table_ && replay) table_finish(rows, eng_pin_, k::kStepRows32);
     t_.table += since_ms(read_start);
     if (replay) {
       if (!graph_) graph_ = std::make_unique<StepGraph>();
       graph_->current = StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
       replay_one(need);
     } else {
-      submit_step(rows, need, seg_rows, true, project);
+      submit_step(rows, need, seg_rows, table_ != nullptr, project);
     }
   } catch (...) {
     prun_.reset();
     throw;
   }
   const auto t2 = std::chrono::steady_clock::now();
+  if (lookahead) lookahead();
   const uint32_t wire_bits = replay ? StepGraph::finish(*this, true) : check_queues(project);
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
@@ -866,16 +904,18 @@ void Model::host_attention(int l) {
 // weights of the mix before it (prev = mix) and then writes its own.
 void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, bool project) {
   Sets &S = *sets_;
-  const int L = cfg_.layers, H = cfg_.hidden;
+  const int L = cfg_.layer_end(), H = cfg_.hidden;
   const auto &hs = S.mhc.shape;
   const size_t R = static_cast<size_t>(k::kStepRows32);
   const bool dump = !opt_.dump_dir.empty();
   for (int c = 0; c < nc_; ++c)
     fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(seg_rows ? rows : 1) * k::kSegRec * 4);
-  head_->embed(rows);
+  if (!pp_) head_->embed(rows);
+  if (opt_.pp2_tp4)
+    for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
   if (prun_) part_mark(kPartHead);
   if (dump) dump_dev("hc_init", -1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
-  for (int l = 0; l < L; ++l) {
+  for (int l = cfg_.first_layer; l < L; ++l) {
     const int ei = S.eng.index_of(l);
     if (pending && (ei >= 0 || l == L - 1)) {
       const auto t0 = std::chrono::steady_clock::now();
@@ -896,7 +936,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
         if (prun_ && c == 0) part_mark(kPartTable);
         k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
-      } else if (l == 0) {
+      } else if (l == cfg_.first_layer) {
         k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
       } else {  // the previous layer's FFN post, then this layer's attention pre
         k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
@@ -946,6 +986,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     k::mhc_post(fab_.compute(static_cast<size_t>(c)), hs, rows, head_->res(c), K.y, K.mix);
     prev[static_cast<size_t>(c)] = K.mix;  // F_39
   }
+  if (!cfg_.owns(cfg_.layers - 1)) return;
   if (prun_) part_mark(kPartMhc);
   if (dump) dump_dev("l_out", L - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
   head_->final_norm(rows, hs, prev.data());
@@ -984,8 +1025,8 @@ void Model::replay_one(int64_t need) {
       end();
       for (auto &g : recording) bucket.exec.push_back(g.finalize());
       bucket.key = key;
-      std::fprintf(stderr, "deepseek41: recorded TP8 graph, rows %d, segmented %d, CSA bound %lld\n",
-                   key.rows, key.seg_rows, static_cast<long long>(key.bound));
+      std::fprintf(stderr, "deepseek41: recorded TP%d graph, first layer %d, rows %d, segmented %d, CSA bound %lld\n",
+                   nc_, cfg_.first_layer, key.rows, key.seg_rows, static_cast<long long>(key.bound));
     } catch (const sycl::exception &e) {
       end();
       bucket.exec.clear();
@@ -1029,7 +1070,7 @@ std::vector<int32_t> Model::draft(int32_t anchor, int depth) {
     std::array<const k::PairWire *, 8> wires;
     for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
     head_->spark->submit(*head_, wires, static_cast<int>(pos_[0]), anchor, depth);
-    if (check_queues(true)) throw std::runtime_error("DSpark TP8 wire timeout" + wire_captures());
+    if (check_queues(true)) throw std::runtime_error("DSpark wire timeout" + wire_captures());
     return head_->spark->result(depth);
   }
   dspark_->commit(static_cast<int>(pos_[0]), features_);
@@ -1047,13 +1088,20 @@ void Model::discard_suffix(int rows) {
   // CSA's window has 32 spare rows, and the compressor keeps 32 even
   // positions. A verify writes at most six rows, so no retained row is
   // overwritten. Future compressed rows are hidden by position until reuse.
+  if (pp_) return pp2::rollback(rows, pp_->encoder.pos_[0], pos_[0], pp_->encoder.seq_[0]);
   pos_[0] -= rows;
   seq_[0].resize(static_cast<size_t>(pos_[0]));
 }
 
 // ---- reads after a step ----------------------------------------------------------------------------------------------
 
-std::vector<int32_t> Model::tokens(int rows) { return head_->tokens(0, rows); }
+std::vector<int32_t> Model::tokens(int rows) {
+  if (!pp_ || pp_->prefix.empty()) return head_->tokens(0, rows);
+  const int count = std::min(rows, static_cast<int>(pp_->prefix.size()));
+  auto result = head_->tokens(0, rows - count);
+  result.insert(result.begin(), pp_->prefix.begin(), pp_->prefix.begin() + count);
+  return result;
+}
 
 void Model::logits(int rows, std::vector<float> &out) {
   if (rows < 0 || rows > Head::kRows) throw std::invalid_argument("deepseek41 model logits: rows 0..32");
@@ -1061,13 +1109,18 @@ void Model::logits(int rows, std::vector<float> &out) {
   std::vector<float> part(static_cast<size_t>(rows) * V);
   out.resize(static_cast<size_t>(rows) * nc_ * V);
   for (int c = 0; c < nc_; ++c) {
-    fab_.compute(static_cast<size_t>(c)).memcpy(part.data(), head_->card(c).logits, part.size() * 4).wait();
+    const size_t prefix = pp_ ? std::min(static_cast<size_t>(rows), pp_->prefix.size()) * V : 0;
+    auto &q = fab_.compute(c);
+    if (prefix) q.memcpy(part.data(), cards_[c]->prefix_logits, prefix * sizeof(float));
+    if (part.size() > prefix) q.memcpy(part.data() + prefix, head_->card(c).logits, (part.size() - prefix) * sizeof(float));
+    q.wait_and_throw();
     for (int r = 0; r < rows; ++r)
       std::copy_n(part.data() + static_cast<size_t>(r) * V, V, out.data() + (static_cast<size_t>(r) * nc_ + c) * V);
   }
 }
 
 void Model::route_ids(int rows, std::vector<int32_t> &ids) {
+  if (pp_) throw std::logic_error("deepseek41 PP2 does not support the route_ids probe");
   const int M = cfg_.moe_layers(), K = cfg_.topk, T = k::kMoeMaxTopk;
   std::vector<int32_t> raw(static_cast<size_t>(M) * rows * T);
   auto &q = fab_.compute(0);
@@ -1088,7 +1141,7 @@ void Model::count_hits(int rows, uint64_t pool0, bool decode) {
   // Every cold pick goes to the pool (no device fallback). Its count is
   // published before the done word on both prompt and decode requests.
   // Resident steps have no cold picks. Avoid M small readbacks plus q.wait().
-  const uint64_t picks = static_cast<uint64_t>(cfg_.moe_layers()) * cfg_.topk * rows;
+  const uint64_t picks = static_cast<uint64_t>(cfg_.layer_end() - cfg_.first_layer) * cfg_.topk * rows;
   const uint64_t cold = cpu_on_ ? std::min(cpu_pool_[0]->row_picks() - pool0, picks) : 0;
   const uint64_t hot = picks - cold;
   if (decode) {
@@ -1128,6 +1181,7 @@ const char *Model::part_name(int part) {
 }
 
 void Model::set_part_profile(bool on) {
+  if (pp_) throw std::logic_error("deepseek41 PP2 does not support the set_part_profile probe");
   if (on && !fab_.profiling()) throw std::runtime_error("deepseek41 model: the prompt-time split needs a Fabric with queue profiling");
   part_prof_ = on;
 }
@@ -1211,7 +1265,7 @@ std::string Model::wire_captures() {
     uint32_t w[32] = {}, hw[k::kWireCapWords] = {};
     head_->wire_error(c, hw);
     fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
-    if (const std::string t = wire_capture_text(c, w, hw); !t.empty()) d += " card " + std::to_string(c) + ":" + t;
+    if (const std::string t = wire_capture_text(c, w, hw); !t.empty()) d += " card " + std::to_string(fab_.rank_index(c)) + ":" + t;
   }
   return d;
 }
@@ -1239,10 +1293,10 @@ uint32_t Model::StepGraph::finish(Model &m, bool pick) {
   return e;
 }
 
-uint32_t Model::wire_errors() { return check_queues(true); }
+uint32_t Model::wire_errors() { return check_queues(true) | (pp_ ? pp_->encoder.wire_errors() : 0u); }
 
 double Model::gpu_span_ms() const {
-  if (!fab_.profiling()) return -1;
+  if (opt_.pp2_tp4 || !fab_.profiling()) return -1;
   const auto &e = head_->events(0);
   return static_cast<double>(e.pick.get_profiling_info<sycl::info::event_profiling::command_end>() -
                              e.embed.get_profiling_info<sycl::info::event_profiling::command_start>()) /
@@ -1250,7 +1304,7 @@ double Model::gpu_span_ms() const {
 }
 
 Model::MoeCpuStats Model::moe_cpu_stats() const {
-  MoeCpuStats st;
+  MoeCpuStats st = pp_ ? pp_->encoder.moe_cpu_stats() : MoeCpuStats{};
   for (int c = 0; c < nc_; ++c) {
     if (!cpu_pool_[c]) continue;
     st.requests += cpu_pool_[c]->served();
@@ -1267,12 +1321,14 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
   return st;
 }
 
-bool Model::expert_hot(int slot, int expert) const { return experts_->hot(slot, expert); }
+bool Model::expert_hot(int slot, int expert) const {
+  return pp_ && slot < cfg_.first_layer ? pp_->encoder.expert_hot(slot, expert) : experts_->hot(slot, expert);
+}
 
 // The table's drive reads (each row a 4 KiB direct read; 8 KiB at a page border is not counted) and the expert store's
 // background reads (the warm read and the prefetch).
 uint64_t Model::background_read_bytes() const {
-  const uint64_t table = table_ ? static_cast<uint64_t>(table_->rows_read()) * 4096u : 0;
+  const uint64_t table = table_ ? static_cast<uint64_t>(table_->rows_read()) * 4096u : pp_->encoder.background_read_bytes();
   if (!experts_) return table;
   const auto st = experts_->stats();
   return table + st.warm_bytes + st.prefetch_bytes;
@@ -1282,9 +1338,15 @@ common::IqDirectStats Model::direct_stats(bool take_max) const {
   return experts_ ? experts_->direct_stats(take_max) : common::IqDirectStats{};
 }
 
-bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s, "deepseek41"); }
+bool Model::wait_warm(double max_s) const {
+  const auto start = std::chrono::steady_clock::now();
+  if (pp_ && !pp_->encoder.wait_warm(max_s)) return false;
+  if (pp_) max_s = std::max(0., max_s - since_s(start));
+  return !experts_ || experts_->wait_warm(max_s, "deepseek41");
+}
 
 Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
+  if (pp_) throw std::logic_error("deepseek41 PP2 does not support the moe_only probe");
   if (rows < 1 || rows > k::kStepRows32) throw std::invalid_argument("deepseek41 moe_only: rows 1..32");
   if (!fab_.profiling()) throw std::runtime_error("deepseek41 moe_only: needs a fabric with profiling queues");
   Sets &S = *sets_;
@@ -1348,25 +1410,35 @@ bool Model::recover_after_pool_timeout(int wait_ms) {
   } catch (...) {
     return false;
   }
-  bool timed_out = false;  // only the mailbox's timeout is recovered: any other error stops the model
-  for (int c = 0; c < nc_ && cpu_on_; ++c)
-    timed_out = timed_out || (cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_ACQUIRE) != 0u);
+  // A lookahead may leave a late request on either socket. Do not restore any
+  // mailbox until every poller on both stages has finished its final request.
+  std::vector<Model *> stages{this};
+  if (pp_) stages.push_back(&pp_->encoder);
+  bool timed_out = false;
+  for (auto *stage : stages)
+    for (int c = 0; c < stage->nc_ && stage->cpu_on_; ++c) {
+      const auto *mail = stage->cpu_link_[c].mail;
+      if (mail && __atomic_load_n(&mail->timeouts, __ATOMIC_ACQUIRE)) timed_out = true;
+    }
   if (!timed_out) return false;
   const auto t0 = std::chrono::steady_clock::now();
-  for (int c = 0; c < nc_ && cpu_on_; ++c) {
-    k::MoeCpuMail *mail = cpu_link_[c].mail;
-    if (!cpu_pool_[c] || !mail) continue;
-    // the cards are idle, so req is the last request; the poller serves the newest req and then writes done = req
-    while (__atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE)) {
-      if (since_ms(t0) > wait_ms) return false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  for (auto *stage : stages)
+    for (int c = 0; c < stage->nc_ && stage->cpu_on_; ++c) {
+      const auto *mail = stage->cpu_link_[c].mail;
+      if (!stage->cpu_pool_[c] || !mail) continue;
+      while (__atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE)) {
+        if (since_ms(t0) > wait_ms) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
     }
+  for (auto *stage : stages) {
+    for (int c = 0; c < stage->nc_ && stage->cpu_on_; ++c) {
+      if (stage->cpu_pool_[c]) stage->cpu_pool_[c]->serve_group(nullptr);
+      if (auto *mail = stage->cpu_link_[c].mail)
+        stage->timeouts_cleared_ += __atomic_exchange_n(&mail->timeouts, 0u, __ATOMIC_ACQ_REL);
+    }
+    stage->fab_.mail_restore();
   }
-  for (int c = 0; c < nc_ && cpu_on_; ++c) {
-    if (cpu_pool_[c]) cpu_pool_[c]->serve_group(nullptr);  // a group call that threw before its end left it set
-    if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
-  }
-  fab_.mail_restore();
   std::fprintf(stderr, "deepseek41 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
   for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
   ++recoveries_;
@@ -1379,7 +1451,7 @@ void Model::cpu_timeout_check() const {
     if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u) {
       // the bound in force is the link's tick count; it lasts the stated ms at the lowest GT clock and less at a higher one
       const uint64_t ticks = cpu_link_[c].wait_cycles;
-      throw std::runtime_error("deepseek41 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (bound " +
+      throw std::runtime_error("deepseek41 model: card " + std::to_string(fab_.rank_index(c)) + " timed out waiting for the MoE CPU pool (bound " +
                                std::to_string(ticks / k::kGtTicksPerMsMin) + " ms = " + std::to_string(ticks) +
                                " GT ticks; less time at a GT clock above the lowest): the step's output is wrong");
     }

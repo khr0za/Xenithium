@@ -1,4 +1,4 @@
-// The host and TP8 loaders use one set of GGUF metadata and extent checks.
+// The host and GPU loaders use one set of GGUF metadata and extent checks.
 #pragma once
 
 #include <cstring>
@@ -19,8 +19,7 @@ struct File {
   std::unordered_map<std::string, Tensor> tensors;
 };
 
-constexpr int cards = 8, H = DSpark::width, slice = H / cards, inter = 2304 / cards;
-constexpr int local_vocab = DSpark::vocab / cards;
+constexpr int H = DSpark::width;
 enum class Split { replicate, rows, columns, experts, taps };
 
 // Matrix rows are flattened in GGUF order. Each expert has its own row
@@ -29,6 +28,7 @@ struct Shard {
   Tensor src;
   int card;
   Split split;
+  int cards;
 
   int rows() const { return split == Split::rows || split == Split::experts ? src.rows / cards : src.rows; }
   int cols() const { return split == Split::columns || split == Split::taps ? src.cols / cards : src.cols; }
@@ -43,9 +43,9 @@ struct Shard {
   size_t bytes() const { return rows() * stride(cols()); }
 
   void pack(uint8_t *out) const {
-    const int group = split == Split::experts ? inter : rows();
-    constexpr int tap_bytes = slice / 32 * 34;
-    uint8_t taps[DSpark::taps * tap_bytes];
+    const int group = split == Split::experts ? 2304 / cards : rows();
+    const int tap_bytes = H / cards / 32 * 34;
+    uint8_t taps[DSpark::taps * (H / 4 / 32 * 34)];
     for (int r = 0; r < rows(); ++r) {
       const int from = src.rows == rows() ? r : (r / group * cards + card) * group + r % group;
       const auto *p = src.data + from * stride(src.cols);

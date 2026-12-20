@@ -59,7 +59,8 @@ ModelOptions model_options(const serve::Options &o) {
   mo.slots = s.slots;
   mo.step_rows_cap = s.step_rows;
   mo.dspark_path = s.dspark_path;
-  mo.step_graphs = o.graphs && util::env_is_one("XEN_STEP_GRAPHS");
+  mo.pp2_tp4 = util::env_is_one("XEN_DS41_PP2_TP4");
+  mo.step_graphs = o.graphs && (mo.pp2_tp4 || util::env_is_one("XEN_STEP_GRAPHS"));
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
   // The server's --reserve default (0.25) is too small here: the prompt group's scratch is placed after the hot experts.
   // Unset, the model's default applies.
@@ -74,7 +75,7 @@ ModelOptions model_options(const serve::Options &o) {
   mo.threads = o.threads;
   const std::optional<std::string_view> limit_env = util::env_text("XEN_EXCHANGE_LIMIT");
   const int limit = exchange_limit(o.expert_exchange, limit_env ? limit_env->data() : nullptr);
-  mo.exchange.on = limit >= 0;
+  mo.exchange.on = limit >= 0 && !mo.pp2_tp4;
   mo.exchange.limit = std::max(0, limit);
   mo.exchange.cache_gib = checked_env_number("XEN_EXCHANGE_CACHE_GIB", mo.exchange.cache_gib, 0, 1e6, "GiB, 0 = no limit");
   return mo;
@@ -90,7 +91,7 @@ class Backend final : public serve::Backend {
     const bool rank_from_env = rank_env != nullptr && rank_env[0] != '\0';
     const ModelOptions mo = model_options(o_);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false, true, true);  // TP2, TP4 or TP8
+    const auto cards = serve::cards_for(*loader_, mo.pp2_tp4 ? 8 : o_.tp, o_.card, "deepseek41", false, true, true);  // TP2, TP4 or TP8
     // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
@@ -105,9 +106,9 @@ class Backend final : public serve::Backend {
       hot_gib += b;
     }
     std::fprintf(stderr,
-                 "server: model loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); %d slots x %lld tokens; dense %s GiB; hot experts %lld "
+                 "server: %s loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); %d slots x %lld tokens; dense %s GiB; hot experts %lld "
                  "(%s GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB\n",
-                 ls.total_s, m.cards(), ls.dense_s, ls.experts_s, m.slots(), static_cast<long long>(m.capacity()), dense_gib.c_str(),
+                 mo.pp2_tp4 ? "PP2 stage 1" : "model", ls.total_s, m.cards(), ls.dense_s, ls.experts_s, m.slots(), static_cast<long long>(m.capacity()), dense_gib.c_str(),
                  static_cast<long long>(ls.hot_experts), hot_gib.c_str(), static_cast<long long>(ls.cold_experts),
                  static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib);
     std::fprintf(stderr, "server: attention state of a sequence: %.2f MiB of VRAM per card; %d slots: %.2f MiB per card, taken before the hot experts\n",
@@ -116,7 +117,7 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch deepseek41 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
     std::fprintf(stderr, "server: expert exchange %s (%s)\n", ls.exchange.c_str(),
-                 o_.expert_exchange == "off" ? "--expert-exchange off"
+                 mo.pp2_tp4 ? "PP2 uses fixed expert placement" : o_.expert_exchange == "off" ? "--expert-exchange off"
                  : !util::env_set("XEN_EXCHANGE_LIMIT") ? "the default limit 2; XEN_EXCHANGE_LIMIT=0 turns it off"
                                                     : "XEN_EXCHANGE_LIMIT");
     std::fprintf(stderr, "server: prompt group pass %s\n", ls.prompt_group.c_str());
@@ -180,6 +181,7 @@ class Backend final : public serve::Backend {
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
   std::string drafter() const override {
     if (!model_->draft_depth()) return "none";
+    if (util::env_is_one("XEN_DS41_PP2_TP4")) return "dspark-1017-tp4-socket1";
     return model_->cards() == 8 && !util::env_is_one("XEN_DS_DSPARK_HOST") ? "dspark-1017-tp8" : "dspark-1017-host";
   }
   int64_t vocab() const override { return model_->config().vocab; }

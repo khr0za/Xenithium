@@ -12,35 +12,43 @@ namespace xenithium::arch::deepseek41 {
 
 namespace k = xenithium::kernels;
 
-Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
+Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool drafter)
     : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc) {
   const int C = static_cast<int>(fab.size());
   if (C != 2 && C != 4 && C != 8) throw std::runtime_error("deepseek41 head: runs on 2, 4, or 8 cards");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("deepseek41 head: vocab does not split into 16-row tiles per card");
   vpc_ = static_cast<int>(cfg.vocab / C);
+  const bool project = cfg.owns(cfg.layers - 1);
+  const bool pipeline = cfg.first_layer || cfg.end_layer;
   const size_t H = static_cast<size_t>(hidden_), R = static_cast<size_t>(kRows);
+  // The handoff places the lagged FFN mix immediately after the live residual rows.
+  const size_t res_bytes = R * (streams_ * H * sizeof(bf16) + (pipeline ? sizeof(k::MhcMix) : 0));
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
-    const auto &emb = dense.at(c, "token_embd.weight");
-    const auto &norm = dense.at(c, "output_norm.weight");
-    if (emb.bytes != static_cast<size_t>(cfg.vocab) * H * 2 || norm.bytes != H * 4)
-      throw std::runtime_error("deepseek41 head: token_embd must be bf16 [vocab][hidden] and output_norm fp32 [hidden] (raw)");
-    embed_.push_back(reinterpret_cast<const bf16 *>(emb.ptr));
-    norm_.push_back(reinterpret_cast<const float *>(norm.ptr));
-    lm_.push_back(dense.at(c, "output.weight").dense());
-    if (lm_.back().n != vpc_ || lm_.back().k != hidden_) throw std::runtime_error("deepseek41 head: output.weight must hold vocab / cards rows per card");
+    if (cfg.owns(0) || drafter) {
+      const auto &emb = dense.at(c, "token_embd.weight");
+      if (emb.bytes != static_cast<size_t>(cfg.vocab) * H * 2)
+        throw std::runtime_error("deepseek41 head: token_embd must be bf16 [vocab][hidden]");
+      embed_.push_back(reinterpret_cast<const bf16 *>(emb.ptr));
+    }
 
     Card &K = cards_[static_cast<size_t>(c)];
     auto dev = [&](size_t bytes) { return fab.alloc(static_cast<size_t>(c), std::max<size_t>(bytes, 4096)); };
-    K.res = static_cast<bf16 *>(dev(R * streams_ * H * 2));
+    K.res = static_cast<bf16 *>(dev(res_bytes));
+    K.wire.error = static_cast<uint32_t *>(dev(3 * 64));  // pick, attention and MoE captures, one cache line each
+    if (!project) continue;
+    const auto &norm = dense.at(c, "output_norm.weight");
+    if (norm.bytes != H * 4) throw std::runtime_error("deepseek41 head: output_norm must be fp32 [hidden]");
+    norm_.push_back(reinterpret_cast<const float *>(norm.ptr));
+    lm_.push_back(dense.at(c, "output.weight").dense());
+    if (lm_.back().n != vpc_ || lm_.back().k != hidden_) throw std::runtime_error("deepseek41 head: output.weight must hold vocab / cards rows per card");
     K.out = static_cast<bf16 *>(dev(R * H * 2));
     K.logits = static_cast<float *>(dev(R * vpc_ * 4));
     K.tokens = static_cast<int32_t *>(dev(k::kPickMaxRows * 4));
     K.scratch = dev(k::pick_scratch_bytes(vpc_));
-    K.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 8192, true));
+    K.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 8192, !pipeline));
     K.wire.step = static_cast<int32_t *>(dev(4));
-    K.wire.error = static_cast<uint32_t *>(dev(3 * 64));  // pick, attention and MoE captures, one cache line each
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
   static_assert(2 * kRows * sizeof(int32_t) <= 4096);
@@ -51,15 +59,19 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     Card &K = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
     // Rows past a step's live rows are read by the GEMMs (row_shape): zero them once, so they stay finite.
-    q.memset(K.res, 0, R * streams_ * H * 2);
+    q.memset(K.res, 0, res_bytes);
+    q.memset(K.wire.error, 0, 64);
+    q.fill(K.wire.error + k::kWireCapAt, k::kWireCapArmed, 1);  // the first timed-out pick's record (comm/wire.hpp)
+    if (!project) {
+      q.wait();
+      continue;
+    }
     q.memset(K.out, 0, R * H * 2);
     K.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
     if (C >= 4) K.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
     if (C == 8) K.wire.peer3_inbox = cards_[static_cast<size_t>(c ^ 4)].wire.inbox;  // the third hop
     q.memcpy(K.wire.inbox, empty.data(), 8192);
     q.memset(K.wire.step, 0, 4);
-    q.memset(K.wire.error, 0, 64);
-    q.fill(K.wire.error + k::kWireCapAt, k::kWireCapArmed, 1);  // the first timed-out pick's record (comm/wire.hpp)
     q.wait();
   }
 }

@@ -1,0 +1,303 @@
+// CPU reference with the Flash layer map, 64 heads, 512-wide latents and 2304-wide IQ down rows.
+// Shrink the hidden and low-rank projections. Use dyadic weights for exact TP sums on this fixture.
+#include "../src/arch/deepseek41/pp2_tp4.hpp"
+#include "../src/arch/deepseek41/step_graph.hpp"
+#include "xenithium/arch/deepseek41/dspark.hpp"
+#include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/model/config.hpp"
+
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace d = xenithium::arch::deepseek41;
+namespace pp = d::pp2;
+namespace k = xenithium::kernels;
+
+namespace {
+void check(bool ok, const char *message) {
+  if (!ok) throw std::runtime_error(message);
+}
+
+constexpr int H = 8, W = 4 * H;
+using Row = std::array<float, H>;
+using Streams = std::array<uint16_t, W>;
+using Trace = std::array<Streams, 40>;
+
+uint16_t bf16(float v) {
+  check(std::isfinite(v), "nonfinite residual");
+  auto u = std::bit_cast<uint32_t>(v);
+  return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
+}
+float unpack(uint16_t v) { return std::bit_cast<float>(uint32_t(v) << 16); }
+
+struct State {
+  Streams res;
+  k::MhcMix mix{};
+};
+
+// Each card keeps its own CSA stores. Reset positions between independent slots while
+// retaining the allocated windows. Consecutive verify rows share the same histories.
+struct Reference {
+  d::Config cfg;
+  k::CsaShape shape;
+  std::vector<k::CsaRefSeq> seq;
+  std::vector<float> data = std::vector<float>(128 * 512);
+  std::array<float, 512> norm;
+  k::CsaRefWeights w;
+  k::MhcShape mhc;
+  std::array<float, 24 * W> fn;
+  std::array<float, 24> base;
+  float scales[3] = {1, 1, 1};
+
+  Reference(d::Config config, int cards) : cfg(config), shape(cfg.csa_shape()) {
+    shape.hidden = mhc.hidden = H;
+    shape.q_rank = 2;
+    shape.o_rank = 2;
+    mhc.lag_pre = true;
+    mhc.norm_eps = shape.eps;
+    for (int c = 0; c < cards; ++c) seq.emplace_back(40);
+    for (size_t j = 0; j < data.size(); ++j) data[j] = (int((j * 37 + j / 13) % 17) - 8) / 512.f;
+    norm.fill(1.f);
+    const auto *a = data.data(), *g = norm.data();
+    w = {a, g, a, a, g, a, a, a, a, a, g, a, g, a, a};
+    std::copy_n(a, fn.size(), fn.begin());
+    for (int i = 0; i < 24; ++i) base[i] = (i % 7 - 3) / 8.f;
+  }
+
+  void reset() {
+    for (auto &s : seq) {
+      for (auto &win : s.win) win.n = 0;
+      s.kv.assign(40, {});
+      s.sel.assign(40, {});
+    }
+  }
+
+  Row attention(int l, const Row &x) {
+    const int heads = 64 / seq.size();
+    Row out{};
+    for (int c = 0; c < int(seq.size()); ++c) {
+      Row part{};
+      k::csa_ref_step(shape, l, w, x.data(), seq[c], part.data(), nullptr, {c * heads, heads, true});
+      for (int j = 0; j < H; ++j) out[j] += part[j];
+    }
+    return out;
+  }
+
+  Row down(int l, const Row &x) {
+    const auto type = l < 20 ? k::IqType::iq1_s : k::IqType::iq2_xxs;
+    const auto layout = k::iq_tp_layout(5120, 2304, seq.size(), type, type);
+    const int stride = k::iq_block_bytes(type);
+    std::array<uint8_t, 9 * 66> raw{};
+    for (int b = 0; b < 9; ++b) {
+      raw[b * stride + 1] = 0x24;
+      for (int j = 2; j < stride; ++j) raw[b * stride + j] = uint8_t(13 * j + 23 * b + l);
+    }
+    Row out{};
+    for (int c = 0; c < int(seq.size()); ++c) {
+      std::vector<float> weights(layout.dn_k());
+      k::iq_dequant_row(type, raw.data() + layout.dn_first(c) * stride, weights.data(), layout.dn_k());
+      Row part{};
+      for (int j = 0; j < layout.inter_c(); ++j) {
+        const int col = c * layout.inter_c() + j;
+        const float h = std::round(4 * x[col % H]) * (col % 5 - 2);
+        part[col % H] += weights[layout.h_off(c) + j] * h;
+      }
+      for (int j = 0; j < H; ++j) out[j] += part[j] / 64;
+    }
+    return out;
+  }
+
+  State run(State state, Trace &trace) {
+    std::array<float, W> res;
+    for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
+      for (int i = 0; i < W; ++i) {
+        res[i] = unpack(state.res[i]);
+        if (cfg.is_engram(l)) res[i] = unpack(bf16(res[i] + (i % 5 - 2) / 16.f));
+      }
+      for (int sub = 0; sub < 2; ++sub) {
+        Row x;
+        k::mhc_pre_ref(mhc, 1, res.data(), fn.data(), base.data(), scales, norm.data(), x.data(),
+                       &state.mix, nullptr, l || sub ? &state.mix : nullptr);
+        for (auto &v : x) v = unpack(bf16(v));
+        Row y = sub ? down(l, x) : attention(l, x);
+        for (auto &v : y) v = unpack(bf16(v));
+        k::mhc_post_ref(mhc, 1, res.data(), y.data(), &state.mix);
+        for (int i = 0; i < W; ++i) res[i] = unpack(state.res[i] = bf16(res[i]));
+      }
+      trace[l] = state.res;
+    }
+    return state;
+  }
+};
+
+struct HostGroup {
+  struct Queue {
+    int copies = 0;
+    struct Event {
+      void *dst;
+      const void *src;
+      size_t bytes;
+      void wait_and_throw() { std::memcpy(dst, src, bytes); }
+    };
+    Event memcpy(void *dst, const void *src, size_t n) {
+      ++copies;
+      return {dst, src, n};
+    }
+  };
+  Queue q[4];
+  std::vector<uint16_t> data[4];
+  Queue &queue(int r) { return q[r]; }
+  uint16_t *res(int r) { return data[r].data(); }
+  explicit HostGroup(int rows) {
+    for (auto &v : data) v.resize(rows * (W + sizeof(k::MhcMix) / 2));
+  }
+};
+
+void parity(const d::Config &cfg, int n, bool chain) {
+  auto first = cfg, second = cfg;
+  pp::select_stage(first, 0);
+  pp::select_stage(second, 1);
+  Reference tp8(cfg, 8), enc(first, 4), dec(second, 4);
+  std::vector<Trace> expected(n), got(n);
+  std::vector<State> seed(n), result(n);
+  for (int r = 0; r < n; ++r) {
+    for (int i = 0; i < W; ++i) seed[r].res[i] = bf16(((17 * r + 7 * i) % 53 - 26) / 16.f);
+    if (!chain) tp8.reset();
+    result[r] = tp8.run(seed[r], expected[r]);
+  }
+
+  HostGroup src(n), dst(n);
+  pp::Handoff handoff;
+  int produced = 0, consumed = 0;
+  auto encode = [&](pp::Chunk b) {
+    check(b.begin == produced, "encoder schedule");
+    for (int i = 0; i < b.rows; ++i) {
+      if (!chain) enc.reset();
+      auto s = enc.run(seed[produced], got[produced]);
+      for (int r = 0; r < 4; ++r) {
+        std::memcpy(src.res(r) + i * W, s.res.data(), sizeof s.res);
+        std::memcpy(pp::mix(src.res(r), b.rows, H) + i, &s.mix, sizeof s.mix);
+      }
+      ++produced;
+    }
+  };
+  auto copy = [&](pp::Chunk b) { handoff.transfer(src, dst, b.rows, H); };
+  auto decode = [&](pp::Chunk b, auto lookahead) {
+    handoff.consume();
+    check(consumed == b.begin && produced == b.begin + b.rows, "decoder schedule");
+    for (int r = 0; r < 4; ++r)
+      check(!std::memcmp(src.res(r), dst.res(r), b.rows * (sizeof(Streams) + sizeof(k::MhcMix))), "truncated stage state");
+    lookahead();
+    check(produced == n, "second microbatch missed the overlap");
+    for (int i = 0; i < b.rows; ++i) {
+      State s;
+      std::memcpy(s.res.data(), dst.res(0) + i * W, sizeof s.res);
+      std::memcpy(&s.mix, pp::mix(dst.res(0), b.rows, H) + i, sizeof s.mix);
+      if (!chain) dec.reset();
+      auto final = dec.run(s, got[consumed]);
+      check(expected[consumed] == got[consumed], "TP8 and PP2 differ in a layer");
+      check(!std::memcmp(&final.mix, &result[consumed].mix, sizeof final.mix), "head collapse coefficients");
+      ++consumed;
+    }
+  };
+  pp::pipeline(n, chain ? n : (n + 1) / 2, encode, copy, decode);
+  check(consumed == n, "missing output");
+  for (auto &q : src.q) check(q.copies == (chain || n == 1 ? 1 : 2), "one copy per rank and microbatch");
+  std::printf("40-layer BF16 residual parity, %s rows %d\n", chain ? "verify" : "slot", n);
+}
+
+void schedule() {
+  using Key = d::StepGraphKey;
+  int64_t pos[16];
+  int slots[16];
+  for (int i = 0; i < 16; ++i) {
+    pos[i] = 1017 + i;
+    slots[i] = 15 - i;
+  }
+  for (int n = 1; n <= 16; ++n) {
+    int seen = 0;
+    const int cap = (n + 1) / 2;
+    auto encode = [&](pp::Chunk b) {
+      int32_t record[16 * k::kSegRec]{};
+      auto need = d::stage_segments(record, pos, slots + b.begin, b.rows, 1);
+      auto key = Key::make(b.rows, 1, need, 4096, 0, 0);
+      check(key.bucket() != Key::make(b.rows, 0, need, 4096, 0, 0).bucket(), "chain shares a slot graph");
+      for (int i = 0; i < b.rows; ++i) {
+        auto row = k::seg_row(record, k::kSegRec, 1, i);
+        check(row.slot == slots[b.begin + i] && row.pos == pos[row.slot] && row.pos < key.bound, "slot or bound");
+      }
+    };
+    pp::pipeline(n, cap, encode, [](pp::Chunk) {}, [&](pp::Chunk b, auto next) {
+      check(seen == b.begin, "reordered outputs");
+      next();
+      seen += b.rows;
+    });
+    check(seen == n, "partial batch");
+  }
+  std::vector<int> order;
+  pp::pipeline(65, 32, [&](pp::Chunk b) { order.push_back(b.begin); },
+               [&](pp::Chunk b) { order.push_back(100 + b.rows); },
+               [&](pp::Chunk b, auto next) {
+                 order.push_back(200 + b.begin);
+                 next();
+                 order.push_back(300 + b.begin);
+               });
+  check(order == std::vector<int>{0, 132, 200, 32, 300, 132, 232, 64, 332, 101, 264, 364}, "prompt overlap and tail");
+
+  HostGroup a(1), b(1);
+  pp::Handoff link;
+  for (int tick = 1; tick <= 2; ++tick) {
+    for (int r = 0; r < 4; ++r) std::fill(a.data[r].begin(), a.data[r].end(), tick * 10 + r);
+    link.transfer(a, b, 1, H);
+    link.consume();
+    for (int r = 0; r < 4; ++r) check(a.data[r] == b.data[r], "misdirected peer copy");
+    bool refused = false;
+    try {
+      link.consume();
+    } catch (const std::logic_error &) {
+      refused = true;
+    }
+    check(refused, "reused completion flag");
+  }
+}
+
+void verify_rollback() {
+  for (int rejected = 0; rejected <= d::DSpark::max_depth; ++rejected) {
+    int64_t first = 134, second = first;
+    std::vector<int32_t> tokens(128, 3);
+    tokens.insert(tokens.end(), {7, 11, 13, 17, 19, 23});
+    pp::rollback(rejected, first, second, tokens);
+    check(first == second && first == 134 - rejected && tokens.size() == size_t(first), "rejected tail retained");
+    tokens.push_back(31);
+    check(tokens[134 - rejected] == 31 && tokens[128] == 7, "correction or anchor lost");
+  }
+}
+}  // namespace
+
+int main() {
+  const auto cfg = d::Config::parse(xenithium::model::ModelConfig::load("tests/data/deepseek41"));
+  check(pp::bytes(1, cfg.hidden) == 41056 && pp::bytes(32, cfg.hidden) == 1313792, "handoff byte count");
+  int64_t slots = 0;
+  for (int stage : {0, 1}) {
+    auto local = cfg;
+    pp::select_stage(local, stage);
+    slots += d::slot_state_bytes(local, 4096);
+    uint64_t hot = 0;
+    for (int l = 0; l < 40; ++l) {
+      check(local.owns(l) == (l / 20 == stage), "wrong layer placement");
+      if (l >= d::DSpark::first_layer) check(local.owns(l) == (stage == 1), "remote tap");
+      if (!local.owns(l)) continue;
+      const auto iq1 = k::IqType::iq1_s, iq2 = k::IqType::iq2_xxs;
+      const auto gu = l < 30 || (l >= 35 && l < 39) ? iq1 : iq2;
+      hot += k::iq_tp_layout(cfg.hidden, cfg.moe_inter, 4, gu, l < 20 ? iq1 : iq2).stride * cfg.experts;
+    }
+    check(hot == (stage ? 17490247680ull : 14753464320ull), "UD-IQ1_S aligned hot bytes");
+  }
+  check(slots == d::slot_state_bytes(cfg, 4096), "lost or replicated CSA state");
+  for (int n : {1, 4, 16}) parity(cfg, n, false);
+  for (int n : {5, 6}) parity(cfg, n, true);
+  schedule();
+  verify_rollback();
+}

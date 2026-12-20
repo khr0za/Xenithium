@@ -290,15 +290,17 @@ bool IqAdviseWorker::post(const uint64_t *handles, int n) {
 }
 
 std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
-                                const std::vector<double> *rank) {
+                                const std::vector<double> *rank, int first, int end) {
   const int L = static_cast<int>(blob_bytes.size());
+  if (!end) end = L;
+  if (first < 0 || first > end || end > L) fail("bad MoE slot range");
   const size_t LE = static_cast<size_t>(L) * experts;
   const uint64_t cap = budget < 0 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(budget);
   std::vector<uint8_t> hot(LE, 0);
   uint64_t used = 0;
   if (rank == nullptr) {  // even split: round robin over the slots, lowest expert ids first
     for (int e = 0; e < experts; ++e)
-      for (int m = 0; m < L; ++m) {
+      for (int m = first; m < end; ++m) {
         if (used + blob_bytes[static_cast<size_t>(m)] > cap) return hot;
         used += blob_bytes[static_cast<size_t>(m)];
         hot[static_cast<size_t>(m) * experts + e] = 1;
@@ -311,8 +313,8 @@ std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int exper
     const double k = (*rank)[i] / (static_cast<double>(cards) * static_cast<double>(blob_bytes[i / experts]));
     key[i] = k == k ? k : -std::numeric_limits<double>::infinity();  // NaN goes last
   }
-  std::vector<size_t> order(LE);
-  std::iota(order.begin(), order.end(), size_t{0});
+  std::vector<size_t> order(static_cast<size_t>(end - first) * experts);
+  std::iota(order.begin(), order.end(), static_cast<size_t>(first) * experts);
   // index order = (m, e) order: a tie goes to the lower m, then to the lower expert id
   std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return key[a] != key[b] ? key[a] > key[b] : a < b; });
   for (const size_t i : order) {
@@ -506,6 +508,9 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   const auto t_all = clk::now();
   stats_ = {};
   const int L = cfg_.layers, E = cfg_.experts;
+  first_ = opt.first_layer;
+  end_ = opt.end_layer ? opt.end_layer : L;
+  if (first_ < 0 || first_ >= end_ || end_ > L) fail("bad MoE slot range");
   read_manifest(opt.model_dir + "/native/XIQ.json");
   open_shards();
   advised_ms_ = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(L) * E);
@@ -514,7 +519,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   std::vector<size_t> bb(static_cast<size_t>(L));
   for (int m = 0; m < L; ++m) bb[static_cast<size_t>(m)] = slots_[static_cast<size_t>(m)].lay.stride;
   // live exchange: `spares` free blobs of each distinct blob size, out of the hot budget
-  std::vector<size_t> sizes(bb);
+  std::vector<size_t> sizes(bb.begin() + first_, bb.begin() + end_);
   std::sort(sizes.begin(), sizes.end());
   sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
   if (opt.spares < 0) fail("spares < 0");
@@ -527,7 +532,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
     if (budget >= 0) budget -= spare_bytes;
     stats_.spare_bytes = spare_bytes;
   }
-  is_hot_ = iq_hot_set(bb, E, cards_, budget, opt.rank);
+  is_hot_ = iq_hot_set(bb, E, cards_, budget, opt.rank, first_, end_);
   if (opt.rank != nullptr) {
     order_key_.resize(is_hot_.size());
     for (size_t i = 0; i < order_key_.size(); ++i) order_key_[i] = (*opt.rank)[i] / (static_cast<double>(cards_) * bb[i / E]);
@@ -582,7 +587,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   const auto t_g = clk::now();
   gather_hot(opt);
   stats_.gather_s = secs(t_g);
-  for (int m = 0; m < L; ++m) {
+  for (int m = first_; m < end_; ++m) {
     const Slot &s = slots_[static_cast<size_t>(m)];
     stats_.cold_bytes += static_cast<uint64_t>(E - hot_[static_cast<size_t>(m)]) * (2 * s.gu_expert + s.dn_expert);
   }
@@ -609,14 +614,20 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   }
 }
 
+std::vector<size_t> IqExpertStore::cold_keys() const {
+  std::vector<size_t> cold;
+  for (size_t i = key(first_, 0); i < key(end_, 0); ++i)
+    if (!is_hot_[i]) cold.push_back(i);
+  if (!order_key_.empty())
+    std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
+  return cold;
+}
+
 // The cold experts (as at load), best rank first (else by m, expert), read into the page cache by warm_threads threads,
 // each taking the next whole expert, until warm_gib (or min(MemAvailable, cgroup room) - 4 GiB) is taken.
 void IqExpertStore::start_warm(const IqStoreOptions &opt) {
-  std::vector<size_t> cold;
-  for (size_t i = 0; i < is_hot_.size(); ++i)
-    if (!is_hot_[i]) cold.push_back(i);
+  auto cold = cold_keys();
   if (!order_key_.empty()) {
-    std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
     // The read ends at the first expert that the route counts never picked (XEN_WARM_ZERO_COUNT=1: it goes on, as
     // before). core5, v3: 1,140 such experts took 25 GB, and the cgroup's limit then dropped the experts in use.
     if (!util::env_is_one("XEN_WARM_ZERO_COUNT"))
@@ -720,11 +731,7 @@ uint64_t IqExpertStore::start_cold_prewarm(uint64_t max_bytes, bool whole_only, 
     prewarm_.join();
   }
   const size_t E = static_cast<size_t>(cfg_.experts);
-  std::vector<size_t> cold;
-  for (size_t i = 0; i < is_hot_.size(); ++i)
-    if (!is_hot_[i]) cold.push_back(i);
-  if (!order_key_.empty())
-    std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
+  const auto cold = cold_keys();
   const auto pages = [](const IqFileRange &r) { return ((r.offset + r.bytes + kPage - 1) & ~(kPage - 1)) - (r.offset & ~(kPage - 1)); };
   std::vector<IqFileRange> ranges;
   uint64_t planned = 0;
@@ -992,11 +999,7 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
 void IqExpertStore::populate_cold(const IqStoreOptions &opt) {
   constexpr int kPopulateRead = 22;  // MADV_POPULATE_READ (Linux 5.14)
   const int E = cfg_.experts;
-  std::vector<size_t> cold;
-  for (size_t i = 0; i < is_hot_.size(); ++i)
-    if (!is_hot_[i]) cold.push_back(i);
-  if (!order_key_.empty())
-    std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
+  const auto cold = cold_keys();
   const uint64_t avail = mem_available(), room = cgroup_room(), keep = 4ull << 30;
   const uint64_t budget = std::min(avail, room) > keep ? std::min(avail, room) - keep : 0;
   struct Range {
@@ -1058,7 +1061,7 @@ int64_t IqExpertStore::hot_bytes(int card) const {
 int IqExpertStore::max_cold(int *mp) const {
   check(0, 0, 0);
   int most = -1, at = 0;
-  for (int m = 0; m < cfg_.layers; ++m)
+  for (int m = first_; m < end_; ++m)
     if (cfg_.experts - hot_[static_cast<size_t>(m)] > most) most = cfg_.experts - hot_[static_cast<size_t>(m)], at = m;
   if (mp != nullptr) *mp = at;
   return most;
@@ -1120,7 +1123,7 @@ void IqExpertStore::direct_setup(const IqStoreOptions &opt) {
   if (on == "0") return;
   const bool force = on == "1";
   uint64_t slot = 0, cold = 0;
-  for (size_t m = 0; m < slots_.size(); ++m) {
+  for (size_t m = static_cast<size_t>(first_); m < static_cast<size_t>(end_); ++m) {
     // a range that starts off a 4 KiB border takes one page more than its bytes
     const auto pages = [](uint64_t n) { return ((n + kPage - 1) & ~(kPage - 1)) + kPage; };
     slot = std::max(slot, 2 * pages(slots_[m].gu_expert) + pages(slots_[m].dn_expert));
@@ -1168,17 +1171,17 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   const int L = cfg_.layers, E = cfg_.experts;
   const double g = static_cast<double>(1ull << 30);
   dclass_.assign(static_cast<size_t>(L), 0);
-  for (int m = 0; m < L; ++m)
+  for (int m = first_; m < end_; ++m)
     for (int e = 0; e < E; ++e) {
       const DirectParts p = direct_parts(m, e);
       dclass_[static_cast<size_t>(m)] = std::max<size_t>(dclass_[static_cast<size_t>(m)], p.len[0] + p.len[1] + p.len[2]);
     }
-  std::vector<size_t> sizes(dclass_);
+  std::vector<size_t> sizes(dclass_.begin() + first_, dclass_.begin() + end_);
   std::sort(sizes.begin(), sizes.end());
   sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
   uint64_t need = 0;
   int cold = 0;
-  for (int m = 0; m < L; ++m) {
+  for (int m = first_; m < end_; ++m) {
     need += static_cast<uint64_t>(E - hot_[static_cast<size_t>(m)]) * dclass_[static_cast<size_t>(m)];
     cold += E - hot_[static_cast<size_t>(m)];
   }
@@ -1201,7 +1204,7 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   size_t at = 0;
   int s = 0;
   std::vector<int> order;
-  for (int m = 0; m < L; ++m)
+  for (int m = first_; m < end_; ++m)
     for (int e = 0; e < E; ++e) {
       if (is_hot_[key(m, e)]) continue;
       dext_off_[static_cast<size_t>(s)] = at, dext_bytes_[static_cast<size_t>(s)] = dclass_[static_cast<size_t>(m)];

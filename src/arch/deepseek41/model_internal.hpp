@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "layers.hpp"
+#include "pp2_tp4.hpp"
 #include "moe.hpp"
 #include "xenithium/arch/deepseek41/model.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
@@ -12,6 +13,14 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 
 namespace xenithium::arch::deepseek41 {
+
+struct Model::Pipeline {
+  Pipeline(const l0::Loader &loader, Fabric &parent, const std::string &dir, ModelOptions options);
+  Fabric first, second;
+  Model encoder;
+  pp2::Handoff handoff;
+  std::vector<int32_t> prefix;
+};
 
 struct Model::Sets {
   MhcSet mhc;
@@ -25,6 +34,7 @@ struct Model::Sets {
 struct Model::Card {
   using bf16 = sycl::ext::oneapi::bfloat16;
   std::vector<void *> mem;               // every allocation below (released by the model)
+  float *prefix_logits = nullptr;         // Stage 1, first microbatch while the second projects
   bf16 *x = nullptr;                     // [rows][hidden]: a block's input (mHC pre)
   bf16 *y = nullptr;                     // [rows][hidden]: a block's output (both cards the same)
   kernels::MhcMix *mix = nullptr;        // [rows]: one mix buffer for the whole lagged chain (mhc.hpp: prev may be mix)

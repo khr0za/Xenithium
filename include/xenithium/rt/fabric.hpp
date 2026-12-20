@@ -22,6 +22,8 @@ class Fabric {
   // profiling: the compute queues record event timestamps (probes and tests read them). Servers pass false unless a
   // profile is requested: every submit to a profiling queue costs extra host time.
   Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling = true);
+  // A contiguous TP group. The parent owns the shared native context and must outlive the group.
+  Fabric(Fabric &parent, size_t first, size_t count);
   bool profiling() const { return profiling_; }
   // the property list of a compute queue (in order, plus profiling when on); side queues of a model take the same
   static sycl::property_list queue_props(bool profiling);
