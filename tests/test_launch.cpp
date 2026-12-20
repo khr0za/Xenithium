@@ -163,7 +163,7 @@ void test_catalog(const std::string &root) {
   expect(check_value(*hot, "auto", "qwen38", root).empty() && check_value(*hot, "/nonexistent/hot-rank.xrc", "qwen38", root).empty(),
          "XEN_HOT_RANK: auto valid, and a file that does not exist yet is fine (the server records it)");
   const Spec *hotn = cat.find("XEN_HOT");
-  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38, glm53, deepseek41 only" && hotn->kind == Kind::Int,
+  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38, glm53, deepseek4, deepseek41 only" && hotn->kind == Kind::Int,
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");

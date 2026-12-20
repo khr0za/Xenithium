@@ -11,6 +11,7 @@
 // DeepSeek (IqBlobLayout h_pad > 0): a card's down rows hold 5 super-blocks (k = dn_k = inter_c + h_pad). gate_up writes
 // h at column card x h_pad of a dn_k-column window and zeros the rest of the window. down runs NB 5, S 1.
 // On 4 cards: 3 super-blocks, h at column h_off(card) (0, 64, 128, 192), down runs NB 3 (also q4_k, q6_k, iq4_xs: dn_pad).
+// On 8 cards: 2 super-blocks, 288 h columns starting at 32 x card, zero padding on both sides.
 // Four launch forms have a switch each (default on; =0 gives the form before it, with the same bits): XEN_IQ_ROW2,
 // XEN_IQ_GRID6, XEN_IQ_HPQ (below) and the groups field of XEN_IQ_DN (IqConfig).
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
@@ -26,6 +27,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "moe/moe_iq_dec.hpp"
+#include "moe/moe_mxfp4_dec.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -272,6 +274,7 @@ struct IqGuArgs {
   int hoff = 0;  // decode: the h column of output column 0 (DeepSeek: card x h_pad)
   int h_pad = 0, pad_at = 0;  // decode: h_pad zero columns at column pad_at of every computed h row (DeepSeek, 2 cards)
   uint32_t pad64 = 0;  // decode, DeepSeek on 4 cards: bit z = columns [64 z, 64 z + 64) of every computed h row are zero
+  uint32_t pad32 = 0;  // decode, TP8 padded: bit z = columns [32 z, 32 z + 32) of every computed h row are zero
   float zero = 0.f;  // 0, unknown to the device compiler: iq_rows' accumulators start from it ("one row, the same bits")
   int nl = 0, cap = 0;  // decode: the slots [0, nl); cap > 0 = the work-group rows of the hot list's grid (iq_grid_slot)
   int row2 = 0;  // decode: 1 = the 2-row pass (XEN_IQ_ROW2)
@@ -358,6 +361,8 @@ inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
         for (int z = 0; z < a.h_pad; z += 128) esimd::block_store<uint32_t, 64>(reinterpret_cast<uint32_t *>(hp + a.pad_at + z), simd<uint32_t, 64>(0u));
         for (uint32_t zm = a.pad64; zm; zm &= zm - 1u)
           esimd::block_store<uint32_t, 32>(reinterpret_cast<uint32_t *>(hp + __builtin_ctz(zm) * 64), simd<uint32_t, 32>(0u));
+        for (uint32_t zm = a.pad32; zm; zm &= zm - 1u)
+          esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t *>(hp + __builtin_ctz(zm) * 32), simd<uint32_t, 16>(0u));
       }
     }
     if constexpr (!LIST) {
@@ -592,13 +597,14 @@ void iq_check(const MoeShape &s, const MoeWeights &w, int kM) {
   const IqBlobLayout &l = w.iq;
   const int ic = l.inter_c(), ho = s.card >= 0 && s.card < l.cards ? l.h_off(s.card) : -1;
   const bool pad_ok = l.cards == 2 ? l.dn_nb() == 5 && l.h_pad % 128 == 0
-                                   : l.cards == 4 && l.dn_nb() == 3 && ic % 64 == 0 && ho >= 0 && ho % 64 == 0 && ho + ic <= l.dn_k();
-  const bool k_ok = l.h_pad == 0 ? ic % 512 == 0 : ic % 16 == 0 && pad_ok && l.dn_k() == ic + l.h_pad && l.dn_k() <= std::max(s.inter, s.shared_inter);
+                    : l.cards == 4 ? l.dn_nb() == 3 && ic % 64 == 0 && ho >= 0 && ho % 64 == 0 && ho + ic <= l.dn_k()
+                                   : l.cards == 8 && l.dn_nb() == 2 && ic % 32 == 0 && ho >= 0 && ho % 32 == 0 && ho + ic <= l.dn_k();
+  const bool k_ok = l.h_pad == 0 ? ic % 256 == 0 : ic % 16 == 0 && pad_ok && l.dn_k() == ic + l.h_pad && l.dn_k() <= std::max(s.inter, s.shared_inter);
   if (!s.iq || !s.tp || s.rot || s.a8 || s.down_bf16 || kM > kStepRows32 || l.hidden != s.hidden || l.inter != s.inter || l.cards != s.cards ||
       s.hidden % 512 || s.hidden / 512 > kIqSMax || !k_ok)
     throw std::invalid_argument("moe_iq: needs MoeShape iq + tp (no rot / a8 / down_bf16), steps of up to 32 rows, MoeWeights::iq of this shape, "
                                 "hidden a multiple of 512, inter / cards a multiple of 512 or (h_pad > 0) of 16 with 5 down super-blocks on 2 cards, "
-                                "or of 64 with 3 on 4 cards");
+                                "or of 64 with 3 on 4 cards, or of 32 with 2 on 8 cards");
 }
 
 // Pre-quantised activations (PQ): every lookup and sign variant (IqConfig). Work-items quantise: the default variant
@@ -606,8 +612,8 @@ void iq_check(const MoeShape &s, const MoeWeights &w, int kM) {
 // down: iq3_xxs 3,2 (1 row: 55.1 us against 85.8 us for 1,1), iq4_xs its one form.
 template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, IqConfig c) {
-  if constexpr (std::is_same_v<DEC, DecIq4xs>) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);  // its one form
-  if constexpr (std::is_same_v<DEC, DecIq1m>) {  // no signs. lookup 3 (SLM, the default with PQ) or 1 (global)
+  if constexpr (std::is_same_v<DEC, DecMxfp4Device> || std::is_same_v<DEC, DecIq4xs>) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);  // its one form
+  if constexpr (std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s>) {  // no signs. lookup 3 (SLM, the default with PQ) or 1 (global)
     // 1 row x 6 experts: 3,1 71.1 us, 1,1 87.3 us.
     if constexpr (PQ)
       if (c.lookup == 0 || c.lookup >= 3) return iq_gate_up<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
@@ -643,7 +649,7 @@ sycl::event dn_by_variant(sycl::queue &q, const IqDnArgs &a, int nl, IqConfig c)
     }
     return iq_down<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl);
   }
-  if constexpr (std::is_same_v<DEC, DecIq1m>) {  // lookup 1 (the default) or 3
+  if constexpr (std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s>) {  // lookup 1 (the default) or 3
     if constexpr (PQ)
       if (c.lookup >= 3) return iq_down<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl);
     return iq_down<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl);
@@ -665,18 +671,28 @@ sycl::event dn_by_variant(sycl::queue &q, const IqDnArgs &a, int nl, IqConfig c)
 // DeepSeek's down types (5 super-blocks per card row; 3 on 4 cards). GLM's (iq3_xxs, iq4_xs) take an even count; the
 // 4-bit types on DeepSeek's card rows: dn_pad.
 template <typename DEC>
-constexpr bool kDsDown = std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq2xxs> || std::is_same_v<DEC, DecIq2xs>;
+constexpr bool kDsDown = std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s> || std::is_same_v<DEC, DecIq2xxs> || std::is_same_v<DEC, DecIq2xs>;
 
 // NB super-blocks per card row (5; 3 on 4 cards): one work-item per 2-row group (S 1), one row per pass. With 32-row
 // steps most experts get about 1 row. Rows per work-item: 2 (the default), 4, or 8 (also every lookup / sign variant).
 // NB 5, card B, 00:49-00:53, 1 row x 6 experts, rows 2 / 4 / 8: iq2_xs 34 / 55 / 189-440 us, iq2_xxs 31 / 50 / 198-408 us,
 // iq1_m 29 / 46 / 64-112 us (rows 8: two levels from run to run). NB 3: not timed.
 template <typename DEC, int NB>
-sycl::event dn_ds(sycl::queue &q, IqDnArgs a, int nl, IqConfig c) {
+sycl::event dn_ds(sycl::queue &q, IqDnArgs a, int nl, IqConfig c, int rows) {
   a.S = 1;
-  constexpr int LK = std::is_same_v<DEC, DecIq1m> ? 1 : 2, SG = std::is_same_v<DEC, DecIq1m> ? 1 : 2;
+  constexpr bool kNoSign = std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s>;
+  constexpr int LK = kNoSign ? 1 : 2, SG = kNoSign ? 1 : 2;
   if (!a.pq.base) return iq_down<DEC, LK, SG, NB, 2, 1, false, false>(q, a, nl);
   if (c.rows == 8 || c.lookup != 0) return dn_by_variant<DEC, NB, 8, 1, true>(q, a, nl, c);
+  // TP8's two blocks fit a 4x4 pass. Reuse each h record across four output
+  // columns and each decoded block across up to four routed rows. iq_down
+  // still uses exact 1/2-row passes for sparse expert masks.
+  if constexpr (NB == 2) {
+    if (c.rows == 0) {
+      if (rows == 1) return iq_down<DEC, LK, SG, NB, 4, 1, false, true>(q, a, nl);
+      return iq_down<DEC, LK, SG, NB, 4, 4, false, true>(q, a, nl);
+    }
+  }
   if (c.rows == 4) return iq_down<DEC, LK, SG, NB, 4, 1, false, true>(q, a, nl);
   return iq_down<DEC, LK, SG, NB, 2, 1, false, true>(q, a, nl);
 }
@@ -696,23 +712,39 @@ sycl::event gu_by_type(sycl::queue &q, const IqGuArgs &a, int nl, int inter_c, i
   return gu_by_variant<DEC, 2, 8, 4, false>(q, a, nl, inter_c / 8, c);
 }
 template <typename DEC>
-sycl::event dn_by_type(sycl::queue &q, IqDnArgs a, int nl, int inter_c, int dn_nb, int rows, IqConfig c) {
-  if constexpr (std::is_same_v<DEC, DecQ6k>) {  // 4 weight rows per work-item: a row segment of 2 super-blocks is 105 dwords
-    a.S = inter_c / (2 * kQK);
+sycl::event dn_by_type(sycl::queue &q, IqDnArgs a, int nl, int dn_k, int dn_nb, int rows, IqConfig c) {
+  if constexpr (std::is_same_v<DEC, DecQ6k>) {  // 4 weight rows per work-item
+    if (dn_nb == 1) {
+      a.S = 1;
+      if (a.pq.base) return rows == 1 ? iq_down<DEC, 1, 1, 1, 4, 1, false, true>(q, a, nl) : iq_down<DEC, 1, 1, 1, 4, 4, false, true>(q, a, nl);
+      return rows == 1 ? iq_down<DEC, 1, 1, 1, 4, 1, false, false>(q, a, nl) : iq_down<DEC, 1, 1, 1, 4, 4, false, false>(q, a, nl);
+    }
+    a.S = dn_k / (2 * kQK);
     if (a.pq.base) return rows == 1 ? iq_down<DEC, 1, 1, 2, 4, 1, false, true>(q, a, nl) : iq_down<DEC, 1, 1, 2, 4, 4, false, true>(q, a, nl);
     return rows == 1 ? iq_down<DEC, 1, 1, 2, 4, 1, false, false>(q, a, nl) : iq_down<DEC, 1, 1, 2, 4, 4, false, false>(q, a, nl);
   }
   if constexpr (kDsDown<DEC>) {
-    if (dn_nb == 5) return dn_ds<DEC, 5>(q, a, nl, c);
-    if (dn_nb == 3) return dn_ds<DEC, 3>(q, a, nl, c);
-    throw std::invalid_argument("moe_iq_down: iq1_m / iq2_xxs / iq2_xs down needs 5 super-blocks per card row (4 cards: 3)");
+    if (dn_nb == 5) return dn_ds<DEC, 5>(q, a, nl, c, rows);
+    if (dn_nb == 3) return dn_ds<DEC, 3>(q, a, nl, c, rows);
+    if (dn_nb == 2) return dn_ds<DEC, 2>(q, a, nl, c, rows);
+    if (dn_nb == 1) return dn_ds<DEC, 1>(q, a, nl, c, rows);
+    throw std::invalid_argument("moe_iq_down: iq1_s / iq1_m / iq2_xxs / iq2_xs down needs 1, 2, 3 or 5 super-blocks per card row");
   } else {
-  if (c.nb == 4 && rows == 1 && inter_c % (4 * kQK) == 0) {  // 1-row steps only (4 rows x 4 blocks spill)
-    a.S = inter_c / (4 * kQK);
+  if (dn_nb == 1) {
+    a.S = 1;
+    if (a.pq.base) {
+      if (rows == 1) return dn_by_variant<DEC, 1, 8, 1, true>(q, a, nl, c);
+      return dn_by_variant<DEC, 1, 8, 4, true>(q, a, nl, c);
+    }
+    if (rows == 1) return dn_by_variant<DEC, 1, 8, 1, false>(q, a, nl, c);
+    return dn_by_variant<DEC, 1, 8, 4, false>(q, a, nl, c);
+  }
+  if (c.nb == 4 && rows == 1 && dn_k % (4 * kQK) == 0) {  // 1-row steps only (4 rows x 4 blocks spill)
+    a.S = dn_k / (4 * kQK);
     if (a.pq.base) return dn_by_variant<DEC, 4, 8, 1, true>(q, a, nl, c);
     return dn_by_variant<DEC, 4, 8, 1, false>(q, a, nl, c);
   }
-  a.S = inter_c / (2 * kQK);
+  a.S = dn_k / (2 * kQK);
   if (a.pq.base) {
     if (rows == 1) return dn_by_variant<DEC, 2, 8, 1, true>(q, a, nl, c);
     return dn_by_variant<DEC, 2, 8, 4, true>(q, a, nl, c);
@@ -732,8 +764,13 @@ sycl::event gu_q4k(sycl::queue &q, const IqGuArgs &a, int nl, int inter_c, int r
   if (rows == 1) return iq_gate_up<DecQ4k, 1, 1, 2, 8, 1, false, false>(q, a, nl, inter_c / 8);
   return iq_gate_up<DecQ4k, 1, 1, 2, 8, 4, false, false>(q, a, nl, inter_c / 8);
 }
-sycl::event dn_q4k(sycl::queue &q, IqDnArgs a, int nl, int inter_c, int rows) {
-  a.S = inter_c / (2 * kQK);
+sycl::event dn_q4k(sycl::queue &q, IqDnArgs a, int nl, int dn_k, int dn_nb, int rows) {
+  if (dn_nb == 1) {
+    a.S = 1;
+    if (a.pq.base) return rows == 1 ? iq_down<DecQ4k, 1, 1, 1, 8, 1, false, true>(q, a, nl) : iq_down<DecQ4k, 1, 1, 1, 8, 4, false, true>(q, a, nl);
+    return rows == 1 ? iq_down<DecQ4k, 1, 1, 1, 8, 1, false, false>(q, a, nl) : iq_down<DecQ4k, 1, 1, 1, 8, 4, false, false>(q, a, nl);
+  }
+  a.S = dn_k / (2 * kQK);
   if (a.pq.base) {
     if (rows == 1) return iq_down<DecQ4k, 1, 1, 2, 8, 1, false, true>(q, a, nl);
     return iq_down<DecQ4k, 1, 1, 2, 8, 4, false, true>(q, a, nl);
@@ -761,6 +798,12 @@ sycl::event gu_list(sycl::queue &q, const IqGuArgs &a, int segs, int inter_c) {
 }
 template <typename DEC>
 sycl::event dn_list(sycl::queue &q, IqDnArgs a, int segs, int inter_c) {
+  if constexpr (std::is_same_v<DEC, DecMxfp4Device>) {
+    if (inter_c == kQK) {
+      a.S = 1;
+      return iq_down<DEC, 1, 1, 1, 8, 4, true>(q, a, segs);
+    }
+  }
   a.S = inter_c / (2 * kQK);
   if constexpr (std::is_same_v<DEC, DecQ6k>) return iq_down<DEC, 1, 1, 2, 4, 4, true>(q, a, segs);
   return iq_down<DEC, 1, 1, 2, 8, 4, true>(q, a, segs);
@@ -769,13 +812,12 @@ sycl::event dn_list(sycl::queue &q, IqDnArgs a, int segs, int inter_c) {
 // XEN_IQ_ROWS=dp4a: moe_rows takes the decode kernels' list form (int8 activations); the tests compare the two paths.
 bool iq_rows_dp4a() { return util::env_text("XEN_IQ_ROWS") == "dp4a"; }
 
-// GLM (h_pad 0): inter_c a multiple of 512, both paths. DeepSeek (h_pad > 0: 5 down super-blocks, h rows of dn_k
-// columns): the DPAS path only (inter_c a multiple of 128); XEN_IQ_ROWS=dp4a refuses it.
+// The DPAS path accepts padded windows on TP2/4/8. The dp4a list kernels require unpadded rows.
 void iq_rows_check(const MoeShape &s, const MoeWeights &w, const MoeRowsScratch &sc) {
   const IqBlobLayout &l = w.iq;
   const int ic = l.inter_c();
-  const bool k_ok = l.h_pad == 0 ? ic % 512 == 0 && 4 * (ic / 512) <= kIqDnItems
-                                 : ic % 128 == 0 && l.dn_nb() == 5 && l.dn_k() == ic + l.h_pad;
+  const bool k_ok = l.h_pad == 0 ? ic % 256 == 0 && 4 * std::max(1, ic / 512) <= kIqDnItems
+                                 : iq_dp_window_ok(l, s.card);
   if (!s.iq || !s.tp || s.rot || l.hidden != s.hidden || l.inter != s.inter || l.cards != s.cards || s.hidden % 512 || s.hidden / 512 > kIqSMax || !k_ok ||
       !w.blobs || !sc.seg || !sc.seg_n || !sc.row || !sc.h || !sc.y)
     throw std::invalid_argument("moe_iq_rows: needs MoeShape iq + tp (no rot), MoeWeights::iq of this shape and blobs, the segment list, h and y");
@@ -802,6 +844,7 @@ sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs,
     case IqType::iq2_xxs: return gu_list<DecIq2xxs>(q, a, max_segs, l.inter_c());
     case IqType::iq2_s: return gu_list<DecIq2s>(q, a, max_segs, l.inter_c());
     case IqType::iq3_s: return gu_list<DecIq3s>(q, a, max_segs, l.inter_c());
+    case IqType::mxfp4: return gu_list<DecMxfp4Device>(q, a, max_segs, l.inter_c());
     case IqType::iq4_xs: return gu_list<DecIq4xs>(q, a, max_segs, l.inter_c());
     default: throw std::invalid_argument("moe_iq_rows_gate_up: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_s, iq3_s, iq4_xs)");
   }
@@ -820,6 +863,7 @@ sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, co
   a.row_bytes = static_cast<uint32_t>(l.dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
   switch (l.dn) {
     case IqType::iq3_xxs: return dn_list<DecIq3xxs>(q, a, max_segs, l.inter_c());
+    case IqType::mxfp4: return dn_list<DecMxfp4Device>(q, a, max_segs, l.inter_c());
     case IqType::iq4_xs: return dn_list<DecIq4xs>(q, a, max_segs, l.inter_c());
     case IqType::q6_k: return dn_list<DecQ6k>(q, a, max_segs, l.inter_c());
     default: throw std::invalid_argument("moe_iq_rows_down: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs, q6_k)");
@@ -838,17 +882,20 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
   a.hoff = l.h_off(s.card);
   if (l.cards == 2) {
     a.h_pad = l.h_pad, a.pad_at = s.card == 0 ? l.inter_c() : 0;
-  } else if (l.h_pad > 0) {  // 4 cards (iq_check): the 64-column chunks of the dn_k window that are not this card's
+  } else if (l.h_pad > 0 && l.cards == 4) {  // 4 cards: 64-column zero chunks
     for (int z = 0; z < l.dn_k(); z += 64)
       if (z < a.hoff || z >= a.hoff + l.inter_c()) a.pad64 |= 1u << (z / 64);
+  } else if (l.h_pad > 0) {  // 8 cards: 32-column zero chunks
+    for (int z = 0; z < l.dn_k(); z += 32)
+      if (z < a.hoff || z >= a.hoff + l.inter_c()) a.pad32 |= 1u << (z / 32);
   }
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   const IqConfig c = iq_config_from_env("XEN_IQ_GU", cfg);
   a.nl = nl, a.cap = iq_grid_cap(c, nl, std::min(rows, kM)), a.row2 = iq_row2_on() ? 1 : 0;
   a.hq = iq_hq_mode(l, a.HW), a.hK = l.dn_k();
-  if (l.gu != IqType::iq2_xxs && l.gu != IqType::iq2_s && l.gu != IqType::iq2_xs && l.gu != IqType::iq1_m && l.gu != IqType::iq3_s && l.gu != IqType::iq4_xs &&
-      l.gu != IqType::q4_k)
-    throw std::invalid_argument("moe_iq_gate_up: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_xs, iq2_s, iq3_s, iq4_xs, iq1_m, q4_k)");
+  if (l.gu != IqType::iq2_xxs && l.gu != IqType::iq2_s && l.gu != IqType::iq2_xs && l.gu != IqType::iq1_m && l.gu != IqType::iq1_s && l.gu != IqType::iq3_s && l.gu != IqType::iq4_xs &&
+      l.gu != IqType::mxfp4 && l.gu != IqType::q4_k)
+    throw std::invalid_argument("moe_iq_gate_up: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_xs, iq2_s, iq3_s, iq4_xs, iq1_m, iq1_s, q4_k)");
   // x pre-quantised into the shared slot's partial rows (slot kM x topk: written only by the shared down, after this
   // launch; kM rows x hidden fp32 hold kM records of 1.125 hidden bytes)
   sycl::event pe;
@@ -868,9 +915,11 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
     case IqType::iq2_s: e = gu_by_type<DecIq2s>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::iq2_xs: e = gu_by_type<DecIq2xs>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::iq3_s: e = gu_by_type<DecIq3s>(q, a, nl, l.inter_c(), rows, c); break;
+    case IqType::mxfp4: e = gu_by_type<DecMxfp4Device>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::iq4_xs: e = gu_by_type<DecIq4xs>(q, a, nl, l.inter_c(), rows, c); break;
     case IqType::q4_k: e = gu_q4k(q, a, nl, l.inter_c(), rows); break;
     case IqType::iq1_m: e = gu_by_type<DecIq1m>(q, a, nl, l.inter_c(), rows, c); break;
+    case IqType::iq1_s: e = gu_by_type<DecIq1s>(q, a, nl, l.inter_c(), rows, c); break;
     default: throw std::invalid_argument("moe_iq_gate_up: no decoder for this gate / up type");
   }
   if (pre) *pre = pq ? pe : e;
@@ -886,14 +935,14 @@ sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, con
   a.rt = sc.route, a.h = sc.h, a.partial = sc.partial;
   a.H = s.hidden, a.HW = std::max(s.inter, s.shared_inter), a.kM = kM, a.G = iq_dn_groups(l.inter_c(), l.h_pad, c.groups);
   a.row_bytes = static_cast<uint32_t>(l.dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
-  const int dn_items = l.h_pad ? 1 : l.inter_c() / (2 * kQK);
+  const int dn_items = (l.h_pad || l.dn_nb() == 1) ? 1 : l.inter_c() / (2 * kQK);
   if (s.hidden % (8 * a.G) || a.G * dn_items > kIqDnItems)
     throw std::invalid_argument("moe_iq_down: hidden must be a multiple of 8 x groups, and groups x k items at most 32");
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = iq_grid_cap(c, nl, std::min(rows, kM)), a.row2 = iq_row2_on() ? 1 : 0;
-  if (l.dn != IqType::iq3_xxs && l.dn != IqType::iq4_xs && l.dn != IqType::q6_k && l.dn != IqType::iq1_m && l.dn != IqType::iq2_xxs && l.dn != IqType::iq2_xs &&
-      l.dn != IqType::q4_k)
-    throw std::invalid_argument("moe_iq_down: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs, q6_k, iq1_m, iq2_xxs, iq2_xs, q4_k)");
+  if (l.dn != IqType::iq3_xxs && l.dn != IqType::iq4_xs && l.dn != IqType::q6_k && l.dn != IqType::iq1_m && l.dn != IqType::iq1_s && l.dn != IqType::iq2_xxs && l.dn != IqType::iq2_xs &&
+      l.dn != IqType::mxfp4 && l.dn != IqType::q4_k)
+    throw std::invalid_argument("moe_iq_down: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs, q6_k, iq1_m, iq1_s, iq2_xxs, iq2_xs, q4_k)");
   // h pre-quantised into each h row's unused columns [K, HW) (a TP card's h row has max(inter, shared_inter) columns.
   // K = dn_k: inter_c, DeepSeek inter_c + h_pad): codes at byte 2 K, scales at byte 3 K. Needs HW >= 1.5625 K, else
   // the work-items quantise. XEN_IQ_HPQ: moe_iq_gate_up's epilogue wrote the records, no launch here.
@@ -912,14 +961,17 @@ sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, con
     else pe = iq_prequant<false, true>(q, sc.route, nl, sc.h, a.HW, k, kM, dst, hrow, doff);
   }
   sycl::event e;
+  const bool use_pad3 = l.h_pad && l.dn_nb() == 3;
   switch (l.dn) {
-    case IqType::iq3_xxs: e = dn_by_type<DecIq3xxs>(q, a, nl, l.inter_c(), l.dn_nb(), rows, c); break;
-    case IqType::iq4_xs: e = l.h_pad ? dn_pad<DecIq4xs>(q, a, nl, l.dn_nb(), c) : dn_by_type<DecIq4xs>(q, a, nl, l.inter_c(), l.dn_nb(), rows, c); break;
-    case IqType::q6_k: e = l.h_pad ? dn_pad<DecQ6k>(q, a, nl, l.dn_nb(), c) : dn_by_type<DecQ6k>(q, a, nl, l.inter_c(), l.dn_nb(), rows, c); break;
-    case IqType::q4_k: e = l.h_pad ? dn_pad<DecQ4k>(q, a, nl, l.dn_nb(), c) : dn_q4k(q, a, nl, l.inter_c(), rows); break;
-    case IqType::iq1_m: e = dn_by_type<DecIq1m>(q, a, nl, l.inter_c(), l.dn_nb(), rows, c); break;
-    case IqType::iq2_xxs: e = dn_by_type<DecIq2xxs>(q, a, nl, l.inter_c(), l.dn_nb(), rows, c); break;
-    case IqType::iq2_xs: e = dn_by_type<DecIq2xs>(q, a, nl, l.inter_c(), l.dn_nb(), rows, c); break;
+    case IqType::iq3_xxs: e = dn_by_type<DecIq3xxs>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::mxfp4: e = dn_by_type<DecMxfp4Device>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::iq4_xs: e = use_pad3 ? dn_pad<DecIq4xs>(q, a, nl, l.dn_nb(), c) : dn_by_type<DecIq4xs>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::q6_k: e = use_pad3 ? dn_pad<DecQ6k>(q, a, nl, l.dn_nb(), c) : dn_by_type<DecQ6k>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::q4_k: e = use_pad3 ? dn_pad<DecQ4k>(q, a, nl, l.dn_nb(), c) : dn_q4k(q, a, nl, l.dn_k(), l.dn_nb(), rows); break;
+    case IqType::iq1_m: e = dn_by_type<DecIq1m>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::iq1_s: e = dn_by_type<DecIq1s>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::iq2_xxs: e = dn_by_type<DecIq2xxs>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
+    case IqType::iq2_xs: e = dn_by_type<DecIq2xs>(q, a, nl, l.dn_k(), l.dn_nb(), rows, c); break;
     default: throw std::invalid_argument("moe_iq_down: no decoder for this down type");
   }
   if (pre) *pre = pq_launch ? pe : e;

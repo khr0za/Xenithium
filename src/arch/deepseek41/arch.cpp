@@ -250,6 +250,7 @@ int64_t xiq_int(const json::Value &o, const std::string &key, const std::string 
 kernels::IqType xiq_type(const std::string &s, const std::string &where, bool down) {
   using kernels::IqType;
   if (s == "iq1_m") return IqType::iq1_m;
+  if (s == "iq1_s") return IqType::iq1_s;
   if (s == "iq2_xxs") return IqType::iq2_xxs;
   if (s == "iq2_xs") return IqType::iq2_xs;
   if (s == "iq3_s" && !down) return IqType::iq3_s;
@@ -732,14 +733,13 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
 
 }  // namespace
 
-// The settings the deepseek41 runtime reads (serve.hpp refuses the rest it is given): the MoE cards (XEN_Q38_TP: 2 or
-// 4) and the expert tiers (CPU pool, hot ranking, --expert-exchange; --hot itself is refused). No drafter.
+// Serve also accepts --mtp dspark (in the pack) or a directory with the 1017 sidecar.
 settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "deepseek41";
   using C = settings::Capability;
-  p.has = {C::moe_runtime_cards, C::expert_tiering};
-  p.reads = {"XEN_SPLIT_FLUSH"};
+  p.has = {C::moe_runtime_cards, C::expert_tiering, C::step_graphs};
+  p.reads = {"XEN_MTP", "XEN_SPLIT_FLUSH"};
   p.setup_key = "XEN_Q38_TP";
   return p;
 }

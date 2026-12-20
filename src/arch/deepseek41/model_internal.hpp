@@ -30,9 +30,12 @@ struct Model::Card {
   kernels::MhcMix *mix = nullptr;        // [rows]: one mix buffer for the whole lagged chain (mhc.hpp: prev may be mix)
   kernels::MhcScratch hsc;
   int32_t *seg = nullptr;                // the step's segment record (rows.hpp): [kSegPos] = position of row 0
+  uint32_t *err_host = nullptr;          // pinned snapshot of pick, pair and MoE errors
   uint32_t *err = nullptr;               // the wires' error words: [0] pw, [16] mw
   kernels::PairWire pw;                  // the attention two-card sums
   // CSA (device attention)
+  void submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
+                        bf16 *input, bf16 *output, int32_t *record, kernels::CsaSel *selections, int seg_rows, int parity);
   kernels::CsaScratch csc;
   std::vector<kernels::CsaWin> win;      // [layer]
   std::vector<kernels::CsaKv> kv;        // [layer]: set at the kv sources
@@ -50,7 +53,7 @@ struct Model::Card {
 };
 
 // The prompt group's buffers (model_group.cpp). Device, per card: each chunk's residual streams, block input / output
-// and mHC mix (the step buffers' layout, chunk c at rows [c x step_cap, ...)), the chunks' position records, route records
+// and mHC mix (the step buffers' layout, chunk c at rows [c x step_cap, ...)), the chunks' position records
 // and CSA selections (an index source's selection is read by later layers of the same chunk), pass A's route state.
 // Pinned host: per card the chunks' mailboxes and the group's x rows (the route launch writes both); the chunks' n-gram rows.
 struct Model::Group {
@@ -59,13 +62,13 @@ struct Model::Group {
     sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
     kernels::MhcMix *mix = nullptr;
     int32_t *seg = nullptr;                          // [chunks][kSegRec]
-    kernels::MoeRoute *route = nullptr;              // [chunks]
     uint32_t *state = nullptr;                       // pass A's route state (moe_cpu_state_init)
     kernels::MoeCpuMail *mail = nullptr;             // pinned [chunks]
     sycl::ext::oneapi::bfloat16 *xh = nullptr;       // pinned [chunks x kMoeCpuRows][hidden]
     std::vector<std::vector<kernels::CsaSel>> sel;   // [chunks][layer]: set at the index sources
     std::vector<void *> mem;
   } card[kMaxCards];
+  int32_t *ids = nullptr;       // pinned [rows]
   int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
   uint16_t *eng = nullptr;      // pinned [chunks][table layer][step_cap][6144]
   kernels::MoeCpuGroup pool[kMaxCards];

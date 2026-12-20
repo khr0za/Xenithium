@@ -145,6 +145,10 @@ struct MoeShape {
   // the int8 codes and row scales are those of the whole matrices (DenseSpec::row_scale_all). moe_decode, moe_route_group
   // and moe_rows_picks (there every card adds its columns' term on every row; moe_rows refuses it).
   bool shared_split = false;
+  // DeepSeek-V4: normalize the selected probabilities with max(sum, floor). Hash layers supply
+  // the validated expert ids in rank order instead of selecting by score (device, [rows][topk]).
+  bool clamp_route_sum = false;
+  const int32_t *selected_experts = nullptr;
   int shared_w() const { return shared_split ? shared_inter / cards : shared_inter; }  // shared columns in the weights
   int shared_w0() const { return shared_split ? card * (shared_inter / 16) / cards : 0; }  // their first 16-column tile
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer

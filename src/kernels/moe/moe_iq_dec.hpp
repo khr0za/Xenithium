@@ -5,11 +5,47 @@
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
 #pragma once
 
+#include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/kernels/tile/iq_tile.hpp"
+
+namespace xenithium::kernels::iqk {
+
+// moe_rows reserves iq_h_cols(inter_c) columns per list position. The gate
+// tile and both zero regions must end on 32-column boundaries in that row.
+inline bool iq_dp_window_ok(const IqBlobLayout &l, int card) {
+  if (card < 0 || card >= l.cards) return false;
+  const int width = l.inter_c(), first = l.h_off(card);
+  return width % 32 == 0 && first % 32 == 0 && first >= 0 && first <= l.h_pad &&
+         l.dn_k() == iq_h_cols(width) && l.dn_k() == width + l.h_pad;
+}
+
+inline constexpr int iq_pad_column(int z, int first, int width) { return z < first ? z : z + width; }
+
+// Scalar in the host parity check, ESIMD vectors in DecIq1s. One delta per 32 weights.
+template <typename U32>
+inline U32 iq1s_bias(U32 qh) {
+  return 0x79797979u - (qh >> 15u) * 0x02020202u;
+}
+
+template <typename U16>
+inline U16 iq1s_index(U16 qs, U16 qh, U16 shift) {
+  return qs | (((qh >> shift) & uint16_t{7}) << uint16_t{8});
+}
+
+// Each byte holds grid + 1 for two weights. Adding the bias stays within a byte
+// and flipping the sign bit gives 8 * grid +/- 1 (see DecIq1m).
+template <typename U32>
+inline void iq1s_unpack(U32 g, U32 bias, U32 &lo, U32 &hi) {
+  lo = (((g << 3) & 0x78787878u) + bias) ^ 0x80808080u;
+  hi = (((g >> 1) & 0x78787878u) + bias) ^ 0x80808080u;
+}
+
+}  // namespace xenithium::kernels::iqk
+
+#if defined(SYCL_LANGUAGE_VERSION)
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/kernels/moe/moe.hpp"
-#include "xenithium/kernels/moe/moe_iq.hpp"
-#include "xenithium/kernels/tile/iq_tile.hpp"
 
 namespace xenithium::kernels::iqk {
 
@@ -434,6 +470,36 @@ struct DecIq1m {
   }
 };
 
+// IQ1_S, 50 bytes: d[2] | qs[32] | qh[8] (u16). Each 32-group ib = 0..7 has qh[ib]: bits 12..14 = 3-bit scale s,
+// bit 15 = delta sign (-0.125f if set else +0.125f), bits 3 l .. 3 l + 2 = high 3 bits of the 11-bit iq1s_grid index.
+struct DecIq1s {
+  static constexpr IqType kType = IqType::iq1_s;
+  static constexpr int BX = 50, NS = 8, kTableBytes = 2048 * 4;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return iq::iq1s_grid_gpu; }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &c, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    static_assert(LK != 5, "iq1_s: the 8 KB table does not fit tg");
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2 + iq::kIq1sD / 2])));
+    const simd<uint16_t, 8> qh = x16.template select<8, 1>(o / 2 + iq::kIq1sQh / 2);
+    const simd<uint32_t, 8> ls = (simd<uint32_t, 8>(qh) >> 12u) & 7u;
+    sc = (simd<float, 8>(ls) * 2.f + 1.f) * (0.125f * d);
+    const simd<uint16_t, 32> qs = simd<uint8_t, 32>(x8.template select<32, 1>(o + iq::kIq1sQs));
+    const simd<uint16_t, 32> qh32 = qh.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+    const simd<uint16_t, 32> sh = (simd<uint16_t, 32>(0, 1) & static_cast<uint16_t>(3)) * static_cast<uint16_t>(3);
+    const simd<uint16_t, 32> idx = iq1s_index(qs, qh32, sh);
+    const simd<uint32_t, 32> g = iq_lookup32<LK == 3 || LK == 4 ? 3 : 1>(idx, iq::iq1s_grid_gpu);
+    const simd<uint32_t, 8> bias = iq1s_bias(simd<uint32_t, 8>(qh));
+    const simd<uint32_t, 32> c7 = bias.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+    simd<uint32_t, 32> lo, hi;
+    iq1s_unpack(g, c7, lo, hi);
+    simd<uint32_t, 64> v;
+    v.template select<32, 2>(0) = lo;
+    v.template select<32, 2>(1) = hi;
+    w = v.template bit_cast_view<int32_t>();
+  }
+};
+
 // LK 5: the grid table into IqCtx tg (iq2_xxs and iq3_s 512 dwords, iq3_xxs 256).
 template <typename DEC>
 inline void iq_reg_table(IqCtx &c) SYCL_ESIMD_FUNCTION {
@@ -454,3 +520,4 @@ inline void iq_slm_table(int lid, int items) SYCL_ESIMD_FUNCTION {
 }
 
 }  // namespace xenithium::kernels::iqk
+#endif

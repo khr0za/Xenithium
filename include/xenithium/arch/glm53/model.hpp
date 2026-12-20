@@ -56,7 +56,7 @@ namespace xenithium::arch::glm53 {
 class Head;
 
 // The most cards the model runs on (TP4); per-card arrays hold this many entries, only [0, cards()) are used.
-inline constexpr int kMaxCards = 4;
+inline constexpr int kMaxCards = 8;
 // The most sequences the model holds (ModelOptions::slots): each one has its own KDA states and its own part of every
 // MLA cache; a decode step carries one row of each sequence that decodes.
 inline constexpr int kMaxSlots = 16;

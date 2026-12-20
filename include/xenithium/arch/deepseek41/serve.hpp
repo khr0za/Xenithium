@@ -1,11 +1,11 @@
-// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 on cards 0 and 1 or TP4 on cards 0-3, 1..4 slots (serve.cpp).
+// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2, TP4 or TP8, 1..16 slots (serve.cpp).
 //
 // This header also holds the parts the host test drives without a card (tests/test_deepseek41_serve.cpp):
 //   check_options   the server options this arch takes, and the refusals of the others
 //   exchange_limit  the live expert exchange's switches (--expert-exchange, XEN_EXCHANGE_LIMIT)
 //   StepAdapter     core::StepModel over the device model. Every row goes through the decode entries: a prefill call
 //                   runs in steps of up to Model::step_rows_cap rows (32) of one sequence, a decode step carries one row
-//                   of each sequence that decodes (Model::step_slots). No drafter, no prefix cache, no KV pool (each
+//                   of each sequence that decodes (Model::step_slots). Optional single-slot DSpark, no prefix cache, no KV pool (each
 //                   slot owns a whole context). Greedy requests read the device picks. Sampling, penalties and logprobs
 //                   read the logits on the host (core::Sampler).
 // StepAdapter is a template, so that the test can use a fake model. M has these members, as deepseek41::Model has them:
@@ -14,8 +14,7 @@
 //   std::vector<int32_t> tokens(int rows);  void logits(int rows, std::vector<float> &out);   // [rows][vocab]
 // A model of several sequences also has: int slots() const;  begin_sequence(int slot);  step(tokens, rows, slot);
 //   void step_slots(const int *slot, const int32_t *tokens, int n);   // row r = slot[r]'s next token
-// Optional: int prompt_group_rows() const and prompt(tokens, n, all_heads, each): a prefill call takes the prompt group
-// pass when prompt_group_rows() > 0.
+// Optional: prompt(tokens, n, all_heads, each) handles grouped and eager prompts and skips unused projections.
 // Optional: bool recover_after_pool_timeout(int wait_ms): after a call threw on a CPU-pool timeout, true = the model is
 // idle and ready for a fresh sequence. The engine then ends the request with an error and the server goes on.
 #pragma once
@@ -46,10 +45,11 @@ constexpr int kStepRowsCap = 32;    // rows a step may carry (the decode entries
 constexpr int kExchangeMaxLimit = 8;  // common::ExpertExchange::kMaxLimit
 constexpr int kExchangeDefaultLimit = 2;
 constexpr int kRecoverWaitMs = 10000;  // the most a recovery waits for the CPU pools' late jobs
-constexpr int kServeMaxSlots = 4;      // deepseek41::kMaxSlots (serve.cpp asserts it)
+constexpr int kServeMaxSlots = 16;     // deepseek41::kMaxSlots (serve.cpp asserts it)
 
 // The settings that check_options passes on to the model.
 struct ServeSettings {
+  std::string dspark_path;
   int step_rows = kStepRowsCap;
   int slots = 1;                 // --slots, at most kServeMaxSlots: sequences that decode in one step
   std::string moe_cpu = "auto";  // the cold experts need the pool: --moe-cpu off is taken as auto
@@ -59,8 +59,7 @@ struct ServeSettings {
 // probe's --save-rank-decode) in place of --hot-rank (the model's own file, which stays as it is).
 inline std::string rank_file(const std::string &hot_rank, const char *env) { return env != nullptr && env[0] != '\0' ? std::string(env) : hot_rank; }
 
-// The rule each refusal of this arch's serve code names (serve::OptionError). deepseek41 has no settings profile yet
-// (model::ArchEntry::settings is null: every setting applies), so no profile lists it.
+// The rule each refusal of this arch's serve code names (serve::OptionError).
 inline const settings::Rule &option_rule() {
   static const settings::Rule r{.id = "deepseek41.options", .kind = settings::RuleKind::refuses, .why = "an option arch deepseek41 does not take",
                                 .stage = settings::Stage::settings, .backend_checked = true};
@@ -71,14 +70,22 @@ inline const settings::Rule &option_rule() {
 inline ServeSettings check_options(const serve::Options &o) {
   if (o.hot > 0)
     throw serve::OptionError(option_rule(),"--hot " + std::to_string(o.hot) + ": arch deepseek41 takes no hot-expert count. The hot experts fill the free VRAM less --reserve GIB");
-  if (!o.mtp.empty() || !o.drafter_model.empty())
-    throw serve::OptionError(option_rule(),"--mtp / --drafter-model: arch deepseek41 runs without a drafter (speculative decoding is off)");
+  if (!o.drafter_model.empty())
+    throw serve::OptionError(option_rule(), "deepseek41 DSpark uses --mtp dspark or --mtp DIR");
   if (o.vision != 0) throw serve::OptionError(option_rule(),"--vision 1: arch deepseek41 has no vision tower");
   ServeSettings s;
   s.step_rows = o.step_rows_or(kStepRowsCap);
   s.slots = std::clamp(o.slots, 1, kServeMaxSlots);
   if (s.step_rows < 1 || s.step_rows > kStepRowsCap)
     throw serve::OptionError(option_rule(),"--step-rows " + std::to_string(o.step_rows) + ": arch deepseek41 steps carry 1.." + std::to_string(kStepRowsCap) + " rows");
+  if (!o.mtp.empty()) {
+    if (o.slots != 1 || s.step_rows < 2)
+      throw serve::OptionError(option_rule(), "deepseek41 DSpark needs --slots 1 and at least two step rows");
+    const std::filesystem::path dir = o.mtp == "dspark" ? o.model_dir : o.mtp;
+    s.dspark_path = (dir / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf").string();
+    if (!std::filesystem::is_regular_file(s.dspark_path))
+      throw serve::OptionError(option_rule(), "deepseek41 DSpark sidecar missing at " + s.dspark_path);
+  }
   // --moe-cpu-pct, --moe-cpu-min-cold and --moe-cpu-min-rows do not apply: no kernel reads a cold expert, so the CPU
   // pool computes every one.
   if (!o.moe_cpu_cores.empty())
@@ -244,7 +251,40 @@ class StepAdapter final : public core::StepModel {
   }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
-  int max_rows() const override { return slots(); }
+  int max_rows() const override { return std::max(slots(), 1 + draft_depth(1)); }
+  int draft_depth(int sequences) const override {
+    if constexpr (kDraft) return sequences == 1 ? m_.draft_depth() : 0;
+    return 0;
+  }
+  int64_t kv_ahead(int depth) const override { return 1 + depth; }
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
+    check_slot(slot);
+    if constexpr (kDraft) {
+      if (draft_depth(sequences)) return m_.draft(first, depth);
+    }
+    return {};
+  }
+  void verify(const std::vector<SpecSeg> &segs) override {
+    if (!draft_depth(1) || segs.size() != 1 || segs[0].slot != 0 || segs[0].parent || segs[0].rows < 1 || segs[0].rows > max_rows())
+      throw std::invalid_argument("deepseek41 DSpark expects one chain");
+    if (meter_) meter_->before();
+    verified_ = segs[0].rows;
+    if constexpr (kMulti) m_.step(segs[0].tokens, verified_, 0);
+    else m_.step(segs[0].tokens, verified_);
+  }
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    if (a.size() != 1 || a[0].path || !a[0].next || a[0].n < 1 || a[0].n > verified_)
+      throw std::invalid_argument("deepseek41 DSpark expects a verified prefix");
+    if constexpr (kDraft) {
+      const auto &prefix = a.front();
+      m_.discard_suffix(verified_ - prefix.n);
+      verified_ = 0;
+      auto ids = m_.draft(prefix.next[prefix.n - 1], prefix.depth);
+      if (meter_) meter_->after(prefix.n, prefix.n);
+      return {std::move(ids)};
+    }
+    return {};
+  }
   int prefill_chunk() const override { return chunk_; }
   // Called at the start of each sequence, before the model's begin_sequence (the server's counts for each request).
   void on_begin(std::function<void()> f) { on_begin_ = std::move(f); }
@@ -252,6 +292,7 @@ class StepAdapter final : public core::StepModel {
   void meter(StepMeter *m) { meter_ = m; }
   void begin(int slot) override {
     check_slot(slot);
+    verified_ = 0;
     if (on_begin_) on_begin_();
     if constexpr (kMulti) m_.begin_sequence(slot);
     else m_.begin_sequence();
@@ -304,6 +345,8 @@ class StepAdapter final : public core::StepModel {
 
  private:
   // The model holds several sequences (deepseek41::Model); a fake model with the one-sequence members holds one.
+  static constexpr bool kDraft = requires(M &m) { m.draft_depth(); m.draft(0, 0); m.discard_suffix(0); };
+  int verified_ = 0;
   static constexpr bool kMulti = requires(M &m, const int *sl, const int32_t *t) { m.step_slots(sl, t, 1); };
   void check_slot(int slot) const {
     if (slot < 0 || slot >= slots()) throw std::invalid_argument("deepseek41 adapter: slot " + std::to_string(slot) + " (the model holds " + std::to_string(slots()) + ")");
@@ -314,20 +357,18 @@ class StepAdapter final : public core::StepModel {
     check_slot(slot);
     if (n < 1 || n > chunk_) throw std::invalid_argument("deepseek41 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
     if constexpr (requires { m_.prompt_group_rows(); }) {
-      if (m_.prompt_group_rows() > 0) {  // the prompt group pass (on by default; XEN_DS_PROMPT_GROUP=0 = off); one call takes the n tokens
-        const auto each = [&](int i, int rows) {
-          last_ = rows - 1;
-          if (on_rows) {
-            m_.logits(rows, all_);
-            (*on_rows)(i, rows, all_.data());
-          }
-        };
-        if (meter_) meter_->before();
-        if constexpr (kMulti) m_.prompt(tokens, n, on_rows != nullptr, each, slot);
-        else m_.prompt(tokens, n, on_rows != nullptr, each);
-        if (meter_) meter_->after(n);
-        return;
-      }
+      const auto each = [&](int i, int rows) {
+        last_ = rows - 1;
+        if (on_rows) {
+          m_.logits(rows, all_);
+          (*on_rows)(i, rows, all_.data());
+        }
+      };
+      if (meter_) meter_->before();
+      if constexpr (kMulti) m_.prompt(tokens, n, on_rows != nullptr, each, slot);
+      else m_.prompt(tokens, n, on_rows != nullptr, each);
+      if (meter_) meter_->after(n);
+      return;
     }
     const int cap = m_.step_rows_cap();
     for (int i = 0; i < n; i += cap) {
