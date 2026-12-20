@@ -76,7 +76,7 @@ int cmd_calib(const Args &a) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds41 [--options]\n");
+    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -103,6 +103,7 @@ int main(int argc, char **argv) {
     if (cmd == "dense-tune") return xenithium::bake::cmd_dense_tune(a);
     if (cmd == "dense-assemble") return xenithium::bake::cmd_dense_assemble(a);
     if (cmd == "gguf-pack") return xenithium::bake::cmd_gguf_pack(a);
+    if (cmd == "gguf-pack-ds4") return xenithium::bake::cmd_gguf_pack_ds4(a);
     if (cmd == "gguf-pack-ds41") return xenithium::bake::cmd_gguf_pack_ds41(a);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "bake %s: %s\n", cmd.c_str(), e.what());
