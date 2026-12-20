@@ -675,26 +675,43 @@ void prompt_stream_switches() {
 // The last attention chunk and the first wide expert sum must use different
 // slots. The next layer continues from the actual number of submissions.
 void prefill_order() {
-  for (int n : {2108, 2113}) {
-    for (bool parallel : {false, true}) {
-      std::vector<int> submitted[8];
-      int parity = 1, count = 0;
-      for (int tile : {32, parallel ? xenithium::kernels::kPairRows : 32}) {
-        const int chunks = (n + tile - 1) / tile;
-        parity = d::prefill_chunks(8, chunks, parity, parallel, [&](int c, int ch, int slot) {
-          submitted[c].push_back(2 * (count + ch) + slot);
-        });
-        count += chunks;
+  for (int fold : {1, 7, 17, 32}) {
+    bool valid = true;
+    for (int n : {1, 32, 64, 127, 128, 129, 511, 512, 2048, 2108, 2113, 4096, 4097}) {
+      const auto sum = d::PromptSum::plan(n, fold);
+      int slot = 1;
+      for (int pass = 0; pass < 2; ++pass) {
+        int offset = 0;
+        for (int i = 0; i < sum.calls; ++i) {
+          const int rows = sum.start(i + 1) - sum.start(i);
+          valid &= rows > 0 && rows <= xenithium::kernels::kPairRows && sum.start(i) * sum.fold == offset;
+          valid &= sum.slot(1, pass, i) == slot;
+          slot ^= 1;
+          offset += rows * sum.fold;
+        }
+        valid &= offset >= n && offset < n + sum.fold;
       }
-      bool ordered = parity == (1 ^ (count & 1));
-      for (const auto &queue : submitted) {
-        ordered &= static_cast<int>(queue.size()) == count;
-        for (int i = 0; i < static_cast<int>(queue.size()); ++i)
-          ordered &= queue[i] == 2 * i + (1 - i % 2);
-      }
-      expect(ordered, std::string(parallel ? "parallel" : "serial") + " TP8 prefill preserves each card's wire order for " +
-                          std::to_string(n) + " tokens");
+      valid &= slot == 1;
+      if (n == 2113 && fold >= 17)
+        expect(2 * sum.calls * 40 == 80, "TP8 prefill performs 80 reductions for 2113 tokens, fold " + std::to_string(fold));
     }
+    expect(valid, "FP32 attention and MoE sums cover each row once and alternate slots, fold " + std::to_string(fold));
+  }
+  for (int n : {2108, 2113}) {
+    const int chunks = (n + 31) / 32;
+    std::vector<int> submitted[8];
+    int parity = 1;
+    for (int pass = 0; pass < 2; ++pass)
+      parity = d::prefill_chunks(8, chunks, parity, [&](int c, int ch, int slot) {
+        submitted[c].push_back(2 * (pass * chunks + ch) + slot);
+      });
+    bool ordered = parity == 1;
+    for (const auto &queue : submitted) {
+      ordered &= static_cast<int>(queue.size()) == 2 * chunks;
+      for (int i = 0; i < static_cast<int>(queue.size()); ++i)
+        ordered &= queue[i] == 2 * i + (1 - i % 2);
+    }
+    expect(ordered, "serial TP8 prefill preserves each card's wire order for " + std::to_string(n) + " tokens");
   }
 }
 
@@ -713,12 +730,12 @@ void prefill_iq1_s() {
   }
   auto activation = [](int row, int col) { return static_cast<float>((row * 7 + col * 11) % 17 - 8); };
   float partial[8][rows] = {};
-  d::prefill_chunks(8, 3, 0, true, [&](int card, int ch, int) {
+  d::each_card(8, [&](int card) {
     const int live = layout.inter_c(), first = layout.h_off(card);
     std::vector<float> weights(layout.dn_k()), h(layout.dn_k(), 1.f);
     k::iq_dequant_row(type, raw.data() + layout.dn_first(card) * bytes, weights.data(), layout.dn_k());
     for (int j = 0; j < layout.h_pad; ++j) h[k::iqk::iq_pad_column(j, first, live)] = 0;
-    for (int r = ch * 32; r < std::min(rows, (ch + 1) * 32); ++r) {
+    for (int r = 0; r < rows; ++r) {
       for (int j = 0; j < live; ++j) h[first + j] = activation(r, card * live + j);
       for (int j = 0; j < layout.dn_k(); ++j) partial[card][r] += h[j] * weights[j];
     }

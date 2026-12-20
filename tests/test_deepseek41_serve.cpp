@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <latch>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -26,11 +27,13 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/settings/check.hpp"
+#include "../src/arch/deepseek41/pp2_tp4.hpp"
 #include "../src/arch/deepseek41/step_graph.hpp"
 
 namespace core = xenithium::core;
 namespace d = xenithium::arch::deepseek41;
 namespace serve = xenithium::serve;
+namespace pp = d::pp2;
 
 namespace {
 
@@ -133,8 +136,8 @@ struct FakeModel {
 
 // deepseek41::Model's interface of several sequences: each slot has its own history, so a row's pick depends only on
 // the tokens of its own sequence. step_slots records the slots of every decode step.
-struct FakeMultiModel {
-  static constexpr int kSlots = 4;
+template<int kSlots>
+struct MultiModel {
   FakeConfig cfg;
   int64_t cap = 4096;
   int64_t pos[kSlots] = {};
@@ -144,7 +147,7 @@ struct FakeMultiModel {
   std::vector<std::vector<int>> decode;  // the slots of every step_slots call
   int most = 0;                          // the most sequences in one decode step
   int errors = 0;
-  FakeMultiModel() { cfg.vocab = kVocab; }
+  MultiModel() { cfg.vocab = kVocab; }
   int slots() const { return kSlots; }
   int64_t capacity() const { return cap; }
   const FakeConfig &config() const { return cfg; }
@@ -186,6 +189,8 @@ struct FakeMultiModel {
     for (int r = 0; r < rows && r < static_cast<int>(picks.size()); ++r) out[static_cast<size_t>(r) * kVocab + picks[static_cast<size_t>(r)]] = kTop;
   }
 };
+
+using FakeMultiModel = MultiModel<4>;
 
 // The greedy reply of a fresh sequence: n tokens after the prompt.
 std::vector<int32_t> reference(const std::vector<int32_t> &prompt, int n) {
@@ -293,37 +298,93 @@ void graph_steps() {
          "TP8 graph: new bounds and either wire parity invalidate replay, and the last bound fits the context");
 }
 
+struct DraftModel : MultiModel<16> {
+  bool pipeline = false;
+  int overlaps = 0;
+  int64_t encoded[16]{};
+  std::vector<int32_t> sequence[16];
+  std::vector<uint64_t> history[16];
+  int wrong = -1, uncertain = -1, rejected = 0, verified = 0, drafted = 0, largest = 0;
+  int draft_depth() const { return 5; }
+  void begin_sequence(int slot) {
+    MultiModel::begin_sequence(slot);
+    history[slot] = {kSeed};
+    encoded[slot] = 0;
+    sequence[slot].clear();
+  }
+  void step(const int32_t *t, int rows, int slot) {
+    if (pipeline) {
+      encoded[slot] += rows;
+      sequence[slot].insert(sequence[slot].end(), t, t + rows);
+    }
+    decode_rows(t, rows, slot);
+  }
+  void decode_rows(const int32_t *t, int rows, int slot) {
+    auto &v = history[slot];
+    for (int i = 0; i < rows; ++i) v.push_back(mix(v.back(), t[i]));
+    MultiModel::step(t, rows, slot);
+  }
+  void verify_batch(const std::vector<int> &slots, const int32_t *t, int width) {
+    ++verified;
+    const int n = int(slots.size()) * width;
+    if (n > kRowsCap) ++errors;
+    std::vector<int32_t> out;
+    auto decode = [&](pp::Chunk b) {
+      for (int i = b.begin; i < b.begin + b.rows; i += width) {
+        decode_rows(t + i, width, slots[i / width]);
+        out.insert(out.end(), picks.begin(), picks.end());
+      }
+    };
+    if (pipeline) {
+      auto encode = [&](pp::Chunk b) {
+        if (b.begin % width || b.rows % width) throw std::logic_error("split a verification chain");
+        for (int i = b.begin; i < b.begin + b.rows; i += width) {
+          const int slot = slots[i / width];
+          if (encoded[slot] != pos[slot]) ++errors;
+          encoded[slot] += width;
+          sequence[slot].insert(sequence[slot].end(), t + i, t + i + width);
+        }
+      };
+      const int cap = pp::chunk_rows(n, slots.size() == 1 ? 0 : width, kRowsCap);
+      pp::pipeline(n, cap, encode, [](pp::Chunk) {}, [&](pp::Chunk b, auto next) {
+        next();
+        if (!b.begin && slots.size() > 1 && encoded[slots.back()] == pos[slots.back()] + width) ++overlaps;
+        decode(b);
+      });
+    } else {
+      decode({0, n});
+    }
+    picks = std::move(out);
+  }
+  void discard_suffix(int n, int slot) {
+    if (pipeline) pp::rollback(n, encoded[slot], pos[slot], sequence[slot]);
+    else pos[slot] -= n;
+    history[slot].resize(pos[slot] + 1);
+    h[slot] = history[slot].back();
+    rejected += n;
+  }
+  std::vector<d::DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
+    ++drafted;
+    largest = std::max(largest, int(slots.size()));
+    std::vector<d::DraftRow> rows(slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) {
+      auto &row = rows[i];
+      uint64_t state = mix(h[slots[i]], anchors[i]);
+      for (int j = 0; j < depth; ++j) {
+        const auto right = pick_of(state), other = right % (kVocab - 1) + 1;
+        row.ids.push_back(j == wrong ? other : right);
+        row.alternate.push_back(j == wrong ? right : other);
+        row.confidence.push_back(j == uncertain ? 0.001f : j == wrong ? 0.35f : 0.9f);
+        state = mix(state, row.ids.back());
+      }
+    }
+    return rows;
+  }
+};
+
 // Vary the first wrong proposal. A stale target history after
 // rejection changes the next greedy pick, even if the new anchor is correct.
 void speculative_chain() {
-  struct DraftModel : FakeModel {
-    std::vector<uint64_t> history;
-    int wrong = -1, rejected = 0, verified = 0;
-    int draft_depth() const { return 5; }
-    void step(const int32_t *t, int rows) {
-      history.clear();
-      uint64_t state = h;
-      for (int i = 0; i < rows; ++i) history.push_back(state = mix(state, t[i]));
-      FakeModel::step(t, rows);
-    }
-    void discard_suffix(int n) {
-      ++verified;
-      h = history.at(history.size() - n - 1);
-      pos -= n;
-      rejected += n;
-    }
-    std::vector<int32_t> draft(int32_t anchor, int depth) {
-      std::vector<int32_t> ids;
-      uint64_t state = mix(h, anchor);
-      for (int i = 0; i < depth; ++i) {
-        int id = pick_of(state);
-        if (i == wrong) id = id % (kVocab - 1) + 1;
-        ids.push_back(id);
-        state = mix(state, id);
-      }
-      return ids;
-    }
-  };
   for (int wrong : {-1, 0, 1, 4}) {
     DraftModel fm;
     fm.wrong = wrong;
@@ -345,6 +406,178 @@ void speculative_chain() {
     expect(first && done && fm.verified > 0 && (wrong < 0 || fm.rejected > 0) && c.toks[1] == reference(prompt, 18) &&
            c.toks[2] == reference(next, 3) && !fm.errors,
            "DSpark: greedy target continuation, reset and short budget, first wrong index " + std::to_string(wrong));
+  }
+}
+
+void speculative_batch(bool pipeline) {
+  for (const auto &[n, depth] : {std::pair{1, 5}, {4, 4}, {8, 3}, {16, 2}}) {
+    DraftModel fm;
+    fm.pipeline = pipeline;
+    d::StepAdapter<DraftModel> a(fm, 128);
+    std::vector<core::StepModel::SpecSeg> segs;
+    std::vector<core::StepModel::SpecAccept> acc;
+    std::vector<std::vector<int32_t>> input(n), ref(n);
+    std::vector<float> logits;
+    for (int i = 0; i < n; ++i) {
+      const int slot = 15 - i;
+      const auto prompt = prompt_of(i, 5 + i);
+      a.begin(slot);
+      a.prefill(slot, prompt.data(), int(prompt.size()), -1);
+      if (!i) a.prefill_logits(logits);
+      ref[i] = reference(prompt, 2 * depth + 2);
+      const int keep = 1 + i % (1 + depth);
+      input[i].assign(ref[i].begin(), ref[i].begin() + depth + 1);
+      if (keep <= depth) input[i][keep] = 0;
+      segs.push_back({slot, input[i].data(), depth + 1});
+      acc.push_back({keep, ref[i].data() + 1, depth});
+    }
+    a.verify(segs);
+    std::vector<int32_t> picks(n * (depth + 1));
+    a.picks(int(picks.size()), picks.data());
+    a.logits(int(picks.size()), logits);
+    const auto next = a.accept(acc);
+    bool same = !fm.errors && a.draft_depth(n) == depth && fm.largest == n && fm.drafted == 1;
+    for (int i = 0; i < n; ++i) {
+      const int keep = acc[i].n;
+      same &= fm.pos[15 - i] == 5 + i + keep && int(next[i].size()) == depth &&
+              std::equal(next[i].begin(), next[i].end(), ref[i].begin() + keep + 1);
+      for (int j = 0; j < keep; ++j) {
+        const int row = i * (depth + 1) + j;
+        same &= picks[row] == ref[i][j + 1] && logits[row * kVocab + ref[i][j + 1]] == kTop;
+      }
+    }
+    if (pipeline && n > 1) same &= fm.overlaps == fm.verified;
+    expect(same, std::string(pipeline ? "PP2 × TP4" : "TP8") +
+           " DSpark: reverse slot order, split verification, independent rollback and next drafts at B=" + std::to_string(n));
+  }
+}
+
+void speculative_adaptive(bool pipeline) {
+  const int shuffled[] = {0, 2, 8, 4, 10, 14, 6, 12, 1, 3, 9, 5, 11, 15, 7, 13};
+  expect(d::draft_socket(true, 0) == 1 && d::draft_span(true, shuffled, 16, 32 / 3) == 16 &&
+         d::draft_span(false, shuffled, 16, 32 / 3) == 10 && d::draft_span(true, shuffled, 16, 32 / 5) == 6,
+         "DSpark: each TP4 head has 32 rows, even when one socket owns the first eight slots");
+  DraftModel fm;
+  fm.pipeline = pipeline;
+  d::StepAdapter<DraftModel> a(fm, 128);
+  std::vector<core::StepModel::SpecSeg> segs;
+  std::vector<core::StepModel::SpecAccept> acc;
+  std::vector<std::vector<int32_t>> input(16);
+  std::vector<int32_t> picks;
+  for (int i = 0; i < 16; ++i) {
+    a.begin(i);
+    const auto anchor = int32_t(i + 1);
+    fm.uncertain = i < 4 ? 0 : -1;
+    input[i] = a.first_drafts(i, anchor, 2, 16);
+    input[i].insert(input[i].begin(), anchor);
+    segs.push_back({i, input[i].data(), int(input[i].size())});
+    picks.resize(picks.size() + input[i].size());
+  }
+  a.verify(segs);
+  a.picks(int(picks.size()), picks.data());
+  int off = 0;
+  for (const auto &s : segs) {
+    acc.push_back({s.rows, picks.data() + off, 2});
+    off += s.rows;
+  }
+  fm.uncertain = -1;
+  auto next = a.accept(acc);
+  expect(!fm.errors && a.unequal_segments() && off == 40 && a.draft_depth(16) == 3,
+         "DSpark: 4 plain and 12 drafting slots, promoted after full acceptance");
+  for (int i = 0; i < 16; ++i) {
+    input[i] = {acc[i].next[acc[i].n - 1], next[i][0], next[i][1]};
+    segs[i] = {i, input[i].data(), 3};
+  }
+  a.verify(segs);
+  picks.resize(48);
+  a.picks(48, picks.data());
+  for (int i = 0; i < 16; ++i) acc[i] = {1, picks.data() + 3 * i, 3};
+  a.accept(acc);
+  expect(!fm.errors && a.draft_depth(16) == 2 && fm.rejected == 32,
+         "DSpark: rejection shortens the next batch");
+}
+
+// Exercise the engine's segment reordering and shrinking batches with
+// both host logits and greedy picks. The last requests reuse freed slots.
+void speculative_engine(bool pipeline) {
+  DraftModel fm;
+  fm.pipeline = pipeline;
+  fm.wrong = 1;
+  d::StepAdapter<DraftModel> a(fm, 128, {.tree = 1, .tree_seqs = 16, .lookup = 4});
+  std::latch admitted(1);
+  a.on_begin([&] { admitted.wait(); });
+  auto config = batch_config();
+  config.lookup = 4;
+  core::BatchEngine engine(a, config);
+  Collect sink;
+  engine.start(&sink);
+  std::vector<std::vector<int32_t>> expected;
+  for (int i = 0; i < 20; ++i) {
+    auto prompt = prompt_of(3 + i, 20 + i);
+    core::SamplingParams p;
+    p.max_tokens = 32 + i;
+    p.temperature = 0;
+    if (i % 3 == 0) p.logprobs = 1;
+    expected.push_back(reference(prompt, p.max_tokens));
+    engine.submit(i + 1, prompt, p);
+  }
+  admitted.count_down();
+  bool same = sink.wait(20);
+  engine.stop();
+  for (int i = 0; i < 20; ++i)
+    same &= sink.fin[i + 1] == core::Finish::length && sink.toks[i + 1] == expected[i];
+  expect(same && !fm.errors && fm.largest > 1 && fm.rejected > 0 && (!pipeline || fm.overlaps > 0),
+         std::string(pipeline ? "PP2 × TP4" : "TP8") +
+         " DSpark engine: 20 mixed requests preserve individual continuations through rejection and slot reuse");
+}
+
+void speculative_schedule(bool pipeline) {
+  DraftModel fm;
+  fm.pipeline = pipeline;
+  d::StepAdapter<DraftModel> a(fm, 128, {.tree = 1, .lookup = 4});
+  const int32_t prompt[] = {1, 2, 3, 4, 7, 9, 5, 1, 2, 3};
+  a.begin(3);
+  a.prefill(3, prompt, 2, 3);
+  a.prefill(3, prompt + 2, 8, -1);
+  auto copy = a.first_drafts(3, 4, 3, 1);
+  expect(copy == std::vector<int32_t>{7, 9, 5} && !fm.drafted && a.draft_parents(3).empty(),
+         "DSpark: first prompt lookup spans chunks and skips drafting");
+  const int32_t chain[] = {4, 7, 9, 5};
+  a.verify({{3, chain, 4}});
+  int32_t picks[4];
+  a.picks(4, picks);
+  a.accept({{1, picks, 0}});
+  expect(fm.pos[3] == 11 && !fm.drafted, "DSpark: reject a lookup suffix and skip drafting for an engine lookup");
+
+  fm.uncertain = 2;
+  d::StepAdapter<DraftModel> cut(fm, 128);
+  cut.begin(0);
+  const auto ids = cut.first_drafts(0, 4, 5, 1);
+  expect(ids.size() == 2 && cut.draft_probs(0).size() == 2, "DSpark: stop before a low-confidence prediction");
+
+  d::StepAdapter<DraftModel> tuned(fm, 128, {.cutoff = 0, .depths = {4, 3}});
+  tuned.begin(0);
+  expect(tuned.first_drafts(0, 4, 5, 1).size() == 4 && tuned.step_rows_at(2) == 8 && tuned.step_rows_at(16) == 48,
+         "DSpark: zero disables the confidence cutoff and depth overrides apply by active batch size");
+
+  for (int wrong : {-1, 0, 2}) {
+    DraftModel tree;
+    tree.pipeline = pipeline;
+    tree.wrong = wrong;
+    d::StepAdapter<DraftModel> adapter(tree, 128, {.tree = 1});
+    core::BatchEngine engine(adapter, batch_config());
+    Collect c;
+    engine.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 23;
+    if (wrong < 0) p.logprobs = 1;  // score both branches and restore the main suffix
+    const auto pr = prompt_of(3, 39);
+    engine.submit(1, pr, p);
+    const bool done = c.wait(1);
+    engine.stop();
+    expect(done && !tree.errors && c.toks[1] == reference(pr, 23) && tree.verified > tree.drafted,
+           "DSpark: sibling and main paths preserve exact continuation, wrong index " + std::to_string(wrong));
   }
 }
 
@@ -378,6 +611,57 @@ void adapter_alone() {
   a.prefill(0, p.data(), 1, -1);
   expect(a.prefill_pick() == reference({p[0]}, 1)[0], "adapter: begin starts a fresh sequence");
   expect(fm.errors == 0, "adapter: the model saw no bad call");
+}
+
+// Reproduce staggered admission with the engine's stall budget at its
+// 64-row minimum. All but the first prompt run beside decode.
+void grouped_slots(int slots) {
+  struct FakeGroups : MultiModel<16> {
+    int live_slots;
+    int slots() const { return live_slots; }
+    std::vector<int> calls;
+    int prompt_group_rows() const { return 4096; }
+    void prompt(const int32_t *t, int n, bool, const std::function<void(int, int)> &each, int slot) {
+      calls.push_back(n);
+      for (int i = 0; i < n; i += kRowsCap) {
+        const int rows = std::min(n - i, kRowsCap);
+        step(t + i, rows, slot);
+        each(i, rows);
+      }
+    }
+  } fm;
+  fm.live_slots = slots;
+  serve::Options opts;
+  auto alignment = [&](int rows) { return d::prompt_alignment(opts, 8, fm.slots(), rows, true); };
+  const int align = alignment(fm.prompt_group_rows());
+  opts.prefill_chunk = 256;
+  bool limits = alignment(4096) == 1;
+  opts.prefill_chunk = 0;
+  limits &= alignment(512) == 1 && d::prompt_alignment(opts, 8, 4, 4096, false) == 1;
+  opts.prefill_stall_ms = 20;
+  expect(align == 512 && limits && alignment(4096) == 1, "resident groups respect smaller chunks, explicit stall limits and cold placement");
+
+  d::StepAdapter<FakeGroups> a(fm, fm.prompt_group_rows(), {}, align);
+  std::latch admitted(1);
+  a.on_begin([&] { admitted.wait(); });
+  auto cfg = batch_config();
+  cfg.prefill_stall_ms = 0.000001;
+  core::BatchEngine engine(a, cfg);
+  Collect c;
+  engine.start(&c);
+  core::SamplingParams params;
+  params.temperature = 0;
+  params.max_tokens = 48;
+  for (int i = 1; i <= fm.slots(); ++i) engine.submit(i, prompt_of(i, 1297), params);
+  admitted.count_down();
+  bool same = c.wait(fm.slots());
+  engine.stop();
+  for (int i = 1; i <= fm.slots(); ++i) same &= c.toks[i] == reference(prompt_of(i, 1297), params.max_tokens);
+  std::vector<int> calls{1297};
+  for (int i = 1; i < slots; ++i) calls.insert(calls.end(), {512, 785});
+  const auto label = "mixed prefill B=" + std::to_string(slots);
+  expect(fm.calls == calls, label + " uses aligned groups and absorbs short tails");
+  expect(same && fm.errors == 0 && fm.most == slots, label + " fills all decode slots and keeps independent greedy replies");
 }
 
 // A model of 4 sequences. The adapter alone: each slot keeps its own sequence through steps of several slots in any
@@ -605,11 +889,13 @@ void options() {
   };
   expect(refused([](serve::Options &x) { x.hot = 100; }), "options: --hot N is refused (the hot set fills the free VRAM)");
   expect(refused([](serve::Options &x) { x.slots = 1; x.mtp = "/no/such/sidecar"; }) &&
-         refused([](serve::Options &x) { x.drafter_model = "/m"; }) && refused([](serve::Options &x) { x.mtp = "dspark"; }),
-         "options: missing sidecar, block drafter and multiple DSpark slots are refused");
+         refused([](serve::Options &x) { x.drafter_model = "/m"; }) && refused([](serve::Options &x) { x.mtp = "dspark"; x.step_rows = 1; }),
+         "options: missing sidecar, block drafter and single-row DSpark steps are refused");
   namespace st = xenithium::settings;
-  const st::Values values = {{"XEN_MTP", "dspark"}, {"XEN_Q38_TP", "8"}, {"XEN_SLOTS", "1"}, {"XEN_GRAPHS", "0"}};
-  const std::vector<std::string> flags = {"XEN_MTP", "XEN_Q38_TP", "XEN_SLOTS", "XEN_GRAPHS"};
+  const st::Values values = {{"XEN_MTP", "dspark"}, {"XEN_Q38_TP", "8"}, {"XEN_SLOTS", "16"}, {"XEN_GRAPHS", "1"},
+                             {"XEN_DRAFTER_TREE", "3"}, {"XEN_LOOKUP", "4"}, {"XEN_DRAFT_DEPTHS", "5,4,3"}};
+  std::vector<std::string> flags;
+  for (const auto &entry : values) flags.push_back(entry.first);
   const auto report = st::check({.values = values, .profile = xenithium::model::arch_settings("deepseek41"), .command_line = flags});
   for (const auto &f : report.findings)
     if (f.severity == st::Severity::error && !f.keys.empty() && values.count(f.keys.front())) expect(false, f.headline(f.keys.front()));
@@ -646,7 +932,14 @@ int main() {
     graph_steps();
     adapter_alone();
     speculative_chain();
+    for (bool pipeline : {false, true}) {
+      speculative_batch(pipeline);
+      speculative_engine(pipeline);
+      speculative_schedule(pipeline);
+      speculative_adaptive(pipeline);
+    }
     multi_slots();
+    for (int slots : {4, 8, 16}) grouped_slots(slots);
     engine_greedy();
     meter();
     options();

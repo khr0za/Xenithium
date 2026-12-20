@@ -58,6 +58,7 @@ struct PickWire {
   uint64_t wait_cycles = step_wait_ticks();
   uint32_t *peer2_inbox = nullptr;  // four/eight cards: card ^ 2's inbox (null = two cards)
   uint32_t *peer3_inbox = nullptr;  // eight cards: card ^ 4's inbox (null = two/four cards)
+  uint64_t *winning_keys = nullptr;  // optional local [rows] for a host merge of socket winners
 };
 inline constexpr size_t kPickWireWords = 2 * kPickMaxRows * 2;
 inline constexpr size_t kPickWireWords4 = 2 * kPickWireWords;  // four cards: a region per hop

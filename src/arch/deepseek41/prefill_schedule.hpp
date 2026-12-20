@@ -5,6 +5,8 @@
 #include <thread>
 #include <vector>
 
+#include "xenithium/kernels/comm/row_sum.hpp"
+
 namespace xenithium::arch::deepseek41 {
 
 // Card 0 stays on the caller. Join every submitter before reporting an error.
@@ -26,18 +28,26 @@ void each_card(int cards, Fn fn) {
     if (e) std::rethrow_exception(e);
 }
 
+// A wire row can hold several adjacent hidden vectors. Keep its width
+// fixed across calls so that parity and hop offsets never overlap. Divide
+// the wire rows evenly to avoid a tiny final call on a very wide mailbox.
+struct PromptSum {
+  int fold, rows, calls;
+  static PromptSum plan(int tokens, int fold) {
+    if (tokens <= kernels::kPairRows) fold = 1;
+    const int rows = (tokens + fold - 1) / fold;
+    return {fold, rows, (rows + kernels::kPairRows - 1) / kernels::kPairRows};
+  }
+  int slot(int parity, int pass, int call) const { return parity ^ ((pass * calls + call) & 1); }
+  int start(int call) const { return call * rows / calls; }
+};
+
 // Wire slots advance once per chunk. Each queue must see the same slot sequence,
 // including an odd tail and the transition from attention to the MoE sum.
 template <class Fn>
-int prefill_chunks(int cards, int chunks, int parity, bool parallel, Fn submit) {
-  if (parallel) {
-    each_card(cards, [&](int c) {
-      for (int ch = 0; ch < chunks; ++ch) submit(c, ch, parity ^ (ch & 1));
-    });
-  } else {
-    for (int ch = 0; ch < chunks; ++ch)
-      for (int c = 0; c < cards; ++c) submit(c, ch, parity ^ (ch & 1));
-  }
+int prefill_chunks(int cards, int chunks, int parity, Fn submit) {
+  for (int ch = 0; ch < chunks; ++ch)
+    for (int c = 0; c < cards; ++c) submit(c, ch, parity ^ (ch & 1));
   return parity ^ (chunks & 1);
 }
 

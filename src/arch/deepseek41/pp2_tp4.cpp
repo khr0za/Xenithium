@@ -35,7 +35,7 @@ Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::s
                static_cast<unsigned long long>(stats.slot_bytes), static_cast<long long>(stats.cold_experts));
 }
 
-void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, bool segmented, bool prompt,
+void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt,
                           bool all_heads, const std::function<void(int, int)> &each) {
   auto &input = pp_->encoder;
   Endpoint src{pp_->first, *input.head_}, dst{pp_->second, *head_};
@@ -45,17 +45,19 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, bool s
 
   // Split independent slots in two, but keep verification chains intact. A long prompt alternates
   // the same two stage buffers. Each stage advances its own position only after its queues finish.
-  const int cap = segmented ? (n + 1) / 2 : step_cap_;
+  const int cap = pp2::chunk_rows(n, seg_rows, step_cap_);
   auto encode = [&](pp2::Chunk chunk) {
-    input.run_step(tokens + chunk.begin, chunk.rows, slots + (segmented ? chunk.begin : 0), segmented);
+    input.recorded_ = false;
+    input.run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows);
+    recorded_ |= input.recorded_;
   };
   auto copy = [&](pp2::Chunk chunk) { pp_->handoff.transfer(src, dst, chunk.rows, cfg_.hidden); };
   auto decode = [&](pp2::Chunk chunk, const auto &lookahead) {
     pp_->handoff.consume();
     const bool last = chunk.begin + chunk.rows == n;
     const bool project = all_heads || last;
-    run_step(tokens + chunk.begin, chunk.rows, slots + (segmented ? chunk.begin : 0), segmented, project, lookahead);
-    if (segmented && !last) {
+    run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows, project, lookahead);
+    if (seg_rows && !last) {
       pp_->prefix = head_->tokens(0, chunk.rows);
       for (int c = 0; c < nc_; ++c)
         fab_.compute(c).memcpy(cards_[c]->prefix_logits, head_->card(c).logits,

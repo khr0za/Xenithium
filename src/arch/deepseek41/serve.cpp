@@ -4,7 +4,7 @@
 // cold expert from the GGUF page cache (the cold tier). The live expert exchange is on by default (limit 2;
 // XEN_EXCHANGE_LIMIT=0 or --expert-exchange off turns it off).
 // Prompts run as prompt groups (model_group.cpp), or with XEN_DS_PROMPT_GROUP=0 through the decode entries in steps of up
-// to 32 rows. Optional DSpark and TP8 graph replay. No prefix cache or vision. The warm-up runs two
+// to 32 rows. Optional DSpark and graph replay for TP8 or PP2 × TP4. No prefix cache or vision. The warm-up runs two
 // short requests.
 // For each request the server logs: the hit rate, the decode steps (tok/s, median, p90, the longest step), the drive MB
 // for each decode token, the exchange's copies and late boundaries, the CPU pool's counts, the anonymous memory and
@@ -60,7 +60,8 @@ ModelOptions model_options(const serve::Options &o) {
   mo.step_rows_cap = s.step_rows;
   mo.dspark_path = s.dspark_path;
   mo.pp2_tp4 = util::env_is_one("XEN_DS41_PP2_TP4");
-  mo.step_graphs = o.graphs && (mo.pp2_tp4 || util::env_is_one("XEN_STEP_GRAPHS"));
+  const bool gpu_spark = !s.dspark_path.empty() && o.tp >= 4 && !util::env_is_one("XEN_DS_DSPARK_HOST");
+  mo.step_graphs = o.graphs && ((mo.pp2_tp4 || gpu_spark) ? util::env_unless_zero("XEN_STEP_GRAPHS") : util::env_is_one("XEN_STEP_GRAPHS"));
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
   // The server's --reserve default (0.25) is too small here: the prompt group's scratch is placed after the hot experts.
   // Unset, the model's default applies.
@@ -131,7 +132,24 @@ class Backend final : public serve::Backend {
     const int chunk = o_.prefill_chunk > 0         ? o_.prefill_chunk
                       : m.prompt_group_rows() > 0 ? std::max(kDefaultPrefillChunk, m.prompt_group_rows())
                                                   : kDefaultPrefillChunk;
-    auto a = std::make_unique<StepAdapter<Model>>(m, chunk);
+    DSparkOptions spark;
+    if (m.draft_depth()) {
+      const auto depths = util::env_text("XEN_DRAFT_DEPTHS").value_or(o_.draft_depths);
+      if (!serve::parse_draft_depths(std::string(depths), spark.depths))
+        throw serve::OptionError(option_rule(), "XEN_DRAFT_DEPTHS expects 1..16 comma-separated depths for active batch sizes 1..16");
+      if (!spark.depths.empty() && !spark.depths.front() &&
+          std::any_of(spark.depths.begin(), spark.depths.end(), [](int d) { return d > 0; }))
+        throw serve::OptionError(option_rule(), "DSpark requires a positive first depth to enable speculative decoding");
+      spark.tree = util::env_int_or("XEN_DRAFTER_TREE", 0);
+      spark.tree_seqs = util::env_int_or("XEN_DRAFTER_TREE_SEQS", o_.drafter_tree_seqs);
+      spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
+      const int lookup = util::env_int_or("XEN_LOOKUP", 0);
+      spark.lookup = lookup == 1 ? o_.lookup : std::clamp(lookup, 0, 8);
+    }
+    const int align = prompt_alignment(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts);
+    auto a = std::make_unique<StepAdapter<Model>>(m, chunk, std::move(spark), align);
+    if (align > 1)
+      std::fprintf(stderr, "server: grouped prefill during decode aligns to %d rows (set --prefill-chunk for latency control)\n", align);
     a->on_begin([this] { request_begin(); });
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
     a->meter(meter_.get());
@@ -143,7 +161,7 @@ class Backend final : public serve::Backend {
                  adapter_->prefill_chunk(),
                  o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows)" : "the default 512",
                  m.slots());
-    std::fprintf(stderr, "server: drafter %s, depth %d. Prefix cache off. KV fixed for each slot\n", drafter().c_str(), m.draft_depth());
+    std::fprintf(stderr, "server: drafter %s, depth %d. Prefix cache off. KV fixed for each slot\n", drafter().c_str(), adapter_->draft_depth(1));
     std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call); with several requests at once they are the counts of all of them between two starts\n");
     // --wait-warm S, else XEN_WAIT_WARM_S: the first request waits for the cold experts' warm read (at most S s)
     const char *ww = util::env_value("XEN_WAIT_WARM_S");
@@ -182,7 +200,8 @@ class Backend final : public serve::Backend {
   std::string drafter() const override {
     if (!model_->draft_depth()) return "none";
     if (util::env_is_one("XEN_DS41_PP2_TP4")) return "dspark-1017-tp4-socket1";
-    return model_->cards() == 8 && !util::env_is_one("XEN_DS_DSPARK_HOST") ? "dspark-1017-tp8" : "dspark-1017-host";
+    if (model_->cards() == 2 || util::env_is_one("XEN_DS_DSPARK_HOST")) return "dspark-1017-host";
+    return "dspark-1017-tp" + std::to_string(model_->cards());
   }
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 0; }  // prompt calls never split (prefill_layers 0)

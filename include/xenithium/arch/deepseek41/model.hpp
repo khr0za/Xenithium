@@ -31,6 +31,7 @@
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
+#include "../../../../src/arch/deepseek41/dspark_batch.hpp"
 #include "xenithium/arch/common/exchange.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -93,8 +94,8 @@ struct ModelOptions {
   double min_mem_avail_gib = 60;     // refuse to load below this MemAvailable: the cold experts are read through the page
                                      // cache, and with less room most of them come from the drive at every step. 0 = no check
   bool step_graphs = false;
-  bool pp2_tp4 = false;             // eight cards, two separate four-rank stages
-  std::string dspark_path;           // optional 1017 GGUF host drafter, one slot
+  bool pp2_tp4 = false;              // eight cards, two separate four-rank stages
+  std::string dspark_path;           // optional 1017 GGUF drafter
 };
 
 struct ModelLoadStats {
@@ -143,7 +144,11 @@ class Model {
   int64_t position(int slot = 0) const { return pos_[slot]; }
   int draft_depth() const;
   std::vector<int32_t> draft(int32_t anchor, int depth);
-  void discard_suffix(int rows);
+  std::vector<DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth);
+  void begin_verify() { recorded_ = false; }
+  bool step_recorded() const { return recorded_; }
+  void verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot);
+  void discard_suffix(int rows, int slot = 0);
   int step_rows_cap() const { return step_cap_; }
 
   // A fresh sequence on the slot: position 0, no tokens (the attention states are rewritten as the positions come).
@@ -266,7 +271,7 @@ class Model {
   Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder);
   struct Pipeline;
   std::unique_ptr<Pipeline> pp_;
-  void pipeline_step(const int32_t *tokens, int n, const int *slots, bool segmented, bool prompt = false,
+  void pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt = false,
                      bool all_heads = true, const std::function<void(int, int)> &each = {});
   struct Card;
   struct Sets;
@@ -274,6 +279,7 @@ class Model {
   struct StepGraph;
   std::unique_ptr<StepGraph> graph_;
   std::unique_ptr<DSpark> dspark_;
+  bool recorded_ = false;
   float *features_ = nullptr;
   void capture(int layer, int rows, int pos, const sycl::ext::oneapi::bfloat16 *res);
   void replay_one(int64_t need);

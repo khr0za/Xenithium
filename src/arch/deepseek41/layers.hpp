@@ -30,6 +30,7 @@ struct MhcSet {
 
 struct CsaSet {
   kernels::CsaShape shape;                           // every layer's role, both ropes
+  kernels::CsaShape local;                           // one card's heads, for a deferred prompt sum
   int positions = 0;                                 // rope table rows (the context)
   std::vector<std::vector<kernels::CsaWeights>> w;   // [card][layer]
   std::vector<std::vector<kernels::CsaIndexWeights>> iw;  // [card][layer]: set at the kv and index sources only

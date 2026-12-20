@@ -743,7 +743,7 @@ settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "deepseek41";
   using C = settings::Capability;
-  p.has = {C::moe_runtime_cards, C::expert_tiering, C::step_graphs};
+  p.has = {C::moe_runtime_cards, C::expert_tiering, C::step_graphs, C::draft_trees, C::draft_scheduling, C::drafter_switch};
   p.reads = {"XEN_MTP", "XEN_SPLIT_FLUSH"};
   p.setup_key = "XEN_Q38_TP";
   return p;

@@ -73,6 +73,7 @@ class Head {
   std::vector<Card> cards_;
   std::vector<Events> ev_;
   int32_t *ids_host_ = nullptr;
+  uint64_t *socket_keys_ = nullptr;  // after the IDs in the same pinned page
 };
 
 }  // namespace xenithium::arch::deepseek41

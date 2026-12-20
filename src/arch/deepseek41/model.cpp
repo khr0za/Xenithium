@@ -82,7 +82,7 @@ void release_intra_socket_ipc(xenithium::Fabric &fab, const void *owner) {
   }
 }
 
-void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf, std::array<float *, 8> &mbuf) {
+void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf, std::array<float *, 8> *mbuf = nullptr) {
   for (int c = 0; c < 8; ++c) fab.compute(static_cast<size_t>(c)).wait();
   for (int c = 0; c < 8; ++c) {
     const int p = c ^ 4;
@@ -90,8 +90,10 @@ void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf
     auto &q = fab.compute(static_cast<size_t>(c));
     q.memcpy(tmp, pbuf[static_cast<size_t>(p)], 64).wait();
     q.memcpy(pbuf[static_cast<size_t>(p)], tmp, 64).wait();
-    q.memcpy(tmp, mbuf[static_cast<size_t>(p)], 64).wait();
-    q.memcpy(mbuf[static_cast<size_t>(p)], tmp, 64).wait();
+    if (mbuf) {
+      q.memcpy(tmp, (*mbuf)[p], 64).wait();
+      q.memcpy((*mbuf)[p], tmp, 64).wait();
+    }
     fab.release(tmp);
   }
 }
@@ -186,11 +188,48 @@ struct Model::StepGraph {
     bool eager = false;
   };
   StepGraphKey current{};
+  // A chain and a batch with the same row count use different CSA indexing.
   std::array<Bucket, StepGraphKey::buckets> cache;
 
   static void snapshot(Model &m, bool pick);
   static uint32_t finish(Model &m, bool pick);
 };
+
+// The prompt and step wires share the in-order queue, error word and
+// monotonic DMA counters. Wider inboxes need their own peer mappings.
+// Like the step inboxes, they live until the IPC handles are released.
+size_t Model::Group::setup_wire(Model &model, size_t room) {
+  const int H = model.cfg_.hidden;
+  const size_t inbox = k::pair_wire_words(H, 8) * sizeof(uint32_t);
+  const size_t recv = k::oct_dma_buf_elems(H) * sizeof(float);
+  const size_t hold = static_cast<size_t>(k::kPairRows) * H * sizeof(float);
+  const size_t unit = inbox + recv + hold;
+  const int want = std::min(k::kStepRows32, (rows + k::kPairRows - 1) / k::kPairRows);
+  if (want <= 1 || room < 2 * unit) return 0;
+  fold = std::min<size_t>(want, room / unit);
+  auto &fab = model.fab_;
+  std::array<float *, 8> buffers{};
+  for (int c = 0; c < 8; ++c) {
+    auto &card = *model.cards_[c];
+    auto &w = wide[c];
+    w = card.pw;
+    w.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, &model, c, 8, fold * inbox));
+    card.mem.push_back(w.inbox);
+    k::pair_wire_init(fab.compute(c), fold * H, w.inbox, 8);
+    auto &dma = w.quad.dma;
+    dma.n_max = fold * H;
+    dma.hold = static_cast<float *>(fab.alloc(c, fold * hold));
+    card.mem.push_back(dma.hold);
+    buffers[c] = static_cast<float *>(fab.alloc(c, fold * recv));
+    card.mem.push_back(buffers[c]);
+  }
+  ready_hop3_peer_copies(fab, buffers);
+  for (auto &w : wide) {
+    w.quad.dma.buf = buffers;
+    for (int c = 0; c < 8; ++c) w.quad.inbox[c] = wide[c].inbox;
+  }
+  return fold * unit;
+}
 
 Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt)
     : Model(loader, parent, dir, opt, false) {}
@@ -236,9 +275,10 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   const int H = cfg_.hidden, L = cfg_.layers, M = cfg_.moe_layers(), E = cfg_.experts;
 
   if (!opt.dspark_path.empty()) {
-    if (slots_ != 1 || step_cap_ < 2 || H != DSpark::width || cfg_.vocab != DSpark::vocab || L != 40 || cfg_.hc != 4)
-      throw std::invalid_argument("DSpark requires the full 1017 target, one slot and at least two step rows");
-    if (!pp_ && (nc_ != 8 || util::env_is_one("XEN_DS_DSPARK_HOST"))) {
+    if (step_cap_ < 2 || H != DSpark::width || cfg_.vocab != DSpark::vocab || L != 40 || cfg_.hc != 4)
+      throw std::invalid_argument("DSpark requires the full 1017 target and at least two step rows");
+    if (!pp_ && (nc_ == 2 || util::env_is_one("XEN_DS_DSPARK_HOST"))) {
+      if (slots_ > 1) throw std::invalid_argument("Batched DSpark requires GPU drafting on TP4 or TP8");
       dspark_ = std::make_unique<DSpark>(opt.dspark_path);
       features_ = static_cast<float *>(fab.alloc_host(DSpark::feature_rows * DSpark::taps * H * sizeof(float)));
       set_mem_.push_back(features_);
@@ -261,7 +301,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   for (int c = 0; c < nc_; ++c) ls_.dense_bytes[static_cast<size_t>(c)] = dense_->stats().card_alloc.at(static_cast<size_t>(c));
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, p.drafter);
   if (!opt.dspark_path.empty() && !dspark_) {
-    head_->spark = std::make_unique<DSparkGpu>(fab, opt.dspark_path, opt.step_graphs && !fab.profiling());
+    head_->spark = std::make_unique<DSparkGpu>(fab, *head_, opt.dspark_path, opt.step_graphs && !fab.profiling(), slots_);
   }
   const SetAlloc set_alloc = [this](int c, size_t bytes) {
     void *ptr = fab_.alloc(static_cast<size_t>(c), bytes);
@@ -307,7 +347,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     K.x = static_cast<bf16 *>(dev(R * H * 2));
     K.y = static_cast<bf16 *>(dev(R * H * 2));
     if (!opt.pp2_tp4) K.mix = static_cast<k::MhcMix *>(dev(R * sizeof(k::MhcMix)));
-    if (pp_ && slots_ > 1) K.prefix_logits = static_cast<float *>(dev(((slots_ + 1) / 2) * head_->vocab_per_card() * sizeof(float)));
+    if (pp_ && slots_ > 1) K.prefix_logits = static_cast<float *>(dev(R * head_->vocab_per_card() * sizeof(float)));
     K.hsc.part = static_cast<float *>(dev(k::mhc_part_floats(S.mhc.shape) * 4));
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
@@ -416,9 +456,8 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
         std::memset(p, 0, bytes);
         return p;
       };
-      const bool hop3_host = util::env_is_one("XEN_TP8_HOP3_HOST");
-      pq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(hop3_host ? halloc(db) : dalloc(db));
-      mq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(hop3_host ? halloc(db) : dalloc(db));
+      pq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(dalloc(db));
+      mq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(dalloc(db));
       pq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
       mq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
       pw_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(hb));
@@ -427,7 +466,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       mw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
       q.wait();
     }
-    if (!util::env_is_one("XEN_TP8_HOP3_HOST")) ready_hop3_peer_copies(fab, pq.dma.buf, mq.dma.buf);
+    ready_hop3_peer_copies(fab, pq.dma.buf, &mq.dma.buf);
   }
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -691,7 +730,7 @@ void Model::begin_sequence(int slot) {
   }
   if (hattn_) hattn_->reset();
   if (dspark_) dspark_->reset();
-  if (head_->spark) head_->spark->reset();
+  if (head_->spark) head_->spark->reset(slot);
   seq_[slot].clear();
   pos_[slot] = 0;
 }
@@ -716,6 +755,9 @@ void Model::table_finish(int rows, uint16_t *dst, int ld_rows) {
 }
 
 void Model::table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows, int slot) {
+  // Group prefill gathers a single slot before the first Engram layer.
+  // Its later tap calls carry absolute positions without segment records.
+  if (head_->spark) head_->spark->prompt_slot(slot);
   const auto t0 = std::chrono::steady_clock::now();
   eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
   table_ids(tokens, rows, pos, slot, 0);
@@ -728,7 +770,7 @@ void Model::step(const int32_t *tokens, int rows, int slot) {
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("deepseek41 model: rows 1.." + std::to_string(step_cap_));
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   if (pos_[slot] + rows > cap_) throw std::runtime_error("deepseek41 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
-  if (pp_) return pipeline_step(tokens, rows, &slot, false);
+  if (pp_) return pipeline_step(tokens, rows, &slot, 0);
   run_step(tokens, rows, &slot, 0);
 }
 
@@ -741,11 +783,27 @@ void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
     seen |= 1u << slot[r];
     if (pos_[slot[r]] + 1 > cap_) throw std::runtime_error("deepseek41 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   }
-  if (pp_) return pipeline_step(tokens, n, slot, true);
+  if (pp_) return pipeline_step(tokens, n, slot, 1);
   run_step(tokens, n, slot, 1);
 }
 
-// slot: seg_rows 0 = the one sequence of the rows; seg_rows 1 = each row's sequence.
+void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot) {
+  if (slots.empty() || slots.size() > size_t(slots_) || rows_per_slot < 1 ||
+      rows_per_slot > 1 + draft_depth() || slots.size() * rows_per_slot > size_t(step_cap_))
+    throw std::invalid_argument("DSpark: invalid verification batch");
+  if (slots.size() == 1) return step(tokens, rows_per_slot, slots.front());
+  uint32_t seen = 0;
+  for (int slot : slots) {
+    if (slot < 0 || slot >= slots_ || (seen & (1u << slot)) || pos_[slot] + rows_per_slot > cap_)
+      throw std::invalid_argument("DSpark: duplicate slot or invalid verification range");
+    seen |= 1u << slot;
+  }
+  const int rows = static_cast<int>(slots.size()) * rows_per_slot;
+  if (pp_) return pipeline_step(tokens, rows, slots.data(), rows_per_slot);
+  run_step(tokens, rows, slots.data(), rows_per_slot);
+}
+
+// A segment contains consecutive tokens of one slot. Zero denotes one sequence.
 void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project, const std::function<void()> &lookahead) {
   project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
@@ -770,15 +828,14 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   // the pinned reads. No second wait on each of the eight queues.
   if (!pp_) head_->set_ids(tokens, rows);
   t_ = StepTimes{};
+  const int span = seg_rows ? seg_rows : rows;
+  const int count = rows / span;
   const int64_t need = stage_segments(seg_pin_, pos_, slot, rows, seg_rows);
   if (table_) {
     const auto id_start = std::chrono::steady_clock::now();
     eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
-    if (seg_rows) {  // one record and one n-gram row per sequence
-      for (int r = 0; r < rows; ++r) table_ids(tokens + r, 1, pos_[slot[r]], slot[r], r);
-    } else {
-      table_ids(tokens, rows, pos_[slot[0]], slot[0], 0);
-    }
+    for (int i = 0; i < count; ++i)
+      table_ids(tokens + i * span, span, pos_[slot[i]], slot[i], i * span);
     t_.table += since_ms(id_start);
   }
   prun_.reset();
@@ -789,7 +846,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     part_mark(-1);
   }
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
-                      (nc_ == 8 || opt_.pp2_tp4) && cfg_.layers == 40 && !profiling_ && !fab_.profiling() &&
+                      (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ && !fab_.profiling() &&
                       !part_prof_ && !hattn_ && opt_.dump_dir.empty();
   try {
     const auto read_start = std::chrono::steady_clock::now();
@@ -812,10 +869,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   const uint32_t wire_bits = replay ? StepGraph::finish(*this, true) : check_queues(project);
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
-  if (seg_rows)
-    for (int r = 0; r < rows; ++r) ++pos_[slot[r]];
-  else
-    pos_[slot[0]] += rows;
+  for (int i = 0; i < count; ++i) pos_[slot[i]] += span;
   cpu_timeout_check();
   if (wire_bits) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
   count_hits(rows, pool0, decode);
@@ -862,7 +916,8 @@ void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf1
 }
 
 void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
-                                   bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity) {
+                                   bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity,
+                                   float *partial) {
   const auto &cs = csa.shape;
   const auto &role = cs.layers[static_cast<size_t>(l)];
   // Below top-k all indexers select the same ordered prefix. The candidate source
@@ -883,6 +938,17 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
   if (source) k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
   const k::CsaKv *src_kv = role.ratio > 0 ? &kv[static_cast<size_t>(role.kv_src)] : nullptr;
   const k::CsaSel *src_sel = role.ratio > 0 ? &selections[static_cast<size_t>(reuse ? cand : role.topk_src)] : nullptr;
+  if (partial) {
+    // Q and both output projections already hold only this card's heads. Slice
+    // the replicated sinks too. The prompt sum reads the projection in fp32
+    // and overwrites the local bf16 output before mHC reads it.
+    auto local = w;
+    local.sinks += c * csa.local.heads;
+    auto scratch = csc;
+    scratch.partial = partial;
+    k::csa_decode(q, csa.local, k::CsaTp{1, 0}, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    return;
+  }
   k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, csc, &pw, parity, output);
 }
 
@@ -909,7 +975,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   const size_t R = static_cast<size_t>(k::kStepRows32);
   const bool dump = !opt_.dump_dir.empty();
   for (int c = 0; c < nc_; ++c)
-    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(seg_rows ? rows : 1) * k::kSegRec * 4);
+    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(seg_rows ? rows / seg_rows : 1) * k::kSegRec * 4);
   if (!pp_) head_->embed(rows);
   if (opt_.pp2_tp4)
     for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
@@ -943,7 +1009,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       }
       if (prun_ && c == 0) part_mark(kPartMhc);
       if (head_->spark && l >= DSpark::first_layer)
-        head_->spark->capture(c, l - DSpark::first_layer, rows, -1, K.seg, res);
+        head_->spark->capture(c, l - DSpark::first_layer, rows, -1, K.seg, res, seg_rows);
     }
     if (dspark_) capture(l, rows, -1, head_->res(0));
     if (dump) {
@@ -995,7 +1061,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   if (prun_) part_mark(kPartHead);
 }
 
-// The full 40-layer step leaves both wire parities unchanged. Keep one
+// Both 20- and 40-layer steps leave wire parities unchanged. Keep one
 // bound per shape so interleaved decode and verification can both replay.
 void Model::replay_one(int64_t need) {
   const auto key = graph_->current;
@@ -1006,6 +1072,7 @@ void Model::replay_one(int64_t need) {
   };
   if (bucket.eager) return submit(need);
   if (bucket.key != key) {
+    recorded_ = true;
     bucket = {};
     std::vector<sx::command_graph<sx::graph_state::modifiable>> recording;
     int active = 0;
@@ -1030,6 +1097,7 @@ void Model::replay_one(int64_t need) {
     } catch (const sycl::exception &e) {
       end();
       bucket.exec.clear();
+      if (util::env_is_one("XEN_STEP_GRAPHS")) throw;
       bucket.eager = true;
       std::fprintf(stderr, "deepseek41: using eager steps for rows %d, segmented %d (%s)\n", key.rows, key.seg_rows, e.what());
       return submit(need);
@@ -1063,16 +1131,37 @@ void Model::capture(int layer, int rows, int pos, const bf16 *res) {
 int Model::draft_depth() const { return (dspark_ || head_->spark) ? std::min(DSpark::max_depth, step_cap_ - 1) : 0; }
 
 std::vector<int32_t> Model::draft(int32_t anchor, int depth) {
-  if (!draft_depth() || anchor < 0 || anchor >= cfg_.vocab) throw std::invalid_argument("DSpark: invalid anchor or no drafter");
-  depth = std::min({depth, draft_depth(), static_cast<int>(cap_ - pos_[0] - 1)});
-  if (depth <= 0) return {};
-  if (head_->spark) {
-    std::array<const k::PairWire *, 8> wires;
-    for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
-    head_->spark->submit(*head_, wires, static_cast<int>(pos_[0]), anchor, depth);
-    if (check_queues(true)) throw std::runtime_error("DSpark wire timeout" + wire_captures());
-    return head_->spark->result(depth);
+  return draft_batch({0}, {anchor}, depth).front().ids;
+}
+
+std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
+  if (!draft_depth() || slots.empty() || slots.size() != anchors.size() || slots.size() > size_t(slots_))
+    throw std::invalid_argument("DSpark: invalid draft batch or no drafter");
+  uint32_t seen = 0;
+  depth = std::min(depth, draft_depth());
+  for (size_t i = 0; i < slots.size(); ++i) {
+    const int slot = slots[i];
+    if (slot < 0 || slot >= slots_ || (seen & (1u << slot)) || anchors[i] < 0 || anchors[i] >= cfg_.vocab)
+      throw std::invalid_argument("DSpark: invalid anchor or slot");
+    seen |= 1u << slot;
+    depth = std::min(depth, static_cast<int>(cap_ - pos_[slot] - 1));
   }
+  std::vector<DraftRow> result(slots.size());
+  if (depth <= 0) return result;
+  if (head_->spark) {
+    std::array<const k::PairWire *, 8> wires{};
+    for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
+    const int width = Head::kRows / depth;
+    for (int i = 0; i < static_cast<int>(slots.size());) {
+      const int count = draft_span(nc_ == 8, slots.data() + i, static_cast<int>(slots.size()) - i, width);
+      recorded_ |= head_->spark->submit(*head_, wires, pos_, slots.data() + i, anchors.data() + i, count, depth);
+      if (check_queues(true)) throw std::runtime_error("DSpark wire timeout" + wire_captures());
+      head_->spark->result(result.data() + i, slots.data() + i, count, depth);
+      i += count;
+    }
+    return result;
+  }
+  const auto anchor = anchors.front();
   dspark_->commit(static_cast<int>(pos_[0]), features_);
   auto project = [&](const DSpark::Block &rows) {
     head_->project_draft(rows);
@@ -1080,17 +1169,19 @@ std::vector<int32_t> Model::draft(int32_t anchor, int depth) {
     logits(static_cast<int>(rows.size()), result);
     return result;
   };
-  return dspark_->draft(anchor, depth, head_->embedding(anchor), head_->embedding(DSpark::mask), project).ids;
+  auto draft = dspark_->draft(anchor, depth, head_->embedding(anchor), head_->embedding(DSpark::mask), project);
+  result.front() = {std::move(draft.ids), {}, std::move(draft.confidence)};
+  return result;
 }
 
-void Model::discard_suffix(int rows) {
-  if (!draft_depth() || rows < 0 || rows > draft_depth() || rows > pos_[0]) throw std::invalid_argument("DSpark: invalid suffix");
+void Model::discard_suffix(int rows, int slot) {
+  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > draft_depth() + 1 || rows > pos_[slot]) throw std::invalid_argument("DSpark: invalid suffix");
   // CSA's window has 32 spare rows, and the compressor keeps 32 even
   // positions. A verify writes at most six rows, so no retained row is
   // overwritten. Future compressed rows are hidden by position until reuse.
-  if (pp_) return pp2::rollback(rows, pp_->encoder.pos_[0], pos_[0], pp_->encoder.seq_[0]);
-  pos_[0] -= rows;
-  seq_[0].resize(static_cast<size_t>(pos_[0]));
+  if (pp_) return pp2::rollback(rows, pp_->encoder.pos_[slot], pos_[slot], pp_->encoder.seq_[slot]);
+  pos_[slot] -= rows;
+  seq_[slot].resize(static_cast<size_t>(pos_[slot]));
 }
 
 // ---- reads after a step ----------------------------------------------------------------------------------------------

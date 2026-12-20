@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash on two TP4 groups
 
-Set `XEN_DS41_PP2_TP4=1` for the DeepSeek 4.1 server. It selects devices 0–7 in loader order. This assumes that devices 0–3 share socket 0 and devices 4–7 share socket 1. Use `--graphs 1` without queue profiling for replay. Use `--slots 1 --mtp dspark` with at least six step rows for five proposals. Use up to 16 slots without DSpark. The normal TP path remains the default.
+Set `XEN_DS41_PP2_TP4=1` for the DeepSeek 4.1 server. It selects devices 0–7 in loader order. This assumes that devices 0–3 share socket 0 and devices 4–7 share socket 1. Use `--graphs 1` without queue profiling for replay. Use `--mtp dspark` with 1 to 16 slots and at least six step rows for five proposals. See the [shared draft settings](TP8.md). The normal TP path remains the default.
 
 ## State at the boundary
 
@@ -20,7 +20,7 @@ Stage 0 finishes the FFN post at layer 19. The next attention pre needs all four
 
 Both groups borrow the same Level Zero context. Their device lists and peer mailboxes are disjoint. Only the sender queues' `memcpy` calls receive remote device addresses. The host publishes a monotonically increasing completion number after all four events finish. Each stage records four local graphs, one per rank, with the transfer outside the graphs. Each stage performs 20 attention and 20 expert reductions, preserving both parity bits.
 
-Independent batches of 2–16 slots split into two microbatches. The second stage submits before the first stage starts the next chunk. The decoder keeps the first picks and logits until the batch finishes. Consecutive prompt chunks use the same overlap, with at most 32 rows per chunk. A verify chain stays in one graph, including the anchor. The host passes the chosen ID or up to five proposal IDs back through the batch engine. Both stages rewind to the accepted position. Only Stage 0 truncates token history. Only accepted features enter the draft cache.
+Independent batches of 2–16 slots split into two microbatches. The second stage submits before the first stage starts the next chunk. The decoder keeps the first picks and logits until the batch finishes. Consecutive prompt chunks use the same overlap, with at most 32 rows per chunk. Each verification microbatch contains whole chains, including the anchors. The split rounds the first half up to a whole number of slots. The host passes the chosen ID or up to five proposal IDs back through the batch engine. Both stages rewind to the accepted position. Only Stage 0 truncates token history. Only accepted features enter the draft cache.
 
 Stage 1 owns the target head, tap inputs 37–39 and all three DSpark layers. With DSpark, each rank has its own target embedding in VRAM. Feature projection, six block sums and the two-hop Markov picks use only ranks on socket 1.
 
@@ -36,18 +36,15 @@ These are requested bytes for the UD-IQ1_S mix in TP8.md, int8 dense matrices, a
 | Window, KV and open blocks per slot | 11,534,336 | 8,519,680 |
 | Page table per slot | 128 | 256 |
 | Local embedding for DSpark | 0 | 1,323,827,200 |
-| DSpark weights, cache and scratch | 0 | 2,035,892,088 |
-| **One slot with DSpark** | **16,990,786,240** | **22,931,571,768** |
-| **16 slots without DSpark** | **17,163,803,200** | **19,700,685,760** |
+| **16 slots without DSpark** | **17,163,803,200** | **19,703,788,480** |
 
-The 16-slot total includes 1,034,240 bytes for first-microbatch logits per Stage 1 card. The startup log reports the loaded dense, expert, per-slot and DSpark allocations.
+The 16-slot total includes 4,136,960 bytes for up to 32 rows of first-microbatch logits per Stage 1 card. The startup log reports the loaded dense, expert, per-slot and DSpark allocations.
 
 The archived TP8 server runs used 65,536 tokens per slot. Their 17.15 GiB of hot experts per card agrees with the UD-IQ1_S calculation of 17.1533 GiB at TP8. For that context, the split adds 129,499,136 and 87,162,880 bytes per slot for CSA state, respectively. The page tables, RoPE tables and index scratch also grow.
 
 | 65,536-token capacity | Cards 0–3 each | Cards 4–7 each |
 |---|---:|---:|
-| One slot with DSpark | 17,144,142,400 | 23,049,540,408 |
-| 16 slots without DSpark | 19,086,660,160 | 20,998,360,000 |
+| 16 slots without DSpark | 19,086,660,160 | 21,001,462,720 |
 
 The total GGUF size includes the host-side Engram table. It cannot predict VRAM residency by simple division across eight cards. Other expert mixes change the budget.
 

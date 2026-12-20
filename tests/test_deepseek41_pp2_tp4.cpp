@@ -179,7 +179,8 @@ struct HostGroup {
   }
 };
 
-void parity(const d::Config &cfg, int n, bool chain) {
+void parity(const d::Config &cfg, int batch, int width) {
+  const int n = batch * width;
   auto first = cfg, second = cfg;
   pp::select_stage(first, 0);
   pp::select_stage(second, 1);
@@ -188,7 +189,7 @@ void parity(const d::Config &cfg, int n, bool chain) {
   std::vector<State> seed(n), result(n);
   for (int r = 0; r < n; ++r) {
     for (int i = 0; i < W; ++i) seed[r].res[i] = bf16(((17 * r + 7 * i) % 53 - 26) / 16.f);
-    if (!chain) tp8.reset();
+    if (r % width == 0) tp8.reset();
     result[r] = tp8.run(seed[r], expected[r]);
   }
 
@@ -198,7 +199,7 @@ void parity(const d::Config &cfg, int n, bool chain) {
   auto encode = [&](pp::Chunk b) {
     check(b.begin == produced, "encoder schedule");
     for (int i = 0; i < b.rows; ++i) {
-      if (!chain) enc.reset();
+      if (produced % width == 0) enc.reset();
       auto s = enc.run(seed[produced], got[produced]);
       for (int r = 0; r < 4; ++r) {
         std::memcpy(src.res(r) + i * W, s.res.data(), sizeof s.res);
@@ -219,7 +220,7 @@ void parity(const d::Config &cfg, int n, bool chain) {
       State s;
       std::memcpy(s.res.data(), dst.res(0) + i * W, sizeof s.res);
       std::memcpy(&s.mix, pp::mix(dst.res(0), b.rows, H) + i, sizeof s.mix);
-      if (!chain) dec.reset();
+      if (consumed % width == 0) dec.reset();
       auto final = dec.run(s, got[consumed]);
       check(expected[consumed] == got[consumed], "TP8 and PP2 differ in a layer");
       check(!std::memcmp(&final.mix, &result[consumed].mix, sizeof final.mix), "head collapse coefficients");
@@ -227,10 +228,10 @@ void parity(const d::Config &cfg, int n, bool chain) {
       ++consumed;
     }
   };
-  pp::pipeline(n, chain ? n : (n + 1) / 2, encode, copy, decode);
+  pp::pipeline(n, pp::chunk_rows(n, batch == 1 ? 0 : width, k::kStepRows32), encode, copy, decode);
   check(consumed == n, "missing output");
-  for (auto &q : src.q) check(q.copies == (chain || n == 1 ? 1 : 2), "one copy per rank and microbatch");
-  std::printf("40-layer BF16 residuals, logits and picks match, %s rows %d\n", chain ? "verify" : "slot", n);
+  for (auto &q : src.q) check(q.copies == (batch == 1 ? 1 : 2), "one copy per rank and microbatch");
+  std::printf("40-layer BF16 residuals, logits and picks match, B=%d rows per slot=%d\n", batch, width);
 }
 
 void schedule() {
@@ -238,29 +239,41 @@ void schedule() {
   int64_t pos[16];
   int slots[16];
   for (int i = 0; i < 16; ++i) {
-    pos[i] = 1017 + i;
+    pos[i] = 1008 + i;
     slots[i] = 15 - i;
   }
-  for (int n = 1; n <= 16; ++n) {
-    int seen = 0;
-    const int cap = (n + 1) / 2;
-    auto encode = [&](pp::Chunk b) {
-      int32_t record[16 * k::kSegRec]{};
-      auto need = d::stage_segments(record, pos, slots + b.begin, b.rows, 1);
-      auto key = Key::make(b.rows, 1, need, 4096, 0, 0);
-      check(key.bucket() != Key::make(b.rows, 0, need, 4096, 0, 0).bucket(), "chain shares a slot graph");
-      for (int i = 0; i < b.rows; ++i) {
-        auto row = k::seg_row(record, k::kSegRec, 1, i);
-        check(row.slot == slots[b.begin + i] && row.pos == pos[row.slot] && row.pos < key.bound, "slot or bound");
-      }
-    };
-    pp::pipeline(n, cap, encode, [](pp::Chunk) {}, [&](pp::Chunk b, auto next) {
-      check(seen == b.begin, "reordered outputs");
-      next();
-      seen += b.rows;
-    });
-    check(seen == n, "partial batch");
+  std::array<Key, Key::buckets> used{};
+  for (int width = 1; width <= 1 + d::DSpark::max_depth; ++width) {
+    for (int batch = 1; batch <= 16 && batch * width <= k::kStepRows32; ++batch) {
+      const int n = batch * width, seg = batch == 1 ? 0 : width;
+      auto stage = [&](pp::Chunk b) {
+        check(b.begin % width == 0 && b.rows % width == 0, "split a verification chain");
+        int32_t record[16 * k::kSegRec]{};
+        const auto *first = slots + b.begin / width;
+        auto need = d::stage_segments(record, pos, first, b.rows, seg);
+        check(need == pos[*first] + width, "CSA bound misses the last draft token");
+        auto key = Key::make(b.rows, seg, need, 4096, 0, 0);
+        auto &prev = used.at(key.bucket());
+        check(!prev.rows || (prev.rows == b.rows && prev.seg_rows == seg), "graph bucket collision");
+        prev = key;
+        for (int i = 0; i < b.rows; ++i) {
+          auto row = k::seg_row(record, k::kSegRec, seg, i);
+          check(row.slot == first[i / width] && row.pos == pos[row.slot] + i % width && row.pos < key.bound,
+                "slot, position or graph bound");
+        }
+      };
+      stage({0, n});  // TP8 sees the whole physical step.
+      int seen = 0;
+      const int cap = pp::chunk_rows(n, seg, k::kStepRows32);
+      pp::pipeline(n, cap, stage, [](pp::Chunk) {}, [&](pp::Chunk b, auto next) {
+        check(seen == b.begin, "reordered outputs");
+        next();
+        seen += b.rows;
+      });
+      check(seen == n, "partial batch");
+    }
   }
+  std::puts("TP8 and PP2xTP4 graph keys and CSA positions match for decode and verify through 32 rows");
   std::vector<int> order;
   pp::pipeline(65, 32, [&](pp::Chunk b) { order.push_back(b.begin); },
                [&](pp::Chunk b) { order.push_back(100 + b.rows); },
@@ -321,8 +334,9 @@ int main() {
     check(hot == (stage ? 17490247680ull : 14753464320ull), "UD-IQ1_S aligned hot bytes");
   }
   check(slots == d::slot_state_bytes(cfg, 4096), "lost or replicated CSA state");
-  for (int n : {1, 4, 16}) parity(cfg, n, false);
-  for (int n : {5, 6}) parity(cfg, n, true);
+  for (int n : {1, 4, 8, 16}) parity(cfg, n, 1);
+  for (int n : {5, 6}) parity(cfg, 1, n);
+  parity(cfg, 3, 4);
   schedule();
   verify_rollback();
 }
