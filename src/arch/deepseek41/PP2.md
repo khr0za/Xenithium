@@ -42,6 +42,15 @@ These are requested bytes for the UD-IQ1_S mix in TP8.md, int8 dense matrices, a
 
 The 16-slot total includes 1,034,240 bytes for first-microbatch logits per Stage 1 card. The startup log reports the loaded dense, expert, per-slot and DSpark allocations.
 
+The archived TP8 server runs used 65,536 tokens per slot. Their 17.15 GiB of hot experts per card agrees with the UD-IQ1_S calculation of 17.1533 GiB at TP8. For that context, the split adds 129,499,136 and 87,162,880 bytes per slot for CSA state, respectively. The page tables, RoPE tables and index scratch also grow.
+
+| 65,536-token capacity | Cards 0–3 each | Cards 4–7 each |
+|---|---:|---:|
+| One slot with DSpark | 17,144,142,400 | 23,049,540,408 |
+| 16 slots without DSpark | 19,086,660,160 | 20,998,360,000 |
+
+The total GGUF size includes the host-side Engram table. It cannot predict VRAM residency by simple division across eight cards. Other expert mixes change the budget.
+
 ## Host checks
 
 The `deepseek41-pp2-tp4` test compares every layer's BF16 residuals using the CSA and lagged mHC references, synthetic projections and IQ down rows. It reduces hidden and low-rank widths and retains the 64 heads, 512-wide latents and 2,304 expert columns. It also checks peer pairing, completion order, prompt overlap, slot metadata and rollback. The `deepseek41-arch`, `deepseek41-dspark` and `deepseek41-serve` tests cover dense allocation, sharded draft arithmetic and speculative acceptance. These tests cannot establish GPU timing, physical topology, or bitwise agreement on real weights with different reduction orders.
