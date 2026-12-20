@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -143,11 +144,14 @@ struct QuadPeers {
   uint32_t *own = nullptr, *partner = nullptr, *other = nullptr, *far = nullptr;  // card, ^1, ^2, ^4
   int hops = kQuadHops;
 };
+inline QuadPeers intra_quad_peers(const WireQuad &qd) {
+  const size_t c = static_cast<size_t>(qd.card);
+  return QuadPeers{qd.inbox[c], qd.inbox[c ^ 1], qd.inbox[c ^ 2]};
+}
 inline QuadPeers quad_peers(const WireQuad &qd) {
-  const bool oct = qd.cards == kWireOctMax;
-  return QuadPeers{qd.inbox[static_cast<size_t>(qd.card)], qd.inbox[static_cast<size_t>(qd.card ^ 1)],
-                   qd.inbox[static_cast<size_t>(qd.card ^ 2)], oct ? qd.inbox[static_cast<size_t>(qd.card ^ 4)] : nullptr,
-                   oct ? kOctHops : kQuadHops};
+  // Never fall back to shader stores across sockets, even if DMA is disabled.
+  if (qd.cards == kWireOctMax) throw std::invalid_argument("TP8 requires the Hop 3 DMA wire");
+  return intra_quad_peers(qd);
 }
 // Hop 2 of the fp32 sum: the pair's sum `pair` with the other pair (slot region at + hop_words).
 template <int N>
@@ -155,19 +159,11 @@ inline esimd::simd<float, N> quad_hop2(esimd::simd<float, N> pair, QuadPeers p, 
                                        uint32_t *error) SYCL_ESIMD_FUNCTION {
   return quad_hop<N>(pair, p.other + at + hop_words, p.own + at + hop_words, empty, wait_cycles, error);
 }
-// Hop 3 of the fp32 eight-card sum: the quad's sum with card ^ 4 (slot region at + 2 * hop_words).
-template <int N>
-inline esimd::simd<float, N> quad_hop3(esimd::simd<float, N> quad, QuadPeers p, size_t at, size_t hop_words, uint32_t empty, uint64_t wait_cycles,
-                                       uint32_t *error) SYCL_ESIMD_FUNCTION {
-  return quad_hop<N>(quad, p.far + at + 2 * hop_words, p.own + at + 2 * hop_words, empty, wait_cycles, error);
-}
-// The whole fp32 four- or eight-card sum of this card's values v.
 template <int N>
 inline esimd::simd<float, N> quad_sum(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words, uint32_t empty, uint64_t wait_cycles,
                                       uint32_t *error) SYCL_ESIMD_FUNCTION {
   const esimd::simd<float, N> pair = quad_hop<N>(v, p.partner + at, p.own + at, empty, wait_cycles, error);
-  const esimd::simd<float, N> quad = quad_hop2<N>(pair, p, at, hop_words, empty, wait_cycles, error);
-  return p.hops == kOctHops ? quad_hop3<N>(quad, p, at, hop_words, empty, wait_cycles, error) : quad;
+  return quad_hop2<N>(pair, p, at, hop_words, empty, wait_cycles, error);
 }
 
 // ---- the decode sums' work-item (pair_reduce, and the consumer kernels that run the sum themselves) -------------------
@@ -208,8 +204,7 @@ inline esimd::simd<float, COLS> exchange_quad(esimd::simd<float, COLS> acc, Quad
     mail_send_words<COLS / 2>(p.partner + at, pack_bf16<COLS>(mb), kPairMailEmpty, kNanPairWord);
     const esimd::simd<uint32_t, COLS / 2> got = mail_take_words<COLS / 2>(p.own + at, kPairMailEmpty, wait_cycles, error, kNanPairWord);
     const esimd::simd<float, COLS> pair = esimd::simd<float, COLS>(mb) + esimd::simd<float, COLS>(unpack_bf16<COLS>(got));
-    const esimd::simd<float, COLS> quad = quad_hop2<COLS>(pair, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
-    return p.hops == kOctHops ? quad_hop3<COLS>(quad, p, at, hop_words, kPairMailEmpty, wait_cycles, error) : quad;
+    return quad_hop2<COLS>(pair, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
   } else {
     return quad_sum<COLS>(acc, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
   }
