@@ -13,6 +13,7 @@
 
 #include "xenithium/arch/deepseek4/arch.hpp"
 #include "xenithium/arch/deepseek4/hash.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/moe/mxfp4.hpp"
 #include "xenithium/load/dense_layout.hpp"
@@ -74,6 +75,33 @@ void check_mxfp4() {
         require(std::bit_cast<uint32_t>(y) == std::bit_cast<uint32_t>(expected[j]), "MXFP4 bit mismatch");
   }
   std::puts("DecMxfp4 vs dequantize_row_mxfp4: 131072 values, max_abs_diff = 0");
+}
+
+void check_cpu_expert(const k::IqBlobLayout &l) {
+  // Exercise the last high nibble of the last gate/up block, and one TP8
+  // down block per output. The only nonzero input yields g = 1 and u = 2.
+  std::vector<uint8_t> blob(l.stride);
+  for (int i = 0; i < l.inter_c(); ++i) {
+    const auto last = (i + 1) * l.gu_row_bytes() - 17;
+    blob[l.gate + last] = 127;
+    blob[l.up + last] = 128;
+    blob[l.gate + last + 16] = blob[l.up + last + 16] = 0x20;
+  }
+  for (size_t p = l.down; p < l.bytes; p += 17) {
+    blob[p] = 120;  // 2^-8, so the down projection averages 256 identical entries.
+    std::fill_n(blob.data() + p + 1, 16, 0x11);
+  }
+  const auto v = k::iq_view(l, blob.data());
+  std::vector<uint16_t> x(l.hidden);
+  x.back() = 0x3f80;
+  for (auto isa : {k::MoeCpuIsa::none, k::moe_cpu_detect()}) {
+    std::vector<uint16_t> h(l.dn_k());
+    std::vector<float> y(l.hidden);
+    k::moe_cpu_iq_gate_up(isa, l, v, 10.f, x.data(), l.hidden, 1, 0, l.inter_c() / 16, h.data());
+    k::moe_cpu_iq_down(isa, l, v, h.data(), 1, 0, l.hidden / 16, y.data(), l.hidden);
+    require(std::all_of(h.begin(), h.end(), [](auto b) { return b == 0x3fbb; }), "MXFP4 CPU gate/up");
+    require(std::all_of(y.begin(), y.end(), [](float f) { return f == 1.4609375f; }), "MXFP4 CPU down");
+  }
 }
 
 struct Pack {
@@ -166,6 +194,10 @@ struct Pack {
     first.set("gu", Value::string("mxfp4"));
     first.get("gate")->set("bytes", Value::integer(136));
     reject([&] { d::parse_layer_types(manifest, 43); }, "bytes");
+    first.set("gate", *first.get("up"));
+    reject([&] { d::parse_layer_types(manifest, 43); }, "overlapping");
+    first.get("gate")->set("offset", Value::integer(sizes[1]));
+    reject([&] { d::parse_layer_types(manifest, 43); }, "past its shard");
     std::string header = json::dump(h);
     while (header.size() % 8) header += ' ';
     const uint64_t size = header.size();
@@ -175,8 +207,44 @@ struct Pack {
   }
 };
 
+// A producer may end the first shard after the last metadata byte. Only shards
+// with tensors need padding up to the aligned data offset.
+void check_unpadded(const fs::path &dir) {
+  const auto first = dir / "flash-00001-of-00002.gguf";
+  const auto second = dir / "flash-00002-of-00002.gguf";
+  std::ofstream f(first, std::ios::binary);
+  auto put = [&](auto v) { f.write(reinterpret_cast<const char *>(&v), sizeof(v)); };
+  auto str = [&](std::string_view v) { put(uint64_t(v.size())); f << v; };
+  auto header = [&](uint64_t tensors, uint64_t kv) {
+    f << "GGUF";
+    put(uint32_t{3});
+    put(tensors);
+    put(kv);
+  };
+  header(0, 1);
+  str("general.architecture");
+  put(uint32_t{8});
+  str("deepseek4");
+  f.close();
+  require(fs::file_size(first) % 32 != 0, "metadata fixture is padded");
+  f.open(second, std::ios::binary);
+  header(1, 0);
+  str("test.weight");
+  put(uint32_t{1});
+  put(uint64_t{32});
+  put(uint32_t{39});
+  put(uint64_t{0});
+  while (f && f.tellp() % 32) f.put(0);
+  f << std::string(17, '\0');
+  f.close();
+  const auto g = m::GgufModel::open(first);
+  require(g.get_str("general.architecture") == "deepseek4" && g.shards().at(0).tensors == 0 &&
+          g.at("test.weight").shard == 1 && g.at("test.weight").bytes == 17, "unpadded metadata or type 39");
+}
+
 void check_model() {
   Pack pack;
+  check_unpadded(pack.path);
   const auto mc = m::ModelConfig::load(pack.path);
   const auto cfg = d::Config::parse(mc);
   const auto arch = m::open_arch(mc);
@@ -191,6 +259,12 @@ void check_model() {
   reject([&] { d::validate_hash_route(ids, 7, 256); }, "repeated");
   d::validate_gguf(cfg, pack.tensors);
   pack.write(*arch);
+  auto &gate = *std::find_if(pack.tensors.begin(), pack.tensors.end(), [](const auto &t) {
+    return t.name == "blk.0.ffn_gate_exps.weight";
+  });
+  gate.type = m::GgmlType::iq4_xs;  // Same 136 bytes per 256 weights, different encoding.
+  reject([&] { d::validate_gguf(cfg, pack.tensors); }, "gate and up types differ");
+  gate.type = m::GgmlType::mxfp4;
   auto &first = pack.tensors.front();
   first.dims[0]--;
   reject([&] { d::validate_gguf(cfg, pack.tensors); }, first.name);
@@ -204,9 +278,14 @@ void check_model() {
   p.cards = 8;
   const auto plan = arch->dense_plan(ck, p);
   const auto slices = xenithium::load::dense_slices(ck, plan, 8);
-  std::array<int, 8> counts{};
+  std::array<int, 8> counts{}, indexers{};
   for (const auto &s : slices) {
     const auto &name = plan[s.spec].name;
+    if (name.ends_with(".indexer.attn_q_b.weight")) {
+      require(s.rows == 8192 && s.cols == 1024 && s.col0 == 0, name);
+      ++indexers.at(s.card);
+      continue;
+    }
     if (name == "output.weight") require(s.rows == 16160 && s.rows_pad == 16160, name);
     else if (name.ends_with(".attn_q_b.weight")) require(s.rows == 4096, name);
     else if (name.ends_with(".attn_output_a.weight")) require(s.rows == 1024, name);
@@ -217,12 +296,18 @@ void check_model() {
     ++counts.at(s.card);
   }
   for (int n : counts) require(n == 216, "missing TP8 slices");
+  for (int n : indexers) require(n == 21, "missing replicated indexers");
   const auto l = k::iq_tp_layout(4096, 2048, 8, k::IqType::mxfp4, k::IqType::mxfp4);
   require(k::iq_tp_split_ok(2048, 8) && l.dn_nb() == 1 && l.inter_c() == 256 && l.h_pad == 0 && l.stride == 1671168, "MXFP4 layout");
   for (int c = 0; c < 8; ++c) require(l.h_off(c) == 0 && l.dn_first(c) == c, "MXFP4 card offsets");
+  check_cpu_expert(l);
   require(arch->budget(ck, p).expert_bytes == l.stride, "XIQ budget");
   p.cards = 3;
   reject([&] { arch->dense_plan(ck, p); }, "card counts");
+  p.cards = 8;
+  auto broken = cfg;
+  --broken.vocab;
+  reject([&] { d::dense_plan(broken, ck, p); }, "do not split");
   auto chat = xenithium::text::open_chat_format(arch->chat_format());
   const auto on = Value::boolean(true), off = Value::boolean(false);
   require(chat && !chat->thinking(nullptr) && !chat->thinking(&off) && chat->thinking(&on), "0731 thinking defaults");

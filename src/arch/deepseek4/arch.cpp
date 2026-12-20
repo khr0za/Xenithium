@@ -555,9 +555,20 @@ settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "deepseek4";
   using C = settings::Capability;
-  p.has = {C::moe_runtime_cards, C::expert_tiering};
+  p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics};
   p.reads = {"XEN_SPLIT_FLUSH"};
   p.setup_key = "XEN_Q38_TP";
+  p.max_context = 1048576;
+  p.narrow = {
+      {.key = "XEN_Q38_TP", .without = {"1"}, .why = "deepseek4 runs on 2, 4 or 8 cards"},
+      {.key = "XEN_KV_SPLIT", .without = {"tokens"}, .why = "deepseek4 splits queries and replicates the KV latent"},
+      // moe_numerics exposes --dense-bytes. Other architectures' expert formats do not apply to XIQ.
+      {.key = "XEN_PREFILL_MOE", .without = {"w4a8", "w4a16", "w4a16-fast"}, .why = "deepseek4 uses XIQ for prefill"},
+      {.key = "XEN_W8_EXPERT_ACT", .without = {"int8"}, .why = "deepseek4 has no W8 experts"},
+      {.key = "XEN_PREFILL_DENSE", .without = {"w8a8", "w8a16"}, .why = "deepseek4 uses the decode projections for prefill"},
+      {.key = "XEN_DECODE_MOE", .without = {"auto", "w4a8"}, .why = "deepseek4 uses the expert types in XIQ.json"},
+      {.key = "XEN_GDN_W4", .without = {"int4", "int4-qkvz"}, .why = "deepseek4 has no GDN layers"},
+  };
   return p;
 }
 

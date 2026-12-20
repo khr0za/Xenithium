@@ -10,6 +10,8 @@
 // Our export vs a reference int4 checkpoint, both against BF16.
 // xenithium-bake gguf-pack --gguf DIR --out DIR [--layers A-B,C] (gguf_pack.cpp)
 // A GLM-5.3-Flash model folder from its GGUF files; the routed experts stay in the GGUF.
+// xenithium-bake gguf-pack-ds4 --gguf SHARD1.gguf --out DIR [--dry-run] (gguf_pack_ds4.cpp)
+// DeepSeek-V4-Flash-0731, including native MXFP4 routed experts.
 // xenithium-bake gguf-pack-ds41 --gguf SHARD1.gguf --out DIR [--layers A-B,C] (gguf_pack_ds41.cpp)
 // The same for DeepSeek-V4.1-Flash.
 // xenithium-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
@@ -45,6 +47,7 @@ Args parse(int argc, char **argv, int from) {
   return a;
 }
 
+#ifndef XENITHIUM_BAKE_GGUF_ONLY
 int cmd_calib(const Args &a) {
   const std::string root = a.str("datasets", home() + "/ai/datasets"), model = a.str("model", home() + "/models/qwen38-w4a16");
   const std::string out = a.str("out");
@@ -72,16 +75,23 @@ int cmd_calib(const Args &a) {
   return 0;
 }
 
+#endif
+
 }  // namespace
 
 int main(int argc, char **argv) {
   if (argc < 2) {
+#ifdef XENITHIUM_BAKE_GGUF_ONLY
+    std::fprintf(stderr, "usage: xenithium-bake gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
+#else
     std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
+#endif
     return 2;
   }
   const std::string cmd = argv[1];
   const Args a = parse(argc, argv, 2);
   try {
+#ifndef XENITHIUM_BAKE_GGUF_ONLY
     if (cmd == "calib") return cmd_calib(a);
     if (cmd == "synth") return xenithium::bake::cmd_synth(a);
     if (cmd == "rtn") return xenithium::bake::cmd_rtn(a);
@@ -102,6 +112,7 @@ int main(int argc, char **argv) {
     if (cmd == "gdn4-calib") return xenithium::bake::cmd_gdn4_calib(a);
     if (cmd == "dense-tune") return xenithium::bake::cmd_dense_tune(a);
     if (cmd == "dense-assemble") return xenithium::bake::cmd_dense_assemble(a);
+#endif
     if (cmd == "gguf-pack") return xenithium::bake::cmd_gguf_pack(a);
     if (cmd == "gguf-pack-ds4") return xenithium::bake::cmd_gguf_pack_ds4(a);
     if (cmd == "gguf-pack-ds41") return xenithium::bake::cmd_gguf_pack_ds41(a);

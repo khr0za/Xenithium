@@ -69,7 +69,7 @@ void index_rotate(sycl::queue &q, const float *src, T *dst, int rows) {
       x[lane] = src[base + lane];
       x[lane + half] = src[base + lane + half];
       for (int stride = 1; stride <= half; stride *= 2) {
-        it.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(it.get_group());
         const int i = 2 * lane - (lane & (stride - 1));
         const float a = x[i], b = x[i + stride];
         x[i] = a + b;
