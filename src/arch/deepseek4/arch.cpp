@@ -1,5 +1,9 @@
 #include "xenithium/arch/deepseek4/arch.hpp"
 
+#include "batch.hpp"
+#include "cache.hpp"
+#include "pages.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -26,7 +30,9 @@ constexpr int kHidden = 4096, kExperts = 256, kInter = 2048, kTopk = 6;
 
 }  // namespace
 
-int64_t slot_state_bytes(const Config &c, int64_t context) {
+int64_t slot_state_bytes(const Config &c, int64_t context) { return cache_bytes(c, context, false); }
+
+int64_t cache_bytes(const Config &c, int64_t context, bool fp8) {
   if (context < 1 || context > c.max_position_embeddings) invariant("context outside max_position_embeddings");
   const int64_t lat = c.head_dim;
   int64_t bytes = static_cast<int64_t>(c.layers) * c.window * lat * 2;
@@ -34,7 +40,7 @@ int64_t slot_state_bytes(const Config &c, int64_t context) {
     const int r = c.ratio_of(l);
     if (!r) continue;
     const int64_t width = lat + (r == kCsaRatio ? c.idx_dim : 0);
-    bytes += context / r * width * 2;
+    bytes += context / r * width * (fp8 ? 1 : 2);
     // Two FP32 streams (KV and gating). Overlap CSA keeps the previous block as well.
     bytes += 2 * 4 * r * width * (r == kCsaRatio ? 4 : 1);
   }
@@ -354,7 +360,7 @@ namespace {
 
 class Deepseek4 final : public model::Arch {
  public:
-  explicit Deepseek4(Config c) : c_(std::move(c)), tensors_(tensor_specs(c_)) {
+  explicit Deepseek4(const ModelConfig &mc) : c_(Config::parse(mc)), fp8_(fp8_cache(mc)), tensors_(tensor_specs(c_)) {
     for (const auto &t : tensors_) roles_.emplace(t.name, model::TensorRole{t.comp, t.layer, -1});
     for (int l = 0; l < c_.layers; ++l)
       for (const char *name : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
@@ -417,6 +423,7 @@ class Deepseek4 final : public model::Arch {
 
  private:
   Config c_;
+  bool fp8_;
   std::vector<TensorSpec> tensors_;
   std::map<std::string, model::TensorRole, std::less<>> roles_;
 };
@@ -463,7 +470,8 @@ std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoin
         } else {
           sp.split = S::Split::cols;
         }
-        sp.store = mat;
+        // moe_decode requires INT8 shared projections even with a BF16 attention trunk.
+        sp.store = S::Store::i8;
         break;
       case Component::router:
         if (t.dtype == DType::i32) sp.split = S::Split::host;
@@ -485,8 +493,8 @@ model::Budget Deepseek4::budget(const model::Checkpoint &ck, const model::Deploy
   if (p.kv_shard == model::DeployParams::KvShard::tokens) throw std::runtime_error("deepseek4 budget: no token split");
   if (p.drafter) throw std::runtime_error("deepseek4 budget: no MTP block in this build");
   // least_decode_step_bytes requests zero prior tokens.
-  if (p.context < 0 || p.context > c_.max_position_embeddings || p.seqs != 1 || p.rows < 1)
-    throw std::runtime_error("deepseek4 budget: expected one sequence, context 0..1048576 and positive rows");
+  if (p.context < 0 || p.context > c_.max_position_embeddings || p.seqs < 1 || p.seqs > kBatchSlots || p.rows < 1)
+    throw std::runtime_error("deepseek4 budget: expected 1..16 sequences, context 0..1048576 and positive rows");
   const auto plan = dense_plan(ck, p);
   const auto types = read_layer_types(ck.dir(), c_.layers);
 
@@ -502,14 +510,17 @@ model::Budget Deepseek4::budget(const model::Checkpoint &ck, const model::Deploy
     row.step_bytes += sp.comp == Component::embedding ? 2.0 * p.rows * c_.hidden : s.payload;
   }
   for (auto &[comp, row] : dense) b.rows.push_back(std::move(row));
-  const int64_t context = std::max<int64_t>(kSlotPage, (p.context + kSlotPage - 1) / kSlotPage * kSlotPage);
+  const int64_t context = std::max(1, page_count(p.context)) * kPage;
   const double L = c_.layers, D = c_.head_dim;
+  const double bytes = fp8_ ? 1.0 : 2.0;
   for (int l = 0; l < c_.layers; ++l) {
-    if (c_.is_csa(l)) b.kv_bytes_per_token += (D + c_.idx_dim) * 2.0 / kCsaRatio;
-    if (c_.is_hca(l)) b.kv_bytes_per_token += D * 2.0 / kHcaRatio;
+    if (c_.is_csa(l)) b.kv_bytes_per_token += (D + c_.idx_dim) * bytes / kCsaRatio;
+    if (c_.is_hca(l)) b.kv_bytes_per_token += D * bytes / kHcaRatio;
   }
   const double win = L * std::min<int64_t>(p.context, c_.window) * D * 2.0;
-  b.rows.push_back({"attention cache", static_cast<double>(slot_state_bytes(c_, context)), win,
+  const double fixed = cache_bytes(c_, context, fp8_) - context * b.kv_bytes_per_token;
+  const double pool = pool_pages(p.seqs, context) * kPage * b.kv_bytes_per_token;
+  b.rows.push_back({"attention cache", fixed * p.seqs + pool, win * p.seqs,
                     "per-layer SWA windows, compressed latents, index keys and open blocks"});
   b.rows.push_back({"RoPE", 2.0 * context * c_.rope_dims * 4, 2.0 * c_.rope_dims * 4, "plain and compressed tables"});
 
@@ -555,17 +566,18 @@ settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "deepseek4";
   using C = settings::Capability;
-  p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics};
+  p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::step_graphs};
   p.reads = {"XEN_SPLIT_FLUSH"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = 1048576;
   p.narrow = {
+      {.key = "XEN_SLOTS", .hi = kBatchSlots},
       {.key = "XEN_Q38_TP", .without = {"1"}, .why = "deepseek4 runs on 2, 4 or 8 cards"},
       {.key = "XEN_KV_SPLIT", .without = {"tokens"}, .why = "deepseek4 splits queries and replicates the KV latent"},
       // moe_numerics exposes --dense-bytes. Other architectures' expert formats do not apply to XIQ.
       {.key = "XEN_PREFILL_MOE", .without = {"w4a8", "w4a16", "w4a16-fast"}, .why = "deepseek4 uses XIQ for prefill"},
       {.key = "XEN_W8_EXPERT_ACT", .without = {"int8"}, .why = "deepseek4 has no W8 experts"},
-      {.key = "XEN_PREFILL_DENSE", .without = {"w8a8", "w8a16"}, .why = "deepseek4 uses the decode projections for prefill"},
+      {.key = "XEN_PREFILL_DENSE", .without = {"w8a8", "w8a16"}, .why = "deepseek4 uses the packed projection types for prefill"},
       {.key = "XEN_DECODE_MOE", .without = {"auto", "w4a8"}, .why = "deepseek4 uses the expert types in XIQ.json"},
       {.key = "XEN_GDN_W4", .without = {"int4", "int4-qkvz"}, .why = "deepseek4 has no GDN layers"},
   };
@@ -579,7 +591,7 @@ model::ArchEntry entry() {
       "DeepSeek-V4-Flash MoE",
       "deepseek4",
       [](const ModelConfig &mc) { return mc.model_type() == "deepseek4"; },
-      [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Deepseek4>(Config::parse(mc)); },
+      [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Deepseek4>(mc); },
       settings_profile,
       "DeepSeek-V4-Flash MoE",
   };

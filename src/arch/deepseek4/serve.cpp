@@ -1,5 +1,5 @@
 // Xenithium · DeepSeek-V4-Flash-0731's serving backend (arch deepseek4): TP2, TP4, or TP8.
-#include "xenithium/arch/deepseek4/serve.hpp"
+#include "serve_batch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -23,7 +23,6 @@ namespace xenithium::arch::deepseek4 {
 namespace {
 
 constexpr int kDefaultPrefillChunk = 512;
-static_assert(kServeMaxSlots == kMaxSlots, "serve.hpp's slot limit is the model's");
 
 double checked_env_number(const char *name, double def, double lo, double hi, const char *what) {
   const std::optional<std::string_view> text = util::env_text(name);
@@ -37,12 +36,13 @@ double checked_env_number(const char *name, double def, double lo, double hi, co
 }
 
 ModelOptions model_options(const serve::Options &o) {
-  const ServeSettings s = check_options(o);
+  const ServeSettings s = batch_settings(o);
   ModelOptions mo;
   mo.context = o.context;
   mo.dense_bytes = o.dense_bytes;
   mo.slots = s.slots;
-  mo.step_rows_cap = s.step_rows;
+  // Zero disables all replay widths. Eager decode still accepts one row per slot.
+  mo.step_rows_cap = o.graphs ? s.step_rows : 0;
   mo.hot_bytes_per_card = -1;
   if (o.reserve_gib != serve::Options{}.reserve_gib) mo.reserve_gib = o.reserve_gib;
   mo.min_mem_avail_gib = checked_env_number("XEN_DS4_MIN_MEM_GIB", mo.min_mem_avail_gib, 0, 1e6, "GiB, 0 = no check");
@@ -78,10 +78,10 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: deepseek4 MoE CPU path %s, exchange %s, hot %lld, cold %lld\n",
                  ls.moe_cpu.c_str(), ls.exchange.c_str(), static_cast<long long>(ls.hot_experts), static_cast<long long>(ls.cold_experts));
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
-    auto a = std::make_unique<StepAdapter<Model>>(m, chunk);
-    a->on_begin([this] { request_begin(); });
+    auto a = std::make_unique<BatchAdapter<Model>>(m, chunk);
+    if (m.slots() == 1) a->on_begin([this] { request_begin(); });
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
-    a->meter(meter_.get());
+    if (m.slots() == 1) a->meter(meter_.get());
     adapter_ = std::move(a);
     const char *ww = util::env_value("XEN_WAIT_WARM_S");
     const int wait_s = o_.wait_warm_s > 0 ? o_.wait_warm_s : ww != nullptr ? std::atoi(ww) : 0;

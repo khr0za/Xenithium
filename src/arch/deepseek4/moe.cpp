@@ -3,6 +3,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/kernels/comm/wire.hpp"
+
 namespace xenithium::arch::deepseek4 {
 
 namespace k = xenithium::kernels;
@@ -43,6 +45,50 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
       m.w[static_cast<size_t>(c)].push_back(w);
     }
   return m;
+}
+
+void MoePrompt::init(const k::MoeShape &shape, int max_rows, const std::function<void *(size_t)> &alloc) {
+  static_assert(k::kMoeRows == k::kPairRows && k::kMoeMailEmpty == k::kPairMailEmpty);
+  if (max_rows < 1 || max_rows > k::kPairRows) throw std::invalid_argument("deepseek4 moe: invalid prompt capacity");
+  capacity_ = max_rows;
+  const auto z = k::moe_rows_sizes(shape, max_rows, shape.experts);
+  auto ints = [&](size_t n) { return static_cast<int32_t *>(alloc(n * sizeof(int32_t))); };
+  auto floats = [&](size_t n) { return static_cast<float *>(alloc(n * sizeof(float))); };
+  auto bf16s = [&](size_t n) { return static_cast<k::moe_bf16 *>(alloc(n * sizeof(k::moe_bf16))); };
+  sc_.logits = floats(z.logits);
+  sc_.ids = ints(z.ids);
+  sc_.topw = floats(z.ids);
+  sc_.sg = floats(z.sg);
+  sc_.slot = ints(z.ids);
+  sc_.row = ints(z.row);
+  sc_.seg = ints(z.seg);
+  sc_.seg_n = ints(16);
+  sc_.blk = ints(z.blk);
+  sc_.blk_n = ints(16);
+  sc_.h = bf16s(z.h);
+  sc_.y = bf16s(z.y);
+  sc_.sgu = floats(z.sgu);
+  sc_.sh = bf16s(z.sh);
+  sc_.sy = floats(z.sy);
+  sc_.part = floats(z.sy);
+}
+
+void MoePrompt::run(sycl::queue &q, const k::MoeShape &shape, int rows, const k::moe_bf16 *x, const k::MoeWeights &w,
+                    const k::PairWire *wire, int parity, k::moe_bf16 *out, k::MoeRoute *route) const {
+  if (rows < 1 || rows > capacity_) throw std::invalid_argument("deepseek4 moe: prompt exceeds scratch capacity");
+  // IDs stay on device, including token-selected hash layers. The block list groups up to 32
+  // rows per expert for the native MXFP4 DPAS gate/up and down kernels.
+  k::moe_rows_route(q, shape, 0, rows, x, w, sc_, false);
+  if (route) {
+    const int topk = shape.topk;
+    const auto *ids = sc_.ids;
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(rows) * topk), [=](sycl::id<1> id) {
+      route->ids[id[0] / topk][id[0] % topk] = ids[id[0]];
+    });
+  }
+  // The shared expert is column-sharded. Add each rank's columns before the Hybrid TP8 sum.
+  k::moe_rows_picks(q, shape, rows, rows, x, sc_.ids, sc_.topw, w, sc_, sc_.part, false, sc_.sg);
+  k::pair_reduce(q, rows, shape.hidden, sc_.part, wire, parity, out);
 }
 
 }  // namespace xenithium::arch::deepseek4

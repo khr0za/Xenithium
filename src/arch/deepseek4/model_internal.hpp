@@ -4,23 +4,49 @@
 #include <vector>
 
 #include "attn.hpp"
+#include "batch.hpp"
 #include "layers.hpp"
 #include "moe.hpp"
+#include "pages.hpp"
 #include "xenithium/arch/deepseek4/model.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 
 namespace xenithium::arch::deepseek4 {
 
+namespace sx = sycl::ext::oneapi::experimental;
+
+struct DecodeGraph {
+  int bound = 0;
+  std::vector<sx::command_graph<sx::graph_state::executable>> exec;
+};
+
 struct Model::Sets {
   MhcSet mhc;
   HashRouteSet hash;
   MoeSet moe;
+  Batch batch{};
+  model::KvPages pages{};
+  int32_t *host_pages = nullptr;
+  StepRow *host = nullptr;
+  int rows = 0;
+  int outputs = 0;
+  int prompt_limit = kPromptRows;
+  bool graphs = false;
+  std::array<std::array<DecodeGraph, 2>, 5> cache{};
+
+  void run(Model &m, const int *slots, const int32_t *tokens, int n, int heads);
+  void replay(Model &m, int need);
 };
 
 struct Model::Card {
   using bf16 = sycl::ext::oneapi::bfloat16;
   std::vector<void *> mem;
+  StepRow *meta = nullptr;
+  int32_t *pages = nullptr;
+  uint32_t *status = nullptr;
+  MoePrompt prompt_moe;
+  kernels::PairWire prompt_mw;
   bf16 *x = nullptr;
   bf16 *y = nullptr;
   kernels::MhcMix *mix = nullptr;

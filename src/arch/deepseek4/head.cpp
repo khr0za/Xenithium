@@ -1,4 +1,5 @@
 #include "head.hpp"
+#include "layers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -80,8 +81,8 @@ sycl::event launch_hc_head_norm(sycl::queue &q, const k::MhcShape &shape, int ro
 
 }  // namespace
 
-Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
-    : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc) {
+Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, const HashRouteSet &hash)
+    : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc), hash_layers_(cfg.hash_layers), topk_(cfg.topk) {
   const int C = static_cast<int>(fab.size());
   if (C != 2 && C != 4 && C != 8) throw std::runtime_error("deepseek4 head: runs on 2, 4, or 8 cards");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("deepseek4 head: vocab does not split into 16-row tiles per card");
@@ -111,6 +112,8 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
 
     Card &K = cards_[static_cast<size_t>(c)];
     auto dev = [&](size_t bytes) { return fab.alloc(static_cast<size_t>(c), std::max<size_t>(bytes, 4096)); };
+    K.tid2eid = static_cast<int32_t *>(dev(static_cast<size_t>(cfg.vocab) * topk_ * hash_layers_ * sizeof(int32_t)));
+    K.selected = static_cast<int32_t *>(dev(R * topk_ * hash_layers_ * sizeof(int32_t)));
     K.res = static_cast<bf16 *>(dev(R * W * 2));
     K.out = static_cast<bf16 *>(dev(R * H * 2));
     K.logits = static_cast<float *>(dev(R * vpc_ * 4));
@@ -120,13 +123,15 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     K.wire.step = static_cast<int32_t *>(dev(4));
     K.wire.error = static_cast<uint32_t *>(dev(64));
   }
-  ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
-  std::memset(ids_host_, 0, 4096);
+  picks_ = static_cast<int32_t *>(fab.alloc_host(kRows * sizeof(int32_t)));
   static_assert(k::kPickWireWords8 * 4 <= 8192, "the pick inbox holds all three hops' regions");
   const std::vector<uint32_t> empty(2048, k::kMailEmpty);
   for (int c = 0; c < C; ++c) {
     Card &K = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
+    const size_t entries = static_cast<size_t>(cfg.vocab) * topk_;
+    for (size_t l = 0; l < hash.tid2eid.size(); ++l)
+      q.memcpy(K.tid2eid + l * entries, hash.tid2eid[l], entries * sizeof(int32_t));
     q.memset(K.res, 0, R * W * 2);
     q.memset(K.out, 0, R * H * 2);
     K.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
@@ -143,25 +148,38 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
 Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &K : cards_)
-    for (void *p : {(void *)K.res, (void *)K.out, (void *)K.logits, (void *)K.tokens, K.scratch, (void *)K.wire.inbox, (void *)K.wire.step, (void *)K.wire.error})
+    for (void *p : {(void *)K.tid2eid, (void *)K.selected, (void *)K.res, (void *)K.out, (void *)K.logits, (void *)K.tokens,
+                    K.scratch, (void *)K.wire.inbox, (void *)K.wire.step, (void *)K.wire.error})
       if (p) fab_.release(p);
-  if (ids_host_) fab_.release(ids_host_);
+  fab_.release(picks_);
 }
 
-void Head::set_ids(const int32_t *ids, int rows) {
+void Head::embed(int c, int rows, const StepRow *meta) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("deepseek4 head: rows");
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
-  std::memcpy(ids_host_, ids, static_cast<size_t>(rows) * 4);
+  const size_t rank = static_cast<size_t>(c);
+  const auto *table = embed_[rank];
+  const auto *hash = cards_[rank].tid2eid;
+  auto *res = cards_[rank].res;
+  auto *selected = cards_[rank].selected;
+  const int hidden = hidden_, streams = streams_, topk = topk_, hashes = hash_layers_ * topk_;
+  const size_t vocab = cards_.size() * vpc_;
+  // A replay can change every token. Gather all hash layers alongside the embedding.
+  ev_[rank].embed = fab_.compute(rank).parallel_for(sycl::range<1>(static_cast<size_t>(rows) * hidden), [=](sycl::id<1> id) {
+    const int r = static_cast<int>(id[0]) / hidden, j = static_cast<int>(id[0]) % hidden;
+    const int token = meta[r].token;
+    const bf16 v = table[static_cast<size_t>(token) * hidden + j];
+    for (int s = 0; s < streams; ++s) res[(r * streams + s) * hidden + j] = v;
+    if (j < hashes) {
+      const int l = j / topk, expert_rank = j % topk;
+      selected[(l * kRows + r) * topk + expert_rank] = hash[(l * vocab + token) * topk + expert_rank];
+    }
+  });
 }
 
-void Head::embed(int rows) {
+void Head::final_norm(int rows, const kernels::MhcShape &shape, int first) {
+  const size_t offset = static_cast<size_t>(first) * streams_ * hidden_;
   for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].embed = k::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hidden_, streams_, cards_[c].res);
-}
-
-void Head::final_norm(int rows, const kernels::MhcShape &shape) {
-  for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].norm = launch_hc_head_norm(fab_.compute(c), shape, rows, cards_[c].res, hc_fn_[c], hc_base_[c], hc_scale_[c], norm_[c], cards_[c].out);
+    ev_[c].norm = launch_hc_head_norm(fab_.compute(c), shape, rows, cards_[c].res + offset, hc_fn_[c], hc_base_[c], hc_scale_[c], norm_[c], cards_[c].out);
 }
 
 void Head::lm_pick(int rows) {
@@ -171,15 +189,26 @@ void Head::lm_pick(int rows) {
                                  cards_[c].tokens, &ev_[c].chunks);
 }
 
+void Head::copy_tokens(int rows) {
+  if (rows < 1 || rows > kRows) throw std::invalid_argument("deepseek4 head: pick rows");
+  fab_.compute(0).memcpy(picks_, cards_[0].tokens, static_cast<size_t>(rows) * sizeof(int32_t));
+  pick_rows_ = rows;
+}
+
 void Head::wait() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
 }
 
 std::vector<int32_t> Head::tokens(int card, int rows) {
-  if (rows != 1) throw std::invalid_argument("deepseek4 head: tokens requires one row");
+  if (rows < 1 || rows > pick_rows_) throw std::invalid_argument("deepseek4 head: token rows");
+  if (card == 0) return {picks_, picks_ + rows};
   std::vector<int32_t> t(static_cast<size_t>(rows));
   fab_.compute(static_cast<size_t>(card)).memcpy(t.data(), cards_[static_cast<size_t>(card)].tokens, t.size() * 4).wait();
   return t;
+}
+
+void Head::copy_error(int c, uint32_t *dst) {
+  fab_.compute(static_cast<size_t>(c)).memcpy(dst, card(c).wire.error, sizeof(*dst));
 }
 
 uint32_t Head::wire_error(int c, uint32_t *capture) {

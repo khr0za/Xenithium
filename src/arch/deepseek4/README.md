@@ -43,10 +43,48 @@ and dimensions in GGUF order. It contains no model weights. Each MXFP4
 block stores 32 values in 17 bytes. Eight blocks form one 256-value XIQ
 group, exactly one rank's share of a down projection row.
 
-## Serving limits
+## Serving Flash-0731
 
-Use `--model "$OUT" --tp 8 --slots 1 --kv bf16 --thinking off` with a
-device build of the server. The adapter advances one token at a time,
-including during prefill. The pack uses the GGUF chat template. The
-separate DSpark drafter is outside this backend. Host checks do not
-establish device accuracy, memory fit or throughput.
+For 16 concurrent sequences with a 65,536-token context each, use
+
+```sh
+XEN_MODEL_ENV= build/xenithium-server --model "$OUT" --tp 8 --slots 16 --context 65536 \
+    --kv bf16 --graphs 1 --prefill-chunk 512 --hot-rank '' --thinking off
+```
+
+The empty `XEN_MODEL_ENV` disables automatic preset selection. The empty
+ranking path skips the optional ranking file when all experts fit. The server
+accepts 1 to 16 slots. Each decode step advances one token
+per active slot. The server splits each prompt chunk into batches of up
+to 128 consecutive rows. With all experts resident, these batches use
+dense prefill GEMMs, causal attention and grouped native MXFP4 XMX
+gate, up and down projections. Leave `XEN_IQ_ROWS` unset for this path.
+Cold experts use smaller batches with the CPU pool. The host attention
+reference still takes one slot and one row.
+
+Hybrid TP8 records decode graphs on demand when all experts are resident,
+device attention is active and queue profiling is off. Widths round up
+to 1, 2, 4, 8 or 16. Padding never writes to the KV cache. The two wire
+parities have separate recordings because 43 layers alternate the starting
+parity. A recording grows when a sequence exceeds its position bound.
+Use `--graphs 0` or `XEN_STEP_GRAPHS=0` to run eagerly.
+
+Each slot has a BF16 window and FP32 compressor state. Compressed KV and
+LID keys default to BF16. To use E4M3FN for these arrays, set
+`"compressed_kv_dtype": "fp8"` in the packed model's text configuration
+and keep `--kv bf16` for the window. For 16 slots at 65,536 tokens the
+estimated cache size per card is 6.985 GiB with BF16 or 3.625 GiB with
+FP8. This excludes weights, RoPE, graph storage and scratch buffers. If
+the sum of the configured contexts exceeds 1,048,576 tokens, slots share
+that many tokens in 128-token pages. Admission reserves the prompt first.
+Finishing a sequence releases its pages.
+
+Use the server's batch adapter for multiple sessions. The public
+single-sequence adapter and the inline `Model::position()` accessor still
+describe slot zero. The pack uses the GGUF chat template. This backend
+does not use the separate DSpark drafter.
+
+Run `ctest --test-dir build -L host -R '^deepseek4-' --output-on-failure`
+after building the DeepSeek 4 tests. Host tests check indexing, numerical
+references and scheduling. Device accuracy, memory fit, graph replay and
+throughput require a separate hardware run.
