@@ -9,13 +9,13 @@ namespace {
 
 constexpr Choice kSlotsChoices[] = {{"1"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}, {"64"}};
 constexpr Choice kContextChoices[] = {{"8192"}, {"32768"}, {"65536"}, {"131072"}, {"262144"}, {"524288"}, {"1048576"}};
-constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"4", "TP4 (cards 0-3)"}, {"8", "TP8 (cards 0-7)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kCardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
 constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"b70", "Arc Pro B70 (32 cores)"}, {"b65", "Arc Pro B65 (20 cores)"},
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
-constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"8", "TP8 (cards 0-7)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kQ38CardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kKvPoolTokensChoices[] = {{"auto", "auto (sized for the model)"}};
 constexpr std::string_view kKvPoolTokensWords[] = {"auto"};
@@ -113,7 +113,7 @@ constexpr Setting kEntries[] = {
          "Unlike `XEN_EMU_CARD` it hides no memory, so a model that needs a B70's memory runs with a smaller card's shapes. A card with more "
          "cores than the card runs with is refused. The load log's `profile:` line names what was chosen."},
     {.key = "XEN_Q38_TP", .flag = "--tp", .label = "Cards (tensor parallel)", .group = Group::capacity, .kind = Kind::choice,
-     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4", .needs = {Capability::moe_runtime_cards},
+     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4|8", .needs = {Capability::moe_runtime_cards},
      .moves_memory = true, .file = FileScope::model,
      .brief = "qwen38: how many cards it runs on (kept apart from qwen35's setting).\n"
          "\n"

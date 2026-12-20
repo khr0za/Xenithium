@@ -159,7 +159,7 @@ bool render_template_glm53(const std::vector<Message> &msgs, const std::vector<V
       }
     }
   }
-  if (opt.add_generation_prompt) out += "<|assistant|><think>";
+  if (opt.add_generation_prompt) out += opt.enable_thinking == Flag::no ? "<|assistant|><think></think>" : "<|assistant|><think>";
   return true;
 }
 
@@ -182,13 +182,22 @@ class Glm53Chat final : public text::ChatFormat {
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
     return render_template_glm53(msgs, have_tools ? &tl : nullptr, opt, out, err);
   }
-  // The generation prompt always ends in <think>, whatever enable_thinking says.
-  bool thinking(const Value *) const override { return true; }
-  std::unique_ptr<text::OutputParser> parser(bool, bool tools) const override { return make_glm47_parser(true, tools, nullptr); }
-  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool) const override { return make_glm47_parser(true, false, nullptr, true); }
-  std::unique_ptr<text::OutputParser> parser(bool, const Value *tools) const override {
+  bool thinking(const Value *v) const override {
+    if (!v || v->is_null()) return true;
+    switch (v->type) {
+      case Type::boolean: return v->b;
+      case Type::number: return v->num != 0;
+      case Type::string: return !v->str.empty();
+      case Type::array: return !v->arr.empty();
+      case Type::object: return !v->obj.empty();
+      default: return true;
+    }
+  }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return make_glm47_parser(thinking, tools, nullptr); }
+  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return make_glm47_parser(thinking, false, nullptr, true); }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
     const bool have = tools && !tools->is_null();
-    return make_glm47_parser(true, have, have ? tools : nullptr);
+    return make_glm47_parser(thinking, have, have ? tools : nullptr);
   }
   void finish_content(std::string &content, bool tool_markup) const override {
     if (tool_markup) content.erase(0, skip_space(content, 0));

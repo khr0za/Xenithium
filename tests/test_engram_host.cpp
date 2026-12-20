@@ -1,8 +1,8 @@
 // Host gate for the DeepSeek-V4.1 n-gram table: the hash constants from the GGUF, the IQ4_NL row decode
 // against gguf-py (tests/data/engram/iq4nl_rows.bin, written by gguf-py's dequantize from the real table), direct reads
 // against page-cache reads of the same rows (4 KiB border rows, the last row), the row cache, and the ids against
-// llama.cpp's engram_ids-<layer> dumps when a golden set is given. Skips without the model files.
-//   XEN_DS_GGUF     shard 1 of a DeepSeek-V4.1-Flash GGUF (required; the test skips without it)
+// llama.cpp's engram_ids-<layer> dumps when a golden set is given. The synthetic read test always runs.
+//   XEN_DS_GGUF     shard 1 of a DeepSeek-V4.1-Flash GGUF (required for the comparisons)
 //   XEN_DS_PACK     a Xenithium model folder (gguf-pack-ds41): its engram_* config gives the same ids (optional)
 //   XEN_DS_ROWS     the gguf-py rows file (default: tests/data/engram/iq4nl_rows.bin in the source tree)
 //   XEN_DS_GOLDEN   llama.cpp dump folder with INDEX.json, all stages (optional)
@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -119,6 +121,37 @@ void test_rows(const GgufModel &g, const std::string &expected_path) {
   }
   expect(bad_f32 == 0, "IQ4_NL decode equals gguf-py bit for bit (" + std::to_string(bad_f32) + " different values)");
   expect(bad_bf16 == 0, "bf16 rows are the round-to-nearest-even of gguf-py's values");
+}
+
+// Match the group's worker-to-step handoff with a full chunk and one tail token.
+void test_group_reads() {
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+  std::vector<uint8_t> raw(64 * ds::kEngramRowBytes);
+  for (size_t i = 0; i < raw.size(); i += 18) {
+    raw[i + 1] = 0x3c;  // d = 1
+    for (size_t j = 2; j < 18; ++j) raw[i + j] = static_cast<uint8_t>(i / 18 + j);
+  }
+  if (!file || std::fwrite(raw.data(), 1, raw.size(), file.get()) != raw.size() || std::fflush(file.get())) {
+    expect(false, "create synthetic Engram table");
+    return;
+  }
+  const std::string path = "/proc/self/fd/" + std::to_string(fileno(file.get()));
+  ds::EngramTable table(ds::EngramIds{}, path, 0, 64, {false, 1u << 16, 1000.});
+  std::vector<int64_t> ids(33 * ds::kEngramRowsPerToken);
+  std::vector<uint16_t> rows(ids.size() * ds::kEngramHeadDim), expected(rows.size());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    ids[i] = (i * 19) % 64;
+    ds::engram_decode_row_bf16(raw.data() + ids[i] * ds::kEngramRowBytes, expected.data() + i * ds::kEngramHeadDim);
+  }
+  auto group = std::async(std::launch::async, [&] {
+    table.start(ids.data(), 32);
+    table.finish(rows.data());
+  });
+  group.get();
+  constexpr size_t tail = 32 * ds::kEngramRowsPerToken;
+  table.start(ids.data() + tail, 1);
+  table.finish(rows.data() + tail * ds::kEngramHeadDim);
+  expect(rows == expected && table.cache_hits() > 0, "Engram group reads and next-step cache hits match the IQ4_NL rows");
 }
 
 void test_cache(const GgufModel &g) {
@@ -243,10 +276,11 @@ void test_golden(const GgufModel &g, const ds::EngramIds &h, const std::string &
 }  // namespace
 
 int main() {
+  test_group_reads();
   const std::string gguf = env_or("XEN_DS_GGUF", "");
   if (gguf.empty() || !exists(gguf)) {
     std::printf("[SKIP] no GGUF: set XEN_DS_GGUF to shard 1 of DeepSeek-V4.1-Flash (now \"%s\")\n", gguf.c_str());
-    return 0;
+    return g_failures ? 1 : 0;
   }
   const GgufModel g = GgufModel::open(gguf);
   const ds::EngramIds h = ds::EngramIds::from_gguf(g);

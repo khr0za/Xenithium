@@ -28,6 +28,68 @@
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 
+#include <mutex>
+#include <unordered_map>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+
+namespace {
+std::mutex g_intra_ipc_mu;
+std::unordered_map<const void *, std::vector<ze_ipc_mem_handle_t>> g_intra_ipc;
+
+void *alloc_intra_socket_mailbox(xenithium::Fabric &fab, const void *owner, int c, int nc, size_t bytes) {
+  if (nc == 4) return fab.alloc_mailbox(static_cast<size_t>(c), bytes, false);
+  if (nc != 8) return fab.alloc_mailbox(static_cast<size_t>(c), bytes, true);
+  void *p = fab.alloc(static_cast<size_t>(c), bytes);
+  ze_context_handle_t zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(fab.sycl_context());
+  const int sock = (c / 4) * 4;
+  for (int o = sock; o < sock + 4; ++o) {
+    if (o == c) continue;
+    if (zeContextMakeMemoryResident(zctx, fab.ze_device(static_cast<size_t>(o)), p, bytes) != ZE_RESULT_SUCCESS) {
+      fab.release(p);
+      throw std::runtime_error("tp8: zeContextMakeMemoryResident failed for intra-socket mailbox");
+    }
+  }
+  ze_ipc_mem_handle_t h{};
+  if (zeMemGetIpcHandle(zctx, p, &h) != ZE_RESULT_SUCCESS) {
+    fab.release(p);
+    throw std::runtime_error("tp8: zeMemGetIpcHandle failed for intra-socket mailbox");
+  }
+  std::lock_guard<std::mutex> lk(g_intra_ipc_mu);
+  g_intra_ipc[owner].push_back(h);
+  return p;
+}
+
+void release_intra_socket_ipc(xenithium::Fabric &fab, const void *owner) {
+  std::vector<ze_ipc_mem_handle_t> hs;
+  {
+    std::lock_guard<std::mutex> lk(g_intra_ipc_mu);
+    auto it = g_intra_ipc.find(owner);
+    if (it != g_intra_ipc.end()) {
+      hs = std::move(it->second);
+      g_intra_ipc.erase(it);
+    }
+  }
+  if (!hs.empty()) {
+    ze_context_handle_t zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(fab.sycl_context());
+    for (const auto &h : hs) (void)zeMemPutIpcHandle(zctx, h);
+  }
+}
+
+void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf, std::array<float *, 8> &mbuf) {
+  for (int c = 0; c < 8; ++c) fab.compute(static_cast<size_t>(c)).wait();
+  for (int c = 0; c < 8; ++c) {
+    const int p = c ^ 4;
+    void *tmp = fab.alloc(static_cast<size_t>(c), 64);
+    auto &q = fab.compute(static_cast<size_t>(c));
+    q.memcpy(tmp, pbuf[static_cast<size_t>(p)], 64).wait();
+    q.memcpy(pbuf[static_cast<size_t>(p)], tmp, 64).wait();
+    q.memcpy(tmp, mbuf[static_cast<size_t>(p)], 64).wait();
+    q.memcpy(mbuf[static_cast<size_t>(p)], tmp, 64).wait();
+    fab.release(tmp);
+  }
+}
+}  // namespace
+
 namespace xenithium::arch::glm53 {
 
 namespace k = xenithium::kernels;
@@ -103,7 +165,7 @@ void start_cold_prewarm(common::IqExpertStore &st, uint64_t cold) {
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
-  if (fab.size() != 2 && fab.size() != static_cast<size_t>(kMaxCards)) throw std::runtime_error("glm53 model: runs on two cards (TP2) or four (TP4)");
+  if (fab.size() != 2 && fab.size() != 4 && fab.size() != static_cast<size_t>(kMaxCards)) throw std::runtime_error("glm53 model: runs on 2, 4, or 8 cards (TP2/TP4/TP8)");
   nc_ = static_cast<int>(fab.size());
   if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("glm53 model: step_rows_cap 1..32");
   step_cap_ = opt.step_rows_cap;
@@ -193,7 +255,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
     K.err = static_cast<uint32_t *>(dev(256));
-    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, true));
+    K.pw.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, this, c, nc_, k::pair_wire_words(H, nc_) * 4));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
     // KDA
@@ -264,7 +326,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(routes)));
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
-    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
+    K.mw.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, this, c, nc_, k::moe_wire_words(msh) * 4));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
     // the first timed-out take's record of each wire (comm/wire.hpp): armed here (dev zeroed the words between), read
@@ -274,14 +336,52 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     q.wait();
     cards_.push_back(std::move(card));
   }
-  k::WireQuad pq, mq;  // TP4: the four-card wires name every card's inbox (comm/wire.hpp)
-  for (int c = 0; c < nc_ && nc_ == kMaxCards; ++c) pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
+  k::WireQuad pq, mq;  // TP4/TP8: multi-card recursive-doubling wires
+  pq.cards = mq.cards = nc_;
+  for (int c = 0; c < nc_ && (nc_ == 4 || nc_ == 8); ++c) pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
+  std::array<float *, k::kWireOctMax> pw_hold{}, mw_hold{};
+  std::array<uint32_t *, k::kWireOctMax> pw_sent{}, mw_sent{};
+  if (nc_ == 8) {
+    pq.dma.n_max = mq.dma.n_max = H;
+    const size_t db = k::oct_dma_buf_elems(H) * sizeof(float), hb = 2ull * static_cast<size_t>(k::kPairRows) * static_cast<size_t>(H) * sizeof(float);
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      auto &q = fab.compute(static_cast<size_t>(c));
+      auto dalloc = [&](size_t bytes) {
+        void *p = fab.alloc(static_cast<size_t>(c), bytes);
+        K.mem.push_back(p);
+        q.memset(p, 0, bytes);
+        return p;
+      };
+      auto halloc = [&](size_t bytes) {
+        void *p = fab.alloc_host(bytes);
+        K.mem.push_back(p);
+        std::memset(p, 0, bytes);
+        return p;
+      };
+      const bool hop3_host = util::env_is_one("XEN_TP8_HOP3_HOST");
+      pq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(hop3_host ? halloc(db) : dalloc(db));
+      mq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(hop3_host ? halloc(db) : dalloc(db));
+      pq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
+      mq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(halloc(k::kOctDmaFlagBytes));
+      pw_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(hb));
+      mw_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(hb));
+      pw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
+      mw_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes));
+      q.wait();
+    }
+    if (!util::env_is_one("XEN_TP8_HOP3_HOST")) ready_hop3_peer_copies(fab, pq.dma.buf, mq.dma.buf);
+  }
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    if (nc_ == kMaxCards) {
+    if (nc_ == 4 || nc_ == 8) {
       K.pw.quad = pq, K.mw.quad = mq;
       K.pw.quad.card = K.mw.quad.card = c;
+      if (nc_ == 8) {
+        K.pw.quad.dma.hold = pw_hold[static_cast<size_t>(c)], K.pw.quad.dma.sent = pw_sent[static_cast<size_t>(c)];
+        K.mw.quad.dma.hold = mw_hold[static_cast<size_t>(c)], K.mw.quad.dma.sent = mw_sent[static_cast<size_t>(c)];
+      }
     } else {
       K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
       K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;
@@ -423,6 +523,7 @@ Model::~Model() {
   graphs_.reset();
   experts_.reset();
   head_.reset();
+  release_intra_socket_ipc(fab_, this);
   for (auto &card : cards_)
     for (void *ptr : card->mem) fab_.release(ptr);
   for (void *ptr : set_mem_) fab_.release(ptr);

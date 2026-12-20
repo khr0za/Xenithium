@@ -24,7 +24,10 @@
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
+#include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/moe/i8_experts.hpp"
+#include "xenithium/kernels/pack.hpp"
+#include "xenithium/model/bulk_read.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/quant/export.hpp"
 
@@ -101,11 +104,80 @@ double write_int8_experts(const q::ArShape &s, const std::vector<uint16_t> &gu, 
   return r2 > 0 ? std::sqrt(e2 / r2) : 0.0;
 }
 
+// One MoE's FP8 e4m3 [128,128] block-scaled experts -> int8 rows (w8r1), written to `path`.
+double write_int8_experts_fp8(const m::Checkpoint &ck, const xenithium::arch::qwen38::Config &cfg, const std::string &prefix,
+                              const std::string &path, int threads) {
+  namespace q38 = xenithium::arch::qwen38;
+  namespace k = xenithium::kernels;
+  const size_t E = static_cast<size_t>(cfg.experts), I = static_cast<size_t>(cfg.moe_inter), H = static_cast<size_t>(cfg.hidden);
+  const k::Fp8ExpertLayout flay = k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, 1);
+  std::vector<std::vector<const m::TensorInfo *>> et(E);
+  std::vector<const m::TensorInfo *> all_ts;
+  all_ts.reserve(E * 6);
+  for (int e = 0; e < cfg.experts; ++e) {
+    et[static_cast<size_t>(e)] = q38::expert_tensors_fp8(ck, prefix, e);
+    q38::check_expert_fp8(flay, et[static_cast<size_t>(e)]);
+    for (const auto *t : et[static_cast<size_t>(e)]) all_ts.push_back(t);
+  }
+  const auto buf = m::bulk_read(ck, all_ts);
+  float lut[256];
+  for (int c = 0; c < 256; ++c) lut[c] = k::e4m3_value(static_cast<uint8_t>(c));
+
+  const size_t code_bytes = 3 * I * H, scale_n = 2 * I + H;
+  std::vector<int8_t> codes(E * code_bytes);
+  std::vector<float> scales(E * scale_n);
+  std::vector<double> err2(E, 0.0), ref2(E, 0.0);
+  pfor(cfg.experts, threads, [&](int ei) {
+    const size_t e = static_cast<size_t>(ei);
+    std::vector<float> w(I * H);
+    int8_t *c_out = codes.data() + e * code_bytes;
+    float *sc_out = scales.data() + e * scale_n;
+    for (int p = 0; p < 3; ++p) {
+      const size_t rows = p < 2 ? I : H, cols = p < 2 ? H : I;
+      const size_t sc_cols = cols / static_cast<size_t>(k::kFp8Block);
+      const uint8_t *qdata = buf.data(*et[e][static_cast<size_t>(p * 2)]);
+      const float *bscale = buf.as<float>(*et[e][static_cast<size_t>(p * 2 + 1)]);
+      for (size_t r = 0; r < rows; ++r) {
+        const float *srow = bscale + (r / static_cast<size_t>(k::kFp8Block)) * sc_cols;
+        const uint8_t *qrow = qdata + r * cols;
+        float *wrow = w.data() + r * cols;
+        for (size_t col = 0; col < cols; ++col) {
+          wrow[col] = lut[qrow[col]] * srow[col / static_cast<size_t>(k::kFp8Block)];
+        }
+      }
+      double r2 = 0;
+      err2[e] += k::i8_quantize_rows(w.data(), static_cast<int>(rows), static_cast<int>(cols),
+                                     c_out + static_cast<size_t>(p) * I * H,
+                                     sc_out + (p == 0 ? 0 : p == 1 ? I : 2 * I), &r2);
+      ref2[e] += r2;
+    }
+  });
+  std::vector<q::StTensor> ts;
+  ts.reserve(E * 6);
+  const int64_t Ii = cfg.moe_inter, Hi = cfg.hidden;
+  for (size_t e = 0; e < E; ++e) {
+    const int8_t *c_out = codes.data() + e * code_bytes;
+    const float *sc_out = scales.data() + e * scale_n;
+    const std::string b = prefix + std::to_string(e) + ".";
+    ts.push_back({b + "gate_proj.weight", "I8", {Ii, Hi}, c_out, I * H});
+    ts.push_back({b + "gate_proj.weight_scale", "F32", {Ii}, sc_out, I * 4});
+    ts.push_back({b + "up_proj.weight", "I8", {Ii, Hi}, c_out + I * H, I * H});
+    ts.push_back({b + "up_proj.weight_scale", "F32", {Ii}, sc_out + I, I * 4});
+    ts.push_back({b + "down_proj.weight", "I8", {Hi, Ii}, c_out + 2 * I * H, I * H});
+    ts.push_back({b + "down_proj.weight_scale", "F32", {Hi}, sc_out + 2 * I, H * 4});
+  }
+  q::write_safetensors(path, ts, {{"format", "pt"}, {"xenithium_scheme", "w8r1-sym-rtn"}});
+  double e2 = 0, r2 = 0;
+  for (size_t e = 0; e < E; ++e) e2 += err2[e], r2 += ref2[e];
+  return r2 > 0 ? std::sqrt(e2 / r2) : 0.0;
+}
+
 int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int threads) {
   namespace q38 = xenithium::arch::qwen38;
   const q38::Config cfg = q38::Config::parse(m::ModelConfig::load(ck.dir()));
-  if (cfg.experts_format != q38::Config::ExpertFormat::bf16)
-    throw std::runtime_error("rtn --bits 8: " + ck.dir() + " is not a BF16 checkpoint (it has a quantization_config)");
+  const bool is_fp8 = cfg.experts_format == q38::Config::ExpertFormat::fp8;
+  if (cfg.experts_format != q38::Config::ExpertFormat::bf16 && !is_fp8)
+    throw std::runtime_error("rtn --bits 8: " + ck.dir() + " has neither BF16 nor FP8 experts");
   xenithium::kernels::i8_expert_layout(cfg.hidden, cfg.moe_inter, 1);  // throws on a shape the int8 kernels do not take
   q::ArShape s;
   s.hidden = cfg.hidden, s.inter = cfg.moe_inter, s.experts = cfg.experts, s.topk = cfg.topk;
@@ -113,9 +185,14 @@ int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int
   std::vector<uint16_t> gu, dn;
   auto bake = [&](const std::string &prefix, const std::string &file, const std::string &what, bool mtp) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (mtp) read_mtp_experts_any(ck, prefix, s, gu, dn);
-    else read_fused_experts(ck, prefix, s, gu, dn);
-    const double rel = write_int8_experts(s, gu, dn, prefix, out + file, threads);
+    double rel = 0.0;
+    if (is_fp8) {
+      rel = write_int8_experts_fp8(ck, cfg, prefix, out + file, threads);
+    } else {
+      if (mtp) read_mtp_experts_any(ck, prefix, s, gu, dn);
+      else read_fused_experts(ck, prefix, s, gu, dn);
+      rel = write_int8_experts(s, gu, dn, prefix, out + file, threads);
+    }
     std::printf("%s: relative error %.5f, %.1f s\n", what.c_str(), rel, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(stdout);
   };

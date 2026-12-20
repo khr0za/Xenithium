@@ -56,10 +56,12 @@ struct PickWire {
   int32_t *step = nullptr;
   uint32_t *error = nullptr;
   uint64_t wait_cycles = step_wait_ticks();
-  uint32_t *peer2_inbox = nullptr;  // four cards: card ^ 2's inbox (null = two cards)
+  uint32_t *peer2_inbox = nullptr;  // four/eight cards: card ^ 2's inbox (null = two cards)
+  uint32_t *peer3_inbox = nullptr;  // eight cards: card ^ 4's inbox (null = two/four cards)
 };
 inline constexpr size_t kPickWireWords = 2 * kPickMaxRows * 2;
 inline constexpr size_t kPickWireWords4 = 2 * kPickWireWords;  // four cards: a region per hop
+inline constexpr size_t kPickWireWords8 = 3 * kPickWireWords;  // eight cards: a region per hop
 
 // logits fp32 [rows][ld]; tokens int32 [rows] (global indices). wire null = one card.
 // Returns the merge launch; chunks_event (optional) receives the first launch's event.
