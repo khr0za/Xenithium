@@ -3,6 +3,14 @@
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -10,8 +18,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "xenithium/kernels/tile/iq_tile.hpp"
+#include "xenithium/util/env.hpp"
+#include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::arch::deepseek41 {
@@ -163,11 +174,20 @@ const model::GgufTensor &table_tensor(const model::GgufModel &g) {
 }
 }  // namespace
 
+bool engram_should_prewarm(uint64_t table_bytes, uint64_t avail_bytes, bool avail_ok, int opt_prewarm,
+                           std::optional<std::string_view> env_val) {
+  if (opt_prewarm == 0) return false;
+  if (opt_prewarm > 0) return true;
+  if (env_val && !env_val->empty()) return *env_val != "0";
+  if (!avail_ok || avail_bytes <= kEngramPrewarmHeadroomBytes) return false;
+  return avail_bytes - kEngramPrewarmHeadroomBytes > table_bytes;
+}
+
 EngramTable::EngramTable(const model::GgufModel &g, Options opt)
     : EngramTable(EngramIds::from_gguf(g), g.shards().at(table_tensor(g).shard).path, table_tensor(g).offset, table_tensor(g).rows(), opt) {}
 
 EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt)
-    : ids_(std::move(ids)), opt_(opt) {
+    : ids_(std::move(ids)), opt_(opt), table_rows_(rows) {
   const int64_t last = static_cast<int64_t>(ids_.offset.back()) + ids_.prime.back();
   if (last > rows) throw std::runtime_error("engram: the head offsets reach past the table's rows");
   reader_ = std::make_unique<model::RowReader>(std::vector<model::RowReader::Segment>{{table_path, offset, rows}}, kEngramRowBytes, 1, opt.direct);
@@ -176,6 +196,122 @@ EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t 
     while ((sizeof(Slot) << (bits + 1)) <= opt.cache_bytes) ++bits;
     cache_.resize(size_t{1} << bits);
     shift_ = 64 - bits;
+  }
+  const uint64_t table_bytes = static_cast<uint64_t>(rows) * kEngramRowBytes;
+  const util::HostMem hm = util::host_mem();
+  const auto env_val = util::env_text("XEN_ENGRAM_PREWARM");
+  if (engram_should_prewarm(table_bytes, hm.available, hm.ok, opt.prewarm, env_val)) {
+    prewarm_table(table_path, offset, rows);
+  } else if (table_bytes >= (1ull << 30)) {
+    std::fprintf(stderr, "engram prewarm: skipped (table %.2f GiB, available %.1f GiB, need > table + 64 GiB or XEN_ENGRAM_PREWARM=1)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30),
+                 hm.ok ? static_cast<double>(hm.available) / static_cast<double>(1ull << 30) : 0.0);
+  }
+}
+
+EngramTable::~EngramTable() {
+  if (mapped_base_ && mapped_len_) ::munmap(const_cast<uint8_t *>(mapped_base_), mapped_len_);
+  if (cached_fd_ >= 0) ::close(cached_fd_);
+}
+
+void EngramTable::prewarm_table(const std::string &table_path, uint64_t offset, int64_t rows) {
+  if (rows <= 0) return;
+  const uint64_t table_bytes = static_cast<uint64_t>(rows) * kEngramRowBytes;
+  const int fd = ::open(table_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    std::fprintf(stderr, "engram prewarm: open %s failed (%s); keeping O_DIRECT\n", table_path.c_str(), std::strerror(errno));
+    return;
+  }
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || static_cast<uint64_t>(st.st_size) < offset + table_bytes) {
+    ::close(fd);
+    return;
+  }
+  const long ps = ::sysconf(_SC_PAGESIZE);
+  const uint64_t page = ps > 0 ? static_cast<uint64_t>(ps) : 4096ull;
+  const uint64_t map_off = offset & ~(page - 1);
+  const uint64_t delta = offset - map_off;
+  const size_t map_len = static_cast<size_t>(delta + table_bytes);
+  // Read-only shared page-cache mapping, never mlock: Linux can reclaim cleanly under memory pressure.
+  void *p = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(map_off));
+  if (p == MAP_FAILED) {
+    std::fprintf(stderr, "engram prewarm: mmap %.2f GiB failed (%s); keeping O_DIRECT\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30), std::strerror(errno));
+    ::close(fd);
+    return;
+  }
+  cached_fd_ = fd;
+  mapped_base_ = static_cast<const uint8_t *>(p);
+  mapped_rows_ = mapped_base_ + delta;
+  mapped_len_ = map_len;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t hw = std::thread::hardware_concurrency();
+  const size_t max_threads = std::min<size_t>(8, std::max<size_t>(1, hw / 4));
+  const size_t nthreads = table_bytes < (16ull << 20) ? 1 : max_threads;
+  constexpr size_t kWindow = 16u << 20;  // 16 MiB posix_fadvise(WILLNEED) + sequential touch window
+  const size_t total_pages = (map_len + page - 1) / page;
+  std::atomic<uint64_t> touch_sink{0};
+
+  auto worker = [&](size_t tid) {
+    const size_t p0 = total_pages * tid / nthreads;
+    const size_t p1 = total_pages * (tid + 1) / nthreads;
+    const size_t b0 = p0 * page;
+    const size_t b1 = std::min<size_t>(p1 * page, map_len);
+    uint64_t acc = 0;
+    for (size_t off = b0; off < b1; off += kWindow) {
+      const size_t len = std::min<size_t>(kWindow, b1 - off);
+      (void)::posix_fadvise(fd, static_cast<off_t>(map_off + off), static_cast<off_t>(len), POSIX_FADV_WILLNEED);
+      const size_t next = off + len;
+      if (next < b1) {
+        const size_t nlen = std::min<size_t>(kWindow, b1 - next);
+        (void)::posix_fadvise(fd, static_cast<off_t>(map_off + next), static_cast<off_t>(nlen), POSIX_FADV_WILLNEED);
+      }
+      for (size_t q = off; q < off + len; q += page) acc += mapped_base_[q];
+    }
+    touch_sink.fetch_xor(acc, std::memory_order_relaxed);
+  };
+
+  if (nthreads == 1) {
+    worker(0);
+  } else {
+    std::vector<std::thread> pool;
+    pool.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; ++t) pool.emplace_back(worker, t);
+    for (auto &th : pool) th.join();
+  }
+  (void)touch_sink.load(std::memory_order_relaxed);
+  (void)::madvise(const_cast<uint8_t *>(mapped_base_), mapped_len_, MADV_RANDOM);
+
+  // Sample page residency via mincore (all pages for <= 4096 pages, else 4096 strided probes).
+  size_t probed = 0, resident = 0;
+  if (total_pages <= 4096) {
+    std::vector<unsigned char> vec(total_pages, 0);
+    if (::mincore(const_cast<uint8_t *>(mapped_base_), mapped_len_, vec.data()) == 0) {
+      probed = total_pages;
+      for (unsigned char v : vec) resident += (v & 1u);
+    }
+  } else {
+    constexpr size_t kSamples = 4096;
+    for (size_t s = 0; s < kSamples; ++s) {
+      const size_t pg = (s * (total_pages - 1)) / (kSamples - 1);
+      unsigned char v = 0;
+      if (::mincore(const_cast<uint8_t *>(mapped_base_ + pg * page), page, &v) == 0) {
+        ++probed;
+        resident += (v & 1u);
+      }
+    }
+  }
+
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const double res_pct = probed ? 100.0 * static_cast<double>(resident) / static_cast<double>(probed) : 0.0;
+  prewarm_ = PrewarmStats{true, table_bytes, sec, res_pct, nthreads};
+  if (table_bytes >= (1ull << 30)) {
+    std::fprintf(stderr, "engram prewarm: %.2f GiB warmed in %.2fs (%.1f%% resident, %zu threads, page-cache mmap, no mlock)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30), sec, res_pct, nthreads);
+  } else {
+    std::fprintf(stderr, "engram prewarm: %.2f MiB warmed in %.3fs (%.1f%% resident, %zu threads, page-cache mmap, no mlock)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 20), sec, res_pct, nthreads);
   }
 }
 
@@ -194,17 +330,24 @@ void EngramTable::start(const int64_t *ids, int64_t n) {
   }
   hits_ += rows - static_cast<int64_t>(miss_ids_.size());
   reads_ += static_cast<int64_t>(miss_ids_.size());
+  if (mapped_rows_) {
+    for (const int64_t id : miss_ids_)
+      if (id < 0 || id >= table_rows_) throw std::runtime_error("engram: row id " + std::to_string(id) + " out of range");
+    return;
+  }
+  drive_reads_ += static_cast<int64_t>(miss_ids_.size());
   miss_rows_.resize(miss_ids_.size() * kEngramRowBytes);
   reader_->start(miss_ids_.data(), miss_ids_.size(), miss_rows_.data());
 }
 
 void EngramTable::finish(uint16_t *e) {
-  reader_->finish();
+  if (!mapped_rows_) reader_->finish();
   const double ms = static_cast<double>(now_ns() - t0_ns_) * 1e-6;
   if (ms > opt_.slow_ms) {
     ++slow_;
     std::fprintf(stderr, "engram: %lld rows (%zu from the drive) took %.1f ms (slow gather %lld)\n",
-                 static_cast<long long>(job_n_ * kEngramRowsPerToken), miss_ids_.size(), ms, static_cast<long long>(slow_));
+                 static_cast<long long>(job_n_ * kEngramRowsPerToken), mapped_rows_ ? size_t{0} : miss_ids_.size(), ms,
+                 static_cast<long long>(slow_));
   }
   // Hits first: a miss's cache insert below can take the slot of a hit of this job.
   const int64_t rows = job_n_ * kEngramRowsPerToken;
@@ -213,7 +356,8 @@ void EngramTable::finish(uint16_t *e) {
   for (int64_t i = 0; i < rows; ++i)
     if (hit[i]) engram_decode_row_bf16(cache_slot(job_ids_[i])->row, e + i * kEngramHeadDim);
   for (size_t k = 0; k < miss_ids_.size(); ++k) {
-    const uint8_t *row = miss_rows_.data() + k * kEngramRowBytes;
+    const uint8_t *row = mapped_rows_ ? (mapped_rows_ + static_cast<size_t>(miss_ids_[k]) * kEngramRowBytes)
+                                      : (miss_rows_.data() + k * kEngramRowBytes);
     engram_decode_row_bf16(row, e + miss_pos_[k] * kEngramHeadDim);
     if (Slot *s = cache_slot(miss_ids_[k])) {
       s->id = miss_ids_[k];

@@ -8,7 +8,9 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "xenithium/model/gguf.hpp"
@@ -24,6 +26,11 @@ inline constexpr int kEngramRowsPerToken = kEngramLayers * kEngramCols;  // 48
 inline constexpr int kEngramHeadDim = 256;
 inline constexpr int kEngramDim = kEngramCols * kEngramHeadDim;  // 6144 values for each table layer
 inline constexpr size_t kEngramRowBytes = 144;                  // 8 IQ4_NL blocks of 18 B
+inline constexpr uint64_t kEngramPrewarmHeadroomBytes = 64ull << 30;  // 64 GiB host RAM headroom for auto page-cache pre-warm
+
+// Auto-enables page-cache pre-warm when opt_prewarm / XEN_ENGRAM_PREWARM allows it and host RAM exceeds table_bytes + 64 GiB.
+bool engram_should_prewarm(uint64_t table_bytes, uint64_t avail_bytes, bool avail_ok, int opt_prewarm,
+                           std::optional<std::string_view> env_val);
 
 // The token ids -> table row ids, with the constants of the GGUF metadata (deepseek41.ple.*, deepseek41.engram.*).
 struct EngramIds {
@@ -52,12 +59,23 @@ class EngramTable {
     bool direct = true;               // O_DIRECT reads (false: through the page cache, for tests only)
     size_t cache_bytes = 256u << 20;  // raw-row cache; 0 = off
     double slow_ms = 20.0;            // a gather above this time is counted and logged
+    int prewarm = -1;                 // -1 = auto / XEN_ENGRAM_PREWARM, 0 = off, 1 = on
+  };
+  struct PrewarmStats {
+    bool active = false;
+    uint64_t bytes = 0;
+    double seconds = 0.0;
+    double resident_pct = 0.0;
+    size_t threads = 0;
   };
   // g: the model's GGUF set (shard 1 has the metadata, the Engram file holds per_layer_token_embd.weight).
   EngramTable(const model::GgufModel &g, Options opt);
   explicit EngramTable(const model::GgufModel &g) : EngramTable(g, Options{}) {}
   // The table file, the file offset of row 0 and the row count (the model folder's native/XIQ.json "engram" entry).
   EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt);
+  EngramTable(const EngramTable &) = delete;
+  EngramTable &operator=(const EngramTable &) = delete;
+  ~EngramTable();
 
   const EngramIds &hash() const { return ids_; }
   void ids(const int32_t *seq, int64_t pos, int64_t n, int64_t *out) const { ids_.ids(seq, pos, n, out); }
@@ -72,11 +90,16 @@ class EngramTable {
   }
 
   model::RowReader &reader() { return *reader_; }
+  bool prewarmed() const { return mapped_rows_ != nullptr; }
+  const PrewarmStats &prewarm_stats() const { return prewarm_; }
   int64_t slow_gathers() const { return slow_; }
   int64_t cache_hits() const { return hits_; }
   int64_t rows_read() const { return reads_; }
+  int64_t drive_reads() const { return drive_reads_; }
 
  private:
+  void prewarm_table(const std::string &table_path, uint64_t offset, int64_t rows);
+
   struct Slot {
     int64_t id = -1;
     uint8_t row[kEngramRowBytes];
@@ -86,6 +109,12 @@ class EngramTable {
   EngramIds ids_;
   Options opt_;
   std::unique_ptr<model::RowReader> reader_;
+  int cached_fd_ = -1;
+  const uint8_t *mapped_base_ = nullptr;
+  const uint8_t *mapped_rows_ = nullptr;
+  size_t mapped_len_ = 0;
+  int64_t table_rows_ = 0;
+  PrewarmStats prewarm_;
   std::vector<Slot> cache_;  // direct-mapped
   int shift_ = 64;
 
@@ -96,7 +125,7 @@ class EngramTable {
   std::vector<int64_t> miss_pos_;  // index into job_ids_ of each miss
   std::vector<uint8_t> miss_rows_;
   int64_t t0_ns_ = 0;
-  int64_t slow_ = 0, hits_ = 0, reads_ = 0;
+  int64_t slow_ = 0, hits_ = 0, reads_ = 0, drive_reads_ = 0;
 };
 
 }  // namespace xenithium::arch::deepseek41
