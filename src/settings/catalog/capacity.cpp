@@ -409,6 +409,11 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DS_WARM_HOLD_MS", .label = "Warm read pause (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::real,
      .bounds = {.lo = 10, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with XEN_DS_WARM_STOP_DECODE: how long each decode step pauses the warm read. Empty: 500 ms. At least 10."},
+    {.key = "XEN_ENGRAM_PREWARM", .label = "Engram page-cache pre-warm (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash: pre-warm the Engram n-gram table into the Linux page cache at load using parallel posix_fadvise(WILLNEED) and "
+         "sequential reads (no mlock), serving decode lookups without NVMe I/O. Empty: on when MemAvailable exceeds table size plus 64 GiB; `0`: off; "
+         "`1`: force on."},
     {.key = "XEN_MOE_CPU_PIN0", .label = "CPU pool cores of card 0", .group = Group::capacity, .kind = Kind::text, .bounds = {.empty_ok = true},
      .value_hint = "A-B,C", .delivery = Delivery::environment, .hidden = true,
      .brief = "The MoE CPU pool (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38): the pool of card 0 runs one thread on each listed core, for example "

@@ -218,6 +218,8 @@ struct MoeRoute {
     uint64_t wait_cycles;  // MoeCpuLink::wait_cycles
     int16_t at[kMoeMaxSlots];
   } join;
+  // Multi-WG completion counter for fused single-launch ESIMD router+route (zeroed at alloc, reset by last WG).
+  uint32_t route_sync;
 };
 
 // The decode MoE's optional CPU path for cold experts (moe_cpu.hpp: the pool, the mailbox, the numerics). Needs

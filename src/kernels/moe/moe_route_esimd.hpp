@@ -1,0 +1,416 @@
+// Xenithium · Fused single-launch ESIMD MoE router GEMV + sqrt_softplus/sigmoid + top-k + MoeRoute builder,
+// plus standalone vectorized ESIMD route kernel. Private to src/kernels/moe/.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+
+#include <sycl/ext/intel/esimd.hpp>
+
+#include "common/inkling2_finish.hpp"
+#include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/moe/moe.hpp"
+
+namespace xenithium::kernels::moe_esimd {
+
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = esimd::xmx;
+using bf16 = moe_bf16;
+
+inline constexpr int kW = 16;
+inline constexpr int kKCall = 16;
+inline constexpr int kCallElems = kDenseCallElems;  // 256
+inline constexpr int kGroup = 128;
+inline constexpr int kRouteWg = 16;
+
+// Exact fp32 order-preserving uint32 key (matches ordered32 in moe.cpp bit-for-bit):
+// -0 -> +0, NaN -> 1 (below -inf = 0x007fffff), 0 reserved for taken/padding.
+template <int N>
+inline esimd::simd<uint32_t, N> ordered32_v(esimd::simd<float, N> v) SYCL_ESIMD_FUNCTION {
+  esimd::simd<uint32_t, N> b = v.template bit_cast_view<uint32_t>().read();
+  b.merge(esimd::simd<uint32_t, N>(0u), b == 0x80000000u);
+  esimd::simd<uint32_t, N> o = b | 0x80000000u;
+  o.merge(~b, (b & 0x80000000u) != 0u);
+  o.merge(esimd::simd<uint32_t, N>(1u), (b & 0x7fffffffu) > 0x7f800000u);
+  return o;
+}
+
+// Vectorized sqrt(softplus(l)) accurate across [-inf, +inf], including l < -20 (tiny exp) and l > 20 (linear).
+template <int N>
+inline esimd::simd<float, N> sqrt_softplus_v(esimd::simd<float, N> l) SYCL_ESIMD_FUNCTION {
+  const esimd::simd<float, N> lc = esimd::min(l, esimd::simd<float, N>(20.f));
+  const esimd::simd<float, N> x = esimd::exp(lc);
+  const esimd::simd<float, N> u = esimd::simd<float, N>(1.f) + x;
+  const esimd::simd<float, N> um1 = u - esimd::simd<float, N>(1.f);
+  const esimd::simd_mask<N> tiny = l < -10.f;
+  const esimd::simd_mask<N> eq1 = um1 == 0.f;
+  const esimd::simd<float, N> safe_um1 = esimd::merge(esimd::simd<float, N>(1.f), um1, eq1);
+  esimd::simd<float, N> sp = esimd::log(u) * esimd::div_ieee(x, safe_um1);
+  sp.merge(x - 0.5f * x * x, tiny | eq1);
+  sp.merge(l, l > 20.f);
+  return esimd::sqrt_ieee(sp);
+}
+
+template <int N>
+inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> l) SYCL_ESIMD_FUNCTION {
+  return esimd::div_ieee(esimd::simd<float, N>(1.f), esimd::simd<float, N>(1.f) + esimd::exp(-l));
+}
+
+template <int N, bool kSqrt>
+inline esimd::simd<float, N> route_p_v(esimd::simd<float, N> l) SYCL_ESIMD_FUNCTION {
+  if constexpr (kSqrt) return sqrt_softplus_v<N>(l);
+  else return sigmoid_v<N>(l);
+}
+
+// Shared Phase 2 body: runs in one 16-thread ESIMD work-group, reading `logits` [rows][ld]
+// (BYPASS_L1 = true when freshly published by Phase 1 of the same launch), selecting top-K per row,
+// and populating MoeRoute (identical contract to MoeRouteK in moe.cpp).
+// SLM layout (from byte 0, total 4608 bytes):
+//   [0,    2048): mk[512]      uint32 row mask per expert
+//   [2048, 4096): slot_of[512] uint32 list slot per expert
+//   [4096, 4224): cnt[32]      uint32 present count per 16-expert tile
+//   [4224, 4352): off[32]      uint32 exclusive prefix sum of cnt
+//   [4352, 4480): hcnt[32]     uint32 hot (non-null blob) count per tile
+//   [4480, 4608): hoff[32]     uint32 exclusive prefix sum of hcnt
+inline constexpr uint32_t kRouteSlmMk = 0u;
+inline constexpr uint32_t kRouteSlmSlot = 2048u;
+inline constexpr uint32_t kRouteSlmCnt = 4096u;
+inline constexpr uint32_t kRouteSlmOff = 4224u;
+inline constexpr uint32_t kRouteSlmHCnt = 4352u;
+inline constexpr uint32_t kRouteSlmHOff = 4480u;
+inline constexpr uint32_t kRouteSlmBytes = 4608u;
+
+template <int kM, int MAX_TILES, bool kSqrt, bool BYPASS_L1>
+inline void route_phase2(int part, int rows, int E, int K, int ld, int shared_lo, int shared_hi, bool iq_hot,
+                         float r_scale, float r_floor, bool clamp_sum, const float *logits, const float *bias,
+                         const uint8_t *const *blobs, uint32_t *hits, MoeRoute *rt) SYCL_ESIMD_FUNCTION {
+  const int tiles = E / kW;
+  for (int c = part; c < tiles; c += kRouteWg)
+    esimd::slm_block_store<uint32_t, 16>(kRouteSlmMk + static_cast<uint32_t>(c * 64), esimd::simd<uint32_t, 16>(0u));
+  esimd::barrier();
+
+  int32_t sel_e[kMoeMaxTopk];
+  esimd::simd<float, 16> wv(0.f);
+  if (part < rows) {
+    const int r = part;
+    const float *lr = logits + static_cast<size_t>(r) * ld;
+    esimd::simd<uint32_t, 16> keys[MAX_TILES];
+    for (int c = 0; c < tiles; ++c) {
+      esimd::simd<float, 16> lv;
+      if constexpr (BYPASS_L1) lv = i2dev::read_row<16>(lr + c * kW);
+      else lv = esimd::block_load<float, 16>(lr + c * kW);
+      esimd::simd<float, 16> pv = route_p_v<16, kSqrt>(lv);
+      if (bias) pv += esimd::block_load<float, 16>(bias + c * kW);
+      keys[c] = ordered32_v<16>(pv);
+    }
+
+    esimd::simd<uint32_t, 16> win_idx(0u);
+    for (int j = 0; j < K; ++j) {
+      esimd::simd<uint32_t, 16> vmax = keys[0];
+      for (int c = 1; c < tiles; ++c) vmax = esimd::max<uint32_t>(vmax, keys[c]);
+      const uint32_t m = esimd::hmax<uint32_t>(vmax);
+      uint32_t win = 0u;
+      bool found = false;
+      for (int c = 0; c < tiles; ++c) {
+        const uint32_t bm = esimd::pack_mask(keys[c] == m);
+        if (!found && bm != 0u) {
+          const int ln = __builtin_ctz(bm);
+          win = static_cast<uint32_t>(c * kW + ln);
+          keys[c][ln] = 0u;
+          found = true;
+        }
+      }
+      sel_e[j] = static_cast<int32_t>(win);
+      win_idx[j] = win;
+    }
+
+    const esimd::simd_mask<16> live_k = esimd::simd<uint32_t, 16>(0u, 1u) < static_cast<uint32_t>(K);
+    esimd::simd<float, 16> win_logits(0.f);
+    if constexpr (BYPASS_L1) {
+      constexpr auto ld_l2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                               esimd::cache_hint_L2<esimd::cache_hint::cached>};
+      win_logits = esimd::gather<float, 16>(lr, win_idx * 4u, live_k, ld_l2);
+    } else {
+      win_logits = esimd::gather<float, 16>(lr, win_idx * 4u, live_k);
+    }
+    const esimd::simd<float, 16> pv = route_p_v<16, kSqrt>(win_logits);
+    float z = 0.f;
+    for (int k2 = 0; k2 < K; ++k2) z += pv[k2];
+    const float d = (kSqrt && !clamp_sum) ? (z + r_floor) : (z < r_floor ? r_floor : z);
+    wv = esimd::div_ieee(pv, esimd::simd<float, 16>(d)) * r_scale;
+
+    esimd::scatter<int32_t, 16>(&rt->ids[r][0], esimd::simd<uint32_t, 16>(0u, 4u), esimd::simd<int32_t, 16>(win_idx), live_k);
+    esimd::scatter<float, 16>(&rt->topw[r][0], esimd::simd<uint32_t, 16>(0u, 4u), wv, live_k);
+    rt->shared_gate[r] = 1.f;
+    rt->row_n[r] = K;
+    esimd::slm_atomic_update<esimd::atomic_op::bit_or, uint32_t, 16>(
+        kRouteSlmMk + win_idx * 4u, esimd::simd<uint32_t, 16>(1u << r), live_k);
+  } else if (part < kM) {
+    rt->shared_gate[part] = 1.f;
+    rt->row_n[part] = 0;
+  }
+  esimd::barrier();
+
+  for (int c = part; c < tiles; c += kRouteWg) {
+    const esimd::simd<uint32_t, 16> m16 = esimd::slm_block_load<uint32_t, 16>(kRouteSlmMk + static_cast<uint32_t>(c * 64));
+    const uint32_t pmask = esimd::pack_mask(m16 != 0u);
+    esimd::slm_scalar_store<uint32_t>(kRouteSlmCnt + static_cast<uint32_t>(c * 4), esimd::cbit(pmask));
+    uint32_t hc = 0u;
+    if (iq_hot && pmask != 0u && blobs != nullptr) {
+      const esimd::simd<uint64_t, 16> bl = esimd::block_load<uint64_t, 16>(reinterpret_cast<const uint64_t *>(blobs) + c * kW);
+      hc = esimd::cbit(esimd::pack_mask((m16 != 0u) & (bl != 0ull)));
+    }
+    esimd::slm_scalar_store<uint32_t>(kRouteSlmHCnt + static_cast<uint32_t>(c * 4), hc);
+  }
+  esimd::barrier();
+
+  if (part == 0) {
+    uint32_t acc = 0u, hacc = 0u;
+    for (int c = 0; c < tiles; ++c) {
+      esimd::slm_scalar_store<uint32_t>(kRouteSlmOff + static_cast<uint32_t>(c * 4), acc);
+      esimd::slm_scalar_store<uint32_t>(kRouteSlmHOff + static_cast<uint32_t>(c * 4), hacc);
+      acc += esimd::slm_scalar_load<uint32_t>(kRouteSlmCnt + static_cast<uint32_t>(c * 4));
+      hacc += esimd::slm_scalar_load<uint32_t>(kRouteSlmHCnt + static_cast<uint32_t>(c * 4));
+    }
+    rt->count = static_cast<int32_t>(acc);
+    if (iq_hot) rt->hot_n = static_cast<int32_t>(hacc);
+    rt->shared_lo = shared_lo;
+    rt->shared_hi = shared_hi;
+    rt->cpu_n = 0;
+    rt->join.mail = nullptr;
+    rt->join.y = nullptr;
+    rt->join.wait_cycles = 0;
+  }
+  esimd::barrier();
+
+  for (int c = part; c < tiles; c += kRouteWg) {
+    const esimd::simd<uint32_t, 16> m16 = esimd::slm_block_load<uint32_t, 16>(kRouteSlmMk + static_cast<uint32_t>(c * 64));
+    uint32_t pmask = esimd::pack_mask(m16 != 0u);
+    if (!pmask) continue;
+    uint32_t u = esimd::slm_scalar_load<uint32_t>(kRouteSlmOff + static_cast<uint32_t>(c * 4));
+    uint32_t hu = esimd::slm_scalar_load<uint32_t>(kRouteSlmHOff + static_cast<uint32_t>(c * 4));
+    while (pmask) {
+      const int ln = __builtin_ctz(pmask);
+      pmask &= pmask - 1u;
+      const int e = c * kW + ln;
+      const uint32_t mk = m16[ln];
+      const uint8_t *bl = blobs ? blobs[e] : nullptr;
+      rt->expert[u] = e;
+      rt->blob[u] = bl;
+      rt->mask[u] = mk;
+      if (hits) hits[e] = hits[e] + 1u;
+      esimd::slm_scalar_store<uint32_t>(kRouteSlmSlot + static_cast<uint32_t>(e * 4), u);
+      if (iq_hot && bl != nullptr) rt->hot[hu++] = static_cast<int16_t>(u);
+#pragma unroll
+      for (int rr = 0; rr < kM; ++rr)
+        if (!((mk >> rr) & 1u)) rt->weight[rr][u] = 0.f;
+      ++u;
+    }
+  }
+  esimd::barrier();
+
+  if (part < rows) {
+    const int r = part;
+    for (int j = 0; j < K; ++j) {
+      const int e = sel_e[j];
+      const uint32_t slot = esimd::slm_scalar_load<uint32_t>(kRouteSlmSlot + static_cast<uint32_t>(e * 4));
+      int rank = 0;
+      for (int k2 = 0; k2 < K; ++k2) rank += sel_e[k2] < e ? 1 : 0;
+      rt->row_slot[r][rank] = static_cast<int16_t>(slot);
+      rt->weight[r][slot] = wv[j];
+    }
+  }
+}
+
+// ---- Fused single-launch ESIMD router GEMV + route ----
+template <int kM, int MC, int MAX_TILES, bool kSqrt>
+class FusedRouterRouteK;
+
+template <int kM, int MC, int MAX_TILES, bool kSqrt>
+sycl::event fused_router_route(sycl::queue &q, const MoeShape &s, int rows, const bf16 *xin, const MoeWeights &w,
+                               float *logits, MoeRoute *rt, uint32_t *hits) {
+  constexpr int KS = kRouteWg;  // 16
+  constexpr bool kTwoHalves = MC > 8;
+  constexpr int kR = kTwoHalves ? 8 : MC;
+  constexpr int kAcc = kR * kW;
+  constexpr uint32_t kP1Slm = static_cast<uint32_t>(KS * MC * kW * sizeof(float));
+  constexpr uint32_t kSlmFlag = kP1Slm > kRouteSlmBytes ? kP1Slm : kRouteSlmBytes;
+  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;
+  constexpr bool kStream = MC <= 8;
+  constexpr auto kPastL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                             esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
+  constexpr auto kThroughL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                                esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+  const int E = s.experts, K = s.topk, H = s.hidden, tiles = E / kW, groups = H / kGroup;
+  const int T = s.shared_inter / kW;
+  const int shared_lo = s.card * T / s.cards, shared_hi = (s.card + 1) * T / s.cards;
+  const bool iq_hot = s.iq, clamp_sum = s.clamp_route_sum;
+  const float r_scale = s.route_scale, r_floor = s.route_floor;
+  const bf16 *rw = static_cast<const bf16 *>(w.router.w);
+  const float *bias = s.route_bias ? w.route_bias : nullptr;
+  const uint8_t *const *blobs = w.blobs;
+
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<FusedRouterRouteK<kM, MC, MAX_TILES, kSqrt>>(
+        sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmTotal>();
+          const int t = static_cast<int>(it.get_group(0));
+          const int part = static_cast<int>(it.get_local_id(0));
+          const int g0 = part * groups / KS, g1 = (part + 1) * groups / KS;
+
+          esimd::simd<float, kAcc> acc0(0.f);
+          esimd::simd<float, kAcc> acc1(0.f);
+          for (int g = g0; g < g1; ++g) {
+            if (g + 1 < g1) {
+              constexpr int kBytes = kDenseCalls * kCallElems * 2;
+              const uint8_t *nb = reinterpret_cast<const uint8_t *>(rw + ((static_cast<size_t>(g) + 1) * tiles + t) * (kDenseCalls * kCallElems));
+#pragma unroll
+              for (int j = 0; j < kBytes / 256; ++j) {
+                const uint32_t *line = reinterpret_cast<const uint32_t *>(nb + j * 256);
+                if constexpr (kStream) esimd::prefetch<uint32_t, 64>(line, kPastL2);
+                else esimd::prefetch<uint32_t, 64>(line, kThroughL2);
+              }
+            }
+            esimd::simd<bf16, kR * kGroup> a0;
+#pragma unroll
+            for (int r = 0; r < kR; ++r)
+              a0.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(xin + static_cast<size_t>(r) * H + g * kGroup);
+            esimd::simd<bf16, kR * kGroup> a1;
+            if constexpr (kTwoHalves) {
+#pragma unroll
+              for (int r = 0; r < kR; ++r) {
+                const int rr = r + 8 < rows ? r + 8 : rows - 1;
+                a1.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(xin + static_cast<size_t>(rr) * H + g * kGroup);
+              }
+            }
+            const size_t base = (static_cast<size_t>(g) * tiles + t) * (kDenseCalls * kCallElems);
+#pragma unroll
+            for (int j = 0; j < kDenseCalls; ++j) {
+              esimd::simd<bf16, kCallElems> bw;
+              if constexpr (kStream) bw = esimd::block_load<bf16, kCallElems>(rw + base + j * kCallElems, kPastL2);
+              else bw = esimd::block_load<bf16, kCallElems>(rw + base + j * kCallElems);
+              esimd::simd<bf16, kR * kKCall> at0;
+#pragma unroll
+              for (int r = 0; r < kR; ++r) at0.template select<kKCall, 1>(r * kKCall) = a0.template select<kKCall, 1>(r * kGroup + j * kKCall);
+              acc0 = xmx::dpas<8, kR, float, float, bf16, bf16>(acc0, bw, at0);
+              if constexpr (kTwoHalves) {
+                esimd::simd<bf16, kR * kKCall> at1;
+#pragma unroll
+                for (int r = 0; r < kR; ++r) at1.template select<kKCall, 1>(r * kKCall) = a1.template select<kKCall, 1>(r * kGroup + j * kKCall);
+                acc1 = xmx::dpas<8, kR, float, float, bf16, bf16>(acc1, bw, at1);
+              }
+            }
+          }
+
+#pragma unroll
+          for (int r = 0; r < kR; ++r)
+            esimd::slm_block_store<float, kW>(static_cast<uint32_t>((part * MC + r) * kW * sizeof(float)),
+                                              acc0.template select<kW, 1>(r * kW).read());
+          if constexpr (kTwoHalves) {
+#pragma unroll
+            for (int r = 0; r < kR; ++r)
+              esimd::slm_block_store<float, kW>(static_cast<uint32_t>((part * MC + 8 + r) * kW * sizeof(float)),
+                                                acc1.template select<kW, 1>(r * kW).read());
+          }
+          esimd::barrier();
+
+          for (int r = part; r < rows; r += KS) {
+            esimd::simd<float, kW> sum(0.f);
+#pragma unroll
+            for (int p = 0; p < KS; ++p)
+              sum += esimd::slm_block_load<float, kW>(static_cast<uint32_t>((p * MC + r) * kW * sizeof(float)));
+            i2dev::publish_row<kW>(logits + static_cast<size_t>(r) * E + t * kW, sum);
+          }
+
+          if (!i2dev::last_group(part, tiles, &rt->route_sync, kSlmFlag)) return;
+          route_phase2<kM, MAX_TILES, kSqrt, true>(part, rows, E, K, E, shared_lo, shared_hi, iq_hot, r_scale, r_floor,
+                                                   clamp_sum, logits, bias, blobs, hits, rt);
+        });
+  });
+}
+
+// ---- Standalone vectorized ESIMD route (for 2-launch path & standalone moe_route) ----
+template <int kM, int MAX_TILES, bool kSqrt>
+class RouteEsimdK;
+
+template <int kM, int MAX_TILES, bool kSqrt>
+sycl::event route_esimd(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld,
+                        const uint8_t *const *blobs, MoeRoute *rt, uint32_t *hits, const float *bias) {
+  const int E = s.experts, K = s.topk;
+  const int T = s.shared_inter / kW;
+  const int shared_lo = s.card * T / s.cards, shared_hi = (s.card + 1) * T / s.cards;
+  const bool iq_hot = s.iq, clamp_sum = s.clamp_route_sum;
+  const float r_scale = s.route_scale, r_floor = s.route_floor;
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<RouteEsimdK<kM, MAX_TILES, kSqrt>>(
+        sycl::nd_range<1>(kRouteWg, kRouteWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kRouteSlmBytes>();
+          const int part = static_cast<int>(it.get_local_id(0));
+          route_phase2<kM, MAX_TILES, kSqrt, false>(part, rows, E, K, ld, shared_lo, shared_hi, iq_hot, r_scale, r_floor,
+                                                    clamp_sum, logits, bias, blobs, hits, rt);
+        });
+  });
+}
+
+template <int kM>
+inline bool can_fuse_router_route(const MoeShape &s, int rows, const MoeWeights &w, const MoeScratch &sc, const MoeCpuLink &link) {
+  if constexpr (kM > 16) return false;
+  if (!s.iq || s.cards < 2 || !s.tp || s.a8 || s.shared_gate || s.selected_experts != nullptr || link.mail != nullptr || sc.stamps != nullptr)
+    return false;
+  if (s.route != MoeRouteMode::sqrt_softplus_norm && s.route != MoeRouteMode::sigmoid_norm) return false;
+  if (rows < 1 || rows > 16) return false;
+  return w.router.kind == DenseKind::bf16 && w.router.n == s.experts && w.router.k == s.hidden &&
+         (s.experts % kW) == 0 && s.experts <= 512 && (s.hidden % kGroup) == 0 && s.hidden >= kGroup;
+}
+
+template <int kM>
+inline sycl::event dispatch_fused(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w,
+                                  const MoeScratch &sc) {
+  auto go_tiles = [&](auto mc_c, auto sqrt_c) {
+    constexpr int MC = decltype(mc_c)::value;
+    constexpr bool kSqrt = decltype(sqrt_c)::value;
+    if (s.experts <= 384) return fused_router_route<kM, MC, 24, kSqrt>(q, s, rows, x, w, sc.logits, sc.route, sc.hits);
+    return fused_router_route<kM, MC, 32, kSqrt>(q, s, rows, x, w, sc.logits, sc.route, sc.hits);
+  };
+  auto go_mode = [&](auto mc_c) {
+    if (s.route == MoeRouteMode::sqrt_softplus_norm) return go_tiles(mc_c, std::true_type{});
+    return go_tiles(mc_c, std::false_type{});
+  };
+  if constexpr (kM == 4) {
+    if (rows == 1) return go_mode(std::integral_constant<int, 1>{});
+    if (rows == 2) return go_mode(std::integral_constant<int, 2>{});
+    if (rows == 3) return go_mode(std::integral_constant<int, 3>{});
+    return go_mode(std::integral_constant<int, 4>{});
+  } else if constexpr (kM == 8) {
+    if (rows == 5) return go_mode(std::integral_constant<int, 5>{});
+    if (rows == 6) return go_mode(std::integral_constant<int, 6>{});
+    if (rows == 7) return go_mode(std::integral_constant<int, 7>{});
+    return go_mode(std::integral_constant<int, 8>{});
+  } else {
+    return go_mode(std::integral_constant<int, 16>{});
+  }
+}
+
+template <int kM>
+inline bool can_route_esimd(const MoeShape &s, int rows, const MoeCpuLink &cpu) {
+  if constexpr (kM > 16) return false;
+  if (!s.tp || s.shared_gate || s.selected_experts != nullptr || cpu.mail != nullptr) return false;
+  if (s.route != MoeRouteMode::sqrt_softplus_norm && s.route != MoeRouteMode::sigmoid_norm) return false;
+  return rows >= 1 && rows <= 16 && (s.experts % kW) == 0 && s.experts <= 512;
+}
+
+template <int kM>
+inline sycl::event dispatch_route_esimd(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld,
+                                        const uint8_t *const *blobs, MoeRoute *rt, uint32_t *hits, const float *bias) {
+  const float *b = s.route_bias ? bias : nullptr;
+  auto go = [&](auto sqrt_c) {
+    constexpr bool kSqrt = decltype(sqrt_c)::value;
+    if (s.experts <= 384) return route_esimd<kM, 24, kSqrt>(q, s, rows, logits, ld, blobs, rt, hits, b);
+    return route_esimd<kM, 32, kSqrt>(q, s, rows, logits, ld, blobs, rt, hits, b);
+  };
+  return s.route == MoeRouteMode::sqrt_softplus_norm ? go(std::true_type{}) : go(std::false_type{});
+}
+
+}  // namespace xenithium::kernels::moe_esimd

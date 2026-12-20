@@ -16,6 +16,7 @@
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "moe/moe_iq_launch.hpp"
+#include "moe/moe_route_esimd.hpp"
 #include "moe_dev.hpp"
 #include "residual/hc_norm_esimd.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
@@ -1865,6 +1866,8 @@ template <int kM>
 sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
                         uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, const MoeCpuLink &cpu = {},
                         const float *bias = nullptr) {
+  if (moe_esimd::can_route_esimd<kM>(s, rows, cpu))
+    return moe_esimd::dispatch_route_esimd<kM>(q, s, rows, logits, ld, blobs, rt, hits, bias);
   // The CPU path and the key guards compiled only where needed; with the select-only ordered16 the 512-expert
   constexpr int kBig = kMoeMaxExperts / kRouteLanes;
   const bool full = s.experts == 32 * kRouteLanes || s.experts == kBig * kRouteLanes;
@@ -2229,17 +2232,23 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
                        int parity, bf16 *out, int gu_ksplit, int dn_ksplit, const MoeCpuLink *cpu) {
   MoeEvents e;
   const bool fuse8 = s.a8 && s.a8_fuse;
-  if (fuse8) {  // x's rotate + quantise in the router's launch
-    RotQuantJob j;
-    j.src = x, j.dst = sc.xq, j.scl = sc.xs, j.rows = kM, j.cols = s.hidden, j.ld = s.hidden, j.rot = s.rot;
-    e.router = dense_gemm_rq(q, rows, x, w.router, sc.logits, j);
-  } else {
-    e.router = dense_gemm(q, rows, x, w.router, sc.logits);
-  }
-  stamp_part(q, sc, 0);
   const MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
-  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
-  stamp_part(q, sc, 1);
+  if (!fuse8 && moe_esimd::can_fuse_router_route<kM>(s, rows, w, sc, link)) {
+    e.router = moe_esimd::dispatch_fused<kM>(q, s, rows, x, w, sc);
+  } else {
+    if (fuse8) {  // x's rotate + quantise in the router's launch
+      RotQuantJob j;
+      j.src = x, j.dst = sc.xq, j.scl = sc.xs, j.rows = kM, j.cols = s.hidden, j.ld = s.hidden, j.rot = s.rot;
+      e.router = dense_gemm_rq(q, rows, x, w.router, sc.logits, j);
+    } else {
+      DenseWeights rw = w.router;
+      if (rows <= 8 && s.iq) rw.l2 = DenseL2::stream;
+      e.router = dense_gemm(q, rows, x, rw, sc.logits);
+    }
+    stamp_part(q, sc, 0);
+    e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
+    stamp_part(q, sc, 1);
+  }
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   // TP4's 160-column quarters read no faster with another split; gate_up ks 4 / 16 are no better than 8.
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;

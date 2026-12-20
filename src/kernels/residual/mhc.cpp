@@ -5,6 +5,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "residual/mhc_esimd.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -321,6 +322,11 @@ MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *r
                   const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev) {
   check(s, rows, w, sc);
   auto *r = const_cast<mhc_bf16 *>(res);  // only POST writes it
+  if (mhc_esimd::can_esimd_hidden(s)) {
+    if (!norm_w) return {mhc_esimd::pre_esimd<false, false, false>(q, s, rows, r, nullptr, w, sc, nullptr, x, mix, prev)};
+    return g_cache ? MhcEvents{mhc_esimd::pre_esimd<true, false, true>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)}
+                   : MhcEvents{mhc_esimd::pre_esimd<true, false, false>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)};
+  }
   if (norm_w && cached(s)) return {pre_launch<true, false, kCachePairs>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)};
   return {norm_w ? pre_launch<true, false>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)
                  : pre_launch<false, false>(q, s, rows, r, nullptr, w, sc, nullptr, x, mix, prev)};
@@ -329,6 +335,11 @@ MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *r
 MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcWeights &w, const MhcScratch &sc,
                        const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev) {
   check(s, rows, w, sc);
+  if (mhc_esimd::can_esimd_hidden(s)) {
+    if (!norm_w) return {mhc_esimd::pre_esimd<false, true, false>(q, s, rows, res, block, w, sc, nullptr, x, mix, prev)};
+    return g_cache ? MhcEvents{mhc_esimd::pre_esimd<true, true, true>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)}
+                   : MhcEvents{mhc_esimd::pre_esimd<true, true, false>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)};
+  }
   if (norm_w && cached(s)) return {pre_launch<true, true, kCachePairs>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)};
   return {norm_w ? pre_launch<true, true>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)
                  : pre_launch<false, true>(q, s, rows, res, block, w, sc, nullptr, x, mix, prev)};
@@ -336,11 +347,17 @@ MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *re
 
 sycl::event mhc_collapse(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcMix *prev, const float *norm_w, mhc_bf16 *x) {
   if (s.streams != S || s.hidden % 2 != 0 || rows < 1) throw std::invalid_argument("mhc_collapse: shape");
+  if (mhc_esimd::can_esimd_hidden(s)) {
+    if (!norm_w) return mhc_esimd::collapse_esimd<false, false>(q, s, rows, res, prev, nullptr, x);
+    return g_cache ? mhc_esimd::collapse_esimd<true, true>(q, s, rows, res, prev, norm_w, x)
+                   : mhc_esimd::collapse_esimd<true, false>(q, s, rows, res, prev, norm_w, x);
+  }
   return norm_w ? collapse_launch<true>(q, s, rows, res, prev, norm_w, x) : collapse_launch<false>(q, s, rows, res, prev, nullptr, x);
 }
 
 sycl::event mhc_post(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix) {
   if (s.streams != S || s.hidden % 2 != 0) throw std::invalid_argument("mhc_post: shape");
+  if (s.hidden % mhc_esimd::kChunk == 0) return mhc_esimd::post_esimd(q, s, rows, res, block, mix);
   const int HP = s.hidden / 2;
   uint32_t *rs = reinterpret_cast<uint32_t *>(res);
   const uint32_t *bs = reinterpret_cast<const uint32_t *>(block);

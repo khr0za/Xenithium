@@ -154,6 +154,59 @@ void test_group_reads() {
   expect(rows == expected && table.cache_hits() > 0, "Engram group reads and next-step cache hits match the IQ4_NL rows");
 }
 
+void test_prewarm() {
+  // Decision logic: auto requires avail > table + 64 GiB; env and Options::prewarm override cleanly.
+  constexpr uint64_t kGiB = 1ull << 30;
+  constexpr uint64_t kTab107 = 107ull * kGiB;
+  expect(ds::engram_should_prewarm(kTab107, 970ull * kGiB, true, -1, std::nullopt),
+         "prewarm auto ON when 970 GiB available > 107 GiB + 64 GiB");
+  expect(!ds::engram_should_prewarm(kTab107, 171ull * kGiB, true, -1, std::nullopt),
+         "prewarm auto OFF at exact 107 + 64 GiB boundary");
+  expect(ds::engram_should_prewarm(kTab107, 171ull * kGiB + 1, true, -1, std::nullopt),
+         "prewarm auto ON just above 107 + 64 GiB headroom");
+  expect(!ds::engram_should_prewarm(kTab107, 970ull * kGiB, true, -1, std::string_view("0")),
+         "XEN_ENGRAM_PREWARM=0 disables prewarm even with 970 GiB free");
+  expect(ds::engram_should_prewarm(kTab107, 32ull * kGiB, true, -1, std::string_view("1")),
+         "XEN_ENGRAM_PREWARM=1 forces prewarm on");
+  expect(!ds::engram_should_prewarm(kTab107, 970ull * kGiB, false, -1, std::nullopt),
+         "prewarm auto OFF when MemAvailable is unreadable");
+  expect(!ds::engram_should_prewarm(kTab107, 970ull * kGiB, true, 0, std::string_view("1")),
+         "Options::prewarm=0 disables prewarm");
+  expect(ds::engram_should_prewarm(kTab107, 0, false, 1, std::string_view("0")),
+         "Options::prewarm=1 enables prewarm");
+
+  // Non-page-aligned offset (32 B, as in GGUF shards): prewarmed page-cache mmap must match non-prewarmed bit-for-bit.
+  constexpr uint64_t kOff = 32;
+  constexpr int64_t kRows = 200;
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+  std::vector<uint8_t> raw(kOff + static_cast<size_t>(kRows) * ds::kEngramRowBytes, 0x5a);
+  for (int64_t r = 0; r < kRows; ++r) {
+    uint8_t *dst = raw.data() + kOff + static_cast<size_t>(r) * ds::kEngramRowBytes;
+    for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) {
+      dst[18 * b + 0] = static_cast<uint8_t>((r + b) & 0xff);
+      dst[18 * b + 1] = 0x3c;
+      for (int j = 2; j < 18; ++j) dst[18 * b + j] = static_cast<uint8_t>((r * 13 + b * 7 + j) & 0xff);
+    }
+  }
+  if (!file || std::fwrite(raw.data(), 1, raw.size(), file.get()) != raw.size() || std::fflush(file.get())) {
+    expect(false, "create synthetic non-page-aligned Engram shard");
+    return;
+  }
+  const std::string path = "/proc/self/fd/" + std::to_string(fileno(file.get()));
+  ds::EngramTable warm(ds::EngramIds{}, path, kOff, kRows, {false, 0, 1000.0, 1});
+  ds::EngramTable cold(ds::EngramIds{}, path, kOff, kRows, {false, 0, 1000.0, 0});
+  expect(warm.prewarmed() && warm.prewarm_stats().active && warm.prewarm_stats().bytes == static_cast<uint64_t>(kRows) * ds::kEngramRowBytes &&
+             warm.prewarm_stats().resident_pct >= 99.0 && !cold.prewarmed(),
+         "Engram prewarm maps table with non-page-aligned offset and reports resident pages");
+  std::vector<int64_t> ids(4 * ds::kEngramRowsPerToken);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int64_t>((i * 37 + 11) % kRows);
+  std::vector<uint16_t> out_w(ids.size() * ds::kEngramHeadDim), out_c(out_w.size());
+  warm.gather(ids.data(), 4, out_w.data());
+  cold.gather(ids.data(), 4, out_c.data());
+  expect(out_w == out_c && warm.drive_reads() == 0 && cold.drive_reads() == static_cast<int64_t>(ids.size()),
+         "prewarmed Engram gather matches non-prewarmed bit-for-bit with zero drive reads");
+}
+
 void test_cache(const GgufModel &g) {
   ds::EngramTable t(g, ds::EngramTable::Options{true, 16u << 20, 20.0});
   std::mt19937 rng(3);
@@ -277,6 +330,7 @@ void test_golden(const GgufModel &g, const ds::EngramIds &h, const std::string &
 
 int main() {
   test_group_reads();
+  test_prewarm();
   const std::string gguf = env_or("XEN_DS_GGUF", "");
   if (gguf.empty() || !exists(gguf)) {
     std::printf("[SKIP] no GGUF: set XEN_DS_GGUF to shard 1 of DeepSeek-V4.1-Flash (now \"%s\")\n", gguf.c_str());
