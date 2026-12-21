@@ -638,11 +638,13 @@ sycl::event prepare_query(sycl::queue &q, int rows, const CsaIndexWeights &w, co
   });
 }
 
-// Exact local top-512 over 32 consecutive runs of 64 rows. Two threshold
-// bits per pass. Ping-pong count buffers need only one barrier per pass.
-// No score leaves the register file until it wins. Every thread follows
-// the same barriers, including threads past the end of a partial tile.
-constexpr uint32_t kCountBase = 32 * 256;
+// Reuse the staged BF16 query after the last DPAS. Each radix pass has
+// independent counters, so a fast thread cannot overwrite a previous pass.
+constexpr uint32_t kQuerySlm = kQuery * sizeof(bf16);
+constexpr uint32_t kStripes = 8, kPassBytes = kStripes * 16 * sizeof(uint32_t);
+constexpr uint32_t kPrefixAt = 8 * kPassBytes;
+static_assert(kPrefixAt == 32 * 128 && kPrefixAt + 32 * sizeof(uint32_t) <= kQuerySlm);
+
 // Keep ranks in lane order. A packed count is (equal << 16) | greater.
 // Neither half can carry into the other in a 2048-element work-group.
 inline esimd::simd<uint32_t, 16> lane_prefix(esimd::simd<uint32_t, 16> v) SYCL_ESIMD_FUNCTION {
@@ -658,38 +660,50 @@ inline esimd::simd<uint32_t, 16> lane_prefix(esimd::simd<uint32_t, 16> v) SYCL_E
 
 inline void local_select(esimd::simd<uint32_t, 64> keys, int t, int n, int start, const int32_t *bl,
                          uint32_t *out_key, int32_t *out_id) SYCL_ESIMD_FUNCTION {
-  uint32_t threshold = 0;
+  uint32_t threshold = 0, need = kCsaTopK;
+  esimd::barrier();  // all 32 threads have finished reading the query
   if (n > kCsaTopK) {
+    esimd::slm_block_store<uint32_t, 32>(t * 128u, esimd::simd<uint32_t, 32>(0u));
+    esimd::barrier();
+    // need is the one-based rank within the surviving prefix. Count
+    // only live keys with that prefix, in descending digit order.
+    const esimd::simd<uint32_t, 16> lane(0u, 1u);
 #pragma nounroll
-    for (int shift = 30; shift >= 0; shift -= 2) {
-      const uint32_t base = kCountBase + ((shift & 2) ? 0u : 256u);
-      // Each lane votes for every floor it meets. A padded key is
-      // zero, strictly below every probe, even in the last radix pass.
-      esimd::simd<uint32_t, 64> ab_vote(0u), c_vote(0u);
-      ab_vote.merge(1u, keys >= (threshold | (1u << shift)));
-      ab_vote.merge(0x10001u, keys >= (threshold | (2u << shift)));
-      c_vote.merge(1u, keys >= (threshold | (3u << shift)));
-      esimd::slm_scalar_store<uint32_t>(base + 4 * t, esimd::reduce<uint32_t>(ab_vote, std::plus<>()));
-      esimd::slm_scalar_store<uint32_t>(base + 128 + 4 * t, esimd::reduce<uint32_t>(c_vote, std::plus<>()));
+    for (int pass = 0; pass < 8; ++pass) {
+      const int shift = 28 - 4 * pass;
+      const uint32_t mask = 0xfffffff0u << shift, base = pass * kPassBytes;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const esimd::simd<uint32_t, 16> v = keys.template select<16, 1>(16 * j);
+        const auto live = lane + static_cast<uint32_t>(64 * t + 16 * j) < static_cast<uint32_t>(n);
+        const auto bin = 15u - ((v >> shift) & 15u);
+        esimd::slm_atomic_update<esimd::atomic_op::inc, uint32_t, 16>(
+            base + (t % kStripes) * 64u + bin * 4u, live & ((v & mask) == threshold));
+      }
       esimd::barrier();
-      const uint32_t ab = esimd::reduce<uint32_t>(esimd::slm_block_load<uint32_t, 32>(base), std::plus<>());
-      const uint32_t z = esimd::reduce<uint32_t>(esimd::slm_block_load<uint32_t, 32>(base + 128), std::plus<>());
-      const uint32_t digit = z >= kCsaTopK ? 3u : (ab >> 16) >= kCsaTopK ? 2u : (ab & 65535u) >= kCsaTopK ? 1u : 0u;
+      esimd::simd<uint32_t, 16> counts(0u);
+#pragma unroll
+      for (uint32_t stripe = 0; stripe < kStripes; ++stripe)
+        counts += esimd::slm_block_load<uint32_t, 16>(base + stripe * 64u);
+      auto cumulative = lane_prefix(counts);
+      esimd::simd<uint32_t, 16> digits = 15u - lane;
+      digits.merge(0u, cumulative < need);
+      const uint32_t digit = esimd::hmax<uint32_t>(digits);
+      cumulative.merge(0u, cumulative >= need);
+      need -= esimd::hmax<uint32_t>(cumulative);
       threshold |= digit << shift;
     }
   }
-  // Rank only live lanes, and consume threshold ties in ascending
-  // candidate order. Use the same 16-lane runs as the DPAS outputs.
+  // The remaining rank is exactly the number of threshold ties to keep.
+  // Emit in input order, including for a partial tile with no pruning.
   const esimd::simd<uint32_t, 64> pos(static_cast<uint32_t>(64 * t), 1u);
   const auto live = pos < static_cast<uint32_t>(n);
   esimd::simd<uint32_t, 64> flags(0u);
   flags.merge(1u, live & (keys > threshold));
   flags.merge(0x10000u, live & (keys == threshold));
-  constexpr uint32_t prefix_at = kCountBase + 512;
-  esimd::slm_scalar_store<uint32_t>(prefix_at + 4 * t, esimd::reduce<uint32_t>(flags, std::plus<>()));
+  esimd::slm_scalar_store<uint32_t>(kPrefixAt + 4 * t, esimd::reduce<uint32_t>(flags, std::plus<>()));
   esimd::barrier();
-  auto scan = esimd::slm_block_load<uint32_t, 32>(prefix_at);
-  const uint32_t need = kCsaTopK - (esimd::reduce<uint32_t>(scan, std::plus<>()) & 65535u);
+  auto scan = esimd::slm_block_load<uint32_t, 32>(kPrefixAt);
   scan.merge(0u, esimd::simd<uint32_t, 32>(0u, 1u) >= static_cast<uint32_t>(t));
   uint32_t before = esimd::reduce<uint32_t>(scan, std::plus<>());
 #pragma unroll
@@ -698,8 +712,9 @@ inline void local_select(esimd::simd<uint32_t, 64> keys, int t, int n, int start
     auto inclusive = lane_prefix(f);
     const auto prior = before + inclusive - f;
     const esimd::simd<uint32_t, 16> ng = prior & 65535u, ne = prior >> 16;
-    const auto take = (f == 1u) | ((f == 0x10000u) & (ne < need));
-    const auto dst = (ng + esimd::min<uint32_t>(ne, need)) * 4u;
+    const auto slot = ng + esimd::min<uint32_t>(ne, need);
+    const auto take = ((f == 1u) | ((f == 0x10000u) & (ne < need))) & (slot < static_cast<uint32_t>(kCsaTopK));
+    const auto dst = slot * 4u;
     const esimd::simd<uint32_t, 16> e(static_cast<uint32_t>(start + 64 * t + 16 * j), 1u);
     esimd::simd<int32_t, 16> id = e;
     if (bl) {
@@ -736,7 +751,7 @@ sycl::event prepared_score(sycl::queue &q, const CsaShape &s, const Role &ro, in
   const int local = (ngrp + cards - 1) / cards;
   return q.parallel_for<CsaPreparedScoreK<W, Fused>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(local) * W}, {1, W}),
                                                      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-    esimd::slm_init<kCountBase + (Fused ? 640 : 0)>();
+    esimd::slm_init<kQuerySlm>();
     const int r = sw.first + static_cast<int>(it.get_global_id(0)), group = static_cast<int>(it.get_group(1));
     const int g = group * cards + rank, t = static_cast<int>(it.get_local_id(1));
     const SegRow sr = seg_row(sw.rec, sw.stride, sw.seg_rows, r);
