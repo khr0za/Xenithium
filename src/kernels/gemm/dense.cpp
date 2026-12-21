@@ -547,8 +547,10 @@ sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
     if (ks <= 16) {
       // DeepSeek TP8/TP4 Wa, Wqb, Wob. Both chains share each widened tile
       // in registers. Stream only the explicitly marked, aligned W8 loads.
+      // All 9..16 live rows use this shape. launch_c masks its surface
+      // and stores to rows, including the 12-row verification bucket.
       // Match the existing split so custom partitions keep their sum order.
-      if (rows == 16 && w.kind == DenseKind::i8 && w.l2 == DenseL2::stream && reinterpret_cast<uintptr_t>(w.w) % 16 == 0) {
+      if (sh == 16 && w.kind == DenseKind::i8 && w.l2 == DenseL2::stream && reinterpret_cast<uintptr_t>(w.w) % 16 == 0) {
         if (ks == 16 && w.n == 1792 && w.k == 5120) return launch_c<DenseKind::i8, 16, 16, true>(q, rows, x, w, y);
         if (ks == 2 && w.n == 8192 && w.k == 1280) return launch_c<DenseKind::i8, 2, 16, true>(q, rows, x, w, y);
         if (ks == 4 && ((w.n == 4096 && w.k == 1280) || (w.n == 5120 && (w.k == 1024 || w.k == 2048))))

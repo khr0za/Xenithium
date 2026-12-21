@@ -2,7 +2,7 @@
 // gate_up and down of each block (MoeRowsScratch blk: <= 32, 64, or 128 list rows of one expert) or segment (seg: <= 16).
 // Dispatch quantises each source row once into the unused down output. Gate/up reuses these codes for
 // all picks and fuses SwiGLU -> 32 signed codes + one FP32 scale per live K32 group. Standalone list
-// calls can still stage from BF16. Hot lists split into independent 32- or 64-row work-groups.
+// calls can still stage from BF16. Hot lists reuse each K32 weight chunk across two 64-row strips.
 // Down skips every 32-column pad chunk outside [h_off(card), h_off(card) + inter_c), eliminating the 43.75% TP8
 // zero-column waste (224 of 512 Down-K columns) in both SLM staging and XMX DPAS execution.
 #include <stdexcept>
@@ -16,6 +16,12 @@
 #include "moe/moe_mxfp4_dec.hpp"
 
 namespace xenithium::kernels {
+
+template <typename DEC, bool DOWN, int NT, bool ODD>
+class IqDpK;
+template <bool IL>
+class IqRowsPrequantK;
+
 namespace {
 
 using namespace iqk;
@@ -24,7 +30,20 @@ namespace xmx = esimd::xmx;
 using esimd::simd;
 using bf16 = moe_bf16;
 
-constexpr int kTi = 16;  // threads per work-group
+template <typename DEC>
+inline constexpr bool kDirectChunkDec = DEC::kType == IqType::mxfp4 || DEC::kType == IqType::q3_k ||
+                                        DEC::kType == IqType::iq3_s || DEC::kType == IqType::iq3_xxs ||
+                                        DEC::kType == IqType::iq4_xs || DEC::kType == IqType::q4_k ||
+                                        DEC::kType == IqType::q6_k;
+
+// NT=8 assigns both banks to the same projection, one per 64-row
+// strip. Dual-scale Q3_K/Q6_K also split the 64-row block into two
+// 32-row strips to leave room for the second DPAS result.
+template <typename DEC, int NT>
+inline constexpr bool kSingleProjection = NT == 8 || (NT == 4 && kDirectChunkDec<DEC> && DEC::NS == 16);
+
+template <typename DEC, int NT>
+inline constexpr int kBank = (kSingleProjection<DEC, NT> ? NT / 2 : NT) * 128;
 
 struct IqDpArgs {
   const uint8_t *const *blobs;
@@ -38,17 +57,15 @@ struct IqDpArgs {
   float clamp;
   int hoff, inter_c, pad;  // gate_up: live columns [hoff, hoff + inter_c), pad zeros split across the two ends
   int k_lo, k_hi;  // live K column window [k_lo, k_hi) (down skips zero-padded 32-column chunks outside this window)
+  float *direct_y;
+  const int32_t *single;
+  const float *topw;
+  bool accumulate, bins;
   bool dn_il;  // gate_up: interleave fused INT8 sc.h codes for IQ4_XS down (DecIq4xs::kIL)
 };
 
-template <typename DEC, bool DOWN, int NT, bool ODD>
-class IqDpK;
-
 // Store one aligned K256 at a time. Use the very same reduction tree and
 // conversion as inline BF16 staging, including IQ4_XS pair order.
-template <bool IL>
-class IqRowsPrequantK;
-
 template <bool IL>
 void prequant_x(sycl::queue &q, int rows, int hidden, const bf16 *x, uint32_t *out) {
   const int blocks = hidden / kQK;
@@ -87,19 +104,17 @@ inline void iq_quant32_esimd(simd<float, 32> v, simd<int32_t, 8> &q, float &d) S
 // One super-block (256 k at sb * 256) of the work-group's NT x 16 rows into SLM buffer buf as VNNI4 INT8 B tiles
 // [tile][chunk 0..7][k-quad 0..7][row 0..15] + fp32 scales [tile][chunk 0..7][row 0..15].
 // For down, translate absolute K to the first live record. No reads from the padding on either side.
-template <bool IL, int NT, bool DOWN>
-inline void iq_dp_stage(const bf16 *const (&rp)[(NT * 16 + kTi - 1) / kTi], int j, int sb, uint32_t buf, int n,
+template <bool IL, bool DOWN, int Mine>
+inline void iq_dp_stage(const bf16 *const (&rp)[Mine], int j, int items, int sb, uint32_t buf, int n,
                         int k_lo, int k_hi, bool prequant) SYCL_ESIMD_FUNCTION {
   constexpr auto align4 = esimd::properties{esimd::alignment<4>};
-  constexpr int kMine = (NT * 16 + kTi - 1) / kTi;
-  static_assert(NT * 16 % kTi == 0, "every thread stages the same number of rows");
   const SbChunks ch = DOWN ? iq_sb_live_chunks(sb, k_lo, k_hi) : SbChunks{0, kInt8ChunksPerSb};
   if (!ch.any()) return;
   const int k0 = sb * kQK;
 #pragma unroll
-  for (int i = 0; i < kMine; ++i) {
-    if (i * kTi >= n) break;
-    const int r = j + i * kTi;
+  for (int i = 0; i < Mine; ++i) {
+    const int r = j + i * items;
+    if (r >= ((n + 15) & ~15)) break;
     const uint32_t t = static_cast<uint32_t>(r / 16), rl = static_cast<uint32_t>(r % 16);
     const uint32_t base_b = buf + t * kInt8SbTileStride + rl * 4u;
     const uint32_t base_d = buf + t * kInt8SbTileStride + kInt8SbBBytes + rl * 4u;
@@ -206,6 +221,7 @@ struct IqChunk {
 template <typename DEC, int NT>
 inline void iq_dp_accumulate(const IqChunk &a, const simd<int8_t, 512> &B, simd<float, 16> sd,
                              simd<float, 16> asum, int t, simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
   auto ci = xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, a.codes);
   simd<int32_t, 128> first;
   if constexpr (DEC::NS == 16) {
@@ -215,24 +231,37 @@ inline void iq_dp_accumulate(const IqChunk &a, const simd<int8_t, 512> &B, simd<
     first = xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, low);
     ci -= first;
   }
+  if constexpr (DEC::NS == 8 && DEC::kType != IqType::q4_k) {
+    // Two adjacent weight rows share sd. Issue a 32-lane conversion
+    // and multiply-add, preserving the original FP32 scale product.
 #pragma unroll
-  for (int m = 0; m < 8; ++m) {
-    const float s0 = static_cast<float>(a.scale[m]);
-    const simd<float, 16> p = ci.template select<16, 1>(m * 16).read();
-    auto dst = acc.template select<16, 1>(t * 128 + m * 16);
-    if constexpr (DEC::NS == 16) {
+    for (int m = 0; m < 8; m += 2) {
+      simd<float, 32> scale;
+      scale.template select<16, 1>(0) = sd * static_cast<float>(a.scale[m]);
+      scale.template select<16, 1>(16) = sd * static_cast<float>(a.scale[m + 1]);
+      const simd<float, 32> p = ci.template select<32, 1>(m * 16).read();
+      acc.template select<32, 1>(t * 128 + m * 16) += p * scale;
+    }
+  } else {
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const float s0 = static_cast<float>(a.scale[m]);
+      const simd<float, 16> p = ci.template select<16, 1>(m * 16).read();
+      auto dst = acc.template select<16, 1>(t * 128 + m * 16);
+      if constexpr (DEC::NS == 16) {
 #pragma clang fp contract(off) reassociate(off)
-      const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
-      dst += q * (sd * s0) + p * (sd * static_cast<float>(a.extra[m]));
-    } else {
-      dst += p * (sd * s0);
-      if constexpr (DEC::kType == IqType::q4_k) dst -= asum * static_cast<float>(a.extra[m]);
+        const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
+        dst += q * (sd * s0) + p * (sd * static_cast<float>(a.extra[m]));
+      } else {
+        dst += p * (sd * s0);
+        dst -= asum * static_cast<float>(a.extra[m]);
+      }
     }
   }
 }
 
-template <typename DEC, int NT>
-inline void iq_dp_pair(const IqChunk &lo, const IqChunk &hi, uint32_t sb, int jc, int n,
+template <typename DEC, int NT, bool SINGLE>
+inline void iq_dp_strip(const IqChunk &lo, const IqChunk &hi, uint32_t sb, int jc, int n,
                        simd<float, NT * 128> &acc0, simd<float, NT * 128> &acc1) SYCL_ESIMD_FUNCTION {
 #pragma unroll
   for (int t = 0; t < NT; ++t) {
@@ -251,7 +280,19 @@ inline void iq_dp_pair(const IqChunk &lo, const IqChunk &hi, uint32_t sb, int jc
       asum = simd<float, 16>(sums) * sd;
     }
     iq_dp_accumulate<DEC, NT>(lo, B, sd, asum, t, acc0);
-    iq_dp_accumulate<DEC, NT>(hi, B, sd, asum, t, acc1);
+    if constexpr (!SINGLE) iq_dp_accumulate<DEC, NT>(hi, B, sd, asum, t, acc1);
+  }
+}
+
+template <typename DEC, int NT>
+inline void iq_dp_pair(const IqChunk &lo, const IqChunk &hi, uint32_t sb, int jc, int n,
+                       simd<float, kBank<DEC, NT>> &acc0, simd<float, kBank<DEC, NT>> &acc1) SYCL_ESIMD_FUNCTION {
+  if constexpr (kSingleProjection<DEC, NT>) {
+    constexpr int strip = NT / 2;
+    iq_dp_strip<DEC, strip, true>(lo, lo, sb, jc, n, acc0, acc0);
+    iq_dp_strip<DEC, strip, true>(lo, lo, sb + strip * kInt8SbTileStride, jc, n - strip * 16, acc1, acc1);
+  } else {
+    iq_dp_strip<DEC, NT, false>(lo, hi, sb, jc, n, acc0, acc1);
   }
 }
 
@@ -335,7 +376,7 @@ inline IqChunk iq_compact_iq3s(IqTile wbase, uint32_t row_bytes, int header, int
   const simd<uint16_t, 8> sh8(0, 1);
   simd<uint16_t, 64> idx64;
   simd<uint16_t, 32> sb32;
-  simd<float, 8> sw;
+  simd<float, 8> levels;
 #pragma unroll
   for (int r = 0; r < 8; ++r) {
     const uint8_t *p = wbase.p + static_cast<size_t>(r) * row_bytes + header + 14 * gidx;
@@ -346,10 +387,10 @@ inline IqChunk iq_compact_iq3s(IqTile wbase, uint32_t row_bytes, int header, int
     idx64.template select<8, 1>(r * 8) =
         q8 | (((simd<uint16_t, 8>(qh) >> sh8) & static_cast<uint16_t>(1)) << static_cast<uint16_t>(8));
     sb32.template select<4, 1>(r * 4) = simd<uint8_t, 4>(bytes.template select<4, 1>(10));
-    sw[r] = (static_cast<float>(static_cast<uint8_t>(bytes[15])) * 2.f + 1.f) * static_cast<float>(d8[r]);
+    levels[r] = static_cast<float>(static_cast<uint8_t>(bytes[15]));
   }
   const simd<int8_t, 256> A = iq_apply_signs_sg2(iq_lookup32<3, 64>(idx64, iq::iq3s_grid), sb32);
-  return {A, sw, simd<float, 8>(0.f)};
+  return {A, iq3s_scale<8>(levels, d8), simd<float, 8>(0.f)};
 }
 
 // A native Q3_K mask covers eight chunks. Refresh low bits only at
@@ -397,7 +438,7 @@ inline IqChunk iq_chunk_iq3s(IqTile wbase, uint32_t row_bytes, size_t sb_off, in
   const simd<uint16_t, 8> sh8(0, 1);
   simd<uint16_t, 64> idx64;
   simd<uint16_t, 32> sb32;
-  simd<float, 8> sw;
+  simd<float, 8> levels;
 #pragma unroll
   for (int r = 0; r < 8; ++r) {
     const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
@@ -415,10 +456,10 @@ inline IqChunk iq_chunk_iq3s(IqTile wbase, uint32_t row_bytes, size_t sb_off, in
     sw16[1] = sp[1];
     sb32.template select<4, 1>(r * 4) = simd<uint8_t, 4>(sw16.template bit_cast_view<uint8_t>());
     const uint32_t ls = (static_cast<uint32_t>(blk[106 + (jc >> 1)]) >> (4 * (jc & 1))) & 15u;
-    sw[r] = (static_cast<float>(ls) * 2.f + 1.f) * static_cast<float>(d8[r]);
+    levels[r] = static_cast<float>(ls);
   }
   const simd<int8_t, 256> A = iq_apply_signs_sg2(iq_lookup32<3, 64>(idx64, iq::iq3s_grid), sb32);
-  return {A, sw, simd<float, 8>(0.f)};
+  return {A, iq3s_scale<8>(levels, d8), simd<float, 8>(0.f)};
 }
 
 template <int HB, bool ODD>
@@ -497,7 +538,7 @@ inline IqChunk iq_chunk_q6k(IqTile w, uint32_t stride, size_t off, int jc) SYCL_
   return a;
 }
 
-// Generic 8-weight-row half for remaining formats (IQ1_S, IQ1_M, IQ2_*, IQ4_XS).
+// Generic 8-weight-row half for remaining formats (IQ1_S, IQ1_M, IQ2_*).
 template <typename DEC, int HB, int NT, bool ODD, bool DOWN>
 inline void iq_dp_half(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb, int n, SbChunks ch,
                        IqCtx &c, simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
@@ -580,15 +621,11 @@ inline void iq_dp_half(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb, in
 
 struct EmptyIqCtx {};
 
-template <typename DEC>
-inline constexpr bool kDirectChunkDec = DEC::kType == IqType::mxfp4 || DEC::kType == IqType::q3_k ||
-                                        DEC::kType == IqType::iq3_s || DEC::kType == IqType::iq3_xxs ||
-                                        DEC::kType == IqType::q4_k || DEC::kType == IqType::q6_k;
-
 template <typename DEC, int HB, int NT, bool ODD, bool DOWN, typename CTX>
 inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t sb, int n,
-                     int k_lo, int k_hi, CTX &c, simd<float, NT * 128> &acc0,
-                     simd<float, NT * 128> &acc1) SYCL_ESIMD_FUNCTION {
+                     int k_lo, int k_hi, CTX &c, simd<float, kBank<DEC, NT>> &acc0,
+                     simd<float, kBank<DEC, NT>> &acc1) SYCL_ESIMD_FUNCTION {
+  constexpr bool paired = !kSingleProjection<DEC, NT>;
   const SbChunks ch = DOWN ? iq_sb_live_chunks(b0 + HB, k_lo, k_hi) : SbChunks{0, kInt8ChunksPerSb};
   if (!ch.any()) return;
   const int index = b0 + HB;
@@ -600,12 +637,24 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
     MxPanel p0{}, p1{};
     if (w0.packed) {
       p0 = mx_panel(w0, row_bytes, index);
-      p1 = mx_panel(w1, row_bytes, index);
+      if constexpr (paired) p1 = mx_panel(w1, row_bytes, index);
     }
 #pragma unroll 1
     for (int j = ch.lo; j < ch.hi; ++j) {
       auto lo = iq_chunk_mx(w0, p0, row_bytes, index, j, lut);
-      auto hi = iq_chunk_mx(w1, p1, row_bytes, index, j, lut);
+      IqChunk hi;
+      if constexpr (paired) hi = iq_chunk_mx(w1, p1, row_bytes, index, j, lut);
+      iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
+    }
+  } else if constexpr (DEC::kType == IqType::iq4_xs) {
+    const auto h0 = iq4xs_header(w0, row_bytes, off);
+    Iq4xsHeader h1;
+    if constexpr (paired) h1 = iq4xs_header(w1, row_bytes, off);
+#pragma unroll 1
+    for (int j = ch.lo; j < ch.hi; ++j) {
+      auto lo = iq4xs_chunk<IqChunk>(w0, row_bytes, off, j, h0);
+      IqChunk hi;
+      if constexpr (paired) hi = iq4xs_chunk<IqChunk>(w1, row_bytes, off, j, h1);
       iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
     }
   } else if constexpr (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s) {
@@ -614,18 +663,21 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
         const int first = w0.p[0], groups = row_bytes == 132u ? 9 : 18;
         const int header = row_bytes == 132u ? 6 : 8;
         const auto d0 = iq_dp_scales(w0, row_bytes, 2 + 2 * index);
-        const auto d1 = iq_dp_scales(w1, row_bytes, 2 + 2 * index);
+        simd<float, 8> d1;
+        if constexpr (paired) d1 = iq_dp_scales(w1, row_bytes, 2 + 2 * index);
 #pragma unroll 1
         for (int j = ch.lo; j < ch.hi; ++j) {
           const int g = index * 8 + j - first;
           if (g < 0 || g >= groups) continue;
           if constexpr (DEC::kType == IqType::q3_k) {
             auto lo = iq_compact_q3k(w0, row_bytes, header, g, d0);
-            auto hi = iq_compact_q3k(w1, row_bytes, header, g, d1);
+            IqChunk hi;
+            if constexpr (paired) hi = iq_compact_q3k(w1, row_bytes, header, g, d1);
             iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
           } else {
             auto lo = iq_compact_iq3s(w0, row_bytes, header, g, d0);
-            auto hi = iq_compact_iq3s(w1, row_bytes, header, g, d1);
+            IqChunk hi;
+            if constexpr (paired) hi = iq_compact_iq3s(w1, row_bytes, header, g, d1);
             iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
           }
         }
@@ -635,38 +687,45 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
     if constexpr (DEC::kType == IqType::q3_k) {
       constexpr bool mis2 = ((HB * DEC::BX) & 2) != 0;
       const auto hm0 = iq_dp_load8<mis2, ODD>(w0, row_bytes, off);
-      const auto hm1 = iq_dp_load8<mis2, ODD>(w1, row_bytes, off);
+      simd<uint32_t, 64> hm1;
+      if constexpr (paired) hm1 = iq_dp_load8<mis2, ODD>(w1, row_bytes, off);
       const auto d0 = iq_dp_scales(w0, row_bytes, off + DecQ3k::kD);
-      const auto d1 = iq_dp_scales(w1, row_bytes, off + DecQ3k::kD);
+      simd<float, 8> d1;
+      if constexpr (paired) d1 = iq_dp_scales(w1, row_bytes, off + DecQ3k::kD);
       simd<uint32_t, 64> qs0, qs1;
 #pragma unroll 1
       for (int j = ch.lo; j < ch.hi; ++j) {
         if (j == ch.lo || j == 4) {
           const size_t qs = off + DecQ3k::kQs + 32 * (j / 4);
           qs0 = iq_dp_load8<mis2, ODD>(w0, row_bytes, qs);
-          qs1 = iq_dp_load8<mis2, ODD>(w1, row_bytes, qs);
+          if constexpr (paired) qs1 = iq_dp_load8<mis2, ODD>(w1, row_bytes, qs);
         }
         auto lo = iq_chunk_q3k(w0, row_bytes, off, j, d0, hm0, qs0);
-        auto hi = iq_chunk_q3k(w1, row_bytes, off, j, d1, hm1, qs1);
+        IqChunk hi;
+        if constexpr (paired) hi = iq_chunk_q3k(w1, row_bytes, off, j, d1, hm1, qs1);
         iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
       }
     } else {
       const auto d0 = iq_dp_scales(w0, row_bytes, off);
-      const auto d1 = iq_dp_scales(w1, row_bytes, off);
+      simd<float, 8> d1;
+      if constexpr (paired) d1 = iq_dp_scales(w1, row_bytes, off);
 #pragma unroll 1
       for (int j = ch.lo; j < ch.hi; ++j) {
         auto lo = iq_chunk_iq3s<HB, ODD>(w0, row_bytes, off, j, d0);
-        auto hi = iq_chunk_iq3s<HB, ODD>(w1, row_bytes, off, j, d1);
+        IqChunk hi;
+        if constexpr (paired) hi = iq_chunk_iq3s<HB, ODD>(w1, row_bytes, off, j, d1);
         iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
       }
     }
   } else if constexpr (DEC::kType == IqType::iq3_xxs) {
     const auto d0 = iq_dp_scales(w0, row_bytes, off);
-    const auto d1 = iq_dp_scales(w1, row_bytes, off);
+    simd<float, 8> d1;
+    if constexpr (paired) d1 = iq_dp_scales(w1, row_bytes, off);
 #pragma unroll 1
     for (int j = ch.lo; j < ch.hi; ++j) {
       auto lo = iq_chunk_iq3xxs<HB, ODD>(w0, row_bytes, off, j, d0);
-      auto hi = iq_chunk_iq3xxs<HB, ODD>(w1, row_bytes, off, j, d1);
+      IqChunk hi;
+      if constexpr (paired) hi = iq_chunk_iq3xxs<HB, ODD>(w1, row_bytes, off, j, d1);
       iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
     }
   } else if constexpr (DEC::kType == IqType::q4_k || DEC::kType == IqType::q6_k) {
@@ -674,11 +733,13 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
     for (int j = ch.lo; j < ch.hi; ++j) {
       if constexpr (DEC::kType == IqType::q4_k) {
         auto lo = iq_chunk_q4k(w0, row_bytes, off, j);
-        auto hi = iq_chunk_q4k(w1, row_bytes, off, j);
+        IqChunk hi;
+        if constexpr (paired) hi = iq_chunk_q4k(w1, row_bytes, off, j);
         iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
       } else {
         auto lo = iq_chunk_q6k<HB, ODD>(w0, row_bytes, off, j);
-        auto hi = iq_chunk_q6k<HB, ODD>(w1, row_bytes, off, j);
+        IqChunk hi;
+        if constexpr (paired) hi = iq_chunk_q6k<HB, ODD>(w1, row_bytes, off, j);
         iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
       }
     }
@@ -688,137 +749,202 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
   }
 }
 
+// Keep the same BF16 rounding point as the staged combine. Only a row
+// with one listed pick can have a single writer per output element.
+template <int Width>
+inline void iq_store_down(const IqDpArgs &a, int pos, int cb, simd<bf16, Width> v) SYCL_ESIMD_FUNCTION {
+  if (a.direct_y) {
+    const int pick = a.single[pos];
+    if (pick >= 0) {
+      float *dst = a.direct_y + static_cast<size_t>(a.rowmap[pos]) * a.out_ld + cb;
+      simd<float, Width> prior(0.f);
+      if (a.accumulate) prior = esimd::block_load<float, Width>(dst);
+      const simd<float, Width> value = v;
+      const simd<float, Width> sum = value * a.topw[pick] + prior;
+      esimd::block_store<float, Width>(dst, sum);
+      return;
+    }
+  }
+  auto *dst = reinterpret_cast<uint32_t *>(a.out + static_cast<size_t>(pos) * a.out_ld + cb);
+  esimd::block_store<uint32_t, Width / 2>(dst, v.template bit_cast_view<uint32_t>().read());
+}
+
+// For a hot strip, the upper half of the work-group supplies the up
+// projection through a separate 4 KiB region of the retired B buffer.
+template <bool DOWN, bool SINGLE, int Tiles>
+inline void iq_dp_finish(const IqDpArgs &a, int p0, int n, int cb, int tile, int ti, int j,
+                         simd<float, Tiles * 128> &acc0, simd<float, Tiles * 128> &acc1) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int t = 0; t < Tiles; ++t) {
+    if (t * 16 >= n) break;
+    simd<bf16, 128> y0 = acc0.template select<128, 1>(t * 128);
+    if constexpr (DOWN) {
+      simd<bf16, 128> y1;
+      if constexpr (!SINGLE) y1 = acc1.template select<128, 1>(t * 128);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        if (t * 16 + r >= n) break;
+        simd<bf16, SINGLE ? 8 : 16> v;
+        v.template select<8, 1>(0) = y0.template select<8, 16>(r);
+        if constexpr (!SINGLE) v.template select<8, 1>(8) = y1.template select<8, 16>(r);
+        iq_store_down<SINGLE ? 8 : 16>(a, p0 + t * 16 + r, cb, v);
+      }
+    } else {
+      if constexpr (SINGLE) {
+        if (j >= ti)
+          esimd::slm_block_store<uint32_t, 64>(4096u + (j - ti) * 256u, y0.template bit_cast_view<uint32_t>().read());
+        esimd::barrier();
+      }
+      if (j < ti && cb < a.inter_c) {
+        simd<bf16, 128> y1;
+        if constexpr (SINGLE) {
+          auto raw = esimd::slm_block_load<uint32_t, 64>(4096u + j * 256u);
+          y1 = raw.template bit_cast_view<bf16>();
+        } else {
+          y1 = acc1.template select<128, 1>(t * 128);
+        }
+        simd<float, 128> gb = y0, ub = y1;
+        if (a.clamp > 0.f) {
+          gb = esimd::min<float>(gb, simd<float, 128>(a.clamp));
+          ub = esimd::max<float>(esimd::min<float>(ub, simd<float, 128>(a.clamp)), simd<float, 128>(-a.clamp));
+        }
+        simd<bf16, 128> hv = gb * esimd::inv(simd<float, 128>(1.f) + esimd::exp(-gb)) * ub;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+          if (t * 16 + r < n) {
+            simd<bf16, 8> v = hv.template select<8, 16>(r);
+            esimd::slm_block_store<uint32_t, 4>(static_cast<uint32_t>((r * 128 + j * 8) * 2),
+                                                v.template bit_cast_view<uint32_t>().read());
+          }
+        }
+      }
+      esimd::barrier();
+      const int tile_col0 = tile * ti * 8;
+      const int cols = a.inter_c - tile_col0;
+      const int groups = (cols < ti * 8 ? cols : ti * 8) / 32;
+      // Assign whole K32 records. With 12 items, 16 rows x 3 groups
+      // divide evenly, including the last four rows of every tile.
+      for (int i = j; i < 16 * groups; i += (SINGLE ? 2 * ti : ti)) {
+        const int r = i & 15, g = i / 16;
+        const int row = t * 16 + r;
+        if (row >= n) continue;
+        const simd<float, 32> vf = simd<bf16, 32>(esimd::slm_block_load<bf16, 32>((r * 128 + g * 32) * 2u));
+        simd<int32_t, 8> q8;
+        float d1;
+        if (a.dn_il) iq_quant32_esimd<true>(vf, q8, d1);
+        else iq_quant32_esimd<false>(vf, q8, d1);
+        auto *dst_row = reinterpret_cast<uint32_t *>(a.out + static_cast<size_t>(p0 + row) * a.out_ld + a.hoff);
+        auto *dst = dst_row + (tile_col0 / 32 + g) * kInt8CompactWords;
+        constexpr auto align4 = esimd::properties{esimd::alignment<4>};
+        esimd::block_store<uint32_t, 8>(dst, q8.template bit_cast_view<uint32_t>().read(), align4);
+        dst[8] = sycl::bit_cast<uint32_t>(d1);
+      }
+      esimd::barrier();
+    }
+  }
+}
+
 template <typename DEC, bool DOWN, int NT, bool ODD>
-sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles, int slices) {
-  constexpr int P = DEC::BX % 4 ? 2 : 1;  // super-blocks per step (b0 even: its first byte is dword-aligned)
-  constexpr int kMine = (NT * 16 + kTi - 1) / kTi;
-  static_assert(NT <= 4, "limit both FP32 accumulators to 64 GRFs total");
+sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles, int slices, bool adaptive = false) {
+  constexpr int P = DEC::BX % 4 ? 2 : 1;
+  constexpr bool single = kSingleProjection<DEC, NT>;
+  constexpr int min_items = (DOWN ? 16 : 12) * (single ? 2 : 1);
+  constexpr int kMine = (NT * 16 + min_items - 1) / min_items;
+  static_assert(2 * kBank<DEC, NT> * sizeof(float) <= 64 * 64);
   constexpr uint32_t kBuf = NT * kInt8SbTileStride;
   constexpr uint32_t kTab = DEC::kTableBytes;
-  constexpr uint32_t kSlmRaw = kTab + 2u * kBuf;
-  constexpr uint32_t kSlmBytes = kSlmRaw < 4096u ? 4096u : kSlmRaw;
-  static_assert(kSlmBytes <= 65536u, "moe_iq_rows SLM exceeds 64 KiB hardware limit");
+  constexpr uint32_t kSlmBytes = kTab + (single ? 1u : 2u) * kBuf;
+  static_assert(kSlmBytes <= 65536u && kSlmBytes >= 8192u);
   static_assert(P * DEC::BX % 4 == 0, "a step must be whole dwords");
   static_assert(!ODD || P == 2, "ODD requires blocks of 4 k + 2 bytes");
+  const int ti = DOWN ? 16 : iq_gate_threads(a.inter_c);
+  const int items = ti * (single ? 2 : 1);
+  const size_t wg = static_cast<size_t>(items);
+  // A sorted list has boundaries [0, n1, n1+n2, total]. Keep the
+  // work-group count bounded without reading the counts on the host.
+  const bool sorted = a.bins && adaptive;
+  const int limit = DOWN ? 32 : 128;
+  const int groups = sorted && nl > limit ? limit : nl;
+  constexpr int start_idx = NT == 2 ? 1 : 2;
+  constexpr int end_idx = NT == 1 ? 1 : NT == 2 ? 2 : 0;
   return q.parallel_for<IqDpK<DEC, DOWN, NT, ODD>>(
-      sycl::nd_range<3>({static_cast<size_t>(nl), static_cast<size_t>(slices), static_cast<size_t>(tiles) * kTi}, {1, 1, kTi}),
+      sycl::nd_range<3>({static_cast<size_t>(groups), static_cast<size_t>(slices), static_cast<size_t>(tiles) * wg}, {1, 1, wg}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
-        const int u = static_cast<int>(it.get_group(0)), first = static_cast<int>(it.get_group(1)) * NT * 16;
+        const int id = static_cast<int>(it.get_group(0)), first = static_cast<int>(it.get_group(1)) * NT * 16;
         const int tile = static_cast<int>(it.get_group(2)), j = static_cast<int>(it.get_local_id(2));
-        if (u >= a.lst_n[0]) return;  // the whole work-group
-        const simd<int32_t, 4> lp = esimd::block_load<int32_t, 4>(a.lst + static_cast<size_t>(u) * 4);
-        const int e = lp[0], p0 = static_cast<int>(lp[1]) + first, left = static_cast<int>(lp[2]) - first;
-        const int n = left < NT * 16 ? left : NT * 16;
-        const uint8_t *blob = a.blobs[e];
-        if (!blob || n <= 0) return;  // the other pass of a split call (null blob); uniform per work-group
-        // the staged rows of this thread
-        const bf16 *rp[kMine];
+        const int begin = sorted && NT != 1 ? a.lst_n[start_idx] : 0;
+        const int end = a.lst_n[sorted ? end_idx : 0];
+        for (int u = begin + id; u < end && u < nl; u += groups) {
+          const simd<int32_t, 4> lp = esimd::block_load<int32_t, 4>(a.lst + static_cast<size_t>(u) * 4);
+          if (adaptive && !sorted && iq_dp_nt_for_rows(lp[2]) != NT) continue;
+          const int e = lp[0], p0 = static_cast<int>(lp[1]) + first, left = static_cast<int>(lp[2]) - first;
+          const int n = left < NT * 16 ? left : NT * 16;
+          const uint8_t *blob = a.blobs[e];
+          if (!blob || n <= 0) continue;
+          const bf16 *rp[kMine]{};
 #pragma unroll
-        for (int i = 0; i < kMine; ++i) {
-          const int r = j + i * kTi;
-          if (r >= n) break;
-          const int pos = p0 + r;
-          const int xr = DOWN ? pos : a.rowmap[pos];
-          rp[i] = a.src + static_cast<size_t>(xr) * a.src_ld;
-        }
-        // this thread's 16 weight rows: gate_up 8 gate + 8 up rows of h columns cb..cb+7; down rows cb..cb+15
-        const int cb = (tile * kTi + j) * (DOWN ? 16 : 8);
-        // The final TP8 gate tile has only 32 columns. Its inactive threads
-        // still stage B and participate in every work-group barrier.
-        const bool live = DOWN || cb < a.inter_c;
-        const auto w0 = iq_tile<DEC>(blob + a.off0, live ? cb : 0, a.row_bytes, 0, a.packed);
-        const auto w1 = iq_tile<DEC>(blob + (DOWN ? a.off0 : a.off1), live ? cb + (DOWN ? 8 : 0) : 0, a.row_bytes, 0, a.packed);
-        std::conditional_t<kDirectChunkDec<DEC>, EmptyIqCtx, IqCtx> c;
-        if constexpr (!kDirectChunkDec<DEC>) c = iq_ctx<DEC::kIL>();
-        simd<float, NT * 128> acc0(0.f), acc1(0.f);  // [tile][weight row m][list row]: rows 0-7, rows 8-15
-        const int NB = (a.K + kQK - 1) / kQK;
-        iq_dp_stage<DEC::kIL, NT, DOWN>(rp, j, 0, kTab, n, a.k_lo, a.k_hi, a.prequant);
-        if constexpr (kTab) iq_slm_table<DEC>(j, kTi);  // includes the first B barrier
-        else esimd::barrier();
-        for (int b0 = 0; b0 < NB; b0 += P) {
-          const uint32_t sb0 = kTab + (b0 & 1) * kBuf, sb1 = kTab + ((b0 + 1) & 1) * kBuf;
-          if (b0 + 1 < NB) iq_dp_stage<DEC::kIL, NT, DOWN>(rp, j, b0 + 1, sb1, n, a.k_lo, a.k_hi, a.prequant);
-          if (live) iq_dp_sb<DEC, 0, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb0, n, a.k_lo, a.k_hi, c, acc0, acc1);
-          esimd::barrier();  // super-block b0's SLM reads are done and b0 + 1 is staged
-          if constexpr (P == 2) {
-            if (b0 + 1 < NB) {  // DeepSeek's down: NB 5, the last pair has one super-block (uniform)
-              if (b0 + 2 < NB) iq_dp_stage<DEC::kIL, NT, DOWN>(rp, j, b0 + 2, sb0, n, a.k_lo, a.k_hi, a.prequant);
-              if (live) iq_dp_sb<DEC, 1, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb1, n, a.k_lo, a.k_hi, c, acc0, acc1);
+          for (int i = 0; i < kMine; ++i) {
+            const int r = j + i * items;
+            if (r >= n) break;
+            const int pos = p0 + r;
+            const int xr = DOWN ? pos : a.rowmap[pos];
+            rp[i] = a.src + static_cast<size_t>(xr) * a.src_ld;
+          }
+          const bool up = single && !DOWN && j >= ti;
+          const int cb = DOWN ? tile * 256 + j * (single ? 8 : 16) : (tile * ti + (up ? j - ti : j)) * 8;
+          const bool live = DOWN || cb < a.inter_c;
+          const auto w0 = iq_tile<DEC>(blob + (up ? a.off1 : a.off0), live ? cb : 0, a.row_bytes, 0, a.packed);
+          IqTile w1{};
+          if constexpr (!single)
+            w1 = iq_tile<DEC>(blob + (DOWN ? a.off0 : a.off1), live ? cb + (DOWN ? 8 : 0) : 0, a.row_bytes, 0, a.packed);
+          std::conditional_t<kDirectChunkDec<DEC>, EmptyIqCtx, IqCtx> c;
+          if constexpr (!kDirectChunkDec<DEC>) c = iq_ctx<DEC::kIL>();
+          simd<float, kBank<DEC, NT>> acc0(0.f), acc1(0.f);
+          const int NB = (a.K + kQK - 1) / kQK;
+          if constexpr (!single) iq_dp_stage<DEC::kIL, DOWN>(rp, j, items, 0, kTab, n, a.k_lo, a.k_hi, a.prequant);
+          if constexpr (kTab) iq_slm_table<DEC, !single>(j, items);
+          else if constexpr (!single) esimd::barrier();
+          for (int b0 = 0; b0 < NB; b0 += P) {
+            const uint32_t sb0 = kTab + (single ? 0 : (b0 & 1) * kBuf);
+            const uint32_t sb1 = kTab + (single ? 0 : ((b0 + 1) & 1) * kBuf);
+            if constexpr (single) {
+              iq_dp_stage<DEC::kIL, DOWN>(rp, j, items, b0, sb0, n, a.k_lo, a.k_hi, a.prequant);
               esimd::barrier();
+            } else if (b0 + 1 < NB) {
+              iq_dp_stage<DEC::kIL, DOWN>(rp, j, items, b0 + 1, sb1, n, a.k_lo, a.k_hi, a.prequant);
             }
-          }
-        }
-        // C [m][list row] -> out rows p0 + t * 16 + row
-        if constexpr (DOWN) {
-#pragma unroll
-          for (int t = 0; t < NT; ++t) {
-            if (t * 16 >= n) break;
-            simd<bf16, 128> y0 = acc0.template select<128, 1>(t * 128), y1 = acc1.template select<128, 1>(t * 128);
-#pragma unroll
-            for (int r = 0; r < 16; ++r) {
-              simd<bf16, 16> v;
-              v.template select<8, 1>(0) = y0.template select<8, 16>(r);
-              v.template select<8, 1>(8) = y1.template select<8, 16>(r);
-              if (t * 16 + r < n)
-                esimd::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(a.out + static_cast<size_t>(p0 + t * 16 + r) * a.out_ld + cb),
-                                                v.template bit_cast_view<uint32_t>().read());
-            }
-          }
-        } else {
-          // Fused SwiGLU -> INT8 + fp32 scale directly into sc.h (36 B per live K32 group).
-          // All kTi threads stay active for the SLM transpose barriers (even on partial TP8 tile 2).
-          const int tile_col0 = tile * (kTi * 8);
-          const int tile_live_cols = a.inter_c - tile_col0 < (kTi * 8) ? a.inter_c - tile_col0 : (kTi * 8);
-          const int tile_groups = tile_live_cols / kInt8DpasK;
-#pragma unroll
-          for (int t = 0; t < NT; ++t) {
-            if (t * 16 >= n) break;
-            if (live) {
-              simd<float, 128> gb = simd<bf16, 128>(acc0.template select<128, 1>(t * 128));
-              simd<float, 128> ub = simd<bf16, 128>(acc1.template select<128, 1>(t * 128));
-              if (a.clamp > 0.f) {
-                gb = esimd::min<float>(gb, simd<float, 128>(a.clamp));
-                ub = esimd::max<float>(esimd::min<float>(ub, simd<float, 128>(a.clamp)), simd<float, 128>(-a.clamp));
-              }
-              simd<bf16, 128> hv = gb * esimd::inv(simd<float, 128>(1.f) + esimd::exp(-gb)) * ub;
-#pragma unroll
-              for (int r = 0; r < 16; ++r) {
-                if (t * 16 + r < n) {
-                  simd<bf16, 8> v = hv.template select<8, 16>(r);
-                  esimd::slm_block_store<uint32_t, 4>(static_cast<uint32_t>((r * 128 + j * 8) * 2),
-                                                      v.template bit_cast_view<uint32_t>().read());
+            if (live) iq_dp_sb<DEC, 0, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb0, n, a.k_lo, a.k_hi, c, acc0, acc1);
+            esimd::barrier();
+            if constexpr (P == 2) {
+              if (b0 + 1 < NB) {
+                if constexpr (single) {
+                  iq_dp_stage<DEC::kIL, DOWN>(rp, j, items, b0 + 1, sb1, n, a.k_lo, a.k_hi, a.prequant);
+                  esimd::barrier();
+                } else if (b0 + 2 < NB) {
+                  iq_dp_stage<DEC::kIL, DOWN>(rp, j, items, b0 + 2, sb0, n, a.k_lo, a.k_hi, a.prequant);
                 }
+                if (live) iq_dp_sb<DEC, 1, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb1, n, a.k_lo, a.k_hi, c, acc0, acc1);
+                esimd::barrier();
               }
             }
-            esimd::barrier();
-            const int r_abs = t * 16 + j;
-            if (r_abs < n) {
-              auto *dst_row = reinterpret_cast<uint32_t *>(a.out + static_cast<size_t>(p0 + r_abs) * a.out_ld + a.hoff);
-              for (int g = 0; g < tile_groups; ++g) {
-                const simd<float, 32> vf = simd<bf16, 32>(esimd::slm_block_load<bf16, 32>(static_cast<uint32_t>((j * 128 + g * 32) * 2)));
-                simd<int32_t, 8> q8;
-                float d1 = 0.f;
-                if (a.dn_il) iq_quant32_esimd<true>(vf, q8, d1);
-                else iq_quant32_esimd<false>(vf, q8, d1);
-                auto *dst = dst_row + (tile_col0 / 32 + g) * kInt8CompactWords;
-                constexpr auto align4 = esimd::properties{esimd::alignment<4>};
-                esimd::block_store<uint32_t, 8>(dst, q8.template bit_cast_view<uint32_t>().read(), align4);
-                dst[8] = sycl::bit_cast<uint32_t>(d1);
-              }
-            }
-            esimd::barrier();
           }
-          // Standalone list API: tile 0 zeros the pad columns of its staged rows (disjoint from [a.hoff, a.hoff + a.inter_c)).
-          if (a.pad > 0 && tile == 0) {
-#pragma unroll
-            for (int i = 0; i < kMine; ++i) {
-              const int r = j + i * kTi;
-              if (r < n)
+          if constexpr (single) {
+            constexpr int strip = NT / 2, rows = strip * 16;
+            iq_dp_finish<DOWN, true, strip>(a, p0, n, cb, tile, ti, j, acc0, acc0);
+            if (n > rows) iq_dp_finish<DOWN, true, strip>(a, p0 + rows, n - rows, cb, tile, ti, j, acc1, acc1);
+          } else {
+            iq_dp_finish<DOWN, false, NT>(a, p0, n, cb, tile, ti, j, acc0, acc1);
+          }
+          if constexpr (!DOWN) {
+            if (a.pad > 0 && tile == 0) {
+              for (int r = j; r < n; r += items) {
                 for (int z = 0; z < a.pad; z += 32) {
                   const int col = iq_pad_column(z, a.hoff, a.inter_c);
-                  esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t *>(a.out + static_cast<size_t>(p0 + r) * a.out_ld + col), simd<uint32_t, 16>(0u));
+                  auto *dst = a.out + static_cast<size_t>(p0 + r) * a.out_ld + col;
+                  esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t *>(dst), simd<uint32_t, 16>(0u));
                 }
+              }
             }
           }
         }
@@ -831,13 +957,18 @@ sycl::event iq_dp_nt(sycl::queue &q, const IqDpArgs &a, int nl, int tiles, bool 
     throw std::invalid_argument("moe_iq_rows dpas: blocks of 32, 64 or 128 rows");
   if (DEC::kType != IqType::mxfp4 && (a.row_bytes % 4 != 0) != ODD) throw std::invalid_argument("moe_iq_rows dpas: the row size does not fit this kernel (dword rows, or ODD rows of 4 k + 2 bytes)");
   if (!blocks) return iq_dp<DEC, DOWN, 1, ODD>(q, a, nl, tiles, 1);
-  // A full NT=8 pair alone would use 128 GRFs. Split across list rows,
-  // never K, to preserve the exact dot order. Dual-scale Q3_K/Q6_K need
-  // room for a second DPAS result and the masked 16-value operand.
-  if constexpr (DEC::kType != IqType::q3_k && DEC::kType != IqType::q6_k) {
+  if constexpr (kDirectChunkDec<DEC>) {
+    if (blk_rows == 128) return iq_dp<DEC, DOWN, 8, ODD>(q, a, nl, tiles, 1);
+    // Separate kernels let small blocks reserve only 9 or 18 KiB plus
+    // the lookup table. Unsorted standalone lists filter on the device.
+    iq_dp<DEC, DOWN, 1, ODD>(q, a, nl, tiles, 1, true);
+    auto ev = iq_dp<DEC, DOWN, 2, ODD>(q, a, nl, tiles, 1, true);
+    if (blk_rows == 32) return ev;
+    return iq_dp<DEC, DOWN, 4, ODD>(q, a, nl, tiles, 1, true);
+  } else {
     if (blk_rows >= 64) return iq_dp<DEC, DOWN, 4, ODD>(q, a, nl, tiles, blk_rows / 64);
+    return iq_dp<DEC, DOWN, 2, ODD>(q, a, nl, tiles, 1);
   }
-  return iq_dp<DEC, DOWN, 2, ODD>(q, a, nl, tiles, blk_rows / 32);
 }
 
 template <bool DOWN>
@@ -861,6 +992,7 @@ sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_
                                      bool blocks, int blk_rows) {
   const IqBlobLayout &l = w.iq;
   IqDpArgs a{};
+  a.bins = sc.iq_bins;
   a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n, a.rowmap = sc.row;
   a.src = x, a.out = sc.h, a.K = s.hidden, a.src_ld = s.hidden, a.out_ld = l.dn_k();  // h rows: dn_k columns (GLM: inter_c)
   a.packed = l.mx_gu;
@@ -878,14 +1010,16 @@ sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_
   a.dn_il = l.dn == IqType::iq4_xs;
   if (!iq_dp_window_ok(l, s.card))
     throw std::invalid_argument("moe_iq_rows_gate_up_dpas: the card's 32-column groups must fit in the down window");
-  const int tiles = (a.inter_c + kTi * 8 - 1) / (kTi * 8);
+  const int width = iq_gate_threads(a.inter_c) * 8;
+  const int tiles = (a.inter_c + width - 1) / width;
   return iq_dp_dispatch<false>(l.gu, q, a, max_lst, tiles, blocks, blk_rows);
 }
 
 sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks, int blk_rows) {
   const IqBlobLayout &l = w.iq;
   IqDpArgs a{};
-  a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n, a.rowmap = nullptr;
+  a.bins = sc.iq_bins;
+  a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n;
   a.src = sc.h, a.out = sc.y, a.K = l.dn_k(), a.src_ld = l.dn_k(), a.out_ld = s.hidden;  // GLM: dn_k = inter_c
   a.packed = l.mx_dn;
   a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), a.off0 = static_cast<uint32_t>(l.down), a.off1 = 0;
@@ -897,8 +1031,13 @@ sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst
   // The routed dispatch addresses the compact live records consecutively.
   if (sc.iq_x32) a.src_ld = iqk::iq_compact_pitch_bf16(l.inter_c());
   else a.src += a.k_lo;
-  if (s.hidden % (kTi * 16)) throw std::invalid_argument("moe_iq_rows_down_dpas: hidden must be a multiple of 256");
-  const int tiles = s.hidden / (kTi * 16);
+  a.direct_y = sc.iq_direct_y;
+  a.single = sc.iq_single;
+  a.topw = sc.topw;
+  a.rowmap = sc.row;
+  a.accumulate = sc.iq_accumulate;
+  if (s.hidden % 256) throw std::invalid_argument("moe_iq_rows_down_dpas: hidden must be a multiple of 256");
+  const int tiles = s.hidden / 256;
   return iq_dp_dispatch<true>(l.dn, q, a, max_lst, tiles, blocks, blk_rows);
 }
 

@@ -9,8 +9,8 @@
 
 namespace xenithium::kernels::iqk {
 
-// moe_rows reserves iq_h_cols(inter_c) columns per list position. The gate
-// tile and both zero regions must end on 32-column boundaries in that row.
+// Check the logical down window before translating it to compact records.
+// Standalone lists retain the padded BF16 pitch.
 inline bool iq_dp_window_ok(const IqBlobLayout &l, int card) {
   if (card < 0 || card >= l.cards) return false;
   const int width = l.inter_c(), first = l.h_off(card);
@@ -19,6 +19,13 @@ inline bool iq_dp_window_ok(const IqBlobLayout &l, int card) {
 }
 
 inline constexpr int iq_pad_column(int z, int first, int width) { return z < first ? z : z + width; }
+
+// IQ4_XS starts with two little-endian dwords. The first packs d and
+// eight high scale pairs. The second packs eight low scale nibbles.
+template <typename U32>
+inline U32 iq4xs_scale_code(U32 d_hi, U32 lo, int group) {
+  return ((lo >> (4 * group)) & 15u) | ((d_hi >> (12 + 2 * group)) & 48u);
+}
 
 // Scalar in the host parity check, ESIMD vectors in DecIq1s. One delta per 32 weights.
 template <typename U32>
@@ -568,6 +575,43 @@ struct DecIq4xs {
     w = pr.template bit_cast_view<int32_t>();
   }
 };
+
+// Keep the two header words per output row across all live K32 groups.
+struct Iq4xsHeader {
+  simd<uint32_t, 8> d_hi, lo;
+  simd<float, 8> d;
+};
+
+inline Iq4xsHeader iq4xs_header(IqTile w, uint32_t stride, size_t off) SYCL_ESIMD_FUNCTION {
+  const auto *p = reinterpret_cast<const uint32_t *>(w.p + off);
+  const simd<uint32_t, 8> offsets(0, stride);
+  const auto d_hi = esimd::gather<uint32_t, 8>(p, offsets);
+  const auto lo = esimd::gather<uint32_t, 8>(p + 1, offsets);
+  simd<uint16_t, 8> bits = d_hi;
+  const simd<float, 8> d = bits.template bit_cast_view<sycl::half>().read();
+  return {d_hi, lo, d};
+}
+
+// Match iq_quant_v<..., true> pair order. Read only the 16 packed bytes
+// for this K32 group. The nibble table occupies half a Xe2 GRF.
+template <typename Chunk>
+inline Chunk iq4xs_chunk(IqTile w, uint32_t stride, size_t off, int group, const Iq4xsHeader &h) SYCL_ESIMD_FUNCTION {
+  const auto code = iq4xs_scale_code(h.d_hi, h.lo, group);
+  const simd<float, 8> scale = (simd<float, 8>(code) - 32.f) * h.d;
+  simd<int16_t, 16> lut;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) lut[i] = iq::kvalues_iq4nl[i];
+  simd<int8_t, 256> codes;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const auto *p = w.p + static_cast<size_t>(r) * stride + off + iq::kIq4xsQs + 16 * group;
+    auto words = iq_load<4>(reinterpret_cast<const uint32_t *>(p));
+    const simd<uint16_t, 16> q = simd<uint8_t, 16>(words.template bit_cast_view<uint8_t>());
+    codes.template select<16, 2>(r * 32) = lut.iselect(simd<uint16_t, 16>(q & 15u));
+    codes.template select<16, 2>(r * 32 + 1) = lut.iselect(simd<uint16_t, 16>(q >> 4));
+  }
+  return {codes, scale, simd<float, 8>(0.f)};
+}
 
 // Use the same explicit FMA in streamed DP4A and grouped DPAS.
 template <int N>
@@ -1402,13 +1446,15 @@ inline void iq_reg_table(IqCtx &c) SYCL_ESIMD_FUNCTION {
   for (int i = 0; i < NW / 64; ++i) c.tg.template select<64, 1>(64 * i) = esimd::block_load<uint32_t, 64>(t + 64 * i, esimd::properties{esimd::alignment<4>});
 }
 
-template <typename DEC>
+// A caller can defer the barrier if it stages another disjoint SLM
+// region and synchronizes the group before any lookup.
+template <typename DEC, bool Sync = true>
 inline void iq_slm_table(int lid, int items) SYCL_ESIMD_FUNCTION {
   constexpr int TB = DEC::kTableBytes;
   const uint32_t *t = DEC::table32();
   for (int off = lid * 256; off < TB; off += items * 256)
     esimd::slm_block_store<uint32_t, 64>(off, esimd::block_load<uint32_t, 64>(t + off / 4, esimd::properties{esimd::alignment<4>}));
-  esimd::barrier();
+  if constexpr (Sync) esimd::barrier();
 }
 
 }  // namespace xenithium::kernels::iqk

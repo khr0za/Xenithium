@@ -303,15 +303,42 @@ sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *l
 }
 
 // ---- 3: group by expert ---------------------------------------------------------------------------
+// After extracting hot strips, each expert has at most one regular block.
+// Lay out the three NT bins in the same list, with no host count readback.
+inline void iq_regular_block(sycl::nd_item<1> it, int first, int rows, int32_t *blk, int32_t *blk_n) {
+  static_assert(iqk::kInt8HotThreshold <= 65);
+  const int e = static_cast<int>(it.get_local_linear_id());
+  const int nt = rows ? iqk::iq_dp_nt_for_rows(rows) : 0;
+  const auto g = it.get_group();
+  const int one = sycl::exclusive_scan_over_group(g, int(nt == 1), sycl::plus<int>());
+  const int two = sycl::exclusive_scan_over_group(g, int(nt == 2), sycl::plus<int>());
+  const int four = sycl::exclusive_scan_over_group(g, int(nt == 4), sycl::plus<int>());
+  const int end1 = sycl::group_broadcast(g, one + int(nt == 1), kGroupItems - 1);
+  const int end2 = end1 + sycl::group_broadcast(g, two + int(nt == 2), kGroupItems - 1);
+  if (e == kGroupItems - 1) {
+    blk_n[0] = end2 + four + int(nt == 4);
+    blk_n[1] = end1;
+    blk_n[2] = end2;
+  }
+  if (rows) {
+    const int pos = nt == 1 ? one : nt == 2 ? end1 + two : end2 + four;
+    int32_t *bp = blk + static_cast<size_t>(pos) * 4;
+    bp[0] = e;
+    bp[1] = first;
+    bp[2] = rows;
+  }
+}
+
 // tab (moe_rows_picks): a pick whose expert has a null entry is not listed and gets slot -1. nullptr = every pick.
 // blk_rows: the block list's most rows per block (kMoeBlkRows; moe_rows_picks: 32 or 64).
 // eo (moe_rows_picks' expert passes): device [2 E] = each expert's first list position and count. sc.seg null: no segments.
-// hot_split (IQ DPAS): experts with >= 96 rows emit 128-row entries into sc.seg/seg_n and remaining rows into sc.blk/blk_n.
+// hot_split (IQ DPAS): long strips use sc.seg/seg_n and remaining rows use sc.blk/blk_n.
 sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch &sc, const uint8_t *const *tab = nullptr, int blk_rows = kMoeBlkRows,
                   int32_t *eo = nullptr, bool hot_split = false) {
   const int E = s.experts, K = s.topk, A = m * s.topk;
   const int32_t *ids = sc.ids;
   int32_t *slot = sc.slot, *row = sc.row, *seg = sc.seg, *seg_n = sc.seg_n;
+  int32_t *single = sc.iq_single;
   int32_t *blk = sc.blk, *blk_n = sc.blk_n;  // the blocks too, when set
   const bool do_hot = hot_split && seg && seg_n && blk && blk_n;
   return q.submit([&](sycl::handler &h) {
@@ -346,16 +373,7 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
           hp[2] = sycl::min(iqk::kInt8HotBlkRows, c - j * iqk::kInt8HotBlkRows);
         }
         if (i == kGroupItems - 1) seg_n[0] = ho + nh;
-        const int rem = c - hot_rows;
-        const int nb = (rem + blk_rows - 1) / blk_rows;
-        const int bo = sycl::exclusive_scan_over_group(it.get_group(), nb, sycl::plus<int>());
-        for (int j = 0; j < nb; ++j) {
-          int32_t *bp = blk + static_cast<size_t>(bo + j) * 4;
-          bp[0] = i;
-          bp[1] = o + hot_rows + j * blk_rows;
-          bp[2] = sycl::min(blk_rows, rem - j * blk_rows);
-        }
-        if (i == kGroupItems - 1) blk_n[0] = bo + nb;
+        iq_regular_block(it, o + hot_rows, c - hot_rows, blk, blk_n);
       } else {
         if (seg) {
           const int ns = (c + kSeg - 1) / kSeg;
@@ -390,6 +408,22 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
         const int p = off[e] + LA(cur[e]).fetch_add(1);
         row[p] = a / K;
         slot[a] = p;
+      }
+      if (single) {
+        // All picks for a token must be visible before we give a down
+        // work-group exclusive access to that token's FP32 output.
+        sycl::group_barrier(it.get_group());
+        for (int r = i; r < m; r += kGroupItems) {
+          int count = 0, only = -1;
+          for (int a = r * K; a < (r + 1) * K; ++a) {
+            const int p = slot[a];
+            if (p < 0) continue;
+            single[p] = -1;
+            only = a;
+            ++count;
+          }
+          if (count == 1) single[slot[only]] = only;
+        }
       }
     });
   });
@@ -779,6 +813,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
 sycl::event combine_picks(sycl::queue &q, const MoeShape &s, int rows, const MoeRowsScratch &sc, float *yo, bool acc_on, int r0, int r1, const float *sg,
                           int pb = 0, int pn = 0x7fffffff) {
   const int H = s.hidden, K = s.topk, chunks = H / kCombineCols;
+  const bool direct_single = sc.iq_single != nullptr;
   const int32_t *ids = sc.ids, *slot = sc.slot;
   const float *topw = sc.topw, *sy = sc.sy;
   const bf16 *y = sc.y;
@@ -809,6 +844,7 @@ sycl::event combine_picks(sycl::queue &q, const MoeShape &s, int rows, const Moe
         // passes split a row's picks at a list position, which depends on the order of an expert's rows in the list
         // (group's atomics); the chain gives the same bits wherever the split falls.
         const bool sh_on = r >= r0 && r < r1;
+        if (direct_single && n == 1) return;  // down wrote this token, no shared term in this pass
         if (acc_on && n == 0 && !sh_on) return;
         float *o = yo + static_cast<size_t>(r) * H + c0;
         esimd::simd<float, kCombineCols> acc(0.f);
@@ -825,8 +861,22 @@ sycl::event combine_picks(sycl::queue &q, const MoeShape &s, int rows, const Moe
       });
 }
 
+struct IqLaunchCounts {
+  int regular, hot;
+};
+
+IqLaunchCounts iq_launch_counts(int experts, int picks, int blk_rows, bool split) {
+  const int regular = experts + picks / blk_rows;
+  if (!split) return {regular, 0};
+  // Each expert contributes floor((count + 63) / 128) hot entries.
+  // At most 64 rows per expert remain for regular blocks.
+  constexpr int threshold = iqk::kInt8HotThreshold, strip = iqk::kInt8HotBlkRows;
+  const int hot = std::min(picks / threshold, (picks + experts * (strip - threshold)) / strip);
+  return {experts, hot};
+}
+
 // Expert passes: the blocks (<= blk_rows positions of one expert) of list positions [pb, pb + pn), positions relative to pb.
-// When hot_blk / hot_blk_n are set (IQ DPAS), experts with >= 96 rows emit 128-row hot blocks into hot_blk/hot_blk_n.
+// When hot_blk / hot_blk_n are set (IQ DPAS), group long strips into hot blocks.
 sycl::event pass_blocks(sycl::queue &q, const MoeShape &s, const int32_t *eo, int pb, int pn, int blk_rows, int32_t *blk, int32_t *blk_n,
                         int32_t *hot_blk = nullptr, int32_t *hot_blk_n = nullptr) {
   const int E = s.experts;
@@ -840,10 +890,9 @@ sycl::event pass_blocks(sycl::queue &q, const MoeShape &s, const int32_t *eo, in
       b = sycl::max(a, b);
     }
     const int cnt = b - a;
-    int hot_rows = 0;
     if (do_hot) {
       const int nh = iqk::iq_hot_blocks(cnt);
-      hot_rows = sycl::min(cnt, nh * iqk::kInt8HotBlkRows);
+      const int hot_rows = sycl::min(cnt, nh * iqk::kInt8HotBlkRows);
       const int ho = sycl::exclusive_scan_over_group(it.get_group(), nh, sycl::plus<int>());
       for (int j = 0; j < nh; ++j) {
         int32_t *hp = hot_blk + static_cast<size_t>(ho + j) * 4;
@@ -852,15 +901,16 @@ sycl::event pass_blocks(sycl::queue &q, const MoeShape &s, const int32_t *eo, in
         hp[2] = sycl::min(iqk::kInt8HotBlkRows, cnt - j * iqk::kInt8HotBlkRows);
       }
       if (i == kGroupItems - 1) hot_blk_n[0] = ho + nh;
+      iq_regular_block(it, a - pb + hot_rows, cnt - hot_rows, blk, blk_n);
+      return;
     }
-    const int rem = cnt - hot_rows;
-    const int nb = (rem + blk_rows - 1) / blk_rows;
+    const int nb = (cnt + blk_rows - 1) / blk_rows;
     const int bo = sycl::exclusive_scan_over_group(it.get_group(), nb, sycl::plus<int>());
     for (int j = 0; j < nb; ++j) {
       int32_t *bp = blk + static_cast<size_t>(bo + j) * 4;
       bp[0] = i;
-      bp[1] = a - pb + hot_rows + j * blk_rows;
-      bp[2] = sycl::min(blk_rows, rem - j * blk_rows);
+      bp[1] = a - pb + j * blk_rows;
+      bp[2] = sycl::min(blk_rows, cnt - j * blk_rows);
     }
     if (i == kGroupItems - 1) blk_n[0] = bo + nb;
   });
@@ -912,7 +962,13 @@ MoeRowsSizes moe_rows_sizes(const MoeShape &s, int rows_max, int router_n) {
   z.sg = R;
   z.row = A;
   z.seg = static_cast<size_t>(moe_rows_max_segs(s, rows_max)) * 4;
-  z.h = A * (s.iq ? iq_h_cols(s.inter_local()) : s.inter_local());  // IQ: dn_k columns (DeepSeek 1,280; GLM inter_c)
+  const int ic = s.inter_local();
+  // Unaligned IQ shards formerly reserved full down super-blocks. Both
+  // routed DPAS paths prequantize x and write only live K32 records. Keep
+  // aligned rows large enough for callers that alternate DPAS and DP4A.
+  const bool compact = s.iq && ic % 256 && ic % 32 == 0 && s.hidden % 256 == 0 &&
+                       util::env_text("XEN_IQ_ROWS") != "dp4a";
+  z.h = A * (compact ? iqk::iq_compact_pitch_bf16(ic) : s.iq ? iq_h_cols(ic) : ic);
   z.y = A * s.hidden;
   z.sgu = Rs * 2 * s.shared_w();
   z.sh = Rs * s.shared_w();
@@ -1167,12 +1223,12 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
   if (m < 0 || pass_rows < 1 || !w.blobs || !ids || !topw || !y || (m > 0 && !x)) throw std::invalid_argument("moe_rows_picks: arguments");
   if (!sc.slot || !sc.row || !sc.seg || !sc.seg_n || !sc.h || !sc.y) throw std::invalid_argument("moe_rows_picks: scratch");
   if (shared_gate && (!sc.sgu || !sc.sh || !sc.sy || s.shared_inter <= 0 || s.shared_inter % kW)) throw std::invalid_argument("moe_rows_picks: the shared expert's scratch");
-  // At 64 rows per block, hot and regular entries now use identical work-groups.
-  // Keep a single list then, saving one gate/up and one down launch.
+  // Keep large expert strips in the hot list even for 64-row regular blocks.
   const bool xpass = sc.pk_slot && sc.pk_row && sc.pk_eo;
   const int eff_m = xpass ? m : std::min(m, pass_rows);
   const long list_rows = static_cast<long>(eff_m) * s.topk;
-  const int want = (eff_m >= 1024 || list_rows >= 64L * s.experts) ? 64 : kMoeBlkRows;
+  const bool adaptive = s.iq && eff_m > kMoeBlkRows && (xpass || util::env_text("XEN_IQ_ROWS") != "dp4a");
+  const int want = (adaptive || eff_m >= 1024 || list_rows >= 64L * s.experts) ? 64 : kMoeBlkRows;
   const int blk_rows = s.iq && sc.blk && sc.blk_n && want == 64 ? 64 : kMoeBlkRows;
   MoeEvents ev;
   // The shared term. With all the weights on every card: the whole expert on the card's own rows [m c / cards,
@@ -1214,22 +1270,21 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     g.slot = sc.pk_slot, g.row = sc.pk_row, g.seg = nullptr, g.seg_n = nullptr, g.blk = nullptr, g.blk_n = nullptr;
     ev.route = ev.router = group(q, s, m, g, w.blobs, blk_rows, sc.pk_eo);
     const int cap = pass_rows * K, passes = (m * K + cap - 1) / cap, max_blks = moe_rows_max_blks(s, pass_rows);
-    const int max_segs_pass = moe_rows_max_segs(s, pass_rows);
     MoeRowsScratch prepared = sc;
     if (s.iq && passes == 1) prepare_iq_rows(q, s, m, x, w.iq.gu, prepared, sc.y);
     else if (s.iq) prepare_iq_rows(q, s, m, x, w.iq.gu, prepared, sc.sy);
     for (int p = 0; p < std::max(passes, 1); ++p) {
       const int pass_picks = std::min(cap, m * K - p * cap);
-      const bool hot_split = s.iq && blk_rows < 64 && sc.seg && sc.seg_n && m >= iqk::kInt8HotThreshold &&
+      const bool hot_split = s.iq && blk_rows == 64 && sc.seg && sc.seg_n && m >= iqk::kInt8HotThreshold &&
                              pass_picks >= iqk::kInt8HotThreshold;
       pass_blocks(q, s, sc.pk_eo, p * cap, cap, blk_rows, sc.blk, sc.blk_n, hot_split ? sc.seg : nullptr,
                   hot_split ? sc.seg_n : nullptr);
       MoeRowsScratch sp = prepared;
       sp.row = sc.pk_row + static_cast<size_t>(p) * cap;  // list position (relative to the pass) -> row
       if (s.iq) {
-        const int launch_blks = std::min(max_blks, s.experts + pass_picks / blk_rows);
-        const int max_hot = hot_split ? std::min(max_segs_pass, std::max(1, pass_picks / iqk::kInt8HotThreshold)) : 0;
+        const auto [launch_blks, max_hot] = iq_launch_counts(s.experts, pass_picks, blk_rows, hot_split);
         MoeRowsScratch hsp = sp;
+        sp.iq_bins = hot_split;
         hsp.blk = sc.seg;
         hsp.blk_n = sc.seg_n;
         ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, launch_blks, x, w, sp, true, blk_rows);
@@ -1253,16 +1308,23 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     const bf16 *xp = x + static_cast<size_t>(r0) * s.hidden;
     const int max_segs = moe_rows_max_segs(s, mp), max_blks = moe_rows_max_blks(s, mp);
     const bool use_dpas = direct || blk_rows != kMoeBlkRows;
-    const bool hot_split = use_dpas && blk_rows < 64 && sp.seg && sp.seg_n && mp >= iqk::kInt8HotThreshold;
+    const bool hot_split = blk_rows == 64 && sp.seg && sp.seg_n && mp >= iqk::kInt8HotThreshold;
+    // Streaming cold pieces often have just one listed pick per token.
+    // Only row passes see every pick for a token and leave pk_row idle.
+    if (direct && !shared_gate && (accumulate || K == 1)) {
+      sp.iq_direct_y = y + static_cast<size_t>(r0) * s.hidden;
+      sp.iq_single = sc.pk_row;
+      sp.iq_accumulate = accumulate;
+    }
     if (use_dpas && !hot_split) sp.seg = nullptr;
     ev.route = group(q, s, mp, sp, w.blobs, blk_rows, nullptr, hot_split);
     if (r0 == 0) ev.router = ev.route;  // the call's first launch
     if (s.iq && (use_dpas || util::env_text("XEN_IQ_ROWS") != "dp4a"))
       prepare_iq_rows(q, s, mp, xp, w.iq.gu, sp, sc.y);
     if (use_dpas) {  // (fewer blocks than max_blks: the rest return at once)
-      const int launch_blks = std::min(max_blks, s.experts + (mp * K) / blk_rows);
-      const int max_hot = hot_split ? std::min(max_segs, std::max(1, (mp * K) / iqk::kInt8HotThreshold)) : 0;
+      const auto [launch_blks, max_hot] = iq_launch_counts(s.experts, mp * K, blk_rows, hot_split);
       MoeRowsScratch hsp = sp;
+      sp.iq_bins = hot_split;
       hsp.blk = sp.seg;
       hsp.blk_n = sp.seg_n;
       ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, launch_blks, xp, w, sp, true, blk_rows);
