@@ -1568,10 +1568,11 @@ void test_p5c_prefill_10k_parity() {
     expect(bit_exact, "GPU IQ4_NL Engram decode (w0+w1 144 B layout) bit-exact vs engram_decode_row_bf16 (64 rows)");
   }
 
-  // 6d. W8A8 block-diagonal csa_woa_batch_esimd mirror (to_s8_operand + s8 DPAS + 128-k group scales) on hgn=2,4.
+  // 6d. W8A8 block-diagonal csa_woa_batch_esimd mirror (to_s8_operand + s8 DPAS + 128-k group scales) on hgn=1,2,4.
   {
-    constexpr int kB = 64, kK = 256, kN = 64;
-    for (int hgn : {2, 4}) {
+    constexpr int kB = 53, kK = 256, kN = 64;
+    constexpr int kLds = (kB + 15) / 16 * 16;
+    for (int hgn : {1, 2, 4}) {
       std::vector<float> ol(static_cast<size_t>(kB) * hgn * kK);
       for (float &v : ol) v = bf16_round(nd(rng));
       std::vector<int8_t> codes(static_cast<size_t>(hgn * kN) * kK);
@@ -1583,10 +1584,12 @@ void test_p5c_prefill_10k_parity() {
 
       const int ntiles = (hgn * kN) / 16, tpg = kN / 16, groups = kK / 128;
       std::vector<float> got(static_cast<size_t>(kB) * hgn * kN, 0.f);
+      std::vector<float> got_f32(static_cast<size_t>(kB) * hgn * kN, 0.f);
+      double a8_max_rel = 0.0, sq_err = 0.0, sq_ref = 0.0, max_abs = 0.0, max_ref = 0.0;
       for (int g = 0; g < hgn; ++g) {
-        // Quantize group g rows [kB][kK] per 128-k group (matching pf_a8_quantize).
+        // Quantize group g rows [kB][kK] per 128-k group with pf_a8_ld(kB) scale stride (matching pf_a8_quantize).
         std::vector<int8_t> aq(static_cast<size_t>(kB) * kK);
-        std::vector<float> as(static_cast<size_t>(groups) * kB);
+        std::vector<float> as(static_cast<size_t>(groups) * kLds, 0.f);
         for (int r = 0; r < kB; ++r) {
           const float *xr = ol.data() + (static_cast<size_t>(r) * hgn + g) * kK;
           for (int gk = 0; gk < groups; ++gk) {
@@ -1594,7 +1597,7 @@ void test_p5c_prefill_10k_parity() {
             for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(xr[gk * 128 + i]));
             const float sc = amax / 127.f;
             const float inv = amax > 0.f ? 127.f / amax : 0.f;
-            as[static_cast<size_t>(gk) * kB + r] = sc;
+            as[static_cast<size_t>(gk) * kLds + r] = sc;
             for (int i = 0; i < 128; ++i)
               aq[static_cast<size_t>(r) * kK + gk * 128 + i] = static_cast<int8_t>(std::clamp(std::nearbyint(xr[gk * 128 + i] * inv), -127.f, 127.f));
           }
@@ -1622,31 +1625,45 @@ void test_p5c_prefill_10k_parity() {
                           static_cast<int32_t>(aq[static_cast<size_t>(r) * kK + gk * 128 + j * 32 + k4 * 4 + b]) *
                           static_cast<int32_t>(b8[(k4 * 16 + lane) * 4 + b]);
               }
-              const float sg = as[static_cast<size_t>(gk) * kB + r];
+              const float sg = as[static_cast<size_t>(gk) * kLds + r];
               for (int lane = 0; lane < 16; ++lane) acc[static_cast<size_t>(lane)] += static_cast<float>(ai[static_cast<size_t>(lane)]) * sg;
             }
-            for (int lane = 0; lane < 16; ++lane)
-              got[(static_cast<size_t>(r) * hgn + g) * kN + tg * 16 + lane] =
-                  bf16_round(acc[static_cast<size_t>(lane)] * wscale[static_cast<size_t>(t * 16 + lane)]);
+            for (int lane = 0; lane < 16; ++lane) {
+              const float v = acc[static_cast<size_t>(lane)] * wscale[static_cast<size_t>(t * 16 + lane)];
+              got_f32[(static_cast<size_t>(r) * hgn + g) * kN + tg * 16 + lane] = v;
+              got[(static_cast<size_t>(r) * hgn + g) * kN + tg * 16 + lane] = bf16_round(v);
+            }
           }
         }
-      }
-      double max_rel = 0.0;
-      for (int g = 0; g < hgn; ++g) {
+        // Exact W8A8 check vs dense_ref_a8 (catches any group/tile/VNNI/scale indexing bug to fp32 machine epsilon).
+        std::vector<double> ref_a8(static_cast<size_t>(kB) * kN);
+        k::dense_ref_a8(aq.data(), as.data(), kLds, codes.data() + static_cast<size_t>(g * kN) * kK, wscale.data() + g * kN, kB, kN, kK, ref_a8.data());
+        // Unquantized FP32 check vs dense_ref_i8 (RMS and range-normalized relative error).
         std::vector<float> xg(static_cast<size_t>(kB) * kK);
         for (int r = 0; r < kB; ++r)
           std::memcpy(xg.data() + static_cast<size_t>(r) * kK, ol.data() + (static_cast<size_t>(r) * hgn + g) * kK, kK * sizeof(float));
-        std::vector<double> ref(static_cast<size_t>(kB) * kN);
-        k::dense_ref_i8(xg.data(), codes.data() + static_cast<size_t>(g * kN) * kK, wscale.data() + g * kN, kB, kN, kK, ref.data());
+        std::vector<double> ref_fp(static_cast<size_t>(kB) * kN);
+        k::dense_ref_i8(xg.data(), codes.data() + static_cast<size_t>(g * kN) * kK, wscale.data() + g * kN, kB, kN, kK, ref_fp.data());
         for (int r = 0; r < kB; ++r)
           for (int c = 0; c < kN; ++c) {
-            const double w = ref[static_cast<size_t>(r) * kN + c];
-            const double d = std::fabs(static_cast<double>(got[(static_cast<size_t>(r) * hgn + g) * kN + c]) - w);
-            max_rel = std::max(max_rel, d / std::max(1.0, std::fabs(w)));
+            const size_t oi = (static_cast<size_t>(r) * hgn + g) * kN + c;
+            const size_t ri = static_cast<size_t>(r) * kN + c;
+            const double wa = ref_a8[ri];
+            a8_max_rel = std::max(a8_max_rel, std::fabs(static_cast<double>(got_f32[oi]) - wa) / std::max(1.0, std::fabs(wa)));
+            const double wf = ref_fp[ri];
+            const double df = std::fabs(static_cast<double>(got[oi]) - wf);
+            sq_err += df * df;
+            sq_ref += wf * wf;
+            max_abs = std::max(max_abs, df);
+            max_ref = std::max(max_ref, std::fabs(wf));
           }
       }
-      expect(max_rel <= 3e-2, "CSA W8A8 block-diagonal Woa mirror parity hgn=" + std::to_string(hgn) +
-                                  " (max_rel=" + std::to_string(max_rel) + ")");
+      const double rms_rel = std::sqrt(sq_err / std::max(1e-12, sq_ref));
+      const double max_rel = max_abs / std::max(1.0, max_ref);
+      expect(a8_max_rel <= 1e-4 && rms_rel <= 2e-2 && max_rel <= 3e-2,
+             "CSA W8A8 block-diagonal Woa mirror parity hgn=" + std::to_string(hgn) +
+                 " (a8_rel=" + std::to_string(a8_max_rel) + " rms_rel=" + std::to_string(rms_rel) +
+                 " max_rel=" + std::to_string(max_rel) + ")");
     }
   }
 }
