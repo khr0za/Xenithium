@@ -2326,12 +2326,13 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     pw.quad = mw.quad;
     return pw;
   };
-  const bool fuse_hop3_mhc = !hattn_ && !dump && !prun_ && !krun && nc_ == k::kWireOctMax && !opt_.pp2_tp4;
+  const bool fuse_hop3_mhc = !hattn_ && !dump && !prun_ && !krun && (nc_ == k::kWireOctMax || nc_ == k::kWireCardsMax);
   const bool can_fuse_attn_mhc =
       fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
   const bool can_fuse_moe_mhc =
-      fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&mpw0, hs, rows, S.mhc.attn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
+      fuse_hop3_mhc && nc_ == k::kWireOctMax && !opt_.pp2_tp4 &&
+      k::oct_dma_mhc_post_pre_supported(&mpw0, hs, rows, S.mhc.attn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   bool moe_deferred = false;
   for (int l = cfg_.first_layer; l < L; ++l) {
     const int ei = S.eng.index_of(l);
