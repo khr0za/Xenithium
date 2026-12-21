@@ -74,10 +74,17 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
     for (int e = 0; e < E_; ++e) hot[idx(m, e)] = store.hot(m, e) ? 1 : 0;
   }
   if (o.limit > 0 && store.spares_free() < spares_for(o.limit)) throw std::invalid_argument("expert exchange: the store has fewer spare blobs than spares_for(limit)");
+  // two batches hold spares at a time, and a slot takes the blobs of its own size: the size with the fewest decides
+  wide_ = o.limit;
+  if (o.limit > 0 && !o.sync && o.test_random == 0) {
+    int spares = 2 * kMaxBatch;
+    for (int m = 0; m < M_; ++m) spares = std::min(spares, store.spares_free(static_cast<int64_t>(store.layout(m).stride)));
+    wide_ = std::max(o.limit, spares / 2);
+  }
   std::vector<uint32_t> seen(n);
   fab.compute(0).memcpy(seen.data(), t.hits, n * 4).wait();
   ExchangeScoreOptions so;
-  so.limit = o.limit, so.half_life = o.half_life, so.prior_reads = o.prior_tokens * t.topk;
+  so.limit = wide_, so.half_life = o.half_life, so.prior_reads = o.prior_tokens * t.topk;
   so.test_random = o.test_random, so.seed = o.seed;
   // the scorer on the CPU after the worker's when there is one: a gather or back_fill batch then does not delay a score
   const int hw = static_cast<int>(std::thread::hardware_concurrency());
@@ -94,7 +101,7 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   }
   if (o.limit > 0) {
     for (Batch &b : batch_)
-      for (int i = 0; i < (store.full() ? 2 : 1) * o.limit * C_; ++i) {
+      for (int i = 0; i < (store.full() ? 2 : 1) * wide_ * C_; ++i) {
         void *p = fab.alloc_host(max_stride_);
         staging_mem_.push_back(p);
         b.staging.push_back(static_cast<uint8_t *>(p));
@@ -140,7 +147,7 @@ ExpertExchange::~ExpertExchange() {
 void ExpertExchange::tick(int rows) {
   if (!on_) return;
   const auto t0 = clk::now();
-  // The reads of the step that just ran (card 0's counters; 1-row steps only) belong to the placement of that step:
+  // The reads of the step that just ran (card 0's counters; decode steps only) belong to the placement of that step:
   // the snapshot comes before this boundary's finish stage. One copy and no scan here: the scorer counts them.
   if (rows == 1 && dma_) {
     uint32_t *dst = score_->begin_snapshot(true);  // no wait: the queue is in order, the scorer's thread sees the event
@@ -247,6 +254,8 @@ void ExpertExchange::settle() {
 // The scorer's result, when it has one: the exchanges of its round (the round also decays the scores, so the scorer
 // runs it for every snapshot). While the worker is still busy they are rejected: no new batch this step.
 void ExpertExchange::choose() {
+  const int64_t steps0 = score_->stats().steps;
+  const uint64_t picks0 = score_->stats().picks;
   if (!score_->take(chosen_)) return;
   read_score_stats();
   if (chosen_.empty()) return;
@@ -254,6 +263,9 @@ void ExpertExchange::choose() {
     for (const auto &w : chosen_) score_->reject(w);
     return;
   }
+  // The result has the largest gains first. The ones over the batch size of this step go back to the policy.
+  const auto most = static_cast<size_t>(admit(o_.limit, wide_, st_.picks - picks0, st_.steps - steps0, M_, t_.topk));
+  for (; chosen_.size() > most; chosen_.pop_back(), ++st_.held) score_->reject(chosen_.back());
   Batch *b = &batch_[0] == copy_ ? &batch_[1] : &batch_[0];
   b->moves.clear();
   b->drops.clear();
@@ -395,7 +407,7 @@ bool ExpertExchange::start_copies(Batch &b) {
     if (x.ok && store_.full() && (x.extent = store_.back_take(x.m)) < 0) x.ok = false;
     if (x.ok) {
       for (int c = 0; c < C_ && store_.full(); ++c)
-        x.back.push_back(b.staging[(static_cast<size_t>(o_.limit) + keep.size()) * static_cast<size_t>(C_) + static_cast<size_t>(c)]);
+        x.back.push_back(b.staging[(static_cast<size_t>(wide_) + keep.size()) * static_cast<size_t>(C_) + static_cast<size_t>(c)]);
       keep.push_back(std::move(x));
       continue;
     }
@@ -427,7 +439,7 @@ bool ExpertExchange::copies_done() {
 // The copies are done on all cards: the tables change on every card's compute queue (before the next step), the store
 // follows, the leaving experts' blobs become spares. No step runs now, and the last step that read those blobs is done.
 void ExpertExchange::finish(Batch &b) {
-  std::vector<std::array<Entry, 2 * kMaxLimit>> ent(static_cast<size_t>(C_));
+  std::vector<std::array<Entry, 2 * kMaxBatch>> ent(static_cast<size_t>(C_));
   int n = 0;
   std::vector<uint8_t *> old(static_cast<size_t>(C_));
   for (const Move &x : b.moves) {
@@ -450,7 +462,7 @@ void ExpertExchange::finish(Batch &b) {
   for (int c = 0; c < C_; ++c) {
     const uint8_t **tab = t_.tab[static_cast<size_t>(c)];
     uint8_t *cold = t_.cold[static_cast<size_t>(c)];
-    const std::array<Entry, 2 * kMaxLimit> e = ent[static_cast<size_t>(c)];
+    const std::array<Entry, 2 * kMaxBatch> e = ent[static_cast<size_t>(c)];
     fab_.compute(static_cast<size_t>(c)).parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> i) {
       tab[e[i].idx] = e[i].ptr;
       cold[e[i].idx] = static_cast<uint8_t>(e[i].flag);
@@ -498,16 +510,16 @@ void ExpertExchange::turn_off(const std::string &why) {
 // ---- reports ---------------------------------------------------------------------------------------------------------
 
 std::string ExpertExchange::setup_line() const {
-  char b[640];
+  char b[768];
   if (o_.limit == 0) {
-    std::snprintf(b, sizeof b, "on, count only (limit 0): the hit rate of the 1-row steps, no exchange; counted %s", o_.sync ? "inline" : "on the scorer thread");
+    std::snprintf(b, sizeof b, "on, count only (limit 0): the hit rate of the decode steps, no exchange; counted %s", o_.sync ? "inline" : "on the scorer thread");
     return b;
   }
   std::snprintf(b, sizeof b,
-                "on: limit %d per step, %s, %d spare blobs for each blob size per card (store), staging %.0f MB pinned, half-life %.0f steps, "
+                "on: limit %d per 1-row step (at most %d for a step with more reads), %s, %d spare blobs for each blob size per card (store), staging %.0f MB pinned, half-life %.0f steps, "
                 "prior %.0f reads per slot, page cache for experts in VRAM %s, page reads bound %d ms per batch, scoring %s, worker %s",
-                o_.limit, o_.test_random ? ("TEST: " + std::to_string(o_.test_random) + " random exchanges per step").c_str() : "policy model::Placement",
-                spares_for(o_.limit), static_cast<double>(staging_mem_.size() * max_stride_) / 1e6, o_.half_life, o_.prior_tokens * t_.topk,
+                o_.limit, wide_, o_.test_random ? ("TEST: " + std::to_string(o_.test_random) + " random exchanges per step").c_str() : "policy model::Placement",
+                2 * wide_, static_cast<double>(staging_mem_.size() * max_stride_) / 1e6, o_.half_life, o_.prior_tokens * t_.topk,
                 o_.cache_gib > 0 ? (std::to_string(o_.cache_gib).substr(0, 4) + " GiB").c_str() : "no limit", o_.sync ? o_.sync_wait_ms : o_.read_ms,
                 o_.sync ? "inline" : dma_ ? "on its own thread (an exchange is in the tables 3 steps after its reads; the read counters' copy is not waited)"
                                           : "on its own thread (an exchange is in the tables 3 steps after its reads)",
@@ -516,15 +528,17 @@ std::string ExpertExchange::setup_line() const {
 }
 
 std::string ExpertExchange::stats_line() const {
-  char b[832];
+  char b[1024];
   const auto &s = st_;
+  const double slot_steps = s.steps ? static_cast<double>(s.steps) * M_ : 1.0;
   std::snprintf(b, sizeof b,
-                "hit rate %.4f (%llu of %llu picks hot, %lld 1-row steps); %lld exchanges in %lld batches, %lld dropped (%lld: pages not in the cache "
+                "hit rate %.4f (%llu of %llu picks hot, %lld decode steps; per slot and step %.2f unique experts, %.2f cold); %lld exchanges in %lld batches, %lld over the batch size, %lld dropped (%lld: pages not in the cache "
                 "in %d ms); late: worker %lld, copies %lld, counters %lld boundaries; page drops %lld; host %.3f ms per step, worker %.2f ms per batch (wait for "
                 "the page cache %.2f), scorer %.3f ms per step off the step path (%lld snapshots waited; %lld results re-based on a newer placement, %lld of their exchanges "
                 "dropped)%s%s",
                 s.hit_rate(), static_cast<unsigned long long>(s.hot_picks), static_cast<unsigned long long>(s.picks), static_cast<long long>(s.steps),
-                static_cast<long long>(s.exchanges), static_cast<long long>(s.batches), static_cast<long long>(s.dropped),
+                static_cast<double>(s.picks) / slot_steps, static_cast<double>(s.picks - s.hot_picks) / slot_steps,
+                static_cast<long long>(s.exchanges), static_cast<long long>(s.batches), static_cast<long long>(s.held), static_cast<long long>(s.dropped),
                 static_cast<long long>(s.skipped_cold), o_.sync ? o_.sync_wait_ms : o_.read_ms, static_cast<long long>(s.late_worker),
                 static_cast<long long>(s.late_copy), static_cast<long long>(s.late_counters), static_cast<long long>(s.page_drops), s.steps ? s.tick_ms / static_cast<double>(s.steps) : 0.0,
                 s.batches ? s.worker_ms / static_cast<double>(s.batches) : 0.0, s.batches ? s.prefetch_ms / static_cast<double>(s.batches) : 0.0,

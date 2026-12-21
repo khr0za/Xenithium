@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "xenithium/arch/common/exchange.hpp"
 #include "xenithium/arch/common/exchange_score.hpp"
 
 namespace {
@@ -103,10 +104,11 @@ struct Run {
 };
 
 // 60 steps of reads that drift over the experts. Each result is accepted at its boundary and published at the next.
-// flying: the copy of each step is done only after its submit.
-Run drift(bool async, int limit, bool flying = false) {
+// flying: the copy of each step is done only after its submit. wide: the scorer's limit, and the caller makes the first
+// `limit` exchanges of each result only (ExpertExchange::choose for a 1-row step).
+Run drift(bool async, int limit, bool flying = false, int wide = 0) {
   Dma d;
-  ExchangeScorer s(M, E, start_hot(), nullptr, options(async, limit));
+  ExchangeScorer s(M, E, start_hot(), nullptr, options(async, wide > limit ? wide : limit));
   if (flying) d.attach(s);
   std::vector<uint32_t> c(static_cast<size_t>(M) * E, 0);
   std::vector<Swap> got, flight;
@@ -127,6 +129,7 @@ Run drift(bool async, int limit, bool flying = false) {
     s.submit();
     if (flying) d.land(b);
     CHECK(wait_take(s, got), "a result for step %d", t);
+    for (; got.size() > static_cast<size_t>(limit); got.pop_back()) s.reject(got.back());
     for (const Swap &w : got) s.accept(w), flight.push_back(w), r.swaps.push_back(w);
   }
   r.stats = s.stats(), r.thread = s.scored_on();
@@ -244,6 +247,21 @@ int main() {
           "copies that are not waited give the same exchanges and counts");
     const Run n = drift(true, 0);
     CHECK(n.swaps.empty() && n.stats.picks == a.stats.picks && n.stats.steps == 60, "limit 0 counts and chooses nothing");
+    for (int limit = 1; limit <= 2; ++limit) {
+      const Run one = drift(true, limit), cut = drift(true, limit, false, M);
+      eq = one.swaps.size() == cut.swaps.size();
+      for (size_t i = 0; eq && i < one.swaps.size(); ++i) eq = same(one.swaps[i], cut.swaps[i]);
+      CHECK(eq && one.stats.hot_picks == cut.stats.hot_picks, "limit %d: a wider round cut to the limit gives the same exchanges", limit);
+    }
+  }
+  {  // the batch size of a step (40 slots, top-k 6)
+    using X = xenithium::arch::common::ExpertExchange;
+    CHECK(X::spares_for(2) == 4 && X::spares_for(8) == 16 && X::spares_for(0, true) == 0, "the spares of the plain batch");
+    CHECK(X::spares_for(2, true) == 16 && X::spares_for(8, true) == 2 * X::kMaxBatch, "the spares of the wide batch");
+    CHECK(X::admit(2, 8, 240, 1, 40, 6) == 2 && X::admit(2, 8, 480, 2, 40, 6) == 2, "a 1-row step: the limit");
+    CHECK(X::admit(2, 8, 720, 1, 40, 6) == 6, "three times the reads: three times the limit");
+    CHECK(X::admit(2, 8, 2400, 1, 40, 6) == 8, "at most half of the spares");
+    CHECK(X::admit(2, 2, 2400, 1, 40, 6) == 2 && X::admit(2, 8, 0, 0, 40, 6) == 2, "no more spares, or no step counted: the limit");
   }
   {  // a result of an older generation
     ExchangeScorer s(M, E, start_hot(), nullptr, options(false));
