@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -22,7 +23,7 @@ inline constexpr int kInt8SbBBytes = kInt8ChunksPerSb * kInt8TileBytes;  // 4,09
 inline constexpr int kInt8SbDBytes = kInt8ChunksPerSb * 16 * 4;          // 512 B fp32 scales per 16-row tile
 inline constexpr int kInt8SbTileStride = kInt8SbBBytes + kInt8SbDBytes;  // 4,608 B per 16-row tile
 
-// Hot-expert NT=8 tile scheduling: experts with >= 96 rows in a pass use 128-row hot blocks (single-buffered SLM).
+// Hot list entries cover 128 positions. IqDpK subdivides each entry along the row dimension.
 inline constexpr int kInt8HotThreshold = 96;
 inline constexpr int kInt8HotBlkRows = 128;
 
@@ -33,11 +34,25 @@ inline constexpr int iq_hot_blocks(int count) {
   return count >= kInt8HotThreshold ? (count + (kInt8HotBlkRows - kInt8HotThreshold)) / kInt8HotBlkRows : 0;
 }
 
-// Fused SwiGLU -> INT8 + scale record written in-place into each live 32-column BF16 slot of sc.h.
-// Each 32-column slot is 32 * 2 = 64 bytes (16 u32 words):
-//   words [0..7]  : 32 signed int8 codes (IQ4_XS pair-interleaved when dn_il is true)
-//   word  [8]     : fp32 scale bits
-//   words [9..15] : zero padding
+// Gate input, per 256 values: one contiguous block of 64 code words and eight FP32 scales.
+// Down input, per live 32 values: eight code words and one FP32 scale, no TP padding.
+inline constexpr int kInt8CompactWords = 9;
+inline constexpr int kIqXWords = kInt8ChunksPerSb * kInt8CompactWords;
+inline constexpr size_t iq_prequant_offset(int row, int blocks, int sb) {
+  return (static_cast<size_t>(row) * blocks + sb) * kIqXWords;
+}
+inline constexpr size_t iq_compact_offset(int row, int groups, int group) {
+  return (static_cast<size_t>(row) * groups + group) * kInt8CompactWords;
+}
+inline constexpr int iq_compact_pitch_bf16(int cols) {
+  return static_cast<int>(iq_compact_offset(1, cols / kInt8DpasK, 0)) * 2;
+}
+inline void iq_compact_pack_host(const int8_t q[32], float scale, uint32_t rec[kInt8CompactWords]) {
+  std::memcpy(rec, q, 32);
+  std::memcpy(rec + 8, &scale, sizeof(float));
+}
+
+// Original padded records for host reference comparisons.
 inline constexpr int kInt8HRecordBytes = 64;
 inline constexpr int kInt8HRecordU32 = 16;
 
@@ -50,6 +65,27 @@ inline void iq_h_record_pack_host(const int8_t q[32], float scale, uint32_t rec[
 inline void iq_h_record_unpack_host(const uint32_t rec[kInt8HRecordU32], int8_t q[32], float &scale) {
   std::memcpy(q, rec, 32);
   std::memcpy(&scale, rec + 8, sizeof(float));
+}
+
+// Shared by the scalar parity test and the ESIMD K32 decoders. Each dword
+// contains four independent lanes. Q6_K's bias cannot carry between bytes.
+inline void iq_q4k_fields(const uint8_t *sc, int jc, uint32_t &scale, uint32_t &minimum) {
+  const int j = jc & 3;
+  const uint32_t x = sc[j], y = sc[j + 4], z = sc[j + 8];
+  scale = jc < 4 ? x & 63u : (z & 15u) | ((x >> 6) << 4);
+  minimum = jc < 4 ? y & 63u : (z >> 4) | ((y >> 6) << 4);
+}
+
+template <typename U32>
+inline U32 iq_q4k_codes(U32 codes, int jc) {
+  return (codes >> (4 * (jc & 1))) & 0x0f0f0f0fu;
+}
+
+template <typename U32>
+inline U32 iq_q6k_codes(U32 ql, U32 qh, int jc) {
+  const U32 code = ((ql >> (4 * ((jc >> 1) & 1))) & 0x0f0f0f0fu) |
+                   (((qh >> (2 * (jc & 3))) & 0x03030303u) << 4);
+  return (code + 0x60606060u) ^ 0x80808080u;
 }
 
 // Live 32-column K-chunks [lo, hi) inside super-block `sb` for active column window [k_lo, k_hi).

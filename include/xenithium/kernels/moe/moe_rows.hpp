@@ -82,6 +82,7 @@ struct MoeRowsScratch {
   // moe_rows_picks' expert passes (optional; all three set): one sorted list of the call's picks (here rows_max = the
   // call's most rows m, not pass_rows), then passes of pass_rows x topk list positions (h / y / blk as for pass_rows rows),
   // so each expert's weights are decoded about once per call (twice when it crosses a pass end). Null: row passes.
+  // IQ DPAS can instead use row passes if the full input cannot fit in idle scratch.
   int32_t *pk_slot = nullptr;  // [rows_max][topk]
   int32_t *pk_row = nullptr;  // [rows_max * topk]
   int32_t *pk_eo = nullptr;  // [2 * experts]: each expert's first list position and count
@@ -95,6 +96,9 @@ struct MoeRowsScratch {
   int32_t *stage_list = nullptr;
   int stage_cap = 0, stage_min_segs = 2, stage_min_rows = 64;
   size_t stage_stride = 0;
+  // Internal IQ DPAS view, set on a dispatch-local copy. Non-null selects tightly
+  // packed live h rows. The x records expire before down reuses the storage.
+  const uint32_t *iq_x32 = nullptr;
 };
 // Group picks in expert order. rows maps list position to token. slots maps (token, rank) to list position.
 sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
@@ -180,6 +184,9 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
 // Copies rows [0, rows) of a route record's ids / topw / shared_gate (moe_decode's or moe_route_group's route launch) to
 // device [rows][topk] arrays and [rows] (shared_gate nullptr: not copied), for moe_rows_picks.
 sycl::event moe_route_picks(sycl::queue &q, const MoeShape &s, const MoeRoute *rt, int rows, int32_t *ids, float *topw, float *shared_gate = nullptr);
+
+// Internal to moe_rows: quantize x once per K32 group for the IQ DPAS gate/up lists.
+void moe_iq_rows_prequant(sycl::queue &q, int rows, int hidden, const moe_bf16 *x, IqType gu, uint32_t *out);
 
 // Internal to moe_rows: the W4A16 gate_up launch -> sc.h, in moe_rows_gu.cpp. It spills at 128 GRF, so it is built in
 // the 256-GRF library (CMake xenithium_kernels_xl). The other moe_rows kernels do not spill and stay at 128.

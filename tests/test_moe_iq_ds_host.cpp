@@ -256,10 +256,9 @@ void check_decode() {
   }
 }
 
-// P5-C host parity: NT=8 hot-expert partition (count >= 96), single-buffered SLM budget,
-// fused SwiGLU -> INT8 + scale 64-byte sc.h records (IL=false and IQ4_XS IL=true), pad zeroing, and live-row zeroing.
+// Check the list partition, SLM budget and legacy padded records used as a reference below.
 void check_p5c_moe_rows_int8() {
-  // 1. Hot-expert partition [0, hot_rows) into 128-row NT=8 blocks + [hot_rows, count) into blk_rows blocks.
+  // 1. Hot-expert partition [0, hot_rows) into 128-row entries + [hot_rows, count) into blk_rows blocks.
   {
     bool part_ok = true;
     for (int blk_rows : {32, 64}) {
@@ -287,20 +286,32 @@ void check_p5c_moe_rows_int8() {
         part_ok &= (covered == count);
       }
     }
-    CHECK(part_ok, "NT=8 hot-expert partition (count>=96) exact disjoint coverage & nh*96<=count");
+    CHECK(part_ok, "hot-expert partition (count>=96) exact disjoint coverage & nh*96<=count");
   }
 
-  // 2. SLM hardware budget (<= 64 KiB) for NT=1,2,4 (double-buffered) and NT=8 (single-buffered) + 4 KiB epilogue.
+  // 2. The epilogue reuses the double-buffered SLM after the final barrier.
   {
     constexpr uint32_t kTabMax = 8192u;
     bool slm_ok = true;
-    for (int nt : {1, 2, 4, 8}) {
+    for (int nt : {1, 2, 4}) {
       const uint32_t buf = static_cast<uint32_t>(nt * k::iqk::kInt8SbTileStride);
-      const uint32_t raw = kTabMax + (nt <= 4 ? 2u : 1u) * buf;
+      const uint32_t raw = kTabMax + 2u * buf;
       const uint32_t slm = raw < 4096u ? 4096u : raw;
       slm_ok &= (slm <= 65536u && slm >= 4096u);
     }
-    CHECK(slm_ok, "moe_iq_rows SLM <= 64 KiB across NT=1,2,4 (double-buf) and NT=8 (single-buf 45,056 B)");
+    CHECK(slm_ok, "moe_iq_rows SLM <= 64 KiB across NT=1,2,4 (double-buffered)");
+    for (int width : {32, 64}) {
+      bool exact = true;
+      for (int count = 1; count <= 128; ++count) {
+        int covered = 0;
+        for (int first = 0; first < 128; first += width) {
+          const int n = std::min(width, count - first);
+          for (int r = 0; r < n; ++r) exact &= first + r == covered++;
+        }
+        exact &= covered == count;
+      }
+      CHECK(exact, "each list row covered once in %d-row slices", width);
+    }
   }
 
   // 3. Fused SwiGLU -> INT8 + scale 64-byte sc.h record round-trip, pad-column zero preservation, and r>=n zeroing.
@@ -514,6 +525,165 @@ void check_p9_direct_chunk_decoders() {
       }
     }
     CHECK(ok, "P9 IQ3_XXS direct per-chunk decoder: 0-bit drift vs iq_dequant_row across all chunks");
+  }
+}
+
+// Exercise the paired kernel's dword operations against the independent GGUF decoder.
+void check_prefill_k_decoders() {
+  using namespace k::iqk;
+  std::mt19937 rng(11003);
+  auto load = [](const uint8_t *p) {
+    uint32_t v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+  };
+  for (auto type : {k::IqType::q4_k, k::IqType::q6_k}) {
+    bool exact = true;
+    for (int it = 0; it < 128; ++it) {
+      uint8_t raw[210];
+      for (auto &v : raw) v = it < 2 ? (it ? 255 : 0) : static_cast<uint8_t>(rng());
+      const bool q4 = type == k::IqType::q4_k;
+      const uint16_t half = 0x3800u, quarter = 0x3400u;
+      std::memcpy(raw + (q4 ? k::iq::kQ4kD : k::iq::kQ6kD), &half, 2);
+      if (q4) std::memcpy(raw + k::iq::kQ4kDmin, &quarter, 2);
+      float ref[256], got[256];
+      k::iq_dequant_row(type, raw, ref, 256);
+      for (int g = 0; g < 8; ++g) {
+        uint32_t sc = 0, mn = 0;
+        if (q4) iq_q4k_fields(raw + k::iq::kQ4kScales, g, sc, mn);
+        for (int j = 0; j < 32; j += 4) {
+          const uint32_t codes = q4
+              ? iq_q4k_codes(load(raw + k::iq::kQ4kQs + 32 * (g / 2) + j), g)
+              : iq_q6k_codes(load(raw + k::iq::kQ6kQl + 64 * (g / 4) + 32 * (g & 1) + j),
+                             load(raw + k::iq::kQ6kQh + 32 * (g / 4) + j), g);
+          int8_t w[4];
+          std::memcpy(w, &codes, sizeof(w));
+          const auto s = static_cast<int8_t>(raw[k::iq::kQ6kScales + 2 * g + j / 16]);
+          for (int l = 0; l < 4; ++l)
+            got[32 * g + j + l] = q4 ? 0.5f * sc * w[l] - 0.25f * mn : 0.5f * s * w[l];
+        }
+      }
+      exact &= std::memcmp(got, ref, sizeof(got)) == 0;
+    }
+    CHECK(exact, "paired K32 decoder type %d matches all GGUF weights", static_cast<int>(type));
+  }
+}
+
+// Compare the shared VNNI4 B tile against two independent scalar dots. Source
+// rows repeat across experts and a short final tile must contribute zero.
+void check_prefill_prequant() {
+  using namespace k::iqk;
+  static_assert(kIqXWords == 72);
+  constexpr int rows = 7, groups = H / 32, live = 13;
+  std::mt19937 rng(11001);
+  std::vector<float> x(rows * H);
+  for (float &v : x) v = bf16_round((static_cast<int>(rng() % 1025) - 512) * 0.03125f);
+  // All zero and exact half-integer ties with a unit scale.
+  std::fill_n(x.data(), 32, 0.f);
+  x[32] = 127.f;
+  for (int j = 1; j < 32; ++j) x[32 + j] = j - 16.5f;
+
+  for (bool il : {false, true}) {
+    std::vector<uint32_t> packed(rows * GB * kIqXWords + 1, 0xdeadbeefu);
+    for (int r = 0; r < rows; ++r) {
+      for (int sb = 0; sb < GB; ++sb) {
+        uint32_t *dst = packed.data() + iq_prequant_offset(r, GB, sb);
+        for (int jc = 0; jc < 8; ++jc) {
+          int8_t q[32];
+          float d;
+          iq_quant32_host(x.data() + r * H + sb * 256 + jc * 32, il, q, d);
+          std::memcpy(dst + jc * 8, q, sizeof(q));
+          std::memcpy(dst + 64 + jc, &d, sizeof(d));
+        }
+      }
+    }
+    bool exact = packed.back() == 0xdeadbeefu;
+    float got[2][128] = {}, ref[2][128] = {};
+    for (int g = 0; g < groups; ++g) {
+      uint8_t b[512] = {};
+      float scales[16] = {};
+      for (int r = 0; r < live; ++r) {
+        const int src = (5 * r + 3) % rows;
+        const int jc = g % 8;
+        const auto off = iq_prequant_offset(src, GB, g / 8);
+        exact &= off == static_cast<size_t>(src * GB + g / 8) * 72;
+        const uint32_t *sb = packed.data() + off;
+        std::memcpy(&scales[r], sb + 64 + jc, sizeof(float));
+        for (int j = 0; j < 8; ++j) std::memcpy(b + iq_vnni4_byte_off(r, j), sb + jc * 8 + j, 4);
+      }
+      for (int half = 0; half < 2; ++half) {
+        int8_t w[8 * 32];
+        for (auto &v : w) v = static_cast<int8_t>(static_cast<int>(rng() % 31) - 15);
+        int32_t dot[128];
+        iq_dpas_s8_host(w, b, dot);
+        for (int r = 0; r < 16; ++r) {
+          int8_t q[32] = {};
+          float d = 0.f;
+          if (r < live) {
+            const int src = (5 * r + 3) % rows;
+            iq_quant32_host(x.data() + src * H + g * 32, false, q, d);
+          }
+          exact &= std::memcmp(&d, &scales[r], sizeof(d)) == 0;
+          for (int m = 0; m < 8; ++m) {
+            int32_t sum = 0;
+            for (int j = 0; j < 32; ++j) sum += w[m * 32 + j] * q[il ? j / 2 + (j % 2) * 16 : j];
+            const int idx = m * 16 + r;
+            exact &= sum == dot[idx];
+            got[half][idx] += static_cast<float>(dot[idx]) * scales[r];
+            ref[half][idx] += static_cast<float>(sum) * d;
+          }
+        }
+      }
+    }
+    CHECK(exact && std::memcmp(got, ref, sizeof(got)) == 0, "paired K32 dots and FP32 accumulation, interleave=%d", il);
+  }
+}
+
+void check_compact_down_records() {
+  using namespace k::iqk;
+  static_assert(kInt8CompactWords * sizeof(uint32_t) == 36);
+  constexpr int rows = 5;
+  std::mt19937 rng(11002);
+  for (int cards : {2, 4, 8}) {
+    for (auto type : {k::IqType::q3_k, k::IqType::iq3_s, k::IqType::iq3_xxs, k::IqType::mxfp4,
+                      k::IqType::q4_k, k::IqType::q6_k, k::IqType::iq4_xs}) {
+      const auto l = k::iq_tp_layout(H, I, cards, k::IqType::iq3_xxs, type);
+      const int groups = l.inter_c() / 32;
+      std::vector<uint32_t> packed(rows * groups * kInt8CompactWords + kInt8HRecordU32, 0xdeadbeefu);
+      std::vector<uint32_t> legacy(rows * groups * kInt8HRecordU32);
+      for (int r = 0; r < rows; ++r) {
+        for (int g = 0; g < groups; ++g) {
+          float h[32], d;
+          for (float &v : h) v = bf16_round((static_cast<int>(rng() % 257) - 128) * 0.125f);
+          int8_t q[32];
+          iq_quant32_host(h, type == k::IqType::iq4_xs, q, d);
+          iq_compact_pack_host(q, d, packed.data() + iq_compact_offset(r, groups, g));
+          iq_h_record_pack_host(q, d, legacy.data() + (r * groups + g) * kInt8HRecordU32);
+        }
+      }
+      for (int card = 0; card < cards; ++card) {
+        bool exact = packed[rows * groups * kInt8CompactWords] == 0xdeadbeefu;
+        exact &= iq_compact_pitch_bf16(l.inter_c()) * 2 == groups * 36;
+        const int lo = l.h_off(card);
+        int seen = 0;
+        for (int sb = 0; sb < l.dn_tiles(); ++sb) {
+          const auto ch = iq_sb_live_chunks(sb, lo, lo + l.inter_c());
+          for (int jc = ch.lo; jc < ch.hi; ++jc, ++seen) {
+            const int g = sb * 8 + jc - lo / 32;
+            if (g != seen || g >= groups) {
+              exact = false;
+              continue;
+            }
+            for (int r = 0; r < rows; ++r) {
+              const auto off = iq_compact_offset(r, groups, g);
+              exact &= off == static_cast<size_t>(r * groups + seen) * 9;
+              exact &= std::memcmp(packed.data() + off, legacy.data() + (r * groups + seen) * kInt8HRecordU32, 36) == 0;
+            }
+          }
+        }
+        CHECK(exact && seen == groups, "compact down K32 records, TP%d card %d type %d", cards, card, static_cast<int>(type));
+      }
+    }
   }
 }
 
@@ -792,6 +962,9 @@ int main(int argc, char **argv) {
   check_decode();
   check_p5c_moe_rows_int8();
   check_p9_direct_chunk_decoders();
+  check_prefill_k_decoders();
+  check_prefill_prequant();
+  check_compact_down_records();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
   {
     const auto m = k::iq_tp_layout(H, I, 2, k::IqType::iq1_m, k::IqType::iq1_m);
