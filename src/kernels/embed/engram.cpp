@@ -264,9 +264,11 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
   }
   if (!b.kv) return nullptr;
   // The copy engines run independently of the recorded compute queues.
-  // One 16-lane ESIMD work-group polls the isolated HostUncached flag with a bounded rdtsc
-  // timeout and streams dst (or host fallback on DMA error) uncached so copy-engine writes
-  // never hit stale GPU L1/L2 lines.
+  // 16-thread ESIMD work-groups poll the isolated HostUncached flag with a bounded rdtsc
+  // timeout and stream dst (or host fallback on DMA error) uncached so copy-engine writes
+  // never hit stale GPU L1/L2 lines. One work-group serves 1..3 rows. Wider steps copy up to
+  // 6.25 MiB, so they use one work-group per two rows (32 at R=64, one per Xe core). Each work-group
+  // polls for itself: any timeout sets err, and reset() then throws before the next step.
   const float *dst = b.cards[rank].dst;
   const float *host = (b.kv_node1 && rank >= 4) ? b.kv_node1 : b.kv;
   float *kv = sc.kv;
@@ -275,10 +277,13 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
   const uint64_t wait_cycles = step_wait_ticks();
   const int total = rows * eg::outputs;
   constexpr int kWaitItems = 16, kV = 64;
+  const int wait_threads = std::clamp(rows / 2, 1, 32) * kWaitItems;
+  const uint64_t backoff = rows < 4 ? 256u : 1024u;  // more pollers, each slower: bounded PCIe reads during the DMA
   static_assert(eg::outputs % (kWaitItems * kV) == 0, "engram outputs align to 16x64 float vector copies");
-  ev.kv = q.parallel_for<EngramCpuWaitK>(sycl::nd_range<1>(kWaitItems, kWaitItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  ev.kv = q.parallel_for<EngramCpuWaitK>(sycl::nd_range<1>(wait_threads, kWaitItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<64>();
     const int tid = static_cast<int>(it.get_local_id(0));
+    const int gid = static_cast<int>(it.get_global_id(0));
     constexpr auto uc64 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                             esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<64>};
     constexpr auto uc256 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
@@ -289,7 +294,7 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
         const uint64_t t0 = esimd::rdtsc();
         while (!state) {
           const uint64_t t1 = esimd::rdtsc();
-          while (esimd::rdtsc() - t1 < 256u) {
+          while (esimd::rdtsc() - t1 < backoff) {
           }
           esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
           state = esimd::block_load<uint32_t, 16>(flag, uc64)[0];
@@ -304,11 +309,11 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
     const uint32_t state = esimd::slm_block_load<uint32_t, 16>(0u)[0];
     if (!state) {
       const esimd::simd<float, kV> zero(0.f);
-      for (int i = tid * kV; i < total; i += kWaitItems * kV) esimd::block_store<float, kV>(kv + i, zero);
+      for (int i = gid * kV; i < total; i += wait_threads * kV) esimd::block_store<float, kV>(kv + i, zero);
       return;
     }
     const float *src = state == 1u ? dst : host;
-    for (int i = tid * kV; i < total; i += kWaitItems * kV) {
+    for (int i = gid * kV; i < total; i += wait_threads * kV) {
       const esimd::simd<float, kV> v = esimd::block_load<float, kV>(src + i, uc256);
       esimd::block_store<float, kV>(kv + i, v);
     }
