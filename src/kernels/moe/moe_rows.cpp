@@ -868,7 +868,7 @@ struct IqLaunchCounts {
 IqLaunchCounts iq_launch_counts(int experts, int picks, int blk_rows, bool split) {
   const int regular = experts + picks / blk_rows;
   if (!split) return {regular, 0};
-  // Each expert contributes floor((count + 63) / 128) hot entries.
+  // Each expert contributes floor((count + 191) / 256) hot entries.
   // At most 64 rows per expert remain for regular blocks.
   constexpr int threshold = iqk::kInt8HotThreshold, strip = iqk::kInt8HotBlkRows;
   const int hot = std::min(picks / threshold, (picks + experts * (strip - threshold)) / strip);
