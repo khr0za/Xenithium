@@ -23,6 +23,12 @@ constexpr int kStoreWg = 16;                  // ESIMD store work-group: 16 thre
 constexpr int kDirectMax = 16384;           // rows a one-work-group select takes (topk_wg: counts < 32,768)
 constexpr int kSelectSmallBound = 1024;     // select uses L=256 WG only for bound <= 1024 (rows * jobs >= 8), L=1024 above 1K
 constexpr int kOpenRow = 2 * kL;            // floats per open entry: v | g
+constexpr int kLocalRows = 2048, kLists = kDirectMax / kLocalRows;
+constexpr int kListStride = 16 * kCsaTopK, kQuery = kID * kIH;
+// The first eight lists hold winners. The remaining space holds the BF16
+// query until scoring ends. Chunked selection can then reuse all 16 lists.
+constexpr int kPackedAt = kLists * kCsaTopK;
+static_assert(kPackedAt + kQuery / 2 <= kListStride);
 
 struct SegW {
   const int32_t *rec = nullptr;
@@ -125,31 +131,59 @@ Role role_of(const CsaShape &s, int layer) {
 
 inline int phys_row(const int32_t *pages, int row) { return pages[row / kCsaPage] * kCsaPage + row % kCsaPage; }
 
+inline const float *query_rope(const float *rope, const SegW &sw, int r) SYCL_ESIMD_FUNCTION {
+  const SegRow sr = seg_row(sw.rec, sw.stride, sw.seg_rows, r);
+  if (sr.slot < 0) return nullptr;
+  int pos = sr.pos;
+  if (sw.tree_mask) {
+    const int dep = popcount64_esimd(sw.tree_mask[r]) - 1;
+    pos = sw.tree_pos ? sw.tree_pos[r] : sr.pos - sr.j + (dep > 0 ? dep : 0);
+  }
+  return rope + static_cast<size_t>(pos) * kCsaRot;
+}
+
+inline esimd::simd<bf16, 16> pack_query_tile(esimd::simd<float, 16> v, const float *cr, int kq) SYCL_ESIMD_FUNCTION {
+  constexpr int rot = (kID - kCsaRot) / 16;
+  if (!cr) return esimd::simd<bf16, 16>(0.f);
+  if (kq >= rot) {
+    const auto rc = esimd::block_load<float, 8>(cr + (kq - rot) * 8);
+    const auto rs = esimd::block_load<float, 8>(cr + kCsaRot / 2 + (kq - rot) * 8);
+    const esimd::simd<float, 8> x0 = v.template select<8, 2>(0), x1 = v.template select<8, 2>(1);
+    v.template select<8, 2>(0) = x0 * rc - x1 * rs;
+    v.template select<8, 2>(1) = x0 * rs + x1 * rc;
+  }
+  return esimd::simd<bf16, 16>(v);
+}
+
 // A head shard changes the range of output tiles only. Packed IQB has a
 // full-width tile stride in every 128-K group. Keep dense_gemm's full N
 // split, ordered FP32 partial sums and final per-column INT8 scaling.
 template <int M, bool I8>
 class CsaProjectHeadsK;
 template <int M, bool I8>
-sycl::event project_head_tiles(sycl::queue &q, const bf16 *qr, const DenseWeights &w, float *yiq, int rank, int cards) {
+sycl::event project_head_tiles(sycl::queue &q, int rows, const bf16 *qr, const DenseWeights &w, const float *rope,
+                               const SegW &sw, uint32_t *query, int rank, int cards) {
   constexpr int N = kIH * kID, tiles = N / 16, parts = 4, acc_elems = M * 16;
   const int local = tiles / cards, first = rank * local, k = w.k, groups = k / 128;
   const void *packed = w.w;
   const float *scale = w.scale;
-  return q.parallel_for<CsaProjectHeadsK<M, I8>>(sycl::nd_range<1>(static_cast<size_t>(local) * parts, parts),
-                                                [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  const sycl::nd_range<2> grid({static_cast<size_t>((rows + M - 1) / M), static_cast<size_t>(local) * parts}, {1, parts});
+  return q.parallel_for<CsaProjectHeadsK<M, I8>>(grid, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
 #pragma clang fp reassociate(off)
     esimd::slm_init<parts * acc_elems * sizeof(float)>();
     constexpr auto stream = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
                                               esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
-    const int tile = first + static_cast<int>(it.get_group(0)), part = static_cast<int>(it.get_local_id(0));
+    const int tile = first + static_cast<int>(it.get_group(1)), part = static_cast<int>(it.get_local_id(1));
+    const int row0 = static_cast<int>(it.get_group(0)) * M;
+    const int live = M == 8 ? rows - row0 : M;  // only M=8 can have a partial final group
     esimd::simd<float, acc_elems> acc(0.f);
     for (int g = part * groups / parts; g < (part + 1) * groups / parts; ++g) {
       const size_t base = (static_cast<size_t>(g) * tiles + tile) * kDenseCalls * kDenseCallElems;
-      esimd::simd<bf16, M * 128> a;
+      esimd::simd<bf16, M * 128> a(0.f);
 #pragma unroll
       for (int r = 0; r < M; ++r)
-        a.template select<128, 1>(r * 128) = esimd::block_load<bf16, 128>(qr + static_cast<size_t>(r) * k + g * 128);
+        if (r < live)
+          a.template select<128, 1>(r * 128) = esimd::block_load<bf16, 128>(qr + static_cast<size_t>(sw.first + row0 + r) * k + g * 128);
 #pragma unroll
       for (int j = 0; j < kDenseCalls; ++j) {
         const size_t offset = base + j * kDenseCallElems;
@@ -175,23 +209,27 @@ sycl::event project_head_tiles(sycl::queue &q, const bf16 *qr, const DenseWeight
       esimd::slm_block_store<float, 16>(static_cast<uint32_t>((part * acc_elems + r * 16) * sizeof(float)),
                                         acc.template select<16, 1>(r * 16).read());
     esimd::barrier();
-    for (int r = part; r < M; r += parts) {
+    for (int r = part; r < M && r < live; r += parts) {
       esimd::simd<float, 16> sum(0.f);
 #pragma unroll
       for (int p = 0; p < parts; ++p)
         sum += esimd::slm_block_load<float, 16>(static_cast<uint32_t>((p * acc_elems + r * 16) * sizeof(float)));
       if constexpr (I8) sum *= esimd::block_load<float, 16>(scale + tile * 16);
-      esimd::block_store<float, 16>(yiq + static_cast<size_t>(r) * N + tile * 16, sum);
+      // Each producer owns 16 adjacent dimensions. Rotate in FP32, then
+      // publish eight words at [row][head / 4][dim / 16][head % 4].
+      const int row = sw.first + row0 + r, head = tile / 8, kq = tile % 8;
+      auto a = pack_query_tile(sum, query_rope(rope, sw, row), kq);
+      const int off = (head / 4 * 8 + kq) * 32 + (head % 4) * 8;
+      esimd::block_store<uint32_t, 8>(query + row * kListStride + off, a.template bit_cast_view<uint32_t>().read());
     }
   });
 }
 
-sycl::event project_heads(sycl::queue &q, int rows, const bf16 *qr, const DenseWeights &w, float *yiq, int rank, int cards) {
-  if (w.kind == DenseKind::i2 || w.k % 128 || dense_auto_ksplit(w.n, w.k) != 4)
-    return dense_gemm(q, rows, qr, streamed(w), yiq);
+sycl::event project_heads(sycl::queue &q, int rows, const bf16 *qr, const CsaIndexWeights &w, const SegW &sw,
+                          uint32_t *query, int rank, int cards) {
   auto launch = [&]<int M>() {
-    return w.kind == DenseKind::i8 ? project_head_tiles<M, true>(q, qr, w, yiq, rank, cards)
-                                   : project_head_tiles<M, false>(q, qr, w, yiq, rank, cards);
+    return w.iqb.kind == DenseKind::i8 ? project_head_tiles<M, true>(q, rows, qr, w.iqb, w.rope, sw, query, rank, cards)
+                                       : project_head_tiles<M, false>(q, rows, qr, w.iqb, w.rope, sw, query, rank, cards);
   };
   switch (rows) {
     case 1: return launch.template operator()<1>();
@@ -201,8 +239,7 @@ sycl::event project_heads(sycl::queue &q, int rows, const bf16 *qr, const DenseW
     case 5: return launch.template operator()<5>();
     case 6: return launch.template operator()<6>();
     case 7: return launch.template operator()<7>();
-    case 8: return launch.template operator()<8>();
-    default: return dense_gemm(q, rows, qr, streamed(w), yiq);
+    default: return launch.template operator()<8>();
   }
 }
 
@@ -341,7 +378,7 @@ sycl::event store_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int 
 }
 
 sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const SegW &sw,
-                  const CsaIndexScratch &sc) {
+                  const CsaIndexScratch &sc, std::optional<sycl::event> &first) {
   auto launch = [&](int r0, int n) {
     if (kv.fmt == CsaKvFmt::fp8) return store_launch<CsaKvFmt::fp8>(q, s, ro, r0, n, w, kv, sw, sc);
     if (kv.fmt == CsaKvFmt::fp4) return store_launch<CsaKvFmt::fp4>(q, s, ro, r0, n, w, kv, sw, sc);
@@ -352,7 +389,7 @@ sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
   const int open_rows = kv.open_rows > 0 ? kv.open_rows : kCsaOpen;
   if (ro.ratio == 2 && rows > kStepRows32 && open_rows < kStepRows64 &&
       (sw.seg_rows == 0 || sw.seg_rows == 1 || seg_size(rows, sw.seg_rows) > kStepRows32)) {
-    launch(0, kStepRows32);
+    first = launch(0, kStepRows32);
     return launch(kStepRows32, rows - kStepRows32);
   }
   return launch(0, rows);
@@ -496,13 +533,6 @@ sycl::event score_fast(sycl::queue &q, const CsaShape &s, const Role &ro, int ro
 // Each destination has two banks. A sender cannot enter round n+2 until
 // every peer has sent n+1, after draining n. Send and take update each
 // other's bank word on separate in-order launches, also on graph replay.
-constexpr int kLocalRows = 2048, kLists = kDirectMax / kLocalRows;
-constexpr int kListStride = 16 * kCsaTopK, kQuery = kID * kIH;
-// The first eight lists hold local winners. Put the packed query after
-// them, disjoint from both the FP32 projection and all winner writes.
-// The chunked path can reuse all 16 lists once scoring has completed.
-constexpr int kPackedAt = kLists * kCsaTopK;
-static_assert(kPackedAt + kQuery / 2 <= kListStride);
 constexpr int kMsg = 64, kBank = kCsaMaxRows * (kCsaMaxCandBlocks + kMsg);
 constexpr int kInbox = 2 * kBank + kMsg;
 static_assert(kBank >= 7 * kLists * kCsaTopK * 2 && kBank >= 7 * kQuery);
@@ -513,7 +543,7 @@ class CsaIndexExchangeK;
 template <Share S, bool Send>
 sycl::event exchange_pass(sycl::queue &q, const CsaIndexScratch &sc, int rows, int columns, const CsaSel &sel) {
   const auto tp = sc.tp;
-  auto *own = tp.mail + tp.rank * kInbox;
+  auto *own = tp.inbox[tp.rank];
   auto *keys = sc.cand_key;
   const int32_t *cnt = sc.cnt;
   auto *ids = S == Share::winners ? sc.cand_id : S == Share::blocks ? sel.blocks : sel.ids;
@@ -524,7 +554,7 @@ sycl::event exchange_pass(sycl::queue &q, const CsaIndexScratch &sc, int rows, i
     const int i = static_cast<int>(it[0]), r = i / messages, col = (i % messages) * kMsg;
     const int owner = S == Share::query ? col / (kQuery / tp.size)
                     : S == Share::winners ? (col / (2 * kCsaTopK)) % tp.size
-                    : ((r + 1) * tp.size - 1) / rows;
+                    : row_owner(r, rows);
     const int bank = static_cast<int>(own[2 * kBank + (Send ? 0 : 1)] & 1u);
     if (i == 0) own[2 * kBank + (Send ? 1 : 0)] = static_cast<uint32_t>(Send ? bank : (bank ^ 1));
     if ((owner == tp.rank) != Send) return;
@@ -583,15 +613,16 @@ sycl::event exchange_pass(sycl::queue &q, const CsaIndexScratch &sc, int rows, i
       }
     }
     if constexpr (Send) {
-      for (int dst = 0; dst < tp.size; ++dst)
-        if (dst != tp.rank) mail::mail_send<kMsg>(tp.mail + dst * kInbox + at, v, kPairMailEmpty, 0u);
+#pragma unroll
+      for (int dst = 0; dst < 4; ++dst)
+        if (dst != tp.rank) mail::mail_send<kMsg>(tp.inbox[dst] + at, v, kPairMailEmpty, 0u);
     }
   });
 }
 
 template <Share S>
-sycl::event share(sycl::queue &q, const CsaIndexScratch &sc, int rows, int columns, const CsaSel &sel) {
-  exchange_pass<S, true>(q, sc, rows, columns, sel);
+sycl::event share(sycl::queue &q, const CsaIndexScratch &sc, int rows, int columns, const CsaSel &sel, std::optional<sycl::event> &sent) {
+  sent = exchange_pass<S, true>(q, sc, rows, columns, sel);
   return exchange_pass<S, false>(q, sc, rows, columns, sel);
 }
 
@@ -607,32 +638,13 @@ sycl::event prepare_query(sycl::queue &q, int rows, const CsaIndexWeights &w, co
   uint32_t *packed = sc.cand_key + kPackedAt;
   return q.parallel_for<CsaPrepareIndexK>(sycl::range<1>(static_cast<size_t>(rows) * quads * 8), [=](sycl::id<1> it) SYCL_ESIMD_KERNEL {
     const int i = static_cast<int>(it[0]), r = sw.first + i / (quads * 8), quad = rank * quads + (i / 8) % quads, kq = i % 8;
-    const SegRow sr = seg_row(sw.rec, sw.stride, sw.seg_rows, r);
+    const float *cr = query_rope(rope, sw, r);
     const float *input = yiq + r * kQuery + quad * 512;
     esimd::simd<bf16, 64> a(0.f);
-    if (sr.slot >= 0) {
-      int pos = sr.pos;
-      if (sw.tree_mask) {
-        const int dep = popcount64_esimd(sw.tree_mask[r]) - 1;
-        pos = sw.tree_pos ? sw.tree_pos[r] : sr.pos - sr.j + (dep > 0 ? dep : 0);
-      }
-      const float *cr = rope + static_cast<size_t>(pos) * kCsaRot;
-      constexpr int rot = (kID - kCsaRot) / 16;
-      esimd::simd<float, 8> rc(1.f), rs(0.f);
-      if (kq >= rot) {
-        rc = esimd::block_load<float, 8>(cr + (kq - rot) * 8);
-        rs = esimd::block_load<float, 8>(cr + kCsaRot / 2 + (kq - rot) * 8);
-      }
+    if (cr) {
 #pragma unroll
-      for (int rr = 0; rr < 4; ++rr) {
-        esimd::simd<float, 16> v = esimd::block_load<float, 16>(input + rr * kID + kq * 16);
-        if (kq >= rot) {
-          const esimd::simd<float, 8> x0 = v.template select<8, 2>(0), x1 = v.template select<8, 2>(1);
-          v.template select<8, 2>(0) = x0 * rc - x1 * rs;
-          v.template select<8, 2>(1) = x0 * rs + x1 * rc;
-        }
-        a.template select<16, 1>(rr * 16) = v;
-      }
+      for (int rr = 0; rr < 4; ++rr)
+        a.template select<16, 1>(rr * 16) = pack_query_tile(esimd::block_load<float, 16>(input + rr * kID + kq * 16), cr, kq);
     }
     esimd::block_store<uint32_t, 32>(packed + r * kListStride + (quad * 8 + kq) * 32, a.template bit_cast_view<uint32_t>().read());
   });
@@ -721,7 +733,7 @@ inline void local_select(esimd::simd<uint32_t, 64> keys, int t, int n, int start
       const auto blocks = esimd::gather<int32_t, 16>(bl, (e / kBS) * 4u, take);
       id = blocks * kBS + esimd::simd<int32_t, 16>(e % kBS);
     }
-    esimd::scatter<uint32_t, 16>(out_key, dst, keys.template select<16, 1>(16 * j).read(), take);
+    if (out_key) esimd::scatter<uint32_t, 16>(out_key, dst, keys.template select<16, 1>(16 * j).read(), take);
     esimd::scatter<int32_t, 16>(out_id, dst, id, take);
     before += static_cast<uint32_t>(inclusive[15]);
   }
@@ -729,34 +741,38 @@ inline void local_select(esimd::simd<uint32_t, 64> keys, int t, int n, int start
 
 // A work-group stages the prepared query once. In fused mode each
 // thread owns four adjacent tiles and keeps their order keys in registers.
-template <int W, bool Fused>
+template <int W, bool Fused, bool Direct>
 class CsaPreparedScoreK;
-template <int W, bool Fused>
+template <int W, bool Fused, bool Direct = false>
 sycl::event prepared_score(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w,
                            const CsaKv &kv, const CsaSel *cand, const SegW &sw, int bound, int rank, int cards,
-                           const CsaIndexScratch &sc) {
+                           const CsaIndexScratch &sc, const CsaSel &sel) {
   static_assert(!Fused || W * 64 == kLocalRows);
+  static_assert(!Direct || Fused);
   const uint32_t *packed = sc.cand_key + kPackedAt;
   const float *yx = sc.yx;
   const bf16 *ikc = kv.ik;
   const int32_t *pages0 = kv.pages;
   const int32_t *cblk = cand ? cand->blocks : nullptr, *cnb = cand ? cand->nblocks : nullptr;
   uint32_t *out = sc.score, *winners = sc.cand_key;
-  int32_t *cnt_out = sc.cnt, *winner_id = sc.cand_id;
+  int32_t *cnt_out = sc.cnt, *winner_id = Direct ? sel.ids : sc.cand_id, *selected = sel.n;
   const int slot_pages = kv.slot_pages, R = ro.ratio, xn = w.x.n, xw = ro.xw;
   const int stride = sc.score_stride, cbs = s.cand_blocks;
   const int nchunk = (bound + 15) / 16;
   const int mt = Fused ? 4 : std::clamp((rows * nchunk + 2047) / 2048, 1, 16);
   const int ngrp = (nchunk + W * mt - 1) / (W * mt);
   const int local = (ngrp + cards - 1) / cards;
-  return q.parallel_for<CsaPreparedScoreK<W, Fused>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(local) * W}, {1, W}),
-                                                     [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+  const sycl::nd_range<2> grid({static_cast<size_t>(rows), static_cast<size_t>(local) * W}, {1, W});
+  return q.parallel_for<CsaPreparedScoreK<W, Fused, Direct>>(grid, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kQuerySlm>();
     const int r = sw.first + static_cast<int>(it.get_global_id(0)), group = static_cast<int>(it.get_group(1));
     const int g = group * cards + rank, t = static_cast<int>(it.get_local_id(1));
     const SegRow sr = seg_row(sw.rec, sw.stride, sw.seg_rows, r);
     if (sr.slot < 0) {
-      if (group == 0 && t == 0) cnt_out[r] = 0;
+      if (group == 0 && t == 0) {
+        cnt_out[r] = 0;
+        if constexpr (Direct) selected[r] = 0;
+      }
       return;
     }
     const int nv = sw.tree_mask ? (sr.pos - sr.j) / R : (sr.pos + 1) / R;
@@ -766,7 +782,10 @@ sycl::event prepared_score(sycl::queue &q, const CsaShape &s, const Role &ro, in
       const int nb = cnb[r];
       cnt = nb ? kBS * (nb - 1) + nv - kBS * bl[nb - 1] : 0;
     }
-    if (group == 0 && t == 0) cnt_out[r] = cnt;
+    if (group == 0 && t == 0) {
+      cnt_out[r] = cnt;
+      if constexpr (Direct) selected[r] = cnt < kCsaTopK ? cnt : kCsaTopK;
+    }
     const int start = g * W * mt * 16;
     if (start >= cnt || (!Fused && cnt <= kCsaTopK)) return;
     const uint32_t *qrow = packed + static_cast<size_t>(r) * kListStride;
@@ -848,7 +867,11 @@ sycl::event prepared_score(sycl::queue &q, const CsaShape &s, const Role &ro, in
         else esimd::scatter<uint32_t, 16>(dst, idx * 4u, key, idx < static_cast<uint32_t>(cnt - e0));
       }
     }
-    if constexpr (Fused) {
+    if constexpr (Direct) {
+      // The sole group emits in input order, including ties and partial
+      // candidate blocks. There is no subsequent consumer of score keys.
+      local_select(local_keys, t, cnt, 0, bl, nullptr, winner_id + r * kCsaTopK);
+    } else if constexpr (Fused) {
       const int off = r * kListStride + g * kCsaTopK;
       local_select(local_keys, t, cnt - start < kLocalRows ? cnt - start : kLocalRows, start, bl, winners + off, winner_id + off);
     }
@@ -1114,11 +1137,22 @@ void check(const CsaShape &s, int layer, int rows, const Role &ro, const CsaInde
   if (ro.kv && (!w.ik || !w.c_norm || !w.ik_norm)) throw std::invalid_argument(n + "compressor weights missing");
   if (ro.idx) {
     const CsaSel &o = sel[layer];
-    if (!sc.keep_scores && sc.tp.mail && sc.tp.size != 1 &&
-        ((sc.tp.size != 4 && sc.tp.size != 8) || sc.tp.rank < 0 || sc.tp.rank >= sc.tp.size || !sc.tp.error ||
-         reinterpret_cast<uintptr_t>(sc.tp.mail) % 128 != 0))
-      throw std::invalid_argument(n + "invalid index TP group, mailbox alignment or error record");
-    if (w.iqb.n != kIH * kID || w.iqb.k != s.q_rank || !w.iqb.valid() || !sc.yiq || !sc.score || !sc.cnt || sc.score_stride < k.max_rows)
+    const auto &tp = sc.tp;
+    if (!sc.keep_scores && (tp.mail || !tp.host_mailbox) && tp.size != 1) {
+      if ((tp.size != 4 && tp.size != 8) || tp.rank < 0 || tp.rank >= tp.size || !tp.error)
+        throw std::invalid_argument(n + "invalid index TP group or error record");
+      if (tp.host_mailbox) {
+        if (reinterpret_cast<uintptr_t>(tp.mail) % 128) throw std::invalid_argument(n + "unaligned host mailbox");
+      } else {
+        for (int i = 0; i < 4; ++i) {
+          if (!tp.inbox[i] || reinterpret_cast<uintptr_t>(tp.inbox[i]) % 128)
+            throw std::invalid_argument(n + "missing or unaligned device inbox");
+          for (int j = 0; j < i; ++j)
+            if (tp.inbox[i] == tp.inbox[j]) throw std::invalid_argument(n + "duplicate device inbox");
+        }
+      }
+    }
+    if (w.iqb.n != kIH * kID || w.iqb.k != s.q_rank || !w.iqb.valid() || !sc.score || !sc.cnt || sc.score_stride < k.max_rows)
       throw std::invalid_argument(n + "iqb weights or score scratch do not match");
     if (!o.ids || !o.n || (ro.cand_src && (!o.blocks || !o.nblocks)))
       throw std::invalid_argument(n + "selection buffers missing");
@@ -1157,10 +1191,14 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
   // a row scores only when it can see more than 512 rows; below that bound its selection is every visible row
   const int nv_bound = step.pos_bound / ro.ratio;
   const bool scored = ro.idx && nv_bound > kCsaTopK;
+  const bool prepared = scored && !sc.keep_scores && sc.cand_key;
+  const bool pack = prepared && w.iqb.kind != DenseKind::i2 && w.iqb.k % 128 == 0 &&
+                    dense_auto_ksplit(w.iqb.n, w.iqb.k) == 4;
+  if (scored && !pack && !sc.yiq) throw std::invalid_argument("csa_index: FP32 projection scratch missing");
   // When tree verify shares the root selection across a single segment, only row 0 needs indexing and selection.
   const int idx_rows = (step.tree_mask && step.shared_sel && step.seg_rows == 0) ? 1 : rows;
   if (do_store || scored) e.x = dense_gemm(q, do_store ? rows : idx_rows, x, streamed(w.x), sc.yx);
-  if (do_store) e.store = store(q, s, ro, rows, w, k, sw, sc);
+  if (do_store) e.store = store(q, s, ro, rows, w, k, sw, sc, e.store_first);
   if (!ro.idx) return e;
   const CsaSel *cand = ro.cand_use ? &sel[s.cand_src] : nullptr;
   const int bound = ro.cand_use ? std::min(nv_bound, s.cand_blocks * kBS) : nv_bound;
@@ -1168,44 +1206,51 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
   const bool chunked = bound > kDirectMax;
   // The candidate source also ranks whole blocks. If pruning is required,
   // keep its full scores for the block maxima and newest-block rule.
-  const bool prepared = scored && !sc.keep_scores && sc.cand_key;
   const bool fused = prepared && !chunked && sc.cand_id &&
                      (!ro.cand_src || bound <= s.cand_blocks * kBS);
-  const bool distributed = prepared && sc.tp.mail && sc.tp.size > 1;
-  const int cards = distributed ? sc.tp.size : 1, rank = distributed ? sc.tp.rank : 0;
-  const bool by_row = distributed && idx_rows >= cards;
-  const int first = by_row ? idx_rows * rank / cards : 0;
-  const int nr = by_row ? idx_rows * (rank + 1) / cards - first : idx_rows;
+  const bool enabled = prepared && (sc.tp.mail || !sc.tp.host_mailbox);
+  const auto plan = csa_index_plan(idx_rows, bound, sc.tp.rank, enabled ? sc.tp.size : 1);
+  const int first = plan.first, nr = plan.rows;
+  // Resolve only the local quartet on the host. TP8's two groups never
+  // see one another's device addresses. Host mail uses disjoint ranges.
+  CsaIndexScratch group = sc;
+  if (plan.size > 1) {
+    if (sc.tp.host_mailbox)
+      for (int i = 0; i < 4; ++i) group.tp.inbox[i] = sc.tp.mail + (sc.tp.rank - plan.rank + i) * kInbox;
+    group.tp.mail = nullptr;
+    group.tp.rank = plan.rank;
+    group.tp.size = plan.size;
+  }
   SegW owned = sw;
   owned.first = first;
   if (scored) {
-    const int parts = by_row ? 1 : cards, part = by_row ? 0 : rank;
-    if (parts > 1) {
-      e.iqb = project_heads(q, idx_rows, qr, w.iqb, sc.yiq, part, parts);
-    } else if (by_row && first + row_shape(nr) <= row_shape(idx_rows)) {
+    const int parts = plan.by_row ? 1 : plan.size, part = plan.by_row ? 0 : plan.rank;
+    if (pack) {
+      e.iqb = project_heads(q, nr, qr, w, owned, sc.cand_key + kPackedAt, part, parts);
+    } else if (plan.by_row && first + row_shape(nr) <= row_shape(idx_rows)) {
       // The dense kernel may touch padded rows. Do not point a padded
       // launch past the end of the last rank's input or output.
       e.iqb = dense_gemm(q, nr, qr + first * s.q_rank, streamed(w.iqb), sc.yiq + first * kQuery);
-    } else if (by_row && nr <= 8 && w.iqb.kind != DenseKind::i2 && w.iqb.k % 128 == 0 &&
-               dense_auto_ksplit(w.iqb.n, w.iqb.k) == 4) {
-      e.iqb = project_heads(q, nr, qr + first * s.q_rank, w.iqb, sc.yiq + first * kQuery, 0, 1);
     } else {
       e.iqb = dense_gemm(q, idx_rows, qr, streamed(w.iqb), sc.yiq);
     }
     if (!prepared) {
       e.score = score_fast<4>(q, s, ro, idx_rows, w, k, cand, sw, bound, sc);
     } else {
-      e.prepare = prepare_query(q, nr, w, owned, sc, part, parts);
-      if (parts > 1) e.queries = share<Share::query>(q, sc, nr, kQuery, out);
-      if (fused) {
-        e.score = prepared_score<32, true>(q, s, ro, nr, w, k, cand, owned, bound, part, parts, sc);
+      if (!pack) e.prepare = prepare_query(q, nr, w, owned, sc, part, parts);
+      if (parts > 1) e.queries = share<Share::query>(q, group, nr, kQuery, out, e.queries_send);
+      if (fused && bound <= kLocalRows) {
+        // One list per owned row, with no head split at these bounds.
+        e.score = prepared_score<32, true, true>(q, s, ro, nr, w, k, cand, owned, bound, 0, 1, sc, out);
+      } else if (fused) {
+        e.score = prepared_score<32, true>(q, s, ro, nr, w, k, cand, owned, bound, part, parts, sc, out);
         // Every rank sends at least one list, even if it is empty. This
         // also keeps the double-buffer hand-off valid at short context.
         if (parts > 1)
-          e.candidates = share<Share::winners>(q, sc, nr, std::max(parts, (bound + kLocalRows - 1) / kLocalRows), out);
+          e.candidates = share<Share::winners>(q, group, nr, std::max(parts, (bound + kLocalRows - 1) / kLocalRows), out, e.candidates_send);
         e.select = merge_lists(q, first, nr, out, sc);
       } else {
-        e.score = prepared_score<8, false>(q, s, ro, nr, w, k, cand, owned, bound, 0, 1, sc);
+        e.score = prepared_score<8, false>(q, s, ro, nr, w, k, cand, owned, bound, 0, 1, sc, out);
       }
     }
   }
@@ -1221,11 +1266,15 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
     qs.cand_n = sc.cand_n;
     qs.sel = out.ids + first * kCsaTopK;
     qs.sel_n = out.n + first;
-    e.chunked = qsa_select(q, nr, sc.score + static_cast<size_t>(first) * sc.score_stride, sc.score_stride, sc.cnt + first, bound, qs);
+    auto *merge = qsa_select_chunk(bound) < bound ? &e.chunk_merge.emplace() : nullptr;
+    e.chunked = qsa_select(q, nr, sc.score + static_cast<size_t>(first) * sc.score_stride, sc.score_stride, sc.cnt + first, bound, qs, merge);
   }
-  if (by_row) {
-    e.share = share<Share::ids>(q, sc, idx_rows, kCsaTopK, out);
-    if (ro.cand_src) e.share = share<Share::blocks>(q, sc, idx_rows, s.cand_blocks, out);
+  if (plan.by_row) {
+    e.share = share<Share::ids>(q, group, idx_rows, kCsaTopK, out, e.ids_send);
+    if (ro.cand_src) {
+      e.ids_take = e.share;
+      e.share = share<Share::blocks>(q, group, idx_rows, s.cand_blocks, out, e.blocks_send);
+    }
   }
   return e;
 }
@@ -1247,7 +1296,7 @@ CsaIndexEvents csa_index_store(sycl::queue &q, const CsaShape &s, int layer, int
     throw std::invalid_argument("csa_index_store: kv cache missing or smaller than pos_bound / ratio");
   const SegW sw{step.pos, step.stride, step.seg_rows, nullptr, nullptr};
   e.x = dense_gemm(q, rows, x, streamed(w.x), sc.yx);
-  e.store = store(q, s, ro, rows, w, k, sw, sc);
+  e.store = store(q, s, ro, rows, w, k, sw, sc, e.store_first);
   return e;
 }
 
