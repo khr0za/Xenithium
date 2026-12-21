@@ -159,13 +159,17 @@ inline void select_stage(Config &cfg, int stage, int split_layer = split) {
 
 // GPU DSpark TP4 per-card VRAM on Socket 1 (calibrated to dspark_gpu.cpp: 1.949 GiB @ 5 slots, 1.980 GiB @ 16 slots).
 inline constexpr uint64_t kDsparkTp4BaseBytes = 2078000000ull;
+inline constexpr uint64_t kDsparkStage1EmbedStageBytes =
+    static_cast<uint64_t>(kernels::kStepRows32) * 5120ull * 2ull +
+    static_cast<uint64_t>(kernels::kStepRows32) * 4ull;
 inline constexpr uint64_t kDsparkTp4SlotBytes =
     3ull * DSpark::window * kernels::kCsaLat * sizeof(float) +
     static_cast<uint64_t>(DSpark::feature_rows) * DSpark::taps * (DSpark::width / ranks) * sizeof(float);
 inline constexpr uint64_t kStageFixedOverheadBytes = 256ull << 20;  // wires, step scratch, RoPE, tables
 
 inline uint64_t dspark_tp4_vram_bytes(int slots, bool continuous_pp2, int64_t vocab = DSpark::vocab) {
-  uint64_t b = kDsparkTp4BaseBytes + static_cast<uint64_t>(std::max(1, slots)) * kDsparkTp4SlotBytes;
+  uint64_t b = kDsparkTp4BaseBytes + kDsparkStage1EmbedStageBytes +
+               static_cast<uint64_t>(std::max(1, slots)) * kDsparkTp4SlotBytes;
   if (continuous_pp2 && slots > 1)
     b += 64ull * static_cast<uint64_t>(vocab / ranks) * sizeof(float);
   return b;
@@ -189,7 +193,7 @@ struct SplitInput {
   std::vector<uint64_t> layer_dense;    // [40] per-card TP4 dense bytes
   std::vector<uint64_t> layer_experts;  // [40] per-card TP4 routed expert bytes
   uint64_t lm_head_bytes = 0;           // Stage 1 output.weight + output_norm.weight
-  uint64_t dspark_embed_bytes = 0;      // Stage 1 BF16 token_embd.weight when --mtp active
+  uint64_t dspark_embed_bytes = 0;      // Stage 1 token_embd VRAM (0 with P17-E host-pinned Socket-1 gather)
   uint64_t dspark_runtime_bytes = 0;    // Stage 1 GPU DSpark runtime bytes when --mtp active
   uint64_t stage1_extra_bytes = 0;      // Stage 1 prefix_logits (when slots > 1)
   int slots = 1;

@@ -60,6 +60,7 @@ sycl::event scatter(sycl::queue &q, const PairWire &pw, const hop3::Plan &p, Inp
   const auto &quad = pw.quad;
   const auto &d = quad.dma;
   hop3::check_dma(q, quad);
+  hop3::ce_clean_dirty_inbox(q, quad, pair_wire_words(p.n, quad.cards), pw.wait_cycles, pw.error);
   const auto qp = mail::intra_quad_peers(quad);
   const size_t slot = pair_slot_at(p.parity, 0, p.n, 0);
   const size_t stripes = p.width() / mail::kMailMsgWords;
@@ -412,6 +413,7 @@ sycl::event moe_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const float
   const bool can_fuse = s.rows_cap >= 4 && mhc_esimd::cache_enabled() && mhc_esimd::has_32_xe_cores(q);
   const auto *fn = can_fuse ? mhc_esimd::cached_fn_vnni(q, s.width(), w.fn) : nullptr;
   const bool b16 = rows >= 2 && hop3::policy().quad_bf16(n);
+  hop3::ce_clean_dirty_inbox(q, wire.quad, pair_wire_words(n, wire.quad.cards), wire.wait_cycles, wire.error);
   if (!fn) {
     if (oct) hop3::copy_add(q, plan, wire, send, out);
     else if (rows == 1) {

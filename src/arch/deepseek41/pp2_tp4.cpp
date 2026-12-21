@@ -91,6 +91,7 @@ pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, con
   pp2::SplitInput in;
   card_dense_bytes_by_layer(cfg, pp2::ranks, options.dense_bytes, dspark,
                             in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+  if (dspark) in.dspark_embed_bytes = 0;
   in.layer_experts = card_expert_bytes_by_layer(cfg, types, pp2::ranks, true, true);
   in.dspark_runtime_bytes = dspark ? pp2::dspark_tp4_vram_bytes(options.slots, continuous, cfg.vocab) : 0;
   in.stage1_extra_bytes =
@@ -114,8 +115,12 @@ pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, con
   }
   if (vram_ok) {
     const uint64_t reserve = static_cast<uint64_t>(std::max(0.0, options.reserve_gib) * 1073741824.0) + pp2::kStageFixedOverheadBytes;
+    constexpr uint64_t kB1Stage1FreeMin = static_cast<uint64_t>(31.43 * 1073741824.0);
+    constexpr uint64_t kB1Stage1ReserveCap = 512ull << 20;
+    const uint64_t s1_reserve =
+        (options.slots == 1 && s1_free > kB1Stage1FreeMin) ? std::min(reserve, kB1Stage1ReserveCap) : reserve;
     in.stage0_vram_budget = s0_free > reserve ? s0_free - reserve : 1;
-    in.stage1_vram_budget = s1_free > reserve ? s1_free - reserve : 1;
+    in.stage1_vram_budget = s1_free > s1_reserve ? s1_free - s1_reserve : 1;
   }
   return pp2::plan_balanced_split(cfg, in);
 }

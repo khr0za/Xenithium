@@ -105,6 +105,10 @@ void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf
 }
 }  // namespace
 
+namespace xenithium::kernels {
+decltype(pair_reduce_mhc_post_pre) moe_reduce_mhc_post_pre;
+}
+
 namespace xenithium::arch::deepseek41 {
 
 namespace k = xenithium::kernels;
@@ -179,17 +183,6 @@ double span_ms(const sycl::event &e) {
   }
 }
 
-double barrier_delta_ms(const sycl::event &a, const sycl::event &b) {
-  try {
-    namespace ep = sycl::info::event_profiling;
-    const uint64_t t0 = a.get_profiling_info<ep::command_end>();
-    const uint64_t t1 = b.get_profiling_info<ep::command_end>();
-    return t1 > t0 ? static_cast<double>(t1 - t0) * 1e-6 : 0.0;
-  } catch (const sycl::exception &) {
-    return 0.0;
-  }
-}
-
 enum KprofCat : int {
   kKprofHead = 0,
   kKprofMhc = 1,
@@ -202,7 +195,7 @@ enum KprofCat : int {
 struct KprofRun {
   std::vector<std::pair<int, sycl::event>> marks;
   std::vector<k::CsaEvents> csa_prep;
-  std::vector<std::pair<sycl::event, sycl::event>> csa_idx;
+  std::vector<k::CsaIndexEvents> csa_idx;
   std::vector<k::CsaEvents> csa_dec;
   std::vector<k::MoeEvents> moe;
 };
@@ -332,7 +325,7 @@ struct KprofState {
       dense_attn += span_ms(e.a);
       csa_attn += span_ms(e.prep);
     }
-    for (const auto &p : run.csa_idx) csa_idx += barrier_delta_ms(p.first, p.second);
+    for (const auto &e : run.csa_idx) csa_idx += e.span_ms(span_ms);
     for (const auto &e : run.csa_dec) {
       dense_attn += span_ms(e.qb) + span_ms(e.oa) + span_ms(e.ob);
       csa_attn += span_ms(e.attn) + span_ms(e.merge);
@@ -953,10 +946,20 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     cards_.push_back(std::move(card));
   }
   if (!opt_.host_attention && (nc_ == 4 || nc_ == 8)) {
-    auto *mail = static_cast<uint32_t *>(fab.alloc_mailbox(0, k::csa_index_mail_bytes(nc_), true));
-    cards_[0]->mem.push_back(mail);
-    std::memset(mail, 0xff, k::csa_index_mail_bytes(nc_));
-    for (int c = 0; c < nc_; ++c) cards_[static_cast<size_t>(c)]->isc.tp = {c, nc_, mail, cards_[static_cast<size_t>(c)]->err};
+    const size_t bytes = k::csa_index_mail_bytes(4) / 4;
+    std::array<uint32_t *, 8> inbox{};
+    for (int c = 0; c < nc_; ++c) {
+      inbox[static_cast<size_t>(c)] =
+          static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, this, c, nc_, bytes));
+      cards_[static_cast<size_t>(c)]->mem.push_back(inbox[static_cast<size_t>(c)]);
+      fab.compute(static_cast<size_t>(c)).memset(inbox[static_cast<size_t>(c)], 0xff, bytes).wait_and_throw();
+    }
+    for (int c = 0; c < nc_; ++c) {
+      auto &tp = cards_[static_cast<size_t>(c)]->isc.tp;
+      tp = {c, nc_, nullptr, cards_[static_cast<size_t>(c)]->err};
+      tp.host_mailbox = false;
+      for (int i = 0; i < 4; ++i) tp.inbox[i] = inbox[static_cast<size_t>((c / 4) * 4 + i)];
+    }
   }
   if (tier_budget.tiering) {
     kv_tier_ = std::make_shared<CsaKvTierRuntime>(fab_, cfg_, kv_fmt_, nc_, slots_, cap_, cards_, tier_cfg);
@@ -1011,6 +1014,8 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       if (nc_ == 8) {
         K.pw.quad.dma.hold = pw_hold[static_cast<size_t>(c)], K.pw.quad.dma.sent = pw_sent[static_cast<size_t>(c)];
         K.mw.quad.dma.hold = mw_hold[static_cast<size_t>(c)], K.mw.quad.dma.sent = mw_sent[static_cast<size_t>(c)];
+      } else if (opt.pp2_tp4) {
+        K.mw.quad.dma.hold = K.csc.partial;
       }
     } else {
       K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
@@ -2236,9 +2241,8 @@ void Model::Card::submit_attention_prep_index(sycl::queue &q, const Config &cfg,
   const k::CsaEvents ce = k::csa_prep(q, cs, tp, l, rows, input, w, win[ls], st, csc);
   if (tl_kprof_run && c == 0) tl_kprof_run->csa_prep.push_back(ce);
   if (source) {
-    if (tl_kprof_run && c == 0) tl_kprof_run->csa_idx.push_back({q.ext_oneapi_submit_barrier(), {}});
-    k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
-    if (tl_kprof_run && c == 0) tl_kprof_run->csa_idx.back().second = q.ext_oneapi_submit_barrier();
+    const auto ie = k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
+    if (tl_kprof_run && c == 0) tl_kprof_run->csa_idx.push_back(ie);
   }
 }
 
@@ -2353,6 +2357,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   if (dump) dump_dev("hc_init", -1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
   auto make_moe_pw = [](const k::MoeWire &mw) {
     k::PairWire pw;
+    pw.inbox = mw.inbox;
     pw.error = mw.error;
     pw.wait_cycles = mw.wait_cycles;
     pw.quad = mw.quad;
@@ -2363,7 +2368,8 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
   const bool can_fuse_moe_mhc =
-      fuse_hop3_mhc && nc_ == k::kWireOctMax && !opt_.pp2_tp4 &&
+      fuse_hop3_mhc && H == 5120 &&
+      (nc_ == k::kWireOctMax || (nc_ == k::kWireCardsMax && opt_.pp2_tp4 && rows <= k::kPairRows)) &&
       k::oct_dma_mhc_post_pre_supported(&mpw0, hs, rows, S.mhc.attn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   bool moe_deferred = false;
   for (int l = cfg_.first_layer; l < L; ++l) {
@@ -2386,8 +2392,8 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         Card &K = *cards_[static_cast<size_t>(c)];
         const size_t cs = static_cast<size_t>(c);
         const k::PairWire mpw = make_moe_pw(K.mw);
-        k::pair_reduce_mhc_post_pre(q, rows, H, K.mw.quad.dma.hold, mpw, moe_parity_, K.y, hs, head_->res(c),
-                                    S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], attention_input(K, l, native_tree), K.mix, K.mix);
+        k::moe_reduce_mhc_post_pre(q, rows, H, K.mw.quad.dma.hold, mpw, moe_parity_, K.y, hs, head_->res(c),
+                                   S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], attention_input(K, l, native_tree), K.mix, K.mix);
       }
       moe_parity_ ^= 1;
       moe_deferred = false;
