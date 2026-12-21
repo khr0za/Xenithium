@@ -2505,7 +2505,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       prev[static_cast<size_t>(c)] = G.card[c].mix + last_r;  // F_39
     }
     head_->final_norm(1, hs, prev.data());
-    head_->lm_pick(1);
+    head_->lm_pick(1, true);
     const uint32_t e = check_queues(true);
     for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
     cpu_timeout_check();
@@ -2522,7 +2522,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         prev[static_cast<size_t>(c)] = mix_of(c, ch);  // F_39
       }
       head_->final_norm(rows, hs, prev.data());
-      head_->lm_pick(rows);
+      head_->lm_pick(rows, true);
       if (ch != NC - 1) head_->wait();
       if (ch == NC - 1) {  // the checks of a step, once per call
         const uint32_t e = check_queues(true);

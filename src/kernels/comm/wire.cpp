@@ -1759,6 +1759,26 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
   return copy_add_mhc_post_pre(q, plan, wire, send, block_out, mhc);
 }
 
+bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int rows, const float *norm_w) {
+  if (!wire || wire->owner.on() || wire->i8 || wire->bf16 || !wire->quad.on()) return false;
+  if (wire->quad.cards != kWireOctMax || !wire->quad.dma.on() || s.hidden > wire->quad.dma.n_max) return false;
+  if (!norm_w || rows < 1 || rows > 8 || rows > s.rows_cap) return false;
+  const int token_width = wire->quad.dma.token_width ? wire->quad.dma.token_width : s.hidden;
+  if (token_width != s.hidden) return false;
+  const auto &pol = hop3::policy();
+  if (pol.rs && hop3::use_stripes(rows, s.hidden, token_width)) return false;
+  const hop3::Plan plan{rows, s.hidden, wire->quad.dma.n_max, 0, pol.format(rows), token_width, false};
+  return hop3::can_fuse_mhc_post_pre(plan, s, rows) && mhc_esimd::cache_enabled();
+}
+
+sycl::event pair_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity,
+                                     bf16 *block_out, const MhcShape &s, bf16 *res, const MhcWeights &w,
+                                     const MhcScratch &sc, const float *norm_w, bf16 *x, MhcMix *mix,
+                                     const MhcMix *prev) {
+  const hop3::MhcPostPreArgs mhc{s, res, w, sc, norm_w, x, mix, prev};
+  return hop3::reduce_oct_dma_mhc_post_pre(q, rows, n, part, wire, parity, block_out, mhc);
+}
+
 sycl::event reduce_oct_dma(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
   const OctDma &d = wire.quad.dma;
   const size_t card = static_cast<size_t>(wire.quad.card);

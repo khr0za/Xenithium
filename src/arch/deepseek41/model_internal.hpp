@@ -54,7 +54,8 @@ struct Model::Card {
   // CSA (device attention)
   void submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
                         bf16 *input, bf16 *output, int32_t *record, kernels::CsaSel *selections, int seg_rows, int parity,
-                        float *partial = nullptr, const uint64_t *tree_mask = nullptr, const int32_t *tree_pos = nullptr);
+                        float *partial = nullptr, const uint64_t *tree_mask = nullptr, const int32_t *tree_pos = nullptr,
+                        bool defer_reduce = false);
   kernels::CsaScratch csc;
   std::vector<kernels::CsaWin> win;      // [layer]
   std::vector<kernels::CsaKv> kv;        // [layer]: set at the kv sources

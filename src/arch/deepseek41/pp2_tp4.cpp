@@ -2,6 +2,7 @@
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
+#include "dspark_schedule.hpp"
 #include "head.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/util/env.hpp"
@@ -210,6 +211,30 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     throw;
   }
   input.in_prompt_ = false;
+}
+
+void Model::pipeline_window(const BatchWindow &win) {
+  auto &input = pp_->encoder;
+  pp_->prefix.clear();
+  pp_->carry = {};
+  pp_->preview = {};
+  Receiver dst0;
+  input.head_->lane = 0;
+  head_->lane = 0;
+  for (int c = 0; c < nc_; ++c) dst0.data[c] = head_->res(c);
+  input.in_prompt_ = false;
+  input.recorded_ = false;
+  try {
+    input.run_window(win, true);
+    auto &handoff = pp_->handoff[0];
+    handoff.transfer(*handoff.link, dst0, win.bucket_rows, cfg_.hidden);
+    handoff.consume();
+    run_window(win, true);
+    recorded_ |= input.recorded_;
+  } catch (...) {
+    drain();
+    throw;
+  }
 }
 
 }  // namespace xenithium::arch::deepseek41

@@ -482,6 +482,7 @@ void DSparkGpu::capture(int card, int tap, int rows, int pos, const int32_t *seg
       const auto *record = seg + s * k::kSegRec;
       p = {record[k::kSegSlot], record[k::kSegPos] + r - s * seg_rows};
     }
+    if (p.slot < 0) return;  // masked tail row: never mutate feature ring
     if (draft_socket(split, p.slot) != card / tp) return;
     const auto *x = res + r * 4 * H + (card % tp) * channels + j;
     float sum = 0;

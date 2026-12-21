@@ -165,6 +165,17 @@ sycl::event pair_wire_init(sycl::queue &q, int n_max, uint32_t *inbox, int cards
 // part fp32 [rows][n] (rows < `rows` read); out bf16 [rows][n]; rows 1..8. n % 64 == 0, n <= the inbox's n_max.
 sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, const PairWire *wire, int parity,
                         sycl::ext::oneapi::bfloat16 *out);
+struct MhcShape;
+struct MhcWeights;
+struct MhcScratch;
+struct MhcMix;
+// Fused TP8 Hop-3 Copy-Engine DMA all-reduce + mhc_post_pre (R=1..8 non-RS Hop-3 DMA path; falls back cleanly otherwise).
+bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int rows, const float *norm_w);
+sycl::event pair_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity,
+                                     sycl::ext::oneapi::bfloat16 *block_out, const MhcShape &s,
+                                     sycl::ext::oneapi::bfloat16 *res, const MhcWeights &w, const MhcScratch &sc,
+                                     const float *norm_w, sycl::ext::oneapi::bfloat16 *x, MhcMix *mix,
+                                     const MhcMix *prev = nullptr);
 // The exchange pair_reduce runs on a wire (row_sum.hpp).
 inline SumWire sum_wire(const PairWire *w) {
   if (!w) return SumWire::none;

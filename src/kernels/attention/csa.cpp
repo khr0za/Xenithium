@@ -214,6 +214,7 @@ sycl::event prep_launch(sycl::queue &q, const CsaShape &s, int rows, const CsaWe
     const int d0 = kt * kPrepItems;
     v = v * inv * esimd::block_load<float, kPrepItems>(kvn + d0);
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+    if (srw.slot < 0) return;  // masked tail row: never mutate KV window ring
     int p_rope = srw.pos;
     if (tmask) {
       const int p0 = srw.pos - srw.j;
@@ -299,6 +300,7 @@ sycl::event attn_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool
         const int r = static_cast<int>(it.get_group(0)), hg0 = static_cast<int>(it.get_group(1)) * HGN_WG;
         const int tile = static_cast<int>(it.get_group(2)), i = static_cast<int>(it.get_local_id(2));
         const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+        if (srw.slot < 0) return;  // masked tail row: skip KV gather
         const int p = srw.pos;
         const int nw = p + 1 < kCsaWin ? p + 1 : kCsaWin;
         const int nsel = comp ? nsel_p[r] : 0;
@@ -576,6 +578,7 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
         const int n_blk = (seg_len - blk_r0 < kRowsWg) ? (seg_len - blk_r0) : kRowsWg;
 
         const SegRow srw0 = seg_row(rec, rstride, seg_rows, r_seg0);
+        if (srw0.slot < 0) return;  // masked tail segment: skip KV gather
         const int slot = srw0.slot, p0 = srw0.pos;
         const int nw_hist = p0 < (kCsaWin - 1) ? p0 : (kCsaWin - 1);
         const int nh_tiles = (nw_hist + kTile - 1) / kTile;
@@ -1164,6 +1167,10 @@ sycl::event merge(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool comp,
         const int r = static_cast<int>(it.get_group(0)), h = static_cast<int>(it.get_group(1));
         const int d0 = static_cast<int>(it.get_global_id(2)) * 32;
         const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+        if (srw.slot < 0) {
+          esimd::block_store<bf16, 32>(ol + (static_cast<size_t>(r) * hq + h) * kL + d0, esimd::simd<bf16, 32>(bf16(0.f)));
+          return;
+        }
         int p = srw.pos;
         int nt = 0;
         if (!tree_mode) {
@@ -1272,7 +1279,8 @@ CsaEvents csa_decode(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int lay
     if (!lat_ok || !kv->pages || !sel || !sel->ids || !sel->n || s.top_k > kCsaMaxKeys - kCsaWin)
       throw std::invalid_argument("csa_decode: a compressed layer needs the CsaKv and CsaSel of its sources (top_k <= 512)");
   }
-  if ((tp.cards > 1) != (wire != nullptr)) throw std::invalid_argument("csa_decode: a wire is needed exactly with more than one card");
+  if (!sc.defer_sum && (tp.cards > 1) != (wire != nullptr))
+    throw std::invalid_argument("csa_decode: a wire is needed exactly with more than one card");
   if (!sc.yq || !sc.part || !sc.ol) throw std::invalid_argument("csa_decode: missing scratch buffers");
   const SegW sw{step.pos, step.stride, step.seg_rows, step.tree_mask, step.tree_pos, step.shared_sel, step.reuse_kv};
   int tiles = 0;

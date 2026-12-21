@@ -62,6 +62,7 @@ inline constexpr int kMaxSlots = 16;
 class Head;
 class HostAttn;
 class EngramTable;
+struct BatchWindow;
 
 // The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
 // pool computes all of them: pct must be 100 and min_cold 1.
@@ -162,6 +163,7 @@ class Model {
   bool step_recorded() const { return recorded_; }
   int verify_rows_cap(int width) const;
   void verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot);
+  void verify_window(const BatchWindow &win);
   void discard_suffix(int rows, int slot = 0);
   int step_rows_cap() const { return step_cap_; }
 
@@ -320,6 +322,7 @@ class Model {
   void pipeline_groups(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot);
   void pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt = false,
                      bool all_heads = true, const std::function<void(int, int)> &each = {});
+  void pipeline_window(const BatchWindow &win);
   std::vector<DraftRow> gpu_draft(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
                                   int depth, const int64_t *positions);
   struct Card;
@@ -330,12 +333,13 @@ class Model {
   std::unique_ptr<DSpark> dspark_;
   bool recorded_ = false;
   float *features_ = nullptr;
-  void capture(int layer, int rows, int pos, const sycl::ext::oneapi::bfloat16 *res);
+  void capture(int layer, int rows, int pos, const sycl::ext::oneapi::bfloat16 *res, int seg_rows = 0);
   void replay_one(int64_t need);
   uint32_t check_queues(bool pick);
   void submit_step(int rows, int64_t bound, int seg_rows, bool pending, bool project = true);
   void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project = true, const std::function<void()> &lookahead = {});
-  void submit_attention(int l, int rows, int64_t bound, int seg_rows);
+  void run_window(const BatchWindow &win, bool project = true);
+  void submit_attention(int l, int rows, int64_t bound, int seg_rows, bool defer_reduce = false);
   void submit_attention(int l, int rows, int64_t bound, sycl::ext::oneapi::bfloat16 *const *x, sycl::ext::oneapi::bfloat16 *const *y,
                         int32_t *const *seg, kernels::CsaSel *const *sel, int seg_rows = 0);
   void setup_group(const l0::Loader &loader);

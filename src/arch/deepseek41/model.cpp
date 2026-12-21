@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "attn_host.hpp"
+#include "dspark_schedule.hpp"
 #include "head.hpp"
 #include "model_internal.hpp"
 #include "step_graph.hpp"
@@ -385,7 +386,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     if (pp_ && slots_ > 1) K.prefix_logits = static_cast<float *>(dev(R * head_->vocab_per_card() * sizeof(float)));
     K.hsc.part = static_cast<float *>(dev(k::mhc_part_floats(S.mhc.shape) * 4));
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
-    K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
+    K.seg = static_cast<int32_t *>(dev(k::kSegRec * k::kMaxSegs * 4));
     K.err = head_->card(c).wire.error + 16;
     K.err_host = static_cast<uint32_t *>(fab.alloc_host(c, 3 * 64));
     K.mem.push_back(K.err_host);
@@ -891,6 +892,32 @@ void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, i
   run_step(tokens, rows, slots.data(), rows_per_slot);
 }
 
+void Model::verify_window(const BatchWindow &win) {
+  if (!win.valid(slots_, cap_) || win.empty() || win.bucket_rows > step_cap_)
+    throw std::invalid_argument("DSpark: invalid verification window");
+  for (const auto &seg : win.segments)
+    if (seg.pos0 != pos_[seg.slot])
+      throw std::invalid_argument("DSpark: verification window position mismatch");
+  if (!win.has_masked_tail()) {
+    int32_t toks[k::kStepRows64]{};
+    for (int r = 0; r < win.active_rows; ++r) toks[r] = win.rows[static_cast<size_t>(r)].token;
+    if (win.segments.size() == 1) return step(toks, win.active_rows, win.segments[0].slot);
+    if (win.is_uniform()) {
+      const int rps = win.segments[0].rows;
+      const int max_rps = std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
+                                   tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0);
+      if (rps <= max_rps && win.active_rows <= verify_rows_cap(rps)) {
+        std::vector<int> slots;
+        slots.reserve(win.segments.size());
+        for (const auto &seg : win.segments) slots.push_back(seg.slot);
+        return verify_batch(slots, toks, rps);
+      }
+    }
+  }
+  if (pp_) return pipeline_window(win);
+  run_window(win, true);
+}
+
 bool Model::beam_tree_enabled() const { return head_->spark && head_->spark->beam_tree_enabled(); }
 
 spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth, int budget) {
@@ -1167,8 +1194,104 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   }
 }
 
+// Zero-pad heterogeneous per-slot step with optional coarse-bucket slot=-1 masked tail rows.
+void Model::run_window(const BatchWindow &win, bool project) {
+  project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
+  if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {
+    g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
+    std::fprintf(stderr, "deepseek41 model: TEST: %s found: the next pool request sleeps %d ms\n",
+                 test_stall_file_.c_str(), 2 * opt_.moe_cpu.timeout_ms + 100);
+  }
+  const int rows = win.bucket_rows;
+  if (rows < 1 || rows > step_cap_)
+    throw std::invalid_argument("deepseek41 model: window rows 1.." + std::to_string(step_cap_));
+  int32_t toks[k::kStepRows64]{};
+  for (int r = 0; r < rows; ++r) {
+    toks[r] = win.rows[static_cast<size_t>(r)].token;
+    if (toks[r] < 0 || toks[r] >= cfg_.vocab)
+      throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
+  }
+  const bool decode = true;
+  if (experts_) experts_->scan(!decode || in_prompt_);
+  if (warm_hold_ms_ > 0 && decode && !in_prompt_ && experts_) {
+    experts_->hold_warm(warm_hold_ms_);
+    if (!warm_held_) {
+      warm_held_ = true;
+      const auto ws = experts_->stats();
+      std::fprintf(stderr, "deepseek41: warm read paused at the first decode step (XEN_DS_WARM_STOP_DECODE): %.1f GB read, done %d\n",
+                   static_cast<double>(ws.warm_bytes) * 1e-9, ws.warm_done ? 1 : 0);
+    }
+  }
+  if (!pp_) head_->set_ids(toks, rows);
+  t_ = StepTimes{};
+  const int seg_rows = 1;
+  const int64_t need = win.stage_row_records(seg_pin_, k::kSegRec);
+  if (table_) {
+    const auto id_start = std::chrono::steady_clock::now();
+    eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
+    for (const auto &seg : win.segments)
+      table_ids(toks + seg.row_offset, seg.rows, seg.pos0, seg.slot, seg.row_offset);
+    for (int r = win.active_rows; r < rows; ++r)
+      std::memcpy(eng_ids_.data() + static_cast<size_t>(r) * kEngramRowsPerToken, eng_ids_.data(),
+                  static_cast<size_t>(kEngramRowsPerToken) * sizeof(int64_t));
+    t_.table += since_ms(id_start);
+  }
+  prun_.reset();
+  const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;
+  const auto t1 = std::chrono::steady_clock::now();
+  if (part_prof_) {
+    prun_ = std::make_unique<PartRun>();
+    part_mark(-1);
+  }
+  const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
+                      seg_rows < StepGraphKey::widths &&
+                      (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ &&
+                      !fab_.profiling() && !part_prof_ && !hattn_ && opt_.dump_dir.empty();
+  try {
+    const auto read_start = std::chrono::steady_clock::now();
+    if (table_) table_->start(eng_ids_.data(), rows);
+    if (table_ && replay) table_finish(rows, eng_pin_, k::kStepRows64);
+    t_.table += since_ms(read_start);
+    if (replay) {
+      if (!graph_) graph_ = std::make_unique<StepGraph>();
+      graph_->current = StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
+      replay_one(need);
+    } else {
+      submit_step(rows, need, seg_rows, table_ != nullptr, project);
+    }
+  } catch (...) {
+    prun_.reset();
+    throw;
+  }
+  const auto t2 = std::chrono::steady_clock::now();
+  const uint32_t wire_bits = replay ? StepGraph::finish(*this, true) : check_queues(project);
+  t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  t_.wait = since_ms(t2);
+  win.commit_positions(pos_, slots_);
+  cpu_timeout_check();
+  if (wire_bits)
+    throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
+  count_hits(rows, pool0, decode);
+  if (exchange_) exchange_->tick(1);
+  if (prun_) {
+    part_collect(rows);
+    prun_.reset();
+  }
+  if (!opt_.dump_dir.empty()) {
+    std::vector<float> lg;
+    logits(rows, lg);
+    dump_host("result_output", -1, lg.data(), lg.size());
+    std::vector<int32_t> ids;
+    route_ids(rows, ids);
+    const size_t per = static_cast<size_t>(rows) * cfg_.topk;
+    for (int l = 0; l < cfg_.layers; ++l)
+      if (const int m = cfg_.moe_slot(l); m >= 0)
+        dump_host("ffn_moe_topk", l, reinterpret_cast<const float *>(ids.data() + static_cast<size_t>(m) * per), per, ".i32");
+  }
+}
+
 // Layer l's attention on x -> y, both cards. Device: csa_prep, csa_index (sources only), csa_decode (pair sum inside).
-void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows) {
+void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows, bool defer_reduce) {
   if (hattn_) {
     host_attention(l);
     return;
@@ -1177,9 +1300,10 @@ void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows) {
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     K.submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.x, K.y, K.seg, K.sel.data(), seg_rows,
-                       pair_parity_, nullptr, native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr);
+                       pair_parity_, nullptr, native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr,
+                       defer_reduce);
   }
-  pair_parity_ ^= 1;
+  if (!defer_reduce) pair_parity_ ^= 1;
 }
 
 // Device attention on each card's x[c] -> y[c], segment records seg[c] (position and slot; seg_rows 1: one record per
@@ -1192,7 +1316,7 @@ void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf1
 
 void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
                                    bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity,
-                                   float *partial, const uint64_t *tmask, const int32_t *tpos) {
+                                   float *partial, const uint64_t *tmask, const int32_t *tpos, bool defer_reduce) {
   const auto &cs = csa.shape;
   const auto &role = cs.layers[static_cast<size_t>(l)];
   // Below top-k all indexers select the same ordered prefix. The candidate source
@@ -1236,6 +1360,12 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
     k::csa_decode(q, csa.local, local_tp, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
     return;
   }
+  if (defer_reduce) {
+    auto scratch = csc;
+    scratch.defer_sum = true;
+    k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    return;
+  }
   k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, csc, &pw, parity, output);
 }
 
@@ -1277,6 +1407,20 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
   if (prun_) part_mark(kPartHead);
   if (dump) dump_dev("hc_init", -1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
+  auto make_moe_pw = [](const k::MoeWire &mw) {
+    k::PairWire pw;
+    pw.error = mw.error;
+    pw.wait_cycles = mw.wait_cycles;
+    pw.quad = mw.quad;
+    return pw;
+  };
+  const bool fuse_hop3_mhc = !hattn_ && !dump && !prun_ && nc_ == k::kWireOctMax && !opt_.pp2_tp4;
+  const bool can_fuse_attn_mhc =
+      fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
+  const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
+  const bool can_fuse_moe_mhc =
+      fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&mpw0, hs, rows, S.mhc.attn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
+  bool moe_deferred = false;
   for (int l = cfg_.first_layer; l < L; ++l) {
     const int ei = S.eng.index_of(l);
     if (pending && (ei >= 0 || l == L - 1)) {
@@ -1285,46 +1429,80 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       t_.table += since_ms(t0);
       pending = false;
     }
-    for (int c = 0; c < nc_; ++c) {
-      auto &q = fab_.compute(static_cast<size_t>(c));
-      Card &K = *cards_[static_cast<size_t>(c)];
-      bf16 *res = head_->res(c);
-      const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
-      const k::MhcMix *prev = l == 0 ? nullptr : K.mix;  // layer 0: stream 0
-      if (ei >= 0) {  // the previous layer's FFN post, the n-gram add, then this layer's attention pre
-        if (l > 0) k::mhc_post(q, hs, rows, res, K.y, K.mix);
-        if (prun_ && c == 0) part_mark(kPartMhc);
-        const auto *e = reinterpret_cast<const k::engram_bf16 *>(eng_pin_ + static_cast<size_t>(ei) * R * kEngramDim);
-        k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
-        if (prun_ && c == 0) part_mark(kPartTable);
-        k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
-      } else if (l == cfg_.first_layer) {
-        k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
-      } else {  // the previous layer's FFN post, then this layer's attention pre
-        k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
+    if (moe_deferred) {
+      const size_t ls = static_cast<size_t>(l);
+      for (int c = 0; c < nc_; ++c) {
+        auto &q = fab_.compute(static_cast<size_t>(c));
+        Card &K = *cards_[static_cast<size_t>(c)];
+        const size_t cs = static_cast<size_t>(c);
+        const k::PairWire mpw = make_moe_pw(K.mw);
+        k::pair_reduce_mhc_post_pre(q, rows, H, K.mw.quad.dma.hold, mpw, moe_parity_, K.y, hs, head_->res(c),
+                                    S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, K.mix);
       }
-      if (prun_ && c == 0) part_mark(kPartMhc);
-      if (head_->spark && l >= DSpark::first_layer)
-        head_->spark->capture(c, l - DSpark::first_layer, rows, -1, K.seg, res, seg_rows);
+      moe_parity_ ^= 1;
+      moe_deferred = false;
+      if (head_->spark && l >= DSpark::first_layer) {
+        for (int c = 0; c < nc_; ++c)
+          head_->spark->capture(c, l - DSpark::first_layer, rows, -1, cards_[static_cast<size_t>(c)]->seg, head_->res(c), seg_rows);
+      }
+    } else {
+      for (int c = 0; c < nc_; ++c) {
+        auto &q = fab_.compute(static_cast<size_t>(c));
+        Card &K = *cards_[static_cast<size_t>(c)];
+        bf16 *res = head_->res(c);
+        const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
+        const k::MhcMix *prev = l == 0 ? nullptr : K.mix;  // layer 0: stream 0
+        if (ei >= 0) {  // the previous layer's FFN post, the n-gram add, then this layer's attention pre
+          if (l > 0) k::mhc_post(q, hs, rows, res, K.y, K.mix);
+          if (prun_ && c == 0) part_mark(kPartMhc);
+          const auto *e = reinterpret_cast<const k::engram_bf16 *>(eng_pin_ + static_cast<size_t>(ei) * R * kEngramDim);
+          k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
+          if (prun_ && c == 0) part_mark(kPartTable);
+          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
+        } else if (l == cfg_.first_layer) {
+          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
+        } else {  // the previous layer's FFN post, then this layer's attention pre
+          k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
+        }
+        if (prun_ && c == 0) part_mark(kPartMhc);
+        if (head_->spark && l >= DSpark::first_layer)
+          head_->spark->capture(c, l - DSpark::first_layer, rows, -1, K.seg, res, seg_rows);
+      }
     }
-    if (dspark_) capture(l, rows, -1, head_->res(0));
+    if (dspark_) capture(l, rows, -1, head_->res(0), seg_rows);
     if (dump) {
       if (l > 0 && ei < 0) dump_dev("l_out", l - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
       if (ei >= 0) dump_dev("engram_out", l, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
       dump_dev("attn_norm", l, cards_[0]->x, static_cast<size_t>(rows) * H, true);
     }
-    submit_attention(l, rows, bound, seg_rows);
+    const bool fuse_attn_now = can_fuse_attn_mhc && S.mhc.ffn_norm[0][static_cast<size_t>(l)] != nullptr;
+    submit_attention(l, rows, bound, seg_rows, fuse_attn_now);
     if (prun_) part_mark(kPartAttn);
     if (dump) dump_dev("attn_out", l, cards_[0]->y, static_cast<size_t>(rows) * H, true);
+    if (fuse_attn_now) {
+      const size_t ls = static_cast<size_t>(l);
+      for (int c = 0; c < nc_; ++c) {
+        auto &q = fab_.compute(static_cast<size_t>(c));
+        Card &K = *cards_[static_cast<size_t>(c)];
+        const size_t cs = static_cast<size_t>(c);
+        k::pair_reduce_mhc_post_pre(q, rows, H, K.csc.partial, K.pw, pair_parity_, K.y, hs, head_->res(c),
+                                    S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix, K.mix);
+      }
+      pair_parity_ ^= 1;
+    }
+    const bool defer_moe_now =
+        can_fuse_moe_mhc && (l + 1 < L) && (S.eng.index_of(l + 1) < 0) && S.mhc.attn_norm[0][static_cast<size_t>(l + 1)] != nullptr;
     const int m = cfg_.moe_slot(l);
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
       Card &K = *cards_[static_cast<size_t>(c)];
       const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
-      k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix, K.mix);
+      if (!fuse_attn_now)
+        k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix, K.mix);
       if (prun_ && c == 0) part_mark(kPartMhc);
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
+      sc.defer_oct_reduce = defer_moe_now;
       if (c == 0 && hits_ && (rows == 1 || seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
       const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                     cpu_on_ ? &cpu_link_[c] : nullptr);
@@ -1333,7 +1511,8 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         part_mark(kPartMoe);
       }
     }
-    moe_parity_ ^= 1;
+    if (defer_moe_now) moe_deferred = true;
+    else moe_parity_ ^= 1;
     if (dump) {
       dump_dev("ffn_norm", l, cards_[0]->x, static_cast<size_t>(rows) * H, true);
       dump_dev("ffn_out", l, cards_[0]->y, static_cast<size_t>(rows) * H, true);
@@ -1411,7 +1590,7 @@ void Model::replay_one(int64_t need) {
   head_->note_lane_step(head_->lane, key.rows, bucket.head_screened, bucket.head_tiles);
 }
 
-void Model::capture(int layer, int rows, int pos, const bf16 *res) {
+void Model::capture(int layer, int rows, int pos, const bf16 *res, int seg_rows) {
   const int tap = layer - DSpark::first_layer;
   if (tap < 0 || tap >= DSpark::taps) return;
   // A replay's upper bound can exceed its live position. Grouped prefill
@@ -1421,11 +1600,17 @@ void Model::capture(int layer, int rows, int pos, const bf16 *res) {
   constexpr int H = DSpark::width;
   fab_.compute(0).parallel_for(sycl::range<1>(rows * H), [=](sycl::id<1> id) {
     const int r = id[0] / H, j = id[0] % H;
+    int p = pos + r;
+    if (pos < 0) {
+      const int s = seg_rows ? r / seg_rows : 0;
+      const auto *record = seg + s * k::kSegRec;
+      if (record[k::kSegSlot] < 0) return;  // masked tail row: never mutate feature ring
+      p = record[k::kSegPos] + (r - s * seg_rows);
+    }
     const auto *x = res + r * 4 * H + j;
     float sum = 0;
     for (int s = 0; s < 4; ++s) sum += static_cast<float>(x[s * H]);
-    const int first = pos < 0 ? seg[k::kSegPos] : pos;
-    dst[(((first + r) % DSpark::feature_rows) * DSpark::taps + tap) * H + j] = sum * 0.25f;
+    dst[((p % DSpark::feature_rows) * DSpark::taps + tap) * H + j] = sum * 0.25f;
   });
 }
 

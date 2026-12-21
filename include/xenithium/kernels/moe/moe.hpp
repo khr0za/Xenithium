@@ -266,6 +266,8 @@ struct MoeScratch {
   // MoeEvents::combine stays empty. The partials then stay in `partial` (and the route record as it is) until the launch
   // that runs the combine (moe_combine_norm). Only where moe_combine_norm_supported.
   MoeCombine *pending = nullptr;
+  // TP8 Hop-3 DMA non-RS combine only: write FP32 combined partial into quad.dma.hold and defer pair_reduce to caller.
+  bool defer_oct_reduce = false;
 };
 // The parts moe_decode stamps (MoeScratch::stamps). The shared parts exist only where the shared slot has its own
 // launches (the 8-bit formats with MoeShape::w8_fused off): gate_up and down are then the routed slots' launches.

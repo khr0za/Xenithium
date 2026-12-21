@@ -148,6 +148,7 @@ sycl::event store_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int 
     const int r = row0 + static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
     const int d0 = tid * 32;
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+    if (srw.slot < 0) return;  // masked tail row: never mutate open or compressed KV pages
     const int p = srw.pos;
     const float *y = yx + static_cast<size_t>(r) * xn;
     if (R == 2 && p % 2 == 0) {
@@ -161,7 +162,10 @@ sycl::event store_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int 
       a = esimd::block_load<float, 32>(y + d0);
     } else {
       esimd::simd<float, 32> v0, g0;
-      if (srw.j >= 1) {
+      const bool prev_in_yx = srw.j >= 1 ||
+                              (seg_rows == 1 && r > 0 && rec[(r - 1) * rstride + kSegSlot] == srw.slot &&
+                               rec[(r - 1) * rstride + kSegPos] == p - 1);
+      if (prev_in_yx) {
         const float *y0 = y - xn;
         v0 = esimd::block_load<float, 32>(y0 + d0);
         g0 = esimd::block_load<float, 32>(y0 + xg + d0);
@@ -263,7 +267,8 @@ sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
   // At R > 32 with ratio 2 and open_rows == 32, row 0 (odd p0) reads open[(p0-1)/2 % 32] while row 63 (even)
   // writes the same slot. Split into [0..31] then [32..rows-1] on the in-order queue so row 0 finishes first.
   const int open_rows = kv.open_rows > 0 ? kv.open_rows : kCsaOpen;
-  if (ro.ratio == 2 && rows > kStepRows32 && open_rows < kStepRows64 && (sw.seg_rows == 0 || seg_size(rows, sw.seg_rows) > kStepRows32)) {
+  if (ro.ratio == 2 && rows > kStepRows32 && open_rows < kStepRows64 &&
+      (sw.seg_rows == 0 || sw.seg_rows == 1 || seg_size(rows, sw.seg_rows) > kStepRows32)) {
     launch(0, kStepRows32);
     return launch(kStepRows32, rows - kStepRows32);
   }
@@ -301,6 +306,10 @@ sycl::event score_fast(sycl::queue &q, const CsaShape &s, const Role &ro, int ro
     if constexpr (NT > 1) esimd::slm_init<4 * 128 * 4>();
     const int r = static_cast<int>(it.get_global_id(0)), e0 = static_cast<int>(it.get_group(1)) * 16, t = static_cast<int>(it.get_local_id(1));
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+    if (srw.slot < 0) {
+      if (e0 == 0 && t == 0) cnt_out[r] = 0;
+      return;
+    }
     const int p0 = srw.pos - srw.j;
     int p = srw.pos;
     int nv = (p + 1) / R;
@@ -428,6 +437,10 @@ sycl::event score_mt(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
     esimd::slm_init<32 * 256>();
     const int r = static_cast<int>(it.get_global_id(0)), g = static_cast<int>(it.get_group(1)), t = static_cast<int>(it.get_local_id(1));
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+    if (srw.slot < 0) {
+      if (g == 0 && t == 0) cnt_out[r] = 0;
+      return;
+    }
     const int p0 = srw.pos - srw.j;
     int p = srw.pos;
     int nv = (p + 1) / R;
@@ -695,6 +708,13 @@ sycl::event select_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int
       const int g = static_cast<int>(it.get_group(0)), r = g / jobs, job = g % jobs, li = static_cast<int>(it.get_local_id(0));
       const bool rows_job = do_rows && job == 0;
       const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+      if (srw.slot < 0) {
+        if (li == 0) {
+          if (rows_job) nids[r] = 0;
+          else nblk[r] = 0;
+        }
+        return;
+      }
       const int nv = tmask ? ((srw.pos - srw.j) / R) : ((srw.pos + 1) / R);
       const uint32_t *keys = keys0 + static_cast<size_t>(r) * stride;
       if (rows_job) {

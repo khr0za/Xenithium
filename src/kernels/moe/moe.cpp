@@ -2203,7 +2203,8 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
     if (oct) {
       MoeScratch sc_dma = sc;
       sc_dma.acc = quad.dma.hold;
-      combine<kM, CombineSum::fp32>(q, s, rows, sc_dma, MoeWire{}, 0, out);
+      const auto ev = combine<kM, CombineSum::fp32>(q, s, rows, sc_dma, MoeWire{}, 0, out);
+      if (sc.defer_oct_reduce) return ev;
       return pair_reduce(q, rows, s.hidden, sc_dma.acc, &pw, parity, out);
     }
   }
