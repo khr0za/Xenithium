@@ -190,6 +190,22 @@ void dq_iq3_s(const uint8_t *b, float *y) {
   }
 }
 
+void dq_q3_k(const uint8_t *b, float *y) {
+  const float d = half2f(ld16(b + 108));
+  const uint8_t *sc = b + 96;
+  for (int i = 0; i < 16; ++i) {
+    const int lo = (sc[i % 8] >> (4 * (i / 8))) & 15;
+    const int hi = (sc[8 + i % 4] >> (2 * (i / 4))) & 3;
+    const float scale = d * ((lo | (hi << 4)) - 32);
+    const int g = i / 2;
+    for (int j = 0; j < 16; ++j) {
+      const int lane = (i & 1) * 16 + j;
+      const int low = (b[32 + 32 * (g / 4) + lane] >> (2 * (g % 4))) & 3;
+      y[16 * i + j] = scale * (low - ((b[lane] >> g) & 1 ? 0 : 4));
+    }
+  }
+}
+
 void dq_q6_k(const uint8_t *b, float *y) {
   const float d = half2f(ld16(b + iq::kQ6kD));
   const uint8_t *ql = b + iq::kQ6kQl, *qh = b + iq::kQ6kQh;
@@ -223,7 +239,8 @@ void dq_q4_k(const uint8_t *b, float *y) {
 }  // namespace
 
 void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
-  if (n % 256) throw std::invalid_argument("iq_dequant_row: n is not a multiple of 256");
+  const int block = iq_native_weights(t);
+  if (n % block) throw std::invalid_argument("iq_dequant_row: incomplete weight block");
   void (*f)(const uint8_t *, float *) = nullptr;
   switch (t) {
     case IqType::iq2_xxs: f = dq_iq2_xxs; break;
@@ -233,14 +250,15 @@ void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
     case IqType::iq3_s: f = dq_iq3_s; break;
     case IqType::iq4_xs: f = dq_iq4_xs; break;
     case IqType::q6_k: f = dq_q6_k; break;
-    case IqType::mxfp4: f = DecMxfp4::decode; break;
+    case IqType::q3_k: f = dq_q3_k; break;
+    case IqType::mxfp4: f = DecMxfp4::block; break;
     case IqType::q4_k: f = dq_q4_k; break;
     case IqType::iq1_m: f = dq_iq1_m; break;
     case IqType::iq1_s: f = dq_iq1_s; break;
-    default: throw std::invalid_argument("iq_dequant_row: type not supported (iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq1_m, q6_k, q4_k only)");
+    default: throw std::invalid_argument("iq_dequant_row: unsupported type");
   }
-  const int bs = iq_block_bytes(t);
-  for (int i = 0; i < n / 256; ++i) f(src + static_cast<size_t>(i) * bs, dst + static_cast<size_t>(i) * 256);
+  const int bs = iq_native_bytes(t);
+  for (int i = 0; i < n / block; ++i) f(src + static_cast<size_t>(i) * bs, dst + static_cast<size_t>(i) * block);
 }
 
 // Dots accumulate in double (a float x float product is exact in double, so an FMA contraction gives the same bits).

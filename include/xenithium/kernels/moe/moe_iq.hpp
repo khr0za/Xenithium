@@ -1,5 +1,5 @@
 // Xenithium · GGUF IQ expert storage ("XIQ"): the types shared by the IQ expert kernels and stores.
-// An expert's weights stay the GGUF super-blocks, bit for bit: one super-block = 256 weights of one output row.
+// An expert's weights stay the GGUF super-blocks, bit for bit: one compute tile = 256 weights. MXFP4 down shards use native 32-weight blocks.
 // Under TP each card holds 1/cards of the inner columns: its gate and up rows, and its k range of every down row.
 // A card blob = [gate rows][up rows][down rows] at the offsets of IqBlobLayout.
 #pragma once
@@ -11,11 +11,13 @@
 
 namespace xenithium::kernels {
 
-// q6_k and q4_k are not IQ types: UD-IQ4_XS stores some routed down experts as Q6_K super-blocks, Q4_K_M stores the routed
-// experts as Q4_K (gate, up, down) and Q6_K (down) super-blocks (256 weights, as the IQ types).
-enum class IqType : uint8_t { none = 0, iq2_xxs = 1, iq2_xs = 2, iq2_s = 3, iq3_xxs = 4, iq3_s = 5, iq4_xs = 6, iq1_s = 7, iq1_m = 8, q6_k = 9, q4_k = 10, mxfp4 = 11 };
+// XIQ identifiers are independent of GGML type numbers. Preserve the on-disk IDs.
+enum class IqType : uint8_t {
+  none = 0, iq2_xxs = 1, iq2_xs = 2, iq2_s = 3, iq3_xxs = 4, iq3_s = 5, iq4_xs = 6,
+  iq1_s = 7, iq1_m = 8, q6_k = 9, q4_k = 10, mxfp4 = 11, q3_k = 12
+};
 
-// Bytes of one super-block (256 weights): 66, 74, 82, 98, 110, 136, 50, 56, 210, 144. 0 for none.
+// Bytes of a full 256-weight compute tile. Zero for none.
 constexpr int iq_block_bytes(IqType t) {
   switch (t) {
     case IqType::iq2_xxs: return 66;
@@ -26,6 +28,7 @@ constexpr int iq_block_bytes(IqType t) {
     case IqType::iq4_xs: return 136;
     case IqType::iq1_s: return 50;
     case IqType::iq1_m: return 56;
+    case IqType::q3_k: return 110;  // GGML type 11, independent of the XIQ enum
     case IqType::q6_k: return 210;
     case IqType::q4_k: return 144;
     case IqType::mxfp4: return 8 * 17;  // eight GGML blocks of 32 weights
@@ -34,33 +37,39 @@ constexpr int iq_block_bytes(IqType t) {
   return 0;
 }
 
+constexpr int iq_native_weights(IqType t) { return t == IqType::mxfp4 ? 32 : 256; }
+constexpr int iq_native_bytes(IqType t) { return t == IqType::mxfp4 ? 17 : iq_block_bytes(t); }
+
 // One MoE layer's expert format, for one card of `cards` (TP: each card holds 1/cards of the inner columns).
 struct IqBlobLayout {
   IqType gu = IqType::none, dn = IqType::none;  // gate and up have the same type
   int hidden = 0, inter = 0, cards = 2;
   size_t gate = 0, up = 0, down = 0;  // section offsets in a card blob (each a multiple of 64)
   size_t bytes = 0, stride = 0;  // payload; stride = bytes rounded up to 4 KiB
-  // An inter_c that is not a multiple of 256 (DeepSeek: 1,152 = 4.5 super-blocks on 2 cards, 576 = 2.25 on 4). Card c
-  // takes the whole super-blocks dn_first(c) .. dn_first(c) + dn_nb() - 1 of every down row (DeepSeek, 2 cards: card 0
-  // blocks 0..4, card 1 blocks 4..8; 4 cards: blocks 0..2, 2..4, 4..6, 6..8). Its down input is a buffer of dn_k()
-  // values: its inter_c h values at offset h_off(c), the other values 0.
-  int dn_blocks = 0;  // super-blocks of one card's part of a down row. 0 = inter_c() / 256 (GLM). DeepSeek: 5 (4 cards: 3)
-  int h_pad = 0;  // dn_k() - inter_c(). 0 (GLM). DeepSeek: 128 (4 cards: 192)
+  // For 256-weight formats the down shard can overlap the next card.
+  // Example: DeepSeek TP2 uses blocks 0..4 and 4..8. The shared block
+  // meets zeros outside each card's live h interval. MXFP4 splits exactly.
+  int dn_blocks = 0;  // override the natural native block count for a padded row
+  int h_pad = 0;      // dn_k() - inter_c()
   int inter_c() const { return inter / cards; }
-  int dn_nb() const { return dn_blocks ? dn_blocks : inter_c() / 256; }
-  int dn_k() const { return dn_nb() * 256; }  // k of one card's part of a down row
+  // Native GGUF block counts and offsets. MXFP4 needs no shared block
+  // between cards when the split falls on a 32-weight boundary.
+  int dn_nb() const { return dn_blocks ? dn_blocks : inter_c() / iq_native_weights(dn); }
+  int dn_k() const { return dn_nb() * iq_native_weights(dn); }  // k of one card's part of a down row
+  int dn_tiles() const { return (dn_k() + 255) / 256; }
   int dn_first(int card) const {
-    const int f = card * inter_c() / 256;
-    const int mx = inter / 256 - dn_nb();
+    const int f = card * inter_c() / iq_native_weights(dn);
+    const int mx = inter / iq_native_weights(dn) - dn_nb();
     return f > mx ? mx : f;
-  }  // first super-block of the card's part of a down row
-  // The card's first h column in its dn_k() window. 2 cards: card x h_pad. DeepSeek on 4 cards: 0, 64, 128, 192
-  int h_off(int card) const { return card * inter_c() - dn_first(card) * 256; }
+  }
+  // First live activation. For a compact MXFP4 shard this is always zero.
+  int h_off(int card) const { return card * inter_c() - dn_first(card) * iq_native_weights(dn); }
   int gu_row_bytes() const { return hidden / 256 * iq_block_bytes(gu); }  // one gate or up row (k = hidden)
-  int dn_row_bytes() const { return dn_nb() * iq_block_bytes(dn); }  // one card's part of a down row
+  int dn_byte_offset(int card) const { return dn_first(card) * iq_native_bytes(dn); }
+  int dn_row_bytes() const { return dn_nb() * iq_native_bytes(dn); }  // one card's part of a down row
 };
 
-// Columns of one h row for an IQ layout of inter_c columns per card: dn_k() (inter_c rounded up to 256; GLM: inter_c).
+// Maximum activation scratch width for a card with inter_c columns.
 inline int iq_h_cols(int inter_c) { return (inter_c + 255) / 256 * 256; }
 
 // True when every card's inter / cards columns are inside its dn_nb() whole super-blocks of a down row (iq_tp_layout's
@@ -101,8 +110,8 @@ inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, Iq
   l.hidden = hidden;
   l.inter = inter;
   l.cards = cards;
-  if (l.inter_c() % 256) {
-    l.dn_blocks = iq_tp_dn_blocks(inter, cards);
+  if (l.inter_c() % iq_native_weights(dn)) {
+    l.dn_blocks = iq_tp_dn_blocks(inter, cards) * (256 / iq_native_weights(dn));
     l.h_pad = l.dn_k() - l.inter_c();
   }
   const size_t gu_bytes = size_t(l.inter_c()) * l.gu_row_bytes();
@@ -114,11 +123,10 @@ inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, Iq
   return l;
 }
 
-// False when the layout's down type has no device kernel for its card rows: iq4_xs, q4_k and q6_k run padded card rows
-// (h_pad != 0, DeepSeek) of 3 super-blocks only (4 cards: moe_iq.cpp's dn_pad). The 5-block rows of 2 cards have none.
+// Decode has kernels for whole pairs of tiles and for 1-, 3- and 5-tile shards.
 inline bool iq_tp_down_runs(const IqBlobLayout &l) {
-  const bool four_bit = l.dn == IqType::iq4_xs || l.dn == IqType::q4_k || l.dn == IqType::q6_k;
-  return !(four_bit && l.h_pad && l.dn_nb() != 3 && l.dn_nb() != 2);
+  const int n = l.dn_tiles();
+  return iq_block_bytes(l.dn) && n > 0 && (n % 2 == 0 || n <= 5);
 }
 
 // ---- the shapes of the decode launches (moe_iq.cpp); host-checked by tests/test_moe_iq_host.cpp --------------------------
@@ -137,20 +145,22 @@ inline constexpr int iq_grid_rows(int live, int rows) {
 // card shard of 512 columns without padding (GLM on 4 cards: one work-item along k per group), else 4.
 inline constexpr int iq_dn_groups(int inter_c, int h_pad, int cfg_groups) { return cfg_groups > 0 ? cfg_groups : h_pad == 0 && (inter_c == 512 || inter_c == 256) ? 16 : 4; }
 
-// The pre-quantised record of an h row of HW bf16 columns with K = dn_k values: K int8 codes at byte 2 K, K / 32 fp32
+// The pre-quantised record of an h row of HW bf16 columns with K = dn_tiles() * 256 values: K int8 codes at byte 2 K, K / 32 fp32
 // scales at byte 3 K. False = the row has no room for it.
 inline constexpr bool iq_h_pq_fits(int K, int HW) { return static_cast<size_t>(HW) * 2 >= 3 * static_cast<size_t>(K) + static_cast<size_t>(K) / 8; }
 // XEN_IQ_HPQ: gate_up's epilogue can write that record (a work-group = the tiles of 32 h columns) when the h row has
 // no padding (GLM) and the record fits.
-inline bool iq_h_pq_fused(const IqBlobLayout &l, int HW) { return l.h_pad == 0 && l.inter_c() % 32 == 0 && iq_h_pq_fits(l.dn_k(), HW); }
+inline bool iq_h_pq_fused(const IqBlobLayout &l, int HW) { return l.h_pad == 0 && l.inter_c() % 256 == 0 && iq_h_pq_fits(l.dn_k(), HW); }
 
 // One card's part of one expert, wherever it is stored.
 struct IqExpertView {
   const uint8_t *gate = nullptr;  // inter_c rows x gu_row_bytes, contiguous: this card's gate rows
   const uint8_t *up = nullptr;  // the same for up
   const uint8_t *down = nullptr;  // row n (n = 0..hidden-1) at down + n * dn_stride: dn_row_bytes of this card's k range
-  // (GGUF in place: the row's super-blocks from dn_first(card))
+  // GGUF in place starts at dn_byte_offset(card) in the full row.
   uint32_t dn_stride = 0;  // card blob: dn_row_bytes. GGUF in place: inter / 256 * iq_block_bytes(dn)
+  // CPU pool scratch can use a common padded stride across mixed formats.
+  int h_stride = 0, h_offset = 0;
 };
 
 // A cold expert's view from a cache that can move it (IqExpertStore::pin). ready null: the bytes are in place and
@@ -179,9 +189,9 @@ inline IqExpertView iq_view(const IqBlobLayout &l, const uint8_t *card_blob) {
 void moe_iq_ref(const IqBlobLayout &, const IqExpertView &card0, const IqExpertView &card1, float act_clamp, int rows,
                 const float *x, float *y);
 
-// Dequantise one row of n weights (n % 256 == 0) of type t into fp32, with the values of llama.cpp's
+// Dequantise one row of n weights (n % 32 == 0 for MXFP4, n % 256 == 0 otherwise) of type t into fp32, with the values of llama.cpp's
 // dequantize_row_iq* (q6_k, q4_k: dequantize_row_q6_K, dequantize_row_q4_K), bit for bit. For iq2_xxs, iq2_xs, iq2_s,
-// iq3_xxs, iq3_s, iq4_xs, iq1_m, q6_k, q4_k; other types throw std::invalid_argument.
+// iq3_xxs, iq3_s, iq4_xs, iq1_m, iq1_s, q3_k, q6_k, q4_k, mxfp4; other types throw std::invalid_argument.
 void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n);
 
 }  // namespace xenithium::kernels

@@ -1,7 +1,5 @@
-// Xenithium · the IQ super-block decoders of the MoE kernels (GGUF IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ1_M, Q6_K,
-// Q4_K card blobs):
-// private to the moe family. moe_iq.cpp (the decode launches and moe_rows' dp4a list path) and moe_iq_rows.cpp (moe_rows'
-// DPAS path) use them.
+// Xenithium · GGUF expert decoders and shared MoE device dispatch.
+// DP4A and prefill decode super-blocks. Grouped decode gathers one DPAS group at a time.
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
 #pragma once
 
@@ -16,7 +14,7 @@ inline bool iq_dp_window_ok(const IqBlobLayout &l, int card) {
   if (card < 0 || card >= l.cards) return false;
   const int width = l.inter_c(), first = l.h_off(card);
   return width % 32 == 0 && first % 32 == 0 && first >= 0 && first <= l.h_pad &&
-         l.dn_k() == iq_h_cols(width) && l.dn_k() == width + l.h_pad;
+         l.dn_k() <= iq_h_cols(width) && l.dn_k() == width + l.h_pad;
 }
 
 inline constexpr int iq_pad_column(int z, int first, int width) { return z < first ? z : z + width; }
@@ -43,7 +41,11 @@ inline void iq1s_unpack(U32 g, U32 bias, U32 &lo, U32 &hi) {
 }  // namespace xenithium::kernels::iqk
 
 #if defined(SYCL_LANGUAGE_VERSION)
+#include <functional>
+#include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
+
+#include "iq_decode_pass.hpp"
 
 #include "xenithium/kernels/moe/moe.hpp"
 
@@ -65,6 +67,36 @@ inline simd<uint32_t, N> iq_load(const uint32_t *p) SYCL_ESIMD_FUNCTION {
       esimd::block_load<uint32_t, P>(p, esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
   if constexpr (N > P) v.template select<N - P, 1>(P) = iq_load<N - P>(p + P);
   return v;
+}
+
+// Compact MXFP4 down rows can start on any byte. Keep the aligned fast
+// path and supply zeros for missing groups in the last 256-weight tile.
+// Never round a memory transaction into the next row (or the next expert).
+template <int NB>
+inline simd<uint32_t, NB * 34> iq_load_mx(const uint8_t *p, uint32_t remaining) SYCL_ESIMD_FUNCTION {
+  if (remaining >= NB * 136 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0)
+    return iq_load<NB * 34>(reinterpret_cast<const uint32_t *>(p));
+  simd<uint8_t, NB * 136> raw(0);
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    const int off = b * 136;
+    if (remaining >= (b + 1) * 136u) {
+#pragma unroll
+      for (int j = 0; j < 128; j += 32)
+        raw.template select<32, 1>(off + j) = esimd::gather<uint8_t, 32>(p + off + j, simd<uint32_t, 32>(0, 1));
+      raw.template select<8, 1>(off + 128) = esimd::gather<uint8_t, 8>(p + off + 128, simd<uint32_t, 8>(0, 1));
+    } else if (b == NB - 1) {  // only the last tile can be short
+#pragma unroll
+      for (int g = 0; g < 7; ++g) {
+        const int at = off + g * 17;
+        if (at + 17u <= remaining) {
+          raw[at] = p[at];
+          raw.template select<16, 1>(at + 1) = esimd::gather<uint8_t, 16>(p + at + 1, simd<uint32_t, 16>(0, 1));
+        }
+      }
+    }
+  }
+  return raw.template bit_cast_view<uint32_t>();
 }
 
 template <int G, int W>
@@ -112,6 +144,26 @@ inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB 
 #pragma unroll
   for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(128 * i) = simd<float, 128>(esimd::block_load<bf16, 128>(src + 128 * i));
   iq_quant_v<NB * 8, IL>(v, q, d);
+}
+
+// Quantize only live 32-column groups in a compact activation row.
+inline void iq_quant_mx(const bf16 *src, int remaining, simd<int32_t, 64> &q, simd<float, 8> &d) SYCL_ESIMD_FUNCTION {
+  if (remaining >= kQK) {
+    iq_quant<1, false>(src, q, d);
+    return;
+  }
+  q = 0;
+  d = 0.f;
+#pragma unroll
+  for (int g = 0; g < 7; ++g) {
+    if (g * 32 < remaining) {
+      simd<int32_t, 8> qg;
+      simd<float, 1> dg;
+      iq_quant_v<1, false>(simd<float, 32>(esimd::block_load<bf16, 32>(src + g * 32)), qg, dg);
+      q.template select<8, 1>(g * 8) = qg;
+      d[g] = dg[0];
+    }
+  }
 }
 
 // ---- decoders: one super-block -> 64 dwords of signed int8 weights + scales ------------------------------------------
@@ -356,6 +408,51 @@ struct DecIq3s {
   }
 };
 
+// Q3_K: hmask[32], qs[64], scales[12], fp16 d. Each mask bit selects
+// 0..3 instead of -4..-1. Each 16-weight half has its own signed scale.
+struct DecQ3k {
+  static constexpr IqType kType = IqType::q3_k;
+  static constexpr int BX = 110, NS = 16, kTableBytes = 0;
+  static constexpr int kQs = 32, kScales = 96, kD = 108;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return nullptr; }
+
+  // Set i of four scales uses nibble i/2 of the low bytes and pair i of the high bytes.
+  template <int N>
+  static simd<uint32_t, N> scale_bits(simd<uint32_t, N> lo, simd<uint32_t, N> hi, int i) SYCL_ESIMD_FUNCTION {
+    return ((lo >> (4 * (i / 2))) & 0x0f0f0f0fu) | (((hi >> (2 * i)) & 0x03030303u) << 4);
+  }
+  template <int N>
+  static simd<uint32_t, N> unpack(simd<uint32_t, N> hm, simd<uint32_t, N> qs, int g) SYCL_ESIMD_FUNCTION {
+    const auto code = ((qs >> (2 * (g & 3))) & 0x03030303u) | (((hm >> g) & 0x01010101u) << 2);
+    // Subtract four in each byte without borrowing from its neighbor.
+    return (code + 0x7c7c7c7cu) ^ 0x80808080u;
+  }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[(o + kD) / 2])));
+    const simd<uint32_t, 4> hi = simd<uint8_t, 4>(x8.template select<4, 1>(o + kScales + 8));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const simd<uint32_t, 4> lo = simd<uint8_t, 4>(x8.template select<4, 1>(o + kScales + 4 * (i & 1)));
+      sc.template select<4, 1>(4 * i) = (simd<float, 4>(scale_bits(lo, hi, i)) - 32.f) * d;
+    }
+    simd<uint8_t, 32> mask = x8.template select<32, 1>(o);
+    const simd<uint32_t, 8> hm = mask.template bit_cast_view<uint32_t>();
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      simd<uint8_t, 32> bytes = x8.template select<32, 1>(o + kQs + 32 * n);
+      const simd<uint32_t, 8> qs = bytes.template bit_cast_view<uint32_t>();
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int g = 4 * n + j;
+        auto codes = unpack(hm, qs, g);
+        w.template select<8, 1>(g * 8) = codes.template bit_cast_view<int32_t>();
+      }
+    }
+  }
+};
+
 // Q6_K: ql[128] (bits 0..3 of the 6-bit codes), qh[64] (bits 4..5), scales[16] (int8, one per 16 values), d at byte 208.
 // Half n (128 values): values l, 32 + l = the low nibbles of ql[64 n + l], ql[64 n + 32 + l] with bits 0-1, 2-3 of
 // qh[32 n + l]; values 64 + l, 96 + l = the high nibbles with bits 4-5, 6-7. Weight = code - 32. No table (one form).
@@ -499,6 +596,284 @@ struct DecIq1s {
     w = v.template bit_cast_view<int32_t>();
   }
 };
+
+// Keep the two projections and all device launch forms on one type map.
+struct DecMxfp4Device;
+
+template <typename Launch>
+sycl::event iq_dispatch(IqType type, Launch launch) {
+  switch (type) {
+    case IqType::iq1_s: return launch.template operator()<DecIq1s>();
+    case IqType::iq1_m: return launch.template operator()<DecIq1m>();
+    case IqType::iq2_xxs: return launch.template operator()<DecIq2xxs>();
+    case IqType::iq2_xs: return launch.template operator()<DecIq2xs>();
+    case IqType::iq2_s: return launch.template operator()<DecIq2s>();
+    case IqType::iq3_xxs: return launch.template operator()<DecIq3xxs>();
+    case IqType::iq3_s: return launch.template operator()<DecIq3s>();
+    case IqType::iq4_xs: return launch.template operator()<DecIq4xs>();
+    case IqType::q3_k: return launch.template operator()<DecQ3k>();
+    case IqType::q4_k: return launch.template operator()<DecQ4k>();
+    case IqType::q6_k: return launch.template operator()<DecQ6k>();
+    case IqType::mxfp4: return launch.template operator()<DecMxfp4Device>();
+    default: throw std::invalid_argument("moe_iq: unsupported expert type");
+  }
+}
+
+// IQ3 grids fit beside the activation tile in SLM on either projection.
+// Keep IQ2's 64-bit global lookups and IQ1's gate-only SLM staging.
+template <typename DEC, bool GU>
+inline constexpr int iq_lookup_mode() {
+  constexpr auto t = DEC::kType;
+  if constexpr (t == IqType::iq2_xxs || t == IqType::iq2_xs || t == IqType::iq2_s) return 2;
+  if constexpr (t == IqType::iq3_xxs || t == IqType::iq3_s) return 3;
+  return GU && DEC::kTableBytes ? 3 : 1;
+}
+
+// Gather the same group from 16 output columns. Even 32-bit fields can be
+// only halfword-aligned when the super-block stride is 2 mod 4.
+struct DpasColumns {
+  const uint8_t *base;
+  simd<uint32_t, 16> offsets;
+
+  simd<uint32_t, 16> byte(int pos) const SYCL_ESIMD_FUNCTION {
+    return esimd::gather<uint8_t, 16>(base + pos, offsets);
+  }
+  simd<uint32_t, 16> word(int pos) const SYCL_ESIMD_FUNCTION {
+    return esimd::gather<uint16_t, 16>(reinterpret_cast<const uint16_t *>(base + pos), offsets);
+  }
+  simd<uint32_t, 16> dword(int pos) const SYCL_ESIMD_FUNCTION {
+    return word(pos) | (word(pos + 2) << 16);
+  }
+  simd<float, 16> scale(int pos) const SYCL_ESIMD_FUNCTION {
+    simd<uint16_t, 16> bits = word(pos);
+    return bits.template bit_cast_view<sycl::half>().read();
+  }
+};
+
+inline simd<uint32_t, 16> iq_sign_byte(simd<uint32_t, 16> s7) SYCL_ESIMD_FUNCTION {
+  return s7 | ((esimd::cbit(s7) & 1u) << 7);
+}
+
+// Decode one K=32 group directly into the eight VNNI dwords per column.
+// extra is the second half's scale for NS=16, or the minimum for Q4_K.
+template <typename DEC, int LK, int SG>
+inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, IqCtx &ctx,
+                                   simd<float, 16> &sc, simd<float, 16> &extra) SYCL_ESIMD_FUNCTION {
+  constexpr IqType t = DEC::kType;
+  simd<uint32_t, 128> bv;
+  if constexpr (t == IqType::iq1_s || t == IqType::iq1_m) {
+    constexpr bool m = t == IqType::iq1_m;
+    const auto qs = col.dword((m ? iq::kIq1mQs : iq::kIq1sQs) + 4 * g);
+    const auto qh = col.word((m ? iq::kIq1mQh : iq::kIq1sQh) + 2 * g);
+    if constexpr (m) {
+      constexpr int p = iq::kIq1mScales;
+      simd<uint16_t, 16> bits = (col.word(p) >> 12) | ((col.word(p + 2) >> 8) & 0xf0u) |
+                                ((col.word(p + 4) >> 4) & 0xf00u) | (col.word(p + 6) & 0xf000u);
+      const simd<float, 16> d = bits.template bit_cast_view<sycl::half>().read();
+      const auto ls = col.word(p + 2 * (g / 2)) >> (6 * (g & 1));
+      sc = (simd<float, 16>(ls & 7u) * 2.f + 1.f) * (0.125f * d);
+      extra = (simd<float, 16>((ls >> 3) & 7u) * 2.f + 1.f) * (0.125f * d);
+    } else {
+      sc = (simd<float, 16>((qh >> 12) & 7u) * 2.f + 1.f) * (0.125f * col.scale(iq::kIq1sD));
+    }
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const simd<uint16_t, 16> low = (qs >> (8 * l)) & 255u;
+      const auto idx = iq1s_index(low, simd<uint16_t, 16>(qh), simd<uint16_t, 16>((m ? 4 : 3) * l));
+      simd<uint32_t, 16> sign = qh;
+      if constexpr (m) sign = ((qh >> (4 * l + 3)) & 1u) << 15;
+      const auto bias = iq1s_bias(sign);
+      simd<uint32_t, 16> lo, hi;
+      iq1s_unpack(iq_lookup32<LK>(idx, iq::iq1s_grid_gpu), bias, lo, hi);
+      bv.template select<16, 1>(iq_dpas_index(0, 2 * l)) = lo;
+      bv.template select<16, 1>(iq_dpas_index(0, 2 * l + 1)) = hi;
+    }
+  } else if constexpr (t == IqType::iq2_xxs || t == IqType::iq2_xs || t == IqType::iq2_s) {
+    simd<uint32_t, 16> qs, aux, qh;
+    const auto d = 0.25f * col.scale(0);
+    if constexpr (t == IqType::iq2_xxs) {
+      qs = col.dword(iq::kIq2xxsQs + 8 * g);
+      aux = col.dword(iq::kIq2xxsQs + 8 * g + 4);
+      sc = (simd<float, 16>(aux >> 28) + 0.5f) * d;
+    } else {
+      const auto ls = col.byte((t == IqType::iq2_s ? iq::kIq2sScales : iq::kIq2xsScales) + g);
+      sc = (simd<float, 16>(ls & 15u) + 0.5f) * d;
+      extra = (simd<float, 16>(ls >> 4) + 0.5f) * d;
+      if constexpr (t == IqType::iq2_s) {
+        qs = col.dword(iq::kIq2sQs + 4 * g);
+        aux = col.dword(iq::kIq2sSigns + 4 * g);
+        qh = col.byte(iq::kIq2sQh + g);
+      }
+    }
+#pragma unroll
+    for (int l = 0; l < 4; l += 2) {
+      simd<uint16_t, 32> idx, signs;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int k = l + j;
+        if constexpr (t == IqType::iq2_xs) {
+          const auto code = col.word(iq::kIq2xsQs + 8 * g + 2 * k);
+          idx.template select<16, 1>(16 * j) = code & 511u;
+          signs.template select<16, 1>(16 * j) = iq_sign_byte(code >> 9);
+        } else if constexpr (t == IqType::iq2_s) {
+          idx.template select<16, 1>(16 * j) = ((qs >> (8 * k)) & 255u) | (((qh >> (2 * k)) & 3u) << 8);
+          signs.template select<16, 1>(16 * j) = (aux >> (8 * k)) & 255u;
+        } else {
+          idx.template select<16, 1>(16 * j) = (qs >> (8 * k)) & 255u;
+          signs.template select<16, 1>(16 * j) = iq_sign_byte((aux >> (7 * k)) & 127u);
+        }
+      }
+      const auto grid = iq_lookup64<LK>(idx, reinterpret_cast<const uint64_t *>(DEC::table32()));
+      auto w = iq_signs<SG>(grid, signs, ctx);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        bv.template select<16, 1>(iq_dpas_index(0, 2 * l + j)) = w.template select<16, 2>((j / 2) * 32 + j % 2);
+    }
+  } else if constexpr (t == IqType::iq3_xxs || t == IqType::iq3_s) {
+    constexpr bool xxs = t == IqType::iq3_xxs;
+    const auto aux = col.dword((xxs ? iq::kIq3xxsSs : iq::kIq3sSigns) + 4 * g);
+    simd<uint32_t, 16> qh;
+    if constexpr (xxs) {
+      sc = (simd<float, 16>(aux >> 28) + 0.5f) * (0.5f * col.scale(0));
+    } else {
+      qh = col.byte(iq::kIq3sQh + g);
+      const auto ls = (col.byte(iq::kIq3sScales + g / 2) >> (4 * (g & 1))) & 15u;
+      sc = (simd<float, 16>(ls) * 2.f + 1.f) * col.scale(0);
+    }
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const auto qs = col.word((xxs ? iq::kIq3xxsQs : iq::kIq3sQs) + 8 * g + 2 * l);
+      const auto signs = xxs ? iq_sign_byte((aux >> (7 * l)) & 127u) : (aux >> (8 * l)) & 255u;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int k = 2 * l + j;
+        simd<uint16_t, 16> idx = (qs >> (8 * j)) & 255u;
+        if constexpr (!xxs) idx |= simd<uint16_t, 16>(((qh >> k) & 1u) << 8);
+        const auto grid = iq_lookup32<LK>(idx, DEC::table32());
+        const auto bits = (((signs >> (4 * j)) & 15u) * 0x00204081u) & 0x01010101u;
+        bv.template select<16, 1>(iq_dpas_index(0, k)) = (grid ^ (bits * 255u)) + bits;
+      }
+    }
+  } else if constexpr (t == IqType::iq4_xs) {
+    const auto lo = (col.byte(iq::kIq4xsScalesL + g / 2) >> (4 * (g & 1))) & 15u;
+    const auto hi = (col.word(iq::kIq4xsScalesH) >> (2 * g)) & 3u;
+    sc = (simd<float, 16>(lo | (hi << 4)) - 32.f) * col.scale(0);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const auto q = col.word(iq::kIq4xsQs + 16 * g + 2 * k);
+      const simd<uint32_t, 16> a = ctx.t4.iselect(simd<uint16_t, 16>(q & 255u));
+      const simd<uint32_t, 16> b = ctx.t4.iselect(simd<uint16_t, 16>(q >> 8));
+      bv.template select<16, 1>(iq_dpas_index(0, k)) = a | (b << 16);
+    }
+  } else if constexpr (t == IqType::q3_k) {
+    const auto lo = col.word(DecQ3k::kScales + 2 * (g & 3));
+    const auto hi = col.word(DecQ3k::kScales + 8 + 2 * (g & 1));
+    const auto ls = DecQ3k::scale_bits(lo, hi, g / 2);
+    const auto d = col.scale(DecQ3k::kD);
+    sc = (simd<float, 16>(ls & 63u) - 32.f) * d;
+    extra = (simd<float, 16>(ls >> 8) - 32.f) * d;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const auto hm = col.dword(4 * k);
+      const auto qs = col.dword(DecQ3k::kQs + 32 * (g / 4) + 4 * k);
+      bv.template select<16, 1>(iq_dpas_index(0, k)) = DecQ3k::unpack(hm, qs, g);
+    }
+  } else if constexpr (t == IqType::q4_k) {
+    const int pos = iq::kQ4kScales + (g & 3);
+    auto s = col.byte(pos), m = col.byte(pos + 4);
+    if (g >= 4) {
+      const auto high = col.byte(pos + 8);
+      s = (high & 15u) | ((s >> 6) << 4);
+      m = (high >> 4) | ((m >> 6) << 4);
+    }
+    sc = simd<float, 16>(s & 63u) * col.scale(iq::kQ4kD);
+    extra = simd<float, 16>(m & 63u) * col.scale(iq::kQ4kDmin);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const auto q = col.dword(iq::kQ4kQs + 32 * (g / 2) + 4 * k);
+      bv.template select<16, 1>(iq_dpas_index(0, k)) = (q >> (4 * (g & 1))) & 0x0f0f0f0fu;
+    }
+  } else if constexpr (t == IqType::q6_k) {
+    auto ls = col.word(iq::kQ6kScales + 2 * g);
+    const auto d = col.scale(iq::kQ6kD);
+    sc = simd<float, 16>(simd<int8_t, 16>(ls)) * d;
+    extra = simd<float, 16>(simd<int8_t, 16>(ls >> 8)) * d;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const auto lo = col.dword(iq::kQ6kQl + 64 * (g / 4) + 32 * (g & 1) + 4 * k);
+      const auto hi = col.dword(iq::kQ6kQh + 32 * (g / 4) + 4 * k);
+      const auto code = ((lo >> (2 * (g & 2))) & 0x0f0f0f0fu) | (((hi >> (2 * (g & 3))) & 0x03030303u) << 4);
+      // Bias by 128 - 32 before flipping each sign bit. No carry crosses a byte.
+      bv.template select<16, 1>(iq_dpas_index(0, k)) = (code + 0x60606060u) ^ 0x80808080u;
+    }
+  } else {
+    static_assert(t == IqType::mxfp4);
+    const auto e = col.byte(17 * g);
+    simd<uint32_t, 16> bits = (e - 1u) << 23;
+    bits.merge(0x00200000u, e == 0u);
+    bits.merge(0x00400000u, e == 1u);
+    sc = bits.template bit_cast_view<float>();
+    simd<uint16_t, 16> lut;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) lut[j] = static_cast<uint8_t>(DEC::values[j]);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      simd<uint32_t, 16> lo(0u), hi(0u);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const auto q = col.byte(17 * g + 1 + 4 * k + j);
+        lo |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q & 15u))) << (8 * j);
+        hi |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q >> 4))) << (8 * j);
+      }
+      bv.template select<16, 1>(iq_dpas_index(0, k)) = lo;
+      bv.template select<16, 1>(iq_dpas_index(0, k + 4)) = hi;
+    }
+  }
+  return bv.template bit_cast_view<int8_t>();
+}
+
+template <int MR>
+inline simd<int32_t, MR * 16> iq_dpas_dot(simd<int8_t, 512> b, simd<int8_t, MR * 32> a) SYCL_ESIMD_FUNCTION {
+  namespace xmx = esimd::xmx;
+  constexpr int N = MR * 16;
+  return xmx::dpas<8, MR, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8,
+                   xmx::dpas_argument_type::s8, N, 512, MR * 32>(simd<int32_t, N>(0), b, a);
+}
+
+template <typename DEC, int LK, int SG, int MR>
+inline void iq_dpas_group(const uint8_t *block, simd<uint32_t, 16> offsets, int g, IqCtx &ctx,
+                          simd<uint32_t, MR * 8> a, simd<float, MR> dy, simd<float, MR * 16> &sum) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+  simd<float, 16> sc, extra;
+  auto bv = iq_dpas_b<DEC, LK, SG>({block, offsets}, g, ctx, sc, extra);
+  simd<int8_t, MR * 32> av = a.template bit_cast_view<int8_t>();
+  auto dot = iq_dpas_dot<MR>(bv, av);
+  simd<int32_t, MR * 16> first;
+  if constexpr (DEC::NS == 16) {
+    // Two independent 16-weight scales. Integer subtraction recovers the
+    // second half exactly without decoding B again.
+    bv.template select<256, 1>(256) = 0;
+    first = iq_dpas_dot<MR>(bv, av);
+    dot -= first;
+  }
+#pragma unroll
+  for (int m = 0; m < MR; ++m) {
+    const float d = dy[m];
+    const simd<float, 16> p = dot.template select<16, 1>(m * 16).read();
+    if constexpr (DEC::NS == 16) {
+#pragma clang fp contract(off)
+      const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
+      sum.template select<16, 1>(m * 16) += q * (sc * d) + p * (extra * d);
+    } else {
+      sum.template select<16, 1>(m * 16) += p * (sc * d);
+      if constexpr (DEC::kType == IqType::q4_k) {
+        const simd<int32_t, 32> codes = av.template select<32, 1>(m * 32).read();
+        const int32_t total = esimd::reduce<int32_t>(codes, std::plus<>());
+        sum.template select<16, 1>(m * 16) -= extra * (static_cast<float>(total) * d);
+      }
+    }
+  }
+}
 
 // LK 5: the grid table into IqCtx tg (iq2_xxs and iq3_s 512 dwords, iq3_xxs 256).
 template <typename DEC>
