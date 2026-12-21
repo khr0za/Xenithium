@@ -218,7 +218,7 @@ int main() {
     xenithium::Fabric f(loader, {0});
     unsigned seed = 1;
     for (bool ds : {false, true})
-      for (int rows : {1, 4, 32, 300})
+      for (int rows : {1, 4, 32, 48, 64, 300})
         for (bool norm : {false, true}) run(f, rows, norm, seed++, ds);
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
