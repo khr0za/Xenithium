@@ -55,7 +55,7 @@ void compact_test(int tp, IqType t) {
   for (auto &v : input) v = uint8_t(rng());
   const auto *down = input.data() + 2 * gu;
   for (int card = 0; card < tp; ++card) {
-    IqExpertView v{input.data(), input.data() + gu, down + card * groups / 8 * block, uint32_t(stride)};
+    IqExpertView v{input.data(), input.data() + gu, down + l.dn_byte_offset(card), uint32_t(stride)};
     const auto out = compact_expert(l, v, card);
     const size_t row = scales + groups * width;
     CHECK(out.size() == 2 * gu + 256 * row);
@@ -112,13 +112,13 @@ void budget_test(int tp, size_t dense, size_t kv, size_t expected) {
   const auto l = iq_tp_layout(5120, 2304, tp, IqType::mxfp4, IqType::mxfp4);
   const size_t k = l.inter_c();
   const size_t native = 3 * 5120 * k / 128 * 65 + 64;
-  const size_t proxy = 5120 * (2 * k * 66 / 256 + k / 32 * 8 + 2 * l.dn_nb());
+  const size_t proxy = 5120 * (2 * k * 66 / 256 + k / 32 * 8 + 2 * l.dn_tiles());
   const size_t fixed = dense + kv + (384ull << 20);
   std::vector<ExpertBytes> experts(384 * (tp == 8 ? 40 : 20), {1, native, l.stride, proxy});
   HobbitOptions opt{true, 82, IqType::iq2_xxs, 0.1f};
   const HobbitPolicy plan(opt, experts, 384, cap - fixed, 1ull << 37);
   CHECK(plan.vram_bytes() + fixed == expected);
-  CHECK(plan.ddr_bytes() == (tp == 8 ? 8173486080ull : 7206912000ull));
+  CHECK(plan.ddr_bytes() == 6489047040ull);
   opt.native_percent = 85;
   try {
     HobbitPolicy over(opt, experts, 384, cap - fixed, 1ull << 37);

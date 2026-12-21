@@ -50,9 +50,15 @@ inline esimd::simd<bf16, kCallElems> widen_i8_call(esimd::simd<int8_t, kCallElem
   return b;
 }
 
-// Byte offset of 16-k call `ci` of 16-column tile `t` in pack_dense_i8 (8 calls per 128-k group).
-// For any even `ci`, calls `ci` and `ci + 1` sit in the same group as 512 contiguous bytes.
-inline constexpr size_t i8_call_off(int tiles, int t, int ci) {
+// Byte offset of 16-k call `ci` of 16-column tile `t` in pack_dense_i8 (8 calls per 128-k group, plus optional tail).
+// For any even `ci`, calls `ci` and `ci + 1` sit in the same group (or same even-length tail) as 512 contiguous bytes.
+inline constexpr size_t i8_call_off(int tiles, int t, int ci, int total_calls = 0) {
+  const int full = (total_calls / kDenseCalls) * kDenseCalls;
+  if (total_calls > 0 && ci >= full) {
+    const int tail = total_calls - full;
+    return (static_cast<size_t>(full / kDenseCalls) * tiles * kDenseCalls + static_cast<size_t>(t) * tail +
+            static_cast<size_t>(ci - full)) * kCallElems;
+  }
   const int g = ci / kDenseCalls, j = ci % kDenseCalls;
   return (static_cast<size_t>(g) * tiles + t) * (kDenseCalls * kCallElems) + static_cast<size_t>(j) * kCallElems;
 }
@@ -145,11 +151,12 @@ inline void iq_next_rows64(uint32_t &lo, uint32_t &hi, int (&row)[MR]) {
 // int8 -> bf16 widening and L1::streaming + L2::uncached hints when STREAM is true.
 // The DPAS order c0..c1-1 is unchanged: bit-identical to the prior 256B load path.
 template <int kM, bool STREAM = true>
-inline esimd::simd<float, kM * kW> i8_dot_stream(const int8_t *w, int tiles, int t, const bf16 *x, int ld, int c0, int c1) SYCL_ESIMD_FUNCTION {
+inline esimd::simd<float, kM * kW> i8_dot_stream(const int8_t *w, int tiles, int t, const bf16 *x, int ld, int c0, int c1,
+                                                 int total_calls = 0) SYCL_ESIMD_FUNCTION {
   esimd::simd<float, kM * kW> acc(0.f);
   int ci = c0;
   if (ci < c1 && (ci & 1) != 0) {
-    const esimd::simd<int8_t, kCallElems> c = load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci));
+    const esimd::simd<int8_t, kCallElems> c = load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci, total_calls));
     esimd::simd<bf16, kM * kKCall> at;
 #pragma unroll
     for (int r = 0; r < kM; ++r)
@@ -158,11 +165,11 @@ inline esimd::simd<float, kM * kW> i8_dot_stream(const int8_t *w, int tiles, int
     ++ci;
   }
   if (ci + 1 < c1) {
-    esimd::simd<int8_t, 2 * kCallElems> w_cur = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci));
+    esimd::simd<int8_t, 2 * kCallElems> w_cur = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci, total_calls));
     for (; ci + 1 < c1; ci += 2) {
       const bool has_next = (ci + 3 < c1);
       esimd::simd<int8_t, 2 * kCallElems> w_nxt;
-      if (has_next) w_nxt = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci + 2));
+      if (has_next) w_nxt = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci + 2, total_calls));
       if constexpr (kM == 1) {
         esimd::simd<bf16, 2 * kKCall> a2 = esimd::block_load<bf16, 2 * kKCall>(x + ci * kKCall);
         acc = xmx::dpas<8, 1, float, float, bf16, bf16>(acc, widen_i8_call(w_cur.template select<kCallElems, 1>(0).read()),
@@ -184,7 +191,7 @@ inline esimd::simd<float, kM * kW> i8_dot_stream(const int8_t *w, int tiles, int
     }
   }
   if (ci < c1) {
-    const esimd::simd<int8_t, kCallElems> c = load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci));
+    const esimd::simd<int8_t, kCallElems> c = load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci, total_calls));
     esimd::simd<bf16, kM * kKCall> at;
 #pragma unroll
     for (int r = 0; r < kM; ++r)
@@ -197,7 +204,8 @@ inline esimd::simd<float, kM * kW> i8_dot_stream(const int8_t *w, int tiles, int
 // Multi-block int8 dense tile: computes NB blocks of kR rows in one weight pass, widening each
 // 16-k weight call once and reusing it across all NB row blocks. Bit-identical per row to i8_dot_stream.
 template <int NB, int kR, bool STREAM = false>
-inline esimd::simd<float, NB * kR * kW> i8_dot_blocks(const int8_t *w, int tiles, int t, const bf16 *x, int row_stride, int c0, int c1) SYCL_ESIMD_FUNCTION {
+inline esimd::simd<float, NB * kR * kW> i8_dot_blocks(const int8_t *w, int tiles, int t, const bf16 *x, int row_stride, int c0, int c1,
+                                                      int total_calls = 0) SYCL_ESIMD_FUNCTION {
   constexpr int kAcc = kR * kW;
   esimd::simd<float, NB * kAcc> acc(0.f);
   auto run_call = [&](esimd::simd<bf16, kCallElems> b, int ci) SYCL_ESIMD_FUNCTION {
@@ -215,30 +223,31 @@ inline esimd::simd<float, NB * kR * kW> i8_dot_blocks(const int8_t *w, int tiles
   };
   int ci = c0;
   if (ci < c1 && (ci & 1) != 0) {
-    run_call(widen_i8_call(load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci))), ci);
+    run_call(widen_i8_call(load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci, total_calls))), ci);
     ++ci;
   }
   if (ci + 1 < c1) {
-    esimd::simd<int8_t, 2 * kCallElems> w_cur = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci));
+    esimd::simd<int8_t, 2 * kCallElems> w_cur = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci, total_calls));
     for (; ci + 1 < c1; ci += 2) {
       const bool has_next = (ci + 3 < c1);
       esimd::simd<int8_t, 2 * kCallElems> w_nxt;
-      if (has_next) w_nxt = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci + 2));
+      if (has_next) w_nxt = load_i8_pair<STREAM>(w, i8_call_off(tiles, t, ci + 2, total_calls));
       run_call(widen_i8_call(w_cur.template select<kCallElems, 1>(0).read()), ci);
       run_call(widen_i8_call(w_cur.template select<kCallElems, 1>(kCallElems).read()), ci + 1);
       if (has_next) w_cur = w_nxt;
     }
   }
   if (ci < c1) {
-    run_call(widen_i8_call(load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci))), ci);
+    run_call(widen_i8_call(load_i8_one<STREAM>(w, i8_call_off(tiles, t, ci, total_calls))), ci);
   }
   return acc;
 }
 
 template <int kM, int NP = 2>
-inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, const bf16 *x, int ld, int c0, int c1) SYCL_ESIMD_FUNCTION {
+inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, const bf16 *x, int ld, int c0, int c1,
+                                          int total_calls = 0) SYCL_ESIMD_FUNCTION {
   (void)NP;
-  return i8_dot_stream<kM, true>(w, tiles, t, x, ld, c0, c1);
+  return i8_dot_stream<kM, true>(w, tiles, t, x, ld, c0, c1, total_calls);
 }
 
 template <int kM, int NP = 2>

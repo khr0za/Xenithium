@@ -298,8 +298,8 @@ void check_model() {
   for (int n : counts) require(n == 216, "missing TP8 slices");
   for (int n : indexers) require(n == 21, "missing replicated indexers");
   const auto l = k::iq_tp_layout(4096, 2048, 8, k::IqType::mxfp4, k::IqType::mxfp4);
-  require(k::iq_tp_split_ok(2048, 8) && l.dn_nb() == 1 && l.inter_c() == 256 && l.h_pad == 0 && l.stride == 1671168, "MXFP4 layout");
-  for (int c = 0; c < 8; ++c) require(l.h_off(c) == 0 && l.dn_first(c) == c, "MXFP4 card offsets");
+  require(k::iq_tp_split_ok(2048, 8) && l.dn_nb() == 8 && l.dn_tiles() == 1 && l.inter_c() == 256 && l.h_pad == 0 && l.stride == 1671168, "MXFP4 layout");
+  for (int c = 0; c < 8; ++c) require(l.h_off(c) == 0 && l.dn_first(c) == 8 * c, "MXFP4 card offsets");
   check_cpu_expert(l);
   require(arch->budget(ck, p).expert_bytes == l.stride, "XIQ budget");
   p.context = 65536;

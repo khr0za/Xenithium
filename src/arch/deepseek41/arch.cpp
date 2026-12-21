@@ -612,9 +612,10 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
     if (ixs) add(B("indexer.attn_q_b.weight"), R, BF, A, l);
     add(B("ffn_gate_inp.weight"), R, BF, Component::router, l);
     add(B("exp_probs_b.bias"), R, RAW, Component::router, l);
-    add(B("ffn_gate_shexp.weight"), R, i8, Component::shared_expert, l);
+    add(B("ffn_gate_shexp.weight"), ROWS, i8, Component::shared_expert, l);
     append({B("ffn_up_shexp.weight")});
-    add(B("ffn_down_shexp.weight"), R, i8, Component::shared_expert, l);
+    add(B("ffn_down_shexp.weight"), COLS, i8, Component::shared_expert, l);
+    out.back().row_scale_all = true;
   }
   for (const int l : c_.engram.layers) {
     if (!c_.owns_engram(l)) continue;
@@ -678,8 +679,8 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
     row("router x" + std::to_string(c_.layers), per * L, per * L, "replicated, bf16 (routing must match on every card) + exp_probs_b");
   }
   {
-    const double S = c_.shared_inter(), per = dense8(2 * S, H, 1) + dense8(H, S, 1);
-    row("shared expert x" + std::to_string(c_.layers), per * L, per * L / Cd, "replicated; each card computes a fixed 1/cards of its columns");
+    const double S = c_.shared_inter(), per = dense8(2 * S, H, Cd) + H * S / Cd + H * 4;
+    row("shared expert x" + std::to_string(c_.layers), per * L, per * L, "inner columns split (each card holds and computes a fixed 1/cards)");
   }
   {
     const double per = 2 * (bf16(c_.hc_mixes(), c_.hc_width()) + f32(c_.hc_mixes() + 3, 1));

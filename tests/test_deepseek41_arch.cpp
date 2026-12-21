@@ -473,10 +473,11 @@ void synthetic_checkpoint() {
                is("blk.36.indexer.proj.weight", Sp::replicate, St::bf16, {}),
            "dense plan: compressor kv | gate | indexer proj one bf16 matrix, indexer attn_k raw, attn_q_b bf16, replicated (csa_index.hpp)");
     expect(is("blk.3.ffn_gate_inp.weight", Sp::replicate, St::bf16, {}) && is("blk.3.exp_probs_b.bias", Sp::replicate, St::raw, {}) &&
-               is("blk.3.ffn_gate_shexp.weight", Sp::replicate, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
-               is("blk.3.ffn_down_shexp.weight", Sp::replicate, St::i8, {}) && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
+               is("blk.3.ffn_gate_shexp.weight", Sp::rows, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
+               is("blk.3.ffn_down_shexp.weight", Sp::cols, St::i8, {}) && find("blk.3.ffn_down_shexp.weight")->row_scale_all &&
+               is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
                is("blk.14.engram_kv.weight", Sp::replicate, St::i8, {}) && is("blk.14.engram_gate.weight", Sp::replicate, St::raw, {}),
-           "dense plan: router bf16 + exp_probs_b raw; shared expert int8 replicated; mHC fn raw; engram_kv int8 replicated");
+           "dense plan: router bf16 + exp_probs_b raw; shared expert int8 split (down row_scale_all); mHC fn raw; engram_kv int8 replicated");
   }
 
   // ---- the budget (2 cards, 4K context, 1 slot, int8 dense) ----
@@ -622,8 +623,8 @@ void synthetic_checkpoint() {
       dp.context = 4096;
       dp.rows = 1;
       const auto bx = arch->budget(ckx, dp);
-      // 8 cards MXFP4: gu = 288*20*136 = 783,360 B (64-aligned), dn = 5120*2*136 = 1,392,640 B -> 2,959,360 B -> stride 2,961,408 B.
-      const double want = 15360.0 * 2961408.0;
+      // 8 cards MXFP4: gu = 288*20*136 = 783,360 B (64-aligned), dn = 5120*9*17 = 783,360 B -> 2,350,080 B -> stride 2,351,104 B.
+      const double want = 15360.0 * 2351104.0;
       expect(arch->validate(ckx, nullptr).empty() && bx.experts_per_card == 15360 && std::abs(bx.expert_bytes * 15360 - want) < 1,
              "UD-Q4_K_XL (40L MXFP4 + Q8_0 Engram) TP8 validates and budgets exact card blobs");
       fs::remove_all(p.dir);

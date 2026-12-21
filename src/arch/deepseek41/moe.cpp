@@ -39,10 +39,11 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
       w.route_bias = reinterpret_cast<const float *>(bias.ptr);
       w.shared_gu = dense.at(c, block_name(l, "ffn_gate_shexp.weight")).dense();
       w.shared_down = dense.at(c, block_name(l, "ffn_down_shexp.weight")).dense();
+      if (c == 0 && l == cfg.first_layer) m.shape.shared_split = w.shared_down.k != d.shared_inter;
       if (w.router.n != d.experts || w.router.kind != k::DenseKind::bf16 || bias.bytes != static_cast<size_t>(d.experts) * 4 ||
-          w.shared_gu.n != 2 * d.shared_inter || w.shared_down.n != d.hidden || w.shared_down.k != d.shared_inter)
+          w.shared_gu.n != 2 * m.shape.shared_w() || w.shared_down.n != d.hidden || w.shared_down.k != m.shape.shared_w())
         throw std::runtime_error("deepseek41 moe: unexpected shapes for layer " + std::to_string(l) +
-                                 " (want a bf16 router of exactly `experts` rows, exp_probs_b fp32, shared gate | up and down replicated)");
+                                 " (want a bf16 router of exactly `experts` rows, exp_probs_b fp32, shared gate | up [2 shared_w][hidden] and down [hidden][shared_w])");
     }
   return m;
 }
