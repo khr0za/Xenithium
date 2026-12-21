@@ -116,7 +116,7 @@ kernels::IqType type_of(const std::string &s) {
   static const std::pair<const char *, IqType> names[] = {{"iq2_xxs", IqType::iq2_xxs}, {"iq2_xs", IqType::iq2_xs}, {"iq2_s", IqType::iq2_s},
                                                           {"iq3_xxs", IqType::iq3_xxs}, {"iq3_s", IqType::iq3_s},   {"iq4_xs", IqType::iq4_xs},
                                                           {"iq1_m", IqType::iq1_m},     {"iq1_s", IqType::iq1_s},   {"q6_k", IqType::q6_k},
-                                                          {"q4_k", IqType::q4_k}, {"mxfp4", IqType::mxfp4}};
+                                                          {"q4_k", IqType::q4_k}, {"mxfp4", IqType::mxfp4}, {"q3_k", IqType::q3_k}};
   for (const auto &[n, t] : names)
     if (s == n) return t;
   fail("XIQ.json: type \"" + s + "\" has no IQ decoder here");
@@ -153,7 +153,7 @@ void cut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_
 void cut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
   const size_t row = static_cast<size_t>(l.dn_row_bytes());
   const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
-  const uint8_t *s = src + static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
+  const uint8_t *s = src + static_cast<size_t>(l.dn_byte_offset(card));
   for (int n = 0; n < l.hidden; ++n) std::memcpy(dst + static_cast<size_t>(n) * row, s + static_cast<size_t>(n) * full, row);
 }
 // The inverse of cut_gu and cut_dn: one card's part of an expert back to its place in the expert's full tensor data.
@@ -166,7 +166,7 @@ void uncut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint
 void uncut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
   const size_t row = static_cast<size_t>(l.dn_row_bytes());
   const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
-  uint8_t *d = dst + static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
+  uint8_t *d = dst + static_cast<size_t>(l.dn_byte_offset(card));
   for (int n = 0; n < l.hidden; ++n) std::memcpy(d + static_cast<size_t>(n) * full, src + static_cast<size_t>(n) * row, row);
 }
 // The full slab's packed down data (XEN_IQ_DN_PACK, full_setup): an expert's down data from the GGUF order
@@ -1084,7 +1084,7 @@ kernels::IqExpertView IqExpertStore::view_of(int m, int card, const uint8_t *gat
   kernels::IqExpertView v;
   v.gate = gate + card * gu_card;
   v.up = up + card * gu_card;
-  v.down = down + static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
+  v.down = down + static_cast<size_t>(l.dn_byte_offset(card));
   v.dn_stride = static_cast<uint32_t>(l.inter / 256 * kernels::iq_block_bytes(l.dn));
   return v;
 }

@@ -1,6 +1,7 @@
 // Xenithium · DeepSeek-V4.1 n-gram table ("Engram") on the host.
-// The table `per_layer_token_embd.weight` (IQ4_NL, 768,022,850 rows of 256 values = 144 B) stays on the drive. For each
-// token, 48 rows: 2 table layers (1, 14) x n-gram orders 2, 3, 4 x 8 heads (llama.cpp deepseek41.cpp engram_hash).
+// The table `per_layer_token_embd.weight` (768,022,850 rows of 256 values in IQ4_NL 144 B, Q6_K 210 B, MXFP8 264 B, or
+// Q8_0 272 B) stays on the drive or in host RAM. For each token, 48 rows: 2 table layers (1, 14) x n-gram orders 2, 3,
+// 4 x 8 heads (llama.cpp deepseek41.cpp engram_hash).
 // The rows are read with direct reads (model::RowReader direct): table pages must not push the cold experts out of the
 // page cache. A cache of raw rows in RAM (key = row id) keeps repeated n-grams off the drive.
 #pragma once
@@ -25,8 +26,74 @@ inline constexpr int kEngramCols = (kEngramNgram - 1) * kEngramHeads;  // 24 row
 inline constexpr int kEngramRowsPerToken = kEngramLayers * kEngramCols;  // 48
 inline constexpr int kEngramHeadDim = 256;
 inline constexpr int kEngramDim = kEngramCols * kEngramHeadDim;  // 6144 values for each table layer
-inline constexpr size_t kEngramRowBytes = 144;                  // 8 IQ4_NL blocks of 18 B
+inline constexpr size_t kEngramIq4nlRowBytes = 144;             // 8 IQ4_NL blocks of 18 B
+inline constexpr size_t kEngramQ6kRowBytes = 210;               // 1 Q6_K super-block of 210 B
+inline constexpr size_t kEngramMxfp8RowBytes = 264;             // 8 MXFP8 blocks of 33 B (1 B E8M0 + 32 B E4M3FN)
+inline constexpr size_t kEngramQ8_0RowBytes = 272;              // 8 Q8_0 blocks of 34 B (2 B fp16 + 32 B int8)
+inline constexpr size_t kEngramRowBytes = kEngramIq4nlRowBytes; // legacy IQ4_NL default
+inline constexpr size_t kEngramMaxRowBytes = kEngramQ8_0RowBytes;
+inline constexpr uint32_t kGgmlTypeMxfp8 = static_cast<uint32_t>(model::GgmlType::mxfp8);  // 43u: OCP MXFP8
 inline constexpr uint64_t kEngramPrewarmHeadroomBytes = 64ull << 30;  // 64 GiB host RAM headroom for auto page-cache pre-warm
+
+enum class EngramFormat : uint8_t { iq4_nl = 0, q6_k = 1, q8_0 = 2, mxfp8 = 3 };
+
+inline constexpr size_t engram_row_bytes(EngramFormat fmt) {
+  switch (fmt) {
+    case EngramFormat::iq4_nl: return kEngramIq4nlRowBytes;
+    case EngramFormat::q6_k: return kEngramQ6kRowBytes;
+    case EngramFormat::q8_0: return kEngramQ8_0RowBytes;
+    case EngramFormat::mxfp8: return kEngramMxfp8RowBytes;
+  }
+  return 0;
+}
+
+inline constexpr const char *engram_format_name(EngramFormat fmt) {
+  switch (fmt) {
+    case EngramFormat::iq4_nl: return "iq4_nl";
+    case EngramFormat::q6_k: return "q6_k";
+    case EngramFormat::q8_0: return "q8_0";
+    case EngramFormat::mxfp8: return "mxfp8";
+  }
+  return "?";
+}
+
+inline std::optional<EngramFormat> engram_format_from_ggml_id(uint32_t ggml_type_id) {
+  switch (ggml_type_id) {
+    case static_cast<uint32_t>(model::GgmlType::iq4_nl): return EngramFormat::iq4_nl;
+    case static_cast<uint32_t>(model::GgmlType::q6_k): return EngramFormat::q6_k;
+    case static_cast<uint32_t>(model::GgmlType::q8_0): return EngramFormat::q8_0;
+    case kGgmlTypeMxfp8: return EngramFormat::mxfp8;
+    default: return std::nullopt;
+  }
+}
+
+inline std::optional<EngramFormat> engram_format_from_row_bytes(size_t row_bytes) {
+  switch (row_bytes) {
+    case kEngramIq4nlRowBytes: return EngramFormat::iq4_nl;
+    case kEngramQ6kRowBytes: return EngramFormat::q6_k;
+    case kEngramQ8_0RowBytes: return EngramFormat::q8_0;
+    case kEngramMxfp8RowBytes: return EngramFormat::mxfp8;
+    default: return std::nullopt;
+  }
+}
+
+std::optional<EngramFormat> engram_format_from_name(std::string_view name);
+
+struct EngramShardInfo {
+  std::string path;
+  uint64_t offset = 0;
+  int64_t rows = 0;
+  EngramFormat format = EngramFormat::iq4_nl;
+  size_t row_bytes() const { return engram_row_bytes(format); }
+};
+
+// Parse a single GGUF shard (including standalone engram-*.gguf/.gguf_file with MXFP8 type 43)
+// for `per_layer_token_embd.weight`.
+EngramShardInfo engram_inspect_gguf_file(const std::string &path);
+
+// Find a standalone Engram override (`engram-*.gguf`, `engram-*.gguf_file`, `*-engram-*.gguf`,
+// `*-engram-*.gguf_file`) in `model_dir`. Returns empty string when none is present.
+std::string engram_find_override(const std::string &model_dir);
 
 // Auto-enables page-cache pre-warm when opt_prewarm / XEN_ENGRAM_PREWARM allows it and host RAM exceeds table_bytes + 64 GiB.
 bool engram_should_prewarm(uint64_t table_bytes, uint64_t avail_bytes, bool avail_ok, int opt_prewarm,
@@ -75,9 +142,11 @@ struct EngramIds {
   void ids(const int32_t *seq, int64_t pos, int64_t n, int64_t *out) const;
 };
 
-// IQ4_NL row (144 B) -> 256 floats, as llama.cpp's dequantize_row_iq4_nl.
+// Decode one 256-value Engram table row (IQ4_NL 144 B, Q6_K 210 B, MXFP8 264 B, or Q8_0 272 B) to fp32 / bf16.
+void engram_decode_row_f32(EngramFormat fmt, const uint8_t *row, float *out);
+void engram_decode_row_bf16(EngramFormat fmt, const uint8_t *row, uint16_t *out);
+// Legacy IQ4_NL overloads (144 B -> 256 values, as llama.cpp's dequantize_row_iq4_nl).
 void engram_decode_row_f32(const uint8_t *row, float *out);
-// The same, rounded to nearest-even bf16 bits.
 void engram_decode_row_bf16(const uint8_t *row, uint16_t *out);
 
 class EngramTable {
@@ -107,13 +176,19 @@ class EngramTable {
   // g: the model's GGUF set (shard 1 has the metadata, the Engram file holds per_layer_token_embd.weight).
   EngramTable(const model::GgufModel &g, Options opt);
   explicit EngramTable(const model::GgufModel &g) : EngramTable(g, Options{}) {}
-  // The table file, the file offset of row 0 and the row count (the model folder's native/XIQ.json "engram" entry).
-  EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt);
+  // The table file, the file offset of row 0, the row count, and the row format (defaults to IQ4_NL).
+  EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt,
+              EngramFormat fmt = EngramFormat::iq4_nl);
+  // Open the Engram table for a packed Xenithium model directory (uses standalone engram-*.gguf* override if present,
+  // otherwise native/XIQ.json engram.file; supports IQ4_NL, Q6_K, Q8_0, and MXFP8).
+  static std::unique_ptr<EngramTable> open_for_pack(const std::string &model_dir, Options opt = Options{});
   EngramTable(const EngramTable &) = delete;
   EngramTable &operator=(const EngramTable &) = delete;
   ~EngramTable();
 
   const EngramIds &hash() const { return ids_; }
+  EngramFormat format() const { return fmt_; }
+  size_t row_bytes() const { return row_bytes_; }
   void ids(const int32_t *seq, int64_t pos, int64_t n, int64_t *out) const { ids_.ids(seq, pos, n, out); }
 
   // Rows ids [n][48] -> bf16 bits [n][2][6144]. start() queues the drive reads of the rows that are not in the
@@ -146,12 +221,14 @@ class EngramTable {
 
   struct Slot {
     int64_t id = -1;
-    uint8_t row[kEngramRowBytes];
+    uint8_t row[kEngramMaxRowBytes];
   };
   Slot *cache_slot(int64_t id) { return cache_.empty() ? nullptr : &cache_[(static_cast<uint64_t>(id) * 0x9E3779B97F4A7C15ull) >> shift_]; }
 
   EngramIds ids_;
   Options opt_;
+  EngramFormat fmt_ = EngramFormat::iq4_nl;
+  size_t row_bytes_ = kEngramRowBytes;
   std::unique_ptr<model::RowReader> reader_;
   int cached_fd_ = -1;
   const uint8_t *mapped_base_ = nullptr;

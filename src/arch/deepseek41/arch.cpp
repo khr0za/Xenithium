@@ -1,6 +1,7 @@
 #include "xenithium/arch/deepseek41/arch.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <map>
@@ -206,7 +207,7 @@ Config Config::parse(const ModelConfig &mc) {
     if (l < 1 || l >= c.layers) invariant("engram_layers: layer " + std::to_string(l) + " (want 1..num_hidden_layers - 1: the add needs the streams of a layer before)");
   if (E.ngram < 2) invariant("engram_ngram must be >= 2");
   if (E.heads < 1) invariant("engram_heads must be >= 1");
-  if (E.dim <= 0 || E.dim % 32) invariant("engram_dim " + std::to_string(E.dim) + " is not a multiple of 32 (IQ4_NL blocks)");
+  if (E.dim <= 0 || E.dim % 32) invariant("engram_dim " + std::to_string(E.dim) + " is not a multiple of 32 (Engram quant blocks)");
   if (static_cast<int>(E.multipliers.size()) != 2 * E.ngram)
     invariant("engram_multipliers has " + std::to_string(E.multipliers.size()) + " entries (want 2 x engram_ngram)");
   const size_t heads_all = E.layers.size() * static_cast<size_t>(E.ngram - 1) * static_cast<size_t>(E.heads);
@@ -247,19 +248,23 @@ int64_t xiq_int(const json::Value &o, const std::string &key, const std::string 
   return static_cast<int64_t>(x->num);
 }
 
-// The expert types this build decodes. The kernels have iq3_s for gate and up only, and q6_k for down only.
+// The expert types this build decodes. q6_k is down-only; all IQ/Q3_K/Q4_K/MXFP4 types work for gate, up, and down.
 kernels::IqType xiq_type(const std::string &s, const std::string &where, bool down) {
   using kernels::IqType;
   if (s == "iq1_m") return IqType::iq1_m;
   if (s == "iq1_s") return IqType::iq1_s;
   if (s == "iq2_xxs") return IqType::iq2_xxs;
   if (s == "iq2_xs") return IqType::iq2_xs;
-  if (s == "iq3_s" && !down) return IqType::iq3_s;
+  if (s == "iq2_s") return IqType::iq2_s;
+  if (s == "iq3_xxs") return IqType::iq3_xxs;
+  if (s == "iq3_s") return IqType::iq3_s;
   if (s == "iq4_xs") return IqType::iq4_xs;
+  if (s == "q3_k") return IqType::q3_k;
   if (s == "q4_k") return IqType::q4_k;
+  if (s == "mxfp4") return IqType::mxfp4;
   if (s == "q6_k" && down) return IqType::q6_k;
-  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq2_xxs, iq2_xs, iq4_xs and q4_k, and " +
-           (down ? "q6_k for down)" : "iq3_s for gate and up)"));
+  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq1_s, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, q3_k, q4_k, mxfp4" +
+           (down ? ", and q6_k for down)" : " for gate and up)"));
 }
 
 }  // namespace
@@ -467,7 +472,28 @@ class Deepseek41 final : public model::Arch {
         if (!file || !file->is_string()) bad.push_back(std::string(kXiqManifest) + ": engram.file missing or not a string");
         (void)xiq_int(*e, "offset", "engram: ");
         const int64_t rb = xiq_int(*e, "row_bytes", "engram: ");
-        if (rb != c_.engram.dim / 32 * 18) bad.push_back(std::string(kXiqManifest) + ": engram.row_bytes " + std::to_string(rb) + ", want " + std::to_string(c_.engram.dim / 32 * 18) + " (IQ4_NL)");
+        const int64_t rb_iq4nl = static_cast<int64_t>(c_.engram.dim) / 32 * 18;
+        const int64_t rb_q6k = c_.engram.dim % 256 == 0 ? static_cast<int64_t>(c_.engram.dim) / 256 * 210 : -1;
+        const int64_t rb_mxfp8 = static_cast<int64_t>(c_.engram.dim) / 32 * 33;
+        const int64_t rb_q8_0 = static_cast<int64_t>(c_.engram.dim) / 32 * 34;
+        const bool rb_ok = rb == rb_iq4nl || (rb_q6k > 0 && rb == rb_q6k) || rb == rb_mxfp8 || rb == rb_q8_0;
+        if (!rb_ok) {
+          bad.push_back(std::string(kXiqManifest) + ": engram.row_bytes " + std::to_string(rb) + ", want " +
+                        std::to_string(rb_iq4nl) + " (IQ4_NL), " + std::to_string(rb_q6k) + " (Q6_K), " +
+                        std::to_string(rb_mxfp8) + " (MXFP8), or " + std::to_string(rb_q8_0) + " (Q8_0)");
+        } else if (const json::Value *et = e->get("type"); et != nullptr) {
+          if (!et->is_string()) {
+            bad.push_back(std::string(kXiqManifest) + ": engram.type is not a string");
+          } else {
+            std::string lo = et->str;
+            for (char &ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            const int64_t want_rb = lo == "iq4_nl" ? rb_iq4nl : lo == "q6_k" ? rb_q6k : lo == "mxfp8" ? rb_mxfp8 : lo == "q8_0" ? rb_q8_0 : -1;
+            if (want_rb <= 0)
+              bad.push_back(std::string(kXiqManifest) + ": engram.type '" + et->str + "' (want iq4_nl, q6_k, q8_0, or mxfp8)");
+            else if (rb != want_rb)
+              bad.push_back(std::string(kXiqManifest) + ": engram.row_bytes " + std::to_string(rb) + " does not match engram.type '" + et->str + "' (" + std::to_string(want_rb) + ")");
+          }
+        }
         bool rows_ok = rows && rows->is_array() && rows->arr.size() == c_.engram.layers.size();
         for (size_t i = 0; rows_ok && i < rows->arr.size(); ++i)
           rows_ok = rows->arr[i].is_number() && rows->arr[i].is_int() && static_cast<int64_t>(rows->arr[i].num) == c_.engram.rows_of_layer(static_cast<int>(i));

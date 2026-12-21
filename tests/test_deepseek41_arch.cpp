@@ -561,12 +561,73 @@ void synthetic_checkpoint() {
   }
   {
     PackOpts o;
-    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[23].set("dn", json::Value::string("iq3_xxs")); });
-    one_problem("xiqtype", o, "native/XIQ.json: layer 23: type 'iq3_xxs'", "an expert type this build cannot decode is named");
+    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[23].set("dn", json::Value::string("q2_k")); });
+    one_problem("xiqtype", o, "native/XIQ.json: layer 23: type 'q2_k'", "an expert type this build cannot decode is named");
     o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[7].set("gu", json::Value::string("q5_k")); });
     one_problem("xiqq5k", o, "native/XIQ.json: layer 7: type 'q5_k'", "a K type that is not an expert type (q5_k) is named");
     o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[7].set("gu", json::Value::string("q6_k")); });
     one_problem("xiqgu6", o, "native/XIQ.json: layer 7: type 'q6_k'", "q6_k for gate / up (a down type only) is named");
+  }
+  {
+    // Production IQ3+/MXFP4 packs (UD-IQ3_XXS / UD-IQ3_S / UD-Q4_K_XL) + Q6_K/Q8_0/MXFP8 Engram validation & TP8 budget.
+    for (const auto &[etype, erb] : std::vector<std::pair<const char *, int64_t>>{{"q6_k", 210}, {"mxfp8", 264}, {"q8_0", 272}}) {
+      PackOpts o;
+      o.xiq = make_xiq([&](json::Value &x) {
+        auto &layers = x.get("layers")->arr;
+        for (size_t l = 0; l < layers.size(); ++l) {
+          const char *gu = (l % 5 == 0) ? "iq2_s" : (l % 5 == 1) ? "iq3_xxs" : (l % 5 == 2) ? "iq3_s" : (l % 5 == 3) ? "q3_k" : "mxfp4";
+          const char *dn = (l % 4 == 0) ? "mxfp4" : (l % 4 == 1) ? "iq3_s" : (l % 4 == 2) ? "q3_k" : "iq3_xxs";
+          layers[l].set("gu", json::Value::string(gu));
+          layers[l].set("dn", json::Value::string(dn));
+        }
+        x.get("engram")->set("type", json::Value::string(etype));
+        x.get("engram")->set("row_bytes", json::Value::integer(erb));
+      });
+      const Pack p = make_pack(std::string("iq3_") + etype, o);
+      const auto ck_iq3 = m::Checkpoint::open(p.dir.string());
+      expect(arch->validate(ck_iq3, nullptr).empty(),
+             std::string("IQ3/MXFP4 + ") + etype + " Engram (" + std::to_string(erb) + " B/row) validates cleanly");
+      fs::remove_all(p.dir);
+    }
+    // Mismatched engram.type vs engram.row_bytes and unsupported engram.row_bytes are flagged.
+    {
+      PackOpts o;
+      o.xiq = make_xiq([](json::Value &x) {
+        x.get("engram")->set("type", json::Value::string("q6_k"));
+        x.get("engram")->set("row_bytes", json::Value::integer(272));
+      });
+      one_problem("egmismatch", o, "native/XIQ.json: engram.row_bytes 272 does not match engram.type 'q6_k'", "engram.type/row_bytes mismatch is named");
+    }
+    {
+      PackOpts o;
+      o.xiq = make_xiq([](json::Value &x) { x.get("engram")->set("row_bytes", json::Value::integer(128)); });
+      one_problem("egbadbytes", o, "native/XIQ.json: engram.row_bytes 128", "unsupported engram.row_bytes is named");
+    }
+    // UD-Q4_K_XL (all 40L MXFP4 + Q8_0 272 B Engram) TP8 budget sanity check.
+    {
+      PackOpts o;
+      o.xiq = make_xiq([](json::Value &x) {
+        for (auto &ly : x.get("layers")->arr) {
+          ly.set("gu", json::Value::string("mxfp4"));
+          ly.set("dn", json::Value::string("mxfp4"));
+        }
+        x.get("engram")->set("type", json::Value::string("q8_0"));
+        x.get("engram")->set("row_bytes", json::Value::integer(272));
+      });
+      const Pack p = make_pack("q4kxl", o);
+      const auto ckx = m::Checkpoint::open(p.dir.string());
+      m::DeployParams dp;
+      dp.cards = 8;
+      dp.vram_gib = 31.3;
+      dp.context = 4096;
+      dp.rows = 1;
+      const auto bx = arch->budget(ckx, dp);
+      // 8 cards MXFP4: gu = 288*20*136 = 783,360 B (64-aligned), dn = 5120*2*136 = 1,392,640 B -> 2,959,360 B -> stride 2,961,408 B.
+      const double want = 15360.0 * 2961408.0;
+      expect(arch->validate(ckx, nullptr).empty() && bx.experts_per_card == 15360 && std::abs(bx.expert_bytes * 15360 - want) < 1,
+             "UD-Q4_K_XL (40L MXFP4 + Q8_0 Engram) TP8 validates and budgets exact card blobs");
+      fs::remove_all(p.dir);
+    }
   }
   {
     // Q4_K_M: gate and up Q4_K in every layer; down Q6_K in 20 layers (here the even ones) and Q4_K in the other 20.

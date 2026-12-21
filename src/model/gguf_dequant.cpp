@@ -61,6 +61,32 @@ void row_q8_0(const uint8_t *x, float *y, int64_t k) {
   }
 }
 
+// block_mxfp8: uint8 e (E8M0 scale); uint8 qs[32] (OCP FP8 E4M3FN)
+void row_mxfp8(const uint8_t *x, float *y, int64_t k) {
+  static constexpr uint32_t kSubBits[8] = {
+      0x00000000u, 0x3b000000u, 0x3b800000u, 0x3bc00000u,
+      0x3c000000u, 0x3c200000u, 0x3c400000u, 0x3c600000u,
+  };
+  for (int64_t i = 0; i < k / 32; ++i, x += 33) {
+    const uint8_t e = x[0];
+    const uint32_t dbits = (e == 0u) ? 0x00400000u : (e == 255u) ? 0x7fc00000u : (static_cast<uint32_t>(e) << 23);
+    float d;
+    std::memcpy(&d, &dbits, 4);
+    for (int j = 0; j < 32; ++j) {
+      const uint8_t q = x[1 + j];
+      const uint32_t sgn = static_cast<uint32_t>(q & 0x80u) << 24;
+      const uint32_t exp = (q >> 3) & 0x0Fu, man = q & 0x07u;
+      uint32_t bits;
+      if (exp == 0u) bits = sgn | kSubBits[man];
+      else if (exp == 15u && man == 7u) bits = sgn | 0x7fc00000u;
+      else bits = sgn | ((exp + 120u) << 23) | (man << 20);
+      float v;
+      std::memcpy(&v, &bits, 4);
+      y[i * 32 + j] = v * d;
+    }
+  }
+}
+
 // block_q2_K: uint8 scales[16]; uint8 qs[64]; half d; half dmin
 void row_q2_k(const uint8_t *x, float *y, int64_t k) {
   for (int64_t i = 0; i < k / 256; ++i, x += 84) {
@@ -203,6 +229,7 @@ void gguf_dequant_row(GgmlType t, const void *src, float *dst, int64_t n) {
     case GgmlType::mxfp4:
       for (int64_t i = 0; i < n / 32; ++i) kernels::DecMxfp4::block(x + 17 * i, dst + 32 * i);
       return;
+    case GgmlType::mxfp8: row_mxfp8(x, dst, n); return;
     case GgmlType::q8_0: row_q8_0(x, dst, n); return;
     case GgmlType::q2_k: row_q2_k(x, dst, n); return;
     case GgmlType::q3_k: row_q3_k(x, dst, n); return;
