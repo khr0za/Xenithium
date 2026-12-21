@@ -37,7 +37,9 @@
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/prefix_cache.hpp"
 #include "../../../../src/arch/deepseek41/dspark_schedule.hpp"
+#include "../../../../src/arch/deepseek41/pp2_tp4.hpp"
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/step_model.hpp"
 #include "xenithium/serve/backend.hpp"
 
 namespace xenithium::arch::deepseek41 {
@@ -270,13 +272,82 @@ inline PromptCalls prompt_calls(const serve::Options &o, int cards, int slots, i
 }
 
 template <class M>
-class StepAdapter final : public core::StepModel {
+class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline {
  public:
   // prefill_chunk: the most prompt tokens one prefill call takes; rounded up to whole steps.
   StepAdapter(M &m, int prefill_chunk, DSparkOptions opt = {}, int alignment = 1)
       : m_(m), spark_(m, slots(), std::move(opt)), alignment_(alignment) {
     const int cap = std::max(1, m_.step_rows_cap());
     chunk_ = std::max(cap, (prefill_chunk + cap - 1) / cap * cap);
+    pp2::TwoPhaseCmd qcmd{};
+    qcmd.op = pp2::TwoPhaseOp::Query;
+    if (pp2::dispatch_two_phase(m_, qcmd) && qcmd.supported) {
+      pp2_2mb_ = true;
+      pp2_mb_cap_ = qcmd.step_cap > 0 ? qcmd.step_cap : cap;
+    }
+  }
+  bool pp2_2mb_enabled() const override { return pp2_2mb_; }
+  int pp2_mb_row_cap() const override { return pp2_mb_cap_ > 0 ? pp2_mb_cap_ : std::max(1, m_.step_rows_cap()); }
+  void pp2_stage0_step_start(int lane, const std::vector<int> &slots, const int32_t *tokens,
+                             bool async, bool defer_dst0_copy) override {
+    if (!pp2_2mb_) throw std::logic_error("deepseek41 adapter: PP2 2-phase decode is not enabled");
+    for (const int sl : slots) check_slot(sl);
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::Stage0Start;
+    cmd.lane = lane & 1;
+    cmd.slots = slots.data();
+    cmd.count = static_cast<int>(slots.size());
+    cmd.tokens = tokens;
+    cmd.seg_rows = 1;
+    cmd.rows = static_cast<int>(slots.size());
+    cmd.async = async;
+    cmd.defer_dst0_copy = defer_dst0_copy;
+    if (!pp2::dispatch_two_phase(m_, cmd))
+      throw std::logic_error("deepseek41 adapter: PP2 2-phase Stage0Start unhandled");
+  }
+  void pp2_stage0_verify_start(int lane, const std::vector<SpecSeg> &segs, int width,
+                               bool async, bool defer_dst0_copy) override {
+    if (!pp2_2mb_) throw std::logic_error("deepseek41 adapter: PP2 2-phase decode is not enabled");
+    if constexpr (kDraft) spark_.pp2_stage0_verify_start(lane, segs, width, async, defer_dst0_copy);
+    else throw std::invalid_argument("DSpark is off");
+  }
+  void pp2_stage0_join(int lane) override {
+    if (!pp2_2mb_) return;
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::Stage0Join;
+    cmd.lane = lane & 1;
+    if (!pp2::dispatch_two_phase(m_, cmd))
+      throw std::logic_error("deepseek41 adapter: PP2 2-phase Stage0Join unhandled");
+  }
+  void pp2_stage1_step_finish(int lane, const std::vector<int> &slots, const int32_t *tokens) override {
+    if (!pp2_2mb_) throw std::logic_error("deepseek41 adapter: PP2 2-phase decode is not enabled");
+    const int n = static_cast<int>(slots.size());
+    for (const int sl : slots) check_slot(sl);
+    if (meter_) meter_->before();
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::Stage1Finish;
+    cmd.lane = lane & 1;
+    cmd.slots = slots.data();
+    cmd.count = n;
+    cmd.tokens = tokens;
+    cmd.seg_rows = 1;
+    cmd.rows = n;
+    if (!pp2::dispatch_two_phase(m_, cmd))
+      throw std::logic_error("deepseek41 adapter: PP2 2-phase Stage1Finish unhandled");
+    if (meter_) meter_->after(n, n);
+  }
+  void pp2_stage1_verify_finish(int lane, const std::vector<SpecSeg> &segs, int width) override {
+    if (!pp2_2mb_) throw std::logic_error("deepseek41 adapter: PP2 2-phase decode is not enabled");
+    if constexpr (requires { m_.begin_verify(); }) m_.begin_verify();
+    if (meter_) meter_->before();
+    if constexpr (kDraft) spark_.pp2_stage1_verify_finish(lane, segs, width);
+    else throw std::invalid_argument("DSpark is off");
+  }
+  void pp2_stage0_drain() override {
+    if (!pp2_2mb_) return;
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::Drain;
+    (void)pp2::dispatch_two_phase(m_, cmd);
   }
   int slots() const override {
     if constexpr (kMulti) return m_.slots();
@@ -677,6 +748,8 @@ class StepAdapter final : public core::StepModel {
   int alignment_;
   int chunk_ = 0;
   int last_ = 0;            // row of the last prompt token in the last step of the last prefill call
+  bool pp2_2mb_ = false;
+  int pp2_mb_cap_ = 0;
   std::vector<float> all_;  // logits of one step [rows][vocab]
   std::function<void()> on_begin_;
 };

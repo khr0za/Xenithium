@@ -38,6 +38,67 @@ inline int &pending_split_slot() {
 inline int active_split_layer() { return pending_split_slot(); }
 inline void set_active_split_layer(int split_layer) { pending_split_slot() = split_layer; }
 
+// Pure-host 64-byte-isolated device-flag sync constants and wrap-safe readiness check for
+// Copy Engine cross-stage residual/CSA handoffs (zero host event.wait_and_throw() stalls).
+inline constexpr size_t kFlagLineWords = 16;  // 64 bytes per isolated HostUncached cache line
+inline constexpr size_t kFlagSrcRing = 64;    // 64-entry source sequence ring per (lane, rank)
+
+inline constexpr size_t flag_done_word_offset(int lane, int rank) {
+  return static_cast<size_t>((lane & 1) * ranks + rank) * kFlagLineWords;
+}
+
+inline constexpr size_t flag_src_word_offset(int lane, int rank, uint32_t seq) {
+  return static_cast<size_t>((lane & 1) * ranks + rank) * kFlagSrcRing + static_cast<size_t>(seq & (kFlagSrcRing - 1));
+}
+
+inline constexpr bool flag_ready(uint32_t got, uint32_t want) {
+  return static_cast<int32_t>(got - want) >= 0;
+}
+
+// 2-phase deterministic PP2 decode command packet dispatched via Model::preview_verify sentinel
+// so StepAdapter and DSparkSchedule drive Stage 0 / Stage 1 independently without changing model.hpp.
+inline constexpr int kTwoPhaseCmdMagic = -0x50325032;
+
+enum class TwoPhaseOp : int { Query, Stage0Start, Stage0Join, Stage1Finish, Drain };
+
+struct TwoPhaseCmd {
+  TwoPhaseOp op = TwoPhaseOp::Query;
+  int lane = 0;
+  const int *slots = nullptr;
+  int count = 0;
+  const int32_t *tokens = nullptr;
+  int seg_rows = 1;
+  int rows = 0;
+  bool async = false;
+  bool defer_dst0_copy = false;
+  bool handled = false;
+  bool supported = false;
+  int step_cap = 0;
+};
+
+inline TwoPhaseCmd *&two_phase_cmd_slot() {
+  static thread_local TwoPhaseCmd *slot = nullptr;
+  return slot;
+}
+
+template <class M>
+inline bool dispatch_two_phase(M &m, TwoPhaseCmd &cmd) {
+  if constexpr (requires { m.preview_verify(0, 0.f, std::vector<int>{}, 1); }) {
+    struct Guard {
+      TwoPhaseCmd *prev;
+      ~Guard() { two_phase_cmd_slot() = prev; }
+    } guard{two_phase_cmd_slot()};
+    two_phase_cmd_slot() = &cmd;
+    // Pass neutral default preview values (0, 0.f, {}, 1) so test fakes that ignore two_phase_cmd_slot()
+    // observe zero state change while real Models (and PP2 mocks) intercept the thread-local command slot.
+    m.preview_verify(0, 0.f, {}, 1);
+    return cmd.handled;
+  }
+  (void)m;
+  (void)cmd;
+  return false;
+}
+
 struct CrossStageCsa {
   std::vector<int> kv_sources;   // ratio-1 KV sources < split_layer read by Stage 1 layers >= split_layer
   std::vector<int> sel_sources;  // index sources < split_layer read by Stage 1 layers >= split_layer
@@ -270,12 +331,21 @@ class Handoff {
   void set_pending(WaitFn fn) {
     if (pending_) throw std::logic_error("deepseek41 PP2 lane still in use");
     pending_ = std::move(fn);
+    discard_ = {};
+  }
+
+  template <class WaitFn, class DiscardFn>
+  void set_pending(WaitFn fn, DiscardFn discard_fn) {
+    if (pending_) throw std::logic_error("deepseek41 PP2 lane still in use");
+    pending_ = std::move(fn);
+    discard_ = std::move(discard_fn);
   }
 
   bool pending() const { return static_cast<bool>(pending_); }
 
   void consume() {
     if (!pending_) throw std::logic_error("deepseek41 PP2 missing or stale handoff");
+    discard_ = {};
     std::exchange(pending_, {})();
   }
 
@@ -283,8 +353,15 @@ class Handoff {
     if (pending_) consume();
   }
 
+  void discard_if_pending() {
+    if (!pending_) return;
+    pending_ = {};
+    if (auto fn = std::exchange(discard_, {})) fn();
+  }
+
  private:
   std::function<void()> pending_;
+  std::function<void()> discard_;
 };
 
 // Run Stage 0 independently through the end of the Stage 1 draft.

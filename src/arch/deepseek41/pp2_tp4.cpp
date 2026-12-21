@@ -1,8 +1,16 @@
 #include "pp2_tp4.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "csa_kv_tier_rt.hpp"
@@ -10,10 +18,46 @@
 #include "head.hpp"
 #include "model_internal.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::deepseek41 {
+
+namespace pp2 {
+
+// External-linkage SYCL/ESIMD kernel tag for Socket-1 HostUncached device-flag handoff sync.
+// Polls one 64-byte-isolated HostUncached cache line written by Socket 0's Copy Engine
+// (zero host event.wait_and_throw() stalls, zero cross-socket GPU shader writes, ~8 GRFs, 0 spills).
+class Pp2HandoffWaitK;
+
+inline void submit_handoff_flag_wait(sycl::queue &q, const uint32_t *flag_line, uint32_t want,
+                                     uint64_t wait_cycles, uint32_t *err_word) {
+  q.parallel_for<Pp2HandoffWaitK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    namespace esimd = sycl::ext::intel::esimd;
+    constexpr auto kUc64 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                             esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+                                             esimd::alignment<64>};
+    uint32_t got = static_cast<uint32_t>(esimd::block_load<uint32_t, 16>(flag_line, kUc64)[0]);
+    if (static_cast<int32_t>(got - want) < 0) {
+      const uint64_t t0 = esimd::rdtsc();
+      while (static_cast<int32_t>(got - want) < 0) {
+        const uint64_t t1 = esimd::rdtsc();
+        while (esimd::rdtsc() - t1 < 64u) {
+        }
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+        got = static_cast<uint32_t>(esimd::block_load<uint32_t, 16>(flag_line, kUc64)[0]);
+        if (static_cast<int32_t>(got - want) < 0 && esimd::rdtsc() - t0 > wait_cycles) {
+          if (err_word) err_word[0] = 1u;
+          break;
+        }
+      }
+    }
+    esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+  });
+}
+
+}  // namespace pp2
 
 namespace {
 struct PipelineSplitState {
@@ -265,6 +309,102 @@ struct pp2::Handoff::Link {
     int32_t *nblocks = nullptr;
   };
 
+  // Persistent single-thread worker for low-latency async Stage 0 execution in 2-phase PP2 decode.
+  struct Stage0Worker {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread th;
+    std::function<void()> task;
+    std::exception_ptr err;
+    bool started = false;
+    bool busy = false;
+    bool stopping = false;
+
+    void ensure_started() {
+      if (started) return;
+      started = true;
+      th = std::thread([this] {
+        for (;;) {
+          std::function<void()> fn;
+          {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [this] { return stopping || busy; });
+            if (stopping && !busy) return;
+            fn = std::move(task);
+          }
+          std::exception_ptr ep;
+          try {
+            if (fn) fn();
+          } catch (...) {
+            ep = std::current_exception();
+          }
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            err = ep;
+            busy = false;
+          }
+          cv.notify_all();
+        }
+      });
+    }
+
+    void start(std::function<void()> fn) {
+      std::unique_lock<std::mutex> lk(mu);
+      if (busy) throw std::logic_error("deepseek41 PP2 Stage 0 worker already busy");
+      ensure_started();
+      task = std::move(fn);
+      err = nullptr;
+      busy = true;
+      lk.unlock();
+      cv.notify_one();
+    }
+
+    void join() {
+      std::unique_lock<std::mutex> lk(mu);
+      if (!started) return;
+      cv.wait(lk, [this] { return !busy; });
+      std::exception_ptr ep = std::exchange(err, nullptr);
+      lk.unlock();
+      if (ep) std::rethrow_exception(ep);
+    }
+
+    void join_nothrow() noexcept {
+      std::unique_lock<std::mutex> lk(mu);
+      if (!started) return;
+      cv.wait(lk, [this] { return !busy; });
+      err = nullptr;
+    }
+
+    void stop() noexcept {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!started) return;
+        stopping = true;
+      }
+      cv.notify_all();
+      if (th.joinable()) th.join();
+      started = false;
+      stopping = false;
+      busy = false;
+      err = nullptr;
+    }
+
+    ~Stage0Worker() { stop(); }
+  };
+
+  struct TwoPhaseStage {
+    int lane = 0;
+    int seg_rows = 1;
+    int rows = 0;
+    bool deferred_copy = false;
+    bool recorded = false;
+    std::vector<int> slots;
+    std::vector<int32_t> tokens;
+    Receiver dst_lane{};
+    PageTableSnapshot kv_pages;
+  };
+
+  Fabric &first;
   Fabric &second;
   Head &head;
   std::vector<sycl::queue> queues;
@@ -272,10 +412,25 @@ struct pp2::Handoff::Link {
   pp2::CrossStageCsa cross;
   int idx_topk = 0;
   int cand_blocks = 0;
+  std::array<std::array<std::vector<SelBuf>, ranks>, 2> src_lane_sel;
   std::array<std::array<std::vector<SelBuf>, ranks>, 2> lane_sel;
   int group_sel_rows = 0;
   std::array<std::vector<SelBuf>, ranks> next_group_sel;
+  std::vector<void *> first_allocs;
   std::vector<void *> second_allocs;
+  // 64-byte-isolated HostUncached device-flag sync buffers (Socket 0 source ring -> Socket 1 done lines).
+  uint32_t *flag_src = nullptr;
+  uint32_t *flag_done = nullptr;
+  std::array<std::array<uint32_t, ranks>, 2> flag_seq{};
+  std::array<std::array<uint32_t, ranks>, 2> inflight_seq{};
+  Stage0Worker worker;
+  TwoPhaseStage tp_stage;
+
+  void *alloc_stage0(int r, size_t bytes) {
+    void *p = first.alloc(static_cast<size_t>(r), std::max<size_t>(bytes, 64));
+    first_allocs.push_back(p);
+    return p;
+  }
 
   void *alloc_stage1(int r, size_t bytes) {
     void *p = second.alloc(static_cast<size_t>(r), std::max<size_t>(bytes, 64));
@@ -284,8 +439,8 @@ struct pp2::Handoff::Link {
   }
 
   explicit Link(Fabric &first_fab, Fabric &second_fab, Head &sender, const Config &cfg, int split_l)
-      : second(second_fab), head(sender), split_layer(split_l), cross(pp2::cross_stage_csa(cfg, split_l)),
-        idx_topk(cfg.idx_topk), cand_blocks(cfg.cand_blocks) {
+      : first(first_fab), second(second_fab), head(sender), split_layer(split_l),
+        cross(pp2::cross_stage_csa(cfg, split_l)), idx_topk(cfg.idx_topk), cand_blocks(cfg.cand_blocks) {
     for (int r = 0; r < ranks; ++r) {
       const auto family = l0::query_queue_families(first_fab.ze_device(r));
       if (family.copy < 0 || family.copy == family.compute)
@@ -304,6 +459,11 @@ struct pp2::Handoff::Link {
           {list, first_fab.device(r), sycl::ext::oneapi::level_zero::ownership::transfer, Fabric::queue_props(false)},
           first_fab.card_context(r)));
     }
+    flag_src = static_cast<uint32_t *>(first.alloc_host(0, 4096, l0::MemKind::HostUncached));
+    flag_done = static_cast<uint32_t *>(second.alloc_host(0, 4096, l0::MemKind::HostUncached));
+    std::memset(flag_src, 0, 4096);
+    std::memset(flag_done, 0, 4096);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!cross.sel_sources.empty()) {
       const size_t R = static_cast<size_t>(kernels::kStepRows64);
       for (int lane = 0; lane < 2; ++lane) {
@@ -323,7 +483,71 @@ struct pp2::Handoff::Link {
     }
   }
 
+  // Double-buffer Stage 0 crossed CSA selections across lanes 0 and 1 (640 KB/card on Socket 0)
+  // so Copy Engine reading lane L never blocks Stage 0 writing lane L^1 under split > 20.
+  void init_src_sel(const std::array<std::vector<SelBuf>, ranks> &lane0) {
+    if (cross.sel_sources.empty()) return;
+    const size_t R = static_cast<size_t>(kernels::kStepRows64);
+    for (int r = 0; r < ranks; ++r) {
+      src_lane_sel[0][r] = lane0[static_cast<size_t>(r)];
+      src_lane_sel[1][r].resize(cross.sel_sources.size());
+      for (size_t si = 0; si < cross.sel_sources.size(); ++si) {
+        const int l = cross.sel_sources[si];
+        SelBuf &sb1 = src_lane_sel[1][r][si];
+        sb1.ids = static_cast<int32_t *>(alloc_stage0(r, R * static_cast<size_t>(idx_topk) * sizeof(int32_t)));
+        sb1.n = static_cast<int32_t *>(alloc_stage0(r, R * sizeof(int32_t)));
+        if (l == cross.cand_src) {
+          sb1.blocks = static_cast<int32_t *>(alloc_stage0(r, R * static_cast<size_t>(cand_blocks) * sizeof(int32_t)));
+          sb1.nblocks = static_cast<int32_t *>(alloc_stage0(r, R * sizeof(int32_t)));
+        }
+      }
+    }
+  }
+
+  uint32_t enqueue_flag_signal(int lane, int r, sycl::event dep_ev) {
+    const int ln = lane & 1;
+    const uint32_t s = ++flag_seq[ln][static_cast<size_t>(r)];
+    inflight_seq[ln][static_cast<size_t>(r)] = s;
+    uint32_t *src_p = flag_src + pp2::flag_src_word_offset(ln, r, s);
+    uint32_t *dst_p = flag_done + pp2::flag_done_word_offset(ln, r);
+    __atomic_store_n(src_p, s, __ATOMIC_RELEASE);
+    queues[static_cast<size_t>(r)].memcpy(dst_p, src_p, sizeof(uint32_t), dep_ev);
+    return s;
+  }
+
+  void arm_device_flag_handoff(pp2::Handoff &h, int lane, std::array<uint32_t, ranks> seqs,
+                               std::array<uint32_t *, ranks> err_words) {
+    const int ln = lane & 1;
+    h.set_pending(
+        [this, ln, seqs, err_words] {
+          const uint64_t wait_cycles = kernels::step_wait_ticks();
+          for (int r = 0; r < ranks; ++r) {
+            const uint32_t *line = flag_done + pp2::flag_done_word_offset(ln, r);
+            pp2::submit_handoff_flag_wait(second.compute(static_cast<size_t>(r)), line,
+                                          seqs[static_cast<size_t>(r)], wait_cycles,
+                                          err_words[static_cast<size_t>(r)]);
+          }
+        },
+        [this, ln] { wait_host_lane(ln); });
+  }
+
+  void wait_host_lane(int lane) {
+    const int ln = lane & 1;
+    for (int r = 0; r < ranks; ++r) {
+      const uint32_t want = inflight_seq[ln][static_cast<size_t>(r)];
+      if (want == 0) continue;
+      const uint32_t *p = flag_done + pp2::flag_done_word_offset(ln, r);
+      const uint32_t got = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+      if (!pp2::flag_ready(got, want)) queues[static_cast<size_t>(r)].wait_and_throw();
+    }
+  }
+
   ~Link() {
+    worker.stop();
+    for (auto &q : queues) q.wait();
+    if (flag_done) second.release(flag_done);
+    if (flag_src) first.release(flag_src);
+    for (void *p : first_allocs) first.release(p);
     for (void *p : second_allocs) second.release(p);
   }
 
@@ -356,6 +580,17 @@ struct pp2::Handoff::Link {
     }
   }
 
+  void copy_sel_buf_to_buf(sycl::queue &q, const SelBuf &src, const SelBuf &dst,
+                           int layer, int rows, sycl::event &last_ev) const {
+    const size_t r = static_cast<size_t>(rows);
+    q.memcpy(dst.ids, src.ids, r * static_cast<size_t>(idx_topk) * sizeof(int32_t));
+    last_ev = q.memcpy(dst.n, src.n, r * sizeof(int32_t));
+    if (layer == cross.cand_src) {
+      q.memcpy(dst.blocks, src.blocks, r * static_cast<size_t>(cand_blocks) * sizeof(int32_t));
+      last_ev = q.memcpy(dst.nblocks, src.nblocks, r * sizeof(int32_t));
+    }
+  }
+
   sycl::queue &queue(int r) { return queues[r]; }
   Head::bf16 *res(int r) { return head.res(r); }
 };
@@ -370,6 +605,20 @@ Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::s
   const int actual_split = encoder.cfg_.layer_end();
   handoff[0].link = handoff[1].link =
       std::make_shared<pp2::Handoff::Link>(first, second, *encoder.head_, encoder.cfg_, actual_split);
+  {
+    auto &lk = *handoff[0].link;
+    if (!lk.cross.sel_sources.empty()) {
+      std::array<std::vector<pp2::Handoff::Link::SelBuf>, pp2::ranks> lane0;
+      for (int r = 0; r < pp2::ranks; ++r) {
+        lane0[static_cast<size_t>(r)].resize(lk.cross.sel_sources.size());
+        for (size_t si = 0; si < lk.cross.sel_sources.size(); ++si) {
+          const auto &orig = encoder.cards_[static_cast<size_t>(r)]->sel[static_cast<size_t>(lk.cross.sel_sources[si])];
+          lane0[static_cast<size_t>(r)][si] = {orig.ids, orig.n, orig.blocks, orig.nblocks};
+        }
+      }
+      lk.init_src_sel(lane0);
+    }
+  }
   if (planned.planned) {
     const double kGiB = 1073741824.0;
     std::fprintf(stderr,
@@ -389,8 +638,13 @@ Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::s
 }
 
 void pp2::Handoff::drain() {
-  if (link) for (auto &q : link->queues) q.wait();
+  if (link) {
+    link->worker.join_nothrow();
+    link->tp_stage.deferred_copy = false;
+    for (auto &q : link->queues) q.wait();
+  }
   pending_ = {};
+  discard_ = {};
 }
 
 int pp2::Handoff::split_layer() const {
@@ -423,6 +677,201 @@ void pp2::Handoff::copy_kv_runs(const std::array<std::vector<KvCopyRun>, ranks> 
 }
 
 void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, int width) {
+  if (pp2::TwoPhaseCmd *cmd = std::exchange(pp2::two_phase_cmd_slot(), nullptr)) {
+    cmd->handled = true;
+    if (cmd->op == pp2::TwoPhaseOp::Query) {
+      cmd->supported = (pp_ != nullptr && pp_->continuous && slots_ >= 4 && !opt_.host_attention && opt_.dump_dir.empty());
+      cmd->step_cap = step_cap_;
+      return;
+    }
+    if (!pp_) throw std::logic_error("deepseek41 PP2 2-phase command on non-PP2 model");
+    auto &input = pp_->encoder;
+    auto &link = *pp_->handoff[0].link;
+    const bool has_cross = !link.cross.empty();
+    const std::array<uint32_t *, pp2::ranks> err_words = [&]() {
+      std::array<uint32_t *, pp2::ranks> ew{};
+      for (int r = 0; r < pp2::ranks; ++r) ew[static_cast<size_t>(r)] = cards_[static_cast<size_t>(r)]->err;
+      return ew;
+    }();
+    auto bind_src_sel_fn = [](Model *enc, pp2::Handoff::Link *lk, int lane) {
+      if (lk->cross.sel_sources.empty() || lk->src_lane_sel[0][0].empty()) return;
+      const int ln = lane & 1;
+      for (int r = 0; r < pp2::ranks; ++r) {
+        for (size_t si = 0; si < lk->cross.sel_sources.size(); ++si) {
+          const int l = lk->cross.sel_sources[si];
+          auto &sel = enc->cards_[static_cast<size_t>(r)]->sel[static_cast<size_t>(l)];
+          const auto &sb = lk->src_lane_sel[ln][r][si];
+          sel.ids = sb.ids;
+          sel.n = sb.n;
+          if (l == lk->cross.cand_src) {
+            sel.blocks = sb.blocks;
+            sel.nblocks = sb.nblocks;
+          }
+        }
+      }
+    };
+    auto bind_dst_sel = [&](int lane) {
+      if (link.cross.sel_sources.empty()) return;
+      const int ln = lane & 1;
+      for (int c = 0; c < nc_; ++c) {
+        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+          const int l = link.cross.sel_sources[si];
+          auto &dst_sel = cards_[static_cast<size_t>(c)]->sel[static_cast<size_t>(l)];
+          const auto &sb = link.lane_sel[ln][c][si];
+          dst_sel.ids = sb.ids;
+          dst_sel.n = sb.n;
+          if (l == link.cross.cand_src) {
+            dst_sel.blocks = sb.blocks;
+            dst_sel.nblocks = sb.nblocks;
+          }
+        }
+      }
+    };
+    auto enqueue_tp_transfer_fn = [](Model *self, Model *enc, pp2::Handoff::Link *lk, bool cross_on,
+                                     std::array<uint32_t *, pp2::ranks> ew,
+                                     const pp2::Handoff::Link::TwoPhaseStage &st) {
+      const int ln = st.lane & 1;
+      enc->head_->lane = ln;
+      auto &handoff = self->pp_->handoff[ln];
+      std::vector<std::vector<PageSpan>> kv_spans;
+      if (cross_on && !lk->cross.kv_sources.empty()) {
+        kv_spans.resize(lk->cross.kv_sources.size());
+        for (size_t ki = 0; ki < lk->cross.kv_sources.size(); ++ki) {
+          const int l = lk->cross.kv_sources[ki];
+          for (int s : st.slots) {
+            const int64_t p0 = enc->pos_[s] - st.seg_rows;
+            st.kv_pages.collect_spans(l, s, p0, st.seg_rows, kv_spans[ki]);
+          }
+        }
+      }
+      std::array<uint32_t, pp2::ranks> seqs{};
+      for (int r = 0; r < pp2::ranks; ++r) {
+        auto &q = lk->queue(r);
+        sycl::event ev = q.memcpy(st.dst_lane.data[r], lk->res(r), pp2::bytes(st.rows, self->cfg_.hidden));
+        if (cross_on) {
+          for (size_t ki = 0; ki < lk->cross.kv_sources.size(); ++ki) {
+            const int l = lk->cross.kv_sources[ki];
+            enqueue_kv_spans(q, enc->cards_[static_cast<size_t>(r)]->kv[static_cast<size_t>(l)],
+                             self->cards_[static_cast<size_t>(r)]->kv[static_cast<size_t>(l)], kv_spans[ki], ev);
+          }
+          for (size_t si = 0; si < lk->cross.sel_sources.size(); ++si) {
+            const int l = lk->cross.sel_sources[si];
+            lk->copy_sel_buf_to_buf(q, lk->src_lane_sel[ln][r][si], lk->lane_sel[ln][r][si], l, st.rows, ev);
+          }
+        }
+        seqs[static_cast<size_t>(r)] = lk->enqueue_flag_signal(ln, r, ev);
+      }
+      lk->arm_device_flag_handoff(handoff, ln, seqs, ew);
+    };
+
+    if (cmd->op == pp2::TwoPhaseOp::Stage0Start) {
+      const int ln = cmd->lane & 1;
+      if (cmd->count < 1 || cmd->seg_rows < 1 || cmd->rows != cmd->count * cmd->seg_rows || cmd->rows > step_cap_ ||
+          !cmd->slots || !cmd->tokens)
+        throw std::invalid_argument("deepseek41 PP2 2-phase Stage0Start invalid shape");
+      for (int i = 0; i < cmd->rows; ++i)
+        if (cmd->tokens[i] < 0 || cmd->tokens[i] >= cfg_.vocab)
+          throw std::invalid_argument("deepseek41 PP2 token outside the vocabulary");
+      pp_->carry.clear_prediction();
+      pp_->preview = {};
+      link.wait_host_lane(ln);
+      pp_->handoff[ln].discard_if_pending();
+      Receiver dst_lane{};
+      const int saved_lane = head_->lane;
+      head_->lane = ln;
+      for (int c = 0; c < nc_; ++c) dst_lane.data[c] = head_->res(c);
+      head_->lane = saved_lane;
+      auto &st = link.tp_stage;
+      st.lane = ln;
+      st.seg_rows = cmd->seg_rows;
+      st.rows = cmd->rows;
+      st.deferred_copy = false;
+      st.recorded = false;
+      st.slots.assign(cmd->slots, cmd->slots + cmd->count);
+      st.tokens.assign(cmd->tokens, cmd->tokens + cmd->rows);
+      st.dst_lane = dst_lane;
+      st.kv_pages.entries.clear();
+      for (int s : st.slots) {
+        if (s < 0 || s >= slots_) throw std::invalid_argument("deepseek41 PP2 2-phase slot out of range");
+        if (input.pos_[s] != pos_[s]) throw std::logic_error("deepseek41 PP2 2-phase stage position mismatch");
+      }
+      if (has_cross) {
+        for (int s : st.slots) {
+          input.kv_tier_prepare_write(s, input.pos_[s], st.seg_rows);
+          kv_tier_prepare_write(s, pos_[s], st.seg_rows);
+        }
+        for (const int l : link.cross.kv_sources) {
+          const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
+          const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
+          if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
+            throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
+          for (int s : st.slots) {
+            st.kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
+                                  fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, s, input.pos_[s], st.seg_rows);
+          }
+        }
+      }
+      const bool defer_copy = cmd->defer_dst0_copy && (ln == 0);
+      Model *self = this;
+      Model *enc = &input;
+      pp2::Handoff::Link *lk = &link;
+      // Capture strictly by value (pointers/PODs outliving worker) so async execution holds zero stack refs.
+      auto run_s0 = [self, enc, lk, has_cross, ln, defer_copy, err_words, bind_src_sel_fn, enqueue_tp_transfer_fn]() {
+        auto &st_ref = lk->tp_stage;
+        enc->head_->lane = ln;
+        bind_src_sel_fn(enc, lk, ln);
+        enc->in_prompt_ = false;
+        enc->recorded_ = false;
+        enc->run_step(st_ref.tokens.data(), st_ref.rows, st_ref.slots.data(), st_ref.seg_rows);
+        st_ref.recorded = enc->recorded_;
+        if (defer_copy) {
+          st_ref.deferred_copy = true;
+        } else {
+          enqueue_tp_transfer_fn(self, enc, lk, has_cross, err_words, st_ref);
+        }
+      };
+      if (cmd->async) {
+        link.worker.start(std::move(run_s0));
+      } else {
+        run_s0();
+        recorded_ |= st.recorded;
+      }
+      return;
+    }
+
+    if (cmd->op == pp2::TwoPhaseOp::Stage1Finish) {
+      const int ln = cmd->lane & 1;
+      if (cmd->count < 1 || cmd->seg_rows < 1 || cmd->rows != cmd->count * cmd->seg_rows || cmd->rows > step_cap_ ||
+          !cmd->slots || !cmd->tokens)
+        throw std::invalid_argument("deepseek41 PP2 2-phase Stage1Finish invalid shape");
+      pp_->prefix.clear();
+      head_->lane = ln;
+      pp_->handoff[ln].consume();
+      bind_dst_sel(ln);
+      run_step(cmd->tokens, cmd->rows, cmd->slots, cmd->seg_rows, true);
+      return;
+    }
+
+    if (cmd->op == pp2::TwoPhaseOp::Stage0Join) {
+      link.worker.join();
+      recorded_ |= link.tp_stage.recorded;
+      if (link.tp_stage.deferred_copy) {
+        link.tp_stage.deferred_copy = false;
+        enqueue_tp_transfer_fn(this, &input, &link, has_cross, err_words, link.tp_stage);
+      }
+      return;
+    }
+
+    if (cmd->op == pp2::TwoPhaseOp::Drain) {
+      link.worker.join_nothrow();
+      link.tp_stage.deferred_copy = false;
+      for (auto &h : pp_->handoff) h.discard_if_pending();
+      bind_src_sel_fn(&input, &link, 0);
+      drain();
+      return;
+    }
+    return;
+  }
   if (pp_ && pp_->continuous) pp_->preview = {depth, cutoff, std::move(lengths), width};
 }
 
@@ -434,7 +883,22 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
   pp_->prefix.clear();
   pp_->carry = {};
   pp_->preview = {};
-  for (auto &h : pp_->handoff) h.consume_if_pending();
+  for (auto &h : pp_->handoff) h.discard_if_pending();
+  if (!link.cross.sel_sources.empty() && !link.src_lane_sel[0][0].empty()) {
+    for (int r = 0; r < pp2::ranks; ++r) {
+      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+        const int l = link.cross.sel_sources[si];
+        auto &sel = input.cards_[static_cast<size_t>(r)]->sel[static_cast<size_t>(l)];
+        const auto &sb = link.src_lane_sel[0][r][si];
+        sel.ids = sb.ids;
+        sel.n = sb.n;
+        if (l == link.cross.cand_src) {
+          sel.blocks = sb.blocks;
+          sel.nblocks = sb.nblocks;
+        }
+      }
+    }
+  }
   const int common_group = std::min(group_rows_, input.group_rows_);
   const bool any_cold = cpu_on_ || input.cpu_on_;
   const int microbatch = any_cold ? pp2_cold_prompt_microbatch(n, common_group, step_cap_)
@@ -561,6 +1025,29 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   const auto preview = std::exchange(pp_->preview, {});
   auto &carry = pp_->carry;
   if (prompt) carry = {};
+  auto &link_shared = *pp_->handoff[0].link;
+  auto stage1_err_words = [&]() {
+    std::array<uint32_t *, pp2::ranks> ew{};
+    for (int r = 0; r < pp2::ranks; ++r) ew[static_cast<size_t>(r)] = cards_[static_cast<size_t>(r)]->err;
+    return ew;
+  };
+  auto bind_src_sel = [&](int lane) {
+    if (link_shared.cross.sel_sources.empty() || link_shared.src_lane_sel[0][0].empty()) return;
+    const int ln = lane & 1;
+    for (int r = 0; r < pp2::ranks; ++r) {
+      for (size_t si = 0; si < link_shared.cross.sel_sources.size(); ++si) {
+        const int l = link_shared.cross.sel_sources[si];
+        auto &sel = input.cards_[static_cast<size_t>(r)]->sel[static_cast<size_t>(l)];
+        const auto &sb = link_shared.src_lane_sel[ln][r][si];
+        sel.ids = sb.ids;
+        sel.n = sb.n;
+        if (l == link_shared.cross.cand_src) {
+          sel.blocks = sb.blocks;
+          sel.nblocks = sb.nblocks;
+        }
+      }
+    }
+  };
 
   // B=1 PP2 x TP4 Concurrent PEARL path (both Markov beam tree and linear speculative chains):
   //   - P1: Launches Socket-1 DSparkGpu pre-draft concurrently under Socket-0 Stage-0 target execution
@@ -580,7 +1067,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     const bool p2_hit = !want_beam && !is_native_tree &&
                         pearl.matches_p2(slot, p0, tokens, n, /*is_window=*/false, seg_rows);
     carry.clear_prediction();
-    for (auto &h : pp_->handoff) h.consume_if_pending();
+    for (auto &h : pp_->handoff) h.discard_if_pending();
 
     auto bind_lane_sel_b1 = [&](int lane) {
       auto &link = *pp_->handoff[lane].link;
@@ -617,38 +1104,33 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       input.head_->lane = src_lane;
       auto &handoff = pp_->handoff[src_lane];
       auto &link = *handoff.link;
-      if (link.cross.empty()) {
-        handoff.transfer(link, dst[dst_lane], n, cfg_.hidden);
-        return;
-      }
       std::vector<std::vector<PageSpan>> kv_spans;
-      if (!is_native_tree) {
+      if (!link.cross.empty() && !is_native_tree) {
         kv_spans.resize(link.cross.kv_sources.size());
         for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
           kv_pages_b1.collect_spans(link.cross.kv_sources[ki], slot, p0, rlen, kv_spans[ki]);
         }
       }
-      std::array<sycl::event, pp2::ranks> events;
+      std::array<uint32_t, pp2::ranks> seqs{};
       for (int r = 0; r < pp2::ranks; ++r) {
         auto &q = link.queue(r);
         sycl::event ev = q.memcpy(dst[dst_lane].res(r), link.res(r), pp2::bytes(n, cfg_.hidden));
-        if (!is_native_tree) {
-          for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
-            const int l = link.cross.kv_sources[ki];
-            enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
-                             kv_spans[ki], ev);
+        if (!link.cross.empty()) {
+          if (!is_native_tree) {
+            for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+              const int l = link.cross.kv_sources[ki];
+              enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
+                               kv_spans[ki], ev);
+            }
+          }
+          for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+            const int l = link.cross.sel_sources[si];
+            link.copy_sel_buf_to_buf(q, link.src_lane_sel[src_lane][r][si], link.lane_sel[dst_lane][r][si], l, n, ev);
           }
         }
-        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
-          const int l = link.cross.sel_sources[si];
-          link.copy_sel_to_buf(q, input.cards_[r]->sel[static_cast<size_t>(l)], link.lane_sel[src_lane][r][si],
-                               l, n, ev);
-        }
-        events[static_cast<size_t>(r)] = ev;
+        seqs[static_cast<size_t>(r)] = link.enqueue_flag_signal(src_lane, r, ev);
       }
-      handoff.set_pending([events = std::move(events)]() mutable {
-        for (auto &event : events) event.wait_and_throw();
-      });
+      link.arm_device_flag_handoff(handoff, src_lane, seqs, stage1_err_words());
     };
 
     std::array<const kernels::PairWire *, 8> wires{};
@@ -683,7 +1165,9 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
           recorded_ |= head_->spark->submit(*head_, wires, pos_p1, &slot, &bplan.submit_anchor, 1, d_pred);
           ++pearl.gate.launches;
         }
+        link_shared.wait_host_lane(0);
         input.head_->lane = 0;
+        bind_src_sel(0);
         input.recorded_ = false;
         input.run_step(tokens, n, slots, seg_rows);
         recorded_ |= input.recorded_;
@@ -736,7 +1220,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         pp2::commit_single_slot(input.pos_, input.seq_, slot, tokens, n);
         transfer_b1(1, 0);
         pp_->handoff[1].consume();
-        bind_lane_sel_b1(1);
+        bind_lane_sel_b1(0);
         head_->lane = 0;
         run_step(tokens, n, slots, seg_rows, true);
         if (each) each(0, n);
@@ -783,7 +1267,9 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         recorded_ |= head_->spark->submit(*head_, wires, pos_p1, cslots.data(), canchors.data(), cc, d_pred);
         ++pearl.gate.launches;
       }
+      link_shared.wait_host_lane(0);
       input.head_->lane = 0;
+      bind_src_sel(0);
       input.recorded_ = false;
       input.run_step(tokens, n, slots, seg_rows);
       recorded_ |= input.recorded_;
@@ -845,7 +1331,9 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         bool p2_enc_rec = false;
         pp2::overlap(
             [&] {
+              link_shared.wait_host_lane(1);
               input.head_->lane = 1;
+              bind_src_sel(1);
               pp2::stage_single_slot(input.pos_, input.seq_, slot, p0 + rlen, [&] {
                 input.recorded_ = false;
                 input.run_step(p2_toks.data(), static_cast<int>(p2_toks.size()), &slot, p2_seg);
@@ -868,9 +1356,10 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     }
   }
 
+  const int pred_width = draft_depth() ? preview.width : 1;
   const bool continuous = !prompt && pp_->continuous && count >= 2 &&
                           (!draft_depth() || (head_->spark && int(preview.lengths.size()) == count)) &&
-                          (count + 1) / 2 * preview.width <= step_cap_;
+                          (count + 1) / 2 * pred_width <= step_cap_;
   const bool had_step_carry = carry.mb0_staged && !carry.mb0_window;
   const bool same_mb0 = continuous && carry.same_mb0_step(slots, mb0_count, pos_, seg_rows);
   const bool primed = continuous && carry.matches_mb0(slots, mb0_count, pos_, tokens, seg_rows);
@@ -878,16 +1367,18 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   if (continuous && had_step_carry) carry.observe_outcome(primed, same_mb0);
   if (primed) carry.commit(input.pos_, input.seq_);
   else {
-    for (auto &h : pp_->handoff) h.consume_if_pending();
+    for (auto &h : pp_->handoff) h.discard_if_pending();
   }
   carry.clear_prediction();
   const bool allow_lookahead = continuous && !carry.should_skip_lookahead();
   bool encoder_recorded = false;
   bool staged_ok = false;
   bool dst0_ok = false;
-  bool lane1_consumed = false;
   auto encode = [&](pp2::Chunk chunk) {
-    input.head_->lane = (chunk.begin / cap) & 1;
+    const int ln = (chunk.begin / cap) & 1;
+    link_shared.wait_host_lane(ln);
+    input.head_->lane = ln;
+    bind_src_sel(ln);
     input.recorded_ = false;
     input.run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows);
     encoder_recorded |= input.recorded_;
@@ -933,15 +1424,11 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     input.head_->lane = lane;
     auto &handoff = pp_->handoff[lane];
     auto &link = *handoff.link;
-    if (link.cross.empty()) {
-      handoff.transfer(link, dst[lane], chunk.rows, cfg_.hidden);
-      return;
-    }
-    const int *chunk_slots = slots + (seg_rows ? chunk.begin / seg_rows : 0);
-    const int span = seg_rows ? seg_rows : chunk.rows;
-    const int segs = chunk.rows / span;
     std::vector<std::vector<PageSpan>> kv_spans;
-    if (native_tree_.rows == 0) {
+    if (!link.cross.empty() && native_tree_.rows == 0) {
+      const int *chunk_slots = slots + (seg_rows ? chunk.begin / seg_rows : 0);
+      const int span = seg_rows ? seg_rows : chunk.rows;
+      const int segs = chunk.rows / span;
       kv_spans.resize(link.cross.kv_sources.size());
       for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
         const int l = link.cross.kv_sources[ki];
@@ -952,27 +1439,26 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         }
       }
     }
-    std::array<sycl::event, pp2::ranks> events;
+    std::array<uint32_t, pp2::ranks> seqs{};
     for (int r = 0; r < pp2::ranks; ++r) {
       auto &q = link.queue(r);
       sycl::event ev = q.memcpy(dst[lane].res(r), link.res(r), pp2::bytes(chunk.rows, cfg_.hidden));
-      if (native_tree_.rows == 0) {
-        for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
-          const int l = link.cross.kv_sources[ki];
-          enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
-                           kv_spans[ki], ev);
+      if (!link.cross.empty()) {
+        if (native_tree_.rows == 0) {
+          for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+            const int l = link.cross.kv_sources[ki];
+            enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
+                             kv_spans[ki], ev);
+          }
+        }
+        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+          const int l = link.cross.sel_sources[si];
+          link.copy_sel_buf_to_buf(q, link.src_lane_sel[lane][r][si], link.lane_sel[lane][r][si], l, chunk.rows, ev);
         }
       }
-      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
-        const int l = link.cross.sel_sources[si];
-        link.copy_sel_to_buf(q, input.cards_[r]->sel[static_cast<size_t>(l)], link.lane_sel[lane][r][si],
-                             l, chunk.rows, ev);
-      }
-      events[static_cast<size_t>(r)] = ev;
+      seqs[static_cast<size_t>(r)] = link.enqueue_flag_signal(lane, r, ev);
     }
-    handoff.set_pending([events = std::move(events)]() mutable {
-      for (auto &event : events) event.wait_and_throw();
-    });
+    link.arm_device_flag_handoff(handoff, lane, seqs, stage1_err_words());
   };
   auto draft = [&](const auto &members, const auto &anchors, const auto &starts) {
     int64_t positions[kMaxSlots]{};
@@ -981,11 +1467,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   };
   auto decode = [&](pp2::Chunk chunk, bool last) {
     head_->lane = (chunk.begin / cap) & 1;
-    if (head_->lane == 0) {
-      if (!copy_primed || chunk.begin > 0) pp_->handoff[0].consume();
-    } else if (!lane1_consumed) {
-      pp_->handoff[1].consume();
-    }
+    pp_->handoff[head_->lane].consume();
     bind_lane_sel(head_->lane);
     const bool project = all_heads || last;
     auto run = [&] {
@@ -1000,21 +1482,23 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       pp_->prefix = head_->tokens(0, chunk.rows);
       if (allow_lookahead)
         carry.predict(slots, count, pos_, cap_, tokens, seg_rows, pp_->prefix, preview.lengths,
-                      preview.depth, preview.width, preview.cutoff, cfg_.eos, draft);
+                      preview.depth, pred_width, preview.cutoff, cfg_.eos, draft);
     } else {
       run();
       // DSpark uses lane zero for scratch. Keep the next first half
       // on the sender until the second draft has finished.
       if (carry.width && preview.depth) {
         carry.predict(slots, count, pos_, cap_, tokens + chunk.begin, seg_rows, head_->tokens(0, chunk.rows),
-                      preview.lengths, preview.depth, preview.width, preview.cutoff, cfg_.eos, draft, true);
+                      preview.lengths, preview.depth, pred_width, preview.cutoff, cfg_.eos, draft, true);
       }
     }
     if (each && project) each(chunk.begin, chunk.rows);
   };
   const bool ce0_overlapped = !head_->spark && !has_cross;
   auto tail = [&] {
+    link_shared.wait_host_lane(0);
     input.head_->lane = 0;
+    bind_src_sel(0);
     carry.stage(input.pos_, input.seq_, [&](const auto *ids, int rows, const int *members, int width) {
       input.recorded_ = false;
       input.run_step(ids, rows, members, width);
@@ -1023,8 +1507,15 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     staged_ok = true;
     if (ce0_overlapped) {
       auto &h0 = pp_->handoff[0];
-      h0.transfer(*h0.link, dst[0], static_cast<int>(carry.tokens.size()), cfg_.hidden);
-      h0.consume();
+      auto &lk = *h0.link;
+      std::array<uint32_t, pp2::ranks> seqs{};
+      const int carry_rows = static_cast<int>(carry.tokens.size());
+      for (int r = 0; r < pp2::ranks; ++r) {
+        auto &q = lk.queue(r);
+        sycl::event ev = q.memcpy(dst[0].res(r), lk.res(r), pp2::bytes(carry_rows, cfg_.hidden));
+        seqs[static_cast<size_t>(r)] = lk.enqueue_flag_signal(0, r, ev);
+      }
+      lk.arm_device_flag_handoff(h0, 0, seqs, stage1_err_words());
       dst0_ok = true;
     }
   };
@@ -1032,11 +1523,6 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   try {
     pp2::pipeline(n, cap, encode, copy, [&](pp2::Chunk chunk, auto next) {
       const bool last = chunk.begin + chunk.rows == n;
-      if (last && has_cross && carry.has_step_plan() && ((chunk.begin / cap) & 1) == 1) {
-        // Ensure Copy Engine finished reading Stage 0's single-buffered sel[20] before tail() runs Stage 0.
-        pp_->handoff[1].consume();
-        lane1_consumed = true;
-      }
       if (!last || carry.has_step_plan()) pp2::overlap(next, [&] { decode(chunk, last); });
       else decode(chunk, last);
     }, primed, tail, copy_primed);
@@ -1079,6 +1565,28 @@ void Model::pipeline_window(const BatchWindow &win) {
       }
     }
   }
+  auto stage1_err_words = [&]() {
+    std::array<uint32_t *, pp2::ranks> ew{};
+    for (int r = 0; r < pp2::ranks; ++r) ew[static_cast<size_t>(r)] = cards_[static_cast<size_t>(r)]->err;
+    return ew;
+  };
+  auto bind_src_sel = [&](int lane) {
+    if (link0.cross.sel_sources.empty() || link0.src_lane_sel[0][0].empty()) return;
+    const int ln = lane & 1;
+    for (int r = 0; r < pp2::ranks; ++r) {
+      for (size_t si = 0; si < link0.cross.sel_sources.size(); ++si) {
+        const int l = link0.cross.sel_sources[si];
+        auto &sel = input.cards_[static_cast<size_t>(r)]->sel[static_cast<size_t>(l)];
+        const auto &sb = link0.src_lane_sel[ln][r][si];
+        sel.ids = sb.ids;
+        sel.n = sb.n;
+        if (l == link0.cross.cand_src) {
+          sel.blocks = sb.blocks;
+          sel.nblocks = sb.nblocks;
+        }
+      }
+    }
+  };
   auto bind_lane_sel = [&](int lane) {
     auto &link = *pp_->handoff[lane].link;
     if (link.cross.sel_sources.empty()) return;
@@ -1096,40 +1604,39 @@ void Model::pipeline_window(const BatchWindow &win) {
       }
     }
   };
-  auto transfer_win = [&](int lane, Receiver &dst_lane, const BatchWindow &mb) {
-    input.head_->lane = lane;
-    auto &handoff = pp_->handoff[lane];
+  auto transfer_win = [&](int src_lane, int dst_sel_lane, Receiver &dst_lane, const BatchWindow &mb) {
+    input.head_->lane = src_lane;
+    auto &handoff = pp_->handoff[src_lane];
     auto &link = *handoff.link;
-    if (link.cross.empty()) {
-      handoff.transfer(link, dst_lane, mb.bucket_rows, cfg_.hidden);
-      return;
-    }
-    std::vector<std::vector<PageSpan>> kv_spans(link.cross.kv_sources.size());
-    for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
-      const int l = link.cross.kv_sources[ki];
-      for (const auto &seg : mb.segments) {
-        kv_pages.collect_spans(l, seg.slot, seg.pos0, seg.rows, kv_spans[ki]);
+    std::vector<std::vector<PageSpan>> kv_spans;
+    if (!link.cross.empty()) {
+      kv_spans.resize(link.cross.kv_sources.size());
+      for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+        const int l = link.cross.kv_sources[ki];
+        for (const auto &seg : mb.segments) {
+          kv_pages.collect_spans(l, seg.slot, seg.pos0, seg.rows, kv_spans[ki]);
+        }
       }
     }
-    std::array<sycl::event, pp2::ranks> events;
+    std::array<uint32_t, pp2::ranks> seqs{};
     for (int r = 0; r < pp2::ranks; ++r) {
       auto &q = link.queue(r);
       sycl::event ev = q.memcpy(dst_lane.res(r), link.res(r), pp2::bytes(mb.bucket_rows, cfg_.hidden));
-      for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
-        const int l = link.cross.kv_sources[ki];
-        enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
-                         kv_spans[ki], ev);
+      if (!link.cross.empty()) {
+        for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+          const int l = link.cross.kv_sources[ki];
+          enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
+                           kv_spans[ki], ev);
+        }
+        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+          const int l = link.cross.sel_sources[si];
+          link.copy_sel_buf_to_buf(q, link.src_lane_sel[src_lane][r][si], link.lane_sel[dst_sel_lane][r][si],
+                                   l, mb.bucket_rows, ev);
+        }
       }
-      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
-        const int l = link.cross.sel_sources[si];
-        link.copy_sel_to_buf(q, input.cards_[r]->sel[static_cast<size_t>(l)], link.lane_sel[lane][r][si],
-                             l, mb.bucket_rows, ev);
-      }
-      events[static_cast<size_t>(r)] = ev;
+      seqs[static_cast<size_t>(r)] = link.enqueue_flag_signal(src_lane, r, ev);
     }
-    handoff.set_pending([events = std::move(events)]() mutable {
-      for (auto &event : events) event.wait_and_throw();
-    });
+    link.arm_device_flag_handoff(handoff, src_lane, seqs, stage1_err_words());
   };
 
   // Zero-bubble inter-step 1F-1B overlap over multi-slot BatchWindows (bare, coarse-bucket, and heterogeneous DSpark):
@@ -1165,7 +1672,7 @@ void Model::pipeline_window(const BatchWindow &win) {
     if (continuous && had_win_carry) carry.observe_outcome(primed, same_mb0);
     if (primed) carry.commit(input.pos_, input.seq_);
     else {
-      for (auto &h : pp_->handoff) h.consume_if_pending();
+      for (auto &h : pp_->handoff) h.discard_if_pending();
     }
     carry.clear_prediction();
     const bool allow_lookahead = continuous && !carry.should_skip_lookahead();
@@ -1188,25 +1695,29 @@ void Model::pipeline_window(const BatchWindow &win) {
     bool encoder_recorded = false;
     try {
       if (!primed) {
+        link0.wait_host_lane(0);
         input.head_->lane = 0;
+        bind_src_sel(0);
         input.recorded_ = false;
         input.run_window(mb0, true);
         encoder_recorded |= input.recorded_;
       }
-      if (!copy_primed) transfer_win(0, dst[0], mb0);
+      if (!copy_primed) transfer_win(0, 0, dst[0], mb0);
 
       // Span A: Stage 0 encodes & transfers MB1_t concurrently while Stage 1 decodes MB0_t (+ predicts MB0_{t+1}).
       pp2::overlap(
           [&] {
+            link0.wait_host_lane(1);
             input.head_->lane = 1;
+            bind_src_sel(1);
             input.recorded_ = false;
             input.run_window(mb1, true);
             encoder_recorded |= input.recorded_;
-            transfer_win(1, dst[1], mb1);
+            transfer_win(1, 1, dst[1], mb1);
           },
           [&] {
             head_->lane = 0;
-            if (!copy_primed) pp_->handoff[0].consume();
+            pp_->handoff[0].consume();
             bind_lane_sel(0);
             std::array<float *, pp2::ranks> prefix;
             for (int c = 0; c < nc_; ++c) prefix[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
@@ -1220,12 +1731,6 @@ void Model::pipeline_window(const BatchWindow &win) {
           });
 
       // Span B: Stage 0 pre-encodes MB0_{t+1} concurrently while Stage 1 decodes MB1_t (+ predicts MB1_{t+1} drafts).
-      bool lane1_consumed = false;
-      if (has_cross && carry.has_window_plan()) {
-        // Ensure Copy Engine finished reading Stage 0's single-buffered sel[20] before Stage 0 runs MB0_{t+1}.
-        pp_->handoff[1].consume();
-        lane1_consumed = true;
-      }
       if (carry.has_window_plan()) {
         const BatchWindow next_mb0 = build_carry_window(carry);
         const bool ce0_overlapped = !head_->spark && !has_cross;
@@ -1233,7 +1738,9 @@ void Model::pipeline_window(const BatchWindow &win) {
         bool dst0_ok = false;
         pp2::overlap(
             [&] {
+              link0.wait_host_lane(0);
               input.head_->lane = 0;
+              bind_src_sel(0);
               carry.stage_window(input.pos_, input.seq_, [&] {
                 input.recorded_ = false;
                 input.run_window(next_mb0, true);
@@ -1241,14 +1748,13 @@ void Model::pipeline_window(const BatchWindow &win) {
               });
               staged_ok = true;
               if (ce0_overlapped) {
-                transfer_win(0, dst[0], next_mb0);
-                pp_->handoff[0].consume();
+                transfer_win(0, 0, dst[0], next_mb0);
                 dst0_ok = true;
               }
             },
             [&] {
               head_->lane = 1;
-              if (!lane1_consumed) pp_->handoff[1].consume();
+              pp_->handoff[1].consume();
               bind_lane_sel(1);
               run_window(mb1, true);
               if (carry.draft_depth_used > 0) {
@@ -1262,7 +1768,7 @@ void Model::pipeline_window(const BatchWindow &win) {
         carry.dst0_ready = dst0_ok;
       } else {
         head_->lane = 1;
-        if (!lane1_consumed) pp_->handoff[1].consume();
+        pp_->handoff[1].consume();
         bind_lane_sel(1);
         run_window(mb1, true);
       }
@@ -1289,7 +1795,7 @@ void Model::pipeline_window(const BatchWindow &win) {
     const bool p2_hit = !win.has_masked_tail() &&
                         pearl.matches_p2(slot, p0, toks.data(), rlen, /*is_window=*/true, /*seg_rows=*/1);
     carry.clear_prediction();
-    for (auto &h : pp_->handoff) h.consume_if_pending();
+    for (auto &h : pp_->handoff) h.discard_if_pending();
     Receiver dst0;
     head_->lane = 0;
     for (int c = 0; c < nc_; ++c) dst0.data[c] = head_->res(c);
@@ -1304,9 +1810,9 @@ void Model::pipeline_window(const BatchWindow &win) {
       if (p2_hit) {
         ++pearl.gate.p2_hits;
         pp2::commit_single_slot(input.pos_, input.seq_, slot, toks.data(), rlen);
-        transfer_win(1, dst0, win);
+        transfer_win(1, 0, dst0, win);
         pp_->handoff[1].consume();
-        bind_lane_sel(1);
+        bind_lane_sel(0);
         head_->lane = 0;
         run_window(win, true);
         if (cur_sp.inv_temp == 0.f && (rlen >= 2 || preview.depth > 0) && d_pred > 0) {
@@ -1352,7 +1858,9 @@ void Model::pipeline_window(const BatchWindow &win) {
         recorded_ |= head_->spark->submit(*head_, wires, pos_p1, cslots.data(), canchors.data(), cc, d_pred);
         ++pearl.gate.launches;
       }
+      link0.wait_host_lane(0);
       input.head_->lane = 0;
+      bind_src_sel(0);
       input.recorded_ = false;
       input.run_window(win, true);
       recorded_ |= input.recorded_;
@@ -1363,7 +1871,7 @@ void Model::pipeline_window(const BatchWindow &win) {
         if (!head_->spark->result(p1_rows.data(), cslots.data(), cc, d_pred))
           throw std::runtime_error("DSpark wire timeout" + wire_captures());
       }
-      transfer_win(0, dst0, win);
+      transfer_win(0, 0, dst0, win);
       pp_->handoff[0].consume();
       bind_lane_sel(0);
 
@@ -1419,7 +1927,9 @@ void Model::pipeline_window(const BatchWindow &win) {
         bool p2_enc_rec = false;
         pp2::overlap(
             [&] {
+              link0.wait_host_lane(1);
               input.head_->lane = 1;
+              bind_src_sel(1);
               pp2::stage_single_slot(input.pos_, input.seq_, slot, p0 + rlen, [&] {
                 input.recorded_ = false;
                 input.run_window(next_win, true);
@@ -1442,14 +1952,16 @@ void Model::pipeline_window(const BatchWindow &win) {
   }
 
   pp_->carry.clear_prediction();
-  for (auto &h : pp_->handoff) h.consume_if_pending();
+  for (auto &h : pp_->handoff) h.discard_if_pending();
   Receiver dst0;
+  link0.wait_host_lane(0);
   input.head_->lane = 0;
+  bind_src_sel(0);
   head_->lane = 0;
   for (int c = 0; c < nc_; ++c) dst0.data[c] = head_->res(c);
   try {
     input.run_window(win, true);
-    transfer_win(0, dst0, win);
+    transfer_win(0, 0, dst0, win);
     pp_->handoff[0].consume();
     bind_lane_sel(0);
     run_window(win, true);
