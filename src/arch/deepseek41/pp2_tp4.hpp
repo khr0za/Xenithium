@@ -381,8 +381,84 @@ struct Carry {
   bool dst0_ready = false;
   int miss_streak = 0;
   int suppress_steps = 0;
+  // B=1 PP2 Socket-1 async DSparkGpu pre-draft state (overlaps Socket-1 DSpark with host accept/SSE/rollback).
+  int b1_slot = -1;
+  int32_t b1_anchor = -1;
+  int64_t b1_start = 0;
+  int b1_depth = 0;
+  std::function<bool(DraftRow &)> b1_collect;
+
+  Carry() = default;
+  ~Carry() { drain_b1(); }
+  Carry(Carry &&other) noexcept
+      : members(std::move(other.members)), starts(std::move(other.starts)), tokens(std::move(other.tokens)),
+        tail_starts(std::move(other.tail_starts)), tail_anchors(std::move(other.tail_anchors)),
+        drafts(std::move(other.drafts)), width(other.width), mb0_slots(std::move(other.mb0_slots)),
+        mb0_rows(std::move(other.mb0_rows)), mb0_bucket_rows(other.mb0_bucket_rows),
+        draft_depth_used(other.draft_depth_used), mb0_window(other.mb0_window), mb0_staged(other.mb0_staged),
+        dst0_ready(other.dst0_ready), miss_streak(other.miss_streak), suppress_steps(other.suppress_steps),
+        b1_slot(std::exchange(other.b1_slot, -1)), b1_anchor(std::exchange(other.b1_anchor, -1)),
+        b1_start(std::exchange(other.b1_start, 0)), b1_depth(std::exchange(other.b1_depth, 0)),
+        b1_collect(std::exchange(other.b1_collect, {})) {}
+  Carry &operator=(Carry &&other) noexcept {
+    if (this == &other) return *this;
+    drain_b1();
+    members = std::move(other.members);
+    starts = std::move(other.starts);
+    tokens = std::move(other.tokens);
+    tail_starts = std::move(other.tail_starts);
+    tail_anchors = std::move(other.tail_anchors);
+    drafts = std::move(other.drafts);
+    width = other.width;
+    mb0_slots = std::move(other.mb0_slots);
+    mb0_rows = std::move(other.mb0_rows);
+    mb0_bucket_rows = other.mb0_bucket_rows;
+    draft_depth_used = other.draft_depth_used;
+    mb0_window = other.mb0_window;
+    mb0_staged = other.mb0_staged;
+    dst0_ready = other.dst0_ready;
+    miss_streak = other.miss_streak;
+    suppress_steps = other.suppress_steps;
+    b1_slot = std::exchange(other.b1_slot, -1);
+    b1_anchor = std::exchange(other.b1_anchor, -1);
+    b1_start = std::exchange(other.b1_start, 0);
+    b1_depth = std::exchange(other.b1_depth, 0);
+    b1_collect = std::exchange(other.b1_collect, {});
+    return *this;
+  }
+
+  void drain_b1() {
+    auto collect = std::exchange(b1_collect, {});
+    b1_slot = -1;
+    b1_anchor = -1;
+    b1_start = 0;
+    b1_depth = 0;
+    if (mb0_slots.empty() && members.empty()) width = 0;
+    if (collect) {
+      try {
+        DraftRow discard;
+        (void)collect(discard);
+      } catch (...) {
+      }
+    }
+  }
+
+  void arm_b1_predraft(int slot, int32_t anchor, int64_t start, int depth, std::function<bool(DraftRow &)> collect) {
+    drain_b1();
+    b1_slot = slot;
+    b1_anchor = anchor;
+    b1_start = start;
+    b1_depth = depth;
+    b1_collect = std::move(collect);
+    // Keep carry.width > 0 while b1_collect is in flight so Model::submit_draft_async / commit_native_tree
+    // never double-submit onto Socket-1 DSparkGpu before take_drafts() or clear_prediction() drains it.
+    width = depth + 1;
+  }
+
+  bool b1_pending() const { return static_cast<bool>(b1_collect); }
 
   void clear_prediction() {
+    drain_b1();
     members.clear();
     starts.clear();
     tokens.clear();
@@ -594,6 +670,20 @@ struct Carry {
 
   std::vector<DraftRow> take_drafts(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
                                     int depth, const int64_t *positions) {
+    if (b1_collect) {
+      auto collect = std::exchange(b1_collect, {});
+      const bool match = (slots.size() == 1 && slots[0] == b1_slot && anchors.size() == 1 &&
+                          anchors[0] == b1_anchor && depth == b1_depth && positions[slots[0]] == b1_start);
+      b1_slot = -1;
+      b1_anchor = -1;
+      b1_start = 0;
+      b1_depth = 0;
+      if (mb0_slots.empty() && members.empty()) width = 0;
+      DraftRow row;
+      const bool ok = collect(row);
+      if (ok && match) return {std::move(row)};
+      return {};
+    }
     if (slots != members || drafts.size() != slots.size()) return {};
     size_t tok_off = 0;
     for (size_t i = 0; i < slots.size(); ++i) {

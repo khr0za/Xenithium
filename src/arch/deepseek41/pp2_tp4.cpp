@@ -685,9 +685,42 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       run();
       // DSpark uses lane zero for scratch. Keep the next first half
       // on the sender until the second draft has finished.
-      if (carry.width && preview.depth)
+      if (carry.width && preview.depth) {
         carry.predict(slots, count, pos_, cap_, tokens + chunk.begin, seg_rows, head_->tokens(0, chunk.rows),
                       preview.lengths, preview.depth, preview.width, preview.cutoff, cfg_.eos, draft, true);
+      } else if (!prompt && pp_->continuous && count == 1 &&
+                 (seg_rows >= 2 || (seg_rows == 1 && preview.depth > 0)) && native_tree_.rows == 0 &&
+                 head_->spark && !head_->spark->beam_tree_enabled()) {
+        // B=1 PP2 (split 20/20 or 22/18): launch Socket-1 DSparkGpu asynchronously right after Stage 1 finishes
+        // on greedy chains so Socket-1 drafting overlaps with host accept/SSE/rollback before draft_batch collects.
+        const int slot = slots[0];
+        const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
+                                ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
+                                : spark::MarkovSampleParams{};
+        const int d_pred = preview.depth > 0 ? std::min(preview.depth, draft_depth())
+                                             : std::min(seg_rows - 1, draft_depth());
+        if (cur_sp.inv_temp == 0.f && d_pred > 0) {
+          const auto picks = head_->tokens(0, chunk.rows);
+          int keep = 1;
+          while (keep < seg_rows && picks[static_cast<size_t>(keep - 1)] == tokens[keep]) ++keep;
+          const bool hit_eos =
+              cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
+          const int64_t next_pos = pos_[slot] - seg_rows + keep;
+          const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
+          if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
+              next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
+            std::array<const kernels::PairWire *, 8> wires{};
+            for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
+            int64_t next_positions[kMaxSlots]{};
+            next_positions[slot] = next_pos;
+            recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
+            carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
+                                  [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
+                                    return spark->result(&out, &slot, 1, d_pred);
+                                  });
+          }
+        }
+      }
     }
     if (each && project) each(chunk.begin, chunk.rows);
   };
@@ -966,6 +999,39 @@ void Model::pipeline_window(const BatchWindow &win) {
     bind_lane_sel(0);
     run_window(win, true);
     recorded_ |= input.recorded_;
+    if (pp_->continuous && win.segments.size() == 1 &&
+        (win.segments[0].rows >= 2 || (win.segments[0].rows == 1 && preview.depth > 0)) &&
+        head_->spark && !head_->spark->beam_tree_enabled()) {
+      const auto &seg = win.segments[0];
+      const int slot = seg.slot;
+      const int rlen = seg.rows;
+      const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
+                              ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
+                              : spark::MarkovSampleParams{};
+      const int d_pred = preview.depth > 0 ? std::min(preview.depth, draft_depth())
+                                           : std::min(rlen - 1, draft_depth());
+      if (cur_sp.inv_temp == 0.f && d_pred > 0) {
+        const auto picks = head_->tokens(0, rlen);
+        int keep = 1;
+        while (keep < rlen && picks[static_cast<size_t>(keep - 1)] == win.rows[static_cast<size_t>(keep)].token) ++keep;
+        const bool hit_eos =
+            cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
+        const int64_t next_pos = pos_[slot] - rlen + keep;
+        const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
+        if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
+            next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
+          std::array<const kernels::PairWire *, 8> wires{};
+          for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
+          int64_t next_positions[kMaxSlots]{};
+          next_positions[slot] = next_pos;
+          recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
+          pp_->carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
+                                     [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
+                                       return spark->result(&out, &slot, 1, d_pred);
+                                     });
+        }
+      }
+    }
   } catch (...) {
     drain();
     throw;
