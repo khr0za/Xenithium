@@ -147,6 +147,32 @@ inline simd<uint32_t, N> mx_scales(const MxPanel &panel, simd<uint32_t, N> index
   return (simd<uint32_t, N>(panel.lut) >> (code * 8u)) & 255u;
 }
 
+template <int N>
+inline simd<float, N> mx_half_scales(simd<uint32_t, N> e) SYCL_ESIMD_FUNCTION {
+  simd<uint32_t, N> bits = (e - 1u) << 23;
+  bits.merge(0x00200000u, e == 0u);
+  bits.merge(0x00400000u, e == 1u);
+  return bits.template bit_cast_view<float>().read();
+}
+
+template <bool GateUp>
+inline void mx_panel_load(const MxPanel &panel, uint32_t left, simd<uint32_t, 32> &codes,
+                          simd<uint32_t, 8> &scales) SYCL_ESIMD_FUNCTION {
+  simd<uint32_t, 8> lane(0, 1);
+  auto index = lane + panel.first;
+  if constexpr (!GateUp) index.merge(panel.first, lane >= left);
+  scales = mx_scales<8>(panel, index);
+  if constexpr (!GateUp) scales.merge(0u, lane >= left);
+  const auto *p = reinterpret_cast<const uint32_t *>(panel.codes) + 4 * panel.first;
+  if (left >= 8) codes = iq_load<32>(p);
+  else {
+    // The final TP8 and TP4 tiles contain exactly one and two groups.
+    codes = 0u;
+    if (left == 2) codes.template select<8, 1>(0) = iq_load<8>(p);
+    else codes.template select<4, 1>(0) = iq_load<4>(p);
+  }
+}
+
 // Gate/up rows contain whole, dword-aligned 136-byte blocks. Keep the
 // down projection's unaligned loads and partial tiles out of that kernel.
 template <bool GateUp = false>
@@ -157,22 +183,9 @@ inline simd<uint32_t, 34> iq_load_mx_tile(IqTile tile, int r, uint32_t stride, i
     else return iq_load_mx<1>(row, stride - sb * 136);
   }
   tile.row += r;
-  const auto panel = mx_panel(tile, stride, sb);
-  const uint32_t left = GateUp ? 8u : stride / 17 - sb * 8;
-  simd<uint32_t, 8> lane(0, 1);
-  auto index = lane + panel.first;
-  if constexpr (!GateUp) index.merge(panel.first, lane >= left);
-  auto scales = mx_scales<8>(panel, index);
-  if constexpr (!GateUp) scales.merge(0u, lane >= left);
-  const auto *p = reinterpret_cast<const uint32_t *>(panel.codes) + 4 * panel.first;
   simd<uint32_t, 32> codes;
-  if (left >= 8) codes = iq_load<32>(p);
-  else {
-    // The final TP8 and TP4 tiles contain exactly one and two groups.
-    codes = 0u;
-    if (left == 2) codes.template select<8, 1>(0) = iq_load<8>(p);
-    else codes.template select<4, 1>(0) = iq_load<4>(p);
-  }
+  simd<uint32_t, 8> scales;
+  mx_panel_load<GateUp>(mx_panel(tile, stride, sb), GateUp ? 8u : stride / 17 - sb * 8, codes, scales);
   simd<uint8_t, 136> raw;
 #pragma unroll
   for (int g = 0; g < 8; ++g) {
@@ -988,19 +1001,20 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
       e = col.byte(17 * g);
       values.base += 17 * g + 1;
     }
-    simd<uint32_t, 16> bits = (e - 1u) << 23;
-    bits.merge(0x00200000u, e == 0u);
-    bits.merge(0x00400000u, e == 1u);
-    sc = bits.template bit_cast_view<float>();
+    sc = mx_half_scales(e);
     simd<uint16_t, 16> lut;
 #pragma unroll
     for (int j = 0; j < 16; ++j) lut[j] = static_cast<uint8_t>(DEC::values[j]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       simd<uint32_t, 16> lo(0u), hi(0u);
+      // Both raw-scale and dictionary panels store codes on dword
+      // boundaries. Native 17-byte GGUF blocks still need byte gathers.
+      simd<uint32_t, 16> word(0u);
+      if (tile.packed) word = esimd::gather<uint32_t, 16>(reinterpret_cast<const uint32_t *>(values.base) + k, values.offsets);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const auto q = values.byte(4 * k + j);
+        const auto q = tile.packed ? (word >> (8 * j)) & 255u : values.byte(4 * k + j);
         lo |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q & 15u))) << (8 * j);
         hi |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q >> 4))) << (8 * j);
       }
