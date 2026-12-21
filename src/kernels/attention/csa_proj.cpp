@@ -118,16 +118,17 @@ sycl::event group_mv_small(sycl::queue &q, const DenseWeights &w, int o_rank, co
       });
 }
 
-// 9..16 (R=16, 2 DPAS chains) and 17..32 (R=32, 4 DPAS chains) rows in the C form (dense.cpp::launch_c): 512-byte
-// double-buffered streaming weight loads widened once across all chains, hardware 2D block loads for A, and parallel
-// round-robin SLM reduction across all KS threads (in 16-row halves when KS == 32 && R == 32 to cap SLM at 32 KB).
+// 9..16 (R=16, 2 DPAS chains), 17..32 (R=32, 4 DPAS chains), and 33..64 (R=64, 8 DPAS chains) rows in the C form
+// (dense.cpp::launch_c): 512-byte double-buffered streaming weight loads widened once across all chains, hardware 2D
+// block loads for A (16-row strips at R=64 to keep 128-GRF spill at 0), and parallel round-robin SLM reduction across
+// all KS threads (16-row strips at KS=32, 32-row halves at R=64 KS<=16, capping SLM at 32 KB).
 template <int R, int KS, bool USE_2D>
 class CsaGroupMvCK;
 template <int R, int KS, bool USE_2D>
 sycl::event group_mv_c(sycl::queue &q, int rows, const DenseWeights &w, int o_rank, const bf16 *x, int x_ld, bf16 *y) {
   constexpr int KD = kOaK, GK = KD / 128, CE = kDenseCallElems, NCH = R / 8;
-  constexpr int HR = (KS == 32 && R == 32) ? 16 : R;
-  static_assert(GK % KS == 0 && (R == 16 || R == 32), "csa group_mv_c: R = 16 or 32");
+  constexpr int HR = (KS == 32 && R >= 32) ? 16 : (R == 64 ? 32 : R);
+  static_assert(GK % KS == 0 && (R == 16 || R == 32 || R == 64), "csa group_mv_c: R = 16, 32 or 64");
   const int tiles = w.n / 16, tpg = o_rank / 16, y_ld = w.n;
   const int8_t *W8 = static_cast<const int8_t *>(w.w);
   const float *ws = w.scale;
@@ -138,17 +139,31 @@ sycl::event group_mv_c(sycl::queue &q, int rows, const DenseWeights &w, int o_ra
         const bf16 *xg = x + static_cast<size_t>(t / tpg) * KD;
         const auto *xg16 = reinterpret_cast<const uint16_t *>(xg);
         const int g0 = j * GK / KS, g1 = (j + 1) * GK / KS;
-        esimd::simd<float, 128> c0(0.f), c1(0.f), c2(0.f), c3(0.f);
+        esimd::simd<float, 128> c0(0.f), c1(0.f), c2(0.f), c3(0.f), c4(0.f), c5(0.f), c6(0.f), c7(0.f);
         auto call_bk = [&](const esimd::simd<bf16, CE> &bk, int kx) SYCL_ESIMD_FUNCTION {
           if constexpr (USE_2D) {
-            esimd::simd<uint16_t, R * 16> u = esimd::load_2d<uint16_t, 16, R>(
-                xg16, static_cast<unsigned>(KD * 2 - 1), static_cast<unsigned>(rows - 1), static_cast<unsigned>(x_ld * 2 - 1), kx, 0);
-            esimd::simd<bf16, R * 16> at = u.template bit_cast_view<bf16>().read();
-            c0 = xmx::dpas<8, 8, float, float, bf16, bf16>(c0, bk, at.template select<128, 1>(0).read());
-            c1 = xmx::dpas<8, 8, float, float, bf16, bf16>(c1, bk, at.template select<128, 1>(128).read());
-            if constexpr (NCH > 2) {
-              c2 = xmx::dpas<8, 8, float, float, bf16, bf16>(c2, bk, at.template select<128, 1>(256).read());
-              c3 = xmx::dpas<8, 8, float, float, bf16, bf16>(c3, bk, at.template select<128, 1>(384).read());
+            if constexpr (R == 64) {
+              auto step16 = [&](int y0, esimd::simd<float, 128> &ca, esimd::simd<float, 128> &cb) SYCL_ESIMD_FUNCTION {
+                esimd::simd<uint16_t, 16 * 16> u = esimd::load_2d<uint16_t, 16, 16>(
+                    xg16, static_cast<unsigned>(KD * 2 - 1), static_cast<unsigned>(rows - 1), static_cast<unsigned>(x_ld * 2 - 1), kx, y0);
+                esimd::simd<bf16, 16 * 16> at = u.template bit_cast_view<bf16>().read();
+                ca = xmx::dpas<8, 8, float, float, bf16, bf16>(ca, bk, at.template select<128, 1>(0).read());
+                cb = xmx::dpas<8, 8, float, float, bf16, bf16>(cb, bk, at.template select<128, 1>(128).read());
+              };
+              step16(0, c0, c1);
+              step16(16, c2, c3);
+              step16(32, c4, c5);
+              step16(48, c6, c7);
+            } else {
+              esimd::simd<uint16_t, R * 16> u = esimd::load_2d<uint16_t, 16, R>(
+                  xg16, static_cast<unsigned>(KD * 2 - 1), static_cast<unsigned>(rows - 1), static_cast<unsigned>(x_ld * 2 - 1), kx, 0);
+              esimd::simd<bf16, R * 16> at = u.template bit_cast_view<bf16>().read();
+              c0 = xmx::dpas<8, 8, float, float, bf16, bf16>(c0, bk, at.template select<128, 1>(0).read());
+              c1 = xmx::dpas<8, 8, float, float, bf16, bf16>(c1, bk, at.template select<128, 1>(128).read());
+              if constexpr (NCH > 2) {
+                c2 = xmx::dpas<8, 8, float, float, bf16, bf16>(c2, bk, at.template select<128, 1>(256).read());
+                c3 = xmx::dpas<8, 8, float, float, bf16, bf16>(c3, bk, at.template select<128, 1>(384).read());
+              }
             }
           } else {
             auto load8 = [&](int r0) SYCL_ESIMD_FUNCTION {
@@ -165,6 +180,12 @@ sycl::event group_mv_c(sycl::queue &q, int rows, const DenseWeights &w, int o_ra
             if constexpr (NCH > 2) {
               c2 = xmx::dpas<8, 8, float, float, bf16, bf16>(c2, bk, load8(16));
               c3 = xmx::dpas<8, 8, float, float, bf16, bf16>(c3, bk, load8(24));
+            }
+            if constexpr (NCH > 4) {
+              c4 = xmx::dpas<8, 8, float, float, bf16, bf16>(c4, bk, load8(32));
+              c5 = xmx::dpas<8, 8, float, float, bf16, bf16>(c5, bk, load8(40));
+              c6 = xmx::dpas<8, 8, float, float, bf16, bf16>(c6, bk, load8(48));
+              c7 = xmx::dpas<8, 8, float, float, bf16, bf16>(c7, bk, load8(56));
             }
           }
         };
@@ -210,6 +231,14 @@ sycl::event group_mv_c(sycl::queue &q, int rows, const DenseWeights &w, int o_ra
         if constexpr (HR == 16 && NCH == 4) {
           reduce_half(0, c0, c1, c0, c1, true);
           reduce_half(16, c2, c3, c2, c3, true);
+        } else if constexpr (HR == 16 && NCH == 8) {
+          reduce_half(0, c0, c1, c0, c1, true);
+          reduce_half(16, c2, c3, c2, c3, true);
+          reduce_half(32, c4, c5, c4, c5, true);
+          reduce_half(48, c6, c7, c6, c7, true);
+        } else if constexpr (HR == 32 && NCH == 8) {
+          reduce_half(0, c0, c1, c2, c3, false);
+          reduce_half(32, c4, c5, c6, c7, false);
         } else {
           reduce_half(0, c0, c1, c2, c3, NCH == 2);
         }
@@ -230,11 +259,17 @@ sycl::event group_mv_ks(sycl::queue &q, int rows, const DenseWeights &w, int o_r
   if (rows <= 16)
     return ok2d ? group_mv_c<16, KS, true>(q, rows, w, o_rank, x, x_ld, y)
                 : group_mv_c<16, KS, false>(q, rows, w, o_rank, x, x_ld, y);
-  return ok2d ? group_mv_c<32, KS, true>(q, rows, w, o_rank, x, x_ld, y)
-              : group_mv_c<32, KS, false>(q, rows, w, o_rank, x, x_ld, y);
+  if (rows <= 32)
+    return ok2d ? group_mv_c<32, KS, true>(q, rows, w, o_rank, x, x_ld, y)
+                : group_mv_c<32, KS, false>(q, rows, w, o_rank, x, x_ld, y);
+  if (ok2d) return group_mv_c<64, KS, true>(q, rows, w, o_rank, x, x_ld, y);
+  group_mv_c<32, KS, false>(q, kStepRows32, w, o_rank, x, x_ld, y);
+  return group_mv_c<32, KS, false>(q, rows - kStepRows32, w, o_rank, x + static_cast<size_t>(kStepRows32) * x_ld, x_ld,
+                                   y + static_cast<size_t>(kStepRows32) * w.n);
 }
 
 sycl::event group_mv_dispatch(sycl::queue &q, int rows, const DenseWeights &w, int o_rank, const bf16 *x, int x_ld, bf16 *y) {
+  if (rows < 1 || rows > kCsaMaxRows) throw std::invalid_argument("csa_proj_out: rows 1..64");
   const int ks = oa_ks(w.n / 16);
   if (ks >= 32) return group_mv_ks<32>(q, rows, w, o_rank, x, x_ld, y);
   if (ks >= 16) return group_mv_ks<16>(q, rows, w, o_rank, x, x_ld, y);

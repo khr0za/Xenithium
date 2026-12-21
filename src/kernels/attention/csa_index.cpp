@@ -26,7 +26,76 @@ constexpr int kOpenRow = 2 * kL;            // floats per open entry: v | g
 struct SegW {
   const int32_t *rec = nullptr;
   int stride = 0, seg_rows = 0;
+  const uint64_t *tree_mask = nullptr;
+  const int32_t *tree_pos = nullptr;
 };
+
+inline int popcount64_esimd(uint64_t x) SYCL_ESIMD_FUNCTION {
+  return static_cast<int>(esimd::cbit(static_cast<uint32_t>(x)) + esimd::cbit(static_cast<uint32_t>(x >> 32)));
+}
+
+inline uint16_t f32_to_bf16_u16_esimd(float f) SYCL_ESIMD_FUNCTION {
+  uint32_t u = sycl::bit_cast<uint32_t>(f);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+inline float bf16_u16_to_f32_esimd(uint16_t b) SYCL_ESIMD_FUNCTION {
+  return sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+}
+
+// Quantize 32 fp32 latent values to OCP FP8 E4M3FN with 1 bf16 block scale (amax / 448).
+inline void quant_e4m3_32(esimd::simd<float, 32> v, esimd::simd<uint8_t, 32> &q_out, float &scale_f32_out) SYCL_ESIMD_FUNCTION {
+  const float amax = esimd::hmax<float>(esimd::abs(v));
+  if (amax == 0.f) {
+    scale_f32_out = 0.f;
+    q_out = static_cast<uint8_t>(0);
+    return;
+  }
+  const uint16_t sc_u = f32_to_bf16_u16_esimd(esimd::div_ieee(amax, 448.f));
+  const float sc = bf16_u16_to_f32_esimd(sc_u);
+  const float sc_safe = sc > 0.f ? sc : 1.17549435e-38f;
+  scale_f32_out = sc_safe;
+  const float inv = esimd::div_ieee(1.f, sc_safe);
+  esimd::simd<float, 32> x = v * inv;
+  x = esimd::max<float>(esimd::min<float>(x, esimd::simd<float, 32>(448.f)), esimd::simd<float, 32>(-448.f));
+  esimd::simd<sycl::half, 32> hv = x * (1.f / 256.f);
+  const esimd::simd<uint16_t, 32> u = hv.template bit_cast_view<uint16_t>();
+  const esimd::simd<uint16_t, 32> sign = (u >> 8) & static_cast<uint16_t>(0x80u);
+  esimd::simd<uint16_t, 32> mag = u & static_cast<uint16_t>(0x7FFFu);
+  mag = mag + static_cast<uint16_t>(0x3Fu) + ((mag >> 7) & static_cast<uint16_t>(1u));
+  const esimd::simd<uint16_t, 32> qm = esimd::min<uint16_t>(esimd::simd<uint16_t, 32>(mag >> 7), static_cast<uint16_t>(0x7Eu));
+  const esimd::simd<uint16_t, 32> res = qm | sign;
+  q_out = esimd::simd<uint8_t, 32>(res);
+}
+
+// Quantize 32 fp32 latent values to FP4 E2M1 (packed half-split: dims 0..15 low nibbles, 16..31 high nibbles)
+// with 1 bf16 block scale (amax / 6).
+inline void quant_e2m1_32(esimd::simd<float, 32> v, esimd::simd<uint8_t, 16> &q_out, float &scale_f32_out) SYCL_ESIMD_FUNCTION {
+  const float amax = esimd::hmax<float>(esimd::abs(v));
+  if (amax == 0.f) {
+    scale_f32_out = 0.f;
+    q_out = static_cast<uint8_t>(0);
+    return;
+  }
+  const uint16_t sc_u = f32_to_bf16_u16_esimd(esimd::div_ieee(amax, 6.f));
+  const float sc = bf16_u16_to_f32_esimd(sc_u);
+  const float sc_safe = sc > 0.f ? sc : 1.17549435e-38f;
+  scale_f32_out = sc_safe;
+  const float inv = esimd::div_ieee(1.f, sc_safe);
+  const esimd::simd<float, 32> x = v * inv;
+  const esimd::simd<float, 32> ax = esimd::abs(x);
+  esimd::simd<uint8_t, 32> c(static_cast<uint8_t>(0));
+  c.merge(c + static_cast<uint8_t>(1), ax > 0.25f);
+  c.merge(c + static_cast<uint8_t>(1), ax >= 0.75f);
+  c.merge(c + static_cast<uint8_t>(1), ax > 1.25f);
+  c.merge(c + static_cast<uint8_t>(1), ax >= 1.75f);
+  c.merge(c + static_cast<uint8_t>(1), ax > 2.5f);
+  c.merge(c + static_cast<uint8_t>(1), ax >= 3.5f);
+  c.merge(c + static_cast<uint8_t>(1), ax > 5.0f);
+  c.merge(c | static_cast<uint8_t>(8), (x < 0.f) & (c != static_cast<uint8_t>(0)));
+  q_out = c.template select<16, 1>(0) | (c.template select<16, 1>(16) << 4);
+}
 
 struct Role {
   int ratio = 0;
@@ -55,29 +124,34 @@ Role role_of(const CsaShape &s, int layer) {
 inline int phys_row(const int32_t *pages, int row) { return pages[row / kCsaPage] * kCsaPage + row % kCsaPage; }
 
 // ---- store: the compressor of a kv source (ESIMD; 16 threads/row x 32 dims, 128B/256B loads, 2.25 KB SLM) -------------
+// Fuses on-the-fly FP8 (E4M3) or FP4 (E2M1) quantization with per-32 bf16 block scales when kv.fmt != bf16.
+template <CsaKvFmt FMT>
 class CsaStoreEsimdK;
-sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const SegW &sw,
-                  const CsaIndexScratch &sc) {
+template <CsaKvFmt FMT>
+sycl::event store_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int row0, int count, const CsaIndexWeights &w, const CsaKv &kv,
+                         const SegW &sw, const CsaIndexScratch &sc) {
   const float *yx = sc.yx, *cn = w.c_norm, *ikn = w.ik_norm, *rope = w.rope;
   const bf16 *wik = w.ik;
-  bf16 *lat = kv.lat, *ikc = kv.ik;
+  bf16 *lat = kv.lat, *ikc = kv.ik, *lat_s = kv.lat_s;
+  uint8_t *lat_q = kv.lat_q;
   float *open = kv.open;
   const int32_t *pages0 = kv.pages, *rec = sw.rec;
   const int slot_pages = kv.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows, R = ro.ratio, xn = w.x.n, xg = ro.xg;
+  const int open_rows = kv.open_rows > 0 ? kv.open_rows : kCsaOpen;
   const float eps = s.eps;
   constexpr uint32_t kRedOff = 0;                // 16 x 16 bytes = 256 B
   constexpr uint32_t kCsOff = kStoreWg * 16;     // 512 floats = 2048 B
   constexpr uint32_t kStoreSlm = kCsOff + kL * 4;
-  return q.parallel_for<CsaStoreEsimdK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kStoreWg, kStoreWg),
-                                        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<CsaStoreEsimdK<FMT>>(sycl::nd_range<1>(static_cast<size_t>(count) * kStoreWg, kStoreWg),
+                                             [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kStoreSlm>();
-    const int r = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
+    const int r = row0 + static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
     const int d0 = tid * 32;
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
     const int p = srw.pos;
     const float *y = yx + static_cast<size_t>(r) * xn;
     if (R == 2 && p % 2 == 0) {
-      float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + (p / 2) % kCsaOpen) * kOpenRow;
+      float *o = open + (static_cast<size_t>(srw.slot) * open_rows + (p / 2) % open_rows) * kOpenRow;
       esimd::block_store<float, 32>(o + d0, esimd::block_load<float, 32>(y + d0));
       esimd::block_store<float, 32>(o + kL + d0, esimd::block_load<float, 32>(y + xg + d0));
     }
@@ -92,7 +166,7 @@ sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
         v0 = esimd::block_load<float, 32>(y0 + d0);
         g0 = esimd::block_load<float, 32>(y0 + xg + d0);
       } else {
-        const float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + ((p - 1) / 2) % kCsaOpen) * kOpenRow;
+        const float *o = open + (static_cast<size_t>(srw.slot) * open_rows + ((p - 1) / 2) % open_rows) * kOpenRow;
         v0 = esimd::block_load<float, 32>(o + d0);
         g0 = esimd::block_load<float, 32>(o + kL + d0);
       }
@@ -123,8 +197,30 @@ sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
       csv.template select<16, 2>(0) = x0 * rc - x1 * rs;
       csv.template select<16, 2>(1) = x0 * rs + x1 * rc;
     }
-    esimd::block_store<bf16, 32>(lat + pr * kL + d0, esimd::simd<bf16, 32>(csv));
-    esimd::barrier();  // unroped cs[512] visible in SLM for w.ik matvec
+    if constexpr (FMT == CsaKvFmt::bf16) {
+      esimd::block_store<bf16, 32>(lat + pr * kL + d0, esimd::simd<bf16, 32>(csv));
+    } else if constexpr (FMT == CsaKvFmt::fp8) {
+      esimd::simd<uint8_t, 32> q8;
+      float sc_f;
+      quant_e4m3_32(csv, q8, sc_f);
+      esimd::block_store<uint8_t, 32>(lat_q + pr * kL + d0, q8);
+      s4[0] = sc_f;
+      esimd::slm_block_store<float, 4>(kRedOff + static_cast<uint32_t>(tid * 16), s4);
+    } else {
+      esimd::simd<uint8_t, 16> q4;
+      float sc_f;
+      quant_e2m1_32(csv, q4, sc_f);
+      esimd::block_store<uint8_t, 16>(lat_q + pr * (kL / 2) + tid * 16, q4);
+      s4[0] = sc_f;
+      esimd::slm_block_store<float, 4>(kRedOff + static_cast<uint32_t>(tid * 16), s4);
+    }
+    esimd::barrier();  // unroped cs[512] visible in SLM for w.ik matvec; scales visible for coalesced store
+    if constexpr (FMT != CsaKvFmt::bf16) {
+      if (tid == 0) {
+        const esimd::simd<float, 16> scf = esimd::slm_block_load<float, 64>(kRedOff).template select<16, 4>(0);
+        esimd::block_store<bf16, 16>(lat_s + pr * kCsaQuantScales, esimd::simd<bf16, 16>(scf));
+      }
+    }
 
     esimd::simd<float, 8> kr;
 #pragma unroll
@@ -157,6 +253,23 @@ sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
   });
 }
 
+sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const SegW &sw,
+                  const CsaIndexScratch &sc) {
+  auto launch = [&](int r0, int n) {
+    if (kv.fmt == CsaKvFmt::fp8) return store_launch<CsaKvFmt::fp8>(q, s, ro, r0, n, w, kv, sw, sc);
+    if (kv.fmt == CsaKvFmt::fp4) return store_launch<CsaKvFmt::fp4>(q, s, ro, r0, n, w, kv, sw, sc);
+    return store_launch<CsaKvFmt::bf16>(q, s, ro, r0, n, w, kv, sw, sc);
+  };
+  // At R > 32 with ratio 2 and open_rows == 32, row 0 (odd p0) reads open[(p0-1)/2 % 32] while row 63 (even)
+  // writes the same slot. Split into [0..31] then [32..rows-1] on the in-order queue so row 0 finishes first.
+  const int open_rows = kv.open_rows > 0 ? kv.open_rows : kCsaOpen;
+  if (ro.ratio == 2 && rows > kStepRows32 && open_rows < kStepRows64 && (sw.seg_rows == 0 || seg_size(rows, sw.seg_rows) > kStepRows32)) {
+    launch(0, kStepRows32);
+    return launch(kStepRows32, rows - kStepRows32);
+  }
+  return launch(0, rows);
+}
+
 // ---- score: the scored rows of each row (ESIMD, DPAS; one work-group of NT threads per (row, 16 scored rows)) ------
 // C [8 heads][16 rows] per head block (4 blocks) over the 8 chunks of 16 dims: A = iq (fp32 GEMM output, the rope on the
 // last 4 chunks, then bf16), B = the 16 rows' index keys. score = sum_h relu(C[h]) iw[h] in head order, stored as an
@@ -175,6 +288,8 @@ sycl::event score_fast(sycl::queue &q, const CsaShape &s, const Role &ro, int ro
   const float *yiq = sc.yiq, *yx = sc.yx, *rope = w.rope;
   const bf16 *ikc = kv.ik;
   const int32_t *pages0 = kv.pages, *rec = sw.rec;
+  const uint64_t *tmask = sw.tree_mask;
+  const int32_t *tpos = sw.tree_pos;
   const int32_t *cblk = cand ? cand->blocks : nullptr, *cnb = cand ? cand->nblocks : nullptr;
   uint32_t *out = sc.score;
   int32_t *cnt_out = sc.cnt;
@@ -186,7 +301,14 @@ sycl::event score_fast(sycl::queue &q, const CsaShape &s, const Role &ro, int ro
     if constexpr (NT > 1) esimd::slm_init<4 * 128 * 4>();
     const int r = static_cast<int>(it.get_global_id(0)), e0 = static_cast<int>(it.get_group(1)) * 16, t = static_cast<int>(it.get_local_id(1));
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
-    const int p = srw.pos, nv = (p + 1) / R;
+    const int p0 = srw.pos - srw.j;
+    int p = srw.pos;
+    int nv = (p + 1) / R;
+    if (tmask) {
+      const int dep = popcount64_esimd(tmask[r]) - 1;
+      p = tpos ? tpos[r] : (p0 + (dep > 0 ? dep : 0));
+      nv = p0 / R;
+    }
     const int32_t *bl = cblk ? cblk + static_cast<size_t>(r) * cbs : nullptr;
     int cnt = nv;
     if (bl) {
@@ -293,6 +415,8 @@ sycl::event score_mt(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
   const float *yiq = sc.yiq, *yx = sc.yx, *rope = w.rope;
   const bf16 *ikc = kv.ik;
   const int32_t *pages0 = kv.pages, *rec = sw.rec;
+  const uint64_t *tmask = sw.tree_mask;
+  const int32_t *tpos = sw.tree_pos;
   const int32_t *cblk = cand ? cand->blocks : nullptr, *cnb = cand ? cand->nblocks : nullptr;
   uint32_t *out = sc.score;
   int32_t *cnt_out = sc.cnt;
@@ -304,7 +428,14 @@ sycl::event score_mt(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
     esimd::slm_init<32 * 256>();
     const int r = static_cast<int>(it.get_global_id(0)), g = static_cast<int>(it.get_group(1)), t = static_cast<int>(it.get_local_id(1));
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
-    const int p = srw.pos, nv = (p + 1) / R;
+    const int p0 = srw.pos - srw.j;
+    int p = srw.pos;
+    int nv = (p + 1) / R;
+    if (tmask) {
+      const int dep = popcount64_esimd(tmask[r]) - 1;
+      p = tpos ? tpos[r] : (p0 + (dep > 0 ? dep : 0));
+      nv = p0 / R;
+    }
     const int32_t *bl = cblk ? cblk + static_cast<size_t>(r) * cbs : nullptr;
     int cnt = nv;
     if (bl) {
@@ -548,6 +679,7 @@ sycl::event select_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int
                           const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
   const uint32_t *keys0 = sc.score;
   const int32_t *rec = sw.rec;
+  const uint64_t *tmask = sw.tree_mask;
   const int32_t *cblk = cand ? cand->blocks : nullptr, *cnb = cand ? cand->nblocks : nullptr;
   int32_t *ids = out.ids, *nids = out.n, *blk = out.blocks, *nblk = out.nblocks;
   const int rstride = sw.stride, seg_rows = sw.seg_rows, R = ro.ratio, stride = sc.score_stride, KB = s.cand_blocks, cbs = KB;
@@ -565,7 +697,7 @@ sycl::event select_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int
       const int g = static_cast<int>(it.get_group(0)), r = g / jobs, job = g % jobs, li = static_cast<int>(it.get_local_id(0));
       const bool rows_job = do_rows && job == 0;
       const SegRow srw = seg_row(rec, rstride, seg_rows, r);
-      const int nv = (srw.pos + 1) / R;
+      const int nv = tmask ? ((srw.pos - srw.j) / R) : ((srw.pos + 1) / R);
       const uint32_t *keys = keys0 + static_cast<size_t>(r) * stride;
       if (rows_job) {
         const int32_t *bl = cblk ? cblk + static_cast<size_t>(r) * cbs : nullptr;
@@ -620,7 +752,7 @@ sycl::event select(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, 
 void check(const CsaShape &s, int layer, int rows, const Role &ro, const CsaIndexWeights &w, const CsaKv *kv, const CsaSel *sel,
            const CsaStep &step, const CsaIndexScratch &sc) {
   const std::string n = "csa_index: layer " + std::to_string(layer) + ": ";
-  if (rows < 1 || rows > kStepRows32) throw std::invalid_argument(n + "rows 1..32");
+  if (rows < 1 || rows > kCsaMaxRows) throw std::invalid_argument(n + "rows 1..64");
   if (!seg_rows_ok(rows, step.seg_rows, step.stride) || (step.seg_rows != 0 && step.stride < kSegRec) || !step.pos || step.pos_bound < rows)
     throw std::invalid_argument(n + "bad step (segments need records, pos_bound >= rows)");
   if (s.top_k != kCsaTopK || s.cand_block != kBS || s.cand_blocks < 1 || s.cand_blocks > kCsaMaxCandBlocks ||
@@ -630,7 +762,9 @@ void check(const CsaShape &s, int layer, int rows, const Role &ro, const CsaInde
     throw std::invalid_argument(n + "x weights, rope table or yx do not match the role");
   const CsaLayer &L = s.layers[layer];
   const CsaKv &k = kv[L.kv_src];
-  if (!k.lat || !k.ik || !k.pages || k.max_rows % kCsaPage || step.pos_bound / ro.ratio > k.max_rows || (ro.kv && ro.ratio == 2 && !k.open))
+  const bool lat_ok = k.fmt == CsaKvFmt::bf16 ? (k.lat != nullptr) : (k.lat_q != nullptr && k.lat_s != nullptr);
+  if (!lat_ok || !k.ik || !k.pages || k.max_rows % kCsaPage || step.pos_bound / ro.ratio > k.max_rows ||
+      (ro.kv && !step.tree_mask && ro.ratio == 2 && !k.open))
     throw std::invalid_argument(n + "kv cache missing or smaller than pos_bound / ratio");
   if (ro.kv && (!w.ik || !w.c_norm || !w.ik_norm)) throw std::invalid_argument(n + "compressor weights missing");
   if (ro.idx) {
@@ -662,22 +796,26 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
   CsaIndexEvents e;
   if (!ro.kv && !ro.idx) return e;
   check(s, layer, rows, ro, w, kv, sel, step, sc);
-  const SegW sw{step.pos, step.stride, step.seg_rows};
+  const SegW sw{step.pos, step.stride, step.seg_rows, step.tree_mask, step.tree_pos};
   const CsaKv &k = kv[s.layers[layer].kv_src];
+  // Speculative tree verify does not overwrite committed compressed KV pages; only linear steps compress new blocks.
+  const bool do_store = ro.kv && !step.tree_mask;
   // a row scores only when it can see more than 512 rows; below that bound its selection is every visible row
   const int nv_bound = step.pos_bound / ro.ratio;
   const bool scored = ro.idx && nv_bound > kCsaTopK;
-  if (ro.kv || scored) e.x = dense_gemm(q, rows, x, streamed(w.x), sc.yx);
-  if (ro.kv) e.store = store(q, s, ro, rows, w, k, sw, sc);
+  // When tree verify shares the root selection across a single segment, only row 0 needs indexing and selection.
+  const int idx_rows = (step.tree_mask && step.shared_sel && step.seg_rows == 0) ? 1 : rows;
+  if (do_store || scored) e.x = dense_gemm(q, do_store ? rows : idx_rows, x, streamed(w.x), sc.yx);
+  if (do_store) e.store = store(q, s, ro, rows, w, k, sw, sc);
   if (!ro.idx) return e;
   const CsaSel *cand = ro.cand_use ? &sel[s.cand_src] : nullptr;
   const int bound = ro.cand_use ? std::min(nv_bound, s.cand_blocks * kBS) : nv_bound;
   if (scored) {
-    e.iqb = dense_gemm(q, rows, qr, streamed(w.iqb), sc.yiq);
-    e.score = score_any(q, s, ro, rows, w, k, cand, sw, bound, sc);
+    e.iqb = dense_gemm(q, idx_rows, qr, streamed(w.iqb), sc.yiq);
+    e.score = score_any(q, s, ro, idx_rows, w, k, cand, sw, bound, sc);
   }
   const bool chunked = bound > kDirectMax;  // only full scoring reaches it (candidates <= 2048 x 8)
-  if (!chunked || ro.cand_src) e.select = select(q, s, ro, rows, bound, !chunked, ro.cand_src, sel[layer], cand, sw, sc);
+  if (!chunked || ro.cand_src) e.select = select(q, s, ro, idx_rows, bound, !chunked, ro.cand_src, sel[layer], cand, sw, sc);
   if (chunked) {
     QsaScratch qs;
     qs.cand_key = sc.cand_key;
@@ -685,7 +823,7 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
     qs.cand_n = sc.cand_n;
     qs.sel = sel[layer].ids;
     qs.sel_n = sel[layer].n;
-    e.chunked = qsa_select(q, rows, sc.score, sc.score_stride, sc.cnt, bound, qs);
+    e.chunked = qsa_select(q, idx_rows, sc.score, sc.score_stride, sc.cnt, bound, qs);
   }
   return e;
 }

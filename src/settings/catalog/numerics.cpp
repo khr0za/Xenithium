@@ -47,6 +47,9 @@ constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has
 constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
 constexpr Choice kQsaPrefillChoices[] = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
 constexpr Choice kQsaPrefillRowsChoices[] = {{"64"}, {"128"}, {"256"}};
+constexpr Choice kCsaKvFmtChoices[] = {{"bf16", "bf16 (default, 1024 B per latent row)"},
+    {"fp8", "FP8 E4M3 with per-32 bf16 block scales (~1.88x smaller)"},
+    {"fp4", "FP4 E2M1 with per-32 bf16 block scales (~3.56x smaller)"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MOE", .flag = "--prefill-moe", .label = "Prefill experts", .group = Group::numerics, .kind = Kind::choice,
@@ -141,6 +144,14 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_TP8_HOP3_HOST", .label = "Legacy TP8 host payloads", .group = Group::numerics, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Leave unset. The third hop requires device payloads and host flags."},
+    {.key = "XEN_CSA_KV_FMT", .label = "DeepSeek V4.1 CSA KV format", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kCsaKvFmtChoices, .empty_ok = true}, .value_hint = "bf16|fp8|fp4",
+     .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "DeepSeek-V4.1 CSA KV cache storage format.\n"
+         "\n"
+         "`bf16`  bf16 latents, 1024 B per row (the default)\n"
+         "`fp8`  FP8 E4M3 latents with per-32 bf16 block scales, 544 B per row\n"
+         "`fp4`  FP4 E2M1 latents with per-32 bf16 block scales, 288 B per row"},
     {.key = "XEN_WIRE", .flag = "--wire", .label = "Two-card wire", .group = Group::numerics, .kind = Kind::choice, .bounds = {.choices = kWireChoices},
      .bind = bind<&serve::Options::wire>(), .value_hint = "bf16|fp32|int8", .needs = {Capability::dense_step}, .output = Output::numerics,
      .brief = "Precision of the numbers the cards exchange while generating.\n"
