@@ -2170,8 +2170,7 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
   // 2. Draftless StepModel tracking (rows, CSA bound) recordings on 2K and 16K non-repetitive prose/code
   //    prompts with dense 3..6-gram collisions and warm Token Recycling transitions.
   struct GraphTrackedDraftlessModel final : core::StepModel {
-    static constexpr int64_t kCap = 32768;
-    static constexpr int64_t kModelVocab = 32768;
+    enum : int64_t { kCap = 32768, kModelVocab = 32768 };
     int64_t pos = 0;
     uint64_t h = kSeed;
     std::vector<int32_t> seq;
