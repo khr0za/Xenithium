@@ -246,14 +246,21 @@ class StepMeter {
   uint64_t b0_ = 0, n_ = 0, tokens_ = 0;  // tokens_: the decode steps' rows
 };
 
-// The default 100 ms budget fell to the engine's 64-row minimum on B70.
-// Keep at least 512 rows together while other slots decode. The engine
-// absorbs a short tail into the preceding call, hence the 2*alignment
-// minimum chunk. Leave nondefault latency/chunk choices alone.
-inline int prompt_alignment(const serve::Options &o, int cards, int slots, int group_rows, bool resident) {
-  if (!resident || cards != 8 || slots < 4 || o.prefill_chunk > 0 || o.prefill_stall_ms != serve::Options{}.prefill_stall_ms)
-    return 1;
-  return group_rows >= 1024 && group_rows % 512 == 0 ? 512 : 1;
+// The default 100 ms fit drops to 64 tokens during mixed decode. Keep
+// two PP2 groups together for overlap. Leave room for an absorbed tail
+// (the engine can return up to twice the alignment minus one).
+struct PromptCalls {
+  int chunk, alignment;
+};
+
+inline PromptCalls prompt_calls(const serve::Options &o, int cards, int slots, int rows, bool resident, bool pp2) {
+  if (o.prefill_chunk > 0) return {o.prefill_chunk, 1};
+  const int group = pp2 ? std::min(rows, 1024) : rows;
+  const int chunk = std::max(512, pp2 ? std::max(rows, 4 * group) : rows);
+  if (!resident || rows < 256 || (!pp2 && cards != 8) || slots < 2 || o.prefill_stall_ms != serve::Options{}.prefill_stall_ms)
+    return {chunk, 1};
+  const int align = pp2 ? 2 * group : std::min(1024, chunk / 2);
+  return {chunk, chunk % align == 0 ? align : 1};
 }
 
 template <class M>

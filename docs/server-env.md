@@ -506,17 +506,17 @@ page selection's switches: on only with the value `1`).
 | `XEN_PROMPT_STREAM_FEW` | GLM-5.3-Flash with the prompt group: in a streamed layer, the cold experts with fewer than this many row picks run on the CPU pool instead of the stream. Empty or 0: off (the server's default). |
 | `XEN_PROMPT_STREAM_FEW_PAIRS` | GLM-5.3-Flash with XEN_PROMPT_STREAM_FEW: the most (row, expert) pairs per card and layer that go to the CPU pool; the rest stream as usual. Empty: 1024. |
 | `XEN_DS_PROMPT_GROUP` | DeepSeek-V4.1-Flash: the prompt group pass, as GLM-5.3-Flash's XEN_PROMPT_GROUP. Empty or 1: on (the default). 0: the prompt runs in decode steps. |
-| `XEN_DS_PROMPT_GROUP_ROWS` | DeepSeek-V4.1-Flash with the prompt group: the rows per group call, rounded down to a whole number of steps. Empty: 4096. |
+| `XEN_DS_PROMPT_GROUP_ROWS` | DeepSeek-V4.1-Flash rounds the group down to whole steps. The default is 1024 rows on PP2 and 4096 otherwise. Resident groups shrink to fit free VRAM. |
 | `XEN_DS_PROMPT_GROUP_MIB` | DeepSeek-V4.1-Flash with the prompt group: VRAM per card for the group's buffers; the group gets fewer rows when they do not fit. Empty: 512. |
 | `XEN_DS_PROMPT_GROUP_FLOOR_GIB` | DeepSeek-V4.1-Flash with the prompt group: VRAM that each card keeps free after the group's buffers. Empty: 3.0. |
-| `XEN_DS_GROUP_CHECK` | DeepSeek-V4.1-Flash with the prompt group: when the cards' wire error words are read, so that a timed-out mailbox wait stops the call at its layer. 1 (the default on two cards): after each layer's pass A wait. 2 (the default on four cards): also a wait and a check after each pass B. 0: only the check at the end. |
-| `XEN_DS_PASSB_DRAIN` | DeepSeek-V4.1-Flash with the prompt group: a wait after each pass B, without the check's reads. On by default on four cards, off on two. XEN_DS_GROUP_CHECK 2 always waits. |
-| `XEN_DS_PROMPT_STREAM` | DeepSeek-V4.1-Flash with the prompt group, two cards: the stream, through a VRAM ring of XEN_DS_PROMPT_STREAM_MIB per card taken from the hot set. Off by default: the group computes the cold experts on the CPU pool. With the expert exchange on, it also needs XEN_DS_PROMPT_STREAM_XCHG. |
+| `XEN_DS_GROUP_CHECK` | DeepSeek-V4.1-Flash checks wire errors at group completion (0), after pass A (1), or after both passes (2). Resident PP2 and hybrid TP8 default to 0 without profiling. CPU pools default to 1 on TP2 and 2 otherwise. |
+| `XEN_DS_PASSB_DRAIN` | DeepSeek-V4.1-Flash can wait after each pass B. This defaults to off for resident PP2 and hybrid TP8 without profiling. XEN_DS_GROUP_CHECK=2 always waits. |
+| `XEN_DS_PROMPT_STREAM` | DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8. Cold expert streaming uses a VRAM ring and needs XEN_DS_PROMPT_STREAM_XCHG with live exchange. Off by default. |
 | `XEN_DS_PROMPT_STREAM_MIB` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: VRAM per card for the ring and the stream's buffers, taken out of the hot-set budget at load. Empty: 1536. At least 64. |
 | `XEN_DS_PROMPT_STREAM_EXPERTS` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: expert passes instead of row passes, as GLM-5.3-Flash's XEN_PROMPT_STREAM_EXPERTS. Off by default. |
 | `XEN_DS_PROMPT_STREAM_OVERLAP` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: the ring copies run on the copy engine, else on the compute queue. Off by default. |
 | `XEN_DS_PROMPT_STREAM_XCHG` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: the stream stays on with the live expert exchange, and each group call rebuilds the hot tables. Off by default: the exchange turns the stream off. |
-| `XEN_DS_PROMPT_STREAM_PASS` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: rows per pass, at least 32. Empty: 512. |
+| `XEN_DS_PROMPT_STREAM_PASS` | DeepSeek-V4.1-Flash uses one pass per resident group by default. The cold stream defaults to 512 rows per pass. Minimum 32. |
 | `XEN_DS_PROMPT_STREAM_RATIO` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: a layer streams when its cold pairs are at least this many times its cold experts. Empty: 12. |
 | `XEN_WIRE_HOP3_INT8` | Use symmetric INT8 with a scale per token for the third hop at or above XEN_WIRE_HOP3_INT8_MIN_ROWS. |
 | `XEN_WIRE_HOP3_INT8_MIN_ROWS` | Minimum row count for INT8 when XEN_WIRE_HOP3_INT8 is on. The default is 4. Smaller batches use XEN_WIRE_HOP3_BF16. |
@@ -647,15 +647,13 @@ pool) when the next request starts and at exit, and MemAvailable every 10 s.
   Empty: 4. `0`: no limit.
 - `XEN_DS_MIN_MEM_GIB`: the MemAvailable (GiB) below which the server refuses to load. Empty: 60. `0`: no check.
 - `XEN_DS_PROMPT_GROUP`: the prompt group pass (as glm53's `XEN_PROMPT_GROUP`). Empty or `1`: on. `0`: the prompt runs
-  in decode steps. `XEN_DS_PROMPT_GROUP_ROWS` (empty: 4096) sets the rows per group call, `XEN_DS_PROMPT_GROUP_MIB`
+  in decode steps. `XEN_DS_PROMPT_GROUP_ROWS` (default 1024 for PP2 and 4096 otherwise) sets the rows per group call, `XEN_DS_PROMPT_GROUP_MIB`
   (empty: 512) the VRAM per card for its buffers and `XEN_DS_PROMPT_GROUP_FLOOR_GIB` (empty: 3.0) the VRAM each card
   keeps free after them.
-- `XEN_DS_PROMPT_STREAM`: the stream in the prompt group (as glm53's `XEN_PROMPT_STREAM`). Empty or `0`: off, the
-  group computes the cold experts on the CPU pool. `1`: on, through a VRAM ring of `XEN_DS_PROMPT_STREAM_MIB` (empty:
-  1536) per card taken from the hot set. With the expert exchange on, the stream also needs
-  `XEN_DS_PROMPT_STREAM_XCHG=1`; without it the group uses the CPU pool and takes no ring. `XEN_DS_PROMPT_STREAM_EXPERTS`,
-  `_OVERLAP`, `_XCHG`, `_PASS` and `_RATIO` work as glm53's `XEN_PROMPT_STREAM_*` switches; all are off (or the glm53
-  default) when empty.
+- Set `XEN_DS_PROMPT_STREAM=1` for resident grouped XMX on PP2 or TP8. Set `XEN_DS_PROMPT_STREAM_EXPERTS=1`
+  for expert passes. The server uses a full resident group per pass unless `XEN_DS_PROMPT_STREAM_PASS` limits it.
+  With cold experts the stream can use a ring on TP2 or TP8. Live exchange needs `XEN_DS_PROMPT_STREAM_XCHG=1`.
+  See the [PP2 handoff](../src/arch/deepseek41/PP2.md) and [TP8 settings](../src/arch/deepseek41/TP8.md).
 
 ## Diagnostic switches
 

@@ -817,7 +817,7 @@ void adapter_alone() {
 
 // Reproduce staggered admission with the engine's stall budget at its
 // 64-row minimum. All but the first prompt run beside decode.
-void grouped_slots(int slots) {
+void grouped_slots(int slots, bool pp2) {
   struct FakeGroups : MultiModel<16> {
     int live_slots;
     int slots() const { return live_slots; }
@@ -834,16 +834,17 @@ void grouped_slots(int slots) {
   } fm;
   fm.live_slots = slots;
   serve::Options opts;
-  auto alignment = [&](int rows) { return d::prompt_alignment(opts, 8, fm.slots(), rows, true); };
-  const int align = alignment(fm.prompt_group_rows());
+  auto plan = [&](int rows) { return d::prompt_calls(opts, pp2 ? 4 : 8, fm.slots(), rows, true, pp2); };
+  const auto [chunk, align] = plan(pp2 ? 1024 : fm.prompt_group_rows());
   opts.prefill_chunk = 256;
-  bool limits = alignment(4096) == 1;
+  bool limits = plan(4096).alignment == 1 && plan(4096).chunk == 256;
   opts.prefill_chunk = 0;
-  limits &= alignment(512) == 1 && d::prompt_alignment(opts, 8, 4, 4096, false) == 1;
+  limits &= plan(512).alignment == (pp2 ? 1024 : 256) && d::prompt_calls(opts, 8, 4, 4096, false, false).alignment == 1;
   opts.prefill_stall_ms = 20;
-  expect(align == 512 && limits && alignment(4096) == 1, "resident groups respect smaller chunks, explicit stall limits and cold placement");
+  expect(chunk == 4096 && align == (pp2 ? 2048 : 1024) && limits && plan(4096).alignment == 1,
+         "resident groups respect smaller chunks, explicit stall limits and cold placement");
 
-  d::StepAdapter<FakeGroups> a(fm, fm.prompt_group_rows(), {}, align);
+  d::StepAdapter<FakeGroups> a(fm, chunk, {}, align);
   std::latch admitted(1);
   a.on_begin([&] { admitted.wait(); });
   auto cfg = batch_config();
@@ -854,13 +855,16 @@ void grouped_slots(int slots) {
   core::SamplingParams params;
   params.temperature = 0;
   params.max_tokens = 48;
-  for (int i = 1; i <= fm.slots(); ++i) engine.submit(i, prompt_of(i, 1297), params);
+  for (int i = 1; i <= fm.slots(); ++i) engine.submit(i, prompt_of(i, 3297), params);
   admitted.count_down();
   bool same = c.wait(fm.slots());
   engine.stop();
-  for (int i = 1; i <= fm.slots(); ++i) same &= c.toks[i] == reference(prompt_of(i, 1297), params.max_tokens);
-  std::vector<int> calls{1297};
-  for (int i = 1; i < slots; ++i) calls.insert(calls.end(), {512, 785});
+  for (int i = 1; i <= fm.slots(); ++i) same &= c.toks[i] == reference(prompt_of(i, 3297), params.max_tokens);
+  std::vector<int> calls{3297};
+  for (int i = 1; i < slots; ++i) {
+    if (pp2) calls.push_back(3297);
+    else calls.insert(calls.end(), {1024, 1024, 1249});
+  }
   const auto label = "mixed prefill B=" + std::to_string(slots);
   expect(fm.calls == calls, label + " uses aligned groups and absorbs short tails");
   expect(same && fm.errors == 0 && fm.most == slots, label + " fills all decode slots and keeps independent greedy replies");
@@ -1164,7 +1168,8 @@ int main() {
       speculative_adaptive(pipeline);
     }
     multi_slots();
-    for (int slots : {4, 8, 16}) grouped_slots(slots);
+    for (int slots : {4, 8, 16}) grouped_slots(slots, false);
+    grouped_slots(16, true);
     engine_greedy();
     meter();
     options();

@@ -280,7 +280,8 @@ constexpr Setting kEntries[] = {
          "decode steps."},
     {.key = "XEN_DS_PROMPT_GROUP_ROWS", .label = "Prompt group rows (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .empty_ok = true}, .unit = "rows", .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash with the prompt group: the rows per group call, rounded down to a whole number of steps. Empty: 4096."},
+     .brief = "DeepSeek-V4.1-Flash rounds the group down to whole steps. The default is 1024 rows on PP2 and 4096 otherwise. Resident "
+         "groups shrink to fit free VRAM."},
     {.key = "XEN_DS_PROMPT_GROUP_MIB", .label = "Prompt group buffers (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with the prompt group: VRAM per card for the group's buffers; the group gets fewer rows when they do not fit. "
@@ -290,18 +291,16 @@ constexpr Setting kEntries[] = {
      .brief = "DeepSeek-V4.1-Flash with the prompt group: VRAM that each card keeps free after the group's buffers. Empty: 3.0."},
     {.key = "XEN_DS_GROUP_CHECK", .label = "Prompt group wire checks (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash with the prompt group: when the cards' wire error words are read, so that a timed-out mailbox wait stops the call "
-         "at its layer. 1 (the default on two cards): after each layer's pass A wait. 2 (the default on four cards): also a wait and a check after "
-         "each pass B. 0: only the check at the end."},
+     .brief = "DeepSeek-V4.1-Flash checks wire errors at group completion (0), after pass A (1), or after both passes (2). Resident PP2 "
+         "and hybrid TP8 default to 0 without profiling. CPU pools default to 1 on TP2 and 2 otherwise."},
     {.key = "XEN_DS_PASSB_DRAIN", .label = "Prompt group wait after pass B (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash with the prompt group: a wait after each pass B, without the check's reads. On by default on four cards, off on "
-         "two. XEN_DS_GROUP_CHECK 2 always waits."},
+     .brief = "DeepSeek-V4.1-Flash can wait after each pass B. This defaults to off for resident PP2 and hybrid TP8 without profiling. "
+         "XEN_DS_GROUP_CHECK=2 always waits."},
     {.key = "XEN_DS_PROMPT_STREAM", .label = "Prompt group stream (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash with the prompt group, two cards: the stream, through a VRAM ring of XEN_DS_PROMPT_STREAM_MIB per card taken from "
-         "the hot set. Off by default: the group computes the cold experts on the CPU pool. With the expert exchange on, it also needs "
-         "XEN_DS_PROMPT_STREAM_XCHG."},
+     .brief = "DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8. Cold expert streaming uses a VRAM ring and needs "
+         "XEN_DS_PROMPT_STREAM_XCHG with live exchange. Off by default."},
     {.key = "XEN_DS_PROMPT_STREAM_MIB", .label = "Prompt stream ring (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 64, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: VRAM per card for the ring and the stream's buffers, taken out of the hot-set budget at "
@@ -319,7 +318,8 @@ constexpr Setting kEntries[] = {
          "tables. Off by default: the exchange turns the stream off."},
     {.key = "XEN_DS_PROMPT_STREAM_PASS", .label = "Prompt stream rows per pass (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 32, .empty_ok = true}, .unit = "rows", .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: rows per pass, at least 32. Empty: 512."},
+     .brief = "DeepSeek-V4.1-Flash uses one pass per resident group by default. The cold stream defaults to 512 rows per pass. Minimum "
+         "32."},
     {.key = "XEN_DS_PROMPT_STREAM_RATIO", .label = "Prompt stream layer ratio (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: a layer streams when its cold pairs are at least this many times its cold experts. "

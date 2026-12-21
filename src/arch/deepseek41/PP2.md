@@ -16,9 +16,26 @@ Layer 20 starts a new KV cache, changes compression from two tokens per row to o
 
 Stage 0 owns token history, the embedding gather and both Engram additions at layers 1 and 14. Each stage loads its own attention, mixer, router and expert weights with global layer numbers. Expert placement is fixed after loading. Each rank handles 16 query heads, two output groups and 576 routed expert columns.
 
-Stage 0 finishes the FFN post at layer 19. The next attention pre needs all four residual streams and the previous mix's four FP32 pre coefficients. Keeping the whole mix record avoids a pack kernel. Each rank sends one contiguous buffer per microbatch to rank +4. The buffer contains all live BF16 streams followed by the FP32 mix records. This costs 40,960 + 96 bytes per row per rank. No KV, selection, Engram table or expert activation crosses the split.
+Stage 0 finishes the FFN post at layer 19. The next attention pre needs all four residual streams and the previous mix's four FP32 pre coefficients. Keeping the whole mix record avoids a pack kernel. For decode, each rank sends one contiguous buffer per microbatch to rank +4. The buffer contains all live BF16 streams followed by the FP32 mix records. This costs 40,960 + 96 bytes per row per rank. No KV, selection, Engram table or expert activation crosses the split.
 
-Both groups borrow the same Level Zero context. Their device lists and peer mailboxes are disjoint. Only the sender queues' `memcpy` calls receive remote device addresses. The host publishes a monotonically increasing completion number after all four events finish. Each microbatch has its own residual buffer and one local graph per rank and shape. The transfer stays outside the graphs. Each stage performs 20 attention and 20 expert reductions, preserving both parity bits.
+Both groups borrow the same Level Zero context. Their device lists and peer mailboxes are disjoint. Only the sender queues' `memcpy` calls receive remote device addresses. For decode, the host publishes a monotonically increasing completion number after all four events finish. Each microbatch has its own residual buffer and one local graph per rank and shape. The transfer stays outside the graphs. Each stage performs 20 attention and 20 expert reductions, preserving both parity bits.
+
+## Resident prompt groups
+
+Set `XEN_DS_PROMPT_STREAM=1 XEN_DS_PROMPT_STREAM_EXPERTS=1` with IQ1_S or IQ2_XXS and both stages fully resident.
+The startup log shows each allocation and the smaller group limit across stages.
+`XEN_DS_PROMPT_GROUP_ROWS` selects the target (default 1024). The loader halves the step count until the group and stream fit.
+It keeps the configured free VRAM floor plus 64 MiB. Without enough measured space, PP2 uses the step pipeline.
+
+Stage 0 sends separate residual and mix arrays into the inactive Stage 1 buffers.
+Stage 1 starts with the received F19 mix. It skips embedding and Engram.
+The next transfer can overlap the current Stage 1 group. The buffers swap only after both sides finish.
+Every group keeps its 32-row CSA steps in order. A prompt with logprobs projects each step.
+Other prompts project only the last step of the call.
+
+The default 1024-row groups allow four groups per server call and align mixed decode to two groups.
+This can increase decode latency. An explicit `--prefill-chunk` or a nondefault `--prefill-stall-ms` disables that alignment.
+Set `XEN_DS_PROMPT_GROUP=0` for the original 32-row pipeline. Grouped BF16 and decode INT8 arithmetic can give different logits.
 
 ## Continuous decode
 
@@ -32,7 +49,7 @@ With 2–16 active sequences, PP2 splits the slots in two. The first half gets t
 
 BatchEngine still owns sampling and stopping. Stage 0 prepares the next greedy inputs while Stage 1 verifies the second half. Both queues finish before the engine can change a slot. The encoder keeps the prepared result separate from committed positions and Engram history. It reuses the result only if membership, order, positions, width and first-half inputs match. Prefill and slot reset discard it. If sampling changes a token, the model computes the actual inputs from the committed positions.
 
-For a single batch of greedy DSpark chains, Stage 1 drafts for the first half as soon as its picks are ready. The model reuses these drafts if the accepted positions, anchors and depth match. Host sampling and verification split over multiple batches use the synchronous path. Prompt chunks retain their original overlap.
+For a single batch of greedy DSpark chains, Stage 1 drafts for the first half as soon as its picks are ready. The model reuses these drafts if the accepted positions, anchors and depth match. Host sampling and verification split over multiple batches use the synchronous path.
 
 Stage 1 owns the target head, tap inputs 37–39 and all three DSpark layers. With DSpark, each rank has its own target embedding in VRAM. Feature projection, six block sums and the two-hop Markov picks use only ranks on socket 1.
 

@@ -34,10 +34,6 @@ namespace xenithium::arch::deepseek41 {
 namespace {
 
 constexpr double kGiB = 1073741824.0;
-// Prompt tokens per prefill call when --prefill-chunk is 0 (16 steps of 32 rows). The other sequences' decode steps
-// wait for a prefill call, so a smaller --prefill-chunk lowers their longest wait and a larger one reads the cold
-// experts of a prompt fewer times.
-constexpr int kDefaultPrefillChunk = 512;
 static_assert(kServeMaxSlots == kMaxSlots, "serve.hpp's slot limit is the model's");
 
 // A numeric env setting: `def` when unset or empty. Throws serve::OptionError when it is not a number in [lo, hi].
@@ -130,11 +126,6 @@ class Backend final : public serve::Backend {
                                      : (o_.hot_rank + (rank_from_env ? " (XEN_HOT_RANK_FILE; read at load, not recorded)" : " (read at load, not recorded)")).c_str());
     std::fprintf(stderr, "server: after the load: anon %.2f GiB, MemAvailable %.1f GiB\n", static_cast<double>(anon_kib()) / 1048576.0,
                  static_cast<double>(mem_available_kib()) / 1048576.0);
-    // With the prompt group pass on, one call takes up to the group's rows (max(512, group rows), as glm53): each call
-    // reads the cold experts once, so 512-token calls read them 8 times for a 4K prompt.
-    const int chunk = o_.prefill_chunk > 0         ? o_.prefill_chunk
-                      : m.prompt_group_rows() > 0 ? std::max(kDefaultPrefillChunk, m.prompt_group_rows())
-                                                  : kDefaultPrefillChunk;
     DSparkOptions spark;
     if (m.draft_depth()) {
       const auto depths = util::env_text("XEN_DRAFT_DEPTHS").value_or(o_.draft_depths);
@@ -152,7 +143,7 @@ class Backend final : public serve::Backend {
       const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);
       spark.lookup = lookup == 1 ? o_.lookup : std::clamp(lookup, 0, 8);
     }
-    const int align = prompt_alignment(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts);
+    const auto [chunk, align] = prompt_calls(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts, mo.pp2_tp4);
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk, std::move(spark), align);
     if (align > 1)
       std::fprintf(stderr, "server: grouped prefill during decode aligns to %d rows (set --prefill-chunk for latency control)\n", align);
@@ -165,7 +156,7 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: prompts run %s, %d tokens per prefill call (%s); a decode step carries one row of each decoding sequence (up to %d)\n",
                  m.prompt_group_rows() > 0 ? "as prompt groups" : ("on the decode kernels in steps of up to " + std::to_string(m.step_rows_cap()) + " rows").c_str(),
                  adapter_->prefill_chunk(),
-                 o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows)" : "the default 512",
+                 o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "group default" : "the default 512",
                  m.slots());
     std::fprintf(stderr, "server: drafter %s, depth %d. Prefix cache off. KV fixed for each slot\n", drafter().c_str(), adapter_->draft_depth(1));
     std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call); with several requests at once they are the counts of all of them between two starts\n");
