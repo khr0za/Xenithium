@@ -1531,8 +1531,8 @@ inline void single_pass_row_block(const MhcShape &s, int r0, int live, int lid, 
             const esimd::simd<float, kChunk> rf = rb_v;
             ss_r += esimd::reduce<float>(rf * rf, std::plus<>());
             if constexpr (LAG) {
-              if (st == 0) mv = pv[0] * rf;
-              else mv += pv[st] * rf;
+              if (st == 0) mv = static_cast<float>(pv[0]) * rf;
+              else mv += static_cast<float>(pv[st]) * rf;
             }
           }
         } else {
@@ -1544,8 +1544,8 @@ inline void single_pass_row_block(const MhcShape &s, int r0, int live, int lid, 
             const esimd::simd<float, kChunk> rf = rb_v;
             ss_r += esimd::reduce<float>(rf * rf, std::plus<>());
             if constexpr (LAG) {
-              if (st == 0) mv = pv[0] * rf;
-              else mv += pv[st] * rf;
+              if (st == 0) mv = static_cast<float>(pv[0]) * rf;
+              else mv += static_cast<float>(pv[st]) * rf;
             }
           }
         }
@@ -1610,7 +1610,7 @@ inline void single_pass_row_block(const MhcShape &s, int r0, int live, int lid, 
       for (int rb = 0; rb < kBr; ++rb) {
         if (rb < live) {
           esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(r0 + rb) * H + off,
-                                           esimd::simd<bf16, kChunk>((kept[rb * 4 + c] * xr_v[rb]) * nw));
+                                           esimd::simd<bf16, kChunk>((kept[rb * 4 + c] * static_cast<float>(xr_v[rb])) * nw));
         }
       }
     }
