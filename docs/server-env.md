@@ -528,7 +528,7 @@ page selection's switches: on only with the value `1`).
 | `XEN_DS_PROMPT_STREAM_PASS` | DeepSeek-V4.1-Flash uses one pass per resident group by default. The cold stream defaults to 512 rows per pass. Minimum 32. |
 | `XEN_DS_PROMPT_STREAM_RATIO` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: a layer streams when its cold pairs are at least this many times its cold experts. Empty: 12. |
 | `XEN_WIRE_RS_HOP3_AG` | For supported TP8 widths, each card sends one quarter of each row across sockets by default. The four cards on each socket gather the results. Set 0 to send full rows. |
-| `XEN_WIRE_HOP1_BF16` | TP4 and TP8 use BF16 inputs for the first hop within each socket by default. Set 0 for FP32 inputs. Both modes accumulate in FP32. |
+| `XEN_WIRE_HOP1_BF16` | TP4 and TP8 use FP32 inputs for the first hop within each socket by default. Set 1 for BF16 inputs. Both modes accumulate in FP32. |
 | `XEN_WIRE_HOP3_INT8` | Use symmetric INT8 for the third hop at or above XEN_WIRE_HOP3_INT8_MIN_ROWS. Each card uses one scale per token for the shard or full row it sends. |
 | `XEN_WIRE_HOP3_INT8_MIN_ROWS` | Minimum row count for INT8 when XEN_WIRE_HOP3_INT8 is on. The default is 3. Smaller batches use XEN_WIRE_HOP3_BF16. |
 | `XEN_WIRE_HOP3_BF16` | The third hop uses BF16 by default. Set 0 for FP32. |

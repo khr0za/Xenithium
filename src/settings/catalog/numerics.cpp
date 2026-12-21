@@ -126,7 +126,7 @@ constexpr Setting kEntries[] = {
          "The four cards on each socket gather the results. Set 0 to send full rows."},
     {.key = "XEN_WIRE_HOP1_BF16", .label = "TP4 and TP8 BF16 first hop", .group = Group::numerics, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
-     .brief = "TP4 and TP8 use BF16 inputs for the first hop within each socket by default. Set 0 for FP32 inputs. "
+     .brief = "TP4 and TP8 use FP32 inputs for the first hop within each socket by default. Set 1 for BF16 inputs. "
          "Both modes accumulate in FP32."},
     {.key = "XEN_WIRE_HOP3_INT8", .label = "TP8 INT8 DMA", .group = Group::numerics, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,

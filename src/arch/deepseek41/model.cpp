@@ -1121,7 +1121,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     so.warm_gib = opt.warm_gib;
     so.direct_lru = true;  // XEN_DIRECT_LRU and the cold experts' size decide (iq_expert_store.hpp)
     so.direct_full = util::env_unless_zero("XEN_DIRECT_FULL") && util::env_text("XEN_DIRECT_LRU") != "0";
-    if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
+    if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit, true);
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     warm_hold_ms_ = so.warm_gib > 0 ? warm_hold_ms_env() : 0;
@@ -1938,8 +1938,8 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   }
   for (int r = 0; r < rows; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
-  // A decode step: one row, or one row of each of several sequences (the counts, the exchange's reads, the warm pause)
-  const bool decode = rows == 1 || seg_rows != 0;
+  // A decode or speculative verification step: 1-row, multi-slot/verify (seg_rows != 0), or native tree.
+  const bool decode = !in_prompt_ && (rows == 1 || seg_rows != 0 || native_tree_.rows > 0);
   if (experts_) experts_->scan(!decode || in_prompt_);  // the direct cache: a prompt's reads do not evict the decode experts
   if (warm_hold_ms_ > 0 && decode && !in_prompt_ && experts_) {  // pause the warm read (warm_hold.hpp)
     experts_->hold_warm(warm_hold_ms_);
@@ -2035,7 +2035,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   cpu_timeout_check();
   if (wire_bits) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
   count_hits(rows, pool0, decode);
-  if (exchange_) exchange_->tick(decode ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
+  if (exchange_) exchange_->tick(decode ? 1 : 0);  // after count_hits: a prompt step's picks count against this step's placement
   if (kprof_sample) {
     if (!pp_) {
       std::vector<int32_t> ids;
@@ -2503,7 +2503,8 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
       sc.defer_oct_reduce = defer_moe_now;
-      if (c == 0 && hits_ && (rows == 1 || seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
+      if (c == 0 && hits_ && !in_prompt_ && (rows == 1 || seg_rows || native_tree_.rows > 0))
+        sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
       k::MoeShape msh = S.moe.shape_of(c);
       if (in_prompt_) msh.spec_budget = 0;  // MoE-Spec applies only to decode / speculative verification
       const auto ev = k::moe_decode(q, msh, rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
