@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "xenithium/arch/deepseek41/prefix_cache.hpp"
 #include "../../../../src/arch/deepseek41/dspark_schedule.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -290,6 +291,7 @@ class StepAdapter final : public core::StepModel {
   bool verifies_trees(std::span<const int> slots, std::span<const int>) const override {
     return slots.size() == 1 && spark_.trees();
   }
+  bool supports_sam_branch() const override { return spark_.trees(); }
   int wide_depth() const override { return spark_.trees() ? seg_rows_max() - 1 : 0; }
   int draft_depth(int sequences) const override { return spark_.depth(sequences); }
   int64_t kv_ahead(int depth) const override { return 1 + depth; }
@@ -321,7 +323,130 @@ class StepAdapter final : public core::StepModel {
     }
     return {};
   }
-  int snap_align() const override { return alignment_; }
+  int snap_align() const override { return snap_capacity() > 0 ? kPrefixAlign : alignment_; }
+  bool prefix_strict() const override { return false; }
+  int kv_page_tokens() const override { return kPrefixAlign; }
+  int64_t kv_pool_tokens() const override {
+    if constexpr (kKvPool) return m_.kv_pool_tokens();
+    return 0;
+  }
+  int64_t kv_free_tokens() const override {
+    if constexpr (kKvPool) return m_.kv_free_tokens();
+    return 0;
+  }
+  bool kv_reserve(int slot, int64_t tokens) override {
+    if constexpr (kKvPool) {
+      check_slot(slot);
+      return m_.kv_reserve(slot, tokens);
+    }
+    (void)slot, (void)tokens;
+    return true;
+  }
+  void kv_release(int slot) override {
+    if constexpr (kKvPool) {
+      check_slot(slot);
+      m_.kv_release(slot);
+    }
+    (void)slot;
+  }
+  void kv_trim(int slot, int64_t tokens) override {
+    if constexpr (kKvPool) {
+      check_slot(slot);
+      m_.kv_trim(slot, tokens);
+    }
+    (void)slot, (void)tokens;
+  }
+  int64_t kv_held_tokens(int slot) const override {
+    if constexpr (kKvPool) {
+      check_slot(slot);
+      return m_.kv_held_tokens(slot);
+    }
+    (void)slot;
+    return 0;
+  }
+  bool kv_fork_shares() const override {
+    if constexpr (kKvPool) return m_.kv_fork_shares();
+    return false;
+  }
+  int snap_capacity() const override {
+    if constexpr (kSnap) return m_.snap_capacity();
+    return 0;
+  }
+  std::optional<uint64_t> snap_host_bytes() const override {
+    if constexpr (requires { m_.snap_host_bytes(); }) {
+      const uint64_t b = m_.snap_host_bytes();
+      if (b > 0) return b;
+    }
+    return std::nullopt;
+  }
+  int snap_save(int slot) override {
+    if constexpr (kSnap) {
+      check_slot(slot);
+      return m_.snap_save(slot);
+    }
+    (void)slot;
+    return -1;
+  }
+  void snap_restore(int slot, int id) override {
+    if constexpr (kSnap) {
+      check_slot(slot);
+      spark_.begin(slot);
+      if (on_begin_) on_begin_();
+      m_.snap_restore(slot, id);
+    }
+    (void)slot, (void)id;
+  }
+  void snap_fork(int dst, int src, int id) override {
+    if constexpr (kSnap) {
+      check_slot(dst), check_slot(src);
+      spark_.begin(dst);
+      m_.snap_fork(dst, src, id);
+    }
+    (void)dst, (void)src, (void)id;
+  }
+  void snap_free(int id) override {
+    if constexpr (kSnap) m_.snap_free(id);
+    (void)id;
+  }
+  bool snap_live(int slot) const override {
+    if constexpr (kSnap) {
+      check_slot(slot);
+      return m_.snap_live(slot);
+    }
+    (void)slot;
+    return false;
+  }
+  void resume(int slot) override {
+    check_slot(slot);
+    spark_.begin(slot);
+    if (on_begin_) on_begin_();
+    if constexpr (requires { m_.resume_sequence(slot); }) m_.resume_sequence(slot);
+  }
+  int ram_prefix_capacity() const override {
+    if constexpr (kRamPrefix) return m_.ram_prefix_capacity();
+    return 0;
+  }
+  bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens) override {
+    if constexpr (kRamPrefix) {
+      check_slot(slot);
+      return m_.ram_prefix_save(slot, pos, tokens);
+    }
+    (void)slot, (void)pos, (void)tokens;
+    return false;
+  }
+  int ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &pos) const override {
+    if constexpr (kRamPrefix) return m_.ram_prefix_find(tokens, min_tokens, pos);
+    (void)tokens, (void)min_tokens, (void)pos;
+    return -1;
+  }
+  void ram_prefix_restore(int dst, int entry_id) override {
+    if constexpr (kRamPrefix) {
+      check_slot(dst);
+      spark_.begin(dst);
+      m_.ram_prefix_restore(dst, entry_id);
+    }
+    (void)dst, (void)entry_id;
+  }
   int prefill_chunk() const override { return chunk_; }
   // Called at the start of each sequence, before the model's begin_sequence (the server's counts for each request).
   void on_begin(std::function<void()> f) { on_begin_ = std::move(f); }
@@ -330,6 +455,7 @@ class StepAdapter final : public core::StepModel {
   void begin(int slot) override {
     check_slot(slot);
     spark_.begin(slot);
+    if constexpr (kKvPool) m_.kv_release(slot);
     if (on_begin_) on_begin_();
     if constexpr (kMulti) m_.begin_sequence(slot);
     else m_.begin_sequence();
@@ -391,6 +517,14 @@ class StepAdapter final : public core::StepModel {
   // The model holds several sequences (deepseek41::Model); a fake model with the one-sequence members holds one.
   static constexpr bool kDraft = requires(M &m) { m.draft_depth(); };
   static constexpr bool kMulti = requires(M &m, const int *sl, const int32_t *t) { m.step_slots(sl, t, 1); };
+  static constexpr bool kKvPool = requires(M &m) { m.kv_pool_tokens(); m.kv_reserve(0, 0); m.kv_release(0); };
+  static constexpr bool kSnap = requires(M &m) { m.snap_capacity(); m.snap_save(0); m.snap_restore(0, 0); m.snap_fork(0, 0, 0); m.snap_free(0); };
+  static constexpr bool kRamPrefix = requires(M &m, std::span<const int32_t> t, int64_t &p) {
+    m.ram_prefix_capacity();
+    m.ram_prefix_save(0, 0, t);
+    m.ram_prefix_find(t, 0, p);
+    m.ram_prefix_restore(0, 0);
+  };
   void check_slot(int slot) const {
     if (slot < 0 || slot >= slots()) throw std::invalid_argument("deepseek41 adapter: slot " + std::to_string(slot) + " (the model holds " + std::to_string(slots()) + ")");
   }

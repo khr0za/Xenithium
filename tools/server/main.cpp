@@ -198,6 +198,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
+  bc.itl_guard = o.prefill_stall_ms > 0;
   // Auto prefill_part_ms (< 0): follow the arch's latency slice when stall budgeting is on, or 0 (whole chunks) when
   // the caller disabled stall budgeting (--prefill-stall-ms 0) for batch throughput.
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : (o.prefill_stall_ms <= 0 ? 0.0 : arch_part_ms);

@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -273,6 +274,28 @@ class Model {
   // The expert store's direct cache (IqExpertStore::direct_stats); on = false without one.
   common::IqDirectStats direct_stats(bool take_max = false) const;
 
+  // Prefix cache & paged CSA KV pool (src/arch/deepseek41/prefix.cpp).
+  void enable_prefix_cache(double host_gib);
+  int64_t kv_pool_tokens() const;
+  int64_t kv_free_tokens() const;
+  bool kv_reserve(int slot, int64_t tokens);
+  void kv_release(int slot);
+  void kv_trim(int slot, int64_t tokens);
+  int64_t kv_held_tokens(int slot) const;
+  bool kv_fork_shares() const;
+  int snap_capacity() const;
+  uint64_t snap_host_bytes() const;
+  int snap_save(int slot);
+  void snap_restore(int slot, int id);
+  void snap_fork(int dst, int src, int id);
+  void snap_free(int id);
+  bool snap_live(int slot) const;
+  void resume_sequence(int slot);
+  int ram_prefix_capacity() const;
+  bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens);
+  int ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &pos) const;
+  void ram_prefix_restore(int dst, int entry_id);
+
  private:
   Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder);
   struct Pipeline;
@@ -370,6 +393,11 @@ class Model {
   bool warm_held_ = false;       // the first pause was logged
   int64_t stream_reserve_ = 0;  // the VRAM per card the load kept out of the hot set for the stream (0: stream off)
   GroupStats gst_;
+  struct PrefixCache;
+  void prefix_upload_pages();
+  void prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save);
+  void prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t> &buf, bool save);
+  std::shared_ptr<PrefixCache> prefix_;
 };
 
 }  // namespace xenithium::arch::deepseek41

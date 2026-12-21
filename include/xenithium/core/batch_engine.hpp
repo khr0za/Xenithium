@@ -47,6 +47,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -61,6 +62,7 @@
 #include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/core/suffix_drafter.hpp"
 
 namespace xenithium::core {
 
@@ -160,6 +162,8 @@ class StepModel {
   // verifies each tree's first path as a chain (exact: a tree's leading rows whose parents are the rows before them
   // are a chain). qwen35: a tree step attends densely, so not once a sequence of the step passes the page budget.
   virtual bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return true; }
+  // True when the model accepts an engine-injected single-leaf SAM alternate branch on a lone verify step.
+  virtual bool supports_sam_branch() const { return false; }
   virtual int draft_depth(int sequences) const { (void)sequences; return 0; }
   // A lone drafting sequence drafts wide_depth() (> draft_depth(1): a
   // 16-row tree and verify) after a verify that accepted wide_from() or more of its drafts, else draft_depth(1)'s pick;
@@ -337,6 +341,18 @@ class StepModel {
   // snap_fork maps dst's pages below the snapshot onto the source's (refcounted) and accepts a dst holding fewer pages
   // than that (BatchConfig::prefix_fork_unshared then reserves the rest after the fork)
   virtual bool kv_fork_shares() const { return false; }
+  // Optional host-RAM prefix archive (1.0 TiB RAM friendly): when a parked slot is evicted from VRAM,
+  // its prefix state can be archived in host RAM and restored onto any free slot later with zero re-prefill.
+  virtual int ram_prefix_capacity() const { return 0; }
+  virtual bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens) {
+    (void)slot, (void)pos, (void)tokens;
+    return false;
+  }
+  virtual int ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &pos) const {
+    (void)tokens, (void)min_tokens, (void)pos;
+    return -1;
+  }
+  virtual void ram_prefix_restore(int dst, int entry_id) { (void)dst, (void)entry_id; }
 };
 
 struct BatchConfig {
@@ -467,6 +483,13 @@ struct BatchConfig {
   // Reset lone-stream (N = 1) adaptive draft depth to full depth when the active single request changes, avoiding
   // carrying a previous low-acceptance prompt's lowered depth into a new prompt for depth_hold steps. Lossless.
   bool depth_reset_on_new_req = false;
+  // Mixed-load ITL guard (Basalt prompt_window + decode_gaps): while active requests decode, cap single
+  // prefill calls at itl_max_prefill_rows (preventing 2,048..4,095-token PP2 stalls), enforce a decode wall-time
+  // floor via prefill_share (default 0.50 when itl_guard is on), and attribute decode gaps above itl_gap_warn_ms.
+  bool itl_guard = false;
+  double prefill_share = 0.0;       // (0, 1); 0 = XEN_PREFILL_SHARE env, else 0.50 when itl_guard is on
+  int itl_max_prefill_rows = 1024;  // hard single-call row cap while others decode when itl_guard is on
+  double itl_gap_warn_ms = 200.0;   // GapWarnings ITL attribution threshold in ms (0 = off)
 };
 
 // Parse XEN_PF_COALESCE_MS (integer 0..2000, default 0) and XEN_PF_COALESCE_MIN (integer 2..16, default 4).
@@ -561,6 +584,19 @@ class BatchEngine final : public Engine {
   // Rows of the next prefill call while requests decode (the stall budget through the cost model).
   int budget_rows() const;
   std::pair<double, double> pf_fit() const;  // prefill call ms = a + b rows, from the recent calls
+  // Mixed-load ITL telemetry and gap attribution (GapWarnings).
+  struct ItlStats {
+    uint64_t decode_gaps = 0;
+    uint64_t warnings = 0;
+    uint64_t warn_prefill = 0;
+    uint64_t warn_restore = 0;
+    uint64_t warn_decode = 0;
+    uint64_t pf_holds = 0;
+    uint64_t pf_clamped_calls = 0;
+    double max_gap_ms = 0.0;
+    double max_prefill_ms = 0.0;
+  };
+  ItlStats itl_stats() const;
 
  private:
   // A prompt token's logprob target: an image id (>= the vocabulary) scores the image token (the input id of an image
@@ -578,6 +614,9 @@ class BatchEngine final : public Engine {
     int64_t hold_len = -1;
   };
   struct Req {
+    ~Req() {
+      if (sam_ready.valid()) sam_ready.wait();
+    }
     uint64_t id = 0;
     std::vector<int32_t> prompt;
     SamplingParams params;
@@ -613,16 +652,21 @@ class BatchEngine final : public Engine {
     // draft position j's acceptance given j - 1 accepted (-1: unseen); 15 positions (kDepthMax)
     float acc_p[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
     int acc_n[15] = {};  // its observations
-    // lookup drafting (BatchConfig::lookup): the request's tokens (prompt, then each emitted one), the index of its
-    // `lookup`-token windows (hash -> the position after the latest occurrence whose next token is known), the proposals
-    // not yet scored (position, tokens), each drafter's recent yield (tokens per step) and whether this step's drafts are
-    // the lookup's
-    std::vector<int32_t> lk_hist;
-    std::unordered_map<uint64_t, int32_t> lk_idx;
-    size_t lk_indexed = 0;  // windows ending before this position are in lk_idx
-    std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
-    float lk_yield = 1.f, df_yield = 4.f;
-    bool lk_used = false;
+    // Dual-order SAM suffix drafting (BatchConfig::lookup): per-slot SuffixDrafter indexing prompt + emitted
+    // tokens in host RAM (async prompt ingestion overlapped with GPU prefill), pending proposals for acceptance-rate
+    // scoring, unbiased drafter yield tracker, and hybrid SAM tail/branch metadata.
+    struct SamPending {
+      size_t pos = 0;
+      std::vector<int32_t> prop;
+    };
+    std::unique_ptr<SuffixDrafter> sam;
+    std::future<void> sam_ready;  // async prompt indexing overlapped with GPU prefill
+    std::deque<SamPending> sam_pend;
+    float df_yield = 2.5f;
+    uint32_t df_obs = 0;
+    bool lk_used = false;    // whole draft chain came from SAM
+    int lk_tail = 0;         // trailing SAM propose_after tokens appended behind neural drafts
+    bool lk_branch = false;  // SAM injected a sibling leaf into a 1-leaf verify tree
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -715,10 +759,11 @@ class BatchEngine final : public Engine {
   bool conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const;
   int eff_draft_depth(int n) const;
   void trim_drafts_by_conf(Req &r) const;
-  // lookup drafting: index r.lk_hist's new windows, score the pending proposals, and propose up to k tokens after it
-  void lk_index(Req &r);
-  void lk_score(Req &r);
-  std::vector<int32_t> lk_propose(Req &r, int k);
+  // Dual-order SAM suffix drafting helpers.
+  int sam_min_match() const;
+  void sam_sync(Req &r);
+  void sam_score(Req &r);
+  void sam_extend_or_branch(Req &r, const SuffixProposal &direct, int going, int seg_cap);
   double spec_ms_[kSeqMax + 1][kDepthMax + 2] = {};  // EMA of a spec step's ms per (sequences, rows per sequence)
   static constexpr int kWarmSteps = 2;
   int step_n_[kSeqMax + 1][kDepthMax + 2];  // timed steps per shape; < 0: warm-up steps still to skip (constructor)
@@ -754,7 +799,7 @@ class BatchEngine final : public Engine {
   bool is_free(int slot) const;
   int64_t pc_tip(int slot) const;   // the furthest position the slot's cache continues from (-1: nothing)
   void pc_park(Req &r, Finish f);   // a retired request's slot keeps its sequence
-  void pc_evict(int slot);          // a free slot's cache and pages dropped
+  void pc_evict(int slot, bool archive = true);  // a free slot's cache and pages dropped (optionally archived to host RAM)
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
   void pc_free_snaps(int slot);     // every snapshot of the slot
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
@@ -863,9 +908,13 @@ class BatchEngine final : public Engine {
   std::unique_ptr<Pool> pool_;
   // status line
   clock::time_point log_at_;
-  clock::time_point last_step_end_;  // the last decode step's end (XEN_PF_LOG)
-  double pf_credit_ms_ = 0;          // XEN_PREFILL_SHARE: prefill time credit while others decode
-  clock::time_point pf_loop_t_{};    // XEN_PREFILL_SHARE: when the previous loop decided
+  clock::time_point last_step_end_;  // the last decode step's end (XEN_PF_LOG, GapWarnings)
+  double pf_credit_ms_ = 0;          // XEN_PREFILL_SHARE / ITL guard: prefill time credit while others decode
+  clock::time_point pf_loop_t_{};    // when the previous loop decided prefill credit
+  double gap_prefill_ms_ = 0;        // prefill wall time accumulated since last decode step
+  double gap_restore_ms_ = 0;        // prefix restore/fork wall time accumulated since last decode step
+  ItlStats itl_stats_;               // under stats_mu_
+  void observe_decode_gap(double step_ms);
   std::vector<double> step_ms_;
   uint64_t log_prefill_tokens_ = 0;
   double log_prefill_s_ = 0;
