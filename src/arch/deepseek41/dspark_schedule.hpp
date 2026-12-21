@@ -33,7 +33,11 @@ class DSparkSchedule {
   };
   struct Segment {
     int slot, offset, rows, width;
-    int branch = -1;
+    int branch = -1, branch2 = -1;
+  };
+  static constexpr bool kTree2 = requires(M &m, const int32_t *t) {
+    m.verify_tree(0, t, 8, 0, 1);
+    m.accept_tree(0, 2, 1);
   };
 
  public:
@@ -48,7 +52,14 @@ class DSparkSchedule {
       return opt_.tree > 0 && opt_.tree_seqs > 0 && m_.tree_enabled();
     return false;
   }
-  int max_width() const { return std::min(m_.step_rows_cap(), 1 + limit() + int(trees())); }
+  int tree_leaves() const {
+    if (!trees()) return 0;
+    if constexpr (kTree2) {
+      if (opt_.tree == 2 || opt_.tree >= 8) return 2;
+    }
+    return 1;
+  }
+  int max_width() const { return std::min(m_.step_rows_cap(), 1 + limit() + tree_leaves()); }
   const auto &parents(int slot) const { return slots_[slot].parents; }
   int depth(int sequences) const {
     if (sequences < 1) return 0;
@@ -102,19 +113,32 @@ class DSparkSchedule {
         throw std::invalid_argument("DSpark invalid verify segment");
       seen |= 1u << s.slot;
       host |= slots_[s.slot].host;
-      // A shortened tree may have lost its last (alternate) row.
+      // A shortened tree may have lost one or both trailing alternate rows.
       if (s.parent) {
         if (segs.size() != 1 || !trees() || s.parent[0] != -1)
           throw std::invalid_argument("DSpark invalid tree root");
-        for (int i = 1; i < s.rows - 1; ++i)
-          if (s.parent[i] != i - 1) throw std::invalid_argument("DSpark invalid main path");
-        const int parent = s.parent[s.rows - 1];
-        if (s.rows > 1 && (parent < 0 || parent >= s.rows - 1))
-          throw std::invalid_argument("DSpark invalid tree leaf");
-        if (parent != s.rows - 2) {
+        int chain = 1;
+        while (chain < s.rows && s.parent[chain] == chain - 1) ++chain;
+        const int leaves = s.rows - chain;
+        if (leaves > tree_leaves()) throw std::invalid_argument("DSpark invalid main path");
+        for (int i = 0; i < leaves; ++i) {
+          const int p = s.parent[chain + i];
+          if (p < 0 || p >= chain - 1) throw std::invalid_argument("DSpark invalid tree leaf");
+        }
+        if (leaves == 1) {
           if constexpr (requires { m_.tree_enabled(); }) {
+            const int parent = s.parent[chain];
             m_.verify_tree(s.slot, s.tokens, s.rows, parent);
-            verified_.push_back({s.slot, 0, s.rows, s.rows, parent});
+            verified_.push_back({s.slot, 0, s.rows, s.rows, parent, -1});
+            picks_ = m_.tokens(s.rows);
+            single_ = true;
+            return;
+          }
+        } else if (leaves == 2) {
+          if constexpr (kTree2) {
+            const int p0 = s.parent[chain], p1 = s.parent[chain + 1];
+            m_.verify_tree(s.slot, s.tokens, s.rows, p0, p1);
+            verified_.push_back({s.slot, 0, s.rows, s.rows, p0, p1});
             picks_ = m_.tokens(s.rows);
             single_ = true;
             return;
@@ -173,13 +197,26 @@ class DSparkSchedule {
       const auto &s = verified_[i];
       const auto &p = a[i];
       if (!p.next || p.n < 1 || p.n > s.rows) throw std::invalid_argument("DSpark invalid accepted prefix");
-      const bool alternate = s.branch >= 0 && p.path && p.path[p.n - 1] == s.rows - 1;
-      if (s.branch >= 0 && (p.n == s.rows || (alternate && p.n != s.branch + 2)))
-        throw std::invalid_argument("DSpark invalid accepted branch");
-      for (int j = 0; p.path && j < p.n - int(alternate); ++j)
+      const int chain = s.branch >= 0 ? s.rows - (s.branch2 >= 0 ? 2 : 1) : s.rows;
+      int leaf = 0;
+      if (s.branch >= 0 && p.path) {
+        const int last = p.path[p.n - 1];
+        if (last == chain) leaf = 1;
+        else if (s.branch2 >= 0 && last == chain + 1) leaf = 2;
+      }
+      if (s.branch >= 0) {
+        const int expected = leaf == 1 ? s.branch + 2 : leaf == 2 ? s.branch2 + 2 : 0;
+        if ((leaf == 0 && p.n > chain) || (leaf > 0 && p.n != expected))
+          throw std::invalid_argument("DSpark invalid accepted branch");
+      }
+      for (int j = 0; p.path && j < p.n - int(leaf > 0); ++j)
         if (p.path[j] != j) throw std::invalid_argument("DSpark invalid accepted path");
       if (s.branch >= 0) {
-        if constexpr (requires { m_.tree_enabled(); }) m_.accept_tree(s.slot, p.n, alternate);
+        if (s.branch2 >= 0) {
+          if constexpr (kTree2) m_.accept_tree(s.slot, p.n, leaf);
+        } else if constexpr (requires { m_.tree_enabled(); }) {
+          m_.accept_tree(s.slot, p.n, leaf == 1);
+        }
       } else {
         m_.discard_suffix(s.width - p.n, s.slot);
       }
@@ -220,15 +257,28 @@ class DSparkSchedule {
     row.ids.resize(count);
     if (row.confidence.size() > row.ids.size()) row.confidence.resize(count);
     s.confidence = std::move(row.confidence);
-    // Put the sibling last so every truncated prefix remains a valid chain.
-    if (sequences == 1 && trees() && count + 2 <= max_width()) {
-      int parent = -1;
-      for (int j = 0; j < count && j < int(row.alternate.size()) && j < int(s.confidence.size()); ++j)
-        if (row.alternate[j] != row.ids[j] && (parent < 0 || s.confidence[j] < s.confidence[parent])) parent = j;
-      if (parent >= 0) {
+    // Put siblings last so every truncated prefix remains a valid chain or smaller tree.
+    const int leaves = sequences == 1 ? std::min(tree_leaves(), max_width() - (count + 1)) : 0;
+    if (leaves > 0) {
+      int chosen[2] = {-1, -1};
+      int found = 0;
+      for (int k = 0; k < leaves; ++k) {
+        int best = -1;
+        for (int j = 0; j < count && j < int(row.alternate.size()) && j < int(s.confidence.size()); ++j) {
+          if (row.alternate[j] == row.ids[j] || (k && j == chosen[0])) continue;
+          if (best < 0 || s.confidence[j] < s.confidence[best]) best = j;
+        }
+        if (best < 0) break;
+        chosen[found++] = best;
+      }
+      // Put the deeper fork first so TreeMask keeps the trailing segment inside row_shape 16.
+      if (found == 2 && chosen[0] < chosen[1]) std::swap(chosen[0], chosen[1]);
+      if (found > 0) {
         for (int i = 0; i <= count; ++i) s.parents.push_back(i - 1);
-        s.parents.push_back(parent);
-        row.ids.push_back(row.alternate[parent]);
+        for (int k = 0; k < found; ++k) {
+          s.parents.push_back(chosen[k]);
+          row.ids.push_back(row.alternate[chosen[k]]);
+        }
       }
     }
     return std::move(row.ids);

@@ -41,7 +41,7 @@ struct Layer {
   Mixer attn, ffn;
   const uint8_t *qa, *qb, *kv, *oa, *ob;
   const float *q_norm, *kv_norm, *sinks, *router, *bias;
-  const uint8_t *gate, *up, *down, *shared_gate, *shared_up, *shared_down;
+  const uint8_t *gate_up, *down, *shared_gate, *shared_up, *shared_down;
   float *cache;  // one committed ring per slot
 };
 
@@ -152,11 +152,15 @@ struct DSparkGpu::Card {
   size_t bytes = 0;
   std::array<Layer, 3> layer;
   const uint8_t *fc;
-  const float *enc_norm, *output_norm, *conf_proj;
-  const bf16 *w1, *w2;
-  float *ring, *features, *x, *part, *keys, *query, *qr, *oa, *gate, *prob, *weights, *expert;
+  const float *enc_norm, *output_norm, *conf_proj, *w2_scale;
+  const bf16 *w1;
+  const int8_t *w2;
+  float *ring, *features, *x, *part, *keys, *query, *qr, *oa, *gate, *prob, *weights;
   bf16 *block;
   int *ids;
+  int32_t *cand_tiles;
+  int markov_prefilter_tiles = 0;
+  ExpertScratch expert_sc;
   void *scratch;
   k::MhcShape shape;
   k::MhcScratch hc;
@@ -237,7 +241,7 @@ struct DSparkGpu::Card {
       buffer.resize(shard.bytes());
       shard.pack(buffer.data(), true);
       if (shard.src.type == 8) pack_q8_tiles(buffer, shard.rows(), shard.cols());
-      if (name == "markov_w2") pack_markov_w2(buffer.data(), shard.rows());
+      else if (shard.src.type == 39) pack_mxfp4_tiles(buffer, shard.rows(), shard.cols());
       auto *dst = alloc<uint8_t>(buffer.size());
       q.memcpy(dst, buffer.data(), buffer.size()).wait_and_throw();
       return dst;
@@ -250,7 +254,23 @@ struct DSparkGpu::Card {
     };
     fc = matrix("fc", Split::taps);
     w1 = reinterpret_cast<const bf16 *>(matrix("markov_w1", Split::replicate));
-    w2 = reinterpret_cast<const bf16 *>(matrix("markov_w2", Split::rows));
+    {
+      const Shard shard{file.tensors.at("markov_w2.weight"), c % tp, Split::rows, tp};
+      buffer.resize(shard.bytes());
+      shard.pack(buffer.data(), true);
+      std::vector<int8_t> w2_i8;
+      std::vector<float> scale;
+      quantize_pack_markov_w2(reinterpret_cast<const uint16_t *>(buffer.data()), shard.rows(), w2_i8, scale);
+      auto *dst_w = alloc<int8_t>(w2_i8.size());
+      auto *dst_s = alloc<float>(scale.size());
+      q.memcpy(dst_w, w2_i8.data(), w2_i8.size()).wait_and_throw();
+      q.memcpy(dst_s, scale.data(), scale.size() * sizeof(float)).wait_and_throw();
+      w2 = dst_w;
+      w2_scale = dst_s;
+    }
+    const int topk_env = util::env_int_or("XEN_DSPARK_MARKOV_TOPK", 0);
+    if (topk_env == 1) markov_prefilter_tiles = markov_prefilter_max;
+    else if (topk_env > 1) markov_prefilter_tiles = std::clamp((topk_env + 15) / 16, 1, markov_prefilter_max);
     conf_proj = fp32("conf_proj.weight");
     enc_norm = fp32("enc.output_norm.weight");
     output_norm = fp32("output_norm.weight");
@@ -277,8 +297,18 @@ struct DSparkGpu::Card {
       L.kv_norm = fp32(p + "attn_kv_a_norm.weight");
       L.router = fp32(p + "ffn_gate_inp.weight");
       L.bias = fp32(p + "exp_probs_b.bias");
-      L.gate = matrix(p + "ffn_gate_exps", Split::experts);
-      L.up = matrix(p + "ffn_up_exps", Split::experts);
+      {
+        const Shard sg{file.tensors.at(p + "ffn_gate_exps.weight"), c % tp, Split::experts, tp};
+        const Shard su{file.tensors.at(p + "ffn_up_exps.weight"), c % tp, Split::experts, tp};
+        std::vector<uint8_t> gbuf(sg.bytes()), ubuf(su.bytes());
+        sg.pack(gbuf.data(), true);
+        su.pack(ubuf.data(), true);
+        buffer.resize(gbuf.size() + ubuf.size());
+        pack_mxfp4_gate_up_tiles(gbuf.data(), ubuf.data(), 128, neurons, H, buffer.data());
+        auto *dst = alloc<uint8_t>(buffer.size());
+        q.memcpy(dst, buffer.data(), buffer.size()).wait_and_throw();
+        L.gate_up = dst;
+      }
       L.down = matrix(p + "ffn_down_exps", Split::columns);
       L.shared_gate = matrix(p + "ffn_gate_shexp", Split::rows);
       L.shared_up = matrix(p + "ffn_up_shexp", Split::rows);
@@ -305,7 +335,14 @@ struct DSparkGpu::Card {
     prob = alloc<float>(max_rows * 128);
     ids = alloc<int>(max_rows * 3);
     weights = alloc<float>(max_rows * 3);
-    expert = alloc<float>(max_rows * 3 * neurons);
+    constexpr int max_pairs = max_rows * 3;
+    expert_sc.h = alloc<float>(max_pairs * neurons);
+    expert_sc.down = alloc<float>(max_pairs * H);
+    expert_sc.rows = alloc<int32_t>(max_pairs);
+    expert_sc.slots = alloc<int32_t>(max_pairs);
+    expert_sc.blocks = alloc<int32_t>(max_pairs * 4);
+    expert_sc.count = alloc<int32_t>(16);
+    cand_tiles = markov_prefilter_tiles ? alloc<int32_t>(max_rows * markov_prefilter_max) : nullptr;
     scratch = alloc<uint8_t>(markov_scratch_bytes);
     plan = alloc<Plan>(1);
     output = alloc<Output>(1);
@@ -362,14 +399,14 @@ struct DSparkGpu::Card {
       pre(L.ffn);
       route(q, n, target.out, L.router, L.bias, prob, ids, weights);
       shared_gate_up(q, L.shared_gate, L.shared_up, target.out, gate, n, neurons);
-      experts<tp>(q, L.gate, L.up, L.down, target.out, ids, weights, expert, part, n, L.shared_down, gate);
+      experts<tp>(q, L.gate_up, L.down, target.out, ids, weights, expert_sc, part, n, L.shared_down, gate);
       k::pair_reduce(q, n, H, part, wire, 1, block);
     }
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
     k::dense_gemm(q, n, target.out, lm, logits);
-    markov(q, c % tp, n, depth, plan->tokens, w1, w2, logits, pick, output->ids, scratch,
-           target.res, mix, conf_proj, output->confidence, output->alternate);
+    markov(q, c % tp, n, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
+           target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles, markov_prefilter_tiles);
   }
 };
 

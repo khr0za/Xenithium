@@ -24,25 +24,40 @@ inline int64_t stage_segments(int32_t *records, const int64_t *positions, const 
   return need;
 }
 
-// A compact tree has a chain followed by one sibling leaf. Represent
-// its ancestor mask as two causal segments only inside CSA. Both start
-// at the same RoPE position, but the second writes a private cache.
+// A compact tree has a chain followed by one or two sibling leaves.
+// Represent each leaf's ancestor mask as a separate causal segment inside
+// CSA. All segments start at the same RoPE position with private KV slots.
 struct TreeMask {
-  int chain, ancestors;
-  int attention_rows() const { return chain + ancestors + 1; }
-  void records(int32_t *seg, int shadow) const {
+  int chain, ancestors, ancestors2 = 0;
+  int leaves() const { return ancestors2 ? 2 : 1; }
+  int seg_count() const { return ancestors2 ? 3 : 2; }
+  int compact_rows() const { return chain + leaves(); }
+  int attention_rows() const { return ancestors2 ? 2 * chain + ancestors2 + 1 : chain + ancestors + 1; }
+  void records(int32_t *seg, int shadow, int shadow2 = -1) const {
     seg[kernels::kSegRec + kernels::kSegPos] = seg[kernels::kSegPos];
     seg[kernels::kSegRec + kernels::kSegSlot] = shadow;
+    if (ancestors2) {
+      seg[2 * kernels::kSegRec + kernels::kSegPos] = seg[kernels::kSegPos];
+      seg[2 * kernels::kSegRec + kernels::kSegSlot] = shadow2 >= 0 ? shadow2 : shadow + 1;
+    }
   }
 
   template<class Queue, class T>
   void expand(Queue &q, T *x, int hidden) const {
+    if (ancestors2) q.memcpy(x + (2 * chain + ancestors2) * hidden, x + (chain + 1) * hidden, hidden * sizeof(T));
     q.memcpy(x + (chain + ancestors) * hidden, x + chain * hidden, hidden * sizeof(T));
     q.memcpy(x + chain * hidden, x, ancestors * hidden * sizeof(T));
+    if (ancestors2) {
+      if (ancestors + 1 < chain)
+        q.memcpy(x + (chain + ancestors + 1) * hidden, x + (ancestors + 1) * hidden,
+                 (chain - ancestors - 1) * hidden * sizeof(T));
+      q.memcpy(x + 2 * chain * hidden, x, ancestors2 * hidden * sizeof(T));
+    }
   }
   template<class Queue, class T>
   void compact(Queue &q, T *y, int hidden) const {
     q.memcpy(y + chain * hidden, y + (chain + ancestors) * hidden, hidden * sizeof(T));
+    if (ancestors2) q.memcpy(y + (chain + 1) * hidden, y + (2 * chain + ancestors2) * hidden, hidden * sizeof(T));
   }
 };
 
@@ -50,12 +65,13 @@ struct TreeMask {
 // and separate a chain of tokens from the same number of independent slots.
 struct StepGraphKey {
   static constexpr int max_rows = kernels::kStepRows32;
-  static constexpr int widths = DSpark::max_depth + 3;
-  static constexpr int buckets = (widths + DSpark::max_depth) * max_rows;
+  static constexpr int widths = DSpark::max_depth + 4;
+  static constexpr int tree_shapes = DSpark::max_depth * (DSpark::max_depth + 1);
+  static constexpr int buckets = (widths + tree_shapes) * max_rows;
   int rows, seg_rows;
   int64_t bound;
   int pair, moe;
-  int ancestors = 0;
+  int ancestors = 0, ancestors2 = 0;
 
   static constexpr StepGraphKey make(int rows, int seg_rows, int64_t need, int64_t cap, int pair, int moe) {
     int64_t bound = 1024;
@@ -63,7 +79,10 @@ struct StepGraphKey {
     return {rows, seg_rows, std::min(bound, cap), pair, moe};
   }
 
-  constexpr int bucket() const { return rows - 1 + (ancestors ? widths + ancestors - 1 : seg_rows) * max_rows; }
+  constexpr int bucket() const {
+    const int tree = ancestors ? widths + ancestors2 * DSpark::max_depth + ancestors - 1 : seg_rows;
+    return rows - 1 + tree * max_rows;
+  }
   bool operator==(const StepGraphKey &) const = default;
 };
 
