@@ -88,6 +88,7 @@ xenithium_test(deepseek41-arch LIBS xenithium_model)  # DeepSeek-V4.1-Flash arch
 xenithium_test(deepseek41-dspark LIBS xenithium_model)
 xenithium_test(deepseek41-pp2-tp4 LIBS xenithium_model)
 xenithium_test(deepseek41-fuse-host LIBS xenithium_pack xenithium_model)
+xenithium_test(deepseek41-prefill1024-host LIBS xenithium_pack xenithium_model)
 target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
 xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches

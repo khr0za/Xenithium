@@ -12,14 +12,19 @@
 // rounding differs from the int8 activation path. Fully resident TP8 skips the CPU lists and routes the whole group.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
+
+#include <sycl/ext/intel/esimd.hpp>
 
 #include "head.hpp"
 #include "model_internal.hpp"
@@ -29,6 +34,9 @@
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/model.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/kernels/attention/csa_index.hpp"
+#include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -38,6 +46,8 @@
 namespace xenithium::arch::deepseek41 {
 
 namespace k = xenithium::kernels;
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = esimd::xmx;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
@@ -47,6 +57,855 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
 
+// Per-group batched CSA/Engram scratch state (owned by model_group.cpp without changing model_internal.hpp).
+struct GroupBatchState {
+  PrefillBatchLayout layout;
+  uint8_t *slab[kMaxCards] = {};
+  std::vector<k::CsaSel> sel_layer[kMaxCards];
+};
+
+std::mutex g_batch_mu;
+std::unordered_map<const void *, GroupBatchState> g_batch_state;
+std::unordered_map<const Model *, int64_t> g_prompt_end;
+
+struct PromptScope {
+  const Model *m;
+  bool had = false;
+  int64_t prev = 0;
+  PromptScope(const Model *model, int64_t end_pos) : m(model) {
+    std::lock_guard<std::mutex> lk(g_batch_mu);
+    if (auto it = g_prompt_end.find(m); it != g_prompt_end.end()) {
+      had = true;
+      prev = it->second;
+      it->second = end_pos;
+    } else {
+      g_prompt_end.emplace(m, end_pos);
+    }
+  }
+  ~PromptScope() {
+    std::lock_guard<std::mutex> lk(g_batch_mu);
+    if (had) g_prompt_end[m] = prev;
+    else g_prompt_end.erase(m);
+  }
+};
+
+int64_t active_prompt_end(const Model *model, int64_t fallback) {
+  std::lock_guard<std::mutex> lk(g_batch_mu);
+  if (auto it = g_prompt_end.find(model); it != g_prompt_end.end()) return it->second;
+  return fallback;
+}
+
+// ---- Batched Engram gate-and-add kernels (up to 1,024 rows per launch, matching engram.cpp semantics) ----------------
+constexpr int kEngChunk = 64;
+constexpr int kEngMaxCh16 = 5;  // 16 * 5 * 64 = 5120
+
+template <int WG, int MAX_CH>
+class DsPfEngramGateEsimdK;
+class DsPfEngramGateSimtK;
+
+template <int WG, int MAX_CH>
+void engram_gate_batch_esimd(sycl::queue &q, int rows, int S, int H, int C, int KV, float eps, float inv_sqrt_h,
+                             const float *kv, const float *gate, bf16 *res) {
+  const int nchunks = H / (WG * kEngChunk);
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<DsPfEngramGateEsimdK<WG, MAX_CH>>(
+        sycl::nd_range<1>(static_cast<size_t>(rows) * S * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<WG * 4 * sizeof(float)>();
+          const int g = static_cast<int>(it.get_group(0));
+          const int row = g / S, st = g % S;
+          const int lid = static_cast<int>(it.get_local_id(0));
+          const float *krow = kv + static_cast<size_t>(row) * KV + static_cast<size_t>(st) * H;
+          const float *vrow = kv + static_cast<size_t>(row) * KV + C;
+          const float *grow = gate + static_cast<size_t>(st) * H;
+          bf16 *xrow = res + static_cast<size_t>(row) * C + static_cast<size_t>(st) * H;
+
+          esimd::simd<float, kEngChunk> xx[MAX_CH];
+          esimd::simd<float, kEngChunk> sk_v(0.f), sx_v(0.f), sd_v(0.f);
+          for (int c = 0; c < nchunks; ++c) {
+            const int off = (c * WG + lid) * kEngChunk;
+            const esimd::simd<float, kEngChunk> kk = esimd::block_load<float, kEngChunk>(krow + off);
+            const esimd::simd<float, kEngChunk> xv = esimd::block_load<bf16, kEngChunk>(xrow + off);
+            const esimd::simd<float, kEngChunk> gg = esimd::block_load<float, kEngChunk>(grow + off);
+            xx[c] = xv;
+            sk_v += kk * kk;
+            sx_v += xv * xv;
+            sd_v += (xv * kk) * gg;
+          }
+          esimd::simd<float, 4> part(0.f);
+          part[0] = esimd::reduce<float>(sk_v, std::plus<>());
+          part[1] = esimd::reduce<float>(sx_v, std::plus<>());
+          part[2] = esimd::reduce<float>(sd_v, std::plus<>());
+          esimd::slm_block_store<float, 4>(static_cast<uint32_t>(lid * 4 * sizeof(float)), part);
+          esimd::barrier();
+
+          esimd::simd<float, 4> tot = esimd::slm_block_load<float, 4>(0u);
+#pragma unroll
+          for (int i = 1; i < WG; ++i) tot += esimd::slm_block_load<float, 4>(static_cast<uint32_t>(i * 4 * sizeof(float)));
+          const float rk = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                           esimd::sqrt_ieee(esimd::simd<float, 1>(tot[0] / static_cast<float>(H) + eps)))[0];
+          const float rx = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                           esimd::sqrt_ieee(esimd::simd<float, 1>(tot[1] / static_cast<float>(H) + eps)))[0];
+          const float dot = (tot[2] * (rx * rk)) * inv_sqrt_h;
+          const float abs_dot = dot < 0.f ? -dot : dot;
+          const float mag = esimd::sqrt_ieee(esimd::simd<float, 1>(abs_dot > 1e-6f ? abs_dot : 1e-6f))[0];
+          const float gt = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                           esimd::simd<float, 1>(1.f) + esimd::exp(esimd::simd<float, 1>(dot < 0.f ? mag : -mag)))[0];
+
+          for (int c = 0; c < nchunks; ++c) {
+            const int off = (c * WG + lid) * kEngChunk;
+            const esimd::simd<float, kEngChunk> vv = esimd::block_load<float, kEngChunk>(vrow + off);
+            esimd::block_store<bf16, kEngChunk>(xrow + off, esimd::simd<bf16, kEngChunk>(xx[c] + vv * gt));
+          }
+        });
+  });
+}
+
+void engram_gate_batch(sycl::queue &q, const k::EngramShape &s, int rows, const float *kv, const float *gate, bf16 *res) {
+  const int S = s.streams, H = s.hidden, C = s.width(), KV = s.kv_n();
+  const float eps = s.eps, inv_sqrt_h = 1.f / std::sqrt(static_cast<float>(H));
+  if (H <= kEngMaxCh16 * 16 * kEngChunk && (H % (16 * kEngChunk)) == 0) {
+    engram_gate_batch_esimd<16, kEngMaxCh16>(q, rows, S, H, C, KV, eps, inv_sqrt_h, kv, gate, res);
+    return;
+  }
+  constexpr int kWg = 256;
+  q.parallel_for<DsPfEngramGateSimtK>(sycl::nd_range<1>(static_cast<size_t>(rows) * S * kWg, kWg), [=](sycl::nd_item<1> it) {
+    const int g = static_cast<int>(it.get_group(0)), row = g / S, st = g % S, lid = static_cast<int>(it.get_local_id(0));
+    const float *krow = kv + static_cast<size_t>(row) * KV + static_cast<size_t>(st) * H;
+    const float *vrow = kv + static_cast<size_t>(row) * KV + C;
+    const float *grow = gate + static_cast<size_t>(st) * H;
+    bf16 *xrow = res + static_cast<size_t>(row) * C + static_cast<size_t>(st) * H;
+    float sk = 0.f, sx = 0.f, sd = 0.f;
+    for (int i = lid; i < H; i += kWg) {
+      const float kk = krow[i], xv = static_cast<float>(xrow[i]);
+      sk += kk * kk;
+      sx += xv * xv;
+      sd += xv * kk * grow[i];
+    }
+    sk = sycl::reduce_over_group(it.get_group(), sk, sycl::plus<float>());
+    sx = sycl::reduce_over_group(it.get_group(), sx, sycl::plus<float>());
+    sd = sycl::reduce_over_group(it.get_group(), sd, sycl::plus<float>());
+    const float rk = sycl::rsqrt(sk / static_cast<float>(H) + eps), rx = sycl::rsqrt(sx / static_cast<float>(H) + eps);
+    const float dot = sd * (rx * rk) * inv_sqrt_h;
+    const float mag = sycl::sqrt(sycl::fmax(sycl::fabs(dot), 1e-6f));
+    const float gt = 1.f / (1.f + sycl::exp(dot < 0.f ? mag : -mag));
+    for (int i = lid; i < H; i += kWg) xrow[i] = bf16(static_cast<float>(xrow[i]) + vrow[i] * gt);
+  });
+}
+
+// ---- Batched 1,024-row CSA prefill kernels (matching csa.cpp / csa_index.cpp / csa_proj.cpp semantics) ---------------
+constexpr int kCsaL = k::kCsaLat;           // 512
+constexpr int kCsaG = k::kCsaHeadGroup;     // 8
+constexpr int kCsaID = k::kCsaIdxDim;       // 128
+constexpr int kCsaIH = k::kCsaIdxHeads;     // 32
+constexpr int kCsaBS = k::kCsaBlock;        // 8
+constexpr int kCsaRot0 = kCsaL - k::kCsaRot;
+constexpr int kCsaPrepWg = 128;
+constexpr int kCsaStoreWg = 512;
+constexpr int kCsaAttnWg = kCsaL / 16;      // 32
+constexpr int kCsaSelWg = 1024;
+constexpr int kCsaDirectMax = 16384;
+constexpr float kCsaAttnScale = 0.044194173824159216f;  // 1 / sqrt(512)
+
+class DsPfCsaPrepK;
+class DsPfCsaWinCommitK;
+class DsPfCsaStoreK;
+class DsPfCsaPrefixSelK;
+class DsPfCsaScoreMtK;
+class DsPfCsaSelectK;
+class DsPfCsaAttnOnlineK;
+class DsPfCsaWoaBatchK;
+
+inline int csa_phys_row(const int32_t *pages, int row) { return pages[row / k::kCsaPage] * k::kCsaPage + row % k::kCsaPage; }
+inline uint64_t csa_orand(uint32_t k) { return (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(~k); }
+
+void csa_prep_batch(sycl::queue &q, const k::CsaShape &s, int rows, int pos_base, const k::CsaWeights &w,
+                    const float *ya, bf16 *qr, bf16 *win_batch) {
+  const int QR = s.q_rank, a_n = QR + kCsaL;
+  const float eps = s.eps;
+  const float *qn = w.q_norm, *kvn = w.kv_norm, *rope = w.rope;
+  q.parallel_for<DsPfCsaPrepK>(sycl::nd_range<2>({static_cast<size_t>(rows), 2 * kCsaPrepWg}, {1, kCsaPrepWg}),
+                               [=](sycl::nd_item<2> it) {
+    const int r = static_cast<int>(it.get_group(0)), u = static_cast<int>(it.get_group(1)), i = static_cast<int>(it.get_local_id(1));
+    const auto g = it.get_group();
+    const float *y = ya + static_cast<size_t>(r) * a_n;
+    if (u == 0) {
+      const int per = QR / kCsaPrepWg;
+      float ss = 0.f;
+      for (int j = 0; j < per; ++j) {
+        const float v = y[i + j * kCsaPrepWg];
+        ss += v * v;
+      }
+      ss = sycl::reduce_over_group(g, ss, sycl::plus<float>());
+      const float inv = sycl::rsqrt(ss / QR + eps);
+      for (int j = 0; j < per; ++j) {
+        const int d = i + j * kCsaPrepWg;
+        qr[static_cast<size_t>(r) * QR + d] = bf16(y[d] * inv * qn[d]);
+      }
+      return;
+    }
+    const int p = pos_base + r;
+    float v[4], ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      v[j] = y[QR + 4 * i + j];
+      ss += v[j] * v[j];
+    }
+    ss = sycl::reduce_over_group(g, ss, sycl::plus<float>());
+    const float inv = sycl::rsqrt(ss / kCsaL + eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = v[j] * inv * kvn[4 * i + j];
+    if (4 * i >= kCsaRot0) {
+      const float *cs = rope + static_cast<size_t>(p) * k::kCsaRot;
+      const int m = (4 * i - kCsaRot0) / 2;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const float c = cs[m + j], sn = cs[k::kCsaRot / 2 + m + j], x0 = v[2 * j], x1 = v[2 * j + 1];
+        v[2 * j] = x0 * c - x1 * sn;
+        v[2 * j + 1] = x0 * sn + x1 * c;
+      }
+    }
+    bf16 *dst = win_batch + static_cast<size_t>(r) * kCsaL + 4 * i;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dst[j] = bf16(v[j]);
+  });
+}
+
+void csa_win_commit(sycl::queue &q, int rows, int pos_base, int slot, const bf16 *win_batch, bf16 *win_ring) {
+  const int keep = std::min(rows, k::kCsaRing);
+  const int r0 = rows - keep;
+  q.parallel_for<DsPfCsaWinCommitK>(sycl::nd_range<2>({static_cast<size_t>(keep), kCsaPrepWg}, {1, kCsaPrepWg}),
+                                    [=](sycl::nd_item<2> it) {
+    const int kr = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(1));
+    const int r = r0 + kr;
+    const int p = pos_base + r;
+    const bf16 *src = win_batch + static_cast<size_t>(r) * kCsaL + 4 * i;
+    bf16 *dst = win_ring + (static_cast<size_t>(slot) * k::kCsaRing + p % k::kCsaRing) * kCsaL + 4 * i;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dst[j] = src[j];
+  });
+}
+
+void csa_store_batch(sycl::queue &q, const k::CsaShape &s, int ratio, int rows, int pos_base, int slot,
+                     const k::CsaIndexWeights &w, const k::CsaKv &kv, const float *yx) {
+  const float *cn = w.c_norm, *ikn = w.ik_norm, *rope = w.rope;
+  const uint32_t *wik = reinterpret_cast<const uint32_t *>(w.ik);
+  bf16 *lat = kv.lat, *ikc = kv.ik;
+  float *open = kv.open;
+  const int32_t *pages = kv.pages + static_cast<size_t>(slot) * kv.slot_pages;
+  const int xn = w.x.n, xg = ratio == 2 ? kCsaL : -1;
+  const float eps = s.eps;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> cs(sycl::range<1>(kCsaL), h);
+    sycl::local_accessor<float, 1> kr(sycl::range<1>(kCsaID), h);
+    sycl::local_accessor<float, 1> ks(sycl::range<1>(kCsaID), h);
+    h.parallel_for<DsPfCsaStoreK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kCsaStoreWg, kCsaStoreWg),
+                                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const int r = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+      const auto g = it.get_group();
+      const auto sg = it.get_sub_group();
+      const int p = pos_base + r;
+      const float *y = yx + static_cast<size_t>(r) * xn;
+      // Only a trailing unmatched even token needs the open ring for the next chunk/step.
+      // All earlier even tokens in this batch are closed directly by row r + 1 from yx.
+      if (ratio == 2 && p % 2 == 0 && r == rows - 1) {
+        float *o = open + (static_cast<size_t>(slot) * k::kCsaOpen + (p / 2) % k::kCsaOpen) * (2 * kCsaL);
+        o[i] = y[i];
+        o[kCsaL + i] = y[xg + i];
+      }
+      if ((p + 1) % ratio) return;
+      float a;
+      if (ratio == 1) {
+        a = y[i];
+      } else {
+        float v0, g0;
+        if (r >= 1) {
+          const float *y0 = y - xn;
+          v0 = y0[i];
+          g0 = y0[xg + i];
+        } else {
+          const float *o = open + (static_cast<size_t>(slot) * k::kCsaOpen + ((p - 1) / 2) % k::kCsaOpen) * (2 * kCsaL);
+          v0 = o[i];
+          g0 = o[kCsaL + i];
+        }
+        const float v1 = y[i], g1 = y[xg + i];
+        const float mx = sycl::fmax(g0, g1);
+        const float e0 = sycl::exp(g0 - mx), e1 = sycl::exp(g1 - mx);
+        a = (e0 * v0 + e1 * v1) / (e0 + e1);
+      }
+      const float ss = sycl::reduce_over_group(g, a * a, sycl::plus<float>());
+      cs[i] = a * sycl::rsqrt(ss / kCsaL + eps) * cn[i];
+      sycl::group_barrier(g);
+      const int sgi = static_cast<int>(sg.get_group_linear_id()), ln = static_cast<int>(sg.get_local_linear_id());
+#pragma unroll
+      for (int jj = 0; jj < kCsaID / (kCsaStoreWg / 16); ++jj) {
+        const int j = sgi * (kCsaID / (kCsaStoreWg / 16)) + jj;
+        const uint32_t *wr = wik + static_cast<size_t>(j) * (kCsaL / 2);
+        float acc = 0.f;
+#pragma unroll
+        for (int t = 0; t < kCsaL / 32; ++t) {
+          const int qd = ln + 16 * t;
+          const uint32_t w2 = wr[qd];
+          acc += sycl::bit_cast<float>(w2 << 16) * cs[2 * qd] + sycl::bit_cast<float>(w2 & 0xFFFF0000u) * cs[2 * qd + 1];
+        }
+        acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (ln == 0) kr[j] = acc;
+      }
+      sycl::group_barrier(g);
+      const float kv0 = i < kCsaID ? kr[i] : 0.f;
+      const float kss = sycl::reduce_over_group(g, kv0 * kv0, sycl::plus<float>());
+      if (i < kCsaID) ks[i] = kv0 * sycl::rsqrt(kss / kCsaID + eps) * ikn[i];
+      sycl::group_barrier(g);
+      const int b = p / ratio;
+      const float *cr = rope + static_cast<size_t>(b * ratio) * k::kCsaRot;
+      const size_t pr = static_cast<size_t>(csa_phys_row(pages, b));
+      auto roped = [&](const float *v, int d, int r0) {
+        if (d < r0) return v[d];
+        const int m = (d - r0) / 2;
+        const float x0 = v[d & ~1], x1 = v[d | 1], c = cr[m], sn = cr[k::kCsaRot / 2 + m];
+        return (d & 1) ? x0 * sn + x1 * c : x0 * c - x1 * sn;
+      };
+      lat[pr * kCsaL + i] = bf16(roped(&cs[0], i, kCsaL - k::kCsaRot));
+      if (i < kCsaID) ikc[pr * kCsaID + i] = bf16(roped(&ks[0], i, kCsaID - k::kCsaRot));
+    });
+  });
+}
+
+void csa_prefix_sel(sycl::queue &q, int rows, int pos_base, int ratio, int top_k, bool cand_src, int cand_blocks,
+                    int row_offset, const k::CsaSel &out) {
+  int32_t *ids = out.ids + static_cast<size_t>(row_offset) * top_k;
+  int32_t *nids = out.n + row_offset;
+  int32_t *blk = cand_src ? out.blocks + static_cast<size_t>(row_offset) * cand_blocks : nullptr;
+  int32_t *nblk = cand_src ? out.nblocks + row_offset : nullptr;
+  constexpr int kWg = 256;
+  q.parallel_for<DsPfCsaPrefixSelK>(sycl::nd_range<2>({static_cast<size_t>(rows), kWg}, {1, kWg}), [=](sycl::nd_item<2> it) {
+    const int r = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(1));
+    const int nv = (pos_base + r + 1) / ratio;
+    for (int j = i; j < nv; j += kWg) ids[static_cast<size_t>(r) * top_k + j] = j;
+    if (i == 0) nids[r] = nv;
+    if (blk) {
+      const int nb = (nv + kCsaBS - 1) / kCsaBS;
+      for (int b = i; b < nb; b += kWg) blk[static_cast<size_t>(r) * cand_blocks + b] = b;
+      if (i == 0) nblk[r] = nb;
+    }
+  });
+}
+
+void csa_score_sub_esimd(sycl::queue &q, int ratio, int rows, int pos_base, int slot, int xn, int xw, int bound,
+                         int cand_blocks, const float *yx, const float *yiq, const float *rope, const k::CsaKv &kv,
+                         const k::CsaSel *cand, int cand_row_offset, const k::CsaIndexScratch &sc) {
+  constexpr int W = 8;
+  constexpr int PPT = 32 / W;
+  const int nchunk = (bound + 15) / 16;
+  const long wg = static_cast<long>(rows) * nchunk;
+  const int MT = static_cast<int>(std::min<long>(16, std::max<long>(1, (wg + 2047) / 2048)));
+  const int ngrp = (nchunk + W * MT - 1) / (W * MT);
+  const bf16 *ikc = kv.ik;
+  const int32_t *pages = kv.pages + static_cast<size_t>(slot) * kv.slot_pages;
+  const int32_t *cblk = cand ? cand->blocks + static_cast<size_t>(cand_row_offset) * cand_blocks : nullptr;
+  const int32_t *cnb = cand ? cand->nblocks + cand_row_offset : nullptr;
+  uint32_t *out = sc.score;
+  int32_t *cnt_out = sc.cnt;
+  const int stride = sc.score_stride;
+  q.parallel_for<DsPfCsaScoreMtK>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(ngrp) * W}, {1, W}),
+                                  [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<32 * 256>();
+    const int r = static_cast<int>(it.get_global_id(0)), g = static_cast<int>(it.get_group(1)), t = static_cast<int>(it.get_local_id(1));
+    const int p = pos_base + r, nv = (p + 1) / ratio;
+    const int32_t *bl = cblk ? cblk + static_cast<size_t>(r) * cand_blocks : nullptr;
+    int cnt = nv;
+    if (bl) {
+      const int nb = cnb[r];
+      cnt = nb ? kCsaBS * (nb - 1) + nv - kCsaBS * bl[nb - 1] : 0;
+    }
+    if (g == 0 && t == 0) cnt_out[r] = cnt;
+    if (cnt <= k::kCsaTopK || g * W * MT * 16 >= cnt) return;
+    const float *qrow = yiq + static_cast<size_t>(r) * kCsaIH * kCsaID;
+    const float *cr = rope + static_cast<size_t>(p) * k::kCsaRot;
+#pragma unroll
+    for (int pi = 0; pi < PPT; ++pi) {
+      const int pc = t * PPT + pi, hb = pc / 8, kq = pc % 8;
+      const bool rot = kq >= (kCsaID - k::kCsaRot) / 16;
+      esimd::simd<float, 8> rc(1.f), rs(0.f);
+      if (rot) {
+        const int m0 = kq * 8 - (kCsaID - k::kCsaRot) / 2;
+        rc = esimd::block_load<float, 8>(cr + m0);
+        rs = esimd::block_load<float, 8>(cr + k::kCsaRot / 2 + m0);
+      }
+      esimd::simd<bf16, 128> a;
+#pragma unroll
+      for (int rr = 0; rr < 8; ++rr) {
+        esimd::simd<float, 16> v = esimd::block_load<float, 16>(qrow + (hb * 8 + rr) * kCsaID + kq * 16);
+        if (rot) {
+          const esimd::simd<float, 8> x0 = v.template select<8, 2>(0), x1 = v.template select<8, 2>(1);
+          v.template select<8, 2>(0) = x0 * rc - x1 * rs;
+          v.template select<8, 2>(1) = x0 * rs + x1 * rc;
+        }
+        a.template select<16, 1>(rr * 16) = v;
+      }
+      esimd::simd<uint32_t, 64> au = a.template bit_cast_view<uint32_t>();
+      esimd::slm_block_store<uint32_t, 64>(static_cast<uint32_t>(pc * 256), au);
+    }
+    esimd::barrier();
+    const esimd::simd<float, 32> wv = esimd::block_load<float, 32>(yx + static_cast<size_t>(r) * xn + xw) * k::kCsaIdxScale;
+#pragma unroll 1
+    for (int m = 0; m < MT; ++m) {
+      const int e0 = ((g * MT + m) * W + t) * 16;
+      if (e0 >= cnt) break;
+      uint32_t roff[16];
+#pragma unroll
+      for (int pp = 0; pp < 16; ++pp) {
+        int e = e0 + pp;
+        e = e < cnt ? e : cnt - 1;
+        const int row = bl ? bl[e / kCsaBS] * kCsaBS + e % kCsaBS : e;
+        roff[pp] = static_cast<uint32_t>(csa_phys_row(pages, row) * kCsaID);
+      }
+      esimd::simd<float, 512> c(0.f);
+#pragma unroll 1
+      for (int h = 0; h < 2; ++h) {
+        esimd::simd<bf16, 1024> kt;
+#pragma unroll
+        for (int pp = 0; pp < 16; ++pp) kt.template select<64, 1>(pp * 64) = esimd::block_load<bf16, 64>(ikc + roff[pp] + h * 64);
+        esimd::simd<uint32_t, 512> kd = kt.template bit_cast_view<uint32_t>();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int kq = h * 4 + j;
+          esimd::simd<uint32_t, 128> bd;
+#pragma unroll
+          for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 32>(j * 8 + pp);
+          const esimd::simd<bf16, 256> bk = bd.template bit_cast_view<bf16>();
+#pragma unroll
+          for (int hb = 0; hb < 4; ++hb) {
+            esimd::simd<uint32_t, 64> au = esimd::slm_block_load<uint32_t, 64>(static_cast<uint32_t>((hb * 8 + kq) * 256));
+            const esimd::simd<bf16, 128> a = au.template bit_cast_view<bf16>();
+            esimd::simd<float, 128> cc = c.template select<128, 1>(hb * 128);
+            cc = xmx::dpas<8, 8, float, float, bf16, bf16>(cc, bk, a);
+            c.template select<128, 1>(hb * 128) = cc;
+          }
+        }
+      }
+      esimd::simd<float, 16> acc(0.f);
+#pragma unroll
+      for (int hb = 0; hb < 4; ++hb) {
+        esimd::simd<float, 128> cc = c.template select<128, 1>(hb * 128);
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+          esimd::simd<float, 16> v = cc.template select<16, 1>(rr * 16);
+          v.merge(esimd::simd<float, 16>(0.f), v < 0.f);
+          acc += v * static_cast<float>(wv[hb * 8 + rr]);
+        }
+      }
+      const esimd::simd<uint32_t, 16> bits = acc.template bit_cast_view<uint32_t>();
+      esimd::simd<uint32_t, 16> key = bits | 0x80000000u;
+      key.merge(~bits, (bits & 0x80000000u) != 0u);
+      const esimd::simd<uint32_t, 16> idx(0u, 1u);
+      uint32_t *dst = out + static_cast<size_t>(r) * stride + e0;
+      if (e0 + 16 <= cnt) esimd::block_store<uint32_t, 16>(dst, key);
+      else esimd::scatter<uint32_t, 16>(dst, idx * 4u, key, idx < static_cast<uint32_t>(cnt - e0));
+    }
+  });
+}
+
+template <int L, class Key, class Id>
+void csa_topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id, int K, int32_t *out, int32_t *out_n) {
+  const auto grp = it.get_group();
+  const auto sg = it.get_sub_group();
+  const int li = static_cast<int>(it.get_local_id(0));
+  const bool all = N <= K;
+  uint32_t T = 0;
+  int need = 0;
+  if (!all) {
+    v = sycl::reduce_over_group(grp, v, sycl::bit_or<uint64_t>());
+    const uint32_t kor = static_cast<uint32_t>(v >> 32), kand = ~static_cast<uint32_t>(v);
+    const uint32_t diff = kor ^ kand;
+    need = K;
+    for (int i = li; i < 512; i += L) H3[i] = 0;
+    sycl::group_barrier(grp);
+    if (diff == 0) {
+      T = kor;
+    } else {
+      int left = 32 - sycl::clz(diff);
+      uint32_t prefix = left == 32 ? 0u : (kor >> left) << left;
+      const int SG = static_cast<int>(sg.get_local_linear_range()), ln = static_cast<int>(sg.get_local_linear_id());
+      bool stop = false;
+      for (int p = 0; left > 0; ++p) {
+        const int wdt = left < 8 ? left : 8, shift = left - wdt;
+        const uint32_t dmask = (1u << wdt) - 1u;
+        const uint32_t himask = left == 32 ? 0u : ~((1u << left) - 1u);
+        uint32_t *H = H3 + (p % 3) * 256;
+        using slm_add = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+        for (int b0 = 0; b0 < N; b0 += L) {
+          const int i = b0 + li;
+          int d = -1;
+          if (i < N) {
+            const uint32_t k = key(i);
+            if ((k & himask) == prefix) d = static_cast<int>((k >> shift) & dmask);
+          }
+#pragma unroll
+          for (int rr = 0; rr < 2; ++rr) {
+            const int ld = sycl::reduce_over_group(sg, d, sycl::maximum<int>());
+            if (ld < 0) break;
+            const bool mine = d == ld;
+            const int c = sycl::reduce_over_group(sg, mine ? 1 : 0, sycl::plus<int>());
+            if (ln == 0) slm_add(H[ld]).fetch_add(static_cast<uint32_t>(c));
+            if (mine) d = -1;
+          }
+          if (d >= 0) slm_add(H[d]).fetch_add(1u);
+        }
+        sycl::group_barrier(grp);
+        const int nbin = static_cast<int>(dmask) + 1;
+        int base = 0, dsel = 0, csel = 0, esel = 0;
+        for (int j0 = 0; j0 < nbin; j0 += SG) {
+          const int dg = static_cast<int>(dmask) - (j0 + ln);
+          const int h = dg >= 0 ? static_cast<int>(H[dg]) : 0;
+          const int cum = base + sycl::inclusive_scan_over_group(sg, h, sycl::plus<int>());
+          const int hl = sycl::reduce_over_group(sg, cum >= need && cum - h < need ? ln : SG, sycl::minimum<int>());
+          if (hl < SG) {
+            dsel = sycl::select_from_group(sg, dg, hl);
+            csel = sycl::select_from_group(sg, cum - h, hl);
+            esel = sycl::select_from_group(sg, cum == need ? 1 : 0, hl);
+            break;
+          }
+          base = sycl::select_from_group(sg, cum, SG - 1);
+        }
+        uint32_t *Hc = H3 + ((p + 2) % 3) * 256;
+        for (int i = li; i < 256; i += L) Hc[i] = 0;
+        need -= csel;
+        prefix |= static_cast<uint32_t>(dsel) << shift;
+        left = shift;
+        stop = esel != 0;
+        if (stop) break;
+      }
+      if (stop && left > 0) {
+        T = prefix - 1u;
+        need = 0;
+      } else {
+        T = prefix;
+      }
+    }
+  }
+  const int per = (N + L - 1) / L, i0 = std::min(N, li * per), i1 = std::min(N, i0 + per);
+  int ceq = 0, cgt = 0;
+  for (int i = i0; i < i1; ++i) {
+    if (all) {
+      ++cgt;
+      continue;
+    }
+    const uint32_t k = key(i);
+    cgt += k > T;
+    ceq += k == T;
+  }
+  const int packed = sycl::exclusive_scan_over_group(grp, (ceq << 16) | cgt, sycl::plus<int>());
+  const int eq_before = packed >> 16, gt_before = packed & 0xFFFF;
+  int o = gt_before + (eq_before < need ? eq_before : need);
+  {
+    int e = eq_before;
+    for (int i = i0; i < i1; ++i) {
+      bool take = all;
+      if (!all) {
+        const uint32_t k = key(i);
+        take = k > T || (k == T && e++ < need);
+      }
+      if (take) out[o++] = id(i);
+    }
+  }
+  if (li == 0) *out_n = all ? N : K;
+}
+
+void csa_select_sub(sycl::queue &q, int ratio, int rows, int pos_base, bool do_rows, bool do_blocks, int cand_blocks,
+                    int row_offset, const k::CsaSel &out, const k::CsaSel *cand, const k::CsaIndexScratch &sc) {
+  constexpr int L = kCsaSelWg;
+  const uint32_t *keys0 = sc.score;
+  const int32_t *cblk = cand ? cand->blocks + static_cast<size_t>(row_offset) * cand_blocks : nullptr;
+  const int32_t *cnb = cand ? cand->nblocks + row_offset : nullptr;
+  int32_t *ids = out.ids + static_cast<size_t>(row_offset) * k::kCsaTopK;
+  int32_t *nids = out.n + row_offset;
+  int32_t *blk = do_blocks ? out.blocks + static_cast<size_t>(row_offset) * cand_blocks : nullptr;
+  int32_t *nblk = do_blocks ? out.nblocks + row_offset : nullptr;
+  const int stride = sc.score_stride, KB = cand_blocks;
+  const int jobs = (do_rows ? 1 : 0) + (do_blocks ? 1 : 0);
+  const size_t lm = q.get_device().get_info<sycl::info::device::local_mem_size>();
+  const int slm_keys = static_cast<int>(std::max(0L, std::min(16384L, (static_cast<long>(lm) - 8192) / 4)));
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(768), h);
+    sycl::local_accessor<uint32_t, 1> sk(sycl::range<1>(std::max(1, slm_keys)), h);
+    h.parallel_for<DsPfCsaSelectK>(sycl::nd_range<1>(static_cast<size_t>(rows) * jobs * L, L), [=](sycl::nd_item<1> it) {
+      const int g = static_cast<int>(it.get_group(0)), r = g / jobs, job = g % jobs, li = static_cast<int>(it.get_local_id(0));
+      const bool rows_job = do_rows && job == 0;
+      const int nv = (pos_base + r + 1) / ratio;
+      const uint32_t *keys = keys0 + static_cast<size_t>(r) * stride;
+      if (rows_job) {
+        const int32_t *bl = cblk ? cblk + static_cast<size_t>(r) * KB : nullptr;
+        int cnt = nv;
+        if (bl) {
+          const int nb = cnb[r];
+          cnt = nb ? kCsaBS * (nb - 1) + nv - kCsaBS * bl[nb - 1] : 0;
+        }
+        const bool big = cnt > k::kCsaTopK, in_slm = big && cnt <= slm_keys;
+        auto rkey = [&](int i) { return in_slm ? static_cast<uint32_t>(sk[i]) : big ? keys[i] : 0u; };
+        auto rid = [&](int i) { return bl ? bl[i / kCsaBS] * kCsaBS + i % kCsaBS : i; };
+        uint64_t v = 0;
+        if (big)
+          for (int i = li; i < cnt; i += L) {
+            const uint32_t kv = keys[i];
+            if (in_slm) sk[i] = kv;
+            v |= csa_orand(kv);
+          }
+        csa_topk_f<L>(it, &hist[0], cnt, v, rkey, rid, k::kCsaTopK, ids + static_cast<size_t>(r) * k::kCsaTopK, nids + r);
+      } else {
+        const int nb = (nv + kCsaBS - 1) / kCsaBS;
+        const bool big = nb > KB;
+        auto bkey = [&](int b) {
+          if (!big) return 0u;
+          if (b == nb - 1) return 0xFFFFFFFFu;
+          uint32_t kv = keys[b * kCsaBS];
+#pragma unroll
+          for (int j = 1; j < kCsaBS; ++j) kv = sycl::max(kv, keys[b * kCsaBS + j]);
+          return kv;
+        };
+        const bool in_slm = big && nb <= slm_keys;
+        auto skey = [&](int b) { return in_slm ? static_cast<uint32_t>(sk[b]) : bkey(b); };
+        uint64_t v = 0;
+        if (big)
+          for (int b = li; b < nb; b += L) {
+            const uint32_t kv = bkey(b);
+            if (in_slm) sk[b] = kv;
+            v |= csa_orand(kv);
+          }
+        csa_topk_f<L>(it, &hist[0], nb, v, skey, [](int b) { return b; }, KB, blk + static_cast<size_t>(r) * KB, nblk + r);
+      }
+    });
+  });
+}
+
+// Single-pass online-softmax ESIMD CSA attention: eliminates the 168-338 MiB `part` scratch and the separate merge
+// launch at prefill row counts while keeping identical DPAS score / 2-pass PV / sink / inverse-RoPE math.
+void csa_attn_online_esimd(sycl::queue &q, const k::CsaShape &s, int hq, int card, bool comp, int rows,
+                           int pos_out_base, int pos_prep_base, int slot, const k::CsaWeights &w, const bf16 *win_ring,
+                           const bf16 *win_batch, const k::CsaKv *kv, const k::CsaSel *sel, int sel_row_offset,
+                           const float *yq, bf16 *ol) {
+  constexpr int kI = kCsaAttnWg;
+  constexpr int kTile = k::kCsaTile;
+  constexpr int kTokOff = 0, kSpOff = kTokOff + kTile, kScOff = kSpOff + kI * kCsaG * 16, kPvOff = kScOff + kCsaG * kTile;
+  constexpr int kAlphaOff = kPvOff + kCsaG * kTile, kLOff = kAlphaOff + kCsaG;
+  constexpr int kSlm = (kLOff + kCsaG) * 4;
+  constexpr int32_t kBatchBit = 0x40000000;
+  const int hgn = hq / kCsaG, top_k = s.top_k;
+  const bf16 *lat = comp ? kv->lat : nullptr;
+  const int32_t *pages = comp ? kv->pages + static_cast<size_t>(slot) * kv->slot_pages : nullptr;
+  const int32_t *ids = comp ? sel->ids + static_cast<size_t>(sel_row_offset) * top_k : nullptr;
+  const int32_t *nsel_p = comp ? sel->n + sel_row_offset : nullptr;
+  const float *sinks = w.sinks + static_cast<size_t>(card) * hq;
+  const float *rope = w.rope;
+  q.parallel_for<DsPfCsaAttnOnlineK>(
+      sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hgn), static_cast<size_t>(kI)}, {1, 1, kI}),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlm>();
+        const int r = static_cast<int>(it.get_group(0)), hg = static_cast<int>(it.get_group(1));
+        const int i = static_cast<int>(it.get_local_id(2));
+        const int p = pos_out_base + r;
+        const int nw = p + 1 < k::kCsaWin ? p + 1 : k::kCsaWin;
+        const int nsel = comp ? nsel_p[r] : 0;
+        const int ntok = nw + nsel;
+        const int ntiles = (ntok + kTile - 1) / kTile;
+        auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
+
+        esimd::simd<bf16, kCsaG * 16> qa;
+#pragma unroll
+        for (int hh = 0; hh < kCsaG; ++hh) {
+          esimd::simd<float, 16> qv = esimd::block_load<float, 16>(yq + (static_cast<size_t>(r) * hq + hg * kCsaG + hh) * kCsaL + i * 16);
+          if (i * 16 >= kCsaRot0) {
+            const float *cs = rope + static_cast<size_t>(p) * k::kCsaRot + (i * 16 - kCsaRot0) / 2;
+            const esimd::simd<float, 8> c = esimd::block_load<float, 8>(cs), sn = esimd::block_load<float, 8>(cs + k::kCsaRot / 2);
+            const esimd::simd<float, 8> x0 = qv.template select<8, 2>(0), x1 = qv.template select<8, 2>(1);
+            qv.template select<8, 2>(0) = x0 * c - x1 * sn;
+            qv.template select<8, 2>(1) = x0 * sn + x1 * c;
+          }
+          qa.template select<16, 1>(hh * 16) = qv;
+        }
+
+        esimd::simd<float, 128> o_acc(0.f);
+        float M_acc = i < kCsaG ? sinks[hg * kCsaG + i] : 0.f;
+        float L_acc = 1.f;
+
+#pragma unroll 1
+        for (int tile = 0; tile < ntiles; ++tile) {
+          const int t0 = tile * kTile;
+          const int nt = ntok - t0 < kTile ? ntok - t0 : kTile;
+          if (i < kTile / 4) {
+            esimd::simd<int32_t, 4> sl;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              int t = i * 4 + j;
+              t = t0 + (t < nt ? t : nt - 1);
+              if (t < nw) {
+                const int pk = p - nw + 1 + t;
+                sl[j] = pk >= pos_prep_base ? (kBatchBit | (pk - pos_prep_base)) : (slot * k::kCsaRing + pk % k::kCsaRing);
+              } else {
+                const int id = ids[static_cast<size_t>(r) * top_k + (t - nw)];
+                sl[j] = -1 - (pages[id / k::kCsaPage] * k::kCsaPage + id % k::kCsaPage);
+              }
+            }
+            esimd::slm_block_store<int32_t, 4>(so(kTokOff + i * 4), sl);
+          }
+          esimd::barrier();
+
+          constexpr int kSubs = kTile / 16;
+          esimd::simd<bf16, 256> lt[kSubs];
+#pragma unroll
+          for (int sub = 0; sub < kSubs; ++sub) {
+            if (sub * 16 < nt) {
+              const esimd::simd<int32_t, 16> sl = esimd::slm_block_load<int32_t, 16>(so(kTokOff + sub * 16));
+#pragma unroll
+              for (int tl = 0; tl < 16; ++tl) {
+                const int a = sl[tl];
+                const bf16 *src = a < 0 ? (lat + static_cast<size_t>(-1 - a) * kCsaL)
+                                        : (a & kBatchBit) ? (win_batch + static_cast<size_t>(a & ~kBatchBit) * kCsaL)
+                                                          : (win_ring + static_cast<size_t>(a) * kCsaL);
+                lt[sub].template select<16, 1>(tl * 16) = esimd::block_load<bf16, 16>(src + i * 16);
+              }
+            }
+          }
+#pragma unroll
+          for (int sub = 0; sub < kSubs; ++sub) {
+            if (sub * 16 < nt) {
+              esimd::simd<uint32_t, 128> bd;
+              {
+                esimd::simd<uint32_t, 128> kd = lt[sub].template bit_cast_view<uint32_t>();
+#pragma unroll
+                for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
+              }
+              const esimd::simd<bf16, 256> bk = bd.template bit_cast_view<bf16>();
+              esimd::simd<float, 128> c8(0.f);
+              c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bk, qa);
+              esimd::slm_block_store<float, 128>(so(kSpOff + i * 128), c8);
+              esimd::barrier();
+              esimd::simd<float, 4> acc(0.f);
+#pragma unroll
+              for (int dg = 0; dg < kI; ++dg) acc += esimd::slm_block_load<float, 4>(so(kSpOff + dg * 128 + i * 4));
+              esimd::slm_block_store<float, 4>(so(kScOff + (i / 4) * kTile + sub * 16 + (i % 4) * 4), acc * kCsaAttnScale);
+              esimd::barrier();
+            }
+          }
+          if (i < kCsaG) {
+            esimd::simd<float, kTile> sv = esimd::slm_block_load<float, kTile>(so(kScOff + i * kTile));
+            const esimd::simd<int32_t, kTile> ti(0, 1);
+            sv.merge(esimd::simd<float, kTile>(-INFINITY), ti >= nt);
+            const float Mh = esimd::hmax<float>(sv);
+            const float M_new = M_acc > Mh ? M_acc : Mh;
+            const float alpha = esimd::exp(esimd::simd<float, 1>(M_acc - M_new))[0];
+            esimd::simd<float, kTile> pe = esimd::exp(sv - M_new);
+            pe.merge(esimd::simd<float, kTile>(0.f), ti >= nt);
+            L_acc = L_acc * alpha + esimd::reduce<float>(pe, std::plus<>());
+            M_acc = M_new;
+            esimd::slm_block_store<float, kTile>(so(kPvOff + i * kTile), pe);
+            esimd::slm_scalar_store<float>(so(kAlphaOff + i), alpha);
+          }
+          esimd::barrier();
+          const esimd::simd<float, kCsaG> av = esimd::slm_block_load<float, kCsaG>(so(kAlphaOff));
+#pragma unroll
+          for (int hh = 0; hh < kCsaG; ++hh) o_acc.template select<16, 1>(hh * 16) *= static_cast<float>(av[hh]);
+#pragma unroll
+          for (int sub = 0; sub < kSubs; ++sub) {
+            if (sub * 16 < nt) {
+              esimd::simd<bf16, 256> bv;
+#pragma unroll
+              for (int qq = 0; qq < 8; ++qq) {
+                bv.template select<16, 2>(qq * 32) = lt[sub].template select<16, 1>(2 * qq * 16);
+                bv.template select<16, 2>(qq * 32 + 1) = lt[sub].template select<16, 1>((2 * qq + 1) * 16);
+              }
+              esimd::simd<float, 128> pw;
+#pragma unroll
+              for (int hh = 0; hh < kCsaG; ++hh) pw.template select<16, 1>(hh * 16) = esimd::slm_block_load<float, 16>(so(kPvOff + hh * kTile + sub * 16));
+              const esimd::simd<bf16, 128> ph = pw;
+              const esimd::simd<bf16, 128> pl = pw - esimd::simd<float, 128>(ph);
+              o_acc = xmx::dpas<8, 8, float, float, bf16, bf16>(o_acc, bv, ph);
+              o_acc = xmx::dpas<8, 8, float, float, bf16, bf16>(o_acc, bv, pl);
+            }
+          }
+          esimd::barrier();
+        }
+        if (i < kCsaG)
+          esimd::slm_scalar_store<float>(so(kLOff + i), esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::simd<float, 1>(L_acc))[0]);
+        esimd::barrier();
+        const esimd::simd<float, kCsaG> invL = esimd::slm_block_load<float, kCsaG>(so(kLOff));
+        esimd::simd<float, 8> rc(1.f), rs(0.f);
+        const bool rot = i * 16 >= kCsaRot0;
+        if (rot) {
+          const float *cs = rope + static_cast<size_t>(p) * k::kCsaRot + (i * 16 - kCsaRot0) / 2;
+          rc = esimd::block_load<float, 8>(cs);
+          rs = esimd::block_load<float, 8>(cs + k::kCsaRot / 2);
+        }
+#pragma unroll
+        for (int hh = 0; hh < kCsaG; ++hh) {
+          esimd::simd<float, 16> ov = o_acc.template select<16, 1>(hh * 16) * static_cast<float>(invL[hh]);
+          if (rot) {
+            const esimd::simd<float, 8> x0 = ov.template select<8, 2>(0), x1 = ov.template select<8, 2>(1);
+            ov.template select<8, 2>(0) = x0 * rc + x1 * rs;
+            ov.template select<8, 2>(1) = x1 * rc - x0 * rs;
+          }
+          esimd::block_store<bf16, 16>(ol + (static_cast<size_t>(r) * hq + hg * kCsaG + hh) * kCsaL + i * 16, esimd::simd<bf16, 16>(ov));
+        }
+      });
+}
+
+// Batched block-diagonal Woa projection for hgn > 1 (TP4/PP2 hgn=2, TP2 hgn=4): 16 threads per 128-row x 16-col tile
+// share each 128-k group's widened bf16 weights in 4 KiB SLM across 128 rows (16x fewer weight loads than 8-row decode).
+void csa_woa_batch_esimd(sycl::queue &q, int rows, const k::DenseWeights &w, int o_rank, const bf16 *ol, int x_ld, bf16 *oa) {
+  constexpr int kOaK = kCsaG * kCsaL;  // 4096
+  constexpr int kGK = kOaK / 128;      // 32
+  constexpr int kCE = k::kDenseCallElems;  // 256
+  constexpr int kWg = 16;              // 16 threads x 8 rows = 128 rows per WG
+  constexpr int kRowBlock = kWg * 8;
+  const int tiles = w.n / 16, tpg = o_rank / 16, y_ld = w.n;
+  const int rblocks = (rows + kRowBlock - 1) / kRowBlock;
+  const int8_t *W8 = static_cast<const int8_t *>(w.w);
+  const float *ws = w.scale;
+  q.parallel_for<DsPfCsaWoaBatchK>(
+      sycl::nd_range<2>({static_cast<size_t>(rblocks), static_cast<size_t>(tiles) * kWg}, {1, kWg}),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<k::kDenseCalls * kCE * sizeof(bf16)>();  // 4096 B
+        const int rb = static_cast<int>(it.get_group(0));
+        const int t = static_cast<int>(it.get_group(1));
+        const int tid = static_cast<int>(it.get_local_id(1));
+        const int r0 = rb * kRowBlock + tid * 8;
+        const int live = rows - r0 > 8 ? 8 : (rows - r0 > 0 ? rows - r0 : 0);
+        const bf16 *xg = ol + static_cast<size_t>(t / tpg) * kOaK;
+        esimd::simd<float, 128> c(0.f);
+#pragma unroll 1
+        for (int gk = 0; gk < kGK; ++gk) {
+          const int8_t *blk = W8 + (static_cast<size_t>(gk) * tiles + t) * (k::kDenseCalls * kCE);
+          const esimd::simd<int8_t, 128> codes = esimd::block_load<int8_t, 128>(blk + tid * 128);
+          const esimd::simd<float, 128> wf = codes;
+          esimd::slm_block_store<bf16, 128>(static_cast<uint32_t>(tid * 128 * sizeof(bf16)), esimd::simd<bf16, 128>(wf));
+          esimd::barrier();
+          if (live > 0) {
+#pragma unroll
+            for (int cl = 0; cl < k::kDenseCalls; ++cl) {
+              const esimd::simd<bf16, kCE> bk = esimd::slm_block_load<bf16, kCE>(static_cast<uint32_t>(cl * kCE * sizeof(bf16)));
+              const int kx = gk * 128 + cl * 16;
+              esimd::simd<bf16, 128> a(bf16(0.f));
+#pragma unroll
+              for (int rr = 0; rr < 8; ++rr) {
+                if (rr < live) a.template select<16, 1>(rr * 16) = esimd::block_load<bf16, 16>(xg + static_cast<size_t>(r0 + rr) * x_ld + kx);
+              }
+              c = xmx::dpas<8, 8, float, float, bf16, bf16>(c, bk, a);
+            }
+          }
+          esimd::barrier();
+        }
+        if (live > 0) {
+          const esimd::simd<float, 16> sc = esimd::block_load<float, 16>(ws + t * 16);
+#pragma unroll
+          for (int rr = 0; rr < 8; ++rr) {
+            if (rr < live) {
+              const esimd::simd<float, 16> v = c.template select<16, 1>(rr * 16) * sc;
+              esimd::block_store<bf16, 16>(oa + static_cast<size_t>(r0 + rr) * y_ld + t * 16, esimd::simd<bf16, 16>(v));
+            }
+          }
+        }
+      });
+}
+
 }  // namespace
 
 void Model::setup_group(const l0::Loader &loader) {
@@ -55,7 +914,10 @@ void Model::setup_group(const l0::Loader &loader) {
     return;
   }
   const PromptStreamEnv pse = prompt_stream_env();
-  const bool resident = !cpu_on_ && (nc_ == 8 || opt_.pp2_tp4) && pse.on;
+  const bool resident_hw = !cpu_on_ && (nc_ == 8 || opt_.pp2_tp4);
+  const bool stream_on = pse.enabled(resident_hw);
+  const bool resident = resident_hw && stream_on;
+  const bool use_experts = pse.experts_for(resident);
   if (opt_.pp2_tp4 && !resident) {
     ls_.prompt_group = "PP2 step pipeline";
     return;
@@ -116,7 +978,7 @@ void Model::setup_group(const l0::Loader &loader) {
            (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
   };
   auto extra_picks = [&](size_t rows) {
-    return pse.experts ? 2 * bytes32(rows * K) + static_cast<size_t>(E) * 8 : 0;
+    return use_experts ? 2 * bytes32(rows * K) + static_cast<size_t>(E) * 8 : 0;
   };
   const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", opt_.pp2_tp4 ? 1024 : 4096)) / cap * cap;
   int G = 0;
@@ -133,7 +995,7 @@ void Model::setup_group(const l0::Loader &loader) {
              extra_picks(rows) + scratch(buffers(pass));
     };
     const int limit = util::env_set("XEN_DS_PROMPT_STREAM_PASS") ? pse.pass_rows : 0;
-    plan = fit_resident_prompt(want, cap, limit, budget, pse.reserve_bytes(), available, group_bytes, stream_bytes);
+    plan = fit_resident_prompt(want, cap, limit, budget, pse.stream_cap_bytes(resident_hw), available, group_bytes, stream_bytes);
     G = plan.rows;
   } else {
     const size_t one = per_row * cap + per_chunk;
@@ -147,6 +1009,7 @@ void Model::setup_group(const l0::Loader &loader) {
   }
   auto grp = std::make_unique<Group>();
   grp->rows = G, grp->chunks = G / cap;
+  GroupBatchState batch_state;
   const size_t Rg = static_cast<size_t>(G), NC = static_cast<size_t>(grp->chunks);
   size_t dev_bytes = 0, pin_bytes = 0;
   for (int c = 0; c < nc_; ++c) {
@@ -182,24 +1045,34 @@ void Model::setup_group(const l0::Loader &loader) {
     }
     P.seg = static_cast<int32_t *>(dev(NC * k::kSegRec * 4));
     P.sel.assign(NC, std::vector<k::CsaSel>(static_cast<size_t>(L)));
-    // A single allocation keeps driver rounding independent of the chunk count.
+    batch_state.sel_layer[c].assign(static_cast<size_t>(L), k::CsaSel{});
+    // Allocate selections layer-major in one buffer so batched CSA reads contiguous [G] arrays while P.sel[ch][l]
+    // keeps its exact per-chunk views with zero extra VRAM.
     int32_t *cursor = sel_bytes ? static_cast<int32_t *>(dev(NC * sel_bytes)) : nullptr;
     auto take = [&](size_t n) {
       int32_t *start = cursor;
       cursor += R32 * n;
       return start;
     };
-    for (size_t ch = 0; ch < NC; ++ch)
-      for (int l : cfg_.index_sources) {
-        if (!cfg_.owns(l)) continue;
-        k::CsaSel &sl = P.sel[ch][static_cast<size_t>(l)];
-        sl.ids = take(cs.top_k);
-        sl.n = take(1);
+    for (int l : cfg_.index_sources) {
+      if (!cfg_.owns(l)) continue;
+      k::CsaSel &sl = batch_state.sel_layer[c][static_cast<size_t>(l)];
+      sl.ids = take(NC * cs.top_k);
+      sl.n = take(NC);
+      if (l == cs.cand_src) {
+        sl.blocks = take(NC * cs.cand_blocks);
+        sl.nblocks = take(NC);
+      }
+      for (size_t ch = 0; ch < NC; ++ch) {
+        k::CsaSel &csel = P.sel[ch][static_cast<size_t>(l)];
+        csel.ids = sl.ids + ch * R32 * cs.top_k;
+        csel.n = sl.n + ch * R32;
         if (l == cs.cand_src) {
-          sl.blocks = take(cs.cand_blocks);
-          sl.nblocks = take(1);
+          csel.blocks = sl.blocks + ch * R32 * cs.cand_blocks;
+          csel.nblocks = sl.nblocks + ch * R32;
         }
       }
+    }
     if (cpu_on_) {
       P.state = static_cast<uint32_t *>(dev(4096));
       k::moe_cpu_state_init(q, P.state);
@@ -208,11 +1081,10 @@ void Model::setup_group(const l0::Loader &loader) {
     }
     q.wait();
   }
-  // The stream path (glm53's; prompt_stream.hpp, default off). Its VRAM: what the load kept out of the hot set
-  // (stream_reserve_), cut to the room above the floor that is left after the group's buffers. The ring is what is left
-  // after the stream's own buffers.
+  // The stream path (prompt_stream.hpp, default on for resident TP8/PP2 when free VRAM allows). Its VRAM: what the
+  // load kept out of the hot set (stream_reserve_), or measured free VRAM for resident packs.
   std::string stream_note;
-  if (pse.on) {
+  if (stream_on) {
     stream_note = "; stream off (no VRAM was kept for it at load)";
     double fmin = -1;
     for (int c = 0; !resident && c < nc_; ++c) {
@@ -302,7 +1174,7 @@ void Model::setup_group(const l0::Loader &loader) {
           r.seg_n = static_cast<int32_t *>(dev(64));
           r.blk = static_cast<int32_t *>(dev(z.blk * 4));
           r.blk_n = static_cast<int32_t *>(dev(64));
-          if (pse.experts) {
+          if (use_experts) {
             r.pk_slot = static_cast<int32_t *>(dev(Rg * K * 4));
             r.pk_row = static_cast<int32_t *>(dev(Rg * K * 4));
             r.pk_eo = static_cast<int32_t *>(dev(static_cast<size_t>(E) * 8));
@@ -331,18 +1203,49 @@ void Model::setup_group(const l0::Loader &loader) {
           }
           T.cold.reserve(static_cast<size_t>(E));
         }
+        size_t wire_used = 0;
         if (resident && cap == k::row_shape(cap) && !fab_.profiling() && !util::env_int_or("XEN_DS_GROUP_CHECK", 0) &&
-            !util::env_int_or("XEN_DS_PASSB_DRAIN", 0))
-          dev_bytes += grp->setup_wire(*this, ring);
+            !util::env_int_or("XEN_DS_PASSB_DRAIN", 0)) {
+          wire_used = grp->setup_wire(*this, ring);
+          dev_bytes += wire_used;
+        }
+        if (resident) {
+          PrefillBatchSpec bspec;
+          bspec.q_rank = cs.q_rank;
+          bspec.lat = k::kCsaLat;
+          bspec.hq = sets_->csa.tp_of(0).hq(cs);
+          bspec.head_group = k::kCsaHeadGroup;
+          bspec.o_rank = cs.o_rank;
+          bspec.idx_x_max = 1056;
+          bspec.idx_heads = k::kCsaIdxHeads;
+          bspec.idx_dim = k::kCsaIdxDim;
+          bspec.eng_kv_n = sets_->eng.shape.kv_n();
+          bspec.eng_emb = sets_->eng.shape.emb;
+          bspec.has_engram = !pp_ && !sets_->eng.layers.empty();
+          bspec.staged_engram = !pp_;
+          const size_t slab_room = ring > wire_used ? ring - wire_used : 0;
+          batch_state.layout = fit_prefill_batch(G, cap, slab_room, bspec);
+          if (batch_state.layout.total_bytes > 0) {
+            for (int c = 0; c < nc_; ++c) {
+              void *p = fab_.alloc(static_cast<size_t>(c), batch_state.layout.total_bytes);
+              grp->card[c].mem.push_back(p);
+              batch_state.slab[c] = static_cast<uint8_t *>(p);
+            }
+            dev_bytes += batch_state.layout.total_bytes;
+          }
+        }
         gst_.ring_bytes = 2 * static_cast<size_t>(slots) * grp->stride;
         char b[520];
         std::snprintf(b, sizeof b, "; stream on: ring 2 x %d blobs of %.2f MiB per card (%.1f MiB; stream VRAM %.1f MiB of the %.2f GiB kept from the hot set), pass %d rows (%s), copies on the %s, "
                       "a layer streams when its cold pairs >= %.1f x its cold experts%s", slots, static_cast<double>(grp->stride) / 1048576.0,
                       static_cast<double>(gst_.ring_bytes) / 1048576.0, static_cast<double>(dev_bytes - dev0) / 1048576.0, static_cast<double>(stream_reserve_) / 1073741824.0, PR,
-                      pse.experts ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio,
+                      use_experts ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio,
                       grp->rehot ? ", hot tables rebuilt at each group call (live exchange)" : "");
-        stream_note = resident ? "; stream on (resident experts, grouped XMX), pass " + std::to_string(PR) + " rows, reduction capacity " +
-                                 std::to_string(grp->fold * k::kPairRows) + " rows" : b;
+        stream_note = resident ? "; stream on (resident experts, grouped XMX), pass " + std::to_string(PR) +
+                                 " rows, csa batch " + std::to_string(batch_state.layout.csa_rows) +
+                                 ", engram batch " + std::to_string(batch_state.layout.eng_rows) +
+                                 ", reduction capacity " + std::to_string(grp->fold * k::kPairRows) + " rows"
+                               : b;
       }
     }
     char hb[160];
@@ -370,6 +1273,10 @@ void Model::setup_group(const l0::Loader &loader) {
   pin_bytes += seg_bytes;
   gst_.dev_bytes = dev_bytes, gst_.pinned_bytes = pin_bytes;
   group_rows_ = G;
+  {
+    std::lock_guard<std::mutex> lk(g_batch_mu);
+    g_batch_state[grp.get()] = std::move(batch_state);
+  }
   group_ = std::move(grp);
   char b[256];
   std::snprintf(b, sizeof b, "on: %d rows (%d steps of %d), VRAM %zu bytes per card (group cap %.0f MiB), pinned host %zu bytes%s", G, G / cap, cap,
@@ -380,6 +1287,10 @@ void Model::setup_group(const l0::Loader &loader) {
 
 void Model::release_group() {
   if (!group_) return;
+  {
+    std::lock_guard<std::mutex> lk(g_batch_mu);
+    g_batch_state.erase(group_.get());
+  }
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   for (auto &P : group_->card) {
     if (P.eng_queue) P.eng_queue->wait();
@@ -512,6 +1423,7 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
     bool &f;
     ~InPrompt() { f = false; }
   } in_prompt{in_prompt_};
+  PromptScope pscope(this, pos_[slot] + n);
   if (pp_ && group_rows_) return pipeline_groups(tokens, n, all_heads, each, slot);
   if (pp_) return pipeline_step(tokens, n, &slot, false, true, all_heads, each);
   if (group_) {
@@ -534,6 +1446,7 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
 
 void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (!group_) throw std::logic_error("deepseek41 model: prefill_group without the prompt group pass");
+  PromptScope pscope(this, pos_[slot] + n);
   if (pp_) {
     if (n < 1 || n > group_rows_) throw std::invalid_argument("deepseek41 PP2: invalid group length");
     return pipeline_groups(tokens, n, all_heads, each, slot);
@@ -629,7 +1542,19 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   const int chk = env_int("XEN_DS_GROUP_CHECK", resident ? 0 : nc_ >= 4 ? 2 : 1);
   const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !resident && nc_ >= 4 ? 1 : 0) != 0;
   const bool parallel = resident && NC > 1 && chk == 0 && !drain_b && cap == k::row_shape(cap);
-  const auto sum = PromptSum::plan(n, G.fold);
+  GroupBatchState *bstate = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_batch_mu);
+    if (auto it = g_batch_state.find(&G); it != g_batch_state.end()) bstate = &it->second;
+  }
+  int last_state_layer = -1;
+  for (int kv_l : cfg_.kv_sources) last_state_layer = std::max(last_state_layer, kv_l);
+  for (int eng_l : cfg_.engram.layers) last_state_layer = std::max(last_state_layer, eng_l);
+  const int64_t prompt_end = active_prompt_end(this, project ? pos0 + n : 0);
+  const int spark_tail = (head_->spark || dspark_) ? DSpark::feature_rows : 0;
+  const PromptSkipPlan skip = PromptSkipPlan::make(
+      cfg_.layers, last_state_layer, cfg_.window, prompt_end, all_heads, cfg_.owns(cfg_.layers - 1), spark_tail);
+  bool skip_used_parallel = false;
   if (parallel) {
     hs.rows_cap = n;
     if (k::mhc_part_floats(hs) > static_cast<size_t>(n) * H)
@@ -676,30 +1601,61 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     if (m < 0) throw std::logic_error("deepseek41 model: every layer is MoE (Config::moe_slot)");
     // pass A
     auto t0 = std::chrono::steady_clock::now();
-    auto attention_input = [&](int c, int ch) {
-      const int rows = parallel ? n : rows_of(ch);
+    auto attention_input_range = [&](int c, int r0, int rows) {
       auto &q = fab_.compute(c);
       Card &K = *cards_[c];
       const auto &scratch = parallel ? G.st[c].hsc : K.hsc;
-      bf16 *res = res_of(c, ch);
-      k::MhcMix *mix = mix_of(c, ch);
+      bf16 *res = G.card[c].res + static_cast<size_t>(r0) * W;
+      bf16 *x = G.card[c].x + static_cast<size_t>(r0) * H;
+      bf16 *y = G.card[c].y + static_cast<size_t>(r0) * H;
+      k::MhcMix *mix = G.card[c].mix + static_cast<size_t>(r0);
       const k::MhcMix *prev = l == 0 ? nullptr : mix;
       if (ei >= 0) {
-        if (l > 0) k::mhc_post(q, hs, rows, res, y_of(c, ch), mix);
-        auto esc = K.esc;
+        if (l > 0) k::mhc_post(q, hs, rows, res, y, mix);
         auto *staged = G.card[c].eng;
-        if (staged && ch == 0) q.ext_oneapi_submit_barrier({uploaded[ei][c]});
-        for (int i = ch; i < (parallel ? NC : ch + 1); ++i) {
-          const size_t off = static_cast<size_t>(i) * cap * kEngramDim;
-          if (staged) esc.emb = staged + ei * eng_dev_stride + off;
-          const auto *host = reinterpret_cast<const bf16 *>(G.eng + ei * eng_host_stride + off);
-          k::engram_add(q, S.eng.shape, rows_of(i), staged ? nullptr : host, S.eng.w[c][ei], esc, res_of(c, i));
+        if (staged && r0 == 0) q.ext_oneapi_submit_barrier({uploaded[ei][c]});
+        const bool can_batch_eng = parallel && bstate && bstate->slab[c] && bstate->layout.eng_rows > cap && rows > cap;
+        if (can_batch_eng) {
+          const int eb_cap = bstate->layout.eng_rows;
+          float *kv_buf = reinterpret_cast<float *>(bstate->slab[c] + bstate->layout.eng_kv_off);
+          bf16 *emb_buf = reinterpret_cast<bf16 *>(bstate->slab[c] + bstate->layout.eng_emb_off);
+          const int KV = S.eng.shape.kv_n();
+          for (int off_r = 0; off_r < rows; off_r += eb_cap) {
+            const int eb = std::min(eb_cap, rows - off_r);
+            const size_t row_abs = static_cast<size_t>(r0 + off_r);
+            const size_t eoff = row_abs * kEngramDim;
+            const bf16 *emb_src = nullptr;
+            if (staged) {
+              emb_src = staged + ei * eng_dev_stride + eoff;
+            } else {
+              const auto *host = reinterpret_cast<const bf16 *>(G.eng + ei * eng_host_stride + eoff);
+              q.memcpy(emb_buf, host, static_cast<size_t>(eb) * kEngramDim * sizeof(bf16));
+              emb_src = emb_buf;
+            }
+            k::pf_dense(q, eb, S.eng.w[c][ei].kv, emb_src, kEngramDim, k::PfOut{kv_buf, nullptr, KV});
+            engram_gate_batch(q, S.eng.shape, eb, kv_buf, S.eng.w[c][ei].gate,
+                              G.card[c].res + row_abs * W);
+          }
+        } else {
+          auto esc = K.esc;
+          for (int off_r = 0; off_r < rows; off_r += cap) {
+            const int cnt = std::min(cap, rows - off_r);
+            const size_t row_abs = static_cast<size_t>(r0 + off_r);
+            const size_t eoff = row_abs * kEngramDim;
+            if (staged) esc.emb = staged + ei * eng_dev_stride + eoff;
+            const auto *host = reinterpret_cast<const bf16 *>(G.eng + ei * eng_host_stride + eoff);
+            k::engram_add(q, S.eng.shape, cnt, staged ? nullptr : host, S.eng.w[c][ei], esc,
+                          G.card[c].res + row_abs * W);
+          }
         }
       }
       if (l == cfg_.first_layer || ei >= 0)
-        k::mhc_pre(q, hs, rows, res, S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x_of(c, ch), mix, prev);
+        k::mhc_pre(q, hs, rows, res, S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x, mix, prev);
       else
-        k::mhc_post_pre(q, hs, rows, res, y_of(c, ch), S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x_of(c, ch), mix, prev);
+        k::mhc_post_pre(q, hs, rows, res, y, S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x, mix, prev);
+    };
+    auto attention_input = [&](int c, int ch) {
+      attention_input_range(c, ch * cap, parallel ? n : rows_of(ch));
     };
     auto attention = [&](int c, int ch, int parity, float *partial) {
       const int rows = rows_of(ch);
@@ -713,15 +1669,149 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       K.submit_attention(q, cfg_, S.csa, c, l, rows, bound, x_of(c, ch), y_of(c, ch),
                          G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0, parity, partial);
     };
-    auto ffn_input = [&](int c, int ch) {
-      const int rows = parallel ? n : rows_of(ch);
+    auto batched_kv_store_only = [&](int c, int r0, int rows) {
+      auto &q = fab_.compute(c);
+      Card &K = *cards_[c];
+      const auto &cs = S.csa.shape;
+      const auto &role = cs.layers[ls];
+      const auto &iw = S.csa.iw[c][ls];
+      const int bcap = bstate->layout.csa_rows;
+      float *yx_buf = reinterpret_cast<float *>(bstate->slab[c] + bstate->layout.yx_off);
+      for (int off = 0; off < rows; off += bcap) {
+        const int B = std::min(bcap, rows - off);
+        const int g_row = r0 + off;
+        const bf16 *x_in = G.card[c].x + static_cast<size_t>(g_row) * H;
+        k::pf_dense(q, B, iw.x, x_in, H, k::PfOut{yx_buf, nullptr, iw.x.n});
+        csa_store_batch(q, cs, role.ratio, B, static_cast<int>(pos0 + g_row), slot, iw, K.kv[ls], yx_buf);
+      }
+    };
+    auto batched_csa_range = [&](int c, int prep_start, int out_start, float *yf_base) {
+      auto &q = fab_.compute(c);
+      Card &K = *cards_[c];
+      const auto &cs = S.csa.shape;
+      const auto &role = cs.layers[ls];
+      const auto &w = S.csa.w[c][ls];
+      const int hq = S.csa.tp_of(c).hq(cs), hgn = hq / kCsaG;
+      const int QR = cs.q_rank;
+      const bool comp = role.ratio > 0;
+      const bool is_kv = cfg_.is_kv_source(l);
+      const bool is_idx = cfg_.is_index_source(l);
+      const int cand_l = cs.cand_src;
+      const int bcap = bstate->layout.csa_rows;
+      uint8_t *slab = bstate->slab[c];
+      bf16 *qr_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.qr_off);
+      bf16 *win_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.win_off);
+      float *ya_buf = reinterpret_cast<float *>(slab + bstate->layout.ya_off);
+      float *yx_buf = reinterpret_cast<float *>(slab + bstate->layout.yx_off);
+      float *yiq_buf = reinterpret_cast<float *>(slab + bstate->layout.yiq_off);
+      float *yq_buf = reinterpret_cast<float *>(slab + bstate->layout.yq_off);
+      bf16 *ol_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.ol_off);
+      bf16 *oa_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.oa_off);
+
+      for (int b0 = prep_start; b0 < n; b0 += bcap) {
+        const int B = std::min(bcap, n - b0);
+        const int pos_base = static_cast<int>(pos0 + b0);
+        const int out_local0 = std::clamp(out_start - b0, 0, B);
+        const int B_out = B - out_local0;
+        const int g_out0 = b0 + out_local0;
+        const int pos_out_base = static_cast<int>(pos0 + g_out0);
+        const bf16 *x_b = G.card[c].x + static_cast<size_t>(b0) * H;
+
+        // 1. Batched Wa projection + q_norm -> qr_buf, kv_norm + RoPE -> win_buf.
+        k::pf_dense(q, B, w.a, x_b, H, k::PfOut{ya_buf, nullptr, QR + kCsaL});
+        csa_prep_batch(q, cs, B, pos_base, w, ya_buf, qr_buf, win_buf);
+
+        // 2. Batched compressor (kv source) and indexer (index source).
+        const int64_t bound = pos0 + static_cast<int64_t>(b0) + B;
+        const bool reuse = comp && cand_l >= 0 && role.topk_src > cand_l &&
+                           cs.layers[cand_l].ratio == role.ratio && bound / role.ratio <= cs.top_k;
+        const bool need_idx = is_idx && !reuse && B_out > 0;
+        if (is_kv || need_idx) {
+          const auto &iw = S.csa.iw[c][ls];
+          const int nv_bound = static_cast<int>(bound / role.ratio);
+          const bool scored = need_idx && nv_bound > k::kCsaTopK;
+          if (is_kv) {
+            k::pf_dense(q, B, iw.x, x_b, H, k::PfOut{yx_buf, nullptr, iw.x.n});
+            csa_store_batch(q, cs, role.ratio, B, pos_base, slot, iw, K.kv[ls], yx_buf);
+          } else if (scored) {
+            k::pf_dense(q, B_out, iw.x, x_b + static_cast<size_t>(out_local0) * H, H, k::PfOut{yx_buf, nullptr, iw.x.n});
+          }
+          if (need_idx) {
+            const bool is_cand_src = l == cand_l;
+            const bool is_cand_use = cand_l >= 0 && cand_l < l;
+            const k::CsaSel &out_sel = bstate->sel_layer[c][ls];
+            const k::CsaSel *cand_sel = is_cand_use ? &bstate->sel_layer[c][static_cast<size_t>(cand_l)] : nullptr;
+            if (!scored) {
+              csa_prefix_sel(q, B_out, pos_out_base, role.ratio, cs.top_k, is_cand_src, cs.cand_blocks, g_out0, out_sel);
+            } else {
+              k::pf_dense(q, B_out, iw.iqb, qr_buf + static_cast<size_t>(out_local0) * QR, QR,
+                          k::PfOut{yiq_buf, nullptr, kCsaIH * kCsaID});
+              const int xw = is_kv ? (role.ratio == 2 ? 2 * kCsaL : kCsaL) : 0;
+              const int sel_bound = is_cand_use ? std::min(nv_bound, cs.cand_blocks * kCsaBS) : nv_bound;
+              const bool chunked = sel_bound > kCsaDirectMax;
+              const float *yx_out = is_kv ? (yx_buf + static_cast<size_t>(out_local0) * iw.x.n) : yx_buf;
+              for (int s0 = 0; s0 < B_out; s0 += k::kStepRows32) {
+                const int sb = std::min(k::kStepRows32, B_out - s0);
+                csa_score_sub_esimd(q, role.ratio, sb, pos_out_base + s0, slot, iw.x.n, xw, sel_bound, cs.cand_blocks,
+                                    yx_out + static_cast<size_t>(s0) * iw.x.n,
+                                    yiq_buf + static_cast<size_t>(s0) * kCsaIH * kCsaID,
+                                    iw.rope, K.kv[static_cast<size_t>(role.kv_src)], cand_sel, g_out0 + s0, K.isc);
+                if (!chunked || is_cand_src) {
+                  csa_select_sub(q, role.ratio, sb, pos_out_base + s0, !chunked, is_cand_src, cs.cand_blocks,
+                                 g_out0 + s0, out_sel, cand_sel, K.isc);
+                }
+                if (chunked) {
+                  k::QsaScratch qs;
+                  qs.cand_key = K.isc.cand_key;
+                  qs.cand_id = K.isc.cand_id;
+                  qs.cand_n = K.isc.cand_n;
+                  qs.sel = out_sel.ids + static_cast<size_t>(g_out0 + s0) * cs.top_k;
+                  qs.sel_n = out_sel.n + (g_out0 + s0);
+                  k::qsa_select(q, sb, K.isc.score, K.isc.score_stride, K.isc.cnt, sel_bound, qs);
+                }
+              }
+            }
+          }
+        }
+
+        // 3. Batched Wqb + single-pass online-softmax attention + batched Woa + batched Wob -> yf_base.
+        if (B_out > 0) {
+          k::pf_dense(q, B_out, w.qb, qr_buf + static_cast<size_t>(out_local0) * QR, QR,
+                      k::PfOut{yq_buf, nullptr, hq * kCsaL});
+          const k::CsaKv *src_kv = comp ? &K.kv[static_cast<size_t>(role.kv_src)] : nullptr;
+          const k::CsaSel *src_sel = comp ? &bstate->sel_layer[c][static_cast<size_t>(reuse ? cand_l : role.topk_src)] : nullptr;
+          csa_attn_online_esimd(q, cs, hq, c, comp, B_out, pos_out_base, pos_base, slot, w,
+                                K.win[ls].rows, win_buf, src_kv, src_sel, g_out0, yq_buf, ol_buf);
+          if (hgn == 1) {
+            k::pf_dense(q, B_out, w.oa, ol_buf, hq * kCsaL, k::PfOut{nullptr, oa_buf, w.oa.n});
+          } else {
+            csa_woa_batch_esimd(q, B_out, w.oa, cs.o_rank, ol_buf, hq * kCsaL, oa_buf);
+          }
+          k::pf_dense(q, B_out, w.ob, oa_buf, w.oa.n,
+                      k::PfOut{yf_base + static_cast<size_t>(g_out0) * H, nullptr, H});
+        }
+
+        // 4. Commit the newest <= 160 window rows into the persistent slot ring after attention read old positions.
+        csa_win_commit(q, B, pos_base, slot, win_buf, K.win[ls].rows);
+      }
+    };
+    auto ffn_input_range = [&](int c, int r0, int rows) {
       const size_t cs = static_cast<size_t>(c);
       auto &q = fab_.compute(cs);
       Card &K = *cards_[cs];
       const auto &scratch = parallel ? G.st[c].hsc : K.hsc;
-      k::mhc_post_pre(q, hs, rows, res_of(c, ch), y_of(c, ch), S.mhc.ffn[cs][ls], scratch, S.mhc.ffn_norm[cs][ls],
-                      x_of(c, ch), mix_of(c, ch), mix_of(c, ch));
+      k::mhc_post_pre(q, hs, rows, G.card[c].res + static_cast<size_t>(r0) * W,
+                      G.card[c].y + static_cast<size_t>(r0) * H, S.mhc.ffn[cs][ls], scratch,
+                      S.mhc.ffn_norm[cs][ls], G.card[c].x + static_cast<size_t>(r0) * H,
+                      G.card[c].mix + static_cast<size_t>(r0), G.card[c].mix + static_cast<size_t>(r0));
+    };
+    auto ffn_input = [&](int c, int ch) {
+      const int rows = parallel ? n : rows_of(ch);
+      ffn_input_range(c, ch * cap, rows);
       if (!cpu_on_) return;
+      const size_t cs = static_cast<size_t>(c);
+      auto &q = fab_.compute(cs);
+      Card &K = *cards_[cs];
       // In-order queue: the route and its optional picks finish before
       // the next chunk writes the record. Only mail and x outlive pass A.
       k::MoeScratch sc = K.msc;
@@ -738,30 +1828,63 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       }
     };
     if (parallel) {
-      // Submit both passes on one thread per card. In-order queues keep the
-      // 32-row CSA window intact and let attention and MoE reuse yf. The two
-      // sums consume an even number of slots, leaving pair_parity_ unchanged.
+      const bool can_batch_csa = bstate && bstate->slab[0] && bstate->layout.csa_rows >= cap;
+      const bool use_skip = skip.active && can_batch_csa;
+      const int prep0 = use_skip ? skip.prep_row0(l, pos0, n) : 0;
+      const int win0 = use_skip ? skip.win_prep_row0(l, pos0, n) : 0;
+      const int out0 = use_skip ? skip.out_row0(l, pos0, n) : 0;
+      if (use_skip) skip_used_parallel = true;
+      if (prep0 >= n) break;
+      const int active_out = n - out0;
+      const auto active_sum = active_out > 0 ? PromptSum::plan(active_out, G.fold) : PromptSum{1, 0, 0};
+      // Submit both passes on one thread per card. Batched CSA processes up to 1,024 rows per chunk without
+      // 32-row weight reloads, and Layer-20 Prompt-Skip trims trailing work outside the exact causal cone.
       each_card(nc_, [&](int c) {
         auto &q = fab_.compute(c);
         auto &T = G.st[c];
         auto reduce = [&](int pass) {
-          const auto &wire = sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
-          const int width = sum.fold * H;
-          for (int i = 0; i < sum.calls; ++i) {
-            const size_t off = static_cast<size_t>(sum.start(i)) * width;
-            const int parity = sum.slot(pair_parity_, pass, i);
-            k::pair_reduce(q, sum.start(i + 1) - sum.start(i), width, T.yf + off, &wire, parity, G.card[c].y + off);
+          const auto &wire = active_sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
+          const int width = active_sum.fold * H;
+          float *src_base = T.yf + static_cast<size_t>(out0) * H;
+          bf16 *dst_base = G.card[c].y + static_cast<size_t>(out0) * H;
+          for (int i = 0; i < active_sum.calls; ++i) {
+            const size_t off = static_cast<size_t>(active_sum.start(i)) * width;
+            const int parity = active_sum.slot(pair_parity_, pass, i);
+            k::pair_reduce(q, active_sum.start(i + 1) - active_sum.start(i), width, src_base + off, &wire, parity, dst_base + off);
           }
         };
-        attention_input(c, 0);
-        for (int ch = 0; ch < NC; ++ch) attention(c, ch, 0, T.yf + static_cast<size_t>(ch) * cap * H);
+        attention_input_range(c, prep0, n - prep0);
+        if (head_->spark && l >= DSpark::first_layer)
+          head_->spark->capture(c, l - DSpark::first_layer, n - prep0, static_cast<int>(pos0 + prep0), nullptr,
+                                G.card[c].res + static_cast<size_t>(prep0) * W);
+        if (dspark_ && c == 0 && l >= DSpark::first_layer)
+          capture(l, n - prep0, static_cast<int>(pos0 + prep0), G.card[c].res + static_cast<size_t>(prep0) * W);
+        if (use_skip && l == last_state_layer && win0 >= n && out0 >= n) {
+          if (cfg_.is_kv_source(l)) batched_kv_store_only(c, 0, n);
+          if (c == 0) ta += ms_since(t0);
+          return;
+        }
+        if (can_batch_csa) {
+          if (use_skip && l == last_state_layer && win0 > 0 && cfg_.is_kv_source(l))
+            batched_kv_store_only(c, 0, win0);
+          const int csa_start = (use_skip && l == last_state_layer) ? win0 : prep0;
+          batched_csa_range(c, csa_start, out0, T.yf);
+        } else {
+          for (int ch = 0; ch < NC; ++ch) attention(c, ch, 0, T.yf + static_cast<size_t>(ch) * cap * H);
+        }
+        if (active_out <= 0) {
+          if (c == 0) ta += ms_since(t0);
+          return;
+        }
         reduce(0);
-        ffn_input(c, 0);
+        ffn_input_range(c, out0, active_out);
         const auto &w = S.moe.w[c][m];
         const auto shape = S.moe.shape_of(c);
-        k::moe_rows_route(q, shape, 0, n, G.card[c].x, w, T.rsc, false);
+        const bf16 *x_out = G.card[c].x + static_cast<size_t>(out0) * H;
+        k::moe_rows_route(q, shape, 0, active_out, x_out, w, T.rsc, false);
         const auto stream = std::chrono::steady_clock::now();
-        k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
+        k::moe_rows_picks(q, shape, active_out, std::min(active_out, G.pass_rows), x_out, T.ids, T.topw, w, T.rsc,
+                          T.yf + static_cast<size_t>(out0) * H, false, T.sg);
         const auto pass_b = std::chrono::steady_clock::now();
         reduce(1);
         if (c == 0) {
@@ -773,6 +1896,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         }
       });
       ++gst_.stream_layers;
+      if (active_out <= 0) break;
       continue;
     }
     pair_parity_ = prefill_chunks(nc_, NC, pair_parity_, [&](int c, int ch, int parity) {
@@ -871,25 +1995,44 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
     cpu_timeout_check();
   }
-  for (int ch = all_heads ? 0 : NC - 1; project && ch < NC; ++ch) {
-    const int rows = rows_of(ch);
+  if (project && !all_heads && skip_used_parallel) {
+    // Layer-20 Prompt-Skip computed the final layer's attention and FFN for the final token (row n - 1) only.
+    const size_t last_r = static_cast<size_t>(n - 1);
     std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
-      q.memcpy(head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
-      k::mhc_post(q, hs, rows, head_->res(c), y_of(c, ch), mix_of(c, ch));
-      prev[static_cast<size_t>(c)] = mix_of(c, ch);  // F_39
+      q.memcpy(head_->res(c), G.card[c].res + last_r * W, W * 2);
+      k::mhc_post(q, hs, 1, head_->res(c), G.card[c].y + last_r * H, G.card[c].mix + last_r);
+      prev[static_cast<size_t>(c)] = G.card[c].mix + last_r;  // F_39
     }
-    head_->final_norm(rows, hs, prev.data());
-    head_->lm_pick(rows);
-    if (ch != NC - 1) head_->wait();
-    if (ch == NC - 1) {  // the checks of a step, once per call
-      const uint32_t e = check_queues(true);
-      for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
-      cpu_timeout_check();
-      if (e) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
+    head_->final_norm(1, hs, prev.data());
+    head_->lm_pick(1);
+    const uint32_t e = check_queues(true);
+    for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
+    cpu_timeout_check();
+    if (e) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
+    if (each) each(n - 1, 1);
+  } else {
+    for (int ch = all_heads ? 0 : NC - 1; project && ch < NC; ++ch) {
+      const int rows = rows_of(ch);
+      std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
+      for (int c = 0; c < nc_; ++c) {
+        auto &q = fab_.compute(static_cast<size_t>(c));
+        q.memcpy(head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
+        k::mhc_post(q, hs, rows, head_->res(c), y_of(c, ch), mix_of(c, ch));
+        prev[static_cast<size_t>(c)] = mix_of(c, ch);  // F_39
+      }
+      head_->final_norm(rows, hs, prev.data());
+      head_->lm_pick(rows);
+      if (ch != NC - 1) head_->wait();
+      if (ch == NC - 1) {  // the checks of a step, once per call
+        const uint32_t e = check_queues(true);
+        for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
+        cpu_timeout_check();
+        if (e) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
+      }
+      if (each) each(ch * cap, rows);
     }
-    if (each) each(ch * cap, rows);
   }
   pos_[slot] += n;
   // hit counts: the group's own (every pick of a pass A list is cold)

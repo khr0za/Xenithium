@@ -1,11 +1,11 @@
-// Xenithium · deepseek41: the switches of the prompt group's stream path (as glm53's, model_group.cpp). All off by
-// default: with none set, the stream path takes no VRAM from the hot set and the group computes the cold experts on the
-// CPU pool.
-//   XEN_DS_PROMPT_STREAM=1          the stream path: in a group layer with enough cold pairs, the cold experts go through
-//                                   a VRAM ring to the card (moe_rows_picks), not to the CPU pool
+// Xenithium · deepseek41: the switches and planners of the prompt group's stream path (model_group.cpp).
+//   XEN_DS_PROMPT_STREAM            unset: on by default for fully resident PP2/TP8 when free VRAM allows, off for
+//                                   cold-tier loads (no hot-set VRAM reserved). 1: also enables cold expert ring
+//                                   streaming (moe_rows_picks). 0: disables both resident and cold streaming.
 //   XEN_DS_PROMPT_STREAM_MIB        VRAM per card for the ring and the stream's buffers (default 1536); taken out of the
-//                                   hot-set budget at load
-//   XEN_DS_PROMPT_STREAM_EXPERTS=1  expert passes (one sort of a call's picks), else row passes
+//                                   hot-set budget at load when XEN_DS_PROMPT_STREAM=1
+//   XEN_DS_PROMPT_STREAM_EXPERTS    expert passes (one sort of a call's picks), else row passes; defaults on for
+//                                   resident grouped XMX unless explicitly set to 0
 //   XEN_DS_PROMPT_STREAM_OVERLAP=1  the ring copies on the copy engine, else on the compute queue
 //   XEN_DS_PROMPT_STREAM_XCHG=1     the stream path stays on with the live expert exchange (the hot tables are rebuilt at
 //                                   each group call); without it the exchange turns the stream path off
@@ -44,19 +44,182 @@ ResidentPrompt fit_resident_prompt(int target, int step, int pass_limit, size_t 
   return {};
 }
 
+// Batched CSA / Engram prefill chunk caps and shared scratch slab layout (256-byte aligned sub-buffers).
+// CSA phases and Engram execute sequentially on each card's in-order queue and share one slab.
+inline constexpr int kPrefillCsaMaxBatch = 1024;
+inline constexpr int kPrefillEngramMaxBatch = 1024;
+
+inline constexpr size_t prefill_align256(size_t bytes) { return (bytes + 255u) & ~size_t{255}; }
+
+struct PrefillBatchLayout {
+  int csa_rows = 0;
+  int eng_rows = 0;
+  size_t total_bytes = 0;
+  size_t qr_off = 0, win_off = 0, ya_off = 0;
+  size_t yx_off = 0, yiq_off = 0;
+  size_t yq_off = 0, ol_off = 0, oa_off = 0;
+  size_t eng_kv_off = 0, eng_emb_off = 0;
+};
+
+struct PrefillBatchSpec {
+  int q_rank = 1280;
+  int lat = 512;
+  int hq = 8;           // this card's attention heads (8 on TP8, 16 on TP4, 32 on TP2)
+  int head_group = 8;
+  int o_rank = 1024;
+  int idx_x_max = 1056; // max csa_index_x_rows (512 + 512 + 32)
+  int idx_heads = 32;
+  int idx_dim = 128;
+  int eng_kv_n = 25600; // (4 + 1) * 5120
+  int eng_emb = 6144;
+  bool has_engram = true;
+  bool staged_engram = true;
+};
+
+inline PrefillBatchLayout plan_prefill_batch(int csa_rows, int eng_rows, const PrefillBatchSpec &sp) {
+  PrefillBatchLayout L;
+  L.csa_rows = csa_rows;
+  L.eng_rows = sp.has_engram ? eng_rows : 0;
+  size_t csa_peak = 0;
+  if (L.csa_rows > 0) {
+    const size_t R = static_cast<size_t>(L.csa_rows);
+    const int hgn = sp.hq / sp.head_group;
+    L.qr_off = 0;
+    const size_t qr_end = prefill_align256(R * static_cast<size_t>(sp.q_rank) * 2u);
+    L.win_off = qr_end;
+    const size_t base = qr_end + prefill_align256(R * static_cast<size_t>(sp.lat) * 2u);
+    // Prep phase: ya lives past qr + win.
+    L.ya_off = base;
+    const size_t prep_end = base + prefill_align256(R * static_cast<size_t>(sp.q_rank + sp.lat) * 4u);
+    // Index phase: yx + yiq live past qr + win (ya is dead).
+    L.yx_off = base;
+    const size_t yx_end = base + prefill_align256(R * static_cast<size_t>(sp.idx_x_max) * 4u);
+    L.yiq_off = yx_end;
+    const size_t idx_end = yx_end + prefill_align256(R * static_cast<size_t>(sp.idx_heads * sp.idx_dim) * 4u);
+    // Decode phase: yq + ol live past qr + win; after attention, qr + win + yq are dead so oa reuses offset 0.
+    L.yq_off = base;
+    const size_t yq_end = base + prefill_align256(R * static_cast<size_t>(sp.hq * sp.lat) * 4u);
+    L.ol_off = yq_end;
+    const size_t dec_end = yq_end + prefill_align256(R * static_cast<size_t>(sp.hq * sp.lat) * 2u);
+    const size_t oa_bytes = prefill_align256(R * static_cast<size_t>(hgn * sp.o_rank) * 2u);
+    L.oa_off = oa_bytes <= L.ol_off ? 0 : dec_end;
+    const size_t out_end = L.oa_off == 0 ? dec_end : dec_end + oa_bytes;
+    csa_peak = std::max({prep_end, idx_end, out_end});
+  }
+  size_t eng_peak = 0;
+  if (L.eng_rows > 0) {
+    const size_t Re = static_cast<size_t>(L.eng_rows);
+    L.eng_kv_off = 0;
+    const size_t kv_end = prefill_align256(Re * static_cast<size_t>(sp.eng_kv_n) * 4u);
+    L.eng_emb_off = kv_end;
+    eng_peak = sp.staged_engram ? kv_end : kv_end + prefill_align256(Re * static_cast<size_t>(sp.eng_emb) * 2u);
+  }
+  L.total_bytes = std::max(csa_peak, eng_peak);
+  return L;
+}
+
+// Pick the largest batched CSA and Engram chunk sizes (multiples of `step`, capped at 1,024 and `group_rows`)
+// whose shared scratch slab fits within `room_bytes`.
+inline PrefillBatchLayout fit_prefill_batch(int group_rows, int step, size_t room_bytes, const PrefillBatchSpec &sp) {
+  auto cap_mult = [&](int max_rows) {
+    const int lim = std::min(group_rows, max_rows);
+    return lim >= step ? (lim / step) * step : 0;
+  };
+  int csa = cap_mult(kPrefillCsaMaxBatch);
+  int eng = sp.has_engram ? cap_mult(kPrefillEngramMaxBatch) : 0;
+  // First fit CSA batch size (40 layers benefit most); then fit Engram up to the remaining slab budget.
+  PrefillBatchSpec csa_only = sp;
+  csa_only.has_engram = false;
+  while (csa > 0 && plan_prefill_batch(csa, 0, csa_only).total_bytes > room_bytes) csa = (csa / 2 / step) * step;
+  while (eng > 0 && plan_prefill_batch(csa, eng, sp).total_bytes > room_bytes) eng = (eng / 2 / step) * step;
+  return plan_prefill_batch(csa, eng, sp);
+}
+
+// Exact causal-cone prompt skip after the last persistent KV/Engram state layer (layer 20 in DeepSeek-V4.1).
+// Layers after `last_kv_layer` have only a `window`-token sliding window (128), so tokens before the backward
+// receptive field of the prompt tail never affect the final token, DSpark taps, or any later decode/prefill call.
+struct PromptSkipPlan {
+  bool active = false;
+  int layers = 0;
+  int last_kv_layer = -1;
+  int window = 128;
+  int tail_keep = 128;
+  int64_t prompt_end = 0;
+
+  static PromptSkipPlan make(int total_layers, int last_kv, int win, int64_t end_pos, bool all_heads,
+                             bool owns_final_layer, int min_tail_in = 0) {
+    PromptSkipPlan p;
+    p.layers = total_layers;
+    p.last_kv_layer = last_kv;
+    p.window = win;
+    p.tail_keep = std::max(win, min_tail_in);
+    p.prompt_end = end_pos;
+    p.active = !all_heads && owns_final_layer && last_kv >= 0 && last_kv < total_layers && end_pos > 0 && win >= 1;
+    return p;
+  }
+
+  // Earliest absolute position whose input residual (mHC attn pre) is needed at layer `l`.
+  int64_t in_start(int l) const {
+    if (!active || l <= last_kv_layer) return 0;
+    const int steps_from_end = (layers - 1) - l;
+    const int64_t span = static_cast<int64_t>(tail_keep) + static_cast<int64_t>(steps_from_end) * static_cast<int64_t>(window - 1);
+    return std::max<int64_t>(0, prompt_end - span);
+  }
+
+  // Earliest absolute position whose output (after layer `l` attention + FFN) is needed by later layers or head.
+  int64_t out_start(int l) const {
+    if (!active || l < last_kv_layer) return 0;
+    if (l >= layers - 1) return std::max<int64_t>(0, prompt_end - 1);
+    return in_start(l + 1);
+  }
+
+  // Earliest absolute position whose local sliding-window row (csa_prep -> win[l]) is needed at layer `l`.
+  // At last_kv_layer, compressed KV is still written for all rows [0, prompt_end), while win[last_kv_layer] is only
+  // needed for out_start(last_kv_layer)'s window and the prompt tail's decode window.
+  int64_t win_prep_start(int l) const {
+    if (!active || l < last_kv_layer) return 0;
+    if (l > last_kv_layer) return in_start(l);
+    const int64_t for_attn = out_start(l) - static_cast<int64_t>(window - 1);
+    const int64_t for_tail = prompt_end - static_cast<int64_t>(window);
+    return std::max<int64_t>(0, std::min(for_attn, for_tail));
+  }
+
+  int prep_row0(int l, int64_t pos0, int n) const { return clamp_row(in_start(l), pos0, n); }
+  int win_prep_row0(int l, int64_t pos0, int n) const { return clamp_row(win_prep_start(l), pos0, n); }
+  int out_row0(int l, int64_t pos0, int n) const { return clamp_row(out_start(l), pos0, n); }
+
+ private:
+  static int clamp_row(int64_t abs_start, int64_t pos0, int n) {
+    if (abs_start <= pos0) return 0;
+    if (abs_start >= pos0 + n) return n;
+    return static_cast<int>(abs_start - pos0);
+  }
+};
+
 struct PromptStreamEnv {
   bool on = false, experts = false, overlap = false, xchg = false;
+  bool auto_resident = false;
+  bool experts_explicit = false;
   int pass_rows = 512;
   double ratio = 12.0;
   int64_t mib = 1536;
-  // The VRAM per card that the load takes out of the hot-set budget for the stream (0 when the stream is off)
+  // Cold-tier VRAM per card taken out of the hot-set budget at load (0 unless explicitly enabled via =1).
   int64_t reserve_bytes() const { return on ? mib << 20 : 0; }
+  // Effective stream enable: explicit on, or default-on when resident VRAM allows (XEN_DS_PROMPT_STREAM unset).
+  bool enabled(bool resident_vram) const { return on || (auto_resident && resident_vram); }
+  // Stream scratch budget cap when enabled (explicit or auto-resident).
+  size_t stream_cap_bytes(bool resident_vram) const { return enabled(resident_vram) ? static_cast<size_t>(mib) << 20 : 0; }
+  // Expert passes default on for resident grouped XMX unless explicitly disabled with XEN_DS_PROMPT_STREAM_EXPERTS=0.
+  bool experts_for(bool resident_vram) const { return experts || (resident_vram && !experts_explicit); }
 };
 
 inline PromptStreamEnv prompt_stream_env() {
   auto num = [](const char *name, double def) { return util::env_real_or(name, def); };
   PromptStreamEnv e;
+  const bool stream_set = util::env_set("XEN_DS_PROMPT_STREAM");
   e.on = num("XEN_DS_PROMPT_STREAM", 0) != 0;
+  e.auto_resident = !stream_set;
+  e.experts_explicit = util::env_set("XEN_DS_PROMPT_STREAM_EXPERTS");
   e.experts = num("XEN_DS_PROMPT_STREAM_EXPERTS", 0) != 0;
   e.overlap = num("XEN_DS_PROMPT_STREAM_OVERLAP", 0) != 0;
   e.xchg = num("XEN_DS_PROMPT_STREAM_XCHG", 0) != 0;

@@ -2,15 +2,134 @@
 #include "xenithium/util/env.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 #include "xenithium/kernels/comm/wire.hpp"  // kWireCapAt
 
 namespace xenithium::arch::deepseek41 {
 
 namespace k = xenithium::kernels;
+
+namespace {
+
+struct HeadScreenCard {
+  k::DenseWeights lm2;
+  void *codes = nullptr;
+  float *scales = nullptr;
+  void *sel_scratch = nullptr;
+  int32_t *tiles = nullptr;
+  float *pick_buf = nullptr;
+};
+
+struct HeadScreenState {
+  bool enabled = false;
+  int tiles_per_part = 0;
+  int parts = 1;
+  int max_rows = 16;
+  std::vector<HeadScreenCard> cards;
+};
+
+std::mutex g_head_screen_mu;
+std::unordered_map<const Head *, HeadScreenState> g_head_screen;
+
+template <k::DenseKind KIND>
+class DsHeadPackI2K;
+class DsHeadScatterTilesK;
+
+// Build a bit-exact DenseKind::i2 screening copy directly on device from the packed i8/bf16 lm_head slice
+// (matching pack.cpp::quantize_i2_groups + pack_dense_i2). One 16-item work-group per (128-k group, 16-row tile).
+template <k::DenseKind KIND>
+sycl::event pack_lm_i2_from_dense(sycl::queue &q, const k::DenseWeights &src, uint8_t *out_codes, float *out_scales) {
+  const int n = src.n, kk = src.k, tiles = n / 16, groups = kk / 128;
+  const void *w_ptr = src.w;
+  const float *row_scale = src.scale;
+  return q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> v_slm(sycl::range<1>(16 * 128), h);
+    sycl::local_accessor<uint8_t, 1> qblk(sycl::range<1>(k::kDenseCalls * k::kDenseCallElems), h);
+    h.parallel_for<DsHeadPackI2K<KIND>>(
+        sycl::nd_range<2>({static_cast<size_t>(groups), static_cast<size_t>(tiles) * 16}, {1, 16}),
+        [=](sycl::nd_item<2> it) {
+          const int g = static_cast<int>(it.get_group(0));
+          const int t = static_cast<int>(it.get_group(1));
+          const int lane = static_cast<int>(it.get_local_id(1));
+          const int row = t * 16 + lane;
+          const size_t blk_base = (static_cast<size_t>(g) * tiles + t) * (k::kDenseCalls * k::kDenseCallElems);
+          const float rsc = KIND == k::DenseKind::i8 ? row_scale[row] : 1.f;
+          const int vbase = lane * 128;
+          float ss = 0.f;
+          for (int j = 0; j < k::kDenseCalls; ++j) {
+            for (int kin = 0; kin < 16; ++kin) {
+              const size_t in_call = static_cast<size_t>(j) * k::kDenseCallElems + (kin / 2) * 32 + lane * 2 + (kin & 1);
+              float val = 0.f;
+              if constexpr (KIND == k::DenseKind::i8) {
+                val = static_cast<float>(static_cast<const int8_t *>(w_ptr)[blk_base + in_call]) * rsc;
+              } else {
+                val = static_cast<float>(static_cast<const Head::bf16 *>(w_ptr)[blk_base + in_call]);
+              }
+              v_slm[vbase + j * 16 + kin] = val;
+              ss += val * val;
+            }
+          }
+          const float rms = sycl::sqrt(ss / 128.f);
+          float best_s = 0.f;
+          float best_e = -1.f;
+          if (rms > 0.f) {
+            for (int step = 0; step <= 24; ++step) {
+              const float sc = rms * (0.5f + 0.05f * static_cast<float>(step));
+              float err = 0.f;
+              for (int i = 0; i < 128; ++i) {
+                const float vi = v_slm[vbase + i];
+                const float qf = sycl::clamp(sycl::floor(vi / sc) + 2.f, 0.f, 3.f);
+                const float d = vi - (qf - 1.5f) * sc;
+                err += d * d;
+              }
+              if (best_e < 0.f || err < best_e) {
+                best_e = err;
+                best_s = sc;
+              }
+            }
+          }
+          out_scales[static_cast<size_t>(g) * n + row] = best_s;
+          for (int j = 0; j < k::kDenseCalls; ++j) {
+            for (int kin = 0; kin < 16; ++kin) {
+              const size_t in_call = static_cast<size_t>(j) * k::kDenseCallElems + (kin / 2) * 32 + lane * 2 + (kin & 1);
+              const float qf = best_s > 0.f ? sycl::clamp(sycl::floor(v_slm[vbase + j * 16 + kin] / best_s) + 2.f, 0.f, 3.f) : 1.f;
+              qblk[in_call] = static_cast<uint8_t>(qf);
+            }
+          }
+          sycl::group_barrier(it.get_group());
+          uint8_t *dst = out_codes + (static_cast<size_t>(g) * tiles + t) * 512;
+          for (int m = 0; m < 32; ++m) {
+            const int b = lane * 32 + m;
+            dst[b] = static_cast<uint8_t>((qblk[4 * b + 0] & 3u) | ((qblk[4 * b + 1] & 3u) << 2) |
+                                          ((qblk[4 * b + 2] & 3u) << 4) | ((qblk[4 * b + 3] & 3u) << 6));
+          }
+        });
+  });
+}
+
+// Copy only the shortlisted exact-rescored tiles from K.logits into pick_buf (pre-filled with -INFINITY) so
+// greedy_pick compares strictly exact rescored logits and never selects an un-rescored 2-bit approximate score.
+sycl::event scatter_screened_tiles(sycl::queue &q, int rows, int vpc, const int32_t *tiles, int per_row,
+                                   const float *logits, float *pick_buf) {
+  const size_t total = static_cast<size_t>(rows) * per_row * 16;
+  return q.parallel_for<DsHeadScatterTilesK>(sycl::range<1>(total), [=](sycl::id<1> id) {
+    const size_t idx = id[0];
+    const size_t rt = idx / 16;
+    const int j = static_cast<int>(idx % 16);
+    const int r = static_cast<int>(rt / static_cast<size_t>(per_row));
+    const int col = tiles[rt] * 16 + j;
+    pick_buf[static_cast<size_t>(r) * vpc + col] = logits[static_cast<size_t>(r) * vpc + col];
+  });
+}
+
+}  // namespace
 
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool drafter)
     : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc) {
@@ -78,11 +197,65 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool d
     q.memset(K.wire.step, 0, 4);
     q.wait();
   }
+  if (project && hidden_ % 128 == 0 && !lm_.empty() && lm_[0].valid() &&
+      (lm_[0].kind == k::DenseKind::i8 || lm_[0].kind == k::DenseKind::bf16) &&
+      k::dense_auto_ksplit(vpc_, hidden_) == 1) {
+    const int parts = k::head_select_parts(vpc_);
+    const int part_tiles = (vpc_ / parts) / 16;
+    const int part_supers = (part_tiles + 15) / 16;
+    const int T = std::min(k::kHeadTilesMax, part_supers);
+    if (T >= 1 && T * parts * 16 < vpc_ / 2) {
+      HeadScreenState st;
+      st.enabled = true;
+      st.tiles_per_part = T;
+      st.parts = parts;
+      st.max_rows = lm_[0].kind == k::DenseKind::bf16 ? kRows : 16;
+      st.cards.resize(static_cast<size_t>(C));
+      const size_t code_bytes = k::dense_i2_bytes(vpc_, hidden_);
+      const size_t scale_bytes = static_cast<size_t>(hidden_ / 128) * static_cast<size_t>(vpc_) * sizeof(float);
+      const size_t sel_bytes = k::head_select_scratch_bytes(vpc_);
+      const size_t tile_bytes = R * static_cast<size_t>(T * parts) * sizeof(int32_t);
+      const size_t pick_bytes = R * static_cast<size_t>(vpc_) * sizeof(float);
+      for (int c = 0; c < C; ++c) {
+        auto &q = fab.compute(static_cast<size_t>(c));
+        HeadScreenCard &sc = st.cards[static_cast<size_t>(c)];
+        auto dev = [&](size_t bytes) { return fab.alloc(static_cast<size_t>(c), std::max<size_t>(bytes, 4096)); };
+        sc.codes = dev(code_bytes);
+        sc.scales = static_cast<float *>(dev(scale_bytes));
+        sc.sel_scratch = dev(sel_bytes);
+        sc.tiles = static_cast<int32_t *>(dev(tile_bytes));
+        sc.pick_buf = static_cast<float *>(dev(pick_bytes));
+        sc.lm2.w = sc.codes;
+        sc.lm2.scale = sc.scales;
+        sc.lm2.kind = k::DenseKind::i2;
+        sc.lm2.n = vpc_;
+        sc.lm2.k = hidden_;
+        if (lm_[static_cast<size_t>(c)].kind == k::DenseKind::i8)
+          pack_lm_i2_from_dense<k::DenseKind::i8>(q, lm_[static_cast<size_t>(c)], static_cast<uint8_t *>(sc.codes), sc.scales);
+        else
+          pack_lm_i2_from_dense<k::DenseKind::bf16>(q, lm_[static_cast<size_t>(c)], static_cast<uint8_t *>(sc.codes), sc.scales);
+      }
+      for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+      std::lock_guard<std::mutex> lk(g_head_screen_mu);
+      g_head_screen.emplace(this, std::move(st));
+    }
+  }
 }
 
 Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   spark.reset();  // the draft graphs reference the target buffers below
+  HeadScreenState st;
+  {
+    std::lock_guard<std::mutex> lk(g_head_screen_mu);
+    if (auto it = g_head_screen.find(this); it != g_head_screen.end()) {
+      st = std::move(it->second);
+      g_head_screen.erase(it);
+    }
+  }
+  for (HeadScreenCard &sc : st.cards)
+    for (void *p : {sc.codes, (void *)sc.scales, sc.sel_scratch, (void *)sc.tiles, (void *)sc.pick_buf})
+      if (p) fab_.release(p);
   for (Card &K : cards_)
     for (void *p : {(void *)K.res, (void *)K.out, (void *)K.logits, (void *)K.tokens, K.scratch, (void *)K.wire.inbox, (void *)K.wire.step, (void *)K.wire.error})
       if (p) fab_.release(p);
@@ -133,10 +306,33 @@ void Head::project_draft(const std::vector<std::vector<float>> &rows) {
 }
 
 void Head::lm_pick(int rows) {
-  for (size_t c = 0; c < cards_.size(); ++c) ev_[c].lm = k::dense_gemm(fab_.compute(c), rows, cards_[c].out, lm_[c], cards_[c].logits);
-  for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].pick = k::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch, &cards_[c].wire,
-                                 cards_[c].tokens, &ev_[c].chunks);
+  const HeadScreenState *screen = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_head_screen_mu);
+    if (auto it = g_head_screen.find(this); it != g_head_screen.end() && it->second.enabled && rows <= it->second.max_rows)
+      screen = &it->second;
+  }
+  if (screen) {
+    const int T = screen->tiles_per_part;
+    const int per_row = T * screen->parts;
+    for (size_t c = 0; c < cards_.size(); ++c) {
+      auto &q = fab_.compute(c);
+      const HeadScreenCard &sc = screen->cards[c];
+      k::dense_gemm(q, rows, cards_[c].out, sc.lm2, cards_[c].logits);
+      k::head_select_tiles(q, cards_[c].logits, vpc_, rows, vpc_, T, sc.sel_scratch, sc.tiles);
+      ev_[c].lm = k::dense_gemm_tiles(q, rows, cards_[c].out, lm_[c], cards_[c].logits, sc.tiles, per_row);
+      q.fill(sc.pick_buf, -std::numeric_limits<float>::infinity(), static_cast<size_t>(rows) * vpc_);
+      scatter_screened_tiles(q, rows, vpc_, sc.tiles, per_row, cards_[c].logits, sc.pick_buf);
+    }
+    for (size_t c = 0; c < cards_.size(); ++c)
+      ev_[c].pick = k::greedy_pick(fab_.compute(c), screen->cards[c].pick_buf, vpc_, rows, vpc_, static_cast<int>(c) * vpc_,
+                                   cards_[c].scratch, &cards_[c].wire, cards_[c].tokens, &ev_[c].chunks);
+  } else {
+    for (size_t c = 0; c < cards_.size(); ++c) ev_[c].lm = k::dense_gemm(fab_.compute(c), rows, cards_[c].out, lm_[c], cards_[c].logits);
+    for (size_t c = 0; c < cards_.size(); ++c)
+      ev_[c].pick = k::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch, &cards_[c].wire,
+                                   cards_[c].tokens, &ev_[c].chunks);
+  }
   // Keep both ESIMD hops local. Copy the two TP4 winners inside the
   // recorded queues and compare them after the existing wire barrier.
   if (socket_keys_) {
