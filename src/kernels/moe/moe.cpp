@@ -552,7 +552,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
   const bool iq_hot = s.iq;  // MoeRoute::hot (uniform)
   constexpr bool kWide = kM > kStepRows32;
   constexpr int kMaskWords = kMaskWordsOf<kM>;
-  static_assert(!kWide || !kCpu, "moe route: the CPU path stops at 32 rows");
+  static_assert(!kCpu || (kM <= kMoeCpuRows && kMaskWords <= 2), "moe route: CPU mailbox capacity");
   constexpr int kEntries = PER * kRouteLanes;  // the experts an instance can list (>= l1 - l0)
   constexpr int kPerItem = std::max(1, kEntries / kItems);  // table entries an item zeroes
   static_assert(kPerItem * kItems >= kEntries, "moe route: the items zero every table entry");
@@ -561,7 +561,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t, 1> mask(sycl::range<1>(kEntries * kMaskWords), h);  // [expert][word]: its rows
     sycl::local_accessor<uint32_t, 1> present(sycl::range<1>(kBitWords), h);  // bit e: expert e is listed
-    sycl::local_accessor<uint32_t, 1> cmask(sycl::range<1>(kCpu ? kEntries : 1), h);  // the pool's rows per expert
+    sycl::local_accessor<uint32_t, 1> cmask(sycl::range<1>(kCpu ? kEntries * kMaskWords : 1), h);  // the pool's rows per expert
     sycl::local_accessor<uint32_t, 1> pooled(sycl::range<1>(kCpu ? kBitWords : 1), h);  // bit e: expert e has pool rows
     sycl::local_accessor<uint32_t, 1> hotb(sycl::range<1>(kBitWords), h);  // bit e: the card computes expert e (MoeRoute::hot)
     h.parallel_for<MoeRouteK<kM, PER, kCpu, kFull, kSig, kSqrt>>(
@@ -575,8 +575,10 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             const int e = i * kPerItem + x;
             if (e < l1 - l0) {
 #pragma unroll
-              for (int w = 0; w < kMaskWords; ++w) mask[e * kMaskWords + w] = 0u;
-              if constexpr (kCpu) cmask[e] = 0u;
+              for (int w = 0; w < kMaskWords; ++w) {
+                mask[e * kMaskWords + w] = 0u;
+                if constexpr (kCpu) cmask[e * kMaskWords + w] = 0u;
+              }
             }
           }
           if (i < kBitWords) {
@@ -682,7 +684,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             atomic_or(present[p.el >> 5], 1u << (p.el & 31));
             if constexpr (kCpu) {
               if (p.pool && p.n_pool >= cpu.min_cold) {
-                atomic_or(cmask[p.el], 1u << r);
+                atomic_or(cmask[p.el * kMaskWords + r / kMoeMaskBits], 1u << (r % kMoeMaskBits));
                 atomic_or(pooled[p.el >> 5], 1u << (p.el & 31));
               }
             }
@@ -721,8 +723,10 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             const uint32_t mk = routed.word[0];
             const uint8_t *b = p.blob;
             if constexpr (kCpu) {
-              const uint32_t cm = cmask[p.el];  // the pool's rows of it
-              const int cpu_index = cm != 0u ? bits_below(pool_bits, p.el) : kMoeCpuMax;  // among the pool's experts
+              // Use only 32-bit local atomics. An expert can first appear in rows 32..63.
+              const uint32_t cm = cmask[p.el * kMaskWords];
+              const uint32_t hi = kWide ? cmask[p.el * kMaskWords + 1] : 0u;
+              const int cpu_index = (cm | hi) != 0u ? bits_below(pool_bits, p.el) : kMoeCpuMax;
               rt->join.at[slot] = static_cast<int16_t>(cpu_index < kMoeCpuMax ? cpu_index : -1);  // cpu_slot's reverse
               if (cpu_index < kMoeCpuMax) {
                 rt->cpu_slot[cpu_index] = slot;
@@ -730,7 +734,12 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
                 rt->cpu_mask[cpu_index] = cm;
                 cpu.mail->mask[cpu_index] = cm;
                 cpu.mail->blob[cpu_index] = reinterpret_cast<uint64_t>(b);
-                if (cm == mk) b = nullptr;  // every row the pool's: the card skips it
+                bool all = cm == mk;
+                if constexpr (kWide) {
+                  cpu.mail->mask_hi[cpu_index] = hi;
+                  all = all && hi == routed.word[1];
+                }
+                if (all) b = nullptr;  // the pool owns every row of this expert
               }
             }
             rt->expert[slot] = p.expert;
@@ -786,6 +795,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             if (i == 0) {
               cpu.mail->n = n_cpu;
               cpu.mail->rows = rows;
+              cpu.mail->row_pitch = kMoeCpuRows;
               const uint32_t c = cpu.state[0] + 1u;
               cpu.state[0] = c;
               rt->cpu_req = c;
@@ -1642,6 +1652,41 @@ inline esimd::simd<float, N> cpu_join_row(const float *p) SYCL_ESIMD_FUNCTION {
   return v;
 }
 
+// Wide IQ decode assigns every row of a cold slot to the pool. The slot's
+// own upper mask is therefore also the CPU upper mask. A profiling or
+// deferred combine needs these rows in ranked scratch. IQ handles cannot
+// run the device fallback, so only the poll result needs SLM.
+sycl::event cpu_wait_wide(sycl::queue &q, const MoeShape &s, const MoeScratch &sc, MoeCpuLink cpu) {
+  const int H = s.hidden, topk = s.topk;
+  const MoeRoute *rt = sc.route;
+  float *part = sc.partial;
+  return q.parallel_for<MoeCpuWaitK<kStepRows64>>(
+      sycl::nd_range<1>(static_cast<size_t>(kMoeCpuMax) * kWaitItems, kWaitItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<64>();
+        const int i = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
+        if (i >= rt->cpu_n) return;
+        if (tid == 0) {
+          const bool ok = cpu_join_wait(cpu.mail, rt->cpu_req, cpu.wait_cycles);
+          esimd::slm_block_store<uint32_t, 4>(0, esimd::simd<uint32_t, 4>(ok ? 1u : 0u));
+        }
+        esimd::barrier();
+        if (esimd::slm_block_load<uint32_t, 4>(0)[0] == 0u) return;
+        const int u = rt->cpu_slot[i];
+        for (int w = 0; w < kMaskWordsOf<kStepRows64>; ++w) {
+          uint32_t bits = w ? rt->mask_hi[0][u] : rt->cpu_mask[i];
+          for (; bits; bits &= bits - 1) {
+            const int r = w * kMoeMaskBits + __builtin_ctz(bits);
+            const int entry = ranked_entry(r, listed_rank(rt, u, r), topk);
+            const float *yr = cpu.y + (static_cast<size_t>(i) * kMoeCpuRows + r) * H;
+            for (int c = tid * 64; c < H; c += kWaitItems * 64) {
+              const esimd::simd<float, 64> v = cpu_join_row<64>(yr + c);
+              v.copy_to(part + static_cast<size_t>(entry) * H + c);
+            }
+          }
+        }
+      });
+}
+
 // ---- launch 5: combine (+ all-reduce) -----------------------------------------------------------
 // A combine item's sum: columns [c0, c0 + COLS) of row r's weighted partials, the shared slot's last.
 // The row's own slots (the route's list: ascending slot), its partials kBatch at a time: the batch loads go
@@ -1678,7 +1723,10 @@ inline esimd::simd<float, COLS> combine_terms(const MoeRoute *rt, const float *p
       const int u = rs[jj];
       if constexpr (kJoin) {
         const int ci = rt->join.mail && k0 + j < n ? rt->join.at[u] : -1;
-        pool[j] = ci >= 0 && ((rt->cpu_mask[ci] >> r) & 1u) ? ci : -1;
+        // Wide decode accepts only IQ with min_rows == min_cold == 1.
+        // Each cold slot belongs wholly to the pool, including rows 32..63.
+        if constexpr (kRankedScratch<kM>) pool[j] = ci;
+        else pool[j] = ci >= 0 && ((rt->cpu_mask[ci] >> r) & 1u) ? ci : -1;
         if (pool[j] >= 0) {
           if (j < first) first = j;
         } else if (k0 + j < n) pv[j] = esimd::block_load<float, COLS>(term(jj, u));
@@ -1987,9 +2035,9 @@ sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *
 }
 
 MoeEvents moe_route_group(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeCpuLink &cpu) {
-  if (rows < 1 || rows > kMoeCpuRows || rows > s.rows_cap) throw std::invalid_argument("moe_route_group: rows 1..32 (and MoeShape::rows_cap)");
-  if (s.a8 || s.rot || !s.tp || !w.cold || !cpu.mail || !cpu.x || !cpu.state || kMoeCpuRows * s.topk > kMoeCpuMax)
-    throw std::invalid_argument("moe_route_group: bf16 x (no a8 / rot), tp, MoeWeights::cold, the link's mail / x / state, 32 x topk <= kMoeCpuMax");
+  if (rows < 1 || rows > kMoeCpuRows || rows > s.rows_cap) throw std::invalid_argument("moe_route_group: rows 1..64 (and MoeShape::rows_cap)");
+  if (s.a8 || s.rot || !s.tp || !w.cold || !cpu.mail || !cpu.x || !cpu.state || rows * s.topk > kMoeCpuMax)
+    throw std::invalid_argument("moe_route_group: bf16 x (no a8 / rot), tp, MoeWeights::cold, the link's mail / x / state, rows x topk <= kMoeCpuMax");
   if (w.router.n < s.experts + (s.shared_gate ? 1 : 0) || w.router.k != s.hidden || w.router.kind != DenseKind::bf16)
     throw std::invalid_argument("moe_route_group: router must be bf16 [experts (+ 1)][hidden]");
   check_route(s, w.route_bias, w.router.n, "moe_route_group");
@@ -2002,7 +2050,8 @@ MoeEvents moe_route_group(sycl::queue &q, const MoeShape &s, int rows, const bf1
   e.route = sh == 4   ? go(std::integral_constant<int, 4>{})
             : sh == 8 ? go(std::integral_constant<int, 8>{})
             : sh == 16 ? go(std::integral_constant<int, 16>{})
-                       : go(std::integral_constant<int, 32>{});
+            : sh == 32 ? go(std::integral_constant<int, 32>{})
+                       : go(std::integral_constant<int, kStepRows64>{});
   return e;
 }
 
@@ -4065,12 +4114,14 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
 // grid and an overflow launch each (split_slots); the 8-bit experts (the 64-row shape only) launch every listed slot.
 template <int kM>
 MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeWire *wire, int parity,
-                      bf16 *out, int gu_ksplit, int dn_ksplit) {
+                      bf16 *out, int gu_ksplit, int dn_ksplit, const MoeCpuLink *cpu = nullptr) {
   static_assert(kM > kStepRows32, "decode_wide: the shapes above 32 rows");
   MoeEvents e;
+  MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
+  if (link.mail) link.join = !sc.pending && !sc.stamps && !q.has_property<sycl::property::queue::enable_profiling>();
   e.router = dense_gemm(q, rows, x, w.router, sc.logits);
   stamp_part(q, sc, 0);
-  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, nullptr, nullptr, {}, w.route_bias);
+  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
   stamp_part(q, sc, 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
@@ -4082,6 +4133,7 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
       stamp_part(q, sc, 2);
       iq_wide::wide_iq_down<kStepRows64>(q, s, rows, w, sc, live);
       e.down = dispatch_shared_down(q, s, rows, kStepRows64, w, sc, dn_ksplit);
+      if (link.mail && !cpu_join(link)) e.cpu_wait = cpu_wait_wide(q, s, sc, link);
       stamp_part(q, sc, 3);
     } else {
       throw std::invalid_argument("moe_decode: iq wide steps support up to 64 rows");
@@ -4105,8 +4157,8 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (rows < 1 || rows > kMoeRows || rows > s.rows_cap)
     throw std::invalid_argument("moe_decode: " + std::to_string(rows) + " rows, the scratch holds steps of 1.." + std::to_string(std::min(s.rows_cap, kMoeRows)) +
                                 " (MoeShape::rows_cap)");
-  if (rows > kStepRows32 && (s.rot || s.a8 || (cpu && cpu->mail)))
-    throw std::invalid_argument("moe_decode: a step above 32 rows runs bf16 x only (no rot, no a8) and without the CPU path");
+  if (rows > kStepRows32 && (s.rot || s.a8 || (cpu && cpu->mail && (!s.iq || rows > kMoeCpuRows))))
+    throw std::invalid_argument("moe_decode: above 32 rows use bf16 x only, CPU offload requires IQ and at most 64 rows");
   if (s.iq && (!s.tp || s.rot || s.a8 || s.down_bf16 || rows > kStepRows64 || w.iq.gu == IqType::none || w.iq.dn == IqType::none ||
                w.iq.hidden != s.hidden || w.iq.inter != s.inter || w.iq.cards != s.cards))
     throw std::invalid_argument("moe_decode: iq needs tp, no rot / a8 / down_bf16, steps of up to 64 rows and MoeWeights::iq of this shape");
@@ -4144,9 +4196,9 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
     throw std::invalid_argument("moe_decode: tp needs inter a multiple of 32 x cards");
   if (cpu && cpu->mail &&
       (!s.tp || s.rot || s.a8 || !w.cold || !cpu->x || !cpu->y || !cpu->state || (!cpu->no_fallback && s.inter_local() > kWaitHMax) ||
-       s.inter_local() % (s.iq ? kQuarter : kHalf) || s.hidden % 64 || kMoeCpuRows * s.topk > kMoeCpuMax))
+       s.inter_local() % (s.iq ? kQuarter : kHalf) || s.hidden % 64 || rows * s.topk > kMoeCpuMax))
     throw std::invalid_argument("moe_decode: the CPU path needs tp, no rot / a8, MoeWeights::cold, the link's buffers, inter_local <= 1024 (unless "
-                                "no_fallback) and 32 x topk <= kMoeCpuMax");
+                                "no_fallback) and rows x topk <= kMoeCpuMax");
   // A cold IQ expert's table entry is a store handle, not an address: no kernel may read it, so the pool takes every one.
   if (cpu && cpu->mail && s.iq && (!cpu->no_fallback || cpu->min_rows != 1 || cpu->min_cold != 1))
     throw std::invalid_argument("moe_decode: IQ experts with the CPU path need MoeCpuLink::no_fallback, min_rows 1 and min_cold 1");
@@ -4157,7 +4209,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (sh == 8) return decode_shape<8>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   if (sh == 16) return decode_shape<16>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   if (sh == 32) return decode_shape<32>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
-  if (sh == kStepRows64) return decode_wide<kStepRows64>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit);
+  if (sh == kStepRows64) return decode_wide<kStepRows64>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   return decode_wide<kMaxShape>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit);  // 128 rows
 }
 
