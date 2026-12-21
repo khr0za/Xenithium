@@ -1465,11 +1465,14 @@ spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth
                           : spark::MarkovSampleParams{};
   KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
   bool hit = false;
-  if (async_draft_pending_ && tcs->async_from_tree && tcs->async_is_beam &&
-      async_draft_slots_.size() == 1 && async_draft_slots_[0] == slot &&
-      async_draft_depth_ == depth && tcs->async_anchor == anchor &&
-      tcs->async_pos == pos_[slot] && cur_sp.inv_temp == 0.f &&
-      tcs->async_sample.inv_temp == 0.f && cur_sp.conf_cutoff == tcs->async_sample.conf_cutoff) {
+  if (pp_ && cur_sp.inv_temp == 0.f && pp_->carry.pearl.take_beam_tree(slot, pos_[slot], anchor, tree)) {
+    drain_async_draft();
+    hit = true;
+  } else if (async_draft_pending_ && tcs->async_from_tree && tcs->async_is_beam &&
+             async_draft_slots_.size() == 1 && async_draft_slots_[0] == slot &&
+             async_draft_depth_ == depth && tcs->async_anchor == anchor &&
+             tcs->async_pos == pos_[slot] && cur_sp.inv_temp == 0.f &&
+             tcs->async_sample.inv_temp == 0.f && cur_sp.conf_cutoff == tcs->async_sample.conf_cutoff) {
     async_draft_pending_ = false;
     async_draft_slots_.clear();
     async_draft_depth_ = 0;
@@ -1493,6 +1496,8 @@ spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth
       throw std::runtime_error("DSpark wire timeout" + wire_captures());
     if (kp) kp->observe_dspark(since_ms(t_ds), depth, true);
   }
+  if (pp_ && pp_->continuous && cur_sp.inv_temp == 0.f)
+    pp_->carry.pearl.save_beam_tree(slot, pos_[slot], anchor, depth, tree);
   const int lim = std::clamp(budget, 1, spark::markov_tree_max_nodes);
   if (tree.count > lim) {
     tree.count = lim;
@@ -1749,8 +1754,22 @@ void Model::accept_tree_path(int slot, const int *path, int n) {
       const auto sp = (slot >= 0 && slot < spark::markov_max_slots)
                           ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
                           : spark::MarkovSampleParams{};
+      bool pearl_beam_hit = false;
+      if (pp_ && pp_->carry.pearl.beam_ready) {
+        if (is_beam && sp.inv_temp == 0.f) {
+          const std::vector<int32_t> picks = tokens(pending_rows);
+          const int32_t pred_anchor =
+              path[n - 1] < static_cast<int>(picks.size()) ? picks[static_cast<size_t>(path[n - 1])] : -1;
+          if (pred_anchor >= 0 && pred_anchor < cfg_.vocab)
+            pearl_beam_hit = pp_->carry.pearl.resolve_beam_hit(slot, new_pos, path[n - 1], pred_anchor, /*min_nodes=*/4);
+          else
+            pp_->carry.pearl.clear_beam_ready();
+        } else {
+          pp_->carry.pearl.clear_beam_ready();
+        }
+      }
       // Greedy-only overlap (inv_temp == 0): stochastic sample_pos advances in DSparkSchedule after accept_tree_path.
-      if (pred_depth > 0 && !(pp_ && pp_->carry.width > 0) && sp.inv_temp == 0.f &&
+      if (!pearl_beam_hit && pred_depth > 0 && !(pp_ && pp_->carry.width > 0) && sp.inv_temp == 0.f &&
           head_->spark->committed(slot) <= new_pos && new_pos + pred_depth <= cap_ && new_pos + pred_depth <= 1048576) {
         const std::vector<int32_t> picks = tokens(pending_rows);
         const int32_t pred_anchor =
@@ -2617,7 +2636,10 @@ std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const st
       auto cached = pp_->carry.take_drafts(slots, anchors, depth, pos_);
       if (!cached.empty()) return cached;
     }
-    return gpu_draft(slots, anchors, depth, pos_);
+    auto out = gpu_draft(slots, anchors, depth, pos_);
+    if (pp_ && slots.size() == 1 && !out.empty())
+      pp_->carry.pearl.save_lin_draft(slots[0], pos_[slots[0]], anchors[0], depth, out[0]);
+    return out;
   }
   const auto anchor = anchors.front();
   KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
@@ -2780,6 +2802,7 @@ void Model::discard_suffix(int rows, int slot) {
   // positions. A verify writes at most 32 rows, so no retained row is
   // overwritten. Future compressed rows are hidden by position until reuse.
   if (pp_) {
+    if (rows > 0 && pp_->carry.pearl.p2_ready && pp_->carry.pearl.p2_slot == slot) pp_->carry.pearl.clear_p2();
     pp2::rollback(rows, pp_->encoder.pos_[slot], pos_[slot], pp_->encoder.seq_[slot]);
     // A length limit can shorten the predicted greedy prefix. Rebuild
     // that slot's draft ring from taps if the engine keeps it alive.

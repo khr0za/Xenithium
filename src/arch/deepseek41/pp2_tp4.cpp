@@ -1,6 +1,7 @@
 #include "pp2_tp4.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
@@ -19,6 +20,10 @@ struct PipelineSplitState {
   pp2::SplitPlan plan{};
   bool planned = false;
 };
+
+int64_t steady_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 PipelineSplitState &pipeline_split_state() {
   static thread_local PipelineSplitState st{};
@@ -546,11 +551,318 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   const int mb0_count = seg_rows ? cap / seg_rows : 1;
   const bool has_cross = !pp_->handoff[0].link->cross.empty();
   const auto preview = std::exchange(pp_->preview, {});
+  auto &carry = pp_->carry;
+  if (prompt) carry = {};
+
+  // B=1 PP2 x TP4 Concurrent PEARL path (both Markov beam tree and linear speculative chains):
+  //   - P1: Launches Socket-1 DSparkGpu pre-draft concurrently under Socket-0 Stage-0 target execution
+  //         at positions[slot] == p0 (zero L.cache corruption, zero end_[slot] mutation, 0 ms miss penalty).
+  //   - P2: On greedy linear chains, overlaps Socket-0 Stage-0 of predicted T_{t+1} (lane 1) under
+  //         Socket-1 Stage-1 of T_t (lane 0); on miss, Socket-1 launches exact DSpark before joining Stage-0.
+  if (!prompt && pp_->continuous && count == 1 && n <= cap && head_->spark) {
+    const int slot = slots[0];
+    const int rlen = seg_rows ? seg_rows : n;
+    const int64_t p0 = pos_[slot];
+    const bool want_beam = head_->spark->beam_tree_enabled();
+    const bool is_native_tree = native_tree_.rows > 0;
+    const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
+                            ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
+                            : spark::MarkovSampleParams{};
+    auto &pearl = carry.pearl;
+    const bool p2_hit = !want_beam && !is_native_tree &&
+                        pearl.matches_p2(slot, p0, tokens, n, /*is_window=*/false, seg_rows);
+    carry.clear_prediction();
+    for (auto &h : pp_->handoff) h.consume_if_pending();
+
+    auto bind_lane_sel_b1 = [&](int lane) {
+      auto &link = *pp_->handoff[lane].link;
+      if (link.cross.sel_sources.empty()) return;
+      for (int c = 0; c < nc_; ++c) {
+        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+          const int l = link.cross.sel_sources[si];
+          auto &dst_sel = cards_[static_cast<size_t>(c)]->sel[static_cast<size_t>(l)];
+          const auto &sb = link.lane_sel[lane][c][si];
+          dst_sel.ids = sb.ids;
+          dst_sel.n = sb.n;
+          if (l == link.cross.cand_src) {
+            dst_sel.blocks = sb.blocks;
+            dst_sel.nblocks = sb.nblocks;
+          }
+        }
+      }
+    };
+    PageTableSnapshot kv_pages_b1;
+    if (has_cross && !is_native_tree) {
+      auto &link = *pp_->handoff[0].link;
+      input.kv_tier_prepare_write(slot, p0, rlen);
+      kv_tier_prepare_write(slot, p0, rlen);
+      for (const int l : link.cross.kv_sources) {
+        const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
+        const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
+        if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
+          throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
+        kv_pages_b1.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
+                              fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slot, p0, rlen);
+      }
+    }
+    auto transfer_b1 = [&](int src_lane, int dst_lane) {
+      input.head_->lane = src_lane;
+      auto &handoff = pp_->handoff[src_lane];
+      auto &link = *handoff.link;
+      if (link.cross.empty()) {
+        handoff.transfer(link, dst[dst_lane], n, cfg_.hidden);
+        return;
+      }
+      std::vector<std::vector<PageSpan>> kv_spans;
+      if (!is_native_tree) {
+        kv_spans.resize(link.cross.kv_sources.size());
+        for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+          kv_pages_b1.collect_spans(link.cross.kv_sources[ki], slot, p0, rlen, kv_spans[ki]);
+        }
+      }
+      std::array<sycl::event, pp2::ranks> events;
+      for (int r = 0; r < pp2::ranks; ++r) {
+        auto &q = link.queue(r);
+        sycl::event ev = q.memcpy(dst[dst_lane].res(r), link.res(r), pp2::bytes(n, cfg_.hidden));
+        if (!is_native_tree) {
+          for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+            const int l = link.cross.kv_sources[ki];
+            enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
+                             kv_spans[ki], ev);
+          }
+        }
+        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+          const int l = link.cross.sel_sources[si];
+          link.copy_sel_to_buf(q, input.cards_[r]->sel[static_cast<size_t>(l)], link.lane_sel[src_lane][r][si],
+                               l, n, ev);
+        }
+        events[static_cast<size_t>(r)] = ev;
+      }
+      handoff.set_pending([events = std::move(events)]() mutable {
+        for (auto &event : events) event.wait_and_throw();
+      });
+    };
+
+    std::array<const kernels::PairWire *, 8> wires{};
+    for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
+    input.in_prompt_ = false;
+    try {
+      if (want_beam) {
+        // Beam-tree (or collapsed-chain) concurrent Socket-1 PEARL P1 overlapped under Socket-0 Stage 0.
+        NativeTreeMask eff_mask{};
+        if (is_native_tree) {
+          eff_mask = native_tree_;
+        } else if (rlen >= 2 && rlen <= NativeTreeMask::kMaxNodes) {
+          int8_t par[NativeTreeMask::kMaxNodes]{};
+          par[0] = -1;
+          for (int r = 1; r < rlen; ++r) par[r] = static_cast<int8_t>(r - 1);
+          eff_mask = NativeTreeMask::from_parents(par, rlen);
+        }
+        const int max_span = is_native_tree ? (eff_mask.max_depth + 1) : rlen;
+        const int base_depth = pearl.last_beam_depth > 0 ? pearl.last_beam_depth : draft_depth();
+        const int d_pred = std::min({base_depth, draft_depth(),
+                                     static_cast<int>(std::max<int64_t>(0, cap_ - p0 - max_span - 1))});
+        pp2::PearlBeamPlan bplan{};
+        if (rlen >= 2 && cur_sp.inv_temp == 0.f && d_pred > 0 && !pearl.current_step_from_pearl &&
+            head_->spark->committed(slot) <= p0 && p0 + max_span + d_pred <= 1048576 && pearl.gate.allow()) {
+          const bool saved_match = (pearl.last_beam_slot == slot && pearl.last_beam_pos == p0 &&
+                                    pearl.last_beam_anchor == tokens[0]);
+          bplan = pp2::plan_beam_pearl(eff_mask, tokens, &pearl.last_beam_tree, saved_match, cfg_.vocab);
+        }
+        if (bplan.valid) {
+          int64_t pos_p1[kMaxSlots]{};
+          pos_p1[slot] = p0;
+          recorded_ |= head_->spark->submit(*head_, wires, pos_p1, &slot, &bplan.submit_anchor, 1, d_pred);
+          ++pearl.gate.launches;
+        }
+        input.head_->lane = 0;
+        input.recorded_ = false;
+        input.run_step(tokens, n, slots, seg_rows);
+        recorded_ |= input.recorded_;
+        if (bplan.valid) {
+          spark::MarkovBeamTree p1_tree{};
+          if (!head_->spark->beam_result(p1_tree, slot))
+            throw std::runtime_error("DSpark wire timeout" + wire_captures());
+          pearl.arm_beam_ready(slot, p0 + bplan.leaf_depth + 1, bplan.leaf_row, bplan.direct_anchor, d_pred, p1_tree);
+        }
+        transfer_b1(0, 0);
+        pp_->handoff[0].consume();
+        bind_lane_sel_b1(0);
+        head_->lane = 0;
+        run_step(tokens, n, slots, seg_rows, true);
+        if (each) each(0, n);
+        if (cur_sp.inv_temp == 0.f && rlen >= 1) {
+          const auto picks = head_->tokens(0, n);
+          int keep = 1;
+          int last_node = 0;
+          if (eff_mask.rows == n) {
+            int path[NativeTreeMask::kMaxNodes]{};
+            keep = pp2::greedy_tree_accept_path(eff_mask, tokens, picks.data(), path);
+            if (keep >= 1) last_node = path[keep - 1];
+          }
+          pearl.observe_step(slot, keep, steady_now_ns());
+          // Collapsed chain skips accept_tree_path's tree commit; resolve PEARL hit here for draft_beam_tree.
+          if (!is_native_tree && pearl.beam_ready) {
+            const int32_t anchor = last_node < static_cast<int>(picks.size()) ? picks[static_cast<size_t>(last_node)] : -1;
+            const bool hit_eos =
+                cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
+            if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab) {
+              (void)pearl.resolve_beam_hit(slot, p0 + keep, last_node, anchor, /*min_nodes=*/4);
+            } else {
+              pearl.clear_beam_ready();
+            }
+          }
+        }
+        return;
+      }
+
+      // Linear B=1 PP2 PEARL (P1 concurrent Socket-1 multi-cand + P2 concurrent Socket-0 lookahead).
+      const int d_base = preview.depth > 0
+                             ? preview.depth
+                             : (pearl.last_lin_depth > 0 ? pearl.last_lin_depth : std::max(0, rlen - 1));
+      const int d_pred = std::min(d_base, draft_depth());
+      const float pred_cutoff = preview.depth > 0 ? preview.cutoff : 0.02f;
+
+      if (p2_hit) {
+        ++pearl.gate.p2_hits;
+        pp2::commit_single_slot(input.pos_, input.seq_, slot, tokens, n);
+        transfer_b1(1, 0);
+        pp_->handoff[1].consume();
+        bind_lane_sel_b1(1);
+        head_->lane = 0;
+        run_step(tokens, n, slots, seg_rows, true);
+        if (each) each(0, n);
+        if (cur_sp.inv_temp == 0.f && (rlen >= 2 || preview.depth > 0) && d_pred > 0) {
+          const auto picks = head_->tokens(0, n);
+          int keep = 1;
+          while (keep < rlen && picks[static_cast<size_t>(keep - 1)] == tokens[keep]) ++keep;
+          pearl.observe_step(slot, keep, steady_now_ns());
+          const bool hit_eos =
+              cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
+          const int64_t next_pos = pos_[slot] - rlen + keep;
+          const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
+          if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
+              next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
+            int64_t next_positions[kMaxSlots]{};
+            next_positions[slot] = next_pos;
+            recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
+            carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
+                                  [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
+                                    return spark->result(&out, &slot, 1, d_pred);
+                                  });
+          }
+        }
+        return;
+      }
+
+      std::vector<pp2::PearlCandidate> cands;
+      std::vector<DraftRow> p1_rows;
+      if (cur_sp.inv_temp == 0.f && rlen >= 2 && d_pred > 0 && !pearl.current_step_from_pearl &&
+          head_->spark->committed(slot) <= p0 && p0 + rlen + d_pred < cap_ && p0 + rlen + d_pred <= 1048576 &&
+          pearl.gate.allow()) {
+        const bool last_match = (pearl.last_lin_slot == slot && pearl.last_lin_pos == p0 &&
+                                 pearl.last_lin_anchor == tokens[0]);
+        cands = pp2::build_linear_pearl_candidates(tokens, rlen, &pearl.last_lin_row, last_match, d_pred, cfg_.vocab,
+                                                   head_->spark->committed(slot) == p0);
+      }
+      if (!cands.empty()) {
+        const int cc = static_cast<int>(cands.size());
+        std::vector<int> cslots(static_cast<size_t>(cc), slot);
+        std::vector<int32_t> canchors(static_cast<size_t>(cc));
+        for (int i = 0; i < cc; ++i) canchors[static_cast<size_t>(i)] = cands[static_cast<size_t>(i)].anchor;
+        int64_t pos_p1[kMaxSlots]{};
+        pos_p1[slot] = p0;
+        recorded_ |= head_->spark->submit(*head_, wires, pos_p1, cslots.data(), canchors.data(), cc, d_pred);
+        ++pearl.gate.launches;
+      }
+      input.head_->lane = 0;
+      input.recorded_ = false;
+      input.run_step(tokens, n, slots, seg_rows);
+      recorded_ |= input.recorded_;
+      if (!cands.empty()) {
+        const int cc = static_cast<int>(cands.size());
+        std::vector<int> cslots(static_cast<size_t>(cc), slot);
+        p1_rows.resize(static_cast<size_t>(cc));
+        if (!head_->spark->result(p1_rows.data(), cslots.data(), cc, d_pred))
+          throw std::runtime_error("DSpark wire timeout" + wire_captures());
+      }
+      transfer_b1(0, 0);
+      pp_->handoff[0].consume();
+      bind_lane_sel_b1(0);
+
+      std::vector<int32_t> p2_toks;
+      int p2_seg = seg_rows;
+      if (!cands.empty() && !p1_rows.empty() && !(input.kv_tier_ && input.kv_tier_->enabled())) {
+        p2_toks = pp2::build_p2_tokens(cands[0], p1_rows[0], d_pred, pred_cutoff, cfg_.vocab);
+        const int pn = static_cast<int>(p2_toks.size());
+        p2_seg = seg_rows ? pn : 0;
+        if (pn < 2 || pn > step_cap_ || p0 + rlen + pn > cap_ || (seg_rows > 0 && seg_rows != pn)) p2_toks.clear();
+      }
+      bool want_p2_keep = false;
+      auto run_s1_and_decide = [&] {
+        head_->lane = 0;
+        run_step(tokens, n, slots, seg_rows, true);
+        if (each) each(0, n);
+        if (cur_sp.inv_temp == 0.f && (rlen >= 2 || preview.depth > 0) && d_pred > 0) {
+          const auto picks = head_->tokens(0, n);
+          int keep = 1;
+          while (keep < rlen && picks[static_cast<size_t>(keep - 1)] == tokens[keep]) ++keep;
+          pearl.observe_step(slot, keep, steady_now_ns());
+          const bool hit_eos =
+              cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
+          const int64_t next_pos = pos_[slot] - rlen + keep;
+          const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
+          if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
+              next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
+            auto hit = pp2::match_linear_pearl_hit(cands, p1_rows, rlen, keep, anchor);
+            if (hit.hit) {
+              ++pearl.gate.hits;
+              carry.arm_b1_pearl_lin(slot, anchor, next_pos, d_pred, std::move(hit.row));
+              want_p2_keep = hit.full_p2;
+            } else {
+              int64_t next_positions[kMaxSlots]{};
+              next_positions[slot] = next_pos;
+              recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
+              carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
+                                    [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
+                                      return spark->result(&out, &slot, 1, d_pred);
+                                    });
+            }
+          }
+        }
+      };
+      if (!p2_toks.empty()) {
+        ++pearl.gate.p2_launches;
+        bool p2_ok = false;
+        bool p2_enc_rec = false;
+        pp2::overlap(
+            [&] {
+              input.head_->lane = 1;
+              pp2::stage_single_slot(input.pos_, input.seq_, slot, p0 + rlen, [&] {
+                input.recorded_ = false;
+                input.run_step(p2_toks.data(), static_cast<int>(p2_toks.size()), &slot, p2_seg);
+                p2_enc_rec = input.recorded_;
+              });
+              p2_ok = true;
+            },
+            run_s1_and_decide);
+        recorded_ |= p2_enc_rec;
+        if (p2_ok && want_p2_keep)
+          pearl.arm_p2(slot, p0 + rlen, /*lane=*/1, /*is_window=*/false, p2_seg, std::move(p2_toks));
+      } else {
+        run_s1_and_decide();
+      }
+      return;
+    } catch (...) {
+      input.in_prompt_ = false;
+      drain();
+      throw;
+    }
+  }
+
   const bool continuous = !prompt && pp_->continuous && count >= 2 &&
                           (!draft_depth() || (head_->spark && int(preview.lengths.size()) == count)) &&
                           (count + 1) / 2 * preview.width <= step_cap_;
-  auto &carry = pp_->carry;
-  if (prompt) carry = {};
   const bool had_step_carry = carry.mb0_staged && !carry.mb0_window;
   const bool same_mb0 = continuous && carry.same_mb0_step(slots, mb0_count, pos_, seg_rows);
   const bool primed = continuous && carry.matches_mb0(slots, mb0_count, pos_, tokens, seg_rows);
@@ -688,38 +1000,6 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       if (carry.width && preview.depth) {
         carry.predict(slots, count, pos_, cap_, tokens + chunk.begin, seg_rows, head_->tokens(0, chunk.rows),
                       preview.lengths, preview.depth, preview.width, preview.cutoff, cfg_.eos, draft, true);
-      } else if (!prompt && pp_->continuous && count == 1 &&
-                 (seg_rows >= 2 || (seg_rows == 1 && preview.depth > 0)) && native_tree_.rows == 0 &&
-                 head_->spark && !head_->spark->beam_tree_enabled()) {
-        // B=1 PP2 (split 20/20 or 22/18): launch Socket-1 DSparkGpu asynchronously right after Stage 1 finishes
-        // on greedy chains so Socket-1 drafting overlaps with host accept/SSE/rollback before draft_batch collects.
-        const int slot = slots[0];
-        const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
-                                ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
-                                : spark::MarkovSampleParams{};
-        const int d_pred = preview.depth > 0 ? std::min(preview.depth, draft_depth())
-                                             : std::min(seg_rows - 1, draft_depth());
-        if (cur_sp.inv_temp == 0.f && d_pred > 0) {
-          const auto picks = head_->tokens(0, chunk.rows);
-          int keep = 1;
-          while (keep < seg_rows && picks[static_cast<size_t>(keep - 1)] == tokens[keep]) ++keep;
-          const bool hit_eos =
-              cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
-          const int64_t next_pos = pos_[slot] - seg_rows + keep;
-          const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
-          if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
-              next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
-            std::array<const kernels::PairWire *, 8> wires{};
-            for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
-            int64_t next_positions[kMaxSlots]{};
-            next_positions[slot] = next_pos;
-            recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
-            carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
-                                  [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
-                                    return spark->result(&out, &slot, 1, d_pred);
-                                  });
-          }
-        }
       }
     }
     if (each && project) each(chunk.begin, chunk.rows);
@@ -986,7 +1266,174 @@ void Model::pipeline_window(const BatchWindow &win) {
     return;
   }
 
-  pp_->carry = {};
+  if (win.segments.size() == 1 && pp_->continuous && head_->spark && !head_->spark->beam_tree_enabled()) {
+    const auto &seg = win.segments[0];
+    const int slot = seg.slot;
+    const int rlen = seg.rows;
+    const int64_t p0 = pos_[slot];
+    std::vector<int32_t> toks(static_cast<size_t>(rlen));
+    for (int r = 0; r < rlen; ++r) toks[static_cast<size_t>(r)] = win.rows[static_cast<size_t>(r)].token;
+    const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
+                            ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
+                            : spark::MarkovSampleParams{};
+    auto &carry = pp_->carry;
+    auto &pearl = carry.pearl;
+    const bool p2_hit = !win.has_masked_tail() &&
+                        pearl.matches_p2(slot, p0, toks.data(), rlen, /*is_window=*/true, /*seg_rows=*/1);
+    carry.clear_prediction();
+    for (auto &h : pp_->handoff) h.consume_if_pending();
+    Receiver dst0;
+    head_->lane = 0;
+    for (int c = 0; c < nc_; ++c) dst0.data[c] = head_->res(c);
+    std::array<const kernels::PairWire *, 8> wires{};
+    for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
+    const int d_base = preview.depth > 0
+                           ? preview.depth
+                           : (pearl.last_lin_depth > 0 ? pearl.last_lin_depth : std::max(0, rlen - 1));
+    const int d_pred = std::min(d_base, draft_depth());
+    const float pred_cutoff = preview.depth > 0 ? preview.cutoff : 0.02f;
+    try {
+      if (p2_hit) {
+        ++pearl.gate.p2_hits;
+        pp2::commit_single_slot(input.pos_, input.seq_, slot, toks.data(), rlen);
+        transfer_win(1, dst0, win);
+        pp_->handoff[1].consume();
+        bind_lane_sel(1);
+        head_->lane = 0;
+        run_window(win, true);
+        if (cur_sp.inv_temp == 0.f && (rlen >= 2 || preview.depth > 0) && d_pred > 0) {
+          const auto picks = head_->tokens(0, rlen);
+          int keep = 1;
+          while (keep < rlen && picks[static_cast<size_t>(keep - 1)] == toks[static_cast<size_t>(keep)]) ++keep;
+          pearl.observe_step(slot, keep, steady_now_ns());
+          const bool hit_eos =
+              cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
+          const int64_t next_pos = pos_[slot] - rlen + keep;
+          const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
+          if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
+              next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
+            int64_t next_positions[kMaxSlots]{};
+            next_positions[slot] = next_pos;
+            recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
+            carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
+                                  [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
+                                    return spark->result(&out, &slot, 1, d_pred);
+                                  });
+          }
+        }
+        return;
+      }
+
+      std::vector<pp2::PearlCandidate> cands;
+      std::vector<DraftRow> p1_rows;
+      if (cur_sp.inv_temp == 0.f && rlen >= 2 && d_pred > 0 && !pearl.current_step_from_pearl &&
+          head_->spark->committed(slot) <= p0 && p0 + rlen + d_pred < cap_ && p0 + rlen + d_pred <= 1048576 &&
+          pearl.gate.allow()) {
+        const bool last_match = (pearl.last_lin_slot == slot && pearl.last_lin_pos == p0 &&
+                                 pearl.last_lin_anchor == toks[0]);
+        cands = pp2::build_linear_pearl_candidates(toks.data(), rlen, &pearl.last_lin_row, last_match, d_pred,
+                                                   cfg_.vocab, head_->spark->committed(slot) == p0);
+      }
+      if (!cands.empty()) {
+        const int cc = static_cast<int>(cands.size());
+        std::vector<int> cslots(static_cast<size_t>(cc), slot);
+        std::vector<int32_t> canchors(static_cast<size_t>(cc));
+        for (int i = 0; i < cc; ++i) canchors[static_cast<size_t>(i)] = cands[static_cast<size_t>(i)].anchor;
+        int64_t pos_p1[kMaxSlots]{};
+        pos_p1[slot] = p0;
+        recorded_ |= head_->spark->submit(*head_, wires, pos_p1, cslots.data(), canchors.data(), cc, d_pred);
+        ++pearl.gate.launches;
+      }
+      input.head_->lane = 0;
+      input.recorded_ = false;
+      input.run_window(win, true);
+      recorded_ |= input.recorded_;
+      if (!cands.empty()) {
+        const int cc = static_cast<int>(cands.size());
+        std::vector<int> cslots(static_cast<size_t>(cc), slot);
+        p1_rows.resize(static_cast<size_t>(cc));
+        if (!head_->spark->result(p1_rows.data(), cslots.data(), cc, d_pred))
+          throw std::runtime_error("DSpark wire timeout" + wire_captures());
+      }
+      transfer_win(0, dst0, win);
+      pp_->handoff[0].consume();
+      bind_lane_sel(0);
+
+      std::vector<int32_t> p2_toks;
+      if (!cands.empty() && !p1_rows.empty() && !win.has_masked_tail() && !(input.kv_tier_ && input.kv_tier_->enabled())) {
+        p2_toks = pp2::build_p2_tokens(cands[0], p1_rows[0], d_pred, pred_cutoff, cfg_.vocab);
+        const int pn = static_cast<int>(p2_toks.size());
+        if (pn < 2 || pn > step_cap_ || p0 + rlen + pn > cap_) p2_toks.clear();
+      }
+      bool want_p2_keep = false;
+      auto run_s1_and_decide = [&] {
+        head_->lane = 0;
+        run_window(win, true);
+        if (cur_sp.inv_temp == 0.f && (rlen >= 2 || preview.depth > 0) && d_pred > 0) {
+          const auto picks = head_->tokens(0, rlen);
+          int keep = 1;
+          while (keep < rlen && picks[static_cast<size_t>(keep - 1)] == toks[static_cast<size_t>(keep)]) ++keep;
+          pearl.observe_step(slot, keep, steady_now_ns());
+          const bool hit_eos =
+              cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
+          const int64_t next_pos = pos_[slot] - rlen + keep;
+          const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
+          if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
+              next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
+            auto hit = pp2::match_linear_pearl_hit(cands, p1_rows, rlen, keep, anchor);
+            if (hit.hit) {
+              ++pearl.gate.hits;
+              carry.arm_b1_pearl_lin(slot, anchor, next_pos, d_pred, std::move(hit.row));
+              want_p2_keep = hit.full_p2;
+            } else {
+              int64_t next_positions[kMaxSlots]{};
+              next_positions[slot] = next_pos;
+              recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
+              carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
+                                    [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
+                                      return spark->result(&out, &slot, 1, d_pred);
+                                    });
+            }
+          }
+        }
+      };
+      if (!p2_toks.empty()) {
+        BatchWindow next_win;
+        const int pn = static_cast<int>(p2_toks.size());
+        next_win.segments.push_back({slot, 0, 0, pn, p0 + rlen});
+        next_win.rows.reserve(static_cast<size_t>(pn));
+        for (int j = 0; j < pn; ++j) next_win.rows.push_back({slot, p0 + rlen + j, p2_toks[static_cast<size_t>(j)], 0, j});
+        next_win.active_rows = pn;
+        next_win.bucket_rows = pn;
+        next_win.pos_need = std::max<int64_t>(p0 + rlen + pn, pn);
+        ++pearl.gate.p2_launches;
+        bool p2_ok = false;
+        bool p2_enc_rec = false;
+        pp2::overlap(
+            [&] {
+              input.head_->lane = 1;
+              pp2::stage_single_slot(input.pos_, input.seq_, slot, p0 + rlen, [&] {
+                input.recorded_ = false;
+                input.run_window(next_win, true);
+                p2_enc_rec = input.recorded_;
+              });
+              p2_ok = true;
+            },
+            run_s1_and_decide);
+        recorded_ |= p2_enc_rec;
+        if (p2_ok && want_p2_keep)
+          pearl.arm_p2(slot, p0 + rlen, /*lane=*/1, /*is_window=*/true, /*seg_rows=*/1, std::move(p2_toks));
+      } else {
+        run_s1_and_decide();
+      }
+      return;
+    } catch (...) {
+      drain();
+      throw;
+    }
+  }
+
+  pp_->carry.clear_prediction();
   for (auto &h : pp_->handoff) h.consume_if_pending();
   Receiver dst0;
   input.head_->lane = 0;
@@ -999,39 +1446,6 @@ void Model::pipeline_window(const BatchWindow &win) {
     bind_lane_sel(0);
     run_window(win, true);
     recorded_ |= input.recorded_;
-    if (pp_->continuous && win.segments.size() == 1 &&
-        (win.segments[0].rows >= 2 || (win.segments[0].rows == 1 && preview.depth > 0)) &&
-        head_->spark && !head_->spark->beam_tree_enabled()) {
-      const auto &seg = win.segments[0];
-      const int slot = seg.slot;
-      const int rlen = seg.rows;
-      const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
-                              ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
-                              : spark::MarkovSampleParams{};
-      const int d_pred = preview.depth > 0 ? std::min(preview.depth, draft_depth())
-                                           : std::min(rlen - 1, draft_depth());
-      if (cur_sp.inv_temp == 0.f && d_pred > 0) {
-        const auto picks = head_->tokens(0, rlen);
-        int keep = 1;
-        while (keep < rlen && picks[static_cast<size_t>(keep - 1)] == win.rows[static_cast<size_t>(keep)].token) ++keep;
-        const bool hit_eos =
-            cfg_.eos >= 0 && std::find(picks.begin(), picks.begin() + keep, cfg_.eos) != picks.begin() + keep;
-        const int64_t next_pos = pos_[slot] - rlen + keep;
-        const int32_t anchor = picks[static_cast<size_t>(keep - 1)];
-        if (!hit_eos && anchor >= 0 && anchor < cfg_.vocab && next_pos >= head_->spark->committed(slot) &&
-            next_pos + d_pred < cap_ && next_pos + d_pred <= 1048576) {
-          std::array<const kernels::PairWire *, 8> wires{};
-          for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
-          int64_t next_positions[kMaxSlots]{};
-          next_positions[slot] = next_pos;
-          recorded_ |= head_->spark->submit(*head_, wires, next_positions, &slot, &anchor, 1, d_pred);
-          pp_->carry.arm_b1_predraft(slot, anchor, next_pos, d_pred,
-                                     [spark = head_->spark.get(), slot, d_pred](DraftRow &out) {
-                                       return spark->result(&out, &slot, 1, d_pred);
-                                     });
-        }
-      }
-    }
   } catch (...) {
     drain();
     throw;

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "dspark_batch.hpp"
+#include "dspark_gpu_markov.hpp"
 
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/deepseek41/dspark.hpp"
@@ -360,6 +361,538 @@ void prompt_pipeline(int n, int cap, Send send, Swap swap, Consume consume) {
   }
 }
 
+// ---- B=1 PP2 x TP4 Concurrent Socket-1 PEARL DSpark + Socket-0 Lookahead (100% lossless) -------------------------------
+
+struct PearlCandidate {
+  int32_t anchor = -1;
+  int expected_keep = 0;      // 1..rlen
+  bool shifted_leaf = false;  // true: anchor is tokens[rlen-1]; row.ids[0] predicts bonus, row.ids[1..] are drafts
+};
+
+struct PearlHit {
+  bool hit = false;
+  bool full_p2 = false;
+  DraftRow row;
+};
+
+struct PearlBeamPlan {
+  bool valid = false;
+  int leaf_row = -1;
+  int leaf_depth = 0;
+  int32_t submit_anchor = -1;
+  int32_t direct_anchor = -1;  // >= 0: pruned Beam-0 child direct match; < 0: reroot top-4 subtree on target pick
+};
+
+// Online tok/s self-gating for B=1 PEARL: compares true inter-step tok/s (keep / step_ms) on PEARL-hit steps
+// against exact steps and auto-suppresses PEARL for 32 steps if lagged-feature acceptance drops below break-even.
+struct PearlGate {
+  double exact_tps_ema = 0.0;
+  double pearl_tps_ema = 0.0;
+  int exact_obs = 0;
+  int pearl_obs = 0;
+  int suppress = 0;
+  uint64_t launches = 0;
+  uint64_t hits = 0;
+  uint64_t p2_launches = 0;
+  uint64_t p2_hits = 0;
+
+  void reset() {
+    exact_tps_ema = 0.0;
+    pearl_tps_ema = 0.0;
+    exact_obs = 0;
+    pearl_obs = 0;
+    suppress = 0;
+  }
+
+  bool allow() {
+    if (suppress > 0) {
+      --suppress;
+      return false;
+    }
+    return true;
+  }
+
+  void observe(bool from_pearl, int accepted_tokens, double step_ms) {
+    if (accepted_tokens < 1 || !(step_ms > 0.05)) return;
+    const double tps = static_cast<double>(accepted_tokens) / (step_ms * 1e-3);
+    if (from_pearl) {
+      ++pearl_obs;
+      pearl_tps_ema = pearl_obs == 1 ? tps : pearl_tps_ema + 0.20 * (tps - pearl_tps_ema);
+      if (pearl_obs >= 6 && exact_obs >= 4 && pearl_tps_ema < exact_tps_ema * 0.98) {
+        suppress = 32;
+        pearl_obs = 0;
+      }
+    } else {
+      ++exact_obs;
+      exact_tps_ema = exact_obs == 1 ? tps : exact_tps_ema + 0.20 * (tps - exact_tps_ema);
+    }
+  }
+};
+
+// Exact greedy walk down a NativeTreeMask from root 0 using target picks[0..rows-1].
+// Writes visited row indices into out_path (if non-null) and returns path length >= 1.
+inline int greedy_tree_accept_path(const NativeTreeMask &mask, const int32_t *tokens, const int32_t *picks,
+                                   int *out_path = nullptr) {
+  if (!tokens || !picks || mask.rows < 1) return 0;
+  int cur = 0;
+  int n = 0;
+  if (out_path) out_path[n] = 0;
+  ++n;
+  while (true) {
+    const int32_t pick = picks[cur];
+    int next = -1;
+    for (int r = cur + 1; r < mask.rows; ++r) {
+      if (mask.parent[r] == cur && tokens[r] == pick) {
+        next = r;
+        break;
+      }
+    }
+    if (next < 0) break;
+    if (out_path) out_path[n] = next;
+    ++n;
+    cur = next;
+  }
+  return n;
+}
+
+// Re-root a MarkovBeamTree on a depth-1 child matching new_root_tok (any of top-4 M=4 beams),
+// extracting its connected subtree in causal topological order with exact NativeTreeMask.
+inline bool reroot_beam_tree(const spark::MarkovBeamTree &src, int32_t new_root_tok, int min_nodes,
+                             spark::MarkovBeamTree &out) {
+  out = {};
+  const int n = std::min(src.count, spark::markov_tree_max_nodes);
+  if (n < 2) return false;
+  int root_c = -1;
+  for (int r = 1; r < n; ++r) {
+    if (src.parent[r] == 0 && src.ids[r] == new_root_tok) {
+      root_c = r;
+      break;
+    }
+  }
+  if (root_c < 0) return false;
+  int8_t remap[spark::markov_tree_max_nodes];
+  for (int i = 0; i < spark::markov_tree_max_nodes; ++i) remap[i] = -1;
+  out.count = 1;
+  out.ids[0] = new_root_tok;
+  out.parent[0] = -1;
+  out.step_prob[0] = 1.f;
+  out.cum_prob[0] = 1.f;
+  remap[root_c] = 0;
+  for (int r = root_c + 1; r < n && out.count < spark::markov_tree_max_nodes; ++r) {
+    const int p = static_cast<int>(src.parent[r]);
+    if (p < 0 || p >= r || remap[p] < 0) continue;
+    const int nr = out.count++;
+    remap[r] = static_cast<int8_t>(nr);
+    out.ids[nr] = src.ids[r];
+    out.parent[nr] = remap[p];
+    out.step_prob[nr] = src.step_prob[r];
+    out.cum_prob[nr] = out.cum_prob[remap[p]] * src.step_prob[r];
+  }
+  if (out.count < std::max(2, min_nodes)) {
+    out = {};
+    return false;
+  }
+  NativeTreeMask::build_unchecked(out.parent, out.count, out.mask);
+  return true;
+}
+
+// Plan a Socket-1 concurrent PEARL Markov beam pre-draft for the active verify tree (or collapsed chain).
+// Uses a pruned Beam-0 child from saved_raw when available (e.g. beam8 / DynaSpec trimmed depth < 5),
+// otherwise pre-drafts from Beam-0's leaf token so top-4 depth-1 children can be re-rooted on hit.
+inline PearlBeamPlan plan_beam_pearl(const NativeTreeMask &mask, const int32_t *tokens,
+                                     const spark::MarkovBeamTree *saved_raw, bool saved_match, int vocab) {
+  PearlBeamPlan plan{};
+  if (!tokens || mask.rows < 2 || vocab < 1) return plan;
+  int cur = 0;
+  int spine[NativeTreeMask::kMaxNodes]{};
+  int sp_len = 0;
+  spine[sp_len++] = 0;
+  while (sp_len < NativeTreeMask::kMaxNodes) {
+    int next = -1;
+    for (int r = cur + 1; r < mask.rows; ++r) {
+      if (mask.parent[r] == cur) {
+        next = r;
+        break;
+      }
+    }
+    if (next < 0) break;
+    spine[sp_len++] = next;
+    cur = next;
+  }
+  const int leaf_depth = static_cast<int>(mask.depth[cur]);
+  if (leaf_depth < 1 || tokens[cur] < 0 || tokens[cur] >= vocab) return plan;
+  plan.leaf_row = cur;
+  plan.leaf_depth = leaf_depth;
+  if (saved_match && saved_raw && saved_raw->count > 1 && saved_raw->ids[0] == tokens[0]) {
+    int rcur = 0;
+    bool ok = true;
+    for (int i = 1; i < sp_len; ++i) {
+      int rnext = -1;
+      for (int r = rcur + 1; r < saved_raw->count; ++r) {
+        if (saved_raw->parent[r] == rcur && saved_raw->ids[r] == tokens[spine[i]]) {
+          rnext = r;
+          break;
+        }
+      }
+      if (rnext < 0) {
+        ok = false;
+        break;
+      }
+      rcur = rnext;
+    }
+    if (ok) {
+      for (int r = rcur + 1; r < saved_raw->count; ++r) {
+        if (saved_raw->parent[r] == rcur && saved_raw->ids[r] >= 0 && saved_raw->ids[r] < vocab) {
+          plan.submit_anchor = saved_raw->ids[r];
+          plan.direct_anchor = saved_raw->ids[r];
+          plan.valid = true;
+          return plan;
+        }
+      }
+    }
+  }
+  plan.submit_anchor = tokens[cur];
+  plan.direct_anchor = -1;
+  plan.valid = true;
+  return plan;
+}
+
+// Build up to min(6, 32 / d_pred) speculative Socket-1 linear PEARL candidates for [tokens[0..rlen-1]].
+// Candidate 0 is always the full-accept continuation (direct lookahead token if drafted past rlen-1,
+// else shifted leaf tokens[rlen-1] when d_pred >= 3); candidates 1..M-1 cover runner-up alternates when
+// allow_multi is true (committed == p0 so DSparkGpu::submit executes 0 commits and never duplicates work).
+inline std::vector<PearlCandidate> build_linear_pearl_candidates(const int32_t *tokens, int rlen,
+                                                                 const DraftRow *last_draft, bool last_draft_match,
+                                                                 int d_pred, int vocab, bool allow_multi) {
+  std::vector<PearlCandidate> cands;
+  if (!tokens || rlen < 2 || d_pred < 1 || vocab < 1) return cands;
+  bool verified_matches_last = false;
+  if (last_draft_match && last_draft && static_cast<int>(last_draft->ids.size()) >= rlen - 1) {
+    verified_matches_last = true;
+    for (int j = 0; j < rlen - 1; ++j) {
+      if (last_draft->ids[static_cast<size_t>(j)] != tokens[j + 1]) {
+        verified_matches_last = false;
+        break;
+      }
+    }
+  }
+  if (verified_matches_last && static_cast<int>(last_draft->ids.size()) >= rlen) {
+    const int32_t next_tok = last_draft->ids[static_cast<size_t>(rlen - 1)];
+    if (next_tok >= 0 && next_tok < vocab) cands.push_back({next_tok, rlen, false});
+  } else if (d_pred >= 3 && tokens[rlen - 1] >= 0 && tokens[rlen - 1] < vocab) {
+    cands.push_back({tokens[rlen - 1], rlen, true});
+  }
+  if (!allow_multi || !verified_matches_last) return cands;
+  const int max_cands = std::min(6, std::max(1, kernels::kStepRows32 / std::max(1, d_pred)));
+  for (int j = 0; j < rlen - 1 && static_cast<int>(cands.size()) < max_cands; ++j) {
+    if (j >= static_cast<int>(last_draft->alternate.size())) break;
+    const int32_t alt = last_draft->alternate[static_cast<size_t>(j)];
+    if (alt < 0 || alt >= vocab || alt == tokens[j + 1]) continue;
+    bool dup = false;
+    for (const auto &c : cands) {
+      if (!c.shifted_leaf && c.anchor == alt) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) cands.push_back({alt, j + 1, false});
+  }
+  return cands;
+}
+
+inline PearlHit match_linear_pearl_hit(const std::vector<PearlCandidate> &cands, const std::vector<DraftRow> &rows,
+                                       int rlen, int keep, int32_t anchor) {
+  PearlHit out{};
+  const size_t n = std::min(cands.size(), rows.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (!cands[i].shifted_leaf && cands[i].anchor == anchor && rows[i].ids.size() >= 2) {
+      out.hit = true;
+      out.full_p2 = (i == 0 && keep == rlen);
+      out.row = rows[i];
+      return out;
+    }
+  }
+  if (keep == rlen && n > 0 && cands[0].shifted_leaf && rows[0].ids.size() >= 3 && rows[0].ids[0] == anchor) {
+    out.hit = true;
+    out.full_p2 = true;
+    out.row.ids.assign(rows[0].ids.begin() + 1, rows[0].ids.end());
+    if (rows[0].alternate.size() == rows[0].ids.size())
+      out.row.alternate.assign(rows[0].alternate.begin() + 1, rows[0].alternate.end());
+    if (rows[0].confidence.size() == rows[0].ids.size())
+      out.row.confidence.assign(rows[0].confidence.begin() + 1, rows[0].confidence.end());
+  }
+  return out;
+}
+
+inline std::vector<int32_t> build_p2_tokens(const PearlCandidate &cand0, const DraftRow &row0, int max_drafts,
+                                            float cutoff, int vocab) {
+  std::vector<int32_t> out;
+  if (max_drafts < 1 || vocab < 1) return out;
+  int32_t anchor = -1;
+  size_t first_draft = 0;
+  if (cand0.shifted_leaf) {
+    if (row0.ids.size() < 3) return out;
+    anchor = row0.ids[0];
+    first_draft = 1;
+  } else {
+    if (row0.ids.size() < 2) return out;
+    anchor = cand0.anchor;
+    first_draft = 0;
+  }
+  if (anchor < 0 || anchor >= vocab) return out;
+  out.push_back(anchor);
+  const int avail = static_cast<int>(row0.ids.size() - first_draft);
+  const int lim = std::min(max_drafts, avail);
+  for (int j = 0; j < lim; ++j) {
+    const size_t idx = first_draft + static_cast<size_t>(j);
+    if (cutoff > 0.f && idx < row0.confidence.size() && !(row0.confidence[idx] >= cutoff)) break;
+    const int32_t tok = row0.ids[idx];
+    if (tok < 0 || tok >= vocab) break;
+    out.push_back(tok);
+  }
+  if (out.size() < 2) out.clear();
+  return out;
+}
+
+template <class Fn>
+void stage_single_slot(int64_t *positions, std::vector<int32_t> *history, int slot, int64_t start, Fn fn) {
+  const int64_t orig_pos = positions[slot];
+  std::vector<int32_t> suffix;
+  bool has_seq = false;
+  if (history) {
+    auto &seq = history[slot];
+    if (seq.size() >= static_cast<size_t>(start)) {
+      suffix.assign(seq.begin() + start, seq.end());
+      has_seq = true;
+    }
+  }
+  positions[slot] = start;
+  auto restore = [&] {
+    if (history && has_seq) {
+      auto &seq = history[slot];
+      seq.resize(static_cast<size_t>(start));
+      seq.insert(seq.end(), suffix.begin(), suffix.end());
+    }
+    positions[slot] = orig_pos;
+  };
+  try {
+    fn();
+  } catch (...) {
+    restore();
+    throw;
+  }
+  restore();
+}
+
+inline void commit_single_slot(int64_t *positions, std::vector<int32_t> *history, int slot, const int32_t *toks,
+                               int n) {
+  const int64_t p0 = positions[slot];
+  if (history) {
+    auto &seq = history[slot];
+    if (!seq.empty() || p0 == 0) {
+      seq.resize(static_cast<size_t>(p0));
+      seq.insert(seq.end(), toks, toks + n);
+    }
+  }
+  positions[slot] = p0 + n;
+}
+
+struct PearlB1 {
+  // Saved previous B=1 drafts so the next verify step knows alternates and pruned Beam-0 children.
+  int last_lin_slot = -1;
+  int64_t last_lin_pos = 0;
+  int32_t last_lin_anchor = -1;
+  int last_lin_depth = 0;
+  DraftRow last_lin_row;
+
+  int last_beam_slot = -1;
+  int64_t last_beam_pos = 0;
+  int32_t last_beam_anchor = -1;
+  int last_beam_depth = 0;
+  spark::MarkovBeamTree last_beam_tree{};
+
+  // Ready PEARL P1 linear draft (collected after Stage 0, matched after Stage 1 -> returned by take_drafts).
+  bool lin_ready = false;
+  int lin_slot = -1;
+  int32_t lin_anchor = -1;
+  int64_t lin_start = 0;
+  int lin_depth = 0;
+  DraftRow lin_row;
+
+  // Ready PEARL P1 beam tree (collected after Stage 0, resolved in accept_tree_path -> returned by draft_beam_tree).
+  bool beam_ready = false;
+  bool beam_resolved = false;
+  int beam_slot = -1;
+  int64_t beam_next_pos = 0;
+  int beam_leaf_row = -1;
+  int32_t beam_direct_anchor = -1;
+  int32_t beam_resolved_anchor = -1;
+  int beam_depth = 0;
+  spark::MarkovBeamTree beam_tree{};
+
+  // Ready PEARL P2 Stage-0 pre-execution on Socket 0 (overlapped with Stage 1 on linear chains).
+  bool p2_ready = false;
+  bool p2_window = false;
+  int p2_slot = -1;
+  int64_t p2_pos0 = 0;
+  int p2_lane = 1;
+  int p2_seg_rows = 0;
+  std::vector<int32_t> p2_tokens;
+
+  // Lag cap and online tok/s gate.
+  bool current_step_from_pearl = false;
+  int gate_slot = -1;
+  bool has_last_end = false;
+  int64_t last_end_ns = 0;
+  PearlGate gate{};
+
+  void clear_lin_ready() {
+    lin_ready = false;
+    lin_slot = -1;
+    lin_anchor = -1;
+    lin_start = 0;
+    lin_depth = 0;
+    lin_row = {};
+  }
+
+  void clear_beam_ready() {
+    beam_ready = false;
+    beam_resolved = false;
+    beam_slot = -1;
+    beam_next_pos = 0;
+    beam_leaf_row = -1;
+    beam_direct_anchor = -1;
+    beam_resolved_anchor = -1;
+    beam_depth = 0;
+    beam_tree = {};
+  }
+
+  void clear_p2() {
+    p2_ready = false;
+    p2_window = false;
+    p2_slot = -1;
+    p2_pos0 = 0;
+    p2_lane = 1;
+    p2_seg_rows = 0;
+    p2_tokens.clear();
+  }
+
+  void clear_pending_step() {
+    clear_lin_ready();
+    clear_beam_ready();
+    clear_p2();
+  }
+
+  void save_lin_draft(int slot, int64_t pos, int32_t anchor, int depth, const DraftRow &row) {
+    last_lin_slot = slot;
+    last_lin_pos = pos;
+    last_lin_anchor = anchor;
+    last_lin_depth = depth;
+    last_lin_row = row;
+  }
+
+  void save_beam_tree(int slot, int64_t pos, int32_t anchor, int depth, const spark::MarkovBeamTree &tree) {
+    last_beam_slot = slot;
+    last_beam_pos = pos;
+    last_beam_anchor = anchor;
+    last_beam_depth = depth;
+    last_beam_tree = tree;
+  }
+
+  void arm_lin_ready(int slot, int32_t anchor, int64_t start, int depth, DraftRow row) {
+    clear_lin_ready();
+    lin_ready = true;
+    lin_slot = slot;
+    lin_anchor = anchor;
+    lin_start = start;
+    lin_depth = depth;
+    lin_row = std::move(row);
+  }
+
+  void arm_p2(int slot, int64_t pos0, int lane, bool is_window, int seg_rows, std::vector<int32_t> toks) {
+    clear_p2();
+    p2_ready = true;
+    p2_window = is_window;
+    p2_slot = slot;
+    p2_pos0 = pos0;
+    p2_lane = lane;
+    p2_seg_rows = seg_rows;
+    p2_tokens = std::move(toks);
+  }
+
+  bool matches_p2(int slot, int64_t pos0, const int32_t *toks, int n, bool is_window, int seg_rows) const {
+    if (!p2_ready || p2_window != is_window || p2_slot != slot || p2_pos0 != pos0 || p2_seg_rows != seg_rows ||
+        static_cast<int>(p2_tokens.size()) != n || !toks)
+      return false;
+    return std::equal(p2_tokens.begin(), p2_tokens.end(), toks);
+  }
+
+  void arm_beam_ready(int slot, int64_t next_pos, int leaf_row, int32_t direct_anchor, int depth,
+                      const spark::MarkovBeamTree &tree) {
+    clear_beam_ready();
+    beam_ready = true;
+    beam_slot = slot;
+    beam_next_pos = next_pos;
+    beam_leaf_row = leaf_row;
+    beam_direct_anchor = direct_anchor;
+    beam_depth = depth;
+    beam_tree = tree;
+  }
+
+  bool resolve_beam_hit(int slot, int64_t new_pos, int leaf_row, int32_t anchor, int min_nodes = 4) {
+    if (!beam_ready || slot != beam_slot || new_pos != beam_next_pos || leaf_row != beam_leaf_row) {
+      clear_beam_ready();
+      return false;
+    }
+    if (beam_direct_anchor >= 0) {
+      if (anchor == beam_direct_anchor && beam_tree.count >= 2 && beam_tree.ids[0] == anchor) {
+        beam_resolved = true;
+        beam_resolved_anchor = anchor;
+        ++gate.hits;
+        return true;
+      }
+      clear_beam_ready();
+      return false;
+    }
+    spark::MarkovBeamTree sub{};
+    if (reroot_beam_tree(beam_tree, anchor, min_nodes, sub)) {
+      beam_tree = sub;
+      beam_resolved = true;
+      beam_resolved_anchor = anchor;
+      ++gate.hits;
+      return true;
+    }
+    clear_beam_ready();
+    return false;
+  }
+
+  bool take_beam_tree(int slot, int64_t pos, int32_t anchor, spark::MarkovBeamTree &out) {
+    const bool hit = beam_ready && beam_resolved && slot == beam_slot && pos == beam_next_pos &&
+                     anchor == beam_resolved_anchor && beam_tree.count >= 2 && beam_tree.ids[0] == anchor;
+    if (hit) {
+      out = beam_tree;
+      current_step_from_pearl = true;
+    }
+    clear_beam_ready();
+    return hit;
+  }
+
+  void observe_step(int slot, int accepted_tokens, int64_t now_ns) {
+    if (gate_slot != slot) {
+      gate_slot = slot;
+      has_last_end = false;
+      gate.reset();
+    }
+    if (has_last_end && now_ns > last_end_ns) {
+      const double step_ms = static_cast<double>(now_ns - last_end_ns) * 1e-6;
+      if (step_ms < 2000.0) gate.observe(current_step_from_pearl, accepted_tokens, step_ms);
+    }
+    current_step_from_pearl = false;
+    has_last_end = true;
+    last_end_ns = now_ns;
+  }
+};
+
 // Only Stage 0 can run ahead of BatchEngine. It may write future CSA
 // positions, but its logical history advances only on a matching step.
 struct Carry {
@@ -387,6 +920,7 @@ struct Carry {
   int64_t b1_start = 0;
   int b1_depth = 0;
   std::function<bool(DraftRow &)> b1_collect;
+  PearlB1 pearl;
 
   Carry() = default;
   ~Carry() { drain_b1(); }
@@ -399,7 +933,7 @@ struct Carry {
         dst0_ready(other.dst0_ready), miss_streak(other.miss_streak), suppress_steps(other.suppress_steps),
         b1_slot(std::exchange(other.b1_slot, -1)), b1_anchor(std::exchange(other.b1_anchor, -1)),
         b1_start(std::exchange(other.b1_start, 0)), b1_depth(std::exchange(other.b1_depth, 0)),
-        b1_collect(std::exchange(other.b1_collect, {})) {}
+        b1_collect(std::exchange(other.b1_collect, {})), pearl(std::move(other.pearl)) {}
   Carry &operator=(Carry &&other) noexcept {
     if (this == &other) return *this;
     drain_b1();
@@ -424,6 +958,7 @@ struct Carry {
     b1_start = std::exchange(other.b1_start, 0);
     b1_depth = std::exchange(other.b1_depth, 0);
     b1_collect = std::exchange(other.b1_collect, {});
+    pearl = std::move(other.pearl);
     return *this;
   }
 
@@ -445,6 +980,7 @@ struct Carry {
 
   void arm_b1_predraft(int slot, int32_t anchor, int64_t start, int depth, std::function<bool(DraftRow &)> collect) {
     drain_b1();
+    pearl.clear_lin_ready();
     b1_slot = slot;
     b1_anchor = anchor;
     b1_start = start;
@@ -455,10 +991,17 @@ struct Carry {
     width = depth + 1;
   }
 
-  bool b1_pending() const { return static_cast<bool>(b1_collect); }
+  void arm_b1_pearl_lin(int slot, int32_t anchor, int64_t start, int depth, DraftRow row) {
+    drain_b1();
+    pearl.arm_lin_ready(slot, anchor, start, depth, std::move(row));
+    width = depth + 1;
+  }
+
+  bool b1_pending() const { return static_cast<bool>(b1_collect) || pearl.lin_ready; }
 
   void clear_prediction() {
     drain_b1();
+    pearl.clear_pending_step();
     members.clear();
     starts.clear();
     tokens.clear();
@@ -670,6 +1213,23 @@ struct Carry {
 
   std::vector<DraftRow> take_drafts(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
                                     int depth, const int64_t *positions) {
+    if (pearl.lin_ready) {
+      const bool match = (slots.size() == 1 && slots[0] == pearl.lin_slot && anchors.size() == 1 &&
+                          anchors[0] == pearl.lin_anchor && positions[slots[0]] == pearl.lin_start &&
+                          depth >= 1 && !pearl.lin_row.ids.empty());
+      DraftRow row = std::move(pearl.lin_row);
+      pearl.clear_lin_ready();
+      if (mb0_slots.empty() && members.empty()) width = 0;
+      if (match) {
+        if (static_cast<int>(row.ids.size()) > depth) row.ids.resize(static_cast<size_t>(depth));
+        if (static_cast<int>(row.alternate.size()) > depth) row.alternate.resize(static_cast<size_t>(depth));
+        if (static_cast<int>(row.confidence.size()) > depth) row.confidence.resize(static_cast<size_t>(depth));
+        pearl.current_step_from_pearl = true;
+        pearl.save_lin_draft(slots[0], positions[slots[0]], anchors[0], depth, row);
+        return {std::move(row)};
+      }
+      return {};
+    }
     if (b1_collect) {
       auto collect = std::exchange(b1_collect, {});
       const bool match = (slots.size() == 1 && slots[0] == b1_slot && anchors.size() == 1 &&
@@ -681,7 +1241,10 @@ struct Carry {
       if (mb0_slots.empty() && members.empty()) width = 0;
       DraftRow row;
       const bool ok = collect(row);
-      if (ok && match) return {std::move(row)};
+      if (ok && match) {
+        pearl.save_lin_draft(slots[0], positions[slots[0]], anchors[0], depth, row);
+        return {std::move(row)};
+      }
       return {};
     }
     if (slots != members || drafts.size() != slots.size()) return {};
