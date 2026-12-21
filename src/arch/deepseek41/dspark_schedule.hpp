@@ -1684,6 +1684,7 @@ class DSparkSchedule {
       return opt_.tree > 0 && opt_.tree_seqs > 0 && m_.tree_enabled();
     return false;
   }
+  bool native_trees() const { return kTreeNative && trees(); }
   bool beam_draft_enabled() const {
     if constexpr (requires { m_.beam_tree_enabled(); }) return m_.beam_tree_enabled();
     return true;

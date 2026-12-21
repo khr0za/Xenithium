@@ -108,6 +108,7 @@ class BareLookupDisabledStepModel final : public core::StepModel {
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override {
     return inner_->verifies_trees(slots, rows);
   }
+  bool supports_native_tree() const override { return inner_->supports_native_tree(); }
   bool supports_sam_branch() const override { return inner_->supports_sam_branch(); }
   int draft_depth(int sequences) const override { return inner_->draft_depth(sequences); }
   int wide_depth() const override { return inner_->wide_depth(); }

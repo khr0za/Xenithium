@@ -1501,7 +1501,7 @@ void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
   };
   const size_t s0_1024 = stage_group_bytes(1024u, kS0Extra);
   const size_t s1_1024 = stage_group_bytes(1024u, kS1Extra);
-  check(kS1Extra == 41056u && s1_1024 > s0_1024 && (s1_1024 - s0_1024) >= (29u << 20),
+  check(kS1Extra == 41056u && s1_1024 > s0_1024 && (s1_1024 - s0_1024) == (1024u + kRcap) * (kS1Extra - kS0Extra),
         "P16-B Stage 1 cold group budget must charge next_res + next_mix");
   // Under a 105 MiB tight group budget, Stage 0 fits 1024 rows while Stage 1 accurately caps below 1024 (no OOM).
   const size_t tight_cap = 105ull << 20;

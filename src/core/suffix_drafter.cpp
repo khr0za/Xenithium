@@ -1223,16 +1223,56 @@ SuffixDrafter::BeamFusionResult SuffixDrafter::fuse_beam_tree(std::vector<int32_
   int planned_nodes = 0;
   int prot_count = static_cast<int>(beam0_nodes.size());
 
+  // Preserve the highest-ranked DSpark side-branch node (e.g. Beam-1 at root) when room remains so
+  // leaf fusion never strips 100% of neural tree diversity.
+  if (R > prot_count && node_cap - prot_count > 1) {
+    for (int j = 1; j < R; ++j) {
+      if (!prot[static_cast<size_t>(j)] && prot[static_cast<size_t>(parents[static_cast<size_t>(j)])]) {
+        prot[static_cast<size_t>(j)] = 1;
+        ++prot_count;
+        break;
+      }
+    }
+  }
+
   auto has_planned_child = [&](int orig_node, int32_t tok) -> bool {
     for (const auto &g : grafts)
       if (g.attach_orig == orig_node && !g.tokens.empty() && g.tokens[0] == tok) return true;
     return false;
   };
 
+  // Pre-inspect Priority 2 partial root match so Priority 1 Beam-0 leaf extension does not starve it.
+  int reserve_direct = 0;
+  if (!direct.tokens.empty() && !direct.from_recycling) {
+    int plen = static_cast<int>(direct.tokens.size());
+    if (direct.is_tree()) {
+      plen = 0;
+      while (plen + 1 < static_cast<int>(direct.parents.size()) &&
+             direct.parents[static_cast<size_t>(plen + 1)] == plen)
+        ++plen;
+    }
+    int cur = 0;
+    int d_idx = 0;
+    while (d_idx < plen) {
+      const int ch = find_orig_child(cur, direct.tokens[static_cast<size_t>(d_idx)]);
+      if (ch < 0) break;
+      cur = ch;
+      ++d_idx;
+    }
+    if (d_idx < plen && cur != beam0_leaf && depth[static_cast<size_t>(cur)] < depth_cap) {
+      const int32_t first_tok = direct.tokens[static_cast<size_t>(d_idx)];
+      if (valid_tok(first_tok) && find_orig_child(cur, first_tok) < 0) {
+        const int tail = std::min(plen - d_idx, depth_cap - depth[static_cast<size_t>(cur)]);
+        const int room = std::max(0, node_cap - prot_count);
+        reserve_direct = std::min(tail, room > 7 ? std::min(2, room - 7) : (room >= 2 ? 1 : 0));
+      }
+    }
+  }
+
   // Priority 1: Beam-0 leaf suffix extension (GlobalRamCorpus + local SAM) up to depth_cap <= 15 inside R <= 16.
   bool beam0_extended = false;
   if (beam0_depth >= 1 && beam0_depth < depth_cap) {
-    const int max_by_cap = std::max(0, node_cap - prot_count);
+    const int max_by_cap = std::max(0, node_cap - prot_count - reserve_direct);
     const int want = std::min(depth_cap - beam0_depth, max_by_cap);
     if (want > 0) {
       const int eff_min = std::max(short_n_, min_leaf_match);

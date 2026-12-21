@@ -1212,10 +1212,10 @@ void test_mixed_load_itl_guard() {
            "ITL guard interleaves decode steps smoothly while long prefill runs");
   }
 
-  // Step 3: GapWarnings attribution when a 256-token prefill slice exceeds itl_gap_warn_ms
+  // Step 3: GapWarnings attribution when a mixed-load prefill slice exceeds itl_gap_warn_ms
   {
     ItlFakeModel slow_fm;
-    slow_fm.ms_per_1024_pf = 64.0;  // 256 rows -> 16 ms > 10 ms warning threshold
+    slow_fm.ms_per_1024_pf = 96.0;  // 128 rows -> 12 ms and 256 rows -> 24 ms, both > 10 ms threshold
     slow_fm.ms_per_decode = 1.0;
     core::BatchConfig bc2 = bc;
     bc2.itl_gap_warn_ms = 10.0;
@@ -1225,7 +1225,7 @@ void test_mixed_load_itl_guard() {
 
     core::SamplingParams sp_dec;
     sp_dec.temperature = 0.0f;
-    sp_dec.max_tokens = 24;
+    sp_dec.max_tokens = 64;
     slow_fm.slot_dec_left[0] = sp_dec.max_tokens - 1;
     eng2.submit(1, p_dec, sp_dec);
     col.wait_tokens(1, 2);
@@ -1234,6 +1234,7 @@ void test_mixed_load_itl_guard() {
     sp_long.temperature = 0.0f;
     sp_long.max_tokens = 2;
     eng2.submit(2, p_long, sp_long);
+    col.wait_finished(1, 20.0);
     col.wait_finished(2, 20.0);
 
     const auto itl2 = eng2.itl_stats();

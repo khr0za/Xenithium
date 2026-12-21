@@ -162,6 +162,9 @@ class StepModel {
   // verifies each tree's first path as a chain (exact: a tree's leading rows whose parents are the rows before them
   // are a chain). qwen35: a tree step attends densely, so not once a sequence of the step passes the page budget.
   virtual bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return true; }
+  // True when the model verifies arbitrary topological parent trees (e.g. verify_tree_mask),
+  // rather than only fixed single- or dual-leaf verify_tree layouts.
+  virtual bool supports_native_tree() const { return true; }
   // True when the model accepts an engine-injected single-leaf SAM alternate branch on a lone verify step.
   virtual bool supports_sam_branch() const { return false; }
   virtual int draft_depth(int sequences) const { (void)sequences; return 0; }

@@ -343,6 +343,7 @@ class StepAdapter final : public core::StepModel {
   bool verifies_trees(std::span<const int> slots, std::span<const int>) const override {
     return slots.size() == 1 && spark_.trees();
   }
+  bool supports_native_tree() const override { return spark_.native_trees(); }
   bool supports_sam_branch() const override { return spark_.trees(); }
   int wide_depth() const override { return spark_.trees() ? seg_rows_max() - 1 : 0; }
   int draft_depth(int sequences) const override { return spark_.depth(sequences); }

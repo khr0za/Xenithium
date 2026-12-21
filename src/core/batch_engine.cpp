@@ -1524,7 +1524,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       if (cap <= 0) return;
       bool native_tree_ok = false;
       int tree_cap = cap;
-      if (going == 1 && !r.constraint && (lk_only ? lk_only_tree : het_win)) {
+      if (going == 1 && !r.constraint && m_.supports_native_tree() && (lk_only ? lk_only_tree : het_win)) {
         const int one_slot[1] = {r.slot};
         const int one_rows[1] = {std::min(tree_seg_max + 1, std::max(2, step_rows))};
         native_tree_ok = m_.verifies_trees(one_slot, one_rows);
@@ -1533,7 +1533,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
               std::min(tree_seg_max, std::max(0, step_rows - 1)), std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
         }
       }
-      const bool beam_tree_active = !lk_only && going == 1 && !r.constraint && (!r.tree.empty() || native_tree_ok);
+      const bool beam_tree_active =
+          !lk_only && going == 1 && !r.constraint && m_.supports_native_tree() && (!r.tree.empty() || native_tree_ok);
       if (beam_tree_active && !native_tree_ok) {
         tree_cap = static_cast<int>(std::min<int64_t>(
             std::min({SuffixDrafter::kBeamFusionMaxNodes - 1, seg_max, std::max(0, step_rows - 1)}),
@@ -1789,8 +1790,8 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
                                      : std::min(kTreePathMax, std::min(m_.seg_rows_max(), m_.step_rows_at(1)));
     const int one_rows[1] = {max_one_rows};
     const bool native_tree =
-        going == 1 && !r.constraint && one_rows[0] >= 2 && (lk_only ? lk_only_tree : het_win) &&
-        m_.verifies_trees(one_slot, one_rows);
+        going == 1 && !r.constraint && one_rows[0] >= 2 && m_.supports_native_tree() &&
+        (lk_only ? lk_only_tree : het_win) && m_.verifies_trees(one_slot, one_rows);
     if (!direct.tokens.empty()) {
       if (direct.is_tree() && native_tree) {
         const int tree_cap = static_cast<int>(std::min<int64_t>(
@@ -1839,7 +1840,7 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
   //    r.tree inside R <= 16 (extending Beam-0 leaves up to depth 15 and grafting partial root
   //    matches while preserving Beam-0 depth-5 protection). Leaves r.drafts/r.tree bit-identical on miss.
   if (!r.tree.empty()) {
-    if (going == 1 && !r.constraint && r.tree.size() == r.drafts.size() + 1) {
+    if (going == 1 && !r.constraint && m_.supports_native_tree() && r.tree.size() == r.drafts.size() + 1) {
       const int model_rows = std::min(m_.seg_rows_max(), m_.step_rows_at(1));
       const int max_nodes = static_cast<int>(std::min<int64_t>({
           static_cast<int64_t>(SuffixDrafter::kBeamFusionMaxNodes),
@@ -3513,7 +3514,8 @@ void BatchEngine::loop() {
               if (first_cap > 0) {
                 const int one_rows_first = 1 + first_cap;
                 native_tree_first =
-                    target_n == 1 && !r.constraint && (lk_only ? lk_only_tree : (unequal_on() && het_window_supported(m_))) &&
+                    target_n == 1 && !r.constraint && m_.supports_native_tree() &&
+                    (lk_only ? lk_only_tree : (unequal_on() && het_window_supported(m_))) &&
                     m_.verifies_trees(std::span<const int>(&r.slot, 1),
                                       std::span<const int>(&one_rows_first, 1));
                 const int first_min_m = lk_only ? lookup_only_min_match(cfg_, *r.sam) : sam_min_match();
