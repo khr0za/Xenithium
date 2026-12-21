@@ -657,81 +657,89 @@ inline void iq_group_pass(const Args &a, simd<uint32_t, (NB * DEC::BX + 3) / 4> 
   }
 }
 
-template <int T, int NB, bool GU>
-class IqGroupedK;
-
 // A slot already deduplicates the expert. Choose its tile on the device each replay.
 // Keep the narrow dp4a grid for singleton masks. Shared experts use the first
 // fraction of that grid, with 16 columns per item and no second launch or list.
 template <typename DEC, int NB, typename Args>
-sycl::event iq_grouped(sycl::queue &q, const Args a, int nl, int columns) {
-  constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
-  constexpr bool iq1 = std::is_same_v<DEC, DecIq1s>;
-  constexpr int LK = iq1 ? (gu ? 3 : 1) : 2, SG = iq1 ? 1 : 2;
-  constexpr int tab = LK == 3 ? DEC::kTableBytes : 0;
-  constexpr int red = gu ? 2 * kIqSMax * 8 * 16 * sizeof(float) : 0;
-  constexpr int R = gu ? 8 : NB == 2 ? 4 : 2;
-  constexpr int NW = (NB * DEC::BX + 3) / 4;
-  constexpr bool odd = NB * DEC::BX % 4 != 0;
+struct IqGroupedK {
+  static constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
+  static constexpr int R = gu ? 8 : NB == 2 ? 4 : 2;
+  Args a;
+  int nl, columns, items, wg;
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+  }
+
+  void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+    constexpr bool iq1 = std::is_same_v<DEC, DecIq1s>;
+    constexpr int LK = iq1 ? (gu ? 3 : 1) : 2, SG = iq1 ? 1 : 2;
+    constexpr int tab = LK == 3 ? DEC::kTableBytes : 0;
+    constexpr int red = gu ? 2 * kIqSMax * 8 * 16 * sizeof(float) : 0;
+    constexpr int NW = (NB * DEC::BX + 3) / 4;
+    constexpr bool odd = NB * DEC::BX % 4 != 0;
+    if constexpr (gu) esimd::slm_init<tab + red>();
+    const int lid = static_cast<int>(it.get_local_id(1)), j = static_cast<int>(it.get_group(1));
+    const int tile = gu ? j : j * items + lid;
+    const int s = gu ? lid % a.S : 0;
+    IqCtx ctx = iq_ctx<false>();
+    bool ready = false;
+    for (int hi = static_cast<int>(it.get_group(0)); hi < nl; hi += wg) {
+      int u, first, n;
+      const uint8_t *blob;
+      uint32_t mask;
+      if (!iq_grid_slot(a.rt, a.cap, nl, hi, u)) break;
+      if (!iq_wg_rows<false>(a.rt, nullptr, nullptr, nullptr, u, blob, mask, first, n)) continue;
+      if (n > 1 && tile >= columns / 16) continue;
+      if constexpr (LK == 3) {
+        if (!ready) iq_slm_table<DEC>(lid, items);
+        ready = true;
+      }
+      const size_t hbase = static_cast<size_t>(u) * a.kM;
+      if constexpr (gu) blob += (lid < a.S ? a.gate_off : a.up_off) + s * (NB * DEC::BX);
+      else blob += a.down_off;
+      const uint8_t *wp = blob + static_cast<size_t>(tile) * (n == 1 ? R : 16) * a.row_bytes;
+      if (n == 1) {
+        simd<uint32_t, NW> raw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+          raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + r * a.row_bytes - (odd && (r & 1) ? 2 : 0)));
+        int idx[1];
+        iq_next_rows(mask, idx);
+        simd<int32_t, NB * 64> aq;
+        simd<float, NB * 8> ad;
+        iq_pq_load<NB>(a.pq, (gu ? 0 : hbase) + idx[0], s * NB, aq, ad);
+        const auto sums = iq_rows<DEC, LK, SG, NB, R, 1>(raw, ctx, aq, ad, a.zero);
+        if constexpr (gu) iq_gu_store<R, 1, false>(a, sums, idx, 1, 0, lid, 0, tile, hbase, tab);
+        else esimd::block_store<float, R>(a.partial + (hbase + idx[0]) * a.H + tile * R, sums);
+        continue;
+      }
+      simd<uint32_t, NW> raw[16];
+#pragma unroll
+      for (int r = 0; r < 16; ++r)
+        raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + r * a.row_bytes - (odd && (r & 1) ? 2 : 0)));
+      for (int p0 = 0; p0 < n;) {
+        const int pr = iq_decode_width(n - p0, a.row2 != 0);
+        if (pr == 8) iq_group_pass<DEC, LK, SG, NB, 8>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
+        else if (pr == 4) iq_group_pass<DEC, LK, SG, NB, 4>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
+        else if (pr == 2) iq_group_pass<DEC, LK, SG, NB, 2>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
+        else iq_group_pass<DEC, LK, SG, NB, 1>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
+        p0 += pr;
+      }
+    }
+  }
+};
+
+template <typename DEC, int NB, typename Args>
+sycl::event iq_grouped(sycl::queue &q, const Args &a, int nl, int columns) {
+  using Kernel = IqGroupedK<DEC, NB, Args>;
   int items;
-  if constexpr (gu) items = 2 * a.S;
+  if constexpr (Kernel::gu) items = 2 * a.S;
   else items = a.G;
   const int wg = a.cap > 0 ? a.cap : nl;
-  const int tiles = columns / R / (gu ? 1 : items);
-  return q.parallel_for<IqGroupedK<static_cast<int>(DEC::kType), NB, gu>>(
-      sycl::nd_range<2>({static_cast<size_t>(wg), static_cast<size_t>(tiles) * items}, {1, static_cast<size_t>(items)}),
-      sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
-      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-        if constexpr (gu) esimd::slm_init<tab + red>();
-        const int lid = static_cast<int>(it.get_local_id(1)), j = static_cast<int>(it.get_group(1));
-        const int tile = gu ? j : j * items + lid;
-        const int s = gu ? lid % a.S : 0;
-        IqCtx ctx = iq_ctx<false>();
-        bool ready = false;
-        for (int hi = static_cast<int>(it.get_group(0)); hi < nl; hi += wg) {
-          int u, first, n;
-          const uint8_t *blob;
-          uint32_t mask;
-          if (!iq_grid_slot(a.rt, a.cap, nl, hi, u)) break;
-          if (!iq_wg_rows<false>(a.rt, nullptr, nullptr, nullptr, u, blob, mask, first, n)) continue;
-          if (n > 1 && tile >= columns / 16) continue;
-          if constexpr (LK == 3) {
-            if (!ready) iq_slm_table<DEC>(lid, items);
-            ready = true;
-          }
-          const size_t hbase = static_cast<size_t>(u) * a.kM;
-          if constexpr (gu) blob += (lid < a.S ? a.gate_off : a.up_off) + s * (NB * DEC::BX);
-          else blob += a.down_off;
-          const uint8_t *wp = blob + static_cast<size_t>(tile) * (n == 1 ? R : 16) * a.row_bytes;
-          if (n == 1) {
-            simd<uint32_t, NW> raw[R];
-#pragma unroll
-            for (int r = 0; r < R; ++r)
-              raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + r * a.row_bytes - (odd && (r & 1) ? 2 : 0)));
-            int idx[1];
-            iq_next_rows(mask, idx);
-            simd<int32_t, NB * 64> aq;
-            simd<float, NB * 8> ad;
-            iq_pq_load<NB>(a.pq, (gu ? 0 : hbase) + idx[0], s * NB, aq, ad);
-            const auto sums = iq_rows<DEC, LK, SG, NB, R, 1>(raw, ctx, aq, ad, a.zero);
-            if constexpr (gu) iq_gu_store<R, 1, false>(a, sums, idx, 1, 0, lid, 0, tile, hbase, tab);
-            else esimd::block_store<float, R>(a.partial + (hbase + idx[0]) * a.H + tile * R, sums);
-            continue;
-          }
-          simd<uint32_t, NW> raw[16];
-#pragma unroll
-          for (int r = 0; r < 16; ++r)
-            raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + r * a.row_bytes - (odd && (r & 1) ? 2 : 0)));
-          for (int p0 = 0; p0 < n;) {
-            const int pr = iq_decode_width(n - p0, a.row2 != 0);
-            if (pr == 8) iq_group_pass<DEC, LK, SG, NB, 8>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
-            else if (pr == 4) iq_group_pass<DEC, LK, SG, NB, 4>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
-            else if (pr == 2) iq_group_pass<DEC, LK, SG, NB, 2>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
-            else iq_group_pass<DEC, LK, SG, NB, 1>(a, raw, ctx, mask, n, p0, lid, s, tile, hbase, tab);
-            p0 += pr;
-          }
-        }
-      });
+  const int tiles = columns / Kernel::R / (Kernel::gu ? 1 : items);
+  return q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(wg), static_cast<size_t>(tiles) * items}, {1, static_cast<size_t>(items)}),
+                        Kernel{a, nl, columns, items, wg});
 }
 
 // ---- dispatch --------------------------------------------------------------------------------------------------------

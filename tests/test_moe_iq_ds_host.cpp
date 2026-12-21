@@ -191,7 +191,7 @@ void check_decode_tile(const k::IqBlobLayout &l, const char *name, int card, std
     }
   }
 
-  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 32}) {
+  for (int rows = 1; rows <= kXRows; ++rows) {
     const uint32_t all = UINT32_MAX >> (32 - rows);
     // One expert shared by every row, one sparse expert, and a singleton.
     for (uint32_t mask : {all, all & 0xa52b6d95u, 1u << (rows - 1)}) {
@@ -203,6 +203,8 @@ void check_decode_tile(const k::IqBlobLayout &l, const char *name, int card, std
       int p0 = 0, passes = 0;
       bool ok = true;
       auto pass = [&]<int MR>() {
+        const int live = std::min(n - p0, 8);
+        if (MR < live || MR / 2 >= live) return false;
         int idx[MR];
         k::iqk::iq_next_rows(mm, idx);
         for (int m = 0; m < MR; ++m)
@@ -248,7 +250,7 @@ void check_decode() {
       check_decode_tile(l, "up", -1, rng);
       for (int card = 0; card < cards; ++card) check_decode_tile(l, "down", card, rng);
       if (cards == 8) check_decode_tile(k::iq_tp_layout(H, 2048, cards, t, t), "down", 0, rng);
-      std::printf("TP%d %s grouped gate/up/down vs scalar, R=1..8,16,24,32\n", cards, type_name(t));
+      std::printf("TP%d %s grouped gate/up/down vs scalar, R=1..32\n", cards, type_name(t));
     }
   }
 }
