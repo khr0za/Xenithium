@@ -1064,7 +1064,7 @@ void p12b_prefix_skip_and_kprof_contract() {
           uint64_t acc = mix64(cur[static_cast<size_t>(r)], static_cast<uint64_t>(l * 31 + 7));
           const int64_t w0 = std::max<int64_t>(0, p - (kWin - 1));
           for (int64_t k = w0; k <= p; ++k) acc = mix64(acc, st.win[static_cast<size_t>(l)][static_cast<size_t>(k)]);
-          if (l <= kLastKv) acc = mix64(acc, st.kv20[static_cast<size_t>(p / 2)]);
+          if (l == kLastKv) acc = mix64(acc, st.kv20[static_cast<size_t>(p / 2)]);
           next[static_cast<size_t>(r)] = acc;
         }
         cur = std::move(next);
@@ -1096,7 +1096,7 @@ void p12b_prefix_skip_and_kprof_contract() {
         uint64_t acc = mix64(cur[static_cast<size_t>(p)], static_cast<uint64_t>(l * 31 + 7));
         const int64_t w0 = std::max<int64_t>(0, p - (kWin - 1));
         for (int64_t k = w0; k <= p; ++k) acc = mix64(acc, win[static_cast<size_t>(l)][static_cast<size_t>(k)]);
-        if (l <= kLastKv) acc = mix64(acc, kv20[static_cast<size_t>(p / 2)]);
+        if (l == kLastKv) acc = mix64(acc, kv20[static_cast<size_t>(p / 2)]);
         next[static_cast<size_t>(p)] = acc;
       }
       cur = std::move(next);

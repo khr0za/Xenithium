@@ -2628,12 +2628,14 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
     eng.submit(1, prompt_16k, sp);
     const bool ok1 = col.wait_finished(1);
     const int cold_rows = fm.total_prefill_rows;
+    const int cold_refused = fm.snap_refused_skipped;
     eng.submit(2, prompt_16k, sp);
     const bool ok2 = col.wait_finished(2);
     const int warm_rows = fm.total_prefill_rows - cold_rows;
     const auto st = eng.stats();
     eng.stop();
-    expect(ok1 && ok2 && fm.snap_refused_skipped == 3 && fm.snap_saves == 0 && st.prefix_hits == 0 && warm_rows == 16235,
+    expect(ok1 && ok2 && cold_refused == 3 && fm.snap_refused_skipped == 6 && fm.snap_saves == 0 && st.prefix_hits == 0 &&
+               warm_rows == 16235,
            "P12-B repro: uncapped multi-chunk PromptSkipPlan refuses 4K/8K/12K snapshots and yields warm cached=0");
   }
 

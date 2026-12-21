@@ -3607,9 +3607,40 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           if (c == 0) ta += ms_since(t0);
           return;
         }
-        reduce(0);
-        if (c == 0) pf_mark(kPfWire);
-        ffn_input_range(c, out0, active_out);
+        auto reduce_ffn_fused = [&]() -> bool {
+          const size_t cs = static_cast<size_t>(c);
+          auto wire = active_sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
+          const int width = active_sum.fold * H;
+          auto hs_call = hs;
+          if (active_sum.fold == 1) hs_call.rows_cap = S.mhc.shape.rows_cap;
+          for (int i = 0; i < active_sum.calls; ++i) {
+            const int call_rows = active_sum.start(i + 1) - active_sum.start(i);
+            if (active_sum.fold > 1) wire.quad.dma.live_tokens = active_sum.call_tokens(i, active_out);
+            if (!k::oct_dma_mhc_post_pre_supported(&wire, hs_call, call_rows, S.mhc.ffn_norm[cs][ls])) return false;
+          }
+          for (int i = 0; i < active_sum.calls; ++i) {
+            const int call_rows = active_sum.start(i + 1) - active_sum.start(i);
+            const size_t tok_off = static_cast<size_t>(active_sum.start(i)) * static_cast<size_t>(active_sum.fold);
+            const int r0 = out0 + static_cast<int>(tok_off);
+            const int parity = active_sum.slot(pair_parity_, 0, i);
+            if (active_sum.fold > 1) wire.quad.dma.live_tokens = active_sum.call_tokens(i, active_out);
+            const k::MhcScratch mhc_sc =
+                active_sum.fold > 1 ? k::MhcScratch{T.yf + static_cast<size_t>(r0) * H, T.hsc.count + r0} : cards_[cs]->hsc;
+            k::pair_reduce_mhc_post_pre(
+                q, call_rows, width, T.yf + static_cast<size_t>(r0) * H, wire, parity,
+                G.card[c].y + static_cast<size_t>(r0) * H, hs_call, G.card[c].res + static_cast<size_t>(r0) * W,
+                S.mhc.ffn[cs][ls], mhc_sc, S.mhc.ffn_norm[cs][ls], G.card[c].x + static_cast<size_t>(r0) * H,
+                G.card[c].mix + static_cast<size_t>(r0), G.card[c].mix + static_cast<size_t>(r0));
+          }
+          return true;
+        };
+        if (reduce_ffn_fused()) {
+          if (c == 0) pf_mark(kPfWire);
+        } else {
+          reduce(0);
+          if (c == 0) pf_mark(kPfWire);
+          ffn_input_range(c, out0, active_out);
+        }
         const auto &w = S.moe.w[c][m];
         const auto shape = S.moe.shape_of(c);
         const bf16 *x_out = G.card[c].x + static_cast<size_t>(out0) * H;

@@ -1282,7 +1282,12 @@ bool DSparkGpu::beam_result(spark::MarkovBeamTree &out, int slot) const {
   const auto &st = output_[socket]->beam_state;
   const int max_nodes = cards_[socket * tp]->markov_beam_nodes;
   const bool stochastic = plan_[socket]->sample.inv_temp > 0.f;
-  spark::build_markov_beam_tree(st.cands, st.cand_count, plan_[socket]->tokens[0], max_nodes, out, stochastic);
+  const int depth_cap = plan_[socket]->sample.max_beam_depth > 0 ? plan_[socket]->sample.max_beam_depth : 0;
+  const float drop_cut = (!stochastic && plan_[socket]->sample.beam0_drop_cut > 0.f)
+                             ? plan_[socket]->sample.beam0_drop_cut
+                             : 0.f;
+  spark::build_markov_beam_tree(st.cands, st.cand_count, plan_[socket]->tokens[0], max_nodes, out, stochastic,
+                                depth_cap, drop_cut);
   return true;
 }
 
