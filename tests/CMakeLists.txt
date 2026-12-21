@@ -55,6 +55,7 @@ xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quan
 xenithium_test(qwen38-dense-bf16-host LIBS xenithium_model xenithium_pack)  # Qwen4-35B-A3B BF16 dense-trunk mode (--dense-bytes 2): plan, VRAM delta, pack parity, settings
 xenithium_test(track-b-parity-host LIBS xenithium_pack xenithium_util)  # Track B / B2 kernel optimizations host numerical parity and launch rules
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
+xenithium_test(rt-b1-latency LIBS Threads::Threads)
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs

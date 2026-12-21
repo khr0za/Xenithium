@@ -365,10 +365,7 @@ void Queue::fill(void *dst, uint8_t value, size_t bytes, bool blocking) {
   submit(blocking);
 }
 
-void Queue::wait() {
-  check(zeCommandQueueSynchronize(queue_, UINT64_MAX), "zeCommandQueueSynchronize");
-  pending_ = false;
-}
+void Queue::wait() { settle(); }
 
 double Queue::time_copy(void *dst, const void *src, size_t bytes, int iters) {
   // Level Zero reports kernel timestamps on events, not copy timestamps, so a
