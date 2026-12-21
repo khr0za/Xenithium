@@ -4667,7 +4667,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       e.router = dense_gemm(q, rows, x, rw, sc.logits);
     }
     stamp_part(q, sc, 0);
-    if ((small || paired) && w.iq.gu != IqType::iq4_xs && moe_esimd::can_route_esimd<kM>(s, rows, link)) {
+    if ((small || paired) && iqk::iq_route_prequant(kM, w.iq.gu) && moe_esimd::can_route_esimd<kM>(s, rows, link)) {
       e.route = moe_esimd::dispatch_route_esimd<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits,
                                                    w.route_bias, x, iq_wide::small_x(s, kM, sc));
       prepared = true;
@@ -4734,8 +4734,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
         stamp_part(q, sc, 2);
         e.down = iq_wide::dispatch_b1_fused_dn(q, s, kM, w, sc, live_r, link.mail != nullptr);
       } else if (small || paired) {
-        // IQ4_XS needs interleaved codes. CPU and explicit-id routers
-        // also require a separate input quantization launch.
+        // Wide shapes, IQ4_XS and routers without quantization all use this launch.
         if (!prepared) {
           auto *pq = iq_wide::small_x(s, kM, sc);
           if (w.iq.gu == IqType::iq4_xs) iq_wide::prequant_x<true, 2>(q, rows, x, s.hidden, pq);

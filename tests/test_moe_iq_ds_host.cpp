@@ -288,6 +288,11 @@ void check_paired_dispatch() {
   using T = k::IqType;
   static_assert(kPairedGateSlm == 22528 && kPairedDownSlm == 8960);
   static_assert(kPairedGateSlm <= 32 * 1024 && kPairedDownSlm <= 32 * 1024);
+  static_assert(iq_route_prequant(k::row_shape(8), T::iq3_xxs));
+  static_assert(!iq_route_prequant(k::row_shape(8), T::iq4_xs));
+  static_assert(!iq_route_prequant(k::row_shape(9), T::iq3_xxs));
+  static_assert(!iq_route_prequant(k::row_shape(16), T::iq3_xxs));
+  static_assert(!iq_route_prequant(k::row_shape(32), T::mxfp4));
   constexpr T types[] = {T::iq3_xxs, T::iq3_s, T::q3_k, T::iq4_xs, T::q4_k, T::q6_k, T::mxfp4};
   for (int cards : {4, 8}) {
     for (T gu : types) {

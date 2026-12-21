@@ -17,6 +17,12 @@ inline constexpr bool iq_paired_type(IqType type) {
   return stream_iq(type) || type == IqType::q4_k || type == IqType::iq4_xs || type == IqType::q6_k;
 }
 
+// route_esimd emits input codes only for shapes up to eight rows.
+// IQ4_XS always needs the separate interleaved quantizer.
+inline constexpr bool iq_route_prequant(int kM, IqType gu) {
+  return kM <= 8 && gu != IqType::iq4_xs;
+}
+
 // Keep the direct small kernels for their original formats. The paired
 // kernel also handles interleaved IQ4_XS and the two Q6_K half scales.
 inline constexpr bool iq_paired_shape(int cards, int rows, IqType gu, IqType dn) {
