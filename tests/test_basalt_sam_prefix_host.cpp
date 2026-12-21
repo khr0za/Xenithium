@@ -2436,13 +2436,8 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
 
 void test_p12b_16k_prefix_skip_and_cow_hit() {
   struct Prefix16kPromptSkipModel {
-    static constexpr int kSlots = 1;
-    static constexpr int64_t kCap = 32768;
-    static constexpr int kGroupRows = 4096;
-    static constexpr int kRowsCap = 32;
-    static constexpr int kLayers = 40;
-    static constexpr int kLastKv = 20;
-    static constexpr int kWin = 128;
+    enum : int { kSlots = 1, kGroupRows = 4096, kRowsCap = 32, kLayers = 40, kLastKv = 20, kWin = 128 };
+    enum : int64_t { kCap = 32768 };
 
     FakeDs41Config cfg{kVocab};
     d::Ds41KvPool pool{kSlots, kCap, true, true, true};
@@ -2488,7 +2483,7 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
     void note_prompt(int slot, int64_t total, int64_t restored) {
       (void)restored;
       if (slot < 0 || slot >= kSlots) return;
-      const int64_t end = total > 0 ? std::min(total, kCap) : 0;
+      const int64_t end = total > 0 ? std::min<int64_t>(total, kCap) : 0;
       prompt_end[slot] = (end > pos[slot]) ? end : 0;
       prompt_skipped[slot] = false;
     }
