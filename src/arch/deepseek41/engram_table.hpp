@@ -29,7 +29,7 @@ inline constexpr int pair_offset(int n, int col, int k) {
 // Binds a host memory range to a single Linux NUMA node via MPOL_BIND.
 // Returns true on success; false when unsupported or denied (caller keeps working).
 inline bool bind_numa_node(void *ptr, size_t bytes, int node, unsigned flags = 0u) {
-#if defined(__linux__) && defined(SYS_mbind) && defined(MPOL_BIND)
+#if defined(__linux__) && defined(SYS_mbind)
   if (!ptr || bytes == 0 || node < 0 || node >= static_cast<int>(sizeof(unsigned long) * 8 - 1)) return false;
   const unsigned long mask = 1ul << static_cast<unsigned>(node);
   const unsigned long maxnode = static_cast<unsigned long>(sizeof(unsigned long) * 8);
