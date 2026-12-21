@@ -733,6 +733,9 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
     for (auto &d : cs) {
       d.q->memset(d.sel[4].ids, 0xff, rows * T * 4);
       d.q->memset(d.sel[4].n, 0xff, rows * 4);
+      // Poison the lists on each run. Only the first eight ID lists
+      // per row are writable, even when all 2,048 tile scores tie.
+      d.q->memset(d.sc.cand_id, 0xff, rows * 16 * T * sizeof(int32_t));
       run(d, rows, false);
     }
     for (auto &d : cs) d.q->wait_and_throw();
@@ -752,9 +755,10 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
       const auto keys = rd(*d.q, d.sc.cand_key, rows * 16 * T);
       const auto idx = rd(*d.q, d.sc.cand_id, rows * 16 * T);
       const bool split = distributed && rows >= cards;
-      bool exact = true;
+      bool exact = true, bounded = true;
       for (int r = split ? rows * c / cards : 0; r < (split ? rows * (c + 1) / cards : rows); ++r) {
         const int i = r * 16 * T, end = i + KB * B / chunk * T;
+        bounded &= std::all_of(idx.begin() + end, idx.begin() + i + 16 * T, [](int32_t id) { return id == -1; });
         for (int j = i; j < end; ++j) {
           if (keys[j] == local_key[j] && idx[j] == local_id[j]) continue;
           if (exact)
@@ -765,6 +769,7 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
         }
       }
       expect(exact, fmt("fused R=%d card %d: all local score keys and logical IDs match exactly", rows, c));
+      expect(bounded, fmt("fused R=%d card %d: unused candidate ID lists remain untouched", rows, c));
     }
   }
 }
