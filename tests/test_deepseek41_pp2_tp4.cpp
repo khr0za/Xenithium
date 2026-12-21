@@ -234,6 +234,72 @@ void parity(const d::Config &cfg, int batch, int width) {
   std::printf("40-layer BF16 residuals, logits and picks match, B=%d rows per slot=%d\n", batch, width);
 }
 
+// Exercise a long causal stream at the F19/A20 boundary. Use the IQ down
+// and mHC references with a short vocabulary to compare every output row.
+// The shorter parity() cases above exercise all 40 layers including CSA.
+void prompt_groups(d::Config cfg) {
+  constexpr int n = 2061;
+  cfg.vocab = 128;
+  Reference ref(cfg, 4);
+  auto block = [&](State state, int layer, const Row &prior) {
+    std::array<float, W> res;
+    std::transform(state.res.begin(), state.res.end(), res.begin(), unpack);
+    Row x;
+    k::mhc_pre_ref(ref.mhc, 1, res.data(), ref.fn.data(), ref.base.data(), ref.scales, ref.norm.data(),
+                   x.data(), &state.mix, nullptr, layer == 19 ? nullptr : &state.mix);
+    for (int j = 0; j < H; ++j) x[j] = unpack(bf16(x[j] + prior[j] / 8));
+    auto y = ref.down(layer, x);
+    k::mhc_post_ref(ref.mhc, 1, res.data(), y.data(), &state.mix);
+    std::transform(res.begin(), res.end(), state.res.begin(), bf16);
+    return state;
+  };
+  auto seed = [](int r) {
+    State s;
+    for (int j = 0; j < W; ++j) s.res[j] = bf16(((17 * r + 7 * j) % 53 - 26) / 16.f);
+    return s;
+  };
+  auto advance = [](Row &prior, const State &s) {
+    std::transform(s.res.begin(), s.res.begin() + H, prior.begin(), unpack);
+  };
+  Row a{}, b{};
+  std::vector<decltype(ref.project(State{}))> expected;
+  for (int start = 0; start < n; start += 128) {
+    std::vector<State> group;
+    for (int r = start; r < std::min(n, start + 128); ++r) {
+      group.push_back(block(seed(r), 19, a));
+      advance(a, group.back());
+    }
+    for (const auto &state : group) {
+      auto result = block(state, 20, b);
+      advance(b, result);
+      expected.push_back(ref.project(result));
+    }
+  }
+  for (int cap : {256, 512, 1024}) {
+    Row first{}, second{};
+    std::vector<State> current(cap), next(cap);
+    int produced = 0, consumed = 0;
+    auto send = [&](pp::Chunk chunk) {
+      check(chunk.begin == produced && chunk.rows <= cap, "group producer order");
+      for (int i = 0; i < chunk.rows; ++i) {
+        next[i] = block(seed(produced++), 19, first);
+        advance(first, next[i]);
+      }
+    };
+    auto consume = [&](pp::Chunk chunk, bool last) {
+      check(chunk.begin == consumed && last == (chunk.begin + chunk.rows == n), "group consumer order");
+      for (int i = 0; i < chunk.rows; ++i) {
+        const auto result = block(current[i], 20, second);
+        advance(second, result);
+        check(ref.project(result) == expected.at(consumed++), "group logits or pick differ from C=128");
+      }
+    };
+    pp::prompt_pipeline(n, cap, send, [&] { current.swap(next); }, consume);
+    check(consumed == n && produced == n, "missing prompt tail");
+    std::printf("Host F19/20 fixture: %d logits rows and picks match C=128 at C=%d\n", n, cap);
+  }
+}
+
 void schedule() {
   using Key = d::StepGraphKey;
   int64_t pos[16];
@@ -379,6 +445,7 @@ int main() {
   for (int n : {5, 6}) parity(cfg, 1, n);
   parity(cfg, 3, 4);
   for (int width : {2, 3, 4}) parity(cfg, 16, width);
+  prompt_groups(cfg);
   schedule();
   tree_mask(cfg);
   verify_rollback();

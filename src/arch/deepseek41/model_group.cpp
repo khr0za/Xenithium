@@ -55,7 +55,11 @@ void Model::setup_group(const l0::Loader &loader) {
     return;
   }
   const PromptStreamEnv pse = prompt_stream_env();
-  const bool resident = !cpu_on_ && nc_ == 8 && pse.on;
+  const bool resident = !cpu_on_ && (nc_ == 8 || opt_.pp2_tp4) && pse.on;
+  if (opt_.pp2_tp4 && !resident) {
+    ls_.prompt_group = "PP2 step pipeline";
+    return;
+  }
   if (!cpu_on_ && !resident) {
     ls_.prompt_group = "off (no CPU pool: every expert is in VRAM)";
     return;
@@ -72,11 +76,12 @@ void Model::setup_group(const l0::Loader &loader) {
   const auto &cs = sets_->csa.shape;
   const size_t W = sets_->mhc.shape.width(), R32 = static_cast<size_t>(k::kStepRows32);
   size_t sel_bytes = 0;  // one chunk's selections
-  for (int l : cfg_.index_sources) sel_bytes += R32 * (cs.top_k + 1) * 4 + (l == cs.cand_src ? R32 * (cs.cand_blocks + 1) * 4 : 0);
+  for (int l : cfg_.index_sources)
+    if (cfg_.owns(l)) sel_bytes += R32 * (cs.top_k + 1) * 4 + (l == cs.cand_src ? R32 * (cs.cand_blocks + 1) * 4 : 0);
   const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix);
   const size_t per_chunk = k::kSegRec * 4 + sel_bytes + 64 * 8;  // + the allocations' rounding
   size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_DS_PROMPT_GROUP_MIB", 512))) << 20;
-  const double floor_gib = util::env_real_or("XEN_DS_PROMPT_GROUP_FLOOR_GIB", 3.0);
+  const double floor_gib = std::max(0.0, util::env_real_or("XEN_DS_PROMPT_GROUP_FLOOR_GIB", 3.0));
   auto free_gib = [&](int c) {
     const auto v = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c))));
     return v.ok ? static_cast<double>(v.free) / 1073741824.0 : -1.0;
@@ -91,25 +96,55 @@ void Model::setup_group(const l0::Loader &loader) {
     free_min = c == 0 ? f : std::min(free_min, f);
   }
   std::string floor_note = "; free VRAM unknown (no sysman): no floor check";
+  size_t available = 0;
   if (free_min >= 0) {
     const double room = (free_min - floor_gib) * 1073741824.0 - 64.0 * 1048576.0;
     char b[160];
     std::snprintf(b, sizeof b, "; free VRAM before it %.2f GiB (lowest card), floor %.2f GiB", free_min, floor_gib);
     floor_note = b;
-    if (room < static_cast<double>(budget)) {
-      budget = room > 0 ? static_cast<size_t>(room) : 0;
+    available = room > 0 ? static_cast<size_t>(room) : 0;
+    if (available < budget) {
+      budget = available;
       floor_note += ": budget cut";
     }
   }
-  const size_t one = per_row * cap + per_chunk;
-  if (budget < 4096 + one) {
-    ls_.prompt_group = "off (no VRAM room for one step above the floor" + floor_note + ")";
+  const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
+  auto buffers = [&](int rows) { return k::moe_rows_sizes(sets_->moe.shape_of(0), rows, E); };
+  auto bytes32 = [](size_t count) { return std::max<size_t>(64, count * 4); };
+  auto scratch = [&](const k::MoeRowsSizes &z) {
+    return bytes32(z.ids) + bytes32(z.row) + (z.seg + z.blk) * 4 + 2 * 64 +
+           (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
+  };
+  auto extra_picks = [&](size_t rows) {
+    return pse.experts ? 2 * bytes32(rows * K) + static_cast<size_t>(E) * 8 : 0;
+  };
+  const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", opt_.pp2_tp4 ? 1024 : 4096)) / cap * cap;
+  int G = 0;
+  ResidentPrompt plan;
+  if (resident) {
+    // S0 and TP8 stage both Engram tables. S1 receives the next residual
+    // and lagged mix while the current group uses the first pair.
+    const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : kEngramLayers * kEngramDim * 2;
+    auto group_bytes = [&](size_t rows) {
+      return (rows + R32) * (per_row + extra) + bytes32(rows / cap * k::kSegRec) + rows / cap * sel_bytes;
+    };
+    auto stream_bytes = [&](size_t rows, int pass) {
+      return (rows + R32) * H * 4 + rows * E * 4 + 2 * bytes32(rows * K) + 2 * bytes32(rows) +
+             extra_picks(rows) + scratch(buffers(pass));
+    };
+    const int limit = util::env_set("XEN_DS_PROMPT_STREAM_PASS") ? pse.pass_rows : 0;
+    plan = fit_resident_prompt(want, cap, limit, budget, pse.reserve_bytes(), available, group_bytes, stream_bytes);
+    G = plan.rows;
+  } else {
+    const size_t one = per_row * cap + per_chunk;
+    if (budget >= 4096 + one) G = std::min<size_t>(want, (budget - 4096) / one * cap);
+  }
+  if (!G) {
+    ls_.prompt_group = resident && free_min < 0 ? "off (resident scratch requires a free VRAM reading)"
+                                               : "off (no room for a prompt group" + floor_note + ")";
     std::fprintf(stderr, "deepseek41: prompt group %s\n", ls_.prompt_group.c_str());
     return;
   }
-  const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", 4096)) / cap * cap;
-  const int fit = static_cast<int>((budget - 4096) / one) * cap;
-  const int G = std::min(want, fit);
   auto grp = std::make_unique<Group>();
   grp->rows = G, grp->chunks = G / cap;
   const size_t Rg = static_cast<size_t>(G), NC = static_cast<size_t>(grp->chunks);
@@ -138,16 +173,31 @@ void Model::setup_group(const l0::Loader &loader) {
     P.x = static_cast<bf16 *>(dev(Rd * H * 2));
     P.y = static_cast<bf16 *>(dev(Rd * H * 2));
     P.mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
+    if (pp_) {
+      P.next_res = static_cast<bf16 *>(dev(Rd * W * 2));
+      P.next_mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
+    } else if (resident) {
+      P.eng = static_cast<bf16 *>(dev(Rd * kEngramLayers * kEngramDim * 2));
+      P.eng_queue = std::make_unique<sycl::queue>(fab_.card_context(c), fab_.device(c), Fabric::queue_props(fab_.profiling()));
+    }
     P.seg = static_cast<int32_t *>(dev(NC * k::kSegRec * 4));
     P.sel.assign(NC, std::vector<k::CsaSel>(static_cast<size_t>(L)));
+    // A single allocation keeps driver rounding independent of the chunk count.
+    int32_t *cursor = sel_bytes ? static_cast<int32_t *>(dev(NC * sel_bytes)) : nullptr;
+    auto take = [&](size_t n) {
+      int32_t *start = cursor;
+      cursor += R32 * n;
+      return start;
+    };
     for (size_t ch = 0; ch < NC; ++ch)
       for (int l : cfg_.index_sources) {
+        if (!cfg_.owns(l)) continue;
         k::CsaSel &sl = P.sel[ch][static_cast<size_t>(l)];
-        sl.ids = static_cast<int32_t *>(dev(R32 * cs.top_k * 4));
-        sl.n = static_cast<int32_t *>(dev(R32 * 4));
+        sl.ids = take(cs.top_k);
+        sl.n = take(1);
         if (l == cs.cand_src) {
-          sl.blocks = static_cast<int32_t *>(dev(R32 * cs.cand_blocks * 4));
-          sl.nblocks = static_cast<int32_t *>(dev(R32 * 4));
+          sl.blocks = take(cs.cand_blocks);
+          sl.nblocks = take(1);
         }
       }
     if (cpu_on_) {
@@ -165,22 +215,22 @@ void Model::setup_group(const l0::Loader &loader) {
   if (pse.on) {
     stream_note = "; stream off (no VRAM was kept for it at load)";
     double fmin = -1;
-    for (int c = 0; c < nc_; ++c) {
+    for (int c = 0; !resident && c < nc_; ++c) {
       const double f = free_gib(c);
       fmin = f < 0 ? -1 : c == 0 ? f : std::min(fmin, f);
       if (f < 0) break;
     }
     // With all experts resident the exchange turns itself off after placement.
     // No ring was reserved, but measured free space can still hold the scratch.
-    size_t sbudget = static_cast<size_t>(resident && fmin >= 0 ? pse.reserve_bytes() : stream_reserve_);
+    size_t sbudget = resident ? plan.stream_bytes + plan.wire_room : static_cast<size_t>(stream_reserve_);
     if (fmin >= 0) {
       const double room = (fmin - floor_gib) * 1073741824.0 - 64.0 * 1048576.0;
       sbudget = room > 0 ? std::min(sbudget, static_cast<size_t>(room)) : 0;
     }
     bool supported = nc_ == 2;
-    if (nc_ == 8) {
+    if (nc_ == 8 || opt_.pp2_tp4) {
       supported = cfg_.hidden == 5120 && cfg_.moe_inter == 2304 && cfg_.experts == 384 && util::env_text("XEN_IQ_ROWS") != "dp4a";
-      for (int m = 0; m < cfg_.moe_layers(); ++m) {
+      for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
         const auto &layout = experts_->layout(m);
         auto has_dpas = [](k::IqType t) { return t == k::IqType::iq1_s || t == k::IqType::iq2_xxs; };
         supported &= has_dpas(layout.gu) && has_dpas(layout.dn);
@@ -191,34 +241,20 @@ void Model::setup_group(const l0::Loader &loader) {
     } else if (exchange_ && !pse.xchg) {
       stream_note = "; stream off (the live expert exchange is on; XEN_DS_PROMPT_STREAM_XCHG=1 keeps it on)";
     } else if (sbudget > 0) {
-      const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
-      for (int m = 0; m < M; ++m) grp->stride = std::max(grp->stride, experts_->layout(m).stride);
-      const size_t xpb = pse.experts ? Rg * K * 4 * 2 + static_cast<size_t>(E) * 8 : 0;
-      const size_t router = resident ? Rg * sets_->moe.w[0][0].router.n * 4 : 0;
-      const size_t fixed = router + (Rg + R32) * H * 4 + Rg * K * 8 + Rg * 4 +
-                           (resident ? Rg * 4 : static_cast<size_t>(M) * E * 8) + xpb;
-      // At least four blobs per half. Budget the largest possible table count.
-      const size_t tables = resident ? 0 : static_cast<size_t>(E) * 8 * ((E + 3) / 4);
-      auto buffers = [&](int rows) { return k::moe_rows_sizes(sets_->moe.shape_of(0), rows, sets_->moe.w[0][0].router.n); };
-      auto bytes = [&](const k::MoeRowsSizes &z) {
-        const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 256 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
-        return fixed + tables + scratch + 64 * 64;
-      };
-      // A single resident pass reuses decoded IQ blocks across the group. Keep
-      // the VRAM floor and an explicit pass size, including for low-memory tests.
-      int PR = pse.pass_rows;
-      if (resident && !util::env_set("XEN_DS_PROMPT_STREAM_PASS")) {
-        PR = G;
-        while (PR > cap && bytes(buffers(PR)) > sbudget) PR = std::max(cap, PR / 2 / cap * cap);
-      }
+      for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
+        grp->stride = std::max(grp->stride, experts_->layout(m).stride);
+      const size_t router = resident ? Rg * E * 4 : 0;
+      const int PR = resident ? plan.pass : pse.pass_rows;
       grp->ratio = pse.ratio, grp->pass_rows = PR;
       const auto z = buffers(PR);
-      const size_t used = bytes(z);
+      // At least four blobs per half. Budget the largest possible table count.
+      const size_t tables = static_cast<size_t>(E) * 8 * ((E + 3) / 4);
+      const size_t used = resident ? plan.stream_bytes :
+          (Rg + R32) * H * 4 + Rg * K * 8 + Rg * 4 + static_cast<size_t>(M) * E * 8 +
+          extra_picks(Rg) + tables + scratch(z) + 128 + 64 * 64;
       const size_t ring = sbudget > used ? sbudget - used : 0;
       const int slots = !resident && grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
-      if (resident && sbudget < used) {
-        stream_note = "; stream off (insufficient VRAM for resident passes)";
-      } else if (!resident && slots < 4) {
+      if (!resident && slots < 4) {
         char b[200];
         std::snprintf(b, sizeof b, "; stream off (ring %.1f MiB < 8 blobs of %.2f MiB: raise XEN_DS_PROMPT_STREAM_MIB)", static_cast<double>(ring) / 1048576.0,
                       static_cast<double>(grp->stride) / 1048576.0);
@@ -320,20 +356,24 @@ void Model::setup_group(const l0::Loader &loader) {
     release_group();
     return;
   }
-  grp->ids = static_cast<int32_t *>(fab_.alloc_host(Rg * sizeof(int32_t)));
-  pin_bytes += Rg * sizeof(int32_t);
-  const size_t eng_bytes = NC * kEngramLayers * static_cast<size_t>(cap) * kEngramDim * 2;
-  grp->eng = static_cast<uint16_t *>(fab_.alloc_host(eng_bytes));
-  std::memset(grp->eng, 0, eng_bytes);
-  grp->seg_host = static_cast<int32_t *>(fab_.alloc_host(std::max<size_t>(4096, NC * k::kSegRec * 4)));
-  std::memset(grp->seg_host, 0, std::max<size_t>(4096, NC * k::kSegRec * 4));
-  pin_bytes += eng_bytes;
+  if (!pp_) {
+    grp->ids = static_cast<int32_t *>(fab_.alloc_host(Rg * sizeof(int32_t)));
+    pin_bytes += Rg * sizeof(int32_t);
+    const size_t eng_bytes = Rg * kEngramLayers * kEngramDim * 2;
+    grp->eng = static_cast<uint16_t *>(fab_.alloc_host(eng_bytes));
+    std::memset(grp->eng, 0, eng_bytes);
+    pin_bytes += eng_bytes;
+  }
+  const size_t seg_bytes = std::max<size_t>(4096, NC * k::kSegRec * 4);
+  grp->seg_host = static_cast<int32_t *>(fab_.alloc_host(seg_bytes));
+  std::memset(grp->seg_host, 0, seg_bytes);
+  pin_bytes += seg_bytes;
   gst_.dev_bytes = dev_bytes, gst_.pinned_bytes = pin_bytes;
   group_rows_ = G;
   group_ = std::move(grp);
   char b[256];
-  std::snprintf(b, sizeof b, "on (default): %d rows (%d steps of %d), VRAM %.1f MiB per card (budget %.0f MiB), pinned host %.1f MiB per card", G, G / cap, cap,
-                static_cast<double>(dev_bytes) / 1048576.0, static_cast<double>(budget) / 1048576.0, static_cast<double>(pin_bytes) / 1048576.0);
+  std::snprintf(b, sizeof b, "on: %d rows (%d steps of %d), VRAM %zu bytes per card (group cap %.0f MiB), pinned host %zu bytes%s", G, G / cap, cap,
+                dev_bytes, static_cast<double>(budget) / 1048576.0, pin_bytes, resident ? " shared" : " on card 0 including shared buffers");
   ls_.prompt_group = b + floor_note + stream_note;
   std::fprintf(stderr, "deepseek41: prompt group %s\n", ls_.prompt_group.c_str());
 }
@@ -341,8 +381,10 @@ void Model::setup_group(const l0::Loader &loader) {
 void Model::release_group() {
   if (!group_) return;
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
-  for (auto &P : group_->card)
+  for (auto &P : group_->card) {
+    if (P.eng_queue) P.eng_queue->wait();
     for (void *p : P.mem) fab_.release(p);
+  }
   if (group_->seg_host) fab_.release(group_->seg_host);
   if (group_->ids) fab_.release(group_->ids);
   if (group_->eng) fab_.release(group_->eng);
@@ -470,14 +512,15 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
     bool &f;
     ~InPrompt() { f = false; }
   } in_prompt{in_prompt_};
+  if (pp_ && group_rows_) return pipeline_groups(tokens, n, all_heads, each, slot);
   if (pp_) return pipeline_step(tokens, n, &slot, false, true, all_heads, each);
   if (group_) {
     for (int i = 0; i < n; i += group_rows_) {
       const int g = std::min(group_rows_, n - i);
       const bool last = i + g >= n;
-      prefill_group(tokens + i, g, all_heads, [&](int r, int rows) {
-        if (each && (all_heads || last)) each(i + r, rows);
-      }, slot);
+      run_group(tokens + i, g, all_heads, [&](int r, int rows) {
+        if (each) each(i + r, rows);
+      }, slot, last || all_heads);
     }
     return;
   }
@@ -491,6 +534,15 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
 
 void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (!group_) throw std::logic_error("deepseek41 model: prefill_group without the prompt group pass");
+  if (pp_) {
+    if (n < 1 || n > group_rows_) throw std::invalid_argument("deepseek41 PP2: invalid group length");
+    return pipeline_groups(tokens, n, all_heads, each, slot);
+  }
+  run_group(tokens, n, all_heads, each, slot, true);
+}
+
+void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each,
+                      int slot, bool project) {
   Group &G = *group_;
   if (n < 1 || n > G.rows) throw std::invalid_argument("deepseek41 model: prefill_group takes 1.." + std::to_string(G.rows) + " tokens");
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
@@ -518,9 +570,10 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   }
   Sets &S = *sets_;
   auto hs = S.mhc.shape;
-  const int L = cfg_.layers, H = cfg_.hidden, cap = step_cap_, NC = (n + cap - 1) / cap;
+  const int L = cfg_.layer_end(), H = cfg_.hidden, cap = step_cap_, NC = (n + cap - 1) / cap;
   const size_t W = hs.width();
-  const size_t eng_chunk = static_cast<size_t>(kEngramLayers) * cap * kEngramDim;  // G.eng: [chunk][table layer][cap][E]
+  const size_t eng_host_stride = static_cast<size_t>(G.rows) * kEngramDim;
+  const size_t eng_dev_stride = static_cast<size_t>(G.rows + k::kStepRows32) * kEngramDim;
   auto rows_of = [&](int ch) { return std::min(cap, n - ch * cap); };
   auto res_of = [&](int c, int ch) { return G.card[c].res + static_cast<size_t>(ch) * cap * W; };
   auto x_of = [&](int c, int ch) { return G.card[c].x + static_cast<size_t>(ch) * cap * H; };
@@ -530,39 +583,49 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   prun_.reset();
   // One pinned source per group, valid until the final head wait. The gather
   // writes directly to each card's residual while the host reads Engram rows.
-  std::memcpy(G.ids, tokens, static_cast<size_t>(n) * sizeof(int32_t));
+  if (!pp_) std::memcpy(G.ids, tokens, static_cast<size_t>(n) * sizeof(int32_t));
   for (int ch = 0; ch < NC; ++ch) {
     G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos0 + ch * cap);
     G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegSlot] = slot;
   }
   for (int c = 0; c < nc_; ++c) {
     fab_.compute(c).memcpy(G.card[c].seg, G.seg_host, static_cast<size_t>(NC) * k::kSegRec * 4);
-    head_->embed_group(c, G.ids, n, G.card[c].res);
+    if (!pp_) head_->embed_group(c, G.ids, n, G.card[c].res);
     if (cpu_on_) G.pool[c].chunks = NC, G.pool[c].mail = G.card[c].mail, G.pool[c].x = reinterpret_cast<const uint16_t *>(G.card[c].xh);
   }
-  // One reader owns the cache, sequence and staging buffers until the first
-  // Engram layer. It submits and reaps each chunk on the same thread. The
-  // future also joins on a submission failure before any captures expire.
-  auto gather = std::async(NC > 1 ? std::launch::async : std::launch::deferred, [&] {
-    for (int ch = 0; ch < NC; ++ch)
-      table_rows(tokens + static_cast<size_t>(ch) * cap, rows_of(ch), pos0 + static_cast<int64_t>(ch) * cap,
-                 G.eng + static_cast<size_t>(ch) * eng_chunk, cap, slot);
-  });
+  // Taps use absolute positions without segment records, including on PP2 stage 1.
+  if (head_->spark) head_->spark->prompt_slot(slot);
+  sycl::event uploaded[kEngramLayers][kMaxCards];
+  std::future<void> gather;
+  if (!pp_) {
+    // One reader owns the cache and sequence. Send layer 1 as its rows arrive,
+    // then send layer 14 to a separate buffer behind it on each in-order queue.
+    gather = std::async(NC > 1 ? std::launch::async : std::launch::deferred, [&] {
+      auto upload = [&](int ei, int first, int count) {
+        if (!cfg_.owns(S.eng.layers[ei])) return;  // truncated trunks have no consumer to fence the copy
+        const size_t off = static_cast<size_t>(first) * kEngramDim;
+        for (int c = 0; c < nc_; ++c) {
+          auto &p = G.card[c];
+          uploaded[ei][c] = p.eng_queue->memcpy(p.eng + ei * eng_dev_stride + off, G.eng + ei * eng_host_stride + off,
+                                                static_cast<size_t>(count) * kEngramDim * 2);
+        }
+      };
+      const bool stage = G.card[0].eng != nullptr;
+      const int batch = stage ? 128 : cap;
+      for (int first = 0; first < n; first += batch) {
+        const int count = std::min(batch, n - first);
+        table_rows(tokens + first, count, pos0 + first, G.eng + static_cast<size_t>(first) * kEngramDim, G.rows, slot);
+        if (stage) upload(0, first, count);
+      }
+      if (stage) upload(1, 0, n);
+    });
+  }
   uint64_t cold_pairs = 0;
   double ta = 0, tp = 0, tb = 0;
-  // XEN_DS_GROUP_CHECK (default 1 at 2 cards, 2 at 4 or 8 cards with a CPU pool): after each layer's pass A wait, read every card's wire
-  // error words. A timed-out mailbox wait then stops the call at its layer, with the cards and wires in the message.
-  // 2: also a wait and a check after each pass B. 0: only the check at the end.
-  // 4 cards need the wait after pass B: without it the first 3,555-token prompt on core5's cards 0-3 ended with "a
-  // mailbox wait timed out (wire error bits 1)" (344c81b, 2026-12-09); with it 6 of 6 prompts of 3,782 tokens ran
-  // (0b462cc, XEN_DS_GROUP_CHECK=2: 125-127 tok/s). The likely cause: the four-card sum's one launch, which now runs as
-  // three (kernels/comm/mailbox_esimd.hpp); not yet run on the cards without the wait.
-  // XEN_DS_PASSB_DRAIN (default 1 at 4 or 8 cards except resident hybrid TP8): the wait after each pass B without the check's reads, so
-  // XEN_DS_GROUP_CHECK=0 or 1 keeps it at 4 cards. 0 with XEN_DS_GROUP_CHECK below 2 gives the order without the wait
-  // (the test of the three launches alone); XEN_DS_GROUP_CHECK=2 always waits.
-  // Fully resident hybrid TP8 has no host mailbox consumer. Each card submits
-  // in order on its own queue. The final head still checks all sticky errors.
-  const bool resident = !cpu_on_ && nc_ == 8 && cards_[0]->pw.quad.dma.on() && !profiling_ && !fab_.profiling() && !part_prof_;
+  // Only cold placements need the host to consume per-layer mailboxes.
+  // Keep the conservative checks for profiling and non-hybrid TP8.
+  const bool resident = !cpu_on_ && (opt_.pp2_tp4 || (nc_ == 8 && cards_[0]->pw.quad.dma.on())) &&
+                        !profiling_ && !fab_.profiling() && !part_prof_;
   const int chk = env_int("XEN_DS_GROUP_CHECK", resident ? 0 : nc_ >= 4 ? 2 : 1);
   const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !resident && nc_ >= 4 ? 1 : 0) != 0;
   const bool parallel = resident && NC > 1 && chk == 0 && !drain_b && cap == k::row_shape(cap);
@@ -605,7 +668,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       head_->wait();
     }
   };
-  for (int l = 0; l < L; ++l) {
+  for (int l = cfg_.first_layer; l < L; ++l) {
     const int m = cfg_.moe_slot(l);
     const int ei = S.eng.index_of(l);
     if (gather.valid() && (ei >= 0 || l == L - 1)) gather.get();
@@ -623,12 +686,17 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       const k::MhcMix *prev = l == 0 ? nullptr : mix;
       if (ei >= 0) {
         if (l > 0) k::mhc_post(q, hs, rows, res, y_of(c, ch), mix);
+        auto esc = K.esc;
+        auto *staged = G.card[c].eng;
+        if (staged && ch == 0) q.ext_oneapi_submit_barrier({uploaded[ei][c]});
         for (int i = ch; i < (parallel ? NC : ch + 1); ++i) {
-          const auto *e = reinterpret_cast<const k::engram_bf16 *>(G.eng + static_cast<size_t>(i) * eng_chunk + static_cast<size_t>(ei) * cap * kEngramDim);
-          k::engram_add(q, S.eng.shape, rows_of(i), e, S.eng.w[c][ei], K.esc, res_of(c, i));
+          const size_t off = static_cast<size_t>(i) * cap * kEngramDim;
+          if (staged) esc.emb = staged + ei * eng_dev_stride + off;
+          const auto *host = reinterpret_cast<const bf16 *>(G.eng + ei * eng_host_stride + off);
+          k::engram_add(q, S.eng.shape, rows_of(i), staged ? nullptr : host, S.eng.w[c][ei], esc, res_of(c, i));
         }
       }
-      if (l == 0 || ei >= 0)
+      if (l == cfg_.first_layer || ei >= 0)
         k::mhc_pre(q, hs, rows, res, S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x_of(c, ch), mix, prev);
       else
         k::mhc_post_pre(q, hs, rows, res, y_of(c, ch), S.mhc.attn[c][ls], scratch, S.mhc.attn_norm[c][ls], x_of(c, ch), mix, prev);
@@ -791,7 +859,19 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   }
   // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post (as submit_step)
   const auto th = std::chrono::steady_clock::now();
-  for (int ch = all_heads ? 0 : NC - 1; ch < NC; ++ch) {
+  if (!cfg_.owns(cfg_.layers - 1)) {
+    // Stage 0 hands off every row after F19. Its queued peer copies
+    // fence these writes before the next group reuses the pinned inputs.
+    hs.rows_cap = n;
+    for (int c = 0; c < nc_; ++c)
+      k::mhc_post(fab_.compute(c), hs, n, res_of(c, 0), y_of(c, 0), mix_of(c, 0));
+  } else if (!project) {
+    // No vocab or pick for an interior group. Retire its input buffers.
+    if (check_queues(false)) wire_check("intermediate prompt group");
+    for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
+    cpu_timeout_check();
+  }
+  for (int ch = all_heads ? 0 : NC - 1; project && ch < NC; ++ch) {
     const int rows = rows_of(ch);
     std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
     for (int c = 0; c < nc_; ++c) {
@@ -804,7 +884,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     head_->lm_pick(rows);
     if (ch != NC - 1) head_->wait();
     if (ch == NC - 1) {  // the checks of a step, once per call
-      const uint32_t e = wire_errors();
+      const uint32_t e = check_queues(true);
       for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
       cpu_timeout_check();
       if (e) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
@@ -813,7 +893,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   }
   pos_[slot] += n;
   // hit counts: the group's own (every pick of a pass A list is cold)
-  const uint64_t picks = static_cast<uint64_t>(n) * cfg_.topk * cfg_.moe_layers();
+  const uint64_t picks = static_cast<uint64_t>(n) * cfg_.topk * (L - cfg_.first_layer);
   hit_.prompt_steps += static_cast<uint64_t>(NC);
   hit_.prompt_picks += picks;
   hit_.prompt_hot += picks - std::min(picks, cold_pairs);

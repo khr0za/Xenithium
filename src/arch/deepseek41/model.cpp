@@ -199,23 +199,27 @@ struct Model::StepGraph {
 // monotonic DMA counters. Wider inboxes need their own peer mappings.
 // Like the step inboxes, they live until the IPC handles are released.
 size_t Model::Group::setup_wire(Model &model, size_t room) {
-  const int H = model.cfg_.hidden;
-  const size_t inbox = k::pair_wire_words(H, 8) * sizeof(uint32_t);
-  const size_t recv = k::oct_dma_buf_elems(H) * sizeof(float);
-  const size_t hold = static_cast<size_t>(k::kPairRows) * H * sizeof(float);
+  const int H = model.cfg_.hidden, cards = model.nc_;
+  const size_t inbox = k::pair_wire_words(H, cards) * sizeof(uint32_t);
+  const size_t recv = cards == 8 ? k::oct_dma_buf_elems(H) * sizeof(float) : 0;
+  const size_t hold = cards == 8 ? static_cast<size_t>(k::kPairRows) * H * sizeof(float) : 0;
   const size_t unit = inbox + recv + hold;
   const int want = std::min(k::kStepRows32, (rows + k::kPairRows - 1) / k::kPairRows);
   if (want <= 1 || room < 2 * unit) return 0;
   fold = std::min<size_t>(want, room / unit);
   auto &fab = model.fab_;
   std::array<float *, 8> buffers{};
-  for (int c = 0; c < 8; ++c) {
+  for (int c = 0; c < cards; ++c) {
     auto &card = *model.cards_[c];
     auto &w = wide[c];
     w = card.pw;
-    w.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, &model, c, 8, fold * inbox));
-    card.mem.push_back(w.inbox);
-    k::pair_wire_init(fab.compute(c), fold * H, w.inbox, 8);
+    w.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, &model, c, cards, fold * inbox));
+    // TP4 exports belong to Fabric and can retire on a group fallback.
+    // TP8 holds its own IPC handles until the model unloads.
+    if (cards == 4) this->card[c].mem.push_back(w.inbox);
+    else card.mem.push_back(w.inbox);
+    k::pair_wire_init(fab.compute(c), fold * H, w.inbox, cards);
+    if (cards == 4) continue;
     auto &dma = w.quad.dma;
     dma.n_max = fold * H;
     dma.token_width = H;
@@ -224,10 +228,13 @@ size_t Model::Group::setup_wire(Model &model, size_t room) {
     buffers[c] = static_cast<float *>(fab.alloc(c, fold * recv));
     card.mem.push_back(buffers[c]);
   }
-  ready_hop3_peer_copies(fab, buffers);
-  for (auto &w : wide) {
-    w.quad.dma.buf = buffers;
-    for (int c = 0; c < 8; ++c) w.quad.inbox[c] = wide[c].inbox;
+  if (cards == 8)
+    ready_hop3_peer_copies(fab, buffers);
+  else
+    fab.drain();  // Peer writers must see initialized inboxes on all four cards.
+  for (int r = 0; r < cards; ++r) {
+    if (cards == 8) wide[r].quad.dma.buf = buffers;
+    for (int c = 0; c < cards; ++c) wide[r].quad.inbox[c] = wide[c].inbox;
   }
   return fold * unit;
 }
@@ -590,9 +597,16 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   } else {
     ls_.attention = "device (csa_prep, csa_index, csa_decode)";
   }
-  if (!opt.pp2_tp4) setup_group(loader);
+  // PP2 can stream only when both sockets have all their own experts.
+  if (!opt.pp2_tp4 || (!cpu_on_ && (!pp_ || pp_->encoder.group_))) setup_group(loader);
   if (pp_) {
-    ls_.prompt_group = "PP2 pipelined chunks";
+    group_rows_ = std::min(group_rows_, pp_->encoder.group_rows_);
+    if (group_rows_) {
+      ls_.prompt_group = "PP2 pipelined groups of up to " + std::to_string(group_rows_) + " rows, stage 1 " + ls_.prompt_group;
+    } else {
+      pp_->encoder.release_group();
+      ls_.prompt_group = "PP2 pipelined steps";
+    }
     std::fprintf(stderr, "deepseek41 PP2: cards 4-7 layers 20-39, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
                  static_cast<unsigned long long>(ls_.dense_bytes[0]), static_cast<long long>(ls_.hot_bytes[0]),
                  static_cast<unsigned long long>(ls_.slot_bytes), static_cast<long long>(ls_.cold_experts));
@@ -609,6 +623,10 @@ void Model::drain() {
     pp_->encoder.drain();
   }
   fab_.drain();
+  // A submission failure can leave uploads without a dependent compute event.
+  if (group_)
+    for (auto &card : group_->card)
+      if (card.eng_queue) card.eng_queue->wait();
 }
 
 Model::~Model() {
@@ -763,9 +781,6 @@ void Model::table_finish(int rows, uint16_t *dst, int ld_rows) {
 }
 
 void Model::table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows, int slot) {
-  // Group prefill gathers a single slot before the first Engram layer.
-  // Its later tap calls carry absolute positions without segment records.
-  if (head_->spark) head_->spark->prompt_slot(slot);
   const auto t0 = std::chrono::steady_clock::now();
   eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
   table_ids(tokens, rows, pos, slot, 0);
@@ -1050,11 +1065,12 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
   if (partial) {
     // Q and both output projections already hold only this card's heads. Slice
     // the replicated sinks too. The prompt sum reads the projection in fp32
-    // and overwrites the local bf16 output before mHC reads it.
+    // and writes the only bf16 output before mHC reads it.
     auto local = w;
     local.sinks += c * csa.local.heads;
     auto scratch = csc;
     scratch.partial = partial;
+    scratch.defer_sum = true;
     k::csa_decode(q, csa.local, k::CsaTp{1, 0}, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
     return;
   }

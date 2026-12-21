@@ -13,12 +13,36 @@
 //   XEN_DS_PROMPT_STREAM_RATIO      a layer streams when its cold pairs >= RATIO x its cold experts (default 12)
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::deepseek41 {
+
+struct ResidentPrompt {
+  int rows = 0, pass = 0;
+  size_t group_bytes = 0, stream_bytes = 0, wire_room = 0;
+};
+
+// Charge both allocations to the same free-space reading. Prefer a full
+// expert pass over reading the weights again to finish a larger group.
+template <class GroupBytes, class StreamBytes>
+ResidentPrompt fit_resident_prompt(int target, int step, int pass_limit, size_t group_cap, size_t stream_cap,
+                                   size_t room, GroupBytes group_bytes, StreamBytes stream_bytes) {
+  for (int steps = target / step; steps; steps /= 2) {
+    const int rows = steps * step;
+    const size_t group = group_bytes(rows);
+    if (group > group_cap || group > room) continue;
+    const int pass = pass_limit ? std::min(rows, pass_limit) : rows;
+    const size_t stream = stream_bytes(rows, pass);
+    const size_t left = std::min(stream_cap, room - group);
+    if (stream <= left) return {rows, pass, group, stream, left - stream};
+  }
+  return {};
+}
 
 struct PromptStreamEnv {
   bool on = false, experts = false, overlap = false, xchg = false;

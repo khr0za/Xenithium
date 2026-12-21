@@ -82,6 +82,11 @@ struct Model::Group {
   size_t setup_wire(Model &model, size_t room);
   struct PerCard {
     sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
+    sycl::ext::oneapi::bfloat16 *eng = nullptr;  // [table layer][rows + kStepRows32][6144]
+    std::unique_ptr<sycl::queue> eng_queue;
+    // PP2 receives the next group here while this card reads res and mix.
+    sycl::ext::oneapi::bfloat16 *next_res = nullptr;
+    kernels::MhcMix *next_mix = nullptr;
     kernels::MhcMix *mix = nullptr;
     int32_t *seg = nullptr;                          // [chunks][kSegRec]
     uint32_t *state = nullptr;                       // pass A's route state (moe_cpu_state_init)
@@ -92,7 +97,7 @@ struct Model::Group {
   } card[kMaxCards];
   int32_t *ids = nullptr;       // pinned [rows]
   int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
-  uint16_t *eng = nullptr;      // pinned [chunks][table layer][step_cap][6144]
+  uint16_t *eng = nullptr;      // pinned [table layer][rows][6144]
   kernels::MoeCpuGroup pool[kMaxCards];
   // The stream path (as glm53's; XEN_DS_PROMPT_STREAM=1, default off): per MoE layer, when the group's cold pairs are at
   // least `ratio` x its cold experts. Per card: the group's picks (moe_route_picks of each chunk's record), the fp32

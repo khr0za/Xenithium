@@ -176,8 +176,8 @@ class Model {
   // then read that chunk, as after a step of `rows` rows); all_heads false: only for the last chunk.
   void prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot = 0);
   // The prompt group pass (as glm53's, model_group.cpp). On by default; env XEN_DS_PROMPT_GROUP=0 turns it off (the
-  // step path). Also off with host attention, a dump or no CPU pool unless using resident TP8 streaming.
-  // XEN_DS_PROMPT_GROUP_ROWS (4096): the group's
+  // step path). Also off with host attention, a dump or no CPU pool unless using resident TP8 or PP2 streaming.
+  // XEN_DS_PROMPT_GROUP_ROWS (1024 on PP2, otherwise 4096): the group's
   // rows, lowered to whole steps that fit XEN_DS_PROMPT_GROUP_MIB (512) of VRAM per card above the floor
   // XEN_DS_PROMPT_GROUP_FLOOR_GIB (3.0). Per layer: every chunk's attention and router (moe_route_group: the chunk's cold list into its own mailbox),
   // ONE pool request per card with all the chunks' rows (MoeCpuGroup), then every chunk's moe_decode, whose pool requests
@@ -280,6 +280,8 @@ class Model {
   void copy_tree_state(int from, int to, int64_t start, int64_t end);
   int tree_ancestors_ = 0, tree_slot_ = -1, tree_rows_ = 0, tree_fork_ = 0;
   int64_t tree_synced_ = 0;
+  void run_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot, bool project);
+  void pipeline_groups(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot);
   void pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt = false,
                      bool all_heads = true, const std::function<void(int, int)> &each = {});
   std::vector<DraftRow> gpu_draft(const std::vector<int> &slots, const std::vector<int32_t> &anchors,

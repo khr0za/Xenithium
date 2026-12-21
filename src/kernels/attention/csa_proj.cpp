@@ -111,7 +111,7 @@ CsaProjOut csa_proj_out(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int 
   e.oa = rows <= 8 ? group_mv<1, kOaKs>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa)
                    : group_mv<4, kOaKs>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa);
   e.ob = dense_gemm(q, rows, sc.oa, w.ob, sc.partial);
-  e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
+  e.reduce = sc.defer_sum && !wire ? e.ob : pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
 

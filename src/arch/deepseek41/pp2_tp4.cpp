@@ -41,6 +41,48 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
   if (pp_ && pp_->continuous) pp_->preview = {depth, cutoff, std::move(lengths), width};
 }
 
+void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
+                            const std::function<void(int, int)> &each, int slot) {
+  auto &input = pp_->encoder;
+  pp_->prefix.clear();
+  pp_->carry = {};
+  pp_->preview = {};
+  auto send = [&](pp2::Chunk b) {
+    input.run_group(tokens + b.begin, b.rows, false, {}, slot, false);
+    // Separate padded allocations keep tail shapes out of the lagged mix.
+    // Only the in-order sender queues see remote addresses (rank ^ 4).
+    std::array<sycl::event, pp2::ranks> done;
+    for (int c = 0; c < pp2::ranks; ++c) {
+      auto &q = input.fab_.compute(c);
+      const auto &src = input.group_->card[c];
+      const auto &dst = group_->card[c];
+      q.memcpy(dst.next_res, src.res, static_cast<size_t>(b.rows) * cfg_.hc * cfg_.hidden * sizeof(*src.res));
+      done[c] = q.memcpy(dst.next_mix, src.mix, b.rows * sizeof(*src.mix));
+    }
+    for (auto &e : done) e.wait_and_throw();
+  };
+  auto swap = [&] {
+    for (int c = 0; c < pp2::ranks; ++c) {
+      auto &p = group_->card[c];
+      std::swap(p.res, p.next_res);
+      std::swap(p.mix, p.next_mix);
+    }
+  };
+  auto consume = [&](pp2::Chunk b, bool last) {
+    run_group(tokens + b.begin, b.rows, all_heads, [&](int i, int rows) {
+      if (each) each(b.begin + i, rows);
+    }, slot, last || all_heads);
+  };
+  try {
+    pp2::prompt_pipeline(n, group_rows_, send, swap, consume);
+    if (const auto bits = input.check_queues(false))
+      throw std::runtime_error("deepseek41 PP2 stage 0 wire error " + std::to_string(bits) + input.wire_captures());
+  } catch (...) {
+    drain();
+    throw;
+  }
+}
+
 void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt,
                           bool all_heads, const std::function<void(int, int)> &each) {
   auto &input = pp_->encoder;

@@ -113,6 +113,7 @@ struct CsaScratch {
   csa_bf16 *ol = nullptr;     // [R][hq][512] attended values after the inverse rope
   csa_bf16 *oa = nullptr;     // [R][hq / 8 x o_rank]
   float *partial = nullptr;   // [R][hidden]
+  bool defer_sum = false;     // grouped prefill reduces these FP32 rows together and writes out later
 };
 size_t csa_part_floats(const CsaShape &s, const CsaTp &tp, int rows);
 size_t csa_win_elems();       // kCsaRing x 512 per slot

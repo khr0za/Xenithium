@@ -672,6 +672,27 @@ void prompt_stream_switches() {
   for (const char *n : names) unsetenv(n);
 }
 
+void resident_prompt_budget() {
+  // The group and stream each fit in 1 MiB at 1024 rows. They cannot
+  // both spend that same MiB, even when their separate caps allow it.
+  static constexpr size_t mib = 1 << 20;
+  auto fit = [](size_t room, int limit = 0, size_t group_cap = mib, size_t stream_cap = mib) {
+    return d::fit_resident_prompt(1024, 32, limit, group_cap, stream_cap, room,
+                                  [](int rows) { return 1024u * rows; },
+                                  [](int rows, int pass) { return 512u * (rows + pass); });
+  };
+  const auto full = fit(2 * mib + 4096);
+  expect(full.rows == 1024 && full.pass == 1024 && full.wire_room == 4096,
+         "resident prompt leaves only the spare bytes for wide sums");
+  expect(fit(2 * mib - 1).rows == 512 && fit(mib - 1).rows == 256 && fit(65535).rows == 0,
+         "resident prompt halves the group or disables it below the minimum");
+  expect(fit(2 * mib, 0, mib / 2).rows == 512 && fit(2 * mib, 0, mib, mib / 4).rows == 256,
+         "resident prompt honors each pool cap");
+  const auto split = fit(2 * mib, 512, mib, mib * 3 / 4);
+  expect(split.rows == 1024 && split.pass == 512 && split.wire_room == 0,
+         "a forced shorter pass frees space without exceeding the stream cap");
+}
+
 // The last attention chunk and the first wide expert sum must use different
 // slots. The next layer continues from the actual number of submissions.
 void prefill_order() {
@@ -780,6 +801,7 @@ int main() {
     classify_real();
     synthetic_checkpoint();
     prompt_stream_switches();
+    resident_prompt_budget();
     prefill_order();
     prefill_iq1_s();
     warm_hold_switch();

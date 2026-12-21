@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <functional>
+#include <future>
 #include <vector>
 
 #include "dspark_batch.hpp"
@@ -94,6 +95,27 @@ constexpr int chunk_rows(int rows, int seg_rows, int step_cap) {
 struct Chunk {
   int begin, rows;
 };
+
+// The producer sends into the inactive receiver buffers. Swap only after
+// both the transfer and the previous consumer have finished on every rank.
+template <class Send, class Swap, class Consume>
+void prompt_pipeline(int n, int cap, Send send, Swap swap, Consume consume) {
+  Chunk current{0, std::min(n, cap)};
+  send(current);
+  for (;;) {
+    swap();
+    const int end = current.begin + current.rows;
+    if (end == n) {
+      consume(current, true);
+      return;
+    }
+    const Chunk next{end, std::min(n - end, cap)};
+    auto pending = std::async(std::launch::async, send, next);
+    consume(current, false);
+    pending.get();
+    current = next;
+  }
+}
 
 // Only Stage 0 can run ahead of BatchEngine. It may write future CSA
 // positions, but its logical history advances only on a matching step.
