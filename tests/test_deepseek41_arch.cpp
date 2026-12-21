@@ -681,7 +681,8 @@ void resident_prompt_budget() {
                                   [](int rows) { return 1024u * rows; },
                                   [](int rows, int pass) { return 512u * (rows + pass); });
   };
-  const auto full = fit(2 * mib + 4096);
+  expect(fit(2 * mib + 4096).wire_room == 0, "a full stream budget leaves no room for a wide wire");
+  const auto full = fit(2 * mib + 4096, 0, mib, 2 * mib);
   expect(full.rows == 1024 && full.pass == 1024 && full.wire_room == 4096,
          "resident prompt leaves only the spare bytes for wide sums");
   expect(fit(2 * mib - 1).rows == 512 && fit(mib - 1).rows == 256 && fit(65535).rows == 0,
