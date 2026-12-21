@@ -69,7 +69,7 @@ uint32_t rng_next(uint32_t &s) {
   return s;
 }
 
-// Fill one valid GGUF super-block (256 weights) for any of the 10 moe_iq_rows formats.
+// Fill one valid GGUF super-block (256 weights) for any moe_iq_rows format.
 void make_superblock(k::IqType t, uint8_t *dst, uint32_t &rng) {
   const int bx = k::iq_block_bytes(t);
   std::memset(dst, 0, static_cast<size_t>(bx));
@@ -100,12 +100,31 @@ void make_superblock(k::IqType t, uint8_t *dst, uint32_t &rng) {
     std::memcpy(dst + k::iq::kIq1mScales, sc, 8);
   } else {
     std::memcpy(dst, &dh, 2);
+    if (t == k::IqType::q4_k) {
+      const uint16_t dm = fp32_to_fp16_simple(0.125f);
+      std::memcpy(dst + k::iq::kQ4kDmin, &dm, 2);
+    }
   }
 }
 
-// Host equivalent of DEC::weights: decode 256 signed int8 weights + NS scales (and whether IL pair-ordered).
-void decode_superblock_q8(k::IqType t, const uint8_t *src, int8_t w[256], float sc[16], int &ns, bool &il) {
-  il = (t == k::IqType::iq4_xs);
+// Host equivalent of DEC::weights: decode 256 signed int8 weights + NS scales (and Q4_K minima).
+void decode_superblock_q8(k::IqType t, const uint8_t *src, int8_t w[256], float sc[16], int &ns, float mn[8]) {
+  if (t == k::IqType::q4_k) {
+    ns = 8;
+    uint16_t dh, dm;
+    std::memcpy(&dh, src, 2);
+    std::memcpy(&dm, src + k::iq::kQ4kDmin, 2);
+    const uint8_t *s = src + k::iq::kQ4kScales;
+    for (int g = 0; g < 8; ++g) {
+      const int scale = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4);
+      const int minval = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
+      sc[g] = fp16_to_fp32_simple(dh) * scale;
+      mn[g] = fp16_to_fp32_simple(dm) * minval;
+      for (int i = 0; i < 32; ++i)
+        w[g * 32 + i] = (src[k::iq::kQ4kQs + (g / 2) * 32 + i] >> (4 * (g & 1))) & 15;
+    }
+    return;
+  }
   if (t == k::IqType::mxfp4) {
     ns = 8;
     for (int g = 0; g < 8; ++g) {
@@ -311,16 +330,6 @@ void decode_superblock_q8(k::IqType t, const uint8_t *src, int8_t w[256], float 
 }
 
 void dequant_superblock_ref(k::IqType t, const uint8_t *src, float dst[256]) {
-  if (t == k::IqType::mxfp4) {
-    int8_t w[256];
-    float sc[16];
-    int ns = 0;
-    bool il = false;
-    decode_superblock_q8(t, src, w, sc, ns, il);
-    for (int g = 0; g < 8; ++g)
-      for (int i = 0; i < 32; ++i) dst[32 * g + i] = static_cast<float>(w[32 * g + i]) * sc[g];
-    return;
-  }
   k::iq_dequant_row(t, src, dst, 256);
 }
 
@@ -359,21 +368,10 @@ void run_int8_dpas_gemm(k::IqType t, const uint8_t *blobs, int out_rows, int K, 
       // Execute 8-row weight halves against staged B tiles using s8 x s8 -> s32 DPAS.
       for (int m0 = 0; m0 < out_rows; m0 += 8) {
         int8_t wq[8][256];
-        float ws[8][8];
-        for (int m = 0; m < 8; ++m) {
-          int8_t raw_w[256];
-          float raw_sc[16];
-          int ns = 0;
-          bool dec_il = false;
-          decode_superblock_q8(t, blobs + static_cast<size_t>(m0 + m) * row_bytes + sb * bx, raw_w, raw_sc, ns, dec_il);
-          if (ns == 16) {
-            for (int jc = ch.lo; jc < ch.hi; ++jc)
-              iqk::iq_requant32_ns16_host(raw_w + jc * 32, raw_sc[2 * jc], raw_sc[2 * jc + 1], wq[m] + jc * 32, ws[m][jc]);
-          } else {
-            std::memcpy(wq[m], raw_w, 256);
-            std::memcpy(ws[m], raw_sc, 8 * sizeof(float));
-          }
-        }
+        float ws[8][16], mn[8][8]{};
+        int ns = 0;
+        for (int m = 0; m < 8; ++m)
+          decode_superblock_q8(t, blobs + static_cast<size_t>(m0 + m) * row_bytes + sb * bx, wq[m], ws[m], ns, mn[m]);
         for (int jc = ch.lo; jc < ch.hi; ++jc) {
           int8_t a[8 * 32];
           for (int m = 0; m < 8; ++m) std::memcpy(a + m * 32, wq[m] + jc * 32, 32);
@@ -382,13 +380,29 @@ void run_int8_dpas_gemm(k::IqType t, const uint8_t *blobs, int out_rows, int K, 
             const uint8_t *b_vnni = slm.data() + tb + static_cast<uint32_t>(jc) * iqk::kInt8TileBytes;
             float sd[16];
             std::memcpy(sd, slm.data() + tb + iqk::kInt8SbBBytes + static_cast<uint32_t>(jc) * 64u, 64);
-            int32_t ci[8 * 16];
+            int32_t ci[8 * 16], correction[8 * 16];
             iqk::iq_dpas_s8_host(a, b_vnni, ci);
+            if (ns == 16 || t == k::IqType::q4_k) {
+              int8_t other[8 * 32];
+              std::fill_n(other, 8 * 32, int8_t{1});
+              if (ns == 16) {
+                std::memcpy(other, a, sizeof(a));
+                for (int m = 0; m < 8; ++m) std::fill_n(other + m * 32 + 16, 16, int8_t{0});
+              }
+              iqk::iq_dpas_s8_host(other, b_vnni, correction);
+            }
             for (int m = 0; m < 8; ++m) {
               for (int r = 0; r < 16; ++r) {
                 if (tile * 16 + r >= n) break;
                 const int out_r = r0 + tile * 16 + r;
-                out[static_cast<size_t>(out_r) * out_rows + m0 + m] += static_cast<float>(ci[m * 16 + r]) * (sd[r] * ws[m][jc]);
+                float &y = out[static_cast<size_t>(out_r) * out_rows + m0 + m];
+                const int at = m * 16 + r;
+                if (ns == 16) {
+                  y += correction[at] * (sd[r] * ws[m][2 * jc]) + (ci[at] - correction[at]) * (sd[r] * ws[m][2 * jc + 1]);
+                } else {
+                  y += ci[at] * (sd[r] * ws[m][jc]);
+                  if (t == k::IqType::q4_k) y -= (correction[at] * sd[r]) * mn[m][jc];
+                }
               }
             }
           }
@@ -455,15 +469,16 @@ void check_slm_layout() {
               8192u + 2u * 4u * iqk::kInt8SbTileStride);
 }
 
+constexpr k::IqType types[] = {
+    k::IqType::iq1_s, k::IqType::iq1_m, k::IqType::iq2_xxs, k::IqType::iq2_xs, k::IqType::iq2_s,
+    k::IqType::iq3_xxs, k::IqType::iq3_s, k::IqType::iq4_xs, k::IqType::q6_k, k::IqType::mxfp4, k::IqType::q4_k,
+};
+constexpr const char *names[] = {"iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs", "q6_k", "mxfp4", "q4_k"};
+
 void check_int8_dpas_all_types() {
-  const k::IqType types[] = {
-      k::IqType::iq1_s,  k::IqType::iq1_m,   k::IqType::iq2_xxs, k::IqType::iq2_xs, k::IqType::iq2_s,
-      k::IqType::iq3_xxs, k::IqType::iq3_s,  k::IqType::iq4_xs,  k::IqType::q6_k,   k::IqType::mxfp4,
-  };
-  const char *names[] = {"iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs", "q6_k", "mxfp4"};
   constexpr int K = 512, M = 16;  // 2 super-blocks x 16 output rows
   uint32_t rng = 0x51a7beefu;
-  // Test R=16, 32, 64, 256, 512, 1024 on IQ1_S & IQ1_M; R=64 on all 10 types.
+  // Test R=16, 32, 64, 256, 512, 1024 on IQ1_S & IQ1_M; R=64 on all 11 types.
   const int batch_sizes[] = {16, 32, 64, 256, 512, 1024};
   for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ++ti) {
     const k::IqType t = types[ti];
@@ -510,12 +525,10 @@ void check_int8_dpas_all_types() {
 void check_tp8_unpadded_down_nan_poison() {
   constexpr int I = 2304, H_SUB = 16, NB_FULL = I / 256;  // 9 full super-blocks across 8 cards
   const auto lay = k::iq_tp_layout(5120, I, 8, k::IqType::iq1_s, k::IqType::iq1_s);
-  const k::IqType dn_types[] = {k::IqType::iq1_s, k::IqType::iq1_m, k::IqType::iq2_xxs, k::IqType::iq2_xs, k::IqType::iq4_xs};
-  const char *dn_names[] = {"iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq4_xs"};
   uint32_t rng = 0xc0ffee11u;
   const int rows_list[] = {16, 32, 64, 256, 1024};
-  for (size_t ti = 0; ti < sizeof(dn_types) / sizeof(dn_types[0]); ++ti) {
-    const k::IqType t = dn_types[ti];
+  for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ++ti) {
+    const k::IqType t = types[ti];
     const int bx = k::iq_block_bytes(t);
     std::vector<uint8_t> full_w(static_cast<size_t>(H_SUB) * NB_FULL * bx);
     std::vector<float> w_ref(static_cast<size_t>(H_SUB) * I);
@@ -536,7 +549,7 @@ void check_tp8_unpadded_down_nan_poison() {
                     static_cast<size_t>(lay.dn_nb()) * bx);
     }
     for (int R : rows_list) {
-      if (ti > 1 && R != 64) continue;  // full R=16..1024 sweep on IQ1_S & IQ1_M; R=64 on all 5
+      if (ti > 1 && R != 64) continue;  // full R=16..1024 sweep on IQ1_S & IQ1_M; R=64 on all formats
       std::vector<float> h_full(static_cast<size_t>(R) * I);
       for (size_t i = 0; i < h_full.size(); ++i) {
         const int v = static_cast<int>(rng_next(rng) % 4096u) - 2048;
@@ -569,11 +582,11 @@ void check_tp8_unpadded_down_nan_poison() {
         }
       }
       const double nmse = den > 0.0 ? num / den : num;
-      CHECK(all_finite, "TP8 Down-K %s R=%d touched NaN-poisoned pad column", dn_names[ti], R);
-      CHECK(std::isfinite(nmse) && nmse <= 2.5e-4, "TP8 Down-K %s R=%d NMSE %.3g > 2.5e-4", dn_names[ti], R, nmse);
+      CHECK(all_finite, "TP8 Down-K %s R=%d touched NaN-poisoned pad column", names[ti], R);
+      CHECK(std::isfinite(nmse) && nmse <= 2.5e-4, "TP8 Down-K %s R=%d NMSE %.3g > 2.5e-4", names[ti], R, nmse);
       if (R == 64 || R == 1024)
         std::printf("TP8 unpadded Down-K %-7s R=%4d NaN-pad-clean=%s NMSE=%.3g\n",
-                    dn_names[ti], R, all_finite ? "yes" : "NO", nmse);
+                    names[ti], R, all_finite ? "yes" : "NO", nmse);
     }
   }
 }
