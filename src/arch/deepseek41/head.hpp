@@ -19,6 +19,10 @@
 
 namespace xenithium::arch::deepseek41 {
 
+// Host-side bit-exact BF16 row gather from Socket-1 pinned token_embd.weight into contiguous staging (defined in arch.cpp).
+void gather_stage1_embed_rows(const uint16_t *table, int64_t vocab, int hidden,
+                              const int32_t *ids, int rows, uint16_t *dst);
+
 class Head {
  public:
   static constexpr int kRows = kernels::kStepRows64;  // rows of every per-step buffer
@@ -53,6 +57,9 @@ class Head {
   // out = rmsnorm(sum_s prev[c].pre[s] x stream s) x output_norm (mhc_collapse); prev[c]: card c's mix of the last FFN
   void final_norm(int rows, const kernels::MhcShape &shape, const kernels::MhcMix *const *prev);
   std::vector<float> embedding(int id) const;
+  bool stage1_host_embed() const { return stage1_host_embed_; }
+  const bf16 *embed_stage_host() const { return embed_stage_host_; }
+  void gather_stage1_embed(const int32_t *ids, int rows) const;
   void project_draft(const std::vector<std::vector<float>> &rows);
   void lm_pick(int rows, bool exact_full = false);
   void wait();
@@ -126,7 +133,10 @@ class Head {
   size_t lane_stride_ = 0;
   Fabric &fab_;
   int hidden_ = 0, streams_ = 0, vpc_ = 0;
-  std::vector<const bf16 *> embed_;   // [card]: pinned host table or the local PP2 draft table
+  int64_t vocab_ = 0;
+  bool stage1_host_embed_ = false;
+  std::vector<const bf16 *> embed_;   // [card]: pinned host table (Socket 0 on Stage 0/TP8, Socket 1 on PP2 Stage 1 DSpark)
+  bf16 *embed_stage_host_ = nullptr;  // Socket-1 pinned host staging [kRows][hidden] for PP2 Stage 1 DSpark DMA
   std::vector<const float *> norm_;   // [card]: output_norm fp32 [hidden]
   std::vector<kernels::DenseWeights> lm_;  // [card]: this card's vocabulary rows
   std::vector<Card> cards_;

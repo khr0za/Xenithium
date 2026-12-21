@@ -237,7 +237,7 @@ sycl::event pack_lm_i2_from_dense(sycl::queue &q, const k::DenseWeights &src, ui
 }  // namespace
 
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool drafter)
-    : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc) {
+    : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc), vocab_(cfg.vocab), stage1_host_embed_(!cfg.owns(0) && drafter) {
   const int C = static_cast<int>(fab.size());
   if (C != 2 && C != 4 && C != 8) throw std::runtime_error("deepseek41 head: runs on 2, 4, or 8 cards");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("deepseek41 head: vocab does not split into 16-row tiles per card");
@@ -282,6 +282,10 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool d
   static_assert(2 * kRows * (sizeof(int32_t) + sizeof(uint64_t)) <= 4096);
   if (C == 8) socket_keys_ = reinterpret_cast<uint64_t *>(ids_host_ + 2 * kRows);
   std::memset(ids_host_, 0, 4096);
+  if (stage1_host_embed_) {
+    embed_stage_host_ = static_cast<bf16 *>(fab.alloc_host(R * H * sizeof(bf16)));
+    std::memset(embed_stage_host_, 0, R * H * sizeof(bf16));
+  }
   static_assert(k::kPickWireWords8 * 4 <= 8192, "the pick inbox holds all three hops' regions");
   const std::vector<uint32_t> empty(2048, k::kMailEmpty);
   for (int c = 0; c < C; ++c) {
@@ -392,6 +396,7 @@ Head::~Head() {
   for (Card &K : cards_)
     for (void *p : {(void *)K.res, (void *)K.out, (void *)K.logits, (void *)K.tokens, K.scratch, (void *)K.wire.inbox, (void *)K.wire.step, (void *)K.wire.error})
       if (p) fab_.release(p);
+  if (embed_stage_host_) fab_.release(embed_stage_host_);
   if (ids_host_) fab_.release(ids_host_);
 }
 
@@ -416,6 +421,16 @@ void Head::final_norm(int rows, const kernels::MhcShape &shape, const kernels::M
 std::vector<float> Head::embedding(int id) const {
   const bf16 *row = embed_.front() + static_cast<size_t>(id) * hidden_;
   return std::vector<float>(row, row + hidden_);
+}
+
+void Head::gather_stage1_embed(const int32_t *ids, int rows) const {
+  if (!stage1_host_embed_ || !embed_stage_host_ || embed_.empty())
+    throw std::logic_error("deepseek41 head: Stage 1 host embedding staging is not active");
+  if (rows < 1 || rows > kRows)
+    throw std::invalid_argument("deepseek41 head: Stage 1 embed gather rows out of range");
+  static_assert(sizeof(bf16) == sizeof(uint16_t));
+  gather_stage1_embed_rows(reinterpret_cast<const uint16_t *>(embed_.front()), vocab_, hidden_, ids, rows,
+                           reinterpret_cast<uint16_t *>(embed_stage_host_));
 }
 
 void Head::project_draft(const std::vector<std::vector<float>> &rows) {

@@ -9,6 +9,7 @@
 #include "xenithium/util/env.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -520,6 +521,8 @@ struct DSparkGpu::Card {
   float *logits = nullptr;
   float *logits_shard = nullptr;
   float *logits_ab = nullptr;
+  bf16 *embed_stage = nullptr;
+  int32_t *embed_ids = nullptr;
   int shard_n = 0;
   k::PickWire pick;
 
@@ -583,6 +586,13 @@ struct DSparkGpu::Card {
     pick.step = alloc<int32_t>(1);
     auto &q = fab.compute(c);
     q.memset(pick.step, 0, sizeof(int32_t)).wait_and_throw();
+    if (head.stage1_host_embed()) {
+      embed_stage = alloc<bf16>(size_t(max_rows) * H);
+      embed_ids = alloc<int32_t>(max_rows);
+      std::array<int32_t, max_rows> id_seq{};
+      for (int i = 0; i < max_rows; ++i) id_seq[static_cast<size_t>(i)] = i;
+      q.memcpy(embed_ids, id_seq.data(), sizeof(id_seq)).wait_and_throw();
+    }
     if (shards.size() == tp) {
       lm = shards[c];
       // Dedicated 3.9 MiB logits buffer keeps PP2 B=1 async pre-draft 100% isolated from target.logits.
@@ -848,12 +858,18 @@ struct DSparkGpu::Card {
 
   void forward(const Head::Card &target, const bf16 *embedding,
                const k::PairWire *wire, int n, int depth, int accepted,
-               bool stochastic = false, bool early_exit = false) {
+               bool stochastic = false, bool early_exit = false,
+               const bf16 *host_embed_stage = nullptr) {
     auto &q = fab.compute(c);
     const auto *pos = plan->draft;
     if (accepted) encode(wire, 0, accepted, 1);
     rope_table(q, n, pos, accepted, plan->accepted, rope_cs);
-    k::embed_gather(q, embedding, plan->tokens, n, H, 4, target.res);
+    if (embed_stage && embed_ids && host_embed_stage) {
+      q.memcpy(embed_stage, host_embed_stage, size_t(n) * H * sizeof(bf16));
+      k::embed_gather(q, embed_stage, embed_ids, n, H, 4, target.res);
+    } else {
+      k::embed_gather(q, embedding, plan->tokens, n, H, 4, target.res);
+    }
     bool first = true;
     auto pre = [&](const Mixer &m) {
       if (first) k::mhc_pre(q, shape, n, target.res, m.weights, hc, m.norm, target.out, mix);
@@ -1050,11 +1066,12 @@ DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool grap
   }
   const auto &c0 = *cards_[start * tp];
   std::fprintf(stderr,
-               "DSpark: %zu TP4 group(s), %d slots, lm2 screen %s%s, %.3f GiB per active card including cache and scratch\n",
+               "DSpark: %zu TP4 group(s), %d slots, lm2 screen %s%s%s, %.3f GiB per active card including cache and scratch\n",
                fab.size() / tp - start, slots, c0.lm2.valid() ? "on " : "off",
                c0.lm2.valid()
                    ? ("(" + std::to_string(c0.lm_screen_tiles) + " tiles, R<=" + std::to_string(c0.lm_screen_max_rows) + ")").c_str()
                    : "",
+               c0.embed_stage ? ", host-staged embed" : "",
                c0.bytes / 1073741824.);
 }
 
@@ -1354,11 +1371,18 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
     stochastic |= plan->slot_sample[s].inv_temp > 0.f;
     early_exit |= plan->slot_sample[s].conf_cutoff > 0.f;
   }
+  if (rows < 1 || rows > max_rows) throw std::invalid_argument("DSpark: draft rows out of range");
+  const bf16 *host_embed_stage = nullptr;
+  if (head.stage1_host_embed()) {
+    head.gather_stage1_embed(plan->tokens, rows);
+    host_embed_stage = head.embed_stage_host();
+  }
   auto forward = [&](int c) {
     auto &card = *cards_[c];
     auto &q = fab_.compute(c);
     q.memcpy(card.plan, plan, offsetof(Plan, accepted) + joined * sizeof(Position));
-    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth, joined, stochastic, early_exit);
+    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth, joined, stochastic, early_exit,
+                 host_embed_stage);
     auto &status = output_[socket]->errors[c - base];
     sycl::event ev = q.memcpy(status, head.card(c).wire.error, sizeof(status));
     if (c == base) ev = q.memcpy(output_[socket], card.output, offsetof(Output, errors));
