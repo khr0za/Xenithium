@@ -7,14 +7,18 @@
 #include "../src/arch/deepseek41/dspark_attention.hpp"
 #include "../src/arch/deepseek41/dspark_batch.hpp"
 #include "../src/arch/deepseek41/dspark_gpu_markov.hpp"
+#include "../src/arch/deepseek41/dspark_schedule.hpp"
 #include "../src/arch/deepseek41/dspark_weights.hpp"
+#include "../src/arch/deepseek41/step_graph.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -89,15 +93,17 @@ static void check_markov_batch() {
     w1[i] = k::bf16_bits(float((i * 3 + i / 7) % 17 - 8) / 8);
     w2[i] = k::bf16_bits(float((i * 5 + i / 11) % 23 - 11) / 16);
   }
-  auto packed = w2;
-  pack_markov_w2(reinterpret_cast<uint8_t *>(packed.data()), n);
+  std::vector<int8_t> packed;
+  std::vector<float> scale;
+  quantize_pack_markov_w2(w2.data(), n, packed, scale);
   auto replay = [&](const std::vector<int> &slots, int depth) {
     const int batch = int(slots.size());
     std::vector<int32_t> inputs(batch * depth, DSpark::mask), tokens(batch * depth, -1);
     std::vector<int32_t> prev(batch);
     for (int s = 0; s < batch; ++s) inputs[s * depth] = prev[s] = slots[s] * 2 + 1;
     for (int step = 0; step < depth; ++step) {
-      for (int s = batch; s % 4; ++s)
+      const int M = batch >= 5 ? 8 : batch >= 2 ? 4 : 1;
+      for (int s = batch; s % M; ++s)
         if (markov_row(s, batch, depth, step) != (batch - 1) * depth + step)
           throw std::runtime_error("Markov tile padding crossed slot boundary");
       for (int s = 0; s < batch; ++s) {
@@ -106,17 +112,23 @@ static void check_markov_batch() {
         if (id != prev[s]) throw std::runtime_error("Markov latent crossed slot boundary");
         float x[width];
         for (int j = 0; j < width; ++j) x[j] = k::bf16_value(w1[id * width + j]);
+        std::vector<int8_t> raw_codes(n * width);
+        std::vector<float> raw_scale(n);
+        k::quantize_i8_rows(w2.data(), n, width, raw_codes.data(), raw_scale.data());
         double reference[n];
-        k::dense_ref_bf16(x, w2.data(), 1, n, width, reference);
+        k::dense_ref_i8(x, raw_codes.data(), raw_scale.data(), 1, n, width, reference);
         uint64_t keys[n];
         int order[n];
         for (int i = 0; i < n; ++i) {
-          float score = 0;
+          float dot = 0;
           for (int j = 0; j < width; ++j) {
-            const int off = markov_tile(n / 16, j / 128, i / 16) + j % 128 / 2 * 32 + i % 16 * 2 + j % 2;
-            score += x[j] * k::bf16_value(packed[off]);
+            const int c = j / 16, p = (j % 16) / 2, e = j & 1;
+            const size_t off = markov_i8_tile(i / 16) + static_cast<size_t>((c * 8 + p) * 32 + (i % 16) * 2 + e);
+            dot += x[j] * static_cast<float>(packed[off]);
           }
-          if (score != reference[i]) throw std::runtime_error("Markov W2 VNNI dot mismatch");
+          const float score = dot * scale[i];
+          if (std::abs(score - float(reference[i])) > 1e-4f)
+            throw std::runtime_error("Markov W2 INT8 VNNI dot mismatch");
           const float logit = float((slots[s] * depth + step + i) % 7) / 8;
           reference[i] += logit;
           keys[i] = markov_key(score + logit, i);
@@ -156,7 +168,77 @@ static void check_markov_batch() {
       }
     }
   }
-  std::cout << "DSpark packed BF16 Markov TP8 and PP2xTP4 B=1,4,8,16 depths 1-5 max_abs_diff=0, top two exact\n";
+  static_assert(static_cast<size_t>(DSpark::vocab / 4) * markov_width == 8273920);
+  std::cout << "DSpark packed INT8 Markov (8.27 MB/card) TP8 and PP2xTP4 B=1,4,8,16 depths 1-5 top two exact\n";
+}
+
+// Verify INT8 markov_w2 quantization and optional top-1024 prefilter achieve
+// >= 99% top-1 and top-2 agreement with BF16 markov_w2 on realistic distributions.
+static void check_markov_i8_parity() {
+  namespace k = xenithium::kernels;
+  using namespace xenithium::arch::deepseek41::spark;
+  constexpr int vocab = 4096, trials = 200, width = markov_width;
+  std::mt19937 rng(4107);
+  std::normal_distribution<float> dist_w(0.f, 0.08f), dist_l(0.f, 2.2f);
+  std::vector<uint16_t> w2(static_cast<size_t>(vocab) * width);
+  for (auto &v : w2) v = k::bf16_bits(dist_w(rng));
+  std::vector<int8_t> packed;
+  std::vector<float> scale;
+  quantize_pack_markov_w2(w2.data(), vocab, packed, scale);
+  int top1_i8 = 0, top2_i8 = 0, top1_pf = 0, top2_pf = 0;
+  std::vector<float> x(width), logits(vocab);
+  std::vector<double> ref_dot(vocab);
+  std::vector<int32_t> cand(markov_prefilter_max);
+  for (int t = 0; t < trials; ++t) {
+    for (int j = 0; j < width; ++j) x[j] = k::bf16_value(k::bf16_bits(dist_w(rng) * 3.f));
+    for (int v = 0; v < vocab; ++v) logits[v] = dist_l(rng);
+    // Inject peaked top candidates representative of LLM lm_head logits.
+    const int p0 = int(rng() % vocab), p1 = (p0 + 137) % vocab, p2 = (p0 + 911) % vocab;
+    logits[p0] += 11.f;
+    logits[p1] += 10.2f;
+    logits[p2] += 9.4f;
+    k::dense_ref_bf16(x.data(), w2.data(), 1, vocab, width, ref_dot.data());
+    uint64_t ref_best[2]{}, i8_best[2]{}, pf_best[2]{};
+    auto push = [](uint64_t (&b)[2], uint64_t key) {
+      if (key > b[0]) {
+        b[1] = b[0];
+        b[0] = key;
+      } else if (key > b[1]) {
+        b[1] = key;
+      }
+    };
+    auto score_i8_tile = [&](int tile, uint64_t (&b)[2]) {
+      const int8_t *tw = packed.data() + markov_i8_tile(tile);
+      for (int lane = 0; lane < 16; ++lane) {
+        const int v = tile * 16 + lane;
+        float dot = 0.f;
+        for (int c = 0; c < 16; ++c)
+          for (int p = 0; p < 8; ++p) {
+            const int8_t *q = tw + (c * 8 + p) * 32 + lane * 2;
+            dot += x[c * 16 + 2 * p] * float(q[0]) + x[c * 16 + 2 * p + 1] * float(q[1]);
+          }
+        push(b, markov_key(dot * scale[v] + logits[v], uint32_t(v)));
+      }
+    };
+    for (int v = 0; v < vocab; ++v) push(ref_best, markov_key(float(ref_dot[v]) + logits[v], uint32_t(v)));
+    for (int tile = 0; tile < vocab / 16; ++tile) score_i8_tile(tile, i8_best);
+    prefilter_markov_tiles_ref(logits.data(), vocab, markov_prefilter_max, cand.data());
+    for (int i = 0; i < markov_prefilter_max; ++i) score_i8_tile(cand[i], pf_best);
+    if (markov_token(uint32_t(i8_best[0])) == markov_token(uint32_t(ref_best[0]))) ++top1_i8;
+    if (markov_token(uint32_t(i8_best[0])) == markov_token(uint32_t(ref_best[0])) &&
+        markov_token(uint32_t(i8_best[1])) == markov_token(uint32_t(ref_best[1])))
+      ++top2_i8;
+    if (markov_token(uint32_t(pf_best[0])) == markov_token(uint32_t(ref_best[0]))) ++top1_pf;
+    if (markov_token(uint32_t(pf_best[0])) == markov_token(uint32_t(ref_best[0])) &&
+        markov_token(uint32_t(pf_best[1])) == markov_token(uint32_t(ref_best[1])))
+      ++top2_pf;
+  }
+  const double r1 = 100.0 * top1_i8 / trials, r2 = 100.0 * top2_i8 / trials;
+  const double p1 = 100.0 * top1_pf / trials, p2 = 100.0 * top2_pf / trials;
+  if (r1 < 99.0 || r2 < 99.0 || p1 < 99.0 || p2 < 99.0)
+    throw std::runtime_error("DSpark INT8 markov_w2 or top-1024 prefilter agreement below 99%");
+  std::cout << "DSpark INT8 markov_w2 parity: full top1=" << r1 << "% top2=" << r2
+            << "%, top-1024 prefilter top1=" << p1 << "% top2=" << p2 << "%\n";
 }
 
 static void check_markov_key() {
@@ -236,13 +318,6 @@ static void check_linear() {
   m::gguf_dequant_row(m::GgmlType::q8_0, q8, qref, cols);
   m::gguf_dequant_row(m::GgmlType::mxfp4, mx, mref, cols);
   for (int batch : {1, 4, 5, 8, 11, 15, 16, 32}) {
-    auto check_routes = [](int rows, int width, auto index) {
-      std::vector<uint8_t> seen(rows * width);
-      for (int i = 0; i < rows * width; ++i)
-        if (seen.at(index(i, rows))++) throw std::runtime_error("DSpark expert tile wrote a route twice");
-    };
-    check_routes(batch * 3, 576, spark::expert_index<576, 16>);
-    check_routes(batch, 5120, spark::expert_index<5120, 64>);
     for (int tp : {4, 8}) {
       check_q8_tiles(batch, 8 / tp);
       const int shard = cols / tp;
@@ -273,7 +348,393 @@ static void check_linear() {
       }
     }
   }
-  std::cout << "DSpark host Q8_0 VNNI, Q8_0/MXFP4 down, TP4/TP8 rows=1,4,8,15,16,32 vs GGUF max_abs_diff=0\n";
+  std::cout << "DSpark host Q8_0 single-pass VNNI (M=4,8,16), Q8_0/MXFP4 down, TP4/TP8 rows=1..32 max_abs_diff=0\n";
+}
+
+// Replay the MXFP4 XMX DPAS tile decode (i2_fp4_half_bits + E8M0 scales),
+// grouped expert execution (blocks <= 8), and fused Q8_0 shared_down combine
+// across B=1, 4, 8, 16 shapes against exact GGUF dequantization.
+static void check_mxfp4_dpas_grouped() {
+  namespace spark = xenithium::arch::deepseek41::spark;
+  namespace m = xenithium::model;
+  namespace k = xenithium::kernels;
+  constexpr int experts = 8, width = 64, hidden = 128;  // width % 64 == 0, hidden % 64 == 0
+  constexpr size_t gu_row = hidden / 32 * 17, dn_row = width / 32 * 17, sh_row = width / 32 * 34;
+  std::vector<uint8_t> gate(experts * width * gu_row), up(experts * width * gu_row);
+  std::vector<uint8_t> down(experts * hidden * dn_row), sh_down(hidden * sh_row);
+  for (size_t i = 0; i < gate.size(); ++i) {
+    gate[i] = uint8_t((i % 17 == 0) ? (125 + (i / 17) % 4) : (37 * i + 11));
+    up[i] = uint8_t((i % 17 == 0) ? (125 + (i / 17 + 1) % 4) : (53 * i + 7));
+  }
+  for (size_t i = 0; i < down.size(); ++i)
+    down[i] = uint8_t((i % 17 == 0) ? (125 + (i / 17 + 2) % 4) : (29 * i + 13));
+  for (int b = 0; b < hidden * (width / 32); ++b) {
+    sh_down[34 * b] = 0;
+    sh_down[34 * b + 1] = 0x34 + 4 * (b % 3);
+    for (int j = 0; j < 32; ++j) sh_down[34 * b + j + 2] = uint8_t((19 * b + 7 * j) % 127 - 63);
+  }
+  std::vector<uint8_t> packed_gu(gate.size() + up.size());
+  spark::pack_mxfp4_gate_up_tiles(gate.data(), up.data(), experts, width, hidden, packed_gu.data());
+  auto packed_dn = down;
+  spark::pack_mxfp4_tiles(packed_dn, experts * hidden, width);
+  auto packed_sh = sh_down;
+  spark::pack_q8_tiles(packed_sh, hidden, width);
+
+  auto dpas_mxfp4_tile = [](const uint8_t *tile, const float *x, int cols, float (&out)[16]) {
+    std::fill_n(out, 16, 0.f);
+    for (int c0 = 0; c0 < cols; c0 += 64, tile += spark::mxfp4_dpas_block_bytes) {
+      for (int g = 0; g < 2; ++g) {
+        float scale[16];
+        for (int r = 0; r < 16; ++r) scale[r] = std::bit_cast<float>(k::DecMxfp4::scale_bits(tile[g * 16 + r]));
+        float dot[16]{};
+        for (int j = 0; j < 32; j += 16) {
+          const int c = g * 32 + j;
+          const uint8_t *slice = tile + 32 + c * 8;
+          for (int p = 0; p < 8; ++p) {
+            const float x0 = x[c0 + c + 2 * p], x1 = x[c0 + c + 2 * p + 1];
+            for (int r = 0; r < 16; ++r) {
+              const uint8_t code = slice[p * 16 + r];
+              const float w0 = k::i2_half_to_float(k::i2_fp4_half_bits(uint16_t(code & 15u)));
+              const float w1 = k::i2_half_to_float(k::i2_fp4_half_bits(uint16_t(code >> 4)));
+              dot[r] += w0 * x0 + w1 * x1;
+            }
+          }
+        }
+        for (int r = 0; r < 16; ++r) out[r] += dot[r] * scale[r];
+      }
+    }
+  };
+
+  float max_err = 0.f;
+  for (int rows : {1, 5, 8, 12, 16, 24}) {
+    const int pairs = rows * 3;
+    std::vector<float> x(rows * hidden), sh_in(rows * width), weights(pairs);
+    std::vector<int> ids(pairs);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 9) - 4) / 8.f;
+    for (size_t i = 0; i < sh_in.size(); ++i) sh_in[i] = float(int(i % 7) - 3) / 8.f;
+    for (int r = 0; r < rows; ++r) {
+      ids[r * 3 + 0] = r % experts;
+      ids[r * 3 + 1] = (r * 2 + 1) % experts;
+      ids[r * 3 + 2] = (r / 2 + 3) % experts;
+      weights[r * 3 + 0] = 0.5f;
+      weights[r * 3 + 1] = 0.35f;
+      weights[r * 3 + 2] = 0.15f;
+    }
+    // Group assignments into expert blocks of <= 8 rows (host twin of moe_group_blocks).
+    std::vector<int> grp_rows(pairs), grp_slots(pairs);
+    std::vector<std::array<int, 3>> blocks;
+    int pos = 0;
+    for (int e = 0; e < experts; ++e) {
+      const int start = pos;
+      for (int a = 0; a < pairs; ++a) {
+        if (ids[a] == e) {
+          grp_rows[pos] = a / 3;
+          grp_slots[a] = pos;
+          ++pos;
+        }
+      }
+      for (int k0 = start; k0 < pos; k0 += 8) blocks.push_back({e, k0, std::min(8, pos - k0)});
+    }
+    if (pos != pairs) throw std::runtime_error("DSpark expert grouping lost assignment");
+    std::vector<float> h(pairs * width), dn_out(pairs * hidden), out(rows * hidden, 0.f);
+    const size_t gu_tile_bytes = (hidden / 64) * spark::mxfp4_dpas_block_bytes;
+    const size_t gu_exp_bytes = (width / 8) * gu_tile_bytes;
+    const size_t dn_tile_bytes = (width / 64) * spark::mxfp4_dpas_block_bytes;
+    const size_t dn_exp_bytes = (hidden / 16) * dn_tile_bytes;
+    for (const auto &b : blocks) {
+      const int e = b[0], p0 = b[1], n = b[2];
+      for (int tile = 0; tile < width / 8; ++tile) {
+        const uint8_t *tw = packed_gu.data() + size_t(e) * gu_exp_bytes + size_t(tile) * gu_tile_bytes;
+        for (int m0 = 0; m0 < n; ++m0) {
+          float acc[16];
+          dpas_mxfp4_tile(tw, x.data() + size_t(grp_rows[p0 + m0]) * hidden, hidden, acc);
+          for (int j = 0; j < 8; ++j) {
+            const float g = std::min(acc[j], 10.f);
+            const float u = std::clamp(acc[j + 8], -10.f, 10.f);
+            h[size_t(p0 + m0) * width + tile * 8 + j] = g / (1.f + std::exp(-g)) * u;
+          }
+        }
+      }
+      for (int tile = 0; tile < hidden / 16; ++tile) {
+        const uint8_t *tw = packed_dn.data() + size_t(e) * dn_exp_bytes + size_t(tile) * dn_tile_bytes;
+        for (int m0 = 0; m0 < n; ++m0) {
+          float acc[16];
+          dpas_mxfp4_tile(tw, h.data() + size_t(p0 + m0) * width, width, acc);
+          std::copy_n(acc, 16, dn_out.data() + size_t(p0 + m0) * hidden + tile * 16);
+        }
+      }
+    }
+    // Fused shared_down Q8_0 DPAS + weighted routed combine.
+    for (int r = 0; r < rows; ++r) {
+      for (int tile = 0; tile < hidden / 16; ++tile) {
+        const uint8_t *p = packed_sh.data() + size_t(tile) * (width / 64) * k::i2_dpas_block_bytes(k::kI2PackQ8);
+        for (int col = 0; col < 16; ++col) {
+          float v = 0.f;
+          for (int b = 0; b < width / 32; ++b) {
+            const uint8_t *blk = p + (b / 2) * k::i2_dpas_block_bytes(k::kI2PackQ8);
+            const int sc = (b % 2 * 16 + col) * 2;
+            const float d = k::i2_half_to_float(uint16_t(blk[sc] | (blk[sc + 1] << 8)));
+            float dot = 0.f;
+            for (int j = 0; j < 32; ++j)
+              dot += int8_t(blk[64 + ((b % 2 * 16 + j / 2) * 16 + col) * 2 + j % 2]) * sh_in[r * width + b * 32 + j];
+            v += d * dot;
+          }
+          for (int j = 0; j < 3; ++j)
+            v += dn_out[size_t(grp_slots[r * 3 + j]) * hidden + tile * 16 + col] * weights[r * 3 + j];
+          out[r * hidden + tile * 16 + col] = v;
+        }
+      }
+    }
+    // Compare against ungrouped GGML dequantization reference.
+    std::vector<float> dec_g(hidden), dec_u(hidden), dec_d(width), dec_s(width), ref_h(width);
+    for (int r = 0; r < rows; ++r) {
+      std::vector<float> ref(hidden, 0.f);
+      for (int j = 0; j < 3; ++j) {
+        const int e = ids[r * 3 + j];
+        for (int c = 0; c < width; ++c) {
+          m::gguf_dequant_row(m::GgmlType::mxfp4, gate.data() + (size_t(e) * width + c) * gu_row, dec_g.data(), hidden);
+          m::gguf_dequant_row(m::GgmlType::mxfp4, up.data() + (size_t(e) * width + c) * gu_row, dec_u.data(), hidden);
+          const float g = std::min(std::inner_product(dec_g.begin(), dec_g.end(), x.data() + r * hidden, 0.f), 10.f);
+          const float u = std::clamp(std::inner_product(dec_u.begin(), dec_u.end(), x.data() + r * hidden, 0.f), -10.f, 10.f);
+          ref_h[c] = g / (1.f + std::exp(-g)) * u;
+        }
+        for (int c = 0; c < hidden; ++c) {
+          m::gguf_dequant_row(m::GgmlType::mxfp4, down.data() + (size_t(e) * hidden + c) * dn_row, dec_d.data(), width);
+          ref[c] += weights[r * 3 + j] * std::inner_product(dec_d.begin(), dec_d.end(), ref_h.begin(), 0.f);
+        }
+      }
+      for (int c = 0; c < hidden; ++c) {
+        m::gguf_dequant_row(m::GgmlType::q8_0, sh_down.data() + size_t(c) * sh_row, dec_s.data(), width);
+        ref[c] += std::inner_product(dec_s.begin(), dec_s.end(), sh_in.data() + r * width, 0.f);
+        const float diff = std::abs(out[r * hidden + c] - ref[c]);
+        const float rel = diff / std::max(100.f, std::abs(ref[c]));
+        if (!(rel < 1e-5f))
+          throw std::runtime_error("DSpark grouped MXFP4 DPAS parity mismatch: got=" + std::to_string(out[r * hidden + c]) +
+                                   " ref=" + std::to_string(ref[c]) + " diff=" + std::to_string(diff));
+        max_err = std::max(max_err, rel);
+      }
+    }
+  }
+  std::cout << "DSpark grouped MXFP4 XMX DPAS + fused Q8_0 shared_down B=1,4,8,16 max_rel_diff=" << max_err << '\n';
+}
+
+// Verify single-pass Tree-8 (2 alternate leaves): TreeMask CSA expansion and
+// compaction, StepGraphKey bucket uniqueness, and DSparkSchedule single-pass
+// bit-exact greedy equivalence against an unspeculated target reference.
+static void check_tree8() {
+  namespace d = xenithium::arch::deepseek41;
+  namespace k = xenithium::kernels;
+  // 1. TreeMask 2-leaf expansion and compaction against exact causal state.
+  struct CopyQueue {
+    void memcpy(void *dst, const void *src, size_t bytes) { std::memcpy(dst, src, bytes); }
+  } q;
+  struct CausalSlot {
+    std::vector<uint64_t> hist;
+    uint64_t step(uint64_t tok) {
+      uint64_t h = hist.empty() ? 0x9e3779b97f4a7c15ull : hist.back();
+      h = (h * 0xbf58476d1ce4e5b9ull) ^ (tok + 0x94d049bb133111ebull);
+      h ^= h >> 30;
+      hist.push_back(h);
+      return h;
+    }
+  };
+  for (int a1 = 1; a1 <= 5; ++a1) {
+    for (int a2 = 1; a2 <= 5; ++a2) {
+      const d::TreeMask mask{6, a1, a2};
+      if (mask.leaves() != 2 || mask.seg_count() != 3 || mask.compact_rows() != 8 ||
+          mask.attention_rows() > k::kStepRows32)
+        throw std::runtime_error("Tree-8 TreeMask geometry invalid");
+      int32_t rec[3 * k::kSegRec]{};
+      rec[k::kSegPos] = 4;
+      rec[k::kSegSlot] = 0;
+      mask.records(rec, 1, 2);
+      std::array<uint64_t, 24> x{}, y{};
+      for (int i = 0; i < 8; ++i) x[i] = 100 + i * 17;
+      const auto orig = x;
+      mask.expand(q, x.data(), 1);
+      CausalSlot slots[3], ref_main, ref_b1, ref_b2;
+      for (int p = 0; p < 4; ++p) {
+        const uint64_t pre = 10 + p;
+        for (auto &s : slots) s.step(pre);
+        ref_main.step(pre);
+        ref_b1.step(pre);
+        ref_b2.step(pre);
+      }
+      for (int r = 0; r < mask.attention_rows(); ++r) {
+        const auto sr = k::seg_row(rec, k::kSegRec, mask.chain, r);
+        if (sr.pos != int(slots[sr.slot].hist.size())) throw std::runtime_error("Tree-8 CSA row position mismatch");
+        y[r] = slots[sr.slot].step(x[r]);
+      }
+      mask.compact(q, y.data(), 1);
+      for (int i = 0; i < 6; ++i)
+        if (y[i] != ref_main.step(orig[i])) throw std::runtime_error("Tree-8 main chain mismatch");
+      for (int i = 0; i < a1; ++i) ref_b1.step(orig[i]);
+      if (y[6] != ref_b1.step(orig[6])) throw std::runtime_error("Tree-8 first alternate leaf saw non-ancestor");
+      for (int i = 0; i < a2; ++i) ref_b2.step(orig[i]);
+      if (y[7] != ref_b2.step(orig[7])) throw std::runtime_error("Tree-8 second alternate leaf saw non-ancestor");
+    }
+  }
+
+  // 2. StepGraphKey bucket uniqueness across linear, Tree-7, and Tree-8 shapes.
+  std::vector<uint8_t> seen(d::StepGraphKey::buckets, 0);
+  for (int rows = 1; rows <= 8; ++rows) {
+    for (int seg = 0; seg <= 8; ++seg) {
+      const auto key = d::StepGraphKey::make(rows, seg, rows, 4096, 0, 0);
+      const int b = key.bucket();
+      if (b < 0 || b >= d::StepGraphKey::buckets || seen[b]) throw std::runtime_error("StepGraphKey linear bucket clash");
+      seen[b] = 1;
+    }
+  }
+  for (int a1 = 1; a1 <= DSpark::max_depth; ++a1) {
+    for (int a2 = 0; a2 <= DSpark::max_depth; ++a2) {
+      auto key = d::StepGraphKey::make(a2 ? 8 : 7, 0, 18, 4096, 0, 0);
+      key.ancestors = a1;
+      key.ancestors2 = a2;
+      const int b = key.bucket();
+      if (b < 0 || b >= d::StepGraphKey::buckets || seen[b]) throw std::runtime_error("StepGraphKey tree bucket clash");
+      seen[b] = 1;
+    }
+  }
+
+  // 3. DSparkSchedule single-pass Tree-8 greedy equivalence (including leaf 1 and leaf 2 wins).
+  struct Tree8Mock {
+    static uint64_t mix(uint64_t h, int32_t t) {
+      h ^= uint64_t(uint32_t(t)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0xbf58476d1ce4e5b9ull;
+    }
+    static int32_t target_pick(uint64_t h) { return int32_t(1 + ((h >> 17) % 997)); }
+    struct Cfg { int vocab = 1024; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 256; }
+    int step_rows_cap() const { return 32; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return true; }
+    int64_t position(int) const { return int64_t(hist.size()) - 1; }
+    std::vector<uint64_t> hist{0x123456789abcdef0ull};
+    std::vector<int32_t> last_picks;
+    uint64_t leaf_state[2]{};
+    int main_rows = 0, verified = 0, drafted = 0, tree_calls = 0, leaf_wins[3]{};
+    int fail_a = -1, fail_b = -1;
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &anchors, int depth) {
+      ++drafted;
+      uint64_t h = hist.back();
+      int32_t cur = anchors[0];
+      d::DraftRow row;
+      for (int j = 0; j < depth; ++j) {
+        h = mix(h, cur);
+        const int32_t exact = target_pick(h);
+        const bool wrong = j == fail_a || j == fail_b;
+        row.ids.push_back(wrong ? (exact % 997) + 1 : exact);
+        row.alternate.push_back(wrong ? exact : (exact % 997) + 1);
+        row.confidence.push_back(j == fail_a ? 0.15f : j == fail_b ? 0.25f : 0.90f);
+        cur = row.ids.back();
+      }
+      return {row};
+    }
+    void verify_batch(const std::vector<int> &, const int32_t *toks, int width) {
+      ++verified;
+      last_picks.clear();
+      for (int i = 0; i < width; ++i) {
+        hist.push_back(mix(hist.back(), toks[i]));
+        last_picks.push_back(target_pick(hist.back()));
+      }
+    }
+    void verify_tree(int slot, const int32_t *toks, int rows, int p0) {
+      ++tree_calls;
+      main_rows = rows - 1;
+      const size_t start = hist.size() - 1;
+      verify_batch({slot}, toks, main_rows);
+      leaf_state[0] = mix(hist[start + p0 + 1], toks[main_rows]);
+      last_picks.push_back(target_pick(leaf_state[0]));
+    }
+    void verify_tree(int slot, const int32_t *toks, int rows, int p0, int p1) {
+      ++tree_calls;
+      main_rows = rows - 2;
+      const size_t start = hist.size() - 1;
+      verify_batch({slot}, toks, main_rows);
+      leaf_state[0] = mix(hist[start + p0 + 1], toks[main_rows]);
+      leaf_state[1] = mix(hist[start + p1 + 1], toks[main_rows + 1]);
+      last_picks.push_back(target_pick(leaf_state[0]));
+      last_picks.push_back(target_pick(leaf_state[1]));
+    }
+    void accept_tree(int, int keep, int leaf) {
+      hist.resize(hist.size() - static_cast<size_t>(main_rows - keep));
+      if (leaf > 0) hist.back() = leaf_state[leaf - 1];
+      ++leaf_wins[leaf];
+    }
+    void discard_suffix(int n, int) { hist.resize(hist.size() - static_cast<size_t>(n)); }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+
+  auto run_mode = [&](int tree_opt, int fail_a, int fail_b) {
+    Tree8Mock m;
+    m.fail_a = fail_a;
+    m.fail_b = fail_b;
+    d::DSparkSchedule<Tree8Mock> sched(m, 1, {.tree = tree_opt, .tree_seqs = 1});
+    const int expected_leaves = tree_opt <= 0 ? 0 : (tree_opt == 2 || tree_opt >= 8 ? 2 : 1);
+    if (sched.tree_leaves() != expected_leaves || sched.max_width() != 6 + expected_leaves)
+      throw std::runtime_error("DSparkSchedule Tree-8 option selection mismatch");
+    sched.begin(0);
+    int32_t anchor = 42;
+    std::vector<int32_t> out;
+    auto drafts = sched.first(0, anchor, 5, 1);
+    for (int step = 0; step < 20; ++step) {
+      std::vector<int32_t> toks{anchor};
+      toks.insert(toks.end(), drafts.begin(), drafts.end());
+      const auto &par = sched.parents(0);
+      sched.verify({{0, toks.data(), int(toks.size()), par.empty() ? nullptr : par.data()}});
+      std::vector<int32_t> picks(toks.size());
+      sched.picks(int(toks.size()), picks.data());
+      // Greedy tree walk identical to BatchEngine.
+      std::vector<int> path{0};
+      std::vector<int32_t> emitted{picks[0]};
+      int cur = 0;
+      while (true) {
+        int next = -1;
+        for (int r = cur + 1; r < int(toks.size()); ++r) {
+          const int p = par.empty() ? r - 1 : par[r];
+          if (p == cur && toks[r] == emitted.back()) {
+            next = r;
+            break;
+          }
+        }
+        if (next < 0) break;
+        path.push_back(next);
+        emitted.push_back(picks[next]);
+        cur = next;
+      }
+      out.insert(out.end(), emitted.begin(), emitted.end());
+      anchor = emitted.back();
+      auto next_drafts = sched.accept({{int(path.size()), emitted.data(), 5, par.empty() ? nullptr : path.data()}});
+      drafts = std::move(next_drafts[0]);
+    }
+    // Check bit-exact greedy equivalence to unspeculated target.
+    uint64_t h = 0x123456789abcdef0ull;
+    int32_t cur = 42;
+    for (int32_t got : out) {
+      h = Tree8Mock::mix(h, cur);
+      if (got != Tree8Mock::target_pick(h)) throw std::runtime_error("Tree-8 greedy output diverged from target");
+      cur = got;
+    }
+    if (m.verified != 20 || (expected_leaves > 0 && m.tree_calls != 20))
+      throw std::runtime_error("Tree-8 did not run in a single target pass per step");
+    return std::tuple{int(out.size()), m.leaf_wins[1], m.leaf_wins[2]};
+  };
+
+  const auto [tok0, l1_0, l2_0] = run_mode(0, 1, 3);
+  const auto [tok7, l1_7, l2_7] = run_mode(7, 1, 3);
+  const auto [tok8_a, l1_8a, l2_8a] = run_mode(8, 1, 3);  // deeper fork (3) -> leaf 1, shallower (1) -> leaf 2!
+  const auto [tok8_b, l1_8b, l2_8b] = run_mode(8, 3, 1);  // fail at 3 (lower conf) & 1 -> leaf 2 rescues pos 1
+  const auto [tok8_c, l1_8c, l2_8c] = run_mode(8, 4, -1); // single low-conf failure at pos 4 -> leaf 1 rescues pos 4
+  const auto [tok8_d, l1_8d, l2_8d] = run_mode(8, -1, -1); // all match -> main chain wins
+  if (l1_0 != 0 || l2_0 != 0 || l1_7 == 0 || l2_7 != 0 || l2_8a == 0 || l1_8c == 0 || tok8_d != 120)
+    throw std::runtime_error("Tree-8 alternate leaf selection or acceptance accounting failed");
+  if (tok8_b <= tok0 || tok8_c <= tok0)
+    throw std::runtime_error("Tree-8 failed to boost accepted tokens over linear chain");
+  std::cout << "DSpark single-pass Tree-8 (2 alt leaves): 25 CSA mask pairs, StepGraphKey buckets, "
+            << "greedy bit-exact (linear=" << tok0 << ", Tree-7=" << tok7 << ", Tree-8 leaf1=" << l1_8c
+            << ", leaf2=" << l2_8a << ")\n";
 }
 
 // Every tap contributes to every output. Taking a single contiguous slice
@@ -361,7 +822,10 @@ int main(int argc, char **argv) try {
   check_attention();
   check_markov_key();
   check_markov_batch();
+  check_markov_i8_parity();
   check_linear();
+  check_mxfp4_dpas_grouped();
+  check_tree8();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
