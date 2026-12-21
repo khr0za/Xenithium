@@ -9,6 +9,26 @@
 
 namespace xenithium::kernels::iqk {
 
+inline constexpr bool stream_iq(IqType type) {
+  return type == IqType::iq3_xxs || type == IqType::iq3_s || type == IqType::q3_k || type == IqType::mxfp4;
+}
+
+inline constexpr bool iq_paired_type(IqType type) {
+  return stream_iq(type) || type == IqType::q4_k || type == IqType::iq4_xs || type == IqType::q6_k;
+}
+
+// Keep the direct small kernels for their original formats. The paired
+// kernel also handles interleaved IQ4_XS and the two Q6_K half scales.
+inline constexpr bool iq_paired_shape(int cards, int rows, IqType gu, IqType dn) {
+  return (cards == 4 || cards == 8) && rows >= 2 && rows <= 32 && iq_paired_type(gu) && iq_paired_type(dn) &&
+         (rows > 8 || gu == IqType::iq4_xs || dn == IqType::iq4_xs || gu == IqType::q6_k || dn == IqType::q6_k);
+}
+
+// At most 2 KiB of IQ3 lookup data plus eight rows of split sums or
+// three activation tiles. Shared groups use the same allocation.
+inline constexpr int kPairedGateSlm = 2048 + 40 * 8 * 16 * 4;
+inline constexpr int kPairedDownSlm = 2048 + 8 * 3 * (256 + 8 * 4);
+
 // Check the logical down window before translating it to compact records.
 // Standalone lists retain the padded BF16 pitch.
 inline bool iq_dp_window_ok(const IqBlobLayout &l, int card) {
@@ -1128,9 +1148,6 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
   return bv.template bit_cast_view<int8_t>();
 }
 
-inline constexpr bool stream_iq(IqType type) {
-  return type == IqType::iq3_xxs || type == IqType::iq3_s || type == IqType::q3_k || type == IqType::mxfp4;
-}
 template <typename DEC>
 constexpr bool kStreamIq = stream_iq(DEC::kType);
 
