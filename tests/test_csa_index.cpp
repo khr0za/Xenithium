@@ -680,6 +680,27 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
   const auto n = rd(*ref.q, ref.sel[4].n, kR);
   const auto scores = rd(*ref.q, ref.sc.score, kR * ref.sc.score_stride);
   const auto cnt = rd(*ref.q, ref.sc.cnt, kR);
+  // Isolate preparation and scoring before the local selector or TP
+  // exchange runs. Without a candidate ID buffer the prepared scorer
+  // emits every key. Poison the old scores so skipped writes cannot pass.
+  {
+    auto sc = ref.sc;
+    sc.cand_id = nullptr;
+    ref.q->memset(sc.score, 0xff, scores.size() * sizeof(uint32_t));
+    k::csa_index(*ref.q, s, 4, kR, ref.x, ref.qr, ref.w[4], ref.kv.data(), ref.sel.data(), {ref.pos, N, 0, 0}, sc);
+    const auto prepared = rd(*ref.q, sc.score, scores.size());
+    bool same = true;
+    for (int r = 0; r < kR && same; ++r) {
+      const int begin = r * sc.score_stride;
+      for (int j = 0; j < cnt[r]; ++j) {
+        if (scores[begin + j] == prepared[begin + j]) continue;
+        std::printf("  prepared row %d candidate %d: key %08x expected %08x\n", r, j, prepared[begin + j], scores[begin + j]);
+        same = false;
+        break;
+      }
+    }
+    expect(same, "prepared scores match the replicated scorer bit for bit");
+  }
   std::vector<int32_t> local_id(kR * 16 * T);
   std::vector<uint32_t> local_key(local_id.size());
   for (int r = 0; r < kR; ++r) {
@@ -720,6 +741,12 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
       if (distributed && rd(*d.q, d.sc.tp.error, 1)[0]) throw std::runtime_error("CSA index mailbox timeout");
       const auto got = rd(*d.q, d.sel[4].ids, rows * T);
       const auto count = rd(*d.q, d.sel[4].n, rows);
+      const auto mismatch = std::mismatch(got.begin(), got.end(), ids.begin());
+      if (mismatch.first != got.end()) {
+        const int at = static_cast<int>(mismatch.first - got.begin());
+        std::printf("  fused row %d output %d: id %d expected %d, count %d expected %d\n", at / T, at % T,
+                    *mismatch.first, *mismatch.second, count[at / T], n[at / T]);
+      }
       expect(std::equal(got.begin(), got.end(), ids.begin()) && std::equal(count.begin(), count.end(), n.begin()),
              fmt("fused R=%d card %d: top-512 IDs and counts match exactly", rows, c));
       const auto keys = rd(*d.q, d.sc.cand_key, rows * 16 * T);
@@ -728,8 +755,14 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
       bool exact = true;
       for (int r = split ? rows * c / cards : 0; r < (split ? rows * (c + 1) / cards : rows); ++r) {
         const int i = r * 16 * T, end = i + KB * B / chunk * T;
-        exact &= std::equal(keys.begin() + i, keys.begin() + end, local_key.begin() + i);
-        exact &= std::equal(idx.begin() + i, idx.begin() + end, local_id.begin() + i);
+        for (int j = i; j < end; ++j) {
+          if (keys[j] == local_key[j] && idx[j] == local_id[j]) continue;
+          if (exact)
+            std::printf("  fused row %d tile %d winner %d: key %08x id %d expected %08x id %d\n", r, (j - i) / T, j % T,
+                        keys[j], idx[j], local_key[j], local_id[j]);
+          exact = false;
+          break;
+        }
       }
       expect(exact, fmt("fused R=%d card %d: all local score keys and logical IDs match exactly", rows, c));
     }
