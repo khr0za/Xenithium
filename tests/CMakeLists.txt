@@ -89,6 +89,8 @@ xenithium_test(deepseek41-dspark LIBS xenithium_model)
 xenithium_test(deepseek41-pp2-tp4 LIBS xenithium_model)
 xenithium_test(deepseek41-fuse-host LIBS xenithium_pack xenithium_model)
 xenithium_test(deepseek41-b1-dense-host LIBS xenithium_pack xenithium_model)
+xenithium_test(basalt-csa-wide-host LIBS xenithium_pack xenithium_model)
+target_compile_options(xenithium-test-basalt-csa-wide-host PRIVATE -fsycl -fsycl-host-only)  # verifies csa.hpp descriptors & FP8/FP4/tree host parity without GPU
 target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
 xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches
