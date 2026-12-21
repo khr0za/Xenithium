@@ -1277,6 +1277,182 @@ void p14c_dspark_ep2_vram_and_pp2_b1_overlap() {
   }
   std::puts("P14-C EP2xTP4 DSpark VRAM reclaim (+1.13/+1.28 GiB/card), split parity, and PP2 B=1 async pre-draft PASS");
 }
+
+void p15b_pp2_b1_pearl_overlap() {
+  constexpr int kVocab = 129280;
+
+  // 1. Linear PEARL candidate generation (direct lookahead vs shifted leaf, allow_multi guard, dedup).
+  {
+    d::DraftRow last;
+    last.ids = {101, 102, 103, 104, 105};
+    last.alternate = {201, 202, 203, 204, 205};
+    last.confidence = {0.95f, 0.90f, 0.85f, 0.80f, 0.75f};
+
+    // Case A: DSpark drafted 5 tokens, verified k=3 (rlen=4): cand[0] is direct unshifted d_4=104 + alt[0..2].
+    const int32_t tok4[4] = {100, 101, 102, 103};
+    const auto c4 = pp::build_linear_pearl_candidates(tok4, 4, &last, true, 5, kVocab, true);
+    check(c4.size() == 4 && c4[0].anchor == 104 && !c4[0].shifted_leaf && c4[0].expected_keep == 4 &&
+              c4[1].anchor == 201 && c4[2].anchor == 202 && c4[3].anchor == 203,
+          "P15-B linear direct lookahead + alternates");
+
+    // Case B: Full k=5 verified (rlen=6): cand[0] is shifted leaf 105 + 5 alternates (6 * 5 = 30 <= 32 rows).
+    const int32_t tok6[6] = {100, 101, 102, 103, 104, 105};
+    const auto c6 = pp::build_linear_pearl_candidates(tok6, 6, &last, true, 5, kVocab, true);
+    check(c6.size() == 6 && c6[0].anchor == 105 && c6[0].shifted_leaf && c6[0].expected_keep == 6 &&
+              c6[1].anchor == 201 && c6[5].anchor == 205,
+          "P15-B linear shifted leaf + 5 alternates");
+
+    // Case C: allow_multi == false (catching up committed < p0) restricts to 1 candidate (zero duplicate commits).
+    const auto c1 = pp::build_linear_pearl_candidates(tok6, 6, &last, true, 5, kVocab, false);
+    check(c1.size() == 1 && c1[0].anchor == 105 && c1[0].shifted_leaf,
+          "P15-B allow_multi=false emits single candidate");
+
+    // Match logic: shifted full-accept hit, alternate hit, and miss.
+    std::vector<d::DraftRow> p1_rows(6);
+    p1_rows[0] = {{106, 107, 108, 109, 110}, {306, 307, 308, 309, 310}, {0.92f, 0.88f, 0.81f, 0.70f, 0.01f}};
+    for (size_t i = 1; i < 6; ++i)
+      p1_rows[i] = {{400 + int(i), 410 + int(i), 420 + int(i), 430 + int(i), 440 + int(i)},
+                    {500 + int(i), 510 + int(i), 520 + int(i), 530 + int(i), 540 + int(i)},
+                    {0.9f, 0.8f, 0.7f, 0.6f, 0.5f}};
+    const auto hit_full = pp::match_linear_pearl_hit(c6, p1_rows, 6, 6, 106);
+    check(hit_full.hit && hit_full.full_p2 && hit_full.row.ids == std::vector<int32_t>{107, 108, 109, 110} &&
+              hit_full.row.alternate == std::vector<int32_t>{307, 308, 309, 310},
+          "P15-B shifted full-accept match slices ids/alt/conf cleanly");
+    const auto p2_toks = pp::build_p2_tokens(c6[0], p1_rows[0], 5, 0.02f, kVocab);
+    check(p2_toks == std::vector<int32_t>{106, 107, 108, 109},
+          "P15-B build_p2_tokens applies confidence cutoff cleanly");
+
+    const auto hit_alt = pp::match_linear_pearl_hit(c6, p1_rows, 6, 3, 203);
+    check(hit_alt.hit && !hit_alt.full_p2 && hit_alt.row.ids.size() == 5 && hit_alt.row.ids[0] == 403,
+          "P15-B runner-up alternate hit");
+    const auto miss = pp::match_linear_pearl_hit(c6, p1_rows, 6, 2, 9999);
+    check(!miss.hit && !miss.full_p2, "P15-B miss returns clean empty hit");
+  }
+
+  // 2. Beam-tree PEARL planner (pruned child direct anchor + M=4 top-4 subtree re-rooting).
+  {
+    // Build a 10-node saved raw beam tree:
+    //   0(10) -> 1(20) -> 2(30) -> 3(40) -> 4(50) -> 5(60)
+    //   0(10) -> 6(21) -> 7(31) -> 8(41) -> 9(51)
+    d::spark::MarkovBeamTree raw{};
+    raw.count = 10;
+    const int32_t r_ids[10] = {10, 20, 30, 40, 50, 60, 21, 31, 41, 51};
+    const int8_t r_par[10] = {-1, 0, 1, 2, 3, 4, 0, 6, 7, 8};
+    for (int i = 0; i < 10; ++i) {
+      raw.ids[i] = r_ids[i];
+      raw.parent[i] = r_par[i];
+      raw.step_prob[i] = i == 0 ? 1.f : 0.8f;
+      raw.cum_prob[i] = i == 0 ? 1.f : 0.5f;
+    }
+    d::NativeTreeMask::build_unchecked(raw.parent, raw.count, raw.mask);
+
+    // Case A: Trimmed verify tree drops nodes 4,5 -> Beam-0 leaf is node 3(40), pruned child is 50!
+    const int8_t trim_par[6] = {-1, 0, 1, 2, 0, 4};
+    const int32_t trim_tok[6] = {10, 20, 30, 40, 21, 31};
+    const auto trim_mask = d::NativeTreeMask::from_parents(trim_par, 6);
+    const auto plan_trim = pp::plan_beam_pearl(trim_mask, trim_tok, &raw, true, kVocab);
+    check(plan_trim.valid && plan_trim.leaf_row == 3 && plan_trim.leaf_depth == 3 &&
+              plan_trim.submit_anchor == 50 && plan_trim.direct_anchor == 50,
+          "P15-B trimmed beam tree selects pruned Beam-0 child as direct anchor");
+
+    // Case B: Full verify tree reaches leaf 5(60) with no pruned child -> reroot mode anchored at 60.
+    const auto plan_full = pp::plan_beam_pearl(raw.mask, raw.ids, &raw, true, kVocab);
+    check(plan_full.valid && plan_full.leaf_row == 5 && plan_full.leaf_depth == 5 &&
+              plan_full.submit_anchor == 60 && plan_full.direct_anchor == -1,
+          "P15-B full beam tree selects leaf token for top-4 subtree re-root");
+
+    // Re-root raw tree on Beam-0 child 20 (5 nodes) and Beam-1 child 21 (4 nodes), and reject stub < 4.
+    d::spark::MarkovBeamTree sub0{}, sub1{}, stub{};
+    check(pp::reroot_beam_tree(raw, 20, 4, sub0) && sub0.count == 5 && sub0.ids[0] == 20 && sub0.ids[4] == 60 &&
+              sub0.parent[0] == -1 && sub0.parent[1] == 0 && sub0.parent[4] == 3 && sub0.mask.rows == 5 &&
+              sub0.mask.max_depth == 4 && sub0.mask.depth[4] == 4,
+          "P15-B reroot_beam_tree extracts exact Beam-0 subtree with valid NativeTreeMask");
+    check(pp::reroot_beam_tree(raw, 21, 4, sub1) && sub1.count == 4 && sub1.ids[0] == 21 && sub1.ids[3] == 51 &&
+              sub1.parent[0] == -1 && sub1.parent[3] == 2 && sub1.mask.max_depth == 3,
+          "P15-B reroot_beam_tree extracts exact Beam-1 alternate subtree");
+    check(!pp::reroot_beam_tree(raw, 21, 5, stub) && stub.count == 0,
+          "P15-B reroot_beam_tree rejects subtrees smaller than min_nodes");
+
+    // Exact greedy_tree_accept_path on Beam-1 branch (0 -> 4 -> 5).
+    const int32_t picks[6] = {21, 99, 99, 99, 31, 77};
+    int path[d::NativeTreeMask::kMaxNodes]{};
+    const int klen = pp::greedy_tree_accept_path(trim_mask, trim_tok, picks, path);
+    check(klen == 3 && path[0] == 0 && path[1] == 4 && path[2] == 5,
+          "P15-B greedy_tree_accept_path walks exact matching branch");
+  }
+
+  // 3. Carry::PearlB1 lifecycle: P1+P2 staging/commit/rollback, clear_prediction preservation, and PearlGate self-gating.
+  {
+    pp::Carry carry;
+    int64_t pos0[16]{}, pos1[16]{};
+    std::vector<int32_t> hist0[16];
+    pos0[0] = pos1[0] = 20;
+    hist0[0].assign(20, 7);
+
+    // Stage P2 lookahead for slot 0 at pos 20, verify miss restores pos0 and hist0 identically.
+    const int32_t next_toks[4] = {106, 107, 108, 109};
+    pp::stage_single_slot(pos0, hist0, 0, 20, [&] {
+      hist0[0].insert(hist0[0].end(), next_toks, next_toks + 4);
+      pos0[0] += 4;
+    });
+    check(pos0[0] == 20 && hist0[0].size() == 20, "P15-B stage_single_slot restores Stage 0 pos and seq cleanly");
+
+    // Arm P1 linear hit + P2 lookahead, serve draft via take_drafts, check P2 match + commit + rollback parity.
+    carry.arm_b1_pearl_lin(0, 106, 20, 4, {{107, 108, 109}, {207, 208, 209}, {0.9f, 0.8f, 0.7f}});
+    carry.pearl.arm_p2(0, 20, 1, true, 1, {106, 107, 108, 109});
+    check(carry.width == 5 && carry.b1_pending(), "P15-B arm_b1_pearl_lin sets width > 0 double-submit guard");
+    auto got = carry.take_drafts({0}, {106}, 3, pos1);
+    check(got.size() == 1 && got[0].ids == std::vector<int32_t>{107, 108, 109} && carry.width == 0 &&
+              carry.pearl.current_step_from_pearl && carry.pearl.last_lin_anchor == 106,
+          "P15-B take_drafts serves PEARL hit, clears width, marks current_step_from_pearl, and saves last_lin");
+    check(carry.pearl.matches_p2(0, 20, next_toks, 4, true, 1), "P15-B P2 exact token/pos/window match");
+
+    // clear_prediction clears pending P2/lin/beam while preserving last_lin, gate, and current_step_from_pearl.
+    carry.clear_prediction();
+    check(!carry.pearl.p2_ready && !carry.pearl.lin_ready && carry.pearl.current_step_from_pearl &&
+              carry.pearl.last_lin_anchor == 106,
+          "P15-B clear_prediction preserves cross-step PEARL metadata");
+
+    // Commit on P2 hit, then partial-accept rollback preserves first == second == history.size().
+    pp::commit_single_slot(pos0, hist0, 0, next_toks, 4);
+    pos1[0] += 4;
+    pp::rollback(2, pos0[0], pos1[0], hist0[0]);
+    check(pos0[0] == 22 && pos1[0] == 22 && hist0[0].size() == 22 && hist0[0][20] == 106 && hist0[0][21] == 107,
+          "P15-B P2 commit + rollback preserves exact Stage 0 / Stage 1 history invariant");
+
+    // Beam resolve -> take_beam_tree exact hit and EOS clear.
+    d::spark::MarkovBeamTree p1_beam{};
+    p1_beam.count = 6;
+    const int32_t b_ids[6] = {60, 70, 71, 72, 73, 80};
+    const int8_t b_par[6] = {-1, 0, 1, 2, 3, 0};
+    for (int i = 0; i < 6; ++i) {
+      p1_beam.ids[i] = b_ids[i];
+      p1_beam.parent[i] = b_par[i];
+      p1_beam.step_prob[i] = 0.85f;
+      p1_beam.cum_prob[i] = 0.5f;
+    }
+    carry.pearl.arm_beam_ready(0, 26, 4, -1, 5, p1_beam);
+    check(carry.pearl.resolve_beam_hit(0, 26, 4, 70, 4), "P15-B beam resolve re-roots on top-1 depth-1 child");
+    d::spark::MarkovBeamTree taken{};
+    check(carry.pearl.take_beam_tree(0, 26, 70, taken) && taken.count == 4 && taken.ids[0] == 70 && taken.ids[3] == 73 &&
+              !carry.pearl.beam_ready && carry.pearl.current_step_from_pearl,
+          "P15-B take_beam_tree returns re-rooted subtree and sets current_step_from_pearl");
+
+    // PearlGate online tok/s self-gating: stays active when faster, suppresses 32 steps when degraded.
+    pp::PearlGate gate;
+    for (int i = 0; i < 6; ++i) gate.observe(false, 3, 20.0);  // 150 tok/s exact
+    for (int i = 0; i < 6; ++i) gate.observe(true, 3, 14.0);   // 214 tok/s PEARL -> allowed
+    check(gate.allow() && gate.suppress == 0, "P15-B PearlGate stays enabled when PEARL tok/s beats exact");
+    gate.reset();
+    for (int i = 0; i < 6; ++i) gate.observe(false, 3, 20.0);  // 150 tok/s exact
+    for (int i = 0; i < 6; ++i) gate.observe(true, 1, 15.0);   // 66.7 tok/s degraded PEARL -> suppresses!
+    check(gate.suppress == 32 && !gate.allow() && gate.suppress == 31,
+          "P15-B PearlGate suppresses PEARL for 32 steps when lagged acceptance degrades tok/s");
+    for (int i = 0; i < 31; ++i) check(!gate.allow(), "P15-B PearlGate holds suppression window");
+    check(gate.allow(), "P15-B PearlGate re-opens for periodic probe after 32 suppressed steps");
+  }
+  std::puts("P15-B PP2 B=1 concurrent Socket-1 PEARL DSpark + Socket-0 lookahead (linear, beam reroot, gate) PASS");
+}
 }  // namespace
 
 int main() {
@@ -1324,4 +1500,5 @@ int main() {
   zero_bubble_eos_drain_and_membership();
   zero_bubble_window_heterogeneous();
   p14c_dspark_ep2_vram_and_pp2_b1_overlap();
+  p15b_pp2_b1_pearl_overlap();
 }
