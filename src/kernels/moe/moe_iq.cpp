@@ -393,14 +393,178 @@ inline void iq_gu_store(const IqGuArgs &a, simd<float, PR * R> sums, const size_
   }
 }
 
+// Keep the weight tile in registers across passes for the small decoders.
+// For IQ3, Q3_K and MXFP4 a fully unrolled tile can have 32 independent
+// decodes in flight. Keep just the address across passes in those kernels.
+template <typename DEC>
+constexpr bool kStreamIq = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::iq3_s ||
+                           DEC::kType == IqType::q3_k || DEC::kType == IqType::mxfp4;
+
+template <typename DEC, int NB, int R>
+struct IqRawTile {
+  simd<uint32_t, (NB * DEC::BX + 3) / 4> row[R];
+};
+
+template <typename DEC, int NB, int R>
+inline auto iq_tile_load(const uint8_t *wp, uint32_t stride) SYCL_ESIMD_FUNCTION {
+  if constexpr (kStreamIq<DEC>) {
+    return wp;
+  } else {
+    constexpr int NW = (NB * DEC::BX + 3) / 4;
+    constexpr bool odd = NB * DEC::BX % 4 != 0;
+    IqRawTile<DEC, NB, R> raw;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const uint8_t *rp = wp + static_cast<size_t>(r) * stride - (odd && (r & 1) ? 2 : 0);
+      raw.row[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(rp));
+    }
+    return raw;
+  }
+}
+
+// Return one native block at byte zero, including blocks at a halfword
+// boundary. A native IQ3/Q3_K tile starts and ends on a dword boundary
+// (even R, and even NB for split K). Thus any extra halfword belongs to
+// the same tile. Compact rows instead index the header from the row base.
+template <typename DEC, bool GU>
+inline auto iq_stream_block(const uint8_t *row, uint32_t stride, int sb, int b) SYCL_ESIMD_FUNCTION {
+  constexpr int NW = (DEC::BX + 3) / 4;
+  if constexpr (!GU && (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s)) {
+    if (iq_compact_down<DEC>(stride))
+      return iq_load_3bit<DEC, 1, NW>(row - sb * DEC::BX, stride, sb + b, 0);
+  }
+  const uint8_t *p = row + b * DEC::BX;
+  if constexpr (DEC::kType == IqType::mxfp4) {
+    if constexpr (GU) return iq_load<NW>(reinterpret_cast<const uint32_t *>(p));
+    else return iq_load_mx<1>(p, stride - (sb + b) * DEC::BX);
+  } else {
+    const int offset = static_cast<int>(reinterpret_cast<uintptr_t>(p) & 2u);
+    auto raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(p - offset));
+    if (offset) {
+      auto words = raw.template bit_cast_view<uint16_t>();
+      words.template select<DEC::BX / 2, 1>(0) = words.template select<DEC::BX / 2, 1>(1).read();
+    }
+    return raw;
+  }
+}
+
+// One activation block per live row, reused across all R output rows.
+// Bound the non-PQ quantizer to 64 floats at a time. Each pair of groups
+// uses the same independent 32-value maxima, rounding and scales as iq_quant.
+template <typename DEC, bool PQ, typename Args>
+inline void iq_stream_activation(const Args &a, size_t src, int block, simd<int32_t, 64> &q, simd<float, 8> &d) SYCL_ESIMD_FUNCTION {
+  if constexpr (PQ) {
+    iq_pq_load<1>(a.pq, src, block, q, d);
+  } else {
+    constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
+    const bf16 *x;
+    if constexpr (gu) x = a.x + src * a.H;
+    else x = a.h + src * a.HW;
+    x += block * kQK;
+    if constexpr (!gu && DEC::kType == IqType::mxfp4) {
+      const int live = static_cast<int>(a.row_bytes / 17) * 32 - block * kQK;
+      if (live < kQK) {
+        // A 9- or 18-group shard ends in one or two groups. Never
+        // extend a block load into the following activation row.
+        q = 0;
+        d = 0.f;
+#pragma nounroll
+        for (int g = 0; g < live / 32; ++g) {
+          simd<int32_t, 8> codes;
+          simd<float, 1> scale;
+          iq_quant_v<1, false>(simd<float, 32>(esimd::block_load<bf16, 32>(x + g * 32)), codes, scale);
+          q.template select<8, 1>(g * 8) = codes;
+          d[g] = scale[0];
+        }
+        return;
+      }
+    }
+#pragma nounroll
+    for (int i = 0; i < 4; ++i) {
+      simd<int32_t, 16> codes;
+      simd<float, 2> scales;
+      iq_quant_v<2, false>(simd<float, 64>(esimd::block_load<bf16, 64>(x + i * 64)), codes, scales);
+      q.template select<16, 1>(i * 16) = codes;
+      d.template select<2, 1>(i * 2) = scales;
+    }
+  }
+}
+
+// Block-major traversal only permutes independent output rows. Each of
+// their eight group sums still visits b in increasing order, with the
+// original iq_dot (including the two Q3_K half scales) and half_sum tree.
+// Keep both loops rolled: at PR=4, R=16 the accumulators use 32 Xe2 GRFs,
+// Q8 codes and scales 18, packed weights at most 3, decoded weights 4.
+// Only the PR dots sharing that decoded block are unrolled.
+template <typename DEC, int LK, int SG, int NB, int R, int PR, bool PQ, typename Args, typename Index>
+inline simd<float, PR * R> iq_stream_rows(const Args &a, const uint8_t *wp, IqCtx &ctx, const Index (&src)[PR], int s) SYCL_ESIMD_FUNCTION {
+  constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
+  static_assert(kStreamIq<DEC> && !DEC::kIL && R % 2 == 0);
+  simd<float, PR * R * 8> acc(a.zero);
+#pragma nounroll
+  for (int b = 0; b < NB; ++b) {
+    simd<int32_t, PR * 64> aq;
+    simd<float, PR * 8> ad;
+#pragma unroll
+    for (int m = 0; m < PR; ++m) {
+      simd<int32_t, 64> q;
+      simd<float, 8> d;
+      iq_stream_activation<DEC, PQ>(a, static_cast<size_t>(src[m]), s * NB + b, q, d);
+      aq.template select<64, 1>(m * 64) = q;
+      ad.template select<8, 1>(m * 8) = d;
+    }
+#pragma nounroll
+    for (int r = 0; r < R; ++r) {
+      auto raw = iq_stream_block<DEC, gu>(wp + static_cast<size_t>(r) * a.row_bytes, a.row_bytes, s * NB, b);
+      simd<int32_t, 64> w;
+      simd<float, DEC::NS> sc;
+      DEC::template weights<LK, SG>(raw.template bit_cast_view<uint8_t>(), raw.template bit_cast_view<uint16_t>(), 0, ctx, w, sc);
+      iq_dot<DEC, 1, R, PR>(w, sc, aq, ad, r, 0, acc);
+    }
+  }
+  return half_sum<PR * R, 2>(half_sum<PR * R, 4>(half_sum<PR * R, 8>(acc)));
+}
+
+template <typename DEC, int LK, int SG, int NB, int R, int PR, bool PQ, typename Args, typename Tile, typename Index>
+inline simd<float, PR * R> iq_tile_sums(const Args &a, Tile &tile, IqCtx &ctx, const Index (&src)[PR], int s) SYCL_ESIMD_FUNCTION {
+  if constexpr (kStreamIq<DEC>) {
+    return iq_stream_rows<DEC, LK, SG, NB, R, PR, PQ>(a, tile, ctx, src, s);
+  } else {
+    simd<int32_t, PR * NB * 64> aq;
+    simd<float, PR * NB * 8> ad;
+#pragma unroll
+    for (int m = 0; m < PR; ++m) {
+      const size_t row = static_cast<size_t>(src[m]);
+      simd<int32_t, NB * 64> qm;
+      simd<float, NB * 8> dm;
+      if constexpr (PQ) iq_pq_load<NB>(a.pq, row, s * NB, qm, dm);
+      else if constexpr (std::is_same_v<Args, IqGuArgs>) iq_quant<NB, DEC::kIL>(a.x + row * a.H + s * NB * kQK, qm, dm);
+      else {
+        // A five-block fp32 activation vector would consume 80 Xe2 GRFs by itself.
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+          simd<int32_t, 64> qb;
+          simd<float, 8> db;
+          iq_quant<1, DEC::kIL>(a.h + (s * NB + b) * kQK + row * a.HW, qb, db);
+          qm.template select<64, 1>(64 * b) = qb;
+          dm.template select<8, 1>(8 * b) = db;
+        }
+      }
+      aq.template select<NB * 64, 1>(m * NB * 64) = qm;
+      ad.template select<NB * 8, 1>(m * NB * 8) = dm;
+    }
+    return iq_rows<DEC, LK, SG, NB, R, PR>(tile.row, ctx, aq, ad, a.zero);
+  }
+}
+
 // One pass of a gate_up work-group: the slot's next PR rows (p0 rows are done). Every item: its part sums to SLM (at
 // byte `tab`); its tile's first item sums the parts and stores h. PR = the instance's MR, or the pass's live rows (1, 2).
 // t: the item's tile of the work-group (one tile; XEN_IQ_HPQ: the 32 / R tiles of 32 h columns). With IqGuArgs::hq the
 // tiles' first items also leave their h values (after the bf16 rounding, as fp32) in SLM, and item 0 quantises the
 // rows' 32-value groups with iq_quant_v (iq_prequant's rule on the same values: the same codes and scales) and stores
 // them where iq_prequant does: codes at byte 2 K + column of the h row, the scale at byte 3 K + column / 8.
-template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ>
-inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)[R], IqCtx &c, uint32_t &m_lo, uint32_t &m_hi, int u, int first, int n,
+template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ, typename Tile>
+inline void iq_gu_pass(const IqGuArgs &a, Tile &tile, IqCtx &c, uint32_t &m_lo, uint32_t &m_hi, int u, int first, int n,
                        int p0, int lid, int t, int s, int j, int tab) SYCL_ESIMD_FUNCTION {
   int idx[PR], xr[PR];
   iq_pass_rows<LIST, PR>(a.rowmap, m_lo, m_hi, first, n, p0, idx, xr);
@@ -410,18 +574,7 @@ inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
     if constexpr (LIST) dst_e[m] = static_cast<size_t>(idx[m]);
     else dst_e[m] = iq_slot_entry(a.rt, u, idx[m], a.kM, a.topk);
   }
-  simd<int32_t, PR * NB * 64> aq;
-  simd<float, PR * NB * 8> ad;
-#pragma unroll
-  for (int m = 0; m < PR; ++m) {
-    simd<int32_t, NB * 64> qm;
-    simd<float, NB * 8> dm;
-    if constexpr (PQ) iq_pq_load<NB>(a.pq, static_cast<size_t>(xr[m]), s * NB, qm, dm);
-    else iq_quant<NB, DEC::kIL>(a.x + static_cast<size_t>(xr[m]) * a.H + s * NB * kQK, qm, dm);
-    aq.template select<NB * 64, 1>(m * NB * 64) = qm;
-    ad.template select<NB * 8, 1>(m * NB * 8) = dm;
-  }
-  const simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad, a.zero);
+  auto sums = iq_tile_sums<DEC, LK, SG, NB, R, PR, PQ>(a, tile, c, xr, s);
   iq_gu_store<R, PR, !LIST>(a, sums, dst_e, n, p0, lid, t, j, tab);
 }
 
@@ -439,7 +592,6 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
   constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
   static_assert(32 % R == 0, "the fused h record: whole tiles per 32 columns");
   constexpr int kRed = (LIST ? 2 * kIqSMax : 32 / R * (2 * kIqSMax + 1)) * MR * R * static_cast<int>(sizeof(float));
-  constexpr int NW = NB * DEC::BX / 4;
   static_assert(NB * DEC::BX % 4 == 0, "a work-item's row segment must be whole dwords");
   const int T = !LIST && a.hq ? 32 / R : 1;  // tiles per work-group
   const int tile_items = 2 * a.S, items = T * tile_items;
@@ -464,18 +616,16 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
         if constexpr (LK == 5) iq_reg_table<DEC>(c);
         for (int hi = g0;;) {
           const uint8_t *wp = blob + (g ? a.up_off : a.gate_off) + static_cast<size_t>(j) * R * a.row_bytes + s * (NB * DEC::BX);
-          simd<uint32_t, NW> raw[R];
-#pragma unroll
-          for (int r = 0; r < R; ++r) raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + static_cast<size_t>(r) * a.row_bytes));
+          auto tile = iq_tile_load<DEC, NB, R>(wp, a.row_bytes);
           for (int p0 = 0; p0 < n;) {
             int pr = MR;
             if constexpr (MR > 1 && !LIST) {
               pr = iq_pass_rows_n(n - p0, MR, a.row2 != 0);  // uniform per work-group, as n
-              if (pr == 1) iq_gu_pass<DEC, LK, SG, NB, R, 1, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
-              else if (pr == 2) iq_gu_pass<DEC, LK, SG, NB, R, 2, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
-              else iq_gu_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
+              if (pr == 1) iq_gu_pass<DEC, LK, SG, NB, R, 1, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
+              else if (pr == 2) iq_gu_pass<DEC, LK, SG, NB, R, 2, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
+              else iq_gu_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
             } else {
-              iq_gu_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
+              iq_gu_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, t, s, j, kTab);
             }
             p0 += pr;
           }
@@ -508,8 +658,8 @@ struct IqDnArgs {
 // One pass of a down work-group: the slot's next PR rows (p0 rows are done). With S > 1 the items' part sums go through
 // SLM (at byte `tab`) and the row group's item 0 sums them; item 0 stores the rows. n0: the work-item's first output row.
 // PR = the instance's MR, or the pass's live rows (1, 2).
-template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ>
-inline void iq_dn_pass(const IqDnArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)[R], IqCtx &c, uint32_t &m_lo, uint32_t &m_hi, int u, int first, int n,
+template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ, typename Tile>
+inline void iq_dn_pass(const IqDnArgs &a, Tile &tile, IqCtx &c, uint32_t &m_lo, uint32_t &m_hi, int u, int first, int n,
                        int p0, int lid, int s, int n0, int tab) SYCL_ESIMD_FUNCTION {
   int idx[PR], xr[PR];
   iq_pass_rows<LIST, PR>(nullptr, m_lo, m_hi, first, n, p0, idx, xr);  // (xr unused: no row map read)
@@ -519,31 +669,7 @@ inline void iq_dn_pass(const IqDnArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
     if constexpr (LIST) dst_e[m] = static_cast<size_t>(idx[m]);
     else dst_e[m] = iq_slot_entry(a.rt, u, idx[m], a.kM, a.topk);
   }
-  simd<int32_t, PR * NB * 64> aq;
-  simd<float, PR * NB * 8> ad;
-#pragma unroll
-  for (int m = 0; m < PR; ++m) {
-    simd<int32_t, NB * 64> qm;
-    simd<float, NB * 8> dm;
-    if constexpr (PQ) iq_pq_load<NB>(a.pq, dst_e[m], s * NB, qm, dm);
-    else {
-      // A five-block fp32 activation vector would consume 80 Xe2 GRFs by itself.
-#pragma unroll
-      for (int b = 0; b < NB; ++b) {
-        simd<int32_t, 64> qb;
-        simd<float, 8> db;
-        const int k0 = (s * NB + b) * kQK;
-        const bf16 *input = a.h + k0 + dst_e[m] * a.HW;
-        if constexpr (DEC::kType == IqType::mxfp4) iq_quant_mx(input, static_cast<int>(a.row_bytes / 17) * 32 - k0, qb, db);
-        else iq_quant<1, DEC::kIL>(input, qb, db);
-        qm.template select<64, 1>(64 * b) = qb;
-        dm.template select<8, 1>(8 * b) = db;
-      }
-    }
-    aq.template select<NB * 64, 1>(m * NB * 64) = qm;
-    ad.template select<NB * 8, 1>(m * NB * 8) = dm;
-  }
-  simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad, a.zero);
+  auto sums = iq_tile_sums<DEC, LK, SG, NB, R, PR, PQ>(a, tile, c, dst_e, s);
   if (a.S > 1) {
     esimd::slm_block_store<float, PR * R>(tab + lid * PR * R * 4, sums);
     esimd::barrier();
@@ -581,7 +707,6 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
   // even) and 2 bytes past a dword (odd rows: read from 2 bytes before the row). The last row of a blob is odd, so no
   // read passes the blob's end.
   constexpr bool kOdd = NB * DEC::BX % 4 != 0;
-  constexpr int NW = (NB * DEC::BX + 3) / 4;
   static_assert(!kOdd || (NB * DEC::BX % 4 == 2 && R % 2 == 0), "a work-item's row segment must be whole dwords, or half-dword rows in pairs");
   const int items = a.G * a.S, tiles = a.H / (R * a.G);
   const int wg = !LIST && a.cap > 0 ? a.cap : nl;
@@ -605,22 +730,16 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
         if constexpr (LK == 5) iq_reg_table<DEC>(c);
         for (int hi = g0;;) {
           const uint8_t *wp = blob + a.down_off + static_cast<size_t>(n0) * a.row_bytes + s * (NB * DEC::BX);
-          simd<uint32_t, NW> raw[R];
-#pragma unroll
-          for (int r = 0; r < R; ++r) {
-            const uint8_t *rp = wp + static_cast<size_t>(r) * a.row_bytes;
-            if constexpr (DEC::kType == IqType::mxfp4) raw[r] = iq_load_mx<NB>(rp, a.row_bytes - s * NB * DEC::BX);
-            else raw[r] = iq_load_down<DEC, NB, NW>(rp, a.row_bytes, s * NB, kOdd && (r & 1) ? 2 : 0);
-          }
+          auto tile = iq_tile_load<DEC, NB, R>(wp, a.row_bytes);
           for (int p0 = 0; p0 < n;) {
             int pr = MR;
             if constexpr (MR > 1 && !LIST) {
               pr = iq_pass_rows_n(n - p0, MR, a.row2 != 0);
-              if (pr == 1) iq_dn_pass<DEC, LK, SG, NB, R, 1, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
-              else if (pr == 2) iq_dn_pass<DEC, LK, SG, NB, R, 2, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
-              else iq_dn_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
+              if (pr == 1) iq_dn_pass<DEC, LK, SG, NB, R, 1, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
+              else if (pr == 2) iq_dn_pass<DEC, LK, SG, NB, R, 2, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
+              else iq_dn_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
             } else {
-              iq_dn_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, raw, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
+              iq_dn_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, tile, c, m_lo, m_hi, u, first, n, p0, lid, s, n0, kTab);
             }
             p0 += pr;
           }
@@ -728,8 +847,6 @@ struct IqGroupedK {
     constexpr int SG = 2;
     constexpr int tab = LK == 3 ? DEC::kTableBytes : 0;
     constexpr int red = gu ? 2 * kIqSMax * 4 * 16 * sizeof(float) : 0;
-    constexpr int NW = (NB * DEC::BX + 3) / 4;
-    constexpr bool odd = NB * DEC::BX % 4 != 0;
     if constexpr (tab + red > 0) esimd::slm_init<tab + red>();
     const int lid = static_cast<int>(it.get_local_id(1)), j = static_cast<int>(it.get_group(1));
     const int tile = gu ? j : j * items + lid;
@@ -752,20 +869,12 @@ struct IqGroupedK {
       else blob += a.down_off;
       const uint8_t *wp = blob + static_cast<size_t>(tile) * (n == 1 ? R : 16) * a.row_bytes;
       if (n == 1) {
-        simd<uint32_t, NW> raw[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-          const uint8_t *rp = wp + static_cast<size_t>(r) * a.row_bytes;
-          if constexpr (!gu && DEC::kType == IqType::mxfp4) raw[r] = iq_load_mx<NB>(rp, a.row_bytes);
-          else raw[r] = iq_load_down<DEC, NB, NW>(rp, a.row_bytes, 0, odd && (r & 1) ? 2 : 0);
-        }
+        auto weights = iq_tile_load<DEC, NB, R>(wp, a.row_bytes);
         int idx[1];
         iq_next_rows64<1>(m_lo, m_hi, idx);
         const size_t entry = iq_slot_entry(a.rt, u, idx[0], a.kM, a.topk);
-        simd<int32_t, NB * 64> aq;
-        simd<float, NB * 8> ad;
-        iq_pq_load<NB>(a.pq, gu ? static_cast<size_t>(idx[0]) : entry, s * NB, aq, ad);
-        const auto sums = iq_rows<DEC, LK, SG, NB, R, 1>(raw, ctx, aq, ad, a.zero);
+        const size_t src[1] = {gu ? static_cast<size_t>(idx[0]) : entry};
+        const auto sums = iq_tile_sums<DEC, LK, SG, NB, R, 1, true>(a, weights, ctx, src, s);
         if constexpr (gu) {
           size_t de[1] = {entry};
           iq_gu_store<R, 1, false>(a, sums, de, 1, 0, lid, 0, tile, tab);
