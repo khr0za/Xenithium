@@ -1339,7 +1339,9 @@ sycl::event oct_dma_wait_add_rs_slice(sycl::queue &q, const hop3::Plan &plan, co
   uint32_t *done_ptr = d.sent + hop3::slice_done_off(slice);
   const float *local_in = send_slice;
   const float *remote_in = recv_slice;
-  const sycl::nd_range<1> range(plan.slice_add_groups(ntok) * plan.add_wg(), plan.add_wg());
+  const bool split_ag = items > mail::kQuadSplitItems;
+  const size_t wg = plan.slice_add_wg(ntok);
+  const sycl::nd_range<1> range(plan.slice_add_groups(ntok) * wg, wg);
   return q.parallel_for<OctDmaWaitAddSliceK<I8>>(range, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<sizeof(uint32_t)>();
     const size_t gid = it.get_global_id(0);
@@ -1389,7 +1391,8 @@ sycl::event oct_dma_wait_add_rs_slice(sycl::queue &q, const hop3::Plan &plan, co
     if (!have_local) local_v = decode(local_in);
     const esimd::simd<float, COLS> remote_v = decode(remote_in);
     const esimd::simd<bf16, COLS> o = local_is_lo ? (local_v + remote_v) : (remote_v + local_v);
-    hop3::gather_send(plan, qp, global_at, o, out);
+    if (split_ag) hop3::gather_send(plan, qp, global_at, o, out);
+    else hop3::gather(plan, qp, global_at, o, wait_cycles, error, out);
   });
 }
 

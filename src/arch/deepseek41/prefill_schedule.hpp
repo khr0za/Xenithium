@@ -34,12 +34,19 @@ void each_card(int cards, Fn fn) {
 struct PromptSum {
   int fold, rows, calls;
   static PromptSum plan(int tokens, int fold) {
-    if (tokens <= kernels::kPairRows) fold = 1;
+    if (fold < 1 || tokens <= kernels::kPairRows) fold = 1;
     const int rows = (tokens + fold - 1) / fold;
     return {fold, rows, (rows + kernels::kPairRows - 1) / kernels::kPairRows};
   }
   int slot(int parity, int pass, int call) const { return parity ^ ((pass * calls + call) & 1); }
   int start(int call) const { return call * rows / calls; }
+  // Exact live tokens covered by `call`, avoiding trailing padding work on wide folded wires.
+  int call_tokens(int call, int tokens) const {
+    const int lo = start(call) * fold;
+    const int hi = start(call + 1) * fold;
+    const int rem = tokens > lo ? tokens - lo : 0;
+    return rem < (hi - lo) ? rem : (hi - lo);
+  }
 };
 
 // Wire slots advance once per chunk. Each queue must see the same slot sequence,
