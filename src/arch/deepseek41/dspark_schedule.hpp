@@ -709,6 +709,8 @@ inline void softmax_distribution_cands(const int32_t *cand_ids, const float *can
   const double inv_z = 1.0 / z;
   out.reserve(kept.size());
   for (size_t i = 0; i < kept.size(); ++i) out.push_back({kept[i].second, static_cast<float>(w[i] * inv_z)});
+  // Order by ascending token ID so sparse CDF sampling matches dense softmax_distribution token-for-token.
+  std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
 }
 
 inline int32_t sample_categorical_sparse(const std::vector<std::pair<int32_t, float>> &dist, double u) {

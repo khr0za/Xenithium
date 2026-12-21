@@ -1564,16 +1564,16 @@ static void check_p7b_ecospec_async_early_exit() {
   d::DraftCostNNLS cost(1.0, 8.0, 0.30, 0.10, 384, 6);
   std::vector<MarkovBeamCand> pool;
   pool.push_back({100, -1, 0, 0, 1.f, 1.f, 0.f});
-  // Depth-1 children off root (0): tokens 10, 11, 12, 13.
-  pool.push_back({10, 0, 1, 0, 0.45f, 0.45f, 1.f});
-  pool.push_back({11, 0, 1, 1, 0.30f, 0.30f, 0.8f});
-  pool.push_back({12, 0, 1, 2, 0.15f, 0.15f, 0.5f});
-  pool.push_back({13, 0, 1, 3, 0.10f, 0.10f, 0.3f});
-  // Depth-2: branch 11 -> token 20 (shared with branch 10 -> 20!) vs isolated branch 12 -> 999
-  // with slightly higher raw cum_prob (0.205 vs 0.20): EcoSpec prefers shared-token branch!
-  pool.push_back({20, 1, 2, 0, 0.50f, 0.225f, 0.9f});
-  pool.push_back({20, 2, 2, 0, 0.667f, 0.200f, 0.85f});   // shares token 20 at depth 2 -> phi = 0.35!
-  pool.push_back({999, 3, 2, 0, 0.99f, 0.205f, 0.86f});   // isolated token 999 -> phi = 1.0
+  // Depth-1 children off root (0): valid distribution summing to 1.00, all above depth-2 cum_probs.
+  pool.push_back({10, 0, 1, 0, 0.28f, 0.280f, 1.f});
+  pool.push_back({11, 0, 1, 1, 0.26f, 0.260f, 0.8f});
+  pool.push_back({12, 0, 1, 2, 0.24f, 0.240f, 0.5f});
+  pool.push_back({13, 0, 1, 3, 0.22f, 0.220f, 0.3f});
+  // Depth-2 (exact cum_prob = parent.cum_prob * step_prob): branch 11 -> 20 (shared with 10 -> 20)
+  // competes head-to-head against isolated branch 12 -> 999 with higher raw cum_prob (0.204 vs 0.195).
+  pool.push_back({20, 1, 2, 0, 0.75f, 0.210f, 0.9f});
+  pool.push_back({20, 2, 2, 0, 0.75f, 0.195f, 0.85f});   // shares token 20 at depth 2 -> phi = 0.35
+  pool.push_back({999, 3, 2, 0, 0.85f, 0.204f, 0.86f});  // isolated token 999 -> phi = 1.0
   // Expand pool to > 80 valid candidates across depths 2..5 to exercise R = 64 selection.
   for (int p = 1; p < 22 && pool.size() < 88; ++p) {
     for (int s = 0; s < 4 && pool.size() < 88; ++s) {
@@ -1584,16 +1584,24 @@ static void check_p7b_ecospec_async_early_exit() {
                       static_cast<int8_t>(s), 0.3f, cp, 0.1f});
     }
   }
-  // Check locality preference on a 7-node budget: root + 4 depth-1 + (1->20) + (2->20 beats 3->999).
-  d::EcoSpecTree eco7{};
-  d::select_ecospec_tree(pool.data(), 8, 100, 7, cost, eco7, false);
-  bool picked_shared = false, picked_isolated = false;
-  for (int r = 1; r < eco7.count; ++r) {
-    if (eco7.ids[r] == 20 && eco7.parent[r] == 2) picked_shared = true;
-    if (eco7.ids[r] == 999) picked_isolated = true;
+  // On a 7-node budget (root + 4 depth-1 + 1->20 + 1 shootout slot): raw cum_prob picks isolated 3->999,
+  // while EcoSpec prefers shared-token 2->20 in both greedy and draw-order-preserving stochastic modes.
+  MarkovBeamTree raw7{};
+  build_markov_beam_tree(pool.data(), 8, 100, 7, raw7, false);
+  bool raw_isolated = false;
+  for (int r = 1; r < raw7.count; ++r) raw_isolated |= (raw7.ids[r] == 999);
+  if (!raw_isolated) throw std::runtime_error("Raw beam baseline did not pick higher-cum_prob isolated branch");
+  for (bool stoch : {false, true}) {
+    d::EcoSpecTree eco7{};
+    d::select_ecospec_tree(pool.data(), 8, 100, 7, cost, eco7, stoch);
+    bool picked_shared = false, picked_isolated = false;
+    for (int r = 1; r < eco7.count; ++r) {
+      if (eco7.ids[r] == 20 && eco7.parent[r] == 2) picked_shared = true;
+      if (eco7.ids[r] == 999) picked_isolated = true;
+    }
+    if (!picked_shared || picked_isolated)
+      throw std::runtime_error("EcoSpec failed to prefer shared-token branch over isolated higher-cost branch");
   }
-  if (!picked_shared || picked_isolated)
-    throw std::runtime_error("EcoSpec failed to prefer shared-token branch over isolated higher-cost branch");
 
   for (int R : {1, 8, 16, 32, 48, 64}) {
     for (bool stoch : {false, true}) {
