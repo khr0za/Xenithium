@@ -45,6 +45,146 @@ inline constexpr int markov_prefilter_clamp(int requested, int total_tiles) {
   return requested < lo ? lo : (requested > hi ? hi : requested);
 }
 
+// Resolve per-card DSpark 2-bit LM-head screen tile budget from Head's screen config.
+// On EP2 (8 shards of 16,160 cols), each card screens T in [8, 32] tiles so Socket 1 merges
+// 2*T in [16, 64] tiles (4,096 global tokens at default T=32).
+// On TP4 (4 shards of 32,320 cols), each card screens up to 64 tiles (4,096 global tokens),
+// matching TP8 Head's margin and XEN_DSPARK_MARKOV_TOPK=64 without pruning bigram winners.
+inline constexpr int dspark_lm_screen_tiles(int head_tiles_per_part, int head_shards,
+                                            int markov_topk_tiles, bool ep2_mode) {
+  (void)head_shards;
+  if (head_tiles_per_part <= 0) return 0;
+  if (ep2_mode) {
+    const int lo = markov_prefilter_min / 2;
+    const int hi = markov_prefilter_max / 2;
+    return head_tiles_per_part < lo ? lo : (head_tiles_per_part > hi ? hi : head_tiles_per_part);
+  }
+  const int scaled = head_tiles_per_part * 2;
+  const int want = scaled > markov_topk_tiles ? scaled : markov_topk_tiles;
+  return want < markov_prefilter_min ? markov_prefilter_min
+                                     : (want > markov_prefilter_max ? markov_prefilter_max : want);
+}
+
+// Maximum DSpark row count where 2-bit lm2 screen + dense_gemm_tiles beats full dense_gemm.
+// On EP2, screening also cuts cross-socket PCIe logits transfers by ~30x so all rows <= max_rows win.
+// On BF16 lm_head, 2-bit screen + rescore beats full BF16 GEMM through max_rows (32).
+// On TP4 INT8 lm_head, rescoring 64 tiles/row beats full INT8 GEMM for rows <= 16.
+inline constexpr int dspark_lm_screen_max_rows(bool is_bf16, bool ep2_mode, int max_rows) {
+  if (ep2_mode || is_bf16) return max_rows;
+  return max_rows < 16 ? max_rows : 16;
+}
+
+// Host twin of TP8 -> TP4 DenseKind::i2 shard merge for DSpark LM-head screening:
+// merges two adjacent [k/128][n0/16][512] code shards and [k/128][n0] scale shards
+// into one [k/128][(2*n0)/16][512] code shard and [k/128][2*n0] scale shard.
+inline void merge_lm_i2_shards_host(const uint8_t *codes0, const float *scales0,
+                                    const uint8_t *codes1, const float *scales1, int n0, int k,
+                                    std::vector<uint8_t> &out_codes, std::vector<float> &out_scales) {
+  if (!codes0 || !scales0 || !codes1 || !scales1 || n0 <= 0 || n0 % 16 != 0 || k <= 0 || k % 128 != 0)
+    throw std::invalid_argument("DSpark lm2 shard merge: invalid dimensions");
+  const size_t groups = static_cast<size_t>(k / 128);
+  const size_t code_group = static_cast<size_t>(n0) * 32u;  // (n0 / 16) tiles * 512 B
+  const size_t scale_group = static_cast<size_t>(n0);
+  out_codes.resize(2u * groups * code_group);
+  out_scales.resize(2u * groups * scale_group);
+  for (size_t g = 0; g < groups; ++g) {
+    std::memcpy(out_codes.data() + (2u * g + 0u) * code_group, codes0 + g * code_group, code_group);
+    std::memcpy(out_codes.data() + (2u * g + 1u) * code_group, codes1 + g * code_group, code_group);
+    std::memcpy(out_scales.data() + (2u * g + 0u) * scale_group, scales0 + g * scale_group,
+                scale_group * sizeof(float));
+    std::memcpy(out_scales.data() + (2u * g + 1u) * scale_group, scales1 + g * scale_group,
+                scale_group * sizeof(float));
+  }
+}
+
+// Resolve effective lookup length from XEN_LOOKUP (already defaulted to opt_lookup when unset or empty)
+// and CLI --lookup. Keeps 0 off (including bare mode), maps 1 to the active default (4 when opt is 0),
+// and clamps 2..8.
+inline int resolve_lookup_len(int env_lookup, int opt_lookup) {
+  if (env_lookup <= 0) return 0;
+  if (env_lookup == 1) return opt_lookup > 0 ? std::clamp(opt_lookup, 2, 8) : 4;
+  return std::clamp(env_lookup, 2, 8);
+}
+
+// Startup StepGraph pre-warm planners shared between serve.cpp and host unit tests.
+inline std::vector<int> prewarm_linear_rows(int draft_depth_b1, bool tree_on, int max_tree_nodes, int step_cap) {
+  const int cap = step_cap < 1 ? 1 : step_cap;
+  std::vector<int> rows;
+  auto add = [&](int r) {
+    if (r < 1 || r > cap) return;
+    if (std::find(rows.begin(), rows.end(), r) == rows.end()) rows.push_back(r);
+  };
+  add(1);
+  if (draft_depth_b1 <= 0) return rows;
+  if (tree_on) {
+    // DynaSpec R=2 and pure-chain REST/SAM verifications route through linear step() via verify_tree_mask.
+    const int limit = std::min(cap, max_tree_nodes > 0 ? max_tree_nodes : (1 + draft_depth_b1));
+    for (int r : {2, 4, 6, 8})
+      if (r <= limit) add(r);
+    return rows;
+  }
+  const int hi = std::min(cap, 1 + draft_depth_b1);
+  for (int r = 2; r <= hi; ++r) add(r);
+  return rows;
+}
+
+inline std::vector<int> prewarm_tree_rows(bool tree_on, int max_tree_nodes, int step_cap) {
+  std::vector<int> rows;
+  if (!tree_on) return rows;
+  const int limit = std::min(step_cap, max_tree_nodes > 0 ? max_tree_nodes : NativeTreeMask::kMarkovTreeMax);
+  for (int r : {4, 6, 8, 12, 16}) {
+    if (r <= limit) rows.push_back(r);
+  }
+  if (limit >= 3 && std::find(rows.begin(), rows.end(), limit) == rows.end()) rows.push_back(limit);
+  return rows;
+}
+
+inline std::vector<int64_t> prewarm_csa_bounds(int64_t capacity, bool resident, bool multi_bound_cache) {
+  std::vector<int64_t> bounds;
+  if (capacity < 64) return bounds;
+  auto add = [&](int64_t b) {
+    const int64_t clamped = std::min(b, capacity);
+    if (clamped >= 64 && std::find(bounds.begin(), bounds.end(), clamped) == bounds.end()) bounds.push_back(clamped);
+  };
+  if (multi_bound_cache) {
+    add(1024);
+    if (capacity > 1024) add(4096);
+    if (resident && capacity >= 16384) add(16384);
+    return bounds;
+  }
+  // Single-bound-per-bucket StepGraph cache: warm 4096 (activators of csa_index scored=true and 2K decode)
+  // without evicting itself across multiple bounds.
+  if (capacity >= 4096) add(4096);
+  else add(1024);
+  return bounds;
+}
+
+inline int64_t prewarm_prompt_len_for_bound(int64_t bound, int max_rows, int64_t capacity) {
+  const int rows = max_rows < 1 ? 1 : max_rows;
+  if (capacity <= rows) return 0;
+  int64_t pos0 = 32;
+  if (bound > 1024) {
+    // Smallest pos0 whose StepGraphKey::make(..., pos0 + r, capacity) hits `bound` for all r >= 1.
+    int64_t prev = 1024;
+    while (prev * 2 < bound) prev *= 2;
+    pos0 = prev + 1;
+  }
+  const int64_t max_pos0 = capacity - rows;
+  if (pos0 > max_pos0) pos0 = max_pos0;
+  return pos0 < 1 ? 1 : pos0;
+}
+
+inline NativeTreeMask prewarm_tree_mask(int rows) {
+  if (rows < 1 || rows > NativeTreeMask::kMaxNodes)
+    throw std::invalid_argument("DSpark prewarm_tree_mask: invalid rows");
+  int8_t par[NativeTreeMask::kMaxNodes]{};
+  par[0] = -1;
+  if (rows >= 2) par[1] = 0;
+  if (rows >= 3) par[2] = 0;  // branch at root so mask.is_chain() == false -> native_tree StepGraph bucket
+  for (int i = 3; i < rows; ++i) par[i] = static_cast<int8_t>(i - 1);
+  return NativeTreeMask::from_parents(par, rows);
+}
+
 // Token zero must also avoid the 0xffffffff empty mailbox word.
 inline uint64_t markov_key(float score, uint32_t id) {
   return kernels::i2_head_pick_key(score, id) - 1;
@@ -641,17 +781,18 @@ inline es::simd<float, 16> esimd_gumbel_16(uint64_t seed, uint64_t pos, uint32_t
   return -es::log(-es::log(u));
 }
 
+inline bool beam_rank_better(uint32_t s1, uint32_t i1, uint32_t s2, uint32_t i2) SYCL_ESIMD_FUNCTION {
+  return s1 > s2 || (s1 == s2 && i1 > i2);
+}
+
 inline void beam_insert_top4(uint32_t (&sc)[4], uint32_t (&id)[4], float (&raw)[4],
                              uint32_t c_sc, uint32_t c_id, float c_raw) SYCL_ESIMD_FUNCTION {
   if (c_id == 0u) return;
-  auto better = [](uint32_t s1, uint32_t i1, uint32_t s2, uint32_t i2) {
-    return s1 > s2 || (s1 == s2 && i1 > i2);
-  };
-  if (!better(c_sc, c_id, sc[3], id[3])) return;
+  if (!beam_rank_better(c_sc, c_id, sc[3], id[3])) return;
   if (id[0] == c_id || id[1] == c_id || id[2] == c_id || id[3] == c_id) return;
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
-    if (better(c_sc, c_id, sc[k], id[k])) {
+    if (beam_rank_better(c_sc, c_id, sc[k], id[k])) {
       const uint32_t ts = sc[k], ti = id[k];
       const float tr = raw[k];
       sc[k] = c_sc;
@@ -1031,11 +1172,15 @@ inline es::simd<uint32_t, 16> beam_pack_tile(es::simd<float, 16> raw, const es::
     ex.merge(0.f, non_fin);
     tsum = es::reduce<float>(ex, std::plus<>());
   }
-  es::simd<float, 16> v_rank = v_scaled;
+  es::simd<uint32_t, 16> scores;
   if constexpr (Stochastic) {
+    es::simd<float, 16> v_rank = v_scaled;
     if (sp.inv_temp > 0.f) v_rank += gumbel;
+    scores = order_scores(v_rank);
+  } else {
+    (void)gumbel;
+    scores = order_scores(v_scaled);
   }
-  es::simd<uint32_t, 16> scores = order_scores(v_rank);
   es::simd<uint32_t, 16> ids = 0xfffffffeu - es::simd<uint32_t, 16>(tok_base, 1u);
   es::simd<uint32_t, 16> out(0u);
 #pragma unroll
@@ -1045,9 +1190,14 @@ inline es::simd<uint32_t, 16> beam_pack_tile(es::simd<float, 16> raw, const es::
     tied.merge(0u, scores != peak);
     const uint32_t winner = es::hmax<uint32_t>(tied);
     const auto hit = ids == winner;
-    es::simd<float, 16> sel(0.f);
-    sel.merge(v_scaled, hit);
-    const float w_raw = es::reduce<float>(sel, std::plus<>());
+    float w_raw = 0.f;
+    if constexpr (Stochastic) {
+      es::simd<float, 16> sel(0.f);
+      sel.merge(v_scaled, hit);
+      w_raw = es::reduce<float>(sel, std::plus<>());
+    } else {
+      w_raw = markov_score_from_order(peak);
+    }
     out[i] = peak;
     out[4 + i] = winner;
     out[8 + i] = std::bit_cast<uint32_t>(w_raw);
@@ -1233,21 +1383,29 @@ inline void score_full_beam(sycl::queue &q, int r, const int32_t *anchor, const 
   });
 }
 
-// Merge M=4 beam partials across 64 prefiltered tiles and 4 TP4 cards (2-hop XOR),
+// Merge M=4 beam partials across up to 64 prefiltered tiles (4-way parallel sub-reduction per beam,
+// 16 ESIMD threads in 1 WG -> 16 tiles/thread instead of 64) and 4 TP4 cards (2-hop XOR),
 // update next beam prefixes identically on every card, and append beam tree candidates.
 // All 4 cards always run the single-thread 64-word PickWire exchange and advance *wire.step
 // in lockstep (including after early-exit) so no card can skip a hop or desync parity.
 inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kernels::PickWire &wire,
                        const uint32_t *partial, MarkovBeamState *state, int32_t *tokens, int32_t *runner_up,
-                       float *margin, const MarkovSampleParams *sample_dev = nullptr) {
+                       float *margin, const MarkovSampleParams *sample_dev = nullptr,
+                       int group_limit = markov_groups) {
   namespace mail = kernels::mail;
   constexpr int groups = markov_groups;
+  constexpr int subs = 4;
+  constexpr int wg = markov_beam_width * subs;
+  constexpr uint32_t sub_slm_bytes = wg * 16 * sizeof(uint32_t);
+  constexpr uint32_t msg_slm_bytes = markov_beam_width * 16 * sizeof(uint32_t);
   constexpr int half = kernels::kPickWireWords / 2;
   static_assert(markov_beam_width * 16 == 64 && 64 <= half);
-  q.parallel_for<DSparkBeamMerge>(sycl::nd_range<1>(markov_beam_width, markov_beam_width),
-                                  [wire, partial, state, anchor, tokens, runner_up, margin, sample_dev, r](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    es::slm_init<markov_beam_width * 16 * sizeof(uint32_t)>();
-    const int b = it.get_local_id(0);
+  const int limit = (group_limit > 0 && group_limit < groups) ? group_limit : groups;
+  q.parallel_for<DSparkBeamMerge>(sycl::nd_range<1>(wg, wg),
+                                  [wire, partial, state, anchor, tokens, runner_up, margin, sample_dev, r, limit](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<sub_slm_bytes + msg_slm_bytes>();
+    const int tid = it.get_local_id(0);
+    const int b = tid / subs, sub = tid % subs;
     const uint32_t zero = static_cast<uint32_t>(r < 0);
     const int prev_active = r == 0 ? 1 : state->active_beams;
     es::simd<uint32_t, 16> packed(0u);
@@ -1256,7 +1414,7 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
       uint32_t bsc[4]{}, bid[4]{};
       float braw[4]{};
       float bmax = -INFINITY, bsum = 0.f;
-      for (int l = 0; l < groups; ++l) {
+      for (int l = sub; l < limit; l += subs) {
         const es::simd<uint32_t, 16> w =
             es::block_load<uint32_t, 16>(partial + (size_t(b) * groups + l) * 16, es::properties{es::alignment<16>});
         beam_combine_lse(bmax, bsum, std::bit_cast<float>(uint32_t(w[12])), std::bit_cast<float>(uint32_t(w[13])), zero);
@@ -1273,13 +1431,28 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
       packed[12] = std::bit_cast<uint32_t>(bmax);
       packed[13] = std::bit_cast<uint32_t>(bsum);
     }
-    es::slm_block_store<uint32_t, 16>(static_cast<uint32_t>(b * 64), packed, es::properties{es::alignment<16>});
+    es::slm_block_store<uint32_t, 16>(static_cast<uint32_t>(tid * 64), packed, es::properties{es::alignment<16>});
     es::barrier();
 
-    if (b != 0) return;
+    if (tid < markov_beam_width) {
+      es::simd<uint32_t, 16> acc = es::slm_block_load<uint32_t, 16>(static_cast<uint32_t>((tid * subs) * 64));
+      if (tid < prev_active) {
+#pragma unroll
+        for (int s = 1; s < subs; ++s) {
+          const es::simd<uint32_t, 16> nxt =
+              es::slm_block_load<uint32_t, 16>(static_cast<uint32_t>((tid * subs + s) * 64));
+          acc = beam_merge_16(acc, nxt, zero);
+        }
+      }
+      es::slm_block_store<uint32_t, 16>(sub_slm_bytes + static_cast<uint32_t>(tid * 64), acc,
+                                        es::properties{es::alignment<16>});
+    }
+    es::barrier();
+
+    if (tid != 0) return;
 
     const int offset = (*wire.step & 1) * half;
-    es::simd<uint32_t, 64> msg = es::slm_block_load<uint32_t, 64>(0u);
+    es::simd<uint32_t, 64> msg = es::slm_block_load<uint32_t, 64>(sub_slm_bytes);
     auto hop = [&](uint32_t *peer, int region) SYCL_ESIMD_FUNCTION {
       const int at = offset + region;
       mail::mail_send<64>(peer + at, msg, kernels::kMailEmpty, 0u);
@@ -1389,15 +1562,16 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
         else c3 = best_i;
         ++next_active;
       }
-      auto set_beam = [&](int j, int idx) {
-        state->prev_tok[j] = state->cands[idx].token;
-        state->prev_cand[j] = static_cast<int16_t>(idx);
-        state->beam_cum_prob[j] = state->cands[idx].cum_prob;
-      };
-      if (c0 >= 0) set_beam(0, c0);
-      if (c1 >= 0) set_beam(1, c1);
-      if (c2 >= 0) set_beam(2, c2);
-      if (c3 >= 0) set_beam(3, c3);
+      const int chosen[markov_beam_width] = {c0, c1, c2, c3};
+#pragma unroll
+      for (int j = 0; j < markov_beam_width; ++j) {
+        const int idx = chosen[j];
+        if (idx >= 0) {
+          state->prev_tok[j] = state->cands[idx].token;
+          state->prev_cand[j] = static_cast<int16_t>(idx);
+          state->beam_cum_prob[j] = state->cands[idx].cum_prob;
+        }
+      }
     }
     state->active_beams = next_active;
     if (next_active == 0 && state->stopped_depth == 0) state->stopped_depth = r + 1;
@@ -1464,7 +1638,7 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
                    const sycl::ext::oneapi::bfloat16 *res, const kernels::MhcMix *mix, const float *conf_proj,
                    float *confidence, int32_t *runner_up, int32_t *cand_tiles = nullptr,
                    int prefilter_tiles = 0, bool stochastic = false, const MarkovSampleParams *sample_dev = nullptr,
-                   float *margin = nullptr, uint32_t *early_state = nullptr) {
+                   float *margin = nullptr, uint32_t *early_state = nullptr, bool prefiltered_ready = false) {
   namespace es = sycl::ext::intel::esimd;
   namespace mail = kernels::mail;
   static constexpr int groups = markov_groups;
@@ -1475,7 +1649,7 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
   const int pf_tiles = (prefilter_tiles > 0 && cand_tiles)
                            ? markov_prefilter_clamp(prefilter_tiles, (DSpark::vocab / 4) / 16)
                            : 0;
-  if (pf_tiles > 0)
+  if (pf_tiles > 0 && !prefiltered_ready)
     markov_detail::prefilter(q, rows, logits, pf_tiles, cand_tiles);
   for (int r = 0; r < depth; ++r) {
     if (early_state) {
@@ -1580,12 +1754,13 @@ inline void markov_beam(sycl::queue &q, int card, int depth, const int32_t *anch
                         float *confidence, int32_t *runner_up, int32_t *cand_tiles, int prefilter_tiles,
                         MarkovBeamState *beam_state, MarkovBeamTree *out_tree, int max_nodes,
                         bool stochastic = false, const MarkovSampleParams *sample_dev = nullptr,
-                        float *margin = nullptr) {
+                        float *margin = nullptr, bool prefiltered_ready = false) {
   auto *partial = static_cast<uint32_t *>(scratch);
   const int pf_tiles = (prefilter_tiles > 0 && cand_tiles)
                            ? markov_prefilter_clamp(prefilter_tiles, (DSpark::vocab / 4) / 16)
                            : 0;
-  if (pf_tiles > 0) markov_detail::prefilter(q, depth, logits, pf_tiles, cand_tiles);
+  if (pf_tiles > 0 && !prefiltered_ready) markov_detail::prefilter(q, depth, logits, pf_tiles, cand_tiles);
+  const int merge_limit = pf_tiles > 0 ? pf_tiles : markov_groups;
   for (int r = 0; r < depth; ++r) {
     if (pf_tiles > 0) {
       if (stochastic)
@@ -1601,7 +1776,8 @@ inline void markov_beam(sycl::queue &q, int card, int depth, const int32_t *anch
       else
         markov_detail::score_full_beam<false>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, card, partial);
     }
-    markov_detail::beam_merge(q, r, anchor, wire, partial, beam_state, tokens, runner_up, margin, sample_dev);
+    markov_detail::beam_merge(q, r, anchor, wire, partial, beam_state, tokens, runner_up, margin, sample_dev,
+                              merge_limit);
   }
   if (card != 0) return;
   if (out_tree) markov_detail::beam_tree(q, anchor, beam_state, max_nodes, out_tree, sample_dev);

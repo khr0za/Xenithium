@@ -83,6 +83,95 @@ ModelOptions model_options(const serve::Options &o) {
   return mo;
 }
 
+// Wraps StepAdapter when XEN_LOOKUP=0 in bare mode (m.draft_depth() == 0) so BatchEngine's
+// draftless lookup-only handshake (conf_layouts(-1)) stays off even if CLI --lookup stayed at default 4.
+class BareLookupDisabledStepModel final : public core::StepModel {
+ public:
+  explicit BareLookupDisabledStepModel(std::unique_ptr<core::StepModel> inner) : inner_(std::move(inner)) {}
+  int slots() const override { return inner_->slots(); }
+  int64_t capacity() const override { return inner_->capacity(); }
+  int64_t vocab() const override { return inner_->vocab(); }
+  int max_rows() const override { return inner_->max_rows(); }
+  int step_rows_at(int sequences) const override { return inner_->step_rows_at(sequences); }
+  int seg_rows_max() const override { return inner_->seg_rows_max(); }
+  int prefill_chunk() const override { return inner_->prefill_chunk(); }
+  void begin(int slot) override { inner_->begin(slot); }
+  bool recover(const std::exception &e) override { return inner_->recover(e); }
+  void note_prompt(int slot, int64_t total, int64_t restored) override { inner_->note_prompt(slot, total, restored); }
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { inner_->prefill(slot, tokens, n, next); }
+  bool prompt_logprobs() const override { return inner_->prompt_logprobs(); }
+  void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override {
+    inner_->prefill_rows(slot, tokens, n, next, on_rows);
+  }
+  std::vector<int> draft_parents(int slot) const override { return inner_->draft_parents(slot); }
+  bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override {
+    return inner_->verifies_trees(slots, rows);
+  }
+  bool supports_sam_branch() const override { return inner_->supports_sam_branch(); }
+  int draft_depth(int sequences) const override { return inner_->draft_depth(sequences); }
+  int wide_depth() const override { return inner_->wide_depth(); }
+  double spec_cost(int sequences, int rows) const override { return inner_->spec_cost(sequences, rows); }
+  bool step_recorded() const override { return inner_->step_recorded(); }
+  bool unequal_segments() const override { return inner_->unequal_segments(); }
+  int layout_depth(int sequences) const override { return inner_->layout_depth(sequences); }
+  double spec_cost_rows(int sequences, int rows, bool drafting) const override {
+    return inner_->spec_cost_rows(sequences, rows, drafting);
+  }
+  bool unequal_classes() const override { return inner_->unequal_classes(); }
+  std::vector<RowClasses> conf_layouts(int sequences) const override {
+    if (sequences == -1) return {};
+    return inner_->conf_layouts(sequences);
+  }
+  std::vector<float> draft_probs(int slot) const override { return inner_->draft_probs(slot); }
+  int64_t kv_ahead(int depth) const override { return inner_->kv_ahead(depth); }
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
+    return inner_->first_drafts(slot, first, depth, sequences);
+  }
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override {
+    inner_->draft_sampling(slot, key, pos, inv_t);
+  }
+  void verify(const std::vector<SpecSeg> &segs) override { inner_->verify(segs); }
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override { return inner_->accept(a); }
+  int32_t prefill_pick() override { return inner_->prefill_pick(); }
+  void prefill_logits(std::vector<float> &row) override { inner_->prefill_logits(row); }
+  void step(const std::vector<int> &slots, const int32_t *tokens) override { inner_->step(slots, tokens); }
+  void picks(int rows, int32_t *out) override { inner_->picks(rows, out); }
+  void logits(int rows, std::vector<float> &out) override { inner_->logits(rows, out); }
+  int cand_tiles() const override { return inner_->cand_tiles(); }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
+    return inner_->logits_cands(rows, T, ids, vals);
+  }
+  int64_t kv_pool_tokens() const override { return inner_->kv_pool_tokens(); }
+  int64_t kv_free_tokens() const override { return inner_->kv_free_tokens(); }
+  bool kv_reserve(int slot, int64_t tokens) override { return inner_->kv_reserve(slot, tokens); }
+  void kv_release(int slot) override { inner_->kv_release(slot); }
+  int snap_capacity() const override { return inner_->snap_capacity(); }
+  std::optional<uint64_t> snap_host_bytes() const override { return inner_->snap_host_bytes(); }
+  int snap_save(int slot) override { return inner_->snap_save(slot); }
+  void snap_restore(int slot, int id) override { inner_->snap_restore(slot, id); }
+  void snap_fork(int dst, int src, int id) override { inner_->snap_fork(dst, src, id); }
+  void snap_free(int id) override { inner_->snap_free(id); }
+  bool snap_live(int slot) const override { return inner_->snap_live(slot); }
+  void resume(int slot) override { inner_->resume(slot); }
+  void kv_trim(int slot, int64_t tokens) override { inner_->kv_trim(slot, tokens); }
+  int64_t kv_held_tokens(int slot) const override { return inner_->kv_held_tokens(slot); }
+  int kv_page_tokens() const override { return inner_->kv_page_tokens(); }
+  int snap_align() const override { return inner_->snap_align(); }
+  bool prefix_strict() const override { return inner_->prefix_strict(); }
+  bool kv_fork_shares() const override { return inner_->kv_fork_shares(); }
+  int ram_prefix_capacity() const override { return inner_->ram_prefix_capacity(); }
+  bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens) override {
+    return inner_->ram_prefix_save(slot, pos, tokens);
+  }
+  int ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &pos) const override {
+    return inner_->ram_prefix_find(tokens, min_tokens, pos);
+  }
+  void ram_prefix_restore(int dst, int entry_id) override { inner_->ram_prefix_restore(dst, entry_id); }
+
+ private:
+  std::unique_ptr<core::StepModel> inner_;
+};
+
 class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
@@ -92,6 +181,8 @@ class Backend final : public serve::Backend {
     o_.hot_rank = rank_file(o_.hot_rank, rank_env);  // before check_options: a file that does not exist is refused
     const bool rank_from_env = rank_env != nullptr && rank_env[0] != '\0';
     const ModelOptions mo = model_options(o_);
+    step_graphs_ = mo.step_graphs;
+    gpu_dspark_ = !mo.dspark_path.empty() && (mo.pp2_tp4 || (o_.tp >= 4 && !util::env_is_one("XEN_DS_DSPARK_HOST")));
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, mo.pp2_tp4 ? 8 : o_.tp, o_.card, "deepseek41", false, true, true);  // TP2, TP4 or TP8
     // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
@@ -129,6 +220,8 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: after the load: anon %.2f GiB, MemAvailable %.1f GiB\n", static_cast<double>(anon_kib()) / 1048576.0,
                  static_cast<double>(mem_available_kib()) / 1048576.0);
     DSparkOptions spark;
+    const int lookup_len = spark::resolve_lookup_len(util::env_int_or("XEN_LOOKUP", o_.lookup), o_.lookup);
+    spark.lookup = lookup_len;
     if (m.draft_depth()) {
       const auto depths = util::env_text("XEN_DRAFT_DEPTHS").value_or(o_.draft_depths);
       if (!serve::parse_draft_depths(std::string(depths), spark.depths))
@@ -148,8 +241,6 @@ class Backend final : public serve::Backend {
                                                             : "native Tree-7 (one alternate leaf) at B=1");
       std::fprintf(stderr, "server: DSpark sidecar %s\n", mo.dspark_path.c_str());
       spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
-      const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);
-      spark.lookup = lookup == 1 ? o_.lookup : std::clamp(lookup, 0, 8);
       if (const auto vl = util::env_text("XEN_DSPARK_VARLEN"); vl && !vl->empty()) {
         spark.varlen = (*vl == "0") ? 0 : 1;
       } else if (spark.tree > 0 || m.slots() > 1 || m.step_rows_cap() > kStepRowsDefault) {
@@ -158,8 +249,10 @@ class Backend final : public serve::Backend {
       spark.coarse_buckets = spark.varlen == 0 ? 0 : -1;
     }
     if (o_.prefix_cache && o_.prefix_cache_gib > 0) m.enable_prefix_cache(o_.prefix_cache_gib);
+    max_tree_nodes_ = spark.tree;
     const auto [chunk, align] = prompt_calls(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts, mo.pp2_tp4);
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk, std::move(spark), align);
+    draft_depth_b1_ = a->draft_depth(1);
     if (m.draft_depth()) {
       const auto &sched = a->schedule();
       const bool win_on = sched.supports_verify_window() && sched.varlen_het();
@@ -173,7 +266,10 @@ class Backend final : public serve::Backend {
     a->on_begin([this] { request_begin(); });
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
     a->meter(meter_.get());
-    adapter_ = std::move(a);
+    if (!m.draft_depth() && lookup_len == 0)
+      adapter_ = std::make_unique<BareLookupDisabledStepModel>(std::move(a));
+    else
+      adapter_ = std::move(a);
     if (o_.slots != m.slots())
       std::fprintf(stderr, "server: --slots %d: arch deepseek41 holds 1..%d sequences, so %d slots (other requests wait in the queue)\n", o_.slots, kMaxSlots, m.slots());
     std::fprintf(stderr, "server: prompts run %s, %d tokens per prefill call (%s); a decode step carries one row of each decoding sequence (up to %d)\n",
@@ -260,6 +356,7 @@ class Backend final : public serve::Backend {
     if (m.slots() > 1) waves.push_back(std::vector<core::WarmRequest>(static_cast<size_t>(m.slots()), g));  // the decode step of every slot
     const double ms = warm_up_or_recover(be, m, waves);  // a pool timeout in it: the model recovers, the server goes on
     request_end();
+    if (ms >= 0.0) prewarm_step_graphs(m, text);
     warm_ = false;
     m.reset_hit_stats();  // the totals count the user requests only
     req_n_ = 0;
@@ -349,7 +446,129 @@ class Backend final : public serve::Backend {
     return (model_ && model_->cards() >= 8) ? 25.0 : 35.0;
   }
 
+  void prewarm_step_graphs(Model &m, const std::vector<int32_t> &seed) {
+    if (!step_graphs_ || m.config().layers != 40 || m.capacity() < 1024) return;
+    const bool multi_bound = StepGraphKey::make(1, 0, 1024, 16384, 0, 0).bucket() !=
+                             StepGraphKey::make(1, 0, 4096, 16384, 0, 0).bucket();
+    const bool resident = m.load_stats().cold_experts == 0;
+    const bool tree_on = m.tree_enabled() && gpu_dspark_ && m.draft_depth() > 0;
+    const auto lin_rows = spark::prewarm_linear_rows(draft_depth_b1_, tree_on, max_tree_nodes_, m.step_rows_cap());
+    const auto tree_rows = spark::prewarm_tree_rows(tree_on, max_tree_nodes_, m.step_rows_cap());
+    const auto bounds = spark::prewarm_csa_bounds(m.capacity(), resident, multi_bound);
+    if (bounds.empty() || (lin_rows.empty() && tree_rows.empty())) return;
+
+    int max_r = 1;
+    for (int r : lin_rows) max_r = std::max(max_r, r);
+    for (int r : tree_rows) max_r = std::max(max_r, r);
+    const int64_t vocab = m.config().vocab;
+    std::vector<int32_t> unit;
+    unit.reserve(seed.empty() ? 1u : seed.size());
+    for (int32_t t : seed)
+      if (t >= 0 && t < vocab) unit.push_back(t);
+    if (unit.empty()) unit.push_back(1 < vocab ? 1 : 0);
+
+    const bool kv_shared = m.kv_fork_shares() || m.kv_pool_tokens() > 0;
+    struct Cleanup {
+      Model &model;
+      bool shared;
+      std::mutex &pf_mu;
+      int &pf_calls;
+      double &pf_total;
+      ~Cleanup() {
+        try {
+          model.begin_sequence(0);
+          if (shared) model.kv_release(0);
+        } catch (...) {
+        }
+        spark::active_slot_sample_params()[0] = {};
+        std::lock_guard<std::mutex> lk(pf_mu);
+        const auto &gs = model.group_stats();
+        pf_calls = gs.calls;
+        pf_total = gs.total_ms;
+      }
+    } cleanup{m, kv_shared, pf_ema_mu_, last_pf_calls_, last_pf_total_ms_};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed_ms = [&] {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    constexpr double kBudgetMs = 2600.0;
+    int recorded = 0;
+    std::string warmed_bounds;
+    double pf_ms_per_tok = 0.0;
+    const int pf_chunk = std::max(1, adapter_->prefill_chunk());
+    std::vector<int32_t> prompt_buf;
+    std::vector<int32_t> step_toks(static_cast<size_t>(max_r));
+    for (int i = 0; i < max_r; ++i) step_toks[static_cast<size_t>(i)] = unit[static_cast<size_t>(i) % unit.size()];
+
+    try {
+      spark::active_slot_sample_params()[0] = {};
+      m.begin_sequence(0);
+      int64_t cur_pos = 0;
+      for (const int64_t bound : bounds) {
+        const int64_t target_pos = spark::prewarm_prompt_len_for_bound(bound, max_r, m.capacity());
+        if (target_pos <= 0 || target_pos + max_r > m.capacity()) continue;
+        if (cur_pos > 0) {
+          const double el = elapsed_ms();
+          const double est_pf = pf_ms_per_tok > 0.0 && target_pos > cur_pos
+                                    ? pf_ms_per_tok * static_cast<double>(target_pos - cur_pos)
+                                    : 0.0;
+          if (el + est_pf >= kBudgetMs) break;
+        }
+        if (kv_shared && !m.kv_reserve(0, target_pos + max_r)) break;
+        if (target_pos > cur_pos) {
+          const int64_t delta = target_pos - cur_pos;
+          const auto pf0 = std::chrono::steady_clock::now();
+          int64_t rem = delta;
+          while (rem > 0) {
+            const int take = static_cast<int>(std::min<int64_t>(rem, pf_chunk));
+            if (static_cast<int>(prompt_buf.size()) < take) {
+              prompt_buf.resize(static_cast<size_t>(take));
+              for (int i = 0; i < take; ++i)
+                prompt_buf[static_cast<size_t>(i)] = unit[static_cast<size_t>(i) % unit.size()];
+            }
+            m.prompt(prompt_buf.data(), take, false, {}, 0);
+            rem -= take;
+          }
+          const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
+          if (delta >= 512 && pf_ms > 0.0) pf_ms_per_tok = pf_ms / static_cast<double>(delta);
+          cur_pos = m.position(0);
+        }
+        for (const int r : lin_rows) {
+          if (elapsed_ms() >= kBudgetMs && recorded > 0) break;
+          m.begin_verify();
+          m.step(step_toks.data(), r, 0);
+          if (m.step_recorded()) ++recorded;
+          m.discard_suffix(r, 0);
+        }
+        for (const int r : tree_rows) {
+          if (elapsed_ms() >= kBudgetMs && recorded > 0) break;
+          const NativeTreeMask mask = spark::prewarm_tree_mask(r);
+          m.begin_verify();
+          m.verify_tree_mask(0, step_toks.data(), mask);
+          if (m.step_recorded()) ++recorded;
+          const int root_path[1] = {0};
+          m.accept_tree_path(0, root_path, 1);
+          m.discard_suffix(1, 0);
+        }
+        if (!warmed_bounds.empty()) warmed_bounds += ", ";
+        warmed_bounds += std::to_string(bound);
+      }
+      std::fprintf(stderr,
+                   "server: StepGraph pre-warm recorded %d graph(s) in %.0f ms (bounds [%s], %zu linear + %zu tree buckets, multi-bound %s)\n",
+                   recorded, elapsed_ms(), warmed_bounds.c_str(), lin_rows.size(), tree_rows.size(),
+                   multi_bound ? "on" : "off");
+    } catch (const std::exception &e) {
+      m.recover_after_pool_timeout(kRecoverWaitMs);
+      std::fprintf(stderr, "server: StepGraph pre-warm skipped after error (%s); server continues\n", e.what());
+    }
+  }
+
   serve::Options o_;
+  bool step_graphs_ = false;
+  bool gpu_dspark_ = false;
+  int draft_depth_b1_ = 0;
+  int max_tree_nodes_ = 0;
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<Model> model_;

@@ -33,6 +33,8 @@ class DSpark41Ep2GroupBlocks;
 class DSpark41Ep2Down;
 template <bool AddToPart> class DSpark41Ep2Combine;
 class DSpark41Ep2Interleave;
+class DSpark41Ep2PackScreened;
+class DSpark41Ep2ScatterScreened;
 
 namespace {
 constexpr int tp = 4, groups = 8 / tp, heads = groups * 8;
@@ -189,6 +191,50 @@ void ep2_interleave_logits(sycl::queue &q, int rows, int shard_n, const float *a
         const es::simd<float, 16> hi = es::block_load<float, 16>(ab + half_elems + size_t(row) * shard_n + col);
         es::block_store<float, 16>(out + size_t(row) * full_n + col, lo);
         es::block_store<float, 16>(out + size_t(row) * full_n + shard_n + col, hi);
+      });
+}
+
+// Gather only the exact rescored tiles [rows][per_row][16] on each TP8 shard for ~30x smaller EP2 PCIe copies.
+void ep2_pack_screened(sycl::queue &q, int rows, int shard_n, int per_row, const float *logits_shard,
+                       const int32_t *tiles, float *vals_out) {
+  constexpr int wg = 8;
+  const int ng = (per_row + wg - 1) / wg;
+  q.parallel_for<DSpark41Ep2PackScreened>(
+      sycl::nd_range<2>({size_t(rows), size_t(ng) * wg}, {1, size_t(wg)}),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int row = it.get_global_id(0), i = it.get_global_id(1);
+        if (i >= per_row) return;
+        const size_t idx = size_t(row) * size_t(per_row) + size_t(i);
+        const int t = tiles[idx];
+        const es::simd<float, 16> v = es::block_load<float, 16>(logits_shard + size_t(row) * size_t(shard_n) + size_t(t) * 16u);
+        es::block_store<float, 16>(vals_out + idx * 16u, v);
+      });
+}
+
+// Scatter two TP8 shards' exact rescored tiles onto Socket 1's merged TP4 logits and cand_tiles buffers.
+void ep2_scatter_screened(sycl::queue &q, int rows, int shard_n, int per_row, const int32_t *tiles_ab,
+                          const float *vals_ab, int32_t *cand_tiles, float *logits_out) {
+  constexpr int wg = 8;
+  const int ng = (per_row + wg - 1) / wg;
+  const int shard_tiles = shard_n / 16;
+  const int merged_tiles = 2 * per_row;
+  const size_t full_n = size_t(shard_n) * 2u;
+  const size_t half_tiles = size_t(rows) * size_t(per_row);
+  const size_t half_vals = half_tiles * 16u;
+  q.parallel_for<DSpark41Ep2ScatterScreened>(
+      sycl::nd_range<2>({size_t(rows), size_t(ng) * wg}, {1, size_t(wg)}),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int row = it.get_global_id(0), i = it.get_global_id(1);
+        if (i >= per_row) return;
+        const size_t idx = size_t(row) * size_t(per_row) + size_t(i);
+        const int t0 = tiles_ab[idx];
+        const int t1 = tiles_ab[half_tiles + idx];
+        const es::simd<float, 16> v0 = es::block_load<float, 16>(vals_ab + idx * 16u);
+        const es::simd<float, 16> v1 = es::block_load<float, 16>(vals_ab + half_vals + idx * 16u);
+        cand_tiles[size_t(row) * size_t(merged_tiles) + size_t(i)] = t0;
+        cand_tiles[size_t(row) * size_t(merged_tiles) + size_t(per_row + i)] = t1 + shard_tiles;
+        es::block_store<float, 16>(logits_out + size_t(row) * full_n + size_t(t0) * 16u, v0);
+        es::block_store<float, 16>(logits_out + size_t(row) * full_n + size_t(shard_n) + size_t(t1) * 16u, v1);
       });
 }
 
@@ -463,6 +509,14 @@ struct DSparkGpu::Card {
   Plan *plan = nullptr;
   Output *output = nullptr;
   k::DenseWeights lm;
+  k::DenseWeights lm2;
+  int lm_screen_tiles = 0;
+  int lm_screen_max_rows = 0;
+  void *lm_sel_scratch = nullptr;
+  int32_t *ep2_tiles_dev = nullptr;
+  float *ep2_vals_dev = nullptr;
+  int32_t *ep2_tiles_ab = nullptr;
+  float *ep2_vals_ab = nullptr;
   float *logits = nullptr;
   float *logits_shard = nullptr;
   float *logits_ab = nullptr;
@@ -481,19 +535,44 @@ struct DSparkGpu::Card {
     return p;
   }
 
-  void load_head(const Head::Card &target, const std::vector<k::DenseWeights> &shards, bool ep2_mode) {
+  void load_head(const Head &head, bool ep2_mode) {
+    const Head::Card &target = head.card(c);
+    const std::vector<k::DenseWeights> &shards = head.lm_;
+    const bool head_has_screen = head.screen_.enabled && head.screen_.cards.size() == shards.size();
     if (ep2_mode) {
-      // Reuse head.lm_[c] directly on all 8 cards (0 B duplicate lm_head VRAM: saves 157.8 MiB i8 / 315.6 MiB bf16).
+      // Reuse head.lm_[c] and head.screen_.cards[c].lm2 directly on all 8 cards (0 B duplicate lm_head or lm2 VRAM).
       lm = shards[static_cast<size_t>(c)];
       shard_n = lm.n;
       logits_shard = alloc<float>(size_t(max_rows) * size_t(shard_n));
+      if (head_has_screen && head.screen_.parts == 1 && lm.valid() &&
+          (lm.kind == k::DenseKind::i8 || lm.kind == k::DenseKind::bf16) &&
+          k::dense_auto_ksplit(lm.n, lm.k) == 1) {
+        const int t_ep2 = dspark_lm_screen_tiles(head.screen_.tiles_per_part, static_cast<int>(shards.size()),
+                                                 markov_prefilter_tiles, true);
+        const auto &src_lm2 = head.screen_.cards[static_cast<size_t>(c)].lm2;
+        if (t_ep2 > 0 && src_lm2.valid() && src_lm2.kind == k::DenseKind::i2 &&
+            src_lm2.n == lm.n && src_lm2.k == lm.k) {
+          lm2 = src_lm2;
+          lm_screen_tiles = t_ep2;
+          lm_screen_max_rows = dspark_lm_screen_max_rows(lm.kind == k::DenseKind::bf16, true, max_rows);
+          lm_sel_scratch = alloc<uint8_t>(k::head_select_scratch_bytes(shard_n));
+          ep2_tiles_dev = alloc<int32_t>(size_t(max_rows) * size_t(lm_screen_tiles));
+          ep2_vals_dev = alloc<float>(size_t(max_rows) * size_t(lm_screen_tiles) * 16u);
+        }
+      }
       if (has_markov) {
         pick = target.wire;
         pick.winning_keys = nullptr;
         pick.step = alloc<int32_t>(1);
         fab.compute(c).memset(pick.step, 0, sizeof(int32_t)).wait_and_throw();
         logits = alloc<float>(size_t(max_rows) * size_t(2 * shard_n));
-        logits_ab = alloc<float>(2u * size_t(max_rows) * size_t(shard_n));
+        if (lm2.valid()) {
+          if (!cand_tiles) cand_tiles = alloc<int32_t>(size_t(max_rows) * markov_prefilter_max);
+          ep2_tiles_ab = alloc<int32_t>(2u * size_t(max_rows) * size_t(lm_screen_tiles));
+          ep2_vals_ab = alloc<float>(2u * size_t(max_rows) * size_t(lm_screen_tiles) * 16u);
+        } else {
+          logits_ab = alloc<float>(2u * size_t(max_rows) * size_t(shard_n));
+        }
       }
       return;
     }
@@ -508,6 +587,18 @@ struct DSparkGpu::Card {
       lm = shards[c];
       // Dedicated 3.9 MiB logits buffer keeps PP2 B=1 async pre-draft 100% isolated from target.logits.
       logits = alloc<float>(size_t(max_rows) * size_t(lm.n));
+      if (head_has_screen && lm.valid() && (lm.kind == k::DenseKind::i8 || lm.kind == k::DenseKind::bf16) &&
+          k::dense_auto_ksplit(lm.n, lm.k) == 1) {
+        const int k_tiles = dspark_lm_screen_tiles(head.screen_.tiles_per_part, tp, markov_prefilter_tiles, false);
+        const auto &src_lm2 = head.screen_.cards[static_cast<size_t>(c)].lm2;
+        if (k_tiles > 0 && src_lm2.valid() && src_lm2.kind == k::DenseKind::i2 &&
+            src_lm2.n == lm.n && src_lm2.k == lm.k) {
+          lm2 = src_lm2;
+          lm_screen_tiles = k_tiles;
+          lm_screen_max_rows = dspark_lm_screen_max_rows(lm.kind == k::DenseKind::bf16, false, max_rows);
+          if (!cand_tiles) cand_tiles = alloc<int32_t>(size_t(max_rows) * markov_prefilter_max);
+        }
+      }
       return;
     }
 
@@ -536,6 +627,49 @@ struct DSparkGpu::Card {
     lm.scale = scale;
     lm.n *= 2;
     logits = alloc<float>(max_rows * lm.n);
+
+    // Merge adjacent TP8 2-bit lm2 screen shards (44.38 MiB/card on Socket 1 only) for 2.5x-4x faster DSpark LM head.
+    if (head_has_screen && lm.valid() && (lm.kind == k::DenseKind::i8 || lm.kind == k::DenseKind::bf16) &&
+        k::dense_auto_ksplit(lm.n, lm.k) == 1) {
+      const int k_tiles = dspark_lm_screen_tiles(head.screen_.tiles_per_part, static_cast<int>(shards.size()),
+                                                 markov_prefilter_tiles, false);
+      const auto &s0 = head.screen_.cards[static_cast<size_t>(first)].lm2;
+      const auto &s1 = head.screen_.cards[static_cast<size_t>(first + 1)].lm2;
+      if (k_tiles > 0 && s0.valid() && s1.valid() && s0.kind == k::DenseKind::i2 && s1.kind == k::DenseKind::i2 &&
+          s0.n * 2 == lm.n && s1.n == s0.n && s0.k == H && s1.k == H) {
+        const size_t n0 = static_cast<size_t>(s0.n);
+        const size_t k_groups = static_cast<size_t>(H / 128);
+        const size_t code_group = n0 * 32u;  // (n0 / 16) tiles * 512 B
+        const size_t code_bytes = code_group * k_groups;
+        const size_t scale_group = n0 * sizeof(float);
+        const size_t scale_bytes = scale_group * k_groups;
+        auto *packed_codes = alloc<uint8_t>(2u * code_bytes);
+        auto *packed_scales = alloc<float>(2u * k_groups * n0);
+        std::vector<uint8_t> cbuf(code_bytes);
+        std::vector<uint8_t> sbuf(scale_bytes);
+        for (int i = 0; i < 2; ++i) {
+          const auto &src = head.screen_.cards[static_cast<size_t>(first + i)].lm2;
+          auto &from = fab.compute(first + i);
+          from.memcpy(cbuf.data(), src.w, code_bytes).wait_and_throw();
+          for (size_t g = 0; g < k_groups; ++g)
+            q.memcpy(packed_codes + (2u * g + static_cast<size_t>(i)) * code_group,
+                     cbuf.data() + g * code_group, code_group);
+          from.memcpy(sbuf.data(), src.scale, scale_bytes).wait_and_throw();
+          for (size_t g = 0; g < k_groups; ++g)
+            q.memcpy(packed_scales + (2u * g + static_cast<size_t>(i)) * n0,
+                     sbuf.data() + g * scale_group, scale_group);
+          q.wait_and_throw();
+        }
+        lm2.w = packed_codes;
+        lm2.scale = packed_scales;
+        lm2.kind = k::DenseKind::i2;
+        lm2.n = lm.n;
+        lm2.k = H;
+        lm_screen_tiles = k_tiles;
+        lm_screen_max_rows = dspark_lm_screen_max_rows(lm.kind == k::DenseKind::bf16, false, max_rows);
+        if (!cand_tiles) cand_tiles = alloc<int32_t>(size_t(max_rows) * markov_prefilter_max);
+      }
+    }
   }
 
   void load(const File &file, int slots, int e_lo, int e_hi, bool load_attn, bool load_shared, bool load_markov) {
@@ -746,22 +880,32 @@ struct DSparkGpu::Card {
     }
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
-    k::dense_gemm(q, n, target.out, lm, logits);
-    if (n == depth && markov_beam_nodes > 0 && (markov_prefilter_tiles == 0 || cand_tiles)) {
+    int active_pf_tiles = markov_prefilter_tiles;
+    bool prefiltered_ready = false;
+    if (lm2.valid() && cand_tiles && lm_screen_tiles > 0 && n <= lm_screen_max_rows) {
+      k::dense_gemm(q, n, target.out, lm2, logits);
+      markov_detail::prefilter(q, n, logits, lm_screen_tiles, cand_tiles);
+      k::dense_gemm_tiles(q, n, target.out, lm, logits, cand_tiles, lm_screen_tiles);
+      active_pf_tiles = lm_screen_tiles;
+      prefiltered_ready = true;
+    } else {
+      k::dense_gemm(q, n, target.out, lm, logits);
+    }
+    if (n == depth && markov_beam_nodes > 0 && (active_pf_tiles == 0 || cand_tiles)) {
       markov_beam(q, c % tp, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
                   target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
-                  markov_prefilter_tiles, &output->beam_state, nullptr, markov_beam_nodes,
-                  stochastic, &plan->sample, output->margin);
+                  active_pf_tiles, &output->beam_state, nullptr, markov_beam_nodes,
+                  stochastic, &plan->sample, output->margin, prefiltered_ready);
     } else {
       markov(q, c % tp, n, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
              target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
-             markov_prefilter_tiles, stochastic, plan->slot_sample, output->margin,
-             early_exit ? early_state : nullptr);
+             active_pf_tiles, stochastic, plan->slot_sample, output->margin,
+             early_exit ? early_state : nullptr, prefiltered_ready);
     }
   }
   void forward_trunk_ep2(const Head::Card &target, const bf16 *embedding,
                          const k::PairWire *local_wire, const k::PairWire *oct_wire,
-                         int n, int depth, int accepted) {
+                         int n, int depth, int accepted, bool screened_ep2) {
     auto &q = fab.compute(c);
     const auto *pos = plan->draft;
     if (has_attn && accepted) encode(local_wire, 0, accepted, 1);
@@ -799,22 +943,38 @@ struct DSparkGpu::Card {
     }
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
-    k::dense_gemm(q, n, target.out, lm, logits_shard);
+    if (screened_ep2 && lm2.valid() && lm_sel_scratch && ep2_tiles_dev && ep2_vals_dev && lm_screen_tiles > 0) {
+      k::dense_gemm(q, n, target.out, lm2, logits_shard);
+      k::head_select_tiles(q, logits_shard, shard_n, n, shard_n, lm_screen_tiles, lm_sel_scratch, ep2_tiles_dev);
+      k::dense_gemm_tiles(q, n, target.out, lm, logits_shard, ep2_tiles_dev, lm_screen_tiles);
+      ep2_pack_screened(q, n, shard_n, lm_screen_tiles, logits_shard, ep2_tiles_dev, ep2_vals_dev);
+    } else {
+      k::dense_gemm(q, n, target.out, lm, logits_shard);
+    }
   }
 
-  void forward_markov_ep2(const Head::Card &target, int n, int depth, bool stochastic, bool early_exit) {
+  void forward_markov_ep2(const Head::Card &target, int n, int depth, bool stochastic, bool early_exit,
+                          bool screened_ep2) {
     auto &q = fab.compute(c);
-    ep2_interleave_logits(q, n, shard_n, logits_ab, logits);
-    if (n == depth && markov_beam_nodes > 0 && (markov_prefilter_tiles == 0 || cand_tiles)) {
+    int active_pf_tiles = markov_prefilter_tiles;
+    bool prefiltered_ready = false;
+    if (screened_ep2 && cand_tiles && ep2_tiles_ab && ep2_vals_ab && lm_screen_tiles > 0) {
+      ep2_scatter_screened(q, n, shard_n, lm_screen_tiles, ep2_tiles_ab, ep2_vals_ab, cand_tiles, logits);
+      active_pf_tiles = 2 * lm_screen_tiles;
+      prefiltered_ready = true;
+    } else {
+      ep2_interleave_logits(q, n, shard_n, logits_ab, logits);
+    }
+    if (n == depth && markov_beam_nodes > 0 && (active_pf_tiles == 0 || cand_tiles)) {
       markov_beam(q, c % tp, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
                   target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
-                  markov_prefilter_tiles, &output->beam_state, nullptr, markov_beam_nodes,
-                  stochastic, &plan->sample, output->margin);
+                  active_pf_tiles, &output->beam_state, nullptr, markov_beam_nodes,
+                  stochastic, &plan->sample, output->margin, prefiltered_ready);
     } else {
       markov(q, c % tp, n, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
              target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
-             markov_prefilter_tiles, stochastic, plan->slot_sample, output->margin,
-             early_exit ? early_state : nullptr);
+             active_pf_tiles, stochastic, plan->slot_sample, output->margin,
+             early_exit ? early_state : nullptr, prefiltered_ready);
     }
   }
 };
@@ -838,17 +998,29 @@ DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool grap
   static_assert(sizeof(Output::errors[0]) % 64 == 0);
   const File file(path);
   if (ep2_) {
-    // EP2 x TP4 across all 8 cards reusing head.lm_[c]: eliminates duplicate TP4 replica, duplicate attn/ring on S1,
-    // and duplicate lm_head, reclaiming >= +1.13 to +1.28 GiB/card across all 8 cards (fixing TP8 DSpark B=16 clamp).
+    // EP2 x TP4 across all 8 cards reusing head.lm_[c] and head.screen_.cards[c].lm2: eliminates duplicate TP4
+    // replica, duplicate attn/ring on S1, and duplicate lm_head, reclaiming >= +1.13 to +1.28 GiB/card across all 8 cards.
+    ep2_screen_ = true;
     for (int c = 0; c < 8; ++c) {
       const bool s1 = c >= tp;
       const int e_lo = s1 ? ep2_split_expert : 0;
       const int e_hi = s1 ? 128 : ep2_split_expert;
       cards_[c] = std::make_unique<Card>(fab, c);
       cards_[c]->load(file, slots, e_lo, e_hi, !s1, !s1, s1);
-      cards_[c]->load_head(head.card(c), head.lm_, true);
-      ep2_logits_host_[static_cast<size_t>(c)] =
-          static_cast<float *>(fab.alloc_host(size_t(max_rows) * size_t(cards_[c]->shard_n) * sizeof(float)));
+      cards_[c]->load_head(head, true);
+      ep2_screen_ &= cards_[c]->lm2.valid();
+    }
+    for (int c = 0; c < 8; ++c) {
+      if (ep2_screen_) {
+        const size_t tile_n = size_t(max_rows) * size_t(cards_[c]->lm_screen_tiles);
+        ep2_tiles_host_[static_cast<size_t>(c)] =
+            static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(tile_n * sizeof(int32_t), 4096)));
+        ep2_vals_host_[static_cast<size_t>(c)] =
+            static_cast<float *>(fab.alloc_host(std::max<size_t>(tile_n * 16u * sizeof(float), 4096)));
+      } else {
+        ep2_logits_host_[static_cast<size_t>(c)] =
+            static_cast<float *>(fab.alloc_host(size_t(max_rows) * size_t(cards_[c]->shard_n) * sizeof(float)));
+      }
     }
     plan_[1] = static_cast<Plan *>(fab.alloc_host(sizeof(Plan)));
     output_[0] = static_cast<Output *>(fab.alloc_host(sizeof(Output)));
@@ -857,7 +1029,9 @@ DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool grap
     std::memset(output_[0], 0, sizeof(Output));
     std::memset(output_[1], 0, sizeof(Output));
     std::fprintf(stderr,
-                 "DSpark: 1 EP2xTP4 group (8 cards, shared head.lm_), %d slots, %.3f / %.3f GiB per card (S0/S1) including cache and scratch\n",
+                 "DSpark: 1 EP2xTP4 group (8 cards, shared head.lm_, lm2 screen %s%s), %d slots, %.3f / %.3f GiB per card (S0/S1) including cache and scratch\n",
+                 ep2_screen_ ? "on " : "off",
+                 ep2_screen_ ? ("(" + std::to_string(2 * cards_[0]->lm_screen_tiles) + " tiles/TP4)").c_str() : "",
                  slots, cards_[0]->bytes / 1073741824., cards_[tp]->bytes / 1073741824.);
     return;
   }
@@ -867,15 +1041,21 @@ DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool grap
     for (int c = socket * tp; c < (socket + 1) * tp; ++c) {
       cards_[c] = std::make_unique<Card>(fab, c);
       cards_[c]->load(file, slots, 0, 128, true, true, true);
-      cards_[c]->load_head(head.card(c), head.lm_, false);
+      cards_[c]->load_head(head, false);
     }
     plan_[socket] = static_cast<Plan *>(fab.alloc_host(sizeof(Plan)));
     output_[socket] = static_cast<Output *>(fab.alloc_host(sizeof(Output)));
     std::memset(plan_[socket], 0, sizeof(Plan));
     std::memset(output_[socket], 0, sizeof(Output));
   }
-  std::fprintf(stderr, "DSpark: %zu TP4 group(s), %d slots, %.3f GiB per active card including cache and scratch\n",
-               fab.size() / tp - start, slots, cards_[start * tp]->bytes / 1073741824.);
+  const auto &c0 = *cards_[start * tp];
+  std::fprintf(stderr,
+               "DSpark: %zu TP4 group(s), %d slots, lm2 screen %s%s, %.3f GiB per active card including cache and scratch\n",
+               fab.size() / tp - start, slots, c0.lm2.valid() ? "on " : "off",
+               c0.lm2.valid()
+                   ? ("(" + std::to_string(c0.lm_screen_tiles) + " tiles, R<=" + std::to_string(c0.lm_screen_max_rows) + ")").c_str()
+                   : "",
+               c0.bytes / 1073741824.);
 }
 
 DSparkGpu::~DSparkGpu() {
@@ -883,6 +1063,8 @@ DSparkGpu::~DSparkGpu() {
   for (auto *p : plan_) if (p) fab_.release(p);
   for (auto *p : output_) if (p) fab_.release(p);
   for (auto *p : ep2_logits_host_) if (p) fab_.release(p);
+  for (auto *p : ep2_tiles_host_) if (p) fab_.release(p);
+  for (auto *p : ep2_vals_host_) if (p) fab_.release(p);
 }
 
 void DSparkGpu::capture(int card, int tap, int rows, int pos, const int32_t *seg, const bf16 *res, int seg_rows) {
@@ -1018,9 +1200,16 @@ bool DSparkGpu::launch_ep2(Head &head, const std::array<const k::PairWire *, 8> 
     auto &card = *cards_[c];
     auto &q = fab_.compute(c);
     q.memcpy(card.plan, plan, offsetof(Plan, accepted) + joined * sizeof(Position));
-    card.forward_trunk_ep2(head.card(c), head.embed_[c], &local[c], wires[c], rows, depth, joined);
-    sycl::event ev = q.memcpy(ep2_logits_host_[static_cast<size_t>(c)], card.logits_shard,
-                              size_t(rows) * size_t(card.shard_n) * sizeof(float));
+    card.forward_trunk_ep2(head.card(c), head.embed_[c], &local[c], wires[c], rows, depth, joined, ep2_screen_);
+    sycl::event ev{};
+    if (ep2_screen_) {
+      const size_t tile_n = size_t(rows) * size_t(card.lm_screen_tiles);
+      q.memcpy(ep2_tiles_host_[static_cast<size_t>(c)], card.ep2_tiles_dev, tile_n * sizeof(int32_t));
+      ev = q.memcpy(ep2_vals_host_[static_cast<size_t>(c)], card.ep2_vals_dev, tile_n * 16u * sizeof(float));
+    } else {
+      ev = q.memcpy(ep2_logits_host_[static_cast<size_t>(c)], card.logits_shard,
+                    size_t(rows) * size_t(card.shard_n) * sizeof(float));
+    }
     if (c < tp) ev = q.memcpy(output_[0]->errors[c], head.card(c).wire.error, sizeof(output_[0]->errors[c]));
     return ev;
   };
@@ -1028,11 +1217,20 @@ bool DSparkGpu::launch_ep2(Head &head, const std::array<const k::PairWire *, 8> 
     auto &card = *cards_[c];
     auto &q = fab_.compute(c);
     const int r = c - tp;
-    const size_t shard_bytes = size_t(rows) * size_t(card.shard_n) * sizeof(float);
-    q.memcpy(card.logits_ab, ep2_logits_host_[static_cast<size_t>(2 * r)], shard_bytes);
-    q.memcpy(card.logits_ab + size_t(rows) * size_t(card.shard_n),
-             ep2_logits_host_[static_cast<size_t>(2 * r + 1)], shard_bytes);
-    card.forward_markov_ep2(head.card(c), rows, depth, stochastic, early_exit);
+    if (ep2_screen_) {
+      const size_t tile_n = size_t(rows) * size_t(card.lm_screen_tiles);
+      q.memcpy(card.ep2_tiles_ab, ep2_tiles_host_[static_cast<size_t>(2 * r)], tile_n * sizeof(int32_t));
+      q.memcpy(card.ep2_tiles_ab + tile_n, ep2_tiles_host_[static_cast<size_t>(2 * r + 1)], tile_n * sizeof(int32_t));
+      q.memcpy(card.ep2_vals_ab, ep2_vals_host_[static_cast<size_t>(2 * r)], tile_n * 16u * sizeof(float));
+      q.memcpy(card.ep2_vals_ab + tile_n * 16u, ep2_vals_host_[static_cast<size_t>(2 * r + 1)],
+               tile_n * 16u * sizeof(float));
+    } else {
+      const size_t shard_bytes = size_t(rows) * size_t(card.shard_n) * sizeof(float);
+      q.memcpy(card.logits_ab, ep2_logits_host_[static_cast<size_t>(2 * r)], shard_bytes);
+      q.memcpy(card.logits_ab + size_t(rows) * size_t(card.shard_n),
+               ep2_logits_host_[static_cast<size_t>(2 * r + 1)], shard_bytes);
+    }
+    card.forward_markov_ep2(head.card(c), rows, depth, stochastic, early_exit, ep2_screen_);
     auto &status = output_[1]->errors[r];
     sycl::event ev = q.memcpy(status, head.card(c).wire.error, sizeof(status));
     if (c == tp) ev = q.memcpy(output_[1], card.output, offsetof(Output, errors));
