@@ -144,12 +144,12 @@ class DispatchPool {
   static void await(std::atomic<unsigned> &word, unsigned previous, Clock::time_point deadline, bool allow_yield) {
     SpinWait wait(deadline, allow_yield ? SpinWait::kYieldMax : 1);
     while (word.load(std::memory_order_acquire) == previous) {
-      if (!wait.step()) word.wait(previous, std::memory_order_acquire);
+      if (!wait.step()) word.wait(previous, std::memory_order_seq_cst);
     }
   }
 
   void advance() {
-    const unsigned previous = phase_.fetch_add(1, std::memory_order_release);
+    const unsigned previous = phase_.fetch_add(1, std::memory_order_seq_cst);
     phase_.notify_all();
     const auto deadline = Clock::now() + budget_;
     const bool allow_yield = budget_.count() > 0;
@@ -172,14 +172,14 @@ class DispatchPool {
           rank.error = std::current_exception();
         }
       }
-      rank.ack.store(seen, std::memory_order_release);
+      rank.ack.store(seen, std::memory_order_seq_cst);
       rank.ack.notify_one();
     }
   }
 
   void stop() {
     call_ = nullptr;
-    phase_.fetch_add(1, std::memory_order_release);
+    phase_.fetch_add(1, std::memory_order_seq_cst);
     phase_.notify_all();
     for (auto &rank : ranks_)
       if (rank.worker.joinable()) rank.worker.join();
