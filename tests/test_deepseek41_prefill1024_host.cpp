@@ -3081,6 +3081,187 @@ void test_p14c_prefill_plan_and_csa_tile() {
   }
 }
 
+void test_p16b_cold_mxfp4_prefill_stream_and_skip() {
+  // 11a. PromptStreamEnv cold MXFP4 auto-defaults, explicit overrides, and zero resident VRAM regression.
+  {
+    ScopedEnv g_stream("XEN_DS_PROMPT_STREAM");
+    ScopedEnv g_exp("XEN_DS_PROMPT_STREAM_EXPERTS");
+    ScopedEnv g_ov("XEN_DS_PROMPT_STREAM_OVERLAP");
+    ScopedEnv g_xchg("XEN_DS_PROMPT_STREAM_XCHG");
+    ScopedEnv g_ratio("XEN_DS_PROMPT_STREAM_RATIO");
+    ScopedEnv g_mib("XEN_DS_PROMPT_STREAM_MIB");
+    g_stream.unset();
+    g_exp.unset();
+    g_ov.unset();
+    g_xchg.unset();
+    g_ratio.unset();
+    g_mib.unset();
+
+    const ds::PromptStreamEnv def = ds::prompt_stream_env();
+    constexpr int64_t kHot22GiB = 22LL << 30;
+    constexpr int64_t kHot2GiB = 2LL << 30;
+    bool ok = true;
+    ok &= def.enabled_for(/*resident=*/true, /*cold_mxfp4=*/false);
+    ok &= def.enabled_for(/*resident=*/false, /*cold_mxfp4=*/true);
+    ok &= !def.enabled_for(/*resident=*/false, /*cold_mxfp4=*/false);
+    ok &= def.experts_for(false, true) && !def.experts_for(false, false);
+    ok &= def.overlap_for(true) && !def.overlap_for(false);
+    ok &= def.xchg_for(true) && !def.xchg_for(false);
+    ok &= def.ratio_for(true) == 3.0 && def.ratio_for(false) == 12.0;
+    ok &= def.cold_reserve_bytes(false, kHot22GiB) == 0;
+    ok &= def.cold_reserve_bytes(true, kHot22GiB) == (1024LL << 20);
+    ok &= def.cold_reserve_bytes(true, kHot2GiB) == (512LL << 20);  // capped at 25% of hot budget
+
+    // Explicit disables must always win.
+    g_ov.set("0");
+    g_xchg.set("0");
+    g_exp.set("0");
+    g_ratio.set("8.5");
+    g_mib.set("768");
+    const ds::PromptStreamEnv ov_off = ds::prompt_stream_env();
+    ok &= !ov_off.overlap_for(true) && !ov_off.xchg_for(true) && !ov_off.experts_for(false, true);
+    ok &= ov_off.ratio_for(true) == 8.5 && ov_off.cold_reserve_bytes(true, kHot22GiB) == (768LL << 20);
+
+    g_stream.set("0");
+    const ds::PromptStreamEnv all_off = ds::prompt_stream_env();
+    ok &= !all_off.enabled_for(true, false) && !all_off.enabled_for(false, true) &&
+          all_off.cold_reserve_bytes(true, kHot22GiB) == 0;
+    expect(ok, "P16-B PromptStreamEnv cold MXFP4 defaults, 25%-capped 1 GiB reserve, and explicit overrides");
+  }
+
+  // 11b. Cold prompt VRAM floor preserves untouched headroom across --reserve 2.0/2.5/3.5/0.5 and env overrides.
+  {
+    bool ok = true;
+    ok &= ds::cold_prompt_floor_gib(3.5, false, 3.0) == 3.0;
+    ok &= ds::cold_prompt_floor_gib(2.5, false, 3.0) == 2.0;
+    ok &= ds::cold_prompt_floor_gib(2.0, false, 3.0) == 1.5;
+    ok &= ds::cold_prompt_floor_gib(0.5, false, 3.0) == 0.5;
+    ok &= ds::cold_prompt_floor_gib(2.0, true, 1.0) == 1.0;
+    ok &= ds::cold_prompt_floor_gib(2.0, true, -1.0) == 0.0;
+    expect(ok, "P16-B cold_prompt_floor_gib honors --reserve 2.0/2.5/3.5/0.5 and explicit overrides");
+  }
+
+  // 11c. Cold stream partition planner across UD-Q4_K_XL TP8 (G=4096), PP2 S0/S1 (G=1024), and tight budgets.
+  {
+    constexpr size_t kMiB = 1024ull * 1024ull;
+    constexpr size_t kWireTp8 = (22u * kMiB) + 512u * 1024u;  // 22.5 MiB
+    constexpr size_t kWireTp4 = 10u * kMiB;                   // 10.0 MiB
+    constexpr size_t kStrideTp8 = 2516582u;                   // ~2.40 MiB MXFP4 expert/card on TP8
+    constexpr size_t kStrideTp4 = 5033165u;                   // ~4.80 MiB MXFP4 expert/card on TP4
+
+    ds::PrefillBatchSpec sp_tp8;
+    sp_tp8.hq = 8;
+    sp_tp8.has_engram = true;
+    sp_tp8.staged_engram = true;
+
+    ds::PrefillBatchSpec sp_s0;
+    sp_s0.hq = 16;
+    sp_s0.has_engram = true;
+    sp_s0.staged_engram = true;
+
+    ds::PrefillBatchSpec sp_s1;
+    sp_s1.hq = 16;
+    sp_s1.has_engram = false;
+    sp_s1.staged_engram = false;
+
+    bool ok = true;
+    // TP8 Q4: 883 MiB rem -> full 1024/1024 slab (aliased 10 MiB union), fold=8 wire (180 MiB), 64 ring slots.
+    const size_t tp8_rem = 883u * kMiB;
+    const ds::ColdStreamPlan p_tp8 =
+        ds::plan_cold_stream_partition(4096, 32, 128, kStrideTp8, 110, 512, kWireTp8, tp8_rem, sp_tp8);
+    ok &= p_tp8.slots == 64 && p_tp8.slab.csa_rows == 1024 && p_tp8.slab.eng_rows == 1024 &&
+          p_tp8.union_aliased && p_tp8.union_extra_bytes == 0 && (p_tp8.wire_room / kWireTp8) == 8u &&
+          (p_tp8.ring_bytes + p_tp8.wire_room + p_tp8.slab.total_bytes + p_tp8.union_extra_bytes) <= tp8_rem;
+
+    // PP2 Stage 0 Q4: 942 MiB rem -> full 1024/1024 slab (aliased 2.5 MiB union), fold=8 wire (80 MiB), 64 ring slots.
+    const size_t pp2_rem = 942u * kMiB;
+    const ds::ColdStreamPlan p_s0 =
+        ds::plan_cold_stream_partition(1024, 32, 128, kStrideTp4, 110, 512, kWireTp4, pp2_rem, sp_s0);
+    ok &= p_s0.slots == 64 && p_s0.slab.csa_rows == 1024 && p_s0.slab.eng_rows == 1024 &&
+          p_s0.union_aliased && p_s0.union_extra_bytes == 0 && (p_s0.wire_room / kWireTp4) == 8u &&
+          (p_s0.ring_bytes + p_s0.wire_room + p_s0.slab.total_bytes + p_s0.union_extra_bytes) <= pp2_rem;
+
+    // PP2 Stage 1 Q4: eng=0 -> non-aliased 2.5 MiB union fits explicitly alongside 1024 CSA, fold=8 wire, 64 slots.
+    const ds::ColdStreamPlan p_s1 =
+        ds::plan_cold_stream_partition(1024, 32, 128, kStrideTp4, 110, 512, kWireTp4, pp2_rem, sp_s1);
+    ok &= p_s1.slots == 64 && p_s1.slab.csa_rows == 1024 && p_s1.slab.eng_rows == 0 &&
+          !p_s1.union_aliased && p_s1.union_extra_bytes == ds::plan_csa_union_cache(1024, 512, 4).total_bytes &&
+          (p_s1.wire_room / kWireTp4) == 8u &&
+          (p_s1.ring_bytes + p_s1.wire_room + p_s1.slab.total_bytes + p_s1.union_extra_bytes) <= pp2_rem;
+
+    // Tight 318 MiB rem on PP2 S0: keeps 1024/1024 slab + 16 ring slots + folded wire without overflow.
+    const size_t tight_rem = 318u * kMiB;
+    const ds::ColdStreamPlan p_tight =
+        ds::plan_cold_stream_partition(1024, 32, 128, kStrideTp4, 110, 512, kWireTp4, tight_rem, sp_s0);
+    ok &= p_tight.slots >= 16 && p_tight.slab.csa_rows == 1024 && p_tight.slab.eng_rows == 1024 &&
+          (p_tight.ring_bytes + p_tight.wire_room + p_tight.slab.total_bytes + p_tight.union_extra_bytes) <= tight_rem;
+
+    // Super-tight 118 MiB rem on PP2 S0: falls back to >= 4 ring slots + 512/512 slab without overflow.
+    const size_t super_tight = 118u * kMiB;
+    const ds::ColdStreamPlan p_st =
+        ds::plan_cold_stream_partition(1024, 32, 128, kStrideTp4, 110, 512, kWireTp4, super_tight, sp_s0);
+    ok &= p_st.slots >= 4 && p_st.slab.csa_rows == 512 && p_st.slab.eng_rows == 512 &&
+          (p_st.ring_bytes + p_st.wire_room + p_st.slab.total_bytes + p_st.union_extra_bytes) <= super_tight;
+
+    // Below 8 blobs -> clean 0-slot fallback.
+    const ds::ColdStreamPlan p_none =
+        ds::plan_cold_stream_partition(1024, 32, 128, kStrideTp4, 110, 512, kWireTp4, 7u * kStrideTp4, sp_s0);
+    ok &= p_none.slots == 0 && p_none.ring_bytes == 0;
+
+    expect(ok, "P16-B cold stream partition (TP8 G=4096, PP2 S0/S1 G=1024, tight 318/118 MiB, under-min fallback)");
+  }
+
+  // 11d. Cold parallel PromptSkip parity + wire parity tracking across mixed streaming & CPU-pool fallback layers.
+  {
+    bool ok = true;
+    constexpr int64_t kPrompt16k = 16235;
+    // Cold PP2 (G=1024) with prefix snapshots ON (snap_cap=256): snap_target = 15360, preserving exact snapshot!
+    ok &= ds::prompt_skip_target(0, 1024, kPrompt16k, 1024, 256, 128, true) == 15360;
+    ok &= ds::prompt_skip_target(14336, 1024, kPrompt16k, 1024, 256, 128, true) == 15360;
+    ok &= ds::prompt_skip_target(15360, 875, kPrompt16k, 1024, 256, 128, true) == kPrompt16k;
+
+    // Cold TP8 (G=4096) with prefix snapshots ON: snap_target = 12288, skipping layers 21..39 on chunks 0..1!
+    ok &= ds::prompt_skip_target(0, 4096, kPrompt16k, 4096, 256, 128, true) == 12288;
+    ok &= ds::prompt_skip_target(4096, 4096, kPrompt16k, 4096, 256, 128, true) == 12288;
+    ok &= ds::prompt_skip_target(8192, 4096, kPrompt16k, 4096, 256, 128, true) == 12288;
+
+    // Simulate wire parity across all 40 layers of the final 4K chunk (pos0=12288, n=3947) with PromptSkip:
+    // streaming layers run reduce(0) + reduce(1) (even calls); small tail fallback layers run reduce(0) only
+    // and flip pair_parity_ ^= (calls & 1), so no two consecutive calls on pw or G.wide ever collide on slot parity!
+    const ds::PromptSkipPlan sk = ds::PromptSkipPlan::make(40, 20, 128, kPrompt16k, false, true, 135);
+    int pair_parity = 0;
+    int last_wide_slot = -1;
+    int last_pw_slot = -1;
+    int streamed = 0, pooled = 0;
+    for (int l = 0; l < 40; ++l) {
+      const int out0 = sk.out_row0(l, 12288, 3947);
+      const int active_out = 3947 - out0;
+      if (active_out <= 0) break;
+      const int fold = active_out <= 128 ? 1 : 8;
+      const int wrows = (active_out + fold - 1) / fold;
+      const int calls = (wrows + 127) / 128;
+      const bool uses_wide = fold > 1;
+      auto check_slot = [&](int slot) {
+        int &last = uses_wide ? last_wide_slot : last_pw_slot;
+        if (last == slot) ok = false;
+        last = slot;
+      };
+      for (int i = 0; i < calls; ++i) check_slot(pair_parity ^ (i & 1));
+      const bool streams = active_out >= 192;  // 192 * 6 / 384 = 3.0 ratio threshold
+      if (streams) {
+        ++streamed;
+        for (int i = 0; i < calls; ++i) check_slot(pair_parity ^ ((calls + i) & 1));
+      } else {
+        ++pooled;
+        pair_parity ^= (calls & 1);
+      }
+    }
+    // Verify the first decode step on pw (parity = pair_parity) never collides with the last prefill pw slot!
+    ok &= (streamed > 30 && pooled >= 1 && last_pw_slot != pair_parity);
+    expect(ok, "P16-B cold PromptSkip snapshot target & mixed stream/pool wire parity alternation");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3095,6 +3276,7 @@ int main() {
   test_p9_resident_prefill_fast();
   test_p11b_csa_prefill_turbo();
   test_p14c_prefill_plan_and_csa_tile();
+  test_p16b_cold_mxfp4_prefill_stream_and_skip();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

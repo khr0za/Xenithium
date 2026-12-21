@@ -80,6 +80,7 @@ struct GroupBatchState {
   int32_t *idx_host_n = nullptr;
   int32_t *idx_host_blocks = nullptr;
   int32_t *idx_host_nblocks = nullptr;
+  int stream_row0 = 0;
 };
 
 // Reusable exception-safe host barrier across each_card() submitter threads for TP-sharded CSA index allgather.
@@ -2023,14 +2024,17 @@ void Model::setup_group(const l0::Loader &loader) {
     return;
   }
   const PromptStreamEnv pse = prompt_stream_env();
-  const bool resident_hw = !cpu_on_ && (nc_ == 8 || opt_.pp2_tp4);
-  const bool stream_on = pse.enabled(resident_hw);
-  const bool resident = resident_hw && stream_on;
-  const bool use_experts = pse.experts_for(resident);
-  if (opt_.pp2_tp4 && !resident) {
-    ls_.prompt_group = "PP2 step pipeline";
-    return;
+  bool any_mxfp4 = false;
+  for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
+    const auto &ly = experts_->layout(m);
+    if (ly.gu == k::IqType::mxfp4 || ly.dn == k::IqType::mxfp4) any_mxfp4 = true;
   }
+  const bool cold_mxfp4 = cpu_on_ && any_mxfp4 && (nc_ == 8 || opt_.pp2_tp4);
+  const bool resident_hw = !cpu_on_ && (nc_ == 8 || opt_.pp2_tp4);
+  const bool stream_on = pse.enabled_for(resident_hw, cold_mxfp4);
+  const bool resident = resident_hw && stream_on;
+  const bool cold_stream_want = cpu_on_ && stream_on && stream_reserve_ > 0 && (!exchange_ || pse.xchg_for(cold_mxfp4));
+  const bool use_experts = pse.experts_for(resident, cold_mxfp4);
   if (!cpu_on_ && !resident) {
     ls_.prompt_group = "off (no CPU pool: every expert is in VRAM)";
     return;
@@ -2083,10 +2087,12 @@ void Model::setup_group(const l0::Loader &loader) {
       static_cast<size_t>(non_cand_slots) * Rcap * (cs.top_k + 1) * 4 +
       (has_cand_sel ? Rcap * (cs.top_k + 1 + cs.cand_blocks + 1) * 4 : 0);
   const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix);
-  const size_t per_chunk = k::kSegRec * 4 + sel_bytes + 64 * 8;  // + the allocations' rounding
   const int default_group_mib = (resident && !opt_.pp2_tp4) ? 768 : 512;
   size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_DS_PROMPT_GROUP_MIB", default_group_mib))) << 20;
-  const double floor_gib = std::max(0.0, util::env_real_or("XEN_DS_PROMPT_GROUP_FLOOR_GIB", 3.0));
+  const bool floor_explicit = util::env_set("XEN_DS_PROMPT_GROUP_FLOOR_GIB");
+  const double explicit_floor = util::env_real_or("XEN_DS_PROMPT_GROUP_FLOOR_GIB", 3.0);
+  const double floor_gib = cpu_on_ ? cold_prompt_floor_gib(opt_.reserve_gib, floor_explicit, explicit_floor)
+                                   : std::max(0.0, explicit_floor);
   auto free_gib = [&](int c) {
     const auto v = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c))));
     return v.ok ? static_cast<double>(v.free) / 1073741824.0 : -1.0;
@@ -2117,13 +2123,11 @@ void Model::setup_group(const l0::Loader &loader) {
   const auto moe_shape0 = sets_->moe.shape_of(0);
   auto buffers = [&](int rows) {
     k::MoeRowsSizes z = k::moe_rows_sizes(moe_shape0, rows, E);
-    if (resident) {
-      // Resident path runs the shared expert in bounded sub-passes (<= kPrefillSharedMaxBatch = 512 rows).
-      const size_t Rs = static_cast<size_t>(std::min(rows, kPrefillSharedMaxBatch));
-      z.sgu = Rs * 2u * static_cast<size_t>(moe_shape0.shared_w());
-      z.sh = Rs * static_cast<size_t>(moe_shape0.shared_w());
-      z.sy = Rs * static_cast<size_t>(moe_shape0.hidden);
-    }
+    // Both resident and cold stream_layer run the shared expert in bounded sub-passes (<= kPrefillSharedMaxBatch = 512).
+    const size_t Rs = static_cast<size_t>(std::min(rows, kPrefillSharedMaxBatch));
+    z.sgu = Rs * 2u * static_cast<size_t>(moe_shape0.shared_w());
+    z.sh = Rs * static_cast<size_t>(moe_shape0.shared_w());
+    z.sy = Rs * static_cast<size_t>(moe_shape0.hidden);
     return z;
   };
   auto bytes32 = [](size_t count) { return std::max<size_t>(64, count * 4); };
@@ -2137,26 +2141,40 @@ void Model::setup_group(const l0::Loader &loader) {
   auto da8_q_bytes = [&](size_t rows, int pass) {
     const size_t batch_m = std::min<size_t>(rows, static_cast<size_t>(std::max(kPrefillCsaMaxBatch, kPrefillEngramMaxBatch)));
     const size_t batch_k = static_cast<size_t>(std::max(H, kEngramDim));
-    const size_t shared_m = resident ? static_cast<size_t>(std::min(pass, kPrefillSharedMaxBatch)) : static_cast<size_t>(pass);
+    const size_t shared_m = static_cast<size_t>(std::min(pass, kPrefillSharedMaxBatch));
     return std::max<size_t>({size_t{64}, shared_m * H, batch_m * batch_k});
   };
   auto da8_s_bytes = [&](size_t rows, int pass) {
     const int batch_m = static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(std::max(kPrefillCsaMaxBatch, kPrefillEngramMaxBatch))));
     const int batch_k = std::max(H, kEngramDim);
-    const int shared_m = resident ? std::min(pass, kPrefillSharedMaxBatch) : pass;
+    const int shared_m = std::min(pass, kPrefillSharedMaxBatch);
     return std::max<size_t>({size_t{64}, k::pf_a8_scales(shared_m, H) * 4u, k::pf_a8_scales(batch_m, batch_k) * 4u});
   };
   auto da8_bytes = [&](size_t rows, int pass) { return da8_q_bytes(rows, pass) + da8_s_bytes(rows, pass); };
   const int default_want = opt_.pp2_tp4 ? 1024 : (resident ? 8192 : 4096);
   const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", default_want)) / cap * cap;
-  const bool raw_eng_stage = !pp_ && resident && table_ && table_->prewarmed();
+  const bool stage_eng = !pp_ && (resident || cold_stream_want) && table_ != nullptr;
+  const bool raw_eng_stage = stage_eng && table_->prewarmed();
   const size_t eng_stage_row_bytes =
       raw_eng_stage ? static_cast<size_t>(kEngramLayers) * kEngramCols * table_->row_bytes()
                     : static_cast<size_t>(kEngramLayers) * kEngramDim * 2;
   int G = 0;
   ResidentPrompt plan;
   PrefillBatchSpec bspec;
-  const bool wire_eligible = resident && cap == k::row_shape(cap) && !profiling_ && !part_prof_ &&
+  bspec.q_rank = cs.q_rank;
+  bspec.lat = k::kCsaLat;
+  bspec.hq = sets_->csa.tp_of(0).hq(cs);
+  bspec.head_group = k::kCsaHeadGroup;
+  bspec.o_rank = cs.o_rank;
+  bspec.idx_x_max = 1056;
+  bspec.idx_heads = k::kCsaIdxHeads;
+  bspec.idx_dim = k::kCsaIdxDim;
+  bspec.eng_kv_n = sets_->eng.shape.kv_n();
+  bspec.eng_emb = sets_->eng.shape.emb;
+  bspec.has_engram = !pp_ && !sets_->eng.layers.empty();
+  bspec.staged_engram = stage_eng;
+  const bool wire_eligible = (resident || cold_stream_want) && cap == k::row_shape(cap) && cap >= k::kStepRows32 &&
+                             !profiling_ && !part_prof_ &&
                              !util::env_int_or("XEN_DS_GROUP_CHECK", 0) &&
                              !util::env_int_or("XEN_DS_PASSB_DRAIN", 0);
   const size_t wire_unit =
@@ -2165,25 +2183,14 @@ void Model::setup_group(const l0::Loader &loader) {
                                           static_cast<size_t>(k::kPairRows) * H * sizeof(float)
                                     : 0)
                     : 0;
+  // S0 and TP8 stage both Engram tables (raw MXFP8/quantized bytes when prewarmed: -46.9 MiB at 4K, -93.8 MiB at 8K).
+  // S1 receives the next residual and lagged mix while the current group uses the first pair.
+  const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : (stage_eng ? eng_stage_row_bytes : 0);
+  auto group_bytes = [&](size_t rows) {
+    return (rows + Rcap) * (per_row + extra) + bytes32(rows / cap * k::kSegRec) + rows / cap * sel_bytes +
+           (cpu_on_ ? size_t{4096} : size_t{0});
+  };
   if (resident) {
-    bspec.q_rank = cs.q_rank;
-    bspec.lat = k::kCsaLat;
-    bspec.hq = sets_->csa.tp_of(0).hq(cs);
-    bspec.head_group = k::kCsaHeadGroup;
-    bspec.o_rank = cs.o_rank;
-    bspec.idx_x_max = 1056;
-    bspec.idx_heads = k::kCsaIdxHeads;
-    bspec.idx_dim = k::kCsaIdxDim;
-    bspec.eng_kv_n = sets_->eng.shape.kv_n();
-    bspec.eng_emb = sets_->eng.shape.emb;
-    bspec.has_engram = !pp_ && !sets_->eng.layers.empty();
-    bspec.staged_engram = !pp_;
-    // S0 and TP8 stage both Engram tables (raw MXFP8/quantized bytes when prewarmed: -46.9 MiB at 4K, -93.8 MiB at 8K).
-    // S1 receives the next residual and lagged mix while the current group uses the first pair.
-    const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : eng_stage_row_bytes;
-    auto group_bytes = [&](size_t rows) {
-      return (rows + Rcap) * (per_row + extra) + bytes32(rows / cap * k::kSegRec) + rows / cap * sel_bytes;
-    };
     auto stream_bytes = [&](size_t rows, int pass) {
       return (rows + Rcap) * H * 4 + rows * E * 4 + 2 * bytes32(rows * K) + 2 * bytes32(rows) +
              extra_picks(rows) + scratch(buffers(pass)) + da8_bytes(rows, pass);
@@ -2193,8 +2200,41 @@ void Model::setup_group(const l0::Loader &loader) {
                                   available, wire_unit, bspec, group_bytes, stream_bytes);
     G = plan.rows;
   } else {
-    const size_t one = per_row * cap + per_chunk;
-    if (budget >= 4096 + one) G = std::min<size_t>(want, (budget - 4096) / one * cap);
+    size_t max_stride = 0;
+    for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
+      max_stride = std::max(max_stride, experts_->layout(m).stride);
+    const size_t tables = static_cast<size_t>(E) * 8 * ((E + 3) / 4);
+    auto cold_stream_min = [&](size_t rows) {
+      const int pr = std::min<int>(static_cast<int>(rows), pse.pass_rows);
+      const size_t fixed = (rows + Rcap) * H * 4 + rows * K * 8 + rows * 4 + rows * 4 +
+                           static_cast<size_t>(M) * E * 8 + extra_picks(rows) + tables + scratch(buffers(pr)) +
+                           da8_bytes(rows, pr) + 128 + 64 * 64;
+      const int min_b = cap > 0 ? (std::min<int>(static_cast<int>(rows), 512) / cap) * cap : 0;
+      const size_t min_slab =
+          min_b > 0 ? plan_prefill_batch(min_b, bspec.has_engram ? min_b : 0, bspec).total_bytes : size_t{0};
+      return fixed + 8u * max_stride + min_slab;
+    };
+    int best_fit = 0;
+    for (int cand = want; cand >= cap; cand -= cap) {
+      const size_t gb = group_bytes(static_cast<size_t>(cand));
+      if (gb <= budget) {
+        best_fit = cand;
+        break;
+      }
+    }
+    G = best_fit;
+    if (cold_stream_want && free_min >= 0 && G > cap && max_stride > 0) {
+      const size_t gb = group_bytes(static_cast<size_t>(G));
+      if (gb + cold_stream_min(static_cast<size_t>(G)) > available) {
+        for (int cand = (G / 2 / cap) * cap; cand >= cap; cand = (cand / 2 / cap) * cap) {
+          const size_t cgb = group_bytes(static_cast<size_t>(cand));
+          if (cgb <= budget && cgb + cold_stream_min(static_cast<size_t>(cand)) <= available) {
+            G = cand;
+            break;
+          }
+        }
+      }
+    }
   }
   if (!G) {
     ls_.prompt_group = resident && free_min < 0 ? "off (resident scratch requires a free VRAM reading)"
@@ -2219,7 +2259,7 @@ void Model::setup_group(const l0::Loader &loader) {
       return p;
     };
     auto pin = [&](size_t bytes) {
-      void *p = fab_.alloc_host(bytes);
+      void *p = fab_.alloc_host(static_cast<size_t>(c), bytes);
       std::memset(p, 0, bytes);
       P.mem.push_back(p);
       pin_bytes += c == 0 ? bytes : 0;
@@ -2234,7 +2274,7 @@ void Model::setup_group(const l0::Loader &loader) {
     if (pp_) {
       P.next_res = static_cast<bf16 *>(dev(Rd * W * 2));
       P.next_mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
-    } else if (resident) {
+    } else if (stage_eng) {
       P.eng = static_cast<bf16 *>(dev(Rd * eng_stage_row_bytes));
       const auto family = l0::query_queue_families(fab_.ze_device(static_cast<size_t>(c)));
       if (!profiling_ && !part_prof_ && family.copy >= 0 && family.copy != family.compute) {
@@ -2340,22 +2380,33 @@ void Model::setup_group(const l0::Loader &loader) {
     }
     if (!supported) {
       stream_note = "; stream off (unsupported IQ rows layout)";
-    } else if (exchange_ && !pse.xchg) {
+    } else if (exchange_ && !pse.xchg_for(cold_mxfp4)) {
       stream_note = "; stream off (the live expert exchange is on; XEN_DS_PROMPT_STREAM_XCHG=1 keeps it on)";
     } else if (sbudget > 0) {
       for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
         grp->stride = std::max(grp->stride, experts_->layout(m).stride);
       const size_t router = resident ? Rg * E * 4 : 0;
-      const int PR = resident ? plan.pass : pse.pass_rows;
-      grp->ratio = pse.ratio, grp->pass_rows = PR;
+      const int PR = resident ? plan.pass : std::min(G, pse.pass_rows);
+      grp->ratio = resident ? pse.ratio : pse.ratio_for(cold_mxfp4);
+      grp->pass_rows = PR;
       const auto z = buffers(PR);
       // At least four blobs per half. Budget the largest possible table count.
       const size_t tables = static_cast<size_t>(E) * 8 * ((E + 3) / 4);
       const size_t used = resident ? plan.stream_bytes :
-          (Rg + Rcap) * H * 4 + Rg * K * 8 + Rg * 4 + static_cast<size_t>(M) * E * 8 +
+          (Rg + Rcap) * H * 4 + Rg * K * 8 + Rg * 4 + Rg * 4 + static_cast<size_t>(M) * E * 8 +
           extra_picks(Rg) + tables + scratch(z) + da8_bytes(Rg, PR) + 128 + 64 * 64;
       const size_t ring = sbudget > used ? sbudget - used : 0;
-      const int slots = !resident && grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
+      int max_cold_layer = 0;
+      if (!resident) {
+        for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
+          max_cold_layer = std::max(max_cold_layer, E - experts_->hot_count(m));
+      }
+      const ColdStreamPlan cplan =
+          !resident ? plan_cold_stream_partition(G, cap, k::kPairRows, grp->stride, max_cold_layer, cs.top_k,
+                                                 wire_unit, ring, bspec, kPrefillWireMaxFold,
+                                                 std::min<int>(64, k::kMoeCpuMax))
+                    : ColdStreamPlan{};
+      const int slots = resident ? 0 : cplan.slots;
       if (!resident && slots < 4) {
         char b[200];
         std::snprintf(b, sizeof b, "; stream off (ring %.1f MiB < 8 blobs of %.2f MiB: raise XEN_DS_PROMPT_STREAM_MIB)", static_cast<double>(ring) / 1048576.0,
@@ -2363,7 +2414,7 @@ void Model::setup_group(const l0::Loader &loader) {
         stream_note = b;
       } else {
         grp->stream = true, grp->slots = resident ? 1 : slots, grp->pieces_max = resident ? 0 : (E + slots - 1) / slots;
-        grp->overlap = pse.overlap;
+        grp->overlap = resident ? pse.overlap : pse.overlap_for(cold_mxfp4);
         grp->rehot = exchange_ != nullptr;
         const size_t dev0 = dev_bytes;
         for (int c = 0; c < nc_; ++c) {
@@ -2378,7 +2429,7 @@ void Model::setup_group(const l0::Loader &loader) {
             return p;
           };
           auto pin = [&](size_t bytes) {
-            void *p = fab_.alloc_host(bytes);
+            void *p = fab_.alloc_host(static_cast<size_t>(c), bytes);
             P.mem.push_back(p);
             pin_bytes += c == 0 ? bytes : 0;
             return p;
@@ -2388,13 +2439,13 @@ void Model::setup_group(const l0::Loader &loader) {
           T.ids = static_cast<int32_t *>(dev(Rg * K * 4));
           T.topw = static_cast<float *>(dev(Rg * K * 4));
           T.sg = static_cast<float *>(dev(Rg * 4));
+          // The mixer finishes before CSA or the routed experts write
+          // their partials. Its per-row counters stay zero between calls.
+          T.hsc.part = T.yf;
+          T.hsc.count = static_cast<uint32_t *>(dev(Rg * 4));
+          q.memset(T.hsc.count, 0, Rg * 4);
           k::MoeRowsScratch &r = T.rsc;
           if (resident) {
-            // The mixer finishes before CSA or the routed experts write
-            // their partials. Its per-row counters stay zero between calls.
-            T.hsc.part = T.yf;
-            T.hsc.count = static_cast<uint32_t *>(dev(Rg * 4));
-            q.memset(T.hsc.count, 0, Rg * 4);
             r.logits = static_cast<float *>(dev(router));
             r.ids = T.ids, r.topw = T.topw, r.sg = T.sg;
           }
@@ -2421,7 +2472,7 @@ void Model::setup_group(const l0::Loader &loader) {
             continue;
           }
           std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E, nullptr);
-          for (int m = 0; m < M; ++m)
+          for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
             for (int e = 0; e < E; ++e)
               if (experts_->hot(m, e)) hot[static_cast<size_t>(m) * E + e] = experts_->card_blob(m, e, c);
           T.hot = static_cast<const uint8_t **>(dev(hot.size() * 8));
@@ -2438,67 +2489,74 @@ void Model::setup_group(const l0::Loader &loader) {
         size_t wire_used = 0;
         const ResidentWireSlabPlan ws_plan =
             resident ? plan_resident_wire_and_slab(G, cap, k::kPairRows, wire_unit, ring, bspec) : ResidentWireSlabPlan{};
-        if (wire_eligible) {
-          wire_used = grp->setup_wire(*this, ws_plan.wire_room);
+        const size_t want_wire_room = resident ? ws_plan.wire_room : cplan.wire_room;
+        if (wire_eligible && want_wire_room > 0) {
+          wire_used = grp->setup_wire(*this, want_wire_room);
           dev_bytes += wire_used;
         }
-        if (resident) {
-          const size_t slab_room = ring > wire_used ? ring - wire_used : 0;
-          batch_state.layout = fit_prefill_batch(G, cap, slab_room, bspec);
-          if (batch_state.layout.total_bytes > 0) {
-            for (int c = 0; c < nc_; ++c) {
-              void *p = fab_.alloc(static_cast<size_t>(c), batch_state.layout.total_bytes);
-              grp->card[c].mem.push_back(p);
-              batch_state.slab[c] = static_cast<uint8_t *>(p);
-            }
-            dev_bytes += batch_state.layout.total_bytes;
-            // Place the cross-layer 4-row CSA union cache in the unused slab tail [csa_peak_bytes .. total_bytes)
-            // for 0 B extra VRAM on TP8/PP2-Stage0, or in spare ring headroom on eng_rows==0 stages (PP2-Stage1).
-            const CsaUnionLayout u_lay = plan_csa_union_cache(G, cs.top_k, 4);
-            if (u_lay.total_bytes > 0) {
-              const size_t u_off = prefill_align256(batch_state.layout.csa_peak_bytes);
-              if (batch_state.layout.total_bytes >= u_off + u_lay.total_bytes) {
-                batch_state.union_layout = u_lay;
-                batch_state.union_aliased = true;
-                for (int c = 0; c < nc_; ++c) batch_state.union_buf[c] = batch_state.slab[c] + u_off;
-                if (u_off > batch_state.layout.idx_score_off)
-                  batch_state.layout.idx_score_bytes =
-                      std::min(batch_state.layout.idx_score_bytes, u_off - batch_state.layout.idx_score_off);
-              } else if (slab_room >= batch_state.layout.total_bytes + u_lay.total_bytes) {
-                batch_state.union_layout = u_lay;
-                batch_state.union_aliased = false;
-                for (int c = 0; c < nc_; ++c) {
-                  void *p = fab_.alloc(static_cast<size_t>(c), u_lay.total_bytes);
-                  grp->card[c].mem.push_back(p);
-                  batch_state.union_buf[c] = static_cast<uint8_t *>(p);
-                }
-                dev_bytes += u_lay.total_bytes;
+        const size_t slab_room = resident
+                                     ? (ring > wire_used ? ring - wire_used : 0)
+                                     : (ring > (wire_used + cplan.ring_bytes) ? ring - wire_used - cplan.ring_bytes : 0);
+        batch_state.layout = fit_prefill_batch(G, cap, slab_room, bspec);
+        if (batch_state.layout.total_bytes > 0) {
+          for (int c = 0; c < nc_; ++c) {
+            void *p = fab_.alloc(static_cast<size_t>(c), batch_state.layout.total_bytes);
+            grp->card[c].mem.push_back(p);
+            batch_state.slab[c] = static_cast<uint8_t *>(p);
+          }
+          dev_bytes += batch_state.layout.total_bytes;
+          // Place the cross-layer 4-row CSA union cache in the unused slab tail [csa_peak_bytes .. total_bytes)
+          // for 0 B extra VRAM on TP8/PP2-Stage0, or in spare ring headroom on eng_rows==0 stages (PP2-Stage1).
+          const CsaUnionLayout u_lay = plan_csa_union_cache(G, cs.top_k, 4);
+          if (u_lay.total_bytes > 0) {
+            const size_t u_off = prefill_align256(batch_state.layout.csa_peak_bytes);
+            if (batch_state.layout.total_bytes >= u_off + u_lay.total_bytes) {
+              batch_state.union_layout = u_lay;
+              batch_state.union_aliased = true;
+              for (int c = 0; c < nc_; ++c) batch_state.union_buf[c] = batch_state.slab[c] + u_off;
+              if (u_off > batch_state.layout.idx_score_off)
+                batch_state.layout.idx_score_bytes =
+                    std::min(batch_state.layout.idx_score_bytes, u_off - batch_state.layout.idx_score_off);
+            } else if (slab_room >= batch_state.layout.total_bytes + u_lay.total_bytes) {
+              batch_state.union_layout = u_lay;
+              batch_state.union_aliased = false;
+              for (int c = 0; c < nc_; ++c) {
+                void *p = fab_.alloc(static_cast<size_t>(c), u_lay.total_bytes);
+                grp->card[c].mem.push_back(p);
+                batch_state.union_buf[c] = static_cast<uint8_t *>(p);
               }
+              dev_bytes += u_lay.total_bytes;
             }
-            // Shared pinned host USM staging for TP-sharded CSA index scoring allgather (0 B VRAM, 0 cross-socket writes).
-            if (nc_ > 1) {
-              auto host_stage = [&](size_t bytes) {
-                void *p = fab_.alloc_host(bytes);
-                std::memset(p, 0, bytes);
-                grp->card[0].mem.push_back(p);
-                pin_bytes += bytes;
-                return static_cast<int32_t *>(p);
-              };
-              batch_state.idx_host_ids = host_stage(Rg * static_cast<size_t>(cs.top_k) * sizeof(int32_t));
-              batch_state.idx_host_n = host_stage(Rg * sizeof(int32_t));
-              if (cs.cand_src >= 0 && cfg_.needs_index_sel(cs.cand_src)) {
-                batch_state.idx_host_blocks = host_stage(Rg * static_cast<size_t>(cs.cand_blocks) * sizeof(int32_t));
-                batch_state.idx_host_nblocks = host_stage(Rg * sizeof(int32_t));
-              }
+          }
+          // Shared pinned host USM staging for TP-sharded CSA index scoring allgather (0 B VRAM, 0 cross-socket writes).
+          if (nc_ > 1) {
+            auto host_stage = [&](size_t bytes) {
+              void *p = fab_.alloc_host(bytes);
+              std::memset(p, 0, bytes);
+              grp->card[0].mem.push_back(p);
+              pin_bytes += bytes;
+              return static_cast<int32_t *>(p);
+            };
+            batch_state.idx_host_ids = host_stage(Rg * static_cast<size_t>(cs.top_k) * sizeof(int32_t));
+            batch_state.idx_host_n = host_stage(Rg * sizeof(int32_t));
+            if (cs.cand_src >= 0 && cfg_.needs_index_sel(cs.cand_src)) {
+              batch_state.idx_host_blocks = host_stage(Rg * static_cast<size_t>(cs.cand_blocks) * sizeof(int32_t));
+              batch_state.idx_host_nblocks = host_stage(Rg * sizeof(int32_t));
             }
           }
         }
         gst_.ring_bytes = 2 * static_cast<size_t>(slots) * grp->stride;
-        char b[520];
-        std::snprintf(b, sizeof b, "; stream on: ring 2 x %d blobs of %.2f MiB per card (%.1f MiB; stream VRAM %.1f MiB of the %.2f GiB kept from the hot set), pass %d rows (%s), copies on the %s, "
-                      "a layer streams when its cold pairs >= %.1f x its cold experts%s", slots, static_cast<double>(grp->stride) / 1048576.0,
-                      static_cast<double>(gst_.ring_bytes) / 1048576.0, static_cast<double>(dev_bytes - dev0) / 1048576.0, static_cast<double>(stream_reserve_) / 1073741824.0, PR,
-                      use_experts ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio,
+        char b[640];
+        std::snprintf(b, sizeof b,
+                      "; stream on: ring 2 x %d blobs of %.2f MiB per card (%.1f MiB; stream VRAM %.1f MiB of the %.2f GiB kept from the hot set), "
+                      "pass %d rows (%s), csa batch %d, engram batch %d, reduction capacity %d rows, copies on the %s, "
+                      "a layer streams when its cold pairs >= %.1f x its cold experts%s",
+                      slots, static_cast<double>(grp->stride) / 1048576.0,
+                      static_cast<double>(gst_.ring_bytes) / 1048576.0, static_cast<double>(dev_bytes - dev0) / 1048576.0,
+                      static_cast<double>(stream_reserve_) / 1073741824.0, PR,
+                      use_experts ? "expert passes" : "row passes", batch_state.layout.csa_rows,
+                      batch_state.layout.eng_rows, grp->fold * k::kPairRows,
+                      grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio,
                       grp->rehot ? ", hot tables rebuilt at each group call (live exchange)" : "");
         stream_note = resident ? "; stream on (resident experts, grouped XMX), pass " + std::to_string(PR) +
                                  " rows, csa batch " + std::to_string(batch_state.layout.csa_rows) +
@@ -2572,6 +2630,12 @@ void Model::stream_layer(int m, int n) {
   Sets &S = *sets_;
   const int E = cfg_.experts, slots = G.slots;
   const size_t stride = G.stride;
+  int row0 = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_batch_mu);
+    if (auto it = g_batch_state.find(&G); it != g_batch_state.end()) row0 = it->second.stream_row0;
+  }
+  const size_t row_off = static_cast<size_t>(row0) * static_cast<size_t>(cfg_.hidden);
   using clk = std::chrono::steady_clock;
   auto wait_ev = [&](sycl::event &e) {
     const auto end = clk::now() + std::chrono::milliseconds(kGroupWaitMs);
@@ -2597,12 +2661,10 @@ void Model::stream_layer(int m, int n) {
     const auto shape = S.moe.shape_of(c);
     k::MoeWeights w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
     w.blobs = T.hot + static_cast<size_t>(m) * E, w.cold = nullptr;
-    if (!cpu_on_) {
-      k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, nullptr);
-      shared_expert_add_subpass(q, shape, n, G.card[c].x, w, T.rsc, T.sg, T.yf, kPrefillSharedMaxBatch);
-    } else {
-      k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
-    }
+    const bf16 *x_in = G.card[c].x + row_off;
+    float *yf_out = T.yf + row_off;
+    k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), x_in, T.ids, T.topw, w, T.rsc, yf_out, false, nullptr);
+    shared_expert_add_subpass(q, shape, n, x_in, w, T.rsc, T.sg, yf_out, kPrefillSharedMaxBatch);
   }
   // piece k's table (pinned host): each of its experts -> its blob in VRAM half k & 1
   auto piece_tab = [&](int c, int k) {
@@ -2625,7 +2687,8 @@ void Model::stream_layer(int m, int n) {
     q.memcpy(T.tab + static_cast<size_t>(k) * E, tab, static_cast<size_t>(E) * 8);
     k::MoeWeights w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
     w.blobs = T.tab + static_cast<size_t>(k) * E, w.cold = nullptr;
-    k::moe_rows_picks(q, S.moe.shape_of(c), n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, true);
+    k::moe_rows_picks(q, S.moe.shape_of(c), n, std::min(n, G.pass_rows), G.card[c].x + row_off, T.ids, T.topw, w,
+                      T.rsc, T.yf + row_off, true);
     if (c == 0) gst_.streamed += static_cast<uint64_t>(piece_n(c, k)), gst_.stream_bytes += static_cast<uint64_t>(piece_n(c, k)) * stride;
   };
   if (G.overlap) {
@@ -2760,9 +2823,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   // no tick. (The exchange and the overlap mode also share Fabric::copy: wait_copy waits for a batch in flight.)
   if (G.stream && G.rehot) {
     const int E = cfg_.experts, M = cfg_.moe_layers();
-    std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E);
+    std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E, nullptr);
     for (int c = 0; c < nc_; ++c) {
-      for (int m = 0; m < M; ++m)
+      for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
         for (int e = 0; e < E; ++e) hot[static_cast<size_t>(m) * E + e] = experts_->hot(m, e) ? experts_->card_blob(m, e, c) : nullptr;
       sycl::event ev = fab_.compute(static_cast<size_t>(c)).memcpy(G.st[c].hot, hot.data(), hot.size() * 8);
       const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGroupWaitMs);
@@ -2929,14 +2992,18 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   }
   uint64_t cold_pairs = 0;
   double ta = 0, tp = 0, tb = 0;
-  // Only cold placements need the host to consume per-layer mailboxes.
-  // Keep the conservative checks for explicit probe profiling and non-hybrid TP8.
-  const bool resident = !cpu_on_ && (opt_.pp2_tp4 || (nc_ == 8 && cards_[0]->pw.quad.dma.on())) &&
-                        !profiling_ && !part_prof_;
-  const int chk = env_int("XEN_DS_GROUP_CHECK", resident ? 0 : nc_ >= 4 ? 2 : 1);
-  const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !resident && nc_ >= 4 ? 1 : 0) != 0;
-  const bool parallel = resident && NC > 1 && chk == 0 && !drain_b && cap == k::row_shape(cap) &&
+  // Both resident packs and cold streaming packs (with G.stream + T.yf + T.hsc) use batched CSA,
+  // batched Engram, PromptSkipPlan, and folded wire reductions; keep conservative checks for probe profiling.
+  const bool fast_hw = (opt_.pp2_tp4 || (nc_ == 8 && cards_[0]->pw.quad.dma.on())) &&
+                       !profiling_ && !part_prof_;
+  const bool resident = !cpu_on_ && fast_hw;
+  const bool cold_fast = cpu_on_ && fast_hw && G.stream && G.st[0].yf != nullptr && G.st[0].hsc.count != nullptr;
+  const int chk = env_int("XEN_DS_GROUP_CHECK", (resident || cold_fast) ? 0 : nc_ >= 4 ? 2 : 1);
+  const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !(resident || cold_fast) && nc_ >= 4 ? 1 : 0) != 0;
+  const bool parallel = (resident || cold_fast) && NC > 1 && chk == 0 && !drain_b &&
+                        cap == k::row_shape(cap) && cap >= k::kStepRows32 &&
                         !(kv_tier_ && kv_tier_->has_cold_pages());
+  bool serve_armed = false;
   GroupBatchState *bstate = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_batch_mu);
@@ -3564,9 +3631,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       if (prep0 >= n) break;
       const int active_out = n - out0;
       const auto active_sum = active_out > 0 ? PromptSum::plan(active_out, G.fold) : PromptSum{1, 0, 0};
+      const int active_chunks = active_out > 0 ? (active_out + cap - 1) / cap : 0;
       // Submit both passes on one thread per card. Batched CSA processes up to 1,024 rows per chunk without
       // 32-row weight reloads, shards index scoring across TP ranks, caches sorted 4-row unions across layers,
-      // and Layer-20 Prompt-Skip trims trailing work outside the exact causal cone.
+      // and Layer-20 Prompt-Skip trims trailing work outside the exact causal cone (resident and cold streaming).
       CardBarrier idx_barrier(nc_);
       each_card(nc_, [&](int c) {
         try {
@@ -3644,30 +3712,144 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         const auto &w = S.moe.w[c][m];
         const auto shape = S.moe.shape_of(c);
         const bf16 *x_out = G.card[c].x + static_cast<size_t>(out0) * H;
-        k::moe_rows_route(q, shape, 0, active_out, x_out, w, T.rsc, false);
-        const auto stream = std::chrono::steady_clock::now();
-        k::moe_rows_picks(q, shape, active_out, std::min(active_out, G.pass_rows), x_out, T.ids, T.topw, w, T.rsc,
-                          T.yf + static_cast<size_t>(out0) * H, false, nullptr);
-        shared_expert_add_subpass(q, shape, active_out, x_out, w, T.rsc, T.sg,
-                                  T.yf + static_cast<size_t>(out0) * H, kPrefillSharedMaxBatch);
-        if (c == 0) pf_mark(kPfMoe);
-        const auto pass_b = std::chrono::steady_clock::now();
-        reduce(1);
-        if (c == 0) pf_mark(kPfWire);
-        if (c == 0) {
-          ta += std::chrono::duration<double, std::milli>(stream - t0).count();
-          const double ms = std::chrono::duration<double, std::milli>(pass_b - stream).count();
-          gst_.stream_ms += ms;
-          tp += ms;
-          tb += ms_since(pass_b);
+        if (!cpu_on_) {
+          k::moe_rows_route(q, shape, 0, active_out, x_out, w, T.rsc, false);
+          const auto stream = std::chrono::steady_clock::now();
+          k::moe_rows_picks(q, shape, active_out, std::min(active_out, G.pass_rows), x_out, T.ids, T.topw, w, T.rsc,
+                            T.yf + static_cast<size_t>(out0) * H, false, nullptr);
+          shared_expert_add_subpass(q, shape, active_out, x_out, w, T.rsc, T.sg,
+                                    T.yf + static_cast<size_t>(out0) * H, kPrefillSharedMaxBatch);
+          if (c == 0) pf_mark(kPfMoe);
+          const auto pass_b = std::chrono::steady_clock::now();
+          reduce(1);
+          if (c == 0) pf_mark(kPfWire);
+          if (c == 0) {
+            ta += std::chrono::duration<double, std::milli>(stream - t0).count();
+            const double ms = std::chrono::duration<double, std::milli>(pass_b - stream).count();
+            gst_.stream_ms += ms;
+            tp += ms;
+            tb += ms_since(pass_b);
+          }
+        } else {
+          Card &K = *cards_[static_cast<size_t>(c)];
+          k::MoeScratch sc = K.msc;
+          sc.hits = nullptr;
+          for (int ach = 0; ach < active_chunks; ++ach) {
+            const int r_off = ach * cap;
+            const int rows = std::min(cap, active_out - r_off);
+            k::MoeCpuLink lk = cpu_link_[c];
+            lk.mail = G.card[c].mail + ach;
+            lk.x = G.card[c].xh + static_cast<size_t>(ach) * k::kMoeCpuRows * H;
+            lk.state = G.card[c].state;
+            k::moe_route_group(q, shape, rows, x_out + static_cast<size_t>(r_off) * H, w, sc, lk);
+            k::moe_route_picks(q, shape, sc.route, rows, T.ids + static_cast<size_t>(r_off) * cfg_.topk,
+                               T.topw + static_cast<size_t>(r_off) * cfg_.topk, T.sg + r_off);
+          }
+          if (c == 0) pf_mark(kPfMoe);
         }
         } catch (...) {
           idx_barrier.abort();
           throw;
         }
       });
-      ++gst_.stream_layers;
+      if (!cpu_on_) {
+        ++gst_.stream_layers;
+        if (active_out <= 0) break;
+        continue;
+      }
       if (active_out <= 0) break;
+      head_->wait();  // host needs the completed Pass A cold expert mailboxes
+      ta += ms_since(t0);
+      t0 = std::chrono::steady_clock::now();
+      uint64_t pairs0 = 0;
+      {
+        const k::MoeCpuMail *mails = G.card[0].mail;
+        for (int ach = 0; ach < active_chunks; ++ach) {
+          const k::MoeCpuMail &ml = mails[ach];
+          const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
+          for (int i = 0; i < nm; ++i)
+            if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m)
+              pairs0 += static_cast<uint64_t>(__builtin_popcountll(static_cast<uint64_t>(ml.mask[i])));
+        }
+      }
+      cold_pairs += pairs0;
+      for (int c = 0; c < nc_; ++c) {
+        auto &cold = G.st[c].cold;
+        cold.clear();
+        for (int ach = 0; ach < active_chunks; ++ach) {
+          const k::MoeCpuMail &ml = G.card[c].mail[ach];
+          const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
+          for (int i = 0; i < nm; ++i)
+            if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m &&
+                std::find(cold.begin(), cold.end(), ml.blob[i]) == cold.end())
+              cold.push_back(ml.blob[i]);
+        }
+      }
+      if (((nc_ == 8 || opt_.pp2_tp4) && G.st[0].cold.empty()) ||
+          (!G.st[0].cold.empty() && static_cast<double>(pairs0) >= G.ratio * static_cast<double>(G.st[0].cold.size()))) {
+        const auto tsl = std::chrono::steady_clock::now();
+        if (bstate) bstate->stream_row0 = out0;
+        try {
+          stream_layer(m, active_out);
+        } catch (...) {
+          if (bstate) bstate->stream_row0 = 0;
+          throw;
+        }
+        if (bstate) bstate->stream_row0 = 0;
+        pf_mark(kPfMoe);
+        gst_.stream_ms += ms_since(tsl);
+        tp += ms_since(t0);
+        t0 = std::chrono::steady_clock::now();
+        each_card(nc_, [&](int c) {
+          auto &q = fab_.compute(c);
+          auto &T = G.st[c];
+          auto wire = active_sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
+          const int width = active_sum.fold * H;
+          float *src_base = T.yf + static_cast<size_t>(out0) * H;
+          bf16 *dst_base = G.card[c].y + static_cast<size_t>(out0) * H;
+          for (int i = 0; i < active_sum.calls; ++i) {
+            const size_t off = static_cast<size_t>(active_sum.start(i)) * width;
+            const int parity = active_sum.slot(pair_parity_, 1, i);
+            if (active_sum.fold > 1) wire.quad.dma.live_tokens = active_sum.call_tokens(i, active_out);
+            k::pair_reduce(q, active_sum.start(i + 1) - active_sum.start(i), width, src_base + off, &wire, parity, dst_base + off);
+          }
+        });
+        pf_mark(kPfWire);
+        tb += ms_since(t0);
+        ++gst_.stream_layers;
+        continue;
+      }
+      ++gst_.pool_layers;
+      for (int c = 0; c < nc_; ++c) G.pool[c].chunks = active_chunks;
+      each_card(nc_, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
+      for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(&G.pool[c]);
+      serve_armed = true;
+      tp += ms_since(t0);
+      t0 = std::chrono::steady_clock::now();
+      for (int ach = 0; ach < active_chunks; ++ach) {
+        const int r_off = ach * cap;
+        const int rows = std::min(cap, active_out - r_off);
+        const size_t abs_off = static_cast<size_t>(out0 + r_off) * H;
+        for (int c = 0; c < nc_; ++c) {
+          auto &q = fab_.compute(static_cast<size_t>(c));
+          Card &K = *cards_[static_cast<size_t>(c)];
+          k::MoeScratch sc = K.msc;
+          sc.route = K.msc.route + m;
+          sc.hits = nullptr;
+          k::moe_decode(q, S.moe.shape_of(c), rows, G.card[c].x + abs_off,
+                        S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_,
+                        G.card[c].y + abs_off, 0, 0, &cpu_link_[c]);
+        }
+        moe_parity_ ^= 1;
+      }
+      pf_mark(kPfMoe);
+      // Drain Pass B and disarm serve_group before the next layer or Stage 0 exit can overwrite G.pool or start_fill.
+      head_->wait();
+      for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
+      serve_armed = false;
+      cpu_timeout_check();
+      pair_parity_ ^= (active_sum.calls & 1);
+      tb += ms_since(t0);
       continue;
     }
     const auto &cs = S.csa.shape;
@@ -3736,7 +3918,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         const k::MoeCpuMail &ml = mails[ch];
         const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
         for (int i = 0; i < nm; ++i)
-          if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m) pairs0 += static_cast<uint64_t>(__builtin_popcount(ml.mask[i]));
+          if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m)
+            pairs0 += static_cast<uint64_t>(__builtin_popcountll(static_cast<uint64_t>(ml.mask[i])));
       }
     }
     cold_pairs += pairs0;
@@ -3753,7 +3936,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m && std::find(cold.begin(), cold.end(), ml.blob[i]) == cold.end()) cold.push_back(ml.blob[i]);
         }
       }
-      if (!cpu_on_ || (nc_ == 8 && G.st[0].cold.empty()) ||
+      if (!cpu_on_ || ((nc_ == 8 || opt_.pp2_tp4) && G.st[0].cold.empty()) ||
           (!G.st[0].cold.empty() && static_cast<double>(pairs0) >= G.ratio * static_cast<double>(G.st[0].cold.size()))) {
         const auto tsl = std::chrono::steady_clock::now();
         stream_layer(m, n);
@@ -3774,8 +3957,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       }
       ++gst_.pool_layers;
     }
+    for (int c = 0; c < nc_; ++c) G.pool[c].chunks = NC;
     each_card(nc_, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(&G.pool[c]);  // pass A is done: no request is in flight
+    serve_armed = true;
     tp += ms_since(t0);
     // pass B
     t0 = std::chrono::steady_clock::now();
@@ -3794,6 +3979,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     }
     pf_mark(kPfMoe);
     finish_b(l);
+    if (chk > 1 || drain_b) {
+      for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
+      serve_armed = false;
+      cpu_timeout_check();
+    }
     tb += ms_since(t0);
   }
   // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post (as submit_step)
@@ -3807,6 +3997,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     for (int c = 0; c < nc_; ++c)
       k::mhc_post(fab_.compute(c), hs, n, res_of(c, 0), y_of(c, 0), mix_of(c, 0));
     pf_mark(kPfMhc);
+    if (serve_armed) {
+      if (check_queues(false)) wire_check("stage 0 prompt group");
+      for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
+      serve_armed = false;
+      cpu_timeout_check();
+    }
   } else if (skip_head) {
     // No vocab or pick for an interior group or Prompt-Skip interior chunk. Retire its input buffers.
     if (check_queues(false)) wire_check("intermediate prompt group");

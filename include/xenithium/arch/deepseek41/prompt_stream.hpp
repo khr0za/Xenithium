@@ -1,16 +1,18 @@
 // Xenithium · deepseek41: the switches and planners of the prompt group's stream path (model_group.cpp).
-//   XEN_DS_PROMPT_STREAM            unset: on by default for fully resident PP2/TP8 when free VRAM allows, off for
-//                                   cold-tier loads (no hot-set VRAM reserved). 1: also enables cold expert ring
-//                                   streaming (moe_rows_picks). 0: disables both resident and cold streaming.
-//   XEN_DS_PROMPT_STREAM_MIB        VRAM per card for the ring and the stream's buffers (default 1536); taken out of the
-//                                   hot-set budget at load when XEN_DS_PROMPT_STREAM=1
+//   XEN_DS_PROMPT_STREAM            unset: on by default for resident PP2/TP8 and cold MXFP4 PP2/TP8 when VRAM
+//                                   allows, off for other cold-tier loads (no hot-set VRAM reserved). 1: also enables
+//                                   cold expert ring streaming (moe_rows_picks). 0: disables streaming.
+//   XEN_DS_PROMPT_STREAM_MIB        VRAM per card for the ring and the stream's buffers (default 1536, or 1024 for
+//                                   auto cold MXFP4); taken out of the hot-set budget at load when cold streaming is on
 //   XEN_DS_PROMPT_STREAM_EXPERTS    expert passes (one sort of a call's picks), else row passes; defaults on for
-//                                   resident grouped XMX unless explicitly set to 0
-//   XEN_DS_PROMPT_STREAM_OVERLAP=1  the ring copies on the copy engine, else on the compute queue
+//                                   resident grouped XMX and cold MXFP4 streaming unless explicitly set to 0
+//   XEN_DS_PROMPT_STREAM_OVERLAP=1  the ring copies on the copy engine, else on the compute queue (defaults on for
+//                                   cold MXFP4 streaming unless explicitly set to 0)
 //   XEN_DS_PROMPT_STREAM_XCHG=1     the stream path stays on with the live expert exchange (the hot tables are rebuilt at
-//                                   each group call); without it the exchange turns the stream path off
+//                                   each group call); defaults on for cold MXFP4 streaming unless explicitly set to 0
 //   XEN_DS_PROMPT_STREAM_PASS       rows per pass (default 512, at least 32)
-//   XEN_DS_PROMPT_STREAM_RATIO      a layer streams when its cold pairs >= RATIO x its cold experts (default 12)
+//   XEN_DS_PROMPT_STREAM_RATIO      a layer streams when its cold pairs >= RATIO x its cold experts (default 12, or 3
+//                                   for auto cold MXFP4 unless explicitly set)
 #pragma once
 
 #include <algorithm>
@@ -211,6 +213,27 @@ inline constexpr int pp2_prompt_microbatch(int n, int group_rows, int step_cap =
   return cap;
 }
 
+// Cold PP2 prompt pipeline microbatch sizing: 512 rows for prompts <= 2,048 tokens and 1,024 rows for
+// 4K-16K prompts, halving cold expert PCIe/DDR4 re-reads on 4K-16K while keeping the 2-stage bubble at 5.9% on 16K.
+inline constexpr int kPp2ColdShortMicrobatch = 512;
+inline constexpr int kPp2ColdLongMicrobatch = 1024;
+
+inline constexpr int pp2_cold_prompt_microbatch(int n, int group_rows, int step_cap = 32) {
+  if (group_rows <= 0) return 0;
+  const int target = n <= kPp2ShortMaxTokens ? kPp2ColdShortMicrobatch : kPp2ColdLongMicrobatch;
+  const int cap = std::min(group_rows, target);
+  if (step_cap > 0 && cap >= step_cap) return (cap / step_cap) * step_cap;
+  return cap;
+}
+
+// Effective VRAM floor for cold prompt-group allocation when XEN_DS_PROMPT_GROUP_FLOOR_GIB is unset.
+// Honors explicit env overrides; otherwise keeps min(3.0, max(0.5, reserve_gib - 0.5)) GiB untouched so
+// --reserve 2.0/2.5 cold loads retain >= 1.5/2.0 GiB free while unlocking the prompt group + stream ring.
+inline double cold_prompt_floor_gib(double reserve_gib, bool floor_explicit, double explicit_floor_gib) {
+  if (floor_explicit) return std::max(0.0, explicit_floor_gib);
+  return std::min(3.0, std::max(0.5, reserve_gib - 0.5));
+}
+
 // Balanced segment split for PP2 Two-Batch Overlap (TBO) over a multi-slot BatchWindow.
 // Never splits a slot's segment and preserves exact row ordering: returns split in [1, n_segs - 1]
 // minimizing max(left_rows, right_rows) (tie-breaking on smaller imbalance, then left >= right).
@@ -279,6 +302,60 @@ inline ResidentWireSlabPlan plan_resident_wire_and_slab(int group_rows, int step
   const size_t raw_wire = ring_bytes > out.slab.total_bytes ? ring_bytes - out.slab.total_bytes : 0u;
   const size_t max_wire = static_cast<size_t>(want_fold) * wire_unit_bytes;
   out.wire_room = std::min(raw_wire, max_wire);
+  return out;
+}
+
+struct ColdStreamPlan {
+  int slots = 0;
+  size_t ring_bytes = 0;
+  size_t wire_room = 0;
+  size_t union_extra_bytes = 0;
+  PrefillBatchLayout slab;
+  CsaUnionLayout union_layout;
+  bool union_aliased = false;
+};
+
+// Partition cold stream VRAM (`rem_bytes` = stream budget minus fixed stream scratch) among the
+// double-buffered expert ring, shared batched CSA/Engram slab (+ 4-row union cache), and folded wire buffers.
+// Always satisfies ring_bytes + wire_room + slab.total_bytes + union_extra_bytes <= rem_bytes.
+inline ColdStreamPlan plan_cold_stream_partition(int group_rows, int step, int pair_rows, size_t stride,
+                                                 int max_cold, int top_k, size_t wire_unit_bytes, size_t rem_bytes,
+                                                 const PrefillBatchSpec &sp, int max_fold = kPrefillWireMaxFold,
+                                                 int max_ring_slots = 64) {
+  ColdStreamPlan out;
+  if (stride == 0 || rem_bytes < 8u * stride) return out;
+  const int slot_cap = std::max(4, std::min(max_ring_slots, max_cold > 0 ? max_cold : max_ring_slots));
+  const int base_slots = std::min(slot_cap, 16);
+  const size_t min_ring = (2u * static_cast<size_t>(base_slots) * stride <= rem_bytes)
+                              ? (2u * static_cast<size_t>(base_slots) * stride)
+                              : (8u * stride);
+  const size_t non_ring_room = rem_bytes - min_ring;
+  ResidentWireSlabPlan ws =
+      plan_resident_wire_and_slab(group_rows, step, pair_rows, wire_unit_bytes, non_ring_room, sp, max_fold);
+  out.slab = ws.slab;
+  if (out.slab.total_bytes > 0) {
+    const CsaUnionLayout u_lay = plan_csa_union_cache(group_rows, top_k, 4);
+    if (u_lay.total_bytes > 0) {
+      const size_t u_off = prefill_align256(out.slab.csa_peak_bytes);
+      if (out.slab.total_bytes >= u_off + u_lay.total_bytes) {
+        out.union_layout = u_lay;
+        out.union_aliased = true;
+      } else if (non_ring_room >= out.slab.total_bytes + u_lay.total_bytes) {
+        out.union_layout = u_lay;
+        out.union_aliased = false;
+        out.union_extra_bytes = u_lay.total_bytes;
+        const size_t raw_wire = non_ring_room - out.slab.total_bytes - out.union_extra_bytes;
+        ws.wire_room = std::min(ws.wire_room, raw_wire);
+      }
+    }
+  }
+  const int fold_est =
+      (wire_unit_bytes > 0 && ws.wire_room >= 2u * wire_unit_bytes) ? static_cast<int>(ws.wire_room / wire_unit_bytes) : 0;
+  out.wire_room = static_cast<size_t>(fold_est) * wire_unit_bytes;
+  const size_t non_ring_used = out.slab.total_bytes + out.union_extra_bytes + out.wire_room;
+  const size_t ring_room = rem_bytes > non_ring_used ? (rem_bytes - non_ring_used) : 0u;
+  out.slots = std::min(slot_cap, static_cast<int>(ring_room / (2u * stride)));
+  out.ring_bytes = 2u * static_cast<size_t>(out.slots) * stride;
   return out;
 }
 
@@ -394,9 +471,15 @@ struct PromptSkipPlan {
 };
 
 struct PromptStreamEnv {
+  static constexpr int64_t kColdMxfp4DefaultReserveMiB = 1024;
+  static constexpr double kColdMxfp4DefaultRatio = 3.0;
   bool on = false, experts = false, overlap = false, xchg = false;
   bool auto_resident = false;
   bool experts_explicit = false;
+  bool overlap_explicit = false;
+  bool xchg_explicit = false;
+  bool mib_explicit = false;
+  bool ratio_explicit = false;
   int pass_rows = 512;
   double ratio = 12.0;
   int64_t mib = 1536;
@@ -404,10 +487,32 @@ struct PromptStreamEnv {
   int64_t reserve_bytes() const { return on ? mib << 20 : 0; }
   // Effective stream enable: explicit on, or default-on when resident VRAM allows (XEN_DS_PROMPT_STREAM unset).
   bool enabled(bool resident_vram) const { return on || (auto_resident && resident_vram); }
+  // Stream enable including default-on cold MXFP4 streaming (XEN_DS_PROMPT_STREAM unset).
+  bool enabled_for(bool resident_vram, bool cold_mxfp4) const {
+    return on || (auto_resident && (resident_vram || cold_mxfp4));
+  }
   // Stream scratch budget cap when enabled (explicit or auto-resident).
   size_t stream_cap_bytes(bool resident_vram) const { return enabled(resident_vram) ? static_cast<size_t>(mib) << 20 : 0; }
   // Expert passes default on for resident grouped XMX unless explicitly disabled with XEN_DS_PROMPT_STREAM_EXPERTS=0.
   bool experts_for(bool resident_vram) const { return experts || (resident_vram && !experts_explicit); }
+  bool experts_for(bool resident_vram, bool cold_mxfp4) const {
+    return experts || ((resident_vram || cold_mxfp4) && !experts_explicit);
+  }
+  // Copy-engine overlap, live-exchange rehot, and layer stream ratio default on/tuned for cold MXFP4 unless overridden.
+  bool overlap_for(bool cold_mxfp4) const { return overlap || (cold_mxfp4 && !overlap_explicit); }
+  bool xchg_for(bool cold_mxfp4) const { return xchg || (cold_mxfp4 && !xchg_explicit); }
+  double ratio_for(bool cold_mxfp4) const { return (cold_mxfp4 && !ratio_explicit) ? kColdMxfp4DefaultRatio : ratio; }
+  // Cold-tier stream reservation out of hot_budget: full mib on explicit =1, or 1 GiB (capped at 25% of hot_budget)
+  // for auto cold MXFP4 loads. Never reserves from resident loads.
+  int64_t cold_reserve_bytes(bool cold_mxfp4, int64_t hot_budget) const {
+    if (hot_budget <= 0) return 0;
+    if (on) return std::min<int64_t>(hot_budget, reserve_bytes());
+    if (auto_resident && cold_mxfp4) {
+      const int64_t want = (mib_explicit ? mib : kColdMxfp4DefaultReserveMiB) << 20;
+      return std::min<int64_t>(want, hot_budget / 4);
+    }
+    return 0;
+  }
 };
 
 inline PromptStreamEnv prompt_stream_env() {
@@ -418,11 +523,15 @@ inline PromptStreamEnv prompt_stream_env() {
   e.auto_resident = !stream_set;
   e.experts_explicit = util::env_set("XEN_DS_PROMPT_STREAM_EXPERTS");
   e.experts = num("XEN_DS_PROMPT_STREAM_EXPERTS", 0) != 0;
+  e.overlap_explicit = util::env_set("XEN_DS_PROMPT_STREAM_OVERLAP");
   e.overlap = num("XEN_DS_PROMPT_STREAM_OVERLAP", 0) != 0;
+  e.xchg_explicit = util::env_set("XEN_DS_PROMPT_STREAM_XCHG");
   e.xchg = num("XEN_DS_PROMPT_STREAM_XCHG", 0) != 0;
   const double pr = num("XEN_DS_PROMPT_STREAM_PASS", 512);
   e.pass_rows = pr < 32 ? 32 : static_cast<int>(pr);
+  e.ratio_explicit = util::env_set("XEN_DS_PROMPT_STREAM_RATIO");
   e.ratio = num("XEN_DS_PROMPT_STREAM_RATIO", 12.0);
+  e.mib_explicit = util::env_set("XEN_DS_PROMPT_STREAM_MIB");
   const double mb = num("XEN_DS_PROMPT_STREAM_MIB", 1536);
   e.mib = mb < 64 ? 64 : static_cast<int64_t>(mb);
   return e;
