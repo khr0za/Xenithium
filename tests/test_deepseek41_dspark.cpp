@@ -235,7 +235,7 @@ static void check_linear() {
   }
   m::gguf_dequant_row(m::GgmlType::q8_0, q8, qref, cols);
   m::gguf_dequant_row(m::GgmlType::mxfp4, mx, mref, cols);
-  for (int batch : {1, 4, 8, 15, 16, 32}) {
+  for (int batch : {1, 4, 5, 8, 11, 15, 16, 32}) {
     auto check_routes = [](int rows, int width, auto index) {
       std::vector<uint8_t> seen(rows * width);
       for (int i = 0; i < rows * width; ++i)

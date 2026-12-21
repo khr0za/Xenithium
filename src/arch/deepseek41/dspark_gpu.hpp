@@ -14,12 +14,14 @@ class DSparkGpu {
   DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool graphs, int slots);
   ~DSparkGpu();
   void reset(int slot) { end_[slot] = 0; }
+  int committed(int slot) const { return end_[slot]; }
+  void accept_leaf(int slot, int from, int to);
   void prompt_slot(int slot) { prompt_slot_ = slot; }
   void capture(int card, int tap, int rows, int pos, const int32_t *seg, const sycl::ext::oneapi::bfloat16 *res,
                int seg_rows = 0);
   bool submit(Head &head, const std::array<const kernels::PairWire *, 8> &wires, const int64_t *positions,
               const int *slots, const int32_t *anchors, int count, int depth);
-  void result(DraftRow *out, const int *slots, int count, int depth) const;
+  bool result(DraftRow *out, const int *slots, int count, int depth) const;
 
  private:
   struct Card;

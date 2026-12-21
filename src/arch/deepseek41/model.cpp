@@ -189,7 +189,7 @@ struct Model::StepGraph {
   };
   StepGraphKey current{};
   // A chain and a batch with the same row count use different CSA indexing.
-  std::array<Bucket, StepGraphKey::buckets> cache;
+  std::array<Bucket, 2 * StepGraphKey::buckets> cache;
 
   static void snapshot(Model &m, bool pick);
   static uint32_t finish(Model &m, bool pick);
@@ -331,7 +331,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     const int64_t rows = (cap_ / cfg_.ratios[static_cast<size_t>(l)] + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
     max_rows_all = std::max(max_rows_all, static_cast<int>(rows));
   }
-  const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage), NS = static_cast<size_t>(slots_);
+  const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage), NS = static_cast<size_t>(slots_) + int(opt.tree);
   static_assert(k::kCsaRing == kSlotRing && k::kCsaPage == kSlotPage && k::kCsaOpen == kSlotOpen, "slot_state_bytes counts the kernels' state sizes");
   ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cap_));
   for (int c = 0; c < nc_; ++c) {
@@ -393,7 +393,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
         if (ratio > 1) kv.open = static_cast<float *>(dev(NS * static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat * 4));
         kv.pages = K.pages;
         kv.max_rows = static_cast<int>(rows);
-        kv.slot_pages = slots_ > 1 ? static_cast<int>(pg) : 0;
+        kv.slot_pages = NS > 1 ? static_cast<int>(pg) : 0;
       }
       for (int l : cfg_.index_sources) {
         if (!cfg_.owns(l)) continue;
@@ -603,7 +603,11 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
 }
 
 void Model::drain() {
-  if (pp_) pp_->encoder.drain();
+  if (pp_) {
+    pp_->carry = {};
+    pp_->preview = {};
+    pp_->encoder.drain();
+  }
   fab_.drain();
 }
 
@@ -726,9 +730,12 @@ void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   if (pp_) {
+    pp_->carry = {};
+    pp_->preview = {};
     pp_->encoder.begin_sequence(slot);
     pp_->prefix.clear();
   }
+  if (slot == tree_slot_) tree_slot_ = -1;
   if (hattn_) hattn_->reset();
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(slot);
@@ -794,7 +801,7 @@ int Model::verify_rows_cap(int width) const {
 
 void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot) {
   if (slots.empty() || slots.size() > size_t(slots_) || rows_per_slot < 1 ||
-      rows_per_slot > 1 + draft_depth() || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
+      rows_per_slot > 1 + draft_depth() + int(tree_enabled()) || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
     throw std::invalid_argument("DSpark: invalid verification batch");
   if (slots.size() == 1) return step(tokens, rows_per_slot, slots.front());
   uint32_t seen = 0;
@@ -806,6 +813,84 @@ void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, i
   const int rows = static_cast<int>(slots.size()) * rows_per_slot;
   if (pp_) return pipeline_step(tokens, rows, slots.data(), rows_per_slot);
   run_step(tokens, rows, slots.data(), rows_per_slot);
+}
+
+// The shadow slot keeps the unchanged compressed prefix between
+// verifications. Only the newly committed compressed rows need a copy.
+// The small circular windows and open blocks can wrap independently.
+void Model::copy_tree_state(int from, int to, int64_t start, int64_t end) {
+  if (start >= end) return;
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(c);
+    auto &card = *cards_[c];
+    auto copy = [&](auto *base, size_t stride, size_t first, size_t n) {
+      if (n) q.memcpy(base + to * stride + first, base + from * stride + first, n * sizeof(*base));
+    };
+    auto ring = [&](auto *data, size_t rows, size_t width, size_t begin, size_t stop) {
+      const size_t count = std::min(rows, stop - begin);
+      const size_t at = count == rows ? 0 : begin % rows;
+      const size_t first = std::min(count, rows - at);
+      copy(data, rows * width, at * width, first * width);
+      copy(data, rows * width, 0, (count - first) * width);
+    };
+    for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l)
+      ring(card.win[l].rows, k::kCsaRing, k::kCsaLat, start, end);
+    for (int l : cfg_.kv_sources) {
+      if (!cfg_.owns(l)) continue;
+      const auto &kv = card.kv[l];
+      const size_t first = start / cfg_.ratios[l], n = end / cfg_.ratios[l] - first;
+      auto compressed = [&](auto *base, size_t width) {
+        copy(base, kv.max_rows * width, first * width, n * width);
+      };
+      compressed(kv.lat, k::csa_page_lat_elems() / k::kCsaPage);
+      compressed(kv.ik, k::csa_page_ik_elems() / k::kCsaPage);
+      if (kv.open) ring(kv.open, k::kCsaOpen, 2 * k::kCsaLat, (start + 1) / 2, (end + 1) / 2);
+    }
+  }
+}
+
+void Model::verify_tree(int slot, const int32_t *tokens, int rows, int parent) {
+  if (!tree_enabled() || !head_->spark || slot < 0 || slot >= slots_ || parent < 0 || parent >= rows - 2 ||
+      rows > draft_depth() + 2 || rows > step_cap_ || pos_[slot] + rows > cap_)
+    throw std::invalid_argument("DSpark invalid tree shape or position");
+  auto fork = [&](Model &stage) {
+    const auto start = stage.tree_slot_ == slot ? stage.tree_synced_ : 0;
+    stage.copy_tree_state(slot, slots_, start, pos_[slot]);
+    stage.tree_slot_ = slot;
+    stage.tree_synced_ = pos_[slot];
+  };
+  if (pp_) fork(pp_->encoder);
+  fork(*this);
+  tree_rows_ = rows;
+  tree_fork_ = tree_ancestors_ = parent + 1;
+  if (pp_) pp_->encoder.tree_ancestors_ = tree_ancestors_;
+  try {
+    step(tokens, rows, slot);
+  } catch (...) {
+    tree_ancestors_ = 0;
+    if (pp_) pp_->encoder.tree_ancestors_ = 0;
+    throw;
+  }
+  tree_ancestors_ = 0;
+  if (pp_) pp_->encoder.tree_ancestors_ = 0;
+}
+
+void Model::accept_tree(int slot, int keep, bool alternate) {
+  if (slot != tree_slot_ || keep < 1 || keep >= tree_rows_ || (alternate && keep != tree_fork_ + 1))
+    throw std::invalid_argument("DSpark invalid accepted tree path");
+  if (alternate) {
+    auto &history = (pp_ ? pp_->encoder : *this).seq_[slot];
+    const auto leaf = tree_synced_ + keep - 1;
+    history[leaf] = history.back();
+    copy_tree_state(slots_, slot, leaf, leaf + 1);
+    if (pp_) pp_->encoder.copy_tree_state(slots_, slot, leaf, leaf + 1);
+    head_->spark->accept_leaf(slot, int(pos_[slot] - 1), int(leaf));
+  }
+  discard_suffix(tree_rows_ - keep, slot);
+  // CSA has already written the shared ancestors to both slots.
+  tree_synced_ += alternate ? keep : std::min(keep, tree_fork_);
+  if (pp_) pp_->encoder.tree_synced_ = tree_synced_;
+  tree_rows_ = 0;
 }
 
 // A segment contains consecutive tokens of one slot. Zero denotes one sequence.
@@ -835,12 +920,26 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   t_ = StepTimes{};
   const int span = seg_rows ? seg_rows : rows;
   const int count = rows / span;
-  const int64_t need = stage_segments(seg_pin_, pos_, slot, rows, seg_rows);
+  int64_t need = stage_segments(seg_pin_, pos_, slot, rows, seg_rows);
+  if (tree_ancestors_) {
+    const TreeMask mask{rows - 1, tree_ancestors_};
+    mask.records(seg_pin_, slots_);
+    need = std::max<int64_t>(need, mask.attention_rows());
+  }
   if (table_) {
     const auto id_start = std::chrono::steady_clock::now();
     eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
     for (int i = 0; i < count; ++i)
       table_ids(tokens + i * span, span, pos_[slot[i]], slot[i], i * span);
+    if (tree_ancestors_) {
+      // Hash the sibling at its own depth. Keep the compact ordering
+      // in seq_ until BatchEngine chooses a path.
+      auto &seq = seq_[*slot];
+      const auto at = pos_[*slot] + tree_ancestors_;
+      std::swap(seq[at], seq.back());
+      table_->ids(seq.data(), at, 1, eng_ids_.data() + (rows - 1) * kEngramRowsPerToken);
+      std::swap(seq[at], seq.back());
+    }
     t_.table += since_ms(id_start);
   }
   prun_.reset();
@@ -861,6 +960,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     if (replay) {
       if (!graph_) graph_ = std::make_unique<StepGraph>();
       graph_->current = StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
+      graph_->current.ancestors = tree_ancestors_;
       replay_one(need);
     } else {
       submit_step(rows, need, seg_rows, table_ != nullptr, project);
@@ -909,7 +1009,11 @@ void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows) {
     Card &K = *cards_[static_cast<size_t>(c)];
     x[c] = K.x, y[c] = K.y, seg[c] = K.seg, sel[c] = K.sel.data();
   }
-  submit_attention(l, rows, bound, x, y, seg, sel, seg_rows);
+  if (!tree_ancestors_) return submit_attention(l, rows, bound, x, y, seg, sel, seg_rows);
+  const TreeMask mask{rows - 1, tree_ancestors_};
+  for (int c = 0; c < nc_; ++c) mask.expand(fab_.compute(c), x[c], cfg_.hidden);
+  submit_attention(l, mask.attention_rows(), bound, x, y, seg, sel, mask.chain);
+  for (int c = 0; c < nc_; ++c) mask.compact(fab_.compute(c), y[c], cfg_.hidden);
 }
 
 // Device attention on each card's x[c] -> y[c], segment records seg[c] (position and slot; seg_rows 1: one record per
@@ -980,7 +1084,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   const size_t R = static_cast<size_t>(k::kStepRows32);
   const bool dump = !opt_.dump_dir.empty();
   for (int c = 0; c < nc_; ++c)
-    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(seg_rows ? rows / seg_rows : 1) * k::kSegRec * 4);
+    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(tree_ancestors_ ? 2 : seg_rows ? rows / seg_rows : 1) * k::kSegRec * 4);
   if (!pp_) head_->embed(rows);
   if (opt_.pp2_tp4)
     for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
@@ -1070,7 +1174,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
 // bound per shape so interleaved decode and verification can both replay.
 void Model::replay_one(int64_t need) {
   const auto key = graph_->current;
-  auto &bucket = graph_->cache[key.bucket()];
+  auto &bucket = graph_->cache[head_->lane * StepGraphKey::buckets + key.bucket()];
   auto submit = [&](int64_t bound) {
     submit_step(key.rows, bound, key.seg_rows, false);
     StepGraph::snapshot(*this, true);
@@ -1151,20 +1255,24 @@ std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const st
     seen |= 1u << slot;
     depth = std::min(depth, static_cast<int>(cap_ - pos_[slot] - 1));
   }
-  std::vector<DraftRow> result(slots.size());
-  if (depth <= 0) return result;
+  if (depth <= 0) return std::vector<DraftRow>(slots.size());
   if (head_->spark) {
-    std::array<const k::PairWire *, 8> wires{};
-    for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
-    const int width = Head::kRows / depth;
-    for (int i = 0; i < static_cast<int>(slots.size());) {
-      const int count = draft_span(nc_ == 8, slots.data() + i, static_cast<int>(slots.size()) - i, width);
-      recorded_ |= head_->spark->submit(*head_, wires, pos_, slots.data() + i, anchors.data() + i, count, depth);
-      if (check_queues(true)) throw std::runtime_error("DSpark wire timeout" + wire_captures());
-      head_->spark->result(result.data() + i, slots.data() + i, count, depth);
-      i += count;
+    if (pp_) {
+      auto &carry = pp_->carry;
+      const size_t half = carry.drafts.size();
+      if (half && depth == int(carry.drafts.front().ids.size()) && slots == carry.members) {
+        bool match = true;
+        for (size_t i = 0; i < half; ++i)
+          match &= pos_[slots[i]] == carry.starts[i] && anchors[i] == carry.tokens[i * carry.width];
+        if (match) {
+          auto first = std::move(carry.drafts);
+          auto rest = gpu_draft({slots.begin() + half, slots.end()}, {anchors.begin() + half, anchors.end()}, depth, pos_);
+          first.insert(first.end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
+          return first;
+        }
+      }
     }
-    return result;
+    return gpu_draft(slots, anchors, depth, pos_);
   }
   const auto anchor = anchors.front();
   dspark_->commit(static_cast<int>(pos_[0]), features_);
@@ -1175,16 +1283,39 @@ std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const st
     return result;
   };
   auto draft = dspark_->draft(anchor, depth, head_->embedding(anchor), head_->embedding(DSpark::mask), project);
+  std::vector<DraftRow> result(1);
   result.front() = {std::move(draft.ids), {}, std::move(draft.confidence)};
   return result;
 }
 
+std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
+                                       int depth, const int64_t *positions) {
+  std::vector<DraftRow> result(slots.size());
+  std::array<const k::PairWire *, 8> wires{};
+  for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
+  const int width = Head::kRows / depth;
+  for (int i = 0; i < static_cast<int>(slots.size());) {
+    const int count = draft_span(nc_ == 8, slots.data() + i, static_cast<int>(slots.size()) - i, width);
+    recorded_ |= head_->spark->submit(*head_, wires, positions, slots.data() + i, anchors.data() + i, count, depth);
+    if (!head_->spark->result(result.data() + i, slots.data() + i, count, depth))
+      throw std::runtime_error("DSpark wire timeout" + wire_captures());
+    i += count;
+  }
+  return result;
+}
+
 void Model::discard_suffix(int rows, int slot) {
-  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > draft_depth() + 1 || rows > pos_[slot]) throw std::invalid_argument("DSpark: invalid suffix");
+  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > draft_depth() + 1 + int(tree_enabled()) || rows > pos_[slot]) throw std::invalid_argument("DSpark: invalid suffix");
   // CSA's window has 32 spare rows, and the compressor keeps 32 even
-  // positions. A verify writes at most six rows, so no retained row is
+  // positions. A verify writes at most seven rows, so no retained row is
   // overwritten. Future compressed rows are hidden by position until reuse.
-  if (pp_) return pp2::rollback(rows, pp_->encoder.pos_[slot], pos_[slot], pp_->encoder.seq_[slot]);
+  if (pp_) {
+    pp2::rollback(rows, pp_->encoder.pos_[slot], pos_[slot], pp_->encoder.seq_[slot]);
+    // A length limit can shorten the predicted greedy prefix. Rebuild
+    // that slot's draft ring from taps if the engine keeps it alive.
+    if (head_->spark && head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
+    return;
+  }
   pos_[slot] -= rows;
   seq_[slot].resize(static_cast<size_t>(pos_[slot]));
 }

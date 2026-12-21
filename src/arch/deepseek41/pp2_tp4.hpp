@@ -5,6 +5,10 @@
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
+#include <functional>
+#include <vector>
+
+#include "dspark_batch.hpp"
 
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/kernels/residual/mhc_ref.hpp"
@@ -91,18 +95,107 @@ struct Chunk {
   int begin, rows;
 };
 
+// Only Stage 0 can run ahead of BatchEngine. It may write future CSA
+// positions, but its logical history advances only on a matching step.
+struct Carry {
+  std::vector<int> members;
+  std::vector<int64_t> starts;
+  std::vector<int32_t> tokens;
+  std::vector<DraftRow> drafts;
+  int width = 0;
+
+  bool matches(const int *slots, int count, const int64_t *positions, const int32_t *input, int span) const {
+    if (!width || width != span || int(members.size()) != count ||
+        !std::equal(members.begin(), members.end(), slots)) return false;
+    for (size_t i = 0; i < starts.size(); ++i)
+      if (positions[slots[i]] != starts[i]) return false;
+    return std::equal(tokens.begin(), tokens.end(), input);
+  }
+
+  // Stop at the first rejected proposal, including when the physical
+  // graph padded a short chain with copies of the anchor.
+  template<class Draft>
+  void predict(const int *slots, int count, const int64_t *ends, int64_t capacity,
+               const int32_t *input, int span, const std::vector<int32_t> &picks,
+               const std::vector<int> &lengths, int depth, int next_width, float cutoff, int eos, Draft draft) {
+    const int half = (count + 1) / 2;
+    std::vector<int32_t> anchors;
+    for (int i = 0; i < half; ++i) {
+      int keep = 1;
+      const int off = i * span;
+      const int length = lengths.empty() ? 1 : lengths[i];
+      while (keep < length && picks[off + keep - 1] == input[off + keep]) ++keep;
+      const auto start = ends[slots[i]] - span + keep;
+      if (start + next_width > capacity || std::find(picks.begin() + off, picks.begin() + off + keep, eos) != picks.begin() + off + keep)
+        return;
+      starts.push_back(start);
+      anchors.push_back(picks[off + keep - 1]);
+    }
+    members.assign(slots, slots + count);
+    width = next_width;
+    if (depth) drafts = draft(std::vector<int>(slots, slots + half), anchors, starts);
+    for (int i = 0; i < half; ++i) {
+      tokens.push_back(anchors[i]);
+      for (int j = 0; j < depth; ++j) {
+        const auto &row = drafts[i];
+        if (cutoff > 0 && j < int(row.confidence.size()) && !(row.confidence[j] >= cutoff)) break;
+        tokens.push_back(row.ids[j]);
+      }
+      tokens.resize((i + 1) * width, anchors[i]);
+    }
+  }
+
+  template<class Encode>
+  void stage(int64_t *positions, std::vector<int32_t> *history, Encode encode) const {
+    std::vector<std::vector<int32_t>> suffix(starts.size());
+    for (size_t i = 0; i < starts.size(); ++i) {
+      const int slot = members[i];
+      auto &seq = history[slot];
+      suffix[i].assign(seq.begin() + starts[i], seq.end());
+      positions[slot] = starts[i];
+    }
+    auto restore = [&] {
+      for (size_t i = 0; i < starts.size(); ++i) {
+        const int slot = members[i];
+        auto &seq = history[slot];
+        seq.resize(starts[i]);
+        seq.insert(seq.end(), suffix[i].begin(), suffix[i].end());
+        positions[slot] = seq.size();
+      }
+    };
+    try {
+      encode(tokens.data(), int(tokens.size()), members.data(), width);
+    } catch (...) {
+      restore();
+      throw;
+    }
+    restore();
+  }
+
+  void commit(int64_t *positions, std::vector<int32_t> *history) const {
+    for (size_t i = 0; i < starts.size(); ++i) {
+      const auto begin = tokens.begin() + i * width;
+      auto &seq = history[members[i]];
+      seq.insert(seq.end(), begin, begin + width);
+      positions[members[i]] += width;
+    }
+  }
+};
+
 // One in-flight chunk per socket. The decoder submits first and calls lookahead before waiting.
 // This also keeps successive chunks of a prompt in causal order on both sockets.
 template <class Encode, class Copy, class Decode>
-void pipeline(int n, int cap, Encode encode, Copy copy, Decode decode) {
+void pipeline(int n, int cap, Encode encode, Copy copy, Decode decode, bool primed = false,
+              const std::function<void()> &tail = {}) {
   Chunk current{0, std::min(n, cap)};
-  encode(current);
+  if (!primed) encode(current);
   while (current.rows) {
     const int end = current.begin + current.rows;
     Chunk next{end, std::min(n - end, cap)};
     copy(current);
     decode(current, [&] {
       if (next.rows) encode(next);
+      else if (tail) tail();
     });
     current = next;
   }

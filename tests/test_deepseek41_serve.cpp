@@ -305,7 +305,24 @@ void graph_steps() {
 
 struct DraftModel : MultiModel<16> {
   int64_t position(int slot) const { return pos[slot]; }
-  bool pipeline = false;
+  bool pipeline = false, continuous = false, bare = false;
+  int active = 16, hits = 0, streak = 0, longest = 0, eos = 0;
+  int slots() const { return active; }
+  int preview = 0, next_width = 1;
+  float cutoff = 0;
+  std::vector<int> lengths;
+  std::vector<uint64_t> lane[2];
+  pp::Carry carry;
+  std::function<void()> arrival;
+  void preview_verify(int depth, float cut, std::vector<int> rows, int width) {
+    preview = depth;
+    next_width = width;
+    cutoff = cut;
+    lengths = std::move(rows);
+  }
+  void step_slots(const int *slots, const int32_t *t, int n) {
+    verify_batch({slots, slots + n}, t, 1);
+  }
   int verify_rows_cap(int width) const {
     return pipeline ? pp::verify_rows_cap(kRowsCap, width) : kRowsCap;
   }
@@ -314,8 +331,12 @@ struct DraftModel : MultiModel<16> {
   std::vector<int32_t> sequence[16];
   std::vector<uint64_t> history[16];
   int wrong = -1, uncertain = -1, rejected = 0, verified = 0, drafted = 0, largest = 0;
-  int draft_depth() const { return 5; }
+  int trees = 0, branches = 0, main_rows = 0;
+  uint64_t leaf_state = 0;
+  int32_t leaf_token = 0;
+  int draft_depth() const { return bare ? 0 : 5; }
   void begin_sequence(int slot) {
+    carry = {};
     MultiModel::begin_sequence(slot);
     history[slot] = {kSeed};
     encoded[slot] = 0;
@@ -323,6 +344,7 @@ struct DraftModel : MultiModel<16> {
   }
   void step(const int32_t *t, int rows, int slot) {
     if (pipeline) {
+      carry = {};
       encoded[slot] += rows;
       sequence[slot].insert(sequence[slot].end(), t, t + rows);
     }
@@ -345,25 +367,64 @@ struct DraftModel : MultiModel<16> {
       }
     };
     if (pipeline) {
-      auto encode = [&](pp::Chunk b) {
-        if (b.begin % width || b.rows % width) throw std::logic_error("split a verification chain");
-        for (int i = b.begin; i < b.begin + b.rows; i += width) {
-          const int slot = slots[i / width];
-          if (encoded[slot] != pos[slot]) ++errors;
-          encoded[slot] += width;
-          sequence[slot].insert(sequence[slot].end(), t + i, t + i + width);
+      const int count = int(slots.size());
+      const int cap = pp::chunk_rows(n, count == 1 ? 0 : width, kRowsCap);
+      const bool primed = carry.matches(slots.data(), count, pos, t, width);
+      if (primed) {
+        carry.commit(encoded, sequence);
+        ++hits;
+      }
+      streak = primed && count == active ? streak + 1 : 0;
+      longest = std::max(longest, streak);
+      carry = {};
+      auto stage = [&](int bank, const int32_t *ids, int rows, const int *members, int span) {
+        lane[bank].clear();
+        for (int i = 0; i < rows; i += span) {
+          const int slot = members[i / span];
+          auto &v = sequence[slot];
+          v.resize(encoded[slot]);
+          uint64_t state = kSeed;
+          for (auto token : v) state = mix(state, token);
+          for (int j = 0; j < span; ++j) {
+            v.push_back(ids[i + j]);
+            lane[bank].push_back(state = mix(state, ids[i + j]));
+          }
+          encoded[slot] += span;
         }
       };
-      const int cap = pp::chunk_rows(n, slots.size() == 1 ? 0 : width, kRowsCap);
+      auto encode = [&](pp::Chunk b) {
+        if (b.begin % width || b.rows % width) throw std::logic_error("split a verification chain");
+        stage(b.begin != 0, t + b.begin, b.rows, slots.data() + b.begin / width, width);
+      };
+      auto tail = [&] {
+        if (!carry.width) return;
+        carry.stage(encoded, sequence, [&](auto... args) { stage(0, args...); });
+      };
       pp::pipeline(n, cap, encode, [](pp::Chunk) {}, [&](pp::Chunk b, auto next) {
         next();
-        if (!b.begin && slots.size() > 1 && encoded[slots.back()] == pos[slots.back()] + width) ++overlaps;
+        if (!b.begin && count > 1 && encoded[slots.back()] == pos[slots.back()] + width) ++overlaps;
         decode(b);
-      });
+        const auto &handoff = lane[b.begin != 0];
+        if (int(handoff.size()) != b.rows) ++errors;
+        for (int r = 0; r < b.rows; ++r) {
+          const int slot = slots[(b.begin + r) / width];
+          if (handoff.at(r) != history[slot].at(pos[slot] - width + 1 + r % width)) ++errors;
+        }
+        if (b.begin || count < 2 || !continuous || (!bare && lengths.empty())) return;
+        carry.predict(slots.data(), count, pos, capacity(), t, width, out, lengths, preview, next_width, cutoff, eos,
+                      [&](const auto &first, const auto &anchors, const auto &starts) {
+          std::vector<d::DraftRow> result;
+          for (size_t i = 0; i < first.size(); ++i)
+            result.push_back(propose(history[first[i]].at(starts[i]), anchors[i], preview));
+          return result;
+        });
+      }, primed, tail);
+      lengths.clear();
     } else {
       decode({0, n});
     }
     picks = std::move(out);
+    if (arrival && verified == 5) arrival();
   }
   void discard_suffix(int n, int slot) {
     if (pipeline) pp::rollback(n, encoded[slot], pos[slot], sequence[slot]);
@@ -372,24 +433,93 @@ struct DraftModel : MultiModel<16> {
     h[slot] = history[slot].back();
     rejected += n;
   }
+  bool tree_enabled() const { return true; }
+  void verify_tree(int slot, const int32_t *t, int rows, int parent) {
+    ++trees;
+    main_rows = rows - 1;
+    const auto start = pos[slot];
+    verify_batch({slot}, t, main_rows);
+    leaf_token = t[main_rows];
+    leaf_state = mix(history[slot].at(start + parent + 1), leaf_token);
+    picks.push_back(pick_of(leaf_state));
+  }
+  void accept_tree(int slot, int keep, bool alternate) {
+    discard_suffix(main_rows - keep, slot);
+    if (alternate) {
+      ++branches;
+      h[slot] = history[slot].back() = leaf_state;
+      if (pipeline) sequence[slot].back() = leaf_token;
+    }
+  }
+  d::DraftRow propose(uint64_t prefix, int32_t anchor, int depth) const {
+    d::DraftRow row;
+    uint64_t state = mix(prefix, anchor);
+    for (int j = 0; j < depth; ++j) {
+      const auto right = pick_of(state), other = right % (kVocab - 1) + 1;
+      row.ids.push_back(j == wrong ? other : right);
+      row.alternate.push_back(j == wrong ? right : other);
+      row.confidence.push_back(j == uncertain ? 0.001f : j == wrong ? 0.35f : 0.9f);
+      state = mix(state, row.ids.back());
+    }
+    return row;
+  }
   std::vector<d::DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
     ++drafted;
     largest = std::max(largest, int(slots.size()));
-    std::vector<d::DraftRow> rows(slots.size());
-    for (size_t i = 0; i < slots.size(); ++i) {
-      auto &row = rows[i];
-      uint64_t state = mix(h[slots[i]], anchors[i]);
-      for (int j = 0; j < depth; ++j) {
-        const auto right = pick_of(state), other = right % (kVocab - 1) + 1;
-        row.ids.push_back(j == wrong ? other : right);
-        row.alternate.push_back(j == wrong ? right : other);
-        row.confidence.push_back(j == uncertain ? 0.001f : j == wrong ? 0.35f : 0.9f);
-        state = mix(state, row.ids.back());
-      }
-    }
+    std::vector<d::DraftRow> rows;
+    for (size_t i = 0; i < slots.size(); ++i) rows.push_back(propose(h[slots[i]], anchors[i], depth));
     return rows;
   }
 };
+
+// Force a mid-stream EOS, then let the engine refill the freed slot.
+// All other requests ignore EOS and stop at different token budgets.
+void continuous_engine(int batch, bool bare) {
+  std::map<uint64_t, std::vector<int32_t>> sync;
+  for (int mode = 0; mode < 3; ++mode) {
+    DraftModel fm;
+    fm.active = batch;
+    fm.pipeline = mode != 0;
+    fm.continuous = mode == 2;
+    fm.bare = bare;
+    fm.wrong = 1;
+    fm.eos = reference(prompt_of(1, 21), 126).back();
+    d::StepAdapter<DraftModel> adapter(fm, 128);
+    std::latch admitted(1);
+    adapter.on_begin([&] { admitted.wait(); });
+    auto config = batch_config();
+    config.adaptive_depth = false;
+    config.batch_depth_cap.assign(17, 2);
+    config.eos_ids = {fm.eos};
+    core::BatchEngine engine(adapter, config);
+    Collect sink;
+    auto submit = [&](int id) {
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.ignore_eos = id != 1;
+      p.max_tokens = 134 + id;
+      engine.submit(id, prompt_of(id, 20 + id), p);
+    };
+    const int initial = std::max(1, batch - 1);
+    fm.arrival = [&] {
+      for (int id = initial + 1; id <= 20; ++id) submit(id);
+    };
+    engine.start(&sink);
+    for (int id = 1; id <= initial; ++id) submit(id);
+    admitted.count_down();
+    bool ok = sink.wait(20);
+    engine.stop();
+    if (!mode) sync = sink.toks;
+    ok &= !fm.errors && sink.toks == sync && sink.fin[1] == core::Finish::stop;
+    for (int id = 1; id <= 20; ++id) {
+      ok &= sink.toks[id] == reference(prompt_of(id, 20 + id), id == 1 ? 126 : 134 + id);
+    }
+    ok &= fm.continuous && batch > 1 ? fm.longest >= 32 : fm.hits == 0;
+    expect(ok, std::string(mode == 0 ? "TP8" : mode == 1 ? "synchronous PP2" : "continuous PP2") +
+           (bare ? " bare" : " DSpark") + " B=" + std::to_string(batch) +
+           " EOS, prefill, 20 requests, consecutive hits=" + std::to_string(fm.longest));
+  }
+}
 
 // Vary the first wrong proposal. A stale target history after
 // rejection changes the next greedy pick, even if the new anchor is correct.
@@ -606,24 +736,50 @@ void speculative_schedule(bool pipeline) {
   expect(tuned.first_drafts(0, 4, 5, 1).size() == 4 && tuned.step_rows_at(2) == 8 && tuned.step_rows_at(16) == 48,
          "DSpark: zero disables the confidence cutoff and depth overrides apply by active batch size");
 
-  for (int wrong : {-1, 0, 2}) {
+  // Admission between draft and verify leaves the original segment's
+  // physical width unchanged. BatchEngine pads its old leaf with the anchor.
+  DraftModel joined;
+  joined.pipeline = pipeline;
+  d::StepAdapter<DraftModel> late(joined, 128, {.tree = 1});
+  late.begin(3);
+  auto held = late.first_drafts(3, 42, 5, 1);
+  held.insert(held.begin(), 42);
+  late.begin(7);
+  const int members[] = {3, 7}, widths[] = {7, 1};
+  expect(held.size() == 7 && late.step_rows_at(1) == 7 && !late.verifies_trees(members, widths),
+         "DSpark: a late arrival demotes a full tree to a padded chain");
+  held.back() = 42;
+  const int32_t anchor = 33;
+  late.verify({{3, held.data(), int(held.size())}, {7, &anchor, 1}});
+  std::vector<int32_t> actual(held.size() + 1);
+  late.picks(int(actual.size()), actual.data());
+  late.accept({{1, actual.data(), 0}, {1, actual.data() + held.size(), 0}});
+  expect(!joined.errors && !joined.trees && joined.pos[3] == 1 && joined.pos[7] == 1 &&
+             late.draft_parents(3).empty() && actual.front() == reference({42}, 1).front() &&
+             actual.back() == reference({33}, 1).front(),
+         "DSpark: rollback removes padded rows and parents on admission");
+
+  for (int wrong : {-1, 0, 2, 4}) {
     DraftModel tree;
     tree.pipeline = pipeline;
     tree.wrong = wrong;
     d::StepAdapter<DraftModel> adapter(tree, 128, {.tree = 1});
-    core::BatchEngine engine(adapter, batch_config());
+    auto config = batch_config();
+    config.adaptive_depth = wrong != 4;
+    core::BatchEngine engine(adapter, config);
     Collect c;
     engine.start(&c);
     core::SamplingParams p;
     p.temperature = 0;
     p.max_tokens = 23;
-    if (wrong < 0) p.logprobs = 1;
+    if (wrong == 2) p.logprobs = 1;
     const auto pr = prompt_of(3, 39);
     engine.submit(1, pr, p);
     const bool done = c.wait(1);
     engine.stop();
-    expect(done && !tree.errors && c.toks[1] == reference(pr, 23) && tree.verified == tree.drafted,
-           "DSpark: one target pass per draft with trees requested, wrong index " + std::to_string(wrong));
+    expect(done && !tree.errors && c.toks[1] == reference(pr, 23) && tree.verified == tree.drafted &&
+           tree.trees > 0 && (tree.branches > 0) == (wrong >= 0) && (wrong != 2 || c.lps[1] == 23),
+           "DSpark: one target pass per tree, wrong index " + std::to_string(wrong));
   }
 }
 
@@ -999,6 +1155,8 @@ int main() {
     graph_steps();
     adapter_alone();
     speculative_chain();
+    for (int batch : {1, 2, 4, 8, 16})
+      for (bool bare : {false, true}) continuous_engine(batch, bare);
     for (bool pipeline : {false, true}) {
       speculative_batch(pipeline);
       speculative_engine(pipeline);

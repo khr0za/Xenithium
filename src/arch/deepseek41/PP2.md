@@ -18,9 +18,21 @@ Stage 0 owns token history, the embedding gather and both Engram additions at la
 
 Stage 0 finishes the FFN post at layer 19. The next attention pre needs all four residual streams and the previous mix's four FP32 pre coefficients. Keeping the whole mix record avoids a pack kernel. Each rank sends one contiguous buffer per microbatch to rank +4. The buffer contains all live BF16 streams followed by the FP32 mix records. This costs 40,960 + 96 bytes per row per rank. No KV, selection, Engram table or expert activation crosses the split.
 
-Both groups borrow the same Level Zero context. Their device lists and peer mailboxes are disjoint. Only the sender queues' `memcpy` calls receive remote device addresses. The host publishes a monotonically increasing completion number after all four events finish. Each stage records four local graphs, one per rank, with the transfer outside the graphs. Each stage performs 20 attention and 20 expert reductions, preserving both parity bits.
+Both groups borrow the same Level Zero context. Their device lists and peer mailboxes are disjoint. Only the sender queues' `memcpy` calls receive remote device addresses. The host publishes a monotonically increasing completion number after all four events finish. Each microbatch has its own residual buffer and one local graph per rank and shape. The transfer stays outside the graphs. Each stage performs 20 attention and 20 expert reductions, preserving both parity bits.
 
-Independent batches of 2–16 slots split into two microbatches. The second stage submits before the first stage starts the next chunk. The decoder keeps the first picks and logits until the batch finishes. Consecutive prompt chunks use the same overlap, with at most 32 rows per chunk. Each verification microbatch contains whole chains, including the anchors. The split rounds the first half up to a whole number of slots. The host passes the chosen ID or up to five proposal IDs back through the batch engine. Both stages rewind to the accepted position. Only Stage 0 truncates token history. Only accepted features enter the draft cache.
+## Continuous decode
+
+With 2–16 active sequences, PP2 splits the slots in two. The first half gets the extra slot for an odd batch. Each verification chain stays together. Set `XEN_DS41_PP2_CONTINUOUS=0` to drain after each step.
+
+| Half-step | Stage 0 | Stage 1 |
+|---|---|---|
+| Fill | First half of step 1 | Idle |
+| A | Second half of step t | First half of step t |
+| B | First half of step t + 1 | Second half of step t |
+
+BatchEngine still owns sampling and stopping. Stage 0 prepares the next greedy inputs while Stage 1 verifies the second half. Both queues finish before the engine can change a slot. The encoder keeps the prepared result separate from committed positions and Engram history. It reuses the result only if membership, order, positions, width and first-half inputs match. Prefill and slot reset discard it. If sampling changes a token, the model computes the actual inputs from the committed positions.
+
+For a single batch of greedy DSpark chains, Stage 1 drafts for the first half as soon as its picks are ready. The model reuses these drafts if the accepted positions, anchors and depth match. Host sampling and verification split over multiple batches use the synchronous path. Prompt chunks retain their original overlap.
 
 Stage 1 owns the target head, tap inputs 37–39 and all three DSpark layers. With DSpark, each rank has its own target embedding in VRAM. Feature projection, six block sums and the two-hop Markov picks use only ranks on socket 1.
 
@@ -32,19 +44,19 @@ These are requested bytes for the UD-IQ1_S mix in TP8.md, int8 dense matrices, a
 |---|---:|---:|
 | Dense weights excluding draft embedding | 1,979,482,112 | 1,825,304,576 |
 | Routed experts | 14,753,464,320 | 17,490,247,680 |
-| Target buffers, wires, RoPE and tables | 246,305,344 | 247,780,288 |
+| Target buffers, wires, RoPE and tables | 247,619,136 | 249,094,080 |
 | Window, KV and open blocks per slot | 11,534,336 | 8,519,680 |
 | Page table per slot | 128 | 256 |
 | Local embedding for DSpark | 0 | 1,323,827,200 |
 | **16 slots without DSpark** | **17,163,803,200** | **19,703,788,480** |
 
-The 16-slot total includes 4,136,960 bytes for up to 32 rows of first-microbatch logits per Stage 1 card. The startup log reports the loaded dense, expert, per-slot and DSpark allocations.
+Tree verification adds one private attention slot per card, including its page table. The 16-slot total includes 4,136,960 bytes for up to 32 rows of first-microbatch logits per Stage 1 card. The startup log reports the loaded dense, expert, per-slot and DSpark allocations.
 
 The archived TP8 server runs used 65,536 tokens per slot. Their 17.15 GiB of hot experts per card agrees with the UD-IQ1_S calculation of 17.1533 GiB at TP8. For that context, the split adds 129,499,136 and 87,162,880 bytes per slot for CSA state, respectively. The page tables, RoPE tables and index scratch also grow.
 
 | 65,536-token capacity | Cards 0–3 each | Cards 4–7 each |
 |---|---:|---:|
-| 16 slots without DSpark | 19,086,660,160 | 21,001,462,720 |
+| 16 slots without DSpark | 19,087,973,952 | 21,002,776,512 |
 
 The total GGUF size includes the host-side Engram table. It cannot predict VRAM residency by simple division across eight cards. Other expert mixes change the budget.
 

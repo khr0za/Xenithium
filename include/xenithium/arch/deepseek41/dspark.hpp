@@ -20,7 +20,7 @@ class DSpark {
 
   // Even if lookup drafting defers commit, a rejected suffix cannot
   // overwrite the oldest target feature still needed by the next draft.
-  static constexpr int feature_rows = window + max_depth;
+  static constexpr int feature_rows = window + max_depth + 2;
 
   explicit DSpark(const std::string &path);
   void reset();

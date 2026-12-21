@@ -59,12 +59,14 @@ class Head {
   // with it.
   uint32_t wire_error(int c, uint32_t *capture = nullptr);
 
-  bf16 *res(int c) const { return cards_[static_cast<size_t>(c)].res; }
+  int lane = 0;
+  bf16 *res(int c) const { return cards_[c].res + lane * lane_stride_; }
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }
   int vocab_per_card() const { return vpc_; }
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }
 
  private:
+  size_t lane_stride_ = 0;
   Fabric &fab_;
   int hidden_ = 0, streams_ = 0, vpc_ = 0;
   std::vector<const bf16 *> embed_;   // [card]: pinned host table or the local PP2 draft table

@@ -76,18 +76,19 @@ void rotary(sycl::queue &q, float *x, int rows, int count, const Position *posit
 }
 
 // RMS normalization, RoPE and ring insertion share a single KV pass.
-void store_keys(sycl::queue &q, int rows, const Position *positions, const float *keys, const float *gamma,
-                float *dst, bool commit) {
+void store_keys(sycl::queue &q, int draft_rows, const Position *draft, int count, const Position *accepted,
+                float *keys, const float *gamma, float *cache) {
   const float factor = std::pow(10000.f, -2.f / 64);
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * wg, wg), [=](sycl::nd_item<1> it) {
+  q.parallel_for(sycl::nd_range<1>(size_t(draft_rows + count) * wg, wg), [=](sycl::nd_item<1> it) {
     const int row = it.get_group_linear_id(), j = it.get_local_linear_id();
-    const auto p = positions[row];
+    const bool commit = row >= draft_rows;
+    const auto p = commit ? accepted[row - draft_rows] : draft[row];
     const float *src = keys + row * D;
     const float a = src[2 * j], b = src[2 * j + 1];
     const float ss = sycl::reduce_over_group(it.get_group(), a * a + b * b, sycl::plus<float>());
     const float inv = sycl::rsqrt(ss / D + 1e-20f);
     const float x = a * inv * gamma[2 * j], y = b * inv * gamma[2 * j + 1];
-    float *out = dst + (commit ? p.key() : row) * D + 2 * j;
+    float *out = (commit ? cache + p.key() * D : keys + row * D) + 2 * j;
     if (j < wg - 32) {
       out[0] = x;
       out[1] = y;
@@ -101,12 +102,12 @@ void store_keys(sycl::queue &q, int rows, const Position *positions, const float
   });
 }
 
-void route(sycl::queue &q, int rows, const float *x, const float *router, const float *bias,
+void route(sycl::queue &q, int rows, const bf16 *x, const float *router, const float *bias,
            float *prob, int *ids, float *weights) {
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * 128 * wg, wg), [=](sycl::nd_item<1> it) {
     const int i = it.get_group_linear_id();
     float sum = 0;
-    for (int j = it.get_local_linear_id(); j < H; j += wg) sum += x[i / 128 * H + j] * router[i % 128 * H + j];
+    for (int j = it.get_local_linear_id(); j < H; j += wg) sum += float(x[i / 128 * H + j]) * router[i % 128 * H + j];
     const float v = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
     if (!it.get_local_linear_id()) prob[i] = sycl::sqrt(v > 20.f ? v : sycl::log1p(sycl::exp(v)));
   });
@@ -141,6 +142,7 @@ struct DSparkGpu::Plan {
 struct DSparkGpu::Output {
   int32_t ids[max_rows], alternate[max_rows];
   float confidence[max_rows];
+  uint32_t errors[tp][48];
 };
 
 struct DSparkGpu::Card {
@@ -164,7 +166,10 @@ struct DSparkGpu::Card {
   // A commit may span every slot's history, even when the next forward
   // pass fits in 32 rows. Its graph also records the final chunk parity.
   static constexpr int forward_base = k::kSegs16 * window + 1;
-  std::array<Graph, forward_base + max_rows * depth_max> graphs;
+  static constexpr int single_base = forward_base + max_rows * depth_max;
+  static constexpr int short_commit = depth_max + 1;
+  static_assert(depth_max + short_commit <= batch);
+  std::array<Graph, single_base + depth_max * short_commit> graphs;
   Plan *plan;
   Output *output;
   k::DenseWeights lm;
@@ -306,7 +311,7 @@ struct DSparkGpu::Card {
     output = alloc<Output>(1);
   }
 
-  void commit(const k::PairWire *wire, int first, int n, int parity) {
+  void encode(const k::PairWire *wire, int first, int n, int parity) {
     auto &q = fab.compute(c);
     const auto *pos = plan->accepted + first;
     const float *src = ring;
@@ -317,31 +322,34 @@ struct DSparkGpu::Card {
     q8(q, fc, features, part, n, H, feature_width);
     k::pair_reduce(q, n, H, part, wire, parity, block);
     norm(q, n, H, block, enc_norm, x);
+  }
+
+  void commit(const k::PairWire *wire, int first, int n, int parity) {
+    auto &q = fab.compute(c);
+    encode(wire, first, n, parity);
     for (const auto &L : layer) {
       q8(q, L.kv, x, keys, n, D, H);
-      store_keys(q, n, pos, keys, L.kv_norm, L.cache, true);
+      store_keys(q, 0, nullptr, n, plan->accepted + first, keys, L.kv_norm, L.cache);
     }
   }
 
   void forward(const Head::Card &target, const bf16 *embedding,
-               const k::PairWire *wire, int n, int depth) {
+               const k::PairWire *wire, int n, int depth, int accepted) {
     auto &q = fab.compute(c);
     const auto *pos = plan->draft;
+    if (accepted) encode(wire, 0, accepted, 1);
     k::embed_gather(q, embedding, plan->tokens, n, H, 4, target.res);
     bool first = true;
     auto pre = [&](const Mixer &m) {
       if (first) k::mhc_pre(q, shape, n, target.res, m.weights, hc, m.norm, target.out, mix);
       else k::mhc_post_pre(q, shape, n, target.res, block, m.weights, hc, m.norm, target.out, mix, mix);
       first = false;
-      float *dst = x;
-      const auto *src = target.out;
-      q.parallel_for(sycl::range<1>(n * H), [=](sycl::id<1> i) { dst[i] = float(src[i]); });
     };
     for (const auto &L : layer) {
       pre(L.attn);
-      q8(q, L.kv, x, keys, n, D, H);
-      store_keys(q, n, pos, keys, L.kv_norm, keys, false);
-      q8(q, L.qa, x, qr, n, rank_q, H);
+      q8(q, L.kv, target.out, keys, n, D, H, 1, x, accepted);
+      store_keys(q, n, pos, accepted, plan->accepted, keys, L.kv_norm, L.cache);
+      q8(q, L.qa, target.out, qr, n, rank_q, H);
       norm(q, n, rank_q, qr, L.q_norm, qr);
       q8(q, L.qb, qr, query, n, heads * D, rank_q);
       rotary(q, query, n, heads, pos, 1);
@@ -352,9 +360,9 @@ struct DSparkGpu::Card {
       k::pair_reduce(q, n, H, part, wire, 0, block);
 
       pre(L.ffn);
-      route(q, n, x, L.router, L.bias, prob, ids, weights);
-      shared_gate_up(q, L.shared_gate, L.shared_up, x, gate, n, neurons);
-      experts<tp>(q, L.gate, L.up, L.down, x, ids, weights, expert, part, n, L.shared_down, gate);
+      route(q, n, target.out, L.router, L.bias, prob, ids, weights);
+      shared_gate_up(q, L.shared_gate, L.shared_up, target.out, gate, n, neurons);
+      experts<tp>(q, L.gate, L.up, L.down, target.out, ids, weights, expert, part, n, L.shared_down, gate);
       k::pair_reduce(q, n, H, part, wire, 1, block);
     }
     k::mhc_post(q, shape, n, target.res, block, mix);
@@ -366,6 +374,16 @@ struct DSparkGpu::Card {
 };
 
 int DSparkGpu::group(int slot) const { return draft_socket(fab_.size() == 8, slot); }
+
+void DSparkGpu::accept_leaf(int slot, int from, int to) {
+  if (from == to) return;
+  const int base = group(slot) * tp;
+  for (int c = base; c < base + tp; ++c) {
+    auto *ring = cards_[c]->ring;
+    fab_.compute(c).memcpy(ring + Position{slot, to}.feature() * feature_width,
+                           ring + Position{slot, from}.feature() * feature_width, feature_width * sizeof(float));
+  }
+}
 
 DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool graphs, int slots) : fab_(fab), graphs_(graphs) {
   const File file(path);
@@ -458,11 +476,17 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
       card.commit(&local[c], i, std::min(batch, accepted - i), parity);
     }
   };
+  // One slot accepts at most the anchor and its proposals. Encode those
+  // rows in the draft graph and append them to each layer's KV projection.
+  const int joined = rows == depth && accepted <= Card::short_commit ? accepted : 0;
   auto forward = [&](int c) {
     auto &card = *cards_[c];
-    fab_.compute(c).memcpy(card.plan, plan, offsetof(Plan, accepted));
-    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth);
-    if (c == base) fab_.compute(c).memcpy(output_[socket], card.output, sizeof(Output));
+    fab_.compute(c).memcpy(card.plan, plan, offsetof(Plan, accepted) + joined * sizeof(Position));
+    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth, joined);
+    auto &q = fab_.compute(c);
+    auto &status = output_[socket]->errors[c - base];
+    q.memcpy(status, head.card(c).wire.error, sizeof(status));
+    if (c == base) q.memcpy(output_[socket], card.output, offsetof(Output, errors));
   };
 
   // Record all ranks before any wire operation. Only failures before the
@@ -491,12 +515,13 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
       std::fprintf(stderr, "DSpark: using eager draft (%s)\n", e.what());
     }
   };
-  const int shape = Card::forward_base + (depth - 1) * max_rows + rows - 1;
-  if (accepted) record(accepted, commit);
+  const int shape = joined ? Card::single_base + (depth - 1) * Card::short_commit + joined - 1
+                           : Card::forward_base + (depth - 1) * max_rows + rows - 1;
+  if (accepted && !joined) record(accepted, commit);
   record(shape, forward);
   for (int c = base; c < base + tp; ++c) {
     auto &q = fab_.compute(c);
-    if (accepted) {
+    if (accepted && !joined) {
       if (graphs_) q.ext_oneapi_graph(*cards_[c]->graphs[accepted]);
       else commit(c);
     }
@@ -506,7 +531,21 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
   return recorded;
 }
 
-void DSparkGpu::result(DraftRow *out, const int *slots, int count, int depth) const {
+bool DSparkGpu::result(DraftRow *out, const int *slots, int count, int depth) const {
+  // Snapshot errors in the forward graph. Only queues with work in
+  // this pass have to finish, including the non-leader wire peers.
+  bool active[2]{};
+  for (int i = 0; i < count; ++i) active[group(slots[i])] = true;
+  uint32_t errors = 0;
+  for (int socket = 0; socket < 2; ++socket) {
+    if (!active[socket]) continue;
+    for (int r = 0; r < tp; ++r) {
+      fab_.compute(socket * tp + r).wait_and_throw();
+      const auto *w = output_[socket]->errors[r];
+      errors |= w[0] | w[16] | w[32];
+    }
+  }
+  if (errors) return false;
   int offset[2]{};
   for (int i = 0; i < count; ++i) {
     const int socket = group(slots[i]);
@@ -517,6 +556,7 @@ void DSparkGpu::result(DraftRow *out, const int *slots, int count, int depth) co
     out[i].confidence.assign(output->confidence + r, output->confidence + r + depth);
     offset[socket] += depth;
   }
+  return true;
 }
 
 }  // namespace xenithium::arch::deepseek41

@@ -22,7 +22,8 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool d
   const bool pipeline = cfg.first_layer || cfg.end_layer;
   const size_t H = static_cast<size_t>(hidden_), R = static_cast<size_t>(kRows);
   // The handoff places the lagged FFN mix immediately after the live residual rows.
-  const size_t res_bytes = R * (streams_ * H * sizeof(bf16) + (pipeline ? sizeof(k::MhcMix) : 0));
+  const size_t res_bytes = (pipeline ? 2 : 1) * R * (streams_ * H * sizeof(bf16) + (pipeline ? sizeof(k::MhcMix) : 0));
+  if (pipeline) lane_stride_ = res_bytes / 2 / sizeof(bf16);
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
@@ -95,7 +96,7 @@ void Head::set_ids(const int32_t *ids, int rows) {
 
 void Head::embed(int rows) {
   for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].embed = k::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hidden_, streams_, cards_[c].res);
+    ev_[c].embed = k::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hidden_, streams_, res(c));
 }
 
 void Head::embed_group(int c, const int32_t *ids, int rows, bf16 *res) {
@@ -103,7 +104,7 @@ void Head::embed_group(int c, const int32_t *ids, int rows, bf16 *res) {
 }
 
 void Head::final_norm(int rows, const kernels::MhcShape &shape, const kernels::MhcMix *const *prev) {
-  for (size_t c = 0; c < cards_.size(); ++c) ev_[c].norm = k::mhc_collapse(fab_.compute(c), shape, rows, cards_[c].res, prev[c], norm_[c], cards_[c].out);
+  for (size_t c = 0; c < cards_.size(); ++c) ev_[c].norm = k::mhc_collapse(fab_.compute(c), shape, rows, res(c), prev[c], norm_[c], cards_[c].out);
 }
 
 std::vector<float> Head::embedding(int id) const {

@@ -28,10 +28,12 @@ class DSparkSchedule {
     std::vector<int32_t> prompt;
     int requested = 0;
     std::vector<float> confidence;
+    std::vector<int> parents;
     bool host = false;
   };
   struct Segment {
     int slot, offset, rows, width;
+    int branch = -1;
   };
 
  public:
@@ -41,6 +43,13 @@ class DSparkSchedule {
     if constexpr (requires { m_.draft_depth(); }) return m_.draft_depth();
     return 0;
   }
+  bool trees() const {
+    if constexpr (requires { m_.tree_enabled(); })
+      return opt_.tree > 0 && opt_.tree_seqs > 0 && m_.tree_enabled();
+    return false;
+  }
+  int max_width() const { return std::min(m_.step_rows_cap(), 1 + limit() + int(trees())); }
+  const auto &parents(int slot) const { return slots_[slot].parents; }
   int depth(int sequences) const {
     if (sequences < 1) return 0;
     const int k = sequences <= int(opt_.depths.size()) ? opt_.depths[sequences - 1]
@@ -76,7 +85,7 @@ class DSparkSchedule {
       }
     }
     auto rows = m_.draft_batch({slot}, {anchor}, count);
-    return proposals(s, std::move(rows.front()), count);
+    return proposals(s, std::move(rows.front()), count, sequences);
   }
 
   void verify(const std::vector<SpecSeg> &segs) {
@@ -89,11 +98,29 @@ class DSparkSchedule {
     int bucket = opt_.lookup ? 1 + k : 1;
     for (const auto &s : segs) {
       if (s.slot < 0 || size_t(s.slot) >= slots_.size() || (seen >> s.slot & 1u) || !s.tokens ||
-          s.rows < 1 || s.rows > limit() + 1)
+          s.rows < 1 || s.rows > max_width())
         throw std::invalid_argument("DSpark invalid verify segment");
       seen |= 1u << s.slot;
       host |= slots_[s.slot].host;
-      if (s.parent) throw std::invalid_argument("DSpark requires a chain");
+      // A shortened tree may have lost its last (alternate) row.
+      if (s.parent) {
+        if (segs.size() != 1 || !trees() || s.parent[0] != -1)
+          throw std::invalid_argument("DSpark invalid tree root");
+        for (int i = 1; i < s.rows - 1; ++i)
+          if (s.parent[i] != i - 1) throw std::invalid_argument("DSpark invalid main path");
+        const int parent = s.parent[s.rows - 1];
+        if (s.rows > 1 && (parent < 0 || parent >= s.rows - 1))
+          throw std::invalid_argument("DSpark invalid tree leaf");
+        if (parent != s.rows - 2) {
+          if constexpr (requires { m_.tree_enabled(); }) {
+            m_.verify_tree(s.slot, s.tokens, s.rows, parent);
+            verified_.push_back({s.slot, 0, s.rows, s.rows, parent});
+            picks_ = m_.tokens(s.rows);
+            single_ = true;
+            return;
+          }
+        }
+      }
       bucket = std::max({bucket, s.rows, 1 + std::min(k, slots_[s.slot].requested)});
       verified_.push_back({s.slot, int(tokens_.size()), s.rows, 0});
       tokens_.insert(tokens_.end(), s.tokens, s.tokens + s.rows);
@@ -146,15 +173,23 @@ class DSparkSchedule {
       const auto &s = verified_[i];
       const auto &p = a[i];
       if (!p.next || p.n < 1 || p.n > s.rows) throw std::invalid_argument("DSpark invalid accepted prefix");
-      for (int j = 0; p.path && j < p.n; ++j)
+      const bool alternate = s.branch >= 0 && p.path && p.path[p.n - 1] == s.rows - 1;
+      if (s.branch >= 0 && (p.n == s.rows || (alternate && p.n != s.branch + 2)))
+        throw std::invalid_argument("DSpark invalid accepted branch");
+      for (int j = 0; p.path && j < p.n - int(alternate); ++j)
         if (p.path[j] != j) throw std::invalid_argument("DSpark invalid accepted path");
-      m_.discard_suffix(s.width - p.n, s.slot);
+      if (s.branch >= 0) {
+        if constexpr (requires { m_.tree_enabled(); }) m_.accept_tree(s.slot, p.n, alternate);
+      } else {
+        m_.discard_suffix(s.width - p.n, s.slot);
+      }
       if (!slots_[s.slot].confidence.empty()) {
         offered += s.rows - 1;
         kept += p.n - 1;
       }
       slots_[s.slot].requested = 0;
       slots_[s.slot].confidence.clear();
+      slots_[s.slot].parents.clear();
       if (p.depth <= 0) continue;  // finished or the engine supplied lookup drafts
       selected.push_back(int(i));
       slots.push_back(s.slot);
@@ -170,14 +205,14 @@ class DSparkSchedule {
       auto rows = m_.draft_batch(slots, anchors, count);
       for (size_t j = 0; j < slots.size(); ++j) {
         const int i = selected[j];
-        result[i] = proposals(slots_[slots[j]], std::move(rows[j]), std::min(a[i].depth, count));
+        result[i] = proposals(slots_[slots[j]], std::move(rows[j]), std::min(a[i].depth, count), int(slots.size()));
       }
     }
     return result;
   }
 
  private:
-  std::vector<int32_t> proposals(Slot &s, DraftRow row, int count) {
+  std::vector<int32_t> proposals(Slot &s, DraftRow row, int count, int sequences) {
     s.requested = count;
     count = std::min(count, int(row.ids.size()));
     for (int j = 0; j < count && j < int(row.confidence.size()); ++j)
@@ -185,6 +220,17 @@ class DSparkSchedule {
     row.ids.resize(count);
     if (row.confidence.size() > row.ids.size()) row.confidence.resize(count);
     s.confidence = std::move(row.confidence);
+    // Put the sibling last so every truncated prefix remains a valid chain.
+    if (sequences == 1 && trees() && count + 2 <= max_width()) {
+      int parent = -1;
+      for (int j = 0; j < count && j < int(row.alternate.size()) && j < int(s.confidence.size()); ++j)
+        if (row.alternate[j] != row.ids[j] && (parent < 0 || s.confidence[j] < s.confidence[parent])) parent = j;
+      if (parent >= 0) {
+        for (int i = 0; i <= count; ++i) s.parents.push_back(i - 1);
+        s.parents.push_back(parent);
+        row.ids.push_back(row.alternate[parent]);
+      }
+    }
     return std::move(row.ids);
   }
 
@@ -217,6 +263,21 @@ class DSparkSchedule {
         input.insert(input.end(), w - s.rows, tokens_[s.offset]);
       }
       const int n = int(input.size());
+      if constexpr (requires { m_.preview_verify(0, 0.f, std::vector<int>{}, 1); }) {
+        if (single_ && !host && slots.size() > 1) {
+          std::vector<int> lengths;
+          int requested = 0;
+          for (const auto &s : verified_) {
+            lengths.push_back(s.rows);
+            requested = std::max(requested, slots_[s.slot].requested);
+          }
+          // The engine may cap depth below the model's policy. Follow
+          // its last request. Lookup can still force a wider graph.
+          const int policy = depth(int(slots.size()));
+          const int next = std::min(requested, policy);
+          m_.preview_verify(next, opt_.cutoff, std::move(lengths), opt_.lookup ? policy + 1 : next + 1);
+        }
+      }
       m_.verify_batch(slots, input.data(), w);
       const auto ids = m_.tokens(n);
       if (!logits_.empty()) m_.logits(n, logits);

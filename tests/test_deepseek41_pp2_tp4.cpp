@@ -301,6 +301,47 @@ void schedule() {
   }
 }
 
+void tree_mask(const d::Config &cfg) {
+  struct Queue {
+    void memcpy(void *dst, const void *src, size_t bytes) { std::memcpy(dst, src, bytes); }
+  } q;
+  Reference main(cfg, 4), fork(cfg, 4), expected(cfg, 8);
+  std::array<Row, 12> original{};
+  for (int r = 0; r < 7; ++r)
+    for (int j = 0; j < H; ++j) original[r][j] = ((r * 13 + j * 7) % 23 - 11) / 16.f;
+  for (int layer : {2, 20}) {
+    for (int ancestors = 1; ancestors <= 5; ++ancestors) {
+      main.reset();
+      fork.reset();
+      expected.reset();
+      for (int i = 0; i < 3; ++i) {
+        main.attention(layer, original[i]);
+        fork.attention(layer, original[i]);
+        expected.attention(layer, original[i]);
+      }
+      const d::TreeMask mask{6, ancestors};
+      int32_t records[2 * k::kSegRec]{};
+      records[k::kSegPos] = 3;
+      mask.records(records, 1);
+      auto x = original;
+      std::array<Row, 12> y{};
+      mask.expand(q, x.data(), 1);
+      for (int r = 0; r < mask.attention_rows(); ++r) {
+        const auto row = k::seg_row(records, k::kSegRec, mask.chain, r);
+        auto &path = row.slot == 0 ? main : fork;
+        check(row.pos == path.seq[0].win[layer].n, "wrong ancestor position");
+        y[r] = path.attention(layer, x[r]);
+      }
+      mask.compact(q, y.data(), 1);
+      for (int r = 0; r < ancestors; ++r)
+        check(y[r] == expected.attention(layer, original[r]), "tree changed the main path");
+      check(y[6] == expected.attention(layer, original[6]), "sibling saw a non-ancestor");
+      check(fork.attention(layer, original[1]) == expected.attention(layer, original[1]), "sibling KV continuation");
+    }
+  }
+  std::puts("CSA tree mask matches TP8 for five forks at both compression ratios");
+}
+
 void verify_rollback() {
   for (int rejected = 0; rejected <= d::DSpark::max_depth; ++rejected) {
     int64_t first = 134, second = first;
@@ -334,10 +375,11 @@ int main() {
     check(hot == (stage ? 17490247680ull : 14753464320ull), "UD-IQ1_S aligned hot bytes");
   }
   check(slots == d::slot_state_bytes(cfg, 4096), "lost or replicated CSA state");
-  for (int n : {1, 4, 8, 16}) parity(cfg, n, 1);
+  for (int n : {1, 2, 4, 8, 16}) parity(cfg, n, 1);
   for (int n : {5, 6}) parity(cfg, 1, n);
   parity(cfg, 3, 4);
   for (int width : {2, 3, 4}) parity(cfg, 16, width);
   schedule();
+  tree_mask(cfg);
   verify_rollback();
 }

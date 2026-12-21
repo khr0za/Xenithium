@@ -1,6 +1,7 @@
 #include "pp2_tp4.hpp"
 
 #include "head.hpp"
+#include "xenithium/util/env.hpp"
 #include "model_internal.hpp"
 
 namespace xenithium::arch::deepseek41 {
@@ -28,11 +29,16 @@ struct Endpoint {
 
 Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::string &dir, ModelOptions options)
     : first(check_cards(parent), 0, pp2::ranks), second(parent, pp2::ranks, pp2::ranks),
-      encoder(loader, first, dir, encoder_options(options), true) {
+      encoder(loader, first, dir, encoder_options(options), true),
+      continuous(util::env_unless_zero("XEN_DS41_PP2_CONTINUOUS")) {
   const auto &stats = encoder.load_stats();
   std::fprintf(stderr, "deepseek41 PP2: cards 0-3 layers 0-19, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
                static_cast<unsigned long long>(stats.dense_bytes[0]), static_cast<long long>(stats.hot_bytes[0]),
                static_cast<unsigned long long>(stats.slot_bytes), static_cast<long long>(stats.cold_experts));
+}
+
+void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, int width) {
+  if (pp_ && pp_->continuous) pp_->preview = {depth, cutoff, std::move(lengths), width};
 }
 
 void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt,
@@ -46,14 +52,27 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   // Split independent slots in two, but keep verification chains intact. A long prompt alternates
   // the same two stage buffers. Each stage advances its own position only after its queues finish.
   const int cap = pp2::chunk_rows(n, seg_rows, step_cap_);
+  const int count = seg_rows ? n / seg_rows : 1;
+  const auto preview = std::exchange(pp_->preview, {});
+  const bool continuous = pp_->continuous && count >= 2 &&
+                          (!draft_depth() || (head_->spark && int(preview.lengths.size()) == count)) &&
+                          (count + 1) / 2 * preview.width <= step_cap_;
+  auto &carry = pp_->carry;
+  const bool primed = continuous && carry.matches(slots, count, pos_, tokens, seg_rows);
+  if (primed) carry.commit(input.pos_, input.seq_);
+  carry = {};
   auto encode = [&](pp2::Chunk chunk) {
+    input.head_->lane = (chunk.begin / cap) & 1;
     input.recorded_ = false;
     input.run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows);
     recorded_ |= input.recorded_;
   };
-  auto copy = [&](pp2::Chunk chunk) { pp_->handoff.transfer(src, dst, chunk.rows, cfg_.hidden); };
+  auto copy = [&](pp2::Chunk chunk) {
+    head_->lane = input.head_->lane;
+    pp_->handoff[head_->lane].transfer(src, dst, chunk.rows, cfg_.hidden);
+  };
   auto decode = [&](pp2::Chunk chunk, const auto &lookahead) {
-    pp_->handoff.consume();
+    pp_->handoff[head_->lane].consume();
     const bool last = chunk.begin + chunk.rows == n;
     const bool project = all_heads || last;
     run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows, project, lookahead);
@@ -62,12 +81,32 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       for (int c = 0; c < nc_; ++c)
         fab_.compute(c).memcpy(cards_[c]->prefix_logits, head_->card(c).logits,
                                static_cast<size_t>(chunk.rows) * head_->vocab_per_card() * sizeof(float));
+      if (continuous) {
+        auto draft = [&](const auto &first, const auto &anchors, const auto &starts) {
+          int64_t positions[kMaxSlots]{};
+          for (size_t i = 0; i < first.size(); ++i) positions[first[i]] = starts[i];
+          return gpu_draft(first, anchors, preview.depth, positions);
+        };
+        carry.predict(slots, count, pos_, cap_, tokens, seg_rows, pp_->prefix, preview.lengths,
+                      preview.depth, preview.width, preview.cutoff, cfg_.eos, draft);
+      }
     }
     if (each && project) each(chunk.begin, chunk.rows);
   };
+  // Stage 1 has submitted the last half. Prepare the next first half
+  // on the other socket. Both queues finish before returning to the engine,
+  // so a prompt, cancellation or slot reset can simply forget this result.
+  auto tail = [&] {
+    if (!carry.width) return;
+    input.head_->lane = 0;
+    carry.stage(input.pos_, input.seq_, [&](const auto *ids, int rows, const int *members, int width) {
+      input.run_step(ids, rows, members, width);
+      recorded_ |= input.recorded_;
+    });
+  };
   input.in_prompt_ = prompt;
   try {
-    pp2::pipeline(n, cap, encode, copy, decode);
+    pp2::pipeline(n, cap, encode, copy, decode, primed, tail);
   } catch (...) {
     input.in_prompt_ = false;
     drain();

@@ -24,14 +24,38 @@ inline int64_t stage_segments(int32_t *records, const int64_t *positions, const 
   return need;
 }
 
+// A compact tree has a chain followed by one sibling leaf. Represent
+// its ancestor mask as two causal segments only inside CSA. Both start
+// at the same RoPE position, but the second writes a private cache.
+struct TreeMask {
+  int chain, ancestors;
+  int attention_rows() const { return chain + ancestors + 1; }
+  void records(int32_t *seg, int shadow) const {
+    seg[kernels::kSegRec + kernels::kSegPos] = seg[kernels::kSegPos];
+    seg[kernels::kSegRec + kernels::kSegSlot] = shadow;
+  }
+
+  template<class Queue, class T>
+  void expand(Queue &q, T *x, int hidden) const {
+    q.memcpy(x + (chain + ancestors) * hidden, x + chain * hidden, hidden * sizeof(T));
+    q.memcpy(x + chain * hidden, x, ancestors * hidden * sizeof(T));
+  }
+  template<class Queue, class T>
+  void compact(Queue &q, T *y, int hidden) const {
+    q.memcpy(y + chain * hidden, y + (chain + ancestors) * hidden, hidden * sizeof(T));
+  }
+};
+
 // A padded row would update a real slot's CSA state. Keep exact row counts
 // and separate a chain of tokens from the same number of independent slots.
 struct StepGraphKey {
   static constexpr int max_rows = kernels::kStepRows32;
-  static constexpr int buckets = (DSpark::max_depth + 2) * max_rows;
+  static constexpr int widths = DSpark::max_depth + 3;
+  static constexpr int buckets = (widths + DSpark::max_depth) * max_rows;
   int rows, seg_rows;
   int64_t bound;
   int pair, moe;
+  int ancestors = 0;
 
   static constexpr StepGraphKey make(int rows, int seg_rows, int64_t need, int64_t cap, int pair, int moe) {
     int64_t bound = 1024;
@@ -39,7 +63,7 @@ struct StepGraphKey {
     return {rows, seg_rows, std::min(bound, cap), pair, moe};
   }
 
-  constexpr int bucket() const { return rows - 1 + seg_rows * max_rows; }
+  constexpr int bucket() const { return rows - 1 + (ancestors ? widths + ancestors - 1 : seg_rows) * max_rows; }
   bool operator==(const StepGraphKey &) const = default;
 };
 

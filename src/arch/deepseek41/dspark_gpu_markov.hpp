@@ -121,15 +121,15 @@ inline void score(sycl::queue &q, int slots, int depth, int r, const int32_t *an
       }
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const es::simd<float, 16> v = dot.template select<16, 1>(m * 16) +
-                                      es::block_load<float, 16>(logits + row[m] * vocab + t * 16);
-        es::simd<uint32_t, 16> scores, ids;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          const uint64_t key = markov_key(v[j], base + t * 16 + j);
-          scores[j] = uint32_t(key >> 32);
-          ids[j] = uint32_t(key);
-        }
+        es::simd<float, 16> v = dot.template select<16, 1>(m * 16) +
+                                es::block_load<float, 16>(logits + row[m] * vocab + t * 16);
+        // Keep markov_key in two vectors, including signed zero and NaN.
+        es::simd<uint32_t, 16> bits = v.bit_cast_view<uint32_t>().read();
+        bits.merge(0u, bits == 0x80000000u);
+        es::simd<uint32_t, 16> scores = bits | 0x80000000u;
+        scores.merge(~bits, (bits & 0x80000000u) != 0u);
+        scores.merge(0u, (bits & 0x7fffffffu) > 0x7f800000u);
+        const es::simd<uint32_t, 16> ids = 0xfffffffeu - es::simd<uint32_t, 16>(base + t * 16, 1);
         const Pair pair = top2(scores, ids);
         best[m] = t < groups * items ? pair : combine(best[m], pair);
       }

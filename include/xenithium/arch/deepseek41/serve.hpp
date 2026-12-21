@@ -274,11 +274,16 @@ class StepAdapter final : public core::StepModel {
   int max_rows() const override { return slots() * seg_rows_max(); }
   bool unequal_segments() const override { return spark_.limit() > 0; }
   int layout_depth(int sequences) const override { return draft_depth(sequences); }
-  int step_rows_at(int sequences) const override { return sequences * (1 + draft_depth(sequences)); }
-  int seg_rows_max() const override { return 1 + spark_.limit(); }
-  // CSA stores a single lineage per slot. A sibling would displace the
-  // main suffix and require another target pass to restore it.
-  bool verifies_trees(std::span<const int>, std::span<const int>) const override { return false; }
+  int step_rows_at(int sequences) const override {
+    const int rows = sequences * (1 + draft_depth(sequences));
+    return sequences == 1 && spark_.trees() ? std::min(rows + 1, seg_rows_max()) : rows;
+  }
+  int seg_rows_max() const override { return spark_.max_width(); }
+  std::vector<int> draft_parents(int slot) const override { return spark_.parents(slot); }
+  bool verifies_trees(std::span<const int> slots, std::span<const int>) const override {
+    return slots.size() == 1 && spark_.trees();
+  }
+  int wide_depth() const override { return spark_.trees() ? seg_rows_max() - 1 : 0; }
   int draft_depth(int sequences) const override { return spark_.depth(sequences); }
   int64_t kv_ahead(int depth) const override { return 1 + depth; }
   std::vector<float> draft_probs(int slot) const override { return spark_.confidence(slot); }

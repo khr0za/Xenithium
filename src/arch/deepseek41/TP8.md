@@ -64,11 +64,11 @@ Use `--mtp dspark` for a sidecar in the target pack or `--mtp DIR` for its direc
 
 Each slot stays with one TP4 group. On TP8, even slots use cards 4–7 and odd slots use cards 0–3. A single slot needs only the second group. Each group builds its own vocabulary projection at load time. The three feature taps, attention, expert reductions and Markov picks stay within that group. In [PP2](PP2.md), cards 4–7 draft for every slot.
 
-The target verifies each anchor and its proposals together. TP8 verifies up to 32 rows per pass. PP2 verifies up to 64 rows in two overlapping microbatches of at most 32 rows each. At 16 slots with two proposals each, PP2 verifies 24 rows per microbatch. Rejection rewinds each slot separately. Only accepted positions enter the draft KV cache. The graph cache separates accepted row counts from forward passes by row count and depth.
+The target verifies each anchor and its proposals together. TP8 verifies up to 32 rows per pass. PP2 verifies up to 64 rows in two overlapping microbatches of at most 32 rows each. At 16 slots with two proposals each, PP2 verifies 24 rows per microbatch. Rejection rewinds each slot separately. For one sequence, the GPU drafter combines up to six committed rows with the next draft in one graph. The graph key includes both counts. Each layer projects the accepted features and draft inputs together.
 
 - `XEN_DRAFT_DEPTHS` overrides the adaptive depth by active batch size.
 - `XEN_DRAFT_CONF_CUT` stops proposals at the first DICE confidence below the threshold. Zero disables the cutoff. Verification pads short drafts to the graph width when the context permits. It removes padding before the next draft.
-- With `XEN_DRAFTER_TREE` enabled, DeepSeek 4.1 keeps only the main chain. CSA stores one history per slot, so a sibling would need a separate target pass.
+- With positive `XEN_DRAFTER_TREE` and `XEN_DRAFTER_TREE_SEQS`, one active GPU draft sequence can add one sibling at the least confident proposal. Allow seven step rows for five proposals and the sibling. CSA masks the sibling by placing its ancestors and the leaf in a separate causal segment with a private KV slot. Only attention expands the shared prefix. The head scores all nodes once. If the sibling wins, the model copies its KV row and feature taps and replaces the rejected token in Engram history. Set `XEN_DRAFTER_TREE=0` for chains only.
 - `XEN_LOOKUP` sets the match length for prompt lookup. Use 2 through 8 tokens or 0 to disable it.
 
 ## Host evidence

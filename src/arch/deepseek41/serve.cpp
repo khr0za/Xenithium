@@ -61,6 +61,9 @@ ModelOptions model_options(const serve::Options &o) {
   mo.dspark_path = s.dspark_path;
   mo.pp2_tp4 = util::env_is_one("XEN_DS41_PP2_TP4");
   const bool gpu_spark = !s.dspark_path.empty() && o.tp >= 4 && !util::env_is_one("XEN_DS_DSPARK_HOST");
+  mo.tree = (gpu_spark || (mo.pp2_tp4 && !s.dspark_path.empty())) &&
+            util::env_int_or("XEN_DRAFTER_TREE", o.drafter_tree) > 0 &&
+            util::env_int_or("XEN_DRAFTER_TREE_SEQS", o.drafter_tree_seqs) > 0;
   mo.step_graphs = o.graphs && ((mo.pp2_tp4 || gpu_spark) ? util::env_unless_zero("XEN_STEP_GRAPHS") : util::env_is_one("XEN_STEP_GRAPHS"));
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
   // The server's --reserve default (0.25) is too small here: the prompt group's scratch is placed after the hot experts.
@@ -143,7 +146,7 @@ class Backend final : public serve::Backend {
       spark.tree = util::env_int_or("XEN_DRAFTER_TREE", o_.drafter_tree);
       spark.tree_seqs = util::env_int_or("XEN_DRAFTER_TREE_SEQS", o_.drafter_tree_seqs);
       if (spark.tree > 0 && spark.tree_seqs > 0)
-        std::fprintf(stderr, "server: DeepSeek 4.1 verifies only the main chain to avoid replaying the target for sibling branches\n");
+        std::fprintf(stderr, "server: DeepSeek 4.1 DSpark verification: %s\n", m.tree_enabled() ? "one alternate leaf at B=1" : "chain");
       std::fprintf(stderr, "server: DSpark sidecar %s\n", mo.dspark_path.c_str());
       spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
       const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);

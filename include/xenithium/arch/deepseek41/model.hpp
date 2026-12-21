@@ -95,6 +95,7 @@ struct ModelOptions {
                                      // cache, and with less room most of them come from the drive at every step. 0 = no check
   bool step_graphs = false;
   bool pp2_tp4 = false;              // eight cards, two separate four-rank stages
+  bool tree = false;
   std::string dspark_path;           // optional 1017 GGUF drafter
 };
 
@@ -145,6 +146,10 @@ class Model {
   int draft_depth() const;
   std::vector<int32_t> draft(int32_t anchor, int depth);
   std::vector<DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth);
+  bool tree_enabled() const { return opt_.tree; }
+  void verify_tree(int slot, const int32_t *tokens, int rows, int parent);
+  void accept_tree(int slot, int keep, bool alternate);
+  void preview_verify(int depth, float cutoff, std::vector<int> lengths, int width);
   void begin_verify() { recorded_ = false; }
   bool step_recorded() const { return recorded_; }
   int verify_rows_cap(int width) const;
@@ -272,8 +277,13 @@ class Model {
   Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder);
   struct Pipeline;
   std::unique_ptr<Pipeline> pp_;
+  void copy_tree_state(int from, int to, int64_t start, int64_t end);
+  int tree_ancestors_ = 0, tree_slot_ = -1, tree_rows_ = 0, tree_fork_ = 0;
+  int64_t tree_synced_ = 0;
   void pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt = false,
                      bool all_heads = true, const std::function<void(int, int)> &each = {});
+  std::vector<DraftRow> gpu_draft(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
+                                  int depth, const int64_t *positions);
   struct Card;
   struct Sets;
   struct PartRun;

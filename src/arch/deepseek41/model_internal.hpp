@@ -18,7 +18,15 @@ struct Model::Pipeline {
   Pipeline(const l0::Loader &loader, Fabric &parent, const std::string &dir, ModelOptions options);
   Fabric first, second;
   Model encoder;
-  pp2::Handoff handoff;
+  pp2::Handoff handoff[2];
+  pp2::Carry carry;
+  bool continuous;
+  struct Preview {
+    int depth = 0;
+    float cutoff = 0;
+    std::vector<int> lengths;
+    int width = 1;
+  } preview;
   std::vector<int32_t> prefix;
 };
 
