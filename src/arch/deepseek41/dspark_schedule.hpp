@@ -1415,7 +1415,13 @@ class DSparkSchedule {
   using SpecAccept = core::StepModel::SpecAccept;
   struct Slot {
     static constexpr int kTrackedPos = 15;
+    static constexpr int kHistCap = 32768;
+    static constexpr int kGramTable = 16384;
+    static constexpr int kGramMask = kGramTable - 1;
     std::vector<int32_t> prompt;
+    std::vector<int32_t> history;
+    std::vector<int32_t> gram_head;
+    std::vector<int32_t> gram_prev;
     int requested = 0;
     std::vector<float> confidence;
     std::vector<int> parents;
@@ -1573,8 +1579,11 @@ class DSparkSchedule {
   }
   void prompt(int slot, const int32_t *tokens, int n) {
     last_ = slot;
-    auto &p = slots_[slot].prompt;
-    if (opt_.lookup && depth(1)) p.insert(p.end(), tokens, tokens + n);
+    auto &s = slots_[slot];
+    if (opt_.lookup && depth(1)) {
+      s.prompt.insert(s.prompt.end(), tokens, tokens + n);
+      append_history(s, tokens, n);
+    }
   }
   void host_logits() { slots_[last_].host = true; }
   const auto &confidence(int slot) const { return slots_[slot].confidence; }
@@ -1582,6 +1591,7 @@ class DSparkSchedule {
   std::vector<int32_t> first(int slot, int32_t anchor, int count, int sequences) {
     auto &s = slots_[slot];
     auto prompt = std::move(s.prompt);
+    append_history(s, &anchor, 1);
     count = std::min(count, depth(sequences));
     if (count <= 0) return {};
     // The engine's lookup starts only after the first verify. Search
@@ -1959,6 +1969,12 @@ class DSparkSchedule {
         kept += p.n - 1;
       }
       if (s.rows > 1) observe_slot_accept(slots_[s.slot], s.rows - 1, p.n - 1);
+      if (opt_.lookup > 0 && depth(1) > 0) {
+        auto &sl = slots_[s.slot];
+        if (sl.history.empty() && s.offset < static_cast<int>(tokens_.size()))
+          append_history(sl, &tokens_[static_cast<size_t>(s.offset)], 1);
+        append_history(sl, p.next, p.n);
+      }
       slots_[s.slot].requested = 0;
       slots_[s.slot].confidence.clear();
       slots_[s.slot].parents.clear();
@@ -2057,6 +2073,19 @@ class DSparkSchedule {
         const auto conts = predict_top2_continuations(tokens_.data() + v.offset, par, v.rows, picks_.data() + v.offset,
                                                       v.base_pos);
         if (conts.empty() || conts[0].next_pos + d >= m_.capacity()) return;
+        if (opt_.lookup > 0 && verified_.size() == 1 && !slots_[v.slot].gram_head.empty()) {
+          const auto &sl = slots_[v.slot];
+          int32_t tail[16];
+          int tlen = 0;
+          const int hist_take = std::min<int>(static_cast<int>(sl.history.size()),
+                                              std::max(0, 16 - static_cast<int>(conts[0].path.size())));
+          const int hist_off = static_cast<int>(sl.history.size()) - hist_take;
+          for (int i = 0; i < hist_take; ++i) tail[tlen++] = sl.history[static_cast<size_t>(hist_off + i)];
+          for (size_t j = 1; j < conts[0].path.size() && tlen < 15; ++j)
+            tail[tlen++] = tokens_[static_cast<size_t>(v.offset + conts[0].path[j])];
+          if (tlen < 16) tail[tlen++] = conts[0].anchor;
+          if (!lookup_suffix_continuation(sl, tail, tlen, 1).empty()) return;
+        }
         p_slots.push_back(v.slot);
         p_anchors.push_back(conts[0].anchor);
         p_pos.push_back(conts[0].next_pos);
@@ -2096,12 +2125,192 @@ class DSparkSchedule {
     }
   }
 
+  int gram_len() const { return std::clamp(opt_.lookup, 1, 4); }
+
+  static uint32_t gram_hash(const int32_t *p, int len) {
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < len; ++i) {
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(p[i])) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      h *= 0xbf58476d1ce4e5b9ull;
+    }
+    return static_cast<uint32_t>((h ^ (h >> 32)) & static_cast<uint64_t>(Slot::kGramMask));
+  }
+
+  void append_history(Slot &s, const int32_t *toks, int n) {
+    if (opt_.lookup <= 0 || depth(1) <= 0 || !toks || n <= 0) return;
+    if (s.gram_head.empty()) s.gram_head.assign(Slot::kGramTable, -1);
+    const int gl = gram_len();
+    for (int i = 0; i < n; ++i) {
+      const int idx = static_cast<int>(s.history.size());
+      s.history.push_back(toks[i]);
+      s.gram_prev.push_back(-1);
+      if (idx + 1 >= gl) {
+        const uint32_t h = gram_hash(s.history.data() + idx + 1 - gl, gl);
+        s.gram_prev[static_cast<size_t>(idx)] = s.gram_head[h];
+        s.gram_head[h] = idx;
+      }
+    }
+    if (static_cast<int>(s.history.size()) > Slot::kHistCap + 4096) {
+      const int drop = static_cast<int>(s.history.size()) - Slot::kHistCap;
+      s.history.erase(s.history.begin(), s.history.begin() + drop);
+      s.gram_head.assign(Slot::kGramTable, -1);
+      s.gram_prev.assign(s.history.size(), -1);
+      for (int idx = gl - 1; idx < static_cast<int>(s.history.size()); ++idx) {
+        const uint32_t h = gram_hash(s.history.data() + idx + 1 - gl, gl);
+        s.gram_prev[static_cast<size_t>(idx)] = s.gram_head[h];
+        s.gram_head[h] = idx;
+      }
+    }
+  }
+
+  std::vector<int32_t> lookup_suffix_continuation(const Slot &s, const int32_t *tail, int tail_len,
+                                                  int max_ext) const {
+    std::vector<int32_t> out;
+    if (opt_.lookup <= 0 || s.gram_head.empty() || !tail || tail_len < opt_.lookup || max_ext <= 0) return out;
+    const int hsz = static_cast<int>(s.history.size());
+    if (hsz <= opt_.lookup) return out;
+    const int gl = gram_len();
+    const uint32_t h = gram_hash(tail + tail_len - gl, gl);
+    int best_pos = -1, best_len = opt_.lookup - 1;
+    int hops = 0;
+    for (int pos = s.gram_head[h]; pos >= opt_.lookup - 1 && hops < 24; pos = s.gram_prev[static_cast<size_t>(pos)], ++hops) {
+      if (pos + 1 >= hsz) continue;
+      int mlen = 0;
+      const int lim = std::min(tail_len, pos + 1);
+      while (mlen < lim && s.history[static_cast<size_t>(pos - mlen)] == tail[tail_len - 1 - mlen]) ++mlen;
+      if (mlen > best_len) {
+        best_len = mlen;
+        best_pos = pos;
+        if (mlen == tail_len) break;
+      }
+    }
+    if (best_pos < 0) return out;
+    const int take = std::min(max_ext, hsz - (best_pos + 1));
+    out.assign(s.history.begin() + best_pos + 1, s.history.begin() + best_pos + 1 + take);
+    return out;
+  }
+
+  static int snap_beam_bucket(int want, int avail) {
+    if (avail <= 2) return std::max(1, avail);
+    constexpr int kBeamBuckets[] = {6, 8, 12, 16};
+    for (int b : kBeamBuckets)
+      if (b >= want) return std::min(b, avail);
+    return avail;
+  }
+
+  // Losslessly fuse prompt/generation suffix matches into a greedy MarkovBeamTree:
+  // (1) grafts or boosts any matching root suffix branch, and
+  // (2) extends Beam-0's depth-5 leaf past DSpark::max_depth (up to depth 15) when
+  //     the predicted leaf tail matches earlier context, preserving <= budget nodes
+  //     and exact NativeTreeMask causal invariants.
+  void fuse_suffix_into_beam_tree(const Slot &s, int slot, int32_t anchor, int budget,
+                                  spark::MarkovBeamTree &tree) const {
+    if (opt_.lookup <= 0 || s.gram_head.empty() || tree.count < 1 || budget < 2) return;
+    const int cap = std::min(budget, spark::markov_tree_max_nodes);
+    const int max_depth_cap = static_cast<int>(
+        std::min<int64_t>(spark::markov_tree_max_nodes - 1, std::max<int64_t>(0, m_.capacity() - m_.position(slot) - 1)));
+    if (max_depth_cap < 2) return;
+
+    std::vector<spark::MarkovBeamCand> pool;
+    pool.reserve(40);
+    std::vector<int8_t> sib_cnt(static_cast<size_t>(tree.count), 0);
+    std::vector<int8_t> depth_of(static_cast<size_t>(tree.count), 0);
+    pool.push_back({anchor, -1, 0, 0, 1.f, 1.f, 0.f});
+    for (int r = 1; r < tree.count; ++r) {
+      const int p = std::clamp(static_cast<int>(tree.parent[r]), 0, r - 1);
+      depth_of[static_cast<size_t>(r)] = static_cast<int8_t>(depth_of[static_cast<size_t>(p)] + 1);
+      pool.push_back({tree.ids[r], static_cast<int16_t>(p), depth_of[static_cast<size_t>(r)],
+                      sib_cnt[static_cast<size_t>(p)]++, tree.step_prob[r], tree.cum_prob[r], 0.f});
+    }
+
+    auto find_child = [&](int parent_idx, int32_t tok) -> int {
+      for (int i = 1; i < static_cast<int>(pool.size()); ++i)
+        if (pool[static_cast<size_t>(i)].parent == parent_idx && pool[static_cast<size_t>(i)].token == tok) return i;
+      return -1;
+    };
+    auto append_chain = [&](int start_node, const std::vector<int32_t> &ext, float base_cp) {
+      int cur = start_node;
+      int cur_d = static_cast<int>(pool[static_cast<size_t>(cur)].depth);
+      float cur_cp = base_cp;
+      for (int32_t tok : ext) {
+        if (cur_d >= max_depth_cap || static_cast<int>(pool.size()) >= spark::markov_beam_max_cand) break;
+        const int existing = find_child(cur, tok);
+        if (existing >= 0) {
+          cur_cp = std::max(cur_cp * 0.82f, pool[static_cast<size_t>(existing)].cum_prob);
+          pool[static_cast<size_t>(existing)].cum_prob = cur_cp;
+          cur = existing;
+          ++cur_d;
+          continue;
+        }
+        const int ni = static_cast<int>(pool.size());
+        cur_cp *= 0.82f;
+        const int8_t sr = sib_cnt[static_cast<size_t>(cur)]++;
+        pool.push_back({tok, static_cast<int16_t>(cur), static_cast<int8_t>(cur_d + 1), sr, 0.82f, cur_cp, 0.f});
+        sib_cnt.push_back(0);
+        cur = ni;
+        ++cur_d;
+      }
+    };
+
+    const bool has_anchor_at_end = !s.history.empty() && s.history.back() == anchor;
+    // 1. Root suffix match (extends matching main path or grafts high-yield suffix branch).
+    {
+      int32_t tail[16];
+      int tlen = 0;
+      const int take = std::min<int>(static_cast<int>(s.history.size()), has_anchor_at_end ? 16 : 15);
+      const int off = static_cast<int>(s.history.size()) - take;
+      for (int i = 0; i < take; ++i) tail[tlen++] = s.history[static_cast<size_t>(off + i)];
+      if (!has_anchor_at_end && tlen < 16) tail[tlen++] = anchor;
+      const auto ext = lookup_suffix_continuation(s, tail, tlen, std::min(10, max_depth_cap));
+      if (!ext.empty()) append_chain(0, ext, 1.f);
+    }
+
+    // 2. Beam-0 main-chain leaf extension past depth 5 (up to max_depth_cap <= 15).
+    {
+      int cur = 0;
+      int32_t main_toks[spark::markov_tree_max_nodes];
+      int main_len = 0;
+      while (main_len < spark::markov_tree_max_nodes) {
+        int next = -1;
+        for (int i = 1; i < static_cast<int>(pool.size()); ++i) {
+          if (pool[static_cast<size_t>(i)].parent == cur && pool[static_cast<size_t>(i)].sib_rank == 0) {
+            next = i;
+            break;
+          }
+        }
+        if (next < 0) break;
+        main_toks[main_len++] = pool[static_cast<size_t>(next)].token;
+        cur = next;
+      }
+      if (main_len >= 1 && main_len < max_depth_cap) {
+        int32_t tail[16];
+        int tlen = 0;
+        const int keep_hist = std::max(0, 16 - main_len - (has_anchor_at_end ? 0 : 1));
+        const int take = std::min<int>(static_cast<int>(s.history.size()), keep_hist);
+        const int off = static_cast<int>(s.history.size()) - take;
+        for (int i = 0; i < take; ++i) tail[tlen++] = s.history[static_cast<size_t>(off + i)];
+        if (!has_anchor_at_end && tlen < 16) tail[tlen++] = anchor;
+        for (int i = 0; i < main_len && tlen < 16; ++i) tail[tlen++] = main_toks[i];
+        const auto ext = lookup_suffix_continuation(s, tail, tlen, std::min(8, max_depth_cap - main_len));
+        if (!ext.empty()) append_chain(cur, ext, std::max(pool[static_cast<size_t>(cur)].cum_prob, 0.25f));
+      }
+    }
+
+    if (static_cast<int>(pool.size()) > tree.count) {
+      spark::build_markov_beam_tree(pool.data(), static_cast<int>(pool.size()), anchor, cap, tree, false);
+    }
+  }
+
   std::vector<int32_t> beam_proposals(Slot &s, int slot, int32_t anchor, int count) {
     s.requested = count;
     if constexpr (kTreeBeamDraft && kTreeNative) {
       const int budget = max_tree_nodes();
-      const auto raw_tree = m_.draft_beam_tree(slot, anchor, count, budget);
+      const auto td0 = std::chrono::steady_clock::now();
+      auto raw_tree = m_.draft_beam_tree(slot, anchor, count, budget);
+      observe_draft_time(td0);
       const bool preserve_order = s.sampling.temperature > 0.f;
+      if (opt_.lookup > 0 && !preserve_order)
+        fuse_suffix_into_beam_tree(s, slot, anchor, budget, raw_tree);
       const bool may_trim = raw_tree.count > budget || (varlen_b1() && cost_model_.calibrated() && opt_.depths.empty());
       s.parents.clear();
       s.confidence.clear();
@@ -2111,7 +2320,8 @@ class DSparkSchedule {
         rerank_beam_tree_ecospec(raw_tree, budget, cost_model_, eco, preserve_order);
         int keep = eco.count;
         if (keep > 1 && varlen_b1() && cost_model_.calibrated() && opt_.depths.empty()) {
-          keep = std::max(2, cost_model_.pick_tree_nodes(eco.cum_prob, keep));
+          const int opt_r = cost_model_.pick_tree_nodes(eco.cum_prob, keep, draft_ms_est_);
+          keep = snap_beam_bucket(opt_r, keep);
         }
         if (keep > 1) {
           s.parents.reserve(static_cast<size_t>(keep));

@@ -132,11 +132,14 @@ struct MarkovBeamTree {
   NativeTreeMask mask{};
 };
 
-// Best-first frontier tree builder maximizing total expected accepted tokens
-// sum_{u in Tree \ {0}} cum_prob[u] over up to max_nodes <= 16 compact nodes.
+// Best-first frontier tree builder over up to max_nodes <= 16 compact nodes.
 // When preserve_draw_order is true (stochastic Gumbel-Top-K mode), sibling k > 0
 // under a parent is unlocked only after sibling k - 1 joins, preserving exact
 // Plackett-Luce prefix and row-index draw order for lossless Leviathan/Chen tree verify.
+// In greedy mode (preserve_draw_order == false), first reserves the full Beam-0
+// main chain so beam16 dominates linear k=4/5 pointwise, then fills remaining
+// slots with depth-calibrated continuation scores (compensating for flat T=1
+// [MASK] softmax decay on depths >= 2) while skipping duplicate (parent, token).
 inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, int32_t anchor,
                                    int max_nodes, MarkovBeamTree &out, bool preserve_draw_order = false) {
   out = {};
@@ -155,30 +158,70 @@ inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, 
   }
   mapped[0] = 0;
   const int n = cand_count < markov_beam_max_cand ? cand_count : markov_beam_max_cand;
+  auto add_node = [&](int idx) {
+    const int r = out.count++;
+    mapped[idx] = static_cast<int8_t>(r);
+    if (preserve_draw_order) ++next_sib[cands[idx].parent];
+    out.ids[r] = cands[idx].token;
+    out.parent[r] = mapped[cands[idx].parent];
+    out.step_prob[r] = cands[idx].step_prob;
+    out.cum_prob[r] = cands[idx].cum_prob;
+  };
+  if (!preserve_draw_order) {
+    // Guarantee the full greedy main chain (sib_rank == 0 off root -> leaf).
+    int cur = 0;
+    while (out.count < max_nodes) {
+      int best = -1;
+      float best_p = -1.f;
+      for (int i = 1; i < n; ++i) {
+        if (mapped[i] >= 0 || cands[i].parent != cur || cands[i].sib_rank != 0) continue;
+        const float cp = cands[i].cum_prob;
+        if (cp > 0.f && (best < 0 || cp > best_p)) {
+          best = i;
+          best_p = cp;
+        }
+      }
+      if (best < 0) break;
+      add_node(best);
+      cur = best;
+    }
+  }
   while (out.count < max_nodes) {
     int best = -1;
-    float best_p = -1.f;
+    float best_sc = -1.f;
     for (int i = 1; i < n; ++i) {
       if (mapped[i] >= 0) continue;
       const int p = cands[i].parent;
       if (p < 0 || p >= n || mapped[p] < 0) continue;
       if (preserve_draw_order && cands[i].sib_rank != next_sib[p]) continue;
       const float cp = cands[i].cum_prob;
-      if (best < 0 || cp > best_p ||
-          (cp == best_p && (cands[i].depth < cands[best].depth ||
-                            (cands[i].depth == cands[best].depth && i < best)))) {
+      if (!(cp > 0.f)) continue;
+      if (!preserve_draw_order) {
+        bool dup = false;
+        const int8_t par_row = mapped[p];
+        for (int r = 1; r < out.count; ++r) {
+          if (out.parent[r] == par_row && out.ids[r] == cands[i].token) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) continue;
+      }
+      float sc = cp;
+      if (!preserve_draw_order && cands[i].sib_rank == 0 && cands[i].depth >= 2) {
+        float boost = 1.f;
+        for (int d = 1; d < static_cast<int>(cands[i].depth); ++d) boost *= 1.6f;
+        sc = cp * boost;
+      }
+      if (best < 0 || sc > best_sc ||
+          (sc == best_sc && (cands[i].depth < cands[best].depth ||
+                             (cands[i].depth == cands[best].depth && i < best)))) {
         best = i;
-        best_p = cp;
+        best_sc = sc;
       }
     }
-    if (best < 0 || !(best_p > 0.f)) break;
-    const int r = out.count++;
-    mapped[best] = static_cast<int8_t>(r);
-    if (preserve_draw_order) ++next_sib[cands[best].parent];
-    out.ids[r] = cands[best].token;
-    out.parent[r] = mapped[cands[best].parent];
-    out.step_prob[r] = cands[best].step_prob;
-    out.cum_prob[r] = best_p;
+    if (best < 0 || !(best_sc > 0.f)) break;
+    add_node(best);
   }
   NativeTreeMask::build_unchecked(out.parent, out.count, out.mask);
 }
@@ -396,8 +439,11 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
     int next_active = 0;
     if (st.cand_count > start_cand) {
       int chosen[markov_beam_width]{};
-      if (!(early_cut > 0.f) || st.cands[start_cand].cum_prob >= early_cut)
-        chosen[next_active++] = start_cand;  // Beam 0 tracks main chain while above cutoff.
+      // Gate Beam 0 on marginal step_prob so cumulative T=1 softmax decay does not
+      // abort confident depth 2..5 main-chain expansions while uniform/flat logits stop at depth 1.
+      if (!(early_cut > 0.f) || st.cands[start_cand].step_prob >= early_cut)
+        chosen[next_active++] = start_cand;
+      const float sec_cum_cut = early_cut * 0.125f;
       while (next_active < markov_beam_width) {
         int best_i = -1;
         float best_p = -1.f;
@@ -406,7 +452,7 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
           for (int u = 0; u < next_active; ++u) used |= (chosen[u] == i);
           if (used) continue;
           const float cp = st.cands[i].cum_prob;
-          if (early_cut > 0.f && !(cp >= early_cut)) continue;
+          if (early_cut > 0.f && (!(st.cands[i].step_prob >= early_cut) || !(cp >= sec_cum_cut))) continue;
           if (best_i < 0 || cp > best_p) {
             best_i = i;
             best_p = cp;
@@ -466,6 +512,7 @@ template <int M, bool Stochastic = false> class DSparkMarkov;
 class DSparkMarkovPrefilter;
 template <bool Stochastic = false> class DSparkMarkovTopK;
 template <bool Stochastic = false> class DSparkMarkovBeamTopK;
+template <bool Stochastic = false> class DSparkMarkovBeamFull;
 class DSparkBeamMerge;
 class DSparkBeamTree;
 class DSparkMerge;
@@ -894,86 +941,222 @@ inline void step_confidence(sycl::queue &q, int slots, int depth, int r, const i
   });
 }
 
-// Score M=4 active Markov beam prefixes in parallel over the prefiltered tiles
-// (4 workgroups x 64 lanes using dot_tile_i8<1> -> identical GRF budget to TopK).
-// Emits top-4 (ordered rank score, inverted id, raw scaled logit) + tile (max, sum_exp).
+template <bool Stochastic>
+inline es::simd<uint32_t, 16> beam_pack_tile(es::simd<float, 16> raw, const es::simd<float, 16> &gumbel,
+                                             uint32_t tok_base, const MarkovSampleParams &sp) SYCL_ESIMD_FUNCTION {
+  es::simd<float, 16> v_scaled = raw;
+  if constexpr (Stochastic) {
+    if (sp.inv_temp > 0.f) v_scaled *= sp.inv_temp;
+  }
+  const es::simd<uint32_t, 16> vbits = v_scaled.bit_cast_view<uint32_t>().read();
+  const auto non_fin = (vbits & 0x7f800000u) == 0x7f800000u;
+  es::simd<float, 16> v_fin = v_scaled;
+  v_fin.merge(-INFINITY, non_fin);
+  const float tmax = es::hmax<float>(v_fin);
+  float tsum = 0.f;
+  if ((std::bit_cast<uint32_t>(tmax) & 0x7f800000u) != 0x7f800000u) {
+    es::simd<float, 16> ex = es::exp(v_fin - tmax);
+    ex.merge(0.f, non_fin);
+    tsum = es::reduce<float>(ex, std::plus<>());
+  }
+  es::simd<float, 16> v_rank = v_scaled;
+  if constexpr (Stochastic) {
+    if (sp.inv_temp > 0.f) v_rank += gumbel;
+  }
+  es::simd<uint32_t, 16> scores = order_scores(v_rank);
+  es::simd<uint32_t, 16> ids = 0xfffffffeu - es::simd<uint32_t, 16>(tok_base, 1u);
+  es::simd<uint32_t, 16> out(0u);
+#pragma unroll
+  for (int i = 0; i < markov_beam_top; ++i) {
+    const uint32_t peak = es::hmax<uint32_t>(scores);
+    auto tied = ids;
+    tied.merge(0u, scores != peak);
+    const uint32_t winner = es::hmax<uint32_t>(tied);
+    const auto hit = ids == winner;
+    es::simd<float, 16> sel(0.f);
+    sel.merge(v_scaled, hit);
+    const float w_raw = es::reduce<float>(sel, std::plus<>());
+    out[i] = peak;
+    out[4 + i] = winner;
+    out[8 + i] = std::bit_cast<uint32_t>(w_raw);
+    scores.merge(0u, hit);
+    ids.merge(0u, hit);
+  }
+  out[12] = std::bit_cast<uint32_t>(tmax);
+  out[13] = std::bit_cast<uint32_t>(tsum);
+  return out;
+}
+
+// Score M=4 active Markov beam prefixes in one fused pass over prefiltered tiles
+// (16 WGs x 4 lanes = 64 tiles; stages up to 4 W1 vectors in SLM and calls dot_tile_i8<1/4>
+// so each W2 tile, w2_scale, logits tile, and Gumbel draw is read once across all beams).
 template <bool Stochastic = false>
 inline void score_prefiltered_beam(sycl::queue &q, int r, const int32_t *anchor, const MarkovBeamState *state,
                                    const bf16 *w1, const int8_t *w2, const float *w2_scale, const float *logits,
                                    const int32_t *cand_tiles, int prefilter_tiles, int card, uint32_t *partial,
                                    const MarkovSampleParams *sample_dev = nullptr) {
-  constexpr int groups = markov_groups, vocab = DSpark::vocab / 4;
+  constexpr int groups = markov_groups, items = 4, wgs = groups / items, vocab = DSpark::vocab / 4;
   const int base = card * vocab;
   q.parallel_for<DSparkMarkovBeamTopK<Stochastic>>(
-      sycl::nd_range<1>(size_t(markov_beam_width) * groups, groups),
+      sycl::nd_range<1>(size_t(wgs) * items, items),
       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    es::slm_init<markov_width * sizeof(bf16)>();
+    es::slm_init<markov_beam_width * markov_width * sizeof(bf16)>();
     constexpr auto sc_hint = es::properties{es::cache_hint_L1<es::cache_hint::streaming>,
                                             es::cache_hint_L2<es::cache_hint::cached>, es::alignment<16>};
-    const int b = it.get_group(0), lane = it.get_local_id(0);
+    const int lane = it.get_local_id(0);
+    const int l = it.get_group(0) * items + lane;
     const int active = r == 0 ? 1 : state->active_beams;
     if (active <= 0) return;
-    const int prev = r == 0 ? anchor[0] : state->prev_tok[b < active ? b : 0];
-    if (lane < 16) {
-      const es::simd<bf16, 16> lat = es::block_load<bf16, 16>(w1 + size_t(prev) * markov_width + lane * 16);
-      es::slm_block_store<bf16, 16>(static_cast<uint32_t>(lane * 32), lat);
+#pragma unroll
+    for (int m = 0; m < markov_beam_width; ++m) {
+      if (m == 0 || active > 1) {
+        const int prev = r == 0 ? anchor[0] : state->prev_tok[m < active ? m : 0];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int off = (lane * 4 + c) * 16;
+          const es::simd<bf16, 16> lat = es::block_load<bf16, 16>(w1 + size_t(prev) * markov_width + off);
+          es::slm_block_store<bf16, 16>(static_cast<uint32_t>((m * markov_width + off) * 2), lat);
+        }
+      }
     }
     es::barrier();
-    es::simd<uint32_t, 16> out(0u);
-    out[12] = 0xff800000u;  // -INFINITY
-    if (b < active && lane < prefilter_tiles) {
-      const int t = cand_tiles[r * prefilter_tiles + lane];
-      const es::simd<float, 16> dot = dot_tile_i8<1>(w2 + markov_i8_tile(t), 0);
-      const es::simd<float, 16> sc = es::block_load<float, 16>(w2_scale + size_t(t) * 16, sc_hint);
-      const es::simd<float, 16> raw = dot * sc + es::block_load<float, 16>(logits + size_t(r) * vocab + size_t(t) * 16);
-      es::simd<float, 16> v_scaled = raw;
-      MarkovSampleParams sp{};
-      if constexpr (Stochastic) {
-        if (sample_dev && sample_dev->inv_temp > 0.f) {
-          sp = *sample_dev;
-          v_scaled *= sp.inv_temp;
-        }
-      }
-      const es::simd<uint32_t, 16> vbits = v_scaled.bit_cast_view<uint32_t>().read();
-      const auto non_fin = (vbits & 0x7f800000u) == 0x7f800000u;
-      es::simd<float, 16> v_fin = v_scaled;
-      v_fin.merge(-INFINITY, non_fin);
-      const float tmax = es::hmax<float>(v_fin);
-      float tsum = 0.f;
-      if ((std::bit_cast<uint32_t>(tmax) & 0x7f800000u) != 0x7f800000u) {
-        es::simd<float, 16> ex = es::exp(v_fin - tmax);
-        ex.merge(0.f, non_fin);
-        tsum = es::reduce<float>(ex, std::plus<>());
-      }
-      es::simd<float, 16> v_rank = v_scaled;
-      if constexpr (Stochastic) {
-        if (sp.inv_temp > 0.f) {
-          v_rank += esimd_gumbel_16(sp.seed, sp.pos + static_cast<uint64_t>(r),
-                                    static_cast<uint32_t>(base + t * 16));
-        }
-      }
-      es::simd<uint32_t, 16> scores = order_scores(v_rank);
-      es::simd<uint32_t, 16> ids = 0xfffffffeu - es::simd<uint32_t, 16>(static_cast<uint32_t>(base + t * 16), 1u);
+    if (l >= prefilter_tiles) {
+      es::simd<uint32_t, 16> empty(0u);
+      empty[12] = 0xff800000u;  // -INFINITY
 #pragma unroll
-      for (int i = 0; i < markov_beam_top; ++i) {
-        const uint32_t peak = es::hmax<uint32_t>(scores);
-        auto tied = ids;
-        tied.merge(0u, scores != peak);
-        const uint32_t winner = es::hmax<uint32_t>(tied);
-        const auto hit = ids == winner;
-        es::simd<float, 16> sel(0.f);
-        sel.merge(v_scaled, hit);
-        const float w_raw = es::reduce<float>(sel, std::plus<>());
-        out[i] = peak;
-        out[4 + i] = winner;
-        out[8 + i] = std::bit_cast<uint32_t>(w_raw);
-        scores.merge(0u, hit);
-        ids.merge(0u, hit);
+      for (int m = 0; m < markov_beam_width; ++m) {
+        if (m < active)
+          es::block_store<uint32_t, 16>(partial + (size_t(m) * groups + l) * 16, empty,
+                                        es::properties{es::alignment<16>});
       }
-      out[12] = std::bit_cast<uint32_t>(tmax);
-      out[13] = std::bit_cast<uint32_t>(tsum);
+      return;
     }
-    es::block_store<uint32_t, 16>(partial + (size_t(b) * groups + lane) * 16, out,
+    const int t = cand_tiles[r * prefilter_tiles + l];
+    const es::simd<float, 16> sc = es::block_load<float, 16>(w2_scale + size_t(t) * 16, sc_hint);
+    const es::simd<float, 16> base_log = es::block_load<float, 16>(logits + size_t(r) * vocab + size_t(t) * 16);
+    MarkovSampleParams sp{};
+    es::simd<float, 16> gumbel(0.f);
+    if constexpr (Stochastic) {
+      if (sample_dev && sample_dev->inv_temp > 0.f) {
+        sp = *sample_dev;
+        gumbel = esimd_gumbel_16(sp.seed, sp.pos + static_cast<uint64_t>(r), static_cast<uint32_t>(base + t * 16));
+      }
+    }
+    const uint32_t tok_base = static_cast<uint32_t>(base + t * 16);
+    if (active == 1) {
+      const es::simd<float, 16> dot = dot_tile_i8<1>(w2 + markov_i8_tile(t), 0u);
+      const es::simd<uint32_t, 16> out = beam_pack_tile<Stochastic>(dot * sc + base_log, gumbel, tok_base, sp);
+      es::block_store<uint32_t, 16>(partial + size_t(l) * 16, out, es::properties{es::alignment<16>});
+    } else {
+      const es::simd<float, markov_beam_width * 16> dot = dot_tile_i8<markov_beam_width>(w2 + markov_i8_tile(t), 0u);
+#pragma unroll
+      for (int m = 0; m < markov_beam_width; ++m) {
+        if (m < active) {
+          const es::simd<float, 16> dm = dot.template select<16, 1>(m * 16);
+          const es::simd<uint32_t, 16> out = beam_pack_tile<Stochastic>(dm * sc + base_log, gumbel, tok_base, sp);
+          es::block_store<uint32_t, 16>(partial + (size_t(m) * groups + l) * 16, out,
+                                        es::properties{es::alignment<16>});
+        }
+      }
+    }
+  });
+}
+
+// Full-vocab fused M=4 Markov beam scoring over all L2-resident W2 tiles (no prefilter pruning).
+// Emits the exact [4][64][16] partial layout consumed by beam_merge.
+template <bool Stochastic = false>
+inline void score_full_beam(sycl::queue &q, int r, const int32_t *anchor, const MarkovBeamState *state,
+                            const bf16 *w1, const int8_t *w2, const float *w2_scale, const float *logits,
+                            int card, uint32_t *partial, const MarkovSampleParams *sample_dev = nullptr) {
+  constexpr int groups = markov_groups, items = 16;
+  constexpr int vocab = DSpark::vocab / 4, tiles = vocab / 16;
+  constexpr uint32_t w1_slm_bytes = markov_beam_width * markov_width * sizeof(bf16);
+  constexpr uint32_t part_slm_bytes = markov_beam_width * items * 16 * sizeof(uint32_t);
+  const int base = card * vocab;
+  q.parallel_for<DSparkMarkovBeamFull<Stochastic>>(
+      sycl::nd_range<1>(size_t(groups) * items, items),
+      [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<w1_slm_bytes + part_slm_bytes>();
+    constexpr auto sc_hint = es::properties{es::cache_hint_L1<es::cache_hint::streaming>,
+                                            es::cache_hint_L2<es::cache_hint::cached>, es::alignment<16>};
+    const int group = it.get_group(0), lane = it.get_local_id(0);
+    const uint32_t zero = static_cast<uint32_t>(r < 0);
+    const int active = r == 0 ? 1 : state->active_beams;
+    if (active <= 0) return;
+#pragma unroll
+    for (int m = 0; m < markov_beam_width; ++m) {
+      if (m == 0 || active > 1) {
+        const int prev = r == 0 ? anchor[0] : state->prev_tok[m < active ? m : 0];
+        const es::simd<bf16, 16> lat = es::block_load<bf16, 16>(w1 + size_t(prev) * markov_width + lane * 16);
+        es::slm_block_store<bf16, 16>(static_cast<uint32_t>((m * markov_width + lane * 16) * 2), lat);
+      }
+    }
+    es::barrier();
+    MarkovSampleParams sp{};
+    if constexpr (Stochastic) {
+      if (sample_dev && sample_dev->inv_temp > 0.f) sp = *sample_dev;
+    }
+    es::simd<uint32_t, 16> acc[markov_beam_width];
+#pragma unroll
+    for (int m = 0; m < markov_beam_width; ++m) {
+      acc[m] = 0u;
+      acc[m][12] = 0xff800000u;  // -INFINITY
+    }
+    bool first_tile = true;
+    for (int t = group * items + lane; t < tiles; t += groups * items) {
+      const es::simd<float, 16> sc = es::block_load<float, 16>(w2_scale + size_t(t) * 16, sc_hint);
+      const es::simd<float, 16> base_log = es::block_load<float, 16>(logits + size_t(r) * vocab + size_t(t) * 16);
+      es::simd<float, 16> gumbel(0.f);
+      if constexpr (Stochastic) {
+        if (sp.inv_temp > 0.f)
+          gumbel = esimd_gumbel_16(sp.seed, sp.pos + static_cast<uint64_t>(r), static_cast<uint32_t>(base + t * 16));
+      }
+      const uint32_t tok_base = static_cast<uint32_t>(base + t * 16);
+      if (active == 1) {
+        const es::simd<float, 16> dot = dot_tile_i8<1>(w2 + markov_i8_tile(t), 0u);
+        const es::simd<uint32_t, 16> cur = beam_pack_tile<Stochastic>(dot * sc + base_log, gumbel, tok_base, sp);
+        acc[0] = first_tile ? cur : beam_merge_16(acc[0], cur, zero);
+      } else {
+        const es::simd<float, markov_beam_width * 16> dot = dot_tile_i8<markov_beam_width>(w2 + markov_i8_tile(t), 0u);
+#pragma unroll
+        for (int m = 0; m < markov_beam_width; ++m) {
+          if (m < active) {
+            const es::simd<float, 16> dm = dot.template select<16, 1>(m * 16);
+            const es::simd<uint32_t, 16> cur = beam_pack_tile<Stochastic>(dm * sc + base_log, gumbel, tok_base, sp);
+            acc[m] = first_tile ? cur : beam_merge_16(acc[m], cur, zero);
+          }
+        }
+      }
+      first_tile = false;
+    }
+#pragma unroll
+    for (int m = 0; m < markov_beam_width; ++m) {
+      if (m < active)
+        es::slm_block_store<uint32_t, 16>(w1_slm_bytes + static_cast<uint32_t>((m * items + lane) * 64), acc[m]);
+    }
+    es::barrier();
+    if (lane >= active) return;
+    uint32_t bsc[4]{}, bid[4]{};
+    float braw[4]{};
+    float bmax = -INFINITY, bsum = 0.f;
+    for (int l = 0; l < items; ++l) {
+      const es::simd<uint32_t, 16> w =
+          es::slm_block_load<uint32_t, 16>(w1_slm_bytes + static_cast<uint32_t>((lane * items + l) * 64));
+      beam_combine_lse(bmax, bsum, std::bit_cast<float>(uint32_t(w[12])), std::bit_cast<float>(uint32_t(w[13])), zero);
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        beam_insert_top4(bsc, bid, braw, w[k], w[4 + k], std::bit_cast<float>(uint32_t(w[8 + k])));
+    }
+    es::simd<uint32_t, 16> packed(0u);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      packed[k] = bsc[k];
+      packed[4 + k] = bid[k];
+      packed[8 + k] = std::bit_cast<uint32_t>(braw[k]);
+    }
+    packed[12] = std::bit_cast<uint32_t>(bmax);
+    packed[13] = std::bit_cast<uint32_t>(bsum);
+    es::block_store<uint32_t, 16>(partial + (size_t(lane) * groups + group) * 16, packed,
                                   es::properties{es::alignment<16>});
   });
 }
@@ -1091,18 +1274,19 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
     if (state->cand_count > start_cand) {
       const float cut = (sample_dev && sample_dev->conf_cutoff > 0.f) ? sample_dev->conf_cutoff : 0.f;
       int c0 = start_cand, c1 = -1, c2 = -1, c3 = -1;
-      if (!(cut > 0.f) || state->cands[c0].cum_prob >= cut) {
+      if (!(cut > 0.f) || state->cands[c0].step_prob >= cut) {
         next_active = 1;
       } else {
         c0 = -1;
       }
+      const float sec_cum_cut = cut * 0.125f;
       for (int slot = next_active; slot < markov_beam_width; ++slot) {
         int best_i = -1;
         float best_p = -1.f;
         for (int i = start_cand; i < state->cand_count; ++i) {
           if (i == c0 || i == c1 || i == c2 || i == c3) continue;
           const float cp = state->cands[i].cum_prob;
-          if (cut > 0.f && !(cp >= cut)) continue;
+          if (cut > 0.f && (!(state->cands[i].step_prob >= cut) || !(cp >= sec_cum_cut))) continue;
           if (best_i < 0 || cp > best_p) {
             best_i = i;
             best_p = cp;
@@ -1291,8 +1475,9 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
   markov_confidence(q, rows, depth, anchor, tokens, w1, res, mix, conf_proj, confidence);
 }
 
-// B=1 M=4 prefiltered Markov beam expansion emitting up to 16-node MarkovBeamTree
-// with native uint64_t tree_mask[64], alongside Beam-0 main chain ids/alternates/confidence.
+// B=1 M=4 Markov beam expansion (prefiltered or full-vocab when prefilter_tiles == 0)
+// populating beam_state on all TP4 cards and optionally emitting MarkovBeamTree on GPU
+// (pass out_tree == nullptr to build the tree on host from copied beam_state).
 inline void markov_beam(sycl::queue &q, int card, int depth, const int32_t *anchor,
                         const sycl::ext::oneapi::bfloat16 *w1, const int8_t *w2, const float *w2_scale,
                         const float *logits, const kernels::PickWire &wire, int32_t *tokens, void *scratch,
@@ -1302,21 +1487,30 @@ inline void markov_beam(sycl::queue &q, int card, int depth, const int32_t *anch
                         bool stochastic = false, const MarkovSampleParams *sample_dev = nullptr,
                         float *margin = nullptr) {
   auto *partial = static_cast<uint32_t *>(scratch);
-  const int pf_tiles = markov_prefilter_clamp(prefilter_tiles > 0 ? prefilter_tiles : markov_prefilter_max,
-                                              (DSpark::vocab / 4) / 16);
-  markov_detail::prefilter(q, depth, logits, pf_tiles, cand_tiles);
+  const int pf_tiles = (prefilter_tiles > 0 && cand_tiles)
+                           ? markov_prefilter_clamp(prefilter_tiles, (DSpark::vocab / 4) / 16)
+                           : 0;
+  if (pf_tiles > 0) markov_detail::prefilter(q, depth, logits, pf_tiles, cand_tiles);
   for (int r = 0; r < depth; ++r) {
-    if (stochastic)
-      markov_detail::score_prefiltered_beam<true>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
-                                                  pf_tiles, card, partial, sample_dev);
-    else
-      markov_detail::score_prefiltered_beam<false>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
-                                                   pf_tiles, card, partial);
+    if (pf_tiles > 0) {
+      if (stochastic)
+        markov_detail::score_prefiltered_beam<true>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
+                                                    pf_tiles, card, partial, sample_dev);
+      else
+        markov_detail::score_prefiltered_beam<false>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
+                                                     pf_tiles, card, partial);
+    } else {
+      if (stochastic)
+        markov_detail::score_full_beam<true>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, card, partial,
+                                             sample_dev);
+      else
+        markov_detail::score_full_beam<false>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, card, partial);
+    }
     markov_detail::beam_merge(q, r, anchor, wire, partial, beam_state, tokens, runner_up, margin, sample_dev);
   }
   if (card != 0) return;
-  markov_detail::beam_tree(q, anchor, beam_state, max_nodes, out_tree, sample_dev);
-  markov_confidence(q, depth, depth, anchor, tokens, w1, res, mix, conf_proj, confidence, beam_state);
+  if (out_tree) markov_detail::beam_tree(q, anchor, beam_state, max_nodes, out_tree, sample_dev);
+  if (confidence) markov_confidence(q, depth, depth, anchor, tokens, w1, res, mix, conf_proj, confidence, beam_state);
 }
 #endif
 

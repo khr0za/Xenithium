@@ -1800,6 +1800,248 @@ static void check_p7b_ecospec_async_early_exit() {
             << "and async pre-draft (hits=" << asched.async_draft_hits() << "/6, sync=" << am.sync_drafts << ")\n";
 }
 
+// Verify P12-A: marginal step_prob beam early-exit (no premature depth-2/3 starvation),
+// greedy Beam-0 depth-5 reservation + calibrated depth scoring (beam16 strictly dominates lin4/lin5),
+// lossless suffix tree fusion & depth > 5 leaf extension, canonical {6,8,12,16} EcoSpec buckets,
+// and smart async pre-draft skip when a lookup suffix match is already present.
+static void check_p12a_beam16_turbo() {
+  namespace d = xenithium::arch::deepseek41;
+  namespace k = xenithium::kernels;
+  using namespace xenithium::arch::deepseek41::spark;
+
+  // 1. Moderate-confidence logits (step_prob ~ 0.30 => cum_prob^4 ~ 0.008 < 0.02) must NOT stop early
+  // under default conf_cutoff = 0.02f, and must preserve the full depth-5 main chain inside 16 nodes.
+  constexpr int vocab = 256, depth = 5, width = markov_width;
+  std::vector<uint16_t> w1(static_cast<size_t>(vocab) * width, 0);
+  std::vector<uint16_t> w2(static_cast<size_t>(vocab) * width, 0);
+  auto set_edge = [&](int from, int to, int ch, float strength) {
+    w1[static_cast<size_t>(from) * width + ch] = k::bf16_bits(1.f);
+    w2[static_cast<size_t>(to) * width + ch] = k::bf16_bits(strength);
+  };
+  const int main_seq[depth] = {10, 20, 30, 40, 50};
+  const int alt_seq[depth] = {11, 21, 31, 41, 51};
+  set_edge(7, 10, 0, 1.5f);
+  set_edge(7, 11, 0, 1.3f);
+  for (int r = 1; r < depth; ++r) {
+    set_edge(main_seq[r - 1], main_seq[r], r, 1.5f);
+    set_edge(alt_seq[r - 1], alt_seq[r], 8 + r, 1.5f);
+  }
+  std::vector<int8_t> w2_packed;
+  std::vector<float> w2_scale;
+  quantize_pack_markov_w2(w2.data(), vocab, w2_packed, w2_scale);
+  std::vector<float> mod_logits(static_cast<size_t>(depth) * vocab, 0.f);
+  for (int r = 0; r < depth; ++r) {
+    float *rl = mod_logits.data() + static_cast<size_t>(r) * vocab;
+    rl[main_seq[r]] = 3.9f;
+    rl[alt_seq[r]] = 3.7f;
+    rl[main_seq[r] + 2] = 3.4f;
+    rl[main_seq[r] + 3] = 3.2f;
+  }
+  MarkovBeamTree mod_tree{};
+  std::vector<int32_t> main_ids;
+  int stopped_mod = 0;
+  markov_beam_expand_ref(7, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), mod_logits.data(),
+                         0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f}, mod_tree, &main_ids,
+                         nullptr, nullptr, &stopped_mod);
+  if (stopped_mod != depth || mod_tree.count != 16 || mod_tree.mask.max_depth != depth)
+    throw std::runtime_error("P12-A: moderate-confidence beam16 stopped early or starved depth 5");
+  // Verify Beam-0 main chain (10->20->30->40->50) is completely present on a root-to-leaf path.
+  int cur = 0;
+  for (int r = 0; r < depth; ++r) {
+    int nxt = -1;
+    for (int i = 1; i < mod_tree.count; ++i)
+      if (mod_tree.parent[i] == cur && mod_tree.ids[i] == main_ids[static_cast<size_t>(r)]) { nxt = i; break; }
+    if (nxt < 0) throw std::runtime_error("P12-A: beam16 missing guaranteed Beam-0 main chain token");
+    cur = nxt;
+  }
+
+  // 2. Pointwise dominance: beam16 >= lin5 >= lin4 on every greedy target path, strictly > on alt branch.
+  auto eval_tree = [&](const MarkovBeamTree &t, const int32_t *truth, int truth_n) {
+    int node = 0, acc = 0;
+    while (acc < truth_n) {
+      int nxt = -1;
+      for (int i = 1; i < t.count; ++i)
+        if (t.parent[i] == node && t.ids[i] == truth[acc]) { nxt = i; break; }
+      if (nxt < 0) break;
+      node = nxt;
+      ++acc;
+    }
+    return acc;
+  };
+  const int32_t truth_main[5] = {10, 20, 30, 40, 50};
+  const int32_t truth_alt[5] = {11, 21, 31, 41, 51};
+  const int beam_main = eval_tree(mod_tree, truth_main, 5);
+  const int beam_alt = eval_tree(mod_tree, truth_alt, 5);
+  if (beam_main != 5 || beam_alt < 4)
+    throw std::runtime_error("P12-A: beam16 failed to dominate lin4/lin5 on main and alt branches");
+
+  // 3. Suffix tree fusion & depth > 5 leaf extension through DSparkSchedule (100% lossless greedy parity).
+  struct SuffixBeamMock {
+    struct Cfg { int vocab = 512; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 256; }
+    int step_rows_cap() const { return 32; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return true; }
+    int64_t position(int) const { return static_cast<int64_t>(seq.size()); }
+    std::vector<int32_t> seq;
+    std::vector<int32_t> target_stream;
+    std::vector<int32_t> node_pos;
+    std::vector<int32_t> last_picks;
+    int max_seen_depth = 0;
+    int max_accepted = 0;
+
+    int32_t oracle(size_t idx) const {
+      if (idx < target_stream.size()) return target_stream[idx];
+      return static_cast<int32_t>(300 + (idx % 100));
+    }
+    MarkovBeamTree draft_beam_tree(int, int32_t anchor, int depth, int budget) {
+      MarkovBeamTree t{};
+      const int n = std::min(budget, 16);
+      t.count = n;
+      t.ids[0] = anchor;
+      t.parent[0] = -1;
+      t.step_prob[0] = t.cum_prob[0] = 1.f;
+      // Beam-0 predicts exact 5 target tokens starting after seq.size(); remaining nodes are weaker forks.
+      const size_t base = seq.size();
+      for (int i = 1; i <= std::min(depth, n - 1); ++i) {
+        t.ids[i] = oracle(base + static_cast<size_t>(i));
+        t.parent[i] = static_cast<int8_t>(i - 1);
+        t.step_prob[i] = 0.55f;
+        t.cum_prob[i] = std::pow(0.55f, static_cast<float>(i));
+      }
+      for (int i = depth + 1; i < n; ++i) {
+        t.ids[i] = static_cast<int32_t>(400 + i);
+        t.parent[i] = static_cast<int8_t>((i - depth - 1) % 3);
+        t.step_prob[i] = 0.12f;
+        t.cum_prob[i] = 0.04f;
+      }
+      d::NativeTreeMask::build_unchecked(t.parent, t.count, t.mask);
+      return t;
+    }
+    void verify_tree_mask(int, const int32_t *toks, const d::NativeTreeMask &mask) {
+      max_seen_depth = std::max<int>(max_seen_depth, mask.max_depth);
+      last_picks.resize(static_cast<size_t>(mask.rows));
+      node_pos.resize(static_cast<size_t>(mask.rows));
+      for (int r = 0; r < mask.rows; ++r) {
+        const auto path = mask.path_to(r);
+        bool prefix_ok = true;
+        for (size_t j = 0; j < path.size(); ++j) {
+          if (toks[path[j]] != oracle(seq.size() + j)) { prefix_ok = false; break; }
+        }
+        node_pos[static_cast<size_t>(r)] = static_cast<int32_t>(seq.size() + path.size());
+        last_picks[static_cast<size_t>(r)] = prefix_ok ? oracle(seq.size() + path.size()) : 499;
+      }
+    }
+    void accept_tree_path(int, const int *path, int n) {
+      max_accepted = std::max(max_accepted, n);
+      for (int i = 0; i < n; ++i) seq.push_back(oracle(seq.size()));
+      (void)path;
+    }
+    void verify_batch(const std::vector<int> &, const int32_t *, int) {}
+    void discard_suffix(int, int) {}
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &, int) { return {}; }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+
+  SuffixBeamMock sm;
+  // Prompt contains a 14-token pattern [100..113] that repeats during generation right after anchor 100.
+  const std::vector<int32_t> prompt_toks = {50, 51, 52, 53, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 60, 61};
+  sm.seq = prompt_toks;
+  sm.target_stream = prompt_toks;
+  // Next generated tokens: 70 (no root match!), then 100..113 (matches at Beam-0's leaf after depth 5 -> extends to depth 10+!).
+  sm.target_stream.push_back(70);
+  for (int t = 100; t <= 113; ++t) sm.target_stream.push_back(t);
+  sm.target_stream.push_back(71);
+
+  d::DSparkSchedule<SuffixBeamMock> ssched(sm, 1, {.tree = 16, .tree_seqs = 1, .lookup = 4, .depths = {5}});
+  ssched.begin(0);
+  ssched.prompt(0, prompt_toks.data(), static_cast<int>(prompt_toks.size()));
+  int32_t anchor = 70;
+  auto drafts = ssched.first(0, anchor, 5, 1);
+  if (ssched.last_tree_mask().max_depth < 9 || ssched.last_tree_mask().rows > 16)
+    throw std::runtime_error("P12-A: suffix tree fusion failed to extend beam16 leaf past depth 5");
+  std::vector<int32_t> seg{anchor};
+  seg.insert(seg.end(), drafts.begin(), drafts.end());
+  const auto &par = ssched.parents(0);
+  ssched.verify({{0, seg.data(), static_cast<int>(seg.size()), par.data()}});
+  std::vector<int32_t> pks(seg.size());
+  ssched.picks(static_cast<int>(seg.size()), pks.data());
+  std::vector<int> path{0};
+  std::vector<int32_t> emitted{pks[0]};
+  int node = 0;
+  while (true) {
+    int nxt = -1;
+    for (int r = node + 1; r < static_cast<int>(seg.size()); ++r)
+      if (par[static_cast<size_t>(r)] == node && seg[static_cast<size_t>(r)] == emitted.back()) { nxt = r; break; }
+    if (nxt < 0) break;
+    path.push_back(nxt);
+    emitted.push_back(pks[static_cast<size_t>(nxt)]);
+    node = nxt;
+  }
+  (void)ssched.accept({{static_cast<int>(path.size()), emitted.data(), 5, path.data()}});
+  if (sm.max_seen_depth < 9 || sm.max_accepted < 10)
+    throw std::runtime_error("P12-A: suffix-extended beam16 did not accept >= 10 tokens in one step");
+  for (size_t i = 0; i < emitted.size(); ++i) {
+    if (emitted[i] != sm.oracle(prompt_toks.size() + 1 + i))
+      throw std::runtime_error("P12-A: suffix-extended beam16 diverged from greedy target");
+  }
+
+  // 4. Canonical {6, 8, 12, 16} EcoSpec trimming and smart async pre-draft skip on lookup hit.
+  d::DSparkSchedule<SuffixBeamMock> csched(sm, 1, {.tree = 16, .tree_seqs = 1, .lookup = 0});
+  csched.begin(0);
+  csched.cost_model().observe(1, 10.8);
+  csched.cost_model().observe(6, 26.0);
+  csched.cost_model().observe(16, 42.0);
+  const auto trimmed = csched.first(0, 70, 5, 1);
+  const int rows_out = 1 + static_cast<int>(trimmed.size());
+  if (rows_out != 6 && rows_out != 8 && rows_out != 12 && rows_out != 16)
+    throw std::runtime_error("P12-A: calibrated beam_proposals did not snap to canonical {6,8,12,16} bucket");
+
+  struct AsyncLookupMock {
+    struct Cfg { int vocab = 512; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 128; }
+    int step_rows_cap() const { return 32; }
+    int draft_depth() const { return 4; }
+    bool tree_enabled() const { return false; }
+    int64_t position(int) const { return pos; }
+    int64_t pos = 0;
+    int async_submits = 0;
+    std::vector<int32_t> picks_out;
+    void submit_draft_async(const std::vector<int> &, const std::vector<int32_t> &,
+                            const std::vector<int64_t> &, int) { ++async_submits; }
+    std::vector<d::DraftRow> take_draft_async(const std::vector<int> &, int) { return {}; }
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &, int) {
+      return {{{1, 2, 3, 4}, {5, 6, 7, 8}, {0.9f, 0.9f, 0.9f, 0.9f}}};
+    }
+    void verify_batch(const std::vector<int> &, const int32_t *, int w) { pos += w; }
+    void discard_suffix(int n, int) { pos -= n; }
+    std::vector<int32_t> tokens(int rows) const { return {picks_out.begin(), picks_out.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+  AsyncLookupMock alm;
+  d::DSparkSchedule<AsyncLookupMock> alsched(alm, 1, {.lookup = 4});
+  alsched.begin(0);
+  const std::vector<int32_t> p_hist = {10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22};
+  alsched.prompt(0, p_hist.data(), static_cast<int>(p_hist.size()));
+  alm.pos = static_cast<int64_t>(p_hist.size());
+  (void)alsched.first(0, 10, 4, 1);  // history now ends with [..., 20, 21, 22, 10]
+  // Segment [10, 11, 12] with picks [11, 12, 13]: predicted continuation ends with [10, 11, 12, 13] -> suffix hit!
+  const int32_t lseg[3] = {10, 11, 12};
+  alm.picks_out = {11, 12, 13};
+  alsched.verify({{0, lseg, 3}});
+  if (alm.async_submits != 0)
+    throw std::runtime_error("P12-A: async pre-draft did not skip launch when a 4-gram lookup hit existed");
+  (void)alsched.accept({{3, alm.picks_out.data(), 0}});
+
+  std::cout << "DSpark P12-A: marginal step_prob early-exit, beam16 depth-5 dominance (main=" << beam_main
+            << ", alt=" << beam_alt << "), suffix leaf extension (depth=" << sm.max_seen_depth
+            << ", accepted=" << sm.max_accepted << " in 1 step), canonical bucket=" << rows_out
+            << ", lookup async skip=0 submits\n";
+}
+
 int main(int argc, char **argv) try {
   check_attention();
   check_markov_key();
@@ -1814,6 +2056,7 @@ int main(int argc, char **argv) try {
   check_unpadded_dice_and_nnls();
   check_markov_prefilter_floor();
   check_p7b_ecospec_async_early_exit();
+  check_p12a_beam16_turbo();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
