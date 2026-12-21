@@ -1183,6 +1183,334 @@ void exchange() {
          "exchange: a limit over 8, a limit that is not a number, and a switch other than on|off are refused");
 }
 
+// P5-E (#50): U(R) MoE occupancy cost curve in DraftCostNNLS + global multi-slot draft budget allocation.
+void p5e_moe_nnls_and_multi_slot_alloc() {
+  const double u1 = d::DraftCostNNLS::moe_unique_experts(1);
+  const double u8 = d::DraftCostNNLS::moe_unique_experts(8);
+  const double u32 = d::DraftCostNNLS::moe_unique_experts(32);
+  const double u64 = d::DraftCostNNLS::moe_unique_experts(64);
+  const double u64_ref = 384.0 * (1.0 - std::pow(1.0 - 6.0 / 384.0, 64.0));
+  expect(std::abs(u1 - 6.0) < 1e-12 && u8 > u1 && u32 > u8 && u64 > u32 &&
+             std::abs(u64 - u64_ref) < 1e-9 && (u64 - u32) < (u32 - 0.0),
+         "P5-E U(R): exact concave MoE unique-expert occupancy curve across R=1..64");
+
+  // Exact 3-parameter NNLS fit on Battlemage MoE latency c(R) = c0 + c1*R + cu*U(R).
+  d::DraftCostNNLS nnls(1.0);
+  const double true_c0 = 8.5, true_c1 = 0.18, true_cu = 0.12;
+  for (int r : {1, 4, 8, 16, 32, 64}) {
+    nnls.observe(r, true_c0 + true_c1 * double(r) + true_cu * d::DraftCostNNLS::moe_unique_experts(r));
+  }
+  double max_err = 0.0;
+  for (int r = 1; r <= 64; ++r) {
+    const double truth = true_c0 + true_c1 * double(r) + true_cu * d::DraftCostNNLS::moe_unique_experts(r);
+    max_err = std::max(max_err, std::abs(nnls.predict_ms(r) - truth));
+  }
+  expect(nnls.calibrated() && nnls.moe_calibrated() &&
+             std::abs(nnls.c0() - true_c0) < 1e-6 && std::abs(nnls.c1() - true_c1) < 1e-6 &&
+             std::abs(nnls.cu() - true_cu) < 1e-6 && max_err < 1e-5,
+         "P5-E NNLS: exact 3-parameter recovery of c0 + c1*R + cu*U(R) across R=1..64");
+
+  // Pure linear data keeps cu == 0 cleanly; adversarial inputs preserve c0, c1, cu >= 0.
+  d::DraftCostNNLS lin(1.0);
+  for (int r : {1, 3, 6, 8, 12, 16}) lin.observe(r, 10.2 + 0.45 * double(r));
+  d::DraftCostNNLS neg(1.0);
+  neg.observe(1, 14.0);
+  neg.observe(16, 11.0);
+  neg.observe(64, 9.0);
+  d::DraftCostNNLS pure_u(1.0);
+  for (int r : {1, 8, 32, 64}) pure_u.observe(r, 0.25 * d::DraftCostNNLS::moe_unique_experts(r));
+  expect(std::abs(lin.c0() - 10.2) < 1e-6 && std::abs(lin.c1() - 0.45) < 1e-6 && lin.cu() <= 1e-9 &&
+             neg.c0() > 0.0 && neg.c1() == 0.0 && neg.cu() == 0.0 &&
+             pure_u.c0() <= 1e-6 && pure_u.c1() <= 1e-6 && std::abs(pure_u.cu() - 0.25) < 1e-6,
+         "P5-E NNLS: KKT non-negativity across pure linear, decreasing, and pure-U(R) regimes");
+
+  // Global multi-slot budget allocation at B=16 with R <= 64: 4 hot SAM/code slots vs 12 cold slots.
+  std::vector<d::SlotDraftDemand> demands;
+  for (int s = 0; s < 16; ++s) {
+    const bool hot = s < 4;
+    demands.push_back({s, 5, std::vector<float>(5, hot ? 0.95f : 0.10f), 0.02f});
+  }
+  const auto alloc = nnls.allocate_multi_slot(demands, 64, 0.6, false);
+  const auto alloc_coarse = nnls.allocate_multi_slot(demands, 64, 0.6, true);
+  int min_hot = 99, max_cold = -1;
+  for (int s = 0; s < 16; ++s) {
+    if (s < 4) min_hot = std::min(min_hot, alloc.depths[static_cast<size_t>(s)]);
+    else max_cold = std::max(max_cold, alloc.depths[static_cast<size_t>(s)]);
+  }
+  // Compare against uniform depth 2 (48 rows) on the same 16 slots.
+  double unif_tok = 16.0;
+  for (int s = 0; s < 16; ++s) {
+    const double p = s < 4 ? 0.95 : 0.10;
+    unif_tok += p + p * p;
+  }
+  const double unif_tps = unif_tok / (nnls.predict_ms(48) + 0.6);
+  const double plain_tps = 16.0 / nnls.predict_ms(16);
+  expect(alloc.total_rows <= 64 && min_hot >= 4 && max_cold <= 1 && min_hot > max_cold &&
+             alloc.tokens_per_ms > unif_tps && alloc.tokens_per_ms > plain_tps &&
+             alloc_coarse.total_rows <= alloc_coarse.bucket_rows && alloc_coarse.bucket_rows <= 64 &&
+             alloc_coarse.bucket_rows == d::coarse_step_bucket(alloc_coarse.total_rows, 64),
+         "P5-E allocator: B=16 global water-filling favors hot slots over cold slots and beats uniform d=2 within R<=64");
+}
+
+// Fake 16-slot 64-row model supporting native zero-pad BatchWindow + slot=-1 masked tail (#49, #20).
+struct WindowModel64 : MultiModel<16> {
+  int64_t position(int slot) const { return pos[slot]; }
+  int step_rows_cap() const { return d::kStepRowsCap; }
+  int draft_depth() const { return 5; }
+  bool tree_enabled() const { return false; }
+
+  std::vector<uint64_t> history[16];
+  int window_calls = 0;
+  int max_bucket_rows = 0;
+  int max_active_rows = 0;
+  int masked_tail_rows_seen = 0;
+  int het_windows_seen = 0;
+  int tail_state_violations = 0;
+  int draft_calls = 0;
+
+  void begin_sequence(int slot) {
+    MultiModel::begin_sequence(slot);
+    history[slot] = {kSeed};
+  }
+  void step(const int32_t *t, int rows, int slot) {
+    if (slot < 0 || slot >= 16 || !begun[slot] || rows < 1 || rows > d::kStepRowsCap || pos[slot] + rows > cap) ++errors;
+    picks.assign(static_cast<size_t>(rows), 0);
+    auto &v = history[slot];
+    for (int i = 0; i < rows; ++i) {
+      h[slot] = mix(h[slot], t[i]);
+      v.push_back(h[slot]);
+      picks[static_cast<size_t>(i)] = pick_of(h[slot]);
+    }
+    pos[slot] += rows;
+  }
+  void verify_window(const d::BatchWindow &w) {
+    ++window_calls;
+    if (!w.valid(16, cap) || w.bucket_rows > d::kStepRowsCap) ++errors;
+    max_bucket_rows = std::max(max_bucket_rows, w.bucket_rows);
+    max_active_rows = std::max(max_active_rows, w.active_rows);
+    masked_tail_rows_seen += w.masked_rows();
+    if (!w.is_uniform()) ++het_windows_seen;
+
+    // Verify stage_row_records stamps slot = -1 on every masked tail row.
+    int32_t recs[d::kStepRowsCap * xenithium::kernels::kSegRec]{};
+    const int64_t need = w.stage_row_records(recs);
+    if (need < w.bucket_rows) ++errors;
+    for (int r = w.active_rows; r < w.bucket_rows; ++r) {
+      const int32_t *rec = recs + r * xenithium::kernels::kSegRec;
+      if (rec[xenithium::kernels::kSegSlot] != -1 || rec[xenithium::kernels::kSegPos] != 0) ++tail_state_violations;
+    }
+
+    int64_t pos_before[16];
+    std::copy_n(pos, 16, pos_before);
+    picks.assign(static_cast<size_t>(w.bucket_rows), 0);
+    for (int r = 0; r < w.bucket_rows; ++r) {
+      const auto &row = w.rows[static_cast<size_t>(r)];
+      if (row.masked()) {
+        // Masked tail row must never mutate any slot's hash, history, or position.
+        picks[static_cast<size_t>(r)] = 0;
+        continue;
+      }
+      if (row.pos != pos[row.slot] + row.seg_row) ++errors;
+      h[row.slot] = mix(h[row.slot], row.token);
+      history[row.slot].push_back(h[row.slot]);
+      picks[static_cast<size_t>(r)] = pick_of(h[row.slot]);
+    }
+    w.commit_positions(pos, 16);
+
+    // Check every inactive slot stayed completely untouched.
+    uint32_t active_mask = 0;
+    for (const auto &seg : w.segments) {
+      active_mask |= 1u << seg.slot;
+      if (pos[seg.slot] != pos_before[seg.slot] + seg.rows) ++tail_state_violations;
+    }
+    for (int s = 0; s < 16; ++s) {
+      if (!(active_mask & (1u << s)) && pos[s] != pos_before[s]) ++tail_state_violations;
+    }
+  }
+  void verify_batch(const std::vector<int> &slots, const int32_t *t, int width) {
+    if (int(slots.size()) * width > d::kStepRowsCap) ++errors;
+    std::vector<int32_t> out;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      step(t + i * width, width, slots[i]);
+      out.insert(out.end(), picks.begin(), picks.end());
+    }
+    picks = std::move(out);
+  }
+  void discard_suffix(int n, int slot) {
+    if (n < 0 || n > pos[slot]) {
+      ++errors;
+      return;
+    }
+    pos[slot] -= n;
+    history[slot].resize(static_cast<size_t>(pos[slot] + 1));
+    h[slot] = history[slot].back();
+  }
+  std::vector<d::DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
+    ++draft_calls;
+    std::vector<d::DraftRow> out;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      d::DraftRow r;
+      uint64_t state = mix(h[slots[i]], anchors[i]);
+      for (int j = 0; j < depth; ++j) {
+        const int32_t right = pick_of(state);
+        const int32_t wrong = right % (kVocab - 1) + 1;
+        // First 4 slots have high acceptance; slots 4..15 reject early at j=0 to exercise mixed-depth batches.
+        const bool bad = slots[i] >= 4 && j >= 1;
+        r.ids.push_back(bad ? wrong : right);
+        r.alternate.push_back(bad ? right : wrong);
+        r.confidence.push_back(bad ? 0.25f : 0.92f);
+        state = mix(state, r.ids.back());
+      }
+      out.push_back(std::move(r));
+    }
+    return out;
+  }
+};
+
+// P5-E (#49, #20, 64-row sizing): zero-pad heterogeneous BatchWindow, slot=-1 tail masking, and 64-row B=16 steps.
+void p5e_batch_window_tail_mask_and_64row() {
+  // 1. Coarse bucket table properties across R = 1..64.
+  std::vector<int> distinct_buckets;
+  bool mono = true;
+  int prev_b = 0;
+  for (int r = 1; r <= 64; ++r) {
+    const int b = d::coarse_step_bucket(r, 64);
+    mono &= (b >= r && b <= 64 && b >= prev_b);
+    if (b != prev_b) distinct_buckets.push_back(b);
+    prev_b = b;
+  }
+  expect(mono && distinct_buckets.size() <= 10 &&
+             d::coarse_step_bucket(1, 64) == 1 && d::coarse_step_bucket(13, 64) == 16 &&
+             d::coarse_step_bucket(42, 64) == 48 && d::coarse_step_bucket(64, 64) == 64,
+         "P5-E coarse buckets: R=1..64 maps monotonically to <= 10 coarse graph shapes");
+
+  // 2. Zero-pad heterogeneous BatchWindow packing + slot=-1 tail safety + exact picks/logits/rollback.
+  WindowModel64 wm;
+  d::StepAdapter<WindowModel64> adapter(wm, 128, {.varlen = 1, .coarse_buckets = 1});
+  const int widths[16] = {6, 6, 6, 6, 4, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1};  // sum = 50 -> bucket 64 (14 masked tail rows)
+  std::vector<core::StepModel::SpecSeg> segs;
+  std::vector<core::StepModel::SpecAccept> acc;
+  std::vector<std::vector<int32_t>> inputs(16), refs(16);
+  int total_active = 0;
+  for (int s = 0; s < 16; ++s) {
+    const auto p = prompt_of(100 + s, 10 + s);
+    refs[s] = reference(p, widths[s] + 2);
+    adapter.begin(s);
+    adapter.prefill(s, p.data(), static_cast<int>(p.size()), -1);
+    inputs[s].assign(refs[s].begin(), refs[s].begin() + widths[s]);
+    segs.push_back({s, inputs[s].data(), widths[s]});
+    total_active += widths[s];
+  }
+  adapter.verify(segs);
+  std::vector<int32_t> got_picks(static_cast<size_t>(total_active));
+  std::vector<float> got_logits;
+  adapter.picks(total_active, got_picks.data());
+  adapter.logits(total_active, got_logits);
+
+  bool window_ok = !wm.errors && wm.tail_state_violations == 0 && wm.window_calls == 1 &&
+                   wm.het_windows_seen == 1 && adapter.schedule().last_windows().size() == 1 &&
+                   adapter.schedule().last_windows()[0].active_rows == 50 &&
+                   adapter.schedule().last_windows()[0].bucket_rows == 64 &&
+                   adapter.schedule().last_windows()[0].masked_rows() == 14 &&
+                   got_logits.size() == static_cast<size_t>(total_active) * kVocab;
+  int off = 0;
+  for (int s = 0; s < 16; ++s) {
+    for (int j = 0; j < widths[s]; ++j) {
+      const int32_t want = refs[s][static_cast<size_t>(j + 1)];
+      window_ok &= (got_picks[static_cast<size_t>(off + j)] == want &&
+                    got_logits[static_cast<size_t>(off + j) * kVocab + want] == kTop);
+    }
+    const int keep = std::max(1, widths[s] - (s % 2));
+    acc.push_back({keep, refs[s].data() + 1, 0});
+    off += widths[s];
+  }
+  adapter.accept(acc);
+  for (int s = 0; s < 16; ++s) {
+    const int keep = std::max(1, widths[s] - (s % 2));
+    window_ok &= (wm.pos[s] == 10 + s + keep);
+  }
+  expect(window_ok,
+         "P5-E BatchWindow: B=16 heterogeneous [6..1] packs 50 rows into 1 coarse 64-row window with 14 safe slot=-1 tail rows");
+
+  // 3. Full 64-row B=16 multi-slot step (16 x 4 = 64 rows, 0 masked tail rows) + 64-row StepAdapter sizing.
+  WindowModel64 wm64;
+  d::StepAdapter<WindowModel64> a64(wm64, 128, {.varlen = 1, .coarse_buckets = 1});
+  expect(a64.step_rows_at(8) == 48 && a64.step_rows_at(16) == 64 && a64.unequal_classes(),
+         "P5-E 64-row sizing: StepAdapter exposes 48 rows at B=8 and full 64 rows at B=16 when step_rows_cap=64");
+
+  std::vector<core::StepModel::SpecSeg> segs64;
+  std::vector<std::vector<int32_t>> in64(16), ref64(16);
+  for (int s = 0; s < 16; ++s) {
+    const auto p = prompt_of(200 + s, 8 + s);
+    ref64[s] = reference(p, 6);
+    a64.begin(s);
+    a64.prefill(s, p.data(), static_cast<int>(p.size()), -1);
+    in64[s].assign(ref64[s].begin(), ref64[s].begin() + 4);
+    segs64.push_back({s, in64[s].data(), 4});
+  }
+  a64.verify(segs64);
+  std::vector<int32_t> picks64(64);
+  a64.picks(64, picks64.data());
+  bool full64_ok = !wm64.errors && wm64.tail_state_violations == 0 && wm64.window_calls == 1 &&
+                   wm64.max_active_rows == 64 && wm64.max_bucket_rows == 64 && wm64.masked_tail_rows_seen == 0;
+  for (int s = 0; s < 16; ++s)
+    for (int j = 0; j < 4; ++j)
+      full64_ok &= (picks64[static_cast<size_t>(s * 4 + j)] == ref64[s][static_cast<size_t>(j + 1)]);
+  expect(full64_ok, "P5-E 64-row step: 16 x 4 = 64 active rows execute in one single unsplit window with exact picks");
+
+  // 4. End-to-end B=16 BatchEngine over 64-row WindowModel64 with mixed acceptance.
+  WindowModel64 eng_m;
+  d::StepAdapter<WindowModel64> eng_a(eng_m, 128, {.varlen = 1, .coarse_buckets = 1});
+  auto cfg = batch_config();
+  cfg.prefill_cohort = true;
+  core::BatchEngine engine(eng_a, cfg);
+  Collect sink;
+  std::vector<std::vector<int32_t>> want_toks(16);
+  for (int i = 0; i < 16; ++i) {
+    const auto pr = prompt_of(300 + i, 16 + i);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 24;
+    want_toks[i] = reference(pr, p.max_tokens);
+    engine.submit(static_cast<uint64_t>(i + 1), pr, p);
+  }
+  engine.start(&sink);
+  const bool done = sink.wait(16);
+  engine.stop();
+  bool e2e_ok = done && !eng_m.errors && eng_m.tail_state_violations == 0 &&
+                eng_m.max_active_rows > 32 && eng_m.max_bucket_rows <= 64;
+  for (int i = 0; i < 16; ++i)
+    e2e_ok &= (sink.fin[static_cast<uint64_t>(i + 1)] == core::Finish::length &&
+               sink.toks[static_cast<uint64_t>(i + 1)] == want_toks[i]);
+  expect(e2e_ok, "P5-E BatchEngine B=16: 64-row zero-pad heterogeneous decode matches solo references bit-for-bit");
+
+  // 5. check_options 64-row auto-sizing for multi-slot DSpark vs 32-row default compatibility.
+  char tmp[] = "dspark64-XXXXXX";
+  if (!mkdtemp(tmp)) throw std::runtime_error("cannot create DSpark64 test directory");
+  const auto dir = std::filesystem::path(tmp);
+  std::ofstream(dir / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf").close();
+  serve::Options o_bare;
+  o_bare.step_rows = 0;
+  o_bare.slots = 16;
+  serve::Options o_small_spark;
+  o_small_spark.step_rows = 0;
+  o_small_spark.slots = 4;
+  o_small_spark.mtp = dir.string();
+  serve::Options o_b8_spark = o_small_spark;
+  o_b8_spark.slots = 8;
+  serve::Options o_b16_spark = o_small_spark;
+  o_b16_spark.slots = 16;
+  serve::Options o_b16_explicit32 = o_b16_spark;
+  o_b16_explicit32.step_rows = 32;
+  const bool opt_ok = d::check_options(o_bare).step_rows == 32 &&
+                      d::check_options(o_small_spark).step_rows == 32 &&
+                      d::check_options(o_b8_spark).step_rows == 64 &&
+                      d::check_options(o_b16_spark).step_rows == 64 &&
+                      d::check_options(o_b16_explicit32).step_rows == 32;
+  std::filesystem::remove_all(tmp);
+  expect(opt_ok, "P5-E options: B=8/16 DSpark auto-sizes step_rows to 64 while bare/B<=4/explicit-32 preserve 32");
+}
+
 }  // namespace
 
 int main() {
@@ -1205,6 +1533,8 @@ int main() {
     meter();
     options();
     exchange();
+    p5e_moe_nnls_and_multi_slot_alloc();
+    p5e_batch_window_tail_mask_and_64row();
     engine_host_paths();
     engine_pool_timeout();
     warm_up_pool_timeout();

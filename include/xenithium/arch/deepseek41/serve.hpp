@@ -77,8 +77,11 @@ inline ServeSettings check_options(const serve::Options &o) {
     throw serve::OptionError(option_rule(), "deepseek41 DSpark uses --mtp dspark or --mtp DIR");
   if (o.vision != 0) throw serve::OptionError(option_rule(),"--vision 1: arch deepseek41 has no vision tower");
   ServeSettings s;
-  s.step_rows = o.step_rows_or(kStepRowsDefault);
   s.slots = std::clamp(o.slots, 1, kServeMaxSlots);
+  // Preserve kStepRowsDefault (32) when --step-rows is unset on small/bare runs,
+  // and unlock kStepRowsCap (64) automatically for multi-slot DSpark (B > 4).
+  const int default_step_rows = (!o.mtp.empty() && s.slots > 4) ? kStepRowsCap : kStepRowsDefault;
+  s.step_rows = o.step_rows_or(default_step_rows);
   if (s.step_rows < 1 || s.step_rows > kStepRowsCap)
     throw serve::OptionError(option_rule(),"--step-rows " + std::to_string(o.step_rows) + ": arch deepseek41 steps carry 1.." + std::to_string(kStepRowsCap) + " rows");
   if (!o.mtp.empty()) {
@@ -282,11 +285,54 @@ class StepAdapter final : public core::StepModel {
   int64_t vocab() const override { return m_.config().vocab; }
   int max_rows() const override { return slots() * seg_rows_max(); }
   bool unequal_segments() const override { return spark_.limit() > 0; }
-  int layout_depth(int sequences) const override { return draft_depth(sequences); }
-  int step_rows_at(int sequences) const override {
-    const int rows = sequences * (1 + draft_depth(sequences));
-    return sequences == 1 && spark_.trees() ? std::max(std::min(rows + spark_.tree_leaves(), seg_rows_max()), spark_.max_tree_nodes()) : rows;
+  bool unequal_classes() const override {
+    return spark_.limit() > 0 && spark_.supports_verify_window() && spark_.varlen_het();
   }
+  std::vector<RowClasses> conf_layouts(int sequences) const override {
+    // Capability handshake for BatchEngine without altering StepModel's vtable:
+    // enable arbitrary zero-pad per-slot BatchWindow (#49) only when M provides verify_window().
+    if (sequences == 0 && spark_.limit() > 0 && spark_.supports_verify_window() && spark_.varlen_het())
+      return {RowClasses{0, 0, 0}};
+    return {};
+  }
+  int layout_depth(int sequences) const override {
+    if (sequences > 1 && spark_.limit() > 0 && !spark_.has_explicit_depths() &&
+        draft_depth(sequences) > 0 && m_.step_rows_cap() > kStepRowsDefault)
+      return std::min(spark_.limit(), seg_rows_max() - 1);
+    return draft_depth(sequences);
+  }
+  int step_rows_at(int sequences) const override {
+    if (sequences < 1) return 0;
+    const int d = draft_depth(sequences);
+    const int rows = sequences * (1 + d);
+    if (sequences == 1 && spark_.trees())
+      return std::max(std::min(rows + spark_.tree_leaves(), seg_rows_max()), spark_.max_tree_nodes());
+    // When 64-row steps are enabled (step_rows_cap > 32) without explicit depth overrides,
+    // expose up to min(step_rows_cap, sequences * seg_rows_max) for multi-slot B=8/B=16 batches.
+    if (sequences > 1 && spark_.limit() > 0 && !spark_.has_explicit_depths() && d > 0 &&
+        m_.step_rows_cap() > kStepRowsDefault) {
+      const int cap = std::min(m_.step_rows_cap(), sequences * seg_rows_max());
+      return std::max(rows, cap);
+    }
+    return rows;
+  }
+  double spec_cost(int sequences, int rows) const override {
+    if (spark_.limit() <= 0 || sequences < 1 || rows < 1) return 0.0;
+    const int total = sequences * rows;
+    const int eff = spark_.coarse_buckets_enabled()
+                        ? coarse_step_bucket(total, std::max(total, m_.step_rows_cap()))
+                        : total;
+    return spark_.cost_model().predict_ms(eff);
+  }
+  double spec_cost_rows(int sequences, int rows, bool drafting) const override {
+    if (spark_.limit() <= 0 || sequences < 1 || rows < sequences) return 0.0;
+    const int eff = spark_.coarse_buckets_enabled()
+                        ? coarse_step_bucket(rows, std::max(rows, m_.step_rows_cap()))
+                        : rows;
+    return spark_.cost_model().predict_ms(eff) + (drafting ? spark_.draft_ms_est() : 0.0);
+  }
+  const DSparkSchedule<M> &schedule() const { return spark_; }
+  DSparkSchedule<M> &schedule() { return spark_; }
   int seg_rows_max() const override { return spark_.max_width(); }
   std::vector<int> draft_parents(int slot) const override { return spark_.parents(slot); }
   bool verifies_trees(std::span<const int> slots, std::span<const int>) const override {

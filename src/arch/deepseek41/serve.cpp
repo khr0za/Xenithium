@@ -150,10 +150,24 @@ class Backend final : public serve::Backend {
       spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
       const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);
       spark.lookup = lookup == 1 ? o_.lookup : std::clamp(lookup, 0, 8);
+      if (const auto vl = util::env_text("XEN_DSPARK_VARLEN"); vl && !vl->empty()) {
+        spark.varlen = (*vl == "0") ? 0 : 1;
+      } else if (spark.tree > 0 || m.slots() > 1 || m.step_rows_cap() > kStepRowsDefault) {
+        spark.varlen = 1;
+      }
+      spark.coarse_buckets = spark.varlen == 0 ? 0 : -1;
     }
     if (o_.prefix_cache && o_.prefix_cache_gib > 0) m.enable_prefix_cache(o_.prefix_cache_gib);
     const auto [chunk, align] = prompt_calls(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts, mo.pp2_tp4);
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk, std::move(spark), align);
+    if (m.draft_depth()) {
+      const auto &sched = a->schedule();
+      const bool win_on = sched.supports_verify_window() && sched.varlen_het();
+      std::fprintf(stderr,
+                   "server: DSpark scheduler: step_rows_cap=%d, U(R) MoE NNLS (E=%d, k=%d), zero-pad BatchWindow=%s, coarse tail buckets=%s\n",
+                   m.step_rows_cap(), DraftCostNNLS::kDefaultExperts, DraftCostNNLS::kDefaultTopK,
+                   win_on ? "on" : "off", sched.coarse_buckets_enabled() ? "on" : "off");
+    }
     if (align > 1 && m.snap_capacity() == 0)
       std::fprintf(stderr, "server: grouped prefill during decode aligns to %d rows (set --prefill-chunk for latency control)\n", align);
     a->on_begin([this] { request_begin(); });
