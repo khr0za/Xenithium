@@ -2776,7 +2776,10 @@ inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64
     if constexpr (kHasMin<DEC>) {
       const simd<float, 8> mn = DEC::mins(x8, x16, 0);
 #pragma unroll
-      for (int m = 0; m < MR; ++m) acc.template select<8, 1>((m * R + r) * 8) -= mn * asum_b.template select<8, 1>(m * 8);
+      for (int m = 0; m < MR; ++m) {
+        auto dst = acc.template select<8, 1>((m * R + r) * 8);
+        dst = iqk::iq_mad<8>(-mn, asum_b.template select<8, 1>(m * 8).read(), dst.read());
+      }
     }
   }
 }

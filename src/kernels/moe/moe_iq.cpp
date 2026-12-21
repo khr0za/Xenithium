@@ -108,7 +108,10 @@ inline simd<float, MR * R> iq_rows(simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)
       if constexpr (kIqMin<DEC>) {
         const simd<float, 8> mn = DEC::mins(x8, x16, b * DEC::BX + (kOdd && (r & 1) ? 2 : 0));
 #pragma unroll
-        for (int m = 0; m < MR; ++m) acc.template select<8, 1>((m * R + r) * 8) -= mn * asum.template select<8, 1>((m * NB + b) * 8);
+        for (int m = 0; m < MR; ++m) {
+          auto dst = acc.template select<8, 1>((m * R + r) * 8);
+          dst = iq_mad<8>(-mn, asum.template select<8, 1>((m * NB + b) * 8).read(), dst.read());
+        }
       }
     }
   }
