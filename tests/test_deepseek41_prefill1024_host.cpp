@@ -2183,15 +2183,23 @@ void test_p9_resident_prefill_fast() {
     ok &= ref_t.pass == 1024 && ws_t.slab.csa_rows == 1024 && ws_t.slab.eng_rows == 1024 &&
           (ws_t.wire_room / kWireUnitTp8) >= 12u;
 
-    // Very tight ring (160 MiB < 112 + 65 MiB): protects fold >= 2 while stepping slab cleanly to 512/512.
+    // Very tight ring (160 MiB < 112 + 65 MiB): protects fold >= 2 (slab_cap = 95 MiB), fitting CSA 1024 (87.63 MiB)
+    // and stepping Engram (112 MiB -> 56 MiB) cleanly to 512.
     const ds::ResidentWireSlabPlan ws_vt =
         ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 160u * kMiB, sp);
-    ok &= ws_vt.slab.csa_rows == 512 && ws_vt.slab.eng_rows == 512 && (ws_vt.wire_room / kWireUnitTp8) >= 2u;
+    ok &= ws_vt.slab.csa_rows == 1024 && ws_vt.slab.eng_rows == 512 && ws_vt.slab.total_bytes <= 95u * kMiB &&
+          (ws_vt.wire_room / kWireUnitTp8) >= 2u;
 
-    // Ultra-tight ring (50 MiB < 2 * wire_unit): wire cannot fold, so slab receives full room (256/256).
+    // Tighter ring (130 MiB -> slab_cap = 65 MiB < 87.63 MiB): protects fold >= 2 while stepping both CSA and Engram to 512.
+    const ds::ResidentWireSlabPlan ws_vt512 =
+        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 130u * kMiB, sp);
+    ok &= ws_vt512.slab.csa_rows == 512 && ws_vt512.slab.eng_rows == 512 && ws_vt512.slab.total_bytes <= 65u * kMiB &&
+          (ws_vt512.wire_room / kWireUnitTp8) >= 2u;
+
+    // Ultra-tight ring (50 MiB < 2 * wire_unit): wire cannot fold, so slab receives full 50 MiB (CSA 512 = 43.81 MiB, Engram 256 = 28 MiB).
     const ds::ResidentWireSlabPlan ws_ut =
         ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 50u * kMiB, sp);
-    ok &= ws_ut.slab.csa_rows == 256 && ws_ut.slab.eng_rows == 256;
+    ok &= ws_ut.slab.csa_rows == 512 && ws_ut.slab.eng_rows == 256 && ws_ut.slab.total_bytes <= 50u * kMiB;
 
     // Abundant VRAM (4 GiB free): refine_resident_pass keeps pass=4096 unchanged.
     const ds::ResidentPrompt raw_big =
@@ -2212,7 +2220,12 @@ void test_p9_resident_prefill_fast() {
         ds::plan_resident_wire_and_slab(1024, kCap, kPairRows, kWireUnitTp4, 256u * kMiB, sp_pp2);
     ok &= ws_pp2.slab.csa_rows == 1024 && ws_pp2.slab.eng_rows == 1024 &&
           std::min<size_t>(8u, ws_pp2.wire_room / kWireUnitTp4) == 8u;
-    expect(ok, "P9 resident pass refinement & wire/slab planner (Case 1A -> pass=2048, csa=1024, eng=1024, fold>=20)");
+    expect(ok, "P9 resident pass refinement & wire/slab planner (pass=" + std::to_string(ref1a.pass) +
+                   " csa=" + std::to_string(ws1a.slab.csa_rows) + " eng=" + std::to_string(ws1a.slab.eng_rows) +
+                   " fold=" + std::to_string(fold1a) + " vt=" + std::to_string(ws_vt.slab.csa_rows) + "/" +
+                   std::to_string(ws_vt.slab.eng_rows) + " vt512=" + std::to_string(ws_vt512.slab.csa_rows) + "/" +
+                   std::to_string(ws_vt512.slab.eng_rows) + " ut=" + std::to_string(ws_ut.slab.csa_rows) + "/" +
+                   std::to_string(ws_ut.slab.eng_rows) + ")");
   }
 
   // 8b. CSA online attention SLM-cached 64-entry ids merge + parallel pages + Phase-3 PV zero-mask skip bit-exact parity.
