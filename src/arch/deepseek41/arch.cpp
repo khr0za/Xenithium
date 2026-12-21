@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"  // mxgpu::packed_bytes, configure (host-only header)
 #include "xenithium/kernels/moe/moe_iq.hpp"  // IqType, iq_block_bytes (host-only header)
 
 namespace xenithium::arch::deepseek41 {
@@ -43,11 +44,11 @@ int64_t slot_state_bytes(const Config &c, int64_t context) {
   const int64_t lat = kernels::kCsaLat, idx = kernels::kCsaIdxDim;
   int64_t bytes = static_cast<int64_t>(c.layer_end() - c.first_layer) * kSlotRing * lat * 2;
   for (const int l : c.kv_sources) {
-    if (!c.owns(l)) continue;
+    if (!c.needs_kv_cache(l)) continue;
     const int ratio = c.ratios[static_cast<size_t>(l)];
     const int64_t pages = (context / ratio + kSlotPage - 1) / kSlotPage;
     bytes += pages * kSlotPage * (lat + idx) * 2;
-    if (ratio > 1) bytes += static_cast<int64_t>(kSlotOpen) * 2 * lat * 4;
+    if (ratio > 1 && c.owns(l)) bytes += static_cast<int64_t>(kSlotOpen) * 2 * lat * 4;
   }
   return bytes;
 }
@@ -75,6 +76,33 @@ Config Config::truncated(int n) const {
 bool Config::is_kv_source(int layer) const { return has(kv_sources, layer); }
 bool Config::is_index_source(int layer) const { return has(index_sources, layer); }
 bool Config::is_engram(int layer) const { return has(engram.layers, layer); }
+
+bool Config::needs_kv_cache(int layer) const {
+  if (!is_kv_source(layer)) return false;
+  if (owns(layer)) return true;
+  if (layer >= layer_end()) return false;
+  int cur_kv = -1;
+  for (int l = 0; l < layer_end(); ++l) {
+    if (is_kv_source(l)) cur_kv = l;
+    if (owns(l) && l < static_cast<int>(ratios.size()) && ratios[static_cast<size_t>(l)] > 0 && cur_kv == layer)
+      return true;
+  }
+  return false;
+}
+
+bool Config::needs_index_sel(int layer) const {
+  if (!is_index_source(layer)) return false;
+  if (owns(layer)) return true;
+  if (layer >= layer_end()) return false;
+  int cur_idx = -1;
+  for (int l = 0; l < layer_end(); ++l) {
+    if (is_index_source(l)) cur_idx = l;
+    if (!owns(l) || l >= static_cast<int>(ratios.size()) || ratios[static_cast<size_t>(l)] <= 0) continue;
+    if (cur_idx == layer) return true;
+    if (layer == cand_src && cur_idx > cand_src) return true;
+  }
+  return false;
+}
 
 MoeDims Config::moe_dims() const {
   MoeDims d;
@@ -289,6 +317,81 @@ std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers) {
   }
   for (int l = 0; l < layers; ++l)
     if (!seen[static_cast<size_t>(l)]) xiq_fail("layer " + std::to_string(l) + " is not listed");
+  return out;
+}
+
+void card_dense_bytes_by_layer(const Config &c, int cards, int dense_bytes, bool drafter,
+                               std::vector<uint64_t> &layer_dense, uint64_t &lm_head, uint64_t &dspark_embed) {
+  if (cards < 1 || (dense_bytes != 1 && dense_bytes != 2))
+    throw std::invalid_argument("deepseek41 card_dense_bytes_by_layer: invalid cards or dense_bytes");
+  constexpr uint64_t kAlign = 4096;
+  auto up4k = [](uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; };
+  auto pad16 = [](int64_t r) { return static_cast<uint64_t>((r + 15) / 16 * 16); };
+  const bool mat_i8 = dense_bytes == 1;
+  auto mat = [&](int64_t rows, int64_t cols, int split_mode, bool force_i8) -> uint64_t {
+    const int64_t r = split_mode == 1 ? rows / cards : rows;
+    const int64_t k = split_mode == 2 ? cols / cards : cols;
+    const uint64_t rp = pad16(r), ku = static_cast<uint64_t>(k);
+    if (force_i8 || mat_i8) return up4k(rp * ku) + up4k(rp * 4);
+    return up4k(rp * ku * 2);
+  };
+  auto bf16 = [&](int64_t rows, int64_t cols) -> uint64_t { return up4k(pad16(rows) * static_cast<uint64_t>(cols) * 2); };
+  auto raw = [&](int64_t elems, uint64_t esize) -> uint64_t { return up4k(static_cast<uint64_t>(elems) * esize); };
+
+  const int64_t H = c.hidden, D = c.head_dim, R = c.q_rank, IH = c.idx_heads, ID = c.idx_dim, S = c.shared_inter();
+  layer_dense.assign(static_cast<size_t>(c.layers), 0);
+  for (int l = 0; l < c.layers; ++l) {
+    uint64_t b = 0;
+    b += raw(H, 4) * 2;  // attn_norm, ffn_norm
+    b += 2 * (raw(static_cast<int64_t>(c.hc_mixes()) * c.hc_width(), 2) + raw(c.hc_mixes(), 4) + raw(3, 4));  // hc_attn, hc_ffn
+    b += mat(R + D, H, 0, false);                                   // attn_q_a | attn_kv (replicate)
+    b += raw(R, 4) + raw(D, 4) + raw(c.heads, 4);                   // q_a_norm, kv_a_norm, sinks
+    b += mat(c.q_width(), R, 1, false);                             // attn_q_b (rows)
+    b += mat(c.o_width(), kernels::kCsaHeadGroup * D, 1, true);     // attn_output_a (rows, i8)
+    b += mat(H, c.o_width(), 2, false);                             // attn_output_b (cols)
+    const bool kvs = c.is_kv_source(l), ixs = c.is_index_source(l);
+    if (kvs) {
+      const int64_t x_rows = (c.ratios[static_cast<size_t>(l)] > 1 ? 2 * D : D) + (ixs ? IH : 0);
+      b += bf16(x_rows, H) + raw(D, 4) + raw(ID * D, 2) + raw(ID, 4);
+    } else if (ixs) {
+      b += bf16(IH, H);
+    }
+    if (ixs) b += bf16(IH * ID, R);
+    b += bf16(c.experts, H) + raw(c.experts, 4);                    // router + exp_probs_b
+    b += mat(2 * S, H, 1, true);                                    // shared gate | up (rows, i8)
+    b += mat(H, S, 2, true);                                        // shared down (cols, i8)
+    if (c.is_engram(l)) {
+      b += mat(static_cast<int64_t>(c.hc + 1) * H, c.engram.width(), 0, false);
+      b += raw(static_cast<int64_t>(c.hc) * H, 4);
+    }
+    layer_dense[static_cast<size_t>(l)] = b;
+  }
+  lm_head = mat(c.vocab, H, 1, false) + raw(H, 4);
+  dspark_embed = drafter ? raw(c.vocab * H, 2) : 0;
+}
+
+std::vector<uint64_t> card_expert_bytes_by_layer(const Config &c, const std::vector<LayerTypes> &types,
+                                                 int cards, bool compact_dn, bool mxfp4_palette) {
+  if (static_cast<int>(types.size()) != c.layers)
+    throw std::invalid_argument("deepseek41 card_expert_bytes_by_layer: layer type count mismatch");
+  if (!kernels::iq_tp_split_ok(c.moe_inter, cards))
+    throw std::invalid_argument("deepseek41 card_expert_bytes_by_layer: inner size does not split over " + std::to_string(cards) + " cards");
+  std::vector<uint64_t> out(static_cast<size_t>(c.layers), 0);
+  for (int l = 0; l < c.layers; ++l) {
+    const std::string where = "layer " + std::to_string(l) + ": ";
+    const kernels::IqType gu = xiq_type(types[static_cast<size_t>(l)].gu, where, false);
+    const kernels::IqType dn = xiq_type(types[static_cast<size_t>(l)].dn, where, true);
+    kernels::IqBlobLayout lay = kernels::iq_tp_layout(c.hidden, c.moe_inter, cards, gu, dn, compact_dn);
+    if (!kernels::iq_tp_down_runs(lay))
+      xiq_fail(where + "down type '" + types[static_cast<size_t>(l)].dn + "' has no kernel on " + std::to_string(cards) + " cards");
+    if (mxfp4_palette && c.hidden == 5120 && c.moe_inter == 2304 && (cards == 4 || cards == 8) &&
+        (gu == kernels::IqType::mxfp4 || dn == kernels::IqType::mxfp4)) {
+      const size_t p_gu = gu == kernels::IqType::mxfp4 ? kernels::mxgpu::packed_bytes(lay.inter_c(), c.hidden / 32) : 0;
+      const size_t p_dn = dn == kernels::IqType::mxfp4 ? kernels::mxgpu::packed_bytes(c.hidden, lay.dn_nb()) : 0;
+      kernels::mxgpu::configure(lay, p_gu, p_dn);
+    }
+    out[static_cast<size_t>(l)] = static_cast<uint64_t>(lay.stride) * static_cast<uint64_t>(c.experts);
+  }
   return out;
 }
 

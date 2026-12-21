@@ -94,6 +94,10 @@ struct Config {
   bool is_kv_source(int layer) const;
   bool is_index_source(int layer) const;
   bool is_engram(int layer) const;
+  // True when `layer` is a KV / index source whose state must be allocated on this stage (either owned by this stage
+  // or consumed by an owned layer across a shifted PP2 split). Equals `is_*_source(l) && owns(l)` at split <= 20.
+  bool needs_kv_cache(int layer) const;
+  bool needs_index_sel(int layer) const;
 
   MoeDims moe_dims() const;
   MhcDims mhc_dims() const;
@@ -131,6 +135,17 @@ struct LayerTypes {
 };
 // Reads `layers` entries of XIQ.json in the folder `dir`. Throws naming the file and the key.
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers);
+
+// Exact 4 KiB-aligned per-card dense bytes on `cards` cards (matches load::dense_card_bytes).
+// `layer_dense` holds one entry per trunk layer (including Engram weights on its layers); `lm_head` holds
+// output.weight + output_norm.weight; `dspark_embed` holds replicated BF16 token_embd.weight when `drafter` is true.
+void card_dense_bytes_by_layer(const Config &c, int cards, int dense_bytes, bool drafter,
+                               std::vector<uint64_t> &layer_dense, uint64_t &lm_head, uint64_t &dspark_embed);
+
+// Exact per-card routed-expert bytes per layer on `cards` cards from LayerTypes (compact Q3_K/IQ3_S down and optional
+// MXFP4 E8M0 GPU palette packing).
+std::vector<uint64_t> card_expert_bytes_by_layer(const Config &c, const std::vector<LayerTypes> &types,
+                                                 int cards, bool compact_dn = true, bool mxfp4_palette = true);
 
 model::ArchEntry entry();
 

@@ -404,6 +404,33 @@ void synthetic_checkpoint() {
                bytes == std::vector<size_t>(4, stage ? 1294217216 : 1448394752),
            "PP2 dense plan stage " + std::to_string(stage) + " per card bytes " + std::to_string(bytes.front()));
   }
+  {
+    // Exact 0-byte-diff parity of card_dense_bytes_by_layer vs load::dense_card_bytes across splits 20, 21, 22 (bare & DSpark).
+    const d::Config full = d::Config::parse(m::ModelConfig::load(pk.dir.string()));
+    for (const bool drafter : {false, true}) {
+      std::vector<uint64_t> ldense;
+      uint64_t lm_head = 0, dspark_emb = 0;
+      d::card_dense_bytes_by_layer(full, 4, 1, drafter, ldense, lm_head, dspark_emb);
+      bool dense_exact = ldense.size() == 40;
+      for (const int sp : {20, 21, 22}) {
+        for (const int stage : {0, 1}) {
+          d::Config c = full;
+          d::pp2::select_stage(c, stage, sp);
+          m::DeployParams dp;
+          dp.cards = 4;
+          dp.dense_bytes = 1;
+          dp.drafter = drafter;
+          const auto actual = xenithium::load::dense_card_bytes(ck, d::dense_plan(c, ck, dp), dp.cards);
+          uint64_t modeled = 0;
+          for (int l = c.first_layer; l < c.layer_end(); ++l) modeled += ldense[static_cast<size_t>(l)];
+          if (stage == 1) modeled += lm_head + dspark_emb;
+          dense_exact &= actual == std::vector<size_t>(4, static_cast<size_t>(modeled));
+        }
+      }
+      expect(dense_exact, std::string("PP2 card_dense_bytes_by_layer matches dense_card_bytes exactly across splits 20/21/22 (drafter=") +
+                              (drafter ? "1" : "0") + ")");
+    }
+  }
   const auto problems = arch->validate(ck, &warnings);
   expect(problems.empty() && warnings.empty(), "validate: no problems, no warnings on the full pack (" + std::to_string(problems.size()) + ")");
   for (size_t i = 0; i < problems.size() && i < 10; ++i) std::printf("    %s\n", problems[i].c_str());
@@ -858,6 +885,138 @@ void warm_hold_switch() {
   unsetenv("XEN_DS_WARM_HOLD_MS");
 }
 
+// VRAM-balanced PP2 stage splitting for UD-IQ3_XXS and UD-Q4_K_XL (bare and with GPU DSpark).
+void pp2_balanced_split() {
+  const d::Config full = d::Config::parse(m::ModelConfig::load(kData.string()));
+  // Verify Config::needs_kv_cache / needs_index_sel / slot_state_bytes at splits 20, 21, 22.
+  {
+    d::Config s0_20 = full, s1_20 = full, s0_22 = full, s1_22 = full;
+    d::pp2::select_stage(s0_20, 0, 20);
+    d::pp2::select_stage(s1_20, 1, 20);
+    d::pp2::select_stage(s0_22, 0, 22);
+    d::pp2::select_stage(s1_22, 1, 22);
+    const bool kv_ok = !s0_20.needs_kv_cache(20) && s1_20.needs_kv_cache(20) && s0_22.needs_kv_cache(20) &&
+                       s1_22.needs_kv_cache(20) && !s1_22.needs_kv_cache(14) && !s1_22.owns(20);
+    const bool sel_ok = !s0_20.needs_index_sel(20) && s0_22.needs_index_sel(20) && s1_22.needs_index_sel(20) &&
+                        s1_22.needs_index_sel(24) && !s0_22.needs_index_sel(24);
+    const int64_t kv20_16k = 16384ll * 640 * 2;
+    const int64_t sum20 = d::slot_state_bytes(s0_20, 16384) + d::slot_state_bytes(s1_20, 16384);
+    const int64_t sum22 = d::slot_state_bytes(s0_22, 16384) + d::slot_state_bytes(s1_22, 16384);
+    expect(kv_ok && sel_ok && sum20 == d::slot_state_bytes(full, 16384) && sum22 == sum20 + kv20_16k,
+           "PP2 split=22 replicates ratio-1 kv[20] and preserves exact slot_state_bytes accounting");
+    expect(throws([&] {
+             d::Config bad = full;
+             d::pp2::select_stage(bad, 0, 19);
+           }) && throws([&] {
+             d::Config bad = full;
+             d::pp2::select_stage(bad, 1, 38);
+           }),
+           "PP2 select_stage rejects splits outside [20, 37]");
+  }
+
+  // Exact live B70 per-card budget after fixed wires/scratch/tables (~31.44-31.50 GiB usable minus reserve).
+  constexpr uint64_t kGiB = 1073741824ull;
+  auto b70_budget = [](double usable_gib, double reserve_gib) -> uint64_t {
+    return static_cast<uint64_t>((usable_gib - reserve_gib) * static_cast<double>(kGiB));
+  };
+
+  // Case 1: UD-IQ3_XXS mixed-quant profile matching live asrock-gpu TP4 residency (Stage 0 = 25,865,748,480 B, Stage 1 = 29,714,546,688 B).
+  // Early layers [0..19]: 3x iq2_xxs/mxfp4, 2x iq2_xs/mxfp4, 5x iq2_s/mxfp4, 5x iq3_xxs/mxfp4, 5x iq2_s/q3_k.
+  // Late layers [20..39]: 5x iq3_xxs/mxfp4, 10x q3_k/mxfp4, 4x iq3_xxs/q3_k, 1x q3_k/q3_k.
+  std::vector<d::LayerTypes> iq3_types(40);
+  for (int l = 0; l < 40; ++l) {
+    if (l < 3) iq3_types[static_cast<size_t>(l)] = {"iq2_xxs", "mxfp4"};
+    else if (l < 5) iq3_types[static_cast<size_t>(l)] = {"iq2_xs", "mxfp4"};
+    else if (l < 10) iq3_types[static_cast<size_t>(l)] = {"iq2_s", "mxfp4"};
+    else if (l < 15) iq3_types[static_cast<size_t>(l)] = {"iq3_xxs", "mxfp4"};
+    else if (l < 20) iq3_types[static_cast<size_t>(l)] = {"iq2_s", "q3_k"};
+    else if (l < 25) iq3_types[static_cast<size_t>(l)] = {"iq3_xxs", "mxfp4"};
+    else if (l < 35) iq3_types[static_cast<size_t>(l)] = {"q3_k", "mxfp4"};
+    else if (l < 39) iq3_types[static_cast<size_t>(l)] = {"iq3_xxs", "q3_k"};
+    else iq3_types[static_cast<size_t>(l)] = {"q3_k", "q3_k"};
+  }
+  const auto iq3_exp = d::card_expert_bytes_by_layer(full, iq3_types, 4, true, true);
+  {
+    // Bare PP2 (16 slots x 16K, --reserve 1.50 GiB): fits at split=20 with 0 cold experts, no shift needed.
+    d::pp2::SplitInput in;
+    d::card_dense_bytes_by_layer(full, 4, 1, false, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+    in.layer_experts = iq3_exp;
+    in.stage1_extra_bytes = 64ull * (full.vocab / 4) * 4;
+    in.slots = 16;
+    in.context = 16384;
+    in.stage0_vram_budget = b70_budget(31.50, 1.50);
+    in.stage1_vram_budget = b70_budget(31.44, 1.50);
+    in.even_only = true;
+    const auto plan = d::pp2::plan_balanced_split(full, in);
+    expect(plan.split_layer == 20 && plan.stage0.overflow_bytes == 0 && plan.stage1.overflow_bytes == 0 && plan.cross.empty(),
+           "PP2 UD-IQ3_XXS bare stays at split=20 with 0 overflow and zero cross-stage CSA");
+  }
+  {
+    // PP2 + GPU DSpark (16 slots x 16K, --reserve 0.50 GiB AND 1.50 GiB; and 5 slots x 16K, --reserve 1.00 GiB):
+    // Fixed split=20 overflows Stage 1 (> 400 cold experts), while balanced split shifts to split=22 with 0 cold experts!
+    for (const auto &[slots, res] : std::vector<std::pair<int, double>>{{16, 0.50}, {16, 1.50}, {5, 1.00}}) {
+      d::pp2::SplitInput in;
+      d::card_dense_bytes_by_layer(full, 4, 1, true, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+      in.layer_experts = iq3_exp;
+      in.dspark_runtime_bytes = d::pp2::dspark_tp4_vram_bytes(slots, true, full.vocab);
+      in.stage1_extra_bytes = slots > 1 ? 64ull * (full.vocab / 4) * 4 : 0;
+      in.slots = slots;
+      in.context = 16384;
+      in.stage0_vram_budget = b70_budget(31.50, res);
+      in.stage1_vram_budget = b70_budget(31.44, res);
+      in.even_only = true;
+      const auto fixed20 = d::pp2::evaluate_stage(full, in, 1, 20);
+      const auto plan = d::pp2::plan_balanced_split(full, in);
+      expect(fixed20.overflow_bytes > 0 && fixed20.est_cold_experts >= 400 && plan.split_layer == 22 &&
+                 plan.stage0.overflow_bytes == 0 && plan.stage1.overflow_bytes == 0 &&
+                 plan.stage0.est_cold_experts == 0 && plan.stage1.est_cold_experts == 0 &&
+                 plan.cross.kv_sources == std::vector<int>{20} && plan.cross.sel_sources == std::vector<int>{20} &&
+                 plan.cross.cand_src == 20,
+             "PP2 UD-IQ3_XXS + DSpark (slots=" + std::to_string(slots) + ", reserve=" + std::to_string(res).substr(0, 4) +
+                 ") shifts 20->22 and eliminates all cold experts (" + std::to_string(fixed20.est_cold_experts) + " -> 0)");
+    }
+  }
+
+  // Case 2: UD-Q4_K_XL (all 40 layers native MXFP4 with GPU palette = 1.6084 GiB/layer/card on TP4).
+  const std::vector<d::LayerTypes> q4_types(40, {"mxfp4", "mxfp4"});
+  const auto q4_exp = d::card_expert_bytes_by_layer(full, q4_types, 4, true, true);
+  {
+    // Bare PP2: Stage 0 >= Stage 1 at split=20 -> stays at split=20.
+    d::pp2::SplitInput in;
+    d::card_dense_bytes_by_layer(full, 4, 1, false, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+    in.layer_experts = q4_exp;
+    in.stage1_extra_bytes = 64ull * (full.vocab / 4) * 4;
+    in.slots = 16;
+    in.context = 16384;
+    in.stage0_vram_budget = b70_budget(31.50, 0.50);
+    in.stage1_vram_budget = b70_budget(31.44, 0.50);
+    const auto plan = d::pp2::plan_balanced_split(full, in);
+    expect(plan.split_layer == 20 && plan.cross.empty(),
+           "PP2 UD-Q4_K_XL bare stays at split=20 (Stage 0 already >= Stage 1)");
+  }
+  {
+    // PP2 + GPU DSpark: Stage 1 has +2.9 GiB skew at split=20; odd-capable planner shifts to split=21,
+    // reducing worst-stage overflow by ~0.9 GiB while even_only stays at 20 (since 22 overshoots Stage 0).
+    d::pp2::SplitInput in;
+    d::card_dense_bytes_by_layer(full, 4, 1, true, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+    in.layer_experts = q4_exp;
+    in.dspark_runtime_bytes = d::pp2::dspark_tp4_vram_bytes(16, true, full.vocab);
+    in.stage1_extra_bytes = 64ull * (full.vocab / 4) * 4;
+    in.slots = 16;
+    in.context = 16384;
+    in.stage0_vram_budget = b70_budget(31.50, 0.50);
+    in.stage1_vram_budget = b70_budget(31.44, 0.50);
+    in.even_only = false;
+    const auto s1_20 = d::pp2::evaluate_stage(full, in, 1, 20);
+    const auto plan_any = d::pp2::plan_balanced_split(full, in);
+    in.even_only = true;
+    const auto plan_even = d::pp2::plan_balanced_split(full, in);
+    const uint64_t peak21 = std::max(plan_any.stage0.overflow_bytes, plan_any.stage1.overflow_bytes);
+    expect(plan_any.split_layer == 21 && peak21 + (800ull << 20) < s1_20.overflow_bytes && plan_even.split_layer == 20,
+           "PP2 UD-Q4_K_XL + DSpark shifts to split=21 when odd splits allowed (-0.9 GiB peak) and keeps 20 for even_only");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -871,6 +1030,7 @@ int main() {
     prefill_order();
     prefill_iq1_s();
     warm_hold_switch();
+    pp2_balanced_split();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;

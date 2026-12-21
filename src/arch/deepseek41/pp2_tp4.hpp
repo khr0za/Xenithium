@@ -14,26 +14,209 @@
 #include "dspark_batch.hpp"
 
 #include "xenithium/arch/deepseek41/arch.hpp"
+#include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/kernels/residual/mhc_ref.hpp"
 
-namespace xenithium::arch::deepseek41::pp2 {
+namespace xenithium::arch::deepseek41 {
+
+class Model;
+
+namespace pp2 {
 
 constexpr int ranks = 4;
 constexpr int split = 20;
 constexpr int layers = 40;
+constexpr int min_split = split;                // keep Engram {1, 14} and ratio-2 KV sources {2, 8, 14} on Stage 0
+constexpr int max_split = DSpark::first_layer;  // keep DSpark taps {37, 38, 39} and LM head on Stage 1
 
-inline void select_stage(Config &cfg, int stage) {
+// Active split handoff for Pipeline -> encoder construction without changing ModelOptions.
+inline int &pending_split_slot() {
+  static thread_local int value = split;
+  return value;
+}
+inline int active_split_layer() { return pending_split_slot(); }
+inline void set_active_split_layer(int split_layer) { pending_split_slot() = split_layer; }
+
+struct CrossStageCsa {
+  std::vector<int> kv_sources;   // ratio-1 KV sources < split_layer read by Stage 1 layers >= split_layer
+  std::vector<int> sel_sources;  // index sources < split_layer read by Stage 1 layers >= split_layer
+  int cand_src = -1;             // >= 0 when cand_src < split_layer and a Stage 1 index source reads its blocks
+  bool empty() const { return kv_sources.empty() && sel_sources.empty() && cand_src < 0; }
+};
+
+inline CrossStageCsa cross_stage_csa(const Config &cfg, int split_layer) {
+  CrossStageCsa out;
+  if (split_layer <= min_split || split_layer >= cfg.layers) return out;
+  Config s1 = cfg;
+  s1.first_layer = split_layer;
+  s1.end_layer = cfg.layers;
+  for (const int l : cfg.kv_sources) {
+    if (l < split_layer && s1.needs_kv_cache(l)) out.kv_sources.push_back(l);
+  }
+  for (const int l : cfg.index_sources) {
+    if (l < split_layer && s1.needs_index_sel(l)) out.sel_sources.push_back(l);
+  }
+  if (cfg.cand_src >= 0 && cfg.cand_src < split_layer && s1.needs_index_sel(cfg.cand_src))
+    out.cand_src = cfg.cand_src;
+  return out;
+}
+
+inline size_t csa_sel_bytes(const Config &cfg, int split_layer, int rows) {
+  const auto cross = cross_stage_csa(cfg, split_layer);
+  size_t total = 0;
+  for (const int l : cross.sel_sources) {
+    total += static_cast<size_t>(rows) * (static_cast<size_t>(cfg.idx_topk) + 1u) * sizeof(int32_t);
+    if (l == cross.cand_src)
+      total += static_cast<size_t>(rows) * (static_cast<size_t>(cfg.cand_blocks) + 1u) * sizeof(int32_t);
+  }
+  return total;
+}
+
+inline size_t csa_kv_row_bytes(const Config &cfg, int split_layer) {
+  const auto cross = cross_stage_csa(cfg, split_layer);
+  return cross.kv_sources.size() * static_cast<size_t>(kernels::kCsaLat + kernels::kCsaIdxDim) * sizeof(uint16_t);
+}
+
+inline void select_stage(Config &cfg, int stage, int split_layer = split) {
   if ((stage != 0 && stage != 1) || cfg.layers != layers || cfg.hc != kernels::kMhcStreams || !cfg.hc_lag_pre ||
       cfg.cand_src != split || cfg.engram.layers != std::vector<int>{1, 14})
     throw std::invalid_argument("deepseek41 PP2 requires the 40-layer lagged target with CSA candidates at layer 20");
+  if (split_layer < min_split || split_layer > max_split)
+    throw std::invalid_argument("deepseek41 PP2 split layer out of range [20, 37]");
   const auto shape = cfg.csa_shape();
   for (int l = 0; l < layers; ++l) {
     const auto &role = shape.layers.at(l);
-    if (role.ratio && ((role.kv_src < split) != (l < split) || (role.topk_src < split) != (l < split)))
-      throw std::invalid_argument("deepseek41 PP2 cannot share CSA state across the split");
+    if (role.ratio > 1 && ((role.kv_src < split_layer) != (l < split_layer) || (role.topk_src < split_layer) != (l < split_layer)))
+      throw std::invalid_argument("deepseek41 PP2 cannot share ratio-2 CSA state across the split");
+    if (role.ratio == 1 && role.kv_src >= split_layer && l < split_layer)
+      throw std::invalid_argument("deepseek41 PP2 invalid CSA source direction across the split");
   }
-  cfg.first_layer = stage * split;
-  cfg.end_layer = cfg.first_layer + split;
+  cfg.first_layer = stage == 0 ? 0 : split_layer;
+  cfg.end_layer = stage == 0 ? split_layer : layers;
+}
+
+// GPU DSpark TP4 per-card VRAM on Socket 1 (calibrated to dspark_gpu.cpp: 1.949 GiB @ 5 slots, 1.980 GiB @ 16 slots).
+inline constexpr uint64_t kDsparkTp4BaseBytes = 2078000000ull;
+inline constexpr uint64_t kDsparkTp4SlotBytes =
+    3ull * DSpark::window * kernels::kCsaLat * sizeof(float) +
+    static_cast<uint64_t>(DSpark::feature_rows) * DSpark::taps * (DSpark::width / ranks) * sizeof(float);
+inline constexpr uint64_t kStageFixedOverheadBytes = 256ull << 20;  // wires, step scratch, RoPE, tables
+
+inline uint64_t dspark_tp4_vram_bytes(int slots, bool continuous_pp2, int64_t vocab = DSpark::vocab) {
+  uint64_t b = kDsparkTp4BaseBytes + static_cast<uint64_t>(std::max(1, slots)) * kDsparkTp4SlotBytes;
+  if (continuous_pp2 && slots > 1)
+    b += 64ull * static_cast<uint64_t>(vocab / ranks) * sizeof(float);
+  return b;
+}
+
+struct StageBudget {
+  int first_layer = 0;
+  int end_layer = 0;
+  uint64_t dense_bytes = 0;
+  uint64_t expert_bytes = 0;
+  uint64_t slot_bytes = 0;
+  uint64_t kv_total_bytes = 0;
+  uint64_t dspark_bytes = 0;
+  uint64_t extra_bytes = 0;
+  uint64_t total_bytes = 0;
+  uint64_t overflow_bytes = 0;
+  int64_t est_cold_experts = 0;
+};
+
+struct SplitInput {
+  std::vector<uint64_t> layer_dense;    // [40] per-card TP4 dense bytes
+  std::vector<uint64_t> layer_experts;  // [40] per-card TP4 routed expert bytes
+  uint64_t lm_head_bytes = 0;           // Stage 1 output.weight + output_norm.weight
+  uint64_t dspark_embed_bytes = 0;      // Stage 1 BF16 token_embd.weight when --mtp active
+  uint64_t dspark_runtime_bytes = 0;    // Stage 1 GPU DSpark runtime bytes when --mtp active
+  uint64_t stage1_extra_bytes = 0;      // Stage 1 prefix_logits (when slots > 1)
+  int slots = 1;
+  int64_t context = 4096;
+  uint64_t stage0_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
+  uint64_t stage1_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
+  bool even_only = false;               // true: keep even layer counts on both stages (preserves StepGraph parity)
+};
+
+struct SplitPlan {
+  int split_layer = split;
+  StageBudget stage0{};
+  StageBudget stage1{};
+  CrossStageCsa cross{};
+};
+
+inline StageBudget evaluate_stage(const Config &cfg, const SplitInput &in, int stage, int split_layer) {
+  Config local = cfg;
+  select_stage(local, stage, split_layer);
+  StageBudget b;
+  b.first_layer = local.first_layer;
+  b.end_layer = local.layer_end();
+  for (int l = b.first_layer; l < b.end_layer; ++l) {
+    b.dense_bytes += in.layer_dense[static_cast<size_t>(l)];
+    b.expert_bytes += in.layer_experts[static_cast<size_t>(l)];
+  }
+  if (stage == 1) {
+    b.dense_bytes += in.lm_head_bytes + in.dspark_embed_bytes;
+    b.dspark_bytes = in.dspark_runtime_bytes;
+    b.extra_bytes = in.stage1_extra_bytes + 2u * csa_sel_bytes(cfg, split_layer, 64);
+  }
+  const int64_t aligned_ctx = std::max<int64_t>(kSlotPage, (in.context + kSlotPage - 1) / kSlotPage * kSlotPage);
+  b.slot_bytes = static_cast<uint64_t>(slot_state_bytes(local, aligned_ctx));
+  b.kv_total_bytes = b.slot_bytes * static_cast<uint64_t>(std::max(1, in.slots));
+  b.total_bytes = b.dense_bytes + b.expert_bytes + b.kv_total_bytes + b.dspark_bytes + b.extra_bytes;
+  const uint64_t budget = stage == 0 ? in.stage0_vram_budget : in.stage1_vram_budget;
+  if (budget > 0 && b.total_bytes > budget) {
+    b.overflow_bytes = b.total_bytes - budget;
+    const int64_t stage_experts = static_cast<int64_t>(b.end_layer - b.first_layer) * cfg.experts;
+    if (stage_experts > 0 && b.expert_bytes > 0) {
+      const uint64_t avg = b.expert_bytes / static_cast<uint64_t>(stage_experts);
+      b.est_cold_experts = std::min<int64_t>(stage_experts, static_cast<int64_t>((b.overflow_bytes + avg - 1) / std::max<uint64_t>(1, avg)));
+    }
+  }
+  return b;
+}
+
+inline SplitPlan plan_balanced_split(const Config &cfg, const SplitInput &in) {
+  if (static_cast<int>(in.layer_dense.size()) != layers || static_cast<int>(in.layer_experts.size()) != layers)
+    throw std::invalid_argument("deepseek41 PP2 split planner requires 40 per-layer dense and expert sizes");
+  auto make_plan = [&](int s) {
+    SplitPlan p;
+    p.split_layer = s;
+    p.stage0 = evaluate_stage(cfg, in, 0, s);
+    p.stage1 = evaluate_stage(cfg, in, 1, s);
+    p.cross = cross_stage_csa(cfg, s);
+    return p;
+  };
+  const SplitPlan base = make_plan(split);
+  const bool budgeted = in.stage0_vram_budget > 0 && in.stage1_vram_budget > 0;
+  // Keep split=20 when both stages already fit within their VRAM budgets (avoids replicating kv[20] and sel[20]).
+  if (budgeted && base.stage0.overflow_bytes == 0 && base.stage1.overflow_bytes == 0) return base;
+  // Never shift past 20 when Stage 0 is already at least as heavy as Stage 1.
+  if (base.stage0.total_bytes >= base.stage1.total_bytes) return base;
+
+  SplitPlan best = base;
+  auto better = [&](const SplitPlan &a, const SplitPlan &b) {
+    const uint64_t a_max_ov = std::max(a.stage0.overflow_bytes, a.stage1.overflow_bytes);
+    const uint64_t b_max_ov = std::max(b.stage0.overflow_bytes, b.stage1.overflow_bytes);
+    if (a_max_ov != b_max_ov) return a_max_ov < b_max_ov;
+    const uint64_t a_tot_ov = a.stage0.overflow_bytes + a.stage1.overflow_bytes;
+    const uint64_t b_tot_ov = b.stage0.overflow_bytes + b.stage1.overflow_bytes;
+    if (a_tot_ov != b_tot_ov) return a_tot_ov < b_tot_ov;
+    const uint64_t a_peak = std::max(a.stage0.total_bytes, a.stage1.total_bytes);
+    const uint64_t b_peak = std::max(b.stage0.total_bytes, b.stage1.total_bytes);
+    if (a_peak != b_peak) return a_peak < b_peak;
+    const uint64_t a_diff = a.stage0.total_bytes > a.stage1.total_bytes ? a.stage0.total_bytes - a.stage1.total_bytes
+                                                                        : a.stage1.total_bytes - a.stage0.total_bytes;
+    const uint64_t b_diff = b.stage0.total_bytes > b.stage1.total_bytes ? b.stage0.total_bytes - b.stage1.total_bytes
+                                                                        : b.stage1.total_bytes - b.stage0.total_bytes;
+    if (a_diff != b_diff) return a_diff < b_diff;
+    return a.split_layer < b.split_layer;
+  };
+  const int step = in.even_only ? 2 : 1;
+  for (int s = min_split + step; s <= max_split; s += step) {
+    const SplitPlan cand = make_plan(s);
+    if (better(cand, best)) best = cand;
+  }
+  return best;
 }
 
 // Complete F19's post on the sender. The next attention pre still needs the lagged coefficients.
@@ -66,7 +249,27 @@ class Handoff {
     };
   }
 
+  struct KvCopyRun {
+    const void *src_lat = nullptr;
+    void *dst_lat = nullptr;
+    size_t lat_bytes = 0;
+    const void *src_sc = nullptr;
+    void *dst_sc = nullptr;
+    size_t sc_bytes = 0;
+    const void *src_ik = nullptr;
+    void *dst_ik = nullptr;
+    size_t ik_bytes = 0;
+  };
+
   void drain();
+  int split_layer() const;
+  void copy_kv_runs(const std::array<std::vector<KvCopyRun>, ranks> &runs);
+
+  template <class WaitFn>
+  void set_pending(WaitFn fn) {
+    if (pending_) throw std::logic_error("deepseek41 PP2 lane still in use");
+    pending_ = std::move(fn);
+  }
 
   void consume() {
     if (!pending_) throw std::logic_error("deepseek41 PP2 missing or stale handoff");
@@ -285,4 +488,6 @@ void pipeline(int n, int cap, Encode encode, Copy copy, Decode decode, bool prim
   }
 }
 
-}  // namespace xenithium::arch::deepseek41::pp2
+}  // namespace pp2
+
+}  // namespace xenithium::arch::deepseek41
