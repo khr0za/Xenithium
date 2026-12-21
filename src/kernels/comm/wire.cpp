@@ -1225,7 +1225,7 @@ inline bool oct_notify_wait(uint32_t *epoch_ptr, uint32_t *claimed_ptr, uint32_t
     } else if (esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(done_ptr, offset, mask, local)[0] == want) {
       return true;
     }
-    if (!warmed) {
+    if (!winner && !warmed) {
       prewarm();
       warmed = true;
     }
@@ -1248,7 +1248,8 @@ sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float
   const uint32_t zero = static_cast<uint32_t>(plan.rows < 0);
   const float *local_in = local_is_lo ? a_in : peer_in;
   const float *remote_in = local_is_lo ? peer_in : a_in;
-  const sycl::nd_range<1> range(plan.add_groups() * plan.add_wg(), plan.add_wg());
+  const size_t wg = plan.add_wg();
+  const sycl::nd_range<1> range(plan.add_groups() * wg, wg);
   return q.parallel_for<OctDmaWaitAddK<COLS, I8>>(range, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<sizeof(uint32_t)>();
     const size_t gid = it.get_global_id(0);
@@ -1256,55 +1257,88 @@ sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float
     const size_t at = gid * COLS;
     const bool active = gid < items;
 
-    auto decode = [&](const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
+    auto decode = [&]<bool Local>(const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
       if constexpr (I8) {
         // Round both products before the add. Fusing just one product can
         // leave a residual even when opposite codes should cancel exactly.
         const uint32_t r = plan.scale_index(static_cast<uint32_t>(at));
-        constexpr auto uncached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
-                                                    esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
-        const float scale = esimd::block_load<float, 1>(plan.scales(payload) + r, uncached)[0];
-        auto words = esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + at / 4, uncached);
+        const float scale = [&]() SYCL_ESIMD_FUNCTION {
+          if constexpr (Local) {
+            constexpr auto props = esimd::properties{esimd::alignment<4>};
+            return esimd::block_load<float, 1>(plan.scales(payload) + r, props)[0];
+          } else {
+            constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                     esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
+            return esimd::block_load<float, 1>(plan.scales(payload) + r, props)[0];
+          }
+        }();
+        auto words = [&]() SYCL_ESIMD_FUNCTION {
+          if constexpr (Local) {
+            constexpr auto props = esimd::properties{esimd::alignment<64>};
+            return esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + at / 4, props);
+          } else {
+            constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                     esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
+            return esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + at / 4, props);
+          }
+        }();
         const esimd::simd<float, COLS> codes = words.template bit_cast_view<int8_t>().read();
         return mail::opaque<COLS>(codes * scale, zero);
       } else {
         if (packed) {
-          const auto words = esimd::block_load<uint32_t, COLS / 2>(reinterpret_cast<const uint32_t *>(payload) + at / 2, kPeerLd);
+          const auto words = [&]() SYCL_ESIMD_FUNCTION {
+            if constexpr (Local) {
+              constexpr auto props = esimd::properties{esimd::alignment<128>};
+              return esimd::block_load<uint32_t, COLS / 2>(reinterpret_cast<const uint32_t *>(payload) + at / 2, props);
+            } else {
+              return esimd::block_load<uint32_t, COLS / 2>(reinterpret_cast<const uint32_t *>(payload) + at / 2, kPeerLd);
+            }
+          }();
           return mail::unpack_bf16<COLS>(words);
         }
         constexpr int block = std::min(COLS, mail::kMailMsgWords);
         esimd::simd<float, COLS> v;
 #pragma unroll
-        for (int i = 0; i < COLS; i += block)
-          v.template select<block, 1>(i) = esimd::block_load<float, block>(payload + at + i, kPeerLd);
+        for (int i = 0; i < COLS; i += block) {
+          if constexpr (Local) {
+            constexpr auto props = esimd::properties{esimd::alignment<128>};
+            v.template select<block, 1>(i) = esimd::block_load<float, block>(payload + at + i, props);
+          } else {
+            v.template select<block, 1>(i) = esimd::block_load<float, block>(payload + at + i, kPeerLd);
+          }
+        }
         return v;
       }
     };
 
-    // L2-warm spin WGs: preload and decode the already-ready local operand while waiting on Hop 3 DMA.
+    // L2-warm spin WGs: non-winners preload and decode the already-ready local operand while waiting on Hop 3 DMA.
     esimd::simd<float, COLS> local_v;
     bool have_local = false;
+    bool ok = true;
     if (lid != 0) {
       if (active) {
-        local_v = decode(local_in);
+        local_v = decode.template operator()<true>(local_in);
         have_local = true;
       }
     } else {
-      const bool ready = oct_notify_wait(sent + hop3::kSlice0EpochOff, sent + hop3::kSlice0ClaimOff,
-                                         sent + hop3::kSlice0DoneOff, peer_flag, own_flag, wait_cycles,
-                                         [&]() SYCL_ESIMD_FUNCTION {
-                                           if (active) {
-                                             local_v = decode(local_in);
-                                             have_local = true;
-                                           }
-                                         });
-      if (!ready) error[0] = 1u;
-      esimd::slm_scalar_store<uint32_t>(0, ready);
+      ok = oct_notify_wait(sent + hop3::kSlice0EpochOff, sent + hop3::kSlice0ClaimOff,
+                           sent + hop3::kSlice0DoneOff, peer_flag, own_flag, wait_cycles,
+                           [&]() SYCL_ESIMD_FUNCTION {
+                             if (active) {
+                               local_v = decode.template operator()<true>(local_in);
+                               have_local = true;
+                             }
+                           });
+      if (!ok) error[0] = 1u;
+      if (wg > 1) esimd::slm_scalar_store<uint32_t>(0, ok);
     }
-    esimd::barrier();
-    if (!esimd::slm_scalar_load<uint32_t>(0) || !active) return;
-    if (!have_local) local_v = decode(local_in);
-    const esimd::simd<float, COLS> remote_v = decode(remote_in);
+    if (wg > 1) {
+      esimd::barrier();
+      ok = esimd::slm_scalar_load<uint32_t>(0) != 0u;
+    }
+    if (!ok || !active) return;
+    if (!have_local) local_v = decode.template operator()<true>(local_in);
+    const esimd::simd<float, COLS> remote_v = decode.template operator()<false>(remote_in);
     const esimd::simd<bf16, COLS> o = local_is_lo ? (local_v + remote_v) : (remote_v + local_v);
     if constexpr (COLS == mail::kMailMsgWords) {
       if (plan.rs) {
@@ -1350,46 +1384,78 @@ sycl::event oct_dma_wait_add_rs_slice(sycl::queue &q, const hop3::Plan &plan, co
     const size_t local_at = gid * COLS;
     const size_t global_at = base_global_at + local_at;
 
-    auto decode = [&](const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
+    auto decode = [&]<bool Local>(const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
       if constexpr (I8) {
         const uint32_t r = plan.scale_index(static_cast<uint32_t>(local_at));
-        constexpr auto uncached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
-                                                    esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
-        const float scale = esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, uncached)[0];
-        auto words = esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + local_at / 4, uncached);
+        const float scale = [&]() SYCL_ESIMD_FUNCTION {
+          if constexpr (Local) {
+            constexpr auto props = esimd::properties{esimd::alignment<4>};
+            return esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, props)[0];
+          } else {
+            constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                     esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
+            return esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, props)[0];
+          }
+        }();
+        auto words = [&]() SYCL_ESIMD_FUNCTION {
+          if constexpr (Local) {
+            constexpr auto props = esimd::properties{esimd::alignment<128>};
+            return esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + local_at / 4, props);
+          } else {
+            constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                     esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<128>};
+            return esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + local_at / 4, props);
+          }
+        }();
         const esimd::simd<float, COLS> codes = words.template bit_cast_view<int8_t>().read();
         return mail::opaque<COLS>(codes * scale, zero);
       } else {
         if (packed) {
-          const auto words = esimd::block_load<uint32_t, COLS / 2>(reinterpret_cast<const uint32_t *>(payload) + local_at / 2, kPeerLd);
+          const auto words = [&]() SYCL_ESIMD_FUNCTION {
+            if constexpr (Local) {
+              constexpr auto props = esimd::properties{esimd::alignment<128>};
+              return esimd::block_load<uint32_t, COLS / 2>(reinterpret_cast<const uint32_t *>(payload) + local_at / 2, props);
+            } else {
+              return esimd::block_load<uint32_t, COLS / 2>(reinterpret_cast<const uint32_t *>(payload) + local_at / 2, kPeerLd);
+            }
+          }();
           return mail::unpack_bf16<COLS>(words);
         }
-        return esimd::block_load<float, COLS>(payload + local_at, kPeerLd);
+        if constexpr (Local) {
+          constexpr auto props = esimd::properties{esimd::alignment<128>};
+          return esimd::block_load<float, COLS>(payload + local_at, props);
+        } else {
+          return esimd::block_load<float, COLS>(payload + local_at, kPeerLd);
+        }
       }
     };
 
     esimd::simd<float, COLS> local_v;
     bool have_local = false;
+    bool ok = true;
     if (lid != 0) {
       if (active) {
-        local_v = decode(local_in);
+        local_v = decode.template operator()<true>(local_in);
         have_local = true;
       }
     } else {
-      const bool ready = oct_notify_wait(epoch_ptr, claimed_ptr, done_ptr, peer_flag, own_flag, wait_cycles,
-                                         [&]() SYCL_ESIMD_FUNCTION {
-                                           if (active) {
-                                             local_v = decode(local_in);
-                                             have_local = true;
-                                           }
-                                         });
-      if (!ready) error[0] = 1u;
-      esimd::slm_scalar_store<uint32_t>(0, ready);
+      ok = oct_notify_wait(epoch_ptr, claimed_ptr, done_ptr, peer_flag, own_flag, wait_cycles,
+                           [&]() SYCL_ESIMD_FUNCTION {
+                             if (active) {
+                               local_v = decode.template operator()<true>(local_in);
+                               have_local = true;
+                             }
+                           });
+      if (!ok) error[0] = 1u;
+      if (wg > 1) esimd::slm_scalar_store<uint32_t>(0, ok);
     }
-    esimd::barrier();
-    if (!esimd::slm_scalar_load<uint32_t>(0) || !active) return;
-    if (!have_local) local_v = decode(local_in);
-    const esimd::simd<float, COLS> remote_v = decode(remote_in);
+    if (wg > 1) {
+      esimd::barrier();
+      ok = esimd::slm_scalar_load<uint32_t>(0) != 0u;
+    }
+    if (!ok || !active) return;
+    if (!have_local) local_v = decode.template operator()<true>(local_in);
+    const esimd::simd<float, COLS> remote_v = decode.template operator()<false>(remote_in);
     const esimd::simd<bf16, COLS> o = local_is_lo ? (local_v + remote_v) : (remote_v + local_v);
     if (split_ag) hop3::gather_send(plan, qp, global_at, o, out);
     else hop3::gather(plan, qp, global_at, o, wait_cycles, error, out);

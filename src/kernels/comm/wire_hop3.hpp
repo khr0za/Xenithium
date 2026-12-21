@@ -94,7 +94,8 @@ struct Plan {
     const size_t items = slice_elements(slice_tokens) / add_cols();
     if (items <= 40) return 1;
     if (items <= 80) return 2;
-    if (items <= 512) return 4;
+    if (items <= 160) return 4;
+    if (items <= 320) return 8;
     if (items <= 1024) return 16;
     return 32;
   }
@@ -119,12 +120,18 @@ struct Plan {
   bool two_slice() const { return dma_slices() >= 2; }
   int slice_mid() const { return tokens() / 2; }
   size_t slice1_offset() const { return slot() / 2; }
+  bool fuse_rs_i8() const {
+    const size_t stripes = static_cast<size_t>(width() / mail::kMailMsgWords);
+    return rs && format == Format::i8 && stripes >= 8 && stripes <= 16;
+  }
   size_t add_wg() const {
     if (rs) {
       const size_t items = elements() / mail::kMailMsgWords;
       if (items <= 40) return 1;
       if (items <= 80) return 2;
-      if (items <= 1024) return 4;
+      if (items <= 160) return 4;
+      if (items <= 320) return 8;
+      if (items <= 1024) return 16;
       return 32;
     }
     return rows == 1 ? 16 : 4;
@@ -372,9 +379,32 @@ struct OctRsTakeSliceK {
   }
 };
 
-// Fused RS take + SLM token-peak INT8 quantisation for pair_reduce (MoeRows == 0):
-// skips the intermediate FP32 scratch round-trip and saves one kernel launch per slice.
-template <bool B16, typename Input>
+// Shared SLM token-peak INT8 quantisation + epoch bump epilogue for fused striped RS kernels.
+// Caller must invoke esimd::slm_init<16 * sizeof(float)>() with WG size {1, stripes} (8 <= stripes <= 16).
+inline void quant_i8_stripe_epilogue(esimd::simd<float, mail::kMailMsgWords> sum, int local_tok, int lane,
+                                     size_t stripes, size_t local_at, float *send_buf, float *scales_dst,
+                                     uint32_t *epoch_ptr) SYCL_ESIMD_FUNCTION {
+  constexpr int N = mail::kMailMsgWords;
+  esimd::slm_scalar_store<float>(static_cast<uint32_t>(lane * sizeof(float)), esimd::hmax<float>(esimd::abs(sum)));
+  if (static_cast<size_t>(lane) + stripes < 16u)
+    esimd::slm_scalar_store<float>(static_cast<uint32_t>((static_cast<size_t>(lane) + stripes) * sizeof(float)), 0.f);
+  esimd::barrier();
+  const float peak = esimd::hmax<float>(esimd::slm_block_load<float, 16>(0));
+  if (lane == 0) scales_dst[local_tok] = row_scale(peak);
+  const float inv = peak > 0.f ? esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(peak))[0] : 0.f;
+  const auto rounded = esimd::rnde<float, N>(sum * inv);
+  const esimd::simd<int8_t, N> codes = esimd::max(esimd::min(rounded, 127.f), -127.f);
+  codes.copy_to(reinterpret_cast<int8_t *>(send_buf) + local_at);
+  if (local_tok == 0 && lane == 0) {
+    auto epoch = esimd::block_load<uint32_t, 4>(epoch_ptr);
+    epoch += 1u;
+    esimd::block_store<uint32_t, 4>(epoch_ptr, epoch);
+  }
+}
+
+// Fused RS take + SLM token-peak INT8 quantisation for split and multi-slice TP8 paths (all MoeRows):
+// skips the intermediate FP32 scratch round-trip and saves one kernel launch per call/slice.
+template <int MoeRows, bool B16, typename Input>
 struct OctRsTakeSliceI8K {
   mail::QuadPeers qp;
   size_t slot_base;
@@ -400,21 +430,45 @@ struct OctRsTakeSliceI8K {
     const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
     const auto v = mail::opaque<N>(input(tok, col + qp.rank * N), zero);
     const auto sum = mail::take_stripe<B16>(v, qp, tile, wait_cycles, error, zero);
-    esimd::slm_scalar_store<float>(static_cast<uint32_t>(lane * sizeof(float)), esimd::hmax<float>(esimd::abs(sum)));
-    if (static_cast<size_t>(lane) + stripes < 16u)
-      esimd::slm_scalar_store<float>(static_cast<uint32_t>((static_cast<size_t>(lane) + stripes) * sizeof(float)), 0.f);
-    esimd::barrier();
-    const float peak = esimd::hmax<float>(esimd::slm_block_load<float, 16>(0));
-    if (lane == 0) scales_dst[local_tok] = row_scale(peak);
-    const float inv = peak > 0.f ? esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(peak))[0] : 0.f;
-    const auto rounded = esimd::rnde<float, N>(sum * inv);
-    const esimd::simd<int8_t, N> codes = esimd::max(esimd::min(rounded, 127.f), -127.f);
-    codes.copy_to(reinterpret_cast<int8_t *>(send_slice) + local_at);
-    if (local_tok == 0 && lane == 0) {
-      auto epoch = esimd::block_load<uint32_t, 4>(epoch_s);
-      epoch += 1u;
-      esimd::block_store<uint32_t, 4>(epoch_s, epoch);
+    quant_i8_stripe_epilogue(sum, local_tok, lane, stripes, local_at, send_slice, scales_dst, epoch_s);
+  }
+};
+
+// Fused single-launch striped RS + SLM token-peak INT8 quantisation for non-split TP8 decode (items <= kQuadSplitItems):
+// skips the intermediate FP32 scratch round-trip and eliminates the separate OctQuantI8RsK launch across all MoeRows.
+template <int MoeRows, bool B16, typename Input>
+struct OctReduceScatterI8K {
+  mail::QuadPeers qp;
+  size_t slot_base;
+  size_t stripes;
+  int token_width;
+  uint32_t zero;
+  uint64_t wait_cycles;
+  uint32_t *error;
+  float *send_buf;
+  float *scales_dst;
+  uint32_t *sent;
+  Input input;
+
+  void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+    constexpr int N = mail::kMailMsgWords;
+    esimd::slm_init<16 * sizeof(float)>();
+    const int tok = static_cast<int>(it.get_global_id(0));
+    const int lane = static_cast<int>(it.get_local_id(1));
+    const int col = lane * 4 * N;
+    const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
+    esimd::simd<float, N> v;
+#pragma unroll 1
+    for (int d = 3;; --d) {
+      v = mail::opaque<N>(input(tok, col + (qp.rank ^ d) * N), zero);
+      if (d == 0) break;
+      uint32_t *dst = qp.peer(d) + tile.partial(qp.rank);
+      if constexpr (B16) mail::mail_send<N / 2>(dst, mail::pack_bf16<N>(v), kPairMailEmpty, mail::kNanPairWord);
+      else mail::mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
     }
+    const auto sum = mail::take_stripe<B16>(v, qp, tile, wait_cycles, error, zero);
+    const size_t at = (static_cast<size_t>(tok) * stripes + lane) * N;
+    quant_i8_stripe_epilogue(sum, tok, lane, stripes, at, send_buf, scales_dst, sent);
   }
 };
 
@@ -496,6 +550,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   const size_t stripes = plan.width() / N;
   const size_t slot_base = pair_slot_at(plan.parity, 0, n, 0);
 
+  const bool fuse_i8 = oct && plan.fuse_rs_i8();
   const int nslices = oct ? plan.dma_slices() : 1;
   if (oct && nslices >= 2) {
     if (sycl::queue *cq = copy_queue(q)) {
@@ -509,13 +564,12 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       auto run_rs_slice = [&]<bool B16>(int tok0, int ntok, float *send_s, uint32_t *epoch_s) -> sycl::event {
         const sycl::nd_range<2> srange({static_cast<size_t>(ntok), stripes}, {1, 1});
         q.parallel_for(srange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, tok0, zero, input});
-        if constexpr (MoeRows == 0) {
-          if (is_i8 && ntok >= 32 && stripes <= 16) {
-            const sycl::nd_range<2> qrange({static_cast<size_t>(ntok), stripes}, {1, stripes});
-            return q.parallel_for(
-                qrange, OctRsTakeSliceI8K<B16, Input>{qp, slot_base, stripes, token_width, tok0, zero, wait_cycles,
-                                                      error, send_s, plan.slice_scales(send_s, ntok), epoch_s, input});
-          }
+        if (fuse_i8) {
+          const sycl::nd_range<2> qrange({static_cast<size_t>(ntok), stripes}, {1, stripes});
+          return q.parallel_for(
+              qrange, OctRsTakeSliceI8K<MoeRows, B16, Input>{qp, slot_base, stripes, token_width, tok0, zero,
+                                                             wait_cycles, error, send_s,
+                                                             plan.slice_scales(send_s, ntok), epoch_s, input});
         }
         float *take_dst = is_i8 ? (dst_buf + static_cast<size_t>(tok0) * stripes * N) : send_s;
         const sycl::event ev_take = q.parallel_for(
@@ -561,6 +615,25 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       }
       return last_ev;
     }
+  }
+
+  if (fuse_i8) {
+    const sycl::nd_range<2> qrange({static_cast<size_t>(tokens), stripes}, {1, stripes});
+    auto run_fused_i8 = [&]<bool B16>() -> sycl::event {
+      if (split) {
+        const sycl::nd_range<2> srange({static_cast<size_t>(tokens), stripes}, {1, 1});
+        q.parallel_for(srange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, 0, zero, input});
+        return q.parallel_for(
+            qrange, OctRsTakeSliceI8K<MoeRows, B16, Input>{qp, slot_base, stripes, token_width, 0, zero, wait_cycles,
+                                                           error, send, plan.scales(send), sent, input});
+      }
+      return q.parallel_for(
+          qrange, OctReduceScatterI8K<MoeRows, B16, Input>{qp, slot_base, stripes, token_width, zero, wait_cycles,
+                                                           error, send, plan.scales(send), sent, input});
+    };
+    if (b16) run_fused_i8.template operator()<true>();
+    else run_fused_i8.template operator()<false>();
+    return copy_add(q, plan, wire, send, out);
   }
 
   const sycl::nd_range<2> range({static_cast<size_t>(tokens), stripes}, {1, 1});
