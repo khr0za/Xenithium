@@ -361,6 +361,9 @@ inline bool can_fuse_router_route(const MoeShape &s, int rows, const MoeWeights 
     return false;
   if (s.route != MoeRouteMode::sqrt_softplus_norm && s.route != MoeRouteMode::sigmoid_norm) return false;
   if (rows < 1 || rows > 16) return false;
+  // DeepSeek decode avoids the last-group rendezvous. Keep the fused sum order and
+  // let the standalone ESIMD route use the same route_phase2 on the dense logits.
+  if (s.route == MoeRouteMode::sqrt_softplus_norm && dense_auto_ksplit(s.experts, s.hidden) == kRouteWg) return false;
   return w.router.kind == DenseKind::bf16 && w.router.n == s.experts && w.router.k == s.hidden &&
          (s.experts % kW) == 0 && s.experts <= 512 && (s.hidden % kGroup) == 0 && s.hidden >= kGroup;
 }

@@ -3,22 +3,32 @@
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 
+#include "engram_table.hpp"
+
 #include <fcntl.h>
+#include <immintrin.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <latch>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "xenithium/kernels/tile/iq_tile.hpp"
 #include "xenithium/util/env.hpp"
@@ -174,6 +184,182 @@ const model::GgufTensor &table_tensor(const model::GgufModel &g) {
 }
 }  // namespace
 
+namespace engram {
+namespace {
+
+// One hardware thread per allowed physical core. Each worker faults in and
+// keeps the same output tiles, so the two sockets use their own DRAM.
+std::vector<int> cores() {
+  cpu_set_t allowed;
+  std::vector<int> cpus;
+  std::set<std::string> seen;
+  if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) {
+    for (int i = 0; i < CPU_SETSIZE && cpus.size() < 96; ++i) {
+      if (!CPU_ISSET(i, &allowed)) continue;
+      std::ifstream siblings("/sys/devices/system/cpu/cpu" + std::to_string(i) + "/topology/thread_siblings_list");
+      std::string list;
+      if (!(siblings >> list) || seen.insert(list).second) cpus.push_back(i);
+    }
+  }
+  if (cpus.empty()) cpus.push_back(-1);
+  return cpus;
+}
+
+// Reuse a widened 16-column vector over up to four tokens. Each output
+// follows increasing k, independent of batch shape and worker count.
+template <int M>
+__attribute__((target("avx2,fma")))
+void project(const int8_t *w, const float *x, const float *scale, float *y, int n) {
+  __m256 lo[M], hi[M];
+  for (int r = 0; r < M; ++r) lo[r] = hi[r] = _mm256_setzero_ps();
+  for (int k = 0; k < width; ++k) {
+    const auto *p = reinterpret_cast<const __m128i *>(w + k * tile);
+    const __m128i bytes = _mm_loadu_si128(p);
+    const __m256 a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+    const __m256 b = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bytes, 8)));
+    for (int r = 0; r < M; ++r) {
+      const __m256 v = _mm256_set1_ps(x[r * width + k]);
+      lo[r] = _mm256_fmadd_ps(v, a, lo[r]);
+      hi[r] = _mm256_fmadd_ps(v, b, hi[r]);
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    _mm256_storeu_ps(y + r * n, _mm256_mul_ps(lo[r], _mm256_loadu_ps(scale)));
+    _mm256_storeu_ps(y + r * n + 8, _mm256_mul_ps(hi[r], _mm256_loadu_ps(scale + 8)));
+  }
+}
+
+struct TableStep final : Step {
+  const uint8_t *mapped;
+  int64_t ids[max_rows * kEngramCols];
+  std::vector<float> x, scales;
+  std::unique_ptr<int8_t[]> weights;
+  std::vector<std::thread> workers;
+  std::atomic<int64_t> epoch{0};
+  std::atomic<int> left{0};
+  std::atomic<bool> pending{false};
+  std::unique_ptr<std::barrier<>> gathered;
+
+  void wait() { pending.wait(true); }
+
+  ~TableStep() override {
+    wait();
+    epoch.store(-1);
+    epoch.notify_all();
+    for (auto &t : workers) t.join();
+  }
+
+  void launch() {
+    pending.store(true);
+    left.store(static_cast<int>(workers.size()));
+    ++epoch;
+    epoch.notify_all();
+  }
+
+  void begin(const int64_t *all_ids, int nrows) override {
+    wait();
+    ++generation;
+    rows = nrows;
+    if (buffers) buffers->reset();
+    if (!cpu) return;
+    for (int r = 0; r < rows; ++r)
+      std::copy_n(all_ids + r * kEngramRowsPerToken + kEngramCols, kEngramCols, ids + r * kEngramCols);
+    if (!workers.empty()) launch();
+  }
+
+  void compute(int i, int count, int first, int end, int n) {
+    for (int j = i; j < rows * kEngramCols; j += count) {
+      float *out = x.data() + j * kEngramHeadDim;
+      engram_decode_row_f32(mapped + ids[j] * kEngramRowBytes, out);
+      for (int h = 0; h < kEngramHeadDim; ++h)
+        out[h] = std::bit_cast<float>(static_cast<uint32_t>(bf16_rne(out[h])) << 16);
+    }
+    gathered->arrive_and_wait();
+    for (int c = first; c < end; c += tile) {
+      const auto *w = weights.get() + c * width;
+      const auto *scale = scales.data() + c;
+      for (int r = 0; r < rows; r += 4) {
+        const auto *src = x.data() + r * width;
+        auto *dst = buffers->kv + r * n + c;
+        switch (rows - r) {
+          case 1: project<1>(w, src, scale, dst, n); break;
+          case 2: project<2>(w, src, scale, dst, n); break;
+          case 3: project<3>(w, src, scale, dst, n); break;
+          default: project<4>(w, src, scale, dst, n); break;
+        }
+      }
+    }
+    if (left.fetch_sub(1) == 1) {
+      buffers->publish(rows);
+      pending.store(false);
+      pending.notify_one();
+    }
+  }
+
+  void bind(const int8_t *packed, const float *scale, int n) override {
+    const auto cpus = cores();
+    const int count = std::min<int>(n / tile, cpus.size());
+    weights = std::make_unique_for_overwrite<int8_t[]>(n * width);
+    scales.assign(scale, scale + n);
+    x.resize(max_rows * width);
+    gathered = std::make_unique<std::barrier<>>(count);
+    auto copied = std::make_shared<std::latch>(count);
+    try {
+      for (int i = 0; i < count; ++i) {
+        workers.emplace_back([this, i, count, cpu = cpus[i], n, packed, copied] {
+          if (cpu >= 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(cpu, &set);
+            (void)sched_setaffinity(0, sizeof set, &set);
+          }
+          const int first = (n / tile * i / count) * tile;
+          const int end = (n / tile * (i + 1) / count) * tile;
+          for (int c = first; c < end; c += tile)
+            for (int k = 0; k < width; k += 2) {
+              const int8_t *p = packed + pair_offset(n, c, k);
+              int8_t *out = weights.get() + c * width + k * tile;
+              for (int j = 0; j < tile; ++j) {
+                out[j] = p[j * 2];
+                out[tile + j] = p[j * 2 + 1];
+              }
+            }
+          copied->count_down();
+          int64_t seen = 0;
+          for (;;) {
+            epoch.wait(seen);
+            seen = epoch.load();
+            if (seen < 0) return;
+            compute(i, count, first, end, n);
+          }
+        });
+      }
+    } catch (...) {
+      epoch.store(-1);
+      epoch.notify_all();
+      for (auto &t : workers) t.join();
+      workers.clear();
+      throw;
+    }
+    copied->wait();
+    launch();
+  }
+};
+
+std::mutex tables_mu;
+std::unordered_map<const EngramTable *, std::shared_ptr<Step>> tables;
+
+}  // namespace
+
+std::shared_ptr<Step> make_step(const uint8_t *mapped, bool cpu) {
+  auto step = std::make_shared<TableStep>();
+  step->mapped = mapped;
+  step->cpu = cpu && mapped && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return step;
+}
+
+}  // namespace engram
+
 bool engram_should_prewarm(uint64_t table_bytes, uint64_t avail_bytes, bool avail_ok, int opt_prewarm,
                            std::optional<std::string_view> env_val) {
   if (opt_prewarm == 0) return false;
@@ -210,6 +396,10 @@ EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t 
 }
 
 EngramTable::~EngramTable() {
+  {
+    std::lock_guard lock(engram::tables_mu);
+    engram::tables.erase(this);
+  }
   if (mapped_base_ && mapped_len_) ::munmap(const_cast<uint8_t *>(mapped_base_), mapped_len_);
   if (cached_fd_ >= 0) ::close(cached_fd_);
 }
@@ -316,6 +506,7 @@ void EngramTable::prewarm_table(const std::string &table_path, uint64_t offset, 
 }
 
 void EngramTable::start(const int64_t *ids, int64_t n) {
+  engram::current.reset();
   t0_ns_ = now_ns();
   job_ids_ = ids;
   job_n_ = n;
@@ -323,6 +514,8 @@ void EngramTable::start(const int64_t *ids, int64_t n) {
   miss_pos_.clear();
   const int64_t rows = n * kEngramRowsPerToken;
   for (int64_t i = 0; i < rows; ++i) {
+    if (mapped_rows_ && (ids[i] < 0 || ids[i] >= table_rows_))
+      throw std::runtime_error("engram: row id " + std::to_string(ids[i]) + " out of range");
     const Slot *s = cache_slot(ids[i]);
     if (s && s->id == ids[i]) continue;
     miss_ids_.push_back(ids[i]);
@@ -331,8 +524,18 @@ void EngramTable::start(const int64_t *ids, int64_t n) {
   hits_ += rows - static_cast<int64_t>(miss_ids_.size());
   reads_ += static_cast<int64_t>(miss_ids_.size());
   if (mapped_rows_) {
-    for (const int64_t id : miss_ids_)
-      if (id < 0 || id >= table_rows_) throw std::runtime_error("engram: row id " + std::to_string(id) + " out of range");
+    if (n > 0 && n <= engram::max_rows && ids_.layers[0] == 1 && ids_.layers[1] == 14) {
+      std::shared_ptr<engram::Step> step;
+      {
+        std::lock_guard lock(engram::tables_mu);
+        auto &entry = engram::tables[this];
+        if (!entry) entry = engram::make_step(mapped_rows_, util::env_is_one("XEN_ENGRAM_CPU_ASYNC"));
+        step = entry;
+      }
+      step->begin(ids, static_cast<int>(n));
+      engram::current = step;
+      engram::generation = step->generation;
+    }
     return;
   }
   drive_reads_ += static_cast<int64_t>(miss_ids_.size());
