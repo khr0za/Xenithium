@@ -84,6 +84,8 @@ PromptSum half_sum(int tokens, int fold) {
   return sum;
 }
 
+class CardCrew;
+
 // Per-group batched CSA/Engram scratch state (owned by model_group.cpp without changing model_internal.hpp).
 struct GroupBatchState {
   PrefillBatchLayout layout;
@@ -97,6 +99,9 @@ struct GroupBatchState {
   int32_t *idx_host_blocks = nullptr;
   int32_t *idx_host_nblocks = nullptr;
   int stream_row0 = 0;
+  CardCrew *crew = nullptr;     // stream_layer's submitters while the batched pass runs (null: one host thread)
+  double stream_fill_wait = 0;  // the last stream_layer's host waits (ms): for the pools' fills,
+  double stream_card_wait = 0;  // and for the cards (ring copies and the calls that hold a VRAM half)
   // The DMA ring shares send storage and epoch counters across parities.
   // Serialize wire launches here. Hop-3 owns the separate copy engine.
   std::unique_ptr<sycl::queue> wire_q[kMaxCards];
@@ -219,24 +224,43 @@ void set_skip_target(const Model *model, int slot, int64_t target) {
   g_skip_target[model][static_cast<size_t>(slot)] = target;
 }
 
-// Run the shared expert in bounded sub-passes (<= kPrefillSharedMaxBatch = 512 rows) so sgu/sh/sy
-// stay compact (~11.4 MiB) instead of scaling with pass_rows (91-182 MiB). Bit-exact with moe_rows_picks.
+// Run the shared expert in bounded sub-passes so its scratch does not scale with pass_rows (91-182 MiB).
+// Its own sgu/sh/sy hold kPrefillSharedMaxBatch = 512 rows (~11.4 MiB). The routed output sc.y (pass_rows x topk rows)
+// is free here: the routed call before this one is done with it (in-order queue), and the next one writes it before it
+// reads it. When 1,024 rows fit in it, the steps are twice as long: half the launches, and two column tiles per
+// work-group read each activation row half as often. 1,024 is also the A8 scratch's row limit.
+// Bit-exact with moe_rows_picks for any step.
 void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, const bf16 *x,
-                               const k::MoeWeights &w, const k::MoeRowsScratch &sc,
-                               const float *shared_gate, float *y, int sub_cap) {
+                               const k::MoeWeights &w, const k::MoeRowsScratch &sc, int pass_rows,
+                               const float *shared_gate, float *y) {
   if (!shared_gate || m <= 0 || s.shared_inter <= 0) return;
   const int SI = s.shared_w(), H = s.hidden;
-  const int step = std::max(1, sub_cap);
+  int step = kPrefillSharedMaxBatch;
+  float *sgu = sc.sgu, *sy = sc.sy;
+  bf16 *sh = sc.sh;
+  {
+    constexpr int kWide = std::min(kPrefillCsaMaxBatch, kPrefillEngramMaxBatch);
+    auto line = [](size_t bytes) { return (bytes + 63) / 64 * 64; };
+    const size_t rows = static_cast<size_t>(kWide);
+    const size_t gu_bytes = line(rows * 2 * static_cast<size_t>(SI) * sizeof(float));
+    const size_t h_bytes = line(rows * static_cast<size_t>(SI) * sizeof(bf16));
+    const size_t y_bytes = rows * static_cast<size_t>(H) * sizeof(float);
+    const size_t room = static_cast<size_t>(pass_rows) * static_cast<size_t>(s.topk) * static_cast<size_t>(H) * sizeof(bf16);
+    if (sc.y && m > step && gu_bytes + h_bytes + y_bytes <= room) {
+      auto *base = reinterpret_cast<uint8_t *>(sc.y);
+      sgu = reinterpret_cast<float *>(base);
+      sh = reinterpret_cast<bf16 *>(base + gu_bytes);
+      sy = reinterpret_cast<float *>(base + gu_bytes + h_bytes);
+      step = kWide;
+    }
+  }
   int own_lo = 0, own_hi = s.shared_split ? m : 0;
   if (!s.shared_split) k::pair_split_owner_rows(s.card, m, &own_lo, &own_hi, s.cards);
   const float clamp = s.act_clamp;
-  const float *sgu = sc.sgu;
-  bf16 *sh = sc.sh;
-  const float *sy = sc.sy;
   for (int r0 = own_lo; r0 < own_hi; r0 += step) {
     const int mc = std::min(step, own_hi - r0);
     const bf16 *xs = x + static_cast<size_t>(r0) * H;
-    k::pf_dense(q, mc, w.shared_gu, xs, H, k::PfOut{sc.sgu, nullptr, 2 * SI}, sc.da8.on());
+    k::pf_dense(q, mc, w.shared_gu, xs, H, k::PfOut{sgu, nullptr, 2 * SI}, sc.da8.on());
     q.parallel_for<DsPfSharedSwigluK>(sycl::range<1>(static_cast<size_t>(mc) * SI), [=](sycl::id<1> id) {
       const size_t i = id[0];
       const int r = static_cast<int>(i / SI), cc = static_cast<int>(i % SI);
@@ -248,7 +272,7 @@ void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, cons
       }
       sh[static_cast<size_t>(r) * SI + cc] = bf16(g * (1.f / (1.f + sycl::exp(-g))) * u);
     });
-    k::pf_dense(q, mc, w.shared_down, sc.sh, SI, k::PfOut{sc.sy, nullptr, H}, sc.da8.on());
+    k::pf_dense(q, mc, w.shared_down, sh, SI, k::PfOut{sy, nullptr, H}, sc.da8.on());
     q.parallel_for<DsPfSharedAddK>(sycl::range<1>(static_cast<size_t>(mc) * H), [=](sycl::id<1> id) {
       const size_t i = id[0];
       const int r = r0 + static_cast<int>(i / H);
@@ -2748,19 +2772,36 @@ void Model::release_group() {
 // One MoE layer of the stream path (glm53's stream_layer, without FEW), after pass A (the queues are idle): per card, the
 // hot experts' call (with the shared expert), then the cold experts in ring pieces: the pool fills the pinned half, the
 // card copies it to its VRAM half and runs the piece's call. The pool fills piece k + 1 while the card copies and
-// computes piece k. Host waits only, each bounded (kGroupWaitMs); no wait between the cards.
+// computes piece k. Host waits only, each bounded (kGroupWaitMs); no wait between the cards. In the batched pass each
+// card's calls go out from its own submitter thread, so the last card does not start behind the launches of the others.
 void Model::stream_layer(int m, int n) {
   Group &G = *group_;
   Sets &S = *sets_;
   const int E = cfg_.experts, slots = G.slots;
   const size_t stride = G.stride;
   int row0 = 0;
+  CardCrew *crew = nullptr;
+  double unused[2] = {}, *fill_wait = &unused[0], *card_wait = &unused[1];
   {
     std::lock_guard<std::mutex> lk(g_batch_mu);
-    if (auto it = g_batch_state.find(&G); it != g_batch_state.end()) row0 = it->second.stream_row0;
+    if (auto it = g_batch_state.find(&G); it != g_batch_state.end()) {
+      GroupBatchState &b = it->second;
+      row0 = b.stream_row0, crew = b.crew;
+      fill_wait = &b.stream_fill_wait, card_wait = &b.stream_card_wait;
+      *fill_wait = *card_wait = 0;
+    }
   }
   const size_t row_off = static_cast<size_t>(row0) * static_cast<size_t>(cfg_.hidden);
   using clk = std::chrono::steady_clock;
+  auto timed = [](double *ms, auto &&wait) {  // host thread only
+    const auto t = clk::now();
+    wait();
+    *ms += std::chrono::duration<double, std::milli>(clk::now() - t).count();
+  };
+  auto cards = [&](const std::function<void(int)> &fn) {
+    if (crew) return crew->run(fn);
+    for (int c = 0; c < nc_; ++c) fn(c);
+  };
   auto wait_ev = [&](sycl::event &e) {
     const auto end = clk::now() + std::chrono::milliseconds(kGroupWaitMs);
     while (e.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) {
@@ -2779,7 +2820,7 @@ void Model::stream_layer(int m, int n) {
   };
   for (int c = 0; c < nc_; ++c)
     if (np[c] > 0) start(c, 0);
-  for (int c = 0; c < nc_; ++c) {  // the hot experts and the shared expert, while the pools fill piece 0
+  cards([&](int c) {  // the hot experts and the shared expert, while the pools fill piece 0
     Group::StreamCard &T = G.st[c];
     auto &q = fab_.compute(static_cast<size_t>(c));
     const auto shape = S.moe.shape_of(c);
@@ -2788,8 +2829,8 @@ void Model::stream_layer(int m, int n) {
     const bf16 *x_in = G.card[c].x + row_off;
     float *yf_out = T.yf + row_off;
     k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), x_in, T.ids, T.topw, w, T.rsc, yf_out, false, nullptr);
-    shared_expert_add_subpass(q, shape, n, x_in, w, T.rsc, T.sg, yf_out, kPrefillSharedMaxBatch);
-  }
+    shared_expert_add_subpass(q, shape, n, x_in, w, T.rsc, G.pass_rows, T.sg, yf_out);
+  });
   // piece k's table (pinned host): each of its experts -> its blob in VRAM half k & 1
   auto piece_tab = [&](int c, int k) {
     Group::StreamCard &T = G.st[c];
@@ -2828,41 +2869,49 @@ void Model::stream_layer(int m, int n) {
       }
     };
     for (int k = 0; k < most; ++k) {
-      for (int c = 0; c < nc_; ++c)
-        if (k < np[c]) cpu_pool_[static_cast<size_t>(c)]->wait_fill(kGroupWaitMs);
+      timed(fill_wait, [&] {
+        for (int c = 0; c < nc_; ++c)
+          if (k < np[c]) cpu_pool_[static_cast<size_t>(c)]->wait_fill(kGroupWaitMs);
+      });
       for (int c = 0; c < nc_; ++c) {
         if (k >= np[c]) continue;
         Group::StreamCard &T = G.st[c];
         const int h = k & 1;
-        wait_ev(T.cmp[h]);  // piece k - 2's call is done with vram[h]
-        wait_copy(c);       // piece k - 1's copy is done: pin[h ^ 1] is free
+        timed(card_wait, [&] {
+          wait_ev(T.cmp[h]);  // piece k - 2's call is done with vram[h]
+          wait_copy(c);       // piece k - 1's copy is done: pin[h ^ 1] is free
+        });
         fab_.copy(static_cast<size_t>(c)).copy(T.vram[h], T.pin[h], static_cast<size_t>(piece_n(c, k)) * stride, false);
         if (k + 1 < np[c]) start(c, k + 1);
       }
-      for (int c = 0; c < nc_; ++c) {
-        if (k >= np[c]) continue;
-        const uint8_t **tab = piece_tab(c, k);
-        wait_copy(c);  // piece k is in vram[k & 1]
-        piece_call(c, k, tab);
+      timed(card_wait, [&] {
+        for (int c = 0; c < nc_; ++c)
+          if (k < np[c]) wait_copy(c);  // piece k is in vram[k & 1]
+      });
+      cards([&](int c) {
+        if (k >= np[c]) return;
+        piece_call(c, k, piece_tab(c, k));
         G.st[c].cmp[k & 1] = fab_.compute(static_cast<size_t>(c)).ext_oneapi_submit_barrier();
-      }
+      });
     }
     return;
   }
   for (int k = 0; k < most; ++k) {
-    for (int c = 0; c < nc_; ++c)
-      if (k < np[c]) cpu_pool_[static_cast<size_t>(c)]->wait_fill(kGroupWaitMs);
-    for (int c = 0; c < nc_; ++c) {
-      if (k >= np[c]) continue;
+    timed(fill_wait, [&] {
+      for (int c = 0; c < nc_; ++c)
+        if (k < np[c]) cpu_pool_[static_cast<size_t>(c)]->wait_fill(kGroupWaitMs);
+    });
+    cards([&](int c) {
+      if (k >= np[c]) return;
       Group::StreamCard &T = G.st[c];
       const int h = k & 1;
       const uint8_t **tab = piece_tab(c, k);
       T.dma[h] = fab_.compute(static_cast<size_t>(c)).memcpy(T.vram[h], T.pin[h], static_cast<size_t>(piece_n(c, k)) * stride);
       piece_call(c, k, tab);
-    }
+    });
     for (int c = 0; c < nc_; ++c)
       if (k + 1 < np[c]) {
-        wait_ev(G.st[c].dma[(k + 1) & 1]);  // piece k - 1's copy out of that pinned half is done
+        timed(card_wait, [&] { wait_ev(G.st[c].dma[(k + 1) & 1]); });  // piece k - 1's copy out of that pinned half is done
         start(c, k + 1);
       }
   }
@@ -3002,6 +3051,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     double wire_busy = 0.0, idx_wait = 0.0, submit = 0.0;
     int rows = 0, unique = 0;
     bool pipelined = false;
+    // A cold layer's stream path. cold, pieces and fill are card 0's. drain is the host's wait for pass A.
+    int cold = 0, pieces = 0;
+    double drain = 0.0, stream = 0.0, fill = 0.0, fill_wait = 0.0, card_wait = 0.0;
   };
   std::vector<PfMark> pf_marks;
   std::vector<PfWireSpan> pf_wire;
@@ -3896,7 +3948,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             if (pf_prof && c == 0)
               q.memcpy(pf_ids.get() + static_cast<size_t>(l - cfg_.first_layer) * pf_stride + static_cast<size_t>(first) * cfg_.topk,
                        T.ids, static_cast<size_t>(rows) * cfg_.topk * sizeof(int32_t));
-            shared_expert_add_subpass(q, shape, rows, x, w, T.rsc, T.sg, T.yf + off, kPrefillSharedMaxBatch);
+            shared_expert_add_subpass(q, shape, rows, x, w, T.rsc, G.pass_rows, T.sg, T.yf + off);
             return start;
           };
           const auto stream = moe_range(out0, pipeline ? kPrefillHalf : active_out);
@@ -3956,7 +4008,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         continue;
       }
       if (active_out <= 0) break;
+      const auto drain0 = std::chrono::steady_clock::now();
       head_->wait();  // host needs the completed Pass A cold expert mailboxes
+      if (pf_prof) pf_layers[ls].drain = ms_since(drain0);
       ta += ms_since(t0);
       t0 = std::chrono::steady_clock::now();
       uint64_t pairs0 = 0;
@@ -3974,31 +4028,45 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       for (int c = 0; c < nc_; ++c) {
         auto &cold = G.st[c].cold;
         cold.clear();
+        std::bitset<k::kMoeMaxExperts> seen;  // two handles of one layer differ only in the expert (the low 32 bits)
         for (int ach = 0; ach < active_chunks; ++ach) {
           const k::MoeCpuMail &ml = G.card[c].mail[ach];
           const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
-          for (int i = 0; i < nm; ++i)
-            if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m &&
-                std::find(cold.begin(), cold.end(), ml.blob[i]) == cold.end())
-              cold.push_back(ml.blob[i]);
+          for (int i = 0; i < nm; ++i) {
+            const uint64_t hd = ml.blob[i];
+            if (static_cast<int>((hd >> 32) & 0x7fffffffu) != m) continue;
+            const size_t e = static_cast<size_t>(hd & 0xffffffffu);
+            if (e >= seen.size()) throw std::logic_error("deepseek41 model: prompt stream: a cold handle's expert is out of range");
+            if (seen.test(e)) continue;
+            seen.set(e);
+            cold.push_back(hd);
+          }
         }
       }
       if (((nc_ == 8 || opt_.pp2_tp4) && G.st[0].cold.empty()) ||
           (!G.st[0].cold.empty() && static_cast<double>(pairs0) >= G.ratio * static_cast<double>(G.st[0].cold.size()))) {
         const auto tsl = std::chrono::steady_clock::now();
-        if (bstate) bstate->stream_row0 = out0;
+        const double fill0 = pf_prof && cpu_on_ ? cpu_pool_[0]->fill_us() : 0.0;
+        if (bstate) bstate->stream_row0 = out0, bstate->crew = &*crew;
         try {
           stream_layer(m, active_out);
         } catch (...) {
-          if (bstate) bstate->stream_row0 = 0;
+          if (bstate) bstate->stream_row0 = 0, bstate->crew = nullptr;
           throw;
         }
-        if (bstate) bstate->stream_row0 = 0;
+        if (bstate) bstate->stream_row0 = 0, bstate->crew = nullptr;
         pf_mark(kPfMoe);
         gst_.stream_ms += ms_since(tsl);
+        if (pf_prof) {
+          auto &p = pf_layers[ls];
+          p.cold = static_cast<int>(G.st[0].cold.size()), p.pieces = (p.cold + G.slots - 1) / std::max(1, G.slots);
+          p.stream = ms_since(tsl);
+          if (cpu_on_) p.fill = (cpu_pool_[0]->fill_us() - fill0) * 1e-3;
+          if (bstate) p.fill_wait = bstate->stream_fill_wait, p.card_wait = bstate->stream_card_wait;
+        }
         tp += ms_since(t0);
         t0 = std::chrono::steady_clock::now();
-        each_card(nc_, [&](int c) {
+        crew->run([&](int c) {
           auto &q = fab_.compute(c);
           auto &T = G.st[c];
           auto wire = active_sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
@@ -4336,10 +4404,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       std::fprintf(stderr,
                    "[KPROF] [PFLAYER] deepseek41 prefill stage=%s pos0=%lld layer=%d rows=%d pipe=%d uniq=%d | "
                    "gpu=%.2f compute=%.2f wire_wait=%.2f wire_busy=%.2f hide=%.3f idx_wait=%.2f submit=%.2f | "
-                   "dense=%.2f csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f mhc=%.2f ms\n",
+                   "dense=%.2f csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f mhc=%.2f | "
+                   "cold=%d pieces=%d drain=%.2f stream=%.2f fill=%.2f fill_wait=%.2f card_wait=%.2f ms\n",
                    stage.c_str(), static_cast<long long>(pos0), l, p.rows, p.pipelined ? 1 : 0, p.unique, compute + wire, compute,
                    wire, busy, busy > 0.0 ? 1.0 - wire / busy : 0.0, p.idx_wait, p.submit, p.ms[kPfDense], p.ms[kPfCsaIdx],
-                   p.ms[kPfCsaAttn], p.ms[kPfEngram], p.ms[kPfMoe], p.ms[kPfMhc]);
+                   p.ms[kPfCsaAttn], p.ms[kPfEngram], p.ms[kPfMoe], p.ms[kPfMhc], p.cold, p.pieces, p.drain, p.stream, p.fill,
+                   p.fill_wait, p.card_wait);
     }
   }
   if (!cpu_on_) return;
