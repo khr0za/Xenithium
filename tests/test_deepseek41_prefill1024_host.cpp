@@ -2112,6 +2112,344 @@ void test_p7f_csa_kv_ram_tier() {
   }
 }
 
+void test_p9_resident_prefill_fast() {
+  // 8a. Resident pass refinement + wire/slab budgeting (reproduces exact Case 1A UD-IQ3_XXS TP8 VRAM).
+  {
+    constexpr size_t kMiB = 1048576u;
+    constexpr int kCap = 32, kPairRows = 128, kHidden = 5120, kExperts = 384, kTopK = 6;
+    constexpr size_t kWireUnitTp8 = 34078720u;  // exact 32.50 MiB/fold on TP8 (inbox 0.5 + recv 24 + hold 8 MiB)
+    constexpr size_t kWireUnitTp4 = 524288u;    // TP4 intra-socket inbox only
+    ds::PrefillBatchSpec sp;
+    sp.hq = 8;
+    sp.has_engram = true;
+
+    // Exact Case 1A group_bytes / stream_bytes formulas for DeepSeek-V4.1 TP8 (8 index_sources, shared_w=288).
+    auto bytes32 = [](size_t n) { return std::max<size_t>(64u, n * 4u); };
+    auto group_bytes = [&](size_t rows) {
+      constexpr size_t kW = 4u * kHidden, kRcap = 32u, kSelBytes = 32u * (8u * 513u + 2049u) * 4u;
+      constexpr size_t kPerRow = kW * 2u + static_cast<size_t>(kHidden) * 4u + 96u;
+      constexpr size_t kExtra = 2u * 6144u * 2u;
+      return (rows + kRcap) * (kPerRow + kExtra) + bytes32((rows / kCap) * 16u) + (rows / kCap) * kSelBytes;
+    };
+    auto stream_bytes = [&](size_t rows, int pass) {
+      constexpr size_t kSharedW = 288u;
+      const size_t picks = static_cast<size_t>(pass) * kTopK;
+      const size_t z_ids = picks;
+      const size_t z_row = picks;
+      const size_t z_seg = (static_cast<size_t>(kExperts) + picks / 16u) * 4u;
+      const size_t z_blk = (static_cast<size_t>(kExperts) + picks / 32u) * 4u;
+      const size_t z_h = picks * 512u;
+      const size_t z_y = picks * kHidden;
+      const size_t z_sgu = static_cast<size_t>(pass) * 2u * kSharedW;
+      const size_t z_sh = static_cast<size_t>(pass) * kSharedW;
+      const size_t z_sy = static_cast<size_t>(pass) * kHidden;
+      const size_t sc = bytes32(z_ids) + bytes32(z_row) + (z_seg + z_blk) * 4u + 128u +
+                        (z_h + z_y + z_sh) * 2u + (z_sgu + z_sy) * 4u;
+      const size_t extra_pk = 2u * bytes32(rows * kTopK) + static_cast<size_t>(kExperts) * 8u;
+      const size_t batch_m = std::min<size_t>(rows, 1024u);
+      const size_t da8_q = std::max<size_t>({size_t{64}, static_cast<size_t>(pass) * kHidden, batch_m * 6144u});
+      const size_t da8_s = std::max<size_t>({size_t{64}, static_cast<size_t>(pass) * (kHidden / 128u) * 4u,
+                                             batch_m * (6144u / 128u) * 4u});
+      return (rows + 32u) * kHidden * 4u + rows * kExperts * 4u + 2u * bytes32(rows * kTopK) +
+             2u * bytes32(rows) + extra_pk + sc + da8_q + da8_s;
+    };
+
+    bool ok = true;
+    const size_t full_slab = ds::plan_prefill_batch(1024, 1024, sp).total_bytes;
+    ok &= full_slab == 112u * kMiB;
+    const size_t desired_ring = full_slab + 16u * kWireUnitTp8;  // 632 MiB
+
+    // Case 1A exact free headroom (~1,488 MiB): unrefined pass=4096 starved slab to 32/32; refined gives pass=2048,
+    // csa=1024, eng=1024, fold=20 (2,560 rows) inside the same VRAM!
+    const size_t case1a_avail = 1488u * kMiB;
+    const ds::ResidentPrompt raw1a =
+        ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, case1a_avail, group_bytes, stream_bytes);
+    ok &= raw1a.rows == 4096 && raw1a.pass == 4096 && raw1a.wire_room < desired_ring;
+    const ds::ResidentPrompt ref1a = ds::refine_resident_pass(raw1a, kCap, true, 0, desired_ring, stream_bytes);
+    const ds::ResidentWireSlabPlan ws1a =
+        ds::plan_resident_wire_and_slab(ref1a.rows, kCap, kPairRows, kWireUnitTp8, ref1a.wire_room, sp);
+    const size_t fold1a = std::min<size_t>(32u, ws1a.wire_room / kWireUnitTp8);
+    const size_t total1a = ref1a.group_bytes + ref1a.stream_bytes + fold1a * kWireUnitTp8 + ws1a.slab.total_bytes;
+    ok &= ref1a.rows == 4096 && ref1a.pass == 2048 && ws1a.slab.csa_rows == 1024 && ws1a.slab.eng_rows == 1024 &&
+          fold1a >= 20u && total1a <= case1a_avail;
+
+    // Tight TP8 multi-slot VRAM (1,165 MiB): steps pass to 1024, keeps 1024/1024 slab + fold >= 12.
+    const size_t tight_avail = 1165u * kMiB;
+    const ds::ResidentPrompt raw_t =
+        ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, tight_avail, group_bytes, stream_bytes);
+    const ds::ResidentPrompt ref_t = ds::refine_resident_pass(raw_t, kCap, true, 0, desired_ring, stream_bytes);
+    const ds::ResidentWireSlabPlan ws_t =
+        ds::plan_resident_wire_and_slab(ref_t.rows, kCap, kPairRows, kWireUnitTp8, ref_t.wire_room, sp);
+    ok &= ref_t.pass == 1024 && ws_t.slab.csa_rows == 1024 && ws_t.slab.eng_rows == 1024 &&
+          (ws_t.wire_room / kWireUnitTp8) >= 12u;
+
+    // Very tight ring (160 MiB < 112 + 65 MiB): protects fold >= 2 while stepping slab cleanly to 512/512.
+    const ds::ResidentWireSlabPlan ws_vt =
+        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 160u * kMiB, sp);
+    ok &= ws_vt.slab.csa_rows == 512 && ws_vt.slab.eng_rows == 512 && (ws_vt.wire_room / kWireUnitTp8) >= 2u;
+
+    // Ultra-tight ring (50 MiB < 2 * wire_unit): wire cannot fold, so slab receives full room (256/256).
+    const ds::ResidentWireSlabPlan ws_ut =
+        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 50u * kMiB, sp);
+    ok &= ws_ut.slab.csa_rows == 256 && ws_ut.slab.eng_rows == 256;
+
+    // Abundant VRAM (4 GiB free): refine_resident_pass keeps pass=4096 unchanged.
+    const ds::ResidentPrompt raw_big =
+        ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, 4096u * kMiB, group_bytes, stream_bytes);
+    const ds::ResidentPrompt ref_big = ds::refine_resident_pass(raw_big, kCap, true, 0, desired_ring, stream_bytes);
+    ok &= ref_big.pass == 4096 && ref_big.stream_bytes == raw_big.stream_bytes;
+
+    // Explicit XEN_DS_PROMPT_STREAM_PASS limit must be respected verbatim.
+    const ds::ResidentPrompt raw_lim =
+        ds::fit_resident_prompt(4096, kCap, 512, 512u * kMiB, 1536u * kMiB, case1a_avail, group_bytes, stream_bytes);
+    const ds::ResidentPrompt ref_lim = ds::refine_resident_pass(raw_lim, kCap, true, 512, desired_ring, stream_bytes);
+    ok &= ref_lim.pass == 512 && ref_lim.wire_room == raw_lim.wire_room;
+
+    // PP2 x TP4 (group=1024, wire_unit=0.5 MiB): gets full 1024 slab + fold=8 (1,024 rows).
+    ds::PrefillBatchSpec sp_pp2 = sp;
+    sp_pp2.hq = 16;
+    const ds::ResidentWireSlabPlan ws_pp2 =
+        ds::plan_resident_wire_and_slab(1024, kCap, kPairRows, kWireUnitTp4, 256u * kMiB, sp_pp2);
+    ok &= ws_pp2.slab.csa_rows == 1024 && ws_pp2.slab.eng_rows == 1024 &&
+          std::min<size_t>(8u, ws_pp2.wire_room / kWireUnitTp4) == 8u;
+    expect(ok, "P9 resident pass refinement & wire/slab planner (Case 1A -> pass=2048, csa=1024, eng=1024, fold>=20)");
+  }
+
+  // 8b. CSA online attention SLM-cached 64-entry ids merge + parallel pages + Phase-3 PV zero-mask skip bit-exact parity.
+  {
+    constexpr int kTile = 64, kPage = 64, kTopK = 192, kHq = 8, kRatio = 2, kRing = 160;
+    const auto rope_cfg = k::csa_rope_plain(10000.f);
+    std::vector<float> rope(4096u * k::kCsaRot);
+    for (int p = 0; p < 4096; ++p)
+      k::csa_rope_cs(rope_cfg, p, rope.data() + static_cast<size_t>(p) * k::kCsaRot,
+                     rope.data() + static_cast<size_t>(p) * k::kCsaRot + k::kCsaRot / 2);
+
+    std::mt19937 rng(90100);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    bool exact_ok = true;
+    int skipped_subtiles = 0;
+
+    // Test 3 sparse patterns at pos0=2048 (B=12): (0) identical keys across Q rows (tests 0->64 cache boundary),
+    // (1) partially overlapping 16K sparse selections, (2) completely disjoint Q selections.
+    for (int pat = 0; pat < 3; ++pat) {
+      constexpr int B = 12, pos0 = 2048;
+      const int nv_max = (pos0 + B) / kRatio + 16;
+      const int num_pages = (nv_max + kPage - 1) / kPage;
+      std::vector<int32_t> pages(static_cast<size_t>(num_pages));
+      for (int p = 0; p < num_pages; ++p) pages[static_cast<size_t>(p)] = (p * 7 + 3) % num_pages;
+
+      std::vector<float> win_ring(static_cast<size_t>(kRing) * k::kCsaLat);
+      std::vector<float> win_batch(static_cast<size_t>(B) * k::kCsaLat);
+      std::vector<float> kv_lat_phys(static_cast<size_t>(num_pages * kPage) * k::kCsaLat);
+      std::vector<float> kv_lat_log(static_cast<size_t>(nv_max) * k::kCsaLat);
+      std::vector<float> yq(static_cast<size_t>(B) * kHq * k::kCsaLat);
+      std::vector<float> sinks(kHq);
+      for (float &v : win_ring) v = bf16_round(nd(rng));
+      for (float &v : win_batch) v = bf16_round(nd(rng));
+      for (int id = 0; id < nv_max; ++id) {
+        const int phys = pages[static_cast<size_t>(id / kPage)] * kPage + (id % kPage);
+        for (int d = 0; d < k::kCsaLat; ++d) {
+          const float v = bf16_round(nd(rng));
+          kv_lat_log[static_cast<size_t>(id) * k::kCsaLat + d] = v;
+          kv_lat_phys[static_cast<size_t>(phys) * k::kCsaLat + d] = v;
+        }
+      }
+      for (float &v : yq) v = nd(rng);
+      for (float &v : sinks) v = nd(rng);
+
+      std::vector<int32_t> sel_ids(static_cast<size_t>(B) * kTopK, 0), sel_n(static_cast<size_t>(B), 0);
+      for (int r = 0; r < B; ++r) {
+        const int nv = (pos0 + r + 1) / kRatio;
+        std::vector<int32_t> pool;
+        if (pat == 0) {
+          for (int i = 0; i < kTopK; ++i) pool.push_back(i * 4);
+        } else if (pat == 1) {
+          for (int i = 0; i < kTopK; ++i) pool.push_back(std::min(nv - 1, (r % 4) * 37 + i * 5));
+        } else {
+          for (int i = 0; i < kTopK; ++i) pool.push_back(std::min(nv - 1, (r % 4) + i * 4));
+        }
+        std::sort(pool.begin(), pool.end());
+        pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+        sel_n[static_cast<size_t>(r)] = static_cast<int32_t>(pool.size());
+        for (size_t i = 0; i < pool.size(); ++i) sel_ids[static_cast<size_t>(r) * kTopK + i] = pool[i];
+      }
+
+      // Baseline reference via csa_attn_multirow_mirror<1> (no cache, no PV skip, logical kv_lat).
+      std::vector<float> ol_ref(static_cast<size_t>(B) * kHq * k::kCsaLat);
+      csa_attn_multirow_mirror<1>(B, pos0, kRatio, kHq, yq.data(), win_ring.data(), win_batch.data(), kv_lat_log.data(),
+                                  sel_ids.data(), sel_n.data(), kTopK, sinks.data(), rope.data(), ol_ref.data());
+
+      // Exact mirror of new SLM-cached merge + parallel pages translation + Phase-3 PV sub_union skip (RB=1, 4 Q/WG).
+      std::vector<float> ol_opt(ol_ref.size(), 0.f);
+      constexpr int kQR = 4;
+      const float scale = 1.f / std::sqrt(static_cast<float>(k::kCsaLat));
+      for (int r0 = 0; r0 < B; r0 += kQR) {
+        const int q_live = std::min(kQR, B - r0);
+        const int p0 = pos0 + r0;
+        std::vector<std::array<float, k::kCsaLat>> qa(static_cast<size_t>(q_live * kHq));
+        std::vector<std::array<float, k::kCsaLat>> o_acc(static_cast<size_t>(q_live * kHq));
+        std::vector<float> M_acc(static_cast<size_t>(q_live * kHq)), L_acc(static_cast<size_t>(q_live * kHq), 1.f);
+        for (int q = 0; q < q_live; ++q) {
+          const float *cs = rope.data() + static_cast<size_t>(p0 + q) * k::kCsaRot;
+          for (int h = 0; h < kHq; ++h) {
+            std::copy_n(yq.data() + (static_cast<size_t>(r0 + q) * kHq + h) * k::kCsaLat, k::kCsaLat,
+                        qa[static_cast<size_t>(q * kHq + h)].data());
+            apply_rope_tail(qa[static_cast<size_t>(q * kHq + h)].data(), cs, false);
+            for (float &v : qa[static_cast<size_t>(q * kHq + h)]) v = bf16_round(v);
+            o_acc[static_cast<size_t>(q * kHq + h)].fill(0.f);
+            M_acc[static_cast<size_t>(q * kHq + h)] = sinks[static_cast<size_t>(h)];
+          }
+        }
+        auto process_tile = [&](int nt, const std::array<const float *, kTile> &kptrs,
+                                const std::array<uint32_t, kTile> &masks) {
+          for (int q = 0; q < q_live; ++q) {
+            const uint32_t qbit = 1u << static_cast<uint32_t>(q);
+            for (int h = 0; h < kHq; ++h) {
+              const auto &qv = qa[static_cast<size_t>(q * kHq + h)];
+              float srow[kTile];
+              float Mh = -std::numeric_limits<float>::infinity();
+              for (int ki = 0; ki < kTile; ++ki) {
+                if (ki < nt && (masks[static_cast<size_t>(ki)] & qbit)) {
+                  float dot = 0.f;
+                  for (int d = 0; d < k::kCsaLat; ++d) dot += qv[static_cast<size_t>(d)] * kptrs[static_cast<size_t>(ki)][d];
+                  srow[ki] = dot * scale;
+                  if (srow[ki] > Mh) Mh = srow[ki];
+                } else {
+                  srow[ki] = -std::numeric_limits<float>::infinity();
+                }
+              }
+              float &M = M_acc[static_cast<size_t>(q * kHq + h)];
+              float &L = L_acc[static_cast<size_t>(q * kHq + h)];
+              const float M_new = std::max(M, Mh);
+              const float alpha = std::exp(M - M_new);
+              float pe[kTile];
+              float lsum = 0.f;
+              for (int ki = 0; ki < kTile; ++ki) {
+                pe[ki] = (ki < nt && (masks[static_cast<size_t>(ki)] & qbit)) ? std::exp(srow[ki] - M_new) : 0.f;
+                lsum += pe[ki];
+              }
+              L = L * alpha + lsum;
+              M = M_new;
+              auto &o = o_acc[static_cast<size_t>(q * kHq + h)];
+              for (float &x : o) x *= alpha;
+              for (int sub = 0; sub < 4; ++sub) {
+                if (sub * 16 >= nt) break;
+                uint32_t sub_union = 0u;
+                for (int s = 0; s < 16; ++s) sub_union |= masks[static_cast<size_t>(sub * 16 + s)];
+                if ((sub_union & qbit) == 0u) {
+                  ++skipped_subtiles;
+                  continue;
+                }
+                for (int s = 0; s < 16 && sub * 16 + s < nt; ++s) {
+                  const float ph = bf16_round(pe[sub * 16 + s]);
+                  const float pl = bf16_round(pe[sub * 16 + s] - ph);
+                  const float *vp = kptrs[static_cast<size_t>(sub * 16 + s)];
+                  for (int d = 0; d < k::kCsaLat; ++d) o[static_cast<size_t>(d)] += ph * vp[d] + pl * vp[d];
+                }
+              }
+            }
+          }
+        };
+        // Zone A
+        const int w_lo = std::max(0, p0 + 1 - k::kCsaWin), w_hi = p0 + q_live - 1;
+        for (int t = 0; t < w_hi - w_lo + 1; t += kTile) {
+          const int nt = std::min(kTile, w_hi - w_lo + 1 - t);
+          std::array<const float *, kTile> kptrs{};
+          std::array<uint32_t, kTile> masks{};
+          for (int ki = 0; ki < kTile; ++ki) {
+            const int pk = w_lo + t + std::min(ki, nt - 1);
+            kptrs[static_cast<size_t>(ki)] =
+                pk >= pos0 ? (win_batch.data() + static_cast<size_t>(pk - pos0) * k::kCsaLat)
+                           : (win_ring.data() + static_cast<size_t>(pk % kRing) * k::kCsaLat);
+            uint32_t m = 0u;
+            if (ki < nt)
+              for (int q = 0; q < q_live; ++q)
+                if (pk <= p0 + q && (p0 + q) - pk < k::kCsaWin) m |= (1u << static_cast<uint32_t>(q));
+            masks[static_cast<size_t>(ki)] = m;
+          }
+          process_tile(nt, kptrs, masks);
+        }
+        // Zone B with exact 64-entry SLM ids cache refill + parallel pages[] translation.
+        std::array<int, kQR> cur{}, end{}, base_id{};
+        std::array<std::array<int32_t, kTile>, kQR> ids_cache{};
+        for (int q = 0; q < q_live; ++q) {
+          cur[static_cast<size_t>(q)] = 0;
+          end[static_cast<size_t>(q)] = sel_n[static_cast<size_t>(r0 + q)];
+          base_id[static_cast<size_t>(q)] = -kTile;
+        }
+        for (;;) {
+          for (int q = 0; q < q_live; ++q) {
+            const int cq = cur[static_cast<size_t>(q)], eq = end[static_cast<size_t>(q)], bq = base_id[static_cast<size_t>(q)];
+            if (cq < eq && (bq < 0 || cq - bq >= kTile / 2)) {
+              for (int lid = 0; lid < kTile; ++lid) {
+                const int idx = cq + lid;
+                ids_cache[static_cast<size_t>(q)][static_cast<size_t>(lid)] =
+                    idx < eq ? sel_ids[static_cast<size_t>(r0 + q) * kTopK + static_cast<size_t>(idx)] : 0x7fffffff;
+              }
+              base_id[static_cast<size_t>(q)] = cq;
+            }
+          }
+          auto read_head = [&](int q) -> int32_t {
+            const int cq = cur[static_cast<size_t>(q)], eq = end[static_cast<size_t>(q)];
+            if (cq >= eq) return 0x7fffffff;
+            const int rel = cq - base_id[static_cast<size_t>(q)];
+            return (rel >= 0 && rel < kTile) ? ids_cache[static_cast<size_t>(q)][static_cast<size_t>(rel)]
+                                             : sel_ids[static_cast<size_t>(r0 + q) * kTopK + static_cast<size_t>(cq)];
+          };
+          std::array<int32_t, kQR> head_id{};
+          for (int q = 0; q < q_live; ++q) head_id[static_cast<size_t>(q)] = read_head(q);
+          std::array<int32_t, kTile> tok_ids{};
+          std::array<uint32_t, kTile> masks{};
+          int nt = 0;
+          int32_t last_id = 0;
+          for (; nt < kTile; ++nt) {
+            int best = 0x7fffffff;
+            for (int q = 0; q < q_live; ++q) best = std::min(best, head_id[static_cast<size_t>(q)]);
+            if (best == 0x7fffffff) break;
+            uint32_t m = 0u;
+            for (int q = 0; q < q_live; ++q) {
+              if (head_id[static_cast<size_t>(q)] == best) {
+                m |= (1u << static_cast<uint32_t>(q));
+                ++cur[static_cast<size_t>(q)];
+                head_id[static_cast<size_t>(q)] = read_head(q);
+              }
+            }
+            last_id = best;
+            tok_ids[static_cast<size_t>(nt)] = best;
+            masks[static_cast<size_t>(nt)] = m;
+          }
+          if (nt == 0) break;
+          for (int kk = nt; kk < kTile; ++kk) {
+            tok_ids[static_cast<size_t>(kk)] = last_id;
+            masks[static_cast<size_t>(kk)] = 0u;
+          }
+          std::array<const float *, kTile> kptrs{};
+          for (int lid = 0; lid < kTile; ++lid) {
+            const int id = tok_ids[static_cast<size_t>(lid)];
+            const int phys = pages[static_cast<size_t>(id / kPage)] * kPage + (id % kPage);
+            kptrs[static_cast<size_t>(lid)] = kv_lat_phys.data() + static_cast<size_t>(phys) * k::kCsaLat;
+          }
+          process_tile(nt, kptrs, masks);
+        }
+        for (int q = 0; q < q_live; ++q) {
+          const float *cs = rope.data() + static_cast<size_t>(p0 + q) * k::kCsaRot;
+          for (int h = 0; h < kHq; ++h) {
+            auto o = o_acc[static_cast<size_t>(q * kHq + h)];
+            const float invL = 1.f / L_acc[static_cast<size_t>(q * kHq + h)];
+            for (float &x : o) x *= invL;
+            apply_rope_tail(o.data(), cs, true);
+            float *dst = ol_opt.data() + (static_cast<size_t>(r0 + q) * kHq + h) * k::kCsaLat;
+            for (int d = 0; d < k::kCsaLat; ++d) dst[d] = bf16_round(o[static_cast<size_t>(d)]);
+          }
+        }
+      }
+      exact_ok &= (std::memcmp(ol_opt.data(), ol_ref.data(), ol_ref.size() * sizeof(float)) == 0);
+    }
+    expect(exact_ok && skipped_subtiles > 0,
+           "P9 CSA online attention SLM ids cache + parallel pages + PV zero-mask skip: 0-bit drift vs reference");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2123,6 +2461,7 @@ int main() {
   test_lm_head_screening_parity();
   test_p5c_prefill_10k_parity();
   test_p7f_csa_kv_ram_tier();
+  test_p9_resident_prefill_fast();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

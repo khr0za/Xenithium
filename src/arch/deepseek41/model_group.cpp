@@ -902,18 +902,20 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
   constexpr int kQR = RB * kW;       // 4 or 8 Q rows/WG
   constexpr int kTile = k::kCsaTile; // 64 keys per shared KV tile
   constexpr int kSubs = kTile / 16;  // 4 sub-tiles of 16 keys
-  // SLM offsets in 4-byte float units (50,176 B = 49 KiB <= 64 KiB):
+  // SLM offsets in 4-byte float units (<= 52,224 B = 51 KiB <= 64 KiB):
   constexpr int kTokOff = 0;         // 64 int32s (256 B)
   constexpr int kMaskOff = 64;       // 64 uint32s (256 B): bit q set iff Q row q attends to key k
   constexpr int kAlphaOff = 128;     // <= 64 floats (256 B): alpha[q*8+h], reused for invL[q*8+h]
   constexpr int kMergeCurOff = 192;  // 8 int32s (32 B)
   constexpr int kMergeEndOff = 200;  // 8 int32s (32 B)
   constexpr int kNtOff = 208;        // 4 int32s (16 B)
+  constexpr int kIdsBaseOff = 216;   // 8 int32s (32 B): cached window start in kIdsCache per Q row
   constexpr int kKv0Off = 256;       // 16 slices x 16 keys x 16 bf16 = 2,048 floats (8,192 B)
   constexpr int kKv1Off = 2304;      // 16 slices x 16 keys x 16 bf16 = 2,048 floats (8,192 B)
   constexpr int kSpOff = 4352;       // 4 slots x 16 slices x 8 heads x 16 keys = 8,192 floats (32,768 B)
   constexpr int kPvOff = kSpOff;     // <= 8 rows x 8 heads x 64 keys = 4,096 floats (16,384 B, strictly after kSp)
-  constexpr int kSlm = (kSpOff + kW * kI * kCsaG * 16) * 4;
+  constexpr int kIdsCacheOff = kSpOff + kW * kI * kCsaG * 16;  // kQR x 64 int32s (1-2 KiB)
+  constexpr int kSlm = (kIdsCacheOff + kQR * kTile) * 4;
   static_assert(kSlm <= 65536, "csa_attn_online SLM exceeds 64 KiB");
   constexpr int32_t kBatchBit = 0x40000000;
 
@@ -1002,6 +1004,7 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
           if (lid < q_live) {
             esimd::slm_scalar_store<int32_t>(so(kMergeCurOff + lid), 0);
             esimd::slm_scalar_store<int32_t>(so(kMergeEndOff + lid), nsel_p[r0 + lid]);
+            esimd::slm_scalar_store<int32_t>(so(kIdsBaseOff + lid), -kTile);
           }
           esimd::barrier();
           if (prefix_fast) {
@@ -1055,15 +1058,36 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
             tile_pos += kTile;
             esimd::barrier();
           } else {
+            // Cooperative 64-thread refill of each Q row's 64-entry SLM ids cache (coalesced global reads).
+            for (int q = 0; q < q_live; ++q) {
+              const int cq = esimd::slm_scalar_load<int32_t>(so(kMergeCurOff + q));
+              const int eq = esimd::slm_scalar_load<int32_t>(so(kMergeEndOff + q));
+              const int bq = esimd::slm_scalar_load<int32_t>(so(kIdsBaseOff + q));
+              if (cq < eq && (bq < 0 || cq - bq >= kTile / 2)) {
+                const int idx = cq + lid;
+                const int32_t val = idx < eq ? ids[static_cast<size_t>(r0 + q) * top_k + idx] : 0x7fffffff;
+                esimd::slm_scalar_store<int32_t>(so(kIdsCacheOff + q * kTile + lid), val);
+                if (lid == 0) esimd::slm_scalar_store<int32_t>(so(kIdsBaseOff + q), cq);
+              }
+            }
+            esimd::barrier();
             if (lid == 0) {
-              int cur[kQR], end[kQR], head_id[kQR];
+              int cur[kQR], end[kQR], base_id[kQR], head_id[kQR];
               for (int q = 0; q < q_live; ++q) {
                 cur[q] = esimd::slm_scalar_load<int32_t>(so(kMergeCurOff + q));
                 end[q] = esimd::slm_scalar_load<int32_t>(so(kMergeEndOff + q));
-                head_id[q] = cur[q] < end[q] ? ids[static_cast<size_t>(r0 + q) * top_k + cur[q]] : 0x7fffffff;
+                base_id[q] = esimd::slm_scalar_load<int32_t>(so(kIdsBaseOff + q));
+                if (cur[q] < end[q]) {
+                  const int rel = cur[q] - base_id[q];
+                  head_id[q] = (rel >= 0 && rel < kTile)
+                                   ? esimd::slm_scalar_load<int32_t>(so(kIdsCacheOff + q * kTile + rel))
+                                   : ids[static_cast<size_t>(r0 + q) * top_k + cur[q]];
+                } else {
+                  head_id[q] = 0x7fffffff;
+                }
               }
               int cnt = 0;
-              int32_t last_addr = -1;
+              int32_t last_id = 0;
               for (; cnt < kTile; ++cnt) {
                 int best = 0x7fffffff;
                 for (int q = 0; q < q_live; ++q)
@@ -1074,15 +1098,22 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
                   if (head_id[q] == best) {
                     m |= (1u << static_cast<uint32_t>(q));
                     ++cur[q];
-                    head_id[q] = cur[q] < end[q] ? ids[static_cast<size_t>(r0 + q) * top_k + cur[q]] : 0x7fffffff;
+                    if (cur[q] < end[q]) {
+                      const int rel = cur[q] - base_id[q];
+                      head_id[q] = (rel >= 0 && rel < kTile)
+                                       ? esimd::slm_scalar_load<int32_t>(so(kIdsCacheOff + q * kTile + rel))
+                                       : ids[static_cast<size_t>(r0 + q) * top_k + cur[q]];
+                    } else {
+                      head_id[q] = 0x7fffffff;
+                    }
                   }
                 }
-                last_addr = -1 - (pages[best / k::kCsaPage] * k::kCsaPage + best % k::kCsaPage);
-                esimd::slm_scalar_store<int32_t>(so(kTokOff + cnt), last_addr);
+                last_id = best;
+                esimd::slm_scalar_store<int32_t>(so(kTokOff + cnt), best);
                 esimd::slm_scalar_store<uint32_t>(so(kMaskOff + cnt), m);
               }
               for (int kk = cnt; kk < kTile; ++kk) {
-                esimd::slm_scalar_store<int32_t>(so(kTokOff + kk), last_addr);
+                esimd::slm_scalar_store<int32_t>(so(kTokOff + kk), last_id);
                 esimd::slm_scalar_store<uint32_t>(so(kMaskOff + kk), 0u);
               }
               for (int q = 0; q < q_live; ++q) esimd::slm_scalar_store<int32_t>(so(kMergeCurOff + q), cur[q]);
@@ -1091,6 +1122,11 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
             esimd::barrier();
             nt = esimd::slm_scalar_load<int32_t>(so(kNtOff));
             if (nt <= 0) break;
+            // Parallel 64-thread page-table translation for the merged logical key IDs.
+            const int best_id = esimd::slm_scalar_load<int32_t>(so(kTokOff + lid));
+            const int32_t addr = -1 - (pages[best_id / k::kCsaPage] * k::kCsaPage + best_id % k::kCsaPage);
+            esimd::slm_scalar_store<int32_t>(so(kTokOff + lid), addr);
+            esimd::barrier();
           }
 
           // Phase 1 (QK^T) + Phase 2 (Online Softmax) in inner scope so sv[RB] is freed before Phase 3 (PV).
@@ -1195,6 +1231,11 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
 #pragma unroll
           for (int sub = 0; sub < kSubs; ++sub) {
             if (sub * 16 >= nt) break;
+            esimd::simd<uint32_t, 16> sm16 = esimd::slm_block_load<uint32_t, 16>(so(kMaskOff + sub * 16));
+            esimd::simd<uint32_t, 8> sm8 = sm16.template select<8, 1>(0) | sm16.template select<8, 1>(8);
+            esimd::simd<uint32_t, 4> sm4 = sm8.template select<4, 1>(0) | sm8.template select<4, 1>(4);
+            const uint32_t sub_union = (static_cast<uint32_t>(sm4[0]) | static_cast<uint32_t>(sm4[1])) |
+                                       (static_cast<uint32_t>(sm4[2]) | static_cast<uint32_t>(sm4[3]));
             if (nt > 16) {
               const esimd::simd<int32_t, 4> sl4 = esimd::slm_block_load<int32_t, 4>(so(kTokOff + sub * 16 + w_id * 4));
 #pragma unroll
@@ -1228,7 +1269,7 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
 #pragma unroll
               for (int rb = 0; rb < RB; ++rb) {
                 const int q = rb * kW + w_id;
-                if (q < q_live) {
+                if (q < q_live && (sub_union & (1u << static_cast<uint32_t>(q))) != 0u) {
                   esimd::simd<float, 128> pw;
 #pragma unroll
                   for (int hh = 0; hh < kCsaG; ++hh)
@@ -1304,7 +1345,10 @@ void csa_attn_online_esimd(sycl::queue &q, const k::CsaShape &s, int hq, int car
                            const float *yq, bf16 *ol) {
   if (rows <= 0) return;
   const int hgn = hq / kCsaG;
-  if (rows * hgn >= 256)
+  // Use 8 Q rows/WG (RB=2) in the dense/prefix regime where all Q rows share identical keys; use 4 Q rows/WG (RB=1)
+  // in the sparse Zone B regime to keep the merged key union compact, double WG occupancy, and cut merge work.
+  const bool prefix_regime = !comp || ratio <= 0 || (pos_out_base + rows) / ratio <= s.top_k;
+  if (rows * hgn >= 256 && prefix_regime)
     csa_attn_online_impl<2>(q, s, hq, card, comp, ratio, rows, pos_out_base, pos_prep_base, slot, ring_rows, w, win_ring, win_batch, kv, sel, sel_row_offset, yq, ol);
   else
     csa_attn_online_impl<1>(q, s, hq, card, comp, ratio, rows, pos_out_base, pos_prep_base, slot, ring_rows, w, win_ring, win_batch, kv, sel, sel_row_offset, yq, ol);
@@ -1532,7 +1576,29 @@ void Model::setup_group(const l0::Loader &loader) {
   const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", opt_.pp2_tp4 ? 1024 : 4096)) / cap * cap;
   int G = 0;
   ResidentPrompt plan;
+  PrefillBatchSpec bspec;
+  const bool wire_eligible = resident && cap == k::row_shape(cap) && !fab_.profiling() &&
+                             !util::env_int_or("XEN_DS_GROUP_CHECK", 0) &&
+                             !util::env_int_or("XEN_DS_PASSB_DRAIN", 0);
+  const size_t wire_unit =
+      wire_eligible ? k::pair_wire_words(H, nc_) * sizeof(uint32_t) +
+                          (nc_ == 8 ? k::oct_dma_buf_elems(H) * sizeof(float) +
+                                          static_cast<size_t>(k::kPairRows) * H * sizeof(float)
+                                    : 0)
+                    : 0;
   if (resident) {
+    bspec.q_rank = cs.q_rank;
+    bspec.lat = k::kCsaLat;
+    bspec.hq = sets_->csa.tp_of(0).hq(cs);
+    bspec.head_group = k::kCsaHeadGroup;
+    bspec.o_rank = cs.o_rank;
+    bspec.idx_x_max = 1056;
+    bspec.idx_heads = k::kCsaIdxHeads;
+    bspec.idx_dim = k::kCsaIdxDim;
+    bspec.eng_kv_n = sets_->eng.shape.kv_n();
+    bspec.eng_emb = sets_->eng.shape.emb;
+    bspec.has_engram = !pp_ && !sets_->eng.layers.empty();
+    bspec.staged_engram = !pp_;
     // S0 and TP8 stage both Engram tables. S1 receives the next residual
     // and lagged mix while the current group uses the first pair.
     const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : kEngramLayers * kEngramDim * 2;
@@ -1545,6 +1611,14 @@ void Model::setup_group(const l0::Loader &loader) {
     };
     const int limit = util::env_set("XEN_DS_PROMPT_STREAM_PASS") ? pse.pass_rows : 0;
     plan = fit_resident_prompt(want, cap, limit, budget, pse.stream_cap_bytes(resident_hw), available, group_bytes, stream_bytes);
+    if (plan.rows > 0) {
+      const int target_csa = std::min(plan.rows, kPrefillCsaMaxBatch) / cap * cap;
+      const int target_eng = bspec.has_engram ? std::min(plan.rows, kPrefillEngramMaxBatch) / cap * cap : 0;
+      const size_t full_slab = plan_prefill_batch(target_csa, target_eng, bspec).total_bytes;
+      const int want_fold = wire_unit ? std::min(k::kStepRows32, (plan.rows + k::kPairRows - 1) / k::kPairRows) : 0;
+      const size_t desired_ring = full_slab + static_cast<size_t>(std::min(want_fold, 16)) * wire_unit;
+      plan = refine_resident_pass(plan, cap, use_experts, limit, desired_ring, stream_bytes);
+    }
     G = plan.rows;
   } else {
     const size_t one = per_row * cap + per_chunk;
@@ -1782,25 +1856,13 @@ void Model::setup_group(const l0::Loader &loader) {
           T.cold.reserve(static_cast<size_t>(E));
         }
         size_t wire_used = 0;
-        if (resident && cap == k::row_shape(cap) && !fab_.profiling() && !util::env_int_or("XEN_DS_GROUP_CHECK", 0) &&
-            !util::env_int_or("XEN_DS_PASSB_DRAIN", 0)) {
-          wire_used = grp->setup_wire(*this, ring);
+        const ResidentWireSlabPlan ws_plan =
+            resident ? plan_resident_wire_and_slab(G, cap, k::kPairRows, wire_unit, ring, bspec) : ResidentWireSlabPlan{};
+        if (wire_eligible) {
+          wire_used = grp->setup_wire(*this, ws_plan.wire_room);
           dev_bytes += wire_used;
         }
         if (resident) {
-          PrefillBatchSpec bspec;
-          bspec.q_rank = cs.q_rank;
-          bspec.lat = k::kCsaLat;
-          bspec.hq = sets_->csa.tp_of(0).hq(cs);
-          bspec.head_group = k::kCsaHeadGroup;
-          bspec.o_rank = cs.o_rank;
-          bspec.idx_x_max = 1056;
-          bspec.idx_heads = k::kCsaIdxHeads;
-          bspec.idx_dim = k::kCsaIdxDim;
-          bspec.eng_kv_n = sets_->eng.shape.kv_n();
-          bspec.eng_emb = sets_->eng.shape.emb;
-          bspec.has_engram = !pp_ && !sets_->eng.layers.empty();
-          bspec.staged_engram = !pp_;
           const size_t slab_room = ring > wire_used ? ring - wire_used : 0;
           batch_state.layout = fit_prefill_batch(G, cap, slab_room, bspec);
           if (batch_state.layout.total_bytes > 0) {
@@ -2098,13 +2160,23 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     uint8_t *dst_base = reinterpret_cast<uint8_t *>(G.eng) + static_cast<size_t>(ei) * eng_raw_host_stride;
     const int64_t *ids_base = eng_ids_.data();
     const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    const int nth = n >= 128 ? std::min({8, std::max(1, hw / 2), std::max(1, n / 64)}) : 1;
+    const int nth = n >= 128 ? std::min({16, std::max(1, hw / 2), std::max(1, n / 64)}) : 1;
     auto copy_range = [&](int r_begin, int r_end) {
       const uint8_t *tbl = table_->table_for_current_cpu();
       for (int r = r_begin; r < r_end; ++r) {
         const int64_t *rids = ids_base + static_cast<size_t>(r) * kEngramRowsPerToken + static_cast<size_t>(ei) * kEngramCols;
+        const int64_t *next_rids =
+            (r + 1 < r_end) ? (ids_base + static_cast<size_t>(r + 1) * kEngramRowsPerToken + static_cast<size_t>(ei) * kEngramCols)
+                            : nullptr;
         uint8_t *out_r = dst_base + static_cast<size_t>(r) * eng_raw_tok_bytes;
         for (int h = 0; h < kEngramCols; ++h) {
+          const uint8_t *pf = nullptr;
+          if (h + 4 < kEngramCols) pf = tbl + static_cast<size_t>(rids[h + 4]) * eng_row_bytes;
+          else if (next_rids) pf = tbl + static_cast<size_t>(next_rids[h + 4 - kEngramCols]) * eng_row_bytes;
+          if (pf) {
+            __builtin_prefetch(pf, 0, 0);
+            if (eng_row_bytes > 128) __builtin_prefetch(pf + 128, 0, 0);
+          }
           std::memcpy(out_r + static_cast<size_t>(h) * eng_row_bytes,
                       tbl + static_cast<size_t>(rids[h]) * eng_row_bytes, eng_row_bytes);
         }
@@ -2277,7 +2349,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         if (l > 0) k::mhc_post(q, hs, rows, res, y, mix);
         auto *staged = G.card[c].eng;
         if (staged && (r0 == 0 || parallel)) q.ext_oneapi_submit_barrier({uploaded[ei][c]});
-        const bool can_batch_eng = parallel && bstate && bstate->slab[c] && bstate->layout.eng_rows > cap && rows > cap;
+        const bool can_batch_eng = parallel && bstate && bstate->slab[c] && bstate->layout.eng_rows >= cap && rows >= cap;
         if (can_batch_eng) {
           const int eb_cap = bstate->layout.eng_rows;
           float *kv_buf = reinterpret_cast<float *>(bstate->slab[c] + bstate->layout.eng_kv_off);
