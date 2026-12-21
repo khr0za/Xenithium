@@ -3,6 +3,7 @@
 #include "xenithium/arch/deepseek41/warm_hold.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -230,6 +231,8 @@ struct KprofShapeAcc {
   double prof_wall_ms = 0.0, gpu_span_ms = 0.0;
   double dense_ms = 0.0, head_ms = 0.0, csa_idx_ms = 0.0, csa_attn_ms = 0.0;
   double engram_ms = 0.0, moe_ms = 0.0, wire_ms = 0.0, mhc_ms = 0.0, host_other_ms = 0.0;
+  uint64_t uniq_sum = 0, uniq_layers = 0;
+  size_t uniq_max = 0;
 };
 
 struct KprofDsparkAcc {
@@ -271,6 +274,19 @@ struct KprofState {
     dspark.beam = beam;
   }
 
+  // `ids` is [MoE layer][row][topk]. Rows past `active` are window padding.
+  void observe_unique_experts(const KprofShapeKey &key, const std::vector<int32_t> &ids, int rows, int active, int topk) {
+    auto &a = shapes[key];
+    const size_t stride = static_cast<size_t>(rows) * topk;
+    for (size_t layer = 0; layer < ids.size(); layer += stride) {
+      std::bitset<k::kMoeMaxExperts> seen;
+      for (size_t i = 0; i < static_cast<size_t>(active) * topk; ++i) seen.set(static_cast<size_t>(ids[layer + i]));
+      a.uniq_sum += seen.count();
+      a.uniq_max = std::max(a.uniq_max, seen.count());
+      ++a.uniq_layers;
+    }
+  }
+
   void print_shape(const KprofShapeKey &key, const KprofShapeAcc &a) const {
     if (a.prof_steps == 0) return;
     const double n = static_cast<double>(a.prof_steps);
@@ -286,12 +302,14 @@ struct KprofState {
     } else {
       std::fprintf(stderr,
                    "[KPROF] deepseek41 decode stage=%s R=%d seg=%d tree=%d steps=%llu/%llu graph_wall=%.2fms prof_wall=%.2fms gpu=%.2fms | "
-                   "dspark=%.2f dense=%.2f (head=%.2f) csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f wire=%.2f mhc=%.2f host_other=%.2f ms\n",
+                   "dspark=%.2f dense=%.2f (head=%.2f) csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f wire=%.2f mhc=%.2f host_other=%.2f ms "
+                   "uniq=%.1f/%zu\n",
                    stage.c_str(), key.rows, key.seg_rows, key.native_tree ? 1 : 0,
                    static_cast<unsigned long long>(a.prof_steps), static_cast<unsigned long long>(a.total_steps),
                    gwall, a.prof_wall_ms / n, a.gpu_span_ms / n, ds_ms, a.dense_ms / n, a.head_ms / n,
                    a.csa_idx_ms / n, a.csa_attn_ms / n, a.engram_ms / n, a.moe_ms / n, a.wire_ms / n, a.mhc_ms / n,
-                   a.host_other_ms / n);
+                   a.host_other_ms / n,
+                   a.uniq_layers ? static_cast<double>(a.uniq_sum) / static_cast<double>(a.uniq_layers) : 0.0, a.uniq_max);
     }
   }
 
@@ -2010,6 +2028,11 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   count_hits(rows, pool0, decode);
   if (exchange_) exchange_->tick(decode ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
   if (kprof_sample) {
+    if (!pp_) {
+      std::vector<int32_t> ids;
+      route_ids(rows, ids);
+      kp->observe_unique_experts(kkey, ids, rows, rows, cfg_.topk);
+    }
     kp->observe_prof_step(kkey, krun, t_.table + t_.submit + t_.wait);
   } else if (kp && replay && !(recorded_ && !was_recorded)) {
     kp->observe_graph_step(kkey, t_.table + t_.submit + t_.wait);
@@ -2131,6 +2154,11 @@ void Model::run_window(const BatchWindow &win, bool project) {
   count_hits(rows, pool0, decode);
   if (exchange_) exchange_->tick(1);
   if (kprof_sample) {
+    if (!pp_) {
+      std::vector<int32_t> ids;
+      route_ids(rows, ids);
+      kp->observe_unique_experts(kkey, ids, rows, win.active_rows, cfg_.topk);
+    }
     kp->observe_prof_step(kkey, krun, t_.table + t_.submit + t_.wait);
   } else if (kp && replay && !(recorded_ && !was_recorded)) {
     kp->observe_graph_step(kkey, t_.table + t_.submit + t_.wait);
