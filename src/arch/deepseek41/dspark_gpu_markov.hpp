@@ -132,7 +132,7 @@ inline std::vector<int> prewarm_tree_rows(bool tree_on, int max_tree_nodes, int 
   std::vector<int> rows;
   if (!tree_on) return rows;
   const int limit = std::min(step_cap, max_tree_nodes > 0 ? max_tree_nodes : NativeTreeMask::kMarkovTreeMax);
-  for (int r : {4, 6, 8, 12, 16}) {
+  for (int r : {4, 6, 8, 12, 16, 24, 32}) {
     if (r <= limit) rows.push_back(r);
   }
   if (limit >= 3 && std::find(rows.begin(), rows.end(), limit) == rows.end()) rows.push_back(limit);
@@ -227,6 +227,7 @@ struct MarkovSampleParams {
   float conf_cutoff = 0.f;     // > 0 => GPU confidence early-exit floor
   float beam0_drop_cut = 0.f;  // > 0 => greedy Beam-0 sharp-drop early-exit floor at depths 1..2
   int32_t max_beam_depth = 0;  // > 0 => cap Markov beam expansion depth (1..DSpark::max_depth)
+  int32_t pass2_depth = 0;     // > 0 => calibrated 2-pass iterative DSpark extra depth (1..DSpark::max_depth)
 };
 
 // Return true when greedy Beam-0 step_prob collapses at depth 1 (r == 0) or
@@ -254,9 +255,13 @@ inline std::array<MarkovSampleParams, markov_max_slots> &active_slot_sample_para
 
 inline constexpr int markov_beam_width = 4;
 inline constexpr int markov_beam_top = 4;
-inline constexpr int markov_tree_max_nodes = NativeTreeMask::kMarkovTreeMax;  // 16 nodes
+inline constexpr int markov_tree_max_nodes = 32;  // R <= 32 nodes (strictly inside NativeTreeMask::kMaxNodes = 64)
+static_assert(markov_tree_max_nodes <= NativeTreeMask::kMaxNodes);
 inline constexpr int markov_beam_max_cand =
     1 + markov_beam_top + (DSpark::max_depth - 1) * markov_beam_width * markov_beam_top;
+inline constexpr int markov_beam_max_cand_2pass = 2 * markov_beam_max_cand;
+inline constexpr float markov_pass2_cum_prob_min = 0.30f;
+inline constexpr float markov_pass2_step_prob_min = 0.70f;
 
 struct MarkovBeamCand {
   int32_t token = 0;
@@ -288,14 +293,91 @@ struct MarkovBeamTree {
   NativeTreeMask mask{};
 };
 
-// Best-first frontier tree builder over up to max_nodes <= 16 compact nodes.
+struct MarkovBeamLeaf {
+  int idx = -1;
+  int depth = 0;
+  int32_t token = -1;
+  float step_prob = 0.f;
+  float cum_prob = 0.f;
+};
+
+// Locate the deepest greedy Beam-0 spine leaf (sib_rank == 0 from root) in a candidate pool.
+inline MarkovBeamLeaf find_markov_beam0_leaf(const MarkovBeamCand *cands, int cand_count,
+                                             int max_depth = DSpark::max_depth) {
+  MarkovBeamLeaf leaf{};
+  if (!cands || cand_count <= 1 || max_depth < 1) return leaf;
+  const int n = cand_count < markov_beam_max_cand_2pass ? cand_count : markov_beam_max_cand_2pass;
+  int cur = 0;
+  for (int step = 0; step < max_depth; ++step) {
+    int best = -1;
+    float best_cp = -1.f;
+    for (int i = cur + 1; i < n; ++i) {
+      if (cands[i].parent == cur && cands[i].sib_rank == 0 && cands[i].cum_prob > 0.f &&
+          (best < 0 || cands[i].cum_prob > best_cp)) {
+        best = i;
+        best_cp = cands[i].cum_prob;
+      }
+    }
+    if (best < 0) break;
+    cur = best;
+    leaf.idx = cur;
+    leaf.depth = static_cast<int>(cands[cur].depth);
+    leaf.token = cands[cur].token;
+    leaf.step_prob = cands[cur].step_prob;
+    leaf.cum_prob = cands[cur].cum_prob;
+  }
+  return leaf;
+}
+
+// Confidence gate for launching Pass 2 anchored at Pass 1's depth-5 Beam-0 leaf.
+inline bool markov_pass2_should_launch(const MarkovBeamLeaf &leaf, int pass1_depth, int pass2_depth,
+                                       bool stochastic) {
+  if (stochastic || pass2_depth <= 0 || pass2_depth > DSpark::max_depth) return false;
+  if (pass1_depth != DSpark::max_depth || leaf.idx <= 0 || leaf.depth != pass1_depth) return false;
+  if (leaf.token < 0 || leaf.token >= DSpark::vocab || leaf.token == DSpark::mask) return false;
+  if (!std::isfinite(leaf.cum_prob) || !std::isfinite(leaf.step_prob)) return false;
+  return leaf.cum_prob >= markov_pass2_cum_prob_min || leaf.step_prob >= markov_pass2_step_prob_min;
+}
+
+// Graft Pass 2's candidate pool (anchored at `leaf.token`) onto Pass 1's `leaf.idx`,
+// preserving strict causal parent ordering (0 <= parent < i), depth 6..10 indices,
+// and exact chain-rule cum_prob products.
+inline int merge_markov_two_pass_cands(const MarkovBeamState &pass1, const MarkovBeamLeaf &leaf,
+                                       const MarkovBeamState &pass2, MarkovBeamCand *out_cands,
+                                       int max_out = markov_beam_max_cand_2pass) {
+  if (!out_cands || max_out <= 0) return 0;
+  const int cap = max_out < markov_beam_max_cand_2pass ? max_out : markov_beam_max_cand_2pass;
+  const int n1 = std::clamp(pass1.cand_count, 0, std::min(markov_beam_max_cand, cap));
+  for (int i = 0; i < n1; ++i) out_cands[i] = pass1.cands[i];
+  if (leaf.idx <= 0 || leaf.idx >= n1 || pass2.cand_count <= 1) return n1;
+  int16_t map2[markov_beam_max_cand];
+  for (int i = 0; i < markov_beam_max_cand; ++i) map2[i] = -1;
+  map2[0] = static_cast<int16_t>(leaf.idx);
+  const int n2 = std::clamp(pass2.cand_count, 0, markov_beam_max_cand);
+  int count = n1;
+  for (int j = 1; j < n2 && count < cap; ++j) {
+    const int p2 = static_cast<int>(pass2.cands[j].parent);
+    if (p2 < 0 || p2 >= j || map2[p2] < 0) continue;
+    const int depth = leaf.depth + static_cast<int>(pass2.cands[j].depth);
+    if (depth >= NativeTreeMask::kMaxNodes) continue;
+    MarkovBeamCand c = pass2.cands[j];
+    c.parent = map2[p2];
+    c.depth = static_cast<int8_t>(depth);
+    c.cum_prob = leaf.cum_prob * pass2.cands[j].cum_prob;
+    map2[j] = static_cast<int16_t>(count);
+    out_cands[count++] = c;
+  }
+  return count;
+}
+
+// Best-first frontier tree builder over up to max_nodes <= 32 compact nodes.
 // When preserve_draw_order is true (stochastic Gumbel-Top-K mode), sibling k > 0
 // under a parent is unlocked only after sibling k - 1 joins, preserving exact
 // Plackett-Luce prefix and row-index draw order for lossless Leviathan/Chen tree verify.
 // In greedy mode (preserve_draw_order == false), first reserves the full Beam-0
-// main chain so beam16 dominates linear k=4/5 pointwise, then fills remaining
-// slots with depth-calibrated continuation scores (compensating for flat T=1
-// [MASK] softmax decay on depths >= 2) while skipping duplicate (parent, token).
+// main chain (depths 1..5 or 1..10 in 2-pass mode) so wide trees dominate linear
+// chains pointwise, then fills remaining slots with depth-calibrated continuation scores
+// (compensating for flat T=1 [MASK] softmax decay on depths >= 2) while skipping duplicate (parent, token).
 inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, int32_t anchor,
                                    int max_nodes, MarkovBeamTree &out, bool preserve_draw_order = false,
                                    int max_depth_cap = 0, float beam0_drop_cut = 0.f) {
@@ -307,14 +389,14 @@ inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, 
   out.parent[0] = -1;
   out.step_prob[0] = 1.f;
   out.cum_prob[0] = 1.f;
-  int8_t mapped[markov_beam_max_cand];
-  int8_t next_sib[markov_beam_max_cand];
-  for (int i = 0; i < markov_beam_max_cand; ++i) {
+  int8_t mapped[markov_beam_max_cand_2pass];
+  int8_t next_sib[markov_beam_max_cand_2pass];
+  for (int i = 0; i < markov_beam_max_cand_2pass; ++i) {
     mapped[i] = -1;
     next_sib[i] = 0;
   }
   mapped[0] = 0;
-  const int n = cand_count < markov_beam_max_cand ? cand_count : markov_beam_max_cand;
+  const int n = cand_count < markov_beam_max_cand_2pass ? cand_count : markov_beam_max_cand_2pass;
   int eff_depth = max_depth_cap > 0 ? max_depth_cap : markov_tree_max_nodes;
   if (!preserve_draw_order && beam0_drop_cut > 0.f) {
     int b0_1 = -1;
@@ -405,8 +487,9 @@ inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, 
       }
       float sc = cp;
       if (!preserve_draw_order && cands[i].sib_rank == 0 && cands[i].depth >= 2) {
+        const int cap_d = cands[i].depth < DSpark::max_depth ? static_cast<int>(cands[i].depth) : DSpark::max_depth;
         float boost = 1.f;
-        for (int d = 1; d < static_cast<int>(cands[i].depth); ++d) boost *= 1.6f;
+        for (int d = 1; d < cap_d; ++d) boost *= 1.6f;
         sc = cp * boost;
       }
       if (best < 0 || sc > best_sc ||

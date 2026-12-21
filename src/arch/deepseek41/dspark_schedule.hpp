@@ -1059,6 +1059,92 @@ struct DepthAcceptCalibrator {
       out_cum[r] = out_cum[p] * pc;
     }
   }
+
+  struct Pass2Decision {
+    bool enable = false;
+    int extra_depth = 0;        // optimal extra depth in 1..5 (depths 6..10) when enabled
+    float expected_gain = 0.f;  // expected marginal accepted tokens on depths 6..10
+    double net_tps_delta = 0.0; // predicted tok/ms gain over Pass-1-only spine
+  };
+
+  // Auto-gate 2-pass iterative DSpark (depths 6..10) from empirical per-depth acceptance
+  // pos_accept[0..9] and the target verify cost curve predict_ms(R), guaranteeing 0.0 ms
+  // Pass-2 overhead on hard or lagged-feature-degraded streams.
+  template <class PredictFn>
+  static Pass2Decision evaluate_pass2(const float *pos_accept, const int *pos_obs, const float *pos_raw_prob,
+                                      PredictFn &&predict_ms, int max_tree_nodes, double draft_ms,
+                                      int max_extra = DSpark::max_depth) {
+    Pass2Decision out{};
+    const int lim = std::min({max_extra, DSpark::max_depth, std::max(0, max_tree_nodes - (DSpark::max_depth + 1))});
+    if (lim <= 0) return out;
+    const float p0 = empirical_accept(0, pos_accept, pos_obs);
+    const float p4 = empirical_accept(DSpark::max_depth - 1, pos_accept, pos_obs);
+    const int obs0 = pos_obs ? pos_obs[0] : 0;
+    const int obs4 = pos_obs ? pos_obs[DSpark::max_depth - 1] : 0;
+    const int obs5 = pos_obs ? pos_obs[DSpark::max_depth] : 0;
+    if (obs0 >= 4 && p0 < 0.40f) return out;
+    if (obs4 >= 4 && p4 < 0.30f) return out;
+
+    // Calibrated reach into depth 5 conditioned on passing Pass 1's leaf confidence gate
+    // (cum_prob >= 0.30 => geometric mean step_prob = 0.30^(1/5) = 0.786003).
+    constexpr float kGateStepProb = 0.786003f;
+    double reach5 = 1.0;
+    double tau1 = 1.0;
+    for (int d = 0; d < DSpark::max_depth; ++d) {
+      reach5 *= static_cast<double>(calibrate_step(d, kGateStepProb, pos_accept, pos_obs, pos_raw_prob));
+      tau1 += reach5;
+    }
+
+    float p_deep[DSpark::max_depth]{};
+    float prev = p4;
+    for (int m = 0; m < DSpark::max_depth; ++m) {
+      const int d = DSpark::max_depth + m;
+      if (pos_accept && pos_obs && pos_obs[d] > 0 && pos_accept[d] >= 0.f && std::isfinite(pos_accept[d])) {
+        p_deep[m] = std::clamp(pos_accept[d], 0.02f, 0.995f);
+      } else if (obs4 >= 2) {
+        p_deep[m] = std::clamp(prev * 0.92f, 0.02f, 0.95f);
+      } else {
+        p_deep[m] = prior_accept(d);
+      }
+      prev = p_deep[m];
+    }
+
+    const int r1 = DSpark::max_depth + 1;
+    const double dms = std::max(0.0, draft_ms);
+    const double base_tps = tau1 / std::max(1e-6, static_cast<double>(predict_ms(r1)) + dms);
+    int best_k = 0;
+    double best_delta = 0.0;
+    double best_gain = 0.0;
+    double cum_p2 = reach5;
+    double extra = 0.0;
+    for (int k = 1; k <= lim; ++k) {
+      cum_p2 *= static_cast<double>(p_deep[k - 1]);
+      extra += cum_p2;
+      const int r2 = std::min(max_tree_nodes, r1 + k);
+      const double tps2 = (tau1 + extra) / std::max(1e-6, static_cast<double>(predict_ms(r2)) + 2.0 * dms);
+      const double delta = tps2 - base_tps;
+      if (delta > best_delta) {
+        best_delta = delta;
+        best_k = k;
+        best_gain = extra;
+      }
+    }
+    if (best_k > 0 && best_delta > 0.0) {
+      out.enable = true;
+      out.extra_depth = best_k;
+      out.expected_gain = static_cast<float>(best_gain);
+      out.net_tps_delta = best_delta;
+      return out;
+    }
+    // Cold-start probe before 3 empirical depth-6 observations exist (gated on non-hard Pass 1).
+    if (obs5 < 3 && p4 >= 0.40f && p_deep[0] >= 0.38f && reach5 >= 0.50) {
+      out.enable = true;
+      out.extra_depth = lim;
+      out.expected_gain = static_cast<float>(extra);
+      out.net_tps_delta = 0.0;
+    }
+    return out;
+  }
 };
 
 // Online exact 3-parameter non-negative least squares (NNLS) fit of per-step
@@ -1162,7 +1248,7 @@ class DraftCostNNLS {
   }
 
   // Choose the optimal tree node budget (directly across canonical DynaSpec
-  // buckets {2, 4, 6, 8, 12, 16} when snap_canonical is true) by maximizing
+  // buckets {2, 4, 6, 8, 12, 16, 24, 32} when snap_canonical is true) by maximizing
   // calibrated E[tau] / (c_target(R) + draft_ms) from per-depth pos_accept[d].
   template <class Int = int8_t>
   int pick_tree_nodes(const Int *parents, const float *step_probs, int max_nodes, const float *pos_accept,
@@ -1175,7 +1261,7 @@ class DraftCostNNLS {
     if (!snap_canonical) return pick_tree_nodes(cal_cum, n, draft_ms);
     double prefix[NativeTreeMask::kMaxNodes + 1]{};
     for (int r = 0; r < n; ++r) prefix[r + 1] = prefix[r] + static_cast<double>(std::max(0.f, cal_cum[r]));
-    constexpr int kBuckets[] = {2, 4, 6, 8, 12, 16};
+    constexpr int kBuckets[] = {2, 4, 6, 8, 12, 16, 24, 32};
     const double dms = std::max(0.0, draft_ms);
     int best_r = std::min(2, n);
     double best_tps = -1.0;
@@ -1194,8 +1280,17 @@ class DraftCostNNLS {
         last_r = r;
       }
     }
-    if (n > 16 && n != last_r) eval(n);
+    if (n > 32 && n != last_r) eval(n);
     return best_r;
+  }
+
+  DepthAcceptCalibrator::Pass2Decision evaluate_pass2(const float *pos_accept, const int *pos_obs,
+                                                      const float *pos_raw_prob, int max_tree_nodes,
+                                                      double draft_ms = 0.0,
+                                                      int max_extra = DSpark::max_depth) const {
+    return DepthAcceptCalibrator::evaluate_pass2(
+        pos_accept, pos_obs, pos_raw_prob, [this](int r) { return predict_ms(r); }, max_tree_nodes, draft_ms,
+        max_extra);
   }
 
   // Exact global multi-slot draft budget allocation across B concurrent slots (#50).
@@ -2335,12 +2430,21 @@ class DSparkSchedule {
     const float inv_t = s.sampling.temperature > 0.f ? (1.f / s.sampling.temperature) : 0.f;
     float drop_cut = 0.f;
     int max_bd = 0;
+    int pass2_d = 0;
     if (inv_t == 0.f && trees() && opt_.depths.size() <= 1 && varlen_b1()) {
       if (opt_.cutoff > 0.f) drop_cut = std::max(opt_.cutoff, 0.08f);
       max_bd = adaptive_beam_depth(s);
+      const int tree_cap = max_tree_nodes();
+      if (max_bd == 0 && limit() >= DSpark::max_depth && tree_cap >= DSpark::max_depth + 2 && beam_draft_enabled()) {
+        const int max_extra = std::min(DSpark::max_depth, tree_cap - 1 - DSpark::max_depth);
+        const auto p2 = cost_model_.evaluate_pass2(s.pos_accept, s.pos_obs, s.pos_raw_prob, tree_cap, draft_ms_est_,
+                                                   max_extra);
+        // Keep a single Pass-2 GPU graph shape (max_extra) while DynaSpec trims verify rows dynamically.
+        if (p2.enable) pass2_d = max_extra;
+      }
     }
     spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {
-        s.sampling.seed, s.sample_pos, inv_t, opt_.cutoff, drop_cut, max_bd};
+        s.sampling.seed, s.sample_pos, inv_t, opt_.cutoff, drop_cut, max_bd, pass2_d};
   }
 
   void drain_async_predraft() {
@@ -2523,7 +2627,7 @@ class DSparkSchedule {
 
   static int snap_beam_bucket(int want, int avail) {
     if (avail <= 2) return std::max(1, avail);
-    constexpr int kBeamBuckets[] = {2, 4, 6, 8, 12, 16};
+    constexpr int kBeamBuckets[] = {2, 4, 6, 8, 12, 16, 24, 32};
     for (int b : kBeamBuckets)
       if (b >= want) return std::min(b, avail);
     return avail;
@@ -2531,9 +2635,9 @@ class DSparkSchedule {
 
   // Losslessly fuse prompt/generation suffix matches into a greedy MarkovBeamTree:
   // (1) grafts or boosts any matching root suffix branch, and
-  // (2) extends Beam-0's depth-5 leaf past DSpark::max_depth (up to depth 15) when
-  //     the predicted leaf tail matches earlier context, preserving <= budget nodes
-  //     and exact NativeTreeMask causal invariants.
+  // (2) extends Beam-0's depth-5 or depth-10 leaf (up to depth 31) when the predicted
+  //     leaf tail matches earlier context, preserving <= budget nodes (<= 32) and exact
+  //     NativeTreeMask causal invariants.
   void fuse_suffix_into_beam_tree(const Slot &s, int slot, int32_t anchor, int budget,
                                   spark::MarkovBeamTree &tree) const {
     if (opt_.lookup <= 0 || s.gram_head.empty() || tree.count < 1 || budget < 2) return;
@@ -2543,7 +2647,7 @@ class DSparkSchedule {
     if (max_depth_cap < 2) return;
 
     std::vector<spark::MarkovBeamCand> pool;
-    pool.reserve(40);
+    pool.reserve(80);
     std::vector<int8_t> sib_cnt(static_cast<size_t>(tree.count), 0);
     std::vector<int8_t> depth_of(static_cast<size_t>(tree.count), 0);
     pool.push_back({anchor, -1, 0, 0, 1.f, 1.f, 0.f});
@@ -2564,7 +2668,7 @@ class DSparkSchedule {
       int cur_d = static_cast<int>(pool[static_cast<size_t>(cur)].depth);
       float cur_cp = base_cp;
       for (int32_t tok : ext) {
-        if (cur_d >= max_depth_cap || static_cast<int>(pool.size()) >= spark::markov_beam_max_cand) break;
+        if (cur_d >= max_depth_cap || static_cast<int>(pool.size()) >= spark::markov_beam_max_cand_2pass) break;
         const int existing = find_child(cur, tok);
         if (existing >= 0) {
           cur_cp = std::max(cur_cp * 0.82f, pool[static_cast<size_t>(existing)].cum_prob);
@@ -2592,11 +2696,11 @@ class DSparkSchedule {
       const int off = static_cast<int>(s.history.size()) - take;
       for (int i = 0; i < take; ++i) tail[tlen++] = s.history[static_cast<size_t>(off + i)];
       if (!has_anchor_at_end && tlen < 16) tail[tlen++] = anchor;
-      const auto ext = lookup_suffix_continuation(s, tail, tlen, std::min(10, max_depth_cap));
+      const auto ext = lookup_suffix_continuation(s, tail, tlen, std::min(20, max_depth_cap));
       if (!ext.empty()) append_chain(0, ext, 1.f);
     }
 
-    // 2. Beam-0 main-chain leaf extension past depth 5 (up to max_depth_cap <= 15).
+    // 2. Beam-0 main-chain leaf extension past depth 5/10 (up to max_depth_cap <= 31).
     {
       int cur = 0;
       int32_t main_toks[spark::markov_tree_max_nodes];
@@ -2622,7 +2726,7 @@ class DSparkSchedule {
         for (int i = 0; i < take; ++i) tail[tlen++] = s.history[static_cast<size_t>(off + i)];
         if (!has_anchor_at_end && tlen < 16) tail[tlen++] = anchor;
         for (int i = 0; i < main_len && tlen < 16; ++i) tail[tlen++] = main_toks[i];
-        const auto ext = lookup_suffix_continuation(s, tail, tlen, std::min(8, max_depth_cap - main_len));
+        const auto ext = lookup_suffix_continuation(s, tail, tlen, std::min(20, max_depth_cap - main_len));
         if (!ext.empty()) append_chain(cur, ext, std::max(pool[static_cast<size_t>(cur)].cum_prob, 0.25f));
       }
     }
