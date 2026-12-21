@@ -83,7 +83,9 @@ void make_superblock(k::IqType t, uint8_t *dst, uint32_t &rng) {
     return;
   }
   for (int i = 0; i < bx; ++i) dst[i] = static_cast<uint8_t>(rng_next(rng) & 0xffu);
-  if (t == k::IqType::q6_k) {
+  if (t == k::IqType::q3_k) {
+    std::memcpy(dst + 108, &dh, 2);
+  } else if (t == k::IqType::q6_k) {
     std::memcpy(dst + k::iq::kQ6kD, &dh, 2);
     for (int i = 0; i < 16; ++i) {
       int8_t s = static_cast<int8_t>(static_cast<int>(rng_next(rng) % 31) - 15);
@@ -108,7 +110,22 @@ void make_superblock(k::IqType t, uint8_t *dst, uint32_t &rng) {
 }
 
 // Host equivalent of DEC::weights: decode 256 signed int8 weights + NS scales (and Q4_K minima).
-void decode_superblock_q8(k::IqType t, const uint8_t *src, int8_t w[256], float sc[16], int &ns, float mn[8]) {
+void decode_superblock_q8(k::IqType t, const uint8_t *src, int8_t w[256], float sc[16], int &ns, float mn[8], int groups) {
+  if (t == k::IqType::q3_k) {
+    ns = 16;
+    uint16_t dh;
+    std::memcpy(&dh, src + 108, 2);
+    for (int i = 0; i < 16; ++i) {
+      const int lo = (src[96 + i % 8] >> (4 * (i / 8))) & 15;
+      const int hi = (src[104 + i % 4] >> (2 * (i / 4))) & 3;
+      sc[i] = fp16_to_fp32_simple(dh) * (lo + 16 * hi - 32);
+    }
+    for (int i = 0; i < 256; ++i) {
+      const int lo = (src[32 + 32 * (i / 128) + i % 32] >> (2 * ((i / 32) % 4))) & 3;
+      w[i] = static_cast<int8_t>(lo - ((src[i % 32] >> (i / 32)) & 1 ? 0 : 4));
+    }
+    return;
+  }
   if (t == k::IqType::q4_k) {
     ns = 8;
     uint16_t dh, dm;
@@ -127,7 +144,7 @@ void decode_superblock_q8(k::IqType t, const uint8_t *src, int8_t w[256], float 
   }
   if (t == k::IqType::mxfp4) {
     ns = 8;
-    for (int g = 0; g < 8; ++g) {
+    for (int g = 0; g < groups; ++g) {
       const uint32_t sb = k::DecMxfp4::scale_bits(src[17 * g]);
       std::memcpy(&sc[g], &sb, 4);
       for (int i = 0; i < 16; ++i) {
@@ -333,12 +350,44 @@ void dequant_superblock_ref(k::IqType t, const uint8_t *src, float dst[256]) {
   k::iq_dequant_row(t, src, dst, 256);
 }
 
+// Exercise every scale field and all eight Q3_K codes with an exactly representable d.
+void check_q3_k_vectors() {
+  constexpr int scales[] = {-32, 31, -1, 0, 1, -16, 15, 16, -31, 30, 14, -15, 17, -17, 2, -2};
+  uint8_t block[110]{};
+  block[109] = 0x3c;  // d = 1
+  for (int g = 0; g < 16; ++g) {
+    const int s = scales[g] + 32;
+    block[96 + (g & 7)] |= (s & 15) << (4 * (g >> 3));
+    block[104 + (g & 3)] |= (s >> 4) << (2 * (g >> 2));
+  }
+  for (int mask : {0, 255, 0x55, 0xaa}) {
+    std::fill_n(block, 32, static_cast<uint8_t>(mask));
+    for (int i = 0; i < 32; ++i) {
+      block[32 + i] = static_cast<uint8_t>(0x55 * (i % 4));
+      block[64 + i] = 0xe4;  // 0, 1, 2, 3 in successive 32-weight groups
+    }
+    float ref[256], sc[16], mn[8];
+    int8_t w[256];
+    int ns = 0;
+    k::iq_dequant_row(k::IqType::q3_k, block, ref, 256);
+    decode_superblock_q8(k::IqType::q3_k, block, w, sc, ns, mn, 8);
+    bool exact = ns == 16;
+    for (int i = 0; i < 256; ++i) {
+      const int lo = i < 128 ? i % 4 : (i - 128) / 32;
+      const int code = lo - ((mask & (1 << (i / 32))) ? 0 : 4);
+      const float expected = static_cast<float>(scales[i / 16] * code);
+      exact = exact && ref[i] == expected && w[i] == code && sc[i / 16] == scales[i / 16];
+    }
+    CHECK(exact, "Q3_K scale or code mismatch at mask 0x%02x", mask);
+  }
+}
+
 // Host simulation of moe_iq_rows signed INT8 XMX DPAS GEMM over [0, rows) x [0, out_rows) with live K window [k_lo, k_hi).
 void run_int8_dpas_gemm(k::IqType t, const uint8_t *blobs, int out_rows, int K, int k_lo, int k_hi,
                         const float *src, int src_ld, int rows, float *out) {
-  const int nb = K / 256;
+  const int nb = (K + 255) / 256;
   const int bx = k::iq_block_bytes(t);
-  const int row_bytes = nb * bx;
+  const int row_bytes = t == k::IqType::mxfp4 ? K / 32 * 17 : nb * bx;
   const bool il = (t == k::IqType::iq4_xs);
   std::fill_n(out, static_cast<size_t>(rows) * out_rows, 0.f);
   for (int r0 = 0; r0 < rows; r0 += 64) {
@@ -371,7 +420,7 @@ void run_int8_dpas_gemm(k::IqType t, const uint8_t *blobs, int out_rows, int K, 
         float ws[8][16], mn[8][8]{};
         int ns = 0;
         for (int m = 0; m < 8; ++m)
-          decode_superblock_q8(t, blobs + static_cast<size_t>(m0 + m) * row_bytes + sb * bx, wq[m], ws[m], ns, mn[m]);
+          decode_superblock_q8(t, blobs + static_cast<size_t>(m0 + m) * row_bytes + sb * bx, wq[m], ws[m], ns, mn[m], ch.hi);
         for (int jc = ch.lo; jc < ch.hi; ++jc) {
           int8_t a[8 * 32];
           for (int m = 0; m < 8; ++m) std::memcpy(a + m * 32, wq[m] + jc * 32, 32);
@@ -418,6 +467,13 @@ void check_down_k_schedule() {
     const auto lay = k::iq_tp_layout(H, I, cards, k::IqType::iq1_s, k::IqType::iq1_s);
     const int full_chunks = lay.dn_nb() * iqk::kInt8ChunksPerSb;
     const int expected_live = lay.inter_c() / iqk::kInt8DpasK;
+    const auto mx = k::iq_tp_layout(H, I, cards, k::IqType::q3_k, k::IqType::mxfp4);
+    CHECK(mx.dn_nb() == expected_live && mx.dn_k() == mx.inter_c() && mx.dn_row_bytes() == expected_live * 17 &&
+              mx.dn_tiles() == (expected_live + 7) / 8 && mx.h_pad == 0 && k::iq_tp_down_runs(mx),
+          "TP%d MXFP4 row must contain exactly %d native blocks", cards, expected_live);
+    for (int c = 0; c < cards; ++c)
+      CHECK(mx.dn_byte_offset(c) == c * expected_live * 17 && mx.h_off(c) == 0 && iqk::iq_down_live_chunks_total(mx, c) == expected_live,
+            "TP%d card %d MXFP4 shard offset or live chunk count", cards, c);
     std::vector<int> covered(I / iqk::kInt8DpasK, 0);
     for (int c = 0; c < cards; ++c) {
       const int live = iqk::iq_down_live_chunks_total(lay, c);
@@ -439,6 +495,8 @@ void check_down_k_schedule() {
                 cards, expected_live, full_chunks, saved_pct);
     if (cards == 8) CHECK(full_chunks == 16 && expected_live == 9, "TP8 must cut 16 -> 9 chunks (43.75%% waste removed)");
   }
+  for (auto t : {k::IqType::iq4_xs, k::IqType::q4_k, k::IqType::q6_k})
+    CHECK(k::iq_tp_down_runs(k::iq_tp_layout(H, I, 2, k::IqType::q3_k, t)), "TP2 five-block down layout rejected");
   // GLM unpadded layout: all chunks live.
   const auto glm = k::iq_tp_layout(4096, 2048, 2, k::IqType::iq2_xxs, k::IqType::iq3_xxs);
   CHECK(iqk::iq_down_live_chunks_total(glm, 0) == 32 && iqk::iq_down_live_chunks_total(glm, 1) == 32, "GLM unpadded keeps all 32 chunks");
@@ -471,14 +529,14 @@ void check_slm_layout() {
 
 constexpr k::IqType types[] = {
     k::IqType::iq1_s, k::IqType::iq1_m, k::IqType::iq2_xxs, k::IqType::iq2_xs, k::IqType::iq2_s,
-    k::IqType::iq3_xxs, k::IqType::iq3_s, k::IqType::iq4_xs, k::IqType::q6_k, k::IqType::mxfp4, k::IqType::q4_k,
+    k::IqType::iq3_xxs, k::IqType::iq3_s, k::IqType::iq4_xs, k::IqType::q6_k, k::IqType::mxfp4, k::IqType::q4_k, k::IqType::q3_k,
 };
-constexpr const char *names[] = {"iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs", "q6_k", "mxfp4", "q4_k"};
+constexpr const char *names[] = {"iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs", "q6_k", "mxfp4", "q4_k", "q3_k"};
 
 void check_int8_dpas_all_types() {
   constexpr int K = 512, M = 16;  // 2 super-blocks x 16 output rows
   uint32_t rng = 0x51a7beefu;
-  // Test R=16, 32, 64, 256, 512, 1024 on IQ1_S & IQ1_M; R=64 on all 11 types.
+  // Test R=16, 32, 64, 256, 512, 1024 on IQ1_S & IQ1_M and R=64 on every type.
   const int batch_sizes[] = {16, 32, 64, 256, 512, 1024};
   for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ++ti) {
     const k::IqType t = types[ti];
@@ -521,14 +579,15 @@ void check_int8_dpas_all_types() {
   }
 }
 
-// Verify unpadded TP8 Down-K across all 8 cards with NAN poison in all 224 pad columns on every card!
-void check_tp8_unpadded_down_nan_poison() {
-  constexpr int I = 2304, H_SUB = 16, NB_FULL = I / 256;  // 9 full super-blocks across 8 cards
-  const auto lay = k::iq_tp_layout(5120, I, 8, k::IqType::iq1_s, k::IqType::iq1_s);
+// Compare the sum of the card results with the full row. Poison any unused activation columns.
+void check_sharded_down(int cards) {
+  constexpr int I = 2304, H_SUB = 16, NB_FULL = I / 256;
   uint32_t rng = 0xc0ffee11u;
   const int rows_list[] = {16, 32, 64, 256, 1024};
   for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ++ti) {
     const k::IqType t = types[ti];
+    if (cards != 8 && t != k::IqType::mxfp4 && t != k::IqType::q3_k) continue;
+    const auto lay = k::iq_tp_layout(5120, I, cards, k::IqType::q3_k, t);
     const int bx = k::iq_block_bytes(t);
     std::vector<uint8_t> full_w(static_cast<size_t>(H_SUB) * NB_FULL * bx);
     std::vector<float> w_ref(static_cast<size_t>(H_SUB) * I);
@@ -539,14 +598,17 @@ void check_tp8_unpadded_down_nan_poison() {
         dequant_superblock_ref(t, p, w_ref.data() + static_cast<size_t>(m) * I + sb * 256);
       }
     }
-    // Slice per-card 2-superblock down blobs exactly like card_blob().
-    std::vector<uint8_t> card_w[8];
-    for (int c = 0; c < 8; ++c) {
-      card_w[c].resize(static_cast<size_t>(H_SUB) * lay.dn_nb() * bx);
+    const size_t row_bytes = lay.dn_row_bytes();
+    std::vector<std::vector<uint8_t>> card_w(cards);
+    for (int c = 0; c < cards; ++c) {
+      card_w[c].resize(H_SUB * row_bytes);
       for (int m = 0; m < H_SUB; ++m)
-        std::memcpy(card_w[c].data() + static_cast<size_t>(m) * lay.dn_nb() * bx,
-                    full_w.data() + (static_cast<size_t>(m) * NB_FULL + lay.dn_first(c)) * bx,
-                    static_cast<size_t>(lay.dn_nb()) * bx);
+        std::memcpy(card_w[c].data() + m * row_bytes, full_w.data() + static_cast<size_t>(m) * NB_FULL * bx + lay.dn_byte_offset(c), row_bytes);
+      if (t == k::IqType::mxfp4) {
+        std::vector<float> shard(lay.inter_c());
+        k::iq_dequant_row(t, card_w[c].data(), shard.data(), lay.inter_c());
+        CHECK(std::equal(shard.begin(), shard.end(), w_ref.begin() + c * lay.inter_c()), "TP%d MXFP4 card %d differs from full weights", cards, c);
+      }
     }
     for (int R : rows_list) {
       if (ti > 1 && R != 64) continue;  // full R=16..1024 sweep on IQ1_S & IQ1_M; R=64 on all formats
@@ -556,9 +618,8 @@ void check_tp8_unpadded_down_nan_poison() {
         h_full[i] = bf16_round(static_cast<float>(v) * 0.002f);
       }
       std::vector<float> y_sum(static_cast<size_t>(R) * H_SUB, 0.f);
-      for (int c = 0; c < 8; ++c) {
+      for (int c = 0; c < cards; ++c) {
         const int dn_k = lay.dn_k(), hoff = lay.h_off(c), ic = lay.inter_c();
-        // Fill EVERY pad column with signaling NaN! Any accidental read fails immediately.
         std::vector<float> h_card(static_cast<size_t>(R) * dn_k, std::numeric_limits<float>::quiet_NaN());
         for (int r = 0; r < R; ++r)
           std::memcpy(h_card.data() + static_cast<size_t>(r) * dn_k + hoff,
@@ -582,11 +643,11 @@ void check_tp8_unpadded_down_nan_poison() {
         }
       }
       const double nmse = den > 0.0 ? num / den : num;
-      CHECK(all_finite, "TP8 Down-K %s R=%d touched NaN-poisoned pad column", names[ti], R);
-      CHECK(std::isfinite(nmse) && nmse <= 2.5e-4, "TP8 Down-K %s R=%d NMSE %.3g > 2.5e-4", names[ti], R, nmse);
+      CHECK(all_finite, "TP%d Down-K %s R=%d touched NaN-poisoned pad column", cards, names[ti], R);
+      CHECK(std::isfinite(nmse) && nmse <= 2.5e-4, "TP%d Down-K %s R=%d NMSE %.3g > 2.5e-4", cards, names[ti], R, nmse);
       if (R == 64 || R == 1024)
-        std::printf("TP8 unpadded Down-K %-7s R=%4d NaN-pad-clean=%s NMSE=%.3g\n",
-                    names[ti], R, all_finite ? "yes" : "NO", nmse);
+        std::printf("TP%d unpadded Down-K %-7s R=%4d NaN-pad-clean=%s NMSE=%.3g\n",
+                    cards, names[ti], R, all_finite ? "yes" : "NO", nmse);
     }
   }
 }
@@ -594,10 +655,11 @@ void check_tp8_unpadded_down_nan_poison() {
 }  // namespace
 
 int main() {
+  check_q3_k_vectors();
   check_down_k_schedule();
   check_slm_layout();
   check_int8_dpas_all_types();
-  check_tp8_unpadded_down_nan_poison();
+  for (int cards : {2, 4, 8}) check_sharded_down(cards);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

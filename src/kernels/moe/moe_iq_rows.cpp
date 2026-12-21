@@ -145,7 +145,10 @@ inline void iq_dp_half(const uint8_t *wbase, uint32_t row_bytes, int b0, uint32_
   for (int r = 0; r < 8; ++r) {
     const int oo = ODD && (r & 1) ? (o + 2) & 3 : o;  // constant once unrolled
     const ptrdiff_t at = static_cast<ptrdiff_t>(r * row_bytes + off) + (o - oo);
-    simd<uint32_t, NW> raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(wbase + at));
+    simd<uint32_t, NW> raw;
+    if constexpr (DOWN && DEC::kType == IqType::mxfp4)
+      raw = iq_load_mx<1>(wbase + at, row_bytes - static_cast<uint32_t>(off));
+    else raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(wbase + at));
     auto x8 = raw.template bit_cast_view<uint8_t>();
     auto x16 = raw.template bit_cast_view<uint16_t>();
     simd<int32_t, 64> w;
@@ -269,7 +272,7 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles) {
         const uint8_t *w1 = DOWN ? w0 + 8 * static_cast<size_t>(a.row_bytes) : blob + a.off1 + row_off;
         IqCtx c = iq_ctx<DEC::kIL>();
         simd<float, NT * 128> acc0(0.f), acc1(0.f);  // [tile][weight row m][list row]: rows 0-7, rows 8-15
-        const int NB = a.K / kQK;
+        const int NB = (a.K + kQK - 1) / kQK;
         if constexpr (kDoubleBuf) {
           iq_dp_stage<DEC::kIL, NT, DOWN>(rp, j, 0, kTab, n, a.k_lo, a.k_hi);
           if constexpr (kTab) iq_slm_table<DEC>(j, kTi);  // includes the first B barrier
@@ -385,7 +388,7 @@ template <typename DEC, bool DOWN, bool ODD>
 sycl::event iq_dp_nt(sycl::queue &q, const IqDpArgs &a, int nl, int tiles, bool blocks, int blk_rows) {
   if (blocks && blk_rows != 32 && blk_rows != 64 && blk_rows != 128)
     throw std::invalid_argument("moe_iq_rows dpas: blocks of 32, 64 or 128 rows");
-  if ((a.row_bytes % 4 != 0) != ODD) throw std::invalid_argument("moe_iq_rows dpas: the row size does not fit this kernel (dword rows, or ODD rows of 4 k + 2 bytes)");
+  if (DEC::kType != IqType::mxfp4 && (a.row_bytes % 4 != 0) != ODD) throw std::invalid_argument("moe_iq_rows dpas: the row size does not fit this kernel (dword rows, or ODD rows of 4 k + 2 bytes)");
   return !blocks           ? iq_dp<DEC, DOWN, 1, ODD>(q, a, nl, tiles)
          : blk_rows == 128 ? iq_dp<DEC, DOWN, 8, ODD>(q, a, nl, tiles)
          : blk_rows == 64  ? iq_dp<DEC, DOWN, 4, ODD>(q, a, nl, tiles)

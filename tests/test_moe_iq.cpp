@@ -112,6 +112,7 @@ const char *type_name(k::IqType t) {
     case k::IqType::iq3_xxs: return "iq3_xxs";
     case k::IqType::iq3_s: return "iq3_s";
     case k::IqType::iq4_xs: return "iq4_xs";
+    case k::IqType::q3_k: return "q3_k";
     case k::IqType::q6_k: return "q6_k";
     case k::IqType::q4_k: return "q4_k";
     default: return "?";
@@ -1454,8 +1455,8 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
 
 }  // namespace
 
-// --q4k-tp4: Mixed IQ3+ types on DeepSeek's 4-card layout (hidden 5,120, inner 2,304: 576 inner columns per card inside
-// 3-block card rows of 768), synthetic experts (random codes, no data): each IQ3+ format on both projections.
+// --q4k-tp4: Mixed IQ3+ types on DeepSeek's 4-card layout (hidden 5,120, inner 2,304).
+// Each card stores 18 MXFP4 blocks or three 256-weight super-blocks per down row.
 // One device runs the 4 cards' blobs one after the other and adds the 4 partials. y vs a double reference on
 // iq_dequant_row's weights (bf16 x, g, u, h; x and h rounded to int8 in groups of 32 as the kernels do): NMSE <= kBound.
 // Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on core5 (cfb97378). Steps of 1 and 8 rows,
@@ -1467,6 +1468,7 @@ int run_q4k_tp4(sycl::queue &q) {
       {T::q4_k, T::q4_k}, {T::q4_k, T::q6_k}, {T::q4_k, T::iq4_xs},
       {T::iq3_xxs, T::iq3_s}, {T::iq3_s, T::iq3_xxs}, {T::q6_k, T::mxfp4},
       {T::mxfp4, T::iq4_xs}, {T::iq4_xs, T::q4_k},
+      {T::q3_k, T::mxfp4}, {T::iq3_xxs, T::q3_k},
   };
   std::mt19937 rng(11);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1478,11 +1480,13 @@ int run_q4k_tp4(sycl::queue &q) {
     b.resize(blocks * bb);
     for (uint8_t &v : b) v = static_cast<uint8_t>(rng());
     for (size_t i = 0; i < blocks; ++i) {
-      uint8_t *p = b.data() + i * bb + (t == k::IqType::q6_k ? 208 : 0);
+      uint8_t *p = b.data() + i * bb;
       if (t == T::mxfp4) {
         for (int g = 0; g < 8; ++g) p[17 * g] = static_cast<uint8_t>(121 + g % 4);
         continue;
       }
+      if (t == T::q3_k) p += 108;
+      if (t == T::q6_k) p += 208;
       p[0] = 0x1f, p[1] = 0x21;
       if (t == k::IqType::q4_k) p[2] = 0x1f, p[3] = static_cast<uint8_t>(0x1d | ((i & 1) << 7));
     }
@@ -1507,7 +1511,9 @@ int run_q4k_tp4(sycl::queue &q) {
         const size_t gb = static_cast<size_t>(l.inter_c()) * grb;
         std::memcpy(b.data() + l.gate, G[e].data() + c * gb, gb);
         std::memcpy(b.data() + l.up, U[e].data() + c * gb, gb);
-        for (int n = 0; n < Hd; ++n) std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(), D[e].data() + n * drb + l.dn_first(c) * bb, l.dn_row_bytes());
+        for (int n = 0; n < Hd; ++n)
+          std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(),
+                      D[e].data() + n * drb + l.dn_byte_offset(c), l.dn_row_bytes());
         blob[c][e] = sycl::malloc_device<uint8_t>(b.size(), q);
         q.memcpy(blob[c][e], b.data(), b.size()).wait();
       }

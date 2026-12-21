@@ -1,5 +1,5 @@
 // Xenithium · the CPU cold path's kernels for GGUF IQ experts (moe_cpu.hpp: moe_cpu_iq_gate_up, moe_cpu_iq_down).
-// Weights stay the GGUF super-blocks (256 weights of one row). A weight is a small signed integer (the grid magnitude
+// Weights stay in GGUF blocks (32 weights for MXFP4, 256 for the other formats). A weight is a small signed integer (the grid magnitude
 // with its sign, or the IQ4_NL value), exact in bf16; its scale for each 16 weights is d x the integer sub-scale x the
 // type's power of 2, exact in fp32. So the dots run on the bf16 x and h as they are (no activation quantisation):
 // for each 32-weight sub-block, vdpbf16ps of the weights with x into 16 fresh fp32 lanes, then lanes += that x scale;
@@ -34,7 +34,7 @@
 namespace xenithium::kernels {
 namespace {
 
-constexpr int kQK = 256, kW = 16;
+constexpr int kW = 16;
 
 inline float bf2f(uint16_t b) { return std::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
 inline uint16_t f2bf(float f) {  // round to nearest even (NaN stays NaN)
@@ -130,7 +130,7 @@ void scales<IqType::iq1_s>(const uint8_t *b, float *sh) {
 }
 template <>
 void scales<IqType::mxfp4>(const uint8_t *b, float *sh) {
-  for (int g = 0; g < 8; ++g) sh[2 * g] = sh[2 * g + 1] = DecMxfp4::scale(b[17 * g]);
+  sh[0] = sh[1] = DecMxfp4::scale(b[0]);
 }
 template <>
 void scales<IqType::iq4_xs>(const uint8_t *b, float *sh) {  // ls - 32
@@ -144,6 +144,16 @@ template <>
 void scales<IqType::iq3_s>(const uint8_t *b, float *sh) {  // 2s + 1, a nibble for each 32 weights
   const float d = half2f(ld<uint16_t>(b));
   for (int ib = 0; ib < 8; ++ib) sh[2 * ib] = sh[2 * ib + 1] = d * static_cast<float>(2 * ((b[iq::kIq3sScales + ib / 2] >> (4 * (ib % 2))) & 15) + 1);
+}
+template <>
+void scales<IqType::q3_k>(const uint8_t *b, float *sh) {
+  const float d = half2f(ld<uint16_t>(b + 108));
+  const uint8_t *s = b + 96;
+  for (int h = 0; h < 16; ++h) {
+    const int lo = (s[h % 8] >> (4 * (h / 8))) & 15;
+    const int hi = (s[8 + h % 4] >> (2 * (h / 4))) & 3;
+    sh[h] = d * static_cast<float>((lo | (hi << 4)) - 32);
+  }
 }
 template <>
 void scales<IqType::q6_k>(const uint8_t *b, float *sh) {  // an int8 for each 16 weights
@@ -168,7 +178,7 @@ constexpr bool has_min = T == IqType::q4_k;
 constexpr int kXsMax = 8 * 32;  // group sums of one activation row: 32 super-blocks (8,192 values) at most
 
 template <IqType T>
-constexpr bool split_scale = T == IqType::iq2_s || T == IqType::iq2_xs || T == IqType::iq1_m || T == IqType::q6_k;  // the two halves of a sub-block have their own scales
+constexpr bool split_scale = T == IqType::iq2_s || T == IqType::iq2_xs || T == IqType::iq1_m || T == IqType::q3_k || T == IqType::q6_k;
 
 // ---- scalar: the signed integer weights of a super-block ---------------------------------------------------------------
 template <IqType T>
@@ -252,12 +262,11 @@ void weights<IqType::iq1_s>(const uint8_t *b, int8_t *w) {
 }
 template <>
 void weights<IqType::mxfp4>(const uint8_t *b, int8_t *w) {
-  for (int g = 0; g < 8; ++g)
-    for (int i = 0; i < 16; ++i) {
-      const uint8_t q = b[17 * g + 1 + i];
-      w[32 * g + i] = DecMxfp4::values[q & 15];
-      w[32 * g + i + 16] = DecMxfp4::values[q >> 4];
-    }
+  for (int i = 0; i < 16; ++i) {
+    const uint8_t q = b[1 + i];
+    w[i] = DecMxfp4::values[q & 15];
+    w[i + 16] = DecMxfp4::values[q >> 4];
+  }
 }
 template <>
 void weights<IqType::iq4_xs>(const uint8_t *b, int8_t *w) {
@@ -277,6 +286,16 @@ void weights<IqType::iq3_s>(const uint8_t *b, int8_t *w) {
     for (int j = 0; j < 4; ++j) {
       const int v = static_cast<int>((grid >> 8 * j) & 255);
       w[4 * g + j] = static_cast<int8_t>((sg[g / 2] >> (4 * (g % 2) + j)) & 1 ? -v : v);
+    }
+  }
+}
+template <>
+void weights<IqType::q3_k>(const uint8_t *b, int8_t *w) {
+  for (int g = 0; g < 8; ++g) {
+    const uint8_t *q = b + 32 + (g / 4) * 32;
+    for (int j = 0; j < 32; ++j) {
+      const int lo = (q[j] >> (2 * (g % 4))) & 3;
+      w[32 * g + j] = static_cast<int8_t>(lo - ((b[j] & (1 << g)) ? 0 : 4));
     }
   }
 }
@@ -326,13 +345,13 @@ void group_sums_scalar(const uint16_t *x, int nsb, float *xs) {
   }
 }
 
-// 16 weight rows (row i at w0 + i rs, nsb super-blocks each) . R bf16 activation rows xr[r] -> out[r][i]
+// 16 weight rows (row i at w0 + i rs, nsb native blocks each) . R bf16 activation rows xr[r] -> out[r][i]
 // xs (has_min types): the group sums of the R rows.
 template <IqType T, int R>
 void rows16_scalar(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, float (*out)[kW], int /*tail*/, int /*pfb*/,
                    [[maybe_unused]] const float (*xs)[kXsMax]) {
-  constexpr int bb = iq_block_bytes(T);
-  int8_t w[kQK];
+  constexpr int bb = iq_native_bytes(T), kb = iq_native_weights(T);
+  int8_t w[kb];
   float sh[16];
   for (int i = 0; i < kW; ++i) {
     float acc[R][kW] = {};
@@ -348,8 +367,8 @@ void rows16_scalar(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const 
           for (int g = 0; g < 8; ++g) macc[r][g] = std::fma(mn[g], xs[r][8 * sb + g], macc[r][g]);
       }
       for (int r = 0; r < R; ++r) {
-        const uint16_t *x = xr[r] + sb * kQK;
-        for (int q = 0; q < 8; ++q)
+        const uint16_t *x = xr[r] + sb * kb;
+        for (int q = 0; q < kb / 32; ++q)
           for (int j = 0; j < kW; ++j) {
             const int o = 32 * q + 2 * j;
             float dp = std::fma(static_cast<float>(w[o + 1]), bf2f(x[o + 1]), 0.f);
@@ -636,15 +655,11 @@ struct Dec512<IqType::mxfp4> {
     tbl = _mm512_load_si512(t);
   }
   XEN_IQ512 void prep(const uint8_t *b, float *sh) { scales<IqType::mxfp4>(b, sh); }
-  XEN_IQ512 void chunk(const uint8_t *b, int c, __m512i &lo, __m512i &hi) const {
-    const auto *p = b + 34 * c + 1;
-    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
-    const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 17));
-    const __m256i q = _mm256_set_m128i(d, a);
-    const __m256i mask = _mm256_set1_epi8(15);
-    const __m256i nl = _mm256_and_si256(q, mask), nh = _mm256_and_si256(_mm256_srli_epi16(q, 4), mask);
-    const __m512i pairs = _mm512_inserti64x4(_mm512_castsi256_si512(nl), nh, 1);
-    to_bf16(_mm512_shuffle_i64x2(pairs, pairs, 0xd8), tbl, lo, hi);
+  XEN_IQ512 void chunk(const uint8_t *b, int, __m512i &lo, __m512i &) const {
+    const __m256i q = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 1)));
+    const __m256i low = _mm256_and_si256(q, _mm256_set1_epi16(15));
+    const __m512i idx = _mm512_inserti64x4(_mm512_castsi256_si512(low), _mm256_srli_epi16(q, 4), 1);
+    lo = _mm512_permutexvar_epi16(idx, tbl);
   }
 };
 
@@ -693,6 +708,23 @@ struct Dec512<IqType::iq3_s> {
     __m512i codes = _mm512_i32gather_epi32(idx, iq::iq3s_grid, 4);
     codes = _mm512_mask_add_epi8(codes, _cvtu64_mask64(ld<uint64_t>(b + iq::kIq3sSigns + 8 * c)), codes, _mm512_set1_epi8(16));
     to_bf16(codes, tbl, lo, hi);
+  }
+};
+
+// Q3_K: each 32-byte plane supplies bits for two consecutive groups in this chunk.
+// A set hmask bit selects the nonnegative half of the table.
+template <>
+struct Dec512<IqType::q3_k> {
+  __m512i tbl;
+  XEN_IQ512 Dec512() : tbl(word_table({-4, -3, -2, -1, 0, 1, 2, 3})) {}
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) { scales<IqType::q3_k>(b, sh); }
+  XEN_IQ512 void chunk(const uint8_t *b, int c, __m512i &lo, __m512i &hi) const {
+    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 32 + (c / 2) * 32));
+    const __m512i pair = _mm512_inserti64x4(_mm512_castsi256_si512(q), _mm256_srli_epi16(q, 2), 1);
+    const __m512i codes = _mm512_and_si512(c & 1 ? _mm512_srli_epi16(pair, 4) : pair, _mm512_set1_epi8(3));
+    const __m512i mask = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(b)));
+    const __m512i bit = _mm512_mask_blend_epi8(0xffffffff00000000ull, _mm512_set1_epi8(1 << (2 * c)), _mm512_set1_epi8(2 << (2 * c)));
+    to_bf16(_mm512_mask_add_epi8(codes, _mm512_test_epi8_mask(mask, bit), codes, _mm512_set1_epi8(4)), tbl, lo, hi);
   }
 };
 
@@ -778,7 +810,7 @@ XEN_IQ512 inline __m512 scale_of(const float *sh, int q) {
 template <IqType T, int R>
 XEN_IQ512 void rows16_512(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, float (*out)[kW], int tail, int pfb,
                           [[maybe_unused]] const float (*xs)[kXsMax]) {
-  constexpr int bb = iq_block_bytes(T);
+  constexpr int bb = iq_native_bytes(T), kb = iq_native_weights(T);
   Dec512<T> dec;
   alignas(64) float sh[16];
   // Prefetch the rows about pfb bytes ahead (kPfBytes), inside this tile only (the next tile is another job, often on
@@ -799,16 +831,18 @@ XEN_IQ512 void rows16_512(const uint8_t *w0, size_t rs, int nsb, const uint16_t 
       dec.prep(b, sh);
       if constexpr (has_min<T>)
         for (int r = 0; r < R; ++r) macc[r] = _mm256_fmadd_ps(dec.mn, _mm256_loadu_ps(xs[r] + 8 * sb), macc[r]);
-      for (int c = 0; c < 4; ++c) {
+      for (int c = 0; 64 * c < kb; ++c) {
         __m512i lo, hi;
         dec.chunk(b, c, lo, hi);
-        const __m512 s0 = scale_of<T>(sh, 2 * c), s1 = scale_of<T>(sh, 2 * c + 1);
+        const __m512 s0 = scale_of<T>(sh, 2 * c);
         for (int r = 0; r < R; ++r) {
-          const uint16_t *x = xr[r] + sb * kQK + 64 * c;
+          const uint16_t *x = xr[r] + sb * kb + 64 * c;
           const __m512 d0 = _mm512_dpbf16_ps(_mm512_setzero_ps(), reinterpret_cast<__m512bh>(lo), reinterpret_cast<__m512bh>(ld512(x)));
           acc[r] = _mm512_fmadd_ps(d0, s0, acc[r]);
-          const __m512 d1 = _mm512_dpbf16_ps(_mm512_setzero_ps(), reinterpret_cast<__m512bh>(hi), reinterpret_cast<__m512bh>(ld512(x + 32)));
-          acc[r] = _mm512_fmadd_ps(d1, s1, acc[r]);
+          if constexpr (kb >= 64) {
+            const __m512 d1 = _mm512_dpbf16_ps(_mm512_setzero_ps(), reinterpret_cast<__m512bh>(hi), reinterpret_cast<__m512bh>(ld512(x + 32)));
+            acc[r] = _mm512_fmadd_ps(d1, scale_of<T>(sh, 2 * c + 1), acc[r]);
+          }
         }
       }
     }
@@ -845,6 +879,7 @@ Rows16 pick(IqType t, bool simd, int r) {
     case IqType::iq2_s: return pick_r<IqType::iq2_s>(simd, r);
     case IqType::iq4_xs: return pick_r<IqType::iq4_xs>(simd, r);
     case IqType::iq3_s: return pick_r<IqType::iq3_s>(simd, r);
+    case IqType::q3_k: return pick_r<IqType::q3_k>(simd, r);
     case IqType::q6_k: return pick_r<IqType::q6_k>(simd, r);
     case IqType::iq2_xs: return pick_r<IqType::iq2_xs>(simd, r);
     case IqType::iq1_m: return pick_r<IqType::iq1_m>(simd, r);
@@ -887,7 +922,7 @@ void gate_up_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView 
                        int t1, uint16_t *const *hr, bool pf) {
   const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
   const size_t rb = static_cast<size_t>(l.gu_row_bytes());
-  const int nsb = l.hidden / kQK;
+  const int nsb = l.hidden / iq_native_weights(l.gu);
   const int pfb = kPfBytes, k = pf && simd ? pf_rows(static_cast<int>(rb), pfb) : 0;
   alignas(64) float g[kStepRows32][kW], u[kStepRows32][kW];
   // q4_k: the rows' group sums, once for all the tiles when the rows are one batch
@@ -930,7 +965,8 @@ void down_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v,
 void gate_up_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask, int t0,
                   int t1, uint16_t *h, bool pf) {
   int rr[kStepRows32];
-  const int nr = rows_of(mask, rr), hs = l.dn_k();  // h rows of dn_k values (DeepSeek: h_pad more than inter_c)
+  // A mixed-format pool can reserve the widest layer's scratch stride for all layers.
+  const int nr = rows_of(mask, rr), hs = v.h_stride ? v.h_stride : l.dn_k();
   const uint16_t *xr[kStepRows32];
   uint16_t *hr[kStepRows32];
   for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx, hr[i] = h + static_cast<size_t>(rr[i]) * hs;
@@ -940,10 +976,10 @@ void gate_up_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, f
 void down_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy,
                bool pf) {
   int rr[kStepRows32];
-  const int nr = rows_of(mask, rr), hs = l.dn_k();
+  const int nr = rows_of(mask, rr), hs = v.h_stride ? v.h_stride : l.dn_k();
   const uint16_t *hr[kStepRows32];
   float *yr[kStepRows32];
-  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * hs, yr[i] = y + static_cast<size_t>(rr[i]) * ldy;
+  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * hs + v.h_offset, yr[i] = y + static_cast<size_t>(rr[i]) * ldy;
   down_rows_impl(isa, l, v, hr, nr, t0, t1, yr, pf);
 }
 

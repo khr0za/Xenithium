@@ -503,8 +503,13 @@ MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail 
   if (s.iq) {
     if (!s.resolve || s.hidden % 256 || s.inter_c % kW || s.iq[0].inter_c() != s.inter_c)
       throw std::invalid_argument("MoeCpuPool: IQ shape (resolve, hidden, inter_c)");
-    hs_ = s.iq[0].dn_k();  // DeepSeek: 1,280 = this card's 1,152 h values at card x 128, the rest 0. 4 cards: 768, 576
-    hoff_ = s.iq[0].h_off(s.card);
+    // Keep gate outputs at the same position for every layer. A compact
+    // MXFP4 down reads only the live interval of this common scratch row.
+    const auto &first = s.iq[0];
+    const int tiles = iq_tp_dn_blocks(first.inter, first.cards);
+    hs_ = tiles * 256;
+    const int start = std::min(s.card * s.inter_c / 256, first.inter / 256 - tiles);
+    hoff_ = s.card * s.inter_c - start * 256;
   } else if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) {
     throw std::invalid_argument("MoeCpuPool: shape");
   }
@@ -539,6 +544,8 @@ void MoeCpuPool::views(const uint64_t *handle, int n, const IqBlobLayout **lay, 
     if (s_.pin) p = s_.pin(s_.resolve_ctx, hd, s_.card);
     else p.view = s_.resolve(s_.resolve_ctx, hd, s_.card);
     view[i] = p.view, ready[i] = p.ready, slot[i] = p.slot;
+    view[i].h_stride = hs_;
+    view[i].h_offset = hoff_ - lay[i]->h_off(s_.card);
     if (p.ready == nullptr || p.ready->load(std::memory_order_acquire) != 0) ord[k++] = i;
     else ord[--b] = i;
   }
@@ -976,6 +983,11 @@ void MoeCpuPool::serve_group_compute(MoeCpuGroup &g) {
     g.lay.resize(static_cast<size_t>(E)), g.view.resize(static_cast<size_t>(E));
     g.ready.resize(static_cast<size_t>(E)), g.pin_slot.resize(static_cast<size_t>(E)), g.ord.resize(static_cast<size_t>(E));
     views(g.handle.data(), E, g.lay.data(), g.view.data(), g.ready.data(), g.pin_slot.data(), g.ord.data());
+    for (int e = 0; e < E; ++e) {
+      const auto offset = g.view[e].h_offset;
+      if (offset)
+        for (int i = g.pair0[e]; i < g.pair0[e + 1]; ++i) g.hr[i] += offset;
+    }
   }
   if (g.left_cap < E) g.left.reset(new std::atomic<int>[static_cast<size_t>(E)]), g.left_cap = E;
   for (int e = 0; e < E; ++e) g.left[static_cast<size_t>(e)].store(gj, std::memory_order_relaxed);
