@@ -449,14 +449,23 @@ constexpr Setting kEntries[] = {
          "chain width and enable online NNLS draft cost sizing in linear mode. `0` or empty: legacy linear padding (always on in tree mode). `1`: on."},
     {.key = "XEN_MOE_SPEC_BUDGET", .label = "MoE-Spec per-layer expert budget (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 512, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash opt-in MoE-Spec budgeting for multi-token decode and speculative verification (`rows >= 2`). Pins row 0 experts "
-         "with infinite priority, keeps only the top `B` experts by aggregate router weight sum per layer, skips dropped experts in route compaction, "
-         "and renormalizes remaining row weights. `0` or empty: off (bit-exact)."},
+     .brief = "DeepSeek-V4.1-Flash MoE-Spec limits the number of distinct experts per layer during decode and verification with two or more rows. "
+         "It keeps the experts from row 0 and uses the remaining budget for experts with the largest total router weights. "
+         "It renormalizes the remaining weights in each row before GPU and CPU dispatch. Set `0` or leave empty to disable pruning."},
     {.key = "XEN_MOE_ASET_TOPP", .label = "ASET dynamic top-p tail-expert skipping (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::real,
      .bounds = {.lo = 0, .hi = 1, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash opt-in ASET dynamic top-p tail-expert skipping in the ESIMD router. Sorts each row's selected expert weights "
-         "descending, keeps at least 4 experts, drops trailing tail experts once cumulative mass reaches `XEN_MOE_ASET_TOPP`, and renormalizes kept "
-         "weights. `0` or empty (or `1`): off (bit-exact)."},
+     .brief = "DeepSeek-V4.1-Flash ASET keeps the highest-weight experts in each row until their cumulative weight reaches this fraction of the total. "
+         "It keeps at least four and renormalizes their weights before GPU and CPU dispatch. Set `0` or `1`, or leave empty, to disable ASET."},
+    {.key = "XEN_MOE_HOBBIT", .label = "HOBBIT cold expert proxies (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .moves_memory = true, .hidden = true, .default_text = "0",
+     .brief = "Set `1` and a positive `XEN_MOE_HOBBIT_THRESH` to use low-bit proxies in VRAM for cold DeepSeek-V4.1-Flash MXFP4 experts. "
+         "If a proxy is unavailable, the CPU uses the original expert. Proxies can change the output. The default is `0` (off)."},
+    {.key = "XEN_MOE_HOBBIT_THRESH", .label = "HOBBIT router weight threshold (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .moves_memory = true, .hidden = true, .default_text = "0.0",
+     .brief = "With `XEN_MOE_HOBBIT=1`, use a VRAM proxy only if the normalized router weight is below this threshold. "
+         "The expert with the highest weight in each row always uses the original weights. The range is `0` to `1`. The default is `0` (off)."},
 };
 
 }  // namespace

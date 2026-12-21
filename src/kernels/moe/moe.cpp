@@ -20,6 +20,7 @@
 #include "moe/moe_iq_launch.hpp"
 #include "moe/moe_mxfp4_dec.hpp"
 #include "moe/moe_route_esimd.hpp"
+#include "moe/moe_offload_sycl.hpp"
 #include "moe_dev.hpp"
 #include "residual/hc_norm_esimd.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
@@ -3846,14 +3847,15 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   MoeEvents e;
   const bool fuse8 = s.a8 && s.a8_fuse;
   MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
-  // Only the subgroup route publishes CPU requests. Join them directly in
-  // combine, except when the profiler needs the wait event or a deferred
-  // mixer consumes materialized partials.
+  // Join directly unless the profiler or deferred mixer needs materialized partials.
   if (s.iq && link.mail && !sc.pending && !sc.stamps && !q.has_property<sycl::property::queue::enable_profiling>())
     link.join = true;
   if (sc.pending) link.join = false;
   // At one row the v3 GEMM and subgroup route beat the fused work groups on B70.
   const bool single_ds = rows == 1 && s.route == MoeRouteMode::sqrt_softplus_norm;
+  const bool shadow = link.mail && splitmoe::shadow_active(w.hobbit != nullptr, s.hobbit_threshold);
+  const bool split = link.mail && s.iq && (shadow || moe_esimd::route_filter_active(s, rows)) &&
+                     moe_esimd::can_route_esimd<kM>(s, rows, {});
   if (!single_ds && !fuse8 && moe_esimd::can_fuse_router_route<kM>(s, rows, w, sc, link)) {
     e.router = moe_esimd::dispatch_fused<kM>(q, s, rows, x, w, sc);
   } else {
@@ -3867,7 +3869,13 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       e.router = dense_gemm(q, rows, x, rw, sc.logits);
     }
     stamp_part(q, sc, 0);
-    e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
+    if (split) {
+      // The ESIMD route sees no blob table. Only the partition kernel can turn a cold handle into a CPU request.
+      moe_esimd::dispatch_route_esimd<kM>(q, s, rows, sc.logits, w.router.n, nullptr, sc.route, sc.hits, w.route_bias);
+      e.route = splitmoe::partition(q, rows, kM, s.hidden, x, w, sc.route, link, cpu_join(link), s.hobbit_threshold);
+    } else {
+      e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
+    }
     stamp_part(q, sc, 1);
   }
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
@@ -3975,6 +3983,10 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
         if (mc == 7) e.down = down_ks<8, false, false, 7>(q, s, w, sc, dks, live, rows), done = true;
       }
       if (!done) e.down = down_ks<kM, false>(q, s, w, sc, dks, live, rows);
+    }
+    if (split && shadow) {
+      splitmoe::project<true>(q, s, kM, x, w, sc);
+      splitmoe::project<false>(q, s, kM, x, w, sc);
     }
     if (link.mail && !cpu_join(link)) e.cpu_wait = cpu_wait<kM>(q, s, x, w, sc, link);
   }
