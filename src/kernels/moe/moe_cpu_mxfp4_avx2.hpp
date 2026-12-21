@@ -5,6 +5,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -63,28 +64,38 @@ XEN_SPLIT_AVX2 inline __m256i spread(uint8_t bits) {
   return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(bits), masks), masks);
 }
 
+// Each IQ3_XXS sign index selects eight signed bytes for VPSIGNB.
+// Expanding the 128 masks once avoids a serial bit-pack and unpack.
+alignas(64) inline constexpr auto xxs_signs = [] {
+  std::array<int64_t, 128> table{};
+  for (unsigned i = 0; i < table.size(); ++i) {
+    uint64_t v = 0;
+    for (unsigned j = 0; j < 8; ++j)
+      v |= uint64_t((iq::ksigns_iq2xs[i] >> j) & 1 ? 255 : 1) << (8 * j);
+    table[i] = std::bit_cast<int64_t>(v);
+  }
+  return table;
+}();
+
 template <IqType T>
 XEN_SPLIT_AVX2 inline __m256i iq3(const uint8_t *b, int q, float d, float &scale) {
   const auto indices = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + 2 + 8 * q));
   auto idx = _mm256_cvtepu8_epi32(indices);
-  uint32_t signs;
-  const uint32_t *grid;
   if constexpr (T == IqType::iq3_xxs) {
-    grid = iq::iq3xxs_grid;
+    const auto mags = _mm256_i32gather_epi32(reinterpret_cast<const int *>(iq::iq3xxs_grid), idx, 4);
     uint32_t a;
     std::memcpy(&a, b + iq::kIq3xxsSs + q * 4, 4);
     scale = (d * 0.25f) * float(2 * (a >> 28) + 1);
-    signs = 0;
-    for (int i = 0; i < 4; ++i)
-      signs |= uint32_t(iq::ksigns_iq2xs[(a >> (7 * i)) & 127]) << (8 * i);
-  } else {
-    grid = iq::iq3s_grid;
-    idx = _mm256_or_si256(idx, _mm256_and_si256(spread(b[iq::kIq3sQh + q]), _mm256_set1_epi32(256)));
-    const int s = (b[iq::kIq3sScales + q / 2] >> (4 * (q % 2))) & 15;
-    scale = d * float(2 * s + 1);
-    std::memcpy(&signs, b + iq::kIq3sSigns + q * 4, 4);
+    const auto signs = _mm256_set_epi64x(xxs_signs[(a >> 21) & 127], xxs_signs[(a >> 14) & 127],
+                                         xxs_signs[(a >> 7) & 127], xxs_signs[a & 127]);
+    return _mm256_sign_epi8(mags, signs);
   }
-  const auto mags = _mm256_i32gather_epi32(reinterpret_cast<const int *>(grid), idx, 4);
+  idx = _mm256_or_si256(idx, _mm256_and_si256(spread(b[iq::kIq3sQh + q]), _mm256_set1_epi32(256)));
+  const int s = (b[iq::kIq3sScales + q / 2] >> (4 * (q % 2))) & 15;
+  scale = d * float(2 * s + 1);
+  uint32_t signs;
+  std::memcpy(&signs, b + iq::kIq3sSigns + q * 4, 4);
+  const auto mags = _mm256_i32gather_epi32(reinterpret_cast<const int *>(iq::iq3s_grid), idx, 4);
   const auto bytes = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(std::bit_cast<int>(signs)));
   const auto repeated = _mm256_shuffle_epi8(bytes, _mm256_set_epi64x(0x0808080808080808LL, 0, 0x0808080808080808LL, 0));
   const auto bits = _mm256_set1_epi64x(std::bit_cast<int64_t>(uint64_t{0x8040201008040201}));
@@ -110,6 +121,18 @@ inline float q3_scale(const uint8_t *s, int half, float d) {
   return d * float(low + 16 * high - 32);
 }
 
+// Bit 5 of each packed Q3_K scale selects the nonnegative half of
+// [−32,31]. These little-endian masks select that bit in the left
+// halves of groups [end,8). Right halves are one byte higher.
+inline constexpr auto q3_suffix = [] {
+  std::array<uint32_t, 9> masks{};
+  for (int q = 7; q >= 0; --q) {
+    const int half = 2 * q;
+    masks[q] = masks[q + 1] | (1u << (8 * (half % 4) + 2 * (half / 4) + 1));
+  }
+  return masks;
+}();
+
 XEN_SPLIT_AVX2 inline float sum16(__m256 lo, __m256 hi) {
   const auto a = _mm256_add_ps(lo, hi);
   const auto b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
@@ -119,11 +142,20 @@ XEN_SPLIT_AVX2 inline float sum16(__m256 lo, __m256 hi) {
 
 // One signed byte pair and one bf16 pair per lane. Apply the scale only
 // after the two FMAs, including for MXFP4 with a subnormal scale.
-template <int R>
+template <int R, bool Paired = false>
 XEN_SPLIT_AVX2 inline void accumulate(__m128i w, const uint16_t *const *x, size_t offset, __m256 scale, __m256 *acc) {
-  const auto pairs = _mm256_cvtepi16_epi32(w);
-  const auto even = _mm256_cvtepi32_ps(_mm256_srai_epi32(_mm256_slli_epi32(pairs, 24), 24));
-  const auto odd = _mm256_cvtepi32_ps(_mm256_srai_epi32(pairs, 8));
+  __m256 even, odd;
+  if constexpr (Paired) {
+    // Two independent word selectors, with no saturation. Use only in
+    // the paired MXFP4 loop where these constants fit the register budget.
+    const auto pairs = _mm256_cvtepi8_epi16(w);
+    even = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, _mm256_set1_epi32(1)));
+    odd = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, _mm256_set1_epi32(65536)));
+  } else {
+    const auto pairs = _mm256_cvtepi16_epi32(w);
+    even = _mm256_cvtepi32_ps(_mm256_srai_epi32(_mm256_slli_epi32(pairs, 24), 24));
+    odd = _mm256_cvtepi32_ps(_mm256_srai_epi32(pairs, 8));
+  }
   for (int r = 0; r < R; ++r) {
     const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[r] + offset));
     const auto xo = _mm256_castsi256_ps(_mm256_and_si256(v, _mm256_set1_epi32(-65536)));
@@ -134,15 +166,44 @@ XEN_SPLIT_AVX2 inline void accumulate(__m128i w, const uint16_t *const *x, size_
   }
 }
 
-template <IqType T, int R>
-XEN_SPLIT_AVX2 inline void dot(const uint8_t *w, int nsb, const uint16_t *const *x, float (*out)[16], int col) {
+// Single-token MXFP4: share each activation load and BF16 expansion
+// between two output columns. Each column still visits native 17-byte
+// blocks in increasing order, including the ninth block on TP8.
+XEN_SPLIT_AVX2 inline void mx_pair(const uint8_t *w, size_t stride, int blocks, const uint16_t *const *x, float *out) {
+  __m256 lo[2]{}, hi[2]{};
+  for (int b = 0; b < blocks; ++b) {
+    const size_t k = size_t(b) * 32;
+    for (int i = 0; i < 2; ++i) {
+      const auto *p = w + i * stride + size_t(b) * 17;
+      const auto scale = _mm256_set1_ps(DecMxfp4::scale(*p));
+      const auto codes = e2m1(p + 1);
+      accumulate<1, true>(_mm256_castsi256_si128(codes), x, k, scale, lo + i);
+      accumulate<1, true>(_mm256_extracti128_si256(codes, 1), x, k + 16, scale, hi + i);
+    }
+  }
+  out[0] = sum16(lo[0], hi[0]);
+  out[1] = sum16(lo[1], hi[1]);
+}
+
+template <IqType T, int R, bool Padded>
+XEN_SPLIT_AVX2 inline void dot(const uint8_t *w, int nsb, const uint16_t *const *x, float (*out)[16], int col, TileRange live) {
   __m256 lo[R]{}, hi[R]{};
   for (int sb = 0; sb < nsb; ++sb) {
     const auto *b = w + size_t(sb) * iq_native_bytes(T);
     float d = 0;
     if constexpr (T == IqType::q3_k) d = half_scale(b + 108);
     else if constexpr (T != IqType::mxfp4) d = half_scale(b);
-    for (int q = 0; q < iq_native_weights(T) / 32; ++q) {
+    int begin = 0, end = iq_native_weights(T) / 32;
+    if constexpr (Padded) {
+      // First and last GGUF blocks are shared with adjacent cards.
+      // Leading +0 products leave the initial +0 unchanged. Retain the
+      // full path for nonfinite d (0 * infinity must still produce NaN).
+      if ((std::bit_cast<uint32_t>(d) & 0x7f800000u) != 0x7f800000u) {
+        begin = std::max(0, live.begin - 8 * sb);
+        end = std::min(8, live.end - 8 * sb);
+      }
+    }
+    for (int q = begin; q < end; ++q) {
       float left, right;
       __m256i codes;
       if constexpr (T == IqType::mxfp4) {
@@ -160,38 +221,90 @@ XEN_SPLIT_AVX2 inline void dot(const uint8_t *w, int nsb, const uint16_t *const 
       accumulate<R>(_mm256_castsi256_si128(codes), x, k, _mm256_set1_ps(left), lo);
       accumulate<R>(_mm256_extracti128_si256(codes, 1), x, k + 16, _mm256_set1_ps(right), hi);
     }
+    if constexpr (Padded) {
+      // Trailing pads can change -0 to +0. Preserve that rounding
+      // without decoding codes or reading padded activations. IQ3's
+      // multipliers are strictly positive, so every scale has d's sign.
+      if (end < 8) {
+        float left = d, right = d;
+        if constexpr (T == IqType::q3_k) {
+          // Adding a sequence of signed zeros preserves -0 iff every
+          // added zero is negative. Fold the sign of d into all bits.
+          uint32_t pos;
+          std::memcpy(&pos, b + 104, sizeof pos);
+          pos ^= 0u - (std::bit_cast<uint32_t>(d) >> 31);
+          left = (pos & q3_suffix[end]) ? 1.f : -1.f;
+          right = (pos & (q3_suffix[end] << 8)) ? 1.f : -1.f;
+        }
+        for (int r = 0; r < R; ++r) {
+          lo[r] = _mm256_fmadd_ps(_mm256_setzero_ps(), _mm256_set1_ps(left), lo[r]);
+          hi[r] = _mm256_fmadd_ps(_mm256_setzero_ps(), _mm256_set1_ps(right), hi[r]);
+        }
+      }
+    }
   }
   for (int r = 0; r < R; ++r) out[r][col] = sum16(lo[r], hi[r]);
 }
 
-template <IqType T>
-XEN_SPLIT_AVX2 inline void tile(const uint8_t *w, size_t stride, int nsb, const uint16_t *const *x, int rows, float (*out)[16]) {
-  for (int col = 0; col < 16; ++col) {
+template <IqType T, bool Padded = false>
+XEN_SPLIT_AVX2 inline void tile(const uint8_t *w, size_t stride, int nsb, const uint16_t *const *x, int rows, float (*out)[16],
+                                int columns, TileRange live = {}) {
+  const size_t bytes = size_t(nsb) * iq_native_bytes(T);
+  for (int col = 0; col < columns; ++col) {
     const auto *row = w + col * stride;
+    // GGUF down: only 153 of every 1224 bytes belong to this TP8
+    // MXFP4 shard. Fetch just the live span, never the intervening cards.
+    if (stride > bytes && col + 4 < columns) {
+      for (size_t i = 0; i < bytes; i += 64)
+        _mm_prefetch(reinterpret_cast<const char *>(row + 4 * stride + i), _MM_HINT_T0);
+    }
+    if constexpr (T == IqType::mxfp4) {
+      if (rows == 1 && col + 1 < columns) {
+        if (stride > bytes && col + 5 < columns)
+          for (size_t i = 0; i < bytes; i += 64)
+            _mm_prefetch(reinterpret_cast<const char *>(row + 5 * stride + i), _MM_HINT_T0);
+        mx_pair(row, stride, nsb, x, out[0] + col);
+        ++col;
+        continue;
+      }
+    }
     int r = 0;
-    for (; r + 4 <= rows; r += 4) dot<T, 4>(row, nsb, x + r, out + r, col);
+    for (; r + 4 <= rows; r += 4) dot<T, 4, Padded>(row, nsb, x + r, out + r, col, live);
     switch (rows - r) {
-      case 3: dot<T, 3>(row, nsb, x + r, out + r, col); break;
-      case 2: dot<T, 2>(row, nsb, x + r, out + r, col); break;
-      case 1: dot<T, 1>(row, nsb, x + r, out + r, col); break;
+      case 3: dot<T, 3, Padded>(row, nsb, x + r, out + r, col, live); break;
+      case 2: dot<T, 2, Padded>(row, nsb, x + r, out + r, col, live); break;
+      case 1: dot<T, 1, Padded>(row, nsb, x + r, out + r, col, live); break;
     }
   }
 }
 #undef XEN_SPLIT_AVX2
 }  // namespace avx2
 
-// A pool worker owns one 16-column output tile. No shared scratch or waits.
+// A pool worker owns up to 16 output columns. For an explicitly padded
+// down row, live is the interval of 32-weight groups with non-padding
+// activations. Outside it the pool guarantees BF16 +0. {} means all live.
 // x points to rows of nsb native blocks (32 bf16 values for MXFP4, 256 otherwise). Weight stride is in bytes.
 inline void rows16_avx2(IqType t, const uint8_t *w, size_t stride, int nsb, const uint16_t *const *x,
-                        int rows, float (*out)[16]) {
-  if (rows < 1 || rows > 32 || nsb < 1 || stride < size_t(nsb) * iq_native_bytes(t))
+                        int rows, float (*out)[16], int columns = 16, TileRange live = {}) {
+  if (rows < 1 || rows > 32 || columns < 1 || columns > 16 || nsb < 1 || stride < size_t(nsb) * iq_native_bytes(t))
     throw std::invalid_argument("Invalid XIQ tile dimensions");
   if (!avx2_available()) throw std::runtime_error("XIQ tile requires AVX2 and FMA");
+  if (live.end || live.begin) {
+    if (live.begin < 0 || live.begin >= 8 || live.end <= live.begin ||
+        live.end <= (nsb - 1) * 8 || live.end > nsb * 8)
+      throw std::invalid_argument("Invalid XIQ down window");
+    switch (t) {
+      case IqType::iq3_xxs: return avx2::tile<IqType::iq3_xxs, true>(w, stride, nsb, x, rows, out, columns, live);
+      case IqType::iq3_s: return avx2::tile<IqType::iq3_s, true>(w, stride, nsb, x, rows, out, columns, live);
+      case IqType::q3_k: return avx2::tile<IqType::q3_k, true>(w, stride, nsb, x, rows, out, columns, live);
+      default: throw std::invalid_argument("Unsupported XIQ down window format");
+    }
+  }
   switch (t) {
-    case IqType::mxfp4: return avx2::tile<IqType::mxfp4>(w, stride, nsb, x, rows, out);
-    case IqType::iq3_xxs: return avx2::tile<IqType::iq3_xxs>(w, stride, nsb, x, rows, out);
-    case IqType::iq3_s: return avx2::tile<IqType::iq3_s>(w, stride, nsb, x, rows, out);
-    case IqType::q3_k: return avx2::tile<IqType::q3_k>(w, stride, nsb, x, rows, out);
+    case IqType::mxfp4: return avx2::tile<IqType::mxfp4>(w, stride, nsb, x, rows, out, columns);
+    case IqType::iq3_xxs: return avx2::tile<IqType::iq3_xxs>(w, stride, nsb, x, rows, out, columns);
+    case IqType::iq3_s: return avx2::tile<IqType::iq3_s>(w, stride, nsb, x, rows, out, columns);
+    case IqType::q3_k: return avx2::tile<IqType::q3_k>(w, stride, nsb, x, rows, out, columns);
     default: throw std::invalid_argument("Unsupported AVX2 XIQ format");
   }
 }

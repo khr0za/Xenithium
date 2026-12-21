@@ -22,7 +22,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -172,7 +174,7 @@ inline constexpr int kMoeCpuSlowUs = 3000;  // MoeCpuPool::slow counts the reque
 struct MoeCpuOptions {
   MoeCpuIsa isa = MoeCpuIsa::none;
   int threads = 8;  // per card, the poller included
-  int first_core = -1;  // pin threads to [first_core, first_core + threads); -1 = unpinned
+  int first_core = -1;  // -1 unpinned. Default TP8 AVX2 groups can be spread over two NUMA nodes (moe_cpu.cpp).
   int pct = 70;  // percent of a layer's cold experts in the pool's set (informational: the set is MoeWeights:cold)
   int min_rows = 1;  // steps with fewer rows keep every cold expert on the card
   int timeout_ms = 500;  // the card's wait bound per layer before it computes the experts itself
@@ -239,6 +241,7 @@ class MoeCpuPool {
   // a slot thread 0 is filling for G + 1 (`users` counts the workers inside a slot).
   struct Req {
     int n = 0;
+    int gu_width = 16;  // output columns per tile. Native AVX2 can use 12 for a balanced TP8 gate.
     MoeCpuGroup *group = nullptr;  // a prompt group's compute (run_group): jobs over g's experts; left_dn counts its jobs
     const MoeCpuFill *fill = nullptr;  // a stream fill (start_fill): kFillJobs jobs per expert; left_dn counts them
     uint32_t mask[kMoeCpuMax] = {};
@@ -260,8 +263,9 @@ class MoeCpuPool {
     std::unique_ptr<std::atomic<int64_t>[]> ts;
   };
   void worker(int t);
+  void wake_idle();
   void compute(Req &q, uint32_t g);
-  void compute_fast(Req &q);  // XEN_MOE_CPU_FAST=1 (IQ path): see moe_cpu.cpp
+  void compute_fast(Req &q);  // per-expert gates for local AVX2 or XEN_MOE_CPU_FAST=1
   void compute_pinned(Req &q);  // MoeCpuShape::pin (not with work stealing): see moe_cpu.cpp
   void compute_steal(Req &q, uint32_t g);  // XEN_MOE_CPU_STEAL=1: see the class comment
   bool steal_job(Req &q, uint32_t g, int j);  // computes job j into scratch; true = this thread won the claim
@@ -282,6 +286,9 @@ class MoeCpuPool {
   MoeCpuOptions o_;
   MoeCpuMail *mail_;
   const uint16_t *x_;
+  // Default DeepSeek AVX2 page-cache schedule. First touch on the
+  // pinned poller, copy each live mailbox row once before publishing.
+  std::unique_ptr<uint16_t[]> local_x_;
   float *y_;
   std::vector<std::thread> th_;
   std::vector<uint16_t> h_;  // [kMoeCpuMax][kStepRows32][hs_]
@@ -306,6 +313,15 @@ class MoeCpuPool {
   std::atomic<uint64_t> group_runs_{0}, group_pairs_{0}, group_ns_{0}, group_served_{0}, group_missed_{0};
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
+  alignas(64) std::atomic<int> parked_{0};
+  std::mutex idle_mutex_;
+  std::condition_variable idle_cv_;
+  // Poller only. Keep the shutdown breakdown separate from served(),
+  // which also counts requests answered by the prompt group's store.
+  struct MailStats {
+    uint64_t calls = 0, experts = 0, scalar = 0, slow = 0, ns = 0, max_ns = 0;
+  };
+  MailStats widths_[3];  // one row, two to four, more than four
   std::atomic<uint64_t> row_picks_{0};
   std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, max_ns_{0}, slow_{0}, late_{0}, step_max_ns_{0};
 };

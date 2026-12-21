@@ -11,6 +11,7 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -486,6 +488,50 @@ std::vector<int> core_list(const char *name) {
   }
   return out;
 }
+
+// The model supplies [card * threads, (card + 1) * threads). On two
+// 48-core sockets, 8 threads/card would put six TP8 groups on one node
+// and two on the other. Follow the runtime's 4+4 card order, taking one
+// logical CPU per physical core. Keep user lists and nonstandard layouts.
+std::vector<int> tp8_cores(const MoeCpuShape &s, const MoeCpuOptions &o) {
+  if (!s.iq || o.isa != MoeCpuIsa::avx2 || s.cards != 8 || s.card < 0 || s.card >= 8 ||
+      s.hidden != 5120 || s.inter_c != 288 || o.first_core != s.card * o.threads) return {};
+  for (int c = 0; c < 8; ++c)
+    if (util::env_set(("XEN_MOE_CPU_PIN" + std::to_string(c)).c_str())) return {};
+  std::string online;
+  cpu_set_t allowed;
+  if (!(std::ifstream("/sys/devices/system/node/online") >> online) || online != "0-1" ||
+      sched_getaffinity(0, sizeof allowed, &allowed) != 0) return {};
+  std::vector<int> cores[2];
+  int sibling[CPU_SETSIZE] = {};
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (!CPU_ISSET(cpu, &allowed)) continue;
+    const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+    int first = -1;
+    if (!(std::ifstream(path + "/topology/thread_siblings_list") >> first)) return {};
+    if (first < 0 || first >= CPU_SETSIZE) return {};
+    if (first != cpu) {
+      sibling[first] = cpu;
+      continue;
+    }
+    const int node = access((path + "/node0").c_str(), F_OK) == 0 ? 0 : 1;
+    if (node && access((path + "/node1").c_str(), F_OK) != 0) return {};
+    cores[node].push_back(cpu);
+  }
+  const auto count = static_cast<size_t>(4 * o.threads);
+  for (auto &ids : cores) {
+    if (ids.size() < count) return {};
+    // Model::setup_exchange reserves CPU 8 * threads for its worker.
+    if (ids.size() > count) ids.erase(std::remove(ids.begin(), ids.end(), 8 * o.threads), ids.end());
+    // Engram's async projection pins one worker on the *first* CPU
+    // of each physical core. Avoid scheduling a spinning MoE worker
+    // on that same logical CPU. Keep the last sibling for RT dispatch.
+    for (int &id : ids)
+      if (id != ids.back() && sibling[id] && sibling[id] != 8 * o.threads) id = sibling[id];
+  }
+  const auto begin = cores[s.card / 4].begin() + (s.card % 4) * o.threads;
+  return {begin, begin + o.threads};
+}
 }  // namespace
 
 MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y)
@@ -517,8 +563,19 @@ MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail 
     throw std::invalid_argument("MoeCpuPool: shape");
   }
   if (o_.threads < 1 || o_.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
+  if (pin_.empty()) pin_ = tp8_cores(s_, o_);
+  if (s_.iq && !s_.pin && !fast_ && !steal_ && !util::env_set("XEN_MOE_CPU_FAST") && o_.isa == MoeCpuIsa::avx2 &&
+      s_.hidden == 5120 && (s_.cards == 4 || s_.cards == 8) && s_.cards * s_.inter_c == 2304)
+    local_x_.reset(new uint16_t[static_cast<size_t>(kStepRows32) * s_.hidden]);
+  if (local_x_ && !pin_.empty()) {
+    std::string ids;
+    for (int cpu : pin_) ids += (ids.empty() ? "" : ",") + std::to_string(cpu);
+    std::fprintf(stderr, "MoE CPU card %d AVX2 worker CPUs %s\n", s_.card, ids.c_str());
+  }
   if (!s.iq) hs_ = s.inter_c;
-  h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * hs_, 0);
+  // Allocate here (so allocation failure propagates to the caller).
+  // The pinned poller initializes the pages before publishing any work.
+  h_.reserve(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * hs_);
   if (steal_) {
     const size_t jobs = static_cast<size_t>(kMoeCpuMax) * (s.inter_c / kW + s.hidden / kW / kDnChunk);
     for (Req &q : req_) {
@@ -534,7 +591,31 @@ MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail 
 
 MoeCpuPool::~MoeCpuPool() {
   stop_.store(true);
+  wake_idle();
   for (auto &t : th_) t.join();
+  if (local_x_ && slow()) {
+    constexpr const char *labels[] = {"1", "2-4", "5-32"};
+    for (int i = 0; i < 3; ++i) {
+      const auto &m = widths_[i];
+      if (!m.calls) continue;
+      std::fprintf(stderr, "MoE CPU card %d compute rows %s: %llu requests, %llu experts (%llu with scalar projection), "
+                           "%llu over %d us, mean %.1f us, max %.1f us\n",
+                   s_.card, labels[i], static_cast<unsigned long long>(m.calls), static_cast<unsigned long long>(m.experts),
+                   static_cast<unsigned long long>(m.scalar), static_cast<unsigned long long>(m.slow), kMoeCpuSlowUs,
+                   double(m.ns) / double(m.calls) * 1e-3, double(m.max_ns) * 1e-3);
+    }
+  }
+}
+
+// The GPU cannot signal a host condition variable. Only the poller
+// needs timed naps. Helpers park after the spin budget and wake once
+// per request, never per expert or tile. No mutex in the active case.
+void MoeCpuPool::wake_idle() {
+  if (!parked_.load()) return;
+  // Pair with the last predicate check before wait releases the lock.
+  // The seq_cst generation/stop store precedes the parked count check.
+  std::lock_guard lock(idle_mutex_);
+  idle_cv_.notify_all();
 }
 
 void MoeCpuPool::views(const uint64_t *handle, int n, const IqBlobLayout **lay, IqExpertView *view, const std::atomic<int> **ready, int *slot,
@@ -610,31 +691,38 @@ void MoeCpuPool::compute_pinned(Req &q) {
 }
 
 void MoeCpuPool::compute_fast(Req &q) {
-  const int tic = s_.inter_c / kW, hc = s_.hidden / kW;
-  const int gj = (tic + gu_job_ - 1) / gu_job_, dj = (hc + dn_job_ - 1) / dn_job_;
+  const int tic = s_.inter_c / q.gu_width, hc = s_.hidden / kW;
+  const int gt = fast_ ? gu_job_ : 1, dt = fast_ ? dn_job_ : kDnChunk;
+  const int gj = (tic + gt - 1) / gt, dj = (hc + dt - 1) / dt;
   const int n = q.n, ng = n * gj, total = ng + n * dj;
   auto lead_in = [&](int j) {
     if (j < ng) moe_cpu_iq_lead_in(*q.lay[j / gj], q.view[j / gj], false, (j % gj) * gu_job_, lead_);
     else moe_cpu_iq_lead_in(*q.lay[(j - ng) / dj], q.view[(j - ng) / dj], true, ((j - ng) % dj) * dn_job_, lead_);
   };
-  int j = q.next_gu.fetch_add(1);
+  // Don't reserve a second job on the default AVX2 path. Holding
+  // two uneven jobs leaves other workers idle at the end of a wave.
+  const bool ahead = fast_ && lead_ > 0;
+  int j = q.next_gu.fetch_add(1, std::memory_order_relaxed);
   while (j < total) {
-    const int jn = q.next_gu.fetch_add(1);  // the next job now: its start loads into L2 while this one runs
-    if (jn < total && lead_ > 0) lead_in(jn);
+    const int jn = ahead ? q.next_gu.fetch_add(1, std::memory_order_relaxed) : total;
+    if (jn < total) lead_in(jn);
     if (j < ng) {
-      const int e = j / gj, t0 = (j % gj) * gu_job_, t1 = std::min(tic, t0 + gu_job_);
+      const int e = j / gj, t0 = (j % gj) * gt, t1 = std::min(tic, t0 + gt);
       uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * hs_ + hoff_;
-      moe_cpu_iq_gate_up_pf(o_.isa, *q.lay[e], q.view[e], s_.act_clamp, x_, s_.hidden, q.mask[e], t0, t1, h);
-      q.left_e[e].fetch_sub(1);
+      moe_cpu_iq_gate_up_pf(o_.isa, *q.lay[e], q.view[e], s_.act_clamp, local_x_ ? local_x_.get() : x_,
+                            s_.hidden, q.mask[e], t0, t1, h, q.gu_width);
+      q.left_e[e].fetch_sub(1, std::memory_order_release);
     } else {
-      const int e = (j - ng) / dj, t0 = ((j - ng) % dj) * dn_job_, t1 = std::min(hc, t0 + dn_job_);
-      while (q.left_e[e].load() > 0) cpu_relax();  // this expert's h written
+      const int e = (j - ng) / dj, t0 = ((j - ng) % dj) * dt, t1 = std::min(hc, t0 + dt);
+      if (local_x_ && lead_ > 0 && q.left_e[e].load(std::memory_order_relaxed) > 0)
+        moe_cpu_iq_lead_in(*q.lay[e], q.view[e], true, t0, lead_);
+      while (q.left_e[e].load(std::memory_order_acquire) > 0) cpu_relax();
       const uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * hs_;
       float *y = y_ + static_cast<size_t>(e) * kStepRows32 * s_.hidden;
-      moe_cpu_iq_down_pf(o_.isa, *q.lay[e], q.view[e], h, q.mask[e], t0, t1, y, s_.hidden);
-      q.left_dn.fetch_sub(1);
+      moe_cpu_iq_down_pf(o_.isa, *q.lay[e], q.view[e], h, q.mask[e], t0, t1, y, s_.hidden, local_x_ ? s_.card : -1);
+      q.left_dn.fetch_sub(1, std::memory_order_release);
     }
-    j = jn;
+    j = ahead ? jn : q.next_gu.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -752,7 +840,7 @@ void MoeCpuPool::compute_steal(Req &q, uint32_t g) {
 
 void MoeCpuPool::compute(Req &q, uint32_t g) {
   if (s_.pin && !steal_) return compute_pinned(q);
-  if (fast_) return compute_fast(q);
+  if (fast_ || local_x_) return compute_fast(q);
   if (steal_) return compute_steal(q, g);
   const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   const int n = q.n, gu_total = n * tic, dn_total = n * dn_jobs;
@@ -795,6 +883,8 @@ void MoeCpuPool::serve(uint32_t r) {
   if (!steal_ || q.fill || q.group)
     while (q.users.load() > 0) cpu_relax();
   const int n = std::min<int>(std::max(mail_->n, 0), kMoeCpuMax);
+  const int rows = mail_->rows;
+  int scalar = 0;
   q.n = n;
   q.group = nullptr;
   q.fill = nullptr;
@@ -810,9 +900,25 @@ void MoeCpuPool::serve(uint32_t r) {
   const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   q.next_gu.store(0);
   q.next_dn.store(0);
-  if (fast_ || pinned) {
+  if (local_x_) {
+    // TP8: 24 jobs of 12 columns balance 8 or 12 workers. Only the
+    // native AVX2 kernels accept a partial tile. All other paths use 16.
+    q.gu_width = tic * n % o_.threads ? 12 : kW;
+    uint32_t mask = 0;
+    for (int i = 0; i < n; ++i) {
+      mask |= q.mask[i];
+      const bool vector_gate = splitmoe::avx2_format(q.lay[i]->gu);
+      if (!vector_gate) q.gu_width = kW;
+      scalar += !vector_gate || !splitmoe::avx2_format(q.lay[i]->dn);
+    }
+    for (; mask; mask &= mask - 1) {
+      const size_t at = static_cast<size_t>(__builtin_ctz(mask)) * s_.hidden;
+      std::memcpy(local_x_.get() + at, x_ + at, sizeof(uint16_t) * s_.hidden);
+    }
+  }
+  if (fast_ || pinned || local_x_) {
     const int gt = fast_ ? gu_job_ : 1, dt = fast_ ? dn_job_ : kDnChunk;
-    const int gj = (tic + gt - 1) / gt, dj = (s_.hidden / kW + dt - 1) / dt;
+    const int gj = (s_.inter_c / q.gu_width + gt - 1) / gt, dj = (s_.hidden / kW + dt - 1) / dt;
     for (int i = 0; i < n; ++i) q.left_e[i].store(gj, std::memory_order_relaxed);
     q.left_gu.store(0);
     q.left_dn.store(n * dj);
@@ -824,6 +930,7 @@ void MoeCpuPool::serve(uint32_t r) {
   }
   if (steal_) q.next_gu.store(0), q.next_dn.store(0);  // again, after the states: a late thread's fetch_add sees them
   gen_.store(g);  // the workers go
+  wake_idle();
   if (s_.advise) s_.advise(s_.advise_ctx, mail_->blob, n);  // after the go; it must not wait (the request's done word follows)
   compute(q, g);
   while (q.left_dn.load() > 0) cpu_relax();
@@ -835,6 +942,15 @@ void MoeCpuPool::serve(uint32_t r) {
   busy_ns_.fetch_add(ns, std::memory_order_relaxed);
   if (ns > max_ns_.load(std::memory_order_relaxed)) max_ns_.store(ns, std::memory_order_relaxed);  // only the poller writes it
   if (ns > static_cast<uint64_t>(kMoeCpuSlowUs) * 1000u) slow_.fetch_add(1, std::memory_order_relaxed);
+  if (local_x_) {
+    auto &m = widths_[rows == 1 ? 0 : rows <= 4 ? 1 : 2];
+    ++m.calls;
+    m.experts += static_cast<uint64_t>(n);
+    m.ns += ns;
+    m.max_ns = std::max(m.max_ns, ns);
+    m.slow += ns > static_cast<uint64_t>(kMoeCpuSlowUs) * 1000u;
+    m.scalar += static_cast<uint64_t>(scalar);
+  }
   if (ns > static_cast<uint64_t>(kMoeCpuLateUs) * 1000u) late_.fetch_add(1, std::memory_order_relaxed);
   for (uint64_t m = step_max_ns_.load(std::memory_order_relaxed); ns > m && !step_max_ns_.compare_exchange_weak(m, ns, std::memory_order_relaxed);) {
   }
@@ -845,11 +961,13 @@ void MoeCpuPool::worker(int t) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(pin_.empty() ? o_.first_core + t : pin_[static_cast<size_t>(t)], &set);
-    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    const int err = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    if (err) std::fprintf(stderr, "MoE CPU card %d worker %d affinity failed (%d)\n", s_.card, t, err);
   }
   auto last = clk::now();
   const auto spin = std::chrono::microseconds(o_.spin_us);
   if (t == 0) {  // the poller: the card's requests
+    h_.resize(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * hs_, 0);
     uint32_t seen = seen0_, gseen = 0, fseen = 0;
     while (!stop_.load(std::memory_order_relaxed)) {
       const uint32_t r = vload(&mail_->req);
@@ -880,12 +998,16 @@ void MoeCpuPool::worker(int t) {
     }
     return;
   }
-  uint32_t done_g = gen_.load();
+  uint32_t done_g = 0, spins = 0;  // a late worker can still help the first request
   while (!stop_.load(std::memory_order_relaxed)) {
     const uint32_t g = gen_.load();
     if (g == done_g) {
-      if (clk::now() - last > spin) nap();
-      else cpu_relax();
+      if ((++spins & 31u) == 0 && clk::now() - last > spin) {
+        parked_.fetch_add(1);
+        std::unique_lock lock(idle_mutex_);
+        idle_cv_.wait(lock, [&] { return stop_.load() || gen_.load() != done_g; });
+        parked_.fetch_sub(1);
+      } else cpu_relax();
       continue;
     }
     Req &q = req_[g & 1u];
@@ -1001,6 +1123,7 @@ void MoeCpuPool::serve_group_compute(MoeCpuGroup &g) {
   q.left_gu.store(0);
   q.left_dn.store(E * (gj + dj));
   gen_.store(gg);  // the workers go
+  wake_idle();
   compute_group(q);
   while (q.left_dn.load() > 0) cpu_relax();
   if (s_.iq) unpin(g.pin_slot.data(), E);
@@ -1046,6 +1169,7 @@ void MoeCpuPool::serve_fill(const MoeCpuFill &f) {
   q.left_gu.store(0);
   q.left_dn.store(f.n * kFillJobs);
   gen_.store(gg);  // the workers go
+  wake_idle();
   fill(q);
   while (q.left_dn.load() > 0) cpu_relax();
   unpin(q.pin_slot, f.n);
