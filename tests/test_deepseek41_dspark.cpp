@@ -3039,7 +3039,8 @@ static void check_p18b_twopass_sam32_dynaspec() {
     }
     emitted.insert(emitted.end(), em.begin(), em.end());
     cur_tok = em.back();
-    mock.regime = (step == 0) ? 1 : 0;  // step 1 switches to hard low-conf -> Pass 2 skipped, DynaSpec drops to R=2
+    // Step 1 is hard, thus Pass 2 is skipped and DynaSpec drops to R=2. The draft after step 2 is never verified.
+    mock.regime = (step == 1) ? 0 : 1;
     drafts = sched.accept({{static_cast<int>(path.size()), em.data(), 5, par.empty() ? nullptr : path.data()}})[0];
   }
   // Verify 100% bit-exact greedy target parity against reference sequence.
@@ -3176,7 +3177,7 @@ static void check_p19_b16_draft_sched() {
     int rejected = 0, cuts = 0;
     for (int step = 0; step < steps; ++step) {
       std::vector<std::vector<int32_t>> seg(B);
-      std::vector<Sched::SpecSeg> segs;
+      std::vector<xenithium::core::StepModel::SpecSeg> segs;
       int rows = 0;
       for (int i = 0; i < B; ++i) {
         const int n = std::min(want < 0 ? i % 4 : want, static_cast<int>(drafts[i].size()));
@@ -3188,7 +3189,7 @@ static void check_p19_b16_draft_sched() {
       s.verify(segs);
       std::vector<int32_t> picks(static_cast<size_t>(rows));
       s.picks(rows, picks.data());
-      std::vector<Sched::SpecAccept> acc;
+      std::vector<xenithium::core::StepModel::SpecAccept> acc;
       for (int i = 0, at = 0; i < B; at += static_cast<int>(seg[i].size()), ++i) {
         const int32_t *p = picks.data() + at;
         const int n = static_cast<int>(seg[i].size());
