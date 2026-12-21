@@ -27,6 +27,33 @@ struct Receiver {
   Head::bf16 *data[pp2::ranks];
   Head::bf16 *res(int r) { return data[r]; }
 };
+
+BatchWindow slice_batch_window(const BatchWindow &win, size_t seg_begin, size_t seg_end,
+                               bool coarse_tail, int step_cap) {
+  BatchWindow out;
+  out.segments.reserve(seg_end - seg_begin);
+  int active = 0;
+  int64_t pos_need = 0;
+  for (size_t si = seg_begin; si < seg_end; ++si) {
+    const auto &src_seg = win.segments[si];
+    const int local_seg = static_cast<int>(out.segments.size());
+    out.segments.push_back({src_seg.slot, src_seg.seg_index, active, src_seg.rows, src_seg.pos0});
+    for (int j = 0; j < src_seg.rows; ++j) {
+      auto row = win.rows[static_cast<size_t>(src_seg.row_offset + j)];
+      row.seg = local_seg;
+      out.rows.push_back(row);
+    }
+    active += src_seg.rows;
+    pos_need = std::max(pos_need, src_seg.pos0 + src_seg.rows);
+  }
+  out.active_rows = active;
+  out.bucket_rows = coarse_tail ? coarse_step_bucket(active, step_cap) : active;
+  if (out.bucket_rows > out.active_rows) {
+    out.rows.resize(static_cast<size_t>(out.bucket_rows), BatchWindowRow{});
+  }
+  out.pos_need = std::max<int64_t>(pos_need, out.bucket_rows);
+  return out;
+}
 }  // namespace
 
 struct pp2::Handoff::Link {
@@ -218,12 +245,57 @@ void Model::pipeline_window(const BatchWindow &win) {
   pp_->prefix.clear();
   pp_->carry = {};
   pp_->preview = {};
+  input.in_prompt_ = false;
+  input.recorded_ = false;
+
+  // Two-Batch Overlap (TBO): split multi-slot continuous-decode windows into two balanced microbatches
+  // (mb0 on lane 0, mb1 on lane 1) so Stage 1 decodes mb0 while Stage 0 encodes and transfers mb1.
+  if (win.segments.size() >= 2 && cards_[0]->prefix_logits != nullptr) {
+    std::vector<int> seg_counts;
+    seg_counts.reserve(win.segments.size());
+    for (const auto &seg : win.segments) seg_counts.push_back(seg.rows);
+    const int split = pp2_split_window_segments(seg_counts.data(), static_cast<int>(seg_counts.size()));
+    const bool coarse_tail = win.has_masked_tail();
+    const BatchWindow mb0 = slice_batch_window(win, 0, static_cast<size_t>(split), coarse_tail, step_cap_);
+    const BatchWindow mb1 = slice_batch_window(win, static_cast<size_t>(split), win.segments.size(), coarse_tail, step_cap_);
+    Receiver dst[2];
+    for (int lane = 0; lane < 2; ++lane) {
+      head_->lane = lane;
+      for (int c = 0; c < nc_; ++c) dst[lane].data[c] = head_->res(c);
+    }
+    try {
+      input.head_->lane = 0;
+      input.run_window(mb0, true);
+      pp_->handoff[0].transfer(*pp_->handoff[0].link, dst[0], mb0.bucket_rows, cfg_.hidden);
+      pp2::overlap(
+          [&] {
+            input.head_->lane = 1;
+            input.run_window(mb1, true);
+            pp_->handoff[1].transfer(*pp_->handoff[1].link, dst[1], mb1.bucket_rows, cfg_.hidden);
+          },
+          [&] {
+            head_->lane = 0;
+            pp_->handoff[0].consume();
+            std::array<float *, pp2::ranks> prefix;
+            for (int c = 0; c < nc_; ++c) prefix[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
+            pp2::with_logits(*head_, prefix, [&] { run_window(mb0, true); });
+            pp_->prefix = head_->tokens(0, mb0.active_rows);
+          });
+      head_->lane = 1;
+      pp_->handoff[1].consume();
+      run_window(mb1, true);
+      recorded_ |= input.recorded_;
+    } catch (...) {
+      drain();
+      throw;
+    }
+    return;
+  }
+
   Receiver dst0;
   input.head_->lane = 0;
   head_->lane = 0;
   for (int c = 0; c < nc_; ++c) dst0.data[c] = head_->res(c);
-  input.in_prompt_ = false;
-  input.recorded_ = false;
   try {
     input.run_window(win, true);
     auto &handoff = pp_->handoff[0];

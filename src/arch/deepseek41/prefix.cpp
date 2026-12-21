@@ -12,8 +12,10 @@
 #include "xenithium/arch/deepseek41/prefix_cache.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <stdexcept>
 #include <vector>
 
@@ -47,6 +49,10 @@ struct Model::PrefixCache {
   Ds41KvPool pool;
   std::vector<int32_t *> pages_r2;  // per-card device page table for ratio-2 KV sources
   std::vector<int32_t *> pages_r1;  // per-card device page table for ratio-1 KV sources
+  int32_t *pin_r2 = nullptr;        // pinned host mirror for async ratio-2 page-table DMA
+  int32_t *pin_r1 = nullptr;        // pinned host mirror for async ratio-1 page-table DMA
+  std::array<sycl::event, kMaxCards> upload_ev{};
+  bool upload_pending = false;
   size_t state_bytes = 0;
   int snap_cap = 0;
   std::vector<SnapRec> snaps;
@@ -55,11 +61,115 @@ struct Model::PrefixCache {
   PrefixCache(Fabric &f, int cards) : fab(f), nc(cards), pages_r2(static_cast<size_t>(cards), nullptr),
                                       pages_r1(static_cast<size_t>(cards), nullptr) {}
 
+  void wait_uploads() {
+    if (!upload_pending) return;
+    for (int c = 0; c < nc; ++c) upload_ev[static_cast<size_t>(c)].wait_and_throw();
+    upload_pending = false;
+  }
+
   ~PrefixCache() {
+    if (upload_pending) {
+      for (int c = 0; c < nc; ++c) {
+        try { upload_ev[static_cast<size_t>(c)].wait(); } catch (...) {}
+      }
+      upload_pending = false;
+    }
+    if (pin_r2) fab.release(pin_r2);
+    if (pin_r1) fab.release(pin_r1);
     for (int32_t *p : pages_r2)
       if (p) fab.release(p);
     for (int32_t *p : pages_r1)
       if (p) fab.release(p);
+  }
+
+  static void restore_stage_state(Fabric &fab, const std::vector<std::unique_ptr<Card>> &cards, const Config &cfg,
+                                  k::CsaKvFmt kv_fmt, int nc, size_t state_bytes, int slot,
+                                  const uint8_t *src, size_t bytes) {
+    if (bytes != state_bytes) throw std::logic_error("deepseek41 prefix: snapshot state size mismatch");
+    const int ring_rows = cards[0]->win[static_cast<size_t>(cfg.first_layer)].ring_rows > 0
+                              ? cards[0]->win[static_cast<size_t>(cfg.first_layer)].ring_rows
+                              : k::kCsaRing;
+    const size_t win_data_bytes = k::csa_win_bytes(ring_rows, kv_fmt);
+    const size_t win_scale_elems = k::csa_win_scale_elems(ring_rows, kv_fmt);
+    const size_t win_scale_bytes = win_scale_elems * 2;
+    const size_t win_bf_elems = static_cast<size_t>(ring_rows) * k::kCsaLat;
+    const size_t open_elems = static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat;
+    // Fan out H2D restores across all cards in parallel (in-order queues order after prior work), then wait once.
+    for (int c = 0; c < nc; ++c) {
+      auto &q = fab.compute(static_cast<size_t>(c));
+      Card &K = *cards[static_cast<size_t>(c)];
+      size_t off = 0;
+      for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
+        const auto &w = K.win[static_cast<size_t>(l)];
+        if (kv_fmt == k::CsaKvFmt::bf16) {
+          q.memcpy(w.rows + static_cast<size_t>(slot) * win_bf_elems, src + off, win_data_bytes);
+          off += win_data_bytes;
+        } else {
+          q.memcpy(w.qdata + static_cast<size_t>(slot) * win_data_bytes, src + off, win_data_bytes);
+          off += win_data_bytes;
+          q.memcpy(w.qscale + static_cast<size_t>(slot) * win_scale_elems, src + off, win_scale_bytes);
+          off += win_scale_bytes;
+        }
+      }
+      for (int l : cfg.kv_sources) {
+        if (!cfg.owns(l) || cfg.ratios[static_cast<size_t>(l)] <= 1) continue;
+        const size_t n = open_elems * 4;
+        q.memcpy(K.kv[static_cast<size_t>(l)].open + static_cast<size_t>(slot) * open_elems, src + off, n);
+        off += n;
+      }
+    }
+    for (int c = 0; c < nc; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+  }
+
+  static void restore_stage_kv_ram(Fabric &fab, const std::vector<std::unique_ptr<Card>> &cards, const Config &cfg,
+                                   k::CsaKvFmt kv_fmt, int nc, const Ds41KvPool &pool, int slot, int64_t pos,
+                                   const uint8_t *src, size_t bytes) {
+    const size_t lat_pg_bytes = k::csa_page_lat_bytes(kv_fmt);
+    const size_t lat_s_elems = k::csa_page_scale_elems(kv_fmt);
+    const size_t lat_s_bytes = lat_s_elems * 2;
+    const size_t ik_pg_bytes = k::csa_page_ik_elems() * 2;
+    auto pages_for_layer = [&](int l) -> int {
+      const int ratio = cfg.ratios[static_cast<size_t>(l)];
+      return static_cast<int>((pos / ratio + k::kCsaPage - 1) / k::kCsaPage);
+    };
+    auto phys_page = [&](int l, int logical) -> int32_t {
+      const int ratio = cfg.ratios[static_cast<size_t>(l)];
+      if (pool.shared()) return ratio > 1 ? pool.page_r2(slot, logical) : pool.page_r1(slot, logical);
+      const k::CsaKv &kv = cards[0]->kv[static_cast<size_t>(l)];
+      const int sp = kv.slot_pages > 0 ? kv.slot_pages : (kv.max_rows / k::kCsaPage);
+      return static_cast<int32_t>(slot * sp + logical);
+    };
+    size_t total = 0;
+    for (int l : cfg.kv_sources) {
+      if (!cfg.owns(l)) continue;
+      total += static_cast<size_t>(pages_for_layer(l)) * (lat_pg_bytes + lat_s_bytes + ik_pg_bytes);
+    }
+    if (bytes != total) throw std::logic_error("deepseek41 prefix: RAM KV payload size mismatch");
+    for (int c = 0; c < nc; ++c) {
+      auto &q = fab.compute(static_cast<size_t>(c));
+      Card &K = *cards[static_cast<size_t>(c)];
+      size_t off = 0;
+      for (int l : cfg.kv_sources) {
+        if (!cfg.owns(l)) continue;
+        k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
+        const int np = pages_for_layer(l);
+        for (int p = 0; p < np; ++p) {
+          const size_t pp = static_cast<size_t>(phys_page(l, p));
+          if (kv_fmt == k::CsaKvFmt::bf16) {
+            q.memcpy(kv.lat + pp * k::csa_page_lat_elems(), src + off, lat_pg_bytes);
+            off += lat_pg_bytes;
+          } else {
+            q.memcpy(kv.lat_q + pp * lat_pg_bytes, src + off, lat_pg_bytes);
+            off += lat_pg_bytes;
+            q.memcpy(kv.lat_s + pp * lat_s_elems, src + off, lat_s_bytes);
+            off += lat_s_bytes;
+          }
+          q.memcpy(kv.ik + pp * k::csa_page_ik_elems(), src + off, ik_pg_bytes);
+          off += ik_pg_bytes;
+        }
+      }
+    }
+    for (int c = 0; c < nc; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
   }
 };
 
@@ -103,18 +213,28 @@ void Model::enable_prefix_cache(double host_gib) {
   pc->ram = RamPrefixArchive<PrefixCache::RamPayload>(256, std::max<size_t>(ram_budget, 64ull << 20));
 
   if (shared_cow) {
+    if (has_r2) {
+      const auto &tbl = pc->pool.r2().table();
+      pc->pin_r2 = static_cast<int32_t *>(fab_.alloc_host(std::max<size_t>(tbl.size() * 4, 64)));
+      if (!tbl.empty()) std::memcpy(pc->pin_r2, tbl.data(), tbl.size() * 4);
+    }
+    if (has_r1) {
+      const auto &tbl = pc->pool.r1().table();
+      pc->pin_r1 = static_cast<int32_t *>(fab_.alloc_host(std::max<size_t>(tbl.size() * 4, 64)));
+      if (!tbl.empty()) std::memcpy(pc->pin_r1, tbl.data(), tbl.size() * 4);
+    }
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       auto &q = fab_.compute(static_cast<size_t>(c));
       if (has_r2) {
         const auto &tbl = pc->pool.r2().table();
         pc->pages_r2[static_cast<size_t>(c)] = static_cast<int32_t *>(fab_.alloc(static_cast<size_t>(c), std::max<size_t>(tbl.size() * 4, 64)));
-        q.memcpy(pc->pages_r2[static_cast<size_t>(c)], tbl.data(), tbl.size() * 4).wait();
+        if (!tbl.empty()) q.memcpy(pc->pages_r2[static_cast<size_t>(c)], pc->pin_r2, tbl.size() * 4);
       }
       if (has_r1) {
         const auto &tbl = pc->pool.r1().table();
         pc->pages_r1[static_cast<size_t>(c)] = static_cast<int32_t *>(fab_.alloc(static_cast<size_t>(c), std::max<size_t>(tbl.size() * 4, 64)));
-        q.memcpy(pc->pages_r1[static_cast<size_t>(c)], tbl.data(), tbl.size() * 4).wait();
+        if (!tbl.empty()) q.memcpy(pc->pages_r1[static_cast<size_t>(c)], pc->pin_r1, tbl.size() * 4);
       }
       for (int l : cfg_.kv_sources) {
         if (!cfg_.owns(l)) continue;
@@ -122,6 +242,7 @@ void Model::enable_prefix_cache(double host_gib) {
                                                                                      : pc->pages_r1[static_cast<size_t>(c)];
       }
     }
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
     if (has_r2) pc->pool.r2().clear_dirty();
     if (has_r1) pc->pool.r1().clear_dirty();
   }
@@ -130,20 +251,32 @@ void Model::enable_prefix_cache(double host_gib) {
 
 void Model::prefix_upload_pages() {
   if (!prefix_ || !prefix_->pool.shared()) return;
-  if (prefix_->pool.has_r2() && prefix_->pool.r2().dirty()) {
-    const auto &tbl = prefix_->pool.r2().table();
-    const size_t lo = prefix_->pool.r2().dirty_lo(), hi = prefix_->pool.r2().dirty_hi();
-    for (int c = 0; c < nc_; ++c)
-      fab_.compute(static_cast<size_t>(c)).memcpy(prefix_->pages_r2[static_cast<size_t>(c)] + lo, tbl.data() + lo, (hi - lo) * 4).wait();
-    prefix_->pool.r2().clear_dirty();
+  const bool raw_d2 = prefix_->pool.has_r2() && prefix_->pool.r2().dirty();
+  const bool raw_d1 = prefix_->pool.has_r1() && prefix_->pool.r1().dirty();
+  if (!raw_d2 && !raw_d1) return;
+  const size_t lo2 = raw_d2 ? prefix_->pool.r2().dirty_lo() : 0;
+  const size_t hi2 = raw_d2 ? prefix_->pool.r2().dirty_hi() : 0;
+  const size_t lo1 = raw_d1 ? prefix_->pool.r1().dirty_lo() : 0;
+  const size_t hi1 = raw_d1 ? prefix_->pool.r1().dirty_hi() : 0;
+  const bool d2 = raw_d2 && hi2 > lo2;
+  const bool d1 = raw_d1 && hi1 > lo1;
+  if (d2 || d1) {
+    // Fence against any prior async pinned upload before updating the pinned host mirror.
+    prefix_->wait_uploads();
+    if (d2) std::memcpy(prefix_->pin_r2 + lo2, prefix_->pool.r2().table().data() + lo2, (hi2 - lo2) * 4);
+    if (d1) std::memcpy(prefix_->pin_r1 + lo1, prefix_->pool.r1().table().data() + lo1, (hi1 - lo1) * 4);
+    // Fan out non-blocking pinned H2D page-table updates across all cards on their in-order compute queues.
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      sycl::event ev;
+      if (d2) ev = q.memcpy(prefix_->pages_r2[static_cast<size_t>(c)] + lo2, prefix_->pin_r2 + lo2, (hi2 - lo2) * 4);
+      if (d1) ev = q.memcpy(prefix_->pages_r1[static_cast<size_t>(c)] + lo1, prefix_->pin_r1 + lo1, (hi1 - lo1) * 4);
+      prefix_->upload_ev[static_cast<size_t>(c)] = ev;
+    }
+    prefix_->upload_pending = true;
   }
-  if (prefix_->pool.has_r1() && prefix_->pool.r1().dirty()) {
-    const auto &tbl = prefix_->pool.r1().table();
-    const size_t lo = prefix_->pool.r1().dirty_lo(), hi = prefix_->pool.r1().dirty_hi();
-    for (int c = 0; c < nc_; ++c)
-      fab_.compute(static_cast<size_t>(c)).memcpy(prefix_->pages_r1[static_cast<size_t>(c)] + lo, tbl.data() + lo, (hi - lo) * 4).wait();
-    prefix_->pool.r1().clear_dirty();
-  }
+  if (raw_d2) prefix_->pool.r2().clear_dirty();
+  if (raw_d1) prefix_->pool.r1().clear_dirty();
 }
 
 void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save) {
@@ -161,7 +294,6 @@ void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool sa
 
   if (save) {
     auto &q = fab_.compute(0);
-    q.wait();
     const Card &K = *cards_[0];
     size_t off = 0;
     for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
@@ -183,38 +315,17 @@ void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool sa
       q.memcpy(buf.data() + off, K.kv[static_cast<size_t>(l)].open + static_cast<size_t>(slot) * open_elems, n);
       off += n;
     }
-    q.wait();
+    q.wait_and_throw();
   } else {
-    const size_t open_elems = static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat;
-    for (int c = 0; c < nc_; ++c) {
-      auto &q = fab_.compute(static_cast<size_t>(c));
-      q.wait();
-      Card &K = *cards_[static_cast<size_t>(c)];
-      size_t off = 0;
-      for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
-        const auto &w = K.win[static_cast<size_t>(l)];
-        if (kv_fmt_ == k::CsaKvFmt::bf16) {
-          q.memcpy(w.rows + static_cast<size_t>(slot) * win_bf_elems, buf.data() + off, win_data_bytes);
-          off += win_data_bytes;
-        } else {
-          q.memcpy(w.qdata + static_cast<size_t>(slot) * win_data_bytes, buf.data() + off, win_data_bytes);
-          off += win_data_bytes;
-          q.memcpy(w.qscale + static_cast<size_t>(slot) * win_scale_elems, buf.data() + off, win_scale_bytes);
-          off += win_scale_bytes;
-        }
-      }
-      for (int l : cfg_.kv_sources) {
-        if (!cfg_.owns(l) || cfg_.ratios[static_cast<size_t>(l)] <= 1) continue;
-        const size_t n = open_elems * 4;
-        q.memcpy(K.kv[static_cast<size_t>(l)].open + static_cast<size_t>(slot) * open_elems, buf.data() + off, n);
-        off += n;
-      }
-      q.wait();
-    }
+    PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, slot, buf.data(), buf.size());
   }
 }
 
 void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t> &buf, bool save) {
+  if (!save) {
+    PrefixCache::restore_stage_kv_ram(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->pool, slot, pos, buf.data(), buf.size());
+    return;
+  }
   const size_t lat_pg_bytes = k::csa_page_lat_bytes(kv_fmt_);
   const size_t lat_s_elems = k::csa_page_scale_elems(kv_fmt_);
   const size_t lat_s_bytes = lat_s_elems * 2;
@@ -236,61 +347,30 @@ void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t>
     if (!cfg_.owns(l)) continue;
     total += static_cast<size_t>(pages_for_layer(l)) * (lat_pg_bytes + lat_s_bytes + ik_pg_bytes);
   }
-  if (save) {
-    buf.resize(total);
-    auto &q = fab_.compute(0);
-    q.wait();
-    const Card &K = *cards_[0];
-    size_t off = 0;
-    for (int l : cfg_.kv_sources) {
-      if (!cfg_.owns(l)) continue;
-      const k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
-      const int np = pages_for_layer(l);
-      for (int p = 0; p < np; ++p) {
-        const size_t pp = static_cast<size_t>(phys_page(l, p));
-        if (kv_fmt_ == k::CsaKvFmt::bf16) {
-          q.memcpy(buf.data() + off, kv.lat + pp * k::csa_page_lat_elems(), lat_pg_bytes);
-          off += lat_pg_bytes;
-        } else {
-          q.memcpy(buf.data() + off, kv.lat_q + pp * lat_pg_bytes, lat_pg_bytes);
-          off += lat_pg_bytes;
-          q.memcpy(buf.data() + off, kv.lat_s + pp * lat_s_elems, lat_s_bytes);
-          off += lat_s_bytes;
-        }
-        q.memcpy(buf.data() + off, kv.ik + pp * k::csa_page_ik_elems(), ik_pg_bytes);
-        off += ik_pg_bytes;
+  buf.resize(total);
+  auto &q = fab_.compute(0);
+  const Card &K = *cards_[0];
+  size_t off = 0;
+  for (int l : cfg_.kv_sources) {
+    if (!cfg_.owns(l)) continue;
+    const k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
+    const int np = pages_for_layer(l);
+    for (int p = 0; p < np; ++p) {
+      const size_t pp = static_cast<size_t>(phys_page(l, p));
+      if (kv_fmt_ == k::CsaKvFmt::bf16) {
+        q.memcpy(buf.data() + off, kv.lat + pp * k::csa_page_lat_elems(), lat_pg_bytes);
+        off += lat_pg_bytes;
+      } else {
+        q.memcpy(buf.data() + off, kv.lat_q + pp * lat_pg_bytes, lat_pg_bytes);
+        off += lat_pg_bytes;
+        q.memcpy(buf.data() + off, kv.lat_s + pp * lat_s_elems, lat_s_bytes);
+        off += lat_s_bytes;
       }
-    }
-    q.wait();
-  } else {
-    if (buf.size() != total) throw std::logic_error("deepseek41 prefix: RAM KV payload size mismatch");
-    for (int c = 0; c < nc_; ++c) {
-      auto &q = fab_.compute(static_cast<size_t>(c));
-      q.wait();
-      Card &K = *cards_[static_cast<size_t>(c)];
-      size_t off = 0;
-      for (int l : cfg_.kv_sources) {
-        if (!cfg_.owns(l)) continue;
-        k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
-        const int np = pages_for_layer(l);
-        for (int p = 0; p < np; ++p) {
-          const size_t pp = static_cast<size_t>(phys_page(l, p));
-          if (kv_fmt_ == k::CsaKvFmt::bf16) {
-            q.memcpy(kv.lat + pp * k::csa_page_lat_elems(), buf.data() + off, lat_pg_bytes);
-            off += lat_pg_bytes;
-          } else {
-            q.memcpy(kv.lat_q + pp * lat_pg_bytes, buf.data() + off, lat_pg_bytes);
-            off += lat_pg_bytes;
-            q.memcpy(kv.lat_s + pp * lat_s_elems, buf.data() + off, lat_s_bytes);
-            off += lat_s_bytes;
-          }
-          q.memcpy(kv.ik + pp * k::csa_page_ik_elems(), buf.data() + off, ik_pg_bytes);
-          off += ik_pg_bytes;
-        }
-      }
-      q.wait();
+      q.memcpy(buf.data() + off, kv.ik + pp * k::csa_page_ik_elems(), ik_pg_bytes);
+      off += ik_pg_bytes;
     }
   }
+  q.wait_and_throw();
 }
 
 int64_t Model::kv_pool_tokens() const {
@@ -402,13 +482,15 @@ void Model::snap_restore(int slot, int id) {
   if (id < 0 || id >= static_cast<int>(prefix_->snaps.size()) || !prefix_->snaps[static_cast<size_t>(id)].used)
     throw std::invalid_argument("deepseek41 prefix: invalid snapshot id");
   PrefixCache::SnapRec &rec = prefix_->snaps[static_cast<size_t>(id)];
+  std::future<void> enc_fut;
   if (pp_) {
     pp_->carry = {};
     pp_->preview = {};
     pp_->prefix.clear();
-    pp_->encoder.snap_restore(slot, rec.enc_id);
+    enc_fut = std::async(std::launch::async, [this, slot, enc_id = rec.enc_id] { pp_->encoder.snap_restore(slot, enc_id); });
   }
-  prefix_copy_stage_state(slot, rec.state, false);
+  PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, slot, rec.state.data(), rec.state.size());
+  if (enc_fut.valid()) enc_fut.get();
   pos_[slot] = rec.pos;
   if (!pp_) seq_[slot] = rec.seq;
   if (slot == native_tree_slot_) native_tree_slot_ = -1;
@@ -422,21 +504,23 @@ void Model::snap_fork(int dst, int src, int id) {
   if (id < 0 || id >= static_cast<int>(prefix_->snaps.size()) || !prefix_->snaps[static_cast<size_t>(id)].used)
     throw std::invalid_argument("deepseek41 prefix: invalid snapshot id");
   PrefixCache::SnapRec &rec = prefix_->snaps[static_cast<size_t>(id)];
+  std::future<void> enc_fut;
   if (pp_) {
     pp_->carry = {};
     pp_->preview = {};
     pp_->prefix.clear();
-    pp_->encoder.snap_fork(dst, src, rec.enc_id);
+    enc_fut = std::async(std::launch::async, [this, dst, src, enc_id = rec.enc_id] { pp_->encoder.snap_fork(dst, src, enc_id); });
   }
   if (prefix_->pool.shared()) {
-    if (!prefix_->pool.share(dst, src, rec.pos))
+    if (!prefix_->pool.share(dst, src, rec.pos)) {
+      if (enc_fut.valid()) enc_fut.get();
       throw std::logic_error("deepseek41 prefix: CoW page share failed");
+    }
     prefix_upload_pages();
   } else {
-    // Tree mode preserves identity pages so copy_tree_state stays valid: copy compressed rows directly.
+    // Tree mode preserves identity pages so copy_tree_state stays valid: copy compressed rows across all cards in parallel.
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
-      q.wait();
       Card &K = *cards_[static_cast<size_t>(c)];
       for (int l : cfg_.kv_sources) {
         if (!cfg_.owns(l)) continue;
@@ -459,10 +543,10 @@ void Model::snap_fork(int dst, int src, int id) {
         q.memcpy(kv.ik + static_cast<size_t>(dst) * static_cast<size_t>(kv.max_rows) * ik_w,
                  kv.ik + static_cast<size_t>(src) * static_cast<size_t>(kv.max_rows) * ik_w, n * ik_w * 2);
       }
-      q.wait();
     }
   }
-  prefix_copy_stage_state(dst, rec.state, false);
+  PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, dst, rec.state.data(), rec.state.size());
+  if (enc_fut.valid()) enc_fut.get();
   pos_[dst] = rec.pos;
   if (!pp_) seq_[dst] = rec.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
@@ -496,10 +580,8 @@ bool Model::ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> toke
   PrefixCache::RamPayload pay;
   pay.pos = pos;
   pay.seq.assign(tokens.begin(), tokens.end());
-  if (pos == pos_[slot]) {
-    prefix_copy_stage_state(slot, pay.local.state, true);
-    if (pp_ && pp_->encoder.prefix_) pp_->encoder.prefix_copy_stage_state(slot, pay.enc.state, true);
-  } else {
+  const bool at_pos = (pos == pos_[slot]);
+  if (!at_pos) {
     // Slot decoded past `pos`: compressed KV pages [0, pos / ratio) are still intact in VRAM, while the
     // recurrent window + open-block state at `pos` comes from the matching snapshot captured at `pos`.
     const PrefixCache::SnapRec *match = nullptr;
@@ -525,8 +607,17 @@ bool Model::ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> toke
     if (pp_ && pp_->encoder.prefix_)
       pay.enc.state = pp_->encoder.prefix_->snaps[static_cast<size_t>(match->enc_id)].state;
   }
+  // Overlap Stage 0 (Socket 0) and Stage 1 (Socket 1) D2H copies concurrently on PP2.
+  std::future<void> enc_fut;
+  if (pp_ && pp_->encoder.prefix_) {
+    enc_fut = std::async(std::launch::async, [this, slot, pos, at_pos, &pay] {
+      if (at_pos) pp_->encoder.prefix_copy_stage_state(slot, pay.enc.state, true);
+      pp_->encoder.prefix_copy_stage_kv_ram(slot, pos, pay.enc.kv, true);
+    });
+  }
+  if (at_pos) prefix_copy_stage_state(slot, pay.local.state, true);
   prefix_copy_stage_kv_ram(slot, pos, pay.local.kv, true);
-  if (pp_ && pp_->encoder.prefix_) pp_->encoder.prefix_copy_stage_kv_ram(slot, pos, pay.enc.kv, true);
+  if (enc_fut.valid()) enc_fut.get();
   const size_t bytes = pay.local.state.size() + pay.local.kv.size() + pay.enc.state.size() + pay.enc.kv.size() +
                        pay.seq.size() * sizeof(int32_t);
   return prefix_->ram.save(tokens, std::move(pay), bytes);
@@ -542,22 +633,27 @@ void Model::ram_prefix_restore(int dst, int entry_id) {
   const auto *entry = prefix_->ram.get(entry_id);
   if (!entry) throw std::invalid_argument("deepseek41 prefix: invalid RAM archive entry");
   const auto &pay = entry->payload;
-  // Cast away const on local temporary copies to reuse bidirectional copy helper cleanly.
-  auto local_state = pay.local.state;
-  auto local_kv = pay.local.kv;
+  // Zero host-RAM copies: restore directly from const archived buffers and overlap PP2 stages concurrently.
+  std::future<void> enc_fut;
   if (pp_ && pp_->encoder.prefix_) {
     pp_->carry = {};
     pp_->preview = {};
     pp_->prefix.clear();
-    auto enc_state = pay.enc.state;
-    auto enc_kv = pay.enc.kv;
-    pp_->encoder.prefix_copy_stage_kv_ram(dst, pay.pos, enc_kv, false);
-    pp_->encoder.prefix_copy_stage_state(dst, enc_state, false);
-    pp_->encoder.pos_[dst] = pay.pos;
-    pp_->encoder.seq_[dst] = pay.seq;
+    enc_fut = std::async(std::launch::async, [this, dst, &pay] {
+      auto &enc = pp_->encoder;
+      PrefixCache::restore_stage_kv_ram(enc.fab_, enc.cards_, enc.cfg_, enc.kv_fmt_, enc.nc_, enc.prefix_->pool,
+                                        dst, pay.pos, pay.enc.kv.data(), pay.enc.kv.size());
+      PrefixCache::restore_stage_state(enc.fab_, enc.cards_, enc.cfg_, enc.kv_fmt_, enc.nc_, enc.prefix_->state_bytes,
+                                       dst, pay.enc.state.data(), pay.enc.state.size());
+      enc.pos_[dst] = pay.pos;
+      enc.seq_[dst] = pay.seq;
+    });
   }
-  prefix_copy_stage_kv_ram(dst, pay.pos, local_kv, false);
-  prefix_copy_stage_state(dst, local_state, false);
+  PrefixCache::restore_stage_kv_ram(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->pool,
+                                    dst, pay.pos, pay.local.kv.data(), pay.local.kv.size());
+  PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes,
+                                   dst, pay.local.state.data(), pay.local.state.size());
+  if (enc_fut.valid()) enc_fut.get();
   pos_[dst] = pay.pos;
   if (!pp_) seq_[dst] = pay.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
