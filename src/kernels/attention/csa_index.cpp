@@ -18,8 +18,9 @@ namespace xmx = esimd::xmx;
 using bf16 = csa_bf16;
 
 constexpr int kL = kCsaLat, kID = kCsaIdxDim, kIH = kCsaIdxHeads, kBS = kCsaBlock;
-constexpr int kStoreItems = 512;            // store work-group: one item per latent dim
+constexpr int kStoreWg = 16;                  // ESIMD store work-group: 16 threads x 32 latent dims / 8 ik rows
 constexpr int kDirectMax = 16384;           // rows a one-work-group select takes (topk_wg: counts < 32,768)
+constexpr int kSelectSmallBound = 4096;     // select uses L=256 WG for bound <= 4096, L=1024 above
 constexpr int kOpenRow = 2 * kL;            // floats per open entry: v | g
 
 struct SegW {
@@ -53,96 +54,106 @@ Role role_of(const CsaShape &s, int layer) {
 
 inline int phys_row(const int32_t *pages, int row) { return pages[row / kCsaPage] * kCsaPage + row % kCsaPage; }
 
-// ---- store: the compressor of a kv source (SIMT; one work-group of 512 items per row, one item per latent dim) -------
-// A ratio-2 row at an even position keeps its v | g in the open ring; a row that closes a block pools it (the first
-// member from the step's previous row when that row is in the step, else from the ring: no work-group reads an entry
-// that another one writes in this launch, because a step of <= 32 rows writes entries of blocks b0 + 1 .. b0 + 16 only),
-// normalises, makes the index key (sub-group s: outputs 4s .. 4s + 3, coalesced bf16 pairs) and stores both roped
-// values as bf16.
-class CsaStoreK;
+// ---- store: the compressor of a kv source (ESIMD; 16 threads/row x 32 dims, 128B/256B loads, 2.25 KB SLM) -------------
+class CsaStoreEsimdK;
 sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const SegW &sw,
                   const CsaIndexScratch &sc) {
   const float *yx = sc.yx, *cn = w.c_norm, *ikn = w.ik_norm, *rope = w.rope;
-  const uint32_t *wik = reinterpret_cast<const uint32_t *>(w.ik);  // bf16 pairs
+  const bf16 *wik = w.ik;
   bf16 *lat = kv.lat, *ikc = kv.ik;
   float *open = kv.open;
   const int32_t *pages0 = kv.pages, *rec = sw.rec;
   const int slot_pages = kv.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows, R = ro.ratio, xn = w.x.n, xg = ro.xg;
   const float eps = s.eps;
-  return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float, 1> cs(sycl::range<1>(kL), h);
-    sycl::local_accessor<float, 1> kr(sycl::range<1>(kID), h);
-    sycl::local_accessor<float, 1> ks(sycl::range<1>(kID), h);
-    h.parallel_for<CsaStoreK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kStoreItems, kStoreItems),
-                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-      const int r = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
-      const auto g = it.get_group();
-      const auto sg = it.get_sub_group();
-      const SegRow srw = seg_row(rec, rstride, seg_rows, r);
-      const int p = srw.pos;
-      const float *y = yx + static_cast<size_t>(r) * xn;
-      if (R == 2 && p % 2 == 0) {
-        float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + (p / 2) % kCsaOpen) * kOpenRow;
-        o[i] = y[i];
-        o[kL + i] = y[xg + i];
-      }
-      if ((p + 1) % R) return;  // the whole work-group: one row
-      float a;
-      if (R == 1) {
-        a = y[i];
+  constexpr uint32_t kRedOff = 0;                // 16 x 16 bytes = 256 B
+  constexpr uint32_t kCsOff = kStoreWg * 16;     // 512 floats = 2048 B
+  constexpr uint32_t kStoreSlm = kCsOff + kL * 4;
+  return q.parallel_for<CsaStoreEsimdK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kStoreWg, kStoreWg),
+                                        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<kStoreSlm>();
+    const int r = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
+    const int d0 = tid * 32;
+    const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+    const int p = srw.pos;
+    const float *y = yx + static_cast<size_t>(r) * xn;
+    if (R == 2 && p % 2 == 0) {
+      float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + (p / 2) % kCsaOpen) * kOpenRow;
+      esimd::block_store<float, 32>(o + d0, esimd::block_load<float, 32>(y + d0));
+      esimd::block_store<float, 32>(o + kL + d0, esimd::block_load<float, 32>(y + xg + d0));
+    }
+    if ((p + 1) % R) return;  // uniform across the work-group
+    esimd::simd<float, 32> a;
+    if (R == 1) {
+      a = esimd::block_load<float, 32>(y + d0);
+    } else {
+      esimd::simd<float, 32> v0, g0;
+      if (srw.j >= 1) {
+        const float *y0 = y - xn;
+        v0 = esimd::block_load<float, 32>(y0 + d0);
+        g0 = esimd::block_load<float, 32>(y0 + xg + d0);
       } else {
-        float v0, g0;
-        if (srw.j >= 1) {
-          const float *y0 = y - xn;
-          v0 = y0[i];
-          g0 = y0[xg + i];
-        } else {
-          const float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + ((p - 1) / 2) % kCsaOpen) * kOpenRow;
-          v0 = o[i];
-          g0 = o[kL + i];
-        }
-        const float v1 = y[i], g1 = y[xg + i];
-        const float mx = sycl::fmax(g0, g1);
-        const float e0 = sycl::exp(g0 - mx), e1 = sycl::exp(g1 - mx);
-        a = (e0 * v0 + e1 * v1) / (e0 + e1);
+        const float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + ((p - 1) / 2) % kCsaOpen) * kOpenRow;
+        v0 = esimd::block_load<float, 32>(o + d0);
+        g0 = esimd::block_load<float, 32>(o + kL + d0);
       }
-      const float ss = sycl::reduce_over_group(g, a * a, sycl::plus<float>());
-      cs[i] = a * sycl::rsqrt(ss / kL + eps) * cn[i];
-      sycl::group_barrier(g);
-      const int sgi = static_cast<int>(sg.get_group_linear_id()), ln = static_cast<int>(sg.get_local_linear_id());
+      const esimd::simd<float, 32> v1 = esimd::block_load<float, 32>(y + d0);
+      const esimd::simd<float, 32> g1 = esimd::block_load<float, 32>(y + xg + d0);
+      const esimd::simd<float, 32> mx = esimd::max<float>(g0, g1);
+      const esimd::simd<float, 32> e0 = esimd::exp(g0 - mx);
+      const esimd::simd<float, 32> e1 = esimd::exp(g1 - mx);
+      a = esimd::div_ieee(e0 * v0 + e1 * v1, e0 + e1);
+    }
+    esimd::simd<float, 4> s4(0.f);
+    s4[0] = esimd::reduce<float>(a * a, std::plus<>());
+    esimd::slm_block_store<float, 4>(kRedOff + static_cast<uint32_t>(tid * 16), s4);
+    esimd::barrier();
+    const float ss = esimd::reduce<float>(esimd::slm_block_load<float, 64>(kRedOff).template select<16, 4>(0), std::plus<>());
+    const float inv = esimd::div_ieee(1.f, esimd::sqrt_ieee(ss / static_cast<float>(kL) + eps));
+    esimd::simd<float, 32> csv = a * inv * esimd::block_load<float, 32>(cn + d0);
+    esimd::slm_block_store<float, 32>(kCsOff + static_cast<uint32_t>(d0 * 4), csv);
+    const int b = p / R;
+    const float *cr = rope + static_cast<size_t>(b * R) * kCsaRot;
+    const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
+    const size_t pr = static_cast<size_t>(phys_row(pages, b));
+    if (d0 >= kL - kCsaRot) {
+      const int m = (d0 - (kL - kCsaRot)) / 2;
+      const esimd::simd<float, 16> rc = esimd::block_load<float, 16>(cr + m);
+      const esimd::simd<float, 16> rs = esimd::block_load<float, 16>(cr + kCsaRot / 2 + m);
+      const esimd::simd<float, 16> x0 = csv.template select<16, 2>(0), x1 = csv.template select<16, 2>(1);
+      csv.template select<16, 2>(0) = x0 * rc - x1 * rs;
+      csv.template select<16, 2>(1) = x0 * rs + x1 * rc;
+    }
+    esimd::block_store<bf16, 32>(lat + pr * kL + d0, esimd::simd<bf16, 32>(csv));
+    esimd::barrier();  // unroped cs[512] visible in SLM for w.ik matvec
+
+    esimd::simd<float, 8> kr;
 #pragma unroll
-      for (int jj = 0; jj < kID / (kStoreItems / 16); ++jj) {
-        const int j = sgi * (kID / (kStoreItems / 16)) + jj;
-        const uint32_t *wr = wik + static_cast<size_t>(j) * (kL / 2);
-        float acc = 0.f;
+    for (int jj = 0; jj < 8; ++jj) {
+      const bf16 *wr = wik + static_cast<size_t>(tid * 8 + jj) * kL;
+      esimd::simd<float, 128> vsum(0.f);
 #pragma unroll
-        for (int t = 0; t < kL / 32; ++t) {
-          const int qd = ln + 16 * t;
-          const uint32_t w2 = wr[qd];
-          acc += sycl::bit_cast<float>(w2 << 16) * cs[2 * qd] + sycl::bit_cast<float>(w2 & 0xFFFF0000u) * cs[2 * qd + 1];
-        }
-        acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-        if (ln == 0) kr[j] = acc;
+      for (int c = 0; c < kL; c += 128) {
+        const esimd::simd<bf16, 128> wb = esimd::block_load<bf16, 128>(wr + c);
+        const esimd::simd<float, 128> cv = esimd::slm_block_load<float, 128>(kCsOff + static_cast<uint32_t>(c * 4));
+        vsum += esimd::simd<float, 128>(wb) * cv;
       }
-      sycl::group_barrier(g);
-      const float kv0 = i < kID ? kr[i] : 0.f;
-      const float kss = sycl::reduce_over_group(g, kv0 * kv0, sycl::plus<float>());
-      if (i < kID) ks[i] = kv0 * sycl::rsqrt(kss / kID + eps) * ikn[i];
-      sycl::group_barrier(g);
-      // rope at the block's first position, then bf16 stores (item i: latent dim i; index-key dim i for i < 128)
-      const int b = p / R;
-      const float *cr = rope + static_cast<size_t>(b * R) * kCsaRot;
-      const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
-      const size_t pr = static_cast<size_t>(phys_row(pages, b));
-      auto roped = [&](const float *v, int d, int r0) {  // dim d of a vector whose rotary dims start at r0
-        if (d < r0) return v[d];
-        const int m = (d - r0) / 2;
-        const float x0 = v[d & ~1], x1 = v[d | 1], c = cr[m], sn = cr[kCsaRot / 2 + m];
-        return (d & 1) ? x0 * sn + x1 * c : x0 * c - x1 * sn;
-      };
-      lat[pr * kL + i] = bf16(roped(&cs[0], i, kL - kCsaRot));
-      if (i < kID) ikc[pr * kID + i] = bf16(roped(&ks[0], i, kID - kCsaRot));
-    });
+      kr[jj] = esimd::reduce<float>(vsum, std::plus<>());
+    }
+    s4[0] = esimd::reduce<float>(kr * kr, std::plus<>());
+    esimd::slm_block_store<float, 4>(kRedOff + static_cast<uint32_t>(tid * 16), s4);
+    esimd::barrier();
+    const float kss = esimd::reduce<float>(esimd::slm_block_load<float, 64>(kRedOff).template select<16, 4>(0), std::plus<>());
+    const float kinv = esimd::div_ieee(1.f, esimd::sqrt_ieee(kss / static_cast<float>(kID) + eps));
+    esimd::simd<float, 8> ks = kr * kinv * esimd::block_load<float, 8>(ikn + tid * 8);
+    if (tid * 8 >= kID - kCsaRot) {
+      const int m = (tid * 8 - (kID - kCsaRot)) / 2;
+      const esimd::simd<float, 4> rc = esimd::block_load<float, 4>(cr + m);
+      const esimd::simd<float, 4> rs = esimd::block_load<float, 4>(cr + kCsaRot / 2 + m);
+      const esimd::simd<float, 4> x0 = ks.template select<4, 2>(0), x1 = ks.template select<4, 2>(1);
+      ks.template select<4, 2>(0) = x0 * rc - x1 * rs;
+      ks.template select<4, 2>(1) = x0 * rs + x1 * rc;
+    }
+    esimd::block_store<bf16, 8>(ikc + pr * kID + tid * 8, esimd::simd<bf16, 8>(ks));
   });
 }
 
@@ -394,12 +405,14 @@ sycl::event score_mt(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
 // the card at short context; at long context its extra reads of A cost more than the extra threads give, and score_mt
 // takes over. 1 row on Arc Pro B70, device us: 128-256 chunks score_fast<4> 7.1-7.7; 1024 chunks score_fast<4> 16.6,
 // score_mt 8.6; 4375 chunks score_mt 28.7.
-constexpr long kScoreNt4Max = 512;      // work-groups
+constexpr long kScoreNt4Max = 64;       // <= 64 chunks: score_fast<4> fills the card
+constexpr long kScoreMt4Max = 256;      // 65..256 chunks (e.g. R=1 2K-4K ctx): score_mt<4> fills 32 Xe cores & cuts yiq reads 4x
 constexpr long kScoreMtThreads = 2048;  // score_mt: the threads it aims at (8 per XVE at 128 GRF, 32 Xe cores)
 sycl::event score_any(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const CsaSel *cand,
                       const SegW &sw, int bound, const CsaIndexScratch &sc) {
   const long wg = static_cast<long>(rows) * ((bound + 15) / 16);
   if (wg <= kScoreNt4Max) return score_fast<4>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
+  if (wg <= kScoreMt4Max) return score_mt<4>(q, s, ro, rows, w, kv, cand, sw, bound, 1, sc);
   // MT tiles per thread for about kScoreMtThreads threads (8 per work-group)
   const int mt = static_cast<int>(std::min<long>(16, std::max<long>(1, (wg + kScoreMtThreads - 1) / kScoreMtThreads)));
   return score_mt<8>(q, s, ro, rows, w, kv, cand, sw, bound, mt, sc);
@@ -526,31 +539,29 @@ void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id
 
 inline uint64_t orand_part(uint32_t k) { return (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(~k); }
 
-// ---- select: one work-group of 1024 items per (row, job). Job rows: the top 512 of the row's scored rows (every one
-// when there are 512 or fewer), mapped to row ids. Job blocks (candidate source): the top cand_blocks blocks by their
-// best key, the newest block pinned above all. Both: exact, ties to the lowest index, ascending (topk_f).
+// ---- select: one work-group of L items (256 when bound <= 4096, else 1024) per (row, job). Sizes the SLM key
+// cache to min(device_cap, bound) instead of always allocating 64 KB. Exact, ties to the lowest index, ascending (topk_f).
+template <int L>
 class CsaSelectK;
-sycl::event select(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, bool do_rows, bool do_blocks, const CsaSel &out,
-                   const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
-  constexpr int L = topk::kSelItems;
+template <int L>
+sycl::event select_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, int bound, bool do_rows, bool do_blocks, const CsaSel &out,
+                          const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
   const uint32_t *keys0 = sc.score;
   const int32_t *rec = sw.rec;
   const int32_t *cblk = cand ? cand->blocks : nullptr, *cnb = cand ? cand->nblocks : nullptr;
   int32_t *ids = out.ids, *nids = out.n, *blk = out.blocks, *nblk = out.nblocks;
   const int rstride = sw.stride, seg_rows = sw.seg_rows, R = ro.ratio, stride = sc.score_stride, KB = s.cand_blocks, cbs = KB;
   const int jobs = (do_rows ? 1 : 0) + (do_blocks ? 1 : 0);
-  // The job's keys (rows: the score keys; blocks: the block maxima) go to SLM once when they fit, so that the radix
-  // passes read SLM (and a block key is not formed again from 8 keys in every pass). The same keys: the same selection.
   static const int slm_keys_host = [&] {
     const size_t lm = q.get_device().get_info<sycl::info::device::local_mem_size>();
     const long cap = (static_cast<long>(lm) - 8192) / 4;
     return static_cast<int>(std::max(0L, std::min(16384L, cap)));
   }();
-  const int slm_keys = slm_keys_host;  // a copy the kernel captures
+  const int slm_keys = std::min(slm_keys_host, std::max(0, bound));
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(768), h);  // topk_f: 3 x 256
     sycl::local_accessor<uint32_t, 1> sk(sycl::range<1>(std::max(1, slm_keys)), h);
-    h.parallel_for<CsaSelectK>(sycl::nd_range<1>(static_cast<size_t>(rows) * jobs * L, L), [=](sycl::nd_item<1> it) {
+    h.parallel_for<CsaSelectK<L>>(sycl::nd_range<1>(static_cast<size_t>(rows) * jobs * L, L), [=](sycl::nd_item<1> it) {
       const int g = static_cast<int>(it.get_group(0)), r = g / jobs, job = g % jobs, li = static_cast<int>(it.get_local_id(0));
       const bool rows_job = do_rows && job == 0;
       const SegRow srw = seg_row(rec, rstride, seg_rows, r);
@@ -598,6 +609,12 @@ sycl::event select(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, 
       }
     });
   });
+}
+
+sycl::event select(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, int bound, bool do_rows, bool do_blocks, const CsaSel &out,
+                   const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
+  if (bound <= kSelectSmallBound) return select_launch<256>(q, s, ro, rows, bound, do_rows, do_blocks, out, cand, sw, sc);
+  return select_launch<topk::kSelItems>(q, s, ro, rows, bound, do_rows, do_blocks, out, cand, sw, sc);
 }
 
 void check(const CsaShape &s, int layer, int rows, const Role &ro, const CsaIndexWeights &w, const CsaKv *kv, const CsaSel *sel,
@@ -650,17 +667,17 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
   // a row scores only when it can see more than 512 rows; below that bound its selection is every visible row
   const int nv_bound = step.pos_bound / ro.ratio;
   const bool scored = ro.idx && nv_bound > kCsaTopK;
-  if (ro.kv || scored) e.x = dense_gemm(q, rows, x, w.x, sc.yx);
+  if (ro.kv || scored) e.x = dense_gemm(q, rows, x, streamed(w.x), sc.yx);
   if (ro.kv) e.store = store(q, s, ro, rows, w, k, sw, sc);
   if (!ro.idx) return e;
   const CsaSel *cand = ro.cand_use ? &sel[s.cand_src] : nullptr;
   const int bound = ro.cand_use ? std::min(nv_bound, s.cand_blocks * kBS) : nv_bound;
   if (scored) {
-    e.iqb = dense_gemm(q, rows, qr, w.iqb, sc.yiq);
+    e.iqb = dense_gemm(q, rows, qr, streamed(w.iqb), sc.yiq);
     e.score = score_any(q, s, ro, rows, w, k, cand, sw, bound, sc);
   }
   const bool chunked = bound > kDirectMax;  // only full scoring reaches it (candidates <= 2048 x 8)
-  if (!chunked || ro.cand_src) e.select = select(q, s, ro, rows, !chunked, ro.cand_src, sel[layer], cand, sw, sc);
+  if (!chunked || ro.cand_src) e.select = select(q, s, ro, rows, bound, !chunked, ro.cand_src, sel[layer], cand, sw, sc);
   if (chunked) {
     QsaScratch qs;
     qs.cand_key = sc.cand_key;
