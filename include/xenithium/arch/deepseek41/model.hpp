@@ -318,7 +318,8 @@ class Model {
   Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder);
   struct Pipeline;
   std::unique_ptr<Pipeline> pp_;
-  void commit_native_tree_stage(int slot, int64_t p0, const int *path, int n);
+  void commit_native_tree_stage(int slot, int64_t p0, const int *path, int n, bool wait_cards = true,
+                                bool prepare_tier = true);
   NativeTreeMask native_tree_{}, native_tree_pending_{};
   int native_tree_slot_ = -1;
   int64_t native_tree_pos0_ = 0;

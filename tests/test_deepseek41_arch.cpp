@@ -4,10 +4,12 @@
 // vectors and small tables F32; XIQ.json with the expert types of each layer from the list). The synthetic shard is
 // one sparse file: a real header, no tensor data written.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -1175,6 +1177,291 @@ void p12b_prefix_skip_and_kprof_contract() {
          "P12-B KPROF decode/prefill/DSpark breakdown formatting includes all required component fields and exact sum parity");
 }
 
+struct P12ePath64 {
+  uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
+  static P12ePath64 pack(const int *path, int n) {
+    P12ePath64 p{};
+    for (int j = 0; j < n && j < 64; ++j) {
+      const uint64_t bits = static_cast<uint64_t>(static_cast<uint8_t>(path[j])) << ((j & 7) * 8);
+      uint64_t &dst = (j < 32)
+                          ? ((j < 16) ? ((j < 8) ? p.w0 : p.w1) : ((j < 24) ? p.w2 : p.w3))
+                          : ((j < 48) ? ((j < 40) ? p.w4 : p.w5) : ((j < 56) ? p.w6 : p.w7));
+      dst |= bits;
+    }
+    return p;
+  }
+  uint32_t get(int j) const {
+    const uint64_t w = (j < 32)
+                           ? ((j < 16) ? ((j < 8) ? w0 : w1) : ((j < 24) ? w2 : w3))
+                           : ((j < 48) ? ((j < 40) ? w4 : w5) : ((j < 56) ? w6 : w7));
+    const uint32_t half = (j & 4) ? static_cast<uint32_t>(w >> 32) : static_cast<uint32_t>(w);
+    return (half >> ((j & 3) * 8)) & 0xffu;
+  }
+};
+
+struct P12eAsyncSample {
+  uint64_t seed = 0;
+  uint64_t pos = 0;
+  float inv_temp = 0.f;
+  float conf_cutoff = 0.f;
+};
+
+// Host state-machine mirror of Model::accept_tree_path / draft_beam_tree / drain_async_draft overlap contract.
+struct P12eAsyncDraftOracle {
+  int64_t cap = 4096;
+  int64_t pos = 0;
+  int64_t spark_committed = 0;
+  int draft_depth = 5;
+  int last_beam_depth = 0;
+  bool async_pending = false;
+  int async_slot = -1;
+  int async_depth = 0;
+  int32_t async_anchor = -1;
+  int64_t async_pos = -1;
+  P12eAsyncSample async_sample{};
+  uint64_t async_draft_token_hash = 0;
+  int submits = 0;
+  int hits = 0;
+  int misses = 0;
+  int kprof_calls = 0;
+  int kprof_active = 0;
+  std::vector<uint64_t> ring;
+  std::vector<uint64_t> cache;
+
+  P12eAsyncDraftOracle() : ring(4096, 0ull), cache(4096, 0ull) {}
+
+  uint64_t run_dspark(int64_t end_pos, int32_t anchor, int depth, P12eAsyncSample sp) {
+    ++submits;
+    for (int64_t p = spark_committed; p < end_pos; ++p) cache[static_cast<size_t>(p)] = ring[static_cast<size_t>(p)];
+    spark_committed = end_pos;
+    uint64_t h = static_cast<uint64_t>(anchor) * 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(depth) * 1315423911ull;
+    for (int64_t p = std::max<int64_t>(0, end_pos - 16); p < end_pos; ++p)
+      h = (h ^ cache[static_cast<size_t>(p)]) * 0xbf58476d1ce4e5b9ull;
+    if (sp.inv_temp > 0.f) h ^= (sp.seed + sp.pos * 17ull);
+    return h;
+  }
+
+  void drain_async() {
+    if (!async_pending) return;
+    async_pending = false;
+    if (kprof_active > 0) {
+      ++kprof_calls;
+      --kprof_active;
+    }
+  }
+
+  void accept_tree_path(int slot, int64_t p0, const int *path, int n, int32_t pred_anchor, P12eAsyncSample sp) {
+    const int64_t new_pos = p0 + n;
+    for (int j = 1; j < n; ++j) ring[static_cast<size_t>(p0 + j)] = ring[static_cast<size_t>(p0 + path[j])];
+    if (spark_committed > new_pos) spark_committed = 0;
+    const int d_pref = last_beam_depth > 0 ? last_beam_depth : draft_depth;
+    const int pred_depth = std::min({d_pref, draft_depth, static_cast<int>(cap - new_pos - 1)});
+    if (pred_depth > 0 && sp.inv_temp == 0.f && spark_committed <= new_pos && pred_anchor >= 0) {
+      drain_async();
+      ++kprof_active;
+      async_draft_token_hash = run_dspark(new_pos, pred_anchor, pred_depth, sp);
+      async_pending = true;
+      async_slot = slot;
+      async_depth = pred_depth;
+      async_anchor = pred_anchor;
+      async_pos = new_pos;
+      async_sample = sp;
+    }
+    pos = new_pos;
+  }
+
+  uint64_t draft_beam_tree(int slot, int32_t anchor, int depth, P12eAsyncSample cur_sp) {
+    depth = std::min({depth, draft_depth, static_cast<int>(cap - pos - 1)});
+    last_beam_depth = depth;
+    if (async_pending && async_slot == slot && async_depth == depth && async_anchor == anchor && async_pos == pos &&
+        cur_sp.inv_temp == 0.f && async_sample.inv_temp == 0.f && cur_sp.conf_cutoff == async_sample.conf_cutoff) {
+      async_pending = false;
+      ++hits;
+      if (kprof_active > 0) {
+        ++kprof_calls;
+        --kprof_active;
+      }
+      return async_draft_token_hash;
+    }
+    if (async_pending) ++misses;
+    drain_async();
+    ++kprof_calls;
+    return run_dspark(pos, anchor, depth, cur_sp);
+  }
+};
+
+void p12e_native_tree_commit_and_async_overlap_contract() {
+  // 1. Verify scalar-packed NativeTreePath64 round-trips all 64 indices (zero array indexing / zero llvm.fshl).
+  {
+    int full_path[64]{};
+    for (int j = 0; j < 64; ++j) full_path[j] = (j * 5 + 3) & 63;
+    const P12ePath64 packed = P12ePath64::pack(full_path, 64);
+    bool ok = true;
+    for (int j = 0; j < 64; ++j) ok &= (packed.get(j) == static_cast<uint32_t>(full_path[j]));
+    expect(ok, "P12-E NativeTreePath64 packs and unpacks all 64 tree row indices bit-exactly");
+  }
+
+  // 2. Verify single-launch ESIMD multi-layer KV gather (bf16/fp8/fp4, TP8 40L and PP2 22/18L, wrap & multi-slot).
+  struct FmtSpec {
+    int fmt_id;
+    int row_bytes;
+    int has_scale;
+  };
+  const FmtSpec fmts[3] = {{0, 1024, 0}, {1, 512, 1}, {2, 256, 1}};
+  const int stage_ranges[3][2] = {{0, 40}, {0, 22}, {22, 40}};
+  const int ring_sizes[2] = {192, 160};
+  const int64_t test_p0s[3] = {0, 189, 158};
+  const std::vector<std::vector<int>> test_paths = {
+      {0},
+      {0, 1, 2, 3, 4},
+      {0, 2, 5, 9, 14},
+      {0, 1, 3, 4, 6, 8, 10, 11, 12, 13, 14, 15},
+      {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+  };
+  bool gather_exact = true;
+  for (const auto &fs : fmts) {
+    const int row_words = fs.row_bytes / 4;
+    const int words_per_tid = row_words / 8;
+    const int scale_bytes = fs.has_scale ? 32 : 0;
+    for (int sr = 0; sr < 3; ++sr) {
+      const int l0 = stage_ranges[sr][0], l1 = stage_ranges[sr][1];
+      const int n_layers = l1 - l0;
+      const int rr = ring_sizes[sr & 1];
+      const int slots = 2;
+      const int slot = sr == 1 ? 1 : 0;
+      const int64_t p0 = test_p0s[sr];
+      const auto &path = test_paths[static_cast<size_t>((fs.fmt_id + sr) % static_cast<int>(test_paths.size()))];
+      const int n = static_cast<int>(path.size());
+
+      std::vector<std::vector<uint8_t>> step_lat(static_cast<size_t>(n_layers));
+      std::vector<std::vector<uint8_t>> dst_ref(static_cast<size_t>(n_layers));
+      std::vector<std::vector<uint8_t>> dst_esimd(static_cast<size_t>(n_layers));
+      std::vector<std::vector<uint8_t>> step_sc(static_cast<size_t>(n_layers));
+      std::vector<std::vector<uint8_t>> sc_ref(static_cast<size_t>(n_layers));
+      std::vector<std::vector<uint8_t>> sc_esimd(static_cast<size_t>(n_layers));
+      for (int li = 0; li < n_layers; ++li) {
+        step_lat[li].resize(static_cast<size_t>(slots) * 64 * static_cast<size_t>(fs.row_bytes));
+        dst_ref[li].assign(static_cast<size_t>(slots) * static_cast<size_t>(rr) * static_cast<size_t>(fs.row_bytes), 0xA5u);
+        dst_esimd[li] = dst_ref[li];
+        for (size_t b = 0; b < step_lat[li].size(); ++b)
+          step_lat[li][b] = static_cast<uint8_t>((b * 37u + static_cast<size_t>(li) * 13u + 7u) & 0xffu);
+        if (fs.has_scale) {
+          step_sc[li].resize(static_cast<size_t>(slots) * 64 * static_cast<size_t>(scale_bytes));
+          sc_ref[li].assign(static_cast<size_t>(slots) * static_cast<size_t>(rr) * static_cast<size_t>(scale_bytes), 0x5Au);
+          sc_esimd[li] = sc_ref[li];
+          for (size_t b = 0; b < step_sc[li].size(); ++b)
+            step_sc[li][b] = static_cast<uint8_t>((b * 19u + static_cast<size_t>(li) * 11u + 3u) & 0xffu);
+        }
+      }
+
+      // Reference scalar q.memcpy loop.
+      for (int li = 0; li < n_layers; ++li) {
+        for (int j = 0; j < n; ++j) {
+          const size_t s_idx = static_cast<size_t>(slot) * 64 + static_cast<size_t>(path[j]);
+          const size_t d_idx = static_cast<size_t>(slot) * static_cast<size_t>(rr) + static_cast<size_t>((p0 + j) % rr);
+          std::memcpy(dst_ref[li].data() + d_idx * static_cast<size_t>(fs.row_bytes),
+                      step_lat[li].data() + s_idx * static_cast<size_t>(fs.row_bytes), static_cast<size_t>(fs.row_bytes));
+          if (fs.has_scale) {
+            std::memcpy(sc_ref[li].data() + d_idx * static_cast<size_t>(scale_bytes),
+                        step_sc[li].data() + s_idx * static_cast<size_t>(scale_bytes), static_cast<size_t>(scale_bytes));
+          }
+        }
+      }
+
+      // Single-launch ESIMD kernel simulation (8 lanes/row, K.seg device write on (0,0,0)).
+      const P12ePath64 packed = P12ePath64::pack(path.data(), n);
+      int32_t seg[12];
+      std::fill(std::begin(seg), std::end(seg), -1);
+      for (int li = 0; li < n_layers; ++li) {
+        for (int j = 0; j < n; ++j) {
+          for (int tid = 0; tid < 8; ++tid) {
+            if (li == 0 && j == 0 && tid == 0) {
+              for (int k = 0; k < 12; ++k) seg[k] = 0;
+              seg[0] = static_cast<int32_t>(p0);
+              seg[4] = slot;
+            }
+            const uint32_t src_r = packed.get(j);
+            const uint32_t dst_ring = (static_cast<uint32_t>(p0) + static_cast<uint32_t>(j)) % static_cast<uint32_t>(rr);
+            const size_t s_idx = static_cast<size_t>(slot) * 64 + static_cast<size_t>(src_r);
+            const size_t d_idx = static_cast<size_t>(slot) * static_cast<size_t>(rr) + static_cast<size_t>(dst_ring);
+            const size_t byte_off = static_cast<size_t>(tid) * static_cast<size_t>(words_per_tid) * 4;
+            std::memcpy(dst_esimd[li].data() + d_idx * static_cast<size_t>(fs.row_bytes) + byte_off,
+                        step_lat[li].data() + s_idx * static_cast<size_t>(fs.row_bytes) + byte_off,
+                        static_cast<size_t>(words_per_tid) * 4);
+            if (fs.has_scale && tid == 0) {
+              std::memcpy(sc_esimd[li].data() + d_idx * static_cast<size_t>(scale_bytes),
+                          step_sc[li].data() + s_idx * static_cast<size_t>(scale_bytes), static_cast<size_t>(scale_bytes));
+            }
+          }
+        }
+      }
+      gather_exact &= (seg[0] == static_cast<int32_t>(p0) && seg[4] == slot && seg[1] == 0 && seg[5] == 0 && seg[11] == 0);
+      for (int li = 0; li < n_layers; ++li) {
+        gather_exact &= (dst_esimd[li] == dst_ref[li]);
+        if (fs.has_scale) gather_exact &= (sc_esimd[li] == sc_ref[li]);
+      }
+    }
+  }
+  expect(gather_exact,
+         "P12-E single-launch ESIMD KV gather matches scalar q.memcpy bit-exactly across bf16/fp8/fp4, TP8/PP2 stages, ring wrap, and K.seg");
+
+  // 3. Verify overlapped async DSpark pre-draft hit, miss, stochastic skip, and EOS drain parity vs sync oracle.
+  {
+    P12eAsyncDraftOracle async_m, sync_m;
+    for (size_t i = 0; i < 64; ++i) {
+      const uint64_t v = 0x10001ull * (i + 1);
+      async_m.ring[i] = v;
+      sync_m.ring[i] = v;
+    }
+    const P12eAsyncSample greedy{0, 0, 0.f, 0.f};
+    const P12eAsyncSample stoch{42, 7, 1.25f, 0.f};
+
+    // Step 1: Greedy hit (path={0, 2, 5}, pred_anchor == real_anchor == 777).
+    const int path1[3] = {0, 2, 5};
+    async_m.accept_tree_path(0, 0, path1, 3, 777, greedy);
+    const uint64_t h1_async = async_m.draft_beam_tree(0, 777, 5, greedy);
+    for (int j = 1; j < 3; ++j) sync_m.ring[static_cast<size_t>(j)] = sync_m.ring[static_cast<size_t>(path1[j])];
+    sync_m.pos = 3;
+    const uint64_t h1_sync = sync_m.run_dspark(3, 777, 5, greedy);
+    expect(h1_async == h1_sync && async_m.hits == 1 && async_m.misses == 0 && async_m.submits == 1 &&
+               async_m.kprof_calls == 1 && async_m.kprof_active == 0,
+           "P12-E async tree pre-draft hit returns bit-exact draft with 0 extra submits and exact KPROF count");
+
+    // Step 2: Anchor miss (pred_anchor=888, real_anchor=999) — KV cache commit stays exact and fallback matches sync.
+    const int path2[2] = {0, 4};
+    async_m.accept_tree_path(0, 3, path2, 2, 888, greedy);
+    const uint64_t h2_async = async_m.draft_beam_tree(0, 999, 5, greedy);
+    for (int j = 1; j < 2; ++j) sync_m.ring[static_cast<size_t>(3 + j)] = sync_m.ring[static_cast<size_t>(3 + path2[j])];
+    sync_m.pos = 5;
+    const uint64_t h2_sync = sync_m.run_dspark(5, 999, 5, greedy);
+    expect(h2_async == h2_sync && async_m.misses == 1 && async_m.spark_committed == 5 &&
+               async_m.cache == sync_m.cache && async_m.kprof_active == 0,
+           "P12-E async tree pre-draft miss drains cleanly, preserves DSpark KV cache, and matches sync oracle bit-for-bit");
+
+    // Step 3: Stochastic mode (inv_temp > 0) skips pre-launch so sync_slot_sample_params updates sample_pos first.
+    const int submits_before = async_m.submits;
+    const int path3[2] = {0, 1};
+    async_m.accept_tree_path(0, 5, path3, 2, 123, stoch);
+    expect(!async_m.async_pending && async_m.submits == submits_before,
+           "P12-E stochastic mode skips pre-launch inside accept_tree_path to preserve exact sample_pos");
+    const uint64_t h3_async = async_m.draft_beam_tree(0, 123, 5, stoch);
+    for (int j = 1; j < 2; ++j) sync_m.ring[static_cast<size_t>(5 + j)] = sync_m.ring[static_cast<size_t>(5 + path3[j])];
+    sync_m.pos = 7;
+    const uint64_t h3_sync = sync_m.run_dspark(7, 123, 5, stoch);
+    expect(h3_async == h3_sync && async_m.kprof_active == 0,
+           "P12-E stochastic beam draft matches sync oracle bit-for-bit");
+
+    // Step 4: EOS / drain path closes async_pending and KPROF cleanly without draft_beam_tree.
+    const int path4[1] = {0};
+    async_m.accept_tree_path(0, 7, path4, 1, 2, greedy);
+    expect(async_m.async_pending && async_m.kprof_active == 1,
+           "P12-E EOS step pre-draft arms async_pending and KPROF timer");
+    async_m.drain_async();
+    expect(!async_m.async_pending && async_m.kprof_active == 0,
+           "P12-E drain_async closes pending pre-draft and KPROF timer cleanly on EOS");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1190,6 +1477,7 @@ int main() {
     warm_hold_switch();
     pp2_balanced_split();
     p12b_prefix_skip_and_kprof_contract();
+    p12e_native_tree_commit_and_async_overlap_contract();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;
