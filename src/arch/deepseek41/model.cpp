@@ -862,6 +862,8 @@ void Model::begin_sequence(int slot) {
   }
   seq_[slot].clear();
   pos_[slot] = 0;
+  prompt_end_[slot] = 0;
+  prompt_skipped_[slot] = false;
 }
 
 void Model::kv_tier_prepare_write(int slot, int64_t pos0, int64_t tokens) {
@@ -934,8 +936,10 @@ int Model::verify_rows_cap(int width) const {
 }
 
 void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot) {
-  const int max_rps = std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
-                               tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0);
+  const int max_rps = draft_depth()
+                          ? std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
+                                     tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0)
+                          : std::min(step_cap_, 32);
   if (slots.empty() || slots.size() > size_t(slots_) || rows_per_slot < 1 ||
       rows_per_slot > max_rps || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
     throw std::invalid_argument("DSpark: invalid verification batch");
@@ -963,8 +967,10 @@ void Model::verify_window(const BatchWindow &win) {
     if (win.segments.size() == 1) return step(toks, win.active_rows, win.segments[0].slot);
     if (win.is_uniform()) {
       const int rps = win.segments[0].rows;
-      const int max_rps = std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
-                                   tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0);
+      const int max_rps = draft_depth()
+                              ? std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
+                                         tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0)
+                              : std::min(step_cap_, 32);
       if (rps <= max_rps && win.active_rows <= verify_rows_cap(rps)) {
         std::vector<int> slots;
         slots.reserve(win.segments.size());
@@ -1879,23 +1885,25 @@ std::vector<DraftRow> Model::take_draft_async(const std::vector<int> &slots, int
 }
 
 void Model::discard_suffix(int rows, int slot) {
-  const int max_discard = std::max(draft_depth() + 1 + (tree_enabled() ? 2 : 0),
-                                   tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0);
-  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > max_discard || rows > pos_[slot])
+  const int max_discard = draft_depth()
+                              ? std::max(draft_depth() + 1 + (tree_enabled() ? 2 : 0),
+                                         tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0)
+                              : std::min(step_cap_, 32);
+  if (slot < 0 || slot >= slots_ || rows < 0 || rows > max_discard || rows > pos_[slot])
     throw std::invalid_argument("DSpark: invalid suffix");
   // CSA's window has 32 spare rows, and the compressor keeps 32 even
-  // positions. A verify writes at most seven rows, so no retained row is
+  // positions. A verify writes at most 32 rows, so no retained row is
   // overwritten. Future compressed rows are hidden by position until reuse.
   if (pp_) {
     pp2::rollback(rows, pp_->encoder.pos_[slot], pos_[slot], pp_->encoder.seq_[slot]);
     // A length limit can shorten the predicted greedy prefix. Rebuild
     // that slot's draft ring from taps if the engine keeps it alive.
-    if (head_->spark && head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
+    if (head_ && head_->spark && head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
     return;
   }
   pos_[slot] -= rows;
   seq_[slot].resize(static_cast<size_t>(pos_[slot]));
-  if (head_->spark && head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
+  if (head_ && head_->spark && head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
 }
 
 // ---- reads after a step ----------------------------------------------------------------------------------------------

@@ -173,6 +173,8 @@ class Model {
 
   // A fresh sequence on the slot: position 0, no tokens (the attention states are rewritten as the positions come).
   void begin_sequence(int slot = 0);
+  // Full prompt length for multi-chunk prefill (BatchEngine::place): enables PromptSkipPlan across chunks.
+  void note_prompt(int slot, int64_t total, int64_t restored);
   // After a step or prompt call threw on a CPU-pool timeout (the server's request then ends with an error): waits for the
   // cards' queues and for each pool to answer the card's last request (the late job writes y and done; no step reads them
   // after this wait), clears the group serve and the mailboxes' timeouts words, then begin_sequence on every slot. false = it cannot
@@ -380,6 +382,8 @@ class Model {
   int nc_ = 2;
   int slots_ = 1;
   int64_t cap_ = 0, pos_[kMaxSlots] = {};  // pos_[slot]: the sequence's next position
+  int64_t prompt_end_[kMaxSlots] = {};     // noted full prompt end per slot for multi-chunk PromptSkipPlan
+  bool prompt_skipped_[kMaxSlots] = {};    // true while upper layers were skipped on an interior prefill chunk
   int step_cap_ = 32;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;

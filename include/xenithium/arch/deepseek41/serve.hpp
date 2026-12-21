@@ -294,6 +294,10 @@ class StepAdapter final : public core::StepModel {
     // enable arbitrary zero-pad per-slot BatchWindow (#49) only when M provides verify_window().
     if (sequences == 0 && spark_.limit() > 0 && spark_.supports_verify_window() && spark_.varlen_het())
       return {RowClasses{0, 0, 0}};
+    if constexpr (kDraft) {
+      if (sequences == -1 && spark_.limit() == 0 && m_.step_rows_cap() >= 2)
+        return {RowClasses{std::min(m_.step_rows_cap(), 32), 0, 0}};
+    }
     return {};
   }
   int layout_depth(int sequences) const override {
@@ -320,14 +324,14 @@ class StepAdapter final : public core::StepModel {
   double spec_cost(int sequences, int rows) const override {
     if (spark_.limit() <= 0 || sequences < 1 || rows < 1) return 0.0;
     const int total = sequences * rows;
-    const int eff = spark_.coarse_buckets_enabled()
+    const int eff = (spark_.coarse_buckets_enabled() && sequences > 1)
                         ? coarse_step_bucket(total, std::max(total, m_.step_rows_cap()))
                         : total;
     return spark_.cost_model().predict_ms(eff);
   }
   double spec_cost_rows(int sequences, int rows, bool drafting) const override {
     if (spark_.limit() <= 0 || sequences < 1 || rows < sequences) return 0.0;
-    const int eff = spark_.coarse_buckets_enabled()
+    const int eff = (spark_.coarse_buckets_enabled() && sequences > 1)
                         ? coarse_step_bucket(rows, std::max(rows, m_.step_rows_cap()))
                         : rows;
     return spark_.cost_model().predict_ms(eff) + (drafting ? spark_.draft_ms_est() : 0.0);
@@ -536,6 +540,11 @@ class StepAdapter final : public core::StepModel {
     if (on_begin_) on_begin_();
     if constexpr (kMulti) m_.begin_sequence(slot);
     else m_.begin_sequence();
+  }
+  void note_prompt(int slot, int64_t total, int64_t restored) override {
+    check_slot(slot);
+    if constexpr (requires { m_.note_prompt(slot, total, restored); })
+      m_.note_prompt(slot, total, restored);
   }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
     (void)next;

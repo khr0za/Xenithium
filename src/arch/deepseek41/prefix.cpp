@@ -512,6 +512,7 @@ uint64_t Model::snap_host_bytes() const {
 int Model::snap_save(int slot) {
   if (!prefix_ || prefix_->snap_cap <= 0) return -1;
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 prefix: invalid slot");
+  if (prompt_skipped_[slot]) return -2;
   int id = -1;
   for (size_t i = 0; i < prefix_->snaps.size() && id < 0; ++i)
     if (!prefix_->snaps[i].used) id = static_cast<int>(i);
@@ -563,6 +564,8 @@ void Model::snap_restore(int slot, int id) {
   PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, slot, rec.state.data(), rec.state.size());
   if (enc_fut.valid()) enc_fut.get();
   pos_[slot] = rec.pos;
+  prompt_end_[slot] = 0;
+  prompt_skipped_[slot] = false;
   if (!pp_) seq_[slot] = rec.seq;
   if (slot == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
@@ -623,6 +626,8 @@ void Model::snap_fork(int dst, int src, int id) {
   PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, dst, rec.state.data(), rec.state.size());
   if (enc_fut.valid()) enc_fut.get();
   pos_[dst] = rec.pos;
+  prompt_end_[dst] = 0;
+  prompt_skipped_[dst] = false;
   if (!pp_) seq_[dst] = rec.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
@@ -631,7 +636,7 @@ void Model::snap_fork(int dst, int src, int id) {
 
 bool Model::snap_live(int slot) const {
   if (!prefix_ || slot < 0 || slot >= slots_) return false;
-  return pos_[slot] > 0;
+  return pos_[slot] > 0 && !prompt_skipped_[slot];
 }
 
 void Model::resume_sequence(int slot) {
@@ -656,6 +661,7 @@ bool Model::ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> toke
   pay.pos = pos;
   pay.seq.assign(tokens.begin(), tokens.end());
   const bool at_pos = (pos == pos_[slot]);
+  if (at_pos && prompt_skipped_[slot]) return false;
   if (!at_pos) {
     // Slot decoded past `pos`: compressed KV pages [0, pos / ratio) are still intact in VRAM, while the
     // recurrent window + open-block state at `pos` comes from the matching snapshot captured at `pos`.
@@ -721,6 +727,8 @@ void Model::ram_prefix_restore(int dst, int entry_id) {
       PrefixCache::restore_stage_state(enc.fab_, enc.cards_, enc.cfg_, enc.kv_fmt_, enc.nc_, enc.prefix_->state_bytes,
                                        dst, pay.enc.state.data(), pay.enc.state.size());
       enc.pos_[dst] = pay.pos;
+      enc.prompt_end_[dst] = 0;
+      enc.prompt_skipped_[dst] = false;
       enc.seq_[dst] = pay.seq;
     });
   }
@@ -730,6 +738,8 @@ void Model::ram_prefix_restore(int dst, int entry_id) {
                                    dst, pay.local.state.data(), pay.local.state.size());
   if (enc_fut.valid()) enc_fut.get();
   pos_[dst] = pay.pos;
+  prompt_end_[dst] = 0;
+  prompt_skipped_[dst] = false;
   if (!pp_) seq_[dst] = pay.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();

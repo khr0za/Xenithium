@@ -1607,7 +1607,7 @@ class DSparkSchedule {
   }
 
   void verify(const std::vector<SpecSeg> &segs) {
-    if (segs.empty() || !depth(1)) throw std::invalid_argument("DSpark requires a nonempty batch");
+    if (segs.empty()) throw std::invalid_argument("DSpark requires a nonempty batch");
     drain_async_predraft();
     verified_.clear();
     last_windows_.clear();
@@ -1618,12 +1618,14 @@ class DSparkSchedule {
     if (slots_.size() > 64) seen_wide.assign(slots_.size(), 0);
     bool host = false;
     const int k = depth(int(segs.size()));
-    const bool unpad_b1 = segs.size() == 1 && varlen_b1();
-    const bool zero_pad_het = kVerifyWindow && segs.size() > 1 && varlen_het();
+    const bool draftless = depth(1) == 0;
+    const bool unpad_b1 = segs.size() == 1 && (draftless || varlen_b1());
+    const bool zero_pad_het = kVerifyWindow && segs.size() > 1 && (draftless || varlen_het());
     const bool use_window = kVerifyWindow && (unpad_b1 || zero_pad_het);
+    const int seg_cap = draftless ? m_.step_rows_cap() : max_width();
     int bucket = (!unpad_b1 && !zero_pad_het && opt_.lookup) ? 1 + k : 1;
     for (const auto &s : segs) {
-      if (s.slot < 0 || size_t(s.slot) >= slots_.size() || !s.tokens || s.rows < 1 || s.rows > max_width())
+      if (s.slot < 0 || size_t(s.slot) >= slots_.size() || !s.tokens || s.rows < 1 || s.rows > seg_cap)
         throw std::invalid_argument("DSpark invalid verify segment");
       const bool dup = slots_.size() <= 64 ? ((seen >> static_cast<unsigned>(s.slot)) & 1ull) != 0ull
                                            : seen_wide[static_cast<size_t>(s.slot)] != 0;
@@ -1709,7 +1711,7 @@ class DSparkSchedule {
     if (unpad_b1 || zero_pad_het) {
       last_windows_ = pack_batch_windows(
           segs, [this](int sl) { return m_.position(sl); }, int(slots_.size()), m_.capacity(),
-          m_.step_rows_cap(), coarse_buckets_enabled());
+          m_.step_rows_cap(), coarse_buckets_enabled() && segs.size() > 1);
     }
     if constexpr (kVerifyWindow) {
       if (use_window) {
@@ -1960,7 +1962,7 @@ class DSparkSchedule {
       slots_[s.slot].requested = 0;
       slots_[s.slot].confidence.clear();
       slots_[s.slot].parents.clear();
-      if (p.depth <= 0) continue;  // finished or the engine supplied lookup drafts
+      if (p.depth <= 0 || depth(1) <= 0) continue;  // finished, draftless, or the engine supplied lookup drafts
       selected.push_back(int(i));
       slots.push_back(s.slot);
       anchors.push_back(p.next[p.n - 1]);
@@ -2196,7 +2198,7 @@ class DSparkSchedule {
       std::vector<float> logits;
       for (const auto &win : last_windows_) {
         if constexpr (requires { m_.preview_verify(0, 0.f, std::vector<int>{}, 1); }) {
-          if (single_ && !host && win.segments.size() > 1 && !win.has_masked_tail() && win.is_uniform()) {
+          if (depth(1) > 0 && single_ && !host && win.segments.size() > 1 && !win.has_masked_tail() && win.is_uniform()) {
             std::vector<int> lengths;
             int requested = 0;
             for (const auto &s : verified_) {
@@ -2259,7 +2261,7 @@ class DSparkSchedule {
       }
       const int n = int(input.size());
       if constexpr (requires { m_.preview_verify(0, 0.f, std::vector<int>{}, 1); }) {
-        if (single_ && !host && slots.size() > 1) {
+        if (depth(1) > 0 && single_ && !host && slots.size() > 1) {
           std::vector<int> lengths;
           int requested = 0;
           for (const auto &s : verified_) {

@@ -2054,16 +2054,33 @@ void Model::stream_layer(int m, int n) {
   }
 }
 
+void Model::note_prompt(int slot, int64_t total, int64_t restored) {
+  (void)restored;
+  if (slot < 0 || slot >= slots_) return;
+  const int64_t end = total > 0 ? std::min(total, cap_) : 0;
+  prompt_end_[slot] = (end > pos_[slot]) ? end : 0;
+  prompt_skipped_[slot] = false;
+  if (pp_) pp_->encoder.note_prompt(slot, total, restored);
+}
+
 void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (n < 1) throw std::invalid_argument("deepseek41 model: prompt of 0 tokens");
   if (slot < 0 || slot >= slots_ || pos_[slot] + n > cap_) throw std::invalid_argument("deepseek41 model: invalid prompt slot or length");
   in_prompt_ = true;  // its 1-row steps are not decode steps (XEN_DS_WARM_STOP_DECODE)
   if (experts_) experts_->scan(true);  // the direct cache: the prompt's reads do not evict the decode experts
   struct InPrompt {
-    bool &f;
-    ~InPrompt() { f = false; }
-  } in_prompt{in_prompt_};
-  PromptScope pscope(this, pos_[slot] + n);
+    Model &m;
+    int slot;
+    ~InPrompt() {
+      m.in_prompt_ = false;
+      if (m.prompt_end_[slot] > 0 && m.pos_[slot] >= m.prompt_end_[slot]) {
+        m.prompt_end_[slot] = 0;
+        m.prompt_skipped_[slot] = false;
+      }
+    }
+  } in_prompt{*this, slot};
+  const int64_t noted = prompt_end_[slot] > pos_[slot] ? prompt_end_[slot] : 0;
+  PromptScope pscope(this, std::max(pos_[slot] + n, noted));
   if (pp_ && group_rows_) return pipeline_groups(tokens, n, all_heads, each, slot);
   if (pp_) return pipeline_step(tokens, n, &slot, false, true, all_heads, each);
   if (group_) {
@@ -2086,7 +2103,8 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
 
 void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (!group_) throw std::logic_error("deepseek41 model: prefill_group without the prompt group pass");
-  PromptScope pscope(this, pos_[slot] + n);
+  const int64_t noted = (slot >= 0 && slot < slots_ && prompt_end_[slot] > pos_[slot]) ? prompt_end_[slot] : 0;
+  PromptScope pscope(this, std::max((slot >= 0 && slot < slots_ ? pos_[slot] : 0) + n, noted));
   if (pp_) {
     if (n < 1 || n > group_rows_) throw std::invalid_argument("deepseek41 PP2: invalid group length");
     return pipeline_groups(tokens, n, all_heads, each, slot);
@@ -2275,7 +2293,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   int last_state_layer = -1;
   for (int kv_l : cfg_.kv_sources) last_state_layer = std::max(last_state_layer, kv_l);
   for (int eng_l : cfg_.engram.layers) last_state_layer = std::max(last_state_layer, eng_l);
-  const int64_t prompt_end = active_prompt_end(this, project ? pos0 + n : 0);
+  const int64_t noted_end = prompt_end_[slot] > pos0 ? prompt_end_[slot] : 0;
+  const int64_t fallback_end = noted_end > 0 ? noted_end : (project ? pos0 + n : 0);
+  const int64_t prompt_end = std::max(active_prompt_end(this, fallback_end), noted_end);
   const int spark_tail = (head_->spark || dspark_) ? DSpark::feature_rows : 0;
   const PromptSkipPlan skip = PromptSkipPlan::make(
       cfg_.layers, last_state_layer, cfg_.window, prompt_end, all_heads, cfg_.owns(cfg_.layers - 1), spark_tail);
@@ -2788,19 +2808,19 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   }
   // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post (as submit_step)
   const auto th = std::chrono::steady_clock::now();
+  const bool skip_head = !project || (!all_heads && skip_used_parallel && pos0 + n < prompt_end);
   if (!cfg_.owns(cfg_.layers - 1)) {
     // Stage 0 hands off every row after F19. Its queued peer copies
     // fence these writes before the next group reuses the pinned inputs.
     hs.rows_cap = n;
     for (int c = 0; c < nc_; ++c)
       k::mhc_post(fab_.compute(c), hs, n, res_of(c, 0), y_of(c, 0), mix_of(c, 0));
-  } else if (!project) {
-    // No vocab or pick for an interior group. Retire its input buffers.
+  } else if (skip_head) {
+    // No vocab or pick for an interior group or Prompt-Skip interior chunk. Retire its input buffers.
     if (check_queues(false)) wire_check("intermediate prompt group");
     for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
     cpu_timeout_check();
-  }
-  if (project && !all_heads && skip_used_parallel) {
+  } else if (!all_heads && skip_used_parallel) {
     // Layer-20 Prompt-Skip computed the final layer's attention and FFN for the final token (row n - 1) only.
     const size_t last_r = static_cast<size_t>(n - 1);
     std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
@@ -2818,7 +2838,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     if (e) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
     if (each) each(n - 1, 1);
   } else {
-    for (int ch = all_heads ? 0 : NC - 1; project && ch < NC; ++ch) {
+    for (int ch = all_heads ? 0 : NC - 1; ch < NC; ++ch) {
       const int rows = rows_of(ch);
       std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
       for (int c = 0; c < nc_; ++c) {
@@ -2840,6 +2860,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     }
   }
   pos_[slot] += n;
+  if (skip_used_parallel && pos_[slot] < prompt_end) prompt_skipped_[slot] = true;
+  if (prompt_end_[slot] > 0 && pos_[slot] >= prompt_end_[slot]) {
+    prompt_end_[slot] = 0;
+    prompt_skipped_[slot] = false;
+  }
   // hit counts: the group's own (every pick of a pass A list is cold)
   const uint64_t picks = static_cast<uint64_t>(n) * cfg_.topk * (L - cfg_.first_layer);
   hit_.prompt_steps += static_cast<uint64_t>(NC);
