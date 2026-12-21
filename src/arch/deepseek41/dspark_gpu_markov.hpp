@@ -27,7 +27,22 @@ namespace xenithium::arch::deepseek41::spark {
 
 inline constexpr int markov_width = 256;
 inline constexpr int markov_groups = 64;
+inline constexpr int markov_prefilter_min = 16;  // 16 tiles x 16 = 256 tokens/card floor
 inline constexpr int markov_prefilter_max = 64;  // 64 tiles x 16 = 1,024 tokens per TP4 card
+
+// Resolve XEN_DSPARK_MARKOV_TOPK to a tile budget (0 = full vocab).
+// Any enabled value keeps the 64-tile budget (1,024 tokens/card, >= 16-tile floor)
+// so small settings (16/32) do not prune conditional bigram winners before W1 @ W2^T.
+inline constexpr int markov_prefilter_tiles_from_env(int topk_env) {
+  return topk_env > 0 ? markov_prefilter_max : 0;
+}
+
+inline constexpr int markov_prefilter_clamp(int requested, int total_tiles) {
+  if (requested <= 0 || total_tiles <= 0) return 0;
+  const int hi = total_tiles < markov_prefilter_max ? total_tiles : markov_prefilter_max;
+  const int lo = total_tiles < markov_prefilter_min ? total_tiles : markov_prefilter_min;
+  return requested < lo ? lo : (requested > hi ? hi : requested);
+}
 
 // Token zero must also avoid the 0xffffffff empty mailbox word.
 inline uint64_t markov_key(float score, uint32_t id) {
@@ -220,7 +235,7 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
   if (depth < 1 || depth > DSpark::max_depth || vocab < 16 || vocab % 16)
     throw std::invalid_argument("DSpark beam ref: invalid depth or vocab");
   const int tiles = vocab / 16;
-  const int use_tiles = (prefilter_tiles > 0 && prefilter_tiles < tiles) ? prefilter_tiles : tiles;
+  const int use_tiles = (prefilter_tiles > 0 && prefilter_tiles < tiles) ? markov_prefilter_clamp(prefilter_tiles, tiles) : tiles;
   std::vector<int32_t> cand_tiles(static_cast<size_t>(depth) * use_tiles);
   for (int r = 0; r < depth; ++r) {
     if (use_tiles < tiles) {
@@ -274,10 +289,13 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
             }
           const float raw = dot * w2_scale[tok] + rlogits[tok];
           v_scaled[lane] = stochastic ? raw * sample.inv_temp : raw;
-          if (v_scaled[lane] > tmax) tmax = v_scaled[lane];
+          if (std::isfinite(v_scaled[lane]) && v_scaled[lane] > tmax) tmax = v_scaled[lane];
         }
         float tsum = 0.f;
-        for (int lane = 0; lane < 16; ++lane) tsum += std::exp(v_scaled[lane] - tmax);
+        if (std::isfinite(tmax)) {
+          for (int lane = 0; lane < 16; ++lane)
+            if (std::isfinite(v_scaled[lane])) tsum += std::exp(v_scaled[lane] - tmax);
+        }
         if (tsum > 0.f) {
           if (!(bsum > 0.f)) {
             bmax = tmax;
@@ -318,7 +336,7 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
       int8_t sib = 0;
       for (int k = 0; k < markov_beam_top; ++k) {
         if (bid[k] == 0u || st.cand_count >= markov_beam_max_cand) continue;
-        const float sp = std::exp(braw[k] - bmax) * inv_sum;
+        const float sp = (inv_sum > 0.f && std::isfinite(braw[k])) ? (std::exp(braw[k] - bmax) * inv_sum) : 0.f;
         st.cands[st.cand_count++] = {markov_token(bid[k]), st.prev_cand[b], static_cast<int8_t>(r + 1), sib++,
                                      sp, st.beam_cum_prob[b] * sp, braw[k]};
       }
@@ -737,8 +755,17 @@ inline void score_prefiltered_beam(sycl::queue &q, int r, const int32_t *anchor,
           v_scaled *= sp.inv_temp;
         }
       }
-      const float tmax = es::hmax<float>(v_scaled);
-      const float tsum = es::reduce<float>(es::exp(v_scaled - tmax), std::plus<>());
+      const es::simd<uint32_t, 16> vbits = v_scaled.bit_cast_view<uint32_t>().read();
+      const auto non_fin = (vbits & 0x7f800000u) == 0x7f800000u;
+      es::simd<float, 16> v_fin = v_scaled;
+      v_fin.merge(-INFINITY, non_fin);
+      const float tmax = es::hmax<float>(v_fin);
+      float tsum = 0.f;
+      if ((std::bit_cast<uint32_t>(tmax) & 0x7f800000u) != 0x7f800000u) {
+        es::simd<float, 16> ex = es::exp(v_fin - tmax);
+        ex.merge(0.f, non_fin);
+        tsum = es::reduce<float>(ex, std::plus<>());
+      }
       es::simd<float, 16> v_rank = v_scaled;
       if constexpr (Stochastic) {
         if (sp.inv_temp > 0.f) {
@@ -839,7 +866,8 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
       es::simd<uint32_t, 16> w = es::slm_block_load<uint32_t, 16>(static_cast<uint32_t>(beam * 64));
       const float gmax = std::bit_cast<float>(uint32_t(w[12]));
       const float gsum = std::bit_cast<float>(uint32_t(w[13]));
-      const float inv_sum = gsum > 0.f ? (1.f / gsum) : 0.f;
+      const bool gmax_fin = (uint32_t(w[12]) & 0x7f800000u) != 0x7f800000u;
+      const float inv_sum = (gsum > 0.f && gmax_fin) ? (1.f / gsum) : 0.f;
       const es::simd<float, 4> raw4 = w.select<4, 1>(8).bit_cast_view<float>().read();
       const es::simd<float, 4> probs = es::exp(raw4 - gmax) * inv_sum;
       if (beam == 0) {
@@ -853,7 +881,8 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
       int8_t sib = 0;
       for (int k = 0; k < markov_beam_top; ++k) {
         if (w[4 + k] == 0u || state->cand_count >= markov_beam_max_cand) continue;
-        const float sp = float(probs[k]);
+        const bool raw_fin = (uint32_t(w[8 + k]) & 0x7f800000u) != 0x7f800000u;
+        const float sp = (inv_sum > 0.f && raw_fin) ? float(probs[k]) : 0.f;
         state->cands[state->cand_count++] = {markov_token(w[4 + k]), par_cand, static_cast<int8_t>(r + 1), sib++,
                                              sp, par_cum * sp, float(raw4[k])};
       }
@@ -951,16 +980,19 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
   static_assert(peers * 2 >= kernels::kSegs16);
   const int slots = rows / depth;
   auto *partial = static_cast<uint32_t *>(scratch);
-  if (prefilter_tiles > 0 && cand_tiles)
-    markov_detail::prefilter(q, rows, logits, prefilter_tiles, cand_tiles);
+  const int pf_tiles = (prefilter_tiles > 0 && cand_tiles)
+                           ? markov_prefilter_clamp(prefilter_tiles, (DSpark::vocab / 4) / 16)
+                           : 0;
+  if (pf_tiles > 0)
+    markov_detail::prefilter(q, rows, logits, pf_tiles, cand_tiles);
   for (int r = 0; r < depth; ++r) {
-    if (prefilter_tiles > 0 && cand_tiles) {
+    if (pf_tiles > 0) {
       if (stochastic)
         markov_detail::score_prefiltered<true>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits,
-                                               cand_tiles, prefilter_tiles, card, partial, sample_dev);
+                                               cand_tiles, pf_tiles, card, partial, sample_dev);
       else
         markov_detail::score_prefiltered<false>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits,
-                                                cand_tiles, prefilter_tiles, card, partial);
+                                                cand_tiles, pf_tiles, card, partial);
     } else if (!stochastic && slots >= 5) {
       markov_detail::score<8, false>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial);
     } else if (slots >= 2) {
@@ -1027,14 +1059,16 @@ inline void markov_beam(sycl::queue &q, int card, int depth, const int32_t *anch
                         bool stochastic = false, const MarkovSampleParams *sample_dev = nullptr,
                         float *margin = nullptr) {
   auto *partial = static_cast<uint32_t *>(scratch);
-  markov_detail::prefilter(q, depth, logits, prefilter_tiles, cand_tiles);
+  const int pf_tiles = markov_prefilter_clamp(prefilter_tiles > 0 ? prefilter_tiles : markov_prefilter_max,
+                                              (DSpark::vocab / 4) / 16);
+  markov_detail::prefilter(q, depth, logits, pf_tiles, cand_tiles);
   for (int r = 0; r < depth; ++r) {
     if (stochastic)
       markov_detail::score_prefiltered_beam<true>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
-                                                  prefilter_tiles, card, partial, sample_dev);
+                                                  pf_tiles, card, partial, sample_dev);
     else
       markov_detail::score_prefiltered_beam<false>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
-                                                   prefilter_tiles, card, partial);
+                                                   pf_tiles, card, partial);
     markov_detail::beam_merge(q, r, anchor, wire, partial, beam_state, tokens, runner_up, margin);
   }
   if (card != 0) return;

@@ -1340,6 +1340,136 @@ static void check_unpadded_dice_and_nnls() {
             << ", cheap=" << d_chp << "), tree(exp=" << r_exp << ", cheap=" << r_chp << ")\n";
 }
 
+// Verify P5-D Markov prefilter floor hardening: positive XEN_DSPARK_MARKOV_TOPK (16/32)
+// resolves to the 64-tile budget (>= 16-tile / 256-token floor), direct calls clamp >= 16 tiles,
+// M=4 beam trees recover conditional bigram winners outside top-2 tiles with tau >= 3.0, and
+// non-finite (-inf/NaN) logits never poison LSE softmax or beam sorting.
+static void check_markov_prefilter_floor() {
+  namespace k = xenithium::kernels;
+  using namespace xenithium::arch::deepseek41::spark;
+
+  static_assert(markov_prefilter_min == 16 && markov_prefilter_max == 64);
+  if (markov_prefilter_tiles_from_env(0) != 0 || markov_prefilter_tiles_from_env(-8) != 0 ||
+      markov_prefilter_tiles_from_env(1) != 64 || markov_prefilter_tiles_from_env(16) != 64 ||
+      markov_prefilter_tiles_from_env(32) != 64 || markov_prefilter_tiles_from_env(256) != 64 ||
+      markov_prefilter_tiles_from_env(1024) != 64 || markov_prefilter_tiles_from_env(4096) != 64)
+    throw std::runtime_error("markov_prefilter_tiles_from_env violated 64-tile floor");
+
+  if (markov_prefilter_clamp(0, 1024) != 0 || markov_prefilter_clamp(-4, 1024) != 0 ||
+      markov_prefilter_clamp(1, 1024) != 16 || markov_prefilter_clamp(2, 1024) != 16 ||
+      markov_prefilter_clamp(15, 1024) != 16 || markov_prefilter_clamp(16, 1024) != 16 ||
+      markov_prefilter_clamp(32, 1024) != 32 || markov_prefilter_clamp(64, 1024) != 64 ||
+      markov_prefilter_clamp(128, 1024) != 64 || markov_prefilter_clamp(32, 8) != 8 ||
+      markov_prefilter_clamp(1, 8) != 8)
+    throw std::runtime_error("markov_prefilter_clamp violated [16, 64] bounds");
+
+  // Place conditional bigram winners in tile ranks 24..43 (pruned by old 1-2 tile TOPK=16/32,
+  // preserved by 64-tile floor) so M=4 beam expansion recovers exact full-vocab tree with tau >= 3.0.
+  constexpr int vocab = 2048, depth = 5, width = markov_width;  // 128 tiles
+  std::vector<uint16_t> w1(static_cast<size_t>(vocab) * width, 0);
+  std::vector<uint16_t> w2(static_cast<size_t>(vocab) * width, 0);
+  auto set_edge = [&](int from, int to, int channel, float strength) {
+    w1[static_cast<size_t>(from) * width + channel] = k::bf16_bits(1.f);
+    w2[static_cast<size_t>(to) * width + channel] = k::bf16_bits(strength);
+  };
+  const int32_t anchor = 5;
+  const int main_tok[depth] = {400, 464, 528, 592, 656};  // tiles 25, 29, 33, 37, 41
+  const int alt_tok[depth] = {416, 480, 544, 608, 672};   // tiles 26, 30, 34, 38, 42
+  set_edge(anchor, main_tok[0], 0, 5.2f);
+  set_edge(anchor, alt_tok[0], 0, 4.9f);
+  for (int r = 0; r < depth - 1; ++r) {
+    set_edge(main_tok[r], main_tok[r + 1], r + 1, 5.6f);
+    set_edge(alt_tok[r], alt_tok[r + 1], r + 8, 5.4f);
+  }
+  std::vector<int8_t> w2_packed;
+  std::vector<float> w2_scale;
+  quantize_pack_markov_w2(w2.data(), vocab, w2_packed, w2_scale);
+
+  std::vector<float> logits(static_cast<size_t>(depth) * vocab, -20.f);
+  for (int r = 0; r < depth; ++r) {
+    float *rl = logits.data() + static_cast<size_t>(r) * vocab;
+    // 20 distractor tiles (tiles 0..19) outrank conditional winners in raw logits alone.
+    for (int t = 0; t < 20; ++t) rl[t * 16] = 2.6f - 0.02f * float(t);
+    rl[main_tok[r]] = 1.8f;
+    rl[alt_tok[r]] = 1.6f;
+  }
+
+  MarkovBeamTree tree_full{}, tree_16{}, tree_32{};
+  std::vector<int32_t> full_ids, ids_16, ids_32, full_alt, alt_16, alt_32;
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits.data(),
+                         0, 16, MarkovSampleParams{}, tree_full, &full_ids, &full_alt);
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits.data(),
+                         markov_prefilter_tiles_from_env(16), 16, MarkovSampleParams{}, tree_16, &ids_16, &alt_16);
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits.data(),
+                         markov_prefilter_tiles_from_env(32), 16, MarkovSampleParams{}, tree_32, &ids_32, &alt_32);
+
+  if (tree_full.count != 16 || tree_16.count != 16 || tree_32.count != 16)
+    throw std::runtime_error("MARKOV_TOPK=16/32 floor failed to emit 16-node beam tree");
+  if (ids_16 != full_ids || ids_32 != full_ids || alt_16 != full_alt || alt_32 != full_alt)
+    throw std::runtime_error("MARKOV_TOPK=16/32 diverged from full-vocab conditional bigram winners");
+  for (int r = 0; r < depth; ++r)
+    if (ids_16[r] != main_tok[r]) throw std::runtime_error("MARKOV_TOPK=16/32 lost conditional bigram chain");
+  for (int i = 0; i < 16; ++i) {
+    if (tree_16.ids[i] != tree_full.ids[i] || tree_16.parent[i] != tree_full.parent[i] ||
+        tree_32.ids[i] != tree_full.ids[i] || tree_32.parent[i] != tree_full.parent[i])
+      throw std::runtime_error("MARKOV_TOPK=16/32 beam tree topology diverged from full vocab");
+  }
+  double tau_greedy = 1.0;
+  for (int i = 1; i < tree_16.count; ++i) tau_greedy += static_cast<double>(tree_16.cum_prob[i]);
+  if (!(tau_greedy >= 3.0))
+    throw std::runtime_error("MARKOV_TOPK=16/32 M=4 beam tree expected tau below 3.0");
+
+  // Stochastic mode parity with XEN_DSPARK_MARKOV_TOPK=16/32.
+  const MarkovSampleParams sp{0x20261221ull, 17ull, 1.0f};
+  MarkovBeamTree st_full{}, st_16{};
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits.data(),
+                         0, 16, sp, st_full);
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits.data(),
+                         markov_prefilter_tiles_from_env(16), 16, sp, st_16);
+  if (st_16.count != st_full.count || st_16.count != 16)
+    throw std::runtime_error("Stochastic MARKOV_TOPK=16 beam tree node count mismatch");
+  for (int i = 0; i < 16; ++i)
+    if (st_16.ids[i] != st_full.ids[i] || st_16.parent[i] != st_full.parent[i])
+      throw std::runtime_error("Stochastic MARKOV_TOPK=16 beam tree diverged from full vocab");
+
+  // Direct sub-16 prefilter request is clamped up to 16 tiles (256 tokens/card floor) and recovers tile 10 winners.
+  std::vector<float> logits_floor(static_cast<size_t>(depth) * vocab, -20.f);
+  for (int r = 0; r < depth; ++r) {
+    float *rl = logits_floor.data() + static_cast<size_t>(r) * vocab;
+    for (int t = 0; t < 10; ++t) rl[t * 16] = 2.4f - 0.02f * float(t);
+    rl[main_tok[r]] = 1.8f;  // tile rank 10 (inside 16-tile floor, outside 2 tiles)
+    rl[alt_tok[r]] = 1.6f;   // tile rank 11
+  }
+  MarkovBeamTree tree_clamp{};
+  std::vector<int32_t> clamp_ids;
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits_floor.data(),
+                         2, 16, MarkovSampleParams{}, tree_clamp, &clamp_ids);
+  for (int r = 0; r < depth; ++r)
+    if (clamp_ids[r] != main_tok[r]) throw std::runtime_error("markov_beam_expand_ref failed 16-tile floor clamp");
+
+  // Non-finite (-INFINITY and NAN) logit resilience: finite probabilities and uncorrupted winners.
+  std::vector<float> logits_nf = logits;
+  for (int r = 0; r < depth; ++r) {
+    float *rl = logits_nf.data() + static_cast<size_t>(r) * vocab;
+    rl[main_tok[r] + 1] = -std::numeric_limits<float>::infinity();
+    rl[main_tok[r] + 2] = std::numeric_limits<float>::quiet_NaN();
+    rl[1] = std::numeric_limits<float>::quiet_NaN();
+  }
+  MarkovBeamTree tree_nf{};
+  std::vector<int32_t> nf_ids;
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits_nf.data(),
+                         markov_prefilter_tiles_from_env(16), 16, MarkovSampleParams{}, tree_nf, &nf_ids);
+  if (tree_nf.count != 16 || nf_ids != full_ids)
+    throw std::runtime_error("Non-finite logits corrupted Markov beam winners");
+  for (int i = 0; i < tree_nf.count; ++i)
+    if (!std::isfinite(tree_nf.step_prob[i]) || !std::isfinite(tree_nf.cum_prob[i]) ||
+        tree_nf.step_prob[i] < 0.f || tree_nf.cum_prob[i] < 0.f)
+      throw std::runtime_error("Non-finite logits poisoned Markov beam LSE probabilities");
+
+  std::cout << "DSpark P5-D MARKOV_TOPK floor (16/32 -> 64 tiles, clamp >= 16 tiles): M=4 beam Tree-16 exact vs full vocab, "
+            << "tau=" << tau_greedy << " (>= 3.0), -inf/NaN LSE hardened\n";
+}
+
 // Every tap contributes to every output. Taking a single contiguous slice
 // of the input would pair two of the taps with the wrong feature channels.
 template <int cards>
@@ -1433,6 +1563,7 @@ int main(int argc, char **argv) try {
   check_markov_beam_tree16_native_mask();
   check_stochastic_leviathan_chen();
   check_unpadded_dice_and_nnls();
+  check_markov_prefilter_floor();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";

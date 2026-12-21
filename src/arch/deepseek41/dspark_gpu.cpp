@@ -275,9 +275,9 @@ struct DSparkGpu::Card {
       w2_scale = dst_s;
     }
     const int topk_env = util::env_int_or("XEN_DSPARK_MARKOV_TOPK", 0);
-    // Floor any enabled prefilter to the full 64-tile budget (1,024 tokens/card):
+    // Floor any enabled prefilter to the full 64-tile budget (1,024 tokens/card, >= 16-tile floor):
     // smaller values (16/32 -> 1-2 tiles) prune conditional bigram winners before W1 @ W2^T.
-    if (topk_env > 0) markov_prefilter_tiles = markov_prefilter_max;
+    markov_prefilter_tiles = markov_prefilter_tiles_from_env(topk_env);
     const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
     if (beam_env == 1) markov_beam_nodes = markov_tree_max_nodes;
     else if (beam_env > 1) markov_beam_nodes = std::clamp(beam_env, 2, markov_tree_max_nodes);
