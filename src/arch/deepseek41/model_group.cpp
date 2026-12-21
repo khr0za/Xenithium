@@ -2868,6 +2868,13 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   Sets &S = *sets_;
   auto hs = S.mhc.shape;
   const int L = cfg_.layer_end(), H = cfg_.hidden, cap = step_cap_, NC = (n + cap - 1) / cap;
+  // Both prompt paths replay the exact cold masks from pass A in pass B.
+  const auto prompt_shape = [&](int c) {
+    auto shape = S.moe.shape_of(c);
+    shape.spec_budget = 0;
+    shape.aset_topp = shape.hobbit_threshold = 0.f;
+    return shape;
+  };
   const size_t W = hs.width();
   const size_t eng_host_stride = static_cast<size_t>(G.rows) * kEngramDim;
   const size_t eng_dev_stride = static_cast<size_t>(G.rows + std::max(cap, k::kStepRows32)) * kEngramDim;
@@ -3649,11 +3656,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       lk.mail = G.card[c].mail + ch;
       lk.x = G.card[c].xh + static_cast<size_t>(ch) * k::kMoeCpuRows * H;
       lk.state = G.card[c].state;
-      k::moe_route_group(q, S.moe.shape_of(c), rows, x_of(c, ch), S.moe.w[cs][static_cast<size_t>(m)], sc, lk);
+      k::moe_route_group(q, prompt_shape(c), rows, x_of(c, ch), S.moe.w[cs][static_cast<size_t>(m)], sc, lk);
       if (G.stream) {  // the chunk's picks for moe_rows_picks (rows [ch x cap, ...) of the group)
         Group::StreamCard &T = G.st[c];
         const size_t r0 = static_cast<size_t>(ch) * cap;
-        k::moe_route_picks(q, S.moe.shape_of(c), sc.route, rows, T.ids + r0 * cfg_.topk, T.topw + r0 * cfg_.topk, T.sg + r0);
+        k::moe_route_picks(q, prompt_shape(c), sc.route, rows, T.ids + r0 * cfg_.topk, T.topw + r0 * cfg_.topk, T.sg + r0);
       }
     };
     if (parallel) {
@@ -3799,7 +3806,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           if (!fused) ffn_input_range(c, out0, active_out);
         }
         const auto &w = S.moe.w[c][m];
-        const auto shape = S.moe.shape_of(c);
+        const auto shape = prompt_shape(c);
         const bf16 *x_out = G.card[c].x + static_cast<size_t>(out0) * H;
         if (!cpu_on_) {
           auto moe_range = [&](int first, int rows) {
@@ -3944,7 +3951,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           k::MoeScratch sc = K.msc;
           sc.route = K.msc.route + m;
           sc.hits = nullptr;
-          k::moe_decode(q, S.moe.shape_of(c), rows, G.card[c].x + abs_off,
+          k::moe_decode(q, prompt_shape(c), rows, G.card[c].x + abs_off,
                         S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_,
                         G.card[c].y + abs_off, 0, 0, &cpu_link_[c]);
         }
@@ -4007,7 +4014,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     }
     if (!cpu_on_) {
       for (int c = 0; c < nc_; ++c)
-        k::moe_rows_route(fab_.compute(c), S.moe.shape_of(c), 0, n, G.card[c].x, S.moe.w[c][m], G.st[c].rsc, false);
+        k::moe_rows_route(fab_.compute(c), prompt_shape(c), 0, n, G.card[c].x, S.moe.w[c][m], G.st[c].rsc, false);
       pf_mark(kPfMoe);
     }
     if (chk > 0) {
@@ -4080,7 +4087,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         k::MoeScratch sc = K.msc;
         sc.route = K.msc.route + m;
         sc.hits = nullptr;
-        k::moe_decode(q, S.moe.shape_of(c), rows, x_of(c, ch), S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_,
+        k::moe_decode(q, prompt_shape(c), rows, x_of(c, ch), S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_,
                       y_of(c, ch), 0, 0, &cpu_link_[c]);
       }
       moe_parity_ ^= 1;

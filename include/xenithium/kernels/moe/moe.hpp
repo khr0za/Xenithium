@@ -102,7 +102,7 @@ struct MoeShape {
   // The most rows a step of this model carries, 1..kMoeRows. It sizes h and the partials (moe_h_elems,
   // moe_partial_elems: [slot][row] blocks up to 32 rows; the wider shapes number their rows by (row, rank) and fit in
   // the 32-row shape's blocks); moe_decode refuses more rows.
-  // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
+  // Above kStepRows32 use bf16 x only. IQ CPU offload supports up to kMoeCpuRows.
   int rows_cap = kStepRows32;
   // How the routed experts' blobs hold their weights: w4 = the int4 blobs above (moe_tp_layout / the EP blob); fp8 = E4M3
   // with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16); i8 = signed int8 with one scale per
@@ -154,6 +154,7 @@ struct MoeShape {
   // aset_topp in (0, 1): ASET per-row dynamic top-p tail-expert skipping keeping at least min(4, topk) experts.
   int spec_budget = 0;
   float aset_topp = 0.0f;
+  float hobbit_threshold = 0.f;  // nonzero only after the model has installed its shadow tables
   int shared_w() const { return shared_split ? shared_inter / cards : shared_inter; }  // shared columns in the weights
   int shared_w0() const { return shared_split ? card * (shared_inter / 16) / cards : 0; }  // their first 16-column tile
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
@@ -180,6 +181,7 @@ struct MoeWeights {
                                         // decode CPU path's set (MoeCpuLink)
   const float *route_bias = nullptr;  // device fp32 [experts] (MoeShape::route_bias)
   IqBlobLayout iq;  // the layer's card-blob layout (MoeShape::iq); blobs[] then point at IQ card blobs
+  const uint8_t *const *hobbit = nullptr;  // device [expert], null entries have no shadow
 };
 
 // Written by the route launch (device memory). Slots [0, count) are this card's unique experts.
@@ -188,8 +190,9 @@ struct MoeRoute {
   int32_t expert[kMoeMaxSlots];  // global expert id
   const uint8_t *blob[kMoeMaxSlots];  // its blob (from the card's table: VRAM or pinned host)
   uint32_t mask[kMoeMaxSlots];  // bit r: row r routes here
-  // Rows 32 and up: word w - 1, bit r: row 32 w + r routes here. Written and read by the shapes above 32 rows only,
-  // each its own words (the 64-row shape one, the 128-row shape three).
+  // Word w - 1 covers rows 32*w..32*w+31. CPU decode stops at 64 rows.
+  // Only the 128-row shape needs words [1] and [2] as live masks. Split decode
+  // uses those two arrays for proxy jobs and the CPU subset of the upper mask.
   uint32_t mask_hi[kMoeMaskWords - 1][kMoeMaxSlots];
   float weight[kMoeRows][kMoeMaxSlots];  // per row, per slot; 0 where the row does not route here (the shapes above 32
                                               // rows write a row's own slots only: the combine reads no others)
@@ -230,12 +233,12 @@ struct MoeRoute {
 };
 
 // The decode MoE's optional CPU path for cold experts (moe_cpu.hpp: the pool, the mailbox, the numerics). Needs
-// MoeShape:tp, no rot, no a8, inter_local <= 512, and MoeWeights:cold (0 hot, 1 cold on the card, 2 cold and the
+// MoeShape:tp, no rot, no a8, and MoeWeights:cold (0 hot, 1 cold on the card, 2 cold and the
 // pool's). All null = off (the default).
 struct MoeCpuLink {
   MoeCpuMail *mail = nullptr;  // host USM: the request and the done word
-  moe_bf16 *x = nullptr;  // host USM [8][hidden]: the step's rows, written by the route launch
-  const float *y = nullptr;  // host USM [kMoeCpuMax][8][hidden]: the pool's y (MoeCpuPool's y buffer)
+  moe_bf16 *x = nullptr;  // host USM [kMoeCpuRows][hidden], written by the route launch
+  const float *y = nullptr;  // host USM [kMoeCpuMax][kMoeCpuRows][hidden], written by the pool
   uint32_t *state = nullptr;  // device [16]: [0] request counter, [1] 1 = on (0 after a timeout), [2] timeouts
   int min_rows = 1;  // steps with fewer rows keep every expert on the card (> 1 makes a row's bits depend on the batch)
   int min_cold = 2;  // per row: a row routing to fewer of the layer's pool experts keeps them on the card (one cold
