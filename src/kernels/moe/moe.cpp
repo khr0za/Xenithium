@@ -2572,27 +2572,6 @@ inline simd<float, N * 8> group_sums(simd<int32_t, N * 64> &aq, simd<float, N * 
   return s;
 }
 
-template <typename DEC, int NB, int R, int MR>
-inline void dp4a_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, simd<int32_t, MR * NB * 64> &aq,
-                     simd<float, MR * NB * 8> &ad, int r, int b, simd<float, MR * R * 8> &acc) SYCL_ESIMD_FUNCTION {
-#pragma clang fp reassociate(off)
-#pragma unroll
-  for (int m = 0; m < MR; ++m) {
-    const simd<int32_t, 64> a = aq.template select<64, 1>((m * NB + b) * 64);
-    simd<int32_t, 64> p = esimd::dp4a<int32_t, int32_t, int32_t, int32_t, 64>(simd<int32_t, 64>(0), w, a);
-    simd<int32_t, 32> p2 = p.template select<32, 2>(0) + p.template select<32, 2>(1);
-    simd<int32_t, 16> p4 = p2.template select<16, 2>(0) + p2.template select<16, 2>(1);
-    simd<float, 8> dy = ad.template select<8, 1>((m * NB + b) * 8);
-    if constexpr (DEC::NS == 16) {
-      simd<float, 16> t = simd<float, 16>(p4) * (sc * dy.template replicate_vs_w_hs<8, 1, 2, 0>(0));
-      acc.template select<8, 1>((m * R + r) * 8) += t.template select<8, 2>(0) + t.template select<8, 2>(1);
-    } else {
-      const simd<int32_t, 8> p8 = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
-      acc.template select<8, 1>((m * R + r) * 8) += simd<float, 8>(p8) * (sc * dy);
-    }
-  }
-}
-
 // One 256-weight block for each output row. Share the alignment and
 // Q4_K minimum correction between singleton and wider passes.
 template <typename DEC, int LK, int SG, int R, int MR>
@@ -2620,7 +2599,7 @@ inline void dp4a_block(const uint8_t *wp, uint32_t row_bytes, simd<int32_t, MR *
     } else {
       DEC::template weights<LK, SG>(x8, x16, 0, ctx, w, sc);
     }
-    dp4a_dot<DEC, 1, R, MR>(w, sc, aq_b, ad_b, r, 0, acc);
+    iqk::iq_dot<DEC, 1, R, MR>(w, sc, aq_b, ad_b, r, 0, acc);
     if constexpr (kHasMin<DEC>) {
       const simd<float, 8> mn = DEC::mins(x8, x16, 0);
 #pragma unroll

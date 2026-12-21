@@ -917,6 +917,46 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
   return bv.template bit_cast_view<int8_t>();
 }
 
+template <typename DEC>
+constexpr bool kStreamIq = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::iq3_s ||
+                           DEC::kType == IqType::q3_k || DEC::kType == IqType::mxfp4;
+
+// A streamed DP4A update writes an indirect slice. Grouped DPAS updates
+// a contiguous vector. Make the rounding independent of MAD contraction
+// in those two forms. Q3_K rounds both 16-weight products (addend -0)
+// before their sum. IQ3 and MXFP4 use one FMA per 32-weight group.
+template <int N>
+inline simd<float, N> iq_mad(simd<float, N> dot, simd<float, N> scale, simd<float, N> acc) SYCL_ESIMD_FUNCTION {
+  return simd<float, N>(__builtin_elementwise_fma(dot.data(), scale.data(), acc.data()));
+}
+
+// acc [MR][R][8] (per 32-group partial sums) += block b of weight row r against the pass's MR activation rows.
+template <typename DEC, int NB, int R, int MR>
+inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, simd<int32_t, MR * NB * 64> &aq,
+                   simd<float, MR * NB * 8> &ad, int r, int b, simd<float, MR * R * 8> &acc) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+#pragma unroll
+  for (int m = 0; m < MR; ++m) {
+    const simd<int32_t, 64> a = aq.template select<64, 1>((m * NB + b) * 64);
+    simd<int32_t, 64> p = esimd::dp4a<int32_t, int32_t, int32_t, int32_t, 64>(simd<int32_t, 64>(0), w, a);
+    simd<int32_t, 32> p2 = p.template select<32, 2>(0) + p.template select<32, 2>(1);
+    simd<int32_t, 16> p4 = p2.template select<16, 2>(0) + p2.template select<16, 2>(1);
+    simd<float, 8> dy = ad.template select<8, 1>((m * NB + b) * 8);
+    auto dst = acc.template select<8, 1>((m * R + r) * 8);
+    if constexpr (DEC::NS == 16) {
+      const simd<float, 16> scale = sc * dy.template replicate_vs_w_hs<8, 1, 2, 0>(0);
+      simd<float, 16> t;
+      if constexpr (DEC::kType == IqType::q3_k) t = iq_mad<16>(simd<float, 16>(p4), scale, simd<float, 16>(-0.f));
+      else t = simd<float, 16>(p4) * scale;
+      dst += t.template select<8, 2>(0) + t.template select<8, 2>(1);
+    } else {
+      const simd<int32_t, 8> p8 = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
+      if constexpr (kStreamIq<DEC>) dst = iq_mad<8>(simd<float, 8>(p8), sc * dy, dst.read());
+      else dst += simd<float, 8>(p8) * (sc * dy);
+    }
+  }
+}
+
 template <int MR>
 inline simd<int32_t, MR * 16> iq_dpas_dot(simd<int8_t, 512> b, simd<int8_t, MR * 32> a) SYCL_ESIMD_FUNCTION {
   namespace xmx = esimd::xmx;
@@ -955,7 +995,15 @@ inline void iq_dpas_group(const uint8_t *block, simd<uint32_t, 16> offsets, int 
     if constexpr (DEC::NS == 16) {
 #pragma clang fp contract(off)
       const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
-      sum.template select<16, 1>(m * 16) += q * (sc * d) + p * (extra * d);
+      if constexpr (DEC::kType == IqType::q3_k) {
+        const simd<float, 16> zero(-0.f);
+        sum.template select<16, 1>(m * 16) += iq_mad<16>(q, sc * d, zero) + iq_mad<16>(p, extra * d, zero);
+      } else {
+        sum.template select<16, 1>(m * 16) += q * (sc * d) + p * (extra * d);
+      }
+    } else if constexpr (kStreamIq<DEC>) {
+      auto dst = sum.template select<16, 1>(m * 16);
+      dst = iq_mad<16>(p, sc * d, dst.read());
     } else {
       sum.template select<16, 1>(m * 16) += p * (sc * d);
       if constexpr (DEC::kType == IqType::q4_k) {
