@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <sstream>
@@ -367,7 +368,28 @@ void card_dense_bytes_by_layer(const Config &c, int cards, int dense_bytes, bool
     layer_dense[static_cast<size_t>(l)] = b;
   }
   lm_head = mat(c.vocab, H, 1, false) + raw(H, 4);
-  dspark_embed = drafter ? raw(c.vocab * H, 2) : 0;
+  // PP2 Stage 1 DSpark reads token_embd.weight from Socket-1 pinned host RAM (0 VRAM per card).
+  (void)drafter;
+  dspark_embed = 0;
+}
+
+void gather_stage1_embed_rows(const uint16_t *table, int64_t vocab, int hidden,
+                              const int32_t *ids, int rows, uint16_t *dst) {
+  if (!table || !ids || !dst || vocab < 1 || hidden < 1 || rows < 1)
+    throw std::invalid_argument("deepseek41: invalid Stage 1 host embedding gather arguments");
+  const size_t row_elems = static_cast<size_t>(hidden);
+  const size_t row_bytes = row_elems * sizeof(uint16_t);
+  for (int r = 0; r < rows; ++r) {
+    const int32_t tok = ids[r];
+    if (tok < 0 || static_cast<int64_t>(tok) >= vocab)
+      throw std::out_of_range("deepseek41: Stage 1 host embedding token id out of range");
+    uint16_t *out = dst + static_cast<size_t>(r) * row_elems;
+    if (r > 0 && tok == ids[r - 1]) {
+      std::memcpy(out, dst + static_cast<size_t>(r - 1) * row_elems, row_bytes);
+    } else {
+      std::memcpy(out, table + static_cast<size_t>(tok) * row_elems, row_bytes);
+    }
+  }
 }
 
 std::vector<uint64_t> card_expert_bytes_by_layer(const Config &c, const std::vector<LayerTypes> &types,
@@ -673,8 +695,7 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
   const auto R = S::Split::replicate, ROWS = S::Split::rows, COLS = S::Split::cols;
   const auto RAW = S::Store::raw, BF = S::Store::bf16;
   const auto A = Component::attention;
-  if (c_.owns(0)) add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
-  else if (p.drafter) add("token_embd.weight", R, RAW, Component::embedding, -1);
+  if (c_.owns(0) || p.drafter) add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
   if (c_.owns(c_.layers - 1)) {
     add("output.weight", ROWS, mat, Component::lm_head, -1);
     add("output_norm.weight", R, RAW, Component::norm, -1);

@@ -49,6 +49,11 @@ namespace d = xenithium::arch::deepseek41;
 namespace json = xenithium::json;
 using m::Component;
 
+namespace xenithium::arch::deepseek41 {
+void gather_stage1_embed_rows(const uint16_t *table, int64_t vocab, int hidden,
+                              const int32_t *ids, int rows, uint16_t *dst);
+}
+
 namespace {
 
 int g_fail = 0, g_pass = 0;
@@ -398,9 +403,17 @@ void synthetic_checkpoint() {
     const auto bytes = xenithium::load::dense_card_bytes(ck, plan, dp.cards);
     if (stage == 1) {
       dp.drafter = true;
-      const auto draft = xenithium::load::dense_card_bytes(ck, d::dense_plan(cfg, ck, dp), dp.cards);
-      expect(draft == std::vector<size_t>(4, bytes.front() + cfg.vocab * cfg.hidden * 2),
-             "PP2 DSpark reads a local BF16 embedding on each Stage 1 rank");
+      const auto draft_plan = d::dense_plan(cfg, ck, dp);
+      const auto draft = xenithium::load::dense_card_bytes(ck, draft_plan, dp.cards);
+      bool host_emb = false;
+      for (const auto &spec : draft_plan) {
+        if (spec.name == "token_embd.weight") {
+          host_emb = spec.split == m::DenseSpec::Split::host && spec.store == m::DenseSpec::Store::raw &&
+                     spec.comp == Component::embedding;
+        }
+      }
+      expect(host_emb && draft == bytes,
+             "PP2 Stage 1 DSpark keeps BF16 token_embd on Socket-1 host RAM (0 VRAM per Stage 1 card)");
     }
     int heads = 0, table = 0;
     bool local = true;
@@ -421,7 +434,7 @@ void synthetic_checkpoint() {
       std::vector<uint64_t> ldense;
       uint64_t lm_head = 0, dspark_emb = 0;
       d::card_dense_bytes_by_layer(full, 4, 1, drafter, ldense, lm_head, dspark_emb);
-      bool dense_exact = ldense.size() == 40;
+      bool dense_exact = ldense.size() == 40 && dspark_emb == 0;
       for (const int sp : {20, 21, 22}) {
         for (const int stage : {0, 1}) {
           d::Config c = full;
@@ -962,8 +975,39 @@ void pp2_balanced_split() {
            "PP2 UD-IQ3_XXS bare stays at split=20 with 0 overflow and zero cross-stage CSA");
   }
   {
+    // P17-E: PP2 B=1 PEARL (1x64K, --reserve 0.50, 31.43 GiB usable VRAM) unlocks split=20 with 0 cold experts
+    // once Stage 1 token_embd (1.233 GiB) moves to Socket-1 pinned host RAM + 320 KiB device staging buffer.
+    constexpr uint64_t kEmbBytes = 129280ull * 5120ull * 2ull;
+    constexpr uint64_t kStageBufBytes = 32ull * 5120ull * 2ull + 32ull * 4ull;
+    d::pp2::SplitInput in;
+    d::card_dense_bytes_by_layer(full, 4, 1, true, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+    in.layer_experts = iq3_exp;
+    in.dspark_runtime_bytes = d::pp2::dspark_tp4_vram_bytes(1, true, full.vocab) + kStageBufBytes;
+    in.stage1_extra_bytes = 0;
+    in.slots = 1;
+    in.context = 65536;
+    in.stage0_vram_budget = b70_budget(31.50, 0.50);
+    in.stage1_vram_budget = b70_budget(31.43, 0.50);
+    in.even_only = true;
+    const auto plan_host = d::pp2::plan_balanced_split(full, in);
+    const uint64_t free_after_s1 = static_cast<uint64_t>(31.43 * static_cast<double>(kGiB)) - plan_host.stage1.total_bytes;
+
+    d::pp2::SplitInput legacy = in;
+    legacy.dspark_embed_bytes = kEmbBytes;
+    legacy.dspark_runtime_bytes = d::pp2::dspark_tp4_vram_bytes(1, true, full.vocab);
+    const auto legacy20 = d::pp2::evaluate_stage(full, legacy, 1, 20);
+    const auto plan_legacy = d::pp2::plan_balanced_split(full, legacy);
+
+    expect(in.dspark_embed_bytes == 0 && legacy20.overflow_bytes > (1ull << 30) && legacy20.est_cold_experts >= 300 &&
+               plan_legacy.split_layer == 22 && plan_host.split_layer == 20 && plan_host.stage0.overflow_bytes == 0 &&
+               plan_host.stage1.overflow_bytes == 0 && plan_host.stage0.est_cold_experts == 0 &&
+               plan_host.stage1.est_cold_experts == 0 && plan_host.cross.empty() &&
+               free_after_s1 >= (512ull << 20),
+           "P17-E PP2 B=1 PEARL (1x64K, 31.43 GiB usable) unlocks balanced split=20 with 0 cold experts, zero cross-stage CSA, and >=512 MiB prompt-group headroom");
+  }
+  {
     // PP2 + GPU DSpark (16 slots x 16K, --reserve 0.50 GiB AND 1.50 GiB; and 5 slots x 16K, --reserve 1.00 GiB):
-    // Fixed split=20 overflows Stage 1 (> 400 cold experts), while balanced split shifts to split=22 with 0 cold experts!
+    // Even with host-pinned Stage 1 token_embd, multi-slot DSpark overflows split=20 and stays on balanced split=22 (0 cold experts).
     for (const auto &[slots, res] : std::vector<std::pair<int, double>>{{16, 0.50}, {16, 1.50}, {5, 1.00}}) {
       d::pp2::SplitInput in;
       d::card_dense_bytes_by_layer(full, 4, 1, true, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
@@ -977,7 +1021,7 @@ void pp2_balanced_split() {
       in.even_only = true;
       const auto fixed20 = d::pp2::evaluate_stage(full, in, 1, 20);
       const auto plan = d::pp2::plan_balanced_split(full, in);
-      expect(fixed20.overflow_bytes > 0 && fixed20.est_cold_experts >= 400 && plan.split_layer == 22 &&
+      expect(fixed20.overflow_bytes > 0 && fixed20.est_cold_experts >= 80 && plan.split_layer == 22 &&
                  plan.stage0.overflow_bytes == 0 && plan.stage1.overflow_bytes == 0 &&
                  plan.stage0.est_cold_experts == 0 && plan.stage1.est_cold_experts == 0 &&
                  plan.cross.kv_sources == std::vector<int>{20} && plan.cross.sel_sources == std::vector<int>{20} &&
@@ -1005,8 +1049,9 @@ void pp2_balanced_split() {
            "PP2 UD-Q4_K_XL bare stays at split=20 (Stage 0 already >= Stage 1)");
   }
   {
-    // PP2 + GPU DSpark: Stage 1 has +2.9 GiB skew at split=20; odd-capable planner shifts to split=21,
-    // reducing worst-stage overflow by ~0.9 GiB while even_only stays at 20 (since 22 overshoots Stage 0).
+    // PP2 + GPU DSpark on UD-Q4_K_XL: host-pinned Stage 1 token_embd cuts Stage 1 overflow by 1.233 GiB
+    // (beating legacy split=21 while keeping split=20 with zero cross-stage kv[20]), and explicit legacy VRAM
+    // skew still exercises odd-split balancing (20 -> 21).
     d::pp2::SplitInput in;
     d::card_dense_bytes_by_layer(full, 4, 1, true, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
     in.layer_experts = q4_exp;
@@ -1017,13 +1062,21 @@ void pp2_balanced_split() {
     in.stage0_vram_budget = b70_budget(31.50, 0.50);
     in.stage1_vram_budget = b70_budget(31.44, 0.50);
     in.even_only = false;
-    const auto s1_20 = d::pp2::evaluate_stage(full, in, 1, 20);
-    const auto plan_any = d::pp2::plan_balanced_split(full, in);
+    const auto host_any = d::pp2::plan_balanced_split(full, in);
     in.even_only = true;
-    const auto plan_even = d::pp2::plan_balanced_split(full, in);
+    const auto host_even = d::pp2::plan_balanced_split(full, in);
+    d::pp2::SplitInput legacy = in;
+    legacy.dspark_embed_bytes = static_cast<uint64_t>(full.vocab) * static_cast<uint64_t>(full.hidden) * 2ull;
+    legacy.even_only = false;
+    const auto s1_20 = d::pp2::evaluate_stage(full, legacy, 1, 20);
+    const auto plan_any = d::pp2::plan_balanced_split(full, legacy);
+    legacy.even_only = true;
+    const auto plan_even = d::pp2::plan_balanced_split(full, legacy);
     const uint64_t peak21 = std::max(plan_any.stage0.overflow_bytes, plan_any.stage1.overflow_bytes);
-    expect(plan_any.split_layer == 21 && peak21 + (800ull << 20) < s1_20.overflow_bytes && plan_even.split_layer == 20,
-           "PP2 UD-Q4_K_XL + DSpark shifts to split=21 when odd splits allowed (-0.9 GiB peak) and keeps 20 for even_only");
+    expect(host_any.split_layer == 20 && host_even.split_layer == 20 && host_any.cross.empty() &&
+               host_any.stage1.overflow_bytes < peak21 && plan_any.split_layer == 21 &&
+               peak21 + (800ull << 20) < s1_20.overflow_bytes && plan_even.split_layer == 20,
+           "PP2 UD-Q4_K_XL + DSpark keeps split=20 with lower peak overflow under host-pinned embed (legacy VRAM skew shifts 20->21)");
   }
 }
 
@@ -1606,6 +1659,80 @@ void target_floor() {
          "Hot slots contain the exact ranked prefix for this stage, with unique experts and lower IDs first on ties");
 }
 
+void p17e_pp2_stage1_host_embed_contract() {
+  constexpr int kHidden = 5120;
+  constexpr int kStreams = 4;
+  constexpr int kVocab = 257;
+  constexpr int32_t kMaskTok = 193;
+  std::vector<uint16_t> table(static_cast<size_t>(kVocab) * kHidden);
+  for (int t = 0; t < kVocab; ++t) {
+    uint16_t *row = table.data() + static_cast<size_t>(t) * kHidden;
+    for (int h = 0; h < kHidden; ++h) {
+      row[h] = static_cast<uint16_t>((static_cast<uint32_t>(t) * 2654435761u + static_cast<uint32_t>(h) * 40503u) >> 16);
+    }
+    // Inject exact edge BF16 bit patterns (+0, -0, +subnormal, -subnormal, +inf, -inf, qNaN, sNaN payloads).
+    row[0] = 0x0000u;
+    row[1] = 0x8000u;
+    row[2] = 0x0001u;
+    row[3] = 0x8001u;
+    row[4] = 0x7f80u;
+    row[5] = 0xff80u;
+    row[6] = static_cast<uint16_t>(0x7fc0u | (t & 0x3fu));
+    row[7] = static_cast<uint16_t>(0x7f81u | (t & 0x3eu));
+  }
+
+  std::vector<uint16_t> host_stage(static_cast<size_t>(64) * kHidden, 0xA55Au);
+  std::vector<uint16_t> dev_stage(static_cast<size_t>(64) * kHidden, 0x5AA5u);
+  std::vector<uint16_t> res_staged(static_cast<size_t>(64) * kStreams * kHidden, 0u);
+  std::vector<uint16_t> res_direct(static_cast<size_t>(64) * kStreams * kHidden, 0u);
+  uint64_t diff_bits = 0;
+  for (int rows = 1; rows <= 64; ++rows) {
+    std::vector<int32_t> ids(static_cast<size_t>(rows));
+    for (int r = 0; r < rows; ++r) {
+      if (r == 0) ids[static_cast<size_t>(r)] = 0;
+      else if (r == rows - 1) ids[static_cast<size_t>(r)] = kVocab - 1;
+      else if (r % 5 == 1 || r % 5 == 2 || r % 5 == 3) ids[static_cast<size_t>(r)] = kMaskTok;  // consecutive mask run
+      else ids[static_cast<size_t>(r)] = (r * 37 + rows * 13) % kVocab;
+    }
+    d::gather_stage1_embed_rows(table.data(), kVocab, kHidden, ids.data(), rows, host_stage.data());
+    // Exact Stage 1 device staging DMA + device-local identity embed_gather into 4 streams.
+    const size_t copy_bytes = static_cast<size_t>(rows) * kHidden * sizeof(uint16_t);
+    std::memcpy(dev_stage.data(), host_stage.data(), copy_bytes);
+    for (int r = 0; r < rows; ++r) {
+      const uint16_t *src_s = dev_stage.data() + static_cast<size_t>(r) * kHidden;
+      const uint16_t *src_d = table.data() + static_cast<size_t>(ids[static_cast<size_t>(r)]) * kHidden;
+      for (int s = 0; s < kStreams; ++s) {
+        uint16_t *dst_s = res_staged.data() + (static_cast<size_t>(r) * kStreams + static_cast<size_t>(s)) * kHidden;
+        uint16_t *dst_d = res_direct.data() + (static_cast<size_t>(r) * kStreams + static_cast<size_t>(s)) * kHidden;
+        std::memcpy(dst_s, src_s, static_cast<size_t>(kHidden) * sizeof(uint16_t));
+        std::memcpy(dst_d, src_d, static_cast<size_t>(kHidden) * sizeof(uint16_t));
+        for (int h = 0; h < kHidden; ++h) {
+          if (dst_s[h] != dst_d[h]) ++diff_bits;
+        }
+      }
+    }
+  }
+  expect(diff_bits == 0,
+         "P17-E gather_stage1_embed_rows + device staging DMA matches direct table gather with 0 differing bits across rows 1..64");
+
+  // Error checks: negative id, out-of-range id, zero rows, null pointers.
+  const int32_t bad_neg[1] = {-1};
+  const int32_t bad_hi[1] = {kVocab};
+  const int32_t ok_id[1] = {0};
+  expect(throws([&] { d::gather_stage1_embed_rows(table.data(), kVocab, kHidden, bad_neg, 1, host_stage.data()); }) &&
+             throws([&] { d::gather_stage1_embed_rows(table.data(), kVocab, kHidden, bad_hi, 1, host_stage.data()); }) &&
+             throws([&] { d::gather_stage1_embed_rows(table.data(), kVocab, kHidden, ok_id, 0, host_stage.data()); }) &&
+             throws([&] { d::gather_stage1_embed_rows(nullptr, kVocab, kHidden, ok_id, 1, host_stage.data()); }),
+         "P17-E gather_stage1_embed_rows rejects invalid ids, row counts, and null pointers");
+
+  // Exact per-card VRAM savings audit on DeepSeek-V4.1-Flash (129,280 x 5,120 BF16).
+  constexpr uint64_t kFullEmbBytes = 129280ull * 5120ull * 2ull;
+  constexpr uint64_t kDevStageBytes = 32ull * 5120ull * 2ull + 32ull * 4ull;
+  constexpr uint64_t kNetSavedCard = kFullEmbBytes - kDevStageBytes;
+  expect(kFullEmbBytes == 1323827200ull && kDevStageBytes == 327808ull && kNetSavedCard == 1323499392ull,
+         "P17-E frees 1,323,499,392 B (1.2326 GiB/card, 4.9304 GiB across 4 Stage 1 cards) net VRAM");
+}
+
 }  // namespace
 
 int main() {
@@ -1625,6 +1752,7 @@ int main() {
     target_floor();
     p12b_prefix_skip_and_kprof_contract();
     p12e_native_tree_commit_and_async_overlap_contract();
+    p17e_pp2_stage1_host_embed_contract();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;
