@@ -102,15 +102,15 @@ EngramEvents engram_add(sycl::queue &q, const EngramShape &s, int rows, const en
   EngramEvents ev;
   if (emb_host) ev.up = q.memcpy(sc.emb, emb_host, static_cast<size_t>(rows) * s.emb * sizeof(engram_bf16));
   DenseWeights kv_w = w.kv;
-  if (rows <= 8) kv_w.l2 = DenseL2::stream;
+  if (rows > 1 && rows <= 8) kv_w.l2 = DenseL2::stream;
   ev.kv = dense_gemm(q, rows, sc.emb, kv_w, sc.kv, kv_ks);
   const float eps = s.eps, inv_sqrt_h = 1.f / sycl::sqrt(static_cast<float>(H));
   const float *kv = sc.kv, *gate = w.gate;
-  if (H <= kEsimdMaxChunks16 * 16 * kEsimdChunk && (H % (16 * kEsimdChunk)) == 0) {
+  if (rows > 1 && H <= kEsimdMaxChunks16 * 16 * kEsimdChunk && (H % (16 * kEsimdChunk)) == 0) {
     ev.gate = gate_esimd<16, kEsimdMaxChunks16>(q, rows, S, H, C, KV, eps, inv_sqrt_h, kv, gate, res);
     return ev;
   }
-  if (H <= kEsimdMaxChunks8 * 8 * kEsimdChunk && (H % (8 * kEsimdChunk)) == 0) {
+  if (rows > 1 && H <= kEsimdMaxChunks8 * 8 * kEsimdChunk && (H % (8 * kEsimdChunk)) == 0) {
     ev.gate = gate_esimd<8, kEsimdMaxChunks8>(q, rows, S, H, C, KV, eps, inv_sqrt_h, kv, gate, res);
     return ev;
   }

@@ -1866,7 +1866,7 @@ template <int kM>
 sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
                         uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, const MoeCpuLink &cpu = {},
                         const float *bias = nullptr) {
-  if (moe_esimd::can_route_esimd<kM>(s, rows, cpu))
+  if ((rows != 1 || s.route != MoeRouteMode::sqrt_softplus_norm) && moe_esimd::can_route_esimd<kM>(s, rows, cpu))
     return moe_esimd::dispatch_route_esimd<kM>(q, s, rows, logits, ld, blobs, rt, hits, bias);
   // The CPU path and the key guards compiled only where needed; with the select-only ordered16 the 512-expert
   constexpr int kBig = kMoeMaxExperts / kRouteLanes;
@@ -2233,7 +2233,9 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   MoeEvents e;
   const bool fuse8 = s.a8 && s.a8_fuse;
   const MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
-  if (!fuse8 && moe_esimd::can_fuse_router_route<kM>(s, rows, w, sc, link)) {
+  // At one row the v3 GEMM and subgroup route beat the fused work groups on B70.
+  const bool single_ds = rows == 1 && s.route == MoeRouteMode::sqrt_softplus_norm;
+  if (!single_ds && !fuse8 && moe_esimd::can_fuse_router_route<kM>(s, rows, w, sc, link)) {
     e.router = moe_esimd::dispatch_fused<kM>(q, s, rows, x, w, sc);
   } else {
     if (fuse8) {  // x's rotate + quantise in the router's launch
@@ -2242,7 +2244,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       e.router = dense_gemm_rq(q, rows, x, w.router, sc.logits, j);
     } else {
       DenseWeights rw = w.router;
-      if (rows <= 8 && s.iq) rw.l2 = DenseL2::stream;
+      if (!single_ds && rows <= 8 && s.iq) rw.l2 = DenseL2::stream;
       e.router = dense_gemm(q, rows, x, rw, sc.logits);
     }
     stamp_part(q, sc, 0);
