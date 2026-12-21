@@ -29,7 +29,7 @@
 // host reference: one table; the hot table + 2 ring-piece tables (accumulate); one pass. NMSE <= 5e-5 (kBoundDp). Also
 // moe_route_picks bit for bit. Also the expert passes (MoeRowsScratch pk_*).
 // --picks-bench [layer]: the card model above: moe_rows_picks at G = 512, 1024, 4096 vs moe_decode in 32-row steps.
-// --q4k-tp4: Mixed IQ3+ types on DeepSeek's 4-card layout, synthetic experts, no data (run_q4k_tp4).
+// --q4k-tp4: Mixed IQ3+ on TP4 and MXFP4 panels on TP8, synthetic experts, no data (run_q4k_tp4).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1473,20 +1473,22 @@ static std::string first_bit_diff(const T *ref, const T *got, int n) {
   return {};
 }
 
-// --q4k-tp4: Mixed IQ3+ types on DeepSeek's 4-card layout (hidden 5,120, inner 2,304).
-// Each card stores 18 MXFP4 blocks or three 256-weight super-blocks per down row.
-// One device runs the 4 cards' blobs one after the other and adds the 4 partials. y vs a double reference on
+// --q4k-tp4: Mixed IQ3+ types on DeepSeek's TP4 layout and TP8 MXFP4 verification.
+// MXFP4 down has 18 or 9 blocks per row. The last tile holds two blocks or one.
+// One device runs each card's blob and adds the partials. y vs a double reference on
 // iq_dequant_row's weights (bf16 x, g, u, h; x and h rounded to int8 in groups of 32 as the kernels do): NMSE <= kBound.
-// Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on core5 (cfb97378). Steps of 1 and 8 rows,
+// Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on core5 (cfb97378). Steps of 1 to 8 rows,
 // 3 slots: 2 experts with different row masks and a null blob (a host-pool expert: its partial must stay untouched).
-int run_q4k_tp4(sycl::queue &q) {
-  constexpr int Hd = 5120, Id = 2304, C = 4, kN = 3;
+template <int C>
+void check_iq_shards(sycl::queue &q) {
+  constexpr int Hd = 5120, Id = 2304, kN = 3;
   using T = k::IqType;
   const std::pair<T, T> formats[] = {
       {T::q4_k, T::q4_k}, {T::q4_k, T::q6_k}, {T::q4_k, T::iq4_xs},
       {T::iq3_xxs, T::iq3_s}, {T::iq3_s, T::iq3_xxs}, {T::q6_k, T::mxfp4},
       {T::mxfp4, T::iq4_xs}, {T::iq4_xs, T::q4_k},
       {T::q3_k, T::mxfp4}, {T::iq3_xxs, T::q3_k}, {T::mxfp4, T::mxfp4},
+      {T::iq3_xxs, T::mxfp4},
   };
   std::mt19937 rng(11);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1512,6 +1514,8 @@ int run_q4k_tp4(sycl::queue &q) {
   const auto streamed = [](T t) { return t == T::mxfp4 || t == T::q3_k || t == T::iq3_xxs || t == T::iq3_s; };
   const bool defaults = !std::getenv("XEN_IQ_GU") && !std::getenv("XEN_IQ_DN") && !std::getenv("XEN_IQ_PREQ");
   for (const auto &[gu, dn] : formats) {
+    const bool test_palette = defaults && dn == T::mxfp4 && streamed(gu);
+    if (C == 8 && !test_palette) continue;
     k::MoeShape s;
     s.hidden = Hd, s.inter = Id, s.experts = 384, s.topk = kN, s.shared_inter = Id;
     s.cards = C, s.tp = true, s.iq = true, s.act_clamp = kClamp;
@@ -1520,7 +1524,6 @@ int run_q4k_tp4(sycl::queue &q) {
     const k::IqBlobLayout &l = w.iq;
     // Only down can be compact Q3_K. Also exercise native Q3_K gate/up
     // with a packed MXFP4 down projection, as in the mixed model.
-    const bool test_palette = defaults && dn == T::mxfp4 && (gu == T::mxfp4 || gu == T::q3_k);
     const bool test_compact = defaults && dn == T::q3_k;
     const bool test_packed = test_palette || test_compact;
     auto alt = w;
@@ -1529,7 +1532,7 @@ int run_q4k_tp4(sycl::queue &q) {
       // Leave room for a raw panel in gate and down. Up stays entirely packed.
       k::mxgpu::configure(alt.iq, k::mxgpu::packed_bytes(Id / C, Hd / 32) + 32 * 32 * 3 / 4,
                          k::mxgpu::packed_bytes(Hd, l.dn_nb()) + 32 * l.dn_nb() * 3 / 4);
-      CHECK(alt.iq.mx_gu == (gu == T::mxfp4) && alt.iq.mx_dn, "TP4 MXFP4 palette layout");
+      CHECK(alt.iq.mx_gu == (gu == T::mxfp4) && alt.iq.mx_dn && l.dn_nb() == Id / (32 * C), "TP%d MXFP4 palette layout", C);
     } else if (test_compact) {
       alt.iq = k::iq_tp_layout(Hd, Id, C, gu, dn, true);
       CHECK(alt.iq.compact_dn && alt.iq.device_dn_row_bytes() == 260, "TP4 Q3_K compact layout");
@@ -1542,8 +1545,8 @@ int run_q4k_tp4(sycl::queue &q) {
       fill(G[e], gu, static_cast<size_t>(Id) * (Hd / 256));
       fill(U[e], gu, static_cast<size_t>(Id) * (Hd / 256));
       fill(D[e], dn, static_cast<size_t>(Hd) * (Id / 256));
-      if (test_palette && gu == T::mxfp4 && e == 1) {
-        G[e][0] = 120;
+      if (test_palette && e == 1) {
+        if (gu == T::mxfp4) G[e][0] = 120;
         D[e][D[e].size() - 17] = 120;
       }
       for (int c = 0; c < C; ++c) {  // a card blob: [gate rows][up rows][down rows of dn_nb() blocks from dn_first(c)]
@@ -1588,7 +1591,7 @@ int run_q4k_tp4(sycl::queue &q) {
           hf[static_cast<size_t>(r) * Id + i] = static_cast<float>(bf16(gb / (1.f + std::exp(-gb)) * ub));
         }
       }
-      for (int r = 0; r < 8; ++r) quant_groups(hf.data() + static_cast<size_t>(r) * Id, Id, 32);  // 32 divides 576: no group spans the cards
+      for (int r = 0; r < 8; ++r) quant_groups(hf.data() + static_cast<size_t>(r) * Id, Id, 32);  // Both shards contain whole groups.
       yref[e].resize(static_cast<size_t>(8) * Hd);
       for (int n = 0; n < Hd; ++n) {
         k::iq_dequant_row(dn, D[e].data() + n * drb, wd.data(), Id);
@@ -1599,8 +1602,9 @@ int run_q4k_tp4(sycl::queue &q) {
         }
       }
     }
-    for (int rows : {1, 8}) {
-      const int kM = rows == 1 ? 4 : 8, HW = std::max(s.inter, s.shared_inter), slots = kM * s.topk + 1;
+    for (int rows : {1, 4, 5, 8}) {
+      if (C == 4 && rows != 1 && rows != 8) continue;
+      const int kM = rows <= 4 ? 4 : 8, HW = std::max(s.inter, s.shared_inter), slots = kM * s.topk + 1;
       const size_t h_elems = static_cast<size_t>(slots) * kM * HW, p_elems = static_cast<size_t>(slots) * kM * Hd;
       k::MoeScratch sc;
       sc.route = sycl::malloc_device<k::MoeRoute>(1, q);
@@ -1691,9 +1695,9 @@ int run_q4k_tp4(sycl::queue &q) {
           }
         }
       const double nmse = den > 0 ? num / den : 1.0;
-      std::printf("q4k-tp4 %s / %s rows %d: 4 cards' y vs the reference NMSE %.3e\n", type_name(gu), type_name(dn), rows, nmse);
-      CHECK(nmse <= kBound && std::isfinite(nmse), "q4k-tp4 %s / %s rows %d: NMSE %.3g > %.0e", type_name(gu), type_name(dn), rows, nmse, kBound);
-      CHECK(pool_ok, "q4k-tp4 %s / %s rows %d: the null-blob slot's partial changed", type_name(gu), type_name(dn), rows);
+      std::printf("q4k-tp%d %s / %s rows %d: %d cards' y vs the reference NMSE %.3e\n", C, type_name(gu), type_name(dn), rows, C, nmse);
+      CHECK(nmse <= kBound && std::isfinite(nmse), "q4k-tp%d %s / %s rows %d: NMSE %.3g > %.0e", C, type_name(gu), type_name(dn), rows, nmse, kBound);
+      CHECK(pool_ok, "q4k-tp%d %s / %s rows %d: the null-blob slot's partial changed", C, type_name(gu), type_name(dn), rows);
       sycl::free(sc.route, q), sycl::free(sc.h, q), sycl::free(sc.partial, q), sycl::free(dx, q);
     }
     for (int c = 0; c < C; ++c)
@@ -1702,6 +1706,11 @@ int run_q4k_tp4(sycl::queue &q) {
         if (test_packed) sycl::free(packed[c][e], q);
       }
   }
+}
+
+int run_q4k_tp4(sycl::queue &q) {
+  check_iq_shards<4>(q);
+  check_iq_shards<8>(q);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "OK", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
