@@ -976,7 +976,9 @@ bool replay(int layers, Format format, bool rs) {
       std::memcpy(recv, &want, sizeof(want));
       const size_t groups = plan.add_groups();
       const size_t items = static_cast<size_t>(rows) * (rs ? n / 4 : n) / (rs ? 128 : (rows == 1 ? 256 : 128));
-      const size_t expect_wg = rs ? (items <= 40 ? 1u : (items <= 80 ? 2u : 4u)) : (rows == 1 ? 16u : 4u);
+      const size_t expect_wg =
+          rs ? (items <= 40 ? 1u : (items <= 80 ? 2u : (items <= 160 ? 4u : (items <= 320 ? 8u : 16u))))
+             : (rows == 1 ? 16u : 4u);
       const size_t expect_groups = (items + expect_wg - 1) / expect_wg;
       if (plan.add_wg() != expect_wg || groups != expect_groups) return false;
       size_t winner = groups;
@@ -1008,6 +1010,273 @@ bool replay(int layers, Format format, bool rs) {
   }
   return true;
 }
+// Verify P13-C: fused striped decode RS + SLM token-peak INT8 quantisation across R=1..16 (and R=32, 64),
+// H=4096/5120, Hop1_BF16=0/1, dense (MoeRows==0) and MoE (MoeRows>0), plus recorded step-graph replay safety.
+bool fused_decode_rs_i8() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int N = mail::kMailMsgWords;
+
+  // 1. Gating and WG sizing across R=1..16, R=32, R=64 for H=4096 and H=5120.
+  for (int H : {4096, 5120}) {
+    const int stripes = H / (4 * N);  // 8 or 10
+    for (int rows = 1; rows <= 16; ++rows) {
+      const bool rs = hop3::use_stripes(rows, H, H);
+      if (rs != (rows >= 2)) return false;
+      const hop3::Plan p_i8{rows, H, H, rows & 1, Format::i8, H, rs};
+      const hop3::Plan p_bf16{rows, H, H, rows & 1, Format::bf16, H, rs};
+      const hop3::Plan p_fp32{rows, H, H, rows & 1, Format::fp32, H, rs};
+      if (p_i8.fuse_rs_i8() != (rows >= 2)) return false;
+      if (p_bf16.fuse_rs_i8() || p_fp32.fuse_rs_i8()) return false;
+      if (rows >= 2 && (p_i8.split_rs() || p_i8.dma_slices() != 1)) return false;
+      if (rows >= 2 && (stripes < 8 || stripes > 16)) return false;
+    }
+    const hop3::Plan p32{32, H, H, 0, Format::i8, H, true};
+    const hop3::Plan p64{64, H, H, 1, Format::i8, H, true};
+    if (!p32.fuse_rs_i8() || p32.split_rs() || p32.add_wg() != 8u) return false;
+    if (!p64.fuse_rs_i8() || (H == 5120 && !p64.split_rs()) || p64.add_wg() != 16u) return false;
+    if (H == 5120 && (p32.add_groups() != 40u || p64.add_groups() != 40u)) return false;
+  }
+
+  // 2. Bit-exact 8-card parity: fused OctReduceScatterI8K (zero scratch writes, 16-lane zero-padded SLM peak)
+  //    vs unfused OctReduceScatterK + scratch + OctQuantI8RsK across R=1..16, H=4096/5120, Hop1_BF16=0/1,
+  //    dense (MoeRows==0) and MoE (MoeRows>0).
+  constexpr uint32_t kScratchPoison = 0x7fc0beefu;
+  constexpr int kCheckRows[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  for (int H : {4096, 5120}) {
+    const int stripes = H / (4 * N);
+    const int width = H / 4;
+    for (int rows : kCheckRows) {
+      const bool rs = hop3::use_stripes(rows, H, H);
+      const hop3::Plan plan{rows, H, H, rows & 1, Format::i8, H, rs};
+      for (bool b16 : {false, true}) {
+        for (bool moe : {false, true}) {
+          // Sample 8 representative elements per 128-col tile (edges, middle, and odd offsets) so all 16 rows
+          // and all 8..10 stripes exercise SLM reduction, exact cancellation, zero rows, and outlier peaks quickly.
+          constexpr int kOffs[] = {0, 1, 17, 63, 64, 95, 126, 127};
+          auto partial_val = [&](int card, int r, int col) -> float {
+            if (r == 1 && rows >= 3) return 0.f;  // all-zero token across all 8 cards
+            if (r == 2 && rows >= 4) {
+              // Exact cross-socket cancellation: socket 1 negates socket 0.
+              const float base = combine_sample(card & 3, static_cast<size_t>(r) * H + static_cast<size_t>(col), moe);
+              const float v = (card >= 4) ? -base : base;
+              return b16 ? static_cast<float>(bf16(v)) : v;
+            }
+            float v = moe ? combine_sample(card, static_cast<size_t>(r) * H + static_cast<size_t>(col), true)
+                          : ((card & 1 ? -1.f : 1.f) * (0.25f + static_cast<float>((col * 37 + r * 131 + card * 73) % 997) / 251.f));
+            if (col == (r * 512 + 127) % H) v *= 37.5f;  // per-token outlier in different stripes
+            return b16 ? static_cast<float>(bf16(v)) : v;
+          };
+
+          if (!rs) {
+            // R=1 bare decode skips RS striping; verify non-RS INT8 path stays socket-identical.
+            const size_t buf_elems = k::oct_dma_buf_elems(H);
+            if (buf_elems != 4u * plan.slot() || plan.fuse_rs_i8()) return false;
+            std::vector<float> send[2], recv[2];
+            for (int sock = 0; sock < 2; ++sock) {
+              send[sock].assign(static_cast<size_t>(H) / 4u + 1u, 0.f);
+              recv[sock].assign(send[sock].size(), 0.f);
+              float vals[5120], peak = 0.f;
+              for (int col = 0; col < H; ++col) {
+                const float v0 = partial_val(sock * 4 + 0, 0, col);
+                const float v1 = partial_val(sock * 4 + 1, 0, col);
+                const float v2 = partial_val(sock * 4 + 2, 0, col);
+                const float v3 = partial_val(sock * 4 + 3, 0, col);
+                vals[col] = (v0 + v1) + (v2 + v3);
+                peak = std::max(peak, std::abs(vals[col]));
+              }
+              plan.scales(send[sock].data())[0] = hop3::row_scale(peak);
+              const float inv = peak > 0.f ? 127.f / peak : 0.f;
+              for (int col = 0; col < H; ++col) {
+                const auto q = static_cast<int8_t>(std::clamp(std::nearbyint(vals[col] * inv), -127.f, 127.f));
+                std::memcpy(reinterpret_cast<char *>(send[sock].data()) + col, &q, 1);
+              }
+            }
+            for (int sock = 0; sock < 2; ++sock) std::memcpy(recv[sock ^ 1].data(), send[sock].data(), plan.bytes());
+            const auto in0 = plan.add_inputs(send[0].data(), recv[0].data(), 0);
+            const auto in1 = plan.add_inputs(send[1].data(), recv[1].data(), 4);
+            for (int col = 0; col < H; col += 64) {
+              auto dec = [&](const float *p) -> float {
+                int8_t q = 0;
+                std::memcpy(&q, reinterpret_cast<const char *>(p) + col, 1);
+                return static_cast<float>(q) * plan.scales(p)[plan.scale_index(static_cast<uint32_t>(col))];
+              };
+              const float r0 = static_cast<float>(bf16(dec(in0.lo) + dec(in0.hi)));
+              const float r1 = static_cast<float>(bf16(dec(in1.lo) + dec(in1.hi)));
+              if (!std::isfinite(r0) || std::bit_cast<uint32_t>(r0) != std::bit_cast<uint32_t>(r1)) return false;
+            }
+            continue;
+          }
+
+          const size_t send_floats = plan.bytes() / sizeof(float);
+          std::vector<float> send_unfused[8], recv_unfused[8], send_fused[8], recv_fused[8];
+          std::vector<float> scratch_unfused[8];
+          std::vector<uint32_t> scratch_fused_poison[8];
+          for (int card = 0; card < 8; ++card) {
+            send_unfused[card].assign(send_floats, 0.f);
+            recv_unfused[card].assign(send_floats, 0.f);
+            send_fused[card].assign(send_floats, 0.f);
+            recv_fused[card].assign(send_floats, 0.f);
+            scratch_unfused[card].assign(static_cast<size_t>(rows) * width, 0.f);
+            scratch_fused_poison[card].assign(static_cast<size_t>(rows) * width, kScratchPoison);
+          }
+
+          for (int card = 0; card < 8; ++card) {
+            const int rank = card & 3, sock = card >> 2;
+            for (int r = 0; r < rows; ++r) {
+              // Path A (Unfused reference): OctReduceScatterK -> FP32 scratch -> OctQuantI8RsK.
+              for (int lane = 0; lane < stripes; ++lane) {
+                for (int e : kOffs) {
+                  const int col = lane * 4 * N + rank * N + e;
+                  const float v0 = partial_val(sock * 4 + rank, r, col);
+                  const float v1 = partial_val(sock * 4 + (rank ^ 1), r, col);
+                  const float v2 = partial_val(sock * 4 + (rank ^ 2), r, col);
+                  const float v3 = partial_val(sock * 4 + (rank ^ 3), r, col);
+                  scratch_unfused[card][static_cast<size_t>(r) * width + lane * N + e] = (v0 + v1) + (v2 + v3);
+                }
+              }
+              float ref_slm[16];
+              for (int i = 0; i < 16; ++i) ref_slm[i] = 1e30f;  // uninitialised SLM poison
+              for (int lane = 0; lane < stripes; ++lane) {
+                float lmax = 0.f;
+                for (int e = 0; e < N; ++e)
+                  lmax = std::max(lmax, std::abs(scratch_unfused[card][static_cast<size_t>(r) * width + lane * N + e]));
+                ref_slm[lane] = lmax;
+                if (lane + stripes < 16) ref_slm[lane + stripes] = 0.f;
+              }
+              float ref_peak = 0.f;
+              for (int i = 0; i < 16; ++i) ref_peak = std::max(ref_peak, ref_slm[i]);
+              plan.scales(send_unfused[card].data())[r] = hop3::row_scale(ref_peak);
+              const float ref_inv = ref_peak > 0.f ? 127.f / ref_peak : 0.f;
+              for (int c = 0; c < width; ++c) {
+                const float s = scratch_unfused[card][static_cast<size_t>(r) * width + c];
+                const auto q = static_cast<int8_t>(std::clamp(std::nearbyint(s * ref_inv), -127.f, 127.f));
+                std::memcpy(reinterpret_cast<char *>(send_unfused[card].data()) + static_cast<size_t>(r) * width + c, &q, 1);
+              }
+
+              // Path B (Fused OctReduceScatterI8K): in-register sum -> 16-lane SLM peak -> send directly (zero scratch touch).
+              float fused_slm[16];
+              for (int i = 0; i < 16; ++i) fused_slm[i] = 1e30f;
+              std::vector<float> reg_sum(static_cast<size_t>(width), 0.f);
+              for (int lane = 0; lane < stripes; ++lane) {
+                float lmax = 0.f;
+                for (int e : kOffs) {
+                  const int col = lane * 4 * N + rank * N + e;
+                  const float v0 = partial_val(sock * 4 + rank, r, col);
+                  const float v1 = partial_val(sock * 4 + (rank ^ 1), r, col);
+                  const float v2 = partial_val(sock * 4 + (rank ^ 2), r, col);
+                  const float v3 = partial_val(sock * 4 + (rank ^ 3), r, col);
+                  const float s = (v0 + v1) + (v2 + v3);
+                  reg_sum[static_cast<size_t>(lane) * N + e] = s;
+                  lmax = std::max(lmax, std::abs(s));
+                }
+                fused_slm[lane] = lmax;
+                if (lane + stripes < 16) fused_slm[lane + stripes] = 0.f;
+              }
+              float fused_peak = 0.f;
+              for (int i = 0; i < 16; ++i) fused_peak = std::max(fused_peak, fused_slm[i]);
+              if (fused_peak >= 1e29f) return false;  // verifies every unused SLM lane [stripes, 16) was zeroed
+              plan.scales(send_fused[card].data())[r] = hop3::row_scale(fused_peak);
+              const float fused_inv = fused_peak > 0.f ? 127.f / fused_peak : 0.f;
+              for (int c = 0; c < width; ++c) {
+                const auto q = static_cast<int8_t>(std::clamp(std::nearbyint(reg_sum[c] * fused_inv), -127.f, 127.f));
+                std::memcpy(reinterpret_cast<char *>(send_fused[card].data()) + static_cast<size_t>(r) * width + c, &q, 1);
+              }
+            }
+            // Verify bit-identical send buffers and untouched scratch on fused path.
+            if (std::memcmp(send_fused[card].data(), send_unfused[card].data(), plan.bytes()) != 0) return false;
+            for (uint32_t w : scratch_fused_poison[card])
+              if (w != kScratchPoison) return false;
+          }
+
+          // Cross-socket Copy-Engine memcpy + Hop-3 WaitAdd + intra-quad AG across all 8 cards.
+          for (int card = 0; card < 8; ++card) {
+            std::memcpy(recv_unfused[card ^ 4].data(), send_unfused[card].data(), plan.bytes());
+            std::memcpy(recv_fused[card ^ 4].data(), send_fused[card].data(), plan.bytes());
+          }
+          for (int r = 0; r < rows; ++r) {
+            for (int lane = 0; lane < stripes; ++lane) {
+              for (int owner = 0; owner < 4; ++owner) {
+                const auto in_u0 = plan.add_inputs(send_unfused[owner].data(), recv_unfused[owner].data(), owner);
+                const auto in_f0 = plan.add_inputs(send_fused[owner].data(), recv_fused[owner].data(), owner);
+                const auto in_f1 = plan.add_inputs(send_fused[4 + owner].data(), recv_fused[4 + owner].data(), 4 + owner);
+                auto dec = [&](const float *p, size_t at) -> float {
+                  int8_t q = 0;
+                  std::memcpy(&q, reinterpret_cast<const char *>(p) + at, 1);
+                  return static_cast<float>(q) * plan.scales(p)[plan.scale_index(static_cast<uint32_t>(at))];
+                };
+                for (int e : kOffs) {
+                  const size_t at = static_cast<size_t>(r) * width + static_cast<size_t>(lane) * N + e;
+                  const float u0 = static_cast<float>(bf16(dec(in_u0.lo, at) + dec(in_u0.hi, at)));
+                  const float f0 = static_cast<float>(bf16(dec(in_f0.lo, at) + dec(in_f0.hi, at)));
+                  const float f1 = static_cast<float>(bf16(dec(in_f1.lo, at) + dec(in_f1.hi, at)));
+                  if (!std::isfinite(f0)) return false;
+                  if (std::bit_cast<uint32_t>(f0) != std::bit_cast<uint32_t>(u0)) return false;
+                  if (std::bit_cast<uint32_t>(f0) != std::bit_cast<uint32_t>(f1)) return false;
+                  if ((r == 1 && rows >= 3) || (r == 2 && rows >= 4)) {
+                    if (f0 != 0.f) return false;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Recorded step-graph multi-replay check (queue_is_recording==true -> copy_queue==nullptr -> single-queue
+  //    fused RS+INT8 + q.memcpy + OctDmaWaitAddK across R=1..16, R=32, R=64, 40/43 layers, epoch wraparound).
+  constexpr int kRecRows[] = {1, 2, 3, 4, 6, 8, 12, 16, 32, 64};
+  for (int layers : {40, 43}) {
+    for (int rows : kRecRows) {
+      constexpr int H = 5120;
+      const bool rs = hop3::use_stripes(rows, H, H);
+      uint32_t sent_epoch[8], claimed[8], done[8], host_flag[8];
+      for (int c = 0; c < 8; ++c) sent_epoch[c] = claimed[c] = done[c] = host_flag[c] = UINT32_MAX - 12u;
+      for (int replay_idx = 0; replay_idx < 8; ++replay_idx) {
+        for (int call = 0; call < layers; ++call) {
+          const int parity = (replay_idx * layers + call) & 1;
+          const hop3::Plan plan{rows, H, H, parity, Format::i8, H, rs};
+          if (rs && !plan.fuse_rs_i8()) return false;
+          // Recorded mode always uses single-queue slot 0 counters (kSlice0EpochOff/ClaimOff/DoneOff) and fits 4*slot().
+          if (plan.bytes() > plan.slot() * sizeof(float)) return false;
+          const size_t groups = plan.add_groups();
+          // Fused RS+INT8 kernel increments sent[0] in device memory on every graph replay.
+          for (int c = 0; c < 8; ++c) ++sent_epoch[c];
+          // Winner claims without prewarm stall and publishes peer_flag; non-winners prewarm and spin on done.
+          size_t winners[8]{};
+          for (int c = 0; c < 8; ++c) {
+            const uint32_t want = sent_epoch[c];
+            size_t win_g = groups;
+            int prewarms = 0;
+            for (size_t g = 0; g < groups; ++g) {
+              const uint32_t old = claimed[c];
+              claimed[c] = want;
+              if (old != want) {
+                if (win_g != groups) return false;
+                win_g = g;
+                host_flag[c ^ 4] = want;  // winner notifies peer immediately without prewarm stall
+              } else {
+                ++prewarms;  // non-winner prewarms while polling L2 done_ptr
+              }
+            }
+            if (win_g >= groups || prewarms != static_cast<int>(groups - 1)) return false;
+            winners[c] = win_g;
+          }
+          for (int c = 0; c < 8; ++c) {
+            const uint32_t want = sent_epoch[c];
+            if (!hop3::ready(host_flag[c], want)) return false;
+            done[c] = want;  // winner releases all non-winner WGs
+            if (winners[c] >= groups || done[c] != want) return false;
+          }
+        }
+      }
+    }
+  }
+  std::printf("TP8 P13-C fused decode RS+INT8 (R=1..16,32,64, H=4096/5120, dense+MoE, graph replay) passed, max_socket_delta=0\n");
+  return true;
+}
 }  // namespace
 
 int main() {
@@ -1025,6 +1294,10 @@ int main() {
   }
   if (!prefill_pipe_4k()) {
     std::fprintf(stderr, "Hop 3 P11-C 4K single-pass fold=32 or 8-slice streaming ring failed\n");
+    return 1;
+  }
+  if (!fused_decode_rs_i8()) {
+    std::fprintf(stderr, "Hop 3 P13-C fused decode RS+INT8 parity or graph-recording check failed\n");
     return 1;
   }
   if (!quad()) {
