@@ -62,6 +62,7 @@ inline constexpr int kMaxSlots = 16;
 class Head;
 class HostAttn;
 class EngramTable;
+class CsaKvTierRuntime;
 struct BatchWindow;
 
 // The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
@@ -421,10 +422,12 @@ class Model {
   int64_t stream_reserve_ = 0;  // the VRAM per card the load kept out of the hot set for the stream (0: stream off)
   GroupStats gst_;
   struct PrefixCache;
+  void kv_tier_prepare_write(int slot, int64_t pos0, int64_t tokens);
   void prefix_upload_pages();
   void prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save);
   void prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t> &buf, bool save);
   std::shared_ptr<PrefixCache> prefix_;
+  std::shared_ptr<CsaKvTierRuntime> kv_tier_;
 };
 
 }  // namespace xenithium::arch::deepseek41

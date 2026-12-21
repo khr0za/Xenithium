@@ -20,6 +20,8 @@
 
 #include "model_internal.hpp"
 #include "xenithium/arch/deepseek41/csa_kv_tier.hpp"
+#include "xenithium/kernels/rows.hpp"
+#include "xenithium/rt/l0.hpp"
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
@@ -222,6 +224,16 @@ class CsaKvTierRuntime {
     tbl_pending_ = false;
   }
 
+  void drain_nothrow() noexcept {
+    for (int c = 0; c < nc_; ++c) {
+      if (copy_q_[static_cast<size_t>(c)]) {
+        try { copy_q_[static_cast<size_t>(c)]->wait(); } catch (...) {}
+      }
+    }
+    for (int rep = 0; rep < kMaxNumaReplicas; ++rep) d2h_pending_[static_cast<size_t>(rep)] = false;
+    tbl_pending_ = false;
+  }
+
   // Execute a CsaTierPlan asynchronously on dedicated Level-Zero copy engines with strict race-free barriers:
   //   1) Compute -> Copy GPU-side barrier per card
   //   2) Evicts (NUMA-local D2H lat + per-card D2D 16 KiB ik relocation)
@@ -238,12 +250,11 @@ class CsaKvTierRuntime {
 
     const size_t layer = static_cast<size_t>(sb.layer);
 
-    // 1. Order copy engines strictly after prior compute work on each card (GPU-side barrier in card_context(c)).
-    if (!plan.empty()) {
-      for (int c = 0; c < nc_; ++c) {
-        const sycl::event cmp_ev = fab_.compute(static_cast<size_t>(c)).ext_oneapi_submit_barrier();
-        copy_q_[static_cast<size_t>(c)]->ext_oneapi_submit_barrier({cmp_ev});
-      }
+    // 1. Order copy engines strictly after prior compute work on each card (GPU-side barrier in card_context(c)),
+    //    even for metadata-only page-table uploads so in-flight attention reads never observe half-updated tables.
+    for (int c = 0; c < nc_; ++c) {
+      const sycl::event cmp_ev = fab_.compute(static_cast<size_t>(c)).ext_oneapi_submit_barrier();
+      copy_q_[static_cast<size_t>(c)]->ext_oneapi_submit_barrier({cmp_ev});
     }
 
     // 2. Evictions first (in-order copy queue ensures evicted frames drain before any promotion reuses them).
@@ -325,13 +336,14 @@ class CsaKvTierRuntime {
   // Mid-step demand promotion between csa_index and csa_decode (ready for the 2-line model.cpp hook).
   // Fast-path O(1) return when !has_cold_pages(). Returns false if the batch exceeds vram_lat_pages so caller can split.
   bool promote_layer_from_device_sel(int kv_src_layer, int topk_src_layer, int rows, const int32_t *seg_host, int seg_rows,
-                                     const std::vector<std::unique_ptr<Model::Card>> &cards) {
+                                     const std::vector<std::unique_ptr<Model::Card>> &cards,
+                                     const kernels::CsaSel *sel0_override = nullptr) {
     const int sidx = find_source_idx(kv_src_layer);
     if (sidx < 0 || !bufs_[static_cast<size_t>(sidx)].tiered) return true;
     auto &src = tier_.source_at(static_cast<size_t>(sidx));
     if (!src.table.has_cold_pages() || rows <= 0) return true;
 
-    const kernels::CsaSel &sel0 = cards[0]->sel[static_cast<size_t>(topk_src_layer)];
+    const kernels::CsaSel &sel0 = sel0_override ? *sel0_override : cards[0]->sel[static_cast<size_t>(topk_src_layer)];
     if (!sel0.ids || !sel0.n) return true;
 
     // Read compact CSA-selected IDs from Card 0 into pinned host staging after csa_index finishes on Card 0.
@@ -435,8 +447,37 @@ class CsaKvTierRuntime {
   }
 
   void upload_all_dirty_tables() {
+    bool any_dirty = false;
     for (size_t sidx = 0; sidx < bufs_.size(); ++sidx) {
-      if (bufs_[sidx].tiered) upload_dirty_tables(sidx);
+      if (!bufs_[sidx].tiered) continue;
+      const auto &tbl = tier_.source_at(sidx).table;
+      if ((tbl.ik_dirty() && tbl.ik_dirty_hi() > tbl.ik_dirty_lo()) ||
+          (tbl.lat_dirty() && tbl.lat_dirty_hi() > tbl.lat_dirty_lo())) {
+        any_dirty = true;
+        break;
+      }
+    }
+    if (!any_dirty) {
+      for (size_t sidx = 0; sidx < bufs_.size(); ++sidx) {
+        if (!bufs_[sidx].tiered) continue;
+        tier_.source_at(sidx).table.clear_ik_dirty();
+        tier_.source_at(sidx).table.clear_lat_dirty();
+      }
+      return;
+    }
+    for (int c = 0; c < nc_; ++c) {
+      const sycl::event cmp_ev = fab_.compute(static_cast<size_t>(c)).ext_oneapi_submit_barrier();
+      copy_q_[static_cast<size_t>(c)]->ext_oneapi_submit_barrier({cmp_ev});
+    }
+    bool uploaded = false;
+    for (size_t sidx = 0; sidx < bufs_.size(); ++sidx) {
+      if (bufs_[sidx].tiered) uploaded |= upload_dirty_tables(sidx);
+    }
+    if (uploaded) {
+      for (int c = 0; c < nc_; ++c) {
+        const sycl::event copy_done = copy_q_[static_cast<size_t>(c)]->ext_oneapi_submit_barrier();
+        fab_.compute(static_cast<size_t>(c)).ext_oneapi_submit_barrier({copy_done});
+      }
     }
   }
 
@@ -448,23 +489,13 @@ class CsaKvTierRuntime {
   }
 
  private:
-  void drain_nothrow() noexcept {
-    for (int c = 0; c < nc_; ++c) {
-      if (copy_q_[static_cast<size_t>(c)]) {
-        try { copy_q_[static_cast<size_t>(c)]->wait(); } catch (...) {}
-      }
-    }
-    for (int rep = 0; rep < kMaxNumaReplicas; ++rep) d2h_pending_[static_cast<size_t>(rep)] = false;
-    tbl_pending_ = false;
-  }
-
   void wait_tbl_uploads() {
     if (!tbl_pending_) return;
     for (int c = 0; c < nc_; ++c) tbl_ev_[static_cast<size_t>(c)].wait_and_throw();
     tbl_pending_ = false;
   }
 
-  void upload_dirty_tables(size_t sidx) {
+  bool upload_dirty_tables(size_t sidx) {
     auto &tbl = tier_.source_at(sidx).table;
     SourceBuffers &sb = bufs_[sidx];
     const bool dik = tbl.ik_dirty() && tbl.ik_dirty_hi() > tbl.ik_dirty_lo();
@@ -472,7 +503,7 @@ class CsaKvTierRuntime {
     if (!dik && !dlat) {
       tbl.clear_ik_dirty();
       tbl.clear_lat_dirty();
-      return;
+      return false;
     }
     wait_tbl_uploads();
     const size_t lo_ik = tbl.ik_dirty_lo(), hi_ik = tbl.ik_dirty_hi();
@@ -489,6 +520,7 @@ class CsaKvTierRuntime {
     tbl_pending_ = true;
     tbl.clear_ik_dirty();
     tbl.clear_lat_dirty();
+    return true;
   }
 
   sycl::event submit_d2h_lat(sycl::queue &cq, const kernels::CsaKv &kv, int32_t phys, const SourceBuffers &sb, int rep, int32_t rslot) {

@@ -30,6 +30,7 @@
 
 #include "head.hpp"
 #include "model_internal.hpp"
+#include "csa_kv_tier_rt.hpp"
 #include "prefill_schedule.hpp"
 #include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
@@ -2040,6 +2041,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   if (pos0 + n > cap_) throw std::runtime_error("deepseek41 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
+  kv_tier_prepare_write(slot, pos0, n);
   const auto t_all = std::chrono::steady_clock::now();
   // With the live exchange (XEN_DS_PROMPT_STREAM_XCHG): each card's hot tables as the store places the experts now. The
   // exchange changes the store and the cards' tables only in tick(), at a decode step boundary, and prefill_group calls
@@ -2191,7 +2193,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
                         !profiling_ && !fab_.profiling() && !part_prof_;
   const int chk = env_int("XEN_DS_GROUP_CHECK", resident ? 0 : nc_ >= 4 ? 2 : 1);
   const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !resident && nc_ >= 4 ? 1 : 0) != 0;
-  const bool parallel = resident && NC > 1 && chk == 0 && !drain_b && cap == k::row_shape(cap);
+  const bool parallel = resident && NC > 1 && chk == 0 && !drain_b && cap == k::row_shape(cap) &&
+                        !(kv_tier_ && kv_tier_->has_cold_pages());
   GroupBatchState *bstate = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_batch_mu);
@@ -2337,8 +2340,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       if (head_->spark && l >= DSpark::first_layer)
         head_->spark->capture(c, l - DSpark::first_layer, rows, static_cast<int>(bound) - rows, nullptr, res);
       if (dspark_ && c == 0) capture(l, rows, static_cast<int>(bound) - rows, res);
+      const auto &role = S.csa.shape.layers[ls];
+      const bool tier_on = role.ratio > 0 && kv_tier_ && kv_tier_->enabled();
+      const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
       K.submit_attention(q, cfg_, S.csa, c, l, rows, bound, x_of(c, ch), y_of(c, ch),
-                         G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0, parity, partial);
+                         G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0, parity, partial,
+                         nullptr, nullptr, false, tier_on ? &dkv : nullptr);
     };
     auto batched_kv_store_only = [&](int c, int r0, int rows) {
       auto &q = fab_.compute(c);
@@ -2464,7 +2471,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         if (B_out > 0) {
           k::pf_dense(q, B_out, w.qb, qr_buf + static_cast<size_t>(out_local0) * QR, QR,
                       k::PfOut{yq_buf, nullptr, hq * kCsaL}, a8);
-          const k::CsaKv *src_kv = comp ? &K.kv[static_cast<size_t>(role.kv_src)] : nullptr;
+          const bool tier_on = comp && kv_tier_ && kv_tier_->enabled();
+          const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
+          const k::CsaKv *src_kv = comp ? (tier_on ? &dkv : &K.kv[static_cast<size_t>(role.kv_src)]) : nullptr;
           const k::CsaSel *src_sel = comp ? &bstate->sel_layer[c][static_cast<size_t>(reuse ? cand_l : role.topk_src)] : nullptr;
           const int ring_rows = K.win[ls].ring_rows > 0 ? K.win[ls].ring_rows : k::kCsaRing;
           csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
@@ -2586,11 +2595,48 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       if (active_out <= 0) break;
       continue;
     }
-    pair_parity_ = prefill_chunks(nc_, NC, pair_parity_, [&](int c, int ch, int parity) {
-      attention_input(c, ch);
-      attention(c, ch, parity, nullptr);
-      ffn_input(c, ch);
-    });
+    const auto &cs = S.csa.shape;
+    const auto &role = cs.layers[ls];
+    const int cand = cs.cand_src;
+    const bool tier_on = role.ratio > 0 && kv_tier_ && kv_tier_->enabled();
+    if (tier_on && kv_tier_->has_cold_pages()) {
+      for (int ch = 0; ch < NC; ++ch) {
+        const int rows = rows_of(ch);
+        const int64_t bound = pos0 + static_cast<int64_t>(ch) * cap + rows;
+        const bool reuse = cand >= 0 && role.topk_src > cand &&
+                           cs.layers[cand].ratio == role.ratio && bound / role.ratio <= cs.top_k;
+        const int sel_l = reuse ? cand : role.topk_src;
+        for (int c = 0; c < nc_; ++c) {
+          attention_input(c, ch);
+          Card &K = *cards_[c];
+          if (head_->spark && l >= DSpark::first_layer)
+            head_->spark->capture(c, l - DSpark::first_layer, rows, static_cast<int>(bound) - rows, nullptr, res_of(c, ch));
+          if (dspark_ && c == 0) capture(l, rows, static_cast<int>(bound) - rows, res_of(c, ch));
+          K.submit_attention_prep_index(fab_.compute(c), cfg_, S.csa, c, l, rows, bound, x_of(c, ch),
+                                        G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0);
+        }
+        if (!kv_tier_->promote_layer_from_device_sel(role.kv_src, sel_l, rows,
+                                                     G.seg_host + static_cast<size_t>(ch) * k::kSegRec, 0, cards_,
+                                                     &G.card[0].sel[ch][static_cast<size_t>(sel_l)]))
+          throw std::runtime_error("deepseek41: CSA KV tier VRAM hot pool capacity exceeded for layer " + std::to_string(role.kv_src));
+        for (int c = 0; c < nc_; ++c) {
+          Card &K = *cards_[c];
+          const k::CsaKv dkv = kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]);
+          K.submit_attention_decode(fab_.compute(c), cfg_, S.csa, c, l, rows, bound, y_of(c, ch),
+                                    G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, G.card[c].sel[ch].data(), 0,
+                                    pair_parity_, nullptr, nullptr, nullptr, false, &dkv);
+          ffn_input(c, ch);
+        }
+        kv_tier_->unpin_layer_step(role.kv_src);
+        pair_parity_ ^= 1;
+      }
+    } else {
+      pair_parity_ = prefill_chunks(nc_, NC, pair_parity_, [&](int c, int ch, int parity) {
+        attention_input(c, ch);
+        attention(c, ch, parity, nullptr);
+        ffn_input(c, ch);
+      });
+    }
     if (!cpu_on_) {
       for (int c = 0; c < nc_; ++c)
         k::moe_rows_route(fab_.compute(c), S.moe.shape_of(c), 0, n, G.card[c].x, S.moe.w[c][m], G.st[c].rsc, false);

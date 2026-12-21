@@ -19,6 +19,7 @@
 #include "dspark_schedule.hpp"
 #include "head.hpp"
 #include "model_internal.hpp"
+#include "csa_kv_tier_rt.hpp"
 #include "step_graph.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
@@ -342,10 +343,33 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     std::fprintf(stderr, "deepseek41: XEN_CSA_KV_FMT=%s (ring_rows=%d, rows_cap=%d)\n",
                  kv_fmt_ == k::CsaKvFmt::fp8 ? "fp8" : "fp4", k::kCsaRing64, k::kCsaMaxRows);
   }
+  CsaKvTierConfig tier_cfg;
+  CsaKvTierBudget tier_budget;
+  if (!opt.host_attention && cap_ >= kCsaTierPageRows) {
+    int owned_r2 = 0, owned_r1 = 0;
+    for (int l : cfg_.kv_sources) {
+      if (!cfg_.owns(l)) continue;
+      if (cfg_.ratios[static_cast<size_t>(l)] > 1) ++owned_r2;
+      else ++owned_r1;
+    }
+    if (owned_r2 > 0 || owned_r1 > 0) {
+      tier_cfg.slots = slots_;
+      tier_cfg.context = cap_;
+      tier_cfg.cards = nc_;
+      tier_cfg.r2_sources = owned_r2;
+      tier_cfg.r1_sources = owned_r1;
+      tier_cfg.fmt = csa_tier_fmt_from_kernel(kv_fmt_);
+      tier_cfg.vram_lat_budget_per_card = 0;  // auto: 0-overhead pass-through when full lat <= 1 GiB/card
+      tier_budget = csa_kv_tier_plan_budget(tier_cfg);
+    }
+  }
   int max_rows_all = k::kCsaPage;  // the most compressed rows of any kv source
   for (int l : cfg_.kv_sources) {
     if (!cfg_.owns(l)) continue;
-    const int64_t rows = (cap_ / cfg_.ratios[static_cast<size_t>(l)] + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
+    const int ratio = cfg_.ratios[static_cast<size_t>(l)];
+    const int64_t rows = tier_budget.tiering
+                             ? static_cast<int64_t>(ratio > 1 ? tier_budget.slot_pages_r2 : tier_budget.slot_pages_r1) * k::kCsaPage
+                             : (cap_ / ratio + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
     max_rows_all = std::max(max_rows_all, static_cast<int>(rows));
   }
   // Native CsaStep::tree_mask uses zero shadow KV slots (compact step_rows buffer instead of full slot copies).
@@ -423,17 +447,25 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       for (int l : cfg_.kv_sources) {
         if (!cfg_.owns(l)) continue;
         const int ratio = cfg_.ratios[static_cast<size_t>(l)];
-        const int64_t rows = (cap_ / ratio + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
+        const int64_t rows = tier_budget.tiering
+                                 ? static_cast<int64_t>(ratio > 1 ? tier_budget.slot_pages_r2 : tier_budget.slot_pages_r1) * k::kCsaPage
+                                 : (cap_ / ratio + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
         const size_t pg = static_cast<size_t>(rows / k::kCsaPage);
+        const size_t lat_pgs = tier_budget.tiering
+                                   ? static_cast<size_t>(ratio > 1 ? tier_budget.vram_lat_pages_r2 : tier_budget.vram_lat_pages_r1)
+                                   : NS * pg;
+        const size_t ik_pgs = tier_budget.tiering
+                                  ? static_cast<size_t>(ratio > 1 ? tier_budget.total_ik_pages_r2 : tier_budget.total_ik_pages_r1)
+                                  : NS * pg;
         k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
         kv.fmt = kv_fmt_;
         if (kv_fmt_ == k::CsaKvFmt::bf16) {
-          kv.lat = static_cast<bf16 *>(dev(NS * pg * k::csa_page_lat_bytes(kv_fmt_)));
+          kv.lat = static_cast<bf16 *>(dev(lat_pgs * k::csa_page_lat_bytes(kv_fmt_)));
         } else {
-          kv.lat_q = static_cast<uint8_t *>(dev(NS * pg * k::csa_page_lat_bytes(kv_fmt_)));
-          kv.lat_s = static_cast<bf16 *>(dev(NS * pg * k::csa_page_scale_elems(kv_fmt_) * 2));
+          kv.lat_q = static_cast<uint8_t *>(dev(lat_pgs * k::csa_page_lat_bytes(kv_fmt_)));
+          kv.lat_s = static_cast<bf16 *>(dev(lat_pgs * k::csa_page_scale_elems(kv_fmt_) * 2));
         }
-        kv.ik = static_cast<bf16 *>(dev(NS * pg * k::csa_page_ik_elems() * 2));
+        kv.ik = static_cast<bf16 *>(dev(ik_pgs * k::csa_page_ik_elems() * 2));
         if (ratio > 1) kv.open = static_cast<float *>(dev(NS * static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat * 4));
         kv.pages = K.pages;
         kv.max_rows = static_cast<int>(rows);
@@ -484,6 +516,15 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     cards_[0]->mem.push_back(mail);
     std::memset(mail, 0xff, k::csa_index_mail_bytes(nc_));
     for (int c = 0; c < nc_; ++c) cards_[static_cast<size_t>(c)]->isc.tp = {c, nc_, mail, cards_[static_cast<size_t>(c)]->err};
+  }
+  if (tier_budget.tiering) {
+    kv_tier_ = std::make_shared<CsaKvTierRuntime>(fab_, cfg_, kv_fmt_, nc_, slots_, cap_, cards_, tier_cfg);
+    kv_tier_->attach_index_page_tables(cards_);
+    if (!encoder) {
+      std::fprintf(stderr, "deepseek41: CSA sparse KV tiering auto-enabled (saved %.2f GiB VRAM across %d cards, %.2f GiB DDR4 shadow)\n",
+                   static_cast<double>(tier_budget.saved_vram_total) / kGiB, nc_,
+                   static_cast<double>(tier_budget.ram_shadow_total) / kGiB);
+    }
   }
   k::WireQuad pq, mq;  // TP4/TP8: multi-card recursive-doubling wires
   pq.cards = mq.cards = nc_;
@@ -672,6 +713,7 @@ void Model::drain() {
     for (auto &handoff : pp_->handoff) handoff.drain();
   }
   if (head_) head_->reset_lanes();
+  if (kv_tier_) kv_tier_->drain_nothrow();
   fab_.drain();
   // A submission failure can leave uploads without a dependent compute event.
   if (group_)
@@ -681,6 +723,8 @@ void Model::drain() {
 
 Model::~Model() {
   drain();  // with the CPU pools alive: a kernel still on a card may wait for a pool's answer
+  prefix_.reset();
+  kv_tier_.reset();
   graph_.reset();
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
   // the pools' threads end before the group goes: they read its mailboxes, x rows and pinned ring halves, and the host
@@ -812,8 +856,28 @@ void Model::begin_sequence(int slot) {
   if (hattn_) hattn_->reset();
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(slot);
+  if (kv_tier_ && kv_tier_->enabled()) {
+    kv_tier_->tier().release_slot(slot);
+    kv_tier_->upload_all_dirty_tables();
+  }
   seq_[slot].clear();
   pos_[slot] = 0;
+}
+
+void Model::kv_tier_prepare_write(int slot, int64_t pos0, int64_t tokens) {
+  if (!kv_tier_ || !kv_tier_->enabled() || slot < 0 || tokens <= 0) return;
+  auto &tier = kv_tier_->tier();
+  CsaTierPlan plan;
+  for (size_t sidx = 0; sidx < tier.num_sources(); ++sidx) {
+    auto &src = tier.source_at(sidx);
+    const int64_t r0 = std::max<int64_t>(0, pos0) / src.ratio;
+    const int64_t r1 = (pos0 + tokens - 1) / src.ratio;
+    const int64_t nrows = r1 - r0 + 1;
+    plan.clear();
+    if (!src.table.prepare_write(slot, r0, nrows, plan))
+      throw std::runtime_error("deepseek41: CSA KV tier prepare_write failed for slot " + std::to_string(slot));
+    kv_tier_->execute_plan(sidx, plan, cards_);
+  }
 }
 
 // The step's n-gram rows, on the host before the submission: ids from the last 4 tokens of the row's sequence, the 48
@@ -944,6 +1008,7 @@ spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth
 }
 
 void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int n) {
+  kv_tier_prepare_write(slot, p0, n);
   const int H = cfg_.hidden;
   const size_t lat_row_bytes = k::csa_row_payload_bytes(kv_fmt_);
   const size_t scale_row_bytes = k::csa_row_scale_elems(kv_fmt_) * 2;
@@ -1143,10 +1208,13 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     prun_ = std::make_unique<PartRun>();
     part_mark(-1);
   }
+  if (!native_tree && kv_tier_ && kv_tier_->enabled()) {
+    for (int i = 0; i < count; ++i) kv_tier_prepare_write(slot[i], pos_[slot[i]], span);
+  }
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       (native_tree || seg_rows < StepGraphKey::widths) &&
                       (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ && !fab_.profiling() &&
-                      !part_prof_ && !hattn_ && opt_.dump_dir.empty();
+                      !part_prof_ && !hattn_ && opt_.dump_dir.empty() && !(kv_tier_ && kv_tier_->has_cold_pages());
   try {
     const auto read_start = std::chrono::steady_clock::now();
     if (table_) table_->start(eng_ids_.data(), rows);
@@ -1242,10 +1310,14 @@ void Model::run_window(const BatchWindow &win, bool project) {
     prun_ = std::make_unique<PartRun>();
     part_mark(-1);
   }
+  if (kv_tier_ && kv_tier_->enabled()) {
+    for (const auto &seg : win.segments) kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
+  }
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       seg_rows < StepGraphKey::widths &&
                       (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ &&
-                      !fab_.profiling() && !part_prof_ && !hattn_ && opt_.dump_dir.empty();
+                      !fab_.profiling() && !part_prof_ && !hattn_ && opt_.dump_dir.empty() &&
+                      !(kv_tier_ && kv_tier_->has_cold_pages());
   try {
     const auto read_start = std::chrono::steady_clock::now();
     if (table_) table_->start(eng_ids_.data(), rows);
@@ -1289,18 +1361,45 @@ void Model::run_window(const BatchWindow &win, bool project) {
   }
 }
 
-// Layer l's attention on x -> y, both cards. Device: csa_prep, csa_index (sources only), csa_decode (pair sum inside).
+// Layer l's attention on x -> y, all cards. Device: csa_prep, csa_index (sources only), optional P7-F cold KV promote, csa_decode.
 void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows, bool defer_reduce) {
   if (hattn_) {
     host_attention(l);
     return;
   }
   const bool native_tree = native_tree_.rows > 0;
-  for (int c = 0; c < nc_; ++c) {
-    Card &K = *cards_[static_cast<size_t>(c)];
-    K.submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.x, K.y, K.seg, K.sel.data(), seg_rows,
-                       pair_parity_, nullptr, native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr,
-                       defer_reduce);
+  const auto &cs = sets_->csa.shape;
+  const auto &role = cs.layers[static_cast<size_t>(l)];
+  const int cand = cs.cand_src;
+  const bool reuse = role.ratio > 0 && cand >= 0 && role.topk_src > cand &&
+                     cs.layers[cand].ratio == role.ratio && bound / role.ratio <= cs.top_k;
+  const bool tier_on = kv_tier_ && kv_tier_->enabled() && role.ratio > 0;
+  const bool need_promote = tier_on && cfg_.is_index_source(l) && !reuse && kv_tier_->has_cold_pages();
+  if (need_promote) {
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      K.submit_attention_prep_index(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.x, K.seg, K.sel.data(), seg_rows,
+                                    native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr);
+    }
+    const int promote_rows = (native_tree && seg_rows == 0) ? 1 : rows;
+    if (!kv_tier_->promote_layer_from_device_sel(role.kv_src, role.topk_src, promote_rows, seg_pin_, seg_rows, cards_))
+      throw std::runtime_error("deepseek41: CSA KV tier VRAM hot pool capacity exceeded for layer " + std::to_string(role.kv_src));
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      const k::CsaKv dkv = kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]);
+      K.submit_attention_decode(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.y, K.seg, K.sel.data(), seg_rows,
+                                pair_parity_, nullptr, native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr,
+                                defer_reduce, &dkv);
+    }
+    kv_tier_->unpin_layer_step(role.kv_src);
+  } else {
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
+      K.submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.x, K.y, K.seg, K.sel.data(), seg_rows,
+                         pair_parity_, nullptr, native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr,
+                         defer_reduce, tier_on ? &dkv : nullptr);
+    }
   }
   if (!defer_reduce) pair_parity_ ^= 1;
 }
@@ -1308,18 +1407,21 @@ void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows, bool 
 // Device attention on each card's x[c] -> y[c], segment records seg[c] (position and slot; seg_rows 1: one record per
 // row), selections sel[c] ([layer]; the prompt group gives each chunk its own).
 void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf16 *const *y, int32_t *const *seg, kernels::CsaSel *const *selc, int seg_rows) {
-  for (int c = 0; c < nc_; ++c)
-    cards_[c]->submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, x[c], y[c], seg[c], selc[c], seg_rows, pair_parity_);
+  const auto &role = sets_->csa.shape.layers[static_cast<size_t>(l)];
+  const bool tier_on = kv_tier_ && kv_tier_->enabled() && role.ratio > 0;
+  for (int c = 0; c < nc_; ++c) {
+    const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, cards_[c]->kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
+    cards_[c]->submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, x[c], y[c], seg[c], selc[c], seg_rows, pair_parity_,
+                                nullptr, nullptr, nullptr, false, tier_on ? &dkv : nullptr);
+  }
   pair_parity_ ^= 1;
 }
 
-void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
-                                   bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity,
-                                   float *partial, const uint64_t *tmask, const int32_t *tpos, bool defer_reduce) {
+void Model::Card::submit_attention_prep_index(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
+                                              bf16 *input, int32_t *record, k::CsaSel *selections, int seg_rows,
+                                              const uint64_t *tmask, const int32_t *tpos) {
   const auto &cs = csa.shape;
   const auto &role = cs.layers[static_cast<size_t>(l)];
-  // Below top-k all indexers select the same ordered prefix. The candidate source
-  // already wrote it for this chunk, including the per-slot counts in segmented steps.
   const int cand = cs.cand_src;
   const bool reuse = role.ratio > 0 && cand >= 0 && role.topk_src > cand &&
                      cs.layers[cand].ratio == role.ratio && bound / role.ratio <= cs.top_k;
@@ -1343,7 +1445,34 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
   const k::CsaWeights &w = csa.w[cc][ls];
   k::csa_prep(q, cs, tp, l, rows, input, w, win[ls], st, csc);
   if (source) k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
-  const k::CsaKv *src_kv = role.ratio > 0 ? &kv[static_cast<size_t>(role.kv_src)] : nullptr;
+}
+
+void Model::Card::submit_attention_decode(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
+                                          bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity,
+                                          float *partial, const uint64_t *tmask, const int32_t *tpos, bool defer_reduce,
+                                          const k::CsaKv *decode_kv) {
+  (void)cfg;
+  const auto &cs = csa.shape;
+  const auto &role = cs.layers[static_cast<size_t>(l)];
+  const int cand = cs.cand_src;
+  const bool reuse = role.ratio > 0 && cand >= 0 && role.topk_src > cand &&
+                     cs.layers[cand].ratio == role.ratio && bound / role.ratio <= cs.top_k;
+  const size_t cc = static_cast<size_t>(c), ls = static_cast<size_t>(l);
+  const k::CsaTp tp = csa.tp_of(c);
+  k::CsaStep st;
+  st.pos = record;
+  st.pos_bound = static_cast<int>(bound);
+  st.stride = k::kSegRec;
+  st.seg_rows = seg_rows;
+  if (tmask) {
+    st.tree_mask = tmask;
+    st.tree_pos = tpos;
+    st.shared_sel = true;
+  } else if ((seg_rows ? seg_rows : rows) >= 4) {
+    st.reuse_kv = true;
+  }
+  const k::CsaWeights &w = csa.w[cc][ls];
+  const k::CsaKv *src_kv = role.ratio > 0 ? (decode_kv ? decode_kv : &kv[static_cast<size_t>(role.kv_src)]) : nullptr;
   const k::CsaSel *src_sel = role.ratio > 0 ? &selections[static_cast<size_t>(reuse ? cand : role.topk_src)] : nullptr;
   if (partial) {
     // Q and both output projections already hold only this card's heads. Slice
@@ -1366,6 +1495,15 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
     return;
   }
   k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, csc, &pw, parity, output);
+}
+
+void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
+                                   bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity,
+                                   float *partial, const uint64_t *tmask, const int32_t *tpos, bool defer_reduce,
+                                   const k::CsaKv *decode_kv) {
+  submit_attention_prep_index(q, cfg, csa, c, l, rows, bound, input, record, selections, seg_rows, tmask, tpos);
+  submit_attention_decode(q, cfg, csa, c, l, rows, bound, output, record, selections, seg_rows, parity, partial, tmask, tpos,
+                          defer_reduce, decode_kv);
 }
 
 // The host reference on card 0's x (one row), its output to both cards' y.

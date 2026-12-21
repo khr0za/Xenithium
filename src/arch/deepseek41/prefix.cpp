@@ -59,7 +59,7 @@ struct Model::PrefixCache {
   int snap_cap = 0;
   std::vector<SnapRec> snaps;
   RamPrefixArchive<RamPayload> ram;
-  std::unique_ptr<CsaKvTierRuntime> tier;
+  std::shared_ptr<CsaKvTierRuntime> tier;
   std::vector<CsaTierPlan> tier_plans;
 
   PrefixCache(Fabric &f, int cards) : fab(f), nc(cards), pages_r2(static_cast<size_t>(cards), nullptr),
@@ -269,12 +269,17 @@ void Model::enable_prefix_cache(double host_gib) {
     if (has_r2) pc->pool.r2().clear_dirty();
     if (has_r1) pc->pool.r1().clear_dirty();
   }
-  // Initialize CSA Sparse KV Tiering runtime in zero-overhead pass-through mode when Model::Model allocated
-  // full VRAM slabs; activating the 2-point model.cpp slab hook switches pc->tier into active DDR4 tiering.
-  CsaKvTierConfig tier_cfg;
-  tier_cfg.vram_lat_budget_per_card = std::numeric_limits<int64_t>::max();
-  tier_cfg.max_ram_shadow_bytes = static_cast<int64_t>(std::max<size_t>(ram_budget, 64ull << 20));
-  pc->tier = std::make_unique<CsaKvTierRuntime>(fab_, cfg_, kv_fmt_, nc_, slots_, cap_, cards_, tier_cfg);
+  if (kv_tier_ && kv_tier_->enabled()) {
+    // Reuse Model's auto-tiered runtime and re-bind split ik page tables onto cards_[c]->kv[l].pages.
+    pc->tier = kv_tier_;
+    pc->tier->attach_index_page_tables(cards_);
+  } else {
+    // Full VRAM slabs allocated in Model::Model: keep zero-overhead pass-through mode.
+    CsaKvTierConfig tier_cfg;
+    tier_cfg.vram_lat_budget_per_card = std::numeric_limits<int64_t>::max();
+    tier_cfg.max_ram_shadow_bytes = static_cast<int64_t>(std::max<size_t>(ram_budget, 64ull << 20));
+    pc->tier = std::make_shared<CsaKvTierRuntime>(fab_, cfg_, kv_fmt_, nc_, slots_, cap_, cards_, tier_cfg);
+  }
   prefix_ = std::move(pc);
 }
 
