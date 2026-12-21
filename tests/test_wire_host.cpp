@@ -802,7 +802,10 @@ bool replay(int layers, Format format, bool rs) {
       if (hop3::ready(local, want) || hop3::ready(flag, want)) return false;
       std::memcpy(recv, &want, sizeof(want));
       const size_t groups = plan.add_groups();
-      if (groups != (rows == 1 ? 1u : (rs ? 2u : 8u) * rows)) return false;
+      const size_t items = static_cast<size_t>(rows) * (rs ? n / 4 : n) / (rs ? 128 : (rows == 1 ? 256 : 128));
+      const size_t expect_wg = rs ? (items <= 40 ? 1u : (items <= 80 ? 2u : 4u)) : (rows == 1 ? 16u : 4u);
+      const size_t expect_groups = (items + expect_wg - 1) / expect_wg;
+      if (plan.add_wg() != expect_wg || groups != expect_groups) return false;
       size_t winner = groups;
       for (size_t group = 0; group < groups; ++group) {
         if (claimed.exchange(want) == want) continue;

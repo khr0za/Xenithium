@@ -4,9 +4,6 @@
 #include <cstdint>
 
 #include "mailbox_esimd.hpp"
-#if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
-#endif
 #include "xenithium/kernels/residual/mhc.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -252,9 +249,9 @@ sycl::event copy_add_mhc_post_pre(sycl::queue &q, const Plan &plan, const PairWi
 sycl::event reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire,
                                         int parity, bf16 *block_out, const MhcPostPreArgs &mhc);
 
-// Named ESIMD functor structs so MoE callers (MoeRows > 0, which inline combine_terms<kM, 128>)
-// select grf_size<256> (0 B spill, 1,024 resident threads >= 2x kQuadSplitItems) while wire.cpp
-// callers (MoeRows <= 0) keep grf_size<128> (2,048 resident threads, 0 B spill).
+// Named ESIMD functor structs avoid SYCL kernel name collisions across callers and
+// deduplicate OctRsSendK across sliced and unsliced paths. Do not attach grf_size<256>:
+// icpx/ocloc under spir64_gen AOT splits a separate module without passing -doubleGRF to ESIMD.
 template <int MoeRows, bool B16, typename Input>
 struct OctRsSendK {
   mail::QuadPeers qp;
@@ -263,11 +260,6 @@ struct OctRsSendK {
   int tok0;
   uint32_t zero;
   Input input;
-
-  static constexpr unsigned int kGrf = MoeRows > 0 ? 256u : 128u;
-  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-    return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<kGrf>};
-  }
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
@@ -299,11 +291,6 @@ struct OctRsTakeK {
   uint32_t *sent;
   bf16 *out;
   Input input;
-
-  static constexpr unsigned int kGrf = MoeRows > 0 ? 256u : 128u;
-  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-    return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<kGrf>};
-  }
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
@@ -342,16 +329,9 @@ struct OctRsTakeSliceK {
   uint64_t wait_cycles;
   uint32_t *error;
   float *dst_buf;
-  float *send_s;
   uint32_t *epoch_s;
-  bool is_i8;
-  bool is_bf16;
+  Format format;
   Input input;
-
-  static constexpr unsigned int kGrf = MoeRows > 0 ? 256u : 128u;
-  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-    return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<kGrf>};
-  }
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
@@ -359,21 +339,16 @@ struct OctRsTakeSliceK {
     const int tok = tok0 + local_tok;
     const int lane = static_cast<int>(it.get_global_id(1));
     const int col = lane * 4 * N;
-    const size_t global_at = (static_cast<size_t>(tok) * stripes + lane) * N;
     const size_t local_at = (static_cast<size_t>(local_tok) * stripes + lane) * N;
     const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
     const auto v = mail::opaque<N>(input(tok, col + qp.rank * N), zero);
     const auto sum = mail::take_stripe<B16>(v, qp, tile, wait_cycles, error, zero);
-    if (is_i8) {
-      sum.copy_to(dst_buf + global_at);
-      return;
-    }
-    if (is_bf16) {
-      esimd::simd<bf16, N>(sum).copy_to(reinterpret_cast<bf16 *>(send_s) + local_at);
+    if (format == Format::bf16) {
+      esimd::simd<bf16, N>(sum).copy_to(reinterpret_cast<bf16 *>(dst_buf) + local_at);
     } else {
-      sum.copy_to(send_s + local_at);
+      sum.copy_to(dst_buf + local_at);
     }
-    if (local_tok == 0 && lane == 0) {
+    if (format != Format::i8 && local_at == 0) {
       auto epoch = esimd::block_load<uint32_t, 4>(epoch_s);
       epoch += 1u;
       esimd::block_store<uint32_t, 4>(epoch_s, epoch);
@@ -396,11 +371,6 @@ struct OctReduceScatterK {
   bf16 *out;
   Input input;
 
-  static constexpr unsigned int kGrf = MoeRows > 0 ? 256u : 128u;
-  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-    return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<kGrf>};
-  }
-
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
     const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
@@ -409,7 +379,7 @@ struct OctReduceScatterK {
     const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
     esimd::simd<float, N> v;
 #pragma unroll 1
-    for (int d = 3; d >= 0; --d) {
+    for (int d = 3;; --d) {
       v = mail::opaque<N>(input(tok, col + (qp.rank ^ d) * N), zero);
       if (d == 0) break;
       uint32_t *dst = qp.peer(d) + tile.partial(qp.rank);
@@ -470,14 +440,15 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       float *recv_peer_base = plan.receive(dma.buf[peer]);
       float *recv_own_base = plan.receive(dma.buf[card]);
       const bool is_i8 = plan.format == Format::i8;
-      const bool is_bf16 = plan.format == Format::bf16;
+      const Format fmt = plan.format;
 
       auto run_rs_slice = [&]<bool B16>(int tok0, int ntok, float *send_s, uint32_t *epoch_s) -> sycl::event {
         const sycl::nd_range<2> srange({static_cast<size_t>(ntok), stripes}, {1, 1});
+        float *take_dst = is_i8 ? (dst_buf + static_cast<size_t>(tok0) * stripes * N) : send_s;
         q.parallel_for(srange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, tok0, zero, input});
         return q.parallel_for(
             srange, OctRsTakeSliceK<MoeRows, B16, Input>{qp, slot_base, stripes, token_width, tok0, zero, wait_cycles,
-                                                         error, dst_buf, send_s, epoch_s, is_i8, is_bf16, input});
+                                                         error, take_dst, epoch_s, fmt, input});
       };
 
       // Phase 1: submit all slices' intra-quad RS (+ INT8 quant if needed) and async Copy-Engine DMAs.

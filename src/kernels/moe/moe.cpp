@@ -1639,7 +1639,7 @@ inline esimd::simd<float, N> cpu_join_row(const float *p) SYCL_ESIMD_FUNCTION {
 
 // ---- launch 5: combine (+ all-reduce) -----------------------------------------------------------
 // A combine item's sum: columns [c0, c0 + COLS) of row r's weighted partials, the shared slot's last.
-// The row's own slots (the route's list: ascending slot), its partials 8 at a time: the 8 loads go
+// The row's own slots (the route's list: ascending slot), its partials kBatch at a time: the batch loads go
 // out before the accumulation, a short tail carries zero weight, so the sum is still in
 // ascending slot order over the slots weighing the row (every slot of the step read, the others weighed 0 and
 // skipped): the same terms in the same order, so the same bits).
@@ -1649,6 +1649,7 @@ inline esimd::simd<float, N> cpu_join_row(const float *p) SYCL_ESIMD_FUNCTION {
 template <int kM, int COLS, bool kJoin = false>
 inline esimd::simd<float, COLS> combine_terms(const MoeRoute *rt, const float *part, int r, int c0, int H, int topk) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
+  constexpr int kBatch = COLS <= 64 ? 8 : 4;
   const int slots = kM * topk;
   const int n = rt->row_n[r];
   const int16_t *rs = &rt->row_slot[r][0];
@@ -1662,12 +1663,12 @@ inline esimd::simd<float, COLS> combine_terms(const MoeRoute *rt, const float *p
     if constexpr (kRankedScratch<kM>) return pr + static_cast<size_t>(ranked_entry(r, j, topk)) * H;
     else return pr + static_cast<size_t>(u) * kM * H;
   };
-  for (int k0 = 0; k0 < n; k0 += 8) {
-    esimd::simd<float, COLS> pv[8];
-    float wv[8];
-    [[maybe_unused]] int pool[8], first = 8;
+  for (int k0 = 0; k0 < n; k0 += kBatch) {
+    esimd::simd<float, COLS> pv[kBatch];
+    float wv[kBatch];
+    [[maybe_unused]] int pool[kBatch], first = kBatch;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < kBatch; ++j) {
       const int jj = k0 + j < n ? k0 + j : n - 1;
       const int u = rs[jj];
       if constexpr (kJoin) {
@@ -1683,9 +1684,9 @@ inline esimd::simd<float, COLS> combine_terms(const MoeRoute *rt, const float *p
     }
     int start = 0;
     if constexpr (kJoin) {
-      if (first < 8) {
+      if (first < kBatch) {
 #pragma unroll
-        for (int j = 0; j < 8; ++j)
+        for (int j = 0; j < kBatch; ++j)
           if (j < first && wv[j] != 0.f) acc = pv[j] * wv[j] + acc;
         start = first;
         if (!polled) {
@@ -1693,7 +1694,7 @@ inline esimd::simd<float, COLS> combine_terms(const MoeRoute *rt, const float *p
           polled = true;
         }
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < kBatch; ++j) {
           if (pool[j] < 0) continue;
           if (jy) pv[j] = cpu_join_row<COLS>(jy + (static_cast<size_t>(pool[j]) * kMoeCpuRows + r) * H + c0);
           else pv[j] = esimd::block_load<float, COLS>(term(k0 + j, rs[k0 + j]));  // timeout flagged for the host
@@ -1701,7 +1702,7 @@ inline esimd::simd<float, COLS> combine_terms(const MoeRoute *rt, const float *p
       }
     }
 #pragma unroll
-    for (int j = 0; j < 8; ++j)
+    for (int j = 0; j < kBatch; ++j)
       if (j >= start && wv[j] != 0.f) acc = pv[j] * wv[j] + acc;
   }
   {
