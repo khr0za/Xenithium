@@ -550,6 +550,21 @@ struct DecIq4xs {
   }
 };
 
+// Use the same explicit FMA in streamed DP4A and grouped DPAS.
+template <int N>
+inline simd<float, N> iq_mad(simd<float, N> dot, simd<float, N> scale, simd<float, N> acc) SYCL_ESIMD_FUNCTION {
+  return simd<float, N>(__builtin_elementwise_fma(dot.data(), scale.data(), acc.data()));
+}
+
+// Finish the IQ3_S weight scale before multiplying by the activation scale.
+// Otherwise a singleton tile can form (d * dy) * (2 * ls + 1), changing
+// FP32 rounding. For finite FP16 d and a four-bit ls, both 2*d and the
+// result (at most 16 significant bits) are exact in FP32.
+template <int N>
+inline simd<float, N> iq3s_scale(simd<float, N> ls, simd<float, N> d) SYCL_ESIMD_FUNCTION {
+  return iq_mad<N>(ls, d + d, d);
+}
+
 // IQ3_S: d, qs[64] grid index bits 0..7 (4 values each), qh[8] (bit g % 8 of qh[g / 8] = bit 8 of index g), signs[32]
 // (bit j of byte i = value 8 i + j), scales[4] (4 bits per 32 values). The grid has 512 entries of 32 bits: LK 2 and 4
 // (64-bit gathers) read it as LK 1 and 3.
@@ -570,7 +585,7 @@ struct DecIq3s {
     simd<uint32_t, 4> s4 = simd<uint8_t, 4>(x8.template select<4, 1>(o + 106));
     const simd<uint32_t, 8> slb = s4.template replicate_vs_w_hs<4, 1, 2, 0>(0);
     const simd<uint32_t, 8> ls = (slb >> ((simd<uint32_t, 8>(0, 1) & 1u) * 4u)) & 15u;
-    sc = (simd<float, 8>(ls) * 2.f + 1.f) * d;
+    sc = iq3s_scale<8>(simd<float, 8>(ls), simd<float, 8>(d));
     if constexpr (LK == 5) w = iq_signs<SG>(iq_reg_lookup32(idx, c), sb, c);
     else w = iq_signs<SG>(iq_lookup32<LK >= 3 ? 3 : 1>(idx, iq::iq3s_grid), sb, c);
   }
@@ -906,7 +921,7 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
     } else {
       qh = col.byte(compact ? compact + 12 : iq::kIq3sQh + g);
       const auto ls = compact ? col.byte(compact + 13) : (col.byte(iq::kIq3sScales + g / 2) >> (4 * (g & 1))) & 15u;
-      sc = (simd<float, 16>(ls) * 2.f + 1.f) * col.scale(compact ? 2 + 2 * sb : 0);
+      sc = iq3s_scale<16>(simd<float, 16>(ls), col.scale(compact ? 2 + 2 * sb : 0));
     }
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
@@ -1035,15 +1050,6 @@ constexpr bool kStreamIq = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType
 template <typename DEC>
 constexpr int kDpasTailRows = DEC::kType == IqType::iq3_s || DEC::kType == IqType::iq3_xxs ? 2 : 1;
 
-// A streamed DP4A update writes an indirect slice. Grouped DPAS updates
-// a contiguous vector. Make the rounding independent of MAD contraction
-// in those two forms. Q3_K rounds both 16-weight products (addend -0)
-// before their sum. IQ3 and MXFP4 use one FMA per 32-weight group.
-template <int N>
-inline simd<float, N> iq_mad(simd<float, N> dot, simd<float, N> scale, simd<float, N> acc) SYCL_ESIMD_FUNCTION {
-  return simd<float, N>(__builtin_elementwise_fma(dot.data(), scale.data(), acc.data()));
-}
-
 // A literal -0 lets the compiler fold fma(x, y, -0) to x*y and
 // contract either half into the pair sum. Use the kernel's runtime
 // zero to round the combined scale, then the product, in both layouts.
@@ -1137,7 +1143,7 @@ inline void iq_compact_weights(const uint8_t *row, uint32_t stride, int sb, IqCt
   if constexpr (q3) {
     sc = (simd<float, 16>(ls) - 32.f) * d;
   } else {
-    sc = (simd<float, 8>(ls) * 2.f + 1.f) * d;
+    sc = iq3s_scale<8>(simd<float, 8>(ls), simd<float, 8>(d));
     if constexpr (LK == 5) w = iq_signs<SG>(iq_reg_lookup32(idx, ctx), signs, ctx);
     else w = iq_signs<SG>(iq_lookup32<LK >= 3 ? 3 : 1>(idx, DEC::table32()), signs, ctx);
   }
