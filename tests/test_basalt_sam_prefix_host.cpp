@@ -1235,6 +1235,395 @@ void test_mixed_load_itl_guard() {
   }
 }
 
+// =====================================================================================================================
+// Part E: P5-E Grammar-Aware Draft Pruning (#31) & Zero-Pad Heterogeneous Multi-Slot BatchEngine (#49, #50, 64-row)
+// =====================================================================================================================
+
+// Deterministic cyclic JSON/tool-call grammar constraint:
+//   state 0: uniquely forced token kTokOpen  ('{')
+//   state 1: uniquely forced token kTokKey   ('"tool":')
+//   state 2: branching choice {kTokValA, kTokValB} ('"search"' | '"calc"')
+//   state 3: uniquely forced token kTokClose ('}') -> wraps to state 0
+struct JsonCycleConstraint final : core::TokenConstraint {
+  static constexpr int32_t kTokOpen = 11;
+  static constexpr int32_t kTokKey = 22;
+  static constexpr int32_t kTokValA = 33;
+  static constexpr int32_t kTokValB = 44;
+  static constexpr int32_t kTokClose = 55;
+
+  int vocab = kVocab;
+  int state = 0;
+  std::vector<uint64_t> mask;
+
+  explicit JsonCycleConstraint(int v = kVocab) : vocab(v), mask(static_cast<size_t>((v + 63) / 64), 0) {}
+
+  void set_bit(int32_t tok) {
+    if (tok >= 0 && tok < vocab) mask[static_cast<size_t>(tok) >> 6] |= 1ull << static_cast<unsigned>(tok & 63);
+  }
+
+  const uint64_t *allowed() override {
+    std::fill(mask.begin(), mask.end(), 0ull);
+    switch (state % 4) {
+      case 0: set_bit(kTokOpen); break;
+      case 1: set_bit(kTokKey); break;
+      case 2:
+        set_bit(kTokValA);
+        set_bit(kTokValB);
+        break;
+      default: set_bit(kTokClose); break;
+    }
+    return mask.data();
+  }
+
+  void accept(int32_t token) override {
+    (void)token;
+    state = (state + 1) % 4;
+  }
+};
+
+struct JsonCycleSpec final : core::ConstraintSpec {
+  int vocab = kVocab;
+  explicit JsonCycleSpec(int v = kVocab) : vocab(v) {}
+  std::unique_ptr<core::TokenConstraint> start() const override {
+    return std::make_unique<JsonCycleConstraint>(vocab);
+  }
+};
+
+// Pure multi-choice grammar (zero forced tokens): allows only {33, 44} at every step.
+struct ChoiceOnlyConstraint final : core::TokenConstraint {
+  std::vector<uint64_t> mask;
+  explicit ChoiceOnlyConstraint(int v = kVocab) : mask(static_cast<size_t>((v + 63) / 64), 0ull) {
+    mask[33 >> 6] |= 1ull << (33 & 63);
+    mask[44 >> 6] |= 1ull << (44 & 63);
+  }
+  const uint64_t *allowed() override { return mask.data(); }
+  void accept(int32_t) override {}
+};
+
+struct ChoiceOnlySpec final : core::ConstraintSpec {
+  int vocab = kVocab;
+  explicit ChoiceOnlySpec(int v = kVocab) : vocab(v) {}
+  std::unique_ptr<core::TokenConstraint> start() const override {
+    return std::make_unique<ChoiceOnlyConstraint>(vocab);
+  }
+};
+
+void test_p5e_grammar_draft_pruning_and_forced_tokens() {
+  // 1. Direct unit checks: tail-word masking (non-multiple-of-64 vocab = 1000), chain pruning,
+  //    forced-token substitution/chaining, and beam-tree branch pruning.
+  {
+    std::vector<uint64_t> tail_mask(static_cast<size_t>((1000 + 63) / 64), 0ull);
+    tail_mask[static_cast<size_t>(1000 / 64)] = ~0ull << (1000 & 63);  // only phantom bits >= vocab set
+    tail_mask[0] = 1ull << 7;  // unique real token 7
+    const auto sum = d::inspect_grammar_mask(tail_mask.data(), 1000, 9);
+    expect(!sum.unconstrained && !sum.token_allowed && sum.forced_token == 7,
+           "P5-E grammar mask: ignores phantom bits >= vocab on non-64-aligned vocabularies");
+  }
+
+  auto spec = std::make_shared<JsonCycleSpec>(kVocab);
+  {
+    // Advance live constraint to branching state 2 ({kTokValA, kTokValB} allowed).
+    auto live = spec->start();
+    const std::vector<int32_t> emitted = {JsonCycleConstraint::kTokOpen, JsonCycleConstraint::kTokKey};
+    for (int32_t t : emitted) live->accept(t);
+
+    // Case A: illegal draft at branching state 2 -> entire dead chain pruned immediately.
+    std::vector<int32_t> bad_chain = {999, 1001, 1002};
+    std::vector<float> bad_conf = {0.9f, 0.8f, 0.7f};
+    const auto st_bad = d::prune_draft_chain_grammar(bad_chain, *live, spec.get(), emitted, kVocab, 5, &bad_conf);
+    expect(bad_chain.empty() && bad_conf.empty() && st_bad.kept == 0 && st_bad.pruned == 3 && st_bad.forced == 0,
+           "P5-E grammar prune: drops entire dead draft chain when draft[0] is illegal at a multi-choice state");
+
+    // Case B: legal draft[0] = kTokValA, illegal draft[1] = 888 at forced state 3 ->
+    // keeps kTokValA and replaces dead tail with forced chain {kTokClose, kTokOpen, kTokKey}!
+    std::vector<int32_t> mix_chain = {JsonCycleConstraint::kTokValA, 888, 777};
+    const auto st_mix = d::prune_draft_chain_grammar(mix_chain, *live, spec.get(), emitted, kVocab, 5);
+    const std::vector<int32_t> want_mix = {JsonCycleConstraint::kTokValA, JsonCycleConstraint::kTokClose,
+                                           JsonCycleConstraint::kTokOpen, JsonCycleConstraint::kTokKey};
+    expect(mix_chain == want_mix && st_mix.pruned == 2 && st_mix.forced == 3,
+           "P5-E grammar prune: trims illegal suffix and chains uniquely forced JSON syntax tokens");
+
+    // Case C: MarkovBeamTree branch pruning keeps legal branch and removes illegal branch + its child.
+    d::spark::MarkovBeamTree tree{};
+    tree.count = 5;
+    tree.ids[0] = JsonCycleConstraint::kTokKey;
+    tree.parent[0] = -1;
+    tree.ids[1] = JsonCycleConstraint::kTokValA;  // legal depth 1
+    tree.parent[1] = 0;
+    tree.ids[2] = 777;                            // illegal depth 1
+    tree.parent[2] = 0;
+    tree.ids[3] = JsonCycleConstraint::kTokClose; // legal child of node 1
+    tree.parent[3] = 1;
+    tree.ids[4] = JsonCycleConstraint::kTokClose; // descendant of pruned node 2 -> must be pruned too
+    tree.parent[4] = 2;
+    d::NativeTreeMask::build_unchecked(tree.parent, tree.count, tree.mask);
+    const int pruned_nodes = d::prune_beam_tree_grammar(tree, *live, spec.get(), emitted, kVocab);
+    expect(pruned_nodes == 2 && tree.count == 3 && tree.ids[1] == JsonCycleConstraint::kTokValA &&
+               tree.ids[2] == JsonCycleConstraint::kTokClose && tree.parent[2] == 1,
+           "P5-E grammar tree prune: removes illegal beam branches and descendants while keeping valid paths");
+  }
+
+  // 2. End-to-end BatchEngine constrained decoding: lossless parity (greedy + sampled) AND
+  //    guaranteed zero wasted verify rows on illegal drafts + strong step reduction via forced tokens.
+  std::vector<int32_t> prompt(64);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 100 + static_cast<int32_t>(i);
+
+  // Greedy baseline (unspeculated) vs speculated with wrong drafter.
+  core::SamplingParams sp_greedy;
+  sp_greedy.temperature = 0.0f;
+  sp_greedy.max_tokens = 24;
+  sp_greedy.constraint = spec;
+
+  std::vector<int32_t> ref_greedy;
+  {
+    SpecFakeModel m(1);
+    m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    ref_greedy = run_one_fresh(m, bc, prompt, sp_greedy);
+  }
+  {
+    SpecFakeModel m(1);
+    m.neural_enabled = true;
+    m.max_draft = 6;
+    m.neural_wrong = true;  // proposes grammar-illegal tokens at every step!
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    const auto got = run_one_fresh(m, bc, prompt, sp_greedy);
+    // Without grammar pruning, wrong drafts waste 6 verify rows on every step (23 steps * 7 = 161 rows).
+    // With grammar pruning + forced-token chaining, forced transitions collapse into ~6-8 verify calls!
+    expect(got == ref_greedy && got.size() == 24,
+           "P5-E BatchEngine grammar pruning: greedy constrained output is bit-identical to unspeculated baseline");
+    expect(m.verify_calls.load() <= 10 && m.verify_rows.load() <= 36,
+           "P5-E BatchEngine grammar pruning: eliminates dead illegal drafts and collapses forced JSON tokens");
+  }
+
+  // Stochastic sampled (temperature > 0, fixed seed) lossless parity under grammar pruning.
+  core::SamplingParams sp_samp;
+  sp_samp.temperature = 0.7f;
+  sp_samp.has_seed = true;
+  sp_samp.seed = 99123;
+  sp_samp.max_tokens = 24;
+  sp_samp.constraint = spec;
+
+  std::vector<int32_t> ref_samp;
+  {
+    SpecFakeModel m(1);
+    m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    ref_samp = run_one_fresh(m, bc, prompt, sp_samp);
+  }
+  {
+    SpecFakeModel m(1);
+    m.neural_enabled = true;
+    m.max_draft = 6;
+    m.neural_wrong = true;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    const auto got = run_one_fresh(m, bc, prompt, sp_samp);
+    expect(got == ref_samp && got.size() == 24 && m.verify_calls.load() <= 10,
+           "P5-E BatchEngine grammar pruning: sampled constrained output preserves bit-exact parity with fewer steps");
+  }
+
+  // Pure multi-choice constraint (zero forced tokens) with illegal drafter: every dead draft is pruned to 0!
+  auto choice_spec = std::make_shared<ChoiceOnlySpec>(kVocab);
+  core::SamplingParams sp_choice;
+  sp_choice.temperature = 0.0f;
+  sp_choice.max_tokens = 24;
+  sp_choice.constraint = choice_spec;
+  std::vector<int32_t> ref_choice;
+  {
+    SpecFakeModel m(1);
+    m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    ref_choice = run_one_fresh(m, bc, prompt, sp_choice);
+  }
+  {
+    struct ChoiceCheckModel final : core::StepModel {
+      SpecFakeModel inner{1};
+      int illegal_drafts_verified = 0;
+      ChoiceCheckModel() {
+        inner.neural_enabled = true;
+        inner.max_draft = 6;
+        inner.neural_wrong = true;
+      }
+      int64_t vocab() const override { return inner.vocab(); }
+      int64_t capacity() const override { return inner.capacity(); }
+      int slots() const override { return inner.slots(); }
+      int max_rows() const override { return inner.max_rows(); }
+      int prefill_chunk() const override { return inner.prefill_chunk(); }
+      int draft_depth(int s) const override { return inner.draft_depth(s); }
+      void begin(int slot) override { inner.begin(slot); }
+      void prefill(int slot, const int32_t *t, int n, int32_t nx) override { inner.prefill(slot, t, n, nx); }
+      int32_t prefill_pick() override { return inner.prefill_pick(); }
+      void prefill_logits(std::vector<float> &r) override { inner.prefill_logits(r); }
+      void step(const std::vector<int> &s, const int32_t *t) override { inner.step(s, t); }
+      void picks(int rows, int32_t *out) override { inner.picks(rows, out); }
+      void logits(int rows, std::vector<float> &out) override { inner.logits(rows, out); }
+      std::vector<int32_t> first_drafts(int sl, int32_t f, int d, int s) override { return inner.first_drafts(sl, f, d, s); }
+      void verify(const std::vector<SpecSeg> &segs) override {
+        for (const auto &g : segs)
+          for (int r = 1; r < g.rows; ++r)
+            if (g.tokens[r] != 33 && g.tokens[r] != 44) ++illegal_drafts_verified;
+        inner.verify(segs);
+      }
+      std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override { return inner.accept(a); }
+    } m;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    const auto got = run_one_fresh(m, bc, prompt, sp_choice);
+    expect(got == ref_choice && got.size() == 24 && m.illegal_drafts_verified == 0 && m.inner.verify_rows.load() <= 28,
+           "P5-E BatchEngine grammar pruning: zero illegal draft rows verified on multi-choice grammar");
+  }
+}
+
+// 16-slot heterogeneous zero-pad StepModel opting into BatchEngine's P5-E BatchWindow (#49) + U(R) cost (#50).
+struct HetWindowFakeModel final : core::StepModel {
+  SpecFakeModel inner;
+  d::DraftCostNNLS cost{1.0, 8.5, 0.18, 0.12};
+  int max_step_rows = 0;
+  int max_distinct_widths = 0;
+  int multi_width_steps = 0;
+  int copy_slot_rows = 0;
+  int copy_slot_steps = 0;
+  int novel_slot_rows = 0;
+  int novel_slot_steps = 0;
+  int errors = 0;
+
+  explicit HetWindowFakeModel(int nslots = 16) : inner(nslots) {
+    inner.max_draft = 6;
+    inner.neural_depth_cap = 5;
+  }
+
+  int64_t vocab() const override { return inner.vocab(); }
+  int64_t capacity() const override { return inner.capacity(); }
+  int slots() const override { return inner.slots(); }
+  int max_rows() const override { return 16 * 8; }
+  int seg_rows_max() const override { return 8; }
+  int step_rows_at(int sequences) const override { return std::min(64, std::max(sequences, sequences * 6)); }
+  int prefill_chunk() const override { return inner.prefill_chunk(); }
+  int draft_depth(int sequences) const override { return sequences <= 1 ? 5 : sequences <= 8 ? 3 : 2; }
+  int layout_depth(int) const override { return 5; }
+  bool unequal_segments() const override { return true; }
+  bool unequal_classes() const override { return true; }
+  std::vector<RowClasses> conf_layouts(int sequences) const override {
+    if (sequences == 0) return {RowClasses{0, 0, 0}};
+    return {};
+  }
+  double spec_cost(int sequences, int rows) const override {
+    return cost.predict_ms(d::coarse_step_bucket(sequences * rows, 64));
+  }
+  double spec_cost_rows(int, int rows, bool drafting) const override {
+    return cost.predict_ms(d::coarse_step_bucket(rows, 64)) + (drafting ? 0.4 : 0.0);
+  }
+  std::vector<float> draft_probs(int slot) const override { return inner.draft_probs(slot); }
+
+  void begin(int slot) override { inner.begin(slot); }
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { inner.prefill(slot, tokens, n, next); }
+  int32_t prefill_pick() override { return inner.prefill_pick(); }
+  void prefill_logits(std::vector<float> &row) override { inner.prefill_logits(row); }
+  void step(const std::vector<int> &s, const int32_t *t) override { inner.step(s, t); }
+  void picks(int rows, int32_t *out) override { inner.picks(rows, out); }
+  void logits(int rows, std::vector<float> &out) override { inner.logits(rows, out); }
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
+    // Low-acceptance slots (prompts < 500) produce mismatched drafts after index 0.
+    inner.neural_wrong = static_cast<int64_t>(inner.st[static_cast<size_t>(slot)].orig_prompt.size()) < inner.copy_trigger_len;
+    return inner.first_drafts(slot, first, depth, sequences);
+  }
+  void verify(const std::vector<SpecSeg> &segs) override {
+    int total = 0;
+    std::vector<int> widths;
+    for (const auto &g : segs) {
+      total += g.rows;
+      widths.push_back(g.rows);
+      const bool is_copy = static_cast<int64_t>(inner.st[static_cast<size_t>(g.slot)].orig_prompt.size()) >= inner.copy_trigger_len;
+      if (is_copy) {
+        copy_slot_rows += g.rows;
+        ++copy_slot_steps;
+      } else {
+        novel_slot_rows += g.rows;
+        ++novel_slot_steps;
+      }
+    }
+    if (total > 64) ++errors;
+    max_step_rows = std::max(max_step_rows, total);
+    std::sort(widths.begin(), widths.end());
+    widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
+    max_distinct_widths = std::max(max_distinct_widths, static_cast<int>(widths.size()));
+    if (widths.size() >= 2 && segs.size() >= 4) ++multi_width_steps;
+    inner.verify(segs);
+  }
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    // Vary neural accuracy per slot so hot SAM/copy slots accept deeply while novel slots reject.
+    std::vector<std::vector<int32_t>> out(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      const int sl = inner.last_seg_slots[i];
+      auto &s = inner.st[static_cast<size_t>(sl)];
+      const int last_row = a[i].path ? a[i].path[a[i].n - 1] : (a[i].n - 1);
+      s.seq = inner.last_seg_seqs[i][static_cast<size_t>(last_row)];
+      s.h = inner.last_seg_hs[i][static_cast<size_t>(last_row)];
+      if (a[i].depth > 0 && a[i].next != nullptr) {
+        inner.neural_wrong = static_cast<int64_t>(s.orig_prompt.size()) < inner.copy_trigger_len;
+        out[i] = inner.make_drafts(sl, a[i].next[a[i].n - 1], a[i].depth);
+      } else {
+        s.probs.clear();
+      }
+    }
+    return out;
+  }
+};
+
+void test_p5e_zero_pad_het_batch_engine() {
+  // B=8 mixed batch: 4 high-accept copying prompts + 4 low-accept novel prompts on a 64-row step budget.
+  std::vector<std::vector<int32_t>> prompts;
+  for (int i = 0; i < 4; ++i) prompts.push_back(make_copy_prompt(50 + i, 540 + i * 8));
+  for (int i = 0; i < 4; ++i) prompts.push_back(make_copy_prompt(80 + i, 120 + i * 8));
+
+  core::SamplingParams sp;
+  sp.temperature = 0.0f;
+  sp.max_tokens = 48;
+
+  std::vector<std::vector<int32_t>> refs(8);
+  for (size_t i = 0; i < 8; ++i) {
+    SpecFakeModel ref_m(1);
+    ref_m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    refs[i] = run_one_fresh(ref_m, bc, prompts[i], sp);
+  }
+
+  HetWindowFakeModel hm(8);
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.lookup = 3;
+  bc.prefill_cohort = true;
+  core::BatchEngine eng(hm, bc);
+  Collect col;
+  for (int i = 0; i < 8; ++i) eng.submit(static_cast<uint64_t>(i + 1), prompts[static_cast<size_t>(i)], sp);
+  eng.start(&col);
+  const bool done = col.wait_finished(8);
+  eng.stop();
+
+  const double copy_avg_rows = hm.copy_slot_steps > 0 ? static_cast<double>(hm.copy_slot_rows) / hm.copy_slot_steps : 0.0;
+  const double novel_avg_rows = hm.novel_slot_steps > 0 ? static_cast<double>(hm.novel_slot_rows) / hm.novel_slot_steps : 0.0;
+  bool exact = done && hm.errors == 0;
+  for (int i = 0; i < 8 && exact; ++i) exact &= (col.toks[static_cast<uint64_t>(i + 1)] == refs[static_cast<size_t>(i)]);
+  expect(exact, "P5-E BatchEngine B=8 zero-pad heterogeneous batch matches solo references bit-for-bit");
+  expect(hm.multi_width_steps > 0 && hm.max_step_rows <= 64 && copy_avg_rows > novel_avg_rows &&
+             hm.copy_slot_steps < hm.novel_slot_steps,
+         "P5-E BatchEngine B=8 allocates deeper zero-pad rows per step to high-accept slots within 64-row cap");
+}
+
 }  // namespace
 
 int main() {
@@ -1249,6 +1638,8 @@ int main() {
   test_ds41_prefix_cache_end_to_end();
   test_prefix_anchor_bpe_respell();
   test_mixed_load_itl_guard();
+  test_p5e_grammar_draft_pruning_and_forced_tokens();
+  test_p5e_zero_pad_het_batch_engine();
 
   std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

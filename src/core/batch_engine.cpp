@@ -3,12 +3,13 @@
 #include "xenithium/util/host_mem.hpp"
 
 #include <algorithm>
-#include <numeric>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace xenithium::core {
@@ -35,6 +36,174 @@ void merge(Histogram &to, const Histogram &from) {
 constexpr double kPfFixedMs = 29.0, kPfRowMs = 0.32;
 constexpr int kPfSamples = 32;
 constexpr int kPfQuantum = 64;  // budget rows are a multiple of this
+
+// Capability handshake without altering StepModel's vtable in batch_engine.hpp:
+// models supporting zero-pad arbitrary per-slot heterogeneous BatchWindow segments (#49)
+// return a single zeroed RowClasses sentinel for conf_layouts(0).
+bool het_window_supported(const StepModel &m) {
+  if (!m.unequal_segments()) return false;
+  const auto cap = m.conf_layouts(0);
+  return cap.size() == 1 && cap[0].b == 0 && cap[0].k == 0 && cap[0].b2 == 0;
+}
+
+// Grammar-aware draft pruning (#31): inspect an allowed-token bitset in O(1) when
+// legal, prune dead drafts before verification, and substitute/chain uniquely forced
+// syntax tokens when popcount(allowed) == 1.
+struct MaskCheck {
+  bool unconstrained = false;
+  bool allowed = false;
+  int32_t forced = -1;
+};
+
+MaskCheck inspect_constraint_mask(const uint64_t *mask, int64_t vocab, int32_t tok) {
+  MaskCheck res;
+  if (!mask || vocab <= 0) {
+    res.unconstrained = true;
+    res.allowed = true;
+    return res;
+  }
+  if (tok >= 0 && tok < vocab) {
+    const uint64_t word = mask[static_cast<size_t>(tok) >> 6];
+    if (((word >> static_cast<unsigned>(tok & 63)) & 1ull) != 0ull) {
+      res.allowed = true;
+      return res;
+    }
+  }
+  const size_t nwords = static_cast<size_t>((vocab + 63) / 64);
+  const unsigned rem = static_cast<unsigned>(vocab & 63);
+  const uint64_t last_mask = rem == 0u ? ~0ull : ((1ull << rem) - 1ull);
+  int count = 0;
+  int32_t only = -1;
+  for (size_t w = 0; w < nwords; ++w) {
+    uint64_t bits = mask[w];
+    if (w + 1 == nwords) bits &= last_mask;
+    if (!bits) continue;
+    const int pc = std::popcount(bits);
+    if (count + pc >= 2) {
+      res.forced = -1;
+      return res;
+    }
+    only = static_cast<int32_t>((w << 6) + static_cast<size_t>(std::countr_zero(bits)));
+    count += pc;
+  }
+  if (count == 0) {
+    res.unconstrained = true;
+    res.allowed = true;
+    return res;
+  }
+  res.forced = only;
+  return res;
+}
+
+template <class IsStop>
+void prune_constrained_drafts(std::vector<int32_t> &drafts, std::vector<int> &tree, std::vector<float> &conf,
+                              int &lk_tail, bool &lk_used, TokenConstraint &live, const ConstraintSpec *spec,
+                              const std::vector<int32_t> &emitted, int64_t vocab, int max_forced, IsStop &&is_stop_fn) {
+  // Constrained requests verify as chains (spec_step disables trees when r.constraint is set):
+  // trim any trailing sibling leaves so illegal tree branches are never fed as linear chain rows.
+  if (!tree.empty()) {
+    const int chain = std::max(0, first_path_rows(tree, 1 + static_cast<int>(drafts.size())) - 1);
+    if (chain < static_cast<int>(drafts.size())) drafts.resize(static_cast<size_t>(chain));
+    tree.clear();
+    if (static_cast<int>(conf.size()) > chain) conf.resize(static_cast<size_t>(chain));
+  }
+  const int orig = static_cast<int>(drafts.size());
+  if (orig == 0 && max_forced <= 0) return;
+
+  auto shrink_meta = [&](int keep, bool clear_all) {
+    if (clear_all) {
+      conf.clear();
+      lk_tail = 0;
+      lk_used = false;
+      return;
+    }
+    if (static_cast<int>(conf.size()) > keep) conf.resize(static_cast<size_t>(keep));
+    if (lk_tail > 0) {
+      const int neural_len = std::max(0, orig - lk_tail);
+      lk_tail = keep > neural_len ? (keep - neural_len) : 0;
+    }
+    if (keep == 0) lk_used = false;
+  };
+
+  const int32_t tok0 = orig > 0 ? drafts[0] : -1;
+  const MaskCheck m0 = inspect_constraint_mask(live.allowed(), vocab, tok0);
+  if (m0.unconstrained) return;
+
+  auto append_forced = [&](TokenConstraint &probe, int32_t first_tok) {
+    if (is_stop_fn(first_tok)) return;
+    while (static_cast<int>(drafts.size()) < max_forced) {
+      const MaskCheck mf = inspect_constraint_mask(probe.allowed(), vocab, -1);
+      if (mf.unconstrained || mf.forced < 0) break;
+      drafts.push_back(mf.forced);
+      probe.accept(mf.forced);
+      if (is_stop_fn(mf.forced)) break;
+    }
+  };
+
+  if (orig == 0) {
+    if (m0.forced < 0 || max_forced <= 0) return;
+    drafts.push_back(m0.forced);
+    if (spec && max_forced > 1 && !is_stop_fn(m0.forced) && emitted.size() <= 4096) {
+      auto probe = spec->start();
+      for (int32_t t : emitted) probe->accept(t);
+      probe->accept(m0.forced);
+      append_forced(*probe, m0.forced);
+    }
+    return;
+  }
+
+  if (!m0.allowed) {
+    if (m0.forced >= 0 && max_forced > 0) {
+      drafts.assign(1, m0.forced);
+      shrink_meta(0, true);
+      if (spec && max_forced > 1 && !is_stop_fn(m0.forced) && emitted.size() <= 4096) {
+        auto probe = spec->start();
+        for (int32_t t : emitted) probe->accept(t);
+        probe->accept(m0.forced);
+        append_forced(*probe, m0.forced);
+      }
+      return;
+    }
+    drafts.clear();
+    shrink_meta(0, true);
+    return;
+  }
+
+  if (orig == 1 || !spec || emitted.size() > 4096) return;
+  if (is_stop_fn(drafts[0])) {
+    drafts.resize(1);
+    shrink_meta(1, false);
+    return;
+  }
+  auto probe = spec->start();
+  for (int32_t t : emitted) probe->accept(t);
+  probe->accept(drafts[0]);
+  int keep = 1;
+  for (int j = 1; j < orig; ++j) {
+    const int32_t dj = drafts[static_cast<size_t>(j)];
+    const MaskCheck mj = inspect_constraint_mask(probe->allowed(), vocab, dj);
+    if (mj.unconstrained) return;
+    if (mj.allowed) {
+      probe->accept(dj);
+      ++keep;
+      if (is_stop_fn(dj)) {
+        drafts.resize(static_cast<size_t>(keep));
+        shrink_meta(keep, false);
+        return;
+      }
+      continue;
+    }
+    drafts.resize(static_cast<size_t>(keep));
+    shrink_meta(keep, false);
+    if (mj.forced >= 0 && keep < max_forced) {
+      lk_tail = 0;  // trailing forced grammar tokens must not be attributed to SAM tail stats
+      drafts.push_back(mj.forced);
+      probe->accept(mj.forced);
+      append_forced(*probe, mj.forced);
+    }
+    return;
+  }
+}
 }  // namespace
 
 // Sampling workers: run fn(i) for i < n on the engine thread plus the workers; returns when all ran.
@@ -399,7 +568,7 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
     sam_sync(r);
     r.sam->push(tok);
   }
-  if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
+  if (kv_shared_ || pc_on_ || tiers_ > 1 || r.constraint) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history / grammar replay
   if (r.generated == 0) r.t_first = clock::now();
   ++r.generated;
   r.next = tok;
@@ -471,6 +640,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int> rr(static_cast<size_t>(N)), off(static_cast<size_t>(N));  // rows and first row of each segment
   int sr = 1;
   const bool uneq = unequal_on();
+  const bool het_win = uneq && het_window_supported(m_);
   if (!uneq) {
     // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
     // has (segments are the same size) and as fit in each one's capacity
@@ -482,6 +652,49 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     }
     sr = std::max(1, std::min(sr, m_.step_rows_at(N) / N));
     std::fill(rr.begin(), rr.end(), sr);
+  } else if (het_win) {
+    // Zero-pad heterogeneous per-slot BatchWindow (#49): each slot packs its exact held
+    // valid drafts (1 + d[k]) with zero inter-slot padding instead of demoting shorter
+    // segments to 1 row. When total rows exceed R = step_rows_at(N) (<= 64), trim one
+    // draft at a time from the lowest marginal expected-token gain (exact concave dual).
+    const int R = m_.step_rows_at(N);
+    const int seg_cap = std::min(R, m_.seg_rows_max());
+    int total = 0;
+    for (int k = 0; k < N; ++k) {
+      const Req &r = *active_[dec[static_cast<size_t>(k)]];
+      const int room = static_cast<int>(std::min<int64_t>(seg_cap, std::max<int64_t>(1, m_.capacity() - r.pos)));
+      const int d = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(r.drafts.size()), std::max<int64_t>(0, room - 1)));
+      rr[static_cast<size_t>(k)] = 1 + d;
+      total += rr[static_cast<size_t>(k)];
+    }
+    while (total > R) {
+      int w = -1;
+      double w_gain = 0.0;
+      for (int k = 0; k < N; ++k) {
+        if (rr[static_cast<size_t>(k)] <= 1) continue;
+        const Req &r = *active_[dec[static_cast<size_t>(k)]];
+        const int cur_d = rr[static_cast<size_t>(k)] - 1;
+        const double g = r.lk_used ? (r.sam ? static_cast<double>(r.sam->rate()) : 0.90)
+                                   : (expected_tokens(r, cur_d) - expected_tokens(r, cur_d - 1));
+        if (w < 0 || g < w_gain) {
+          w = k;
+          w_gain = g;
+        }
+      }
+      if (w < 0) break;
+      --rr[static_cast<size_t>(w)];
+      --total;
+    }
+    std::vector<int> ord(static_cast<size_t>(N));
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return rr[static_cast<size_t>(a)] > rr[static_cast<size_t>(b)]; });
+    std::vector<size_t> dec2;
+    std::vector<int> rr2;
+    dec2.reserve(static_cast<size_t>(N));
+    rr2.reserve(static_cast<size_t>(N));
+    for (int k : ord) dec2.push_back(dec[static_cast<size_t>(k)]), rr2.push_back(rr[static_cast<size_t>(k)]);
+    dec = std::move(dec2), rr = std::move(rr2);
+    sr = rr[0];
   } else {
     // Unequal segments. A request carries its drafts (the layout pick_layout chose at the last accept: B - 1 drafts
     // or none); the drafting ones first with B rows each, the rest one row (StepModel::unequal_segments); a request
@@ -854,7 +1067,70 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   if (going == 1 && depth > 0 && m_.wide_from() > 0 && wide > depth && wide_acc >= m_.wide_from()) depth = wide;
   explore_now_ = false;
   lay_steady_ = true;  // every request drafting after this step drafted after the last one too
-  if (uneq && going > 0 && depth == 0) {
+  if (het_win && going > 1 && !m_.depth_fixed(going) && m_.spec_cost_rows(going, going, true) > 0) {
+    // Global multi-slot draft budget allocation (#50): marginal-gain water-filling across
+    // concurrent slots using the model's U(R) cost curve up to step_rows_at(going) (<= 64).
+    const int R = std::min(m_.step_rows_at(going), kHetRows);
+    int dcap = std::min({kDepthMax, m_.layout_depth(going), m_.seg_rows_max() - 1, std::max(0, R - going)});
+    if (!cfg_.batch_depth_cap.empty()) {
+      const size_t idx = std::min<size_t>(static_cast<size_t>(going), cfg_.batch_depth_cap.size() - 1);
+      if (cfg_.batch_depth_cap[idx] >= 0) dcap = std::min(dcap, cfg_.batch_depth_cap[idx]);
+    }
+    req_depth.assign(static_cast<size_t>(going), 0);
+    if (dcap > 0) {
+      const uint64_t ex = static_cast<uint64_t>(std::max(0, cfg_.depth_explore));
+      if (ex > 0 && spec_steps_ % ex == 0) {
+        explore_now_ = true;
+        int rem = std::max(0, R - going);
+        const int base_e = std::min(dcap, rem / going);
+        std::fill(req_depth.begin(), req_depth.end(), base_e);
+        rem -= base_e * going;
+        const int first = static_cast<int>((spec_steps_ / ex) % static_cast<uint64_t>(going));
+        for (int j = 0; j < going && rem > 0; ++j) {
+          const size_t idx = static_cast<size_t>((first + j) % going);
+          const int add = std::min(dcap - req_depth[idx], rem);
+          req_depth[idx] += add;
+          rem -= add;
+        }
+      } else {
+        std::vector<int> cur(static_cast<size_t>(going), 0);
+        std::vector<double> next_g(static_cast<size_t>(going), 0.0);
+        for (int j = 0; j < going; ++j) {
+          const Req &r = *active_[going_i[static_cast<size_t>(j)]];
+          next_g[static_cast<size_t>(j)] = expected_tokens(r, 1) - 1.0;
+        }
+        double expected = static_cast<double>(going);
+        const double ms0 = m_.spec_cost_rows(going, going, false);
+        double best_tps = ms0 > 0 ? expected / ms0 : 0.0;
+        const int max_extra = std::max(0, R - going);
+        for (int k = 1; k <= max_extra; ++k) {
+          int best_j = -1;
+          double best_g = 0.0;
+          for (int j = 0; j < going; ++j) {
+            if (cur[static_cast<size_t>(j)] < dcap && next_g[static_cast<size_t>(j)] > best_g) {
+              best_g = next_g[static_cast<size_t>(j)];
+              best_j = j;
+            }
+          }
+          if (best_j < 0) break;
+          const size_t bj = static_cast<size_t>(best_j);
+          const int nd = ++cur[bj];
+          expected += best_g;
+          if (nd < dcap) {
+            const Req &r = *active_[going_i[bj]];
+            next_g[bj] = expected_tokens(r, nd + 1) - expected_tokens(r, nd);
+          } else {
+            next_g[bj] = 0.0;
+          }
+          const double ms = m_.spec_cost_rows(going, going + k, true);
+          if (ms > 0 && expected / ms > best_tps) {
+            best_tps = expected / ms;
+            req_depth = cur;
+          }
+        }
+      }
+    }
+  } else if (uneq && going > 0 && depth == 0) {
     req_depth = pick_layout(going_i);
     for (size_t j = 0; j < going_i.size(); ++j) {
       Req &r = *active_[going_i[j]];
@@ -979,6 +1255,15 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       trim_drafts_by_conf(r);
       if (cfg_.lookup > 0 && fin[static_cast<size_t>(k)] == Finish::none && r.sam)
         sam_extend_or_branch(r, sam_props[static_cast<size_t>(k)], going, sam_caps[static_cast<size_t>(k)]);
+    }
+    if (fin[static_cast<size_t>(k)] == Finish::none && r.constraint) {
+      const int rem_tok = std::max(0, r.params.max_tokens - r.generated - 1);
+      const int rem_cap = static_cast<int>(std::max<int64_t>(0, m_.capacity() - r.pos - 1));
+      const int max_d = std::max(acc[static_cast<size_t>(k)].depth, static_cast<int>(r.drafts.size()));
+      const int max_forced = std::min({kDepthMax, m_.seg_rows_max() - 1, rem_cap, rem_tok, max_d});
+      prune_constrained_drafts(r.drafts, r.tree, r.conf, r.lk_tail, r.lk_used, *r.constraint,
+                               r.params.constraint.get(), r.out, m_.vocab(), max_forced,
+                               [&](int32_t tok) { return is_stop(r, tok); });
     }
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
@@ -2689,6 +2974,15 @@ void BatchEngine::loop() {
                            : std::vector<float>{};
               trim_drafts_by_conf(r);
               if (cfg_.lookup > 0 && r.sam) sam_extend_or_branch(r, sam_first, target_n, first_cap);
+            }
+            if (r.constraint) {
+              const int rem_tok = std::max(0, r.params.max_tokens - r.generated - 1);
+              const int rem_cap = static_cast<int>(std::max<int64_t>(0, m_.capacity() - r.pos - 1));
+              const int max_forced = std::min({kDepthMax, m_.seg_rows_max() - 1, rem_cap, rem_tok,
+                                               std::max(base_d, static_cast<int>(r.drafts.size()))});
+              prune_constrained_drafts(r.drafts, r.tree, r.conf, r.lk_tail, r.lk_used, *r.constraint,
+                                       r.params.constraint.get(), r.out, m_.vocab(), max_forced,
+                                       [&](int32_t tok) { return is_stop(r, tok); });
             }
           }
           r.resumed = false;
