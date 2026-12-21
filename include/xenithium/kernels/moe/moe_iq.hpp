@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace xenithium::kernels {
 
@@ -52,6 +53,9 @@ struct IqBlobLayout {
   int dn_blocks = 0;  // override the natural native block count for a padded row
   int h_pad = 0;      // dn_k() - inter_c()
   bool compact_dn = false;  // card blob only. Mapped GGUF and CPU views always use whole native blocks.
+  // The GPU indexes MXFP4 panels from the section offsets. Row sizes
+  // remain native for the CPU, the K dimensions and the last partial tile.
+  bool mx_gu = false, mx_dn = false;
   int inter_c() const { return inter / cards; }
   // Native GGUF block counts and offsets. MXFP4 needs no shared block
   // between cards when the split falls on a 32-weight boundary.
@@ -179,6 +183,7 @@ struct IqPin {
 
 // A card blob (VRAM or host copy). CPU kernels need the native cold view if compact_dn is set.
 inline IqExpertView iq_view(const IqBlobLayout &l, const uint8_t *card_blob) {
+  if (l.mx_gu || l.mx_dn) throw std::invalid_argument("iq_view requires unpacked MXFP4 rows");
   IqExpertView v;
   v.gate = card_blob + l.gate;
   v.up = card_blob + l.up;

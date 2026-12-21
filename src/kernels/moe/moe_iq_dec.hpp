@@ -3,6 +3,7 @@
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
 #pragma once
 
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/tile/iq_tile.hpp"
 
@@ -95,6 +96,81 @@ inline simd<uint32_t, NB * 34> iq_load_mx(const uint8_t *p, uint32_t remaining) 
         }
       }
     }
+  }
+  return raw.template bit_cast_view<uint32_t>();
+}
+
+// Native tiles hold a pointer to the first super-block. For MX panels
+// retain the matrix base and logical row until the block is known.
+struct IqTile {
+  const uint8_t *p;
+  uint32_t row;
+  bool packed;
+
+  IqTile block(int b, int bytes) const SYCL_ESIMD_FUNCTION {
+    return {packed ? p : p + b * bytes, row, packed};
+  }
+};
+
+template <typename DEC>
+inline IqTile iq_tile(const uint8_t *base, int row, uint32_t stride, int sb, bool packed) SYCL_ESIMD_FUNCTION {
+  if constexpr (DEC::kType == IqType::mxfp4)
+    if (packed) return {base, static_cast<uint32_t>(row), true};
+  return {base + static_cast<size_t>(row) * stride + sb * DEC::BX, 0, false};
+}
+
+// A DPAS item spans 16 aligned rows. All lanes use the same four-byte
+// dictionary. DP4A consumes a single row and up to eight scale bytes.
+struct MxPanel {
+  const uint8_t *codes;
+  const uint8_t *scales;
+  uint32_t lut, first, width;
+  bool raw;
+};
+
+inline MxPanel mx_panel(IqTile tile, uint32_t stride, uint32_t sb) SYCL_ESIMD_FUNCTION {
+  const uint32_t blocks = stride / 17, w = mxgpu::width(blocks);
+  const auto *dir = reinterpret_cast<const uint32_t *>(tile.p) + 2 * mxgpu::panel_index(tile.row, blocks, sb);
+  const uint32_t off = dir[0];
+  const uint8_t *codes = tile.p + (off & ~mxgpu::kRaw);
+  return {codes, codes + 16 * mxgpu::kRows * w, dir[1], mxgpu::panel_block(tile.row, blocks, sb), w,
+          (off & mxgpu::kRaw) != 0};
+}
+
+// One 32-bit dictionary per panel, shared by the eight DP4A groups
+// or by the sixteen rows in a DPAS column. Drop indices before E2M1.
+template <int N>
+inline simd<uint32_t, N> mx_scales(const MxPanel &panel, simd<uint32_t, N> index) SYCL_ESIMD_FUNCTION {
+  if (panel.raw) return esimd::gather<uint8_t, N>(panel.scales, index);
+  const simd<uint32_t, N> byte = esimd::gather<uint8_t, N>(panel.scales, index >> 2);
+  const auto code = (byte >> ((index & 3u) * 2u)) & 3u;
+  return (simd<uint32_t, N>(panel.lut) >> (code * 8u)) & 255u;
+}
+
+inline simd<uint32_t, 34> iq_load_mx_tile(IqTile tile, int r, uint32_t stride, int sb) SYCL_ESIMD_FUNCTION {
+  if (!tile.packed) return iq_load_mx<1>(tile.p + static_cast<size_t>(r) * stride, stride - sb * 136);
+  tile.row += r;
+  const auto panel = mx_panel(tile, stride, sb);
+  const uint32_t left = stride / 17 - sb * 8;
+  simd<uint32_t, 8> lane(0, 1);
+  auto index = lane + panel.first;
+  index.merge(panel.first, lane >= left);
+  auto scales = mx_scales<8>(panel, index);
+  scales.merge(0u, lane >= left);
+  const auto *p = reinterpret_cast<const uint32_t *>(panel.codes) + 4 * panel.first;
+  simd<uint32_t, 32> codes;
+  if (left >= 8) codes = iq_load<32>(p);
+  else {
+    // The final TP8 and TP4 tiles contain exactly one and two groups.
+    codes = 0u;
+    if (left == 2) codes.template select<8, 1>(0) = iq_load<8>(p);
+    else codes.template select<4, 1>(0) = iq_load<4>(p);
+  }
+  simd<uint8_t, 136> raw;
+#pragma unroll
+  for (int g = 0; g < 8; ++g) {
+    raw[17 * g] = static_cast<uint8_t>(scales[g]);
+    raw.template select<16, 1>(17 * g + 1) = codes.template bit_cast_view<uint8_t>().template select<16, 1>(16 * g);
   }
   return raw.template bit_cast_view<uint32_t>();
 }
@@ -729,7 +805,7 @@ inline simd<uint32_t, 16> iq_sign_byte(simd<uint32_t, 16> s7) SYCL_ESIMD_FUNCTIO
 // Decode one K=32 group directly into the eight VNNI dwords per column.
 // extra is the second half's scale for NS=16, or the minimum for Q4_K.
 template <typename DEC, int LK, int SG>
-inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, int sb, IqCtx &ctx,
+inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, int sb, IqTile tile, uint32_t stride, IqCtx &ctx,
                                    simd<float, 16> &sc, simd<float, 16> &extra) SYCL_ESIMD_FUNCTION {
   constexpr IqType t = DEC::kType;
   simd<uint32_t, 128> bv;
@@ -893,7 +969,18 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
     }
   } else {
     static_assert(t == IqType::mxfp4);
-    const auto e = col.byte(17 * g);
+    DpasColumns values = col;
+    simd<uint32_t, 16> e;
+    if (tile.packed) {
+      const auto panel = mx_panel(tile, stride, sb);
+      const uint32_t first = panel.first + g;
+      e = mx_scales<16>(panel, simd<uint32_t, 16>(first, panel.width));
+      values.base = panel.codes + first * 16;
+      values.offsets = simd<uint32_t, 16>(0, panel.width * 16);
+    } else {
+      e = col.byte(17 * g);
+      values.base += 17 * g + 1;
+    }
     simd<uint32_t, 16> bits = (e - 1u) << 23;
     bits.merge(0x00200000u, e == 0u);
     bits.merge(0x00400000u, e == 1u);
@@ -906,7 +993,7 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
       simd<uint32_t, 16> lo(0u), hi(0u);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const auto q = col.byte(17 * g + 1 + 4 * k + j);
+        const auto q = values.byte(4 * k + j);
         lo |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q & 15u))) << (8 * j);
         hi |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q >> 4))) << (8 * j);
       }
@@ -966,10 +1053,11 @@ inline simd<int32_t, MR * 16> iq_dpas_dot(simd<int8_t, 512> b, simd<int8_t, MR *
 }
 
 template <typename DEC, int LK, int SG, int MR>
-inline void iq_dpas_group(const uint8_t *block, simd<uint32_t, 16> offsets, int g, uint32_t stride, int sb, IqCtx &ctx,
+inline void iq_dpas_group(IqTile tile, simd<uint32_t, 16> offsets, int g, uint32_t stride, int sb, IqCtx &ctx,
                           simd<uint32_t, MR * 8> a, simd<float, MR> dy, simd<float, MR * 16> &sum) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
   simd<float, 16> sc, extra;
+  const uint8_t *block = tile.p;
   int compact = 0;
   if (iq_compact_down<DEC>(stride)) {
     block -= sb * 110;
@@ -977,7 +1065,7 @@ inline void iq_dpas_group(const uint8_t *block, simd<uint32_t, 16> offsets, int 
     if (j < 0 || j >= (stride == 132 ? 9 : 18)) return;
     compact = (stride == 132 ? 6 : 8) + 14 * j;
   }
-  auto bv = iq_dpas_b<DEC, LK, SG>({block, offsets}, g, compact, sb, ctx, sc, extra);
+  auto bv = iq_dpas_b<DEC, LK, SG>({block, offsets}, g, compact, sb, tile, stride, ctx, sc, extra);
   simd<int8_t, MR * 32> av = a.template bit_cast_view<int8_t>();
   auto dot = iq_dpas_dot<MR>(bv, av);
   simd<int32_t, MR * 16> first;

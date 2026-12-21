@@ -1,3 +1,4 @@
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/hobbit_policy.hpp"
 #include "xenithium/kernels/moe/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/sp_moe_ring.hpp"
@@ -20,6 +21,71 @@ using namespace xenithium::kernels;
 using namespace xenithium::kernels::splitmoe;
 
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (false)
+
+// Follow the device's absolute super-block and lane indices independently
+// of unpack(). Check the two partial down tiles and split-K gate/up.
+void device_palette_test(int blocks) {
+  constexpr int rows = 64;
+  constexpr uint8_t scales[] = {0, 1, 254, 255};
+  const size_t stride = 17 * blocks;
+  std::vector<uint8_t> src(rows * stride), recovered(src.size());
+  std::mt19937 rng(7);
+  for (auto &x : src) x = static_cast<uint8_t>(rng());
+  for (size_t i = 0; i < src.size(); i += 17) src[i] = scales[rng() % 4];
+  const int w = mxgpu::width(blocks);
+  for (bool mixed : {false, true}) {
+    if (mixed) src[src.size() - 17] = 120;
+    const size_t bytes = mxgpu::measure(src.data(), stride, rows, blocks);
+    CHECK(bytes == mxgpu::packed_bytes(rows, blocks) + (mixed ? 32 * w * 3 / 4 : 0));
+    std::vector<uint8_t> blob(bytes);
+    mxgpu::pack(src.data(), stride, rows, blocks, blob.data(), bytes);
+    mxgpu::unpack(blob.data(), rows, blocks, recovered.data(), stride);
+    CHECK(src == recovered);
+    for (int r = 0; r < rows; r += 16) {
+      for (int sb = 0; sb * 8 < blocks; ++sb) {
+        mxgpu::Entry entry;
+        std::memcpy(&entry, blob.data() + mxgpu::panel_index(r, blocks, sb) * sizeof(entry), sizeof(entry));
+        const auto *q = blob.data() + (entry.offset & ~mxgpu::kRaw);
+        const auto *e = q + 16 * 32 * w;
+        for (int lane = 0; lane < 16; ++lane) {
+          for (int g = 0; g < 8 && sb * 8 + g < blocks; ++g) {
+            const auto i = mxgpu::panel_block(r, blocks, sb) + lane * w + g;
+            const auto *p = src.data() + (r + lane) * stride + (sb * 8 + g) * 17;
+            const uint8_t scale = entry.offset & mxgpu::kRaw ? e[i] :
+                static_cast<uint8_t>(entry.lut >> (8 * ((e[i / 4] >> (2 * (i % 4))) & 3)));
+            CHECK(scale == *p && std::memcmp(q + 16 * i, p + 1, 16) == 0);
+          }
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < src.size(); i += 17) src[i] = static_cast<uint8_t>(i / 17);
+  const size_t raw = mxgpu::measure(src.data(), stride, rows, blocks);
+  CHECK(raw == src.size() + mxgpu::directory(rows, blocks));
+  std::vector<uint8_t> blob(raw);
+  mxgpu::pack(src.data(), stride, rows, blocks, blob.data(), raw);
+  mxgpu::unpack(blob.data(), rows, blocks, recovered.data(), stride);
+  CHECK(src == recovered);
+}
+
+// Full residency, four scales per panel. Count directory, alignment and
+// section padding before multiplying by cards, experts and layer counts.
+void device_budget_test(int tp) {
+  using T = IqType;
+  auto saved = [tp](T gu, size_t layers) {
+    auto layout = iq_tp_layout(5120, 2304, tp, gu, T::mxfp4);
+    const size_t native = layout.stride;
+    mxgpu::configure(layout, layout.up + 64, layout.bytes - layout.down + 64);
+    CHECK(!layout.mx_gu && !layout.mx_dn && layout.stride == native);
+    mxgpu::configure(layout, mxgpu::packed_bytes(layout.inter_c(), 160), mxgpu::packed_bytes(5120, layout.dn_nb()));
+    CHECK(layout.mx_gu == (gu == T::mxfp4) && layout.mx_dn);
+    return (native - layout.stride) * tp * 384 * layers;
+  };
+  CHECK(saved(T::mxfp4, 40) == 12582912000ull);
+  const size_t iq3 = saved(T::iq3_xxs, 10) + saved(T::q3_k, 10) + saved(T::iq2_s, 5) +
+                     saved(T::iq2_xxs, 3) + saved(T::iq2_xs, 2);
+  CHECK(iq3 == (tp == 8 ? 3019898880ull : 3082813440ull));
+}
 
 void palette_test() {
   for (const int levels : {1, 4, 5, 256}) {
@@ -269,6 +335,8 @@ void tile_test(IqType t, int blocks) {
 
 int main() {
   palette_test();
+  for (int blocks : {9, 18, 160}) device_palette_test(blocks);
+  for (int tp : {4, 8}) device_budget_test(tp);
   for (int tp : {4, 8})
     for (auto t : {IqType::mxfp4, IqType::iq2_xxs, IqType::iq3_xxs}) compact_test(tp, t);
   policy_test();

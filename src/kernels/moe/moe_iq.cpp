@@ -259,6 +259,7 @@ struct IqGuArgs {
   bf16 *h;
   int H, HW, kM, S;
   uint32_t row_bytes, gate_off, up_off;
+  bool packed;
   float clamp;
   IqPq pq;  // decode: x pre-quantised (record = x row)
   int hoff = 0;  // decode: the h column of output column 0 (DeepSeek: card x h_pad)
@@ -381,7 +382,7 @@ struct IqRawTile {
 };
 
 template <typename DEC, int NB, int R>
-inline auto iq_tile_load(const uint8_t *wp, uint32_t stride) SYCL_ESIMD_FUNCTION {
+inline auto iq_tile_load(IqTile wp, uint32_t stride) SYCL_ESIMD_FUNCTION {
   if constexpr (kStreamIq<DEC>) {
     return wp;
   } else {
@@ -390,7 +391,7 @@ inline auto iq_tile_load(const uint8_t *wp, uint32_t stride) SYCL_ESIMD_FUNCTION
     IqRawTile<DEC, NB, R> raw;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      const uint8_t *rp = wp + static_cast<size_t>(r) * stride - (odd && (r & 1) ? 2 : 0);
+      const uint8_t *rp = wp.p + static_cast<size_t>(r) * stride - (odd && (r & 1) ? 2 : 0);
       raw.row[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(rp));
     }
     return raw;
@@ -402,17 +403,17 @@ inline auto iq_tile_load(const uint8_t *wp, uint32_t stride) SYCL_ESIMD_FUNCTION
 // (even R, and even NB for split K). Thus any extra halfword belongs to
 // the same tile. Compact rows instead index the header from the row base.
 template <typename DEC, bool GU>
-inline auto iq_stream_block(const uint8_t *row, uint32_t stride, int sb, int b) SYCL_ESIMD_FUNCTION {
+inline auto iq_stream_block(IqTile tile, int r, uint32_t stride, int sb, int b) SYCL_ESIMD_FUNCTION {
   constexpr int NW = (DEC::BX + 3) / 4;
-  if constexpr (!GU && (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s)) {
-    if (iq_compact_down<DEC>(stride))
-      return iq_load_3bit<DEC, 1, NW>(row - sb * DEC::BX, stride, sb + b, 0);
-  }
-  const uint8_t *p = row + b * DEC::BX;
   if constexpr (DEC::kType == IqType::mxfp4) {
-    if constexpr (GU) return iq_load<NW>(reinterpret_cast<const uint32_t *>(p));
-    else return iq_load_mx<1>(p, stride - (sb + b) * DEC::BX);
+    return iq_load_mx_tile(tile.block(b, DEC::BX), r, stride, sb + b);
   } else {
+    const uint8_t *row = tile.p + static_cast<size_t>(r) * stride;
+    if constexpr (!GU && (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s)) {
+      if (iq_compact_down<DEC>(stride))
+        return iq_load_3bit<DEC, 1, NW>(row - sb * DEC::BX, stride, sb + b, 0);
+    }
+    const uint8_t *p = row + b * DEC::BX;
     const int offset = static_cast<int>(reinterpret_cast<uintptr_t>(p) & 2u);
     auto raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(p - offset));
     if (offset) {
@@ -472,7 +473,7 @@ inline void iq_stream_activation(const Args &a, size_t src, int block, simd<int3
 // Q8 codes and scales 18, packed weights at most 3, decoded weights 4.
 // Only the PR dots sharing that decoded block are unrolled.
 template <typename DEC, int LK, int SG, int NB, int R, int PR, bool PQ, typename Args, typename Index>
-inline simd<float, PR * R> iq_stream_rows(const Args &a, const uint8_t *wp, IqCtx &ctx, const Index (&src)[PR], int s) SYCL_ESIMD_FUNCTION {
+inline simd<float, PR * R> iq_stream_rows(const Args &a, IqTile wp, IqCtx &ctx, const Index (&src)[PR], int s) SYCL_ESIMD_FUNCTION {
   constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
   static_assert(kStreamIq<DEC> && !DEC::kIL && R % 2 == 0);
   simd<float, PR * R * 8> acc(a.zero);
@@ -490,7 +491,7 @@ inline simd<float, PR * R> iq_stream_rows(const Args &a, const uint8_t *wp, IqCt
     }
 #pragma nounroll
     for (int r = 0; r < R; ++r) {
-      auto raw = iq_stream_block<DEC, gu>(wp + static_cast<size_t>(r) * a.row_bytes, a.row_bytes, s * NB, b);
+      auto raw = iq_stream_block<DEC, gu>(wp, r, a.row_bytes, s * NB, b);
       simd<int32_t, 64> w;
       simd<float, DEC::NS> sc;
       DEC::template weights<LK, SG>(raw.template bit_cast_view<uint8_t>(), raw.template bit_cast_view<uint16_t>(), 0, ctx, w, sc);
@@ -509,7 +510,7 @@ inline simd<float, PR * R> iq_tile_sums(const Args &a, Tile &tile, IqCtx &ctx, c
     simd<float, PR * R> sums;
 #pragma nounroll
     for (int col = 0; col < R; col += 8) {
-      auto part = iq_stream_rows<DEC, LK, SG, NB, 8, PR, PQ>(a, tile + col * a.row_bytes, ctx, src, s);
+      auto part = iq_stream_rows<DEC, LK, SG, NB, 8, PR, PQ>(a, IqTile{tile.p + col * a.row_bytes, 0, false}, ctx, src, s);
 #pragma unroll
       for (int m = 0; m < PR; ++m)
         sums.template select<8, 1>(m * R + col) = part.template select<8, 1>(m * 8);
@@ -603,7 +604,7 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
         IqCtx c = iq_ctx<DEC::kIL>();
         if constexpr (LK == 5) iq_reg_table<DEC>(c);
         for (int hi = g0;;) {
-          const uint8_t *wp = blob + (g ? a.up_off : a.gate_off) + static_cast<size_t>(j) * R * a.row_bytes + s * (NB * DEC::BX);
+          const auto wp = iq_tile<DEC>(blob + (g ? a.up_off : a.gate_off), j * R, a.row_bytes, s * NB, a.packed);
           auto tile = iq_tile_load<DEC, NB, R>(wp, a.row_bytes);
           for (int p0 = 0; p0 < n;) {
             int pr = MR;
@@ -638,6 +639,7 @@ struct IqDnArgs {
   bf16 *y;  // list
   int H, HW, kM, S, G;
   uint32_t row_bytes, down_off;
+  bool packed;
   IqPq pq;  // decode: h pre-quantised (record = h row u kM + row)
   float zero = 0.f;  // 0, unknown to the device compiler (IqGuArgs::zero)
   int nl = 0, cap = 0, row2 = 0, topk = 0;  // decode: as IqGuArgs
@@ -717,7 +719,7 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
         IqCtx c = iq_ctx<DEC::kIL>();
         if constexpr (LK == 5) iq_reg_table<DEC>(c);
         for (int hi = g0;;) {
-          const uint8_t *wp = blob + a.down_off + static_cast<size_t>(n0) * a.row_bytes + s * (NB * DEC::BX);
+          const auto wp = iq_tile<DEC>(blob + a.down_off, n0, a.row_bytes, s * NB, a.packed);
           auto tile = iq_tile_load<DEC, NB, R>(wp, a.row_bytes);
           for (int p0 = 0; p0 < n;) {
             int pr = MR;
@@ -746,7 +748,7 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
 // iq_rows' three half sums with just one pending left operand per level.
 // Read one 32-byte activation group per row, not a full super-block.
 template <typename DEC, int LK, int SG, int NB, int MR>
-inline simd<float, MR * 16> iq_dpas_rows(const uint8_t *wp, uint32_t stride, IqCtx &ctx, const IqPq &pq,
+inline simd<float, MR * 16> iq_dpas_rows(IqTile wp, uint32_t stride, IqCtx &ctx, const IqPq &pq,
                                          const size_t (&src_row)[MR], int s, float zero) SYCL_ESIMD_FUNCTION {
   constexpr int N = MR * 16;
   const simd<uint32_t, 16> offsets(0, stride);
@@ -757,7 +759,7 @@ inline simd<float, MR * 16> iq_dpas_rows(const uint8_t *wp, uint32_t stride, IqC
     sum = zero;
 #pragma nounroll
     for (int b = 0; b < NB; ++b) {
-      const uint8_t *block = wp + b * DEC::BX;
+      const auto block = wp.block(b, DEC::BX);
       const int group = (s * NB + b) * 8 + g;
       if constexpr (DEC::kType == IqType::mxfp4) {
         if (static_cast<uint32_t>(group * 17) >= stride) continue;
@@ -770,7 +772,7 @@ inline simd<float, MR * 16> iq_dpas_rows(const uint8_t *wp, uint32_t stride, IqC
         a.template select<8, 1>(m * 8) = iq_load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
         dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, b, ctx, a, dy, sum);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, s * NB + b, ctx, a, dy, sum);
     }
     if (!(i & 1)) {
       pair = sum;
@@ -785,7 +787,7 @@ inline simd<float, MR * 16> iq_dpas_rows(const uint8_t *wp, uint32_t stride, IqC
 }
 
 template <typename DEC, int LK, int SG, int NB, int MR, typename Args>
-inline void iq_group_pass(const Args &a, const uint8_t *wp, IqCtx &ctx, uint32_t &m_lo, uint32_t &m_hi, int u,
+inline void iq_group_pass(const Args &a, IqTile wp, IqCtx &ctx, uint32_t &m_lo, uint32_t &m_hi, int u,
                           int n, int p0, int lid, int s, int tile, int tab) SYCL_ESIMD_FUNCTION {
   constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
   int idx[MR];
@@ -853,9 +855,9 @@ struct IqGroupedK {
         ready = true;
       }
       if (n > 1 && tile >= columns / 16) continue;
-      if constexpr (gu) blob += (lid < a.S ? a.gate_off : a.up_off) + s * (NB * DEC::BX);
+      if constexpr (gu) blob += (lid < a.S ? a.gate_off : a.up_off);
       else blob += a.down_off;
-      const uint8_t *wp = blob + static_cast<size_t>(tile) * (n == 1 ? R : 16) * a.row_bytes;
+      const auto wp = iq_tile<DEC>(blob, tile * (n == 1 ? R : 16), a.row_bytes, s * NB, a.packed);
       if (n == 1) {
         auto weights = iq_tile_load<DEC, NB, R>(wp, a.row_bytes);
         int idx[1];
@@ -1088,6 +1090,7 @@ sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs,
   IqGuArgs a{};
   a.blobs = w.blobs, a.seg = sc.seg, a.seg_n = sc.seg_n, a.rowmap = sc.row, a.x = x, a.h = sc.h;
   a.H = s.hidden, a.HW = s.inter_local(), a.kM = 0, a.S = s.hidden / (2 * kQK);
+  a.packed = l.mx_gu;
   a.row_bytes = static_cast<uint32_t>(l.gu_row_bytes()), a.gate_off = static_cast<uint32_t>(l.gate), a.up_off = static_cast<uint32_t>(l.up);
   a.clamp = s.act_clamp;
   return iqk::iq_dispatch(l.gu, [&]<typename DEC>() {
@@ -1105,6 +1108,7 @@ sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, co
   IqDnArgs a{};
   a.blobs = w.blobs, a.seg = sc.seg, a.seg_n = sc.seg_n, a.h = sc.h, a.y = sc.y;
   a.H = s.hidden, a.HW = s.inter_local(), a.kM = 0, a.G = 4;
+  a.packed = l.mx_dn;
   a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
   return iqk::iq_dispatch(l.dn, [&]<typename DEC>() {
     return dn_list<DEC>(q, a, max_segs, l.dn_tiles());
@@ -1118,6 +1122,7 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
   IqGuArgs a{};
   a.rt = sc.route, a.x = x, a.h = sc.h;
   a.H = s.hidden, a.HW = std::max(s.inter, s.shared_inter), a.kM = kM, a.S = s.hidden / (2 * kQK);
+  a.packed = l.mx_gu;
   a.row_bytes = static_cast<uint32_t>(l.gu_row_bytes()), a.gate_off = static_cast<uint32_t>(l.gate), a.up_off = static_cast<uint32_t>(l.up);
   a.clamp = s.act_clamp;
   a.hoff = l.h_off(s.card);
@@ -1165,6 +1170,7 @@ sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, con
   IqDnArgs a{};
   a.rt = sc.route, a.h = sc.h, a.partial = sc.partial;
   a.H = s.hidden, a.HW = std::max(s.inter, s.shared_inter), a.kM = kM, a.G = iq_dn_groups(l.inter_c(), l.h_pad, c.groups);
+  a.packed = l.mx_dn;
   a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
   const int dn_items = l.dn_tiles() % 2 ? 1 : l.dn_tiles() / 2;
   if (s.hidden % (8 * a.G) || a.G * dn_items > kIqDnItems)

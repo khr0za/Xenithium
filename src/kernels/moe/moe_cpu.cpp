@@ -1,5 +1,6 @@
 // Xenithium · the decode MoE's optional CPU path for cold experts (moe_cpu.hpp).
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/iq_compact.hpp"
 #include "moe_cpu_mxfp4_avx2.hpp"
 #include "xenithium/kernels/pack.hpp"  // the gate|up codes' s4 order
@@ -1005,8 +1006,8 @@ void MoeCpuPool::serve_group_compute(MoeCpuGroup &g) {
   if (s_.iq) unpin(g.pin_slot.data(), E);
 }
 
-// The stream fill: kFillJobs jobs per expert (gate halves, up halves, down row quarters), each a copy from the store's
-// view into the expert's ring slot in the card-blob layout (iq_view's sections).
+// Native sections use gate halves, up halves and down row quarters.
+// A palette section has one directory, so only its first job packs it.
 namespace {
 constexpr int kFillJobs = 8;
 }
@@ -1059,10 +1060,18 @@ void MoeCpuPool::fill(Req &q) {
       const IqBlobLayout &l = *q.lay[e];
       const IqExpertView &v = q.view[e];
       uint8_t *dst = f.ring + static_cast<size_t>(e) * f.stride;
-      const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes(), half = gu / 2;
-      if (part < 4) {  // gate / up: contiguous rows; halves
-        const size_t off = (part & 1) ? half : 0, len = (part & 1) ? gu - half : half;
-        std::memcpy(dst + (part < 2 ? l.gate : l.up) + off, (part < 2 ? v.gate : v.up) + off, len);
+      if (part < 4) {
+        const uint8_t *src = part < 2 ? v.gate : v.up;
+        dst += part < 2 ? l.gate : l.up;
+        if (l.mx_gu) {
+          if (!(part & 1)) mxgpu::pack(src, l.gu_row_bytes(), l.inter_c(), l.hidden / 32, dst, l.up - l.gate);
+        } else {
+          const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes(), half = gu / 2;
+          const size_t off = (part & 1) ? half : 0, len = (part & 1) ? gu - half : half;
+          std::memcpy(dst + off, src + off, len);
+        }
+      } else if (l.mx_dn) {
+        if (part == 4) mxgpu::pack(v.down, v.dn_stride, l.hidden, l.dn_nb(), dst + l.down, l.bytes - l.down);
       } else {  // down: convert the native DDR view to the same row layout as the hot store
         const int H = l.hidden, n0 = H * (part - 4) / 4, n1 = H * (part - 3) / 4;
         const size_t rb = l.device_dn_row_bytes();
