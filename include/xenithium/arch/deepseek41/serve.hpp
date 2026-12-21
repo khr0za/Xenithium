@@ -43,7 +43,8 @@ namespace xenithium::arch::deepseek41 {
 
 serve::BackendEntry serve_entry();
 
-constexpr int kStepRowsCap = 32;    // rows a step may carry (the decode entries' limit)
+constexpr int kStepRowsDefault = 32;  // default step rows when --step-rows is unset
+constexpr int kStepRowsCap = 64;      // maximum rows a decode/verify step may carry (R <= 64 CSA/MoE/mHC)
 constexpr int kExchangeMaxLimit = 8;  // common::ExpertExchange::kMaxLimit
 constexpr int kExchangeDefaultLimit = 2;
 constexpr int kRecoverWaitMs = 10000;  // the most a recovery waits for the CPU pools' late jobs
@@ -52,7 +53,7 @@ constexpr int kServeMaxSlots = 16;     // deepseek41::kMaxSlots (serve.cpp asser
 // The settings that check_options passes on to the model.
 struct ServeSettings {
   std::string dspark_path;
-  int step_rows = kStepRowsCap;
+  int step_rows = kStepRowsDefault;
   int slots = 1;                 // --slots, at most kServeMaxSlots: sequences that decode in one step
   std::string moe_cpu = "auto";  // the cold experts need the pool: --moe-cpu off is taken as auto
 };
@@ -76,7 +77,7 @@ inline ServeSettings check_options(const serve::Options &o) {
     throw serve::OptionError(option_rule(), "deepseek41 DSpark uses --mtp dspark or --mtp DIR");
   if (o.vision != 0) throw serve::OptionError(option_rule(),"--vision 1: arch deepseek41 has no vision tower");
   ServeSettings s;
-  s.step_rows = o.step_rows_or(kStepRowsCap);
+  s.step_rows = o.step_rows_or(kStepRowsDefault);
   s.slots = std::clamp(o.slots, 1, kServeMaxSlots);
   if (s.step_rows < 1 || s.step_rows > kStepRowsCap)
     throw serve::OptionError(option_rule(),"--step-rows " + std::to_string(o.step_rows) + ": arch deepseek41 steps carry 1.." + std::to_string(kStepRowsCap) + " rows");
@@ -284,7 +285,7 @@ class StepAdapter final : public core::StepModel {
   int layout_depth(int sequences) const override { return draft_depth(sequences); }
   int step_rows_at(int sequences) const override {
     const int rows = sequences * (1 + draft_depth(sequences));
-    return sequences == 1 && spark_.trees() ? std::min(rows + spark_.tree_leaves(), seg_rows_max()) : rows;
+    return sequences == 1 && spark_.trees() ? std::max(std::min(rows + spark_.tree_leaves(), seg_rows_max()), spark_.max_tree_nodes()) : rows;
   }
   int seg_rows_max() const override { return spark_.max_width(); }
   std::vector<int> draft_parents(int slot) const override { return spark_.parents(slot); }

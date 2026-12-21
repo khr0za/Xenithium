@@ -18,9 +18,9 @@ class DSpark {
   static constexpr int width = 5120, vocab = 129280, mask = 128799;
   static constexpr int taps = 3, first_layer = 37, window = 128, max_depth = 5;
 
-  // Even if lookup drafting defers commit, a rejected suffix cannot
-  // overwrite the oldest target feature still needed by the next draft.
-  static constexpr int feature_rows = window + max_depth + 2;
+  // Even if lookup drafting defers commit, a rejected suffix or 16-node Markov
+  // tree cannot overwrite the oldest target feature still needed by the next draft.
+  static constexpr int feature_rows = window + 16;
 
   explicit DSpark(const std::string &path);
   void reset();

@@ -46,7 +46,7 @@ MhcSet MhcSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   m.shape.eps = d.eps;
   m.shape.norm_eps = d.norm_eps;
   m.shape.lag_pre = d.lag_pre;
-  m.shape.rows_cap = k::kStepRows32;
+  m.shape.rows_cap = k::kStepRows64;
   if (cfg.hc != k::kMhcStreams || cfg.hc_mixes() != k::kMhcMixes || m.shape.width() % k::kMhcKChunk)
     throw std::runtime_error("deepseek41 mhc: the kernel runs 4 streams (24 mixes) of a width that is a multiple of 512");
   const size_t fn_bytes = static_cast<size_t>(k::kMhcMixes) * m.shape.width() * 2;

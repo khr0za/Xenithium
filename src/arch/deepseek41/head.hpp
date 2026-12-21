@@ -20,7 +20,7 @@ namespace xenithium::arch::deepseek41 {
 
 class Head {
  public:
-  static constexpr int kRows = kernels::kStepRows32;  // rows of every per-step buffer
+  static constexpr int kRows = kernels::kStepRows64;  // rows of every per-step buffer
   using bf16 = sycl::ext::oneapi::bfloat16;
 
   struct Card {

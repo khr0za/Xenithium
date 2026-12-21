@@ -33,7 +33,10 @@
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "../../../../src/arch/deepseek41/dspark_batch.hpp"
+#include "../../../../src/arch/deepseek41/dspark_gpu_markov.hpp"
+#include "../../../../src/arch/deepseek41/step_graph.hpp"
 #include "xenithium/arch/common/exchange.hpp"
+#include "xenithium/kernels/attention/csa.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -75,7 +78,7 @@ class DSpark;
 struct ModelOptions {
   int64_t context = 4096;            // tokens of each sequence (rounded up to 64)
   int slots = 1;                     // sequences (1..kMaxSlots), each with the whole context (host_attention: 1)
-  int step_rows_cap = 32;            // rows a step may carry, 1..32 (host_attention: 1)
+  int step_rows_cap = 32;            // rows a step may carry, 1..64 (host_attention: 1)
   int64_t hot_bytes_per_card = -1;   // VRAM for hot expert blobs per card; -1 = the free VRAM after the rest, minus reserve_gib
   double reserve_gib = 3.5;          // VRAM kept free per card (caps hot_bytes_per_card)
   std::string rank_file;             // XRC1 route counts [layers][experts]: the hot set's order
@@ -148,6 +151,10 @@ class Model {
   std::vector<int32_t> draft(int32_t anchor, int depth);
   std::vector<DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth);
   bool tree_enabled() const { return opt_.tree; }
+  bool beam_tree_enabled() const;
+  spark::MarkovBeamTree draft_beam_tree(int slot, int32_t anchor, int depth, int budget);
+  void verify_tree_mask(int slot, const int32_t *tokens, const NativeTreeMask &mask);
+  void accept_tree_path(int slot, const int *path, int n);
   void verify_tree(int slot, const int32_t *tokens, int rows, int parent, int parent2 = -1);
   void accept_tree(int slot, int keep, int leaf);
   void preview_verify(int depth, float cutoff, std::vector<int> lengths, int width);
@@ -300,9 +307,15 @@ class Model {
   Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder);
   struct Pipeline;
   std::unique_ptr<Pipeline> pp_;
-  void copy_tree_state(int from, int to, int64_t start, int64_t end);
-  int tree_ancestors_ = 0, tree_ancestors2_ = 0, tree_slot_ = -1, tree_rows_ = 0, tree_fork_ = 0, tree_fork2_ = 0;
-  int64_t tree_synced_ = 0, tree_synced2_ = 0;
+  void commit_native_tree_stage(int slot, int64_t p0, const int *path, int n);
+  NativeTreeMask native_tree_{}, native_tree_pending_{};
+  int native_tree_slot_ = -1;
+  int64_t native_tree_pos0_ = 0;
+  bool native_tree_linear_ = false;
+  uint64_t *tree_mask_pin_ = nullptr;
+  int32_t *tree_pos_pin_ = nullptr;
+  kernels::CsaKvFmt kv_fmt_ = kernels::CsaKvFmt::bf16;
+  int tree_rows_ = 0, tree_fork_ = 0, tree_fork2_ = 0;
   void run_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot, bool project);
   void pipeline_groups(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot);
   void pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt = false,

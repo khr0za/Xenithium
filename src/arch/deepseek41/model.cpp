@@ -249,7 +249,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   const auto t_all = std::chrono::steady_clock::now();
   if (fab.size() != 2 && fab.size() != 4 && fab.size() != kMaxCards) throw std::runtime_error("deepseek41 model: runs on 2, 4, or 8 cards (TP2/TP4/TP8)");
   nc_ = static_cast<int>(fab.size());
-  if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("deepseek41 model: step_rows_cap 1..32");
+  if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows64) throw std::invalid_argument("deepseek41 model: step_rows_cap 1..64");
   step_cap_ = opt.host_attention ? 1 : opt.step_rows_cap;  // csa_ref runs one position at a time through every layer
   if (opt.slots < 1 || opt.slots > kMaxSlots) throw std::invalid_argument("deepseek41 model: slots 1.." + std::to_string(kMaxSlots));
   if (opt.host_attention && opt.slots != 1) throw std::invalid_argument("deepseek41 model: the host attention holds one sequence (slots 1)");
@@ -335,7 +335,12 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     throw std::runtime_error("deepseek41 model: the n-gram table serves 2 layers of 6,144 values (engram_table.hpp)");
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(seg_pin_, 0, 4096);
-  const size_t R = static_cast<size_t>(k::kStepRows32);
+  if (opt.tree) {
+    tree_mask_pin_ = static_cast<uint64_t *>(fab.alloc_host(4096));
+    std::memset(tree_mask_pin_, 0, 4096);
+    tree_pos_pin_ = reinterpret_cast<int32_t *>(tree_mask_pin_ + k::kCsaMaxRows);
+  }
+  const size_t R = static_cast<size_t>(k::kStepRows64);
   if (!pp_) {
     const size_t eng_bytes = static_cast<size_t>(kEngramLayers) * R * kEngramDim * 2;
     eng_pin_ = static_cast<uint16_t *>(fab.alloc_host(eng_bytes));
@@ -344,13 +349,19 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
 
   // ---- per card: step buffers, attention states and scratch, wires ----
   const auto &cs = S.csa.shape;
+  kv_fmt_ = k::csa_kv_fmt_from_env();
+  if (kv_fmt_ != k::CsaKvFmt::bf16 && !encoder) {
+    std::fprintf(stderr, "deepseek41: XEN_CSA_KV_FMT=%s (ring_rows=%d, rows_cap=%d)\n",
+                 kv_fmt_ == k::CsaKvFmt::fp8 ? "fp8" : "fp4", k::kCsaRing64, k::kCsaMaxRows);
+  }
   int max_rows_all = k::kCsaPage;  // the most compressed rows of any kv source
   for (int l : cfg_.kv_sources) {
     if (!cfg_.owns(l)) continue;
     const int64_t rows = (cap_ / cfg_.ratios[static_cast<size_t>(l)] + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
     max_rows_all = std::max(max_rows_all, static_cast<int>(rows));
   }
-  const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage), NS = static_cast<size_t>(slots_) + (opt.tree ? 2 : 0);
+  // Native CsaStep::tree_mask uses zero shadow KV slots (compact step_rows buffer instead of full slot copies).
+  const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage), NS = static_cast<size_t>(slots_);
   static_assert(k::kCsaRing == kSlotRing && k::kCsaPage == kSlotPage && k::kCsaOpen == kSlotOpen, "slot_state_bytes counts the kernels' state sizes");
   ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cap_));
   for (int c = 0; c < nc_; ++c) {
@@ -384,17 +395,37 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     K.win.resize(static_cast<size_t>(L));
     K.kv.resize(static_cast<size_t>(L));
     K.sel.resize(static_cast<size_t>(L));
+    K.tree_x.assign(static_cast<size_t>(L), nullptr);
     if (!opt.host_attention) {
       const k::CsaTp tp = S.csa.tp_of(c);
       const int hq = tp.hq(cs);
       K.csc.ya = static_cast<float *>(dev(R * (cs.q_rank + k::kCsaLat) * 4));
       K.csc.qr = static_cast<bf16 *>(dev(R * cs.q_rank * 2));
       K.csc.yq = static_cast<float *>(dev(R * hq * k::kCsaLat * 4));
-      K.csc.part = static_cast<float *>(dev(k::csa_part_floats(cs, tp, k::kStepRows32) * 4));
+      K.csc.part = static_cast<float *>(dev(k::csa_part_floats(cs, tp, k::kStepRows64) * 4));
       K.csc.ol = static_cast<bf16 *>(dev(R * hq * k::kCsaLat * 2));
       K.csc.oa = static_cast<bf16 *>(dev(R * (hq / k::kCsaHeadGroup) * cs.o_rank * 2));
       K.csc.partial = static_cast<float *>(dev(R * H * 4));
-      for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) K.win[static_cast<size_t>(l)].rows = static_cast<bf16 *>(dev(NS * k::csa_win_elems() * 2));
+      if (opt.tree) {
+        K.tree_mask = static_cast<uint64_t *>(dev(k::kCsaMaxRows * sizeof(uint64_t)));
+        K.tree_pos = static_cast<int32_t *>(dev(k::kCsaMaxRows * sizeof(int32_t)));
+      }
+      for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
+        k::CsaWin &win = K.win[static_cast<size_t>(l)];
+        win.ring_rows = k::kCsaRing64;
+        win.fmt = kv_fmt_;
+        if (kv_fmt_ == k::CsaKvFmt::bf16) {
+          win.rows = static_cast<bf16 *>(dev(NS * k::csa_win_bytes(win.ring_rows, kv_fmt_)));
+          if (opt.tree) win.step_rows = static_cast<bf16 *>(dev(NS * k::csa_win_bytes(k::kCsaMaxRows, kv_fmt_)));
+        } else {
+          win.qdata = static_cast<uint8_t *>(dev(NS * k::csa_win_bytes(win.ring_rows, kv_fmt_)));
+          win.qscale = static_cast<bf16 *>(dev(NS * k::csa_win_scale_elems(win.ring_rows, kv_fmt_) * 2));
+          if (opt.tree) {
+            win.step_qdata = static_cast<uint8_t *>(dev(NS * k::csa_win_bytes(k::kCsaMaxRows, kv_fmt_)));
+            win.step_qscale = static_cast<bf16 *>(dev(NS * k::csa_win_scale_elems(k::kCsaMaxRows, kv_fmt_) * 2));
+          }
+        }
+      }
       {
         std::vector<int32_t> ident(NS * P);
         for (size_t i = 0; i < ident.size(); ++i) ident[i] = static_cast<int32_t>(i);
@@ -407,12 +438,19 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
         const int64_t rows = (cap_ / ratio + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
         const size_t pg = static_cast<size_t>(rows / k::kCsaPage);
         k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
-        kv.lat = static_cast<bf16 *>(dev(NS * pg * k::csa_page_lat_elems() * 2));
+        kv.fmt = kv_fmt_;
+        if (kv_fmt_ == k::CsaKvFmt::bf16) {
+          kv.lat = static_cast<bf16 *>(dev(NS * pg * k::csa_page_lat_bytes(kv_fmt_)));
+        } else {
+          kv.lat_q = static_cast<uint8_t *>(dev(NS * pg * k::csa_page_lat_bytes(kv_fmt_)));
+          kv.lat_s = static_cast<bf16 *>(dev(NS * pg * k::csa_page_scale_elems(kv_fmt_) * 2));
+        }
         kv.ik = static_cast<bf16 *>(dev(NS * pg * k::csa_page_ik_elems() * 2));
         if (ratio > 1) kv.open = static_cast<float *>(dev(NS * static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat * 4));
         kv.pages = K.pages;
         kv.max_rows = static_cast<int>(rows);
         kv.slot_pages = NS > 1 ? static_cast<int>(pg) : 0;
+        if (opt.tree) K.tree_x[static_cast<size_t>(l)] = static_cast<bf16 *>(dev(R * H * 2));
       }
       for (int l : cfg_.index_sources) {
         if (!cfg_.owns(l)) continue;
@@ -657,6 +695,7 @@ Model::~Model() {
     for (void *ptr : card->mem) fab_.release(ptr);
   for (void *ptr : set_mem_) fab_.release(ptr);
   if (seg_pin_) fab_.release(seg_pin_);
+  if (tree_mask_pin_) fab_.release(tree_mask_pin_);
   if (eng_pin_) fab_.release(eng_pin_);
 }
 
@@ -766,7 +805,7 @@ void Model::begin_sequence(int slot) {
     pp_->encoder.begin_sequence(slot);
     pp_->prefix.clear();
   }
-  if (slot == tree_slot_) tree_slot_ = -1;
+  if (slot == native_tree_slot_) native_tree_slot_ = -1;
   if (hattn_) hattn_->reset();
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(slot);
@@ -828,8 +867,10 @@ int Model::verify_rows_cap(int width) const {
 }
 
 void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot) {
+  const int max_rps = std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
+                               tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0);
   if (slots.empty() || slots.size() > size_t(slots_) || rows_per_slot < 1 ||
-      rows_per_slot > 1 + draft_depth() + (tree_enabled() ? 2 : 0) || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
+      rows_per_slot > max_rps || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
     throw std::invalid_argument("DSpark: invalid verification batch");
   if (slots.size() == 1) return step(tokens, rows_per_slot, slots.front());
   uint32_t seen = 0;
@@ -843,38 +884,142 @@ void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, i
   run_step(tokens, rows, slots.data(), rows_per_slot);
 }
 
-// The shadow slot keeps the unchanged compressed prefix between
-// verifications. Only the newly committed compressed rows need a copy.
-// The small circular windows and open blocks can wrap independently.
-void Model::copy_tree_state(int from, int to, int64_t start, int64_t end) {
-  if (start >= end) return;
+bool Model::beam_tree_enabled() const { return head_->spark && head_->spark->beam_tree_enabled(); }
+
+spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth, int budget) {
+  if (!beam_tree_enabled() || slot < 0 || slot >= slots_ || anchor < 0 || anchor >= cfg_.vocab || depth < 1)
+    throw std::invalid_argument("DSpark: invalid beam tree draft request");
+  depth = std::min({depth, draft_depth(), static_cast<int>(cap_ - pos_[slot] - 1)});
+  spark::MarkovBeamTree tree{};
+  if (depth <= 0) {
+    tree.count = 1;
+    tree.ids[0] = anchor;
+    tree.parent[0] = -1;
+    tree.step_prob[0] = 1.f;
+    tree.cum_prob[0] = 1.f;
+    NativeTreeMask::build_unchecked(tree.parent, 1, tree.mask);
+    return tree;
+  }
+  std::array<const k::PairWire *, 8> wires{};
+  for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
+  recorded_ |= head_->spark->submit(*head_, wires, pos_, &slot, &anchor, 1, depth);
+  if (!head_->spark->beam_result(tree, slot))
+    throw std::runtime_error("DSpark wire timeout" + wire_captures());
+  const int lim = std::clamp(budget, 1, spark::markov_tree_max_nodes);
+  if (tree.count > lim) {
+    tree.count = lim;
+    NativeTreeMask::build_unchecked(tree.parent, tree.count, tree.mask);
+  }
+  return tree;
+}
+
+void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int n) {
+  const int H = cfg_.hidden;
+  const size_t lat_row_bytes = k::csa_row_payload_bytes(kv_fmt_);
+  const size_t scale_row_bytes = k::csa_row_scale_elems(kv_fmt_) * 2;
+  seg_pin_[k::kSegPos] = static_cast<int32_t>(p0);
+  seg_pin_[k::kSegSlot] = slot;
   for (int c = 0; c < nc_; ++c) {
-    auto &q = fab_.compute(c);
-    auto &card = *cards_[c];
-    auto copy = [&](auto *base, size_t stride, size_t first, size_t n) {
-      if (n) q.memcpy(base + to * stride + first, base + from * stride + first, n * sizeof(*base));
-    };
-    auto ring = [&](auto *data, size_t rows, size_t width, size_t begin, size_t stop) {
-      const size_t count = std::min(rows, stop - begin);
-      const size_t at = count == rows ? 0 : begin % rows;
-      const size_t first = std::min(count, rows - at);
-      copy(data, rows * width, at * width, first * width);
-      copy(data, rows * width, 0, (count - first) * width);
-    };
-    for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l)
-      ring(card.win[l].rows, k::kCsaRing, k::kCsaLat, start, end);
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    Card &K = *cards_[static_cast<size_t>(c)];
+    for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
+      const auto &win = K.win[static_cast<size_t>(l)];
+      const int rr = win.ring_rows > 0 ? win.ring_rows : k::kCsaRing;
+      for (int j = 0; j < n; ++j) {
+        const size_t src_idx = static_cast<size_t>(slot) * k::kCsaMaxRows + static_cast<size_t>(path[j]);
+        const size_t dst_idx = static_cast<size_t>(slot) * static_cast<size_t>(rr) + static_cast<size_t>((p0 + j) % rr);
+        if (win.fmt == k::CsaKvFmt::bf16) {
+          q.memcpy(win.rows + dst_idx * k::kCsaLat, win.step_rows + src_idx * k::kCsaLat, lat_row_bytes);
+        } else {
+          q.memcpy(win.qdata + dst_idx * lat_row_bytes, win.step_qdata + src_idx * lat_row_bytes, lat_row_bytes);
+          q.memcpy(win.qscale + dst_idx * k::kCsaQuantScales, win.step_qscale + src_idx * k::kCsaQuantScales, scale_row_bytes);
+        }
+      }
+    }
+    q.memcpy(K.seg, seg_pin_, k::kSegRec * 4);
+    k::CsaStep st;
+    st.pos = K.seg;
+    st.pos_bound = static_cast<int>(p0 + n);
+    st.stride = k::kSegRec;
+    st.seg_rows = 0;
     for (int l : cfg_.kv_sources) {
       if (!cfg_.owns(l)) continue;
-      const auto &kv = card.kv[l];
-      const size_t first = start / cfg_.ratios[l], n = end / cfg_.ratios[l] - first;
-      auto compressed = [&](auto *base, size_t width) {
-        copy(base, kv.max_rows * width, first * width, n * width);
-      };
-      compressed(kv.lat, k::csa_page_lat_elems() / k::kCsaPage);
-      compressed(kv.ik, k::csa_page_ik_elems() / k::kCsaPage);
-      if (kv.open) ring(kv.open, k::kCsaOpen, 2 * k::kCsaLat, (start + 1) / 2, (end + 1) / 2);
+      const bf16 *tx = K.tree_x[static_cast<size_t>(l)];
+      for (int j = 0; j < n; ++j)
+        q.memcpy(K.x + static_cast<size_t>(j) * H, tx + static_cast<size_t>(path[j]) * H, static_cast<size_t>(H) * 2);
+      k::csa_index_store(q, sets_->csa.shape, l, n, K.x, sets_->csa.iw[static_cast<size_t>(c)][static_cast<size_t>(l)],
+                         K.kv.data(), st, K.isc);
     }
   }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+  if (!pp_) {
+    auto &history = seq_[slot];
+    for (int j = 0; j < n; ++j) history[static_cast<size_t>(p0 + j)] = history[static_cast<size_t>(p0 + path[j])];
+    history.resize(static_cast<size_t>(p0 + n));
+  }
+  pos_[slot] = p0 + n;
+}
+
+void Model::verify_tree_mask(int slot, const int32_t *tokens, const NativeTreeMask &mask) {
+  if (!tree_enabled() || !head_->spark || !tokens || slot < 0 || slot >= slots_ ||
+      mask.rows < 1 || mask.rows > step_cap_ || mask.rows > k::kCsaMaxRows ||
+      pos_[slot] + mask.max_depth + 1 > cap_)
+    throw std::invalid_argument("DSpark invalid native tree shape or position");
+  native_tree_slot_ = slot;
+  native_tree_pos0_ = pos_[slot];
+  native_tree_pending_ = mask;
+  if (mask.is_chain()) {
+    native_tree_linear_ = true;
+    step(tokens, mask.rows, slot);
+    return;
+  }
+  native_tree_linear_ = false;
+  auto stage_mask = [&](Model &stage) {
+    stage.native_tree_ = mask;
+    std::memcpy(stage.tree_mask_pin_, mask.tree_mask, static_cast<size_t>(mask.rows) * sizeof(uint64_t));
+    for (int r = 0; r < mask.rows; ++r)
+      stage.tree_pos_pin_[r] = static_cast<int32_t>(pos_[slot] + mask.depth[r]);
+  };
+  if (pp_) stage_mask(pp_->encoder);
+  stage_mask(*this);
+  auto clear_native = [&] {
+    native_tree_ = {};
+    if (pp_) pp_->encoder.native_tree_ = {};
+  };
+  try {
+    step(tokens, mask.rows, slot);
+  } catch (...) {
+    clear_native();
+    native_tree_slot_ = -1;
+    throw;
+  }
+  clear_native();
+}
+
+void Model::accept_tree_path(int slot, const int *path, int n) {
+  if (slot != native_tree_slot_ || !path || n < 1 || n > native_tree_pending_.rows || path[0] != 0)
+    throw std::invalid_argument("DSpark invalid accepted native tree path");
+  for (int j = 1; j < n; ++j)
+    if (path[j] <= path[j - 1] || path[j] >= native_tree_pending_.rows ||
+        native_tree_pending_.parent[path[j]] != path[j - 1])
+      throw std::invalid_argument("DSpark invalid native tree parent link");
+  if (native_tree_linear_) {
+    discard_suffix(native_tree_pending_.rows - n, slot);
+    native_tree_slot_ = -1;
+    native_tree_pending_ = {};
+    return;
+  }
+  const int64_t p0 = native_tree_pos0_;
+  if (pp_) pp_->encoder.commit_native_tree_stage(slot, p0, path, n);
+  commit_native_tree_stage(slot, p0, path, n);
+  if (head_->spark) {
+    for (int j = 1; j < n; ++j) head_->spark->accept_leaf(slot, static_cast<int>(p0 + path[j]), static_cast<int>(p0 + j));
+  }
+  native_tree_slot_ = -1;
+  native_tree_pending_ = {};
+  tree_rows_ = 0;
+  tree_fork_ = 0;
+  tree_fork2_ = 0;
 }
 
 void Model::verify_tree(int slot, const int32_t *tokens, int rows, int parent, int parent2) {
@@ -884,80 +1029,28 @@ void Model::verify_tree(int slot, const int32_t *tokens, int rows, int parent, i
       parent < 0 || parent >= chain - 1 || (parent2 >= 0 && (parent2 >= chain - 1 || parent2 == parent)) ||
       rows > draft_depth() + 1 + leaves || rows > step_cap_ || pos_[slot] + rows > cap_)
     throw std::invalid_argument("DSpark invalid tree shape or position");
-  const TreeMask mask{chain, parent + 1, parent2 >= 0 ? parent2 + 1 : 0};
-  if (mask.attention_rows() > step_cap_)
-    throw std::invalid_argument("DSpark tree attention rows exceed step_rows_cap");
-  auto fork = [&](Model &stage) {
-    const auto start = stage.tree_slot_ == slot ? stage.tree_synced_ : 0;
-    stage.copy_tree_state(slot, slots_, start, pos_[slot]);
-    stage.tree_synced_ = pos_[slot];
-    if (parent2 >= 0) {
-      const auto start2 = stage.tree_slot_ == slot ? stage.tree_synced2_ : 0;
-      stage.copy_tree_state(slot, slots_ + 1, start2, pos_[slot]);
-      stage.tree_synced2_ = pos_[slot];
-    } else if (stage.tree_slot_ != slot) {
-      stage.tree_synced2_ = 0;
-    }
-    stage.tree_slot_ = slot;
-  };
-  if (pp_) fork(pp_->encoder);
-  fork(*this);
+  int8_t par[NativeTreeMask::kMaxNodes]{};
+  par[0] = -1;
+  for (int r = 1; r < chain; ++r) par[r] = static_cast<int8_t>(r - 1);
+  par[chain] = static_cast<int8_t>(parent);
+  if (parent2 >= 0) par[chain + 1] = static_cast<int8_t>(parent2);
   tree_rows_ = rows;
-  tree_fork_ = tree_ancestors_ = parent + 1;
-  tree_fork2_ = tree_ancestors2_ = parent2 >= 0 ? parent2 + 1 : 0;
-  if (pp_) {
-    pp_->encoder.tree_ancestors_ = tree_ancestors_;
-    pp_->encoder.tree_ancestors2_ = tree_ancestors2_;
-  }
-  auto clear_active = [&] {
-    tree_ancestors_ = 0;
-    tree_ancestors2_ = 0;
-    if (pp_) {
-      pp_->encoder.tree_ancestors_ = 0;
-      pp_->encoder.tree_ancestors2_ = 0;
-    }
-  };
-  try {
-    step(tokens, rows, slot);
-  } catch (...) {
-    clear_active();
-    throw;
-  }
-  clear_active();
+  tree_fork_ = parent + 1;
+  tree_fork2_ = parent2 >= 0 ? parent2 + 1 : 0;
+  verify_tree_mask(slot, tokens, NativeTreeMask::from_parents(par, rows));
 }
 
 void Model::accept_tree(int slot, int keep, int leaf) {
   const int leaves = tree_fork2_ ? 2 : 1;
   const int chain = tree_rows_ - leaves;
-  if (slot != tree_slot_ || leaf < 0 || leaf > leaves || keep < 1 ||
+  if (slot != native_tree_slot_ || leaf < 0 || leaf > leaves || keep < 1 ||
       (leaf == 0 && keep > chain) || (leaf == 1 && keep != tree_fork_ + 1) || (leaf == 2 && keep != tree_fork2_ + 1))
     throw std::invalid_argument("DSpark invalid accepted tree path");
-  const int64_t pos0 = tree_synced_;
-  if (leaf > 0) {
-    auto &history = (pp_ ? pp_->encoder : *this).seq_[slot];
-    const auto dst = pos0 + keep - 1;
-    const auto src = pos0 + chain + (leaf - 1);
-    const int shadow = slots_ + (leaf - 1);
-    history[dst] = history[src];
-    copy_tree_state(shadow, slot, dst, dst + 1);
-    if (pp_) pp_->encoder.copy_tree_state(shadow, slot, dst, dst + 1);
-    head_->spark->accept_leaf(slot, int(src), int(dst));
-  }
-  discard_suffix(tree_rows_ - keep, slot);
-  // CSA has already written the shared ancestors to each active shadow slot.
-  const int64_t sync1 = pos0 + (leaf == 1 ? keep : leaf == 2 ? std::min(tree_fork2_, tree_fork_) : std::min(keep, tree_fork_));
-  const int64_t sync2 = tree_fork2_
-                            ? pos0 + (leaf == 2 ? keep : leaf == 1 ? std::min(tree_fork_, tree_fork2_) : std::min(keep, tree_fork2_))
-                            : std::min(tree_synced2_, pos0);
-  tree_synced_ = sync1;
-  tree_synced2_ = sync2;
-  if (pp_) {
-    pp_->encoder.tree_synced_ = sync1;
-    pp_->encoder.tree_synced2_ = sync2;
-  }
-  tree_rows_ = 0;
-  tree_fork_ = 0;
-  tree_fork2_ = 0;
+  int path[NativeTreeMask::kMaxNodes]{};
+  const int prefix = leaf > 0 ? keep - 1 : keep;
+  for (int j = 0; j < prefix; ++j) path[j] = j;
+  if (leaf > 0) path[keep - 1] = chain + (leaf - 1);
+  accept_tree_path(slot, path, keep);
 }
 
 // A segment contains consecutive tokens of one slot. Zero denotes one sequence.
@@ -987,32 +1080,26 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   t_ = StepTimes{};
   const int span = seg_rows ? seg_rows : rows;
   const int count = rows / span;
+  const bool native_tree = native_tree_.rows > 0;
   int64_t need = stage_segments(seg_pin_, pos_, slot, rows, seg_rows);
-  if (tree_ancestors_) {
-    const TreeMask mask{rows - (tree_ancestors2_ ? 2 : 1), tree_ancestors_, tree_ancestors2_};
-    mask.records(seg_pin_, slots_, slots_ + 1);
-    need = std::max<int64_t>(need, mask.attention_rows());
-  }
+  if (native_tree) need = std::max<int64_t>(rows, pos_[*slot] + native_tree_.max_depth + 1);
   if (table_) {
     const auto id_start = std::chrono::steady_clock::now();
     eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
     for (int i = 0; i < count; ++i)
       table_ids(tokens + i * span, span, pos_[slot[i]], slot[i], i * span);
-    if (tree_ancestors_) {
-      // Hash each sibling leaf at its own depth. Keep the compact ordering
-      // in seq_ until BatchEngine chooses a path.
-      auto &seq = seq_[*slot];
-      const int leaves = tree_ancestors2_ ? 2 : 1;
-      const int chain = rows - leaves;
-      auto hash_leaf = [&](int leaf_idx, int ancestors) {
-        const auto at = pos_[*slot] + ancestors;
-        const auto leaf_pos = pos_[*slot] + chain + leaf_idx;
-        std::swap(seq[at], seq[leaf_pos]);
-        table_->ids(seq.data(), at, 1, eng_ids_.data() + (chain + leaf_idx) * kEngramRowsPerToken);
-        std::swap(seq[at], seq[leaf_pos]);
-      };
-      hash_leaf(0, tree_ancestors_);
-      if (tree_ancestors2_) hash_leaf(1, tree_ancestors2_);
+    if (native_tree) {
+      // Hash every tree node along its exact ancestor path back into committed seq_[*slot].
+      const auto &seq = seq_[*slot];
+      const int64_t p0 = pos_[*slot];
+      for (int r = 0; r < rows; ++r) {
+        int32_t rev[kEngramNgram]{}, ctx[kEngramNgram]{};
+        int k = 0;
+        for (int cur = r; cur >= 0 && k < kEngramNgram; cur = native_tree_.parent[cur]) rev[k++] = tokens[cur];
+        for (int64_t h = p0 - 1; h >= 0 && k < kEngramNgram; --h) rev[k++] = seq[static_cast<size_t>(h)];
+        for (int i = 0; i < k; ++i) ctx[i] = rev[k - 1 - i];
+        table_->ids(ctx, k - 1, 1, eng_ids_.data() + static_cast<size_t>(r) * kEngramRowsPerToken);
+      }
     }
     t_.table += since_ms(id_start);
   }
@@ -1029,13 +1116,13 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   try {
     const auto read_start = std::chrono::steady_clock::now();
     if (table_) table_->start(eng_ids_.data(), rows);
-    if (table_ && replay) table_finish(rows, eng_pin_, k::kStepRows32);
+    if (table_ && replay) table_finish(rows, eng_pin_, k::kStepRows64);
     t_.table += since_ms(read_start);
     if (replay) {
       if (!graph_) graph_ = std::make_unique<StepGraph>();
-      graph_->current = StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
-      graph_->current.ancestors = tree_ancestors_;
-      graph_->current.ancestors2 = tree_ancestors2_;
+      graph_->current = native_tree
+                            ? StepGraphKey::make_native_tree(rows, need, cap_, pair_parity_, moe_parity_)
+                            : StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
       replay_one(need);
     } else {
       submit_step(rows, need, seg_rows, table_ != nullptr, project);
@@ -1077,18 +1164,13 @@ void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows) {
     host_attention(l);
     return;
   }
-  bf16 *x[kMaxCards] = {}, *y[kMaxCards] = {};
-  int32_t *seg[kMaxCards] = {};
-  kernels::CsaSel *sel[kMaxCards] = {};
+  const bool native_tree = native_tree_.rows > 0;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
-    x[c] = K.x, y[c] = K.y, seg[c] = K.seg, sel[c] = K.sel.data();
+    K.submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.x, K.y, K.seg, K.sel.data(), seg_rows,
+                       pair_parity_, nullptr, native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr);
   }
-  if (!tree_ancestors_) return submit_attention(l, rows, bound, x, y, seg, sel, seg_rows);
-  const TreeMask mask{rows - (tree_ancestors2_ ? 2 : 1), tree_ancestors_, tree_ancestors2_};
-  for (int c = 0; c < nc_; ++c) mask.expand(fab_.compute(c), x[c], cfg_.hidden);
-  submit_attention(l, mask.attention_rows(), bound, x, y, seg, sel, mask.chain);
-  for (int c = 0; c < nc_; ++c) mask.compact(fab_.compute(c), y[c], cfg_.hidden);
+  pair_parity_ ^= 1;
 }
 
 // Device attention on each card's x[c] -> y[c], segment records seg[c] (position and slot; seg_rows 1: one record per
@@ -1101,7 +1183,7 @@ void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf1
 
 void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
                                    bf16 *input, bf16 *output, int32_t *record, k::CsaSel *selections, int seg_rows, int parity,
-                                   float *partial) {
+                                   float *partial, const uint64_t *tmask, const int32_t *tpos) {
   const auto &cs = csa.shape;
   const auto &role = cs.layers[static_cast<size_t>(l)];
   // Below top-k all indexers select the same ordered prefix. The candidate source
@@ -1117,6 +1199,15 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
   st.pos_bound = static_cast<int>(bound);
   st.stride = k::kSegRec;
   st.seg_rows = seg_rows;
+  if (tmask) {
+    st.tree_mask = tmask;
+    st.tree_pos = tpos;
+    st.shared_sel = true;
+    if (cfg.is_kv_source(l) && tree_x[ls])
+      q.memcpy(tree_x[ls], input, static_cast<size_t>(rows) * cfg.hidden * sizeof(bf16));
+  } else if ((seg_rows ? seg_rows : rows) >= 4) {
+    st.reuse_kv = true;
+  }
   const k::CsaWeights &w = csa.w[cc][ls];
   k::csa_prep(q, cs, tp, l, rows, input, w, win[ls], st, csc);
   if (source) k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
@@ -1131,7 +1222,9 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
     auto scratch = csc;
     scratch.partial = partial;
     scratch.defer_sum = true;
-    k::csa_decode(q, csa.local, k::CsaTp{1, 0}, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    k::CsaTp local_tp{1, 0};
+    local_tp.rows_cap = k::kStepRows64;
+    k::csa_decode(q, csa.local, local_tp, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
     return;
   }
   k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, csc, &pw, parity, output);
@@ -1157,11 +1250,19 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   Sets &S = *sets_;
   const int L = cfg_.layer_end(), H = cfg_.hidden;
   const auto &hs = S.mhc.shape;
-  const size_t R = static_cast<size_t>(k::kStepRows32);
+  const size_t R = static_cast<size_t>(k::kStepRows64);
   const bool dump = !opt_.dump_dir.empty();
-  const int segs = tree_ancestors_ ? (tree_ancestors2_ ? 3 : 2) : seg_rows ? rows / seg_rows : 1;
-  for (int c = 0; c < nc_; ++c)
-    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(segs) * k::kSegRec * 4);
+  const bool native_tree = native_tree_.rows > 0;
+  const int segs = seg_rows ? rows / seg_rows : 1;
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    Card &K = *cards_[static_cast<size_t>(c)];
+    q.memcpy(K.seg, seg_pin_, static_cast<size_t>(segs) * k::kSegRec * 4);
+    if (native_tree) {
+      q.memcpy(K.tree_mask, tree_mask_pin_, static_cast<size_t>(rows) * sizeof(uint64_t));
+      q.memcpy(K.tree_pos, tree_pos_pin_, static_cast<size_t>(rows) * sizeof(int32_t));
+    }
+  }
   if (!pp_) head_->embed(rows);
   if (opt_.pp2_tp4)
     for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
@@ -1171,7 +1272,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     const int ei = S.eng.index_of(l);
     if (pending && (ei >= 0 || l == L - 1)) {
       const auto t0 = std::chrono::steady_clock::now();
-      table_finish(rows, eng_pin_, k::kStepRows32);
+      table_finish(rows, eng_pin_, k::kStepRows64);
       t_.table += since_ms(t0);
       pending = false;
     }
@@ -1359,7 +1460,7 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
   std::vector<DraftRow> result(slots.size());
   std::array<const k::PairWire *, 8> wires{};
   for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
-  const int width = Head::kRows / depth;
+  const int width = k::kStepRows32 / depth;
   for (int i = 0; i < static_cast<int>(slots.size());) {
     const int count = draft_span(nc_ == 8, slots.data() + i, static_cast<int>(slots.size()) - i, width);
     recorded_ |= head_->spark->submit(*head_, wires, positions, slots.data() + i, anchors.data() + i, count, depth);
@@ -1371,7 +1472,10 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
 }
 
 void Model::discard_suffix(int rows, int slot) {
-  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > draft_depth() + 1 + (tree_enabled() ? 2 : 0) || rows > pos_[slot]) throw std::invalid_argument("DSpark: invalid suffix");
+  const int max_discard = std::max(draft_depth() + 1 + (tree_enabled() ? 2 : 0),
+                                   tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0);
+  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > max_discard || rows > pos_[slot])
+    throw std::invalid_argument("DSpark: invalid suffix");
   // CSA's window has 32 spare rows, and the compressor keeps 32 even
   // positions. A verify writes at most seven rows, so no retained row is
   // overwritten. Future compressed rows are hidden by position until reuse.
@@ -1641,11 +1745,11 @@ bool Model::wait_warm(double max_s) const {
 
 Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
   if (pp_) throw std::logic_error("deepseek41 PP2 does not support the moe_only probe");
-  if (rows < 1 || rows > k::kStepRows32) throw std::invalid_argument("deepseek41 moe_only: rows 1..32");
+  if (rows < 1 || rows > k::kStepRows64) throw std::invalid_argument("deepseek41 moe_only: rows 1..64");
   if (!fab_.profiling()) throw std::runtime_error("deepseek41 moe_only: needs a fabric with profiling queues");
   Sets &S = *sets_;
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
-  const size_t slot = static_cast<size_t>(k::kStepRows32) * H, part = static_cast<size_t>(rows) * H;
+  const size_t slot = static_cast<size_t>(k::kStepRows64) * H, part = static_cast<size_t>(rows) * H;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab_.compute(static_cast<size_t>(c));

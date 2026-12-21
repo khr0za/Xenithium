@@ -16,7 +16,7 @@
 
 namespace xenithium::arch::deepseek41::engram {
 
-inline constexpr int max_rows = 32, width = 6144, outputs = 25600;
+inline constexpr int max_rows = 64, width = 6144, outputs = 25600;
 inline constexpr int quad = 4, tile = 16;
 inline constexpr int shard_cols = outputs / quad;
 inline constexpr int shard_begin(int rank) { return rank % quad * shard_cols; }

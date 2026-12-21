@@ -72,4 +72,9 @@ struct CsaIndexEvents {
 CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows, const csa_bf16 *x, const csa_bf16 *qr,
                          const CsaIndexWeights &w, CsaKv *kv, CsaSel *sel, const CsaStep &step, const CsaIndexScratch &sc);
 
+// Commit `rows` linear tokens at `step.pos` into the compressed KV cache of a kv_source layer (used after accepting a
+// native speculative tree path whose verify pass skipped compressed KV mutation). Does not run indexing or selection.
+CsaIndexEvents csa_index_store(sycl::queue &q, const CsaShape &s, int layer, int rows, const csa_bf16 *x,
+                               const CsaIndexWeights &w, CsaKv *kv, const CsaStep &step, const CsaIndexScratch &sc);
+
 }  // namespace xenithium::kernels

@@ -37,7 +37,7 @@ struct Model::Sets {
   MoeSet moe;
 };
 
-// One card's per-step buffers, the sequence's states and the wires. Step buffers hold kStepRows32 rows, zeroed, so rows
+// One card's per-step buffers, the sequence's states and the wires. Step buffers hold kStepRows64 rows, zeroed, so rows
 // past a step's live rows stay finite for the GEMMs' row shapes.
 struct Model::Card {
   using bf16 = sycl::ext::oneapi::bfloat16;
@@ -54,11 +54,14 @@ struct Model::Card {
   // CSA (device attention)
   void submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
                         bf16 *input, bf16 *output, int32_t *record, kernels::CsaSel *selections, int seg_rows, int parity,
-                        float *partial = nullptr);
+                        float *partial = nullptr, const uint64_t *tree_mask = nullptr, const int32_t *tree_pos = nullptr);
   kernels::CsaScratch csc;
   std::vector<kernels::CsaWin> win;      // [layer]
   std::vector<kernels::CsaKv> kv;        // [layer]: set at the kv sources
   std::vector<kernels::CsaSel> sel;      // [layer]: set at the index sources
+  std::vector<bf16 *> tree_x;            // [layer]: saved pre-attn x at kv_sources for native tree accept
+  uint64_t *tree_mask = nullptr;         // [kCsaMaxRows]: native causal ancestor bitmask on device
+  int32_t *tree_pos = nullptr;           // [kCsaMaxRows]: virtual RoPE positions on device
   int32_t *pages = nullptr;              // the compressed rows' page table: identity
   kernels::CsaIndexScratch isc;
   // the n-gram add

@@ -24,7 +24,7 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
 constexpr int tp = 4, groups = 8 / tp, heads = groups * 8;
-constexpr int channels = H / tp, neurons = 2304 / tp, max_rows = Head::kRows;
+constexpr int channels = H / tp, neurons = 2304 / tp, max_rows = k::kStepRows32;
 constexpr int D = 512, rank_q = 1280, rank_o = 1024;
 constexpr int window = DSpark::window, depth_max = DSpark::max_depth;
 constexpr int feature_width = DSpark::taps * channels;
@@ -275,8 +275,9 @@ struct DSparkGpu::Card {
       w2_scale = dst_s;
     }
     const int topk_env = util::env_int_or("XEN_DSPARK_MARKOV_TOPK", 0);
-    if (topk_env == 1) markov_prefilter_tiles = markov_prefilter_max;
-    else if (topk_env > 1) markov_prefilter_tiles = std::clamp((topk_env + 15) / 16, 1, markov_prefilter_max);
+    // Floor any enabled prefilter to the full 64-tile budget (1,024 tokens/card):
+    // smaller values (16/32 -> 1-2 tiles) prune conditional bigram winners before W1 @ W2^T.
+    if (topk_env > 0) markov_prefilter_tiles = markov_prefilter_max;
     const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
     if (beam_env == 1) markov_beam_nodes = markov_tree_max_nodes;
     else if (beam_env > 1) markov_beam_nodes = std::clamp(beam_env, 2, markov_tree_max_nodes);
@@ -620,6 +621,25 @@ bool DSparkGpu::result(DraftRow *out, const int *slots, int count, int depth) co
     out[i].confidence.assign(output->confidence + r, output->confidence + r + depth);
     offset[socket] += depth;
   }
+  return true;
+}
+
+bool DSparkGpu::beam_tree_enabled() const {
+  for (const auto &card : cards_)
+    if (card && card->markov_beam_nodes > 0) return true;
+  return false;
+}
+
+bool DSparkGpu::beam_result(spark::MarkovBeamTree &out, int slot) const {
+  const int socket = group(slot);
+  uint32_t errors = 0;
+  for (int r = 0; r < tp; ++r) {
+    fab_.compute(socket * tp + r).wait_and_throw();
+    const auto *w = output_[socket]->errors[r];
+    errors |= w[0] | w[16] | w[32];
+  }
+  if (errors) return false;
+  out = output_[socket]->beam_tree;
   return true;
 }
 

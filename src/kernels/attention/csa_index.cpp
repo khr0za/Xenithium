@@ -536,14 +536,12 @@ sycl::event score_mt(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
 // the card at short context; at long context its extra reads of A cost more than the extra threads give, and score_mt
 // takes over. 1 row on Arc Pro B70, device us: 128-256 chunks score_fast<4> 7.1-7.7; 1024 chunks score_fast<4> 16.6,
 // score_mt 8.6; 4375 chunks score_mt 28.7.
-constexpr long kScoreNt4Max = 64;       // <= 64 chunks: score_fast<4> fills the card
-constexpr long kScoreMt4Max = 256;      // 65..256 chunks (e.g. R=1 2K-4K ctx): score_mt<4> fills 32 Xe cores & cuts yiq reads 4x
+constexpr long kScoreNt4Max = 512;      // <= 512 chunks: score_fast<4> fills the card (7.1-7.7 us at 128-256 chunks on B70)
 constexpr long kScoreMtThreads = 2048;  // score_mt: the threads it aims at (8 per XVE at 128 GRF, 32 Xe cores)
 sycl::event score_any(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const CsaSel *cand,
                       const SegW &sw, int bound, const CsaIndexScratch &sc) {
   const long wg = static_cast<long>(rows) * ((bound + 15) / 16);
   if (wg <= kScoreNt4Max) return score_fast<4>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
-  if (wg <= kScoreMt4Max) return score_mt<4>(q, s, ro, rows, w, kv, cand, sw, bound, 1, sc);
   // MT tiles per thread for about kScoreMtThreads threads (8 per work-group)
   const int mt = static_cast<int>(std::min<long>(16, std::max<long>(1, (wg + kScoreMtThreads - 1) / kScoreMtThreads)));
   return score_mt<8>(q, s, ro, rows, w, kv, cand, sw, bound, mt, sc);
@@ -745,7 +743,10 @@ sycl::event select_launch(sycl::queue &q, const CsaShape &s, const Role &ro, int
 
 sycl::event select(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, int bound, bool do_rows, bool do_blocks, const CsaSel &out,
                    const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
-  if (bound <= kSelectSmallBound) return select_launch<256>(q, s, ro, rows, bound, do_rows, do_blocks, out, cand, sw, sc);
+  const int jobs = (do_rows ? 1 : 0) + (do_blocks ? 1 : 0);
+  // Keep L=1024 at low row counts so a single WG fills the Xe core; use L=256 only when multi-row WGs pack the card.
+  if (bound <= kSelectSmallBound && rows * jobs >= 8)
+    return select_launch<256>(q, s, ro, rows, bound, do_rows, do_blocks, out, cand, sw, sc);
   return select_launch<topk::kSelItems>(q, s, ro, rows, bound, do_rows, do_blocks, out, cand, sw, sc);
 }
 
@@ -825,6 +826,27 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
     qs.sel_n = sel[layer].n;
     e.chunked = qsa_select(q, idx_rows, sc.score, sc.score_stride, sc.cnt, bound, qs);
   }
+  return e;
+}
+
+CsaIndexEvents csa_index_store(sycl::queue &q, const CsaShape &s, int layer, int rows, const csa_bf16 *x,
+                               const CsaIndexWeights &w, CsaKv *kv, const CsaStep &step, const CsaIndexScratch &sc) {
+  if (layer < 0 || layer >= static_cast<int>(s.layers.size())) throw std::invalid_argument("csa_index_store: layer out of range");
+  const Role ro = role_of(s, layer);
+  CsaIndexEvents e;
+  if (!ro.kv) return e;
+  if (rows < 1 || rows > kCsaMaxRows || step.tree_mask || !step.pos || step.pos_bound < rows)
+    throw std::invalid_argument("csa_index_store: requires 1..64 linear rows");
+  if (w.x.n != csa_index_x_rows(s, layer) || !w.x.valid() || !w.rope || w.rope_positions < step.pos_bound || !sc.yx ||
+      !w.ik || !w.c_norm || !w.ik_norm)
+    throw std::invalid_argument("csa_index_store: compressor weights or scratch missing");
+  const CsaKv &k = kv[s.layers[layer].kv_src];
+  const bool lat_ok = k.fmt == CsaKvFmt::bf16 ? (k.lat != nullptr) : (k.lat_q != nullptr && k.lat_s != nullptr);
+  if (!lat_ok || !k.ik || !k.pages || k.max_rows % kCsaPage || step.pos_bound / ro.ratio > k.max_rows || (ro.ratio == 2 && !k.open))
+    throw std::invalid_argument("csa_index_store: kv cache missing or smaller than pos_bound / ratio");
+  const SegW sw{step.pos, step.stride, step.seg_rows, nullptr, nullptr};
+  e.x = dense_gemm(q, rows, x, streamed(w.x), sc.yx);
+  e.store = store(q, s, ro, rows, w, k, sw, sc);
   return e;
 }
 

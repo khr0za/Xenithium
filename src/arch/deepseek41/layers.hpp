@@ -36,7 +36,7 @@ struct CsaSet {
   std::vector<std::vector<kernels::CsaIndexWeights>> iw;  // [card][layer]: set at the kv and index sources only
   kernels::CsaTp tp_of(int card) const {
     kernels::CsaTp t;
-    t.cards = cards, t.card = card;
+    t.cards = cards, t.card = card, t.rows_cap = kernels::kStepRows64;
     return t;
   }
   int cards = 2;

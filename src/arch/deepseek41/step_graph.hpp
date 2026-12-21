@@ -153,7 +153,7 @@ struct NativeTreeMask {
 // A padded row would update a real slot's CSA state. Keep exact row counts
 // and separate a chain of tokens from the same number of independent slots.
 struct StepGraphKey {
-  static constexpr int max_rows = kernels::kStepRows32;
+  static constexpr int max_rows = kernels::kStepRows64;
   static constexpr int widths = DSpark::max_depth + 4;
   static constexpr int tree_shapes = DSpark::max_depth * (DSpark::max_depth + 1);
   static constexpr int native_tree_slot = widths + tree_shapes;

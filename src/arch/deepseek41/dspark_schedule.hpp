@@ -449,6 +449,10 @@ class DSparkSchedule {
       return opt_.tree > 0 && opt_.tree_seqs > 0 && m_.tree_enabled();
     return false;
   }
+  bool beam_draft_enabled() const {
+    if constexpr (requires { m_.beam_tree_enabled(); }) return m_.beam_tree_enabled();
+    return true;
+  }
   bool varlen_b1() const {
     return opt_.varlen > 0 || (opt_.varlen < 0 && (opt_.tree > 0 || varlen_env_));
   }
@@ -521,7 +525,7 @@ class DSparkSchedule {
       }
     }
     if constexpr (kTreeBeamDraft && kTreeNative) {
-      if (sequences == 1 && trees() && max_tree_nodes() > 1) {
+      if (sequences == 1 && trees() && max_tree_nodes() > 1 && beam_draft_enabled()) {
         return beam_proposals(s, slot, anchor, count);
       }
     }
@@ -713,7 +717,7 @@ class DSparkSchedule {
     if (!slots.empty()) {
       count = std::min(count, depth(int(slots.size())));
       if constexpr (kTreeBeamDraft && kTreeNative) {
-        if (slots.size() == 1 && trees() && max_tree_nodes() > 1) {
+        if (slots.size() == 1 && trees() && max_tree_nodes() > 1 && beam_draft_enabled()) {
           const int i = selected[0];
           result[i] = beam_proposals(slots_[slots[0]], slots[0], anchors[0], std::min(a[i].depth, count));
           return result;

@@ -3,6 +3,7 @@
 #include <memory>
 #include <sycl/sycl.hpp>
 #include "dspark_batch.hpp"
+#include "dspark_gpu_markov.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/rt/fabric.hpp"
 
@@ -22,6 +23,8 @@ class DSparkGpu {
   bool submit(Head &head, const std::array<const kernels::PairWire *, 8> &wires, const int64_t *positions,
               const int *slots, const int32_t *anchors, int count, int depth);
   bool result(DraftRow *out, const int *slots, int count, int depth) const;
+  bool beam_tree_enabled() const;
+  bool beam_result(spark::MarkovBeamTree &out, int slot) const;
 
  private:
   struct Card;

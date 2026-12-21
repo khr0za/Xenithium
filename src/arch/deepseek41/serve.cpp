@@ -57,8 +57,10 @@ ModelOptions model_options(const serve::Options &o) {
   mo.dspark_path = s.dspark_path;
   mo.pp2_tp4 = util::env_is_one("XEN_DS41_PP2_TP4");
   const bool gpu_spark = !s.dspark_path.empty() && o.tp >= 4 && !util::env_is_one("XEN_DS_DSPARK_HOST");
+  const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
+  const int beam_nodes = beam_env == 1 ? NativeTreeMask::kMarkovTreeMax : (beam_env > 1 ? std::clamp(beam_env, 2, NativeTreeMask::kMarkovTreeMax) : 0);
   mo.tree = (gpu_spark || (mo.pp2_tp4 && !s.dspark_path.empty())) &&
-            util::env_int_or("XEN_DRAFTER_TREE", o.drafter_tree) > 0 &&
+            (util::env_int_or("XEN_DRAFTER_TREE", o.drafter_tree) > 0 || beam_nodes > 0) &&
             util::env_int_or("XEN_DRAFTER_TREE_SEQS", o.drafter_tree_seqs) > 0;
   mo.step_graphs = o.graphs && ((mo.pp2_tp4 || gpu_spark) ? util::env_unless_zero("XEN_STEP_GRAPHS") : util::env_is_one("XEN_STEP_GRAPHS"));
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
@@ -134,12 +136,16 @@ class Backend final : public serve::Backend {
       if (!spark.depths.empty() && !spark.depths.front() &&
           std::any_of(spark.depths.begin(), spark.depths.end(), [](int d) { return d > 0; }))
         throw serve::OptionError(option_rule(), "DSpark requires a positive first depth to enable speculative decoding");
-      spark.tree = util::env_int_or("XEN_DRAFTER_TREE", o_.drafter_tree);
+      const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
+      const int beam_nodes = beam_env == 1 ? NativeTreeMask::kMarkovTreeMax : (beam_env > 1 ? std::clamp(beam_env, 2, NativeTreeMask::kMarkovTreeMax) : 0);
+      spark.tree = std::max(util::env_int_or("XEN_DRAFTER_TREE", o_.drafter_tree), beam_nodes);
       spark.tree_seqs = util::env_int_or("XEN_DRAFTER_TREE_SEQS", o_.drafter_tree_seqs);
       if (spark.tree > 0 && spark.tree_seqs > 0)
         std::fprintf(stderr, "server: DeepSeek 4.1 DSpark verification: %s\n",
                      !m.tree_enabled() ? "chain"
-                     : (spark.tree == 2 || spark.tree >= 8) ? "two alternate leaves at B=1" : "one alternate leaf at B=1");
+                     : m.beam_tree_enabled() ? "native M=4 Markov beam tree at B=1"
+                     : (spark.tree == 2 || spark.tree >= 8) ? "native Tree-8 (two alternate leaves) at B=1"
+                                                            : "native Tree-7 (one alternate leaf) at B=1");
       std::fprintf(stderr, "server: DSpark sidecar %s\n", mo.dspark_path.c_str());
       spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
       const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);

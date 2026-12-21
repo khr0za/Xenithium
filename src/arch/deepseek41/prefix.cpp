@@ -65,9 +65,10 @@ struct Model::PrefixCache {
 
 namespace {
 
-size_t stage_state_bytes(const Config &cfg) {
+size_t stage_state_bytes(const Config &cfg, int ring_rows, k::CsaKvFmt fmt) {
+  const size_t win_bytes = k::csa_win_bytes(ring_rows, fmt) + k::csa_win_scale_elems(ring_rows, fmt) * 2;
   size_t total = 0;
-  for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) total += k::csa_win_elems() * 2;
+  for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) total += win_bytes;
   for (int l : cfg.kv_sources)
     if (cfg.owns(l) && cfg.ratios[static_cast<size_t>(l)] > 1)
       total += static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat * 4;
@@ -87,9 +88,11 @@ void Model::enable_prefix_cache(double host_gib) {
   if (pp_) pp_->encoder.enable_prefix_cache(host_gib * 0.5);
 
   auto pc = std::make_shared<PrefixCache>(fab_, nc_);
-  const bool shared_cow = !opt_.tree;
+  // Native CsaStep::tree_mask uses zero shadow KV slots, so CoW KvPages works even with opt_.tree enabled.
+  const bool shared_cow = true;
   pc->pool = Ds41KvPool(slots_, cap_, shared_cow, has_r2, has_r1);
-  pc->state_bytes = stage_state_bytes(cfg_);
+  const int ring_rows = cards_[0]->win[static_cast<size_t>(cfg_.first_layer)].ring_rows;
+  pc->state_bytes = stage_state_bytes(cfg_, ring_rows > 0 ? ring_rows : k::kCsaRing, kv_fmt_);
 
   const size_t total_state = pc->state_bytes + (pp_ && pp_->encoder.prefix_ ? pp_->encoder.prefix_->state_bytes : 0);
   const double budget_bytes = host_gib * 1073741824.0;
@@ -148,15 +151,30 @@ void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool sa
   if (save) buf.resize(bytes);
   else if (buf.size() != bytes) throw std::logic_error("deepseek41 prefix: snapshot state size mismatch");
 
+  const int ring_rows = cards_[0]->win[static_cast<size_t>(cfg_.first_layer)].ring_rows > 0
+                            ? cards_[0]->win[static_cast<size_t>(cfg_.first_layer)].ring_rows
+                            : k::kCsaRing;
+  const size_t win_data_bytes = k::csa_win_bytes(ring_rows, kv_fmt_);
+  const size_t win_scale_elems = k::csa_win_scale_elems(ring_rows, kv_fmt_);
+  const size_t win_scale_bytes = win_scale_elems * 2;
+  const size_t win_bf_elems = static_cast<size_t>(ring_rows) * k::kCsaLat;
+
   if (save) {
     auto &q = fab_.compute(0);
     q.wait();
     const Card &K = *cards_[0];
     size_t off = 0;
     for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
-      const size_t n = k::csa_win_elems() * 2;
-      q.memcpy(buf.data() + off, K.win[static_cast<size_t>(l)].rows + static_cast<size_t>(slot) * k::csa_win_elems(), n);
-      off += n;
+      const auto &w = K.win[static_cast<size_t>(l)];
+      if (kv_fmt_ == k::CsaKvFmt::bf16) {
+        q.memcpy(buf.data() + off, w.rows + static_cast<size_t>(slot) * win_bf_elems, win_data_bytes);
+        off += win_data_bytes;
+      } else {
+        q.memcpy(buf.data() + off, w.qdata + static_cast<size_t>(slot) * win_data_bytes, win_data_bytes);
+        off += win_data_bytes;
+        q.memcpy(buf.data() + off, w.qscale + static_cast<size_t>(slot) * win_scale_elems, win_scale_bytes);
+        off += win_scale_bytes;
+      }
     }
     const size_t open_elems = static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat;
     for (int l : cfg_.kv_sources) {
@@ -174,9 +192,16 @@ void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool sa
       Card &K = *cards_[static_cast<size_t>(c)];
       size_t off = 0;
       for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
-        const size_t n = k::csa_win_elems() * 2;
-        q.memcpy(K.win[static_cast<size_t>(l)].rows + static_cast<size_t>(slot) * k::csa_win_elems(), buf.data() + off, n);
-        off += n;
+        const auto &w = K.win[static_cast<size_t>(l)];
+        if (kv_fmt_ == k::CsaKvFmt::bf16) {
+          q.memcpy(w.rows + static_cast<size_t>(slot) * win_bf_elems, buf.data() + off, win_data_bytes);
+          off += win_data_bytes;
+        } else {
+          q.memcpy(w.qdata + static_cast<size_t>(slot) * win_data_bytes, buf.data() + off, win_data_bytes);
+          off += win_data_bytes;
+          q.memcpy(w.qscale + static_cast<size_t>(slot) * win_scale_elems, buf.data() + off, win_scale_bytes);
+          off += win_scale_bytes;
+        }
       }
       for (int l : cfg_.kv_sources) {
         if (!cfg_.owns(l) || cfg_.ratios[static_cast<size_t>(l)] <= 1) continue;
@@ -190,7 +215,9 @@ void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool sa
 }
 
 void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t> &buf, bool save) {
-  const size_t lat_pg_bytes = k::csa_page_lat_elems() * 2;
+  const size_t lat_pg_bytes = k::csa_page_lat_bytes(kv_fmt_);
+  const size_t lat_s_elems = k::csa_page_scale_elems(kv_fmt_);
+  const size_t lat_s_bytes = lat_s_elems * 2;
   const size_t ik_pg_bytes = k::csa_page_ik_elems() * 2;
   auto pages_for_layer = [&](int l) -> int {
     const int ratio = cfg_.ratios[static_cast<size_t>(l)];
@@ -207,7 +234,7 @@ void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t>
   size_t total = 0;
   for (int l : cfg_.kv_sources) {
     if (!cfg_.owns(l)) continue;
-    total += static_cast<size_t>(pages_for_layer(l)) * (lat_pg_bytes + ik_pg_bytes);
+    total += static_cast<size_t>(pages_for_layer(l)) * (lat_pg_bytes + lat_s_bytes + ik_pg_bytes);
   }
   if (save) {
     buf.resize(total);
@@ -221,8 +248,15 @@ void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t>
       const int np = pages_for_layer(l);
       for (int p = 0; p < np; ++p) {
         const size_t pp = static_cast<size_t>(phys_page(l, p));
-        q.memcpy(buf.data() + off, kv.lat + pp * k::csa_page_lat_elems(), lat_pg_bytes);
-        off += lat_pg_bytes;
+        if (kv_fmt_ == k::CsaKvFmt::bf16) {
+          q.memcpy(buf.data() + off, kv.lat + pp * k::csa_page_lat_elems(), lat_pg_bytes);
+          off += lat_pg_bytes;
+        } else {
+          q.memcpy(buf.data() + off, kv.lat_q + pp * lat_pg_bytes, lat_pg_bytes);
+          off += lat_pg_bytes;
+          q.memcpy(buf.data() + off, kv.lat_s + pp * lat_s_elems, lat_s_bytes);
+          off += lat_s_bytes;
+        }
         q.memcpy(buf.data() + off, kv.ik + pp * k::csa_page_ik_elems(), ik_pg_bytes);
         off += ik_pg_bytes;
       }
@@ -241,8 +275,15 @@ void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t>
         const int np = pages_for_layer(l);
         for (int p = 0; p < np; ++p) {
           const size_t pp = static_cast<size_t>(phys_page(l, p));
-          q.memcpy(kv.lat + pp * k::csa_page_lat_elems(), buf.data() + off, lat_pg_bytes);
-          off += lat_pg_bytes;
+          if (kv_fmt_ == k::CsaKvFmt::bf16) {
+            q.memcpy(kv.lat + pp * k::csa_page_lat_elems(), buf.data() + off, lat_pg_bytes);
+            off += lat_pg_bytes;
+          } else {
+            q.memcpy(kv.lat_q + pp * lat_pg_bytes, buf.data() + off, lat_pg_bytes);
+            off += lat_pg_bytes;
+            q.memcpy(kv.lat_s + pp * lat_s_elems, buf.data() + off, lat_s_bytes);
+            off += lat_s_bytes;
+          }
           q.memcpy(kv.ik + pp * k::csa_page_ik_elems(), buf.data() + off, ik_pg_bytes);
           off += ik_pg_bytes;
         }
@@ -370,7 +411,7 @@ void Model::snap_restore(int slot, int id) {
   prefix_copy_stage_state(slot, rec.state, false);
   pos_[slot] = rec.pos;
   if (!pp_) seq_[slot] = rec.seq;
-  if (slot == tree_slot_) tree_slot_ = -1;
+  if (slot == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(slot);
 }
@@ -402,10 +443,19 @@ void Model::snap_fork(int dst, int src, int id) {
         const k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
         const size_t n = static_cast<size_t>(rec.pos / cfg_.ratios[static_cast<size_t>(l)]);
         if (n == 0) continue;
-        const size_t lat_w = k::csa_page_lat_elems() / k::kCsaPage;
+        const size_t lat_b = k::csa_row_payload_bytes(kv_fmt_);
+        const size_t lat_s = k::csa_row_scale_elems(kv_fmt_);
         const size_t ik_w = k::csa_page_ik_elems() / k::kCsaPage;
-        q.memcpy(kv.lat + static_cast<size_t>(dst) * static_cast<size_t>(kv.max_rows) * lat_w,
-                 kv.lat + static_cast<size_t>(src) * static_cast<size_t>(kv.max_rows) * lat_w, n * lat_w * 2);
+        if (kv_fmt_ == k::CsaKvFmt::bf16) {
+          const size_t lat_w = k::csa_page_lat_elems() / k::kCsaPage;
+          q.memcpy(kv.lat + static_cast<size_t>(dst) * static_cast<size_t>(kv.max_rows) * lat_w,
+                   kv.lat + static_cast<size_t>(src) * static_cast<size_t>(kv.max_rows) * lat_w, n * lat_b);
+        } else {
+          q.memcpy(kv.lat_q + static_cast<size_t>(dst) * static_cast<size_t>(kv.max_rows) * lat_b,
+                   kv.lat_q + static_cast<size_t>(src) * static_cast<size_t>(kv.max_rows) * lat_b, n * lat_b);
+          q.memcpy(kv.lat_s + static_cast<size_t>(dst) * static_cast<size_t>(kv.max_rows) * lat_s,
+                   kv.lat_s + static_cast<size_t>(src) * static_cast<size_t>(kv.max_rows) * lat_s, n * lat_s * 2);
+        }
         q.memcpy(kv.ik + static_cast<size_t>(dst) * static_cast<size_t>(kv.max_rows) * ik_w,
                  kv.ik + static_cast<size_t>(src) * static_cast<size_t>(kv.max_rows) * ik_w, n * ik_w * 2);
       }
@@ -415,7 +465,7 @@ void Model::snap_fork(int dst, int src, int id) {
   prefix_copy_stage_state(dst, rec.state, false);
   pos_[dst] = rec.pos;
   if (!pp_) seq_[dst] = rec.seq;
-  if (dst == tree_slot_) tree_slot_ = -1;
+  if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(dst);
 }
@@ -432,7 +482,7 @@ void Model::resume_sequence(int slot) {
     pp_->preview = {};
     pp_->prefix.clear();
   }
-  if (slot == tree_slot_) tree_slot_ = -1;
+  if (slot == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(slot);
 }
@@ -510,7 +560,7 @@ void Model::ram_prefix_restore(int dst, int entry_id) {
   prefix_copy_stage_state(dst, local_state, false);
   pos_[dst] = pay.pos;
   if (!pp_) seq_[dst] = pay.seq;
-  if (dst == tree_slot_) tree_slot_ = -1;
+  if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(dst);
 }

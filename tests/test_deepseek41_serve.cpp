@@ -1157,7 +1157,8 @@ void options() {
   for (const auto &f : report.findings)
     if (f.severity == st::Severity::error && !f.keys.empty() && values.count(f.keys.front())) expect(false, f.headline(f.keys.front()));
   expect(refused([](serve::Options &x) { x.vision = 1; }), "options: --vision 1 is refused");
-  expect(refused([](serve::Options &x) { x.step_rows = 33; }), "options: --step-rows 33 is refused");
+  expect(!refused([](serve::Options &x) { x.step_rows = 64; }) && refused([](serve::Options &x) { x.step_rows = 65; }),
+         "options: --step-rows up to 64 is accepted and 65 is refused");
   expect(!refused([](serve::Options &x) { x.moe_cpu_pct = 70; }) && !refused([](serve::Options &x) { x.moe_cpu_min_cold = 2; }),
          "options: --moe-cpu-pct and --moe-cpu-min-cold are ignored (the pool computes every cold expert)");
   expect(refused([](serve::Options &x) { x.moe_cpu_cores = "0,8"; }), "options: --moe-cpu-cores is refused");

@@ -270,8 +270,9 @@ void csa_prep_batch(sycl::queue &q, const k::CsaShape &s, int rows, int pos_base
   });
 }
 
-void csa_win_commit(sycl::queue &q, int rows, int pos_base, int slot, const bf16 *win_batch, bf16 *win_ring) {
-  const int keep = std::min(rows, k::kCsaRing);
+void csa_win_commit(sycl::queue &q, int rows, int pos_base, int slot, int ring_rows, const bf16 *win_batch, bf16 *win_ring) {
+  const int rr = ring_rows > 0 ? ring_rows : k::kCsaRing;
+  const int keep = std::min(rows, rr);
   const int r0 = rows - keep;
   q.parallel_for<DsPfCsaWinCommitK>(sycl::nd_range<2>({static_cast<size_t>(keep), kCsaPrepWg}, {1, kCsaPrepWg}),
                                     [=](sycl::nd_item<2> it) {
@@ -279,7 +280,7 @@ void csa_win_commit(sycl::queue &q, int rows, int pos_base, int slot, const bf16
     const int r = r0 + kr;
     const int p = pos_base + r;
     const bf16 *src = win_batch + static_cast<size_t>(r) * kCsaL + 4 * i;
-    bf16 *dst = win_ring + (static_cast<size_t>(slot) * k::kCsaRing + p % k::kCsaRing) * kCsaL + 4 * i;
+    bf16 *dst = win_ring + (static_cast<size_t>(slot) * rr + p % rr) * kCsaL + 4 * i;
 #pragma unroll
     for (int j = 0; j < 4; ++j) dst[j] = src[j];
   });
@@ -680,9 +681,10 @@ void csa_select_sub(sycl::queue &q, int ratio, int rows, int pos_base, bool do_r
 // Single-pass online-softmax ESIMD CSA attention: eliminates the 168-338 MiB `part` scratch and the separate merge
 // launch at prefill row counts while keeping identical DPAS score / 2-pass PV / sink / inverse-RoPE math.
 void csa_attn_online_esimd(sycl::queue &q, const k::CsaShape &s, int hq, int card, bool comp, int rows,
-                           int pos_out_base, int pos_prep_base, int slot, const k::CsaWeights &w, const bf16 *win_ring,
+                           int pos_out_base, int pos_prep_base, int slot, int ring_rows, const k::CsaWeights &w, const bf16 *win_ring,
                            const bf16 *win_batch, const k::CsaKv *kv, const k::CsaSel *sel, int sel_row_offset,
                            const float *yq, bf16 *ol) {
+  const int rr = ring_rows > 0 ? ring_rows : k::kCsaRing;
   constexpr int kI = kCsaAttnWg;
   constexpr int kTile = k::kCsaTile;
   constexpr int kTokOff = 0, kSpOff = kTokOff + kTile, kScOff = kSpOff + kI * kCsaG * 16, kPvOff = kScOff + kCsaG * kTile;
@@ -739,7 +741,7 @@ void csa_attn_online_esimd(sycl::queue &q, const k::CsaShape &s, int hq, int car
               t = t0 + (t < nt ? t : nt - 1);
               if (t < nw) {
                 const int pk = p - nw + 1 + t;
-                sl[j] = pk >= pos_prep_base ? (kBatchBit | (pk - pos_prep_base)) : (slot * k::kCsaRing + pk % k::kCsaRing);
+                sl[j] = pk >= pos_prep_base ? (kBatchBit | (pk - pos_prep_base)) : (slot * rr + pk % rr);
               } else {
                 const int id = ids[static_cast<size_t>(r) * top_k + (t - nw)];
                 sl[j] = -1 - (pages[id / k::kCsaPage] * k::kCsaPage + id % k::kCsaPage);
@@ -936,10 +938,10 @@ void Model::setup_group(const l0::Loader &loader) {
   }
   const int H = cfg_.hidden, L = cfg_.layers, cap = step_cap_;
   const auto &cs = sets_->csa.shape;
-  const size_t W = sets_->mhc.shape.width(), R32 = static_cast<size_t>(k::kStepRows32);
+  const size_t W = sets_->mhc.shape.width(), Rcap = static_cast<size_t>(std::max(cap, k::kStepRows32));
   size_t sel_bytes = 0;  // one chunk's selections
   for (int l : cfg_.index_sources)
-    if (cfg_.owns(l)) sel_bytes += R32 * (cs.top_k + 1) * 4 + (l == cs.cand_src ? R32 * (cs.cand_blocks + 1) * 4 : 0);
+    if (cfg_.owns(l)) sel_bytes += Rcap * (cs.top_k + 1) * 4 + (l == cs.cand_src ? Rcap * (cs.cand_blocks + 1) * 4 : 0);
   const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix);
   const size_t per_chunk = k::kSegRec * 4 + sel_bytes + 64 * 8;  // + the allocations' rounding
   size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_DS_PROMPT_GROUP_MIB", 512))) << 20;
@@ -980,6 +982,9 @@ void Model::setup_group(const l0::Loader &loader) {
   auto extra_picks = [&](size_t rows) {
     return use_experts ? 2 * bytes32(rows * K) + static_cast<size_t>(E) * 8 : 0;
   };
+  auto da8_bytes = [&](int pass) {
+    return std::max<size_t>(64, static_cast<size_t>(pass) * H) + std::max<size_t>(64, k::pf_a8_scales(pass, H) * 4);
+  };
   const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", opt_.pp2_tp4 ? 1024 : 4096)) / cap * cap;
   int G = 0;
   ResidentPrompt plan;
@@ -988,11 +993,11 @@ void Model::setup_group(const l0::Loader &loader) {
     // and lagged mix while the current group uses the first pair.
     const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : kEngramLayers * kEngramDim * 2;
     auto group_bytes = [&](size_t rows) {
-      return (rows + R32) * (per_row + extra) + bytes32(rows / cap * k::kSegRec) + rows / cap * sel_bytes;
+      return (rows + Rcap) * (per_row + extra) + bytes32(rows / cap * k::kSegRec) + rows / cap * sel_bytes;
     };
     auto stream_bytes = [&](size_t rows, int pass) {
-      return (rows + R32) * H * 4 + rows * E * 4 + 2 * bytes32(rows * K) + 2 * bytes32(rows) +
-             extra_picks(rows) + scratch(buffers(pass));
+      return (rows + Rcap) * H * 4 + rows * E * 4 + 2 * bytes32(rows * K) + 2 * bytes32(rows) +
+             extra_picks(rows) + scratch(buffers(pass)) + da8_bytes(pass);
     };
     const int limit = util::env_set("XEN_DS_PROMPT_STREAM_PASS") ? pse.pass_rows : 0;
     plan = fit_resident_prompt(want, cap, limit, budget, pse.stream_cap_bytes(resident_hw), available, group_bytes, stream_bytes);
@@ -1030,8 +1035,8 @@ void Model::setup_group(const l0::Loader &loader) {
       pin_bytes += c == 0 ? bytes : 0;
       return p;
     };
-    // a chunk's buffers hold step_cap rows; the kernels' row shapes read up to 32 rows: 32 rows of slack at the end
-    const size_t Rd = Rg + R32;
+    // a chunk's buffers hold step_cap rows; keep Rcap rows of slack at the end for GEMM row shapes
+    const size_t Rd = Rg + Rcap;
     P.res = static_cast<bf16 *>(dev(Rd * W * 2));
     P.x = static_cast<bf16 *>(dev(Rd * H * 2));
     P.y = static_cast<bf16 *>(dev(Rd * H * 2));
@@ -1051,7 +1056,7 @@ void Model::setup_group(const l0::Loader &loader) {
     int32_t *cursor = sel_bytes ? static_cast<int32_t *>(dev(NC * sel_bytes)) : nullptr;
     auto take = [&](size_t n) {
       int32_t *start = cursor;
-      cursor += R32 * n;
+      cursor += Rcap * n;
       return start;
     };
     for (int l : cfg_.index_sources) {
@@ -1065,11 +1070,11 @@ void Model::setup_group(const l0::Loader &loader) {
       }
       for (size_t ch = 0; ch < NC; ++ch) {
         k::CsaSel &csel = P.sel[ch][static_cast<size_t>(l)];
-        csel.ids = sl.ids + ch * R32 * cs.top_k;
-        csel.n = sl.n + ch * R32;
+        csel.ids = sl.ids + ch * Rcap * cs.top_k;
+        csel.n = sl.n + ch * Rcap;
         if (l == cs.cand_src) {
-          csel.blocks = sl.blocks + ch * R32 * cs.cand_blocks;
-          csel.nblocks = sl.nblocks + ch * R32;
+          csel.blocks = sl.blocks + ch * Rcap * cs.cand_blocks;
+          csel.nblocks = sl.nblocks + ch * Rcap;
         }
       }
     }
@@ -1102,10 +1107,17 @@ void Model::setup_group(const l0::Loader &loader) {
     bool supported = nc_ == 2;
     if (nc_ == 8 || opt_.pp2_tp4) {
       supported = cfg_.hidden == 5120 && cfg_.moe_inter == 2304 && cfg_.experts == 384 && util::env_text("XEN_IQ_ROWS") != "dp4a";
+      auto has_gu_dpas = [](k::IqType t) {
+        return t == k::IqType::iq1_s || t == k::IqType::iq1_m || t == k::IqType::iq2_xxs || t == k::IqType::iq2_xs ||
+               t == k::IqType::iq2_s || t == k::IqType::iq3_s || t == k::IqType::iq4_xs || t == k::IqType::mxfp4;
+      };
+      auto has_dn_dpas = [](k::IqType t) {
+        return t == k::IqType::iq1_s || t == k::IqType::iq1_m || t == k::IqType::iq2_xxs || t == k::IqType::iq2_xs ||
+               t == k::IqType::iq3_xxs || t == k::IqType::iq4_xs || t == k::IqType::q6_k || t == k::IqType::mxfp4;
+      };
       for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
         const auto &layout = experts_->layout(m);
-        auto has_dpas = [](k::IqType t) { return t == k::IqType::iq1_s || t == k::IqType::iq2_xxs; };
-        supported &= has_dpas(layout.gu) && has_dpas(layout.dn);
+        supported &= has_gu_dpas(layout.gu) && has_dn_dpas(layout.dn);
       }
     }
     if (!supported) {
@@ -1122,8 +1134,8 @@ void Model::setup_group(const l0::Loader &loader) {
       // At least four blobs per half. Budget the largest possible table count.
       const size_t tables = static_cast<size_t>(E) * 8 * ((E + 3) / 4);
       const size_t used = resident ? plan.stream_bytes :
-          (Rg + R32) * H * 4 + Rg * K * 8 + Rg * 4 + static_cast<size_t>(M) * E * 8 +
-          extra_picks(Rg) + tables + scratch(z) + 128 + 64 * 64;
+          (Rg + Rcap) * H * 4 + Rg * K * 8 + Rg * 4 + static_cast<size_t>(M) * E * 8 +
+          extra_picks(Rg) + tables + scratch(z) + da8_bytes(PR) + 128 + 64 * 64;
       const size_t ring = sbudget > used ? sbudget - used : 0;
       const int slots = !resident && grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
       if (!resident && slots < 4) {
@@ -1153,8 +1165,8 @@ void Model::setup_group(const l0::Loader &loader) {
             pin_bytes += c == 0 ? bytes : 0;
             return p;
           };
-          T.yf = static_cast<float *>(dev((Rg + R32) * H * 4));
-          q.memset(T.yf, 0, (Rg + R32) * H * 4);
+          T.yf = static_cast<float *>(dev((Rg + Rcap) * H * 4));
+          q.memset(T.yf, 0, (Rg + Rcap) * H * 4);
           T.ids = static_cast<int32_t *>(dev(Rg * K * 4));
           T.topw = static_cast<float *>(dev(Rg * K * 4));
           T.sg = static_cast<float *>(dev(Rg * 4));
@@ -1184,6 +1196,8 @@ void Model::setup_group(const l0::Loader &loader) {
           r.sgu = static_cast<float *>(dev(z.sgu * 4));
           r.sh = static_cast<bf16 *>(dev(z.sh * 2));
           r.sy = static_cast<float *>(dev(z.sy * 4));
+          r.da8.q = static_cast<int8_t *>(dev(static_cast<size_t>(PR) * H));
+          r.da8.s = static_cast<float *>(dev(k::pf_a8_scales(PR, H) * 4));
           if (resident) {
             T.hot = cards_[c]->tab;
             continue;
@@ -1486,7 +1500,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   const int L = cfg_.layer_end(), H = cfg_.hidden, cap = step_cap_, NC = (n + cap - 1) / cap;
   const size_t W = hs.width();
   const size_t eng_host_stride = static_cast<size_t>(G.rows) * kEngramDim;
-  const size_t eng_dev_stride = static_cast<size_t>(G.rows + k::kStepRows32) * kEngramDim;
+  const size_t eng_dev_stride = static_cast<size_t>(G.rows + std::max(cap, k::kStepRows32)) * kEngramDim;
   auto rows_of = [&](int ch) { return std::min(cap, n - ch * cap); };
   auto res_of = [&](int c, int ch) { return G.card[c].res + static_cast<size_t>(ch) * cap * W; };
   auto x_of = [&](int c, int ch) { return G.card[c].x + static_cast<size_t>(ch) * cap * H; };
@@ -1780,7 +1794,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
                       k::PfOut{yq_buf, nullptr, hq * kCsaL});
           const k::CsaKv *src_kv = comp ? &K.kv[static_cast<size_t>(role.kv_src)] : nullptr;
           const k::CsaSel *src_sel = comp ? &bstate->sel_layer[c][static_cast<size_t>(reuse ? cand_l : role.topk_src)] : nullptr;
-          csa_attn_online_esimd(q, cs, hq, c, comp, B_out, pos_out_base, pos_base, slot, w,
+          const int ring_rows = K.win[ls].ring_rows > 0 ? K.win[ls].ring_rows : k::kCsaRing;
+          csa_attn_online_esimd(q, cs, hq, c, comp, B_out, pos_out_base, pos_base, slot, ring_rows, w,
                                 K.win[ls].rows, win_buf, src_kv, src_sel, g_out0, yq_buf, ol_buf);
           if (hgn == 1) {
             k::pf_dense(q, B_out, w.oa, ol_buf, hq * kCsaL, k::PfOut{nullptr, oa_buf, w.oa.n});
@@ -1791,8 +1806,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
                       k::PfOut{yf_base + static_cast<size_t>(g_out0) * H, nullptr, H});
         }
 
-        // 4. Commit the newest <= 160 window rows into the persistent slot ring after attention read old positions.
-        csa_win_commit(q, B, pos_base, slot, win_buf, K.win[ls].rows);
+        // 4. Commit the newest window rows into the persistent slot ring after attention read old positions.
+        csa_win_commit(q, B, pos_base, slot, K.win[ls].ring_rows, win_buf, K.win[ls].rows);
       }
     };
     auto ffn_input_range = [&](int c, int r0, int rows) {
@@ -1828,7 +1843,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       }
     };
     if (parallel) {
-      const bool can_batch_csa = bstate && bstate->slab[0] && bstate->layout.csa_rows >= cap;
+      const bool can_batch_csa = kv_fmt_ == k::CsaKvFmt::bf16 && bstate && bstate->slab[0] && bstate->layout.csa_rows >= cap;
       const bool use_skip = skip.active && can_batch_csa;
       const int prep0 = use_skip ? skip.prep_row0(l, pos0, n) : 0;
       const int win0 = use_skip ? skip.win_prep_row0(l, pos0, n) : 0;
