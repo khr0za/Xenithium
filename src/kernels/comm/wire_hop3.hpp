@@ -242,7 +242,7 @@ sycl::event reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, const f
 
 template <int MoeRows, bool Oct, bool B16>
 class OctReduceScatterK;
-template <int MoeRows, bool B16>
+template <int MoeRows, bool Oct, bool B16>
 class OctRsSendK;
 template <int MoeRows, bool Oct, bool B16>
 class OctRsTakeK;
@@ -365,7 +365,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   const sycl::nd_range<2> range({static_cast<size_t>(tokens), stripes}, {1, 1});
   auto run_unstriped = [&]<bool Oct, bool B16>() -> sycl::event {
     if (split) {
-      q.parallel_for<OctRsSendK<MoeRows, B16>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      q.parallel_for<OctRsSendK<MoeRows, Oct, B16>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
         const int col = lane * 4 * N;
         const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
