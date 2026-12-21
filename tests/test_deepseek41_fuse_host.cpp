@@ -277,6 +277,23 @@ void test_moe_route() {
       const float d = z + kFloor;
       for (int j = 0; j < K; ++j) got_w[r][j] = (pv[j] / d) * kScale;
 
+      // Standalone top-k by descending fp32 score with the lower ID first.
+      std::array<int, E> order;
+      std::array<float, E> scores;
+      for (int e = 0; e < E; ++e) {
+        order[e] = e;
+        scores[e] = sqrt_softplus_esimd(lr[e]) + bias[e];
+      }
+      std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+      });
+      float total = 0;
+      for (int j = 0; j < K; ++j) total += sqrt_softplus_esimd(lr[order[j]]);
+      for (int j = 0; j < K; ++j) {
+        const float weight = sqrt_softplus_esimd(lr[order[j]]) / (total + kFloor) * kScale;
+        same &= order[j] == got_ids[r][j] && std::memcmp(&weight, &got_w[r][j], sizeof(float)) == 0;
+      }
+
       // Independent llama.cpp fp64 reference
       std::vector<double> pr(E), sel(E);
       for (int e = 0; e < E; ++e) {
@@ -321,8 +338,8 @@ void test_moe_route() {
       for (int j = 1; j < K; ++j) list_ok &= rslots[j] > rslots[j - 1];
     }
     std::snprintf(msg, sizeof msg,
-                  "moe_route B=%d (E=384, K=6, H=5120): top-6 id mismatches=%d, weight max_abs_diff=%.2e, logit max_abs_diff=%.2e, list=%s",
-                  B, id_mismatch, w_max_abs, logit_max_abs, list_ok ? "ok" : "bad");
+                  "moe_route B=%d (E=384, K=6, H=5120): dense bits=%s, top-6 id mismatches=%d, weight max_abs_diff=%.2e, logit max_abs_diff=%.2e, list=%s",
+                  B, same ? "equal" : "different", id_mismatch, w_max_abs, logit_max_abs, list_ok ? "ok" : "bad");
     expect(same && id_mismatch == 0 && w_max_abs <= 1e-5 && logit_max_abs <= 1e-4 && list_ok, msg);
   }
 }

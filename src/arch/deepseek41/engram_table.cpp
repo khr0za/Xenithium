@@ -523,21 +523,19 @@ void EngramTable::start(const int64_t *ids, int64_t n) {
   }
   hits_ += rows - static_cast<int64_t>(miss_ids_.size());
   reads_ += static_cast<int64_t>(miss_ids_.size());
-  if (mapped_rows_) {
-    if (n > 0 && n <= engram::max_rows && ids_.layers[0] == 1 && ids_.layers[1] == 14) {
-      std::shared_ptr<engram::Step> step;
-      {
-        std::lock_guard lock(engram::tables_mu);
-        auto &entry = engram::tables[this];
-        if (!entry) entry = engram::make_step(mapped_rows_, util::env_is_one("XEN_ENGRAM_CPU_ASYNC"));
-        step = entry;
-      }
-      step->begin(ids, static_cast<int>(n));
-      engram::current = step;
-      engram::generation = step->generation;
+  if (n > 0 && n <= engram::max_rows && ids_.layers[0] == 1 && ids_.layers[1] == 14) {
+    std::shared_ptr<engram::Step> step;
+    {
+      std::lock_guard lock(engram::tables_mu);
+      auto &entry = engram::tables[this];
+      if (!entry) entry = engram::make_step(mapped_rows_, util::env_is_one("XEN_ENGRAM_CPU_ASYNC"));
+      step = entry;
     }
-    return;
+    step->begin(ids, static_cast<int>(n));
+    engram::current = step;
+    engram::generation = step->generation;
   }
+  if (mapped_rows_) return;
   drive_reads_ += static_cast<int64_t>(miss_ids_.size());
   miss_rows_.resize(miss_ids_.size() * kEngramRowBytes);
   reader_->start(miss_ids_.data(), miss_ids_.size(), miss_rows_.data());
