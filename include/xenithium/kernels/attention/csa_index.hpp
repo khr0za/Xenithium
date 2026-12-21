@@ -1,5 +1,5 @@
 // Xenithium · DeepSeek-V4.1 CSA on the device: the compressor, the indexer and the selection, decode (rows
-// 1..32 of one or more sequences, rows.hpp). The arch calls csa_index between csa_prep and csa_decode (csa.hpp).
+// 1..64 of one or more sequences, rows.hpp). The arch calls csa_index between csa_prep and csa_decode (csa.hpp).
 //
 // Semantics: csa_ref.hpp (the host reference, checked against llama.cpp's deepseek41 graph). Per row at position p:
 //   [v | g | w] = x . Wx^T                      v = attn_compressor_kv (kv sources), g = attn_compressor_gate (kv
@@ -16,7 +16,7 @@
 //       newest block always (ties: lowest block) -> CsaSel::blocks; it selects among every visible row
 //     a later index source scores and selects among the rows of the candidate source's blocks only
 //     the top 512 (ties: lowest row id), ascending -> CsaSel::ids; every candidate when there are 512 or fewer
-// Both cards run this part in full from replicated weights in a fixed order: the same bits on every card.
+// The compressor stays replicated. Optional TP4/8 shards the indexer without splitting a head sum.
 // Rounding points (csa_ref with CsaRefOpts::bf16_points rounds at the same places): x and qr arrive as bf16; the
 // stored latent and index key, and iq after the rope, round to bf16; the rest is fp32.
 #pragma once
@@ -47,21 +47,38 @@ struct CsaIndexWeights {
 // Rows of CsaIndexWeights::x for the layer's role (0 when the layer is no source).
 int csa_index_x_rows(const CsaShape &s, int layer);
 
-// Decode scratch for 32 rows. One set serves every layer (the layers run in order on one in-order queue).
+// Optional TP group. Give every rank the same dedicated, 128-byte-aligned
+// host USM mailbox (csa_index_mail_bytes bytes, initially all 0xff). Each
+// rank uses its own wire error record. Submit the same ordered calls on all
+// in-order queues, including graph replay. A null mailbox runs replicated.
+struct CsaIndexTp {
+  int rank = 0, size = 1;
+  uint32_t *mail = nullptr;
+  uint32_t *error = nullptr;
+  uint64_t wait_cycles = step_wait_ticks();
+};
+size_t csa_index_mail_bytes(int cards);
+
+// Decode scratch for up to 64 rows. One set serves each in-order queue.
+// With fusion, cand_key/id hold ordered lists of up to 512 winners per
+// 2048 scored rows. Only the owner needs these lists on a row split.
+// Full scores are available only with keep_scores (diagnostic oracle).
 struct CsaIndexScratch {
-  float *yx = nullptr;           // [32][1056] the x GEMM's output
-  float *yiq = nullptr;          // [32][4096] the iqb GEMM's output
-  uint32_t *score = nullptr;     // [32][score_stride] order keys of the scored rows
+  float *yx = nullptr;           // [rows][1056] the x GEMM's output
+  float *yiq = nullptr;          // [rows][4096] iqb output, reused for packed BF16 operands
+  uint32_t *score = nullptr;     // [rows][score_stride] order keys of the scored rows
   int score_stride = 0;          // >= every kv source's max_rows (csa_score_stride)
-  int32_t *cnt = nullptr;        // [32] scored rows of each row
-  uint32_t *cand_key = nullptr;  // [32][16][512] chunk candidates: steps where a row can see more than 16,384 rows
-  int32_t *cand_id = nullptr;    // [32][16][512]
-  int32_t *cand_n = nullptr;     // [32][16]
+  int32_t *cnt = nullptr;        // [rows] scored rows of each row
+  uint32_t *cand_key = nullptr;  // [rows][16][512] local top-k or chunked selection
+  int32_t *cand_id = nullptr;    // [rows][16][512]
+  int32_t *cand_n = nullptr;     // [rows][16]
+  bool keep_scores = false;     // replicated original score + select, for parity testing
+  CsaIndexTp tp{};
 };
 int csa_score_stride(int max_rows);  // max_rows rounded up to 64
 
 struct CsaIndexEvents {
-  sycl::event x, store, iqb, score, select, chunked;
+  sycl::event x, store, iqb, score, select, chunked, prepare, queries, candidates, share;
 };
 
 // Layer `layer` of a step: at a kv source, the compressor writes the rows that the step's rows close (kv[layer]); at an

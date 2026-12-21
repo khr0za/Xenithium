@@ -10,7 +10,7 @@
 //   cache   every stored latent and index key within 2 bf16 ulps of the reference, or 2^-8 of the row's rms
 //   select  device ids vs the reference ids: >= 99 % equal, and each row in one set only within 1e-4 (relative) of the
 //           512th reference score; the candidate blocks likewise against the reference blocks' scores
-//   cards   with 2 cards (XEN_CSA_CARDS, default 1) both cards run every step: ids, blocks and cache bit-identical
+//   cards   XEN_CSA_CARDS=1 (default), 2, 4 or 8. TP4/8 also check distributed selection against replicated scores.
 //   XEN_CSA_CARD: with one card, the loader's device index (default 0).
 //   XEN_CSA_GGUF, XEN_CSA_GOLDEN as test_csa_host (unset: the golden test prints [SKIP]). XEN_CSA_TOKENS: only the
 //   first N positions of the golden test.
@@ -41,7 +41,7 @@ namespace {
 namespace k = xenithium::kernels;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-constexpr int kR = k::kStepRows32;
+constexpr int kR = k::kCsaMaxRows;
 constexpr int kLat = k::kCsaLat, kID = k::kCsaIdxDim, kIH = k::kCsaIdxHeads, kRow = k::kCsaRow;
 constexpr int kUlps = 2;
 constexpr double kTieRel = 1e-4;
@@ -287,9 +287,11 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cap_pos) {
       w.iqb = dense_bf16(f, c, qb, kIH * kID, s.q_rank, mem);
       k::CsaSel &se = d.sel[l];
       se.ids = static_cast<int32_t *>(dev(f, c, static_cast<size_t>(kR) * k::kCsaTopK * 4, mem));
+      d.q->memset(se.ids, 0xff, static_cast<size_t>(kR) * k::kCsaTopK * 4);  // compare unused slots across cards too
       se.n = static_cast<int32_t *>(dev(f, c, kR * 4, mem));
       if (l == s.cand_src) {
         se.blocks = static_cast<int32_t *>(dev(f, c, static_cast<size_t>(kR) * s.cand_blocks * 4, mem));
+        d.q->memset(se.blocks, 0xff, static_cast<size_t>(kR) * s.cand_blocks * 4);
         se.nblocks = static_cast<int32_t *>(dev(f, c, kR * 4, mem));
       }
     }
@@ -324,8 +326,10 @@ void run_step(std::vector<Card> &cs, const Model &m, int p0, int rows, const std
   for (int l = 0; l < NL; ++l) {
     for (auto &d : cs) {
       const k::CsaStep st{d.pos, p0 + rows, 0, 0};
+      auto sc = d.sc;
+      sc.keep_scores = true;  // judge() compares every score to the host reference
       k::csa_index(*d.q, m.s, l, rows, d.x + static_cast<size_t>(l) * kR * m.s.hidden, d.qr + static_cast<size_t>(l) * kR * m.s.q_rank, d.w[l],
-                   d.kv.data(), d.sel.data(), st, d.sc);
+                   d.kv.data(), d.sel.data(), st, sc);
     }
     if (after) {
       for (auto &d : cs) d.q->wait_and_throw();
@@ -642,6 +646,96 @@ void test_golden(std::vector<Card> &cs, const Model &m, const xenithium::json::V
 }
 
 // ---------------------------------------------------------------- long contexts (synthetic)
+// Reuse the synthetic layer 3 cache. Each layer 4 query sees a different sorted list
+// of 2,048 noncontiguous blocks. The newest block can be short. Row 1 ties all scores.
+void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape &s, int N) {
+  constexpr int T = k::kCsaTopK, B = k::kCsaBlock, KB = k::kCsaMaxCandBlocks, chunk = 2048;
+  const int p = N - kR, cards = static_cast<int>(cs.size());
+  std::vector<int32_t> blocks(kR * KB), nb(kR, KB);
+  std::mt19937 rng(984);
+  std::normal_distribution<float> nd;
+  std::vector<uint16_t> x(kR * s.hidden), qr(kR * s.q_rank);
+  for (auto &v : x) v = k::bf16_bits(nd(rng));
+  for (auto &v : qr) v = k::bf16_bits(nd(rng));
+  std::fill_n(qr.begin() + s.q_rank, s.q_rank, 0);
+  for (int r = 0; r < kR; ++r) {
+    for (int b = 0; b < KB - 1; ++b) blocks[r * KB + b] = 3 * b + r;
+    blocks[r * KB + KB - 1] = (p + r) / B;
+  }
+  for (auto &d : cs) {
+    d.q->memcpy(d.pos, &p, sizeof(p));
+    d.q->memcpy(d.x, x.data(), x.size() * 2);
+    d.q->memcpy(d.qr, qr.data(), qr.size() * 2);
+    d.q->memcpy(d.sel[3].blocks, blocks.data(), blocks.size() * 4);
+    d.q->memcpy(d.sel[3].nblocks, nb.data(), nb.size() * 4);
+  }
+  auto run = [&](Card &d, int rows, bool reference) {
+    auto sc = d.sc;
+    sc.keep_scores = reference;
+    k::csa_index(*d.q, s, 4, rows, d.x, d.qr, d.w[4], d.kv.data(), d.sel.data(), {d.pos, p + rows, 0, 0}, sc);
+  };
+  auto &ref = cs.front();
+  run(ref, kR, true);
+  const auto ids = rd(*ref.q, ref.sel[4].ids, kR * T);
+  const auto n = rd(*ref.q, ref.sel[4].n, kR);
+  const auto scores = rd(*ref.q, ref.sc.score, kR * ref.sc.score_stride);
+  const auto cnt = rd(*ref.q, ref.sc.cnt, kR);
+  std::vector<int32_t> local_id(kR * 16 * T);
+  std::vector<uint32_t> local_key(local_id.size());
+  for (int r = 0; r < kR; ++r) {
+    if (cnt[r] != (KB - 1) * B + (p + r) % B + 1 || n[r] != T) throw std::runtime_error("CSA reference candidate count mismatch");
+    for (int begin = 0; begin < cnt[r]; begin += chunk) {
+      const auto first = scores.begin() + r * ref.sc.score_stride + begin;
+      int at = (r * 16 + begin / chunk) * T;
+      for (int j : topk_keys(std::vector<uint32_t>(first, first + std::min(chunk, cnt[r] - begin)), T)) {
+        const int e = begin + j;
+        local_key[at] = first[j];
+        local_id[at++] = blocks[r * KB + e / B] * B + e % B;
+      }
+    }
+  }
+  for (int i = 0; i < T; ++i)
+    if (ids[T + i] != blocks[KB + i / B] * B + i % B) throw std::runtime_error("CSA tied scores must select the lowest row IDs");
+  const bool distributed = cards == 4 || cards == 8;
+  if (distributed) {
+    const size_t bytes = k::csa_index_mail_bytes(cards);
+    auto *mail = static_cast<uint32_t *>(f.alloc_mailbox(0, bytes, true));
+    std::memset(mail, 0xff, bytes);
+    ref.mem.push_back(mail);
+    for (int c = 0; c < cards; ++c) {
+      auto *error = static_cast<uint32_t *>(dev(f, c, 64, cs[c].mem));
+      cs[c].q->memset(error, 0, 64);
+      cs[c].sc.tp = {c, cards, mail, error};
+    }
+  }
+  for (int rows : {1, 16, 64}) {
+    for (auto &d : cs) {
+      d.q->memset(d.sel[4].ids, 0xff, rows * T * 4);
+      d.q->memset(d.sel[4].n, 0xff, rows * 4);
+      run(d, rows, false);
+    }
+    for (auto &d : cs) d.q->wait_and_throw();
+    for (int c = 0; c < cards; ++c) {
+      auto &d = cs[c];
+      if (distributed && rd(*d.q, d.sc.tp.error, 1)[0]) throw std::runtime_error("CSA index mailbox timeout");
+      const auto got = rd(*d.q, d.sel[4].ids, rows * T);
+      const auto count = rd(*d.q, d.sel[4].n, rows);
+      expect(std::equal(got.begin(), got.end(), ids.begin()) && std::equal(count.begin(), count.end(), n.begin()),
+             fmt("fused R=%d card %d: top-512 IDs and counts match exactly", rows, c));
+      const auto keys = rd(*d.q, d.sc.cand_key, rows * 16 * T);
+      const auto idx = rd(*d.q, d.sc.cand_id, rows * 16 * T);
+      const bool split = distributed && rows >= cards;
+      bool exact = true;
+      for (int r = split ? rows * c / cards : 0; r < (split ? rows * (c + 1) / cards : rows); ++r) {
+        const int i = r * 16 * T, end = i + KB * B / chunk * T;
+        exact &= std::equal(keys.begin() + i, keys.begin() + end, local_key.begin() + i);
+        exact &= std::equal(idx.begin() + i, idx.begin() + end, local_id.begin() + i);
+      }
+      expect(exact, fmt("fused R=%d card %d: all local score keys and logical IDs match exactly", rows, c));
+    }
+  }
+}
+
 // Roles of the test model's layers (0, 2, 2, 1, 1, 1; kv sources 1, 3; index sources 1, 3, 4; candidate source 3) with the
 // real widths and 2,048 candidate blocks. The compressed rows before P = N - 4 hold random index keys (written into the
 // cache and the reference directly; latents unused here). Then one step of 4 rows at P .. N - 1 runs the real path on
@@ -775,16 +869,18 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
     for (int i = 0; i < reps; ++i) ev.push_back(run());
     d.q->wait();
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-    double t[6] = {0, 0, 0, 0, 0, 0};
+    double t[7] = {};
     for (const auto &e : ev) {
-      t[0] += dur(e.x), t[1] += dur(e.store), t[2] += dur(e.iqb), t[3] += dur(e.score), t[4] += dur(e.select), t[5] += dur(e.chunked);
+      t[0] += dur(e.x), t[1] += dur(e.store), t[2] += dur(e.iqb), t[3] += dur(e.prepare);
+      t[4] += dur(e.score), t[5] += dur(e.select), t[6] += dur(e.chunked);
     }
     for (double &v : t) v /= reps;
     std::printf("  time: context %d, layer %d (%s), 1 row: %.1f us per csa_index (wall); device: x GEMM %.1f, store %.1f, iqb GEMM %.1f, "
-                "score %.1f, select %.1f, chunked select %.1f = %.1f us\n",
+                "prepare %.1f, score %.1f, select %.1f, chunked select %.1f = %.1f us\n",
                 N, l, l == 1 ? "ratio 2, kv + index source" : l == 3 ? "ratio 1, kv + candidate source (model layer 20)" : "index source in the candidates", us,
-                t[0], t[1], t[2], t[3], t[4], t[5], t[0] + t[1] + t[2] + t[3] + t[4] + t[5]);
+                t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6]);
   }
+  if (N > 3 * KB * k::kCsaBlock + kR) check_fused(f, cs, s, N);
   for (auto &c : cs)
     for (void *p : c.mem) f.release(p);
 }
@@ -795,13 +891,15 @@ int main() {
   try {
     const char *ce = std::getenv("XEN_CSA_CARDS");
     const int cards = ce && *ce ? std::atoi(ce) : 1;
-    if (cards != 1 && cards != 2) throw std::runtime_error("XEN_CSA_CARDS must be 1 or 2");
+    if (cards != 1 && cards != 2 && cards != 4 && cards != 8) throw std::runtime_error("XEN_CSA_CARDS must be 1, 2, 4 or 8");
     const auto loader = xenithium::l0::Loader::open();
     if (loader.size() < static_cast<size_t>(cards)) throw std::runtime_error(fmt("XEN_CSA_CARDS = %d, but %zu card(s) are visible", cards, loader.size()));
     const char *ke = std::getenv("XEN_CSA_CARD");  // one card: the loader's device index
     const size_t card = ke && *ke ? static_cast<size_t>(std::atoi(ke)) : 0;
     if (cards == 1 && card >= loader.size()) throw std::runtime_error("XEN_CSA_CARD out of range");
-    xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{card});
+    std::vector<size_t> ranks(cards);
+    std::iota(ranks.begin(), ranks.end(), cards == 1 ? card : size_t{0});
+    xenithium::Fabric f(loader, ranks);
     std::printf("csa_index: %d card(s)%s\n", cards, cards == 1 ? fmt(", device %zu", card).c_str() : "");
 
     const char *ge = std::getenv("XEN_CSA_GGUF");
