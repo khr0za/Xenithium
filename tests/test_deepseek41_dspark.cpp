@@ -2643,6 +2643,12 @@ static void check_p15a_dspark_screen_and_prewarm() {
     if (nk.bound != 4096 || nk.bucket() == lk.bucket())
       throw std::runtime_error("P15-A: prewarm_tree_mask did not hit distinct native_tree StepGraph bucket");
   }
+  if (sp::resolve_lookup_len(0, 4) != 0 || sp::resolve_lookup_len(-1, 4) != 0 ||
+      sp::resolve_lookup_len(0, 0) != 0 || sp::resolve_lookup_len(1, 4) != 4 ||
+      sp::resolve_lookup_len(1, 0) != 4 || sp::resolve_lookup_len(1, 6) != 6 ||
+      sp::resolve_lookup_len(4, 4) != 4 || sp::resolve_lookup_len(2, 4) != 2 ||
+      sp::resolve_lookup_len(99, 4) != 8)
+    throw std::runtime_error("P15-A: resolve_lookup_len mismatch");
 
   std::cout << "DSpark P15-A: lm2 TP8->TP4 merge bit-exact, screened beam parity exact, "
             << "4-way beam_merge parity ok, StepGraph pre-warm plans verified\n";

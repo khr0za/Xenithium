@@ -97,6 +97,15 @@ inline void merge_lm_i2_shards_host(const uint8_t *codes0, const float *scales0,
   }
 }
 
+// Resolve effective lookup length from XEN_LOOKUP (already defaulted to opt_lookup when unset or empty)
+// and CLI --lookup. Keeps 0 off (including bare mode), maps 1 to the active default (4 when opt is 0),
+// and clamps 2..8.
+inline int resolve_lookup_len(int env_lookup, int opt_lookup) {
+  if (env_lookup <= 0) return 0;
+  if (env_lookup == 1) return opt_lookup > 0 ? std::clamp(opt_lookup, 2, 8) : 4;
+  return std::clamp(env_lookup, 2, 8);
+}
+
 // Startup StepGraph pre-warm planners shared between serve.cpp and host unit tests.
 inline std::vector<int> prewarm_linear_rows(int draft_depth_b1, bool tree_on, int max_tree_nodes, int step_cap) {
   const int cap = step_cap < 1 ? 1 : step_cap;
