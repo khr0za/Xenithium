@@ -3064,6 +3064,189 @@ static void check_p18b_twopass_sam32_dynaspec() {
             << emitted.size() << " tokens)\n";
 }
 
+// Verify P19-B16-DRAFT: 16 streams draft 48 rows in one launch, verify 32, 48, 64 or mixed rows with the exact
+// target tokens (also with wrong drafts), reuse deeper and wider pre-drafts, and fit U(R) to measured experts.
+static void check_p19_b16_draft_sched() {
+  namespace d = xenithium::arch::deepseek41;
+  constexpr int B = 16;
+  struct WindowMock {
+    struct Cfg { int vocab = 512; } cfg;
+    std::vector<std::vector<uint64_t>> hist;
+    std::vector<int32_t> last_picks;
+    std::vector<d::DraftRow> pending;
+    int sync_drafts = 0, async_submits = 0, max_draft_rows = 0, max_verify_rows = 0;
+    WindowMock() {
+      for (int i = 0; i < B; ++i) hist.push_back({0x1111222233334444ull * uint64_t(i + 1)});
+    }
+    static uint64_t mix(uint64_t h, int32_t t) {
+      h ^= uint64_t(uint32_t(t)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0xbf58476d1ce4e5b9ull;
+    }
+    static int32_t pick(uint64_t h) { return int32_t(1 + ((h >> 17) % 509)); }
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 256; }
+    int step_rows_cap() const { return 64; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return false; }
+    int64_t position(int sl) const { return static_cast<int64_t>(hist[sl].size()) - 1; }
+    // About one draft in four is wrong.
+    d::DraftRow make_row(uint64_t h, int32_t anchor, int depth) const {
+      d::DraftRow r;
+      h = mix(h, anchor);
+      for (int j = 0; j < depth; ++j) {
+        const int32_t good = pick(h), tok = (h >> 40) % 4 ? good : good % 509 + 1;
+        r.ids.push_back(tok);
+        r.alternate.push_back(tok % 509 + 1);
+        r.confidence.push_back(0.92f);
+        h = mix(h, tok);
+      }
+      return r;
+    }
+    void submit_draft_async(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
+                            const std::vector<int64_t> &positions, int depth) {
+      ++async_submits;
+      max_draft_rows = std::max(max_draft_rows, static_cast<int>(slots.size()) * depth);
+      pending.clear();
+      for (size_t i = 0; i < slots.size(); ++i)
+        pending.push_back(make_row(hist[slots[i]].at(static_cast<size_t>(positions[i])), anchors[i], depth));
+    }
+    std::vector<d::DraftRow> take_draft_async(const std::vector<int> &, int) { return std::exchange(pending, {}); }
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
+      ++sync_drafts;
+      max_draft_rows = std::max(max_draft_rows, static_cast<int>(slots.size()) * depth);
+      std::vector<d::DraftRow> out;
+      for (size_t i = 0; i < slots.size(); ++i) out.push_back(make_row(hist[slots[i]].back(), anchors[i], depth));
+      return out;
+    }
+    void verify_window(const d::BatchWindow &w) {
+      if (!w.valid(B, capacity()) || w.bucket_rows > step_rows_cap())
+        throw std::runtime_error("P19-B16: invalid verify window");
+      max_verify_rows = std::max(max_verify_rows, w.active_rows);
+      last_picks.assign(static_cast<size_t>(w.bucket_rows), 0);
+      for (int r = 0; r < w.active_rows; ++r) {
+        const auto &row = w.rows[static_cast<size_t>(r)];
+        auto &h = hist[row.slot];
+        h.push_back(mix(h.back(), row.token));
+        last_picks[static_cast<size_t>(r)] = pick(h.back());
+      }
+    }
+    void verify_batch(const std::vector<int> &slots, const int32_t *toks, int width) {
+      last_picks.clear();
+      for (size_t i = 0; i < slots.size(); ++i)
+        for (int j = 0; j < width; ++j) {
+          hist[slots[i]].push_back(mix(hist[slots[i]].back(), toks[i * width + j]));
+          last_picks.push_back(pick(hist[slots[i]].back()));
+        }
+    }
+    void discard_suffix(int n, int sl) { hist[sl].resize(hist[sl].size() - static_cast<size_t>(n)); }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+  using Sched = d::DSparkSchedule<WindowMock>;
+  const d::DSparkOptions opt{.varlen = 1, .coarse_buckets = 1};
+
+  // 1. The depth cap keeps every stream count in one 48-row launch.
+  {
+    WindowMock m;
+    Sched s(m, B, opt);
+    if (s.window_depth(16) != 3 || s.window_depth(12) != 4 || s.window_depth(9) != 5 || s.window_depth(1) != 5)
+      throw std::runtime_error("P19-B16: wrong window draft depth");
+    for (int n = 1; n <= B; ++n)
+      if (n * s.window_depth(n) > d::spark::dspark_draft_rows)
+        throw std::runtime_error("P19-B16: a draft does not fit in one launch");
+  }
+
+  // 2. Every stream emits the target's own sequence, for each verify width.
+  // want: draft rows per stream (-1 = mixed 0..3). idle: some streams request no draft (SAM supplied them).
+  // cut: one step ends a stream's accept early, thus its pre-draft must miss. sampled: stream 5 is sampled.
+  constexpr int steps = 10;
+  auto run = [&](int want, bool idle, bool cut, bool sampled) {
+    WindowMock m;
+    Sched s(m, B, opt);
+    std::vector<int32_t> anchor(B);
+    std::vector<uint64_t> ref(B);
+    std::vector<std::vector<int32_t>> drafts(B);
+    for (int i = 0; i < B; ++i) {
+      ref[i] = m.hist[i].back();
+      anchor[i] = 9 + i;
+      s.begin(i);
+    }
+    if (sampled) s.set_draft_sampling(5, 0x77ull, 1, 1.f);
+    for (int i = 0; i < B; ++i) drafts[i] = s.first(i, anchor[i], 5, B);
+    int rejected = 0, cuts = 0;
+    for (int step = 0; step < steps; ++step) {
+      std::vector<std::vector<int32_t>> seg(B);
+      std::vector<Sched::SpecSeg> segs;
+      int rows = 0;
+      for (int i = 0; i < B; ++i) {
+        const int n = std::min(want < 0 ? i % 4 : want, static_cast<int>(drafts[i].size()));
+        seg[i] = {anchor[i]};
+        seg[i].insert(seg[i].end(), drafts[i].begin(), drafts[i].begin() + n);
+        segs.push_back({i, seg[i].data(), n + 1});
+        rows += n + 1;
+      }
+      s.verify(segs);
+      std::vector<int32_t> picks(static_cast<size_t>(rows));
+      s.picks(rows, picks.data());
+      std::vector<Sched::SpecAccept> acc;
+      for (int i = 0, at = 0; i < B; at += static_cast<int>(seg[i].size()), ++i) {
+        const int32_t *p = picks.data() + at;
+        const int n = static_cast<int>(seg[i].size());
+        int keep = 1;
+        while (keep < n && p[keep - 1] == seg[i][static_cast<size_t>(keep)]) ++keep;
+        rejected += n - keep;
+        if (cut && !cuts && keep > 1) {
+          keep = 1;
+          ++cuts;
+        }
+        for (int j = 0; j < keep; ++j) {
+          ref[i] = WindowMock::mix(ref[i], anchor[i]);
+          if (p[j] != WindowMock::pick(ref[i])) throw std::runtime_error("P19-B16: a stream left the target sequence");
+          anchor[i] = p[j];
+        }
+        acc.push_back({keep, p, idle && (i + step) % 3 == 0 ? 0 : want < 0 ? 2 + i % 2 : want});
+      }
+      drafts = s.accept(acc);
+      for (int i = 0; i < B; ++i)
+        if (m.hist[i].back() != ref[i])
+          throw std::runtime_error("P19-B16: a rejected row stayed in the context");
+    }
+    const int misses = static_cast<int>(s.async_draft_misses()), hits = static_cast<int>(s.async_draft_hits());
+    if (!rejected) throw std::runtime_error("P19-B16: the run had no wrong draft");
+    if (m.max_draft_rows > d::spark::dspark_draft_rows || (want > 0 && !idle && m.max_verify_rows != B * (want + 1)))
+      throw std::runtime_error("P19-B16: wrong draft or verify row count");
+    // The 16 first drafts are sync. After them, only a miss or a sampled batch drafts in sync.
+    if (sampled ? (m.async_submits != 0 || m.sync_drafts != B + steps)
+                : (cuts != int(cut) || misses != cuts || hits != steps - cuts || m.sync_drafts != B + cuts))
+      throw std::runtime_error("P19-B16: wrong pre-draft hit count");
+  };
+  for (int want : {1, 2, 3, -1})
+    for (bool idle : {false, true}) {
+      run(want, idle, false, false);
+      run(want, idle, false, true);
+    }
+  run(3, false, true, false);
+
+  // 3. U(R) follows a measured expert count, and keeps the uniform model without one.
+  d::DraftCostNNLS cost;
+  auto uniform = [&] {
+    for (int r : {1, 16, 32, 48, 64})
+      if (cost.unique_experts(r) != d::DraftCostNNLS::moe_unique_experts(r)) return false;
+    return true;
+  };
+  cost.observe_unique(1, 6.0);
+  cost.observe_unique(48, 0.0);
+  cost.observe_unique(48, -3.0);
+  cost.observe_unique(48, std::nan(""));
+  if (!uniform()) throw std::runtime_error("P19-B16: an invalid expert count changed U(R)");
+  cost.observe_unique(48, 120.0);
+  if (std::abs(cost.unique_experts(48) - 120.0) > 1e-6 || !(cost.unique_experts(32) < 120.0) ||
+      !(cost.unique_experts(64) > 120.0))
+    throw std::runtime_error("P19-B16: U(R) does not follow the measured expert count");
+
+  std::cout << "DSpark P19-B16: 48-row drafts, 32/48/64/mixed verify rows, pre-draft reuse, measured U(R)\n";
+}
+
 int main(int argc, char **argv) try {
   check_attention();
   check_markov_key();
@@ -3082,6 +3265,7 @@ int main(int argc, char **argv) try {
   check_p14a_dynaspec_calibrated();
   check_p15a_dspark_screen_and_prewarm();
   check_p18b_twopass_sam32_dynaspec();
+  check_p19_b16_draft_sched();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
