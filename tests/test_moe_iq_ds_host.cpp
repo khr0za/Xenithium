@@ -28,6 +28,7 @@
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "../src/kernels/moe/iq_decode_pass.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
+#include "../src/kernels/moe/moe_iq_rows_int8.hpp"
 
 namespace k = xenithium::kernels;
 
@@ -251,6 +252,137 @@ void check_decode() {
       if (cards == 8) check_decode_tile(k::iq_tp_layout(H, 2048, cards, t, t), "down", 0, rng);
       std::printf("TP%d %s grouped gate/up/down vs scalar, R=1..32\n", cards, type_name(t));
     }
+  }
+}
+
+// P5-C host parity: NT=8 hot-expert partition (count >= 96), single-buffered SLM budget,
+// fused SwiGLU -> INT8 + scale 64-byte sc.h records (IL=false and IQ4_XS IL=true), pad zeroing, and live-row zeroing.
+void check_p5c_moe_rows_int8() {
+  // 1. Hot-expert partition [0, hot_rows) into 128-row NT=8 blocks + [hot_rows, count) into blk_rows blocks.
+  {
+    bool part_ok = true;
+    for (int blk_rows : {32, 64}) {
+      for (int count = 0; count <= 1024; ++count) {
+        const int nh = k::iqk::iq_hot_blocks(count);
+        const int hot_rows = std::min(count, nh * k::iqk::kInt8HotBlkRows);
+        const int rem = count - hot_rows;
+        const int nb = (rem + blk_rows - 1) / blk_rows;
+        if (count < k::iqk::kInt8HotThreshold) part_ok &= (nh == 0);
+        else part_ok &= (nh >= 1 && nh * k::iqk::kInt8HotThreshold <= count);
+        int covered = 0;
+        for (int j = 0; j < nh; ++j) {
+          const int p0 = j * k::iqk::kInt8HotBlkRows;
+          const int n = std::min(k::iqk::kInt8HotBlkRows, count - p0);
+          part_ok &= (p0 == covered && n >= k::iqk::kInt8HotThreshold && n <= k::iqk::kInt8HotBlkRows);
+          covered += n;
+        }
+        part_ok &= (covered == hot_rows);
+        for (int j = 0; j < nb; ++j) {
+          const int p0 = hot_rows + j * blk_rows;
+          const int n = std::min(blk_rows, rem - j * blk_rows);
+          part_ok &= (p0 == covered && n >= 1 && n <= blk_rows);
+          covered += n;
+        }
+        part_ok &= (covered == count);
+      }
+    }
+    CHECK(part_ok, "NT=8 hot-expert partition (count>=96) exact disjoint coverage & nh*96<=count");
+  }
+
+  // 2. SLM hardware budget (<= 64 KiB) for NT=1,2,4 (double-buffered) and NT=8 (single-buffered) + 4 KiB epilogue.
+  {
+    constexpr uint32_t kTabMax = 8192u;
+    bool slm_ok = true;
+    for (int nt : {1, 2, 4, 8}) {
+      const uint32_t buf = static_cast<uint32_t>(nt * k::iqk::kInt8SbTileStride);
+      const uint32_t raw = kTabMax + (nt <= 4 ? 2u : 1u) * buf;
+      const uint32_t slm = raw < 4096u ? 4096u : raw;
+      slm_ok &= (slm <= 65536u && slm >= 4096u);
+    }
+    CHECK(slm_ok, "moe_iq_rows SLM <= 64 KiB across NT=1,2,4 (double-buf) and NT=8 (single-buf 45,056 B)");
+  }
+
+  // 3. Fused SwiGLU -> INT8 + scale 64-byte sc.h record round-trip, pad-column zero preservation, and r>=n zeroing.
+  {
+    std::mt19937 rng(50200);
+    std::normal_distribution<float> nd(0.f, 1.5f);
+    bool rec_ok = true;
+    for (int cards : {2, 4, 8}) {
+      for (bool dn_il : {false, true}) {
+        const auto dn_t = dn_il ? k::IqType::iq4_xs : k::IqType::iq2_xxs;
+        const auto l = k::iq_tp_layout(H, I, cards, k::IqType::iq1_s, dn_t);
+        const int dn_k = l.dn_k(), inter_c = l.inter_c();
+        constexpr int kLiveRows = 5, kTileRows = 16;  // sparse expert with 11 empty rows (r >= n)
+        for (int card = 0; card < cards; ++card) {
+          const int hoff = l.h_off(card);
+          // Backing sc.h buffer: kLiveRows x dn_k bf16 elements = kLiveRows x (dn_k / 2) u32 words, sentinel-filled.
+          std::vector<uint32_t> hbuf(static_cast<size_t>(kLiveRows) * (dn_k / 2), 0xdeadbeefu);
+          std::vector<float> src_h(static_cast<size_t>(kLiveRows) * inter_c);
+          for (float &v : src_h) v = bf16_round(nd(rng));
+
+          // Mirror gate_up fused epilogue: 128-col tiles writing 64-byte records at hoff + tile_col0 + g * 32,
+          // and tile 0 zeroing pad columns iq_pad_column(z, hoff, inter_c).
+          const int tiles = (inter_c + 127) / 128;
+          for (int tile = 0; tile < tiles; ++tile) {
+            const int tile_col0 = tile * 128;
+            const int tile_groups = std::min(128, inter_c - tile_col0) / 32;
+            for (int r = 0; r < kLiveRows; ++r) {
+              uint32_t *dst_row = hbuf.data() + (static_cast<size_t>(r) * dn_k + hoff + tile_col0) / 2;
+              for (int g = 0; g < tile_groups; ++g) {
+                int8_t q[32];
+                float d = 0.f;
+                k::iqk::iq_quant32_host(src_h.data() + static_cast<size_t>(r) * inter_c + tile_col0 + g * 32, dn_il, q, d);
+                uint32_t rec[k::iqk::kInt8HRecordU32];
+                k::iqk::iq_h_record_pack_host(q, d, rec);
+                std::memcpy(dst_row + static_cast<size_t>(g) * k::iqk::kInt8HRecordU32, rec, k::iqk::kInt8HRecordBytes);
+              }
+            }
+            if (l.h_pad > 0 && tile == 0) {
+              for (int r = 0; r < kLiveRows; ++r)
+                for (int z = 0; z < l.h_pad; z += 32) {
+                  const int col = k::iqk::iq_pad_column(z, hoff, inter_c);
+                  std::memset(hbuf.data() + (static_cast<size_t>(r) * dn_k + col) / 2, 0, k::iqk::kInt8HRecordBytes);
+                }
+            }
+          }
+
+          // Verify all pad columns are exact zero (required by test_moe_iq_ds.cpp).
+          for (int r = 0; r < kLiveRows; ++r) {
+            for (int z = 0; z < l.h_pad; z += 32) {
+              const int col = k::iqk::iq_pad_column(z, hoff, inter_c);
+              const uint32_t *p = hbuf.data() + (static_cast<size_t>(r) * dn_k + col) / 2;
+              for (int w = 0; w < k::iqk::kInt8HRecordU32; ++w) rec_ok &= (p[w] == 0u);
+            }
+          }
+
+          // Mirror down iq_dp_stage over every SB and every row 0..15 (checking live unpack + r>=n zeroing).
+          const int k_lo = l.h_pad > 0 ? hoff : 0, k_hi = k_lo + inter_c;
+          for (int sb = 0; sb < l.dn_nb(); ++sb) {
+            const auto ch = k::iqk::iq_sb_live_chunks(sb, k_lo, k_hi);
+            if (!ch.any()) continue;
+            for (int r = 0; r < kTileRows; ++r) {
+              for (int jc = ch.lo; jc < ch.hi; ++jc) {
+                int8_t got_q[32] = {};
+                float got_d = 0.f;
+                if (r < kLiveRows) {
+                  const uint32_t *src_rec = hbuf.data() + (static_cast<size_t>(r) * dn_k + sb * 256 + jc * 32) / 2;
+                  k::iqk::iq_h_record_unpack_host(src_rec, got_q, got_d);
+                  int8_t ref_q[32];
+                  float ref_d = 0.f;
+                  const int col_local = sb * 256 + jc * 32 - hoff;
+                  k::iqk::iq_quant32_host(src_h.data() + static_cast<size_t>(r) * inter_c + col_local, dn_il, ref_q, ref_d);
+                  rec_ok &= (std::memcmp(got_q, ref_q, 32) == 0 && std::memcmp(&got_d, &ref_d, 4) == 0);
+                } else {
+                  for (int i = 0; i < 32; ++i) rec_ok &= (got_q[i] == 0);
+                  rec_ok &= (got_d == 0.f);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    CHECK(rec_ok, "Fused SwiGLU->INT8+scale 64B sc.h record bit-exact round-trip (TP2/4/8, IL=false/true), pad & r>=n zeroing");
   }
 }
 
@@ -527,6 +659,7 @@ int main(int argc, char **argv) {
   if (argc > 1 && std::string(argv[1]) == "--golden-moe") return run_golden_moe();
   check_iq1s();
   check_decode();
+  check_p5c_moe_rows_int8();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
   {
     const auto m = k::iq_tp_layout(H, I, 2, k::IqType::iq1_m, k::IqType::iq1_m);

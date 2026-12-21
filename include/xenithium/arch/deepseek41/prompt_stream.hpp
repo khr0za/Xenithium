@@ -57,6 +57,7 @@ struct PrefillBatchLayout {
   size_t total_bytes = 0;
   size_t qr_off = 0, win_off = 0, ya_off = 0;
   size_t yx_off = 0, yiq_off = 0;
+  size_t idx_cnt_off = 0, idx_score_off = 0, idx_score_bytes = 0;
   size_t yq_off = 0, ol_off = 0, oa_off = 0;
   size_t eng_kv_off = 0, eng_emb_off = 0;
 };
@@ -70,6 +71,7 @@ struct PrefillBatchSpec {
   int idx_x_max = 1056; // max csa_index_x_rows (512 + 512 + 32)
   int idx_heads = 32;
   int idx_dim = 128;
+  int idx_score_cols = 16384;  // direct-selection score table columns per row (<= kCsaDirectMax)
   int eng_kv_n = 25600; // (4 + 1) * 5120
   int eng_emb = 6144;
   bool has_engram = true;
@@ -91,11 +93,16 @@ inline PrefillBatchLayout plan_prefill_batch(int csa_rows, int eng_rows, const P
     // Prep phase: ya lives past qr + win.
     L.ya_off = base;
     const size_t prep_end = base + prefill_align256(R * static_cast<size_t>(sp.q_rank + sp.lat) * 4u);
-    // Index phase: yx + yiq live past qr + win (ya is dead).
+    // Index phase: yx + yiq + batched score table live past qr + win (ya is dead).
     L.yx_off = base;
     const size_t yx_end = base + prefill_align256(R * static_cast<size_t>(sp.idx_x_max) * 4u);
     L.yiq_off = yx_end;
-    const size_t idx_end = yx_end + prefill_align256(R * static_cast<size_t>(sp.idx_heads * sp.idx_dim) * 4u);
+    const size_t yiq_end = yx_end + prefill_align256(R * static_cast<size_t>(sp.idx_heads * sp.idx_dim) * 4u);
+    L.idx_cnt_off = yiq_end;
+    const size_t cnt_end = yiq_end + prefill_align256(R * sizeof(int32_t));
+    L.idx_score_off = cnt_end;
+    const size_t score_cols = sp.idx_score_cols > 0 ? static_cast<size_t>(sp.idx_score_cols) : 0u;
+    const size_t idx_end = cnt_end + prefill_align256(R * score_cols * sizeof(uint32_t));
     // Decode phase: yq + ol live past qr + win; after attention, qr + win + yq are dead so oa reuses offset 0.
     L.yq_off = base;
     const size_t yq_end = base + prefill_align256(R * static_cast<size_t>(sp.hq * sp.lat) * 4u);
@@ -112,10 +119,26 @@ inline PrefillBatchLayout plan_prefill_batch(int csa_rows, int eng_rows, const P
     L.eng_kv_off = 0;
     const size_t kv_end = prefill_align256(Re * static_cast<size_t>(sp.eng_kv_n) * 4u);
     L.eng_emb_off = kv_end;
-    eng_peak = sp.staged_engram ? kv_end : kv_end + prefill_align256(Re * static_cast<size_t>(sp.eng_emb) * 2u);
+    // Always reserve eng_emb so GPU IQ4_NL decode writes decoded BF16 rows into the slab.
+    eng_peak = kv_end + prefill_align256(Re * static_cast<size_t>(sp.eng_emb) * 2u);
   }
   L.total_bytes = std::max(csa_peak, eng_peak);
+  if (L.csa_rows > 0 && L.total_bytes > L.idx_score_off) L.idx_score_bytes = L.total_bytes - L.idx_score_off;
   return L;
+}
+
+// PP2 prompt pipeline microbatch sizing: 512 rows for prompts <= 4,096 tokens (cuts the 2-stage
+// bubble from 50% down to 20% on 2K prompts), and 1,024-row groups for longer prompts (16K).
+inline constexpr int kPp2ShortMicrobatch = 512;
+inline constexpr int kPp2ShortMaxTokens = 4096;
+inline constexpr int kPp2LongMicrobatch = 1024;
+
+inline constexpr int pp2_prompt_microbatch(int n, int group_rows, int step_cap = 32) {
+  if (group_rows <= 0) return 0;
+  const int target = n <= kPp2ShortMaxTokens ? kPp2ShortMicrobatch : kPp2LongMicrobatch;
+  const int cap = std::min(group_rows, target);
+  if (step_cap > 0 && cap >= step_cap) return (cap / step_cap) * step_cap;
+  return cap;
 }
 
 // Pick the largest batched CSA and Engram chunk sizes (multiples of `step`, capped at 1,024 and `group_rows`)

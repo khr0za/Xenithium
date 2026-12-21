@@ -23,11 +23,13 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/arch/deepseek41/engram_table.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/kernels/attention/csa_ref.hpp"
 #include "xenithium/kernels/embed/engram_ref.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/mhc_ref.hpp"
+#include "xenithium/kernels/tile/iq_tile.hpp"
 
 namespace k = xenithium::kernels;
 namespace ds = xenithium::arch::deepseek41;
@@ -91,19 +93,24 @@ void test_csa_batch_layout() {
     const size_t ya_sz = ds::prefill_align256(R * (sp.q_rank + sp.lat) * 4u);
     const size_t yx_sz = ds::prefill_align256(R * sp.idx_x_max * 4u);
     const size_t yiq_sz = ds::prefill_align256(R * sp.idx_heads * sp.idx_dim * 4u);
+    const size_t idx_cnt_sz = ds::prefill_align256(R * sizeof(int32_t));
+    const size_t idx_score_sz = ds::prefill_align256(R * static_cast<size_t>(sp.idx_score_cols) * sizeof(uint32_t));
     const size_t yq_sz = ds::prefill_align256(R * sp.hq * sp.lat * 4u);
     const size_t ol_sz = ds::prefill_align256(R * sp.hq * sp.lat * 2u);
     const size_t oa_sz = ds::prefill_align256(R * hgn * sp.o_rank * 2u);
     const size_t eng_kv_sz = ds::prefill_align256(Re * sp.eng_kv_n * 4u);
+    const size_t eng_emb_sz = ds::prefill_align256(Re * sp.eng_emb * 2u);
 
     bool ok = L.csa_rows == 1024 && L.eng_rows == 1024 && L.total_bytes <= (512ull << 20);
+    ok &= L.idx_score_bytes >= idx_score_sz;
     ok &= ranges_disjoint({{L.qr_off, L.qr_off + qr_sz}, {L.win_off, L.win_off + win_sz}, {L.ya_off, L.ya_off + ya_sz}}, L.total_bytes);
     ok &= ranges_disjoint({{L.qr_off, L.qr_off + qr_sz}, {L.win_off, L.win_off + win_sz}, {L.yx_off, L.yx_off + yx_sz},
-                           {L.yiq_off, L.yiq_off + yiq_sz}}, L.total_bytes);
+                           {L.yiq_off, L.yiq_off + yiq_sz}, {L.idx_cnt_off, L.idx_cnt_off + idx_cnt_sz},
+                           {L.idx_score_off, L.idx_score_off + idx_score_sz}}, L.total_bytes);
     ok &= ranges_disjoint({{L.qr_off, L.qr_off + qr_sz}, {L.win_off, L.win_off + win_sz}, {L.yq_off, L.yq_off + yq_sz},
                            {L.ol_off, L.ol_off + ol_sz}}, L.total_bytes);
     ok &= ranges_disjoint({{L.ol_off, L.ol_off + ol_sz}, {L.oa_off, L.oa_off + oa_sz}}, L.total_bytes);
-    ok &= ranges_disjoint({{L.eng_kv_off, L.eng_kv_off + eng_kv_sz}}, L.total_bytes);
+    ok &= ranges_disjoint({{L.eng_kv_off, L.eng_kv_off + eng_kv_sz}, {L.eng_emb_off, L.eng_emb_off + eng_emb_sz}}, L.total_bytes);
     expect(ok, "CSA+Engram 1024-row slab layout & phase disjointness TP" + std::to_string(cards) +
                    " (csa=" + std::to_string(L.csa_rows) + " eng=" + std::to_string(L.eng_rows) +
                    " bytes=" + std::to_string(L.total_bytes >> 20) + "MiB)");
@@ -1255,6 +1262,395 @@ void test_lm_head_screening_parity() {
   }
 }
 
+// ========================================================================================================
+// 6. P5-C prefill-10k parity: PP2 microbatching, multi-row shared-KV CSA, GPU IQ4_NL Engram, W8A8 Woa
+// ========================================================================================================
+
+// Host mirror of model_group.cpp::csa_attn_online_impl<RB> (4 or 8 Q rows/WG sharing 64-key KV tiles).
+template <int RB>
+void csa_attn_multirow_mirror(int B, int pos0, int ratio, int hq, const float *yq, const float *win_ring,
+                              const float *win_batch, const float *kv_lat, const int32_t *sel_ids,
+                              const int32_t *sel_n, int top_k, const float *sinks, const float *rope, float *ol_out) {
+  constexpr int kRing = 160;
+  constexpr int kTile = 64;
+  constexpr int kQR = RB * 4;
+  const float scale = 1.f / std::sqrt(static_cast<float>(k::kCsaLat));
+  const int qgroups = (B + kQR - 1) / kQR;
+  for (int qg = 0; qg < qgroups; ++qg) {
+    const int r0 = qg * kQR;
+    const int q_live = std::min(kQR, B - r0);
+    const int p0 = pos0 + r0;
+    const bool comp = kv_lat != nullptr && sel_ids != nullptr && sel_n != nullptr;
+
+    std::vector<std::array<float, k::kCsaLat>> qv(static_cast<size_t>(q_live * hq));
+    std::vector<float> M_acc(static_cast<size_t>(q_live * hq));
+    std::vector<float> L_acc(static_cast<size_t>(q_live * hq), 1.f);
+    std::vector<std::array<float, k::kCsaLat>> o_acc(static_cast<size_t>(q_live * hq));
+    for (int q = 0; q < q_live; ++q) {
+      const float *cs = rope + static_cast<size_t>(p0 + q) * k::kCsaRot;
+      for (int h = 0; h < hq; ++h) {
+        auto &qv_cur = qv[static_cast<size_t>(q * hq + h)];
+        std::memcpy(qv_cur.data(), yq + (static_cast<size_t>(r0 + q) * hq + h) * k::kCsaLat, sizeof(qv_cur));
+        apply_rope_tail(qv_cur.data(), cs, false);
+        for (float &x : qv_cur) x = bf16_round(x);
+        M_acc[static_cast<size_t>(q * hq + h)] = sinks[h];
+        o_acc[static_cast<size_t>(q * hq + h)].fill(0.f);
+      }
+    }
+
+    auto process_tile = [&](int nt, const std::array<const float *, kTile> &kptrs, const std::array<uint32_t, kTile> &masks) {
+      for (int q = 0; q < q_live; ++q) {
+        const uint32_t qbit = 1u << static_cast<uint32_t>(q);
+        for (int h = 0; h < hq; ++h) {
+          const auto &qv_cur = qv[static_cast<size_t>(q * hq + h)];
+          std::array<float, kTile> srow;
+          srow.fill(-std::numeric_limits<float>::infinity());
+          float Mh = -std::numeric_limits<float>::infinity();
+          for (int ki = 0; ki < nt; ++ki) {
+            if ((masks[static_cast<size_t>(ki)] & qbit) == 0u) continue;
+            float dot = 0.f;
+            for (int d = 0; d < k::kCsaLat; ++d) dot += qv_cur[static_cast<size_t>(d)] * kptrs[static_cast<size_t>(ki)][d];
+            srow[static_cast<size_t>(ki)] = dot * scale;
+            Mh = std::max(Mh, srow[static_cast<size_t>(ki)]);
+          }
+          float &M = M_acc[static_cast<size_t>(q * hq + h)];
+          float &L = L_acc[static_cast<size_t>(q * hq + h)];
+          const float M_new = std::max(M, Mh);
+          const float alpha = std::exp(M - M_new);
+          float l_tile = 0.f;
+          std::array<float, kTile> ph{}, pl{};
+          for (int ki = 0; ki < nt; ++ki) {
+            if ((masks[static_cast<size_t>(ki)] & qbit) == 0u) continue;
+            const float pe = std::exp(srow[static_cast<size_t>(ki)] - M_new);
+            l_tile += pe;
+            const float hi = bf16_round(pe);
+            ph[static_cast<size_t>(ki)] = hi;
+            pl[static_cast<size_t>(ki)] = bf16_round(pe - hi);
+          }
+          L = L * alpha + l_tile;
+          M = M_new;
+          auto &o = o_acc[static_cast<size_t>(q * hq + h)];
+          for (int d = 0; d < k::kCsaLat; ++d) {
+            float acc = o[static_cast<size_t>(d)] * alpha;
+            for (int ki = 0; ki < nt; ++ki) {
+              const float kv = kptrs[static_cast<size_t>(ki)][d];
+              acc += ph[static_cast<size_t>(ki)] * kv + pl[static_cast<size_t>(ki)] * kv;
+            }
+            o[static_cast<size_t>(d)] = acc;
+          }
+        }
+      }
+    };
+
+    // Zone A: union causal sliding window [w_lo, w_hi].
+    const int w_lo = std::max(0, p0 + 1 - k::kCsaWin);
+    const int w_hi = p0 + q_live - 1;
+    const int nw_u = w_hi - w_lo + 1;
+    for (int wt0 = 0; wt0 < nw_u; wt0 += kTile) {
+      const int nt = std::min(kTile, nw_u - wt0);
+      std::array<const float *, kTile> kptrs{};
+      std::array<uint32_t, kTile> masks{};
+      for (int ki = 0; ki < kTile; ++ki) {
+        const int pk = w_lo + wt0 + std::min(ki, nt - 1);
+        kptrs[static_cast<size_t>(ki)] =
+            pk >= pos0 ? (win_batch + static_cast<size_t>(pk - pos0) * k::kCsaLat)
+                       : (win_ring + static_cast<size_t>(pk % kRing) * k::kCsaLat);
+        uint32_t m = 0u;
+        if (ki < nt) {
+          for (int q = 0; q < q_live; ++q) {
+            const int pq = p0 + q;
+            if (pk <= pq && pq - pk < k::kCsaWin) m |= (1u << static_cast<uint32_t>(q));
+          }
+        }
+        masks[static_cast<size_t>(ki)] = m;
+      }
+      process_tile(nt, kptrs, masks);
+    }
+
+    // Zone B: compressed KV (fast prefix path or q_live-way sorted union merge).
+    if (comp) {
+      const bool prefix_fast = ratio > 0 && (p0 + q_live) / ratio <= top_k;
+      if (prefix_fast) {
+        int max_nv = 0;
+        for (int q = 0; q < q_live; ++q) max_nv = std::max(max_nv, sel_n[r0 + q]);
+        for (int ct0 = 0; ct0 < max_nv; ct0 += kTile) {
+          const int nt = std::min(kTile, max_nv - ct0);
+          std::array<const float *, kTile> kptrs{};
+          std::array<uint32_t, kTile> masks{};
+          for (int ki = 0; ki < kTile; ++ki) {
+            const int id = ct0 + std::min(ki, nt - 1);
+            kptrs[static_cast<size_t>(ki)] = kv_lat + static_cast<size_t>(id) * k::kCsaLat;
+            uint32_t m = 0u;
+            if (ki < nt) {
+              for (int q = 0; q < q_live; ++q)
+                if (id < sel_n[r0 + q]) m |= (1u << static_cast<uint32_t>(q));
+            }
+            masks[static_cast<size_t>(ki)] = m;
+          }
+          process_tile(nt, kptrs, masks);
+        }
+      } else {
+        std::array<int, kQR> cur{}, end{}, head_id{};
+        for (int q = 0; q < q_live; ++q) {
+          cur[static_cast<size_t>(q)] = 0;
+          end[static_cast<size_t>(q)] = sel_n[r0 + q];
+          head_id[static_cast<size_t>(q)] = cur[static_cast<size_t>(q)] < end[static_cast<size_t>(q)]
+                                                ? sel_ids[static_cast<size_t>(r0 + q) * top_k]
+                                                : 0x7fffffff;
+        }
+        for (;;) {
+          std::array<const float *, kTile> kptrs{};
+          std::array<uint32_t, kTile> masks{};
+          int nt = 0;
+          const float *last_ptr = kv_lat;
+          for (; nt < kTile; ++nt) {
+            int best = 0x7fffffff;
+            for (int q = 0; q < q_live; ++q) best = std::min(best, head_id[static_cast<size_t>(q)]);
+            if (best == 0x7fffffff) break;
+            uint32_t m = 0u;
+            for (int q = 0; q < q_live; ++q) {
+              if (head_id[static_cast<size_t>(q)] == best) {
+                m |= (1u << static_cast<uint32_t>(q));
+                ++cur[static_cast<size_t>(q)];
+                head_id[static_cast<size_t>(q)] =
+                    cur[static_cast<size_t>(q)] < end[static_cast<size_t>(q)]
+                        ? sel_ids[static_cast<size_t>(r0 + q) * top_k + cur[static_cast<size_t>(q)]]
+                        : 0x7fffffff;
+              }
+            }
+            last_ptr = kv_lat + static_cast<size_t>(best) * k::kCsaLat;
+            kptrs[static_cast<size_t>(nt)] = last_ptr;
+            masks[static_cast<size_t>(nt)] = m;
+          }
+          if (nt == 0) break;
+          for (int ki = nt; ki < kTile; ++ki) {
+            kptrs[static_cast<size_t>(ki)] = last_ptr;
+            masks[static_cast<size_t>(ki)] = 0u;
+          }
+          process_tile(nt, kptrs, masks);
+        }
+      }
+    }
+
+    for (int q = 0; q < q_live; ++q) {
+      const float *cs = rope + static_cast<size_t>(p0 + q) * k::kCsaRot;
+      for (int h = 0; h < hq; ++h) {
+        auto o = o_acc[static_cast<size_t>(q * hq + h)];
+        const float invL = 1.f / L_acc[static_cast<size_t>(q * hq + h)];
+        for (float &x : o) x *= invL;
+        apply_rope_tail(o.data(), cs, true);
+        float *dst = ol_out + (static_cast<size_t>(r0 + q) * hq + h) * k::kCsaLat;
+        for (int d = 0; d < k::kCsaLat; ++d) dst[d] = bf16_round(o[static_cast<size_t>(d)]);
+      }
+    }
+  }
+}
+
+void test_p5c_prefill_10k_parity() {
+  // 6a. PP2 microbatch sizing: 512 rows for n <= 4096 (20% bubble on 2K), 1024 rows for 16K.
+  {
+    bool ok = true;
+    ok &= ds::pp2_prompt_microbatch(2048, 1024, 32) == 512;
+    ok &= ds::pp2_prompt_microbatch(4096, 1024, 32) == 512;
+    ok &= ds::pp2_prompt_microbatch(4097, 1024, 32) == 1024;
+    ok &= ds::pp2_prompt_microbatch(16384, 1024, 32) == 1024;
+    ok &= ds::pp2_prompt_microbatch(2048, 256, 32) == 256;
+    ok &= ds::pp2_prompt_microbatch(2048, 500, 32) == 480;
+    ok &= ds::pp2_prompt_microbatch(128, 1024, 32) == 512;
+    ok &= ds::pp2_prompt_microbatch(2048, 0, 32) == 0;
+    expect(ok, "PP2 prompt microbatch sizing: 512 for n<=4096, 1024 for 16K, clamped & 32-aligned");
+  }
+
+  std::mt19937 rng(50100);
+  std::normal_distribution<float> nd(0.f, 0.25f);
+
+  // 6b. Multi-row shared 64-key KV CSA online attention (RB=1 4 Q/WG & RB=2 8 Q/WG) across Zone A + Zone B prefix/sparse.
+  {
+    constexpr int kRing = 160, kHq = 8, kTopK = 64, kRatio = 2;
+    const auto rope_cfg = k::csa_rope_plain(10000.f);
+    std::vector<float> rope(3072u * k::kCsaRot);
+    for (int p = 0; p < 3072; ++p)
+      k::csa_rope_cs(rope_cfg, p, rope.data() + static_cast<size_t>(p) * k::kCsaRot,
+                     rope.data() + static_cast<size_t>(p) * k::kCsaRot + k::kCsaRot / 2);
+
+    // Cases cover: (0, 13) prefix + tail, (125, 19) window wrap + prefix, (120, 20) prefix->sparse boundary (nv crosses kTopK=64),
+    // and (2050, 35) sparse Zone B with overlapping + disjoint sorted selections.
+    for (auto [pos0, B] : std::vector<std::pair<int, int>>{{0, 13}, {125, 19}, {120, 20}, {2050, 35}}) {
+      const int kv_rows = (pos0 + B) / kRatio + 16;
+      std::vector<float> win_ring(static_cast<size_t>(kRing) * k::kCsaLat);
+      std::vector<float> win_batch(static_cast<size_t>(B) * k::kCsaLat);
+      std::vector<float> kv_lat(static_cast<size_t>(kv_rows) * k::kCsaLat);
+      std::vector<float> yq(static_cast<size_t>(B) * kHq * k::kCsaLat);
+      std::vector<float> sinks(kHq);
+      for (float &v : win_ring) v = bf16_round(nd(rng));
+      for (float &v : win_batch) v = bf16_round(nd(rng));
+      for (float &v : kv_lat) v = bf16_round(nd(rng));
+      for (float &v : yq) v = nd(rng);
+      for (float &v : sinks) v = nd(rng);
+
+      std::vector<int32_t> sel_ids(static_cast<size_t>(B) * kTopK, 0), sel_n(static_cast<size_t>(B), 0);
+      for (int r = 0; r < B; ++r) {
+        const int nv = (pos0 + r + 1) / kRatio;
+        const int ns = std::min(nv, kTopK);
+        sel_n[static_cast<size_t>(r)] = ns;
+        if (nv <= kTopK) {
+          for (int i = 0; i < ns; ++i) sel_ids[static_cast<size_t>(r) * kTopK + i] = i;
+        } else {
+          // Strictly ascending IDs: mix shared keys + row-specific disjoint keys (row 3 empty/disjoint test via shifted stride).
+          std::vector<int32_t> pool;
+          pool.reserve(static_cast<size_t>(ns));
+          const int base = (r % 8 == 7) ? std::max(0, nv - ns) : (r % 3) * 10;
+          for (int i = 0; i < ns; ++i) pool.push_back(std::min(nv - 1, base + i * ((r % 8 == 7) ? 1 : 3)));
+          std::sort(pool.begin(), pool.end());
+          pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+          sel_n[static_cast<size_t>(r)] = static_cast<int32_t>(pool.size());
+          for (size_t i = 0; i < pool.size(); ++i) sel_ids[static_cast<size_t>(r) * kTopK + i] = pool[i];
+        }
+      }
+
+      std::vector<float> ol_ref(static_cast<size_t>(B) * kHq * k::kCsaLat);
+      std::vector<float> ol_rb1(ol_ref.size()), ol_rb2(ol_ref.size());
+      csa_attn_online_mirror(B, pos0, kHq, yq.data(), win_ring.data(), win_batch.data(), kv_lat.data(),
+                             sel_ids.data(), sel_n.data(), kTopK, sinks.data(), rope.data(), ol_ref.data());
+      csa_attn_multirow_mirror<1>(B, pos0, kRatio, kHq, yq.data(), win_ring.data(), win_batch.data(), kv_lat.data(),
+                                  sel_ids.data(), sel_n.data(), kTopK, sinks.data(), rope.data(), ol_rb1.data());
+      csa_attn_multirow_mirror<2>(B, pos0, kRatio, kHq, yq.data(), win_ring.data(), win_batch.data(), kv_lat.data(),
+                                  sel_ids.data(), sel_n.data(), kTopK, sinks.data(), rope.data(), ol_rb2.data());
+      double err1 = 0.0, err2 = 0.0;
+      bool finite = true;
+      for (size_t i = 0; i < ol_ref.size(); ++i) {
+        finite &= std::isfinite(ol_rb1[i]) && std::isfinite(ol_rb2[i]);
+        err1 = std::max(err1, std::fabs(static_cast<double>(ol_rb1[i]) - ol_ref[i]));
+        err2 = std::max(err2, std::fabs(static_cast<double>(ol_rb2[i]) - ol_ref[i]));
+      }
+      expect(finite && err1 <= 2e-2 && err2 <= 2e-2,
+             "CSA multi-row shared 64-key KV mirror RB=1/2 pos0=" + std::to_string(pos0) + " B=" + std::to_string(B) +
+                 " (err4=" + std::to_string(err1) + " err8=" + std::to_string(err2) + ")");
+    }
+  }
+
+  // 6c. GPU IQ4_NL Engram decode (w0[32 u32] + w1[4 u32] split) bit-exact vs ds::engram_decode_row_bf16.
+  {
+    constexpr int kRows = 64;
+    bool bit_exact = true;
+    for (int r = 0; r < kRows; ++r) {
+      std::array<uint8_t, ds::kEngramRowBytes> raw{};
+      for (uint8_t &b : raw) b = static_cast<uint8_t>(rng() & 0xffu);
+      // Force valid finite fp16 scales (positive, negative, subnormal, zero) across all 8 blocks.
+      for (int blk = 0; blk < 8; ++blk) {
+        const uint16_t dh = (r == 0 && blk == 7) ? 0x0000u : static_cast<uint16_t>((blk & 1 ? 0x8000u : 0x0000u) | (0x2c00u + (rng() & 0x0fffu)));
+        std::memcpy(raw.data() + blk * 18, &dh, 2);
+      }
+      std::array<uint16_t, ds::kEngramHeadDim> ref{}, got{};
+      ds::engram_decode_row_bf16(raw.data(), ref.data());
+
+      // Exact mirror of engram_decode_iq4nl_esimd: 32 u32 w0 ([0..127]) + 4 u32 w1 ([128..143]).
+      std::array<uint32_t, 32> w0{};
+      std::array<uint32_t, 4> w1{};
+      std::memcpy(w0.data(), raw.data(), 128);
+      std::memcpy(w1.data(), raw.data() + 128, 16);
+      const auto *w0_u16 = reinterpret_cast<const uint16_t *>(w0.data());
+      const auto *w0_u8 = reinterpret_cast<const uint8_t *>(w0.data());
+      const auto *w1_u8 = reinterpret_cast<const uint8_t *>(w1.data());
+      for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) {
+        const uint16_t dh_bits = w0_u16[b * 9];
+        _Float16 dh_f16;
+        std::memcpy(&dh_f16, &dh_bits, 2);
+        const float d = static_cast<float>(dh_f16);
+        const uint8_t *qs = b < 7 ? (w0_u8 + b * 18 + 2) : w1_u8;
+        for (int j = 0; j < 16; ++j) {
+          got[static_cast<size_t>(b * 32 + j)] = bf16_u16(static_cast<float>(k::iq::kvalues_iq4nl[qs[j] & 15u]) * d);
+          got[static_cast<size_t>(b * 32 + j + 16)] = bf16_u16(static_cast<float>(k::iq::kvalues_iq4nl[qs[j] >> 4]) * d);
+        }
+      }
+      bit_exact &= (std::memcmp(ref.data(), got.data(), sizeof(ref)) == 0);
+    }
+    expect(bit_exact, "GPU IQ4_NL Engram decode (w0+w1 144 B layout) bit-exact vs engram_decode_row_bf16 (64 rows)");
+  }
+
+  // 6d. W8A8 block-diagonal csa_woa_batch_esimd mirror (to_s8_operand + s8 DPAS + 128-k group scales) on hgn=2,4.
+  {
+    constexpr int kB = 64, kK = 256, kN = 64;
+    for (int hgn : {2, 4}) {
+      std::vector<float> ol(static_cast<size_t>(kB) * hgn * kK);
+      for (float &v : ol) v = bf16_round(nd(rng));
+      std::vector<int8_t> codes(static_cast<size_t>(hgn * kN) * kK);
+      std::vector<float> wscale(static_cast<size_t>(hgn * kN));
+      for (int8_t &c : codes) c = static_cast<int8_t>((rng() % 255) - 127);
+      for (float &s : wscale) s = 0.01f * (1.f + static_cast<float>(rng() % 10));
+      std::vector<int8_t> packed(k::dense_packed_elems(hgn * kN, kK));
+      k::pack_dense_i8(codes.data(), hgn * kN, kK, packed.data());
+
+      const int ntiles = (hgn * kN) / 16, tpg = kN / 16, groups = kK / 128;
+      std::vector<float> got(static_cast<size_t>(kB) * hgn * kN, 0.f);
+      for (int g = 0; g < hgn; ++g) {
+        // Quantize group g rows [kB][kK] per 128-k group (matching pf_a8_quantize).
+        std::vector<int8_t> aq(static_cast<size_t>(kB) * kK);
+        std::vector<float> as(static_cast<size_t>(groups) * kB);
+        for (int r = 0; r < kB; ++r) {
+          const float *xr = ol.data() + (static_cast<size_t>(r) * hgn + g) * kK;
+          for (int gk = 0; gk < groups; ++gk) {
+            float amax = 0.f;
+            for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(xr[gk * 128 + i]));
+            const float sc = amax / 127.f;
+            const float inv = amax > 0.f ? 127.f / amax : 0.f;
+            as[static_cast<size_t>(gk) * kB + r] = sc;
+            for (int i = 0; i < 128; ++i)
+              aq[static_cast<size_t>(r) * kK + gk * 128 + i] = static_cast<int8_t>(std::clamp(std::nearbyint(xr[gk * 128 + i] * inv), -127.f, 127.f));
+          }
+        }
+        // Mirror DsPfCsaWoaA8K: to_s8_operand + s8 x s8 -> s32 DPAS + group scale fold.
+        for (int tg = 0; tg < tpg; ++tg) {
+          const int t = g * tpg + tg;
+          for (int r = 0; r < kB; ++r) {
+            std::array<float, 16> acc{};
+            for (int gk = 0; gk < groups; ++gk) {
+              const size_t blk = (static_cast<size_t>(gk) * ntiles + t) * (k::kDenseCalls * k::kDenseCallElems);
+              std::array<int32_t, 16> ai{};
+              for (int j = 0; j < 4; ++j) {
+                std::array<uint16_t, 256> raw{}, b16{};
+                std::memcpy(raw.data(), packed.data() + blk + static_cast<size_t>(j) * 512, 512);
+                for (int k4 = 0; k4 < 8; ++k4)
+                  for (int h = 0; h < 2; ++h)
+                    for (int lane = 0; lane < 16; ++lane)
+                      b16[static_cast<size_t>(k4 * 32 + lane * 2 + h)] = raw[static_cast<size_t>((2 * k4 + h) * 16 + lane)];
+                const auto *b8 = reinterpret_cast<const int8_t *>(b16.data());
+                for (int k4 = 0; k4 < 8; ++k4)
+                  for (int lane = 0; lane < 16; ++lane)
+                    for (int b = 0; b < 4; ++b)
+                      ai[static_cast<size_t>(lane)] +=
+                          static_cast<int32_t>(aq[static_cast<size_t>(r) * kK + gk * 128 + j * 32 + k4 * 4 + b]) *
+                          static_cast<int32_t>(b8[(k4 * 16 + lane) * 4 + b]);
+              }
+              const float sg = as[static_cast<size_t>(gk) * kB + r];
+              for (int lane = 0; lane < 16; ++lane) acc[static_cast<size_t>(lane)] += static_cast<float>(ai[static_cast<size_t>(lane)]) * sg;
+            }
+            for (int lane = 0; lane < 16; ++lane)
+              got[(static_cast<size_t>(r) * hgn + g) * kN + tg * 16 + lane] =
+                  bf16_round(acc[static_cast<size_t>(lane)] * wscale[static_cast<size_t>(t * 16 + lane)]);
+          }
+        }
+      }
+      double max_rel = 0.0;
+      for (int g = 0; g < hgn; ++g) {
+        std::vector<float> xg(static_cast<size_t>(kB) * kK);
+        for (int r = 0; r < kB; ++r)
+          std::memcpy(xg.data() + static_cast<size_t>(r) * kK, ol.data() + (static_cast<size_t>(r) * hgn + g) * kK, kK * sizeof(float));
+        std::vector<double> ref(static_cast<size_t>(kB) * kN);
+        k::dense_ref_i8(xg.data(), codes.data() + static_cast<size_t>(g * kN) * kK, wscale.data() + g * kN, kB, kN, kK, ref.data());
+        for (int r = 0; r < kB; ++r)
+          for (int c = 0; c < kN; ++c) {
+            const double w = ref[static_cast<size_t>(r) * kN + c];
+            const double d = std::fabs(static_cast<double>(got[(static_cast<size_t>(r) * hgn + g) * kN + c]) - w);
+            max_rel = std::max(max_rel, d / std::max(1.0, std::fabs(w)));
+          }
+      }
+      expect(max_rel <= 3e-2, "CSA W8A8 block-diagonal Woa mirror parity hgn=" + std::to_string(hgn) +
+                                  " (max_rel=" + std::to_string(max_rel) + ")");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1264,6 +1660,7 @@ int main() {
   test_mhc_prefill_br32_br64();
   test_prompt_stream_env_and_layer20_skip();
   test_lm_head_screening_parity();
+  test_p5c_prefill_10k_parity();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

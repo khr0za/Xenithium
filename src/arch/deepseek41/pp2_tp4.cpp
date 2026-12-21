@@ -3,6 +3,7 @@
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "head.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/util/env.hpp"
 #include "model_internal.hpp"
 
@@ -109,8 +110,9 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
       if (each) each(b.begin + i, rows);
     }, slot, last || all_heads);
   };
+  const int microbatch = pp2_prompt_microbatch(n, std::min(group_rows_, input.group_rows_), step_cap_);
   try {
-    pp2::prompt_pipeline(n, group_rows_, send, swap, consume);
+    pp2::prompt_pipeline(n, microbatch, send, swap, consume);
     if (const auto bits = input.check_queues(false))
       throw std::runtime_error("deepseek41 PP2 stage 0 wire error " + std::to_string(bits) + input.wire_captures());
   } catch (...) {
