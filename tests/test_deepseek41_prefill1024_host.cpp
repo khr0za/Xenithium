@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/arch/deepseek41/csa_kv_tier.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/kernels/attention/csa_ref.hpp"
@@ -1841,6 +1842,276 @@ void test_p5c_prefill_10k_parity() {
   }
 }
 
+void test_p7f_csa_kv_ram_tier() {
+  constexpr int64_t kGiB = int64_t{1} << 30;
+
+  // 7a. Auto-tiering budget & VRAM headroom math across short context (0 overhead), TP8, and PP2 x TP4.
+  {
+    bool ok = true;
+    // Short context stays 100% in VRAM (zero tiering, zero DDR4 shadow).
+    ds::CsaKvTierConfig c_short;
+    c_short.slots = 1;
+    c_short.context = 4096;
+    c_short.cards = 8;
+    const auto b_short = ds::csa_kv_tier_plan_budget(c_short);
+    ok &= !b_short.tiering && b_short.saved_vram_total == 0 && b_short.ram_shadow_total == 0;
+
+    // B=8 x 128K TP8 BF16: saves > 18 GiB across 8 cards with 2 NUMA replicas.
+    ds::CsaKvTierConfig c_tp8_8;
+    c_tp8_8.slots = 8;
+    c_tp8_8.context = 131072;
+    c_tp8_8.cards = 8;
+    const auto b_tp8_8 = ds::csa_kv_tier_plan_budget(c_tp8_8);
+    ok &= b_tp8_8.tiering && b_tp8_8.numa_replicas == 2 && b_tp8_8.full_vram_total == 25 * kGiB &&
+          b_tp8_8.saved_vram_total >= 18 * kGiB && b_tp8_8.saved_vram_total <= 20 * kGiB;
+
+    // B=16 x 128K TP8 BF16: saves ~36.875 GiB across 8 cards (50.0 GiB -> 13.125 GiB).
+    ds::CsaKvTierConfig c_tp8_16 = c_tp8_8;
+    c_tp8_16.slots = 16;
+    const auto b_tp8_16 = ds::csa_kv_tier_plan_budget(c_tp8_16);
+    ok &= b_tp8_16.tiering && b_tp8_16.full_vram_total == 50 * kGiB &&
+          b_tp8_16.saved_vram_total >= 36 * kGiB && b_tp8_16.saved_vram_total <= 38 * kGiB;
+
+    // B=16 x 128K PP2 x TP4 (Stage 0 r2=3 + Stage 1 r1=1): saves ~18.44 GiB combined; 256K saves ~38.44 GiB.
+    ds::CsaKvTierConfig c_pp0;
+    c_pp0.slots = 16;
+    c_pp0.context = 131072;
+    c_pp0.cards = 4;
+    c_pp0.r2_sources = 3;
+    c_pp0.r1_sources = 0;
+    ds::CsaKvTierConfig c_pp1 = c_pp0;
+    c_pp1.r2_sources = 0;
+    c_pp1.r1_sources = 1;
+    const auto b_pp0 = ds::csa_kv_tier_plan_budget(c_pp0);
+    const auto b_pp1 = ds::csa_kv_tier_plan_budget(c_pp1);
+    ok &= b_pp0.tiering && b_pp1.tiering && b_pp0.numa_replicas == 1 && b_pp1.numa_replicas == 1 &&
+          (b_pp0.saved_vram_total + b_pp1.saved_vram_total) >= 18 * kGiB;
+
+    c_pp0.context = 262144;
+    c_pp1.context = 262144;
+    const auto b_pp0_256 = ds::csa_kv_tier_plan_budget(c_pp0);
+    const auto b_pp1_256 = ds::csa_kv_tier_plan_budget(c_pp1);
+    ok &= (b_pp0_256.saved_vram_total + b_pp1_256.saved_vram_total) >= 36 * kGiB;
+    expect(ok, "P7-F CSA KV tier budget: 0-overhead short ctx, +18.4..38.4 GiB freed on B=8..16 TP8/PP2");
+  }
+
+  // 7b. Bit-exact emulated VRAM + DDR4 shadow + split ik/lat tables: eviction, zero-copy re-eviction,
+  //     CSA selection promotion, CoW share/unshare across cold pages, rewind-to-cold write, and atomic capacity guard.
+  {
+    constexpr int kSlots = 4;
+    constexpr int kSlotPages = 24;
+    constexpr int kTotalVids = kSlots * kSlotPages;  // 96
+    constexpr int kVramPages = 14;
+    constexpr int kPageWords = 8;  // compact deterministic stand-in for 64x512 lat / 64x128 ik words per page
+    ds::CsaKvTierTable tbl(kSlots, kSlotPages, kVramPages, kTotalVids, /*hw=*/12, /*lw=*/9);
+
+    std::vector<uint64_t> vram_lat(static_cast<size_t>(kVramPages) * kPageWords, 0);
+    std::vector<uint64_t> vram_ik(static_cast<size_t>(tbl.total_ik_pages()) * kPageWords, 0);
+    std::vector<uint64_t> ram_lat(static_cast<size_t>(tbl.ram_shadow_pages()) * kPageWords, 0);
+    // Golden all-VRAM reference per (slot, lp)
+    std::vector<uint64_t> gold_lat(static_cast<size_t>(kSlots * kSlotPages) * kPageWords, 0);
+    std::vector<uint64_t> gold_ik(static_cast<size_t>(kSlots * kSlotPages) * kPageWords, 0);
+
+    auto exec_plan = [&](const ds::CsaTierPlan &plan) {
+      // Strictly execute evicts BEFORE promotes (mirrors in-order copy-engine runtime).
+      for (const auto &ev : plan.evicts) {
+        if (ev.copy_lat_d2h) {
+          std::memcpy(ram_lat.data() + static_cast<size_t>(ev.dst_ram_slot) * kPageWords,
+                      vram_lat.data() + static_cast<size_t>(ev.src_lat_phys) * kPageWords,
+                      kPageWords * sizeof(uint64_t));
+        }
+        if (ev.copy_ik_d2d) {
+          std::memcpy(vram_ik.data() + static_cast<size_t>(ev.dst_ik_phys) * kPageWords,
+                      vram_ik.data() + static_cast<size_t>(ev.src_ik_phys) * kPageWords,
+                      kPageWords * sizeof(uint64_t));
+        }
+      }
+      for (const auto &pr : plan.promotes) {
+        if (pr.copy_lat_h2d) {
+          std::memcpy(vram_lat.data() + static_cast<size_t>(pr.dst_lat_phys) * kPageWords,
+                      ram_lat.data() + static_cast<size_t>(pr.src_ram_slot) * kPageWords,
+                      kPageWords * sizeof(uint64_t));
+        }
+        if (pr.restore_ik_d2d) {
+          std::memcpy(vram_ik.data() + static_cast<size_t>(pr.dst_lat_phys) * kPageWords,
+                      vram_ik.data() + static_cast<size_t>(pr.src_ik_phys) * kPageWords,
+                      kPageWords * sizeof(uint64_t));
+        }
+      }
+      for (const auto &cw : plan.cow_copies) {
+        const uint64_t *src_ptr = cw.src_lat_phys >= 0
+                                      ? (vram_lat.data() + static_cast<size_t>(cw.src_lat_phys) * kPageWords)
+                                      : (ram_lat.data() + static_cast<size_t>(cw.src_ram_slot) * kPageWords);
+        std::memcpy(vram_lat.data() + static_cast<size_t>(cw.dst_lat_phys) * kPageWords, src_ptr,
+                    kPageWords * sizeof(uint64_t));
+        std::memcpy(vram_ik.data() + static_cast<size_t>(cw.dst_ik_phys) * kPageWords,
+                    vram_ik.data() + static_cast<size_t>(cw.src_ik_phys) * kPageWords, kPageWords * sizeof(uint64_t));
+      }
+    };
+
+    auto write_page = [&](int slot, int lp, uint64_t tag) -> bool {
+      ds::CsaTierPlan plan;
+      if (!tbl.prepare_write(slot, static_cast<int64_t>(lp) * ds::kCsaTierPageRows, ds::kCsaTierPageRows, plan))
+        return false;
+      exec_plan(plan);
+      const int32_t phys_ik = tbl.ik_table()[static_cast<size_t>(slot) * kSlotPages + static_cast<size_t>(lp)];
+      const int32_t phys_lat = tbl.lat_table()[static_cast<size_t>(slot) * kSlotPages + static_cast<size_t>(lp)];
+      if (phys_ik != phys_lat) return false;  // unmodified csa_index::store requires ik_phys == lat_phys
+      for (int w = 0; w < kPageWords; ++w) {
+        const uint64_t lv = (tag << 24) ^ (static_cast<uint64_t>(lp) << 8) ^ static_cast<uint64_t>(w) ^ 0xA5A50000ull;
+        const uint64_t iv = (tag << 24) ^ (static_cast<uint64_t>(lp) << 8) ^ static_cast<uint64_t>(w) ^ 0x5A5A0000ull;
+        vram_lat[static_cast<size_t>(phys_lat) * kPageWords + static_cast<size_t>(w)] = lv;
+        vram_ik[static_cast<size_t>(phys_ik) * kPageWords + static_cast<size_t>(w)] = iv;
+        gold_lat[(static_cast<size_t>(slot) * kSlotPages + static_cast<size_t>(lp)) * kPageWords + static_cast<size_t>(w)] = lv;
+        gold_ik[(static_cast<size_t>(slot) * kSlotPages + static_cast<size_t>(lp)) * kPageWords + static_cast<size_t>(w)] = iv;
+      }
+      return tbl.check_invariants();
+    };
+
+    bool ok = true;
+    // Populate Slot 0 with 20 pages (> kVramPages=14) and Slot 1 with 12 pages -> triggers auto high-water eviction.
+    for (int lp = 0; lp < 20; ++lp) ok &= write_page(0, lp, 100 + static_cast<uint64_t>(lp));
+    for (int lp = 0; lp < 12; ++lp) ok &= write_page(1, lp, 200 + static_cast<uint64_t>(lp));
+    ok &= tbl.has_cold_pages() && tbl.stats().dirty_evictions > 0 && tbl.stats().ik_relocations > 0;
+
+    // Verify 100% of ik pages across BOTH slots (hot AND cold!) match golden bit-for-bit via ik_table().
+    auto check_all_ik = [&]() -> bool {
+      for (int s = 0; s < kSlots; ++s) {
+        for (int lp = 0; lp < tbl.held_pages(s); ++lp) {
+          const int32_t pix = tbl.ik_table()[static_cast<size_t>(s) * kSlotPages + static_cast<size_t>(lp)];
+          for (int w = 0; w < kPageWords; ++w) {
+            if (vram_ik[static_cast<size_t>(pix) * kPageWords + static_cast<size_t>(w)] !=
+                gold_ik[(static_cast<size_t>(s) * kSlotPages + static_cast<size_t>(lp)) * kPageWords + static_cast<size_t>(w)]) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+    ok &= check_all_ik();
+
+    // CoW share Slot 0's [0..16) prefix (mix of Cold + Hot pages!) into Slot 2 with zero extra copies.
+    ok &= tbl.share(2, 0, 16) && tbl.check_invariants();
+    for (int lp = 0; lp < 16; ++lp) {
+      std::memcpy(gold_lat.data() + (static_cast<size_t>(2) * kSlotPages + static_cast<size_t>(lp)) * kPageWords,
+                  gold_lat.data() + (static_cast<size_t>(0) * kSlotPages + static_cast<size_t>(lp)) * kPageWords,
+                  kPageWords * sizeof(uint64_t));
+      std::memcpy(gold_ik.data() + (static_cast<size_t>(2) * kSlotPages + static_cast<size_t>(lp)) * kPageWords,
+                  gold_ik.data() + (static_cast<size_t>(0) * kSlotPages + static_cast<size_t>(lp)) * kPageWords,
+                  kPageWords * sizeof(uint64_t));
+    }
+    ok &= check_all_ik();
+
+    // Multi-slot CSA selection demand promotion across Cold pages of Slot 0, Slot 1, and CoW Slot 2.
+    const std::vector<int32_t> sel0 = {0 * 64 + 3, 2 * 64 + 17, 5 * 64 + 63, 19 * 64 + 1};
+    const std::vector<int32_t> sel1 = {0 * 64 + 5, 3 * 64 + 9, 11 * 64 + 2};
+    const std::vector<int32_t> sel2 = {1 * 64 + 12, 2 * 64 + 44, 6 * 64 + 7};  // lp=2 shared with Slot 0!
+    const ds::CsaTierSlotSelection reqs[] = {
+        {0, sel0.data(), static_cast<int>(sel0.size())},
+        {1, sel1.data(), static_cast<int>(sel1.size())},
+        {2, sel2.data(), static_cast<int>(sel2.size())},
+    };
+    ds::CsaTierPlan promo_plan;
+    ok &= tbl.plan_promote_selected(reqs, promo_plan) && tbl.check_invariants();
+    exec_plan(promo_plan);
+
+    // Every selected row across all 3 slots must read 100% bit-exact lat via lat_table().
+    auto verify_sel_lat = [&](int s, const std::vector<int32_t> &ids) -> bool {
+      for (int32_t rid : ids) {
+        const int lp = rid / ds::kCsaTierPageRows;
+        if (tbl.lat_phys_at(s, lp) < 0) return false;
+        const int32_t plat = tbl.lat_table()[static_cast<size_t>(s) * kSlotPages + static_cast<size_t>(lp)];
+        for (int w = 0; w < kPageWords; ++w) {
+          if (vram_lat[static_cast<size_t>(plat) * kPageWords + static_cast<size_t>(w)] !=
+              gold_lat[(static_cast<size_t>(s) * kSlotPages + static_cast<size_t>(lp)) * kPageWords + static_cast<size_t>(w)]) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    ok &= verify_sel_lat(0, sel0) && verify_sel_lat(1, sel1) && verify_sel_lat(2, sel2);
+    ok &= tbl.lat_phys_at(2, 2) == tbl.lat_phys_at(0, 2);  // CoW promotion updated both sharing slots!
+    tbl.unpin_step();
+
+    // Evict all 14 pages (sealing all write tails): mixes HotClean (0-copy) + remaining HotDirty evictions.
+    ds::CsaTierPlan ev_all;
+    const uint64_t zc_before = tbl.stats().zero_copy_evictions;
+    tbl.seal_before(0, 20);
+    tbl.seal_before(1, 12);
+    const int n_ev = tbl.evict_to(0, ev_all);
+    exec_plan(ev_all);
+    ok &= n_ev == kVramPages && tbl.hot_pages() == 0 && tbl.stats().zero_copy_evictions > zc_before &&
+          tbl.check_invariants();
+
+    // Promote 4 Cold pages (all HotClean), unpin, then evict_to(0): MUST be 100% 0-copy (0 DMA ops, 0 dirty evicts)!
+    const std::vector<int32_t> clean_ids = {0 * 64, 2 * 64, 4 * 64, 6 * 64};
+    ds::CsaTierPlan promo_clean, ev_pure_clean;
+    ok &= tbl.plan_promote_selected(0, clean_ids.data(), static_cast<int>(clean_ids.size()), promo_clean);
+    exec_plan(promo_clean);
+    ok &= verify_sel_lat(0, clean_ids);
+    tbl.unpin_step();
+    const uint64_t dirty_before_pure = tbl.stats().dirty_evictions;
+    const uint64_t zc_before_pure = tbl.stats().zero_copy_evictions;
+    const int n_pure = tbl.evict_to(0, ev_pure_clean);
+    ok &= n_pure == 4 && ev_pure_clean.empty() && tbl.stats().dirty_evictions == dirty_before_pure &&
+          tbl.stats().zero_copy_evictions == zc_before_pure + 4 && tbl.check_invariants();
+
+    // Rewind / CoW unshare on a COLD shared page (Slot 2 writes to lp=1): Slot 0 must remain untouched!
+    ok &= write_page(2, 1, 999) && tbl.stats().cow_unshares == 1 && check_all_ik();
+    const int32_t s0_lp1[] = {1 * 64 + 10};
+    const int32_t s2_lp1[] = {1 * 64 + 10};
+    ds::CsaTierPlan cow_chk_plan;
+    const ds::CsaTierSlotSelection cow_reqs[] = {{0, s0_lp1, 1}, {2, s2_lp1, 1}};
+    ok &= tbl.plan_promote_selected(cow_reqs, cow_chk_plan);
+    exec_plan(cow_chk_plan);
+    ok &= verify_sel_lat(0, {1 * 64 + 10}) && verify_sel_lat(2, {1 * 64 + 10}) &&
+          tbl.lat_phys_at(0, 1) != tbl.lat_phys_at(2, 1);
+    tbl.unpin_step();
+
+    // Adversarial capacity overflow guard: requesting > kVramPages distinct pages in 1 step rejects atomically.
+    std::vector<int32_t> huge_sel;
+    for (int lp = 0; lp < 18; ++lp) huge_sel.push_back(lp * 64);
+    ds::CsaTierPlan reject_plan;
+    const uint64_t rej_before = tbl.stats().capacity_rejects;
+    ok &= !tbl.plan_promote_selected(0, huge_sel.data(), static_cast<int>(huge_sel.size()), reject_plan) &&
+          reject_plan.empty() && tbl.stats().capacity_rejects == rej_before + 1 && tbl.check_invariants();
+
+    // Layer-20 candidate block prefetch (8 blocks/page -> bounded promotion without thrashing).
+    const int32_t cblks[] = {0 * 8, 3 * 8 + 2, 7 * 8 + 5, 10 * 8};
+    ds::CsaTierPlan pref_plan;
+    const int pref_n = tbl.plan_prefetch_candidates(0, cblks, 4, 2, pref_plan);
+    exec_plan(pref_plan);
+    ok &= pref_n <= 2 && tbl.check_invariants();
+
+    // Release all slots -> 100% of VRAM frames and virtual pages cleanly returned.
+    for (int s = 0; s < kSlots; ++s) tbl.release(s);
+    ok &= tbl.hot_pages() == 0 && tbl.cold_pages() == 0 && tbl.free_vram_pages() == kVramPages &&
+          tbl.free_virtual_pages() == kTotalVids && tbl.check_invariants();
+
+    // Multi-source Ds41CsaKvTier across {2, 8, 14, 20} (ratio-2 + ratio-1).
+    const int kv_srcs[] = {2, 8, 14, 20};
+    std::vector<int> ratios(40, 1);
+    ratios[0] = ratios[1] = 0;
+    for (int l = 2; l < 20; ++l) ratios[static_cast<size_t>(l)] = 2;
+    ds::CsaKvTierConfig mcfg;
+    mcfg.slots = 8;
+    mcfg.context = 131072;
+    mcfg.cards = 8;
+    ds::Ds41CsaKvTier multi(kv_srcs, ratios, mcfg);
+    std::vector<ds::CsaTierPlan> mplans;
+    ok &= multi.tiering_enabled() && multi.num_sources() == 4 &&
+          multi.reserve_tokens(0, 65536, mplans) && multi.share_tokens(1, 0, 32768) &&
+          multi.check_invariants();
+    multi.trim_tokens(0, 32768);
+    multi.release_slot(0);
+    multi.release_slot(1);
+    ok &= multi.check_invariants();
+    expect(ok, "P7-F CSA KV tiering: 0-bit-drift evict/promote, 0-copy HotClean, CoW cold unshare, atomic cap guard");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1851,6 +2122,7 @@ int main() {
   test_prompt_stream_env_and_layer20_skip();
   test_lm_head_screening_parity();
   test_p5c_prefill_10k_parity();
+  test_p7f_csa_kv_ram_tier();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
