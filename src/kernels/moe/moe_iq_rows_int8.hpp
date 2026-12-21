@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <cstring>
 
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/kernels/moe/mxfp4.hpp"
+#include "xenithium/kernels/tile/iq_tile.hpp"
 
 namespace xenithium::kernels::iqk {
 
@@ -132,6 +135,171 @@ inline void iq_dpas_s8_host(const int8_t a[8 * 32], const uint8_t b_vnni[512], i
       }
       c[m * 16 + r] = acc;
     }
+  }
+}
+
+// IEEE-754 binary16 -> binary32 conversion (host-only mirror of device half-to-float cast).
+inline float iq_fp16_to_fp32_host(uint16_t h) {
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1fu;
+  const uint32_t frac = h & 0x03ffu;
+  uint32_t u = 0;
+  if (exp == 0u) {
+    if (frac != 0u) {
+      uint32_t f = frac;
+      int e = -14;
+      while ((f & 0x0400u) == 0u) {
+        f <<= 1;
+        --e;
+      }
+      f &= 0x03ffu;
+      u = sign | (static_cast<uint32_t>(e + 127) << 23) | (f << 13);
+    } else {
+      u = sign;
+    }
+  } else if (exp == 31u) {
+    u = sign | 0x7f800000u | (frac << 13);
+  } else {
+    u = sign | ((exp + 112u) << 23) | (frac << 13);
+  }
+  float f = 0.f;
+  std::memcpy(&f, &u, sizeof(float));
+  return f;
+}
+
+// Host mirrors of moe_iq_rows.cpp direct per-chunk decoders (MXFP4 packed/native, Q3_K native/compact,
+// IQ3_S native/compact, IQ3_XXS) for bit-exact host verification against iq_dequant_row.
+inline void iq_chunk_decode_mxfp4_host(const uint8_t *base, uint32_t row_bytes, bool packed, int row, int sb, int jc,
+                                       int8_t w[32], float &sw) {
+  uint8_t e = 0;
+  uint8_t qbytes[16];
+  if (packed) {
+    const uint32_t blocks = row_bytes / 17u;
+    const uint32_t width = static_cast<uint32_t>(mxgpu::width(static_cast<int>(blocks)));
+    const uint32_t pidx = mxgpu::panel_index(static_cast<uint32_t>(row), blocks, static_cast<uint32_t>(sb));
+    mxgpu::Entry entry{};
+    std::memcpy(&entry, base + static_cast<size_t>(pidx) * sizeof(mxgpu::Entry), sizeof(entry));
+    const uint8_t *codes = base + (entry.offset & ~mxgpu::kRaw);
+    const uint8_t *scales = codes + static_cast<size_t>(16 * mxgpu::kRows) * width;
+    const uint32_t bi = mxgpu::panel_block(static_cast<uint32_t>(row), blocks, static_cast<uint32_t>(sb)) +
+                        static_cast<uint32_t>(jc);
+    if (entry.offset & mxgpu::kRaw) {
+      e = scales[bi];
+    } else {
+      const uint32_t code = (static_cast<uint32_t>(scales[bi >> 2]) >> ((bi & 3u) * 2u)) & 3u;
+      e = static_cast<uint8_t>((entry.lut >> (code * 8u)) & 255u);
+    }
+    std::memcpy(qbytes, codes + static_cast<size_t>(bi) * 16u, 16u);
+  } else {
+    const uint8_t *bp = base + static_cast<size_t>(row) * row_bytes + static_cast<size_t>(sb * 8 + jc) * 17u;
+    e = bp[0];
+    std::memcpy(qbytes, bp + 1, 16u);
+  }
+  sw = DecMxfp4::scale(e);
+  for (int i = 0; i < 16; ++i) {
+    w[i] = DecMxfp4::values[qbytes[i] & 15u];
+    w[i + 16] = DecMxfp4::values[qbytes[i] >> 4];
+  }
+}
+
+inline void iq_chunk_decode_q3k_host(const uint8_t *row_ptr, uint32_t row_bytes, bool compact, int sb, int jc,
+                                     int8_t w[32], float &sw0, float &sw1) {
+  if (compact) {
+    const int first = row_ptr[0];
+    const int header = row_bytes == 132u ? 6 : 8;
+    const int gidx = sb * 8 + jc - first;
+    uint16_t du = 0;
+    std::memcpy(&du, row_ptr + 2 + 2 * sb, 2);
+    const float d = iq_fp16_to_fp32_host(du);
+    const uint8_t *p = row_ptr + header + 14 * gidx;
+    uint32_t hm_s = 0, qs0_s = 0, qs1_s = 0;
+    uint16_t ls = 0;
+    std::memcpy(&hm_s, p, 4);
+    std::memcpy(&qs0_s, p + 4, 4);
+    std::memcpy(&qs1_s, p + 8, 4);
+    std::memcpy(&ls, p + 12, 2);
+    for (int lane = 0; lane < 8; ++lane) {
+      const uint32_t qs = lane < 4 ? qs0_s : qs1_s;
+      const uint32_t code =
+          ((qs >> ((lane & 3) * 2)) & 0x03030303u) | (((hm_s >> lane) & 0x01010101u) << 2);
+      const uint32_t signed_c = (code + 0x7c7c7c7cu) ^ 0x80808080u;
+      std::memcpy(w + lane * 4, &signed_c, 4);
+    }
+    sw0 = (static_cast<float>(ls & 63u) - 32.f) * d;
+    sw1 = (static_cast<float>(ls >> 8) - 32.f) * d;
+    return;
+  }
+  const uint8_t *blk = row_ptr + static_cast<size_t>(sb) * 110u;
+  uint16_t du = 0, lo_w = 0, hi_w = 0;
+  std::memcpy(&du, blk + 108, 2);
+  std::memcpy(&lo_w, blk + 96 + 2 * (jc & 3), 2);
+  std::memcpy(&hi_w, blk + 104 + 2 * (jc & 1), 2);
+  const float d = iq_fp16_to_fp32_host(du);
+  const uint32_t ls = ((static_cast<uint32_t>(lo_w) >> (4 * (jc / 4))) & 0x0f0fu) |
+                      (((static_cast<uint32_t>(hi_w) >> (2 * (jc / 2))) & 0x0303u) << 4);
+  sw0 = (static_cast<float>(ls & 63u) - 32.f) * d;
+  sw1 = (static_cast<float>((ls >> 8) & 63u) - 32.f) * d;
+  for (int lane = 0; lane < 8; ++lane) {
+    uint32_t hm = 0, qs = 0;
+    std::memcpy(&hm, blk + lane * 4, 4);
+    std::memcpy(&qs, blk + 32 + 32 * (jc / 4) + lane * 4, 4);
+    const uint32_t code = ((qs >> (2 * (jc & 3))) & 0x03030303u) | (((hm >> jc) & 0x01010101u) << 2);
+    const uint32_t signed_c = (code + 0x7c7c7c7cu) ^ 0x80808080u;
+    std::memcpy(w + lane * 4, &signed_c, 4);
+  }
+}
+
+inline void iq_chunk_decode_iq3s_host(const uint8_t *row_ptr, uint32_t row_bytes, bool compact, int sb, int jc,
+                                      int8_t w[32], float &sw) {
+  uint8_t qs[8], signs[4], qh = 0, ls = 0;
+  uint16_t du = 0;
+  if (compact) {
+    const int first = row_ptr[0];
+    const int header = row_bytes == 132u ? 6 : 8;
+    const int gidx = sb * 8 + jc - first;
+    std::memcpy(&du, row_ptr + 2 + 2 * sb, 2);
+    const uint8_t *p = row_ptr + header + 14 * gidx;
+    std::memcpy(qs, p, 8);
+    std::memcpy(signs, p + 8, 4);
+    qh = p[12];
+    ls = p[13];
+  } else {
+    const uint8_t *blk = row_ptr + static_cast<size_t>(sb) * 110u;
+    std::memcpy(&du, blk, 2);
+    std::memcpy(qs, blk + 2 + 8 * jc, 8);
+    qh = blk[66 + jc];
+    std::memcpy(signs, blk + 74 + 4 * jc, 4);
+    ls = static_cast<uint8_t>((blk[106 + (jc >> 1)] >> (4 * (jc & 1))) & 15u);
+  }
+  sw = (static_cast<float>(ls) * 2.f + 1.f) * iq_fp16_to_fp32_host(du);
+  for (int lane = 0; lane < 8; ++lane) {
+    const uint16_t idx = static_cast<uint16_t>(qs[lane]) | static_cast<uint16_t>(((qh >> lane) & 1u) << 8);
+    const uint32_t grid = iq::iq3s_grid[idx];
+    const uint32_t nib = (signs[lane >> 1] >> (4 * (lane & 1))) & 0xFu;
+    const uint32_t b = (nib * 0x00204081u) & 0x01010101u;
+    const uint32_t signed_c = (grid ^ (b * 0xFFu)) + b;
+    std::memcpy(w + lane * 4, &signed_c, 4);
+  }
+}
+
+inline void iq_chunk_decode_iq3xxs_host(const uint8_t *row_ptr, int sb, int jc, int8_t w[32], float &sw) {
+  const uint8_t *blk = row_ptr + static_cast<size_t>(sb) * 98u;
+  uint16_t du = 0;
+  uint32_t aux = 0;
+  std::memcpy(&du, blk, 2);
+  std::memcpy(&aux, blk + 66 + 4 * jc, 4);
+  sw = (static_cast<float>(aux >> 28u) + 0.5f) * (0.5f * iq_fp16_to_fp32_host(du));
+  uint8_t sbytes[4];
+  for (int l = 0; l < 4; ++l) {
+    const uint32_t s7 = (aux >> (7 * l)) & 127u;
+    sbytes[l] = static_cast<uint8_t>(s7 | (static_cast<uint32_t>(__builtin_parity(s7)) << 7));
+  }
+  for (int lane = 0; lane < 8; ++lane) {
+    const uint32_t grid = iq::iq3xxs_grid[blk[2 + 8 * jc + lane]];
+    const uint32_t nib = (sbytes[lane >> 1] >> (4 * (lane & 1))) & 0xFu;
+    const uint32_t b = (nib * 0x00204081u) & 0x01010101u;
+    const uint32_t signed_c = (grid ^ (b * 0xFFu)) + b;
+    std::memcpy(w + lane * 4, &signed_c, 4);
   }
 }
 

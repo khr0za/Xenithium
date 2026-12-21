@@ -1177,9 +1177,9 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     ev.shared_down = pf_dense(q, mc, w.shared_down, sc.sh, SI, PfOut{sc.sy, nullptr, s.hidden}, sc.da8.on());
   };
   if (m == 0) return ev;
-  // DeepSeek with room for every pick can emit DPAS blocks directly in group().
+  // DeepSeek with room for every pick can emit DPAS blocks directly in group() (including MXFP4 with h_pad == 0).
   // The row pass also adds the shared term in the same FP32 chain, after the routed terms.
-  const bool direct = xpass && s.iq && w.iq.h_pad && sc.blk && sc.blk_n && m <= pass_rows;
+  const bool direct = xpass && s.iq && (w.iq.h_pad || w.iq.dn == IqType::mxfp4) && sc.blk && sc.blk_n && m <= pass_rows;
   if (xpass && !direct) {
     // Expert passes: one sorted list of the call's picks, then passes of cap list positions (h / y hold cap rows)
     if (!sc.blk || !sc.blk_n || (!s.iq && !moe_rows_blk_shape(s))) throw std::invalid_argument("moe_rows_picks: expert passes need the block kernels");
@@ -1198,13 +1198,14 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
       MoeRowsScratch sp = sc;
       sp.row = sc.pk_row + static_cast<size_t>(p) * cap;  // list position (relative to the pass) -> row
       if (s.iq) {
+        const int launch_blks = std::min(max_blks, s.experts + pass_picks / blk_rows);
         const int max_hot = hot_split ? std::min(max_segs_pass, std::max(1, pass_picks / iqk::kInt8HotThreshold)) : 0;
         MoeRowsScratch hsp = sp;
         hsp.blk = sc.seg;
         hsp.blk_n = sc.seg_n;
-        ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, max_blks, x, w, sp, true, blk_rows);
+        ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, launch_blks, x, w, sp, true, blk_rows);
         if (hot_split) ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, max_hot, x, w, hsp, true, iqk::kInt8HotBlkRows);
-        ev.down = moe_iq_rows_down_dpas(q, s, max_blks, w, sp, true, blk_rows);
+        ev.down = moe_iq_rows_down_dpas(q, s, launch_blks, w, sp, true, blk_rows);
         if (hot_split) ev.down = moe_iq_rows_down_dpas(q, s, max_hot, w, hsp, true, iqk::kInt8HotBlkRows);
       } else {
         ev.gate_up = moe_rows_gate_up_blk(q, s, max_blks, x, w, sp);
@@ -1234,13 +1235,14 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     ev.route = group(q, s, mp, sp, w.blobs, blk_rows, nullptr, hot_split);
     if (r0 == 0) ev.router = ev.route;  // the call's first launch
     if (use_dpas) {  // (fewer blocks than max_blks: the rest return at once)
+      const int launch_blks = std::min(max_blks, s.experts + (mp * K) / blk_rows);
       const int max_hot = hot_split ? std::min(max_segs, std::max(1, (mp * K) / iqk::kInt8HotThreshold)) : 0;
       MoeRowsScratch hsp = sp;
       hsp.blk = sp.seg;
       hsp.blk_n = sp.seg_n;
-      ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, max_blks, xp, w, sp, true, blk_rows);
+      ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, launch_blks, xp, w, sp, true, blk_rows);
       if (hot_split) ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, max_hot, xp, w, hsp, true, iqk::kInt8HotBlkRows);
-      ev.down = moe_iq_rows_down_dpas(q, s, max_blks, w, sp, true, blk_rows);
+      ev.down = moe_iq_rows_down_dpas(q, s, launch_blks, w, sp, true, blk_rows);
       if (hot_split) ev.down = moe_iq_rows_down_dpas(q, s, max_hot, w, hsp, true, iqk::kInt8HotBlkRows);
     } else if (s.iq) {
       ev.gate_up = moe_iq_rows_gate_up(q, s, max_segs, xp, w, sp, max_blks);

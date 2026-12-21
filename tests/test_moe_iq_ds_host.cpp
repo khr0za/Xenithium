@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/kernels/moe/iq_compact.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "../src/kernels/moe/iq_decode_pass.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
@@ -386,6 +387,136 @@ void check_p5c_moe_rows_int8() {
   }
 }
 
+// P9 host parity: direct per-chunk decoders for MXFP4 (native + P8-B packed), Q3_K (native + compact),
+// IQ3_S (native + compact), and IQ3_XXS match iq_dequant_row bit-for-bit across GATE_UP and TP4/TP8 DOWN.
+void check_p9_direct_chunk_decoders() {
+  std::mt19937 rng(90200);
+  auto rand_fp16 = [&]() -> uint16_t {
+    static constexpr uint16_t kVals[] = {0x3800u, 0x3c00u, 0x3400u, 0xbc00u, 0x3000u, 0x4000u, 0x3a00u, 0xb800u};
+    return kVals[rng() % 8];
+  };
+
+  // 1. MXFP4 native & P8-B E8M0 packed (GATE_UP 160 blocks + TP8 9 blocks + TP4 18 blocks, palette & raw panels).
+  {
+    bool ok = true;
+    for (int blocks : {160, 9, 18}) {
+      constexpr int kRows = 64;  // 2 full 32-row panels: panel 0 uses <= 4 scales (palette), panel 1 uses > 4 (raw)
+      const uint32_t row_bytes = static_cast<uint32_t>(blocks * 17);
+      std::vector<uint8_t> native(static_cast<size_t>(kRows) * row_bytes);
+      static constexpr uint8_t kPal[4] = {120, 123, 126, 129};
+      for (int r = 0; r < kRows; ++r) {
+        for (int b = 0; b < blocks; ++b) {
+          uint8_t *p = native.data() + static_cast<size_t>(r) * row_bytes + static_cast<size_t>(b) * 17u;
+          p[0] = r < 32 ? kPal[(r + b) % 4] : static_cast<uint8_t>((r + b) % 10 == 0 ? (b % 2) : (118 + (r + b) % 12));
+          for (int i = 1; i < 17; ++i) p[i] = static_cast<uint8_t>(rng());
+        }
+      }
+      const size_t need = k::mxgpu::measure(native.data(), row_bytes, kRows, blocks);
+      std::vector<uint8_t> packed(need, 0);
+      k::mxgpu::pack(native.data(), row_bytes, kRows, blocks, packed.data(), packed.size());
+
+      const int nb = (blocks + 7) / 8;
+      const int k_hi = blocks * 32;
+      std::vector<float> ref(static_cast<size_t>(k_hi));
+      for (int r = 0; r < kRows; ++r) {
+        k::iq_dequant_row(k::IqType::mxfp4, native.data() + static_cast<size_t>(r) * row_bytes, ref.data(), k_hi);
+        for (int sb = 0; sb < nb; ++sb) {
+          const auto ch = k::iqk::iq_sb_live_chunks(sb, 0, k_hi);
+          for (int jc = ch.lo; jc < ch.hi; ++jc) {
+            for (bool is_packed : {false, true}) {
+              int8_t w[32];
+              float sw = 0.f;
+              k::iqk::iq_chunk_decode_mxfp4_host(is_packed ? packed.data() : native.data(), row_bytes, is_packed, r, sb, jc, w, sw);
+              float got[32];
+              for (int i = 0; i < 32; ++i) got[i] = static_cast<float>(w[i]) * sw;
+              const int off = (sb * 8 + jc) * 32;
+              ok &= (std::memcmp(got, ref.data() + off, sizeof(got)) == 0);
+            }
+          }
+        }
+      }
+    }
+    CHECK(ok, "P9 MXFP4 direct per-chunk decoder: 0-bit drift vs iq_dequant_row (native & P8-B palette/raw, GU & TP4/TP8 DOWN)");
+  }
+
+  // 2. Q3_K and IQ3_S native (110 B) + compact DOWN (TP8 132 B, TP4 260 B) across all cards & live chunks.
+  {
+    bool ok_q3k = true, ok_iq3s = true;
+    for (k::IqType t : {k::IqType::q3_k, k::IqType::iq3_s}) {
+      bool &ok = (t == k::IqType::q3_k) ? ok_q3k : ok_iq3s;
+      for (int cards : {4, 8}) {
+        const auto l = k::iq_tp_layout(H, I, cards, t, t, true);
+        const int nb = l.dn_nb();
+        const int dn_k = l.dn_k();
+        std::vector<uint8_t> nat_row(static_cast<size_t>(nb) * 110u);
+        std::vector<uint8_t> cmp_row(static_cast<size_t>(l.device_dn_row_bytes()), 0);
+        std::vector<float> ref(static_cast<size_t>(dn_k));
+        for (int card = 0; card < cards; ++card) {
+          for (auto &byte : nat_row) byte = static_cast<uint8_t>(rng());
+          for (int b = 0; b < nb; ++b) {
+            const uint16_t d = rand_fp16();
+            std::memcpy(nat_row.data() + static_cast<size_t>(b) * 110u + (t == k::IqType::q3_k ? 108u : 0u), &d, 2);
+          }
+          k::iq_pack_down_row(l, card, nat_row.data(), cmp_row.data());
+          k::iq_dequant_row(t, nat_row.data(), ref.data(), dn_k);
+          const int k_lo = l.h_off(card), k_hi = k_lo + l.inter_c();
+          for (int sb = 0; sb < nb; ++sb) {
+            const auto ch = k::iqk::iq_sb_live_chunks(sb, k_lo, k_hi);
+            for (int jc = ch.lo; jc < ch.hi; ++jc) {
+              const int off = (sb * 8 + jc) * 32;
+              for (bool compact : {false, true}) {
+                const uint8_t *src = compact ? cmp_row.data() : nat_row.data();
+                const uint32_t stride = compact ? static_cast<uint32_t>(l.device_dn_row_bytes())
+                                                : static_cast<uint32_t>(l.dn_row_bytes());
+                int8_t w[32];
+                float got[32];
+                if (t == k::IqType::q3_k) {
+                  float sw0 = 0.f, sw1 = 0.f;
+                  k::iqk::iq_chunk_decode_q3k_host(src, stride, compact, sb, jc, w, sw0, sw1);
+                  for (int i = 0; i < 16; ++i) got[i] = static_cast<float>(w[i]) * sw0;
+                  for (int i = 16; i < 32; ++i) got[i] = static_cast<float>(w[i]) * sw1;
+                } else {
+                  float sw = 0.f;
+                  k::iqk::iq_chunk_decode_iq3s_host(src, stride, compact, sb, jc, w, sw);
+                  for (int i = 0; i < 32; ++i) got[i] = static_cast<float>(w[i]) * sw;
+                }
+                ok &= (std::memcmp(got, ref.data() + off, sizeof(got)) == 0);
+              }
+            }
+          }
+        }
+      }
+    }
+    CHECK(ok_q3k, "P9 Q3_K direct per-chunk decoder: 0-bit drift vs iq_dequant_row (native 110B & compact TP4/TP8 DOWN)");
+    CHECK(ok_iq3s, "P9 IQ3_S direct per-chunk decoder: 0-bit drift vs iq_dequant_row (native 110B & compact TP4/TP8 DOWN)");
+  }
+
+  // 3. IQ3_XXS direct per-chunk decoder (98 B super-blocks) across GATE_UP & TP8 DOWN live chunks.
+  {
+    bool ok = true;
+    constexpr int kBlocks = 4;
+    std::vector<uint8_t> nat_row(static_cast<size_t>(kBlocks) * 98u);
+    for (auto &byte : nat_row) byte = static_cast<uint8_t>(rng());
+    for (int b = 0; b < kBlocks; ++b) {
+      const uint16_t d = rand_fp16();
+      std::memcpy(nat_row.data() + static_cast<size_t>(b) * 98u, &d, 2);
+    }
+    std::vector<float> ref(static_cast<size_t>(kBlocks) * 256u);
+    k::iq_dequant_row(k::IqType::iq3_xxs, nat_row.data(), ref.data(), kBlocks * 256);
+    for (int sb = 0; sb < kBlocks; ++sb) {
+      for (int jc = 0; jc < 8; ++jc) {
+        int8_t w[32];
+        float sw = 0.f;
+        k::iqk::iq_chunk_decode_iq3xxs_host(nat_row.data(), sb, jc, w, sw);
+        float got[32];
+        for (int i = 0; i < 32; ++i) got[i] = static_cast<float>(w[i]) * sw;
+        ok &= (std::memcmp(got, ref.data() + (sb * 8 + jc) * 32, sizeof(got)) == 0);
+      }
+    }
+    CHECK(ok, "P9 IQ3_XXS direct per-chunk decoder: 0-bit drift vs iq_dequant_row across all chunks");
+  }
+}
+
 struct Expert {
   int layer = 0, expert = 0;
   k::IqType gu = k::IqType::none, dn = k::IqType::none;
@@ -660,6 +791,7 @@ int main(int argc, char **argv) {
   check_iq1s();
   check_decode();
   check_p5c_moe_rows_int8();
+  check_p9_direct_chunk_decoders();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
   {
     const auto m = k::iq_tp_layout(H, I, 2, k::IqType::iq1_m, k::IqType::iq1_m);

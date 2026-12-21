@@ -44,6 +44,27 @@ ResidentPrompt fit_resident_prompt(int target, int step, int pass_limit, size_t 
   return {};
 }
 
+// When expert passes are active and no explicit XEN_DS_PROMPT_STREAM_PASS limit was set, step `pass` down
+// (rows -> rows/2 -> rows/4, floored at min(rows, 1024)) if doing so frees enough ring headroom for both
+// the full batched CSA/Engram slab and folded wire reduction buffers (desired_ring_bytes). Expert passes still
+// sort all `rows * topk` picks once by expert, so only ~1 boundary expert per pass split is read twice.
+template <class StreamBytes>
+ResidentPrompt refine_resident_pass(ResidentPrompt plan, int step, bool use_experts, int pass_limit,
+                                    size_t desired_ring_bytes, StreamBytes stream_bytes) {
+  if (!plan.rows || !use_experts || pass_limit > 0 || plan.wire_room >= desired_ring_bytes || step <= 0) return plan;
+  const size_t total_stream_room = plan.stream_bytes + plan.wire_room;
+  const int min_pass = std::max(step, std::min(plan.rows, 1024) / step * step);
+  for (int cand = (plan.pass / 2 / step) * step; cand >= min_pass; cand = (cand / 2 / step) * step) {
+    const size_t sbytes = stream_bytes(plan.rows, cand);
+    if (sbytes > total_stream_room) continue;
+    plan.pass = cand;
+    plan.stream_bytes = sbytes;
+    plan.wire_room = total_stream_room - sbytes;
+    if (plan.wire_room >= desired_ring_bytes) break;
+  }
+  return plan;
+}
+
 // Batched CSA / Engram prefill chunk caps and shared scratch slab layout (256-byte aligned sub-buffers).
 // CSA phases and Engram execute sequentially on each card's in-order queue and share one slab.
 inline constexpr int kPrefillCsaMaxBatch = 1024;
@@ -182,6 +203,28 @@ inline PrefillBatchLayout fit_prefill_batch(int group_rows, int step, size_t roo
   while (csa > 0 && plan_prefill_batch(csa, 0, csa_only).total_bytes > room_bytes) csa = (csa / 2 / step) * step;
   while (eng > 0 && plan_prefill_batch(csa, eng, sp).total_bytes > room_bytes) eng = (eng / 2 / step) * step;
   return plan_prefill_batch(csa, eng, sp);
+}
+
+struct ResidentWireSlabPlan {
+  size_t wire_room = 0;
+  PrefillBatchLayout slab;
+};
+
+// Partition `ring_bytes` between the shared CSA/Engram prefill slab and folded allreduce wire buffers.
+// Reserving the slab before setup_wire prevents wire folding from starving CSA/Engram down to 32-row chunks,
+// while guaranteeing at least 2x wire units whenever wire folding is eligible and fits.
+inline ResidentWireSlabPlan plan_resident_wire_and_slab(int group_rows, int step, int pair_rows,
+                                                        size_t wire_unit_bytes, size_t ring_bytes,
+                                                        const PrefillBatchSpec &sp) {
+  ResidentWireSlabPlan out;
+  const int want_fold = (wire_unit_bytes > 0 && pair_rows > 0)
+                            ? std::min(32, (group_rows + pair_rows - 1) / pair_rows)
+                            : 0;
+  const size_t min_wire = (want_fold > 1 && ring_bytes >= 2u * wire_unit_bytes) ? 2u * wire_unit_bytes : 0u;
+  const size_t slab_cap = ring_bytes > min_wire ? ring_bytes - min_wire : 0u;
+  out.slab = fit_prefill_batch(group_rows, step, slab_cap, sp);
+  out.wire_room = ring_bytes > out.slab.total_bytes ? ring_bytes - out.slab.total_bytes : 0u;
+  return out;
 }
 
 // Exact causal-cone prompt skip after the last persistent KV/Engram state layer (layer 20 in DeepSeek-V4.1).

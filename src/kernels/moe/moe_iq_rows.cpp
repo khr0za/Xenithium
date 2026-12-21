@@ -7,6 +7,7 @@
 // Down skips every 32-column pad chunk outside [h_off(card), h_off(card) + inter_c), eliminating the 43.75% TP8
 // zero-column waste (224 of 512 Down-K columns) in both SLM staging and XMX DPAS execution.
 #include <stdexcept>
+#include <type_traits>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -128,9 +129,382 @@ inline void iq_dp_stage(const bf16 *const (&rp)[(NT * 16 + kTi - 1) / kTi], int 
   }
 }
 
-// One 8-weight-row half (w0 -> acc0, or w1 -> acc1) of super-block b = b0 + HB against the NT INT8 B tiles in SLM.
-// Decodes one row at a time into 8-row wq/ws buffers to keep register pressure low, then runs 8-cycle s8 x s8 -> s32
-// XMX DPAS across live 32-column chunks [ch.lo, ch.hi).
+// Aligned or 2-byte-shifted L1-cached 32-byte and 8-byte block loads for 110 B / 98 B super-blocks.
+template <bool Misaligned2>
+inline simd<uint32_t, 8> iq_load_u32x8(const uint8_t *p) SYCL_ESIMD_FUNCTION {
+  constexpr auto kAlign4 = esimd::properties{esimd::alignment<4>};
+  if constexpr (!Misaligned2) {
+    return esimd::block_load<uint32_t, 8>(reinterpret_cast<const uint32_t *>(p), kAlign4);
+  } else {
+    const uint32_t *p32 = reinterpret_cast<const uint32_t *>(p - 2);
+    simd<uint32_t, 8> lo = esimd::block_load<uint32_t, 8>(p32, kAlign4);
+    const uint32_t tail = p32[8];
+    simd<uint32_t, 8> hi;
+#pragma unroll
+    for (int ii = 0; ii < 7; ++ii) hi[ii] = lo[ii + 1];
+    hi[7] = tail;
+    return (lo >> 16) | (hi << 16);
+  }
+}
+
+template <bool Misaligned2>
+inline simd<uint32_t, 2> iq_load_u32x2(const uint8_t *p) SYCL_ESIMD_FUNCTION {
+  constexpr auto kAlign4 = esimd::properties{esimd::alignment<4>};
+  if constexpr (!Misaligned2) {
+    return esimd::block_load<uint32_t, 2>(reinterpret_cast<const uint32_t *>(p), kAlign4);
+  } else {
+    const uint32_t *p32 = reinterpret_cast<const uint32_t *>(p - 2);
+    simd<uint32_t, 2> lo = esimd::block_load<uint32_t, 2>(p32, kAlign4);
+    const uint32_t w0 = static_cast<uint32_t>(lo[0]);
+    const uint32_t w1 = static_cast<uint32_t>(lo[1]);
+    const uint32_t w2 = p32[2];
+    simd<uint32_t, 2> out;
+    out[0] = (w0 >> 16) | (w1 << 16);
+    out[1] = (w1 >> 16) | (w2 << 16);
+    return out;
+  }
+}
+
+// Multiply/mask sign application (SG=2, zero IqCtx registers) for 64 magnitude dwords and 32 sign bytes.
+inline simd<int8_t, 256> iq_apply_signs_sg2(simd<uint32_t, 64> grid, simd<uint16_t, 32> sb32) SYCL_ESIMD_FUNCTION {
+  simd<uint16_t, 64> sn;
+  sn.template select<32, 2>(0) = sb32 & static_cast<uint16_t>(0xF);
+  sn.template select<32, 2>(1) = sb32 >> static_cast<uint16_t>(4);
+  const simd<uint32_t, 64> b = (simd<uint32_t, 64>(sn) * 0x00204081u) & 0x01010101u;
+  simd<uint32_t, 64> w = (grid ^ (b * 0xFFu)) + b;
+  return w.template bit_cast_view<int8_t>();
+}
+
+// Run one 32-column K chunk `jc` of 8 weight rows (A: 4 GRFs) against all NT staged VNNI4 B tiles in SLM.
+template <typename DEC, int NT>
+inline void iq_dp_chunk_dpas(simd<int8_t, 256> A, simd<float, 8> sw, simd<float, 8> sw2, uint32_t sb, int jc, int n,
+                             simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
+  constexpr int NS = DEC::NS;
+  simd<int8_t, 256> first_half;
+  if constexpr (NS == 16) {
+    simd<int32_t, 64> a_dw = A.template bit_cast_view<int32_t>();
+#pragma unroll
+    for (int m = 0; m < 8; ++m) a_dw.template select<4, 1>(m * 8 + 4) = 0;
+    first_half = a_dw.template bit_cast_view<int8_t>();
+  }
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    if (t * 16 >= n) break;  // no B tile staged for an empty part of this expert's block
+    const uint32_t tb = sb + static_cast<uint32_t>(t) * kInt8SbTileStride;
+    const uint32_t ob = tb + static_cast<uint32_t>(jc) * kInt8TileBytes;
+    simd<uint32_t, 128> bv;
+    bv.template select<64, 1>(0) = esimd::slm_block_load<uint32_t, 64>(ob);
+    bv.template select<64, 1>(64) = esimd::slm_block_load<uint32_t, 64>(ob + 256u);
+    const simd<int8_t, 512> B = bv.template bit_cast_view<int8_t>();
+    const simd<float, 16> sd = esimd::slm_block_load<float, 16>(tb + kInt8SbBBytes + static_cast<uint32_t>(jc) * 64u);
+    simd<int32_t, 128> ci =
+        xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, A);
+    simd<int32_t, 128> first;
+    if constexpr (NS == 16) {
+      first = xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, first_half);
+      ci -= first;
+    }
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const float s0 = static_cast<float>(sw[m]);
+      const simd<float, 16> p = ci.template select<16, 1>(m * 16).read();
+      auto dst = acc.template select<16, 1>(t * 128 + m * 16);
+      if constexpr (NS == 16) {
+#pragma clang fp contract(off) reassociate(off)
+        const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
+        dst += q * (sd * s0) + p * (sd * static_cast<float>(sw2[m]));
+      } else {
+        dst += p * (sd * s0);
+      }
+    }
+  }
+}
+
+// Direct per-chunk MXFP4 decoder (P8-B packed E8M0 palette or native GGUF):
+// 1 mx_panel lookup per 8 rows (wbase.row % 8 == 0 fits one 32-row panel), 1 mx_scales<8> per chunk,
+// zero wq[512]/IqCtx registers, and skips dead DOWN chunks on partial TP8/TP4/TP2 tiles.
+template <int HB, int NT, bool DOWN>
+inline void iq_dp_half_mxfp4(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb_slm, int n, SbChunks ch,
+                             simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
+  const int sb_idx = b0 + HB;
+  const int jc0 = DOWN ? ch.lo : 0;
+  const int jc1 = DOWN ? ch.hi : kInt8ChunksPerSb;
+  simd<int16_t, 16> lut;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) lut[i] = DecMxfp4Device::values[i];
+  MxPanel panel{};
+  if (wbase.packed) panel = mx_panel(wbase, row_bytes, static_cast<uint32_t>(sb_idx));
+#pragma unroll 1
+  for (int jc = jc0; jc < jc1; ++jc) {
+    simd<int8_t, 256> A;
+    simd<uint32_t, 8> e;
+    if (wbase.packed) {
+      e = mx_scales<8>(panel, simd<uint32_t, 8>(panel.first + static_cast<uint32_t>(jc), panel.width));
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const uint32_t bi = panel.first + static_cast<uint32_t>(r) * panel.width + static_cast<uint32_t>(jc);
+        constexpr auto kMxLoad = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+                                                   esimd::cache_hint_L2<esimd::cache_hint::cached>,
+                                                   esimd::alignment<4>};
+        simd<uint32_t, 4> qw =
+            esimd::block_load<uint32_t, 4>(reinterpret_cast<const uint32_t *>(panel.codes + static_cast<size_t>(bi) * 16u), kMxLoad);
+        const simd<uint16_t, 16> q = simd<uint8_t, 16>(qw.template bit_cast_view<uint8_t>());
+        A.template select<16, 1>(r * 32) = lut.iselect(simd<uint16_t, 16>(q & 15u));
+        A.template select<16, 1>(r * 32 + 16) = lut.iselect(simd<uint16_t, 16>(q >> 4));
+      }
+    } else {
+      const size_t blk_off = static_cast<size_t>(sb_idx * 8 + jc) * 17u;
+      const simd<uint32_t, 16> b16(0, 1);
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const uint8_t *bp = wbase.p + static_cast<size_t>(r) * row_bytes + blk_off;
+        e[r] = bp[0];
+        const simd<uint16_t, 16> q = simd<uint8_t, 16>(esimd::gather<uint8_t, 16>(bp + 1, b16));
+        A.template select<16, 1>(r * 32) = lut.iselect(simd<uint16_t, 16>(q & 15u));
+        A.template select<16, 1>(r * 32 + 16) = lut.iselect(simd<uint16_t, 16>(q >> 4));
+      }
+    }
+    simd<uint32_t, 8> sbits = (e - 1u) << 23;
+    sbits.merge(0x00200000u, e == 0u);
+    sbits.merge(0x00400000u, e == 1u);
+    simd<float, 8> sw = sbits.template bit_cast_view<float>();
+    iq_dp_chunk_dpas<DecMxfp4Device, NT>(A, sw, simd<float, 8>(0.f), sb_slm, jc, n, acc);
+  }
+}
+
+// Direct per-chunk Q3_K decoder (compact 14 B DOWN or native 110 B GATE_UP/DOWN):
+// Eliminates wq[512], IqCtx, and iq_load_3bit super-block reconstruction (0 B spills at NT=8).
+template <int HB, int NT, bool ODD, bool DOWN>
+inline void iq_dp_half_q3k(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb_slm, int n, SbChunks ch,
+                           simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
+  const int sb_idx = b0 + HB;
+  const int jc0 = DOWN ? ch.lo : 0;
+  const int jc1 = DOWN ? ch.hi : kInt8ChunksPerSb;
+  if constexpr (DOWN) {
+    if (iq_compact_down<DecQ3k>(row_bytes)) {
+      const int first = wbase.p[0];
+      const int groups = row_bytes == 132u ? 9 : 18;
+      const int header = row_bytes == 132u ? 6 : 8;
+      simd<float, 8> d8;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const uint8_t *row = wbase.p + static_cast<size_t>(r) * row_bytes;
+        const uint16_t du = *reinterpret_cast<const uint16_t *>(row + 2 + 2 * sb_idx);
+        d8[r] = static_cast<float>(sycl::bit_cast<sycl::half>(du));
+      }
+      const simd<uint32_t, 8> lane(0, 1);
+      const simd<uint32_t, 8> off16(0, 2);
+#pragma unroll 1
+      for (int jc = jc0; jc < jc1; ++jc) {
+        const int gidx = sb_idx * 8 + jc - first;
+        if (gidx < 0 || gidx >= groups) continue;
+        simd<int32_t, 64> a_dw;
+        simd<float, 8> sw, sw2;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          const uint8_t *p = wbase.p + static_cast<size_t>(r) * row_bytes + header + 14 * gidx;
+          simd<uint16_t, 8> data = esimd::gather<uint16_t, 8>(reinterpret_cast<const uint16_t *>(p - 2), off16);
+          const uint32_t hm_s = static_cast<uint32_t>(static_cast<uint16_t>(data[1])) |
+                                (static_cast<uint32_t>(static_cast<uint16_t>(data[2])) << 16);
+          const uint32_t qs0_s = static_cast<uint32_t>(static_cast<uint16_t>(data[3])) |
+                                 (static_cast<uint32_t>(static_cast<uint16_t>(data[4])) << 16);
+          const uint32_t qs1_s = static_cast<uint32_t>(static_cast<uint16_t>(data[5])) |
+                                 (static_cast<uint32_t>(static_cast<uint16_t>(data[6])) << 16);
+          simd<uint32_t, 8> qs_v;
+          qs_v.template select<4, 1>(0) = qs0_s;
+          qs_v.template select<4, 1>(4) = qs1_s;
+          const simd<uint32_t, 8> code =
+              ((qs_v >> ((lane & 3u) * 2u)) & 0x03030303u) | (((simd<uint32_t, 8>(hm_s) >> lane) & 0x01010101u) << 2);
+          simd<uint32_t, 8> signed_c = (code + 0x7c7c7c7cu) ^ 0x80808080u;
+          a_dw.template select<8, 1>(r * 8) = signed_c.template bit_cast_view<int32_t>();
+          const uint16_t ls = static_cast<uint16_t>(data[7]);
+          const float d = static_cast<float>(d8[r]);
+          sw[r] = (static_cast<float>(ls & 63u) - 32.f) * d;
+          sw2[r] = (static_cast<float>(ls >> 8) - 32.f) * d;
+        }
+        iq_dp_chunk_dpas<DecQ3k, NT>(a_dw.template bit_cast_view<int8_t>(), sw, sw2, sb_slm, jc, n, acc);
+      }
+      return;
+    }
+  }
+  constexpr bool kBaseMis2 = ((HB * DecQ3k::BX) & 2) != 0;
+  const size_t sb_off = static_cast<size_t>(sb_idx) * DecQ3k::BX;
+  simd<uint32_t, 64> hm8;
+  simd<float, 8> d8;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
+    if constexpr (!ODD) hm8.template select<8, 1>(r * 8) = iq_load_u32x8<kBaseMis2>(blk);
+    else if (r & 1) hm8.template select<8, 1>(r * 8) = iq_load_u32x8<!kBaseMis2>(blk);
+    else hm8.template select<8, 1>(r * 8) = iq_load_u32x8<kBaseMis2>(blk);
+    const uint16_t du = *reinterpret_cast<const uint16_t *>(blk + DecQ3k::kD);
+    d8[r] = static_cast<float>(sycl::bit_cast<sycl::half>(du));
+  }
+  simd<uint32_t, 64> qs8;
+#pragma unroll 1
+  for (int jc = jc0; jc < jc1; ++jc) {
+    if (jc == jc0 || jc == 4) {
+      const size_t qoff = static_cast<size_t>(DecQ3k::kQs + 32 * (jc / 4));
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
+        if constexpr (!ODD) qs8.template select<8, 1>(r * 8) = iq_load_u32x8<kBaseMis2>(blk + qoff);
+        else if (r & 1) qs8.template select<8, 1>(r * 8) = iq_load_u32x8<!kBaseMis2>(blk + qoff);
+        else qs8.template select<8, 1>(r * 8) = iq_load_u32x8<kBaseMis2>(blk + qoff);
+      }
+    }
+    simd<int32_t, 64> a_dw;
+    simd<float, 8> sw, sw2;
+    const int lo_off = DecQ3k::kScales + 2 * (jc & 3);
+    const int hi_off = DecQ3k::kScales + 8 + 2 * (jc & 1);
+    const int lo_sh = 4 * (jc / 4);
+    const int hi_sh = 2 * (jc / 2);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
+      auto codes = DecQ3k::unpack(simd<uint32_t, 8>(hm8.template select<8, 1>(r * 8)),
+                                  simd<uint32_t, 8>(qs8.template select<8, 1>(r * 8)), jc);
+      a_dw.template select<8, 1>(r * 8) = codes.template bit_cast_view<int32_t>();
+      const uint32_t lo_w = *reinterpret_cast<const uint16_t *>(blk + lo_off);
+      const uint32_t hi_w = *reinterpret_cast<const uint16_t *>(blk + hi_off);
+      const uint32_t ls = ((lo_w >> lo_sh) & 0x0f0fu) | (((hi_w >> hi_sh) & 0x0303u) << 4);
+      const float d = static_cast<float>(d8[r]);
+      sw[r] = (static_cast<float>(ls & 63u) - 32.f) * d;
+      sw2[r] = (static_cast<float>((ls >> 8) & 63u) - 32.f) * d;
+    }
+    iq_dp_chunk_dpas<DecQ3k, NT>(a_dw.template bit_cast_view<int8_t>(), sw, sw2, sb_slm, jc, n, acc);
+  }
+}
+
+// Direct per-chunk IQ3_S decoder (compact 14 B DOWN or native 110 B GATE_UP/DOWN):
+// 4 SIMD16 SLM grid gathers + SG=2 signs per chunk, zero wq[512]/IqCtx/iq_load_3bit (0 B spills at NT=8).
+template <int HB, int NT, bool ODD, bool DOWN>
+inline void iq_dp_half_iq3s(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb_slm, int n, SbChunks ch,
+                            simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
+  const int sb_idx = b0 + HB;
+  const int jc0 = DOWN ? ch.lo : 0;
+  const int jc1 = DOWN ? ch.hi : kInt8ChunksPerSb;
+  const simd<uint16_t, 8> sh8(0, 1);
+  if constexpr (DOWN) {
+    if (iq_compact_down<DecIq3s>(row_bytes)) {
+      const int first = wbase.p[0];
+      const int groups = row_bytes == 132u ? 9 : 18;
+      const int header = row_bytes == 132u ? 6 : 8;
+      simd<float, 8> d8;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const uint8_t *row = wbase.p + static_cast<size_t>(r) * row_bytes;
+        const uint16_t du = *reinterpret_cast<const uint16_t *>(row + 2 + 2 * sb_idx);
+        d8[r] = static_cast<float>(sycl::bit_cast<sycl::half>(du));
+      }
+      const simd<uint32_t, 8> off16(0, 2);
+#pragma unroll 1
+      for (int jc = jc0; jc < jc1; ++jc) {
+        const int gidx = sb_idx * 8 + jc - first;
+        if (gidx < 0 || gidx >= groups) continue;
+        simd<uint16_t, 64> idx64;
+        simd<uint16_t, 32> sb32;
+        simd<float, 8> sw;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          const uint8_t *p = wbase.p + static_cast<size_t>(r) * row_bytes + header + 14 * gidx;
+          simd<uint16_t, 8> data = esimd::gather<uint16_t, 8>(reinterpret_cast<const uint16_t *>(p - 2), off16);
+          simd<uint8_t, 16> bytes = data.template bit_cast_view<uint8_t>();
+          const simd<uint16_t, 8> q8 = simd<uint8_t, 8>(bytes.template select<8, 1>(2));
+          const uint16_t qh = static_cast<uint16_t>(static_cast<uint8_t>(bytes[14]));
+          idx64.template select<8, 1>(r * 8) =
+              q8 | (((simd<uint16_t, 8>(qh) >> sh8) & static_cast<uint16_t>(1)) << static_cast<uint16_t>(8));
+          sb32.template select<4, 1>(r * 4) = simd<uint8_t, 4>(bytes.template select<4, 1>(10));
+          sw[r] = (static_cast<float>(static_cast<uint8_t>(bytes[15])) * 2.f + 1.f) * static_cast<float>(d8[r]);
+        }
+        const simd<int8_t, 256> A = iq_apply_signs_sg2(iq_lookup32<3, 64>(idx64, iq::iq3s_grid), sb32);
+        iq_dp_chunk_dpas<DecIq3s, NT>(A, sw, simd<float, 8>(0.f), sb_slm, jc, n, acc);
+      }
+      return;
+    }
+  }
+  constexpr bool kBaseBlkMis2 = ((HB * DecIq3s::BX) & 2) != 0;
+  constexpr bool kBaseQsMis2 = !kBaseBlkMis2;
+  const size_t sb_off = static_cast<size_t>(sb_idx) * DecIq3s::BX;
+  simd<float, 8> d8;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
+    const uint16_t du = *reinterpret_cast<const uint16_t *>(blk);
+    d8[r] = static_cast<float>(sycl::bit_cast<sycl::half>(du));
+  }
+#pragma unroll 1
+  for (int jc = jc0; jc < jc1; ++jc) {
+    simd<uint16_t, 64> idx64;
+    simd<uint16_t, 32> sb32;
+    simd<float, 8> sw;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
+      simd<uint32_t, 2> q2;
+      if constexpr (!ODD) q2 = iq_load_u32x2<kBaseQsMis2>(blk + 2 + 8 * jc);
+      else if (r & 1) q2 = iq_load_u32x2<!kBaseQsMis2>(blk + 2 + 8 * jc);
+      else q2 = iq_load_u32x2<kBaseQsMis2>(blk + 2 + 8 * jc);
+      const simd<uint16_t, 8> q8 = simd<uint8_t, 8>(q2.template bit_cast_view<uint8_t>());
+      const uint16_t qh = blk[66 + jc];
+      idx64.template select<8, 1>(r * 8) =
+          q8 | (((simd<uint16_t, 8>(qh) >> sh8) & static_cast<uint16_t>(1)) << static_cast<uint16_t>(8));
+      const uint16_t *sp = reinterpret_cast<const uint16_t *>(blk + 74 + 4 * jc);
+      simd<uint16_t, 2> sw16;
+      sw16[0] = sp[0];
+      sw16[1] = sp[1];
+      sb32.template select<4, 1>(r * 4) = simd<uint8_t, 4>(sw16.template bit_cast_view<uint8_t>());
+      const uint32_t ls = (static_cast<uint32_t>(blk[106 + (jc >> 1)]) >> (4 * (jc & 1))) & 15u;
+      sw[r] = (static_cast<float>(ls) * 2.f + 1.f) * static_cast<float>(d8[r]);
+    }
+    const simd<int8_t, 256> A = iq_apply_signs_sg2(iq_lookup32<3, 64>(idx64, iq::iq3s_grid), sb32);
+    iq_dp_chunk_dpas<DecIq3s, NT>(A, sw, simd<float, 8>(0.f), sb_slm, jc, n, acc);
+  }
+}
+
+// Direct per-chunk IQ3_XXS decoder: skips dead DOWN chunks, zero wq[512]/IqCtx, 4 SIMD16 SLM gathers per chunk.
+template <int HB, int NT, bool ODD, bool DOWN>
+inline void iq_dp_half_iq3xxs(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb_slm, int n, SbChunks ch,
+                              simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
+  constexpr bool kBaseBlkMis2 = ((HB * DecIq3xxs::BX) & 2) != 0;
+  constexpr bool kBaseQsMis2 = !kBaseBlkMis2;
+  const int sb_idx = b0 + HB;
+  const int jc0 = DOWN ? ch.lo : 0;
+  const int jc1 = DOWN ? ch.hi : kInt8ChunksPerSb;
+  const size_t sb_off = static_cast<size_t>(sb_idx) * DecIq3xxs::BX;
+  simd<float, 8> d8;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
+    const uint16_t du = *reinterpret_cast<const uint16_t *>(blk);
+    d8[r] = static_cast<float>(sycl::bit_cast<sycl::half>(du));
+  }
+  const simd<uint32_t, 32> sh7 = (simd<uint32_t, 32>(0, 1) & 3u) * 7u;
+#pragma unroll 1
+  for (int jc = jc0; jc < jc1; ++jc) {
+    simd<uint16_t, 64> idx64;
+    simd<uint32_t, 8> aux8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const uint8_t *blk = wbase.p + static_cast<size_t>(r) * row_bytes + sb_off;
+      simd<uint32_t, 2> q2;
+      if constexpr (!ODD) q2 = iq_load_u32x2<kBaseQsMis2>(blk + 2 + 8 * jc);
+      else if (r & 1) q2 = iq_load_u32x2<!kBaseQsMis2>(blk + 2 + 8 * jc);
+      else q2 = iq_load_u32x2<kBaseQsMis2>(blk + 2 + 8 * jc);
+      idx64.template select<8, 1>(r * 8) = simd<uint8_t, 8>(q2.template bit_cast_view<uint8_t>());
+      const uint16_t *ap = reinterpret_cast<const uint16_t *>(blk + 66 + 4 * jc);
+      aux8[r] = static_cast<uint32_t>(ap[0]) | (static_cast<uint32_t>(ap[1]) << 16);
+    }
+    const simd<uint32_t, 32> auxb = aux8.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+    const simd<uint32_t, 32> s7 = (auxb >> sh7) & 127u;
+    const simd<uint16_t, 32> sb32 = s7 | ((esimd::cbit(s7) & 1u) << 7);
+    const simd<float, 8> sw = (simd<float, 8>(aux8 >> 28u) + 0.5f) * (0.5f * d8);
+    const simd<int8_t, 256> A = iq_apply_signs_sg2(iq_lookup32<3, 64>(idx64, iq::iq3xxs_grid), sb32);
+    iq_dp_chunk_dpas<DecIq3xxs, NT>(A, sw, simd<float, 8>(0.f), sb_slm, jc, n, acc);
+  }
+}
+
+// Generic 8-weight-row half for remaining formats (IQ1_S, IQ1_M, IQ2_*, IQ4_XS, Q4_K, Q6_K).
 template <typename DEC, int HB, int NT, bool ODD, bool DOWN>
 inline void iq_dp_half(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb, int n, SbChunks ch,
                        IqCtx &c, simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
@@ -147,14 +521,13 @@ inline void iq_dp_half(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb, in
     const int oo = ODD && (r & 1) ? (o + 2) & 3 : o;  // constant once unrolled
     const ptrdiff_t at = static_cast<ptrdiff_t>(r * row_bytes + off) + (o - oo);
     simd<uint32_t, NW> raw;
-    if constexpr (DEC::kType == IqType::mxfp4)
-      raw = iq_load_mx_tile(wbase.block(b0 + HB, DEC::BX), r, row_bytes, b0 + HB);
-    else raw = iq_load_down<DEC, 1, NW>(wbase.p + at + oo, row_bytes, b0 + HB, oo);
+    if constexpr (DOWN) raw = iq_load_down<DEC, 1, NW>(wbase.p + at + oo, row_bytes, b0 + HB, oo);
+    else raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(wbase.p + at));
     auto x8 = raw.template bit_cast_view<uint8_t>();
     auto x16 = raw.template bit_cast_view<uint16_t>();
     simd<int32_t, 64> w;
     simd<float, NS> sc;
-    DEC::template weights<DEC::kTableBytes ? 3 : 1, 1>(x8, x16, oo, c, w, sc);
+    DEC::template weights<DEC::kTableBytes ? 3 : 1, 2>(x8, x16, oo, c, w, sc);
     wq.template select<64, 1>(r * 64) = w;
     if constexpr (NS == 16) {
       ws.template select<8, 1>(r * 8) = sc.template select<8, 2>(0);
@@ -222,14 +595,34 @@ inline void iq_dp_half(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb, in
   }
 }
 
-template <typename DEC, int HB, int NT, bool ODD, bool DOWN>
+struct EmptyIqCtx {};
+
+template <typename DEC>
+inline constexpr bool kDirectChunkDec = DEC::kType == IqType::mxfp4 || DEC::kType == IqType::q3_k ||
+                                        DEC::kType == IqType::iq3_s || DEC::kType == IqType::iq3_xxs;
+
+template <typename DEC, int HB, int NT, bool ODD, bool DOWN, typename CTX>
 inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t sb, int n,
-                     int k_lo, int k_hi, IqCtx &c, simd<float, NT * 128> &acc0,
+                     int k_lo, int k_hi, CTX &c, simd<float, NT * 128> &acc0,
                      simd<float, NT * 128> &acc1) SYCL_ESIMD_FUNCTION {
   const SbChunks ch = DOWN ? iq_sb_live_chunks(b0 + HB, k_lo, k_hi) : SbChunks{0, kInt8ChunksPerSb};
   if (!ch.any()) return;
-  iq_dp_half<DEC, HB, NT, ODD, DOWN>(w0, row_bytes, b0, sb, n, ch, c, acc0);
-  iq_dp_half<DEC, HB, NT, ODD, DOWN>(w1, row_bytes, b0, sb, n, ch, c, acc1);
+  if constexpr (DEC::kType == IqType::mxfp4) {
+    iq_dp_half_mxfp4<HB, NT, DOWN>(w0, row_bytes, b0, sb, n, ch, acc0);
+    iq_dp_half_mxfp4<HB, NT, DOWN>(w1, row_bytes, b0, sb, n, ch, acc1);
+  } else if constexpr (DEC::kType == IqType::q3_k) {
+    iq_dp_half_q3k<HB, NT, ODD, DOWN>(w0, row_bytes, b0, sb, n, ch, acc0);
+    iq_dp_half_q3k<HB, NT, ODD, DOWN>(w1, row_bytes, b0, sb, n, ch, acc1);
+  } else if constexpr (DEC::kType == IqType::iq3_s) {
+    iq_dp_half_iq3s<HB, NT, ODD, DOWN>(w0, row_bytes, b0, sb, n, ch, acc0);
+    iq_dp_half_iq3s<HB, NT, ODD, DOWN>(w1, row_bytes, b0, sb, n, ch, acc1);
+  } else if constexpr (DEC::kType == IqType::iq3_xxs) {
+    iq_dp_half_iq3xxs<HB, NT, ODD, DOWN>(w0, row_bytes, b0, sb, n, ch, acc0);
+    iq_dp_half_iq3xxs<HB, NT, ODD, DOWN>(w1, row_bytes, b0, sb, n, ch, acc1);
+  } else {
+    iq_dp_half<DEC, HB, NT, ODD, DOWN>(w0, row_bytes, b0, sb, n, ch, c, acc0);
+    iq_dp_half<DEC, HB, NT, ODD, DOWN>(w1, row_bytes, b0, sb, n, ch, c, acc1);
+  }
 }
 
 template <typename DEC, bool DOWN, int NT, bool ODD>
@@ -270,7 +663,8 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles) {
         const bool live = DOWN || cb < a.inter_c;
         const auto w0 = iq_tile<DEC>(blob + a.off0, live ? cb : 0, a.row_bytes, 0, a.packed);
         const auto w1 = iq_tile<DEC>(blob + (DOWN ? a.off0 : a.off1), live ? cb + (DOWN ? 8 : 0) : 0, a.row_bytes, 0, a.packed);
-        IqCtx c = iq_ctx<DEC::kIL>();
+        std::conditional_t<kDirectChunkDec<DEC>, EmptyIqCtx, IqCtx> c;
+        if constexpr (!kDirectChunkDec<DEC>) c = iq_ctx<DEC::kIL>();
         simd<float, NT * 128> acc0(0.f), acc1(0.f);  // [tile][weight row m][list row]: rows 0-7, rows 8-15
         const int NB = (a.K + kQK - 1) / kQK;
         if constexpr (kDoubleBuf) {
