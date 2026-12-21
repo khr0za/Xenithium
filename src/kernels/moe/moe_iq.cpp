@@ -1,6 +1,6 @@
 // Xenithium · the decode MoE's routed experts over GGUF IQ card blobs (MoeShape::iq): gate_up and down.
 // Decoders after llama.cpp's ESIMD MoE GEMV v2 (ggml-sycl/moe-gemv-v2.cpp): one work-item computes R
-// weight rows over NB super-blocks of k, decodes in registers and uses dp4a on int8 activations (the Q8 rule of
+// weight rows over NB super-blocks of k, decodes in registers and uses dp4a or signed DPAS on int8 activations (the Q8 rule of
 // llama.cpp's quantize_q8_1: one scale per 32 values). Grid types put the signs on the weight bytes with
 // (g ^ m) + (m & 1): grid values are never 0, so no carry crosses a byte.
 // The activations (x for gate_up, h for down) are quantised once by a small launch first (iq_prequant); without room
@@ -26,6 +26,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "moe/iq_decode_pass.hpp"
 #include "moe/moe_iq_dec.hpp"
 #include "moe/moe_mxfp4_dec.hpp"
 #include "xenithium/util/env.hpp"
@@ -82,18 +83,6 @@ inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, s
       const simd<int32_t, 8> p8 = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
       acc.template select<8, 1>((m * R + r) * 8) += simd<float, 8>(p8) * (sc * dy);
     }
-  }
-}
-
-// The next MR rows of a slot's mask (ascending); entries past the last row repeat it (computed, not stored).
-template <int MR>
-inline void iq_next_rows(uint32_t &mm, int (&row)[MR]) SYCL_ESIMD_FUNCTION {
-  int last = 0;
-#pragma unroll
-  for (int i = 0; i < MR; ++i) {
-    last = mm ? __builtin_ctz(mm) : last;
-    row[i] = last;
-    mm &= mm - 1u;  // 0 stays 0
   }
 }
 
@@ -312,31 +301,12 @@ inline void iq_pass_rows(const int32_t *rowmap, uint32_t &mm, int first, int n, 
   }
 }
 
-// One pass of a gate_up work-group: the slot's next PR rows (p0 rows are done). Every item: its part sums to SLM (at
-// byte `tab`); its tile's first item sums the parts and stores h. PR = the instance's MR, or the pass's live rows (1, 2).
-// t: the item's tile of the work-group (one tile; XEN_IQ_HPQ: the 32 / R tiles of 32 h columns). With IqGuArgs::hq the
-// tiles' first items also leave their h values (after the bf16 rounding, as fp32) in SLM, and item 0 quantises the
-// rows' 32-value groups with iq_quant_v (iq_prequant's rule on the same values: the same codes and scales) and stores
-// them where iq_prequant does: codes at byte 2 K + column of the h row, the scale at byte 3 K + column / 8.
-template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ>
-inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)[R], IqCtx &c, uint32_t &mm, int first, int n, int p0, int lid, int t,
-                       int s, int j, size_t hbase, int tab) SYCL_ESIMD_FUNCTION {
+// Reduce gate and up in the same k order for both dp4a and DPAS.
+template <int R, int PR, bool Fuse>
+inline void iq_gu_store(const IqGuArgs &a, simd<float, PR * R> sums, const int (&idx)[PR], int n, int p0, int lid, int t, int j,
+                        size_t hbase, int tab) SYCL_ESIMD_FUNCTION {
   constexpr int kT = 32 / R;
   const int t0 = t * 2 * a.S, qtab = tab + kT * 2 * a.S * PR * R * 4;  // the tile's first item; the tiles' h values
-  int idx[PR], xr[PR];
-  iq_pass_rows<LIST, PR>(a.rowmap, mm, first, n, p0, idx, xr);
-  simd<int32_t, PR * NB * 64> aq;
-  simd<float, PR * NB * 8> ad;
-#pragma unroll
-  for (int m = 0; m < PR; ++m) {
-    simd<int32_t, NB * 64> qm;
-    simd<float, NB * 8> dm;
-    if constexpr (PQ) iq_pq_load<NB>(a.pq, static_cast<size_t>(xr[m]), s * NB, qm, dm);
-    else iq_quant<NB, DEC::kIL>(a.x + static_cast<size_t>(xr[m]) * a.H + s * NB * kQK, qm, dm);
-    aq.template select<NB * 64, 1>(m * NB * 64) = qm;
-    ad.template select<NB * 8, 1>(m * NB * 8) = dm;
-  }
-  const simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad, a.zero);
   esimd::slm_block_store<float, PR * R>(tab + lid * PR * R * 4, sums);
   esimd::barrier();
   if (lid == t0) {
@@ -365,12 +335,12 @@ inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
           esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t *>(hp + __builtin_ctz(zm) * 32), simd<uint32_t, 16>(0u));
       }
     }
-    if constexpr (!LIST) {
+    if constexpr (Fuse) {
       if (a.hq) esimd::slm_block_store<float, PR * R>(qtab + t * PR * R * 4, simd<float, PR * R>(hv));
     }
   }
   esimd::barrier();  // the SLM sums are free again
-  if constexpr (!LIST) {
+  if constexpr (Fuse) {
     if (a.hq) {  // uniform
       if (lid == 0) {
         simd<float, PR * 32> v;
@@ -397,6 +367,32 @@ inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
       esimd::barrier();  // the tiles' h values are free again
     }
   }
+}
+
+// One pass of a gate_up work-group: the slot's next PR rows (p0 rows are done). Every item: its part sums to SLM (at
+// byte `tab`); its tile's first item sums the parts and stores h. PR = the instance's MR, or the pass's live rows (1, 2).
+// t: the item's tile of the work-group (one tile; XEN_IQ_HPQ: the 32 / R tiles of 32 h columns). With IqGuArgs::hq the
+// tiles' first items also leave their h values (after the bf16 rounding, as fp32) in SLM, and item 0 quantises the
+// rows' 32-value groups with iq_quant_v (iq_prequant's rule on the same values: the same codes and scales) and stores
+// them where iq_prequant does: codes at byte 2 K + column of the h row, the scale at byte 3 K + column / 8.
+template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ>
+inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)[R], IqCtx &c, uint32_t &mm, int first, int n, int p0, int lid, int t,
+                       int s, int j, size_t hbase, int tab) SYCL_ESIMD_FUNCTION {
+  int idx[PR], xr[PR];
+  iq_pass_rows<LIST, PR>(a.rowmap, mm, first, n, p0, idx, xr);
+  simd<int32_t, PR * NB * 64> aq;
+  simd<float, PR * NB * 8> ad;
+#pragma unroll
+  for (int m = 0; m < PR; ++m) {
+    simd<int32_t, NB * 64> qm;
+    simd<float, NB * 8> dm;
+    if constexpr (PQ) iq_pq_load<NB>(a.pq, static_cast<size_t>(xr[m]), s * NB, qm, dm);
+    else iq_quant<NB, DEC::kIL>(a.x + static_cast<size_t>(xr[m]) * a.H + s * NB * kQK, qm, dm);
+    aq.template select<NB * 64, 1>(m * NB * 64) = qm;
+    ad.template select<NB * 8, 1>(m * NB * 8) = dm;
+  }
+  const simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad, a.zero);
+  iq_gu_store<R, PR, !LIST>(a, sums, idx, n, p0, lid, t, j, hbase, tab);
 }
 
 template <int T, int LK, int SG, int NB, int R, int MR, bool LIST, bool PQ>
@@ -589,6 +585,210 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
       });
 }
 
+// Each lane reads one output column. IQ1_S and IQ2_XXS blocks are only
+// halfword aligned, including odd columns of a three-block down shard.
+template <int N>
+inline simd<uint16_t, N> iq_words(const uint8_t *p, simd<uint32_t, N> offsets) SYCL_ESIMD_FUNCTION {
+  return esimd::gather<uint16_t, N>(reinterpret_cast<const uint16_t *>(p), offsets);
+}
+
+template <int N>
+inline simd<uint32_t, N> iq_dwords(const uint8_t *p, simd<uint32_t, N> offsets) SYCL_ESIMD_FUNCTION {
+  return simd<uint32_t, N>(iq_words(p, offsets)) | (simd<uint32_t, N>(iq_words(p + 2, offsets)) << 16);
+}
+
+// Decode only the 32 weights per column consumed by the next signed DPAS.
+// The four grid lookups each supply two consecutive VNNI dwords.
+template <typename DEC, int LK, int SG>
+inline simd<int8_t, 512> iq_dpas_b(const uint8_t *block, simd<uint32_t, 16> offsets, int g, simd<float, 16> d, IqCtx &ctx,
+                                   simd<float, 16> &sc) SYCL_ESIMD_FUNCTION {
+  simd<uint32_t, 128> bv;
+  if constexpr (std::is_same_v<DEC, DecIq1s>) {
+    const auto qs = iq_dwords(block + iq::kIq1sQs + 4 * g, offsets);
+    const auto qh = iq_words(block + iq::kIq1sQh + 2 * g, offsets);
+    const auto bias = iq1s_bias(simd<uint32_t, 16>(qh));
+    sc = (simd<float, 16>((simd<uint32_t, 16>(qh) >> 12u) & 7u) * 2.f + 1.f) * (0.125f * d);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const simd<uint16_t, 16> low = (qs >> (8 * l)) & 255u;
+      const auto idx = iq1s_index(low, qh, simd<uint16_t, 16>(3 * l));
+      simd<uint32_t, 16> lo, hi;
+      iq1s_unpack(iq_lookup32<LK>(idx, iq::iq1s_grid_gpu), bias, lo, hi);
+      bv.template select<16, 1>(iq_dpas_index(0, 2 * l)) = lo;
+      bv.template select<16, 1>(iq_dpas_index(0, 2 * l + 1)) = hi;
+    }
+  } else {
+    static_assert(std::is_same_v<DEC, DecIq2xxs>);
+    const auto qs = iq_dwords(block + 2 + 8 * g, offsets);
+    const auto aux = iq_dwords(block + 6 + 8 * g, offsets);
+    sc = (simd<float, 16>(aux >> 28u) + 0.5f) * (0.25f * d);
+#pragma unroll
+    for (int l = 0; l < 4; l += 2) {
+      simd<uint16_t, 32> idx, signs;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        idx.template select<16, 1>(16 * j) = (qs >> (8 * (l + j))) & 255u;
+        const simd<uint32_t, 16> s7 = (aux >> (7 * (l + j))) & 127u;
+        signs.template select<16, 1>(16 * j) = s7 | ((esimd::cbit(s7) & 1u) << 7);
+      }
+      auto w = iq_signs<SG>(iq_lookup64<LK>(idx, iq::iq2xxs_grid), signs, ctx);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        bv.template select<16, 1>(iq_dpas_index(0, 2 * l + j)) = w.template select<16, 2>((j / 2) * 32 + j % 2);
+    }
+  }
+  return bv.template bit_cast_view<int8_t>();
+}
+
+// Walk the reduction tree in leaf order (0,4,2,6,1,5,3,7). This is
+// iq_rows' three half sums with just one pending left operand per level.
+// Read one 32-byte activation group per row, not a full super-block.
+template <typename DEC, int LK, int SG, int NB, int MR>
+inline simd<float, MR * 16> iq_dpas_rows(const uint8_t *wp, uint32_t stride, IqCtx &ctx, const IqPq &pq,
+                                         size_t base, const int (&idx)[MR], int s, float zero) SYCL_ESIMD_FUNCTION {
+  namespace xmx = esimd::xmx;
+  constexpr int N = MR * 16;
+  const simd<uint32_t, 16> offsets(0, stride);
+  simd<float, N> pair(0.f), quad(0.f), half(0.f), sum(0.f);
+#pragma nounroll
+  for (int i = 0; i < 8; ++i) {
+    const int g = ((i & 1) << 2) | (i & 2) | (i >> 2);
+    sum = zero;
+#pragma nounroll
+    for (int b = 0; b < NB; ++b) {
+      const uint8_t *block = wp + b * DEC::BX;
+      auto bits = iq_words(block, offsets);
+      const simd<float, 16> d = bits.template bit_cast_view<sycl::half>().read();
+      simd<float, 16> sc;
+      const auto bv = iq_dpas_b<DEC, LK, SG>(block, offsets, g, d, ctx, sc);
+      const int group = (s * NB + b) * 8 + g;
+      simd<uint32_t, MR * 8> a;
+      simd<float, MR> dy;
+#pragma unroll
+      for (int m = 0; m < MR; ++m) {
+        const uint8_t *rp = pq.base + (base + idx[m]) * pq.rstride;
+        a.template select<8, 1>(m * 8) = iq_load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
+        dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
+      }
+      const simd<int8_t, MR * 32> av = a.template bit_cast_view<int8_t>();
+      simd<int32_t, N> dot = xmx::dpas<8, MR, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8,
+                                       xmx::dpas_argument_type::s8, N, 512, MR * 32>(simd<int32_t, N>(0), bv, av);
+#pragma unroll
+      for (int m = 0; m < MR; ++m) {
+        const simd<float, 16> p = dot.template select<16, 1>(m * 16).read();
+        sum.template select<16, 1>(m * 16) += p * (sc * static_cast<float>(dy[m]));
+      }
+    }
+    if (!(i & 1)) {
+      pair = sum;
+    } else if (!(i & 2)) {
+      quad = pair + sum;
+    } else {
+      sum = quad + (pair + sum);
+      if (i == 3) half = sum;
+    }
+  }
+  return half + sum;
+}
+
+template <typename DEC, int LK, int SG, int NB, int MR, typename Args>
+inline void iq_group_pass(const Args &a, const uint8_t *wp, IqCtx &ctx, uint32_t &mask,
+                          int n, int p0, int lid, int s, int tile, size_t hbase, int tab) SYCL_ESIMD_FUNCTION {
+  constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
+  int idx[MR];
+  iq_next_rows(mask, idx);
+  auto sums = iq_dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, gu ? 0 : hbase, idx, s, a.zero);
+  if constexpr (gu) {
+    iq_gu_store<16, MR, false>(a, sums, idx, n, p0, lid, 0, tile, hbase, tab);
+  } else {
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+      if (p0 + m >= n) break;
+      esimd::block_store<float, 16>(a.partial + (hbase + idx[m]) * a.H + tile * 16, sums.template select<16, 1>(m * 16).read());
+    }
+  }
+}
+
+// A slot already deduplicates the expert. Choose its tile on the device each replay.
+// Keep the narrow dp4a grid for singleton masks. Shared experts use the first
+// fraction of that grid, with 16 columns per item and no second launch or list.
+template <typename DEC, int NB, typename Args>
+struct IqGroupedK {
+  static constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
+  static constexpr int R = gu ? 8 : NB == 2 ? 4 : 2;
+  Args a;
+  int nl, columns, items, wg;
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+  }
+
+  void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+    constexpr bool iq1 = std::is_same_v<DEC, DecIq1s>;
+    constexpr int LK = iq1 ? (gu ? 3 : 1) : 2, SG = iq1 ? 1 : 2;
+    constexpr int tab = LK == 3 ? DEC::kTableBytes : 0;
+    constexpr int red = gu ? 2 * kIqSMax * 4 * 16 * sizeof(float) : 0;
+    constexpr int NW = (NB * DEC::BX + 3) / 4;
+    constexpr bool odd = NB * DEC::BX % 4 != 0;
+    if constexpr (gu) esimd::slm_init<tab + red>();
+    const int lid = static_cast<int>(it.get_local_id(1)), j = static_cast<int>(it.get_group(1));
+    const int tile = gu ? j : j * items + lid;
+    const int s = gu ? lid % a.S : 0;
+    IqCtx ctx = iq_ctx<false>();
+    bool ready = false;
+    for (int hi = static_cast<int>(it.get_group(0)); hi < nl; hi += wg) {
+      int u, first, n;
+      const uint8_t *blob;
+      uint32_t mask;
+      if (!iq_grid_slot(a.rt, a.cap, nl, hi, u)) break;
+      if (!iq_wg_rows<false>(a.rt, nullptr, nullptr, nullptr, u, blob, mask, first, n)) continue;
+      if (n > 1 && tile >= columns / 16) continue;
+      if constexpr (LK == 3) {
+        if (!ready) iq_slm_table<DEC>(lid, items);
+        ready = true;
+      }
+      const size_t hbase = static_cast<size_t>(u) * a.kM;
+      if constexpr (gu) blob += (lid < a.S ? a.gate_off : a.up_off) + s * (NB * DEC::BX);
+      else blob += a.down_off;
+      const uint8_t *wp = blob + static_cast<size_t>(tile) * (n == 1 ? R : 16) * a.row_bytes;
+      if (n == 1) {
+        simd<uint32_t, NW> raw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+          raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + r * a.row_bytes - (odd && (r & 1) ? 2 : 0)));
+        int idx[1];
+        iq_next_rows(mask, idx);
+        simd<int32_t, NB * 64> aq;
+        simd<float, NB * 8> ad;
+        iq_pq_load<NB>(a.pq, (gu ? 0 : hbase) + idx[0], s * NB, aq, ad);
+        const auto sums = iq_rows<DEC, LK, SG, NB, R, 1>(raw, ctx, aq, ad, a.zero);
+        if constexpr (gu) iq_gu_store<R, 1, false>(a, sums, idx, 1, 0, lid, 0, tile, hbase, tab);
+        else esimd::block_store<float, R>(a.partial + (hbase + idx[0]) * a.H + tile * R, sums);
+        continue;
+      }
+      for (int p0 = 0; p0 < n;) {
+        const int pr = iq_decode_width(n - p0, a.row2 != 0);
+        if (pr == 4) iq_group_pass<DEC, LK, SG, NB, 4>(a, wp, ctx, mask, n, p0, lid, s, tile, hbase, tab);
+        else if (pr == 2) iq_group_pass<DEC, LK, SG, NB, 2>(a, wp, ctx, mask, n, p0, lid, s, tile, hbase, tab);
+        else iq_group_pass<DEC, LK, SG, NB, 1>(a, wp, ctx, mask, n, p0, lid, s, tile, hbase, tab);
+        p0 += pr;
+      }
+    }
+  }
+};
+
+template <typename DEC, int NB, typename Args>
+sycl::event iq_grouped(sycl::queue &q, const Args &a, int nl, int columns) {
+  using Kernel = IqGroupedK<DEC, NB, Args>;
+  int items;
+  if constexpr (Kernel::gu) items = 2 * a.S;
+  else items = a.G;
+  const int wg = a.cap > 0 ? a.cap : nl;
+  const int tiles = columns / Kernel::R / (Kernel::gu ? 1 : items);
+  return q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(wg), static_cast<size_t>(tiles) * items}, {1, static_cast<size_t>(items)}),
+                        Kernel{a, nl, columns, items, wg});
+}
+
 // ---- dispatch --------------------------------------------------------------------------------------------------------
 // inter_c: a multiple of 512 (GLM), or DeepSeek's padded down (h_pad > 0, inter_c a multiple of 16, the dn_k window
 // inside an h row): 2 cards with 5 super-blocks per card row, or 4 cards with 3 (the card's columns start and end at a
@@ -673,8 +873,8 @@ sycl::event dn_by_variant(sycl::queue &q, const IqDnArgs &a, int nl, IqConfig c)
 template <typename DEC>
 constexpr bool kDsDown = std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s> || std::is_same_v<DEC, DecIq2xxs> || std::is_same_v<DEC, DecIq2xs>;
 
-// NB super-blocks per card row (5; 3 on 4 cards): one work-item per 2-row group (S 1), one row per pass. With 32-row
-// steps most experts get about 1 row. Rows per work-item: 2 (the default), 4, or 8 (also every lookup / sign variant).
+// S = 1. Keep the measured single-row tiles and explicit tuning variants.
+// The 16-value scale formats stay on dp4a, with four live rows per pass on TP4/8.
 // NB 5, card B, 00:49-00:53, 1 row x 6 experts, rows 2 / 4 / 8: iq2_xs 34 / 55 / 189-440 us, iq2_xxs 31 / 50 / 198-408 us,
 // iq1_m 29 / 46 / 64-112 us (rows 8: two levels from run to run). NB 3: not timed.
 template <typename DEC, int NB>
@@ -682,15 +882,20 @@ sycl::event dn_ds(sycl::queue &q, IqDnArgs a, int nl, IqConfig c, int rows) {
   a.S = 1;
   constexpr bool kNoSign = std::is_same_v<DEC, DecIq1m> || std::is_same_v<DEC, DecIq1s>;
   constexpr int LK = kNoSign ? 1 : 2, SG = kNoSign ? 1 : 2;
-  if (!a.pq.base) return iq_down<DEC, LK, SG, NB, 2, 1, false, false>(q, a, nl);
+  if (!a.pq.base) {
+    if constexpr (NB <= 3)
+      if (rows > 1) return iq_down<DEC, LK, SG, NB, 2, 4, false, false>(q, a, nl);
+    return iq_down<DEC, LK, SG, NB, 2, 1, false, false>(q, a, nl);
+  }
   if (c.rows == 8 || c.lookup != 0) return dn_by_variant<DEC, NB, 8, 1, true>(q, a, nl, c);
-  // TP8's two blocks fit a 4x4 pass. Reuse each h record across four output
-  // columns and each decoded block across up to four routed rows. iq_down
-  // still uses exact 1/2-row passes for sparse expert masks.
-  if constexpr (NB == 2) {
+  if constexpr (NB <= 3) {
+    constexpr int R = NB == 2 ? 4 : 2;
     if (c.rows == 0) {
-      if (rows == 1) return iq_down<DEC, LK, SG, NB, 4, 1, false, true>(q, a, nl);
-      return iq_down<DEC, LK, SG, NB, 4, 4, false, true>(q, a, nl);
+      if (rows == 1) return iq_down<DEC, LK, SG, NB, R, 1, false, true>(q, a, nl);
+      if constexpr (std::is_same_v<DEC, DecIq1s> || std::is_same_v<DEC, DecIq2xxs>)
+        return iq_grouped<DEC, NB>(q, a, nl, a.H);
+      else
+        return iq_down<DEC, LK, SG, NB, R, 4, false, true>(q, a, nl);
     }
   }
   if (c.rows == 4) return iq_down<DEC, LK, SG, NB, 4, 1, false, true>(q, a, nl);
@@ -698,7 +903,12 @@ sycl::event dn_ds(sycl::queue &q, IqDnArgs a, int nl, IqConfig c, int rows) {
 }
 
 template <typename DEC>
-sycl::event gu_by_type(sycl::queue &q, const IqGuArgs &a, int nl, int inter_c, int rows, IqConfig c) {
+sycl::event gu_by_type(sycl::queue &q, const IqGuArgs &a, int nl, const IqBlobLayout &l, int rows, IqConfig c) {
+  const int inter_c = l.inter_c();
+  if constexpr (std::is_same_v<DEC, DecIq1s> || std::is_same_v<DEC, DecIq2xxs>) {
+    if (rows > 1 && a.pq.base && !a.hq && !c.rows && !c.lookup && !c.signs && (l.cards == 4 || l.cards == 8))
+      return iq_grouped<DEC, 2>(q, a, nl, inter_c);
+  }
   if (c.rows == 16) {  // the default lookup and signs; pre-quantised x only (the work-items' own quantising spilled)
     if (!a.pq.base) throw std::invalid_argument("moe_iq_gate_up: rows 16 needs the pre-quantised x (XEN_IQ_PREQ)");
     if (rows == 1) return iq_gate_up<DEC, 2, 2, 2, 16, 1, false, true>(q, a, nl, inter_c / 16);
@@ -911,15 +1121,15 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
   }
   sycl::event e;
   switch (l.gu) {
-    case IqType::iq2_xxs: e = gu_by_type<DecIq2xxs>(q, a, nl, l.inter_c(), rows, c); break;
-    case IqType::iq2_s: e = gu_by_type<DecIq2s>(q, a, nl, l.inter_c(), rows, c); break;
-    case IqType::iq2_xs: e = gu_by_type<DecIq2xs>(q, a, nl, l.inter_c(), rows, c); break;
-    case IqType::iq3_s: e = gu_by_type<DecIq3s>(q, a, nl, l.inter_c(), rows, c); break;
-    case IqType::mxfp4: e = gu_by_type<DecMxfp4Device>(q, a, nl, l.inter_c(), rows, c); break;
-    case IqType::iq4_xs: e = gu_by_type<DecIq4xs>(q, a, nl, l.inter_c(), rows, c); break;
+    case IqType::iq2_xxs: e = gu_by_type<DecIq2xxs>(q, a, nl, l, rows, c); break;
+    case IqType::iq2_s: e = gu_by_type<DecIq2s>(q, a, nl, l, rows, c); break;
+    case IqType::iq2_xs: e = gu_by_type<DecIq2xs>(q, a, nl, l, rows, c); break;
+    case IqType::iq3_s: e = gu_by_type<DecIq3s>(q, a, nl, l, rows, c); break;
+    case IqType::mxfp4: e = gu_by_type<DecMxfp4Device>(q, a, nl, l, rows, c); break;
+    case IqType::iq4_xs: e = gu_by_type<DecIq4xs>(q, a, nl, l, rows, c); break;
     case IqType::q4_k: e = gu_q4k(q, a, nl, l.inter_c(), rows); break;
-    case IqType::iq1_m: e = gu_by_type<DecIq1m>(q, a, nl, l.inter_c(), rows, c); break;
-    case IqType::iq1_s: e = gu_by_type<DecIq1s>(q, a, nl, l.inter_c(), rows, c); break;
+    case IqType::iq1_m: e = gu_by_type<DecIq1m>(q, a, nl, l, rows, c); break;
+    case IqType::iq1_s: e = gu_by_type<DecIq1s>(q, a, nl, l, rows, c); break;
     default: throw std::invalid_argument("moe_iq_gate_up: no decoder for this gate / up type");
   }
   if (pre) *pre = pq ? pe : e;
