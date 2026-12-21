@@ -22,8 +22,8 @@ constexpr int kOaK = kG * kL;  // Woa's k: the 8 heads of a group
 // W packed as dense.hpp: block (128-k group gk, 16-row tile t) = 8 calls of 16 k x 16 rows in VNNI order, which widen to
 // the DPAS B operand as they are. One work-group of KS threads per tile: thread j sums the 128-k groups
 // [j 32 / KS, (j + 1) 32 / KS) for every live row; all KS threads reduce rows round-robin in thread order (0..KS-1),
-// scale and round. KS depends only on tile count (TP8: 64 tiles -> KS=32, TP4: 128 -> KS=16, TP2: 256 -> KS=8),
-// filling all 2,048 B70 thread slots while keeping identical bits across R=1..32 and across cards.
+// scale and round. KS depends on tile count and small-R TP8 batching (TP8: 64 tiles -> KS=8 for R=1..4 to avoid
+// over-splitting overhead, KS=32 for R>=5; TP4: 128 -> KS=16; TP2: 256 -> KS=8), filling B70 thread slots cleanly.
 constexpr auto kStreamL1L2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
                                                esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
 
@@ -36,7 +36,10 @@ inline esimd::simd<bf16, kDenseCallElems> widen_i8_call(esimd::simd<int8_t, kDen
   return b;
 }
 
-inline int oa_ks(int tiles) { return tiles <= 64 ? 32 : (tiles <= 128 ? 16 : 8); }
+inline int oa_ks(int tiles, int rows) {
+  if (tiles <= 64) return rows <= 4 ? 8 : 32;
+  return tiles <= 128 ? 16 : 8;
+}
 
 // 1..8 rows: exact DPAS repeat count MC, 512-byte double-buffered streaming weight loads, 2D A loads (MC >= 2),
 // parallel round-robin SLM reduction.
@@ -270,7 +273,7 @@ sycl::event group_mv_ks(sycl::queue &q, int rows, const DenseWeights &w, int o_r
 
 sycl::event group_mv_dispatch(sycl::queue &q, int rows, const DenseWeights &w, int o_rank, const bf16 *x, int x_ld, bf16 *y) {
   if (rows < 1 || rows > kCsaMaxRows) throw std::invalid_argument("csa_proj_out: rows 1..64");
-  const int ks = oa_ks(w.n / 16);
+  const int ks = oa_ks(w.n / 16, rows);
   if (ks >= 32) return group_mv_ks<32>(q, rows, w, o_rank, x, x_ld, y);
   if (ks >= 16) return group_mv_ks<16>(q, rows, w, o_rank, x, x_ld, y);
   return group_mv_ks<8>(q, rows, w, o_rank, x, x_ld, y);

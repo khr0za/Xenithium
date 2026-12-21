@@ -46,7 +46,7 @@ inline float f16_bits_to_f32(uint16_t u) {
   return static_cast<float>(h);
 }
 
-// Exact host mirrors of quant_e4m3_32 / dequant_e4m3_32 / quant_e2m1_32 / dequant_e2m1_32 in csa.cpp & csa_index.cpp.
+// Exact host mirrors of quant_e4m3_32 / dequant_e4m3_16 / quant_e2m1_32 / dequant_e2m1_16 in csa.cpp & csa_index.cpp.
 void host_quant_e4m3_32(const float *v, uint8_t *q_out, uint16_t &scale_bf16) {
   float amax = 0.f;
   for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
@@ -71,14 +71,19 @@ void host_quant_e4m3_32(const float *v, uint8_t *q_out, uint16_t &scale_bf16) {
   }
 }
 
-void host_dequant_e4m3_32(const uint8_t *b, uint16_t scale_bf16, float *out_bf16) {
+void host_dequant_e4m3_16(const uint8_t *b, uint16_t scale_bf16, float *out_bf16) {
   const float sc = k::bf16_value(scale_bf16) * 256.f;
-  for (int i = 0; i < 32; ++i) {
+  for (int i = 0; i < 16; ++i) {
     const int8_t sb = static_cast<int8_t>(b[i]);
     const int16_t s = static_cast<int16_t>(sb);
     const uint16_t h = static_cast<uint16_t>((static_cast<uint16_t>(s) << 7) & 0xBF80u);
     out_bf16[i] = bf16_round(f16_bits_to_f32(h) * sc);
   }
+}
+
+void host_dequant_e4m3_32(const uint8_t *b, uint16_t scale_bf16, float *out_bf16) {
+  host_dequant_e4m3_16(b, scale_bf16, out_bf16);
+  host_dequant_e4m3_16(b + 16, scale_bf16, out_bf16 + 16);
 }
 
 void host_quant_e2m1_32(const float *v, uint8_t *q_out, uint16_t &scale_bf16) {
@@ -112,13 +117,18 @@ void host_quant_e2m1_32(const float *v, uint8_t *q_out, uint16_t &scale_bf16) {
   for (int i = 0; i < 16; ++i) q_out[i] = static_cast<uint8_t>(c[i] | (c[i + 16] << 4));
 }
 
-void host_dequant_e2m1_32(const uint8_t *packed, uint16_t scale_bf16, float *out_bf16) {
+void host_dequant_e2m1_16(const uint8_t *packed, bool hi_half, uint16_t scale_bf16, float *out_bf16) {
   static constexpr int16_t kLut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
   const float hs = k::bf16_value(scale_bf16) * 0.5f;
   for (int i = 0; i < 16; ++i) {
-    out_bf16[i] = bf16_round(static_cast<float>(kLut[packed[i] & 15u]) * hs);
-    out_bf16[i + 16] = bf16_round(static_cast<float>(kLut[packed[i] >> 4]) * hs);
+    const uint8_t nib = hi_half ? static_cast<uint8_t>(packed[i] >> 4) : static_cast<uint8_t>(packed[i] & 15u);
+    out_bf16[i] = bf16_round(static_cast<float>(kLut[nib]) * hs);
   }
+}
+
+void host_dequant_e2m1_32(const uint8_t *packed, uint16_t scale_bf16, float *out_bf16) {
+  host_dequant_e2m1_16(packed, false, scale_bf16, out_bf16);
+  host_dequant_e2m1_16(packed, true, scale_bf16, out_bf16 + 16);
 }
 
 struct QuantPool {
@@ -300,7 +310,11 @@ void test_woa_r64() {
   for (int tp : {8, 4}) {
     const int ng = (tp == 8) ? 1 : 2;
     const int o_rank = 64;  // scaled o_rank (multiple of 16) keeping full kOaK=4096 and exact KS schedule
-    const int ks = (tp == 8) ? 32 : 16;
+    const int real_tiles = ng * (1024 / 16);  // TP8: 64, TP4: 128
+    auto ks_for = [&](int r) {
+      if (real_tiles <= 64) return r <= 4 ? 8 : 32;
+      return real_tiles <= 128 ? 16 : 8;
+    };
     const int n = ng * o_rank;
     std::vector<float> w_f32(static_cast<size_t>(n) * kOaK);
     for (auto &v : w_f32) v = nd(rng);
@@ -323,27 +337,39 @@ void test_woa_r64() {
     std::vector<float> ol_all(static_cast<size_t>(kMaxR) * ng * kOaK);
     for (auto &v : ol_all) v = bf16_round(nd(rng));
 
-    // Reference R=1 per row.
-    std::vector<uint16_t> ref_r1(static_cast<size_t>(kMaxR) * n);
+    // Reference R=1 per row for small-R KS and wide-R KS.
+    const int ks_small = ks_for(1), ks_wide = ks_for(64);
+    std::vector<uint16_t> ref_small(static_cast<size_t>(kMaxR) * n), ref_wide(static_cast<size_t>(kMaxR) * n);
     for (int r = 0; r < kMaxR; ++r) {
       std::vector<float> x1(ol_all.begin() + static_cast<size_t>(r) * ng * kOaK,
                             ol_all.begin() + static_cast<size_t>(r + 1) * ng * kOaK);
       std::vector<uint16_t> o1;
-      run_woa_mirror(1, ng, o_rank, ks, x1, w_packed, scale, o1);
-      std::copy(o1.begin(), o1.end(), ref_r1.begin() + static_cast<size_t>(r) * n);
+      run_woa_mirror(1, ng, o_rank, ks_small, x1, w_packed, scale, o1);
+      std::copy(o1.begin(), o1.end(), ref_small.begin() + static_cast<size_t>(r) * n);
+      if (ks_wide == ks_small) {
+        std::copy(o1.begin(), o1.end(), ref_wide.begin() + static_cast<size_t>(r) * n);
+      } else {
+        run_woa_mirror(1, ng, o_rank, ks_wide, x1, w_packed, scale, o1);
+        std::copy(o1.begin(), o1.end(), ref_wide.begin() + static_cast<size_t>(r) * n);
+      }
     }
 
     int bit_diffs = 0;
-    for (int R : {1, 2, 4, 8, 16, 32, 33, 48, 63, 64}) {
+    double cross_ks_err = 0.0;
+    for (int R : {1, 2, 4, 5, 8, 16, 32, 33, 48, 63, 64}) {
+      const int ks = ks_for(R);
+      const auto &ref = (ks == ks_small) ? ref_small : ref_wide;
       std::vector<uint16_t> out;
       run_woa_mirror(R, ng, o_rank, ks, ol_all, w_packed, scale, out);
-      for (size_t i = 0; i < out.size(); ++i)
-        if (out[i] != ref_r1[i]) ++bit_diffs;
+      for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i] != ref[i]) ++bit_diffs;
+        cross_ks_err = std::max(cross_ks_err, std::fabs(static_cast<double>(k::bf16_value(out[i])) - static_cast<double>(k::bf16_value(ref_small[i]))));
+      }
     }
     char msg[256];
-    std::snprintf(msg, sizeof msg, "Woa CsaGroupMvCK TP%d (KS=%d) bit-exact invariance across R=1..64: bit_diffs=%d",
-                  tp, ks, bit_diffs);
-    expect(bit_diffs == 0, msg);
+    std::snprintf(msg, sizeof msg, "Woa CsaGroupMvCK TP%d (KS=%d small, %d wide) invariance R=1..64: bit_diffs=%d cross_err=%.2e",
+                  tp, ks_small, ks_wide, bit_diffs, cross_ks_err);
+    expect(bit_diffs == 0 && cross_ks_err <= 1e-2, msg);
   }
 }
 
@@ -491,9 +517,9 @@ TreeRunResult run_attn_tree_mirror(int rows, int seg_rows, int hq, int W, int RB
                 else if (zone == 1) valid = ((mask >> kk) & 1ull) != 0;
                 if (!valid) continue;
                 float ssum = 0.f;
-                for (int dg = 0; dg < 16; ++dg) {
+                for (int dg = 0; dg < 32; ++dg) {
                   float dacc = 0.f;
-                  for (int j = 0; j < 32; ++j) dacc += qv[dg * 32 + j] * kv_ptr[static_cast<size_t>(kk) * kL + dg * 32 + j];
+                  for (int j = 0; j < 16; ++j) dacc += qv[dg * 16 + j] * kv_ptr[static_cast<size_t>(kk) * kL + dg * 16 + j];
                   ssum += dacc;
                 }
                 sv[kk] = ssum * kScale;
@@ -753,8 +779,8 @@ void test_tree_bitmask_and_kv_reuse() {
             if (!comp && !shared_sel) continue;
             const int tiles_est = ((std::min(p0, 127) + 63) / 64) + 1 + (comp ? 3 : 0);
             const int rb = k::csa_tree_row_block(R, hgn, tiles_est);
-            const int W = (rb >= 8) ? 4 : 1;
-            const int RB = (rb >= 16) ? 4 : (rb >= 8 ? 2 : 4);
+            const int W = (rb >= 8) ? 2 : 1;
+            const int RB = (rb >= 16) ? 8 : 4;
             const QuantPool *sb = (topo % 2 == 0) ? &step_bf : nullptr;  // test BOTH step_rows and ring_rows=192
 
             const auto res = run_attn_tree_mirror(R, 0, hq, W, RB, p0, &mask, nullptr, shared_sel, comp,
@@ -764,21 +790,21 @@ void test_tree_bitmask_and_kv_reuse() {
             const auto st = compare_bf16_vecs(res.ol, ref);
             worst_err = std::max(worst_err, st.max_abs);
 
-            // Verify bit-identical results across (W=1,RB=4), (W=4,RB=2), and (W=4,RB=4) on R=64 p0=500.
+            // Verify bit-identical results across single-pass 32-thread (W=1,RB=4), (W=2,RB=4), and (W=2,RB=8) on R=64 p0=500.
             if (R == 64 && p0 == 500 && shared_sel && topo == 2) {
               const auto r4 = run_attn_tree_mirror(R, 0, hq, 1, 4, p0, &mask, nullptr, true, true,
                                                    yq, rope, sinks, win_bf, k::kCsaRing64, sb, &lat_bf, ids, nsel);
-              const auto r8 = run_attn_tree_mirror(R, 0, hq, 4, 2, p0, &mask, nullptr, true, true,
+              const auto r8 = run_attn_tree_mirror(R, 0, hq, 2, 4, p0, &mask, nullptr, true, true,
                                                    yq, rope, sinks, win_bf, k::kCsaRing64, sb, &lat_bf, ids, nsel);
-              const auto r16 = run_attn_tree_mirror(R, 0, hq, 4, 4, p0, &mask, nullptr, true, true,
+              const auto r16 = run_attn_tree_mirror(R, 0, hq, 2, 8, p0, &mask, nullptr, true, true,
                                                     yq, rope, sinks, win_bf, k::kCsaRing64, sb, &lat_bf, ids, nsel);
               for (size_t i = 0; i < r4.ol.size(); ++i)
                 if (r4.ol[i] != r8.ol[i] || r4.ol[i] != r16.ol[i]) ++tile_width_diffs;
-              // Exact KV load reduction: 16 rows/WG loads 16x fewer keys than 1 row/WG (64 rows -> 4 row-blocks)!
+              // Exact single-pass KV load reduction: 16 rows/WG loads 16x fewer keys than 1 row/WG (0 double load).
               const int64_t naive_loads = static_cast<int64_t>(R) * hgn * (127 + R + 192);
               const double speedup = static_cast<double>(naive_loads) / static_cast<double>(r16.kv_key_loads);
               if (std::fabs(speedup - 16.0) > 1e-6) reuse_savings_ok = false;
-              std::printf("  [INFO] TP%d R=64 %s shared-sel KV loads: naive=%lld, W4xRB4=%lld (%.1fx fewer KV loads)\n",
+              std::printf("  [INFO] TP%d R=64 %s shared-sel single-pass KV loads: naive=%lld, W2xRB8=%lld (%.1fx fewer KV loads)\n",
                           tp, topo_names[topo], static_cast<long long>(naive_loads),
                           static_cast<long long>(r16.kv_key_loads), speedup);
             }
@@ -796,7 +822,7 @@ void test_tree_bitmask_and_kv_reuse() {
       std::vector<int32_t> nsel(R, 128);
       for (int r = 0; r < R; ++r)
         for (int j = 0; j < 128; ++j) ids[static_cast<size_t>(r) * 512 + j] = j * 3;
-      const auto lin_res = run_attn_tree_mirror(R, 0, hq, 4, 4, 500, nullptr, nullptr, true, true,
+      const auto lin_res = run_attn_tree_mirror(R, 0, hq, 2, 8, 500, nullptr, nullptr, true, true,
                                                 yq, rope, sinks, win_bf, k::kCsaRing64, nullptr, &lat_bf, ids, nsel);
       const auto lin_ref = run_naive_fp64_tree_ref(R, 0, hq, 500, nullptr, nullptr, true, true,
                                                    yq, rope, sinks, win_bf, k::kCsaRing64, nullptr, &lat_bf, ids, nsel);
@@ -806,7 +832,7 @@ void test_tree_bitmask_and_kv_reuse() {
       const auto m32 = build_tree_mask(make_topo(2, 32));
       std::vector<uint64_t> m64(64);
       for (int i = 0; i < 32; ++i) m64[i] = m32[i], m64[32 + i] = m32[i];
-      const auto seg_res = run_attn_tree_mirror(R, 32, hq, 4, 4, 500, &m64, nullptr, true, true,
+      const auto seg_res = run_attn_tree_mirror(R, 32, hq, 2, 8, 500, &m64, nullptr, true, true,
                                                 yq, rope, sinks, win_bf, k::kCsaRing64, nullptr, &lat_bf, ids, nsel);
       const auto seg_ref = run_naive_fp64_tree_ref(R, 32, hq, 500, &m64, nullptr, true, true,
                                                    yq, rope, sinks, win_bf, k::kCsaRing64, nullptr, &lat_bf, ids, nsel);
@@ -814,7 +840,7 @@ void test_tree_bitmask_and_kv_reuse() {
 
       // All-masked tile NaN guard (nsel = 0 on row 1 while row 0 has nsel = 128, !shared_sel).
       nsel[1] = 0;
-      const auto nan_res = run_attn_tree_mirror(R, 0, hq, 4, 4, 500, &m64, nullptr, false, true,
+      const auto nan_res = run_attn_tree_mirror(R, 0, hq, 2, 8, 500, &m64, nullptr, false, true,
                                                 yq, rope, sinks, win_bf, k::kCsaRing64, nullptr, &lat_bf, ids, nsel);
       bool any_nan = false;
       for (uint16_t u : nan_res.ol)
@@ -928,8 +954,8 @@ void test_fp8_fp4_kv_cache() {
         const auto mask = build_tree_mask(par);
         const int p0 = ctx - 64;
         const int rb = k::csa_tree_row_block(R, hq / k::kCsaHeadGroup, 11);
-        const int W = (rb >= 8) ? 4 : 1;
-        const int RB = (rb >= 16) ? 4 : (rb >= 8 ? 2 : 4);
+        const int W = (rb >= 8) ? 2 : 1;
+        const int RB = (rb >= 16) ? 8 : 4;
 
         const auto ref_bf = run_attn_tree_mirror(R, 0, hq, W, RB, p0, &mask, nullptr, true, true,
                                                  yq, rope, sinks, win_bf, k::kCsaRing64, nullptr, &lat_bf, ids, nsel);

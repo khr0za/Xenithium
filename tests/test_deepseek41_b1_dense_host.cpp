@@ -1,13 +1,13 @@
 // Host parity gate for DeepSeek-V4.1-Flash B=1 decode optimizations across R = 1, 2, 3, 4, 5, 6, 7, 8, 16 on TP4 & TP8:
 //   1. dense_gemm (dense.cpp): dense_auto_ksplit, multi-tile WG packing (kTilesWg = 16/4/2/1), auto-stream >= 2 MiB,
 //      512B paired int8 widening, 2D A-load layout (odd-row zero-pad), tail tiles, k % 128 tail, and R=1..16 bit invariance.
-//   2. Woa (csa_proj.cpp): deterministic oa_ks (TP8=32, TP4=16, TP2=8), CsaGroupMvSmallK & CsaGroupMvCK (incl. half-SLM R=32),
-//      fp64 parity, and R=1..16 bit invariance.
-//   3. core_CSA (csa.cpp + csa_index.cpp): CsaPrepEsimdK (nq<=12 & fallback), CsaAttnK<1> vs CsaAttnK<2> (16-thread x 32-dim),
-//      CsaMergeEsimdK (4x4 ESIMD), CsaStoreEsimdK (ratio 1 & 2, even/odd), score_fast<4> vs score_mt<4> vs score_mt<8>,
-//      and CsaSelectK<256> vs CsaSelectK<1024> with right-sized SLM.
-//   4. head (head_esimd.hpp): 256-bf16 embed_gather burst & 64-bf16 fallback, 64-wide 256B scan_range_key, 1-barrier SoA
-//      pick_fused_esimd (WG=64) & pick_chunks_esimd (WG=8), and TP4/TP8 wire merge across R = 1..16 and edge cases.
+//   2. Woa (csa_proj.cpp): deterministic oa_ks (TP8: KS=8 for R=1..4, KS=32 for R>=5; TP4=16; TP2=8), CsaGroupMvSmallK
+//      & CsaGroupMvCK (incl. half-SLM R=32), fp64 parity, and per-regime bit invariance.
+//   3. core_CSA (csa.cpp + csa_index.cpp): CsaPrepEsimdK (nq<=12 & fallback), single-pass 32-thread CsaAttnK<1> vs
+//      CsaAttnK<2>, CsaMergeEsimdK (4x4 ESIMD), CsaStoreEsimdK (ratio 1 & 2, even/odd), score_fast<4> (kScoreNt4Max=512)
+//      vs score_mt<8>, and CsaSelectK<256> (bound <= 1024) vs CsaSelectK<1024> (strictly active above 1K).
+//   4. head (head_esimd.hpp + head.cpp): embed_gather, pick_fused_esimd, DsHeadScreenPickK (0-spill 128-GRF fused
+//      screened pick + candidate gather), sampled head_cand_tiles narrowing, and 2-lane PP2 Carry parity.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -57,7 +57,10 @@ int host_tiles_wg(int ks, bool rq, int hs) {
   return (!rq && hs == 1) ? (ks == 1 ? 16 : ks == 2 ? 4 : ks == 4 ? 2 : 1) : 1;
 }
 
-int host_oa_ks(int tiles) { return tiles <= 64 ? 32 : (tiles <= 128 ? 16 : 8); }
+int host_oa_ks(int tiles, int rows) {
+  if (tiles <= 64) return rows <= 4 ? 8 : 32;
+  return tiles <= 128 ? 16 : 8;
+}
 
 // ---- 1. dense_gemm parity (dense.cpp) ----
 // Exact host mirror of dense.cpp launch(): 512B paired int8 widening, 2D A-load with even height kLoadH,
@@ -376,8 +379,9 @@ void woa_esimd_mirror(int rows, int ng, int o_rank, int ks, const std::vector<fl
 }
 
 void test_woa() {
-  expect(host_oa_ks(64) == 32 && host_oa_ks(128) == 16 && host_oa_ks(256) == 8,
-         "Woa oa_ks: TP8(64)->KS=32, TP4(128)->KS=16, TP2(256)->KS=8");
+  expect(host_oa_ks(64, 1) == 8 && host_oa_ks(64, 4) == 8 && host_oa_ks(64, 5) == 32 && host_oa_ks(64, 64) == 32 &&
+             host_oa_ks(128, 1) == 16 && host_oa_ks(128, 32) == 16 && host_oa_ks(256, 1) == 8,
+         "Woa oa_ks: TP8(64) R=1..4->KS=8 & R>=5->KS=32, TP4(128)->KS=16, TP2(256)->KS=8");
 
   std::mt19937 rng(4120);
   std::normal_distribution<float> nd(0.f, 0.35f);
@@ -385,7 +389,9 @@ void test_woa() {
 
   for (int tp : {8, 4}) {
     const int ng = (tp == 8) ? 1 : 2;
-    const int ks = host_oa_ks(ng * 1024 / 16);  // TP8: 32, TP4: 16
+    const int real_tiles = ng * 1024 / 16;  // TP8: 64, TP4: 128
+    const int ks_small = host_oa_ks(real_tiles, 1);
+    const int ks_wide = host_oa_ks(real_tiles, 16);
     const int o_rank = 64;
     const int n = ng * o_rank;
     const int x_ld = ng * kOaK;
@@ -404,14 +410,20 @@ void test_woa() {
     std::vector<float> ol_all(static_cast<size_t>(kMaxR) * x_ld);
     for (auto &v : ol_all) v = bf16_round(nd(rng));
 
-    std::vector<uint16_t> r1_all(static_cast<size_t>(kMaxR) * n);
+    std::vector<uint16_t> r1_small(static_cast<size_t>(kMaxR) * n), r1_wide(static_cast<size_t>(kMaxR) * n);
     double max_diff = 0.0;
     for (int r = 0; r < kMaxR; ++r) {
       std::vector<float> ol1(ol_all.begin() + static_cast<size_t>(r) * x_ld,
                              ol_all.begin() + static_cast<size_t>(r + 1) * x_ld);
-      std::vector<uint16_t> y1;
-      woa_esimd_mirror(1, ng, o_rank, ks, ol1, w_p, w_s, y1);
-      std::copy(y1.begin(), y1.end(), r1_all.begin() + static_cast<size_t>(r) * n);
+      std::vector<uint16_t> y1, y1w;
+      woa_esimd_mirror(1, ng, o_rank, ks_small, ol1, w_p, w_s, y1);
+      std::copy(y1.begin(), y1.end(), r1_small.begin() + static_cast<size_t>(r) * n);
+      if (ks_wide == ks_small) {
+        y1w = y1;
+      } else {
+        woa_esimd_mirror(1, ng, o_rank, ks_wide, ol1, w_p, w_s, y1w);
+      }
+      std::copy(y1w.begin(), y1w.end(), r1_wide.begin() + static_cast<size_t>(r) * n);
       if (r == 0 || r == kMaxR - 1) {
         for (int o = 0; o < n; ++o) {
           const int grp = o / o_rank;
@@ -421,20 +433,23 @@ void test_woa() {
           ref *= static_cast<double>(w_s[o]);
           const float ref_bf = bf16_round(static_cast<float>(ref));
           max_diff = std::max(max_diff, std::fabs(static_cast<double>(k::bf16_value(y1[o])) - static_cast<double>(ref_bf)));
+          max_diff = std::max(max_diff, std::fabs(static_cast<double>(k::bf16_value(y1w[o])) - static_cast<double>(ref_bf)));
         }
       }
     }
     int bit_diff = 0;
     for (int R : {1, 2, 3, 4, 5, 6, 7, 8, 16, 32}) {
+      const int ks = host_oa_ks(real_tiles, R);
+      const auto &ref = (ks == ks_small) ? r1_small : r1_wide;
       std::vector<float> olR(ol_all.begin(), ol_all.begin() + static_cast<size_t>(R) * x_ld);
       std::vector<uint16_t> yR;
       woa_esimd_mirror(R, ng, o_rank, ks, olR, w_p, w_s, yR);
       for (size_t i = 0; i < yR.size(); ++i)
-        if (yR[i] != r1_all[i]) ++bit_diff;
+        if (yR[i] != ref[i]) ++bit_diff;
     }
     char msg[256];
-    std::snprintf(msg, sizeof msg, "Woa TP%d (ng=%d, KS=%d) across R=1..16,32: max_bf16_diff=%.2e, R-invariance bit_diff=%d",
-                  tp, ng, ks, max_diff, bit_diff);
+    std::snprintf(msg, sizeof msg, "Woa TP%d (ng=%d, KS=%d/%d) across R=1..16,32: max_bf16_diff=%.2e, regime bit_diff=%d",
+                  tp, ng, ks_small, ks_wide, max_diff, bit_diff);
     expect(max_diff <= 1e-2 && bit_diff == 0, msg);
   }
 }
@@ -546,28 +561,28 @@ void test_core_csa() {
           const int t0 = tile * kTile;
           if (t0 >= ntok) continue;
           const int nt = std::min(kTile, ntok - t0);
-          // 16 threads x 32 dims: exact 2-step DPAS (bk0 then bk1) per thread, summed over dg=0..15.
+          // 32 threads x 16 dims single-pass KV: 1 DPAS per thread, summed over dg=0..31.
           // Identical arithmetic for hgn_wg=1 and hgn_wg=2.
-          std::vector<float> sp(static_cast<size_t>(hgn_wg) * 4 * 16 * kG * 16, 0.f);
+          std::vector<float> sp(static_cast<size_t>(hgn_wg) * 4 * 32 * kG * 16, 0.f);
           for (int g = 0; g < hgn_wg; ++g) {
             for (int sub = 0; sub < 4; ++sub) {
               if (sub * 16 >= nt) break;
-              for (int dg = 0; dg < 16; ++dg) {
-                const int d0 = dg * 32;
+              for (int dg = 0; dg < 32; ++dg) {
+                const int d0 = dg * 16;
                 for (int hh = 0; hh < kG; ++hh) {
                   const int h = (hg0 + g) * kG + hh;
-                  float qv[32];
-                  for (int j = 0; j < 32; ++j) qv[j] = yq[(static_cast<size_t>(r) * hq + h) * kL + d0 + j];
+                  float qv[16];
+                  for (int j = 0; j < 16; ++j) qv[j] = yq[(static_cast<size_t>(r) * hq + h) * kL + d0 + j];
                   if (d0 >= kRot0) {
                     const int m0 = (d0 - kRot0) / 2;
-                    for (int j = 0; j < 16; ++j) {
+                    for (int j = 0; j < 8; ++j) {
                       const float c = cs_p[m0 + j], sn = cs_p[kRot / 2 + m0 + j];
                       const float x0 = qv[2 * j], x1 = qv[2 * j + 1];
                       qv[2 * j] = x0 * c - x1 * sn;
                       qv[2 * j + 1] = x0 * sn + x1 * c;
                     }
                   }
-                  for (int j = 0; j < 32; ++j) qv[j] = bf16_round(qv[j]);
+                  for (int j = 0; j < 16; ++j) qv[j] = bf16_round(qv[j]);
                   for (int tl = 0; tl < 16; ++tl) {
                     const int tc = std::min(sub * 16 + tl, nt - 1);
                     const int tk = t0 + tc;
@@ -575,8 +590,7 @@ void test_core_csa() {
                                                 : &lat[static_cast<size_t>(ids[static_cast<size_t>(r) * 512 + (tk - nw)]) * kL + d0];
                     float acc = 0.f;
                     for (int j = 0; j < 16; ++j) acc += qv[j] * kptr[j];
-                    for (int j = 16; j < 32; ++j) acc += qv[j] * kptr[j];
-                    sp[(((static_cast<size_t>(g) * 4 + sub) * 16 + dg) * kG + hh) * 16 + tl] = acc;
+                    sp[(((static_cast<size_t>(g) * 4 + sub) * 32 + dg) * kG + hh) * 16 + tl] = acc;
                   }
                 }
               }
@@ -594,8 +608,8 @@ void test_core_csa() {
                 if (sub * 16 >= nt) break;
                 for (int tl = 0; tl < 16; ++tl) {
                   float acc = 0.f;
-                  for (int dg = 0; dg < 16; ++dg)
-                    acc += sp[(((static_cast<size_t>(g) * 4 + sub) * 16 + dg) * kG + hh) * 16 + tl];
+                  for (int dg = 0; dg < 32; ++dg)
+                    acc += sp[(((static_cast<size_t>(g) * 4 + sub) * 32 + dg) * kG + hh) * 16 + tl];
                   if (sub * 16 + tl < nt) sv[sub * 16 + tl] = acc * kScale;
                 }
               }
@@ -1039,8 +1053,19 @@ void test_core_csa() {
     idx.resize(512);
     std::sort(idx.begin(), idx.end());
     const int slm_2048 = std::min(16384, std::max(0, 2048));
-    expect(sel256 == sel1024 && sel256 == idx && slm_2048 == 2048,
-           "CsaSelectK<256> == CsaSelectK<1024> == ref (exact top-512 with ties, right-sized SLM=8KB)");
+    auto select_l_for = [](int bound, int rows, int jobs) {
+      constexpr int kSelectSmallBound = 1024;
+      return (bound <= kSelectSmallBound && rows * jobs >= 8) ? 256 : 1024;
+    };
+    const bool sel_gate_ok = select_l_for(1024, 1, 1) == 1024 && select_l_for(1024, 8, 1) == 256 &&
+                             select_l_for(2048, 8, 1) == 1024 && select_l_for(4096, 16, 2) == 1024;
+    auto score_nt4_for = [](int rows, int bound) {
+      constexpr long kScoreNt4Max = 512;
+      return static_cast<long>(rows) * ((bound + 15) / 16) <= kScoreNt4Max;
+    };
+    const bool score_gate_ok = score_nt4_for(1, 2048) && score_nt4_for(4, 2048) && !score_nt4_for(8, 2048);
+    expect(sel256 == sel1024 && sel256 == idx && slm_2048 == 2048 && sel_gate_ok && score_gate_ok,
+           "CsaSelectK<1024> active above 1K, kScoreNt4Max=512, exact top-512 with ties, right-sized SLM=8KB");
   }
 }
 
@@ -1250,6 +1275,179 @@ void test_head() {
   std::snprintf(msg, sizeof msg, "head pick_fused (WG=64, 1-barrier SoA) & pick_chunks across TP4/TP8 R=1..16 + ragged tails: mismatches=%d",
                 pick_mismatch);
   expect(pick_mismatch == 0, msg);
+
+  // 4c. DsHeadScreenPickK (WG=32, 0-spill 128-GRF fused screened candidate gather + PickWire) + sampled
+  // head_cand_tiles narrowing + 2-lane PP2 Carry (microbatch 0/1 isolation & zero stale 2-bit leakage).
+  {
+    int screen_pick_mismatch = 0, cand_narrow_mismatch = 0, pp2_carry_mismatch = 0;
+    constexpr int kWg = 32;
+    auto run_screen_pick_mirror = [&](int vpc, int rows, int per_row, int col_base, const std::vector<float> &logits,
+                                      const std::vector<int32_t> &tiles, std::vector<float> &vals_out,
+                                      std::vector<uint64_t> &keys_out) {
+      vals_out.assign(static_cast<size_t>(rows) * per_row * 16, 0.f);
+      std::vector<std::vector<uint32_t>> hi(rows, std::vector<uint32_t>(kWg, 0u));
+      std::vector<std::vector<uint32_t>> lo(rows, std::vector<uint32_t>(kWg, 0u));
+      for (int lid = 0; lid < kWg; ++lid) {
+        for (int r = 0; r < rows; ++r) {
+          uint32_t best_o = 0u, best_idx = 0xffffffffu;
+          for (int ti = lid; ti < per_row; ti += kWg) {
+            const int col0 = tiles[static_cast<size_t>(r) * per_row + ti] * 16;
+            uint32_t mo = 0u, win_col = 0xffffffffu;
+            for (int j = 0; j < 16; ++j) {
+              const float v = logits[static_cast<size_t>(r) * vpc + col0 + j];
+              vals_out[(static_cast<size_t>(r) * per_row + ti) * 16 + j] = v;
+              const uint32_t o = ordered_bf16_esimd(v);
+              const uint32_t gcol = static_cast<uint32_t>(col_base + col0 + j);
+              if (win_col == 0xffffffffu || o > mo || (o == mo && gcol < win_col)) {
+                mo = o;
+                win_col = gcol;
+              }
+            }
+            if (best_idx == 0xffffffffu || mo > best_o || (mo == best_o && win_col < best_idx)) {
+              best_o = mo;
+              best_idx = win_col;
+            }
+          }
+          const uint64_t key = (best_idx == 0xffffffffu)
+                                   ? 0ull
+                                   : ((static_cast<uint64_t>(best_o) << 32) | static_cast<uint64_t>(0xfffffffeu - best_idx));
+          hi[r][lid] = static_cast<uint32_t>(key >> 32);
+          lo[r][lid] = static_cast<uint32_t>(key);
+        }
+      }
+      keys_out.resize(rows);
+      for (int r = 0; r < rows; ++r) keys_out[r] = reduce_soa_key_mirror(hi[r], lo[r]);
+    };
+
+    for (int tp : {8, 4, 2}) {
+      const int vpc = 4096;  // 256 tiles per card
+      for (int per_row : {8, 32}) {
+        for (int R : {1, 8, 16, 32, 33}) {
+          std::vector<std::vector<float>> shards(tp, std::vector<float>(static_cast<size_t>(R) * vpc));
+          std::vector<std::vector<int32_t>> tiles(tp, std::vector<int32_t>(static_cast<size_t>(R) * per_row));
+          for (int c = 0; c < tp; ++c) {
+            for (auto &v : shards[c]) v = nd(rng);
+            for (int r = 0; r < R; ++r) {
+              for (int ti = 0; ti < per_row; ++ti)
+                tiles[c][static_cast<size_t>(r) * per_row + ti] = ti * 7 + ((r + c) % 7);
+            }
+          }
+          // Inject cross-card exact tie on row 0 and all-NaN shortlisted row on row 1.
+          shards[0][tiles[0][0] * 16 + 3] = 25.f;
+          shards[tp - 1][tiles[tp - 1][0] * 16 + 1] = 25.f;
+          if (R >= 2) {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            for (int c = 0; c < tp; ++c)
+              for (int ti = 0; ti < per_row; ++ti)
+                std::fill_n(&shards[c][static_cast<size_t>(vpc) + tiles[c][per_row + ti] * 16], 16, qnan);
+          }
+
+          std::vector<std::vector<float>> vals(tp);
+          std::vector<std::vector<uint64_t>> keys(tp);
+          for (int c = 0; c < tp; ++c)
+            run_screen_pick_mirror(vpc, R, per_row, c * vpc, shards[c], tiles[c], vals[c], keys[c]);
+
+          // TP8 uses socket-local TP4 wire hops + host merge of leaders 0 and 4; TP4/TP2 use full hypercube.
+          const int local_hops = (tp == 2) ? 1 : 2;
+          for (int h = 0; h < local_hops; ++h) {
+            auto prev = keys;
+            for (int c = 0; c < tp; ++c)
+              for (int r = 0; r < R; ++r) keys[c][r] = std::max(prev[c][r], prev[c ^ (1 << h)][r]);
+          }
+          for (int r = 0; r < R; ++r) {
+            const uint64_t win_key = (tp == 8) ? std::max(keys[0][r], keys[4][r]) : keys[0][r];
+            const int32_t got_tok = static_cast<int32_t>(0xfffffffeu - static_cast<uint32_t>(win_key));
+            // Independent reference over strictly the shortlisted tiles (non-shortlisted masked to -INF).
+            std::vector<float> masked(static_cast<size_t>(tp) * vpc, -std::numeric_limits<float>::infinity());
+            for (int c = 0; c < tp; ++c)
+              for (int ti = 0; ti < per_row; ++ti) {
+                const int t = tiles[c][static_cast<size_t>(r) * per_row + ti];
+                std::copy_n(&shards[c][static_cast<size_t>(r) * vpc + t * 16], 16, &masked[static_cast<size_t>(c) * vpc + t * 16]);
+              }
+            const int64_t ref_tok = (r == 1 && R >= 2) ? (tiles[0][per_row] * 16) : pick_ref_local(masked.data(), static_cast<int64_t>(masked.size()), 0);
+            if (got_tok != ref_tok) ++screen_pick_mismatch;
+          }
+          // Check candidate narrowing T=8 from src_T=32 against independent bf16-key sort.
+          if (tp == 4 && per_row == 32 && R == 8) {
+            constexpr int T = 8;
+            for (int c = 0; c < tp; ++c) {
+              for (int r = 0; r < R; ++r) {
+                struct E { uint32_t k; int32_t t; int idx; };
+                std::vector<E> a(per_row);
+                for (int i = 0; i < per_row; ++i) {
+                  uint32_t mx = 0u;
+                  for (int j = 0; j < 16; ++j)
+                    mx = std::max(mx, ordered_bf16_esimd(vals[c][(static_cast<size_t>(r) * per_row + i) * 16 + j]));
+                  a[i] = {mx, tiles[c][static_cast<size_t>(r) * per_row + i], i};
+                }
+                auto b = a;
+                auto cmp = [](const E &x, const E &y) { return x.k != y.k ? x.k > y.k : x.t < y.t; };
+                std::nth_element(a.begin(), a.begin() + T, a.end(), cmp);
+                std::sort(a.begin(), a.begin() + T, [](const E &x, const E &y) { return x.t < y.t; });
+                std::sort(b.begin(), b.end(), cmp);
+                b.resize(T);
+                std::sort(b.begin(), b.end(), [](const E &x, const E &y) { return x.t < y.t; });
+                for (int i = 0; i < T; ++i)
+                  if (a[i].t != b[i].t) ++cand_narrow_mismatch;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2-lane PP2 Carry test: B=16 split across MB0 (lane 0, 8 rows) and MB1 (lane 1, 8 rows) on TP4.
+    {
+      constexpr int C = 4, vpc = 2048, per_row = 16, mb = 8;
+      std::array<std::vector<int32_t>, 2> host_t;
+      std::array<std::vector<float>, 2> host_v;
+      for (int ln = 0; ln < 2; ++ln) {
+        host_t[ln].resize(static_cast<size_t>(C) * mb * per_row);
+        host_v[ln].resize(static_cast<size_t>(C) * mb * per_row * 16);
+        for (int c = 0; c < C; ++c)
+          for (int r = 0; r < mb; ++r)
+            for (int ti = 0; ti < per_row; ++ti) {
+              const int tile_id = ti * 4 + ln + (c % 2);
+              host_t[ln][(static_cast<size_t>(c) * mb + r) * per_row + ti] = tile_id;
+              for (int j = 0; j < 16; ++j)
+                host_v[ln][((static_cast<size_t>(c) * mb + r) * per_row + ti) * 16 + j] =
+                    static_cast<float>(ln * 100 + c * 10 + r) + 0.01f * static_cast<float>(ti * 16 + j);
+            }
+      }
+      // Scatter both lanes into combined [16][C*vpc] logits without cross-lane clobbering.
+      const size_t Vtot = static_cast<size_t>(C) * vpc;
+      std::vector<float> out(static_cast<size_t>(2 * mb) * Vtot, -std::numeric_limits<float>::infinity());
+      for (int ln = 0; ln < 2; ++ln) {
+        const int r0 = ln * mb;
+        for (int c = 0; c < C; ++c)
+          for (int r = 0; r < mb; ++r)
+            for (int ti = 0; ti < per_row; ++ti) {
+              const int tile_id = host_t[ln][(static_cast<size_t>(c) * mb + r) * per_row + ti];
+              const float *src = &host_v[ln][((static_cast<size_t>(c) * mb + r) * per_row + ti) * 16];
+              std::copy_n(src, 16, &out[(static_cast<size_t>(r0 + r) * C + c) * vpc + tile_id * 16]);
+            }
+      }
+      // Verify lane 0 rows and lane 1 rows kept distinct shortlisted values and -INF on non-shortlisted slots.
+      for (int ln = 0; ln < 2; ++ln) {
+        for (int r = 0; r < mb; ++r) {
+          const int gr = ln * mb + r;
+          int finite_cnt = 0;
+          for (size_t col = 0; col < Vtot; ++col) {
+            const float v = out[static_cast<size_t>(gr) * Vtot + col];
+            if (std::isfinite(v)) ++finite_cnt;
+            else if (!(v == -std::numeric_limits<float>::infinity())) ++pp2_carry_mismatch;
+          }
+          if (finite_cnt != C * per_row * 16) ++pp2_carry_mismatch;
+          const int c0_t0 = host_t[ln][static_cast<size_t>(r) * per_row];
+          if (out[static_cast<size_t>(gr) * Vtot + c0_t0 * 16] != static_cast<float>(ln * 100 + r)) ++pp2_carry_mismatch;
+        }
+      }
+    }
+    char smsg[256];
+    std::snprintf(smsg, sizeof smsg, "head DsHeadScreenPickK (TP2/TP4/TP8 R=1..33) + cand_tiles narrow + 2-lane PP2 Carry: pick=%d narrow=%d pp2=%d",
+                  screen_pick_mismatch, cand_narrow_mismatch, pp2_carry_mismatch);
+    expect(screen_pick_mismatch == 0 && cand_narrow_mismatch == 0 && pp2_carry_mismatch == 0, smsg);
+  }
 }
 
 }  // namespace
