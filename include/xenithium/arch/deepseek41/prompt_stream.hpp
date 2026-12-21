@@ -127,11 +127,12 @@ inline PrefillBatchLayout plan_prefill_batch(int csa_rows, int eng_rows, const P
   return L;
 }
 
-// PP2 prompt pipeline microbatch sizing: 512 rows for prompts <= 4,096 tokens (cuts the 2-stage
-// bubble from 50% down to 20% on 2K prompts), and 1,024-row groups for longer prompts (16K).
-inline constexpr int kPp2ShortMicrobatch = 512;
-inline constexpr int kPp2ShortMaxTokens = 4096;
-inline constexpr int kPp2LongMicrobatch = 1024;
+// PP2 prompt pipeline microbatch sizing: 256 rows for prompts <= 2,048 tokens (cuts the 2-stage
+// bubble from 33%->20% at 1K and 20%->11.1% at 2K), and 512 rows for 4K-16K prompts (cuts 8K
+// bubble from 11.1%->5.9% and 16K bubble from 5.9%->3.0% with zero cross-socket Hop-3 allreduces).
+inline constexpr int kPp2ShortMicrobatch = 256;
+inline constexpr int kPp2ShortMaxTokens = 2048;
+inline constexpr int kPp2LongMicrobatch = 512;
 
 inline constexpr int pp2_prompt_microbatch(int n, int group_rows, int step_cap = 32) {
   if (group_rows <= 0) return 0;
@@ -139,6 +140,31 @@ inline constexpr int pp2_prompt_microbatch(int n, int group_rows, int step_cap =
   const int cap = std::min(group_rows, target);
   if (step_cap > 0 && cap >= step_cap) return (cap / step_cap) * step_cap;
   return cap;
+}
+
+// Balanced segment split for PP2 Two-Batch Overlap (TBO) over a multi-slot BatchWindow.
+// Never splits a slot's segment and preserves exact row ordering: returns split in [1, n_segs - 1]
+// minimizing max(left_rows, right_rows) (tie-breaking on smaller imbalance, then left >= right).
+inline constexpr int pp2_split_window_segments(const int *seg_rows, int n_segs) {
+  if (!seg_rows || n_segs < 2) return 0;
+  int total = 0;
+  for (int i = 0; i < n_segs; ++i) total += seg_rows[i];
+  int best_split = 1;
+  int best_max = total;
+  int best_diff = total;
+  int left = 0;
+  for (int i = 1; i < n_segs; ++i) {
+    left += seg_rows[i - 1];
+    const int right = total - left;
+    const int hi = left > right ? left : right;
+    const int diff = left > right ? (left - right) : (right - left);
+    if (hi < best_max || (hi == best_max && (diff < best_diff || (diff == best_diff && left >= right)))) {
+      best_max = hi;
+      best_diff = diff;
+      best_split = i;
+    }
+  }
+  return best_split;
 }
 
 // Pick the largest batched CSA and Engram chunk sizes (multiples of `step`, capped at 1,024 and `group_rows`)

@@ -26,6 +26,7 @@
 #include <unordered_map>
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "head.hpp"
 #include "model_internal.hpp"
@@ -1588,7 +1589,25 @@ void Model::setup_group(const l0::Loader &loader) {
       P.next_mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
     } else if (resident) {
       P.eng = static_cast<bf16 *>(dev(Rd * kEngramLayers * kEngramDim * 2));
-      P.eng_queue = std::make_unique<sycl::queue>(fab_.card_context(c), fab_.device(c), Fabric::queue_props(fab_.profiling()));
+      const auto family = l0::query_queue_families(fab_.ze_device(static_cast<size_t>(c)));
+      if (!fab_.profiling() && family.copy >= 0 && family.copy != family.compute) {
+        // Import an asynchronous Level Zero copy command list so L1/L14 Engram H2D DMA never steals compute slots.
+        ze_command_queue_desc_t desc{};
+        desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        desc.ordinal = static_cast<uint32_t>(family.copy);
+        desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+        desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        ze_command_list_handle_t list{};
+        l0::check(zeCommandListCreateImmediate(fab_.ze_context(), fab_.ze_device(static_cast<size_t>(c)), &desc, &list),
+                  "Engram async copy engine");
+        P.eng_queue = std::make_unique<sycl::queue>(
+            sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(
+                {list, fab_.device(static_cast<size_t>(c)), sycl::ext::oneapi::level_zero::ownership::transfer,
+                 Fabric::queue_props(false)},
+                fab_.card_context(static_cast<size_t>(c))));
+      } else {
+        P.eng_queue = std::make_unique<sycl::queue>(fab_.card_context(c), fab_.device(c), Fabric::queue_props(fab_.profiling()));
+      }
     }
     P.seg = static_cast<int32_t *>(dev(NC * k::kSegRec * 4));
     P.sel.assign(NC, std::vector<k::CsaSel>(static_cast<size_t>(L)));
@@ -2077,7 +2096,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     uint8_t *dst_base = reinterpret_cast<uint8_t *>(G.eng) + static_cast<size_t>(ei) * eng_raw_host_stride;
     const int64_t *ids_base = eng_ids_.data();
     const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    const int nth = n >= 256 ? std::min(8, std::max(1, hw / 2)) : 1;
+    const int nth = n >= 128 ? std::min({8, std::max(1, hw / 2), std::max(1, n / 64)}) : 1;
     auto copy_range = [&](int r_begin, int r_end) {
       const uint8_t *tbl = table_->table_for_current_cpu();
       for (int r = r_begin; r < r_end; ++r) {
@@ -2120,15 +2139,16 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       }
     }
   } gather_guard{gather_l1};
+  const bool async_eng = n >= 16 || NC > 1;
   if (raw_gpu) {
-    // Compute all [n][48] Engram IDs up front (~0.15 ms), then split Layer 1 and Layer 14 raw 144 B
-    // IQ4_NL gathers + 3.56x smaller PCIe transfers so Layer 14 overlaps with GPU compute on Layers 1..13.
-    eng_ids_.resize(static_cast<size_t>(n) * kEngramRowsPerToken);
-    table_ids(tokens, n, pos0, slot, 0);
-    if (NC > 1) {
+    // Overlap Engram ID lookup + split L1/L14 raw block gathers + copy-engine H2D DMA asynchronously behind
+    // embed_group / Layer 0 (for L1) and Layers 1..13 (for L14).
+    if (async_eng) {
       gather_l0 = gather_l0_prom.get_future();
       gather_l1 = std::async(std::launch::async, [&] {
         try {
+          eng_ids_.resize(static_cast<size_t>(n) * kEngramRowsPerToken);
+          table_ids(tokens, n, pos0, slot, 0);
           prepare_raw_layer(0);
         } catch (...) {
           gather_l0_prom.set_exception(std::current_exception());
@@ -2137,6 +2157,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         gather_l0_prom.set_value();
         prepare_raw_layer(1);
       });
+    } else {
+      eng_ids_.resize(static_cast<size_t>(n) * kEngramRowsPerToken);
+      table_ids(tokens, n, pos0, slot, 0);
     }
   } else if (!pp_) {
     // Fallback for non-prewarmed or unstaged tables: gather BF16 via table_rows.
@@ -2224,7 +2247,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     const int m = cfg_.moe_slot(l);
     const int ei = S.eng.index_of(l);
     if (raw_gpu) {
-      if (NC > 1) {
+      if (async_eng) {
         if (ei == 0 && gather_l0.valid()) gather_l0.get();
         else if ((ei == 1 || l == L - 1) && gather_l1.valid()) gather_l1.get();
       } else if (ei >= 0) {

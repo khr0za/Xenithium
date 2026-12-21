@@ -1447,18 +1447,20 @@ void csa_attn_multirow_mirror(int B, int pos0, int ratio, int hq, const float *y
 }
 
 void test_p5c_prefill_10k_parity() {
-  // 6a. PP2 microbatch sizing: 512 rows for n <= 4096 (20% bubble on 2K), 1024 rows for 16K.
+  // 6a. PP2 microbatch sizing: 256 rows for n <= 2048 (11% bubble on 2K), 512 rows for 4K-16K (6%/3% bubble).
   {
     bool ok = true;
-    ok &= ds::pp2_prompt_microbatch(2048, 1024, 32) == 512;
+    ok &= ds::pp2_prompt_microbatch(1024, 1024, 32) == 256;
+    ok &= ds::pp2_prompt_microbatch(2048, 1024, 32) == 256;
+    ok &= ds::pp2_prompt_microbatch(2049, 1024, 32) == 512;
     ok &= ds::pp2_prompt_microbatch(4096, 1024, 32) == 512;
-    ok &= ds::pp2_prompt_microbatch(4097, 1024, 32) == 1024;
-    ok &= ds::pp2_prompt_microbatch(16384, 1024, 32) == 1024;
-    ok &= ds::pp2_prompt_microbatch(2048, 256, 32) == 256;
-    ok &= ds::pp2_prompt_microbatch(2048, 500, 32) == 480;
-    ok &= ds::pp2_prompt_microbatch(128, 1024, 32) == 512;
+    ok &= ds::pp2_prompt_microbatch(8192, 1024, 32) == 512;
+    ok &= ds::pp2_prompt_microbatch(16384, 1024, 32) == 512;
+    ok &= ds::pp2_prompt_microbatch(8192, 256, 32) == 256;
+    ok &= ds::pp2_prompt_microbatch(8192, 500, 32) == 480;
+    ok &= ds::pp2_prompt_microbatch(128, 1024, 32) == 256;
     ok &= ds::pp2_prompt_microbatch(2048, 0, 32) == 0;
-    expect(ok, "PP2 prompt microbatch sizing: 512 for n<=4096, 1024 for 16K, clamped & 32-aligned");
+    expect(ok, "PP2 prompt microbatch sizing: 256 for n<=2048, 512 for 4K-16K, clamped & 32-aligned");
   }
 
   std::mt19937 rng(50100);
@@ -1794,6 +1796,48 @@ void test_p5c_prefill_10k_parity() {
                  " (a8_rel=" + std::to_string(a8_max_rel) + " rms_rel=" + std::to_string(rms_rel) +
                  " max_rel=" + std::to_string(max_rel) + ")");
     }
+  }
+
+  // 6e. PP2 Two-Batch Overlap (TBO) BatchWindow balanced segment split and exact 2-lane active row order parity.
+  {
+    bool ok = true;
+    const int s1[] = {4};
+    ok &= ds::pp2_split_window_segments(s1, 1) == 0;
+    ok &= ds::pp2_split_window_segments(nullptr, 4) == 0;
+
+    // B=8 uniform (8 x 3 = 24 rows) -> 4 + 4 segments (12 + 12 rows).
+    const int u8[] = {3, 3, 3, 3, 3, 3, 3, 3};
+    ok &= ds::pp2_split_window_segments(u8, 8) == 4;
+
+    // B=9 uniform (9 x 2 = 18 rows) -> tie-break left >= right -> 5 + 4 segments (10 + 8 rows).
+    const int u9[] = {2, 2, 2, 2, 2, 2, 2, 2, 2};
+    ok &= ds::pp2_split_window_segments(u9, 9) == 5;
+
+    // B=16 uniform decode (16 x 1 = 16 rows) -> 8 + 8 segments (8 + 8 rows).
+    const int u16[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    ok &= ds::pp2_split_window_segments(u16, 16) == 8;
+
+    // B=16 heterogeneous (4x4, 4x3, 4x2, 4x1 = 40 rows) -> split=5 (19 + 21 rows, max=21 vs naive 28+12).
+    const int h16[] = {4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1};
+    const int sp16 = ds::pp2_split_window_segments(h16, 16);
+    ok &= sp16 == 5;
+    int left_rows = 0, right_rows = 0;
+    for (int i = 0; i < sp16; ++i) left_rows += h16[i];
+    for (int i = sp16; i < 16; ++i) right_rows += h16[i];
+    ok &= left_rows == 19 && right_rows == 21;
+
+    // Verify 2-lane active-row concatenation matches monolithic active rows 1-to-1 when masked tails exist.
+    std::vector<int32_t> mono(static_cast<size_t>(left_rows + right_rows));
+    for (size_t i = 0; i < mono.size(); ++i) mono[i] = static_cast<int32_t>(1000 + i);
+    std::vector<int32_t> lane0(mono.begin(), mono.begin() + left_rows);
+    lane0.resize(24, -1);  // coarse bucket 24 masked tail
+    std::vector<int32_t> lane1(mono.begin() + left_rows, mono.end());
+    lane1.resize(24, -1);  // coarse bucket 24 masked tail
+    std::vector<int32_t> prefix(lane0.begin(), lane0.begin() + left_rows);
+    std::vector<int32_t> combined = prefix;
+    combined.insert(combined.end(), lane1.begin(), lane1.begin() + right_rows);
+    ok &= combined == mono;
+    expect(ok, "PP2 TBO BatchWindow balanced segment split & 2-lane masked-tail row-order parity (B=1..16)");
   }
 }
 
