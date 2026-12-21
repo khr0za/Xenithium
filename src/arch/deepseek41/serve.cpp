@@ -226,7 +226,7 @@ class Backend final : public serve::Backend {
     return "dspark-tp" + std::to_string(model_->cards());
   }
   int64_t vocab() const override { return model_->config().vocab; }
-  double prefill_part_ms() const override { return 0; }  // prompt calls never split (prefill_layers 0)
+  double prefill_part_ms() const override { return measure_prefill_chunk_ms(); }
   std::vector<int32_t> stop_ids() const override {
     const auto &c = model_->config();
     std::vector<int32_t> ids;
@@ -293,6 +293,7 @@ class Backend final : public serve::Backend {
   void request_end() {
     if (!req_open_) return;
     req_open_ = false;
+    (void)measure_prefill_chunk_ms();
     const Counts now = counts();
     const auto d = Model::hit_delta(now.hit, req0_.hit);
     if (d.decode_steps + d.prompt_steps == 0) return;
@@ -326,6 +327,28 @@ class Backend final : public serve::Backend {
                    static_cast<double>(anon_kib()) / 1048576.0);
   }
 
+  double measure_prefill_chunk_ms() const {
+    std::lock_guard<std::mutex> lk(pf_ema_mu_);
+    if (model_) {
+      const auto &gs = model_->group_stats();
+      if (gs.calls > last_pf_calls_ && gs.total_ms >= last_pf_total_ms_) {
+        const double delta_ms = gs.total_ms - last_pf_total_ms_;
+        const int delta_calls = gs.calls - last_pf_calls_;
+        const double call_ms = delta_ms / static_cast<double>(delta_calls);
+        if (call_ms > 0.0)
+          pf_chunk_ema_ms_ = pf_chunk_ema_ms_ <= 0.0 ? call_ms : (0.75 * pf_chunk_ema_ms_ + 0.25 * call_ms);
+        last_pf_calls_ = gs.calls;
+        last_pf_total_ms_ = gs.total_ms;
+      } else if (gs.calls == 0 && pf_chunk_ema_ms_ <= 0.0) {
+        const auto &st = model_->times();
+        const double step_ms = st.submit + st.wait;
+        if (step_ms > 0.0) pf_chunk_ema_ms_ = step_ms;
+      }
+    }
+    if (pf_chunk_ema_ms_ > 0.0) return pf_chunk_ema_ms_;
+    return (model_ && model_->cards() >= 8) ? 25.0 : 35.0;
+  }
+
   serve::Options o_;
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
@@ -335,6 +358,10 @@ class Backend final : public serve::Backend {
   Counts req0_;  // the counts at the open request's begin
   int req_n_ = 0;
   bool req_open_ = false, warm_ = false;
+  mutable std::mutex pf_ema_mu_;
+  mutable int last_pf_calls_ = 0;
+  mutable double last_pf_total_ms_ = 0.0;
+  mutable double pf_chunk_ema_ms_ = 0.0;
   std::mutex mu_;
   std::condition_variable cv_;
   bool stop_ = false;

@@ -35,7 +35,28 @@ void merge(Histogram &to, const Histogram &from) {
 // Prefill cost per call before the engine has its own samples: a fixed part and a part per row (ms).
 constexpr double kPfFixedMs = 29.0, kPfRowMs = 0.32;
 constexpr int kPfSamples = 32;
-constexpr int kPfQuantum = 64;  // budget rows are a multiple of this
+constexpr int kPfQuantum = 64;        // budget rows are a multiple of this
+constexpr int kMixedPrefillCap = 256; // hard mixed-load prefill chunk cap while any decode slot is active
+
+// Per-engine cross-session host-RAM REST / SuffixDecoding corpus + ACL 2025 Token Recycling matrix
+// (zero VRAM, shared across every request served by the engine, isolated across engine instances).
+std::mutex g_corpus_mu;
+std::unordered_map<const BatchEngine *, std::shared_ptr<GlobalRamCorpus>> g_engine_corpora;
+
+std::shared_ptr<GlobalRamCorpus> engine_corpus(const BatchEngine *eng, bool create) {
+  std::lock_guard<std::mutex> lk(g_corpus_mu);
+  auto it = g_engine_corpora.find(eng);
+  if (it != g_engine_corpora.end()) return it->second;
+  if (!create) return nullptr;
+  auto c = GlobalRamCorpus::create(GlobalRamCorpus::default_config());
+  g_engine_corpora.emplace(eng, c);
+  return c;
+}
+
+void drop_engine_corpus(const BatchEngine *eng) {
+  std::lock_guard<std::mutex> lk(g_corpus_mu);
+  g_engine_corpora.erase(eng);
+}
 
 // Capability handshake without altering StepModel's vtable in batch_engine.hpp:
 // models supporting zero-pad arbitrary per-slot heterogeneous BatchWindow segments (#49)
@@ -316,6 +337,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
 
 BatchEngine::~BatchEngine() {
   stop();
+  drop_engine_corpus(this);
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
@@ -461,6 +483,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   stop();
   sink_ = nullptr;
   pc_clear();  // the scratch requests' sequences are not kept (the pool may be re-sized next: kv_fit)
+  if (auto corpus = engine_corpus(this, false)) corpus->clear();
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     const uint32_t slots = stats_.slots;
@@ -813,7 +836,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     int32_t *t = toks.data() + off[static_cast<size_t>(k)];
     t[0] = r.next;
     for (int j = 1; j < rr[static_cast<size_t>(k)]; ++j) t[j] = j < rv[static_cast<size_t>(k)] ? r.drafts[static_cast<size_t>(j - 1)] : t[0];
-    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.constraint && !r.lk_used &&
+    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.constraint &&
                       r.tree.size() >= static_cast<size_t>(rr[static_cast<size_t>(k)]);  // (a prefix of the tree's rows)
     is_tree[static_cast<size_t>(k)] = tree;
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
@@ -990,6 +1013,44 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     for (int k = 0; k < N; ++k)
       for (const LpLater &x : lp_later[static_cast<size_t>(k)]) evs[static_cast<size_t>(k)].logprobs[x.at] = std::move(lps[x.row]);
   }
+  // ACL 2025 Token Recycling: capture target top-k candidates (accepted and rejected verify rows)
+  // into the shared in-RAM [vocab_id][k=8] adjacency matrix at negligible CPU cost.
+  if (cfg_.lookup > 0) {
+    if (auto corpus = engine_corpus(this, false)) {
+      int32_t top_buf[GlobalRamCorpus::kRecycleK];
+      for (int k = 0; k < N; ++k) {
+        const Req &r = *active_[dec[static_cast<size_t>(k)]];
+        const int rk = rr[static_cast<size_t>(k)];
+        const int32_t *t = toks.data() + off[static_cast<size_t>(k)];
+        for (int j = 0; j < rk; ++j) {
+          const size_t row_i = static_cast<size_t>(off[static_cast<size_t>(k)]) + static_cast<size_t>(j);
+          const int32_t prev = t[j];
+          if (prev < 0) continue;
+          int cnt = 0;
+          if (r.host && cn > 0) {
+            const int take = std::min(cn, GlobalRamCorpus::kRecycleK);
+            const int32_t *cids = cand_ids_.data() + row_i * static_cast<size_t>(cn);
+            for (int c = 0; c < take; ++c)
+              if (cids[c] >= 0) top_buf[cnt++] = cids[c];
+          } else if (r.host && prepared[static_cast<size_t>(k)] && j < static_cast<int>(r.prep.size()) &&
+                     !r.prep[static_cast<size_t>(j)].idx.empty()) {
+            const auto &idx = r.prep[static_cast<size_t>(j)].idx;
+            const size_t take = std::min<size_t>(idx.size(), GlobalRamCorpus::kRecycleK);
+            for (size_t c = 0; c < take; ++c)
+              if (idx[c] >= 0) top_buf[cnt++] = idx[c];
+          } else if (r.host && lp_ready[static_cast<size_t>(k)] && j < static_cast<int>(r.prep_lp.size()) &&
+                     !r.prep_lp[static_cast<size_t>(j)].top.empty()) {
+            const auto &top = r.prep_lp[static_cast<size_t>(j)].top;
+            const size_t take = std::min<size_t>(top.size(), GlobalRamCorpus::kRecycleK);
+            for (size_t c = 0; c < take; ++c)
+              if (top[c] >= 0) top_buf[cnt++] = top[c];
+          }
+          if (cnt > 0) corpus->observe_candidates(prev, std::span<const int32_t>(top_buf, static_cast<size_t>(cnt)));
+          else if (dev[row_i] >= 0) corpus->observe_transition(prev, dev[row_i]);
+        }
+      }
+    }
+  }
   // the drafts a segment's rows confirmed (a chain: the leading drafts equal to the tokens emitted at their rows;
   // a tree: the walked rows past the root)
   auto confirmed = [&](int k) {
@@ -1154,6 +1215,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     const int min_m = sam_min_match();
     const int step_rows = m_.step_rows_at(going);
     const int seg_max = std::min(kDepthMax, m_.seg_rows_max() - 1);
+    const int tree_seg_max = std::min(kTreePathMax - 1, m_.seg_rows_max() - 1);
     const int fair_cap = std::max(0, step_rows / going - 1);
     const int deep_cap = going == 1
                              ? std::min(seg_max, std::max(0, step_rows - 1))
@@ -1175,14 +1237,40 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       cap = static_cast<int>(std::min<int64_t>(cap, std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
       sam_caps[k] = cap;
       if (cap <= 0) return;
-      sam_props[k] = r.sam->propose(cap, min_m, static_cast<int32_t>(m_.vocab()));
-      if (!sam_props[k].tokens.empty() && r.sam_pend.size() < 64)
-        r.sam_pend.push_back({r.sam->size(), sam_props[k].tokens});
+      bool native_tree_ok = false;
+      int tree_cap = cap;
+      if (going == 1 && !r.constraint && het_win) {
+        const int one_slot[1] = {r.slot};
+        const int one_rows[1] = {std::min(tree_seg_max + 1, std::max(2, step_rows))};
+        native_tree_ok = m_.verifies_trees(one_slot, one_rows);
+        if (native_tree_ok) {
+          tree_cap = static_cast<int>(std::min<int64_t>(
+              std::min(tree_seg_max, std::max(0, step_rows - 1)), std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+        }
+      }
+      if (native_tree_ok && tree_cap >= 4) {
+        // Build a REST / SuffixDecoding candidate tree up to R <= 64 with root-to-leaf path depth <= Event::kMaxTokens - 1.
+        const int depth_cap = std::min(cap, Event::kMaxTokens - 1);
+        sam_props[k] = r.sam->propose_tree(tree_cap, depth_cap, min_m, static_cast<int32_t>(m_.vocab()), false);
+      } else {
+        sam_props[k] = r.sam->propose(cap, min_m, static_cast<int32_t>(m_.vocab()));
+      }
+      if (!sam_props[k].tokens.empty() && r.sam_pend.size() < 64) {
+        if (sam_props[k].is_tree()) {
+          const int plen = std::max(
+              0, first_path_rows(sam_props[k].parents, static_cast<int>(sam_props[k].parents.size())) - 1);
+          if (plen > 0)
+            r.sam_pend.push_back(
+                {r.sam->size(), std::vector<int32_t>(sam_props[k].tokens.begin(), sam_props[k].tokens.begin() + plen)});
+        } else {
+          r.sam_pend.push_back({r.sam->size(), sam_props[k].tokens});
+        }
+      }
       if (sam_props[k].tokens.empty()) return;
       // On uniform-segment models with > 1 stream, do not replace with a shorter chain than the batch depth.
       if (!uneq && going > 1 && static_cast<int>(sam_props[k].tokens.size()) < base_d) return;
-      const bool skip_launch = r.sam->replaces_launch(sam_props[k].match_len);
-      const float sam_exp = r.sam->expected_yield(sam_props[k].match_len, static_cast<int>(sam_props[k].tokens.size()));
+      const bool skip_launch = r.sam->replaces_launch(sam_props[k]);
+      const float sam_exp = r.sam->expected_yield(sam_props[k]);
       if (skip_launch || sam_exp > r.df_yield) sam_replace[k] = 1;
     };
     if (going > 1 && pool_) parallel(static_cast<size_t>(N), query_slot);
@@ -1231,10 +1319,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     const size_t i = dec[static_cast<size_t>(k)];
     Req &r = *active_[i];
     const int rk = rv[static_cast<size_t>(k)];
-    if (rk > 1 && r.lk_used) {  // the step's drafts were SAM's: record its accepted tokens and update rate
+    if (rk > 1 && r.lk_used) {  // the step's drafts were SAM/REST/Recycle's: record accepted tokens and update rate
       const int accepted = confirmed(k);
       const int got = std::min(accepted, rk - 1);
-      if (r.sam) r.sam->observe(rk - 1, got);
+      const int prop_n =
+          is_tree[static_cast<size_t>(k)] ? std::max(got, first_path_rows(r.tree, rk) - 1) : (rk - 1);
+      if (r.sam) r.sam->observe(prop_n, got);
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.lookup_steps++;
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(got);
@@ -1244,7 +1334,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     r.lk_used = sam_replace[static_cast<size_t>(k)] && fin[static_cast<size_t>(k)] == Finish::none;
     if (r.lk_used) {
       r.drafts = std::move(sam_props[static_cast<size_t>(k)].tokens);
-      r.tree.clear();
+      r.tree = std::move(sam_props[static_cast<size_t>(k)].parents);
       r.conf.clear();
     } else {
       r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
@@ -1364,19 +1454,58 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
       std::min(kDepthMax, std::max(0, seg_cap)), std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
   if (max_drafts <= 0) return;
 
-  // 1. Clean SAM fallback when the neural drafter produced zero drafts (e.g. DICE confidence cutoff at pos 0).
+  // 1. Clean SAM / Global REST / Token Recycling fallback when neural drafter produced zero drafts
+  //    (e.g. DICE confidence cutoff at pos 0).
   if (r.drafts.empty()) {
+    const int one_slot[1] = {r.slot};
+    const int one_rows[1] = {std::min(kTreePathMax, std::min(m_.seg_rows_max(), m_.step_rows_at(1)))};
+    const bool native_tree =
+        going == 1 && !r.constraint && unequal_on() && het_window_supported(m_) && one_rows[0] >= 2 &&
+        m_.verifies_trees(one_slot, one_rows);
     if (!direct.tokens.empty()) {
+      if (direct.is_tree() && native_tree) {
+        const int tree_cap = static_cast<int>(std::min<int64_t>(
+            one_rows[0] - 1, std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+        const size_t take = std::min(direct.tokens.size(), static_cast<size_t>(std::max(0, tree_cap)));
+        if (take > 0) {
+          r.drafts.assign(direct.tokens.begin(), direct.tokens.begin() + static_cast<std::ptrdiff_t>(take));
+          r.tree.assign(direct.parents.begin(), direct.parents.begin() + static_cast<std::ptrdiff_t>(take + 1));
+          r.conf.clear();
+          r.lk_used = true;
+          return;
+        }
+      }
       const size_t take = std::min(direct.tokens.size(), static_cast<size_t>(max_drafts));
       r.drafts.assign(direct.tokens.begin(), direct.tokens.begin() + static_cast<std::ptrdiff_t>(take));
       r.tree.clear();
       r.conf.clear();
       r.lk_used = true;
+      return;
+    }
+    // Zero-cost ACL 2025 Token Recycling fallback when no suffix/REST match exists.
+    const int rec_nodes = native_tree
+                              ? static_cast<int>(std::min<int64_t>(one_rows[0] - 1, std::max<int64_t>(0, m_.capacity() - r.pos - 1)))
+                              : max_drafts;
+    SuffixProposal rec =
+        r.sam->propose_recycle(rec_nodes, std::min(max_drafts, Event::kMaxTokens - 1), static_cast<int32_t>(m_.vocab()));
+    if (!rec.tokens.empty()) {
+      if (native_tree && rec.is_tree()) {
+        r.drafts = std::move(rec.tokens);
+        r.tree = std::move(rec.parents);
+      } else {
+        const int plen = rec.is_tree() ? std::max(0, first_path_rows(rec.parents, static_cast<int>(rec.parents.size())) - 1)
+                                       : static_cast<int>(rec.tokens.size());
+        const size_t take = std::min<size_t>(static_cast<size_t>(plen), static_cast<size_t>(max_drafts));
+        r.drafts.assign(rec.tokens.begin(), rec.tokens.begin() + static_cast<std::ptrdiff_t>(take));
+        r.tree.clear();
+      }
+      r.conf.clear();
+      r.lk_used = !r.drafts.empty();
     }
     return;
   }
 
-  // 2. Hybrid neural-to-suffix tail extension (propose_after) behind a high-confidence neural chain.
+  // 2. Hybrid neural-to-suffix/REST tail extension (propose_after) behind a high-confidence neural chain.
   if (r.tree.empty()) {
     const bool conf_ok = r.conf.empty() ||
                          std::all_of(r.conf.begin(), r.conf.end(), [](float p) { return p >= SuffixDrafter::kNeuralTailConf; });
@@ -1392,23 +1521,36 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
     }
   }
 
-  // 3. Opt-in SAM sibling branch injection on lone verify steps when the model supports single-leaf trees.
-  if (going == 1 && m_.supports_sam_branch() && !r.constraint && r.tree.empty() && !direct.tokens.empty()) {
+  // 3. Opt-in SAM / REST / Token Recycling sibling branch injection on lone verify steps when supported.
+  if (going == 1 && m_.supports_sam_branch() && !r.constraint && r.tree.empty()) {
     const int M = static_cast<int>(r.drafts.size());
     const int rows = 1 + M + 1;
     if (M >= 1 && rows <= m_.seg_rows_max() && rows <= m_.step_rows_at(1) && r.pos + rows <= m_.capacity()) {
       int branch = -1;
-      const int lim = std::min(M, static_cast<int>(direct.tokens.size()));
-      for (int j = 0; j < lim; ++j)
-        if (r.drafts[static_cast<size_t>(j)] != direct.tokens[static_cast<size_t>(j)]) {
-          branch = j;
-          break;
-        }
-      if (branch >= 0) {
+      int32_t branch_tok = -1;
+      if (!direct.tokens.empty()) {
+        const int lim = std::min(M, static_cast<int>(direct.tokens.size()));
+        for (int j = 0; j < lim; ++j)
+          if (r.drafts[static_cast<size_t>(j)] != direct.tokens[static_cast<size_t>(j)]) {
+            branch = j;
+            branch_tok = direct.tokens[static_cast<size_t>(j)];
+            break;
+          }
+      } else if (const auto &corp = r.sam->corpus(); corp && !r.sam->empty()) {
+        int32_t rec_ids[2];
+        const int rn = corp->read_recycled(r.sam->history().back(), rec_ids, 2);
+        for (int j = 0; j < rn; ++j)
+          if (rec_ids[j] >= 0 && (m_.vocab() <= 0 || rec_ids[j] < m_.vocab()) && rec_ids[j] != r.drafts[0]) {
+            branch = 0;
+            branch_tok = rec_ids[j];
+            break;
+          }
+      }
+      if (branch >= 0 && branch_tok >= 0) {
         r.tree.resize(static_cast<size_t>(rows));
         for (int i = 0; i <= M; ++i) r.tree[static_cast<size_t>(i)] = i - 1;
         r.tree[static_cast<size_t>(M + 1)] = branch;
-        r.drafts.push_back(direct.tokens[static_cast<size_t>(branch)]);
+        r.drafts.push_back(branch_tok);
         r.conf.clear();
         r.lk_branch = true;
       }
@@ -1767,6 +1909,20 @@ std::vector<int> BatchEngine::pick_layout(const std::vector<size_t> &going) {
 
 void BatchEngine::retire(size_t i, Finish f) {
   Req &r = *active_[i];
+  if (r.sam) {
+    sam_sync(r);
+    if (f != Finish::error && r.generated > 0) {
+      if (const auto &corpus = r.sam->corpus()) {
+        // Publish prompt-tail overlap + generated output into the cross-session RAM REST corpus.
+        const auto &hist = r.sam->history();
+        const size_t start = r.prompt_len > static_cast<size_t>(SuffixDrafter::kMaxMatch)
+                                 ? (r.prompt_len - static_cast<size_t>(SuffixDrafter::kMaxMatch))
+                                 : 0;
+        if (hist.size() > start)
+          corpus->ingest(std::span<const int32_t>(hist.data() + start, hist.size() - start));
+      }
+    }
+  }
   static const bool req_log = util::env_flag("XEN_REQ_LOG");
   if (req_log) {
     const auto now = clock::now();
@@ -2793,9 +2949,10 @@ void BatchEngine::loop() {
       r->cached = static_cast<size_t>(start);
       r->pos = start;
       r->prompt_len = r->prompt.size();
-      if (cfg_.lookup > 0) {  // dual-order SAM starts from the prompt (overlapped with GPU prefill for long prompts)
+      if (cfg_.lookup > 0) {  // dual-order SAM + cross-session RAM REST corpus (overlapped with GPU prefill)
         const int min_ord = std::min(cfg_.lookup, SuffixDrafter::kShortOrder);
-        r->sam = std::make_unique<SuffixDrafter>(min_ord);
+        auto corpus = engine_corpus(this, true);
+        r->sam = std::make_unique<SuffixDrafter>(min_ord, SuffixDrafter::kDefaultBuckets, corpus);
         r->sam_pend.clear();
         r->df_yield = 2.5f;
         r->df_obs = 0;
@@ -2806,9 +2963,13 @@ void BatchEngine::loop() {
           SuffixDrafter *sam_ptr = r->sam.get();
           const int32_t *pdata = r->prompt.data();
           const size_t plen = r->prompt.size();
-          r->sam_ready = std::async(std::launch::async, [sam_ptr, pdata, plen] { sam_ptr->push(pdata, plen); });
+          r->sam_ready = std::async(std::launch::async, [sam_ptr, corpus, pdata, plen] {
+            sam_ptr->push(pdata, plen);
+            corpus->ingest(std::span<const int32_t>(pdata, plen));
+          });
         } else {
           r->sam->push(r->prompt.data(), r->prompt.size());
+          corpus->ingest(std::span<const int32_t>(r->prompt.data(), r->prompt.size()));
         }
       }
       r->t_submit = s.t_submit;
@@ -2951,17 +3112,41 @@ void BatchEngine::loop() {
               first_cap = static_cast<int>(std::min<int64_t>(cfg_.lookup_deep ? std::max(base_d, deep_cap) : base_d,
                                                              std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
               if (first_cap > 0) {
-                sam_first = r.sam->propose(first_cap, sam_min_match(), static_cast<int32_t>(m_.vocab()));
-                if (!sam_first.tokens.empty() && r.sam_pend.size() < 64)
-                  r.sam_pend.push_back({r.sam->size(), sam_first.tokens});
+                const int one_rows_first = 1 + first_cap;
+                const bool native_tree_first =
+                    target_n == 1 && !r.constraint && unequal_on() && het_window_supported(m_) &&
+                    m_.verifies_trees(std::span<const int>(&r.slot, 1),
+                                      std::span<const int>(&one_rows_first, 1));
+                if (native_tree_first) {
+                  const int tree_cap = static_cast<int>(std::min<int64_t>(
+                      std::min({kTreePathMax - 1, m_.seg_rows_max() - 1, std::max(0, m_.step_rows_at(1) - 1)}),
+                      std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+                  sam_first = r.sam->propose_tree(std::max(first_cap, tree_cap),
+                                                  std::min(first_cap, Event::kMaxTokens - 1), sam_min_match(),
+                                                  static_cast<int32_t>(m_.vocab()), false);
+                } else {
+                  sam_first = r.sam->propose(first_cap, sam_min_match(), static_cast<int32_t>(m_.vocab()));
+                }
+                if (!sam_first.tokens.empty() && r.sam_pend.size() < 64) {
+                  if (sam_first.is_tree()) {
+                    const int plen = std::max(
+                        0, first_path_rows(sam_first.parents, static_cast<int>(sam_first.parents.size())) - 1);
+                    if (plen > 0)
+                      r.sam_pend.push_back({r.sam->size(), std::vector<int32_t>(sam_first.tokens.begin(),
+                                                                                sam_first.tokens.begin() + plen)});
+                  } else {
+                    r.sam_pend.push_back({r.sam->size(), sam_first.tokens});
+                  }
+                }
               }
             }
             const bool first_replace = !sam_first.tokens.empty() &&
-                                       (r.sam->replaces_launch(sam_first.match_len) ||
-                                        (target_n == 1 && sam_first.match_len >= std::max(cfg_.lookup, 6)));
+                                       (r.sam->replaces_launch(sam_first) ||
+                                        (target_n == 1 && !sam_first.from_recycling &&
+                                         sam_first.match_len >= std::max(cfg_.lookup, 6)));
             if (first_replace) {
               r.drafts = std::move(sam_first.tokens);
-              r.tree.clear();
+              r.tree = std::move(sam_first.parents);
               r.conf.clear();
               r.lk_used = true;
             } else {
@@ -3021,23 +3206,36 @@ void BatchEngine::loop() {
         pf_pend_.group.clear();
       };
       // XEN_PREFILL_SHARE=s (0<s<1) or BatchConfig::itl_guard / prefill_share: while other requests decode,
-      // prefill gets at most `pf_share` of the loop's wall time (default 0.50 when itl_guard is on: Basalt's
-      // 50% decode time floor). Unset with itl_guard off: one prefill call or part every loop.
+      // enforce a hard 256-token prefill chunk cap, debit credit per chunk cleanly, and interleave decode steps
+      // so mixed-load worst-case ITL stays < 60 ms while idle cold prefill keeps full chunks (>9,000 tok/s).
       static const double env_pf_share = util::env_real_or("XEN_PREFILL_SHARE", 0.0);
       double pf_share = cfg_.prefill_share > 0 && cfg_.prefill_share < 1 ? cfg_.prefill_share : env_pf_share;
       if (cfg_.itl_guard && !(pf_share > 0 && pf_share < 1)) pf_share = 0.5;
       const bool pf_shared = pf_decoding && pf_share > 0 && pf_share < 1;
+      const bool pf_waiting_now = pf_pend_.active || best < active_.size();
       const auto pf_now = clock::now();
-      const double credit_cap = cfg_.itl_guard ? std::max(25.0, cfg_.prefill_stall_ms > 0 ? cfg_.prefill_stall_ms : 100.0) : 250.0;
-      if (!pf_shared) pf_credit_ms_ = 0;
-      else if (pf_loop_t_ != clock::time_point{})
+      const double credit_cap = cfg_.prefill_part_ms > 0
+                                    ? std::clamp(cfg_.prefill_part_ms, 10.0, 60.0)
+                                    : (cfg_.itl_guard ? std::clamp(cfg_.prefill_stall_ms > 0 ? cfg_.prefill_stall_ms : 60.0, 25.0, 60.0) : 60.0);
+      if (!pf_shared) {
+        pf_credit_ms_ = 0;
+      } else if (!pf_waiting_now) {
+        // Pure decode phase: heal residual prefill debt toward 0, never bank burst prefill credit.
+        if (pf_credit_ms_ < 0 && pf_loop_t_ != clock::time_point{})
+          pf_credit_ms_ = std::min(0.0, pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3);
+        else if (pf_credit_ms_ > 0)
+          pf_credit_ms_ = 0.0;
+      } else if (pf_loop_t_ != clock::time_point{}) {
         pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, credit_cap);
+      }
       pf_loop_t_ = pf_now;
-      bool pf_hold = pf_shared && pf_credit_ms_ < 0;
+      bool pf_hold = pf_shared && pf_waiting_now && pf_credit_ms_ < 0;
+      bool pf_ran = false;
       if (pf_hold) {
         std::lock_guard<std::mutex> lk(stats_mu_);
         ++itl_stats_.pf_holds;
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
+        pf_ran = true;
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
           const auto ta = clock::now();
           pf_pend_.finished = m_.prefill_advance(pf_decoding ? pf_pend_.layers : m_.prefill_layers());
@@ -3049,6 +3247,7 @@ void BatchEngine::loop() {
           finish_group();
         }
       } else if (pf_pend_.active) {
+        pf_ran = true;
         // the next part of a split call (all the rest once nothing decodes)
         size_t i = active_.size();
         for (size_t k = 0; k < active_.size(); ++k)
@@ -3073,6 +3272,10 @@ void BatchEngine::loop() {
         const int L = m_.prefill_layers();
         // whole calls in parts for every prompt (StepModel:prefill_long_parts)
         const bool long_parts = pf_decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
+        // Hard 256-token prefill chunk cap whenever any decode slot is active and ITL guard,
+        // XEN_PREFILL_SHARE, or non-layer-split prefill_part_ms is enabled. Cold idle prefill
+        // (!pf_decoding) stays uncapped at full prefill_chunk() (1024..4096 rows).
+        const bool mixed_itl_cap = cfg_.itl_guard || pf_shared || (cfg_.prefill_part_ms > 0 && L <= 1);
         // the next call of a request: its rows (the call it runs alone: who else waits changes nothing)
         bool itl_clamped = false;
         auto call_rows = [&](const Req &q, bool lp_rows) {
@@ -3082,12 +3285,17 @@ void BatchEngine::loop() {
         if (pf_decoding && !lp_long) {
           // a budgeted call keeps snap_align's rule too (a multiple of it, no tail under it left behind): the model's
           // calls of fewer rows run another GDN path (the chunked scan needs 64-row chunks), which gives other bits than
-          // one call. With itl_guard on, never allow large alignment (e.g. PP2 align=2048) or tail absorption to
-          // inflate a mixed-load prefill past itl_max_prefill_rows (preventing 2,048..4,095-token PP2 stalls).
+          // one call. With mixed_itl_cap active, enforce the hard 256-token prefill chunk cap and never let large
+          // alignment (e.g. PP2 align=2048) or tail absorption inflate a mixed-load prefill call past 256 rows.
           const int64_t al = std::max(1, m_.snap_align()), rem = static_cast<int64_t>(q.prompt.size() - q.prefilled);
           int64_t nn = n;
-          if (cfg_.itl_guard) {
-            const int64_t itl_cap = std::max<int64_t>(kPfQuantum, std::min<int64_t>(m_.prefill_chunk(), cfg_.itl_max_prefill_rows));
+          if (mixed_itl_cap) {
+            const int64_t cfg_cap = (cfg_.itl_guard && cfg_.itl_max_prefill_rows > 0)
+                                        ? std::min<int64_t>(cfg_.itl_max_prefill_rows, kMixedPrefillCap)
+                                        : int64_t{kMixedPrefillCap};
+            const int64_t chunk_lim = std::max<int64_t>(1, m_.prefill_chunk());
+            const int64_t itl_cap = std::max<int64_t>(std::min<int64_t>(kPfQuantum, chunk_lim),
+                                                      std::min<int64_t>(chunk_lim, cfg_cap));
             int64_t unguarded = nn;
             if (al > 1 && unguarded < rem) {
               unguarded = std::max(al, unguarded / al * al);
@@ -3158,7 +3366,9 @@ void BatchEngine::loop() {
               const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
               return lx != ly ? lx < ly : x.t_admit != y.t_admit ? x.t_admit < y.t_admit : a < b;
             });
-            const int pad = std::max(1, m_.prefill_merge_pad()), cap = m_.prefill_merge_rows();
+            const int pad = std::max(1, m_.prefill_merge_pad());
+            const int cap = (pf_decoding && mixed_itl_cap) ? std::min(m_.prefill_merge_rows(), kMixedPrefillCap)
+                                                           : m_.prefill_merge_rows();
             int total = n;
             bool hit_cap = false;
             grp.push_back({i, n});
@@ -3196,6 +3406,7 @@ void BatchEngine::loop() {
         if (coalesce_hold) {
           pf_hold = true;
         } else {
+        pf_ran = true;
         r.snap_armed = -1;
         if (const int64_t arm = arm_pos(r, n); arm > 0) {
           m_.snap_arm(r.slot, arm);
@@ -3306,14 +3517,18 @@ void BatchEngine::loop() {
         }
         }
       }
-      if (!pf_hold && (pf_pend_.active || best < active_.size())) {
+      if (pf_ran) {
         const double pf_wall_ms = dsec(clock::now() - pf_now).count() * 1e3;
         gap_prefill_ms_ += pf_wall_ms;
         {
           std::lock_guard<std::mutex> lk(stats_mu_);
           if (pf_wall_ms > itl_stats_.max_prefill_ms) itl_stats_.max_prefill_ms = pf_wall_ms;
         }
-        if (pf_shared) pf_credit_ms_ = std::max(pf_credit_ms_ - pf_wall_ms, -2000.0);
+        // Debit each executed prefill chunk cleanly without forgiving debt on long chunks.
+        if (pf_shared) {
+          const double debt_floor = -std::max(1000.0, pf_wall_ms);
+          pf_credit_ms_ = std::max(pf_credit_ms_ - pf_wall_ms, debt_floor);
+        }
       }
       if (cohort_prefill_) {
         bool any_cohort_pf = false;
@@ -3431,9 +3646,12 @@ void BatchEngine::loop() {
         step_add.observe(ms * 1e-3);
         observe_decode_gap(ms);
         std::vector<Event> now;  // the going requests' tokens at once (a finish at the iteration's end)
+        auto rec_corpus = cfg_.lookup > 0 ? engine_corpus(this, false) : nullptr;
         for (int k = 0; k < rows; ++k) {
           Pick &p = pk[static_cast<size_t>(k)];
           Req &r = *p.r;
+          if (rec_corpus && toks[static_cast<size_t>(k)] >= 0 && p.tok >= 0)
+            rec_corpus->observe_transition(toks[static_cast<size_t>(k)], p.tok);
           r.pos += 1;
           Event e;
           e.id = r.id;
