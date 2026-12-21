@@ -1,5 +1,7 @@
 // Xenithium · the decode MoE's optional CPU path for cold experts (moe_cpu.hpp).
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/iq_compact.hpp"
+#include "moe_cpu_mxfp4_avx2.hpp"
 #include "xenithium/kernels/pack.hpp"  // the gate|up codes' s4 order
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the rows a request can carry
 #include "moe_cpu_iq_pf.hpp"  // the fast schedule's kernel variants
@@ -386,7 +388,7 @@ MoeCpuIsa moe_cpu_detect(const std::string &want) {
   __builtin_cpu_init();
   const bool a512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
                     __builtin_cpu_supports("avx512bf16");
-  const bool a2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+  const bool a2 = splitmoe::avx2_available() && __builtin_cpu_supports("f16c");
   if (want == "avx512") return a512 ? MoeCpuIsa::avx512bf16 : MoeCpuIsa::none;
   if (want == "avx2") return a2 ? MoeCpuIsa::avx2 : MoeCpuIsa::none;
   return a512 ? MoeCpuIsa::avx512bf16 : a2 ? MoeCpuIsa::avx2 : MoeCpuIsa::none;
@@ -1061,10 +1063,11 @@ void MoeCpuPool::fill(Req &q) {
       if (part < 4) {  // gate / up: contiguous rows; halves
         const size_t off = (part & 1) ? half : 0, len = (part & 1) ? gu - half : half;
         std::memcpy(dst + (part < 2 ? l.gate : l.up) + off, (part < 2 ? v.gate : v.up) + off, len);
-      } else {  // down: rows n of this card's k range (dn_row_bytes at v.down + n x dn_stride)
+      } else {  // down: convert the native DDR view to the same row layout as the hot store
         const int H = l.hidden, n0 = H * (part - 4) / 4, n1 = H * (part - 3) / 4;
-        const size_t rb = static_cast<size_t>(l.dn_row_bytes());
-        for (int n = n0; n < n1; ++n) std::memcpy(dst + l.down + static_cast<size_t>(n) * rb, v.down + static_cast<size_t>(n) * v.dn_stride, rb);
+        const size_t rb = l.device_dn_row_bytes();
+        for (int n = n0; n < n1; ++n)
+          iq_pack_down_row(l, s_.card, v.down + static_cast<size_t>(n) * v.dn_stride, dst + l.down + static_cast<size_t>(n) * rb);
       }
     }
     q.left_dn.fetch_sub(1);
