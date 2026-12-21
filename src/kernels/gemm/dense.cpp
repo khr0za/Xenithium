@@ -390,6 +390,84 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
     });
   });
 }
+// The i2 weights (the screening lm_head, the draft head) at 17-64 rows, k split 1, in one launch. One item holds
+// 32 rows as four 8-row chains on each widened call. 33-64 rows add a second item per tile in the same work-group, which
+// reads the same weights through L1 / L2 at the same time. launch<8, i2, 1>'s sums per row: a group's 8 calls from
+// zero, then acc += group sum * scale, in group order. Keep that order: row r's bits are its 8-row bits.
+// Registers: 32 (acc) + 32 (group sums) + 8 (codes) + 8 (B) + 16 (A, or the fp32 levels) = 96 of 128.
+class DenseI2Wide;
+inline void fold_i2(esimd::simd<float, 8 * kW> &acc, esimd::simd<float, 8 * kW> ag, esimd::simd<float, kW> sv) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int r = 0; r < 8; ++r) acc.template select<kW, 1>(r * kW) += ag.template select<kW, 1>(r * kW) * sv;
+}
+inline void store_i2(float *y, int n, int live, const esimd::simd<float, 8 * kW> acc) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, 8 * kW> a = acc;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    if (r < live) {
+      esimd::simd<float, kW> v = a.template select<kW, 1>(r * kW);
+      v.copy_to(y + static_cast<size_t>(r) * n);
+    }
+  }
+}
+sycl::event launch_i2_wide(sycl::queue &q, int rows, const bf16 *xin, const DenseWeights &dw, float *yout) {
+  constexpr int kHalfRows = 32, kItems = 16, kGroupBytes = kDenseCalls * kCallElems / 4;  // 512 bytes per tile and group
+  const int n = dw.n, k = dw.k, tiles = n / kW, groups = k / kGroup, halves = rows > kHalfRows ? 2 : 1;
+  const auto *w = static_cast<const uint8_t *>(dw.w);
+  const float *scale = dw.scale;
+  const size_t items = static_cast<size_t>(tiles) * halves, global = (items + kItems - 1) / kItems * kItems;
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<DenseI2Wide>(sycl::nd_range<1>(global, kItems), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      const size_t id = it.get_global_id(0);
+      if (id >= items) return;  // no barrier in this kernel
+      const int t = static_cast<int>(id / halves), half = static_cast<int>(id % halves);
+      const int live = half == 0 ? (rows < kHalfRows ? rows : kHalfRows) : rows - kHalfRows;
+      const auto *x16 = reinterpret_cast<const uint16_t *>(xin + static_cast<size_t>(half) * kHalfRows * k);
+      esimd::simd<float, 8 * kW> c0(0.f), c1(0.f), c2(0.f), c3(0.f);
+      for (int g = 0; g < groups; ++g) {
+        const uint8_t *wg = w + (static_cast<size_t>(g) * tiles + t) * kGroupBytes;
+        if (g + 1 < groups) {
+          const uint8_t *nb = wg + static_cast<size_t>(tiles) * kGroupBytes;
+#pragma unroll
+          for (int j = 0; j < kGroupBytes / 256; ++j)
+            esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nb + j * 256),
+                                          esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+        }
+        esimd::simd<uint8_t, kGroupBytes> codes = esimd::block_load<uint8_t, kGroupBytes>(wg);
+        esimd::simd<float, 8 * kW> a0(0.f), a1(0.f), a2(0.f), a3(0.f);
+#pragma unroll
+        for (int j = 0; j < kDenseCalls; ++j) {
+          esimd::simd<uint8_t, kCallElems / 4> b = codes.template select<kCallElems / 4, 1>(j * (kCallElems / 4));
+          esimd::simd<float, kCallElems> f;
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            const esimd::simd<uint8_t, kCallElems / 4> c = (b >> static_cast<uint8_t>(2 * p)) & static_cast<uint8_t>(3);
+            f.template select<kCallElems / 4, 4>(p) = esimd::simd<float, kCallElems / 4>(c) - 1.5f;
+          }
+          const esimd::simd<bf16, kCallElems> bw(f);
+          esimd::simd<uint16_t, kHalfRows * kKCall> u =
+              esimd::load_2d<uint16_t, kKCall, kHalfRows>(x16, k * 2 - 1, live - 1, k * 2 - 1, g * kGroup + j * kKCall, 0);
+          esimd::simd<bf16, kHalfRows * kKCall> at = u.template bit_cast_view<bf16>().read();
+          a0 = xmx::dpas<8, 8, float, float, bf16, bf16>(a0, bw, at.template select<8 * kKCall, 1>(0).read());
+          a1 = xmx::dpas<8, 8, float, float, bf16, bf16>(a1, bw, at.template select<8 * kKCall, 1>(8 * kKCall).read());
+          a2 = xmx::dpas<8, 8, float, float, bf16, bf16>(a2, bw, at.template select<8 * kKCall, 1>(16 * kKCall).read());
+          a3 = xmx::dpas<8, 8, float, float, bf16, bf16>(a3, bw, at.template select<8 * kKCall, 1>(24 * kKCall).read());
+        }
+        const esimd::simd<float, kW> sv = esimd::block_load<float, kW>(scale + static_cast<size_t>(g) * n + t * kW);
+        fold_i2(c0, a0, sv);
+        fold_i2(c1, a1, sv);
+        fold_i2(c2, a2, sv);
+        fold_i2(c3, a3, sv);
+      }
+      float *y = yout + static_cast<size_t>(half) * kHalfRows * n + t * kW;
+      store_i2(y, n, live, c0);
+      store_i2(y + static_cast<size_t>(8) * n, n, live - 8, c1);
+      store_i2(y + static_cast<size_t>(16) * n, n, live - 16, c2);
+      store_i2(y + static_cast<size_t>(24) * n, n, live - 24, c3);
+    });
+  });
+}
+
 template <DenseKind KIND, int R>
 sycl::event dispatch_c(sycl::queue &q, int live, const bf16 *x, const DenseWeights &w, float *y, int ks) {
   if (ks >= 16) return launch_c<KIND, 16, R>(q, live, x, w, y);
@@ -505,7 +583,7 @@ sycl::event launch_tiles(sycl::queue &q, int rows, const bf16 *x, const DenseWei
 }
 
 sycl::event dense_gemm_tiles(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, const int32_t *tiles, int per_row) {
-  if (rows < 1 || rows > kMaxRows || per_row < 1) throw std::invalid_argument("dense_gemm_tiles: rows 1..32, per_row >= 1");
+  if (rows < 1 || rows > kMaxRows || per_row < 1) throw std::invalid_argument("dense_gemm_tiles: rows 1..128, per_row >= 1");
   if (!w.valid() || w.kind == DenseKind::i2) throw std::invalid_argument("dense_gemm_tiles: bf16 / int8 weights");
   if (dense_auto_ksplit(w.n, w.k) != 1) throw std::invalid_argument("dense_gemm_tiles: the matrix's dense_gemm splits k (not the same bits)");
   return w.kind == DenseKind::i8 ? launch_tiles<DenseKind::i8>(q, rows, x, w, y, tiles, per_row) : launch_tiles<DenseKind::bf16>(q, rows, x, w, y, tiles, per_row);
@@ -528,7 +606,11 @@ sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
     dense_gemm(q, kStepRows64, x, w, y, ksplit);
     return dense_gemm(q, rows - kStepRows64, x + static_cast<size_t>(kStepRows64) * w.k, w, y + static_cast<size_t>(kStepRows64) * w.n, ksplit);
   }
-  // 33-64 rows in the C form at 64 rows (one weight read); else (i2, a k split above 16, an unaligned x) two
+  // 17-64 rows of i2 weights at k split 1 (the heads: 768 tiles and more): one launch.
+  if (rows > kStepRows16 && w.valid() && w.kind == DenseKind::i2 && a2d_ok(x, w.k) &&
+      std::min(ksplit <= 0 ? dense_auto_ksplit(w.n, w.k) : ksplit, std::max(1, w.k / kGroup)) == 1)
+    return launch_i2_wide(q, rows, x, w, y);
+  // 33-64 rows in the C form at 64 rows (one weight read); else (split i2, a k split above 16, an unaligned x) two
   // launches, rows 0-31 then the rest at its own shape. Each row's bits are its 8-row bits either way.
   if (rows > kStepRows32 && w.valid() && w.kind != DenseKind::i2 && a2d_ok(x, w.k)) {
     int ks = ksplit <= 0 ? dense_auto_ksplit(w.n, w.k) : ksplit;
@@ -541,7 +623,7 @@ sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
   }
   // 9-16 rows run the 16-row shape on 16 rows (x readable and y writable for 16 rows);
   // 17-32 rows the 32-row shape on 32 rows (four 8-row quarters per work-group), or two launches (rows 0-15, then the
-  // rest) where the k split is 32 (a work-group of 128 items) or the weights are i2. Row r's bits are its 8-row bits.
+  // rest) where the k split is 32 (a work-group of 128 items) or the weights are split i2. Row r's bits are its 8-row bits.
   const int sh = row_shape(rows);
   // 9-32 rows of bf16 / int8 weights in the C form (one weight load and widen per call for every
   // row chain) where the k split is at most 16 and x allows the 2D loads; only the live rows of y are written

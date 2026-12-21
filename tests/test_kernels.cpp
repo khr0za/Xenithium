@@ -129,20 +129,21 @@ void test_dense_i2(xenithium::Device &dev) {
   struct Shape { int n, k; };
   for (const Shape s : {Shape{1280, 2560}, Shape{16, 128}, Shape{2048, 1024}, Shape{124160, 2560}}) {  // + the draft head's per-card slice
     std::mt19937 rng(1700 + s.n + s.k);
-    std::vector<float> xf(8 * static_cast<size_t>(s.k));
-    std::vector<bf16> x(xf.size());
-    for (size_t i = 0; i < xf.size(); ++i) {
-      xf[i] = static_cast<float>(static_cast<int>(rng() % 9) - 4);
-      x[i] = bf16(xf[i]);
-    }
+    const int ref_rows = s.n > 4096 ? 8 : 64;  // the head slice repeats 8 reference rows (host time)
+    std::vector<float> xf(static_cast<size_t>(ref_rows) * s.k);
+    std::vector<bf16> x(64 * static_cast<size_t>(s.k));
+    for (auto &v : xf) v = static_cast<float>(static_cast<int>(rng() % 9) - 4);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = bf16(xf[i % xf.size()]);
     const int G = s.k / 128;
     std::vector<uint8_t> codes(static_cast<size_t>(s.n) * s.k), packed(kernels::dense_i2_bytes(s.n, s.k));
     std::vector<float> scale(static_cast<size_t>(G) * s.n);
     for (auto &c : codes) c = static_cast<uint8_t>(rng() % 4);
     for (auto &v : scale) v = std::ldexp(1.f, -static_cast<int>(rng() % 5));
     kernels::pack_dense_i2(codes.data(), s.n, s.k, packed.data());
-    std::vector<double> want(8 * static_cast<size_t>(s.n));
-    kernels::dense_ref_i2(xf.data(), codes.data(), scale.data(), 8, s.n, s.k, want.data());
+    std::vector<double> want(static_cast<size_t>(ref_rows) * s.n);
+    kernels::dense_ref_i2(xf.data(), codes.data(), scale.data(), ref_rows, s.n, s.k, want.data());
+    want.resize(64 * static_cast<size_t>(s.n));
+    for (size_t i = static_cast<size_t>(ref_rows) * s.n; i < want.size(); ++i) want[i] = want[i - static_cast<size_t>(ref_rows) * s.n];
     auto &q = dev.compute();
     auto *dx = dev.alloc<bf16>(x.size(), xenithium::l0::MemKind::Device);
     auto *dw = dev.alloc<uint8_t>(packed.size(), xenithium::l0::MemKind::Device);
@@ -160,13 +161,15 @@ void test_dense_i2(xenithium::Device &dev) {
     std::vector<float> got(want.size());
     for (int ks : {0, 1, 2, 4, 8, 16}) {
       if (ks > G) continue;
-      for (const int m : {1, 2, 3, 4, 8}) {  // 1-3 rows too (the drafter's passes 2-3 run 1 row)
+      for (const int m : {1, 2, 3, 4, 8, 16, 17, 32, 33, 48, 64}) {  // 1-3 rows too (the drafter's passes 2-3 run 1 row)
         if (s.n > 4096 && ks != 0) continue;  // the head slice: the auto split only
         q.fill(dy, -12345.f, got.size()).wait();
         kernels::dense_gemm(q, m, dx, w, dy, ks).wait_and_throw();
         q.memcpy(got.data(), dy, got.size() * 4).wait();
         bool exact = true;
         for (size_t i = 0; i < static_cast<size_t>(m) * s.n && exact; ++i) exact = static_cast<double>(got[i]) == want[i];
+        if (m > 16 && (ks == 1 || kernels::dense_auto_ksplit(s.n, s.k) == 1))  // the one-launch form writes live rows only
+          for (size_t i = static_cast<size_t>(m) * s.n; i < got.size() && exact; ++i) exact = got[i] == -12345.f;
         char what[112];
         std::snprintf(what, sizeof what, "dense int2 M=%d N=%d K=%d ksplit=%d%s bit-exact", m, s.n, s.k, ks ? ks : kernels::dense_auto_ksplit(s.n, s.k),
                       ks ? "" : " (auto)");
