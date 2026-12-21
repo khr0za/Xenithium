@@ -470,12 +470,11 @@ bool two_slice_int8_rs_ag() {
   namespace mail = k::mail;
   constexpr int H = 5120, N = mail::kMailMsgWords;
 
-  // Verify R=1..8 unfolded decode skips RS+AG striping (enabling OctDmaWaitAddMhcPostPreK)
-  // while R>=9 decode and rows>=2 folded prefill engage RS+AG.
-  for (int r = 1; r <= 8; ++r)
-    if (hop3::use_stripes(r, 5120) || hop3::use_stripes(r, 4096)) return false;
-  if (hop3::use_stripes(1, 32 * 5120, 5120)) return false;
-  if (!hop3::use_stripes(9, 5120) || !hop3::use_stripes(16, 5120) || !hop3::use_stripes(9, 4096)) return false;
+  // Verify R=1 bare decode skips RS+AG striping (enabling OctDmaWaitAddMhcPostPreK)
+  // while R>=2 decode/verify and folded prefill engage 4x RS+AG striping.
+  if (hop3::use_stripes(1, 5120) || hop3::use_stripes(1, 4096) || hop3::use_stripes(1, 32 * 5120, 5120)) return false;
+  for (int r = 2; r <= 16; ++r)
+    if (!hop3::use_stripes(r, 5120) || !hop3::use_stripes(r, 4096)) return false;
   if (!hop3::use_stripes(2, 32 * 5120, 5120)) return false;
 
   // Verify all 4 slice flag/epoch/claim/done offsets stay disjoint and inside kOctDmaFlagBytes (64 uint32_t words).
@@ -512,6 +511,16 @@ bool two_slice_int8_rs_ag() {
     return false;
   if (hop3::can_fuse_mhc_post_pre(p_r4_rs, ms, 4) || hop3::can_fuse_mhc_post_pre(p_r9, ms, 9)) return false;
   if (p_r1.two_slice() || p_r4_rs.two_slice() || p_r1.dma_slices() != 1 || p_r4_rs.dma_slices() != 1) return false;
+  // Verify add_wg spreads R=2..8 RS+AG across all 32 Xe2 cores and unfolded large-payload dma_slices works cleanly.
+  const hop3::Plan p_r8_rs{8, 5120, 5120, 0, Format::i8, 5120, true};
+  const hop3::Plan p_r16_i8{16, 5120, 5120, 0, Format::i8, 5120, true};
+  const hop3::Plan p_r16_fp32{16, 5120, 5120, 0, Format::fp32, 5120, true};
+  const hop3::Plan p_r32_bf16{32, 5120, 5120, 0, Format::bf16, 5120, true};
+  const hop3::Plan p_r32_fp32{32, 5120, 5120, 0, Format::fp32, 5120, true};
+  if (p_r4_rs.add_wg() != 1 || p_r8_rs.add_wg() != 2 || p_r16_i8.add_wg() != 4 || p_r1.add_wg() != 16) return false;
+  if (p_r16_i8.dma_slices() != 1 || p_r16_fp32.dma_slices() != 2 || p_r32_bf16.dma_slices() != 2 ||
+      p_r32_fp32.dma_slices() != 4)
+    return false;
 
   struct Case {
     int live_tokens;
