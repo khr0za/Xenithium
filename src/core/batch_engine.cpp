@@ -808,15 +808,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       --rr[static_cast<size_t>(w)];
       --total;
     }
-    std::vector<int> ord(static_cast<size_t>(N));
-    std::iota(ord.begin(), ord.end(), 0);
-    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return rr[static_cast<size_t>(a)] > rr[static_cast<size_t>(b)]; });
-    std::vector<size_t> dec2;
-    std::vector<int> rr2;
-    dec2.reserve(static_cast<size_t>(N));
-    rr2.reserve(static_cast<size_t>(N));
-    for (int k : ord) dec2.push_back(dec[static_cast<size_t>(k)]), rr2.push_back(rr[static_cast<size_t>(k)]);
-    dec = std::move(dec2), rr = std::move(rr2);
+    // Keep active slot ordering stable across steps in zero-pad BatchWindow mode so PP2 microbatch 0
+    // retains stable slot membership when draft lengths vary across slots.
     // Keep B=1 variable lookup proposals on exact canonical zero-pad verify buckets (and quantized draftless buckets).
     if (N == 1 && lk_only && rr[0] > 1) {
       const Req &r0 = *active_[dec[0]];
@@ -824,7 +817,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     } else if (N == 1 && active_[dec[0]]->lk_used && rr[0] > 6) {
       rr[0] = b1_verify_rows_floor(rr[0], seg_cap);
     }
-    sr = rr[0];
+    sr = *std::max_element(rr.begin(), rr.end());
   } else {
     // Unequal segments. A request carries its drafts (the layout pick_layout chose at the last accept: B - 1 drafts
     // or none); the drafting ones first with B rows each, the rest one row (StepModel::unequal_segments); a request
@@ -953,7 +946,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       }
       rows = 0;
       for (int k = 0; k < N; ++k) off[static_cast<size_t>(k)] = rows, rows += rr[static_cast<size_t>(k)];
-      sr = rr[0];
+      sr = *std::max_element(rr.begin(), rr.end());
     }
   }
   std::vector<int32_t> toks(static_cast<size_t>(rows));

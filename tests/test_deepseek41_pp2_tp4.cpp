@@ -597,6 +597,493 @@ void verify_rollback() {
     check(tokens[134 - rejected] == 31 && tokens[128] == 7, "correction or anchor lost");
   }
 }
+struct TestWinRow {
+  int slot = -1;
+  int64_t pos = 0;
+  int32_t token = 0;
+  int seg = -1;
+  int seg_row = 0;
+};
+
+struct TestWinSeg {
+  int slot = 0;
+  int seg_index = 0;
+  int row_offset = 0;
+  int rows = 0;
+  int64_t pos0 = 0;
+};
+
+struct TestWin {
+  std::vector<TestWinSeg> segments;
+  std::vector<TestWinRow> rows;
+  int active_rows = 0;
+  int bucket_rows = 0;
+};
+
+int test_coarse_bucket(int active, int cap) {
+  const int buckets[10] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64};
+  if (active >= cap) return cap;
+  for (int b : buckets) {
+    if (b >= active) return b < cap ? b : cap;
+  }
+  return cap;
+}
+
+TestWin make_test_win(const std::vector<int> &slots, const std::vector<int64_t> &pos0s,
+                      const std::vector<int> &seg_rows, const std::vector<int32_t> &toks,
+                      bool coarse_tail, int step_cap) {
+  TestWin w;
+  int off = 0;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    w.segments.push_back({slots[i], static_cast<int>(i), off, seg_rows[i], pos0s[i]});
+    for (int j = 0; j < seg_rows[i]; ++j)
+      w.rows.push_back({slots[i], pos0s[i] + j, toks[static_cast<size_t>(off + j)], static_cast<int>(i), j});
+    off += seg_rows[i];
+  }
+  w.active_rows = off;
+  w.bucket_rows = coarse_tail ? test_coarse_bucket(off, step_cap) : off;
+  while (int(w.rows.size()) < w.bucket_rows) w.rows.push_back(TestWinRow{});
+  return w;
+}
+
+void zero_bubble_continuous_step(d::Config cfg, int batch, int width, bool bare_ce0_overlap) {
+  cfg.vocab = 128;
+  const int half = (batch + 1) / 2;
+  const int cap = half * width;
+  const int n = batch * width;
+  auto first = cfg, second = cfg;
+  pp::select_stage(first, 0);
+  pp::select_stage(second, 1);
+
+  std::vector<Reference> tp8, enc, dec;
+  tp8.reserve(static_cast<size_t>(batch));
+  enc.reserve(static_cast<size_t>(batch));
+  dec.reserve(static_cast<size_t>(batch));
+  for (int s = 0; s < batch; ++s) {
+    tp8.emplace_back(cfg, 8);
+    enc.emplace_back(first, 4);
+    dec.emplace_back(second, 4);
+  }
+
+  auto token_seed = [&](int slot, int32_t tok, int64_t pos) {
+    State st{};
+    for (int i = 0; i < W; ++i)
+      st.res[i] = bf16((((tok * 13 + slot * 7 + int(pos) * 5 + i * 3) % 53) - 26) / 16.f);
+    return st;
+  };
+  auto pick_id = [](uint64_t key) -> int32_t {
+    return static_cast<int32_t>((~key) & 0xffffffffu);
+  };
+
+  std::vector<int> slots(static_cast<size_t>(batch));
+  for (int i = 0; i < batch; ++i) slots[static_cast<size_t>(i)] = i;
+  int64_t enc_pos[16]{}, dec_pos[16]{};
+  std::vector<int32_t> enc_seq[16];
+  std::vector<int32_t> next_anchor(static_cast<size_t>(batch));
+  for (int i = 0; i < batch; ++i) next_anchor[static_cast<size_t>(i)] = 10 + i * 3;
+
+  HostGroup src_lane[2] = {HostGroup(cap), HostGroup(cap)};
+  HostGroup dst_lane[2] = {HostGroup(cap), HostGroup(cap)};
+  pp::Handoff handoff[2];
+  pp::Carry carry;
+  int prime_hits = 0;
+  int ce0_hits = 0;
+  int total_spans = 0;
+  constexpr int kSteps = 6;
+
+  // Snapshot-capable Stage 0/1/TP8 runner so partial DSpark acceptance & rollback keep exact CSA history.
+  std::vector<std::vector<Reference>> enc_hist(static_cast<size_t>(batch));
+  std::vector<std::vector<Reference>> staged_enc_hist(static_cast<size_t>(batch));
+  std::vector<Reference> staged_enc = enc;
+  auto run_enc_chunk = [&](int lane, const int32_t *ids, int rows, const int *sl, int span,
+                           const int64_t *pos_arr, std::vector<Reference> &enc_ref,
+                           std::vector<std::vector<Reference>> &hist_out) {
+    const int cnt = rows / span;
+    for (int i = 0; i < cnt; ++i) {
+      const int s = sl[i];
+      hist_out[static_cast<size_t>(s)].clear();
+      for (int j = 0; j < span; ++j) {
+        const int row_i = i * span + j;
+        Trace tr{};
+        const auto st = enc_ref[static_cast<size_t>(s)].run(token_seed(s, ids[row_i], pos_arr[s] + j), tr);
+        hist_out[static_cast<size_t>(s)].push_back(enc_ref[static_cast<size_t>(s)]);
+        for (int r = 0; r < 4; ++r) {
+          std::memcpy(src_lane[lane].res(r) + row_i * W, st.res.data(), sizeof st.res);
+          std::memcpy(pp::mix(src_lane[lane].res(r), rows, H) + row_i, &st.mix, sizeof st.mix);
+        }
+      }
+    }
+  };
+
+  for (int step = 0; step < kSteps; ++step) {
+    // Build step input tokens (width rows/slot: anchor + deterministic drafts).
+    std::vector<int32_t> step_toks(static_cast<size_t>(n));
+    for (int i = 0; i < batch; ++i) {
+      step_toks[static_cast<size_t>(i * width)] = next_anchor[static_cast<size_t>(i)];
+      for (int j = 1; j < width; ++j)
+        step_toks[static_cast<size_t>(i * width + j)] = (next_anchor[static_cast<size_t>(i)] + j) % cfg.vocab;
+    }
+
+    // Reference TP8 lockstep execution (with per-row snapshots for exact rollback parity).
+    std::vector<int32_t> ref_picks(static_cast<size_t>(n));
+    std::vector<std::vector<Reference>> tp8_hist(static_cast<size_t>(batch));
+    for (int i = 0; i < batch; ++i) {
+      for (int j = 0; j < width; ++j) {
+        const int r = i * width + j;
+        Trace tr{};
+        const auto final_s = tp8[static_cast<size_t>(i)].run(token_seed(i, step_toks[static_cast<size_t>(r)], dec_pos[i] + j), tr);
+        tp8_hist[static_cast<size_t>(i)].push_back(tp8[static_cast<size_t>(i)]);
+        ref_picks[static_cast<size_t>(r)] = pick_id(tp8[static_cast<size_t>(i)].project(final_s).second);
+      }
+    }
+
+    // Zero-bubble inter-step PP2 execution.
+    const bool primed = carry.matches_mb0(slots.data(), half, dec_pos, step_toks.data(), width);
+    const bool copy_primed = primed && carry.dst0_ready && bare_ce0_overlap;
+    if (primed) {
+      ++prime_hits;
+      if (copy_primed) ++ce0_hits;
+      carry.commit(enc_pos, enc_seq);
+      for (int i = 0; i < half; ++i) {
+        const size_t s = static_cast<size_t>(slots[static_cast<size_t>(i)]);
+        enc[s] = staged_enc[s];
+        enc_hist[s] = staged_enc_hist[s];
+      }
+    } else {
+      for (auto &h : handoff) h.consume_if_pending();
+    }
+    carry.clear_prediction();
+
+    std::vector<int32_t> pp2_picks(static_cast<size_t>(n));
+    std::vector<std::vector<Reference>> dec_hist(static_cast<size_t>(batch));
+    std::vector<int> mb0_keep(static_cast<size_t>(half), 1);
+    bool staged_ok = false, dst0_ok = false;
+
+    auto encode = [&](pp::Chunk c) {
+      const int lane = (c.begin / cap) & 1;
+      const int *sl = slots.data() + c.begin / width;
+      run_enc_chunk(lane, step_toks.data() + c.begin, c.rows, sl, width, enc_pos, enc, enc_hist);
+      const int cnt = c.rows / width;
+      for (int i = 0; i < cnt; ++i) {
+        const int s = sl[i];
+        enc_seq[s].insert(enc_seq[s].end(), step_toks.begin() + c.begin + i * width,
+                          step_toks.begin() + c.begin + (i + 1) * width);
+        enc_pos[s] += width;
+      }
+    };
+    auto copy = [&](pp::Chunk c) {
+      const int lane = (c.begin / cap) & 1;
+      handoff[lane].transfer(src_lane[lane], dst_lane[lane], c.rows, H);
+    };
+    auto draft_fn = [&](const std::vector<int> &m, const std::vector<int32_t> &anc, const std::vector<int64_t> &) {
+      std::vector<d::DraftRow> out;
+      out.reserve(m.size());
+      for (size_t i = 0; i < m.size(); ++i) {
+        d::DraftRow dr;
+        for (int j = 1; j < width; ++j) {
+          dr.ids.push_back((anc[i] + j) % cfg.vocab);
+          dr.confidence.push_back(0.9f);
+        }
+        out.push_back(std::move(dr));
+      }
+      return out;
+    };
+
+    if (!primed) ++total_spans;  // Startup prime span (Stage 0 MB0)
+    auto tail = [&] {
+      // Seed each MB0 slot's speculative Stage 0 state from its exact accepted prefix snapshot.
+      for (int i = 0; i < half; ++i) {
+        const size_t s = static_cast<size_t>(slots[static_cast<size_t>(i)]);
+        staged_enc[s] = enc_hist[s][static_cast<size_t>(mb0_keep[static_cast<size_t>(i)] - 1)];
+      }
+      carry.stage(enc_pos, enc_seq, [&](const int32_t *ids, int rows, const int *members, int w) {
+        run_enc_chunk(0, ids, rows, members, w, enc_pos, staged_enc, staged_enc_hist);
+      });
+      staged_ok = true;
+      if (bare_ce0_overlap) {
+        handoff[0].transfer(src_lane[0], dst_lane[0], static_cast<int>(carry.tokens.size()), H);
+        handoff[0].consume();
+        dst0_ok = true;
+      }
+    };
+
+    pp::pipeline(
+        n, cap, encode, copy,
+        [&](pp::Chunk c, auto next) {
+          const int lane = (c.begin / cap) & 1;
+          const bool last = c.begin + c.rows == n;
+          ++total_spans;
+          auto decode_half = [&] {
+            if (!(lane == 0 && copy_primed && c.begin == 0)) handoff[lane].consume();
+            const int cnt = c.rows / width;
+            const int *sl = slots.data() + c.begin / width;
+            for (int i = 0; i < cnt; ++i) {
+              const int s = sl[i];
+              dec_hist[static_cast<size_t>(s)].clear();
+              for (int j = 0; j < width; ++j) {
+                const int row_i = i * width + j;
+                State st{};
+                std::memcpy(st.res.data(), dst_lane[lane].res(0) + row_i * W, sizeof st.res);
+                std::memcpy(&st.mix, pp::mix(dst_lane[lane].res(0), c.rows, H) + row_i, sizeof st.mix);
+                Trace tr{};
+                const auto final_s = dec[static_cast<size_t>(s)].run(st, tr);
+                dec_hist[static_cast<size_t>(s)].push_back(dec[static_cast<size_t>(s)]);
+                pp2_picks[static_cast<size_t>(c.begin + row_i)] =
+                    pick_id(dec[static_cast<size_t>(s)].project(final_s).second);
+              }
+              dec_pos[s] += width;
+            }
+            if (!last) {
+              std::vector<int32_t> pref(pp2_picks.begin(), pp2_picks.begin() + c.rows);
+              for (int i = 0; i < half; ++i) {
+                int k_acc = 1;
+                const int off = i * width;
+                while (k_acc < width && pref[static_cast<size_t>(off + k_acc - 1)] == step_toks[static_cast<size_t>(off + k_acc)])
+                  ++k_acc;
+                mb0_keep[static_cast<size_t>(i)] = k_acc;
+              }
+              std::vector<int> lens(static_cast<size_t>(batch), width);
+              carry.predict(slots.data(), batch, dec_pos, 4096, step_toks.data(), width, pref, lens,
+                            width - 1, width, 0.5f, -1, draft_fn, false);
+            } else if (carry.width && width > 1) {
+              std::vector<int32_t> suf(pp2_picks.begin() + c.begin, pp2_picks.begin() + c.begin + c.rows);
+              std::vector<int> lens(static_cast<size_t>(batch), width);
+              carry.predict(slots.data(), batch, dec_pos, 4096, step_toks.data() + c.begin, width, suf, lens,
+                            width - 1, width, 0.5f, -1, draft_fn, true);
+            }
+          };
+          if (!last || carry.has_step_plan()) pp::overlap(next, decode_half);
+          else decode_half();
+        },
+        primed, tail, copy_primed);
+    if (carry.has_step_plan()) {
+      carry.mb0_staged = staged_ok;
+      carry.dst0_ready = dst0_ok;
+    }
+
+    check(pp2_picks == ref_picks, "zero-bubble PP2 picks differ from TP8 reference");
+    for (int i = 0; i < batch; ++i) {
+      check(enc_pos[i] == dec_pos[i] && enc_seq[i].size() == static_cast<size_t>(dec_pos[i]),
+            "Stage 0 / Stage 1 position or Engram history drift");
+    }
+
+    // Advance by accepted prefix and roll back rejected draft rows identically on TP8 and PP2.
+    for (int i = 0; i < batch; ++i) {
+      int keep = 1;
+      const int off = i * width;
+      while (keep < width && pp2_picks[static_cast<size_t>(off + keep - 1)] == step_toks[static_cast<size_t>(off + keep)])
+        ++keep;
+      const int rej = width - keep;
+      if (rej > 0) {
+        pp::rollback(rej, enc_pos[i], dec_pos[i], enc_seq[i]);
+        const size_t s = static_cast<size_t>(i);
+        tp8[s] = tp8_hist[s][static_cast<size_t>(keep - 1)];
+        enc[s] = enc_hist[s][static_cast<size_t>(keep - 1)];
+        dec[s] = dec_hist[s][static_cast<size_t>(keep - 1)];
+      }
+      next_anchor[static_cast<size_t>(i)] = pp2_picks[static_cast<size_t>(off + keep - 1)];
+    }
+  }
+  check(prime_hits == kSteps - 1, "expected 100% steady-state MB0 prime hits after step 0");
+  check(total_spans == 2 * kSteps + 1, "expected 2*steps + 1 total spans (1 prime + 2/step steady state)");
+  if (bare_ce0_overlap) check(ce0_hits == kSteps - 1, "expected overlapped CE0 handoff hits on bare decode");
+  std::printf("Zero-bubble continuous step parity PASS: B=%d width=%d ce0_overlap=%d hits=%d/%d spans=%d\n",
+              batch, width, bare_ce0_overlap ? 1 : 0, prime_hits, kSteps - 1, total_spans);
+}
+
+void zero_bubble_eos_drain_and_membership() {
+  // 1. MB1 slot retirement (EOS/cancel in MB1) must preserve primed MB0 hit via matches_mb0().
+  pp::Carry carry;
+  const int slots8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+  int64_t pos[16]{};
+  std::vector<int32_t> hist[16];
+  for (int i = 0; i < 8; ++i) {
+    pos[i] = 10 + i;
+    hist[i].assign(static_cast<size_t>(pos[i]), 1);
+  }
+  const int32_t step0_toks[8] = {100, 101, 102, 103, 104, 105, 106, 107};
+  const std::vector<int32_t> mb0_picks = {200, 201, 202, 203};
+  auto no_draft = [](const std::vector<int> &, const std::vector<int32_t> &, const std::vector<int64_t> &) {
+    return std::vector<d::DraftRow>{};
+  };
+  // Advance ends by 1 (as after Stage 1 decodes MB0).
+  int64_t ends[16]{};
+  for (int i = 0; i < 8; ++i) ends[i] = pos[i] + 1;
+  carry.predict(slots8, 8, ends, 4096, step0_toks, 1, mb0_picks, {}, 0, 1, 0.f, 2, no_draft, false);
+  check(carry.has_step_plan() && carry.mb0_slots == std::vector<int>{0, 1, 2, 3}, "MB0 carry plan");
+  // Stage 0 executes lookahead and restores enc_pos/hist cleanly.
+  int64_t enc_pos[16]{};
+  for (int i = 0; i < 8; ++i) {
+    enc_pos[i] = ends[i];
+    hist[i].push_back(step0_toks[i]);
+  }
+  bool staged = false;
+  carry.stage(enc_pos, hist, [&](const int32_t *ids, int rows, const int *members, int w) {
+    check(rows == 4 && w == 1 && members[0] == 0 && members[3] == 3 && ids[0] == 200 && ids[3] == 203, "staged MB0 args");
+    for (int i = 0; i < 4; ++i) {
+      hist[members[i]].push_back(ids[i]);
+      enc_pos[members[i]] += 1;
+    }
+    staged = true;
+  });
+  check(staged, "stage callback ran");
+  for (int i = 0; i < 4; ++i) {
+    check(enc_pos[i] == ends[i] && hist[i].size() == static_cast<size_t>(ends[i]), "stage restored pos and history");
+  }
+  carry.mb0_staged = true;
+  carry.dst0_ready = true;
+
+  // Slot 7 (in MB1) retires on step 0: step 1 has B=7 (slots 0..6), half=4 -> MB0 is still slots 0..3!
+  const int slots7[7] = {0, 1, 2, 3, 4, 5, 6};
+  const int32_t step1_toks[7] = {200, 201, 202, 203, 204, 205, 206};
+  check(!carry.matches(slots7, 7, ends, step1_toks, 1), "full-batch matches rejects B=8->7");
+  check(carry.matches_mb0(slots7, 4, ends, step1_toks, 1), "prefix-only matches_mb0 keeps primed MB0 on MB1 change");
+
+  // Slot 2 (in MB0) cancelled/changed -> clean miss!
+  const int slots_mb0_chg[7] = {0, 1, 3, 4, 5, 6, 7};
+  check(!carry.matches_mb0(slots_mb0_chg, 4, ends, step1_toks, 1), "MB0 membership change must miss cleanly");
+
+  // Commit advances enc_pos and hist accurately, including when history is empty (Engram off).
+  int64_t no_eng_pos[16]{};
+  std::vector<int32_t> empty_hist[16];
+  for (int i = 0; i < 4; ++i) no_eng_pos[i] = ends[i];
+  carry.stage(no_eng_pos, empty_hist, [&](const int32_t *, int, const int *members, int) {
+    for (int i = 0; i < 4; ++i) no_eng_pos[members[i]] += 1;
+  });
+  for (int i = 0; i < 4; ++i) check(no_eng_pos[i] == ends[i] && empty_hist[i].empty(), "Engram-off stage restore");
+  carry.commit(no_eng_pos, empty_hist);
+  for (int i = 0; i < 4; ++i) check(no_eng_pos[i] == ends[i] + 1 && empty_hist[i].empty(), "Engram-off commit");
+
+  // 2. EOS in MB0 suppresses lookahead (clean drain).
+  pp::Carry eos_carry;
+  const std::vector<int32_t> eos_picks = {200, 2, 202, 203};  // eos == 2 on slot 1
+  eos_carry.predict(slots8, 8, ends, 4096, step0_toks, 1, eos_picks, {}, 0, 1, 0.f, 2, no_draft, false);
+  check(!eos_carry.has_step_plan() && eos_carry.width == 0, "EOS in MB0 must suppress lookahead for clean drain");
+
+  // 3. Adaptive stochastic sampler guard: 2 consecutive token misses on same MB0 slots/starts suppress for 8 steps.
+  pp::Carry stoch;
+  stoch.observe_outcome(false, true);
+  check(!stoch.should_skip_lookahead(), "1 miss does not suppress yet");
+  stoch.observe_outcome(false, true);
+  for (int k = 0; k < 8; ++k) check(stoch.should_skip_lookahead(), "2 misses suppress for 8 steps");
+  check(!stoch.should_skip_lookahead(), "probe re-enabled after 8 steps");
+  stoch.observe_outcome(false, false);  // batch membership change resets streak
+  stoch.observe_outcome(false, true);
+  check(!stoch.should_skip_lookahead(), "membership change resets miss streak");
+
+  // 4. Prefill interruption / Handoff safe drain via consume_if_pending().
+  HostGroup a(2), b(2);
+  pp::Handoff h;
+  h.consume_if_pending();  // no-op when idle
+  h.transfer(a, b, 2, H);
+  check(h.pending(), "handoff pending after transfer");
+  h.consume_if_pending();
+  check(!h.pending(), "handoff cleared after consume_if_pending");
+
+  std::puts("Zero-bubble EOS drain, MB1 membership change, Engram-off safety, and stochastic guard PASS");
+}
+
+void zero_bubble_window_heterogeneous() {
+  // Exercise continuous BatchWindow lookahead for heterogeneous draft lengths + coarse tail buckets + take_drafts().
+  const int slots[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+  const int seg_rows[8] = {3, 2, 3, 2, 3, 3, 1, 2};  // MB0 = 10 active (bucket 12), MB1 = 9 active (bucket 12)
+  const int split = 4;
+  int64_t pos0[16]{}, ends[16]{};
+  std::vector<int32_t> hist[16];
+  for (int i = 0; i < 8; ++i) {
+    pos0[i] = 50 + i * 2;
+    ends[i] = pos0[i] + seg_rows[i];
+    hist[i].assign(static_cast<size_t>(ends[i]), 7);
+  }
+  const std::vector<int32_t> mb0_toks = {10, 11, 12,  20, 21,  30, 31, 32,  40, 41};
+  // Slot 0 accepts all 2 drafts (keep=3, anchor=13), slot 1 rejects draft 1 (keep=1, anchor=29),
+  // slot 2 accepts 1 draft (keep=2, anchor=38), slot 3 accepts 1 draft (keep=2, anchor=42).
+  const std::vector<int32_t> mb0_picks = {11, 12, 13,  29, 99,  31, 38, 99,  41, 42};
+  const std::vector<int32_t> mb1_toks = {50, 51, 52,  60, 61, 62,  70,  80, 81};
+  const std::vector<int32_t> mb1_picks = {51, 52, 53,  65, 99, 99,  71,  81, 82};
+
+  auto draft_fn = [](const std::vector<int> &m, const std::vector<int32_t> &anc, const std::vector<int64_t> &) {
+    std::vector<d::DraftRow> out;
+    out.reserve(m.size());
+    for (size_t i = 0; i < m.size(); ++i) {
+      d::DraftRow r;
+      r.ids = {anc[i] + 100, anc[i] + 200};
+      // Drop 2nd draft on slot 2 via cutoff (0.01 < 0.02) to verify cutoff parity!
+      r.confidence = {0.8f, m[i] == 2 ? 0.01f : 0.6f};
+      out.push_back(std::move(r));
+    }
+    return out;
+  };
+
+  pp::Carry carry;
+  carry.predict_window(slots, seg_rows, 8, split, ends, 4096, mb0_toks.data(), mb0_picks,
+                       2, true, k::kStepRows64, 0.02f, 2, draft_fn, test_coarse_bucket, false);
+  check(carry.has_window_plan() && carry.mb0_window, "window carry planned");
+  // Expected MB0 next rows: slot 0 -> 3 (d=2), slot 1 -> 2 (seg_rows[1]=2 -> target_d=1),
+  // slot 2 -> 2 (cutoff drops 2nd draft!), slot 3 -> 2 (seg_rows[3]=2 -> target_d=1). Total active = 9, bucket = 12.
+  check(carry.mb0_rows == std::vector<int>{3, 2, 2, 2}, "heterogeneous predicted MB0 row counts");
+  check(carry.mb0_bucket_rows == 12 && carry.tokens.size() == 9, "coarse-bucket window sizing");
+  check(carry.starts == std::vector<int64_t>{pos0[0] + 3, pos0[1] + 1, pos0[2] + 2, pos0[3] + 2}, "exact MB0 starts");
+
+  // Stage 0 runs stage_window concurrently while Stage 1 predicts MB1 drafts.
+  int64_t enc_pos[16]{};
+  for (int i = 0; i < 8; ++i) enc_pos[i] = ends[i];
+  carry.stage_window(enc_pos, hist, [&] {
+    for (size_t i = 0; i < 4; ++i) {
+      check(enc_pos[i] == carry.starts[i], "stage_window set start pos");
+      enc_pos[i] += carry.mb0_rows[i];
+    }
+  });
+  for (int i = 0; i < 4; ++i) check(enc_pos[i] == ends[i] && hist[i].size() == static_cast<size_t>(ends[i]), "stage_window restored");
+  carry.mb0_staged = true;
+
+  carry.predict_window(slots, seg_rows, 8, split, ends, 4096, mb1_toks.data(), mb1_picks,
+                       2, true, k::kStepRows64, 0.02f, 2, draft_fn, test_coarse_bucket, true);
+  // take_drafts() must hit for all 8 slots at exact accepted positions and anchors!
+  int64_t next_pos[16]{};
+  const int64_t exp_pos[8] = {pos0[0] + 3, pos0[1] + 1, pos0[2] + 2, pos0[3] + 2,
+                              pos0[4] + 3, pos0[5] + 1, pos0[6] + 1, pos0[7] + 2};
+  for (int i = 0; i < 8; ++i) next_pos[i] = exp_pos[i];
+  const std::vector<int32_t> all_anc = {13, 29, 38, 42, 53, 65, 71, 82};
+  auto taken = carry.take_drafts(std::vector<int>(slots, slots + 8), all_anc, 2, next_pos);
+  check(taken.size() == 8 && taken[2].ids == std::vector<int32_t>{138, 238} && taken[7].ids == std::vector<int32_t>{182, 282},
+        "window take_drafts hit for all 8 slots");
+
+  // Build next step's MB0 TestWin and verify exact matches_window() hit + commit().
+  const std::vector<int32_t> next_mb0_toks = {13, 113, 213,  29, 129,  38, 138,  42, 142};
+  const TestWin next_mb0 = make_test_win({0, 1, 2, 3}, {exp_pos[0], exp_pos[1], exp_pos[2], exp_pos[3]},
+                                         {3, 2, 2, 2}, next_mb0_toks, true, k::kStepRows64);
+  check(carry.matches_window(next_mb0), "exact heterogeneous BatchWindow MB0 hit");
+  // Token mismatch on 1 row -> same_mb0_window true, matches_window false!
+  auto bad_tok_win = next_mb0;
+  bad_tok_win.rows[4].token = 999;
+  check(carry.same_mb0_window(bad_tok_win) && !carry.matches_window(bad_tok_win), "token mismatch detected cleanly");
+  // Bucket mismatch -> miss!
+  auto bad_bkt_win = next_mb0;
+  bad_bkt_win.bucket_rows = 9;
+  check(!carry.matches_window(bad_bkt_win), "bucket mismatch detected cleanly");
+
+  // Commit advances enc_pos by exact per-segment row counts.
+  int64_t commit_pos[16]{};
+  for (int i = 0; i < 4; ++i) {
+    commit_pos[i] = exp_pos[i];
+    hist[i].resize(static_cast<size_t>(exp_pos[i]), 7);
+  }
+  carry.commit(commit_pos, hist);
+  for (int i = 0; i < 4; ++i) {
+    check(commit_pos[i] == exp_pos[i] + carry.mb0_rows[static_cast<size_t>(i)], "heterogeneous commit pos");
+    check(hist[i].size() == static_cast<size_t>(commit_pos[i]), "heterogeneous commit history");
+  }
+
+  // EOS inside MB0 window suppresses lookahead cleanly.
+  pp::Carry eos_win;
+  auto eos_picks = mb0_picks;
+  eos_picks[6] = 2;  // EOS on slot 2 accepted bonus token
+  eos_win.predict_window(slots, seg_rows, 8, split, ends, 4096, mb0_toks.data(), eos_picks,
+                         2, true, k::kStepRows64, 0.02f, 2, draft_fn, test_coarse_bucket, false);
+  check(!eos_win.has_window_plan() && eos_win.width == 0, "EOS in MB0 window suppresses lookahead");
+  std::puts("Zero-bubble heterogeneous BatchWindow (coarse bucket, cutoff, take_drafts, EOS drain) PASS");
+}
 }  // namespace
 
 int main() {
@@ -639,4 +1126,8 @@ int main() {
   for (int n : {2, 3, 4, 8, 16}) dual_draft(n);
   tree_mask(cfg);
   verify_rollback();
+  for (int b : {4, 8, 16}) zero_bubble_continuous_step(cfg, b, 1, true);
+  zero_bubble_continuous_step(cfg, 8, 2, false);
+  zero_bubble_eos_drain_and_membership();
+  zero_bubble_window_heterogeneous();
 }

@@ -271,9 +271,15 @@ class Handoff {
     pending_ = std::move(fn);
   }
 
+  bool pending() const { return static_cast<bool>(pending_); }
+
   void consume() {
     if (!pending_) throw std::logic_error("deepseek41 PP2 missing or stale handoff");
     std::exchange(pending_, {})();
+  }
+
+  void consume_if_pending() {
+    if (pending_) consume();
   }
 
  private:
@@ -365,13 +371,96 @@ struct Carry {
   std::vector<int32_t> tail_anchors;
   std::vector<DraftRow> drafts;
   int width = 0;
+  // Inter-step zero-bubble state (both uniform pipeline_step and BatchWindow pipeline_window).
+  std::vector<int> mb0_slots;
+  std::vector<int> mb0_rows;
+  int mb0_bucket_rows = 0;
+  int draft_depth_used = 0;
+  bool mb0_window = false;
+  bool mb0_staged = false;
+  bool dst0_ready = false;
+  int miss_streak = 0;
+  int suppress_steps = 0;
+
+  void clear_prediction() {
+    members.clear();
+    starts.clear();
+    tokens.clear();
+    tail_starts.clear();
+    tail_anchors.clear();
+    drafts.clear();
+    width = 0;
+    mb0_slots.clear();
+    mb0_rows.clear();
+    mb0_bucket_rows = 0;
+    draft_depth_used = 0;
+    mb0_window = false;
+    mb0_staged = false;
+    dst0_ready = false;
+  }
+
+  void observe_outcome(bool hit, bool same_slots_and_starts) {
+    if (hit || !same_slots_and_starts) {
+      miss_streak = 0;
+      suppress_steps = 0;
+      return;
+    }
+    ++miss_streak;
+    if (miss_streak >= 2) suppress_steps = 8;
+  }
+
+  bool should_skip_lookahead() {
+    if (suppress_steps > 0) {
+      --suppress_steps;
+      return true;
+    }
+    return false;
+  }
+
+  bool has_step_plan() const { return !mb0_window && width > 0 && !mb0_slots.empty(); }
+  bool has_window_plan() const { return mb0_window && width > 0 && !mb0_slots.empty() && mb0_bucket_rows > 0; }
 
   bool matches(const int *slots, int count, const int64_t *positions, const int32_t *input, int span) const {
-    if (!width || width != span || int(members.size()) != count ||
+    if (mb0_window || !width || width != span || int(members.size()) != count ||
         !std::equal(members.begin(), members.end(), slots)) return false;
     for (size_t i = 0; i < starts.size(); ++i)
       if (positions[slots[i]] != starts[i]) return false;
     return std::equal(tokens.begin(), tokens.end(), input);
+  }
+
+  // Prefix-only match for MB0: keeps Stage 0's primed work valid even when MB1 membership changes.
+  bool same_mb0_step(const int *slots, int mb0_count, const int64_t *positions, int span) const {
+    if (mb0_window || !mb0_staged || !width || width != span || int(mb0_slots.size()) != mb0_count ||
+        !std::equal(mb0_slots.begin(), mb0_slots.end(), slots)) return false;
+    for (int i = 0; i < mb0_count; ++i)
+      if (positions[slots[i]] != starts[static_cast<size_t>(i)]) return false;
+    return true;
+  }
+
+  bool matches_mb0(const int *slots, int mb0_count, const int64_t *positions, const int32_t *input, int span) const {
+    return same_mb0_step(slots, mb0_count, positions, span) &&
+           int(tokens.size()) == mb0_count * span &&
+           std::equal(tokens.begin(), tokens.end(), input);
+  }
+
+  template <class Window>
+  bool same_mb0_window(const Window &mb0) const {
+    if (!mb0_window || !mb0_staged || !width || mb0.bucket_rows != mb0_bucket_rows ||
+        mb0.active_rows != int(tokens.size()) || mb0.segments.size() != mb0_slots.size())
+      return false;
+    for (size_t i = 0; i < mb0_slots.size(); ++i) {
+      const auto &seg = mb0.segments[i];
+      if (seg.slot != mb0_slots[i] || seg.pos0 != starts[i] || seg.rows != mb0_rows[i]) return false;
+    }
+    return true;
+  }
+
+  template <class Window>
+  bool matches_window(const Window &mb0) const {
+    if (!same_mb0_window(mb0)) return false;
+    for (int r = 0; r < mb0.active_rows; ++r)
+      if (mb0.rows[static_cast<size_t>(r)].token != tokens[static_cast<size_t>(r)]) return false;
+    return true;
   }
 
   // Stop at the first rejected proposal, including when the physical
@@ -390,7 +479,8 @@ struct Carry {
       const int length = lengths.empty() ? 1 : lengths[i];
       while (keep < length && picks[off + keep - 1] == input[off + keep]) ++keep;
       const auto start = ends[slots[i]] - span + keep;
-      if (start + next_width > capacity || std::find(picks.begin() + off, picks.begin() + off + keep, eos) != picks.begin() + off + keep)
+      if (start + next_width > capacity ||
+          (eos >= 0 && std::find(picks.begin() + off, picks.begin() + off + keep, eos) != picks.begin() + off + keep))
         return;
       positions.push_back(start);
       anchors.push_back(picks[off + keep - 1]);
@@ -405,8 +495,16 @@ struct Carry {
       return;
     }
     members.assign(slots, slots + count);
+    mb0_slots.assign(slots, slots + half);
     starts = std::move(positions);
     width = next_width;
+    mb0_rows.assign(static_cast<size_t>(half), width);
+    mb0_bucket_rows = 0;
+    draft_depth_used = depth;
+    mb0_window = false;
+    mb0_staged = false;
+    dst0_ready = false;
+    tokens.clear();
     for (int i = 0; i < half; ++i) {
       tokens.push_back(anchors[i]);
       for (int j = 0; j < depth; ++j) {
@@ -418,38 +516,127 @@ struct Carry {
     }
   }
 
+  template <class Draft, class BucketFn>
+  void predict_window(const int *slots, const int *seg_rows, int count, int split, const int64_t *ends, int64_t capacity,
+                      const int32_t *mb_tokens, const std::vector<int32_t> &picks, int depth, bool coarse_tail,
+                      int step_cap, float cutoff, int eos, Draft draft, BucketFn bucket_fn, bool last = false) {
+    if (count < 2 || split < 1 || split >= count) return;
+    const int begin = last ? split : 0;
+    const int end = last ? count : split;
+    std::vector<int32_t> anchors;
+    std::vector<int64_t> positions;
+    anchors.reserve(static_cast<size_t>(end - begin));
+    positions.reserve(static_cast<size_t>(end - begin));
+    int off = 0;
+    for (int i = begin; i < end; ++i) {
+      const int rlen = seg_rows[i];
+      if (rlen < 1 || off + rlen > int(picks.size())) return;
+      int keep = 1;
+      while (keep < rlen && picks[static_cast<size_t>(off + keep - 1)] == mb_tokens[off + keep]) ++keep;
+      const int64_t start = ends[slots[i]] - rlen + keep;
+      const int64_t need_next = depth > 0 ? (1 + static_cast<int64_t>(depth)) : 1;
+      if (start + need_next > capacity ||
+          (eos >= 0 && std::find(picks.begin() + off, picks.begin() + off + keep, eos) != picks.begin() + off + keep))
+        return;
+      positions.push_back(start);
+      anchors.push_back(picks[static_cast<size_t>(off + keep - 1)]);
+      off += rlen;
+    }
+    if (depth > 0) {
+      auto rows = draft(std::vector<int>(slots + begin, slots + end), anchors, positions);
+      if (int(rows.size()) != end - begin) return;
+      drafts.insert(drafts.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+    }
+    if (last) {
+      tail_starts = std::move(positions);
+      tail_anchors = std::move(anchors);
+      return;
+    }
+    std::vector<int> next_rows;
+    std::vector<int32_t> next_tokens;
+    next_rows.reserve(static_cast<size_t>(split));
+    int max_r = 1;
+    for (int i = 0; i < split; ++i) {
+      int r_i = 1;
+      next_tokens.push_back(anchors[static_cast<size_t>(i)]);
+      if (depth > 0) {
+        const auto &row = drafts[static_cast<size_t>(i)];
+        const int target_d = seg_rows[i] > 1 ? std::min(depth, seg_rows[i] - 1) : depth;
+        const int d_lim = std::min({target_d, int(row.ids.size()),
+                                    static_cast<int>(std::max<int64_t>(0, capacity - positions[static_cast<size_t>(i)] - 1))});
+        for (int j = 0; j < d_lim; ++j) {
+          if (cutoff > 0 && j < int(row.confidence.size()) && !(row.confidence[static_cast<size_t>(j)] >= cutoff)) break;
+          next_tokens.push_back(row.ids[static_cast<size_t>(j)]);
+          ++r_i;
+        }
+      }
+      next_rows.push_back(r_i);
+      if (r_i > max_r) max_r = r_i;
+    }
+    const int active = static_cast<int>(next_tokens.size());
+    const int bucket = coarse_tail ? bucket_fn(active, step_cap) : active;
+    if (active <= 0 || bucket > step_cap) {
+      drafts.clear();
+      return;
+    }
+    members.assign(slots, slots + count);
+    mb0_slots.assign(slots, slots + split);
+    starts = std::move(positions);
+    mb0_rows = std::move(next_rows);
+    tokens = std::move(next_tokens);
+    mb0_bucket_rows = bucket;
+    draft_depth_used = depth;
+    mb0_window = true;
+    mb0_staged = false;
+    dst0_ready = false;
+    width = max_r;
+  }
+
   std::vector<DraftRow> take_drafts(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
                                     int depth, const int64_t *positions) {
     if (slots != members || drafts.size() != slots.size()) return {};
+    size_t tok_off = 0;
     for (size_t i = 0; i < slots.size(); ++i) {
       const bool first = i < starts.size();
       const auto start = first ? starts[i] : tail_starts[i - starts.size()];
-      const auto anchor = first ? tokens[i * width] : tail_anchors[i - starts.size()];
+      const auto anchor = first ? tokens[tok_off] : tail_anchors[i - starts.size()];
+      if (first) tok_off += mb0_rows.empty() ? static_cast<size_t>(width) : static_cast<size_t>(mb0_rows[i]);
       if (positions[slots[i]] != start || anchors[i] != anchor || int(drafts[i].ids.size()) != depth) return {};
     }
     return std::exchange(drafts, {});
   }
 
-  template<class Encode>
-  void stage(int64_t *positions, std::vector<int32_t> *history, Encode encode) const {
+  template <class Fn>
+  void stage_slots(int64_t *positions, std::vector<int32_t> *history, Fn fn) const {
+    const auto &sl = mb0_slots.empty() ? members : mb0_slots;
+    std::vector<int64_t> orig_pos(starts.size());
     std::vector<std::vector<int32_t>> suffix(starts.size());
+    std::vector<uint8_t> has_seq(starts.size(), 0);
     for (size_t i = 0; i < starts.size(); ++i) {
-      const int slot = members[i];
-      auto &seq = history[slot];
-      suffix[i].assign(seq.begin() + starts[i], seq.end());
+      const int slot = sl[i];
+      orig_pos[i] = positions[slot];
+      if (history) {
+        auto &seq = history[slot];
+        if (seq.size() >= static_cast<size_t>(starts[i])) {
+          suffix[i].assign(seq.begin() + starts[i], seq.end());
+          has_seq[i] = 1;
+        }
+      }
       positions[slot] = starts[i];
     }
     auto restore = [&] {
       for (size_t i = 0; i < starts.size(); ++i) {
-        const int slot = members[i];
-        auto &seq = history[slot];
-        seq.resize(starts[i]);
-        seq.insert(seq.end(), suffix[i].begin(), suffix[i].end());
-        positions[slot] = seq.size();
+        const int slot = sl[i];
+        if (history && has_seq[i]) {
+          auto &seq = history[slot];
+          seq.resize(static_cast<size_t>(starts[i]));
+          seq.insert(seq.end(), suffix[i].begin(), suffix[i].end());
+        }
+        positions[slot] = orig_pos[i];
       }
     };
     try {
-      encode(tokens.data(), int(tokens.size()), members.data(), width);
+      fn();
     } catch (...) {
       restore();
       throw;
@@ -457,12 +644,34 @@ struct Carry {
     restore();
   }
 
+  template<class Encode>
+  void stage(int64_t *positions, std::vector<int32_t> *history, Encode encode) const {
+    const auto &sl = mb0_slots.empty() ? members : mb0_slots;
+    stage_slots(positions, history, [&] { encode(tokens.data(), int(tokens.size()), sl.data(), width); });
+  }
+
+  template <class Encode>
+  void stage_window(int64_t *positions, std::vector<int32_t> *history, Encode encode) const {
+    stage_slots(positions, history, encode);
+  }
+
   void commit(int64_t *positions, std::vector<int32_t> *history) const {
+    const auto &sl = mb0_slots.empty() ? members : mb0_slots;
+    size_t tok_off = 0;
     for (size_t i = 0; i < starts.size(); ++i) {
-      const auto begin = tokens.begin() + i * width;
-      auto &seq = history[members[i]];
-      seq.insert(seq.end(), begin, begin + width);
-      positions[members[i]] += width;
+      const int r_i = mb0_rows.empty() ? width : mb0_rows[i];
+      const int slot = sl[i];
+      const int64_t p0 = positions[slot];
+      if (history) {
+        auto &seq = history[slot];
+        if (!seq.empty() || p0 == 0) {
+          seq.resize(static_cast<size_t>(p0));
+          const auto begin = tokens.begin() + static_cast<std::ptrdiff_t>(tok_off);
+          seq.insert(seq.end(), begin, begin + r_i);
+        }
+      }
+      positions[slot] = p0 + r_i;
+      tok_off += static_cast<size_t>(r_i);
     }
   }
 };
@@ -471,10 +680,10 @@ struct Carry {
 // decoder is still running. Each lookahead must join before lane reuse.
 template <class Encode, class Copy, class Decode>
 void pipeline(int n, int cap, Encode encode, Copy copy, Decode decode, bool primed = false,
-              const std::function<void()> &tail = {}) {
+              const std::function<void()> &tail = {}, bool copy_primed = false) {
   Chunk current{0, std::min(n, cap)};
   if (!primed) encode(current);
-  copy(current);
+  if (!copy_primed) copy(current);
   while (current.rows) {
     const int end = current.begin + current.rows;
     Chunk next{end, std::min(n - end, cap)};
