@@ -97,6 +97,51 @@ int64_t lookup_only_kv_ahead(const StepModel &m, int lk_rows) {
   return static_cast<int64_t>(std::min(lim, lookup_only_seg_cap(m, lk_rows)));
 }
 
+int lookup_only_min_match(const BatchConfig &cfg, const SuffixDrafter &sam) {
+  const int floor_m = sam.observations() == 0 ? SuffixDrafter::kDraftlessColdMatch : SuffixDrafter::kLongOrder;
+  return std::max(cfg.lookup, floor_m);
+}
+
+bool lookup_only_rate_ok(const SuffixDrafter &sam, const SuffixProposal &p) {
+  if (p.tokens.empty() || p.from_recycling) return false;
+  if (sam.observations() < 2) return true;
+  if (sam.rate() >= 0.50f) return true;
+  return p.from_cursor && p.match_len >= SuffixDrafter::kLaunchSkipMatch && sam.rate() >= 0.35f;
+}
+
+int lookup_only_bound_cap(int seg_cap, int64_t pos, int64_t capacity) {
+  const int64_t cap_room = std::max<int64_t>(1, capacity - pos);
+  const int64_t bound_room = std::max<int64_t>(1, csa_graph_bound(pos + 1) - pos);
+  return static_cast<int>(std::min<int64_t>({static_cast<int64_t>(std::max(1, seg_cap)), cap_room, bound_room}));
+}
+
+bool trim_draftless_proposal(SuffixProposal &p, int row_cap, bool allow_tree) {
+  if (p.tokens.empty()) return false;
+  const int max_rows = std::min(row_cap, (allow_tree && p.is_tree()) ? kTreePathMax : Event::kMaxTokens);
+  const int raw_rows = 1 + static_cast<int>(p.tokens.size());
+  const int q_rows = b1_draftless_verify_rows(raw_rows, max_rows);
+  if (q_rows < 2) {
+    p = {};
+    return false;
+  }
+  const size_t keep = static_cast<size_t>(q_rows - 1);
+  if (p.tokens.size() > keep) p.tokens.resize(keep);
+  if (p.scores.size() > keep) p.scores.resize(keep);
+  if (allow_tree && p.is_tree()) {
+    if (p.parents.size() > keep + 1) p.parents.resize(keep + 1);
+    bool chain = true;
+    for (size_t j = 1; j < p.parents.size(); ++j)
+      if (p.parents[j] != static_cast<int>(j) - 1) {
+        chain = false;
+        break;
+      }
+    if (chain) p.parents.clear();
+  } else {
+    p.parents.clear();
+  }
+  return !p.tokens.empty();
+}
+
 // Grammar-aware draft pruning (#31): inspect an allowed-token bitset in O(1) when
 // legal, prune dead drafts before verification, and substitute/chain uniquely forced
 // syntax tokens when popcount(allowed) == 1.
@@ -711,7 +756,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         sr = static_cast<int>(std::min<int64_t>(sr, std::max<int64_t>(1, m_.capacity() - r.pos)));
       }
       sr = std::max(1, sr);
-      if (N == 1 && sr > 6) sr = b1_verify_rows_floor(sr, row_lim);
+      if (N == 1 && sr > 1) {
+        const Req &r0 = *active_[dec[0]];
+        const int lim = lookup_only_bound_cap(row_lim, r0.pos, m_.capacity());
+        sr = b1_draftless_verify_rows(sr, lim);
+      }
       std::fill(rr.begin(), rr.end(), sr);
     } else {
       // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
@@ -768,8 +817,13 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     rr2.reserve(static_cast<size_t>(N));
     for (int k : ord) dec2.push_back(dec[static_cast<size_t>(k)]), rr2.push_back(rr[static_cast<size_t>(k)]);
     dec = std::move(dec2), rr = std::move(rr2);
-    // Keep B=1 variable lookup proposals on exact canonical zero-pad verify buckets (R=1..6, 8, 12, 16, 24, 32).
-    if (N == 1 && (active_[dec[0]]->lk_used || lk_only) && rr[0] > 6) rr[0] = b1_verify_rows_floor(rr[0], seg_cap);
+    // Keep B=1 variable lookup proposals on exact canonical zero-pad verify buckets (and quantized draftless buckets).
+    if (N == 1 && lk_only && rr[0] > 1) {
+      const Req &r0 = *active_[dec[0]];
+      rr[0] = b1_draftless_verify_rows(rr[0], lookup_only_bound_cap(seg_cap, r0.pos, m_.capacity()));
+    } else if (N == 1 && active_[dec[0]]->lk_used && rr[0] > 6) {
+      rr[0] = b1_verify_rows_floor(rr[0], seg_cap);
+    }
     sr = rr[0];
   } else {
     // Unequal segments. A request carries its drafts (the layout pick_layout chose at the last accept: B - 1 drafts
@@ -855,7 +909,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     std::vector<int> rr2;
     for (int k : ord) dec2.push_back(dec[static_cast<size_t>(k)]), rr2.push_back(rr[static_cast<size_t>(k)]);
     dec = std::move(dec2), rr = std::move(rr2);
-    if (lk_only && N == 1 && rr[0] > 6) rr[0] = b1_verify_rows_floor(rr[0], seg_lim);
+    if (lk_only && N == 1 && rr[0] > 1) {
+      const Req &r0 = *active_[dec[0]];
+      rr[0] = b1_draftless_verify_rows(rr[0], lookup_only_bound_cap(seg_lim, r0.pos, m_.capacity()));
+    }
     sr = rr[0];
   }
   int rows = 0;
@@ -886,7 +943,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       }
     }
     if (shrunk) {
-      if (N == 1 && (het_win || lk_only) && rr[0] > 6) {
+      if (N == 1 && lk_only && rr[0] > 1) {
+        const Req &r0 = *active_[dec[0]];
+        rr[0] = b1_draftless_verify_rows(rr[0], lookup_only_bound_cap(rr[0], r0.pos, m_.capacity()));
+        rv[0] = rr[0];
+      } else if (N == 1 && het_win && rr[0] > 6) {
         rr[0] = b1_verify_rows_floor(rr[0], rr[0]);
         rv[0] = rr[0];
       }
@@ -1309,7 +1370,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       sam_sync(r);
       sam_score(r);
       const int base_d = req_d_by_k[k];
-      int cap = lk_only ? (cfg_.lookup_deep ? deep_cap : std::min(deep_cap, std::max(cfg_.lookup, 5)))
+      int cap = lk_only ? (cfg_.lookup_deep ? deep_cap : std::min(deep_cap, std::max(cfg_.lookup, 7)))
                         : (cfg_.lookup_deep ? std::max(base_d, deep_cap) : std::min(base_d, seg_max));
       cap = static_cast<int>(std::min<int64_t>(cap, std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
       sam_caps[k] = cap;
@@ -1325,14 +1386,35 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
               std::min(tree_seg_max, std::max(0, step_rows - 1)), std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
         }
       }
+      const int slot_min_m = lk_only ? lookup_only_min_match(cfg_, *r.sam) : min_m;
       if (native_tree_ok && tree_cap >= 4) {
         // Build a REST / SuffixDecoding candidate tree up to R <= 64 with root-to-leaf path depth <= Event::kMaxTokens - 1.
         const int depth_cap = std::min(cap, Event::kMaxTokens - 1);
-        sam_props[k] = r.sam->propose_tree(tree_cap, depth_cap, min_m, static_cast<int32_t>(m_.vocab()), false);
+        sam_props[k] = r.sam->propose_tree(tree_cap, depth_cap, slot_min_m, static_cast<int32_t>(m_.vocab()), false);
       } else {
-        sam_props[k] = r.sam->propose(cap, min_m, static_cast<int32_t>(m_.vocab()));
+        sam_props[k] = r.sam->propose(cap, slot_min_m, static_cast<int32_t>(m_.vocab()));
       }
-      if (!sam_props[k].tokens.empty() && r.sam_pend.size() < 64) {
+      if (sam_props[k].tokens.empty()) return;
+      bool replace = false;
+      if (lk_only) {
+        if (lookup_only_rate_ok(*r.sam, sam_props[k])) {
+          if (going == 1) {
+            const int row_lim = lookup_only_bound_cap(
+                native_tree_ok && sam_props[k].is_tree() ? (tree_cap + 1) : (cap + 1), r.pos, m_.capacity());
+            replace = trim_draftless_proposal(sam_props[k], row_lim, native_tree_ok);
+          } else {
+            replace = true;
+          }
+        }
+      } else if (uneq || going <= 1 || static_cast<int>(sam_props[k].tokens.size()) >= base_d) {
+        // On uniform-segment models with > 1 stream, do not replace with a shorter chain than the batch depth.
+        const bool skip_launch = r.sam->replaces_launch(sam_props[k]);
+        const float sam_exp = r.sam->expected_yield(sam_props[k]);
+        replace = skip_launch || sam_exp > r.df_yield;
+      }
+      if (replace) {
+        sam_replace[k] = 1;
+      } else if (!sam_props[k].tokens.empty() && r.sam_pend.size() < 64) {
         if (sam_props[k].is_tree()) {
           const int plen = std::max(
               0, first_path_rows(sam_props[k].parents, static_cast<int>(sam_props[k].parents.size())) - 1);
@@ -1343,16 +1425,6 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
           r.sam_pend.push_back({r.sam->size(), sam_props[k].tokens});
         }
       }
-      if (sam_props[k].tokens.empty()) return;
-      if (lk_only) {
-        sam_replace[k] = 1;
-        return;
-      }
-      // On uniform-segment models with > 1 stream, do not replace with a shorter chain than the batch depth.
-      if (!uneq && going > 1 && static_cast<int>(sam_props[k].tokens.size()) < base_d) return;
-      const bool skip_launch = r.sam->replaces_launch(sam_props[k]);
-      const float sam_exp = r.sam->expected_yield(sam_props[k]);
-      if (skip_launch || sam_exp > r.df_yield) sam_replace[k] = 1;
     };
     if (going > 1 && pool_) parallel(static_cast<size_t>(N), query_slot);
     else
@@ -1423,8 +1495,6 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       r.drafts.clear();
       r.tree.clear();
       r.conf.clear();
-      if (fin[static_cast<size_t>(k)] == Finish::none && r.sam)
-        sam_extend_or_branch(r, sam_props[static_cast<size_t>(k)], going, sam_caps[static_cast<size_t>(k)]);
     } else {
       r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
       r.tree = m_.draft_parents(r.slot);
@@ -3065,7 +3135,8 @@ void BatchEngine::loop() {
       if (cfg_.lookup > 0) {  // dual-order SAM + cross-session RAM REST corpus (overlapped with GPU prefill)
         const int min_ord = std::min(cfg_.lookup, SuffixDrafter::kShortOrder);
         auto corpus = engine_corpus(this, true);
-        r->sam = std::make_unique<SuffixDrafter>(min_ord, SuffixDrafter::kDefaultBuckets, corpus);
+        const size_t sam_buckets = r->prompt.size() > 8192 ? 16384 : SuffixDrafter::kDefaultBuckets;
+        r->sam = std::make_unique<SuffixDrafter>(min_ord, sam_buckets, corpus);
         r->sam_pend.clear();
         r->df_yield = 2.5f;
         r->df_obs = 0;
@@ -3243,62 +3314,83 @@ void BatchEngine::loop() {
                                        : (lk_only ? (unequal_on() ? std::min(seg_max, std::max(fair_cap, model_rows - target_n))
                                                                   : std::min(seg_max, fair_cap))
                                                   : std::min(seg_max, base_d));
-              const int raw_cap = lk_only ? (cfg_.lookup_deep ? deep_cap : std::min(deep_cap, std::max(cfg_.lookup, 5)))
+              const int raw_cap = lk_only ? (cfg_.lookup_deep ? deep_cap : std::min(deep_cap, std::max(cfg_.lookup, 7)))
                                           : (cfg_.lookup_deep ? std::max(base_d, deep_cap) : base_d);
               first_cap = static_cast<int>(std::min<int64_t>(raw_cap, std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+              bool native_tree_first = false;
+              int tree_cap_first = first_cap;
               if (first_cap > 0) {
                 const int one_rows_first = 1 + first_cap;
-                const bool native_tree_first =
+                native_tree_first =
                     target_n == 1 && !r.constraint && (lk_only ? lk_only_tree : (unequal_on() && het_window_supported(m_))) &&
                     m_.verifies_trees(std::span<const int>(&r.slot, 1),
                                       std::span<const int>(&one_rows_first, 1));
+                const int first_min_m = lk_only ? lookup_only_min_match(cfg_, *r.sam) : sam_min_match();
                 if (native_tree_first) {
-                  const int tree_cap = static_cast<int>(std::min<int64_t>(
+                  tree_cap_first = static_cast<int>(std::min<int64_t>(
                       std::min({kTreePathMax - 1, std::max(0, model_seg_max - 1), std::max(0, model_rows - 1)}),
                       std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
-                  sam_first = r.sam->propose_tree(std::max(first_cap, tree_cap),
-                                                  std::min(first_cap, Event::kMaxTokens - 1), sam_min_match(),
+                  sam_first = r.sam->propose_tree(std::max(first_cap, tree_cap_first),
+                                                  std::min(first_cap, Event::kMaxTokens - 1), first_min_m,
                                                   static_cast<int32_t>(m_.vocab()), false);
                 } else {
-                  sam_first = r.sam->propose(first_cap, sam_min_match(), static_cast<int32_t>(m_.vocab()));
-                }
-                if (!sam_first.tokens.empty() && r.sam_pend.size() < 64) {
-                  if (sam_first.is_tree()) {
-                    const int plen = std::max(
-                        0, first_path_rows(sam_first.parents, static_cast<int>(sam_first.parents.size())) - 1);
-                    if (plen > 0)
-                      r.sam_pend.push_back({r.sam->size(), std::vector<int32_t>(sam_first.tokens.begin(),
-                                                                                sam_first.tokens.begin() + plen)});
-                  } else {
-                    r.sam_pend.push_back({r.sam->size(), sam_first.tokens});
-                  }
+                  sam_first = r.sam->propose(first_cap, first_min_m, static_cast<int32_t>(m_.vocab()));
                 }
               }
+              bool first_replace = false;
+              if (!sam_first.tokens.empty()) {
+                if (lk_only) {
+                  if (lookup_only_rate_ok(*r.sam, sam_first)) {
+                    if (target_n == 1) {
+                      const int row_lim = lookup_only_bound_cap(
+                          native_tree_first && sam_first.is_tree() ? (std::max(first_cap, tree_cap_first) + 1)
+                                                                   : (first_cap + 1),
+                          r.pos, m_.capacity());
+                      first_replace = trim_draftless_proposal(sam_first, row_lim, native_tree_first);
+                    } else {
+                      first_replace = true;
+                    }
+                  }
+                } else {
+                  first_replace = r.sam->replaces_launch(sam_first) ||
+                                  (target_n == 1 && !sam_first.from_recycling &&
+                                   sam_first.match_len >= std::max(cfg_.lookup, 6));
+                }
+              }
+              if (!first_replace && !sam_first.tokens.empty() && r.sam_pend.size() < 64) {
+                if (sam_first.is_tree()) {
+                  const int plen = std::max(
+                      0, first_path_rows(sam_first.parents, static_cast<int>(sam_first.parents.size())) - 1);
+                  if (plen > 0)
+                    r.sam_pend.push_back({r.sam->size(), std::vector<int32_t>(sam_first.tokens.begin(),
+                                                                              sam_first.tokens.begin() + plen)});
+                } else {
+                  r.sam_pend.push_back({r.sam->size(), sam_first.tokens});
+                }
+              }
+              if (first_replace) {
+                r.drafts = std::move(sam_first.tokens);
+                r.tree = std::move(sam_first.parents);
+                r.conf.clear();
+                r.lk_used = true;
+              }
             }
-            const bool first_replace = !sam_first.tokens.empty() &&
-                                       (lk_only || r.sam->replaces_launch(sam_first) ||
-                                        (target_n == 1 && !sam_first.from_recycling &&
-                                         sam_first.match_len >= std::max(cfg_.lookup, 6)));
-            if (first_replace) {
-              r.drafts = std::move(sam_first.tokens);
-              r.tree = std::move(sam_first.parents);
-              r.conf.clear();
-              r.lk_used = true;
-            } else if (lk_only) {
-              r.drafts.clear();
-              r.tree.clear();
-              r.conf.clear();
-              if (r.sam) sam_extend_or_branch(r, sam_first, target_n, first_cap);
-            } else {
-              const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
-              m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
-              r.drafts = m_.first_drafts(r.slot, pk[0].tok, base_d, target_n);
-              r.tree = m_.draft_parents(r.slot);
-              r.conf = (cfg_.conf_rows || cfg_.draft_conf_cut > 0.0f || cfg_.lookup > 0) && r.tree.empty() && !r.drafts.empty()
-                           ? m_.draft_probs(r.slot)
-                           : std::vector<float>{};
-              trim_drafts_by_conf(r);
-              if (cfg_.lookup > 0 && r.sam) sam_extend_or_branch(r, sam_first, target_n, first_cap);
+            if (!r.lk_used) {
+              if (lk_only) {
+                r.drafts.clear();
+                r.tree.clear();
+                r.conf.clear();
+              } else {
+                const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
+                m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
+                r.drafts = m_.first_drafts(r.slot, pk[0].tok, base_d, target_n);
+                r.tree = m_.draft_parents(r.slot);
+                r.conf = (cfg_.conf_rows || cfg_.draft_conf_cut > 0.0f || cfg_.lookup > 0) && r.tree.empty() && !r.drafts.empty()
+                             ? m_.draft_probs(r.slot)
+                             : std::vector<float>{};
+                trim_drafts_by_conf(r);
+                if (cfg_.lookup > 0 && r.sam) sam_extend_or_branch(r, sam_first, target_n, first_cap);
+              }
             }
             if (r.constraint) {
               const int rem_tok = std::max(0, r.params.max_tokens - r.generated - 1);

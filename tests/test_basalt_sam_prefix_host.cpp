@@ -2,6 +2,7 @@
 // and Brief 5 (DeepSeek-V4.1 prefix KvPages + prefix_anchor + RAM archive + mixed-load ITL guard).
 // Runs entirely on host CPU (zero GPU commands).
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2149,6 +2150,285 @@ void test_p9_b1_nopad_and_draftless_lookup() {
   }
 }
 
+// =====================================================================================================================
+// Part H: P10-D Draftless Lookup Graph Stability, CSA Bound Guard, and 16K-64K Lookup Cost (< 0.1 ms)
+// =====================================================================================================================
+
+void test_p10d_draftless_lookup_graph_and_16k_guard() {
+  // 1. Quantized draftless buckets omit R=2..6 and CSA bound helper matches power-of-2 StepGraphKey::make.
+  bool q_ok = true;
+  for (int r = 1; r <= 7; ++r) q_ok &= (core::b1_draftless_verify_rows(r, 32) == 1);
+  q_ok &= (core::b1_draftless_verify_rows(8, 32) == 8 && core::b1_draftless_verify_rows(11, 32) == 8);
+  q_ok &= (core::b1_draftless_verify_rows(12, 32) == 12 && core::b1_draftless_verify_rows(15, 32) == 12);
+  q_ok &= (core::b1_draftless_verify_rows(16, 32) == 16 && core::b1_draftless_verify_rows(23, 32) == 16);
+  q_ok &= (core::b1_draftless_verify_rows(24, 32) == 24 && core::b1_draftless_verify_rows(32, 32) == 32);
+  q_ok &= (core::csa_graph_bound(1) == 1024 && core::csa_graph_bound(1024) == 1024 &&
+           core::csa_graph_bound(1025) == 2048 && core::csa_graph_bound(2175) == 4096 &&
+           core::csa_graph_bound(16384) == 16384 && core::csa_graph_bound(16385) == 32768);
+  expect(q_ok, "P10-D draftless quantization omits R=2..6 and CSA bound helper matches power-of-2 StepGraphKey bounds");
+
+  // 2. Draftless StepModel tracking (rows, CSA bound) recordings on 2K and 16K non-repetitive prose/code
+  //    prompts with dense 3..6-gram collisions and warm Token Recycling transitions.
+  struct GraphTrackedDraftlessModel final : core::StepModel {
+    static constexpr int64_t kCap = 32768;
+    static constexpr int64_t kModelVocab = 32768;
+    int64_t pos = 0;
+    uint64_t h = kSeed;
+    std::vector<int32_t> seq;
+    std::vector<int32_t> last_picks;
+    std::vector<int32_t> copy_trigger;
+    std::vector<int32_t> copy_body;
+    int step_calls = 0;
+    int verify_calls = 0;
+    std::vector<std::pair<int, int64_t>> verify_shapes;
+    std::vector<std::pair<int, int64_t>> recordings;
+    std::array<int64_t, 65> graph_bound{};
+
+    int32_t next_tok(const std::vector<int32_t> &s, uint64_t hv) const {
+      if (!copy_trigger.empty() && !copy_body.empty()) {
+        const size_t tl = copy_trigger.size();
+        for (size_t k = 0; k < copy_body.size(); ++k) {
+          const size_t need = tl + k;
+          if (s.size() >= need) {
+            bool ok = true;
+            for (size_t i = 0; i < tl && ok; ++i) ok &= (s[s.size() - need + i] == copy_trigger[i]);
+            for (size_t i = 0; i < k && ok; ++i) ok &= (s[s.size() - k + i] == copy_body[i]);
+            if (ok) return copy_body[k];
+          }
+        }
+      }
+      // Inject frequent 3..5-gram prose phrases from the prompt while never copying >= 8 tokens verbatim.
+      const size_t n = s.size();
+      if (n >= 16) {
+        const uint64_t phase = n % 11;
+        if (phase >= 2 && phase <= 5) return 500 + static_cast<int32_t>(phase);  // repeated 4-gram from prompt
+      }
+      return 1000 + static_cast<int32_t>(hv % 15000);
+    }
+
+    void note_graph(int rows, int64_t p0) {
+      const int64_t b = core::csa_graph_bound(p0 + rows);
+      verify_shapes.push_back({rows, b});
+      if (rows >= 1 && rows <= 64 && graph_bound[static_cast<size_t>(rows)] != b) {
+        graph_bound[static_cast<size_t>(rows)] = b;
+        recordings.push_back({rows, b});
+      }
+    }
+
+    int64_t vocab() const override { return kModelVocab; }
+    int64_t capacity() const override { return kCap; }
+    int slots() const override { return 1; }
+    int max_rows() const override { return 1; }
+    int seg_rows_max() const override { return 1; }
+    int step_rows_at(int) const override { return 1; }
+    int prefill_chunk() const override { return 4096; }
+    int draft_depth(int) const override { return 0; }
+    std::vector<RowClasses> conf_layouts(int n) const override {
+      if (n == -1) return {RowClasses{32, 0, 0}};
+      return {};
+    }
+    void begin(int) override {
+      pos = 0;
+      h = kSeed;
+      seq.clear();
+      last_picks.clear();
+    }
+    void prefill(int, const int32_t *t, int n, int32_t) override {
+      for (int i = 0; i < n; ++i) {
+        seq.push_back(t[i]);
+        h = mix_h(h, t[i]);
+      }
+      pos += n;
+      last_picks = {next_tok(seq, h)};
+    }
+    int32_t prefill_pick() override { return last_picks.empty() ? 1 : last_picks[0]; }
+    void prefill_logits(std::vector<float> &r) override { r.assign(static_cast<size_t>(kModelVocab), 0.0f); }
+    void step(const std::vector<int> &, const int32_t *t) override {
+      ++step_calls;
+      note_graph(1, pos);
+      seq.push_back(t[0]);
+      h = mix_h(h, t[0]);
+      ++pos;
+      last_picks = {next_tok(seq, h)};
+    }
+    void picks(int rows, int32_t *out) override {
+      for (int i = 0; i < rows; ++i) out[i] = last_picks[static_cast<size_t>(i)];
+    }
+    void logits(int, std::vector<float> &out) override { out.clear(); }
+    void verify(const std::vector<SpecSeg> &segs) override {
+      ++verify_calls;
+      const auto &seg = segs[0];
+      note_graph(seg.rows, pos);
+      last_picks.resize(static_cast<size_t>(seg.rows));
+      std::vector<int32_t> cur = seq;
+      uint64_t ch = h;
+      for (int r = 0; r < seg.rows; ++r) {
+        cur.push_back(seg.tokens[r]);
+        ch = mix_h(ch, seg.tokens[r]);
+        last_picks[static_cast<size_t>(r)] = next_tok(cur, ch);
+      }
+      seq = std::move(cur);
+      h = ch;
+      pos += seg.rows;
+    }
+    std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+      const int keep = a[0].n;
+      const int total = static_cast<int>(last_picks.size());
+      const int drop = total - keep;
+      if (drop > 0) {
+        pos -= drop;
+        seq.resize(static_cast<size_t>(pos));
+        h = kSeed;
+        for (int32_t tok : seq) h = mix_h(h, tok);
+      }
+      return {{}};
+    }
+  };
+
+  auto make_prose_prompt = [](size_t len, uint64_t seed) {
+    std::vector<int32_t> p(len);
+    uint64_t st = seed;
+    for (size_t i = 0; i < len; ++i) {
+      if ((i % 32) >= 2 && (i % 32) <= 5) {
+        p[i] = 500 + static_cast<int32_t>(i % 32);  // dense repeated 4-gram collisions
+      } else {
+        st = mix_h(st, static_cast<int32_t>(i + 17));
+        p[i] = 1000 + static_cast<int32_t>(st % 15000);
+      }
+    }
+    return p;
+  };
+
+  const auto p2k = make_prose_prompt(2175, 0x1111ull);
+  const auto p16k = make_prose_prompt(16251, 0x2222ull);  // 16251 + 128 = 16379 <= 16384!
+  core::SamplingParams sp;
+  sp.temperature = 0.0f;
+  sp.max_tokens = 128;
+
+  // Baseline XEN_LOOKUP=0 on 2K and 16K: pure rows=1 via step(), 0 verify() calls.
+  std::vector<int32_t> ref2k, ref16k;
+  {
+    GraphTrackedDraftlessModel m0;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 0;
+    core::BatchEngine eng(m0, bc);
+    Collect col;
+    eng.start(&col);
+    eng.submit(1, p2k, sp);
+    col.wait_finished(1);
+    eng.submit(2, p16k, sp);
+    col.wait_finished(2);
+    eng.stop();
+    ref2k = col.toks[1];
+    ref16k = col.toks[2];
+    expect(m0.verify_calls == 0 && m0.step_calls == 254 && m0.recordings.size() == 2,
+           "P10-D XEN_LOOKUP=0 stays pure rows=1 with zero lookup overhead and 1 graph per CSA bound");
+  }
+
+  // Default auto draftless lookup (XEN_LOOKUP=4, XEN_LOOKUP_DEEP=1) on 2K then 16K:
+  // must stay bit-exact, avoid R=2..6 & spurious R=16 recordings, and never cross 16384 -> 32768.
+  {
+    GraphTrackedDraftlessModel m4;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 4;
+    bc.lookup_deep = true;
+    core::BatchEngine eng(m4, bc);
+    Collect col;
+    eng.start(&col);
+    eng.submit(1, p2k, sp);
+    const bool ok1 = col.wait_finished(1);
+    const size_t rec_after_2k = m4.recordings.size();
+    eng.submit(2, p16k, sp);
+    const bool ok2 = col.wait_finished(2);
+    eng.stop();
+
+    bool all_row1 = !m4.verify_shapes.empty();
+    bool crossed_32k = false;
+    for (const auto &[rows, bound] : m4.verify_shapes) {
+      all_row1 &= (rows == 1);
+      if (bound > 16384) crossed_32k = true;
+    }
+    expect(ok1 && ok2 && col.toks[1] == ref2k && col.toks[2] == ref16k,
+           "P10-D auto draftless lookup matches XEN_LOOKUP=0 bit-for-bit on 2K and 16K prompts");
+    expect(all_row1 && rec_after_2k == 1 && m4.recordings.size() == 2 && !crossed_32k,
+           "P10-D auto draftless lookup records only 1 graph at 2K (4096) and 1 at 16K (16384), zero R=2..6/16 stalls");
+  }
+
+  // 3. Genuine copying 16K prompt near the 16384 CSA boundary: accelerates on R=16 while staying strictly inside 16384.
+  {
+    std::vector<int32_t> trig(16), body(24);
+    for (int i = 0; i < 16; ++i) trig[static_cast<size_t>(i)] = 20000 + i;
+    for (int i = 0; i < 24; ++i) body[static_cast<size_t>(i)] = 21000 + i;
+    std::vector<int32_t> p = make_prose_prompt(16358, 0x3333ull);
+    // Embed trig+body earlier in prompt and end prompt with trig so pos starts at 16358 (26 rows below 16384).
+    std::copy(trig.begin(), trig.end(), p.begin() + 4000);
+    std::copy(body.begin(), body.end(), p.begin() + 4016);
+    std::copy(trig.begin(), trig.end(), p.end() - static_cast<std::ptrdiff_t>(trig.size()));
+
+    core::SamplingParams sp_short;
+    sp_short.temperature = 0.0f;
+    sp_short.max_tokens = 24;  // 16358 + 24 = 16382 <= 16384
+
+    GraphTrackedDraftlessModel m_copy;
+    m_copy.copy_trigger = trig;
+    m_copy.copy_body = body;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 4;
+    bc.lookup_deep = true;
+    core::Stats st;
+    const auto got = run_one_fresh(m_copy, bc, p, sp_short, &st);
+
+    bool no_small_rows = !m_copy.verify_shapes.empty();
+    bool stayed_16k = true;
+    for (const auto &[rows, bound] : m_copy.verify_shapes) {
+      no_small_rows &= (rows == 1 || rows >= 8);
+      stayed_16k &= (bound == 16384);
+    }
+    expect(got.size() == 24 && st.lookup_accepted_tokens >= 15 && no_small_rows && stayed_16k,
+           "P10-D copying 16K prompt accelerates via quantized wide verify without crossing 16384->32768 prematurely");
+  }
+
+  // 4. 64K context lookup CPU latency check (< 0.1 ms = 100 us per step on misses and hits).
+  {
+    constexpr size_t kLen64k = 65536;
+    std::vector<int32_t> p64k(kLen64k);
+    uint64_t st = 0xabcdef9876543210ull;
+    for (size_t i = 0; i < kLen64k; ++i) {
+      st = mix_h(st, static_cast<int32_t>(i + 3));
+      p64k[i] = 10 + static_cast<int32_t>(st % 50000);
+    }
+    auto corpus = core::GlobalRamCorpus::create({.ram_budget_bytes = 32ull << 20});
+    core::SuffixDrafter sam(3, 16384, corpus);
+    sam.push(p64k.data(), p64k.size());
+    corpus->ingest(p64k);
+
+    constexpr int kSteps = 256;
+    std::vector<double> us;
+    us.reserve(kSteps);
+    for (int i = 0; i < kSteps; ++i) {
+      const int32_t tok = 60000 + i;  // miss path exercising tab_long_ skip of tab_mid_/tab_short_
+      const auto t0 = std::chrono::steady_clock::now();
+      sam.push(tok);
+      auto prop = sam.propose(15, core::SuffixDrafter::kDraftlessColdMatch);
+      const double dt = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      us.push_back(dt);
+      (void)prop;
+    }
+    std::sort(us.begin(), us.end());
+    const double med_us = us[us.size() / 2];
+    const double p99_us = us[(us.size() * 99) / 100];
+    std::printf("  [BENCH] P10-D 64K draftless lookup: median=%.2f us, p99=%.2f us\n", med_us, p99_us);
+    expect(med_us < 100.0 && p99_us < 100.0,
+           "P10-D 64K context draftless push+propose stays strictly below 0.1 ms (100 us) median & p99");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2167,6 +2447,7 @@ int main() {
   test_p5e_zero_pad_het_batch_engine();
   test_p7a_ram_rest_and_token_recycling();
   test_p9_b1_nopad_and_draftless_lookup();
+  test_p10d_draftless_lookup_graph_and_16k_guard();
 
   std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
