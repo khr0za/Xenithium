@@ -5,6 +5,7 @@
 // one sparse file: a real header, no tensor data written.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +31,10 @@
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/kernels/comm/row_sum.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
+#if defined(__x86_64__)
+#include "../src/kernels/moe/moe_cpu_mxfp4_avx2.hpp"
+#endif
+#include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/arch/deepseek41/warm_hold.hpp"
@@ -1463,6 +1468,94 @@ void p12e_native_tree_commit_and_async_overlap_contract() {
   }
 }
 
+void cold_mx_slab() {
+  namespace k = xenithium::kernels;
+  using xenithium::arch::common::IqMxSlab;
+  const auto mx = k::IqType::mxfp4;
+  for (int cards : {4, 8}) {
+    const auto full = k::iq_tp_layout(5120, 2304, cards, mx, mx);
+    const IqMxSlab real(full, 3);
+    expect(real.row_bytes == 1224u / cards && real.socket_bytes % 4096 == 0 &&
+               real.socket_bytes * (cards / 4) == 3u * 3 * 5120 * 1224,
+           "Native TP" + std::to_string(cards) + " uses one copy and page-aligned socket ranges");
+    // Keep the exact down stride with fewer rows. Pack two adjacent experts
+    // before checking either one to detect overlaps between slots and cards.
+    const auto l = k::iq_tp_layout(256, 2304, cards, mx, mx);
+    const IqMxSlab layout(l, 2);
+    const size_t matrix = size_t(l.hidden) * 1224;
+    std::vector<uint8_t> src(6 * matrix), slab(src.size());
+    for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 31 + i / 153 + i / 4096);
+    for (int s = 0; s < 2; ++s) {
+      const auto *g = src.data() + s * 3 * matrix;
+      layout.pack(slab.data(), s, cards, g, g + matrix, g + 2 * matrix);
+    }
+    bool ok = true;
+    const size_t n = matrix / cards;
+    for (int s = 0; s < 2; ++s)
+      for (int c = 0; c < cards; ++c) {
+        const auto v = layout.view(slab.data(), s, c);
+        const auto *g = src.data() + s * 3 * matrix;
+        const auto *socket = slab.data() + (c / 4) * layout.socket_bytes;
+        ok &= v.gate >= socket && v.down + n <= socket + layout.socket_bytes && v.dn_stride == real.row_bytes;
+        ok &= !std::memcmp(v.gate, g + c * n, n) && !std::memcmp(v.up, g + matrix + c * n, n);
+        for (int y = 0; y < l.hidden; ++y)
+          ok &= !std::memcmp(v.down + y * v.dn_stride, g + 2 * matrix + y * 1224 + l.dn_byte_offset(c), l.dn_row_bytes());
+      }
+    expect(ok, "TP" + std::to_string(cards) + " keeps every native gate, up and down byte on its card's socket");
+  }
+}
+
+void cold_mx_pairs() {
+#if defined(__x86_64__)
+  namespace k = xenithium::kernels;
+  namespace sm = xenithium::kernels::splitmoe;
+  if (!sm::avx2_available()) return;
+  for (int blocks : {9, 18, 160}) {
+    const int width = blocks == 160 ? 12 : 16;
+    const size_t stride = blocks == 18 ? 1224 : size_t(blocks) * 17;
+    std::vector<uint8_t> w(2 * width * stride);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = uint8_t(i * 37 + i / 11);
+    for (int i = 0; i < 2 * width; ++i)
+      for (int b = 0; b < blocks; ++b)
+        w[i * stride + 17 * b] = uint8_t(i == 0 ? b % 2 : 103 + (i * 11 + b * 7) % 30);
+    std::vector<uint16_t> input(4 * blocks * 32);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = uint16_t((i % 3 ? 0 : 0x8000) | (0x3c00 + i * 29 % 1024));
+    const uint16_t *x[4];
+    for (int r = 0; r < 4; ++r) x[r] = input.data() + r * blocks * 32;
+    bool ok = true;
+    for (int rows = 1; rows <= 4; ++rows) {
+      float g[4][16]{}, u[4][16]{};
+      const auto *up = w.data() + width * stride;
+      if (rows == 1 || blocks != 160) {
+        sm::rows16_avx2(k::IqType::mxfp4, w.data(), stride, blocks, x, rows, g, width);
+        sm::rows16_avx2(k::IqType::mxfp4, up, stride, blocks, x, rows, u, width);
+      } else {
+        ok &= sm::avx2::try_mx_pairs(w.data(), stride, blocks, x, rows, g, width, up, u);
+      }
+      for (int r = 0; r < rows; ++r)
+        for (int col = 0; col < 2 * width; ++col) {
+          float lanes[16]{};
+          for (int b = 0; b < blocks; ++b) {
+            const auto *p = w.data() + col * stride + 17 * b;
+            auto weight = [&](int j) { return float(k::DecMxfp4::values[(p[1 + j % 16] >> (4 * (j / 16))) & 15]); };
+            auto value = [&](int j) { return std::bit_cast<float>(uint32_t(x[r][32 * b + j]) << 16); };
+            for (int j = 0; j < 16; ++j) {
+              float dp = std::fma(weight(2 * j + 1), value(2 * j + 1), 0.f);
+              dp = std::fma(weight(2 * j), value(2 * j), dp);
+              lanes[j] = std::fma(dp, k::DecMxfp4::scale(*p), lanes[j]);
+            }
+          }
+          for (int d = 8; d; d /= 2)
+            for (int j = 0; j < d; ++j) lanes[j] += lanes[j + d];
+          const float got = col < width ? g[r][col] : u[r][col - width];
+          ok &= std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(lanes[0]);
+        }
+    }
+    expect(ok, "MXFP4 paired AVX2 matches scalar FP32 bits for R=1..4 with " + std::to_string(blocks) + " blocks");
+  }
+#endif
+}
+
 void target_floor() {
   std::vector<int> cores[2];
   for (int i = 0; i < 96; ++i) cores[i / 48].push_back(i);
@@ -1527,6 +1620,8 @@ int main() {
     prefill_iq1_s();
     warm_hold_switch();
     pp2_balanced_split();
+    cold_mx_slab();
+    cold_mx_pairs();
     target_floor();
     p12b_prefix_skip_and_kprof_contract();
     p12e_native_tree_commit_and_async_overlap_contract();

@@ -15,7 +15,7 @@
 //     during load (populate), or up to warm_gib on a background thread after load (for a model whose cold experts do
 //     not all fit the page cache).
 // An expert is hot on all cards or cold on all cards (TP). A kernel on a card never reads a cold expert: the CPU pool
-// reads it through resolve(handle) or cold_view, which point into the map.
+// reads it through resolve (fixed slab or map) or pin (a cache that can move an expert).
 //
 // Live exchange (default off: spares = 0). load() keeps `spares` free card blobs for each distinct blob size, inside
 // hot_bytes_per_card. One exchange in slot m (the engine moves the bytes, the store keeps the books):
@@ -24,8 +24,8 @@
 //
 // THREAD RULE. relocate, spare_take, spare_put, and every call that reads the placement (hot, hot_count, hot_bytes,
 // max_cold, card_blob, spares_free, verify) run on one thread only (the engine thread), at a step boundary, when no
-// CPU pool request is active. gather, prefetch, drop, cold_view, resolve, layout and handle read only the manifest and
-// the GGUF map (which never changes): any thread may call them at any time, also during a relocate.
+// CPU pool request is active. gather, prefetch, drop, cold_view, resolve, layout and handle can run on any thread.
+// Only resolve also uses the full slab, and only when live exchange is off and the placement is fixed.
 //
 // The background read (warm_gib) uses only the manifest, the map and the cold list taken at load; the destructor stops
 // it and waits for it.
@@ -80,6 +80,9 @@
 //     repacks an expert in place before its `ready`). A pin's view then has dn_stride = dn_row_bytes (iq4_xs on 4 cards:
 //     272 B in place of 1,088 B; q6_k: 420 B in place of 1,680 B). For MXFP4, gather_cards encodes palette sections
 //     and back_fill restores their native bytes. The map and the buffer of an O_DIRECT read keep the GGUF order.
+//   - Native DeepSeek MXFP4 with packing enabled stores [socket][extent][card][gate, up, down].
+//     The reader removes file alignment padding as it fills each range. TP8 gives each socket half the bytes.
+//     TP4 puts the whole stage on its socket. If binding fails the packed layout uses the default memory policy.
 //   - SPARE RULE. A spare extent still holds the bytes of the expert that left it, and a pool request that pinned that
 //     expert before the relocate can still read them. So back_take gives only an extent that no pin holds, and after
 //     load() only back_fill writes to the slab (to an extent that back_take gave).
@@ -95,6 +98,7 @@
 #include <deque>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -112,6 +116,37 @@ namespace xenithium::arch::common {
 
 struct IqStoreConfig {
   int first_layer = 3, layers = 42, experts = 288, hidden = 4096, inter = 2048, cards = 2;
+};
+
+// Native MXFP4 in the resident slab. Each group of four cards has its own
+// range. Each card owns equal numbers of bytes in gate, up and down.
+// Device offsets can refer to palette data and do not apply to these bytes.
+struct IqMxSlab {
+  size_t matrix_bytes = 0, socket_bytes = 0;
+  uint32_t row_bytes = 0;
+
+  IqMxSlab() = default;
+  IqMxSlab(const kernels::IqBlobLayout &l, size_t slots)
+      : matrix_bytes(size_t(l.hidden) * l.dn_row_bytes()), socket_bytes(slots * 4 * 3 * matrix_bytes),
+        row_bytes(static_cast<uint32_t>(l.dn_row_bytes())) {}
+
+  size_t offset(size_t slot, int card) const {
+    return size_t(card / 4) * socket_bytes + (slot * 4 + card % 4) * 3 * matrix_bytes;
+  }
+  kernels::IqExpertView view(const uint8_t *slab, size_t slot, int card) const {
+    const uint8_t *p = slab + offset(slot, card);
+    return {p, p + matrix_bytes, p + 2 * matrix_bytes, row_bytes};
+  }
+  void pack(uint8_t *slab, size_t slot, int cards, const uint8_t *gate, const uint8_t *up, const uint8_t *down) const {
+    for (int c = 0; c < cards; ++c) {
+      uint8_t *p = slab + offset(slot, c);
+      std::memcpy(p, gate + c * matrix_bytes, matrix_bytes);
+      std::memcpy(p + matrix_bytes, up + c * matrix_bytes, matrix_bytes);
+      const uint8_t *src = down + size_t(c) * row_bytes;
+      for (size_t i = 0; i < matrix_bytes; i += row_bytes)
+        std::memcpy(p + 2 * matrix_bytes + i, src + i * cards, row_bytes);
+    }
+  }
 };
 
 struct IqStoreOptions {
@@ -295,6 +330,9 @@ class IqExpertStore {
   // The direct cache (the header comment). direct() is fixed at load. pin: for the CPU pool, in place of resolve (cache
   // off: resolve's view, nothing held). unpin: the slot of a pin (IqPin::slot >= 0).
   bool direct() const { return direct_; }
+  // Leave the pool's pin callback null for a fixed slab. A moving cache
+  // (LRU or live exchange) still needs a pin for the duration of each job.
+  bool needs_pin() const { return direct_ && (!dfull_ || !spare_pools_.empty()); }
   kernels::IqPin pin(uint64_t handle, int card);
   void unpin(int slot);
   void scan(bool on) { scan_.store(on, std::memory_order_relaxed); }
@@ -318,7 +356,7 @@ class IqExpertStore {
   // cards must not read it, the CPU pool reads it for cold experts.
   kernels::IqExpertView cold_view(int m, int expert, int card) const;
   static uint64_t handle(int m, int expert) { return 0x8000000000000000ull | (uint64_t(m) << 32) | uint32_t(expert); }
-  // For the CPU pool: the cold_view of the expert in the handle. Throws on a bad handle.
+  // For the CPU pool: the fixed slab when present, else the map. Throws on a bad handle.
   kernels::IqExpertView resolve(uint64_t handle, int card) const;
   // The live exchange, all cards together. hot = true: the expert's card blob on card c is at to[c] from now (the caller
   // wrote it there, for example with gather). hot = false: the expert is cold (to is not used; it may be null).
@@ -428,6 +466,7 @@ class IqExpertStore {
   void direct_setup(const IqStoreOptions &opt);
   bool full_setup(const IqStoreOptions &opt, uint64_t bound, uint64_t one_size_bytes);
   uint8_t *dslot_ptr(int s) const { return slab_ + (dfull_ ? dext_off_[static_cast<size_t>(s)] : static_cast<size_t>(s) * dslot_bytes_); }
+  kernels::IqExpertView slot_view(int s, int m, int e, int card) const;
   void direct_stop();
   void direct_reader();
   bool direct_read(int m, int e, uint8_t *buf) const;
@@ -500,6 +539,7 @@ class IqExpertStore {
   mutable std::atomic<uint64_t> dread_bytes_{0}, dbuffered_{0}, dmax_ns_{0};
   // ---- the full slab. A slot is an extent: dext_off_ and dext_bytes_ are fixed at load; dfree_ holds the spare extents ----
   bool dfull_ = false;
+  IqMxSlab dmx_;  // socket_bytes == 0 for the ordinary file-aligned extents
   std::vector<size_t> dext_off_, dext_bytes_;  // [slot] the extent's place in the slab, its size
   std::vector<size_t> dclass_;                 // [m] the extent size of slot m's experts
   bool dpack_ = false;                         // XEN_IQ_DN_PACK: the extents hold the down data by card (the header comment)
