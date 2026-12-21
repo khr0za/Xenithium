@@ -511,9 +511,9 @@ page selection's switches: on only with the value `1`).
 | `XEN_DS_PROMPT_GROUP_FLOOR_GIB` | DeepSeek-V4.1-Flash with the prompt group: VRAM that each card keeps free after the group's buffers. Empty: 3.0. |
 | `XEN_DS_GROUP_CHECK` | DeepSeek-V4.1-Flash checks wire errors at group completion (0), after pass A (1), or after both passes (2). Resident PP2 and hybrid TP8 default to 0 without profiling. CPU pools default to 1 on TP2 and 2 otherwise. |
 | `XEN_DS_PASSB_DRAIN` | DeepSeek-V4.1-Flash can wait after each pass B. This defaults to off for resident PP2 and hybrid TP8 without profiling. XEN_DS_GROUP_CHECK=2 always waits. |
-| `XEN_DS_PROMPT_STREAM` | DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8. Cold expert streaming uses a VRAM ring and needs XEN_DS_PROMPT_STREAM_XCHG with live exchange. Off by default. |
+| `XEN_DS_PROMPT_STREAM` | DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8 when free VRAM allows. Unset: on for resident PP2 and TP8, off for cold-tier loads. 1: also enables cold expert VRAM ring streaming (needs XEN_DS_PROMPT_STREAM_XCHG with live exchange). 0: off. |
 | `XEN_DS_PROMPT_STREAM_MIB` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: VRAM per card for the ring and the stream's buffers, taken out of the hot-set budget at load. Empty: 1536. At least 64. |
-| `XEN_DS_PROMPT_STREAM_EXPERTS` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: expert passes instead of row passes, as GLM-5.3-Flash's XEN_PROMPT_STREAM_EXPERTS. Off by default. |
+| `XEN_DS_PROMPT_STREAM_EXPERTS` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: expert passes instead of row passes, as GLM-5.3-Flash's XEN_PROMPT_STREAM_EXPERTS. Unset: on for resident grouped XMX, off for cold streaming. 0: row passes. |
 | `XEN_DS_PROMPT_STREAM_OVERLAP` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: the ring copies run on the copy engine, else on the compute queue. Off by default. |
 | `XEN_DS_PROMPT_STREAM_XCHG` | DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: the stream stays on with the live expert exchange, and each group call rebuilds the hot tables. Off by default: the exchange turns the stream off. |
 | `XEN_DS_PROMPT_STREAM_PASS` | DeepSeek-V4.1-Flash uses one pass per resident group by default. The cold stream defaults to 512 rows per pass. Minimum 32. |
