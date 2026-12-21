@@ -370,7 +370,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
   setup_moe_cpu();
-  if (cpu_on_) S.prompt_limit = k::kMoeCpuRows;
+  if (cpu_on_) S.prompt_limit = std::min(S.prompt_limit, std::min(k::kMoeCpuRows, k::kMoeCpuMax / std::max(1, cfg_.topk)));
   if (opt.host_attention) S.prompt_limit = 1;
   S.graphs = use_dma && !opt.host_attention && !cpu_on_ && !fab.profiling() && opt.step_rows_cap > 0 &&
              util::env_unless_zero("XEN_STEP_GRAPHS");
@@ -437,7 +437,7 @@ void Model::setup_moe_cpu() {
   }
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2")
     throw std::invalid_argument("deepseek4 model: moe_cpu mode must be auto, avx512 or avx2");
-  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("deepseek4 model: top-k exceeds CPU pool capacity");
+  if (cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("deepseek4 model: top-k exceeds CPU pool capacity");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));

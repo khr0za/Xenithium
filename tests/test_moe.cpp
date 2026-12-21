@@ -1240,7 +1240,7 @@ void test_cpu(xenithium::Fabric &f, const Model &m0, const char *tag) {
     f.compute(c).memcpy(const_cast<const uint8_t **>(d[c].w.blobs), table.data(), table.size() * 8).wait();  // the table is ours
     d[c].w.cold = up(f, c, cold, d[c].mem);
     auto *mail = static_cast<k::MoeCpuMail *>(f.alloc_host(std::max<size_t>(4096, sizeof(k::MoeCpuMail))));
-    std::memset(mail, 0, 4096);
+    std::memset(mail, 0, sizeof(k::MoeCpuMail));
     auto *xh = static_cast<bf16 *>(f.alloc_host(static_cast<size_t>(k::kMoeRows) * H * 2));
     auto *yh = static_cast<float *>(f.alloc_host(static_cast<size_t>(k::kMoeCpuMax) * k::kMoeRows * H * 4));
     hostmem.push_back(mail), hostmem.push_back(xh), hostmem.push_back(yh);

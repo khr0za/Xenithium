@@ -28,6 +28,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
@@ -65,11 +66,14 @@ class EngramTable;
 class CsaKvTierRuntime;
 struct BatchWindow;
 
+// Default to 12 CPU MoE threads per card on >= 96-core hosts (96 cores across 8 cards), else 8.
+inline int default_moe_cpu_threads() { return std::thread::hardware_concurrency() >= 96u ? 12 : 8; }
+
 // The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
 // pool computes all of them: pct must be 100 and min_cold 1.
 struct MoeCpuOptions {
-  std::string mode = "auto";  // auto, avx512, avx2 (the IQ kernels give the same bits on every path)
-  int threads = 8;            // per card, the poller included
+  std::string mode = "auto";                // auto, avx512, avx2 (the IQ kernels give the same bits on every path)
+  int threads = default_moe_cpu_threads();  // per card, the poller included (12 on >= 96-core hosts)
   int pct = 100;
   int min_cold = 1;
   int timeout_ms = 100;       // the card's wait bound per MoE layer (alone: the step bound does not cut it); a timeout stops the model

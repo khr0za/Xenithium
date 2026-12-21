@@ -3769,7 +3769,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
           for (int i = 0; i < nm; ++i)
             if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m)
-              pairs0 += static_cast<uint64_t>(__builtin_popcountll(static_cast<uint64_t>(ml.mask[i])));
+              pairs0 += static_cast<uint64_t>(__builtin_popcountll(ml.row_mask(i)));
         }
       }
       cold_pairs += pairs0;
@@ -3919,7 +3919,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
         for (int i = 0; i < nm; ++i)
           if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m)
-            pairs0 += static_cast<uint64_t>(__builtin_popcountll(static_cast<uint64_t>(ml.mask[i])));
+            pairs0 += static_cast<uint64_t>(__builtin_popcountll(ml.row_mask(i)));
       }
     }
     cold_pairs += pairs0;

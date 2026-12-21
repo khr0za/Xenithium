@@ -169,8 +169,9 @@ int main() {
   // (XEN_MOE_CPU_STEAL=1); 2: the same with XEN_MOE_CPU_STEAL_US=0 (many lost claims). The same bits in each mode.
   for (int mode = 0; mode < 3; ++mode)
   if (best != k::MoeCpuIsa::none) {
-    k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, 4096));
-    std::memset(mail, 0, 4096);
+    const size_t mail_bytes = (sizeof(k::MoeCpuMail) + 4095) & ~size_t(4095);
+    k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, mail_bytes));
+    std::memset(mail, 0, sizeof(k::MoeCpuMail));
     std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * k::kStepRows32 * H, 0.f);
     k::MoeCpuOptions o;
     o.isa = best, o.threads = 4, o.first_core = -1;

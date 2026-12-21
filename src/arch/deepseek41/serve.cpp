@@ -72,7 +72,8 @@ ModelOptions model_options(const serve::Options &o) {
   mo.min_mem_avail_gib = checked_env_number("XEN_DS_MIN_MEM_GIB", mo.min_mem_avail_gib, 0, 1e6, "GiB, 0 = no check");
   mo.rank_file = o.hot_rank;
   mo.moe_cpu.mode = s.moe_cpu;
-  mo.moe_cpu.threads = o.moe_cpu_threads;
+  if (o.moe_cpu_threads != serve::Options{}.moe_cpu_threads || util::env_set("XEN_MOE_CPU_THREADS"))
+    mo.moe_cpu.threads = o.moe_cpu_threads;
   mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;
   mo.threads = o.threads;
   const std::optional<std::string_view> limit_env = util::env_text("XEN_EXCHANGE_LIMIT");

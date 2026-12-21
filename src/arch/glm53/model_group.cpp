@@ -450,7 +450,7 @@ void Model::few_split(int m, int chunks, int cap, const std::vector<std::pair<ui
       const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
       int j = 0;
       for (int i = 0; i < nm; ++i)
-        if (is_few(ml.blob[i])) ml.mask[j] = ml.mask[i], ml.blob[j] = ml.blob[i], ++j;
+        if (is_few(ml.blob[i])) ml.mask[j] = ml.mask[i], ml.mask_hi[j] = ml.mask_hi[i], ml.blob[j] = ml.blob[i], ++j;
       ml.n = j;
     }
     T.cold.erase(std::remove_if(T.cold.begin(), T.cold.end(), is_few), T.cold.end());
@@ -636,7 +636,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         const k::MoeCpuMail &ml = G.card[c].mail[ch];
         const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
         for (int i = 0; i < nm; ++i) {
-          const int pc = __builtin_popcount(ml.mask[i]);
+          const int pc = __builtin_popcountll(ml.row_mask(i));
           const bool here = static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m;
           if (c == 0 && here) pairs0 += static_cast<uint64_t>(pc);
           // A chunk with no cold picks has n = 0 (moe_route_group clears it), so every handle here is of this layer; the

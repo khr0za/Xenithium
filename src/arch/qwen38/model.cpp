@@ -2774,7 +2774,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   // experts then stream over PCIe as at moe_cpu off)
   if (k::moe_tp_piece(cfg_.moe_inter / nc_) != 64) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");
   if (!experts_ || ls_.cold[0] == 0) return refuse("every expert is in VRAM");
-  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) return refuse("top-k past the pool's request size");
+  if (step_cap_ * cfg_.topk > k::kMoeCpuMax) return refuse("top-k past the pool's request size");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   if (isa == k::MoeCpuIsa::none)
     return refuse(o.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + o.mode);
@@ -2787,7 +2787,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto *mail = static_cast<k::MoeCpuMail *>(fab_.alloc_host(std::max<size_t>(4096, sizeof(k::MoeCpuMail))));
-    std::memset(mail, 0, 4096);
+    std::memset(mail, 0, sizeof(k::MoeCpuMail));
     auto *xh = static_cast<bf16 *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuRows) * cfg_.hidden * 2));
     auto *yh = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuMax) * k::kMoeCpuRows * cfg_.hidden * 4));
     auto *state = static_cast<uint32_t *>(fab_.alloc(static_cast<size_t>(c), kMoeCpuStateBytes));

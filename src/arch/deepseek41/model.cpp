@@ -1088,6 +1088,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     so.populate = false;  // MADV_POPULATE_READ reads only about 1.3 GB/s; the warm read after load is faster
     so.warm_gib = opt.warm_gib;
     so.direct_lru = true;  // XEN_DIRECT_LRU and the cold experts' size decide (iq_expert_store.hpp)
+    so.direct_full = util::env_unless_zero("XEN_DIRECT_FULL") && util::env_text("XEN_DIRECT_LRU") != "0";
     if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
@@ -1132,7 +1133,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     }
   }
   setup_moe_cpu();
-  if (cpu_on_ && step_cap_ > k::kMoeCpuRows) step_cap_ = k::kMoeCpuRows;
+  if (cpu_on_) step_cap_ = std::min(step_cap_, std::min(k::kMoeCpuRows, k::kMoeCpuMax / std::max(1, cfg_.topk)));
   // Align PP2 step_cap_ across Stage 0 and Stage 1 before either stage allocates prompt-group CSA selections.
   if (pp_) {
     const int aligned_cap = std::min(step_cap_, pp_->encoder.step_cap_);
@@ -1262,7 +1263,7 @@ void Model::setup_moe_cpu() {
   const std::string cold = std::to_string(ls_.cold_experts) + " cold experts";
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2")
     throw std::invalid_argument("deepseek41 model: " + cold + " need the MoE CPU pool; moe_cpu mode must be auto, avx512 or avx2");
-  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("deepseek41 model: top-k past the CPU pool's request size");
+  if (cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("deepseek41 model: top-k past the CPU pool's request size");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
@@ -1294,8 +1295,8 @@ void Model::setup_moe_cpu() {
     cs.iq = iq_lay_.data();
     cs.resolve = &resolve_cold;
     cs.resolve_ctx = experts_.get();
-    if (experts_->direct()) cs.pin = &pin_cold, cs.unpin = &unpin_cold;  // the cache reads ahead of the workers itself
-    else if (batch_prefetch) cs.advise = &advise_cold, cs.advise_ctx = experts_.get();
+    if (experts_->needs_pin()) cs.pin = &pin_cold, cs.unpin = &unpin_cold;  // moving cache (LRU or live exchange)
+    else if (!experts_->direct() && batch_prefetch) cs.advise = &advise_cold, cs.advise_ctx = experts_.get();
     cs.act_clamp = sets_->moe.shape.act_clamp;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
@@ -1311,7 +1312,8 @@ void Model::setup_moe_cpu() {
                 k::moe_cpu_isa_name(isa), threads, nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts),
                 static_cast<unsigned long long>(cycles / k::kGtTicksPerMsMin), static_cast<unsigned long long>(cycles), static_cast<double>(k::kGtTicksPerMsMin) / 1e6);
   ls_.moe_cpu = b;
-  if (experts_->direct()) ls_.moe_cpu += "; cold experts in the direct cache (XEN_DIRECT_LRU=0 turns it off)";
+  if (experts_->full()) ls_.moe_cpu += "; every cold expert in host memory (the store's full slab; XEN_DIRECT_FULL=0 turns it off)";
+  else if (experts_->direct()) ls_.moe_cpu += "; cold experts in the direct cache (XEN_DIRECT_LRU=0 turns it off)";
   else ls_.moe_cpu += batch_prefetch ? "; cold batch prefetch on (XEN_COLD_BATCH_PREFETCH=0 turns it off, at most " +
                                       std::to_string(common::IqExpertStore::advise_cold_max()) + " experts per request)"
                                 : std::string("; cold batch prefetch off (XEN_COLD_BATCH_PREFETCH=0)");
@@ -3109,7 +3111,7 @@ bool Model::wait_warm(double max_s) const {
 
 Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
   if (pp_) throw std::logic_error("deepseek41 PP2 does not support the moe_only probe");
-  if (rows < 1 || rows > k::kStepRows64 || (cpu_on_ && rows > k::kMoeCpuRows))
+  if (rows < 1 || rows > k::kStepRows64 || (cpu_on_ && (rows > k::kMoeCpuRows || rows * cfg_.topk > k::kMoeCpuMax)))
     throw std::invalid_argument("deepseek41 moe_only: rows out of range");
   if (!fab_.profiling()) throw std::runtime_error("deepseek41 moe_only: needs a fabric with profiling queues");
   Sets &S = *sets_;

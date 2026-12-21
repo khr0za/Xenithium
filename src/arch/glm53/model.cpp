@@ -542,7 +542,7 @@ void Model::setup_moe_cpu() {
   const std::string cold = std::to_string(ls_.cold_experts) + " cold experts";
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2")
     throw std::invalid_argument("glm53 model: " + cold + " need the MoE CPU pool; moe_cpu mode must be auto, avx512 or avx2");
-  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("glm53 model: top-k past the CPU pool's request size");
+  if (step_cap_ * cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("glm53 model: top-k past the CPU pool's request size");
   // isa none runs the scalar IQ code, which gives the same bits (moe_cpu.hpp)
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
