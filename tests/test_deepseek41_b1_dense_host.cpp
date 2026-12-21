@@ -1276,21 +1276,23 @@ void test_head() {
                 pick_mismatch);
   expect(pick_mismatch == 0, msg);
 
-  // 4c. DsHeadScreenPickK (WG=32, 0-spill 128-GRF fused screened candidate gather + PickWire) + sampled
-  // head_cand_tiles narrowing + 2-lane PP2 Carry (microbatch 0/1 isolation & zero stale 2-bit leakage).
+  // 4c. DsHeadScreenPickK (WG=64 = 2x32 row halves, 0-spill 128-GRF fused screened candidate gather + single-pass PickWire)
+  // + sampled head_cand_tiles narrowing + 2-lane PP2 Carry across R=1..64.
   {
     int screen_pick_mismatch = 0, cand_narrow_mismatch = 0, pp2_carry_mismatch = 0;
-    constexpr int kWg = 32;
+    constexpr int kWg = 64, kTileThreads = 32;
     auto run_screen_pick_mirror = [&](int vpc, int rows, int per_row, int col_base, const std::vector<float> &logits,
                                       const std::vector<int32_t> &tiles, std::vector<float> &vals_out,
                                       std::vector<uint64_t> &keys_out) {
       vals_out.assign(static_cast<size_t>(rows) * per_row * 16, 0.f);
-      std::vector<std::vector<uint32_t>> hi(rows, std::vector<uint32_t>(kWg, 0u));
-      std::vector<std::vector<uint32_t>> lo(rows, std::vector<uint32_t>(kWg, 0u));
+      std::vector<std::vector<uint32_t>> hi(rows, std::vector<uint32_t>(kTileThreads, 0u));
+      std::vector<std::vector<uint32_t>> lo(rows, std::vector<uint32_t>(kTileThreads, 0u));
       for (int lid = 0; lid < kWg; ++lid) {
-        for (int r = 0; r < rows; ++r) {
+        const int half = lid >> 5;
+        const int lane = lid & (kTileThreads - 1);
+        for (int r = half; r < rows; r += 2) {
           uint32_t best_o = 0u, best_idx = 0xffffffffu;
-          for (int ti = lid; ti < per_row; ti += kWg) {
+          for (int ti = lane; ti < per_row; ti += kTileThreads) {
             const int col0 = tiles[static_cast<size_t>(r) * per_row + ti] * 16;
             uint32_t mo = 0u, win_col = 0xffffffffu;
             for (int j = 0; j < 16; ++j) {
@@ -1311,8 +1313,8 @@ void test_head() {
           const uint64_t key = (best_idx == 0xffffffffu)
                                    ? 0ull
                                    : ((static_cast<uint64_t>(best_o) << 32) | static_cast<uint64_t>(0xfffffffeu - best_idx));
-          hi[r][lid] = static_cast<uint32_t>(key >> 32);
-          lo[r][lid] = static_cast<uint32_t>(key);
+          hi[r][lane] = static_cast<uint32_t>(key >> 32);
+          lo[r][lane] = static_cast<uint32_t>(key);
         }
       }
       keys_out.resize(rows);
@@ -1322,7 +1324,7 @@ void test_head() {
     for (int tp : {8, 4, 2}) {
       const int vpc = 4096;  // 256 tiles per card
       for (int per_row : {8, 32}) {
-        for (int R : {1, 8, 16, 32, 33}) {
+        for (int R : {1, 8, 16, 32, 33, 48, 64}) {
           std::vector<std::vector<float>> shards(tp, std::vector<float>(static_cast<size_t>(R) * vpc));
           std::vector<std::vector<int32_t>> tiles(tp, std::vector<int32_t>(static_cast<size_t>(R) * per_row));
           for (int c = 0; c < tp; ++c) {
@@ -1444,7 +1446,7 @@ void test_head() {
       }
     }
     char smsg[256];
-    std::snprintf(smsg, sizeof smsg, "head DsHeadScreenPickK (TP2/TP4/TP8 R=1..33) + cand_tiles narrow + 2-lane PP2 Carry: pick=%d narrow=%d pp2=%d",
+    std::snprintf(smsg, sizeof smsg, "head DsHeadScreenPickK (WG=64, TP2/TP4/TP8 R=1..64) + cand_tiles narrow + 2-lane PP2 Carry: pick=%d narrow=%d pp2=%d",
                   screen_pick_mismatch, cand_narrow_mismatch, pp2_carry_mismatch);
     expect(screen_pick_mismatch == 0 && cand_narrow_mismatch == 0 && pp2_carry_mismatch == 0, smsg);
   }

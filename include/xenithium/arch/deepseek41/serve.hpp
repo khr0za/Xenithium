@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -348,6 +349,35 @@ class StepAdapter final : public core::StepModel {
     if constexpr (kDraft) return spark_.first(slot, first, depth, sequences);
     return {};
   }
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override {
+    check_slot(slot);
+    spark_.set_draft_sampling(slot, key, pos, inv_t);
+    if constexpr (requires { m_.draft_sampling(slot, key, pos, inv_t); })
+      m_.draft_sampling(slot, key, pos, inv_t);
+  }
+  void set_sampling(int slot, const SamplingConfig &cfg) {
+    check_slot(slot);
+    spark_.set_sampling(slot, cfg);
+  }
+  const SamplingConfig &sampling(int slot) const {
+    check_slot(slot);
+    return spark_.sampling(slot);
+  }
+  // Exact lossless Leviathan/Chen stochastic speculative verification for T > 0
+  // (top-k / top-p / min-p) and bit-exact greedy at T <= 0 over chains or R=1..64 trees.
+  TreeRejectionResult verify_rejection(const SpecSeg &seg, const float *draft_probs, uint64_t base_pos) {
+    check_slot(seg.slot);
+    if constexpr (kDraft) return spark_.verify_rejection(seg, draft_probs, spark_.sampling(seg.slot), base_pos);
+    throw std::invalid_argument("DSpark is off");
+  }
+  TreeRejectionResult verify_rejection_cands(
+      const SpecSeg &seg, int cand_t, const std::vector<std::vector<std::pair<int32_t, float>>> &draft_dists,
+      uint64_t base_pos) {
+    check_slot(seg.slot);
+    if constexpr (kDraft)
+      return spark_.verify_rejection_cands(seg, cand_t, draft_dists, spark_.sampling(seg.slot), base_pos);
+    throw std::invalid_argument("DSpark is off");
+  }
   bool step_recorded() const override {
     if constexpr (requires { m_.step_recorded(); }) return m_.step_recorded();
     return false;
@@ -548,6 +578,20 @@ class StepAdapter final : public core::StepModel {
     }
     m_.logits(rows, out);
   }
+  int cand_tiles() const override {
+    if constexpr (kCands) return m_.cand_tiles();
+    return 0;
+  }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
+    if constexpr (kCands) {
+      if constexpr (kDraft) {
+        if (spark_.verified()) return spark_.logits_cands(rows, T, ids, vals);
+      }
+      return m_.logits_cands(rows, T, ids, vals);
+    }
+    (void)rows, (void)T, (void)ids, (void)vals;
+    return 0;
+  }
   // A CPU-pool timeout ends the request, not the server: the model waits for the pools' late jobs (they write only
   // before this returns) and drops the sequence; the engine ends the running request with Finish::error.
   bool recover(const std::exception &e) override {
@@ -564,6 +608,10 @@ class StepAdapter final : public core::StepModel {
   // The model holds several sequences (deepseek41::Model); a fake model with the one-sequence members holds one.
   static constexpr bool kDraft = requires(M &m) { m.draft_depth(); };
   static constexpr bool kMulti = requires(M &m, const int *sl, const int32_t *t) { m.step_slots(sl, t, 1); };
+  static constexpr bool kCands = requires(M &m, std::vector<int32_t> &ids, std::vector<float> &vals) {
+    { m.cand_tiles() } -> std::convertible_to<int>;
+    { m.logits_cands(1, 1, ids, vals) } -> std::convertible_to<int>;
+  };
   static constexpr bool kKvPool = requires(M &m) { m.kv_pool_tokens(); m.kv_reserve(0, 0); m.kv_release(0); };
   static constexpr bool kSnap = requires(M &m) { m.snap_capacity(); m.snap_save(0); m.snap_restore(0, 0); m.snap_fork(0, 0, 0); m.snap_free(0); };
   static constexpr bool kRamPrefix = requires(M &m, std::span<const int32_t> t, int64_t &p) {

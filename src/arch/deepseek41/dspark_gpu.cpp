@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace xenithium::arch::deepseek41 {
 
@@ -83,6 +84,7 @@ void store_keys(sycl::queue &q, int draft_rows, const Position *draft, int count
     const int row = it.get_group_linear_id(), j = it.get_local_linear_id();
     const bool commit = row >= draft_rows;
     const auto p = commit ? accepted[row - draft_rows] : draft[row];
+    if (commit && p.slot < 0) return;
     const float *src = keys + row * D;
     const float a = src[2 * j], b = src[2 * j + 1];
     const float ss = sycl::reduce_over_group(it.get_group(), a * a + b * b, sycl::plus<float>());
@@ -137,6 +139,8 @@ struct DSparkGpu::Plan {
   int32_t tokens[max_rows];
   Position draft[max_rows];
   MarkovSampleParams sample{};
+  MarkovSampleParams slot_sample[k::kSegs16]{};
+  int32_t active_slots = 0;
   Position accepted[k::kSegs16 * window];
 };
 
@@ -163,6 +167,7 @@ struct DSparkGpu::Card {
   int *ids;
   int32_t *cand_tiles;
   MarkovBeamState *beam_state;
+  uint32_t *early_state = nullptr;
   int markov_prefilter_tiles = 0;
   int markov_beam_nodes = 0;
   ExpertScratch expert_sc;
@@ -171,15 +176,27 @@ struct DSparkGpu::Card {
   k::MhcScratch hc;
   k::MhcMix *mix;
   // Exact shapes prevent padding a noncausal block with visible keys.
-  using Graph = std::optional<sx::command_graph<sx::graph_state::executable>>;
-  // A commit may span every slot's history, even when the next forward
-  // pass fits in 32 rows. Its graph also records the final chunk parity.
-  static constexpr int forward_base = k::kSegs16 * window + 1;
-  static constexpr int single_base = forward_base + max_rows * depth_max;
+  using Graph = sx::command_graph<sx::graph_state::executable>;
   static constexpr int short_commit = depth_max + 1;
   static_assert(depth_max + short_commit <= batch);
-  static constexpr int bank_size = single_base + depth_max * short_commit;
-  std::array<Graph, 2 * bank_size> graphs;
+  static uint64_t graph_key(bool is_commit, bool stochastic, bool early_exit, int rows, int depth, int joined) {
+    return (static_cast<uint64_t>(is_commit) << 40) | (static_cast<uint64_t>(stochastic) << 39) |
+           (static_cast<uint64_t>(early_exit) << 38) | (static_cast<uint64_t>(rows & 0xfff) << 24) |
+           (static_cast<uint64_t>(depth & 0xff) << 16) | static_cast<uint64_t>(joined & 0xffff);
+  }
+  static int commit_bucket(int rows, int depth, int accepted) {
+    if (accepted <= 0 || rows + accepted > batch) return 0;
+    if (rows == depth && accepted <= short_commit) return accepted;
+    constexpr int kBuckets[] = {4, 8, 12, 16, 24, 32, 48, 64, 96};
+    const int room = batch - rows;
+    for (int b : kBuckets) {
+      if (b >= accepted) return b < room ? b : room;
+    }
+    return room;
+  }
+  std::unordered_map<uint64_t, Graph> graphs;
+  mutable sycl::event last_event{};
+  mutable bool has_event = false;
   Plan *plan;
   Output *output;
   k::DenseWeights lm;
@@ -188,7 +205,7 @@ struct DSparkGpu::Card {
 
   Card(Fabric &f, int i) : fab(f), c(i) {}
   ~Card() {
-    for (auto &g : graphs) g.reset();
+    graphs.clear();
     for (auto *p : allocations) fab.release(p);
   }
   template <class T> T *alloc(size_t count) {
@@ -355,6 +372,7 @@ struct DSparkGpu::Card {
     expert_sc.count = alloc<int32_t>(16);
     cand_tiles = markov_prefilter_tiles ? alloc<int32_t>(max_rows * markov_prefilter_max) : nullptr;
     beam_state = markov_beam_nodes ? alloc<MarkovBeamState>(1) : nullptr;
+    early_state = alloc<uint32_t>(k::kSegs16);
     scratch = alloc<uint8_t>(markov_scratch_bytes);
     plan = alloc<Plan>(1);
     output = alloc<Output>(1);
@@ -366,7 +384,8 @@ struct DSparkGpu::Card {
     const float *src = ring;
     float *dst = features;
     q.parallel_for(sycl::range<1>(n * feature_width), [=](sycl::id<1> i) {
-      dst[i] = src[pos[i[0] / feature_width].feature() * feature_width + i[0] % feature_width];
+      const auto p = pos[i[0] / feature_width];
+      dst[i] = p.slot < 0 ? 0.f : src[p.feature() * feature_width + i[0] % feature_width];
     });
     q8(q, fc, features, part, n, H, feature_width);
     k::pair_reduce(q, n, H, part, wire, parity, block);
@@ -383,7 +402,8 @@ struct DSparkGpu::Card {
   }
 
   void forward(const Head::Card &target, const bf16 *embedding,
-               const k::PairWire *wire, int n, int depth, int accepted, bool stochastic = false) {
+               const k::PairWire *wire, int n, int depth, int accepted,
+               bool stochastic = false, bool early_exit = false) {
     auto &q = fab.compute(c);
     const auto *pos = plan->draft;
     if (accepted) encode(wire, 0, accepted, 1);
@@ -425,7 +445,8 @@ struct DSparkGpu::Card {
     } else {
       markov(q, c % tp, n, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
              target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
-             markov_prefilter_tiles, stochastic, &plan->sample, output->margin);
+             markov_prefilter_tiles, stochastic, plan->slot_sample, output->margin,
+             early_exit ? early_state : nullptr);
     }
   }
 };
@@ -493,14 +514,24 @@ void DSparkGpu::capture(int card, int tap, int rows, int pos, const int32_t *seg
 
 bool DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wires, const int64_t *positions,
                        const int *slots, const int32_t *anchors, int count, int depth) {
-  int rows[2]{}, accepted[2]{};
-  for (int socket = 0; socket < 2; ++socket)
-    if (plan_[socket]) plan_[socket]->sample = {};
+  int rows[2]{}, accepted[2]{}, sock_slots[2]{};
+  const auto &slot_params = spark::active_slot_sample_params();
+  for (int socket = 0; socket < 2; ++socket) {
+    if (!plan_[socket]) continue;
+    plan_[socket]->sample = {};
+    plan_[socket]->active_slots = 0;
+  }
   for (int i = 0; i < count; ++i) {
     const int slot = slots[i], end = static_cast<int>(positions[slot]);
     if (end < end_[slot] || end + depth > 1048576) throw std::invalid_argument("DSpark: invalid committed position");
     const int socket = group(slot);
     auto *plan = plan_[socket];
+    const int s_idx = sock_slots[socket]++;
+    const MarkovSampleParams sp =
+        (slot >= 0 && slot < spark::markov_max_slots) ? slot_params[static_cast<size_t>(slot)] : MarkovSampleParams{};
+    if (s_idx < k::kSegs16) plan->slot_sample[s_idx] = sp;
+    if (s_idx == 0) plan->sample = sp;
+    plan->active_slots = std::min(sock_slots[socket], k::kSegs16);
     for (int p = std::max(end_[slot], end - window); p < end; ++p)
       plan->accepted[accepted[socket]++] = {slot, p};
     for (int j = 0; j < depth; ++j) {
@@ -519,7 +550,7 @@ bool DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wir
 bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wires, int socket,
                        int rows, int depth, int accepted) {
   const int base = socket * tp;
-  const auto *plan = plan_[socket];
+  auto *plan = plan_[socket];
   bool recorded = false;
   // Each target wire reserves separate hop regions. Reuse the first two
   // inside the socket after the target drains. No DMA or remote third hop.
@@ -540,24 +571,32 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
       card.commit(&local[c], i, std::min(batch, accepted - i), parity);
     }
   };
-  // One slot accepts at most the anchor and its proposals. Encode those
-  // rows in the draft graph and append them to each layer's KV projection.
-  const int joined = rows == depth && accepted <= Card::short_commit ? accepted : 0;
-  const bool stochastic = plan->sample.inv_temp > 0.f;
+  // Fuse commit + forward + D2H into a single executable graph for all B=1..16
+  // steady-state steps (rows + accepted <= batch), padding B > 1 commits with
+  // sentinel slot = -1 rows to avoid graph thrashing.
+  const int joined = Card::commit_bucket(rows, depth, accepted);
+  for (int i = accepted; i < joined; ++i) plan->accepted[i] = {-1, 0};
+  bool stochastic = plan->sample.inv_temp > 0.f;
+  bool early_exit = plan->sample.conf_cutoff > 0.f;
+  for (int s = 0; s < plan->active_slots; ++s) {
+    stochastic |= plan->slot_sample[s].inv_temp > 0.f;
+    early_exit |= plan->slot_sample[s].conf_cutoff > 0.f;
+  }
   auto forward = [&](int c) {
     auto &card = *cards_[c];
-    fab_.compute(c).memcpy(card.plan, plan, offsetof(Plan, accepted) + joined * sizeof(Position));
-    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth, joined, stochastic);
     auto &q = fab_.compute(c);
+    q.memcpy(card.plan, plan, offsetof(Plan, accepted) + joined * sizeof(Position));
+    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth, joined, stochastic, early_exit);
     auto &status = output_[socket]->errors[c - base];
-    q.memcpy(status, head.card(c).wire.error, sizeof(status));
-    if (c == base) q.memcpy(output_[socket], card.output, offsetof(Output, errors));
+    sycl::event ev = q.memcpy(status, head.card(c).wire.error, sizeof(status));
+    if (c == base) ev = q.memcpy(output_[socket], card.output, offsetof(Output, errors));
+    return ev;
   };
 
   // Record all ranks before any wire operation. Only failures before the
   // first launch can safely fall back to eager submission.
-  auto record = [&](int key, auto submit) {
-    if (!graphs_ || cards_[base]->graphs[key]) return;
+  auto record = [&](uint64_t key, auto submit) {
+    if (!graphs_ || cards_[base]->graphs.find(key) != cards_[base]->graphs.end()) return;
     recorded = true;
     try {
       for (int c = base; c < base + tp; ++c) {
@@ -571,42 +610,49 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
           throw;
         }
         graph.end_recording();
-        cards_[c]->graphs[key].emplace(graph.finalize());
+        cards_[c]->graphs.emplace(key, graph.finalize());
       }
     } catch (const sycl::exception &e) {
-      for (int c = base; c < base + tp; ++c) cards_[c]->graphs[key].reset();
+      for (int c = base; c < base + tp; ++c) cards_[c]->graphs.erase(key);
       if (util::env_is_one("XEN_STEP_GRAPHS")) throw;
       graphs_ = false;
       std::fprintf(stderr, "DSpark: using eager draft (%s)\n", e.what());
     }
   };
-  const int shape = (stochastic ? Card::bank_size : 0) +
-                    (joined ? Card::single_base + (depth - 1) * Card::short_commit + joined - 1
-                            : Card::forward_base + (depth - 1) * max_rows + rows - 1);
-  if (accepted && !joined) record(accepted, commit);
-  record(shape, forward);
+  const uint64_t commit_key = Card::graph_key(true, false, false, 0, 0, accepted);
+  const uint64_t shape_key = Card::graph_key(false, stochastic, early_exit, rows, depth, joined);
+  if (accepted && !joined) record(commit_key, commit);
+  record(shape_key, forward);
   for (int c = base; c < base + tp; ++c) {
     auto &q = fab_.compute(c);
+    auto &card = *cards_[c];
     if (accepted && !joined) {
-      if (graphs_) q.ext_oneapi_graph(*cards_[c]->graphs[accepted]);
+      if (graphs_) q.ext_oneapi_graph(card.graphs.at(commit_key));
       else commit(c);
     }
-    if (graphs_) q.ext_oneapi_graph(*cards_[c]->graphs[shape]);
-    else forward(c);
+    if (graphs_) card.last_event = q.ext_oneapi_graph(card.graphs.at(shape_key));
+    else card.last_event = forward(c);
+    card.has_event = true;
   }
   return recorded;
 }
 
 bool DSparkGpu::result(DraftRow *out, const int *slots, int count, int depth) const {
-  // Snapshot errors in the forward graph. Only queues with work in
-  // this pass have to finish, including the non-leader wire peers.
+  // Snapshot errors in the forward graph. Wait only on the exact async event
+  // recorded per active rank instead of draining whole queues.
   bool active[2]{};
   for (int i = 0; i < count; ++i) active[group(slots[i])] = true;
   uint32_t errors = 0;
   for (int socket = 0; socket < 2; ++socket) {
     if (!active[socket]) continue;
     for (int r = 0; r < tp; ++r) {
-      fab_.compute(socket * tp + r).wait_and_throw();
+      const auto &card = *cards_[socket * tp + r];
+      if (card.has_event) {
+        card.last_event.wait_and_throw();
+        card.has_event = false;
+      } else {
+        fab_.compute(socket * tp + r).wait_and_throw();
+      }
       const auto *w = output_[socket]->errors[r];
       errors |= w[0] | w[16] | w[32];
     }
@@ -635,7 +681,13 @@ bool DSparkGpu::beam_result(spark::MarkovBeamTree &out, int slot) const {
   const int socket = group(slot);
   uint32_t errors = 0;
   for (int r = 0; r < tp; ++r) {
-    fab_.compute(socket * tp + r).wait_and_throw();
+    const auto &card = *cards_[socket * tp + r];
+    if (card.has_event) {
+      card.last_event.wait_and_throw();
+      card.has_event = false;
+    } else {
+      fab_.compute(socket * tp + r).wait_and_throw();
+    }
     const auto *w = output_[socket]->errors[r];
     errors |= w[0] | w[16] | w[32];
   }

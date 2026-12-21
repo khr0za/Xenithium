@@ -1511,6 +1511,127 @@ void p5e_batch_window_tail_mask_and_64row() {
   expect(opt_ok, "P5-E options: B=8/16 DSpark auto-sizes step_rows to 64 while bare/B<=4/explicit-32 preserve 32");
 }
 
+// P7-B: StepAdapter draft_sampling bridge, candidate-tile logits_cands (zero full-vocab copy),
+// exact stochastic rejection in serve.hpp, and R=64 EcoSpec native tree width.
+void p7b_stochastic_rejection_and_cands() {
+  struct CandsModel64 : WindowModel64 {
+    bool tree_enabled() const { return true; }
+    int full_logits_calls = 0, cand_calls = 0;
+    int last_samp_slot = -1;
+    uint64_t last_samp_key = 0, last_samp_pos = 0;
+    float last_samp_inv_t = 0.f;
+
+    int cand_tiles() const { return 32; }
+    void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
+      last_samp_slot = slot;
+      last_samp_key = key;
+      last_samp_pos = pos;
+      last_samp_inv_t = inv_t;
+    }
+    void verify_tree_mask(int slot, const int32_t *toks, const d::NativeTreeMask &mask) {
+      picks.assign(static_cast<size_t>(mask.rows), 0);
+      for (int r = 0; r < mask.rows; ++r) {
+        uint64_t s = history[slot].back();
+        for (int k = 0; k < mask.rows; ++k)
+          if (mask.attends(r, k)) s = mix(s, toks[k]);
+        picks[static_cast<size_t>(r)] = pick_of(s);
+      }
+      pos[slot] += mask.rows;
+    }
+    void accept_tree_path(int slot, const int *path, int n) {
+      (void)path;
+      pos[slot] = std::max<int64_t>(0, pos[slot] - (static_cast<int64_t>(picks.size()) - n));
+    }
+    void logits(int rows, std::vector<float> &out) {
+      ++full_logits_calls;
+      out.assign(static_cast<size_t>(rows) * kVocab, -2.0f);
+      for (int r = 0; r < rows && r < static_cast<int>(picks.size()); ++r) {
+        const int32_t pk = picks[static_cast<size_t>(r)];
+        out[static_cast<size_t>(r) * kVocab + pk] = 4.0f;
+        out[static_cast<size_t>(r) * kVocab + (pk % (kVocab - 1)) + 1] = 3.2f;
+        out[static_cast<size_t>(r) * kVocab + ((pk + 5) % (kVocab - 1)) + 1] = 2.6f;
+      }
+    }
+    int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+      ++cand_calls;
+      const int cn = std::min(kVocab, std::max(16, T * 16));
+      std::vector<float> full;
+      // Populate top-cn candidates matching logits() without incrementing full_logits_calls.
+      full.assign(static_cast<size_t>(rows) * kVocab, -2.0f);
+      for (int r = 0; r < rows && r < static_cast<int>(picks.size()); ++r) {
+        const int32_t pk = picks[static_cast<size_t>(r)];
+        full[static_cast<size_t>(r) * kVocab + pk] = 4.0f;
+        full[static_cast<size_t>(r) * kVocab + (pk % (kVocab - 1)) + 1] = 3.2f;
+        full[static_cast<size_t>(r) * kVocab + ((pk + 5) % (kVocab - 1)) + 1] = 2.6f;
+      }
+      ids.resize(static_cast<size_t>(rows) * static_cast<size_t>(cn));
+      vals.resize(ids.size());
+      for (int r = 0; r < rows; ++r) {
+        std::vector<std::pair<float, int32_t>> row;
+        row.reserve(kVocab);
+        for (int v = 0; v < kVocab; ++v) row.push_back({full[static_cast<size_t>(r) * kVocab + v], v});
+        std::partial_sort(row.begin(), row.begin() + cn, row.end(),
+                          [](const auto &a, const auto &b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        for (int i = 0; i < cn; ++i) {
+          ids[static_cast<size_t>(r) * static_cast<size_t>(cn) + i] = row[static_cast<size_t>(i)].second;
+          vals[static_cast<size_t>(r) * static_cast<size_t>(cn) + i] = row[static_cast<size_t>(i)].first;
+        }
+      }
+      return cn;
+    }
+  };
+
+  CandsModel64 cm;
+  d::StepAdapter<CandsModel64> a(cm, 128, {.tree = 64, .tree_seqs = 1, .varlen = 1, .coarse_buckets = 1});
+  expect(a.cand_tiles() == 32 && a.step_rows_at(1) == 64 && a.seg_rows_max() == 64,
+         "P7-B StepAdapter: exposes cand_tiles=32 and R=64 EcoSpec native tree capacity");
+
+  a.begin(0);
+  a.draft_sampling(0, 0x123456789ull, 42ull, 1.0f / 0.7f);
+  const auto &tls_sp = d::spark::active_slot_sample_params()[0];
+  expect(cm.last_samp_slot == 0 && cm.last_samp_key == 0x123456789ull && cm.last_samp_pos == 42ull &&
+             std::fabs(cm.last_samp_inv_t - (1.0f / 0.7f)) < 1e-6f && tls_sp.seed == 0x123456789ull &&
+             tls_sp.pos == 42ull && std::fabs(tls_sp.inv_temp - (1.0f / 0.7f)) < 1e-6f,
+         "P7-B StepAdapter: draft_sampling forwards coupled Gumbel params to DSparkGpu TLS bridge and model");
+
+  // Candidate-tile logits_cands through StepAdapter avoids full-vocab logits() completely.
+  const auto pr = prompt_of(9, 12);
+  a.prefill(0, pr.data(), static_cast<int>(pr.size()), -1);
+  const int32_t first = a.prefill_pick();
+  const int32_t chain[3] = {first, (first % (kVocab - 1)) + 1, ((first + 1) % (kVocab - 1)) + 1};
+  a.set_sampling(0, {.temperature = 1.0f, .top_k = 16, .top_p = 0.95f, .seed = 0xfeedull});
+  std::vector<std::vector<std::pair<int32_t, float>>> q_sparse(3);
+  for (int r = 0; r < 3; ++r) {
+    q_sparse[static_cast<size_t>(r)] = {{chain[std::min(r + 1, 2)], 0.55f}, {first, 0.25f}, {1, 0.20f}};
+  }
+  const int fl0 = cm.full_logits_calls;
+  const auto rej_cands = a.verify_rejection_cands({0, chain, 3, nullptr}, 16, q_sparse, 12);
+  a.accept({{static_cast<int>(rej_cands.path.size()), rej_cands.emitted.data(), 0, nullptr}});
+  expect(cm.cand_calls > 0 && cm.full_logits_calls == fl0 && !rej_cands.emitted.empty() &&
+             rej_cands.emitted[0] >= 0 && rej_cands.emitted[0] < kVocab,
+         "P7-B StepAdapter: verify_rejection_cands runs exact stochastic rejection with zero full-vocab logits copy");
+
+  // Full BatchEngine sampled run (T=1.0, top_k=16) uses logits_cands exclusively during decode.
+  CandsModel64 em;
+  d::StepAdapter<CandsModel64> ea(em, 128, {.varlen = 1, .coarse_buckets = 1});
+  core::BatchEngine engine(ea, batch_config());
+  Collect sink;
+  core::SamplingParams sp;
+  sp.temperature = 1.0f;
+  sp.top_k = 16;
+  sp.top_p = 0.95f;
+  sp.has_seed = true;
+  sp.seed = 41;
+  sp.max_tokens = 12;
+  engine.start(&sink);
+  engine.submit(1, prompt_of(11, 16), sp);
+  const bool done = sink.wait(1);
+  engine.stop();
+  expect(done && sink.fin[1] == core::Finish::length && sink.toks[1].size() == 12 &&
+             em.cand_calls > 0 && em.full_logits_calls == 1 && em.errors == 0,
+         "P7-B BatchEngine: T=1.0 top_k=16 decode uses StepAdapter::logits_cands with zero decode full-vocab copy");
+}
+
 }  // namespace
 
 int main() {
@@ -1535,6 +1656,7 @@ int main() {
     exchange();
     p5e_moe_nnls_and_multi_slot_alloc();
     p5e_batch_window_tail_mask_and_64row();
+    p7b_stochastic_rejection_and_cands();
     engine_host_paths();
     engine_pool_timeout();
     warm_up_pool_timeout();
