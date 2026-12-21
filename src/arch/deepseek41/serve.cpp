@@ -92,6 +92,8 @@ class Backend final : public serve::Backend {
     o_.hot_rank = rank_file(o_.hot_rank, rank_env);  // before check_options: a file that does not exist is refused
     const bool rank_from_env = rank_env != nullptr && rank_env[0] != '\0';
     const ModelOptions mo = model_options(o_);
+    step_graphs_ = mo.step_graphs;
+    gpu_dspark_ = !mo.dspark_path.empty() && (mo.pp2_tp4 || (o_.tp >= 4 && !util::env_is_one("XEN_DS_DSPARK_HOST")));
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, mo.pp2_tp4 ? 8 : o_.tp, o_.card, "deepseek41", false, true, true);  // TP2, TP4 or TP8
     // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
@@ -158,8 +160,10 @@ class Backend final : public serve::Backend {
       spark.coarse_buckets = spark.varlen == 0 ? 0 : -1;
     }
     if (o_.prefix_cache && o_.prefix_cache_gib > 0) m.enable_prefix_cache(o_.prefix_cache_gib);
+    max_tree_nodes_ = spark.tree;
     const auto [chunk, align] = prompt_calls(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts, mo.pp2_tp4);
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk, std::move(spark), align);
+    draft_depth_b1_ = a->draft_depth(1);
     if (m.draft_depth()) {
       const auto &sched = a->schedule();
       const bool win_on = sched.supports_verify_window() && sched.varlen_het();
@@ -260,6 +264,7 @@ class Backend final : public serve::Backend {
     if (m.slots() > 1) waves.push_back(std::vector<core::WarmRequest>(static_cast<size_t>(m.slots()), g));  // the decode step of every slot
     const double ms = warm_up_or_recover(be, m, waves);  // a pool timeout in it: the model recovers, the server goes on
     request_end();
+    if (ms >= 0.0) prewarm_step_graphs(m, text);
     warm_ = false;
     m.reset_hit_stats();  // the totals count the user requests only
     req_n_ = 0;
@@ -349,7 +354,129 @@ class Backend final : public serve::Backend {
     return (model_ && model_->cards() >= 8) ? 25.0 : 35.0;
   }
 
+  void prewarm_step_graphs(Model &m, const std::vector<int32_t> &seed) {
+    if (!step_graphs_ || m.config().layers != 40 || m.capacity() < 1024) return;
+    const bool multi_bound = StepGraphKey::make(1, 0, 1024, 16384, 0, 0).bucket() !=
+                             StepGraphKey::make(1, 0, 4096, 16384, 0, 0).bucket();
+    const bool resident = m.load_stats().cold_experts == 0;
+    const bool tree_on = m.tree_enabled() && gpu_dspark_ && m.draft_depth() > 0;
+    const auto lin_rows = spark::prewarm_linear_rows(draft_depth_b1_, tree_on, max_tree_nodes_, m.step_rows_cap());
+    const auto tree_rows = spark::prewarm_tree_rows(tree_on, max_tree_nodes_, m.step_rows_cap());
+    const auto bounds = spark::prewarm_csa_bounds(m.capacity(), resident, multi_bound);
+    if (bounds.empty() || (lin_rows.empty() && tree_rows.empty())) return;
+
+    int max_r = 1;
+    for (int r : lin_rows) max_r = std::max(max_r, r);
+    for (int r : tree_rows) max_r = std::max(max_r, r);
+    const int64_t vocab = m.config().vocab;
+    std::vector<int32_t> unit;
+    unit.reserve(seed.empty() ? 1u : seed.size());
+    for (int32_t t : seed)
+      if (t >= 0 && t < vocab) unit.push_back(t);
+    if (unit.empty()) unit.push_back(1 < vocab ? 1 : 0);
+
+    const bool kv_shared = m.kv_fork_shares() || m.kv_pool_tokens() > 0;
+    struct Cleanup {
+      Model &model;
+      bool shared;
+      std::mutex &pf_mu;
+      int &pf_calls;
+      double &pf_total;
+      ~Cleanup() {
+        try {
+          model.begin_sequence(0);
+          if (shared) model.kv_release(0);
+        } catch (...) {
+        }
+        spark::active_slot_sample_params()[0] = {};
+        std::lock_guard<std::mutex> lk(pf_mu);
+        const auto &gs = model.group_stats();
+        pf_calls = gs.calls;
+        pf_total = gs.total_ms;
+      }
+    } cleanup{m, kv_shared, pf_ema_mu_, last_pf_calls_, last_pf_total_ms_};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed_ms = [&] {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    constexpr double kBudgetMs = 2600.0;
+    int recorded = 0;
+    std::string warmed_bounds;
+    double pf_ms_per_tok = 0.0;
+    const int pf_chunk = std::max(1, adapter_->prefill_chunk());
+    std::vector<int32_t> prompt_buf;
+    std::vector<int32_t> step_toks(static_cast<size_t>(max_r));
+    for (int i = 0; i < max_r; ++i) step_toks[static_cast<size_t>(i)] = unit[static_cast<size_t>(i) % unit.size()];
+
+    try {
+      spark::active_slot_sample_params()[0] = {};
+      m.begin_sequence(0);
+      int64_t cur_pos = 0;
+      for (const int64_t bound : bounds) {
+        const int64_t target_pos = spark::prewarm_prompt_len_for_bound(bound, max_r, m.capacity());
+        if (target_pos <= 0 || target_pos + max_r > m.capacity()) continue;
+        if (cur_pos > 0) {
+          const double el = elapsed_ms();
+          const double est_pf = pf_ms_per_tok > 0.0 && target_pos > cur_pos
+                                    ? pf_ms_per_tok * static_cast<double>(target_pos - cur_pos)
+                                    : 0.0;
+          if (el + est_pf >= kBudgetMs) break;
+        }
+        if (kv_shared && !m.kv_reserve(0, target_pos + max_r)) break;
+        if (target_pos > cur_pos) {
+          const int64_t delta = target_pos - cur_pos;
+          const auto pf0 = std::chrono::steady_clock::now();
+          int64_t rem = delta;
+          while (rem > 0) {
+            const int take = static_cast<int>(std::min<int64_t>(rem, pf_chunk));
+            if (static_cast<int>(prompt_buf.size()) < take) {
+              prompt_buf.resize(static_cast<size_t>(take));
+              for (int i = 0; i < take; ++i)
+                prompt_buf[static_cast<size_t>(i)] = unit[static_cast<size_t>(i) % unit.size()];
+            }
+            m.prompt(prompt_buf.data(), take, false, {}, 0);
+            rem -= take;
+          }
+          const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
+          if (delta >= 512 && pf_ms > 0.0) pf_ms_per_tok = pf_ms / static_cast<double>(delta);
+          cur_pos = m.position(0);
+        }
+        for (const int r : lin_rows) {
+          if (elapsed_ms() >= kBudgetMs && recorded > 0) break;
+          m.begin_verify();
+          m.step(step_toks.data(), r, 0);
+          if (m.step_recorded()) ++recorded;
+          m.discard_suffix(r, 0);
+        }
+        for (const int r : tree_rows) {
+          if (elapsed_ms() >= kBudgetMs && recorded > 0) break;
+          const NativeTreeMask mask = spark::prewarm_tree_mask(r);
+          m.begin_verify();
+          m.verify_tree_mask(0, step_toks.data(), mask);
+          if (m.step_recorded()) ++recorded;
+          const int root_path[1] = {0};
+          m.accept_tree_path(0, root_path, 1);
+          m.discard_suffix(1, 0);
+        }
+        if (!warmed_bounds.empty()) warmed_bounds += ", ";
+        warmed_bounds += std::to_string(bound);
+      }
+      std::fprintf(stderr,
+                   "server: StepGraph pre-warm recorded %d graph(s) in %.0f ms (bounds [%s], %zu linear + %zu tree buckets, multi-bound %s)\n",
+                   recorded, elapsed_ms(), warmed_bounds.c_str(), lin_rows.size(), tree_rows.size(),
+                   multi_bound ? "on" : "off");
+    } catch (const std::exception &e) {
+      m.recover_after_pool_timeout(kRecoverWaitMs);
+      std::fprintf(stderr, "server: StepGraph pre-warm skipped after error (%s); server continues\n", e.what());
+    }
+  }
+
   serve::Options o_;
+  bool step_graphs_ = false;
+  bool gpu_dspark_ = false;
+  int draft_depth_b1_ = 0;
+  int max_tree_nodes_ = 0;
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<Model> model_;

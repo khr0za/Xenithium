@@ -2471,6 +2471,183 @@ static void check_p14a_dynaspec_calibrated() {
             << ", cap2=" << st_cap2 << "), bit-exact greedy (" << emitted_all.size() << " tokens)\n";
 }
 
+// Verify P15-A: Screened DSpark LM head (TP8->TP4 lm2 merge bit-exactness, tile/row budgets,
+// 2-bit screen + rescore beam parity, greedy order round-trip, 4-way beam_merge sub-reduction)
+// and startup StepGraph pre-warm planners.
+static void check_p15a_dspark_screen_and_prewarm() {
+  namespace sp = xenithium::arch::deepseek41::spark;
+  namespace k = xenithium::kernels;
+  namespace d = xenithium::arch::deepseek41;
+
+  // 1. TP8 -> TP4 DenseKind::i2 shard merge matches full-matrix quantize_i2_groups + pack_dense_i2 bit-for-bit.
+  constexpr int n0 = 32, full_n = 2 * n0, kk = 256;
+  std::mt19937 rng(20261501);
+  std::normal_distribution<float> nd(0.f, 0.35f);
+  std::vector<uint16_t> w_full(static_cast<size_t>(full_n) * kk);
+  for (auto &v : w_full) v = k::bf16_bits(nd(rng));
+
+  std::vector<uint8_t> q_full(static_cast<size_t>(full_n) * kk), p_full(k::dense_i2_bytes(full_n, kk));
+  std::vector<float> s_full(static_cast<size_t>(kk / 128) * full_n);
+  k::quantize_i2_groups(w_full.data(), full_n, kk, q_full.data(), s_full.data());
+  k::pack_dense_i2(q_full.data(), full_n, kk, p_full.data());
+
+  std::vector<uint8_t> q0(static_cast<size_t>(n0) * kk), p0(k::dense_i2_bytes(n0, kk));
+  std::vector<uint8_t> q1(static_cast<size_t>(n0) * kk), p1(k::dense_i2_bytes(n0, kk));
+  std::vector<float> s0(static_cast<size_t>(kk / 128) * n0), s1(static_cast<size_t>(kk / 128) * n0);
+  k::quantize_i2_groups(w_full.data(), n0, kk, q0.data(), s0.data());
+  k::pack_dense_i2(q0.data(), n0, kk, p0.data());
+  k::quantize_i2_groups(w_full.data() + static_cast<size_t>(n0) * kk, n0, kk, q1.data(), s1.data());
+  k::pack_dense_i2(q1.data(), n0, kk, p1.data());
+
+  std::vector<uint8_t> p_merged;
+  std::vector<float> s_merged;
+  sp::merge_lm_i2_shards_host(p0.data(), s0.data(), p1.data(), s1.data(), n0, kk, p_merged, s_merged);
+  if (p_merged != p_full || s_merged != s_full)
+    throw std::runtime_error("P15-A: merged TP8->TP4 lm2 codes or scales differ from full TP4 pack");
+
+  // 2. DSpark LM screen tile and row-cap budgets across TP4, PP2, and EP2.
+  if (sp::dspark_lm_screen_tiles(32, 8, 0, true) != 32 || sp::dspark_lm_screen_tiles(32, 8, 64, true) != 32 ||
+      sp::dspark_lm_screen_tiles(16, 8, 0, true) != 16 || sp::dspark_lm_screen_tiles(4, 8, 0, true) != 8 ||
+      sp::dspark_lm_screen_tiles(0, 8, 64, true) != 0)
+    throw std::runtime_error("P15-A: EP2 lm2 screen tile budget mismatch");
+  if (sp::dspark_lm_screen_tiles(32, 8, 0, false) != 64 || sp::dspark_lm_screen_tiles(32, 4, 0, false) != 64 ||
+      sp::dspark_lm_screen_tiles(16, 8, 0, false) != 32 || sp::dspark_lm_screen_tiles(16, 8, 64, false) != 64 ||
+      sp::dspark_lm_screen_tiles(0, 8, 64, false) != 0)
+    throw std::runtime_error("P15-A: TP4 lm2 screen tile budget mismatch");
+  if (sp::dspark_lm_screen_max_rows(false, false, 32) != 16 ||
+      sp::dspark_lm_screen_max_rows(true, false, 32) != 32 ||
+      sp::dspark_lm_screen_max_rows(false, true, 32) != 32)
+    throw std::runtime_error("P15-A: lm2 screen max_rows budget mismatch");
+
+  // 3. 2-bit screen + exact rescore preserves greedy Markov beam tree identically on peaked logits.
+  constexpr int vocab = 512, hidden = 128, depth = 4;
+  std::vector<uint16_t> lm_bf16(static_cast<size_t>(vocab) * hidden);
+  for (auto &v : lm_bf16) v = k::bf16_bits(nd(rng) * 0.25f);
+  std::vector<float> x_in(static_cast<size_t>(depth) * hidden);
+  for (auto &v : x_in) v = nd(rng);
+  const std::array<int32_t, depth> winners = {37, 193, 321, 467};
+  for (int r = 0; r < depth; ++r) {
+    const int tok = winners[static_cast<size_t>(r)];
+    for (int j = 0; j < hidden; ++j)
+      lm_bf16[static_cast<size_t>(tok) * hidden + j] = k::bf16_bits(x_in[static_cast<size_t>(r) * hidden + j] * 1.4f);
+  }
+  std::vector<uint8_t> lm_q2(static_cast<size_t>(vocab) * hidden);
+  std::vector<float> lm_s2(static_cast<size_t>(hidden / 128) * vocab);
+  k::quantize_i2_groups(lm_bf16.data(), vocab, hidden, lm_q2.data(), lm_s2.data());
+  std::vector<double> y_i2_d(static_cast<size_t>(depth) * vocab), y_exact_d(static_cast<size_t>(depth) * vocab);
+  k::dense_ref_i2(x_in.data(), lm_q2.data(), lm_s2.data(), depth, vocab, hidden, y_i2_d.data());
+  k::dense_ref_bf16(x_in.data(), lm_bf16.data(), depth, vocab, hidden, y_exact_d.data());
+  std::vector<float> y_i2(y_i2_d.size()), y_exact(y_exact_d.size()), y_screened(y_exact_d.size(), -1e30f);
+  for (size_t i = 0; i < y_exact.size(); ++i) {
+    y_i2[i] = static_cast<float>(y_i2_d[i]);
+    y_exact[i] = static_cast<float>(y_exact_d[i]);
+  }
+  constexpr int screen_t = 16;
+  std::vector<int32_t> sel(screen_t);
+  for (int r = 0; r < depth; ++r) {
+    sp::prefilter_markov_tiles_ref(y_i2.data() + static_cast<size_t>(r) * vocab, vocab, screen_t, sel.data());
+    for (int ti = 0; ti < screen_t; ++ti) {
+      const int col0 = sel[static_cast<size_t>(ti)] * 16;
+      for (int lane = 0; lane < 16; ++lane)
+        y_screened[static_cast<size_t>(r) * vocab + col0 + lane] = y_exact[static_cast<size_t>(r) * vocab + col0 + lane];
+    }
+  }
+  std::vector<uint16_t> w1(static_cast<size_t>(vocab) * sp::markov_width, k::bf16_bits(0.f));
+  std::vector<uint16_t> w2_bf16(static_cast<size_t>(vocab) * sp::markov_width, k::bf16_bits(0.f));
+  for (int i = 0; i < vocab; ++i) {
+    w1[static_cast<size_t>(i) * sp::markov_width + (i % 16)] = k::bf16_bits(0.25f);
+    w2_bf16[static_cast<size_t>(i) * sp::markov_width + (i % 16)] = k::bf16_bits(0.25f);
+  }
+  std::vector<int8_t> w2_i8;
+  std::vector<float> w2_sc;
+  sp::quantize_pack_markov_w2(w2_bf16.data(), vocab, w2_i8, w2_sc);
+  sp::MarkovBeamTree tree_full{}, tree_scr{};
+  std::vector<int32_t> ids_full, ids_scr;
+  sp::markov_beam_expand_ref(5, depth, vocab, w1.data(), w2_i8.data(), w2_sc.data(), y_exact.data(), 0, 8, {},
+                             tree_full, &ids_full);
+  sp::markov_beam_expand_ref(5, depth, vocab, w1.data(), w2_i8.data(), w2_sc.data(), y_screened.data(), screen_t, 8,
+                             {}, tree_scr, &ids_scr);
+  if (ids_full != ids_scr || tree_full.count != tree_scr.count)
+    throw std::runtime_error("P15-A: screened DSpark LM head diverged from full LM head on peaked greedy beam");
+  for (int i = 0; i < tree_full.count; ++i)
+    if (tree_full.ids[i] != tree_scr.ids[i] || tree_full.parent[i] != tree_scr.parent[i])
+      throw std::runtime_error("P15-A: screened beam tree node mismatch");
+
+  // 4. Greedy beam_pack_tile order round-trip and 4-way beam_merge sub-reduction parity.
+  const std::array<float, 10> probes = {
+      -std::numeric_limits<float>::infinity(), -1234.5f, -1e-20f, -0.0f, 0.0f,
+      1e-30f, 0.5f, 17.25f, 1e20f, std::numeric_limits<float>::infinity()};
+  for (float v : probes) {
+    const float rt = sp::markov_score_from_order(sp::markov_order_f32(v));
+    if (v == 0.f) {
+      if (!(rt == 0.f && !std::signbit(rt))) throw std::runtime_error("P15-A: signed-zero order round-trip failed");
+    } else if (std::bit_cast<uint32_t>(rt) != std::bit_cast<uint32_t>(v)) {
+      throw std::runtime_error("P15-A: greedy order_scores -> markov_score_from_order bit mismatch");
+    }
+  }
+  const float nan_rt = sp::markov_score_from_order(sp::markov_order_f32(std::numeric_limits<float>::quiet_NaN()));
+  if (!std::isinf(nan_rt) || nan_rt > 0.f)
+    throw std::runtime_error("P15-A: NaN order round-trip did not map to -INFINITY");
+
+  // Compare sequential vs 4-way strided beam_merge over 64 tiles.
+  std::vector<float> tile_max(64), tile_sum(64);
+  for (int l = 0; l < 64; ++l) {
+    tile_max[static_cast<size_t>(l)] = -4.f + 0.15f * static_cast<float>((l * 19) % 64);
+    tile_sum[static_cast<size_t>(l)] = 1.f + 0.05f * static_cast<float>((l * 7) % 16);
+  }
+  float seq_m = -std::numeric_limits<float>::infinity(), seq_s = 0.f;
+  for (int l = 0; l < 64; ++l) sp::beam_combine_lse_host(seq_m, seq_s, tile_max[l], tile_sum[l]);
+  float par_m = -std::numeric_limits<float>::infinity(), par_s = 0.f;
+  for (int sub = 0; sub < 4; ++sub) {
+    float sm = -std::numeric_limits<float>::infinity(), ss = 0.f;
+    for (int l = sub; l < 64; l += 4) sp::beam_combine_lse_host(sm, ss, tile_max[l], tile_sum[l]);
+    sp::beam_combine_lse_host(par_m, par_s, sm, ss);
+  }
+  if (seq_m != par_m || std::abs(seq_s - par_s) > 1e-4f * seq_s)
+    throw std::runtime_error("P15-A: 4-way beam_merge LSE reduction diverged from sequential");
+
+  // 5. Startup StepGraph pre-warm planners (bare, linear, beam8, beam16, single-bound vs multi-bound, cold vs resident).
+  const auto bare_lin = sp::prewarm_linear_rows(0, false, 0, 32);
+  const auto bare_tree = sp::prewarm_tree_rows(false, 0, 32);
+  if (bare_lin != std::vector<int>({1}) || !bare_tree.empty())
+    throw std::runtime_error("P15-A: bare pre-warm row plan mismatch");
+  const auto lin3_rows = sp::prewarm_linear_rows(3, false, 0, 32);
+  if (lin3_rows != std::vector<int>({1, 2, 3, 4}))
+    throw std::runtime_error("P15-A: lin3 pre-warm row plan mismatch");
+  const auto b8_lin = sp::prewarm_linear_rows(5, true, 8, 32);
+  const auto b8_tree = sp::prewarm_tree_rows(true, 8, 32);
+  if (b8_lin != std::vector<int>({1, 2, 4, 6, 8}) || b8_tree != std::vector<int>({4, 6, 8}))
+    throw std::runtime_error("P15-A: beam8 pre-warm row plan mismatch");
+  const auto b16_tree = sp::prewarm_tree_rows(true, 16, 32);
+  if (b16_tree != std::vector<int>({4, 6, 8, 12, 16}))
+    throw std::runtime_error("P15-A: beam16 pre-warm row plan mismatch");
+  if (sp::prewarm_csa_bounds(16384, true, true) != std::vector<int64_t>({1024, 4096, 16384}) ||
+      sp::prewarm_csa_bounds(16384, false, true) != std::vector<int64_t>({1024, 4096}) ||
+      sp::prewarm_csa_bounds(16384, true, false) != std::vector<int64_t>({4096}) ||
+      sp::prewarm_csa_bounds(2048, true, false) != std::vector<int64_t>({1024}))
+    throw std::runtime_error("P15-A: CSA bound pre-warm plan mismatch");
+
+  for (int64_t bound : {int64_t(1024), int64_t(4096), int64_t(16384)}) {
+    const int64_t pos0 = sp::prewarm_prompt_len_for_bound(bound, 16, 16384);
+    for (int r : {1, 2, 4, 6, 8, 12, 16}) {
+      const auto lk = d::StepGraphKey::make(r, 0, pos0 + r, 16384, 0, 0);
+      if (lk.bound != bound) throw std::runtime_error("P15-A: prewarm_prompt_len_for_bound missed target CSA bound");
+    }
+  }
+  for (int r : b16_tree) {
+    const auto mask = sp::prewarm_tree_mask(r);
+    if (mask.rows != r || mask.is_chain() || mask.max_depth < 1 || mask.max_depth >= r)
+      throw std::runtime_error("P15-A: invalid prewarm_tree_mask");
+    const auto nk = d::StepGraphKey::make_native_tree(r, 2049 + mask.max_depth + 1, 16384, 0, 0);
+    const auto lk = d::StepGraphKey::make(r, 0, 2049 + r, 16384, 0, 0);
+    if (nk.bound != 4096 || nk.bucket() == lk.bucket())
+      throw std::runtime_error("P15-A: prewarm_tree_mask did not hit distinct native_tree StepGraph bucket");
+  }
+
+  std::cout << "DSpark P15-A: lm2 TP8->TP4 merge bit-exact, screened beam parity exact, "
+            << "4-way beam_merge parity ok, StepGraph pre-warm plans verified\n";
+}
+
 int main(int argc, char **argv) try {
   check_attention();
   check_markov_key();
@@ -2487,6 +2664,7 @@ int main(int argc, char **argv) try {
   check_p7b_ecospec_async_early_exit();
   check_p12a_beam16_turbo();
   check_p14a_dynaspec_calibrated();
+  check_p15a_dspark_screen_and_prewarm();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
