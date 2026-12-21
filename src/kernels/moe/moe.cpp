@@ -2795,7 +2795,8 @@ sycl::event shared_gate_up_launch(sycl::queue &q, const MoeShape &s, int rows, i
   // PQ groups and the shared expert only read x. The next launch
   // consumes the PQ records, before shared down reuses that scratch.
   const int blocks = H / iqk::kQK;
-  const int pq_groups = pq ? (rows * blocks + 2 * KS - 1) / (2 * KS) : 0;
+  // Two 32-row windows split the PQ blocks, so each block is written once.
+  const int pq_groups = pq ? (rows * blocks + n_win * 2 * KS - 1) / (n_win * 2 * KS) : 0;
   return q.parallel_for<SharedGateUpK<KS, NB, kR, STREAM>>(
       sycl::nd_range<2>({static_cast<size_t>(n_win), static_cast<size_t>(pq_groups + s_n) * (2 * KS)}, {1, static_cast<size_t>(2 * KS)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
@@ -2804,7 +2805,7 @@ sycl::event shared_gate_up_launch(sycl::queue &q, const MoeShape &s, int rows, i
         const int group = static_cast<int>(it.get_group(1));
         const int lid = static_cast<int>(it.get_local_id(1));
         if (group < pq_groups) {
-          const int i = group * (2 * KS) + lid;
+          const int i = (win * pq_groups + group) * (2 * KS) + lid;
           if (i < rows * blocks) quant_x_block<false>(x, pq, H, i / blocks, i % blocks);
           return;
         }
@@ -4081,7 +4082,9 @@ template <typename DEC, int NB, bool GU, bool RANKED, bool FUSE_SWIGLU, bool PAI
 sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, const WideShared &sh = {}) {
   constexpr bool direct = !RANKED && FUSE_SWIGLU;
   static_assert(!PAIRED || (direct && iqk::iq_paired_type(DEC::kType)));
-  constexpr bool sparse = direct && iqk::kStreamIq<DEC>;
+  // Ranked steps (33 to 64 rows) spread their picks over more experts, so
+  // most experts serve one or two rows. They use the same sparse decode.
+  constexpr bool sparse = FUSE_SWIGLU && iqk::kStreamIq<DEC>;
   constexpr int R_ONE = GU ? 8 : (NB == 2 ? 4 : 2);
   constexpr int LK = iqk::iq_lookup_mode<DEC, GU>(), SG = 2;
   constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
@@ -4246,7 +4249,8 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
               else wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, gu_col, kTab, !direct || p0 + MR < n);
             } else {
               if constexpr (FUSE_SWIGLU) {
-                down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, sparse || PAIRED>(
+                // Ranked steps have no launch that publishes K32 records.
+                down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, (direct && sparse) || PAIRED>(
                     a.h, a.HW, a.inter_c, a.hoff, a.clamp, dst_e, live_mr, lid, kDnItems);
               }
               const int wg_tile0 = tg * tiles_per_task;
@@ -4819,8 +4823,13 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
   const int live = std::min(rows * s.topk, s.per_card());  // the route lists no more slots than the card has experts
   if (s.iq) {
     if constexpr (kM == kStepRows64) {
-      iq_wide::wide_iq_gate_up<kStepRows64>(q, s, rows, x, w, sc, live);
-      e.gate_up = dispatch_shared_gate_up(q, s, rows, kStepRows64, x, w, sc, gu_ksplit);
+      // The shared expert launch also quantizes x, as in decode_shape. IQ4_XS
+      // needs interleaved records. Stamps and profiling need separate launches.
+      const bool pair_shared = iq_wide::can_fuse_swiglu_down(s, w.iq) && sc.partial && !sc.stamps && gu_ksplit <= 0 &&
+                               w.iq.gu != IqType::iq4_xs && util::env_unless_zero("XEN_IQ_PREQ") &&
+                               !q.has_property<sycl::property::queue::enable_profiling>();
+      e.gate_up = iq_wide::wide_iq_gate_up<kStepRows64>(q, s, rows, x, w, sc, live, pair_shared);
+      if (!pair_shared) e.gate_up = dispatch_shared_gate_up(q, s, rows, kStepRows64, x, w, sc, gu_ksplit);
       stamp_part(q, sc, 2);
       iq_wide::wide_iq_down<kStepRows64>(q, s, rows, w, sc, live);
       e.down = dispatch_shared_down(q, s, rows, kStepRows64, w, sc, dn_ksplit);
