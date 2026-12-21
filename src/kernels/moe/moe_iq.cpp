@@ -65,27 +65,6 @@ constexpr int kIqDnItems = 32;  // down: work-items of a work-group (groups x k 
 // The written order is the one the fast build gave the 1-row kernel and the 4-row pass (iq2_xxs gate_up), so their
 // bits stay. tests/test_moe_iq.cpp, "Passes by live row count", compares the bits on a card.
 
-// acc [MR][R][8] (per 32-group partial sums) += block b of weight row r against the pass's MR activation rows.
-template <typename DEC, int NB, int R, int MR>
-inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, simd<int32_t, MR * NB * 64> &aq, simd<float, MR * NB * 8> &ad, int r,
-                   int b, simd<float, MR * R * 8> &acc) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-  for (int m = 0; m < MR; ++m) {
-    const simd<int32_t, 64> a = aq.template select<64, 1>((m * NB + b) * 64);
-    simd<int32_t, 64> p = esimd::dp4a<int32_t, int32_t, int32_t, int32_t, 64>(simd<int32_t, 64>(0), w, a);
-    simd<int32_t, 32> p2 = p.template select<32, 2>(0) + p.template select<32, 2>(1);
-    simd<int32_t, 16> p4 = p2.template select<16, 2>(0) + p2.template select<16, 2>(1);
-    simd<float, 8> dy = ad.template select<8, 1>((m * NB + b) * 8);
-    if constexpr (DEC::NS == 16) {
-      simd<float, 16> t = simd<float, 16>(p4) * (sc * dy.template replicate_vs_w_hs<8, 1, 2, 0>(0));
-      acc.template select<8, 1>((m * R + r) * 8) += t.template select<8, 2>(0) + t.template select<8, 2>(1);
-    } else {
-      const simd<int32_t, 8> p8 = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
-      acc.template select<8, 1>((m * R + r) * 8) += simd<float, 8>(p8) * (sc * dy);
-    }
-  }
-}
-
 // A decoder with mins() (q4_k): a weight is scale x code - min, so a 32-group's dot is scale x (codes . a) - min x sum(a).
 template <typename DEC>
 constexpr bool kIqMin = std::is_same_v<DEC, DecQ4k>;
@@ -396,10 +375,6 @@ inline void iq_gu_store(const IqGuArgs &a, simd<float, PR * R> sums, const size_
 // Keep the weight tile in registers across passes for the small decoders.
 // For IQ3, Q3_K and MXFP4 a fully unrolled tile can have 32 independent
 // decodes in flight. Keep just the address across passes in those kernels.
-template <typename DEC>
-constexpr bool kStreamIq = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::iq3_s ||
-                           DEC::kType == IqType::q3_k || DEC::kType == IqType::mxfp4;
-
 template <typename DEC, int NB, int R>
 struct IqRawTile {
   simd<uint32_t, (NB * DEC::BX + 3) / 4> row[R];
@@ -527,7 +502,20 @@ inline simd<float, PR * R> iq_stream_rows(const Args &a, const uint8_t *wp, IqCt
 
 template <typename DEC, int LK, int SG, int NB, int R, int PR, bool PQ, typename Args, typename Tile, typename Index>
 inline simd<float, PR * R> iq_tile_sums(const Args &a, Tile &tile, IqCtx &ctx, const Index (&src)[PR], int s) SYCL_ESIMD_FUNCTION {
-  if constexpr (kStreamIq<DEC>) {
+  if constexpr (kStreamIq<DEC> && DEC::kType != IqType::mxfp4 && std::is_same_v<Args, IqGuArgs> && PQ && PR == 4 && R == 16) {
+    // The 16-column PQ tile can spill at 128 GRFs. Reuse the four
+    // activation rows across eight columns at a time, then join the
+    // results for the original SLM store. Each column keeps its K order.
+    simd<float, PR * R> sums;
+#pragma nounroll
+    for (int col = 0; col < R; col += 8) {
+      auto part = iq_stream_rows<DEC, LK, SG, NB, 8, PR, PQ>(a, tile + col * a.row_bytes, ctx, src, s);
+#pragma unroll
+      for (int m = 0; m < PR; ++m)
+        sums.template select<8, 1>(m * R + col) = part.template select<8, 1>(m * 8);
+    }
+    return sums;
+  } else if constexpr (kStreamIq<DEC>) {
     return iq_stream_rows<DEC, LK, SG, NB, R, PR, PQ>(a, tile, ctx, src, s);
   } else {
     simd<int32_t, PR * NB * 64> aq;
