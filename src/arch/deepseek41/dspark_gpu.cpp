@@ -179,7 +179,6 @@ void route(sycl::queue &q, int rows, const bf16 *x, const float *router, const f
     float top_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
     int top_id[3] = {128, 128, 128};
     float top_pr[3] = {0.f, 0.f, 0.f};
-    auto better = [](float s1, int i1, float s2, int i2) { return s1 > s2 || (s1 == s2 && i1 < i2); };
     for (int b = 0; b < 8; ++b) {
       const es::simd<float, 16> pv = es::slm_block_load<float, 16>(kProbSlm + static_cast<uint32_t>(b * 64));
       es::simd<float, 16> sc = pv + es::block_load<float, 16>(bias + b * 16);
@@ -198,12 +197,12 @@ void route(sycl::queue &q, int rows, const bf16 *x, const float *router, const f
         sel.merge(pv, hit);
         const float wp = es::reduce<float>(sel, std::plus<>());
         sc.merge(-INFINITY, hit);
-        if (better(mx, wi, top_sc[2], top_id[2])) {
+        if (mx > top_sc[2] || (mx == top_sc[2] && wi < top_id[2])) {
           float cs = mx, cp = wp;
           int ci = wi;
 #pragma unroll
           for (int j = 0; j < 3; ++j) {
-            if (better(cs, ci, top_sc[j], top_id[j])) {
+            if (cs > top_sc[j] || (cs == top_sc[j] && ci < top_id[j])) {
               const float ts = top_sc[j], tpv = top_pr[j];
               const int ti = top_id[j];
               top_sc[j] = cs;

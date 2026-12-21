@@ -1048,7 +1048,7 @@ inline void score_prefiltered_beam(sycl::queue &q, int r, const int32_t *anchor,
       const es::simd<uint32_t, 16> out = beam_pack_tile<Stochastic>(dot * sc + base_log, gumbel, tok_base, sp);
       es::block_store<uint32_t, 16>(partial + size_t(l) * 16, out, es::properties{es::alignment<16>});
     } else {
-      const es::simd<float, markov_beam_width * 16> dot = dot_tile_i8<markov_beam_width>(w2 + markov_i8_tile(t), 0u);
+      es::simd<float, markov_beam_width * 16> dot = dot_tile_i8<markov_beam_width>(w2 + markov_i8_tile(t), 0u);
 #pragma unroll
       for (int m = 0; m < markov_beam_width; ++m) {
         if (m < active) {
@@ -1117,7 +1117,7 @@ inline void score_full_beam(sycl::queue &q, int r, const int32_t *anchor, const 
         const es::simd<uint32_t, 16> cur = beam_pack_tile<Stochastic>(dot * sc + base_log, gumbel, tok_base, sp);
         acc[0] = first_tile ? cur : beam_merge_16(acc[0], cur, zero);
       } else {
-        const es::simd<float, markov_beam_width * 16> dot = dot_tile_i8<markov_beam_width>(w2 + markov_i8_tile(t), 0u);
+        es::simd<float, markov_beam_width * 16> dot = dot_tile_i8<markov_beam_width>(w2 + markov_i8_tile(t), 0u);
 #pragma unroll
         for (int m = 0; m < markov_beam_width; ++m) {
           if (m < active) {

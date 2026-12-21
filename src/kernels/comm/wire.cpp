@@ -1262,14 +1262,14 @@ sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float
         // Round both products before the add. Fusing just one product can
         // leave a residual even when opposite codes should cancel exactly.
         const uint32_t r = plan.scale_index(static_cast<uint32_t>(at));
-        const float scale = [&]() SYCL_ESIMD_FUNCTION {
+        const float scale = [&]() SYCL_ESIMD_FUNCTION -> float {
           if constexpr (Local) {
             constexpr auto props = esimd::properties{esimd::alignment<4>};
-            return esimd::block_load<float, 1>(plan.scales(payload) + r, props)[0];
+            return static_cast<float>(esimd::block_load<float, 1>(plan.scales(payload) + r, props)[0]);
           } else {
             constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                                      esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
-            return esimd::block_load<float, 1>(plan.scales(payload) + r, props)[0];
+            return static_cast<float>(esimd::block_load<float, 1>(plan.scales(payload) + r, props)[0]);
           }
         }();
         auto words = [&]() SYCL_ESIMD_FUNCTION {
@@ -1387,14 +1387,14 @@ sycl::event oct_dma_wait_add_rs_slice(sycl::queue &q, const hop3::Plan &plan, co
     auto decode = [&]<bool Local>(const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
       if constexpr (I8) {
         const uint32_t r = plan.scale_index(static_cast<uint32_t>(local_at));
-        const float scale = [&]() SYCL_ESIMD_FUNCTION {
+        const float scale = [&]() SYCL_ESIMD_FUNCTION -> float {
           if constexpr (Local) {
             constexpr auto props = esimd::properties{esimd::alignment<4>};
-            return esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, props)[0];
+            return static_cast<float>(esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, props)[0]);
           } else {
             constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                                      esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
-            return esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, props)[0];
+            return static_cast<float>(esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, props)[0]);
           }
         }();
         auto words = [&]() SYCL_ESIMD_FUNCTION {
