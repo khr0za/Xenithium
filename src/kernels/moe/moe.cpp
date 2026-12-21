@@ -34,6 +34,8 @@ template <typename DEC>
 class SmallIqGateK;
 template <typename DEC, int NB>
 class SmallIqDownK;
+template <typename DEC, int NB, bool GU>
+class PairedIqK;
 
 class MoeQuadSingleFp32K;
 
@@ -43,9 +45,13 @@ namespace moe_mhc {
 namespace esimd = sycl::ext::intel::esimd;
 using bf16 = moe_bf16;
 
+// Keep the producer, consumer and SLM snapshot on the same wire limit.
+inline constexpr int kDecodeRows = hop3::kWideRsMaxTokens;
+static_assert(kDecodeRows <= kStepRows32 && kDecodeRows <= kPairRows);
+
 inline bool striped_oct(const WireQuad &quad, int rows, int n) {
   return quad.cards == kWireOctMax && quad.dma.on() && n == 5120 && rows >= 2 &&
-         rows <= hop3::kWideRsMaxTokens && quad.dma.n_max == n && hop3::policy().rs &&
+         rows <= kDecodeRows && quad.dma.n_max == n && hop3::policy().rs &&
          (!quad.dma.token_width || quad.dma.token_width == n) && !quad.dma.live_tokens;
 }
 
@@ -71,7 +77,7 @@ sycl::event scatter(sycl::queue &q, const PairWire &pw, const hop3::Plan &p, Inp
   if (p.format != hop3::Format::i8)
     return q.parallel_for(grid, hop3::OctReduceScatterK<M, true, B16, Input>{
         p, qp, slot, stripes, p.n, zero, pw.wait_cycles, pw.error, send, d.sent, nullptr, input});
-  if (hop3::wide_rs_i8_enabled(q))
+  if (p.wide_rs_i8() && hop3::wide_rs_i8_enabled(q))
     return q.parallel_for(grid, hop3::OctReduceScatterI8WideK<M, B16, Input>{
         qp, slot, stripes, p.n, p.rows, zero, pw.wait_cycles, pw.error, send, p.scales(send), p.scratch(d.buf[quad.card]), d.sent, input});
   return q.parallel_for(sycl::nd_range<2>({tokens, stripes}, {1, stripes}), hop3::OctReduceScatterI8K<M, B16, Input>{
@@ -161,9 +167,15 @@ sycl::event finish(sycl::queue &q, const hop3::Plan &plan, const PairWire &pw, c
   constexpr int kQtr = WG / kS;  // 5
   constexpr int kKc = 32;
   static_assert(kKc * kQtr * kChunk == 5120);
-  static_assert(mail::kMailMsgWords == 128 && hop3::kWideRsMaxTokens == 16);
+  static_assert(mail::kMailMsgWords == 128 && kS == 4);
   constexpr int kSub = 8;
-  constexpr int kMaxRows = 16;
+  constexpr int kQuadStripes = 5120 / mail::kMailMsgWords;
+  constexpr int kOctStripes = kQuadStripes / kWireCardsMax;
+  constexpr int kQuadBatch = kSub * kQuadStripes;
+  // TP4 repeats the same 320 items up to four times. TP8 needs at most
+  // 320 items in one pass. Both stay within the single-pass mailbox limit.
+  static_assert(kDecodeRows * kOctStripes <= kQuadBatch && kQuadBatch <= kKc * WG);
+  static_assert(kQuadBatch <= mail::kQuadSplitItems);
   constexpr size_t kRowPartStride = 40 * kNP;
   constexpr size_t kRowSsOff = kKc * kNP;
   const int H = s.hidden, K = s.width(), iters = s.sinkhorn;
@@ -176,11 +188,13 @@ sycl::event finish(sycl::queue &q, const hop3::Plan &plan, const PairWire &pw, c
   constexpr uint32_t kSlmPostHalf = static_cast<uint32_t>(kSub * WG * kChunk * sizeof(bf16)); // 10,240 B
   static_assert(kSlmPostHalf * 2u == kSlmWorkBytes, "MoE mHC double-buffered SLM layout");
   constexpr uint32_t kSlmRnewBase = kSlmPostHalf;
-  constexpr uint32_t kSlmPrevPre = kSlmWorkBytes;                                             // 16 * 16 = 256 B
-  constexpr uint32_t kSlmSsRow = kSlmPrevPre + static_cast<uint32_t>(kMaxRows * 16);         // 8 * 5 * 4 = 160 B (256 B)
-  constexpr uint32_t kSlmFlag = kSlmSsRow + 256u;                                             // 64 B
-  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;                                              // 21,056 B
-  static_assert(kSlmTotal == 21056 && kKc * kQtr * kChunk == 5120);
+  // Only the prev.pre allocation grows. The DPAS tile stays at eight rows.
+  constexpr uint32_t kSlmPrevPre = kSlmWorkBytes;
+  constexpr uint32_t kSlmSsRow = kSlmPrevPre + kDecodeRows * kS * sizeof(float);
+  constexpr uint32_t kSlmFlag = kSlmSsRow + 256u;
+  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;  // 21,056 B at R=16, 21,312 B at R=32
+  static_assert(kSub * kQtr * sizeof(float) <= 256 && kDecodeRows * sizeof(float) <= 256);
+  static_assert(kSlmTotal <= 21312 && kRowSsOff + kKc <= kRowPartStride);
 
   constexpr auto kPubPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                               esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<4>};
@@ -206,17 +220,17 @@ sycl::event finish(sycl::queue &q, const hop3::Plan &plan, const PairWire &pw, c
             }
             esimd::barrier();
             if (!esimd::slm_scalar_load<uint32_t>(kSlmFlag)) return;
-            if (item < rows * 10) {
+            if (item < rows * kOctStripes) {
               const size_t at = static_cast<size_t>(item) * 128;
-              const auto lo = decode<Packed>(plan, card < 4 ? input : remote, item / 10, at, zero);
-              const auto hi = decode<Packed>(plan, card < 4 ? remote : input, item / 10, at, zero);
+              const auto lo = decode<Packed>(plan, card < 4 ? input : remote, item / kOctStripes, at, zero);
+              const auto hi = decode<Packed>(plan, card < 4 ? remote : input, item / kOctStripes, at, zero);
               hop3::gather(plan, qp, at, esimd::simd<bf16, 128>(lo + hi), cycles, error, block);
             }
           } else {
             // At most 320 simultaneous stripes. R=1 uses FP32 hop 1,
             // matching the original MoE quad_sum even in BF16 wire mode.
-            if (item < 320) {
-              for (int tile = item; tile < rows * 40; tile += 320) {
+            if (item < kQuadBatch) {
+              for (int tile = item; tile < rows * kQuadStripes; tile += kQuadBatch) {
                 const size_t offset = static_cast<size_t>(tile) * 128;
                 const size_t at = pair_slot_at(plan.parity, 0, H, 0) + offset;
                 const auto value = esimd::block_load<float, 128>(input + offset);
@@ -399,7 +413,7 @@ sycl::event moe_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const float
                                     const MhcScratch &sc, const float *norm_w, moe_bf16 *x, MhcMix *mix, const MhcMix *prev) {
   namespace esimd = sycl::ext::intel::esimd;
   const bool oct = moe_mhc::striped_oct(wire.quad, rows, n);
-  const bool quad = wire.quad.cards == kWireCardsMax && n == 5120 && rows >= 1 && rows <= hop3::kWideRsMaxTokens;
+  const bool quad = wire.quad.cards == kWireCardsMax && n == 5120 && rows >= 1 && rows <= moe_mhc::kDecodeRows;
   if (!oct && !quad)
     return pair_reduce_mhc_post_pre(q, rows, n, part, wire, parity, out, s, res, w, sc, norm_w, x, mix, prev);
   const auto plan = moe_mhc::decode_plan(rows, n, parity);
@@ -2680,7 +2694,7 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
   // Reuse the existing defer bit: both forms have the same lifetime.
   const bool defer_quad_reduce = sc.defer_oct_reduce && quad.on() && quad.cards == kWireCardsMax;
   if (defer_quad_reduce) {
-    if (rows > hop3::kWideRsMaxTokens || s.hidden != 5120 || !wire->inbox || !quad.dma.hold)
+    if (rows > moe_mhc::kDecodeRows || s.hidden != 5120 || !wire->inbox || !quad.dma.hold)
       throw std::invalid_argument("moe_decode: invalid deferred TP4 projection");
     MoeScratch stage = sc;
     stage.acc = quad.dma.hold;
@@ -3317,7 +3331,7 @@ inline void down_swiglu_quant_prologue(const bf16 *hbuf, int HW, int inter_c, in
       simd<int32_t, 8> qv;
       simd<float, 1> dv;
       if constexpr (Prepared) {
-        static_assert(!IL);
+        // The producer already used the down decoder's lane order.
         const auto *pq = reinterpret_cast<const int32_t *>(hp + 2 * inter_c);
         qv = esimd::block_load<int32_t, 8>(pq + col / 4);
         dv[0] = reinterpret_cast<const float *>(pq + inter_c / 4)[g - g_first];
@@ -3837,7 +3851,7 @@ struct WideArgs {
   uint32_t *work_ctr;
   int H, HW, kM, topk, S, G, nl, cap, row2, inter_c, tiles_per_task;
   uint32_t row_bytes, gate_off, up_off, down_off;
-  bool packed;
+  bool packed, inspect, down_il;
   float clamp, zero;
   Pq pq;
   int hoff, h_pad, pad_at;
@@ -3894,31 +3908,199 @@ inline void wide_gu_store(const WideArgs &a, simd<float, PR * R> sums, const siz
   if (reuse_slm) esimd::barrier();
 }
 
+#include "moe_small_shared.hpp"
+
+// The shared expert uses disjoint groups in the two routed launches.
+// Keep the original K splits, but give each group just one eight-row
+// DPAS chain. Adjacent groups read the same weights through the cache.
+inline constexpr uint32_t kWideSharedGuSlm = 2 * 16 * 8 * kW * sizeof(float);
+inline constexpr uint32_t kWideSharedDnSlm = 4 * 3 * 8 * kW * sizeof(float);
+
+// Check the reduction specializations against the shared kernel policy.
+// The four-row pitch permits twice as many gate splits as the eight-row pitch.
+inline constexpr bool paired_splits_fit() {
+  for (int cards : {4, 8}) {
+    const int tiles = 2304 / kW / cards;
+    for (int rows : {2, 4, 8, 16, 32}) {
+      const int kr = rows < 8 ? rows : 8, nb = rows / kr;
+      const int gu = moed::shared_gu_auto_ks(tiles, 5120 / kKCall, kr, nb);
+      const int dn = moed::shared_down_auto_ks(5120 / kW, tiles, kr, nb);
+      if (gu != 8 && gu != 16 && gu != 32) return false;
+      if ((gu == 32 && rows > 4) || (gu == 8 && rows <= 4)) return false;
+      if (dn != 3 && dn != 6) return false;
+    }
+  }
+  return true;
+}
+static_assert(paired_splits_fit());
+
+struct WideShared {
+  SmallShared a;
+  float *partial;
+  int windows, gu_tasks, dn_tasks;
+};
+
+inline WideShared wide_shared_args(const MoeShape &s, int rows, int kM, const bf16 *x, const MoeWeights &w, const MoeScratch &sc) {
+  auto a = small_shared_args(s, rows, kM, x, w, sc);
+  if (rows > 8) {
+    const int nb = rows <= 16 ? 2 : 4;
+    a.gks = moed::shared_gu_auto_ks(a.tiles, a.hidden / kKCall, 8, nb);
+    a.dks = moed::shared_down_auto_ks(a.hidden / kW, a.tiles, 8, nb);
+  }
+  const size_t entry = static_cast<size_t>(kM) * s.topk * kM;
+  const int windows = (rows + 7) / 8;
+  return {a, sc.partial + entry * s.hidden, windows, windows * a.tiles, windows * (s.hidden / kW / (12 / a.dks))};
+}
+
+inline void wide_shared_partial(const int8_t *w, int tiles, int t, const bf16 *x, int ld, int c0, int c1, int calls,
+                                int rows, uint32_t base) SYCL_ESIMD_FUNCTION {
+  if (rows <= 2) return small_shared_partial<2>(w, tiles, t, x, ld, c0, c1, calls, base);
+  if (rows <= 4) return small_shared_partial<4>(w, tiles, t, x, ld, c0, c1, calls, base);
+  auto acc = moed::i8_dot_blocks<1, 8, false>(w, tiles, t, x, ld, c0, c1, calls);
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+    esimd::slm_block_store<float, kW>(base + r * 64, acc.template select<kW, 1>(r * kW).read());
+}
+
+inline void wide_shared_gu(const WideShared &sh, int task, int lid, int items) SYCL_ESIMD_FUNCTION {
+  const auto &a = sh.a;
+  const int row0 = (task % sh.windows) * 8;
+  const int jt = a.first + task / sh.windows, local = jt - a.w0;
+  const int calls = a.hidden / kKCall;
+  const int pitch = a.rows <= 4 ? 4 : 8;
+  for (int i = lid; i < 2 * a.gks; i += items) {
+    const int p = i % a.gks, t = (i / a.gks) * a.width + local;
+    const int c0 = p * calls / a.gks, c1 = (p + 1) * calls / a.gks;
+    wide_shared_partial(a.gu, 2 * a.width, t, a.x + row0 * a.hidden, a.hidden, c0, c1, 0, a.rows, i * pitch * 64);
+  }
+  esimd::barrier();
+  if (lid >= 8 || row0 + lid >= a.rows) return;
+  simd<float, kW> gs(0.f), us(0.f);
+  if (a.gks == 32) small_shared_reduce_gu<32>(4, lid, gs, us);
+  else if (a.gks == 16) small_shared_reduce_gu<16>(pitch, lid, gs, us);
+  else small_shared_reduce_gu<8>(8, lid, gs, us);
+  gs *= esimd::block_load<float, kW>(a.gu_scale + local * kW);
+  us *= esimd::block_load<float, kW>(a.gu_scale + (a.width + local) * kW);
+  simd<float, kW> gb = simd<bf16, kW>(gs);
+  simd<float, kW> ub = simd<bf16, kW>(us);
+  act_clamp<kW>(gb, ub, a.clamp);
+  const simd<bf16, kW> hv = gb * sigmoid_v<kW>(gb) * ub;
+  hv.copy_to(a.h + (row0 + lid) * a.stride + jt * kW);
+}
+
+template <int KS>
+inline simd<float, kW> wide_shared_reduce_dn(int tile, int row) SYCL_ESIMD_FUNCTION {
+  simd<float, kW> sum(0.f);
+#pragma unroll
+  for (int p = 0; p < KS; ++p)
+    sum += esimd::slm_block_load<float, kW>(((tile * KS + p) * 8 + row) * 64);
+  return sum;
+}
+
+inline void wide_shared_dn(const WideShared &sh, int task, int lid, int items) SYCL_ESIMD_FUNCTION {
+  const auto &a = sh.a;
+  const int row0 = (task % sh.windows) * 8;
+  const int tiles = 12 / a.dks, t0 = (task / sh.windows) * tiles;
+  const bf16 *hp = a.h + row0 * a.stride + a.w0 * kKCall;
+  // Twelve slots hold four three-way reductions or two six-way reductions.
+  for (int i = lid; i < 12; i += items) {
+    const int p = i % a.dks, t = t0 + i / a.dks;
+    const int c0 = a.first - a.w0 + p * a.tiles / a.dks, c1 = a.first - a.w0 + (p + 1) * a.tiles / a.dks;
+    wide_shared_partial(a.dn, a.hidden / kW, t, hp, a.stride, c0, c1, a.dn_calls, a.rows, i * 8 * 64);
+  }
+  esimd::barrier();
+  for (int i = lid; i < tiles * 8; i += items) {
+    const int tile = i / 8, row = i % 8;
+    if (row0 + row >= a.rows) continue;
+    auto sum = a.dks == 3 ? wide_shared_reduce_dn<3>(tile, row) : wide_shared_reduce_dn<6>(tile, row);
+    const int col = (t0 + tile) * kW;
+    sum *= esimd::block_load<float, kW>(a.dn_scale + col);
+    sum.copy_to(sh.partial + (row0 + row) * a.hidden + col);
+  }
+}
+
+// Forty items cover both halves of gate and up, ten K512 splits
+// each. One item per live row reduces both halves in the original
+// split order. Only the parity reader needs the BF16 projections.
+template <int MR>
+inline void paired_gu_store(const WideArgs &a, simd<float, MR * 16> sums, int u, uint32_t bits, int left,
+                            int lid, int tile, uint32_t tab) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+#pragma unroll
+  for (int m = 0; m < MR; ++m)
+    esimd::slm_block_store<float, 16>(tab + (lid * MR + m) * 64, sums.template select<16, 1>(16 * m).read());
+  esimd::barrier();
+  if (lid < MR && lid < left) {
+    // Start at the first remaining row. This needs at most seven
+    // bit clears and no dynamic indexing of the register array.
+    for (int j = 0; j < lid; ++j) bits &= bits - 1;
+    const int r = __builtin_ctz(bits);
+    auto *hp = a.h + (u * a.kM + r) * a.HW;
+    simd<float, 32> gs(0.f), us(0.f);
+#pragma nounroll
+    for (int p = 0; p < 10; ++p) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const uint32_t at = tab + ((half * 10 + p) * MR + lid) * 64;
+        gs.template select<16, 1>(half * 16) += esimd::slm_block_load<float, 16>(at);
+        us.template select<16, 1>(half * 16) += esimd::slm_block_load<float, 16>(at + 20 * MR * 64);
+      }
+    }
+    const simd<bf16, 32> gate = gs, up = us;
+    if (a.inspect) {
+      gate.copy_to(hp + tile * 32);
+      up.copy_to(hp + a.inter_c + tile * 32);
+    }
+    simd<int32_t, 8> codes;
+    simd<float, 1> scale;
+    swiglu_k32_values<false>(gate, up, a.clamp, codes, scale);
+    if (a.down_il) {
+      // IQ4_XS consumes pairs (0,16), (1,17), ... . Permute only
+      // the final bytes so both lane orders use one quantizer.
+      auto q = codes.template bit_cast_view<int8_t>().read();
+      simd<int8_t, 32> pairs;
+      pairs.template select<16, 2>(0) = q.template select<16, 1>(0);
+      pairs.template select<16, 2>(1) = q.template select<16, 1>(16);
+      codes = pairs.template bit_cast_view<int32_t>().read();
+    }
+    auto *dst = reinterpret_cast<int32_t *>(hp + 2 * a.inter_c);
+    esimd::block_store<int32_t, 8>(dst + tile * 8, codes);
+    reinterpret_cast<float *>(dst + a.inter_c / 4)[tile] = static_cast<float>(scale[0]);
+  }
+  // All items must finish reading the split sums before the next pass.
+  if (left > MR) esimd::barrier();
+}
+
 // Wide grouped signed-XMX DPAS kernel (R=1..64, TP4/TP8, 64-bit masks, MR up to kMaxMr=8).
 // Verification assigns each (expert, output tile) to one work-group.
 // The larger ranked batches reuse work-groups across multiple tasks.
 template <typename DEC, int NB, bool GU, bool RANKED, bool FUSE_SWIGLU>
 class WideIqGroupedK;
 
-template <typename DEC, int NB, bool GU, bool RANKED, bool FUSE_SWIGLU>
-sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
+template <typename DEC, int NB, bool GU, bool RANKED, bool FUSE_SWIGLU, bool PAIRED = false>
+sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, const WideShared &sh = {}) {
   constexpr bool direct = !RANKED && FUSE_SWIGLU;
+  static_assert(!PAIRED || (direct && iqk::iq_paired_type(DEC::kType)));
   constexpr bool sparse = direct && iqk::kStreamIq<DEC>;
   constexpr int R_ONE = GU ? 8 : (NB == 2 ? 4 : 2);
   constexpr int LK = iqk::iq_lookup_mode<DEC, GU>(), SG = 2;
   constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
-  constexpr int kRed = GU ? (2 * kIqSMax * kMaxMr * 16 * static_cast<int>(sizeof(float))) : 0;
+  constexpr int kRed = GU ? (PAIRED ? 40 : 2 * kIqSMax) * kMaxMr * 16 * static_cast<int>(sizeof(float)) : 0;
   // One cooperative K32 load supplies 512 columns of sparse down.
   // Each item keeps the same 16 output columns and reduction order.
   constexpr int kDnItems = sparse && !GU ? 32 : 16;
   constexpr uint32_t kSlmTask = kTab + kRed;
   constexpr uint32_t kSlmCodes = kSlmTask + (direct ? 0u : 64u);
   constexpr uint32_t kSlmScales = kSlmCodes + static_cast<uint32_t>(kMaxMr * NB * 256);
-  constexpr uint32_t kSlmTotal = !GU && FUSE_SWIGLU ? kSlmScales + kMaxMr * NB * 32 : kSlmCodes;
+  constexpr uint32_t kRouted = !GU && FUSE_SWIGLU ? kSlmScales + kMaxMr * NB * 32 : kSlmCodes;
+  constexpr uint32_t kShared = PAIRED ? (GU ? kWideSharedGuSlm : kWideSharedDnSlm) : 0;
+  constexpr uint32_t kSlmTotal = std::max(kShared, kRouted);
+  static_assert(!PAIRED || kSlmTotal <= (GU ? iqk::kPairedGateSlm : iqk::kPairedDownSlm));
   static_assert(kSlmTotal <= 65536u, "wide_iq_grouped exceeds Xe2 SLM capacity");
 
-  const int items = GU ? (2 * a.S) : kDnItems;
-  const int wg_tiles = GU ? (columns / 16) : (columns / (kDnItems * 16));
+  const int items = GU ? (PAIRED ? 40 : 2 * a.S) : kDnItems;
+  const int wg_tiles = GU ? (columns / (PAIRED ? 32 : 16)) : (columns / (kDnItems * 16));
+  const int shared_groups = PAIRED ? (GU ? sh.gu_tasks : sh.dn_tasks) : 0;
   const int fixed_tiles = !GU && a.tiles_per_task > 0 && wg_tiles % a.tiles_per_task == 0 ? a.tiles_per_task : 1;
   const int fixed_groups = wg_tiles / fixed_tiles;
   // H=5120 has ten 512-column tiles. Reuse the staged codes for
@@ -3930,13 +4112,22 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
                               : a.nl * fixed_groups;
   const int wg_cap = direct ? max_tasks : iqk::iq_pk_wg_count(max_tasks, items);
 
-  return q.parallel_for<WideIqGroupedK<DEC, NB, GU, RANKED, FUSE_SWIGLU>>(
-      sycl::nd_range<1>(static_cast<size_t>(wg_cap) * items, static_cast<size_t>(items)),
+  using Kernel = std::conditional_t<PAIRED, PairedIqK<DEC, NB, GU>, WideIqGroupedK<DEC, NB, GU, RANKED, FUSE_SWIGLU>>;
+  return q.parallel_for<Kernel>(
+      sycl::nd_range<1>(static_cast<size_t>(wg_cap + shared_groups) * items, static_cast<size_t>(items)),
       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmTotal>();
-        const int wg_id = static_cast<int>(it.get_group(0));
+        const int group = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_id(0));
-        const int s_idx = GU ? (lid % a.S) : 0;
+        if constexpr (PAIRED) {
+          if (group < shared_groups) {
+            if constexpr (GU) wide_shared_gu(sh, group, lid, items);
+            else wide_shared_dn(sh, group, lid, items);
+            return;
+          }
+        }
+        const int wg_id = group - shared_groups;
+        const int s_idx = GU ? (lid % (PAIRED ? 10 : a.S)) : 0;
         const int active_slots = a.cap > 0 ? (a.rt->hot_n < a.nl ? a.rt->hot_n : a.nl)
                                            : (a.rt->count < a.nl ? a.rt->count : a.nl);
         const int tiles_per_task = adapt ? (active_slots >= five_at ? 5 : active_slots >= pair_at ? 2 : 1) : fixed_tiles;
@@ -3980,10 +4171,12 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
           uint32_t m_hi = RANKED ? a.rt->mask_hi[0][u] : 0u;
           const int n = __builtin_popcount(m_lo) + (RANKED ? __builtin_popcount(m_hi) : 0);
           if (!blob || n == 0) continue;
-          if constexpr (GU) blob += lid < a.S ? a.gate_off : a.up_off;
+          const int gu_col = PAIRED ? tg * 32 + (lid / 10 % 2) * 16 : tg * 16;
+          if constexpr (GU) blob += lid < (PAIRED ? 20 : a.S) ? a.gate_off : a.up_off;
           else blob += a.down_off;
 
           if (!sparse && n == 1) {
+            const uint32_t pass_mask = m_lo;
             int idx[1];
             iqk::iq_next_rows64<1>(m_lo, m_hi, idx);
             const size_t entry = wide_entry<RANKED>(a.rt, u, idx[0], a.kM, a.topk);
@@ -3994,16 +4187,18 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
               simd<float, 16> sums;
 #pragma nounroll
               for (int sub = 0; sub < 2; ++sub) {
-                const int col_off = tg * 16 + sub * 8;
+                const int col_off = gu_col + sub * 8;
                 const auto wp_sub = iqk::iq_tile<DEC>(blob, col_off, a.row_bytes, s_idx * NB, a.packed);
                 sums.template select<8, 1>(sub * 8) =
                     dp4a_rows_stream_pq<DEC, LK, SG, NB, 8>(wp_sub, a.row_bytes, a.pq, static_cast<size_t>(idx[0]), s_idx, a.zero, ctx);
               }
-              wide_gu_store<16, 1, FUSE_SWIGLU>(a, sums, de, 1, 0, lid, tg * 16, kTab, !direct);
+              if constexpr (PAIRED) paired_gu_store<1>(a, sums, u, pass_mask, 1, lid, tg, kTab);
+              else wide_gu_store<16, 1, FUSE_SWIGLU>(a, sums, de, 1, 0, lid, gu_col, kTab, !direct);
             } else {
               if constexpr (FUSE_SWIGLU) {
                 const size_t e1[1] = {entry};
-                down_swiglu_quant_prologue<DEC::kIL, NB, 1, kSlmCodes, kSlmScales>(a.h, a.HW, a.inter_c, a.hoff, a.clamp, e1, 1, lid, kDnItems);
+                down_swiglu_quant_prologue<DEC::kIL, NB, 1, kSlmCodes, kSlmScales, PAIRED>(
+                    a.h, a.HW, a.inter_c, a.hoff, a.clamp, e1, 1, lid, kDnItems);
               }
               const int wg_tile0 = tg * tiles_per_task;
 #pragma nounroll
@@ -4028,6 +4223,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
           }
 
           auto run_pass = [&]<int MR>(int p0) SYCL_ESIMD_FUNCTION {
+            const uint32_t pass_mask = m_lo;
             int idx[MR];
             iqk::iq_next_rows64<MR>(m_lo, m_hi, idx);
             size_t dst_e[MR], src_r[MR];
@@ -4038,7 +4234,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
             }
             const int live_mr = (n - p0) < MR ? (n - p0) : MR;
             if constexpr (GU) {
-              const auto wp = iqk::iq_tile<DEC>(blob, tg * 16, a.row_bytes, s_idx * NB, a.packed);
+              const auto wp = iqk::iq_tile<DEC>(blob, gu_col, a.row_bytes, s_idx * NB, a.packed);
               simd<float, MR * 16> sums;
               if constexpr (sparse && MR <= 2) {
                 static_assert(NB == 2);
@@ -4046,10 +4242,12 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
               } else {
                 sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
               }
-              wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, tg * 16, kTab, !direct || p0 + MR < n);
+              if constexpr (PAIRED) paired_gu_store<MR>(a, sums, u, pass_mask, n - p0, lid, tg, kTab);
+              else wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, gu_col, kTab, !direct || p0 + MR < n);
             } else {
               if constexpr (FUSE_SWIGLU) {
-                down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, sparse>(a.h, a.HW, a.inter_c, a.hoff, a.clamp, dst_e, live_mr, lid, kDnItems);
+                down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, sparse || PAIRED>(
+                    a.h, a.HW, a.inter_c, a.hoff, a.clamp, dst_e, live_mr, lid, kDnItems);
               }
               const int wg_tile0 = tg * tiles_per_task;
 #pragma nounroll
@@ -4372,6 +4570,67 @@ sycl::event wide_iq_down(sycl::queue &q, const MoeShape &s, int rows, const MoeW
 
 #include "moe_small_fused.hpp"
 
+inline bool can_pair_iq(const MoeShape &s, const MoeWeights &w, const MoeScratch &sc, int rows, int kM, int gu, int dn) {
+  return s.iq && !s.w8() && iqk::iq_paired_shape(s.cards, rows, w.iq.gu, w.iq.dn) &&
+         kM <= kStepRows32 && rows <= kM && s.topk == 6 && s.hidden == 5120 && s.inter == 2304 &&
+         s.shared_inter == 2304 && sc.partial && can_b1_fused_iq(s, w, sc, gu, dn) &&
+         util::env_unless_zero("XEN_IQ_GRID6") && util::env_unless_zero("XEN_IQ_ROW2") &&
+         reinterpret_cast<uintptr_t>(w.shared_gu.w) % 16 == 0 &&
+         reinterpret_cast<uintptr_t>(w.shared_down.w) % 16 == 0;
+}
+
+// Pair shared and routed work without changing the partials contract.
+// Both the ordinary combine and deferred mHC read the original slot order.
+inline void dispatch_paired_iq(sycl::queue &q, const MoeShape &s, int rows, int kM, const bf16 *x, const MoeWeights &w,
+                               const MoeScratch &sc, MoeEvents &events) {
+  // TP4 is the largest local shard. Store two BF16 projections,
+  // one byte per code and one FP32 scale per 32 codes in each h row.
+  static_assert((2304 / 4) * 5 + (2304 / 4 / 32) * sizeof(float) <= 2304 * sizeof(bf16));
+  const auto &l = w.iq;
+  const auto sh = wide_shared_args(s, rows, kM, x, w, sc);
+  WideArgs a{};
+  a.rt = sc.route;
+  a.h = sc.h;
+  a.partial = sc.partial;
+  a.H = s.hidden;
+  a.HW = s.inter;
+  a.kM = kM;
+  a.topk = s.topk;
+  a.nl = rows * s.topk;
+  a.cap = iq_grid_rows(a.nl, rows);
+  a.row2 = 1;
+  a.inter_c = l.inter_c();
+  a.hoff = l.h_off(s.card);
+  a.clamp = s.act_clamp;
+  a.zero = 0.f;
+  a.S = s.hidden / (2 * iqk::kQK);
+  a.tiles_per_task = 1;
+  a.packed = l.mx_gu;
+  a.inspect = sc.pending != nullptr;
+  a.down_il = l.dn == IqType::iq4_xs;
+  a.gate_off = static_cast<uint32_t>(l.gate);
+  a.up_off = static_cast<uint32_t>(l.up);
+  a.row_bytes = static_cast<uint32_t>(l.gu_row_bytes());
+  a.pq = Pq{small_x(s, kM, sc), static_cast<size_t>(s.hidden + s.hidden / 8), static_cast<uint32_t>(s.hidden)};
+  events.gate_up = iqk::iq_dispatch(l.gu, [&]<typename DEC>() -> sycl::event {
+    if constexpr (iqk::iq_paired_type(DEC::kType))
+      return wide_iq_grouped<DEC, 2, true, false, true, true>(q, a, a.inter_c, sh);
+    throw std::invalid_argument("paired IQ gate/up format");
+  });
+  a.S = 1;
+  a.tiles_per_task = iqk::iq_pk_down_tiles_per_task(rows, s.hidden / 256);
+  a.packed = l.mx_dn;
+  a.down_off = static_cast<uint32_t>(l.down);
+  a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes());
+  a.pq = {};
+  events.down = iqk::iq_dispatch(l.dn, [&]<typename DEC>() -> sycl::event {
+    if constexpr (iqk::iq_paired_type(DEC::kType))
+      return l.dn_tiles() == 2 ? wide_iq_grouped<DEC, 2, false, false, true, true>(q, a, a.H, sh)
+                               : wide_iq_grouped<DEC, 3, false, false, true, true>(q, a, a.H, sh);
+    throw std::invalid_argument("paired IQ down format");
+  });
+}
+
 }  // namespace iq_wide
 
 template <int kM>
@@ -4388,9 +4647,11 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   if (sc.pending) link.join = false;
   const bool small = iq_wide::can_small_iq(s, w, sc, rows, kM, gu_ksplit, dn_ksplit) &&
                      !q.has_property<sycl::property::queue::enable_profiling>();
+  const bool paired = iq_wide::can_pair_iq(s, w, sc, rows, kM, gu_ksplit, dn_ksplit) &&
+                      !q.has_property<sycl::property::queue::enable_profiling>();
   const bool direct = small && !sc.pending && (!link.mail || cpu_join(link));
   bool prepared = false;
-  if (small) iq_wide::wide_iq_check(s, w, kM);
+  if (small || paired) iq_wide::wide_iq_check(s, w, kM);
   // At one row the v3 GEMM and subgroup route beat the fused work groups on B70.
   const bool single_ds = rows == 1 && s.route == MoeRouteMode::sqrt_softplus_norm;
   if (!single_ds && !fuse8 && moe_esimd::can_fuse_router_route<kM>(s, rows, w, sc, link)) {
@@ -4406,7 +4667,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       e.router = dense_gemm(q, rows, x, rw, sc.logits);
     }
     stamp_part(q, sc, 0);
-    if (small && moe_esimd::can_route_esimd<kM>(s, rows, link)) {
+    if ((small || paired) && iqk::iq_route_prequant(kM, w.iq.gu) && moe_esimd::can_route_esimd<kM>(s, rows, link)) {
       e.route = moe_esimd::dispatch_route_esimd<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits,
                                                    w.route_bias, x, iq_wide::small_x(s, kM, sc));
       prepared = true;
@@ -4472,10 +4733,15 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
         e.gate_up = iq_wide::dispatch_b1_fused_gu(q, s, kM, x, w, sc, live_r, single_ds, link.mail != nullptr);
         stamp_part(q, sc, 2);
         e.down = iq_wide::dispatch_b1_fused_dn(q, s, kM, w, sc, live_r, link.mail != nullptr);
-      } else if (small) {
-        // The CPU and explicit-id routers cannot host ESIMD PQ groups.
-        if (!prepared) iq_wide::prequant_x<false, 2>(q, rows, x, s.hidden, iq_wide::small_x(s, kM, sc));
-        iq_wide::dispatch_small_iq(q, s, rows, kM, x, w, sc, direct, e);
+      } else if (small || paired) {
+        // Wide shapes, IQ4_XS and routers without quantization all use this launch.
+        if (!prepared) {
+          auto *pq = iq_wide::small_x(s, kM, sc);
+          if (w.iq.gu == IqType::iq4_xs) iq_wide::prequant_x<true, 2>(q, rows, x, s.hidden, pq);
+          else iq_wide::prequant_x<false, 2>(q, rows, x, s.hidden, pq);
+        }
+        if (paired) iq_wide::dispatch_paired_iq(q, s, rows, kM, x, w, sc, e);
+        else iq_wide::dispatch_small_iq(q, s, rows, kM, x, w, sc, direct, e);
       } else {
         IqConfig iq_cfg;
         iq_cfg.hot = 1;  // the route launch above wrote MoeRoute::hot
