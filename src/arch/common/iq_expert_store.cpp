@@ -2,9 +2,15 @@
 #include "xenithium/arch/common/iq_expert_store.hpp"
 
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -526,6 +532,13 @@ void IqExpertStore::open_shards() {
   }
 }
 
+bool IqExpertStore::native_mx_stage() const {
+  return (cards_ == 8 || cards_ == 4) && cfg_.hidden == 5120 && cfg_.inter == 2304 &&
+         std::all_of(slots_.begin() + first_, slots_.begin() + end_, [](const Slot &s) {
+           return s.lay.gu == kernels::IqType::mxfp4 && s.lay.dn == kernels::IqType::mxfp4 && !s.lay.h_pad;
+         });
+}
+
 void IqExpertStore::load(const IqStoreOptions &opt) {
   if (loaded_ || !slots_.empty()) fail("load() runs once");
   const auto t_all = clk::now();
@@ -591,9 +604,21 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   hot_.assign(static_cast<size_t>(L), 0);
   slot_.assign(is_hot_.size(), -1);
   // Only the initial layout uses these slots. Live exchange updates loc_ by expert ID.
-  for (size_t i : hot_order(bb, E, cards_, budget, opt.rank, first_, end_, order_key_)) {
+  uint64_t room = budget < 0 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(budget);
+  auto place = [&](size_t i) {
     is_hot_[i] = 1;
     slot_[i] = hot_[i / E]++;
+    room -= bb[i / E];
+  };
+  for (size_t i : hot_order(bb, E, cards_, budget, opt.rank, first_, end_, order_key_)) place(i);
+  // A raw-scale layer can stop the prefix while a smaller palette blob
+  // still fits. Spend only this stage's remainder, after exchange spares.
+  if (opt.rank && budget >= 0 && sizes.size() > 1 && native_mx_stage()) {
+    while (room >= sizes.front()) {
+      const size_t i = iq_best_cold(bb, E, first_, end_, room, order_key_, is_hot_);
+      if (i == is_hot_.size()) break;
+      place(i);
+    }
   }
 
   // ---- memory for the hot blobs: one allocation for each (card, slot) ----
@@ -662,8 +687,24 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
     populate_cold(opt);
     stats_.populate_s = secs(t_p);
   }
+  if (dfull_ && !needs_pin() && advise_cold_max() > 0) {
+    cold_seed_.assign(L, -1);
+    if (opt.rank) {
+      for (int m = first_; m < end_; ++m) {
+        const size_t i = iq_best_cold(bb, E, m, m + 1, bb[m], order_key_, is_hot_);
+        if (i < is_hot_.size() && order_key_[i] > 0) cold_seed_[m] = static_cast<int>(i % E);
+      }
+    }
+    cold_lanes_.resize(cards_);
+    for (int c = 0; c < cards_; ++c) {
+      auto &lane = cold_lanes_[c];
+      lane.store = this;
+      lane.card = c;
+      lane.predictor.init(first_, end_, E);
+    }
+  }
   stats_.load_s = secs(t_all);
-  advise_ = std::make_unique<IqAdviseWorker>([this](const uint64_t *handles, int n) { advise_cold_now(handles, n); });
+  if (!direct_) advise_ = std::make_unique<IqAdviseWorker>([this](const uint64_t *handles, int n) { advise_cold_now(handles, n); });
   if (dfull_) return;  // every cold expert is in the slab
   if (opt.warm_gib > 0) start_warm(opt);
   else if (opt.direct_full && direct_) {  // the full slab did not fit: the cache of slots, warm as deepseek41's
@@ -1239,10 +1280,7 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   const bool pack = util::env_unless_zero("XEN_IQ_DN_PACK");
   // The native Q4_K_XL matrices tile exactly. Each set of four cards
   // takes 9,400,320 bytes per expert on TP8, a multiple of the page size.
-  const bool shard = pack && (cards_ == 8 || cards_ == 4) && cfg_.hidden == 5120 && cfg_.inter == 2304 &&
-                     std::all_of(slots_.begin() + first_, slots_.begin() + end_, [](const Slot &s) {
-                       return s.lay.gu == kernels::IqType::mxfp4 && s.lay.dn == kernels::IqType::mxfp4 && !s.lay.h_pad;
-                     });
+  const bool shard = pack && native_mx_stage();
   dclass_.assign(static_cast<size_t>(L), 0);
   for (int m = first_; m < end_; ++m)
     for (int e = 0; e < E; ++e) {
@@ -1801,6 +1839,42 @@ int IqExpertStore::advise_cold_max() {
 }
 
 int IqExpertStore::advise_cold(const uint64_t *handles, int n) const { return !direct_ && advise_ && advise_->post(handles, n) ? n : 0; }
+
+void *IqExpertStore::cold_advice_context(int card) {
+  if (card < 0 || size_t(card) >= cold_lanes_.size()) return nullptr;
+  return &cold_lanes_[card];
+}
+
+void IqExpertStore::advise_resident(void *ctx, const uint64_t *handles, int n) {
+  if (!ctx || !handles || n <= 0) return;
+#if defined(__linux__)
+  // The poller sets affinity once at startup. Skip speculative reads if
+  // it can migrate across sockets. Leave the mapped-file callback alone.
+  thread_local const bool pinned = [] {
+    cpu_set_t allowed;
+    return sched_getaffinity(0, sizeof allowed, &allowed) == 0 && CPU_COUNT(&allowed) == 1;
+  }();
+  if (!pinned) return;
+#endif
+  auto &lane = *static_cast<ColdLane *>(ctx);
+  const auto batch = lane.predictor.decode(handles, n, lane.store->dslot_of_);
+  if (batch.count) lane.store->advise_cold(batch.layer, batch.ids.data(), batch.count, lane.card);
+}
+
+int IqExpertStore::advise_cold(int layer, const int *expert_ids, int count, int card) {
+  if (card < 0 || size_t(card) >= cold_lanes_.size() || layer < first_ || layer >= end_) return 0;
+  const int next = layer + 1;
+  const int e = cold_lanes_[card].predictor.predict(layer, expert_ids, count, dslot_of_, next < end_ ? cold_seed_[next] : -1);
+  if (e < 0) return 0;
+#if defined(__x86_64__)
+  const auto &l = slots_[next].lay;
+  const auto v = slot_view(dslot_of_[key(next, e)], next, e, card);
+  iq_cold_lines(l, v, [](const uint8_t *p) { _mm_prefetch(reinterpret_cast<const char *>(p), _MM_HINT_T2); });
+  return 1;
+#else
+  return 0;
+#endif
+}
 
 void IqExpertStore::advise_cold_now(const uint64_t *handles, int n) const {
   const int cap = advise_cold_max();
