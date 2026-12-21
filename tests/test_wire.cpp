@@ -1052,11 +1052,12 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
         k::mhc_post_ref(s, rows, after.data(), blkf.data(), h_mix0.data());
         for (int r = 0; r < rows * 4; ++r)
           cres.add_row(got_res[0].data() + static_cast<size_t>(r) * H, after.data() + static_cast<size_t>(r) * H, H);
-        std::vector<float> after_bf16(after.size());
-        for (size_t i = 0; i < after.size(); ++i) after_bf16[i] = k::bf16_value(k::bf16_bits(after[i]));
+        // Teacher-force mhc_pre_ref with the verified device bf16 post output (matching test_mhc.cpp).
+        std::vector<float> post_dev(got_res[0].size());
+        for (size_t i = 0; i < got_res[0].size(); ++i) post_dev[i] = k::bf16_value(got_res[0][i]);
         std::vector<float> ref_x(static_cast<size_t>(rows) * H);
         std::vector<k::MhcMix> ref_mix(static_cast<size_t>(rows));
-        k::mhc_pre_ref(s, rows, after_bf16.data(), fn_f.data(), base_h.data(), scale_h.data(), nw_h.data(),
+        k::mhc_pre_ref(s, rows, post_dev.data(), fn_f.data(), base_h.data(), scale_h.data(), nw_h.data(),
                        ref_x.data(), ref_mix.data(), nullptr, call == 0 ? nullptr : h_mix0.data());
         for (int r = 0; r < rows; ++r) {
           cx.add_row(got_x[0].data() + static_cast<size_t>(r) * H, ref_x.data() + static_cast<size_t>(r) * H, H);
