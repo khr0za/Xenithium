@@ -41,6 +41,7 @@
 #pragma once
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -66,6 +67,9 @@
 
 namespace xenithium::core {
 
+// The expected tokens from row d of a lookup chain: the row counts only if it and the d - 1 rows before it match.
+inline double lookup_row_gain(float rate, int d) { return std::pow(static_cast<double>(rate), d); }
+
 class StepModel {
  public:
   virtual ~StepModel() = default;
@@ -87,6 +91,8 @@ class StepModel {
   virtual bool recover(const std::exception &e) { (void)e; return false; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
+  // The slot continues a cached prefix: its n prompt tokens, which no prefill call gets. For a drafter's token history.
+  virtual void note_restored(int slot, const int32_t *tokens, int64_t n) { (void)slot, (void)tokens, (void)n; }
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /
   // prefill_logits read the row of the last of them. next: the prompt token after these n (-1 =
   // they end the prompt); a drafter needs it for the call's last row.
