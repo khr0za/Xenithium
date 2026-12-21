@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/ext/oneapi/experimental/graph.hpp>
 
 #include "residual/mhc_esimd.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -343,9 +344,13 @@ struct FnKeyHash {
 struct FnEntry {
   sycl::context sctx;
   uint64_t alloc_id = 0;
+  size_t alloc_bytes = 0;
   uint64_t seq = 0;
   int K = 0;
   bf16 *vnni = nullptr;
+  const sycl::queue *pack_owner = nullptr;
+  sycl::event pack_ev{};
+  bool pack_pending = false;
 };
 
 struct FnCache {
@@ -354,12 +359,70 @@ struct FnCache {
   uint64_t next_seq = 1;
 };
 
-constexpr size_t kMaxFnCachePerCtx = 2048;
+struct PackQueueKey {
+  ze_context_handle_t ctx;
+  ze_device_handle_t dev;
+  bool operator==(const PackQueueKey &o) const = default;
+};
+
+struct PackQueueKeyHash {
+  size_t operator()(const PackQueueKey &k) const noexcept {
+    return (reinterpret_cast<uintptr_t>(k.ctx) * 11400714819323198485ull) ^
+           (reinterpret_cast<uintptr_t>(k.dev) >> 4);
+  }
+};
+
+struct PackQueueEntry {
+  sycl::context sctx;
+  sycl::queue *queue = nullptr;
+};
+
+struct PackQueueCache {
+  std::mutex mu;
+  std::unordered_map<PackQueueKey, PackQueueEntry, PackQueueKeyHash> map;
+};
+
+constexpr size_t kMaxFnCachePerCtx = 4096;
+// Intel NEO UsmMemAllocPool sub-allocates small device USM chunks (<= 1 MiB) out of shared 2-4 MiB slabs
+// where zeMemGetAllocProperties returns the slab's shared props.id. DenseStore allocates one >= 16 MiB
+// VRAM block per (card, layer) that never enters the pool. Small standalone allocations repack async on q.
+constexpr size_t kPoolSafeBackingBytes = 16ull * 1024 * 1024;
 
 FnCache &fn_cache() {
   // Immortal singleton: avoids calling zeMemFree after Fabric destroys ze_context at process exit.
   static auto *cache = new FnCache();
   return *cache;
+}
+
+PackQueueCache &pack_queue_cache() {
+  // Immortal singleton: avoids destroying SYCL queues after Fabric destroys ze_context at process exit.
+  static auto *cache = new PackQueueCache();
+  return *cache;
+}
+
+template <typename Q>
+bool queue_is_recording(Q &q) {
+  if constexpr (requires { q.ext_oneapi_get_state(); }) {
+    return q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+  } else {
+    return false;
+  }
+}
+
+bool event_complete(const sycl::event &ev) {
+  return ev.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+}
+
+sycl::queue *cached_pack_queue(const sycl::context &sctx, const sycl::device &sdev, ze_context_handle_t zctx,
+                               ze_device_handle_t zdev) {
+  const PackQueueKey key{zctx, zdev};
+  auto &cache = pack_queue_cache();
+  std::lock_guard<std::mutex> lk(cache.mu);
+  const auto it = cache.map.find(key);
+  if (it != cache.map.end() && it->second.sctx == sctx) return it->second.queue;
+  auto *pq = new sycl::queue(sctx, sdev, sycl::property_list{sycl::property::queue::in_order()});
+  cache.map.insert_or_assign(key, PackQueueEntry{sctx, pq});
+  return pq;
 }
 
 }  // namespace
@@ -375,17 +438,138 @@ const bf16 *cached_fn_vnni(sycl::queue &q, int K, const bf16 *fn) {
   ze_memory_allocation_properties_t props{};
   props.stype = ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES;
   if (zeMemGetAllocProperties(zctx, fn, &props, nullptr) != ZE_RESULT_SUCCESS || props.id == 0) return nullptr;
+  void *alloc_base = nullptr;
+  size_t alloc_bytes = 0;
+  if (zeMemGetAddressRange(zctx, fn, &alloc_base, &alloc_bytes) != ZE_RESULT_SUCCESS || alloc_bytes == 0) return nullptr;
 
+  const bool immutable_backing = alloc_bytes >= kPoolSafeBackingBytes;
+  const bool recording = queue_is_recording(q);
   const FnKey key{zctx, zdev, fn};
   FnCache &cache = fn_cache();
-  {
-    std::lock_guard<std::mutex> lk(cache.mu);
-    const auto it = cache.map.find(key);
-    if (it != cache.map.end() && it->second.sctx == sctx && it->second.alloc_id == props.id && it->second.K == K)
-      return it->second.vnni;
+
+  // Eager in-order path: never create a side queue or call .wait_and_throw() on the host thread,
+  // which deadlocks single-threaded multi-card submission loops when another kernel on q waits on peers.
+  if (!recording && q.is_in_order()) {
+    sycl::event wait_ev{};
+    bool need_barrier = false;
+    bf16 *to_free = nullptr;
+    bf16 *evict_free = nullptr;
+    const bf16 *result = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(cache.mu);
+      const auto it = cache.map.find(key);
+      if (it != cache.map.end() && it->second.sctx == sctx && it->second.alloc_id == props.id &&
+          it->second.alloc_bytes == alloc_bytes && it->second.K == K) {
+        FnEntry &e = it->second;
+        if (immutable_backing) {
+          if (e.pack_pending) {
+            if (event_complete(e.pack_ev)) {
+              e.pack_pending = false;
+              e.pack_ev = {};
+              e.pack_owner = nullptr;
+            } else if (e.pack_owner != &q) {
+              wait_ev = e.pack_ev;
+              need_barrier = true;
+            }
+          }
+          result = e.vnni;
+        } else {
+          // Small standalone USM allocation: reuse the cached VNNI buffer and repack asynchronously on q
+          // so recycled UsmMemAllocPool addresses never read stale weights.
+          try {
+            if (e.pack_pending && e.pack_owner != &q && !event_complete(e.pack_ev))
+              q.ext_oneapi_submit_barrier({e.pack_ev});
+            e.pack_ev = pack_fn_vnni(q, K, fn, e.vnni);
+            e.pack_owner = &q;
+            e.pack_pending = true;
+            e.seq = cache.next_seq++;
+            result = e.vnni;
+          } catch (...) {
+            result = nullptr;
+          }
+        }
+      } else {
+        const size_t bytes = static_cast<size_t>(K / kChunk) * kVnniChunkElems * sizeof(bf16);
+        ze_device_mem_alloc_desc_t desc{};
+        desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+        void *raw = nullptr;
+        if (zeMemAllocDevice(zctx, &desc, bytes, 4096, zdev, &raw) != ZE_RESULT_SUCCESS || !raw) return nullptr;
+        auto *packed = static_cast<bf16 *>(raw);
+        sycl::event ev{};
+        try {
+          ev = pack_fn_vnni(q, K, fn, packed);
+        } catch (...) {
+          (void)zeMemFree(zctx, packed);
+          return nullptr;
+        }
+        if (it != cache.map.end()) {
+          if (it->second.sctx == sctx && (!it->second.pack_pending || event_complete(it->second.pack_ev)))
+            to_free = it->second.vnni;
+          it->second = FnEntry{sctx, props.id, alloc_bytes, cache.next_seq++, K, packed, &q, ev, true};
+        } else {
+          size_t ctx_count = 0;
+          auto oldest = cache.map.end();
+          for (auto cur = cache.map.begin(); cur != cache.map.end(); ++cur) {
+            if (cur->first.ctx != zctx || cur->second.sctx != sctx) continue;
+            ++ctx_count;
+            if ((!cur->second.pack_pending || event_complete(cur->second.pack_ev)) &&
+                (oldest == cache.map.end() || cur->second.seq < oldest->second.seq))
+              oldest = cur;
+          }
+          if (ctx_count >= kMaxFnCachePerCtx && oldest != cache.map.end()) {
+            evict_free = oldest->second.vnni;
+            cache.map.erase(oldest);
+          }
+          cache.map.emplace(key, FnEntry{sctx, props.id, alloc_bytes, cache.next_seq++, K, packed, &q, ev, true});
+        }
+        result = packed;
+      }
+    }
+    if (to_free) (void)zeMemFree(zctx, to_free);
+    if (evict_free) (void)zeMemFree(zctx, evict_free);
+    if (need_barrier) q.ext_oneapi_submit_barrier({wait_ev});
+    return result;
   }
 
-  // Allocate and pack on a non-recording in-order queue so SYCL command-graph capture on q stays pure.
+  // Recording or out-of-order path: never enqueue pack_fn_vnni into a SYCL command graph.
+  {
+    sycl::event wait_ev{};
+    bool need_wait = false;
+    const bf16 *hit = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(cache.mu);
+      const auto it = cache.map.find(key);
+      if (it != cache.map.end() && (recording || immutable_backing) && it->second.sctx == sctx &&
+          it->second.alloc_id == props.id && it->second.alloc_bytes == alloc_bytes && it->second.K == K) {
+        hit = it->second.vnni;
+        if (it->second.pack_pending) {
+          if (event_complete(it->second.pack_ev)) {
+            it->second.pack_pending = false;
+            it->second.pack_ev = {};
+            it->second.pack_owner = nullptr;
+          } else {
+            wait_ev = it->second.pack_ev;
+            need_wait = true;
+          }
+        }
+      }
+    }
+    if (hit) {
+      if (need_wait) {
+        wait_ev.wait_and_throw();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        const auto it = cache.map.find(key);
+        if (it != cache.map.end() && it->second.vnni == hit) {
+          it->second.pack_pending = false;
+          it->second.pack_ev = {};
+          it->second.pack_owner = nullptr;
+        }
+      }
+      return hit;
+    }
+  }
+
+  // Cold miss while recording (queues are capturing, not spinning on wires) or on an out-of-order queue.
   const size_t bytes = static_cast<size_t>(K / kChunk) * kVnniChunkElems * sizeof(bf16);
   ze_device_mem_alloc_desc_t desc{};
   desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
@@ -393,8 +577,12 @@ const bf16 *cached_fn_vnni(sycl::queue &q, int K, const bf16 *fn) {
   if (zeMemAllocDevice(zctx, &desc, bytes, 4096, zdev, &raw) != ZE_RESULT_SUCCESS || !raw) return nullptr;
   auto *packed = static_cast<bf16 *>(raw);
   try {
-    sycl::queue pack_q(sctx, q.get_device(), sycl::property_list{sycl::property::queue::in_order()});
-    pack_fn_vnni(pack_q, K, fn, packed).wait_and_throw();
+    sycl::queue *pq = cached_pack_queue(sctx, q.get_device(), zctx, zdev);
+    if (!pq) {
+      (void)zeMemFree(zctx, packed);
+      return nullptr;
+    }
+    pack_fn_vnni(*pq, K, fn, packed).wait_and_throw();
   } catch (...) {
     (void)zeMemFree(zctx, packed);
     return nullptr;
@@ -407,12 +595,14 @@ const bf16 *cached_fn_vnni(sycl::queue &q, int K, const bf16 *fn) {
     std::lock_guard<std::mutex> lk(cache.mu);
     const auto it = cache.map.find(key);
     if (it != cache.map.end()) {
-      if (it->second.sctx == sctx && it->second.alloc_id == props.id && it->second.K == K) {
+      if (it->second.sctx == sctx && it->second.alloc_id == props.id && it->second.alloc_bytes == alloc_bytes &&
+          it->second.K == K) {
         result = it->second.vnni;
         to_free = packed;
       } else {
-        if (it->second.sctx == sctx) to_free = it->second.vnni;
-        it->second = FnEntry{sctx, props.id, cache.next_seq++, K, packed};
+        if (it->second.sctx == sctx && (!it->second.pack_pending || event_complete(it->second.pack_ev)))
+          to_free = it->second.vnni;
+        it->second = FnEntry{sctx, props.id, alloc_bytes, cache.next_seq++, K, packed, nullptr, {}, false};
       }
     } else {
       size_t ctx_count = 0;
@@ -420,13 +610,15 @@ const bf16 *cached_fn_vnni(sycl::queue &q, int K, const bf16 *fn) {
       for (auto cur = cache.map.begin(); cur != cache.map.end(); ++cur) {
         if (cur->first.ctx != zctx || cur->second.sctx != sctx) continue;
         ++ctx_count;
-        if (oldest == cache.map.end() || cur->second.seq < oldest->second.seq) oldest = cur;
+        if ((!cur->second.pack_pending || event_complete(cur->second.pack_ev)) &&
+            (oldest == cache.map.end() || cur->second.seq < oldest->second.seq))
+          oldest = cur;
       }
       if (ctx_count >= kMaxFnCachePerCtx && oldest != cache.map.end()) {
         evict_free = oldest->second.vnni;
         cache.map.erase(oldest);
       }
-      cache.map.emplace(key, FnEntry{sctx, props.id, cache.next_seq++, K, packed});
+      cache.map.emplace(key, FnEntry{sctx, props.id, alloc_bytes, cache.next_seq++, K, packed, nullptr, {}, false});
     }
   }
   if (to_free) (void)zeMemFree(zctx, to_free);

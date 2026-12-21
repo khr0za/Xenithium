@@ -17,6 +17,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/ext/oneapi/experimental/graph.hpp>
 
 #include "comm/mailbox_esimd.hpp"
 #include "comm/split_sum_esimd.hpp"
@@ -1605,10 +1606,49 @@ CopyQueueCache &copy_queue_cache() {
   static auto *cache = new CopyQueueCache();
   return *cache;
 }
+
+template <typename Q>
+bool queue_is_recording(Q &q) {
+  if constexpr (requires { q.ext_oneapi_get_state(); }) {
+    return q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+  } else {
+    return false;
+  }
+}
+
+sycl::event copy_add_mhc_post_pre_impl(sycl::queue &q, const hop3::Plan &plan, const PairWire &wire, float *send,
+                                       bf16 *block_out, const hop3::MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+  if (fn_vnni != nullptr) {
+    const OctDma &d = wire.quad.dma;
+    const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
+    const bool local_is_lo = wire.quad.card < 4;
+    const bool i8 = plan.format == hop3::Format::i8;
+    // The peer's VRAM address goes exclusively to the copy engine.
+    q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
+    const auto inputs = plan.add_inputs(send, plan.receive(d.buf[card]), wire.quad.card);
+    auto launch = [&]<int BR, int WG>() {
+      if (i8)
+        return oct_dma_wait_add_mhc_post_pre_launch<BR, WG, true>(
+            q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles,
+            wire.error, block_out, mhc, fn_vnni);
+      return oct_dma_wait_add_mhc_post_pre_launch<BR, WG, false>(
+          q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles,
+          wire.error, block_out, mhc, fn_vnni);
+    };
+    const bool wg20 = mhc.shape.hidden == 5120;
+    if (plan.rows == 1) return wg20 ? launch.template operator()<1, mhc_esimd::kWg5120>() : launch.template operator()<1, mhc_esimd::kWg>();
+    if (plan.rows <= 4) return wg20 ? launch.template operator()<4, mhc_esimd::kWg5120>() : launch.template operator()<4, mhc_esimd::kWg>();
+    return wg20 ? launch.template operator()<8, mhc_esimd::kWg5120>() : launch.template operator()<8, mhc_esimd::kWg>();
+  }
+  hop3::copy_add(q, plan, wire, send, block_out);
+  return mhc_post_pre(q, mhc.shape, plan.rows, mhc.res, block_out, mhc.weights, mhc.scratch, mhc.norm_w, mhc.x,
+                      mhc.mix, mhc.prev)
+      .done;
+}
 }  // namespace
 
 sycl::queue *hop3::copy_queue(sycl::queue &q) {
-  if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero) return nullptr;
+  if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero || queue_is_recording(q)) return nullptr;
   const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
   const auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
   const CopyQueueKey key{zctx, zdev};
@@ -1695,32 +1735,7 @@ sycl::event hop3::copy_add_mhc_post_pre(sycl::queue &q, const Plan &plan, const 
   const bool can_fuse = valid_mhc && can_fuse_mhc_post_pre(plan, mhc.shape, plan.rows) && mhc.norm_w != nullptr &&
                         mhc_esimd::cache_enabled();
   const bf16 *fn_vnni = can_fuse ? mhc_esimd::cached_fn_vnni(q, mhc.shape.width(), mhc.weights.fn) : nullptr;
-  if (can_fuse && fn_vnni != nullptr) {
-    const OctDma &d = wire.quad.dma;
-    const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
-    const bool local_is_lo = wire.quad.card < 4;
-    const bool i8 = plan.format == Format::i8;
-    // The peer's VRAM address goes exclusively to the copy engine.
-    q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
-    const auto inputs = plan.add_inputs(send, plan.receive(d.buf[card]), wire.quad.card);
-    auto launch = [&]<int BR, int WG>() {
-      if (i8)
-        return oct_dma_wait_add_mhc_post_pre_launch<BR, WG, true>(
-            q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles,
-            wire.error, block_out, mhc, fn_vnni);
-      return oct_dma_wait_add_mhc_post_pre_launch<BR, WG, false>(
-          q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles,
-          wire.error, block_out, mhc, fn_vnni);
-    };
-    const bool wg20 = mhc.shape.hidden == 5120;
-    if (plan.rows == 1) return wg20 ? launch.template operator()<1, mhc_esimd::kWg5120>() : launch.template operator()<1, mhc_esimd::kWg>();
-    if (plan.rows <= 4) return wg20 ? launch.template operator()<4, mhc_esimd::kWg5120>() : launch.template operator()<4, mhc_esimd::kWg>();
-    return wg20 ? launch.template operator()<8, mhc_esimd::kWg5120>() : launch.template operator()<8, mhc_esimd::kWg>();
-  }
-  copy_add(q, plan, wire, send, block_out);
-  return mhc_post_pre(q, mhc.shape, plan.rows, mhc.res, block_out, mhc.weights, mhc.scratch, mhc.norm_w, mhc.x,
-                      mhc.mix, mhc.prev)
-      .done;
+  return copy_add_mhc_post_pre_impl(q, plan, wire, send, block_out, mhc, fn_vnni);
 }
 
 sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire,
@@ -1743,6 +1758,12 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
   check_dma(q, wire.quad);
   const int tokens = rows * (n / token_width);
   const Plan plan{rows, n, d.n_max, p, pol.format(tokens), token_width};
+  // Prepare VNNI weights before intra-quad exchange so cold packing never stalls between intra-quad and Hop-3 DMA.
+  const bool valid_mhc = mhc.res && mhc.x && mhc.mix && mhc.weights.fn && mhc.weights.base && mhc.weights.scale &&
+                         mhc.scratch.part && mhc.scratch.count && plan.rows <= mhc.shape.rows_cap;
+  const bool can_fuse = valid_mhc && can_fuse_mhc_post_pre(plan, mhc.shape, plan.rows) && mhc.norm_w != nullptr &&
+                        mhc_esimd::cache_enabled();
+  const bf16 *fn_vnni = can_fuse ? mhc_esimd::cached_fn_vnni(q, mhc.shape.width(), mhc.weights.fn) : nullptr;
   float *qout = plan.scratch(d.buf[card]);
   float *send = plan.send(d.buf[card], qout);
   const mail::QuadPeers qp = mail::intra_quad_peers(wire.quad);
@@ -1756,7 +1777,7 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
     if (token_width % 128 == 0) oct_quant_i8_full<128>(q, plan, qout, send, d.sent);
     else oct_quant_i8_full<kCols>(q, plan, qout, send, d.sent);
   }
-  return copy_add_mhc_post_pre(q, plan, wire, send, block_out, mhc);
+  return copy_add_mhc_post_pre_impl(q, plan, wire, send, block_out, mhc, fn_vnni);
 }
 
 bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int rows, const float *norm_w) {
