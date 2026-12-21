@@ -106,11 +106,35 @@ void test_dispatch() {
     for (int n : caller) check(n == 100, "concurrent callers lost work");
 }
 
+void test_dispatch_futex_stress() {
+  using Clock = std::chrono::steady_clock;
+  constexpr int cycles = 50000;
+  std::vector<int> nodes(8, 0);
+  for (size_t r = 0; r < nodes.size(); ++r) nodes[r] = card_node(r, "");
+  DispatchPool pool(nodes, 0);
+  struct alignas(64) Slot {
+    int calls = 0;
+  };
+  std::array<Slot, 8> slots{};
+  const auto t0 = Clock::now();
+  for (int step = 0; step < cycles; ++step) {
+    if (step > 0 && (step & 1023) == 0) std::this_thread::sleep_for(200us);
+    pool.run([&](size_t r) {
+      if ((step & 15) == 0 && r == static_cast<size_t>((step >> 4) & 7)) std::this_thread::yield();
+      check(slots.at(r).calls++ == step, "futex stress: missed or duplicate dispatch");
+    });
+    for (const auto &s : slots) check(s.calls == step + 1, "futex stress: dispatch returned before all ranks completed");
+  }
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  std::printf("TP8 futex stress (spin_us=0), %d cycles in %.1f ms\n", cycles, elapsed_ms);
+}
+
 }  // namespace
 
 int main() try {
   test_numa();
   test_dispatch();
+  test_dispatch_futex_stress();
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "[FAIL] %s\n", e.what());
