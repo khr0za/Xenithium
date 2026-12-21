@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_iq.hpp"  // IqBlobLayout, IqExpertView (the IQ path)
-#include "xenithium/kernels/rows.hpp"  // kStepRows32 (kMoeCpuRows)
+#include "xenithium/kernels/rows.hpp"  // RowRange, kStepRows32, kStepRows64
 
 
 namespace xenithium::kernels {
@@ -42,13 +42,35 @@ enum class MoeCpuIsa { none = 0, avx2 = 1, avx512bf16 = 2 };
 MoeCpuIsa moe_cpu_detect(const std::string &want = "auto");
 const char *moe_cpu_isa_name(MoeCpuIsa isa);
 
-// CPU experts per request: every expert a 32-row step can route to (32 rows x top-10); the per-row rule cannot
-// cap a request without making a row's unit depend on its batch-mates (Model:setup_moe_cpu checks rows x topk).
-inline constexpr int kMoeCpuRows = kStepRows32;  // rows of a step the pool serves (the 64-row shape runs without it)
-inline constexpr int kMoeCpuMax = 320;  // 32 rows x top-k 10
+// Leave several single-job claims per worker for the uneven tail.
+inline constexpr int moe_cpu_job_chunk(int remaining, int workers) {
+  return remaining >= 8 * workers ? 4 : remaining >= 4 * workers ? 2 : 1;
+}
 
-// The mailbox in host memory (one per card). The card writes x, the expert list and then `req`; the pool writes y and
-// then `done = req. Field order is the device's view (moe.cpp writes it as raw words).
+inline RowRange moe_cpu_claim_jobs(std::atomic<int> &next, int total, int workers) {
+  // A stale estimate can change the chunk size. Only fetch_add assigns jobs.
+  const int remaining = total - next.load(std::memory_order_relaxed);
+  if (remaining <= 0) return {total, total};
+  const int count = moe_cpu_job_chunk(remaining, workers);
+  const int first = next.fetch_add(count, std::memory_order_relaxed);
+  if (first >= total) return {total, total};
+  return {first, first + count < total ? first + count : total};
+}
+
+// A DeepSeek step can select six distinct experts per row.
+inline constexpr int kMoeCpuRows = kStepRows64;
+inline constexpr int kMoeCpuMax = 384;
+static_assert(kMoeCpuRows == 64 && kMoeCpuMax == 6 * kMoeCpuRows);
+
+inline constexpr uint64_t moe_cpu_mask(uint32_t lo, uint32_t hi) {
+  return uint64_t{lo} | (uint64_t{hi} << 32);
+}
+inline constexpr uint64_t moe_cpu_valid_mask(int rows) {
+  return rows >= kMoeCpuRows ? ~uint64_t{0} : rows <= 0 ? 0 : (uint64_t{1} << rows) - 1;
+}
+
+// The card publishes x and the expert list before req. The pool publishes
+// y before done. Keep each polled word on its own cache line.
 struct MoeCpuMail {
   uint32_t req;  // request number (a device counter: unique across graph replays)
   uint32_t pad0[15];
@@ -58,11 +80,19 @@ struct MoeCpuMail {
   uint32_t pad3[15];
   int32_t n;  // CPU experts in this request
   int32_t rows;  // rows of the step (x rows [0, rows))
-  int32_t pad2[14];
-  uint32_t mask[kMoeCpuMax];  // per expert: bit r = the pool computes row r of it
+  int32_t row_pitch;  // GPU requests use 64. Legacy host callers supply 32-row buffers.
+  int32_t pad2[13];
+  uint32_t mask[kMoeCpuMax];  // per expert, rows 0..31
   uint64_t blob[kMoeCpuMax];  // per expert: its blob (pinned host)
+  uint32_t mask_hi[kMoeCpuMax];  // rows 32..63, written only for wide requests
+
+  int pitch() const { return row_pitch == kMoeCpuRows || rows > kStepRows32 ? kMoeCpuRows : kStepRows32; }
+  uint64_t row_mask(int i) const {
+    return moe_cpu_mask(mask[i], rows > kStepRows32 ? mask_hi[i] : 0u) & moe_cpu_valid_mask(rows);
+  }
 };
-static_assert(sizeof(MoeCpuMail) % 64 == 0, "MoeCpuMail: cache-line multiple");
+static_assert(offsetof(MoeCpuMail, done) == 64 && offsetof(MoeCpuMail, timeouts) == 128);
+static_assert(offsetof(MoeCpuMail, mask) == 256 && sizeof(MoeCpuMail) == 256 + 16 * kMoeCpuMax);
 
 // One card's blob shape (MoeShape:tp, per-card half blobs) as the pool sees it.
 struct MoeCpuShape {
@@ -95,8 +125,8 @@ struct MoeCpuShape {
 // gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(bf16 g) bf16 u), h row stride inter_c
 // down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32), y row stride ldy
 // x, h: bf16 bits. isa none = the scalar code (tests; same summation order as avx2).
-void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint32_t mask, int t0, int t1, uint16_t *h);
-void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy);
+void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint64_t mask, int t0, int t1, uint16_t *h);
+void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint64_t mask, int t0, int t1, float *y, int ldy);
 
 // The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s,
 // iq4_xs, q6_k, q4_k, q3_k, mxfp4). Use native GGUF rows for CPU down, even when the device blob is compact.
@@ -214,9 +244,10 @@ class MoeCpuPool {
   double take_step_max_us() { return static_cast<double>(step_max_ns_.exchange(0, std::memory_order_relaxed)) * 1e-3; }
   bool steal() const { return steal_; }  // XEN_MOE_CPU_STEAL=1 is in force
   uint64_t stolen() const { return stolen_.load(std::memory_order_relaxed); }  // jobs a helper finished first (work stealing)
-  // Runs one request now on the calling thread plus the pool (tests and the micro: no card involved).
+  // The mask type selects the per-expert output pitch, even for a short step.
   void run_once(int n, int rows, const uint32_t *mask, const uint8_t *const *blob);
   void run_once(int n, int rows, const uint32_t *mask, const uint64_t *blob);  // the mailbox words as given (IQ: handles)
+  void run_once(int n, int rows, const uint64_t *mask, const uint64_t *blob);  // 64-row buffers
   // The prompt group (MoeCpuGroup): plans g on the calling thread, then the pool's threads compute every expert of it
   // into g's store; waits at most timeout_ms, then throws (the pool leaves the group first: jobs are short).
   // Call it while no request of the card is in flight.
@@ -244,7 +275,8 @@ class MoeCpuPool {
     int gu_width = 16;  // output columns per tile. Native AVX2 can use 12 for a balanced TP8 gate.
     MoeCpuGroup *group = nullptr;  // a prompt group's compute (run_group): jobs over g's experts; left_dn counts its jobs
     const MoeCpuFill *fill = nullptr;  // a stream fill (start_fill): kFillJobs jobs per expert; left_dn counts them
-    uint32_t mask[kMoeCpuMax] = {};
+    int y_pitch = kMoeCpuRows;
+    uint64_t mask[kMoeCpuMax] = {};
     const uint8_t *blob[kMoeCpuMax] = {};
     const IqBlobLayout *lay[kMoeCpuMax] = {};  // IQ path: the expert's layout and this card's part (resolve)
     IqExpertView view[kMoeCpuMax] = {};
@@ -270,7 +302,8 @@ class MoeCpuPool {
   void compute_steal(Req &q, uint32_t g);  // XEN_MOE_CPU_STEAL=1: see the class comment
   bool steal_job(Req &q, uint32_t g, int j);  // computes job j into scratch; true = this thread won the claim
   void serve(uint32_t r);  // thread 0: one request of the mailbox
-  void count_request(const uint32_t *mask, int n);  // thread 0: experts_ and row_picks_, before the request's done word
+  void run_request(int n, int rows, const uint64_t *mask, const uint64_t *blob, int pitch);
+  void count_request(const uint64_t *mask, int n);  // thread 0: experts_ and row_picks_, before the request's done word
   // Thread 0: the views of n handles (pin when the shape has one, else resolve), and the job order.
   void views(const uint64_t *handle, int n, const IqBlobLayout **lay, IqExpertView *view, const std::atomic<int> **ready, int *slot, int *ord);
   void unpin(const int *slot, int n);
@@ -291,7 +324,7 @@ class MoeCpuPool {
   std::unique_ptr<uint16_t[]> local_x_;
   float *y_;
   std::vector<std::thread> th_;
-  std::vector<uint16_t> h_;  // [kMoeCpuMax][kStepRows32][hs_]
+  std::vector<uint16_t> h_;  // [kMoeCpuMax][kMoeCpuRows][hs_]
   int hs_ = 0, hoff_ = 0;  // h row stride (IQ: IqBlobLayout::dn_k, else inter_c), this card's offset in a row (card x h_pad)
   Req req_[2];
   uint32_t seen0_ = 0;  // the mailbox's request number when the pool started

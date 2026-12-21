@@ -15,6 +15,7 @@
 //   $XEN_DS_IQ_GOLDEN_DATA (extract_iq_ds.py --golden --no-ref), golden set: $XEN_DS_GOLDEN.
 //   Info (no check): the same sum with llama.cpp's rounding (x and h to Q8_K: int8 in blocks of 256, fp32 g, u, h).
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,10 +23,12 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "xenithium/kernels/moe/iq_compact.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "../src/kernels/moe/iq_decode_pass.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
@@ -908,6 +911,195 @@ void check_prefill_strips() {
   }
 }
 
+void check_cpu_masks() {
+  static_assert(k::kMoeCpuRows == 64 && k::kMoeCpuMax == 6 * k::kMoeCpuRows);
+  alignas(64) k::MoeCpuMail mail{};
+  mail.rows = 32;
+  mail.mask[0] = 0x80000001u;
+  mail.mask_hi[0] = UINT32_MAX;
+  CHECK(mail.pitch() == 32 && mail.row_mask(0) == 0x80000001u, "32-row request ignores stale high bits");
+  for (int rows = 33; rows <= 64; ++rows) {
+    mail.rows = rows;
+    mail.n = rows * 6;
+    mail.blob[0] = 0x123456789abcdef0ull;
+    // Six distinct experts per row fills all 384 slots at 64 rows.
+    for (int i = 0; i < mail.n; ++i) {
+      const int r = i / 6;
+      const uint32_t bit = uint32_t{1} << (r % 32);
+      mail.mask[i] = r < 32 ? bit : 0;
+      mail.mask_hi[i] = r < 32 ? 0 : bit;
+    }
+    bool ok = mail.blob[0] == 0x123456789abcdef0ull;
+    uint64_t all = 0;
+    for (int i = 0; i < mail.n; ++i) {
+      const uint64_t mask = mail.row_mask(i);
+      ok &= mask == (uint64_t{1} << (i / 6));
+      all |= mask;
+    }
+    mail.mask[0] = static_cast<uint32_t>(all);
+    mail.mask_hi[0] = static_cast<uint32_t>(all >> 32);
+    CHECK(ok && mail.pitch() == 64 && all == (UINT64_MAX >> (64 - rows)) && mail.row_mask(0) == all,
+          "%d rows pack each pick and the shared expert without overflow", rows);
+    mail.mask_hi[0] = UINT32_MAX;
+    CHECK(mail.row_mask(0) == all, "%d rows ignore inactive high bits", rows);
+  }
+}
+
+void check_cpu_jobs() {
+  constexpr int hidden = 256, inter = 256, cards = 8, ic = inter / cards, rows = 64;
+  constexpr int tiles = hidden / 16, total = rows * tiles;
+  constexpr auto isa = k::MoeCpuIsa::none;
+  constexpr float clamp = 10.f;
+  const auto l = k::iq_tp_layout(hidden, inter, cards, k::IqType::mxfp4, k::IqType::mxfp4);
+  std::mt19937 rng(16003);
+  std::vector<uint8_t> blob(l.bytes);
+  for (auto &v : blob) v = static_cast<uint8_t>(rng());
+  for (size_t i = 0; i < blob.size(); i += 17) blob[i] = static_cast<uint8_t>(120 + rng() % 4);
+  auto view = k::iq_view(l, blob.data());
+  std::vector<uint16_t> x(rows * hidden), h(rows * ic);
+  for (auto &v : x) v = static_cast<uint16_t>((0x3e00u + rng() % 256) | (rng() & 0x8000u));
+  std::vector<float> ref(rows * hidden), got(ref.size());
+  const uint16_t *xr[rows], *hr[rows];
+  uint16_t *hg[rows];
+  float *yr[rows];
+  for (int r = 0; r < rows; ++r) {
+    xr[r] = x.data() + r * hidden;
+    hr[r] = hg[r] = h.data() + r * ic;
+    yr[r] = ref.data() + r * hidden;
+  }
+  k::moe_cpu_iq_gate_up_rows(isa, l, view, clamp, xr, rows, 0, ic / 16, hg);
+  auto down = [&](int job) {
+    const int r = job / tiles, t = job % tiles;
+    k::moe_cpu_iq_down_rows(isa, l, view, hr + r, 1, t, t + 1, yr + r);
+  };
+  for (int j = 0; j < total; ++j) down(j);
+  CHECK(std::any_of(ref.begin(), ref.end(), [](float v) { return v != 0.f; }), "MXFP4 reference has nonzero output");
+  for (int r = 0; r < rows; ++r) yr[r] = got.data() + r * hidden;
+
+  // Simulate up to 96 workers. Finish each wave of claims in reverse order.
+  for (int workers = 1; workers <= 96; ++workers) {
+    std::atomic<int> next{0};
+    std::vector<k::RowRange> wave(workers);
+    std::fill(got.begin(), got.end(), -12345.f);
+    int done = 0;
+    bool ok = true;
+    while (done < total && ok) {
+      const int before = done;
+      for (auto &jobs : wave) {
+        jobs = k::moe_cpu_claim_jobs(next, total, workers);
+        const int left = total - done;
+        const int count = left >= 8 * workers ? 4 : left >= 4 * workers ? 2 : left > 0 ? 1 : 0;
+        ok &= jobs.lo == done && jobs.hi == done + count;
+        done += count;
+      }
+      if (!ok || done == before) break;
+      for (auto w = wave.rbegin(); w != wave.rend(); ++w)
+        for (int j = w->lo; j < w->hi; ++j) down(j);
+    }
+    CHECK(ok && done == total && k::moe_cpu_claim_jobs(next, total, workers).rows() == 0 &&
+              std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0,
+          "chunked MXFP4 down matches single jobs for %d workers", workers);
+  }
+
+  // Include sparse picks on both sides of the word boundary and the final row.
+  k::MoeCpuShape shape;
+  shape.hidden = hidden;
+  shape.inter_c = ic;
+  shape.cards = cards;
+  shape.card = cards - 1;
+  shape.iq = &l;
+  shape.act_clamp = clamp;
+  shape.resolve_ctx = &view;
+  shape.resolve = [](void *p, uint64_t, int) { return *static_cast<const k::IqExpertView *>(p); };
+  k::MoeCpuOptions opts;
+  opts.isa = isa;
+  opts.threads = 3;
+  alignas(64) k::MoeCpuMail mail{};
+  const uint64_t handles[] = {0, 1, 2};
+  std::vector<float> actual(3 * rows * hidden), expected(actual.size());
+  // Exercise the actual chunked scheduler even on scalar-only test hosts.
+  const char *old_fast = std::getenv("XEN_MOE_CPU_FAST");
+  const bool had_fast = old_fast != nullptr;
+  const std::string saved_fast = had_fast ? old_fast : "";
+  setenv("XEN_MOE_CPU_FAST", "1", 1);
+  k::MoeCpuPool pool(shape, opts, &mail, x.data(), actual.data());
+  if (had_fast) setenv("XEN_MOE_CPU_FAST", saved_fast.c_str(), 1);
+  else unsetenv("XEN_MOE_CPU_FAST");
+  uint64_t picks = 0;
+  for (int nr = 33; nr <= rows; ++nr) {
+    const uint64_t last = uint64_t{1} << (nr - 1);
+    const uint64_t masks[] = {nr == rows ? UINT64_MAX : 1, 0x180000001ull | last, last};
+    std::fill(actual.begin(), actual.end(), -12345.f);
+    expected = actual;
+    for (int e = 0; e < 3; ++e)
+      for (int r = 0; r < nr; ++r)
+        if ((masks[e] >> r) & 1) {
+          std::copy_n(ref.data() + r * hidden, hidden, expected.data() + (e * rows + r) * hidden);
+          ++picks;
+        }
+    pool.run_once(3, nr, masks, handles);
+    CHECK(mail.req == mail.done && pool.row_picks() == picks &&
+              std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0,
+          "MXFP4 pool preserves 64-row pitch, each pick and untouched rows for %d rows", nr);
+  }
+  const uint32_t legacy[] = {1u, 0x80000000u};
+  pool.run_once(2, 32, legacy, handles);
+  CHECK(mail.pitch() == 32 && pool.row_picks() == picks + 2 &&
+            std::memcmp(actual.data() + 63 * hidden, ref.data() + 31 * hidden, hidden * sizeof(float)) == 0,
+        "legacy request after a wide request uses 32-row pitch");
+
+  // A short final chunk still uses the 64-row GPU stride. Its first
+  // activation is a copy of row 63, distinct from the first chunk's row 0.
+  k::MoeCpuMail chunks[2]{};
+  for (auto &chunk : chunks) {
+    chunk.n = 1;
+    chunk.row_pitch = rows;
+    chunk.mask[0] = 1u;
+    chunk.blob[0] = handles[0];
+  }
+  chunks[0].rows = rows;
+  chunks[0].mask_hi[0] = 0x80000001u;
+  chunks[1].rows = 1;
+  auto gx = x;
+  gx.insert(gx.end(), x.end() - hidden, x.end());
+  k::MoeCpuGroup group;
+  group.chunks = 2;
+  group.mail = chunks;
+  group.x = gx.data();
+  pool.run_group(group, 5000);
+  pool.serve_group(&group);
+  const uint64_t mixed = (uint64_t{1} << 63) | (uint64_t{1} << 32) | 1;
+  const uint64_t first = 1;
+  std::fill(actual.begin(), actual.end(), -12345.f);
+  pool.run_once(1, rows, &mixed, handles);
+  bool same = group.experts() == 1 && group.pairs() == 4;
+  for (int r : {0, 32, 63})
+    same &= std::memcmp(actual.data() + r * hidden, ref.data() + r * hidden, hidden * sizeof(float)) == 0;
+  pool.run_once(1, 1, &first, handles);
+  CHECK(same && mail.pitch() == 64 && pool.group_missed() == 0 &&
+            std::memcmp(actual.data(), ref.data() + 63 * hidden, hidden * sizeof(float)) == 0,
+        "group replay keeps both mask words and the short final chunk's pitch");
+  pool.serve_group(&group);
+  pool.run_once(1, rows, &first, handles);
+  pool.serve_group(nullptr);
+  CHECK(pool.group_missed() == 1, "a change to the upper word invalidates group replay");
+
+  const uint32_t req = mail.req;
+  auto rejected = [&](int n, int nr, uint64_t mask) {
+    uint64_t invalid[k::kMoeCpuMax + 1] = {mask}, ids[k::kMoeCpuMax + 1] = {};
+    try {
+      pool.run_once(n, nr, invalid, ids);
+    } catch (const std::invalid_argument &) {
+      return mail.req == req;
+    }
+    return false;
+  };
+  CHECK(rejected(-1, 64, 1) && rejected(385, 64, 1), "reject invalid expert counts before submission");
+  CHECK(rejected(1, 0, 1) && rejected(1, 65, 1), "reject invalid row counts before submission");
+  CHECK(rejected(1, 32, uint64_t{1} << 32) && rejected(1, 63, uint64_t{1} << 63),
+        "reject picks beyond the last row before submission");
+}
+
 void check_wide_down_dispatch() {
   using T = k::IqType;
   for (int cards : {4, 8}) {
@@ -1248,6 +1440,8 @@ int main(int argc, char **argv) {
   check_prefill_k_decoders();
   check_prefill_prequant();
   check_prefill_strips();
+  check_cpu_masks();
+  check_cpu_jobs();
   check_wide_down_dispatch();
   check_compact_down_records();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
