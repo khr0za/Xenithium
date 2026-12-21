@@ -15,6 +15,7 @@
 
 #include "dspark_batch.hpp"
 #include "dspark_gpu_markov.hpp"
+#include "pp2_tp4.hpp"
 #include "step_graph.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/util/env.hpp"
@@ -1926,6 +1927,86 @@ class DSparkSchedule {
     }
     run(host);
     maybe_launch_async_predraft(host);
+  }
+
+  // Deterministic 2-microbatch PP2 Stage 0 start (uniform width per microbatch, zero verified_ mutation).
+  void pp2_stage0_verify_start(int lane, const std::vector<SpecSeg> &segs, int width, bool async,
+                               bool defer_dst0_copy) {
+    if (segs.empty() || width < 1) throw std::invalid_argument("DSpark PP2 2-phase empty verify batch");
+    const int n = static_cast<int>(segs.size()) * width;
+    if (n > m_.step_rows_cap()) throw std::invalid_argument("DSpark PP2 2-phase verify exceeds step_rows_cap");
+    std::vector<int> slots;
+    std::vector<int32_t> input;
+    slots.reserve(segs.size());
+    input.reserve(static_cast<size_t>(n));
+    for (const auto &s : segs) {
+      if (s.slot < 0 || s.slot >= int(slots_.size()) || !s.tokens || s.rows < 1 || s.rows > width)
+        throw std::invalid_argument("DSpark PP2 2-phase invalid verify segment");
+      if (static_cast<int64_t>(width) > m_.capacity() - m_.position(s.slot))
+        throw std::invalid_argument("DSpark PP2 2-phase verify exceeds context");
+      slots.push_back(s.slot);
+      input.insert(input.end(), s.tokens, s.tokens + s.rows);
+      input.insert(input.end(), width - s.rows, s.tokens[0]);
+    }
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::Stage0Start;
+    cmd.lane = lane & 1;
+    cmd.slots = slots.data();
+    cmd.count = static_cast<int>(slots.size());
+    cmd.tokens = input.data();
+    cmd.seg_rows = width;
+    cmd.rows = n;
+    cmd.async = async;
+    cmd.defer_dst0_copy = defer_dst0_copy;
+    if (!pp2::dispatch_two_phase(m_, cmd))
+      throw std::logic_error("DSpark PP2 2-phase Stage0Start unhandled by model");
+  }
+
+  // Deterministic 2-microbatch PP2 Stage 1 finish (populates verified_ & picks_ for picks/logits/accept).
+  void pp2_stage1_verify_finish(int lane, const std::vector<SpecSeg> &segs, int width) {
+    if (segs.empty() || width < 1) throw std::invalid_argument("DSpark PP2 2-phase empty verify batch");
+    drain_async_predraft();
+    const int n = static_cast<int>(segs.size()) * width;
+    if (n > m_.step_rows_cap()) throw std::invalid_argument("DSpark PP2 2-phase verify exceeds step_rows_cap");
+    verified_.clear();
+    last_windows_.clear();
+    tokens_.clear();
+    picks_.clear();
+    logits_.clear();
+    window_mode_ = false;
+    single_ = true;
+    std::vector<int> slots;
+    std::vector<int32_t> input;
+    slots.reserve(segs.size());
+    input.reserve(static_cast<size_t>(n));
+    for (const auto &s : segs) {
+      if (s.slot < 0 || s.slot >= int(slots_.size()) || !s.tokens || s.rows < 1 || s.rows > width)
+        throw std::invalid_argument("DSpark PP2 2-phase invalid verify segment");
+      verified_.push_back({s.slot, int(tokens_.size()), s.rows, width, -1, -1, false, {}, m_.position(s.slot)});
+      tokens_.insert(tokens_.end(), s.tokens, s.tokens + s.rows);
+      slots.push_back(s.slot);
+      input.insert(input.end(), s.tokens, s.tokens + s.rows);
+      input.insert(input.end(), width - s.rows, s.tokens[0]);
+    }
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::Stage1Finish;
+    cmd.lane = lane & 1;
+    cmd.slots = slots.data();
+    cmd.count = static_cast<int>(slots.size());
+    cmd.tokens = input.data();
+    cmd.seg_rows = width;
+    cmd.rows = n;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!pp2::dispatch_two_phase(m_, cmd))
+      throw std::logic_error("DSpark PP2 2-phase Stage1Finish unhandled by model");
+    observe_step_time(n, t0);
+    picks_.resize(tokens_.size());
+    const auto ids = m_.tokens(n);
+    for (size_t i = 0; i < verified_.size(); ++i) {
+      const auto &s = verified_[i];
+      const size_t start = i * static_cast<size_t>(width);
+      std::copy_n(ids.data() + start, s.rows, picks_.data() + s.offset);
+    }
   }
 
   bool verified() const { return !verified_.empty(); }

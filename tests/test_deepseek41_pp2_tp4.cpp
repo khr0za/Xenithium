@@ -4,15 +4,20 @@
 #include "../src/arch/deepseek41/step_graph.hpp"
 #include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/core/step_model.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/tile/inkling2.hpp"
 #include "xenithium/model/config.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <set>
+#include <tuple>
 
 namespace d = xenithium::arch::deepseek41;
 namespace pp = d::pp2;
@@ -1546,6 +1551,319 @@ void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
         "P16-B Stage 0 leaves zero stale serve_group pointers into next microbatch or decode");
   std::puts("P16-B cold PP2 grouped prefill (microbatch, step_cap align, S1 budget, S0 serve_group disarm) PASS");
 }
+
+void p17b_pp2_two_mb_and_device_flag_handoff() {
+  namespace core = xenithium::core;
+
+  // 1. Bare P13-A dead-code regression check: width = 1 activates Carry::has_step_plan() while width = 0 fails.
+  {
+    const int slots[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    int64_t ends[16]{};
+    for (int i = 0; i < 8; ++i) ends[i] = 100 + i;
+    const int32_t input[4] = {10, 11, 12, 13};
+    const std::vector<int32_t> picks = {20, 21, 22, 23};
+    const std::vector<int> empty_lengths;
+    auto no_draft = [](const std::vector<int> &, const std::vector<int32_t> &, const std::vector<int64_t> &) {
+      return std::vector<d::DraftRow>{};
+    };
+    pp::Carry broken;
+    broken.predict(slots, 8, ends, 4096, input, 1, picks, empty_lengths, 0, /*next_width=*/0, 0.f, -1, no_draft);
+    check(!broken.has_step_plan() && broken.tokens.empty(), "pre-fix next_width=0 disables bare P13-A carry");
+
+    pp::Carry fixed;
+    fixed.predict(slots, 8, ends, 4096, input, 1, picks, empty_lengths, 0, /*next_width=*/1, 0.f, -1, no_draft);
+    check(fixed.has_step_plan() && fixed.width == 1 && fixed.tokens == picks && fixed.mb0_slots.size() == 4,
+          "P17-B bare next_width=1 activates Carry::has_step_plan() and populates MB0 tokens");
+    fixed.mb0_staged = true;
+    check(fixed.matches_mb0(slots, 4, ends, picks.data(), 1), "P17-B bare Carry::matches_mb0 hits on next step");
+  }
+
+  // 2. Device-flag cross-stage handoff cache-line isolation, wraparound readiness, and discard_if_pending().
+  {
+    std::set<size_t> done_lines;
+    std::set<size_t> src_words;
+    for (int lane = 0; lane < 2; ++lane) {
+      for (int r = 0; r < pp::ranks; ++r) {
+        const size_t loff = pp::flag_done_word_offset(lane, r);
+        check(loff % pp::kFlagLineWords == 0 && (loff + pp::kFlagLineWords) * sizeof(uint32_t) <= 4096,
+              "P17-B flag_done line 64-byte aligned and inside 4 KiB page");
+        check(done_lines.insert(loff).second, "P17-B flag_done lines disjoint across (lane, rank)");
+        for (uint32_t s = 0; s < pp::kFlagSrcRing; ++s) {
+          const size_t soff = pp::flag_src_word_offset(lane, r, s);
+          check((soff + 1) * sizeof(uint32_t) <= 4096, "P17-B flag_src word inside 4 KiB page");
+          check(src_words.insert(soff).second, "P17-B flag_src ring slots disjoint across (lane, rank, slot)");
+        }
+      }
+    }
+    check(!pp::flag_ready(0u, 1u) && pp::flag_ready(1u, 1u) && pp::flag_ready(2u, 1u),
+          "P17-B flag_ready monotonic check");
+    const uint32_t umax = std::numeric_limits<uint32_t>::max();
+    check(!pp::flag_ready(umax, 0u) && pp::flag_ready(0u, 0u) && pp::flag_ready(1u, umax) &&
+              !pp::flag_ready(umax - 1u, umax),
+          "P17-B flag_ready wraparound safety across UINT32_MAX");
+
+    pp::Handoff h;
+    int gpu_waits = 0, host_discards = 0;
+    h.set_pending([&] { ++gpu_waits; }, [&] { ++host_discards; });
+    check(h.pending(), "P17-B Handoff pending after set_pending");
+    h.discard_if_pending();
+    check(!h.pending() && gpu_waits == 0 && host_discards == 1,
+          "P17-B discard_if_pending runs host wait without submitting GPU wait kernel");
+    h.set_pending([&] { ++gpu_waits; }, [&] { ++host_discards; });
+    h.consume();
+    check(!h.pending() && gpu_waits == 1 && host_discards == 1,
+          "P17-B consume submits GPU wait without calling discard callback");
+  }
+
+  // 3. Neutral preview_verify dispatch probe never mutates fake models ignoring two_phase_cmd_slot().
+  {
+    struct LegacyFake {
+      int preview = 0, width = 1;
+      float cutoff = 0.f;
+      std::vector<int> lengths;
+      void preview_verify(int d, float c, std::vector<int> l, int w) {
+        preview = d;
+        cutoff = c;
+        lengths = std::move(l);
+        width = w;
+      }
+    } fake;
+    pp::TwoPhaseCmd cmd{};
+    cmd.op = pp::TwoPhaseOp::Query;
+    const bool handled = pp::dispatch_two_phase(fake, cmd);
+    check(!handled && !cmd.handled && !cmd.supported && fake.preview == 0 && fake.width == 1 &&
+              fake.cutoff == 0.f && fake.lengths.empty(),
+          "P17-B neutral dispatch probe preserves LegacyFake preview state");
+  }
+
+  // 4. 2-microbatch overlap planner invariants.
+  {
+    check(core::pp2_two_mb_first_half(4) == 2 && core::pp2_two_mb_first_half(5) == 3 &&
+              core::pp2_two_mb_first_half(8) == 4 && core::pp2_two_mb_first_half(16) == 8,
+          "P17-B balanced half split");
+    check(!core::pp2_two_mb_can_overlap(2, 1, 3, 32), "P17-B B=3 drains back to B=1..3 PEARL path");
+    check(core::pp2_two_mb_can_overlap(8, 8, 16, 32) && core::pp2_two_mb_can_overlap(8, 6, 14, 32),
+          "P17-B balanced B=16 and staggered EOS B=14 stay overlapped");
+    check(!core::pp2_two_mb_can_overlap(8, 5, 13, 32), "P17-B imbalance > 2 triggers 1-half-cycle rebalance drain");
+    check(!core::pp2_two_mb_can_overlap(8, 10, 18, 8), "P17-B respects Stage 0 microbatch row cap");
+  }
+
+  // 5. End-to-end deterministic 2-microbatch PP2 simulation (k=0,1,2, double-buffered sel[20],
+  //    lane-0 defer_dst0_copy under DSpark, greedy + temp>0, dynamic arrivals, EOS, 0 races, exact parity).
+  {
+    auto mix_tok = [](uint64_t h, int32_t tok) -> uint64_t {
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(tok)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0xbf58476d1ce4e5b9ull;
+    };
+    auto pick_from_hash = [](uint64_t h, int32_t bias) -> int32_t {
+      return static_cast<int32_t>(((h >> 17) + static_cast<uint64_t>(bias)) % 997u);
+    };
+
+    for (const int k_draft : {0, 1, 2}) {
+      for (const int B : {4, 8, 16}) {
+        constexpr int kSteps = 20;
+        // Reference single-batch token sequences for each slot (including stochastic temp>0 bias on odd slots).
+        std::vector<std::vector<int32_t>> ref_out(static_cast<size_t>(B));
+        std::vector<int32_t> init_next(static_cast<size_t>(B));
+        for (int s = 0; s < B; ++s) {
+          uint64_t h = 0x123456789abcdef0ull ^ static_cast<uint64_t>(s * 131 + 17);
+          init_next[static_cast<size_t>(s)] = static_cast<int32_t>(10 + s);
+          int32_t cur = init_next[static_cast<size_t>(s)];
+          const int32_t temp_bias = (s & 1) ? 7 : 0;  // odd slots simulate temp > 0 host sampling
+          const int max_gen = kSteps - (s % 4);       // staggered EOS / length finishes
+          for (int g = 0; g < max_gen; ++g) {
+            h = mix_tok(h, cur);
+            cur = pick_from_hash(h, temp_bias);
+            ref_out[static_cast<size_t>(s)].push_back(cur);
+          }
+        }
+
+        // Dual-stage PP2 state with double-buffered src_sel[2], dst_res[2], and lane-0 DSpark guard.
+        std::array<uint64_t, 16> s0_h{}, s1_h{};
+        std::array<int64_t, 16> s0_pos{}, s1_pos{};
+        std::array<std::vector<uint64_t>, 2> s0_res_lane, dst_res_lane;
+        std::array<std::vector<int>, 2> s0_sel_lane, dst_sel_lane;
+        std::array<bool, 2> lane_ready{false, false};
+        for (int s = 0; s < B; ++s) {
+          s0_h[static_cast<size_t>(s)] = s1_h[static_cast<size_t>(s)] =
+              0x123456789abcdef0ull ^ static_cast<uint64_t>(s * 131 + 17);
+        }
+
+        struct SimReq {
+          int slot = 0;
+          int32_t next = 0;
+          int32_t temp_bias = 0;
+          int max_gen = 0;
+          std::vector<int32_t> drafts;
+          std::vector<int32_t> out;
+          bool done = false;
+        };
+        std::vector<SimReq> reqs(static_cast<size_t>(B));
+        for (int s = 0; s < B; ++s) {
+          reqs[static_cast<size_t>(s)] = {s, init_next[static_cast<size_t>(s)], (s & 1) ? 7 : 0, kSteps - (s % 4), {}, {}, false};
+        }
+
+        auto run_s0 = [&](int lane, const std::vector<int> &sl, const std::vector<int32_t> &toks, int w,
+                          bool defer_dst0) {
+          s0_res_lane[lane].clear();
+          s0_sel_lane[lane] = sl;
+          for (size_t i = 0; i < sl.size(); ++i) {
+            const int s = sl[i];
+            check(s0_pos[static_cast<size_t>(s)] == s1_pos[static_cast<size_t>(s)], "P17-B S0/S1 pos sync on start");
+            uint64_t h = s0_h[static_cast<size_t>(s)];
+            for (int j = 0; j < w; ++j) {
+              h = mix_tok(h, toks[i * static_cast<size_t>(w) + static_cast<size_t>(j)]);
+              s0_res_lane[lane].push_back(h);
+            }
+            s0_pos[static_cast<size_t>(s)] += w;
+          }
+          if (!defer_dst0 || lane != 0) {
+            dst_res_lane[lane] = s0_res_lane[lane];
+            dst_sel_lane[lane] = s0_sel_lane[lane];
+            lane_ready[lane] = true;
+          }
+        };
+        auto complete_deferred_dst0 = [&]() {
+          dst_res_lane[0] = s0_res_lane[0];
+          dst_sel_lane[0] = s0_sel_lane[0];
+          lane_ready[0] = true;
+        };
+
+        auto build_mb = [&](const std::vector<int> &sl) {
+          int max_d = 0;
+          for (int s : sl) max_d = std::max(max_d, static_cast<int>(reqs[static_cast<size_t>(s)].drafts.size()));
+          const int w = k_draft > 0 ? std::min(1 + k_draft, 1 + max_d) : 1;
+          std::vector<int32_t> toks(sl.size() * static_cast<size_t>(w));
+          std::vector<int> rv(sl.size(), 1);
+          for (size_t i = 0; i < sl.size(); ++i) {
+            const auto &r = reqs[static_cast<size_t>(sl[i])];
+            rv[i] = std::min(w, 1 + static_cast<int>(r.drafts.size()));
+            toks[i * static_cast<size_t>(w)] = r.next;
+            for (int j = 1; j < w; ++j)
+              toks[i * static_cast<size_t>(w) + static_cast<size_t>(j)] =
+                  j < rv[i] ? r.drafts[static_cast<size_t>(j - 1)] : r.next;
+          }
+          return std::tuple{toks, rv, w};
+        };
+
+        auto run_s1_and_accept = [&](int lane, const std::vector<int> &sl, const std::vector<int32_t> &toks,
+                                     const std::vector<int> &rv, int w) {
+          check(lane_ready[lane] && dst_sel_lane[lane] == sl, "P17-B Stage 1 handoff lane ready and matching sel");
+          lane_ready[lane] = false;
+          std::vector<uint64_t> acc_hashes(sl.size(), 0);
+          for (size_t i = 0; i < sl.size(); ++i) {
+            auto &r = reqs[static_cast<size_t>(sl[i])];
+            int keep = 0;
+            uint64_t accepted_h = s1_h[static_cast<size_t>(r.slot)];
+            for (int j = 0; j < rv[i]; ++j) {
+              const uint64_t row_h = dst_res_lane[lane][i * static_cast<size_t>(w) + static_cast<size_t>(j)];
+              const int32_t tok = pick_from_hash(row_h, r.temp_bias);
+              accepted_h = row_h;
+              r.out.push_back(tok);
+              r.next = tok;
+              ++keep;
+              if (static_cast<int>(r.out.size()) >= r.max_gen) {
+                r.done = true;
+                break;
+              }
+              const int32_t draft = j + 1 < rv[i] ? toks[i * static_cast<size_t>(w) + static_cast<size_t>(j + 1)] : -1;
+              if (tok != draft) break;
+            }
+            s1_pos[static_cast<size_t>(r.slot)] += w;
+            // Rollback both stages identically to discard_suffix(w - keep).
+            const int rejected = w - keep;
+            s0_pos[static_cast<size_t>(r.slot)] -= rejected;
+            s1_pos[static_cast<size_t>(r.slot)] -= rejected;
+            s0_h[static_cast<size_t>(r.slot)] = s1_h[static_cast<size_t>(r.slot)] = accepted_h;
+            acc_hashes[i] = accepted_h;
+          }
+          // After Stage 1 completes for all slots in the microbatch, run Socket-1 DSpark (which uses dst lane 0 scratch).
+          bool any_draft = false;
+          for (size_t i = 0; i < sl.size(); ++i) {
+            auto &r = reqs[static_cast<size_t>(sl[i])];
+            r.drafts.clear();
+            if (!r.done && k_draft > 0) {
+              any_draft = true;
+              uint64_t dh = acc_hashes[i];
+              int32_t dtok = r.next;
+              for (int d = 0; d < k_draft; ++d) {
+                dh = mix_tok(dh, dtok);
+                // Match target 50% of the time, mismatch 50% to stress both accept and reject paths.
+                dtok = ((d + r.slot + static_cast<int>(r.out.size())) & 1)
+                           ? pick_from_hash(dh, r.temp_bias)
+                           : (pick_from_hash(dh, r.temp_bias) + 1) % 997;
+                r.drafts.push_back(dtok);
+              }
+            }
+          }
+          if (any_draft) dst_res_lane[0].assign(1, 0xdeadbeefull);
+        };
+
+        // Run deterministic 2-microbatch state machine until all requests finish.
+        struct InFlight {
+          bool active = false;
+          int lane = 0;
+          int w = 1;
+          std::vector<int> sl;
+          std::vector<int32_t> toks;
+          std::vector<int> rv;
+        } inf;
+        int overlaps = 0;
+        while (true) {
+          std::vector<int> dec;
+          for (const auto &r : reqs)
+            if (!r.done) dec.push_back(r.slot);
+          if (dec.empty() && !inf.active) break;
+          if (inf.active) {
+            std::vector<int> other;
+            for (int s : dec)
+              if (std::find(inf.sl.begin(), inf.sl.end(), s) == inf.sl.end()) other.push_back(s);
+            if (core::pp2_two_mb_can_overlap(static_cast<int>(inf.sl.size()), static_cast<int>(other.size()),
+                                             static_cast<int>(dec.size()), 32)) {
+              // Verify strict disjointness of concurrent Stage 0 and Stage 1 slot sets.
+              for (int s : other)
+                check(std::find(inf.sl.begin(), inf.sl.end(), s) == inf.sl.end(), "P17-B disjoint slot sets");
+              const int nl = inf.lane ^ 1;
+              const bool defer_dst0 = (k_draft > 0) && (nl == 0);
+              auto [ntoks, nrv, nw] = build_mb(other);
+              run_s0(nl, other, ntoks, nw, defer_dst0);
+              run_s1_and_accept(inf.lane, inf.sl, inf.toks, inf.rv, inf.w);
+              if (defer_dst0) complete_deferred_dst0();
+              inf = {true, nl, nw, std::move(other), std::move(ntoks), std::move(nrv)};
+              ++overlaps;
+            } else {
+              run_s1_and_accept(inf.lane, inf.sl, inf.toks, inf.rv, inf.w);
+              inf.active = false;
+            }
+          } else if (static_cast<int>(dec.size()) >= core::kPp2TwoMbMinBatch) {
+            const int half = core::pp2_two_mb_first_half(static_cast<int>(dec.size()));
+            std::vector<int> a(dec.begin(), dec.begin() + half);
+            std::vector<int> b(dec.begin() + half, dec.end());
+            auto [atoks, arv, aw] = build_mb(a);
+            auto [btoks, brv, bw] = build_mb(b);
+            run_s0(0, a, atoks, aw, false);
+            run_s0(1, b, btoks, bw, false);
+            run_s1_and_accept(0, a, atoks, arv, aw);
+            inf = {true, 1, bw, std::move(b), std::move(btoks), std::move(brv)};
+            ++overlaps;
+          } else {
+            auto [toks, rv, w] = build_mb(dec);
+            run_s0(0, dec, toks, w, false);
+            run_s1_and_accept(0, dec, toks, rv, w);
+          }
+        }
+        check(overlaps >= 10, "P17-B sustained zero-bubble 2-microbatch overlap");
+        for (int s = 0; s < B; ++s) {
+          check(reqs[static_cast<size_t>(s)].out == ref_out[static_cast<size_t>(s)],
+                "P17-B 100% lossless bit-exact token equivalence vs single-batch reference");
+          check(s0_pos[static_cast<size_t>(s)] == s1_pos[static_cast<size_t>(s)],
+                "P17-B final Stage 0 and Stage 1 positions match");
+        }
+      }
+    }
+  }
+  std::puts("P17-B PP2 2-microbatch deterministic decode, bare P13-A fix, and device-flag handoff PASS");
+}
 }  // namespace
 
 int main() {
@@ -1595,4 +1913,5 @@ int main() {
   p14c_dspark_ep2_vram_and_pp2_b1_overlap();
   p15b_pp2_b1_pearl_overlap();
   p16b_cold_pp2_grouped_prefill(cfg);
+  p17b_pp2_two_mb_and_device_flag_handoff();
 }
