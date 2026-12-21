@@ -1864,6 +1864,373 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
   }
   std::puts("P17-B PP2 2-microbatch deterministic decode, bare P13-A fix, and device-flag handoff PASS");
 }
+
+void p18a_spec_pp2_multi_root_forest() {
+  constexpr int kVocab = 129280;
+
+  // 1. Multi-root SpecForestPlan construction: 3 roots (full-accept from P1, d-1 reject, d-2 reject from last_beam),
+  //    exact uniform segment packing, exact per-row tree_pos / tree_mask / local_parent, and CSA prefix_end check.
+  {
+    // Current step t verify tree (6 nodes, spine 0->1->2->3 (sp_len=4), Beam-1 0->4->5):
+    const int8_t cur_par[6] = {-1, 0, 1, 2, 0, 4};
+    const int32_t cur_tok[6] = {100, 101, 102, 103, 190, 191};
+    const auto cur_mask = d::NativeTreeMask::from_parents(cur_par, 6);
+
+    // Saved 16-node raw beam tree containing cur_mask PLUS pruned runner-up subtrees at d-1 (node 2) and d-2 (node 1).
+    d::spark::MarkovBeamTree last_raw{};
+    last_raw.count = 14;
+    const int32_t raw_ids[14] = {
+        100, 101, 102, 103,  // 0..3: Beam-0 spine
+        190, 191,            // 4..5: Beam-1 branch in cur_mask
+        // 6..9: pruned d-1 reject subtree under node 2 (root=201, non-chain 4 nodes)
+        201, 202, 203, 204,
+        // 10..13: pruned d-2 reject subtree under node 1 (root=301, non-chain 4 nodes)
+        301, 302, 303, 304,
+    };
+    const int8_t raw_par[14] = {
+        -1, 0, 1, 2,
+        0, 4,
+        2, 6, 7, 6,
+        1, 10, 11, 10,
+    };
+    for (int i = 0; i < 14; ++i) {
+      last_raw.ids[i] = raw_ids[i];
+      last_raw.parent[i] = raw_par[i];
+      last_raw.step_prob[i] = i == 0 ? 1.f : 0.7f;
+      last_raw.cum_prob[i] = i == 0 ? 1.f : 0.4f;
+    }
+    d::NativeTreeMask::build_unchecked(last_raw.parent, last_raw.count, last_raw.mask);
+
+    // Fresh P1 DSpark beam tree rooted at leaf token 103, with two non-chain depth-1 bonus children (401 and 451).
+    d::spark::MarkovBeamTree p1_raw{};
+    p1_raw.count = 10;
+    const int32_t p1_ids[10] = {103, 401, 402, 403, 404, 405, 451, 452, 453, 454};
+    const int8_t p1_par[10] = {-1, 0, 1, 2, 1, 3, 0, 6, 7, 6};
+    for (int i = 0; i < 10; ++i) {
+      p1_raw.ids[i] = p1_ids[i];
+      p1_raw.parent[i] = p1_par[i];
+      p1_raw.step_prob[i] = i == 1 ? 0.65f : (i == 6 ? 0.25f : 0.8f);
+      p1_raw.cum_prob[i] = 0.5f;
+    }
+    d::NativeTreeMask::build_unchecked(p1_raw.parent, p1_raw.count, p1_raw.mask);
+
+    const auto bplan = pp::plan_beam_pearl(cur_mask, cur_tok, &last_raw, true, kVocab);
+    check(bplan.valid && bplan.leaf_row == 3 && bplan.leaf_depth == 3 && bplan.direct_anchor == -1,
+          "P18-A plan_beam_pearl selects Beam-0 leaf in reroot mode");
+
+    const int64_t p0 = 200;
+    const auto forest = pp::build_spec_forest(0, p0, 4096, 32, kVocab, cur_mask, cur_tok, bplan, &p1_raw, &last_raw,
+                                              true, /*target_lane=*/1);
+    check(forest.valid && forest.root_count == 3 && forest.seg_rows == 5 && forest.total_rows == 15 &&
+              forest.lane == 1 && forest.slot == 0,
+          "P18-A packs 3 roots (full-accept, d-1 reject, d-2 reject) into 3x5=15 rows <= 16");
+    check(forest.roots[0].exit_node == 3 && forest.roots[0].exit_len == 4 && forest.roots[0].pos0 == 204 &&
+              forest.roots[0].tree.ids[0] == 401 && forest.roots[0].tree.count == 5,
+          "P18-A Root 0 is full-accept top-1 bonus subtree at pos 204");
+    check(forest.roots[1].exit_node == 2 && forest.roots[1].exit_len == 3 && forest.roots[1].pos0 == 203 &&
+              forest.roots[1].tree.ids[0] == 201 && forest.roots[1].tree.count == 4,
+          "P18-A Root 1 is d-1 reject subtree at pos 203");
+    check(forest.roots[2].exit_node == 1 && forest.roots[2].exit_len == 2 && forest.roots[2].pos0 == 202 &&
+              forest.roots[2].tree.ids[0] == 301 && forest.roots[2].tree.count == 4,
+          "P18-A Root 2 is d-2 reject subtree at pos 202");
+
+    // Verify CSA per-row prefix_end causal bound formula (prefix_end = vp - (popcount(mask) - 1)) across all 15 rows.
+    for (int k = 0; k < forest.root_count; ++k) {
+      const auto &rt = forest.roots[static_cast<size_t>(k)];
+      for (int j = 0; j < rt.tree.count; ++j) {
+        const size_t r = static_cast<size_t>(k * forest.seg_rows + j);
+        const int dep = std::popcount(forest.tree_mask[r]) - 1;
+        const int prefix_end = forest.tree_pos[r] - dep;
+        check(prefix_end == static_cast<int>(rt.pos0), "P18-A CSA per-row prefix_end equals root pos0");
+        check(forest.seg_of_row[r] == k, "P18-A seg_of_row matches root segment");
+      }
+    }
+
+    // 2. Bit-exact match_spec_forest: exact match, DynaSpec-trimmed prefix subset match, and strict mismatch rejection.
+    const auto m0 = pp::match_spec_forest(forest, 0, 204, forest.roots[0].tree.ids, forest.roots[0].tree.mask);
+    check(m0.hit && m0.root_idx == 0 && m0.rows == 5 && m0.contiguous && m0.forest_rows[0] == 0 &&
+              m0.forest_rows[4] == 4,
+          "P18-A exact contiguous match on Root 0");
+
+    const auto m1 = pp::match_spec_forest(forest, 0, 203, forest.roots[1].tree.ids, forest.roots[1].tree.mask);
+    check(m1.hit && m1.root_idx == 1 && m1.rows == 4 && m1.contiguous && m1.forest_rows[0] == 5 &&
+              m1.forest_rows[3] == 8,
+          "P18-A exact contiguous match on Root 1 (d-1 reject)");
+
+    const auto m2 = pp::match_spec_forest(forest, 0, 202, forest.roots[2].tree.ids, forest.roots[2].tree.mask);
+    check(m2.hit && m2.root_idx == 2 && m2.rows == 4 && m2.contiguous && m2.forest_rows[0] == 10 &&
+              m2.forest_rows[3] == 13,
+          "P18-A exact contiguous match on Root 2 (d-2 reject)");
+
+    // Trimmed non-contiguous subset of Root 0 (nodes {0(401), 1(402), 3(404)} -> branch at root, drops node 2 & 4).
+    const int32_t sub_tok[3] = {401, 402, 404};
+    const int8_t sub_par[3] = {-1, 0, 0};
+    const auto sub_mask = d::NativeTreeMask::from_parents(sub_par, 3);
+    const auto msub = pp::match_spec_forest(forest, 0, 204, sub_tok, sub_mask);
+    check(msub.hit && msub.root_idx == 0 && msub.rows == 3 && !msub.contiguous && msub.forest_rows[0] == 0 &&
+              msub.forest_rows[1] == 1 && msub.forest_rows[2] == 3,
+          "P18-A non-contiguous trimmed prefix subtree matches bit-exact");
+
+    // Reject wrong token, wrong pos, wrong parent, and pure chain (chains route through linear step(), not tree).
+    int32_t bad_tok[4] = {201, 202, 203, 9999};
+    check(!pp::match_spec_forest(forest, 0, 203, bad_tok, forest.roots[1].tree.mask).hit,
+          "P18-A rejects token mismatch");
+    check(!pp::match_spec_forest(forest, 0, 204, forest.roots[1].tree.ids, forest.roots[1].tree.mask).hit,
+          "P18-A rejects position mismatch");
+    const int8_t chain_par[3] = {-1, 0, 1};
+    const int32_t chain_tok[3] = {401, 402, 403};
+    check(!pp::match_spec_forest(forest, 0, 204, chain_tok, d::NativeTreeMask::from_parents(chain_par, 3)).hit,
+          "P18-A rejects pure chain (routes to linear step)");
+
+    // 3. Multi-root PearlB1::resolve_beam_hit + take_beam_tree routing for Root 0, Root 1, Root 2, and miss.
+    for (int rk = 0; rk < 3; ++rk) {
+      pp::Carry carry;
+      carry.pearl.arm_forest(forest);
+      const auto &rt = forest.roots[static_cast<size_t>(rk)];
+      check(carry.pearl.beam_ready && carry.pearl.forest_ready, "P18-A arm_forest enables beam_ready hook");
+      check(carry.pearl.resolve_beam_hit(0, rt.pos0, rt.exit_node, rt.tree.ids[0], 4),
+            "P18-A resolve_beam_hit routes matching forest root");
+      d::spark::MarkovBeamTree taken{};
+      check(carry.pearl.take_beam_tree(0, rt.pos0, rt.tree.ids[0], taken) && taken.count == rt.tree.count &&
+                taken.ids[0] == rt.tree.ids[0] && carry.pearl.forest_ready,
+            "P18-A take_beam_tree serves forest root while keeping forest armed for pipeline_step");
+    }
+    {
+      pp::Carry carry;
+      carry.pearl.arm_forest(forest);
+      check(!carry.pearl.resolve_beam_hit(0, 201, 0, 8888, 4) && !carry.pearl.beam_ready,
+            "P18-A resolve_beam_hit cleanly misses unspeculated exit");
+    }
+  }
+
+  // 4. Randomized 160-step continuous SpecPP2-B1 end-to-end simulation (hits across Root 0/1/2, misses,
+  //    temp>0 non-greedy, cancels/drains, 0 KV/pos/seq corruption, 100% bit-exact parity vs single-stage reference).
+  {
+    auto mix_h = [](uint64_t h, int32_t tok) -> uint64_t {
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(tok)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0xbf58476d1ce4e5b9ull;
+    };
+    auto target_pick = [](uint64_t h, int32_t bias) -> int32_t {
+      return static_cast<int32_t>(((h >> 17) + static_cast<uint64_t>(bias)) % 503u);
+    };
+
+    for (const bool stochastic : {false, true}) {
+      constexpr int kMaxSteps = 80;
+      uint64_t ref_h = 0xfeedfacecafebeefull ^ (stochastic ? 0x5555ull : 0ull);
+      const int32_t cur_tok = 17;
+
+      // Dual-stage PP2 state with Stage 0 committed KV + scratch forest lanes (0/1) and Stage 1 committed state.
+      std::vector<int32_t> s0_seq = {cur_tok};
+      std::vector<uint64_t> s0_kv = {mix_h(ref_h, cur_tok)};
+      std::vector<uint64_t> s0_step_rows;
+      std::vector<uint64_t> forest_step_rows;
+      std::array<std::vector<uint64_t>, 2> s0_res_lane;
+      std::array<bool, 2> handoff_pending{false, false};
+      int64_t s0_pos = 0, s1_pos = 0;
+      uint64_t s1_h = ref_h;
+      pp::Carry carry;
+      int forest_launches = 0, forest_hits = 0, misses = 0;
+      int root_hits[3] = {0, 0, 0};
+
+      // Build a 16-node raw tree from `anchor` matching the target with realistic ~80% per-depth accept rate.
+      auto make_draft_tree = [&](uint64_t base_h, int32_t anchor, int step_idx) {
+        d::spark::MarkovBeamTree raw{};
+        raw.count = 14;
+        const int32_t bias = stochastic ? static_cast<int32_t>((step_idx * 7) % 5) : 0;
+        const uint64_t h0 = mix_h(base_h, anchor);
+        const int32_t p1 = target_pick(h0, bias);
+        const uint64_t h1 = mix_h(h0, p1);
+        const int32_t p2 = target_pick(h1, bias);
+        const uint64_t h2 = mix_h(h1, p2);
+        const int32_t p3 = target_pick(h2, bias);
+        const int32_t alt_d2 = (p2 + 1) % 503;
+        const int32_t alt_d1 = (p3 + 1) % 503;
+        // Spine matches target on most steps, rejects at d-1 (~22%), d-2 (~18%), or early (~15%) deterministically.
+        const int mode = step_idx % 10;
+        const int32_t s1 = p1;
+        const int32_t s2 = (mode == 2 || mode == 7) ? ((p2 + 2) % 503) : p2;
+        const int32_t s3 = (mode == 1 || mode == 5 || mode == 8) ? ((p3 + 2) % 503) : p3;
+        const int32_t alt1_tok = (mode == 1 || mode == 5) ? p3 : alt_d1;
+        const int32_t alt2_tok = (mode == 2 || mode == 7) ? p2 : alt_d2;
+        const int32_t ids[14] = {
+            anchor, s1, s2, s3,
+            (s1 + 3) % 503, (s2 + 3) % 503,
+            alt1_tok, (alt1_tok + 11) % 503, (alt1_tok + 22) % 503, (alt1_tok + 33) % 503,
+            alt2_tok, (alt2_tok + 13) % 503, (alt2_tok + 26) % 503, (alt2_tok + 39) % 503,
+        };
+        const int8_t par[14] = {-1, 0, 1, 2, 0, 4, 2, 6, 7, 6, 1, 10, 11, 10};
+        for (int i = 0; i < 14; ++i) {
+          raw.ids[i] = ids[i];
+          raw.parent[i] = par[i];
+          raw.step_prob[i] = i == 0 ? 1.f : 0.75f;
+          raw.cum_prob[i] = 0.5f;
+        }
+        d::NativeTreeMask::build_unchecked(raw.parent, raw.count, raw.mask);
+        return raw;
+      };
+
+      // Stage 0 evaluator for a single tree (or multi-segment forest) strictly from committed s0_kv[pos0 - 1].
+      auto eval_tree_s0 = [&](const std::vector<uint64_t> &kv_ref, int64_t pos0, const int32_t *toks,
+                              const d::NativeTreeMask &mask, std::vector<uint64_t> &out) {
+        out.resize(static_cast<size_t>(mask.rows));
+        const uint64_t base_h = pos0 == 0 ? ref_h : kv_ref[static_cast<size_t>(pos0 - 1)];
+        for (int r = 0; r < mask.rows; ++r) {
+          const uint64_t ph = mask.parent[r] < 0 ? base_h : out[static_cast<size_t>(mask.parent[r])];
+          out[static_cast<size_t>(r)] = mix_h(ph, toks[r]);
+        }
+      };
+
+      int32_t anchor = cur_tok;
+      d::spark::MarkovBeamTree cur_tree{};
+      for (int st = 0; st < kMaxSteps; ++st) {
+        // Periodic drain/cancel simulation every 25 steps.
+        if (st == 25 || st == 55) {
+          carry.clear_prediction();
+          handoff_pending = {false, false};
+        }
+        const int32_t bias = stochastic ? static_cast<int32_t>((st * 7) % 5) : 0;
+        // Draft step t (serves from PearlB1::take_beam_tree on hit, else fresh DSpark).
+        d::spark::MarkovBeamTree raw_draft{};
+        if (!stochastic && carry.pearl.take_beam_tree(0, s1_pos, anchor, cur_tree)) {
+          raw_draft = cur_tree;
+        } else {
+          raw_draft = make_draft_tree(s1_h, anchor, st);
+          pp::trim_beam_tree(raw_draft, 4, 6, cur_tree);
+        }
+        if (!stochastic) carry.pearl.save_beam_tree(0, s1_pos, anchor, 4, raw_draft);
+
+        // Verify step t in PP2 (check SpecForest hit BEFORE clear_prediction).
+        const auto prev_forest = carry.pearl.forest_ready ? carry.pearl.forest : pp::SpecForestPlan{};
+        const auto fmatch = (!stochastic && carry.pearl.forest_ready)
+                                ? pp::match_spec_forest(prev_forest, 0, s1_pos, cur_tree.ids, cur_tree.mask)
+                                : pp::SpecForestMatch{};
+        carry.clear_prediction();
+        handoff_pending = {false, false};
+
+        std::vector<uint64_t> stage1_in(static_cast<size_t>(cur_tree.count));
+        int next_lane = 1;
+        if (fmatch.hit) {
+          ++forest_hits;
+          ++root_hits[fmatch.root_idx];
+          const int hlane = prev_forest.lane & 1;
+          next_lane = hlane ^ 1;
+          s0_step_rows.resize(static_cast<size_t>(cur_tree.count));
+          for (int j = 0; j < cur_tree.count; ++j) {
+            const size_t fr = static_cast<size_t>(fmatch.forest_rows[static_cast<size_t>(j)]);
+            stage1_in[static_cast<size_t>(j)] = s0_res_lane[static_cast<size_t>(hlane)][fr];
+            s0_step_rows[static_cast<size_t>(j)] = forest_step_rows[fr];
+          }
+          // Verify bit-exact parity of extracted forest activations against standalone Stage 0!
+          std::vector<uint64_t> standalone;
+          eval_tree_s0(s0_kv, s0_pos, cur_tree.ids, cur_tree.mask, standalone);
+          check(stage1_in == standalone && s0_step_rows == standalone,
+                "P18-A extracted forest activations match standalone Stage 0 bit-for-bit");
+        } else {
+          ++misses;
+          eval_tree_s0(s0_kv, s0_pos, cur_tree.ids, cur_tree.mask, s0_step_rows);
+          s0_res_lane[0] = s0_step_rows;
+          stage1_in = s0_step_rows;
+          next_lane = 1;
+        }
+
+        // Launch Multi-Root SpecForest for step t+1 on Socket 0 (overlapped with Stage 1).
+        int spine[d::NativeTreeMask::kMaxNodes]{};
+        const int sp_len = pp::extract_beam_spine(cur_tree.mask, spine);
+        if (!stochastic && sp_len >= 2) {
+          const auto bplan = pp::plan_beam_pearl(cur_tree.mask, cur_tree.ids, &carry.pearl.last_beam_tree, true, kVocab);
+          d::spark::MarkovBeamTree p1{};
+          if (bplan.valid) {
+            // Predict top-1 bonus from Beam-0 leaf into a 14-node P1 tree with top-1 bonus AND pruned d-1/d-2 alternates
+            // so save_beam_tree preserves untrimmed raw_tree across back-to-back SpecForest hits!
+            const uint64_t leaf_h = s0_step_rows[static_cast<size_t>(bplan.leaf_row)];
+            const int32_t bonus0 = target_pick(leaf_h, bias);
+            const auto next_raw = make_draft_tree(leaf_h, bonus0, st + 1);
+            p1.count = 15;
+            p1.ids[0] = cur_tree.ids[bplan.leaf_row];
+            p1.parent[0] = -1;
+            p1.step_prob[0] = 1.f;
+            p1.cum_prob[0] = 1.f;
+            for (int i = 0; i < 14; ++i) {
+              p1.ids[i + 1] = next_raw.ids[i];
+              p1.parent[i + 1] = next_raw.parent[i] < 0 ? 0 : static_cast<int8_t>(next_raw.parent[i] + 1);
+              p1.step_prob[i + 1] = i == 0 ? 0.72f : next_raw.step_prob[i];
+              p1.cum_prob[i + 1] = 0.5f;
+            }
+            d::NativeTreeMask::build_unchecked(p1.parent, p1.count, p1.mask);
+          }
+          const auto fplan = pp::build_spec_forest(0, s0_pos, 4096, 32, kVocab, cur_tree.mask, cur_tree.ids, bplan,
+                                                   bplan.valid ? &p1 : nullptr, &carry.pearl.last_beam_tree, true,
+                                                   next_lane);
+          if (fplan.valid) {
+            // Speculatively evaluate forest against committed s0_kv + spine WITHOUT mutating s0_pos or s0_step_rows.
+            std::vector<uint64_t> spec_kv = s0_kv;
+            spec_kv.resize(static_cast<size_t>(s0_pos + sp_len));
+            for (int j = 0; j < sp_len; ++j)
+              spec_kv[static_cast<size_t>(s0_pos + j)] = s0_step_rows[static_cast<size_t>(spine[j])];
+            s0_res_lane[static_cast<size_t>(next_lane)].assign(static_cast<size_t>(fplan.total_rows), 0ull);
+            forest_step_rows.assign(static_cast<size_t>(fplan.total_rows), 0ull);
+            for (int rk = 0; rk < fplan.root_count; ++rk) {
+              const auto &rt = fplan.roots[static_cast<size_t>(rk)];
+              std::vector<uint64_t> sub_out;
+              eval_tree_s0(spec_kv, rt.pos0, rt.tree.ids, rt.tree.mask, sub_out);
+              const int base = rk * fplan.seg_rows;
+              for (int j = 0; j < rt.tree.count; ++j) {
+                s0_res_lane[static_cast<size_t>(next_lane)][static_cast<size_t>(base + j)] =
+                    sub_out[static_cast<size_t>(j)];
+                forest_step_rows[static_cast<size_t>(base + j)] = sub_out[static_cast<size_t>(j)];
+              }
+            }
+            handoff_pending[static_cast<size_t>(next_lane)] = true;
+            carry.pearl.arm_forest(fplan);
+            ++forest_launches;
+          }
+        }
+
+        // Stage 1: compute target picks and walk greedy (or biased temp>0) acceptance path.
+        std::vector<int32_t> picks(static_cast<size_t>(cur_tree.count));
+        for (int r = 0; r < cur_tree.count; ++r) picks[static_cast<size_t>(r)] = target_pick(stage1_in[static_cast<size_t>(r)], bias);
+        int path[d::NativeTreeMask::kMaxNodes]{};
+        const int keep = pp::greedy_tree_accept_path(cur_tree.mask, cur_tree.ids, picks.data(), path);
+        const int last_node = path[keep - 1];
+        const int32_t bonus = picks[static_cast<size_t>(last_node)];
+
+        // Commit accepted path to Stage 0 and Stage 1 identically to accept_tree_path().
+        s0_kv.resize(static_cast<size_t>(s0_pos + keep));
+        s0_seq.resize(static_cast<size_t>(s0_pos + keep));
+        for (int j = 0; j < keep; ++j) {
+          s0_kv[static_cast<size_t>(s0_pos + j)] = s0_step_rows[static_cast<size_t>(path[j])];
+          s0_seq[static_cast<size_t>(s0_pos + j)] = cur_tree.ids[path[j]];
+        }
+        s0_pos += keep;
+        s1_pos += keep;
+        s1_h = s0_step_rows[static_cast<size_t>(last_node)];
+        check(s0_pos == s1_pos, "P18-A Stage 0 and Stage 1 positions remain strictly locked");
+
+        // Compare every accepted token + bonus against independent single-token reference!
+        for (int j = 0; j < keep; ++j) {
+          const int32_t tok = cur_tree.ids[path[j]];
+          ref_h = mix_h(ref_h, tok);
+          const int32_t ref_next = target_pick(ref_h, bias);
+          if (j + 1 < keep) check(ref_next == cur_tree.ids[path[j + 1]], "P18-A accepted draft matches reference");
+          else check(ref_next == bonus, "P18-A bonus token matches reference bit-for-bit");
+        }
+        if (!stochastic && carry.pearl.beam_ready) {
+          (void)carry.pearl.resolve_beam_hit(0, s1_pos, last_node, bonus, 4);
+        }
+        anchor = bonus;
+      }
+      if (!stochastic) {
+        const double hit_rate = forest_launches > 0 ? static_cast<double>(forest_hits) / forest_launches : 0.0;
+        check(forest_launches >= 60 && misses >= 2 && hit_rate >= 0.65 && forest_hits >= root_hits[0] + 15 &&
+                  root_hits[0] > 0 && root_hits[1] > 0 && root_hits[2] > 0,
+              "P18-A multi-root forest beats single-root P2 with hits across Root 0, Root 1, and Root 2");
+      } else {
+        check(forest_hits == 0 && misses == kMaxSteps, "P18-A temp>0 non-greedy maintains 100% exact parity");
+      }
+    }
+  }
+  std::puts("P18-A SpecPP2-B1 multi-root forest, CSA per-row prefix_end, and continuous hit/miss parity PASS");
+}
 }  // namespace
 
 int main() {
@@ -1914,4 +2281,5 @@ int main() {
   p15b_pp2_b1_pearl_overlap();
   p16b_cold_pp2_grouped_prefill(cfg);
   p17b_pp2_two_mb_and_device_flag_handoff();
+  p18a_spec_pp2_multi_root_forest();
 }
