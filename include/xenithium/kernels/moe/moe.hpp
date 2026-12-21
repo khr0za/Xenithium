@@ -154,6 +154,7 @@ struct MoeShape {
   // aset_topp in (0, 1): ASET per-row dynamic top-p tail-expert skipping keeping at least min(4, topk) experts.
   int spec_budget = 0;
   float aset_topp = 0.0f;
+  float hobbit_threshold = 0.f;  // nonzero only after the model has installed its shadow tables
   int shared_w() const { return shared_split ? shared_inter / cards : shared_inter; }  // shared columns in the weights
   int shared_w0() const { return shared_split ? card * (shared_inter / 16) / cards : 0; }  // their first 16-column tile
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
@@ -180,6 +181,7 @@ struct MoeWeights {
                                         // decode CPU path's set (MoeCpuLink)
   const float *route_bias = nullptr;  // device fp32 [experts] (MoeShape::route_bias)
   IqBlobLayout iq;  // the layer's card-blob layout (MoeShape::iq); blobs[] then point at IQ card blobs
+  const uint8_t *const *hobbit = nullptr;  // device [expert], null entries have no shadow
 };
 
 // Written by the route launch (device memory). Slots [0, count) are this card's unique experts.
@@ -188,9 +190,15 @@ struct MoeRoute {
   int32_t expert[kMoeMaxSlots];  // global expert id
   const uint8_t *blob[kMoeMaxSlots];  // its blob (from the card's table: VRAM or pinned host)
   uint32_t mask[kMoeMaxSlots];  // bit r: row r routes here
-  // Rows 32 and up: word w - 1, bit r: row 32 w + r routes here. Written and read by the shapes above 32 rows only,
-  // each its own words (the 64-row shape one, the 128-row shape three).
-  uint32_t mask_hi[kMoeMaskWords - 1][kMoeMaxSlots];
+  // CPU offload stops at row 32. Its proxy queue can reuse the wide route's high mask words.
+  struct ProxyRows {
+    int32_t count;
+    int32_t entry[kMoeCpuMax];  // slot * row shape + row
+  };
+  union {
+    uint32_t mask_hi[kMoeMaskWords - 1][kMoeMaxSlots];  // word w - 1, bit r: row 32 w + r routes here
+    ProxyRows proxies;
+  };
   float weight[kMoeRows][kMoeMaxSlots];  // per row, per slot; 0 where the row does not route here (the shapes above 32
                                               // rows write a row's own slots only: the combine reads no others)
   float shared_gate[kMoeRows];  // sigmoid(bf16 logit)

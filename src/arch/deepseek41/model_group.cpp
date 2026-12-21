@@ -3787,7 +3787,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         k::MoeScratch sc = K.msc;
         sc.route = K.msc.route + m;
         sc.hits = nullptr;
-        k::moe_decode(q, S.moe.shape_of(c), rows, x_of(c, ch), S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_,
+        // Replay the exact cold masks from prompt pass A. Only decode can change pool ownership.
+        auto prompt_shape = S.moe.shape_of(c);
+        prompt_shape.spec_budget = 0;
+        prompt_shape.aset_topp = prompt_shape.hobbit_threshold = 0.f;
+        k::moe_decode(q, prompt_shape, rows, x_of(c, ch), S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_,
                       y_of(c, ch), 0, 0, &cpu_link_[c]);
       }
       moe_parity_ ^= 1;
