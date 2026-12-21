@@ -759,6 +759,36 @@ void speculative_schedule(bool pipeline) {
              actual.back() == reference({33}, 1).front(),
          "DSpark: rollback removes padded rows and parents on admission");
 
+  struct Tree2Model : DraftModel {
+    void verify_tree(int slot, const int32_t *t, int rows, int p0, int p1 = -1) {
+      if (p1 < 0) return DraftModel::verify_tree(slot, t, rows, p0);
+      ++trees;
+      main_rows = rows - 2;
+      const auto start = pos[slot];
+      verify_batch({slot}, t, main_rows);
+      leaf_tokens[0] = t[main_rows];
+      leaf_tokens[1] = t[main_rows + 1];
+      leaf_states[0] = mix(history[slot].at(start + p0 + 1), leaf_tokens[0]);
+      leaf_states[1] = mix(history[slot].at(start + p1 + 1), leaf_tokens[1]);
+      picks.push_back(pick_of(leaf_states[0]));
+      picks.push_back(pick_of(leaf_states[1]));
+    }
+    void accept_tree(int slot, int keep, int leaf) {
+      discard_suffix(main_rows - keep, slot);
+      if (leaf > 0) {
+        ++branches;
+        h[slot] = history[slot].back() = leaf_states[leaf - 1];
+        if (pipeline) sequence[slot].back() = leaf_tokens[leaf - 1];
+      }
+    }
+    int32_t leaf_tokens[2]{};
+    uint64_t leaf_states[2]{};
+  };
+  Tree2Model t2;
+  d::StepAdapter<Tree2Model> tree8(t2, 128, {.tree = 8});
+  expect(tree8.step_rows_at(1) == 8 && tree8.seg_rows_max() == 8 && tree8.wide_depth() == 7,
+         "DSpark: Tree-8 StepAdapter exposes two alternate leaves and eight step rows at B=1");
+
   for (int wrong : {-1, 0, 2, 4}) {
     DraftModel tree;
     tree.pipeline = pipeline;
@@ -1118,7 +1148,7 @@ void options() {
   std::filesystem::remove_all(tmp);
   namespace st = xenithium::settings;
   const st::Values values = {{"XEN_MTP", "dspark"}, {"XEN_Q38_TP", "8"}, {"XEN_SLOTS", "16"}, {"XEN_GRAPHS", "1"},
-                             {"XEN_DRAFTER_TREE", "3"}, {"XEN_LOOKUP", "4"}, {"XEN_DRAFT_DEPTHS", "5,4,3"}};
+                             {"XEN_DRAFTER_TREE", "8"}, {"XEN_LOOKUP", "4"}, {"XEN_DRAFT_DEPTHS", "5,4,3"}};
   std::vector<std::string> flags;
   for (const auto &entry : values) flags.push_back(entry.first);
   const auto profile = xenithium::model::arch_settings("deepseek41");

@@ -350,7 +350,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     const int64_t rows = (cap_ / cfg_.ratios[static_cast<size_t>(l)] + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage;
     max_rows_all = std::max(max_rows_all, static_cast<int>(rows));
   }
-  const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage), NS = static_cast<size_t>(slots_) + int(opt.tree);
+  const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage), NS = static_cast<size_t>(slots_) + (opt.tree ? 2 : 0);
   static_assert(k::kCsaRing == kSlotRing && k::kCsaPage == kSlotPage && k::kCsaOpen == kSlotOpen, "slot_state_bytes counts the kernels' state sizes");
   ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cap_));
   for (int c = 0; c < nc_; ++c) {
@@ -829,7 +829,7 @@ int Model::verify_rows_cap(int width) const {
 
 void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot) {
   if (slots.empty() || slots.size() > size_t(slots_) || rows_per_slot < 1 ||
-      rows_per_slot > 1 + draft_depth() + int(tree_enabled()) || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
+      rows_per_slot > 1 + draft_depth() + (tree_enabled() ? 2 : 0) || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
     throw std::invalid_argument("DSpark: invalid verification batch");
   if (slots.size() == 1) return step(tokens, rows_per_slot, slots.front());
   uint32_t seen = 0;
@@ -877,48 +877,87 @@ void Model::copy_tree_state(int from, int to, int64_t start, int64_t end) {
   }
 }
 
-void Model::verify_tree(int slot, const int32_t *tokens, int rows, int parent) {
-  if (!tree_enabled() || !head_->spark || slot < 0 || slot >= slots_ || parent < 0 || parent >= rows - 2 ||
-      rows > draft_depth() + 2 || rows > step_cap_ || pos_[slot] + rows > cap_)
+void Model::verify_tree(int slot, const int32_t *tokens, int rows, int parent, int parent2) {
+  const int leaves = parent2 >= 0 ? 2 : 1;
+  const int chain = rows - leaves;
+  if (!tree_enabled() || !head_->spark || slot < 0 || slot >= slots_ || chain < 2 ||
+      parent < 0 || parent >= chain - 1 || (parent2 >= 0 && (parent2 >= chain - 1 || parent2 == parent)) ||
+      rows > draft_depth() + 1 + leaves || rows > step_cap_ || pos_[slot] + rows > cap_)
     throw std::invalid_argument("DSpark invalid tree shape or position");
+  const TreeMask mask{chain, parent + 1, parent2 >= 0 ? parent2 + 1 : 0};
+  if (mask.attention_rows() > step_cap_)
+    throw std::invalid_argument("DSpark tree attention rows exceed step_rows_cap");
   auto fork = [&](Model &stage) {
     const auto start = stage.tree_slot_ == slot ? stage.tree_synced_ : 0;
     stage.copy_tree_state(slot, slots_, start, pos_[slot]);
-    stage.tree_slot_ = slot;
     stage.tree_synced_ = pos_[slot];
+    if (parent2 >= 0) {
+      const auto start2 = stage.tree_slot_ == slot ? stage.tree_synced2_ : 0;
+      stage.copy_tree_state(slot, slots_ + 1, start2, pos_[slot]);
+      stage.tree_synced2_ = pos_[slot];
+    } else if (stage.tree_slot_ != slot) {
+      stage.tree_synced2_ = 0;
+    }
+    stage.tree_slot_ = slot;
   };
   if (pp_) fork(pp_->encoder);
   fork(*this);
   tree_rows_ = rows;
   tree_fork_ = tree_ancestors_ = parent + 1;
-  if (pp_) pp_->encoder.tree_ancestors_ = tree_ancestors_;
+  tree_fork2_ = tree_ancestors2_ = parent2 >= 0 ? parent2 + 1 : 0;
+  if (pp_) {
+    pp_->encoder.tree_ancestors_ = tree_ancestors_;
+    pp_->encoder.tree_ancestors2_ = tree_ancestors2_;
+  }
+  auto clear_active = [&] {
+    tree_ancestors_ = 0;
+    tree_ancestors2_ = 0;
+    if (pp_) {
+      pp_->encoder.tree_ancestors_ = 0;
+      pp_->encoder.tree_ancestors2_ = 0;
+    }
+  };
   try {
     step(tokens, rows, slot);
   } catch (...) {
-    tree_ancestors_ = 0;
-    if (pp_) pp_->encoder.tree_ancestors_ = 0;
+    clear_active();
     throw;
   }
-  tree_ancestors_ = 0;
-  if (pp_) pp_->encoder.tree_ancestors_ = 0;
+  clear_active();
 }
 
-void Model::accept_tree(int slot, int keep, bool alternate) {
-  if (slot != tree_slot_ || keep < 1 || keep >= tree_rows_ || (alternate && keep != tree_fork_ + 1))
+void Model::accept_tree(int slot, int keep, int leaf) {
+  const int leaves = tree_fork2_ ? 2 : 1;
+  const int chain = tree_rows_ - leaves;
+  if (slot != tree_slot_ || leaf < 0 || leaf > leaves || keep < 1 ||
+      (leaf == 0 && keep > chain) || (leaf == 1 && keep != tree_fork_ + 1) || (leaf == 2 && keep != tree_fork2_ + 1))
     throw std::invalid_argument("DSpark invalid accepted tree path");
-  if (alternate) {
+  const int64_t pos0 = tree_synced_;
+  if (leaf > 0) {
     auto &history = (pp_ ? pp_->encoder : *this).seq_[slot];
-    const auto leaf = tree_synced_ + keep - 1;
-    history[leaf] = history.back();
-    copy_tree_state(slots_, slot, leaf, leaf + 1);
-    if (pp_) pp_->encoder.copy_tree_state(slots_, slot, leaf, leaf + 1);
-    head_->spark->accept_leaf(slot, int(pos_[slot] - 1), int(leaf));
+    const auto dst = pos0 + keep - 1;
+    const auto src = pos0 + chain + (leaf - 1);
+    const int shadow = slots_ + (leaf - 1);
+    history[dst] = history[src];
+    copy_tree_state(shadow, slot, dst, dst + 1);
+    if (pp_) pp_->encoder.copy_tree_state(shadow, slot, dst, dst + 1);
+    head_->spark->accept_leaf(slot, int(src), int(dst));
   }
   discard_suffix(tree_rows_ - keep, slot);
-  // CSA has already written the shared ancestors to both slots.
-  tree_synced_ += alternate ? keep : std::min(keep, tree_fork_);
-  if (pp_) pp_->encoder.tree_synced_ = tree_synced_;
+  // CSA has already written the shared ancestors to each active shadow slot.
+  const int64_t sync1 = pos0 + (leaf == 1 ? keep : leaf == 2 ? std::min(tree_fork2_, tree_fork_) : std::min(keep, tree_fork_));
+  const int64_t sync2 = tree_fork2_
+                            ? pos0 + (leaf == 2 ? keep : leaf == 1 ? std::min(tree_fork_, tree_fork2_) : std::min(keep, tree_fork2_))
+                            : std::min(tree_synced2_, pos0);
+  tree_synced_ = sync1;
+  tree_synced2_ = sync2;
+  if (pp_) {
+    pp_->encoder.tree_synced_ = sync1;
+    pp_->encoder.tree_synced2_ = sync2;
+  }
   tree_rows_ = 0;
+  tree_fork_ = 0;
+  tree_fork2_ = 0;
 }
 
 // A segment contains consecutive tokens of one slot. Zero denotes one sequence.
@@ -950,8 +989,8 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   const int count = rows / span;
   int64_t need = stage_segments(seg_pin_, pos_, slot, rows, seg_rows);
   if (tree_ancestors_) {
-    const TreeMask mask{rows - 1, tree_ancestors_};
-    mask.records(seg_pin_, slots_);
+    const TreeMask mask{rows - (tree_ancestors2_ ? 2 : 1), tree_ancestors_, tree_ancestors2_};
+    mask.records(seg_pin_, slots_, slots_ + 1);
     need = std::max<int64_t>(need, mask.attention_rows());
   }
   if (table_) {
@@ -960,13 +999,20 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     for (int i = 0; i < count; ++i)
       table_ids(tokens + i * span, span, pos_[slot[i]], slot[i], i * span);
     if (tree_ancestors_) {
-      // Hash the sibling at its own depth. Keep the compact ordering
+      // Hash each sibling leaf at its own depth. Keep the compact ordering
       // in seq_ until BatchEngine chooses a path.
       auto &seq = seq_[*slot];
-      const auto at = pos_[*slot] + tree_ancestors_;
-      std::swap(seq[at], seq.back());
-      table_->ids(seq.data(), at, 1, eng_ids_.data() + (rows - 1) * kEngramRowsPerToken);
-      std::swap(seq[at], seq.back());
+      const int leaves = tree_ancestors2_ ? 2 : 1;
+      const int chain = rows - leaves;
+      auto hash_leaf = [&](int leaf_idx, int ancestors) {
+        const auto at = pos_[*slot] + ancestors;
+        const auto leaf_pos = pos_[*slot] + chain + leaf_idx;
+        std::swap(seq[at], seq[leaf_pos]);
+        table_->ids(seq.data(), at, 1, eng_ids_.data() + (chain + leaf_idx) * kEngramRowsPerToken);
+        std::swap(seq[at], seq[leaf_pos]);
+      };
+      hash_leaf(0, tree_ancestors_);
+      if (tree_ancestors2_) hash_leaf(1, tree_ancestors2_);
     }
     t_.table += since_ms(id_start);
   }
@@ -989,6 +1035,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
       if (!graph_) graph_ = std::make_unique<StepGraph>();
       graph_->current = StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
       graph_->current.ancestors = tree_ancestors_;
+      graph_->current.ancestors2 = tree_ancestors2_;
       replay_one(need);
     } else {
       submit_step(rows, need, seg_rows, table_ != nullptr, project);
@@ -1038,7 +1085,7 @@ void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows) {
     x[c] = K.x, y[c] = K.y, seg[c] = K.seg, sel[c] = K.sel.data();
   }
   if (!tree_ancestors_) return submit_attention(l, rows, bound, x, y, seg, sel, seg_rows);
-  const TreeMask mask{rows - 1, tree_ancestors_};
+  const TreeMask mask{rows - (tree_ancestors2_ ? 2 : 1), tree_ancestors_, tree_ancestors2_};
   for (int c = 0; c < nc_; ++c) mask.expand(fab_.compute(c), x[c], cfg_.hidden);
   submit_attention(l, mask.attention_rows(), bound, x, y, seg, sel, mask.chain);
   for (int c = 0; c < nc_; ++c) mask.compact(fab_.compute(c), y[c], cfg_.hidden);
@@ -1112,8 +1159,9 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   const auto &hs = S.mhc.shape;
   const size_t R = static_cast<size_t>(k::kStepRows32);
   const bool dump = !opt_.dump_dir.empty();
+  const int segs = tree_ancestors_ ? (tree_ancestors2_ ? 3 : 2) : seg_rows ? rows / seg_rows : 1;
   for (int c = 0; c < nc_; ++c)
-    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(tree_ancestors_ ? 2 : seg_rows ? rows / seg_rows : 1) * k::kSegRec * 4);
+    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(segs) * k::kSegRec * 4);
   if (!pp_) head_->embed(rows);
   if (opt_.pp2_tp4)
     for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
@@ -1323,7 +1371,7 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
 }
 
 void Model::discard_suffix(int rows, int slot) {
-  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > draft_depth() + 1 + int(tree_enabled()) || rows > pos_[slot]) throw std::invalid_argument("DSpark: invalid suffix");
+  if (!draft_depth() || slot < 0 || slot >= slots_ || rows < 0 || rows > draft_depth() + 1 + (tree_enabled() ? 2 : 0) || rows > pos_[slot]) throw std::invalid_argument("DSpark: invalid suffix");
   // CSA's window has 32 spare rows, and the compressor keeps 32 even
   // positions. A verify writes at most seven rows, so no retained row is
   // overwritten. Future compressed rows are hidden by position until reuse.

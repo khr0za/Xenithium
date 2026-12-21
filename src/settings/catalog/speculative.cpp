@@ -14,7 +14,7 @@ constexpr Choice kDrafterFeatureChoices[] = {{"stream-mean"}, {"attention-input"
 constexpr Choice kDrafterMtpFromChoices[] = {{"0", "DFlash alone"}, {"5"}, {"9"}, {"13"}};
 constexpr Choice kDrafterDeferChoices[] = {{"0", "off"}, {"32"}, {"64"}, {"128"}};
 constexpr Choice kDrafterCutChoices[] = {{"0", "off"}, {"0.01"}, {"0.02"}, {"0.05"}};
-constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}};
+constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}, {"8"}};
 constexpr Choice kDrafterTreeSeqsChoices[] = {{"1"}, {"2"}, {"4"}};
 constexpr Choice kDrafterTreeNoiseChoices[] = {{"auto"}, {"on"}, {"off"}};
 constexpr Choice kStepRowsChoices[] = {{"0", "the model's (qwen35 32; qwen38 16, 64 on four cards)"}, {"32", "32 (8 for llama / flint)"},
@@ -138,7 +138,7 @@ constexpr Setting kEntries[] = {
          "Takes: - nothing.\n"
          "Output: the same."},
     {.key = "XEN_DRAFTER_TREE", .flag = "--drafter-tree", .label = "DFlash draft tree", .group = Group::speculative, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 7, .choices = kDrafterTreeChoices}, .bind = bind<&serve::Options::drafter_tree>(), .unit = "nodes", .value_hint = "N",
+     .bounds = {.lo = 0, .hi = 8, .choices = kDrafterTreeChoices}, .bind = bind<&serve::Options::drafter_tree>(), .unit = "nodes", .value_hint = "N",
      .needs = {Capability::draft_trees},
      .brief = "With a block drafter: guess a small tree of alternatives (up to this many guesses) instead of one line, and keep the longest branch the "
          "model agrees with. Greedy and sampled requests.\n"
@@ -435,6 +435,10 @@ constexpr Setting kEntries[] = {
      .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash with the MTP drafter: in a draft call, the drafting segments' last-row norms run as one launch and a block's two input "
          "norms as one grid. The same sums in the same order. On by default; `0`: the single launches."},
+    {.key = "XEN_DSPARK_MARKOV_TOPK", .label = "DSpark Markov top-k prefilter", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash DSpark Markov top-k candidate prefilter. Empty or 0: off (full vocabulary). "
+         "1: enable maximum prefilter tiles; above 1: round candidate count up to 16-row tiles."},
 };
 
 }  // namespace

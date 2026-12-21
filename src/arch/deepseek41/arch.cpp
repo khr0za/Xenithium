@@ -745,7 +745,8 @@ settings::Profile settings_profile(const ModelConfig *) {
   using C = settings::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::step_graphs, C::draft_trees};
   p.reads = {"XEN_MTP", "XEN_SPLIT_FLUSH", "XEN_STEP_GRAPHS", "XEN_DRAFT_DEPTHS", "XEN_LOOKUP", "XEN_LOOKUP_DEEP",
-             "XEN_DS41_PP2_CONTINUOUS", "XEN_DS41_PP2_TP4", "XEN_DS_DSPARK_HOST", "XEN_ENGRAM_CPU_ASYNC"};
+             "XEN_DS41_PP2_CONTINUOUS", "XEN_DS41_PP2_TP4", "XEN_DS_DSPARK_HOST", "XEN_DSPARK_MARKOV_TOPK",
+             "XEN_ENGRAM_CPU_ASYNC"};
   p.setup_key = "XEN_Q38_TP";
   return p;
 }

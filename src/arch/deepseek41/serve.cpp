@@ -137,7 +137,9 @@ class Backend final : public serve::Backend {
       spark.tree = util::env_int_or("XEN_DRAFTER_TREE", o_.drafter_tree);
       spark.tree_seqs = util::env_int_or("XEN_DRAFTER_TREE_SEQS", o_.drafter_tree_seqs);
       if (spark.tree > 0 && spark.tree_seqs > 0)
-        std::fprintf(stderr, "server: DeepSeek 4.1 DSpark verification: %s\n", m.tree_enabled() ? "one alternate leaf at B=1" : "chain");
+        std::fprintf(stderr, "server: DeepSeek 4.1 DSpark verification: %s\n",
+                     !m.tree_enabled() ? "chain"
+                     : (spark.tree == 2 || spark.tree >= 8) ? "two alternate leaves at B=1" : "one alternate leaf at B=1");
       std::fprintf(stderr, "server: DSpark sidecar %s\n", mo.dspark_path.c_str());
       spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
       const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);

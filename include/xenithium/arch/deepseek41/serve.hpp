@@ -283,7 +283,7 @@ class StepAdapter final : public core::StepModel {
   int layout_depth(int sequences) const override { return draft_depth(sequences); }
   int step_rows_at(int sequences) const override {
     const int rows = sequences * (1 + draft_depth(sequences));
-    return sequences == 1 && spark_.trees() ? std::min(rows + 1, seg_rows_max()) : rows;
+    return sequences == 1 && spark_.trees() ? std::min(rows + spark_.tree_leaves(), seg_rows_max()) : rows;
   }
   int seg_rows_max() const override { return spark_.max_width(); }
   std::vector<int> draft_parents(int slot) const override { return spark_.parents(slot); }
