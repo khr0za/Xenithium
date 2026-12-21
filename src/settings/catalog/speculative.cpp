@@ -447,6 +447,16 @@ constexpr Setting kEntries[] = {
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash DSpark drafter at one stream: verify only active tokens after confidence truncation without padding back to full "
          "chain width and enable online NNLS draft cost sizing in linear mode. `0` or empty: legacy linear padding (always on in tree mode). `1`: on."},
+    {.key = "XEN_MOE_SPEC_BUDGET", .label = "MoE-Spec per-layer expert budget (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 512, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash opt-in MoE-Spec budgeting for multi-token decode and speculative verification (`rows >= 2`). Pins row 0 experts "
+         "with infinite priority, keeps only the top `B` experts by aggregate router weight sum per layer, skips dropped experts in route compaction, "
+         "and renormalizes remaining row weights. `0` or empty: off (bit-exact)."},
+    {.key = "XEN_MOE_ASET_TOPP", .label = "ASET dynamic top-p tail-expert skipping (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash opt-in ASET dynamic top-p tail-expert skipping in the ESIMD router. Sorts each row's selected expert weights "
+         "descending, keeps at least 4 experts, drops trailing tail experts once cumulative mass reaches `XEN_MOE_ASET_TOPP`, and renormalizes kept "
+         "weights. `0` or empty (or `1`): off (bit-exact)."},
 };
 
 }  // namespace

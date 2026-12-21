@@ -1504,7 +1504,9 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       sc.route = K.msc.route + m;
       sc.defer_oct_reduce = defer_moe_now;
       if (c == 0 && hits_ && (rows == 1 || seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
-      const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
+      k::MoeShape msh = S.moe.shape_of(c);
+      if (in_prompt_) msh.spec_budget = 0;  // MoE-Spec applies only to decode / speculative verification
+      const auto ev = k::moe_decode(q, msh, rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                     cpu_on_ ? &cpu_link_[c] : nullptr);
       if (prun_ && c == 0) {
         prun_->moe.push_back(ev);
