@@ -230,7 +230,7 @@ sycl::event prep_launch(sycl::queue &q, const CsaShape &s, int rows, const CsaWe
       v.template select<32, 2>(64) = x0 * rc - x1 * rs;
       v.template select<32, 2>(65) = x0 * rs + x1 * rc;
     }
-    const size_t dst_row = use_step ? (static_cast<size_t>(srw.slot) * kCsaMaxRows + srw.j)
+    const size_t dst_row = use_step ? (static_cast<size_t>(srw.slot) * kCsaMaxRows + static_cast<size_t>(r))
                                     : (static_cast<size_t>(srw.slot) * ring_rows + static_cast<size_t>(srw.pos % ring_rows));
     if constexpr (FMT == CsaKvFmt::bf16) {
       esimd::block_store<bf16, kPrepItems>(ring + dst_row * kL + d0, esimd::simd<bf16, kPrepItems>(v));
@@ -518,9 +518,10 @@ sycl::event attn_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool
 template <int W, int RB, CsaKvFmt WIN_FMT, CsaKvFmt KV_FMT>
 class CsaAttnTreeK;
 template <int W, int RB, CsaKvFmt WIN_FMT, CsaKvFmt KV_FMT>
-sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool comp, int rows, int tiles, const CsaWeights &w,
+sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int comp_ratio, int rows, int tiles, const CsaWeights &w,
                              const CsaWin &win, const CsaKv *kv, const CsaSel *sel, const SegW &sw, const CsaScratch &sc) {
   static_assert((W == 1 && RB == 4) || (W == 2 && (RB == 4 || RB == 8)), "csa attn_tree_launch: (W, RB) = (1,4), (2,4), or (2,8)");
+  const bool comp = comp_ratio > 0;
   constexpr int kI = kAttnItems;                     // 32 dim-threads x 16 dims
   constexpr int kWg = W * kI;                        // 32 or 64 threads per WG (<= kEsimdGroupItems)
   constexpr int kRowsWg = W * RB;                    // 4, 8, or 16 rows per WG
@@ -689,7 +690,16 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
               }
             }
             const int nsel_r = live ? nsel_p[r_g] : 0;
-            const int nt_r = nsel_r > ct0 ? ((nsel_r - ct0 < kTile) ? (nsel_r - ct0) : kTile) : 0;
+            int nt_r = nsel_r > ct0 ? ((nsel_r - ct0 < kTile) ? (nsel_r - ct0) : kTile) : 0;
+            if (live && nt_r > 0 && tmask) {
+              const int dep_r = popcount64_esimd(tmask[r_g]) - 1;
+              const int prefix_end_r = vp - (dep_r > 0 ? dep_r : 0);
+              if (prefix_end_r < p0) {
+                const int max_cid = prefix_end_r / comp_ratio;
+                const int32_t *id_r = ids + static_cast<size_t>(r_g) * top_k;
+                while (nt_r > 0 && id_r[ct0 + nt_r - 1] >= max_cid) --nt_r;
+              }
+            }
             if (i < kTile / 4 && live && nt_r > 0) {
               const int32_t *id_r = ids + static_cast<size_t>(r_g) * top_k;
               esimd::simd<int32_t, 4> sl;
@@ -812,7 +822,7 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
             if (zone == 0) {
               sl[j] = rbase + (w_lo + ht0 + tc) % ring_rows;
             } else if (zone == 1) {
-              sl[j] = use_step ? (sbase + tc) : (rbase + (p0 + tc) % ring_rows);
+              sl[j] = use_step ? (sbase + r_seg0 + tc) : (rbase + (p0 + tc) % ring_rows);
             } else {
               const int id = id_row0[ct0 + tc];
               sl[j] = pages[id / kCsaPage] * kCsaPage + id % kCsaPage;
@@ -999,7 +1009,10 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
               if (zone == 0) {
                 const int win_lo_r = vp_row[rb_m] - kCsaWin + 1;
                 const int min_k = win_lo_r - (w_lo + ht0);
-                masked = masked | (ti < min_k);
+                const int dep_r = tmask ? (popcount64_esimd(mask_row[rb_m]) - 1) : (vp_row[rb_m] - p0);
+                const int prefix_end_r = vp_row[rb_m] - (dep_r > 0 ? dep_r : 0);
+                const int max_k = prefix_end_r - (w_lo + ht0);
+                masked = masked | (ti < min_k) | (ti >= max_k);
               } else if (zone == 1) {
                 const uint64_t m = mask_row[rb_m];
                 const uint32_t m_lo = static_cast<uint32_t>(m);
@@ -1010,6 +1023,15 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
                 vu.template select<32, 1>(0) = esimd::simd<uint32_t, 32>(m_lo) & sh;
                 vu.template select<32, 1>(32) = esimd::simd<uint32_t, 32>(m_hi) & sh;
                 masked = masked | (vu == 0u);
+              } else if (tmask) {
+                const int dep_r = popcount64_esimd(mask_row[rb_m]) - 1;
+                const int prefix_end_r = vp_row[rb_m] - (dep_r > 0 ? dep_r : 0);
+                if (prefix_end_r < p0) {
+                  const int max_cid = prefix_end_r / comp_ratio;
+                  int cut_k = nt;
+                  while (cut_k > 0 && id_row0[ct0 + cut_k - 1] >= max_cid) --cut_k;
+                  masked = masked | (ti >= cut_k);
+                }
               }
               esimd::simd<float, kTile> svec = sv[sidx];
               svec.merge(esimd::simd<float, kTile>(-INFINITY), masked);
@@ -1120,15 +1142,16 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
 }
 
 template <CsaKvFmt WIN_FMT, CsaKvFmt KV_FMT>
-sycl::event attn_fmt(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool comp, int rows, int tiles, const CsaWeights &w, const CsaWin &win,
+sycl::event attn_fmt(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int comp_ratio, int rows, int tiles, const CsaWeights &w, const CsaWin &win,
                      const CsaKv *kv, const CsaSel *sel, const SegW &sw, const CsaScratch &sc) {
+  const bool comp = comp_ratio > 0;
   const int hgn = tp.hq(s) / kG;
   if (sw.tree_mask != nullptr || sw.reuse_kv) {
     const int max_seg = seg_size(rows, sw.seg_rows);
     const int rb = csa_tree_row_block(max_seg, hgn * seg_count(rows, sw.seg_rows), tiles);
-    if (rb >= 16) return attn_tree_launch<2, 8, WIN_FMT, KV_FMT>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
-    if (rb >= 8) return attn_tree_launch<2, 4, WIN_FMT, KV_FMT>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
-    return attn_tree_launch<1, 4, WIN_FMT, KV_FMT>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
+    if (rb >= 16) return attn_tree_launch<2, 8, WIN_FMT, KV_FMT>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
+    if (rb >= 8) return attn_tree_launch<2, 4, WIN_FMT, KV_FMT>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
+    return attn_tree_launch<1, 4, WIN_FMT, KV_FMT>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
   }
   // Single-pass 32-thread linear decode/prefill fast path: fuse 2 head groups per WG on TP4/TP2/TP1 when grid fills all 32 B70 Xe cores.
   if (hgn % 2 == 0 && static_cast<long>(rows) * (hgn / 2) * tiles >= 32)
@@ -1136,15 +1159,16 @@ sycl::event attn_fmt(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool co
   return attn_launch<1, WIN_FMT, KV_FMT>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
 }
 
-sycl::event attn(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool comp, int rows, int tiles, const CsaWeights &w, const CsaWin &win,
+sycl::event attn(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int comp_ratio, int rows, int tiles, const CsaWeights &w, const CsaWin &win,
                  const CsaKv *kv, const CsaSel *sel, const SegW &sw, const CsaScratch &sc) {
+  const bool comp = comp_ratio > 0;
   const CsaKvFmt wf = win.fmt;
   const CsaKvFmt kf = comp ? kv->fmt : wf;
-  if (wf == CsaKvFmt::bf16 && kf == CsaKvFmt::bf16) return attn_fmt<CsaKvFmt::bf16, CsaKvFmt::bf16>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
-  if (wf == CsaKvFmt::bf16 && kf == CsaKvFmt::fp8) return attn_fmt<CsaKvFmt::bf16, CsaKvFmt::fp8>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
-  if (wf == CsaKvFmt::bf16 && kf == CsaKvFmt::fp4) return attn_fmt<CsaKvFmt::bf16, CsaKvFmt::fp4>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
-  if (wf == CsaKvFmt::fp8 && kf == CsaKvFmt::fp8) return attn_fmt<CsaKvFmt::fp8, CsaKvFmt::fp8>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
-  if (wf == CsaKvFmt::fp4 && kf == CsaKvFmt::fp4) return attn_fmt<CsaKvFmt::fp4, CsaKvFmt::fp4>(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
+  if (wf == CsaKvFmt::bf16 && kf == CsaKvFmt::bf16) return attn_fmt<CsaKvFmt::bf16, CsaKvFmt::bf16>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
+  if (wf == CsaKvFmt::bf16 && kf == CsaKvFmt::fp8) return attn_fmt<CsaKvFmt::bf16, CsaKvFmt::fp8>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
+  if (wf == CsaKvFmt::bf16 && kf == CsaKvFmt::fp4) return attn_fmt<CsaKvFmt::bf16, CsaKvFmt::fp4>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
+  if (wf == CsaKvFmt::fp8 && kf == CsaKvFmt::fp8) return attn_fmt<CsaKvFmt::fp8, CsaKvFmt::fp8>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
+  if (wf == CsaKvFmt::fp4 && kf == CsaKvFmt::fp4) return attn_fmt<CsaKvFmt::fp4, CsaKvFmt::fp4>(q, s, tp, comp_ratio, rows, tiles, w, win, kv, sel, sw, sc);
   throw std::invalid_argument("csa_decode: unsupported (win.fmt, kv.fmt) pair (use matching formats or bf16 window + fp8/fp4 kv)");
 }
 
@@ -1296,7 +1320,7 @@ CsaEvents csa_decode(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int lay
   }
   CsaEvents e;
   e.qb = csa_proj_q(q, s, tp, rows, w, sc);
-  e.attn = attn(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
+  e.attn = attn(q, s, tp, L.ratio, rows, tiles, w, win, kv, sel, sw, sc);
   e.merge = merge(q, s, tp, comp, rows, w, sel, sw, sc);
   const CsaProjOut po = csa_proj_out(q, s, tp, rows, w, sc, wire, wire_parity, out);
   e.oa = po.oa;

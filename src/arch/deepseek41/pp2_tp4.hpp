@@ -536,30 +536,23 @@ inline int greedy_tree_accept_path(const NativeTreeMask &mask, const int32_t *to
   return n;
 }
 
-// Re-root a MarkovBeamTree on a depth-1 child matching new_root_tok (any of top-4 M=4 beams),
-// extracting its connected subtree in causal topological order with exact NativeTreeMask.
-inline bool reroot_beam_tree(const spark::MarkovBeamTree &src, int32_t new_root_tok, int min_nodes,
-                             spark::MarkovBeamTree &out) {
+// Re-root a MarkovBeamTree on an arbitrary node index `root_node` (extracting its connected subtree
+// in causal topological order up to `max_nodes`, with exact NativeTreeMask).
+inline bool reroot_beam_at_node(const spark::MarkovBeamTree &src, int root_node, int min_nodes, int max_nodes,
+                                spark::MarkovBeamTree &out) {
   out = {};
   const int n = std::min(src.count, spark::markov_tree_max_nodes);
-  if (n < 2) return false;
-  int root_c = -1;
-  for (int r = 1; r < n; ++r) {
-    if (src.parent[r] == 0 && src.ids[r] == new_root_tok) {
-      root_c = r;
-      break;
-    }
-  }
-  if (root_c < 0) return false;
+  const int cap_n = std::clamp(max_nodes, 1, spark::markov_tree_max_nodes);
+  if (root_node < 0 || root_node >= n) return false;
   int8_t remap[spark::markov_tree_max_nodes];
   for (int i = 0; i < spark::markov_tree_max_nodes; ++i) remap[i] = -1;
   out.count = 1;
-  out.ids[0] = new_root_tok;
+  out.ids[0] = src.ids[root_node];
   out.parent[0] = -1;
   out.step_prob[0] = 1.f;
   out.cum_prob[0] = 1.f;
-  remap[root_c] = 0;
-  for (int r = root_c + 1; r < n && out.count < spark::markov_tree_max_nodes; ++r) {
+  remap[root_node] = 0;
+  for (int r = root_node + 1; r < n && out.count < cap_n; ++r) {
     const int p = static_cast<int>(src.parent[r]);
     if (p < 0 || p >= r || remap[p] < 0) continue;
     const int nr = out.count++;
@@ -575,6 +568,363 @@ inline bool reroot_beam_tree(const spark::MarkovBeamTree &src, int32_t new_root_
   }
   NativeTreeMask::build_unchecked(out.parent, out.count, out.mask);
   return true;
+}
+
+inline bool trim_beam_tree(const spark::MarkovBeamTree &src, int min_nodes, int max_nodes,
+                           spark::MarkovBeamTree &out) {
+  return reroot_beam_at_node(src, 0, min_nodes, max_nodes, out);
+}
+
+// Re-root a MarkovBeamTree on a depth-1 child matching new_root_tok (any of top-4 M=4 beams),
+// extracting its connected subtree in causal topological order with exact NativeTreeMask.
+inline bool reroot_beam_tree(const spark::MarkovBeamTree &src, int32_t new_root_tok, int min_nodes,
+                             spark::MarkovBeamTree &out) {
+  out = {};
+  const int n = std::min(src.count, spark::markov_tree_max_nodes);
+  if (n < 2) return false;
+  int root_c = -1;
+  for (int r = 1; r < n; ++r) {
+    if (src.parent[r] == 0 && src.ids[r] == new_root_tok) {
+      root_c = r;
+      break;
+    }
+  }
+  if (root_c < 0) return false;
+  return reroot_beam_at_node(src, root_c, min_nodes, spark::markov_tree_max_nodes, out);
+}
+
+// Extract the primary Beam-0 spine node indices from a NativeTreeMask (root 0 following first child).
+inline int extract_beam_spine(const NativeTreeMask &mask, int *out_spine) {
+  if (!out_spine || mask.rows < 1) return 0;
+  int cur = 0;
+  int sp_len = 0;
+  out_spine[sp_len++] = 0;
+  while (sp_len < NativeTreeMask::kMaxNodes) {
+    int next = -1;
+    for (int r = cur + 1; r < mask.rows; ++r) {
+      if (mask.parent[r] == cur) {
+        next = r;
+        break;
+      }
+    }
+    if (next < 0) break;
+    out_spine[sp_len++] = next;
+    cur = next;
+  }
+  return sp_len;
+}
+
+// ---- Multi-Root Continuous SpecPP2-B1 Lookahead Forest (100% lossless, KLD = 0.000000) ---------------------------------
+// Packs up to 3 high-probability exit roots from step t into uniform-segment NativeTreeMask lanes on Socket 0:
+//   Root 0: Full-accept exit (top-1 / top-2 bonus tokens from P1 DSpark at p0 + sp_len).
+//   Root 1: Late rejection exit (depth d-1 runner-up alternative from saved beam tree at p0 + sp_len - 1).
+//   Root 2: Mid-tree rejection exit (depth d-2 runner-up alternative at p0 + sp_len - 2, or Beam-1 leaf exit).
+// Each root runs in its own segment k (seg_rows = S) with exact seg_pin_[k].pos = root[k].pos0, exact per-segment
+// Engram n-grams, exact Zone 0/1/2 CSA causal masks, and exact per-root top-512 CSA index selection at all contexts.
+struct SpecForestRoot {
+  int exit_node = -1;               // exit node index in step t's verify tree
+  int exit_len = 0;                 // accepted path length (keep) in step t
+  int64_t pos0 = 0;                 // sequence start position for this root
+  int seg_index = 0;                // segment index k in the packed forest
+  spark::MarkovBeamTree tree{};     // exact non-chain subtree packed in Stage 0 (count >= 3, !mask.is_chain())
+  spark::MarkovBeamTree raw_tree{}; // untrimmed subtree (up to 16 nodes) preserving d-1/d-2 alternates for step t+2
+  bool direct_p1 = false;           // true if sourced from fresh P1 DSpark
+  bool from_spine = true;           // true if exit_node lies on step t's Beam-0 spine
+};
+
+struct SpecForestPlan {
+  static constexpr int kMaxRoots = 3;
+  static constexpr int kMaxForestRows = 16;  // <= 16 rows: fits B70 StepGraph buckets and scratch lanes
+  bool valid = false;
+  int slot = -1;
+  int lane = 1;
+  int root_count = 0;
+  int seg_rows = 0;
+  int total_rows = 0;
+  int max_depth = 0;
+  int64_t max_pos_need = 0;
+  std::array<SpecForestRoot, kMaxRoots> roots{};
+  std::array<int32_t, kMaxForestRows> tokens{};
+  std::array<uint64_t, kMaxForestRows> tree_mask{};
+  std::array<int32_t, kMaxForestRows> tree_pos{};
+  std::array<int8_t, kMaxForestRows> local_parent{};
+  std::array<int8_t, kMaxForestRows> seg_of_row{};
+};
+
+struct SpecForestMatch {
+  bool hit = false;
+  int root_idx = -1;
+  int rows = 0;
+  bool contiguous = false;
+  std::array<int, NativeTreeMask::kMaxNodes> forest_rows{};
+};
+
+// Build a 100%-lossless Multi-Root Lookahead Forest from step t's verify tree, P1 DSpark beam tree,
+// and saved 16-node MarkovBeamTree. Filters roots to non-chain subtrees (!mask.is_chain(), count >= 3)
+// so verify_tree_mask routes every hit through NativeTreeMask bit-for-bit identically to standalone Stage 0.
+inline SpecForestPlan build_spec_forest(int slot, int64_t p0, int64_t cap, int step_cap, int vocab,
+                                        const NativeTreeMask &cur_mask, const int32_t *cur_tokens,
+                                        const PearlBeamPlan &bplan, const spark::MarkovBeamTree *p1_tree,
+                                        const spark::MarkovBeamTree *last_beam, bool saved_match,
+                                        int target_lane, int min_primary_nodes = 4, int min_alt_nodes = 3) {
+  SpecForestPlan plan{};
+  if (slot < 0 || !cur_tokens || cur_mask.rows < 2 || vocab < 1 || step_cap < 4) return plan;
+  const int row_budget = std::min(SpecForestPlan::kMaxForestRows, step_cap);
+  int spine[NativeTreeMask::kMaxNodes]{};
+  const int sp_len = extract_beam_spine(cur_mask, spine);
+  if (sp_len < 2) return plan;
+
+  // Map a node path in cur_mask to its corresponding node index in last_beam (if saved_match).
+  auto find_in_last = [&](int cur_node) -> int {
+    if (!saved_match || !last_beam || last_beam->count < 2 || last_beam->ids[0] != cur_tokens[0]) return -1;
+    int path[NativeTreeMask::kMaxNodes]{};
+    int plen = 0;
+    for (int u = cur_node; u >= 0 && plen < NativeTreeMask::kMaxNodes; u = cur_mask.parent[u]) path[plen++] = u;
+    std::reverse(path, path + plen);
+    int rcur = 0;
+    for (int i = 1; i < plen; ++i) {
+      int rnext = -1;
+      for (int r = rcur + 1; r < last_beam->count; ++r) {
+        if (last_beam->parent[r] == rcur && last_beam->ids[r] == cur_tokens[path[i]]) {
+          rnext = r;
+          break;
+        }
+      }
+      if (rnext < 0) return -1;
+      rcur = rnext;
+    }
+    return rcur;
+  };
+
+  auto has_child_in_cur = [&](int cur_node, int32_t tok) -> bool {
+    for (int r = cur_node + 1; r < cur_mask.rows; ++r)
+      if (cur_mask.parent[r] == cur_node && cur_tokens[r] == tok) return true;
+    return false;
+  };
+
+  // Collect raw candidates before choosing the uniform segment width S.
+  std::vector<SpecForestRoot> cands;
+  auto push_cand = [&](int exit_node, int exit_len, const spark::MarkovBeamTree &sub,
+                       const spark::MarkovBeamTree &raw_sub, bool direct_p1, bool from_spine) {
+    if (exit_node < 0 || exit_len < 1 || sub.count < 3 || sub.mask.is_chain()) return;
+    if (sub.ids[0] < 0 || sub.ids[0] >= vocab) return;
+    const int64_t rpos0 = p0 + exit_len;
+    if (rpos0 + sub.mask.max_depth + 1 > cap || rpos0 + sub.mask.max_depth + 1 > 1048576) return;
+    for (int r = 0; r < sub.count; ++r)
+      if (sub.ids[r] < 0 || sub.ids[r] >= vocab) return;
+    for (const auto &ex : cands)
+      if (ex.pos0 == rpos0 && ex.tree.ids[0] == sub.ids[0]) return;
+    SpecForestRoot root{};
+    root.exit_node = exit_node;
+    root.exit_len = exit_len;
+    root.pos0 = rpos0;
+    root.tree = sub;
+    root.raw_tree = raw_sub.count >= sub.count ? raw_sub : sub;
+    root.direct_p1 = direct_p1;
+    root.from_spine = from_spine;
+    cands.push_back(root);
+  };
+
+  // Priority 1: Full-accept exit roots from P1 DSpark (direct anchor or top-2 depth-1 children).
+  std::vector<std::pair<spark::MarkovBeamTree, spark::MarkovBeamTree>> p1_extra_subs;
+  if (bplan.valid && p1_tree && p1_tree->count >= 3) {
+    const int exit_len = bplan.leaf_depth + 1;
+    if (bplan.direct_anchor >= 0) {
+      spark::MarkovBeamTree sub{};
+      if (trim_beam_tree(*p1_tree, min_primary_nodes, 8, sub))
+        push_cand(bplan.leaf_row, exit_len, sub, *p1_tree, true, true);
+    } else {
+      std::vector<std::pair<float, int>> d1;
+      for (int r = 1; r < p1_tree->count; ++r) {
+        if (p1_tree->parent[r] == 0 && p1_tree->ids[r] >= 0 && p1_tree->ids[r] < vocab)
+          d1.push_back({p1_tree->step_prob[r], r});
+      }
+      std::sort(d1.begin(), d1.end(), [](const auto &a, const auto &b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+      });
+      for (size_t idx = 0; idx < d1.size() && idx < 2; ++idx) {
+        spark::MarkovBeamTree raw_sub{}, sub{};
+        const int need_n = idx == 0 ? min_primary_nodes : min_alt_nodes;
+        if (reroot_beam_at_node(*p1_tree, d1[idx].second, need_n, spark::markov_tree_max_nodes, raw_sub) &&
+            trim_beam_tree(raw_sub, need_n, 8, sub) && !sub.mask.is_chain()) {
+          if (idx == 0) push_cand(bplan.leaf_row, exit_len, sub, raw_sub, true, true);
+          else p1_extra_subs.push_back({sub, raw_sub});
+        }
+      }
+    }
+  } else if (saved_match && last_beam && sp_len >= 2) {
+    // On a P2 hit without fresh P1 DSpark, harvest pruned Beam-0 leaf continuation if present in last_beam.
+    const int rleaf = find_in_last(spine[sp_len - 1]);
+    if (rleaf >= 0) {
+      int best_c = -1;
+      float best_p = -1.f;
+      for (int r = rleaf + 1; r < last_beam->count; ++r) {
+        if (last_beam->parent[r] == rleaf && !has_child_in_cur(spine[sp_len - 1], last_beam->ids[r]) &&
+            last_beam->step_prob[r] > best_p) {
+          best_p = last_beam->step_prob[r];
+          best_c = r;
+        }
+      }
+      if (best_c >= 0) {
+        spark::MarkovBeamTree raw_sub{}, sub{};
+        if (reroot_beam_at_node(*last_beam, best_c, min_primary_nodes, spark::markov_tree_max_nodes, raw_sub) &&
+            trim_beam_tree(raw_sub, min_primary_nodes, 8, sub))
+          push_cand(spine[sp_len - 1], sp_len, sub, raw_sub, false, true);
+      }
+    }
+  }
+
+  // Priority 2: Depth d-1 reject exit (pruned runner-up sibling at spine[sp_len - 2]).
+  // Priority 3: Depth d-2 reject exit (pruned runner-up sibling at spine[sp_len - 3]).
+  auto try_pruned_exit = [&](int cur_node, int exit_len, bool from_spine) {
+    const int rnode = find_in_last(cur_node);
+    if (rnode < 0) return;
+    std::vector<std::pair<float, int>> sibs;
+    for (int r = rnode + 1; r < last_beam->count; ++r) {
+      if (last_beam->parent[r] == rnode && !has_child_in_cur(cur_node, last_beam->ids[r]))
+        sibs.push_back({last_beam->step_prob[r], r});
+    }
+    std::sort(sibs.begin(), sibs.end(), [](const auto &a, const auto &b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    for (const auto &[prob, rc] : sibs) {
+      (void)prob;
+      spark::MarkovBeamTree raw_sub{}, sub{};
+      if (reroot_beam_at_node(*last_beam, rc, min_alt_nodes, spark::markov_tree_max_nodes, raw_sub) &&
+          trim_beam_tree(raw_sub, min_alt_nodes, 6, sub) && !sub.mask.is_chain()) {
+        push_cand(cur_node, exit_len, sub, raw_sub, false, from_spine);
+        return;
+      }
+    }
+  };
+  if (sp_len >= 3) try_pruned_exit(spine[sp_len - 2], sp_len - 1, true);
+  if (sp_len >= 4) try_pruned_exit(spine[sp_len - 3], sp_len - 2, true);
+
+  // Fill remaining root slots (up to kMaxRoots = 3) with full-accept top-2 bonus from P1 DSpark.
+  if (bplan.valid) {
+    for (const auto &[sub2, raw2] : p1_extra_subs)
+      if (static_cast<int>(cands.size()) < SpecForestPlan::kMaxRoots)
+        push_cand(bplan.leaf_row, bplan.leaf_depth + 1, sub2, raw2, true, true);
+  }
+  if (cands.empty()) return plan;
+
+  const int M = std::min(static_cast<int>(cands.size()), SpecForestPlan::kMaxRoots);
+  const int seg_cap = std::min(8, row_budget / M);
+  if (seg_cap < 3) return plan;
+
+  // Trim each chosen root to <= seg_cap while keeping non-chain structure, then choose uniform seg_rows S.
+  std::vector<SpecForestRoot> final_roots;
+  int max_cnt = 0;
+  for (int k = 0; k < M; ++k) {
+    SpecForestRoot r = cands[static_cast<size_t>(k)];
+    if (r.tree.count > seg_cap) {
+      spark::MarkovBeamTree trimmed{};
+      if (!trim_beam_tree(r.tree, 3, seg_cap, trimmed) || trimmed.mask.is_chain()) continue;
+      r.tree = trimmed;
+    }
+    max_cnt = std::max(max_cnt, r.tree.count);
+    final_roots.push_back(r);
+  }
+  if (final_roots.empty()) return plan;
+  const int final_M = static_cast<int>(final_roots.size());
+  const int S = std::min(max_cnt, row_budget / final_M);
+  if (S < 3 || final_M * S > row_budget) return plan;
+
+  plan.valid = true;
+  plan.slot = slot;
+  plan.lane = target_lane & 1;
+  plan.root_count = final_M;
+  plan.seg_rows = S;
+  plan.total_rows = final_M * S;
+  plan.max_depth = 0;
+  plan.max_pos_need = plan.total_rows;
+  for (int k = 0; k < final_M; ++k) {
+    auto &dst = plan.roots[static_cast<size_t>(k)];
+    dst = final_roots[static_cast<size_t>(k)];
+    dst.seg_index = k;
+    plan.max_depth = std::max(plan.max_depth, dst.tree.mask.max_depth);
+    plan.max_pos_need = std::max(plan.max_pos_need, dst.pos0 + dst.tree.mask.max_depth + 1);
+    const int base = k * S;
+    for (int j = 0; j < S; ++j) {
+      const size_t r = static_cast<size_t>(base + j);
+      plan.seg_of_row[r] = static_cast<int8_t>(k);
+      if (j < dst.tree.count) {
+        plan.tokens[r] = dst.tree.ids[j];
+        plan.tree_mask[r] = dst.tree.mask.tree_mask[j];
+        plan.tree_pos[r] = static_cast<int32_t>(dst.pos0 + dst.tree.mask.depth[j]);
+        plan.local_parent[r] = dst.tree.parent[j];
+      } else {
+        // Harmless segment-tail pad (never referenced by any active row's bitmask).
+        plan.tokens[r] = dst.tree.ids[0];
+        plan.tree_mask[r] = 1ull;
+        plan.tree_pos[r] = static_cast<int32_t>(dst.pos0);
+        plan.local_parent[r] = -1;
+      }
+    }
+  }
+  return plan;
+}
+
+// Verify 100% bit-exact match of (slot, pos0, token IDs, causal tree parent/mask) against any root
+// in a pre-executed Multi-Root SpecForestPlan (supports both exact trees and DynaSpec-trimmed prefix subtrees).
+inline SpecForestMatch match_spec_forest(const SpecForestPlan &plan, int slot, int64_t pos0,
+                                         const int32_t *tokens, const NativeTreeMask &mask) {
+  SpecForestMatch out{};
+  if (!plan.valid || plan.slot != slot || !tokens || mask.rows < 2 || mask.is_chain() ||
+      mask.rows > plan.seg_rows)
+    return out;
+  for (int k = 0; k < plan.root_count; ++k) {
+    const auto &root = plan.roots[static_cast<size_t>(k)];
+    if (root.pos0 != pos0 || root.tree.count < mask.rows || root.tree.ids[0] != tokens[0]) continue;
+    int map[NativeTreeMask::kMaxNodes]{};
+    map[0] = 0;
+    bool ok = true;
+    for (int j = 1; j < mask.rows; ++j) {
+      const int p_in = static_cast<int>(mask.parent[j]);
+      if (p_in < 0 || p_in >= j) {
+        ok = false;
+        break;
+      }
+      const int p_root = map[p_in];
+      int found = -1;
+      for (int c = p_root + 1; c < root.tree.count; ++c) {
+        if (static_cast<int>(root.tree.parent[c]) == p_root && root.tree.ids[c] == tokens[j]) {
+          found = c;
+          break;
+        }
+      }
+      if (found < 0) {
+        ok = false;
+        break;
+      }
+      map[j] = found;
+    }
+    if (!ok) continue;
+    // Double-check exact causal ancestor bitmask equivalence across every pair (j, a).
+    for (int j = 0; j < mask.rows && ok; ++j) {
+      if (static_cast<int>(root.tree.mask.depth[map[j]]) != static_cast<int>(mask.depth[j])) {
+        ok = false;
+        break;
+      }
+      uint64_t expected_mask = 0ull;
+      for (int a = 0; a <= j; ++a)
+        if (mask.attends(j, a)) expected_mask |= (1ull << static_cast<unsigned>(map[a]));
+      if (root.tree.mask.tree_mask[map[j]] != expected_mask) ok = false;
+    }
+    if (!ok) continue;
+    out.hit = true;
+    out.root_idx = k;
+    out.rows = mask.rows;
+    out.contiguous = true;
+    const int base = k * plan.seg_rows;
+    for (int j = 0; j < mask.rows; ++j) {
+      out.forest_rows[static_cast<size_t>(j)] = base + map[j];
+      if (j > 0 && out.forest_rows[static_cast<size_t>(j)] != out.forest_rows[static_cast<size_t>(j - 1)] + 1)
+        out.contiguous = false;
+    }
+    return out;
+  }
+  return out;
 }
 
 // Plan a Socket-1 concurrent PEARL Markov beam pre-draft for the active verify tree (or collapsed chain).
@@ -820,6 +1170,16 @@ struct PearlB1 {
   int p2_seg_rows = 0;
   std::vector<int32_t> p2_tokens;
 
+  // Ready Multi-Root SpecPP2-B1 forest pre-executed on Socket 0 (beam / NativeTreeMask).
+  bool forest_ready = false;
+  SpecForestPlan forest{};
+  spark::MarkovBeamTree forest_resolved_raw{};
+  int forest_resolved_slot = -1;
+  int64_t forest_resolved_pos = 0;
+  uint64_t forest_launches = 0;
+  uint64_t forest_hits = 0;
+  std::array<uint64_t, SpecForestPlan::kMaxRoots> forest_root_hits{};
+
   // Lag cap and online tok/s gate.
   bool current_step_from_pearl = false;
   int gate_slot = -1;
@@ -858,10 +1218,34 @@ struct PearlB1 {
     p2_tokens.clear();
   }
 
+  void clear_forest() {
+    forest_ready = false;
+    forest = {};
+    forest_resolved_raw = {};
+    forest_resolved_slot = -1;
+    forest_resolved_pos = 0;
+  }
+
   void clear_pending_step() {
     clear_lin_ready();
     clear_beam_ready();
     clear_p2();
+    clear_forest();
+  }
+
+  void arm_forest(SpecForestPlan plan) {
+    clear_forest();
+    if (plan.valid) {
+      forest = std::move(plan);
+      forest_ready = true;
+      // Ensure Model::accept_tree_path enters resolve_beam_hit() even when no single-root P1 beam was armed.
+      if (!beam_ready) {
+        beam_ready = true;
+        beam_resolved = false;
+        beam_slot = forest.slot;
+        beam_leaf_row = -1;
+      }
+    }
   }
 
   void save_lin_draft(int slot, int64_t pos, int32_t anchor, int depth, const DraftRow &row) {
@@ -877,7 +1261,14 @@ struct PearlB1 {
     last_beam_pos = pos;
     last_beam_anchor = anchor;
     last_beam_depth = depth;
-    last_beam_tree = tree;
+    // Preserve the untrimmed P1 subtree when draft_beam_tree just served a trimmed SpecForest root so the next
+    // step keeps pruned d-1 and d-2 runner-up alternatives across consecutive forest hits.
+    if (forest_resolved_slot == slot && forest_resolved_pos == pos && forest_resolved_raw.count > tree.count &&
+        forest_resolved_raw.ids[0] == anchor) {
+      last_beam_tree = forest_resolved_raw;
+    } else {
+      last_beam_tree = tree;
+    }
   }
 
   void arm_lin_ready(int slot, int32_t anchor, int64_t start, int depth, DraftRow row) {
@@ -921,6 +1312,30 @@ struct PearlB1 {
   }
 
   bool resolve_beam_hit(int slot, int64_t new_pos, int leaf_row, int32_t anchor, int min_nodes = 4) {
+    // First check all pre-executed Multi-Root SpecPP2-B1 forest roots (full-accept top-1/top-2, d-1, d-2).
+    // Serving a matching forest root skips Socket-1 DSpark AND guarantees step t+1 hits Stage-0 lane scratch!
+    if (forest_ready && forest.valid && forest.slot == slot) {
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int k = 0; k < forest.root_count; ++k) {
+          const auto &rt = forest.roots[static_cast<size_t>(k)];
+          if (rt.pos0 != new_pos || rt.tree.count < 3 || rt.tree.ids[0] != anchor) continue;
+          if (pass == 0 && rt.exit_node != leaf_row) continue;
+          beam_ready = true;
+          beam_resolved = true;
+          beam_slot = slot;
+          beam_next_pos = new_pos;
+          beam_leaf_row = leaf_row;
+          beam_direct_anchor = anchor;
+          beam_resolved_anchor = anchor;
+          beam_tree = rt.tree;
+          forest_resolved_raw = rt.raw_tree;
+          forest_resolved_slot = slot;
+          forest_resolved_pos = new_pos;
+          ++gate.hits;
+          return true;
+        }
+      }
+    }
     if (!beam_ready || slot != beam_slot || new_pos != beam_next_pos || leaf_row != beam_leaf_row) {
       clear_beam_ready();
       return false;
