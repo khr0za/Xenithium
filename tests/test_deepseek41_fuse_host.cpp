@@ -10,13 +10,15 @@
 #include "../src/arch/deepseek41/engram_table.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 
-#include <atomic>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <random>
 #include <string>
@@ -390,30 +392,46 @@ void test_engram_projection() {
     const _Float16 d = 1.f / 128;
     std::memcpy(table.data() + i, &d, 2);
   }
-  auto step = eg::make_step(table.data(), true);
-  if (!step->cpu) {
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+  if (!file || std::fwrite(table.data(), 1, table.size(), file.get()) != table.size() || std::fflush(file.get())) {
+    expect(false, "write synthetic Engram rows");
+    return;
+  }
+  if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) {
     std::puts("SKIP L14 CPU projection requires AVX2 and FMA");
     return;
   }
-  step->buffers = std::make_unique<Output>();
-  auto &output = static_cast<Output &>(*step->buffers);
+  ds::EngramIds hash;
+  hash.layers = {1, 14};
+  const auto path = "/proc/self/fd/" + std::to_string(fileno(file.get()));
+  ds::EngramTable warm(hash, path, 0, 97, {false, 1u << 16, 1000., 1});
+  setenv("XEN_ENGRAM_CPU_ASYNC", "1", 1);
   for (int i = 0; i < cols * dim; ++i) codes[i] = static_cast<int>(gen() % 31) - 15;
   k::pack_dense_i8(codes.data(), cols, dim, packed.data());
   std::vector<float> scale(cols);
   for (int c = 0; c < cols; ++c) scale[c] = (1 + c % 7) / 1024.f;
+  uint64_t generation = 0;
   for (int rows : {1, 4, 6, 8, 16, 24, 32, 3, 6, 1}) {
     std::vector<int64_t> ids(rows * ds::kEngramRowsPerToken);
     for (auto &id : ids) id = gen() % 97;
-    step->begin(ids.data(), rows);
-    if (step->generation == 1) step->bind(packed.data(), scale.data(), cols);
+    std::vector<uint16_t> gathered(rows * 2 * dim);
+    auto gather = [&] {
+      warm.gather(ids.data(), rows, gathered.data());
+      return eg::current.lock();
+    };
+    auto step = rows == 24 ? std::async(std::launch::async, gather).get() : gather();
+    if (!step || !step->cpu || step->rows != rows || step->generation != ++generation) {
+      expect(false, "table starts CPU projection for the active step");
+      return;
+    }
+    if (!step->buffers) {
+      step->buffers = std::make_unique<Output>();
+      step->bind(packed.data(), scale.data(), cols);
+    }
+    auto &output = static_cast<Output &>(*step->buffers);
     std::vector<float> x(rows * dim);
     for (int r = 0; r < rows; ++r)
-      for (int j = 0; j < ds::kEngramCols; ++j) {
-        const int64_t id = ids[r * ds::kEngramRowsPerToken + ds::kEngramCols + j];
-        uint16_t v[ds::kEngramHeadDim];
-        ds::engram_decode_row_bf16(table.data() + id * ds::kEngramRowBytes, v);
-        for (int h = 0; h < ds::kEngramHeadDim; ++h) x[r * dim + j * ds::kEngramHeadDim + h] = k::bf16_value(v[h]);
-      }
+      for (int j = 0; j < dim; ++j) x[r * dim + j] = k::bf16_value(gathered[(2 * r + 1) * dim + j]);
     std::vector<double> ref(rows * cols);
     k::dense_ref_i8(x.data(), codes.data(), scale.data(), rows, cols, dim, ref.data());
     output.done.wait(0);
