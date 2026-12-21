@@ -117,12 +117,21 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (int4): + decode speed in long contexts.\n"
          "Takes (int4): - quality: further from the full-precision model than int8. `int4-qkvz` sits between the two on both."},
+    {.key = "XEN_WIRE_RS_HOP3_AG", .label = "TP8 reduce-scatter and all-gather", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "For supported TP8 widths, each card sends one quarter of each row across sockets by default. "
+         "The four cards on each socket gather the results. Set 0 to send full rows."},
+    {.key = "XEN_WIRE_HOP1_BF16", .label = "TP4 and TP8 BF16 first hop", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "TP4 and TP8 use BF16 inputs for the first hop within each socket by default. Set 0 for FP32 inputs. "
+         "Both modes accumulate in FP32."},
     {.key = "XEN_WIRE_HOP3_INT8", .label = "TP8 INT8 DMA", .group = Group::numerics, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "Use symmetric INT8 with a scale per token for the third hop at or above XEN_WIRE_HOP3_INT8_MIN_ROWS."},
+     .brief = "Use symmetric INT8 for the third hop at or above XEN_WIRE_HOP3_INT8_MIN_ROWS. "
+         "Each card uses one scale per token for the shard or full row it sends."},
     {.key = "XEN_WIRE_HOP3_INT8_MIN_ROWS", .label = "TP8 INT8 DMA threshold", .group = Group::numerics, .kind = Kind::integer,
      .bounds = {.lo = 1, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "Minimum row count for INT8 when XEN_WIRE_HOP3_INT8 is on. The default is 4. Smaller batches use XEN_WIRE_HOP3_BF16."},
+     .brief = "Minimum row count for INT8 when XEN_WIRE_HOP3_INT8 is on. The default is 3. Smaller batches use XEN_WIRE_HOP3_BF16."},
     {.key = "XEN_WIRE_HOP3_BF16", .label = "TP8 BF16 DMA", .group = Group::numerics, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "The third hop uses BF16 by default. Set 0 for FP32."},
