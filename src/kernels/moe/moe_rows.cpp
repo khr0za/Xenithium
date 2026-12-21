@@ -318,12 +318,12 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
       }
       sycl::group_barrier(it.get_group());
       const int c = i < E ? cnt[i] : 0;
-      const int ns = (c + kSeg - 1) / kSeg;
       const int o = sycl::exclusive_scan_over_group(it.get_group(), c, sycl::plus<int>());
-      const int so = sycl::exclusive_scan_over_group(it.get_group(), ns, sycl::plus<int>());
       if (i < E) off[i] = o;
       if (eo && i < E) eo[2 * i] = o, eo[2 * i + 1] = c;
       if (seg) {
+        const int ns = (c + kSeg - 1) / kSeg;
+        const int so = sycl::exclusive_scan_over_group(it.get_group(), ns, sycl::plus<int>());
         for (int j = 0; j < ns; ++j) {
           int32_t *sp = seg + static_cast<size_t>(so + j) * 4;
           sp[0] = i;
@@ -1133,7 +1133,10 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     ev.shared_down = pf_dense(q, mc, w.shared_down, sc.sh, SI, PfOut{sc.sy, nullptr, s.hidden}, sc.da8.on());
   };
   if (m == 0) return ev;
-  if (xpass) {
+  // DeepSeek with room for every pick can emit DPAS blocks directly in group().
+  // The row pass also adds the shared term in the same FP32 chain, after the routed terms.
+  const bool direct = xpass && s.iq && w.iq.h_pad && sc.blk && sc.blk_n && m <= pass_rows;
+  if (xpass && !direct) {
     // Expert passes: one sorted list of the call's picks, then passes of cap list positions (h / y hold cap rows)
     if (!sc.blk || !sc.blk_n || (!s.iq && !moe_rows_blk_shape(s))) throw std::invalid_argument("moe_rows_picks: expert passes need the block kernels");
     MoeRowsScratch g = sc;
@@ -1170,9 +1173,10 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     sp.topw = const_cast<float *>(topw + static_cast<size_t>(r0) * K);
     const bf16 *xp = x + static_cast<size_t>(r0) * s.hidden;
     const int max_segs = moe_rows_max_segs(s, mp), max_blks = moe_rows_max_blks(s, mp);
+    if (direct) sp.seg = nullptr;
     ev.route = group(q, s, mp, sp, w.blobs, blk_rows);
     if (r0 == 0) ev.router = ev.route;  // the call's first launch
-    if (blk_rows != kMoeBlkRows) {  // (fewer blocks than max_blks: the rest return at once)
+    if (direct || blk_rows != kMoeBlkRows) {  // (fewer blocks than max_blks: the rest return at once)
       ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, max_blks, xp, w, sp, true, blk_rows);
       ev.down = moe_iq_rows_down_dpas(q, s, max_blks, w, sp, true, blk_rows);
     } else if (s.iq) {

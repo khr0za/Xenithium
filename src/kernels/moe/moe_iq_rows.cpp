@@ -61,9 +61,13 @@ inline void iq_dp_stage(const bf16 *const (&rp)[(NT * 16 + kTi - 1) / kTi], int 
   for (int i = 0; i < kMine; ++i) {
     if (i * kTi >= n) break;
     const int r = j + i * kTi;
-    simd<uint32_t, 128> v;
-    v.template select<64, 1>(0) = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rp[i] + k0));
-    v.template select<64, 1>(64) = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rp[i] + k0 + 128));
+    // A sparse expert still uses 16 DPAS columns. Zero the unused columns in SLM
+    // instead of loading the last activation once for each empty column.
+    simd<uint32_t, 128> v(0u);
+    if (r < n) {
+      v.template select<64, 1>(0) = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rp[i] + k0));
+      v.template select<64, 1>(64) = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rp[i] + k0 + 128));
+    }
     if constexpr (IL) {
       simd<uint16_t, 256> a = v.template bit_cast_view<uint16_t>(), p;
       auto s2 = a.template bit_cast_view<uint16_t, 8, 32>();
@@ -159,12 +163,13 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles) {
         const int e = lp[0], p0 = lp[1], n = lp[2];
         const uint8_t *blob = a.blobs[e];
         if (!blob || n <= 0) return;  // the other pass of a split call (null blob); uniform per work-group
-        // the staged rows of this thread (past n: the last row)
+        // the staged rows of this thread
         const bf16 *rp[kMine];
 #pragma unroll
         for (int i = 0; i < kMine; ++i) {
-          if (i * kTi >= n) break;
-          const int r = j + i * kTi, pos = p0 + (r < n ? r : n - 1);
+          const int r = j + i * kTi;
+          if (r >= n) break;
+          const int pos = p0 + r;
           const int xr = DOWN ? pos : a.rowmap[pos];
           rp[i] = a.src + static_cast<size_t>(xr) * a.src_ld;
         }
