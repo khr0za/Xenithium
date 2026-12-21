@@ -67,6 +67,36 @@ bool het_window_supported(const StepModel &m) {
   return cap.size() == 1 && cap[0].b == 0 && cap[0].k == 0 && cap[0].b2 == 0;
 }
 
+// Capability handshake without altering StepModel's vtable in batch_engine.hpp:
+// models supporting exact draftless target verify/accept for lookup speculation (XEN_LOOKUP > 0
+// without --mtp) return a single sentinel RowClasses{max_verify_rows, 0, tree_flag} for
+// conf_layouts(-1), where max_verify_rows >= 2 and tree_flag is 0 (chains only) or 1 (trees too).
+int lookup_verify_rows_cap(const StepModel &m) {
+  const auto cap = m.conf_layouts(-1);
+  if (cap.size() == 1 && cap[0].b >= 2 && cap[0].k == 0 && (cap[0].b2 == 0 || cap[0].b2 == 1))
+    return std::min(cap[0].b, 128);
+  return 0;
+}
+
+bool lookup_verify_tree_supported(const StepModel &m) {
+  const auto cap = m.conf_layouts(-1);
+  return cap.size() == 1 && cap[0].b >= 2 && cap[0].k == 0 && cap[0].b2 == 1;
+}
+
+int lookup_only_rows_for(const StepModel &m, const BatchConfig &cfg) {
+  return (cfg.lookup > 0 && m.draft_depth(1) == 0) ? lookup_verify_rows_cap(m) : 0;
+}
+
+int lookup_only_seg_cap(const StepModel &m, int lk_rows) {
+  const int sm = m.seg_rows_max();
+  return sm >= 2 ? std::min(lk_rows, sm) : lk_rows;
+}
+
+int64_t lookup_only_kv_ahead(const StepModel &m, int lk_rows) {
+  const int lim = lookup_verify_tree_supported(m) ? kTreePathMax : Event::kMaxTokens;
+  return static_cast<int64_t>(std::min(lim, lookup_only_seg_cap(m, lk_rows)));
+}
+
 // Grammar-aware draft pruning (#31): inspect an allowed-token bitset in O(1) when
 // legal, prune dead drafts before verification, and substitute/chain uniquely forced
 // syntax tokens when popcount(allowed) == 1.
@@ -664,28 +694,49 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   int sr = 1;
   const bool uneq = unequal_on();
   const bool het_win = uneq && het_window_supported(m_);
+  const int lk_only_rows = lookup_only_rows_for(m_, cfg_);
+  const bool lk_only = lk_only_rows >= 2;
+  const bool lk_only_tree = lk_only && lookup_verify_tree_supported(m_);
+  const int lk_only_seg_max = lk_only ? lookup_only_seg_cap(m_, lk_only_rows) : 0;
   if (!uneq) {
-    // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
-    // has (segments are the same size) and as fit in each one's capacity
-    sr = 1 + (N == 1 ? std::max(eff_draft_depth(1), m_.wide_depth()) : eff_draft_depth(N));  // a held wide block
-    for (size_t i : dec) {
-      const Req &r = *active_[i];
-      sr = std::min<int>(sr, 1 + static_cast<int>(r.drafts.size()));
-      sr = static_cast<int>(std::min<int64_t>(sr, std::max<int64_t>(1, m_.capacity() - r.pos)));
+    if (lk_only) {
+      // Draftless lookup-only verification (XEN_LOOKUP > 0 without --mtp): pack up to the
+      // shortest held lookup chain (or B=1 exact canonical zero-pad verify shape).
+      const int row_lim = std::min(lk_only_seg_max, std::max(1, lk_only_rows / N));
+      sr = std::min(row_lim, N == 1 && lk_only_tree ? kTreePathMax : Event::kMaxTokens);
+      for (size_t i : dec) {
+        const Req &r = *active_[i];
+        const int req_lim = r.tree.empty() ? std::min(sr, Event::kMaxTokens) : sr;
+        sr = std::min<int>(req_lim, 1 + static_cast<int>(r.drafts.size()));
+        sr = static_cast<int>(std::min<int64_t>(sr, std::max<int64_t>(1, m_.capacity() - r.pos)));
+      }
+      sr = std::max(1, sr);
+      if (N == 1 && sr > 6) sr = b1_verify_rows_floor(sr, row_lim);
+      std::fill(rr.begin(), rr.end(), sr);
+    } else {
+      // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
+      // has (segments are the same size) and as fit in each one's capacity
+      sr = 1 + (N == 1 ? std::max(eff_draft_depth(1), m_.wide_depth()) : eff_draft_depth(N));  // a held wide block
+      for (size_t i : dec) {
+        const Req &r = *active_[i];
+        sr = std::min<int>(sr, 1 + static_cast<int>(r.drafts.size()));
+        sr = static_cast<int>(std::min<int64_t>(sr, std::max<int64_t>(1, m_.capacity() - r.pos)));
+      }
+      sr = std::max(1, std::min(sr, m_.step_rows_at(N) / N));
+      std::fill(rr.begin(), rr.end(), sr);
     }
-    sr = std::max(1, std::min(sr, m_.step_rows_at(N) / N));
-    std::fill(rr.begin(), rr.end(), sr);
   } else if (het_win) {
     // Zero-pad heterogeneous per-slot BatchWindow (#49): each slot packs its exact held
     // valid drafts (1 + d[k]) with zero inter-slot padding instead of demoting shorter
     // segments to 1 row. When total rows exceed R = step_rows_at(N) (<= 64), trim one
     // draft at a time from the lowest marginal expected-token gain (exact concave dual).
-    const int R = m_.step_rows_at(N);
-    const int seg_cap = std::min(R, m_.seg_rows_max());
+    const int R = lk_only ? lk_only_rows : m_.step_rows_at(N);
+    const int seg_cap = std::min(R, lk_only ? lk_only_seg_max : m_.seg_rows_max());
     int total = 0;
     for (int k = 0; k < N; ++k) {
       const Req &r = *active_[dec[static_cast<size_t>(k)]];
-      const int room = static_cast<int>(std::min<int64_t>(seg_cap, std::max<int64_t>(1, m_.capacity() - r.pos)));
+      const int r_cap = r.tree.empty() ? std::min(seg_cap, Event::kMaxTokens) : seg_cap;
+      const int room = static_cast<int>(std::min<int64_t>(r_cap, std::max<int64_t>(1, m_.capacity() - r.pos)));
       const int d = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(r.drafts.size()), std::max<int64_t>(0, room - 1)));
       rr[static_cast<size_t>(k)] = 1 + d;
       total += rr[static_cast<size_t>(k)];
@@ -717,6 +768,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     rr2.reserve(static_cast<size_t>(N));
     for (int k : ord) dec2.push_back(dec[static_cast<size_t>(k)]), rr2.push_back(rr[static_cast<size_t>(k)]);
     dec = std::move(dec2), rr = std::move(rr2);
+    // Keep B=1 variable lookup proposals on exact canonical zero-pad verify buckets (R=1..6, 8, 12, 16, 24, 32).
+    if (N == 1 && (active_[dec[0]]->lk_used || lk_only) && rr[0] > 6) rr[0] = b1_verify_rows_floor(rr[0], seg_cap);
     sr = rr[0];
   } else {
     // Unequal segments. A request carries its drafts (the layout pick_layout chose at the last accept: B - 1 drafts
@@ -725,15 +778,17 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     // drafting requests drop theirs while the rows exceed step_rows_at(N).
     // Two classes (StepModel::unequal_classes; pick_deep's layouts): the rest B2 rows each, 1 <= B2 < B.
     std::vector<int> d(static_cast<size_t>(N)), room(static_cast<size_t>(N));
-    const int R = m_.step_rows_at(N);
+    const int R = lk_only ? lk_only_rows : m_.step_rows_at(N);
+    const int seg_lim = lk_only ? std::min(R, lk_only_seg_max) : R;
     int B = 1;
     for (int k = 0; k < N; ++k) {
       const Req &r = *active_[dec[static_cast<size_t>(k)]];
-      room[static_cast<size_t>(k)] = static_cast<int>(std::min<int64_t>(R, std::max<int64_t>(1, m_.capacity() - r.pos)));  // rows its capacity takes
-      d[static_cast<size_t>(k)] = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(r.drafts.size()), std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+      const int r_cap = (lk_only && r.tree.empty()) ? std::min(seg_lim, Event::kMaxTokens) : seg_lim;
+      room[static_cast<size_t>(k)] = static_cast<int>(std::min<int64_t>(r_cap, std::max<int64_t>(1, m_.capacity() - r.pos)));  // rows its capacity takes
+      d[static_cast<size_t>(k)] = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(r.drafts.size()), std::max<int64_t>(0, room[static_cast<size_t>(k)] - 1)));
       B = std::max(B, 1 + d[static_cast<size_t>(k)]);
     }
-    B = std::min(B, R);
+    B = std::min(B, seg_lim);
     // rows per request at segment sizes (b, b2): b for those holding b - 1 drafts or more (a request's drafts are a chain:
     // it may run fewer of them), b2 for the rest (one row; two classes: a request holding fewer than b2 - 1 drafts pads
     // its rows with its fed token, drafts like any other that are right by chance only); while the rows exceed
@@ -800,6 +855,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     std::vector<int> rr2;
     for (int k : ord) dec2.push_back(dec[static_cast<size_t>(k)]), rr2.push_back(rr[static_cast<size_t>(k)]);
     dec = std::move(dec2), rr = std::move(rr2);
+    if (lk_only && N == 1 && rr[0] > 6) rr[0] = b1_verify_rows_floor(rr[0], seg_lim);
     sr = rr[0];
   }
   int rows = 0;
@@ -817,11 +873,28 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     for (int k = 0; k < N; ++k) step_slots[static_cast<size_t>(k)] = active_[dec[static_cast<size_t>(k)]]->slot;
     step_trees = m_.verifies_trees(step_slots, rr);
   }
-  if (!step_trees)
+  if (!step_trees) {
+    bool shrunk = false;
     for (int k = 0; k < N; ++k) {
       const std::vector<int> &parents = active_[dec[static_cast<size_t>(k)]]->tree;
-      if (!parents.empty()) rv[static_cast<size_t>(k)] = first_path_rows(parents, rv[static_cast<size_t>(k)]);
+      if (!parents.empty()) {
+        rv[static_cast<size_t>(k)] = first_path_rows(parents, rv[static_cast<size_t>(k)]);
+        if ((het_win || lk_only) && rr[static_cast<size_t>(k)] != rv[static_cast<size_t>(k)]) {
+          rr[static_cast<size_t>(k)] = rv[static_cast<size_t>(k)];
+          shrunk = true;
+        }
+      }
     }
+    if (shrunk) {
+      if (N == 1 && (het_win || lk_only) && rr[0] > 6) {
+        rr[0] = b1_verify_rows_floor(rr[0], rr[0]);
+        rv[0] = rr[0];
+      }
+      rows = 0;
+      for (int k = 0; k < N; ++k) off[static_cast<size_t>(k)] = rows, rows += rr[static_cast<size_t>(k)];
+      sr = rr[0];
+    }
+  }
   std::vector<int32_t> toks(static_cast<size_t>(rows));
   std::vector<StepModel::SpecSeg> segs;
   bool host = false;
@@ -1121,14 +1194,16 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // one depth for all (pick_depth); where that is no drafts and the model takes unequal segments, each going
   // request its own depth (pick_layout: some draft, the rest run one row)
   std::vector<int> req_depth;
-  int depth = going > 0 ? pick_depth(going_i, eff_draft_depth(going)) : 0;
+  int depth = (!lk_only && going > 0) ? pick_depth(going_i, eff_draft_depth(going)) : 0;
   // one going request that accepted wide_from() or more drafts drafts the wide block next
-  int wide = m_.wide_depth();
+  int wide = lk_only ? 0 : m_.wide_depth();
   if (cfg_.batch_depth_cap.size() > 1 && cfg_.batch_depth_cap[1] >= 0) wide = std::min(wide, eff_draft_depth(1));
   if (going == 1 && depth > 0 && m_.wide_from() > 0 && wide > depth && wide_acc >= m_.wide_from()) depth = wide;
   explore_now_ = false;
   lay_steady_ = true;  // every request drafting after this step drafted after the last one too
-  if (het_win && going > 1 && !m_.depth_fixed(going) && m_.spec_cost_rows(going, going, true) > 0) {
+  if (lk_only) {
+    if (uneq) req_depth.assign(static_cast<size_t>(going), 0);
+  } else if (het_win && going > 1 && !m_.depth_fixed(going) && m_.spec_cost_rows(going, going, true) > 0) {
     // Global multi-slot draft budget allocation (#50): marginal-gain water-filling across
     // concurrent slots using the model's U(R) cost curve up to step_rows_at(going) (<= 64).
     const int R = std::min(m_.step_rows_at(going), kHetRows);
@@ -1213,9 +1288,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int> sam_caps(static_cast<size_t>(N), 0);
   if (cfg_.lookup > 0 && going > 0) {
     const int min_m = sam_min_match();
-    const int step_rows = m_.step_rows_at(going);
-    const int seg_max = std::min(kDepthMax, m_.seg_rows_max() - 1);
-    const int tree_seg_max = std::min(kTreePathMax - 1, m_.seg_rows_max() - 1);
+    const int step_rows = lk_only ? lk_only_rows : m_.step_rows_at(going);
+    const int model_seg_max = lk_only ? lk_only_seg_max : m_.seg_rows_max();
+    const int seg_max = std::min(kDepthMax, std::max(0, model_seg_max - 1));
+    const int tree_seg_max = std::min(kTreePathMax - 1, std::max(0, model_seg_max - 1));
     const int fair_cap = std::max(0, step_rows / going - 1);
     const int deep_cap = going == 1
                              ? std::min(seg_max, std::max(0, step_rows - 1))
@@ -1233,13 +1309,14 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       sam_sync(r);
       sam_score(r);
       const int base_d = req_d_by_k[k];
-      int cap = cfg_.lookup_deep ? std::max(base_d, deep_cap) : std::min(base_d, seg_max);
+      int cap = lk_only ? (cfg_.lookup_deep ? deep_cap : std::min(deep_cap, std::max(cfg_.lookup, 5)))
+                        : (cfg_.lookup_deep ? std::max(base_d, deep_cap) : std::min(base_d, seg_max));
       cap = static_cast<int>(std::min<int64_t>(cap, std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
       sam_caps[k] = cap;
       if (cap <= 0) return;
       bool native_tree_ok = false;
       int tree_cap = cap;
-      if (going == 1 && !r.constraint && het_win) {
+      if (going == 1 && !r.constraint && (lk_only ? lk_only_tree : het_win)) {
         const int one_slot[1] = {r.slot};
         const int one_rows[1] = {std::min(tree_seg_max + 1, std::max(2, step_rows))};
         native_tree_ok = m_.verifies_trees(one_slot, one_rows);
@@ -1267,6 +1344,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         }
       }
       if (sam_props[k].tokens.empty()) return;
+      if (lk_only) {
+        sam_replace[k] = 1;
+        return;
+      }
       // On uniform-segment models with > 1 stream, do not replace with a shorter chain than the batch depth.
       if (!uneq && going > 1 && static_cast<int>(sam_props[k].tokens.size()) < base_d) return;
       const bool skip_launch = r.sam->replaces_launch(sam_props[k]);
@@ -1281,7 +1362,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   for (int k = 0; k < N; ++k) {
     auto &a = acc[static_cast<size_t>(k)];
     const bool goes = fin[static_cast<size_t>(k)] == Finish::none;
-    a.depth = goes && !sam_replace[static_cast<size_t>(k)] ? (uneq ? req_depth[gi] : depth) : 0;
+    a.depth = (!lk_only && goes && !sam_replace[static_cast<size_t>(k)]) ? (uneq ? req_depth[gi] : depth) : 0;
     gi += goes;
     gen_add += static_cast<uint64_t>(a.n);
     const int rk = rv[static_cast<size_t>(k)];
@@ -1299,10 +1380,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       for (int j = 0; j < got && j < Stats::kSpecPositions; ++j) stats_.spec_accepted_at[j]++;
     }
   }
-  for (int k = 0; k < N; ++k) {  // coupled drafts for sampled requests (argmax for the rest)
-    const Req &r = *active_[dec[static_cast<size_t>(k)]];
-    const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
-    m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
+  if (!lk_only) {
+    for (int k = 0; k < N; ++k) {  // coupled drafts for sampled requests (argmax for the rest)
+      const Req &r = *active_[dec[static_cast<size_t>(k)]];
+      const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
+      m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
+    }
   }
   {  // the going requests' tokens go to the client here, before the drafter pass below
     std::vector<Event> now;
@@ -1336,6 +1419,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       r.drafts = std::move(sam_props[static_cast<size_t>(k)].tokens);
       r.tree = std::move(sam_props[static_cast<size_t>(k)].parents);
       r.conf.clear();
+    } else if (lk_only) {
+      r.drafts.clear();
+      r.tree.clear();
+      r.conf.clear();
+      if (fin[static_cast<size_t>(k)] == Finish::none && r.sam)
+        sam_extend_or_branch(r, sam_props[static_cast<size_t>(k)], going, sam_caps[static_cast<size_t>(k)]);
     } else {
       r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
       r.tree = m_.draft_parents(r.slot);
@@ -1350,7 +1439,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       const int rem_tok = std::max(0, r.params.max_tokens - r.generated - 1);
       const int rem_cap = static_cast<int>(std::max<int64_t>(0, m_.capacity() - r.pos - 1));
       const int max_d = std::max(acc[static_cast<size_t>(k)].depth, static_cast<int>(r.drafts.size()));
-      const int max_forced = std::min({kDepthMax, m_.seg_rows_max() - 1, rem_cap, rem_tok, max_d});
+      const int seg_max = lk_only ? lk_only_seg_max : m_.seg_rows_max();
+      const int max_forced = std::min({kDepthMax, std::max(0, seg_max - 1), rem_cap, rem_tok, max_d});
       prune_constrained_drafts(r.drafts, r.tree, r.conf, r.lk_tail, r.lk_used, *r.constraint,
                                r.params.constraint.get(), r.out, m_.vocab(), max_forced,
                                [&](int32_t tok) { return is_stop(r, tok); });
@@ -1455,12 +1545,18 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
   if (max_drafts <= 0) return;
 
   // 1. Clean SAM / Global REST / Token Recycling fallback when neural drafter produced zero drafts
-  //    (e.g. DICE confidence cutoff at pos 0).
+  //    (e.g. DICE confidence cutoff at pos 0) or in draftless lookup-only mode (XEN_LOOKUP > 0 without --mtp).
+  const int lk_only_rows = lookup_only_rows_for(m_, cfg_);
+  const bool lk_only = lk_only_rows >= 2;
+  const bool lk_only_tree = lk_only && lookup_verify_tree_supported(m_);
+  const bool het_win = unequal_on() && het_window_supported(m_);
   if (r.drafts.empty()) {
     const int one_slot[1] = {r.slot};
-    const int one_rows[1] = {std::min(kTreePathMax, std::min(m_.seg_rows_max(), m_.step_rows_at(1)))};
+    const int max_one_rows = lk_only ? std::min(kTreePathMax, lookup_only_seg_cap(m_, lk_only_rows))
+                                     : std::min(kTreePathMax, std::min(m_.seg_rows_max(), m_.step_rows_at(1)));
+    const int one_rows[1] = {max_one_rows};
     const bool native_tree =
-        going == 1 && !r.constraint && unequal_on() && het_window_supported(m_) && one_rows[0] >= 2 &&
+        going == 1 && !r.constraint && one_rows[0] >= 2 && (lk_only ? lk_only_tree : het_win) &&
         m_.verifies_trees(one_slot, one_rows);
     if (!direct.tokens.empty()) {
       if (direct.is_tree() && native_tree) {
@@ -1513,10 +1609,21 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
     if (conf_ok && extra > 0) {
       const SuffixProposal tail = r.sam->propose_after(r.drafts, extra, SuffixDrafter::kDefaultTailMatch);
       if (!tail.tokens.empty()) {
-        r.drafts.insert(r.drafts.end(), tail.tokens.begin(), tail.tokens.end());
-        if (!r.conf.empty()) r.conf.insert(r.conf.end(), tail.tokens.size(), r.sam->tail_confidence());
-        r.lk_tail = static_cast<int>(tail.tokens.size());
-        return;
+        int take_tail = static_cast<int>(tail.tokens.size());
+        if (going == 1 && (het_win || lk_only)) {
+          const int base_rows = 1 + static_cast<int>(r.drafts.size());
+          const int want_rows = base_rows + take_tail;
+          if (want_rows > 6) {
+            const int snapped = b1_verify_rows_floor(want_rows, 1 + max_drafts);
+            take_tail = std::max(0, snapped - base_rows);
+          }
+        }
+        if (take_tail > 0) {
+          r.drafts.insert(r.drafts.end(), tail.tokens.begin(), tail.tokens.begin() + take_tail);
+          if (!r.conf.empty()) r.conf.insert(r.conf.end(), static_cast<size_t>(take_tail), r.sam->tail_confidence());
+          r.lk_tail = take_tail;
+          return;
+        }
       }
     }
   }
@@ -2042,7 +2149,9 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
   std::vector<size_t> cand = cand0;
   auto in_done = [&](size_t i) { return std::any_of(done.begin(), done.end(), [&](const auto &d) { return d.first == i; }); };
   if (tiers_ > 1) {  // a step past its YaRN tier's positions: it resumes (re-prefills) in the tier that holds it
-    const int64_t ahead = m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth()));  // + the wide step
+    const int lk_rows = lookup_only_rows_for(m_, cfg_);
+    const int64_t ahead = lk_rows >= 2 ? lookup_only_kv_ahead(m_, lk_rows)
+                                       : m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth()));  // + the wide step
     bool any = false;
     for (size_t i : cand) {
       Req &r = *active_[i];
@@ -2081,8 +2190,9 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
     return false;
   };
   // the positions a step writes: its rows (1 + drafts) and the drafter passes after it (up to the next drafts)
-  const int depth = std::max(m_.draft_depth(1), m_.wide_depth());  // the wide step's rows too
-  const int64_t ahead = m_.kv_ahead(depth);
+  const int lk_rows = lookup_only_rows_for(m_, cfg_);
+  const int64_t ahead = lk_rows >= 2 ? lookup_only_kv_ahead(m_, lk_rows)
+                                     : m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth()));  // the wide step's rows too
   std::vector<size_t> order = cand;  // oldest admitted first: the youngest are the ones preempted
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return active_[a]->t_admit < active_[b]->t_admit; });
   for (size_t i : order) {
@@ -2447,7 +2557,10 @@ void BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b
 }
 
 int BatchEngine::tier_for(int64_t n, int64_t rem) const {
-  const int64_t margin = std::max<int64_t>(64, 2 * m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth())));
+  const int lk_rows = lookup_only_rows_for(m_, cfg_);
+  const int64_t ahead = lk_rows >= 2 ? lookup_only_kv_ahead(m_, lk_rows)
+                                     : m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth()));
+  const int64_t margin = std::max<int64_t>(64, 2 * ahead);
   for (int t = 0; t + 1 < tiers_; ++t) {
     const int64_t L = m_.rope_tier_limit(t);
     if (n + std::max(margin, std::min(rem, L / 4)) <= L) return t;
@@ -3083,6 +3196,9 @@ void BatchEngine::loop() {
             e.queue_s = static_cast<float>(dsec(r.t_admit - r.t_submit).count());
           }
           const Finish f = emit(r, pk[0].tok, pk[0].has_lp ? &pk[0].lp : nullptr, e);
+          if (cfg_.lookup > 0 && !r.prompt.empty() && r.prompt.back() >= 0 && pk[0].tok >= 0) {
+            if (auto corpus = engine_corpus(this, false)) corpus->observe_transition(r.prompt.back(), pk[0].tok);
+          }
           // a first token that does not finish its request goes to the client here (before its first
           // drafts and the other requests' step); TTFT is taken when it is handed over
           const auto t1 = clock::now();
@@ -3095,7 +3211,9 @@ void BatchEngine::loop() {
             now[0] = std::move(e);
             publish_early(now);
           }
-          if (f == Finish::none && m_.draft_depth(1) > 0) {
+          const int lk_only_rows = lookup_only_rows_for(m_, cfg_);
+          const bool lk_only = lk_only_rows >= 2;
+          if (f == Finish::none && (m_.draft_depth(1) > 0 || lk_only)) {
             // the drafts for the step it joins: as many as a step of the decoding requests allows
             int dec_n = 0;
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
@@ -3106,7 +3224,9 @@ void BatchEngine::loop() {
                 if (q->id <= cohort_max_id_) ++cohort_n;
               target_n = std::max(target_n, cohort_n);
             }
-            const int base_d = eff_draft_depth(target_n);
+            const int base_d = lk_only ? 0 : eff_draft_depth(target_n);
+            const int lk_only_seg = lk_only ? lookup_only_seg_cap(m_, lk_only_rows) : 0;
+            const bool lk_only_tree = lk_only && lookup_verify_tree_supported(m_);
             r.lk_used = false;
             r.lk_tail = 0;
             r.lk_branch = false;
@@ -3114,19 +3234,27 @@ void BatchEngine::loop() {
             int first_cap = base_d;
             if (cfg_.lookup > 0 && r.sam) {
               sam_sync(r);
-              const int seg_max = std::min(kDepthMax, m_.seg_rows_max() - 1);
-              const int deep_cap = target_n == 1 ? std::min(seg_max, std::max(0, m_.step_rows_at(1) - 1)) : std::min(seg_max, base_d);
-              first_cap = static_cast<int>(std::min<int64_t>(cfg_.lookup_deep ? std::max(base_d, deep_cap) : base_d,
-                                                             std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+              const int model_rows = lk_only ? lk_only_rows : m_.step_rows_at(target_n);
+              const int model_seg_max = lk_only ? lk_only_seg : m_.seg_rows_max();
+              const int seg_max = std::min(kDepthMax, std::max(0, model_seg_max - 1));
+              const int fair_cap = std::max(0, model_rows / target_n - 1);
+              const int deep_cap = target_n == 1
+                                       ? std::min(seg_max, std::max(0, model_rows - 1))
+                                       : (lk_only ? (unequal_on() ? std::min(seg_max, std::max(fair_cap, model_rows - target_n))
+                                                                  : std::min(seg_max, fair_cap))
+                                                  : std::min(seg_max, base_d));
+              const int raw_cap = lk_only ? (cfg_.lookup_deep ? deep_cap : std::min(deep_cap, std::max(cfg_.lookup, 5)))
+                                          : (cfg_.lookup_deep ? std::max(base_d, deep_cap) : base_d);
+              first_cap = static_cast<int>(std::min<int64_t>(raw_cap, std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
               if (first_cap > 0) {
                 const int one_rows_first = 1 + first_cap;
                 const bool native_tree_first =
-                    target_n == 1 && !r.constraint && unequal_on() && het_window_supported(m_) &&
+                    target_n == 1 && !r.constraint && (lk_only ? lk_only_tree : (unequal_on() && het_window_supported(m_))) &&
                     m_.verifies_trees(std::span<const int>(&r.slot, 1),
                                       std::span<const int>(&one_rows_first, 1));
                 if (native_tree_first) {
                   const int tree_cap = static_cast<int>(std::min<int64_t>(
-                      std::min({kTreePathMax - 1, m_.seg_rows_max() - 1, std::max(0, m_.step_rows_at(1) - 1)}),
+                      std::min({kTreePathMax - 1, std::max(0, model_seg_max - 1), std::max(0, model_rows - 1)}),
                       std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
                   sam_first = r.sam->propose_tree(std::max(first_cap, tree_cap),
                                                   std::min(first_cap, Event::kMaxTokens - 1), sam_min_match(),
@@ -3148,7 +3276,7 @@ void BatchEngine::loop() {
               }
             }
             const bool first_replace = !sam_first.tokens.empty() &&
-                                       (r.sam->replaces_launch(sam_first) ||
+                                       (lk_only || r.sam->replaces_launch(sam_first) ||
                                         (target_n == 1 && !sam_first.from_recycling &&
                                          sam_first.match_len >= std::max(cfg_.lookup, 6)));
             if (first_replace) {
@@ -3156,6 +3284,11 @@ void BatchEngine::loop() {
               r.tree = std::move(sam_first.parents);
               r.conf.clear();
               r.lk_used = true;
+            } else if (lk_only) {
+              r.drafts.clear();
+              r.tree.clear();
+              r.conf.clear();
+              if (r.sam) sam_extend_or_branch(r, sam_first, target_n, first_cap);
             } else {
               const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
               m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
@@ -3170,7 +3303,8 @@ void BatchEngine::loop() {
             if (r.constraint) {
               const int rem_tok = std::max(0, r.params.max_tokens - r.generated - 1);
               const int rem_cap = static_cast<int>(std::max<int64_t>(0, m_.capacity() - r.pos - 1));
-              const int max_forced = std::min({kDepthMax, m_.seg_rows_max() - 1, rem_cap, rem_tok,
+              const int max_seg = lk_only ? lk_only_seg : m_.seg_rows_max();
+              const int max_forced = std::min({kDepthMax, std::max(0, max_seg - 1), rem_cap, rem_tok,
                                                std::max(base_d, static_cast<int>(r.drafts.size()))});
               prune_constrained_drafts(r.drafts, r.tree, r.conf, r.lk_tail, r.lk_used, *r.constraint,
                                        r.params.constraint.get(), r.out, m_.vocab(), max_forced,
@@ -3565,7 +3699,7 @@ void BatchEngine::loop() {
           dec.push_back(i);
       }
       if (!dec.empty()) dec = kv_ensure(dec, done);  // the step's pages (a shared pool may preempt)
-      if (!dec.empty() && m_.draft_depth(1) > 0) {
+      if (!dec.empty() && (m_.draft_depth(1) > 0 || lookup_only_rows_for(m_, cfg_) >= 2)) {
         const auto t0 = clock::now();
         spec_step(dec, done, gen_add);
         const double ms = dsec(clock::now() - t0).count() * 1e3;

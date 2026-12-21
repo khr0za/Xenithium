@@ -885,11 +885,18 @@ SuffixProposal SuffixDrafter::propose(int max_drafts, int min_match, int32_t voc
   if (cursor_next_ >= 0 && cursor_len_ >= req && static_cast<size_t>(cursor_next_) < L) {
     const size_t avail = std::min<size_t>(static_cast<size_t>(max_drafts), L - static_cast<size_t>(cursor_next_));
     if (avail > 0) {
-      out.tokens.assign(hist_.begin() + cursor_next_, hist_.begin() + cursor_next_ + static_cast<std::ptrdiff_t>(avail));
-      out.match_len = cursor_len_;
-      out.from_cursor = true;
-      out.confidence = match_confidence(out.match_len, rate_, obs_, false);
-      return out;
+      out.tokens.reserve(avail);
+      for (size_t k = 0; k < avail; ++k) {
+        const int32_t tok = hist_[static_cast<size_t>(cursor_next_) + k];
+        if (tok < 0 || (vocab_limit > 0 && tok >= vocab_limit)) break;
+        out.tokens.push_back(tok);
+      }
+      if (!out.tokens.empty()) {
+        out.match_len = cursor_len_;
+        out.from_cursor = true;
+        out.confidence = match_confidence(out.match_len, rate_, obs_, false);
+        return out;
+      }
     }
   }
 
@@ -916,11 +923,17 @@ SuffixProposal SuffixDrafter::propose(int max_drafts, int min_match, int32_t voc
     cursor_next_ = local_m.next_pos;
     cursor_len_ = local_m.match_len;
     const size_t avail = std::min<size_t>(static_cast<size_t>(max_drafts), L - static_cast<size_t>(local_m.next_pos));
-    out.tokens.assign(hist_.begin() + local_m.next_pos,
-                      hist_.begin() + local_m.next_pos + static_cast<std::ptrdiff_t>(avail));
-    out.match_len = local_m.match_len;
-    out.confidence = match_confidence(out.match_len, rate_, obs_, false);
-    return out;
+    out.tokens.reserve(avail);
+    for (size_t k = 0; k < avail; ++k) {
+      const int32_t tok = hist_[static_cast<size_t>(local_m.next_pos) + k];
+      if (tok < 0 || (vocab_limit > 0 && tok >= vocab_limit)) break;
+      out.tokens.push_back(tok);
+    }
+    if (!out.tokens.empty()) {
+      out.match_len = local_m.match_len;
+      out.confidence = match_confidence(out.match_len, rate_, obs_, false);
+      return out;
+    }
   }
 
   // 4. Fallback to periodic / arithmetic series extrapolation.

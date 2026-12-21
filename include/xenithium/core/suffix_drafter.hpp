@@ -24,6 +24,36 @@
 
 namespace xenithium::core {
 
+// Canonical zero-pad B=1 speculative verify row counts: exact R=1..6 (k=0..5)
+// plus wide graph-replay shapes 8..64 so small linear steps never pad 5 -> 8.
+inline constexpr int kB1VerifyBuckets[] = {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64};
+
+// Largest canonical B=1 verify row count <= active_rows (within cap): keeps
+// R=1..6 and {8, 12, 16, 24, 32, 48, 64} exact and snaps variable wide lookup
+// proposals down to the nearest canonical graph shape with zero phantom rows.
+constexpr int b1_verify_rows_floor(int active_rows, int cap = 64) {
+  if (cap < 1 || active_rows <= 1) return 1;
+  const int lim = active_rows < cap ? active_rows : cap;
+  int best = 1;
+  for (int b : kB1VerifyBuckets) {
+    if (b <= lim) best = b;
+    else break;
+  }
+  return best;
+}
+
+// Smallest canonical B=1 verify row count >= active_rows (within cap): maps
+// R=1..6 and {8, 12, 16, 24, 32, 48, 64} identically with zero padding.
+constexpr int b1_verify_rows_ceil(int active_rows, int cap = 64) {
+  if (cap < 1 || active_rows <= 1) return 1;
+  if (active_rows >= cap) return cap;
+  for (int b : kB1VerifyBuckets) {
+    if (b >= active_rows) return b < cap ? b : cap;
+  }
+  const int aligned = ((active_rows + 15) / 16) * 16;
+  return aligned < cap ? aligned : cap;
+}
+
 struct SuffixProposal {
   std::vector<int32_t> tokens;
   std::vector<int> parents;   // empty = chain; non-empty = tree of 1 + tokens.size() (-1 at root, 0 <= p[j] < j)
