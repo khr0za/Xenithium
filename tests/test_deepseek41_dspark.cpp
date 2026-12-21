@@ -1890,6 +1890,7 @@ static void check_p12a_beam16_turbo() {
     std::vector<int32_t> last_picks;
     int max_seen_depth = 0;
     int max_accepted = 0;
+    int pending_linear_rows = 0;
 
     int32_t oracle(size_t idx) const {
       if (idx < target_stream.size()) return target_stream[idx];
@@ -1938,8 +1939,34 @@ static void check_p12a_beam16_turbo() {
       for (int i = 0; i < n; ++i) seq.push_back(oracle(seq.size()));
       (void)path;
     }
-    void verify_batch(const std::vector<int> &, const int32_t *, int) {}
-    void discard_suffix(int, int) {}
+    void verify_batch(const std::vector<int> &slots, const int32_t *toks, int rows) {
+      max_seen_depth = std::max(max_seen_depth, std::max(0, rows - 1));
+      const size_t total = slots.size() * static_cast<size_t>(rows);
+      last_picks.resize(total);
+      node_pos.resize(total);
+      const size_t base = seq.size();
+      for (size_t s = 0; s < slots.size(); ++s) {
+        bool prefix_ok = true;
+        for (int r = 0; r < rows; ++r) {
+          const size_t idx = s * static_cast<size_t>(rows) + static_cast<size_t>(r);
+          if (toks[idx] != oracle(base + static_cast<size_t>(r))) prefix_ok = false;
+          node_pos[idx] = static_cast<int32_t>(base + static_cast<size_t>(r) + 1);
+          last_picks[idx] = prefix_ok ? oracle(base + static_cast<size_t>(r) + 1) : 499;
+        }
+      }
+      if (slots.size() == 1) {
+        for (int r = 0; r < rows; ++r) seq.push_back(toks[r]);
+        pending_linear_rows = rows;
+      }
+    }
+    void discard_suffix(int drop, int) {
+      if (pending_linear_rows > 0) {
+        const int kept = std::max(0, pending_linear_rows - drop);
+        max_accepted = std::max(max_accepted, kept);
+        pending_linear_rows = 0;
+      }
+      if (drop > 0 && static_cast<size_t>(drop) <= seq.size()) seq.resize(seq.size() - static_cast<size_t>(drop));
+    }
     std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &, int) { return {}; }
     std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
     void logits(int, std::vector<float> &) {}
