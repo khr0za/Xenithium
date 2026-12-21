@@ -1,7 +1,10 @@
 #include "moe.hpp"
 
+#include <cstdio>
 #include <stdexcept>
 #include <string>
+
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
@@ -20,6 +23,13 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   m.shape.shared_gate = d.shared_gate;
   m.shape.act_clamp = d.act_clamp;
   m.shape.iq = true;
+  const int spec_budget = util::env_int_or("XEN_MOE_SPEC_BUDGET", 0);
+  const double aset_topp = util::env_real_or("XEN_MOE_ASET_TOPP", 0.0);
+  m.shape.spec_budget = spec_budget > 0 ? spec_budget : 0;
+  m.shape.aset_topp = (aset_topp > 0.0 && aset_topp < 1.0) ? static_cast<float>(aset_topp) : 0.0f;
+  if (m.shape.spec_budget > 0 || m.shape.aset_topp > 0.0f)
+    std::fprintf(stderr, "deepseek41 moe: opt-in router pruning active (XEN_MOE_SPEC_BUDGET=%d, XEN_MOE_ASET_TOPP=%.4f)\n",
+                 m.shape.spec_budget, static_cast<double>(m.shape.aset_topp));
   m.w.assign(static_cast<size_t>(cards), std::vector<k::MoeWeights>(static_cast<size_t>(cfg.moe_layers())));
   for (int c = 0; c < cards; ++c)
     for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {

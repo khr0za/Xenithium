@@ -149,6 +149,11 @@ struct MoeShape {
   // the validated expert ids in rank order instead of selecting by score (device, [rows][topk]).
   bool clamp_route_sum = false;
   const int32_t *selected_experts = nullptr;
+  // Opt-in approximate routing (both default OFF = 0 / 0.0f for 100% bit-exact behavior):
+  // spec_budget > 0 (rows >= 2): MoE-Spec per-layer expert budget pinning row 0's experts with infinite priority.
+  // aset_topp in (0, 1): ASET per-row dynamic top-p tail-expert skipping keeping at least min(4, topk) experts.
+  int spec_budget = 0;
+  float aset_topp = 0.0f;
   int shared_w() const { return shared_split ? shared_inter / cards : shared_inter; }  // shared columns in the weights
   int shared_w0() const { return shared_split ? card * (shared_inter / 16) / cards : 0; }  // their first 16-column tile
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
