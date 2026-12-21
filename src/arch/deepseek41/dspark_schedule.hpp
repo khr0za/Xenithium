@@ -2253,7 +2253,7 @@ class DSparkSchedule {
     const float inv_t = s.sampling.temperature > 0.f ? (1.f / s.sampling.temperature) : 0.f;
     float drop_cut = 0.f;
     int max_bd = 0;
-    if (inv_t == 0.f && trees() && opt_.depths.empty() && varlen_b1()) {
+    if (inv_t == 0.f && trees() && opt_.depths.size() <= 1 && varlen_b1()) {
       if (opt_.cutoff > 0.f) drop_cut = std::max(opt_.cutoff, 0.08f);
       max_bd = adaptive_beam_depth(s);
     }
@@ -2560,7 +2560,8 @@ class DSparkSchedule {
       const bool preserve_order = s.sampling.temperature > 0.f;
       if (opt_.lookup > 0 && !preserve_order)
         fuse_suffix_into_beam_tree(s, slot, anchor, budget, raw_tree);
-      const bool may_trim = raw_tree.count > budget || (varlen_b1() && cost_model_.calibrated() && opt_.depths.empty());
+      const bool dynaspec = varlen_b1() && cost_model_.calibrated() && opt_.depths.size() <= 1 && trees();
+      const bool may_trim = raw_tree.count > budget || dynaspec;
       s.parents.clear();
       s.confidence.clear();
       std::vector<int32_t> out;
@@ -2569,7 +2570,7 @@ class DSparkSchedule {
         rerank_beam_tree_ecospec(raw_tree, budget, cost_model_, eco, preserve_order,
                                  s.pos_accept, s.pos_obs, s.pos_raw_prob);
         int keep = eco.count;
-        if (keep > 1 && varlen_b1() && cost_model_.calibrated() && opt_.depths.empty()) {
+        if (keep > 1 && dynaspec) {
           const int opt_r = cost_model_.pick_tree_nodes(eco.parent, eco.step_prob, keep,
                                                         s.pos_accept, s.pos_obs, s.pos_raw_prob,
                                                         draft_ms_est_, /*snap_canonical=*/true);

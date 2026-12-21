@@ -2465,6 +2465,39 @@ static void check_p14a_dynaspec_calibrated() {
   if (!saw_r2 || !saw_r6 || !saw_tree)
     throw std::runtime_error("P14-A: DSparkSchedule did not transition dynamically across R=2, R=6, and R>=8 tree");
 
+  // 6. Single-element XEN_DRAFT_DEPTHS=5 (opt.depths = {5}) with beam trees must keep DynaSpec
+  // bucket trimming and Beam-0 early exit active, while multi-entry opt.depths = {5, 4} stays fixed.
+  {
+    DynaSpecMock dm_d5;
+    d::DSparkSchedule<DynaSpecMock> dsched_d5(dm_d5, 1, {.tree = 16, .tree_seqs = 1, .lookup = 0, .depths = {5}});
+    dsched_d5.begin(0);
+    dsched_d5.cost_model().observe(1, 10.2);
+    dsched_d5.cost_model().observe(4, 13.7);
+    dsched_d5.cost_model().observe(8, 18.2);
+    dsched_d5.cost_model().observe(16, 26.6);
+    dm_d5.regime = 0;
+    const auto d5_hard = dsched_d5.first(0, 17, 5, 1);
+    const auto d5_sp = d::spark::active_slot_sample_params()[0];
+    dm_d5.regime = 1;
+    const auto d5_conf = dsched_d5.first(0, 17, 5, 1);
+    if (1 + static_cast<int>(d5_hard.size()) != 2 || 1 + static_cast<int>(d5_conf.size()) != 6 ||
+        !(d5_sp.beam0_drop_cut >= 0.08f))
+      throw std::runtime_error("P14-A: single-element depths={5} disabled beam-tree DynaSpec or Beam-0 early exit");
+
+    DynaSpecMock dm_multi;
+    d::DSparkSchedule<DynaSpecMock> dsched_multi(dm_multi, 1, {.tree = 16, .tree_seqs = 1, .lookup = 0, .depths = {5, 4}});
+    dsched_multi.begin(0);
+    dsched_multi.cost_model().observe(1, 10.2);
+    dsched_multi.cost_model().observe(4, 13.7);
+    dsched_multi.cost_model().observe(8, 18.2);
+    dsched_multi.cost_model().observe(16, 26.6);
+    dm_multi.regime = 0;
+    const auto multi_hard = dsched_multi.first(0, 17, 5, 1);
+    const auto multi_sp = d::spark::active_slot_sample_params()[0];
+    if (1 + static_cast<int>(multi_hard.size()) != 16 || multi_sp.beam0_drop_cut != 0.f)
+      throw std::runtime_error("P14-A: multi-entry depths={5,4} did not preserve fixed beam-tree depth");
+  }
+
   std::cout << "DSpark P14-A: calibrated DynaSpec buckets={" << b2 << "," << b4 << "," << b6 << "," << b8 << ","
             << b12 << "," << b16 << "}, hard/easy=" << b16_hard << "/" << b16_easy
             << ", Beam-0 depth-5 protected, early-exit(d1=" << st_d1 << ", d2=" << st_d2 << ", rescue=" << st_rescue
