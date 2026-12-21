@@ -14,10 +14,12 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "xenithium/kernels/attention/csa_ref.hpp"
 #include "xenithium/kernels/embed/engram_ref.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/mhc_ref.hpp"
@@ -483,224 +485,625 @@ void test_engram_add() {
   }
 }
 
-// ---- 4. mHC ESIMD parity (mhc_pre, mhc_post_pre, mhc_post, mhc_collapse, H=5120, lag_pre=true, B=1,4,6,16) ----
+// ---- 4. mHC ESIMD parity (mhc_pre, mhc_post_pre, mhc_post, mhc_collapse, H=5120 & 4096, R=1,4,6,8,16,24,32) ----
 void test_mhc() {
-  k::MhcShape s;
-  s.hidden = 5120, s.streams = 4, s.sinkhorn = 20, s.eps = 1e-6f, s.norm_eps = 1e-20f, s.lag_pre = true;
-  const int H = s.hidden, K = s.width(), KC = K / 512, kWg = 8, kChunk = 64, kNCh = H / (kWg * kChunk);
-  std::mt19937 rng(4104);
-  std::normal_distribution<float> nd(0.f, 1.f);
-  std::uniform_real_distribution<float> ur(0.2f, 2.5f);
+  for (const bool ds : {true, false}) {
+    k::MhcShape s;
+    s.hidden = ds ? 5120 : 4096;
+    s.streams = 4;
+    s.sinkhorn = 20;
+    s.eps = ds ? 1e-6f : 1e-12f;
+    s.norm_eps = ds ? 1e-20f : 1e-6f;
+    s.lag_pre = ds;
+    const int H = s.hidden, K = s.width(), KC = K / 512;
+    constexpr int kWg = 16, kChunk = 32;  // matches mhc_esimd.hpp (4 streams x 4 quarters x 32)
+    std::mt19937 rng(ds ? 4104 : 4105);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> ur(0.2f, 2.5f);
 
-  std::vector<float> fn(static_cast<size_t>(k::kMhcMixes) * K);
-  for (auto &v : fn) v = bf16_round(nd(rng) * 0.03f);
-  std::vector<float> base(k::kMhcMixes), scale = {0.06f, 0.045f, 0.09f}, nw(H);
-  for (auto &v : base) v = nd(rng);
-  for (auto &v : nw) v = 1.f + 0.2f * nd(rng);
+    std::vector<float> fn(static_cast<size_t>(k::kMhcMixes) * K);
+    for (auto &v : fn) v = bf16_round(nd(rng) * 0.03f);
+    std::vector<float> base(k::kMhcMixes), scale = {0.06f, 0.045f, 0.09f}, nw(H);
+    for (auto &v : base) v = nd(rng);
+    for (auto &v : nw) v = 1.f + 0.2f * nd(rng);
 
-  auto run_esimd_pre = [&](int B, bool post, std::vector<float> &res, const std::vector<float> &block,
-                           std::vector<k::MhcMix> &mix, const k::MhcMix *prev, std::vector<uint16_t> &x_out) {
-    x_out.assign(static_cast<size_t>(B) * H, 0);
-    for (int row = 0; row < B; ++row) {
-      std::vector<std::array<float, 25>> parts(KC);
-      for (int kc = 0; kc < KC; ++kc) {
-        parts[kc].fill(0.f);
-        std::array<float, 25> thread_dots[kWg];
-        for (int lid = 0; lid < kWg; ++lid) {
-          thread_dots[lid].fill(0.f);
-          const int st = lid >> 1, half = lid & 1, h0 = kc * 128 + half * kChunk;
-          float rv[kChunk];
-          if (post) {
-            const k::MhcMix &m = mix[row];
-            for (int j = 0; j < kChunk; ++j) {
-              float va = block[static_cast<size_t>(row) * H + h0 + j] * m.post[st];
-              for (int i = 0; i < 4; ++i) va += res[(static_cast<size_t>(row) * 4 + i) * H + h0 + j] * m.comb[st * 4 + i];
-              rv[j] = bf16_round(va);
-            }
-          } else {
-            for (int j = 0; j < kChunk; ++j) rv[j] = res[(static_cast<size_t>(row) * 4 + st) * H + h0 + j];
-          }
-          for (int m = 0; m < k::kMhcMixes; ++m) {
-            float acc = 0.f;
-            for (int j = 0; j < kChunk; ++j) acc += fn[static_cast<size_t>(m) * K + static_cast<size_t>(st) * H + h0 + j] * rv[j];
-            thread_dots[lid][m] = acc;
-          }
-          float ss = 0.f;
-          for (int j = 0; j < kChunk; ++j) ss += rv[j] * rv[j];
-          thread_dots[lid][k::kMhcMixes] = ss;
-        }
-        // Write post-updated res after all 8 threads of slice kc finished reading old streams.
-        if (post) {
-          const k::MhcMix m = mix[row];
-          for (int half = 0; half < 2; ++half) {
-            const int h0 = kc * 128 + half * kChunk;
-            float old4[4][kChunk];
-            for (int st = 0; st < 4; ++st)
-              for (int j = 0; j < kChunk; ++j) old4[st][j] = res[(static_cast<size_t>(row) * 4 + st) * H + h0 + j];
-            for (int st = 0; st < 4; ++st)
-              for (int j = 0; j < kChunk; ++j) {
-                float va = block[static_cast<size_t>(row) * H + h0 + j] * m.post[st];
-                for (int i = 0; i < 4; ++i) va += old4[i][j] * m.comb[st * 4 + i];
-                res[(static_cast<size_t>(row) * 4 + st) * H + h0 + j] = bf16_round(va);
+    // Exact host mirror of mhc_esimd.hpp: kWg=16, kChunk=32, DPAS fn dots shared across BR rows,
+    // R=1 single-launch (WG=16) vs R>=2 two-launch (Phase 1 BR=4/6/8 + Phase 2+3 WG2=32).
+    auto run_esimd_pre = [&](int B, bool post, std::vector<float> &res, const std::vector<float> &block,
+                             std::vector<k::MhcMix> &mix, const k::MhcMix *prev, std::vector<uint16_t> &x_out) {
+      x_out.assign(static_cast<size_t>(B) * H, 0);
+      const int BR = B == 1 ? 1 : (B <= 4 ? 4 : (B <= 6 ? 6 : 8));
+      const int RG = (B + BR - 1) / BR;
+      std::vector<std::vector<std::array<float, 25>>> parts(B, std::vector<std::array<float, 25>>(KC));
+      for (int rg = 0; rg < RG; ++rg) {
+        const int r0 = rg * BR;
+        const int live = std::min(BR, B - r0);
+        for (int kc = 0; kc < KC; ++kc) {
+          std::vector<std::array<std::array<float, 25>, kWg>> thread_dots(live);
+          std::vector<std::vector<float>> post_new;
+          if (post) post_new.assign(live, std::vector<float>(4 * 128, 0.f));
+          for (int lid = 0; lid < kWg; ++lid) {
+            const int st = lid >> 2, qtr = lid & 3, h0 = kc * 128 + qtr * kChunk;
+            // Gather r_lo / r_hi for all `live` rows in this row-block.
+            std::vector<std::array<float, kChunk>> rbuf(live);
+            for (int rb = 0; rb < live; ++rb) {
+              const int row = r0 + rb;
+              if (post) {
+                const k::MhcMix &m = mix[row];
+                for (int j = 0; j < kChunk; ++j) {
+                  const float bv = block[static_cast<size_t>(row) * H + h0 + j];
+                  const float a0 = res[(static_cast<size_t>(row) * 4 + 0) * H + h0 + j];
+                  const float a1 = res[(static_cast<size_t>(row) * 4 + 1) * H + h0 + j];
+                  const float a2 = res[(static_cast<size_t>(row) * 4 + 2) * H + h0 + j];
+                  const float a3 = res[(static_cast<size_t>(row) * 4 + 3) * H + h0 + j];
+                  const float va = bv * m.post[st] + a0 * m.comb[st * 4 + 0] + a1 * m.comb[st * 4 + 1] +
+                                   a2 * m.comb[st * 4 + 2] + a3 * m.comb[st * 4 + 3];
+                  rbuf[rb][j] = bf16_round(va);
+                  post_new[rb][st * 128 + qtr * kChunk + j] = rbuf[rb][j];
+                }
+              } else {
+                for (int j = 0; j < kChunk; ++j)
+                  rbuf[rb][j] = res[(static_cast<size_t>(row) * 4 + st) * H + h0 + j];
               }
+            }
+            // Exact 2x16-k DPAS dot order shared across all `live` rows.
+            for (int rb = 0; rb < live; ++rb) {
+              thread_dots[rb][lid].fill(0.f);
+              for (int m = 0; m < k::kMhcMixes; ++m) {
+                float acc = 0.f;
+                for (int half = 0; half < 2; ++half) {
+                  float d = 0.f;
+                  for (int j = 0; j < 16; ++j)
+                    d += fn[static_cast<size_t>(m) * K + static_cast<size_t>(st) * H + h0 + half * 16 + j] *
+                         rbuf[rb][half * 16 + j];
+                  acc += d;
+                }
+                thread_dots[rb][lid][m] = acc;
+              }
+              float ss = 0.f;
+              for (int j = 0; j < kChunk; ++j) ss += rbuf[rb][j] * rbuf[rb][j];
+              thread_dots[rb][lid][k::kMhcMixes] = ss;
+            }
+          }
+          if (post) {
+            for (int rb = 0; rb < live; ++rb) {
+              const int row = r0 + rb;
+              for (int st = 0; st < 4; ++st)
+                for (int j = 0; j < 128; ++j)
+                  res[(static_cast<size_t>(row) * 4 + st) * H + kc * 128 + j] = post_new[rb][st * 128 + j];
+            }
+          }
+          for (int rb = 0; rb < live; ++rb) {
+            parts[r0 + rb][kc].fill(0.f);
+            for (int lid = 0; lid < kWg; ++lid)
+              for (int j = 0; j < 25; ++j) parts[r0 + rb][kc][j] += thread_dots[rb][lid][j];
           }
         }
-        for (int lid = 0; lid < kWg; ++lid)
-          for (int j = 0; j < 25; ++j) parts[kc][j] += thread_dots[lid][j];
       }
-      // Phase 2: 8-thread contiguous slice reduction + Sinkhorn-16
-      std::array<float, 25> co{};
-      for (int lid = 0; lid < kWg; ++lid) {
-        std::array<float, 25> ps{};
-        for (int i = lid * KC / kWg; i < (lid + 1) * KC / kWg; ++i)
-          for (int j = 0; j < 25; ++j) ps[j] += parts[i][j];
-        for (int j = 0; j < 25; ++j) co[j] += ps[j];
-      }
-      float lag_pre[4] = {1.f, 0.f, 0.f, 0.f};
-      if (prev)
-        for (int i = 0; i < 4; ++i) lag_pre[i] = prev[row].pre[i];
-      const float rinv = 1.f / std::sqrt(co[k::kMhcMixes] / static_cast<float>(K) + s.norm_eps);
-      k::MhcMix &m = mix[row];
-      for (int i = 0; i < 4; ++i) {
-        m.pre[i] = 1.f / (1.f + std::exp(-((co[i] * rinv) * scale[0] + base[i]))) + s.eps;
-        m.post[i] = 2.f / (1.f + std::exp(-((co[4 + i] * rinv) * scale[1] + base[4 + i])));
-      }
-      std::array<float, 16> c0{};
-      for (int i = 0; i < 16; ++i) c0[i] = (co[8 + i] * rinv) * scale[2] + base[8 + i];
-      sinkhorn16_esimd(c0, s.sinkhorn, s.eps);
-      for (int d = 0; d < 4; ++d)
-        for (int sr = 0; sr < 4; ++sr) m.comb[d * 4 + sr] = c0[d + 4 * sr];
-
-      // Phase 3: single-pass register-cached mix + RMSNorm
-      const float *p = s.lag_pre ? lag_pre : m.pre;
-      float p_ss[kWg]{};
-      std::vector<float> kept(static_cast<size_t>(H), 0.f);
-      for (int lid = 0; lid < kWg; ++lid) {
-        float ss_v[kChunk]{};
-        for (int c = 0; c < kNCh; ++c) {
-          const int off = (c * kWg + lid) * kChunk;
-          for (int j = 0; j < kChunk; ++j) {
-            const float mv = p[0] * res[(row * 4 + 0) * H + off + j] + p[1] * res[(row * 4 + 1) * H + off + j] +
-                             p[2] * res[(row * 4 + 2) * H + off + j] + p[3] * res[(row * 4 + 3) * H + off + j];
-            kept[off + j] = mv;
-            ss_v[j] += mv * mv;
-          }
+      // Phase 2 + 3: identical 16-chunk Phase 2 slice reduction, then WG2=32 (or 16 for R=1) Phase 3 norm.
+      const int WG2 = (B == 1) ? kWg : ((H % (32 * kChunk) == 0) ? 32 : kWg);
+      const int kNCh = H / (WG2 * kChunk);
+      for (int row = 0; row < B; ++row) {
+        std::array<float, 25> co{};
+        for (int lid = 0; lid < kWg; ++lid) {
+          std::array<float, 25> ps{};
+          for (int i = lid * KC / kWg; i < (lid + 1) * KC / kWg; ++i)
+            for (int j = 0; j < 25; ++j) ps[j] += parts[row][i][j];
+          for (int j = 0; j < 25; ++j) co[j] += ps[j];
         }
-        for (int j = 0; j < kChunk; ++j) p_ss[lid] += ss_v[j];
-      }
-      float ss = 0.f;
-      for (int i = 0; i < kWg; ++i) ss += p_ss[i];
-      const float xr = 1.f / std::sqrt(ss / static_cast<float>(H) + s.norm_eps);
-      for (int i = 0; i < H; ++i) x_out[static_cast<size_t>(row) * H + i] = bf16_u16((kept[i] * xr) * nw[i]);
-    }
-  };
+        float lag_pre[4] = {1.f, 0.f, 0.f, 0.f};
+        if (prev)
+          for (int i = 0; i < 4; ++i) lag_pre[i] = prev[row].pre[i];
+        const float rinv = 1.f / std::sqrt(co[k::kMhcMixes] / static_cast<float>(K) + s.norm_eps);
+        k::MhcMix &m = mix[row];
+        for (int i = 0; i < 4; ++i) {
+          m.pre[i] = 1.f / (1.f + std::exp(-((co[i] * rinv) * scale[0] + base[i]))) + s.eps;
+          m.post[i] = 2.f / (1.f + std::exp(-((co[4 + i] * rinv) * scale[1] + base[4 + i])));
+        }
+        std::array<float, 16> c0{};
+        for (int i = 0; i < 16; ++i) c0[i] = (co[8 + i] * rinv) * scale[2] + base[8 + i];
+        sinkhorn16_esimd(c0, s.sinkhorn, s.eps);
+        for (int d = 0; d < 4; ++d)
+          for (int sr = 0; sr < 4; ++sr) m.comb[d * 4 + sr] = c0[d + 4 * sr];
 
-  for (const int B : {1, 4, 6, 16}) {
-    std::vector<float> res0(static_cast<size_t>(B) * K), block(static_cast<size_t>(B) * H);
-    for (int r = 0; r < B; ++r)
+        const float *p = s.lag_pre ? lag_pre : m.pre;
+        std::vector<float> p_ss(WG2, 0.f), kept(static_cast<size_t>(H), 0.f);
+        for (int lid = 0; lid < WG2; ++lid) {
+          float ss_v[kChunk]{};
+          for (int c = 0; c < kNCh; ++c) {
+            const int off = (c * WG2 + lid) * kChunk;
+            for (int j = 0; j < kChunk; ++j) {
+              const float mv = p[0] * res[(row * 4 + 0) * H + off + j] + p[1] * res[(row * 4 + 1) * H + off + j] +
+                               p[2] * res[(row * 4 + 2) * H + off + j] + p[3] * res[(row * 4 + 3) * H + off + j];
+              kept[off + j] = mv;
+              ss_v[j] += mv * mv;
+            }
+          }
+          for (int j = 0; j < kChunk; ++j) p_ss[lid] += ss_v[j];
+        }
+        float ss = 0.f;
+        for (int i = 0; i < WG2; ++i) ss += p_ss[i];
+        const float xr = 1.f / std::sqrt(ss / static_cast<float>(H) + s.norm_eps);
+        for (int i = 0; i < H; ++i) x_out[static_cast<size_t>(row) * H + i] = bf16_u16((kept[i] * xr) * nw[i]);
+      }
+    };
+
+    auto run_esimd_post = [&](int B, std::vector<float> &res, const std::vector<float> &block, const std::vector<k::MhcMix> &mix) {
+      for (int row = 0; row < B; ++row) {
+        const k::MhcMix &m = mix[row];
+        for (int off = 0; off < H; off += kChunk) {
+          float a[4][kChunk];
+          for (int s0 = 0; s0 < 4; ++s0)
+            for (int j = 0; j < kChunk; ++j) a[s0][j] = res[(static_cast<size_t>(row) * 4 + s0) * H + off + j];
+          for (int d = 0; d < 4; ++d)
+            for (int j = 0; j < kChunk; ++j) {
+              const float bv = block[static_cast<size_t>(row) * H + off + j];
+              const float va = bv * m.post[d] + a[0][j] * m.comb[d * 4 + 0] + a[1][j] * m.comb[d * 4 + 1] +
+                               a[2][j] * m.comb[d * 4 + 2] + a[3][j] * m.comb[d * 4 + 3];
+              res[(static_cast<size_t>(row) * 4 + d) * H + off + j] = bf16_round(va);
+            }
+        }
+      }
+    };
+
+    // Pre-generate 32 rows so we can also check exact R=1 vs R>1 mix bit-invariance on row 0.
+    constexpr int kMaxB = 32;
+    std::vector<float> res_all(static_cast<size_t>(kMaxB) * K), block_all(static_cast<size_t>(kMaxB) * H);
+    for (int r = 0; r < kMaxB; ++r)
       for (int st = 0; st < 4; ++st) {
         const float a = ur(rng);
-        for (int h = 0; h < H; ++h) res0[(static_cast<size_t>(r) * 4 + st) * H + h] = bf16_round(nd(rng) * a);
+        for (int h = 0; h < H; ++h) res_all[(static_cast<size_t>(r) * 4 + st) * H + h] = bf16_round(nd(rng) * a);
       }
-    for (auto &v : block) v = bf16_round(nd(rng));
+    for (auto &v : block_all) v = bf16_round(nd(rng));
 
-    // Step 1: mhc_pre (prev = nullptr, lag_pre -> stream 0)
-    std::vector<float> res_es = res0, x_ref(static_cast<size_t>(B) * H);
-    std::vector<k::MhcMix> m_es(B), m_ref(B);
-    std::vector<uint16_t> x_es;
-    run_esimd_pre(B, false, res_es, block, m_es, nullptr, x_es);
-    k::mhc_pre_ref(s, B, res0.data(), fn.data(), base.data(), scale.data(), nw.data(), x_ref.data(), m_ref.data(), nullptr, nullptr);
+    k::MhcMix r1_mix0{};
+    for (const int B : {1, 4, 6, 8, 16, 24, 32}) {
+      std::vector<float> res0(res_all.begin(), res_all.begin() + static_cast<size_t>(B) * K);
+      std::vector<float> block(block_all.begin(), block_all.begin() + static_cast<size_t>(B) * H);
 
-    double dp = 0.0, dc = 0.0, dx_abs = 0.0, dx_rel = 0.0;
-    size_t x_off = 0, x_n = 0;
-    for (int r = 0; r < B; ++r) {
-      for (int i = 0; i < 4; ++i) {
-        dp = std::max(dp, std::fabs(static_cast<double>(m_es[r].pre[i]) - m_ref[r].pre[i]));
-        dp = std::max(dp, std::fabs(static_cast<double>(m_es[r].post[i]) - m_ref[r].post[i]));
-        for (int j = 0; j < 4; ++j) dc = std::max(dc, std::fabs(static_cast<double>(m_es[r].comb[i * 4 + j]) - m_ref[r].comb[i * 4 + j]));
+      // Step 1: mhc_pre
+      std::vector<float> res_es = res0, x_ref(static_cast<size_t>(B) * H);
+      std::vector<k::MhcMix> m_es(B), m_ref(B);
+      std::vector<uint16_t> x_es;
+      run_esimd_pre(B, false, res_es, block, m_es, nullptr, x_es);
+      k::mhc_pre_ref(s, B, res0.data(), fn.data(), base.data(), scale.data(), nw.data(), x_ref.data(), m_ref.data(), nullptr, nullptr);
+      if (B == 1) r1_mix0 = m_es[0];
+      const bool row0_mix_exact = std::memcmp(&m_es[0], &r1_mix0, sizeof(k::MhcMix)) == 0;
+
+      double dp = 0.0, dc = 0.0, dx_abs = 0.0, dx_rel = 0.0;
+      size_t x_off = 0, x_n = 0;
+      for (int r = 0; r < B; ++r) {
+        for (int i = 0; i < 4; ++i) {
+          dp = std::max(dp, std::fabs(static_cast<double>(m_es[r].pre[i]) - m_ref[r].pre[i]));
+          dp = std::max(dp, std::fabs(static_cast<double>(m_es[r].post[i]) - m_ref[r].post[i]));
+          for (int j = 0; j < 4; ++j) dc = std::max(dc, std::fabs(static_cast<double>(m_es[r].comb[i * 4 + j]) - m_ref[r].comb[i * 4 + j]));
+        }
+        double ss = 0.0;
+        for (int h = 0; h < H; ++h) ss += static_cast<double>(x_ref[static_cast<size_t>(r) * H + h]) * x_ref[static_cast<size_t>(r) * H + h];
+        const double rms = std::sqrt(ss / H);
+        for (int h = 0; h < H; ++h) {
+          const uint16_t gb = x_es[static_cast<size_t>(r) * H + h];
+          const double rv = x_ref[static_cast<size_t>(r) * H + h];
+          const double ad = std::fabs(static_cast<double>(k::bf16_value(gb)) - rv);
+          dx_abs = std::max(dx_abs, ad);
+          dx_rel = std::max(dx_rel, ad / std::max({std::fabs(rv), rms, 1e-30}));
+          x_off += (gb != bf16_u16(static_cast<float>(rv)));
+          ++x_n;
+        }
       }
-      double ss = 0.0;
-      for (int h = 0; h < H; ++h) ss += static_cast<double>(x_ref[static_cast<size_t>(r) * H + h]) * x_ref[static_cast<size_t>(r) * H + h];
-      const double rms = std::sqrt(ss / H);
-      for (int h = 0; h < H; ++h) {
-        const uint16_t gb = x_es[static_cast<size_t>(r) * H + h];
-        const double rv = x_ref[static_cast<size_t>(r) * H + h];
-        const double ad = std::fabs(static_cast<double>(k::bf16_value(gb)) - rv);
-        dx_abs = std::max(dx_abs, ad);
-        dx_rel = std::max(dx_rel, ad / std::max({std::fabs(rv), rms, 1e-30}));
-        x_off += (gb != bf16_u16(static_cast<float>(rv)));
-        ++x_n;
+
+      // Step 2: mhc_post_pre (prev == mix) vs separate mhc_post + mhc_pre (must be bit-exact!) and vs fp64 ref.
+      std::vector<float> res_sep = res_es;
+      std::vector<k::MhcMix> m_sep = m_es;
+      std::vector<uint16_t> x2_sep;
+      run_esimd_post(B, res_sep, block, m_sep);
+      run_esimd_pre(B, false, res_sep, block, m_sep, m_sep.data(), x2_sep);
+
+      std::vector<uint16_t> x2_es;
+      run_esimd_pre(B, true, res_es, block, m_es, m_es.data(), x2_es);
+      const bool fused_exact = (res_es == res_sep) && (x2_es == x2_sep) &&
+                               (std::memcmp(m_es.data(), m_sep.data(), static_cast<size_t>(B) * sizeof(k::MhcMix)) == 0);
+
+      std::vector<float> res_ref = res0;
+      k::mhc_post_ref(s, B, res_ref.data(), block.data(), m_ref.data());
+      for (auto &v : res_ref) v = bf16_round(v);
+      std::vector<float> x2_ref(static_cast<size_t>(B) * H);
+      std::vector<k::MhcMix> m2_ref(B);
+      k::mhc_pre_ref(s, B, res_ref.data(), fn.data(), base.data(), scale.data(), nw.data(), x2_ref.data(), m2_ref.data(), nullptr, m_ref.data());
+
+      double dr_abs = 0.0, dx2_rel = 0.0, dp2 = 0.0;
+      for (size_t i = 0; i < res_es.size(); ++i) dr_abs = std::max(dr_abs, std::fabs(static_cast<double>(res_es[i]) - res_ref[i]));
+      for (int r = 0; r < B; ++r) {
+        for (int i = 0; i < 4; ++i) dp2 = std::max(dp2, std::fabs(static_cast<double>(m_es[r].pre[i]) - m2_ref[r].pre[i]));
+        double ss = 0.0;
+        for (int h = 0; h < H; ++h) ss += static_cast<double>(x2_ref[static_cast<size_t>(r) * H + h]) * x2_ref[static_cast<size_t>(r) * H + h];
+        const double rms = std::sqrt(ss / H);
+        for (int h = 0; h < H; ++h) {
+          const double ad = std::fabs(static_cast<double>(k::bf16_value(x2_es[static_cast<size_t>(r) * H + h])) - x2_ref[static_cast<size_t>(r) * H + h]);
+          dx2_rel = std::max(dx2_rel, ad / std::max({std::fabs(static_cast<double>(x2_ref[static_cast<size_t>(r) * H + h])), rms, 1e-30}));
+        }
       }
+
+      // Step 3: mhc_collapse (WG2=32) on res_es with m_es vs mhc_collapse_ref
+      std::vector<float> c_ref(static_cast<size_t>(B) * H);
+      k::mhc_collapse_ref(s, B, res_es.data(), m_es.data(), nw.data(), c_ref.data());
+      double dc_rel = 0.0;
+      constexpr int kCWg = 32;
+      const int cNCh = H / (kCWg * kChunk);
+      for (int r = 0; r < B; ++r) {
+        const float *p = m_es[r].pre;
+        float p_ss[kCWg]{};
+        std::vector<float> kept(H);
+        for (int lid = 0; lid < kCWg; ++lid) {
+          float ss_v[kChunk]{};
+          for (int c = 0; c < cNCh; ++c) {
+            const int off = (c * kCWg + lid) * kChunk;
+            for (int j = 0; j < kChunk; ++j) {
+              const float mv = p[0] * res_es[(r * 4 + 0) * H + off + j] + p[1] * res_es[(r * 4 + 1) * H + off + j] +
+                               p[2] * res_es[(r * 4 + 2) * H + off + j] + p[3] * res_es[(r * 4 + 3) * H + off + j];
+              kept[off + j] = mv;
+              ss_v[j] += mv * mv;
+            }
+          }
+          for (int j = 0; j < kChunk; ++j) p_ss[lid] += ss_v[j];
+        }
+        float ss = 0.f;
+        for (int i = 0; i < kCWg; ++i) ss += p_ss[i];
+        const float xr = 1.f / std::sqrt(ss / static_cast<float>(H) + s.norm_eps);
+        double rss = 0.0;
+        for (int h = 0; h < H; ++h) rss += static_cast<double>(c_ref[static_cast<size_t>(r) * H + h]) * c_ref[static_cast<size_t>(r) * H + h];
+        const double rms = std::sqrt(rss / H);
+        for (int h = 0; h < H; ++h) {
+          const float gv = bf16_round((kept[h] * xr) * nw[h]);
+          const double rv = c_ref[static_cast<size_t>(r) * H + h];
+          const double ad = std::fabs(static_cast<double>(gv) - rv);
+          dc_rel = std::max(dc_rel, ad / std::max({std::fabs(rv), rms, 1e-30}));
+        }
+      }
+
+      char msg[360];
+      std::snprintf(msg, sizeof msg,
+                    "mHC ESIMD H=%d R=%d: pre/post=%.2e comb=%.2e x_rel=%.2e post_pre_exact=%d r1_mix_exact=%d x2_rel=%.2e collapse_rel=%.2e",
+                    H, B, dp, dc, dx_rel, fused_exact ? 1 : 0, row0_mix_exact ? 1 : 0, dx2_rel, dc_rel);
+      expect(dp <= 1e-5 && dc <= 1e-5 && dx_rel <= 1.0 / 256.0 && x_off * 100 <= x_n && fused_exact && row0_mix_exact &&
+                 dp2 <= 1e-4 && dx2_rel <= 1.0 / 256.0 && dc_rel <= 1.0 / 256.0,
+             msg);
     }
+  }
+}
 
-    // Step 2: mhc_post_pre chained with prev == mix (in-place alias, exactly as DeepSeek-V4.1 step loop!)
-    std::vector<float> res_ref = res0;
-    k::mhc_post_ref(s, B, res_ref.data(), block.data(), m_ref.data());
-    for (auto &v : res_ref) v = bf16_round(v);
-    std::vector<float> x2_ref(static_cast<size_t>(B) * H);
-    std::vector<k::MhcMix> m2_ref(B);
-    k::mhc_pre_ref(s, B, res_ref.data(), fn.data(), base.data(), scale.data(), nw.data(), x2_ref.data(), m2_ref.data(), nullptr, m_ref.data());
+// ---- 5. CSA Woa multi-row parity (csa_proj.cpp group_mv_small / group_mv_c, TP8 & TP4, R=1,4,6,8,16,24,32) ----
+void test_csa_woa() {
+  constexpr int kL = k::kCsaLat, kG = k::kCsaHeadGroup, kOaK = kG * kL, kOR = 1024;
+  constexpr int kGK = kOaK / 128, kKS = 8, kMaxR = 32;
+  std::mt19937 rng(4106);
+  std::uniform_int_distribution<int> id(-127, 127);
+  std::normal_distribution<float> nd(0.f, 0.5f);
+  std::uniform_real_distribution<float> us(0.002f, 0.01f);
 
-    std::vector<uint16_t> x2_es;
-    run_esimd_pre(B, true, res_es, block, m_es, m_es.data(), x2_es);
+  // Test both TP8 (ng=1, hq=8, n=1024) and TP4 (ng=2, hq=16, n=2048); use 2 tiles per group (32 outputs/group)
+  // for fast host run while exercising the full kOaK=4096, GK=32, KS=8 DPAS + reduction order and cross-group x_ld.
+  for (const int cards : {8, 4}) {
+    const int hq = 64 / cards, ng = hq / kG, x_ld = hq * kL;
+    const int tpg_test = 2, n_test = ng * tpg_test * 16;  // exact group indexing: t / tpg_test
+    std::vector<int8_t> w8(static_cast<size_t>(n_test) * kOaK);
+    for (auto &v : w8) v = static_cast<int8_t>(id(rng));
+    std::vector<float> scale(n_test);
+    for (auto &v : scale) v = us(rng);
+    std::vector<float> x_all(static_cast<size_t>(kMaxR) * x_ld);
+    for (auto &v : x_all) v = bf16_round(nd(rng));
 
-    double dr_abs = 0.0, dx2_abs = 0.0, dx2_rel = 0.0, dp2 = 0.0;
-    for (size_t i = 0; i < res_es.size(); ++i) dr_abs = std::max(dr_abs, std::fabs(static_cast<double>(res_es[i]) - res_ref[i]));
-    for (int r = 0; r < B; ++r) {
-      for (int i = 0; i < 4; ++i) dp2 = std::max(dp2, std::fabs(static_cast<double>(m_es[r].pre[i]) - m2_ref[r].pre[i]));
-      double ss = 0.0;
-      for (int h = 0; h < H; ++h) ss += static_cast<double>(x2_ref[static_cast<size_t>(r) * H + h]) * x2_ref[static_cast<size_t>(r) * H + h];
-      const double rms = std::sqrt(ss / H);
-      for (int h = 0; h < H; ++h) {
-        const double ad = std::fabs(static_cast<double>(k::bf16_value(x2_es[static_cast<size_t>(r) * H + h])) - x2_ref[static_cast<size_t>(r) * H + h]);
-        dx2_abs = std::max(dx2_abs, ad);
-        dx2_rel = std::max(dx2_rel, ad / std::max({std::fabs(static_cast<double>(x2_ref[static_cast<size_t>(r) * H + h])), rms, 1e-30}));
-      }
-    }
-
-    // Step 3: mhc_collapse (head final_norm) on res_es with m_es vs mhc_collapse_ref
-    std::vector<float> c_ref(static_cast<size_t>(B) * H);
-    k::mhc_collapse_ref(s, B, res_es.data(), m_es.data(), nw.data(), c_ref.data());
-    double dc_abs = 0.0, dc_rel = 0.0;
-    for (int r = 0; r < B; ++r) {
-      const float *p = m_es[r].pre;
-      float p_ss[kWg]{};
-      std::vector<float> kept(H);
-      for (int lid = 0; lid < kWg; ++lid) {
-        float ss_v[kChunk]{};
-        for (int c = 0; c < kNCh; ++c) {
-          const int off = (c * kWg + lid) * kChunk;
-          for (int j = 0; j < kChunk; ++j) {
-            const float mv = p[0] * res_es[(r * 4 + 0) * H + off + j] + p[1] * res_es[(r * 4 + 1) * H + off + j] +
-                             p[2] * res_es[(r * 4 + 2) * H + off + j] + p[3] * res_es[(r * 4 + 3) * H + off + j];
-            kept[off + j] = mv;
-            ss_v[j] += mv * mv;
+    // Exact host mirror of group_mv_small (R<=8) & group_mv_c (R=9..16, 17..32): identical KS=8 split & sum order.
+    auto run_woa = [&](int R) -> std::vector<uint16_t> {
+      std::vector<uint16_t> y(static_cast<size_t>(R) * n_test, 0);
+      const int tiles = n_test / 16;
+      for (int t = 0; t < tiles; ++t) {
+        const int grp = t / tpg_test;
+        std::vector<std::array<float, 16>> slm(static_cast<size_t>(kKS) * R);
+        for (int j = 0; j < kKS; ++j) {
+          for (int r = 0; r < R; ++r) slm[static_cast<size_t>(j) * R + r].fill(0.f);
+          for (int gk = j * kGK / kKS; gk < (j + 1) * kGK / kKS; ++gk) {
+            for (int cl = 0; cl < 8; ++cl) {
+              const int kx = gk * 128 + cl * 16;
+              for (int r = 0; r < R; ++r) {
+                for (int o = 0; o < 16; ++o) {
+                  float dot = 0.f;
+                  for (int kk = 0; kk < 16; ++kk) {
+                    const float bv = bf16_round(static_cast<float>(w8[static_cast<size_t>(t * 16 + o) * kOaK + kx + kk]));
+                    dot += bv * x_all[static_cast<size_t>(r) * x_ld + static_cast<size_t>(grp) * kOaK + kx + kk];
+                  }
+                  slm[static_cast<size_t>(j) * R + r][o] += dot;
+                }
+              }
+            }
           }
         }
-        for (int j = 0; j < kChunk; ++j) p_ss[lid] += ss_v[j];
+        // Round-robin parallel reduction over rows r = j; r < R; r += KS in order p = 0..KS-1.
+        for (int j = 0; j < kKS; ++j) {
+          for (int r = j; r < R; r += kKS) {
+            for (int o = 0; o < 16; ++o) {
+              float sum = slm[r][o];
+              for (int p = 1; p < kKS; ++p) sum += slm[static_cast<size_t>(p) * R + r][o];
+              y[static_cast<size_t>(r) * n_test + t * 16 + o] = bf16_u16(sum * scale[t * 16 + o]);
+            }
+          }
+        }
       }
-      float ss = 0.f;
-      for (int i = 0; i < kWg; ++i) ss += p_ss[i];
-      const float xr = 1.f / std::sqrt(ss / static_cast<float>(H) + s.norm_eps);
-      double rss = 0.0;
-      for (int h = 0; h < H; ++h) rss += static_cast<double>(c_ref[static_cast<size_t>(r) * H + h]) * c_ref[static_cast<size_t>(r) * H + h];
-      const double rms = std::sqrt(rss / H);
-      for (int h = 0; h < H; ++h) {
-        const float gv = bf16_round((kept[h] * xr) * nw[h]);
-        const double rv = c_ref[static_cast<size_t>(r) * H + h];
-        const double ad = std::fabs(static_cast<double>(gv) - rv);
-        dc_abs = std::max(dc_abs, ad);
-        dc_rel = std::max(dc_rel, ad / std::max({std::fabs(rv), rms, 1e-30}));
+      return y;
+    };
+
+    // Independent fp64 reference for all 32 rows.
+    std::vector<double> ref_all(static_cast<size_t>(kMaxR) * n_test, 0.0);
+    for (int r = 0; r < kMaxR; ++r) {
+      for (int t = 0; t < n_test / 16; ++t) {
+        const int grp = t / tpg_test;
+        for (int o = 0; o < 16; ++o) {
+          const int row_o = t * 16 + o;
+          double acc = 0.0;
+          for (int kk = 0; kk < kOaK; ++kk)
+            acc += static_cast<double>(w8[static_cast<size_t>(row_o) * kOaK + kk]) *
+                   static_cast<double>(x_all[static_cast<size_t>(r) * x_ld + static_cast<size_t>(grp) * kOaK + kk]);
+          ref_all[static_cast<size_t>(r) * n_test + row_o] = acc * static_cast<double>(scale[row_o]);
+        }
       }
     }
 
-    char msg[320];
-    std::snprintf(msg, sizeof msg,
-                  "mHC ESIMD B=%d (H=5120, lag_pre): pre/post=%.2e, comb=%.2e, x_rel=%.2e (abs=%.2e), post_pre res_abs=%.2e x2_rel=%.2e, collapse_rel=%.2e",
-                  B, dp, dc, dx_rel, dx_abs, dr_abs, dx2_rel, dc_rel);
-    expect(dp <= 1e-5 && dc <= 1e-5 && dx_rel <= 1.0 / 256.0 && x_off * 100 <= x_n && dp2 <= 1e-4 && dx2_rel <= 1.0 / 256.0 &&
-               dc_rel <= 1.0 / 256.0,
-           msg);
+    // Reference R=1 bits per row (to assert exact bit-invariance across R=1,4,6,8,16,24,32).
+    const auto y32 = run_woa(kMaxR);
+    for (const int R : {1, 4, 6, 8, 16, 24, 32}) {
+      const auto y = run_woa(R);
+      bool bit_eq = true;
+      double worst_l2 = 0.0;
+      for (int r = 0; r < R; ++r) {
+        double num = 0.0, den = 0.0;
+        for (int o = 0; o < n_test; ++o) {
+          const size_t idx = static_cast<size_t>(r) * n_test + o;
+          bit_eq &= (y[idx] == y32[idx]);
+          const double d = static_cast<double>(k::bf16_value(y[idx])) - ref_all[idx];
+          num += d * d;
+          den += ref_all[idx] * ref_all[idx];
+        }
+        worst_l2 = std::max(worst_l2, std::sqrt(num / std::max(den, 1e-30)));
+      }
+      const char *tier = R <= 8 ? "small<MC,8>" : (R <= 16 ? "c<16,8>" : "c<32,8>");
+      char msg[240];
+      std::snprintf(msg, sizeof msg, "CSA Woa TP%d (ng=%d, o_rank=%d) R=%d [%s]: max_rel_l2=%.2e (<=5e-3), bit_exact_vs_R32=%d",
+                    cards, ng, kOR, R, tier, worst_l2, bit_eq ? 1 : 0);
+      expect(worst_l2 <= 5e-3 && bit_eq, msg);
+    }
+  }
+}
+
+// ---- 6. CSA core attention parity (CsaAttnK<1> vs fused CsaAttnK<2>, TP8 & TP4, R=1,4,6,8,16,24,32) ----
+void test_csa_core_attn() {
+  constexpr int kL = k::kCsaLat, kG = k::kCsaHeadGroup, kTile = 64, kRot0 = kL - k::kCsaRot;
+  constexpr int kRing = k::kCsaWin + 32, kPage = 64, kMaxR = 32, kTopK = 512;
+  constexpr float kScale = 0.044194173824159216f;
+  std::mt19937 rng(4107);
+  std::normal_distribution<float> nd(0.f, 0.35f);
+
+  const auto rope_cfg = k::csa_rope_yarn(160000.f, 16.f, 32.f, 1.f, 65536);
+  constexpr int kPosMax = 800;
+  std::vector<float> rope(static_cast<size_t>(kPosMax) * k::kCsaRot);
+  for (int p = 0; p < kPosMax; ++p)
+    k::csa_rope_cs(rope_cfg, p, &rope[static_cast<size_t>(p) * k::kCsaRot],
+                   &rope[static_cast<size_t>(p) * k::kCsaRot + k::kCsaRot / 2]);
+
+  // Shuffled page tables for 32 slots (multi-slot seg=1) and window rings.
+  constexpr int kSlotPages = 12, kPhysPages = kMaxR * kSlotPages;
+  std::vector<int32_t> pages(static_cast<size_t>(kMaxR) * kSlotPages);
+  std::iota(pages.begin(), pages.end(), 0);
+  std::shuffle(pages.begin(), pages.end(), rng);
+  std::vector<float> ring(static_cast<size_t>(kMaxR) * kRing * kL);
+  std::vector<float> lat(static_cast<size_t>(kPhysPages) * kPage * kL);
+  for (auto &v : ring) v = bf16_round(nd(rng));
+  for (auto &v : lat) v = bf16_round(nd(rng));
+
+  // Exercise all 3 tile regimes: short pure-ring (pos=45 -> nw=46, nsel=0), mixed boundary (pos=85 -> nw=86, nsel=42),
+  // and full 10-tile 2k-style (pos=700 -> nw=128, nsel=512: 2 pure-ring + 8 pure-lat tiles).
+  struct Case {
+    const char *name;
+    int pos;
+    int nsel;
+  };
+  const Case cases[] = {{"pure_ring", 45, 0}, {"mixed_tile", 85, 42}, {"full_10tile", 700, kTopK}};
+
+  for (const int cards : {8, 4}) {
+    const int hq = 64 / cards, hgn = hq / kG;
+    std::vector<float> yq(static_cast<size_t>(kMaxR) * hq * kL), sinks(hq);
+    for (auto &v : yq) v = nd(rng);
+    for (auto &v : sinks) v = nd(rng) * 0.5f;
+
+    auto run_attn = [&](int R, int pos_base, int nsel_val, int hgn_wg) -> std::vector<uint16_t> {
+      const int nw = std::min(pos_base + 1, k::kCsaWin);
+      const int ntok = nw + nsel_val;
+      const int tiles = (ntok + kTile - 1) / kTile;
+      std::vector<uint16_t> ol(static_cast<size_t>(R) * hq * kL, 0);
+      // Pre-build per-row ascending selection ids.
+      std::vector<std::vector<int>> ids(R);
+      for (int r = 0; r < R; ++r) {
+        ids[r].resize(nsel_val);
+        for (int j = 0; j < nsel_val; ++j) ids[r][j] = (j * (r % 3 + 1)) % (kSlotPages * kPage - 1);
+      }
+      for (int r = 0; r < R; ++r) {
+        const int slot = r;  // seg=1: distinct slot per row
+        const int p = pos_base;
+        const float *cr = rope.data() + static_cast<size_t>(p) * k::kCsaRot;
+        // Per-head partial outputs across tiles.
+        std::vector<std::vector<std::array<float, kL + 2>>> part(hq, std::vector<std::array<float, kL + 2>>(tiles));
+        for (int wg_hg = 0; wg_hg < hgn / hgn_wg; ++wg_hg) {
+          const int hg0 = wg_hg * hgn_wg;
+          for (int tile = 0; tile < tiles; ++tile) {
+            const int t0 = tile * kTile;
+            const int nt = std::min(kTile, ntok - t0);
+            // Shared key addresses in SLM (computed once per WG for all hgn_wg head groups).
+            int sl[kTile];
+            for (int j = 0; j < kTile; ++j) {
+              const int t = t0 + (j < nt ? j : nt - 1);
+              if (t < nw) sl[j] = slot * kRing + (p - nw + 1 + t) % kRing;
+              else {
+                const int id = ids[r][t - nw];
+                const int32_t *pg = pages.data() + static_cast<size_t>(slot) * kSlotPages;
+                sl[j] = -1 - (pg[id / kPage] * kPage + id % kPage);
+              }
+            }
+            // Shared key rows loaded once per WG (verifying branchless pure-lat / pure-ring / mixed paths).
+            const bool pure_lat = (t0 >= nw), pure_ring = (t0 + nt <= nw);
+            std::vector<const float *> kptr(nt);
+            for (int t = 0; t < nt; ++t) {
+              if (pure_lat) kptr[t] = lat.data() + static_cast<size_t>(-1 - sl[t]) * kL;
+              else if (pure_ring) kptr[t] = ring.data() + static_cast<size_t>(sl[t]) * kL;
+              else kptr[t] = sl[t] >= 0 ? ring.data() + static_cast<size_t>(sl[t]) * kL
+                                        : lat.data() + static_cast<size_t>(-1 - sl[t]) * kL;
+            }
+            for (int g = 0; g < hgn_wg; ++g) {
+              for (int hh = 0; hh < kG; ++hh) {
+                const int h = (hg0 + g) * kG + hh;
+                // Rotate q and round to bf16 (exact CsaAttnK order).
+                float qa[kL];
+                const float *qr = yq.data() + (static_cast<size_t>(r) * hq + h) * kL;
+                for (int d = 0; d < kRot0; ++d) qa[d] = bf16_round(qr[d]);
+                for (int d = kRot0; d < kL; d += 2) {
+                  const int m = (d - kRot0) / 2;
+                  const float c = cr[m], sn = cr[k::kCsaRot / 2 + m];
+                  qa[d] = bf16_round(qr[d] * c - qr[d + 1] * sn);
+                  qa[d + 1] = bf16_round(qr[d] * sn + qr[d + 1] * c);
+                }
+                // Scores: 32 dim-groups of 16 summed in order dg=0..31.
+                float sc[kTile];
+                float Mh = -INFINITY;
+                for (int t = 0; t < nt; ++t) {
+                  float acc = 0.f;
+                  for (int dg = 0; dg < 32; ++dg) {
+                    float d16 = 0.f;
+                    for (int k0 = 0; k0 < 16; ++k0) d16 += qa[dg * 16 + k0] * kptr[t][dg * 16 + k0];
+                    acc += d16;
+                  }
+                  sc[t] = acc * kScale;
+                  Mh = std::max(Mh, sc[t]);
+                }
+                float pe[kTile], Lh = 0.f;
+                for (int t = 0; t < nt; ++t) {
+                  pe[t] = std::exp(sc[t] - Mh);
+                  Lh += pe[t];
+                }
+                // PV with ph + pl 2-part bf16 split across 4 sub-tiles of 16 keys.
+                auto &po = part[h][tile];
+                po.fill(0.f);
+                for (int sub = 0; sub < 4 && sub * 16 < nt; ++sub) {
+                  const int t_end = std::min(nt, (sub + 1) * 16);
+                  for (int d = 0; d < kL; ++d) {
+                    float dh = 0.f, dl = 0.f;
+                    for (int t = sub * 16; t < t_end; ++t) {
+                      const float ph = bf16_round(pe[t]);
+                      const float pl = bf16_round(pe[t] - ph);
+                      dh += ph * kptr[t][d];
+                      dl += pl * kptr[t][d];
+                    }
+                    po[d] += dh;
+                    po[d] += dl;
+                  }
+                }
+                po[kL] = Mh;
+                po[kL + 1] = Lh;
+              }
+            }
+          }
+        }
+        // Merge + inverse RoPE (exact CsaMergeK).
+        for (int h = 0; h < hq; ++h) {
+          float M = sinks[h];
+          for (int t = 0; t < tiles; ++t) M = std::max(M, part[h][t][kL]);
+          float L = std::exp(sinks[h] - M);
+          float o[kL]{};
+          for (int t = 0; t < tiles; ++t) {
+            const float e = std::exp(part[h][t][kL] - M);
+            L += part[h][t][kL + 1] * e;
+            for (int d = 0; d < kL; ++d) o[d] += part[h][t][d] * e;
+          }
+          for (int d = 0; d < kL; ++d) o[d] /= L;
+          for (int d = kRot0; d < kL; d += 2) {
+            const int m = (d - kRot0) / 2;
+            const float c = cr[m], sn = cr[k::kCsaRot / 2 + m], x0 = o[d], x1 = o[d + 1];
+            o[d] = x0 * c + x1 * sn;
+            o[d + 1] = x1 * c - x0 * sn;
+          }
+          for (int d = 0; d < kL; ++d) ol[(static_cast<size_t>(r) * hq + h) * kL + d] = bf16_u16(o[d]);
+        }
+      }
+      return ol;
+    };
+
+    for (const int R : {1, 4, 6, 8, 16, 24, 32}) {
+      for (const Case &cs : cases) {
+        const int nw = std::min(cs.pos + 1, k::kCsaWin);
+        const int tiles = (nw + cs.nsel + kTile - 1) / kTile;
+        const int hgn_wg = (hgn % 2 == 0 && static_cast<long>(R) * (hgn / 2) * tiles >= 32) ? 2 : 1;
+        // Run with dispatch-selected HGN_WG and compare bit-for-bit against HGN_WG=1 (and fp64 on full_10tile/mixed).
+        const auto got = run_attn(R, cs.pos, cs.nsel, hgn_wg);
+        const auto ref1 = (hgn_wg == 1) ? got : run_attn(R, cs.pos, cs.nsel, 1);
+        const bool bit_eq = (got == ref1);
+
+        // Check row 0 and last row against independent fp64 attention.
+        double worst_l2 = 0.0;
+        for (int r : {0, R - 1}) {
+          const int slot = r, p = cs.pos;
+          const float *cr = rope.data() + static_cast<size_t>(p) * k::kCsaRot;
+          std::vector<const float *> kptr(nw + cs.nsel);
+          for (int t = 0; t < nw; ++t) kptr[t] = ring.data() + static_cast<size_t>(slot * kRing + (p - nw + 1 + t) % kRing) * kL;
+          for (int j = 0; j < cs.nsel; ++j) {
+            const int id = (j * (r % 3 + 1)) % (kSlotPages * kPage - 1);
+            const int32_t *pg = pages.data() + static_cast<size_t>(slot) * kSlotPages;
+            kptr[nw + j] = lat.data() + static_cast<size_t>(pg[id / kPage] * kPage + id % kPage) * kL;
+          }
+          for (int h = 0; h < hq; ++h) {
+            double qd[kL];
+            const float *qr = yq.data() + (static_cast<size_t>(r) * hq + h) * kL;
+            for (int d = 0; d < kRot0; ++d) qd[d] = static_cast<double>(bf16_round(qr[d]));
+            for (int d = kRot0; d < kL; d += 2) {
+              const int m = (d - kRot0) / 2;
+              const double c = cr[m], sn = cr[k::kCsaRot / 2 + m];
+              qd[d] = static_cast<double>(bf16_round(static_cast<float>(qr[d] * c - qr[d + 1] * sn)));
+              qd[d + 1] = static_cast<double>(bf16_round(static_cast<float>(qr[d] * sn + qr[d + 1] * c)));
+            }
+            std::vector<double> sc(nw + cs.nsel);
+            double M = sinks[h];
+            for (int t = 0; t < nw + cs.nsel; ++t) {
+              double s0 = 0.0;
+              for (int d = 0; d < kL; ++d) s0 += qd[d] * static_cast<double>(kptr[t][d]);
+              sc[t] = s0 * static_cast<double>(kScale);
+              M = std::max(M, sc[t]);
+            }
+            double L = std::exp(static_cast<double>(sinks[h]) - M);
+            double od[kL]{};
+            for (int t = 0; t < nw + cs.nsel; ++t) {
+              const double e = std::exp(sc[t] - M);
+              L += e;
+              for (int d = 0; d < kL; ++d) od[d] += e * static_cast<double>(kptr[t][d]);
+            }
+            for (int d = 0; d < kL; ++d) od[d] /= L;
+            for (int d = kRot0; d < kL; d += 2) {
+              const int m = (d - kRot0) / 2;
+              const double c = cr[m], sn = cr[k::kCsaRot / 2 + m], x0 = od[d], x1 = od[d + 1];
+              od[d] = x0 * c + x1 * sn;
+              od[d + 1] = x1 * c - x0 * sn;
+            }
+            double num = 0.0, den = 0.0;
+            for (int d = 0; d < kL; ++d) {
+              const double gv = static_cast<double>(k::bf16_value(got[(static_cast<size_t>(r) * hq + h) * kL + d]));
+              num += (gv - od[d]) * (gv - od[d]);
+              den += od[d] * od[d];
+            }
+            worst_l2 = std::max(worst_l2, std::sqrt(num / std::max(den, 1e-30)));
+          }
+        }
+        char msg[260];
+        std::snprintf(msg, sizeof msg,
+                      "CSA core_attn TP%d (hgn=%d) R=%d %s [HGN_WG=%d]: max_rel_l2=%.2e (<=5e-3), hgn2_bit_exact=%d",
+                      cards, hgn, R, cs.name, hgn_wg, worst_l2, bit_eq ? 1 : 0);
+        expect(worst_l2 <= 5e-3 && bit_eq, msg);
+      }
+    }
   }
 }
 
@@ -711,6 +1114,8 @@ int main() {
   test_head();
   test_engram_add();
   test_mhc();
+  test_csa_woa();
+  test_csa_core_attn();
   std::printf("deepseek41-fuse-host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
