@@ -23,8 +23,15 @@
 //                 (in order: it runs before step k+4), relocate in the store, the old blobs back to the spares.
 // So an exchange chosen from the reads of step k is in the tables from step k+4 (a delay of 3; it was 2 while the
 // engine thread scored, at 0.95-1.02 ms of each GLM decode step). A late stage stays where it is and the stages behind
-// it wait. The tables did not change, so each step stays correct. A step with more than 1 row adds no reads. The
+// it wait. The tables did not change, so each step stays correct. A step without read counters adds no reads. The
 // batches in flight continue.
+//
+// BATCH SIZE. A counted step can hold the rows of a full decode batch (B=16 with drafts: 16 to 64 rows). The counters
+// add 1 for each expert that the step reads, whatever the number of rows, so an expert has one exchange at most. Such
+// a step reads more experts of each slot than the top-k of one row, and `limit` exchanges per step then follow the
+// traffic slowly. The batch grows with the reads (admit): `limit` for a 1-row step, in proportion above it, at most
+// half of the store's spare blobs. A store with spares_for(limit) blobs keeps batches of `limit`. A store with
+// spares_for(limit, true) blobs permits the larger ones.
 //
 // The store's full slab (IqExpertStore::full, glm53: every cold expert is in host memory). The exchange then reads
 // nothing from the drive. The entering expert's card blobs come from its extent of the slab. The leaving expert's bytes
@@ -81,8 +88,8 @@ class IqExpertStore;
 
 struct ExchangeOptions {
   bool on = false;
-  int limit = 2;               // exchanges in one batch (so at most per step), 0..8. 0 = count only: the hit rate, no
-                               // exchange, no spare blob
+  int limit = 2;               // exchanges in one batch of a 1-row step, 0..8 (a step with more reads: ExpertExchange::
+                               // admit). 0 = count only: the hit rate, no exchange, no spare blob
   double half_life = 64;       // score half-life in decode steps (PlacementOptions::per_step)
   double prior_tokens = 64;    // the ranking's weight at the start: prior_tokens x topk reads per slot
   double cache_gib = 4;        // page cache that the exchange keeps for experts in VRAM; 0 = no limit
@@ -106,17 +113,18 @@ struct ExchangeTables {
   int slots = 0, experts = 0, topk = 0;
   std::vector<const uint8_t **> tab;  // [card] device [slots][experts]: hot = the card blob, cold = IqExpertStore::handle
   std::vector<uint8_t *> cold;        // [card] device [slots][experts]: 0 = hot, 2 = cold (the CPU pool's)
-  uint32_t *hits = nullptr;           // card 0, device [slots][experts]: += 1 for each 1-row step that reads the expert
-                                      // (MoeScratch::hits; the model gives it to 1-row steps only)
+  uint32_t *hits = nullptr;           // card 0, device [slots][experts]: += 1 for each decode step that reads the expert,
+                                      // whatever its rows (MoeScratch::hits; the model gives it to decode steps only)
   const std::vector<double> *rank = nullptr;  // [slots][experts]: the ranking of the hot set at load, or null
 };
 
-// steps, picks and hot_picks come from the scorer's results: without sync mode they are one 1-row step behind until
+// steps, picks and hot_picks come from the scorer's results: without sync mode they are one decode step behind until
 // ExpertExchange::settle.
 struct ExchangeStats {
-  int64_t steps = 0;                  // 1-row steps counted
+  int64_t steps = 0;                  // decode steps counted
   uint64_t picks = 0, hot_picks = 0;  // their picks (each expert once per step), and the picks of hot experts
   int64_t batches = 0, exchanges = 0; // done: in the tables of all cards
+  int64_t held = 0;                   // the policy's exchanges over the batch size of their step (admit): not made
   int64_t dropped = 0;                // chosen, not done: no spare blob, pages not in the cache, or a failed prefetch
   int64_t skipped_cold = 0;           // of dropped: the pages were not in the page cache within read_ms
   int64_t late_worker = 0;            // boundaries where the copy stage waited for the worker
@@ -133,9 +141,21 @@ struct ExchangeStats {
 
 class ExpertExchange {
  public:
-  static constexpr int kMaxLimit = 8;
+  static constexpr int kMaxLimit = 8;   // ExchangeOptions::limit
+  static constexpr int kMaxBatch = 16;  // exchanges in one batch, whatever the reads of its step
   // Spare blobs for each blob size that IqStoreOptions::spares must give for `limit`: two batches hold spares at a time.
-  static int spares_for(int limit) { return 2 * limit; }
+  // `wide`: enough for the larger batches of steps with many rows.
+  static constexpr int spares_for(int limit, bool wide = false) {
+    return 2 * (wide && limit > 0 ? (4 * limit < kMaxBatch ? 4 * limit : kMaxBatch) : limit);
+  }
+  // The exchanges to make after `steps` counted steps with `picks` reads (each expert once per step) over `slots`
+  // slots: `limit` when a step reads top-k experts of each slot (1 row), in proportion above it, at most `most`.
+  static constexpr int admit(int limit, int most, uint64_t picks, int64_t steps, int slots, int topk) {
+    if (steps < 1 || slots < 1 || topk < 1 || most <= limit) return limit;
+    const uint64_t one_row = static_cast<uint64_t>(steps) * static_cast<uint64_t>(slots) * static_cast<uint64_t>(topk);
+    const uint64_t n = static_cast<uint64_t>(limit) * picks / one_row;
+    return n <= static_cast<uint64_t>(limit) ? limit : n < static_cast<uint64_t>(most) ? static_cast<int>(n) : most;
+  }
 
   // The store is loaded (with spares_for(o.limit) spares) and the tables hold its placement. Throws on a bad option.
   ExpertExchange(Fabric &fab, IqExpertStore &store, const ExchangeTables &t, const ExchangeOptions &o);
@@ -170,7 +190,7 @@ class ExpertExchange {
   struct Batch {
     std::vector<Move> moves;
     std::vector<std::pair<int, int>> drops;  // (slot, expert): pages to drop first (cache_gib)
-    std::vector<uint8_t *> staging;          // limit x cards blobs of the largest stride (full slab: twice, the second
+    std::vector<uint8_t *> staging;          // wide_ x cards blobs of the largest stride (full slab: twice, the second
                                              // half for the leaving experts)
     bool backing = false;                    // full slab: the copies are done and the worker has the batch (fill_back)
     int age = 0;                             // boundaries in the copy stage
@@ -203,6 +223,7 @@ class ExpertExchange {
   ExchangeOptions o_;
   int M_ = 0, E_ = 0, C_ = 0;
   size_t max_stride_ = 0;
+  int wide_ = 0;  // the largest batch: o_.limit, or more when the store has the spares (admit)
   bool on_ = false;
   std::string off_reason_;
   ExchangeStats st_;
