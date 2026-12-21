@@ -99,6 +99,78 @@ inline simd<uint32_t, NB * 34> iq_load_mx(const uint8_t *p, uint32_t remaining) 
   return raw.template bit_cast_view<uint32_t>();
 }
 
+// Q3_K and IQ3_S native rows are multiples of 110 bytes. The compact
+// strides cannot alias them. Keep K, padding and the reduction tree native.
+template <typename DEC>
+inline bool iq_compact_down(uint32_t stride) SYCL_ESIMD_FUNCTION {
+  return (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s) && (stride == 132 || stride == 260);
+}
+
+// Expand only the super-blocks this item consumes. Padded activation lanes
+// remain zero. The final gather includes the preceding halfword, never the
+// next group, so the last group in the last row is safe.
+template <typename DEC, int NB, int NW>
+inline simd<uint32_t, NW> iq_load_3bit(const uint8_t *row, uint32_t stride, int sb, int offset) SYCL_ESIMD_FUNCTION {
+  simd<uint8_t, NW * 4> raw(0);
+  const int first = row[0], groups = stride == 132 ? 9 : 18, header = stride == 132 ? 6 : 8;
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    const int base = offset + b * 110;
+    const int d = base + (DEC::kType == IqType::q3_k ? 108 : 0);
+    raw[d] = row[2 + 2 * (sb + b)];
+    raw[d + 1] = row[3 + 2 * (sb + b)];
+    simd<uint32_t, 8> hm(0), q0(0), q1(0);
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const int j = (sb + b) * 8 + g - first;
+      if (j < 0 || j >= groups) continue;
+      const auto *p = row + header + 14 * j;
+      simd<uint16_t, 8> data = esimd::gather<uint16_t, 8>(reinterpret_cast<const uint16_t *>(p - 2), simd<uint32_t, 8>(0, 2));
+      auto bytes = data.template bit_cast_view<uint8_t>();
+      if constexpr (DEC::kType == IqType::iq3_s) {
+        raw.template select<8, 1>(base + 2 + 8 * g) = bytes.template select<8, 1>(2);
+        raw.template select<4, 1>(base + 74 + 4 * g) = bytes.template select<4, 1>(10);
+        raw[base + 66 + g] = bytes[14];
+        const int at = base + 106 + g / 2;
+        raw[at] = static_cast<uint8_t>(raw[at]) | (static_cast<uint8_t>(bytes[15]) << (4 * (g & 1)));
+      } else {
+        simd<uint16_t, 6> words = data.template select<6, 1>(1);
+        auto planes = words.template bit_cast_view<uint32_t>();
+        const simd<uint32_t, 8> lane(0, 1);
+        const simd<uint32_t, 8> mask(static_cast<uint32_t>(planes[0]));
+        hm |= ((mask >> lane) & 0x01010101u) << g;
+        simd<uint32_t, 8> lo;
+        lo.template select<4, 1>(0) = static_cast<uint32_t>(planes[1]);
+        lo.template select<4, 1>(4) = static_cast<uint32_t>(planes[2]);
+        auto codes = ((lo >> ((lane & 3u) * 2u)) & 0x03030303u) << (2 * (g % 4));
+        if (g < 4) q0 |= codes;
+        else q1 |= codes;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+          const int i = g * 2 + t, low = base + 96 + i % 8, high = base + 104 + i % 4;
+          const uint8_t scale = bytes[14 + t];
+          raw[low] = static_cast<uint8_t>(raw[low]) | ((scale & 15) << (4 * (i / 8)));
+          raw[high] = static_cast<uint8_t>(raw[high]) | ((scale >> 4) << (2 * (i / 4)));
+        }
+      }
+    }
+    if constexpr (DEC::kType == IqType::q3_k) {
+      raw.template select<32, 1>(base) = hm.template bit_cast_view<uint8_t>();
+      raw.template select<32, 1>(base + 32) = q0.template bit_cast_view<uint8_t>();
+      raw.template select<32, 1>(base + 64) = q1.template bit_cast_view<uint8_t>();
+    }
+  }
+  return raw.template bit_cast_view<uint32_t>();
+}
+
+template <typename DEC, int NB, int NW>
+inline simd<uint32_t, NW> iq_load_down(const uint8_t *bp, uint32_t stride, int sb, int offset) SYCL_ESIMD_FUNCTION {
+  if constexpr (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s) {
+    if (iq_compact_down<DEC>(stride)) return iq_load_3bit<DEC, NB, NW>(bp - sb * 110, stride, sb, offset);
+  }
+  return iq_load<NW>(reinterpret_cast<const uint32_t *>(bp - offset));
+}
+
 template <int G, int W>
 inline simd<float, G *W / 2> half_max(simd<float, G * W> v) SYCL_ESIMD_FUNCTION {
   auto v2 = v.template bit_cast_view<float, G, W>();
@@ -657,7 +729,7 @@ inline simd<uint32_t, 16> iq_sign_byte(simd<uint32_t, 16> s7) SYCL_ESIMD_FUNCTIO
 // Decode one K=32 group directly into the eight VNNI dwords per column.
 // extra is the second half's scale for NS=16, or the minimum for Q4_K.
 template <typename DEC, int LK, int SG>
-inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, IqCtx &ctx,
+inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, int sb, IqCtx &ctx,
                                    simd<float, 16> &sc, simd<float, 16> &extra) SYCL_ESIMD_FUNCTION {
   constexpr IqType t = DEC::kType;
   simd<uint32_t, 128> bv;
@@ -731,18 +803,18 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, IqCtx &ctx,
     }
   } else if constexpr (t == IqType::iq3_xxs || t == IqType::iq3_s) {
     constexpr bool xxs = t == IqType::iq3_xxs;
-    const auto aux = col.dword((xxs ? iq::kIq3xxsSs : iq::kIq3sSigns) + 4 * g);
+    const auto aux = col.dword(compact ? compact + 8 : (xxs ? iq::kIq3xxsSs : iq::kIq3sSigns) + 4 * g);
     simd<uint32_t, 16> qh;
     if constexpr (xxs) {
       sc = (simd<float, 16>(aux >> 28) + 0.5f) * (0.5f * col.scale(0));
     } else {
-      qh = col.byte(iq::kIq3sQh + g);
-      const auto ls = (col.byte(iq::kIq3sScales + g / 2) >> (4 * (g & 1))) & 15u;
-      sc = (simd<float, 16>(ls) * 2.f + 1.f) * col.scale(0);
+      qh = col.byte(compact ? compact + 12 : iq::kIq3sQh + g);
+      const auto ls = compact ? col.byte(compact + 13) : (col.byte(iq::kIq3sScales + g / 2) >> (4 * (g & 1))) & 15u;
+      sc = (simd<float, 16>(ls) * 2.f + 1.f) * col.scale(compact ? 2 + 2 * sb : 0);
     }
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-      const auto qs = col.word((xxs ? iq::kIq3xxsQs : iq::kIq3sQs) + 8 * g + 2 * l);
+      const auto qs = col.word((compact ? compact : (xxs ? iq::kIq3xxsQs : iq::kIq3sQs) + 8 * g) + 2 * l);
       const auto signs = xxs ? iq_sign_byte((aux >> (7 * l)) & 127u) : (aux >> (8 * l)) & 255u;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
@@ -766,6 +838,19 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, IqCtx &ctx,
       bv.template select<16, 1>(iq_dpas_index(0, k)) = a | (b << 16);
     }
   } else if constexpr (t == IqType::q3_k) {
+    if (compact) {
+      const auto ls = col.word(compact + 12);
+      const auto d = col.scale(2 + 2 * sb);
+      sc = (simd<float, 16>(ls & 63u) - 32.f) * d;
+      extra = (simd<float, 16>(ls >> 8) - 32.f) * d;
+      const auto hm = col.dword(compact);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const auto qs = col.dword(compact + 4 + 4 * (k / 4));
+        bv.template select<16, 1>(iq_dpas_index(0, k)) = DecQ3k::unpack(hm, qs, k);
+      }
+      return bv.template bit_cast_view<int8_t>();
+    }
     const auto lo = col.word(DecQ3k::kScales + 2 * (g & 3));
     const auto hi = col.word(DecQ3k::kScales + 8 + 2 * (g & 1));
     const auto ls = DecQ3k::scale_bits(lo, hi, g / 2);
@@ -841,11 +926,18 @@ inline simd<int32_t, MR * 16> iq_dpas_dot(simd<int8_t, 512> b, simd<int8_t, MR *
 }
 
 template <typename DEC, int LK, int SG, int MR>
-inline void iq_dpas_group(const uint8_t *block, simd<uint32_t, 16> offsets, int g, IqCtx &ctx,
+inline void iq_dpas_group(const uint8_t *block, simd<uint32_t, 16> offsets, int g, uint32_t stride, int sb, IqCtx &ctx,
                           simd<uint32_t, MR * 8> a, simd<float, MR> dy, simd<float, MR * 16> &sum) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
   simd<float, 16> sc, extra;
-  auto bv = iq_dpas_b<DEC, LK, SG>({block, offsets}, g, ctx, sc, extra);
+  int compact = 0;
+  if (iq_compact_down<DEC>(stride)) {
+    block -= sb * 110;
+    const int j = sb * 8 + g - block[0];
+    if (j < 0 || j >= (stride == 132 ? 9 : 18)) return;
+    compact = (stride == 132 ? 6 : 8) + 14 * j;
+  }
+  auto bv = iq_dpas_b<DEC, LK, SG>({block, offsets}, g, compact, sb, ctx, sc, extra);
   simd<int8_t, MR * 32> av = a.template bit_cast_view<int8_t>();
   auto dot = iq_dpas_dot<MR>(bv, av);
   simd<int32_t, MR * 16> first;

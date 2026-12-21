@@ -158,14 +158,28 @@ float bf(uint16_t v) { return std::bit_cast<float>(uint32_t(v) << 16); }
 // Independent scalar decoding and the CPU reference's odd-then-even pair order.
 float reference(IqType t, const uint8_t *w, const uint16_t *x, int blocks) {
   float lanes[16]{};
-  for (int sb = 0; sb < blocks; ++sb, w += iq_block_bytes(t), x += 256) {
-    for (int q = 0; q < 8; ++q) {
+  for (int sb = 0; sb < blocks; ++sb, w += iq_native_bytes(t), x += iq_native_weights(t)) {
+    for (int q = 0; q < iq_native_weights(t) / 32; ++q) {
       int code[32];
-      float scale;
+      float scale, second = 0;
       if (t == IqType::mxfp4) {
-        const auto *b = w + 17 * q;
+        const auto *b = w;
         scale = std::ldexp(1.f, int(b[0]) - 128);
         for (int j = 0; j < 32; ++j) code[j] = DecMxfp4::values[(b[1 + j % 16] >> (4 * (j / 16))) & 15];
+      } else if (t == IqType::q3_k) {
+        const int h = w[108] + 256 * w[109], e = (h >> 10) & 31;
+        const float d = std::ldexp(float((h & 1023) + (e ? 1024 : 0)), std::max(1, e) - 25) * (h >> 15 ? -1.f : 1.f);
+        auto factor = [&](int i) {
+          const int lo = (w[96 + i % 8] >> (i < 8 ? 0 : 4)) & 15;
+          const int hi = (w[104 + i % 4] >> (2 * (i / 4))) & 3;
+          return d * float(lo + 16 * hi - 32);
+        };
+        scale = factor(2 * q);
+        second = factor(2 * q + 1);
+        for (int j = 0; j < 32; ++j) {
+          const int v = (w[32 + 32 * (q / 4) + j] >> (2 * (q % 4))) & 3;
+          code[j] = v - ((w[j] >> q) & 1 ? 0 : 4);
+        }
       } else {
         const int h = w[0] + 256 * w[1], e = (h >> 10) & 31;
         const float d = std::ldexp(float((h & 1023) + (e ? 1024 : 0)), std::max(1, e) - 25) * (h >> 15 ? -1.f : 1.f);
@@ -185,7 +199,7 @@ float reference(IqType t, const uint8_t *w, const uint16_t *x, int blocks) {
       for (int j = 0; j < 32; j += 2) {
         float dp = std::fma(float(code[j + 1]), bf(x[q * 32 + j + 1]), 0.f);
         dp = std::fma(float(code[j]), bf(x[q * 32 + j]), dp);
-        lanes[j / 2] = std::fma(dp, scale, lanes[j / 2]);
+        lanes[j / 2] = std::fma(dp, t == IqType::q3_k && j >= 16 ? second : scale, lanes[j / 2]);
       }
     }
   }
@@ -195,13 +209,13 @@ float reference(IqType t, const uint8_t *w, const uint16_t *x, int blocks) {
 }
 
 void parallel_test() {
-  constexpr size_t columns = 256 * 16, stride = 136;
+  constexpr size_t columns = 256 * 16, stride = 17;
   std::vector<uint8_t> w(columns * stride);
   for (size_t i = 0; i < columns; ++i) {
     w[i * stride] = uint8_t(i / 16);
     w[i * stride + 1] = uint8_t((i % 16) | ((15 - i % 16) << 4));
   }
-  uint16_t lo[256]{}, hi[256]{};
+  uint16_t lo[32]{}, hi[32]{};
   lo[0] = hi[16] = 0x3f80;  // bf16 1
   const uint16_t *x[] = {lo, hi};
   std::vector<float> out(2 * columns);
@@ -219,25 +233,26 @@ void parallel_test() {
   }
 }
 
-void tile_test(IqType t) {
-  constexpr int blocks = 2;
+void tile_test(IqType t, int blocks) {
   std::mt19937 rng(1234);
-  uint16_t inputs[32][256 * blocks];
+  const int k = blocks * iq_native_weights(t);
+  std::vector<uint16_t> inputs(32 * k);
   const uint16_t *x[32];
   for (int r = 0; r < 32; ++r) {
-    x[r] = inputs[r];
-    for (auto &v : inputs[r]) v = uint16_t((rng() & 0x807f) | ((112 + rng() % 30) << 7));
+    x[r] = inputs.data() + r * k;
+    for (int j = 0; j < k; ++j) inputs[r * k + j] = uint16_t((rng() & 0x807f) | ((112 + rng() % 30) << 7));
   }
-  const int stride = blocks * iq_block_bytes(t) + 3;
+  const int stride = blocks * iq_native_bytes(t) + (t == IqType::mxfp4 ? 0 : 3);
   std::vector<uint8_t> weights(16 * stride);
   for (auto &v : weights) v = uint8_t(rng());
   for (int i = 0; i < 16; ++i)
     for (int sb = 0; sb < blocks; ++sb) {
-      auto *w = weights.data() + i * stride + sb * iq_block_bytes(t);
+      auto *w = weights.data() + i * stride + sb * iq_native_bytes(t);
       if (t == IqType::mxfp4) {
-        for (int q = 0; q < 8; ++q) w[17 * q] = uint8_t(i ? 115 + rng() % 20 : q % 2);
+        w[0] = uint8_t(i ? 115 + rng() % 20 : sb % 2);
       } else {
-        w[1] = uint8_t(i ? (w[1] & 0x9f) | 0x20 : 0);
+        auto &high = w[t == IqType::q3_k ? 109 : 1];
+        high = uint8_t(i ? (high & 0x9f) | 0x20 : 0);
       }
     }
   float result[32][16], expected[32][16];
@@ -274,6 +289,8 @@ int main() {
     return 0;
   }
   parallel_test();
-  for (auto t : {IqType::mxfp4, IqType::iq3_xxs, IqType::iq3_s}) tile_test(t);
-  std::puts("Host policies passed. AVX2/FMA matches scalar bits for three formats and R=1..32.");
+  for (int blocks : {9, 18, 160}) tile_test(IqType::mxfp4, blocks);
+  for (auto t : {IqType::iq3_xxs, IqType::iq3_s, IqType::q3_k})
+    for (int blocks : {2, 3, 20}) tile_test(t, blocks);
+  std::puts("Host policies passed. AVX2/FMA matches scalar bits for four formats and R=1..32.");
 }

@@ -225,6 +225,8 @@ struct MoeRoute {
   } join;
   // Multi-WG completion counter for fused single-launch ESIMD router+route (zeroed at alloc, reset by last WG).
   uint32_t route_sync;
+  // Persistent IQ kernels claim tiles here. The CPU slot map stays live through combine.
+  uint32_t iq_gu_task, iq_dn_task;
 };
 
 // The decode MoE's optional CPU path for cold experts (moe_cpu.hpp: the pool, the mailbox, the numerics). Needs
@@ -243,7 +245,7 @@ struct MoeCpuLink {
   // GGUF IQ experts outside VRAM): the expert's partial keeps stale values and the mailbox's timeouts word tells the host.
   bool no_fallback = false;
   // With no_fallback: the combine joins the pool's rows itself and no wait launch runs (MoeRoute::join; moe.cpp:
-  // XEN_MOE_CPU_JOIN=0 gives the wait launch again). glm53 sets it. The other models keep the wait launch.
+  // XEN_MOE_CPU_JOIN=0 gives the wait launch again). IQ decode also selects this for direct, unprofiled combines.
   bool join = false;
 };
 
@@ -333,7 +335,7 @@ struct MoeEvents {
 // gu_ksplit / dn_ksplit: work-items per (gate or up / down) tile sharing k (1, 2, 4, 8 for
 // gate_up; 1, 2, 4 for down; 0 = the default). Every split sums its parts in part
 // order, so a split is deterministic (but not bit-equal to another split).
-// cpu (optional): the CPU path (MoeCpuLink); the step then also runs the wait launch before the combine.
+// cpu (optional): the CPU path (MoeCpuLink). Either the combine or a preceding wait launch joins it.
 MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc,
                      const MoeWire *wire, int parity, moe_bf16 *out, int gu_ksplit = 0, int dn_ksplit = 0, const MoeCpuLink *cpu = nullptr);
 // The device state words a MoeCpuLink needs, initialised (counter 0, on).

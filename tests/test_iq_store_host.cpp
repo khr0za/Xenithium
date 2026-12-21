@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "xenithium/kernels/moe/iq_compact.hpp"
 #include "iq_exchange_check.hpp"
 
 namespace {
@@ -441,6 +442,36 @@ void test_cgroup_room() {
   fs::remove_all(root);
 }
 
+// Rebuild each 2,304-weight GGML row from the compact device shards.
+// Random bit patterns also exercise sign planes, shared scale nibbles and
+// fp16 payloads that would change if the packer converted them to floats.
+void test_compact_down_rows() {
+  std::mt19937 rng(731);
+  std::vector<uint8_t> row(9 * 110), restored(row.size());
+  for (auto t : {IqType::q3_k, IqType::iq3_s}) {
+    for (int cards : {4, 8}) {
+      const auto l = kernels::iq_tp_layout(5120, 2304, cards, IqType::iq3_xxs, t, true);
+      const int bytes = cards == 8 ? 132 : 260;
+      CHECK(l.compact_dn && l.device_dn_row_bytes() == bytes && l.bytes == l.down + l.hidden * size_t(bytes),
+            "TP%d compact device stride", cards);
+      std::vector<uint8_t> packed(bytes + 1, 0xa5);
+      int bad = 0;
+      for (int n = 0; n < l.hidden; ++n) {
+        for (auto &v : row) v = static_cast<uint8_t>(rng());
+        std::fill(restored.begin(), restored.end(), 0x5a);
+        for (int c = cards - 1; c >= 0; --c) {
+          const int off = l.dn_byte_offset(c);
+          kernels::iq_pack_down_row(l, c, row.data() + off, packed.data());
+          bad += packed[0] != l.h_off(c) / 32 || packed.back() != 0xa5;
+          kernels::iq_unpack_down_row(l, packed.data(), restored.data() + off);
+        }
+        bad += restored != row;
+      }
+      CHECK(bad == 0, "TP%d type %d compact down lost native bits in %d checks", cards, int(t), bad);
+    }
+  }
+}
+
 // Synthetic host-mode IqExpertStore load/gather/cold_view/resolve parity for DeepSeek TP8 (inter=2304, 8 cards)
 // across IQ3_XXS, IQ3_S, Q3_K, Q4_K, and MXFP4 (32-elem down sharding) without requiring an external GGUF folder.
 void test_synthetic_iq3_q4k_mxfp4_tp8() {
@@ -522,6 +553,9 @@ void test_synthetic_iq3_q4k_mxfp4_tp8() {
     const size_t dn_full_row = static_cast<size_t>(kInter / 256) * bd;
     const size_t dn_card_row = static_cast<size_t>(lay.dn_row_bytes());
     const bool mx_dn = specs[m].dn == IqType::mxfp4;
+    const bool compact = specs[m].dn == IqType::iq3_s || specs[m].dn == IqType::q3_k;
+    bad += lay.compact_dn != compact;
+    std::vector<uint8_t> packed(lay.device_dn_row_bytes());
     bad += (lay.gu != specs[m].gu || lay.dn != specs[m].dn || lay.inter_c() != 288);
     if (mx_dn) bad += (lay.dn_nb() != 9 || lay.dn_tiles() != 2 || dn_card_row != 153);
     else bad += (lay.dn_nb() != 2 || lay.h_pad != 224 || dn_card_row != static_cast<size_t>(2 * bd));
@@ -541,7 +575,8 @@ void test_synthetic_iq3_q4k_mxfp4_tp8() {
         for (int n = 0; n < kH; ++n) {
           const size_t d_want = static_cast<size_t>(offs[m].dn_o) + (static_cast<size_t>(e) * kH + n) * dn_full_row +
                                 static_cast<size_t>(lay.dn_byte_offset(c));
-          bad += (std::memcmp(vh.down + static_cast<size_t>(n) * vh.dn_stride, shard.data() + d_want, dn_card_row) != 0);
+          kernels::iq_pack_down_row(lay, c, shard.data() + d_want, packed.data());
+          bad += vh.dn_stride != packed.size() || std::memcmp(vh.down + static_cast<size_t>(n) * vh.dn_stride, packed.data(), packed.size()) != 0;
           bad += (std::memcmp(vc.down + static_cast<size_t>(n) * vc.dn_stride, shard.data() + d_want, dn_card_row) != 0);
           bad += (std::memcmp(vr.down + static_cast<size_t>(n) * vr.dn_stride, shard.data() + d_want, dn_card_row) != 0);
         }
@@ -560,6 +595,7 @@ int main(int argc, char **argv) {
   test_advise();
   test_cgroup_room();
   test_advise_worker();
+  test_compact_down_rows();
   test_synthetic_iq3_q4k_mxfp4_tp8();
 
   const char *gd = std::getenv("XEN_GGUF_DIR");

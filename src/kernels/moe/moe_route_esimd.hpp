@@ -454,7 +454,11 @@ inline void route_phase2(int part, int rows, int E, int K, int ld, int shared_lo
       hacc += esimd::slm_scalar_load<uint32_t>(kSlmHCnt + static_cast<uint32_t>(c * 4));
     }
     rt->count = static_cast<int32_t>(acc);
-    if (iq_hot) rt->hot_n = static_cast<int32_t>(hacc);
+    if (iq_hot) {
+      rt->hot_n = static_cast<int32_t>(hacc);
+      rt->iq_gu_task = 0;
+      rt->iq_dn_task = 0;
+    }
     rt->shared_lo = shared_lo;
     rt->shared_hi = shared_hi;
     rt->cpu_n = 0;

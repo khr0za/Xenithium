@@ -148,7 +148,7 @@ inline void iq_dp_half(const uint8_t *wbase, uint32_t row_bytes, int b0, uint32_
     simd<uint32_t, NW> raw;
     if constexpr (DOWN && DEC::kType == IqType::mxfp4)
       raw = iq_load_mx<1>(wbase + at, row_bytes - static_cast<uint32_t>(off));
-    else raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(wbase + at));
+    else raw = iq_load_down<DEC, 1, NW>(wbase + at + oo, row_bytes, b0 + HB, oo);
     auto x8 = raw.template bit_cast_view<uint8_t>();
     auto x16 = raw.template bit_cast_view<uint16_t>();
     simd<int32_t, 64> w;
@@ -429,7 +429,7 @@ sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst
   IqDpArgs a{};
   a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n, a.rowmap = nullptr;
   a.src = sc.h, a.out = sc.y, a.K = l.dn_k(), a.src_ld = l.dn_k(), a.out_ld = s.hidden;  // GLM: dn_k = inter_c
-  a.row_bytes = static_cast<uint32_t>(l.dn_row_bytes()), a.off0 = static_cast<uint32_t>(l.down), a.off1 = 0;
+  a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), a.off0 = static_cast<uint32_t>(l.down), a.off1 = 0;
   if (l.h_pad > 0 && !iq_dp_window_ok(l, s.card))
     throw std::invalid_argument("moe_iq_rows_down_dpas: the card's 32-column groups must fit in the down window");
   a.k_lo = l.h_pad > 0 ? l.h_off(s.card) : 0;

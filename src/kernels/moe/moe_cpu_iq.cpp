@@ -26,6 +26,7 @@
 #include <stdexcept>
 
 #include "moe_cpu_iq_pf.hpp"
+#include "moe_cpu_mxfp4_avx2.hpp"
 #include "moe_cpu_iq_tables.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/rows.hpp"  // kStepRows32
@@ -891,8 +892,11 @@ Rows16 pick(IqType t, bool simd, int r) {
 }
 
 // out[n][16] for the rows xr[0..n): chunks of up to 4 rows (the register budget). xs: the rows' group sums (q4_k)
-void rows16(IqType t, bool simd, const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, int n, float (*out)[kW], int tail, int pfb,
+void rows16(IqType t, MoeCpuIsa isa, const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, int n, float (*out)[kW], int tail, int pfb,
             const float (*xs)[kXsMax]) {
+  if (isa == MoeCpuIsa::avx2 && splitmoe::avx2_format(t))
+    return splitmoe::rows16_avx2(t, w0, rs, nsb, xr, n, out);
+  const bool simd = isa == MoeCpuIsa::avx512bf16;
   for (int c = 0; c < n; c += 4) pick(t, simd, std::min(4, n - c))(w0, rs, nsb, xr + c, out + c, tail, pfb, xs + c);
 }
 
@@ -920,7 +924,8 @@ inline void pf_lines(const uint8_t *w, size_t rs, int rbytes, int k, bool l2) {
 // bits are the same in any batch.
 void gate_up_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *const *xr, int nr, int t0,
                        int t1, uint16_t *const *hr, bool pf) {
-  const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
+  if (isa == MoeCpuIsa::avx512bf16 && !iq512_ok()) isa = MoeCpuIsa::none;
+  const bool simd = isa == MoeCpuIsa::avx512bf16;
   const size_t rb = static_cast<size_t>(l.gu_row_bytes());
   const int nsb = l.hidden / iq_native_weights(l.gu);
   const int pfb = kPfBytes, k = pf && simd ? pf_rows(static_cast<int>(rb), pfb) : 0;
@@ -936,8 +941,8 @@ void gate_up_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView 
       const bool last = b0 + nb >= nr;
       if (mins && nr > kStepRows32) group_sums(simd, xr + b0, nb, nsb, xs);
       if (k && b0 == 0) pf_lines(wu, rb, static_cast<int>(rb), k, false);  // the up rows' start, while the gate rows run
-      rows16(l.gu, simd, wg, rb, nsb, xr + b0, nb, g, last && j + 1 < t1 ? k : 0, pfb, xs);
-      rows16(l.gu, simd, wu, rb, nsb, xr + b0, nb, u, 0, pfb, xs);
+      rows16(l.gu, isa, wg, rb, nsb, xr + b0, nb, g, last && j + 1 < t1 ? k : 0, pfb, xs);
+      rows16(l.gu, isa, wu, rb, nsb, xr + b0, nb, u, 0, pfb, xs);
       for (int i = 0; i < nb; ++i)
         for (int n = 0; n < kW; ++n) hr[b0 + i][j * kW + n] = h_of(g[i][n], u[i][n], act_clamp);
     }
@@ -946,7 +951,10 @@ void gate_up_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView 
 
 void down_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *const *hr, int nr, int t0, int t1,
                     float *const *yr, bool pf) {
-  const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
+  if (v.dn_stride < static_cast<uint32_t>(l.dn_row_bytes()))
+    throw std::invalid_argument("moe_cpu_iq_down requires native GGUF rows, including shared boundary blocks");
+  if (isa == MoeCpuIsa::avx512bf16 && !iq512_ok()) isa = MoeCpuIsa::none;
+  const bool simd = isa == MoeCpuIsa::avx512bf16;
   const int pfb = kPfBytes, k = pf && simd ? pf_rows(l.dn_row_bytes(), pfb) : 0;
   alignas(64) float o[kStepRows32][kW];
   const bool mins = l.dn == IqType::q4_k;  // as gate_up_rows_impl
@@ -957,7 +965,7 @@ void down_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v,
       const int nb = std::min(kStepRows32, nr - b0);
       const bool last = b0 + nb >= nr;
       if (mins && nr > kStepRows32) group_sums(simd, hr + b0, nb, l.dn_nb(), xs);
-      rows16(l.dn, simd, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, l.dn_nb(), hr + b0, nb, o, last && t + 1 < t1 ? k : 0, pfb, xs);
+      rows16(l.dn, isa, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, l.dn_nb(), hr + b0, nb, o, last && t + 1 < t1 ? k : 0, pfb, xs);
       for (int i = 0; i < nb; ++i) std::memcpy(yr[b0 + i] + t * kW, o[i], sizeof o[i]);
     }
 }

@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "xenithium/kernels/moe/iq_compact.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/json.hpp"
@@ -151,23 +152,27 @@ void cut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_
   std::memcpy(dst, src + static_cast<size_t>(card) * n, n);
 }
 void cut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
-  const size_t row = static_cast<size_t>(l.dn_row_bytes());
+  const size_t row = static_cast<size_t>(l.device_dn_row_bytes());
   const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
   const uint8_t *s = src + static_cast<size_t>(l.dn_byte_offset(card));
-  for (int n = 0; n < l.hidden; ++n) std::memcpy(dst + static_cast<size_t>(n) * row, s + static_cast<size_t>(n) * full, row);
+  for (int n = 0; n < l.hidden; ++n)
+    kernels::iq_pack_down_row(l, card, s + static_cast<size_t>(n) * full, dst + static_cast<size_t>(n) * row);
 }
 // The inverse of cut_gu and cut_dn: one card's part of an expert back to its place in the expert's full tensor data.
 // The parts of all cards cover every byte (cards x inter_c = inter; the cards' down super-blocks are next to each other
-// or share a block, and a shared block has the same bytes on both cards).
+// or share a block). Compact shards contribute disjoint bit planes to a shared block.
 void uncut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
   const size_t n = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
   std::memcpy(dst + static_cast<size_t>(card) * n, src, n);
 }
 void uncut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
-  const size_t row = static_cast<size_t>(l.dn_row_bytes());
+  const size_t row = static_cast<size_t>(l.device_dn_row_bytes());
   const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
+  // back_fill visits cards in order. Initialize the output before merging shared bytes.
+  if (l.compact_dn && card == 0) std::memset(dst, 0, full * l.hidden);
   uint8_t *d = dst + static_cast<size_t>(l.dn_byte_offset(card));
-  for (int n = 0; n < l.hidden; ++n) std::memcpy(d + static_cast<size_t>(n) * full, src + static_cast<size_t>(n) * row, row);
+  for (int n = 0; n < l.hidden; ++n)
+    kernels::iq_unpack_down_row(l, src + static_cast<size_t>(n) * row, d + static_cast<size_t>(n) * full);
 }
 // The full slab's packed down data (XEN_IQ_DN_PACK, full_setup): an expert's down data from the GGUF order
 // [output row][card] to [card][output row], in place (one element = one card's dn_row_bytes of one row; the cards' parts
@@ -461,7 +466,7 @@ void IqExpertStore::read_manifest(const std::string &path) {
     const std::string where = "m " + std::to_string(m);
     if (json_int(o.get("layer"), where + " layer") != cfg_.first_layer + m) fail(path + ": " + where + " is not layer first_layer + m");
     Slot &s = slots_[static_cast<size_t>(m)];
-    s.lay = kernels::iq_tp_layout(cfg_.hidden, cfg_.inter, cards_, type_of(json_str(o, "gu", where)), type_of(json_str(o, "dn", where)));
+    s.lay = kernels::iq_tp_layout(cfg_.hidden, cfg_.inter, cards_, type_of(json_str(o, "gu", where)), type_of(json_str(o, "dn", where)), true);
     if (!kernels::iq_tp_down_runs(s.lay))
       fail(path + ": " + where + ": down type " + json_str(o, "dn", where) + " has no kernel for " + std::to_string(s.lay.dn_nb()) +
            " super-blocks per card row (" + std::to_string(cards_) + " cards); iq4_xs, q4_k and q6_k down run this model on 4 cards");

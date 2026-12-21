@@ -6,10 +6,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
 #include "../src/arch/deepseek4/cache.hpp"
 #include "xenithium/arch/deepseek4/hash.hpp"
@@ -94,13 +97,59 @@ void check_cpu_expert(const k::IqBlobLayout &l) {
   const auto v = k::iq_view(l, blob.data());
   std::vector<uint16_t> x(l.hidden);
   x.back() = 0x3f80;
-  for (auto isa : {k::MoeCpuIsa::none, k::moe_cpu_detect()}) {
+  for (auto isa : {k::MoeCpuIsa::none, k::moe_cpu_detect("avx2"), k::moe_cpu_detect()}) {
     std::vector<uint16_t> h(l.dn_k());
     std::vector<float> y(l.hidden);
     k::moe_cpu_iq_gate_up(isa, l, v, 10.f, x.data(), l.hidden, 1, 0, l.inter_c() / 16, h.data());
     k::moe_cpu_iq_down(isa, l, v, h.data(), 1, 0, l.hidden / 16, y.data(), l.hidden);
     require(std::all_of(h.begin(), h.end(), [](auto b) { return b == 0x3fbb; }), "MXFP4 CPU gate/up");
     require(std::all_of(y.begin(), y.end(), [](float f) { return f == 1.4609375f; }), "MXFP4 CPU down");
+  }
+}
+
+// Exercise production dispatch with one 16-column tile and native cold
+// strides. The independent tile tests cover the vector decoders themselves.
+void check_split_cpu_dispatch() {
+  const auto isa = k::moe_cpu_detect("avx2");
+  std::mt19937 rng(74);
+  for (int tp : {4, 8}) {
+    for (auto type : {k::IqType::mxfp4, k::IqType::iq3_xxs, k::IqType::iq3_s, k::IqType::q3_k}) {
+      const auto l = k::iq_tp_layout(5120, 2304, tp, type, type, true);
+      if (l.compact_dn) {
+        k::IqExpertView card{};
+        card.dn_stride = l.device_dn_row_bytes();
+        uint16_t h[768]{};
+        float y[16]{};
+        reject([&] { k::moe_cpu_iq_down(isa, l, card, h, 1, 0, 1, y, 16); }, "native GGUF");
+      }
+      if (isa != k::MoeCpuIsa::avx2) continue;
+      for (int n : {l.hidden, l.dn_k()}) {
+        const int bytes = k::iq_native_bytes(type), stride = n / k::iq_native_weights(type) * bytes;
+        std::vector<uint8_t> w(16 * stride);
+        for (auto &b : w) b = static_cast<uint8_t>(rng());
+        for (int i = 0; i < 16 * stride; i += bytes) {
+          if (type == k::IqType::mxfp4) w[i] = 110 + rng() % 23;
+          else w[i + (type == k::IqType::q3_k ? 109 : 1)] = rng() % 52;
+        }
+        k::IqExpertView v{w.data(), w.data(), w.data(), static_cast<uint32_t>(stride)};
+        std::vector<uint16_t> x(32 * n);
+        for (auto &a : x) a = static_cast<uint16_t>((rng() & 0x807f) | ((115 + rng() % 16) << 7));
+        std::vector<uint16_t> h(32 * l.dn_k()), ref_h(h.size());
+        float y[32 * 16]{}, ref_y[32 * 16]{};
+        for (int rows = 1; rows <= 32; ++rows) {
+          const uint32_t mask = 0xffffffffu >> (32 - rows);
+          if (n == l.hidden) {
+            k::moe_cpu_iq_gate_up(k::MoeCpuIsa::none, l, v, 10.f, x.data(), n, mask, 0, 1, ref_h.data());
+            k::moe_cpu_iq_gate_up(isa, l, v, 10.f, x.data(), n, mask, 0, 1, h.data());
+            require(h == ref_h, "AVX2 gate/up differs from scalar");
+          } else {
+            k::moe_cpu_iq_down(k::MoeCpuIsa::none, l, v, x.data(), mask, 0, 1, ref_y, 16);
+            k::moe_cpu_iq_down(isa, l, v, x.data(), mask, 0, 1, y, 16);
+            require(std::memcmp(y, ref_y, sizeof(y)) == 0, "AVX2 down differs from scalar");
+          }
+        }
+      }
+    }
   }
 }
 
@@ -301,6 +350,7 @@ void check_model() {
   require(k::iq_tp_split_ok(2048, 8) && l.dn_nb() == 8 && l.dn_tiles() == 1 && l.inter_c() == 256 && l.h_pad == 0 && l.stride == 1671168, "MXFP4 layout");
   for (int c = 0; c < 8; ++c) require(l.h_off(c) == 0 && l.dn_first(c) == 8 * c, "MXFP4 card offsets");
   check_cpu_expert(l);
+  check_split_cpu_dispatch();
   require(arch->budget(ck, p).expert_bytes == l.stride, "XIQ budget");
   p.context = 65536;
   const auto one = arch->budget(ck, p);

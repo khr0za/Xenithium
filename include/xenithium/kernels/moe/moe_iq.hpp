@@ -51,6 +51,7 @@ struct IqBlobLayout {
   // meets zeros outside each card's live h interval. MXFP4 splits exactly.
   int dn_blocks = 0;  // override the natural native block count for a padded row
   int h_pad = 0;      // dn_k() - inter_c()
+  bool compact_dn = false;  // card blob only. Mapped GGUF and CPU views always use whole native blocks.
   int inter_c() const { return inter / cards; }
   // Native GGUF block counts and offsets. MXFP4 needs no shared block
   // between cards when the split falls on a 32-weight boundary.
@@ -65,6 +66,10 @@ struct IqBlobLayout {
   // First live activation. For a compact MXFP4 shard this is always zero.
   int h_off(int card) const { return card * inter_c() - dn_first(card) * iq_native_weights(dn); }
   int gu_row_bytes() const { return hidden / 256 * iq_block_bytes(gu); }  // one gate or up row (k = hidden)
+  int device_dn_row_bytes() const {
+    // Two-byte first-group index, one fp16 per source block, 14 bytes per live group.
+    return compact_dn ? 2 + 2 * dn_nb() + 14 * (inter_c() / 32) : dn_row_bytes();
+  }
   int dn_byte_offset(int card) const { return dn_first(card) * iq_native_bytes(dn); }
   int dn_row_bytes() const { return dn_nb() * iq_native_bytes(dn); }  // one card's part of a down row
 };
@@ -102,7 +107,7 @@ inline bool iq_tp_split_ok(int inter, int cards) {
 }
 
 // Requirements: hidden % 256 == 0 and iq_tp_split_ok(inter, cards).
-inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, IqType dn) {
+inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, IqType dn, bool compact = false) {
   auto up64 = [](size_t v) { return (v + 63) / 64 * 64; };
   IqBlobLayout l;
   l.gu = gu;
@@ -118,7 +123,8 @@ inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, Iq
   l.gate = 0;
   l.up = up64(l.gate + gu_bytes);
   l.down = up64(l.up + gu_bytes);
-  l.bytes = l.down + size_t(hidden) * l.dn_row_bytes();
+  l.compact_dn = compact && inter == 2304 && (cards == 4 || cards == 8) && (dn == IqType::q3_k || dn == IqType::iq3_s);
+  l.bytes = l.down + size_t(hidden) * l.device_dn_row_bytes();
   l.stride = (l.bytes + 4095) / 4096 * 4096;
   return l;
 }
@@ -156,9 +162,9 @@ inline bool iq_h_pq_fused(const IqBlobLayout &l, int HW) { return l.h_pad == 0 &
 struct IqExpertView {
   const uint8_t *gate = nullptr;  // inter_c rows x gu_row_bytes, contiguous: this card's gate rows
   const uint8_t *up = nullptr;  // the same for up
-  const uint8_t *down = nullptr;  // row n (n = 0..hidden-1) at down + n * dn_stride: dn_row_bytes of this card's k range
+  const uint8_t *down = nullptr;  // row n at down + n * dn_stride
   // GGUF in place starts at dn_byte_offset(card) in the full row.
-  uint32_t dn_stride = 0;  // card blob: dn_row_bytes. GGUF in place: inter / 256 * iq_block_bytes(dn)
+  uint32_t dn_stride = 0;  // card blob: device_dn_row_bytes(). GGUF in place: inter / 256 * iq_block_bytes(dn)
   // CPU pool scratch can use a common padded stride across mixed formats.
   int h_stride = 0, h_offset = 0;
 };
@@ -171,13 +177,13 @@ struct IqPin {
   int slot = -1;
 };
 
-// A card blob (VRAM or host copy).
+// A card blob (VRAM or host copy). CPU kernels need the native cold view if compact_dn is set.
 inline IqExpertView iq_view(const IqBlobLayout &l, const uint8_t *card_blob) {
   IqExpertView v;
   v.gate = card_blob + l.gate;
   v.up = card_blob + l.up;
   v.down = card_blob + l.down;
-  v.dn_stride = uint32_t(l.dn_row_bytes());
+  v.dn_stride = uint32_t(l.device_dn_row_bytes());
   return v;
 }
 

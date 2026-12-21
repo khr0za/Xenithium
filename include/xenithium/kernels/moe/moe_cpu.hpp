@@ -97,13 +97,13 @@ void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, c
 void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy);
 
 // The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s,
-// iq4_xs, q6_k, q4_k):
+// iq4_xs, q6_k, q4_k, q3_k, mxfp4). Use native GGUF rows for CPU down, even when the device blob is compact.
 // gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(min(g, c)) clamp(u, -c, c)), g and u bf16, row stride l.dn_k()
 //   (with h_pad, the caller passes h + card x h_pad, and the other dn_k() - inter_c values of each row stay 0)
-// down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part: dn_nb() super-blocks), row stride ldy
+// down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part: dn_nb() native blocks), row stride ldy
 // The dots take x and h as bf16 (no quantisation): the weights are exact bf16 integers, d x sub-scale an exact fp32 factor
-// for each 16 weights, the sums fp32 (vdpbf16ps lanes). isa avx512bf16: the AVX-512 kernels
-// (they need VBMI too; without it, and for avx2 and none, the scalar code, which gives the same bits).
+// for each 16 weights, the sums fp32 (vdpbf16ps lanes). AVX2+FMA covers MXFP4, IQ3_XXS, IQ3_S and Q3_K.
+// AVX-512 BF16 also needs VBMI. Unsupported combinations use the scalar lane model.
 void moe_cpu_iq_gate_up(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask,
                         int t0, int t1, uint16_t *h);
 void moe_cpu_iq_down(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,

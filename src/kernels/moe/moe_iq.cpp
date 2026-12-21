@@ -610,7 +610,7 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
           for (int r = 0; r < R; ++r) {
             const uint8_t *rp = wp + static_cast<size_t>(r) * a.row_bytes;
             if constexpr (DEC::kType == IqType::mxfp4) raw[r] = iq_load_mx<NB>(rp, a.row_bytes - s * NB * DEC::BX);
-            else raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(rp - (kOdd && (r & 1) ? 2 : 0)));
+            else raw[r] = iq_load_down<DEC, NB, NW>(rp, a.row_bytes, s * NB, kOdd && (r & 1) ? 2 : 0);
           }
           for (int p0 = 0; p0 < n;) {
             int pr = MR;
@@ -663,7 +663,7 @@ inline simd<float, MR * 16> iq_dpas_rows(const uint8_t *wp, uint32_t stride, IqC
         a.template select<8, 1>(m * 8) = iq_load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
         dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, ctx, a, dy, sum);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, b, ctx, a, dy, sum);
     }
     if (!(i & 1)) {
       pair = sum;
@@ -757,7 +757,7 @@ struct IqGroupedK {
         for (int r = 0; r < R; ++r) {
           const uint8_t *rp = wp + static_cast<size_t>(r) * a.row_bytes;
           if constexpr (!gu && DEC::kType == IqType::mxfp4) raw[r] = iq_load_mx<NB>(rp, a.row_bytes);
-          else raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(rp - (odd && (r & 1) ? 2 : 0)));
+          else raw[r] = iq_load_down<DEC, NB, NW>(rp, a.row_bytes, 0, odd && (r & 1) ? 2 : 0);
         }
         int idx[1];
         iq_next_rows64<1>(m_lo, m_hi, idx);
@@ -1008,7 +1008,7 @@ sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, co
   IqDnArgs a{};
   a.blobs = w.blobs, a.seg = sc.seg, a.seg_n = sc.seg_n, a.h = sc.h, a.y = sc.y;
   a.H = s.hidden, a.HW = s.inter_local(), a.kM = 0, a.G = 4;
-  a.row_bytes = static_cast<uint32_t>(l.dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
+  a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
   return iqk::iq_dispatch(l.dn, [&]<typename DEC>() {
     return dn_list<DEC>(q, a, max_segs, l.dn_tiles());
   });
@@ -1068,7 +1068,7 @@ sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, con
   IqDnArgs a{};
   a.rt = sc.route, a.h = sc.h, a.partial = sc.partial;
   a.H = s.hidden, a.HW = std::max(s.inter, s.shared_inter), a.kM = kM, a.G = iq_dn_groups(l.inter_c(), l.h_pad, c.groups);
-  a.row_bytes = static_cast<uint32_t>(l.dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
+  a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
   const int dn_items = l.dn_tiles() % 2 ? 1 : l.dn_tiles() / 2;
   if (s.hidden % (8 * a.G) || a.G * dn_items > kIqDnItems)
     throw std::invalid_argument("moe_iq_down: hidden must be a multiple of 8 x groups, and groups x k items at most 32");
