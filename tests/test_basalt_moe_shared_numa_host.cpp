@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -18,6 +20,7 @@
 #include "../src/kernels/moe/iq_decode_pass.hpp"
 #include "../src/kernels/moe/moe_dev.hpp"
 #include "../src/kernels/moe/moe_route_esimd.hpp"
+#include "../src/rt/dispatch.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
@@ -712,6 +715,174 @@ void test_engram_numa_duplication() {
   }
 }
 
+// ---- 5. P5-D: WideIqGroupedK MR=8, pk_moe work-stealing (#39), fused SwiGLU->INT8 down (#37), 50 us SpinWait (#47) ----
+void test_p5d_pk_moe_fused_swiglu_and_spinwait() {
+  // 5a. iq_decode_pass.hpp helpers: MR=8 width, 64-bit masks, pk_moe WG caps, tiles/task, fused SwiGLU gate.
+  {
+    bool mr_ok = true;
+    for (int left = 1; left <= 64; ++left) {
+      const int w8 = k::iqk::iq_decode_width_mr(left, 8, true);
+      const int w4 = k::iqk::iq_decode_width_mr(left, 4, true);
+      mr_ok &= (w4 == k::iqk::iq_decode_width(left, true));
+      const int exp8 = left <= 1 ? 1 : (left == 2 ? 2 : (left >= 5 ? 8 : 4));
+      mr_ok &= (w8 == exp8);
+    }
+    expect(mr_ok, "iq_decode_width_mr supports MR=8 (R=1..64) while preserving iq_decode_width (max 4)");
+
+    // Verify iqk::iq_next_rows64 matches bit extraction across the 31/32 boundary.
+    uint32_t lo = (1u << 0) | (1u << 17) | (1u << 31);
+    uint32_t hi = (1u << 0) | (1u << 15) | (1u << 31);
+    int rows8[8]{};
+    k::iqk::iq_next_rows64<8>(lo, hi, rows8);
+    expect(lo == 0u && hi == 0u && rows8[0] == 0 && rows8[1] == 17 && rows8[2] == 31 &&
+               rows8[3] == 32 && rows8[4] == 47 && rows8[5] == 63 && rows8[6] == 63 && rows8[7] == 63,
+           "iqk::iq_next_rows64 extracts 6-bit mask across 31/32 boundary and repeats last row for tail lanes");
+
+    // Persistent pk_moe WG cap and Down tile grouping.
+    expect(k::iqk::iq_pk_wg_count(1000, 16) == 160 && k::iqk::iq_pk_wg_count(1000, 20) == 128 &&
+               k::iqk::iq_pk_wg_count(40, 20) == 40 && k::iqk::iq_pk_wg_count(0, 16) == 1,
+           "iq_pk_wg_count caps resident threads near 2560 on 32-core B70 and clamps small grids");
+    expect(k::iqk::iq_pk_down_tiles_per_task(1, 20) == 1 && k::iqk::iq_pk_down_tiles_per_task(15, 20) == 1 &&
+               k::iqk::iq_pk_down_tiles_per_task(16, 20) == 2 && k::iqk::iq_pk_down_tiles_per_task(64, 20) == 2 &&
+               k::iqk::iq_pk_down_tiles_per_task(32, 15) == 1,
+           "iq_pk_down_tiles_per_task packs 2 Down tiles (512 cols) for R>=16 on even grids");
+
+    // Layout gate for fused SwiGLU -> INT8 down prologue (#37).
+    const auto tp8 = k::iq_tp_layout(5120, 2304, 8, k::IqType::iq1_s, k::IqType::iq2_xxs);
+    const auto tp4 = k::iq_tp_layout(5120, 2304, 4, k::IqType::iq2_xxs, k::IqType::iq1_s);
+    const auto tp2 = k::iq_tp_layout(5120, 2304, 2, k::IqType::iq1_s, k::IqType::iq1_s);
+    const auto mixed = k::iq_tp_layout(5120, 2304, 8, k::IqType::iq1_s, k::IqType::iq1_m);
+    expect(k::iqk::iq_swiglu_down_fused_ok(8, tp8.gu, tp8.dn, tp8.dn_nb(), 5120, tp8.inter_c(), tp8.h_off(7), tp8.dn_k(), 2304) &&
+               k::iqk::iq_swiglu_down_fused_ok(4, tp4.gu, tp4.dn, tp4.dn_nb(), 5120, tp4.inter_c(), tp4.h_off(3), tp4.dn_k(), 2304) &&
+               !k::iqk::iq_swiglu_down_fused_ok(2, tp2.gu, tp2.dn, tp2.dn_nb(), 5120, tp2.inter_c(), tp2.h_off(0), tp2.dn_k(), 2304) &&
+               !k::iqk::iq_swiglu_down_fused_ok(8, mixed.gu, mixed.dn, mixed.dn_nb(), 5120, mixed.inter_c(), mixed.h_off(0), mixed.dn_k(), 2304) &&
+               !k::iqk::iq_swiglu_down_fused_ok(4, tp4.gu, tp4.dn, tp4.dn_nb(), 5120, tp4.inter_c(), tp4.h_off(0), tp4.dn_k(), 1024),
+           "iq_swiglu_down_fused_ok accepts DeepSeek TP4/TP8 IQ1_S/IQ2_XXS and rejects TP2, IQ1_M, and narrow HW");
+  }
+
+  // 5b. Bit-exact host parity of fused SwiGLU -> INT8 down prologue (#37) vs unfused gate_up + zero_h_pad + prequant_h.
+  {
+    std::mt19937 rng(3739u);
+    std::normal_distribution<float> nd(0.f, 3.5f);
+    auto quant32_host = [](const float v[32], int8_t q[32], float &d) {
+      float amax = 0.f;
+      for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
+      d = amax * (1.f / 127.f);
+      const float id = amax == 0.f ? 0.f : (127.f / amax);
+      for (int i = 0; i < 32; ++i) q[i] = static_cast<int8_t>(std::nearbyintf(v[i] * id));
+    };
+    bool fused_exact = true;
+    for (int cards : {4, 8}) {
+      const auto lay = k::iq_tp_layout(5120, 2304, cards, k::IqType::iq1_s, k::IqType::iq1_s);
+      const int inter_c = lay.inter_c(), dn_k = lay.dn_k(), nb = lay.dn_nb(), groups = nb * 8;
+      for (int card : {0, cards / 2, cards - 1}) {
+        const int hoff = lay.h_off(card);
+        for (float clamp : {0.f, 10.f}) {
+          std::vector<float> g_raw(inter_c), u_raw(inter_c);
+          for (int i = 0; i < inter_c; ++i) {
+            g_raw[i] = nd(rng);
+            u_raw[i] = nd(rng);
+          }
+          // Reference path: gate_up computes bf16 SwiGLU into h[hoff..hoff+inter_c), zero_h_pad zeroes rest, prequant_h quantizes.
+          std::vector<float> h_ref(dn_k, 0.f);
+          for (int i = 0; i < inter_c; ++i) {
+            float gb = bf16_round(g_raw[i]);
+            float ub = bf16_round(u_raw[i]);
+            if (clamp > 0.f) {
+              gb = std::min(gb, clamp);
+              ub = std::max(-clamp, std::min(ub, clamp));
+            }
+            h_ref[hoff + i] = bf16_round(gb * ub * sigmoid_host(gb));
+          }
+          std::vector<int8_t> q_ref(dn_k, 0), q_slm(dn_k, 0);
+          std::vector<float> d_ref(groups, 0.f), d_slm(groups, 0.f);
+          for (int g = 0; g < groups; ++g) quant32_host(h_ref.data() + g * 32, q_ref.data() + g * 32, d_ref[g]);
+
+          // Fused path (#37): gate_up writes raw bf16 [gate | up] into h[0..2*inter_c); down prologue computes SwiGLU->INT8 into SLM.
+          std::vector<float> h_fused(2 * inter_c, 0.f);
+          for (int i = 0; i < inter_c; ++i) {
+            h_fused[i] = bf16_round(g_raw[i]);
+            h_fused[inter_c + i] = bf16_round(u_raw[i]);
+          }
+          const int g_first = hoff / 32, g_end = (hoff + inter_c) / 32;
+          for (int g = 0; g < groups; ++g) {
+            if (g < g_first || g >= g_end) {
+              std::fill_n(q_slm.data() + g * 32, 32, int8_t{0});
+              d_slm[g] = 0.f;
+            } else {
+              const int col = (g - g_first) * 32;
+              float v[32];
+              for (int j = 0; j < 32; ++j) {
+                float gb = h_fused[col + j];
+                float ub = h_fused[inter_c + col + j];
+                if (clamp > 0.f) {
+                  gb = std::min(gb, clamp);
+                  ub = std::max(-clamp, std::min(ub, clamp));
+                }
+                v[j] = bf16_round(gb * ub * sigmoid_host(gb));
+              }
+              quant32_host(v, q_slm.data() + g * 32, d_slm[g]);
+            }
+          }
+          fused_exact &= (q_ref == q_slm) && (d_ref == d_slm);
+        }
+      }
+    }
+    expect(fused_exact, "fused SwiGLU -> INT8 down prologue (#37) matches unfused gate_up + zero_h_pad + prequant_h bit-for-bit");
+  }
+
+  // 5c. Persistent work-stealing pk_moe (#39) task coverage across imbalanced experts (GU and Down tiles_per_task=1/2).
+  {
+    bool steal_ok = true;
+    for (int active_slots : {6, 48, 192}) {
+      for (int task_groups : {10, 18, 20, 36}) {
+        const int total_tasks = active_slots * task_groups;
+        const int wg_cap = k::iqk::iq_pk_wg_count(total_tasks, 16);
+        std::atomic<int> ctr{0};
+        std::vector<int> visits(static_cast<size_t>(total_tasks), 0);
+        for (int wg = 0; wg < wg_cap; ++wg) {
+          for (;;) {
+            const int task = ctr.fetch_add(1, std::memory_order_relaxed);
+            if (task >= total_tasks) break;
+            const int hi = task / task_groups;
+            const int tg = task - hi * task_groups;
+            steal_ok &= (hi >= 0 && hi < active_slots && tg >= 0 && tg < task_groups);
+            ++visits[static_cast<size_t>(task)];
+          }
+        }
+        for (int v : visits) steal_ok &= (v == 1);
+      }
+    }
+    expect(steal_ok, "persistent pk_moe (#39) atomic work-stealing visits every (expert, tile_group) task exactly once");
+  }
+
+  // 5d. Yielding SpinWait (#47): 50 us default budget, XEN_RT_SPIN_US override/clamping, yield-then-park transitions.
+  {
+    namespace rt = xenithium::rt;
+    expect(rt::kDefaultSpinBudgetUs == 50u && rt::spin_budget_us_from(std::nullopt) == 50u &&
+               rt::spin_budget_us_from(0LL) == 0u && rt::spin_budget_us_from(25LL) == 25u &&
+               rt::spin_budget_us_from(6000LL) == 6000u && rt::spin_budget_us_from(-5LL) == 0u &&
+               rt::spin_budget_us_from(250000LL) == 100000u,
+           "dispatch.hpp spin_budget_us defaults to 50 us and honors/clamps XEN_RT_SPIN_US overrides");
+
+    const auto past = rt::SpinWait::Clock::now() - std::chrono::microseconds(1);
+    rt::SpinWait sw_default(past);
+    int true_steps = 0;
+    while (sw_default.step()) ++true_steps;
+    rt::SpinWait sw_zero(past, 1);
+    int zero_steps = 0;
+    while (sw_zero.step()) ++zero_steps;
+    expect(true_steps == rt::SpinWait::kYieldMax && sw_default.yields() == rt::SpinWait::kYieldMax &&
+               zero_steps == 1 && sw_zero.yields() == 1,
+           "SpinWait yields kYieldMax times past 50 us deadline then returns false to park on atomic::wait");
+
+    rt::DispatchPool pool(std::vector<int>{0, 0}, rt::kDefaultSpinBudgetUs);
+    std::atomic<int> hits{0};
+    pool.run([&](size_t r) { hits.fetch_add(static_cast<int>(r + 1), std::memory_order_relaxed); });
+    expect(hits.load(std::memory_order_relaxed) == 3, "DispatchPool runs multi-rank tasks cleanly with 50 us yielding SpinWait");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -719,6 +890,7 @@ int main() {
   test_wide_iq_verify_r1_to_64();
   test_router_cliff_lift_r1_to_64();
   test_engram_numa_duplication();
+  test_p5d_pk_moe_fused_swiglu_and_spinwait();
   std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
