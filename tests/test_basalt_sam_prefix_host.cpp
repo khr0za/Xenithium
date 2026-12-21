@@ -1928,6 +1928,227 @@ void test_p7a_ram_rest_and_token_recycling() {
   }
 }
 
+// =====================================================================================================================
+// Part G: P9 Zero-Pad B=1 Verify Buckets (R=2,3,4,5,6,8,12,16,24,32) & Zero-VRAM Lookup Speculation Without --mtp
+// =====================================================================================================================
+
+void test_p9_b1_nopad_and_draftless_lookup() {
+  // 1. Canonical B=1 verify row selection: exact R=1..6 and {8, 12, 16, 24, 32} with zero phantom padding.
+  const int exact_set[] = {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32};
+  bool exact_ok = true;
+  for (int r : exact_set) {
+    exact_ok &= (core::b1_verify_rows_floor(r, 32) == r && core::b1_verify_rows_ceil(r, 32) == r);
+  }
+  const bool snap_ok = core::b1_verify_rows_floor(7, 32) == 6 && core::b1_verify_rows_floor(9, 32) == 8 &&
+                       core::b1_verify_rows_floor(11, 32) == 8 && core::b1_verify_rows_floor(15, 32) == 12 &&
+                       core::b1_verify_rows_floor(23, 32) == 16 && core::b1_verify_rows_floor(31, 32) == 24 &&
+                       core::b1_verify_rows_ceil(5, 32) == 5 && core::b1_verify_rows_ceil(6, 32) == 6 &&
+                       core::b1_verify_rows_ceil(3, 32) == 3;
+  expect(exact_ok && snap_ok,
+         "P9 B=1 zero-pad buckets: R=2,3,4,5,6,8,12,16,24,32 map identically with zero phantom rows");
+
+  auto is_canonical_b1 = [&](int r) {
+    for (int b : exact_set)
+      if (b == r) return true;
+    return false;
+  };
+
+  // Draftless StepModel (draft_depth() == 0, simulating --mtp absent) supporting zero-VRAM target verify/accept
+  // advertised via conf_layouts(-1) = {{max_verify_rows, 0, allow_trees}}.
+  struct DraftlessLookupModel final : core::StepModel {
+    SpecFakeModel inner{1};
+    int verify_cap = 32;
+    bool allow_trees = false;
+    int step_calls = 0;
+    int first_draft_calls = 0;
+    int nonzero_accept_depth = 0;
+    int tree_verifies = 0;
+    int non_canonical_rows = 0;
+    std::vector<int> seen_verify_rows;
+    std::vector<int32_t> pattern_stem;
+    std::vector<int32_t> pattern_cont;
+
+    DraftlessLookupModel(std::vector<int32_t> stem_in, std::vector<int32_t> cont_in, bool trees = false)
+        : allow_trees(trees), pattern_stem(std::move(stem_in)), pattern_cont(std::move(cont_in)) {
+      inner.neural_enabled = false;
+    }
+
+    int32_t target_next(const std::vector<int32_t> &seq, uint64_t h) const {
+      const size_t sl = pattern_stem.size();
+      for (size_t k = 0; k < pattern_cont.size(); ++k) {
+        const size_t need = sl + k;
+        if (seq.size() >= need) {
+          bool ok = true;
+          for (size_t i = 0; i < sl && ok; ++i) ok &= (seq[seq.size() - need + i] == pattern_stem[i]);
+          for (size_t i = 0; i < k && ok; ++i) ok &= (seq[seq.size() - k + i] == pattern_cont[i]);
+          if (ok) return pattern_cont[k];
+        }
+      }
+      return pick_from(h);
+    }
+
+    int64_t vocab() const override { return kVocab; }
+    int64_t capacity() const override { return 4096; }
+    int slots() const override { return 1; }
+    int max_rows() const override { return 1; }
+    int seg_rows_max() const override { return 1; }
+    int step_rows_at(int) const override { return 1; }
+    int prefill_chunk() const override { return 512; }
+    int draft_depth(int) const override { return 0; }  // NO --mtp drafter!
+    std::vector<RowClasses> conf_layouts(int sequences) const override {
+      if (sequences == -1) return {RowClasses{verify_cap, 0, allow_trees ? 1 : 0}};
+      return {};
+    }
+    bool verifies_trees(std::span<const int>, std::span<const int>) const override { return allow_trees; }
+    std::vector<int32_t> first_drafts(int, int32_t, int, int) override {
+      ++first_draft_calls;
+      return {};
+    }
+    void begin(int slot) override { inner.begin(slot); }
+    void prefill(int slot, const int32_t *t, int n, int32_t nx) override {
+      (void)nx;
+      auto &s = inner.st[static_cast<size_t>(slot)];
+      for (int i = 0; i < n; ++i) {
+        s.seq.push_back(t[i]);
+        s.h = mix_h(s.h, t[i]);
+      }
+      inner.last_pf_pick = target_next(s.seq, s.h);
+    }
+    int32_t prefill_pick() override { return inner.last_pf_pick; }
+    void prefill_logits(std::vector<float> &r) override {
+      r.resize(kVocab);
+      inner.write_logits(inner.last_pf_pick, r.data());
+    }
+    void step(const std::vector<int> &sl, const int32_t *t) override {
+      ++step_calls;
+      inner.last_picks.assign(sl.size(), 0);
+      for (size_t i = 0; i < sl.size(); ++i) {
+        auto &s = inner.st[static_cast<size_t>(sl[i])];
+        s.seq.push_back(t[i]);
+        s.h = mix_h(s.h, t[i]);
+        inner.last_picks[i] = target_next(s.seq, s.h);
+      }
+    }
+    void picks(int rows, int32_t *out) override { inner.picks(rows, out); }
+    void logits(int rows, std::vector<float> &out) override { inner.logits(rows, out); }
+    void verify(const std::vector<SpecSeg> &segs) override {
+      ++inner.verify_calls;
+      inner.last_picks.clear();
+      inner.last_seg_slots.clear();
+      inner.last_seg_seqs.clear();
+      inner.last_seg_hs.clear();
+      for (const auto &seg : segs) {
+        seen_verify_rows.push_back(seg.rows);
+        if (segs.size() == 1) {
+          bool canon = false;
+          for (int b : core::kB1VerifyBuckets)
+            if (b <= verify_cap && b == seg.rows) canon = true;
+          if (!canon) ++non_canonical_rows;
+        }
+        if (seg.parent != nullptr) {
+          if (!allow_trees) ++non_canonical_rows;
+          ++tree_verifies;
+        }
+        const auto &s = inner.st[static_cast<size_t>(seg.slot)];
+        std::vector<std::vector<int32_t>> rseqs(static_cast<size_t>(seg.rows));
+        std::vector<uint64_t> rhs(static_cast<size_t>(seg.rows));
+        for (int r = 0; r < seg.rows; ++r) {
+          const int par = seg.parent ? seg.parent[r] : (r - 1);
+          rseqs[static_cast<size_t>(r)] = par < 0 ? s.seq : rseqs[static_cast<size_t>(par)];
+          rhs[static_cast<size_t>(r)] = par < 0 ? s.h : rhs[static_cast<size_t>(par)];
+          rseqs[static_cast<size_t>(r)].push_back(seg.tokens[r]);
+          rhs[static_cast<size_t>(r)] = mix_h(rhs[static_cast<size_t>(r)], seg.tokens[r]);
+          inner.last_picks.push_back(target_next(rseqs[static_cast<size_t>(r)], rhs[static_cast<size_t>(r)]));
+        }
+        inner.last_seg_slots.push_back(seg.slot);
+        inner.last_seg_seqs.push_back(std::move(rseqs));
+        inner.last_seg_hs.push_back(std::move(rhs));
+      }
+    }
+    std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+      for (const auto &p : a)
+        if (p.depth != 0) ++nonzero_accept_depth;
+      return inner.accept(a);
+    }
+  };
+
+  std::vector<int32_t> stem(16);
+  for (int i = 0; i < 16; ++i) stem[static_cast<size_t>(i)] = 200 + i;
+  std::vector<int32_t> cont(28);
+  for (int i = 0; i < 28; ++i) cont[static_cast<size_t>(i)] = 1300 + i;
+
+  std::vector<int32_t> p_s1 = {31, 32, 33, 34, 35, 36};
+  p_s1.insert(p_s1.end(), stem.begin(), stem.end());
+  std::vector<int32_t> p_s2 = {41, 42, 43, 44, 45, 46};
+  p_s2.insert(p_s2.end(), stem.begin(), stem.end());
+
+  core::SamplingParams sp_g;
+  sp_g.temperature = 0.0f;
+  sp_g.max_tokens = 28;
+
+  core::SamplingParams sp_s;
+  sp_s.temperature = 0.7f;
+  sp_s.top_p = 0.9f;
+  sp_s.has_seed = true;
+  sp_s.seed = 42;
+  sp_s.max_tokens = 28;
+
+  // 2. Default OFF when lookup == 0: zero verify() calls, plain step() only.
+  std::vector<int32_t> ref_g, ref_s;
+  {
+    DraftlessLookupModel m_off(stem, cont, false);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 0;
+    ref_g = run_one_fresh(m_off, bc, p_s2, sp_g);
+    expect(m_off.inner.verify_calls.load() == 0 && m_off.step_calls == 27,
+           "P9 draftless lookup defaults OFF when XEN_LOOKUP=0 (zero verify calls, plain step only)");
+  }
+  {
+    DraftlessLookupModel m_off_s(stem, cont, false);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 0;
+    ref_s = run_one_fresh(m_off_s, bc, p_s2, sp_s);
+  }
+
+  // 3. Zero-VRAM RAM-REST + SAM + Token Recycling WITHOUT --mtp (greedy + seeded sampled, chain mode).
+  {
+    DraftlessLookupModel m(stem, cont, false);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 4;
+    bc.lookup_deep = true;
+    core::BatchEngine eng(m, bc);
+    Collect col;
+    eng.start(&col);
+
+    eng.submit(1, p_s1, sp_g);
+    col.wait_finished(1);
+    const int ver_before_s2 = m.inner.verify_calls.load();
+
+    eng.submit(2, p_s2, sp_g);
+    const bool done_g = col.wait_finished(2);
+    const int ver_s2 = m.inner.verify_calls.load() - ver_before_s2;
+
+    eng.submit(3, p_s2, sp_s);
+    const bool done_s = col.wait_finished(3);
+    const auto st = eng.stats();
+    eng.stop();
+
+    bool all_canon = !m.seen_verify_rows.empty() && m.non_canonical_rows == 0;
+    for (int r : m.seen_verify_rows) all_canon &= is_canonical_b1(r);
+    expect(done_g && col.toks[2] == ref_g && done_s && col.toks[3] == ref_s,
+           "P9 zero-VRAM lookup speculation without --mtp is bit-exact for both greedy and seeded sampled runs");
+    expect(m.first_draft_calls == 0 && m.nonzero_accept_depth == 0 && m.step_calls == 0 &&
+               st.lookup_steps > 0 && st.lookup_accepted_tokens >= 20 && ver_s2 <= 3 && all_canon,
+           "P9 zero-VRAM lookup without --mtp achieves tau > 8 on cross-session RAM-REST with canonical zero-pad rows");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1945,6 +2166,7 @@ int main() {
   test_p5e_grammar_draft_pruning_and_forced_tokens();
   test_p5e_zero_pad_het_batch_engine();
   test_p7a_ram_rest_and_token_recycling();
+  test_p9_b1_nopad_and_draftless_lookup();
 
   std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

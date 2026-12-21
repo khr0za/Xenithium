@@ -1088,8 +1088,11 @@ class FakeModel final : public core::StepModel {
   // (conf_d + 1) and k x (conf_d + 1) + rest x 2 for every k; only an even k has a "recorded graph" (conf_replays),
   // so a verify of an odd k counts an error (a recording while serving); draft_probs per slot (drafts_of)
   int conf_d = 0, conf_verifies = 0;
+  int lookup_verify_rows = 0;  // > 0: advertise draftless lookup verify via conf_layouts(-1) when depth == 0
+  std::vector<int> b1_verify_rows;
   std::vector<std::vector<float>> probs_;
   std::vector<RowClasses> conf_layouts(int n) const override {
+    if (n == -1 && lookup_verify_rows >= 2) return {RowClasses{lookup_verify_rows, 0, tree ? 1 : 0}};
     if (conf_d <= 0 || n < 3 || draft_depth(n) != conf_d) return {};
     std::vector<RowClasses> set{{.b = conf_d + 1, .k = n, .b2 = conf_d + 1}};
     for (int k = 1; k < n; ++k) set.push_back({.b = conf_d + 1, .k = k, .b2 = 2});
@@ -1181,6 +1184,7 @@ class FakeModel final : public core::StepModel {
     full_verifies += rows == rows_max;
     wide_verifies += wide_d > 0 && segs.size() == 1 && rows > 8;
     ++verifies;
+    if (segs.size() == 1) b1_verify_rows.push_back(segs[0].rows);
     one_row_verifies += sr == 1;
     if (verify_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(verify_us + verify_us_row * rows));
     ++steps;
@@ -2173,6 +2177,55 @@ void test_batch_engine() {
     expect(ok && out[0] == out[1] && lk_steps[0] == 0 && lk_steps[1] > 0 && verifies[1] * 3 < verifies[0],
            "batch engine: lookup drafting on copied output: " + std::to_string(verifies[1]) + " verifies (off: " + std::to_string(verifies[0]) +
                "), " + std::to_string(lk_steps[1]) + " lookup steps, " + std::to_string(lk_acc[1]) + " lookup tokens accepted; output identical");
+  }
+  {
+    // zero-VRAM lookup speculation without a neural drafter (depth == 0, --mtp absent):
+    // default off when lookup == 0; when lookup == 4, RAM-REST + SAM + Token Recycling verify
+    // exact canonical B=1 rows in {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32} with bit-exact output.
+    std::vector<int32_t> out[2];
+    int verifies[2] = {0, 0}, plain_steps[2] = {0, 0};
+    uint64_t lk_steps[2] = {0, 0}, lk_acc[2] = {0, 0};
+    bool ok = true, canon_ok = true;
+    for (int lk = 0; lk < 2; ++lk) {
+      FakeModel fm(1, 4096, 64, V);
+      fm.depth = 0;
+      fm.rows_max = 32;
+      fm.lookup_verify_rows = 32;
+      fm.copy_period = 40;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.lookup = lk ? 4 : 0;
+      bc.lookup_deep = true;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 200;
+      p.ignore_eos = true;
+      e.submit(1, prompt_of(5, 40), p);
+      c.wait(1);
+      const core::Stats st = e.stats();
+      e.stop();
+      ok &= c.toks[1].size() == 200 && fm.errors == 0;
+      out[lk] = c.toks[1];
+      verifies[lk] = fm.verifies;
+      plain_steps[lk] = fm.steps;
+      lk_steps[lk] = st.lookup_steps;
+      lk_acc[lk] = st.lookup_accepted_tokens;
+      for (int r : fm.b1_verify_rows) {
+        bool hit = false;
+        for (int b : {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32})
+          if (b == r) hit = true;
+        canon_ok &= hit;
+      }
+    }
+    expect(ok && canon_ok && out[0] == out[1] && verifies[0] == 0 && plain_steps[0] == 199 && lk_steps[0] == 0 &&
+               verifies[1] > 0 && lk_steps[1] > 0 && lk_acc[1] >= 120 && verifies[1] * 4 < plain_steps[0],
+           "batch engine: draftless lookup speculation without --mtp: " + std::to_string(verifies[1]) + " verifies (plain steps: " +
+               std::to_string(plain_steps[0]) + "), " + std::to_string(lk_steps[1]) + " lookup steps, " + std::to_string(lk_acc[1]) +
+               " accepted; canonical zero-pad rows, output identical");
   }
   {
     // adaptive depth up to a whole 8-row verify (depth 7, the DFlash drafter's block). Drafts right except where
