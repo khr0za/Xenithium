@@ -1839,6 +1839,7 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
   setenv("XEN_WIRE_HOP1_BF16", "0", 1);
   const hop3::Policy p_f32;
   if (p_f32.quad_bf16(5120) || p_f32.quad_bf16(20480) || p_f32.quad_bf16(40960)) return false;
+  unsetenv("XEN_WIRE_HOP1_BF16");
 
   // 2. Verify TP8 CE RS+AG buffer fits (single-stream 2/4/8 slices + dual-parity M0/M1) and 8-card bit-exactness.
   struct Tp8Case {
@@ -1900,9 +1901,11 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
                 return false;
             }
             if (rs_slot_owner[c ^ 4][slot] >= 0 && peer_wait_done[c ^ 4] < rs_slot_owner[c ^ 4][slot]) return false;
-            rs_slot_owner[c][slot] = s;
           }
-          for (int c = 0; c < 8; ++c) peer_take_done[c] = s;
+          for (int c = 0; c < 8; ++c) {
+            rs_slot_owner[c][slot] = s;
+            peer_take_done[c] = s;
+          }
           return true;
         };
         for (int s = 0; s < 4; ++s)
@@ -1962,13 +1965,16 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
                   const size_t at = static_cast<size_t>(lane) * N + e;
                   const float raw_self = combine_sample(c, static_cast<size_t>(tok) * H + col, false);
                   const float v_self = b16 ? static_cast<float>(bf16(raw_self)) : raw_self;
-                  const float sum_ce =
-                      (v_self + peer_inbox_r0[c][0][at]) + (peer_inbox_r0[c][1][at] + peer_inbox_r0[c][2][at]);
+                  const volatile float p01_ce = v_self + peer_inbox_r0[c][0][at];
+                  const volatile float p23_ce = peer_inbox_r0[c][1][at] + peer_inbox_r0[c][2][at];
+                  const float sum_ce = p01_ce + p23_ce;
                   auto rv = [&](int r) -> float {
                     const float v = combine_sample(sock + r, static_cast<size_t>(tok) * H + col, false);
                     return b16 ? static_cast<float>(bf16(v)) : v;
                   };
-                  const float sum_ref = (rv(0) + rv(1)) + (rv(2) + rv(3));
+                  const volatile float p01_ref = rv(0) + rv(1);
+                  const volatile float p23_ref = rv(2) + rv(3);
+                  const float sum_ref = p01_ref + p23_ref;
                   if (std::bit_cast<uint32_t>(sum_ce) != std::bit_cast<uint32_t>(sum_ref)) return false;
                   quad_ce[c][at] = sum_ce;
                   peak = std::max(peak, std::abs(sum_ce));
@@ -2056,7 +2062,9 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
             const float v = combine_sample(c, static_cast<size_t>(t) * H + h, false);
             return b16 ? static_cast<float>(bf16(v)) : v;
           };
-          ref4[static_cast<size_t>(t) * H + h] = std::bit_cast<uint16_t>(bf16((pv(0) + pv(1)) + (pv(2) + pv(3))));
+          const volatile float p01_4 = pv(0) + pv(1);
+          const volatile float p23_4 = pv(2) + pv(3);
+          ref4[static_cast<size_t>(t) * H + h] = std::bit_cast<uint16_t>(bf16(p01_4 + p23_4));
         }
       }
       for (int c = 0; c < 4; ++c) {
@@ -2082,8 +2090,9 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
               const size_t at = (static_cast<size_t>(t) * stripes + lane) * N + e;
               const float raw = combine_sample(c, static_cast<size_t>(t) * H + col, false);
               const float self_v = b16 ? static_cast<float>(bf16(raw)) : raw;
-              const uint16_t bits =
-                  std::bit_cast<uint16_t>(bf16((self_v + r0[c][0][at]) + (r0[c][1][at] + r0[c][2][at])));
+              const volatile float p01_c = self_v + r0[c][0][at];
+              const volatile float p23_c = r0[c][1][at] + r0[c][2][at];
+              const uint16_t bits = std::bit_cast<uint16_t>(bf16(p01_c + p23_c));
               out4[c][static_cast<size_t>(t) * H + col] = bits;
               for (int d = 1; d <= 3; ++d) r1[c ^ d][d - 1][at] = bits;
             }

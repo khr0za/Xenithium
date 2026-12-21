@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -2820,8 +2821,7 @@ struct QuadCeKeyHash {
   }
 };
 struct QuadCeEntry {
-  explicit QuadCeEntry(sycl::context c) : sctx(std::move(c)) {}
-  sycl::context sctx;
+  std::optional<sycl::context> card_sctx[kWireCardsMax];
   uint64_t alloc_ids[kWireCardsMax]{};
   ze_device_handle_t devs[kWireCardsMax]{};
   uint32_t *flags[kWireCardsMax]{};
@@ -2888,11 +2888,12 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
   auto &cache = quad_ce_cache();
   std::lock_guard<std::mutex> lk(cache.mu);
   const auto it = cache.map.find(key);
-  if (it != cache.map.end() && it->second->sctx == sctx) {
-    bool same_ids = true;
-    for (int r = 0; r < kWireCardsMax; ++r) same_ids = same_ids && (it->second->alloc_ids[r] == alloc_ids[r]);
-    if (same_ids) {
-      QuadCeEntry *e = it->second.get();
+  if (it != cache.map.end()) {
+    QuadCeEntry *e = it->second.get();
+    bool same = !e->card_sctx[rank].has_value() || *e->card_sctx[rank] == sctx;
+    for (int r = 0; r < kWireCardsMax; ++r) same = same && (e->alloc_ids[r] == alloc_ids[r]);
+    if (same) {
+      if (!e->card_sctx[rank].has_value()) e->card_sctx[rank] = sctx;
       if (mark_dirty) {
         if (!e->ce_dirty[rank]) {
           e->ce_dirty[rank] = true;
@@ -2904,7 +2905,8 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
     }
   }
 
-  auto entry = std::make_unique<QuadCeEntry>(sctx);
+  auto entry = std::make_unique<QuadCeEntry>();
+  entry->card_sctx[rank] = sctx;
   for (int r = 0; r < kWireCardsMax; ++r) {
     entry->alloc_ids[r] = alloc_ids[r];
     entry->devs[r] = devs[r];
@@ -2967,12 +2969,16 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
       return nullptr;
     }
   }
-  // Bind peer flag pages into every sender's Copy Engine page table while zeroed and idle (zero lazy-import stall).
+  // Bind peer flag and inbox pages into every sender's Copy Engine page table while idle (zero lazy-import stall).
+  constexpr size_t kProbeScratchOff = kCeFlagAllocBytes / sizeof(uint32_t) - hop3::kCeFlagLineStride;
   for (int o = 0; o < kWireCardsMax; ++o) {
     for (int r = 0; r < kWireCardsMax; ++r) {
       if (o == r) continue;
       if (zeCommandListAppendMemoryCopy(sync_cmd[o], entry->flags[r] + static_cast<size_t>(o) * hop3::kCeFlagLineStride,
                                         entry->seq_tab[o], hop3::kCeFlagLineStride * sizeof(uint32_t), nullptr, 0,
+                                        nullptr) != ZE_RESULT_SUCCESS ||
+          zeCommandListAppendMemoryCopy(sync_cmd[o], entry->flags[o] + kProbeScratchOff, key.inboxes[r],
+                                        hop3::kCeFlagLineStride * sizeof(uint32_t), nullptr, 0,
                                         nullptr) != ZE_RESULT_SUCCESS) {
         cleanup();
         return nullptr;
@@ -2982,6 +2988,13 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
   for (int r = 0; r < kWireCardsMax; ++r) {
     (void)zeCommandListDestroy(sync_cmd[r]);
     sync_cmd[r] = nullptr;
+  }
+
+  if (it != cache.map.end()) {
+    int stale_dirty = 0;
+    for (int r = 0; r < kWireCardsMax; ++r)
+      if (it->second->ce_dirty[r]) ++stale_dirty;
+    if (stale_dirty > 0) g_ce_dirty_count.fetch_sub(stale_dirty, std::memory_order_release);
   }
 
   QuadCeEntry *out_ptr = entry.get();
@@ -3304,6 +3317,7 @@ void hop3::ce_clean_dirty_inbox(sycl::queue &q, const WireQuad &quad, size_t inb
     e->ce_dirty[rank] = false;
     g_ce_dirty_count.fetch_sub(1, std::memory_order_release);
     if (e->dirty_words[rank] > clean_words) clean_words = e->dirty_words[rank];
+    e->dirty_words[rank] = 0;
     if (e->has_last_ce_ev[rank]) {
       prev_ev = e->last_ce_ev[rank];
       e->has_last_ce_ev[rank] = false;
