@@ -726,8 +726,8 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
     const LayerTypes &t = types[static_cast<size_t>(l)];
     const kernels::IqBlobLayout lay = kernels::iq_tp_layout(c_.hidden, c_.moe_inter, C, xiq_type(t.gu, "", false), xiq_type(t.dn, "", true));
     if (!kernels::iq_tp_down_runs(lay))
-      xiq_fail("layer " + std::to_string(l) + ": down type '" + t.dn + "' runs on 4 cards only (no kernel for the " + std::to_string(lay.dn_nb()) +
-               " super-blocks per card row of " + std::to_string(C) + " cards)");
+      xiq_fail("layer " + std::to_string(l) + ": down type '" + t.dn + "' has no kernel for the " + std::to_string(lay.dn_tiles()) +
+               " down tiles on " + std::to_string(C) + " cards");
     const double stride = static_cast<double>(lay.stride);
     expert_total += stride * c_.experts;
     blob_min = blob_min == 0 ? stride : std::min(blob_min, stride);

@@ -149,15 +149,17 @@ void engram_decode_row_bf16(EngramFormat fmt, const uint8_t *row, uint16_t *out)
 void engram_decode_row_f32(const uint8_t *row, float *out);
 void engram_decode_row_bf16(const uint8_t *row, uint16_t *out);
 
+struct EngramTableOptions {
+  bool direct = true;               // O_DIRECT reads (false: through the page cache, for tests only)
+  size_t cache_bytes = 256u << 20;  // raw-row cache; 0 = off
+  double slow_ms = 20.0;            // a gather above this time is counted and logged
+  int prewarm = -1;                 // -1 = auto / XEN_ENGRAM_PREWARM, 0 = off, 1 = on
+  int numa_dup = -1;                // -1 = auto / XEN_ENGRAM_NUMA_DUP, 0 = off, 1 = on
+};
+
 class EngramTable {
  public:
-  struct Options {
-    bool direct = true;               // O_DIRECT reads (false: through the page cache, for tests only)
-    size_t cache_bytes = 256u << 20;  // raw-row cache; 0 = off
-    double slow_ms = 20.0;            // a gather above this time is counted and logged
-    int prewarm = -1;                 // -1 = auto / XEN_ENGRAM_PREWARM, 0 = off, 1 = on
-    int numa_dup = -1;                // -1 = auto / XEN_ENGRAM_NUMA_DUP, 0 = off, 1 = on
-  };
+  using Options = EngramTableOptions;
   struct PrewarmStats {
     bool active = false;
     uint64_t bytes = 0;

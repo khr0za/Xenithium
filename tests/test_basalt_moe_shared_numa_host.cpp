@@ -713,7 +713,10 @@ void test_engram_numa_duplication() {
       step->bind(packed.data(), scale.data(), cols);
       raw_out->done.wait(0);
 
-      // Compute expected fp64 projection from replica1.
+      // Compute exact IEEE-754 sequential fp32 FMA reference (matching TableStep::project<M> increasing-k AVX2 FMA)
+      // and fp64 dense_ref_i8 reference. Uniform-grid formats (iq4_nl/q6_k/q8_0) stay exact in fp32 and match fp64
+      // bit-for-bit; full-range mxfp8 (2^-13..28.0) rounds in fp32 FMA, so it must match ref_f32 bit-for-bit and
+      // dense_ref_i8 within tight fp32 accumulation tolerance.
       std::vector<float> x(R * dim);
       for (int r = 0; r < R; ++r) {
         for (int c = 0; c < ds::kEngramCols; ++c) {
@@ -723,13 +726,33 @@ void test_engram_numa_duplication() {
           for (int h = 0; h < ds::kEngramHeadDim; ++h) x[r * dim + c * ds::kEngramHeadDim + h] = bf16_round(f[h]);
         }
       }
+      std::vector<float> ref_f32(R * cols);
+      for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          float acc = 0.f;
+          for (int j = 0; j < dim; ++j)
+            acc = std::fma(x[static_cast<size_t>(r) * dim + j], static_cast<float>(codes[static_cast<size_t>(c) * dim + j]), acc);
+          ref_f32[static_cast<size_t>(r) * cols + c] = acc * scale[c];
+        }
+      }
       std::vector<double> ref(R * cols);
       k::dense_ref_i8(x.data(), codes.data(), scale.data(), R, cols, dim, ref.data());
       bool dual_ok = step->numa_dup && raw_out->done == R;
+      bool any_nz = false;
+      double err_sq = 0.0, ref_sq = 0.0;
       for (size_t i = 0; i < ref.size(); ++i) {
-        dual_ok &= (raw_out->data0[i] == static_cast<float>(ref[i]));
-        dual_ok &= (raw_out->data1[i] == static_cast<float>(ref[i]));
+        any_nz |= (ref_f32[i] != 0.f);
+        dual_ok &= (std::memcmp(&raw_out->data0[i], &ref_f32[i], sizeof(float)) == 0);
+        dual_ok &= (std::memcmp(&raw_out->data1[i], &ref_f32[i], sizeof(float)) == 0);
+        if (fmt != ds::EngramFormat::mxfp8) {
+          dual_ok &= (raw_out->data0[i] == static_cast<float>(ref[i]));
+          dual_ok &= (raw_out->data1[i] == static_cast<float>(ref[i]));
+        }
+        const double d = static_cast<double>(raw_out->data0[i]) - ref[i];
+        err_sq += d * d;
+        ref_sq += ref[i] * ref[i];
       }
+      dual_ok &= any_nz && (ref_sq > 0.0) && (std::sqrt(err_sq / ref_sq) < 2e-6);
       expect(dual_ok, std::string("TableStep Socket 1 replica async projection bit-exact for ") + ds::engram_format_name(fmt));
     }
   }
