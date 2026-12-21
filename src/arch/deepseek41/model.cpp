@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 #include <unistd.h>
 
@@ -40,6 +41,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 namespace {
@@ -105,7 +107,49 @@ void ready_hop3_peer_copies(xenithium::Fabric &fab, std::array<float *, 8> &pbuf
 namespace xenithium::arch::deepseek41 {
 
 namespace k = xenithium::kernels;
+namespace esimd = sycl::ext::intel::esimd;
 using bf16 = sycl::ext::oneapi::bfloat16;
+
+// External-linkage SYCL/ESIMD kernel tags and POD arguments for single-launch multi-layer native tree KV commit.
+template <k::CsaKvFmt FMT>
+struct DsNativeTreeWinGatherK;
+struct DsNativeTreeRowGatherK;
+
+struct NativeTreeWinLayerDesc {
+  uint8_t *dst_lat = nullptr;
+  const uint8_t *src_lat = nullptr;
+  uint16_t *dst_sc = nullptr;
+  const uint16_t *src_sc = nullptr;
+  int32_t ring_rows = 0;
+  int32_t pad = 0;
+};
+static_assert(sizeof(NativeTreeWinLayerDesc) == 40 && alignof(NativeTreeWinLayerDesc) == 8 &&
+                  std::is_trivially_copyable_v<NativeTreeWinLayerDesc>,
+              "NativeTreeWinLayerDesc host/device ABI mismatch");
+
+// Scalar-register packed path[0..63] (64 bytes, 8 uint64_t words): avoids H2D copies, local-array allocas, and llvm.fshl.
+struct NativeTreePath64 {
+  uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
+  static NativeTreePath64 pack(const int *path, int n) {
+    NativeTreePath64 p{};
+    for (int j = 0; j < n && j < k::kCsaMaxRows; ++j) {
+      const uint64_t bits = static_cast<uint64_t>(static_cast<uint8_t>(path[j])) << ((j & 7) * 8);
+      uint64_t &dst = (j < 32)
+                          ? ((j < 16) ? ((j < 8) ? p.w0 : p.w1) : ((j < 24) ? p.w2 : p.w3))
+                          : ((j < 48) ? ((j < 40) ? p.w4 : p.w5) : ((j < 56) ? p.w6 : p.w7));
+      dst |= bits;
+    }
+    return p;
+  }
+  uint32_t get(int j) const {
+    const uint64_t w = (j < 32)
+                           ? ((j < 16) ? ((j < 8) ? w0 : w1) : ((j < 24) ? w2 : w3))
+                           : ((j < 48) ? ((j < 40) ? w4 : w5) : ((j < 56) ? w6 : w7));
+    const uint32_t half = (j & 4) ? static_cast<uint32_t>(w >> 32) : static_cast<uint32_t>(w);
+    return (half >> ((j & 3) * 8)) & 0xffu;
+  }
+};
+static_assert(std::is_trivially_copyable_v<NativeTreePath64>, "NativeTreePath64 must be trivially copyable");
 
 namespace {
 
@@ -372,6 +416,125 @@ void kprof_release(const Model *m) {
     }
   }
   if (st) st->flush();
+}
+
+// Per-Model private state for single-launch ESIMD native-tree KV commit and overlapped async DSpark pre-drafting.
+struct TreeCommitState {
+  std::array<NativeTreeWinLayerDesc *, kMaxCards> win_descs{};
+  int num_layers = 0;
+  bool commit_pending = false;
+  int last_beam_depth = 0;
+  int last_linear_depth = 0;
+  bool async_from_tree = false;
+  bool async_is_beam = false;
+  int32_t async_anchor = -1;
+  int64_t async_pos = -1;
+  spark::MarkovSampleParams async_sample{};
+};
+
+std::mutex g_tree_commit_mu;
+std::unordered_map<const Model *, std::unique_ptr<TreeCommitState>> g_tree_commit_state;
+
+TreeCommitState *tree_commit_get(const Model *m) {
+  std::lock_guard<std::mutex> lk(g_tree_commit_mu);
+  const auto it = g_tree_commit_state.find(m);
+  return it != g_tree_commit_state.end() ? it->second.get() : nullptr;
+}
+
+TreeCommitState *tree_commit_get_or_init(const Model *m) {
+  std::lock_guard<std::mutex> lk(g_tree_commit_mu);
+  auto &slot = g_tree_commit_state[m];
+  if (!slot) slot = std::make_unique<TreeCommitState>();
+  return slot.get();
+}
+
+void tree_commit_release(const Model *m) {
+  std::lock_guard<std::mutex> lk(g_tree_commit_mu);
+  g_tree_commit_state.erase(m);
+}
+
+void drain_tree_commit_if_pending(const Model *m, Fabric &fab, int nc) {
+  TreeCommitState *tcs = tree_commit_get(m);
+  if (!tcs || !tcs->commit_pending) return;
+  tcs->commit_pending = false;
+  for (int c = 0; c < nc; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+}
+
+// Single-launch ESIMD gather over all owned layers [first_layer, layer_end) and n accepted tree path rows.
+// Also populates K.seg[0..11] directly on device so host seg_pin_ never races with overlapped steps.
+// Peak register budget: <= 18 GRFs (Xe2 64B GRF) / <= 26 GRFs (Xe1 32B GRF), strictly <= 48 GRFs (0 B spill).
+template <k::CsaKvFmt FMT>
+sycl::event launch_native_tree_win_gather(sycl::queue &q, const NativeTreeWinLayerDesc *descs, int num_layers,
+                                          int slot, uint32_t p0_u, NativeTreePath64 path_arg, int n, int32_t *seg) {
+  static_assert(k::kSegRec == 12 && k::kSegPos == 0 && k::kSegSlot == 4, "K.seg layout");
+  constexpr int kWg = 8;
+  constexpr uint32_t kRowBytes = static_cast<uint32_t>(k::csa_row_payload_bytes(FMT));
+  constexpr uint32_t kRowWords = kRowBytes / 4u;
+  static_assert(kRowBytes % (kWg * 4u) == 0, "CSA window row must divide cleanly across 8 ESIMD lanes");
+  constexpr int kWordsPerTid = static_cast<int>(kRowWords / kWg);
+  constexpr int kScaleWords = k::kCsaQuantScales / 2;  // 16 bf16 scales = 8 uint32 = 32 bytes
+  constexpr auto kAlign16 = esimd::properties{esimd::alignment<16>};
+  return q.parallel_for<DsNativeTreeWinGatherK<FMT>>(
+      sycl::nd_range<2>({static_cast<size_t>(num_layers), static_cast<size_t>(n) * kWg}, {1, kWg}),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int li = static_cast<int>(it.get_group(0));
+        const int j = static_cast<int>(it.get_group(1));
+        const int tid = static_cast<int>(it.get_local_id(1));
+        if (li == 0 && j == 0 && tid == 0 && seg) {
+          esimd::simd<int32_t, 8> s0(0);
+          s0[k::kSegPos] = static_cast<int32_t>(p0_u);
+          s0[k::kSegSlot] = slot;
+          esimd::block_store<int32_t, 8>(seg, s0, kAlign16);
+          const esimd::simd<int32_t, 4> s1(0);
+          esimd::block_store<int32_t, 4>(seg + 8, s1, kAlign16);
+        }
+        const NativeTreeWinLayerDesc d = descs[li];
+        if (!d.dst_lat || !d.src_lat || d.ring_rows <= 0) return;
+        const uint32_t src_r = path_arg.get(j);
+        const uint32_t rr = static_cast<uint32_t>(d.ring_rows);
+        const uint32_t dst_ring = (p0_u + static_cast<uint32_t>(j)) % rr;
+        const size_t src_idx = static_cast<size_t>(slot) * static_cast<size_t>(k::kCsaMaxRows) + static_cast<size_t>(src_r);
+        const size_t dst_idx = static_cast<size_t>(slot) * static_cast<size_t>(rr) + static_cast<size_t>(dst_ring);
+        const uint32_t *src_u32 =
+            reinterpret_cast<const uint32_t *>(d.src_lat) + src_idx * kRowWords + static_cast<size_t>(tid) * kWordsPerTid;
+        uint32_t *dst_u32 =
+            reinterpret_cast<uint32_t *>(d.dst_lat) + dst_idx * kRowWords + static_cast<size_t>(tid) * kWordsPerTid;
+        const esimd::simd<uint32_t, kWordsPerTid> v = esimd::block_load<uint32_t, kWordsPerTid>(src_u32, kAlign16);
+        esimd::block_store<uint32_t, kWordsPerTid>(dst_u32, v, kAlign16);
+        if constexpr (FMT != k::CsaKvFmt::bf16) {
+          if (tid == 0 && d.dst_sc && d.src_sc) {
+            const uint32_t *sc_src = reinterpret_cast<const uint32_t *>(d.src_sc) + src_idx * kScaleWords;
+            uint32_t *sc_dst = reinterpret_cast<uint32_t *>(d.dst_sc) + dst_idx * kScaleWords;
+            const esimd::simd<uint32_t, kScaleWords> sc = esimd::block_load<uint32_t, kScaleWords>(sc_src, kAlign16);
+            esimd::block_store<uint32_t, kScaleWords>(sc_dst, sc, kAlign16);
+          }
+        }
+      });
+}
+
+// Single-launch ESIMD row gather for non-contiguous tree_x[path[0..n-1]] -> K.x[0..n-1] before csa_index_store.
+sycl::event launch_native_tree_row_gather(sycl::queue &q, bf16 *dst, const bf16 *src, int hidden,
+                                          NativeTreePath64 path_arg, int n) {
+  constexpr int kWg = 16;
+  constexpr int kWordsPerTid = 32;  // 128 B = 64 bf16 elements per thread
+  constexpr auto kAlign16 = esimd::properties{esimd::alignment<16>};
+  const int row_words = hidden / 2;
+  const int chunks = row_words / kWordsPerTid;
+  const int padded_chunks = ((chunks + kWg - 1) / kWg) * kWg;
+  uint32_t *dst_u32 = reinterpret_cast<uint32_t *>(dst);
+  const uint32_t *src_u32 = reinterpret_cast<const uint32_t *>(src);
+  return q.parallel_for<DsNativeTreeRowGatherK>(
+      sycl::nd_range<2>({static_cast<size_t>(n), static_cast<size_t>(padded_chunks)}, {1, kWg}),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int chunk = static_cast<int>(it.get_global_id(1));
+        if (chunk >= chunks) return;
+        const int j = static_cast<int>(it.get_group(0));
+        const uint32_t src_r = path_arg.get(j);
+        const size_t off = static_cast<size_t>(chunk) * kWordsPerTid;
+        const esimd::simd<uint32_t, kWordsPerTid> v =
+            esimd::block_load<uint32_t, kWordsPerTid>(src_u32 + static_cast<size_t>(src_r) * row_words + off, kAlign16);
+        esimd::block_store<uint32_t, kWordsPerTid>(dst_u32 + static_cast<size_t>(j) * row_words + off, v, kAlign16);
+      });
 }
 
 // The CPU pool's view of a cold expert: the GGUF map through the store (MoeCpuShape::resolve).
@@ -684,6 +847,29 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
           }
         }
       }
+      if (opt.tree && cfg_.layer_end() > cfg_.first_layer) {
+        const int n_layers = cfg_.layer_end() - cfg_.first_layer;
+        std::vector<NativeTreeWinLayerDesc> hdesc(static_cast<size_t>(n_layers));
+        for (int i = 0; i < n_layers; ++i) {
+          const auto &win = K.win[static_cast<size_t>(cfg_.first_layer + i)];
+          auto &d = hdesc[static_cast<size_t>(i)];
+          d.ring_rows = win.ring_rows > 0 ? win.ring_rows : k::kCsaRing;
+          if (win.fmt == k::CsaKvFmt::bf16) {
+            d.dst_lat = reinterpret_cast<uint8_t *>(win.rows);
+            d.src_lat = reinterpret_cast<const uint8_t *>(win.step_rows);
+          } else {
+            d.dst_lat = win.qdata;
+            d.src_lat = win.step_qdata;
+            d.dst_sc = reinterpret_cast<uint16_t *>(win.qscale);
+            d.src_sc = reinterpret_cast<const uint16_t *>(win.step_qscale);
+          }
+        }
+        auto *ddesc = static_cast<NativeTreeWinLayerDesc *>(dev(hdesc.size() * sizeof(NativeTreeWinLayerDesc)));
+        q.memcpy(ddesc, hdesc.data(), hdesc.size() * sizeof(NativeTreeWinLayerDesc)).wait();
+        TreeCommitState *tcs = tree_commit_get_or_init(this);
+        tcs->win_descs[static_cast<size_t>(c)] = ddesc;
+        tcs->num_layers = n_layers;
+      }
       {
         std::vector<int32_t> ident(NS * P);
         for (size_t i = 0; i < ident.size(); ++i) ident[i] = static_cast<int32_t>(i);
@@ -953,6 +1139,12 @@ void Model::drain() {
   async_draft_pending_ = false;
   async_draft_slots_.clear();
   async_draft_depth_ = 0;
+  if (TreeCommitState *tcs = tree_commit_get(this)) {
+    tcs->async_from_tree = false;
+    tcs->async_is_beam = false;
+    tcs->commit_pending = false;
+  }
+  if (KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr) kp->dspark.async_active = false;
   if (pp_) {
     pp_->carry = {};
     pp_->preview = {};
@@ -970,6 +1162,7 @@ void Model::drain() {
 
 Model::~Model() {
   drain();  // with the CPU pools alive: a kernel still on a card may wait for a pool's answer
+  tree_commit_release(this);
   kprof_release(this);
   prefix_.reset();
   kv_tier_.reset();
@@ -1089,7 +1282,13 @@ void Model::setup_moe_cpu() {
 // The attention states need no reset: a row reads only positions <= its own, all written in this sequence (csa.hpp).
 void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
+  drain_async_draft();
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  if (TreeCommitState *tcs = tree_commit_get(this)) {
+    tcs->async_from_tree = false;
+    tcs->async_is_beam = false;
+    tcs->commit_pending = false;
+  }
   async_draft_pending_ = false;
   async_draft_slots_.clear();
   async_draft_depth_ = 0;
@@ -1234,12 +1433,14 @@ void Model::verify_window(const BatchWindow &win) {
 bool Model::beam_tree_enabled() const { return head_->spark && head_->spark->beam_tree_enabled(); }
 
 spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth, int budget) {
-  drain_async_draft();
-  if (!beam_tree_enabled() || slot < 0 || slot >= slots_ || anchor < 0 || anchor >= cfg_.vocab || depth < 1)
+  if (!beam_tree_enabled() || slot < 0 || slot >= slots_ || anchor < 0 || anchor >= cfg_.vocab || depth < 1) {
+    drain_async_draft();
     throw std::invalid_argument("DSpark: invalid beam tree draft request");
+  }
   depth = std::min({depth, draft_depth(), static_cast<int>(cap_ - pos_[slot] - 1)});
   spark::MarkovBeamTree tree{};
   if (depth <= 0) {
+    drain_async_draft();
     tree.count = 1;
     tree.ids[0] = anchor;
     tree.parent[0] = -1;
@@ -1248,14 +1449,41 @@ spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth
     NativeTreeMask::build_unchecked(tree.parent, 1, tree.mask);
     return tree;
   }
-  std::array<const k::PairWire *, 8> wires{};
-  for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
+  TreeCommitState *tcs = tree_commit_get_or_init(this);
+  tcs->last_beam_depth = depth;
+  const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
+                          ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
+                          : spark::MarkovSampleParams{};
   KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
-  const auto t_ds = std::chrono::steady_clock::now();
-  recorded_ |= head_->spark->submit(*head_, wires, pos_, &slot, &anchor, 1, depth);
-  if (!head_->spark->beam_result(tree, slot))
-    throw std::runtime_error("DSpark wire timeout" + wire_captures());
-  if (kp) kp->observe_dspark(since_ms(t_ds), depth, true);
+  bool hit = false;
+  if (async_draft_pending_ && tcs->async_from_tree && tcs->async_is_beam &&
+      async_draft_slots_.size() == 1 && async_draft_slots_[0] == slot &&
+      async_draft_depth_ == depth && tcs->async_anchor == anchor &&
+      tcs->async_pos == pos_[slot] && cur_sp.inv_temp == 0.f &&
+      tcs->async_sample.inv_temp == 0.f && cur_sp.conf_cutoff == tcs->async_sample.conf_cutoff) {
+    async_draft_pending_ = false;
+    async_draft_slots_.clear();
+    async_draft_depth_ = 0;
+    tcs->async_from_tree = false;
+    tcs->async_is_beam = false;
+    const bool ok = head_->spark->beam_result(tree, slot);
+    if (kp && kp->dspark.async_active) {
+      kp->observe_dspark(since_ms(kp->dspark.async_t0), kp->dspark.async_depth, true);
+      kp->dspark.async_active = false;
+    }
+    if (!ok) throw std::runtime_error("DSpark wire timeout" + wire_captures());
+    hit = true;
+  }
+  if (!hit) {
+    drain_async_draft();
+    std::array<const k::PairWire *, 8> wires{};
+    for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
+    const auto t_ds = std::chrono::steady_clock::now();
+    recorded_ |= head_->spark->submit(*head_, wires, pos_, &slot, &anchor, 1, depth);
+    if (!head_->spark->beam_result(tree, slot))
+      throw std::runtime_error("DSpark wire timeout" + wire_captures());
+    if (kp) kp->observe_dspark(since_ms(t_ds), depth, true);
+  }
   const int lim = std::clamp(budget, 1, spark::markov_tree_max_nodes);
   if (tree.count > lim) {
     tree.count = lim;
@@ -1264,31 +1492,53 @@ spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth
   return tree;
 }
 
-void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int n) {
-  kv_tier_prepare_write(slot, p0, n);
+void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int n, bool wait_cards, bool prepare_tier) {
+  if (prepare_tier) kv_tier_prepare_write(slot, p0, n);
   const int H = cfg_.hidden;
-  const size_t lat_row_bytes = k::csa_row_payload_bytes(kv_fmt_);
-  const size_t scale_row_bytes = k::csa_row_scale_elems(kv_fmt_) * 2;
-  seg_pin_[k::kSegPos] = static_cast<int32_t>(p0);
-  seg_pin_[k::kSegSlot] = slot;
+  const int n_layers = cfg_.layer_end() - cfg_.first_layer;
+  const NativeTreePath64 path_arg = NativeTreePath64::pack(path, n);
+  const uint32_t p0_u = static_cast<uint32_t>(p0);
+  bool contiguous = true;
+  for (int j = 0; j < n; ++j) {
+    if (path[j] != j) {
+      contiguous = false;
+      break;
+    }
+  }
+  TreeCommitState *tcs = tree_commit_get(this);
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     Card &K = *cards_[static_cast<size_t>(c)];
-    for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
-      const auto &win = K.win[static_cast<size_t>(l)];
-      const int rr = win.ring_rows > 0 ? win.ring_rows : k::kCsaRing;
-      for (int j = 0; j < n; ++j) {
-        const size_t src_idx = static_cast<size_t>(slot) * k::kCsaMaxRows + static_cast<size_t>(path[j]);
-        const size_t dst_idx = static_cast<size_t>(slot) * static_cast<size_t>(rr) + static_cast<size_t>((p0 + j) % rr);
-        if (win.fmt == k::CsaKvFmt::bf16) {
-          q.memcpy(win.rows + dst_idx * k::kCsaLat, win.step_rows + src_idx * k::kCsaLat, lat_row_bytes);
-        } else {
-          q.memcpy(win.qdata + dst_idx * lat_row_bytes, win.step_qdata + src_idx * lat_row_bytes, lat_row_bytes);
-          q.memcpy(win.qscale + dst_idx * k::kCsaQuantScales, win.step_qscale + src_idx * k::kCsaQuantScales, scale_row_bytes);
+    const NativeTreeWinLayerDesc *ddesc = (tcs && tcs->num_layers == n_layers) ? tcs->win_descs[static_cast<size_t>(c)] : nullptr;
+    if (ddesc && n_layers > 0) {
+      if (kv_fmt_ == k::CsaKvFmt::bf16) {
+        launch_native_tree_win_gather<k::CsaKvFmt::bf16>(q, ddesc, n_layers, slot, p0_u, path_arg, n, K.seg);
+      } else if (kv_fmt_ == k::CsaKvFmt::fp8) {
+        launch_native_tree_win_gather<k::CsaKvFmt::fp8>(q, ddesc, n_layers, slot, p0_u, path_arg, n, K.seg);
+      } else {
+        launch_native_tree_win_gather<k::CsaKvFmt::fp4>(q, ddesc, n_layers, slot, p0_u, path_arg, n, K.seg);
+      }
+    } else {
+      const size_t lat_row_bytes = k::csa_row_payload_bytes(kv_fmt_);
+      const size_t scale_row_bytes = k::csa_row_scale_elems(kv_fmt_) * 2;
+      seg_pin_[k::kSegPos] = static_cast<int32_t>(p0);
+      seg_pin_[k::kSegSlot] = slot;
+      for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
+        const auto &win = K.win[static_cast<size_t>(l)];
+        const int rr = win.ring_rows > 0 ? win.ring_rows : k::kCsaRing;
+        for (int j = 0; j < n; ++j) {
+          const size_t src_idx = static_cast<size_t>(slot) * k::kCsaMaxRows + static_cast<size_t>(path[j]);
+          const size_t dst_idx = static_cast<size_t>(slot) * static_cast<size_t>(rr) + static_cast<size_t>((p0 + j) % rr);
+          if (win.fmt == k::CsaKvFmt::bf16) {
+            q.memcpy(win.rows + dst_idx * k::kCsaLat, win.step_rows + src_idx * k::kCsaLat, lat_row_bytes);
+          } else {
+            q.memcpy(win.qdata + dst_idx * lat_row_bytes, win.step_qdata + src_idx * lat_row_bytes, lat_row_bytes);
+            q.memcpy(win.qscale + dst_idx * k::kCsaQuantScales, win.step_qscale + src_idx * k::kCsaQuantScales, scale_row_bytes);
+          }
         }
       }
+      q.memcpy(K.seg, seg_pin_, k::kSegRec * 4);
     }
-    q.memcpy(K.seg, seg_pin_, k::kSegRec * 4);
     k::CsaStep st;
     st.pos = K.seg;
     st.pos_bound = static_cast<int>(p0 + n);
@@ -1298,13 +1548,26 @@ void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int 
       if (!cfg_.owns(l)) continue;
       const bf16 *tx = K.tree_x[static_cast<size_t>(l)];
       if (!tx) continue;
-      for (int j = 0; j < n; ++j)
-        q.memcpy(K.x + static_cast<size_t>(j) * H, tx + static_cast<size_t>(path[j]) * H, static_cast<size_t>(H) * 2);
-      k::csa_index_store(q, sets_->csa.shape, l, n, K.x, sets_->csa.iw[static_cast<size_t>(c)][static_cast<size_t>(l)],
+      const bf16 *store_x = tx;
+      if (!contiguous) {
+        if ((H & 63) == 0) {
+          launch_native_tree_row_gather(q, K.x, tx, H, path_arg, n);
+        } else {
+          for (int j = 0; j < n; ++j)
+            q.memcpy(K.x + static_cast<size_t>(j) * H, tx + static_cast<size_t>(path[j]) * H, static_cast<size_t>(H) * 2);
+        }
+        store_x = K.x;
+      }
+      k::csa_index_store(q, sets_->csa.shape, l, n, store_x, sets_->csa.iw[static_cast<size_t>(c)][static_cast<size_t>(l)],
                          K.kv.data(), st, K.isc);
     }
   }
-  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+  if (wait_cards) {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+    if (tcs) tcs->commit_pending = false;
+  } else {
+    tree_commit_get_or_init(this)->commit_pending = true;
+  }
   if (!pp_) {
     auto &history = seq_[slot];
     for (int j = 0; j < n; ++j) history[static_cast<size_t>(p0 + j)] = history[static_cast<size_t>(p0 + path[j])];
@@ -1363,11 +1626,23 @@ void Model::accept_tree_path(int slot, const int *path, int n) {
     return;
   }
   const int64_t p0 = native_tree_pos0_;
-  if (pp_) pp_->encoder.commit_native_tree_stage(slot, p0, path, n);
-  commit_native_tree_stage(slot, p0, path, n);
+  const int64_t new_pos = p0 + n;
+  const int pending_rows = native_tree_pending_.rows;
+  native_tree_slot_ = -1;
+  native_tree_pending_ = {};
+  tree_rows_ = 0;
+  tree_fork_ = 0;
+  tree_fork2_ = 0;
+
+  if (pp_) pp_->encoder.kv_tier_prepare_write(slot, p0, n);
+  kv_tier_prepare_write(slot, p0, n);
+
+  bool has_cross_kv = false;
+  std::array<std::vector<pp2::Handoff::KvCopyRun>, pp2::ranks> runs;
   if (pp_ && pp_->handoff[0].split_layer() > pp2::split) {
     const auto cross = pp2::cross_stage_csa(cfg_, pp_->handoff[0].split_layer());
     if (!cross.kv_sources.empty()) {
+      has_cross_kv = true;
       auto resolve_page = [&](Model &m, int l, int lp, int32_t &lat_pp, int32_t &ik_pp) {
         if (m.kv_tier_ && m.kv_tier_->enabled()) {
           if (const auto *tsrc = m.kv_tier_->tier().find_source(l)) {
@@ -1389,7 +1664,6 @@ void Model::accept_tree_path(int slot, const int *path, int n) {
       const size_t lat_row_bytes = k::csa_row_payload_bytes(kv_fmt_);
       const size_t lat_s_elems = k::csa_row_scale_elems(kv_fmt_);
       const size_t ik_row_elems = k::kCsaIdxDim;
-      std::array<std::vector<pp2::Handoff::KvCopyRun>, pp2::ranks> runs;
       for (const int l : cross.kv_sources) {
         int done = 0;
         while (done < n) {
@@ -1433,18 +1707,78 @@ void Model::accept_tree_path(int slot, const int *path, int n) {
           done += run;
         }
       }
-      pp_->handoff[0].copy_kv_runs(runs);
     }
   }
-  if (head_->spark) {
-    for (int j = 1; j < n; ++j) head_->spark->accept_leaf(slot, static_cast<int>(p0 + path[j]), static_cast<int>(p0 + j));
-    if (head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
+
+  // Launch Stage 0 KV compaction first (non-blocking) so it runs concurrently with Stage 1 DSpark + KV compaction.
+  if (pp_) pp_->encoder.commit_native_tree_stage(slot, p0, path, n, /*wait_cards=*/false, /*prepare_tier=*/false);
+
+  bool launched_predraft = false;
+  try {
+    if (head_->spark) {
+      for (int j = 1; j < n; ++j)
+        head_->spark->accept_leaf(slot, static_cast<int>(p0 + path[j]), static_cast<int>(p0 + j));
+      if (head_->spark->committed(slot) > new_pos) head_->spark->reset(slot);
+
+      TreeCommitState *tcs = tree_commit_get_or_init(this);
+      const bool is_beam = beam_tree_enabled();
+      const int d_pref = is_beam ? (tcs->last_beam_depth > 0 ? tcs->last_beam_depth : draft_depth())
+                                 : (tcs->last_linear_depth > 0 ? tcs->last_linear_depth : draft_depth());
+      const int pred_depth = std::min({d_pref, draft_depth(), static_cast<int>(cap_ - new_pos - 1)});
+      const auto sp = (slot >= 0 && slot < spark::markov_max_slots)
+                          ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
+                          : spark::MarkovSampleParams{};
+      // Greedy-only overlap (inv_temp == 0): stochastic sample_pos advances in DSparkSchedule after accept_tree_path.
+      if (pred_depth > 0 && !(pp_ && pp_->carry.width > 0) && sp.inv_temp == 0.f &&
+          head_->spark->committed(slot) <= new_pos && new_pos + pred_depth <= cap_ && new_pos + pred_depth <= 1048576) {
+        const std::vector<int32_t> picks = tokens(pending_rows);
+        const int32_t pred_anchor =
+            path[n - 1] < static_cast<int>(picks.size()) ? picks[static_cast<size_t>(path[n - 1])] : -1;
+        if (pred_anchor >= 0 && pred_anchor < cfg_.vocab) {
+          drain_async_draft();
+          int64_t slot_pos[kMaxSlots]{};
+          slot_pos[slot] = new_pos;
+          std::array<const k::PairWire *, 8> wires{};
+          for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
+          KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
+          if (kp) {
+            kp->dspark.async_t0 = std::chrono::steady_clock::now();
+            kp->dspark.async_depth = pred_depth;
+            kp->dspark.async_active = true;
+          }
+          try {
+            recorded_ |= head_->spark->submit(*head_, wires, slot_pos, &slot, &pred_anchor, 1, pred_depth);
+          } catch (...) {
+            if (kp) kp->dspark.async_active = false;
+            throw;
+          }
+          async_draft_slots_ = {slot};
+          async_draft_depth_ = pred_depth;
+          async_draft_pending_ = true;
+          tcs->async_from_tree = true;
+          tcs->async_is_beam = is_beam;
+          tcs->async_anchor = pred_anchor;
+          tcs->async_pos = new_pos;
+          tcs->async_sample = sp;
+          launched_predraft = true;
+        }
+      }
+    }
+
+    commit_native_tree_stage(slot, p0, path, n, /*wait_cards=*/!launched_predraft, /*prepare_tier=*/false);
+
+    if (pp_) {
+      for (int c = 0; c < pp_->encoder.nc_; ++c) pp_->encoder.fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+      if (TreeCommitState *enc_tcs = tree_commit_get(&pp_->encoder)) enc_tcs->commit_pending = false;
+      if (has_cross_kv) pp_->handoff[0].copy_kv_runs(runs);
+    }
+  } catch (...) {
+    if (pp_) {
+      for (int c = 0; c < pp_->encoder.nc_; ++c) pp_->encoder.fab_.compute(static_cast<size_t>(c)).wait();
+      if (TreeCommitState *enc_tcs = tree_commit_get(&pp_->encoder)) enc_tcs->commit_pending = false;
+    }
+    throw;
   }
-  native_tree_slot_ = -1;
-  native_tree_pending_ = {};
-  tree_rows_ = 0;
-  tree_fork_ = 0;
-  tree_fork2_ = 0;
 }
 
 void Model::verify_tree(int slot, const int32_t *tokens, int rows, int parent, int parent2) {
@@ -1531,6 +1865,13 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   }
   prun_.reset();
   const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;  // the pool is idle between steps
+  KprofState *kp = (fab_.profiling() && !profiling_ && !part_prof_) ? kprof_get(this) : nullptr;
+  const KprofShapeKey kkey{in_prompt_, rows, seg_rows, native_tree};
+  const bool kprof_sample = kp && kp->should_sample(kkey);
+  if (kprof_sample || profiling_ || part_prof_ || hattn_ || !opt_.dump_dir.empty() ||
+      (!native_tree && kv_tier_ && kv_tier_->enabled())) {
+    drain_tree_commit_if_pending(this, fab_, nc_);
+  }
   const auto t1 = std::chrono::steady_clock::now();
   if (part_prof_) {
     prun_ = std::make_unique<PartRun>();
@@ -1539,9 +1880,6 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   if (!native_tree && kv_tier_ && kv_tier_->enabled()) {
     for (int i = 0; i < count; ++i) kv_tier_prepare_write(slot[i], pos_[slot[i]], span);
   }
-  KprofState *kp = (fab_.profiling() && !profiling_ && !part_prof_) ? kprof_get(this) : nullptr;
-  const KprofShapeKey kkey{in_prompt_, rows, seg_rows, native_tree};
-  const bool kprof_sample = kp && kp->should_sample(kkey);
   KprofRun krun;
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       (native_tree || seg_rows < StepGraphKey::widths) &&
@@ -1573,6 +1911,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   const auto t2 = std::chrono::steady_clock::now();
   if (lookahead) lookahead();
   const uint32_t wire_bits = replay ? StepGraph::finish(*this, true) : check_queues(project);
+  if (TreeCommitState *tcs = tree_commit_get(this)) tcs->commit_pending = false;
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
   for (int i = 0; i < count; ++i) pos_[slot[i]] += span;
@@ -1647,6 +1986,13 @@ void Model::run_window(const BatchWindow &win, bool project) {
   }
   prun_.reset();
   const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;
+  KprofState *kp = (fab_.profiling() && !profiling_ && !part_prof_) ? kprof_get(this) : nullptr;
+  const KprofShapeKey kkey{false, rows, seg_rows, false};
+  const bool kprof_sample = kp && kp->should_sample(kkey);
+  if (kprof_sample || profiling_ || part_prof_ || hattn_ || !opt_.dump_dir.empty() ||
+      (kv_tier_ && kv_tier_->enabled())) {
+    drain_tree_commit_if_pending(this, fab_, nc_);
+  }
   const auto t1 = std::chrono::steady_clock::now();
   if (part_prof_) {
     prun_ = std::make_unique<PartRun>();
@@ -1655,9 +2001,6 @@ void Model::run_window(const BatchWindow &win, bool project) {
   if (kv_tier_ && kv_tier_->enabled()) {
     for (const auto &seg : win.segments) kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
   }
-  KprofState *kp = (fab_.profiling() && !profiling_ && !part_prof_) ? kprof_get(this) : nullptr;
-  const KprofShapeKey kkey{false, rows, seg_rows, false};
-  const bool kprof_sample = kp && kp->should_sample(kkey);
   KprofRun krun;
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       seg_rows < StepGraphKey::widths &&
@@ -1686,6 +2029,7 @@ void Model::run_window(const BatchWindow &win, bool project) {
   }
   const auto t2 = std::chrono::steady_clock::now();
   const uint32_t wire_bits = replay ? StepGraph::finish(*this, true) : check_queues(project);
+  if (TreeCommitState *tcs = tree_commit_get(this)) tcs->commit_pending = false;
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
   win.commit_positions(pos_, slots_);
@@ -2070,6 +2414,7 @@ void Model::replay_one(int64_t need) {
   const float *logits_ptr = cfg_.owns(cfg_.layers - 1) ? head_->card(0).logits : nullptr;
   if (bucket.eager) return submit(need);
   if (bucket.key != key || bucket.logits_ptr != logits_ptr) {
+    drain_tree_commit_if_pending(this, fab_, nc_);
     recorded_ = true;
     bucket = {};
     std::vector<sx::command_graph<sx::graph_state::modifiable>> recording;
@@ -2143,19 +2488,54 @@ std::vector<int32_t> Model::draft(int32_t anchor, int depth) {
 }
 
 std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
-  drain_async_draft();
-  if (!draft_depth() || slots.empty() || slots.size() != anchors.size() || slots.size() > size_t(slots_))
+  if (!draft_depth() || slots.empty() || slots.size() != anchors.size() || slots.size() > size_t(slots_)) {
+    drain_async_draft();
     throw std::invalid_argument("DSpark: invalid draft batch or no drafter");
+  }
   uint32_t seen = 0;
   depth = std::min(depth, draft_depth());
   for (size_t i = 0; i < slots.size(); ++i) {
     const int slot = slots[i];
-    if (slot < 0 || slot >= slots_ || (seen & (1u << slot)) || anchors[i] < 0 || anchors[i] >= cfg_.vocab)
+    if (slot < 0 || slot >= slots_ || (seen & (1u << slot)) || anchors[i] < 0 || anchors[i] >= cfg_.vocab) {
+      drain_async_draft();
       throw std::invalid_argument("DSpark: invalid anchor or slot");
+    }
     seen |= 1u << slot;
     depth = std::min(depth, static_cast<int>(cap_ - pos_[slot] - 1));
   }
-  if (depth <= 0) return std::vector<DraftRow>(slots.size());
+  if (depth <= 0) {
+    drain_async_draft();
+    return std::vector<DraftRow>(slots.size());
+  }
+  if (head_->spark && slots.size() == 1) {
+    TreeCommitState *tcs = tree_commit_get_or_init(this);
+    tcs->last_linear_depth = depth;
+    const int slot = slots[0];
+    const auto cur_sp = (slot >= 0 && slot < spark::markov_max_slots)
+                            ? spark::active_slot_sample_params()[static_cast<size_t>(slot)]
+                            : spark::MarkovSampleParams{};
+    if (async_draft_pending_ && tcs->async_from_tree && !tcs->async_is_beam &&
+        async_draft_slots_ == slots && async_draft_depth_ == depth &&
+        tcs->async_anchor == anchors[0] && tcs->async_pos == pos_[slot] &&
+        cur_sp.inv_temp == 0.f && tcs->async_sample.inv_temp == 0.f &&
+        cur_sp.conf_cutoff == tcs->async_sample.conf_cutoff) {
+      async_draft_pending_ = false;
+      async_draft_slots_.clear();
+      async_draft_depth_ = 0;
+      tcs->async_from_tree = false;
+      tcs->async_is_beam = false;
+      std::vector<DraftRow> result(1);
+      KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
+      const bool ok = head_->spark->result(result.data(), slots.data(), 1, depth);
+      if (kp && kp->dspark.async_active) {
+        kp->observe_dspark(since_ms(kp->dspark.async_t0), kp->dspark.async_depth, false);
+        kp->dspark.async_active = false;
+      }
+      if (!ok) throw std::runtime_error("DSpark wire timeout" + wire_captures());
+      return result;
+    }
+  }
+  drain_async_draft();
   if (head_->spark) {
     if (pp_) {
       auto cached = pp_->carry.take_drafts(slots, anchors, depth, pos_);
@@ -2202,17 +2582,28 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
 void Model::drain_async_draft() {
   if (!async_draft_pending_) return;
   async_draft_pending_ = false;
+  TreeCommitState *tcs = tree_commit_get(this);
+  const bool is_beam = tcs && tcs->async_is_beam;
+  if (tcs) {
+    tcs->async_from_tree = false;
+    tcs->async_is_beam = false;
+  }
   if (!head_ || !head_->spark) {
     async_draft_slots_.clear();
     async_draft_depth_ = 0;
     return;
   }
   KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
-  std::vector<DraftRow> discard(async_draft_slots_.size());
-  (void)head_->spark->result(discard.data(), async_draft_slots_.data(),
-                             static_cast<int>(async_draft_slots_.size()), async_draft_depth_);
+  if (is_beam && !async_draft_slots_.empty()) {
+    spark::MarkovBeamTree discard{};
+    (void)head_->spark->beam_result(discard, async_draft_slots_[0]);
+  } else {
+    std::vector<DraftRow> discard(async_draft_slots_.size());
+    (void)head_->spark->result(discard.data(), async_draft_slots_.data(),
+                               static_cast<int>(async_draft_slots_.size()), async_draft_depth_);
+  }
   if (kp && kp->dspark.async_active) {
-    kp->observe_dspark(since_ms(kp->dspark.async_t0), kp->dspark.async_depth, false);
+    kp->observe_dspark(since_ms(kp->dspark.async_t0), kp->dspark.async_depth, is_beam);
     kp->dspark.async_active = false;
   }
   async_draft_slots_.clear();
@@ -2253,7 +2644,16 @@ void Model::submit_draft_async(const std::vector<int> &slots, const std::vector<
     kp->dspark.async_depth = depth;
     kp->dspark.async_active = true;
   }
-  recorded_ |= head_->spark->submit(*head_, wires, slot_pos, slots.data(), anchors.data(), count, depth);
+  try {
+    recorded_ |= head_->spark->submit(*head_, wires, slot_pos, slots.data(), anchors.data(), count, depth);
+  } catch (...) {
+    if (kp) kp->dspark.async_active = false;
+    throw;
+  }
+  if (TreeCommitState *tcs = tree_commit_get(this)) {
+    tcs->async_from_tree = false;
+    tcs->async_is_beam = false;
+  }
   async_draft_slots_ = slots;
   async_draft_depth_ = depth;
   async_draft_pending_ = true;
@@ -2261,7 +2661,15 @@ void Model::submit_draft_async(const std::vector<int> &slots, const std::vector<
 
 std::vector<DraftRow> Model::take_draft_async(const std::vector<int> &slots, int depth) {
   if (!async_draft_pending_) return {};
+  if (TreeCommitState *tcs = tree_commit_get(this); tcs && tcs->async_is_beam) {
+    drain_async_draft();
+    return {};
+  }
   async_draft_pending_ = false;
+  if (TreeCommitState *tcs = tree_commit_get(this)) {
+    tcs->async_from_tree = false;
+    tcs->async_is_beam = false;
+  }
   if (!head_ || !head_->spark) {
     async_draft_slots_.clear();
     async_draft_depth_ = 0;
@@ -2284,6 +2692,8 @@ std::vector<DraftRow> Model::take_draft_async(const std::vector<int> &slots, int
 }
 
 void Model::discard_suffix(int rows, int slot) {
+  drain_async_draft();
+  drain_tree_commit_if_pending(this, fab_, nc_);
   const int max_discard = draft_depth()
                               ? std::max(draft_depth() + 1 + (tree_enabled() ? 2 : 0),
                                          tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0)
