@@ -8,7 +8,7 @@
 //      bytes in place (dn_stride = 9 blocks), rows 1, 4 and 32, act_clamp 10.
 //   3. moe_iq_ref against a plain computation (full fp32 matrices from whole GGUF rows, double sums, the same bf16
 //      rounding points): rel L2 and max-norm relative difference <= 1e-6.
-// The layout and packed IQ1_S tests always run. The remaining checks need external data.
+// The layout, packed IQ1_S and grouped decode tests always run. The remaining checks need external data.
 // --golden-moe: moe_iq_ref against llama.cpp (a golden dump of all layers): for layers 0, 10, 23, 39 and
 //   the 32 golden tokens, sum over the 6 golden experts of w x moe_iq_ref(x) (x = ffn_norm-L, ids = ffn_moe_topk-L,
 //   w = ffn_moe_weights_scaled-L) vs ffn_moe_out-L: rel L2 <= 2e-2 (llama.cpp rounds the activations to Q8_K). Experts:
@@ -21,10 +21,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "../src/kernels/moe/iq_decode_pass.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
 
 namespace k = xenithium::kernels;
@@ -52,6 +54,32 @@ const int kGateRef[2][2] = {{0, 64}, {1152, 1216}}, kUpRef[1][2] = {{0, 64}}, kD
 // copied middle block add exact zeros). The expected difference is 0. 1e-6 leaves room for a 1-ulp fp32 flip of y.
 constexpr double kPlainBound = 1e-6;
 
+// Signed dot operands for one 32-value group. The synthetic blocks all have fp16 d = 0.5.
+float decode_group(k::IqType t, const uint8_t *raw, int g, int8_t *w) {
+  if (t == k::IqType::iq1_s) {
+    uint16_t qh;
+    std::memcpy(&qh, raw + 34 + 2 * g, 2);
+    const uint32_t bias = k::iqk::iq1s_bias(uint32_t{qh});
+    for (int l = 0; l < 4; ++l) {
+      const uint16_t index = k::iqk::iq1s_index<uint16_t>(raw[2 + 4 * g + l], qh, 3 * l);
+      uint32_t packed[2];
+      k::iqk::iq1s_unpack(k::iq::iq1s_grid_gpu[index], bias, packed[0], packed[1]);
+      std::memcpy(w + 8 * l, packed, 8);
+    }
+    return (2 * ((qh >> 12) & 7) + 1) * (0.125f * 0.5f);
+  }
+  const uint8_t *q = raw + 2 + 8 * g;
+  uint32_t aux;
+  std::memcpy(&aux, q + 4, 4);
+  for (int l = 0; l < 4; ++l) {
+    const uint64_t grid = k::iq::iq2xxs_grid[q[l]];
+    const unsigned s = (aux >> (7 * l)) & 127u;
+    const unsigned signs = s | (__builtin_parity(s) << 7);
+    for (int j = 0; j < 8; ++j) w[8 * l + j] = ((signs >> j) & 1u ? -1 : 1) * int((grid >> (8 * j)) & 255);
+  }
+  return (0.5f + (aux >> 28)) * (0.25f * 0.5f);
+}
+
 // Compare the packed GPU grid and arithmetic against the llama.cpp scalar
 // decoder (iq_dequant_row, signed byte grid). Cover every index with each
 // scale and delta sign. Permute index bits so adjacent lanes have distinct qh.
@@ -70,15 +98,9 @@ void check_iq1s() {
           qh |= (index >> 8) << (3 * l);
         }
         std::memcpy(raw + 34 + 2 * g, &qh, 2);
-        const float scale = (2 * ((qh >> 12) & 7) + 1) * (0.125f * 0.5f);
-        const uint32_t bias = k::iqk::iq1s_bias(uint32_t{qh});
-        for (int l = 0; l < 4; ++l) {
-          const uint16_t index = k::iqk::iq1s_index<uint16_t>(raw[2 + 4 * g + l], qh, 3 * l);
-          uint32_t packed[2];
-          k::iqk::iq1s_unpack(k::iq::iq1s_grid_gpu[index], bias, packed[0], packed[1]);
-          for (int j = 0; j < 8; ++j)
-            actual[32 * g + 8 * l + j] = scale * static_cast<int8_t>(packed[j / 4] >> (8 * (j % 4)));
-        }
+        int8_t w[32];
+        const float scale = decode_group(k::IqType::iq1_s, raw, g, w);
+        for (int j = 0; j < 32; ++j) actual[32 * g + j] = scale * w[j];
       }
       k::iq_dequant_row(k::IqType::iq1_s, raw, ref, 256);
       bad += std::memcmp(actual, ref, sizeof ref) != 0;
@@ -128,10 +150,106 @@ float bf16_round(float f) {
 
 const char *type_name(k::IqType t) {
   switch (t) {
+    case k::IqType::iq1_s: return "iq1_s";
     case k::IqType::iq2_xxs: return "iq2_xxs";
     case k::IqType::iq2_xs: return "iq2_xs";
     case k::IqType::iq1_m: return "iq1_m";
     default: return "?";
+  }
+}
+
+// One tile of gate, up or down. Compare the grouped signed dots to scalar
+// dequantisation per token. Dyadic scales and double sums make this exact.
+void check_decode_tile(const k::IqBlobLayout &l, const char *name, int card, std::mt19937 &rng) {
+  constexpr int cols = 16;
+  const bool down = card >= 0;
+  const auto t = down ? l.dn : l.gu;
+  const int K = down ? l.dn_k() : l.hidden, stride = down ? l.dn_row_bytes() : l.gu_row_bytes();
+  const int first = down ? l.h_off(card) : 0, width = down ? l.inter_c() : K;
+  const int bs = k::iq_block_bytes(t);
+  std::vector<uint8_t> raw(cols * stride);
+  for (auto &byte : raw) byte = static_cast<uint8_t>(rng());
+  for (int b = 0; b < cols * stride; b += bs) raw[b] = 0, raw[b + 1] = 0x38;
+  std::vector<int8_t> a(kXRows * K, 0);
+  for (int r = 0; r < kXRows; ++r)
+    for (int j = first; j < first + width; ++j) a[r * K + j] = static_cast<int>(rng() % 255) - 127;
+  auto scale = [](int r, int g) { return ((7 * r + g) % 13 + 1) / 32.; };
+  double ref[kXRows][cols] = {};
+  std::vector<float> weights(K), d(cols * K / 32);
+  std::vector<int8_t> packed(cols * K);
+  for (int c = 0; c < cols; ++c) {
+    k::iq_dequant_row(t, raw.data() + c * stride, weights.data(), K);
+    for (int r = 0; r < kXRows; ++r)
+      for (int j = first; j < first + width; ++j) ref[r][c] += weights[j] * a[r * K + j] * scale(r, j / 32);
+    for (int g = 0; g < K / 32; ++g) {
+      int8_t w[32];
+      d[g * cols + c] = decode_group(t, raw.data() + c * stride + g / 8 * bs, g % 8, w);
+      for (int word = 0; word < 8; ++word) {
+        const int off = g / 8 * 256 * cols + 4 * k::iqk::iq_dpas_index(c, g % 8, word);
+        std::memcpy(packed.data() + off, w + 4 * word, 4);
+      }
+    }
+  }
+
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 32}) {
+    const uint32_t all = UINT32_MAX >> (32 - rows);
+    // One expert shared by every row, one sparse expert, and a singleton.
+    for (uint32_t mask : {all, all & 0xa52b6d95u, 1u << (rows - 1)}) {
+      std::vector<int> expected;
+      for (int r = 0; r < rows; ++r)
+        if (mask & (1u << r)) expected.push_back(r);
+      const int n = static_cast<int>(expected.size());
+      uint32_t mm = mask;
+      int p0 = 0, passes = 0;
+      bool ok = true;
+      auto pass = [&]<int MR>() {
+        int idx[MR];
+        k::iqk::iq_next_rows(mm, idx);
+        for (int m = 0; m < MR; ++m)
+          if (idx[m] != expected[std::min(p0 + m, n - 1)]) return false;
+        for (int c = 0; c < cols; ++c) {
+          double sum[MR] = {};
+          for (int g = 0; g < K / 32; ++g) {
+            // DPAS B has eight rows of 16 dwords, four signed bytes per dword.
+            for (int m = 0; m < MR; ++m) {
+              int dot = 0;
+              for (int j = 0; j < 32; ++j)
+                dot += packed[4 * ((g * 8 + j / 4) * cols + c) + j % 4] * a[idx[m] * K + g * 32 + j];
+              sum[m] += dot * (d[g * cols + c] * scale(idx[m], g));
+            }
+          }
+          for (int m = 0; m < MR && p0 + m < n; ++m)
+            if (sum[m] != ref[expected[p0 + m]][c]) return false;
+        }
+        p0 += MR;
+        ++passes;
+        return true;
+      };
+      while (ok && p0 < n) {
+        switch (k::iqk::iq_decode_width(n - p0)) {
+          case 1: ok = pass.operator()<1>(); break;
+          case 2: ok = pass.operator()<2>(); break;
+          case 4: ok = pass.operator()<4>(); break;
+          case 8: ok = pass.operator()<8>(); break;
+          default: ok = false;
+        }
+      }
+      CHECK(ok && !mm && passes == (n + 7) / 8, "TP%d NB%d %s %s card %d rows %d mask %08x", l.cards, l.dn_nb(), type_name(t), name, card, rows, mask);
+    }
+  }
+}
+
+void check_decode() {
+  std::mt19937 rng(1234);
+  for (const auto t : {k::IqType::iq1_s, k::IqType::iq2_xxs}) {
+    for (int cards : {4, 8}) {
+      const auto l = k::iq_tp_layout(H, I, cards, t, t);
+      check_decode_tile(l, "gate", -1, rng);
+      check_decode_tile(l, "up", -1, rng);
+      for (int card = 0; card < cards; ++card) check_decode_tile(l, "down", card, rng);
+      if (cards == 8) check_decode_tile(k::iq_tp_layout(H, 2048, cards, t, t), "down", 0, rng);
+      std::printf("TP%d %s grouped gate/up/down vs scalar, R=1..8,16,24,32\n", cards, type_name(t));
+    }
   }
 }
 
@@ -407,6 +525,7 @@ int run_golden_moe() {
 int main(int argc, char **argv) {
   if (argc > 1 && std::string(argv[1]) == "--golden-moe") return run_golden_moe();
   check_iq1s();
+  check_decode();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
   {
     const auto m = k::iq_tp_layout(H, I, 2, k::IqType::iq1_m, k::IqType::iq1_m);
