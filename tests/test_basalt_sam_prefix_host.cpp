@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "xenithium/arch/deepseek41/prefix_cache.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/arch/deepseek41/serve.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/prefix_anchor.hpp"
@@ -2429,6 +2431,271 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
   }
 }
 
+// =====================================================================================================================
+// Part I: P12-B 16K Multi-Chunk PromptSkipPlan + Prefix CoW Snapshot Hit Regression Guard
+// =====================================================================================================================
+
+void test_p12b_16k_prefix_skip_and_cow_hit() {
+  struct Prefix16kPromptSkipModel {
+    static constexpr int kSlots = 1;
+    static constexpr int64_t kCap = 32768;
+    static constexpr int kGroupRows = 4096;
+    static constexpr int kRowsCap = 32;
+    static constexpr int kLayers = 40;
+    static constexpr int kLastKv = 20;
+    static constexpr int kWin = 128;
+
+    FakeDs41Config cfg{kVocab};
+    d::Ds41KvPool pool{kSlots, kCap, true, true, true};
+    bool cap_skip_for_prefix = true;
+
+    struct SnapRec {
+      bool used = false;
+      int64_t pos = 0;
+      uint64_t h = kSeed;
+      std::vector<int32_t> seq;
+    };
+    std::vector<SnapRec> snaps;
+    int snap_cap = 16;
+
+    int64_t pos[kSlots] = {};
+    int64_t prompt_end[kSlots] = {};
+    bool prompt_skipped[kSlots] = {};
+    uint64_t h[kSlots] = {};
+    std::vector<int32_t> seq[kSlots];
+    bool begun[kSlots] = {};
+    std::vector<int32_t> last_picks;
+
+    int total_prefill_rows = 0;
+    int snap_saves = 0, snap_restores = 0, snap_refused_skipped = 0;
+    int64_t upper_full_rows = 0, upper_kept_rows = 0;
+    int errors = 0;
+
+    int slots() const { return kSlots; }
+    int64_t capacity() const { return kCap; }
+    const FakeDs41Config &config() const { return cfg; }
+    int step_rows_cap() const { return kRowsCap; }
+    int prompt_group_rows() const { return kGroupRows; }
+
+    void begin_sequence(int slot) {
+      pos[slot] = 0;
+      prompt_end[slot] = 0;
+      prompt_skipped[slot] = false;
+      h[slot] = kSeed;
+      seq[slot].clear();
+      begun[slot] = true;
+    }
+
+    void note_prompt(int slot, int64_t total, int64_t restored) {
+      (void)restored;
+      if (slot < 0 || slot >= kSlots) return;
+      const int64_t end = total > 0 ? std::min(total, kCap) : 0;
+      prompt_end[slot] = (end > pos[slot]) ? end : 0;
+      prompt_skipped[slot] = false;
+    }
+
+    void prompt(const int32_t *t, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
+      if (slot < 0 || slot >= kSlots || !begun[slot] || n < 1 || pos[slot] + n > kCap) ++errors;
+      if (pool.held_tokens(slot) < pos[slot] + n) ++errors;
+      const int64_t pos0 = pos[slot];
+      const int64_t noted_end = prompt_end[slot] > pos0 ? prompt_end[slot] : 0;
+      const bool keep_prefix = cap_skip_for_prefix && snap_capacity() > 0;
+      const int64_t skip_end = keep_prefix ? (pos0 + n) : std::max(pos0 + n, noted_end);
+      const d::PromptSkipPlan skip =
+          d::PromptSkipPlan::make(kLayers, kLastKv, kWin, skip_end, all_heads, true, 0);
+      for (int l = kLastKv + 1; l < kLayers; ++l) {
+        upper_full_rows += n;
+        upper_kept_rows += n - skip.out_row0(l, pos0, n);
+      }
+      total_prefill_rows += n;
+      for (int r = 0; r < n; ++r) {
+        seq[slot].push_back(t[r]);
+        h[slot] = mix_h(h[slot], t[r]);
+      }
+      last_picks = {pick_from(h[slot])};
+      pos[slot] += n;
+      if (skip.active && pos[slot] < skip_end) prompt_skipped[slot] = true;
+      else if (pos[slot] >= skip_end) prompt_skipped[slot] = false;
+      if (prompt_end[slot] > 0 && pos[slot] >= prompt_end[slot]) {
+        prompt_end[slot] = 0;
+        prompt_skipped[slot] = false;
+      }
+      if (each) each(n - 1, 1);
+    }
+
+    void step(const int32_t *t, int rows, int slot) {
+      if (slot < 0 || slot >= kSlots || !begun[slot] || rows < 1 || rows > kRowsCap || pos[slot] + rows > kCap) ++errors;
+      if (pool.held_tokens(slot) < pos[slot] + rows) ++errors;
+      last_picks.assign(static_cast<size_t>(rows), 0);
+      for (int r = 0; r < rows; ++r) {
+        seq[slot].push_back(t[r]);
+        h[slot] = mix_h(h[slot], t[r]);
+        last_picks[static_cast<size_t>(r)] = pick_from(h[slot]);
+      }
+      pos[slot] += rows;
+    }
+
+    void step_slots(const int *slot, const int32_t *t, int n) {
+      if (n == 1) {
+        step(t, 1, slot[0]);
+        return;
+      }
+      ++errors;
+    }
+
+    std::vector<int32_t> tokens(int rows) {
+      return std::vector<int32_t>(last_picks.begin(), last_picks.begin() + rows);
+    }
+
+    void logits(int rows, std::vector<float> &out) {
+      out.assign(static_cast<size_t>(rows) * kVocab, 0.0f);
+      for (int r = 0; r < rows; ++r) out[static_cast<size_t>(r) * kVocab + last_picks[static_cast<size_t>(r)]] = kTopLogit;
+    }
+
+    int64_t kv_pool_tokens() const { return pool.pool_tokens(); }
+    int64_t kv_free_tokens() const { return pool.free_tokens(); }
+    bool kv_reserve(int slot, int64_t tokens) { return pool.reserve(slot, tokens); }
+    void kv_release(int slot) { pool.release(slot); }
+    void kv_trim(int slot, int64_t tokens) { pool.trim(slot, tokens); }
+    int64_t kv_held_tokens(int slot) const { return pool.held_tokens(slot); }
+    bool kv_fork_shares() const { return pool.shared(); }
+
+    int snap_capacity() const { return snap_cap; }
+    uint64_t snap_host_bytes() const { return 8 * 1024 * 1024; }
+    int snap_save(int slot) {
+      if (prompt_skipped[slot]) {
+        ++snap_refused_skipped;
+        return -2;
+      }
+      int id = -1;
+      for (size_t i = 0; i < snaps.size() && id < 0; ++i)
+        if (!snaps[i].used) id = static_cast<int>(i);
+      if (id < 0) {
+        if (static_cast<int>(snaps.size()) >= snap_cap) return -1;
+        snaps.emplace_back();
+        id = static_cast<int>(snaps.size()) - 1;
+      }
+      auto &rec = snaps[static_cast<size_t>(id)];
+      rec.used = true;
+      rec.pos = pos[slot];
+      rec.h = h[slot];
+      rec.seq = seq[slot];
+      ++snap_saves;
+      return id;
+    }
+    void snap_free(int id) { snaps[static_cast<size_t>(id)].used = false; }
+    void snap_restore(int slot, int id) {
+      const auto &rec = snaps[static_cast<size_t>(id)];
+      pos[slot] = rec.pos;
+      prompt_end[slot] = 0;
+      prompt_skipped[slot] = false;
+      h[slot] = rec.h;
+      seq[slot] = rec.seq;
+      begun[slot] = true;
+      ++snap_restores;
+    }
+    void snap_fork(int dst, int src, int id) {
+      const auto &rec = snaps[static_cast<size_t>(id)];
+      if (!pool.share(dst, src, rec.pos)) ++errors;
+      pos[dst] = rec.pos;
+      prompt_end[dst] = 0;
+      prompt_skipped[dst] = false;
+      h[dst] = rec.h;
+      seq[dst] = rec.seq;
+      begun[dst] = true;
+    }
+    bool snap_live(int slot) const { return pos[slot] > 0 && !prompt_skipped[slot]; }
+    void resume_sequence(int slot) { begun[slot] = true; }
+  };
+
+  // Exact 16,235-token prompt shape from prefill_v6p9_tp8_int8_pf_prefix_16k (4096 + 4096 + 4096 + 3947).
+  std::vector<int32_t> prompt_16k(16235);
+  for (size_t i = 0; i < prompt_16k.size(); ++i) prompt_16k[i] = static_cast<int32_t>(1 + (i * 131 + 17) % (kVocab - 1));
+  const auto ref_16k = hash_reference(prompt_16k, 16);
+
+  // 1. Pre-fix reproduction: uncapped multi-chunk skip refuses all 3 interior snapshots -> warm cached=0.
+  {
+    Prefix16kPromptSkipModel fm;
+    fm.cap_skip_for_prefix = false;
+    d::StepAdapter<Prefix16kPromptSkipModel> adapter(fm, 4096, {}, d::kPrefixAlign);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = true;
+    bc.prefix_min_tokens = 1024;
+    bc.prefix_mark_min = 1024;
+    bc.lookup = 0;
+    core::BatchEngine eng(adapter, bc);
+    Collect col;
+    eng.start(&col);
+    core::SamplingParams sp;
+    sp.max_tokens = 16;
+    sp.temperature = 0.0f;
+    eng.submit(1, prompt_16k, sp);
+    const bool ok1 = col.wait_finished(1);
+    const int cold_rows = fm.total_prefill_rows;
+    eng.submit(2, prompt_16k, sp);
+    const bool ok2 = col.wait_finished(2);
+    const int warm_rows = fm.total_prefill_rows - cold_rows;
+    const auto st = eng.stats();
+    eng.stop();
+    expect(ok1 && ok2 && fm.snap_refused_skipped == 3 && fm.snap_saves == 0 && st.prefix_hits == 0 && warm_rows == 16235,
+           "P12-B repro: uncapped multi-chunk PromptSkipPlan refuses 4K/8K/12K snapshots and yields warm cached=0");
+  }
+
+  // 2. Post-fix verification: capping skip_end at each call boundary saves 4K/8K/12K exact snapshots,
+  //    keeps >65% intra-chunk upper-layer skip, hits cached=12288 on warm 16K, and hits 8192 on shared turns.
+  {
+    Prefix16kPromptSkipModel fm;
+    fm.cap_skip_for_prefix = true;
+    d::StepAdapter<Prefix16kPromptSkipModel> adapter(fm, 4096, {}, d::kPrefixAlign);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = true;
+    bc.prefix_min_tokens = 1024;
+    bc.prefix_mark_min = 1024;
+    bc.lookup = 0;
+    core::BatchEngine eng(adapter, bc);
+    Collect col;
+    eng.start(&col);
+    core::SamplingParams sp;
+    sp.max_tokens = 16;
+    sp.temperature = 0.0f;
+
+    eng.submit(1, prompt_16k, sp);
+    const bool ok1 = col.wait_finished(1);
+    const int cold_rows = fm.total_prefill_rows;
+    const uint64_t hits_after_1 = eng.stats().prefix_hits;
+    const double skip_pct =
+        fm.upper_full_rows > 0 ? 100.0 * (1.0 - static_cast<double>(fm.upper_kept_rows) / static_cast<double>(fm.upper_full_rows)) : 0.0;
+
+    eng.submit(2, prompt_16k, sp);
+    const bool ok2 = col.wait_finished(2);
+    const int warm_rows = fm.total_prefill_rows - cold_rows;
+    const uint64_t hits_after_2 = eng.stats().prefix_hits;
+
+    // Sibling prompt diverging right after 8,192 tokens -> must hit the 8,192 snapshot.
+    std::vector<int32_t> prompt_div8k = prompt_16k;
+    prompt_div8k.resize(9000);
+    for (size_t i = 8192; i < prompt_div8k.size(); ++i) prompt_div8k[i] = static_cast<int32_t>(1 + ((i * 73 + 9) % (kVocab - 1)));
+    const auto ref_div8k = hash_reference(prompt_div8k, 16);
+    const int rows_before_3 = fm.total_prefill_rows;
+    eng.submit(3, prompt_div8k, sp);
+    const bool ok3 = col.wait_finished(3);
+    const int div8k_rows = fm.total_prefill_rows - rows_before_3;
+    const uint64_t hits_after_3 = eng.stats().prefix_hits;
+    eng.stop();
+
+    expect(ok1 && ok2 && ok3 && fm.errors == 0 && fm.snap_refused_skipped == 0 && fm.snap_saves == 3 && skip_pct > 65.0 &&
+               hits_after_1 == 0 && col.toks[1] == ref_16k && (hits_after_2 - hits_after_1) == 12288 && warm_rows == 3947 &&
+               col.toks[2] == ref_16k && fm.snap_restores >= 2 && (hits_after_3 - hits_after_2) == 8192 &&
+               div8k_rows == (9000 - 8192) && col.toks[3] == ref_div8k,
+           "P12-B fix: 16K warm prefix hits cached=12288 (3947 rows, bit-exact), 8K sibling hits cached=8192, intra-chunk skip=" +
+               std::to_string(static_cast<int>(skip_pct)) + "%");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2448,6 +2715,7 @@ int main() {
   test_p7a_ram_rest_and_token_recycling();
   test_p9_b1_nopad_and_draftless_lookup();
   test_p10d_draftless_lookup_graph_and_16k_guard();
+  test_p12b_16k_prefix_skip_and_cow_hit();
 
   std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

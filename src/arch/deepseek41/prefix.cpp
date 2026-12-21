@@ -524,7 +524,7 @@ int Model::snap_save(int slot) {
   int enc_id = -1;
   if (pp_) {
     enc_id = pp_->encoder.snap_save(slot);
-    if (enc_id < 0) return -1;
+    if (enc_id < 0) return enc_id;
   }
   PrefixCache::SnapRec &rec = prefix_->snaps[static_cast<size_t>(id)];
   rec.pos = pos_[slot];
