@@ -24,7 +24,8 @@ constexpr size_t kAutoStreamBytes = 2ull << 20;  // stream single-use >= 2 MiB d
 // so single-use decode matrices do not evict hot activations, KV windows, or FP32 logits from the 24 MiB L2.
 constexpr auto kStreamL1L2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
                                                esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
-// The 1-8-row shapes (kernels/rows.hpp) take DenseWeights:l2 (or auto-stream >= 2 MiB); 9+ rows load through L2.
+// The 1-8-row shapes take DenseWeights::l2 or auto-stream at 2 MiB.
+// The 16-row C form has a separate opt-in for single-use CSA projections.
 constexpr int kStreamMaxShape = 8;
 
 // Exact int8 -> bf16 widening in two 128-element halves to halve live FP32 GRF pressure (8 GRFs vs 16 GRFs).
@@ -292,9 +293,9 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
 // rows per call (rows >= live read 0 and are not stored). A row's sum is the same chain over the same operands in the
 // same k order as in its 8-row launch, the parts summed in part order: the same bits. The halves / quarters form above
 // loads and widens the tile once per half or quarter.
-template <DenseKind KIND, int KS, int R>
+template <DenseKind KIND, int KS, int R, bool STREAM>
 class DenseC;
-template <DenseKind KIND, int KS, int R>
+template <DenseKind KIND, int KS, int R, bool STREAM = false>
 sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeights &dw, float *yout) {
   static_assert(R == 16 || R == 32 || R == 64, "dense C form: 16, 32 or 64 rows");
   // 64 rows = eight 8-row chains on each widened call (one weight read for the step),
@@ -304,7 +305,7 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
   const float *scale = dw.scale;
   constexpr int NCH = R / 8;
   return q.submit([&](sycl::handler &h) {
-    h.parallel_for<DenseC<KIND, KS, R>>(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    h.parallel_for<DenseC<KIND, KS, R, STREAM>>(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
       if constexpr (KS > 1) esimd::slm_init<KS * (R > 32 ? 32 : R) * kW * sizeof(float)>();
       const int t = static_cast<int>(it.get_group(0)), part = static_cast<int>(it.get_local_id(0));
       const auto *x16 = reinterpret_cast<const uint16_t *>(xin);
@@ -312,7 +313,7 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
       esimd::simd<float, 8 * kW> c0(0.f), c1(0.f), c2(0.f), c3(0.f), c4(0.f), c5(0.f), c6(0.f), c7(0.f);
       constexpr int kLR = R > 32 ? 32 : R;  // rows of one 2D A load
       auto call = [&](size_t elem, int k0) SYCL_ESIMD_FUNCTION {
-        const esimd::simd<bf16, kCallElems> b = load_call<KIND>(w, elem);
+        const esimd::simd<bf16, kCallElems> b = load_call<KIND, STREAM>(w, elem);
         {
           esimd::simd<uint16_t, kLR * kKCall> u = esimd::load_2d<uint16_t, kKCall, kLR>(x16, k * 2 - 1, live - 1, k * 2 - 1, k0, 0);
           esimd::simd<bf16, kLR * kKCall> at = u.template bit_cast_view<bf16>().read();
@@ -333,7 +334,7 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
         }
       };
       for (int g = g0; g < g1; ++g) {
-        if (g + 1 < g1) {  // the next group's weight tiles into L1 / L2 (as launch())
+        if (!STREAM && g + 1 < g1) {  // Cached prefetch would put the streamed weights back in L2.
           constexpr int kEB = KIND == DenseKind::bf16 ? 2 : 1, kBytes = kDenseCalls * kCallElems * kEB;
           const uint8_t *nb = static_cast<const uint8_t *>(w) + ((static_cast<size_t>(g) + 1) * tiles + t) * (kDenseCalls * kCallElems) * kEB;
 #pragma unroll
@@ -544,6 +545,15 @@ sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
     int ks = ksplit <= 0 ? dense_auto_ksplit(w.n, w.k) : ksplit;
     ks = std::max(1, std::min({ks, 32, std::max(1, w.k / kGroup)}));
     if (ks <= 16) {
+      // DeepSeek TP8/TP4 Wa, Wqb, Wob. Both chains share each widened tile
+      // in registers. Stream only the explicitly marked, aligned W8 loads.
+      // Match the existing split so custom partitions keep their sum order.
+      if (rows == 16 && w.kind == DenseKind::i8 && w.l2 == DenseL2::stream && reinterpret_cast<uintptr_t>(w.w) % 16 == 0) {
+        if (ks == 16 && w.n == 1792 && w.k == 5120) return launch_c<DenseKind::i8, 16, 16, true>(q, rows, x, w, y);
+        if (ks == 2 && w.n == 8192 && w.k == 1280) return launch_c<DenseKind::i8, 2, 16, true>(q, rows, x, w, y);
+        if (ks == 4 && ((w.n == 4096 && w.k == 1280) || (w.n == 5120 && (w.k == 1024 || w.k == 2048))))
+          return launch_c<DenseKind::i8, 4, 16, true>(q, rows, x, w, y);
+      }
       if (w.kind == DenseKind::i8) return sh == 16 ? dispatch_c<DenseKind::i8, 16>(q, rows, x, w, y, ks) : dispatch_c<DenseKind::i8, 32>(q, rows, x, w, y, ks);
       return sh == 16 ? dispatch_c<DenseKind::bf16, 16>(q, rows, x, w, y, ks) : dispatch_c<DenseKind::bf16, 32>(q, rows, x, w, y, ks);
     }

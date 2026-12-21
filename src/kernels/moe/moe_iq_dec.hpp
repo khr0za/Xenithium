@@ -58,15 +58,17 @@ using bf16 = moe_bf16;
 
 constexpr int kQK = 256;  // weights of one super-block
 
-// N dwords from a 4-byte aligned address, as block loads of at most 64 dwords. The weights are read once per step:
-// L1 streaming, L2 cached.
-template <int N>
+// N dwords from a 4-byte aligned address, at most 64 dwords per send.
+// Sparse K512 pairs have one consumer for both rows. Bypass L2 for their
+// bulk loads, but cache short fragments and metadata shared by nearby items.
+template <int N, bool Stream = false>
 inline simd<uint32_t, N> iq_load(const uint32_t *p) SYCL_ESIMD_FUNCTION {
   constexpr int P = N >= 64 ? 64 : N >= 32 ? 32 : N >= 16 ? 16 : N >= 8 ? 8 : N >= 4 ? 4 : N >= 3 ? 3 : N >= 2 ? 2 : 1;
   simd<uint32_t, N> v;
+  constexpr auto l2 = Stream && P >= 16 ? esimd::cache_hint::uncached : esimd::cache_hint::cached;
   v.template select<P, 1>(0) =
-      esimd::block_load<uint32_t, P>(p, esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
-  if constexpr (N > P) v.template select<N - P, 1>(P) = iq_load<N - P>(p + P);
+      esimd::block_load<uint32_t, P>(p, esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<l2>});
+  if constexpr (N > P) v.template select<N - P, 1>(P) = iq_load<N - P, Stream>(p + P);
   return v;
 }
 
@@ -77,6 +79,23 @@ template <int NB>
 inline simd<uint32_t, NB * 34> iq_load_mx(const uint8_t *p, uint32_t remaining) SYCL_ESIMD_FUNCTION {
   if (remaining >= NB * 136 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0)
     return iq_load<NB * 34>(reinterpret_cast<const uint32_t *>(p));
+  if constexpr (NB == 1) {
+    // A complete block before a TP4/8 tail has room for a dword-aligned
+    // 136-byte load after the 1..3 byte prefix. No read before row zero.
+    if (remaining >= 139u) {
+      const int lead = 4 - static_cast<int>(reinterpret_cast<uintptr_t>(p) & 3u);
+      auto head = esimd::gather<uint8_t, 8>(p, simd<uint32_t, 8>(0, 1));
+      auto body = iq_load<34>(reinterpret_cast<const uint32_t *>(p + lead));
+      // Literal byte regions avoid an indirect write across three GRFs.
+      simd<uint8_t, 144> joined;
+      joined.template select<8, 1>(0) = head;
+      if (lead == 1) joined.template select<136, 1>(1) = body.template bit_cast_view<uint8_t>();
+      else if (lead == 2) joined.template select<136, 1>(2) = body.template bit_cast_view<uint8_t>();
+      else joined.template select<136, 1>(3) = body.template bit_cast_view<uint8_t>();
+      simd<uint8_t, 136> bytes = joined.template select<136, 1>(0);
+      return bytes.template bit_cast_view<uint32_t>();
+    }
+  }
   simd<uint8_t, NB * 136> raw(0);
 #pragma unroll
   for (int b = 0; b < NB; ++b) {
@@ -1040,9 +1059,11 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
   return bv.template bit_cast_view<int8_t>();
 }
 
+inline constexpr bool stream_iq(IqType type) {
+  return type == IqType::iq3_xxs || type == IqType::iq3_s || type == IqType::q3_k || type == IqType::mxfp4;
+}
 template <typename DEC>
-constexpr bool kStreamIq = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::iq3_s ||
-                           DEC::kType == IqType::q3_k || DEC::kType == IqType::mxfp4;
+constexpr bool kStreamIq = stream_iq(DEC::kType);
 
 // A single row left in a multi-row IQ3 pass must use the same DPAS
 // specialization as a pair. iq_next_rows64 repeats the last input and
@@ -1149,6 +1170,75 @@ inline void iq_compact_weights(const uint8_t *row, uint32_t stride, int sb, IqCt
   }
 }
 
+// Sparse down transposes eight output columns into the eight lanes of
+// iq_dot. A lane now holds one live K32 from one output column. The
+// compact record is 14 bytes: two overlapping 8-byte halfword gathers
+// stay within each record, even on the last row of the last expert.
+template <typename DEC, int LK, int SG>
+inline void iq_down_k32(const uint8_t *rows, uint32_t stride, int sb, int g, int live_index, IqCtx &ctx,
+                        simd<int32_t, 64> &w, simd<float, DEC::NS> &sc) SYCL_ESIMD_FUNCTION {
+  constexpr bool xxs = DEC::kType == IqType::iq3_xxs;
+  static_assert(xxs || DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s);
+  const uint8_t *base = xxs ? rows + sb * DEC::BX : rows;
+  const simd<uint32_t, 8> offsets(0, stride);
+  const int dpos = xxs ? 0 : 2 + 2 * sb;
+  simd<uint16_t, 8> fp = esimd::gather<uint16_t, 8>(reinterpret_cast<const uint16_t *>(base + dpos), offsets);
+  const simd<float, 8> d = fp.template bit_cast_view<sycl::half>().read();
+  const simd<uint32_t, 32> lane(0, 1);
+  const simd<uint32_t, 32> at = (lane >> 2) * stride + (lane & 3u) * 2u;
+  const int pos = xxs ? 2 + 8 * g : (stride == 132 ? 6 : 8) + 14 * live_index;
+  auto low = esimd::gather<uint16_t, 32>(reinterpret_cast<const uint16_t *>(base + pos), at);
+  simd<uint16_t, 16> aux;
+  simd<uint16_t, 8> meta;
+  if constexpr (xxs) {
+    const simd<uint32_t, 16> j(0, 1);
+    aux = esimd::gather<uint16_t, 16>(reinterpret_cast<const uint16_t *>(base + 66 + 4 * g),
+                                     (j >> 1) * stride + (j & 1u) * 2u);
+  } else {
+    auto high = esimd::gather<uint16_t, 32>(reinterpret_cast<const uint16_t *>(base + pos + 6), at);
+    auto words = high.template bit_cast_view<uint16_t, 8, 4>();
+    aux = words.template select<8, 1, 2, 1>(0, 1);
+    meta = high.template select<8, 4>(3);
+  }
+  if constexpr (DEC::kType == IqType::q3_k) {
+    // One high-bit mask and two low planes per column, in iq_pack_down_row order.
+    auto planes = low.template bit_cast_view<uint32_t>();
+    const simd<uint32_t, 8> masks = planes.template select<8, 2>(0);
+    const simd<uint32_t, 8> lo0 = planes.template select<8, 2>(1);
+    const simd<uint32_t, 8> lo1 = aux.template bit_cast_view<uint32_t>();
+    simd<uint32_t, 16> ls;
+    ls.template select<8, 2>(0) = meta & uint16_t{63};
+    ls.template select<8, 2>(1) = meta >> uint16_t{8};
+    sc = (simd<float, 16>(ls) - 32.f) * d.template replicate_vs_w_hs<8, 1, 2, 0>(0);
+    const simd<uint32_t, 64> shift = simd<uint32_t, 64>(0, 1) & 7u;
+    const auto mask = masks.template replicate_vs_w_hs<8, 1, 8, 0>(0);
+    simd<uint32_t, 16> halves;
+    halves.template select<8, 2>(0) = lo0;
+    halves.template select<8, 2>(1) = lo1;
+    const auto lo = halves.template replicate_vs_w_hs<16, 1, 4, 0>(0);
+    const auto code = ((lo >> ((shift & 3u) * 2u)) & 0x03030303u) | (((mask >> shift) & 0x01010101u) << 2);
+    simd<uint32_t, 64> packed = (code + 0x7c7c7c7cu) ^ 0x80808080u;
+    w = packed.template bit_cast_view<int32_t>();
+  } else {
+    simd<uint16_t, 64> idx = low.template bit_cast_view<uint8_t>().read();
+    simd<uint16_t, 32> signs;
+    if constexpr (xxs) {
+      const simd<uint32_t, 8> a = aux.template bit_cast_view<uint32_t>();
+      sc = (simd<float, 8>(a >> 28u) + 0.5f) * (0.5f * d);
+      const auto bits = a.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+      const simd<uint32_t, 32> s7 = (bits >> ((lane & 3u) * 7u)) & 127u;
+      signs = s7 | ((esimd::cbit(s7) & 1u) << 7);
+    } else {
+      const simd<uint16_t, 64> hi = meta.template replicate_vs_w_hs<8, 1, 8, 0>(0);
+      const simd<uint16_t, 64> sh = simd<uint16_t, 64>(0, 1) & uint16_t{7};
+      idx |= ((hi >> sh) & uint16_t{1}) << uint16_t{8};
+      signs = aux.template bit_cast_view<uint8_t>().read();
+      sc = iq3s_scale<8>(simd<float, 8>(meta >> uint16_t{8}), d);
+    }
+    w = iq_signs<SG>(iq_lookup32<LK>(idx, DEC::table32()), signs, ctx);
+  }
+}
+
 // Packed E2M1 planes hold the low 16 codes of each group in the low
 // nibbles. Keep them in activation order, including the zero-filled tail.
 template <typename DEC>
@@ -1200,7 +1290,11 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
         // Panel width is 32 groups. This aligned pair stays in one
         // panel, including its 16 raw scales or four dictionary bytes.
         const uint32_t i = panel.first + col * panel.width;
-        auto pair = iq_load<64>(reinterpret_cast<const uint32_t *>(panel.codes) + i * 4);
+        // Every 32x32 panel starts on a cache line, including after
+        // raw-scale panels. Each K512 pair starts 256 bytes apart.
+        auto pair = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(panel.codes) + i * 4,
+            esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+                              esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>});
         simd<uint32_t, 16> e;
         if (panel.raw) {
           auto scales = iq_load<4>(reinterpret_cast<const uint32_t *>(panel.scales + i));
@@ -1221,7 +1315,7 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
     }
     if (DEC::kType != IqType::mxfp4 || !tile.packed) {
       const auto *row = tile.p + static_cast<size_t>(col) * stride;
-      auto raw = iq_load<DEC::BX / 2>(reinterpret_cast<const uint32_t *>(row));
+      auto raw = iq_load<DEC::BX / 2, true>(reinterpret_cast<const uint32_t *>(row));
 #pragma unroll
       for (int b = 0; b < 2; ++b) {
         simd<int32_t, 64> w;
