@@ -2,9 +2,12 @@
 #include "xenithium/kernels/comm/wire.hpp"
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 
 #ifdef __linux__
 #include <linux/mempolicy.h>
@@ -13,10 +16,13 @@
 #endif
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "comm/mailbox_esimd.hpp"
 #include "comm/split_sum_esimd.hpp"
 #include "comm/wire_hop3.hpp"
+#include "residual/mhc_esimd.hpp"
+#include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -979,9 +985,14 @@ class OctIntraQuadK;
 template <int COLS>
 class OctQuantI8FullK;
 class OctQuantI8RsK;
+class OctQuantI8RsSliceK;
 class OctGatherTakeK;
+class OctGatherTakeSliceK;
 template <int COLS, bool I8>
 class OctDmaWaitAddK;
+class OctDmaWaitAddSliceK;
+template <int BR, int WG, bool I8>
+class OctDmaWaitAddMhcPostPreK;
 
 // Fallback intra-quad exchange (RS=0 or unsupported width). Always runs with wg=1
 // (no SLM, no barriers) so tiles spread across all 32 Xe cores instead of packing
@@ -1105,6 +1116,34 @@ sycl::event hop3::quant_i8_rs(sycl::queue &q, const Plan &plan, const float *src
   });
 }
 
+sycl::event hop3::quant_i8_rs_slice(sycl::queue &q, const Plan &plan, int tok0, int ntok, const float *src,
+                                    float *send_slice, uint32_t *epoch_ptr) {
+  constexpr int N = mail::kMailMsgWords;
+  const size_t stripes = plan.width() / N;
+  return q.parallel_for<OctQuantI8RsSliceK>(
+      sycl::nd_range<2>({static_cast<size_t>(ntok), stripes}, {1, stripes}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<16 * sizeof(float)>();
+        const int local_tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_local_id(1));
+        const size_t src_at = (static_cast<size_t>(tok0 + local_tok) * stripes + lane) * N;
+        const size_t dst_at = (static_cast<size_t>(local_tok) * stripes + lane) * N;
+        const esimd::simd<float, N> sum = esimd::block_load<float, N>(src + src_at);
+        esimd::slm_scalar_store<float>(lane * sizeof(float), esimd::hmax<float>(esimd::abs(sum)));
+        if (lane + stripes < 16) esimd::slm_scalar_store<float>((lane + stripes) * sizeof(float), 0.f);
+        esimd::barrier();
+        const float peak = esimd::hmax<float>(esimd::slm_block_load<float, 16>(0));
+        if (lane == 0) plan.slice_scales(send_slice, ntok)[local_tok] = row_scale(peak);
+        const float inv = peak > 0.f ? esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(peak))[0] : 0.f;
+        const auto rounded = esimd::rnde<float, N>(sum * inv);
+        const esimd::simd<int8_t, N> codes = esimd::max(esimd::min(rounded, 127.f), -127.f);
+        codes.copy_to(reinterpret_cast<int8_t *>(send_slice) + dst_at);
+        if (local_tok == 0 && lane == 0) {
+          esimd::simd<uint32_t, 16> epoch = esimd::block_load<uint32_t, 16>(epoch_ptr);
+          epoch += 1u;
+          esimd::block_store<uint32_t, 16>(epoch_ptr, epoch);
+        }
+      });
+}
+
 sycl::event hop3::gather_take(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, uint64_t wait_cycles, uint32_t *error, bf16 *out) {
   constexpr int N = mail::kMailMsgWords;
   const size_t items = plan.elements() / N;
@@ -1114,36 +1153,57 @@ sycl::event hop3::gather_take(sycl::queue &q, const Plan &plan, mail::QuadPeers 
   });
 }
 
+sycl::event hop3::gather_take_slice(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, int tok0, int ntok,
+                                    uint64_t wait_cycles, uint32_t *error, bf16 *out) {
+  constexpr int N = mail::kMailMsgWords;
+  const size_t stripes = plan.width() / N;
+  const size_t items = static_cast<size_t>(ntok) * stripes;
+  const size_t base_at = static_cast<size_t>(tok0) * stripes * N;
+  return q.parallel_for<OctGatherTakeSliceK>(sycl::nd_range<1>(items, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t at = base_at + it.get_global_id(0) * N;
+    hop3::gather_take_item(plan, qp, at, wait_cycles, error, out);
+  });
+}
+
 // The copy is complete when this kernel starts. Elect the first scheduled
 // group on this card, since waiting for a particular group can deadlock.
-// Only the winner touches host RAM. The other groups poll the third
-// local counter line. The in-order queue cannot start the next epoch
-// until all groups have consumed this one, even at counter wrap.
-inline bool oct_notify_wait(uint32_t *sent, uint32_t *peer_flag, const uint32_t *own_flag, uint64_t wait_cycles) SYCL_ESIMD_FUNCTION {
-  const esimd::simd<uint32_t, 16> epoch = esimd::block_load<uint32_t, 16>(sent);
+// Only the winner touches host RAM. Non-winner groups stay L2-warm polling
+// done_ptr with short backoff and run prewarm() once while waiting.
+template <typename PrewarmFn>
+inline bool oct_notify_wait(uint32_t *epoch_ptr, uint32_t *claimed_ptr, uint32_t *done_ptr, uint32_t *peer_flag,
+                            const uint32_t *own_flag, uint64_t wait_cycles, PrewarmFn &&prewarm) SYCL_ESIMD_FUNCTION {
+  const esimd::simd<uint32_t, 16> epoch = esimd::block_load<uint32_t, 16>(epoch_ptr);
   const uint32_t want = epoch[0];
   const esimd::simd<uint32_t, 1> offset(0), value(want);
   const esimd::simd_mask<1> mask(1);
   // A cache hint selects LSC load instead of a read-modify-write with OR 0.
-  constexpr auto local = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::write_back>};
-  const auto old = esimd::atomic_update<esimd::atomic_op::xchg, uint32_t, 1>(sent + 16, offset, value, mask);
+  constexpr auto local = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                           esimd::cache_hint_L2<esimd::cache_hint::write_back>};
+  constexpr uint64_t kL2SpinBackoff = 64;
+  const auto old = esimd::atomic_update<esimd::atomic_op::xchg, uint32_t, 1>(claimed_ptr, offset, value, mask);
   const bool winner = old[0] != want;
   if (winner) {
     esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
     esimd::block_store<uint32_t, 16>(peer_flag, epoch, kLineUc);
   }
+  bool warmed = false;
   const uint64_t t0 = esimd::rdtsc();
   do {
     if (winner) {
       if (hop3::ready(esimd::block_load<uint32_t, 16>(own_flag, kLineUc)[0], want)) {
-        esimd::atomic_update<esimd::atomic_op::xchg, uint32_t, 1>(sent + 32, offset, value, mask);
+        esimd::atomic_update<esimd::atomic_op::xchg, uint32_t, 1>(done_ptr, offset, value, mask);
         return true;
       }
-    } else if (esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(sent + 32, offset, mask, local)[0] == want) {
+    } else if (esimd::atomic_update<esimd::atomic_op::load, uint32_t, 1>(done_ptr, offset, mask, local)[0] == want) {
       return true;
     }
+    if (!warmed) {
+      prewarm();
+      warmed = true;
+    }
     const uint64_t t1 = esimd::rdtsc();
-    while (esimd::rdtsc() - t1 < split::kQuadPollBackoff) {
+    const uint64_t backoff = winner ? split::kQuadPollBackoff : kL2SpinBackoff;
+    while (esimd::rdtsc() - t1 < backoff) {
     }
     if (winner) esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
   } while (esimd::rdtsc() - t0 <= wait_cycles);
@@ -1152,39 +1212,34 @@ inline bool oct_notify_wait(uint32_t *sent, uint32_t *peer_flag, const uint32_t 
 
 template <int COLS, bool I8 = false>
 sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float *a_in, const float *peer_in,
-                             const uint32_t *own_flag, uint32_t *peer_flag, uint32_t *sent, uint64_t wait_cycles,
-                             uint32_t *error, bf16 *b_out, mail::QuadPeers qp) {
+                             bool local_is_lo, const uint32_t *own_flag, uint32_t *peer_flag, uint32_t *sent,
+                             uint64_t wait_cycles, uint32_t *error, bf16 *b_out, mail::QuadPeers qp) {
   static_assert(COLS % kCols == 0, "oct_dma_wait_add columns");
   const size_t items = plan.elements() / COLS;
   const bool packed = plan.format == hop3::Format::bf16;
   const uint32_t zero = static_cast<uint32_t>(plan.rows < 0);
+  const float *local_in = local_is_lo ? a_in : peer_in;
+  const float *remote_in = local_is_lo ? peer_in : a_in;
   const sycl::nd_range<1> range(plan.add_groups() * plan.add_wg(), plan.add_wg());
   return q.parallel_for<OctDmaWaitAddK<COLS, I8>>(range, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<sizeof(uint32_t)>();
-    if (it.get_local_id(0) == 0) {
-      const bool ready = oct_notify_wait(sent, peer_flag, own_flag, wait_cycles);
-      if (!ready) error[0] = 1u;
-      esimd::slm_scalar_store<uint32_t>(0, ready);
-    }
-    esimd::barrier();
-    if (!esimd::slm_scalar_load<uint32_t>(0) || it.get_global_id(0) >= items) return;
-    const size_t at = it.get_global_id(0) * COLS;
-    esimd::simd<bf16, COLS> o;
-    if constexpr (I8) {
-      // Round both products before the add. Fusing just one product can
-      // leave a residual even when opposite codes should cancel exactly.
-      const uint32_t r = plan.scale_index(static_cast<uint32_t>(at));
-      constexpr auto uncached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
-                                                   esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
-      auto decode = [&](const float *payload) SYCL_ESIMD_FUNCTION {
+    const size_t gid = it.get_global_id(0);
+    const size_t lid = it.get_local_id(0);
+    const size_t at = gid * COLS;
+    const bool active = gid < items;
+
+    auto decode = [&](const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
+      if constexpr (I8) {
+        // Round both products before the add. Fusing just one product can
+        // leave a residual even when opposite codes should cancel exactly.
+        const uint32_t r = plan.scale_index(static_cast<uint32_t>(at));
+        constexpr auto uncached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                    esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
         const float scale = esimd::block_load<float, 1>(plan.scales(payload) + r, uncached)[0];
         auto words = esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + at / 4, uncached);
         const esimd::simd<float, COLS> codes = words.template bit_cast_view<int8_t>().read();
         return mail::opaque<COLS>(codes * scale, zero);
-      };
-      o = decode(a_in) + decode(peer_in);
-    } else {
-      auto decode = [&](const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
+      } else {
         if (packed) {
           const auto words = esimd::block_load<uint32_t, COLS / 2>(reinterpret_cast<const uint32_t *>(payload) + at / 2, kPeerLd);
           return mail::unpack_bf16<COLS>(words);
@@ -1195,9 +1250,34 @@ sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float
         for (int i = 0; i < COLS; i += block)
           v.template select<block, 1>(i) = esimd::block_load<float, block>(payload + at + i, kPeerLd);
         return v;
-      };
-      o = decode(a_in) + decode(peer_in);
+      }
+    };
+
+    // L2-warm spin WGs: preload and decode the already-ready local operand while waiting on Hop 3 DMA.
+    esimd::simd<float, COLS> local_v;
+    bool have_local = false;
+    if (lid != 0) {
+      if (active) {
+        local_v = decode(local_in);
+        have_local = true;
+      }
+    } else {
+      const bool ready = oct_notify_wait(sent + hop3::kSlice0EpochOff, sent + hop3::kSlice0ClaimOff,
+                                         sent + hop3::kSlice0DoneOff, peer_flag, own_flag, wait_cycles,
+                                         [&]() SYCL_ESIMD_FUNCTION {
+                                           if (active) {
+                                             local_v = decode(local_in);
+                                             have_local = true;
+                                           }
+                                         });
+      if (!ready) error[0] = 1u;
+      esimd::slm_scalar_store<uint32_t>(0, ready);
     }
+    esimd::barrier();
+    if (!esimd::slm_scalar_load<uint32_t>(0) || !active) return;
+    if (!have_local) local_v = decode(local_in);
+    const esimd::simd<float, COLS> remote_v = decode(remote_in);
+    const esimd::simd<bf16, COLS> o = local_is_lo ? (local_v + remote_v) : (remote_v + local_v);
     if constexpr (COLS == mail::kMailMsgWords) {
       if (plan.rs) {
         if (plan.split_rs()) hop3::gather_send(plan, qp, at, o, b_out);
@@ -1207,6 +1287,353 @@ sycl::event oct_dma_wait_add(sycl::queue &q, const hop3::Plan &plan, const float
     }
     o.copy_to(b_out + at);
   });
+}
+
+sycl::event hop3::wait_add_rs_slice(sycl::queue &q, const Plan &plan, const PairWire &wire, int slice, int tok0,
+                                    int ntok, float *send_slice, float *recv_slice, bf16 *out) {
+  constexpr int COLS = mail::kMailMsgWords;
+  const OctDma &d = wire.quad.dma;
+  const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
+  const bool local_is_lo = wire.quad.card < 4;
+  const auto qp = mail::intra_quad_peers(wire.quad);
+  const size_t stripes = plan.width() / COLS;
+  const size_t items = static_cast<size_t>(ntok) * stripes;
+  const size_t base_global_at = static_cast<size_t>(tok0) * stripes * COLS;
+  const uint32_t zero = static_cast<uint32_t>(plan.rows < 0);
+  const uint64_t wait_cycles = wire.wait_cycles;
+  uint32_t *error = wire.error;
+  const uint32_t *own_flag = d.flags[card] + (slice ? kSlice1FlagOff : kSlice0FlagOff);
+  uint32_t *peer_flag = d.flags[peer] + (slice ? kSlice1FlagOff : kSlice0FlagOff);
+  uint32_t *epoch_ptr = d.sent + (slice ? kSlice1EpochOff : kSlice0EpochOff);
+  uint32_t *claimed_ptr = d.sent + (slice ? kSlice1ClaimOff : kSlice0ClaimOff);
+  uint32_t *done_ptr = d.sent + (slice ? kSlice1DoneOff : kSlice0DoneOff);
+  const float *local_in = send_slice;
+  const float *remote_in = recv_slice;
+  const sycl::nd_range<1> range(plan.slice_add_groups(ntok) * plan.add_wg(), plan.add_wg());
+  return q.parallel_for<OctDmaWaitAddSliceK>(range, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<sizeof(uint32_t)>();
+    const size_t gid = it.get_global_id(0);
+    const size_t lid = it.get_local_id(0);
+    const bool active = gid < items;
+    const size_t local_at = gid * COLS;
+    const size_t global_at = base_global_at + local_at;
+
+    auto decode = [&](const float *payload) SYCL_ESIMD_FUNCTION -> esimd::simd<float, COLS> {
+      const uint32_t r = plan.scale_index(static_cast<uint32_t>(local_at));
+      constexpr auto uncached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                  esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
+      const float scale = esimd::block_load<float, 1>(plan.slice_scales(payload, ntok) + r, uncached)[0];
+      auto words = esimd::block_load<uint32_t, COLS / 4>(reinterpret_cast<const uint32_t *>(payload) + local_at / 4, uncached);
+      const esimd::simd<float, COLS> codes = words.template bit_cast_view<int8_t>().read();
+      return mail::opaque<COLS>(codes * scale, zero);
+    };
+
+    esimd::simd<float, COLS> local_v;
+    bool have_local = false;
+    if (lid != 0) {
+      if (active) {
+        local_v = decode(local_in);
+        have_local = true;
+      }
+    } else {
+      const bool ready = oct_notify_wait(epoch_ptr, claimed_ptr, done_ptr, peer_flag, own_flag, wait_cycles,
+                                         [&]() SYCL_ESIMD_FUNCTION {
+                                           if (active) {
+                                             local_v = decode(local_in);
+                                             have_local = true;
+                                           }
+                                         });
+      if (!ready) error[0] = 1u;
+      esimd::slm_scalar_store<uint32_t>(0, ready);
+    }
+    esimd::barrier();
+    if (!esimd::slm_scalar_load<uint32_t>(0) || !active) return;
+    if (!have_local) local_v = decode(local_in);
+    const esimd::simd<float, COLS> remote_v = decode(remote_in);
+    const esimd::simd<bf16, COLS> o = local_is_lo ? (local_v + remote_v) : (remote_v + local_v);
+    hop3::gather_send(plan, qp, global_at, o, out);
+  });
+}
+
+// Fused Hop-3 DMA wait+add + mhc_post_pre single-launch kernel for non-RS R=1..8 decode:
+// overlaps res preload into SLM with the cross-socket DMA spin wait, computes block = bf16(lo + hi)
+// directly in registers for mhc_post (zero intermediate DRAM round-trip), and runs VNNI DPAS + Sinkhorn + RMSNorm.
+template <int BR, int WG, bool I8>
+sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Plan &plan, const float *a_in,
+                                                 const float *peer_in, bool local_is_lo, const uint32_t *own_flag,
+                                                 uint32_t *peer_flag, uint32_t *sent, uint64_t wait_cycles,
+                                                 uint32_t *error, bf16 *block_out, const hop3::MhcPostPreArgs &mhc,
+                                                 const bf16 *fn_vnni) {
+  static_assert(BR == 1 || BR == 4 || BR == 8, "oct_dma_wait_add_mhc_post_pre: BR must be 1, 4, or 8");
+  static_assert(WG == mhc_esimd::kWg || WG == mhc_esimd::kWg5120, "oct_dma_wait_add_mhc_post_pre: WG must be 16 or 20");
+  constexpr int kS = mhc_esimd::kS;
+  constexpr int kChunk = mhc_esimd::kChunk;
+  constexpr int kNP = mhc_esimd::kNP;
+  constexpr int kQtr = WG / kS;
+  constexpr int kMaxC = (WG == mhc_esimd::kWg5120) ? 8 : mhc_esimd::kMaxCachedChunks;
+
+  const MhcShape &s = mhc.shape;
+  const int H = s.hidden, K = s.width(), KC = H / (kQtr * kChunk), iters = s.sinkhorn;
+  const int nchunks = H / (WG * kChunk);
+  const int live = plan.rows < BR ? plan.rows : BR;
+  const bool lag = s.lag_pre;
+  const bool packed = plan.format == hop3::Format::bf16;
+  const float eps = s.eps, neps = s.norm_eps;
+  const uint32_t zero = static_cast<uint32_t>(plan.rows < 0);
+  const float *base = mhc.weights.base, *scale = mhc.weights.scale, *norm_w = mhc.norm_w;
+  bf16 *res = mhc.res, *x = mhc.x;
+  MhcMix *mix = mhc.mix;
+  const MhcMix *prev = mhc.prev;
+  float *part = mhc.scratch.part;
+  uint32_t *count = mhc.scratch.count;
+  const float *local_in = local_is_lo ? a_in : peer_in;
+  const float *remote_in = local_is_lo ? peer_in : a_in;
+
+  constexpr uint32_t kSlmPostBytes = static_cast<uint32_t>(BR * WG * kChunk * sizeof(bf16));
+  constexpr uint32_t kSlmDotsBytes = static_cast<uint32_t>(WG * BR * 32 * sizeof(float));
+  constexpr uint32_t kSlmWorkBytes = kSlmPostBytes > kSlmDotsBytes ? kSlmPostBytes : kSlmDotsBytes;
+  constexpr uint32_t kSlmPre = kSlmWorkBytes;
+  constexpr uint32_t kSlmFlag = kSlmPre + 128u;
+  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;
+
+  constexpr auto kPubL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                            esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<16>};
+  constexpr auto kRdL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                           esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<16>};
+  constexpr auto kPubPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                              esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<4>};
+  constexpr auto kRdPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                             esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
+  constexpr auto kPeerLd16 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                               esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<16>};
+  constexpr auto kUncached4 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
+
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<OctDmaWaitAddMhcPostPreK<BR, WG, I8>>(
+        sycl::nd_range<1>(static_cast<size_t>(KC) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmTotal>();
+          const int kc = static_cast<int>(it.get_group(0));
+          const int lid = static_cast<int>(it.get_local_id(0));
+          const int st = lid / kQtr, qtr = lid % kQtr;
+          const int h0 = (kc * kQtr + qtr) * kChunk;
+          const size_t kcol = static_cast<size_t>(st) * H + h0;
+
+          auto load_rold = [&]() SYCL_ESIMD_FUNCTION {
+            for (int rb = 0; rb < live; ++rb) {
+              const size_t rbase = static_cast<size_t>(rb) * K;
+              const esimd::simd<bf16, kChunk> rold =
+                  esimd::block_load<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
+              esimd::slm_block_store<bf16, kChunk>(
+                  static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rold);
+            }
+          };
+
+          bool rold_loaded = false;
+          if (lid != 0) {
+            load_rold();
+            rold_loaded = true;
+          } else {
+            const bool ready = oct_notify_wait(sent + hop3::kSlice0EpochOff, sent + hop3::kSlice0ClaimOff,
+                                               sent + hop3::kSlice0DoneOff, peer_flag, own_flag, wait_cycles,
+                                               [&]() SYCL_ESIMD_FUNCTION {
+                                                 load_rold();
+                                                 rold_loaded = true;
+                                               });
+            if (!ready) error[0] = 1u;
+            esimd::slm_scalar_store<uint32_t>(kSlmFlag, ready);
+            if (ready && !rold_loaded) load_rold();
+          }
+          esimd::barrier();
+          if (!esimd::slm_scalar_load<uint32_t>(kSlmFlag)) return;
+
+          auto decode_chunk = [&](const float *payload, int rb) SYCL_ESIMD_FUNCTION -> esimd::simd<float, kChunk> {
+            const size_t off_elem = static_cast<size_t>(rb) * H + h0;
+            if constexpr (I8) {
+              const float sc = esimd::block_load<float, 1>(plan.scales(payload) + rb, kUncached4)[0];
+              auto words = esimd::block_load<uint32_t, kChunk / 4>(
+                  reinterpret_cast<const uint32_t *>(payload) + off_elem / 4, kUncached4);
+              const esimd::simd<float, kChunk> codes = words.template bit_cast_view<int8_t>().read();
+              return mail::opaque<kChunk>(codes * sc, zero);
+            } else {
+              if (packed) {
+                const auto words = esimd::block_load<uint32_t, kChunk / 2>(
+                    reinterpret_cast<const uint32_t *>(payload) + off_elem / 2, kPeerLd16);
+                return mail::unpack_bf16<kChunk>(words);
+              }
+              return esimd::block_load<float, kChunk>(payload + off_elem, kPeerLd16);
+            }
+          };
+
+          esimd::simd<bf16, BR * 16> r_lo(bf16(0.f)), r_hi(bf16(0.f));
+          esimd::simd<float, BR> ss(0.f);
+          for (int rb = 0; rb < live; ++rb) {
+            const size_t rbase = static_cast<size_t>(rb) * K;
+            const esimd::simd<float, kChunk> lv = decode_chunk(local_in, rb);
+            const esimd::simd<float, kChunk> rv = decode_chunk(remote_in, rb);
+            const esimd::simd<bf16, kChunk> bv_b = local_is_lo ? (lv + rv) : (rv + lv);
+            if (st == 0 && block_out != nullptr)
+              esimd::block_store<bf16, kChunk>(block_out + static_cast<size_t>(rb) * H + h0, bv_b);
+            const esimd::simd<float, kChunk> bv = bv_b;
+            const MhcMix &m = mix[rb];
+            const uint32_t sbase = static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
+            const esimd::simd<float, kChunk> a0 = esimd::slm_block_load<bf16, kChunk>(sbase + 0u * kChunk * sizeof(bf16));
+            const esimd::simd<float, kChunk> a1 = esimd::slm_block_load<bf16, kChunk>(sbase + 1u * kChunk * sizeof(bf16));
+            const esimd::simd<float, kChunk> a2 = esimd::slm_block_load<bf16, kChunk>(sbase + 2u * kChunk * sizeof(bf16));
+            const esimd::simd<float, kChunk> a3 = esimd::slm_block_load<bf16, kChunk>(sbase + 3u * kChunk * sizeof(bf16));
+            const esimd::simd<float, kChunk> va = bv * m.post[st] + a0 * m.comb[st * kS + 0] +
+                                                  a1 * m.comb[st * kS + 1] + a2 * m.comb[st * kS + 2] +
+                                                  a3 * m.comb[st * kS + 3];
+            const esimd::simd<bf16, kChunk> rb_v = va;
+            esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v, kPubL2);
+            r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
+            r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
+            const esimd::simd<float, kChunk> rf = rb_v;
+            ss[rb] = esimd::reduce<float>(rf * rf, std::plus<>());
+          }
+
+          esimd::simd<float, BR * 16> c0(0.f), c1(0.f);
+          mhc_esimd::dpas_fn_dots<BR, true>(fn_vnni, K, kcol, r_lo, r_hi, c0, c1);
+
+          esimd::barrier();
+          for (int rb = 0; rb < live; ++rb) {
+            esimd::simd<float, 32> my(0.f);
+            my.template select<16, 1>(0) = c0.template select<16, 1>(rb * 16);
+            my.template select<8, 1>(16) = c1.template select<8, 1>(rb * 16);
+            my[kMhcMixes] = ss[rb];
+            esimd::slm_block_store<float, 32>(static_cast<uint32_t>((lid * BR + rb) * 32 * sizeof(float)), my);
+          }
+          esimd::barrier();
+
+          if (lid < live) {
+            esimd::simd<float, 32> sum =
+                esimd::slm_block_load<float, 32>(static_cast<uint32_t>(lid * 32 * sizeof(float)));
+#pragma unroll
+            for (int i = 1; i < WG; ++i)
+              sum += esimd::slm_block_load<float, 32>(static_cast<uint32_t>((i * BR + lid) * 32 * sizeof(float)));
+            mhc_esimd::store_part25(part + (static_cast<size_t>(lid) * KC + kc) * kNP, sum, kPubPart);
+          }
+
+          if (!i2dev::last_group(lid, KC, count, kSlmFlag)) return;
+
+          if constexpr (BR == 1) {
+            const int red_lanes = KC < mhc_esimd::kWg ? KC : mhc_esimd::kWg;
+            if (lid < red_lanes) {
+              const int kc0 = lid * KC / red_lanes, kc1 = (lid + 1) * KC / red_lanes;
+              esimd::simd<float, 32> psum(0.f);
+              for (int i = kc0; i < kc1; ++i)
+                psum += mhc_esimd::load_part25(part + static_cast<size_t>(i) * kNP, kRdPart);
+              esimd::slm_block_store<float, 32>(static_cast<uint32_t>(lid * 32 * sizeof(float)), psum);
+            }
+            esimd::barrier();
+            if (lid == 0) {
+              esimd::simd<float, 32> co = esimd::slm_block_load<float, 32>(0u);
+              for (int i = 1; i < red_lanes; ++i)
+                co += esimd::slm_block_load<float, 32>(static_cast<uint32_t>(i * 32 * sizeof(float)));
+              const esimd::simd<float, 4> pre_use =
+                  mhc_esimd::finish_mix_row(co, K, iters, lag, eps, neps, base, scale, mix, prev, 0);
+              esimd::slm_block_store<float, 4>(kSlmPre, pre_use);
+            }
+          } else {
+            if (lid < live) {
+              esimd::simd<float, 32> co(0.f);
+              for (int i = 0; i < KC; ++i)
+                co += mhc_esimd::load_part25(part + (static_cast<size_t>(lid) * KC + i) * kNP, kRdPart);
+              const esimd::simd<float, 4> pre_use =
+                  mhc_esimd::finish_mix_row(co, K, iters, lag, eps, neps, base, scale, mix, prev, lid);
+              esimd::slm_block_store<float, 4>(kSlmPre + static_cast<uint32_t>(lid * 4 * sizeof(float)), pre_use);
+            }
+          }
+          esimd::barrier();
+
+#pragma unroll 1
+          for (int r = 0; r < live; ++r) {
+            if (r > 0) esimd::barrier();
+            const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmPre + static_cast<uint32_t>(r * 4 * sizeof(float)));
+            const float p0 = pv[0], p1 = pv[1], p2 = pv[2], p3 = pv[3];
+            const size_t rbase = static_cast<size_t>(r) * K;
+            bf16 *xo = x + static_cast<size_t>(r) * H;
+            esimd::simd<float, kChunk> kept[kMaxC];
+            esimd::simd<float, kChunk> ss_v(0.f);
+            for (int c = 0; c < nchunks; ++c) {
+              const int off = (c * WG + lid) * kChunk;
+              const esimd::simd<float, kChunk> v0 = esimd::block_load<bf16, kChunk>(res + rbase + off, kRdL2);
+              const esimd::simd<float, kChunk> v1 = esimd::block_load<bf16, kChunk>(res + rbase + H + off, kRdL2);
+              const esimd::simd<float, kChunk> v2 = esimd::block_load<bf16, kChunk>(res + rbase + 2 * H + off, kRdL2);
+              const esimd::simd<float, kChunk> v3 = esimd::block_load<bf16, kChunk>(res + rbase + 3 * H + off, kRdL2);
+              kept[c] = p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3;
+              ss_v += kept[c] * kept[c];
+            }
+            esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid * 4), esimd::reduce<float>(ss_v, std::plus<>()));
+            esimd::barrier();
+            const float ss_tot = mhc_esimd::sum_slm_floats<WG>(0u);
+            const float xr = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                             esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0];
+            for (int c = 0; c < nchunks; ++c) {
+              const int off = (c * WG + lid) * kChunk;
+              const esimd::simd<float, kChunk> nw = esimd::block_load<float, kChunk>(norm_w + off);
+              esimd::block_store<bf16, kChunk>(xo + off, esimd::simd<bf16, kChunk>((kept[c] * xr) * nw));
+            }
+          }
+        });
+  });
+}
+
+// Per-(ze_context, ze_device) dedicated Level Zero hardware Copy Engine queue (matches Fabric::copy(c) ordinal).
+// Immortal cache avoids destroying command lists after Fabric destroys ze_context at process exit.
+namespace {
+struct CopyQueueKey {
+  ze_context_handle_t ctx;
+  ze_device_handle_t dev;
+  bool operator==(const CopyQueueKey &o) const = default;
+};
+struct CopyQueueKeyHash {
+  size_t operator()(const CopyQueueKey &k) const noexcept {
+    return (reinterpret_cast<uintptr_t>(k.ctx) * 11400714819323198485ull) ^
+           (reinterpret_cast<uintptr_t>(k.dev) >> 4);
+  }
+};
+struct CopyQueueEntry {
+  sycl::context sctx;
+  sycl::queue *queue = nullptr;
+};
+struct CopyQueueCache {
+  std::mutex mu;
+  std::unordered_map<CopyQueueKey, CopyQueueEntry, CopyQueueKeyHash> map;
+};
+CopyQueueCache &copy_queue_cache() {
+  static auto *cache = new CopyQueueCache();
+  return *cache;
+}
+}  // namespace
+
+sycl::queue *hop3::copy_queue(sycl::queue &q) {
+  if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero) return nullptr;
+  const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+  const auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+  const CopyQueueKey key{zctx, zdev};
+  auto &cache = copy_queue_cache();
+  std::lock_guard<std::mutex> lk(cache.mu);
+  const auto it = cache.map.find(key);
+  if (it != cache.map.end() && it->second.sctx == q.get_context()) return it->second.queue;
+  const auto fam = l0::query_queue_families(zdev);
+  if (fam.copy < 0 || fam.copy == fam.compute) {
+    cache.map.insert_or_assign(key, CopyQueueEntry{q.get_context(), nullptr});
+    return nullptr;
+  }
+  ze_command_queue_desc_t desc{};
+  desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+  desc.ordinal = static_cast<uint32_t>(fam.copy);
+  desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+  desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+  ze_command_list_handle_t list{};
+  if (zeCommandListCreateImmediate(zctx, zdev, &desc, &list) != ZE_RESULT_SUCCESS) return nullptr;
+  auto *cq = new sycl::queue(sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(
+      {list, q.get_device(), sycl::ext::oneapi::level_zero::ownership::transfer,
+       sycl::property_list{sycl::property::queue::in_order()}},
+      q.get_context()));
+  cache.map.insert_or_assign(key, CopyQueueEntry{q.get_context(), cq});
+  return cq;
 }
 
 // The allocator may already have touched or bound this host page. Ask
@@ -1244,20 +1671,92 @@ void hop3::check_dma(sycl::queue &q, const WireQuad &quad) {
 sycl::event hop3::copy_add(sycl::queue &q, const Plan &plan, const PairWire &wire, float *send, bf16 *out) {
   const OctDma &d = wire.quad.dma;
   const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
+  const bool local_is_lo = wire.quad.card < 4;
   const auto qp = mail::intra_quad_peers(wire.quad);
   const bool i8 = plan.format == Format::i8;
   // The peer's VRAM address goes exclusively to the copy engine.
   q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
   const auto inputs = plan.add_inputs(send, plan.receive(d.buf[card]), wire.quad.card);
   auto add = [&]<int Cols>() {
-    if (i8) return oct_dma_wait_add<Cols, true>(q, plan, inputs.lo, inputs.hi, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out, qp);
-    return oct_dma_wait_add<Cols>(q, plan, inputs.lo, inputs.hi, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out, qp);
+    if (i8) return oct_dma_wait_add<Cols, true>(q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out, qp);
+    return oct_dma_wait_add<Cols>(q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles, wire.error, out, qp);
   };
   auto ev = plan.add_cols() == 256 ? add.template operator()<256>()
           : plan.add_cols() == 128 ? add.template operator()<128>()
                                    : add.template operator()<kCols>();
   if (plan.split_rs()) return gather_take(q, plan, qp, wire.wait_cycles, wire.error, out);
   return ev;
+}
+
+sycl::event hop3::copy_add_mhc_post_pre(sycl::queue &q, const Plan &plan, const PairWire &wire, float *send,
+                                        bf16 *block_out, const MhcPostPreArgs &mhc) {
+  const bool valid_mhc = mhc.res && mhc.x && mhc.mix && mhc.weights.fn && mhc.weights.base && mhc.weights.scale &&
+                         mhc.scratch.part && mhc.scratch.count && plan.rows <= mhc.shape.rows_cap;
+  const bool can_fuse = valid_mhc && can_fuse_mhc_post_pre(plan, mhc.shape, plan.rows) && mhc.norm_w != nullptr &&
+                        mhc_esimd::cache_enabled();
+  const bf16 *fn_vnni = can_fuse ? mhc_esimd::cached_fn_vnni(q, mhc.shape.width(), mhc.weights.fn) : nullptr;
+  if (can_fuse && fn_vnni != nullptr) {
+    const OctDma &d = wire.quad.dma;
+    const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
+    const bool local_is_lo = wire.quad.card < 4;
+    const bool i8 = plan.format == Format::i8;
+    // The peer's VRAM address goes exclusively to the copy engine.
+    q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
+    const auto inputs = plan.add_inputs(send, plan.receive(d.buf[card]), wire.quad.card);
+    auto launch = [&]<int BR, int WG>() {
+      if (i8)
+        return oct_dma_wait_add_mhc_post_pre_launch<BR, WG, true>(
+            q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles,
+            wire.error, block_out, mhc, fn_vnni);
+      return oct_dma_wait_add_mhc_post_pre_launch<BR, WG, false>(
+          q, plan, inputs.lo, inputs.hi, local_is_lo, d.flags[card], d.flags[peer], d.sent, wire.wait_cycles,
+          wire.error, block_out, mhc, fn_vnni);
+    };
+    const bool wg20 = mhc.shape.hidden == 5120;
+    if (plan.rows == 1) return wg20 ? launch.template operator()<1, mhc_esimd::kWg5120>() : launch.template operator()<1, mhc_esimd::kWg>();
+    if (plan.rows <= 4) return wg20 ? launch.template operator()<4, mhc_esimd::kWg5120>() : launch.template operator()<4, mhc_esimd::kWg>();
+    return wg20 ? launch.template operator()<8, mhc_esimd::kWg5120>() : launch.template operator()<8, mhc_esimd::kWg>();
+  }
+  copy_add(q, plan, wire, send, block_out);
+  return mhc_post_pre(q, mhc.shape, plan.rows, mhc.res, block_out, mhc.weights, mhc.scratch, mhc.norm_w, mhc.x,
+                      mhc.mix, mhc.prev)
+      .done;
+}
+
+sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire,
+                                              int parity, bf16 *block_out, const MhcPostPreArgs &mhc) {
+  const OctDma &d = wire.quad.dma;
+  const size_t card = static_cast<size_t>(wire.quad.card);
+  const auto &pol = policy();
+  const int token_width = d.token_width ? d.token_width : n;
+  if (token_width <= 0 || token_width % kCols || n % token_width)
+    throw std::invalid_argument("TP8 requires whole tokens aligned to 64 columns");
+  const int p = parity & 1;
+  if (pol.rs && use_stripes(rows, n, token_width)) {
+    oct_intra_quad<0>(q, rows, n, wire, p, block_out, [=](int tok, int col) SYCL_ESIMD_FUNCTION {
+      return esimd::block_load<float, mail::kMailMsgWords>(part + static_cast<size_t>(tok) * token_width + col);
+    });
+    return mhc_post_pre(q, mhc.shape, rows, mhc.res, block_out, mhc.weights, mhc.scratch, mhc.norm_w, mhc.x,
+                        mhc.mix, mhc.prev)
+        .done;
+  }
+  check_dma(q, wire.quad);
+  const int tokens = rows * (n / token_width);
+  const Plan plan{rows, n, d.n_max, p, pol.format(tokens), token_width};
+  float *qout = plan.scratch(d.buf[card]);
+  float *send = plan.send(d.buf[card], qout);
+  const mail::QuadPeers qp = mail::intra_quad_peers(wire.quad);
+  const bool i8 = plan.format == Format::i8;
+  float *dst_buf = i8 ? qout : send;
+  const int ic = mail::quad_cols(rows, n, false);
+  if (ic == 256) oct_intra_quad<256>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
+  else if (ic == 128) oct_intra_quad<128>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
+  else oct_intra_quad<kCols>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
+  if (i8) {
+    if (token_width % 128 == 0) oct_quant_i8_full<128>(q, plan, qout, send, d.sent);
+    else oct_quant_i8_full<kCols>(q, plan, qout, send, d.sent);
+  }
+  return copy_add_mhc_post_pre(q, plan, wire, send, block_out, mhc);
 }
 
 sycl::event reduce_oct_dma(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {

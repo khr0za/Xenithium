@@ -463,13 +463,160 @@ bool folded_rs_ag() {
   return true;
 }
 
+// Verify 2-slice overlapped INT8 RS+AG DMA layout, disjoint flag/sent offsets, and bit-exact equivalence to 1-slice.
+bool two_slice_int8_rs_ag() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int H = 5120, N = mail::kMailMsgWords;
+  constexpr int stripes_per_tok = H / (4 * N);  // 10
+
+  // Verify R=1 bare decode skips RS+AG striping while R>=2 engages it.
+  if (hop3::use_stripes(1, 5120) || hop3::use_stripes(1, 4096) || hop3::use_stripes(1, 32 * 5120, 5120)) return false;
+  if (!hop3::use_stripes(2, 5120) || !hop3::use_stripes(2, 4096)) return false;
+
+  // Verify 2-slice flag/sent offsets stay disjoint and inside kOctDmaFlagBytes (64 uint32_t words).
+  constexpr size_t kFlagWords = k::kOctDmaFlagBytes / sizeof(uint32_t);
+  if (hop3::kSlice0FlagOff + 16 > kFlagWords || hop3::kSlice1FlagOff + 16 > kFlagWords) return false;
+  if (hop3::kSlice0FlagOff == hop3::kSlice1FlagOff) return false;
+  if (hop3::kSlice0EpochOff + 16 > kFlagWords || hop3::kSlice1EpochOff + 16 > kFlagWords) return false;
+  if (hop3::kSlice1ClaimOff >= kFlagWords || hop3::kSlice1DoneOff >= kFlagWords) return false;
+  if (hop3::kSlice0ClaimOff == hop3::kSlice1ClaimOff || hop3::kSlice0DoneOff == hop3::kSlice1DoneOff) return false;
+
+  // Verify can_fuse_mhc_post_pre eligibility.
+  k::MhcShape ms;
+  ms.hidden = 5120;
+  const hop3::Plan p_r1{1, 5120, 5120, 0, Format::bf16, 5120, false};
+  const hop3::Plan p_r4_rs{4, 5120, 5120, 0, Format::i8, 5120, true};
+  const hop3::Plan p_r9{9, 5120, 5120, 0, Format::i8, 5120, false};
+  if (!hop3::can_fuse_mhc_post_pre(p_r1, ms, 1)) return false;
+  if (hop3::can_fuse_mhc_post_pre(p_r4_rs, ms, 4) || hop3::can_fuse_mhc_post_pre(p_r9, ms, 9)) return false;
+  if (p_r1.two_slice() || p_r4_rs.two_slice()) return false;
+
+  struct Case {
+    int live_tokens;
+    int fold;
+    int rows;
+  };
+  const Case cases[] = {
+      {64, 32, 2},
+      {512, 31, 17},
+      {1024, 32, 32},
+  };
+  for (const Case &cs : cases) {
+    const int n = cs.fold * H;
+    const hop3::Plan plan{cs.rows, n, n, 1, Format::i8, H, true};
+    if (!plan.two_slice()) return false;
+    const hop3::Plan bf16_plan{cs.rows, n, n, 1, Format::bf16, H, true};
+    if (bf16_plan.two_slice()) return false;
+
+    const int mid = plan.slice_mid();
+    const int ntok0 = mid, ntok1 = plan.tokens() - mid;
+    if (ntok0 < 1 || ntok1 < 1 || ntok0 + ntok1 != plan.tokens()) return false;
+    const size_t s1_bytes = plan.slice1_offset() * sizeof(float);
+    if ((s1_bytes % 4096) != 0) return false;
+    if (plan.slice_bytes(ntok0) > s1_bytes || s1_bytes + plan.slice_bytes(ntok1) > plan.slot() * sizeof(float)) return false;
+
+    // Verify 2-slice compact scale/code layout and bit-exact 2-slice vs 1-slice + socket0/socket1 parity
+    // on sample tokens spanning both slice 0 and slice 1 (including the R=512 tail with stale 1e8f padding).
+    const int width = plan.width();
+    float dummy = 0.f;
+    const int sample_toks[] = {0, mid - 1, mid, std::min(cs.live_tokens - 1, plan.tokens() - 1)};
+    for (int tok : sample_toks) {
+      const int slice = tok < mid ? 0 : 1;
+      const int local_tok = slice == 0 ? tok : tok - mid;
+      const int slice_ntok = slice == 0 ? ntok0 : ntok1;
+      for (int lane = 0; lane < stripes_per_tok; ++lane) {
+        const size_t local_at = (static_cast<size_t>(local_tok) * stripes_per_tok + lane) * N;
+        const size_t global_at = (static_cast<size_t>(tok) * stripes_per_tok + lane) * N;
+        if (plan.scale_index(static_cast<uint32_t>(local_at)) != static_cast<uint32_t>(local_tok)) return false;
+        if (plan.scale_index(static_cast<uint32_t>(global_at)) != static_cast<uint32_t>(tok)) return false;
+        if (plan.slice_scales(&dummy, slice_ntok) != &dummy + static_cast<size_t>(slice_ntok) * width / 4)
+          return false;
+      }
+    }
+
+    // End-to-end 1-slice vs 2-slice buffer roundtrip on a 2-slice buffer layout (slot 2 send, slot 0/1 recv).
+    const size_t slice_floats = plan.slice1_offset();
+    std::vector<float> send_1s[2], recv_1s[2], send_2s[2], recv_2s[2];
+    for (int sock = 0; sock < 2; ++sock) {
+      send_1s[sock].assign(plan.bytes() / sizeof(float), 0.f);
+      recv_1s[sock].assign(plan.bytes() / sizeof(float), 0.f);
+      send_2s[sock].assign(2 * slice_floats, 0.f);
+      recv_2s[sock].assign(2 * slice_floats, 0.f);
+    }
+    const int card = 1;  // representative rank inside each socket
+    for (int tok : sample_toks) {
+      const int slice = tok < mid ? 0 : 1;
+      const int local_tok = slice == 0 ? tok : tok - mid;
+      const int slice_ntok = slice == 0 ? ntok0 : ntok1;
+      for (int sock = 0; sock < 2; ++sock) {
+        float vals[1280];
+        float peak = 0.f;
+        for (int c = 0; c < width; ++c) {
+          const int lane = c / N, elem = c % N;
+          const int full_col = lane * 4 * N + card * N + elem;
+          float sum = 0.f;
+          for (int r = 0; r < 4; ++r)
+            sum += combine_sample(sock * 4 + r, static_cast<size_t>(tok) * H + full_col, false);
+          vals[c] = sum;
+          peak = std::max(peak, std::abs(sum));
+        }
+        const float sc = hop3::row_scale(peak);
+        const float inv = peak > 0.f ? 127.f / peak : 0.f;
+        plan.scales(send_1s[sock].data())[tok] = sc;
+        float *s2 = send_2s[sock].data() + (slice ? slice_floats : 0u);
+        plan.slice_scales(s2, slice_ntok)[local_tok] = sc;
+        for (int c = 0; c < width; ++c) {
+          const auto code = static_cast<int8_t>(std::clamp(std::nearbyint(vals[c] * inv), -127.f, 127.f));
+          std::memcpy(reinterpret_cast<char *>(send_1s[sock].data()) + static_cast<size_t>(tok) * width + c, &code, 1);
+          std::memcpy(reinterpret_cast<char *>(s2) + static_cast<size_t>(local_tok) * width + c, &code, 1);
+        }
+      }
+    }
+    for (int sock = 0; sock < 2; ++sock) {
+      std::memcpy(recv_1s[sock ^ 1].data(), send_1s[sock].data(), plan.bytes());
+      std::memcpy(recv_2s[sock ^ 1].data(), send_2s[sock].data(), plan.slice_bytes(ntok0));
+      std::memcpy(recv_2s[sock ^ 1].data() + slice_floats, send_2s[sock].data() + slice_floats, plan.slice_bytes(ntok1));
+    }
+    for (int tok : sample_toks) {
+      const int slice = tok < mid ? 0 : 1;
+      const int local_tok = slice == 0 ? tok : tok - mid;
+      const int slice_ntok = slice == 0 ? ntok0 : ntok1;
+      const size_t s_off = slice ? slice_floats : 0u;
+      const auto in1_s0 = plan.add_inputs(send_1s[0].data(), recv_1s[0].data(), card);
+      const auto in2_s0 = plan.add_inputs(send_2s[0].data() + s_off, recv_2s[0].data() + s_off, card);
+      const auto in2_s1 = plan.add_inputs(send_2s[1].data() + s_off, recv_2s[1].data() + s_off, 4 + card);
+      for (int c = 0; c < width; c += 64) {
+        const size_t g_at = static_cast<size_t>(tok) * width + c;
+        const size_t l_at = static_cast<size_t>(local_tok) * width + c;
+        auto dec1 = [&](const float *p) {
+          int8_t code = 0;
+          std::memcpy(&code, reinterpret_cast<const char *>(p) + g_at, 1);
+          return static_cast<float>(code) * plan.scales(p)[plan.scale_index(static_cast<uint32_t>(g_at))];
+        };
+        auto dec2 = [&](const float *p) {
+          int8_t code = 0;
+          std::memcpy(&code, reinterpret_cast<const char *>(p) + l_at, 1);
+          return static_cast<float>(code) * plan.slice_scales(p, slice_ntok)[plan.scale_index(static_cast<uint32_t>(l_at))];
+        };
+        const float r_1s = float(bf16(dec1(in1_s0.lo) + dec1(in1_s0.hi)));
+        const float r_2s_s0 = float(bf16(dec2(in2_s0.lo) + dec2(in2_s0.hi)));
+        const float r_2s_s1 = float(bf16(dec2(in2_s1.lo) + dec2(in2_s1.hi)));
+        if (std::bit_cast<uint32_t>(r_2s_s0) != std::bit_cast<uint32_t>(r_1s)) return false;
+        if (std::bit_cast<uint32_t>(r_2s_s0) != std::bit_cast<uint32_t>(r_2s_s1)) return false;
+      }
+    }
+  }
+  std::printf("TP8 2-slice overlapped INT8 RS+AG + mHC fuse eligibility passed, max_socket_delta=0\n");
+  return true;
+}
+
 // Sample both halves of each tile. The reference stages the FP32 combine
 // before Hop 1 and computes its peaks in full-row order, independently of
 // the compact layout. Alternate parity on the same eight DMA allocations.
 bool oct(bool rs, bool b16, Format format) {
   constexpr int n = 5120, stride = 64, samples = n / stride;
   const bool i8 = format == Format::i8;
-  const int width = rs ? n / 4 : n;
   setenv("XEN_WIRE_RS_HOP3_AG", rs ? "1" : "0", 1);
   setenv("XEN_WIRE_HOP1_BF16", b16 ? "1" : "0", 1);
   setenv("XEN_WIRE_HOP3_INT8", i8 ? "1" : "0", 1);
@@ -478,7 +625,10 @@ bool oct(bool rs, bool b16, Format format) {
   std::vector<float> buffers[8];
   for (auto &buf : buffers) buf.resize(3 * kPairRows * n);
   for (int rows = 1; rows <= 32; ++rows) {
-    const hop3::Plan plan{rows, n, n, rows & 1, policy.format(rows), n, policy.rs && hop3::use_stripes(rows, n)};
+    const bool row_rs = policy.rs && hop3::use_stripes(rows, n);
+    if (rows == 1 && row_rs) return false;  // R=1 bare decode must skip RS+AG striping
+    const int width = row_rs ? n / 4 : n;
+    const hop3::Plan plan{rows, n, n, rows & 1, policy.format(rows), n, row_rs};
     if (plan.format != format || plan.width() != width || plan.elements() != size_t(rows * width)) return false;
     if (plan.bytes() != size_t(rows * (i8 ? width + 4 : 2 * width))) return false;
     float *send[8], *recv[8];
@@ -493,7 +643,7 @@ bool oct(bool rs, bool b16, Format format) {
           const size_t at = r * width + c;
           const size_t full = plan.full_offset(at, rank);
           if (full >= size_t(rows * n) || full % stride) return false;
-          if (rs) {
+          if (row_rs) {
             const xenithium::kernels::mail::QuadTile tile{full};
             if (tile.owner() != rank || tile.partial(0) != (at / 128) * 512 + at % 128) return false;
           } else if (full != at) return false;
@@ -546,7 +696,7 @@ bool oct(bool rs, bool b16, Format format) {
           };
           const int col = (plan.full_offset(at, card % 4) % n) / stride;
           const float result = bf16(decode(in.lo) + decode(in.hi));
-          for (int d = 0; d < (rs ? 4 : 1); ++d) {
+          for (int d = 0; d < (row_rs ? 4 : 1); ++d) {
             float &out = gathered[card ^ d][col];
             if (!std::isnan(out)) return false;
             out = result;
@@ -556,13 +706,13 @@ bool oct(bool rs, bool b16, Format format) {
       float peak[2][4]{};
       for (int s = 0; s < 2; ++s) {
         for (int j = 0; j < samples; ++j) {
-          float &amax = peak[s][rs ? j / 2 % 4 : 0];
+          float &amax = peak[s][row_rs ? j / 2 % 4 : 0];
           amax = std::max(amax, std::abs(ref[s][r * samples + j]));
         }
       }
       for (int j = 0; j < samples; ++j) {
         auto reference = [&](int s) {
-          const float v = ref[s][r * samples + j], m = peak[s][rs ? j / 2 % 4 : 0];
+          const float v = ref[s][r * samples + j], m = peak[s][row_rs ? j / 2 % 4 : 0];
           if (!i8) return round_bf16(v);
           return m ? int(std::nearbyint(v * (127.f / m))) * (m * (1.f / 127.f)) : 0.f;
         };
@@ -638,6 +788,10 @@ int main() {
   }
   if (!folded_rs_ag()) {
     std::fprintf(stderr, "Hop 3 folded prefill RS+AG failed\n");
+    return 1;
+  }
+  if (!two_slice_int8_rs_ag()) {
+    std::fprintf(stderr, "Hop 3 2-slice INT8 RS+AG or R=1 striping gate failed\n");
     return 1;
   }
   if (!quad()) {
