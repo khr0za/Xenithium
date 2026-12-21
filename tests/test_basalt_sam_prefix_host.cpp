@@ -2690,6 +2690,657 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
   }
 }
 
+// =====================================================================================================================
+// Part J: P14-B 1.0 TiB RAM-REST + Multi-Order SuffixDrafter Beam-Tree Fusion & Zero-Latency Async Prefetch
+// =====================================================================================================================
+
+struct P14bTreeCheck {
+  bool valid = false;
+  int max_depth = 0;
+  int beam0_depth = 0;
+};
+
+P14bTreeCheck check_p14b_tree(const std::vector<int32_t> &drafts, const std::vector<int> &parents, int max_nodes,
+                              int max_depth) {
+  P14bTreeCheck out{};
+  const int R = static_cast<int>(parents.size());
+  if (R < 2 || R > max_nodes || drafts.size() + 1 != parents.size() || parents[0] != -1) return out;
+  std::vector<int> dep(static_cast<size_t>(R), 0);
+  int max_d = 0;
+  for (int j = 1; j < R; ++j) {
+    const int p = parents[static_cast<size_t>(j)];
+    if (p < 0 || p >= j) return out;
+    dep[static_cast<size_t>(j)] = dep[static_cast<size_t>(p)] + 1;
+    if (dep[static_cast<size_t>(j)] > max_depth) return out;
+    max_d = std::max(max_d, dep[static_cast<size_t>(j)]);
+    for (int prev = p + 1; prev < j; ++prev) {
+      if (parents[static_cast<size_t>(prev)] == p &&
+          drafts[static_cast<size_t>(prev - 1)] == drafts[static_cast<size_t>(j - 1)]) {
+        return out;
+      }
+    }
+  }
+  int cur = 0, b0 = 0;
+  while (true) {
+    int nxt = -1;
+    for (int j = cur + 1; j < R; ++j) {
+      if (parents[static_cast<size_t>(j)] == cur) {
+        nxt = j;
+        break;
+      }
+    }
+    if (nxt < 0) break;
+    ++b0;
+    cur = nxt;
+  }
+  out.valid = true;
+  out.max_depth = max_d;
+  out.beam0_depth = b0;
+  return out;
+}
+
+// Host fake mimicking DeepSeek-V4.1 DSpark beam16 StepAdapter (R <= 16 native trees, depth-5 Beam-0 + 10 side nodes).
+struct P14bBeamTreeModel final : core::StepModel {
+  enum : int { kTreeBudget = 16, kBeam0Depth = 5 };
+  enum : int64_t { kCap = 4096 };
+
+  struct SlotState {
+    std::vector<int32_t> seq;
+    uint64_t h = kSeed;
+    std::vector<int> parents;
+  };
+
+  int num_slots = 1;
+  bool emit_beam_tree = true;
+  int verify_sleep_us = 0;
+  std::vector<int32_t> rule_stem;
+  std::vector<int32_t> rule_cont;
+
+  std::vector<SlotState> st;
+  int32_t last_pf_pick = 1;
+  std::vector<int32_t> last_picks;
+  std::vector<int> last_seg_slots;
+  std::vector<std::vector<std::vector<int32_t>>> last_seg_seqs;
+  std::vector<std::vector<uint64_t>> last_seg_hs;
+
+  // Last emitted DSpark tree before BatchEngine fusion (for bit-identical fallback check).
+  std::vector<int32_t> last_dspark_drafts;
+  std::vector<int> last_dspark_parents;
+
+  std::atomic<int> draft_calls{0};
+  std::atomic<int> verify_calls{0};
+  std::atomic<int> tree_verify_calls{0};
+  std::atomic<int> tree_errors{0};
+  std::atomic<int> max_verified_rows{0};
+  std::atomic<int> max_verified_depth{0};
+  std::atomic<int> unchanged_tree_verifies{0};
+
+  explicit P14bBeamTreeModel(int slots_in = 1) : num_slots(slots_in), st(static_cast<size_t>(slots_in)) {}
+
+  int32_t target_next(const std::vector<int32_t> &seq, uint64_t h) const {
+    if (!rule_stem.empty() && !rule_cont.empty()) {
+      const size_t sl = rule_stem.size();
+      for (size_t k = 0; k < rule_cont.size(); ++k) {
+        const size_t need = sl + k;
+        if (seq.size() >= need) {
+          bool ok = true;
+          for (size_t i = 0; i < sl && ok; ++i) ok &= (seq[seq.size() - need + i] == rule_stem[i]);
+          for (size_t i = 0; i < k && ok; ++i) ok &= (seq[seq.size() - k + i] == rule_cont[i]);
+          if (ok) return rule_cont[k];
+        }
+      }
+    }
+    return pick_from(h);
+  }
+
+  int64_t vocab() const override { return kVocab; }
+  int64_t capacity() const override { return kCap; }
+  int slots() const override { return num_slots; }
+  int max_rows() const override { return num_slots * kTreeBudget; }
+  int seg_rows_max() const override { return kTreeBudget; }
+  int step_rows_at(int sequences) const override { return sequences <= 1 ? kTreeBudget : sequences * (1 + kBeam0Depth); }
+  int prefill_chunk() const override { return 1024; }
+  bool unequal_segments() const override { return true; }
+  std::vector<RowClasses> conf_layouts(int sequences) const override {
+    if (sequences == 0) return {RowClasses{0, 0, 0}};
+    return {};
+  }
+  int draft_depth(int sequences) const override { return sequences <= 1 ? kBeam0Depth : 4; }
+  bool verifies_trees(std::span<const int> sl, std::span<const int>) const override { return sl.size() == 1; }
+  bool supports_sam_branch() const override { return true; }
+  std::vector<int> draft_parents(int slot) const override { return st[static_cast<size_t>(slot)].parents; }
+
+  void begin(int slot) override {
+    auto &s = st[static_cast<size_t>(slot)];
+    s.seq.clear();
+    s.h = kSeed;
+    s.parents.clear();
+  }
+
+  void prefill(int slot, const int32_t *tokens, int n, int32_t) override {
+    auto &s = st[static_cast<size_t>(slot)];
+    for (int i = 0; i < n; ++i) {
+      s.seq.push_back(tokens[i]);
+      s.h = mix_h(s.h, tokens[i]);
+    }
+    last_pf_pick = target_next(s.seq, s.h);
+  }
+
+  int32_t prefill_pick() override { return last_pf_pick; }
+  void prefill_logits(std::vector<float> &row) override {
+    row.assign(kVocab, -2.0f);
+    row[static_cast<size_t>(last_pf_pick)] = kTopLogit;
+  }
+
+  void step(const std::vector<int> &slots_in, const int32_t *tokens) override {
+    last_picks.assign(slots_in.size(), 0);
+    for (size_t i = 0; i < slots_in.size(); ++i) {
+      auto &s = st[static_cast<size_t>(slots_in[i])];
+      s.seq.push_back(tokens[i]);
+      s.h = mix_h(s.h, tokens[i]);
+      last_picks[i] = target_next(s.seq, s.h);
+    }
+  }
+
+  void picks(int rows, int32_t *out) override {
+    for (int r = 0; r < rows; ++r) out[r] = last_picks[static_cast<size_t>(r)];
+  }
+  void logits(int rows, std::vector<float> &out) override {
+    out.assign(static_cast<size_t>(rows) * kVocab, -2.0f);
+    for (int r = 0; r < rows; ++r)
+      out[static_cast<size_t>(r) * kVocab + static_cast<size_t>(last_picks[static_cast<size_t>(r)])] = kTopLogit;
+  }
+
+  std::vector<int32_t> build_dspark_beam16(int slot, int32_t anchor, int depth) {
+    auto &s = st[static_cast<size_t>(slot)];
+    s.parents.clear();
+    if (depth <= 0) return {};
+    ++draft_calls;
+    const int d0 = std::min(depth, static_cast<int>(kBeam0Depth));
+    std::vector<int32_t> sim_seq = s.seq;
+    uint64_t sim_h = s.h;
+    sim_seq.push_back(anchor);
+    sim_h = mix_h(sim_h, anchor);
+
+    std::vector<int32_t> drafts;
+    drafts.reserve(kTreeBudget - 1);
+    if (!emit_beam_tree) {
+      for (int k = 0; k < d0; ++k) {
+        const int32_t tok = target_next(sim_seq, sim_h);
+        drafts.push_back(tok);
+        sim_seq.push_back(tok);
+        sim_h = mix_h(sim_h, tok);
+      }
+      return drafts;
+    }
+
+    // Build a full 16-node DSpark beam16 tree: root 0 + Beam-0 chain 1..d0 + (15-d0) deterministic side nodes.
+    s.parents.reserve(kTreeBudget);
+    s.parents.push_back(-1);
+    for (int k = 0; k < d0; ++k) {
+      const int32_t tok = target_next(sim_seq, sim_h);
+      drafts.push_back(tok);
+      s.parents.push_back(k);
+      sim_seq.push_back(tok);
+      sim_h = mix_h(sim_h, tok);
+    }
+    const int side_parents[10] = {0, 6, 7, 1, 9, 0, 11, 2, 13, 3};
+    for (int si = 0; si < 10 && static_cast<int>(s.parents.size()) < kTreeBudget; ++si) {
+      const int p = std::min(side_parents[si], static_cast<int>(s.parents.size()) - 1);
+      int32_t alt = 1 + static_cast<int32_t>((static_cast<uint64_t>(anchor) * 31ull + static_cast<uint64_t>(si) * 97ull +
+                                              static_cast<uint64_t>(s.seq.size()) * 13ull) %
+                                             static_cast<uint64_t>(kVocab - 1));
+      // Guarantee distinct sibling tokens under parent p.
+      for (int tries = 0; tries < 16; ++tries) {
+        bool dup = false;
+        for (int u = p + 1; u < static_cast<int>(s.parents.size()); ++u)
+          if (s.parents[static_cast<size_t>(u)] == p && drafts[static_cast<size_t>(u - 1)] == alt) dup = true;
+        if (!dup) break;
+        alt = 1 + (alt % (kVocab - 1));
+      }
+      drafts.push_back(alt);
+      s.parents.push_back(p);
+    }
+    last_dspark_drafts = drafts;
+    last_dspark_parents = s.parents;
+    return drafts;
+  }
+
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int) override {
+    return build_dspark_beam16(slot, first, depth);
+  }
+
+  void verify(const std::vector<SpecSeg> &segs) override {
+    if (verify_sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(verify_sleep_us));
+    ++verify_calls;
+    last_picks.clear();
+    last_seg_slots.clear();
+    last_seg_seqs.clear();
+    last_seg_hs.clear();
+    for (const auto &seg : segs) {
+      int prev_max_r = max_verified_rows.load();
+      while (seg.rows > prev_max_r && !max_verified_rows.compare_exchange_weak(prev_max_r, seg.rows)) {}
+      if (seg.rows > kTreeBudget) ++tree_errors;
+      std::vector<int> dep(static_cast<size_t>(seg.rows), 0);
+      int seg_max_d = 0;
+      if (seg.parent != nullptr) {
+        ++tree_verify_calls;
+        if (seg.parent[0] != -1) ++tree_errors;
+        for (int r = 1; r < seg.rows; ++r) {
+          const int p = seg.parent[r];
+          if (p < 0 || p >= r) {
+            ++tree_errors;
+          } else {
+            dep[static_cast<size_t>(r)] = dep[static_cast<size_t>(p)] + 1;
+            seg_max_d = std::max(seg_max_d, dep[static_cast<size_t>(r)]);
+          }
+        }
+        if (static_cast<size_t>(seg.rows) == last_dspark_parents.size()) {
+          bool same = true;
+          for (int r = 0; r < seg.rows && same; ++r) same &= (seg.parent[r] == last_dspark_parents[static_cast<size_t>(r)]);
+          for (int r = 1; r < seg.rows && same; ++r) same &= (seg.tokens[r] == last_dspark_drafts[static_cast<size_t>(r - 1)]);
+          if (same) ++unchanged_tree_verifies;
+        }
+      } else {
+        seg_max_d = seg.rows - 1;
+      }
+      int prev_max_d = max_verified_depth.load();
+      while (seg_max_d > prev_max_d && !max_verified_depth.compare_exchange_weak(prev_max_d, seg_max_d)) {}
+
+      const auto &s = st[static_cast<size_t>(seg.slot)];
+      std::vector<std::vector<int32_t>> rseqs(static_cast<size_t>(seg.rows));
+      std::vector<uint64_t> rhs(static_cast<size_t>(seg.rows));
+      for (int r = 0; r < seg.rows; ++r) {
+        const int par = seg.parent ? seg.parent[r] : (r - 1);
+        rseqs[static_cast<size_t>(r)] = par < 0 ? s.seq : rseqs[static_cast<size_t>(par)];
+        rhs[static_cast<size_t>(r)] = par < 0 ? s.h : rhs[static_cast<size_t>(par)];
+        rseqs[static_cast<size_t>(r)].push_back(seg.tokens[r]);
+        rhs[static_cast<size_t>(r)] = mix_h(rhs[static_cast<size_t>(r)], seg.tokens[r]);
+        last_picks.push_back(target_next(rseqs[static_cast<size_t>(r)], rhs[static_cast<size_t>(r)]));
+      }
+      last_seg_slots.push_back(seg.slot);
+      last_seg_seqs.push_back(std::move(rseqs));
+      last_seg_hs.push_back(std::move(rhs));
+    }
+  }
+
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    std::vector<std::vector<int32_t>> out(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      const int sl = last_seg_slots[i];
+      auto &s = st[static_cast<size_t>(sl)];
+      const int last_row = a[i].path ? a[i].path[a[i].n - 1] : (a[i].n - 1);
+      s.seq = last_seg_seqs[i][static_cast<size_t>(last_row)];
+      s.h = last_seg_hs[i][static_cast<size_t>(last_row)];
+      if (a[i].depth > 0 && a[i].next != nullptr) {
+        out[i] = build_dspark_beam16(sl, a[i].next[a[i].n - 1], a[i].depth);
+      } else {
+        s.parents.clear();
+      }
+    }
+    return out;
+  }
+};
+
+void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
+  // (a1) Unit test: non-empty 16-node DSpark beam16 tree + GlobalRamCorpus Beam-0 depth-5 leaf match
+  //      extends Beam-0 to depth 14 inside R <= 16 while preserving Beam-0 depth-5 IDs/parents and tree invariants.
+  {
+    auto corpus = core::GlobalRamCorpus::create({.ram_budget_bytes = 8ull << 20});
+    // Corpus holds a 5-gram Beam-0 leaf pattern {501..505} followed by 9 exact tokens {601..609}.
+    std::vector<int32_t> doc = {71, 72, 73, 501, 502, 503, 504, 505, 601, 602, 603, 604, 605, 606, 607, 608, 609, 79};
+    corpus->ingest(doc);
+
+    core::SuffixDrafter sam(3, 1024, corpus);
+    std::vector<int32_t> hist = {901, 902, 903, 904, 905, 906};  // no root match in corpus!
+    sam.push(hist.data(), hist.size());
+
+    // Original 16-node DSpark beam16 tree (Beam-0 depth 5 at indices 1..5 + 10 side-branch nodes 6..15).
+    std::vector<int32_t> drafts = {501, 502, 503, 504, 505, 801, 802, 803, 804, 805, 806, 807, 808, 809, 810};
+    std::vector<int> parents = {-1, 0, 1, 2, 3, 4, 0, 6, 7, 1, 9, 0, 11, 2, 13, 3};
+    const core::SuffixProposal empty_direct;
+
+    const auto res = sam.fuse_beam_tree(drafts, parents, empty_direct, 16, 15, 5, kVocab);
+    const auto chk = check_p14b_tree(drafts, parents, 16, 15);
+    bool b0_intact = parents.size() == 16 && drafts.size() == 15;
+    for (int j = 0; j < 6 && b0_intact; ++j) b0_intact &= (parents[static_cast<size_t>(j)] == j - 1);
+    for (int j = 0; j < 5 && b0_intact; ++j) b0_intact &= (drafts[static_cast<size_t>(j)] == 501 + j);
+    // Verify top surviving side node 6 (parent 0, token 801) stayed intact and grafted chain 7..15 holds 601..609.
+    bool ext_ok = b0_intact && parents[6] == 0 && drafts[5] == 801 && parents[7] == 5 && drafts[6] == 601;
+    for (int k = 1; k < 9 && ext_ok; ++k) {
+      ext_ok &= (parents[static_cast<size_t>(7 + k)] == 6 + k && drafts[static_cast<size_t>(6 + k)] == 601 + k);
+    }
+    expect(res.modified && res.grafted_nodes == 9 && res.pruned_nodes == 9 && res.beam0_depth_before == 5 &&
+               res.beam0_depth_after == 14 && chk.valid && chk.max_depth == 14 && ext_ok &&
+               sam.last_graft_count() == 9 && sam.last_graft_mask() != 0ull,
+           "P14-B fuse_beam_tree extends Beam-0 depth-5 leaf to depth 14 inside R=16 with intact Beam-0 IDs & parents");
+
+    // Partial root match (3-gram match_len=3) grafts cleanly onto an 8-node beam8 tree inside R <= 16.
+    std::vector<int32_t> doc_part = {904, 905, 906, 501, 777, 778, 779};
+    corpus->ingest(doc_part);
+    const auto part_direct = sam.propose(8, 3, kVocab);
+    std::vector<int32_t> b8_drafts = {501, 502, 503, 504, 505, 811, 812};
+    std::vector<int> b8_parents = {-1, 0, 1, 2, 3, 4, 0, 1};
+    const auto r_b8 = sam.fuse_beam_tree(b8_drafts, b8_parents, part_direct, 16, 15, 5, kVocab);
+    const auto chk_b8 = check_p14b_tree(b8_drafts, b8_parents, 16, 15);
+    bool has_part_tok = std::find(b8_drafts.begin(), b8_drafts.end(), 777) != b8_drafts.end();
+    expect(r_b8.modified && r_b8.pruned_nodes <= 1 && chk_b8.valid && chk_b8.max_depth >= 12 && has_part_tok,
+           "P14-B fuse_beam_tree grafts both Beam-0 leaf extension and partial root match into beam8 tree inside R<=16");
+  }
+
+  // (a2) End-to-end BatchEngine test: non-empty DSpark beam16 tree + GlobalRamCorpus Beam-0 depth-5 leaf extension
+  //      reaches depth 12..15 inside R <= 16, stays bit-exact, and beats depth-5 tau cleanly.
+  {
+    // Target matches Beam-0's 5 tokens (stem) -> outputs 10 continuation tokens (total 15 drafts from root!).
+    std::vector<int32_t> prompt_seed = {40, 41, 42, 43, 44, 45, 46, 47};
+    // Compute exact deterministic 5 tokens emitted after prompt_seed (from hash chain).
+    uint64_t h = kSeed;
+    for (int32_t t : prompt_seed) h = mix_h(h, t);
+    const int32_t first_tok = pick_from(h);
+    h = mix_h(h, first_tok);
+    std::vector<int32_t> b0_5(5);
+    for (int k = 0; k < 5; ++k) {
+      b0_5[static_cast<size_t>(k)] = pick_from(h);
+      h = mix_h(h, b0_5[static_cast<size_t>(k)]);
+    }
+    std::vector<int32_t> leaf_cont(10);
+    for (int k = 0; k < 10; ++k) leaf_cont[static_cast<size_t>(k)] = 1400 + k;
+
+    // Session 1 seeds GlobalRamCorpus with a different prefix + b0_5 + leaf_cont so Session 2 has NO root match,
+    // ONLY a Beam-0 depth-5 leaf match in GlobalRamCorpus!
+    std::vector<int32_t> session1 = {11, 12, 13, 14, 15, 16};
+    session1.insert(session1.end(), b0_5.begin(), b0_5.end());
+    session1.insert(session1.end(), leaf_cont.begin(), leaf_cont.end());
+    session1.push_back(19);
+
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 20;
+
+    // Baseline (lookup = 0): pure DSpark beam16 (max depth 5).
+    std::vector<int32_t> ref_out;
+    int ref_verifies = 0, ref_max_d = 0;
+    {
+      P14bBeamTreeModel m_ref(1);
+      m_ref.rule_stem = b0_5;
+      m_ref.rule_cont = leaf_cont;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.lookup = 0;
+      ref_out = run_one_fresh(m_ref, bc, prompt_seed, sp);
+      ref_verifies = m_ref.verify_calls.load();
+      ref_max_d = m_ref.max_verified_depth.load();
+    }
+
+    // P14-B (lookup = 3): Session 1 populates GlobalRamCorpus -> Session 2 fuses Beam-0 depth-5 leaf to depth 15!
+    P14bBeamTreeModel m_p14(1);
+    m_p14.rule_stem = b0_5;
+    m_p14.rule_cont = leaf_cont;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    core::BatchEngine eng(m_p14, bc);
+    Collect col;
+    eng.start(&col);
+    core::SamplingParams sp_seed = sp;
+    sp_seed.max_tokens = 2;
+    eng.submit(1, session1, sp_seed);
+    col.wait_finished(1);
+    const int ver_before = m_p14.verify_calls.load();
+    m_p14.max_verified_depth.store(0);
+    m_p14.max_verified_rows.store(0);
+
+    eng.submit(2, prompt_seed, sp);
+    const bool done2 = col.wait_finished(2);
+    const int ver_s2 = m_p14.verify_calls.load() - ver_before;
+    const auto st = eng.stats();
+    eng.stop();
+
+    expect(done2 && col.toks[2] == ref_out && ref_out.size() == 20 && m_p14.tree_errors.load() == 0 &&
+               ref_max_d == 5 && m_p14.max_verified_rows.load() <= 16 && m_p14.max_verified_depth.load() >= 12 &&
+               ver_s2 < ref_verifies && st.lookup_accepted_tokens >= 8,
+           "P14-B BatchEngine fuses GlobalRamCorpus Beam-0 leaf into beam16 tree (depth=" +
+               std::to_string(m_p14.max_verified_depth.load()) + ", R<=" +
+               std::to_string(m_p14.max_verified_rows.load()) + ", verifies " + std::to_string(ver_s2) + " vs " +
+               std::to_string(ref_verifies) + ", bit-exact)");
+  }
+
+  // (b) High-confidence match_len >= 5 root match (rate >= 0.50) skips GPU DSpark cleanly inside R <= 16,
+  //     and stops skipping when empirical acceptance rate falls below 0.50.
+  {
+    auto corpus = core::GlobalRamCorpus::create({.ram_budget_bytes = 8ull << 20});
+    std::vector<int32_t> stem5 = {310, 311, 312, 313, 314};
+    std::vector<int32_t> cont14(14);
+    for (int i = 0; i < 14; ++i) cont14[static_cast<size_t>(i)] = 1600 + i;
+    std::vector<int32_t> doc = {21, 22, 23};
+    doc.insert(doc.end(), stem5.begin(), stem5.end());
+    doc.insert(doc.end(), cont14.begin(), cont14.end());
+    corpus->ingest(doc);
+
+    core::SuffixDrafter sam(3, 1024, corpus);
+    sam.push(stem5.data(), stem5.size());
+    const auto prop = sam.propose_tree(15, 15, 3, kVocab, false);
+    const bool skip_hi = prop.match_len == 5 && prop.tokens.size() >= 8 && prop.tokens.size() <= 15 &&
+                         sam.replaces_beam_launch(prop) && !sam.replaces_launch(prop);
+    // Drop empirical rate below 0.50 -> replaces_beam_launch must return false.
+    sam.observe(10, 0);
+    sam.observe(10, 0);
+    sam.observe(10, 0);
+    const bool skip_lo = sam.rate() < 0.50f && !sam.replaces_beam_launch(prop);
+    expect(skip_hi && skip_lo,
+           "P14-B replaces_beam_launch fires on match_len=5 (depth 8..15, rate>=0.50) and gates off at rate<0.50");
+
+    // End-to-end BatchEngine DSpark skip on an exact 5-token root match (stem4 + first_tok = match_len 5,
+    // strictly below both legacy 6-gram first_draft skip and 16-gram replaces_launch!).
+    std::vector<int32_t> stem4 = {320, 321, 322, 323};
+    std::vector<int32_t> p_seed = {51, 52, 53};
+    p_seed.insert(p_seed.end(), stem4.begin(), stem4.end());
+    p_seed.insert(p_seed.end(), cont14.begin(), cont14.end());
+
+    std::vector<int32_t> p_query = {61, 62, 63};
+    p_query.insert(p_query.end(), stem4.begin(), stem4.end());
+
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 14;
+
+    std::vector<int32_t> ref_skip;
+    {
+      P14bBeamTreeModel m_ref(1);
+      m_ref.rule_stem = stem4;
+      m_ref.rule_cont = cont14;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.lookup = 0;
+      ref_skip = run_one_fresh(m_ref, bc, p_query, sp);
+    }
+
+    P14bBeamTreeModel m_skip(1);
+    m_skip.rule_stem = stem4;
+    m_skip.rule_cont = cont14;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    core::BatchEngine eng(m_skip, bc);
+    Collect col;
+    eng.start(&col);
+    core::SamplingParams sp1 = sp;
+    sp1.max_tokens = 1;
+    eng.submit(1, p_seed, sp1);
+    col.wait_finished(1);
+    const int drafts_before = m_skip.draft_calls.load();
+    const int ver_before = m_skip.verify_calls.load();
+    m_skip.max_verified_rows.store(0);
+
+    eng.submit(2, p_query, sp);
+    const bool ok2 = col.wait_finished(2);
+    const int drafts_s2 = m_skip.draft_calls.load() - drafts_before;
+    const int ver_s2 = m_skip.verify_calls.load() - ver_before;
+    const auto st = eng.stats();
+    eng.stop();
+
+    expect(ok2 && col.toks[2] == ref_skip && ref_skip.size() == 14 && drafts_s2 == 0 && ver_s2 <= 2 &&
+               m_skip.max_verified_rows.load() <= 16 && m_skip.tree_errors.load() == 0 && st.lookup_steps > 0 &&
+               st.lookup_accepted_tokens >= 10,
+           "P14-B high-confidence match_len>=5 root match skips GPU DSpark (draft_calls=0, R<=16, bit-exact)");
+  }
+
+  // (c) Fallback when GlobalRamCorpus has no hit: original DSpark beam tree stays bit-identical.
+  {
+    auto corpus = core::GlobalRamCorpus::create({.ram_budget_bytes = 4ull << 20});
+    core::SuffixDrafter sam(3, 1024, corpus);
+    std::vector<int32_t> hist = {101, 102, 103, 104, 105};
+    sam.push(hist.data(), hist.size());
+    std::vector<int32_t> orig_d = {201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215};
+    std::vector<int> orig_p = {-1, 0, 1, 2, 3, 4, 0, 6, 7, 1, 9, 0, 11, 2, 13, 3};
+    auto d_copy = orig_d;
+    auto p_copy = orig_p;
+    const auto res = sam.fuse_beam_tree(d_copy, p_copy, {}, 16, 15, 5, kVocab);
+    expect(!res.modified && d_copy == orig_d && p_copy == orig_p && sam.last_graft_mask() == 0ull,
+           "P14-B fuse_beam_tree leaves DSpark beam tree bit-identical when GlobalRamCorpus has no hit");
+
+    // End-to-end novel prompt: zero hits -> every verified DSpark tree is bit-identical to original.
+    std::vector<int32_t> novel_p = {1701, 1702, 1703, 1704, 1705, 1706, 1707, 1708};
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 24;
+    std::vector<int32_t> ref_novel;
+    {
+      P14bBeamTreeModel m_ref(1);
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.lookup = 0;
+      ref_novel = run_one_fresh(m_ref, bc, novel_p, sp);
+    }
+    {
+      P14bBeamTreeModel m_nov(1);
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.lookup = 3;
+      const auto got = run_one_fresh(m_nov, bc, novel_p, sp);
+      expect(got == ref_novel && m_nov.tree_verify_calls.load() > 0 &&
+                 m_nov.unchanged_tree_verifies.load() == m_nov.tree_verify_calls.load() &&
+                 m_nov.tree_errors.load() == 0,
+             "P14-B BatchEngine preserves bit-identical DSpark beam tree on GlobalRamCorpus miss");
+    }
+  }
+
+  // (d) Thread-safe async prefetch under repeated steps, concurrent corpus ingestion, and request cancellation.
+  {
+    auto corpus = core::GlobalRamCorpus::create({.ram_budget_bytes = 8ull << 20});
+    std::vector<int32_t> base_doc = {410, 411, 412, 413, 414, 415, 416, 1801, 1802, 1803, 1804, 1805, 1806, 1807, 1808, 1809};
+    corpus->ingest(base_doc);
+
+    std::atomic<bool> stop_writer{false};
+    std::thread writer([&] {
+      std::vector<int32_t> noise(24);
+      int seq = 0;
+      while (!stop_writer.load(std::memory_order_relaxed) && seq < 256) {
+        for (size_t i = 0; i < noise.size(); ++i) noise[i] = 1900 + ((seq + static_cast<int>(i)) % 100);
+        corpus->ingest(noise);
+        ++seq;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    });
+
+    core::SuffixPrefetcher pf;
+    core::SuffixDrafter sam(3, 1024, corpus);
+    bool repeated_ok = true;
+    for (int step = 0; step < 64 && repeated_ok; ++step) {
+      core::VerifyPrefetchJob job;
+      job.request_id = 100 + static_cast<uint64_t>(step % 4);
+      job.base_pos = 16 + step;
+      job.tail_len = 5;
+      job.tail[0] = 410;
+      job.tail[1] = 411;
+      job.tail[2] = 412;
+      job.tail[3] = 413;
+      job.tail[4] = 414;
+      job.rows = 3;
+      job.seg_tokens[0] = 414;
+      job.seg_tokens[1] = 415;
+      job.seg_tokens[2] = 999;
+      job.seg_parents[0] = -1;
+      job.seg_parents[1] = 0;
+      job.seg_parents[2] = 0;
+      job.min_match = 3;
+      job.max_cont = 15;
+      job.vocab_limit = kVocab;
+      job.corpus = corpus;
+
+      const uint64_t gen = pf.submit(std::move(job));
+      if (step % 5 == 4) {
+        pf.cancel_and_wait(100 + static_cast<uint64_t>(step % 4));
+        core::VerifyPrefetchResult stale;
+        repeated_ok &= !pf.take(gen, stale);
+        continue;
+      }
+      core::VerifyPrefetchResult res;
+      repeated_ok &= pf.take(gen, res) && res.valid && res.rows == 3;
+      if (repeated_ok) {
+        sam.reset();
+        const int32_t hseq[7] = {410, 411, 412, 413, 414, 415, 416};
+        sam.push(hseq, 7);
+        const auto prop = sam.propose_from_prefetch(res, 1, 416, 15, 15, 5, kVocab, true);
+        repeated_ok &= (prop.match_len >= 7 && prop.tokens.size() == 9 && prop.tokens[0] == 1801 && prop.tokens[8] == 1809);
+      }
+    }
+    stop_writer.store(true, std::memory_order_relaxed);
+    writer.join();
+    expect(repeated_ok && pf.completed_jobs() >= 40,
+           "P14-B SuffixPrefetcher is thread-safe across 64 repeated steps, concurrent ingestion, and cancellation");
+
+    // End-to-end BatchEngine repeated steps + mid-flight request cancellation + post-cancel exact completion.
+    P14bBeamTreeModel m_c(2);
+    m_c.verify_sleep_us = 1500;  // 1.5 ms simulated GPU verify window overlapped with async host prefetch
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    core::BatchEngine eng(m_c, bc);
+    Collect col;
+    eng.start(&col);
+
+    std::vector<int32_t> p_cancel = {701, 702, 703, 704, 705, 706, 707, 708};
+    std::vector<int32_t> p_after = {751, 752, 753, 754, 755, 756, 757, 758};
+    core::SamplingParams sp_long;
+    sp_long.temperature = 0.0f;
+    sp_long.max_tokens = 256;
+    core::SamplingParams sp_after;
+    sp_after.temperature = 0.0f;
+    sp_after.max_tokens = 20;
+
+    eng.submit(10, p_cancel, sp_long);
+    const bool got_some = col.wait_tokens(10, 6, 5.0);
+    eng.cancel(10);
+    const bool fin_cancel = col.wait_finished(1, 10.0);
+
+    eng.submit(11, p_after, sp_after);
+    const bool fin_after = col.wait_finished(2, 10.0);
+    eng.stop();
+
+    std::vector<int32_t> ref_after;
+    {
+      P14bBeamTreeModel m_ref(1);
+      core::BatchConfig bc0;
+      bc0.eos_ids = {0};
+      bc0.log_interval_s = 0;
+      bc0.lookup = 0;
+      ref_after = run_one_fresh(m_ref, bc0, p_after, sp_after);
+    }
+
+    expect(got_some && fin_cancel && col.fin[10] == core::Finish::cancelled && fin_after &&
+               col.fin[11] == core::Finish::length && col.toks[11] == ref_after && m_c.tree_errors.load() == 0,
+           "P14-B BatchEngine async prefetch handles repeated steps and mid-flight cancellation cleanly");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2710,6 +3361,7 @@ int main() {
   test_p9_b1_nopad_and_draftless_lookup();
   test_p10d_draftless_lookup_graph_and_16k_guard();
   test_p12b_16k_prefix_skip_and_cow_hit();
+  test_p14b_ram_rest_beam_tree_fusion_and_prefetch();
 
   std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

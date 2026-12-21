@@ -42,6 +42,7 @@ constexpr int kMixedPrefillCap = 256; // hard mixed-load prefill chunk cap while
 // (zero VRAM, shared across every request served by the engine, isolated across engine instances).
 std::mutex g_corpus_mu;
 std::unordered_map<const BatchEngine *, std::shared_ptr<GlobalRamCorpus>> g_engine_corpora;
+std::unordered_map<const BatchEngine *, std::shared_ptr<SuffixPrefetcher>> g_engine_prefetchers;
 
 std::shared_ptr<GlobalRamCorpus> engine_corpus(const BatchEngine *eng, bool create) {
   std::lock_guard<std::mutex> lk(g_corpus_mu);
@@ -57,6 +58,63 @@ void drop_engine_corpus(const BatchEngine *eng) {
   std::lock_guard<std::mutex> lk(g_corpus_mu);
   g_engine_corpora.erase(eng);
 }
+
+std::shared_ptr<SuffixPrefetcher> engine_prefetcher(const BatchEngine *eng, bool create) {
+  std::lock_guard<std::mutex> lk(g_corpus_mu);
+  auto it = g_engine_prefetchers.find(eng);
+  if (it != g_engine_prefetchers.end()) return it->second;
+  if (!create) return nullptr;
+  auto pf = std::make_shared<SuffixPrefetcher>();
+  g_engine_prefetchers.emplace(eng, pf);
+  return pf;
+}
+
+void drop_engine_prefetcher(const BatchEngine *eng) {
+  std::shared_ptr<SuffixPrefetcher> pf;
+  {
+    std::lock_guard<std::mutex> lk(g_corpus_mu);
+    auto it = g_engine_prefetchers.find(eng);
+    if (it != g_engine_prefetchers.end()) {
+      pf = std::move(it->second);
+      g_engine_prefetchers.erase(it);
+    }
+  }
+  if (pf) pf->cancel_and_wait(0);
+}
+
+void trim_proposal_to_nodes(SuffixProposal &p, int max_drafts) {
+  if (max_drafts <= 0) {
+    p = {};
+    return;
+  }
+  const size_t keep = static_cast<size_t>(max_drafts);
+  if (p.tokens.size() > keep) p.tokens.resize(keep);
+  if (p.scores.size() > keep) p.scores.resize(keep);
+  if (p.is_tree()) {
+    if (p.parents.size() > keep + 1) p.parents.resize(keep + 1);
+    bool chain = true;
+    for (size_t j = 1; j < p.parents.size(); ++j)
+      if (p.parents[j] != static_cast<int>(j) - 1) {
+        chain = false;
+        break;
+      }
+    if (chain) p.parents.clear();
+  }
+}
+
+struct VerifyPrefetchGuard {
+  std::shared_ptr<SuffixPrefetcher> pf;
+  uint64_t req_id = 0;
+  uint64_t gen = 0;
+
+  void disarm() {
+    gen = 0;
+    pf.reset();
+  }
+  ~VerifyPrefetchGuard() {
+    if (pf && gen != 0) pf->cancel_and_wait(req_id);
+  }
+};
 
 // Capability handshake without altering StepModel's vtable in batch_engine.hpp:
 // models supporting zero-pad arbitrary per-slot heterogeneous BatchWindow segments (#49)
@@ -412,6 +470,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
 
 BatchEngine::~BatchEngine() {
   stop();
+  drop_engine_prefetcher(this);
   drop_engine_corpus(this);
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
@@ -452,6 +511,9 @@ void BatchEngine::submit(uint64_t id, std::vector<int32_t> prompt, const Samplin
 }
 
 void BatchEngine::cancel(uint64_t id) {
+  if (cfg_.lookup > 0) {
+    if (auto pf = engine_prefetcher(this, false)) pf->cancel(id);
+  }
   {
     std::lock_guard<std::mutex> lk(mu_);
     cancels_.push_back(id);
@@ -969,6 +1031,43 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
     host |= r.host;
   }
+  // Zero-exposed-latency host GlobalRamCorpus prefetch overlapped with GPU target verify (13-24 ms).
+  VerifyPrefetchGuard pf_guard;
+  if (cfg_.lookup > 0 && N == 1 && !lk_only && rr[0] >= 1 && rr[0] <= VerifyPrefetchJob::kMaxRows) {
+    Req &r0 = *active_[dec[0]];
+    if (r0.sam && !r0.constraint) {
+      sam_sync(r0);
+      const auto &corp = r0.sam->corpus();
+      const auto &hist = r0.sam->history();
+      if (corp && !hist.empty()) {
+        VerifyPrefetchJob job;
+        job.request_id = r0.id;
+        job.base_pos = r0.pos;
+        const size_t tlen = std::min<size_t>(hist.size(), static_cast<size_t>(GlobalRamCorpus::kMaxMatch));
+        job.tail_len = static_cast<int>(tlen);
+        std::copy_n(hist.data() + (hist.size() - tlen), tlen, job.tail.data());
+        job.rows = rr[0];
+        const int32_t *t0 = toks.data() + off[0];
+        for (int r = 0; r < rr[0]; ++r) {
+          job.seg_tokens[static_cast<size_t>(r)] = t0[r];
+          job.seg_parents[static_cast<size_t>(r)] =
+              static_cast<int8_t>(is_tree[0] ? r0.tree[static_cast<size_t>(r)] : (r - 1));
+        }
+        job.min_match = sam_min_match();
+        job.max_cont = SuffixDrafter::kBeamFusionMaxNodes - 1;
+        job.vocab_limit = static_cast<int32_t>(m_.vocab());
+        job.corpus = corp;
+        if (auto pf = engine_prefetcher(this, true)) {
+          const uint64_t g = pf->submit(std::move(job));
+          if (g != 0) {
+            pf_guard.pf = std::move(pf);
+            pf_guard.req_id = r0.id;
+            pf_guard.gen = g;
+          }
+        }
+      }
+    }
+  }
   m_.verify(segs);
   std::vector<int32_t> dev(static_cast<size_t>(rows));
   m_.picks(rows, dev.data());
@@ -1197,12 +1296,55 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   int wide_acc = -1;  // the lone going request's accepted drafts this step
   for (int k = 0; k < N; ++k) {
     const int rk = rv[static_cast<size_t>(k)];  // the rows of its drafts (padded rows are not the drafter's)
+    Req &r = *active_[dec[static_cast<size_t>(k)]];
+    const uint64_t graft_mask = r.sam ? r.sam->last_graft_mask() : 0ull;
+    const int graft_cnt = r.sam ? r.sam->last_graft_count() : 0;
+    if (r.sam) r.sam->clear_graft_state();
     if (rk < 2) continue;
     auto &a = acc[static_cast<size_t>(k)];
     if (fin[static_cast<size_t>(k)] != Finish::none) continue;  // a stop cuts the row walk short: not an acceptance
     const int accepted = confirmed(k);
-    Req &r = *active_[dec[static_cast<size_t>(k)]];
     if (r.lk_used) continue;  // SAM's drafts: the neural drafter's acceptance is not observed
+    if (graft_mask != 0ull && graft_cnt > 0 && is_tree[static_cast<size_t>(k)] && a.path && a.n >= 1) {
+      int graft_acc = 0;
+      int neural_walked = 0;
+      for (int p_i = 1; p_i < a.n; ++p_i) {
+        const int node_id = a.path[p_i];
+        if (node_id >= 0 && node_id < 64 && ((graft_mask >> static_cast<unsigned>(node_id)) & 1ull) != 0ull)
+          ++graft_acc;
+        else
+          ++neural_walked;
+      }
+      const int last_node = a.path[a.n - 1];
+      bool reached_graft = graft_acc > 0;
+      if (!reached_graft && r.tree.size() >= static_cast<size_t>(rk)) {
+        for (int x = last_node + 1; x < rk; ++x) {
+          if (x < 64 && ((graft_mask >> static_cast<unsigned>(x)) & 1ull) != 0ull &&
+              r.tree[static_cast<size_t>(x)] == last_node) {
+            reached_graft = true;
+            break;
+          }
+        }
+      }
+      if (reached_graft && r.sam) r.sam->observe(std::max(1, graft_cnt), graft_acc);
+      if (graft_acc > 0) {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        stats_.lookup_steps++;
+        stats_.lookup_accepted_tokens += static_cast<uint64_t>(graft_acc);
+      }
+      const int neural_drafted = std::max(0, (rk - 1) - graft_cnt);
+      const int neural_acc = std::min(neural_walked, neural_drafted);
+      wide_acc = neural_acc;
+      if (neural_drafted > 0) {
+        depth_observe(r, neural_drafted, neural_acc);
+        if (cfg_.lookup > 0) {
+          ++r.df_obs;
+          const float alpha = r.df_obs <= 3 ? 0.5f : kLkAlpha;
+          r.df_yield += (static_cast<float>(neural_acc + 1) - r.df_yield) * alpha;
+        }
+      }
+      continue;
+    }
     if (r.lk_branch && is_tree[static_cast<size_t>(k)] && a.path && a.n >= 2 && a.path[a.n - 1] == rr[static_cast<size_t>(k)] - 1) {
       // Target selected the SAM-injected sibling leaf: credit SAM and observe neural acceptance up to divergence.
       const int branch_depth = a.n - 2;
@@ -1337,6 +1479,18 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // or cold-start hysteresis. Slots with high-confidence suffix matches skip the neural drafter independently
   // (and when every going slot skips, the entire drafter launch is skipped). Slots that still run the neural
   // drafter can extend their chain via propose_after() or inject a SAM sibling branch after accept().
+  VerifyPrefetchResult pf_res;
+  bool pf_ready = false;
+  int pf_last_row = -1;
+  if (pf_guard.pf && pf_guard.gen != 0) {
+    if (going == 1 && fin[0] == Finish::none) {
+      pf_ready = pf_guard.pf->take(pf_guard.gen, pf_res);
+      pf_last_row = is_tree[0] && acc[0].path && acc[0].n >= 1 ? acc[0].path[acc[0].n - 1] : (acc[0].n - 1);
+    } else {
+      pf_guard.pf->cancel_and_wait(pf_guard.req_id);
+    }
+    pf_guard.disarm();
+  }
   std::vector<SuffixProposal> sam_props(static_cast<size_t>(N));
   std::vector<uint8_t> sam_replace(static_cast<size_t>(N), 0);
   std::vector<int> sam_caps(static_cast<size_t>(N), 0);
@@ -1379,10 +1533,22 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
               std::min(tree_seg_max, std::max(0, step_rows - 1)), std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
         }
       }
+      const bool beam_tree_active = !lk_only && going == 1 && !r.constraint && (!r.tree.empty() || native_tree_ok);
+      if (beam_tree_active && !native_tree_ok) {
+        tree_cap = static_cast<int>(std::min<int64_t>(
+            std::min({SuffixDrafter::kBeamFusionMaxNodes - 1, seg_max, std::max(0, step_rows - 1)}),
+            std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+      }
       const int slot_min_m = lk_only ? lookup_only_min_match(cfg_, *r.sam) : min_m;
-      if (native_tree_ok && tree_cap >= 4) {
+      const bool build_tree = (native_tree_ok || beam_tree_active) && tree_cap >= 4;
+      const int depth_cap = std::min(build_tree ? std::max(cap, std::min(tree_cap, Event::kMaxTokens - 1)) : cap,
+                                     Event::kMaxTokens - 1);
+      if (k == 0 && pf_ready && pf_res.request_id == r.id && pf_last_row >= 0 && pf_last_row < pf_res.rows) {
+        sam_props[k] = r.sam->propose_from_prefetch(pf_res, pf_last_row, r.next, build_tree ? tree_cap : cap,
+                                                    depth_cap, slot_min_m, static_cast<int32_t>(m_.vocab()),
+                                                    build_tree);
+      } else if (build_tree) {
         // Build a REST / SuffixDecoding candidate tree up to R <= 64 with root-to-leaf path depth <= Event::kMaxTokens - 1.
-        const int depth_cap = std::min(cap, Event::kMaxTokens - 1);
         sam_props[k] = r.sam->propose_tree(tree_cap, depth_cap, slot_min_m, static_cast<int32_t>(m_.vocab()), false);
       } else {
         sam_props[k] = r.sam->propose(cap, slot_min_m, static_cast<int32_t>(m_.vocab()));
@@ -1401,9 +1567,13 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         }
       } else if (uneq || going <= 1 || static_cast<int>(sam_props[k].tokens.size()) >= base_d) {
         // On uniform-segment models with > 1 stream, do not replace with a shorter chain than the batch depth.
-        const bool skip_launch = r.sam->replaces_launch(sam_props[k]);
+        const bool base_skip = r.sam->replaces_launch(sam_props[k]);
+        const bool beam_skip = beam_tree_active && r.sam->replaces_beam_launch(sam_props[k]);
         const float sam_exp = r.sam->expected_yield(sam_props[k]);
-        replace = skip_launch || sam_exp > r.df_yield;
+        replace = base_skip || beam_skip || sam_exp > r.df_yield;
+        if (replace && beam_skip && !base_skip) {
+          trim_proposal_to_nodes(sam_props[k], SuffixDrafter::kBeamFusionMaxNodes - 1);
+        }
       }
       if (replace) {
         sam_replace[k] = 1;
@@ -1664,13 +1834,38 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
     return;
   }
 
-  // 2. Hybrid neural-to-suffix/REST tail extension (propose_after) behind a high-confidence neural chain.
+  // 2. Non-empty beam-tree fusion (P14-B): when DSpark emitted a beam8/beam16 tree, fuse
+  //    GlobalRamCorpus (3/5/8-gram RAM-REST + Token Recycling) and local SAM continuations into
+  //    r.tree inside R <= 16 (extending Beam-0 leaves up to depth 15 and grafting partial root
+  //    matches while preserving Beam-0 depth-5 protection). Leaves r.drafts/r.tree bit-identical on miss.
+  if (!r.tree.empty()) {
+    if (going == 1 && !r.constraint && r.tree.size() == r.drafts.size() + 1) {
+      const int model_rows = std::min(m_.seg_rows_max(), m_.step_rows_at(1));
+      const int max_nodes = static_cast<int>(std::min<int64_t>({
+          static_cast<int64_t>(SuffixDrafter::kBeamFusionMaxNodes),
+          static_cast<int64_t>(model_rows),
+          std::max<int64_t>(0, m_.capacity() - r.pos),
+      }));
+      const int max_depth = static_cast<int>(std::min<int64_t>(
+          static_cast<int64_t>(SuffixDrafter::kBeamFusionMaxNodes - 1),
+          std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+      if (max_nodes >= 2 && max_depth >= 1) {
+        const int min_leaf_m = std::max(SuffixDrafter::kBeamSkipMatch, sam_min_match());
+        (void)r.sam->fuse_beam_tree(r.drafts, r.tree, direct, max_nodes, max_depth, min_leaf_m,
+                                    static_cast<int32_t>(m_.vocab()));
+      }
+    }
+    return;
+  }
+
+  // 3. Hybrid neural-to-suffix/REST tail extension (propose_after) behind a high-confidence neural chain.
   if (r.tree.empty()) {
     const bool conf_ok = r.conf.empty() ||
                          std::all_of(r.conf.begin(), r.conf.end(), [](float p) { return p >= SuffixDrafter::kNeuralTailConf; });
     const int extra = max_drafts - static_cast<int>(r.drafts.size());
     if (conf_ok && extra > 0) {
-      const SuffixProposal tail = r.sam->propose_after(r.drafts, extra, SuffixDrafter::kDefaultTailMatch);
+      const SuffixProposal tail =
+          r.sam->propose_after(r.drafts, extra, SuffixDrafter::kDefaultTailMatch, static_cast<int32_t>(m_.vocab()));
       if (!tail.tokens.empty()) {
         int take_tail = static_cast<int>(tail.tokens.size());
         if (going == 1 && (het_win || lk_only)) {
@@ -2079,6 +2274,9 @@ std::vector<int> BatchEngine::pick_layout(const std::vector<size_t> &going) {
 
 void BatchEngine::retire(size_t i, Finish f) {
   Req &r = *active_[i];
+  if (cfg_.lookup > 0) {
+    if (auto pf = engine_prefetcher(this, false)) pf->cancel_and_wait(r.id);
+  }
   if (r.sam) {
     sam_sync(r);
     if (f != Finish::error && r.generated > 0) {
@@ -3323,9 +3521,10 @@ void BatchEngine::loop() {
                   tree_cap_first = static_cast<int>(std::min<int64_t>(
                       std::min({kTreePathMax - 1, std::max(0, model_seg_max - 1), std::max(0, model_rows - 1)}),
                       std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
-                  sam_first = r.sam->propose_tree(std::max(first_cap, tree_cap_first),
-                                                  std::min(first_cap, Event::kMaxTokens - 1), first_min_m,
-                                                  static_cast<int32_t>(m_.vocab()), false);
+                  sam_first = r.sam->propose_tree(
+                      std::max(first_cap, tree_cap_first),
+                      std::min(lk_only ? first_cap : std::max(first_cap, tree_cap_first), Event::kMaxTokens - 1),
+                      first_min_m, static_cast<int32_t>(m_.vocab()), false);
                 } else {
                   sam_first = r.sam->propose(first_cap, first_min_m, static_cast<int32_t>(m_.vocab()));
                 }
@@ -3345,9 +3544,15 @@ void BatchEngine::loop() {
                     }
                   }
                 } else {
-                  first_replace = r.sam->replaces_launch(sam_first) ||
+                  const bool base_first = r.sam->replaces_launch(sam_first);
+                  const bool beam_first =
+                      target_n == 1 && !r.constraint && native_tree_first && r.sam->replaces_beam_launch(sam_first);
+                  first_replace = base_first || beam_first ||
                                   (target_n == 1 && !sam_first.from_recycling &&
                                    sam_first.match_len >= std::max(cfg_.lookup, 6));
+                  if (first_replace && beam_first && !base_first) {
+                    trim_proposal_to_nodes(sam_first, SuffixDrafter::kBeamFusionMaxNodes - 1);
+                  }
                 }
               }
               if (!first_replace && !sam_first.tokens.empty() && r.sam_pend.size() < 64) {
