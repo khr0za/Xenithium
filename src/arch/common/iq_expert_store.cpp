@@ -1236,11 +1236,26 @@ void IqExpertStore::direct_setup(const IqStoreOptions &opt) {
 bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64_t one_size_bytes) {
   const int L = cfg_.layers, E = cfg_.experts;
   const double g = static_cast<double>(1ull << 30);
+  const bool pack = util::env_unless_zero("XEN_IQ_DN_PACK");
+  // The native Q4_K_XL matrices tile exactly. Each set of four cards
+  // takes 9,400,320 bytes per expert on TP8, a multiple of the page size.
+  const bool shard = pack && (cards_ == 8 || cards_ == 4) && cfg_.hidden == 5120 && cfg_.inter == 2304 &&
+                     std::all_of(slots_.begin() + first_, slots_.begin() + end_, [](const Slot &s) {
+                       return s.lay.gu == kernels::IqType::mxfp4 && s.lay.dn == kernels::IqType::mxfp4 && !s.lay.h_pad;
+                     });
   dclass_.assign(static_cast<size_t>(L), 0);
   for (int m = first_; m < end_; ++m)
     for (int e = 0; e < E; ++e) {
       const DirectParts p = direct_parts(m, e);
       dclass_[static_cast<size_t>(m)] = std::max<size_t>(dclass_[static_cast<size_t>(m)], p.len[0] + p.len[1] + p.len[2]);
+    }
+  // File reads still need the leading and trailing bytes of aligned pages.
+  // Reserve that space once per reader, outside the resident weight data.
+  const size_t read_bytes = *std::max_element(dclass_.begin() + first_, dclass_.begin() + end_);
+  if (shard)
+    for (int m = first_; m < end_; ++m) {
+      const Slot &s = slots_[static_cast<size_t>(m)];
+      dclass_[static_cast<size_t>(m)] = 2 * s.gu_expert + s.dn_expert;
     }
   std::vector<size_t> sizes(dclass_.begin() + first_, dclass_.begin() + end_);
   std::sort(sizes.begin(), sizes.end());
@@ -1259,11 +1274,38 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
                  cold, opt.spares, sizes.size(), static_cast<double>(need) / g, static_cast<double>(bound) / g, static_cast<double>(opt.host_reserve_bytes) / g);
     return false;
   }
-  // NORESERVE: a page takes memory at its first read from the drive, not here
-  void *p = ::mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (p == MAP_FAILED) fail("cannot map " + std::to_string(need) + " bytes for the full slab");
-  slab_ = static_cast<uint8_t *>(p), slab_bytes_ = need, dslot_bytes_ = sizes.back();
+  auto map_slab = [need] {
+    void *p = ::mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) fail("cannot map " + std::to_string(need) + " bytes for the full slab");
+    return static_cast<uint8_t *>(p);
+  };
+  slab_ = map_slab(), slab_bytes_ = need, dslot_bytes_ = read_bytes;
   dslots_n_ = cold + opt.spares * static_cast<int>(sizes.size());
+  if (shard) {
+    dmx_ = IqMxSlab(slots_[static_cast<size_t>(first_)].lay, dslots_n_);
+    // Bind disjoint ranges before first touch. TP4 owns one whole range
+    // on its stage's socket. A host-only store has no device topology.
+    if (fab_) {
+      const int first_node = static_cast<int>(fab_->rank_index(0) / 4);
+      const int nodes = cards_ / 4;
+      bool bound_all = first_node + nodes <= 2 && ::access("/sys/devices/system/node/node1", F_OK) == 0;
+      for (int c = 0; bound_all && c < cards_; ++c)
+        bound_all = fab_->rank_index(c) / 4 == static_cast<size_t>(first_node + c / 4);
+      int bound_count = 0;
+      while (bound_all && bound_count < nodes) {
+        uint8_t *base = slab_ + bound_count * dmx_.socket_bytes;
+        bound_all = deepseek41::engram::bind_numa_node(base, dmx_.socket_bytes, first_node + bound_count);
+        if (bound_all) ++bound_count;
+      }
+      if (!bound_all && bound_count) {  // discard a partial policy before any reader can fault a page
+        ::munmap(slab_, slab_bytes_);
+        slab_ = nullptr;
+        slab_ = map_slab();
+      }
+      std::fprintf(stderr, "iq store: native MXFP4 TP%d, %u B down stride, %zu B per four cards, %s (first node %d)\n",
+                   cards_, dmx_.row_bytes, dmx_.socket_bytes, bound_all ? "MPOL_BIND" : "default memory policy", first_node);
+    }
+  }
   dslots_ = std::make_unique<DirectSlot[]>(static_cast<size_t>(dslots_n_));
   dext_off_.resize(static_cast<size_t>(dslots_n_)), dext_bytes_.resize(static_cast<size_t>(dslots_n_));
   dslot_of_.assign(is_hot_.size(), -1);
@@ -1294,9 +1336,9 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   // XEN_IQ_DN_PACK (default on; 0 = off): an extent holds its expert's down data as [card][output row][the card's bytes
   // of the row] in place of the GGUF order [output row][card], in the slots where the cards' parts tile a row (h_pad 0:
   // GLM). A card's pool then reads its rows next to each other: stride 272 B in place of 1,088 B (iq4_xs on 4 cards),
-  // 420 B in place of 1,680 B (q6_k). The same bytes in the same memory: the readers repack each expert in place before
-  // its `ready`. 0: every extent keeps the GGUF order, and a pin's view has the map's stride.
-  dpack_ = util::env_unless_zero("XEN_IQ_DN_PACK");
+  // 420 B in place of 1,680 B (q6_k). Readers pack each expert before publishing it. With packing off, each
+  // extent keeps the GGUF order and a pin's view has the map's stride.
+  dpack_ = pack;
   const auto t0 = clk::now();
   for (const int x : order) dq_warm_.push_back({x, false, true});
   dwarm_out_ = cold;
@@ -1365,11 +1407,13 @@ bool IqExpertStore::direct_read(int m, int e, uint8_t *buf) const {
 
 void IqExpertStore::direct_reader() {
   const size_t E = static_cast<size_t>(cfg_.experts);
+  std::unique_ptr<uint8_t, decltype(&std::free)> scratch(nullptr, &std::free);
   for (;;) {
     DirectJob j;
     size_t k = 0;
     {
       std::unique_lock<std::mutex> lk(dmu_);
+      if (dmx_.socket_bytes && dq_warm_.empty()) return;  // full slab has no reads after load
       dcv_.wait(lk, [&] { return dstop_ || !dq_.empty() || !dq_warm_.empty(); });
       if (dstop_) return;
       std::deque<DirectJob> &q = dq_.empty() ? dq_warm_ : dq_;
@@ -1379,14 +1423,19 @@ void IqExpertStore::direct_reader() {
       if (dinflight_++ == 0) dbusy_t0_ = clk::now();
     }
     const int m = static_cast<int>(k / E), e = static_cast<int>(k % E);
-    if (!direct_read(m, e, dslot_ptr(j.slot))) {
+    if (dmx_.socket_bytes && !scratch) scratch.reset(static_cast<uint8_t *>(std::aligned_alloc(kPage, dslot_bytes_)));
+    uint8_t *buf = dmx_.socket_bytes ? scratch.get() : dslot_ptr(j.slot);
+    if (!buf || !direct_read(m, e, buf)) {
       // The CPU pool's workers wait for this expert and have no other source: as a failed read under the map (SIGBUS)
       std::fprintf(stderr, "iq store: direct cache: the read of slot %d expert %d failed (%s)\n", m, e, std::strerror(errno));
       std::abort();
     }
-    if (dn_packed(m)) {
+    if (dmx_.socket_bytes) {
       const DirectParts dp = direct_parts(m, e);
-      pack_dn(slots_[static_cast<size_t>(m)].lay, dslot_ptr(j.slot) + dp.at[2] + dp.lead[2]);
+      dmx_.pack(slab_, j.slot, cards_, buf + dp.at[0] + dp.lead[0], buf + dp.at[1] + dp.lead[1], buf + dp.at[2] + dp.lead[2]);
+    } else if (dn_packed(m)) {
+      const DirectParts dp = direct_parts(m, e);
+      pack_dn(slots_[static_cast<size_t>(m)].lay, buf + dp.at[2] + dp.lead[2]);
     }
     {
       std::lock_guard<std::mutex> lk(dmu_);
@@ -1482,15 +1531,21 @@ kernels::IqPin IqExpertStore::pin(uint64_t h, int card) {
     else ++doverflow_;  // full slab: a hot expert has no extent
   }
   if (s < 0) return p;
-  const DirectParts dp = direct_parts(m, e);
-  const uint8_t *b = dslot_ptr(s);
-  p.view = view_of(m, card, b + dp.at[0] + dp.lead[0], b + dp.at[1] + dp.lead[1], b + dp.at[2] + dp.lead[2]);
-  if (dn_packed(m)) {  // this card's rows, one after the other
-    p.view.down = b + dp.at[2] + dp.lead[2] + static_cast<size_t>(card) * dn_card_bytes(m);
-    p.view.dn_stride = static_cast<uint32_t>(slots_[static_cast<size_t>(m)].lay.dn_row_bytes());
-  }
+  p.view = slot_view(s, m, e, card);
   p.ready = &dslots_[s].ready, p.slot = s;
   return p;
+}
+
+kernels::IqExpertView IqExpertStore::slot_view(int s, int m, int e, int card) const {
+  if (dmx_.socket_bytes) return dmx_.view(slab_, s, card);
+  const DirectParts dp = direct_parts(m, e);
+  const uint8_t *b = dslot_ptr(s);
+  auto v = view_of(m, card, b + dp.at[0] + dp.lead[0], b + dp.at[1] + dp.lead[1], b + dp.at[2] + dp.lead[2]);
+  if (dn_packed(m)) {  // this card's rows, one after the other
+    v.down = b + dp.at[2] + dp.lead[2] + static_cast<size_t>(card) * dn_card_bytes(m);
+    v.dn_stride = static_cast<uint32_t>(slots_[static_cast<size_t>(m)].lay.dn_row_bytes());
+  }
+  return v;
 }
 
 void IqExpertStore::unpin(int slot) {
@@ -1503,7 +1558,8 @@ IqDirectStats IqExpertStore::direct_stats(bool take_max) const {
   IqDirectStats s;
   if (!direct_) return s;
   std::lock_guard<std::mutex> lk(dmu_);
-  s.on = true, s.slots = dslots_n_, s.free_slots = static_cast<int>(dfree_.size()), s.readers = dreaders_n_, s.slot_bytes = dslot_bytes_;
+  s.on = true, s.slots = dslots_n_, s.free_slots = static_cast<int>(dfree_.size()), s.readers = dreaders_n_;
+  s.slot_bytes = dmx_.socket_bytes ? dclass_[static_cast<size_t>(first_)] : dslot_bytes_;
   s.hits = dhits_, s.shared = dshared_, s.misses = dmisses_, s.overflow = doverflow_, s.evictions = devictions_, s.reads = dreads_;
   s.read_bytes = dread_bytes_, s.buffered = dbuffered_, s.warm_experts = dwarm_experts_;
   s.busy_s = static_cast<double>(dbusy_ns_ + (dinflight_ > 0 ? ns_since(dbusy_t0_) : 0)) * 1e-9;
@@ -1545,8 +1601,15 @@ void IqExpertStore::back_fill(int m, int e, int extent, const uint8_t *const *bl
     fail("back_fill: not an extent of slot " + std::to_string(m));
   const DirectParts dp = direct_parts(m, e);
   const kernels::IqBlobLayout &l = slots_[static_cast<size_t>(m)].lay;
-  uint8_t *b = dslot_ptr(extent);
   for (int c = 0; c < cards_; ++c) {
+    if (dmx_.socket_bytes) {
+      uint8_t *p = slab_ + dmx_.offset(extent, c);
+      uncut_gu(l, 0, blobs[c] + l.gate, p);
+      uncut_gu(l, 0, blobs[c] + l.up, p + dmx_.matrix_bytes);
+      uncut_dn(l, 0, blobs[c] + l.down, p + 2 * dmx_.matrix_bytes, true);
+      continue;
+    }
+    uint8_t *b = dslot_ptr(extent);
     uncut_gu(l, c, blobs[c] + l.gate, b + dp.at[0] + dp.lead[0]);
     uncut_gu(l, c, blobs[c] + l.up, b + dp.at[1] + dp.lead[1]);
     uncut_dn(l, c, blobs[c] + l.down, b + dp.at[2] + dp.lead[2], dn_packed(m));
@@ -1593,10 +1656,17 @@ bool IqExpertStore::gather_cards(int m, int e, uint8_t *const *dst) {
   const DirectParts dp = direct_parts(m, e);
   const kernels::IqBlobLayout &l = slots_[static_cast<size_t>(m)].lay;
   for (int c = 0; c < cards_; ++c) {
-    cut_gu(l, c, b + dp.at[0] + dp.lead[0], dst[c] + l.gate);
-    cut_gu(l, c, b + dp.at[1] + dp.lead[1], dst[c] + l.up);
-    // The read buffer (s < 0) always has the GGUF order.
-    cut_dn(l, c, b + dp.at[2] + dp.lead[2], dst[c] + l.down, s >= 0 && dn_packed(m));
+    if (s >= 0 && dmx_.socket_bytes) {
+      const auto v = dmx_.view(slab_, s, c);
+      cut_gu(l, 0, v.gate, dst[c] + l.gate);
+      cut_gu(l, 0, v.up, dst[c] + l.up);
+      cut_dn(l, 0, v.down, dst[c] + l.down, true);
+    } else {
+      cut_gu(l, c, b + dp.at[0] + dp.lead[0], dst[c] + l.gate);
+      cut_gu(l, c, b + dp.at[1] + dp.lead[1], dst[c] + l.up);
+      // The read buffer (s < 0) always has the GGUF order.
+      cut_dn(l, c, b + dp.at[2] + dp.lead[2], dst[c] + l.down, s >= 0 && dn_packed(m));
+    }
     zero_pad(l, dst[c]);
   }
   if (s >= 0) unpin(s);
@@ -1605,7 +1675,13 @@ bool IqExpertStore::gather_cards(int m, int e, uint8_t *const *dst) {
 
 kernels::IqExpertView IqExpertStore::resolve(uint64_t h, int card) const {
   if ((h >> 63) == 0) fail("resolve: not an expert handle");
-  return cold_view(static_cast<int>((h >> 32) & 0x7FFFFFFFu), static_cast<int>(h & 0xFFFFFFFFu), card);
+  const int m = static_cast<int>((h >> 32) & 0x7FFFFFFFu), e = static_cast<int>(h & 0xFFFFFFFFu);
+  if (dfull_ && !needs_pin()) {
+    check(m, e, card);
+    const int s = dslot_of_[key(m, e)];
+    if (s >= 0) return slot_view(s, m, e, card);
+  }
+  return cold_view(m, e, card);
 }
 
 void IqExpertStore::relocate(int m, int e, uint8_t *const *to, bool hot, int extent) {

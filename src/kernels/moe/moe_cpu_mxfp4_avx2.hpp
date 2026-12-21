@@ -185,6 +185,83 @@ XEN_SPLIT_AVX2 inline void mx_pair(const uint8_t *w, size_t stride, int blocks, 
   out[1] = sum16(lo[1], hi[1]);
 }
 
+// Expand each BF16 pair once per worker tile, shared by all gate and up
+// columns (or all down columns). Keep only one half of the 16 lanes live
+// at a time so two columns at R=4 need eight YMM accumulators.
+template <int R>
+XEN_SPLIT_AVX2 inline void mx_pairs(const uint8_t *w, size_t stride, int blocks, const uint16_t *const *x,
+                                   float (*out)[16], int columns, const uint8_t *up, float (*u)[16]) {
+  constexpr int chunk = 16;
+  struct Activation {
+    __m256 even, odd;
+  };
+  Activation expanded[chunk][R];
+  __m256 sums[2][32][R];
+  const int total = up ? 2 * columns : columns;
+  const auto lut = _mm_loadu_si128(reinterpret_cast<const __m128i *>(DecMxfp4::values));
+  for (int start = 0; start < blocks; start += chunk) {
+    const int count = std::min(chunk, blocks - start);
+    for (int half = 0; half < 2; ++half) {
+      for (int b = 0; b < count; ++b) {
+        const size_t k = size_t(start + b) * 32 + 16 * half;
+        for (int r = 0; r < R; ++r) {
+          const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[r] + k));
+          expanded[b][r].even = _mm256_castsi256_ps(_mm256_slli_epi32(v, 16));
+          expanded[b][r].odd = _mm256_castsi256_ps(_mm256_and_si256(v, _mm256_set1_epi32(-65536)));
+        }
+      }
+      for (int col = 0; col < total; col += 2) {
+        const auto *row = (col < columns ? w + col * stride : up + (col - columns) * stride) + size_t(start) * 17;
+        if (!half && stride > size_t(blocks) * 17 && col + 5 < columns)
+          for (int i = 0; i < 2; ++i)
+            for (int p = 0; p < count * 17; p += 64)
+              _mm_prefetch(reinterpret_cast<const char *>(row + (4 + i) * stride + p), _MM_HINT_T0);
+        __m256 acc[2][R];
+        for (int i = 0; i < 2; ++i)
+          for (int r = 0; r < R; ++r)
+            acc[i][r] = start ? sums[half][col + i][r] : _mm256_setzero_ps();
+        for (int b = 0; b < count; ++b) {
+          for (int i = 0; i < 2; ++i) {
+            const auto *p = row + i * stride + b * 17;
+            const auto raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 1));
+            const auto q = _mm_and_si128(half ? _mm_srli_epi16(raw, 4) : raw, _mm_set1_epi8(15));
+            const auto pairs = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut, q));
+            const auto even = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, _mm256_set1_epi32(1)));
+            const auto odd = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, _mm256_set1_epi32(65536)));
+            const auto scale = _mm256_set1_ps(DecMxfp4::scale(*p));
+            for (int r = 0; r < R; ++r) {
+              auto dp = _mm256_fmadd_ps(odd, expanded[b][r].odd, _mm256_setzero_ps());
+              dp = _mm256_fmadd_ps(even, expanded[b][r].even, dp);
+              acc[i][r] = _mm256_fmadd_ps(dp, scale, acc[i][r]);
+            }
+          }
+        }
+        // Carry the unreduced lane values across chunks in native block order.
+        for (int i = 0; i < 2; ++i)
+          for (int r = 0; r < R; ++r) sums[half][col + i][r] = acc[i][r];
+      }
+    }
+  }
+  for (int col = 0; col < columns; ++col)
+    for (int r = 0; r < R; ++r) {
+      out[r][col] = sum16(sums[0][col][r], sums[1][col][r]);
+      if (up) u[r][col] = sum16(sums[0][columns + col][r], sums[1][columns + col][r]);
+    }
+}
+
+inline bool try_mx_pairs(const uint8_t *w, size_t stride, int blocks, const uint16_t *const *x, int rows,
+                         float (*out)[16], int columns, const uint8_t *up = nullptr, float (*u)[16] = nullptr) {
+  if (rows < 2 || rows > 4 || columns < 2 || columns > 16 || (columns & 1) || blocks < 1 ||
+      stride < size_t(blocks) * 17 || (up && !u) || !avx2_available())
+    return false;
+  switch (rows) {
+    case 2: mx_pairs<2>(w, stride, blocks, x, out, columns, up, u); break;
+    case 3: mx_pairs<3>(w, stride, blocks, x, out, columns, up, u); break;
+    case 4: mx_pairs<4>(w, stride, blocks, x, out, columns, up, u); break;
+  }
+  return true;
+}
+
 template <IqType T, int R, bool Padded>
 XEN_SPLIT_AVX2 inline void dot(const uint8_t *w, int nsb, const uint16_t *const *x, float (*out)[16], int col, TileRange live) {
   __m256 lo[R]{}, hi[R]{};
@@ -301,7 +378,9 @@ inline void rows16_avx2(IqType t, const uint8_t *w, size_t stride, int nsb, cons
     }
   }
   switch (t) {
-    case IqType::mxfp4: return avx2::tile<IqType::mxfp4>(w, stride, nsb, x, rows, out, columns);
+    case IqType::mxfp4:
+      if (avx2::try_mx_pairs(w, stride, nsb, x, rows, out, columns)) return;
+      return avx2::tile<IqType::mxfp4>(w, stride, nsb, x, rows, out, columns);
     case IqType::iq3_xxs: return avx2::tile<IqType::iq3_xxs>(w, stride, nsb, x, rows, out, columns);
     case IqType::iq3_s: return avx2::tile<IqType::iq3_s>(w, stride, nsb, x, rows, out, columns);
     case IqType::q3_k: return avx2::tile<IqType::q3_k>(w, stride, nsb, x, rows, out, columns);

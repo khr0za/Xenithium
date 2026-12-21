@@ -942,8 +942,12 @@ void gate_up_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView 
       const bool last = b0 + nb >= nr;
       if (mins && nr > kStepRows32) group_sums(simd, xr + b0, nb, nsb, xs);
       if (k && b0 == 0) pf_lines(wu, rb, static_cast<int>(rb), k, false);  // the up rows' start, while the gate rows run
-      rows16(l.gu, isa, wg, rb, nsb, xr + b0, nb, g, last && j + 1 < t1 ? k : 0, pfb, xs, width);
-      rows16(l.gu, isa, wu, rb, nsb, xr + b0, nb, u, 0, pfb, xs, width);
+      const bool paired = avx2 && l.gu == IqType::mxfp4 &&
+                          splitmoe::avx2::try_mx_pairs(wg, rb, nsb, xr + b0, nb, g, width, wu, u);
+      if (!paired) {
+        rows16(l.gu, isa, wg, rb, nsb, xr + b0, nb, g, last && j + 1 < t1 ? k : 0, pfb, xs, width);
+        rows16(l.gu, isa, wu, rb, nsb, xr + b0, nb, u, 0, pfb, xs, width);
+      }
       for (int i = 0; i < nb; ++i)
         for (int n = 0; n < width; ++n) hr[b0 + i][j * width + n] = h_of(g[i][n], u[i][n], act_clamp);
     }
