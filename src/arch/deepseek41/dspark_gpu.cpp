@@ -136,13 +136,16 @@ void route(sycl::queue &q, int rows, const bf16 *x, const float *router, const f
 struct DSparkGpu::Plan {
   int32_t tokens[max_rows];
   Position draft[max_rows];
+  MarkovSampleParams sample{};
   Position accepted[k::kSegs16 * window];
 };
 
 struct DSparkGpu::Output {
   int32_t ids[max_rows], alternate[max_rows];
   float confidence[max_rows];
-  uint32_t errors[tp][48];
+  float margin[max_rows];
+  MarkovBeamTree beam_tree;
+  alignas(64) uint32_t errors[tp][48];
 };
 
 struct DSparkGpu::Card {
@@ -159,7 +162,9 @@ struct DSparkGpu::Card {
   bf16 *block;
   int *ids;
   int32_t *cand_tiles;
+  MarkovBeamState *beam_state;
   int markov_prefilter_tiles = 0;
+  int markov_beam_nodes = 0;
   ExpertScratch expert_sc;
   void *scratch;
   k::MhcShape shape;
@@ -173,7 +178,8 @@ struct DSparkGpu::Card {
   static constexpr int single_base = forward_base + max_rows * depth_max;
   static constexpr int short_commit = depth_max + 1;
   static_assert(depth_max + short_commit <= batch);
-  std::array<Graph, single_base + depth_max * short_commit> graphs;
+  static constexpr int bank_size = single_base + depth_max * short_commit;
+  std::array<Graph, 2 * bank_size> graphs;
   Plan *plan;
   Output *output;
   k::DenseWeights lm;
@@ -271,6 +277,10 @@ struct DSparkGpu::Card {
     const int topk_env = util::env_int_or("XEN_DSPARK_MARKOV_TOPK", 0);
     if (topk_env == 1) markov_prefilter_tiles = markov_prefilter_max;
     else if (topk_env > 1) markov_prefilter_tiles = std::clamp((topk_env + 15) / 16, 1, markov_prefilter_max);
+    const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
+    if (beam_env == 1) markov_beam_nodes = markov_tree_max_nodes;
+    else if (beam_env > 1) markov_beam_nodes = std::clamp(beam_env, 2, markov_tree_max_nodes);
+    if (markov_beam_nodes > 0 && markov_prefilter_tiles == 0) markov_prefilter_tiles = markov_prefilter_max;
     conf_proj = fp32("conf_proj.weight");
     enc_norm = fp32("enc.output_norm.weight");
     output_norm = fp32("output_norm.weight");
@@ -343,6 +353,7 @@ struct DSparkGpu::Card {
     expert_sc.blocks = alloc<int32_t>(max_pairs * 4);
     expert_sc.count = alloc<int32_t>(16);
     cand_tiles = markov_prefilter_tiles ? alloc<int32_t>(max_rows * markov_prefilter_max) : nullptr;
+    beam_state = markov_beam_nodes ? alloc<MarkovBeamState>(1) : nullptr;
     scratch = alloc<uint8_t>(markov_scratch_bytes);
     plan = alloc<Plan>(1);
     output = alloc<Output>(1);
@@ -371,7 +382,7 @@ struct DSparkGpu::Card {
   }
 
   void forward(const Head::Card &target, const bf16 *embedding,
-               const k::PairWire *wire, int n, int depth, int accepted) {
+               const k::PairWire *wire, int n, int depth, int accepted, bool stochastic = false) {
     auto &q = fab.compute(c);
     const auto *pos = plan->draft;
     if (accepted) encode(wire, 0, accepted, 1);
@@ -405,8 +416,16 @@ struct DSparkGpu::Card {
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
     k::dense_gemm(q, n, target.out, lm, logits);
-    markov(q, c % tp, n, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
-           target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles, markov_prefilter_tiles);
+    if (n == depth && markov_beam_nodes > 0 && cand_tiles && beam_state) {
+      markov_beam(q, c % tp, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
+                  target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
+                  markov_prefilter_tiles, beam_state, &output->beam_tree, markov_beam_nodes,
+                  stochastic, &plan->sample, output->margin);
+    } else {
+      markov(q, c % tp, n, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
+             target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
+             markov_prefilter_tiles, stochastic, &plan->sample, output->margin);
+    }
   }
 };
 
@@ -423,6 +442,8 @@ void DSparkGpu::accept_leaf(int slot, int from, int to) {
 }
 
 DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool graphs, int slots) : fab_(fab), graphs_(graphs) {
+  static_assert(offsetof(Output, errors) % 64 == 0);
+  static_assert(sizeof(Output::errors[0]) % 64 == 0);
   const File file(path);
   // With one slot, put the drafter on the last socket only.
   const int start = slots == 1 ? group(0) : 0;
@@ -434,6 +455,8 @@ DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool grap
     }
     plan_[socket] = static_cast<Plan *>(fab.alloc_host(sizeof(Plan)));
     output_[socket] = static_cast<Output *>(fab.alloc_host(sizeof(Output)));
+    std::memset(plan_[socket], 0, sizeof(Plan));
+    std::memset(output_[socket], 0, sizeof(Output));
   }
   std::fprintf(stderr, "DSpark: %zu TP4 group(s), %d slots, %.3f GiB per active card including cache and scratch\n",
                fab.size() / tp - start, slots, cards_[start * tp]->bytes / 1073741824.);
@@ -469,6 +492,8 @@ void DSparkGpu::capture(int card, int tap, int rows, int pos, const int32_t *seg
 bool DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wires, const int64_t *positions,
                        const int *slots, const int32_t *anchors, int count, int depth) {
   int rows[2]{}, accepted[2]{};
+  for (int socket = 0; socket < 2; ++socket)
+    if (plan_[socket]) plan_[socket]->sample = {};
   for (int i = 0; i < count; ++i) {
     const int slot = slots[i], end = static_cast<int>(positions[slot]);
     if (end < end_[slot] || end + depth > 1048576) throw std::invalid_argument("DSpark: invalid committed position");
@@ -516,10 +541,11 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
   // One slot accepts at most the anchor and its proposals. Encode those
   // rows in the draft graph and append them to each layer's KV projection.
   const int joined = rows == depth && accepted <= Card::short_commit ? accepted : 0;
+  const bool stochastic = plan->sample.inv_temp > 0.f;
   auto forward = [&](int c) {
     auto &card = *cards_[c];
     fab_.compute(c).memcpy(card.plan, plan, offsetof(Plan, accepted) + joined * sizeof(Position));
-    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth, joined);
+    card.forward(head.card(c), head.embed_[c], &local[c], rows, depth, joined, stochastic);
     auto &q = fab_.compute(c);
     auto &status = output_[socket]->errors[c - base];
     q.memcpy(status, head.card(c).wire.error, sizeof(status));
@@ -552,8 +578,9 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
       std::fprintf(stderr, "DSpark: using eager draft (%s)\n", e.what());
     }
   };
-  const int shape = joined ? Card::single_base + (depth - 1) * Card::short_commit + joined - 1
-                           : Card::forward_base + (depth - 1) * max_rows + rows - 1;
+  const int shape = (stochastic ? Card::bank_size : 0) +
+                    (joined ? Card::single_base + (depth - 1) * Card::short_commit + joined - 1
+                            : Card::forward_base + (depth - 1) * max_rows + rows - 1);
   if (accepted && !joined) record(accepted, commit);
   record(shape, forward);
   for (int c = base; c < base + tp; ++c) {

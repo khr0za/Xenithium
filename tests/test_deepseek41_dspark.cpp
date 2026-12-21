@@ -626,7 +626,7 @@ static void check_tree8() {
         const bool wrong = j == fail_a || j == fail_b;
         row.ids.push_back(wrong ? (exact % 997) + 1 : exact);
         row.alternate.push_back(wrong ? exact : (exact % 997) + 1);
-        row.confidence.push_back(j == fail_a ? 0.15f : j == fail_b ? 0.25f : 0.90f);
+        row.confidence.push_back(j == fail_a ? 0.45f : j == fail_b ? 0.25f : 0.90f);
         cur = row.ids.back();
       }
       return {row};
@@ -737,6 +737,609 @@ static void check_tree8() {
             << ", leaf2=" << l2_8a << ")\n";
 }
 
+// Verify Fix #1: argmax expected-gain fork selection beats legacy argmin by >= 3x
+// analytically and in Monte-Carlo simulation, and cuts legacy TreeMask attention rows.
+static void check_argmax_expected_gain() {
+  namespace d = xenithium::arch::deepseek41;
+  const std::vector<int32_t> ids{10, 20, 30, 40, 50};
+  const std::vector<int32_t> alt{11, 21, 31, 41, 51};
+  const std::vector<float> p_top1{0.72f, 0.58f, 0.46f, 0.36f, 0.28f};
+  std::vector<float> p_alt(5);
+  for (int j = 0; j < 5; ++j) p_alt[j] = 0.55f * (1.f - p_top1[j]);
+
+  const auto argmax_forks = d::select_expected_gain_forks(ids, alt, p_top1, 2, &p_alt);
+  const auto argmax_default = d::select_expected_gain_forks(ids, alt, p_top1, 2);
+  if (argmax_forks.size() != 2 || argmax_forks != argmax_default)
+    throw std::runtime_error("argmax expected-gain fork selection mismatch");
+  // Legacy argmin picks lowest confidence positions (j=4, j=3).
+  const std::vector<int> argmin_forks{4, 3};
+
+  auto expected_gain = [&](const std::vector<int> &forks) {
+    double gain = 0.0;
+    for (int f : forks) {
+      double reach = 1.0;
+      for (int i = 0; i < f; ++i) reach *= p_top1[i];
+      gain += reach * p_alt[f];
+    }
+    return gain;
+  };
+  const double g_max = expected_gain(argmax_forks), g_min = expected_gain(argmin_forks);
+  if (!(g_max >= 3.0 * g_min))
+    throw std::runtime_error("argmax Tree-8 expected gain did not exceed argmin by >= 3x");
+
+  // Legacy TreeMask row-shape penalty: argmin {4,3} -> 17 rows (row_shape 32), argmax {1,0} -> 14 rows (row_shape 16).
+  const int a1_min = std::max(argmin_forks[0], argmin_forks[1]) + 1;
+  const int a2_min = std::min(argmin_forks[0], argmin_forks[1]) + 1;
+  const int a1_max = std::max(argmax_forks[0], argmax_forks[1]) + 1;
+  const int a2_max = std::min(argmax_forks[0], argmax_forks[1]) + 1;
+  const d::TreeMask tm_min{6, a1_min, a2_min}, tm_max{6, a1_max, a2_max};
+  if (tm_min.attention_rows() != 17 || tm_max.attention_rows() != 14)
+    throw std::runtime_error("TreeMask row count check failed for argmin vs argmax");
+
+  // Monte-Carlo check across 60,000 trials.
+  std::mt19937 rng(20261221);
+  std::uniform_real_distribution<float> uni(0.f, 1.f);
+  constexpr int trials = 60000;
+  double sum_lin = 0.0, sum_min = 0.0, sum_max = 0.0;
+  for (int t = 0; t < trials; ++t) {
+    int acc = 0;
+    bool alt_hit = false;
+    for (int j = 0; j < 5; ++j) {
+      const float u = uni(rng);
+      if (u < p_top1[j]) {
+        ++acc;
+      } else {
+        alt_hit = (u < p_top1[j] + p_alt[j]);
+        break;
+      }
+    }
+    sum_lin += 1.0 + acc;
+    const bool min_rescued = alt_hit && (acc == argmin_forks[0] || acc == argmin_forks[1]);
+    const bool max_rescued = alt_hit && (acc == argmax_forks[0] || acc == argmax_forks[1]);
+    sum_min += 1.0 + acc + (min_rescued ? 1.0 : 0.0);
+    sum_max += 1.0 + acc + (max_rescued ? 1.0 : 0.0);
+  }
+  const double mc_min = (sum_min - sum_lin) / trials;
+  const double mc_max = (sum_max - sum_lin) / trials;
+  if (std::abs(mc_max - g_max) > 0.015 || std::abs(mc_min - g_min) > 0.015 || !(mc_max >= 3.0 * mc_min))
+    throw std::runtime_error("Monte-Carlo Tree-8 argmax vs argmin verification failed");
+  std::cout << "DSpark Fix #1 argmax expected-gain Tree-8: forks={" << argmax_forks[0] << "," << argmax_forks[1]
+            << "} gain=+" << g_max << " (MC +" << mc_max << ") vs argmin +" << g_min << " (MC +" << mc_min
+            << ", ratio=" << (g_max / g_min) << "x)\n";
+}
+
+// Verify Fix #2: M=4 prefiltered Markov beam subtrees, up to 16-node Markov tree,
+// and native uint64_t tree_mask[64] causal ancestor bitmask (zero ancestor duplication,
+// zero shadow KV slots) end-to-end through DSparkSchedule.
+static void check_markov_beam_tree16_native_mask() {
+  namespace d = xenithium::arch::deepseek41;
+  namespace k = xenithium::kernels;
+  using namespace xenithium::arch::deepseek41::spark;
+
+  constexpr int vocab = 2048, depth = 5, width = markov_width;
+  std::vector<uint16_t> w1(static_cast<size_t>(vocab) * width, 0);
+  std::vector<uint16_t> w2(static_cast<size_t>(vocab) * width, 0);
+  // Construct structured Markov transitions so BOTH the main path (10->20->30->40->50)
+  // and an alternate branch off anchor (11->21->31->41->51) have strong continuations.
+  auto set_edge = [&](int from, int to, int channel, float strength) {
+    w1[static_cast<size_t>(from) * width + channel] = k::bf16_bits(1.f);
+    w2[static_cast<size_t>(to) * width + channel] = k::bf16_bits(strength);
+  };
+  const int32_t anchor = 7;
+  set_edge(anchor, 10, 0, 2.2f);
+  set_edge(anchor, 11, 0, 2.0f);
+  set_edge(anchor, 12, 0, 1.5f);
+  set_edge(10, 20, 1, 2.4f);
+  set_edge(10, 22, 1, 1.8f);
+  set_edge(20, 30, 2, 2.4f);
+  set_edge(30, 40, 3, 2.4f);
+  set_edge(40, 50, 4, 2.4f);
+  // Multi-depth Markov continuation under alternate token 11!
+  set_edge(11, 21, 5, 2.5f);
+  set_edge(21, 31, 6, 2.5f);
+  set_edge(31, 41, 7, 2.5f);
+  set_edge(41, 51, 8, 2.5f);
+
+  std::vector<int8_t> w2_packed;
+  std::vector<float> w2_scale;
+  quantize_pack_markov_w2(w2.data(), vocab, w2_packed, w2_scale);
+  std::vector<float> logits(static_cast<size_t>(depth) * vocab, -6.f);
+  const int hot[depth][4] = {{10, 11, 12, 13}, {20, 21, 22, 23}, {30, 31, 32, 33}, {40, 41, 42, 43}, {50, 51, 52, 53}};
+  for (int r = 0; r < depth; ++r) {
+    logits[static_cast<size_t>(r) * vocab + hot[r][0]] = 2.0f;
+    logits[static_cast<size_t>(r) * vocab + hot[r][1]] = 1.9f;
+    logits[static_cast<size_t>(r) * vocab + hot[r][2]] = 1.2f;
+    logits[static_cast<size_t>(r) * vocab + hot[r][3]] = 0.6f;
+  }
+
+  MarkovBeamTree tree{};
+  std::vector<int32_t> main_ids, main_alt;
+  std::vector<float> main_margin;
+  markov_beam_expand_ref(anchor, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), logits.data(),
+                         markov_prefilter_max, 16, MarkovSampleParams{}, tree, &main_ids, &main_alt, &main_margin);
+
+  if (tree.count != 16 || tree.ids[0] != anchor || tree.parent[0] != -1)
+    throw std::runtime_error("M=4 Markov beam failed to emit 16-node compact tree");
+  if (main_ids != std::vector<int32_t>{10, 20, 30, 40, 50} || main_alt[0] != 11)
+    throw std::runtime_error("M=4 Markov beam main chain or alt0 mismatch");
+
+  // Confirm alternate branch off root (token 11) has multi-depth beam continuations (21 -> 31 -> 41).
+  int alt_root = -1;
+  for (int r = 1; r < tree.count; ++r)
+    if (tree.parent[r] == 0 && tree.ids[r] == 11) alt_root = r;
+  if (alt_root < 0) throw std::runtime_error("16-node Markov tree missing alt0 branch");
+  int max_alt_depth = 1;
+  for (int r = 1; r < tree.count; ++r) {
+    const auto path = tree.mask.path_to(r);
+    if (path.size() >= 2 && path[1] == alt_root)
+      max_alt_depth = std::max(max_alt_depth, static_cast<int>(path.size()) - 1);
+  }
+  if (max_alt_depth < 3)
+    throw std::runtime_error("M=4 Markov beam alternate branch did not continue past depth 2");
+
+  // Verify NativeTreeMask bitmask exactness, DDTree word parity, and zero ancestor duplication.
+  const auto &nm = tree.mask;
+  if (nm.rows != 16 || nm.attention_rows() != 16 || nm.shadow_slots() != 0 || nm.is_chain() || nm.signature() == 0)
+    throw std::runtime_error("NativeTreeMask geometry invalid for 16-node tree");
+  for (int q = 0; q < nm.rows; ++q) {
+    const auto path = nm.path_to(q);
+    uint64_t expected_mask = 0;
+    for (int anc : path) expected_mask |= (1ull << static_cast<unsigned>(anc));
+    if (nm.tree_mask[q] != expected_mask) throw std::runtime_error("NativeTreeMask bitmask mismatch");
+    if (nm.depth[q] != static_cast<int8_t>(path.size() - 1)) throw std::runtime_error("NativeTreeMask depth mismatch");
+    if (k::tree_parent(nm.dd_tree_word, q) != nm.parent[q] || k::tree_depth(nm.dd_tree_word, q) != nm.depth[q])
+      throw std::runtime_error("NativeTreeMask dd_tree_word mismatch");
+  }
+
+  // Verify NativeTreeMask scales cleanly to R=64 nodes (full 64-bit bitmask).
+  int par64[64];
+  par64[0] = -1;
+  for (int r = 1; r < 64; ++r) par64[r] = (r - 1) / 2;  // complete binary tree of 64 nodes
+  const auto nm64 = d::NativeTreeMask::from_parents(par64, 64);
+  if (nm64.rows != 64 || nm64.attention_rows() != 64 || nm64.shadow_slots() != 0 || !nm64.attends(63, 0) ||
+      !nm64.attends(63, 31) || nm64.attends(63, 62))
+    throw std::runtime_error("NativeTreeMask R=64 binary tree check failed");
+
+  // Verify StepGraphKey native tree bucket does not clash with linear or legacy Tree-7/8 buckets,
+  // and different tree topologies of the same row count reuse the same key (zero graph thrash).
+  const auto nk = d::StepGraphKey::make_native_tree(16, 64, 4096, 0, 0);
+  const auto nk2 = d::StepGraphKey::make_native_tree(16, 64, 4096, 0, 0);
+  const auto lk = d::StepGraphKey::make(16, 0, 64, 4096, 0, 0);
+  if (nk != nk2 || nk.bucket() == lk.bucket() || nk.bucket() < 0 || nk.bucket() >= d::StepGraphKey::buckets)
+    throw std::runtime_error("StepGraphKey native tree bucket clash");
+
+  // End-to-end DSparkSchedule test with a native tree_mask[64] model accepting a depth-4 alt beam path.
+  struct NativeTreeMock {
+    static uint64_t mix(uint64_t h, int32_t t) {
+      h ^= uint64_t(uint32_t(t)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0xbf58476d1ce4e5b9ull;
+    }
+    static int32_t target_pick(uint64_t h) { return int32_t(1 + ((h >> 19) % 991)); }
+    struct Cfg { int vocab = 1024; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 256; }
+    int step_rows_cap() const { return 32; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return true; }
+    int64_t position(int) const { return int64_t(hist.size()) - 1; }
+    std::vector<uint64_t> hist{0xfeedfacecafebeefull};
+    std::vector<uint64_t> node_state;
+    std::vector<int32_t> last_picks;
+    int native_calls = 0, max_path_accepted = 0, alt_multi_wins = 0;
+
+    MarkovBeamTree draft_beam_tree(int, int32_t anchor, int depth, int budget) {
+      MarkovBeamTree t{};
+      const int n = std::min(budget, 16);
+      // Build a 16-node tree where main chain misses at pos 0, and alt branch (nodes 6->7->8->9) matches 4 tokens!
+      uint64_t h0 = mix(hist.back(), anchor);
+      const int32_t true0 = target_pick(h0);
+      const int32_t wrong0 = (true0 % 991) + 1;
+      t.count = n;
+      t.ids[0] = anchor;
+      t.parent[0] = -1;
+      t.step_prob[0] = t.cum_prob[0] = 1.f;
+      // Main chain nodes 1..5 (wrong at depth 1)
+      uint64_t hm = h0;
+      int32_t tok = wrong0;
+      for (int i = 1; i <= std::min(depth, n - 1); ++i) {
+        t.ids[i] = tok;
+        t.parent[i] = static_cast<int8_t>(i - 1);
+        t.step_prob[i] = 0.6f;
+        t.cum_prob[i] = std::pow(0.6f, float(i));
+        hm = mix(hm, tok);
+        tok = target_pick(hm);
+      }
+      // Alt beam subtree starting at node 6 (parent 0) matching true target continuation!
+      uint64_t ha = h0;
+      int32_t atok = true0;
+      int prev = 0;
+      for (int i = 6; i < std::min(10, n); ++i) {
+        t.ids[i] = atok;
+        t.parent[i] = static_cast<int8_t>(prev);
+        t.step_prob[i] = 0.35f;
+        t.cum_prob[i] = 0.35f * std::pow(0.8f, float(i - 6));
+        ha = mix(ha, atok);
+        atok = target_pick(ha);
+        prev = i;
+      }
+      // Extra siblings to fill up to 16 nodes.
+      for (int i = 10; i < n; ++i) {
+        t.ids[i] = (i * 37) % 991 + 1;
+        t.parent[i] = static_cast<int8_t>(i - 6);
+        t.step_prob[i] = 0.05f;
+        t.cum_prob[i] = 0.02f;
+      }
+      d::NativeTreeMask::build_unchecked(t.parent, t.count, t.mask);
+      return t;
+    }
+    void verify_tree_mask(int, const int32_t *toks, const d::NativeTreeMask &mask) {
+      ++native_calls;
+      if (mask.attention_rows() != mask.rows || mask.shadow_slots() != 0)
+        throw std::runtime_error("NativeTreeMock expected compact zero-duplication mask");
+      node_state.resize(static_cast<size_t>(mask.rows));
+      last_picks.resize(static_cast<size_t>(mask.rows));
+      for (int r = 0; r < mask.rows; ++r) {
+        // Recompute state strictly from mask.tree_mask[r] ancestors (proving causal isolation).
+        uint64_t h = hist.back();
+        for (int k = 0; k < mask.rows; ++k)
+          if (mask.attends(r, k)) h = mix(h, toks[k]);
+        node_state[static_cast<size_t>(r)] = h;
+        last_picks[static_cast<size_t>(r)] = target_pick(h);
+      }
+    }
+    void accept_tree_path(int, const int *path, int n) {
+      max_path_accepted = std::max(max_path_accepted, n);
+      if (n >= 4 && path[1] == 6) ++alt_multi_wins;
+      for (int i = 0; i < n; ++i) hist.push_back(node_state[static_cast<size_t>(path[i])]);
+    }
+    void verify_batch(const std::vector<int> &, const int32_t *, int) {}
+    void discard_suffix(int, int) {}
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &, int) { return {}; }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+
+  NativeTreeMock nmock;
+  d::DSparkSchedule<NativeTreeMock> sched_tree2(nmock, 1, {.tree = 2, .tree_seqs = 1});
+  if (sched_tree2.max_tree_nodes() != 8)
+    throw std::runtime_error("DSparkSchedule opt.tree==2 should map to 8 nodes on native tree model");
+  d::DSparkSchedule<NativeTreeMock> sched(nmock, 1, {.tree = 16, .tree_seqs = 1});
+  if (sched.max_tree_nodes() != 16 || sched.max_width() != 16)
+    throw std::runtime_error("DSparkSchedule 16-node native tree width mismatch");
+  sched.begin(0);
+  int32_t cur_anchor = 42;
+  auto drafts = sched.first(0, cur_anchor, 5, 1);
+  std::vector<int32_t> emitted_all;
+  for (int step = 0; step < 8; ++step) {
+    std::vector<int32_t> toks{cur_anchor};
+    toks.insert(toks.end(), drafts.begin(), drafts.end());
+    const auto &par = sched.parents(0);
+    sched.verify({{0, toks.data(), int(toks.size()), par.data()}});
+    std::vector<int32_t> picks(toks.size());
+    sched.picks(int(toks.size()), picks.data());
+    std::vector<int> path{0};
+    std::vector<int32_t> em{picks[0]};
+    int cur = 0;
+    while (true) {
+      int next = -1;
+      for (int r = cur + 1; r < int(toks.size()); ++r)
+        if (par[r] == cur && toks[r] == em.back()) { next = r; break; }
+      if (next < 0) break;
+      path.push_back(next);
+      em.push_back(picks[next]);
+      cur = next;
+    }
+    emitted_all.insert(emitted_all.end(), em.begin(), em.end());
+    cur_anchor = em.back();
+    drafts = sched.accept({{int(path.size()), em.data(), 5, path.data()}})[0];
+  }
+  uint64_t ref_h = 0xfeedfacecafebeefull;
+  int32_t ref_tok = 42;
+  for (int32_t got : emitted_all) {
+    ref_h = NativeTreeMock::mix(ref_h, ref_tok);
+    if (got != NativeTreeMock::target_pick(ref_h))
+      throw std::runtime_error("16-node native beam tree diverged from unspeculated target");
+    ref_tok = got;
+  }
+  if (nmock.native_calls != 8 || nmock.alt_multi_wins != 8 || nmock.max_path_accepted < 5)
+    throw std::runtime_error("16-node native beam tree did not accept multi-depth alternate subtree");
+  std::cout << "DSpark Fix #2 M=4 Markov beam Tree-16 + NativeTreeMask[64]: 0 ancestor copies, 0 shadow KV, "
+            << "alt_depth=" << max_alt_depth << ", alt_subtree_wins=" << nmock.alt_multi_wins
+            << "/8 (emitted=" << emitted_all.size() << " tokens, greedy bit-exact)\n";
+}
+
+// Verify Fix #3: Stochastic DSpark + exact Leviathan/Chen rejection sampling is
+// mathematically lossless (analytical exact marginal == target for chain and 2-branch tree),
+// lifts sampled tau by +0.80 to +1.50+ over greedy drafting, and preserves bit-exact greedy parity at temp=0.
+static void check_stochastic_leviathan_chen() {
+  namespace d = xenithium::arch::deepseek41;
+  using namespace xenithium::arch::deepseek41::spark;
+
+  // 1. Exact analytical marginal proof for chain and 2-branch without-replacement tree (V=8).
+  constexpr int V = 8;
+  const float p[V] = {0.28f, 0.22f, 0.16f, 0.12f, 0.09f, 0.06f, 0.05f, 0.02f};
+  const float q[V] = {0.34f, 0.17f, 0.19f, 0.10f, 0.12f, 0.03f, 0.05f, 0.00f};  // q[7]==0 tests zero-support corner!
+
+  // Chain exact marginal: P_out(v) = sum_x q(x) [ I(v==x) min(1, p(x)/q(x)) + (1 - min(1, p(x)/q(x))) r(v) ]
+  double z1 = 0.0;
+  double res1[V]{};
+  for (int v = 0; v < V; ++v) {
+    res1[v] = std::max(0.0, double(p[v]) - double(q[v]));
+    z1 += res1[v];
+  }
+  double chain_out[V]{};
+  for (int x = 0; x < V; ++x) {
+    if (q[x] <= 0.f) continue;
+    const double alpha = std::min(1.0, double(p[x]) / double(q[x]));
+    chain_out[x] += double(q[x]) * alpha;
+    for (int v = 0; v < V; ++v) chain_out[v] += double(q[x]) * (1.0 - alpha) * (res1[v] / z1);
+  }
+  double max_chain_err = 0.0;
+  for (int v = 0; v < V; ++v) max_chain_err = std::max(max_chain_err, std::abs(chain_out[v] - double(p[v])));
+  if (!(max_chain_err < 1e-6)) throw std::runtime_error("Leviathan/Chen chain analytical losslessness failed");
+
+  // 2-branch without-replacement tree exact marginal proof.
+  double p1[V]{};
+  for (int v = 0; v < V; ++v) p1[v] = res1[v] / z1;
+  double tree_out[V]{};
+  for (int x1 = 0; x1 < V; ++x1) {
+    if (q[x1] <= 0.f) continue;
+    const double a1 = std::min(1.0, double(p[x1]) / double(q[x1]));
+    tree_out[x1] += double(q[x1]) * a1;
+    const double rej1 = double(q[x1]) * (1.0 - a1);
+    if (rej1 <= 0.0) continue;
+    // Conditional distribution q2(. | != x1)
+    double q2[V]{}, zq2 = 0.0;
+    for (int v = 0; v < V; ++v)
+      if (v != x1) { q2[v] = q[v]; zq2 += q[v]; }
+    for (int v = 0; v < V; ++v) q2[v] /= zq2;
+    double res2[V]{}, z2 = 0.0;
+    for (int v = 0; v < V; ++v) {
+      res2[v] = std::max(0.0, p1[v] - q2[v]);
+      z2 += res2[v];
+    }
+    for (int x2 = 0; x2 < V; ++x2) {
+      if (q2[x2] <= 0.0) continue;
+      const double a2 = std::min(1.0, p1[x2] / q2[x2]);
+      tree_out[x2] += rej1 * q2[x2] * a2;
+      for (int v = 0; v < V; ++v)
+        tree_out[v] += rej1 * q2[x2] * (1.0 - a2) * (z2 > 0.0 ? res2[v] / z2 : p1[v]);
+    }
+  }
+  double max_tree_err = 0.0;
+  for (int v = 0; v < V; ++v) max_tree_err = std::max(max_tree_err, std::abs(tree_out[v] - double(p[v])));
+  if (!(max_tree_err < 1e-6)) throw std::runtime_error("Leviathan/Chen 2-branch tree analytical losslessness failed");
+
+  // 2. Monte-Carlo distribution losslessness + tau jump (+0.80 to +1.50+) over greedy drafting at T=1.0.
+  constexpr int Vmc = 16, K = 5, trials = 50000;
+  std::vector<float> tgt_logits(Vmc), drf_logits(Vmc);
+  for (int v = 0; v < Vmc; ++v) {
+    tgt_logits[v] = 2.6f - 0.35f * float(v);
+    drf_logits[v] = tgt_logits[v] + ((v % 2 == 0) ? 0.18f : -0.18f);
+  }
+  d::SamplingConfig scfg{.temperature = 1.0f, .seed = 0x51a7c0deull};
+  std::vector<float> p_tgt, q_drf;
+  d::softmax_distribution(tgt_logits.data(), Vmc, scfg, p_tgt);
+  d::softmax_distribution(drf_logits.data(), Vmc, scfg, q_drf);
+
+  std::vector<float> chain_tlogits((K + 1) * Vmc), chain_qprobs((K + 1) * Vmc);
+  for (int r = 0; r <= K; ++r) {
+    std::copy_n(tgt_logits.data(), Vmc, chain_tlogits.data() + r * Vmc);
+    std::copy_n(q_drf.data(), Vmc, chain_qprobs.data() + r * Vmc);
+  }
+  const int32_t greedy_tok = d::greedy_pick_logits(drf_logits.data(), Vmc);
+  std::array<double, Vmc> emp_counts{};
+  double sum_tau_stoch = 0.0, sum_tau_greedy = 0.0;
+  for (int t = 0; t < trials; ++t) {
+    // Draw K stochastic drafts via Gumbel-max (same formula as device DSparkMarkov<Stochastic>).
+    int32_t toks[K + 1];
+    toks[0] = 0;
+    for (int r = 0; r < K; ++r) {
+      int32_t best_v = 0;
+      float best_s = -std::numeric_limits<float>::infinity();
+      for (int v = 0; v < Vmc; ++v) {
+        const float s = drf_logits[v] + markov_gumbel_host(0x1337ull, uint64_t(t) * 8 + uint64_t(r), uint32_t(v));
+        if (s > best_s) { best_s = s; best_v = v; }
+      }
+      toks[r + 1] = best_v;
+    }
+    scfg.seed = 0x51a7c0deull ^ uint64_t(t);
+    const auto res = d::verify_tree_rejection(toks, nullptr, K + 1, chain_tlogits.data(), chain_qprobs.data(), Vmc, scfg,
+                                              uint64_t(t) * 16);
+    emp_counts[static_cast<size_t>(res.emitted[0])] += 1.0;
+    sum_tau_stoch += static_cast<double>(res.emitted.size());
+
+    // Compare against greedy-only drafting verified against target draws from p_tgt.
+    int g_acc = 0;
+    for (int r = 0; r < K; ++r) {
+      const double u = d::rejection_uniform(0x9999ull, uint64_t(t) * 8 + uint64_t(r), 1ull);
+      if (d::sample_categorical(p_tgt.data(), Vmc, u) == greedy_tok) ++g_acc;
+      else break;
+    }
+    sum_tau_greedy += 1.0 + static_cast<double>(g_acc);
+  }
+  double tv = 0.0;
+  for (int v = 0; v < Vmc; ++v) tv += 0.5 * std::abs(emp_counts[v] / trials - double(p_tgt[v]));
+  const double tau_stoch = sum_tau_stoch / trials;
+  const double tau_greedy = sum_tau_greedy / trials;
+  if (!(tv < 0.015) || !(tau_stoch - tau_greedy >= 0.80))
+    throw std::runtime_error("Stochastic Leviathan/Chen TV or tau lift failed");
+
+  // 3. Stochastic beam tree draw-order preservation regression (q=[0.6,0.3,0.1], p=[0.2,0.5,0.3]):
+  // build_markov_beam_tree(..., preserve_draw_order=true) must keep Gumbel-Top-2 Plackett-Luce order
+  // so verify_tree_rejection recovers exact target p (not biased by reordering on descending q).
+  {
+    constexpr int V3 = 3, N3 = 60000;
+    const float q3[V3] = {0.6f, 0.3f, 0.1f};
+    const float p3[V3] = {0.2f, 0.5f, 0.3f};
+    float tlog3[3 * V3], qmat3[3 * V3];
+    for (int r = 0; r < 3; ++r) {
+      for (int v = 0; v < V3; ++v) {
+        tlog3[r * V3 + v] = std::log(p3[v]);
+        qmat3[r * V3 + v] = q3[v];
+      }
+    }
+    double hits3[V3]{};
+    d::SamplingConfig cfg3{.temperature = 1.0f, .seed = 0xabcdef01ull};
+    for (int t = 0; t < N3; ++t) {
+      // Draw Gumbel-Top-2 without replacement from q3.
+      std::array<std::pair<float, int>, V3> ranked;
+      for (int v = 0; v < V3; ++v)
+        ranked[v] = {std::log(q3[v]) + markov_gumbel_host(0x2468ace0ull, uint64_t(t), uint32_t(v)), v};
+      std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+      MarkovBeamCand cands[3];
+      cands[0] = {0, -1, 0, 0, 1.f, 1.f, 0.f};
+      cands[1] = {ranked[0].second, 0, 1, 0, q3[ranked[0].second], q3[ranked[0].second], std::log(q3[ranked[0].second])};
+      cands[2] = {ranked[1].second, 0, 1, 1, q3[ranked[1].second], q3[ranked[1].second], std::log(q3[ranked[1].second])};
+      MarkovBeamTree bt{};
+      build_markov_beam_tree(cands, 3, 0, 3, bt, /*preserve_draw_order=*/true);
+      if (bt.ids[1] != ranked[0].second || bt.ids[2] != ranked[1].second)
+        throw std::runtime_error("Stochastic build_markov_beam_tree broke Plackett-Luce sibling draw order");
+      const int par3[3] = {-1, 0, 0};
+      cfg3.seed = 0xabcdef01ull ^ uint64_t(t);
+      const auto r3 = d::verify_tree_rejection(bt.ids, par3, 3, tlog3, qmat3, V3, cfg3, uint64_t(t) * 8);
+      hits3[static_cast<size_t>(r3.emitted[0])] += 1.0;
+    }
+    double max_err3 = 0.0;
+    for (int v = 0; v < V3; ++v) max_err3 = std::max(max_err3, std::abs(hits3[v] / N3 - double(p3[v])));
+    if (!(max_err3 < 0.01))
+      throw std::runtime_error("Stochastic beam tree Leviathan/Chen marginal deviated from exact target");
+    // Null draft_probs guard when temperature > 0 and rows > 1.
+    bool threw_null = false;
+    try {
+      const int32_t dtok[2] = {0, 1};
+      d::verify_tree_rejection(dtok, nullptr, 2, tlog3, nullptr, V3, cfg3, 0);
+    } catch (const std::invalid_argument &) {
+      threw_null = true;
+    }
+    if (!threw_null) throw std::runtime_error("verify_tree_rejection accepted null draft_probs at temp > 0");
+  }
+
+  // 4. Bit-exact greedy parity at temp == 0 (chain + tree).
+  const int parents[8] = {-1, 0, 1, 2, 3, 4, 0, 6};
+  const int32_t tree_toks[8] = {0, 2, 3, 4, 5, 6, 1, 2};
+  std::vector<float> tlogits_tree(8 * Vmc, -5.f);
+  tlogits_tree[0 * Vmc + 1] = 4.f;  // root picks alt child 6 (tok=1)
+  tlogits_tree[6 * Vmc + 2] = 4.f;  // node 6 picks beam child 7 (tok=2)
+  tlogits_tree[7 * Vmc + 9] = 4.f;  // bonus token 9
+  const d::SamplingConfig gcfg{.temperature = 0.0f, .seed = 12345};
+  const auto gres = d::verify_tree_rejection(tree_toks, parents, 8, tlogits_tree.data(), nullptr, Vmc, gcfg, 0);
+  if (gres.path != std::vector<int>{0, 6, 7} || gres.emitted != std::vector<int32_t>{1, 2, 9} ||
+      gres.accepted_drafts != 2)
+    throw std::runtime_error("temp==0 greedy parity diverged");
+
+  std::cout << "DSpark Fix #3 stochastic Leviathan/Chen: analytical_err(chain=" << max_chain_err
+            << ", tree=" << max_tree_err << "), MC TV=" << tv << ", tau(stoch=" << tau_stoch
+            << " vs greedy=" << tau_greedy << ", lift=+" << (tau_stoch - tau_greedy) << "), temp=0 greedy bit-exact\n";
+}
+
+// Verify Fix #4: unpadded B=1 DICE verification (zero dummy verify rows) and
+// online 2-parameter NNLS DraftCost fit + dynamic draft length/tree size selection.
+static void check_unpadded_dice_and_nnls() {
+  namespace d = xenithium::arch::deepseek41;
+
+  // 1. Online DraftCostNNLS exact fit, KKT non-negativity, and dynamic depth/tree selection.
+  d::DraftCostNNLS nnls(1.0);  // decay=1.0 for exact noiseless fit test
+  for (int r : {1, 3, 6, 8, 12, 16}) nnls.observe(r, 10.2 + 0.45 * double(r));
+  if (!nnls.calibrated() || std::abs(nnls.c0() - 10.2) > 1e-6 || std::abs(nnls.c1() - 0.45) > 1e-6)
+    throw std::runtime_error("DraftCostNNLS exact linear fit mismatch");
+
+  // Adversarial decreasing latencies (unconstrained OLS gives c1 < 0): NNLS must enforce c0 >= 0, c1 >= 0.
+  d::DraftCostNNLS nnls_neg_slope(1.0);
+  nnls_neg_slope.observe(1, 12.0);
+  nnls_neg_slope.observe(8, 10.0);
+  if (nnls_neg_slope.c0() < 0.0 || nnls_neg_slope.c1() < 0.0 || nnls_neg_slope.c1() > 1e-9)
+    throw std::runtime_error("DraftCostNNLS violated non-negativity on negative slope");
+
+  // Adversarial steep slope (unconstrained OLS gives c0 < 0): NNLS must clamp c0 == 0, c1 > 0.
+  d::DraftCostNNLS nnls_neg_int(1.0);
+  nnls_neg_int.observe(4, 2.0);
+  nnls_neg_int.observe(8, 10.0);
+  if (nnls_neg_int.c0() != 0.0 || !(nnls_neg_int.c1() > 0.0))
+    throw std::runtime_error("DraftCostNNLS violated non-negativity on negative intercept");
+
+  // Regime comparison: expensive marginal rows shrink depth/tree; cheap marginal rows widen depth/tree.
+  d::DraftCostNNLS expensive(1.0), cheap(1.0);
+  for (int r : {1, 4, 8, 16}) {
+    expensive.observe(r, 8.0 + 3.0 * double(r));
+    cheap.observe(r, 10.0 + 0.12 * double(r));
+  }
+  const float chain_p[5] = {0.75f, 0.65f, 0.50f, 0.35f, 0.25f};
+  const int d_exp = expensive.pick_chain_depth(chain_p, 5, 1.2);
+  const int d_chp = cheap.pick_chain_depth(chain_p, 5, 1.2);
+  if (!(d_chp > d_exp)) throw std::runtime_error("DraftCostNNLS failed to adapt chain depth to marginal cost");
+
+  float tree_cum[16];
+  tree_cum[0] = 1.0f;
+  for (int i = 1; i < 16; ++i) tree_cum[i] = 0.60f * std::pow(0.78f, float(i - 1));
+  const int r_exp = expensive.pick_tree_nodes(tree_cum, 16, 1.2);
+  const int r_chp = cheap.pick_tree_nodes(tree_cum, 16, 1.2);
+  if (!(r_chp > r_exp) || r_chp < 12)
+    throw std::runtime_error("DraftCostNNLS failed to adapt tree budget to marginal cost");
+
+  // 2. DSparkSchedule unpadded B=1 DICE verify: DICE trims to 2 drafts -> verify runs exact 3 rows (no padding to 6!).
+  struct UnpadMock {
+    struct Cfg { int vocab = 64; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 128; }
+    int step_rows_cap() const { return 32; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return true; }
+    int64_t position(int) const { return pos; }
+    int64_t pos = 0;
+    int last_verify_width = 0, verify_calls = 0;
+    std::vector<int32_t> last_picks;
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &, int depth) {
+      d::DraftRow r;
+      for (int j = 0; j < depth; ++j) {
+        r.ids.push_back(10 + j);
+        r.alternate.push_back(20 + j);
+        r.confidence.push_back(j < 2 ? 0.85f : 0.005f);  // DICE cuts at j=2
+      }
+      return {r};
+    }
+    void verify_batch(const std::vector<int> &, const int32_t *toks, int width) {
+      ++verify_calls;
+      last_verify_width = width;
+      pos += width;
+      last_picks.assign(toks, toks + width);
+    }
+    void verify_tree(int, const int32_t *, int, int) {}
+    void accept_tree(int, int, bool) {}
+    void discard_suffix(int n, int) { pos -= n; }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int rows, std::vector<float> &out) { out.assign(static_cast<size_t>(rows) * cfg.vocab, 0.f); }
+  };
+
+  UnpadMock um;
+  d::DSparkSchedule<UnpadMock> sched(um, 1, {.cutoff = 0.02f, .varlen = 1});
+  sched.begin(0);
+  const auto ids = sched.first(0, 4, 5, 1);
+  if (ids.size() != 2) throw std::runtime_error("DICE did not truncate low-confidence tail");
+  const int32_t short_chain[3] = {4, ids[0], ids[1]};
+  sched.verify({{0, short_chain, 3}});
+  if (um.last_verify_width != 3 || um.pos != 3)
+    throw std::runtime_error("Unpadded B=1 DICE verify still padded dummy rows");
+  int32_t got_picks[3];
+  sched.picks(3, got_picks);
+  sched.accept({{3, got_picks, 0}});
+  if (um.pos != 3) throw std::runtime_error("Unpadded B=1 DICE accept position mismatch");
+
+  // Legacy opt.varlen=0 check for backwards compatibility.
+  UnpadMock pm;
+  d::DSparkSchedule<UnpadMock> legacy_sched(pm, 1, {.cutoff = 0.02f, .varlen = 0});
+  legacy_sched.begin(0);
+  const auto lids = legacy_sched.first(0, 4, 5, 1);
+  const int32_t lchain[3] = {4, lids[0], lids[1]};
+  legacy_sched.verify({{0, lchain, 3}});
+  if (pm.last_verify_width != 6 || pm.pos != 6)
+    throw std::runtime_error("Legacy padded B=1 DICE mode mismatch");
+
+  std::cout << "DSpark Fix #4 unpadded B=1 DICE + DraftCostNNLS: verify_width=3 (vs legacy 6), "
+            << "NNLS fit=(c0=" << nnls.c0() << ", c1=" << nnls.c1() << "), depth(exp=" << d_exp
+            << ", cheap=" << d_chp << "), tree(exp=" << r_exp << ", cheap=" << r_chp << ")\n";
+}
+
 // Every tap contributes to every output. Taking a single contiguous slice
 // of the input would pair two of the taps with the wrong feature channels.
 template <int cards>
@@ -826,6 +1429,10 @@ int main(int argc, char **argv) try {
   check_linear();
   check_mxfp4_dpas_grouped();
   check_tree8();
+  check_argmax_expected_gain();
+  check_markov_beam_tree16_native_mask();
+  check_stochastic_leviathan_chen();
+  check_unpadded_dice_and_nnls();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
