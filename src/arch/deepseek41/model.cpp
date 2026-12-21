@@ -19,6 +19,7 @@
 #include "attn_host.hpp"
 #include "dspark_schedule.hpp"
 #include "head.hpp"
+#include "engram_table.hpp"
 #include "model_internal.hpp"
 #include "csa_kv_tier_rt.hpp"
 #include "step_graph.hpp"
@@ -575,15 +576,16 @@ namespace sx = sycl::ext::oneapi::experimental;
 struct Model::StepGraph {
   struct Bucket {
     StepGraphKey key{};
-    std::vector<sx::command_graph<sx::graph_state::executable>> exec;
+    std::vector<sx::command_graph<sx::graph_state::executable>> prefix, exec;
     bool eager = false;
     bool head_screened = false;
     int head_tiles = 0;
     const float *logits_ptr = nullptr;
   };
   StepGraphKey current{};
-  // A chain and a batch with the same row count use different CSA indexing.
-  std::array<Bucket, 2 * StepGraphKey::buckets> cache;
+  std::function<void()> before_engram;
+  // A change of sampling mode changes the copies recorded for a screened lane.
+  std::array<Bucket, 2 * Head::kLanes * StepGraphKey::buckets> cache;
 
   static void snapshot(Model &m, bool pick);
   static uint32_t finish(Model &m, bool pick);
@@ -734,8 +736,11 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(seg_pin_, 0, 4096);
   if (opt.tree) {
-    tree_mask_pin_ = static_cast<uint64_t *>(fab.alloc_host(4096));
-    std::memset(tree_mask_pin_, 0, 4096);
+    // The mask and positions share a pinned page with up to two page IDs per layer.
+    static_assert(k::kCsaMaxRows <= k::kCsaPage);
+    const size_t bytes = std::max<size_t>(4096, k::kCsaMaxRows * (sizeof(uint64_t) + sizeof(int32_t)) + 2 * L * sizeof(int32_t));
+    tree_mask_pin_ = static_cast<uint64_t *>(fab.alloc_host(bytes));
+    std::memset(tree_mask_pin_, 0, bytes);
     tree_pos_pin_ = reinterpret_cast<int32_t *>(tree_mask_pin_ + k::kCsaMaxRows);
   }
   const size_t R = static_cast<size_t>(k::kStepRows64);
@@ -785,6 +790,10 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage), NS = static_cast<size_t>(slots_);
   static_assert(k::kCsaRing == kSlotRing && k::kCsaPage == kSlotPage && k::kCsaOpen == kSlotOpen, "slot_state_bytes counts the kernels' state sizes");
   ls_.slot_bytes = static_cast<uint64_t>(slot_state_bytes(cfg_, cap_));
+  // slot_state_bytes assumes a 32-row step. Device windows always allow 64.
+  if (!opt.host_attention && kv_fmt_ == k::CsaKvFmt::bf16)
+    ls_.slot_bytes += static_cast<uint64_t>(cfg_.layer_end() - cfg_.first_layer) *
+                      (k::kCsaRing64 - kSlotRing) * k::kCsaLat * sizeof(bf16);
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
@@ -1250,7 +1259,8 @@ void Model::setup_moe_cpu() {
     K.mem.push_back(mail), K.mem.push_back(xh), K.mem.push_back(yh), K.mem.push_back(state);
     k::moe_cpu_state_init(fab_.compute(static_cast<size_t>(c)), state).wait();
     k::MoeCpuShape cs;
-    cs.hidden = H, cs.inter_c = iq_lay_[0].inter_c(), cs.card = c, cs.cards = nc_;
+    cs.hidden = H, cs.inter_c = iq_lay_[0].inter_c();
+    cs.card = moe_global_card(c, pp_ != nullptr), cs.cards = nc_;
     cs.iq = iq_lay_.data();
     cs.resolve = &resolve_cold;
     cs.resolve_ctx = experts_.get();
@@ -1259,8 +1269,7 @@ void Model::setup_moe_cpu() {
     cs.act_clamp = sets_->moe.shape.act_clamp;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
-    const int core_group = pp_ ? c + pp2::ranks : c;
-    po.first_core = (core_group + 1) * threads <= hw ? core_group * threads : -1;
+    po.first_core = (cs.card + 1) * threads <= hw ? cs.card * threads : -1;
     cpu_pool_[c] = std::make_unique<k::MoeCpuPool>(cs, po, mail, reinterpret_cast<const uint16_t *>(xh), yh);
     k::MoeCpuLink &lk = cpu_link_[c];
     lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state;
@@ -1579,7 +1588,7 @@ void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int 
 void Model::verify_tree_mask(int slot, const int32_t *tokens, const NativeTreeMask &mask) {
   if (!tree_enabled() || !head_->spark || !tokens || slot < 0 || slot >= slots_ ||
       mask.rows < 1 || mask.rows > step_cap_ || mask.rows > k::kCsaMaxRows ||
-      pos_[slot] + mask.max_depth + 1 > cap_)
+      mask.max_depth < 0 || mask.max_depth >= mask.rows || pos_[slot] + mask.max_depth + 1 > cap_)
     throw std::invalid_argument("DSpark invalid native tree shape or position");
   native_tree_slot_ = slot;
   native_tree_pos0_ = pos_[slot];
@@ -1596,13 +1605,30 @@ void Model::verify_tree_mask(int slot, const int32_t *tokens, const NativeTreeMa
     for (int r = 0; r < mask.rows; ++r)
       stage.tree_pos_pin_[r] = static_cast<int32_t>(pos_[slot] + mask.depth[r]);
   };
-  if (pp_) stage_mask(pp_->encoder);
-  stage_mask(*this);
   auto clear_native = [&] {
     native_tree_ = {};
     if (pp_) pp_->encoder.native_tree_ = {};
   };
   try {
+    if (pp_) stage_mask(pp_->encoder);
+    stage_mask(*this);
+    if (pp_ && pp_->handoff[0].split_layer() > pp2::split && (prefix_ || pp_->encoder.prefix_)) {
+      // The crossed sources use ratio 1. Snapshot the possible CoW pages
+      // on the in-order queues. Verification already drains both stages.
+      const int first = static_cast<int>(native_tree_pos0_ / k::kCsaPage);
+      const int count = static_cast<int>((native_tree_pos0_ + mask.max_depth) / k::kCsaPage) - first + 1;
+      const auto cross = pp2::cross_stage_csa(cfg_, pp_->handoff[0].split_layer());
+      for (Model *stage : {&pp_->encoder, this}) {
+        if (!stage->prefix_) continue;
+        for (int l : cross.kv_sources) {
+          if (stage->kv_tier_ && stage->kv_tier_->enabled() && stage->kv_tier_->tier().find_source(l)) continue;
+          const auto &kv = stage->cards_[0]->kv[static_cast<size_t>(l)];
+          const int sp = kv.slot_pages > 0 ? kv.slot_pages : kv.max_rows / k::kCsaPage;
+          stage->fab_.compute(0).memcpy(stage->tree_pos_pin_ + k::kCsaMaxRows + 2 * l,
+                                        kv.pages + slot * sp + first, count * sizeof(int32_t));
+        }
+      }
+    }
     step(tokens, mask.rows, slot);
   } catch (...) {
     clear_native();
@@ -1613,7 +1639,7 @@ void Model::verify_tree_mask(int slot, const int32_t *tokens, const NativeTreeMa
 }
 
 void Model::accept_tree_path(int slot, const int *path, int n) {
-  if (slot != native_tree_slot_ || !path || n < 1 || n > native_tree_pending_.rows || path[0] != 0)
+  if (slot != native_tree_slot_ || !path || n < 1 || n > native_tree_pending_.max_depth + 1 || path[0] != 0)
     throw std::invalid_argument("DSpark invalid accepted native tree path");
   for (int j = 1; j < n; ++j)
     if (path[j] <= path[j - 1] || path[j] >= native_tree_pending_.rows ||
@@ -1653,13 +1679,8 @@ void Model::accept_tree_path(int slot, const int *path, int n) {
         }
         const k::CsaKv &kv0 = m.cards_[0]->kv[static_cast<size_t>(l)];
         const int sp = kv0.slot_pages > 0 ? kv0.slot_pages : (kv0.max_rows / k::kCsaPage);
-        const int idx = slot * sp + lp;
-        int32_t pp = static_cast<int32_t>(idx);
-        if (m.prefix_) {
-          m.fab_.compute(0).memcpy(&pp, kv0.pages + idx, sizeof(int32_t)).wait_and_throw();
-        }
-        lat_pp = pp;
-        ik_pp = pp;
+        const int offset = lp - static_cast<int>(p0 / k::kCsaPage);
+        lat_pp = ik_pp = m.prefix_ ? m.tree_pos_pin_[k::kCsaMaxRows + 2 * l + offset] : slot * sp + lp;
       };
       const size_t lat_row_bytes = k::csa_row_payload_bytes(kv_fmt_);
       const size_t lat_s_elems = k::csa_row_scale_elems(kv_fmt_);
@@ -1812,6 +1833,17 @@ void Model::accept_tree(int slot, int keep, int leaf) {
   accept_tree_path(slot, path, keep);
 }
 
+// Recording or launch can fail before the first Engram layer. Reap
+// outstanding reads before the next step can resize the miss buffers.
+static void drain_table_reads(EngramTable *table) noexcept {
+  if (!table || table->prewarmed()) return;
+  try {
+    table->reader().finish();
+  } catch (...) {
+    // Preserve the submission error.
+  }
+}
+
 // A segment contains consecutive tokens of one slot. Zero denotes one sequence.
 void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project, const std::function<void()> &lookahead) {
   drain_async_draft();
@@ -1881,6 +1913,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     for (int i = 0; i < count; ++i) kv_tier_prepare_write(slot[i], pos_[slot[i]], span);
   }
   KprofRun krun;
+  copy_head_candidates = head_needs_candidates(spark::active_slot_sample_params(), count, [&](int i) { return slot[i]; });
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       (native_tree || seg_rows < StepGraphKey::widths) &&
                       (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ &&
@@ -1890,7 +1923,6 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   try {
     const auto read_start = std::chrono::steady_clock::now();
     if (table_) table_->start(eng_ids_.data(), rows);
-    if (table_ && replay) table_finish(rows, eng_pin_, k::kStepRows64);
     t_.table += since_ms(read_start);
     if (replay) {
       if (!graph_) graph_ = std::make_unique<StepGraph>();
@@ -1905,6 +1937,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
       submit_step(rows, need, seg_rows, table_ != nullptr, project);
     }
   } catch (...) {
+    drain_table_reads(table_.get());
     prun_.reset();
     throw;
   }
@@ -2002,6 +2035,8 @@ void Model::run_window(const BatchWindow &win, bool project) {
     for (const auto &seg : win.segments) kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
   }
   KprofRun krun;
+  copy_head_candidates = head_needs_candidates(spark::active_slot_sample_params(), rows,
+                                               [&](int i) { return win.rows[static_cast<size_t>(i)].slot; });
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       seg_rows < StepGraphKey::widths &&
                       (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ &&
@@ -2011,7 +2046,6 @@ void Model::run_window(const BatchWindow &win, bool project) {
   try {
     const auto read_start = std::chrono::steady_clock::now();
     if (table_) table_->start(eng_ids_.data(), rows);
-    if (table_ && replay) table_finish(rows, eng_pin_, k::kStepRows64);
     t_.table += since_ms(read_start);
     if (replay) {
       if (!graph_) graph_ = std::make_unique<StepGraph>();
@@ -2024,6 +2058,7 @@ void Model::run_window(const BatchWindow &win, bool project) {
       submit_step(rows, need, seg_rows, table_ != nullptr, project);
     }
   } catch (...) {
+    drain_table_reads(table_.get());
     prun_.reset();
     throw;
   }
@@ -2060,6 +2095,13 @@ void Model::run_window(const BatchWindow &win, bool project) {
   }
 }
 
+// Write the normalized input directly to its commit buffer. The FFN
+// can reuse x immediately without overwriting any speculative rows.
+static auto attention_input(auto &card, int layer, bool native_tree) {
+  auto *saved = native_tree ? card.tree_x[static_cast<size_t>(layer)] : nullptr;
+  return saved ? saved : card.x;
+}
+
 // Layer l's attention on x -> y, all cards. Device: csa_prep, csa_index (sources only), optional P7-F cold KV promote, csa_decode.
 void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows, bool defer_reduce) {
   if (hattn_) {
@@ -2077,7 +2119,7 @@ void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows, bool 
   if (need_promote) {
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
-      K.submit_attention_prep_index(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.x, K.seg, K.sel.data(), seg_rows,
+      K.submit_attention_prep_index(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, attention_input(K, l, native_tree), K.seg, K.sel.data(), seg_rows,
                                     native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr);
     }
     const int promote_rows = (native_tree && seg_rows == 0) ? 1 : rows;
@@ -2095,7 +2137,7 @@ void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows, bool 
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
-      K.submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, K.x, K.y, K.seg, K.sel.data(), seg_rows,
+      K.submit_attention(fab_.compute(c), cfg_, sets_->csa, c, l, rows, bound, attention_input(K, l, native_tree), K.y, K.seg, K.sel.data(), seg_rows,
                          pair_parity_, nullptr, native_tree ? K.tree_mask : nullptr, native_tree ? K.tree_pos : nullptr,
                          defer_reduce, tier_on ? &dkv : nullptr);
     }
@@ -2136,8 +2178,6 @@ void Model::Card::submit_attention_prep_index(sycl::queue &q, const Config &cfg,
     st.tree_mask = tmask;
     st.tree_pos = tpos;
     st.shared_sel = true;
-    if (cfg.is_kv_source(l) && tree_x[ls])
-      q.memcpy(tree_x[ls], input, static_cast<size_t>(rows) * cfg.hidden * sizeof(bf16));
   } else if ((seg_rows ? seg_rows : rows) >= 4) {
     st.reuse_kv = true;
   }
@@ -2276,6 +2316,11 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   bool moe_deferred = false;
   for (int l = cfg_.first_layer; l < L; ++l) {
     const int ei = S.eng.index_of(l);
+    if (ei >= 0 && graph_ && graph_->before_engram) {
+      auto cut = std::move(graph_->before_engram);
+      graph_->before_engram = {};
+      cut();
+    }
     if (pending && (ei >= 0 || l == L - 1)) {
       const auto t0 = std::chrono::steady_clock::now();
       table_finish(rows, eng_pin_, k::kStepRows64);
@@ -2290,7 +2335,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         const size_t cs = static_cast<size_t>(c);
         const k::PairWire mpw = make_moe_pw(K.mw);
         k::pair_reduce_mhc_post_pre(q, rows, H, K.mw.quad.dma.hold, mpw, moe_parity_, K.y, hs, head_->res(c),
-                                    S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, K.mix);
+                                    S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], attention_input(K, l, native_tree), K.mix, K.mix);
       }
       moe_parity_ ^= 1;
       moe_deferred = false;
@@ -2304,6 +2349,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         Card &K = *cards_[static_cast<size_t>(c)];
         bf16 *res = head_->res(c);
         const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
+        bf16 *input = attention_input(K, l, native_tree);
         const k::MhcMix *prev = l == 0 ? nullptr : K.mix;  // layer 0: stream 0
         if (ei >= 0) {  // the previous layer's FFN post, the n-gram add, then this layer's attention pre
           if (l > 0) k::mhc_post(q, hs, rows, res, K.y, K.mix);
@@ -2313,11 +2359,11 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
           k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
           if (prun_ && c == 0) part_mark(kPartTable);
           if (krun && c == 0) kmark(kKprofEngram);
-          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
+          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], input, K.mix, prev);
         } else if (l == cfg_.first_layer) {
-          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
+          k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], input, K.mix, prev);
         } else {  // the previous layer's FFN post, then this layer's attention pre
-          k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
+          k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], input, K.mix, prev);
         }
         if (prun_ && c == 0) part_mark(kPartMhc);
         if (krun && c == 0) kmark(kKprofMhc);
@@ -2329,7 +2375,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     if (dump) {
       if (l > 0 && ei < 0) dump_dev("l_out", l - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
       if (ei >= 0) dump_dev("engram_out", l, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
-      dump_dev("attn_norm", l, cards_[0]->x, static_cast<size_t>(rows) * H, true);
+      dump_dev("attn_norm", l, attention_input(*cards_[0], l, native_tree), static_cast<size_t>(rows) * H, true);
     }
     const bool fuse_attn_now = can_fuse_attn_mhc && S.mhc.ffn_norm[0][static_cast<size_t>(l)] != nullptr;
     submit_attention(l, rows, bound, seg_rows, fuse_attn_now);
@@ -2406,32 +2452,50 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
 // bound per shape so interleaved decode and verification can both replay.
 void Model::replay_one(int64_t need) {
   const auto key = graph_->current;
-  auto &bucket = graph_->cache[head_->lane * StepGraphKey::buckets + key.bucket()];
-  auto submit = [&](int64_t bound) {
-    submit_step(key.rows, bound, key.seg_rows, false);
+  const float *logits_ptr = cfg_.owns(cfg_.layers - 1) ? head_->card(0).logits : nullptr;
+  const bool copy_candidates = logits_ptr && head_->will_screen(key.rows) && copy_head_candidates;
+  const int lane = head_->lane + (copy_candidates ? Head::kLanes : 0);
+  auto &bucket = graph_->cache[lane * StepGraphKey::buckets + key.bucket()];
+  auto submit = [&](int64_t bound, bool pending) {
+    submit_step(key.rows, bound, key.seg_rows, pending);
     StepGraph::snapshot(*this, true);
   };
-  const float *logits_ptr = cfg_.owns(cfg_.layers - 1) ? head_->card(0).logits : nullptr;
-  if (bucket.eager) return submit(need);
+  if (bucket.eager) return submit(need, table_ != nullptr);
   if (bucket.key != key || bucket.logits_ptr != logits_ptr) {
     drain_tree_commit_if_pending(this, fab_, nc_);
     recorded_ = true;
     bucket = {};
     std::vector<sx::command_graph<sx::graph_state::modifiable>> recording;
     int active = 0;
-    auto end = [&] {
+    auto stop = [&] {
       while (active) recording[--active].end_recording();
+    };
+    auto end = [&] {
+      graph_->before_engram = {};
+      stop();
       pair_parity_ = key.pair;
       moe_parity_ = key.moe;
     };
-    try {
+    auto begin = [&] {
       for (int c = 0; c < nc_; ++c)
         recording.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
       for (int c = 0; c < nc_; ++c) {
         recording[c].begin_recording(fab_.compute(c));
         ++active;
       }
-      submit(key.bound);
+    };
+    try {
+      begin();
+      if (table_ && key.rows <= engram::overlap_rows) {
+        // Keep wire parity across the cut. Restore it only after both parts.
+        graph_->before_engram = [&] {
+          stop();
+          for (auto &g : recording) bucket.prefix.push_back(g.finalize());
+          recording.clear();
+          begin();
+        };
+      }
+      submit(key.bound, false);
       end();
       for (auto &g : recording) bucket.exec.push_back(g.finalize());
       bucket.key = key;
@@ -2442,18 +2506,30 @@ void Model::replay_one(int64_t need) {
                    nc_, cfg_.first_layer, key.rows, key.seg_rows, static_cast<long long>(key.bound));
     } catch (const sycl::exception &e) {
       end();
-      bucket.exec.clear();
+      bucket = {};
       if (util::env_is_one("XEN_STEP_GRAPHS")) throw;
       bucket.eager = true;
       std::fprintf(stderr, "deepseek41: using eager steps for rows %d, segmented %d (%s)\n", key.rows, key.seg_rows, e.what());
-      return submit(need);
+      return submit(need, table_ != nullptr);
     } catch (...) {
       end();
       throw;
     }
   }
   // Never retry after a partial launch. A peer can already be waiting.
-  fab_.replay(bucket.exec);
+  engram::replay(table_ != nullptr,
+                 [&] { if (!bucket.prefix.empty()) fab_.replay(bucket.prefix); },
+                 [&] {
+                   const auto start = std::chrono::steady_clock::now();
+                   try {
+                     table_finish(key.rows, eng_pin_, k::kStepRows64);
+                   } catch (...) {
+                     if (!bucket.prefix.empty()) fab_.drain();
+                     throw;
+                   }
+                   t_.table += since_ms(start);
+                 },
+                 [&] { fab_.replay(bucket.exec); });
   head_->note_lane_step(head_->lane, key.rows, bucket.head_screened, bucket.head_tiles);
 }
 

@@ -1,4 +1,5 @@
 #include "head.hpp"
+#include "engram_table.hpp"
 #include "xenithium/util/env.hpp"
 
 #include <algorithm>
@@ -454,11 +455,26 @@ bool Head::will_screen(int rows, bool exact_full) const {
   return true;
 }
 
+// A negative first tile marks a device-only lane. Keep the full screened
+// row stride even if the host requests a smaller top-k or fewer rows.
+static void copy_screened(Fabric &fab, const auto &cand, int ln, int32_t *tiles, float *vals, bool on_demand) {
+  if (on_demand && tiles[0] >= 0) return;
+  const size_t stride = static_cast<size_t>(Head::kRows) * cand.max_per_row;
+  const size_t count = static_cast<size_t>(cand.lane_rows[ln]) * cand.lane_tiles[ln];
+  for (size_t c = 0; c < cand.cards.size(); ++c) {
+    auto &q = fab.compute(c);
+    q.memcpy(tiles + c * stride, cand.cards[c].tiles[ln], count * sizeof(int32_t));
+    q.memcpy(vals + c * stride * 16, cand.cards[c].vals[ln], count * 16 * sizeof(float));
+  }
+  if (on_demand) fab.wait_compute();
+}
+
 void Head::note_lane_step(int ln, int rows, bool screened, int tiles_per_row) {
   const size_t idx = static_cast<size_t>(ln & 1);
   cand_.lane_screened[idx] = screened;
   cand_.lane_rows[idx] = screened ? rows : 0;
   cand_.lane_tiles[idx] = screened ? tiles_per_row : 0;
+  if (screened && !copy_head_candidates) cand_host_tiles(ln, 0)[0] = -1;
 }
 
 void Head::reset_lanes() {
@@ -473,8 +489,6 @@ void Head::lm_pick(int rows, bool exact_full) {
   if (will_screen(rows, exact_full)) {
     const int T = screen_.tiles_per_part;
     const int per_row = T * screen_.parts;
-    const size_t tile_bytes = static_cast<size_t>(rows) * static_cast<size_t>(per_row) * sizeof(int32_t);
-    const size_t val_bytes = static_cast<size_t>(rows) * static_cast<size_t>(per_row) * 16u * sizeof(float);
     for (size_t c = 0; c < cards_.size(); ++c) {
       auto &q = fab_.compute(c);
       const ScreenCard &sc = screen_.cards[c];
@@ -488,14 +502,9 @@ void Head::lm_pick(int rows, bool exact_full) {
       ev_[c].pick = screen_pick_esimd<true>(fab_.compute(c), cards_[c].logits, vpc_, rows, cc.tiles[static_cast<size_t>(ln)], per_row,
                                             static_cast<int>(c) * vpc_, cc.vals[static_cast<size_t>(ln)], cards_[c].wire, cards_[c].tokens);
     }
-    // Async in-graph pinned D2H carry of the exact rescored candidate tiles + values per PP2 lane (completes at StepGraph::finish).
-    for (size_t c = 0; c < cards_.size(); ++c) {
-      auto &q = fab_.compute(c);
-      const CandCard &cc = cand_.cards[c];
-      q.memcpy(cand_host_tiles(ln, c), cc.tiles[static_cast<size_t>(ln)], tile_bytes);
-      q.memcpy(cand_host_vals(ln, c), cc.vals[static_cast<size_t>(ln)], val_bytes);
-    }
     note_lane_step(ln, rows, true, per_row);
+    if (copy_head_candidates)
+      copy_screened(fab_, cand_, ln, cand_host_tiles(ln, 0), cand_host_vals(ln, 0), false);
   } else {
     for (size_t c = 0; c < cards_.size(); ++c) ev_[c].lm = k::dense_gemm(fab_.compute(c), rows, cards_[c].out, lm_[c], cards_[c].logits);
     for (size_t c = 0; c < cards_.size(); ++c)
@@ -535,6 +544,7 @@ void Head::read_logits(int rows, int prefix_rows, const float *const *prefix_dev
   out.resize(static_cast<size_t>(rows) * Vtot);
   if (rows == 0) return;
   auto scatter_lane = [&](int ln, int dst_r0, int n_rows) {
+    copy_screened(fab_, cand_, ln, cand_host_tiles(ln, 0), cand_host_vals(ln, 0), true);
     const int per_row = cand_.lane_tiles[static_cast<size_t>(ln & 1)];
     std::fill_n(out.data() + static_cast<size_t>(dst_r0) * Vtot, static_cast<size_t>(n_rows) * Vtot,
                 -std::numeric_limits<float>::infinity());
@@ -583,6 +593,7 @@ int Head::cand_tiles_into(int ln, int rows, int T, const float *const *dev_logit
                            cand_.lane_tiles[static_cast<size_t>(use_ln)] >= PT &&
                            screen_.enabled && T <= screen_.tiles_per_part;
   if (fast_pinned) {
+    copy_screened(fab_, cand_, use_ln, cand_host_tiles(use_ln, 0), cand_host_vals(use_ln, 0), true);
     const int src_T = screen_.tiles_per_part;
     const int src_PT = P * src_T;
     for (size_t c = 0; c < C; ++c) {

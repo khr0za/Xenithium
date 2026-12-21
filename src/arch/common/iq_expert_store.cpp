@@ -18,10 +18,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <numeric>
 #include <stdexcept>
 #include <thread>
 
+#include "../deepseek41/engram_table.hpp"
 #include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/iq_compact.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -318,40 +318,34 @@ bool IqAdviseWorker::post(const uint64_t *handles, int n) {
   return true;
 }
 
-std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
-                                const std::vector<double> *rank, int first, int end) {
+static std::vector<size_t> hot_order(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
+                                     const std::vector<double> *rank, int first, int end, std::vector<double> &scores) {
   const int L = static_cast<int>(blob_bytes.size());
   if (!end) end = L;
   if (first < 0 || first > end || end > L) fail("bad MoE slot range");
-  const size_t LE = static_cast<size_t>(L) * experts;
-  const uint64_t cap = budget < 0 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(budget);
-  std::vector<uint8_t> hot(LE, 0);
-  uint64_t used = 0;
-  if (rank == nullptr) {  // even split: round robin over the slots, lowest expert ids first
-    for (int e = 0; e < experts; ++e)
-      for (int m = first; m < end; ++m) {
-        if (used + blob_bytes[static_cast<size_t>(m)] > cap) return hot;
-        used += blob_bytes[static_cast<size_t>(m)];
-        hot[static_cast<size_t>(m) * experts + e] = 1;
-      }
-    return hot;
+  uint64_t cap = budget < 0 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(budget);
+  if (rank) {
+    if (rank->size() != blob_bytes.size() * experts)
+      fail("route counts must be [" + std::to_string(L) + "][" + std::to_string(experts) + "]");
+    return iq_ranked_hot(blob_bytes, experts, cards, cap, *rank, first, end, scores);
   }
-  if (rank->size() != LE) fail("route counts must be [" + std::to_string(L) + "][" + std::to_string(experts) + "]");
-  std::vector<double> key(LE);
-  for (size_t i = 0; i < LE; ++i) {
-    const double k = (*rank)[i] / (static_cast<double>(cards) * static_cast<double>(blob_bytes[i / experts]));
-    key[i] = k == k ? k : -std::numeric_limits<double>::infinity();  // NaN goes last
-  }
-  std::vector<size_t> order(static_cast<size_t>(end - first) * experts);
-  std::iota(order.begin(), order.end(), static_cast<size_t>(first) * experts);
-  // index order = (m, e) order: a tie goes to the lower m, then to the lower expert id
-  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return key[a] != key[b] ? key[a] > key[b] : a < b; });
-  for (const size_t i : order) {
-    const size_t b = blob_bytes[i / experts];
-    if (used + b > cap) break;
-    used += b;
-    hot[i] = 1;
-  }
+  // Without a profile split the budget evenly, lowest expert IDs first.
+  std::vector<size_t> order;
+  for (int e = 0; e < experts; ++e)
+    for (int m = first; m < end; ++m) {
+      const size_t bytes = blob_bytes[static_cast<size_t>(m)];
+      if (bytes > cap) return order;
+      cap -= bytes;
+      order.push_back(static_cast<size_t>(m) * experts + e);
+    }
+  return order;
+}
+
+std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
+                                const std::vector<double> *rank, int first, int end) {
+  std::vector<double> scores;
+  std::vector<uint8_t> hot(blob_bytes.size() * experts, 0);
+  for (size_t i : hot_order(blob_bytes, experts, cards, budget, rank, first, end, scores)) hot[i] = 1;
   return hot;
 }
 
@@ -593,16 +587,14 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
     if (budget >= 0) budget -= spare_bytes;
     stats_.spare_bytes = spare_bytes;
   }
-  is_hot_ = iq_hot_set(bb, E, cards_, budget, opt.rank, first_, end_);
-  if (opt.rank != nullptr) {
-    order_key_.resize(is_hot_.size());
-    for (size_t i = 0; i < order_key_.size(); ++i) order_key_[i] = (*opt.rank)[i] / (static_cast<double>(cards_) * bb[i / E]);
-  }
+  is_hot_.assign(static_cast<size_t>(L) * E, 0);
   hot_.assign(static_cast<size_t>(L), 0);
   slot_.assign(is_hot_.size(), -1);
-  for (int m = 0; m < L; ++m)
-    for (int e = 0; e < E; ++e)
-      if (is_hot_[key(m, e)]) slot_[key(m, e)] = hot_[static_cast<size_t>(m)]++;
+  // Only the initial layout uses these slots. Live exchange updates loc_ by expert ID.
+  for (size_t i : hot_order(bb, E, cards_, budget, opt.rank, first_, end_, order_key_)) {
+    is_hot_[i] = 1;
+    slot_[i] = hot_[i / E]++;
+  }
 
   // ---- memory for the hot blobs: one allocation for each (card, slot) ----
   const auto t_alloc = clk::now();
@@ -870,7 +862,7 @@ IqStoreStats IqExpertStore::stats() const {
   return s;
 }
 
-// The hot experts, in (m, expert) order. Each reader thread takes the next expert: it reads the expert's gate, up and
+// The hot experts, in allocation order. Each reader thread takes the next expert: it reads the expert's gate, up and
 // down data (whole, for all cards) with O_DIRECT into its bounce buffer, drops those pages from the page cache, and cuts
 // one card blob for each card into its place: the staging slot of its batch (cards), or the final host blob (host mode).
 // Cards: a batch = the experts that fill one staging slot (kStage bytes for each card). The load thread waits for a
@@ -878,7 +870,7 @@ IqStoreStats IqExpertStore::stats() const {
 // the slot of batch b - 1, so its reads start only after the copy of batch b - 1 is done (the copy of batch b waits
 // for it). As qwen38's load_native.
 void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
-  const int L = cfg_.layers, E = cfg_.experts;
+  const int E = cfg_.experts;
   const bool host = fab_ == nullptr;
   struct Job {
     int m, e, batch;
@@ -887,9 +879,15 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
   std::vector<Job> jobs;
   std::vector<size_t> first{0};  // first job of each batch
   size_t fill = 0, stage_bytes = 0;
-  for (int m = 0; m < L; ++m)
+  // Stage in VRAM order so adjacent blobs still merge into one copy.
+  std::vector<int> by_slot(static_cast<size_t>(E));
+  for (int m = first_; m < end_; ++m) {
     for (int e = 0; e < E; ++e) {
-      if (!is_hot_[key(m, e)]) continue;
+      const int slot = slot_[key(m, e)];
+      if (slot >= 0) by_slot[static_cast<size_t>(slot)] = e;
+    }
+    for (int slot = 0; slot < hot_[static_cast<size_t>(m)]; ++slot) {
+      const int e = by_slot[static_cast<size_t>(slot)];
       const size_t S = slots_[static_cast<size_t>(m)].lay.stride;
       if (!host && fill + S > kStage && fill > 0) {
         first.push_back(jobs.size());
@@ -899,6 +897,7 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
       fill += S;
       stage_bytes = std::max(stage_bytes, fill);
     }
+  }
   if (jobs.empty()) return;
   first.push_back(jobs.size());
   const int batches = static_cast<int>(first.size()) - 1;

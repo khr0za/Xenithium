@@ -3,6 +3,7 @@
 #include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/iq_compact.hpp"
 #include "moe_cpu_mxfp4_avx2.hpp"
+#include "../../arch/deepseek41/engram_table.hpp"
 #include "xenithium/kernels/pack.hpp"  // the gate|up codes' s4 order
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the rows a request can carry
 #include "moe_cpu_iq_pf.hpp"  // the fast schedule's kernel variants
@@ -490,14 +491,12 @@ std::vector<int> core_list(const char *name) {
 }
 
 // The model supplies [card * threads, (card + 1) * threads). On two
-// 48-core sockets, 8 threads/card would put six TP8 groups on one node
-// and two on the other. Follow the runtime's 4+4 card order, taking one
-// logical CPU per physical core. Keep user lists and nonstandard layouts.
-std::vector<int> tp8_cores(const MoeCpuShape &s, const MoeCpuOptions &o) {
-  if (!s.iq || o.isa != MoeCpuIsa::avx2 || s.cards != 8 || s.card < 0 || s.card >= 8 ||
-      s.hidden != 5120 || s.inter_c != 288 || o.first_core != s.card * o.threads) return {};
-  for (int c = 0; c < 8; ++c)
-    if (util::env_set(("XEN_MOE_CPU_PIN" + std::to_string(c)).c_str())) return {};
+// 48-core sockets, 8 threads/card would put six groups on one node
+// and two on the other. TP8 and PP2 use the same 4+4 card order.
+// An explicit pin list overrides the default for that card alone.
+std::vector<int> numa_cores(const MoeCpuShape &s, const MoeCpuOptions &o) {
+  if (!s.iq || o.isa != MoeCpuIsa::avx2 || (s.cards != 4 && s.cards != 8) || s.card < 0 || s.card >= 8 ||
+      s.hidden != 5120 || s.inter_c != 2304 / s.cards || o.first_core != s.card * o.threads) return {};
   std::string online;
   cpu_set_t allowed;
   if (!(std::ifstream("/sys/devices/system/node/online") >> online) || online != "0-1" ||
@@ -521,6 +520,8 @@ std::vector<int> tp8_cores(const MoeCpuShape &s, const MoeCpuOptions &o) {
   const auto count = static_cast<size_t>(4 * o.threads);
   for (auto &ids : cores) {
     if (ids.size() < count) return {};
+    // PP2 has no exchange worker. Keep primary CPUs on both sockets.
+    if (s.cards == 4) continue;
     // Model::setup_exchange reserves CPU 8 * threads for its worker.
     if (ids.size() > count) ids.erase(std::remove(ids.begin(), ids.end(), 8 * o.threads), ids.end());
     // Engram's async projection pins one worker on the *first* CPU
@@ -529,8 +530,7 @@ std::vector<int> tp8_cores(const MoeCpuShape &s, const MoeCpuOptions &o) {
     for (int &id : ids)
       if (id != ids.back() && sibling[id] && sibling[id] != 8 * o.threads) id = sibling[id];
   }
-  const auto begin = cores[s.card / 4].begin() + (s.card % 4) * o.threads;
-  return {begin, begin + o.threads};
+  return arch::deepseek41::moe_card_cores(cores, s.card, o.threads);
 }
 }  // namespace
 
@@ -545,32 +545,36 @@ MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail 
   gu_job_ = env_int("XEN_MOE_CPU_GU_TILES", 1, 1, 64);
   dn_job_ = env_int("XEN_MOE_CPU_DN_TILES", 4, 1, 256);
   lead_ = env_int("XEN_MOE_CPU_LEAD", 2048, 0, 1 << 16);
-  pin_ = core_list(("XEN_MOE_CPU_PIN" + std::to_string(s.card)).c_str());  // e.g. card 0 "0-7,16-19", card 1 "8-15,24-27"
+  // The caller supplies a global card for affinity. All IQ weights,
+  // scratch offsets and cache callbacks use the stage-local TP rank.
+  const int global_card = s.card;
+  pin_ = core_list(("XEN_MOE_CPU_PIN" + std::to_string(global_card)).c_str());
   if (!pin_.empty()) o_.threads = static_cast<int>(pin_.size());
   steal_ = !fast_ && env_int("XEN_MOE_CPU_STEAL", 0, 0, 1) == 1;  // work stealing (moe_cpu.hpp)
   steal_ns_ = static_cast<int64_t>(env_int("XEN_MOE_CPU_STEAL_US", 30, 0, 1000000)) * 1000;
   if (s.iq) {
     if (!s.resolve || s.hidden % 256 || s.inter_c % kW || s.iq[0].inter_c() != s.inter_c)
       throw std::invalid_argument("MoeCpuPool: IQ shape (resolve, hidden, inter_c)");
+    s_.card = arch::deepseek41::moe_shard_rank(global_card, s.cards);
     // Keep gate outputs at the same position for every layer. A compact
     // MXFP4 down reads only the live interval of this common scratch row.
     const auto &first = s.iq[0];
     const int tiles = iq_tp_dn_blocks(first.inter, first.cards);
     hs_ = tiles * 256;
-    const int start = std::min(s.card * s.inter_c / 256, first.inter / 256 - tiles);
-    hoff_ = s.card * s.inter_c - start * 256;
+    const int start = std::min(s_.card * s.inter_c / 256, first.inter / 256 - tiles);
+    hoff_ = s_.card * s.inter_c - start * 256;
   } else if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) {
     throw std::invalid_argument("MoeCpuPool: shape");
   }
   if (o_.threads < 1 || o_.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
-  if (pin_.empty()) pin_ = tp8_cores(s_, o_);
+  if (pin_.empty()) pin_ = numa_cores(s, o_);
   if (s_.iq && !s_.pin && !fast_ && !steal_ && !util::env_set("XEN_MOE_CPU_FAST") && o_.isa == MoeCpuIsa::avx2 &&
       s_.hidden == 5120 && (s_.cards == 4 || s_.cards == 8) && s_.cards * s_.inter_c == 2304)
     local_x_.reset(new uint16_t[static_cast<size_t>(kStepRows32) * s_.hidden]);
   if (local_x_ && !pin_.empty()) {
     std::string ids;
     for (int cpu : pin_) ids += (ids.empty() ? "" : ",") + std::to_string(cpu);
-    std::fprintf(stderr, "MoE CPU card %d AVX2 worker CPUs %s\n", s_.card, ids.c_str());
+    std::fprintf(stderr, "MoE CPU card %d AVX2 worker CPUs %s\n", global_card, ids.c_str());
   }
   if (!s.iq) hs_ = s.inter_c;
   // Allocate here (so allocation failure propagates to the caller).
@@ -960,9 +964,10 @@ void MoeCpuPool::worker(int t) {
   if (!pin_.empty() || o_.first_core >= 0) {
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(pin_.empty() ? o_.first_core + t : pin_[static_cast<size_t>(t)], &set);
+    const int cpu = pin_.empty() ? o_.first_core + t : pin_[static_cast<size_t>(t)];
+    CPU_SET(cpu, &set);
     const int err = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-    if (err) std::fprintf(stderr, "MoE CPU card %d worker %d affinity failed (%d)\n", s_.card, t, err);
+    if (err) std::fprintf(stderr, "MoE CPU rank %d worker %d affinity to CPU %d failed (%d)\n", s_.card, t, cpu, err);
   }
   auto last = clk::now();
   const auto spin = std::chrono::microseconds(o_.spin_us);

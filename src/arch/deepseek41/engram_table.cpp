@@ -1160,12 +1160,14 @@ void EngramTable::start(const int64_t *ids, int64_t n, int numa_node) {
   job_numa_node_ = numa_node >= 0 ? numa_node : current_cpu_numa_node();
   miss_ids_.clear();
   miss_pos_.clear();
+  const uint8_t *local = n <= engram::overlap_rows ? table_for_node(job_numa_node_) : nullptr;
   const int64_t rows = n * kEngramRowsPerToken;
   for (int64_t i = 0; i < rows; ++i) {
     if (mapped_rows_ && (ids[i] < 0 || ids[i] >= table_rows_))
       throw std::runtime_error("engram: row id " + std::to_string(ids[i]) + " out of range");
     const Slot *s = cache_slot(ids[i]);
     if (s && s->id == ids[i]) continue;
+    if (local) __builtin_prefetch(local + static_cast<size_t>(ids[i]) * row_bytes_, 0, 1);
     miss_ids_.push_back(ids[i]);
     miss_pos_.push_back(i);
   }
@@ -1206,10 +1208,17 @@ void EngramTable::finish(uint16_t *e, int numa_node) {
   const uint8_t *local_rows = table_for_node(eff_node);
   // Hits first: a miss's cache insert below can take the slot of a hit of this job.
   const int64_t rows = job_n_ * kEngramRowsPerToken;
-  std::vector<uint8_t> hit(static_cast<size_t>(rows), 1);
-  for (const int64_t i : miss_pos_) hit[i] = 0;
-  for (int64_t i = 0; i < rows; ++i)
-    if (hit[i]) engram_decode_row_bf16(fmt_, cache_slot(job_ids_[i])->row, e + i * kEngramHeadDim);
+  // start() appends misses in row order. Walk the gaps without a per-step bitmap.
+  int64_t next = 0;
+  auto decode_hits = [&](int64_t end) {
+    for (; next < end; ++next)
+      engram_decode_row_bf16(fmt_, cache_slot(job_ids_[next])->row, e + next * kEngramHeadDim);
+  };
+  for (const int64_t miss : miss_pos_) {
+    decode_hits(miss);
+    next = miss + 1;
+  }
+  decode_hits(rows);
   for (size_t k = 0; k < miss_ids_.size(); ++k) {
     const uint8_t *row = local_rows ? (local_rows + static_cast<size_t>(miss_ids_[k]) * row_bytes_)
                                     : (miss_rows_.data() + k * row_bytes_);
