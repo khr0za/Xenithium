@@ -171,6 +171,11 @@ const char *type_name(k::IqType t) {
     case k::IqType::iq2_xxs: return "iq2_xxs";
     case k::IqType::iq2_xs: return "iq2_xs";
     case k::IqType::iq1_m: return "iq1_m";
+    case k::IqType::iq3_xxs: return "iq3_xxs";
+    case k::IqType::iq3_s: return "iq3_s";
+    case k::IqType::q3_k: return "q3_k";
+    case k::IqType::q4_k: return "q4_k";
+    case k::IqType::mxfp4: return "mxfp4";
     default: return "?";
   }
 }
@@ -267,6 +272,150 @@ void check_decode() {
       for (int card = 0; card < cards; ++card) check_decode_tile(l, "down", card, rng);
       if (cards == 8) check_decode_tile(k::iq_tp_layout(H, 2048, cards, t, t), "down", 0, rng);
       std::printf("TP%d %s grouped gate/up/down vs scalar, R=1..32\n", cards, type_name(t));
+    }
+  }
+}
+
+// One column of a 512-wide gate/up split or the complete down shard. Expert
+// zero gets every row, one gets the two end rows and the rest get one row.
+// Each K32 group has one full-scale code. The other codes and dyadic scales
+// keep the scalar FP64 dot exact in FP32. Non-dyadic routing weights
+// exercise the ordered FP32 combine.
+void check_small_decode() {
+  using namespace k::iqk;
+  using T = k::IqType;
+  constexpr int topk = 6;
+  std::mt19937 rng(15003);
+  for (auto t : {T::iq3_xxs, T::iq3_s, T::q3_k, T::q4_k, T::mxfp4}) {
+    for (int cards : {4, 8}) {
+      const auto l = k::iq_tp_layout(H, I, cards, t, t);
+      for (bool down : {false, true}) {
+        const int K = down ? l.dn_k() : 512, first = down ? l.h_off(cards - 1) : 0;
+        const int end = down ? first + l.inter_c() : K;
+        const int stride = K / k::iq_native_weights(t) * k::iq_native_bytes(t);
+        std::vector<uint8_t> raw(stride);
+        std::vector<float> weight(K), input(8 * K), scale(8 * K / 32);
+        std::vector<int8_t> x(8 * K);
+        for (int r = 0; r < 8; ++r) {
+          for (int j = 0; j < K; j += 32) {
+            const int at = r * K + j;
+            const float d = (1 + ((r + j / 32) & 1)) / 32.f;
+            for (int i = 0; i < 32; ++i) input[at + i] = (static_cast<int>(rng() % 7) - 3) * d;
+            input[at] = (r & 1 ? -127.f : 127.f) * d;
+            iq_quant32_host(input.data() + at, false, x.data() + at, scale[at / 32]);
+          }
+        }
+        for (int rows = 2; rows <= 8; ++rows) {
+          const int pitch = rows <= 4 ? 4 : 8;
+          int slot[8][topk], count = 2;
+          uint32_t mask[8 * topk] = {};
+          for (int r = 0; r < rows; ++r) {
+            slot[r][0] = 0;
+            slot[r][1] = r == 0 || r == rows - 1 ? 1 : count++;
+            for (int j = 2; j < topk; ++j) slot[r][j] = count++;
+            for (int u : slot[r]) mask[u] |= 1u << r;
+          }
+          std::vector<float> ref(count * pitch, -123456.f), got = ref;
+          float picks[8][topk] = {};
+          bool ok = true;
+          for (int u = 0; u < count; ++u) {
+            for (auto &v : raw) v = static_cast<uint8_t>(rng());
+            for (int b = 0; b < stride; b += k::iq_native_bytes(t)) {
+              if (t == T::mxfp4) raw[b] = static_cast<uint8_t>(123 + rng() % 4);
+              else {
+                const int d = b + (t == T::q3_k ? 108 : 0);
+                raw[d] = 0, raw[d + 1] = 0x38;
+                if (t == T::q4_k) raw[b + 2] = 0, raw[b + 3] = 0x34;
+              }
+            }
+            k::iq_dequant_row(t, raw.data(), weight.data(), K);
+            for (int r = 0; r < rows; ++r) {
+              if (!(mask[u] & (1u << r))) continue;
+              double dot = 0;
+              for (int j = first; j < end; ++j) dot += double(weight[j]) * input[r * K + j];
+              ref[u * pitch + r] = static_cast<float>(dot);
+            }
+            const int live = __builtin_popcount(mask[u]);
+            auto pass = [&]<int MR>() {
+              uint32_t lo = mask[u];
+              int idx[MR];
+              iq_next_rows(lo, idx);
+              ok &= !lo && MR >= live && MR / 2 < live;
+              float acc[MR][8] = {};
+              for (int g = first / 32; g < end / 32; ++g) {
+                const int sb = g / 8, jc = g % 8;
+                int8_t w[32];
+                float sw = 0.f, sw1 = 0.f, minimum = 0.f;
+                if (t == T::iq3_xxs) iq_chunk_decode_iq3xxs_host(raw.data(), sb, jc, w, sw);
+                else if (t == T::iq3_s) iq_chunk_decode_iq3s_host(raw.data(), stride, false, sb, jc, w, sw);
+                else if (t == T::q3_k) iq_chunk_decode_q3k_host(raw.data(), stride, false, sb, jc, w, sw, sw1);
+                else if (t == T::mxfp4) iq_chunk_decode_mxfp4_host(raw.data(), stride, false, 0, sb, jc, w, sw);
+                else {
+                  const uint8_t *p = raw.data() + sb * k::iq_block_bytes(t);
+                  uint32_t sc, mn;
+                  iq_q4k_fields(p + k::iq::kQ4kScales, jc, sc, mn);
+                  sw = 0.5f * sc, minimum = 0.25f * mn;
+                  for (int j = 0; j < 32; j += 4) {
+                    uint32_t word;
+                    std::memcpy(&word, p + k::iq::kQ4kQs + 32 * (jc / 2) + j, 4);
+                    word = iq_q4k_codes(word, jc);
+                    std::memcpy(w + j, &word, 4);
+                  }
+                }
+                for (int m = 0; m < MR; ++m) {
+                  const int r = idx[m];
+                  int dot[2] = {}, sum = 0;
+                  for (int j = 0; j < 32; ++j) {
+                    const int a = x[r * K + g * 32 + j];
+                    dot[j / 16] += a * w[j];
+                    sum += a;
+                  }
+                  const float d = scale[r * (K / 32) + g];
+                  if (t == T::q3_k) acc[m][jc] += dot[0] * (sw * d) + dot[1] * (sw1 * d);
+                  else acc[m][jc] += (dot[0] + dot[1]) * (sw * d) - minimum * (sum * d);
+                }
+              }
+              for (int m = 0; m < MR; ++m) {
+                if (m >= live) {
+                  ok &= idx[m] == idx[live - 1];
+                  continue;
+                }
+                auto &a = acc[m];
+                const int r = idx[m];
+                const float v = ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
+                got[u * pitch + r] = v;
+                // The fused down group scatters by listed rank in SLM.
+                int rank = 0;
+                for (int other : slot[r]) rank += other < u;
+                if (rank < topk) picks[r][rank] = v;
+                else ok = false;
+              }
+            };
+            switch (iq_decode_width_mr(live)) {
+              case 1: pass.operator()<1>(); break;
+              case 2: pass.operator()<2>(); break;
+              case 4: pass.operator()<4>(); break;
+              case 8: pass.operator()<8>(); break;
+              default: ok = false;
+            }
+          }
+          ok &= std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+          for (int r = 0; r < rows; ++r) {
+            float a = 0.f, b = 0.f;
+            // Reference combine_terms fetches four slots at a time. The
+            // fused reduction reads one slot at a time in the same order.
+            for (int base = 0; base < topk; base += 4)
+              for (int j = base; j < std::min(base + 4, topk); ++j)
+                a = std::fma(ref[slot[r][j] * pitch + r], (j + 1) / 21.f, a);
+            for (int j = 0; j < topk; ++j) b = std::fma(picks[r][j], (j + 1) / 21.f, b);
+            const float shared = (r - 3) / 11.f;
+            a += shared, b += shared;
+            const float ab = bf16_round(a), bb = bf16_round(b);
+            ok &= std::memcmp(&a, &b, sizeof(a)) == 0 && std::memcmp(&ab, &bb, sizeof(ab)) == 0;
+          }
+          CHECK(ok, "TP%d %s %s R=%d grouped partials and weighted output differ", cards, type_name(t), down ? "down" : "gate/up", rows);
+        }
+      }
     }
   }
 }
@@ -1080,6 +1229,7 @@ int main(int argc, char **argv) {
   if (argc > 1 && std::string(argv[1]) == "--golden-moe") return run_golden_moe();
   check_iq1s();
   check_decode();
+  check_small_decode();
   check_p5c_moe_rows_int8();
   check_p9_direct_chunk_decoders();
   check_direct_iq4xs();

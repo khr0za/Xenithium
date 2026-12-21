@@ -82,17 +82,17 @@ inline simd<uint32_t, N> iq_load(const uint32_t *p) SYCL_ESIMD_FUNCTION {
 // Compact MXFP4 down rows can start on any byte. Keep the aligned fast
 // path and supply zeros for missing groups in the last 256-weight tile.
 // Never round a memory transaction into the next row (or the next expert).
-template <int NB>
+template <int NB, bool Stream = false>
 inline simd<uint32_t, NB * 34> iq_load_mx(const uint8_t *p, uint32_t remaining) SYCL_ESIMD_FUNCTION {
   if (remaining >= NB * 136 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0)
-    return iq_load<NB * 34>(reinterpret_cast<const uint32_t *>(p));
+    return iq_load<NB * 34, Stream>(reinterpret_cast<const uint32_t *>(p));
   if constexpr (NB == 1) {
     // A complete block before a TP4/8 tail has room for a dword-aligned
     // 136-byte load after the 1..3 byte prefix. No read before row zero.
     if (remaining >= 139u) {
       const int lead = 4 - static_cast<int>(reinterpret_cast<uintptr_t>(p) & 3u);
       auto head = esimd::gather<uint8_t, 8>(p, simd<uint32_t, 8>(0, 1));
-      auto body = iq_load<34>(reinterpret_cast<const uint32_t *>(p + lead));
+      auto body = iq_load<34, Stream>(reinterpret_cast<const uint32_t *>(p + lead));
       // Literal byte regions avoid an indirect write across three GRFs.
       simd<uint8_t, 144> joined;
       joined.template select<8, 1>(0) = head;
@@ -181,7 +181,7 @@ inline simd<float, N> mx_half_scales(simd<uint32_t, N> e) SYCL_ESIMD_FUNCTION {
   return bits.template bit_cast_view<float>().read();
 }
 
-template <bool GateUp>
+template <bool GateUp, bool Stream = false>
 inline void mx_panel_load(const MxPanel &panel, uint32_t left, simd<uint32_t, 32> &codes,
                           simd<uint32_t, 8> &scales) SYCL_ESIMD_FUNCTION {
   simd<uint32_t, 8> lane(0, 1);
@@ -190,7 +190,7 @@ inline void mx_panel_load(const MxPanel &panel, uint32_t left, simd<uint32_t, 32
   scales = mx_scales<8>(panel, index);
   if constexpr (!GateUp) scales.merge(0u, lane >= left);
   const auto *p = reinterpret_cast<const uint32_t *>(panel.codes) + 4 * panel.first;
-  if (left >= 8) codes = iq_load<32>(p);
+  if (left >= 8) codes = iq_load<32, Stream>(p);
   else {
     // The final TP8 and TP4 tiles contain exactly one and two groups.
     codes = 0u;
@@ -338,6 +338,19 @@ inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB 
 #pragma unroll
   for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(128 * i) = simd<float, 128>(esimd::block_load<bf16, 128>(src + 128 * i));
   iq_quant_v<NB * 8, IL>(v, q, d);
+}
+
+// One independent 256-weight block, with the same 32-value scales and
+// rounding in the standalone and shared gate/up launches.
+template <bool IL>
+inline void quant_x_block(const bf16 *x, uint8_t *dst, int H, int r, int sb) SYCL_ESIMD_FUNCTION {
+  const int col = sb * kQK;
+  esimd::simd<int32_t, 64> codes;
+  esimd::simd<float, 8> scales;
+  iq_quant<1, IL>(x + static_cast<size_t>(r) * H + col, codes, scales);
+  uint8_t *rp = dst + static_cast<size_t>(r) * (H + H / 8);
+  esimd::block_store<uint32_t, 64>(reinterpret_cast<uint32_t *>(rp + col), codes.template bit_cast_view<uint32_t>().read());
+  esimd::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(rp + H + sb * 32), scales.template bit_cast_view<uint32_t>().read());
 }
 
 // Quantize only live 32-column groups in a compact activation row.
