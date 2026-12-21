@@ -63,6 +63,7 @@ ModelOptions model_options(const serve::Options &o) {
             (util::env_int_or("XEN_DRAFTER_TREE", o.drafter_tree) > 0 || beam_nodes > 0) &&
             util::env_int_or("XEN_DRAFTER_TREE_SEQS", o.drafter_tree_seqs) > 0;
   mo.step_graphs = o.graphs && ((mo.pp2_tp4 || gpu_spark) ? util::env_unless_zero("XEN_STEP_GRAPHS") : util::env_is_one("XEN_STEP_GRAPHS"));
+  mo.post_load_reserve_gib = o.reserve_gib;
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
   // The server's --reserve default (0.25) is too small here: the prompt group's scratch is placed after the hot experts.
   // Unset, the model's default applies.

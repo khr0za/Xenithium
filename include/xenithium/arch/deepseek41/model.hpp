@@ -107,6 +107,7 @@ struct ModelOptions {
   bool pp2_tp4 = false;              // eight cards, two separate four-rank stages
   bool tree = false;
   std::string dspark_path;           // optional 1017 GGUF drafter
+  double post_load_reserve_gib = -1; // server floor after prompt scratch, otherwise keep reserve_gib
 };
 
 struct ModelLoadStats {

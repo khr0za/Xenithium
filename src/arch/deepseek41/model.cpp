@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -28,6 +29,7 @@
 #include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/comm/wait_bound.hpp"
+#include "xenithium/kernels/moe/hobbit_pack.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
@@ -557,6 +559,81 @@ k::IqPin pin_cold(void *ctx, uint64_t handle, int card) {
 }
 void unpin_cold(void *ctx, int slot) { static_cast<common::IqExpertStore *>(ctx)->unpin(slot); }
 void advise_cold(void *ctx, const uint64_t *handles, int n) { static_cast<const common::IqExpertStore *>(ctx)->advise_cold(handles, n); }
+
+// pin() returns native GGUF rows even when the hot blobs use palettes.
+// Down rows can come from either the mapped tensor or the card-major cache.
+void pack_hobbit_expert(common::IqExpertStore &store, int m, int e, int card, uint8_t *out) {
+  const auto &l = store.layout(m);
+  const auto pin = store.pin(common::IqExpertStore::handle(m, e), card);
+  while (pin.ready && !pin.ready->load(std::memory_order_acquire)) std::this_thread::yield();
+  const auto matrix = [&](const uint8_t *src, size_t stride, int rows, int cols) {
+    for (int r = 0; r < rows; ++r)
+      for (int b = 0; b < cols / 32; ++b) {
+        k::splitmoe::hobbit_pack_block(src + r * stride + 17 * b, out);
+        out += k::splitmoe::kHobbitBlockBytes;
+      }
+  };
+  matrix(pin.view.gate, l.gu_row_bytes(), l.inter_c(), l.hidden);
+  matrix(pin.view.up, l.gu_row_bytes(), l.inter_c(), l.hidden);
+  matrix(pin.view.down, pin.view.dn_stride, l.hidden, l.inter_c());
+  if (pin.slot >= 0) store.unpin(pin.slot);
+}
+
+void load_hobbit(const l0::Loader &loader, Fabric &fab, const Config &cfg, common::IqExpertStore &store, MoeSet &moe,
+                 const std::vector<double> &rank, std::vector<void *> &mem, size_t reserve, float threshold) {
+  const int E = cfg.experts, M = cfg.moe_layers();
+  const size_t cards = fab.size(), entries = static_cast<size_t>(M) * E;
+  if ((cards != 4 && cards != 8) || cfg.hidden % 32 || moe.shape.inter_local() % 32)
+    throw std::runtime_error("need a 32-column aligned TP4/TP8 shard");
+  const size_t table_bytes = (entries * sizeof(const uint8_t *) + 63) / 64 * 64;
+  const size_t bytes = 3 * k::splitmoe::kHobbitBlockBytes * (cfg.hidden / 32) * moe.shape.inter_local();
+  size_t count = entries;
+  for (size_t c = 0; c < cards; ++c) {
+    const auto v = l0::vram_state(loader.info(fab.rank_index(c)));
+    const size_t free_bytes = v.ok ? v.free / 4096 * 4096 : 0;
+    count = std::min(count, k::splitmoe::hobbit_capacity(free_bytes, reserve, table_bytes, bytes));
+  }
+  if (!count) throw std::runtime_error("insufficient VRAM for a complete TP shadow");
+
+  for (int m = cfg.first_layer; m < cfg.layer_end(); ++m) {
+    const auto &l = store.layout(m);
+    if (l.gu != k::IqType::mxfp4 || l.dn != k::IqType::mxfp4 || l.dn_k() != l.inter_c())
+      throw std::runtime_error("unsupported MXFP4 card layout");
+  }
+  const auto picks = k::splitmoe::hobbit_picks(cfg.first_layer, cfg.layer_end(), E, count, rank,
+                                               [&](int m, int e) { return store.hot(m, e); });
+  if (picks.empty()) throw std::runtime_error("no cold experts");
+  std::vector<bool> covered(M);
+  for (const auto &pick : picks) covered[pick.first] = true;
+
+  // One allocation per rank. Do not publish a table before every upload succeeds.
+  const size_t base = mem.size(), total = table_bytes + picks.size() * bytes;
+  mem.reserve(base + cards);
+  for (size_t c = 0; c < cards; ++c) mem.push_back(fab.alloc(c, total));
+  std::vector<std::future<void>> copies;
+  for (size_t c = 0; c < cards; ++c)
+    copies.push_back(std::async(std::launch::async, [&, c] {
+      auto &q = fab.compute(c);
+      auto *slab = static_cast<uint8_t *>(mem[base + c]);
+      std::vector<const uint8_t *> table(entries);
+      std::vector<uint8_t> buf(bytes);
+      uint8_t *dst = slab + table_bytes;
+      for (const auto &[m, e] : picks) {
+        pack_hobbit_expert(store, m, e, static_cast<int>(c), buf.data());
+        q.memcpy(dst, buf.data(), bytes).wait_and_throw();
+        table[m * E + e] = dst;
+        dst += bytes;
+      }
+      q.memcpy(slab, table.data(), entries * sizeof(const uint8_t *)).wait_and_throw();
+    }));
+  for (auto &copy : copies) copy.get();
+  for (size_t c = 0; c < cards; ++c)
+    for (int m = cfg.first_layer; m < cfg.layer_end(); ++m)
+      if (covered[m]) moe.w[c][m].hobbit = static_cast<const uint8_t *const *>(mem[base + c]) + m * E;
+  moe.shape.hobbit_threshold = threshold;
+  std::fprintf(stderr, "deepseek41 moe: HOBBIT active threshold=%.4f proxies=%zu bytes/card=%zu TP%zu layers=[%d,%d)\n",
+               static_cast<double>(threshold), picks.size(), total, cards, cfg.first_layer, cfg.layer_end());
+}
 
 float bf16_to_f32(uint16_t b) {
   const uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -1169,6 +1246,35 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
                  static_cast<unsigned long long>(ls_.slot_bytes), static_cast<long long>(ls_.cold_experts));
   } else if (!opt.pp2_tp4) {
     setup_group(loader);
+  }
+  // PP2 reserves both prompt rings before either stage measures spare VRAM.
+  if (!encoder && util::env_is_one("XEN_MOE_HOBBIT")) {
+    const float threshold = static_cast<float>(util::env_real_or("XEN_MOE_HOBBIT_THRESH", 0.));
+    const auto setup_shadows = [&](Model &stage) {
+      if (!stage.cpu_on_ || !(threshold > 0.f && threshold <= 1.f)) {
+        std::fprintf(stderr, "deepseek41 moe: HOBBIT inactive, need CPU offload and a threshold in (0, 1]\n");
+        return;
+      }
+      auto &mem = stage.set_mem_;
+      const size_t base = mem.size();
+      try {
+        double floor = opt.post_load_reserve_gib < 0 ? opt.reserve_gib : opt.post_load_reserve_gib;
+        if (stage.group_)
+          floor = std::max(floor, cold_prompt_floor_gib(opt.reserve_gib, util::env_set("XEN_DS_PROMPT_GROUP_FLOOR_GIB"),
+                                                       util::env_real_or("XEN_DS_PROMPT_GROUP_FLOOR_GIB", 3.)));
+        // Match the prompt allocator's additional 64 MiB driver margin.
+        const size_t reserve = static_cast<size_t>(std::max(0., floor) * kGiB) + (64u << 20);
+        load_hobbit(loader, stage.fab_, stage.cfg_, *stage.experts_, stage.sets_->moe, rank, mem, reserve, threshold);
+      } catch (const std::exception &ex) {
+        while (mem.size() > base) {
+          stage.fab_.release(mem.back());
+          mem.pop_back();
+        }
+        std::fprintf(stderr, "deepseek41 moe: HOBBIT inactive, keeping native CPU dispatch (%s)\n", ex.what());
+      }
+    };
+    if (pp_) setup_shadows(pp_->encoder);
+    setup_shadows(*this);
   }
   fab_.mail_seal();  // all peer inbox fills have completed
   ls_.total_s = since_s(t_all);

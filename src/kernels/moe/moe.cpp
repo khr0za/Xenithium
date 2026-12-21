@@ -20,6 +20,7 @@
 #include "moe/moe_iq_launch.hpp"
 #include "moe/moe_mxfp4_dec.hpp"
 #include "moe/moe_route_esimd.hpp"
+#include "moe/moe_offload_sycl.hpp"
 #include "moe_dev.hpp"
 #include "residual/hc_norm_esimd.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
@@ -1652,15 +1653,16 @@ inline esimd::simd<float, N> cpu_join_row(const float *p) SYCL_ESIMD_FUNCTION {
   return v;
 }
 
-// Wide IQ decode assigns every row of a cold slot to the pool. The slot's
-// own upper mask is therefore also the CPU upper mask. A profiling or
-// deferred combine needs these rows in ranked scratch. IQ handles cannot
-// run the device fallback, so only the poll result needs SLM.
+// Native wide IQ assigns whole cold slots to the pool. With proxies a slot
+// can have two owners. Copy only the CPU subset into ranked scratch.
+class MoeProxyWaitWideK;
+template <bool Shadow = false>
 sycl::event cpu_wait_wide(sycl::queue &q, const MoeShape &s, const MoeScratch &sc, MoeCpuLink cpu) {
   const int H = s.hidden, topk = s.topk;
   const MoeRoute *rt = sc.route;
   float *part = sc.partial;
-  return q.parallel_for<MoeCpuWaitK<kStepRows64>>(
+  using Tag = std::conditional_t<Shadow, MoeProxyWaitWideK, MoeCpuWaitK<kStepRows64>>;
+  return q.parallel_for<Tag>(
       sycl::nd_range<1>(static_cast<size_t>(kMoeCpuMax) * kWaitItems, kWaitItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<64>();
         const int i = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
@@ -1673,7 +1675,7 @@ sycl::event cpu_wait_wide(sycl::queue &q, const MoeShape &s, const MoeScratch &s
         if (esimd::slm_block_load<uint32_t, 4>(0)[0] == 0u) return;
         const int u = rt->cpu_slot[i];
         for (int w = 0; w < kMaskWordsOf<kStepRows64>; ++w) {
-          uint32_t bits = w ? rt->mask_hi[0][u] : rt->cpu_mask[i];
+          uint32_t bits = w ? rt->mask_hi[Shadow ? splitmoe::kCpuUpper : 0][u] : rt->cpu_mask[i];
           for (; bits; bits &= bits - 1) {
             const int r = w * kMoeMaskBits + __builtin_ctz(bits);
             const int entry = ranked_entry(r, listed_rank(rt, u, r), topk);
@@ -3955,9 +3957,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   MoeEvents e;
   const bool fuse8 = s.a8 && s.a8_fuse;
   MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
-  // Only the subgroup route publishes CPU requests. Join them directly in
-  // combine, except when the profiler needs the wait event or a deferred
-  // mixer consumes materialized partials.
+  // Join directly unless the profiler or deferred mixer needs materialized partials.
   if (s.iq && link.mail && !sc.pending && !sc.stamps && !q.has_property<sycl::property::queue::enable_profiling>())
     link.join = true;
   if (sc.pending) link.join = false;
@@ -3968,6 +3968,9 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   if (small) iq_wide::wide_iq_check(s, w, kM);
   // At one row the v3 GEMM and subgroup route beat the fused work groups on B70.
   const bool single_ds = rows == 1 && s.route == MoeRouteMode::sqrt_softplus_norm;
+  const bool shadow = link.mail && splitmoe::shadow_active(w.hobbit != nullptr, s.hobbit_threshold);
+  const bool split = link.mail && s.iq && (shadow || moe_esimd::route_filter_active(s, rows)) &&
+                     moe_esimd::can_route_esimd<kM>(s, rows, {});
   if (!single_ds && !fuse8 && moe_esimd::can_fuse_router_route<kM>(s, rows, w, sc, link)) {
     e.router = moe_esimd::dispatch_fused<kM>(q, s, rows, x, w, sc);
   } else {
@@ -3981,10 +3984,14 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       e.router = dense_gemm(q, rows, x, rw, sc.logits);
     }
     stamp_part(q, sc, 0);
-    if (small && moe_esimd::can_route_esimd<kM>(s, rows, link)) {
-      e.route = moe_esimd::dispatch_route_esimd<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits,
-                                                   w.route_bias, x, iq_wide::small_x(s, kM, sc));
-      prepared = true;
+    if (split || (small && moe_esimd::can_route_esimd<kM>(s, rows, link))) {
+      // Keep small-batch input quantization in the route launch. Only partition may publish cold handles.
+      auto *pq = small ? iq_wide::small_x(s, kM, sc) : nullptr;
+      e.route = moe_esimd::dispatch_route_esimd<kM>(q, s, rows, sc.logits, w.router.n, split ? nullptr : w.blobs,
+                                                   sc.route, sc.hits, w.route_bias, small ? x : nullptr, pq);
+      prepared = small;
+      if (split)
+        e.route = splitmoe::partition(q, rows, kM, s, x, w, sc.route, link, cpu_join(link), s.hobbit_threshold);
     } else {
       e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
     }
@@ -4100,6 +4107,10 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       }
       if (!done) e.down = down_ks<kM, false>(q, s, w, sc, dks, live, rows);
     }
+    if (split && shadow) {
+      splitmoe::project<true>(q, s, kM, x, w, sc);
+      splitmoe::project<false>(q, s, kM, x, w, sc);
+    }
     if (link.mail && !cpu_join(link)) e.cpu_wait = cpu_wait<kM>(q, s, x, w, sc, link);
   }
   if (!s.w8()) stamp_part(q, sc, 3);
@@ -4107,8 +4118,8 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   return e;
 }
 
-// A step of 33-64 rows on the 64-row shape, or of 65-128 rows on the 128-row shape (bf16 x; moe_decode has refused rot,
-// a8 and the CPU path). The router runs as dense_gemm's launches; route, gate_up, down and the combine are one launch
+// A step of 33-64 rows on the 64-row shape, or of 65-128 rows on the 128-row shape (bf16 x, CPU only for IQ up to 64).
+// The router runs as dense_gemm's launches; route, gate_up, down and the combine are one launch
 // each over the step's unique experts, which is where a wide step saves against two of half its rows (202 against
 // 2 x 148 unique experts per layer at 16 streams x 4 rows, recorded routes). gate_up and down launch the capped slot
 // grid and an overflow launch each (split_slots); the 8-bit experts (the 64-row shape only) launch every listed slot.
@@ -4121,7 +4132,20 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
   if (link.mail) link.join = !sc.pending && !sc.stamps && !q.has_property<sycl::property::queue::enable_profiling>();
   e.router = dense_gemm(q, rows, x, w.router, sc.logits);
   stamp_part(q, sc, 0);
-  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
+  bool partitioned = false, shadow = false;
+  if constexpr (kM == kStepRows64) {
+    shadow = link.mail && s.iq && splitmoe::shadow_active(w.hobbit != nullptr, s.hobbit_threshold);
+    partitioned = link.mail && s.iq && (shadow || moe_esimd::route_filter_active(s, rows)) &&
+                  moe_esimd::can_route_esimd<kM>(s, rows, {});
+    if (partitioned) {
+      // The wide fused join assumes whole cold slots. Only HOBBIT can split one across CPU and GPU.
+      if (shadow) link.join = false;
+      moe_esimd::dispatch_route_esimd<kM>(q, s, rows, sc.logits, w.router.n, nullptr, sc.route, sc.hits, w.route_bias);
+      e.route = splitmoe::partition(q, rows, kM, s, x, w, sc.route, link, cpu_join(link), s.hobbit_threshold);
+    }
+  }
+  if (!partitioned)
+    e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
   stamp_part(q, sc, 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
@@ -4133,7 +4157,13 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
       stamp_part(q, sc, 2);
       iq_wide::wide_iq_down<kStepRows64>(q, s, rows, w, sc, live);
       e.down = dispatch_shared_down(q, s, rows, kStepRows64, w, sc, dn_ksplit);
-      if (link.mail && !cpu_join(link)) e.cpu_wait = cpu_wait_wide(q, s, sc, link);
+      if (partitioned && shadow) {
+        splitmoe::project<true>(q, s, kM, x, w, sc);
+        splitmoe::project<false>(q, s, kM, x, w, sc);
+        e.cpu_wait = cpu_wait_wide<true>(q, s, sc, link);
+      } else if (link.mail && !cpu_join(link)) {
+        e.cpu_wait = cpu_wait_wide(q, s, sc, link);
+      }
       stamp_part(q, sc, 3);
     } else {
       throw std::invalid_argument("moe_decode: iq wide steps support up to 64 rows");
