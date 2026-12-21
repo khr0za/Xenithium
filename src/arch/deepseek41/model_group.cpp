@@ -102,6 +102,23 @@ struct GroupBatchState {
   std::unique_ptr<sycl::queue> wire_q[kMaxCards];
 };
 
+// Card c's part of the exchange of layer l's selection, group rows [g0, g0 + rows), sharded by csa_index_shard.
+k::CsaIndexGather index_gather(const GroupBatchState &b, const k::CsaShape &cs, int cards, int c, size_t l, int g0,
+                               int rows, bool cand_src) {
+  k::CsaIndexGather g;
+  g.card = c, g.cards = cards;
+  for (int i = 0; i < cards; ++i) {
+    const size_t at = static_cast<size_t>(i);
+    g.first[at] = g0 + csa_index_shard(rows, i, cards).r0;
+    g.sel[at] = b.sel_layer[i][l];
+  }
+  g.first[static_cast<size_t>(cards)] = g0 + rows;
+  g.host.ids = b.idx_host_ids, g.host.n = b.idx_host_n;
+  g.host.blocks = b.idx_host_blocks, g.host.nblocks = b.idx_host_nblocks;
+  g.top_k = cs.top_k, g.cand_blocks = cand_src ? cs.cand_blocks : 0;
+  return g;
+}
+
 // Reusable exception-safe host barrier across each_card() submitter threads for TP-sharded CSA index allgather.
 class CardBarrier {
  public:
@@ -2620,6 +2637,21 @@ void Model::setup_group(const l0::Loader &loader) {
               batch_state.idx_host_blocks = host_stage(Rg * static_cast<size_t>(cs.cand_blocks) * sizeof(int32_t));
               batch_state.idx_host_nblocks = host_stage(Rg * sizeof(int32_t));
             }
+            // The first copy from a peer's buffer maps it and can wait for the owner's queue. Run one exchange of each
+            // selection here, one card at a time on idle queues, before any submitter thread starts.
+            for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+            for (const int l : cfg_.index_sources) {
+              const size_t ls = static_cast<size_t>(l);
+              if (!cfg_.needs_index_sel(l) || !batch_state.sel_layer[0][ls].ids) continue;
+              for (const bool stage : {true, false})
+                for (int c = 0; c < nc_; ++c) {
+                  auto &q = fab_.compute(static_cast<size_t>(c));
+                  const auto g = index_gather(batch_state, cs, nc_, c, ls, 0, cap, l == cs.cand_src);
+                  if (stage) k::csa_index_gather_stage(q, g);
+                  else k::csa_index_gather(q, g);
+                  q.wait();
+                }
+            }
           }
         }
         gst_.ring_bytes = 2 * static_cast<size_t>(slots) * grp->stride;
@@ -3557,46 +3589,14 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             } else {
               csa_prefix_sel(q, ov_rows, ov_pos0, role.ratio, cs.top_k, is_cand_src, cs.cand_blocks, ov0, out_sel);
             }
-            const size_t g_s0 = static_cast<size_t>(ov0);
-            q.memcpy(bstate->idx_host_ids + g_s0 * cs.top_k, out_sel.ids + g_s0 * cs.top_k,
-                     static_cast<size_t>(ov_rows) * cs.top_k * sizeof(int32_t));
-            q.memcpy(bstate->idx_host_n + g_s0, out_sel.n + g_s0, static_cast<size_t>(ov_rows) * sizeof(int32_t));
-            if (is_cand_src) {
-              q.memcpy(bstate->idx_host_blocks + g_s0 * cs.cand_blocks, out_sel.blocks + g_s0 * cs.cand_blocks,
-                       static_cast<size_t>(ov_rows) * cs.cand_blocks * sizeof(int32_t));
-              q.memcpy(bstate->idx_host_nblocks + g_s0, out_sel.nblocks + g_s0,
-                       static_cast<size_t>(ov_rows) * sizeof(int32_t));
-            }
             if (c == 0) pf_mark(kPfCsaIdx);
           }
         }
-        // Single drain + cross-rank allgather for the whole row range (pinned host USM, 0 cross-socket writes).
+        // One drain and one copy-engine exchange for the whole row range. A socket's cards read each other's VRAM.
+        const auto gather = index_gather(*bstate, cs, nc_, c, ls, out_first, out_rows, is_cand_src);
+        k::csa_index_gather_stage(q, gather);
         if (!drain_index()) return false;
-        const size_t g0_sz = static_cast<size_t>(out_first);
-        if (sh_all.r0 > 0) {
-          q.memcpy(out_sel.ids + g0_sz * cs.top_k, bstate->idx_host_ids + g0_sz * cs.top_k,
-                   static_cast<size_t>(sh_all.r0) * cs.top_k * sizeof(int32_t));
-          q.memcpy(out_sel.n + g0_sz, bstate->idx_host_n + g0_sz, static_cast<size_t>(sh_all.r0) * sizeof(int32_t));
-          if (is_cand_src) {
-            q.memcpy(out_sel.blocks + g0_sz * cs.cand_blocks, bstate->idx_host_blocks + g0_sz * cs.cand_blocks,
-                     static_cast<size_t>(sh_all.r0) * cs.cand_blocks * sizeof(int32_t));
-            q.memcpy(out_sel.nblocks + g0_sz, bstate->idx_host_nblocks + g0_sz,
-                     static_cast<size_t>(sh_all.r0) * sizeof(int32_t));
-          }
-        }
-        const int tail_r = out_rows - sh_all.r1;
-        if (tail_r > 0) {
-          const size_t g_hi = static_cast<size_t>(sh_g1);
-          q.memcpy(out_sel.ids + g_hi * cs.top_k, bstate->idx_host_ids + g_hi * cs.top_k,
-                   static_cast<size_t>(tail_r) * cs.top_k * sizeof(int32_t));
-          q.memcpy(out_sel.n + g_hi, bstate->idx_host_n + g_hi, static_cast<size_t>(tail_r) * sizeof(int32_t));
-          if (is_cand_src) {
-            q.memcpy(out_sel.blocks + g_hi * cs.cand_blocks, bstate->idx_host_blocks + g_hi * cs.cand_blocks,
-                     static_cast<size_t>(tail_r) * cs.cand_blocks * sizeof(int32_t));
-            q.memcpy(out_sel.nblocks + g_hi, bstate->idx_host_nblocks + g_hi,
-                     static_cast<size_t>(tail_r) * sizeof(int32_t));
-          }
-        }
+        k::csa_index_gather(q, gather);
         if (c == 0) pf_mark(kPfCsaIdx);
 
         for (int b0 = first; b0 < end; b0 += bcap) {
@@ -3686,42 +3686,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
               run_idx_score_select(iw, idx_rows, idx_pos0, idx_g0, sel_bound, is_cand_src, yx_out,
                                    qr_buf + static_cast<size_t>(out_local0 + sh.r0) * QR, out_sel, cand_sel);
               if (shard_idx) {
-                const size_t g_s0 = static_cast<size_t>(idx_g0);
-                q.memcpy(bstate->idx_host_ids + g_s0 * cs.top_k, out_sel.ids + g_s0 * cs.top_k,
-                         static_cast<size_t>(idx_rows) * cs.top_k * sizeof(int32_t));
-                q.memcpy(bstate->idx_host_n + g_s0, out_sel.n + g_s0, static_cast<size_t>(idx_rows) * sizeof(int32_t));
-                if (is_cand_src) {
-                  q.memcpy(bstate->idx_host_blocks + g_s0 * cs.cand_blocks, out_sel.blocks + g_s0 * cs.cand_blocks,
-                           static_cast<size_t>(idx_rows) * cs.cand_blocks * sizeof(int32_t));
-                  q.memcpy(bstate->idx_host_nblocks + g_s0, out_sel.nblocks + g_s0,
-                           static_cast<size_t>(idx_rows) * sizeof(int32_t));
-                }
+                const auto gather = index_gather(*bstate, cs, nc_, c, ls, g_out0, B_out, is_cand_src);
+                k::csa_index_gather_stage(q, gather);
                 if (!drain_index()) return;
-                const size_t g0_sz = static_cast<size_t>(g_out0);
-                if (sh.r0 > 0) {
-                  q.memcpy(out_sel.ids + g0_sz * cs.top_k, bstate->idx_host_ids + g0_sz * cs.top_k,
-                           static_cast<size_t>(sh.r0) * cs.top_k * sizeof(int32_t));
-                  q.memcpy(out_sel.n + g0_sz, bstate->idx_host_n + g0_sz, static_cast<size_t>(sh.r0) * sizeof(int32_t));
-                  if (is_cand_src) {
-                    q.memcpy(out_sel.blocks + g0_sz * cs.cand_blocks, bstate->idx_host_blocks + g0_sz * cs.cand_blocks,
-                             static_cast<size_t>(sh.r0) * cs.cand_blocks * sizeof(int32_t));
-                    q.memcpy(out_sel.nblocks + g0_sz, bstate->idx_host_nblocks + g0_sz,
-                             static_cast<size_t>(sh.r0) * sizeof(int32_t));
-                  }
-                }
-                const int tail_r = B_out - sh.r1;
-                if (tail_r > 0) {
-                  const size_t g_hi = static_cast<size_t>(g_out0 + sh.r1);
-                  q.memcpy(out_sel.ids + g_hi * cs.top_k, bstate->idx_host_ids + g_hi * cs.top_k,
-                           static_cast<size_t>(tail_r) * cs.top_k * sizeof(int32_t));
-                  q.memcpy(out_sel.n + g_hi, bstate->idx_host_n + g_hi, static_cast<size_t>(tail_r) * sizeof(int32_t));
-                  if (is_cand_src) {
-                    q.memcpy(out_sel.blocks + g_hi * cs.cand_blocks, bstate->idx_host_blocks + g_hi * cs.cand_blocks,
-                             static_cast<size_t>(tail_r) * cs.cand_blocks * sizeof(int32_t));
-                    q.memcpy(out_sel.nblocks + g_hi, bstate->idx_host_nblocks + g_hi,
-                             static_cast<size_t>(tail_r) * sizeof(int32_t));
-                  }
-                }
+                k::csa_index_gather(q, gather);
               }
               if (c == 0) pf_mark(kPfCsaIdx);
             }
