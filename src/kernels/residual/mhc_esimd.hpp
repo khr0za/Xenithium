@@ -316,7 +316,7 @@ sycl::event pre_esimd_fused(sycl::queue &q, const MhcShape &s, int rows, bf16 *r
               const esimd::simd<float, kChunk> va = bv * m.post[st] + a0 * m.comb[st * kS + 0] +
                                                     a1 * m.comb[st * kS + 1] + a2 * m.comb[st * kS + 2] +
                                                     a3 * m.comb[st * kS + 3];
-              const esimd::simd<bf16, kChunk> rb_v = va;
+              esimd::simd<bf16, kChunk> rb_v = va;
               esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v, kPubL2);
               r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
               r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -326,7 +326,7 @@ sycl::event pre_esimd_fused(sycl::queue &q, const MhcShape &s, int rows, bf16 *r
           } else {
             for (int rb = 0; rb < live; ++rb) {
               const size_t rbase = static_cast<size_t>(rb) * K;
-              const esimd::simd<bf16, kChunk> rb_v =
+              esimd::simd<bf16, kChunk> rb_v =
                   esimd::block_load<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
               r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
               r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -511,7 +511,7 @@ sycl::event pre_phase1_esimd(sycl::queue &q, const MhcShape &s, int rows, bf16 *
               const esimd::simd<float, kChunk> va = bv * m.post[st] + a0 * m.comb[st * kS + 0] +
                                                     a1 * m.comb[st * kS + 1] + a2 * m.comb[st * kS + 2] +
                                                     a3 * m.comb[st * kS + 3];
-              const esimd::simd<bf16, kChunk> rb_v = va;
+              esimd::simd<bf16, kChunk> rb_v = va;
               esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v);
               r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
               r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -521,7 +521,7 @@ sycl::event pre_phase1_esimd(sycl::queue &q, const MhcShape &s, int rows, bf16 *
           } else {
             for (int rb = 0; rb < live; ++rb) {
               const size_t rbase = static_cast<size_t>(r0 + rb) * K;
-              const esimd::simd<bf16, kChunk> rb_v =
+              esimd::simd<bf16, kChunk> rb_v =
                   esimd::block_load<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
               r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
               r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -656,7 +656,7 @@ sycl::event pre_phase1_prefill_esimd(sycl::queue &q, const MhcShape &s, int rows
                 const esimd::simd<float, kChunk> va = bv * m.post[st] + a0 * m.comb[st * kS + 0] +
                                                       a1 * m.comb[st * kS + 1] + a2 * m.comb[st * kS + 2] +
                                                       a3 * m.comb[st * kS + 3];
-                const esimd::simd<bf16, kChunk> rb_v = va;
+                esimd::simd<bf16, kChunk> rb_v = va;
                 esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v);
                 r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
                 r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -666,7 +666,7 @@ sycl::event pre_phase1_prefill_esimd(sycl::queue &q, const MhcShape &s, int rows
             } else {
               for (int rb = 0; rb < live; ++rb) {
                 const size_t rbase = static_cast<size_t>(rs + rb) * K;
-                const esimd::simd<bf16, kChunk> rb_v =
+                esimd::simd<bf16, kChunk> rb_v =
                     esimd::block_load<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
                 r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
                 r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -776,7 +776,7 @@ sycl::event pre_phase1_prefill_kc8_esimd(sycl::queue &q, const MhcShape &s, int 
                   const esimd::simd<float, kChunk> va = bv * m.post[st] + a0 * m.comb[st * kS + 0] +
                                                         a1 * m.comb[st * kS + 1] + a2 * m.comb[st * kS + 2] +
                                                         a3 * m.comb[st * kS + 3];
-                  const esimd::simd<bf16, kChunk> rb_v = va;
+                  esimd::simd<bf16, kChunk> rb_v = va;
                   esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v);
                   r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
                   r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -786,7 +786,7 @@ sycl::event pre_phase1_prefill_kc8_esimd(sycl::queue &q, const MhcShape &s, int 
               } else {
                 for (int rb = 0; rb < live; ++rb) {
                   const size_t rbase = static_cast<size_t>(rs + rb) * K;
-                  const esimd::simd<bf16, kChunk> rb_v =
+                  esimd::simd<bf16, kChunk> rb_v =
                       esimd::block_load<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
                   r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
                   r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);

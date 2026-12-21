@@ -1484,7 +1484,7 @@ sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Pla
             const esimd::simd<float, kChunk> va = bv * m.post[st] + a0 * m.comb[st * kS + 0] +
                                                   a1 * m.comb[st * kS + 1] + a2 * m.comb[st * kS + 2] +
                                                   a3 * m.comb[st * kS + 3];
-            const esimd::simd<bf16, kChunk> rb_v = va;
+            esimd::simd<bf16, kChunk> rb_v = va;
             esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v, kPubL2);
             r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
             r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
@@ -1733,7 +1733,7 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
     throw std::invalid_argument("TP8 requires whole tokens aligned to 64 columns");
   const int p = parity & 1;
   if (pol.rs && use_stripes(rows, n, token_width)) {
-    oct_intra_quad<0>(q, rows, n, wire, p, block_out, [=](int tok, int col) SYCL_ESIMD_FUNCTION {
+    oct_intra_quad<-1>(q, rows, n, wire, p, block_out, [=](int tok, int col) SYCL_ESIMD_FUNCTION {
       return esimd::block_load<float, mail::kMailMsgWords>(part + static_cast<size_t>(tok) * token_width + col);
     });
     return mhc_post_pre(q, mhc.shape, rows, mhc.res, block_out, mhc.weights, mhc.scratch, mhc.norm_w, mhc.x,
@@ -1749,9 +1749,9 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
   const bool i8 = plan.format == Format::i8;
   float *dst_buf = i8 ? qout : send;
   const int ic = mail::quad_cols(rows, n, false);
-  if (ic == 256) oct_intra_quad<256>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
-  else if (ic == 128) oct_intra_quad<128>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
-  else oct_intra_quad<kCols>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
+  if (ic == 256) xenithium::kernels::oct_intra_quad<256>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
+  else if (ic == 128) xenithium::kernels::oct_intra_quad<128>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
+  else xenithium::kernels::oct_intra_quad<kCols>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
   if (i8) {
     if (token_width % 128 == 0) oct_quant_i8_full<128>(q, plan, qout, send, d.sent);
     else oct_quant_i8_full<kCols>(q, plan, qout, send, d.sent);
