@@ -1,16 +1,24 @@
-// Xenithium · Dual-order 8-way suffix automaton / lookup drafter (host RAM, O(1) incremental).
+// Xenithium · Dual-order local SAM + shared cross-session RAM REST / SuffixDecoding corpus +
+// ACL 2025 Token Recycling adjacency matrix (host RAM only, zero VRAM, lock-free reader path).
 //
-// Indexes a request's token history (prompt + generated tokens) using dual-order 3-gram and 8-gram
-// 8-way open-addressing hash tables with backwards extension up to kMaxMatch tokens and an O(1)
-// sticky cursor for contiguous copy runs. Supports:
-//   - propose(): direct longest-suffix match with periodic/arithmetic series fallback;
-//   - propose_after(): hybrid neural-to-suffix tail extension behind drafter tokens;
-//   - propose_series(): periodic repetition and arithmetic/strided counter extrapolation;
-//   - replaces_launch(): drafter launch-skip predicate on high-confidence long matches.
+// Maintains two complementary drafting tiers:
+//   1. Per-request dual-order 3-gram/8-gram 8-way suffix table with backwards extension up to
+//      kMaxMatch tokens and an O(1) sticky cursor for local repetition and edits;
+//   2. Shared cross-session GlobalRamCorpus in host DDR4 RAM (configurable budget from 1 MiB to
+//      200 GiB, default 256 MiB via lazy zero-paged calloc) combining:
+//      - 3-order (3/5/8-gram) 8-way cache-line tagged REST / SuffixDecoding index with lock-free
+//        reads (<0.05 ms on EPYC) and prefix-trie candidate tree construction up to R=64 nodes;
+//      - Flat [vocab_id][k=8] ACL 2025 Token Recycling transition matrix updated from target
+//        verification picks and top-k candidates for zero-cost draft trees on suffix misses.
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -18,9 +26,184 @@ namespace xenithium::core {
 
 struct SuffixProposal {
   std::vector<int32_t> tokens;
-  int match_len = 0;         // matched suffix length in tokens (or series span)
-  bool from_series = false;  // produced by propose_series()
-  bool from_cursor = false;  // hit O(1) sticky cursor
+  std::vector<int> parents;   // empty = chain; non-empty = tree of 1 + tokens.size() (-1 at root, 0 <= p[j] < j)
+  std::vector<float> scores;  // empirical per-node confidence in (0, 1], parallel to tokens
+  int match_len = 0;          // matched suffix length in tokens (or series span, 1 for token recycling)
+  float confidence = 0.0f;    // overall calibrated confidence score in [0, 1]
+  bool from_series = false;   // produced by propose_series()
+  bool from_cursor = false;   // hit O(1) sticky cursor
+  bool from_global_corpus = false;  // hit cross-session GlobalRamCorpus REST / SuffixDecoding index
+  bool from_recycling = false;      // produced or expanded via ACL 2025 Token Recycling
+
+  bool is_tree() const { return !parents.empty(); }
+};
+
+struct RamCorpusConfig {
+  // Host-RAM budget in bytes for the shared REST/SuffixDecoding corpus, 3-order hash tables,
+  // and Token Recycling adjacency matrix. Default 256 MiB (lazy zero-paged via calloc so
+  // untouched pages consume zero physical RSS); scalable up to 200 GiB on 1 TiB DDR4 hosts.
+  size_t ram_budget_bytes = 256ull << 20;
+  int32_t max_vocab = 262144;
+  int short_order = 3;
+  int mid_order = 5;
+  int long_order = 8;
+  bool enable_recycling = true;
+};
+
+struct RamCorpusStats {
+  size_t budget_bytes = 0;
+  size_t token_capacity = 0;
+  uint64_t tokens_indexed = 0;
+  uint64_t documents_indexed = 0;
+  size_t table_buckets_short = 0;
+  size_t table_buckets_mid = 0;
+  size_t table_buckets_long = 0;
+  size_t recycler_vocab = 0;
+  uint64_t recycler_updates = 0;
+  uint64_t corpus_hits = 0;
+  uint64_t recycle_hits = 0;
+};
+
+// Cross-session host-RAM REST / SuffixDecoding corpus and ACL 2025 Token Recycling matrix.
+// Readers are 100% lock-free (C++20 std::atomic_ref over calloc'd zero-paged buffers); writers
+// serialize corpus appends and shard recycler updates across 256 token-bucket locks.
+class GlobalRamCorpus {
+ public:
+  static constexpr int kWays = 8;
+  static constexpr int kRecycleK = 8;
+  static constexpr int kMaxMatch = 64;
+  static constexpr int kMaxTreeNodes = 64;
+  static constexpr size_t kMinBudgetBytes = 1ull << 20;
+  static constexpr size_t kMaxBudgetBytes = 200ull << 30;
+  static constexpr size_t kRecycleShards = 256;
+  static constexpr int32_t kDocBoundary = -1;
+
+  struct RawCand {
+    int32_t tokens[kMaxMatch];
+    int len = 0;
+    int match_len = 0;
+    bool from_global = true;
+  };
+
+  explicit GlobalRamCorpus(RamCorpusConfig cfg = {});
+  ~GlobalRamCorpus() = default;
+  GlobalRamCorpus(const GlobalRamCorpus &) = delete;
+  GlobalRamCorpus &operator=(const GlobalRamCorpus &) = delete;
+
+  static std::shared_ptr<GlobalRamCorpus> create(RamCorpusConfig cfg = {});
+  static std::shared_ptr<GlobalRamCorpus> shared();
+  static void set_default_config(RamCorpusConfig cfg);
+  static RamCorpusConfig default_config();
+
+  // Ingest a document/request token sequence into the shared ring buffer and 3-order indices.
+  void ingest(std::span<const int32_t> tokens);
+
+  // Logical O(1) reset of corpus visibility and recycler table (safe for large budgets).
+  void clear();
+
+  // ACL 2025 Token Recycling: update M[prev_token][0..7] with target argmax or top-k candidates.
+  void observe_transition(int32_t prev_token, int32_t next_token);
+  void observe_candidates(int32_t prev_token, std::span<const int32_t> top_candidates);
+
+  // Lock-free read of up to min(max_k, kRecycleK) distinct recycled continuations for `token`.
+  int read_recycled(int32_t token, int32_t *out, int max_k) const;
+
+  // Lock-free REST / SuffixDecoding lookup returning the single longest-matched continuation chain.
+  SuffixProposal query_rest_chain(std::span<const int32_t> tail, int max_drafts, int min_match = 3,
+                                  int32_t vocab_limit = 0) const;
+
+  // Lock-free REST / SuffixDecoding candidate tree (up to R <= 64 nodes, path depth <= max_depth).
+  // Places the highest-confidence primary chain first so chain-only fallback stays optimal.
+  SuffixProposal query_rest_tree(std::span<const int32_t> tail, int max_nodes, int max_depth,
+                                 int min_match = 3, int32_t vocab_limit = 0,
+                                 bool allow_recycle_fallback = true) const;
+
+  // Lock-free Token Recycling candidate tree rooted at `root_token` (up to R <= 64 nodes).
+  SuffixProposal query_recycle_tree(int32_t root_token, int max_nodes, int max_depth,
+                                    int32_t vocab_limit = 0) const;
+
+  // Gather distinct continuation candidates from the 3-order corpus tables into caller storage.
+  int gather_matches(std::span<const int32_t> tail, int max_cont, int min_match, int32_t vocab_limit,
+                     RawCand *out, int max_out) const;
+
+  // Build a topological candidate tree (primary chain first) from pre-gathered suffix candidates.
+  static SuffixProposal build_tree_from_cands(const RawCand *cands, int count, int max_nodes, int max_depth,
+                                              float emp_rate, uint32_t obs);
+
+  RamCorpusStats stats() const;
+  const RamCorpusConfig &config() const { return cfg_; }
+
+ private:
+  template <typename T>
+  struct ZeroBuf {
+    T *ptr = nullptr;
+    size_t count = 0;
+
+    ZeroBuf() = default;
+    ~ZeroBuf() { reset(); }
+    ZeroBuf(const ZeroBuf &) = delete;
+    ZeroBuf &operator=(const ZeroBuf &) = delete;
+    ZeroBuf(ZeroBuf &&o) noexcept : ptr(o.ptr), count(o.count) {
+      o.ptr = nullptr;
+      o.count = 0;
+    }
+    ZeroBuf &operator=(ZeroBuf &&o) noexcept {
+      if (this != &o) {
+        reset();
+        ptr = o.ptr;
+        count = o.count;
+        o.ptr = nullptr;
+        o.count = 0;
+      }
+      return *this;
+    }
+    void alloc(size_t n);
+    void reset() {
+      if (ptr) std::free(ptr);
+      ptr = nullptr;
+      count = 0;
+    }
+  };
+
+  struct TaggedTable {
+    size_t mask = 0;
+    size_t buckets = 0;
+    ZeroBuf<uint64_t> slots;  // [buckets * kWays], 0 = empty, else (tag8 << 56) | (pos + 1)
+    ZeroBuf<uint8_t> head;    // [buckets], writer-only FIFO slot index mod kWays
+
+    void init(size_t num_buckets);
+    void insert(uint64_t hash, uint64_t next_pos);
+  };
+
+  static uint64_t hash_ngram(const int32_t *p, int n);
+  void ingest_chunk_locked(std::span<const int32_t> tokens);
+  uint64_t valid_floor(uint64_t wp) const;
+
+  RamCorpusConfig cfg_;
+  size_t budget_bytes_ = 0;
+  size_t token_cap_ = 0;
+  size_t token_mask_ = 0;
+  size_t guard_margin_ = 0;
+  int short_n_ = 3;
+  int mid_n_ = 5;
+  int long_n_ = 8;
+
+  ZeroBuf<int32_t> tokens_;
+  TaggedTable tab_short_;
+  TaggedTable tab_mid_;
+  TaggedTable tab_long_;
+
+  size_t recycler_vocab_ = 0;
+  ZeroBuf<uint32_t> recycle_tbl_;  // [recycler_vocab_ * kRecycleK], 0 = empty, else token + 1
+  mutable std::array<std::mutex, kRecycleShards> recycle_locks_;
+
+  mutable std::mutex write_mu_;
+  std::atomic<uint64_t> write_pos_{0};
+  std::atomic<uint64_t> min_valid_pos_{0};
+  std::atomic<uint64_t> docs_indexed_{0};
+  std::atomic<uint64_t> recycler_updates_{0};
+  mutable std::atomic<uint64_t> corpus_hits_{0};
+  mutable std::atomic<uint64_t> recycle_hits_{0};
 };
 
 class SuffixDrafter {
@@ -29,16 +212,24 @@ class SuffixDrafter {
   static constexpr int kShortOrder = 3;
   static constexpr int kLongOrder = 8;
   static constexpr int kMaxMatch = 64;
+  static constexpr int kMaxTreeNodes = GlobalRamCorpus::kMaxTreeNodes;
   static constexpr int kLaunchSkipMatch = 16;
   static constexpr float kLaunchSkipRate = 0.90f;
   static constexpr float kNeuralTailConf = 0.60f;
   static constexpr int kDefaultTailMatch = 6;
   static constexpr size_t kDefaultBuckets = 4096;  // power of 2: 4096 x 8 x 4B = 128 KiB per order
 
-  explicit SuffixDrafter(int min_order = kShortOrder, size_t buckets = kDefaultBuckets);
+  explicit SuffixDrafter(int min_order = kShortOrder, size_t buckets = kDefaultBuckets,
+                         std::shared_ptr<GlobalRamCorpus> corpus = nullptr);
 
   void reset();
   void reserve(size_t tokens);
+
+  void attach_corpus(std::shared_ptr<GlobalRamCorpus> corpus) { corpus_ = std::move(corpus); }
+  const std::shared_ptr<GlobalRamCorpus> &corpus() const { return corpus_; }
+
+  // Publish this request's indexed history into the attached cross-session GlobalRamCorpus.
+  void publish_to_corpus() const;
 
   // O(1) incremental updates (amortized).
   void push(int32_t token);
@@ -49,13 +240,20 @@ class SuffixDrafter {
   int min_order() const { return short_n_; }
   const std::vector<int32_t> &history() const { return hist_; }
 
-  // Longest matching earlier suffix (or series extrapolation when no suffix matches).
-  // Updates the sticky cursor on a suffix match.
+  // Longest matching earlier suffix (local SAM + cross-session GlobalRamCorpus + series fallback).
+  // Updates the sticky cursor on a local suffix match.
   SuffixProposal propose(int max_drafts, int min_match = 0, int32_t vocab_limit = 0);
 
-  // Hybrid neural-to-suffix tail extension: treats history ++ neural_drafts as a virtual
-  // sequence (without mutating the index) and returns up to max_extra tokens continuing
-  // the longest earlier match of length >= min_tail_match.
+  // Candidate tree (up to R <= 64 nodes, path depth <= max_depth) merging local SAM matches,
+  // cross-session GlobalRamCorpus REST / SuffixDecoding matches, and optional Token Recycling.
+  SuffixProposal propose_tree(int max_nodes, int max_depth, int min_match = 0, int32_t vocab_limit = 0,
+                              bool allow_recycle = true);
+
+  // Instant zero-cost Token Recycling draft tree rooted at the last observed token.
+  SuffixProposal propose_recycle(int max_nodes, int max_depth, int32_t vocab_limit = 0) const;
+
+  // Hybrid neural-to-suffix tail extension: treats history ++ neural_drafts as a virtual sequence
+  // (without mutating the index) and checks both local SAM and attached GlobalRamCorpus.
   SuffixProposal propose_after(std::span<const int32_t> neural_drafts, int max_extra,
                                int min_tail_match = kDefaultTailMatch) const;
 
@@ -65,9 +263,14 @@ class SuffixDrafter {
   // Drafter launch-skip decision: true when a match is long enough (>= kLaunchSkipMatch)
   // and recent SAM verification rate meets kLaunchSkipRate (or cold-start high-confidence span).
   bool replaces_launch(int match_len) const;
+  bool replaces_launch(const SuffixProposal &proposal) const;
 
-  // Expected accepted draft tokens for a proposal of length prop_len backed by match_len.
+  // Expected accepted draft tokens for a chain or candidate tree proposal.
   float expected_yield(int match_len, int prop_len) const;
+  float expected_yield(const SuffixProposal &proposal) const;
+
+  // Empirical match-length confidence score in [0, 1].
+  static float match_confidence(int match_len, float emp_rate, uint32_t obs, bool from_global = false);
 
   // Record a verified SAM proposal outcome (accepted of proposed tokens) to update rate EMA.
   void observe(int proposed, int accepted);
@@ -99,6 +302,8 @@ class SuffixDrafter {
   static uint64_t hash_ngram(const int32_t *p, int n);
   void index_at(size_t next_pos);
   Match find_best_suffix(const int32_t *tail_ptr, size_t tail_len, size_t virtual_len, int min_match) const;
+  int gather_local_matches(const int32_t *tail_ptr, size_t tail_len, int max_cont, int min_match,
+                           int32_t vocab_limit, GlobalRamCorpus::RawCand *out, int max_out) const;
   int32_t virtual_at(size_t idx, std::span<const int32_t> extra) const {
     return idx < hist_.size() ? hist_[idx] : extra[idx - hist_.size()];
   }
@@ -108,6 +313,7 @@ class SuffixDrafter {
   std::vector<int32_t> hist_;
   Table tab_short_;
   Table tab_long_;
+  std::shared_ptr<GlobalRamCorpus> corpus_;
   int32_t cursor_next_ = -1;
   int cursor_len_ = 0;
   float rate_ = 0.88f;  // unbiased initial prior; updated from actual SAM verifications

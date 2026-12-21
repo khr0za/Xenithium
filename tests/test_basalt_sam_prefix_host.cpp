@@ -1197,18 +1197,18 @@ void test_mixed_load_itl_guard() {
 
     expect(done && col.toks[1] == hash_reference(p_dec, 36) && col.toks[2] == hash_reference(p_long, 4),
            "ITL guard mixed-load decode and 3,297-token prefill produce exact reference outputs");
-    expect(!fm.mixed_pf_calls.empty() && max_mixed_pf <= 1024,
-           "ITL guard clamps mixed-load prefill calls <= 1,024 rows (eliminates 2,048..4,095 PP2 stall)");
+    expect(!fm.mixed_pf_calls.empty() && max_mixed_pf <= 256,
+           "ITL guard enforces hard 256-token mixed-load prefill chunk cap (eliminates 2,048..4,095 PP2 stall)");
     expect(itl.pf_clamped_calls > 0 && itl.pf_holds > 0,
            "ITL guard enforces 50% decode share credit holds and records clamped prefill slices");
     expect(fm.decode_calls_during_pf >= 3,
            "ITL guard interleaves decode steps smoothly while long prefill runs");
   }
 
-  // Step 3: GapWarnings attribution when a prefill slice exceeds itl_gap_warn_ms
+  // Step 3: GapWarnings attribution when a 256-token prefill slice exceeds itl_gap_warn_ms
   {
     ItlFakeModel slow_fm;
-    slow_fm.ms_per_1024_pf = 24.0;  // 1024 rows -> 24 ms > 10 ms warning threshold
+    slow_fm.ms_per_1024_pf = 64.0;  // 256 rows -> 16 ms > 10 ms warning threshold
     slow_fm.ms_per_decode = 1.0;
     core::BatchConfig bc2 = bc;
     bc2.itl_gap_warn_ms = 10.0;
@@ -1232,6 +1232,45 @@ void test_mixed_load_itl_guard() {
     eng2.stop();
     expect(itl2.warn_prefill > 0 && itl2.max_gap_ms >= 10.0,
            "ITL guard GapWarnings attributes long inter-token decode gap to prefill");
+  }
+
+  // Step 4 (Phase 13B regression): prefill_share=0.50 with prefill_stall_ms=0 (itl_guard=false)
+  // still enforces the hard 256-token mixed prefill cap while keeping idle cold prefill at full chunk.
+  {
+    ItlFakeModel fm_share;
+    fm_share.ms_per_1024_pf = 16.0;
+    fm_share.ms_per_decode = 1.0;
+    core::BatchConfig bc_share;
+    bc_share.eos_ids = {0};
+    bc_share.log_interval_s = 0;
+    bc_share.prefill_stall_ms = 0;
+    bc_share.itl_guard = false;
+    bc_share.prefill_share = 0.50;
+
+    core::BatchEngine eng(fm_share, bc_share);
+    Collect col;
+    eng.start(&col);
+    core::SamplingParams sp_dec;
+    sp_dec.temperature = 0.0f;
+    sp_dec.max_tokens = 40;
+    eng.submit(1, p_dec, sp_dec);
+    col.wait_tokens(1, 3);
+
+    core::SamplingParams sp_long;
+    sp_long.temperature = 0.0f;
+    sp_long.max_tokens = 4;
+    eng.submit(2, p_long, sp_long);
+    const bool done = col.wait_finished(2, 20.0);
+    const auto itl_sh = eng.itl_stats();
+    eng.stop();
+
+    int max_sh_pf = 0;
+    for (int r : fm_share.mixed_pf_calls) max_sh_pf = std::max(max_sh_pf, r);
+    expect(done && col.toks[1] == hash_reference(p_dec, 40) && col.toks[2] == hash_reference(p_long, 4),
+           "P7-A prefill_share=0.50 mixed prefill preserves exact reference outputs");
+    expect(!fm_share.mixed_pf_calls.empty() && max_sh_pf <= 256 && itl_sh.pf_holds > 0 &&
+               fm_share.decode_calls_during_pf >= 5,
+           "P7-A prefill_share=0.50 enforces <= 256-row chunks and smooth decode interleaving even with stall_ms=0");
   }
 }
 
@@ -1624,6 +1663,265 @@ void test_p5e_zero_pad_het_batch_engine() {
          "P5-E BatchEngine B=8 allocates deeper zero-pad rows per step to high-accept slots within 64-row cap");
 }
 
+// =====================================================================================================================
+// Part F: P7-A Cross-Session RAM REST / SuffixDecoding Corpus + ACL 2025 Token Recycling
+// =====================================================================================================================
+
+void test_p7a_ram_rest_and_token_recycling() {
+  // 1. Direct GlobalRamCorpus unit tests: REST multi-branch trie, document boundary isolation,
+  //    Token Recycling [vocab_id][k=8] adjacency tree, and lock-free < 50 us lookup latency.
+  core::RamCorpusConfig rcfg;
+  rcfg.ram_budget_bytes = 8ull << 20;  // 8 MiB compact test budget
+  rcfg.max_vocab = kVocab;
+  auto corpus = core::GlobalRamCorpus::create(rcfg);
+
+  // Ingest 3 sessions sharing a 16-token prefix with 2 distinct high-frequency continuations.
+  std::vector<int32_t> stem(16);
+  for (int i = 0; i < 16; ++i) stem[static_cast<size_t>(i)] = 100 + i;
+
+  std::vector<int32_t> doc_a = stem;
+  for (int i = 0; i < 12; ++i) doc_a.push_back(400 + i);
+  std::vector<int32_t> doc_b = stem;
+  for (int i = 0; i < 12; ++i) doc_b.push_back(600 + i);
+
+  corpus->ingest(doc_a);
+  corpus->ingest(doc_a);  // higher frequency -> primary path
+  corpus->ingest(doc_b);  // secondary branch -> sibling subtree
+
+  // Cross-session lookup from a brand-new SuffixDrafter whose local history has ZERO repetition.
+  core::SuffixDrafter req2(3, core::SuffixDrafter::kDefaultBuckets, corpus);
+  req2.push(stem.data(), stem.size());
+  const auto chain = req2.propose(12, 3, kVocab);
+  bool chain_ok = chain.from_global_corpus && chain.match_len >= 16 && chain.tokens.size() == 12 &&
+                  chain.confidence >= 0.90f && req2.replaces_launch(chain);
+  for (int i = 0; i < 12 && chain_ok; ++i) chain_ok &= (chain.tokens[static_cast<size_t>(i)] == 400 + i);
+  expect(chain_ok, "P7-A GlobalRamCorpus cross-session REST chain hits with match_len >= 16 and launch-skip");
+
+  const auto tree = req2.propose_tree(31, 12, 3, kVocab, false);
+  bool tree_valid = tree.is_tree() && tree.parents.size() == tree.tokens.size() + 1 && tree.parents[0] == -1 &&
+                    tree.tokens.size() >= 14 && tree.tokens.size() <= 31;
+  bool has_branch_b = false;
+  for (size_t j = 1; j < tree.parents.size() && tree_valid; ++j) {
+    tree_valid &= (tree.parents[j] >= 0 && tree.parents[j] < static_cast<int>(j));
+    if (tree.parents[j] == 0 && tree.tokens[j - 1] == 600) has_branch_b = true;
+  }
+  // Primary path (400..411) must occupy the leading chain so chain-only fallback remains optimal.
+  bool primary_first = tree.tokens.size() >= 12;
+  for (int i = 0; i < 12 && primary_first; ++i)
+    primary_first &= (tree.tokens[static_cast<size_t>(i)] == 400 + i && tree.parents[static_cast<size_t>(i + 1)] == i);
+  expect(tree_valid && has_branch_b && primary_first,
+         "P7-A GlobalRamCorpus REST tree packs primary chain first with valid topological sibling branches");
+
+  // Document boundary isolation: tail of doc_a must NOT bleed into start of doc_b.
+  std::vector<int32_t> doc_a_end(doc_a.end() - 6, doc_a.end());
+  const auto no_bleed = corpus->query_rest_chain(doc_a_end, 8, 3, kVocab);
+  expect(no_bleed.tokens.empty(), "P7-A GlobalRamCorpus enforces kDocBoundary isolation between documents");
+
+  // ACL 2025 Token Recycling [vocab_id][k=8] adjacency matrix and zero-cost draft tree.
+  const int32_t top_from_77[] = {88, 89, 90, 91};
+  const int32_t top_from_88[] = {92, 93};
+  const int32_t top_from_89[] = {94, 95};
+  corpus->observe_candidates(77, top_from_77);
+  corpus->observe_candidates(88, top_from_88);
+  corpus->observe_candidates(89, top_from_89);
+  int32_t rec_out[8] = {};
+  const int rn = corpus->read_recycled(77, rec_out, 8);
+  expect(rn == 4 && rec_out[0] == 88 && rec_out[1] == 89 && rec_out[2] == 90 && rec_out[3] == 91,
+         "P7-A Token Recycling stores and reads top-k adjacency rows lock-free");
+
+  const auto rec_tree = corpus->query_recycle_tree(77, 16, 6, kVocab);
+  bool rec_ok = rec_tree.from_recycling && rec_tree.is_tree() && rec_tree.tokens.size() >= 6 &&
+                rec_tree.parents.size() == rec_tree.tokens.size() + 1 && rec_tree.parents[0] == -1 &&
+                rec_tree.tokens[0] == 88;
+  for (size_t j = 1; j < rec_tree.parents.size() && rec_ok; ++j)
+    rec_ok &= (rec_tree.parents[j] >= 0 && rec_tree.parents[j] < static_cast<int>(j));
+  expect(rec_ok, "P7-A Token Recycling builds valid multi-branch draft tree when no suffix matches");
+
+  // Lock-free reader latency check (< 50 us).
+  std::vector<double> lat_us;
+  lat_us.reserve(200);
+  for (int it = 0; it < 200; ++it) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto p = req2.propose_tree(31, 12, 3, kVocab, true);
+    lat_us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    if (p.tokens.empty()) ++g_fail;
+  }
+  std::sort(lat_us.begin(), lat_us.end());
+  expect(lat_us[lat_us.size() / 2] < 50.0, "P7-A GlobalRamCorpus lock-free REST tree lookup median < 50 us");
+
+  // O(1) clear invalidates prior corpus and recycler entries.
+  corpus->clear();
+  expect(corpus->query_rest_chain(stem, 8, 3, kVocab).tokens.empty() && corpus->read_recycled(77, rec_out, 8) == 0,
+         "P7-A GlobalRamCorpus clear() invalidates prior corpus and recycled transitions cleanly");
+
+  // 2. End-to-end BatchEngine cross-session REST bypass + Token Recycling fallback parity.
+  struct CrossSessionModel final : core::StepModel {
+    SpecFakeModel inner{1};
+    int tree_verifies = 0;
+    int max_tree_rows = 0;
+    // Target outputs a deterministic shared code pattern whenever the prompt ends with `stem`,
+    // even if the prompt itself is short (< 500) and has ZERO internal repetition!
+    std::vector<int32_t> pattern_stem;
+    std::vector<int32_t> pattern_cont;
+
+    CrossSessionModel(std::vector<int32_t> st_in, std::vector<int32_t> cont_in)
+        : pattern_stem(std::move(st_in)), pattern_cont(std::move(cont_in)) {
+      inner.max_draft = 6;
+      inner.neural_depth_cap = 4;
+    }
+
+    int32_t target_next(const std::vector<int32_t> &seq, uint64_t h) const {
+      // If the tail of seq matches pattern_stem ++ pattern_cont[0..k-1], emit pattern_cont[k].
+      const size_t sl = pattern_stem.size();
+      for (size_t k = 0; k < pattern_cont.size(); ++k) {
+        const size_t need = sl + k;
+        if (seq.size() >= need) {
+          bool ok = true;
+          for (size_t i = 0; i < sl && ok; ++i) ok &= (seq[seq.size() - need + i] == pattern_stem[i]);
+          for (size_t i = 0; i < k && ok; ++i) ok &= (seq[seq.size() - k + i] == pattern_cont[i]);
+          if (ok) return pattern_cont[k];
+        }
+      }
+      return pick_from(h);
+    }
+
+    int64_t vocab() const override { return kVocab; }
+    int64_t capacity() const override { return 4096; }
+    int slots() const override { return 1; }
+    int max_rows() const override { return 32; }
+    int seg_rows_max() const override { return 32; }
+    int step_rows_at(int) const override { return 32; }
+    int prefill_chunk() const override { return 512; }
+    int draft_depth(int) const override { return inner.neural_enabled ? 6 : 0; }
+    int layout_depth(int) const override { return 6; }
+    bool unequal_segments() const override { return inner.neural_enabled; }
+    bool unequal_classes() const override { return inner.neural_enabled; }
+    std::vector<RowClasses> conf_layouts(int sequences) const override {
+      if (sequences == 0 && inner.neural_enabled) return {RowClasses{0, 0, 0}};
+      return {};
+    }
+    bool verifies_trees(std::span<const int>, std::span<const int>) const override { return true; }
+    bool supports_sam_branch() const override { return true; }
+    std::vector<float> draft_probs(int slot) const override { return inner.draft_probs(slot); }
+
+    void begin(int slot) override { inner.begin(slot); }
+    void prefill(int slot, const int32_t *t, int n, int32_t nx) override {
+      (void)nx;
+      auto &s = inner.st[static_cast<size_t>(slot)];
+      for (int i = 0; i < n; ++i) {
+        s.seq.push_back(t[i]);
+        s.h = mix_h(s.h, t[i]);
+      }
+      inner.last_pf_pick = target_next(s.seq, s.h);
+    }
+    int32_t prefill_pick() override { return inner.last_pf_pick; }
+    void prefill_logits(std::vector<float> &r) override {
+      r.resize(kVocab);
+      inner.write_logits(inner.last_pf_pick, r.data());
+    }
+    void step(const std::vector<int> &sl, const int32_t *t) override {
+      inner.last_picks.assign(sl.size(), 0);
+      for (size_t i = 0; i < sl.size(); ++i) {
+        auto &s = inner.st[static_cast<size_t>(sl[i])];
+        s.seq.push_back(t[i]);
+        s.h = mix_h(s.h, t[i]);
+        inner.last_picks[i] = target_next(s.seq, s.h);
+      }
+    }
+    void picks(int rows, int32_t *out) override { inner.picks(rows, out); }
+    void logits(int rows, std::vector<float> &out) override { inner.logits(rows, out); }
+    std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int) override {
+      return inner.make_drafts(slot, first, depth);
+    }
+    void verify(const std::vector<SpecSeg> &segs) override {
+      ++inner.verify_calls;
+      inner.last_picks.clear();
+      inner.last_seg_slots.clear();
+      inner.last_seg_seqs.clear();
+      inner.last_seg_hs.clear();
+      for (const auto &seg : segs) {
+        if (seg.parent != nullptr) {
+          ++tree_verifies;
+          max_tree_rows = std::max(max_tree_rows, seg.rows);
+        }
+        const auto &s = inner.st[static_cast<size_t>(seg.slot)];
+        std::vector<std::vector<int32_t>> rseqs(static_cast<size_t>(seg.rows));
+        std::vector<uint64_t> rhs(static_cast<size_t>(seg.rows));
+        for (int r = 0; r < seg.rows; ++r) {
+          const int par = seg.parent ? seg.parent[r] : (r - 1);
+          rseqs[static_cast<size_t>(r)] = par < 0 ? s.seq : rseqs[static_cast<size_t>(par)];
+          rhs[static_cast<size_t>(r)] = par < 0 ? s.h : rhs[static_cast<size_t>(par)];
+          rseqs[static_cast<size_t>(r)].push_back(seg.tokens[r]);
+          rhs[static_cast<size_t>(r)] = mix_h(rhs[static_cast<size_t>(r)], seg.tokens[r]);
+          inner.last_picks.push_back(target_next(rseqs[static_cast<size_t>(r)], rhs[static_cast<size_t>(r)]));
+        }
+        inner.last_seg_slots.push_back(seg.slot);
+        inner.last_seg_seqs.push_back(std::move(rseqs));
+        inner.last_seg_hs.push_back(std::move(rhs));
+      }
+    }
+    std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+      return inner.accept(a);
+    }
+  };
+
+  std::vector<int32_t> shared_cont(24);
+  for (int i = 0; i < 24; ++i) shared_cont[static_cast<size_t>(i)] = 1100 + i;
+
+  // Session 1 prompt seeds the pattern; Session 2 has a different prefix + stem (ZERO internal repetition!).
+  std::vector<int32_t> p_s1 = {11, 12, 13, 14, 15, 16};
+  p_s1.insert(p_s1.end(), stem.begin(), stem.end());
+  std::vector<int32_t> p_s2 = {21, 22, 23, 24, 25, 26};
+  p_s2.insert(p_s2.end(), stem.begin(), stem.end());
+
+  core::SamplingParams sp;
+  sp.temperature = 0.0f;
+  sp.max_tokens = 24;
+
+  // Unspeculated exact reference for Session 2.
+  std::vector<int32_t> ref_s2;
+  {
+    CrossSessionModel ref_m(stem, shared_cont);
+    ref_m.inner.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    ref_s2 = run_one_fresh(ref_m, bc, p_s2, sp);
+  }
+
+  // Run Session 1 then Session 2 on ONE BatchEngine with lookup=3: Session 2 must hit Session 1's output
+  // via GlobalRamCorpus, bypass neural drafting, and match ref_s2 bit-for-bit!
+  {
+    CrossSessionModel m(stem, shared_cont);
+    m.inner.neural_enabled = true;
+    m.inner.neural_wrong = true;  // neural drafter is wrong; only cross-session RAM REST knows shared_cont!
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    core::BatchEngine eng(m, bc);
+    Collect col;
+    eng.start(&col);
+
+    eng.submit(1, p_s1, sp);
+    col.wait_finished(1);
+    const int drafts_before_s2 = m.inner.draft_calls.load();
+    const int ver_before_s2 = m.inner.verify_calls.load();
+
+    eng.submit(2, p_s2, sp);
+    const bool done = col.wait_finished(2);
+    const auto st = eng.stats();
+    eng.stop();
+
+    const int drafts_s2 = m.inner.draft_calls.load() - drafts_before_s2;
+    const int ver_s2 = m.inner.verify_calls.load() - ver_before_s2;
+    expect(done && col.toks[2] == ref_s2 && col.toks[2].size() == 24,
+           "P7-A BatchEngine cross-session RAM REST output is bit-identical to unspeculated baseline");
+    expect(st.lookup_accepted_tokens >= 16 && drafts_s2 == 0 && ver_s2 <= 3,
+           "P7-A BatchEngine cross-session RAM REST skips neural drafter completely on Session 2 (tau >= 8)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1640,6 +1938,7 @@ int main() {
   test_mixed_load_itl_guard();
   test_p5e_grammar_draft_pruning_and_forced_tokens();
   test_p5e_zero_pad_het_batch_engine();
+  test_p7a_ram_rest_and_token_recycling();
 
   std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
