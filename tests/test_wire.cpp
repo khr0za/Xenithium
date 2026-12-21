@@ -18,6 +18,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
@@ -67,7 +68,9 @@ static void test_quad(const xenithium::l0::Loader &loader) {
   int parity = 0;
   for (const bool b16 : {false, true})
     for (const int n : {2560, 5120, 1152})
-      for (const int rows : {1, 2, 3, 4, 5, 8, 12, 16, 17, 40, 63}) {
+      for (const int rows : {1, 2, 3, 4, 5, 8, 9, 12, 16, 17, 24, 32, 40, 48, 63, 64}) {
+        // XEN_WIRE_HOP1_BF16=1 rounds the operands of an fp32 wire too, at this width
+        const bool round_in = b16 || (n == 5120 && xenithium::util::env_is_one("XEN_WIRE_HOP1_BF16"));
         size_t bad = 0, differ = 0;
         for (int call = 0; call < kCalls; ++call) {
           std::vector<float> h[kC];
@@ -96,7 +99,7 @@ static void test_quad(const xenithium::l0::Loader &loader) {
           }
           for (size_t e = 0; e < got[0].size(); ++e) {
             float v[kC];
-            for (int c = 0; c < kC; ++c) v[c] = b16 ? static_cast<float>(bf16(h[c][e])) : h[c][e];
+            for (int c = 0; c < kC; ++c) v[c] = round_in ? static_cast<float>(bf16(h[c][e])) : h[c][e];
             volatile float lo = v[0] + v[1], hi = v[2] + v[3];
             volatile float sum = lo + hi;
             for (int c = 0; c < kC; ++c) bad += bits(bf16(static_cast<float>(sum))) != got[c][e], differ += got[c][e] != got[0][e];
@@ -1092,6 +1095,165 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
   for (void *p : mem) f.release(p);
 }
 
+// The sharded index selection (csa_index_gather): each card writes its own rows, then every card must hold every row.
+static void test_index_gather(const xenithium::l0::Loader &loader, int nc) {
+  constexpr int kRows = 37, kTop = 512, kBlocks = 24;
+  std::vector<size_t> ranks(static_cast<size_t>(nc));
+  std::iota(ranks.begin(), ranks.end(), size_t(0));
+  xenithium::Fabric f(loader, ranks, false);
+  constexpr int kWords = kRows * (kTop + 1 + kBlocks + 1);
+  const auto sel_at = [](int32_t *p) {
+    return k::CsaSel{p, p + kRows * kTop, p + kRows * (kTop + 1), p + kRows * (kTop + 1 + kBlocks)};
+  };
+  k::CsaIndexGather g;
+  g.cards = nc, g.top_k = kTop, g.cand_blocks = kBlocks;
+  std::vector<int32_t *> dev(static_cast<size_t>(nc));
+  for (int c = 0; c < nc; ++c) {
+    dev[c] = static_cast<int32_t *>(f.alloc(static_cast<size_t>(c), kWords * sizeof(int32_t)));
+    g.sel[c] = sel_at(dev[c]);
+    g.first[c + 1] = kRows * (c + 1) / nc;
+  }
+  auto *host = static_cast<int32_t *>(f.alloc_host(kWords * sizeof(int32_t)));
+  g.host = sel_at(host);
+  std::vector<int32_t> want(kWords);
+  std::iota(want.begin(), want.end(), 1);
+  for (int c = 0; c < nc; ++c) {
+    std::vector<int32_t> own(kWords, -1);
+    const auto keep = [&](int at, int width) {
+      for (int i = at + g.first[c] * width; i < at + g.first[c + 1] * width; ++i) own[i] = want[i];
+    };
+    keep(0, kTop), keep(kRows * kTop, 1), keep(kRows * (kTop + 1), kBlocks), keep(kRows * (kTop + 1 + kBlocks), 1);
+    f.compute(static_cast<size_t>(c)).memcpy(dev[c], own.data(), kWords * sizeof(int32_t)).wait();
+  }
+  for (int c = 0; c < nc; ++c) g.card = c, k::csa_index_gather_stage(f.compute(static_cast<size_t>(c)), g);
+  for (int c = 0; c < nc; ++c) f.compute(static_cast<size_t>(c)).wait();
+  for (int c = 0; c < nc; ++c) g.card = c, k::csa_index_gather(f.compute(static_cast<size_t>(c)), g);
+  size_t bad = 0;
+  for (int c = 0; c < nc; ++c) {
+    std::vector<int32_t> got(kWords);
+    f.compute(static_cast<size_t>(c)).memcpy(got.data(), dev[c], kWords * sizeof(int32_t)).wait();
+    for (int i = 0; i < kWords; ++i) bad += got[i] != want[i];
+  }
+  expect(bad == 0, "csa_index_gather, " + std::to_string(nc) + " cards: every card holds every row" +
+                       (bad ? " (" + std::to_string(bad) + " words differ)" : ""));
+  for (int c = 0; c < nc; ++c) f.release(dev[c]);
+  f.release(host);
+}
+
+// The eight-card decode sum at rows 9..64, after a serial prewarm. The third hop rounds each socket's sum to bf16, or to
+// int8 with one scale per row (XEN_WIRE_HOP3_INT8=1): every card must hold the same bits, near the fp32 sum.
+static void test_oct_rows(const xenithium::l0::Loader &loader) {
+  constexpr int kC = 8, kNMax = 5120, kRowsMax = k::kPairRows, kCalls = 3;
+  xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, false);
+  const size_t inbox_bytes = k::pair_wire_words(kNMax, kC) * sizeof(uint32_t);
+  const size_t row_bytes = static_cast<size_t>(kRowsMax) * kNMax * sizeof(float);
+  float *part[kC], *hold[kC];
+  bf16 *out[kC];
+  uint32_t *err[kC], *sent[kC];
+  std::vector<ze_ipc_mem_handle_t> ipc;
+  std::vector<void *> mem;
+  k::WireQuad wq;
+  wq.cards = kC;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto zeroed = [&](size_t bytes) {
+      mem.push_back(f.alloc(c, bytes));
+      q.memset(mem.back(), 0, bytes).wait();
+      return mem.back();
+    };
+    part[c] = static_cast<float *>(zeroed(row_bytes));
+    out[c] = static_cast<bf16 *>(zeroed(row_bytes / 2));
+    hold[c] = static_cast<float *>(zeroed(2 * row_bytes));
+    sent[c] = static_cast<uint32_t *>(zeroed(k::kOctDmaFlagBytes));
+    err[c] = static_cast<uint32_t *>(zeroed(4096));
+    wq.dma.buf[c] = static_cast<float *>(zeroed(k::oct_dma_buf_elems(kNMax) * sizeof(float)));
+    wq.inbox[c] = static_cast<uint32_t *>(zeroed(inbox_bytes));
+    for (int o = c & ~3; o < (c & ~3) + 4; ++o)
+      if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), wq.inbox[c], inbox_bytes) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_oct_rows: zeContextMakeMemoryResident failed");
+    if (zeMemGetIpcHandle(f.ze_context(), wq.inbox[c], &ipc.emplace_back()) != ZE_RESULT_SUCCESS)
+      throw std::runtime_error("test_oct_rows: zeMemGetIpcHandle failed");
+    k::pair_wire_init(q, kNMax, wq.inbox[c], kC).wait();
+    wq.dma.flags[c] = static_cast<uint32_t *>(f.alloc_host(c, k::kOctDmaFlagBytes));
+    std::memset(wq.dma.flags[c], 0, k::kOctDmaFlagBytes);
+    mem.push_back(wq.dma.flags[c]);
+  }
+  for (int c = 0; c < kC; ++c) {  // map the other socket's DMA buffers while the queues are idle
+    void *line = f.alloc(c, 64);
+    f.compute(c).memcpy(line, wq.dma.buf[c ^ 4], 64).wait();
+    f.compute(c).memcpy(wq.dma.buf[c ^ 4], line, 64).wait();
+    f.release(line);
+  }
+  const auto wire_of = [&](int c, int n) {
+    k::PairWire w;
+    w.error = err[c], w.wait_cycles = 2800000000ull;
+    w.quad = wq, w.quad.card = c;
+    w.quad.dma.n_max = n, w.quad.dma.hold = hold[c], w.quad.dma.sent = sent[c];
+    return w;
+  };
+  int warm = 0;
+  for (int c = 0; c < kC; ++c) warm += k::prewarm_quad_ce(f.compute(c), wire_of(c, kNMax).quad);
+  expect(warm == kC, "prewarm_quad_ce: " + std::to_string(warm) + " of 8 cards have the copy-engine path");
+
+  std::mt19937 rng(1919);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  int parity = 0;
+  for (const int n : {5120, 4096}) {
+    for (int c = 0; c < kC; ++c) k::pair_wire_init(f.compute(c), kNMax, wq.inbox[c], kC).wait();
+    for (const int rows : {9, 16, 24, 32, 33, 48, 51, 52, 64}) {
+      size_t differ = 0, over = 0;
+      for (int call = 0; call < kCalls; ++call) {
+        std::vector<float> h[kC];
+        for (int c = 0; c < kC; ++c) {
+          h[c].resize(size_t(rows) * n);
+          for (auto &v : h[c]) v = nd(rng) * (call + 1);
+          f.compute(c).memcpy(part[c], h[c].data(), h[c].size() * sizeof(float)).wait();
+        }
+        for (int c = 0; c < kC; ++c) {
+          const k::PairWire w = wire_of(c, n);
+          k::pair_reduce(f.compute(c), rows, n, part[c], &w, parity, out[c]);
+        }
+        parity ^= 1;
+        std::vector<uint16_t> got[kC];
+        for (int c = 0; c < kC; ++c) {
+          got[c].resize(size_t(rows) * n);
+          f.compute(c).memcpy(got[c].data(), out[c], got[c].size() * 2).wait();
+        }
+        for (int r = 0; r < rows; ++r) {
+          float s[2] = {0.f, 0.f}, top[2] = {0.f, 0.f};
+          const auto sums = [&](int e) {
+            for (int k0 = 0; k0 < 2; ++k0) {
+              const size_t at = size_t(r) * n + e;
+              s[k0] = (h[4 * k0][at] + h[4 * k0 + 1][at]) + (h[4 * k0 + 2][at] + h[4 * k0 + 3][at]);
+            }
+          };
+          for (int e = 0; e < n; ++e) sums(e), top[0] = std::max(top[0], std::fabs(s[0])), top[1] = std::max(top[1], std::fabs(s[1]));
+          const float lim = (top[0] + top[1]) / 100.f;  // half an int8 step per socket and the bf16 roundings
+          for (int e = 0; e < n; ++e) {
+            sums(e);
+            const size_t at = size_t(r) * n + e;
+            over += !(std::fabs(k::bf16_value(got[0][at]) - (s[0] + s[1])) <= lim);
+            for (int c = 1; c < kC; ++c) differ += got[c][at] != got[0][at];
+          }
+        }
+      }
+      uint32_t e = 0;
+      for (int c = 0; c < kC; ++c) {
+        uint32_t x = 0;
+        f.compute(c).memcpy(&x, err[c], 4).wait();
+        e |= x;
+      }
+      expect(differ == 0 && over == 0 && e == 0, "pair_reduce eight cards, n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " +
+                                                     std::to_string(kCalls) + " calls: every card equal, near the fp32 sum" +
+                                                     (differ ? " (cards disagree in " + std::to_string(differ) + ")" : "") +
+                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e ? " TIMEOUT" : ""));
+    }
+  }
+  f.drain();
+  for (const auto &hnd : ipc) (void)zeMemPutIpcHandle(f.ze_context(), hnd);
+  for (void *p : mem) f.release(p);
+}
+
 int main() {
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric f(loader, {0, 1}, false);
@@ -1212,6 +1374,8 @@ int main() {
   if (loader.size() >= 4) test_mhc_mpk(loader, 4);
   if (loader.size() >= 8) test_mhc_mpk(loader, 8);
   else std::printf("[SKIP] eight-card pair_reduce_mhc_post_pre: %zu card(s) visible\n", loader.size());
+  if (loader.size() >= 4) test_index_gather(loader, 4);
+  if (loader.size() >= 8) test_index_gather(loader, 8), test_oct_rows(loader);  // last: it prewarms the copy engines
   if (loader.size() < 4) std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;

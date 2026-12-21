@@ -177,6 +177,13 @@ sycl::event pair_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const floa
                                      sycl::ext::oneapi::bfloat16 *res, const MhcWeights &w, const MhcScratch &sc,
                                      const float *norm_w, sycl::ext::oneapi::bfloat16 *x, MhcMix *mix,
                                      const MhcMix *prev = nullptr);
+// Set up the copy-engine path of one inbox set for one card: peer residency, IPC exports and copy probes. Call it in a
+// serial loop over every card, with that card's compute queue, after the inboxes are initialized and while all queues
+// are idle. The first call sets up all four cards of the socket. On eight cards, each call also makes the card's copy
+// queue and copies 64 bytes from its dma.buf to dma.buf[card ^ 4], so call it before the first exchange. After the first
+// call on a context, an inbox set of that context that has no prewarm uses the shader path. False: this set has no
+// copy-engine path inside the socket.
+bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad);
 // The exchange pair_reduce runs on a wire (row_sum.hpp).
 inline SumWire sum_wire(const PairWire *w) {
   if (!w) return SumWire::none;
