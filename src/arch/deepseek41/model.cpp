@@ -260,7 +260,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   if (opt.pp2_tp4) {
     if (nc_ != pp2::ranks || opt.layers || opt.exchange.on || opt.host_attention || !opt.dump_dir.empty())
       throw std::invalid_argument("deepseek41 PP2 requires two TP4 groups, full device attention, no exchange or dumps");
-    pp2::select_stage(cfg_, encoder ? 0 : 1);
+    pp2::select_stage(cfg_, encoder ? 0 : 1, pp_ ? pp_->handoff[0].split_layer() : pp2::active_split_layer());
   }
   const int full_layers = cfg_.layers;
   if (opt.layers > 0) cfg_ = cfg_.truncated(opt.layers);
@@ -348,7 +348,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   if (!opt.host_attention && cap_ >= kCsaTierPageRows) {
     int owned_r2 = 0, owned_r1 = 0;
     for (int l : cfg_.kv_sources) {
-      if (!cfg_.owns(l)) continue;
+      if (!cfg_.needs_kv_cache(l)) continue;
       if (cfg_.ratios[static_cast<size_t>(l)] > 1) ++owned_r2;
       else ++owned_r1;
     }
@@ -365,7 +365,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   }
   int max_rows_all = k::kCsaPage;  // the most compressed rows of any kv source
   for (int l : cfg_.kv_sources) {
-    if (!cfg_.owns(l)) continue;
+    if (!cfg_.needs_kv_cache(l)) continue;
     const int ratio = cfg_.ratios[static_cast<size_t>(l)];
     const int64_t rows = tier_budget.tiering
                              ? static_cast<int64_t>(ratio > 1 ? tier_budget.slot_pages_r2 : tier_budget.slot_pages_r1) * k::kCsaPage
@@ -445,7 +445,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
         q.memcpy(K.pages, ident.data(), ident.size() * 4).wait();
       }
       for (int l : cfg_.kv_sources) {
-        if (!cfg_.owns(l)) continue;
+        if (!cfg_.needs_kv_cache(l)) continue;
         const int ratio = cfg_.ratios[static_cast<size_t>(l)];
         const int64_t rows = tier_budget.tiering
                                  ? static_cast<int64_t>(ratio > 1 ? tier_budget.slot_pages_r2 : tier_budget.slot_pages_r1) * k::kCsaPage
@@ -473,7 +473,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
         if (opt.tree) K.tree_x[static_cast<size_t>(l)] = static_cast<bf16 *>(dev(R * H * 2));
       }
       for (int l : cfg_.index_sources) {
-        if (!cfg_.owns(l)) continue;
+        if (!cfg_.needs_index_sel(l)) continue;
         k::CsaSel &sl = K.sel[static_cast<size_t>(l)];
         sl.ids = static_cast<int32_t *>(dev(R * cs.top_k * 4));
         sl.n = static_cast<int32_t *>(dev(R * 4));
@@ -693,7 +693,8 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       pp_->encoder.release_group();
       ls_.prompt_group = "PP2 pipelined steps";
     }
-    std::fprintf(stderr, "deepseek41 PP2: cards 4-7 layers 20-39, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
+    std::fprintf(stderr, "deepseek41 PP2: cards 4-7 layers %d-%d, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
+                 cfg_.first_layer, cfg_.layer_end() - 1,
                  static_cast<unsigned long long>(ls_.dense_bytes[0]), static_cast<long long>(ls_.hot_bytes[0]),
                  static_cast<unsigned long long>(ls_.slot_bytes), static_cast<long long>(ls_.cold_experts));
   }
@@ -1114,6 +1115,77 @@ void Model::accept_tree_path(int slot, const int *path, int n) {
   const int64_t p0 = native_tree_pos0_;
   if (pp_) pp_->encoder.commit_native_tree_stage(slot, p0, path, n);
   commit_native_tree_stage(slot, p0, path, n);
+  if (pp_ && pp_->handoff[0].split_layer() > pp2::split) {
+    const auto cross = pp2::cross_stage_csa(cfg_, pp_->handoff[0].split_layer());
+    if (!cross.kv_sources.empty()) {
+      auto resolve_page = [&](Model &m, int l, int lp, int32_t &lat_pp, int32_t &ik_pp) {
+        if (m.kv_tier_ && m.kv_tier_->enabled()) {
+          if (const auto *tsrc = m.kv_tier_->tier().find_source(l)) {
+            lat_pp = tsrc->table.lat_phys_at(slot, lp);
+            ik_pp = tsrc->table.ik_phys_at(slot, lp);
+            return;
+          }
+        }
+        const k::CsaKv &kv0 = m.cards_[0]->kv[static_cast<size_t>(l)];
+        const int sp = kv0.slot_pages > 0 ? kv0.slot_pages : (kv0.max_rows / k::kCsaPage);
+        const int idx = slot * sp + lp;
+        int32_t pp = static_cast<int32_t>(idx);
+        if (m.prefix_) {
+          m.fab_.compute(0).memcpy(&pp, kv0.pages + idx, sizeof(int32_t)).wait_and_throw();
+        }
+        lat_pp = pp;
+        ik_pp = pp;
+      };
+      const size_t lat_row_bytes = k::csa_row_payload_bytes(kv_fmt_);
+      const size_t lat_s_elems = k::csa_row_scale_elems(kv_fmt_);
+      const size_t ik_row_elems = k::kCsaIdxDim;
+      std::array<std::vector<pp2::Handoff::KvCopyRun>, pp2::ranks> runs;
+      for (const int l : cross.kv_sources) {
+        int done = 0;
+        while (done < n) {
+          const int64_t r = p0 + done;
+          const int lp = static_cast<int>(r / k::kCsaPage);
+          const int off = static_cast<int>(r % k::kCsaPage);
+          const int run = std::min(n - done, k::kCsaPage - off);
+          int32_t s_lat_pp = -1, s_ik_pp = -1, d_lat_pp = -1, d_ik_pp = -1;
+          resolve_page(pp_->encoder, l, lp, s_lat_pp, s_ik_pp);
+          resolve_page(*this, l, lp, d_lat_pp, d_ik_pp);
+          const size_t rows = static_cast<size_t>(run);
+          for (int c = 0; c < pp2::ranks; ++c) {
+            const k::CsaKv &src_kv = pp_->encoder.cards_[static_cast<size_t>(c)]->kv[static_cast<size_t>(l)];
+            const k::CsaKv &dst_kv = cards_[static_cast<size_t>(c)]->kv[static_cast<size_t>(l)];
+            pp2::Handoff::KvCopyRun cr{};
+            if (s_lat_pp >= 0 && d_lat_pp >= 0) {
+              const size_t s_row = static_cast<size_t>(s_lat_pp) * k::kCsaPage + static_cast<size_t>(off);
+              const size_t d_row = static_cast<size_t>(d_lat_pp) * k::kCsaPage + static_cast<size_t>(off);
+              if (kv_fmt_ == k::CsaKvFmt::bf16) {
+                cr.src_lat = src_kv.lat + s_row * k::kCsaLat;
+                cr.dst_lat = dst_kv.lat + d_row * k::kCsaLat;
+                cr.lat_bytes = rows * lat_row_bytes;
+              } else {
+                cr.src_lat = src_kv.lat_q + s_row * lat_row_bytes;
+                cr.dst_lat = dst_kv.lat_q + d_row * lat_row_bytes;
+                cr.lat_bytes = rows * lat_row_bytes;
+                cr.src_sc = src_kv.lat_s + s_row * lat_s_elems;
+                cr.dst_sc = dst_kv.lat_s + d_row * lat_s_elems;
+                cr.sc_bytes = rows * lat_s_elems * 2;
+              }
+            }
+            if (s_ik_pp >= 0 && d_ik_pp >= 0) {
+              const size_t s_row = static_cast<size_t>(s_ik_pp) * k::kCsaPage + static_cast<size_t>(off);
+              const size_t d_row = static_cast<size_t>(d_ik_pp) * k::kCsaPage + static_cast<size_t>(off);
+              cr.src_ik = src_kv.ik + s_row * ik_row_elems;
+              cr.dst_ik = dst_kv.ik + d_row * ik_row_elems;
+              cr.ik_bytes = rows * ik_row_elems * 2;
+            }
+            runs[static_cast<size_t>(c)].push_back(cr);
+          }
+          done += run;
+        }
+      }
+      pp_->handoff[0].copy_kv_runs(runs);
+    }
+  }
   if (head_->spark) {
     for (int j = 1; j < n; ++j) head_->spark->accept_leaf(slot, static_cast<int>(p0 + path[j]), static_cast<int>(p0 + j));
     if (head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);

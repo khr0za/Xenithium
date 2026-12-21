@@ -69,7 +69,7 @@ class CsaKvTierRuntime {
         numa_replicas_(csa_tier_numa_replicas(nc)) {
     std::vector<int> owned_kv;
     for (int l : cfg_.kv_sources) {
-      if (cfg_.owns(l)) owned_kv.push_back(l);
+      if (cfg_.needs_kv_cache(l)) owned_kv.push_back(l);
     }
     if (owned_kv.empty()) return;
 

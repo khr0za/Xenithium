@@ -1521,7 +1521,7 @@ void Model::setup_group(const l0::Loader &loader) {
   const size_t W = sets_->mhc.shape.width(), Rcap = static_cast<size_t>(std::max(cap, k::kStepRows32));
   size_t sel_bytes = 0;  // one chunk's selections
   for (int l : cfg_.index_sources)
-    if (cfg_.owns(l)) sel_bytes += Rcap * (cs.top_k + 1) * 4 + (l == cs.cand_src ? Rcap * (cs.cand_blocks + 1) * 4 : 0);
+    if (cfg_.needs_index_sel(l)) sel_bytes += Rcap * (cs.top_k + 1) * 4 + (l == cs.cand_src ? Rcap * (cs.cand_blocks + 1) * 4 : 0);
   const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix);
   const size_t per_chunk = k::kSegRec * 4 + sel_bytes + 64 * 8;  // + the allocations' rounding
   size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_DS_PROMPT_GROUP_MIB", 512))) << 20;
@@ -1696,7 +1696,7 @@ void Model::setup_group(const l0::Loader &loader) {
       return start;
     };
     for (int l : cfg_.index_sources) {
-      if (!cfg_.owns(l)) continue;
+      if (!cfg_.needs_index_sel(l)) continue;
       k::CsaSel &sl = batch_state.sel_layer[c][static_cast<size_t>(l)];
       sl.ids = take(NC * cs.top_k);
       sl.n = take(NC);

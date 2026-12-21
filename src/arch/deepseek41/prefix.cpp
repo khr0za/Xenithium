@@ -147,7 +147,7 @@ struct Model::PrefixCache {
     };
     size_t total = 0;
     for (int l : cfg.kv_sources) {
-      if (!cfg.owns(l)) continue;
+      if (!cfg.needs_kv_cache(l)) continue;
       total += static_cast<size_t>(pages_for_layer(l)) * (lat_pg_bytes + lat_s_bytes + ik_pg_bytes);
     }
     if (bytes != total) throw std::logic_error("deepseek41 prefix: RAM KV payload size mismatch");
@@ -155,7 +155,7 @@ struct Model::PrefixCache {
       // Write cold lat pages once directly into NUMA-local pinned DDR4 shadows (0 PCIe H2D for cold lat).
       size_t off_cold = 0;
       for (int l : cfg.kv_sources) {
-        if (!cfg.owns(l)) continue;
+        if (!cfg.needs_kv_cache(l)) continue;
         const int np = pages_for_layer(l);
         for (int p = 0; p < np; ++p) {
           const uint8_t *lat_ptr = src + off_cold;
@@ -170,7 +170,7 @@ struct Model::PrefixCache {
       Card &K = *cards[static_cast<size_t>(c)];
       size_t off = 0;
       for (int l : cfg.kv_sources) {
-        if (!cfg.owns(l)) continue;
+        if (!cfg.needs_kv_cache(l)) continue;
         k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
         const auto *tsrc = tiered ? tier->tier().find_source(l) : nullptr;
         const int np = pages_for_layer(l);
@@ -214,7 +214,7 @@ void Model::enable_prefix_cache(double host_gib) {
   if (host_gib <= 0.0 || hattn_) return;
   bool has_r2 = false, has_r1 = false;
   for (int l : cfg_.kv_sources) {
-    if (!cfg_.owns(l)) continue;
+    if (!cfg_.needs_kv_cache(l)) continue;
     if (cfg_.ratios[static_cast<size_t>(l)] > 1) has_r2 = true;
     else has_r1 = true;
   }
@@ -260,7 +260,7 @@ void Model::enable_prefix_cache(double host_gib) {
         if (!tbl.empty()) q.memcpy(pc->pages_r1[static_cast<size_t>(c)], pc->pin_r1, tbl.size() * 4);
       }
       for (int l : cfg_.kv_sources) {
-        if (!cfg_.owns(l)) continue;
+        if (!cfg_.needs_kv_cache(l)) continue;
         K.kv[static_cast<size_t>(l)].pages = cfg_.ratios[static_cast<size_t>(l)] > 1 ? pc->pages_r2[static_cast<size_t>(c)]
                                                                                      : pc->pages_r1[static_cast<size_t>(c)];
       }
@@ -381,7 +381,7 @@ void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t>
 
   size_t total = 0;
   for (int l : cfg_.kv_sources) {
-    if (!cfg_.owns(l)) continue;
+    if (!cfg_.needs_kv_cache(l)) continue;
     total += static_cast<size_t>(pages_for_layer(l)) * (lat_pg_bytes + lat_s_bytes + ik_pg_bytes);
   }
   buf.resize(total);
@@ -389,7 +389,7 @@ void Model::prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t>
   const Card &K = *cards_[0];
   size_t off = 0;
   for (int l : cfg_.kv_sources) {
-    if (!cfg_.owns(l)) continue;
+    if (!cfg_.needs_kv_cache(l)) continue;
     const k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
     const auto *tsrc = tiered ? prefix_->tier->tier().find_source(l) : nullptr;
     const int np = pages_for_layer(l);
@@ -601,7 +601,7 @@ void Model::snap_fork(int dst, int src, int id) {
       auto &q = fab_.compute(static_cast<size_t>(c));
       Card &K = *cards_[static_cast<size_t>(c)];
       for (int l : cfg_.kv_sources) {
-        if (!cfg_.owns(l)) continue;
+        if (!cfg_.needs_kv_cache(l)) continue;
         const k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
         const size_t n = static_cast<size_t>(rec.pos / cfg_.ratios[static_cast<size_t>(l)]);
         if (n == 0) continue;
