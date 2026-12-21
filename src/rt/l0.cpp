@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 namespace xenithium::l0 {
 namespace {
@@ -23,6 +24,50 @@ std::string trim(const char *s) {
   std::string str(s ? s : "");
   while (!str.empty() && str.back() == '\0') str.pop_back();
   return str;
+}
+
+struct ImmEvent {
+  ze_event_pool_handle_t pool = nullptr;
+  ze_event_handle_t event = nullptr;
+};
+
+struct ImmEventTable {
+  std::mutex mu;
+  std::unordered_map<ze_command_list_handle_t, ImmEvent> map;
+};
+
+ImmEventTable &imm_events() {
+  static auto *table = new ImmEventTable();
+  return *table;
+}
+
+void register_imm_event(ze_command_list_handle_t list, ze_event_pool_handle_t pool, ze_event_handle_t ev) {
+  auto &t = imm_events();
+  std::lock_guard<std::mutex> lk(t.mu);
+  t.map[list] = ImmEvent{pool, ev};
+}
+
+ze_event_handle_t lookup_imm_event(ze_command_list_handle_t list) {
+  if (!list) return nullptr;
+  auto &t = imm_events();
+  std::lock_guard<std::mutex> lk(t.mu);
+  const auto it = t.map.find(list);
+  return it != t.map.end() ? it->second.event : nullptr;
+}
+
+void destroy_imm_event(ze_command_list_handle_t list) {
+  if (!list) return;
+  ImmEvent entry{};
+  {
+    auto &t = imm_events();
+    std::lock_guard<std::mutex> lk(t.mu);
+    const auto it = t.map.find(list);
+    if (it == t.map.end()) return;
+    entry = it->second;
+    t.map.erase(it);
+  }
+  if (entry.event) (void)zeEventDestroy(entry.event);
+  if (entry.pool) (void)zeEventPoolDestroy(entry.pool);
 }
 
 }  // namespace
@@ -259,19 +304,42 @@ uint64_t Context::alloc_size(void *ptr, ze_memory_type_t *type) const {
 
 Queue::Queue(ze_context_handle_t ctx, ze_device_handle_t dev, uint32_t ordinal, const char *label)
     : ordinal_(ordinal), label_(label) {
+  // In-order asynchronous immediate command list: bypasses per-copy Reset/Close/Execute ioctls.
   ze_command_queue_desc_t qdesc{};
   qdesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
   qdesc.ordinal = ordinal;
   qdesc.index = 0;
-  qdesc.flags = ZE_COMMAND_QUEUE_FLAG_EXPLICIT_ONLY;  // we append + submit ourselves
+  qdesc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
   qdesc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
   qdesc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
-  check(zeCommandQueueCreate(ctx, dev, &qdesc, &queue_), "zeCommandQueueCreate");
+  check(zeCommandListCreateImmediate(ctx, dev, &qdesc, &list_), "zeCommandListCreateImmediate");
 
-  ze_command_list_desc_t ldesc{};
-  ldesc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
-  ldesc.commandQueueGroupOrdinal = ordinal;
-  check(zeCommandListCreate(ctx, dev, &ldesc, &list_), "zeCommandListCreate");
+  ze_event_pool_desc_t pdesc{};
+  pdesc.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+  pdesc.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+  pdesc.count = 1;
+  ze_event_pool_handle_t pool = nullptr;
+  const ze_result_t prc = zeEventPoolCreate(ctx, &pdesc, 1, &dev, &pool);
+  if (prc != ZE_RESULT_SUCCESS) {
+    (void)zeCommandListDestroy(list_);
+    list_ = nullptr;
+    throw_error(prc, "zeEventPoolCreate");
+  }
+
+  ze_event_desc_t edesc{};
+  edesc.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+  edesc.index = 0;
+  edesc.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+  edesc.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+  ze_event_handle_t ev = nullptr;
+  const ze_result_t erc = zeEventCreate(pool, &edesc, &ev);
+  if (erc != ZE_RESULT_SUCCESS) {
+    (void)zeEventPoolDestroy(pool);
+    (void)zeCommandListDestroy(list_);
+    list_ = nullptr;
+    throw_error(erc, "zeEventCreate");
+  }
+  register_imm_event(list_, pool, ev);
 }
 
 Queue::Queue(Queue &&other) noexcept
@@ -283,10 +351,13 @@ Queue::Queue(Queue &&other) noexcept
 
 Queue &Queue::operator=(Queue &&other) noexcept {
   if (this != &other) {
-    // Same order as the destructor: the list before the queue that executes it.
-    if (pending_ && queue_) zeCommandQueueSynchronize(queue_, UINT64_MAX);
-    if (list_) zeCommandListDestroy(list_);
-    if (queue_) zeCommandQueueDestroy(queue_);
+    if (pending_ && list_) {
+      if (const ze_event_handle_t ev = lookup_imm_event(list_)) (void)zeEventHostSynchronize(ev, UINT64_MAX);
+    }
+    const ze_command_list_handle_t old_list = list_;
+    if (list_) (void)zeCommandListDestroy(list_);
+    destroy_imm_event(old_list);
+    if (queue_) (void)zeCommandQueueDestroy(queue_);
     queue_ = other.queue_;
     list_ = other.list_;
     ordinal_ = other.ordinal_;
@@ -300,68 +371,82 @@ Queue &Queue::operator=(Queue &&other) noexcept {
 }
 
 Queue::~Queue() {
-  if (pending_ && queue_) zeCommandQueueSynchronize(queue_, UINT64_MAX);
-  if (list_) zeCommandListDestroy(list_);
-  if (queue_) zeCommandQueueDestroy(queue_);
+  if (pending_ && list_) {
+    if (const ze_event_handle_t ev = lookup_imm_event(list_)) (void)zeEventHostSynchronize(ev, UINT64_MAX);
+  }
+  const ze_command_list_handle_t old_list = list_;
+  if (list_) (void)zeCommandListDestroy(list_);
+  destroy_imm_event(old_list);
+  if (queue_) (void)zeCommandQueueDestroy(queue_);
 }
 
-// The queue owns ONE command list: resetting it while a previous non-blocking submit still
-// runs drops that work. Every reset therefore first waits for the last submit; batches go
-// through copy_batch.
 void Queue::settle() {
   if (pending_) {
-    check(zeCommandQueueSynchronize(queue_, UINT64_MAX), "zeCommandQueueSynchronize");
+    const ze_event_handle_t ev = lookup_imm_event(list_);
+    if (ev) {
+      check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+      check(zeEventHostReset(ev), "zeEventHostReset");
+    }
     pending_ = false;
   }
 }
 
 bool Queue::done() {
   if (!pending_) return true;
-  const ze_result_t r = zeCommandQueueSynchronize(queue_, 0);
+  const ze_event_handle_t ev = lookup_imm_event(list_);
+  if (!ev) {
+    pending_ = false;
+    return true;
+  }
+  const ze_result_t r = zeEventQueryStatus(ev);
   if (r == ZE_RESULT_NOT_READY) return false;
-  check(r, "zeCommandQueueSynchronize");
+  check(r, "zeEventQueryStatus");
+  check(zeEventHostReset(ev), "zeEventHostReset");
   pending_ = false;
   return true;
 }
 
 void Queue::submit(bool blocking) {
-  check(zeCommandListClose(list_), "zeCommandListClose");
-  check(zeCommandQueueExecuteCommandLists(queue_, 1, &list_, nullptr), "zeCommandQueueExecuteCommandLists");
   pending_ = true;
   if (blocking) settle();
 }
 
 void Queue::copy_batch(const std::vector<CopyOp> &ops, bool blocking) {
   settle();
-  check(zeCommandListReset(list_), "zeCommandListReset");
-  for (const auto &op : ops)
-    check(zeCommandListAppendMemoryCopy(list_, op.dst, op.src, op.bytes, nullptr, 0, nullptr), "zeCommandListAppendMemoryCopy");
+  if (ops.empty()) return;
+  const ze_event_handle_t ev = lookup_imm_event(list_);
+  for (size_t i = 0; i < ops.size(); ++i) {
+    const auto &op = ops[i];
+    const ze_event_handle_t sig = (i + 1 == ops.size()) ? ev : nullptr;
+    check(zeCommandListAppendMemoryCopy(list_, op.dst, op.src, op.bytes, sig, 0, nullptr), "zeCommandListAppendMemoryCopy");
+  }
   submit(blocking);
 }
 
 void Queue::copy(void *dst, const void *src, size_t bytes, bool blocking) {
   settle();
-  check(zeCommandListReset(list_), "zeCommandListReset");
-  check(zeCommandListAppendMemoryCopy(list_, dst, src, bytes, nullptr, 0, nullptr),
-        "zeCommandListAppendMemoryCopy");
+  if (bytes == 0) return;
+  const ze_event_handle_t ev = lookup_imm_event(list_);
+  check(zeCommandListAppendMemoryCopy(list_, dst, src, bytes, ev, 0, nullptr), "zeCommandListAppendMemoryCopy");
   submit(blocking);
 }
 
 void Queue::copy_many(void *dst, const void *src, size_t bytes, int count, bool blocking) {
   settle();
-  check(zeCommandListReset(list_), "zeCommandListReset");
+  if (count <= 0 || bytes == 0) return;
+  const ze_event_handle_t ev = lookup_imm_event(list_);
   for (int i = 0; i < count; ++i) {
-    check(zeCommandListAppendMemoryCopy(list_, dst, src, bytes, nullptr, 0, nullptr),
-          "zeCommandListAppendMemoryCopy");
+    const ze_event_handle_t sig = (i + 1 == count) ? ev : nullptr;
+    check(zeCommandListAppendMemoryCopy(list_, dst, src, bytes, sig, 0, nullptr), "zeCommandListAppendMemoryCopy");
   }
   submit(blocking);
 }
 
 void Queue::fill(void *dst, uint8_t value, size_t bytes, bool blocking) {
   settle();
-  check(zeCommandListReset(list_), "zeCommandListReset");
-  check(zeCommandListAppendMemoryFill(list_, dst, &value, 1, bytes, nullptr, 0, nullptr),
-        "zeCommandListAppendMemoryFill");
+  if (bytes == 0) return;
+  const ze_event_handle_t ev = lookup_imm_event(list_);
+  check(zeCommandListAppendMemoryFill(list_, dst, &value, 1, bytes, ev, 0, nullptr), "zeCommandListAppendMemoryFill");
   submit(blocking);
 }
 
@@ -463,4 +548,4 @@ VramState vram_state(const DeviceInfo &card) {
   return out;
 }
 
-}  // namespace xenithium:l0
+}  // namespace xenithium::l0

@@ -429,6 +429,26 @@ sycl::queue *cached_pack_queue(const sycl::context &sctx, const sycl::device &sd
 
 bool cache_enabled() { return g_cache; }
 
+bool has_32_xe_cores(sycl::queue &q) {
+  if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero) return false;
+  const auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+  static std::mutex mu;
+  static std::unordered_map<ze_device_handle_t, bool> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  const auto it = cache.find(zdev);
+  if (it != cache.end()) return it->second;
+  ze_device_properties_t props{};
+  props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+  bool ok = false;
+  if (zeDeviceGetProperties(zdev, &props) == ZE_RESULT_SUCCESS) {
+    const uint64_t xe_cores = static_cast<uint64_t>(props.numSlices) * props.numSubslicesPerSlice;
+    const uint64_t threads_per_core = static_cast<uint64_t>(props.numEUsPerSubslice) * props.numThreadsPerEU;
+    ok = xe_cores >= 32 && threads_per_core >= 32;
+  }
+  cache.emplace(zdev, ok);
+  return ok;
+}
+
 const bf16 *cached_fn_vnni(sycl::queue &q, int K, const bf16 *fn) {
   if (!fn || K <= 0 || (K % kChunk) != 0) return nullptr;
   if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero) return nullptr;

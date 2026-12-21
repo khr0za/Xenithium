@@ -29,15 +29,32 @@ constexpr float row_scale(float amax) { return amax > 0.f ? amax * (1.f / 127.f)
 // A peer may already have sent the next parity. Counts wrap together.
 constexpr bool ready(uint32_t got, uint32_t want) { return static_cast<int32_t>(got - want) >= 0; }
 
-// Disjoint cache-line offsets inside kOctDmaFlagBytes (256 B = 64 uint32_t words) for 2-slice DMA.
-inline constexpr size_t kSlice0FlagOff = 0;   // host flag line 0 (64 B aligned)
-inline constexpr size_t kSlice1FlagOff = 16;  // host flag line 1 (64 B aligned)
-inline constexpr size_t kSlice0EpochOff = 0;  // device sent line 0 (64 B aligned)
-inline constexpr size_t kSlice0ClaimOff = 16; // device sent line 1, word 0
-inline constexpr size_t kSlice0DoneOff = 32;  // device sent line 2, word 0
-inline constexpr size_t kSlice1EpochOff = 48; // device sent line 3 (64 B aligned)
-inline constexpr size_t kSlice1ClaimOff = 20; // device sent line 1, word 4
-inline constexpr size_t kSlice1DoneOff = 36;  // device sent line 2, word 4
+// Disjoint offsets inside kOctDmaFlagBytes (256 B = 64 uint32_t words) for up to 4 overlapped slices.
+// Host flags: 4 disjoint 64-byte cache lines (0, 16, 32, 48).
+// Device sent: slice 0 epoch at line 0 (0..15, 64 B aligned for 1-slice compat); claims at line 1 (16,20,24,28);
+// dones at line 2 (32,36,40,44); slices 1..3 epochs at line 3 (48, 52, 56; 16 B aligned).
+inline constexpr int kMaxDmaSlices = 4;
+inline constexpr size_t kSlice0FlagOff = 0;
+inline constexpr size_t kSlice1FlagOff = 16;
+inline constexpr size_t kSlice2FlagOff = 32;
+inline constexpr size_t kSlice3FlagOff = 48;
+inline constexpr size_t kSlice0EpochOff = 0;
+inline constexpr size_t kSlice0ClaimOff = 16;
+inline constexpr size_t kSlice0DoneOff = 32;
+inline constexpr size_t kSlice1EpochOff = 48;
+inline constexpr size_t kSlice1ClaimOff = 20;
+inline constexpr size_t kSlice1DoneOff = 36;
+inline constexpr size_t kSlice2EpochOff = 52;
+inline constexpr size_t kSlice2ClaimOff = 24;
+inline constexpr size_t kSlice2DoneOff = 40;
+inline constexpr size_t kSlice3EpochOff = 56;
+inline constexpr size_t kSlice3ClaimOff = 28;
+inline constexpr size_t kSlice3DoneOff = 44;
+
+inline constexpr size_t slice_flag_off(int s) { return static_cast<size_t>(s) * 16; }
+inline constexpr size_t slice_epoch_off(int s) { return s == 0 ? 0u : 48u + static_cast<size_t>(s - 1) * 4; }
+inline constexpr size_t slice_claim_off(int s) { return 16u + static_cast<size_t>(s) * 4; }
+inline constexpr size_t slice_done_off(int s) { return 32u + static_cast<size_t>(s) * 4; }
 
 struct Plan {
   int rows, n, n_max, parity;
@@ -61,13 +78,30 @@ struct Plan {
     return width % 128 == 0 ? 128 : 64;
   }
   bool split_rs() const { return rs && elements() / mail::kMailMsgWords > mail::kQuadSplitItems; }
-  // 2-slice overlapped INT8 RS+AG DMA engages on folded eager prefill (tokens >= 4, n > token_width).
-  bool two_slice() const { return rs && format == Format::i8 && split_rs() && n > token_width && tokens() >= 4; }
+  // Multi-stripe overlapped RS+AG Copy-Engine DMA (2 or 4 slices) for all formats (lossless BF16/FP32 and INT8).
+  int slice_tok0(int s, int nslices) const { return tokens() * s / nslices; }
+  int slice_ntok(int s, int nslices) const { return slice_tok0(s + 1, nslices) - slice_tok0(s, nslices); }
+  size_t slice_stride(int nslices) const { return slot() / static_cast<size_t>(nslices); }
+  size_t slice_elements(int slice_tokens) const { return static_cast<size_t>(slice_tokens) * width(); }
+  size_t slice_bytes(int slice_tokens) const {
+    if (format == Format::i8) return slice_elements(slice_tokens) + static_cast<size_t>(slice_tokens) * sizeof(float);
+    return slice_elements(slice_tokens) * (format == Format::bf16 ? sizeof(uint16_t) : sizeof(float));
+  }
+  size_t slice_add_groups(int slice_tokens) const { return (slice_elements(slice_tokens) / add_cols() + add_wg() - 1) / add_wg(); }
+  int dma_slices() const {
+    if (!rs || !split_rs() || n <= token_width || tokens() < 4) return 1;
+    const int ns = (tokens() >= 128 || (format != Format::i8 && tokens() >= 64)) ? 4 : 2;
+    const size_t stride_bytes = slice_stride(ns) * sizeof(float);
+    if ((stride_bytes % 4096) != 0) return 1;
+    for (int s = 0; s < ns; ++s) {
+      const int nt = slice_ntok(s, ns);
+      if (nt < 1 || slice_bytes(nt) > stride_bytes) return 1;
+    }
+    return ns;
+  }
+  bool two_slice() const { return dma_slices() >= 2; }
   int slice_mid() const { return tokens() / 2; }
   size_t slice1_offset() const { return slot() / 2; }
-  size_t slice_elements(int slice_tokens) const { return static_cast<size_t>(slice_tokens) * width(); }
-  size_t slice_bytes(int slice_tokens) const { return slice_elements(slice_tokens) + static_cast<size_t>(slice_tokens) * sizeof(float); }
-  size_t slice_add_groups(int slice_tokens) const { return (slice_elements(slice_tokens) / add_cols() + add_wg() - 1) / add_wg(); }
   size_t add_wg() const { return rows == 1 ? 16 : 4; }
   size_t add_groups() const { return (elements() / add_cols() + add_wg() - 1) / add_wg(); }
   size_t bytes() const {
@@ -103,11 +137,13 @@ inline const Policy &policy() {
   return p;
 }
 
-// Enable striped 4x RS+AG for rows >= 2 on decode widths (4096, 5120) and folded prefill multiples.
-// Bare R=1 decode skips striping overhead to avoid extra RS/AG round-trips.
+// Enable striped 4x RS+AG for R >= 9 decode and folded prefill (rows >= 2, n > token_width).
+// R = 1..8 decode skips striping so OctDmaWaitAddMhcPostPreK fuses Hop-3 DMA + mHC post_pre
+// in one launch and avoids 1,408 B MoE RS register spills.
 inline bool use_stripes(int rows, int n, int token_width = 0) {
   const int tw = token_width > 0 ? token_width : n;
-  return rows >= 2 && (tw == 4096 || tw == 5120) && n >= tw && n % tw == 0;
+  if ((tw != 4096 && tw != 5120) || n < tw || n % tw != 0) return false;
+  return (n > tw && rows >= 2) || rows >= 9;
 }
 
 struct MhcPostPreArgs {
@@ -138,15 +174,47 @@ inline void gather_send(const Plan &plan, mail::QuadPeers qp, size_t at, esimd::
   v.copy_to(out + own);
 }
 
+// Issue all 3 intra-quad AG reads in parallel with one shared system fence and deadline.
 inline void gather_take_item(const Plan &plan, mail::QuadPeers qp, size_t at,
                              uint64_t wait_cycles, uint32_t *error, bf16 *out) SYCL_ESIMD_FUNCTION {
   constexpr int N = mail::kMailMsgWords;
+  constexpr int W = N / 2;
   const size_t base = pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0);
+  size_t off[3];
+  uint32_t *src[3];
+  esimd::simd<uint32_t, W> words[3];
 #pragma unroll
-  for (int d = 1; d <= 3; ++d) {
-    const size_t offset = plan.full_offset(at, qp.rank ^ d);
-    const auto got = mail::mail_take<N / 2>(qp.own + base + offset, kPairMailEmpty, wait_cycles, error, mail::kNanPairWord);
-    mail::unpack_bf16<N>(got).copy_to(out + offset);
+  for (int i = 0; i < 3; ++i) {
+    off[i] = plan.full_offset(at, qp.rank ^ (i + 1));
+    src[i] = qp.own + base + off[i];
+    words[i] = esimd::block_load<uint32_t, W>(src[i], mail::kUc);
+  }
+  auto missing = [&]() SYCL_ESIMD_FUNCTION {
+    return ((words[0] == kPairMailEmpty) | (words[1] == kPairMailEmpty) | (words[2] == kPairMailEmpty)).any();
+  };
+  if (missing()) {
+    const uint64_t t0 = esimd::rdtsc();
+    do {
+      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+#pragma unroll
+      for (int i = 0; i < 3; ++i)
+        if ((words[i] == kPairMailEmpty).any()) words[i] = esimd::block_load<uint32_t, W>(src[i], mail::kUc);
+    } while (missing() && esimd::rdtsc() - t0 <= wait_cycles);
+    if (missing()) {
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        if ((words[i] == kPairMailEmpty).any()) {
+          mail::mail_capture(error, src[i], W, words[i][0], words[i][W - 1]);
+          words[i] = mail::kNanPairWord;
+        }
+      }
+      error[0] = 1u;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    esimd::block_store<uint32_t, W>(src[i], esimd::simd<uint32_t, W>(kPairMailEmpty), mail::kUc);
+    mail::unpack_bf16<N>(words[i]).copy_to(out + off[i]);
   }
 }
 
@@ -172,23 +240,23 @@ sycl::event copy_add_mhc_post_pre(sycl::queue &q, const Plan &plan, const PairWi
 sycl::event reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire,
                                         int parity, bf16 *block_out, const MhcPostPreArgs &mhc);
 
-template <int MoeRows>
+template <int MoeRows, bool Oct, bool B16>
 class OctReduceScatterK;
-template <int MoeRows>
+template <int MoeRows, bool B16>
 class OctRsSendK;
-template <int MoeRows>
+template <int MoeRows, bool Oct, bool B16>
 class OctRsTakeK;
-template <int MoeRows>
+template <int MoeRows, bool B16>
 class OctRsSendSliceK;
-template <int MoeRows>
+template <int MoeRows, bool B16>
 class OctRsTakeSliceK;
 
 // Input produces one FP32 tile from a partial or directly from the expert rows.
 // Only same-socket inboxes and local scratch/send buffers enter these kernels.
 // P2P mailbox launches always use wg=1 (no SLM, no barriers) so tiles spread
-// across all 32 Xe cores. INT8 runs a local L2 quantise pass before the DMA copy.
-// On folded eager prefill INT8 RS+AG, pipelines two disjoint token slices over the
-// dedicated Copy Engine queue (strictly Copy-Engine memcpy, never cross-socket shader writes).
+// across all 32 Xe cores. On folded eager prefill (BF16/FP32/INT8), pipelines
+// 2 or 4 disjoint token slices over the dedicated Copy Engine queue (strictly
+// Copy-Engine memcpy, never cross-socket shader writes).
 template <int MoeRows, typename Input>
 sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire, int parity, bf16 *out, Input input) {
   constexpr int N = mail::kMailMsgWords;
@@ -210,19 +278,19 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   const size_t stripes = plan.width() / N;
   const size_t slot_base = pair_slot_at(plan.parity, 0, n, 0);
 
-  if (oct && plan.two_slice()) {
+  const int nslices = oct ? plan.dma_slices() : 1;
+  if (oct && nslices >= 2) {
     if (sycl::queue *cq = copy_queue(q)) {
       const size_t card = static_cast<size_t>(quad.card), peer = card ^ 4;
-      const int mid = plan.slice_mid();
-      const int ntok0 = mid, ntok1 = tokens - mid;
-      const size_t s1_off = plan.slice1_offset();
-      float *send0 = send, *send1 = send + s1_off;
-      float *recv_peer0 = plan.receive(dma.buf[peer]), *recv_peer1 = recv_peer0 + s1_off;
-      float *recv_own0 = plan.receive(dma.buf[card]), *recv_own1 = recv_own0 + s1_off;
+      const size_t s_stride = plan.slice_stride(nslices);
+      float *recv_peer_base = plan.receive(dma.buf[peer]);
+      float *recv_own_base = plan.receive(dma.buf[card]);
+      const bool is_i8 = plan.format == Format::i8;
+      const bool is_bf16 = plan.format == Format::bf16;
 
-      auto run_rs_slice = [&](int tok0, int ntok) {
+      auto run_rs_slice = [&]<bool B16>(int tok0, int ntok, float *send_s, uint32_t *epoch_s) -> sycl::event {
         const sycl::nd_range<2> srange({static_cast<size_t>(ntok), stripes}, {1, 1});
-        q.parallel_for<OctRsSendSliceK<MoeRows>>(srange, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        q.parallel_for<OctRsSendSliceK<MoeRows, B16>>(srange, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
           const int tok = tok0 + static_cast<int>(it.get_global_id(0));
           const int lane = static_cast<int>(it.get_global_id(1));
           const int col = lane * 4 * N;
@@ -231,83 +299,109 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
           for (int d = 3; d >= 1; --d) {
             auto v = mail::opaque<N>(input(tok, col + (qp.rank ^ d) * N), zero);
             uint32_t *dst = qp.peer(d) + tile.partial(qp.rank);
-            if (b16) mail::mail_send<N / 2>(dst, mail::pack_bf16<N>(v), kPairMailEmpty, mail::kNanPairWord);
+            if constexpr (B16) mail::mail_send<N / 2>(dst, mail::pack_bf16<N>(v), kPairMailEmpty, mail::kNanPairWord);
             else mail::mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
           }
         });
-        q.parallel_for<OctRsTakeSliceK<MoeRows>>(srange, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-          const int tok = tok0 + static_cast<int>(it.get_global_id(0));
+        return q.parallel_for<OctRsTakeSliceK<MoeRows, B16>>(srange, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+          const int local_tok = static_cast<int>(it.get_global_id(0));
+          const int tok = tok0 + local_tok;
           const int lane = static_cast<int>(it.get_global_id(1));
           const int col = lane * 4 * N;
-          const size_t at = (static_cast<size_t>(tok) * stripes + lane) * N;
+          const size_t global_at = (static_cast<size_t>(tok) * stripes + lane) * N;
+          const size_t local_at = (static_cast<size_t>(local_tok) * stripes + lane) * N;
           const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
           const auto v = mail::opaque<N>(input(tok, col + qp.rank * N), zero);
-          const auto sum = b16 ? mail::take_stripe<true>(v, qp, tile, wait_cycles, error, zero)
-                               : mail::take_stripe<false>(v, qp, tile, wait_cycles, error, zero);
-          sum.copy_to(dst_buf + at);
+          const auto sum = mail::take_stripe<B16>(v, qp, tile, wait_cycles, error, zero);
+          if (is_i8) {
+            sum.copy_to(dst_buf + global_at);
+            return;
+          }
+          if (is_bf16) {
+            esimd::simd<bf16, N>(sum).copy_to(reinterpret_cast<bf16 *>(send_s) + local_at);
+          } else {
+            sum.copy_to(send_s + local_at);
+          }
+          if (local_tok == 0 && lane == 0) {
+            auto epoch = esimd::block_load<uint32_t, 4>(epoch_s);
+            epoch += 1u;
+            esimd::block_store<uint32_t, 4>(epoch_s, epoch);
+          }
         });
       };
 
-      // Slice 0 RS+Quant -> Copy Engine DMA (overlaps with Slice 1 RS+Quant).
-      run_rs_slice(0, ntok0);
-      const sycl::event ev_q0 = quant_i8_rs_slice(q, plan, 0, ntok0, dst_buf, send0, sent + kSlice0EpochOff);
-      const sycl::event ev_dma0 = cq->memcpy(recv_peer0, send0, plan.slice_bytes(ntok0), ev_q0);
+      // Phase 1: submit all slices' intra-quad RS (+ INT8 quant if needed) and async Copy-Engine DMAs.
+      // Slice s Copy-Engine DMA overlaps directly with slice s+1 intra-quad RS.
+      sycl::event ev_dma[kMaxDmaSlices];
+      for (int s = 0; s < nslices; ++s) {
+        const int tok0 = plan.slice_tok0(s, nslices);
+        const int ntok = plan.slice_ntok(s, nslices);
+        float *send_s = send + static_cast<size_t>(s) * s_stride;
+        float *recv_peer_s = recv_peer_base + static_cast<size_t>(s) * s_stride;
+        uint32_t *epoch_s = sent + slice_epoch_off(s);
+        const sycl::event ev_take = b16 ? run_rs_slice.template operator()<true>(tok0, ntok, send_s, epoch_s)
+                                        : run_rs_slice.template operator()<false>(tok0, ntok, send_s, epoch_s);
+        const sycl::event ev_ready =
+            is_i8 ? quant_i8_rs_slice(q, plan, tok0, ntok, dst_buf, send_s, epoch_s) : ev_take;
+        ev_dma[s] = cq->memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok), ev_ready);
+      }
 
-      // Slice 1 RS+Quant -> Copy Engine DMA (overlaps with Slice 0 WaitAdd+AG).
-      run_rs_slice(mid, ntok1);
-      const sycl::event ev_q1 = quant_i8_rs_slice(q, plan, mid, ntok1, dst_buf, send1, sent + kSlice1EpochOff);
-      const sycl::event ev_dma1 = cq->memcpy(recv_peer1, send1, plan.slice_bytes(ntok1), ev_q1);
-
-      q.ext_oneapi_submit_barrier({ev_dma0});
-      wait_add_rs_slice(q, plan, wire, 0, 0, ntok0, send0, recv_own0, out);
-      gather_take_slice(q, plan, qp, 0, ntok0, wait_cycles, error, out);
-
-      q.ext_oneapi_submit_barrier({ev_dma1});
-      wait_add_rs_slice(q, plan, wire, 1, mid, ntok1, send1, recv_own1, out);
-      return gather_take_slice(q, plan, qp, mid, ntok1, wait_cycles, error, out);
+      // Phase 2: join each slice's Copy-Engine DMA in order, run WaitAdd + intra-quad AG.
+      // Earlier slices' WaitAdd+AG overlap directly with the final slice's Copy-Engine DMA.
+      sycl::event last_ev;
+      for (int s = 0; s < nslices; ++s) {
+        const int tok0 = plan.slice_tok0(s, nslices);
+        const int ntok = plan.slice_ntok(s, nslices);
+        float *send_s = send + static_cast<size_t>(s) * s_stride;
+        float *recv_own_s = recv_own_base + static_cast<size_t>(s) * s_stride;
+        q.ext_oneapi_submit_barrier({ev_dma[s]});
+        wait_add_rs_slice(q, plan, wire, s, tok0, ntok, send_s, recv_own_s, out);
+        last_ev = gather_take_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out);
+      }
+      return last_ev;
     }
   }
 
   const sycl::nd_range<2> range({static_cast<size_t>(tokens), stripes}, {1, 1});
-  sycl::event event;
-  if (split) {
-    q.parallel_for<OctRsSendK<MoeRows>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-      const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
-      const int col = lane * 4 * N;
-      const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
+  auto run_unstriped = [&]<bool Oct, bool B16>() -> sycl::event {
+    if (split) {
+      q.parallel_for<OctRsSendK<MoeRows, B16>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
+        const int col = lane * 4 * N;
+        const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
 #pragma unroll 1
-      for (int d = 3; d >= 1; --d) {
-        auto v = mail::opaque<N>(input(tok, col + (qp.rank ^ d) * N), zero);
-        uint32_t *dst = qp.peer(d) + tile.partial(qp.rank);
-        if (b16) mail::mail_send<N / 2>(dst, mail::pack_bf16<N>(v), kPairMailEmpty, mail::kNanPairWord);
-        else mail::mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
-      }
-    });
-    event = q.parallel_for<OctRsTakeK<MoeRows>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-      const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
-      const int col = lane * 4 * N;
-      const size_t at = (static_cast<size_t>(tok) * stripes + lane) * N;
-      const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
-      const auto v = mail::opaque<N>(input(tok, col + qp.rank * N), zero);
-      const auto sum = b16 ? mail::take_stripe<true>(v, qp, tile, wait_cycles, error, zero)
-                           : mail::take_stripe<false>(v, qp, tile, wait_cycles, error, zero);
-      if (!oct) {
-        gather_send(plan, qp, at, sum, out);
-        return;
-      }
-      if (plan.format == Format::bf16) {
-        esimd::simd<bf16, N>(sum).copy_to(reinterpret_cast<bf16 *>(dst_buf) + at);
-      } else {
-        sum.copy_to(dst_buf + at);
-      }
-      if (plan.format != Format::i8 && at == 0) {
-        auto epoch = esimd::block_load<uint32_t, 16>(sent);
-        epoch += 1u;
-        esimd::block_store<uint32_t, 16>(sent, epoch);
-      }
-    });
-  } else {
-    event = q.parallel_for<OctReduceScatterK<MoeRows>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        for (int d = 3; d >= 1; --d) {
+          auto v = mail::opaque<N>(input(tok, col + (qp.rank ^ d) * N), zero);
+          uint32_t *dst = qp.peer(d) + tile.partial(qp.rank);
+          if constexpr (B16) mail::mail_send<N / 2>(dst, mail::pack_bf16<N>(v), kPairMailEmpty, mail::kNanPairWord);
+          else mail::mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
+        }
+      });
+      return q.parallel_for<OctRsTakeK<MoeRows, Oct, B16>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
+        const int col = lane * 4 * N;
+        const size_t at = (static_cast<size_t>(tok) * stripes + lane) * N;
+        const mail::QuadTile tile{slot_base + static_cast<size_t>(tok) * token_width + col + qp.rank * N};
+        const auto v = mail::opaque<N>(input(tok, col + qp.rank * N), zero);
+        const auto sum = mail::take_stripe<B16>(v, qp, tile, wait_cycles, error, zero);
+        if constexpr (!Oct) {
+          gather_send(plan, qp, at, sum, out);
+          return;
+        } else {
+          if (plan.format == Format::bf16) {
+            esimd::simd<bf16, N>(sum).copy_to(reinterpret_cast<bf16 *>(dst_buf) + at);
+          } else {
+            sum.copy_to(dst_buf + at);
+          }
+          if (plan.format != Format::i8 && at == 0) {
+            auto epoch = esimd::block_load<uint32_t, 4>(sent);
+            epoch += 1u;
+            esimd::block_store<uint32_t, 4>(sent, epoch);
+          }
+        }
+      });
+    }
+    return q.parallel_for<OctReduceScatterK<MoeRows, Oct, B16>>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
       const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
       const int col = lane * 4 * N;
       const size_t at = (static_cast<size_t>(tok) * stripes + lane) * N;
@@ -318,27 +412,31 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         v = mail::opaque<N>(input(tok, col + (qp.rank ^ d) * N), zero);
         if (d == 0) break;
         uint32_t *dst = qp.peer(d) + tile.partial(qp.rank);
-        if (b16) mail::mail_send<N / 2>(dst, mail::pack_bf16<N>(v), kPairMailEmpty, mail::kNanPairWord);
+        if constexpr (B16) mail::mail_send<N / 2>(dst, mail::pack_bf16<N>(v), kPairMailEmpty, mail::kNanPairWord);
         else mail::mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
       }
-      const auto sum = b16 ? mail::take_stripe<true>(v, qp, tile, wait_cycles, error, zero)
-                           : mail::take_stripe<false>(v, qp, tile, wait_cycles, error, zero);
-      if (!oct) {
+      const auto sum = mail::take_stripe<B16>(v, qp, tile, wait_cycles, error, zero);
+      if constexpr (!Oct) {
         gather(plan, qp, at, sum, wait_cycles, error, out);
         return;
-      }
-      if (plan.format == Format::bf16) {
-        esimd::simd<bf16, N>(sum).copy_to(reinterpret_cast<bf16 *>(dst_buf) + at);
       } else {
-        sum.copy_to(dst_buf + at);
-      }
-      if (plan.format != Format::i8 && at == 0) {
-        auto epoch = esimd::block_load<uint32_t, 16>(sent);
-        epoch += 1u;
-        esimd::block_store<uint32_t, 16>(sent, epoch);
+        if (plan.format == Format::bf16) {
+          esimd::simd<bf16, N>(sum).copy_to(reinterpret_cast<bf16 *>(dst_buf) + at);
+        } else {
+          sum.copy_to(dst_buf + at);
+        }
+        if (plan.format != Format::i8 && at == 0) {
+          auto epoch = esimd::block_load<uint32_t, 4>(sent);
+          epoch += 1u;
+          esimd::block_store<uint32_t, 4>(sent, epoch);
+        }
       }
     });
-  }
+  };
+
+  sycl::event event;
+  if (oct) event = b16 ? run_unstriped.template operator()<true, true>() : run_unstriped.template operator()<true, false>();
+  else event = b16 ? run_unstriped.template operator()<false, true>() : run_unstriped.template operator()<false, false>();
   if (!oct) return split ? gather_take(q, plan, qp, wait_cycles, error, out) : event;
   if (plan.format == Format::i8) quant_i8_rs(q, plan, dst_buf, send, sent);
   return copy_add(q, plan, wire, send, out);

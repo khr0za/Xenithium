@@ -280,6 +280,27 @@ void test_p5a_vnni_and_kc_schedule() {
         if (b[(p * 16 + lane) * 2] != 0 || b[(p * 16 + lane) * 2 + 1] != 0) vnni_exact = false;
   }
   expect(vnni_exact, "mHC P5-A VNNI B-tile layout bit-identical to row-major fn with zero-padded Tile 1");
+
+  // 4. P8-A 32-WG lagged-pre MPK sc.part layout (1000 floats/row: [0..799] dots + [800..831] ss_x)
+  // and self-resetting cooperative barrier state machine for R=1..64.
+  constexpr size_t kRowPartStride = 40 * (k::kMhcMixes + 1);
+  constexpr size_t kRowSsOff = 32 * (k::kMhcMixes + 1);
+  bool mpk_ok = (kRowSsOff + 32 <= kRowPartStride) && ((kRowPartStride * sizeof(float)) % 32 == 0) &&
+                ((kRowSsOff * sizeof(float)) % 128 == 0);
+  uint32_t cnt[2] = {0u, 0u};
+  for (int replay = 0; replay < 64 && mpk_ok; ++replay) {
+    if (cnt[0] != 0u || cnt[1] != 0u) mpk_ok = false;
+    for (int wg = 0; wg < 32; ++wg) ++cnt[0];
+    if (cnt[0] != 32u) mpk_ok = false;
+    for (int wg = 0; wg < 32; ++wg) {
+      if (++cnt[1] == 32u) {
+        cnt[0] = 0u;
+        cnt[1] = 0u;
+      }
+    }
+    if (cnt[0] != 0u || cnt[1] != 0u) mpk_ok = false;
+  }
+  expect(mpk_ok, "mHC P8-A 32-WG lagged-pre MPK sc.part ss_x layout and self-resetting barrier");
 }
 
 }  // namespace
