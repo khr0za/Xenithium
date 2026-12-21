@@ -401,7 +401,7 @@ inline auto iq_tile_load(IqTile wp, uint32_t stride) SYCL_ESIMD_FUNCTION {
 // Return one native block at byte zero, including blocks at a halfword
 // boundary. A native IQ3/Q3_K tile starts and ends on a dword boundary
 // (even R, and even NB for split K). Thus any extra halfword belongs to
-// the same tile. Compact rows instead index the header from the row base.
+// the same tile. Compact rows are decoded separately from the row base.
 template <typename DEC, bool GU>
 inline auto iq_stream_block(IqTile tile, int r, uint32_t stride, int sb, int b) SYCL_ESIMD_FUNCTION {
   constexpr int NW = (DEC::BX + 3) / 4;
@@ -409,10 +409,6 @@ inline auto iq_stream_block(IqTile tile, int r, uint32_t stride, int sb, int b) 
     return iq_load_mx_tile<GU>(tile.block(b, DEC::BX), r, stride, sb + b);
   } else {
     const uint8_t *row = tile.p + static_cast<size_t>(r) * stride;
-    if constexpr (!GU && (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s)) {
-      if (iq_compact_down<DEC>(stride))
-        return iq_load_3bit<DEC, 1, NW>(row - sb * DEC::BX, stride, sb + b, 0);
-    }
     const uint8_t *p = row + b * DEC::BX;
     const int offset = static_cast<int>(reinterpret_cast<uintptr_t>(p) & 2u);
     auto raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(p - offset));
@@ -491,9 +487,17 @@ inline simd<float, PR * R> iq_stream_rows(const Args &a, IqTile wp, IqCtx &ctx, 
     }
 #pragma nounroll
     for (int r = 0; r < R; ++r) {
-      auto raw = iq_stream_block<DEC, gu>(wp, r, a.row_bytes, s * NB, b);
       simd<int32_t, 64> w;
       simd<float, DEC::NS> sc;
+      if constexpr (!gu && (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s)) {
+        if (iq_compact_down<DEC>(a.row_bytes)) {
+          const auto *row = wp.p - s * NB * DEC::BX + static_cast<size_t>(r) * a.row_bytes;
+          iq_compact_weights<DEC, LK, SG>(row, a.row_bytes, s * NB + b, ctx, w, sc);
+          iq_dot<DEC, 1, R, PR>(w, sc, aq, ad, r, 0, a.zero, acc);
+          continue;
+        }
+      }
+      auto raw = iq_stream_block<DEC, gu>(wp, r, a.row_bytes, s * NB, b);
       DEC::template weights<LK, SG>(raw.template bit_cast_view<uint8_t>(), raw.template bit_cast_view<uint16_t>(), 0, ctx, w, sc);
       iq_dot<DEC, 1, R, PR>(w, sc, aq, ad, r, 0, a.zero, acc);
     }
@@ -801,7 +805,13 @@ inline void iq_group_pass(const Args &a, IqTile wp, IqCtx &ctx, uint32_t &m_lo, 
     dst_e[m] = iq_slot_entry(a.rt, u, idx[m], a.kM, a.topk);
     src_r[m] = gu ? static_cast<size_t>(idx[m]) : dst_e[m];
   }
-  auto sums = iq_dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s, a.zero);
+  simd<float, MR * 16> sums;
+  if constexpr (gu && kStreamIq<DEC> && MR <= 2) {
+    static_assert(NB == 2);
+    sums = iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s, a.zero);
+  } else {
+    sums = iq_dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s, a.zero);
+  }
   if constexpr (gu) {
     iq_gu_store<16, MR, false>(a, sums, dst_e, n, p0, lid, 0, tile, tab);
   } else {
@@ -821,13 +831,13 @@ constexpr bool kIq3 = std::is_same_v<DEC, DecIq3s> || std::is_same_v<DEC, DecIq3
 template <typename DEC>
 constexpr int kIqTile = DEC::BX > DecQ4k::BX ? 4 : 8;
 
-// A slot already deduplicates the expert. Choose its tile on the device each replay.
-// Keep the narrow dp4a grid for singleton masks. Shared experts use the first
-// fraction of that grid, with 16 columns per item and no second launch or list.
+// The paired gate and DPAS both own 16 columns. Other formats retain
+// the narrow singleton grid and use a fraction of it for shared experts.
 template <typename DEC, int NB, typename Args>
 struct IqGroupedK {
   static constexpr bool gu = std::is_same_v<Args, IqGuArgs>;
-  static constexpr int R = gu ? kIqTile<DEC> : NB == 2 ? 4 : 2;
+  static constexpr bool paired = gu && kStreamIq<DEC>;
+  static constexpr int R = paired ? 16 : gu ? kIqTile<DEC> : NB == 2 ? 4 : 2;
   Args a;
   int nl, columns, items, wg;
 
@@ -861,7 +871,7 @@ struct IqGroupedK {
       if constexpr (gu) blob += (lid < a.S ? a.gate_off : a.up_off);
       else blob += a.down_off;
       const auto wp = iq_tile<DEC>(blob, tile * (n == 1 ? R : 16), a.row_bytes, s * NB, a.packed);
-      if (n == 1) {
+      if (!paired && n == 1) {
         auto weights = iq_tile_load<DEC, NB, R>(wp, a.row_bytes);
         int idx[1];
         iq_next_rows64<1>(m_lo, m_hi, idx);
@@ -880,7 +890,7 @@ struct IqGroupedK {
         const int pr = iq_decode_width(n - p0, a.row2 != 0);
         if (pr == 4) iq_group_pass<DEC, LK, SG, NB, 4>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
         else if (pr == 2) iq_group_pass<DEC, LK, SG, NB, 2>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
-        else iq_group_pass<DEC, LK, SG, NB, kDpasTailRows<DEC>>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
+        else iq_group_pass<DEC, LK, SG, NB, paired ? 1 : kDpasTailRows<DEC>>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
         p0 += pr;
       }
     }

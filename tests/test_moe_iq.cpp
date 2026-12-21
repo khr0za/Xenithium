@@ -29,7 +29,7 @@
 // host reference: one table; the hot table + 2 ring-piece tables (accumulate); one pass. NMSE <= 5e-5 (kBoundDp). Also
 // moe_route_picks bit for bit. Also the expert passes (MoeRowsScratch pk_*).
 // --picks-bench [layer]: the card model above: moe_rows_picks at G = 512, 1024, 4096 vs moe_decode in 32-row steps.
-// --q4k-tp4: Mixed IQ3+ on TP4 and MXFP4 panels on TP8, synthetic experts, no data (run_q4k_tp4).
+// --q4k-tp4: Mixed IQ3+, compact down and MXFP4 panels on TP4/8, synthetic experts, no data (run_q4k_tp4).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1473,11 +1473,11 @@ static std::string first_bit_diff(const T *ref, const T *got, int n) {
   return {};
 }
 
-// --q4k-tp4: Mixed IQ3+ types on DeepSeek's TP4 layout and TP8 MXFP4 verification.
+// --q4k-tp4: Mixed IQ3+ types on DeepSeek's TP4 and TP8 layouts.
 // MXFP4 down has 18 or 9 blocks per row. The last tile holds two blocks or one.
 // One device runs each card's blob and adds the partials. y vs a double reference on
 // iq_dequant_row's weights (bf16 x, g, u, h; x and h rounded to int8 in groups of 32 as the kernels do): NMSE <= kBound.
-// Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on core5 (cfb97378). Steps of 1 to 8 rows,
+// Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on core5 (cfb97378). Steps of 1 to 32 rows,
 // 3 slots: 2 experts with different row masks and a null blob (a host-pool expert: its partial must stay untouched).
 template <int C>
 void check_iq_shards(sycl::queue &q) {
@@ -1488,7 +1488,7 @@ void check_iq_shards(sycl::queue &q) {
       {T::iq3_xxs, T::iq3_s}, {T::iq3_s, T::iq3_xxs}, {T::q6_k, T::mxfp4},
       {T::mxfp4, T::iq4_xs}, {T::iq4_xs, T::q4_k},
       {T::q3_k, T::mxfp4}, {T::iq3_xxs, T::q3_k}, {T::mxfp4, T::mxfp4},
-      {T::iq3_xxs, T::mxfp4},
+      {T::iq3_xxs, T::mxfp4}, {T::iq3_s, T::q3_k},
   };
   std::mt19937 rng(11);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1515,17 +1515,15 @@ void check_iq_shards(sycl::queue &q) {
   const bool defaults = !std::getenv("XEN_IQ_GU") && !std::getenv("XEN_IQ_DN") && !std::getenv("XEN_IQ_PREQ");
   for (const auto &[gu, dn] : formats) {
     const bool test_palette = defaults && dn == T::mxfp4 && streamed(gu);
-    if (C == 8 && !test_palette) continue;
+    const bool test_compact = defaults && (dn == T::q3_k || dn == T::iq3_s);
+    const bool test_packed = test_palette || test_compact;
+    if (C == 8 && !test_packed) continue;
     k::MoeShape s;
     s.hidden = Hd, s.inter = Id, s.experts = 384, s.topk = kN, s.shared_inter = Id;
     s.cards = C, s.tp = true, s.iq = true, s.act_clamp = kClamp;
     k::MoeWeights w;
     w.iq = k::iq_tp_layout(Hd, Id, C, gu, dn);
     const k::IqBlobLayout &l = w.iq;
-    // Only down can be compact Q3_K. Also exercise native Q3_K gate/up
-    // with a packed MXFP4 down projection, as in the mixed model.
-    const bool test_compact = defaults && dn == T::q3_k;
-    const bool test_packed = test_palette || test_compact;
     auto alt = w;
     uint8_t *packed[C][2]{};
     if (test_palette) {
@@ -1535,7 +1533,7 @@ void check_iq_shards(sycl::queue &q) {
       CHECK(alt.iq.mx_gu == (gu == T::mxfp4) && alt.iq.mx_dn && l.dn_nb() == Id / (32 * C), "TP%d MXFP4 palette layout", C);
     } else if (test_compact) {
       alt.iq = k::iq_tp_layout(Hd, Id, C, gu, dn, true);
-      CHECK(alt.iq.compact_dn && alt.iq.device_dn_row_bytes() == 260, "TP4 Q3_K compact layout");
+      CHECK(alt.iq.compact_dn && alt.iq.device_dn_row_bytes() == (C == 8 ? 132 : 260), "TP%d %s compact layout", C, type_name(dn));
     }
     const size_t grb = static_cast<size_t>(l.gu_row_bytes()), bb = static_cast<size_t>(k::iq_block_bytes(dn)), drb = Id / 256 * bb;
     std::vector<uint8_t> G[2], U[2], D[2];
@@ -1602,17 +1600,19 @@ void check_iq_shards(sycl::queue &q) {
         }
       }
     }
-    for (int rows : {1, 4, 5, 8}) {
-      if (C == 4 && rows != 1 && rows != 8) continue;
-      const int kM = rows <= 4 ? 4 : 8, HW = std::max(s.inter, s.shared_inter), slots = kM * s.topk + 1;
-      const size_t h_elems = static_cast<size_t>(slots) * kM * HW, p_elems = static_cast<size_t>(slots) * kM * Hd;
+    for (int rows : {1, 4, 5, 8, 16, 32}) {
+      if (!test_packed && rows != 1 && rows != 8) continue;
+      const int kM = rows <= 4 ? 4 : rows <= 8 ? 8 : rows, HW = std::max(s.inter, s.shared_inter), slots = kM * s.topk + 1;
+      // Reserve the full scratch including the PQ tail. Only kN slots
+      // are routed, so transfer and compare just those entries.
+      const size_t h_elems = static_cast<size_t>(slots) * kM * HW, p_elems = static_cast<size_t>(kN) * kM * Hd;
       k::MoeScratch sc;
       sc.route = sycl::malloc_device<k::MoeRoute>(1, q);
       sc.h = sycl::malloc_device<bf16>(h_elems, q);
-      sc.partial = sycl::malloc_device<float>(p_elems, q);
+      sc.partial = sycl::malloc_device<float>(static_cast<size_t>(slots) * kM * Hd, q);
       bf16 *dx = sycl::malloc_device<bf16>(static_cast<size_t>(kM) * Hd, q);
       std::vector<bf16> xb(static_cast<size_t>(kM) * Hd, bf16(0.f));
-      for (size_t i = 0; i < static_cast<size_t>(rows) * Hd; ++i) xb[i] = bf16(x[i]);
+      for (size_t i = 0; i < static_cast<size_t>(rows) * Hd; ++i) xb[i] = bf16(x[i % x.size()]);
       q.memcpy(dx, xb.data(), xb.size() * sizeof(bf16)).wait();
       k::MoeRoute rt{};
       rt.count = kN;
@@ -1622,6 +1622,12 @@ void check_iq_shards(sycl::queue &q) {
         rt.expert[u] = u;
         for (int r = 0; r < rows; ++r)
           if (rows == 1 || (r + u) % 3 != 2) rt.mask[u] |= 1u << r;
+      }
+      // Use the top mask bit, a nonadjacent pair, and the last panel
+      // of the raw-scale expert. Repeat the eight reference inputs.
+      if (rows >= 16) {
+        rt.mask[0] = 1u << (rows - 1);
+        rt.mask[1] = (1u << (rows - 2)) | 1u;
       }
       std::vector<float> part(p_elems, 0.f), one(p_elems);
       for (int c = 0; c < C; ++c) {
@@ -1635,9 +1641,8 @@ void check_iq_shards(sycl::queue &q) {
         q.wait();
         q.memcpy(one.data(), sc.partial, p_elems * 4).wait();
         for (size_t i = 0; i < p_elems; ++i) part[i] += one[i];
-        // Compare live entries before summing cards. The default 8-row
-        // launch uses grouped DPAS. Force the wide dp4a tiles and then
-        // quantize in the work-item, including the MXFP4 tail.
+        // Compare live entries before summing cards. Cross-check the
+        // grouped path against explicit tiles and in-item quantization.
         if (defaults && streamed(gu) && streamed(dn)) {
           const size_t entries = static_cast<size_t>(kN) * kM;
           std::vector<bf16> ref_h(entries * HW), got_h(entries * HW);
@@ -1690,7 +1695,7 @@ void check_iq_shards(sycl::queue &q) {
               pool_ok = pool_ok && p[n] == 7.f * C;
               continue;
             }
-            const double ref = yref[u][static_cast<size_t>(r) * Hd + n], d = p[n] - ref;
+            const double ref = yref[u][static_cast<size_t>(r % 8) * Hd + n], d = p[n] - ref;
             num += d * d, den += ref * ref;
           }
         }

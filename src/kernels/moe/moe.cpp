@@ -2605,6 +2605,19 @@ inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64
 #pragma clang fp reassociate(off)
   constexpr bool kNeedAlign2 = (DEC::BX % 4) != 0;
   constexpr int NW1 = (DEC::BX + 3) / 4;
+  if constexpr (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s) {
+    if (iqk::iq_compact_down<DEC>(row_bytes)) {
+      const auto *rows = wp.p - sb * DEC::BX;
+#pragma nounroll
+      for (int r = 0; r < R; ++r) {
+        simd<int32_t, 64> w;
+        simd<float, DEC::NS> sc;
+        iqk::iq_compact_weights<DEC, LK, SG>(rows + r * row_bytes, row_bytes, sb, ctx, w, sc);
+        iqk::iq_dot<DEC, 1, R, MR>(w, sc, aq_b, ad_b, r, 0, zero, acc);
+      }
+      return;
+    }
+  }
   if constexpr (DEC::kType == IqType::mxfp4) {
     // R consecutive, R-aligned rows share a directory entry. Decode
     // straight from the panel instead of rebuilding 17-byte GGUF blocks.
@@ -2612,25 +2625,13 @@ inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64
     if (wp.packed) {
       auto panel = iqk::mx_panel(wp, row_bytes, sb);
       const uint32_t left = row_bytes / 17 - sb * 8;
-      simd<int16_t, 16> lut;
-#pragma unroll
-      for (int j = 0; j < 16; ++j) lut[j] = DEC::values[j];
 #pragma nounroll
       for (int r = 0; r < R; ++r) {
         simd<uint32_t, 32> raw;
         simd<uint32_t, 8> exponents;
         iqk::mx_panel_load<false>(panel, left, raw, exponents);
         panel.first += panel.width;
-        simd<int8_t, 256> codes(0);
-#pragma unroll
-        for (int g = 0; g < 8; ++g) {
-          // TP8 and TP4 tails contain one and two groups respectively.
-          if (g == 2 && left < 8) break;
-          const simd<uint16_t, 16> q = simd<uint8_t, 16>(raw.template bit_cast_view<uint8_t>().template select<16, 1>(16 * g));
-          codes.template select<16, 1>(32 * g) = lut.iselect(simd<uint16_t, 16>(q & 15u));
-          codes.template select<16, 1>(32 * g + 16) = lut.iselect(simd<uint16_t, 16>(q >> 4));
-        }
-        const simd<int32_t, 64> w = codes.template bit_cast_view<int32_t>();
+        const auto w = iqk::mx_panel_weights<DEC>(raw, left);
         iqk::iq_dot<DEC, 1, R, MR>(w, iqk::mx_half_scales(exponents), aq_b, ad_b, r, 0, zero, acc);
       }
       return;
@@ -2647,7 +2648,7 @@ inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64
     } else {
       const uint8_t *bp = wp.p + static_cast<size_t>(r) * row_bytes;
       if constexpr (kNeedAlign2) off2 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bp) & 2u);
-      raw1 = iqk::iq_load_down<DEC, 1, NW1>(bp, row_bytes, sb, off2);
+      raw1 = iqk::iq_load<NW1>(reinterpret_cast<const uint32_t *>(bp - off2));
     }
     auto x8 = raw1.template bit_cast_view<uint8_t>();
     auto x16 = raw1.template bit_cast_view<uint16_t>();
@@ -2788,20 +2789,26 @@ inline void down_swiglu_quant_prologue(const bf16 *hbuf, int HW, int inter_c, in
   esimd::barrier();
 }
 
-// Per-super-block streaming DP4A row accumulator reading row-0 activations from SLM.
-template <typename DEC, int LK, int SG, int NB, int R, uint32_t kSlmCodes, uint32_t kSlmScales>
-inline simd<float, R> dp4a_rows_stream_slm(iqk::IqTile wp, uint32_t row_bytes, float zero,
-                                           iqk::IqCtx &ctx) SYCL_ESIMD_FUNCTION {
+// A single decoded weight block feeds both live rows. Only one block
+// of activations per row is resident, independent of the TP shard size.
+template <typename DEC, int LK, int SG, int NB, int R, uint32_t kSlmCodes, uint32_t kSlmScales, int MR = 1>
+inline simd<float, MR * R> dp4a_rows_stream_slm(iqk::IqTile wp, uint32_t row_bytes, float zero,
+                                                iqk::IqCtx &ctx) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
-  simd<float, R * 8> acc(zero);
+  simd<float, MR * R * 8> acc(zero);
 #pragma nounroll
   for (int b = 0; b < NB; ++b) {
-    simd<uint32_t, 64> qv = esimd::slm_block_load<uint32_t, 64>(kSlmCodes + static_cast<uint32_t>(b * 256));
-    simd<int32_t, 64> aq_b = qv.template bit_cast_view<int32_t>();
-    simd<float, 8> ad_b = esimd::slm_block_load<float, 8>(kSlmScales + static_cast<uint32_t>(b * 32));
-    dp4a_block<DEC, LK, SG, R, 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, b, zero);
+    simd<int32_t, MR * 64> aq_b;
+    simd<float, MR * 8> ad_b;
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+      const auto block = static_cast<uint32_t>(m * NB + b);
+      aq_b.template select<64, 1>(m * 64) = esimd::slm_block_load<int32_t, 64>(kSlmCodes + block * 256);
+      ad_b.template select<8, 1>(m * 8) = esimd::slm_block_load<float, 8>(kSlmScales + block * 32);
+    }
+    dp4a_block<DEC, LK, SG, R, MR>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, b, zero);
   }
-  return iqk::half_sum<R, 2>(iqk::half_sum<R, 4>(iqk::half_sum<R, 8>(acc)));
+  return iqk::half_sum<MR * R, 2>(iqk::half_sum<MR * R, 4>(iqk::half_sum<MR * R, 8>(acc)));
 }
 
 // Per-super-block streaming DP4A row accumulator reading pre-quantized row-0 activations from Pq.
@@ -3234,6 +3241,7 @@ class WideIqGroupedK;
 template <typename DEC, int NB, bool GU, bool RANKED, bool FUSE_SWIGLU>
 sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
   constexpr bool direct = !RANKED && FUSE_SWIGLU;
+  constexpr bool sparse = direct && iqk::kStreamIq<DEC>;
   constexpr int R_ONE = GU ? 8 : (NB == 2 ? 4 : 2);
   constexpr int LK = iqk::iq_lookup_mode<DEC, GU>(), SG = 2;
   constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
@@ -3247,9 +3255,16 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
 
   const int items = GU ? (2 * a.S) : kDnItems;
   const int wg_tiles = GU ? (columns / 16) : (columns / (kDnItems * 16));
-  const int tiles_per_task = GU ? 1 : (a.tiles_per_task > 0 ? a.tiles_per_task : 1);
-  const int task_groups = wg_tiles / tiles_per_task;
-  const int wg_cap = direct ? a.nl * task_groups : iqk::iq_pk_wg_count(a.nl * task_groups, items);
+  const int fixed_tiles = GU ? 1 : (a.tiles_per_task > 0 ? a.tiles_per_task : 1);
+  const int fixed_groups = wg_tiles / fixed_tiles;
+  // H=5120 has 20 down tiles. Share one SwiGLU/quantization across
+  // 2 or 4 tiles only when that leaves at least 200 useful groups
+  // (3200 items for 2048 B70 thread slots). Graphs capture an upper
+  // bound: below either threshold there are fewer than 400 groups.
+  constexpr int split_at = 20;
+  const bool adapt = sparse && !GU && wg_tiles == 20;
+  const int max_tasks = adapt ? std::min(a.nl * 20, std::max(split_at * 20, a.nl * 5)) : a.nl * fixed_groups;
+  const int wg_cap = direct ? max_tasks : iqk::iq_pk_wg_count(max_tasks, items);
 
   return q.parallel_for<WideIqGroupedK<DEC, NB, GU, RANKED, FUSE_SWIGLU>>(
       sycl::nd_range<1>(static_cast<size_t>(wg_cap) * items, static_cast<size_t>(items)),
@@ -3260,6 +3275,8 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
         const int s_idx = GU ? (lid % a.S) : 0;
         const int active_slots = a.cap > 0 ? (a.rt->hot_n < a.nl ? a.rt->hot_n : a.nl)
                                            : (a.rt->count < a.nl ? a.rt->count : a.nl);
+        const int tiles_per_task = adapt ? (active_slots >= 2 * split_at ? 4 : active_slots >= split_at ? 2 : 1) : fixed_tiles;
+        const int task_groups = adapt ? (tiles_per_task == 4 ? 5 : tiles_per_task == 2 ? 10 : 20) : fixed_groups;
         const int total_tasks = active_slots * task_groups;
         // hot_n is produced on the device, including during graph replay.
         // Discard excess groups before staging the IQ3 lookup table.
@@ -3300,7 +3317,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
           if constexpr (GU) blob += lid < a.S ? a.gate_off : a.up_off;
           else blob += a.down_off;
 
-          if (n == 1) {
+          if (!sparse && n == 1) {
             int idx[1];
             iqk::iq_next_rows64<1>(m_lo, m_hi, idx);
             const size_t entry = wide_entry<RANKED>(a.rt, u, idx[0], a.kM, a.topk);
@@ -3356,7 +3373,13 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
             const int live_mr = (n - p0) < MR ? (n - p0) : MR;
             if constexpr (GU) {
               const auto wp = iqk::iq_tile<DEC>(blob, tg * 16, a.row_bytes, s_idx * NB, a.packed);
-              simd<float, MR * 16> sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+              simd<float, MR * 16> sums;
+              if constexpr (sparse && MR <= 2) {
+                static_assert(NB == 2);
+                sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+              } else {
+                sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+              }
               wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, tg * 16, kTab, !direct || p0 + MR < n);
             } else {
               if constexpr (FUSE_SWIGLU) {
@@ -3368,7 +3391,20 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
                 const int tile = (wg_tile0 + tw) * kDnItems + lid;
                 const auto wp = iqk::iq_tile<DEC>(blob, tile * 16, a.row_bytes, 0, a.packed);
                 simd<float, MR * 16> sums;
-                if constexpr (FUSE_SWIGLU) {
+                if constexpr (sparse && MR <= 2) {
+                  // Eight columns per decode instead of four (TP8) or
+                  // two (TP4). Both halves stay inside one MX panel.
+#pragma nounroll
+                  for (int sub = 0; sub < 2; ++sub) {
+                    auto half = wp;
+                    if (half.packed) half.row += sub * 8;
+                    else half.p += sub * 8 * a.row_bytes;
+                    auto v = dp4a_rows_stream_slm<DEC, LK, SG, NB, 8, kSlmCodes, kSlmScales, MR>(half, a.row_bytes, a.zero, ctx);
+#pragma unroll
+                    for (int m = 0; m < MR; ++m)
+                      sums.template select<8, 1>(m * 16 + sub * 8) = v.template select<8, 1>(m * 8);
+                  }
+                } else if constexpr (FUSE_SWIGLU) {
                   sums = dpas_rows_slm<DEC, LK, SG, NB, MR, kSlmCodes, kSlmScales>(wp, a.row_bytes, ctx, live_mr, a.zero);
                 } else {
                   sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, 0, a.zero);
@@ -3392,7 +3428,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
             }
             if (pr == 4) run_pass.template operator()<4>(p0);
             else if (pr == 2) run_pass.template operator()<2>(p0);
-            else run_pass.template operator()<iqk::kDpasTailRows<DEC>>(p0);
+            else run_pass.template operator()<sparse ? 1 : iqk::kDpasTailRows<DEC>>(p0);
             p0 += pr;
           }
         }
