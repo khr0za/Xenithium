@@ -1091,7 +1091,8 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
   constexpr int kQR = RB * kW;       // 4 or 8 Q rows/WG
   constexpr int kTile = k::kCsaTile; // 64 keys per shared KV tile
   constexpr int kSubs = kTile / 16;  // 4 sub-tiles of 16 keys
-  constexpr int kRetainSubs = (RB == 1) ? kSubs : 2;  // 16 GRFs on RB=1 (100% KV retained), 8 GRFs on RB=2 (50% retained)
+  constexpr int kRetainSubs = (RB == 1) ? kSubs : 0;  // 16 GRFs on RB=1 (100% KV retained), 0 GRFs on RB=2 (0-spill)
+  static_assert(kRetainSubs == 0 || kRetainSubs == kSubs, "kRetainSubs must be 0 or kSubs");
   // SLM offsets in 4-byte float units (<= 51,200 B = 50 KiB <= 64 KiB):
   constexpr int kTokOff = 0;         // 64 int32s (256 B)
   constexpr int kMaskOff = 64;       // 64 uint32s (256 B): bit q set iff Q row q attends to key k
@@ -1186,17 +1187,19 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
         const int w_hi = p0 + q_live - 1;
         const int nw_u = w_hi - w_lo + 1;
         const bool prefix_fast = comp && ratio > 0 && (p0 + q_live) / ratio <= top_k;
-        const bool use_union_cache = (RB == 1) && comp && !prefix_fast && u_ids != nullptr;
+        [[maybe_unused]] bool use_union_cache = false;
         int phase = 0;
         int tile_pos = 0;
         int max_nv = 0;
-        int u_total = 0;
+        [[maybe_unused]] int u_total = 0;
         if (comp) {
-          if (use_union_cache) {
-            u_total = u_counts[u_qg_offset + qg];
-          } else {
+          if constexpr (RB == 1) {
+            use_union_cache = !prefix_fast && u_ids != nullptr;
+            if (use_union_cache) u_total = u_counts[u_qg_offset + qg];
+          }
+          if (!use_union_cache) {
             if (lid < q_live) {
-              esimd::slm_scalar_store<int32_t>(so(kMergeCurOff + lid), 0);
+              if constexpr (RB == 1) esimd::slm_scalar_store<int32_t>(so(kMergeCurOff + lid), 0);
               esimd::slm_scalar_store<int32_t>(so(kMergeEndOff + lid), nsel_p[r0 + lid]);
             }
             esimd::barrier();
@@ -1392,9 +1395,9 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
             break;
           }
 
-          // Retain cooperatively loaded KV sub-tiles across Phase 1 (QK^T) and Phase 3 (split-BF16 PV).
-          // Each thread (w_id, i) holds 4 keys x 32 bf16 = 4 GRFs per retained sub-tile (16 GRFs for RB=1, 8 GRFs for RB=2).
-          esimd::simd<bf16, 128> kv_hold[kRetainSubs];
+          // Retain cooperatively loaded KV sub-tiles on RB=1 (16 GRFs, 0 Phase-3 reloads); RB=2 uses 0 GRFs to stay 0-spill.
+          using KvHoldT = std::conditional_t<(kRetainSubs > 0), esimd::simd<bf16, 128>[kSubs], int>;
+          [[maybe_unused]] KvHoldT kv_hold;
 
           // Phase 1 (QK^T) + Phase 2 (Online Softmax) in inner scope so sv[RB] is freed before Phase 3 (PV).
           {
@@ -1404,59 +1407,70 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
 
 #pragma unroll
             for (int sub = 0; sub < kSubs; ++sub) {
-              if (sub * 16 < nt) {
-                // Cooperative 16-key x 512-dim KV load into kKv0 / kKv1 (64 threads x 4 keys x 32 bf16).
-                const esimd::simd<int32_t, 4> sl4 = esimd::slm_block_load<int32_t, 4>(so(kTokOff + sub * 16 + w_id * 4));
+              if (sub * 16 >= nt) break;
+              // Cooperative 16-key x 512-dim KV load into kKv0 / kKv1 (64 threads x 4 keys x 32 bf16).
+              const esimd::simd<int32_t, 4> sl4 = esimd::slm_block_load<int32_t, 4>(so(kTokOff + sub * 16 + w_id * 4));
 #pragma unroll
-                for (int tl = 0; tl < 4; ++tl) {
-                  const int a = sl4[tl];
-                  const bf16 *src = a < 0 ? (lat + static_cast<size_t>(-1 - a) * kCsaL)
-                                          : (a & kBatchBit) ? (win_batch + static_cast<size_t>(a & ~kBatchBit) * kCsaL)
-                                                            : (win_ring + static_cast<size_t>(a) * kCsaL);
-                  esimd::simd<bf16, 32> kv32 = esimd::block_load<bf16, 32>(src + i * 32);
-                  if (sub < kRetainSubs) kv_hold[sub & (kRetainSubs - 1)].template select<32, 1>(tl * 32) = kv32;
-                  const int k_idx = w_id * 4 + tl;
-                  esimd::slm_block_store<bf16, 16>(so(kKv0Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(0)));
-                  esimd::slm_block_store<bf16, 16>(so(kKv1Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(16)));
-                }
-                esimd::barrier();
+              for (int tl = 0; tl < 4; ++tl) {
+                const int a = sl4[tl];
+                const bf16 *src = a < 0 ? (lat + static_cast<size_t>(-1 - a) * kCsaL)
+                                        : (a & kBatchBit) ? (win_batch + static_cast<size_t>(a & ~kBatchBit) * kCsaL)
+                                                          : (win_ring + static_cast<size_t>(a) * kCsaL);
+                esimd::simd<bf16, 32> kv32 = esimd::block_load<bf16, 32>(src + i * 32);
+                if constexpr (kRetainSubs > 0) kv_hold[sub].template select<32, 1>(tl * 32) = kv32;
+                const int k_idx = w_id * 4 + tl;
+                esimd::slm_block_store<bf16, 16>(so(kKv0Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(0)));
+                esimd::slm_block_store<bf16, 16>(so(kKv1Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(16)));
+              }
+              esimd::barrier();
 
 #pragma unroll
-                for (int rb = 0; rb < RB; ++rb) {
-                  esimd::simd<float, 128> c8(0.f);
+              for (int rb = 0; rb < RB; ++rb) {
+                esimd::simd<float, 128> c8(0.f);
+                {
+                  esimd::simd<uint32_t, 128> bd;
                   {
-                    esimd::simd<uint32_t, 128> kd, bd;
-                    kd.template select<64, 1>(0) = esimd::slm_block_load<uint32_t, 64>(so(kKv0Off + i * 128));
-                    kd.template select<64, 1>(64) = esimd::slm_block_load<uint32_t, 64>(so(kKv0Off + i * 128 + 64));
+                    esimd::simd<uint32_t, 64> kd0 = esimd::slm_block_load<uint32_t, 64>(so(kKv0Off + i * 128));
 #pragma unroll
-                    for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
-                    c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>().read(), qa0[rb]);
+                    for (int pp = 0; pp < 8; ++pp) bd.template select<8, 1>(pp * 16) = kd0.template select<8, 8>(pp);
                   }
                   {
-                    esimd::simd<uint32_t, 128> kd, bd;
-                    kd.template select<64, 1>(0) = esimd::slm_block_load<uint32_t, 64>(so(kKv1Off + i * 128));
-                    kd.template select<64, 1>(64) = esimd::slm_block_load<uint32_t, 64>(so(kKv1Off + i * 128 + 64));
+                    esimd::simd<uint32_t, 64> kd1 = esimd::slm_block_load<uint32_t, 64>(so(kKv0Off + i * 128 + 64));
 #pragma unroll
-                    for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
-                    c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>().read(), qa1[rb]);
+                    for (int pp = 0; pp < 8; ++pp) bd.template select<8, 1>(pp * 16 + 8) = kd1.template select<8, 8>(pp);
                   }
-                  const int sp_base = kSpOff + (w_id * kI + i) * 128;
-                  esimd::slm_block_store<float, 64>(so(sp_base), esimd::simd<float, 64>(c8.template select<64, 1>(0)));
-                  esimd::slm_block_store<float, 64>(so(sp_base + 64), esimd::simd<float, 64>(c8.template select<64, 1>(64)));
-                  esimd::barrier();
-                  if (i < kCsaG) {
-                    esimd::simd<float, 16> acc(0.f);
-#pragma unroll
-                    for (int dg = 0; dg < kI; ++dg)
-                      acc += esimd::slm_block_load<float, 16>(so(kSpOff + (w_id * kI + dg) * 128 + i * 16));
-                    sv[rb].template select<16, 1>(sub * 16) = acc * kCsaAttnScale;
-                  }
-                  esimd::barrier();
+                  c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>().read(), qa0[rb]);
                 }
+                {
+                  esimd::simd<uint32_t, 128> bd;
+                  {
+                    esimd::simd<uint32_t, 64> kd0 = esimd::slm_block_load<uint32_t, 64>(so(kKv1Off + i * 128));
+#pragma unroll
+                    for (int pp = 0; pp < 8; ++pp) bd.template select<8, 1>(pp * 16) = kd0.template select<8, 8>(pp);
+                  }
+                  {
+                    esimd::simd<uint32_t, 64> kd1 = esimd::slm_block_load<uint32_t, 64>(so(kKv1Off + i * 128 + 64));
+#pragma unroll
+                    for (int pp = 0; pp < 8; ++pp) bd.template select<8, 1>(pp * 16 + 8) = kd1.template select<8, 8>(pp);
+                  }
+                  c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>().read(), qa1[rb]);
+                }
+                const int sp_base = kSpOff + (w_id * kI + i) * 128;
+                esimd::slm_block_store<float, 64>(so(sp_base), esimd::simd<float, 64>(c8.template select<64, 1>(0)));
+                esimd::slm_block_store<float, 64>(so(sp_base + 64), esimd::simd<float, 64>(c8.template select<64, 1>(64)));
+                esimd::barrier();
+                if (i < kCsaG) {
+                  esimd::simd<float, 16> acc(0.f);
+#pragma unroll
+                  for (int dg = 0; dg < kI; ++dg)
+                    acc += esimd::slm_block_load<float, 16>(so(kSpOff + (w_id * kI + dg) * 128 + i * 16));
+                  sv[rb].template select<16, 1>(sub * 16) = acc * kCsaAttnScale;
+                }
+                esimd::barrier();
               }
             }
 
-            // Phase 2: per-(row, head) masked online softmax -> kPvOff + kAlphaOff.
+            // Phase 2: per-(row, head) masked online softmax -> kPvOff + kAlphaOff (in-place on sv[rb]).
             if (i < kCsaG) {
               const esimd::simd<uint32_t, kTile> masks = esimd::slm_block_load<uint32_t, kTile>(so(kMaskOff));
 #pragma unroll
@@ -1465,16 +1479,15 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
                 if (q < q_live) {
                   const uint32_t qbit = 1u << static_cast<uint32_t>(q);
                   const esimd::simd_mask<kTile> invalid = (masks & qbit) == 0u;
-                  esimd::simd<float, kTile> srow = sv[rb];
-                  srow.merge(esimd::simd<float, kTile>(-INFINITY), invalid);
-                  const float Mh = esimd::hmax<float>(srow);
+                  sv[rb].merge(esimd::simd<float, kTile>(-INFINITY), invalid);
+                  const float Mh = esimd::hmax<float>(sv[rb]);
                   const float M_new = M_acc[rb] > Mh ? M_acc[rb] : Mh;
                   const float alpha = esimd::exp(esimd::simd<float, 1>(M_acc[rb] - M_new))[0];
-                  esimd::simd<float, kTile> pe = esimd::exp(srow - M_new);
-                  pe.merge(esimd::simd<float, kTile>(0.f), invalid);
-                  L_acc[rb] = L_acc[rb] * alpha + esimd::reduce<float>(pe, std::plus<>());
+                  sv[rb] = esimd::exp(sv[rb] - M_new);
+                  sv[rb].merge(esimd::simd<float, kTile>(0.f), invalid);
+                  L_acc[rb] = L_acc[rb] * alpha + esimd::reduce<float>(sv[rb], std::plus<>());
                   M_acc[rb] = M_new;
-                  esimd::slm_block_store<float, kTile>(so(kPvOff + (q * kCsaG + i) * kTile), pe);
+                  esimd::slm_block_store<float, kTile>(so(kPvOff + (q * kCsaG + i) * kTile), sv[rb]);
                   esimd::slm_scalar_store<float>(so(kAlphaOff + q * kCsaG + i), alpha);
                 }
               }
@@ -1482,7 +1495,7 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
             esimd::barrier();
           }
 
-          // Phase 3: Rescale accumulators + 2-part BF16 split PV DPAS reusing register-held KV across RB Q rows.
+          // Phase 3: Rescale accumulators + 2-part BF16 split PV DPAS across RB Q rows.
 #pragma unroll
           for (int rb = 0; rb < RB; ++rb) {
             const int q = rb * kW + w_id;
@@ -1499,78 +1512,88 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
 
 #pragma unroll
           for (int sub = 0; sub < kSubs; ++sub) {
-            if (sub * 16 < nt) {
-              esimd::simd<uint32_t, 16> sm16 = esimd::slm_block_load<uint32_t, 16>(so(kMaskOff + sub * 16));
-              esimd::simd<uint32_t, 8> sm8 = sm16.template select<8, 1>(0) | sm16.template select<8, 1>(8);
-              esimd::simd<uint32_t, 4> sm4 = sm8.template select<4, 1>(0) | sm8.template select<4, 1>(4);
-              const uint32_t sub_union = (static_cast<uint32_t>(sm4[0]) | static_cast<uint32_t>(sm4[1])) |
-                                         (static_cast<uint32_t>(sm4[2]) | static_cast<uint32_t>(sm4[3]));
-              if (nt > 16) {
-                if (sub < kRetainSubs) {
-                  // Refill SLM directly from register-held kv_hold (0 global KV reads in Phase 3).
+            if (sub * 16 >= nt) break;
+            esimd::simd<uint32_t, 16> sm16 = esimd::slm_block_load<uint32_t, 16>(so(kMaskOff + sub * 16));
+            esimd::simd<uint32_t, 8> sm8 = sm16.template select<8, 1>(0) | sm16.template select<8, 1>(8);
+            esimd::simd<uint32_t, 4> sm4 = sm8.template select<4, 1>(0) | sm8.template select<4, 1>(4);
+            const uint32_t sub_union = (static_cast<uint32_t>(sm4[0]) | static_cast<uint32_t>(sm4[1])) |
+                                       (static_cast<uint32_t>(sm4[2]) | static_cast<uint32_t>(sm4[3]));
+            if (nt > 16) {
+              if constexpr (kRetainSubs > 0) {
+                // Refill SLM directly from register-held kv_hold (0 global KV reads in Phase 3).
 #pragma unroll
-                  for (int tl = 0; tl < 4; ++tl) {
-                    const int k_idx = w_id * 4 + tl;
-                    esimd::slm_block_store<bf16, 16>(
-                        so(kKv0Off + i * 128 + k_idx * 8),
-                        esimd::simd<bf16, 16>(kv_hold[sub & (kRetainSubs - 1)].template select<16, 1>(tl * 32)));
-                    esimd::slm_block_store<bf16, 16>(
-                        so(kKv1Off + i * 128 + k_idx * 8),
-                        esimd::simd<bf16, 16>(kv_hold[sub & (kRetainSubs - 1)].template select<16, 1>(tl * 32 + 16)));
-                  }
-                } else {
-                  const esimd::simd<int32_t, 4> sl4 = esimd::slm_block_load<int32_t, 4>(so(kTokOff + sub * 16 + w_id * 4));
-#pragma unroll
-                  for (int tl = 0; tl < 4; ++tl) {
-                    const int a = sl4[tl];
-                    const bf16 *src = a < 0 ? (lat + static_cast<size_t>(-1 - a) * kCsaL)
-                                            : (a & kBatchBit) ? (win_batch + static_cast<size_t>(a & ~kBatchBit) * kCsaL)
-                                                              : (win_ring + static_cast<size_t>(a) * kCsaL);
-                    esimd::simd<bf16, 32> kv32 = esimd::block_load<bf16, 32>(src + i * 32);
-                    const int k_idx = w_id * 4 + tl;
-                    esimd::slm_block_store<bf16, 16>(so(kKv0Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(0)));
-                    esimd::slm_block_store<bf16, 16>(so(kKv1Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(16)));
-                  }
+                for (int tl = 0; tl < 4; ++tl) {
+                  const int k_idx = w_id * 4 + tl;
+                  esimd::slm_block_store<bf16, 16>(
+                      so(kKv0Off + i * 128 + k_idx * 8),
+                      esimd::simd<bf16, 16>(kv_hold[sub].template select<16, 1>(tl * 32)));
+                  esimd::slm_block_store<bf16, 16>(
+                      so(kKv1Off + i * 128 + k_idx * 8),
+                      esimd::simd<bf16, 16>(kv_hold[sub].template select<16, 1>(tl * 32 + 16)));
                 }
-                esimd::barrier();
-              }
+              } else {
+                const esimd::simd<int32_t, 4> sl4 = esimd::slm_block_load<int32_t, 4>(so(kTokOff + sub * 16 + w_id * 4));
 #pragma unroll
-              for (int half = 0; half < 2; ++half) {
-                const int kv_off = half == 0 ? kKv0Off : kKv1Off;
-                esimd::simd<bf16, 256> bv;
-                {
-                  esimd::simd<uint32_t, 128> kd;
-                  kd.template select<64, 1>(0) = esimd::slm_block_load<uint32_t, 64>(so(kv_off + i * 128));
-                  kd.template select<64, 1>(64) = esimd::slm_block_load<uint32_t, 64>(so(kv_off + i * 128 + 64));
-                  esimd::simd<bf16, 256> lt = kd.template bit_cast_view<bf16>();
-#pragma unroll
-                  for (int qq = 0; qq < 8; ++qq) {
-                    bv.template select<16, 2>(qq * 32) = lt.template select<16, 1>(2 * qq * 16);
-                    bv.template select<16, 2>(qq * 32 + 1) = lt.template select<16, 1>((2 * qq + 1) * 16);
-                  }
-                }
-#pragma unroll
-                for (int rb = 0; rb < RB; ++rb) {
-                  const int q = rb * kW + w_id;
-                  if (q < q_live && (sub_union & (1u << static_cast<uint32_t>(q))) != 0u) {
-                    esimd::simd<float, 128> pw;
-#pragma unroll
-                    for (int hh = 0; hh < kCsaG; ++hh)
-                      pw.template select<16, 1>(hh * 16) = esimd::slm_block_load<float, 16>(so(kPvOff + (q * kCsaG + hh) * kTile + sub * 16));
-                    const esimd::simd<bf16, 128> ph = pw;
-                    const esimd::simd<bf16, 128> pl = pw - esimd::simd<float, 128>(ph);
-                    if (half == 0) {
-                      o0[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o0[rb], bv, ph);
-                      o0[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o0[rb], bv, pl);
-                    } else {
-                      o1[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o1[rb], bv, ph);
-                      o1[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o1[rb], bv, pl);
-                    }
-                  }
+                for (int tl = 0; tl < 4; ++tl) {
+                  const int a = sl4[tl];
+                  const bf16 *src = a < 0 ? (lat + static_cast<size_t>(-1 - a) * kCsaL)
+                                          : (a & kBatchBit) ? (win_batch + static_cast<size_t>(a & ~kBatchBit) * kCsaL)
+                                                            : (win_ring + static_cast<size_t>(a) * kCsaL);
+                  esimd::simd<bf16, 32> kv32 = esimd::block_load<bf16, 32>(src + i * 32);
+                  const int k_idx = w_id * 4 + tl;
+                  esimd::slm_block_store<bf16, 16>(so(kKv0Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(0)));
+                  esimd::slm_block_store<bf16, 16>(so(kKv1Off + i * 128 + k_idx * 8), esimd::simd<bf16, 16>(kv32.template select<16, 1>(16)));
                 }
               }
-              if (nt > 16) esimd::barrier();
+              esimd::barrier();
             }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+              const int kv_off = half == 0 ? kKv0Off : kKv1Off;
+              esimd::simd<bf16, 256> bv;
+              {
+                esimd::simd<uint32_t, 64> kd0 = esimd::slm_block_load<uint32_t, 64>(so(kv_off + i * 128));
+                esimd::simd<bf16, 128> lt0 = kd0.template bit_cast_view<bf16>();
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq) {
+                  bv.template select<16, 2>(qq * 32) = lt0.template select<16, 1>(2 * qq * 16);
+                  bv.template select<16, 2>(qq * 32 + 1) = lt0.template select<16, 1>((2 * qq + 1) * 16);
+                }
+              }
+              {
+                esimd::simd<uint32_t, 64> kd1 = esimd::slm_block_load<uint32_t, 64>(so(kv_off + i * 128 + 64));
+                esimd::simd<bf16, 128> lt1 = kd1.template bit_cast_view<bf16>();
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq) {
+                  bv.template select<16, 2>((qq + 4) * 32) = lt1.template select<16, 1>(2 * qq * 16);
+                  bv.template select<16, 2>((qq + 4) * 32 + 1) = lt1.template select<16, 1>((2 * qq + 1) * 16);
+                }
+              }
+#pragma unroll
+              for (int rb = 0; rb < RB; ++rb) {
+                const int q = rb * kW + w_id;
+                if (q < q_live && (sub_union & (1u << static_cast<uint32_t>(q))) != 0u) {
+                  esimd::simd<bf16, 128> ph, pl;
+#pragma unroll
+                  for (int hh = 0; hh < kCsaG; ++hh) {
+                    const esimd::simd<float, 16> p16 =
+                        esimd::slm_block_load<float, 16>(so(kPvOff + (q * kCsaG + hh) * kTile + sub * 16));
+                    const esimd::simd<bf16, 16> h16 = p16;
+                    const esimd::simd<bf16, 16> l16 = p16 - esimd::simd<float, 16>(h16);
+                    ph.template select<16, 1>(hh * 16) = h16;
+                    pl.template select<16, 1>(hh * 16) = l16;
+                  }
+                  if (half == 0) {
+                    o0[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o0[rb], bv, ph);
+                    o0[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o0[rb], bv, pl);
+                  } else {
+                    o1[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o1[rb], bv, ph);
+                    o1[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(o1[rb], bv, pl);
+                  }
+                }
+              }
+            }
+            if (nt > 16) esimd::barrier();
           }
           esimd::barrier();
         }
