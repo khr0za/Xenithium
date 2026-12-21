@@ -743,10 +743,13 @@ template <bool QUAD>
 sycl::event reduce_rows_wire(sycl::queue &q, int m, int n, const float *part, const PairRowsWire &w, int p, bf16 *out) {
   const bool b16 = w.bf16 || (QUAD && hop3::policy().quad_bf16(n));
   const int cols = QUAD ? mail::quad_cols(m, n, b16) : pair_cols(m, n, b16);
-  if (QUAD && mail::quad_split(m, static_cast<size_t>(m) * (n / cols))) {  // reduce_rows' launch shape and slots
+  const bool split = QUAD && mail::quad_split(m, static_cast<size_t>(m) * (n / cols));
+  if (QUAD && (m >= hop3::kQuadCeMinRows || split)) {
     sycl::event ce_ev;
     if (try_reduce_quad_ce(q, m, n, part, w.quad, w.wait_cycles, w.error, b16, w.rows_max, w.n_max, p, out, &ce_ev))
       return ce_ev;
+  }
+  if (split) {  // reduce_rows' launch shape and slots
     hop3::ce_clean_dirty_inbox(q, w.quad, pair_rows_wire_words(w.rows_max, w.n_max, w.quad.cards), w.wait_cycles,
                                w.error);
     return reduce_quad_split_cols(q, m, n, part, w.quad, w.wait_cycles, w.error, b16, cols, w.rows_max, w.n_max,
@@ -769,9 +772,12 @@ template <bool QUAD>
 sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, const PairWire &w, int p, bf16 *out) {
   const bool b16 = w.bf16 || (QUAD && hop3::policy().quad_bf16(n));
   const int cols = QUAD ? mail::quad_cols(rows, n, b16) : pair_cols(rows, n, b16);
-  if (QUAD && mail::quad_split(rows, static_cast<size_t>(rows) * (n / cols))) {  // reduce's launch shape and slots
+  const bool split = QUAD && mail::quad_split(rows, static_cast<size_t>(rows) * (n / cols));
+  if (QUAD && (rows >= hop3::kQuadCeMinRows || split)) {
     sycl::event ce_ev;
     if (try_reduce_quad_ce(q, rows, n, part, w.quad, w.wait_cycles, w.error, b16, kM, n, p, out, &ce_ev)) return ce_ev;
+  }
+  if (split) {  // reduce's launch shape and slots
     hop3::ce_clean_dirty_inbox(q, w.quad, pair_wire_words(n, w.quad.cards), w.wait_cycles, w.error);
     return reduce_quad_split_cols(q, rows, n, part, w.quad, w.wait_cycles, w.error, b16, cols, kM, n, 1, p, out);
   }
@@ -1017,6 +1023,7 @@ class OctQuantI8RsSliceK;
 class OctGatherTakeK;
 class OctGatherTakeSliceK;
 class CeFlagNotifyWaitK;
+class CeDeviceFlagK;
 template <int COLS, bool I8>
 class OctDmaWaitAddK;
 template <bool I8>
@@ -1026,6 +1033,8 @@ class OctDmaWaitAddCeK;
 class OctCeAgTakeK;
 template <int WG, bool NORM, bool LAG>
 class OctCeAgMhcPostPreK;
+template <int KC>
+class OctCeAgMhcPostPreMpkK;
 template <bool B16>
 class QuadCeRsPackK;
 template <bool B16>
@@ -1695,10 +1704,11 @@ sycl::event hop3::wait_add_ce_slice(sycl::queue &q, const Plan &plan, const Pair
 // and scatters each peer's 128-bf16 stripes into out (shared by TP8 and TP4 prefill).
 sycl::event hop3::ce_ag_take_slice(sycl::queue &q, int own_rank, int tok0, int ntok, size_t stripes,
                                    const uint8_t *recv_base, size_t peer_stride_bytes, const uint32_t *ce_flags_own,
-                                   uint32_t ag_seq, uint64_t wait_cycles, uint32_t *error, bf16 *out) {
+                                   uint32_t ag_seq, uint64_t wait_cycles, uint32_t *error, bf16 *out,
+                                   const uint32_t *ag_cnt_ptr) {
   constexpr int N = mail::kMailMsgWords;
-  constexpr size_t kWg = 16;
   const size_t items = static_cast<size_t>(ntok) * stripes;
+  const size_t kWg = items <= 160u ? 4u : (items <= 320u ? 8u : 16u);
   const size_t global = (items + kWg - 1u) / kWg * kWg;
   const size_t base_tile = static_cast<size_t>(tok0) * stripes;
   return q.parallel_for<OctCeAgTakeK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -1706,7 +1716,8 @@ sycl::event hop3::ce_ag_take_slice(sycl::queue &q, int own_rank, int tok0, int n
     const size_t gid = it.get_global_id(0);
     const size_t lid = it.get_local_id(0);
     if (lid == 0) {
-      const bool ok = hop3::wait_ce_flags(ce_flags_own, own_rank, ag_seq, wait_cycles, error);
+      const uint32_t want = hop3::ce_resolve_want(ag_cnt_ptr, ag_seq);
+      const bool ok = hop3::wait_ce_flags(ce_flags_own, own_rank, want, wait_cycles, error);
       esimd::slm_scalar_store<uint32_t>(0u, ok ? 1u : 0u);
     }
     esimd::barrier();
@@ -1730,9 +1741,9 @@ sycl::event hop3::ce_ag_take_slice(sycl::queue &q, int own_rank, int tok0, int n
 template <int WG, bool NORM, bool LAG>
 sycl::event oct_ce_ag_mhc_post_pre_launch(sycl::queue &q, int own_rank, int tok0, int ntok, size_t stripes,
                                           const uint8_t *recv_base, size_t peer_stride_bytes,
-                                          const uint32_t *ce_flags_own, uint32_t ag_seq, uint64_t wait_cycles,
-                                          uint32_t *error, bf16 *block_out, const hop3::MhcPostPreArgs &mhc,
-                                          const bf16 *fn_vnni) {
+                                          const uint32_t *ce_flags_own, uint32_t ag_seq, const uint32_t *ag_cnt_ptr,
+                                          uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
+                                          const hop3::MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
   constexpr int kBr = 4;
   constexpr uint32_t kMhcSlm = mhc_esimd::single_pass_slm_bytes<true, WG>();
   const MhcShape s = mhc.shape;
@@ -1751,7 +1762,8 @@ sycl::event oct_ce_ag_mhc_post_pre_launch(sycl::queue &q, int own_rank, int tok0
           const int live = (tok0 + ntok) - r0 < kBr ? (tok0 + ntok) - r0 : kBr;
           const int lid = static_cast<int>(it.get_local_id(1));
           if (lid == 0) {
-            const bool ok = hop3::wait_ce_flags(ce_flags_own, own_rank, ag_seq, wait_cycles, error);
+            const uint32_t want = hop3::ce_resolve_want(ag_cnt_ptr, ag_seq);
+            const bool ok = hop3::wait_ce_flags(ce_flags_own, own_rank, want, wait_cycles, error);
             esimd::slm_scalar_store<uint32_t>(kMhcSlm, ok ? 1u : 0u);
           }
           esimd::barrier();
@@ -1783,25 +1795,25 @@ sycl::event hop3::ce_ag_mhc_post_pre_slice(sycl::queue &q, int own_rank, int tok
                                            const uint8_t *recv_base, size_t peer_stride_bytes,
                                            const uint32_t *ce_flags_own, uint32_t ag_seq, uint64_t wait_cycles,
                                            uint32_t *error, bf16 *block_out, const MhcPostPreArgs &mhc,
-                                           const bf16 *fn_vnni) {
+                                           const bf16 *fn_vnni, const uint32_t *ag_cnt_ptr) {
   const bool wg40 = mhc.shape.hidden == 5120;
   const bool norm = mhc.norm_w != nullptr;
   const bool lag = mhc.shape.lag_pre;
   auto launch = [&]<int WG>() {
     if (norm) {
       return lag ? oct_ce_ag_mhc_post_pre_launch<WG, true, true>(q, own_rank, tok0, ntok, stripes, recv_base,
-                                                                 peer_stride_bytes, ce_flags_own, ag_seq, wait_cycles,
-                                                                 error, block_out, mhc, fn_vnni)
+                                                                 peer_stride_bytes, ce_flags_own, ag_seq, ag_cnt_ptr,
+                                                                 wait_cycles, error, block_out, mhc, fn_vnni)
                  : oct_ce_ag_mhc_post_pre_launch<WG, true, false>(q, own_rank, tok0, ntok, stripes, recv_base,
-                                                                  peer_stride_bytes, ce_flags_own, ag_seq, wait_cycles,
-                                                                  error, block_out, mhc, fn_vnni);
+                                                                  peer_stride_bytes, ce_flags_own, ag_seq, ag_cnt_ptr,
+                                                                  wait_cycles, error, block_out, mhc, fn_vnni);
     }
     return lag ? oct_ce_ag_mhc_post_pre_launch<WG, false, true>(q, own_rank, tok0, ntok, stripes, recv_base,
-                                                                peer_stride_bytes, ce_flags_own, ag_seq, wait_cycles,
-                                                                error, block_out, mhc, fn_vnni)
+                                                                peer_stride_bytes, ce_flags_own, ag_seq, ag_cnt_ptr,
+                                                                wait_cycles, error, block_out, mhc, fn_vnni)
                : oct_ce_ag_mhc_post_pre_launch<WG, false, false>(q, own_rank, tok0, ntok, stripes, recv_base,
-                                                                 peer_stride_bytes, ce_flags_own, ag_seq, wait_cycles,
-                                                                 error, block_out, mhc, fn_vnni);
+                                                                 peer_stride_bytes, ce_flags_own, ag_seq, ag_cnt_ptr,
+                                                                 wait_cycles, error, block_out, mhc, fn_vnni);
   };
   return wg40 ? launch.template operator()<mhc_esimd::kWgPipe5120>()
               : launch.template operator()<mhc_esimd::kWgPipe4096>();
@@ -2185,11 +2197,14 @@ inline constexpr int kNP = mhc_esimd::kNP;
 inline constexpr uint32_t kSlmPostHalf = static_cast<uint32_t>(kSub * kWg * kChunk * sizeof(bf16));  // 8,192 B
 inline constexpr uint32_t kSlmWorkBytes = static_cast<uint32_t>(kWg * kSub * 32 * sizeof(float));    // 16,384 B
 static_assert(kSlmPostHalf * 2u == kSlmWorkBytes, "mpk128: double-buffered SLM layout");
-inline constexpr uint32_t kSlmBv = kSlmWorkBytes;             // 8 * 128 bf16 = 2,048 B
-inline constexpr uint32_t kSlmPrevPre = kSlmBv + 2048u;       // 16 * 4 floats = 256 B
-inline constexpr uint32_t kSlmSsRow = kSlmPrevPre + 256u;     // 8 * 4 floats = 128 B (reused for xr[0..15])
-inline constexpr uint32_t kSlmFlag = kSlmSsRow + 128u;        // 64 B
-inline constexpr uint32_t kSlmTotal = kSlmFlag + 64u;         // 18,880 B
+inline constexpr uint32_t kSlmBv = kSlmWorkBytes;  // 8 * 128 bf16 = 2,048 B
+inline constexpr uint32_t kSlmPrevPre = kSlmBv + 2048u;
+inline constexpr uint32_t kSlmPrevPreBytes = static_cast<uint32_t>(hop3::kWideRsMaxTokens) * 16u;  // 32 * 16 = 512 B
+inline constexpr uint32_t kSlmSsRow = kSlmPrevPre + kSlmPrevPreBytes;
+inline constexpr uint32_t kSlmSsRowBytes =
+    static_cast<uint32_t>((kSub * kQtr > hop3::kWideRsMaxTokens ? kSub * kQtr : hop3::kWideRsMaxTokens) * sizeof(float));
+inline constexpr uint32_t kSlmFlag = kSlmSsRow + kSlmSsRowBytes;  // 64 B
+inline constexpr uint32_t kSlmTotal = kSlmFlag + 64u;             // 19,136 B
 
 template <int KC, bool SMALL>
 inline void finish_subblock(int kc, int lid, int st, int qtr, int rs, int live, int H, int K, int h0, size_t kcol,
@@ -2234,7 +2249,8 @@ inline void finish_subblock(int kc, int lid, int st, int qtr, int rs, int live, 
       const esimd::simd<float, kChunk> v1 = esimd::slm_block_load<bf16, kChunk>(sbase + 1u * kChunk * sizeof(bf16));
       const esimd::simd<float, kChunk> v2 = esimd::slm_block_load<bf16, kChunk>(sbase + 2u * kChunk * sizeof(bf16));
       const esimd::simd<float, kChunk> v3 = esimd::slm_block_load<bf16, kChunk>(sbase + 3u * kChunk * sizeof(bf16));
-      const esimd::simd<float, kChunk> mv = pv[0] * v0 + pv[1] * v1 + pv[2] * v2 + pv[3] * v3;
+      const esimd::simd<float, kChunk> mv = static_cast<float>(pv[0]) * v0 + static_cast<float>(pv[1]) * v1 +
+                                            static_cast<float>(pv[2]) * v2 + static_cast<float>(pv[3]) * v3;
       if constexpr (SMALL) kept[k] = mv;
       esimd::slm_scalar_store<float>(kSlmSsRow + static_cast<uint32_t>((rb * kQtr + qtr) * 4),
                                      esimd::reduce<float>(mv * mv, std::plus<>()));
@@ -2283,9 +2299,9 @@ inline void finish_epilogue(int kc, int lid, int st, int rows, int H, int K, int
     return;
   }
 
-  // Phase 2A: parallel Sinkhorn across WGs 0..rows-1 (rows <= 16 <= KC).
-  if (kc < rows) {
-    const size_t rpart = static_cast<size_t>(kc) * static_cast<size_t>(KC) * kNP;
+  // Phase 2A: parallel Sinkhorn across WGs 0..rows-1 (rows <= 32 <= KC).
+  for (int r = kc; r < rows; r += KC) {
+    const size_t rpart = static_cast<size_t>(r) * static_cast<size_t>(KC) * kNP;
     const int kc0 = lid * KC / kWg;
     const int kc1 = (lid + 1) * KC / kWg;
     esimd::simd<float, 32> psum(0.f);
@@ -2296,18 +2312,19 @@ inline void finish_epilogue(int kc, int lid, int st, int rows, int H, int K, int
       esimd::simd<float, 32> co = esimd::slm_block_load<float, 32>(0u);
 #pragma unroll
       for (int i = 1; i < kWg; ++i) co += esimd::slm_block_load<float, 32>(static_cast<uint32_t>(i * 32 * sizeof(float)));
-      (void)mhc_esimd::finish_mix_row(co, K, iters, false, eps, neps, base, scale, mix, nullptr, kc);
+      (void)mhc_esimd::finish_mix_row(co, K, iters, false, eps, neps, base, scale, mix, nullptr, r);
     }
+    if (r + KC < rows) esimd::barrier();
   }
 
-  // Phase 2B: all KC WGs normalize and store x in parallel (kept[] for rows<=8, L1-resident res for rows=9..16).
-  if (lid < rows) {
-    const float *rss = ss_buf + static_cast<size_t>(lid) * ss_stride;
+  // Phase 2B: all KC WGs normalize and store x in parallel (kept[] for rows<=8, L1-resident res for rows=9..32).
+  for (int r = lid; r < rows; r += kWg) {
+    const float *rss = ss_buf + static_cast<size_t>(r) * ss_stride;
     float ss_tot = esimd::reduce<float>(esimd::block_load<float, 32>(rss, kRdPart), std::plus<>());
     if constexpr (KC == 40) ss_tot += esimd::reduce<float>(esimd::block_load<float, 8>(rss + 32, kRdPart), std::plus<>());
     const float xr = static_cast<float>(
         esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0]);
-    esimd::slm_scalar_store<float>(kSlmSsRow + static_cast<uint32_t>(lid * 4), xr);
+    esimd::slm_scalar_store<float>(kSlmSsRow + static_cast<uint32_t>(r * 4), xr);
   }
   esimd::barrier();
 
@@ -2330,7 +2347,8 @@ inline void finish_epilogue(int kc, int lid, int st, int rows, int H, int K, int
       const esimd::simd<float, kChunk> v1 = esimd::block_load<bf16, kChunk>(res + rbase + H);
       const esimd::simd<float, kChunk> v2 = esimd::block_load<bf16, kChunk>(res + rbase + 2 * H);
       const esimd::simd<float, kChunk> v3 = esimd::block_load<bf16, kChunk>(res + rbase + 3 * H);
-      const esimd::simd<float, kChunk> mv = pv[0] * v0 + pv[1] * v1 + pv[2] * v2 + pv[3] * v3;
+      const esimd::simd<float, kChunk> mv = static_cast<float>(pv[0]) * v0 + static_cast<float>(pv[1]) * v1 +
+                                            static_cast<float>(pv[2]) * v2 + static_cast<float>(pv[3]) * v3;
       const float xr = esimd::slm_scalar_load<float>(kSlmSsRow + static_cast<uint32_t>(r * 4));
       esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(r) * H + h0, esimd::simd<bf16, kChunk>((mv * xr) * nw));
     }
@@ -2340,7 +2358,130 @@ inline void finish_epilogue(int kc, int lid, int st, int rows, int H, int K, int
 }
 }  // namespace mpk128
 
-// Fused 1-launch TP8 striped Hop-3 WaitAdd + intra-quad AG + mhc_post_pre cooperative MPK kernel (R=2..16).
+// Fused 40-WG (H=5120) / 32-WG (H=4096) Copy-Engine intra-socket AG + mhc_post_pre cooperative MPK kernel
+// for wide decode trees (R=12..32 on TP4 and R=16..32 on TP8). Saturates all 32 Xe2 cores, overlaps res and
+// prev.pre preload with Copy-Engine AG flight, and keeps peak GRFs <= 56 (0 B IGC spill).
+template <int KC>
+sycl::event oct_ce_ag_mhc_post_pre_mpk_launch(sycl::queue &q, int own_rank, int rows, size_t stripes,
+                                              const uint8_t *recv_base, size_t peer_stride_bytes,
+                                              const uint32_t *ce_flags_own, uint32_t ag_seq, const uint32_t *ag_cnt_ptr,
+                                              uint64_t wait_cycles, uint32_t *error, float *ss_buf, size_t ss_stride,
+                                              bf16 *block_out, const hop3::MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+  static_assert(KC == 32 || KC == 40, "oct_ce_ag_mhc_post_pre_mpk: KC must be 32 (H=4096) or 40 (H=5120)");
+  constexpr int N = mail::kMailMsgWords;
+  const MhcShape s = mhc.shape;
+  const int H = s.hidden, K = s.width(), iters = s.sinkhorn;
+  const float eps = s.eps, neps = s.norm_eps;
+  const float *base = mhc.weights.base, *scale = mhc.weights.scale, *norm_w = mhc.norm_w;
+  bf16 *res = mhc.res, *x = mhc.x;
+  MhcMix *mix = mhc.mix;
+  const MhcMix *prev = mhc.prev;
+  float *part = mhc.scratch.part;
+  uint32_t *count = mhc.scratch.count;
+
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<OctCeAgMhcPostPreMpkK<KC>>(
+        sycl::nd_range<1>(static_cast<size_t>(KC) * mpk128::kWg, mpk128::kWg),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<mpk128::kSlmTotal>();
+          const int kc = static_cast<int>(it.get_group(0));
+          const int lid = static_cast<int>(it.get_local_id(0));
+          const int st = lid >> 2, qtr = lid & 3;
+          const int col128 = kc * N;
+          const int h0 = col128 + qtr * mpk128::kChunk;
+          const size_t kcol = static_cast<size_t>(st) * H + h0;
+          const int owner = kc & 3;
+          const int lane = kc >> 2;
+          const bool is_owner = owner == own_rank;
+          const int live0 = rows < mpk128::kSub ? rows : mpk128::kSub;
+
+          // Overlap prev.pre snapshot and sub-block 0 res preload with Copy-Engine AG flight.
+          for (int r = lid; r < rows; r += mpk128::kWg) {
+            esimd::simd<float, 4> pv(0.f);
+            if (prev) {
+#pragma unroll
+              for (int i = 0; i < mpk128::kS; ++i) pv[i] = prev[r].pre[i];
+            } else {
+              pv[0] = 1.f;
+            }
+            esimd::slm_block_store<float, 4>(mpk128::kSlmPrevPre + static_cast<uint32_t>(r * 16), pv);
+          }
+          for (int rb = 0; rb < live0; ++rb) {
+            const size_t rbase = static_cast<size_t>(rb) * K;
+            const esimd::simd<bf16, mpk128::kChunk> rold =
+                esimd::block_load<bf16, mpk128::kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
+            esimd::slm_block_store<bf16, mpk128::kChunk>(
+                static_cast<uint32_t>(((rb * mpk128::kQtr + qtr) * mpk128::kS + st) * mpk128::kChunk * sizeof(bf16)),
+                rold);
+          }
+
+          if (lid == 0) {
+            const uint32_t want = hop3::ce_resolve_want(ag_cnt_ptr, ag_seq);
+            const bool ok = hop3::wait_ce_flags(ce_flags_own, own_rank, want, wait_cycles, error);
+            esimd::slm_scalar_store<uint32_t>(mpk128::kSlmFlag, ok ? 1u : 0u);
+          }
+          esimd::barrier();
+          if (esimd::slm_scalar_load<uint32_t>(mpk128::kSlmFlag) == 0u) return;
+
+          esimd::simd<float, mpk128::kChunk> kept[2];
+#pragma unroll 1
+          for (int rs = 0; rs < rows; rs += mpk128::kSub) {
+            const int live = rows - rs < mpk128::kSub ? rows - rs : mpk128::kSub;
+            if (rs > 0) {
+              esimd::barrier();
+              for (int rb = 0; rb < live; ++rb) {
+                const size_t rbase = static_cast<size_t>(rs + rb) * K;
+                const esimd::simd<bf16, mpk128::kChunk> rold =
+                    esimd::block_load<bf16, mpk128::kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
+                esimd::slm_block_store<bf16, mpk128::kChunk>(
+                    static_cast<uint32_t>(((rb * mpk128::kQtr + qtr) * mpk128::kS + st) * mpk128::kChunk * sizeof(bf16)),
+                    rold);
+              }
+            }
+            if (lid < live) {
+              const int row = rs + lid;
+              const size_t full = static_cast<size_t>(row) * static_cast<size_t>(H) + static_cast<size_t>(col128);
+              esimd::simd<bf16, N> bv128;
+              if (is_owner) {
+                bv128 = esimd::block_load<bf16, N>(block_out + full);
+              } else {
+                const int d = owner ^ own_rank;
+                const size_t local_at = (static_cast<size_t>(row) * stripes + static_cast<size_t>(lane)) * N;
+                const uint32_t *src =
+                    reinterpret_cast<const uint32_t *>(recv_base + static_cast<size_t>(d - 1) * peer_stride_bytes) +
+                    local_at / 2;
+                const esimd::simd<uint32_t, N / 2> words = esimd::block_load<uint32_t, N / 2>(src, split::kPeerLdUc);
+                bv128 = mail::unpack_bf16<N>(words);
+                bv128.copy_to(block_out + full);
+              }
+              esimd::slm_block_store<bf16, N>(mpk128::kSlmBv + static_cast<uint32_t>(lid * N * sizeof(bf16)), bv128);
+            }
+            esimd::barrier();
+            mpk128::finish_subblock<KC, false>(kc, lid, st, qtr, rs, live, H, K, h0, kcol, res, fn_vnni, mix, part,
+                                               ss_buf, ss_stride, kept);
+          }
+
+          mpk128::finish_epilogue<KC, false>(kc, lid, st, rows, H, K, h0, iters, eps, neps, base, scale, norm_w, res, x,
+                                             mix, part, ss_buf, ss_stride, count, wait_cycles, error, kept);
+        });
+  });
+}
+
+sycl::event hop3::ce_ag_mhc_post_pre_mpk(sycl::queue &q, int own_rank, int rows, size_t stripes,
+                                         const uint8_t *recv_base, size_t peer_stride_bytes,
+                                         const uint32_t *ce_flags_own, uint32_t ag_seq, const uint32_t *ag_cnt_ptr,
+                                         uint64_t wait_cycles, uint32_t *error, float *ss_buf, size_t ss_stride,
+                                         bf16 *block_out, const MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+  if (mhc.shape.hidden == 5120)
+    return oct_ce_ag_mhc_post_pre_mpk_launch<40>(q, own_rank, rows, stripes, recv_base, peer_stride_bytes, ce_flags_own,
+                                                 ag_seq, ag_cnt_ptr, wait_cycles, error, ss_buf, ss_stride, block_out,
+                                                 mhc, fn_vnni);
+  return oct_ce_ag_mhc_post_pre_mpk_launch<32>(q, own_rank, rows, stripes, recv_base, peer_stride_bytes, ce_flags_own,
+                                               ag_seq, ag_cnt_ptr, wait_cycles, error, ss_buf, ss_stride, block_out,
+                                               mhc, fn_vnni);
+}
+
+// Fused 1-launch TP8 striped Hop-3 WaitAdd + intra-quad AG + mhc_post_pre cooperative MPK kernel (R=2..32).
 // Eliminates the separate mhc_post_pre launch and block_out global round-trip, overlaps DMA wait with res preload.
 template <int KC, bool I8, bool SMALL>
 sycl::event oct_dma_rs_ag_mhc_post_pre_mpk_launch(sycl::queue &q, const hop3::Plan &plan, const PairWire &wire,
@@ -2389,15 +2530,15 @@ sycl::event oct_dma_rs_ag_mhc_post_pre_mpk_launch(sycl::queue &q, const hop3::Pl
           const int live0 = rows < mpk128::kSub ? rows : mpk128::kSub;
 
           auto load_prewarm_r0 = [&]() SYCL_ESIMD_FUNCTION {
-            if (lid < rows) {
+            for (int r = lid; r < rows; r += mpk128::kWg) {
               esimd::simd<float, 4> pv(0.f);
               if (prev) {
 #pragma unroll
-                for (int i = 0; i < mpk128::kS; ++i) pv[i] = prev[lid].pre[i];
+                for (int i = 0; i < mpk128::kS; ++i) pv[i] = prev[r].pre[i];
               } else {
                 pv[0] = 1.f;
               }
-              esimd::slm_block_store<float, 4>(mpk128::kSlmPrevPre + static_cast<uint32_t>(lid * 16), pv);
+              esimd::slm_block_store<float, 4>(mpk128::kSlmPrevPre + static_cast<uint32_t>(r * 16), pv);
             }
             for (int rb = 0; rb < live0; ++rb) {
               const size_t rbase = static_cast<size_t>(rb) * K;
@@ -2596,15 +2737,15 @@ sycl::event quad_reduce_mhc_post_pre_mpk_launch(sycl::queue &q, int rows, int n,
           const int h0 = col128 + qtr * mpk128::kChunk;
           const size_t kcol = static_cast<size_t>(st) * H + h0;
 
-          if (lid < rows) {
+          for (int r = lid; r < rows; r += mpk128::kWg) {
             esimd::simd<float, 4> pv(0.f);
             if (prev) {
 #pragma unroll
-              for (int i = 0; i < mpk128::kS; ++i) pv[i] = prev[lid].pre[i];
+              for (int i = 0; i < mpk128::kS; ++i) pv[i] = prev[r].pre[i];
             } else {
               pv[0] = 1.f;
             }
-            esimd::slm_block_store<float, 4>(mpk128::kSlmPrevPre + static_cast<uint32_t>(lid * 16), pv);
+            esimd::slm_block_store<float, 4>(mpk128::kSlmPrevPre + static_cast<uint32_t>(r * 16), pv);
           }
 
           esimd::simd<float, mpk128::kChunk> kept[2];
@@ -2826,7 +2967,9 @@ struct QuadCeEntry {
   ze_device_handle_t devs[kWireCardsMax]{};
   uint32_t *flags[kWireCardsMax]{};
   uint32_t *seq_tab[kWireCardsMax]{};
+  uint8_t *dec_recv[kWireCardsMax]{};
   ze_ipc_mem_handle_t flag_ipc[kWireCardsMax]{};
+  ze_ipc_mem_handle_t dec_recv_ipc[kWireCardsMax]{};
   uint8_t *tp4_stage[kWireCardsMax]{};
   size_t tp4_stage_bytes[kWireCardsMax]{};
   std::vector<uint8_t *> tp4_retired;
@@ -2855,11 +2998,13 @@ QuadCeEntry *find_quad_ce_locked(QuadCeCache &cache, ze_context_handle_t zctx, c
   return it != cache.map.end() ? it->second.get() : nullptr;
 }
 
-QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t inbox_words, bool mark_dirty) {
-  if (!quad.complete() || q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero ||
-      !q.is_in_order() || queue_is_recording(q))
+QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t inbox_words, bool mark_dirty,
+                                    bool allow_recording = false) {
+  const bool recording = queue_is_recording(q);
+  if (!quad.complete() || q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero || !q.is_in_order())
     return nullptr;
-  if (!hop3::copy_queue(q)) return nullptr;
+  if (recording && !allow_recording) return nullptr;
+  if (!recording && !hop3::copy_queue(q)) return nullptr;
   const sycl::context sctx = q.get_context();
   const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(sctx);
   const int sock = quad.card & ~3;
@@ -2886,7 +3031,7 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
       if (devs[i] == devs[j]) return nullptr;
 
   auto &cache = quad_ce_cache();
-  std::lock_guard<std::mutex> lk(cache.mu);
+  std::unique_lock<std::mutex> lk(cache.mu);
   const auto it = cache.map.find(key);
   if (it != cache.map.end()) {
     QuadCeEntry *e = it->second.get();
@@ -2900,6 +3045,12 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
           g_ce_dirty_count.fetch_add(1, std::memory_order_release);
         }
         if (inbox_words > e->dirty_words[rank]) e->dirty_words[rank] = inbox_words;
+      }
+      if (recording && e->has_last_ce_ev[rank]) {
+        sycl::event pending_ev = e->last_ce_ev[rank];
+        e->has_last_ce_ev[rank] = false;
+        lk.unlock();
+        pending_ev.wait();
       }
       return e;
     }
@@ -2915,12 +3066,15 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
   desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
   ze_command_list_handle_t sync_cmd[kWireCardsMax]{};
   bool ipc_ok[kWireCardsMax]{};
+  bool dec_ipc_ok[kWireCardsMax]{};
   auto cleanup = [&]() {
     for (int r = 0; r < kWireCardsMax; ++r) {
       if (sync_cmd[r]) (void)zeCommandListDestroy(sync_cmd[r]);
       if (ipc_ok[r]) (void)zeMemPutIpcHandle(zctx, entry->flag_ipc[r]);
+      if (dec_ipc_ok[r]) (void)zeMemPutIpcHandle(zctx, entry->dec_recv_ipc[r]);
       if (entry->flags[r]) (void)zeMemFree(zctx, entry->flags[r]);
       if (entry->seq_tab[r]) (void)zeMemFree(zctx, entry->seq_tab[r]);
+      if (entry->dec_recv[r]) (void)zeMemFree(zctx, entry->dec_recv[r]);
     }
   };
 
@@ -2929,19 +3083,23 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
     for (size_t w = 0; w < hop3::kCeFlagLineStride; ++w) host_seq[static_cast<size_t>(i) * hop3::kCeFlagLineStride + w] = i;
 
   for (int r = 0; r < kWireCardsMax; ++r) {
-    void *fp = nullptr, *sp = nullptr;
+    void *fp = nullptr, *sp = nullptr, *dp = nullptr;
     if (zeMemAllocDevice(zctx, &desc, kCeFlagAllocBytes, 4096, devs[r], &fp) != ZE_RESULT_SUCCESS || !fp ||
-        zeMemAllocDevice(zctx, &desc, kCeSeqTabBytes, 4096, devs[r], &sp) != ZE_RESULT_SUCCESS || !sp) {
+        zeMemAllocDevice(zctx, &desc, kCeSeqTabBytes, 4096, devs[r], &sp) != ZE_RESULT_SUCCESS || !sp ||
+        zeMemAllocDevice(zctx, &desc, hop3::kDecCeRecvBytes, 4096, devs[r], &dp) != ZE_RESULT_SUCCESS || !dp) {
       if (fp) (void)zeMemFree(zctx, fp);
       if (sp) (void)zeMemFree(zctx, sp);
+      if (dp) (void)zeMemFree(zctx, dp);
       cleanup();
       return nullptr;
     }
     entry->flags[r] = static_cast<uint32_t *>(fp);
     entry->seq_tab[r] = static_cast<uint32_t *>(sp);
+    entry->dec_recv[r] = static_cast<uint8_t *>(dp);
     for (int o = 0; o < kWireCardsMax; ++o) {
       if (o == r) continue;
-      if (zeContextMakeMemoryResident(zctx, devs[o], entry->flags[r], kCeFlagAllocBytes) != ZE_RESULT_SUCCESS) {
+      if (zeContextMakeMemoryResident(zctx, devs[o], entry->flags[r], kCeFlagAllocBytes) != ZE_RESULT_SUCCESS ||
+          zeContextMakeMemoryResident(zctx, devs[o], entry->dec_recv[r], hop3::kDecCeRecvBytes) != ZE_RESULT_SUCCESS) {
         cleanup();
         return nullptr;
       }
@@ -2951,6 +3109,11 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
       return nullptr;
     }
     ipc_ok[r] = true;
+    if (zeMemGetIpcHandle(zctx, entry->dec_recv[r], &entry->dec_recv_ipc[r]) != ZE_RESULT_SUCCESS) {
+      cleanup();
+      return nullptr;
+    }
+    dec_ipc_ok[r] = true;
     ze_command_queue_desc_t qd{};
     qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
     qd.ordinal = static_cast<uint32_t>(copy_ords[r]);
@@ -2969,13 +3132,16 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
       return nullptr;
     }
   }
-  // Bind peer flag and inbox pages into every sender's Copy Engine page table while idle (zero lazy-import stall).
+  // Bind peer flag, decode-recv, and inbox pages into every sender's Copy Engine page table while idle.
   constexpr size_t kProbeScratchOff = kCeFlagAllocBytes / sizeof(uint32_t) - hop3::kCeFlagLineStride;
   for (int o = 0; o < kWireCardsMax; ++o) {
     for (int r = 0; r < kWireCardsMax; ++r) {
       if (o == r) continue;
       if (zeCommandListAppendMemoryCopy(sync_cmd[o], entry->flags[r] + static_cast<size_t>(o) * hop3::kCeFlagLineStride,
                                         entry->seq_tab[o], hop3::kCeFlagLineStride * sizeof(uint32_t), nullptr, 0,
+                                        nullptr) != ZE_RESULT_SUCCESS ||
+          zeCommandListAppendMemoryCopy(sync_cmd[o], entry->dec_recv[r], entry->seq_tab[o],
+                                        hop3::kCeFlagLineStride * sizeof(uint32_t), nullptr, 0,
                                         nullptr) != ZE_RESULT_SUCCESS ||
           zeCommandListAppendMemoryCopy(sync_cmd[o], entry->flags[o] + kProbeScratchOff, key.inboxes[r],
                                         hop3::kCeFlagLineStride * sizeof(uint32_t), nullptr, 0,
@@ -3027,7 +3193,7 @@ template <bool B16>
 sycl::event quad_ce_rs_pack(sycl::queue &q, int own_rank, const float *part, size_t base_row_elems, size_t items,
                             uint8_t *pack_base, size_t peer_stride_bytes, uint32_t zero) {
   constexpr int N = mail::kMailMsgWords;
-  constexpr size_t kWg = 16;
+  const size_t kWg = items <= 160u ? 4u : (items <= 320u ? 8u : 16u);
   const size_t global = (items + kWg - 1u) / kWg * kWg;
   return q.parallel_for<QuadCeRsPackK<B16>>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
@@ -3053,16 +3219,17 @@ template <bool B16>
 sycl::event quad_ce_rs_sum(sycl::queue &q, int own_rank, const float *part, size_t base_row_elems, size_t items,
                            const uint8_t *recv_base, size_t peer_stride_bytes, const uint32_t *ce_flags_own,
                            uint32_t rs_seq, uint64_t wait_cycles, uint32_t *error, bf16 *out, bf16 *ag_send_buf,
-                           uint32_t zero) {
+                           uint32_t zero, const uint32_t *rs_cnt_ptr = nullptr) {
   constexpr int N = mail::kMailMsgWords;
-  constexpr size_t kWg = 16;
+  const size_t kWg = items <= 160u ? 4u : (items <= 320u ? 8u : 16u);
   const size_t global = (items + kWg - 1u) / kWg * kWg;
   return q.parallel_for<QuadCeRsSumK<B16>>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<64>();
     const size_t gid = it.get_global_id(0);
     const size_t lid = it.get_local_id(0);
     if (lid == 0) {
-      const bool ok = hop3::wait_ce_flags(ce_flags_own, own_rank, rs_seq, wait_cycles, error);
+      const uint32_t want = hop3::ce_resolve_want(rs_cnt_ptr, rs_seq);
+      const bool ok = hop3::wait_ce_flags(ce_flags_own, own_rank, want, wait_cycles, error);
       esimd::slm_scalar_store<uint32_t>(0u, ok ? 1u : 0u);
     }
     esimd::barrier();
@@ -3102,8 +3269,130 @@ bool try_reduce_quad_ce(sycl::queue &q, int rows, int n, const float *part, cons
   if (total_units < 2) return false;
   const size_t stripes_per_unit = static_cast<size_t>(unit_width / (4 * N));
   const int unit_rank_w = unit_width / 4;
+  const size_t rs_full_b = hop3::ce_peer_stride_bytes(total_units, unit_rank_w, b16);
+  const size_t ag_full_b = hop3::ce_peer_stride_bytes(total_units, unit_rank_w, true);
+  const bool use_dec_recv = rows <= hop3::kWideRsMaxTokens && n <= hop3::kDecCeMaxN &&
+                            total_units <= hop3::kWideRsMaxTokens && 3u * rs_full_b <= hop3::kDecCeRsParityBytes &&
+                            3u * ag_full_b <= hop3::kDecCeAgParityBytes;
+
+  if (use_dec_recv) {
+    // Wide decode TP4 CE RS+AG (R=12..32): uses dedicated 1.44 MiB/card dec_recv (0 quad.inbox pollution ->
+    // 100% StepGraph replay-safe with shader R=1..11 interleaving) and 40-WG OctCeAgMhcPostPreMpkK.
+    const bool recording = queue_is_recording(q);
+    QuadCeEntry *e = lookup_or_init_quad_ce(q, quad, 0, false, true);
+    if (!e || !e->dec_recv[0]) return false;
+    sycl::queue *cq = recording ? nullptr : hop3::copy_queue(q);
+    if (!recording && !cq) return false;
+    const int rank = quad.card & 3;
+    const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+    const size_t ss_off = (3u * rs_full_b + ag_full_b + 255u) & ~size_t(255u);
+    const size_t need_stage = ss_off + static_cast<size_t>(total_units) * 64u * sizeof(float);
+    uint8_t *stage_base = ensure_tp4_stage(e, zctx, rank, need_stage);
+    if (!stage_base) return false;
+    if (!recording) hop3::ce_wait_prev_stage(q, quad);
+    const int p = parity & 1;
+    const size_t r0_off = hop3::ce_dec_rs_off(p);
+    const size_t r1_off = hop3::ce_dec_ag_off(p);
+    const size_t items = static_cast<size_t>(total_units) * stripes_per_unit;
+    const uint32_t zero = static_cast<uint32_t>(rows < 0);
+    const bool fuse_mhc = mhc != nullptr && fn_vnni != nullptr && by_tok;
+    const bool fuse_mpk = fuse_mhc && mhc->norm_w != nullptr && mhc->shape.lag_pre && mhc->scratch.part != nullptr &&
+                          mhc->scratch.count != nullptr && total_units <= mhc->shape.rows_cap &&
+                          mhc_esimd::has_32_xe_cores(q);
+    bf16 *ag_send_s = reinterpret_cast<bf16 *>(stage_base + 3u * rs_full_b);
+    float *ss_disjoint = reinterpret_cast<float *>(stage_base + ss_off);
+
+    const sycl::event ev_pack =
+        b16 ? quad_ce_rs_pack<true>(q, rank, part, 0, items, stage_base, rs_full_b, zero)
+            : quad_ce_rs_pack<false>(q, rank, part, 0, items, stage_base, rs_full_b, zero);
+    uint32_t rs_seq = 0;
+    const uint32_t *own_rs_flags = nullptr;
+    const uint32_t *rs_cnt_ptr = nullptr;
+    if (recording) {
+      for (int k = 1; k < kWireCardsMax; ++k) {
+        const int peer_rank = hop3::ce_send_order(rank, k);
+        const int d = peer_rank ^ rank;
+        q.memcpy(e->dec_recv[peer_rank] + r0_off + static_cast<size_t>(d - 1) * rs_full_b,
+                 stage_base + static_cast<size_t>(d - 1) * rs_full_b, rs_full_b);
+      }
+      const size_t fl_off = hop3::ce_graph_rs_flag_off(p);
+      const size_t cnt_off = hop3::ce_graph_cnt_off(0, p);
+      hop3::ce_device_flag(q, rank, e->flags, fl_off, cnt_off);
+      own_rs_flags = e->flags[rank] + fl_off;
+      rs_cnt_ptr = e->flags[rank] + cnt_off;
+    } else {
+      rs_seq = hop3::ce_next_rs_seq(q, quad, p, 0);
+      const size_t rs_flag_off = hop3::ce_rs_flag_off(p, 0);
+      for (int k = 1; k < kWireCardsMax; ++k) {
+        const int peer_rank = hop3::ce_send_order(rank, k);
+        const int d = peer_rank ^ rank;
+        uint8_t *peer_r0 = e->dec_recv[peer_rank] + r0_off + static_cast<size_t>(d - 1) * rs_full_b;
+        const uint8_t *local_p = stage_base + static_cast<size_t>(d - 1) * rs_full_b;
+        if (k == 1) cq->memcpy(peer_r0, local_p, rs_full_b, ev_pack);
+        else cq->memcpy(peer_r0, local_p, rs_full_b);
+        cq->memcpy(e->flags[peer_rank] + rs_flag_off + static_cast<size_t>(rank) * hop3::kCeFlagLineStride,
+                   e->seq_tab[rank] + static_cast<size_t>(rs_seq) * hop3::kCeFlagLineStride,
+                   hop3::kCeFlagLineStride * sizeof(uint32_t));
+      }
+      own_rs_flags = e->flags[rank] + rs_flag_off;
+    }
+    const uint8_t *own_r0 = e->dec_recv[rank] + r0_off;
+    const sycl::event ev_sum =
+        b16 ? quad_ce_rs_sum<true>(q, rank, part, 0, items, own_r0, rs_full_b, own_rs_flags, rs_seq, wait_cycles, error,
+                                   out, ag_send_s, zero, rs_cnt_ptr)
+            : quad_ce_rs_sum<false>(q, rank, part, 0, items, own_r0, rs_full_b, own_rs_flags, rs_seq, wait_cycles,
+                                    error, out, ag_send_s, zero, rs_cnt_ptr);
+    uint32_t ag_seq = 0;
+    const uint32_t *own_ag_flags = nullptr;
+    const uint32_t *ag_cnt_ptr = nullptr;
+    sycl::event last_ag_ev{};
+    if (recording) {
+      for (int k = 1; k < kWireCardsMax; ++k) {
+        const int peer_rank = hop3::ce_send_order(rank, k);
+        const int d = peer_rank ^ rank;
+        q.memcpy(e->dec_recv[peer_rank] + r1_off + static_cast<size_t>(d - 1) * ag_full_b, ag_send_s, ag_full_b);
+      }
+      const size_t fl_off = hop3::ce_graph_ag_flag_off(p);
+      const size_t cnt_off = hop3::ce_graph_cnt_off(1, p);
+      hop3::ce_device_flag(q, rank, e->flags, fl_off, cnt_off);
+      own_ag_flags = e->flags[rank] + fl_off;
+      ag_cnt_ptr = e->flags[rank] + cnt_off;
+    } else {
+      ag_seq = hop3::ce_next_ag_seq(q, quad, p, 0);
+      const size_t ag_flag_off = hop3::ce_ag_flag_off(p, 0);
+      for (int k = 1; k < kWireCardsMax; ++k) {
+        const int peer_rank = hop3::ce_send_order(rank, k);
+        const int d = peer_rank ^ rank;
+        uint8_t *peer_r1 = e->dec_recv[peer_rank] + r1_off + static_cast<size_t>(d - 1) * ag_full_b;
+        if (k == 1) cq->memcpy(peer_r1, ag_send_s, ag_full_b, ev_sum);
+        else cq->memcpy(peer_r1, ag_send_s, ag_full_b);
+        last_ag_ev = cq->memcpy(e->flags[peer_rank] + ag_flag_off + static_cast<size_t>(rank) * hop3::kCeFlagLineStride,
+                                e->seq_tab[rank] + static_cast<size_t>(ag_seq) * hop3::kCeFlagLineStride,
+                                hop3::kCeFlagLineStride * sizeof(uint32_t));
+      }
+      own_ag_flags = e->flags[rank] + ag_flag_off;
+    }
+    const uint8_t *own_r1 = e->dec_recv[rank] + r1_off;
+    sycl::event last_ev;
+    if (fuse_mpk) {
+      last_ev = hop3::ce_ag_mhc_post_pre_mpk(q, rank, total_units, stripes_per_unit, own_r1, ag_full_b, own_ag_flags,
+                                             ag_seq, ag_cnt_ptr, wait_cycles, error, ss_disjoint, 64u, out, *mhc,
+                                             fn_vnni);
+    } else if (fuse_mhc) {
+      last_ev = hop3::ce_ag_mhc_post_pre_slice(q, rank, 0, total_units, stripes_per_unit, own_r1, ag_full_b,
+                                               own_ag_flags, ag_seq, wait_cycles, error, out, *mhc, fn_vnni,
+                                               ag_cnt_ptr);
+    } else {
+      last_ev = hop3::ce_ag_take_slice(q, rank, 0, total_units, stripes_per_unit, own_r1, ag_full_b, own_ag_flags,
+                                       ag_seq, wait_cycles, error, out, ag_cnt_ptr);
+    }
+    if (!recording) hop3::ce_record_last_event(q, quad, last_ag_ev);
+    *ev_out = last_ev;
+    return true;
+  }
+
   const size_t inbox_parity_bytes = static_cast<size_t>(rows_cap) * static_cast<size_t>(n_cap) * sizeof(uint32_t);
-  const size_t total_rs_bytes = 3u * hop3::ce_peer_stride_bytes(total_units, unit_rank_w, b16);
+  const size_t total_rs_bytes = 3u * rs_full_b;
 
   auto fits_ns = [&](int ns) -> bool {
     if (ns < 1 || ns > hop3::kMaxDmaSlices || total_units < ns) return false;
@@ -3237,11 +3526,53 @@ hop3::CeQuadInfo hop3::ce_prepare_tp8(sycl::queue &q, const WireQuad &quad, int 
   info.cq = copy_queue(q);
   if (!info.cq) return info;
   const int rank = quad.card & 3;
-  for (int r = 0; r < kWireCardsMax; ++r) info.flags[r] = e->flags[r];
+  for (int r = 0; r < kWireCardsMax; ++r) {
+    info.flags[r] = e->flags[r];
+    info.dec_recv[r] = e->dec_recv[r];
+  }
   info.seq_tab = e->seq_tab[rank];
   info.inbox_slot_bytes =
       (static_cast<size_t>(kPairRows) * static_cast<size_t>(n) / static_cast<size_t>(ring_slots)) * sizeof(uint32_t);
   return info;
+}
+
+hop3::CeQuadInfo hop3::ce_prepare_tp8_decode(sycl::queue &q, const WireQuad &quad) {
+  CeQuadInfo info{};
+  const bool recording = queue_is_recording(q);
+  QuadCeEntry *e = lookup_or_init_quad_ce(q, quad, 0, false, true);
+  if (!e) return info;
+  info.recording = recording;
+  if (!recording) {
+    info.cq = copy_queue(q);
+    if (!info.cq) return CeQuadInfo{};
+    info.seq_tab = e->seq_tab[quad.card & 3];
+  }
+  for (int r = 0; r < kWireCardsMax; ++r) {
+    info.flags[r] = e->flags[r];
+    info.dec_recv[r] = e->dec_recv[r];
+  }
+  return info;
+}
+
+sycl::event hop3::ce_device_flag(sycl::queue &q, int own_rank, uint32_t *const flags[kWireCardsMax], size_t flag_off,
+                                 size_t cnt_off) {
+  uint32_t *cnt = flags[own_rank] + cnt_off;
+  uint32_t *p0 = flags[(own_rank + 1) & 3] + flag_off + static_cast<size_t>(own_rank) * kCeFlagLineStride;
+  uint32_t *p1 = flags[(own_rank + 2) & 3] + flag_off + static_cast<size_t>(own_rank) * kCeFlagLineStride;
+  uint32_t *p2 = flags[(own_rank + 3) & 3] + flag_off + static_cast<size_t>(own_rank) * kCeFlagLineStride;
+  return q.parallel_for<CeDeviceFlagK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    constexpr auto kCntRd = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                              esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
+    constexpr auto kCntWr = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                              esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<64>};
+    esimd::simd<uint32_t, kCeFlagLineStride> v = esimd::block_load<uint32_t, kCeFlagLineStride>(cnt, kCntRd);
+    v += 1u;
+    esimd::block_store<uint32_t, kCeFlagLineStride>(cnt, v, kCntWr);
+    esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+    esimd::block_store<uint32_t, kCeFlagLineStride>(p0, v, kLineUc);
+    esimd::block_store<uint32_t, kCeFlagLineStride>(p1, v, kLineUc);
+    esimd::block_store<uint32_t, kCeFlagLineStride>(p2, v, kLineUc);
+  });
 }
 
 uint32_t hop3::ce_next_rs_seq(sycl::queue &q, const WireQuad &quad, int parity, int slot) {
