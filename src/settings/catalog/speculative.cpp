@@ -435,6 +435,18 @@ constexpr Setting kEntries[] = {
      .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash with the MTP drafter: in a draft call, the drafting segments' last-row norms run as one launch and a block's two input "
          "norms as one grid. The same sums in the same order. On by default; `0`: the single launches."},
+    {.key = "XEN_DSPARK_MARKOV_TOPK", .label = "DSpark Markov top-K prefilter (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 1024, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash DSpark drafter: prefilter Markov scoring to the top candidate tiles per card. `0` or empty: score the full local "
+         "vocabulary. `1`: 1,024 tokens per card (64 tiles). Above `1`: token count rounded up to 16-token tiles, up to 1,024."},
+    {.key = "XEN_DSPARK_BEAM_TREE", .label = "DSpark Markov beam tree nodes (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 16, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash DSpark drafter at one stream: expand an M=4 prefiltered Markov beam into a compact tree with native ancestor "
+         "bitmasks. `0` or empty: off. `1`: 16 nodes. `2`..`16`: maximum tree nodes including the root."},
+    {.key = "XEN_DSPARK_VARLEN", .label = "DSpark unpadded B=1 varlen verify (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash DSpark drafter at one stream: verify only active tokens after confidence truncation without padding back to full "
+         "chain width and enable online NNLS draft cost sizing in linear mode. `0` or empty: legacy linear padding (always on in tree mode). `1`: on."},
 };
 
 }  // namespace
