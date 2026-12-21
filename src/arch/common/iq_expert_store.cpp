@@ -610,7 +610,8 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
     slot_[i] = hot_[i / E]++;
     room -= bb[i / E];
   };
-  for (size_t i : hot_order(bb, E, cards_, budget, opt.rank, first_, end_, order_key_)) place(i);
+  if (!place_late_cold(bb, budget, opt.rank, place))
+    for (size_t i : hot_order(bb, E, cards_, budget, opt.rank, first_, end_, order_key_)) place(i);
   // A raw-scale layer can stop the prefix while a smaller palette blob
   // still fits. Spend only this stage's remainder, after exchange spares.
   if (opt.rank && budget >= 0 && sizes.size() > 1 && native_mx_stage()) {
@@ -1153,6 +1154,36 @@ const kernels::IqBlobLayout &IqExpertStore::layout(int m) const {
   return slots_[static_cast<size_t>(m)].lay;
 }
 
+// XEN_COLD_LAYER_MIN = N (unset or 0: off): every expert of the layers below N is hot, and the ranking gives the rest of
+// the budget to layers N and above. false: off, or this stage cannot do it, so load() ranks all its slots together.
+bool IqExpertStore::place_late_cold(const std::vector<size_t> &blob_bytes, int64_t budget, const std::vector<double> *rank,
+                                    const std::function<void(size_t)> &place) {
+  const long long layer = util::env_int("XEN_COLD_LAYER_MIN").value_or(0);
+  if (layer <= 0) return false;
+  const int split = static_cast<int>(std::clamp<long long>(layer - cfg_.first_layer, first_, end_));
+  uint64_t early = 0;
+  for (int m = first_; m < split; ++m) early += static_cast<uint64_t>(cfg_.experts) * blob_bytes[static_cast<size_t>(m)];
+  const bool fits = budget < 0 || early <= static_cast<uint64_t>(budget);
+  if (split == first_ || split == end_ || !fits) {
+    std::fprintf(stderr, "iq store: XEN_COLD_LAYER_MIN=%lld not used in slots [%d,%d): %s\n", layer, first_, end_,
+                 fits ? "the stage has no slot on one side of it" : "the slots below it do not fit the hot budget");
+    return false;
+  }
+  for (size_t i : hot_order(blob_bytes, cfg_.experts, cards_, budget, rank, first_, split, order_key_)) place(i);
+  const std::vector<double> early_key = order_key_;
+  const int64_t rest = budget < 0 ? budget : budget - static_cast<int64_t>(early);
+  for (size_t i : hot_order(blob_bytes, cfg_.experts, cards_, rest, rank, split, end_, order_key_)) place(i);
+  if (rank) std::copy(early_key.begin() + key(first_, 0), early_key.begin() + key(split, 0), order_key_.begin() + key(first_, 0));
+  std::fprintf(stderr, "iq store: XEN_COLD_LAYER_MIN=%lld: slots [%d,%d) have every expert on the cards, cold experts only in [%d,%d)\n",
+               layer, first_, split, split, end_);
+  return true;
+}
+
+bool IqExpertStore::layer_all_resident(int layer) const {
+  const int m = layer - cfg_.first_layer;
+  return loaded_ && m >= 0 && m < cfg_.layers && hot_[static_cast<size_t>(m)] == cfg_.experts;
+}
+
 int IqExpertStore::hot_count(int m) const {
   check(m, 0, 0);
   return hot_[static_cast<size_t>(m)];
@@ -1272,8 +1303,9 @@ void IqExpertStore::direct_setup(const IqStoreOptions &opt) {
                static_cast<unsigned long long>(cold), static_cast<double>(stats_.cold_bytes) / g);
 }
 
-// The full slab (the header comment): an extent for each cold expert and the spare extents, then the read of every cold
-// expert. false: the extents do not fit `bound`. one_size_bytes: what slots of the largest expert's size would take.
+// The full slab (the header comment): an extent for each cold expert and the spare extents (the mirror: an extent for each
+// expert and no spare extent), then the read of every extent's expert. false: the extents do not fit `bound`.
+// one_size_bytes: what slots of the largest expert's size would take.
 bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64_t one_size_bytes) {
   const int L = cfg_.layers, E = cfg_.experts;
   const double g = static_cast<double>(1ull << 30);
@@ -1298,14 +1330,25 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   std::vector<size_t> sizes(dclass_.begin() + first_, dclass_.begin() + end_);
   std::sort(sizes.begin(), sizes.end());
   sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
-  uint64_t need = 0;
+  uint64_t need = 0, all_bytes = 0;
   int cold = 0;
   for (int m = first_; m < end_; ++m) {
     need += static_cast<uint64_t>(E - hot_[static_cast<size_t>(m)]) * dclass_[static_cast<size_t>(m)];
+    all_bytes += static_cast<uint64_t>(E) * dclass_[static_cast<size_t>(m)];
     cold += E - hot_[static_cast<size_t>(m)];
   }
+  dmirror_ = false;
+  if (util::env_is_one("XEN_DIRECT_MIRROR")) {
+    dmirror_ = opt.spares > 0 && all_bytes <= bound;
+    if (dmirror_) need = all_bytes, cold = (end_ - first_) * E;
+    else
+      std::fprintf(stderr, "iq store: XEN_DIRECT_MIRROR=1 not used: %s (every expert takes %.2f GiB, the cache's size is %.2f GiB)\n",
+                   opt.spares > 0 ? "the mirror does not fit" : "live exchange is off, so no expert leaves the cards",
+                   static_cast<double>(all_bytes) / g, static_cast<double>(bound) / g);
+  }
+  const int spare_extents = dmirror_ ? 0 : opt.spares;
   const uint64_t cold_bytes = need;
-  for (const size_t z : sizes) need += static_cast<uint64_t>(opt.spares) * z;
+  for (const size_t z : sizes) need += static_cast<uint64_t>(spare_extents) * z;
   if (need > bound) {
     std::fprintf(stderr, "iq store: full slab off: %d cold experts and %d spare extents for each of %zu sizes take %.2f GiB, the cache's size is %.2f GiB "
                          "(XEN_DIRECT_CACHE_GIB, or cgroup room - 10 GiB and MemAvailable - 22 GiB; less %.2f GiB reserved): the cache of slots\n",
@@ -1318,7 +1361,7 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
     return static_cast<uint8_t *>(p);
   };
   slab_ = map_slab(), slab_bytes_ = need, dslot_bytes_ = read_bytes;
-  dslots_n_ = cold + opt.spares * static_cast<int>(sizes.size());
+  dslots_n_ = cold + spare_extents * static_cast<int>(sizes.size());
   if (shard) {
     dmx_ = IqMxSlab(slots_[static_cast<size_t>(first_)].lay, dslots_n_);
     // Bind disjoint ranges before first touch. TP4 owns one whole range
@@ -1352,7 +1395,7 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   std::vector<int> order;
   for (int m = first_; m < end_; ++m)
     for (int e = 0; e < E; ++e) {
-      if (is_hot_[key(m, e)]) continue;
+      if (is_hot_[key(m, e)] && !dmirror_) continue;
       dext_off_[static_cast<size_t>(s)] = at, dext_bytes_[static_cast<size_t>(s)] = dclass_[static_cast<size_t>(m)];
       dslots_[s].key = static_cast<int64_t>(key(m, e)), dslots_[s].pins = 1;  // the read's pin (direct_reader ends it)
       dslot_of_[key(m, e)] = s;
@@ -1360,7 +1403,7 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
       at += dclass_[static_cast<size_t>(m)], ++s;
     }
   for (const size_t z : sizes)
-    for (int i = 0; i < opt.spares; ++i) {
+    for (int i = 0; i < spare_extents; ++i) {
       dext_off_[static_cast<size_t>(s)] = at, dext_bytes_[static_cast<size_t>(s)] = z;
       dfree_.push_back(s);
       at += z, ++s;
@@ -1388,10 +1431,10 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   warm_ns_ = ns_since(t0);
   dready_calls_ = dread_calls_, dready_bytes_ = dread_bytes_;
   const double sec = static_cast<double>(warm_ns_.load()) * 1e-9;
-  std::fprintf(stderr, "iq store: full slab on: %d cold experts in %.2f GiB of extents (%.2f GiB of GGUF bytes; slots of one size would take %.2f GiB), "
+  std::fprintf(stderr, "iq store: %s on: %d experts in %.2f GiB of extents (the cold experts are %.2f GiB of GGUF bytes; slots of one size would take %.2f GiB), "
                        "%d spare extents (%.3f GiB), cache size %.2f GiB; all read in %.1f s with %d O_DIRECT readers (%.0f MB/s, %llu ranges buffered)\n",
-               cold, static_cast<double>(cold_bytes) / g, static_cast<double>(stats_.cold_bytes) / g, static_cast<double>(one_size_bytes) / g,
-               static_cast<int>(dfree_.size()), static_cast<double>(need - cold_bytes) / g, static_cast<double>(bound) / g, sec, dreaders_n_,
+               dmirror_ ? "host mirror" : "full slab", cold, static_cast<double>(cold_bytes) / g, static_cast<double>(stats_.cold_bytes) / g,
+               static_cast<double>(one_size_bytes) / g, static_cast<int>(dfree_.size()), static_cast<double>(need - cold_bytes) / g, static_cast<double>(bound) / g, sec, dreaders_n_,
                sec > 0 ? static_cast<double>(dready_bytes_) * 1e-6 / sec : 0.0, static_cast<unsigned long long>(dbuffered_.load()));
   int packed = 0;
   for (int m = 0; m < L; ++m) packed += dn_packed(m) ? 1 : 0;
@@ -1621,7 +1664,7 @@ std::string IqExpertStore::full_line() const {
 
 int IqExpertStore::back_take(int m) {
   check(m, 0, 0);
-  if (!dfull_) return -1;
+  if (!full()) return -1;  // the mirror: the leaving expert already has its extent
   std::lock_guard<std::mutex> lk(dmu_);
   for (size_t i = 0; i < dfree_.size(); ++i) {
     const int s = dfree_[i];
@@ -1729,7 +1772,9 @@ void IqExpertStore::relocate(int m, int e, uint8_t *const *to, bool hot, int ext
     std::lock_guard<std::mutex> lk(dmu_);
     const size_t k = key(m, e);
     const int s = dslot_of_[k];
-    if (hot && s >= 0) {  // the extent is a spare from now; ready stays 1 for the pins that still read it
+    if (dmirror_) {  // every expert keeps its extent, and its bytes never change after load()
+      if (s < 0 || extent >= 0) fail("relocate: host mirror: an expert without its extent, or an extent from back_take");
+    } else if (hot && s >= 0) {  // the extent is a spare from now; ready stays 1 for the pins that still read it
       dslots_[s].key = -1, dslot_of_[k] = -1;
       dfree_.push_back(s);
     } else if (!hot) {
