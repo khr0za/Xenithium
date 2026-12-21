@@ -20,8 +20,15 @@ namespace xenithium::arch::deepseek41 {
 
 namespace k = xenithium::kernels;
 namespace sx = sycl::ext::oneapi::experimental;
+namespace es = sycl::ext::intel::esimd;
 using namespace spark;
 using bf16 = sycl::ext::oneapi::bfloat16;
+
+template <class T> class DSpark41Norm;
+class DSpark41RopeTable;
+class DSpark41StoreKeys;
+class DSpark41Route;
+class DSpark41GatherFeatures;
 
 namespace {
 constexpr int tp = 4, groups = 8 / tp, heads = groups * 8;
@@ -31,7 +38,7 @@ constexpr int window = DSpark::window, depth_max = DSpark::max_depth;
 constexpr int feature_width = DSpark::taps * channels;
 constexpr int batch = DSpark::window;
 static_assert(batch <= k::kPairRows);
-constexpr int wg = 256;
+static_assert(rank_q % 256 == 0 && H % 256 == 0 && feature_width % 256 == 0);
 
 struct Mixer {
   k::MhcWeights weights;
@@ -48,89 +55,190 @@ struct Layer {
 
 template <class T>
 void norm(sycl::queue &q, int rows, int width, const T *x, const float *gamma, float *y) {
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * wg, wg), [=](sycl::nd_item<1> it) {
-    const int lane = it.get_local_linear_id(), off = it.get_group_linear_id() * width;
-    float ss = 0;
-    for (int j = lane; j < width; j += wg) {
-      const float v = x[off + j];
+  constexpr int items = 16;
+  q.parallel_for<DSpark41Norm<T>>(sycl::nd_range<1>(size_t(rows) * items, items),
+                                  [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<items * sizeof(float)>();
+    const int row = it.get_group(0), lane = it.get_local_id(0);
+    const size_t off = size_t(row) * width;
+    es::simd<float, 16> ss(0.f);
+    for (int j = lane * 16; j < width; j += items * 16) {
+      const es::simd<float, 16> v = es::block_load<T, 16>(x + off + j);
       ss += v * v;
     }
-    const float inv = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / width + 1e-20f);
-    for (int j = lane; j < width; j += wg) y[off + j] = float(x[off + j]) * inv * gamma[j];
+    es::slm_scalar_store<float>(static_cast<uint32_t>(lane * 4), es::reduce<float>(ss, std::plus<>()));
+    es::barrier();
+    const float tot = es::reduce<float>(es::slm_block_load<float, items>(0u), std::plus<>());
+    const float inv = es::div_ieee(es::simd<float, 1>(1.f),
+                                   es::sqrt_ieee(es::simd<float, 1>(tot / static_cast<float>(width) + 1e-20f)))[0];
+    for (int j = lane * 16; j < width; j += items * 16) {
+      const es::simd<float, 16> v = es::block_load<T, 16>(x + off + j);
+      const es::simd<float, 16> g = es::block_load<float, 16>(gamma + j);
+      es::block_store<float, 16>(y + off + j, v * inv * g);
+    }
   });
 }
 
-// Follow csa_rope_cs's FP32 recurrence, including at long positions. The
-// inverse rotation uses the same frequencies with the position negated.
-void rotary(sycl::queue &q, float *x, int rows, int count, const Position *position, int sign) {
+// Precompute exact csa_rope_cs FP32 cos/sin table once per step for all 3 layers.
+// Layout per row: [cos[0..31], sin[0..31]].
+void rope_table(sycl::queue &q, int draft_rows, const Position *draft, int count, const Position *accepted,
+                float *rope_cs) {
+  const int total = draft_rows + count;
+  if (total <= 0) return;
   const float factor = std::pow(10000.f, -2.f / 64);
-  q.parallel_for(sycl::range<1>(size_t(rows) * count * 32), [=](sycl::id<1> id) {
-    const int h = id[0] / 32, j = id[0] % 32;
-    float theta = sign * position[h / count].pos;
-    for (int i = 0; i < j; ++i) theta *= factor;
-    const float c = sycl::cos(theta), s = sycl::sin(theta);
-    auto *p = x + h * D + D - 64 + 2 * j;
-    const float a = p[0], b = p[1];
-    p[0] = a * c - b * s;
-    p[1] = a * s + b * c;
-  });
-}
-
-// RMS normalization, RoPE and ring insertion share a single KV pass.
-void store_keys(sycl::queue &q, int draft_rows, const Position *draft, int count, const Position *accepted,
-                float *keys, const float *gamma, float *cache) {
-  const float factor = std::pow(10000.f, -2.f / 64);
-  q.parallel_for(sycl::nd_range<1>(size_t(draft_rows + count) * wg, wg), [=](sycl::nd_item<1> it) {
-    const int row = it.get_group_linear_id(), j = it.get_local_linear_id();
+  q.parallel_for<DSpark41RopeTable>(sycl::range<1>(size_t(total) * 32), [=](sycl::id<1> id) {
+    const int row = static_cast<int>(id[0] / 32), j = static_cast<int>(id[0] % 32);
     const bool commit = row >= draft_rows;
     const auto p = commit ? accepted[row - draft_rows] : draft[row];
     if (commit && p.slot < 0) return;
-    const float *src = keys + row * D;
-    const float a = src[2 * j], b = src[2 * j + 1];
-    const float ss = sycl::reduce_over_group(it.get_group(), a * a + b * b, sycl::plus<float>());
-    const float inv = sycl::rsqrt(ss / D + 1e-20f);
-    const float x = a * inv * gamma[2 * j], y = b * inv * gamma[2 * j + 1];
-    float *out = (commit ? cache + p.key() * D : keys + row * D) + 2 * j;
-    if (j < wg - 32) {
-      out[0] = x;
-      out[1] = y;
-    } else {
-      float theta = p.pos;
-      for (int i = wg - 32; i < j; ++i) theta *= factor;
-      const float c = sycl::cos(theta), s = sycl::sin(theta);
-      out[0] = x * c - y * s;
-      out[1] = x * s + y * c;
+    float theta = static_cast<float>(p.pos);
+    for (int i = 0; i < j; ++i) theta *= factor;
+    rope_cs[size_t(row) * 64 + j] = sycl::cos(theta);
+    rope_cs[size_t(row) * 64 + 32 + j] = sycl::sin(theta);
+  });
+}
+
+// Vectorized ESIMD RMS normalization, RoPE (from precomputed table), and ring insertion.
+void store_keys(sycl::queue &q, int draft_rows, const Position *draft, int count, const Position *accepted,
+                float *keys, const float *gamma, float *cache, const float *rope_cs) {
+  constexpr int items = 16;
+  q.parallel_for<DSpark41StoreKeys>(sycl::nd_range<1>(size_t(draft_rows + count) * items, items),
+                                    [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<items * sizeof(float)>();
+    const int row = it.get_group(0), lane = it.get_local_id(0);
+    const bool commit = row >= draft_rows;
+    const Position p = commit ? accepted[row - draft_rows] : draft[row];
+    if (commit && p.slot < 0) return;
+    const float *src = keys + size_t(row) * D;
+    const es::simd<float, 32> v = es::block_load<float, 32>(src + lane * 32);
+    es::slm_scalar_store<float>(static_cast<uint32_t>(lane * 4), es::reduce<float>(v * v, std::plus<>()));
+    es::barrier();
+    const float ss = es::reduce<float>(es::slm_block_load<float, items>(0u), std::plus<>());
+    const float inv = es::div_ieee(es::simd<float, 1>(1.f),
+                                   es::sqrt_ieee(es::simd<float, 1>(ss * (1.f / D) + 1e-20f)))[0];
+    es::simd<float, 32> y = v * inv * es::block_load<float, 32>(gamma + lane * 32);
+    if (lane >= 14) {
+      const int off = (lane - 14) * 16;
+      const es::simd<float, 16> rc = es::block_load<float, 16>(rope_cs + size_t(row) * 64 + off);
+      const es::simd<float, 16> rs = es::block_load<float, 16>(rope_cs + size_t(row) * 64 + 32 + off);
+      const es::simd<float, 16> a = y.select<16, 2>(0);
+      const es::simd<float, 16> b = y.select<16, 2>(1);
+      y.select<16, 2>(0) = a * rc - b * rs;
+      y.select<16, 2>(1) = a * rs + b * rc;
+    }
+    float *out = commit ? (cache + size_t(p.key()) * D) : (keys + size_t(row) * D);
+    es::block_store<float, 32>(out + lane * 32, y);
+  });
+}
+
+// Single-launch fused ESIMD router GEMV + sqrt(softplus) + exact top-3.
+// Stages x[row] (10 KB bf16) once in SLM instead of reading x 128 times from global memory.
+void route(sycl::queue &q, int rows, const bf16 *x, const float *router, const float *bias,
+           int *ids, float *weights) {
+  constexpr int items = 64;
+  constexpr uint32_t kProbSlm = H * sizeof(bf16);
+  static_assert(kProbSlm % 64 == 0 && H % (items * 16) == 0);
+  q.parallel_for<DSpark41Route>(sycl::nd_range<1>(size_t(rows) * items, items),
+                                [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<kProbSlm + 128 * sizeof(float)>();
+    constexpr auto r_hint = es::properties{es::cache_hint_L1<es::cache_hint::streaming>,
+                                           es::cache_hint_L2<es::cache_hint::cached>, es::alignment<16>};
+    const int row = it.get_group(0), lane = it.get_local_id(0);
+    const bf16 *xrow = x + size_t(row) * H;
+    for (int j = lane * 16; j < H; j += items * 16)
+      es::slm_block_store<bf16, 16>(static_cast<uint32_t>(j * 2), es::block_load<bf16, 16>(xrow + j));
+    es::barrier();
+    es::simd<float, 32> acc0(0.f), acc1(0.f);
+    const float *r0 = router + size_t(lane) * H;
+    const float *r1 = router + size_t(lane + 64) * H;
+    for (int j = 0; j < H; j += 32) {
+      const es::simd<float, 32> xv = es::slm_block_load<bf16, 32>(static_cast<uint32_t>(j * 2));
+      acc0 += xv * es::block_load<float, 32>(r0 + j, r_hint);
+      acc1 += xv * es::block_load<float, 32>(r1 + j, r_hint);
+    }
+    es::slm_scalar_store<float>(kProbSlm + static_cast<uint32_t>(lane * 4), es::reduce<float>(acc0, std::plus<>()));
+    es::slm_scalar_store<float>(kProbSlm + static_cast<uint32_t>((lane + 64) * 4), es::reduce<float>(acc1, std::plus<>()));
+    es::barrier();
+    if (lane < 8) {
+      const uint32_t off = kProbSlm + static_cast<uint32_t>(lane * 64);
+      const es::simd<float, 16> l = es::slm_block_load<float, 16>(off);
+      const es::simd<float, 16> lc = es::min(l, es::simd<float, 16>(20.f));
+      const es::simd<float, 16> ex = es::exp(lc);
+      const es::simd<float, 16> u = es::simd<float, 16>(1.f) + ex;
+      const es::simd<float, 16> um1 = u - es::simd<float, 16>(1.f);
+      const es::simd_mask<16> tiny = l < -10.f;
+      const es::simd_mask<16> eq1 = um1 == 0.f;
+      const es::simd<float, 16> safe_um1 = es::merge(es::simd<float, 16>(1.f), um1, eq1);
+      es::simd<float, 16> sp = es::log(u) * es::div_ieee(ex, safe_um1);
+      sp.merge(ex - 0.5f * ex * ex, tiny | eq1);
+      sp.merge(l, l > 20.f);
+      es::slm_block_store<float, 16>(off, es::sqrt_ieee(sp));
+    }
+    es::barrier();
+    if (lane != 0) return;
+    float top_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
+    int top_id[3] = {128, 128, 128};
+    float top_pr[3] = {0.f, 0.f, 0.f};
+    auto better = [](float s1, int i1, float s2, int i2) { return s1 > s2 || (s1 == s2 && i1 < i2); };
+    for (int b = 0; b < 8; ++b) {
+      const es::simd<float, 16> pv = es::slm_block_load<float, 16>(kProbSlm + static_cast<uint32_t>(b * 64));
+      es::simd<float, 16> sc = pv + es::block_load<float, 16>(bias + b * 16);
+      const es::simd<uint32_t, 16> bits = sc.bit_cast_view<uint32_t>().read();
+      sc.merge(-std::numeric_limits<float>::max(), (bits & 0x7f800000u) == 0x7f800000u);
+      es::simd<int32_t, 16> idx(b * 16, 1);
+#pragma unroll
+      for (int pick = 0; pick < 3; ++pick) {
+        const float mx = es::hmax<float>(sc);
+        es::simd<int32_t, 16> cand = idx;
+        cand.merge(128, sc != mx);
+        const int wi = es::hmin<int32_t>(cand);
+        if (wi >= 128) break;
+        const auto hit = idx == wi;
+        es::simd<float, 16> sel(0.f);
+        sel.merge(pv, hit);
+        const float wp = es::reduce<float>(sel, std::plus<>());
+        sc.merge(-INFINITY, hit);
+        if (better(mx, wi, top_sc[2], top_id[2])) {
+          float cs = mx, cp = wp;
+          int ci = wi;
+#pragma unroll
+          for (int j = 0; j < 3; ++j) {
+            if (better(cs, ci, top_sc[j], top_id[j])) {
+              const float ts = top_sc[j], tpv = top_pr[j];
+              const int ti = top_id[j];
+              top_sc[j] = cs;
+              top_id[j] = ci;
+              top_pr[j] = cp;
+              cs = ts;
+              ci = ti;
+              cp = tpv;
+            }
+          }
+        }
+      }
+    }
+    const float den_raw = top_pr[0] + top_pr[1] + top_pr[2];
+    const float den = den_raw > 0x1p-14f ? den_raw : 0x1p-14f;
+    const float inv_den = es::div_ieee(es::simd<float, 1>(1.5f), es::simd<float, 1>(den))[0];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      ids[row * 3 + j] = top_id[j];
+      weights[row * 3 + j] = top_pr[j] * inv_den;
     }
   });
 }
 
-void route(sycl::queue &q, int rows, const bf16 *x, const float *router, const float *bias,
-           float *prob, int *ids, float *weights) {
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * 128 * wg, wg), [=](sycl::nd_item<1> it) {
-    const int i = it.get_group_linear_id();
-    float sum = 0;
-    for (int j = it.get_local_linear_id(); j < H; j += wg) sum += float(x[i / 128 * H + j]) * router[i % 128 * H + j];
-    const float v = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-    if (!it.get_local_linear_id()) prob[i] = sycl::sqrt(v > 20.f ? v : sycl::log1p(sycl::exp(v)));
-  });
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * 128, 128), [=](sycl::nd_item<1> it) {
-    const int r = it.get_group_linear_id(), e = it.get_local_linear_id();
-    float score = prob[r * 128 + e] + bias[e];
-    // A wire timeout can inject NaNs. Keep indices in range until the
-    // sticky wire error reaches the caller.
-    if (!sycl::isfinite(score)) score = -std::numeric_limits<float>::max();
-    int top[3];
-    float den = 0;
-    for (int i = 0; i < 3; ++i) {
-      const float best = sycl::reduce_over_group(it.get_group(), score, sycl::maximum<float>());
-      top[i] = sycl::reduce_over_group(it.get_group(), score == best ? e : 128, sycl::minimum<int>());
-      if (top[i] == e) score = -INFINITY;
-      den += prob[r * 128 + top[i]];
-    }
-    if (e < 3) {
-      ids[r * 3 + e] = top[e];
-      weights[r * 3 + e] = prob[r * 128 + top[e]] / sycl::max(den, 0x1p-14f) * 1.5f;
-    }
+void gather_features(sycl::queue &q, int n, const Position *pos, const float *src, float *dst) {
+  constexpr int items = 16, blocks = feature_width / 256;
+  q.parallel_for<DSpark41GatherFeatures>(sycl::nd_range<1>(size_t(n) * blocks * items, items),
+                                         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int g = it.get_group(0), lane = it.get_local_id(0);
+    const int row = g / blocks, blk = g % blocks;
+    const int off = blk * 256 + lane * 16;
+    const Position p = pos[row];
+    const es::simd<float, 16> v = p.slot < 0 ? es::simd<float, 16>(0.f)
+                                             : es::block_load<float, 16>(src + size_t(p.feature()) * feature_width + off);
+    es::block_store<float, 16>(dst + size_t(row) * feature_width + off, v);
   });
 }
 }  // namespace
@@ -148,7 +256,7 @@ struct DSparkGpu::Output {
   int32_t ids[max_rows], alternate[max_rows];
   float confidence[max_rows];
   float margin[max_rows];
-  MarkovBeamTree beam_tree;
+  MarkovBeamState beam_state;
   alignas(64) uint32_t errors[tp][48];
 };
 
@@ -162,11 +270,10 @@ struct DSparkGpu::Card {
   const float *enc_norm, *output_norm, *conf_proj, *w2_scale;
   const bf16 *w1;
   const int8_t *w2;
-  float *ring, *features, *x, *part, *keys, *query, *qr, *oa, *gate, *prob, *weights;
+  float *ring, *features, *x, *part, *keys, *query, *qr, *oa, *gate, *weights, *rope_cs;
   bf16 *block;
   int *ids;
   int32_t *cand_tiles;
-  MarkovBeamState *beam_state;
   uint32_t *early_state = nullptr;
   int markov_prefilter_tiles = 0;
   int markov_beam_nodes = 0;
@@ -298,7 +405,6 @@ struct DSparkGpu::Card {
     const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
     if (beam_env == 1) markov_beam_nodes = markov_tree_max_nodes;
     else if (beam_env > 1) markov_beam_nodes = std::clamp(beam_env, 2, markov_tree_max_nodes);
-    if (markov_beam_nodes > 0 && markov_prefilter_tiles == 0) markov_prefilter_tiles = markov_prefilter_max;
     conf_proj = fp32("conf_proj.weight");
     enc_norm = fp32("enc.output_norm.weight");
     output_norm = fp32("output_norm.weight");
@@ -360,9 +466,9 @@ struct DSparkGpu::Card {
     qr = alloc<float>(max_rows * rank_q);
     oa = alloc<float>(max_rows * groups * rank_o);
     gate = alloc<float>(max_rows * neurons);
-    prob = alloc<float>(max_rows * 128);
     ids = alloc<int>(max_rows * 3);
     weights = alloc<float>(max_rows * 3);
+    rope_cs = alloc<float>((max_rows + batch) * 64);
     constexpr int max_pairs = max_rows * 3;
     expert_sc.h = alloc<float>(max_pairs * neurons);
     expert_sc.down = alloc<float>(max_pairs * H);
@@ -371,24 +477,17 @@ struct DSparkGpu::Card {
     expert_sc.blocks = alloc<int32_t>(max_pairs * 4);
     expert_sc.count = alloc<int32_t>(16);
     cand_tiles = markov_prefilter_tiles ? alloc<int32_t>(max_rows * markov_prefilter_max) : nullptr;
-    beam_state = markov_beam_nodes ? alloc<MarkovBeamState>(1) : nullptr;
-    if (beam_state) q.memset(beam_state, 0, sizeof(MarkovBeamState)).wait_and_throw();
     early_state = alloc<uint32_t>(k::kSegs16);
     q.memset(early_state, 0, k::kSegs16 * sizeof(uint32_t)).wait_and_throw();
     scratch = alloc<uint8_t>(markov_scratch_bytes);
     plan = alloc<Plan>(1);
     output = alloc<Output>(1);
+    q.memset(output, 0, sizeof(Output)).wait_and_throw();
   }
 
   void encode(const k::PairWire *wire, int first, int n, int parity) {
     auto &q = fab.compute(c);
-    const auto *pos = plan->accepted + first;
-    const float *src = ring;
-    float *dst = features;
-    q.parallel_for(sycl::range<1>(n * feature_width), [=](sycl::id<1> i) {
-      const auto p = pos[i[0] / feature_width];
-      dst[i] = p.slot < 0 ? 0.f : src[p.feature() * feature_width + i[0] % feature_width];
-    });
+    gather_features(q, n, plan->accepted + first, ring, features);
     q8(q, fc, features, part, n, H, feature_width);
     k::pair_reduce(q, n, H, part, wire, parity, block);
     norm(q, n, H, block, enc_norm, x);
@@ -397,9 +496,10 @@ struct DSparkGpu::Card {
   void commit(const k::PairWire *wire, int first, int n, int parity) {
     auto &q = fab.compute(c);
     encode(wire, first, n, parity);
+    rope_table(q, 0, nullptr, n, plan->accepted + first, rope_cs);
     for (const auto &L : layer) {
       q8(q, L.kv, x, keys, n, D, H);
-      store_keys(q, 0, nullptr, n, plan->accepted + first, keys, L.kv_norm, L.cache);
+      store_keys(q, 0, nullptr, n, plan->accepted + first, keys, L.kv_norm, L.cache, rope_cs);
     }
   }
 
@@ -409,6 +509,7 @@ struct DSparkGpu::Card {
     auto &q = fab.compute(c);
     const auto *pos = plan->draft;
     if (accepted) encode(wire, 0, accepted, 1);
+    rope_table(q, n, pos, accepted, plan->accepted, rope_cs);
     k::embed_gather(q, embedding, plan->tokens, n, H, 4, target.res);
     bool first = true;
     auto pre = [&](const Mixer &m) {
@@ -419,19 +520,17 @@ struct DSparkGpu::Card {
     for (const auto &L : layer) {
       pre(L.attn);
       q8(q, L.kv, target.out, keys, n, D, H, 1, x, accepted);
-      store_keys(q, n, pos, accepted, plan->accepted, keys, L.kv_norm, L.cache);
+      store_keys(q, n, pos, accepted, plan->accepted, keys, L.kv_norm, L.cache, rope_cs);
       q8(q, L.qa, target.out, qr, n, rank_q, H);
       norm(q, n, rank_q, qr, L.q_norm, qr);
       q8(q, L.qb, qr, query, n, heads * D, rank_q);
-      rotary(q, query, n, heads, pos, 1);
-      attention(q, n, heads, depth, pos, query, L.cache, keys, L.sinks);
-      rotary(q, query, n, heads, pos, -1);
+      attention(q, n, heads, depth, pos, query, L.cache, keys, L.sinks, rope_cs);
       q8(q, L.oa, query, oa, n, rank_o, heads / groups * D, groups);
       q8(q, L.ob, oa, part, n, H, groups * rank_o);
       k::pair_reduce(q, n, H, part, wire, 0, block);
 
       pre(L.ffn);
-      route(q, n, target.out, L.router, L.bias, prob, ids, weights);
+      route(q, n, target.out, L.router, L.bias, ids, weights);
       shared_gate_up(q, L.shared_gate, L.shared_up, target.out, gate, n, neurons);
       experts<tp>(q, L.gate_up, L.down, target.out, ids, weights, expert_sc, part, n, L.shared_down, gate);
       k::pair_reduce(q, n, H, part, wire, 1, block);
@@ -439,10 +538,10 @@ struct DSparkGpu::Card {
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
     k::dense_gemm(q, n, target.out, lm, logits);
-    if (n == depth && markov_beam_nodes > 0 && cand_tiles && beam_state) {
+    if (n == depth && markov_beam_nodes > 0 && (markov_prefilter_tiles == 0 || cand_tiles)) {
       markov_beam(q, c % tp, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
                   target.res, mix, conf_proj, output->confidence, output->alternate, cand_tiles,
-                  markov_prefilter_tiles, beam_state, &output->beam_tree, markov_beam_nodes,
+                  markov_prefilter_tiles, &output->beam_state, nullptr, markov_beam_nodes,
                   stochastic, &plan->sample, output->margin);
     } else {
       markov(q, c % tp, n, depth, plan->tokens, w1, w2, w2_scale, logits, pick, output->ids, scratch,
@@ -694,7 +793,10 @@ bool DSparkGpu::beam_result(spark::MarkovBeamTree &out, int slot) const {
     errors |= w[0] | w[16] | w[32];
   }
   if (errors) return false;
-  out = output_[socket]->beam_tree;
+  const auto &st = output_[socket]->beam_state;
+  const int max_nodes = cards_[socket * tp]->markov_beam_nodes;
+  const bool stochastic = plan_[socket]->sample.inv_temp > 0.f;
+  spark::build_markov_beam_tree(st.cands, st.cand_count, plan_[socket]->tokens[0], max_nodes, out, stochastic);
   return true;
 }
 
