@@ -91,11 +91,15 @@ inline esimd::simd<sycl::ext::oneapi::bfloat16, N> unpack_bf16(esimd::simd<uint3
 
 // N words of a slot, sent / taken in messages of at most 128 words (the LSC block limit).
 inline constexpr int kMailMsgWords = 128;
-// At H=4096 one full LSC message per item gives 32 items per row.
-// This halves the B1/B2 message count and lets both halves of a former
-// 256-column item poll independently at B6..16, within the one-launch cap.
+inline constexpr size_t kQuadSplitItems = 512;
+// Keep the whole grid resident while tiles wait for their owners. Each
+// stripe has one 128-column tile per card in the local quad.
+constexpr bool quad_striped(int rows, int n) {
+  return rows >= 2 && (n == 4096 || n == 5120) && static_cast<size_t>(rows) * (n / kMailMsgWords) <= kQuadSplitItems;
+}
 constexpr int quad_cols(int rows, int n, bool bf16) {
-  return !bf16 && n == 4096 && rows <= kStepRows16 ? kMailMsgWords : pair_cols(rows, n, bf16);
+  if (quad_striped(rows, n) || (!bf16 && n == 4096 && rows == 1)) return kMailMsgWords;
+  return pair_cols(rows, n, bf16);
 }
 
 template <int N>
@@ -146,14 +150,18 @@ inline esimd::simd<float, N> quad_hop(esimd::simd<float, N> mine, uint32_t *peer
   return mine + esimd::simd<float, N>(got.template bit_cast_view<float>().read());
 }
 
-// The three inboxes one card of a four-card wire touches, resolved on the host (a kernel indexes no array by its card).
+// Resolve only same-socket inboxes on the host.
 struct QuadPeers {
   uint32_t *own = nullptr, *partner = nullptr, *other = nullptr, *far = nullptr;  // card, ^1, ^2, ^4
   int hops = kQuadHops;
+  uint32_t *diagonal = nullptr;  // ^3
+  int rank = 0;
+
+  uint32_t *peer(int delta) const { return delta == 1 ? partner : delta == 2 ? other : diagonal; }
 };
 inline QuadPeers intra_quad_peers(const WireQuad &qd) {
   const size_t c = static_cast<size_t>(qd.card);
-  return QuadPeers{qd.inbox[c], qd.inbox[c ^ 1], qd.inbox[c ^ 2]};
+  return QuadPeers{qd.inbox[c], qd.inbox[c ^ 1], qd.inbox[c ^ 2], nullptr, kQuadHops, qd.inbox[c ^ 3], qd.card & 3};
 }
 inline QuadPeers quad_peers(const WireQuad &qd) {
   // Never fall back to shader stores across sockets, even if DMA is disabled.
@@ -167,8 +175,8 @@ inline esimd::simd<float, N> quad_hop2(esimd::simd<float, N> pair, QuadPeers p, 
   return quad_hop<N>(pair, p.other + at + hop_words, p.own + at + hop_words, empty, wait_cycles, error);
 }
 template <int N>
-inline esimd::simd<float, N> quad_sum(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words, uint32_t empty, uint64_t wait_cycles,
-                                      uint32_t *error) SYCL_ESIMD_FUNCTION {
+inline esimd::simd<float, N> quad_butterfly(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words, uint32_t empty, uint64_t wait_cycles,
+                                            uint32_t *error) SYCL_ESIMD_FUNCTION {
   const esimd::simd<float, N> pair = quad_hop<N>(v, p.partner + at, p.own + at, empty, wait_cycles, error);
   return quad_hop2<N>(pair, p, at, hop_words, empty, wait_cycles, error);
 }
@@ -213,19 +221,19 @@ inline esimd::simd<float, COLS> exchange_quad(esimd::simd<float, COLS> acc, Quad
     const esimd::simd<float, COLS> pair = esimd::simd<float, COLS>(mb) + esimd::simd<float, COLS>(unpack_bf16<COLS>(got));
     return quad_hop2<COLS>(pair, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
   } else {
-    return quad_sum<COLS>(acc, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
+    return quad_butterfly<COLS>(acc, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
   }
 }
 
 // ---- the four-card sum in three launches -----------------------------------------------------------------------------
-// quad_sum's item sends and waits twice in one launch, and a running item keeps its hardware thread while it waits. A
+// The butterfly item sends and waits twice in one launch, and a running item keeps its hardware thread while it waits. A
 // card runs only so many items at once (a B70: 32 Xe cores x 8 engines x 4 threads = 1,024 at 256 GRF, 8 threads = 2,048
 // at 128; figures from the hardware's description, not measured here), and the cards do not start their items in the
 // same order. A launch of more items than that can fill every card with items that wait for items no peer started yet:
 // no card goes on until the wait bound ends. Seen at TP4 on 32 rows x 80 items (the MoE combine of DeepSeek's
 // 3,555-token prompt: card 0 and card 2 each timed out on hop 2, on different items).
 // A sum of more than kQuadSplitItems items on more than kQuadSplitRows rows therefore runs as three launches on each
-// card's in-order queue, with the same messages in the same slots and the same two additions as quad_sum:
+// card's in-order queue, with the same messages in the same slots and the same two additions as the butterfly:
 //   1  send     every item sends its values to the partner (card ^ 1). No wait: it ends whatever the peers do.
 //   2  pair     every item waits for the partner's values, sends the pair's sum to the other pair (card ^ 2).
 //   3  finish   every item waits for the other pair's sum and writes (p0 + p1) + (p2 + p3).
@@ -233,8 +241,7 @@ inline esimd::simd<float, COLS> exchange_quad(esimd::simd<float, COLS> acc, Quad
 // item count. Every card must take the same form for a call (quad_split of the call's shape does that). The forms
 // can follow each other on one inbox: a slot's next message (same parity, two calls later) leaves its sender only after
 // that sender's take of this card's next call, which this card queues after all three launches.
-// The 1-4-row steps (decode, the MTP verify) keep quad_sum's one launch at any width.
-inline constexpr size_t kQuadSplitItems = 512;
+// The 1-4-row steps (decode, the MTP verify) keep one launch at any width.
 inline constexpr int kQuadSplitRows = 4;
 inline bool quad_split(int rows, size_t items) { return rows > kQuadSplitRows && items > kQuadSplitItems; }
 // Launch 2's send and launch 3's take of the fp32 pair sum `pair` (hop 2's slot region at + hop_words): quad_hop2's two halves.
@@ -268,6 +275,101 @@ inline esimd::simd<float, N> opaque(esimd::simd<float, N> v, uint32_t zero) SYCL
   esimd::simd<uint32_t, N> b = v.template bit_cast_view<uint32_t>();
   b ^= zero;
   return b.template bit_cast_view<float>();
+}
+
+// In region 1, each owner receives one tile per source in the stripe.
+// In region 2, all other ranks receive the result at its original offset.
+// The two regions retain the existing parity and empty-word protocol.
+struct QuadTile {
+  size_t at;
+  int owner() const { return (at / kMailMsgWords) & 3; }
+  size_t partial(int src) const { return at - owner() * kMailMsgWords + src * kMailMsgWords; }
+};
+
+template <bool B16_IN, bool B16_OUT, int N>
+inline esimd::simd<float, N> striped_sum(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words,
+                                        uint64_t wait_cycles, uint32_t *error, uint32_t zero) SYCL_ESIMD_FUNCTION {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  static_assert(N == 64 || N == kMailMsgWords);
+  const QuadTile tile{at};
+  const int delta = tile.owner() ^ p.rank;
+  const size_t result = hop_words + at;
+  if (delta != 0) {
+    uint32_t *dst = p.peer(delta) + tile.partial(p.rank);
+    if constexpr (B16_IN) mail_send<N / 2>(dst, pack_bf16<N>(v), kPairMailEmpty, kNanPairWord);
+    else mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, kNanWord);
+    if constexpr (B16_OUT) {
+      return unpack_bf16<N>(mail_take<N / 2>(p.own + result, kPairMailEmpty, wait_cycles, error, kNanPairWord));
+    } else {
+      auto words = mail_take<N>(p.own + result, kPairMailEmpty, wait_cycles, error, kNanWord);
+      return words.template bit_cast_view<float>().read();
+    }
+  }
+  // Issue all three local reads before testing any of them. A missing
+  // source shares one fence and one deadline with the other two.
+  constexpr int W = B16_IN ? N / 2 : N;
+  esimd::simd<uint32_t, W> words[3];
+  uint32_t *src[3];
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    src[i] = p.own + tile.partial(p.rank ^ (i + 1));
+    words[i] = esimd::block_load<uint32_t, W>(src[i], kUc);
+  }
+  auto missing = [&]() SYCL_ESIMD_FUNCTION {
+    return ((words[0] == kPairMailEmpty) | (words[1] == kPairMailEmpty) | (words[2] == kPairMailEmpty)).any();
+  };
+  if (missing()) {
+    const uint64_t t0 = esimd::rdtsc();
+    do {
+      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+#pragma unroll
+      for (int i = 0; i < 3; ++i)
+        if ((words[i] == kPairMailEmpty).any()) words[i] = esimd::block_load<uint32_t, W>(src[i], kUc);
+    } while (missing() && esimd::rdtsc() - t0 <= wait_cycles);
+    if (missing()) {
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        if ((words[i] == kPairMailEmpty).any()) {
+          mail_capture(error, src[i], W, words[i][0], words[i][W - 1]);
+          words[i] = B16_IN ? kNanPairWord : kNanWord;
+        }
+      }
+      error[0] = 1u;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 3; ++i) esimd::block_store<uint32_t, W>(src[i], esimd::simd<uint32_t, W>(kPairMailEmpty), kUc);
+  auto take = [&](int d) SYCL_ESIMD_FUNCTION -> esimd::simd<float, N> {
+    if constexpr (B16_IN) return unpack_bf16<N>(words[d - 1]);
+    else return words[d - 1].template bit_cast_view<float>().read();
+  };
+  if constexpr (B16_IN) v = esimd::simd<bf16, N>(v);
+  const auto pair = opaque<N>(v + take(1), zero);
+  auto sum = pair + opaque<N>(take(2) + take(3), zero);
+  // The result already has its final precision for TP4 and BF16 Hop 3.
+  // INT8 needs the full FP32 sum until all lanes know the token peak.
+#pragma unroll
+  for (int d = 1; d <= 3; ++d) {
+    if constexpr (B16_OUT) mail_send<N / 2>(p.peer(d) + result, pack_bf16<N>(sum), kPairMailEmpty, kNanPairWord);
+    else mail_send<N>(p.peer(d) + result, sum.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, kNanWord);
+  }
+  return sum;
+}
+
+// The fused MoE combine calls quad_sum with half a tile. Keep both
+// halves at the same owner and return FP32 for the shared-expert add.
+// Its split launches send and take the butterfly slots separately.
+constexpr bool striped_combine(size_t hop_words) {
+  return hop_words == pair_hop_words(4096) || hop_words == pair_hop_words(5120);
+}
+template <int N>
+inline esimd::simd<float, N> quad_sum(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words, uint32_t empty, uint64_t wait_cycles,
+                                      uint32_t *error) SYCL_ESIMD_FUNCTION {
+  if constexpr (N == 64) {
+    if (striped_combine(hop_words) && empty == kPairMailEmpty)
+      return striped_sum<false, false>(v, p, at, hop_words, wait_cycles, error, static_cast<uint32_t>(p.rank < 0));
+  }
+  return quad_butterfly<N>(v, p, at, hop_words, empty, wait_cycles, error);
 }
 
 // ---- a decode step's rows by owner (comm/wire.hpp) --------------------------------------------------------------------

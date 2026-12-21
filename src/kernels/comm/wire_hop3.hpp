@@ -31,6 +31,13 @@ struct Plan {
   size_t elements() const { return static_cast<size_t>(rows) * n; }
   int tokens() const { return rows * (n / token_width); }
   uint32_t scale_index(uint32_t offset) const { return offset / token_width; }
+  int add_cols() const {
+    const int width = format == Format::i8 ? token_width : n;
+    if (rows == 1 && width % 256 == 0) return 256;
+    return width % 128 == 0 ? 128 : 64;
+  }
+  size_t add_wg() const { return rows == 1 ? 16 : 4; }
+  size_t add_groups() const { return (elements() / add_cols() + add_wg() - 1) / add_wg(); }
   size_t bytes() const {
     if (format == Format::i8) return elements() + tokens() * sizeof(float);
     return elements() * (format == Format::bf16 ? sizeof(uint16_t) : sizeof(float));
@@ -45,6 +52,12 @@ struct Plan {
   // Pack in the third local slot so the MoE input may still occupy hold.
   float *receive(float *buf) const { return buf + parity * slot(); }
   float *send(float *own_buf, float *quad) const { return format == Format::fp32 ? quad : own_buf + 2 * slot(); }
+
+  // Both sockets must use the transmitted precision, including for the local operand.
+  struct Inputs { const float *lo, *hi; };
+  Inputs add_inputs(const float *send, const float *recv, int card) const {
+    return card < 4 ? Inputs{send, recv} : Inputs{recv, send};
+  }
 };
 
 }  // namespace xenithium::kernels::hop3
