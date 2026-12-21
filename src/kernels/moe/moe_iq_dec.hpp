@@ -547,6 +547,28 @@ struct DecIq2s {
   }
 };
 
+// Use the same explicit FMA in streamed DP4A and grouped DPAS.
+template <int N>
+inline simd<float, N> iq_mad(simd<float, N> dot, simd<float, N> scale, simd<float, N> acc) SYCL_ESIMD_FUNCTION {
+  return simd<float, N>(__builtin_elementwise_fma(dot.data(), scale.data(), acc.data()));
+}
+
+// Finish the IQ3_S weight scale before multiplying by the activation scale.
+// Otherwise a singleton tile can form (d * dy) * (2 * ls + 1), changing
+// FP32 rounding. For finite FP16 d and a four-bit ls, both 2*d and the
+// result (at most 16 significant bits) are exact in FP32.
+template <int N>
+inline simd<float, N> iq3s_scale(simd<float, N> ls, simd<float, N> d) SYCL_ESIMD_FUNCTION {
+  return iq_mad<N>(ls, d + d, d);
+}
+
+// IQ3_XXS uses (2*ls + 1) * d/4. Finish the weight scale in one
+// exact FP32 FMA before multiplying by the K32 activation scale.
+template <int N>
+inline simd<float, N> iq3xxs_scale(simd<float, N> ls, simd<float, N> d) SYCL_ESIMD_FUNCTION {
+  return iq3s_scale<N>(ls, d * 0.25f);
+}
+
 // IQ3_XXS: d, qs[64] grid indices (4 values each), then per 32 values a dword aux (4 x 7-bit sign index, 4-bit scale).
 struct DecIq3xxs {
   static constexpr IqType kType = IqType::iq3_xxs;
@@ -564,7 +586,7 @@ struct DecIq3xxs {
     const simd<uint32_t, 32> sh = (simd<uint32_t, 32>(0, 1) & 3u) * 7u;
     const simd<uint32_t, 32> s7 = (auxb >> sh) & 127u;
     const simd<uint16_t, 32> sb = s7 | ((esimd::cbit(s7) & 1u) << 7);
-    sc = (simd<float, 8>(aux >> 28u) + 0.5f) * (0.5f * d);
+    sc = iq3xxs_scale<8>(simd<float, 8>(aux >> 28u), simd<float, 8>(d));
     if constexpr (LK == 5) w = iq_signs<SG>(iq_reg_lookup32(idx, c), sb, c);
     else w = iq_signs<SG>(iq_lookup32<LK == 2 ? 1 : LK>(idx, iq::iq3xxs_grid), sb, c);
   }
@@ -629,21 +651,6 @@ inline Chunk iq4xs_chunk(IqTile w, uint32_t stride, size_t off, int group, const
     codes.template select<16, 2>(r * 32 + 1) = lut.iselect(simd<uint16_t, 16>(q >> 4));
   }
   return {codes, scale, simd<float, 8>(0.f)};
-}
-
-// Use the same explicit FMA in streamed DP4A and grouped DPAS.
-template <int N>
-inline simd<float, N> iq_mad(simd<float, N> dot, simd<float, N> scale, simd<float, N> acc) SYCL_ESIMD_FUNCTION {
-  return simd<float, N>(__builtin_elementwise_fma(dot.data(), scale.data(), acc.data()));
-}
-
-// Finish the IQ3_S weight scale before multiplying by the activation scale.
-// Otherwise a singleton tile can form (d * dy) * (2 * ls + 1), changing
-// FP32 rounding. For finite FP16 d and a four-bit ls, both 2*d and the
-// result (at most 16 significant bits) are exact in FP32.
-template <int N>
-inline simd<float, N> iq3s_scale(simd<float, N> ls, simd<float, N> d) SYCL_ESIMD_FUNCTION {
-  return iq_mad<N>(ls, d + d, d);
 }
 
 // IQ3_S: d, qs[64] grid index bits 0..7 (4 values each), qh[8] (bit g % 8 of qh[g / 8] = bit 8 of index g), signs[32]
@@ -998,7 +1005,7 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
     const auto aux = col.dword(compact ? compact + 8 : (xxs ? iq::kIq3xxsSs : iq::kIq3sSigns) + 4 * g);
     simd<uint32_t, 16> qh;
     if constexpr (xxs) {
-      sc = (simd<float, 16>(aux >> 28) + 0.5f) * (0.5f * col.scale(0));
+      sc = iq3xxs_scale<16>(simd<float, 16>(aux >> 28), col.scale(0));
     } else {
       qh = col.byte(compact ? compact + 12 : iq::kIq3sQh + g);
       const auto ls = compact ? col.byte(compact + 13) : (col.byte(iq::kIq3sScales + g / 2) >> (4 * (g & 1))) & 15u;
@@ -1152,6 +1159,14 @@ inline simd<float, N> iq_q3_accumulate(simd<float, N> acc, simd<float, N> lo, si
   return iq_mad<N>(pair, one, acc);
 }
 
+// Q4_K applies the dot first and the minimum correction second.
+// Keep the scale product rounded before the dot FMA for every tile width.
+template <int N>
+inline simd<float, N> iq_q4_dot(simd<float, N> dot, simd<float, N> sc, simd<float, N> dy,
+                                simd<float, N> acc, float zero) SYCL_ESIMD_FUNCTION {
+  return iq_mad<N>(dot, iq_mad<N>(sc, dy, simd<float, N>(-zero)), acc);
+}
+
 // acc [MR][R][8] (per 32-group partial sums) += block b of weight row r against the pass's MR activation rows.
 template <typename DEC, int NB, int R, int MR>
 inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, simd<int32_t, MR * NB * 64> &aq,
@@ -1177,6 +1192,7 @@ inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, s
     } else {
       const simd<int32_t, 8> p8 = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
       if constexpr (kStreamIq<DEC>) dst = iq_mad<8>(simd<float, 8>(p8), sc * dy, dst.read());
+      else if constexpr (DEC::kType == IqType::q4_k) dst = iq_q4_dot<8>(simd<float, 8>(p8), sc, dy, dst.read(), zero);
       else dst += simd<float, 8>(p8) * (sc * dy);
     }
   }
@@ -1286,7 +1302,7 @@ inline void iq_down_k32(const uint8_t *rows, uint32_t stride, int sb, int g, int
     simd<uint16_t, 32> signs;
     if constexpr (xxs) {
       const simd<uint32_t, 8> a = aux.template bit_cast_view<uint32_t>();
-      sc = (simd<float, 8>(a >> 28u) + 0.5f) * (0.5f * d);
+      sc = iq3xxs_scale<8>(simd<float, 8>(a >> 28u), d);
       const auto bits = a.template replicate_vs_w_hs<8, 1, 4, 0>(0);
       const simd<uint32_t, 32> s7 = (bits >> ((lane & 3u) * 7u)) & 127u;
       signs = s7 | ((esimd::cbit(s7) & 1u) << 7);
@@ -1443,13 +1459,14 @@ inline void iq_dpas_group(IqTile tile, simd<uint32_t, 16> offsets, int g, uint32
     } else if constexpr (kStreamIq<DEC>) {
       auto dst = sum.template select<16, 1>(m * 16);
       dst = iq_mad<16>(p, sc * d, dst.read());
+    } else if constexpr (DEC::kType == IqType::q4_k) {
+      const simd<int32_t, 32> codes = av.template select<32, 1>(m * 32).read();
+      const int32_t total = esimd::reduce<int32_t>(codes, std::plus<>());
+      auto dst = sum.template select<16, 1>(m * 16);
+      const auto added = iq_q4_dot<16>(p, sc, simd<float, 16>(d), dst.read(), zero);
+      dst = iq_mad<16>(-extra, simd<float, 16>(static_cast<float>(total) * d), added);
     } else {
       sum.template select<16, 1>(m * 16) += p * (sc * d);
-      if constexpr (DEC::kType == IqType::q4_k) {
-        const simd<int32_t, 32> codes = av.template select<32, 1>(m * 32).read();
-        const int32_t total = esimd::reduce<int32_t>(codes, std::plus<>());
-        sum.template select<16, 1>(m * 16) -= extra * (static_cast<float>(total) * d);
-      }
     }
   }
 }
