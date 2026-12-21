@@ -479,6 +479,12 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     q.wait();
     cards_.push_back(std::move(card));
   }
+  if (!opt_.host_attention && (nc_ == 4 || nc_ == 8)) {
+    auto *mail = static_cast<uint32_t *>(fab.alloc_mailbox(0, k::csa_index_mail_bytes(nc_), true));
+    cards_[0]->mem.push_back(mail);
+    std::memset(mail, 0xff, k::csa_index_mail_bytes(nc_));
+    for (int c = 0; c < nc_; ++c) cards_[static_cast<size_t>(c)]->isc.tp = {c, nc_, mail, cards_[static_cast<size_t>(c)]->err};
+  }
   k::WireQuad pq, mq;  // TP4/TP8: multi-card recursive-doubling wires
   pq.cards = mq.cards = nc_;
   for (int c = 0; c < nc_ && (nc_ == 4 || nc_ == 8); ++c) pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
@@ -656,6 +662,9 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
 }
 
 void Model::drain() {
+  async_draft_pending_ = false;
+  async_draft_slots_.clear();
+  async_draft_depth_ = 0;
   if (pp_) {
     pp_->carry = {};
     pp_->preview = {};
@@ -789,6 +798,9 @@ void Model::setup_moe_cpu() {
 void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  async_draft_pending_ = false;
+  async_draft_slots_.clear();
+  async_draft_depth_ = 0;
   if (pp_) {
     pp_->carry = {};
     pp_->preview = {};
@@ -904,6 +916,7 @@ void Model::verify_window(const BatchWindow &win) {
 bool Model::beam_tree_enabled() const { return head_->spark && head_->spark->beam_tree_enabled(); }
 
 spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth, int budget) {
+  drain_async_draft();
   if (!beam_tree_enabled() || slot < 0 || slot >= slots_ || anchor < 0 || anchor >= cfg_.vocab || depth < 1)
     throw std::invalid_argument("DSpark: invalid beam tree draft request");
   depth = std::min({depth, draft_depth(), static_cast<int>(cap_ - pos_[slot] - 1)});
@@ -1032,6 +1045,7 @@ void Model::accept_tree_path(int slot, const int *path, int n) {
   commit_native_tree_stage(slot, p0, path, n);
   if (head_->spark) {
     for (int j = 1; j < n; ++j) head_->spark->accept_leaf(slot, static_cast<int>(p0 + path[j]), static_cast<int>(p0 + j));
+    if (head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
   }
   native_tree_slot_ = -1;
   native_tree_pending_ = {};
@@ -1073,6 +1087,7 @@ void Model::accept_tree(int slot, int keep, int leaf) {
 
 // A segment contains consecutive tokens of one slot. Zero denotes one sequence.
 void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project, const std::function<void()> &lookahead) {
+  drain_async_draft();
   project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
@@ -1179,6 +1194,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
 
 // Zero-pad heterogeneous per-slot step with optional coarse-bucket slot=-1 masked tail rows.
 void Model::run_window(const BatchWindow &win, bool project) {
+  drain_async_draft();
   project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
@@ -1606,6 +1622,7 @@ std::vector<int32_t> Model::draft(int32_t anchor, int depth) {
 }
 
 std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
+  drain_async_draft();
   if (!draft_depth() || slots.empty() || slots.size() != anchors.size() || slots.size() > size_t(slots_))
     throw std::invalid_argument("DSpark: invalid draft batch or no drafter");
   uint32_t seen = 0;
@@ -1655,6 +1672,74 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
   return result;
 }
 
+void Model::drain_async_draft() {
+  if (!async_draft_pending_) return;
+  async_draft_pending_ = false;
+  if (!head_ || !head_->spark) {
+    async_draft_slots_.clear();
+    async_draft_depth_ = 0;
+    return;
+  }
+  std::vector<DraftRow> discard(async_draft_slots_.size());
+  (void)head_->spark->result(discard.data(), async_draft_slots_.data(),
+                             static_cast<int>(async_draft_slots_.size()), async_draft_depth_);
+  async_draft_slots_.clear();
+  async_draft_depth_ = 0;
+}
+
+void Model::submit_draft_async(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
+                               const std::vector<int64_t> &positions, int depth) {
+  drain_async_draft();
+  if (!head_ || !head_->spark || !draft_depth()) return;
+  if (pp_ && pp_->carry.width > 0) return;
+  if (native_tree_slot_ >= 0 && !native_tree_linear_) return;
+  if (nc_ == 4 && !head_->lane_screened(head_->lane)) return;
+  depth = std::min(depth, draft_depth());
+  if (depth <= 0 || slots.empty() || slots.size() != anchors.size() || slots.size() != positions.size() ||
+      slots.size() > static_cast<size_t>(slots_))
+    return;
+  const int count = static_cast<int>(slots.size());
+  const int width = k::kStepRows32 / depth;
+  if (draft_span(nc_ == 8, slots.data(), count, width) != count) return;
+  uint32_t seen = 0;
+  int64_t slot_pos[kMaxSlots]{};
+  for (int i = 0; i < count; ++i) {
+    const int slot = slots[static_cast<size_t>(i)];
+    const int64_t end = positions[static_cast<size_t>(i)];
+    if (slot < 0 || slot >= slots_ || (seen & (1u << slot)) || anchors[static_cast<size_t>(i)] < 0 ||
+        anchors[static_cast<size_t>(i)] >= cfg_.vocab)
+      return;
+    if (end < head_->spark->committed(slot) || end + depth > cap_ || end + depth > 1048576) return;
+    seen |= 1u << slot;
+    slot_pos[slot] = end;
+  }
+  std::array<const k::PairWire *, 8> wires{};
+  for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
+  recorded_ |= head_->spark->submit(*head_, wires, slot_pos, slots.data(), anchors.data(), count, depth);
+  async_draft_slots_ = slots;
+  async_draft_depth_ = depth;
+  async_draft_pending_ = true;
+}
+
+std::vector<DraftRow> Model::take_draft_async(const std::vector<int> &slots, int depth) {
+  if (!async_draft_pending_) return {};
+  async_draft_pending_ = false;
+  if (!head_ || !head_->spark) {
+    async_draft_slots_.clear();
+    async_draft_depth_ = 0;
+    return {};
+  }
+  const int count = static_cast<int>(async_draft_slots_.size());
+  std::vector<DraftRow> result(static_cast<size_t>(count));
+  const bool ok = head_->spark->result(result.data(), async_draft_slots_.data(), count, async_draft_depth_);
+  const bool match = (slots == async_draft_slots_ && depth == async_draft_depth_);
+  async_draft_slots_.clear();
+  async_draft_depth_ = 0;
+  if (!ok) throw std::runtime_error("DSpark wire timeout" + wire_captures());
+  if (!match) return {};
+  return result;
+}
+
 void Model::discard_suffix(int rows, int slot) {
   const int max_discard = std::max(draft_depth() + 1 + (tree_enabled() ? 2 : 0),
                                    tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0);
@@ -1672,6 +1757,7 @@ void Model::discard_suffix(int rows, int slot) {
   }
   pos_[slot] -= rows;
   seq_[slot].resize(static_cast<size_t>(pos_[slot]));
+  if (head_->spark && head_->spark->committed(slot) > pos_[slot]) head_->spark->reset(slot);
 }
 
 // ---- reads after a step ----------------------------------------------------------------------------------------------
@@ -1692,6 +1778,18 @@ void Model::logits(int rows, std::vector<float> &out) {
   if (prefix > 0)
     for (int c = 0; c < nc_; ++c) prefix_dev[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
   head_->read_logits(rows, prefix, prefix > 0 ? prefix_dev.data() : nullptr, out);
+}
+
+int Model::cand_tiles() const { return cfg_.owns(cfg_.layers - 1) ? head_->max_cand_tiles() : 0; }
+
+int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+  if (rows < 1 || rows > Head::kRows + (pp_ ? int(pp_->prefix.size()) : 0))
+    throw std::invalid_argument("deepseek41 model logits_cands: rows exceed the two head buffers");
+  const int prefix = pp_ ? std::min(rows, static_cast<int>(pp_->prefix.size())) : 0;
+  if (prefix == 0) return head_->cand_tiles(rows, T, ids, vals);
+  std::array<const float *, kMaxCards> prefix_dev{};
+  for (int c = 0; c < nc_; ++c) prefix_dev[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
+  return head_->cand_tiles_pp2(rows, prefix, prefix_dev.data(), T, ids, vals);
 }
 
 void Model::route_ids(int rows, std::vector<int32_t> &ids) {

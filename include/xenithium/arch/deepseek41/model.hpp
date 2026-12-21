@@ -151,6 +151,9 @@ class Model {
   int draft_depth() const;
   std::vector<int32_t> draft(int32_t anchor, int depth);
   std::vector<DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth);
+  void submit_draft_async(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
+                          const std::vector<int64_t> &positions, int depth);
+  std::vector<DraftRow> take_draft_async(const std::vector<int> &slots, int depth);
   bool tree_enabled() const { return opt_.tree; }
   bool beam_tree_enabled() const;
   spark::MarkovBeamTree draft_beam_tree(int slot, int32_t anchor, int depth, int budget);
@@ -212,6 +215,9 @@ class Model {
   std::vector<int32_t> tokens(int rows);
   // The last step's logits, fp32 sums, [rows][vocab] (both cards' halves joined).
   void logits(int rows, std::vector<float> &out);
+  // Top-T candidate tiles per part/card for host sampling without full-vocab D2H copy.
+  int cand_tiles() const;
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
   // The last step's routing (card 0): ids [MoE slot][rows][topk], descending weight.
   void route_ids(int rows, std::vector<int32_t> &ids);
   // Do both cards hold bit-identical streams and head inputs now?
@@ -325,6 +331,10 @@ class Model {
   void pipeline_window(const BatchWindow &win);
   std::vector<DraftRow> gpu_draft(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
                                   int depth, const int64_t *positions);
+  void drain_async_draft();
+  bool async_draft_pending_ = false;
+  std::vector<int> async_draft_slots_;
+  int async_draft_depth_ = 0;
   struct Card;
   struct Sets;
   struct PartRun;
