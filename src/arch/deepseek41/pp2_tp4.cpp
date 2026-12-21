@@ -225,6 +225,31 @@ BatchWindow slice_batch_window(const BatchWindow &win, size_t seg_begin, size_t 
   out.pos_need = std::max<int64_t>(pos_need, out.bucket_rows);
   return out;
 }
+BatchWindow build_carry_window(const pp2::Carry &carry) {
+  BatchWindow out;
+  out.segments.reserve(carry.mb0_slots.size());
+  out.rows.reserve(static_cast<size_t>(carry.mb0_bucket_rows));
+  int active = 0;
+  int64_t pos_need = 0;
+  for (size_t si = 0; si < carry.mb0_slots.size(); ++si) {
+    const int slot = carry.mb0_slots[si];
+    const int rows = carry.mb0_rows[si];
+    const int64_t pos0 = carry.starts[si];
+    out.segments.push_back({slot, static_cast<int>(si), active, rows, pos0});
+    for (int j = 0; j < rows; ++j) {
+      out.rows.push_back({slot, pos0 + j, carry.tokens[static_cast<size_t>(active + j)], static_cast<int>(si), j});
+    }
+    active += rows;
+    pos_need = std::max(pos_need, pos0 + rows);
+  }
+  out.active_rows = active;
+  out.bucket_rows = carry.mb0_bucket_rows;
+  if (out.bucket_rows > out.active_rows) {
+    out.rows.resize(static_cast<size_t>(out.bucket_rows), BatchWindowRow{});
+  }
+  out.pos_need = std::max<int64_t>(pos_need, out.bucket_rows);
+  return out;
+}
 }  // namespace
 
 struct pp2::Handoff::Link {
@@ -404,6 +429,7 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
   pp_->prefix.clear();
   pp_->carry = {};
   pp_->preview = {};
+  for (auto &h : pp_->handoff) h.consume_if_pending();
   const int microbatch = pp2_prompt_microbatch(n, std::min(group_rows_, input.group_rows_), step_cap_);
   const int Rcap = std::max(step_cap_, kernels::kStepRows32);
   PageTableSnapshot kv_pages;
@@ -517,15 +543,29 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   // the same two stage buffers. Each stage advances its own position only after its queues finish.
   const int cap = pp2::chunk_rows(n, seg_rows, step_cap_);
   const int count = seg_rows ? n / seg_rows : 1;
+  const int mb0_count = seg_rows ? cap / seg_rows : 1;
+  const bool has_cross = !pp_->handoff[0].link->cross.empty();
   const auto preview = std::exchange(pp_->preview, {});
-  const bool continuous = pp_->continuous && count >= 2 &&
+  const bool continuous = !prompt && pp_->continuous && count >= 2 &&
                           (!draft_depth() || (head_->spark && int(preview.lengths.size()) == count)) &&
                           (count + 1) / 2 * preview.width <= step_cap_;
   auto &carry = pp_->carry;
-  const bool primed = continuous && carry.matches(slots, count, pos_, tokens, seg_rows);
+  if (prompt) carry = {};
+  const bool had_step_carry = carry.mb0_staged && !carry.mb0_window;
+  const bool same_mb0 = continuous && carry.same_mb0_step(slots, mb0_count, pos_, seg_rows);
+  const bool primed = continuous && carry.matches_mb0(slots, mb0_count, pos_, tokens, seg_rows);
+  const bool copy_primed = primed && carry.dst0_ready && !has_cross;
+  if (continuous && had_step_carry) carry.observe_outcome(primed, same_mb0);
   if (primed) carry.commit(input.pos_, input.seq_);
-  carry = {};
+  else {
+    for (auto &h : pp_->handoff) h.consume_if_pending();
+  }
+  carry.clear_prediction();
+  const bool allow_lookahead = continuous && !carry.should_skip_lookahead();
   bool encoder_recorded = false;
+  bool staged_ok = false;
+  bool dst0_ok = false;
+  bool lane1_consumed = false;
   auto encode = [&](pp2::Chunk chunk) {
     input.head_->lane = (chunk.begin / cap) & 1;
     input.recorded_ = false;
@@ -550,7 +590,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     }
   };
   PageTableSnapshot kv_pages;
-  if (!pp_->handoff[0].link->cross.empty() && native_tree_.rows == 0) {
+  if (has_cross && native_tree_.rows == 0) {
     auto &link = *pp_->handoff[0].link;
     const int span_all = seg_rows ? seg_rows : n;
     for (int i = 0; i < count; ++i) {
@@ -570,6 +610,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   }
   auto copy = [&](pp2::Chunk chunk) {
     const int lane = (chunk.begin / cap) & 1;
+    input.head_->lane = lane;
     auto &handoff = pp_->handoff[lane];
     auto &link = *handoff.link;
     if (link.cross.empty()) {
@@ -620,7 +661,11 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   };
   auto decode = [&](pp2::Chunk chunk, bool last) {
     head_->lane = (chunk.begin / cap) & 1;
-    pp_->handoff[head_->lane].consume();
+    if (head_->lane == 0) {
+      if (!copy_primed || chunk.begin > 0) pp_->handoff[0].consume();
+    } else if (!lane1_consumed) {
+      pp_->handoff[1].consume();
+    }
     bind_lane_sel(head_->lane);
     const bool project = all_heads || last;
     auto run = [&] {
@@ -633,7 +678,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       for (int c = 0; c < nc_; ++c) prefix[c] = cards_[c]->prefix_logits;
       pp2::with_logits(*head_, prefix, run);
       pp_->prefix = head_->tokens(0, chunk.rows);
-      if (continuous)
+      if (allow_lookahead)
         carry.predict(slots, count, pos_, cap_, tokens, seg_rows, pp_->prefix, preview.lengths,
                       preview.depth, preview.width, preview.cutoff, cfg_.eos, draft);
     } else {
@@ -646,20 +691,38 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     }
     if (each && project) each(chunk.begin, chunk.rows);
   };
+  const bool ce0_overlapped = !head_->spark && !has_cross;
   auto tail = [&] {
     input.head_->lane = 0;
     carry.stage(input.pos_, input.seq_, [&](const auto *ids, int rows, const int *members, int width) {
+      input.recorded_ = false;
       input.run_step(ids, rows, members, width);
       encoder_recorded |= input.recorded_;
     });
+    staged_ok = true;
+    if (ce0_overlapped) {
+      auto &h0 = pp_->handoff[0];
+      h0.transfer(*h0.link, dst[0], static_cast<int>(carry.tokens.size()), cfg_.hidden);
+      h0.consume();
+      dst0_ok = true;
+    }
   };
   input.in_prompt_ = prompt;
   try {
     pp2::pipeline(n, cap, encode, copy, [&](pp2::Chunk chunk, auto next) {
       const bool last = chunk.begin + chunk.rows == n;
-      if (!last || carry.width) pp2::overlap(next, [&] { decode(chunk, last); });
+      if (last && has_cross && carry.has_step_plan() && ((chunk.begin / cap) & 1) == 1) {
+        // Ensure Copy Engine finished reading Stage 0's single-buffered sel[20] before tail() runs Stage 0.
+        pp_->handoff[1].consume();
+        lane1_consumed = true;
+      }
+      if (!last || carry.has_step_plan()) pp2::overlap(next, [&] { decode(chunk, last); });
       else decode(chunk, last);
-    }, primed, tail);
+    }, primed, tail, copy_primed);
+    if (carry.has_step_plan()) {
+      carry.mb0_staged = staged_ok;
+      carry.dst0_ready = dst0_ok;
+    }
     recorded_ |= encoder_recorded;
   } catch (...) {
     input.in_prompt_ = false;
@@ -674,8 +737,7 @@ void Model::pipeline_window(const BatchWindow &win) {
   auto &link0 = *pp_->handoff[0].link;
   const bool has_cross = !link0.cross.empty();
   pp_->prefix.clear();
-  pp_->carry = {};
-  pp_->preview = {};
+  const auto preview = std::exchange(pp_->preview, {});
   input.in_prompt_ = false;
   input.recorded_ = false;
 
@@ -714,6 +776,7 @@ void Model::pipeline_window(const BatchWindow &win) {
     }
   };
   auto transfer_win = [&](int lane, Receiver &dst_lane, const BatchWindow &mb) {
+    input.head_->lane = lane;
     auto &handoff = pp_->handoff[lane];
     auto &link = *handoff.link;
     if (link.cross.empty()) {
@@ -748,13 +811,20 @@ void Model::pipeline_window(const BatchWindow &win) {
     });
   };
 
-  // Two-Batch Overlap (TBO): split multi-slot continuous-decode windows into two balanced microbatches
-  // (mb0 on lane 0, mb1 on lane 1) so Stage 1 decodes mb0 while Stage 0 encodes and transfers mb1.
+  // Zero-bubble inter-step 1F-1B overlap over multi-slot BatchWindows (bare, coarse-bucket, and heterogeneous DSpark):
+  //   Startup step 0:  S0(MB0_0) -> [S0(MB1_0) || S1(MB0_0)] -> [S0(MB0_1) || S1(MB1_0)]
+  //   Steady step t>0:              [S0(MB1_t) || S1(MB0_t)] -> [S0(MB0_t+1) || S1(MB1_t)]
   if (win.segments.size() >= 2 && cards_[0]->prefix_logits != nullptr) {
-    std::vector<int> seg_counts;
-    seg_counts.reserve(win.segments.size());
-    for (const auto &seg : win.segments) seg_counts.push_back(seg.rows);
-    const int split = pp2_split_window_segments(seg_counts.data(), static_cast<int>(seg_counts.size()));
+    const int count = static_cast<int>(win.segments.size());
+    std::vector<int> win_slots(static_cast<size_t>(count));
+    std::vector<int> seg_counts(static_cast<size_t>(count));
+    int max_seg_rows = 1;
+    for (int i = 0; i < count; ++i) {
+      win_slots[static_cast<size_t>(i)] = win.segments[static_cast<size_t>(i)].slot;
+      seg_counts[static_cast<size_t>(i)] = win.segments[static_cast<size_t>(i)].rows;
+      max_seg_rows = std::max(max_seg_rows, seg_counts[static_cast<size_t>(i)]);
+    }
+    const int split = pp2_split_window_segments(seg_counts.data(), count);
     const bool coarse_tail = win.has_masked_tail();
     const BatchWindow mb0 = slice_batch_window(win, 0, static_cast<size_t>(split), coarse_tail, step_cap_);
     const BatchWindow mb1 = slice_batch_window(win, static_cast<size_t>(split), win.segments.size(), coarse_tail, step_cap_);
@@ -763,30 +833,119 @@ void Model::pipeline_window(const BatchWindow &win) {
       head_->lane = lane;
       for (int c = 0; c < nc_; ++c) dst[lane].data[c] = head_->res(c);
     }
+
+    auto &carry = pp_->carry;
+    const bool continuous = pp_->continuous && mb0.active_rows > 0 && mb1.active_rows > 0 &&
+                            (!draft_depth() || head_->spark != nullptr);
+    const bool had_win_carry = carry.mb0_staged && carry.mb0_window;
+    const bool same_mb0 = continuous && carry.same_mb0_window(mb0);
+    const bool primed = continuous && carry.matches_window(mb0);
+    const bool copy_primed = primed && carry.dst0_ready && !has_cross;
+    if (continuous && had_win_carry) carry.observe_outcome(primed, same_mb0);
+    if (primed) carry.commit(input.pos_, input.seq_);
+    else {
+      for (auto &h : pp_->handoff) h.consume_if_pending();
+    }
+    carry.clear_prediction();
+    const bool allow_lookahead = continuous && !carry.should_skip_lookahead();
+
+    const int pred_depth = preview.depth > 0
+                               ? std::min(preview.depth, draft_depth())
+                               : (head_->spark && draft_depth() > 0 && max_seg_rows > 1
+                                      ? std::min(draft_depth(), max_seg_rows - 1)
+                                      : 0);
+    const float pred_cutoff = preview.depth > 0 ? preview.cutoff : 0.02f;
+    std::vector<int32_t> mb0_toks(static_cast<size_t>(mb0.active_rows));
+    for (int r = 0; r < mb0.active_rows; ++r) mb0_toks[static_cast<size_t>(r)] = mb0.rows[static_cast<size_t>(r)].token;
+    std::vector<int32_t> mb1_toks(static_cast<size_t>(mb1.active_rows));
+    for (int r = 0; r < mb1.active_rows; ++r) mb1_toks[static_cast<size_t>(r)] = mb1.rows[static_cast<size_t>(r)].token;
+    auto draft = [&](const auto &members, const auto &anchors, const auto &starts) {
+      int64_t positions[kMaxSlots]{};
+      for (size_t i = 0; i < members.size(); ++i) positions[members[i]] = starts[i];
+      return gpu_draft(members, anchors, pred_depth, positions);
+    };
+    bool encoder_recorded = false;
     try {
-      input.head_->lane = 0;
-      input.run_window(mb0, true);
-      transfer_win(0, dst[0], mb0);
+      if (!primed) {
+        input.head_->lane = 0;
+        input.recorded_ = false;
+        input.run_window(mb0, true);
+        encoder_recorded |= input.recorded_;
+      }
+      if (!copy_primed) transfer_win(0, dst[0], mb0);
+
+      // Span A: Stage 0 encodes & transfers MB1_t concurrently while Stage 1 decodes MB0_t (+ predicts MB0_{t+1}).
       pp2::overlap(
           [&] {
             input.head_->lane = 1;
+            input.recorded_ = false;
             input.run_window(mb1, true);
+            encoder_recorded |= input.recorded_;
             transfer_win(1, dst[1], mb1);
           },
           [&] {
             head_->lane = 0;
-            pp_->handoff[0].consume();
+            if (!copy_primed) pp_->handoff[0].consume();
             bind_lane_sel(0);
             std::array<float *, pp2::ranks> prefix;
             for (int c = 0; c < nc_; ++c) prefix[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
             pp2::with_logits(*head_, prefix, [&] { run_window(mb0, true); });
             pp_->prefix = head_->tokens(0, mb0.active_rows);
+            if (allow_lookahead) {
+              carry.predict_window(win_slots.data(), seg_counts.data(), count, split, pos_, cap_, mb0_toks.data(),
+                                   pp_->prefix, pred_depth, coarse_tail, step_cap_, pred_cutoff, cfg_.eos, draft,
+                                   coarse_step_bucket, false);
+            }
           });
-      head_->lane = 1;
-      pp_->handoff[1].consume();
-      bind_lane_sel(1);
-      run_window(mb1, true);
-      recorded_ |= input.recorded_;
+
+      // Span B: Stage 0 pre-encodes MB0_{t+1} concurrently while Stage 1 decodes MB1_t (+ predicts MB1_{t+1} drafts).
+      bool lane1_consumed = false;
+      if (has_cross && carry.has_window_plan()) {
+        // Ensure Copy Engine finished reading Stage 0's single-buffered sel[20] before Stage 0 runs MB0_{t+1}.
+        pp_->handoff[1].consume();
+        lane1_consumed = true;
+      }
+      if (carry.has_window_plan()) {
+        const BatchWindow next_mb0 = build_carry_window(carry);
+        const bool ce0_overlapped = !head_->spark && !has_cross;
+        bool staged_ok = false;
+        bool dst0_ok = false;
+        pp2::overlap(
+            [&] {
+              input.head_->lane = 0;
+              carry.stage_window(input.pos_, input.seq_, [&] {
+                input.recorded_ = false;
+                input.run_window(next_mb0, true);
+                encoder_recorded |= input.recorded_;
+              });
+              staged_ok = true;
+              if (ce0_overlapped) {
+                transfer_win(0, dst[0], next_mb0);
+                pp_->handoff[0].consume();
+                dst0_ok = true;
+              }
+            },
+            [&] {
+              head_->lane = 1;
+              if (!lane1_consumed) pp_->handoff[1].consume();
+              bind_lane_sel(1);
+              run_window(mb1, true);
+              if (carry.draft_depth_used > 0) {
+                const auto mb1_picks = head_->tokens(0, mb1.active_rows);
+                carry.predict_window(win_slots.data(), seg_counts.data(), count, split, pos_, cap_, mb1_toks.data(),
+                                     mb1_picks, carry.draft_depth_used, coarse_tail, step_cap_, pred_cutoff, cfg_.eos,
+                                     draft, coarse_step_bucket, true);
+              }
+            });
+        carry.mb0_staged = staged_ok;
+        carry.dst0_ready = dst0_ok;
+      } else {
+        head_->lane = 1;
+        if (!lane1_consumed) pp_->handoff[1].consume();
+        bind_lane_sel(1);
+        run_window(mb1, true);
+      }
+      recorded_ |= encoder_recorded;
     } catch (...) {
       drain();
       throw;
@@ -794,6 +953,8 @@ void Model::pipeline_window(const BatchWindow &win) {
     return;
   }
 
+  pp_->carry = {};
+  for (auto &h : pp_->handoff) h.consume_if_pending();
   Receiver dst0;
   input.head_->lane = 0;
   head_->lane = 0;
