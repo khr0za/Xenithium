@@ -27,9 +27,11 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   const double aset_topp = util::env_real_or("XEN_MOE_ASET_TOPP", 0.0);
   m.shape.spec_budget = spec_budget > 0 ? spec_budget : 0;
   m.shape.aset_topp = (aset_topp > 0.0 && aset_topp < 1.0) ? static_cast<float>(aset_topp) : 0.0f;
-  if (m.shape.spec_budget > 0 || m.shape.aset_topp > 0.0f)
+  if (m.shape.spec_budget > 0 || m.shape.aset_topp > 0.0f) {
     std::fprintf(stderr, "deepseek41 moe: opt-in router pruning active (XEN_MOE_SPEC_BUDGET=%d, XEN_MOE_ASET_TOPP=%.4f)\n",
                  m.shape.spec_budget, static_cast<double>(m.shape.aset_topp));
+    std::fprintf(stderr, "deepseek41 moe: CPU offload pruning supported\n");
+  }
   m.w.assign(static_cast<size_t>(cards), std::vector<k::MoeWeights>(static_cast<size_t>(cfg.moe_layers())));
   for (int c = 0; c < cards; ++c)
     for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
