@@ -3023,6 +3023,13 @@ void BatchEngine::loop() {
         }
       }
       const bool pf_decoding = decoding && !cohort_prefill_;
+      if (!decoding) {
+        // No request is decoding across this iteration, so clear ITL gap tracking to prevent
+        // idle unthrottled prefills from polluting mixed-load decode gap warnings or max_gap_ms.
+        last_step_end_ = clock::time_point{};
+        gap_prefill_ms_ = 0.0;
+        gap_restore_ms_ = 0.0;
+      }
       // The call's tail: the prompt's position advances; the last prompt row gives the first token.
       // ms: the model's call alone (the parts' sum of a split call). The first token's sampling and the first drafts
       // below are not prefill rows, so they stay out of the fit.
@@ -3302,12 +3309,14 @@ void BatchEngine::loop() {
               if (unguarded >= rem) unguarded = rem;
               else if (rem - unguarded < al) unguarded = rem - al >= al ? (rem - al) / al * al : rem;
             }
-            const int64_t eff_al = al <= 1 ? 1 : (al <= nn && al <= itl_cap ? al : std::gcd(al, int64_t{128}));
+            int64_t eff_al = al <= 1 ? 1 : (al <= itl_cap ? al : std::gcd(al, int64_t{128}));
+            if (eff_al > itl_cap) eff_al = std::gcd(al, itl_cap);
             nn = std::min(nn, itl_cap);
             if (eff_al > 1 && nn < rem) {
               nn = std::min(itl_cap, std::max(eff_al, nn / eff_al * eff_al));
               if (nn >= rem) nn = rem;
-              else if (rem - nn < eff_al && rem <= itl_cap) nn = rem;
+              else if (rem - nn < eff_al)
+                nn = rem <= itl_cap ? rem : (rem - eff_al >= eff_al ? std::min(itl_cap, (rem - eff_al) / eff_al * eff_al) : nn);
             }
             if (nn < unguarded) itl_clamped = true;
           } else if (al > 1 && nn < rem) {
@@ -3367,8 +3376,9 @@ void BatchEngine::loop() {
               return lx != ly ? lx < ly : x.t_admit != y.t_admit ? x.t_admit < y.t_admit : a < b;
             });
             const int pad = std::max(1, m_.prefill_merge_pad());
-            const int cap = (pf_decoding && mixed_itl_cap) ? std::min(m_.prefill_merge_rows(), kMixedPrefillCap)
-                                                           : m_.prefill_merge_rows();
+            const int cap = (pf_decoding && mixed_itl_cap && !(cfg_.prefill_part_ms > 0 && L > 1))
+                                ? std::min(m_.prefill_merge_rows(), kMixedPrefillCap)
+                                : m_.prefill_merge_rows();
             int total = n;
             bool hit_cap = false;
             grp.push_back({i, n});
@@ -3519,7 +3529,7 @@ void BatchEngine::loop() {
       }
       if (pf_ran) {
         const double pf_wall_ms = dsec(clock::now() - pf_now).count() * 1e3;
-        gap_prefill_ms_ += pf_wall_ms;
+        if (pf_decoding) gap_prefill_ms_ += pf_wall_ms;
         {
           std::lock_guard<std::mutex> lk(stats_mu_);
           if (pf_wall_ms > itl_stats_.max_prefill_ms) itl_stats_.max_prefill_ms = pf_wall_ms;
