@@ -18,11 +18,13 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <unistd.h>
 
+#include "../src/arch/deepseek41/engram_table.hpp"
 #include "../src/arch/deepseek41/prefill_schedule.hpp"
 #include "../src/arch/deepseek41/pp2_tp4.hpp"
 #include "xenithium/load/dense_layout.hpp"
@@ -62,8 +64,7 @@ bool throws(const std::function<void()> &f, std::string *msg = nullptr) {
 const fs::path kData = fs::path(XENITHIUM_SOURCE_DIR) / "tests/data/deepseek41";
 
 fs::path scratch(const std::string &tag) {
-  const char *tmp = std::getenv("TMPDIR");
-  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-deepseek41-" + tag + "-" + std::to_string(::getpid()));
+  const fs::path dir = fs::temp_directory_path() / ("xen-test-deepseek41-" + tag + "-" + std::to_string(::getpid()));
   fs::remove_all(dir);
   fs::create_directories(dir);
   return dir;
@@ -1462,6 +1463,56 @@ void p12e_native_tree_commit_and_async_overlap_contract() {
   }
 }
 
+void target_floor() {
+  std::vector<int> cores[2];
+  for (int i = 0; i < 96; ++i) cores[i / 48].push_back(i);
+  for (bool pipeline : {false, true}) {
+    std::array<int, 96> used{};
+    bool valid = true;
+    for (int c = 0; c < 8; ++c) {
+      const int rank = pipeline ? c % 4 : c;
+      const int card = d::moe_global_card(rank, pipeline && c >= 4);
+      valid &= card == c && d::moe_shard_rank(card, pipeline ? 4 : 8) == rank;
+      const auto pins = d::moe_card_cores(cores, card, 12);
+      valid &= pins.size() == 12 && pins.front() == c * 12 && pins.back() == c * 12 + 11;
+      for (int cpu : pins) ++used.at(cpu);
+    }
+    expect(valid && std::all_of(used.begin(), used.end(), [](int n) { return n == 1; }),
+           pipeline ? "PP2 stages use separate sockets and all 96 cores" : "TP8 uses 12 distinct cores per global card");
+  }
+
+  struct Sample { float inv_temp = 0; };
+  std::array<Sample, 8> samples{};
+  samples[6].inv_temp = 2.f;
+  const int slots[] = {3, -1, 6};
+  auto at = [&](int i) { return slots[i]; };
+  expect(!d::head_needs_candidates(samples, 1, at) && !d::head_needs_candidates(samples, 2, at) &&
+             d::head_needs_candidates(samples, 3, at),
+         "Greedy steps skip candidate copies, masked rows stay inactive and a sampled slot requests candidates");
+
+  std::string order;
+  auto replay = [&](bool pending, bool fail) {
+    order.clear();
+    d::engram::replay(pending, [&] { order += "layer0 "; }, [&] {
+      order += "finish ";
+      if (fail) throw std::runtime_error("table read failed");
+    }, [&] { order += "rest"; });
+  };
+  replay(true, false);
+  expect(order == "layer0 finish rest", "Replay finishes the table once after layer 0 submission and before layer 1");
+  replay(false, false);
+  expect(order == "rest", "A stage without Engram submits only its own graph");
+  expect(throws([&] { replay(true, true); }) && order == "layer0 finish ", "A failed gather blocks Engram consumption");
+
+  std::vector<double> scores;
+  const std::vector<double> rank{999, 999, 999, 999, 1, 7, 7, 9, 0, 8, 16, 0};
+  auto hot = [&](uint64_t budget) {
+    return xenithium::arch::common::iq_ranked_hot({10, 10, 20}, 4, 4, budget, rank, 1, 3, scores);
+  };
+  expect(hot(50) == std::vector<size_t>{7, 10, 5, 6} && hot(29) == std::vector<size_t>{7},
+         "Hot slots contain the exact ranked prefix for this stage, with unique experts and lower IDs first on ties");
+}
+
 }  // namespace
 
 int main() {
@@ -1476,6 +1527,7 @@ int main() {
     prefill_iq1_s();
     warm_hold_switch();
     pp2_balanced_split();
+    target_floor();
     p12b_prefix_skip_and_kprof_contract();
     p12e_native_tree_commit_and_async_overlap_contract();
   } catch (const std::exception &e) {
