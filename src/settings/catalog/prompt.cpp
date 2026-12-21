@@ -299,16 +299,16 @@ constexpr Setting kEntries[] = {
          "XEN_DS_GROUP_CHECK=2 always waits."},
     {.key = "XEN_DS_PROMPT_STREAM", .label = "Prompt group stream (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8. Cold expert streaming uses a VRAM ring and needs "
-         "XEN_DS_PROMPT_STREAM_XCHG with live exchange. Off by default."},
+     .brief = "DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8 when free VRAM allows. Unset: on for resident PP2 and TP8, off "
+         "for cold-tier loads. 1: also enables cold expert VRAM ring streaming (needs XEN_DS_PROMPT_STREAM_XCHG with live exchange). 0: off."},
     {.key = "XEN_DS_PROMPT_STREAM_MIB", .label = "Prompt stream ring (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 64, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: VRAM per card for the ring and the stream's buffers, taken out of the hot-set budget at "
          "load. Empty: 1536. At least 64."},
     {.key = "XEN_DS_PROMPT_STREAM_EXPERTS", .label = "Prompt stream in expert passes (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: expert passes instead of row passes, as GLM-5.3-Flash's XEN_PROMPT_STREAM_EXPERTS. Off "
-         "by default."},
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: expert passes instead of row passes, as GLM-5.3-Flash's XEN_PROMPT_STREAM_EXPERTS. "
+         "Unset: on for resident grouped XMX, off for cold streaming. 0: row passes."},
     {.key = "XEN_DS_PROMPT_STREAM_OVERLAP", .label = "Prompt stream copies on the copy engine (DeepSeek-V4.1)", .group = Group::prompt,
      .kind = Kind::toggle, .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: the ring copies run on the copy engine, else on the compute queue. Off by default."},
