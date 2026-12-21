@@ -4,6 +4,8 @@
 // The experts stay in the GGUF shards, bit for bit. native/XIQ.json (written by xenithium-bake gguf-pack) gives, for each
 // MoE slot m, the shard file, offset and bytes of its gate, up and down tensors. The store:
 //   - maps every shard read-only and shared (the page cache is the cold store);
+//   - measures eligible MXFP4 tensors before placement. Each layer reserves enough space for its largest
+//     card sections, including groups with raw scales. Only the GPU blobs use the E8M0 palette.
 //   - picks the hot set (count / expert bytes, highest first; ties: lower m, then lower expert id) that fits the budget;
 //   - reads each hot expert with O_DIRECT (many reads at once: the NVMe sleeps when it is idle), cuts it into one card
 //     blob per card ([gate rows][up rows][down rows], kernels::IqBlobLayout) in pinned staging, and copies the staging
@@ -73,11 +75,11 @@
 //     relocate(m, expert, nullptr, false, extent) makes the extent the expert's place. relocate(m, expert, to, true)
 //     makes the entering expert's extent a spare.
 //   - XEN_IQ_DN_PACK (default on; 0 = off). In a slot whose cards' parts tile a down row (IqBlobLayout::h_pad 0: glm53),
-//     an extent holds the expert's down data by card: [card][output row][dn_row_bytes], the card blobs' down sections
+//     an extent holds the expert's down data by card: [card][output row][dn_row_bytes], the native down sections
 //     one after the other, in place of the GGUF order [output row][card]. The same bytes in the same memory (a reader
 //     repacks an expert in place before its `ready`). A pin's view then has dn_stride = dn_row_bytes (iq4_xs on 4 cards:
-//     272 B in place of 1,088 B; q6_k: 420 B in place of 1,680 B), gather_cards copies a card's section whole, and
-//     back_fill writes this layout. The map and the buffer of an O_DIRECT read keep the GGUF order.
+//     272 B in place of 1,088 B; q6_k: 420 B in place of 1,680 B). For MXFP4, gather_cards encodes palette sections
+//     and back_fill restores their native bytes. The map and the buffer of an O_DIRECT read keep the GGUF order.
 //   - SPARE RULE. A spare extent still holds the bytes of the expert that left it, and a pool request that pinned that
 //     expert before the relocate can still read them. So back_take gives only an extent that no pin holds, and after
 //     load() only back_fill writes to the slab (to an extent that back_take gave).
@@ -169,6 +171,9 @@ struct IqStoreStats {
   double populate_s = 0;            // MADV_POPULATE_READ of the cold experts
   uint64_t read_bytes = 0;          // bytes read from the drive for the hot experts (4 KiB aligned ranges)
   uint64_t h2d_bytes = 0;           // bytes to the cards, all cards (host mode: bytes to the host blobs)
+  // MXFP4 stride savings at load across this stage's cards, after raw panels and padding. Excludes spares.
+  uint64_t mx_hot_saved_bytes = 0;  // compared with the same hot set in native format
+  uint64_t mx_all_saved_bytes = 0;  // if all experts in this stage were resident
   uint64_t mapped_bytes = 0;        // the shard maps (all shards, whole files)
   uint64_t cold_bytes = 0;          // the cold experts' bytes in the GGUF (all cards)
   uint64_t populated_bytes = 0;     // of cold_bytes: the bytes given to MADV_POPULATE_READ

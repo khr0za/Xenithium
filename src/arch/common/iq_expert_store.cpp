@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/iq_compact.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/env.hpp"
@@ -39,6 +40,8 @@ double secs(clk::time_point t0) { return std::chrono::duration<double>(clk::now(
 constexpr uint64_t kPage = 4096;
 constexpr size_t kStage = 512ull << 20;  // one staging slot of one card (2 slots for each card)
 constexpr size_t kChunk = 64ull << 20;   // one copy op
+
+namespace mxgpu = kernels::mxgpu;
 
 // Runs f(i) for i in [0, n) on `threads` threads; rethrows the first error.
 template <typename F>
@@ -146,33 +149,52 @@ uint64_t cgroup_room() {
   return path.empty() ? std::numeric_limits<uint64_t>::max() : iq_cgroup_room("/sys/fs/cgroup", path);
 }
 
+// Drop only whole pages inside this range. A neighboring expert may share a boundary page.
+void discard_pages(uint8_t *map, int fd, uint64_t offset, uint64_t bytes) {
+  const uint64_t lo = (offset + kPage - 1) & ~(kPage - 1), hi = (offset + bytes) & ~(kPage - 1);
+  if (hi <= lo) return;
+  ::madvise(map + lo, hi - lo, MADV_DONTNEED);
+  ::posix_fadvise(fd, static_cast<off_t>(lo), static_cast<off_t>(hi - lo), POSIX_FADV_DONTNEED);
+}
+
 // The card parts of one expert, cut from the expert's full tensor data (src = the expert's first byte in the tensor).
 void cut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
   const size_t n = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
-  std::memcpy(dst, src + static_cast<size_t>(card) * n, n);
+  src += static_cast<size_t>(card) * n;
+  if (l.mx_gu) mxgpu::pack(src, l.gu_row_bytes(), l.inter_c(), l.hidden / 32, dst, l.up - l.gate);
+  else std::memcpy(dst, src, n);
 }
-void cut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
+// The full slab can store the native GGUF blocks by card. Only GPU blobs use the palette.
+void cut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst, bool by_card = false) {
   const size_t row = static_cast<size_t>(l.device_dn_row_bytes());
-  const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
-  const uint8_t *s = src + static_cast<size_t>(l.dn_byte_offset(card));
-  for (int n = 0; n < l.hidden; ++n)
-    kernels::iq_pack_down_row(l, card, s + static_cast<size_t>(n) * full, dst + static_cast<size_t>(n) * row);
+  const size_t stride = by_card ? l.dn_row_bytes() : l.inter / 256 * kernels::iq_block_bytes(l.dn);
+  src += by_card ? static_cast<size_t>(card) * l.hidden * stride : l.dn_byte_offset(card);
+  if (l.mx_dn) mxgpu::pack(src, stride, l.hidden, l.dn_nb(), dst, l.bytes - l.down);
+  else if (by_card) std::memcpy(dst, src, stride * l.hidden);
+  else
+    for (int n = 0; n < l.hidden; ++n)
+      kernels::iq_pack_down_row(l, card, src + n * stride, dst + n * row);
 }
 // The inverse of cut_gu and cut_dn: one card's part of an expert back to its place in the expert's full tensor data.
 // The parts of all cards cover every byte (cards x inter_c = inter; the cards' down super-blocks are next to each other
 // or share a block). Compact shards contribute disjoint bit planes to a shared block.
 void uncut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
   const size_t n = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
-  std::memcpy(dst + static_cast<size_t>(card) * n, src, n);
+  dst += static_cast<size_t>(card) * n;
+  if (l.mx_gu) mxgpu::unpack(src, l.inter_c(), l.hidden / 32, dst, l.gu_row_bytes());
+  else std::memcpy(dst, src, n);
 }
-void uncut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
+void uncut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst, bool by_card) {
   const size_t row = static_cast<size_t>(l.device_dn_row_bytes());
-  const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
+  const size_t stride = by_card ? l.dn_row_bytes() : l.inter / 256 * kernels::iq_block_bytes(l.dn);
   // back_fill visits cards in order. Initialize the output before merging shared bytes.
-  if (l.compact_dn && card == 0) std::memset(dst, 0, full * l.hidden);
-  uint8_t *d = dst + static_cast<size_t>(l.dn_byte_offset(card));
-  for (int n = 0; n < l.hidden; ++n)
-    kernels::iq_unpack_down_row(l, src + static_cast<size_t>(n) * row, d + static_cast<size_t>(n) * full);
+  if (l.compact_dn && card == 0) std::memset(dst, 0, stride * l.hidden);
+  dst += by_card ? static_cast<size_t>(card) * l.hidden * stride : l.dn_byte_offset(card);
+  if (l.mx_dn) mxgpu::unpack(src, l.hidden, l.dn_nb(), dst, stride);
+  else if (by_card) std::memcpy(dst, src, stride * l.hidden);
+  else
+    for (int n = 0; n < l.hidden; ++n)
+      kernels::iq_unpack_down_row(l, src + n * row, dst + n * stride);
 }
 // The full slab's packed down data (XEN_IQ_DN_PACK, full_setup): an expert's down data from the GGUF order
 // [output row][card] to [card][output row], in place (one element = one card's dn_row_bytes of one row; the cards' parts
@@ -199,9 +221,11 @@ void pack_dn(const kernels::IqBlobLayout &l, uint8_t *d) {
 }
 // Zero the bytes of a card blob that no section covers (the 64-byte gaps, the tail up to the stride).
 void zero_pad(const kernels::IqBlobLayout &l, uint8_t *blob) {
-  const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
-  std::memset(blob + l.gate + gu, 0, l.up - (l.gate + gu));
-  std::memset(blob + l.up + gu, 0, l.down - (l.up + gu));
+  if (!l.mx_gu) {  // pack() already zeros the unused bytes inside a palette section
+    const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
+    std::memset(blob + l.gate + gu, 0, l.up - (l.gate + gu));
+    std::memset(blob + l.up + gu, 0, l.down - (l.up + gu));
+  }
   std::memset(blob + l.bytes, 0, l.stride - l.bytes);
 }
 
@@ -518,6 +542,38 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   if (first_ < 0 || first_ >= end_ || end_ > L) fail("bad MoE slot range");
   read_manifest(opt.model_dir + "/native/XIQ.json");
   open_shards();
+  std::vector<size_t> mx_saved(static_cast<size_t>(L));
+  // Placement and live exchange use a common stride per layer. Include
+  // every possible incoming expert, including groups that need raw scales.
+  if (cfg_.hidden == 5120 && cfg_.inter == 2304 && (cards_ == 4 || cards_ == 8)) {
+    parallel_for(end_ - first_, std::min(opt.threads, 8), [&](int64_t i) {
+      Slot &s = slots_[static_cast<size_t>(first_ + i)];
+      auto &l = s.lay;
+      const auto measure = [&](const Part &part, bool down) {
+        const Shard &sh = shards_[static_cast<size_t>(part.shard)];
+        const int rows = down ? l.hidden : l.inter_c(), blocks = down ? l.dn_nb() : l.hidden / 32;
+        const size_t bytes = down ? s.dn_expert : s.gu_expert;
+        const size_t stride = down ? bytes / l.hidden : l.gu_row_bytes();
+        size_t capacity = 0;
+        for (int e = 0; e < E; ++e) {
+          const uint64_t offset = part.offset + e * bytes;
+          for (int c = 0; c < cards_; ++c) {
+            const uint8_t *src = sh.map + offset + (down ? l.dn_byte_offset(c) : c * (bytes / cards_));
+            capacity = std::max(capacity, mxgpu::measure(src, stride, rows, blocks));
+          }
+          discard_pages(sh.map, sh.fd, offset, bytes);
+          if (capacity >= bytes / cards_) break;  // the native section already fits at least as well
+        }
+        return capacity;
+      };
+      const bool gu = l.gu == kernels::IqType::mxfp4, dn = l.dn == kernels::IqType::mxfp4;
+      if (!gu && !dn) return;
+      const size_t max_gu = gu ? std::max(measure(s.gate, false), measure(s.up, false)) : 0;
+      const size_t original = l.stride;
+      mxgpu::configure(l, max_gu, dn ? measure(s.down, true) : 0);
+      mx_saved[static_cast<size_t>(first_ + i)] = (original - l.stride) * cards_;
+    });
+  }
   advised_ms_ = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(L) * E);
 
   // ---- placement ----
@@ -595,7 +651,13 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   for (int m = first_; m < end_; ++m) {
     const Slot &s = slots_[static_cast<size_t>(m)];
     stats_.cold_bytes += static_cast<uint64_t>(E - hot_[static_cast<size_t>(m)]) * (2 * s.gu_expert + s.dn_expert);
+    stats_.mx_hot_saved_bytes += mx_saved[m] * hot_[m];
+    stats_.mx_all_saved_bytes += mx_saved[m] * E;
   }
+  if (stats_.mx_all_saved_bytes)
+    std::fprintf(stderr, "iq store: MXFP4 palette TP%d slots [%d,%d) saves %llu B at current placement, %llu B at full residency\n",
+                 cards_, first_, end_, static_cast<unsigned long long>(stats_.mx_hot_saved_bytes),
+                 static_cast<unsigned long long>(stats_.mx_all_saved_bytes));
   if (opt.populate) {
     const auto t_p = clk::now();
     populate_cold(opt);
@@ -1488,8 +1550,7 @@ void IqExpertStore::back_fill(int m, int e, int extent, const uint8_t *const *bl
   for (int c = 0; c < cards_; ++c) {
     uncut_gu(l, c, blobs[c] + l.gate, b + dp.at[0] + dp.lead[0]);
     uncut_gu(l, c, blobs[c] + l.up, b + dp.at[1] + dp.lead[1]);
-    if (dn_packed(m)) std::memcpy(b + dp.at[2] + dp.lead[2] + static_cast<size_t>(c) * dn_card_bytes(m), blobs[c] + l.down, dn_card_bytes(m));
-    else uncut_dn(l, c, blobs[c] + l.down, b + dp.at[2] + dp.lead[2]);
+    uncut_dn(l, c, blobs[c] + l.down, b + dp.at[2] + dp.lead[2], dn_packed(m));
   }
   ++dbacks_;
 }
@@ -1535,9 +1596,8 @@ bool IqExpertStore::gather_cards(int m, int e, uint8_t *const *dst) {
   for (int c = 0; c < cards_; ++c) {
     cut_gu(l, c, b + dp.at[0] + dp.lead[0], dst[c] + l.gate);
     cut_gu(l, c, b + dp.at[1] + dp.lead[1], dst[c] + l.up);
-    // an extent's packed down data = the card blobs' down sections; the read buffer (s < 0) has the GGUF order
-    if (s >= 0 && dn_packed(m)) std::memcpy(dst[c] + l.down, b + dp.at[2] + dp.lead[2] + static_cast<size_t>(c) * dn_card_bytes(m), dn_card_bytes(m));
-    else cut_dn(l, c, b + dp.at[2] + dp.lead[2], dst[c] + l.down);
+    // The read buffer (s < 0) always has the GGUF order.
+    cut_dn(l, c, b + dp.at[2] + dp.lead[2], dst[c] + l.down, s >= 0 && dn_packed(m));
     zero_pad(l, dst[c]);
   }
   if (s >= 0) unpin(s);
@@ -1737,11 +1797,7 @@ void IqExpertStore::drop(int m, int e) const {
   const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
   for (int k = 0; k < 3; ++k) {
     const Shard &sh = shards_[static_cast<size_t>(parts[k]->shard)];
-    const uint64_t a = parts[k]->offset + e * per[k];
-    const uint64_t lo = (a + kPage - 1) & ~(kPage - 1), hi = (a + per[k]) & ~(kPage - 1);  // whole pages inside
-    if (hi <= lo) continue;
-    ::madvise(sh.map + lo, hi - lo, MADV_DONTNEED);
-    ::posix_fadvise(sh.fd, static_cast<off_t>(lo), static_cast<off_t>(hi - lo), POSIX_FADV_DONTNEED);
+    discard_pages(sh.map, sh.fd, parts[k]->offset + e * per[k], per[k]);
   }
   dropped_bytes_ += 2 * s.gu_expert + s.dn_expert;
   drop_ns_ += ns_since(t0);

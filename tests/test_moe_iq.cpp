@@ -46,6 +46,7 @@
 #include <sycl/sycl.hpp>
 
 #include "../src/kernels/moe/moe_iq_launch.hpp"
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
@@ -1455,6 +1456,22 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
 
 }  // namespace
 
+// Print the first differing BF16 or FP32 lane, including signed zeros.
+template <typename T>
+static std::string first_bit_diff(const T *ref, const T *got, int n) {
+  static_assert(sizeof(T) == 2 || sizeof(T) == 4);
+  for (int i = 0; i < n; ++i) {
+    if (std::memcmp(ref + i, got + i, sizeof(T)) == 0) continue;
+    unsigned a = 0, b = 0;
+    std::memcpy(&a, ref + i, sizeof(T));
+    std::memcpy(&b, got + i, sizeof(T));
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "column %d default=0x%08x variant=0x%08x", i, a, b);
+    return msg;
+  }
+  return {};
+}
+
 // --q4k-tp4: Mixed IQ3+ types on DeepSeek's 4-card layout (hidden 5,120, inner 2,304).
 // Each card stores 18 MXFP4 blocks or three 256-weight super-blocks per down row.
 // One device runs the 4 cards' blobs one after the other and adds the 4 partials. y vs a double reference on
@@ -1500,6 +1517,15 @@ int run_q4k_tp4(sycl::queue &q) {
     k::MoeWeights w;
     w.iq = k::iq_tp_layout(Hd, Id, C, gu, dn);
     const k::IqBlobLayout &l = w.iq;
+    const bool test_palette = defaults && gu == T::mxfp4 && dn == T::mxfp4;
+    auto pal = w;
+    uint8_t *packed[C][2]{};
+    if (test_palette) {
+      // Leave room for a raw panel in gate and down. Up stays entirely packed.
+      k::mxgpu::configure(pal.iq, k::mxgpu::packed_bytes(Id / C, Hd / 32) + 32 * 32 * 3 / 4,
+                         k::mxgpu::packed_bytes(Hd, l.dn_nb()) + 32 * l.dn_nb() * 3 / 4);
+      CHECK(pal.iq.mx_gu && pal.iq.mx_dn, "TP4 MXFP4 palette layout");
+    }
     const size_t grb = static_cast<size_t>(l.gu_row_bytes()), bb = static_cast<size_t>(k::iq_block_bytes(dn)), drb = Id / 256 * bb;
     std::vector<uint8_t> G[2], U[2], D[2];
     std::vector<float> yref[2];
@@ -1508,6 +1534,10 @@ int run_q4k_tp4(sycl::queue &q) {
       fill(G[e], gu, static_cast<size_t>(Id) * (Hd / 256));
       fill(U[e], gu, static_cast<size_t>(Id) * (Hd / 256));
       fill(D[e], dn, static_cast<size_t>(Hd) * (Id / 256));
+      if (test_palette && e == 1) {
+        G[e][0] = 120;
+        D[e][D[e].size() - 17] = 120;
+      }
       for (int c = 0; c < C; ++c) {  // a card blob: [gate rows][up rows][down rows of dn_nb() blocks from dn_first(c)]
         std::vector<uint8_t> b(l.stride, 0);
         const size_t gb = static_cast<size_t>(l.inter_c()) * grb;
@@ -1518,6 +1548,15 @@ int run_q4k_tp4(sycl::queue &q) {
                       D[e].data() + n * drb + l.dn_byte_offset(c), l.dn_row_bytes());
         blob[c][e] = sycl::malloc_device<uint8_t>(b.size(), q);
         q.memcpy(blob[c][e], b.data(), b.size()).wait();
+        if (test_palette) {
+          const auto &p = pal.iq;
+          std::vector<uint8_t> data(p.stride);
+          k::mxgpu::pack(b.data() + l.gate, grb, l.inter_c(), Hd / 32, data.data() + p.gate, p.up - p.gate);
+          k::mxgpu::pack(b.data() + l.up, grb, l.inter_c(), Hd / 32, data.data() + p.up, p.down - p.up);
+          k::mxgpu::pack(b.data() + l.down, l.dn_row_bytes(), Hd, l.dn_nb(), data.data() + p.down, p.bytes - p.down);
+          packed[c][e] = sycl::malloc_device<uint8_t>(data.size(), q);
+          q.memcpy(packed[c][e], data.data(), data.size()).wait();
+        }
       }
       std::vector<float> wg(Hd), wu(Hd), wd(Id), hf(static_cast<size_t>(8) * Id), xq(x);
       for (int r = 0; r < 8; ++r) quant_groups(xq.data() + static_cast<size_t>(r) * Hd, Hd, 32);
@@ -1556,6 +1595,8 @@ int run_q4k_tp4(sycl::queue &q) {
       q.memcpy(dx, xb.data(), xb.size() * sizeof(bf16)).wait();
       k::MoeRoute rt{};
       rt.count = kN;
+      // At eight rows, slot 0 exercises a 4+2 pass. Slot 1 exercises
+      // a 4+1 pass whose last live row is row 6.
       for (int u = 0; u < kN; ++u) {
         rt.expert[u] = u;
         for (int r = 0; r < rows; ++r)
@@ -1581,14 +1622,14 @@ int run_q4k_tp4(sycl::queue &q) {
           std::vector<bf16> ref_h(entries * HW), got_h(entries * HW);
           std::vector<float> got(entries * Hd);
           q.memcpy(ref_h.data(), sc.h, ref_h.size() * sizeof(bf16)).wait();
-          for (bool pq : {true, false}) {
-            const k::IqConfig g_cfg = pq ? k::IqConfig{0, 0, 16} : k::IqConfig{};
-            const k::IqConfig d_cfg = pq ? k::IqConfig{5, 2, 8} : k::IqConfig{};
+          const auto compare = [&](const k::MoeWeights &weights, bool pq, bool force_tiles) {
+            const k::IqConfig g_cfg = force_tiles ? k::IqConfig{0, 0, 16} : k::IqConfig{};
+            const k::IqConfig d_cfg = force_tiles ? k::IqConfig{5, 2, 8} : k::IqConfig{};
             q.fill(sc.partial, -3.f, p_elems).wait();
             q.fill(sc.h, bf16(-3.f), h_elems).wait();
             if (!pq) setenv("XEN_IQ_PREQ", "0", 1);
-            k::moe_iq_gate_up(q, s, kM, rows, dx, w, sc, kN, g_cfg);
-            k::moe_iq_down(q, s, kM, rows, w, sc, kN, d_cfg);
+            k::moe_iq_gate_up(q, s, kM, rows, dx, weights, sc, kN, g_cfg);
+            k::moe_iq_down(q, s, kM, rows, weights, sc, kN, d_cfg);
             if (!pq) unsetenv("XEN_IQ_PREQ");
             q.wait_and_throw();
             q.memcpy(got_h.data(), sc.h, got_h.size() * sizeof(bf16)).wait();
@@ -1598,10 +1639,21 @@ int run_q4k_tp4(sycl::queue &q) {
                 if (!(rt.mask[u] >> r & 1u)) continue;
                 const size_t i = static_cast<size_t>(u) * kM + r;
                 CHECK(std::memcmp(ref_h.data() + i * HW, got_h.data() + i * HW, l.dn_k() * sizeof(bf16)) == 0,
-                      "%s gate_up bits differ card %d slot %d row %d/%d PQ=%d", type_name(gu), c, u, r, rows, pq);
+                      "%s gate_up bits differ card %d slot %d row %d/%d PQ=%d packed=%d %s", type_name(gu), c, u, r, rows, pq, weights.iq.mx_gu,
+                      first_bit_diff(ref_h.data() + i * HW, got_h.data() + i * HW, l.dn_k()).c_str());
                 CHECK(std::memcmp(one.data() + i * Hd, got.data() + i * Hd, Hd * sizeof(float)) == 0,
-                      "%s down bits differ card %d slot %d row %d/%d PQ=%d", type_name(dn), c, u, r, rows, pq);
+                      "%s down bits differ card %d slot %d row %d/%d PQ=%d packed=%d %s", type_name(dn), c, u, r, rows, pq, weights.iq.mx_dn,
+                      first_bit_diff(one.data() + i * Hd, got.data() + i * Hd, Hd).c_str());
               }
+          };
+          compare(w, true, true);
+          compare(w, false, false);
+          if (test_palette) {
+            for (int u = 0; u < kN - 1; ++u) rt.blob[u] = packed[c][u];
+            q.memcpy(sc.route, &rt, sizeof rt).wait();
+            compare(pal, true, false);
+            compare(pal, true, true);
+            compare(pal, false, false);
           }
         }
       }
@@ -1627,7 +1679,10 @@ int run_q4k_tp4(sycl::queue &q) {
       sycl::free(sc.route, q), sycl::free(sc.h, q), sycl::free(sc.partial, q), sycl::free(dx, q);
     }
     for (int c = 0; c < C; ++c)
-      for (int e = 0; e < 2; ++e) sycl::free(blob[c][e], q);
+      for (int e = 0; e < 2; ++e) {
+        sycl::free(blob[c][e], q);
+        if (test_palette) sycl::free(packed[c][e], q);
+      }
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "OK", g_checks, g_failures);
   return g_failures ? 1 : 0;

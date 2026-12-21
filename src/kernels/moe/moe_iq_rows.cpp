@@ -33,6 +33,7 @@ struct IqDpArgs {
   const bf16 *src;  // gate_up: x [m][H]; down: h [list position][HW]
   bf16 *out;  // gate_up: h [list position][HW]; down: y [list position][H]
   int K, src_ld, out_ld;  // k of the weights (gate_up: H; down: dn_k); row pitch of src and out
+  bool packed;
   uint32_t row_bytes, off0, off1;  // gate_up: the gate and up rows; down: off0 = the down rows
   float clamp;
   int hoff, inter_c, pad;  // gate_up: live columns [hoff, hoff + inter_c), pad zeros split across the two ends
@@ -131,7 +132,7 @@ inline void iq_dp_stage(const bf16 *const (&rp)[(NT * 16 + kTi - 1) / kTi], int 
 // Decodes one row at a time into 8-row wq/ws buffers to keep register pressure low, then runs 8-cycle s8 x s8 -> s32
 // XMX DPAS across live 32-column chunks [ch.lo, ch.hi).
 template <typename DEC, int HB, int NT, bool ODD, bool DOWN>
-inline void iq_dp_half(const uint8_t *wbase, uint32_t row_bytes, int b0, uint32_t sb, int n, SbChunks ch,
+inline void iq_dp_half(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb, int n, SbChunks ch,
                        IqCtx &c, simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
   constexpr int NS = DEC::NS;
   constexpr bool kMin = DEC::kType == IqType::q4_k;
@@ -146,9 +147,9 @@ inline void iq_dp_half(const uint8_t *wbase, uint32_t row_bytes, int b0, uint32_
     const int oo = ODD && (r & 1) ? (o + 2) & 3 : o;  // constant once unrolled
     const ptrdiff_t at = static_cast<ptrdiff_t>(r * row_bytes + off) + (o - oo);
     simd<uint32_t, NW> raw;
-    if constexpr (DOWN && DEC::kType == IqType::mxfp4)
-      raw = iq_load_mx<1>(wbase + at, row_bytes - static_cast<uint32_t>(off));
-    else raw = iq_load_down<DEC, 1, NW>(wbase + at + oo, row_bytes, b0 + HB, oo);
+    if constexpr (DEC::kType == IqType::mxfp4)
+      raw = iq_load_mx_tile(wbase.block(b0 + HB, DEC::BX), r, row_bytes, b0 + HB);
+    else raw = iq_load_down<DEC, 1, NW>(wbase.p + at + oo, row_bytes, b0 + HB, oo);
     auto x8 = raw.template bit_cast_view<uint8_t>();
     auto x16 = raw.template bit_cast_view<uint16_t>();
     simd<int32_t, 64> w;
@@ -222,7 +223,7 @@ inline void iq_dp_half(const uint8_t *wbase, uint32_t row_bytes, int b0, uint32_
 }
 
 template <typename DEC, int HB, int NT, bool ODD, bool DOWN>
-inline void iq_dp_sb(const uint8_t *w0, const uint8_t *w1, uint32_t row_bytes, int b0, uint32_t sb, int n,
+inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t sb, int n,
                      int k_lo, int k_hi, IqCtx &c, simd<float, NT * 128> &acc0,
                      simd<float, NT * 128> &acc1) SYCL_ESIMD_FUNCTION {
   const SbChunks ch = DOWN ? iq_sb_live_chunks(b0 + HB, k_lo, k_hi) : SbChunks{0, kInt8ChunksPerSb};
@@ -267,9 +268,8 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles) {
         // The final TP8 gate tile has only 32 columns. Its inactive threads
         // still stage B and participate in every work-group barrier.
         const bool live = DOWN || cb < a.inter_c;
-        const size_t row_off = live ? static_cast<size_t>(cb) * a.row_bytes : 0;
-        const uint8_t *w0 = blob + a.off0 + row_off;
-        const uint8_t *w1 = DOWN ? w0 + 8 * static_cast<size_t>(a.row_bytes) : blob + a.off1 + row_off;
+        const auto w0 = iq_tile<DEC>(blob + a.off0, live ? cb : 0, a.row_bytes, 0, a.packed);
+        const auto w1 = iq_tile<DEC>(blob + (DOWN ? a.off0 : a.off1), live ? cb + (DOWN ? 8 : 0) : 0, a.row_bytes, 0, a.packed);
         IqCtx c = iq_ctx<DEC::kIL>();
         simd<float, NT * 128> acc0(0.f), acc1(0.f);  // [tile][weight row m][list row]: rows 0-7, rows 8-15
         const int NB = (a.K + kQK - 1) / kQK;
@@ -413,6 +413,7 @@ sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_
   IqDpArgs a{};
   a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n, a.rowmap = sc.row;
   a.src = x, a.out = sc.h, a.K = s.hidden, a.src_ld = s.hidden, a.out_ld = l.dn_k();  // h rows: dn_k columns (GLM: inter_c)
+  a.packed = l.mx_gu;
   a.row_bytes = static_cast<uint32_t>(l.gu_row_bytes()), a.off0 = static_cast<uint32_t>(l.gate), a.off1 = static_cast<uint32_t>(l.up);
   a.clamp = s.act_clamp;
   a.hoff = l.h_off(s.card), a.pad = l.h_pad, a.inter_c = l.inter_c();
@@ -429,6 +430,7 @@ sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst
   IqDpArgs a{};
   a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n, a.rowmap = nullptr;
   a.src = sc.h, a.out = sc.y, a.K = l.dn_k(), a.src_ld = l.dn_k(), a.out_ld = s.hidden;  // GLM: dn_k = inter_c
+  a.packed = l.mx_dn;
   a.row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), a.off0 = static_cast<uint32_t>(l.down), a.off1 = 0;
   if (l.h_pad > 0 && !iq_dp_window_ok(l, s.card))
     throw std::invalid_argument("moe_iq_rows_down_dpas: the card's 32-column groups must fit in the down window");

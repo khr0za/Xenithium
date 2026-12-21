@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
 #include "xenithium/kernels/moe/iq_compact.hpp"
 #include "iq_exchange_check.hpp"
 
@@ -472,6 +473,76 @@ void test_compact_down_rows() {
   }
 }
 
+// One full expert. Only the compressed stride fits the hot budget. The last
+// card has a fifth scale in the last up group and the last down group.
+void test_mxfp4_palette_store() {
+  namespace fs = std::filesystem;
+  constexpr int H = 5120, I = 2304;
+  constexpr size_t bytes = H * I / 32 * 17;
+  const fs::path root = fs::temp_directory_path() / ("iq-palette-" + std::to_string(::getpid()));
+  fs::create_directories(root / "native");
+  const std::string path = (root / "mx.gguf").string();
+  std::vector<uint8_t> native(3 * bytes);
+  std::mt19937 rng(172);
+  for (auto &b : native) b = static_cast<uint8_t>(rng());
+  for (size_t i = 0; i < native.size(); i += 17) native[i] = 119 + i / 17 % 4;
+  native[2 * bytes - 17] = 0;
+  native[3 * bytes - 17] = 255;
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(native.data()), native.size());
+  struct stat st{};
+  if (::stat(path.c_str(), &st)) throw std::runtime_error("cannot stat MXFP4 fixture");
+  {
+    std::ofstream j(root / "native/XIQ.json");
+    j << R"({"format":"XIQ1","hidden":5120,"inter":2304,"experts":1,"topk":1,"first_layer":0,)"
+      << R"("shards":[{"file":")" << path << R"(","size":)" << st.st_size << R"(,"mtime":)" << st.st_mtime
+      << R"(}],"layers":[{"m":0,"layer":0,"gu":"mxfp4","dn":"mxfp4")";
+    size_t off = 0;
+    for (auto name : {"gate", "up", "down"}) {
+      j << R"(,")" << name << R"(":{"file":")" << path << R"(","offset":)" << off << R"(,"bytes":)" << bytes << '}';
+      off += bytes;
+    }
+    j << "}]}";
+  }
+  for (int cards : {4, 8}) {
+    const auto raw = kernels::iq_tp_layout(H, I, cards, IqType::mxfp4, IqType::mxfp4);
+    IqExpertStore store(IqStoreConfig{0, 1, 1, H, I, cards});
+    IqStoreOptions opt;
+    opt.model_dir = root.string();
+    opt.hot_bytes_per_card = raw.stride - 1;
+    opt.threads = 1;
+    opt.populate = false;
+    store.load(opt);
+    const auto &l = store.layout(0);
+    const bool packed = l.mx_gu && l.mx_dn && store.hot(0, 0) && l.stride < raw.stride;
+    CHECK(packed, "TP%d MXFP4 palette must reduce the allocated stride before placement", cards);
+    if (!packed) continue;
+    const auto stats = store.stats();
+    CHECK(stats.mx_hot_saved_bytes == (raw.stride - l.stride) * cards &&
+          stats.mx_all_saved_bytes == stats.mx_hot_saved_bytes && stats.h2d_bytes == l.stride * cards,
+          "TP%d MXFP4 accounting must include mixed panels and per-card padding", cards);
+    std::vector<uint8_t> gathered(l.stride), restored(native.size());
+    const size_t gu_bytes = bytes / cards, full_row = I / 32 * 17;
+    int bad = 0;
+    for (int c = 0; c < cards; ++c) {
+      const auto *blob = store.card_blob(0, 0, c);
+      store.gather(0, 0, c, gathered.data());
+      bad += std::memcmp(blob, gathered.data(), l.stride) != 0;
+      const auto cold = store.cold_view(0, 0, c);
+      const size_t col = c * l.dn_row_bytes();
+      bad += std::memcmp(cold.gate, native.data() + c * gu_bytes, gu_bytes) != 0;
+      bad += std::memcmp(cold.up, native.data() + bytes + c * gu_bytes, gu_bytes) != 0;
+      bad += cold.dn_stride != full_row;
+      for (int n = 0; n < H; ++n)
+        bad += std::memcmp(cold.down + n * full_row, native.data() + 2 * bytes + n * full_row + col, l.dn_row_bytes()) != 0;
+      kernels::mxgpu::unpack(blob + l.gate, I / cards, H / 32, restored.data() + c * gu_bytes, l.gu_row_bytes());
+      kernels::mxgpu::unpack(blob + l.up, I / cards, H / 32, restored.data() + bytes + c * gu_bytes, l.gu_row_bytes());
+      kernels::mxgpu::unpack(blob + l.down, H, I / cards / 32, restored.data() + 2 * bytes + col, full_row);
+    }
+    CHECK(!bad && native == restored, "TP%d MXFP4 load, gather, cold view and raw fallback must preserve every byte", cards);
+  }
+  fs::remove_all(root);
+}
+
 // Synthetic host-mode IqExpertStore load/gather/cold_view/resolve parity for DeepSeek TP8 (inter=2304, 8 cards)
 // across IQ3_XXS, IQ3_S, Q3_K, Q4_K, and MXFP4 (32-elem down sharding) without requiring an external GGUF folder.
 void test_synthetic_iq3_q4k_mxfp4_tp8() {
@@ -596,6 +667,7 @@ int main(int argc, char **argv) {
   test_cgroup_room();
   test_advise_worker();
   test_compact_down_rows();
+  test_mxfp4_palette_store();
   test_synthetic_iq3_q4k_mxfp4_tp8();
 
   const char *gd = std::getenv("XEN_GGUF_DIR");
