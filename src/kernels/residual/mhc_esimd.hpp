@@ -332,6 +332,9 @@ sycl::event pre_esimd_lag_mpk_small(sycl::queue &q, const MhcShape &s, int rows,
   uint32_t *count = sc.count;
 
   constexpr uint32_t kSlmWorkBytes = static_cast<uint32_t>(WG * BR * 32 * sizeof(float));
+  constexpr uint32_t kSlmPostHalf = static_cast<uint32_t>(BR * WG * kChunk * sizeof(bf16));
+  static_assert(kSlmPostHalf * 2u == kSlmWorkBytes, "mhc pre_esimd_lag_mpk_small: double-buffered SLM layout");
+  constexpr uint32_t kSlmRnewBase = POST ? kSlmPostHalf : 0u;
   constexpr uint32_t kSlmPrevPre = kSlmWorkBytes;    // BR * 4 floats (<= 128 B)
   constexpr uint32_t kSlmSsRow = kSlmPrevPre + 128u; // BR * 5 floats (<= 160 B, 256 B reserved)
   constexpr uint32_t kSlmFlag = kSlmSsRow + 256u;    // 64 B
@@ -390,18 +393,12 @@ sycl::event pre_esimd_lag_mpk_small(sycl::queue &q, const MhcShape &s, int rows,
                                                     a3 * m.comb[st * kS + 3];
               esimd::simd<bf16, kChunk> rb_v = va;
               esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v);
+              esimd::slm_block_store<bf16, kChunk>(
+                  kSlmPostHalf + static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rb_v);
               r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
               r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
               const esimd::simd<float, kChunk> rf = rb_v;
               ss[rb] = esimd::reduce<float>(rf * rf, std::plus<>());
-            }
-            esimd::barrier();
-            for (int rb = 0; rb < live; ++rb) {
-              esimd::simd<bf16, kChunk> rb_v;
-              rb_v.template select<16, 1>(0) = r_lo.template select<16, 1>(rb * 16);
-              rb_v.template select<16, 1>(16) = r_hi.template select<16, 1>(rb * 16);
-              esimd::slm_block_store<bf16, kChunk>(
-                  static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rb_v);
             }
             esimd::barrier();
           } else {
@@ -426,7 +423,7 @@ sycl::event pre_esimd_lag_mpk_small(sycl::queue &q, const MhcShape &s, int rows,
             const int rb = k * kS + st;
             if (rb < live) {
               const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmPrevPre + static_cast<uint32_t>(rb * 16));
-              const uint32_t sbase = static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
+              const uint32_t sbase = kSlmRnewBase + static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
               const esimd::simd<float, kChunk> v0 = esimd::slm_block_load<bf16, kChunk>(sbase + 0u * kChunk * sizeof(bf16));
               const esimd::simd<float, kChunk> v1 = esimd::slm_block_load<bf16, kChunk>(sbase + 1u * kChunk * sizeof(bf16));
               const esimd::simd<float, kChunk> v2 = esimd::slm_block_load<bf16, kChunk>(sbase + 2u * kChunk * sizeof(bf16));
@@ -542,6 +539,9 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
   uint32_t *count = sc.count;
 
   constexpr uint32_t kSlmWorkBytes = static_cast<uint32_t>(WG * kSub * 32 * sizeof(float));  // 20,480 B
+  constexpr uint32_t kSlmPostHalf = static_cast<uint32_t>(kSub * WG * kChunk * sizeof(bf16)); // 10,240 B
+  static_assert(kSlmPostHalf * 2u == kSlmWorkBytes, "mhc pre_esimd_lag_mpk_mid: double-buffered SLM layout");
+  constexpr uint32_t kSlmRnewBase = POST ? kSlmPostHalf : 0u;
   constexpr uint32_t kSlmPrevPre = kSlmWorkBytes;                                             // 64 * 16 = 1,024 B
   constexpr uint32_t kSlmSsRow = kSlmPrevPre + static_cast<uint32_t>(kMaxRows * 16);         // 8 * 5 * 4 = 160 B (256 B)
   constexpr uint32_t kSlmFlag = kSlmSsRow + 256u;                                             // 64 B
@@ -614,18 +614,12 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
                                                       a3 * m.comb[st * kS + 3];
                 esimd::simd<bf16, kChunk> rb_v = va;
                 esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v);
+                esimd::slm_block_store<bf16, kChunk>(
+                    kSlmPostHalf + static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rb_v);
                 r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
                 r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
                 const esimd::simd<float, kChunk> rf = rb_v;
                 ss[rb] = esimd::reduce<float>(rf * rf, std::plus<>());
-              }
-              esimd::barrier();
-              for (int rb = 0; rb < live; ++rb) {
-                esimd::simd<bf16, kChunk> rb_v;
-                rb_v.template select<16, 1>(0) = r_lo.template select<16, 1>(rb * 16);
-                rb_v.template select<16, 1>(16) = r_hi.template select<16, 1>(rb * 16);
-                esimd::slm_block_store<bf16, kChunk>(
-                    static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rb_v);
               }
               esimd::barrier();
             } else {
@@ -650,7 +644,7 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
               if (rb < live) {
                 const int row = rs + rb;
                 const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmPrevPre + static_cast<uint32_t>(row * 16));
-                const uint32_t sbase = static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
+                const uint32_t sbase = kSlmRnewBase + static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
                 const esimd::simd<float, kChunk> v0 = esimd::slm_block_load<bf16, kChunk>(sbase + 0u * kChunk * sizeof(bf16));
                 const esimd::simd<float, kChunk> v1 = esimd::slm_block_load<bf16, kChunk>(sbase + 1u * kChunk * sizeof(bf16));
                 const esimd::simd<float, kChunk> v2 = esimd::slm_block_load<bf16, kChunk>(sbase + 2u * kChunk * sizeof(bf16));
