@@ -1042,12 +1042,31 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(room_now));
       hot = hot < 0 ? room : std::min(hot, room);
     }
-    {  // the prompt group's stream path (prompt_stream.hpp; off by default): its ring and buffers come out of the hot set
+    {  // The prompt group's cold stream path (prompt_stream.hpp): reserve ring/scratch VRAM from the hot budget
+      // only for explicit XEN_DS_PROMPT_STREAM=1 or auto cold MXFP4 loads (never evict experts on resident packs).
       const PromptStreamEnv pse = prompt_stream_env();
       const bool group_may = util::env_int("XEN_DS_PROMPT_GROUP").value_or(1) > 0 && !opt.host_attention && opt.dump_dir.empty();
-      // with the exchange on, the stream runs only with XEN_DS_PROMPT_STREAM_XCHG=1 (setup_group): no ring otherwise
-      if (pse.on && group_may && (!opt.exchange.on || pse.xchg) && hot >= 0 && (nc_ == 2 || nc_ == 8)) {
-        stream_reserve_ = std::min<int64_t>(hot, pse.reserve_bytes());
+      bool cold_mxfp4 = false;
+      if (pse.auto_resident && group_may && hot >= 0 && (nc_ == 8 || opt.pp2_tp4)) {
+        try {
+          const auto types = read_layer_types(dir, full_layers);
+          const auto per_layer = card_expert_bytes_by_layer(cfg_, types, nc_, true, true);
+          uint64_t stage_bytes = 0;
+          bool has_mxfp4 = false;
+          for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
+            stage_bytes += per_layer[static_cast<size_t>(m)];
+            if (types[static_cast<size_t>(m)].gu == "mxfp4" || types[static_cast<size_t>(m)].dn == "mxfp4")
+              has_mxfp4 = true;
+          }
+          cold_mxfp4 = has_mxfp4 && stage_bytes > static_cast<uint64_t>(hot);
+        } catch (...) {
+          cold_mxfp4 = false;
+        }
+      }
+      const bool want_cold_stream = pse.on || (pse.auto_resident && cold_mxfp4);
+      const bool xchg_ok = !opt.exchange.on || pse.xchg_for(cold_mxfp4);
+      if (want_cold_stream && group_may && xchg_ok && hot >= 0 && (nc_ == 2 || nc_ == 8 || opt.pp2_tp4)) {
+        stream_reserve_ = pse.cold_reserve_bytes(cold_mxfp4, hot);
         hot -= stream_reserve_;
       }
     }
@@ -1114,6 +1133,12 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   }
   setup_moe_cpu();
   if (cpu_on_ && step_cap_ > k::kMoeCpuRows) step_cap_ = k::kMoeCpuRows;
+  // Align PP2 step_cap_ across Stage 0 and Stage 1 before either stage allocates prompt-group CSA selections.
+  if (pp_) {
+    const int aligned_cap = std::min(step_cap_, pp_->encoder.step_cap_);
+    step_cap_ = aligned_cap;
+    pp_->encoder.step_cap_ = aligned_cap;
+  }
   if (opt.exchange.on) setup_exchange(rank);
 
   // ---- the n-gram table (direct reads / prewarm from standalone override or XIQ.json shard) and host attention ----
@@ -1124,20 +1149,25 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   } else {
     ls_.attention = "device (csa_prep, csa_index, csa_decode)";
   }
-  // PP2 can stream only when both sockets have all their own experts.
-  if (!opt.pp2_tp4 || (!cpu_on_ && (!pp_ || pp_->encoder.group_))) setup_group(loader);
+  // Stage 0 defers setup_group until Stage 1 aligns step_cap_ across both sockets (supports both resident and cold PP2).
   if (pp_) {
+    pp_->encoder.setup_group(loader);
+    pp_->encoder.fab_.mail_seal();
+    if (pp_->encoder.group_) setup_group(loader);
     group_rows_ = std::min(group_rows_, pp_->encoder.group_rows_);
     if (group_rows_) {
       ls_.prompt_group = "PP2 pipelined groups of up to " + std::to_string(group_rows_) + " rows, stage 1 " + ls_.prompt_group;
     } else {
       pp_->encoder.release_group();
+      release_group();
       ls_.prompt_group = "PP2 pipelined steps";
     }
     std::fprintf(stderr, "deepseek41 PP2: cards 4-7 layers %d-%d, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
                  cfg_.first_layer, cfg_.layer_end() - 1,
                  static_cast<unsigned long long>(ls_.dense_bytes[0]), static_cast<long long>(ls_.hot_bytes[0]),
                  static_cast<unsigned long long>(ls_.slot_bytes), static_cast<long long>(ls_.cold_experts));
+  } else if (!opt.pp2_tp4) {
+    setup_group(loader);
   }
   fab_.mail_seal();  // all peer inbox fills have completed
   ls_.total_s = since_s(t_all);

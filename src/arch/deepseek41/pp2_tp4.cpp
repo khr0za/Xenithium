@@ -435,13 +435,17 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
   pp_->carry = {};
   pp_->preview = {};
   for (auto &h : pp_->handoff) h.consume_if_pending();
-  const int microbatch = pp2_prompt_microbatch(n, std::min(group_rows_, input.group_rows_), step_cap_);
+  const int common_group = std::min(group_rows_, input.group_rows_);
+  const bool any_cold = cpu_on_ || input.cpu_on_;
+  const int microbatch = any_cold ? pp2_cold_prompt_microbatch(n, common_group, step_cap_)
+                                  : pp2_prompt_microbatch(n, common_group, step_cap_);
   const int Rcap = std::max(step_cap_, kernels::kStepRows32);
+  const int max_sel_rows = std::min(group_->chunks, input.group_->chunks) * Rcap;
   PageTableSnapshot kv_pages;
   if (has_cross) {
     input.kv_tier_prepare_write(slot, pos_[slot], n);
     kv_tier_prepare_write(slot, pos_[slot], n);
-    link.ensure_group_sel(group_->chunks * Rcap);
+    link.ensure_group_sel(max_sel_rows);
     for (const int l : link.cross.kv_sources) {
       const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
       const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
@@ -456,7 +460,7 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
     input.run_group(tokens + b.begin, b.rows, false, {}, slot, false);
     const int64_t pos0 = input.pos_[slot] - b.rows;
     const int sel_rows =
-        has_cross ? std::min(group_->chunks * Rcap, std::max(b.rows, ((b.rows + step_cap_ - 1) / step_cap_) * Rcap)) : 0;
+        has_cross ? std::min(max_sel_rows, std::max(b.rows, ((b.rows + step_cap_ - 1) / step_cap_) * Rcap)) : 0;
     std::vector<std::vector<PageSpan>> kv_spans;
     if (has_cross) {
       kv_spans.resize(link.cross.kv_sources.size());
@@ -487,6 +491,10 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
       }
     }
     for (auto &e : done) e.wait_and_throw();
+    if (input.cpu_on_) {
+      for (int c = 0; c < input.nc_; ++c) input.cpu_pool_[c]->serve_group(nullptr);
+      input.cpu_timeout_check();
+    }
     pending_sel_rows = sel_rows;
   };
   auto swap = [&] {

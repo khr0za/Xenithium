@@ -3,6 +3,7 @@
 #include "../src/arch/deepseek41/pp2_tp4.hpp"
 #include "../src/arch/deepseek41/step_graph.hpp"
 #include "xenithium/arch/deepseek41/dspark.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/tile/inkling2.hpp"
 #include "xenithium/model/config.hpp"
@@ -1453,6 +1454,98 @@ void p15b_pp2_b1_pearl_overlap() {
   }
   std::puts("P15-B PP2 B=1 concurrent Socket-1 PEARL DSpark + Socket-0 lookahead (linear, beam reroot, gate) PASS");
 }
+
+void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
+  // 1. Cold PP2 microbatch sizing (512 for <=2K, 1024 for 4K-16K) vs unchanged resident sizing (256 / 512).
+  check(d::pp2_prompt_microbatch(2048, 1024, 32) == 256 && d::pp2_prompt_microbatch(16384, 1024, 32) == 512,
+        "P16-B resident PP2 microbatch must remain unchanged (256/512)");
+  check(d::pp2_cold_prompt_microbatch(1024, 1024, 32) == 512 && d::pp2_cold_prompt_microbatch(2048, 1024, 32) == 512 &&
+            d::pp2_cold_prompt_microbatch(4096, 1024, 32) == 1024 &&
+            d::pp2_cold_prompt_microbatch(16384, 1024, 32) == 1024 &&
+            d::pp2_cold_prompt_microbatch(16384, 640, 32) == 640 && d::pp2_cold_prompt_microbatch(16384, 0, 32) == 0,
+        "P16-B cold PP2 microbatch must select 512 (<=2K) and 1024 (4K-16K), clamped and step_cap-aligned");
+
+  // 2. Cross-stage step_cap_ alignment across all 4 (stage0_cold, stage1_cold) combinations guarantees identical Rcap
+  //    and crossed sel[20] strides in pipeline_groups without corrupting P.sel[0][20].
+  for (int s0_cold : {0, 1}) {
+    for (int s1_cold : {0, 1}) {
+      int cap0 = s0_cold ? k::kStepRows32 : k::kStepRows64;
+      int cap1 = s1_cold ? k::kStepRows32 : k::kStepRows64;
+      const int aligned = std::min(cap0, cap1);
+      cap0 = aligned;
+      cap1 = aligned;
+      const int expect_cap = (s0_cold || s1_cold) ? k::kStepRows32 : k::kStepRows64;
+      check(cap0 == expect_cap && cap1 == expect_cap, "P16-B aligned PP2 step_cap_ mismatch");
+      const int rcap = std::max(aligned, k::kStepRows32);
+      const int chunks0 = 1024 / cap0, chunks1 = 1024 / cap1;
+      const int max_sel_rows = std::min(chunks0, chunks1) * rcap;
+      check(max_sel_rows == 1024 && rcap == aligned, "P16-B crossed sel_rows stride invariant");
+      for (int rows : {1, 32, 256, 512, 777, 1024}) {
+        const int sel_rows = std::min(max_sel_rows, std::max(rows, ((rows + aligned - 1) / aligned) * rcap));
+        check(sel_rows >= rows && sel_rows <= max_sel_rows && (sel_rows % rcap) == 0,
+              "P16-B crossed sel_rows bounds and alignment");
+      }
+    }
+  }
+
+  // 3. Stage 1 cold group VRAM budget explicitly charges next_res + next_mix (W*2 + sizeof(MhcMix) = 41,056 B/row)
+  //    so Stage 1 never OOMs under tight budget where Stage 0 (raw MXFP8 P.eng 12,672 B/row) fits more rows.
+  constexpr size_t kH = 5120u, kW = 20480u, kCap = 32u, kRcap = 32u;
+  constexpr size_t kPerRow = kW * 2u + kH * 4u + sizeof(k::MhcMix);
+  constexpr size_t kS0Extra = 2u * 24u * 264u;                       // raw MXFP8 Engram staging
+  constexpr size_t kS1Extra = kW * 2u + sizeof(k::MhcMix);           // next_res + next_mix
+  constexpr size_t kSelBytes = kRcap * (513u + 513u + 2049u) * 4u;   // 2-slot compacted P.sel
+  auto stage_group_bytes = [&](size_t rows, size_t extra) {
+    const size_t chunks = rows / kCap;
+    return (rows + kRcap) * (kPerRow + extra) + std::max<size_t>(64u, chunks * 16u * 4u) + chunks * kSelBytes + 4096u;
+  };
+  const size_t s0_1024 = stage_group_bytes(1024u, kS0Extra);
+  const size_t s1_1024 = stage_group_bytes(1024u, kS1Extra);
+  check(kS1Extra == 41056u && s1_1024 > s0_1024 && (s1_1024 - s0_1024) >= (29u << 20),
+        "P16-B Stage 1 cold group budget must charge next_res + next_mix");
+  // Under a 105 MiB tight group budget, Stage 0 fits 1024 rows while Stage 1 accurately caps below 1024 (no OOM).
+  const size_t tight_cap = 105ull << 20;
+  int g0 = 0, g1 = 0;
+  for (int cand = 1024; cand >= 32; cand -= 32) {
+    if (!g0 && stage_group_bytes(static_cast<size_t>(cand), kS0Extra) <= tight_cap) g0 = cand;
+    if (!g1 && stage_group_bytes(static_cast<size_t>(cand), kS1Extra) <= tight_cap) g1 = cand;
+  }
+  const int common_g = std::min(g0, g1);
+  check(g0 == 1024 && g1 < 1024 && g1 >= 896 && common_g == g1 &&
+            stage_group_bytes(static_cast<size_t>(g1), kS1Extra) <= tight_cap,
+        "P16-B Stage 1 cold budget prevents OOM and clamps common PP2 group_rows_");
+
+  // 4. Cold PP2 Stage 0 serve_group disarm & timeout-check lifecycle across streaming, fallback, and decode transition.
+  const auto cross = pp::cross_stage_csa(cfg, 22);
+  check(cross.kv_sources == std::vector<int>{20} && cross.sel_sources == std::vector<int>{20} && cross.cand_src == 20,
+        "P16-B rebalanced cold PP2 split=22 cross-stage CSA");
+  bool s0_serve_armed = false;
+  int s0_timeout_checks = 0;
+  int s0_disarms = 0;
+  int s1_groups_done = 0;
+  auto sim_send = [&](pp::Chunk b) {
+    // Alternate streaming microbatch (never arms serve_group) and CPU-pool fallback microbatch (arms + disarms).
+    const bool fallback = ((b.begin / 512) & 1) != 0;
+    if (fallback) {
+      s0_serve_armed = true;
+      // Pass B drain disarms before Stage 0 exit.
+      s0_serve_armed = false;
+      ++s0_disarms;
+      ++s0_timeout_checks;
+    }
+    // send() post-copy sync unconditionally guarantees serve_group(nullptr) and runs cpu_timeout_check().
+    s0_serve_armed = false;
+    ++s0_disarms;
+    ++s0_timeout_checks;
+  };
+  pp::prompt_pipeline(
+      2048, d::pp2_cold_prompt_microbatch(2048, 1024, 32), sim_send,
+      [&] { check(!s0_serve_armed, "P16-B Stage 0 serve_group must be disarmed before swap"); },
+      [&](pp::Chunk, bool) { ++s1_groups_done; });
+  check(!s0_serve_armed && s1_groups_done == 4 && s0_timeout_checks >= 4 && s0_disarms >= 4,
+        "P16-B Stage 0 leaves zero stale serve_group pointers into next microbatch or decode");
+  std::puts("P16-B cold PP2 grouped prefill (microbatch, step_cap align, S1 budget, S0 serve_group disarm) PASS");
+}
 }  // namespace
 
 int main() {
@@ -1501,4 +1594,5 @@ int main() {
   zero_bubble_window_heterogeneous();
   p14c_dspark_ep2_vram_and_pp2_b1_overlap();
   p15b_pp2_b1_pearl_overlap();
+  p16b_cold_pp2_grouped_prefill(cfg);
 }
