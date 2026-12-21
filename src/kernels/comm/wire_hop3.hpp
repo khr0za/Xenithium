@@ -56,7 +56,7 @@ inline constexpr size_t kSlice3DoneOff = 44;
 inline constexpr size_t kWideArriveOff = 60;
 inline constexpr size_t kWideDepartOff = 61;
 inline constexpr size_t kCopyDoneOff = 62;
-inline constexpr int kWideRsMaxTokens = 16;
+inline constexpr int kWideRsMaxTokens = 32;
 
 // Hop-3 cross-socket polling backoffs (GT clock ticks at 2.8 GHz: 16 ticks = 5.7 ns).
 inline constexpr uint64_t kWinnerPollBackoff = 16;
@@ -67,8 +67,15 @@ inline constexpr uint64_t kL2SpinBackoff = 16;
 inline constexpr size_t kCeFlagLinesWords = 64;   // 4 senders x 16 uint32_t = 256 B
 inline constexpr size_t kCeFlagLineStride = 16;   // 64 B per sender rank
 inline constexpr uint32_t kCeSeqs = 4096;         // monotonic seq in [1, kCeSeqs)
-inline constexpr uint64_t kCePollBackoff = 64;    // L2-cached intra-socket CE flag poll backoff
-inline constexpr int kQuadCeMinRows = 33;         // unfolded TP4 CE RS+AG minimum row count
+inline constexpr uint64_t kCePollBackoff = 16;    // L2-cached intra-socket CE flag poll backoff (5.7 ns)
+inline constexpr int kQuadCeMinRows = 12;         // TP4 decode/prefill CE RS+AG crossover (matches kOwnerShareCopyMinRows)
+inline constexpr int kOctDecodeCeMinRows = 16;    // TP8 non-split decode CE RS+AG crossover (R=16..32)
+inline constexpr int kDecCeMaxN = 5120;           // max decode width for dedicated dec_recv buffer (0 inbox pollution)
+inline constexpr size_t kDecCeRsParityBytes =
+    3u * static_cast<size_t>(kWideRsMaxTokens) * static_cast<size_t>(kDecCeMaxN / 4) * sizeof(float);  // 480 KiB
+inline constexpr size_t kDecCeAgParityBytes =
+    3u * static_cast<size_t>(kWideRsMaxTokens) * static_cast<size_t>(kDecCeMaxN / 4) * sizeof(uint16_t);  // 240 KiB
+inline constexpr size_t kDecCeRecvBytes = 2u * kDecCeRsParityBytes + 2u * kDecCeAgParityBytes;            // 1,440 KiB
 
 inline constexpr uint32_t ce_next_seq(uint32_t seq) { return seq % (kCeSeqs - 1u) + 1u; }
 inline constexpr int ce_send_order(int rank, int k) { return (rank + k) & 3; }
@@ -83,6 +90,21 @@ inline constexpr size_t ce_ag_flag_off(int parity, int slot) {
          kCeFlagLinesWords;
 }
 inline constexpr size_t ce_reset_flag_off() { return 4u * kMaxDmaSlices * kCeFlagLinesWords; }
+inline constexpr size_t ce_graph_rs_flag_off(int parity) {
+  return (4u * kMaxDmaSlices + 1u + static_cast<size_t>(parity & 1)) * kCeFlagLinesWords;
+}
+inline constexpr size_t ce_graph_ag_flag_off(int parity) {
+  return (4u * kMaxDmaSlices + 3u + static_cast<size_t>(parity & 1)) * kCeFlagLinesWords;
+}
+inline constexpr size_t ce_graph_cnt_off(int phase, int parity) {
+  return (4u * kMaxDmaSlices + 5u) * kCeFlagLinesWords +
+         (static_cast<size_t>(phase & 1) * 2u + static_cast<size_t>(parity & 1)) * kCeFlagLineStride;
+}
+inline constexpr size_t ce_dec_rs_off(int parity) { return static_cast<size_t>(parity & 1) * kDecCeRsParityBytes; }
+inline constexpr size_t ce_dec_ag_off(int parity) {
+  return 2u * kDecCeRsParityBytes + static_cast<size_t>(parity & 1) * kDecCeAgParityBytes;
+}
+inline constexpr int mpk_spare_rows(int rows) { return (rows + kMhcMixes) / (kMhcMixes + 1); }
 
 inline constexpr size_t slice_flag_off(int s) { return static_cast<size_t>(s) * 16; }
 inline constexpr size_t slice_epoch_off(int s) { return s == 0 ? 0u : 48u + static_cast<size_t>(s - 1) * 4; }
@@ -263,12 +285,14 @@ inline bool can_fuse_striped_mhc_post_pre(const Plan &plan, const MhcShape &s) {
 
 inline bool can_fuse_striped_decode_mhc_mpk(const Plan &plan, const MhcShape &s, const float *norm_w) {
   return can_fuse_striped_mhc_post_pre(plan, s) && !plan.split_rs() && plan.tokens() <= kWideRsMaxTokens &&
-         plan.token_width == plan.n && s.lag_pre && s.rows_cap >= 2 && norm_w != nullptr;
+         plan.token_width == plan.n && s.lag_pre && s.rows_cap >= plan.tokens() && s.rows_cap >= 2 &&
+         norm_w != nullptr;
 }
 
 inline bool can_fuse_quad_decode_mhc_mpk(int cards, int rows, const MhcShape &s, const float *norm_w) {
-  return cards == kWireCardsMax && rows >= 1 && rows <= kWideRsMaxTokens && rows < s.rows_cap && s.rows_cap >= 2 &&
-         s.streams == kMhcStreams && s.lag_pre && norm_w != nullptr && (s.hidden == 4096 || s.hidden == 5120);
+  return cards == kWireCardsMax && rows >= 1 && rows <= kWideRsMaxTokens &&
+         rows + mpk_spare_rows(rows) <= s.rows_cap && s.rows_cap >= 2 && s.streams == kMhcStreams && s.lag_pre &&
+         norm_w != nullptr && (s.hidden == 4096 || s.hidden == 5120);
 }
 
 inline bool can_fuse_quad_prefill_ce_mhc(int cards, int rows, int live_tokens, const MhcShape &s) {
@@ -280,6 +304,13 @@ inline bool can_fuse_quad_prefill_ce_mhc(int cards, int rows, int live_tokens, c
 inline constexpr auto kCePeerLdUc =
     esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                       esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<128>};
+
+inline uint32_t ce_resolve_want(const uint32_t *want_ptr, uint32_t want_imm) SYCL_ESIMD_FUNCTION {
+  if (!want_ptr) return want_imm;
+  constexpr auto kRdCnt = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                            esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
+  return static_cast<uint32_t>(esimd::block_load<uint32_t, kCeFlagLineStride>(want_ptr, kRdCnt)[0]);
+}
 
 inline bool wait_ce_flags(const uint32_t *lines, int self_rank, uint32_t want, uint64_t wait_cycles,
                           uint32_t *error) SYCL_ESIMD_FUNCTION {
@@ -404,9 +435,12 @@ inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan 
 struct CeQuadInfo {
   sycl::queue *cq = nullptr;
   uint32_t *flags[kWireCardsMax]{};
+  uint8_t *dec_recv[kWireCardsMax]{};
   const uint32_t *seq_tab = nullptr;
   size_t inbox_slot_bytes = 0;
-  bool ok() const { return cq != nullptr && seq_tab != nullptr && flags[0] != nullptr; }
+  bool recording = false;
+  bool ok() const { return flags[0] != nullptr && (recording || (cq != nullptr && seq_tab != nullptr)); }
+  bool dec_ok() const { return ok() && dec_recv[0] != nullptr; }
 };
 
 // Multi-stage Copy-Engine RS+AG handle exposed for P17-B/P17-D dual-stream M0/M1 parity-slot overlap
@@ -443,6 +477,9 @@ void check_dma(sycl::queue &q, const WireQuad &quad);
 bool wide_rs_i8_enabled(sycl::queue &q);
 sycl::queue *copy_queue(sycl::queue &q);
 CeQuadInfo ce_prepare_tp8(sycl::queue &q, const WireQuad &quad, int n, int ring_slots);
+CeQuadInfo ce_prepare_tp8_decode(sycl::queue &q, const WireQuad &quad);
+sycl::event ce_device_flag(sycl::queue &q, int own_rank, uint32_t *const flags[kWireCardsMax], size_t flag_off,
+                           size_t cnt_off);
 uint32_t ce_next_rs_seq(sycl::queue &q, const WireQuad &quad, int parity, int slot);
 uint32_t ce_next_ag_seq(sycl::queue &q, const WireQuad &quad, int parity, int slot);
 void ce_wait_prev_stage(sycl::queue &q, const WireQuad &quad);
@@ -458,11 +495,17 @@ sycl::event wait_add_ce_slice(sycl::queue &q, const Plan &plan, const PairWire &
                               float *send_slice, float *recv_slice, bf16 *out, bf16 *ag_send_slice);
 sycl::event ce_ag_take_slice(sycl::queue &q, int own_rank, int tok0, int ntok, size_t stripes, const uint8_t *recv_base,
                              size_t peer_stride_bytes, const uint32_t *ce_flags_own, uint32_t ag_seq,
-                             uint64_t wait_cycles, uint32_t *error, bf16 *out);
+                             uint64_t wait_cycles, uint32_t *error, bf16 *out,
+                             const uint32_t *ag_cnt_ptr = nullptr);
 sycl::event ce_ag_mhc_post_pre_slice(sycl::queue &q, int own_rank, int tok0, int ntok, size_t stripes,
                                      const uint8_t *recv_base, size_t peer_stride_bytes, const uint32_t *ce_flags_own,
                                      uint32_t ag_seq, uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
-                                     const MhcPostPreArgs &mhc, const bf16 *fn_vnni);
+                                     const MhcPostPreArgs &mhc, const bf16 *fn_vnni,
+                                     const uint32_t *ag_cnt_ptr = nullptr);
+sycl::event ce_ag_mhc_post_pre_mpk(sycl::queue &q, int own_rank, int rows, size_t stripes, const uint8_t *recv_base,
+                                   size_t peer_stride_bytes, const uint32_t *ce_flags_own, uint32_t ag_seq,
+                                   const uint32_t *ag_cnt_ptr, uint64_t wait_cycles, uint32_t *error, float *ss_buf,
+                                   size_t ss_stride, bf16 *block_out, const MhcPostPreArgs &mhc, const bf16 *fn_vnni);
 sycl::event gather_take(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, uint64_t wait_cycles, uint32_t *error, bf16 *out);
 sycl::event gather_take_slice(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, int tok0, int ntok,
                               uint64_t wait_cycles, uint32_t *error, bf16 *out);
@@ -630,7 +673,7 @@ struct OctRsPackBf16K {
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
     const int local_tok = static_cast<int>(it.get_global_id(0));
-    const int lane = static_cast<int>(it.get_local_id(1));
+    const int lane = static_cast<int>(it.get_global_id(1));
     const int tok = tok0 + local_tok;
     const int col = lane * 4 * N;
     const size_t local_at = (static_cast<size_t>(local_tok) * stripes + static_cast<size_t>(lane)) * N;
@@ -666,6 +709,7 @@ struct OctRsTakeCeI8K {
   float *scales_dst;
   uint32_t *epoch_s;
   Input input;
+  const uint32_t *rs_cnt_ptr = nullptr;
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
@@ -678,7 +722,8 @@ struct OctRsTakeCeI8K {
     esimd::simd<float, N> v = mail::opaque<N>(input(tok, col + own_rank * N), zero);
     if constexpr (B16) v = esimd::simd<bf16, N>(v);
     if (lane == 0) {
-      const bool ok = wait_ce_flags(ce_flags_own, own_rank, rs_seq, wait_cycles, error);
+      const uint32_t want = ce_resolve_want(rs_cnt_ptr, rs_seq);
+      const bool ok = wait_ce_flags(ce_flags_own, own_rank, want, wait_cycles, error);
       esimd::slm_scalar_store<uint32_t>(64u, ok ? 1u : 0u);
     }
     esimd::barrier();
@@ -717,6 +762,7 @@ struct OctRsTakeCeK {
   uint32_t *epoch_s;
   Format format;
   Input input;
+  const uint32_t *rs_cnt_ptr = nullptr;
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
@@ -729,7 +775,8 @@ struct OctRsTakeCeK {
     esimd::simd<float, N> v = mail::opaque<N>(input(tok, col + own_rank * N), zero);
     if constexpr (B16) v = esimd::simd<bf16, N>(v);
     if (lane == 0) {
-      const bool ok = wait_ce_flags(ce_flags_own, own_rank, rs_seq, wait_cycles, error);
+      const uint32_t want = ce_resolve_want(rs_cnt_ptr, rs_seq);
+      const bool ok = wait_ce_flags(ce_flags_own, own_rank, want, wait_cycles, error);
       esimd::slm_scalar_store<uint32_t>(0u, ok ? 1u : 0u);
     }
     esimd::barrier();
@@ -1022,6 +1069,149 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       fuse_mhc && can_fuse_striped_decode_mhc_mpk(plan, mhc->shape, mhc->norm_w) &&
       mhc->scratch.part != nullptr && mhc->scratch.count != nullptr && wide_rs_i8_enabled(q);
   float *ss_scratch = oct ? plan.scratch(dma.buf[quad.card]) : nullptr;
+  // TP8 Wide Decode Copy-Engine Intra-Socket RS+AG (R=16..32, H=4096/5120):
+  // uses dedicated 1.44 MiB/card dec_recv (0 quad.inbox pollution -> replay-safe with StepGraph shader interleaving),
+  // Copy-Engine cross-socket Hop 3, and 40-WG OctCeAgMhcPostPreMpkK (full 32-core saturation).
+  const bool dec_ce_eligible = oct && !split && tokens >= kOctDecodeCeMinRows && tokens <= kWideRsMaxTokens &&
+                               plan.token_width == plan.n && plan.n <= kDecCeMaxN &&
+                               (plan.format != Format::i8 || fuse_i8);
+  if (dec_ce_eligible) {
+    const size_t rs_peer_b = ce_peer_stride_bytes(tokens, plan.width(), b16);
+    const size_t ag_peer_b = ce_peer_stride_bytes(tokens, plan.width(), true);
+    const size_t ss_off = (3u * rs_peer_b + ag_peer_b + 255u) & ~size_t(255u);
+    const size_t ss_bytes = static_cast<size_t>(tokens) * 64u * sizeof(float);
+    if (3u * rs_peer_b <= kDecCeRsParityBytes && 3u * ag_peer_b <= kDecCeAgParityBytes &&
+        ss_off + ss_bytes <= plan.slot() * sizeof(float)) {
+      const CeQuadInfo ce = ce_prepare_tp8_decode(q, quad);
+      if (ce.dec_ok()) {
+        if (!ce.recording) ce_wait_prev_stage(q, quad);
+        const size_t card = static_cast<size_t>(quad.card), peer = card ^ 4;
+        const int rank = qp.rank;
+        uint8_t *pack_s = reinterpret_cast<uint8_t *>(ss_scratch);
+        bf16 *ag_send_s = reinterpret_cast<bf16 *>(pack_s + 3u * rs_peer_b);
+        float *ss_disjoint = reinterpret_cast<float *>(pack_s + ss_off);
+        const size_t r0_off = ce_dec_rs_off(plan.parity);
+        const size_t r1_off = ce_dec_ag_off(plan.parity);
+        const sycl::nd_range<2> pack_range({static_cast<size_t>(tokens), stripes}, {1, 1});
+        const sycl::nd_range<2> qrange({static_cast<size_t>(tokens), stripes}, {1, stripes});
+        const sycl::event ev_pack =
+            b16 ? q.parallel_for(pack_range,
+                                 OctRsPackBf16K<MoeRows, true, Input>{rank, stripes, 0, zero, pack_s, rs_peer_b, input})
+                : q.parallel_for(
+                      pack_range,
+                      OctRsPackBf16K<MoeRows, false, Input>{rank, stripes, 0, zero, pack_s, rs_peer_b, input});
+        uint32_t rs_seq = 0;
+        const uint32_t *own_rs_flags = nullptr;
+        const uint32_t *rs_cnt_ptr = nullptr;
+        if (ce.recording) {
+          for (int k = 1; k < kWireCardsMax; ++k) {
+            const int peer_rank = ce_send_order(rank, k);
+            const int d = peer_rank ^ rank;
+            q.memcpy(ce.dec_recv[peer_rank] + r0_off + static_cast<size_t>(d - 1) * rs_peer_b,
+                     pack_s + static_cast<size_t>(d - 1) * rs_peer_b, rs_peer_b);
+          }
+          const size_t fl_off = ce_graph_rs_flag_off(plan.parity);
+          const size_t cnt_off = ce_graph_cnt_off(0, plan.parity);
+          ce_device_flag(q, rank, ce.flags, fl_off, cnt_off);
+          own_rs_flags = ce.flags[rank] + fl_off;
+          rs_cnt_ptr = ce.flags[rank] + cnt_off;
+        } else {
+          rs_seq = ce_next_rs_seq(q, quad, plan.parity, 0);
+          const size_t rs_flag_off = ce_rs_flag_off(plan.parity, 0);
+          for (int k = 1; k < kWireCardsMax; ++k) {
+            const int peer_rank = ce_send_order(rank, k);
+            const int d = peer_rank ^ rank;
+            uint8_t *peer_r0 = ce.dec_recv[peer_rank] + r0_off + static_cast<size_t>(d - 1) * rs_peer_b;
+            const uint8_t *local_p = pack_s + static_cast<size_t>(d - 1) * rs_peer_b;
+            if (k == 1) ce.cq->memcpy(peer_r0, local_p, rs_peer_b, ev_pack);
+            else ce.cq->memcpy(peer_r0, local_p, rs_peer_b);
+            ce.cq->memcpy(ce.flags[peer_rank] + rs_flag_off + static_cast<size_t>(rank) * kCeFlagLineStride,
+                          ce.seq_tab + static_cast<size_t>(rs_seq) * kCeFlagLineStride,
+                          kCeFlagLineStride * sizeof(uint32_t));
+          }
+          own_rs_flags = ce.flags[rank] + rs_flag_off;
+        }
+        const uint8_t *own_r0 = ce.dec_recv[rank] + r0_off;
+        sycl::event ev_ready;
+        if (fuse_i8) {
+          ev_ready =
+              b16 ? q.parallel_for(qrange, OctRsTakeCeI8K<MoeRows, true, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                                error, own_r0, rs_peer_b, own_rs_flags,
+                                                                                rs_seq, send, plan.scales(send), sent,
+                                                                                input, rs_cnt_ptr})
+                  : q.parallel_for(qrange, OctRsTakeCeI8K<MoeRows, false, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                                 error, own_r0, rs_peer_b, own_rs_flags,
+                                                                                 rs_seq, send, plan.scales(send), sent,
+                                                                                 input, rs_cnt_ptr});
+        } else {
+          const Format fmt = plan.format;
+          ev_ready =
+              b16 ? q.parallel_for(qrange, OctRsTakeCeK<MoeRows, true, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                              error, own_r0, rs_peer_b, own_rs_flags,
+                                                                              rs_seq, send, sent, fmt, input,
+                                                                              rs_cnt_ptr})
+                  : q.parallel_for(qrange, OctRsTakeCeK<MoeRows, false, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                               error, own_r0, rs_peer_b, own_rs_flags,
+                                                                               rs_seq, send, sent, fmt, input,
+                                                                               rs_cnt_ptr});
+        }
+        // Cross-socket Hop 3 strictly on Copy Engine (zero cross-socket shader writes).
+        float *recv_peer = plan.receive(dma.buf[peer]);
+        float *recv_own = plan.receive(dma.buf[card]);
+        if (ce.recording) {
+          q.memcpy(recv_peer, send, plan.bytes());
+        } else {
+          const sycl::event ev_dma = ce.cq->memcpy(recv_peer, send, plan.bytes(), ev_ready);
+          q.ext_oneapi_submit_barrier({ev_dma});
+        }
+        const sycl::event ev_add = wait_add_ce_slice(q, plan, wire, 0, 0, tokens, send, recv_own, out, ag_send_s);
+        uint32_t ag_seq = 0;
+        const uint32_t *own_ag_flags = nullptr;
+        const uint32_t *ag_cnt_ptr = nullptr;
+        sycl::event last_ag_copy{};
+        if (ce.recording) {
+          for (int k = 1; k < kWireCardsMax; ++k) {
+            const int peer_rank = ce_send_order(rank, k);
+            const int d = peer_rank ^ rank;
+            q.memcpy(ce.dec_recv[peer_rank] + r1_off + static_cast<size_t>(d - 1) * ag_peer_b, ag_send_s, ag_peer_b);
+          }
+          const size_t fl_off = ce_graph_ag_flag_off(plan.parity);
+          const size_t cnt_off = ce_graph_cnt_off(1, plan.parity);
+          ce_device_flag(q, rank, ce.flags, fl_off, cnt_off);
+          own_ag_flags = ce.flags[rank] + fl_off;
+          ag_cnt_ptr = ce.flags[rank] + cnt_off;
+        } else {
+          ag_seq = ce_next_ag_seq(q, quad, plan.parity, 0);
+          const size_t ag_flag_off = ce_ag_flag_off(plan.parity, 0);
+          for (int k = 1; k < kWireCardsMax; ++k) {
+            const int peer_rank = ce_send_order(rank, k);
+            const int d = peer_rank ^ rank;
+            uint8_t *peer_r1 = ce.dec_recv[peer_rank] + r1_off + static_cast<size_t>(d - 1) * ag_peer_b;
+            if (k == 1) ce.cq->memcpy(peer_r1, ag_send_s, ag_peer_b, ev_add);
+            else ce.cq->memcpy(peer_r1, ag_send_s, ag_peer_b);
+            last_ag_copy = ce.cq->memcpy(ce.flags[peer_rank] + ag_flag_off + static_cast<size_t>(rank) * kCeFlagLineStride,
+                                         ce.seq_tab + static_cast<size_t>(ag_seq) * kCeFlagLineStride,
+                                         kCeFlagLineStride * sizeof(uint32_t));
+          }
+          own_ag_flags = ce.flags[rank] + ag_flag_off;
+        }
+        const uint8_t *own_r1 = ce.dec_recv[rank] + r1_off;
+        sycl::event last_ev;
+        if (fuse_mhc_mpk) {
+          last_ev = ce_ag_mhc_post_pre_mpk(q, rank, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
+                                           ag_cnt_ptr, wait_cycles, error, ss_disjoint, 64u, out, *mhc, fn_vnni);
+        } else if (fuse_mhc) {
+          last_ev = ce_ag_mhc_post_pre_slice(q, rank, 0, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
+                                             wait_cycles, error, out, *mhc, fn_vnni, ag_cnt_ptr);
+        } else {
+          last_ev = ce_ag_take_slice(q, rank, 0, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq, wait_cycles,
+                                     error, out, ag_cnt_ptr);
+        }
+        if (!ce.recording) ce_record_last_event(q, quad, last_ag_copy);
+        return last_ev;
+      }
+    }
+  }
   const int nslices = oct ? plan.dma_slices() : 1;
   if (oct && nslices >= 2) {
     // Copy-Engine Intra-Socket RS + Cross-Socket Hop-3 DMA + Copy-Engine Intra-Socket AG:
@@ -1180,8 +1370,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
                                                                plan.slice_scales(send_s, ntok), epoch_s, input});
         }
         q.parallel_for(qrange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, tok0, zero, input});
-        ce_clean_dirty_inbox(q, quad, pair_wire_words(n, quad.cards), wait_cycles, error);
-  if (fuse_i8) {
+        if (fuse_i8) {
           return q.parallel_for(
               qrange, OctRsTakeSliceI8K<MoeRows, B16, Input>{qp, slot_base, stripes, token_width, tok0, zero,
                                                              wait_cycles, error, send_s,
@@ -1318,6 +1507,87 @@ sycl::event oct_intra_quad_rs_only(sycl::queue &q, int rows, int n, const PairWi
   const bool split = plan.split_rs();
   const size_t stripes = plan.width() / N;
   const size_t slot_base = pair_slot_at(plan.parity, 0, n, 0);
+
+  // TP8 Wide Decode Copy-Engine RS-only path (R=16..32, zero quad.inbox pollution, StepGraph-safe).
+  if (!split && tokens >= kOctDecodeCeMinRows && tokens <= kWideRsMaxTokens && plan.token_width == plan.n &&
+      plan.n <= kDecCeMaxN && (plan.format != Format::i8 || plan.fuse_rs_i8())) {
+    const size_t rs_peer_b = ce_peer_stride_bytes(tokens, plan.width(), b16);
+    if (3u * rs_peer_b <= kDecCeRsParityBytes && 3u * rs_peer_b <= plan.slot() * sizeof(float)) {
+      const CeQuadInfo ce = ce_prepare_tp8_decode(q, quad);
+      if (ce.dec_ok()) {
+        if (!ce.recording) ce_wait_prev_stage(q, quad);
+        const int rank = qp.rank;
+        uint8_t *pack_s = reinterpret_cast<uint8_t *>(ss_scratch);
+        const size_t r0_off = ce_dec_rs_off(plan.parity);
+        const sycl::nd_range<2> pack_range({static_cast<size_t>(tokens), stripes}, {1, 1});
+        const sycl::nd_range<2> qrange({static_cast<size_t>(tokens), stripes}, {1, stripes});
+        const sycl::event ev_pack =
+            b16 ? q.parallel_for(pack_range,
+                                 OctRsPackBf16K<MoeRows, true, Input>{rank, stripes, 0, zero, pack_s, rs_peer_b, input})
+                : q.parallel_for(
+                      pack_range,
+                      OctRsPackBf16K<MoeRows, false, Input>{rank, stripes, 0, zero, pack_s, rs_peer_b, input});
+        uint32_t rs_seq = 0;
+        const uint32_t *own_rs_flags = nullptr;
+        const uint32_t *rs_cnt_ptr = nullptr;
+        sycl::event ev_rs_ce{};
+        if (ce.recording) {
+          for (int k = 1; k < kWireCardsMax; ++k) {
+            const int peer_rank = ce_send_order(rank, k);
+            const int d = peer_rank ^ rank;
+            q.memcpy(ce.dec_recv[peer_rank] + r0_off + static_cast<size_t>(d - 1) * rs_peer_b,
+                     pack_s + static_cast<size_t>(d - 1) * rs_peer_b, rs_peer_b);
+          }
+          const size_t fl_off = ce_graph_rs_flag_off(plan.parity);
+          const size_t cnt_off = ce_graph_cnt_off(0, plan.parity);
+          ce_device_flag(q, rank, ce.flags, fl_off, cnt_off);
+          own_rs_flags = ce.flags[rank] + fl_off;
+          rs_cnt_ptr = ce.flags[rank] + cnt_off;
+        } else {
+          rs_seq = ce_next_rs_seq(q, quad, plan.parity, 0);
+          const size_t rs_flag_off = ce_rs_flag_off(plan.parity, 0);
+          for (int k = 1; k < kWireCardsMax; ++k) {
+            const int peer_rank = ce_send_order(rank, k);
+            const int d = peer_rank ^ rank;
+            uint8_t *peer_r0 = ce.dec_recv[peer_rank] + r0_off + static_cast<size_t>(d - 1) * rs_peer_b;
+            const uint8_t *local_p = pack_s + static_cast<size_t>(d - 1) * rs_peer_b;
+            if (k == 1) ce.cq->memcpy(peer_r0, local_p, rs_peer_b, ev_pack);
+            else ce.cq->memcpy(peer_r0, local_p, rs_peer_b);
+            ev_rs_ce = ce.cq->memcpy(ce.flags[peer_rank] + rs_flag_off + static_cast<size_t>(rank) * kCeFlagLineStride,
+                                     ce.seq_tab + static_cast<size_t>(rs_seq) * kCeFlagLineStride,
+                                     kCeFlagLineStride * sizeof(uint32_t));
+          }
+          own_rs_flags = ce.flags[rank] + rs_flag_off;
+        }
+        const uint8_t *own_r0 = ce.dec_recv[rank] + r0_off;
+        sycl::event ev_ready;
+        if (plan.fuse_rs_i8()) {
+          ev_ready =
+              b16 ? q.parallel_for(qrange, OctRsTakeCeI8K<MoeRows, true, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                                error, own_r0, rs_peer_b, own_rs_flags,
+                                                                                rs_seq, send, plan.scales(send), sent,
+                                                                                input, rs_cnt_ptr})
+                  : q.parallel_for(qrange, OctRsTakeCeI8K<MoeRows, false, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                                 error, own_r0, rs_peer_b, own_rs_flags,
+                                                                                 rs_seq, send, plan.scales(send), sent,
+                                                                                 input, rs_cnt_ptr});
+        } else {
+          const Format fmt = plan.format;
+          ev_ready =
+              b16 ? q.parallel_for(qrange, OctRsTakeCeK<MoeRows, true, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                              error, own_r0, rs_peer_b, own_rs_flags,
+                                                                              rs_seq, send, sent, fmt, input,
+                                                                              rs_cnt_ptr})
+                  : q.parallel_for(qrange, OctRsTakeCeK<MoeRows, false, Input>{rank, stripes, 0, zero, wait_cycles,
+                                                                               error, own_r0, rs_peer_b, own_rs_flags,
+                                                                               rs_seq, send, sent, fmt, input,
+                                                                               rs_cnt_ptr});
+        }
+        if (!ce.recording) q.ext_oneapi_submit_barrier({ev_rs_ce});
+        return ev_ready;
+      }
+    }
+  }
 
   ce_clean_dirty_inbox(q, quad, pair_wire_words(n, quad.cards), wait_cycles, error);
   if (plan.fuse_rs_i8()) {

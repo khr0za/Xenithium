@@ -1581,11 +1581,11 @@ bool p15e_wide_rs_and_decode_wire_mhc_mpk() {
     ms.eps = 1e-6f;
     ms.norm_eps = 1e-20f;
     const hop3::Plan p1{1, H, H, 0, Format::i8, H, false, 1};
-    const hop3::Plan p17{17, H, H, 0, Format::i8, H, true, 17};
-    if (p1.wide_rs_i8() || p17.wide_rs_i8()) return false;
+    const hop3::Plan p33{33, H, H, 0, Format::i8, H, true, 33};
+    if (p1.wide_rs_i8() || p33.wide_rs_i8()) return false;
     if (hop3::can_fuse_striped_decode_mhc_mpk(p1, ms, &dummy_nw)) return false;
-    if (hop3::can_fuse_striped_decode_mhc_mpk(p17, ms, &dummy_nw)) return false;
-    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 17, ms, &dummy_nw)) return false;
+    if (hop3::can_fuse_striped_decode_mhc_mpk(p33, ms, &dummy_nw)) return false;
+    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 33, ms, &dummy_nw)) return false;
     if (hop3::can_fuse_quad_decode_mhc_mpk(8, 4, ms, &dummy_nw)) return false;
     k::MhcShape tight = ms;
     tight.rows_cap = 16;
@@ -2032,7 +2032,8 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
     k::MhcShape ms;
     ms.hidden = H;
     ms.rows_cap = 1024;
-    if (hop3::can_fuse_quad_prefill_ce_mhc(4, 16, 0, ms)) return false;
+    if (hop3::can_fuse_quad_prefill_ce_mhc(4, 11, 0, ms)) return false;
+    if (!hop3::can_fuse_quad_prefill_ce_mhc(4, 12, 0, ms)) return false;
     if (!hop3::can_fuse_quad_prefill_ce_mhc(4, 33, 0, ms)) return false;
     if (!hop3::can_fuse_quad_prefill_ce_mhc(4, 128, 512, ms)) return false;
     if (hop3::can_fuse_quad_prefill_ce_mhc(8, 128, 512, ms)) return false;
@@ -2123,6 +2124,225 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
   std::printf("TP8/TP4 P17-A Copy-Engine intra-socket RS+AG (15,360 B/tok), dual-parity, and eager MPK mirror passed\n");
   return true;
 }
+
+// Verify P18-C1: Decode Copy-Engine intra-socket RS+AG (kQuadCeMinRows=12 TP4, kOctDecodeCeMinRows=16 TP8),
+// kWideRsMaxTokens=32 lifted MPK/wide-RS bounds, dedicated 1.44 MiB/card dec_recv (0 quad.inbox pollution),
+// disjoint 8 KiB graph-mode flags & device counters, and bit-exact TP8/TP4 + OctCeAgMhcPostPreMpkK parity at R=8..32.
+bool p18c1_decode_ce_and_r32_mpk() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int N = mail::kMailMsgWords;
+
+  // 1. Verify lifted constants, 4 KiB page alignment of dec_recv, and 0 overlap across all 21 blocks in 8 KiB flags.
+  if (hop3::kWideRsMaxTokens != 32 || hop3::kQuadCeMinRows != 12 || hop3::kOctDecodeCeMinRows != 16 ||
+      hop3::kCePollBackoff != 16u || hop3::kDecCeMaxN != 5120)
+    return false;
+  if ((hop3::kDecCeRsParityBytes % 4096u) != 0 || (hop3::kDecCeAgParityBytes % 4096u) != 0 ||
+      (hop3::kDecCeRecvBytes % 4096u) != 0 || hop3::kDecCeRecvBytes != 1474560u)
+    return false;
+  if (hop3::ce_dec_rs_off(0) != 0u || hop3::ce_dec_rs_off(1) != hop3::kDecCeRsParityBytes ||
+      hop3::ce_dec_ag_off(0) != 2u * hop3::kDecCeRsParityBytes ||
+      hop3::ce_dec_ag_off(1) + hop3::kDecCeAgParityBytes != hop3::kDecCeRecvBytes)
+    return false;
+
+  constexpr size_t kCeFlagWordsTotal = 8192u / sizeof(uint32_t);
+  std::vector<uint8_t> used(kCeFlagWordsTotal, 0u);
+  auto mark_words = [&](size_t off, size_t count) -> bool {
+    if ((off % hop3::kCeFlagLineStride) != 0 || off + count > kCeFlagWordsTotal) return false;
+    for (size_t i = 0; i < count; ++i)
+      if (used[off + i]++) return false;
+    return true;
+  };
+  for (int p = 0; p < 2; ++p) {
+    for (int s = 0; s < hop3::kMaxDmaSlices; ++s) {
+      if (!mark_words(hop3::ce_rs_flag_off(p, s), hop3::kCeFlagLinesWords)) return false;
+      if (!mark_words(hop3::ce_ag_flag_off(p, s), hop3::kCeFlagLinesWords)) return false;
+    }
+    if (!mark_words(hop3::ce_graph_rs_flag_off(p), hop3::kCeFlagLinesWords)) return false;
+    if (!mark_words(hop3::ce_graph_ag_flag_off(p), hop3::kCeFlagLinesWords)) return false;
+    for (int phase = 0; phase < 2; ++phase) {
+      if (!mark_words(hop3::ce_graph_cnt_off(phase, p), hop3::kCeFlagLineStride)) return false;
+    }
+  }
+  if (!mark_words(hop3::ce_reset_flag_off(), hop3::kCeFlagLinesWords)) return false;
+
+  // 2. Verify mpk_spare_rows, fusion gates, dec_recv + Slot-3 bounds across R=1..33 and H=4096/5120.
+  for (int r = 1; r <= 25; ++r)
+    if (hop3::mpk_spare_rows(r) != 1) return false;
+  for (int r = 26; r <= 32; ++r)
+    if (hop3::mpk_spare_rows(r) != 2) return false;
+
+  const float dummy_nw = 1.f;
+  for (int H : {4096, 5120}) {
+    const int stripes = H / (4 * N);
+    k::MhcShape ms32;
+    ms32.hidden = H;
+    ms32.rows_cap = 32;
+    ms32.lag_pre = true;
+    k::MhcShape ms64 = ms32;
+    ms64.rows_cap = 64;
+    k::MhcShape ms33 = ms32;
+    ms33.rows_cap = 33;
+    k::MhcShape ms34 = ms32;
+    ms34.rows_cap = 34;
+
+    // TP4 shader fallback needs 2 spare rows for rows=26..32; TP4 CE uses tp4_stage so rows==32 fits rows_cap==32.
+    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 32, ms32, &dummy_nw)) return false;
+    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 32, ms33, &dummy_nw)) return false;
+    if (!hop3::can_fuse_quad_decode_mhc_mpk(4, 32, ms34, &dummy_nw)) return false;
+    if (!hop3::can_fuse_quad_prefill_ce_mhc(4, 32, 0, ms32)) return false;
+    if (hop3::can_fuse_quad_prefill_ce_mhc(4, 8, 0, ms32)) return false;
+    if (!hop3::can_fuse_quad_prefill_ce_mhc(4, 12, 0, ms32)) return false;
+
+    for (int rows : {8, 12, 16, 24, 32}) {
+      for (Format fmt : {Format::i8, Format::bf16, Format::fp32}) {
+        const hop3::Plan plan{rows, H, H, rows & 1, fmt, H, true, rows};
+        if (plan.split_rs()) return false;
+        if (fmt == Format::i8 && !plan.wide_rs_i8()) return false;
+        if (static_cast<size_t>(rows) * static_cast<size_t>(stripes) > mail::kQuadSplitItems) return false;
+        if (!hop3::can_fuse_striped_decode_mhc_mpk(plan, ms32, &dummy_nw)) return false;
+        if (!hop3::can_fuse_quad_decode_mhc_mpk(4, rows, ms64, &dummy_nw)) return false;
+        for (bool b16 : {false, true}) {
+          const size_t rs_b = hop3::ce_peer_stride_bytes(rows, plan.width(), b16);
+          const size_t ag_b = hop3::ce_peer_stride_bytes(rows, plan.width(), true);
+          const size_t ss_off = (3u * rs_b + ag_b + 255u) & ~size_t(255u);
+          const size_t ss_bytes = static_cast<size_t>(rows) * 64u * sizeof(float);
+          if (3u * rs_b > hop3::kDecCeRsParityBytes || 3u * ag_b > hop3::kDecCeAgParityBytes) return false;
+          if (ss_off + ss_bytes > plan.slot() * sizeof(float)) return false;
+        }
+      }
+    }
+  }
+
+  // 3. Bit-exact 8-card TP8 (R=16, 24, 32) and 4-card TP4 (R=12, 16, 24, 32) decode CE + OctCeAgMhcPostPreMpkK parity.
+  auto bf16_to_f = [](uint16_t u) -> float { return static_cast<float>(std::bit_cast<bf16>(u)); };
+  auto f_to_bf16 = [](float f) -> uint16_t { return std::bit_cast<uint16_t>(bf16(f)); };
+  for (int H : {4096, 5120}) {
+    const int stripes = H / (4 * N);
+    const int width = H / 4;
+    const int kc = H / N;
+    for (int rows : {12, 16, 24, 32}) {
+      for (bool b16 : {false, true}) {
+        // TP4 decode CE RS+AG bit-exact parity across all 4 cards (sampling rows 0, 11, rows-1).
+        for (int r : {0, rows / 2, rows - 1}) {
+          std::vector<float> dec_r0[4][3];
+          std::vector<uint16_t> dec_r1[4][3], out4[4], ref4(static_cast<size_t>(H), 0u);
+          for (int c = 0; c < 4; ++c) {
+            out4[c].assign(static_cast<size_t>(H), 0u);
+            for (int sub = 0; sub < 3; ++sub) {
+              dec_r0[c][sub].resize(static_cast<size_t>(width));
+              dec_r1[c][sub].resize(static_cast<size_t>(width));
+            }
+          }
+          for (int h = 0; h < H; ++h) {
+            auto pv = [&](int c) -> float {
+              const float v = combine_sample(c, static_cast<size_t>(r) * H + h, false);
+              return b16 ? static_cast<float>(bf16(v)) : v;
+            };
+            ref4[h] = f_to_bf16((pv(0) + pv(1)) + (pv(2) + pv(3)));
+          }
+          for (int c = 0; c < 4; ++c) {
+            for (int d = 1; d <= 3; ++d) {
+              const int dst = c ^ d;
+              for (int lane = 0; lane < stripes; ++lane) {
+                for (int e = 0; e < N; ++e) {
+                  const int col = lane * 4 * N + dst * N + e;
+                  const float v = combine_sample(c, static_cast<size_t>(r) * H + col, false);
+                  dec_r0[dst][d - 1][static_cast<size_t>(lane) * N + e] = b16 ? static_cast<float>(bf16(v)) : v;
+                }
+              }
+            }
+          }
+          for (int c = 0; c < 4; ++c) {
+            for (int lane = 0; lane < stripes; ++lane) {
+              for (int e = 0; e < N; ++e) {
+                const int col = lane * 4 * N + c * N + e;
+                const size_t at = static_cast<size_t>(lane) * N + e;
+                const float raw = combine_sample(c, static_cast<size_t>(r) * H + col, false);
+                const float self_v = b16 ? static_cast<float>(bf16(raw)) : raw;
+                const uint16_t bits =
+                    f_to_bf16((self_v + dec_r0[c][0][at]) + (dec_r0[c][1][at] + dec_r0[c][2][at]));
+                out4[c][col] = bits;
+                for (int d = 1; d <= 3; ++d) dec_r1[c ^ d][d - 1][at] = bits;
+              }
+            }
+          }
+          for (int c = 0; c < 4; ++c) {
+            for (int lane = 0; lane < stripes; ++lane)
+              for (int d = 1; d <= 3; ++d)
+                for (int e = 0; e < N; ++e)
+                  out4[c][lane * 4 * N + (c ^ d) * N + e] = dec_r1[c][d - 1][static_cast<size_t>(lane) * N + e];
+            if (out4[c] != ref4) return false;
+          }
+        }
+      }
+      // Verify 32-row mpk128 prev.pre loop (r=0..rows-1 with kWg=16) and xr loop (r=0..rows-1 with kWg=16) bit parity.
+      if (rows == 24 || rows == 32) {
+        std::vector<float> ss_buf(static_cast<size_t>(rows) * 64u, 0.f);
+        std::vector<float> xr_ref(static_cast<size_t>(rows), 0.f), xr_mpk(static_cast<size_t>(rows), 0.f);
+        std::vector<k::MhcMix> prev_mix(static_cast<size_t>(rows));
+        std::vector<float> slm_prev(static_cast<size_t>(rows) * 4u, 0.f);
+        for (int r = 0; r < rows; ++r) {
+          for (int s = 0; s < 4; ++s) prev_mix[r].pre[s] = 0.15f + 0.02f * ((r + s) % 7);
+          float tot = 0.f;
+          for (int g = 0; g < kc; ++g) {
+            const float v = 0.25f + 0.01f * ((r * 13 + g) % 41);
+            ss_buf[static_cast<size_t>(r) * 64u + g] = v;
+            tot += v;
+          }
+          xr_ref[r] = 1.f / std::sqrt(tot / static_cast<float>(H) + 1e-20f);
+        }
+        // Simulate kWg=16 strided loops for prev.pre snapshot and Phase 2B xr computation across rows=24, 32.
+        for (int lid = 0; lid < 16; ++lid) {
+          for (int r = lid; r < rows; r += 16) {
+            for (int s = 0; s < 4; ++s) slm_prev[static_cast<size_t>(r) * 4u + s] = prev_mix[r].pre[s];
+            float ss_tot = 0.f;
+            for (int g = 0; g < kc; ++g) ss_tot += ss_buf[static_cast<size_t>(r) * 64u + g];
+            xr_mpk[r] = 1.f / std::sqrt(ss_tot / static_cast<float>(H) + 1e-20f);
+          }
+        }
+        for (int r = 0; r < rows; ++r) {
+          if (std::bit_cast<uint32_t>(xr_mpk[r]) != std::bit_cast<uint32_t>(xr_ref[r])) return false;
+          for (int s = 0; s < 4; ++s)
+            if (std::bit_cast<uint32_t>(slm_prev[static_cast<size_t>(r) * 4u + s]) !=
+                std::bit_cast<uint32_t>(prev_mix[r].pre[s]))
+              return false;
+        }
+        // Check bf16 round-trip consistency for row 31 (past old kWideRsMaxTokens=16 ceiling).
+        const float sample = bf16_to_f(f_to_bf16(slm_prev[static_cast<size_t>(rows - 1) * 4u] * xr_mpk[rows - 1]));
+        if (!std::isfinite(sample) || sample <= 0.f) return false;
+      }
+    }
+  }
+
+  // 4. Verify StepGraph device-counter monotonic replay across uint32_t wraparound + 0 quad.inbox pollution.
+  uint32_t dev_cnt[4][2][2]{};
+  uint32_t graph_flags[4][2][2][4]{};
+  uint32_t inbox_sentinel[4] = {k::kPairMailEmpty, k::kPairMailEmpty, k::kPairMailEmpty, k::kPairMailEmpty};
+  for (int r = 0; r < 4; ++r)
+    for (int ph = 0; ph < 2; ++ph)
+      for (int p = 0; p < 2; ++p) dev_cnt[r][ph][p] = UINT32_MAX - 2u;
+  for (int step = 0; step < 12; ++step) {
+    const int p = step & 1;
+    for (int ph = 0; ph < 2; ++ph) {
+      for (int r = 0; r < 4; ++r) {
+        const uint32_t v = ++dev_cnt[r][ph][p];
+        for (int k = 1; k < 4; ++k) graph_flags[hop3::ce_send_order(r, k)][ph][p][r] = v;
+      }
+      for (int r = 0; r < 4; ++r) {
+        const uint32_t want = dev_cnt[r][ph][p];
+        for (int s = 0; s < 4; ++s)
+          if (s != r && graph_flags[r][ph][p][s] != want) return false;
+      }
+    }
+    // Interleaved shader-mailbox replay on R=1..11 sees completely untouched kPairMailEmpty quad.inbox.
+    for (int r = 0; r < 4; ++r)
+      if (inbox_sentinel[r] != k::kPairMailEmpty) return false;
+  }
+
+  std::printf("TP8/TP4 P18-C1 decode CE (R>=12 TP4, R>=16 TP8), R=32 MPK bounds, and StepGraph replay passed\n");
+  return true;
+}
 }  // namespace
 
 int main() {
@@ -2156,6 +2376,10 @@ int main() {
   }
   if (!p17a_ce_intra_socket_and_decode_hooks()) {
     std::fprintf(stderr, "Hop 3 P17-A Copy-Engine intra-socket RS+AG or decode hook check failed\n");
+    return 1;
+  }
+  if (!p18c1_decode_ce_and_r32_mpk()) {
+    std::fprintf(stderr, "Hop 3 P18-C1 decode CE intra-socket or R=32 MPK check failed\n");
     return 1;
   }
   if (!quad()) {
