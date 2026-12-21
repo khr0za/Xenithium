@@ -78,7 +78,8 @@ struct IqBlobLayout {
   int dn_row_bytes() const { return dn_nb() * iq_native_bytes(dn); }  // one card's part of a down row
 };
 
-// Maximum activation scratch width for a card with inter_c columns.
+// Padded BF16 width for standalone IQ lists. Routed prefill uses
+// moe_rows_sizes().h, which can hold just the live INT8 records.
 inline int iq_h_cols(int inter_c) { return (inter_c + 255) / 256 * 256; }
 
 // True when every card's inter / cards columns are inside its dn_nb() whole super-blocks of a down row (iq_tp_layout's

@@ -63,7 +63,7 @@ struct MoeRowsScratch {
   // Null = the segment kernels.
   int32_t *blk = nullptr;  // [moe_rows_max_blks][4]: expert, first list position, rows, -
   int32_t *blk_n = nullptr;  // [16]: [0] = blocks
-  moe_bf16 *h = nullptr;  // [rows_max * topk][inter_local]
+  moe_bf16 *h = nullptr;  // moe_rows_sizes().h elements. Routed IQ DPAS packs each live K32 into 36 bytes.
   moe_bf16 *y = nullptr;  // [rows_max * topk][hidden]: each expert's down output rounded to bf16.
                              // Under tp it is this card's partial of y_e (MoeShape:down_bf16 in moe_decode rounds
                              // the same value).
@@ -99,13 +99,20 @@ struct MoeRowsScratch {
   // Internal IQ DPAS view, set on a dispatch-local copy. Non-null selects tightly
   // packed live h rows. The x records expire before down reuses the storage.
   const uint32_t *iq_x32 = nullptr;
+  // Row passes only. A single listed pick owns its token's output. All other
+  // picks retain the ordered BF16 partials in y. The map reuses idle pk_row.
+  float *iq_direct_y = nullptr;
+  int32_t *iq_single = nullptr;  // list position -> flattened pick index, or -1
+  bool iq_accumulate = false;
+  bool iq_bins = false;  // regular list only. blk_n contains total, end of NT=1, end of NT=2
 };
 // Group picks in expert order. rows maps list position to token. slots maps (token, rank) to list position.
 sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
                              int32_t *rows, int32_t *slots, int32_t *blocks, int32_t *count);
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries
-// Element counts of the scratch buffers for rows_max rows.
+// Element counts of the scratch buffers for rows_max rows. Size and use IQ
+// scratch with the same XEN_IQ_ROWS mode. DP4A needs full BF16 rows.
 struct MoeRowsSizes {
   size_t logits, ids, sg, row, seg, h, y, sgu, sh, sy, xq, xs, hq, hs, xr, blk;
 };

@@ -23,13 +23,18 @@ inline constexpr int kInt8SbBBytes = kInt8ChunksPerSb * kInt8TileBytes;  // 4,09
 inline constexpr int kInt8SbDBytes = kInt8ChunksPerSb * 16 * 4;          // 512 B fp32 scales per 16-row tile
 inline constexpr int kInt8SbTileStride = kInt8SbBBytes + kInt8SbDBytes;  // 4,608 B per 16-row tile
 
-// Hot list entries cover 128 positions. IqDpK subdivides each entry along the row dimension.
-inline constexpr int kInt8HotThreshold = 96;
+// A paired item owns 16 output columns. For two strips it owns eight
+// columns, so 128 rows still need only 64 GRFs of FP32 accumulators.
+inline constexpr int iq_dp_nt_for_rows(int n) {
+  return n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 4 : 8;
+}
+inline constexpr int iq_gate_threads(int inter_c) { return inter_c == 288 ? 12 : 16; }
+inline constexpr int kInt8HotThreshold = 65;
 inline constexpr int kInt8HotBlkRows = 128;
 
 // Number of 128-row hot blocks for an expert with `count` rows in a pass.
-// Covers [96, 223] with 1 hot block, [224, 351] with 2, etc., leaving rem = max(0, count - nh * 128)
-// for regular blocks. Guarantees nh * 96 <= count (total hot blocks <= pass_picks / 96).
+// Only the last entry can be partial. Up to 64 trailing rows go on
+// the regular list. The number of hot entries cannot exceed picks / 65.
 inline constexpr int iq_hot_blocks(int count) {
   return count >= kInt8HotThreshold ? (count + (kInt8HotBlkRows - kInt8HotThreshold)) / kInt8HotBlkRows : 0;
 }

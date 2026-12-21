@@ -2428,6 +2428,9 @@ sycl::event dispatch_shared_gate_up(sycl::queue &q, const MoeShape &s, int rows,
   if (rows <= 2) return shared_gate_up_by_ks<1, 2, true>(q, s, rows, kM, x, w, sc, pick(2, 1), pq);
   if (rows <= 4) return shared_gate_up_by_ks<1, 4, true>(q, s, rows, kM, x, w, sc, pick(4, 1), pq);
   if (rows <= 8) return shared_gate_up_by_ks<1, 8, true>(q, s, rows, kM, x, w, sc, pick(8, 1), pq);
+  // i8_dot_blocks shares each weight load across both eight-row chains.
+  if (rows <= 16 && reinterpret_cast<uintptr_t>(w.shared_gu.w) % 16 == 0)
+    return shared_gate_up_by_ks<2, 8, true>(q, s, rows, kM, x, w, sc, pick(8, 2), pq);
   if (rows <= 16) return shared_gate_up_by_ks<2, 8, false>(q, s, rows, kM, x, w, sc, pick(8, 2), pq);
   return shared_gate_up_by_ks<4, 8, false>(q, s, rows, kM, x, w, sc, pick(8, 4), pq);
 }
@@ -2457,8 +2460,11 @@ sycl::event shared_down_launch(sycl::queue &q, const MoeShape &s, int rows, int 
   bf16 *hbuf = sc.h;
   const MoeRoute *rt = sc.route;
   const float clamp = s.act_clamp;
-  const int chunks = std::max(1, (prep_ic / 32 + kWgItems - 1) / kWgItems);
-  const int prep_wgs = prep_ic ? rows * topk * chunks : 0;
+  // Pack consecutive picks together. Each pick has nine live groups
+  // on TP8 or eighteen on TP4, independent of the shared K split.
+  const int groups = prep_ic / 32;
+  const int records = rows * topk * groups;
+  const int prep_wgs = (records + kWgItems - 1) / kWgItems;
   float *part = sc.partial;
   const bool ranked = kM > kStepRows32;
   const size_t entry0 = ranked ? static_cast<size_t>(topk) : static_cast<size_t>(kM) * topk * kM;
@@ -2476,10 +2482,11 @@ sycl::event shared_down_launch(sycl::queue &q, const MoeShape &s, int rows, int 
         // The shared projection and routed K32 preparation use disjoint h
         // entries. Schedule both after gate/up and before routed down.
         if (grp >= tile_wgs) {
-          const int task = grp - tile_wgs;
-          const int pick = task / chunks, r = pick / topk, j = pick % topk;
-          const int g = (task % chunks) * kWgItems + lid;
-          if (g >= prep_ic / 32 || j >= rt->row_n[r]) return;
+          const int task = (grp - tile_wgs) * kWgItems + lid;
+          if (task >= records) return;
+          const int pick = groups == 9 ? task / 9 : groups == 18 ? task / 18 : task / groups;
+          const int r = pick / topk, j = pick % topk, g = task - pick * groups;
+          if (j >= rt->row_n[r]) return;
           const int u = rt->row_slot[r][j];
           if (!rt->blob[u] || !(rt->mask[u] & (1u << r))) return;
           bf16 *hp = hbuf + (static_cast<size_t>(u) * kM + r) * HW;
@@ -2557,7 +2564,9 @@ sycl::event shared_down_by_ks(sycl::queue &q, const MoeShape &s, int rows, int k
     if constexpr (NB == 2) {
       if (ks >= 4) return shared_down_launch<4, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
     }
-    if (ks >= 3) return shared_down_launch<3, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
+    // At 9..16 rows, pack the three-way split into 12-item groups.
+    // Four independent tiles occupy 4 * 3 * 16 * 16 * 4 = 12 KiB.
+    if (ks >= 3) return shared_down_launch<3, NB == 2 ? 4 : 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
     if (ks >= 2) return shared_down_launch<2, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
     return shared_down_launch<1, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
   }
@@ -2570,6 +2579,8 @@ sycl::event dispatch_shared_down(sycl::queue &q, const MoeShape &s, int rows, in
   if (rows <= 2) return shared_down_by_ks<1, 2, true>(q, s, rows, kM, w, sc, pick(2, 1), prep_ic);
   if (rows <= 4) return shared_down_by_ks<1, 4, true>(q, s, rows, kM, w, sc, pick(4, 1), prep_ic);
   if (rows <= 8) return shared_down_by_ks<1, 8, true>(q, s, rows, kM, w, sc, pick(8, 1), prep_ic);
+  if (rows <= 16 && reinterpret_cast<uintptr_t>(w.shared_down.w) % 16 == 0)
+    return shared_down_by_ks<2, 8, true>(q, s, rows, kM, w, sc, pick(8, 2), prep_ic);
   if (rows <= 16) return shared_down_by_ks<2, 8, false>(q, s, rows, kM, w, sc, pick(8, 2), prep_ic);
   return shared_down_by_ks<4, 8, false>(q, s, rows, kM, w, sc, pick(8, 4), prep_ic);
 }
@@ -3382,7 +3393,9 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
   constexpr int LK = iqk::iq_lookup_mode<DEC, GU>(), SG = 2;
   constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
   constexpr int kRed = GU ? (2 * kIqSMax * kMaxMr * 16 * static_cast<int>(sizeof(float))) : 0;
-  constexpr int kDnItems = 16;
+  // One cooperative K32 load supplies 512 columns of sparse down.
+  // Each item keeps the same 16 output columns and reduction order.
+  constexpr int kDnItems = sparse && !GU ? 32 : 16;
   constexpr uint32_t kSlmTask = kTab + kRed;
   constexpr uint32_t kSlmCodes = kSlmTask + (direct ? 0u : 64u);
   constexpr uint32_t kSlmScales = kSlmCodes + static_cast<uint32_t>(kMaxMr * NB * 256);
@@ -3391,15 +3404,15 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
 
   const int items = GU ? (2 * a.S) : kDnItems;
   const int wg_tiles = GU ? (columns / 16) : (columns / (kDnItems * 16));
-  const int fixed_tiles = GU ? 1 : (a.tiles_per_task > 0 ? a.tiles_per_task : 1);
+  const int fixed_tiles = !GU && a.tiles_per_task > 0 && wg_tiles % a.tiles_per_task == 0 ? a.tiles_per_task : 1;
   const int fixed_groups = wg_tiles / fixed_tiles;
-  // H=5120 has 20 down tiles. Share one SwiGLU/quantization across
-  // 2 or 4 tiles only when that leaves at least 200 useful groups
-  // (3200 items for 2048 B70 thread slots). Graphs capture an upper
-  // bound: below either threshold there are fewer than 400 groups.
-  constexpr int split_at = 20;
-  const bool adapt = sparse && !GU && wg_tiles == 20;
-  const int max_tasks = adapt ? std::min(a.nl * 20, std::max(split_at * 20, a.nl * 5)) : a.nl * fixed_groups;
+  // H=5120 has ten 512-column tiles. Reuse the staged codes for
+  // two or five tiles when at least 100 groups (3200 items) remain.
+  // Graph replay can change hot_n. Bound each range at its last slot.
+  constexpr int pair_at = 20, five_at = 50;
+  const bool adapt = sparse && !GU && wg_tiles == 10;
+  const int max_tasks = adapt ? std::max({10 * std::min(a.nl, pair_at - 1), 5 * std::min(a.nl, five_at - 1), 2 * a.nl})
+                              : a.nl * fixed_groups;
   const int wg_cap = direct ? max_tasks : iqk::iq_pk_wg_count(max_tasks, items);
 
   return q.parallel_for<WideIqGroupedK<DEC, NB, GU, RANKED, FUSE_SWIGLU>>(
@@ -3411,13 +3424,15 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
         const int s_idx = GU ? (lid % a.S) : 0;
         const int active_slots = a.cap > 0 ? (a.rt->hot_n < a.nl ? a.rt->hot_n : a.nl)
                                            : (a.rt->count < a.nl ? a.rt->count : a.nl);
-        const int tiles_per_task = adapt ? (active_slots >= 2 * split_at ? 4 : active_slots >= split_at ? 2 : 1) : fixed_tiles;
-        const int task_groups = adapt ? (tiles_per_task == 4 ? 5 : tiles_per_task == 2 ? 10 : 20) : fixed_groups;
+        const int tiles_per_task = adapt ? (active_slots >= five_at ? 5 : active_slots >= pair_at ? 2 : 1) : fixed_tiles;
+        const int task_groups = adapt ? (tiles_per_task == 5 ? 2 : tiles_per_task == 2 ? 5 : 10) : fixed_groups;
         const int total_tasks = active_slots * task_groups;
         // hot_n is produced on the device, including during graph replay.
         // Discard excess groups before staging the IQ3 lookup table.
         if (total_tasks <= 0 || (direct && wg_id >= total_tasks)) return;
-        if constexpr (LK == 3) iqk::iq_slm_table<DEC>(lid, items);
+        // Sparse down uses the K32 prologue's barrier for the LUT too.
+        // The codes and scales begin at kTab, clear of the lookup table.
+        if constexpr (LK == 3) iqk::iq_slm_table<DEC, GU || !sparse>(lid, items);
         iqk::IqCtx ctx = iqk::iq_ctx<DEC::kIL>();
 
         for (int iter = 0; !direct || iter == 0; ++iter) {

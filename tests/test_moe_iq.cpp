@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -47,6 +48,7 @@
 
 #include "../src/kernels/moe/moe_iq_launch.hpp"
 #include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
+#include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/moe/iq_compact.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
@@ -1522,10 +1524,11 @@ void check_wide_iq(sycl::queue &q, k::MoeShape s, const std::vector<float> &x, k
   for (size_t i = 0; i < xb.size(); ++i) xb[i] = bf16(i < x.size() ? x[i] : -x[i % x.size()]);
   const auto *dx = static_cast<const bf16 *>(mem.up(xb.data(), xb.size() * sizeof(bf16)));
 
-  for (int rows : {4, 5, 8, 16}) {
-    const int kM = rows <= 4 ? 4 : rows <= 8 ? 8 : 16;
+  for (int rows : {2, 4, 5, 6, 8, 10, 12, 16}) {
+    const int kM = k::row_shape(rows);
     // Contiguous ids make the sorted route slot equal to the id. Include
-    // a shared mask, a nonadjacent pair and singletons at 19/25/40/80 hot slots.
+    // a shared mask, a pair and singletons. R=4 gives 19 hot slots,
+    // R=5 gives 25, and R=10 starts the five-tile path at 50.
     std::vector<int32_t> ids(rows * s.topk);
     int next = 2;
     for (int r = 0; r < rows; ++r) {
@@ -1575,6 +1578,54 @@ void check_wide_iq(sycl::queue &q, k::MoeShape s, const std::vector<float> &x, k
       if (!pass && packed) native_h = got_h;
     }
   }
+}
+
+// Compare ordinary 16-row passes with a full pass that mixes every
+// regular bin, two persistent strips, null picks and direct additions.
+void check_iq_prefill(sycl::queue &q, k::MoeShape s, k::MoeWeights w, const std::vector<float> &x,
+                      const uint8_t *a, const uint8_t *b) {
+  constexpr int rows = 256;
+  HalfCard mem(q);
+  s.experts = 7;
+  s.card = 1;
+  s.topk = 3;
+  const auto z = k::moe_rows_sizes(s, rows, s.experts);
+  CHECK(z.h * sizeof(bf16) == static_cast<size_t>(rows) * s.topk * (s.inter_local() / 32) * 36,
+        "prefill TP%d compact K32 scratch size", s.cards);
+  const uint8_t *table[] = {a, b, a, b, a, nullptr, nullptr};
+  w.blobs = static_cast<const uint8_t *const *>(mem.up(table, sizeof(table)));
+  std::vector<bf16> inputs(rows * s.hidden);
+  std::vector<float> prior(inputs.size()), ref(inputs.size()), got(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    inputs[i] = bf16(x[i % x.size()] + (int(i / s.hidden) - 128) * 0.00037f);
+    prior[i] = (int(i % 113) - 56) * 0.00373f;
+  }
+  std::vector<int32_t> ids(rows * s.topk);
+  std::vector<float> weights(ids.size());
+  for (int r = 0; r < rows; ++r) {
+    // Expert counts 160, 96, 64, 16 and 32. Reverse some pick orders.
+    ids[3 * r] = r < 160 ? 0 : 1;
+    ids[3 * r + 1] = r < 64 ? 2 : 5;
+    ids[3 * r + 2] = r < 16 ? 3 : r < 48 ? 4 : 6;
+    if (r & 1) std::swap(ids[3 * r], ids[3 * r + 2]);
+  }
+  for (size_t i = 0; i < weights.size(); ++i) weights[i] = (1 + i % 23) * 0.0187f;
+  const auto *dx = static_cast<const bf16 *>(mem.up(inputs.data(), inputs.size() * sizeof(bf16)));
+  const auto *di = static_cast<const int32_t *>(mem.up(ids.data(), ids.size() * sizeof(int32_t)));
+  const auto *dw = static_cast<const float *>(mem.up(weights.data(), weights.size() * sizeof(float)));
+  auto run = [&](int pass, std::vector<float> &out) {
+    PicksScratch scratch(q, s, pass, pass == rows ? rows : 0);
+    const size_t bytes = prior.size() * sizeof(float);
+    auto *dy = static_cast<float *>(mem.up(prior.data(), bytes));
+    k::moe_rows_picks(q, s, rows, pass, dx, di, dw, w, scratch.rs, dy, true);
+    q.memcpy(out.data(), dy, bytes).wait_and_throw();
+  };
+  run(16, ref);
+  run(rows, got);
+  CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0 &&
+            std::memcmp(ref.data(), prior.data(), ref.size() * sizeof(float)) != 0,
+        "prefill TP%d %s/%s full pass vs 16 rows %s", s.cards, type_name(w.iq.gu), type_name(w.iq.dn),
+        first_bit_diff(ref.data(), got.data(), rows * s.hidden).c_str());
 }
 
 // --q4k-tp4: Mixed IQ3+ types on DeepSeek's TP4 and TP8 layouts.
@@ -1820,6 +1871,10 @@ void check_iq_shards(sycl::queue &q) {
       CHECK(pool_ok, "q4k-tp%d %s / %s rows %d: the null-blob slot's partial changed", C, type_name(gu), type_name(dn), rows);
       sycl::free(sc.route, q), sycl::free(sc.h, q), sycl::free(sc.partial, q), sycl::free(dx, q);
     }
+    if (defaults && !std::getenv("XEN_IQ_ROWS")) {
+      check_iq_prefill(q, s, w, x, blob[1][0], blob[1][1]);
+      if (test_packed) check_iq_prefill(q, s, alt, x, packed[1][0], packed[1][1]);
+    }
     for (int c = 0; c < C; ++c)
       for (int e = 0; e < 2; ++e) {
         sycl::free(blob[c][e], q);
@@ -1828,9 +1883,50 @@ void check_iq_shards(sycl::queue &q) {
   }
 }
 
+// Verify both halves of DenseC on a partial row bucket. Each case uses
+// the real projection dimensions and the production automatic K split.
+void check_dense_verify(sycl::queue &q) {
+  std::mt19937 rng(73);
+  const std::pair<int, int> shapes[] = {{1792, 5120}, {4096, 1280}, {8192, 1280}, {5120, 1024}, {5120, 2048}};
+  for (auto [n, cols] : shapes) {
+    HalfCard mem(q);
+    auto upload = [&](const void *src, size_t bytes) {
+      void *p = sycl::aligned_alloc_device(64, bytes, q);
+      if (!p) throw std::bad_alloc();
+      mem.mem.push_back(p);
+      q.memcpy(p, src, bytes).wait_and_throw();
+      return p;
+    };
+    std::vector<int8_t> weights(k::dense_packed_elems(n, cols));
+    std::vector<bf16> x(16 * cols);
+    std::vector<float> scales(n);
+    for (auto &v : weights) v = static_cast<int8_t>(int(rng() % 255) - 127);
+    for (auto &v : x) v = bf16((int(rng() % 4097) - 2048) / 2048.f);
+    for (auto &v : scales) v = 0.0001f * (1 + rng() % 97);
+    const auto *dx = static_cast<const bf16 *>(upload(x.data(), x.size() * sizeof(bf16)));
+    const k::DenseWeights w{upload(weights.data(), weights.size()),
+                            static_cast<const float *>(upload(scales.data(), n * sizeof(float))), k::DenseKind::i8, n, cols};
+    std::vector<uint32_t> ref(16 * n), got(16 * n);
+    const size_t bytes = ref.size() * sizeof(float);
+    auto *y = static_cast<float *>(mem.dev(bytes));
+    for (int rows : {9, 12, 15, 16}) {
+      q.memset(y, 0x31, bytes);
+      k::dense_gemm(q, rows, dx, w, y);
+      q.memcpy(ref.data(), y, bytes);
+      q.memset(y, 0x42, bytes);
+      k::dense_gemm(q, rows, dx, k::streamed(w), y);
+      q.memcpy(got.data(), y, bytes).wait_and_throw();
+      CHECK(std::equal(ref.begin(), ref.begin() + rows * n, got.begin()), "dense stream R=%d N=%d K=%d changed FP32 bits", rows, n, cols);
+      CHECK(std::all_of(got.begin() + rows * n, got.end(), [](uint32_t v) { return v == 0x42424242u; }),
+            "dense stream R=%d N=%d K=%d wrote past live rows", rows, n, cols);
+    }
+  }
+}
+
 int run_q4k_tp4(sycl::queue &q) {
   // Production pairs input quantization with shared gate/up on non-profiling queues.
   sycl::queue decode{q.get_context(), q.get_device(), sycl::property_list{sycl::property::queue::in_order()}};
+  check_dense_verify(decode);
   check_iq_shards<4>(decode);
   check_iq_shards<8>(decode);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "OK", g_checks, g_failures);

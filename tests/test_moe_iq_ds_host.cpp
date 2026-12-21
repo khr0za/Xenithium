@@ -113,10 +113,25 @@ void check_iq1s() {
   CHECK(!bad, "IQ1_S: %d blocks differ in fp32 bits", bad);
 
   // Each card's gate columns and its two padding regions must partition
-  // the down window. TP8 also has a partial final 128-column gate tile.
+  // the down window. TP8 uses exactly three full 96-column tiles.
   for (int cards : {2, 4, 8}) {
     const auto layout = k::iq_tp_layout(H, I, cards, k::IqType::iq1_s, k::IqType::iq1_s);
     const int width = I / cards;
+    const int threads = k::iqk::iq_gate_threads(width);
+    const int tile_width = threads * 8;
+    CHECK(threads == (cards == 8 ? 12 : 16), "TP%d gate work-group size", cards);
+    // The last four rows of a TP8 tile also need all three K32 records.
+    for (int items : {threads, 2 * threads}) {
+      std::vector<int> hits(16 * (width / 32));
+      for (int tile = 0; tile < width; tile += tile_width) {
+        const int groups = std::min(tile_width, width - tile) / 32;
+        for (int j = 0; j < items; ++j)
+          for (int i = j; i < 16 * groups; i += items)
+            ++hits.at((i % 16) * (width / 32) + tile / 32 + i / 16);
+      }
+      CHECK(std::all_of(hits.begin(), hits.end(), [](int n) { return n == 1; }),
+            "TP%d gate writes each K32 record once with %d items", cards, items);
+    }
     CHECK(layout.dn_row_bytes() == (cards == 2 ? 250 : cards == 4 ? 150 : 100), "TP%d IQ1_S down stride", cards);
     for (int c = 0; c < cards; ++c) {
       const int first = layout.h_off(c);
@@ -286,32 +301,21 @@ void check_p5c_moe_rows_int8() {
         part_ok &= (covered == count);
       }
     }
-    CHECK(part_ok, "hot-expert partition (count>=96) exact disjoint coverage & nh*96<=count");
+    CHECK(part_ok && k::iqk::iq_hot_blocks(64) == 0 && k::iqk::iq_hot_blocks(65) == 1,
+          "persistent list starts at row 65 and covers each position once");
   }
 
-  // 2. The epilogue reuses the double-buffered SLM after the final barrier.
+  // 2. The persistent projection uses one SLM buffer. Smaller tiles use two.
   {
     constexpr uint32_t kTabMax = 8192u;
     bool slm_ok = true;
-    for (int nt : {1, 2, 4}) {
+    for (int nt : {1, 2, 4, 8}) {
       const uint32_t buf = static_cast<uint32_t>(nt * k::iqk::kInt8SbTileStride);
-      const uint32_t raw = kTabMax + 2u * buf;
+      const uint32_t raw = kTabMax + (nt == 8 ? 1u : 2u) * buf;
       const uint32_t slm = raw < 4096u ? 4096u : raw;
-      slm_ok &= (slm <= 65536u && slm >= 4096u);
+      slm_ok &= slm <= 65536u && (nt > 1 || slm < 32768u);
     }
-    CHECK(slm_ok, "moe_iq_rows SLM <= 64 KiB across NT=1,2,4 (double-buffered)");
-    for (int width : {32, 64}) {
-      bool exact = true;
-      for (int count = 1; count <= 128; ++count) {
-        int covered = 0;
-        for (int first = 0; first < 128; first += width) {
-          const int n = std::min(width, count - first);
-          for (int r = 0; r < n; ++r) exact &= first + r == covered++;
-        }
-        exact &= covered == count;
-      }
-      CHECK(exact, "each list row covered once in %d-row slices", width);
-    }
+    CHECK(slm_ok, "SLM capacity for NT=1,2,4,8 and at least two small groups per 64 KiB");
   }
 
   // 3. Fused SwiGLU -> INT8 + scale 64-byte sc.h record round-trip, pad-column zero preservation, and r>=n zeroing.
@@ -332,12 +336,13 @@ void check_p5c_moe_rows_int8() {
           std::vector<float> src_h(static_cast<size_t>(kLiveRows) * inter_c);
           for (float &v : src_h) v = bf16_round(nd(rng));
 
-          // Mirror gate_up fused epilogue: 128-col tiles writing 64-byte records at hoff + tile_col0 + g * 32,
+          // Mirror gate_up fused epilogue: tiles writing 64-byte records at hoff + tile_col0 + g * 32,
           // and tile 0 zeroing pad columns iq_pad_column(z, hoff, inter_c).
-          const int tiles = (inter_c + 127) / 128;
+          const int width = k::iqk::iq_gate_threads(inter_c) * 8;
+          const int tiles = (inter_c + width - 1) / width;
           for (int tile = 0; tile < tiles; ++tile) {
-            const int tile_col0 = tile * 128;
-            const int tile_groups = std::min(128, inter_c - tile_col0) / 32;
+            const int tile_col0 = tile * width;
+            const int tile_groups = std::min(width, inter_c - tile_col0) / 32;
             for (int r = 0; r < kLiveRows; ++r) {
               uint32_t *dst_row = hbuf.data() + (static_cast<size_t>(r) * dn_k + hoff + tile_col0) / 2;
               for (int g = 0; g < tile_groups; ++g) {
@@ -528,6 +533,45 @@ void check_p9_direct_chunk_decoders() {
   }
 }
 
+// Compare all scale fields and nibble pairs against the scalar GGUF decoder.
+// Match the K32 lane order with the activation packer used by IQ4_XS.
+void check_direct_iq4xs() {
+  using namespace k::iqk;
+  float x[32];
+  for (int j = 0; j < 32; ++j) x[j] = static_cast<float>(4 * j + 3);
+  int8_t q[32];
+  float dx;
+  iq_quant32_host(x, true, q, dx);
+  bool exact = dx == 1.f;
+  for (int it = 0; it < 256; ++it) {
+    uint8_t raw[136] = {};
+    const uint16_t d = it & 1 ? 0xb934u : 0x37f3u;
+    std::memcpy(raw, &d, sizeof(d));
+    for (int g = 0; g < 8; ++g) {
+      const int code = (it + 7 * g) & 63;
+      raw[k::iq::kIq4xsScalesH + g / 4] |= (code >> 4) << (2 * (g % 4));
+      raw[k::iq::kIq4xsScalesL + g / 2] |= (code & 15) << (4 * (g % 2));
+      for (int i = 0; i < 16; ++i)
+        raw[k::iq::kIq4xsQs + 16 * g + i] = static_cast<uint8_t>(it + 13 * g + 3 * i);
+    }
+    float ref[256];
+    k::iq_dequant_row(k::IqType::iq4_xs, raw, ref, 256);
+    uint32_t header[2];
+    std::memcpy(header, raw, sizeof(header));
+    for (int g = 0; g < 8; ++g) {
+      const float scale = (static_cast<float>(iq4xs_scale_code(header[0], header[1], g)) - 32.f) *
+                          iq_fp16_to_fp32_host(static_cast<uint16_t>(header[0]));
+      for (int j = 0; j < 32; ++j) {
+        const auto pair = raw[k::iq::kIq4xsQs + 16 * g + j / 2];
+        const float result = scale * k::iq::kvalues_iq4nl[(pair >> (4 * (j % 2))) & 15];
+        const int lane = j / 2 + 16 * (j % 2);
+        exact &= q[j] == x[lane] && std::memcmp(&result, ref + 32 * g + lane, sizeof(float)) == 0;
+      }
+    }
+  }
+  CHECK(exact, "direct IQ4_XS scales, signed codes and activation pair order match GGUF");
+}
+
 // Exercise the paired kernel's dword operations against the independent GGUF decoder.
 void check_prefill_k_decoders() {
   using namespace k::iqk;
@@ -636,6 +680,82 @@ void check_prefill_prequant() {
       }
     }
     CHECK(exact && std::memcmp(got, ref, sizeof(got)) == 0, "paired K32 dots and FP32 accumulation, interleave=%d", il);
+  }
+}
+
+// One weight chunk serves all 16-row tiles in the block. Compare the
+// staged VNNI4 path with independent row dots in the original K order.
+void check_prefill_strips() {
+  using namespace k::iqk;
+  constexpr int groups = 8;
+  std::mt19937 rng(14004);
+  int8_t w[groups][8 * 32];
+  for (auto &chunk : w)
+    for (auto &v : chunk) v = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+
+  for (int count : {1, 16, 17, 32, 33, 64, 65, 96, 128, 160, 256}) {
+    const int blocks = iq_hot_blocks(count);
+    const int hot = std::min(count, blocks * kInt8HotBlkRows);
+    std::vector<int8_t> x(count * 256);
+    for (auto &v : x) v = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+    std::vector<float> got(count * 8), ref(count * 8);
+    bool exact = true;
+    int loads = 0;
+    for (int first = 0; first < count;) {
+      const int n = std::min(first < hot ? kInt8HotBlkRows : 64, count - first);
+      const int nt = iq_dp_nt_for_rows(n);
+      exact &= nt == (n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 4 : 8);
+      if (!exact) break;
+      std::vector<uint8_t> slm(nt * kInt8SbTileStride);
+      const int items = iq_gate_threads(I / 8) * (nt == 8 ? 2 : 1);
+      for (int j = 0; j < items; ++j) {
+        for (int r = j; r < n; r += items) {
+          for (int kq = 0; kq < 64; ++kq)
+            std::memcpy(slm.data() + iq_vnni4_byte_off(r, kq), x.data() + (first + r) * 256 + kq * 4, 4);
+        }
+      }
+      for (int g = 0; g < groups; ++g) {
+        ++loads;
+        const float sw = (g - 3.5f) / 41.f;
+        for (int t = 0; t * 16 < n; ++t) {
+          int32_t dot[128];
+          iq_dpas_s8_host(w[g], slm.data() + t * kInt8SbTileStride + g * kInt8TileBytes, dot);
+          for (int j = 0; j < 16 && t * 16 + j < n; ++j) {
+            const int r = first + t * 16 + j;
+            for (int m = 0; m < 8; ++m) {
+              int32_t scalar = 0;
+              for (int i = 0; i < 32; ++i) scalar += x[r * 256 + g * 32 + i] * w[g][m * 32 + i];
+              const int at = r * 8 + m;
+              got[at] = std::fma(static_cast<float>(dot[m * 16 + j]), sw, got[at]);
+              ref[at] = std::fma(static_cast<float>(scalar), sw, ref[at]);
+            }
+          }
+        }
+      }
+      first += n;
+    }
+    CHECK(exact && loads == groups * ((count + 127) / 128) &&
+              std::memcmp(got.data(), ref.data(), count * 8 * sizeof(float)) == 0,
+          "persistent K32 reuse and adaptive tiles for M=%d", count);
+
+    // A single routed expert can bypass sc.y only after BF16 rounding.
+    bool same = true;
+    for (size_t i = 0; i < got.size(); ++i) {
+      const float weight = 0.376123f;
+      const float prior = (i & 1) ? -17.1234f : 0.f;
+      uint32_t bits;
+      std::memcpy(&bits, &ref[i], sizeof(bits));
+      const uint32_t tail = bits & 65535u;
+      uint16_t staged = static_cast<uint16_t>(bits >> 16);
+      if (tail > 32768u || (tail == 32768u && (staged & 1))) ++staged;
+      bits = static_cast<uint32_t>(staged) << 16;
+      float v;
+      std::memcpy(&v, &bits, sizeof(v));
+      const float via_y = v * weight + prior;
+      const float direct = bf16_round(got[i]) * weight + prior;
+      same &= std::memcmp(&via_y, &direct, sizeof(float)) == 0;
+    }
+    CHECK(same, "singleton direct down preserves staged BF16 and FP32 prior for M=%d", count);
   }
 }
 
@@ -962,8 +1082,10 @@ int main(int argc, char **argv) {
   check_decode();
   check_p5c_moe_rows_int8();
   check_p9_direct_chunk_decoders();
+  check_direct_iq4xs();
   check_prefill_k_decoders();
   check_prefill_prequant();
+  check_prefill_strips();
   check_compact_down_records();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
   {
