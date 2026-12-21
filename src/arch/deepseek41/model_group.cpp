@@ -2458,7 +2458,11 @@ void Model::setup_group(const l0::Loader &loader) {
     } else if (sbudget > 0) {
       for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
         grp->stride = std::max(grp->stride, experts_->layout(m).stride);
-      const size_t router = resident ? Rg * E * 4 : 0;
+      bool any_resident = resident;
+      if (!any_resident && experts_)
+        for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l)
+          any_resident |= experts_->layer_all_resident(l);
+      const size_t router = any_resident ? Rg * E * 4 : 0;
       const int PR = resident ? plan.pass : std::min(G, pse.pass_rows);
       grp->ratio = resident ? pse.ratio : pse.ratio_for(cold_mxfp4);
       grp->pass_rows = PR;
@@ -2466,7 +2470,7 @@ void Model::setup_group(const l0::Loader &loader) {
       // At least four blobs per half. Budget the largest possible table count.
       const size_t tables = static_cast<size_t>(E) * 8 * ((E + 3) / 4);
       const size_t used = resident ? plan.stream_bytes :
-          (Rg + Rcap) * H * 4 + Rg * K * 8 + Rg * 4 + Rg * 4 + static_cast<size_t>(M) * E * 8 +
+          (Rg + Rcap) * H * 4 + router + Rg * K * 8 + Rg * 4 + Rg * 4 + static_cast<size_t>(M) * E * 8 +
           extra_picks(Rg) + tables + scratch(z) + da8_bytes(Rg, PR) + 128 + 64 * 64;
       const size_t ring = sbudget > used ? sbudget - used : 0;
       int max_cold_layer = 0;
@@ -2518,7 +2522,7 @@ void Model::setup_group(const l0::Loader &loader) {
           T.hsc.count = static_cast<uint32_t *>(dev(Rg * 4));
           q.memset(T.hsc.count, 0, Rg * 4);
           k::MoeRowsScratch &r = T.rsc;
-          if (resident) {
+          if (any_resident) {
             r.logits = static_cast<float *>(dev(router));
             r.ids = T.ids, r.topw = T.topw, r.sg = T.sg;
           }
@@ -3111,6 +3115,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   const bool fast_hw = (opt_.pp2_tp4 || (nc_ == 8 && cards_[0]->pw.quad.dma.on())) &&
                        !profiling_ && !part_prof_;
   const bool resident = !cpu_on_ && fast_hw;
+  std::vector<uint8_t> resident_layer(static_cast<size_t>(L), 0u);
+  for (int l = cfg_.first_layer; l < L; ++l) {
+    const bool all_res = !cpu_on_ || (G.stream && G.st[0].rsc.logits != nullptr && experts_ &&
+                                      experts_->layer_all_resident(l));
+    resident_layer[static_cast<size_t>(l)] = (fast_hw && all_res) ? 1u : 0u;
+  }
   const bool cold_fast = cpu_on_ && fast_hw && G.stream && G.st[0].yf != nullptr && G.st[0].hsc.count != nullptr;
   const int chk = env_int("XEN_DS_GROUP_CHECK", (resident || cold_fast) ? 0 : nc_ >= 4 ? 2 : 1);
   const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !(resident || cold_fast) && nc_ >= 4 ? 1 : 0) != 0;
@@ -3736,7 +3746,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     auto ffn_input = [&](int c, int ch) {
       const int rows = parallel ? n : rows_of(ch);
       ffn_input_range(c, ch * cap, rows);
-      if (!cpu_on_) return;
+      if (!cpu_on_ || resident_layer[ls]) return;
       const size_t cs = static_cast<size_t>(c);
       auto &q = fab_.compute(cs);
       Card &K = *cards_[cs];
@@ -3781,9 +3791,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         }
         return sum.calls > 0;
       };
+      const bool res_l = resident_layer[ls] != 0u;
       // Keep trimmed causal cones, cold mailboxes and unsplit shared experts
       // on the original schedule. Never split a CSA batch or change wire precision.
-      bool pipeline = resident && nc_ == 8 && can_batch_csa && bstate->wire_q[0] &&
+      bool pipeline = res_l && nc_ == 8 && can_batch_csa && bstate->wire_q[0] &&
                       prep0 == 0 && win0 == 0 && out0 == 0 && hs.lag_pre && G.fold > 1 &&
                       tail > k::kPairRows && tail <= kPrefillHalf && kPrefillHalf % bstate->layout.csa_rows == 0 &&
                       S.moe.shape_of(0).shared_split && !S.moe.shape_of(0).selected_experts &&
@@ -3799,8 +3810,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       auto moe_sum = active_sum;
       if (active_out >= 65 && active_out <= k::kPairRows && G.fold > 1)
         moe_sum = PromptSum{G.fold, (active_out + G.fold - 1) / G.fold, 1};
-      bool fuse_next = resident && nc_ == 8 && hs.lag_pre && moe_sum.fold > 1 && l + 1 < L &&
-                       S.eng.index_of(l + 1) < 0 && (!use_skip || skip.prep_row0(l + 1, pos0, n) == out0);
+      bool fuse_next = res_l && nc_ == 8 && hs.lag_pre && moe_sum.fold > 1 && l + 1 < L &&
+                       resident_layer[ls + 1] && S.eng.index_of(l + 1) < 0 &&
+                       (!use_skip || skip.prep_row0(l + 1, pos0, n) == out0);
       for (int c = 0; fuse_next && c < nc_; ++c) {
         const auto *norm = S.mhc.attn_norm[c][ls + 1];
         fuse_next = norm && (pipeline ? fits_halves(c, norm) : can_mix(c, moe_sum, active_out, norm));
@@ -3905,7 +3917,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         const auto &w = S.moe.w[c][m];
         const auto shape = S.moe.shape_of(c);
         const bf16 *x_out = G.card[c].x + static_cast<size_t>(out0) * H;
-        if (!cpu_on_) {
+        if (res_l) {
           auto moe_range = [&](int first, int rows) {
             const auto off = static_cast<size_t>(first) * H;
             const auto *x = G.card[c].x + off;
@@ -3970,7 +3982,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         }
       });
       if (pf_prof) pf_layers[ls].submit = ms_since(t0);
-      if (!cpu_on_) {
+      if (res_l) {
         ++gst_.stream_layers;
         if (active_out <= 0) break;
         continue;
@@ -4115,14 +4127,15 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         ffn_input(c, ch);
       });
     }
-    if (!cpu_on_) {
+    const bool layer_res = !cpu_on_ || resident_layer[ls];
+    if (layer_res) {
       for (int c = 0; c < nc_; ++c)
         k::moe_rows_route(fab_.compute(c), S.moe.shape_of(c), 0, n, G.card[c].x, S.moe.w[c][m], G.st[c].rsc, false);
       pf_mark(kPfMoe);
     }
     if (chk > 0) {
       if (check_queues(false)) wire_check("pass A of layer " + std::to_string(l));
-    } else if (cpu_on_) {
+    } else if (!layer_res) {
       head_->wait();  // the host needs the completed cold lists
     }
     ta += ms_since(t0);
@@ -4130,7 +4143,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     // card 0's cold pairs of this layer. A mailbox entry counts only when its layer bits are m (as in glm53): a chunk
     // with no cold picks may keep an older list where the route launch does not clear it.
     uint64_t pairs0 = 0;
-    if (cpu_on_) {
+    if (!layer_res) {
       const k::MoeCpuMail *mails = G.card[0].mail;
       for (int ch = 0; ch < NC; ++ch) {
         const k::MoeCpuMail &ml = mails[ch];
@@ -4147,6 +4160,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       for (int c = 0; c < nc_ && cpu_on_; ++c) {
         auto &cold = G.st[c].cold;
         cold.clear();
+        if (layer_res) continue;
         for (int ch = 0; ch < NC; ++ch) {
           const k::MoeCpuMail &ml = G.card[c].mail[ch];
           const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
@@ -4154,7 +4168,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             if (static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m && std::find(cold.begin(), cold.end(), ml.blob[i]) == cold.end()) cold.push_back(ml.blob[i]);
         }
       }
-      if (!cpu_on_ || ((nc_ == 8 || opt_.pp2_tp4) && G.st[0].cold.empty()) ||
+      if (layer_res || ((nc_ == 8 || opt_.pp2_tp4) && G.st[0].cold.empty()) ||
           (!G.st[0].cold.empty() && static_cast<double>(pairs0) >= G.ratio * static_cast<double>(G.st[0].cold.size()))) {
         const auto tsl = std::chrono::steady_clock::now();
         stream_layer(m, n);

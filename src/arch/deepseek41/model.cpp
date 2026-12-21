@@ -643,6 +643,8 @@ size_t Model::Group::setup_wire(Model &model, size_t room) {
     if (cards == 8) wide[r].quad.dma.buf = buffers;
     for (int c = 0; c < cards; ++c) wide[r].quad.inbox[c] = wide[c].inbox;
   }
+  if (cards == 4 || cards == 8)
+    for (int c = 0; c < cards; ++c) k::prewarm_quad_ce(fab.compute(c), wide[c].quad);
   return fold * unit;
 }
 
@@ -1041,6 +1043,13 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     }
     k::pair_wire_init(q, H, K.pw.inbox, nc_).wait();
     k::moe_wire_init(q, S.moe.shape_of(c), K.mw.inbox).wait();
+  }
+  if (nc_ == 4 || nc_ == 8) {
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab.compute(static_cast<size_t>(c));
+      k::prewarm_quad_ce(q, cards_[static_cast<size_t>(c)]->pw.quad);
+      k::prewarm_quad_ce(q, cards_[static_cast<size_t>(c)]->mw.quad);
+    }
   }
 
   // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
@@ -2733,7 +2742,7 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
   for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
   KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
   const auto t_ds = std::chrono::steady_clock::now();
-  const int width = k::kStepRows32 / depth;
+  const int width = spark::dspark_draft_rows / depth;
   for (int i = 0; i < static_cast<int>(slots.size());) {
     const int count = draft_span(nc_ == 8, slots.data() + i, static_cast<int>(slots.size()) - i, width);
     recorded_ |= head_->spark->submit(*head_, wires, positions, slots.data() + i, anchors.data() + i, count, depth);
@@ -2788,7 +2797,7 @@ void Model::submit_draft_async(const std::vector<int> &slots, const std::vector<
       slots.size() > static_cast<size_t>(slots_))
     return;
   const int count = static_cast<int>(slots.size());
-  const int width = k::kStepRows32 / depth;
+  const int width = spark::dspark_draft_rows / depth;
   if (draft_span(nc_ == 8, slots.data(), count, width) != count) return;
   uint32_t seen = 0;
   int64_t slot_pos[kMaxSlots]{};

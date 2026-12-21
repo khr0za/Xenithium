@@ -368,10 +368,18 @@ constexpr Setting kEntries[] = {
      .value_hint = "FILE", .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash: a hot-expert ranking file under test (for example a new capture of the probe's --save-rank-decode), read in "
          "place of --hot-rank. The model's own file stays as it is. Empty or 0: --hot-rank."},
+    {.key = "XEN_COLD_LAYER_MIN", .label = "First cold MoE layer", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Keep every expert of model layers below this layer index resident in VRAM, placing cold experts only in this layer and above. "
+         "Empty or `0`: off (rank all layers together)."},
     {.key = "XEN_DIRECT_FULL", .label = "Cold experts in a host slab (GLM-5.3)", .group = Group::capacity, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash: the cold experts live in host memory read with O_DIRECT at load (the full slab when they all fit, else the direct "
          "cache), not in the page cache. On by default; `0`: the page cache, filled at load and by the cold pre-warm."},
+    {.key = "XEN_DIRECT_MIRROR", .label = "Full host mirror of MoE experts", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Allocate a direct host slab extent for every expert including hot ones when live exchange is active, so an exchange copies nothing "
+         "back from VRAM. Off by default (`0` or empty); `1`: on when every expert fits in the direct cache."},
     {.key = "XEN_DIRECT_LRU", .label = "Direct cache of cold experts", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kDirectLruChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the direct cache, a slab of host memory that holds cold experts read with O_DIRECT in place of "
