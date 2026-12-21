@@ -218,6 +218,7 @@ size_t Model::Group::setup_wire(Model &model, size_t room) {
     k::pair_wire_init(fab.compute(c), fold * H, w.inbox, 8);
     auto &dma = w.quad.dma;
     dma.n_max = fold * H;
+    dma.token_width = H;
     dma.hold = static_cast<float *>(fab.alloc(c, fold * hold));
     card.mem.push_back(dma.hold);
     buffers[c] = static_cast<float *>(fab.alloc(c, fold * recv));

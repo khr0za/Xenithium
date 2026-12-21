@@ -46,6 +46,7 @@ struct OctDma {
   float *hold = nullptr;                        // this card's [kPairRows][n_max] fp32 scratch
   uint32_t *sent = nullptr;                     // this card's 3 hops x 16 words monotonic counters (zeroed once)
   int n_max = 0;
+  int token_width = 0;                          // folded prefill packs several tokens in a wire row, zero means one
   bool on() const { return hold != nullptr && sent != nullptr && n_max > 0 && buf[0] != nullptr && flags[0] != nullptr; }
 };
 inline size_t oct_dma_buf_elems(int n_max) { return 3ull * 2ull * kPairRows * static_cast<size_t>(n_max); }

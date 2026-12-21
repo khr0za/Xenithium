@@ -10,10 +10,13 @@ namespace xenithium::kernels::hop3 {
 
 enum class Format { fp32, bf16, i8 };
 
-inline Format format() {
-  if (util::env_is_one("XEN_WIRE_HOP3_INT8")) return Format::i8;
-  return util::env_unless_zero("XEN_WIRE_HOP3_BF16") ? Format::bf16 : Format::fp32;
-}
+struct Policy {
+  bool int8 = util::env_is_one("XEN_WIRE_HOP3_INT8");
+  int min_rows = util::env_int_or("XEN_WIRE_HOP3_INT8_MIN_ROWS", 4);
+  Format fallback = util::env_unless_zero("XEN_WIRE_HOP3_BF16") ? Format::bf16 : Format::fp32;
+
+  Format format(int rows) const { return int8 && rows >= min_rows ? Format::i8 : fallback; }
+};
 
 constexpr float row_scale(float amax) { return amax > 0.f ? amax * (1.f / 127.f) : 1.f; }
 
@@ -23,15 +26,18 @@ constexpr bool ready(uint32_t got, uint32_t want) { return static_cast<int32_t>(
 struct Plan {
   int rows, n, n_max, parity;
   Format format;
+  int token_width = n;
 
   size_t elements() const { return static_cast<size_t>(rows) * n; }
+  int tokens() const { return rows * (n / token_width); }
+  uint32_t scale_index(uint32_t offset) const { return offset / token_width; }
   size_t bytes() const {
-    if (format == Format::i8) return elements() + rows * sizeof(float);
+    if (format == Format::i8) return elements() + tokens() * sizeof(float);
     return elements() * (format == Format::bf16 ? sizeof(uint16_t) : sizeof(float));
   }
   size_t slot() const { return static_cast<size_t>(kPairRows) * n_max; }
 
-  // Keep the codes contiguous and aligned. Append one FP32 scale per row.
+  // A folded row can contain stale padding. No token shares its scale.
   template <typename Float>
   Float *scales(Float *payload) const { return payload + elements() / sizeof(float); }
 

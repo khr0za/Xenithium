@@ -64,7 +64,7 @@ bool payload(int rows, bool compressed) {
   for (int first = 0; first < rows; first += kPairRows) {
     const int tile = std::min(kPairRows, rows - first), parity = (first / kPairRows) & 1;
     const size_t count = tile * n;
-    const hop3::Plan plan{tile, n, n_max, parity, hop3::format()};
+    const hop3::Plan plan{tile, n, n_max, parity, hop3::Policy{}.format(tile)};
     if (plan.format != (compressed ? Format::bf16 : Format::fp32)) return false;
     float *send = plan.send(src.data(), quad.data()), *recv = plan.receive(dst.data());
     if (plan.bytes() != count * (compressed ? 2 : 4) || recv != dst.data() + parity * slot ||
@@ -112,7 +112,7 @@ bool int8_payload(int rows) {
   float x[n], max_rel = 0, max_abs = 0, max_nonzero_rel = 0;
   for (int first = 0; first < rows; first += kPairRows) {
     const int tile = std::min(kPairRows, rows - first), parity = (first / kPairRows) & 1;
-    const hop3::Plan plan{tile, n, n_max, parity, hop3::format()};
+    const hop3::Plan plan{tile, n, n_max, parity, hop3::Policy{}.format(tile)};
     if (plan.format != Format::i8 || plan.bytes() != tile * (n + sizeof(float))) return false;
     float *send[2], *recv[2];
     for (int s = 0; s < 2; ++s) {
@@ -175,6 +175,25 @@ bool int8_payload(int rows) {
   return max_rel <= 0.012f;
 }
 
+bool folded_prefill() {
+  // 512 prompt tokens at the measured fold occupy 17 wire rows. The last
+  // 15 positions may still hold large partial sums from another prompt.
+  constexpr int width = 5120, fold = 31, rows = 17, tokens = rows * fold;
+  const hop3::Plan plan{rows, fold * width, fold * width, 1, Format::i8, width};
+  if (plan.bytes() != tokens * (width + sizeof(float)) || plan.bytes() > plan.slot() * sizeof(float)) return false;
+  std::vector<float> send(plan.bytes() / sizeof(float)), recv(send.size());
+  for (int i = 0; i < tokens; ++i)
+    plan.scales(send.data())[i] = hop3::row_scale(i < 512 ? float(i + 1) : 1e8f);
+  std::memcpy(recv.data(), send.data(), plan.bytes());
+  for (int i = 0; i < 512; ++i) {
+    for (int col = 0; col < width; col += 256) {
+      const auto index = plan.scale_index(i * width + col);
+      if (plan.scales(recv.data())[index] != hop3::row_scale(float(i + 1))) return false;
+    }
+  }
+  return true;
+}
+
 bool replay(int layers) {
   uint32_t epoch = UINT32_MAX - 50, flag = epoch;
   std::atomic<uint32_t> claimed{epoch};
@@ -206,21 +225,37 @@ bool replay(int layers) {
 }  // namespace
 
 int main() {
+  if (!folded_prefill()) {
+    std::fprintf(stderr, "Hop 3 folded prefill lost per-token scales\n");
+    return 1;
+  }
   if (!quad()) {
     std::fprintf(stderr, "Quad peer or launch selection failed\n");
     return 1;
   }
   unsetenv("XEN_WIRE_HOP3_BF16");
   unsetenv("XEN_WIRE_HOP3_INT8");
-  if (hop3::format() != Format::bf16) {
+  unsetenv("XEN_WIRE_HOP3_INT8_MIN_ROWS");
+  if (hop3::Policy{}.format(32) != Format::bf16) {
     std::fprintf(stderr, "Hop 3 default failed\n");
     return 1;
   }
   setenv("XEN_WIRE_HOP3_INT8", "1", 1);
-  if (hop3::format() != Format::i8 || !replay(40) || !replay(43)) {
-    std::fprintf(stderr, "Hop 3 INT8 selection or replay failed\n");
+  const hop3::Policy policy;
+  for (int rows : {32, 1, 2, 4, 3, 16, 1}) {
+    if (policy.format(rows) != (rows < 4 ? Format::bf16 : Format::i8)) {
+      std::fprintf(stderr, "Hop 3 INT8 threshold failed at rows=%d\n", rows);
+      return 1;
+    }
+  }
+  setenv("XEN_WIRE_HOP3_INT8_MIN_ROWS", "8", 1);
+  setenv("XEN_WIRE_HOP3_BF16", "0", 1);
+  const hop3::Policy custom;
+  if (custom.format(7) != Format::fp32 || custom.format(8) != Format::i8 || !replay(40) || !replay(43)) {
+    std::fprintf(stderr, "Hop 3 INT8 override or replay failed\n");
     return 1;
   }
+  setenv("XEN_WIRE_HOP3_INT8_MIN_ROWS", "1", 1);
   for (int rows : {1, 4, 6, 16, 128, 2048}) {
     setenv("XEN_WIRE_HOP3_BF16", rows == 1 ? "0" : "1", 1);
     if (!int8_payload(rows)) {
