@@ -143,9 +143,10 @@ class Backend final : public serve::Backend {
       const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);
       spark.lookup = lookup == 1 ? o_.lookup : std::clamp(lookup, 0, 8);
     }
+    if (o_.prefix_cache && o_.prefix_cache_gib > 0) m.enable_prefix_cache(o_.prefix_cache_gib);
     const auto [chunk, align] = prompt_calls(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts, mo.pp2_tp4);
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk, std::move(spark), align);
-    if (align > 1)
+    if (align > 1 && m.snap_capacity() == 0)
       std::fprintf(stderr, "server: grouped prefill during decode aligns to %d rows (set --prefill-chunk for latency control)\n", align);
     a->on_begin([this] { request_begin(); });
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
@@ -158,7 +159,9 @@ class Backend final : public serve::Backend {
                  adapter_->prefill_chunk(),
                  o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "group default" : "the default 512",
                  m.slots());
-    std::fprintf(stderr, "server: drafter %s, depth %d. Prefix cache off. KV fixed for each slot\n", drafter().c_str(), adapter_->draft_depth(1));
+    std::fprintf(stderr, "server: drafter %s, depth %d. %s\n", drafter().c_str(), adapter_->draft_depth(1),
+                 m.kv_fork_shares() ? "KV pool shared (CoW KvPages)" : "KV fixed for each slot");
+    serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_host_bytes()), 0.0, o_, true, 0);
     std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call); with several requests at once they are the counts of all of them between two starts\n");
     // --wait-warm S, else XEN_WAIT_WARM_S: the first request waits for the cold experts' warm read (at most S s)
     const char *ww = util::env_value("XEN_WAIT_WARM_S");

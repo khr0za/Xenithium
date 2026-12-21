@@ -1,0 +1,1255 @@
+// Host gate for Basalt Brief 4 (dual-order SAM drafter + hybrid DSpark + cold-start fix)
+// and Brief 5 (DeepSeek-V4.1 prefix KvPages + prefix_anchor + RAM archive + mixed-load ITL guard).
+// Runs entirely on host CPU (zero GPU commands).
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "xenithium/arch/deepseek41/prefix_cache.hpp"
+#include "xenithium/arch/deepseek41/serve.hpp"
+#include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/prefix_anchor.hpp"
+#include "xenithium/core/suffix_drafter.hpp"
+
+namespace core = xenithium::core;
+namespace d = xenithium::arch::deepseek41;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void expect(bool ok, const std::string &what) {
+  std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+  if (ok) ++g_pass;
+  else ++g_fail;
+}
+
+constexpr int kVocab = 2048;
+constexpr float kTopLogit = 9.0f;
+constexpr uint64_t kSeed = 0x51a7c0ffee12345ull;
+
+uint64_t mix_h(uint64_t h, int32_t tok) {
+  h ^= static_cast<uint64_t>(tok) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+  return h * 0xff51afd7ed558ccdull;
+}
+
+int32_t pick_from(uint64_t h) {
+  return 1 + static_cast<int32_t>((h >> 19) % static_cast<uint64_t>(kVocab - 1));
+}
+
+struct Collect final : core::EventSink {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::map<uint64_t, std::vector<int32_t>> toks;
+  std::map<uint64_t, core::Finish> fin;
+  std::map<uint64_t, std::string> err;
+  std::map<uint64_t, std::chrono::steady_clock::time_point> first_tok_at;
+  std::map<uint64_t, std::vector<std::chrono::steady_clock::time_point>> tok_times;
+
+  void on_events(const core::Event *e, size_t n) override {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(mu);
+    for (size_t i = 0; i < n; ++i) {
+      if (e[i].n > 0) {
+        auto &v = toks[e[i].id];
+        if (v.empty()) first_tok_at[e[i].id] = now;
+        v.insert(v.end(), e[i].tokens, e[i].tokens + e[i].n);
+        for (int k = 0; k < e[i].n; ++k) tok_times[e[i].id].push_back(now);
+      }
+      if (e[i].finish != core::Finish::none) {
+        fin[e[i].id] = e[i].finish;
+        err[e[i].id] = e[i].error;
+      }
+    }
+    cv.notify_all();
+  }
+
+  bool wait_finished(size_t count, double sec = 20.0) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::duration<double>(sec), [&] { return fin.size() >= count; });
+  }
+
+  bool wait_tokens(uint64_t id, size_t count, double sec = 10.0) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::duration<double>(sec), [&] {
+      auto it = toks.find(id);
+      return it != toks.end() && it->second.size() >= count;
+    });
+  }
+};
+
+// =====================================================================================================================
+// Part A: Dual-Order Suffix Automaton (SuffixDrafter) unit tests & 16K latency benchmark
+// =====================================================================================================================
+
+void test_sam_dual_order_8way_and_cursor() {
+  core::SuffixDrafter sam;
+
+  // Insert 8 distinct occurrences of 3-gram {10, 11, 12}: occurrence #4 has a 20-token prefix context
+  // before {10, 11, 12} so backwards extension up to 64 tokens must pick occurrence #4, NOT the newest 3-gram!
+  std::vector<int32_t> long_ctx(20);
+  for (int i = 0; i < 20; ++i) long_ctx[static_cast<size_t>(i)] = 300 + i;
+
+  for (int occ = 0; occ < 8; ++occ) {
+    if (occ == 4) {
+      sam.push(long_ctx.data(), long_ctx.size());
+    } else {
+      for (int j = 0; j < 6; ++j) sam.push(700 + occ * 10 + j);
+    }
+    sam.push(10);
+    sam.push(11);
+    sam.push(12);
+    // Unique continuation per occurrence: 1000 + occ * 20 + k
+    for (int k = 0; k < 16; ++k) sam.push(1000 + occ * 20 + k);
+    sam.push(1900 + occ);
+  }
+
+  // Now replay the 20-token context + {10, 11, 12}
+  sam.push(long_ctx.data(), long_ctx.size());
+  sam.push(10);
+  sam.push(11);
+  sam.push(12);
+
+  auto res = sam.propose(12);
+  bool matched_occ4 = res.tokens.size() == 12 && res.match_len >= 23;
+  for (int k = 0; k < 12 && matched_occ4; ++k) matched_occ4 &= (res.tokens[static_cast<size_t>(k)] == 1000 + 4 * 20 + k);
+  expect(matched_occ4, "SAM 8-way dual-order picks longest backwards-extended match across 8 collisions");
+
+  // Push first 4 predicted tokens and confirm O(1) sticky cursor continues the exact run without scanning
+  for (int k = 0; k < 4; ++k) sam.push(1000 + 4 * 20 + k);
+  auto res2 = sam.propose(8);
+  bool cursor_ok = res2.from_cursor && res2.tokens.size() == 8;
+  for (int k = 0; k < 8 && cursor_ok; ++k) cursor_ok &= (res2.tokens[static_cast<size_t>(k)] == 1000 + 4 * 20 + 4 + k);
+  expect(cursor_ok, "SAM sticky cursor advances in O(1) across contiguous copied span");
+
+  // Test 8-way recency tie-breaker across 12 occurrences of an identical 8-gram
+  core::SuffixDrafter sam2;
+  std::vector<int32_t> g8 = {41, 42, 43, 44, 45, 46, 47, 48};
+  for (int occ = 0; occ < 12; ++occ) {
+    sam2.push(900 + occ);  // unique sentinel so match_len is exactly 8
+    sam2.push(g8.data(), g8.size());
+    for (int k = 0; k < 6; ++k) sam2.push(1500 + occ * 10 + k);
+  }
+  sam2.push(999);
+  sam2.push(g8.data(), g8.size());
+  auto res3 = sam2.propose(6);
+  bool recent_ok = res3.tokens.size() == 6 && res3.match_len == 8 && res3.tokens[0] == 1500 + 11 * 10;
+  expect(recent_ok, "SAM 8-way eviction keeps recent entries and tie-breaks equal matches by recency");
+}
+
+void test_sam_propose_after_and_series() {
+  core::SuffixDrafter sam;
+  // Seed a 40-token span
+  std::vector<int32_t> span(40);
+  for (int i = 0; i < 40; ++i) span[static_cast<size_t>(i)] = 200 + i;
+  sam.push(span.data(), span.size());
+  sam.push(1999);
+  // Push first 4 tokens of the span as the current suffix
+  for (int i = 0; i < 4; ++i) sam.push(200 + i);
+
+  // Neural drafter proposes 3 more tokens {204, 205, 206}, making a 7-token (>= 6) tail match
+  std::vector<int32_t> neural = {204, 205, 206};
+  auto pa = sam.propose_after(neural, 8, 6);
+  bool pa_ok = pa.tokens.size() == 8 && pa.match_len >= 7;
+  for (int i = 0; i < 8 && pa_ok; ++i) pa_ok &= (pa.tokens[static_cast<size_t>(i)] == 207 + i);
+  expect(pa_ok, "SAM propose_after extends neural draft when virtual tail match >= 6");
+
+  // Short tail match (< 6) must be rejected
+  core::SuffixDrafter sam_short;
+  sam_short.push(span.data(), span.size());
+  sam_short.push(1888);
+  sam_short.push(200);
+  sam_short.push(201);
+  std::vector<int32_t> short_neural = {202, 203};  // total match = 4 < 6
+  auto pa_short = sam_short.propose_after(short_neural, 8, 6);
+  expect(pa_short.tokens.empty(), "SAM propose_after rejects short virtual tail match < 6");
+
+  // Periodic series: {7, 8, 9, 10} repeated 3 times
+  core::SuffixDrafter sam_per;
+  for (int r = 0; r < 3; ++r)
+    for (int t : {7, 8, 9, 10}) sam_per.push(t);
+  auto ps1 = sam_per.propose_series(6);
+  const std::vector<int32_t> want_per = {7, 8, 9, 10, 7, 8};
+  expect(ps1.from_series && ps1.tokens == want_per, "SAM propose_series extrapolates periodic pattern P=4");
+
+  // Pure arithmetic progression: 100, 102, 104, 106, 108 -> 110, 112, 114, 116
+  core::SuffixDrafter sam_arith;
+  for (int t : {100, 102, 104, 106, 108}) sam_arith.push(t);
+  auto ps2 = sam_arith.propose_series(4);
+  const std::vector<int32_t> want_arith = {110, 112, 114, 116};
+  expect(ps2.from_series && ps2.tokens == want_arith, "SAM propose_series extrapolates arithmetic progression");
+
+  // Strided template counter: {50, 1, 51, 50, 2, 51, 50, 3, 51} -> {50, 4, 51, 50, 5, 51}
+  core::SuffixDrafter sam_stride;
+  for (int k = 1; k <= 3; ++k) {
+    sam_stride.push(50);
+    sam_stride.push(k);
+    sam_stride.push(51);
+  }
+  auto ps3 = sam_stride.propose_series(6);
+  const std::vector<int32_t> want_stride = {50, 4, 51, 50, 5, 51};
+  expect(ps3.from_series && ps3.tokens == want_stride, "SAM propose_series extrapolates strided counter template");
+}
+
+void test_sam_launch_skip_and_cold_start() {
+  core::SuffixDrafter sam;
+  // Cold start: replaces_launch must be TRUE for match_len >= 16 (no 1.0 vs 4.0 dead zone)
+  expect(sam.replaces_launch(16), "SAM cold start replaces_launch fires for match_len >= 16");
+  expect(!sam.replaces_launch(15), "SAM replaces_launch requires match_len >= 16");
+  expect(sam.expected_yield(10, 12) >= 6.0f, "SAM cold start expected_yield is competitive against neural drafter");
+
+  // High acceptance maintains launch skip
+  sam.observe(12, 12);
+  expect(sam.replaces_launch(16) && sam.rate() >= 0.90f, "SAM maintains replaces_launch at >= 90% acceptance");
+
+  // Poor acceptance disables launch skip (observe(proposed, accepted))
+  sam.observe(12, 1);
+  sam.observe(12, 1);
+  expect(!sam.replaces_launch(20) && sam.rate() < 0.90f, "SAM disables replaces_launch when acceptance drops < 90%");
+}
+
+void test_sam_16k_latency_benchmark() {
+  constexpr size_t kPromptLen = 16384;
+  std::vector<int32_t> prompt(kPromptLen);
+  uint64_t st = 0xfeedfacecafebeefull;
+  for (size_t i = 0; i < kPromptLen; ++i) {
+    // Mix repeated 128-token code blocks and unique tokens for realistic hash bucket load
+    if (i >= 512 && (i % 512) < 128) {
+      prompt[i] = prompt[i % 128];
+    } else {
+      st = mix_h(st, static_cast<int32_t>(i));
+      prompt[i] = 1 + static_cast<int32_t>(st % 50000);
+    }
+  }
+
+  core::SuffixDrafter sam;
+  const auto t_idx0 = std::chrono::steady_clock::now();
+  sam.push(prompt.data(), prompt.size());
+  const double idx_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_idx0).count();
+
+  // Warm 16 tokens matching an earlier span in the 16K prompt
+  for (size_t i = 1000; i < 1016; ++i) sam.push(prompt[i]);
+
+  constexpr int kIters = 400;
+  std::vector<double> step_us;
+  step_us.reserve(kIters);
+  std::vector<int32_t> draft_tail(4);
+  int hits = 0;
+
+  for (int it = 0; it < kIters; ++it) {
+    const int32_t next_tok = prompt[static_cast<size_t>(1016 + (it % 256))];
+    for (int j = 0; j < 4; ++j) draft_tail[static_cast<size_t>(j)] = prompt[static_cast<size_t>(1017 + ((it + j) % 256))];
+
+    const auto t0 = std::chrono::steady_clock::now();
+    sam.push(next_tok);
+    auto r1 = sam.propose(15);
+    auto r2 = sam.propose_after(draft_tail, 8);
+    if (r1.tokens.empty() && r2.tokens.empty()) (void)sam.propose_series(8);
+    const double dt = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    step_us.push_back(dt);
+    if (!r1.tokens.empty() || !r2.tokens.empty()) ++hits;
+  }
+
+  std::sort(step_us.begin(), step_us.end());
+  const double median_us = step_us[step_us.size() / 2];
+  const double p99_us = step_us[(step_us.size() * 99) / 100];
+  std::printf("  [BENCH] SAM 16K prompt: index_16k=%.1f us (%.3f us/tok), step median=%.2f us, p99=%.2f us, hits=%d/%d\n",
+              idx_us, idx_us / static_cast<double>(kPromptLen), median_us, p99_us, hits, kIters);
+  expect(hits >= kIters / 2, "SAM 16K prompt benchmark produces matches on repeated spans");
+  expect(median_us < 50.0 && p99_us < 50.0,
+         "SAM 16K prompt O(1) push+propose+propose_after latency < 50 us (median & p99)");
+}
+
+// =====================================================================================================================
+// Part B: BatchEngine SAM + Hybrid DSpark + Cold-Start + Sibling Branch Verification
+// =====================================================================================================================
+
+// Deterministic StepModel where target tokens can either copy a prompt slice (simulating RAG / code edit)
+// or follow a deterministic hash chain, and neural draft behavior is directly controllable.
+struct SpecFakeModel final : core::StepModel {
+  struct SlotState {
+    std::vector<int32_t> seq;
+    uint64_t h = kSeed;
+    std::vector<int32_t> orig_prompt;
+    std::vector<float> probs;
+  };
+
+  int num_slots = 4;
+  int64_t cap = 4096;
+  int max_draft = 8;
+  bool allow_sam_branch = true;
+  bool neural_enabled = true;
+  int neural_depth_cap = 8;        // cap neural draft depth (e.g., 3 to exercise propose_after)
+  float neural_conf = 0.85f;       // confidence returned in draft_probs()
+  bool neural_wrong = false;       // force wrong neural token to test SAM branch override
+  int copy_off = 32;
+  int copy_len = 48;
+  int64_t copy_trigger_len = 500;  // prompts >= this length run in copy_from_prompt mode
+
+  std::vector<SlotState> st;
+  int32_t last_pf_pick = 1;
+  std::vector<int32_t> last_picks;
+  std::vector<int> last_seg_slots;
+  std::vector<std::vector<std::vector<int32_t>>> last_seg_seqs;
+  std::vector<std::vector<uint64_t>> last_seg_hs;
+
+  std::atomic<int> draft_calls{0};
+  std::atomic<int> verify_calls{0};
+  std::atomic<int> verify_rows{0};
+  std::atomic<int> tree_verify_calls{0};
+
+  explicit SpecFakeModel(int nslots = 4) : num_slots(nslots), st(static_cast<size_t>(nslots)) {}
+
+  int64_t vocab() const override { return kVocab; }
+  int64_t capacity() const override { return cap; }
+  int slots() const override { return num_slots; }
+  int max_rows() const override { return std::max(num_slots * 16, 32); }
+  int prefill_chunk() const override { return 1024; }
+  int draft_depth(int sequences) const override {
+    if (!neural_enabled) return 0;
+    return sequences <= 1 ? max_draft : std::min(max_draft, 6);
+  }
+  bool verifies_trees(std::span<const int>, std::span<const int>) const override { return true; }
+  bool supports_sam_branch() const override { return allow_sam_branch; }
+  std::vector<float> draft_probs(int slot) const override { return st[static_cast<size_t>(slot)].probs; }
+
+  int32_t next_target_token(const std::vector<int32_t> &seq, const std::vector<int32_t> &orig_prompt, uint64_t h) const {
+    if (static_cast<int64_t>(orig_prompt.size()) >= copy_trigger_len) {
+      const int64_t g = static_cast<int64_t>(seq.size()) - static_cast<int64_t>(orig_prompt.size());
+      if (g >= 0 && g < copy_len && copy_off + g < static_cast<int64_t>(orig_prompt.size()))
+        return orig_prompt[static_cast<size_t>(copy_off + g)];
+    }
+    return pick_from(h);
+  }
+
+  void write_logits(int32_t pick, float *out) const {
+    for (int v = 0; v < kVocab; ++v) out[v] = -2.0f;
+    out[pick] = kTopLogit;
+    out[1 + (pick % (kVocab - 1))] = kTopLogit - 1.5f;
+    out[1 + ((pick * 3) % (kVocab - 1))] = kTopLogit - 2.5f;
+  }
+
+  void begin(int slot) override {
+    auto &s = st[static_cast<size_t>(slot)];
+    s.seq.clear();
+    s.h = kSeed;
+    s.orig_prompt.clear();
+    s.probs.clear();
+  }
+
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
+    (void)next;
+    auto &s = st[static_cast<size_t>(slot)];
+    for (int i = 0; i < n; ++i) {
+      s.seq.push_back(tokens[i]);
+      s.h = mix_h(s.h, tokens[i]);
+    }
+    s.orig_prompt = s.seq;
+    last_pf_pick = next_target_token(s.seq, s.orig_prompt, s.h);
+  }
+
+  int32_t prefill_pick() override { return last_pf_pick; }
+  void prefill_logits(std::vector<float> &row) override {
+    row.resize(kVocab);
+    write_logits(last_pf_pick, row.data());
+  }
+
+  void step(const std::vector<int> &slots_in, const int32_t *tokens) override {
+    last_picks.assign(slots_in.size(), 0);
+    for (size_t i = 0; i < slots_in.size(); ++i) {
+      auto &s = st[static_cast<size_t>(slots_in[i])];
+      s.seq.push_back(tokens[i]);
+      s.h = mix_h(s.h, tokens[i]);
+      last_picks[i] = next_target_token(s.seq, s.orig_prompt, s.h);
+    }
+  }
+
+  void picks(int rows, int32_t *out) override {
+    for (int r = 0; r < rows; ++r) out[r] = last_picks[static_cast<size_t>(r)];
+  }
+
+  void logits(int rows, std::vector<float> &out) override {
+    out.resize(static_cast<size_t>(rows) * kVocab);
+    for (int r = 0; r < rows; ++r)
+      write_logits(last_picks[static_cast<size_t>(r)], out.data() + static_cast<size_t>(r) * kVocab);
+  }
+
+  std::vector<int32_t> make_drafts(int slot, int32_t fed_tok, int depth) {
+    auto &s = st[static_cast<size_t>(slot)];
+    s.probs.clear();
+    const int want = std::min(depth, neural_depth_cap);
+    if (want <= 0) return {};
+    ++draft_calls;
+    std::vector<int32_t> sim_seq = s.seq;
+    uint64_t sim_h = s.h;
+    sim_seq.push_back(fed_tok);
+    sim_h = mix_h(sim_h, fed_tok);
+    std::vector<int32_t> res;
+    res.reserve(static_cast<size_t>(want));
+    for (int k = 0; k < want; ++k) {
+      int32_t tok = next_target_token(sim_seq, s.orig_prompt, sim_h);
+      if (neural_wrong) tok = 1 + ((tok + 77) % (kVocab - 1));
+      res.push_back(tok);
+      s.probs.push_back(neural_conf);
+      sim_seq.push_back(tok);
+      sim_h = mix_h(sim_h, tok);
+    }
+    return res;
+  }
+
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
+    (void)sequences;
+    return make_drafts(slot, first, depth);
+  }
+
+  void verify(const std::vector<SpecSeg> &segs) override {
+    ++verify_calls;
+    last_picks.clear();
+    last_seg_slots.clear();
+    last_seg_seqs.clear();
+    last_seg_hs.clear();
+    for (const auto &seg : segs) {
+      verify_rows += seg.rows;
+      if (seg.parent != nullptr) ++tree_verify_calls;
+      const auto &s = st[static_cast<size_t>(seg.slot)];
+      std::vector<std::vector<int32_t>> row_seqs(static_cast<size_t>(seg.rows));
+      std::vector<uint64_t> row_hs(static_cast<size_t>(seg.rows));
+      for (int r = 0; r < seg.rows; ++r) {
+        const int par = seg.parent ? seg.parent[r] : (r - 1);
+        if (par < 0) {
+          row_seqs[static_cast<size_t>(r)] = s.seq;
+          row_hs[static_cast<size_t>(r)] = s.h;
+        } else {
+          row_seqs[static_cast<size_t>(r)] = row_seqs[static_cast<size_t>(par)];
+          row_hs[static_cast<size_t>(r)] = row_hs[static_cast<size_t>(par)];
+        }
+        row_seqs[static_cast<size_t>(r)].push_back(seg.tokens[r]);
+        row_hs[static_cast<size_t>(r)] = mix_h(row_hs[static_cast<size_t>(r)], seg.tokens[r]);
+        last_picks.push_back(next_target_token(row_seqs[static_cast<size_t>(r)], s.orig_prompt, row_hs[static_cast<size_t>(r)]));
+      }
+      last_seg_slots.push_back(seg.slot);
+      last_seg_seqs.push_back(std::move(row_seqs));
+      last_seg_hs.push_back(std::move(row_hs));
+    }
+  }
+
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    std::vector<std::vector<int32_t>> out(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      const int sl = last_seg_slots[i];
+      auto &s = st[static_cast<size_t>(sl)];
+      const int last_row = a[i].path ? a[i].path[a[i].n - 1] : (a[i].n - 1);
+      s.seq = last_seg_seqs[i][static_cast<size_t>(last_row)];
+      s.h = last_seg_hs[i][static_cast<size_t>(last_row)];
+      if (a[i].depth > 0 && a[i].next != nullptr) {
+        out[i] = make_drafts(sl, a[i].next[a[i].n - 1], a[i].depth);
+      } else {
+        s.probs.clear();
+      }
+    }
+    return out;
+  }
+};
+
+std::vector<int32_t> make_copy_prompt(int seed_tag, size_t len) {
+  std::vector<int32_t> p(len);
+  uint64_t h = kSeed ^ static_cast<uint64_t>(seed_tag * 9973);
+  for (size_t i = 0; i < len; ++i) {
+    h = mix_h(h, static_cast<int32_t>(i + 1));
+    p[i] = 1 + static_cast<int32_t>(h % 1800);
+  }
+  // Place the last 20 tokens of the prompt equal to prompt[12..31] so SAM has an immediate 20-token
+  // match at decode step 0 (realistic RAG / code continuation where the tail matches an earlier span).
+  if (len >= 120) {
+    for (size_t k = 0; k < 20; ++k) p[len - 20 + k] = p[12 + k];
+  }
+  return p;
+}
+
+std::vector<int32_t> run_one_fresh(core::StepModel &m, core::BatchConfig bc, const std::vector<int32_t> &prompt,
+                                   const core::SamplingParams &sp, core::Stats *out_stats = nullptr) {
+  core::BatchEngine eng(m, bc);
+  Collect col;
+  eng.start(&col);
+  eng.submit(1, prompt, sp);
+  const bool ok = col.wait_finished(1);
+  if (out_stats) *out_stats = eng.stats();
+  eng.stop();
+  return ok ? col.toks[1] : std::vector<int32_t>{};
+}
+
+void test_batch_sam_cold_start_and_parity() {
+  const auto prompt = make_copy_prompt(1, 600);
+  core::SamplingParams greedy;
+  greedy.temperature = 0.0f;
+  greedy.max_tokens = 64;
+
+  // Baseline: unspeculated
+  std::vector<int32_t> ref_greedy;
+  {
+    SpecFakeModel m(2);
+    m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    ref_greedy = run_one_fresh(m, bc, prompt, greedy);
+  }
+
+  // SAM + DSpark with cold start (neural drafter enabled, lookup=3 enabled)
+  {
+    SpecFakeModel m(2);
+    m.neural_enabled = true;
+    m.max_draft = 8;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    core::Stats st;
+    const auto got = run_one_fresh(m, bc, prompt, greedy, &st);
+    expect(got == ref_greedy && got.size() == 64, "BatchEngine SAM cold-start greedy output is bit-identical to baseline");
+    expect(st.lookup_steps > 0, "BatchEngine SAM triggers immediately on cold start (no 1.0 vs 4.0 dead zone)");
+    expect(m.draft_calls.load() < 6, "BatchEngine SAM launch-skip avoids redundant neural draft calls on long copied spans");
+    expect(m.verify_calls.load() < 25, "BatchEngine SAM + DSpark greatly reduces verify steps on copied code/RAG prompt");
+  }
+
+  // Sampled (temperature > 0) lossless verification parity
+  core::SamplingParams sampled;
+  sampled.temperature = 0.75f;
+  sampled.has_seed = true;
+  sampled.seed = 424242;
+  sampled.max_tokens = 48;
+  std::vector<int32_t> ref_sampled;
+  {
+    SpecFakeModel m(2);
+    m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    ref_sampled = run_one_fresh(m, bc, prompt, sampled);
+  }
+  {
+    SpecFakeModel m(2);
+    m.neural_enabled = true;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    const auto got = run_one_fresh(m, bc, prompt, sampled);
+    expect(got == ref_sampled && got.size() == 48,
+           "BatchEngine SAM preserves exact lossless rejection-sampling parity (temperature=0.75, fixed seed)");
+  }
+}
+
+void test_batch_sam_per_slot_mixed_batch() {
+  // 2 copying prompts (>= 500 tokens) + 2 novel prompts (< 500 tokens, hash-only, zero SAM match)
+  const auto p_copy1 = make_copy_prompt(10, 560);
+  const auto p_copy2 = make_copy_prompt(20, 580);
+  const auto p_hash1 = make_copy_prompt(30, 120);
+  const auto p_hash2 = make_copy_prompt(40, 140);
+  const std::vector<std::vector<int32_t>> prompts = {p_copy1, p_hash1, p_copy2, p_hash2};
+
+  core::SamplingParams greedy;
+  greedy.temperature = 0.0f;
+  greedy.max_tokens = 40;
+
+  // Solo unspeculated references
+  std::vector<std::vector<int32_t>> refs(4);
+  for (size_t i = 0; i < 4; ++i) {
+    SpecFakeModel m(1);
+    m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    refs[i] = run_one_fresh(m, bc, prompts[i], greedy);
+  }
+
+  // Run all 4 concurrently in B=4 batch
+  SpecFakeModel m(4);
+  m.neural_enabled = true;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.lookup = 3;
+  core::BatchEngine eng(m, bc);
+  Collect col;
+  eng.start(&col);
+  for (int i = 0; i < 4; ++i) eng.submit(static_cast<uint64_t>(i + 1), prompts[static_cast<size_t>(i)], greedy);
+  const bool done = col.wait_finished(4);
+  const auto st = eng.stats();
+  eng.stop();
+  bool all_exact = done;
+  for (int i = 0; i < 4 && all_exact; ++i) all_exact &= (col.toks[static_cast<uint64_t>(i + 1)] == refs[static_cast<size_t>(i)]);
+  expect(all_exact, "BatchEngine B=4 mixed batch (2 copying + 2 novel) outputs match solo references bit-for-bit");
+  expect(st.lookup_steps > 0 && m.draft_calls.load() > 0,
+         "BatchEngine per-slot SAM serves copying slots without blocking neural drafting on novel slots");
+}
+
+void test_batch_sam_hybrid_propose_after_and_branch() {
+  // Prompt whose last 4 tokens match prompt[28..31] (match_len = 4 < 16 -> no launch skip, neural runs!)
+  // Neural drafter proposes 3 high-confidence tokens = prompt[32..34] -> virtual tail match = 7 >= 6
+  // -> propose_after appends prompt[35..39] in the SAME verify window!
+  std::vector<int32_t> prompt(540);
+  uint64_t h = kSeed ^ 0xabcdef1234ull;
+  for (size_t i = 0; i < prompt.size(); ++i) {
+    h = mix_h(h, static_cast<int32_t>(i + 7));
+    prompt[i] = 1 + static_cast<int32_t>(h % 1800);
+  }
+  for (size_t k = 0; k < 4; ++k) prompt[prompt.size() - 4 + k] = prompt[28 + k];
+
+  core::SamplingParams greedy;
+  greedy.temperature = 0.0f;
+  greedy.max_tokens = 32;
+
+  std::vector<int32_t> ref;
+  {
+    SpecFakeModel m(1);
+    m.neural_enabled = false;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    ref = run_one_fresh(m, bc, prompt, greedy);
+  }
+
+  // Case 1: High-confidence neural draft (depth capped at 3) extended by SAM propose_after -> > 4.5 tokens/step
+  {
+    SpecFakeModel m(1);
+    m.neural_enabled = true;
+    m.max_draft = 8;
+    m.neural_depth_cap = 3;
+    m.neural_conf = 0.85f;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    const auto got = run_one_fresh(m, bc, prompt, greedy);
+    const double avg_tau = m.verify_calls.load() > 0 ? 32.0 / static_cast<double>(m.verify_calls.load()) : 0.0;
+    expect(got == ref, "BatchEngine hybrid propose_after produces bit-identical output");
+    expect(avg_tau > 4.5, "BatchEngine hybrid propose_after extends 3-token neural draft beyond neural cap (tau > 4.5)");
+  }
+
+  // Case 2: Neural drafter predicts wrong token while SAM has a short 4-token match (below replacement threshold,
+  // so neural runs) -> BatchEngine injects a SAM sibling branch in the verify tree and target accepts SAM branch!
+  {
+    // Keep 4-token suffix match (neural runs as primary, SAM disagrees at index 0 -> injected as sibling leaf!)
+    auto prompt_br = prompt;
+    std::vector<int32_t> ref_br;
+    {
+      SpecFakeModel m(1);
+      m.neural_enabled = false;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      ref_br = run_one_fresh(m, bc, prompt_br, greedy);
+    }
+
+    SpecFakeModel m(1);
+    m.neural_enabled = true;
+    m.allow_sam_branch = true;
+    m.max_draft = 6;
+    m.neural_depth_cap = 4;
+    m.neural_wrong = true;  // neural branch is wrong at index 0, SAM branch is exact!
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 3;
+    const auto got = run_one_fresh(m, bc, prompt_br, greedy);
+    expect(got == ref_br, "BatchEngine hybrid SAM sibling tree branch maintains exact lossless output");
+    expect(m.tree_verify_calls.load() > 0, "BatchEngine injects SAM sibling branch into verify tree when neural disagrees");
+  }
+}
+
+// =====================================================================================================================
+// Part C: DeepSeek-V4.1 Prefix Caching (Ds41KvPool + RamPrefixArchive + StepAdapter + prefix_anchor)
+// =====================================================================================================================
+
+void test_ds41_kv_pool_unit() {
+  // Full TP pool (both r2 and r1)
+  d::Ds41KvPool pool(4, 1024, /*shared=*/true, /*has_r2=*/true, /*has_r1=*/true);
+  expect(pool.pool_tokens() == 4 * 1024 && pool.free_tokens() == 4 * 1024, "Ds41KvPool initial capacity matches 4 * 1024");
+  expect(pool.reserve(0, 384), "Ds41KvPool reserves 384 tokens on slot 0");
+  expect(pool.held_tokens(0) == 384 && pool.free_tokens() == 4 * 1024 - 384, "Ds41KvPool tracks held & free tokens");
+
+  // CoW share [0, 256) from slot 0 into slot 1: ZERO extra physical pages consumed!
+  const int64_t free_before = pool.free_tokens();
+  expect(pool.share(1, 0, 256), "Ds41KvPool CoW share [0, 256) from slot 0 to slot 1 succeeds");
+  expect(pool.free_tokens() == free_before, "Ds41KvPool CoW share consumes zero extra physical pages");
+  expect(pool.page_r2(1, 0) == pool.page_r2(0, 0) && pool.page_r2(1, 1) == pool.page_r2(0, 1),
+         "Ds41KvPool CoW share maps identical ratio-2 physical pages");
+  expect(pool.page_r1(1, 0) == pool.page_r1(0, 0) && pool.page_r1(1, 3) == pool.page_r1(0, 3),
+         "Ds41KvPool CoW share maps identical ratio-1 physical pages");
+
+  // Unsharing logical page 1 on slot 1 allocates a new private page without mutating slot 0
+  const int32_t old_p = pool.page_r2(1, 1);
+  const auto copies = pool.unshare_r2(1, 1);
+  expect(copies.size() == 1 && copies[0].first == old_p && copies[0].second == pool.page_r2(1, 1),
+         "Ds41KvPool unshare_r2 returns exact (old_phys, new_phys) copy pair");
+  expect(pool.page_r2(1, 1) != old_p && pool.page_r2(0, 1) == old_p,
+         "Ds41KvPool unshare_r2 gives slot 1 a private page while slot 0 keeps original");
+
+  pool.release(0);
+  pool.release(1);
+  expect(pool.free_tokens() == 4 * 1024, "Ds41KvPool releasing shared slots restores 100% free pages");
+
+  // PP2 Stage 0 (r2-only) and Stage 1 (r1-only)
+  d::Ds41KvPool pp_s0(2, 512, true, true, false);
+  d::Ds41KvPool pp_s1(2, 512, true, false, true);
+  expect(pp_s0.reserve(0, 256) && pp_s0.share(1, 0, 256) && pp_s0.page_r2(1, 1) == pp_s0.page_r2(0, 1),
+         "Ds41KvPool PP2 Stage 0 (ratio-2 only) supports reserve and CoW share");
+  expect(pp_s1.reserve(0, 256) && pp_s1.share(1, 0, 256) && pp_s1.page_r1(1, 3) == pp_s1.page_r1(0, 3),
+         "Ds41KvPool PP2 Stage 1 (ratio-1 only) supports reserve and CoW share");
+}
+
+// Host fake of deepseek41::Model with full prefix-cache contract (Ds41KvPool + SnapRec + RamPrefixArchive)
+// wired directly into real deepseek41::StepAdapter<FakePrefixDs41Model> + BatchEngine.
+struct FakeDs41Config {
+  int64_t vocab = kVocab;
+};
+
+struct FakePrefixDs41Model {
+  static constexpr int kSlots = 2;
+  static constexpr int64_t kCap = 2048;
+  static constexpr int kRowsCap = 64;
+
+  struct SnapRec {
+    bool used = false;
+    int64_t pos = 0;
+    uint64_t h = kSeed;
+    std::vector<int32_t> seq;
+  };
+  struct RamPayload {
+    int64_t pos = 0;
+    uint64_t h = kSeed;
+    std::vector<int32_t> seq;
+  };
+
+  FakeDs41Config cfg;
+  d::Ds41KvPool pool{kSlots, kCap, /*shared=*/true, /*has_r2=*/true, /*has_r1=*/true};
+  d::RamPrefixArchive<RamPayload> ram{8, 16ull << 20};
+  std::vector<SnapRec> snaps;
+  int snap_cap = 16;
+
+  int64_t pos[kSlots] = {};
+  uint64_t h[kSlots] = {};
+  std::vector<int32_t> seq[kSlots];
+  bool begun[kSlots] = {};
+  std::vector<int32_t> last_picks;
+
+  int total_prefill_rows = 0;
+  int snap_saves = 0, snap_restores = 0, snap_forks = 0;
+  int ram_saves = 0, ram_restores = 0;
+  int errors = 0;
+
+  int slots() const { return kSlots; }
+  int64_t capacity() const { return kCap; }
+  const FakeDs41Config &config() const { return cfg; }
+  int step_rows_cap() const { return kRowsCap; }
+
+  void begin_sequence(int slot) {
+    pos[slot] = 0;
+    h[slot] = kSeed;
+    seq[slot].clear();
+    begun[slot] = true;
+  }
+
+  void step(const int32_t *t, int rows, int slot) {
+    if (slot < 0 || slot >= kSlots || !begun[slot] || rows < 1 || rows > kRowsCap || pos[slot] + rows > kCap) ++errors;
+    if (pool.held_tokens(slot) < pos[slot] + rows) ++errors;  // verify KvPages reservation invariant!
+    total_prefill_rows += rows;
+    last_picks.assign(static_cast<size_t>(rows), 0);
+    for (int r = 0; r < rows; ++r) {
+      seq[slot].push_back(t[r]);
+      h[slot] = mix_h(h[slot], t[r]);
+      last_picks[static_cast<size_t>(r)] = pick_from(h[slot]);
+    }
+    pos[slot] += rows;
+  }
+
+  void step_slots(const int *slot, const int32_t *t, int n) {
+    last_picks.assign(static_cast<size_t>(n), 0);
+    for (int r = 0; r < n; ++r) {
+      const int sl = slot[r];
+      if (sl < 0 || sl >= kSlots || !begun[sl] || pos[sl] + 1 > kCap || pool.held_tokens(sl) < pos[sl] + 1) ++errors;
+      seq[sl].push_back(t[r]);
+      h[sl] = mix_h(h[sl], t[r]);
+      last_picks[static_cast<size_t>(r)] = pick_from(h[sl]);
+      ++pos[sl];
+    }
+  }
+
+  std::vector<int32_t> tokens(int rows) {
+    return std::vector<int32_t>(last_picks.begin(), last_picks.begin() + rows);
+  }
+
+  void logits(int rows, std::vector<float> &out) {
+    out.assign(static_cast<size_t>(rows) * kVocab, 0.0f);
+    for (int r = 0; r < rows; ++r) out[static_cast<size_t>(r) * kVocab + last_picks[static_cast<size_t>(r)]] = kTopLogit;
+  }
+
+  // Prefix-cache KvPages + snapshots + RAM archive contract (identical to deepseek41::Model)
+  int64_t kv_pool_tokens() const { return pool.pool_tokens(); }
+  int64_t kv_free_tokens() const { return pool.free_tokens(); }
+  bool kv_reserve(int slot, int64_t tokens) { return pool.reserve(slot, tokens); }
+  void kv_release(int slot) { pool.release(slot); }
+  void kv_trim(int slot, int64_t tokens) { pool.trim(slot, tokens); }
+  int64_t kv_held_tokens(int slot) const { return pool.held_tokens(slot); }
+  bool kv_fork_shares() const { return pool.shared(); }
+
+  int snap_capacity() const { return snap_cap; }
+  uint64_t snap_host_bytes() const { return 1024 * 1024; }
+  int snap_save(int slot) {
+    int id = -1;
+    for (size_t i = 0; i < snaps.size() && id < 0; ++i)
+      if (!snaps[i].used) id = static_cast<int>(i);
+    if (id < 0) {
+      if (static_cast<int>(snaps.size()) >= snap_cap) return -1;
+      snaps.emplace_back();
+      id = static_cast<int>(snaps.size()) - 1;
+    }
+    auto &rec = snaps[static_cast<size_t>(id)];
+    rec.used = true;
+    rec.pos = pos[slot];
+    rec.h = h[slot];
+    rec.seq = seq[slot];
+    ++snap_saves;
+    return id;
+  }
+  void snap_free(int id) { snaps[static_cast<size_t>(id)].used = false; }
+  void snap_restore(int slot, int id) {
+    const auto &rec = snaps[static_cast<size_t>(id)];
+    pos[slot] = rec.pos;
+    h[slot] = rec.h;
+    seq[slot] = rec.seq;
+    begun[slot] = true;
+    ++snap_restores;
+  }
+  void snap_fork(int dst, int src, int id) {
+    const auto &rec = snaps[static_cast<size_t>(id)];
+    if (!pool.share(dst, src, rec.pos)) throw std::logic_error("FakePrefixDs41Model: CoW share failed");
+    pos[dst] = rec.pos;
+    h[dst] = rec.h;
+    seq[dst] = rec.seq;
+    begun[dst] = true;
+    ++snap_forks;
+  }
+  bool snap_live(int slot) const { return pos[slot] > 0; }
+  void resume_sequence(int slot) { begun[slot] = true; }
+
+  int ram_prefix_capacity() const { return ram.capacity(); }
+  bool ram_prefix_save(int slot, int64_t p, std::span<const int32_t> tokens) {
+    if (p <= 0 || p % d::kPrefixAlign != 0 || p > pos[slot] || static_cast<int64_t>(tokens.size()) != p) return false;
+    uint64_t hh = kSeed;
+    for (int32_t t : tokens) hh = mix_h(hh, t);
+    // Verify consistency with slot's actual prefix history!
+    if (!std::equal(tokens.begin(), tokens.end(), seq[slot].begin())) {
+      ++errors;
+      return false;
+    }
+    RamPayload pay{p, hh, std::vector<int32_t>(tokens.begin(), tokens.end())};
+    if (ram.save(tokens, std::move(pay), tokens.size() * 64)) {
+      ++ram_saves;
+      return true;
+    }
+    return false;
+  }
+  int ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &out_pos) const {
+    return ram.find(tokens, min_tokens, d::kPrefixAlign, out_pos);
+  }
+  void ram_prefix_restore(int dst, int entry_id) {
+    const auto *e = ram.get(entry_id);
+    if (!e) throw std::logic_error("FakePrefixDs41Model: missing RAM entry");
+    if (pool.held_tokens(dst) < e->payload.pos) ++errors;
+    pos[dst] = e->payload.pos;
+    h[dst] = e->payload.h;
+    seq[dst] = e->payload.seq;
+    begun[dst] = true;
+    ++ram_restores;
+  }
+};
+
+std::vector<int32_t> hash_reference(const std::vector<int32_t> &prompt, int n) {
+  uint64_t hh = kSeed;
+  for (int32_t t : prompt) hh = mix_h(hh, t);
+  std::vector<int32_t> out;
+  for (int i = 0; i < n; ++i) {
+    out.push_back(pick_from(hh));
+    hh = mix_h(hh, out.back());
+  }
+  return out;
+}
+
+void test_ds41_prefix_cache_end_to_end() {
+  FakePrefixDs41Model fm;
+  d::StepAdapter<FakePrefixDs41Model> adapter(fm, 512, {}, 128);
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefix_cache = true;
+  bc.prefix_min_tokens = 128;
+  bc.prefix_mark_min = 128;
+  bc.prefix_fork_unshared = true;
+  bc.prefix_share = false;
+  core::BatchEngine eng(adapter, bc);
+  Collect col;
+  eng.start(&col);
+
+  uint64_t next_id = 1;
+  size_t done_target = 0;
+  auto submit_and_wait = [&](const std::vector<int32_t> &p, const core::SamplingParams &sp) {
+    const uint64_t id = next_id++;
+    ++done_target;
+    eng.submit(id, p, sp);
+    col.wait_finished(done_target);
+    return col.toks[id];
+  };
+
+  // Build system prompt A (384 tokens) + suffixes
+  std::vector<int32_t> sys_a(384);
+  for (size_t i = 0; i < sys_a.size(); ++i) sys_a[i] = 10 + static_cast<int32_t>((i * 17) % 900);
+  auto make_prompt = [](const std::vector<int32_t> &prefix, int tag, size_t suf_len) {
+    std::vector<int32_t> p = prefix;
+    for (size_t i = 0; i < suf_len; ++i) p.push_back(1000 + tag * 50 + static_cast<int32_t>(i));
+    return p;
+  };
+
+  core::SamplingParams sp;
+  sp.temperature = 0.0f;
+  sp.max_tokens = 12;
+  sp.prefix_mark = 384;
+
+  // 1. Cold Turn 1: sys_a (384) + suffix1 (140) = 524 tokens
+  const auto p1 = make_prompt(sys_a, 1, 140);
+  const auto out1 = submit_and_wait(p1, sp);
+  expect(out1 == hash_reference(p1, 12), "DS41 prefix cache Turn 1 cold output matches exact reference");
+  expect(fm.snap_saves > 0, "DS41 prefix cache captures aligned snapshot at 384-token mark");
+
+  // 2. Turn 2 hit (in-place): sys_a (384) + suffix2 (140) = 524 tokens -> should prefill ONLY 140 tokens!
+  const int pf_before_t2 = fm.total_prefill_rows;
+  const auto p2 = make_prompt(sys_a, 2, 140);
+  const auto out2 = submit_and_wait(p2, sp);
+  const int pf_t2 = fm.total_prefill_rows - pf_before_t2;
+  expect(out2 == hash_reference(p2, 12), "DS41 prefix cache Turn 2 hit output is bit-identical to cold reference");
+  expect(pf_t2 == 140, "DS41 prefix cache Turn 2 skips all 384 cached tokens (zero re-prefill)");
+
+  // 3. Concurrent CoW fork: two requests sharing sys_a submitted together
+  const int forks_before = fm.snap_forks;
+  const auto p3a = make_prompt(sys_a, 3, 140);
+  const auto p3b = make_prompt(sys_a, 4, 140);
+  {
+    const uint64_t id_a = next_id++;
+    const uint64_t id_b = next_id++;
+    done_target += 2;
+    eng.submit(id_a, p3a, sp);
+    eng.submit(id_b, p3b, sp);
+    const bool ok = col.wait_finished(done_target);
+    expect(ok && col.toks[id_a] == hash_reference(p3a, 12) && col.toks[id_b] == hash_reference(p3b, 12),
+           "DS41 prefix cache concurrent CoW fork outputs match exact reference");
+    expect(fm.snap_forks > forks_before, "DS41 prefix cache forks shared CoW KvPages for concurrent requests");
+  }
+
+  // 4. Evict sys_a from both VRAM slots using two unrelated prompts B and C -> triggers RAM archival!
+  std::vector<int32_t> sys_b(384), sys_c(384);
+  for (size_t i = 0; i < 384; ++i) {
+    sys_b[i] = 200 + static_cast<int32_t>((i * 23) % 700);
+    sys_c[i] = 300 + static_cast<int32_t>((i * 29) % 700);
+  }
+  const auto pb = make_prompt(sys_b, 5, 140);
+  const auto pc = make_prompt(sys_c, 6, 140);
+  {
+    const uint64_t id_b = next_id++;
+    const uint64_t id_c = next_id++;
+    done_target += 2;
+    eng.submit(id_b, pb, sp);
+    eng.submit(id_c, pc, sp);
+    const bool ok = col.wait_finished(done_target);
+    expect(ok && col.toks[id_b] == hash_reference(pb, 12) && col.toks[id_c] == hash_reference(pc, 12),
+           "DS41 prefix cache diverging prompts (miss + eviction) match exact reference");
+  }
+  expect(fm.ram_saves > 0, "DS41 prefix cache archives evicted VRAM prefix to host-RAM store");
+
+  // 5. Re-submit sys_a + suffix7 -> VRAM holds B and C, so sys_a reloads from host-RAM archive with zero re-prefill!
+  const int pf_before_ram = fm.total_prefill_rows;
+  const int ram_rest_before = fm.ram_restores;
+  const auto p_ram = make_prompt(sys_a, 7, 140);
+  const auto out_ram = submit_and_wait(p_ram, sp);
+  const int pf_ram = fm.total_prefill_rows - pf_before_ram;
+  eng.stop();
+  expect(out_ram == hash_reference(p_ram, 12), "DS41 host-RAM archive restore produces bit-identical output");
+  expect(fm.ram_restores > ram_rest_before && pf_ram == 140,
+         "DS41 host-RAM archive restores evicted 384-token prefix with zero re-prefill");
+  expect(fm.errors == 0, "DS41 prefix cache end-to-end invariant check reports zero errors");
+}
+
+void test_prefix_anchor_bpe_respell() {
+  // Synthetic byte-level BPE codec:
+  //   - normal ASCII bytes encode as their byte id (1..127)
+  //   - boundary pair "_s" merges into token 300 (simulating BPE boundary merge across prefix/suffix!)
+  //   - special token "<|end|>" encodes as token 400 (is_special == true)
+  core::PrefixAnchorCodec codec;
+  codec.decode_piece = [](int32_t id, std::string &out) {
+    if (id == 300) out += "_s";
+    else if (id == 400) out += "<|end|>";
+    else if (id > 0 && id < 128) out.push_back(static_cast<char>(id));
+  };
+  codec.encode = [](std::string_view sv) {
+    std::vector<int32_t> ids;
+    for (size_t i = 0; i < sv.size();) {
+      if (sv.substr(i, 7) == "<|end|>") {
+        ids.push_back(400);
+        i += 7;
+      } else if (i + 1 < sv.size() && sv[i] == '_' && sv[i + 1] == 's') {
+        ids.push_back(300);
+        i += 2;
+      } else {
+        ids.push_back(static_cast<unsigned char>(sv[i]));
+        ++i;
+      }
+    }
+    return ids;
+  };
+  codec.is_special = [](int32_t id) { return id == 400; };
+
+  const std::string shared_prefix =
+      "system: you are a precise assistant working on module compute_helper_value_";
+  const std::string p1_text = shared_prefix + "alpha()<|end|>";
+  const std::string p2_text = shared_prefix + "sum(x, y)<|end|>";  // '_' + 's' merges into token 300!
+
+  const auto p1_toks = codec.encode(p1_text);
+  const auto p2_toks = codec.encode(p2_text);
+  const size_t raw_lcp = core::detail::token_lcp(p1_toks, p2_toks);
+
+  core::PrefixAnchorCache cache(16);
+  cache.record(p1_text, p1_toks);
+
+  auto anchored = cache.respell(codec, p2_text, p2_toks, 16);
+  std::string roundtrip;
+  for (int32_t id : anchored.tokens) codec.decode_piece(id, roundtrip);
+
+  expect(anchored.respelled && anchored.anchored_tokens == shared_prefix.size() && anchored.anchored_tokens > raw_lcp,
+         "prefix_anchor respells boundary BPE merge to recover full cached prefix LCP");
+  expect(roundtrip == p2_text, "prefix_anchor respelled tokens decode byte-for-byte identically to prompt text");
+
+  // Safety: broken codec failing byte round-trip must be rejected cleanly
+  core::PrefixAnchorCodec broken = codec;
+  broken.encode = [](std::string_view) { return std::vector<int32_t>{'X', 'Y', 'Z'}; };
+  auto rejected = cache.respell(broken, p2_text, p2_toks, 16);
+  expect(!rejected.respelled && rejected.tokens == p2_toks,
+         "prefix_anchor rejects respelling when byte round-trip verification fails");
+}
+
+// =====================================================================================================================
+// Part D: Mixed-Load ITL Guard (Fixing 2,048-to-4,095 PP2 Stall + 50% Decode Floor + GapWarnings)
+// =====================================================================================================================
+
+struct ItlFakeModel final : core::StepModel {
+  int num_slots = 2;
+  int64_t cap = 8192;
+  int chunk_rows = 4096;
+  int align_rows = 2048;      // exact PP2 snap_align that caused the 2,048..4,095 stall
+  double ms_per_1024_pf = 8.0;
+  double ms_per_decode = 2.0;
+
+  uint64_t h[2] = {};
+  bool decoding[2] = {};      // true once slot has finished prefill and emitted >= 1 decode step
+  int32_t last_pf_pick = 1;
+  std::vector<int32_t> last_picks;
+
+  std::mutex rec_mu;
+  std::vector<int> idle_pf_calls;
+  std::vector<int> mixed_pf_calls;
+  int decode_calls_during_pf = 0;
+  bool any_pf_in_progress = false;
+
+  int64_t vocab() const override { return kVocab; }
+  int64_t capacity() const override { return cap; }
+  int slots() const override { return num_slots; }
+  int max_rows() const override { return num_slots; }
+  int prefill_chunk() const override { return chunk_rows; }
+  int snap_align() const override { return align_rows; }
+
+  void begin(int slot) override {
+    h[slot] = kSeed;
+    decoding[slot] = false;
+  }
+
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
+    (void)next;
+    const bool other_decoding = decoding[1 - slot];
+    {
+      std::lock_guard<std::mutex> lk(rec_mu);
+      if (other_decoding) {
+        mixed_pf_calls.push_back(n);
+        any_pf_in_progress = true;
+      } else {
+        idle_pf_calls.push_back(n);
+      }
+    }
+    const double sleep_ms = ms_per_1024_pf * (static_cast<double>(n) / 1024.0);
+    if (sleep_ms > 0.2)
+      std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(sleep_ms * 1000.0)));
+    for (int i = 0; i < n; ++i) h[slot] = mix_h(h[slot], tokens[i]);
+    last_pf_pick = pick_from(h[slot]);
+  }
+
+  int32_t prefill_pick() override { return last_pf_pick; }
+  void prefill_logits(std::vector<float> &row) override {
+    row.assign(kVocab, 0.0f);
+    row[static_cast<size_t>(last_pf_pick)] = kTopLogit;
+  }
+
+  void step(const std::vector<int> &slots_in, const int32_t *tokens) override {
+    if (ms_per_decode > 0.2)
+      std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(ms_per_decode * 1000.0)));
+    std::lock_guard<std::mutex> lk(rec_mu);
+    last_picks.assign(slots_in.size(), 0);
+    for (size_t i = 0; i < slots_in.size(); ++i) {
+      const int sl = slots_in[i];
+      decoding[sl] = true;
+      if (any_pf_in_progress) ++decode_calls_during_pf;
+      h[sl] = mix_h(h[sl], tokens[i]);
+      last_picks[i] = pick_from(h[sl]);
+    }
+  }
+
+  void picks(int rows, int32_t *out) override {
+    for (int r = 0; r < rows; ++r) out[r] = last_picks[static_cast<size_t>(r)];
+  }
+
+  void logits(int rows, std::vector<float> &out) override {
+    out.assign(static_cast<size_t>(rows) * kVocab, 0.0f);
+    for (int r = 0; r < rows; ++r)
+      out[static_cast<size_t>(r) * kVocab + static_cast<size_t>(last_picks[static_cast<size_t>(r)])] = kTopLogit;
+  }
+};
+
+void test_mixed_load_itl_guard() {
+  ItlFakeModel fm;
+  fm.ms_per_1024_pf = 16.0;
+  fm.ms_per_decode = 1.0;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefill_stall_ms = 50;
+  bc.itl_guard = true;
+  bc.prefill_share = 0.50;
+  bc.itl_max_prefill_rows = 1024;
+  bc.itl_gap_warn_ms = 12.0;
+
+  // Build prompts: a short active-decode prompt and a 3,297-token prompt (exact 2,048..4,095 PP2 stall regime!)
+  std::vector<int32_t> p_long(3297);
+  for (size_t i = 0; i < p_long.size(); ++i) p_long[i] = 1 + static_cast<int32_t>((i * 31) % 1500);
+  std::vector<int32_t> p_dec(64);
+  for (size_t i = 0; i < p_dec.size(); ++i) p_dec[i] = 1 + static_cast<int32_t>((i * 13) % 1500);
+
+  // Step 1 (Idle): 3,297-token prompt runs unthrottled in one single call when nothing decodes
+  {
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 4;
+    const auto out = run_one_fresh(fm, bc, p_long, sp);
+    expect(out == hash_reference(p_long, 4), "ITL guard idle 3,297-token prefill matches exact reference");
+    expect(fm.idle_pf_calls.size() == 1 && fm.idle_pf_calls[0] == 3297,
+           "ITL guard keeps full unthrottled 3,297-row prefill when no decode stream is active");
+  }
+
+  // Step 2 (Mixed load): start active decode stream, wait for first decode token, then inject 3,297-token prompt!
+  {
+    core::BatchEngine eng(fm, bc);
+    Collect col;
+    eng.start(&col);
+    core::SamplingParams sp_dec;
+    sp_dec.temperature = 0.0f;
+    sp_dec.max_tokens = 36;
+    eng.submit(1, p_dec, sp_dec);
+    const bool started = col.wait_tokens(1, 3);
+    expect(started, "ITL guard active decode stream started before mixed prefill arrives");
+
+    core::SamplingParams sp_long;
+    sp_long.temperature = 0.0f;
+    sp_long.max_tokens = 4;
+    eng.submit(2, p_long, sp_long);
+    const bool done = col.wait_finished(2, 20.0);
+
+    int max_mixed_pf = 0;
+    for (int r : fm.mixed_pf_calls) max_mixed_pf = std::max(max_mixed_pf, r);
+    const auto itl = eng.itl_stats();
+    eng.stop();
+    std::printf("  [ITL] mixed_pf_calls=%zu max_mixed_pf=%d pf_clamped=%llu pf_holds=%llu dec_interleaved=%d max_gap=%.1f ms\n",
+                fm.mixed_pf_calls.size(), max_mixed_pf,
+                static_cast<unsigned long long>(itl.pf_clamped_calls),
+                static_cast<unsigned long long>(itl.pf_holds),
+                fm.decode_calls_during_pf, itl.max_gap_ms);
+
+    expect(done && col.toks[1] == hash_reference(p_dec, 36) && col.toks[2] == hash_reference(p_long, 4),
+           "ITL guard mixed-load decode and 3,297-token prefill produce exact reference outputs");
+    expect(!fm.mixed_pf_calls.empty() && max_mixed_pf <= 1024,
+           "ITL guard clamps mixed-load prefill calls <= 1,024 rows (eliminates 2,048..4,095 PP2 stall)");
+    expect(itl.pf_clamped_calls > 0 && itl.pf_holds > 0,
+           "ITL guard enforces 50% decode share credit holds and records clamped prefill slices");
+    expect(fm.decode_calls_during_pf >= 3,
+           "ITL guard interleaves decode steps smoothly while long prefill runs");
+  }
+
+  // Step 3: GapWarnings attribution when a prefill slice exceeds itl_gap_warn_ms
+  {
+    ItlFakeModel slow_fm;
+    slow_fm.ms_per_1024_pf = 24.0;  // 1024 rows -> 24 ms > 10 ms warning threshold
+    slow_fm.ms_per_decode = 1.0;
+    core::BatchConfig bc2 = bc;
+    bc2.itl_gap_warn_ms = 10.0;
+    core::BatchEngine eng2(slow_fm, bc2);
+    Collect col;
+    eng2.start(&col);
+
+    core::SamplingParams sp_dec;
+    sp_dec.temperature = 0.0f;
+    sp_dec.max_tokens = 12;
+    eng2.submit(1, p_dec, sp_dec);
+    col.wait_tokens(1, 2);
+
+    core::SamplingParams sp_long;
+    sp_long.temperature = 0.0f;
+    sp_long.max_tokens = 2;
+    eng2.submit(2, p_long, sp_long);
+    col.wait_finished(2, 20.0);
+
+    const auto itl2 = eng2.itl_stats();
+    eng2.stop();
+    expect(itl2.warn_prefill > 0 && itl2.max_gap_ms >= 10.0,
+           "ITL guard GapWarnings attributes long inter-token decode gap to prefill");
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_sam_dual_order_8way_and_cursor();
+  test_sam_propose_after_and_series();
+  test_sam_launch_skip_and_cold_start();
+  test_sam_16k_latency_benchmark();
+  test_batch_sam_cold_start_and_parity();
+  test_batch_sam_per_slot_mixed_batch();
+  test_batch_sam_hybrid_propose_after_and_branch();
+  test_ds41_kv_pool_unit();
+  test_ds41_prefix_cache_end_to_end();
+  test_prefix_anchor_bpe_respell();
+  test_mixed_load_itl_guard();
+
+  std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}

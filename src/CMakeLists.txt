@@ -47,7 +47,7 @@ add_library(xenithium_text STATIC
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
-add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
+add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/suffix_drafter.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
             server/placeholder_literals.cpp server/responses.cpp server/request_timings.cpp  # /v1/responses + per-request timings
             server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp)  # the console's /xenithium/v1 endpoints
 xenithium_host(xenithium_serve)

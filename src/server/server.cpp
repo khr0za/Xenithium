@@ -34,6 +34,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/core/prefix_anchor.hpp"
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
@@ -597,6 +598,7 @@ struct Server::Impl final : core::EventSink {
   core::Histogram prepare_hist;  // loop thread only
 
   std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
+  core::PrefixAnchorCache prefix_anchors;  // byte-level BPE respelling for stable prefix-cache hits
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
     std::lock_guard<std::mutex> lk(spec_mu);
     if (!cvocab) {
@@ -1863,6 +1865,7 @@ struct Server::Impl final : core::EventSink {
 
     auto& prompt = p.prompt;
     auto& prompt_text = p.prompt_text;
+    std::string anchor_text;
     bool& thinking = p.thinking;
     bool& tools_on = p.tools_on;
     bool& no_tool_parse = p.no_tool_parse;
@@ -1954,6 +1957,15 @@ struct Server::Impl final : core::EventSink {
         prompt.insert(prompt.end(), ids.begin(), ids.end());
         rendered += seg.text;
         data_segments |= !seg.special;
+      }
+      if (image_urls.empty() && video_urls.empty() && !data_segments && prompt.size() >= 64) {
+        core::PrefixAnchorCodec codec;
+        codec.decode_piece = [&](int32_t id, std::string& out) { tok.decode_piece(id, out, false); };
+        codec.encode = [&](std::string_view sv) { return tok.encode(sv); };
+        codec.is_special = [&](int32_t id) { return tok.is_special(id); };
+        if (auto anchored = prefix_anchors.respell(codec, rendered, prompt, 64); anchored.respelled)
+          prompt = std::move(anchored.tokens);
+        anchor_text = std::move(rendered);
       }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         std::vector<server::MediaHook::Tokens> imgs;
@@ -2098,6 +2110,15 @@ struct Server::Impl final : core::EventSink {
       if (pv->is_string()) {
         prompt = tok.encode(pv->str);
         prompt_text = pv->str;
+        if (prompt.size() >= 64) {
+          core::PrefixAnchorCodec codec;
+          codec.decode_piece = [&](int32_t id, std::string& out) { tok.decode_piece(id, out, false); };
+          codec.encode = [&](std::string_view sv) { return tok.encode(sv); };
+          codec.is_special = [&](int32_t id) { return tok.is_special(id); };
+          if (auto anchored = prefix_anchors.respell(codec, prompt_text, prompt, 64); anchored.respelled)
+            prompt = std::move(anchored.tokens);
+        }
+        anchor_text = prompt_text;
       } else if (pv->is_array() && !pv->arr.empty() && pv->arr[0].is_number()) {
         const int32_t vocab = tok.vocab_size();
         for (const Value& t : pv->arr) {
@@ -2125,6 +2146,8 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    if (!anchor_text.empty() && prompt.size() >= 64 && p.media.empty())
+      prefix_anchors.record(anchor_text, prompt, sp.prefix_mark > 0 ? static_cast<size_t>(sp.prefix_mark) : prompt.size());
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
