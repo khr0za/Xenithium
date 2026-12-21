@@ -2117,8 +2117,8 @@ void test_p9_resident_prefill_fast() {
   {
     constexpr size_t kMiB = 1048576u;
     constexpr int kCap = 32, kPairRows = 128, kHidden = 5120, kExperts = 384, kTopK = 6;
-    constexpr size_t kWireUnitTp8 = 34078720u;  // exact 32.50 MiB/fold on TP8 (inbox 0.5 + recv 24 + hold 8 MiB)
-    constexpr size_t kWireUnitTp4 = 524288u;    // TP4 intra-socket inbox only
+    constexpr size_t kWireUnitTp8 = 23592960u;  // exact 22.50 MiB/fold on TP8 (inbox 10 + recv 10 + hold 2.5 MiB)
+    constexpr size_t kWireUnitTp4 = 10485760u;  // exact 10.00 MiB/fold on TP4 (2-hop intra-socket inbox)
     ds::PrefillBatchSpec sp;
     sp.hq = 8;
     sp.has_engram = true;
@@ -2157,23 +2157,37 @@ void test_p9_resident_prefill_fast() {
     bool ok = true;
     const size_t full_slab = ds::plan_prefill_batch(1024, 1024, sp).total_bytes;
     ok &= full_slab == 112u * kMiB;
-    const size_t desired_ring = full_slab + 16u * kWireUnitTp8;  // 632 MiB
+    const size_t desired_ring = full_slab + 16u * kWireUnitTp8;  // 472 MiB
 
-    // Case 1A exact free headroom (~1,488 MiB): unrefined pass=4096 starved slab to 32/32; refined gives pass=2048,
-    // csa=1024, eng=1024, fold=20 (2,560 rows) inside the same VRAM!
+    // Case 1A free headroom (~1,488 MiB) at 22.50 MiB/fold: raw pass=4096 already has 589.7 MiB >= desired_ring (472 MiB),
+    // keeping pass=4096 with full 1024/1024 slab + fold=21 (2,688 rows).
     const size_t case1a_avail = 1488u * kMiB;
     const ds::ResidentPrompt raw1a =
         ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, case1a_avail, group_bytes, stream_bytes);
-    ok &= raw1a.rows == 4096 && raw1a.pass == 4096 && raw1a.wire_room < desired_ring;
+    ok &= raw1a.rows == 4096 && raw1a.pass == 4096 && raw1a.wire_room >= desired_ring;
     const ds::ResidentPrompt ref1a = ds::refine_resident_pass(raw1a, kCap, true, 0, desired_ring, stream_bytes);
     const ds::ResidentWireSlabPlan ws1a =
         ds::plan_resident_wire_and_slab(ref1a.rows, kCap, kPairRows, kWireUnitTp8, ref1a.wire_room, sp);
     const size_t fold1a = std::min<size_t>(32u, ws1a.wire_room / kWireUnitTp8);
     const size_t total1a = ref1a.group_bytes + ref1a.stream_bytes + fold1a * kWireUnitTp8 + ws1a.slab.total_bytes;
-    ok &= ref1a.rows == 4096 && ref1a.pass == 2048 && ws1a.slab.csa_rows == 1024 && ws1a.slab.eng_rows == 1024 &&
-          fold1a >= 20u && total1a <= case1a_avail;
+    ok &= ref1a.rows == 4096 && ref1a.pass == 4096 && ws1a.slab.csa_rows == 1024 && ws1a.slab.eng_rows == 1024 &&
+          fold1a == 21u && total1a <= case1a_avail;
 
-    // Tight TP8 multi-slot VRAM (1,165 MiB): steps pass to 1024, keeps 1024/1024 slab + fold >= 12.
+    // Mid-headroom TP8 VRAM (1,320 MiB): unrefined pass=4096 leaves 421.7 MiB < desired_ring (472 MiB);
+    // refined pass=2048 recovers full 1024/1024 slab + fold=22 (2,816 rows).
+    const size_t mid_avail = 1320u * kMiB;
+    const ds::ResidentPrompt raw_mid =
+        ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, mid_avail, group_bytes, stream_bytes);
+    ok &= raw_mid.rows == 4096 && raw_mid.pass == 4096 && raw_mid.wire_room < desired_ring;
+    const ds::ResidentPrompt ref_mid = ds::refine_resident_pass(raw_mid, kCap, true, 0, desired_ring, stream_bytes);
+    const ds::ResidentWireSlabPlan ws_mid =
+        ds::plan_resident_wire_and_slab(ref_mid.rows, kCap, kPairRows, kWireUnitTp8, ref_mid.wire_room, sp);
+    const size_t fold_mid = std::min<size_t>(32u, ws_mid.wire_room / kWireUnitTp8);
+    const size_t total_mid = ref_mid.group_bytes + ref_mid.stream_bytes + fold_mid * kWireUnitTp8 + ws_mid.slab.total_bytes;
+    ok &= ref_mid.rows == 4096 && ref_mid.pass == 2048 && ws_mid.slab.csa_rows == 1024 && ws_mid.slab.eng_rows == 1024 &&
+          fold_mid == 22u && total_mid <= mid_avail;
+
+    // Tight TP8 multi-slot VRAM (1,165 MiB): steps pass to 1024, keeps 1024/1024 slab + fold=19.
     const size_t tight_avail = 1165u * kMiB;
     const ds::ResidentPrompt raw_t =
         ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, tight_avail, group_bytes, stream_bytes);
@@ -2181,31 +2195,35 @@ void test_p9_resident_prefill_fast() {
     const ds::ResidentWireSlabPlan ws_t =
         ds::plan_resident_wire_and_slab(ref_t.rows, kCap, kPairRows, kWireUnitTp8, ref_t.wire_room, sp);
     ok &= ref_t.pass == 1024 && ws_t.slab.csa_rows == 1024 && ws_t.slab.eng_rows == 1024 &&
-          (ws_t.wire_room / kWireUnitTp8) >= 12u;
+          (ws_t.wire_room / kWireUnitTp8) == 19u;
 
-    // Very tight ring (160 MiB < 112 + 65 MiB): protects fold >= 2 (slab_cap = 95 MiB), fitting CSA 1024 (87.63 MiB)
+    // Very tight ring (140 MiB < 112 + 45 MiB): protects fold >= 2 (slab_cap = 95 MiB), fitting CSA 1024 (87.63 MiB)
     // and stepping Engram (112 MiB -> 56 MiB) cleanly to 512.
     const ds::ResidentWireSlabPlan ws_vt =
-        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 160u * kMiB, sp);
+        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 140u * kMiB, sp);
     ok &= ws_vt.slab.csa_rows == 1024 && ws_vt.slab.eng_rows == 512 && ws_vt.slab.total_bytes <= 95u * kMiB &&
           (ws_vt.wire_room / kWireUnitTp8) >= 2u;
 
-    // Tighter ring (130 MiB -> slab_cap = 65 MiB < 87.63 MiB): protects fold >= 2 while stepping both CSA and Engram to 512.
+    // Tighter ring (110 MiB -> slab_cap = 65 MiB < 87.63 MiB): protects fold >= 2 while stepping both CSA and Engram to 512.
     const ds::ResidentWireSlabPlan ws_vt512 =
-        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 130u * kMiB, sp);
+        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 110u * kMiB, sp);
     ok &= ws_vt512.slab.csa_rows == 512 && ws_vt512.slab.eng_rows == 512 && ws_vt512.slab.total_bytes <= 65u * kMiB &&
           (ws_vt512.wire_room / kWireUnitTp8) >= 2u;
 
-    // Ultra-tight ring (50 MiB < 2 * wire_unit): wire cannot fold, so slab receives full 50 MiB (CSA 512 = 43.81 MiB, Engram 256 = 28 MiB).
+    // Ultra-tight ring (44 MiB < 2 * 22.5 MiB wire_unit): wire cannot fold, so slab receives full 44 MiB (CSA 512 = 43.81 MiB, Engram 256 = 28 MiB).
     const ds::ResidentWireSlabPlan ws_ut =
-        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 50u * kMiB, sp);
-    ok &= ws_ut.slab.csa_rows == 512 && ws_ut.slab.eng_rows == 256 && ws_ut.slab.total_bytes <= 50u * kMiB;
+        ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 44u * kMiB, sp);
+    ok &= ws_ut.slab.csa_rows == 512 && ws_ut.slab.eng_rows == 256 && ws_ut.slab.total_bytes <= 44u * kMiB;
 
-    // Abundant VRAM (4 GiB free): refine_resident_pass keeps pass=4096 unchanged.
+    // Abundant VRAM (4 GiB free): refine_resident_pass keeps pass=4096 and 22.50 MiB/fold recovers fold=32 (4,096 rows single-pass wire).
     const ds::ResidentPrompt raw_big =
         ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, 4096u * kMiB, group_bytes, stream_bytes);
     const ds::ResidentPrompt ref_big = ds::refine_resident_pass(raw_big, kCap, true, 0, desired_ring, stream_bytes);
-    ok &= ref_big.pass == 4096 && ref_big.stream_bytes == raw_big.stream_bytes;
+    const ds::ResidentWireSlabPlan ws_big =
+        ds::plan_resident_wire_and_slab(ref_big.rows, kCap, kPairRows, kWireUnitTp8, ref_big.wire_room, sp);
+    const size_t fold_big = std::min<size_t>(32u, ws_big.wire_room / kWireUnitTp8);
+    ok &= ref_big.pass == 4096 && ref_big.stream_bytes == raw_big.stream_bytes &&
+          ws_big.slab.csa_rows == 1024 && ws_big.slab.eng_rows == 1024 && fold_big == 32u;
 
     // Explicit XEN_DS_PROMPT_STREAM_PASS limit must be respected verbatim.
     const ds::ResidentPrompt raw_lim =
@@ -2213,16 +2231,16 @@ void test_p9_resident_prefill_fast() {
     const ds::ResidentPrompt ref_lim = ds::refine_resident_pass(raw_lim, kCap, true, 512, desired_ring, stream_bytes);
     ok &= ref_lim.pass == 512 && ref_lim.wire_room == raw_lim.wire_room;
 
-    // PP2 x TP4 (group=1024, wire_unit=0.5 MiB): gets full 1024 slab + fold=8 (1,024 rows).
+    // PP2 x TP4 (group=1024, wire_unit=10 MiB): gets full 1024 slab + fold=8 (1,024 rows).
     ds::PrefillBatchSpec sp_pp2 = sp;
     sp_pp2.hq = 16;
     const ds::ResidentWireSlabPlan ws_pp2 =
         ds::plan_resident_wire_and_slab(1024, kCap, kPairRows, kWireUnitTp4, 256u * kMiB, sp_pp2);
     ok &= ws_pp2.slab.csa_rows == 1024 && ws_pp2.slab.eng_rows == 1024 &&
           std::min<size_t>(8u, ws_pp2.wire_room / kWireUnitTp4) == 8u;
-    expect(ok, "P9 resident pass refinement & wire/slab planner (pass=" + std::to_string(ref1a.pass) +
-                   " csa=" + std::to_string(ws1a.slab.csa_rows) + " eng=" + std::to_string(ws1a.slab.eng_rows) +
-                   " fold=" + std::to_string(fold1a) + " vt=" + std::to_string(ws_vt.slab.csa_rows) + "/" +
+    expect(ok, "P9/P11-C resident pass refinement & wire/slab planner (pass1a=" + std::to_string(ref1a.pass) +
+                   " fold1a=" + std::to_string(fold1a) + " mid_pass=" + std::to_string(ref_mid.pass) +
+                   " fold_big=" + std::to_string(fold_big) + " vt=" + std::to_string(ws_vt.slab.csa_rows) + "/" +
                    std::to_string(ws_vt.slab.eng_rows) + " vt512=" + std::to_string(ws_vt512.slab.csa_rows) + "/" +
                    std::to_string(ws_vt512.slab.eng_rows) + " ut=" + std::to_string(ws_ut.slab.csa_rows) + "/" +
                    std::to_string(ws_ut.slab.eng_rows) + ")");

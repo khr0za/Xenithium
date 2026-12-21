@@ -3071,13 +3071,14 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         auto &q = fab_.compute(c);
         auto &T = G.st[c];
         auto reduce = [&](int pass) {
-          const auto &wire = active_sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
+          auto wire = active_sum.fold > 1 ? G.wide[c] : cards_[c]->pw;
           const int width = active_sum.fold * H;
           float *src_base = T.yf + static_cast<size_t>(out0) * H;
           bf16 *dst_base = G.card[c].y + static_cast<size_t>(out0) * H;
           for (int i = 0; i < active_sum.calls; ++i) {
             const size_t off = static_cast<size_t>(active_sum.start(i)) * width;
             const int parity = active_sum.slot(pair_parity_, pass, i);
+            if (active_sum.fold > 1) wire.quad.dma.live_tokens = active_sum.call_tokens(i, active_out);
             k::pair_reduce(q, active_sum.start(i + 1) - active_sum.start(i), width, src_base + off, &wire, parity, dst_base + off);
           }
         };
