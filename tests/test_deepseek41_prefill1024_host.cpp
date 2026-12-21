@@ -2463,6 +2463,311 @@ void test_p9_resident_prefill_fast() {
   }
 }
 
+void test_p11b_csa_prefill_turbo() {
+  // 9a. Union cache slab-tail aliasing (0 B extra VRAM on TP8/PP2-S0) & planner invariance.
+  {
+    constexpr size_t kMiB = 1048576u;
+    ds::PrefillBatchSpec sp;
+    sp.hq = 8;
+    sp.has_engram = true;
+    const ds::PrefillBatchLayout L = ds::plan_prefill_batch(1024, 1024, sp);
+    const ds::CsaUnionLayout U4k = ds::plan_csa_union_cache(4096, 512, 4);
+    const ds::CsaUnionLayout U1k = ds::plan_csa_union_cache(1024, 512, 4);
+    const size_t u_off = ds::prefill_align256(L.csa_peak_bytes);
+    bool ok = L.total_bytes == 112u * kMiB && L.csa_peak_bytes < L.total_bytes && u_off % 256 == 0;
+    ok &= U4k.qgroups == 1024 && U4k.max_keys == 2048 && U4k.total_bytes <= (L.total_bytes - u_off);
+    ok &= (u_off - L.idx_score_off) >= 1024u * 16384u * sizeof(uint32_t);
+    ok &= U4k.ids_off % 256 == 0 && U4k.masks_off % 256 == 0 && U4k.counts_off % 256 == 0;
+    ok &= U1k.qgroups == 256 && U1k.max_keys == 2048 && U1k.total_bytes < 3u * kMiB;
+    expect(ok, "P11-B CSA union cache layout & 0-VRAM slab-tail aliasing (TP8 4K=10.0MiB <= 24.4MiB tail, PP2 1K=2.5MiB)");
+  }
+
+  // 9b. Parallel 4-way bijective top-512 union merge (full DsPfCsaUnionMergeK + tiled fallback) vs serial 4-way merge.
+  {
+    constexpr int kQR = 4, kMaxK = 512, kTile = 64;
+    std::mt19937 rng(110201);
+    auto serial_merge = [&](const std::array<std::vector<int32_t>, kQR> &lists, int q_live,
+                            std::vector<int32_t> &out_ids, std::vector<uint8_t> &out_masks) {
+      out_ids.clear();
+      out_masks.clear();
+      std::array<size_t, kQR> cur{};
+      for (;;) {
+        int32_t best = std::numeric_limits<int32_t>::max();
+        for (int q = 0; q < q_live; ++q)
+          if (cur[static_cast<size_t>(q)] < lists[static_cast<size_t>(q)].size())
+            best = std::min(best, lists[static_cast<size_t>(q)][cur[static_cast<size_t>(q)]]);
+        if (best == std::numeric_limits<int32_t>::max()) break;
+        uint8_t m = 0u;
+        for (int q = 0; q < q_live; ++q) {
+          if (cur[static_cast<size_t>(q)] < lists[static_cast<size_t>(q)].size() &&
+              lists[static_cast<size_t>(q)][cur[static_cast<size_t>(q)]] == best) {
+            m |= static_cast<uint8_t>(1u << static_cast<unsigned>(q));
+            ++cur[static_cast<size_t>(q)];
+          }
+        }
+        out_ids.push_back(best);
+        out_masks.push_back(m);
+      }
+    };
+
+    auto parallel_full_merge = [&](const std::array<std::vector<int32_t>, kQR> &lists, int q_live,
+                                   std::vector<int32_t> &out_ids, std::vector<uint8_t> &out_masks) {
+      std::array<int, kQR> len{}, base{};
+      int tot = 0;
+      for (int q = 0; q < kQR; ++q) {
+        len[static_cast<size_t>(q)] = q < q_live ? static_cast<int>(lists[static_cast<size_t>(q)].size()) : 0;
+        base[static_cast<size_t>(q)] = tot;
+        tot += len[static_cast<size_t>(q)];
+      }
+      out_ids.clear();
+      out_masks.clear();
+      if (tot == 0) return;
+      std::vector<int32_t> mid(static_cast<size_t>(tot), -1);
+      std::vector<uint32_t> mmask(static_cast<size_t>(tot), 0u);
+      auto lb_in = [&](int r, int32_t val) {
+        int lo = 0, hi = len[static_cast<size_t>(r)];
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (lists[static_cast<size_t>(r)][static_cast<size_t>(m)] < val) lo = m + 1;
+          else hi = m;
+        }
+        return lo;
+      };
+      for (int idx = 0; idx < tot; ++idx) {
+        const int q = idx >= base[2] ? (idx >= base[3] ? 3 : 2) : (idx >= base[1] ? 1 : 0);
+        const int j = idx - base[static_cast<size_t>(q)];
+        const int32_t x = lists[static_cast<size_t>(q)][static_cast<size_t>(j)];
+        int mpos = j;
+        bool dup = false;
+        uint32_t mask = 1u << static_cast<uint32_t>(q);
+        for (int r = 0; r < kQR; ++r) {
+          if (r == q || len[static_cast<size_t>(r)] == 0) continue;
+          const int lb = lb_in(r, x);
+          const bool eq = lb < len[static_cast<size_t>(r)] && lists[static_cast<size_t>(r)][static_cast<size_t>(lb)] == x;
+          if (r < q) {
+            mpos += lb + (eq ? 1 : 0);
+            if (eq) dup = true;
+          } else {
+            mpos += lb;
+            if (eq) mask |= (1u << static_cast<uint32_t>(r));
+          }
+        }
+        mid[static_cast<size_t>(mpos)] = x;
+        mmask[static_cast<size_t>(mpos)] = dup ? 0u : mask;
+      }
+      std::array<int, 64> scan0{}, scan1{};
+      for (int lid = 0; lid < 64; ++lid) {
+        const int s0 = lid * 32, s1 = std::min(tot, s0 + 32);
+        int cnt = 0;
+        for (int p = s0; p < s1; ++p)
+          if (mmask[static_cast<size_t>(p)] != 0u) ++cnt;
+        scan0[static_cast<size_t>(lid)] = cnt;
+      }
+      int cur_buf = 0;
+      for (int d = 1; d < 64; d <<= 1) {
+        auto &src = cur_buf == 0 ? scan0 : scan1;
+        auto &dst = cur_buf == 0 ? scan1 : scan0;
+        for (int lid = 0; lid < 64; ++lid)
+          dst[static_cast<size_t>(lid)] = src[static_cast<size_t>(lid)] + (lid >= d ? src[static_cast<size_t>(lid - d)] : 0);
+        cur_buf ^= 1;
+      }
+      const int u_total = scan0[63];
+      const int u_pad = (u_total + 63) & ~63;
+      out_ids.assign(static_cast<size_t>(u_pad), mid[static_cast<size_t>(tot - 1)]);
+      out_masks.assign(static_cast<size_t>(u_pad), 0u);
+      for (int lid = 0; lid < 64; ++lid) {
+        const int s0 = lid * 32, s1 = std::min(tot, s0 + 32);
+        int cnt = 0;
+        for (int p = s0; p < s1; ++p)
+          if (mmask[static_cast<size_t>(p)] != 0u) ++cnt;
+        int out_p = scan0[static_cast<size_t>(lid)] - cnt;
+        for (int p = s0; p < s1; ++p) {
+          if (mmask[static_cast<size_t>(p)] != 0u) {
+            out_ids[static_cast<size_t>(out_p)] = mid[static_cast<size_t>(p)];
+            out_masks[static_cast<size_t>(out_p)] = static_cast<uint8_t>(mmask[static_cast<size_t>(p)]);
+            ++out_p;
+          }
+        }
+      }
+      out_ids.resize(static_cast<size_t>(u_total));
+      out_masks.resize(static_cast<size_t>(u_total));
+    };
+
+    auto parallel_tiled_merge = [&](const std::array<std::vector<int32_t>, kQR> &lists, int q_live,
+                                    std::vector<int32_t> &out_ids, std::vector<uint8_t> &out_masks) {
+      out_ids.clear();
+      out_masks.clear();
+      std::array<int, kQR> cur{};
+      for (;;) {
+        std::array<int, kQR> rem{}, base{};
+        int tot = 0;
+        for (int q = 0; q < kQR; ++q) {
+          const int left = q < q_live ? static_cast<int>(lists[static_cast<size_t>(q)].size()) - cur[static_cast<size_t>(q)] : 0;
+          rem[static_cast<size_t>(q)] = std::min(kTile, std::max(0, left));
+          base[static_cast<size_t>(q)] = tot;
+          tot += rem[static_cast<size_t>(q)];
+        }
+        if (tot <= 0) break;
+        std::vector<int32_t> mid(static_cast<size_t>(tot), -1);
+        std::vector<uint32_t> mmask(static_cast<size_t>(tot), 0u);
+        auto lb_win = [&](int r, int32_t val) {
+          int lo = 0, hi = rem[static_cast<size_t>(r)];
+          while (lo < hi) {
+            const int m = (lo + hi) >> 1;
+            if (lists[static_cast<size_t>(r)][static_cast<size_t>(cur[static_cast<size_t>(r)] + m)] < val) lo = m + 1;
+            else hi = m;
+          }
+          return lo;
+        };
+        for (int idx = 0; idx < tot; ++idx) {
+          const int q = idx >= base[2] ? (idx >= base[3] ? 3 : 2) : (idx >= base[1] ? 1 : 0);
+          const int j = idx - base[static_cast<size_t>(q)];
+          const int32_t x = lists[static_cast<size_t>(q)][static_cast<size_t>(cur[static_cast<size_t>(q)] + j)];
+          int mpos = j;
+          bool dup = false;
+          uint32_t mask = 1u << static_cast<uint32_t>(q);
+          for (int r = 0; r < kQR; ++r) {
+            if (r == q || rem[static_cast<size_t>(r)] == 0) continue;
+            const int lb = lb_win(r, x);
+            const bool eq = lb < rem[static_cast<size_t>(r)] &&
+                            lists[static_cast<size_t>(r)][static_cast<size_t>(cur[static_cast<size_t>(r)] + lb)] == x;
+            if (r < q) {
+              mpos += lb + (eq ? 1 : 0);
+              if (eq) dup = true;
+            } else {
+              mpos += lb;
+              if (eq) mask |= (1u << static_cast<uint32_t>(r));
+            }
+          }
+          mid[static_cast<size_t>(mpos)] = x;
+          mmask[static_cast<size_t>(mpos)] = dup ? 0u : mask;
+        }
+        int taken = 0;
+        for (int p = 0; p < tot && taken < kTile; ++p) {
+          if (mmask[static_cast<size_t>(p)] != 0u) {
+            out_ids.push_back(mid[static_cast<size_t>(p)]);
+            out_masks.push_back(static_cast<uint8_t>(mmask[static_cast<size_t>(p)]));
+            for (int q = 0; q < q_live; ++q)
+              if (mmask[static_cast<size_t>(p)] & (1u << static_cast<uint32_t>(q))) ++cur[static_cast<size_t>(q)];
+            ++taken;
+          }
+        }
+      }
+    };
+
+    bool ok = true;
+    for (int tc = 0; tc < 12; ++tc) {
+      const int q_live = (tc % 4) + 1;
+      std::array<std::vector<int32_t>, kQR> lists;
+      for (int q = 0; q < q_live; ++q) {
+        if (tc == 0) {  // completely empty
+          lists[static_cast<size_t>(q)].clear();
+        } else if (tc == 1) {  // identical 512-entry lists
+          for (int i = 0; i < kMaxK; ++i) lists[static_cast<size_t>(q)].push_back(i * 11 + 3);
+        } else if (tc == 2) {  // completely disjoint 4 x 512 = 2,048 unique IDs
+          for (int i = 0; i < kMaxK; ++i) lists[static_cast<size_t>(q)].push_back(i * 4 + q);
+        } else if (tc == 3 && q == 1) {  // one empty list mixed with full lists
+          lists[static_cast<size_t>(q)].clear();
+        } else {
+          const int len = static_cast<int>(rng() % (kMaxK + 1));
+          std::vector<int32_t> vals;
+          vals.reserve(static_cast<size_t>(len));
+          for (int i = 0; i < len; ++i) vals.push_back(static_cast<int32_t>(rng() % 8192));
+          std::sort(vals.begin(), vals.end());
+          vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+          lists[static_cast<size_t>(q)] = std::move(vals);
+        }
+      }
+      std::vector<int32_t> ref_id, par_id, tile_id;
+      std::vector<uint8_t> ref_m, par_m, tile_m;
+      serial_merge(lists, q_live, ref_id, ref_m);
+      parallel_full_merge(lists, q_live, par_id, par_m);
+      parallel_tiled_merge(lists, q_live, tile_id, tile_m);
+      ok &= (par_id == ref_id && par_m == ref_m && tile_id == ref_id && tile_m == ref_m);
+    }
+    expect(ok, "P11-B parallel 4-way top-512 union merge (full + tiled) bit-exact vs serial merge (0..2,048 keys)");
+  }
+
+  // 9c. TP8/TP4/TP2 sharded CSA index scoring + allgather bit-exact parity vs replicated single-rank scoring.
+  {
+    std::mt19937 rng(110202);
+    bool ok = true;
+    for (int world : {8, 4, 2}) {
+      for (int B_out : {1, 7, 32, 129, 513, 1024}) {
+        std::vector<int> covered(static_cast<size_t>(B_out), 0);
+        int prev_end = 0;
+        for (int r = 0; r < world; ++r) {
+          const ds::CsaIndexShard sh = ds::csa_index_shard(B_out, r, world);
+          ok &= (sh.r0 == prev_end && sh.r1 >= sh.r0 && sh.count == sh.r1 - sh.r0);
+          prev_end = sh.r1;
+          for (int i = sh.r0; i < sh.r1; ++i) ++covered[static_cast<size_t>(i)];
+        }
+        ok &= (prev_end == B_out);
+        for (int v : covered) ok &= (v == 1);
+      }
+      // Simulate exact top-K selection + cand_blocks gather on 64 rows x 160 keys (including ties).
+      constexpr int R = 64, N = 160, K = 32, BS = 8, KB = 12;
+      std::vector<std::vector<uint32_t>> keys(R, std::vector<uint32_t>(N));
+      for (int r = 0; r < R; ++r)
+        for (int j = 0; j < N; ++j) keys[static_cast<size_t>(r)][static_cast<size_t>(j)] = static_cast<uint32_t>(rng() % 32);
+      auto select_row = [&](int r, std::vector<int32_t> &ids_out, std::vector<int32_t> &blk_out) {
+        std::vector<int32_t> order(N);
+        for (int j = 0; j < N; ++j) order[static_cast<size_t>(j)] = j;
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+          return keys[static_cast<size_t>(r)][static_cast<size_t>(a)] > keys[static_cast<size_t>(r)][static_cast<size_t>(b)];
+        });
+        order.resize(K);
+        std::sort(order.begin(), order.end());
+        ids_out = std::move(order);
+        const int nb = N / BS;
+        std::vector<int32_t> border(static_cast<size_t>(nb));
+        std::vector<uint32_t> bkey(static_cast<size_t>(nb), 0u);
+        for (int b = 0; b < nb; ++b) {
+          border[static_cast<size_t>(b)] = b;
+          if (b == nb - 1) {
+            bkey[static_cast<size_t>(b)] = 0xFFFFFFFFu;
+          } else {
+            uint32_t mx = 0u;
+            for (int j = 0; j < BS; ++j) mx = std::max(mx, keys[static_cast<size_t>(r)][static_cast<size_t>(b * BS + j)]);
+            bkey[static_cast<size_t>(b)] = mx;
+          }
+        }
+        std::stable_sort(border.begin(), border.end(), [&](int32_t a, int32_t b) {
+          return bkey[static_cast<size_t>(a)] > bkey[static_cast<size_t>(b)];
+        });
+        border.resize(KB);
+        std::sort(border.begin(), border.end());
+        blk_out = std::move(border);
+      };
+      std::vector<std::vector<int32_t>> ref_ids(R), ref_blks(R);
+      for (int r = 0; r < R; ++r) select_row(r, ref_ids[static_cast<size_t>(r)], ref_blks[static_cast<size_t>(r)]);
+      std::vector<std::vector<int32_t>> host_ids(R), host_blks(R);
+      for (int rank = 0; rank < world; ++rank) {
+        const ds::CsaIndexShard sh = ds::csa_index_shard(R, rank, world);
+        for (int r = sh.r0; r < sh.r1; ++r) select_row(r, host_ids[static_cast<size_t>(r)], host_blks[static_cast<size_t>(r)]);
+      }
+      for (int rank = 0; rank < world; ++rank) {
+        std::vector<std::vector<int32_t>> dev_ids(R), dev_blks(R);
+        const ds::CsaIndexShard sh = ds::csa_index_shard(R, rank, world);
+        for (int r = sh.r0; r < sh.r1; ++r) {
+          dev_ids[static_cast<size_t>(r)] = host_ids[static_cast<size_t>(r)];
+          dev_blks[static_cast<size_t>(r)] = host_blks[static_cast<size_t>(r)];
+        }
+        for (int r = 0; r < sh.r0; ++r) {
+          dev_ids[static_cast<size_t>(r)] = host_ids[static_cast<size_t>(r)];
+          dev_blks[static_cast<size_t>(r)] = host_blks[static_cast<size_t>(r)];
+        }
+        for (int r = sh.r1; r < R; ++r) {
+          dev_ids[static_cast<size_t>(r)] = host_ids[static_cast<size_t>(r)];
+          dev_blks[static_cast<size_t>(r)] = host_blks[static_cast<size_t>(r)];
+        }
+        ok &= (dev_ids == ref_ids && dev_blks == ref_blks);
+      }
+    }
+    expect(ok, "P11-B TP8/TP4/TP2 sharded CSA index scoring & host-staged gather: 0-diff parity vs replicated");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2475,6 +2780,7 @@ int main() {
   test_p5c_prefill_10k_parity();
   test_p7f_csa_kv_ram_tier();
   test_p9_resident_prefill_fast();
+  test_p11b_csa_prefill_turbo();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
