@@ -1225,10 +1225,12 @@ SuffixDrafter::BeamFusionResult SuffixDrafter::fuse_beam_tree(std::vector<int32_
 
   // Preserve the highest-ranked DSpark side-branch node (e.g. Beam-1 at root) when room remains so
   // leaf fusion never strips 100% of neural tree diversity.
+  int protected_side_node = -1;
   if (R > prot_count && node_cap - prot_count > 1) {
     for (int j = 1; j < R; ++j) {
       if (!prot[static_cast<size_t>(j)] && prot[static_cast<size_t>(parents[static_cast<size_t>(j)])]) {
         prot[static_cast<size_t>(j)] = 1;
+        protected_side_node = j;
         ++prot_count;
         break;
       }
@@ -1264,16 +1266,19 @@ SuffixDrafter::BeamFusionResult SuffixDrafter::fuse_beam_tree(std::vector<int32_
       if (valid_tok(first_tok) && find_orig_child(cur, first_tok) < 0) {
         const int tail = std::min(plen - d_idx, depth_cap - depth[static_cast<size_t>(cur)]);
         const int room = std::max(0, node_cap - prot_count);
-        reserve_direct = std::min(tail, room > 7 ? std::min(2, room - 7) : (room >= 2 ? 1 : 0));
+        const int max_res = room > 15 ? std::min(4, room - 12) : (room > 7 ? std::min(2, room - 7) : (room >= 2 ? 1 : 0));
+        reserve_direct = std::min(tail, max_res);
       }
     }
   }
 
-  // Priority 1: Beam-0 leaf suffix extension (GlobalRamCorpus + local SAM) up to depth_cap <= 15 inside R <= 16.
+  // Priority 1: Beam-0 leaf suffix extension (GlobalRamCorpus + local SAM, up to 20 tokens) onto
+  // DSpark's depth-5 (1-pass) or depth-10 (2-pass) leaf inside R <= node_cap (<= 32).
+  constexpr int kMaxLeafGraft = 20;
   bool beam0_extended = false;
   if (beam0_depth >= 1 && beam0_depth < depth_cap) {
     const int max_by_cap = std::max(0, node_cap - prot_count - reserve_direct);
-    const int want = std::min(depth_cap - beam0_depth, max_by_cap);
+    const int want = std::min({depth_cap - beam0_depth, max_by_cap, kMaxLeafGraft});
     if (want > 0) {
       const int eff_min = std::max(short_n_, min_leaf_match);
       const SuffixProposal leaf_ext = propose_after(beam0_toks, want, eff_min, vocab_limit);
@@ -1290,6 +1295,83 @@ SuffixDrafter::BeamFusionResult SuffixDrafter::fuse_beam_tree(std::vector<int32_
         if (!gc.tokens.empty()) {
           planned_nodes += static_cast<int>(gc.tokens.size());
           beam0_extended = true;
+          grafts.push_back(std::move(gc));
+        }
+      }
+    }
+  }
+
+  // Priority 1b: For 2-pass trees (beam0_depth > 5), also check DSpark's depth-5 checkpoint leaf
+  // so a suffix match that diverges from Pass 2's depth-6 token grafts cleanly onto depth 5.
+  if (beam0_depth > 5 && beam0_nodes.size() > 5) {
+    const int d5_node = beam0_nodes[5];
+    const int max_by_cap = std::max(0, node_cap - prot_count - planned_nodes - reserve_direct);
+    const int want5 = std::min({depth_cap - 5, max_by_cap, kMaxLeafGraft});
+    if (want5 >= 4) {
+      const int eff_min = std::max(short_n_, min_leaf_match);
+      const SuffixProposal d5_ext =
+          propose_after(std::span<const int32_t>(beam0_toks.data(), 5), want5, eff_min, vocab_limit);
+      if (static_cast<int>(d5_ext.tokens.size()) >= 4) {
+        GraftChain gc;
+        gc.attach_orig = d5_node;
+        gc.extends_beam0 = false;
+        for (int32_t tok : d5_ext.tokens) {
+          if (static_cast<int>(gc.tokens.size()) >= want5 || !valid_tok(tok)) break;
+          if (gc.tokens.empty() && (find_orig_child(d5_node, tok) >= 0 || has_planned_child(d5_node, tok)))
+            break;
+          gc.tokens.push_back(tok);
+        }
+        if (static_cast<int>(gc.tokens.size()) >= 4) {
+          planned_nodes += static_cast<int>(gc.tokens.size());
+          grafts.push_back(std::move(gc));
+        }
+      }
+    }
+  }
+
+  // Priority 1c: Free-slot side-branch leaf graft (zero evictions of DSpark nodes) when R < node_cap.
+  if (protected_side_node > 0 && R + planned_nodes + reserve_direct < node_cap) {
+    int side_leaf = protected_side_node;
+    while (depth[static_cast<size_t>(side_leaf)] < depth_cap) {
+      int next = -1;
+      for (int j = side_leaf + 1; j < R; ++j) {
+        if (parents[static_cast<size_t>(j)] == side_leaf) {
+          next = j;
+          break;
+        }
+      }
+      if (next < 0) break;
+      side_leaf = next;
+    }
+    const int side_d = depth[static_cast<size_t>(side_leaf)];
+    const int free_room = std::max(0, node_cap - (R + planned_nodes + reserve_direct));
+    const int want_side = std::min({depth_cap - side_d, free_room, kMaxLeafGraft});
+    if (side_d >= 1 && want_side >= 4) {
+      std::vector<int32_t> side_toks;
+      side_toks.reserve(static_cast<size_t>(side_d));
+      for (int u = side_leaf; u > 0; u = parents[static_cast<size_t>(u)])
+        side_toks.push_back(drafts[static_cast<size_t>(u - 1)]);
+      std::reverse(side_toks.begin(), side_toks.end());
+      const int eff_min = std::max(short_n_, min_leaf_match);
+      const SuffixProposal side_ext = propose_after(side_toks, want_side, eff_min, vocab_limit);
+      if (static_cast<int>(side_ext.tokens.size()) >= 4) {
+        GraftChain gc;
+        gc.attach_orig = side_leaf;
+        gc.extends_beam0 = false;
+        for (int32_t tok : side_ext.tokens) {
+          if (static_cast<int>(gc.tokens.size()) >= want_side || !valid_tok(tok)) break;
+          if (gc.tokens.empty() && (find_orig_child(side_leaf, tok) >= 0 || has_planned_child(side_leaf, tok)))
+            break;
+          gc.tokens.push_back(tok);
+        }
+        if (static_cast<int>(gc.tokens.size()) >= 4) {
+          for (int u = side_leaf; u > 0; u = parents[static_cast<size_t>(u)]) {
+            if (!prot[static_cast<size_t>(u)]) {
+              prot[static_cast<size_t>(u)] = 1;
+              ++prot_count;
+            }
+          }
+          planned_nodes += static_cast<int>(gc.tokens.size());
           grafts.push_back(std::move(gc));
         }
       }

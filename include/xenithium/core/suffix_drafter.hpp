@@ -273,13 +273,13 @@ struct VerifyPrefetchNode {
 };
 
 struct VerifyPrefetchResult {
-  static constexpr int kMaxRows = 16;  // covers B=1 beam8/beam16 verify shapes (R <= 16)
+  static constexpr int kMaxRows = 32;  // covers B=1 beam8/beam16/beam32 verify shapes (R <= 32)
   uint64_t request_id = 0;
   uint64_t generation = 0;
   int64_t base_pos = 0;
   int rows = 0;
   int min_match = 3;
-  int max_cont = 15;
+  int max_cont = 31;
   int32_t vocab_limit = 0;
   bool valid = false;
   std::array<VerifyPrefetchNode, kMaxRows> nodes{};
@@ -297,7 +297,7 @@ struct VerifyPrefetchJob {
   std::array<int32_t, kMaxRows> seg_tokens{};
   std::array<int8_t, kMaxRows> seg_parents{};
   int min_match = 3;
-  int max_cont = 15;
+  int max_cont = 31;
   int32_t vocab_limit = 0;
   std::shared_ptr<const GlobalRamCorpus> corpus;
 };
@@ -361,7 +361,7 @@ class SuffixDrafter {
   static constexpr float kLaunchSkipRate = 0.90f;
   static constexpr int kBeamSkipMatch = 5;
   static constexpr int kBeamSkipMinDrafts = 8;
-  static constexpr int kBeamFusionMaxNodes = 16;  // R <= 16 (root + up to 15 drafts, depth <= 15)
+  static constexpr int kBeamFusionMaxNodes = 32;  // R <= 32 (root + up to 31 drafts, strictly inside kMaxTreeNodes = 64)
   static constexpr float kBeamSkipRate = 0.50f;
   static constexpr float kNeuralTailConf = 0.60f;
   static constexpr int kDefaultTailMatch = 6;
@@ -422,8 +422,9 @@ class SuffixDrafter {
                                        bool build_tree = true);
 
   // Fuse GlobalRamCorpus + local SAM + Token Recycling continuations into a non-empty beam tree
-  // (e.g. DSpark beam8/beam16) inside R <= max_nodes (<= 16), preserving Beam-0 depth-5 protection
-  // and exact causal parent invariants. Leaves `drafts` and `parents` bit-identical when no hit exists.
+  // (e.g. DSpark beam8/beam16/beam32 or 2-pass depth-10 tree) inside R <= max_nodes (<= 32),
+  // preserving Beam-0 spine protection, top Beam-1 side-branch protection, and exact causal parent
+  // invariants. Leaves `drafts` and `parents` bit-identical when no hit exists.
   BeamFusionResult fuse_beam_tree(std::vector<int32_t> &drafts, std::vector<int> &parents,
                                   const SuffixProposal &direct, int max_nodes = kBeamFusionMaxNodes,
                                   int max_depth = kBeamFusionMaxNodes - 1, int min_leaf_match = kBeamSkipMatch,

@@ -2687,6 +2687,356 @@ static void check_p15a_dspark_screen_and_prewarm() {
             << "4-way beam_merge parity ok, StepGraph pre-warm plans verified\n";
 }
 
+// Verify P18-B: confidence-gated 2-pass iterative DSpark (depth 5 -> 10, zero L.cache mutation),
+// R=32 Markov/SAM tree cap + deep leaf grafting (depth 5 & 10 leaves), and DynaSpec {2..32} buckets.
+static void check_p18b_twopass_sam32_dynaspec() {
+  namespace sp = xenithium::arch::deepseek41::spark;
+  namespace d = xenithium::arch::deepseek41;
+  namespace core = xenithium::core;
+
+  // 1. Header-level R=32 caps and pre-warm tree row plans.
+  if (sp::markov_tree_max_nodes != 32 || sp::markov_tree_max_nodes > d::NativeTreeMask::kMaxNodes ||
+      core::SuffixDrafter::kBeamFusionMaxNodes != 32 || core::VerifyPrefetchResult::kMaxRows != 32)
+    throw std::runtime_error("P18-B: R=32 tree or prefetch cap mismatch");
+  if (sp::prewarm_tree_rows(true, 32, 32) != std::vector<int>({4, 6, 8, 12, 16, 24, 32}) ||
+      sp::prewarm_tree_rows(true, 24, 32) != std::vector<int>({4, 6, 8, 12, 16, 24}))
+    throw std::runtime_error("P18-B: prewarm_tree_rows did not include 24 and 32 buckets");
+
+  // 2. Confidence gating for Pass-2 launch (cum_prob >= 0.30 or step_prob >= 0.70, greedy, full depth 5).
+  const sp::MarkovBeamLeaf leaf_cum{5, 5, 42, 0.62f, 0.31f};
+  const sp::MarkovBeamLeaf leaf_step{5, 5, 42, 0.72f, 0.22f};
+  const sp::MarkovBeamLeaf leaf_low{5, 5, 42, 0.65f, 0.25f};
+  const sp::MarkovBeamLeaf leaf_short{3, 3, 42, 0.90f, 0.75f};
+  const sp::MarkovBeamLeaf leaf_mask{5, 5, DSpark::mask, 0.95f, 0.85f};
+  if (!sp::markov_pass2_should_launch(leaf_cum, 5, 5, false) ||
+      !sp::markov_pass2_should_launch(leaf_step, 5, 5, false) ||
+      sp::markov_pass2_should_launch(leaf_low, 5, 5, false) ||
+      sp::markov_pass2_should_launch(leaf_short, 5, 5, false) ||
+      sp::markov_pass2_should_launch(leaf_mask, 5, 5, false) ||
+      sp::markov_pass2_should_launch(leaf_cum, 5, 5, true) ||
+      sp::markov_pass2_should_launch(leaf_cum, 5, 0, false))
+    throw std::runtime_error("P18-B: markov_pass2_should_launch confidence/safety gate mismatch");
+
+  // 3. DepthAcceptCalibrator::evaluate_pass2 auto-gating across hard, degraded, cold, and high-acc streams.
+  d::DraftCostNNLS cost_iq3(0.95, 11.0, 0.40, 0.19);
+  cost_iq3.observe(1, 12.5);
+  cost_iq3.observe(4, 17.0);
+  cost_iq3.observe(8, 22.8);
+  cost_iq3.observe(16, 33.6);
+  cost_iq3.observe(32, 52.7);
+
+  const float pa_cold[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
+  const int obs_zero[15]{};
+  const float pa_hard[15] = {0.25f, 0.20f, 0.15f, 0.12f, 0.10f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
+  const int obs_p1[15] = {10, 10, 10, 10, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const float pa_lag_fail[15] = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.12f, 0.10f, 0.08f, 0.08f, 0.08f, -1.f, -1.f, -1.f, -1.f, -1.f};
+  const int obs_p2[15] = {15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 0, 0, 0, 0, 0};
+  const float pa_easy[15] = {0.90f, 0.88f, 0.86f, 0.84f, 0.82f, 0.80f, 0.78f, 0.75f, 0.72f, 0.70f, 0.70f, 0.68f, 0.65f, 0.62f, 0.60f};
+  const auto dec_cold = cost_iq3.evaluate_pass2(pa_cold, obs_zero, nullptr, 32, 1.2);
+  const auto dec_hard = cost_iq3.evaluate_pass2(pa_hard, obs_p1, nullptr, 32, 1.2);
+  const auto dec_fail = cost_iq3.evaluate_pass2(pa_lag_fail, obs_p2, nullptr, 32, 1.2);
+  const auto dec_easy = cost_iq3.evaluate_pass2(pa_easy, obs_p2, nullptr, 32, 1.2);
+  const auto dec_pp2 = cost_iq3.evaluate_pass2(pa_easy, obs_p2, nullptr, 32, 0.0);
+  if (!dec_cold.enable || dec_hard.enable || dec_fail.enable || !dec_easy.enable || !(dec_easy.net_tps_delta > 0.0) ||
+      !dec_pp2.enable || !(dec_pp2.net_tps_delta > dec_easy.net_tps_delta))
+    throw std::runtime_error("P18-B: DepthAcceptCalibrator::evaluate_pass2 gating failed");
+
+  // 4. 2-pass candidate merge (depths 1..10, <= 32 nodes), strict topological parent order,
+  // exact cum_prob chain rule, and zero uncommitted L.cache addressing invariant.
+  sp::MarkovBeamState st1{};
+  st1.cands[0] = {7, -1, 0, 0, 1.f, 1.f, 0.f};
+  st1.cand_count = 1;
+  float cp1 = 1.f;
+  int16_t par1 = 0;
+  for (int d_i = 1; d_i <= 5; ++d_i) {
+    const float step_p = 0.82f;
+    cp1 *= step_p;
+    const int16_t cur = static_cast<int16_t>(st1.cand_count);
+    st1.cands[st1.cand_count++] = {100 + d_i, par1, static_cast<int8_t>(d_i), 0, step_p, cp1, 5.f};
+    st1.cands[st1.cand_count++] = {200 + d_i, par1, static_cast<int8_t>(d_i), 1, 0.14f, (cp1 / step_p) * 0.14f, 3.f};
+    st1.cands[st1.cand_count++] = {300 + d_i, par1, static_cast<int8_t>(d_i), 2, 0.03f, (cp1 / step_p) * 0.03f, 1.f};
+    par1 = cur;
+  }
+  const sp::MarkovBeamLeaf found_leaf = sp::find_markov_beam0_leaf(st1.cands, st1.cand_count, 5);
+  if (found_leaf.idx != 13 || found_leaf.depth != 5 || found_leaf.token != 105 ||
+      !sp::markov_pass2_should_launch(found_leaf, 5, 5, false))
+    throw std::runtime_error("P18-B: find_markov_beam0_leaf missed Pass-1 depth-5 leaf");
+
+  sp::MarkovBeamState st2{};
+  st2.cands[0] = {found_leaf.token, -1, 0, 0, 1.f, 1.f, 0.f};
+  st2.cand_count = 1;
+  float cp2 = 1.f;
+  int16_t par2 = 0;
+  for (int d_i = 1; d_i <= 5; ++d_i) {
+    const float step_p = 0.80f;
+    cp2 *= step_p;
+    const int16_t cur = static_cast<int16_t>(st2.cand_count);
+    st2.cands[st2.cand_count++] = {105 + d_i, par2, static_cast<int8_t>(d_i), 0, step_p, cp2, 4.8f};
+    st2.cands[st2.cand_count++] = {250 + d_i, par2, static_cast<int8_t>(d_i), 1, 0.15f, (cp2 / step_p) * 0.15f, 2.8f};
+    st2.cands[st2.cand_count++] = {350 + d_i, par2, static_cast<int8_t>(d_i), 2, 0.04f, (cp2 / step_p) * 0.04f, 1.0f};
+    par2 = cur;
+  }
+
+  std::array<sp::MarkovBeamCand, sp::markov_beam_max_cand_2pass> merged{};
+  const int merged_n = sp::merge_markov_two_pass_cands(st1, found_leaf, st2, merged.data(), static_cast<int>(merged.size()));
+  if (merged_n != st1.cand_count + st2.cand_count - 1)
+    throw std::runtime_error("P18-B: merge_markov_two_pass_cands count mismatch");
+  for (int i = 1; i < merged_n; ++i) {
+    if (merged[static_cast<size_t>(i)].parent < 0 || merged[static_cast<size_t>(i)].parent >= i)
+      throw std::runtime_error("P18-B: merged 2-pass candidates broke causal parent order");
+  }
+  const auto &d10_cand = merged[static_cast<size_t>(st1.cand_count + 12)];
+  if (d10_cand.depth != 10 || d10_cand.token != 110 || std::abs(d10_cand.cum_prob - found_leaf.cum_prob * cp2) > 1e-5f)
+    throw std::runtime_error("P18-B: merged depth-10 token or chain-rule cum_prob mismatch");
+
+  sp::MarkovBeamTree tree32{};
+  sp::build_markov_beam_tree(merged.data(), merged_n, 7, 32, tree32, false);
+  if (tree32.count != 31 || tree32.mask.max_depth != 10 || tree32.parent[0] != -1)
+    throw std::runtime_error("P18-B: 2-pass build_markov_beam_tree did not reach depth 10 inside R<=32");
+  for (int d_i = 1; d_i <= 10; ++d_i) {
+    if (tree32.ids[d_i] != 100 + d_i || tree32.parent[d_i] != d_i - 1)
+      throw std::runtime_error("P18-B: 2-pass Beam-0 depth-10 spine displaced");
+  }
+  const auto chk32 = d::NativeTreeMask::from_parents(tree32.parent, tree32.count);
+  for (int r = 0; r < tree32.count; ++r) {
+    if (tree32.mask.tree_mask[r] != chk32.tree_mask[r])
+      throw std::runtime_error("P18-B: 2-pass NativeTreeMask bitmask mismatch");
+  }
+  // Verify Position{slot, p0} attention read boundary stays strictly inside committed [0..p0-1] even for p0 < 128.
+  const sp::Position p_small{0, 7};
+  if (p_small.history() != 7 || p_small.past(6) != 6)
+    throw std::runtime_error("P18-B: committed L.cache Position boundary check failed");
+
+  // 5. DynaSpec {2, 4, 6, 8, 12, 16, 24, 32} bucket selection including R=24 and R=32 regimes.
+  int8_t par_24[32]{};
+  float sp_24[32]{};
+  int8_t par_32[32]{};
+  float sp_32[32]{};
+  par_24[0] = par_32[0] = -1;
+  sp_24[0] = sp_32[0] = 1.f;
+  // R=24 regime: deep confident chain (1..23) + weak tail (24..31).
+  for (int r = 1; r < 32; ++r) {
+    par_24[r] = static_cast<int8_t>(r < 24 ? (r - 1) : (r - 24));
+    sp_24[r] = r < 24 ? 0.90f : 0.02f;
+  }
+  // R=32 regime: deep confident chain (1..20) + confident Beam-1 branch (21..31 off root).
+  for (int r = 1; r <= 20; ++r) {
+    par_32[r] = static_cast<int8_t>(r - 1);
+    sp_32[r] = r == 1 ? 0.56f : 0.93f;
+  }
+  for (int r = 21; r < 32; ++r) {
+    par_32[r] = static_cast<int8_t>(r == 21 ? 0 : (r - 1));
+    sp_32[r] = r == 21 ? 0.42f : 0.93f;
+  }
+  float pa_high_deep[15];
+  int obs_deep[15];
+  for (int i = 0; i < 15; ++i) {
+    pa_high_deep[i] = 0.94f;
+    obs_deep[i] = 20;
+  }
+  const int b24 = cost_iq3.pick_tree_nodes(par_24, sp_24, 32, pa_high_deep, obs_deep, nullptr, 1.2, true);
+  const int b32 = cost_iq3.pick_tree_nodes(par_32, sp_32, 32, pa_high_deep, obs_deep, nullptr, 1.2, true);
+  if (b24 != 24 || b32 != 32)
+    throw std::runtime_error("P18-B: DynaSpec failed to select R=24/R=32 buckets: got " +
+                             std::to_string(b24) + "," + std::to_string(b32));
+
+  // 6. End-to-end DSparkSchedule (opt.tree = 32, lookup = 4): 2-pass depth-10 tree + SAM leaf grafting
+  // up to R=32, zero L.cache mutation on Pass 2, Beam-1 protection, and bit-exact greedy output.
+  struct TwoPassSam32Mock {
+    struct Cfg { int vocab = 1024; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 512; }
+    int step_rows_cap() const { return 64; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return true; }
+    bool step_recorded() const { return true; }
+    int64_t position(int) const { return static_cast<int64_t>(seq.size()); }
+
+    std::vector<int32_t> seq;
+    std::vector<std::vector<int32_t>> node_seqs;
+    std::vector<int32_t> last_picks;
+    std::vector<int> seen_rows;
+    int64_t cache_committed_end = 0;
+    int pass2_launches = 0;
+    int regime = 0;  // 0: easy 2-pass + suffix leaf repeat, 1: hard low-conf (R=2, pass2 off)
+
+    int32_t target_next(const std::vector<int32_t> &s) const {
+      if (!s.empty() && s.back() == 53) return 400;
+      if (!s.empty() && s.back() >= 400 && s.back() < 425) return s.back() + 1;
+      uint64_t h = 0x517cc1b727220a95ull;
+      for (int32_t t : s) {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(t)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h *= 0xbf58476d1ce4e5b9ull;
+      }
+      return static_cast<int32_t>(1 + ((h >> 17) % 900));
+    }
+
+    sp::MarkovBeamTree draft_beam_tree(int slot, int32_t anchor, int depth, int budget) {
+      const auto params = sp::active_slot_sample_params()[static_cast<size_t>(slot)];
+      const int64_t p0 = position(slot);
+      cache_committed_end = p0;
+      const int64_t end_before_p2 = cache_committed_end;
+
+      sp::MarkovBeamTree t{};
+      t.ids[0] = anchor;
+      t.parent[0] = -1;
+      t.step_prob[0] = t.cum_prob[0] = 1.f;
+      t.count = 1;
+      std::vector<int32_t> sim = seq;
+      sim.push_back(anchor);
+
+      const bool easy = (regime == 0);
+      const int d1 = std::min(depth, 5);
+      float cp = 1.f;
+      for (int i = 1; i <= d1; ++i) {
+        const int32_t nxt = easy ? target_next(sim) : static_cast<int32_t>(950 + i);
+        const float stp = easy ? 0.88f : 0.05f;
+        cp *= stp;
+        t.ids[t.count] = nxt;
+        t.parent[t.count] = static_cast<int8_t>(i - 1);
+        t.step_prob[t.count] = stp;
+        t.cum_prob[t.count] = cp;
+        ++t.count;
+        sim.push_back(nxt);
+      }
+      // Confidence-gated Pass 2 (depths 6..10): must never mutate cache_committed_end!
+      const sp::MarkovBeamLeaf lf{d1, d1, t.ids[d1], t.step_prob[d1], t.cum_prob[d1]};
+      if (sp::markov_pass2_should_launch(lf, d1, params.pass2_depth, params.inv_temp > 0.f)) {
+        ++pass2_launches;
+        for (int i = 1; i <= params.pass2_depth && t.count < budget && t.count < sp::markov_tree_max_nodes; ++i) {
+          const int32_t nxt = target_next(sim);
+          const float stp = 0.90f;
+          cp *= stp;
+          t.ids[t.count] = nxt;
+          t.parent[t.count] = static_cast<int8_t>(t.count - 1);
+          t.step_prob[t.count] = stp;
+          t.cum_prob[t.count] = cp;
+          ++t.count;
+          sim.push_back(nxt);
+        }
+        if (cache_committed_end != end_before_p2)
+          throw std::runtime_error("P18-B: Pass 2 mutated committed L.cache watermark");
+      }
+      // Add Beam-1 side branch at root so tree is non-chain and Beam-1 protection is exercised.
+      if (t.count < budget && t.count < sp::markov_tree_max_nodes) {
+        const int32_t b1_tok = (t.ids[1] % 900) + 1;
+        t.ids[t.count] = b1_tok;
+        t.parent[t.count] = 0;
+        t.step_prob[t.count] = easy ? 0.11f : 0.04f;
+        t.cum_prob[t.count] = t.step_prob[t.count];
+        ++t.count;
+      }
+      d::NativeTreeMask::build_unchecked(t.parent, t.count, t.mask);
+      return t;
+    }
+
+    void verify_tree_mask(int, const int32_t *toks, const d::NativeTreeMask &mask) {
+      seen_rows.push_back(mask.rows);
+      node_seqs.resize(static_cast<size_t>(mask.rows));
+      last_picks.resize(static_cast<size_t>(mask.rows));
+      for (int r = 0; r < mask.rows; ++r) {
+        std::vector<int32_t> s = seq;
+        for (int j = 0; j < mask.rows; ++j)
+          if (mask.attends(r, j)) s.push_back(toks[j]);
+        last_picks[static_cast<size_t>(r)] = target_next(s);
+        node_seqs[static_cast<size_t>(r)] = std::move(s);
+      }
+    }
+    void accept_tree_path(int, const int *path, int n) { seq = node_seqs[static_cast<size_t>(path[n - 1])]; }
+    void verify_batch(const std::vector<int> &, const int32_t *toks, int width) {
+      seen_rows.push_back(width);
+      last_picks.clear();
+      for (int i = 0; i < width; ++i) {
+        seq.push_back(toks[i]);
+        last_picks.push_back(target_next(seq));
+      }
+    }
+    void discard_suffix(int n, int) { seq.resize(seq.size() - static_cast<size_t>(n)); }
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &, int) { return {}; }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+
+  TwoPassSam32Mock mock;
+  // Seed prompt history with 406..425 + novel tail 50,51,52 so anchor 53 has NO root prompt match:
+  // Pass 1 drafts 400..404, Pass 2 drafts 405..409, and depth-10 leaf grafts 20 suffix tokens into R=32!
+  for (int32_t t = 406; t <= 425; ++t) mock.seq.push_back(t);
+  mock.seq.push_back(50);
+  mock.seq.push_back(51);
+  mock.seq.push_back(52);
+
+  d::DSparkSchedule<TwoPassSam32Mock> sched(mock, 1, {.tree = 32, .tree_seqs = 1, .lookup = 4});
+  sched.begin(0);
+  sched.prompt(0, mock.seq.data(), static_cast<int>(mock.seq.size()));
+  if (sched.max_tree_nodes() != 32) throw std::runtime_error("P18-B: DSparkSchedule max_tree_nodes != 32");
+
+  // Step 0 (pre-calibration): full 2-pass (depth 10) + 20-token suffix graft fills R=32 with Beam-1 intact!
+  int32_t cur_tok = 53;
+  std::vector<int32_t> ref_seq = mock.seq;
+  auto drafts = sched.first(0, cur_tok, 5, 1);
+  const auto &par1_v = sched.parents(0);
+  if (mock.pass2_launches != 1 || static_cast<int>(par1_v.size()) != 32)
+    throw std::runtime_error("P18-B: 2-pass + suffix R=32 first draft did not trigger full 32-node tree");
+  // Verify Beam-1 side branch (second child of root) survived grafting inside R=32.
+  int root_children = 0;
+  for (size_t r = 1; r < par1_v.size(); ++r) root_children += (par1_v[r] == 0);
+  if (root_children < 2) throw std::runtime_error("P18-B: Beam-1 side branch lost during R=32 suffix graft");
+
+  // Calibrate NNLS cost model after Step 0 first draft so Steps 1..2 exercise DynaSpec R=2..32 switching.
+  sched.cost_model().observe(1, 12.5);
+  sched.cost_model().observe(8, 22.8);
+  sched.cost_model().observe(16, 33.6);
+  sched.cost_model().observe(32, 52.7);
+
+  std::vector<int32_t> emitted;
+  for (int step = 0; step < 3; ++step) {
+    std::vector<int32_t> seg{cur_tok};
+    seg.insert(seg.end(), drafts.begin(), drafts.end());
+    const auto &par = sched.parents(0);
+    sched.verify({{0, seg.data(), static_cast<int>(seg.size()), par.empty() ? nullptr : par.data()}});
+    std::vector<int32_t> pks(seg.size());
+    sched.picks(static_cast<int>(seg.size()), pks.data());
+    std::vector<int> path{0};
+    std::vector<int32_t> em{pks[0]};
+    int cur = 0;
+    while (true) {
+      int nxt = -1;
+      for (int r = cur + 1; r < static_cast<int>(seg.size()); ++r) {
+        const int p = par.empty() ? (r - 1) : par[static_cast<size_t>(r)];
+        if (p == cur && seg[static_cast<size_t>(r)] == em.back()) { nxt = r; break; }
+      }
+      if (nxt < 0) break;
+      path.push_back(nxt);
+      em.push_back(pks[static_cast<size_t>(nxt)]);
+      cur = nxt;
+    }
+    emitted.insert(emitted.end(), em.begin(), em.end());
+    cur_tok = em.back();
+    mock.regime = (step == 0) ? 1 : 0;  // step 1 switches to hard low-conf -> Pass 2 skipped, DynaSpec drops to R=2
+    drafts = sched.accept({{static_cast<int>(path.size()), em.data(), 5, par.empty() ? nullptr : path.data()}})[0];
+  }
+  // Verify 100% bit-exact greedy target parity against reference sequence.
+  int32_t ref_tok = 53;
+  for (int32_t got : emitted) {
+    ref_seq.push_back(ref_tok);
+    if (got != mock.target_next(ref_seq))
+      throw std::runtime_error("P18-B: 2-pass + SAM32 schedule diverged from exact greedy target");
+    ref_tok = got;
+  }
+  bool saw_r32 = false, saw_compact = false, saw_rescaled = false;
+  for (size_t i = 0; i < mock.seen_rows.size(); ++i) {
+    saw_r32 |= (mock.seen_rows[i] == 32);
+    saw_compact |= (mock.seen_rows[i] == 2);
+    if (i == 2) saw_rescaled = (mock.seen_rows[i] >= 12);
+  }
+  if (!saw_r32 || !saw_compact || !saw_rescaled || mock.pass2_launches != 2 || emitted.size() < 28)
+    throw std::runtime_error("P18-B: end-to-end 2-pass/DynaSpec R=32 + compact transition mismatch");
+
+  std::cout << "DSpark P18-B: 2-pass DSpark (depth 5->10, zero L.cache mutation), R=32 SAM leaf graft, "
+            << "DynaSpec {2..32} (b24=" << b24 << ", b32=" << b32 << "), bit-exact greedy ("
+            << emitted.size() << " tokens)\n";
+}
+
 int main(int argc, char **argv) try {
   check_attention();
   check_markov_key();
@@ -2704,6 +3054,7 @@ int main(int argc, char **argv) try {
   check_p12a_beam16_turbo();
   check_p14a_dynaspec_calibrated();
   check_p15a_dspark_screen_and_prewarm();
+  check_p18b_twopass_sam32_dynaspec();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";

@@ -281,7 +281,7 @@ void norm(sycl::queue &q, int rows, int width, const T *x, const float *gamma, f
 // Precompute exact csa_rope_cs FP32 cos/sin table once per step for all 3 layers.
 // Layout per row: [cos[0..31], sin[0..31]].
 void rope_table(sycl::queue &q, int draft_rows, const Position *draft, int count, const Position *accepted,
-                float *rope_cs) {
+                float *rope_cs, const int32_t *rope_offset = nullptr) {
   const int total = draft_rows + count;
   if (total <= 0) return;
   const float factor = std::pow(10000.f, -2.f / 64);
@@ -290,7 +290,8 @@ void rope_table(sycl::queue &q, int draft_rows, const Position *draft, int count
     const bool commit = row >= draft_rows;
     const auto p = commit ? accepted[row - draft_rows] : draft[row];
     if (commit && p.slot < 0) return;
-    float theta = static_cast<float>(p.pos);
+    const int pos_eff = p.pos + (!commit && rope_offset ? *rope_offset : 0);
+    float theta = static_cast<float>(pos_eff);
     for (int i = 0; i < j; ++i) theta *= factor;
     rope_cs[size_t(row) * 64 + j] = sycl::cos(theta);
     rope_cs[size_t(row) * 64 + 32 + j] = sycl::sin(theta);
@@ -447,6 +448,7 @@ struct DSparkGpu::Plan {
   MarkovSampleParams sample{};
   MarkovSampleParams slot_sample[k::kSegs16]{};
   int32_t active_slots = 0;
+  int32_t rope_offset = 0;  // +5 on Pass 2 so RoPE advances without mutating or reading uncommitted L.cache
   Position accepted[k::kSegs16 * window];
 };
 
@@ -507,6 +509,12 @@ struct DSparkGpu::Card {
   std::unordered_map<uint64_t, Graph> graphs;
   mutable sycl::event last_event{};
   mutable bool has_event = false;
+  mutable Head *pass2_head = nullptr;
+  mutable std::array<const k::PairWire *, 8> pass2_wires{};
+  mutable int pass2_slot = -1;
+  mutable int pass2_end = 0;
+  mutable int pass2_p1_depth = 0;
+  mutable bool pass2_armed = false;
   Plan *plan = nullptr;
   Output *output = nullptr;
   k::DenseWeights lm;
@@ -863,7 +871,7 @@ struct DSparkGpu::Card {
     auto &q = fab.compute(c);
     const auto *pos = plan->draft;
     if (accepted) encode(wire, 0, accepted, 1);
-    rope_table(q, n, pos, accepted, plan->accepted, rope_cs);
+    rope_table(q, n, pos, accepted, plan->accepted, rope_cs, &plan->rope_offset);
     if (embed_stage && embed_ids && host_embed_stage) {
       q.memcpy(embed_stage, host_embed_stage, size_t(n) * H * sizeof(bf16));
       k::embed_gather(q, embed_stage, embed_ids, n, H, 4, target.res);
@@ -1119,6 +1127,9 @@ bool DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wir
       auto *plan = plan_[1];
       plan->sample = {};
       plan->active_slots = 0;
+      plan->rope_offset = 0;
+      if (cards_[0]) cards_[0]->pass2_armed = false;
+      if (cards_[tp]) cards_[tp]->pass2_armed = false;
       int rows = 0, accepted = 0;
       for (int k_i = 0; k_i < sub_n; ++k_i) {
         const int slot = slots[i0 + k_i], end = static_cast<int>(positions[slot]);
@@ -1152,9 +1163,11 @@ bool DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wir
   int rows[2]{}, accepted[2]{}, sock_slots[2]{};
   const auto &slot_params = spark::active_slot_sample_params();
   for (int socket = 0; socket < 2; ++socket) {
+    if (cards_[socket * tp]) cards_[socket * tp]->pass2_armed = false;
     if (!plan_[socket]) continue;
     plan_[socket]->sample = {};
     plan_[socket]->active_slots = 0;
+    plan_[socket]->rope_offset = 0;
   }
   for (int i = 0; i < count; ++i) {
     const int slot = slots[i], end = static_cast<int>(positions[slot]);
@@ -1176,8 +1189,21 @@ bool DSparkGpu::submit(Head &head, const std::array<const k::PairWire *, 8> &wir
   }
 
   bool recorded = false;
-  for (int socket = 0; socket < 2; ++socket)
-    if (rows[socket]) recorded |= launch(head, wires, socket, rows[socket], depth, accepted[socket]);
+  for (int socket = 0; socket < 2; ++socket) {
+    if (!rows[socket]) continue;
+    recorded |= launch(head, wires, socket, rows[socket], depth, accepted[socket]);
+    if (count == 1 && rows[socket] == depth && depth == depth_max && cards_[socket * tp] &&
+        cards_[socket * tp]->markov_beam_nodes >= depth_max + 2 && plan_[socket]->sample.inv_temp == 0.f &&
+        plan_[socket]->sample.pass2_depth > 0) {
+      auto &c0 = *cards_[socket * tp];
+      c0.pass2_head = &head;
+      c0.pass2_wires = wires;
+      c0.pass2_slot = slots[0];
+      c0.pass2_end = static_cast<int>(positions[slots[0]]);
+      c0.pass2_p1_depth = depth;
+      c0.pass2_armed = true;
+    }
+  }
   for (int i = 0; i < count; ++i) end_[slots[i]] = static_cast<int>(positions[slots[i]]);
   return recorded;
 }
@@ -1482,6 +1508,14 @@ bool DSparkGpu::beam_tree_enabled() const {
 
 bool DSparkGpu::beam_result(spark::MarkovBeamTree &out, int slot) const {
   const int socket = group(slot);
+  auto &lead_card = *cards_[socket * tp];
+  const bool try_pass2 = !ep2_ && lead_card.pass2_armed && lead_card.pass2_slot == slot && lead_card.pass2_head != nullptr;
+  Head *p2_head = lead_card.pass2_head;
+  const auto p2_wires = lead_card.pass2_wires;
+  const int p2_end = lead_card.pass2_end;
+  const int p1_depth = lead_card.pass2_p1_depth;
+  lead_card.pass2_armed = false;
+
   uint32_t errors = 0;
   if (ep2_) {
     for (int r = 0; r < tp; ++r) {
@@ -1501,14 +1535,116 @@ bool DSparkGpu::beam_result(spark::MarkovBeamTree &out, int slot) const {
     errors |= w[0] | w[16] | w[32];
   }
   if (errors) return false;
+  const int max_nodes = lead_card.markov_beam_nodes;
+  auto *plan = plan_[socket];
+  const int32_t anchor0 = plan->tokens[0];
+  const MarkovSampleParams saved_sample = plan->sample;
+  const bool stochastic = saved_sample.inv_temp > 0.f;
+  const int depth_cap = saved_sample.max_beam_depth > 0 ? saved_sample.max_beam_depth : 0;
+  const float drop_cut = (!stochastic && saved_sample.beam0_drop_cut > 0.f) ? saved_sample.beam0_drop_cut : 0.f;
+
+  // Confidence-gated 2-pass iterative DSpark (depths 6..10): anchored at Pass 1's depth-5 Beam-0 leaf
+  // with accepted = 0 (zero L.cache / end_ mutation) and rope_offset = +5 so attention reads only
+  // committed keys [0..p2_end-1] while queries and draft keys rotate to exact positions p2_end + 5..9.
+  if (try_pass2 && !stochastic) {
+    const MarkovBeamState st1 = output_[socket]->beam_state;
+    const int room_depth = std::max(0, max_nodes - 1 - p1_depth);
+    const int p2_depth = std::min({saved_sample.pass2_depth, depth_max, room_depth});
+    const auto leaf = spark::find_markov_beam0_leaf(st1.cands, st1.cand_count, p1_depth);
+    if (p2_depth > 0 && p2_end + p1_depth + p2_depth <= 1048576 &&
+        spark::markov_pass2_should_launch(leaf, p1_depth, p2_depth, stochastic)) {
+      const int base = socket * tp;
+      std::array<k::PairWire, 8> local{};
+      for (int c = base; c < base + tp; ++c) {
+        auto &w = local[c];
+        w = *p2_wires[c];
+        w.quad = {};
+        w.quad.card = c % tp;
+        for (int j = 0; j < tp; ++j) w.quad.inbox[j] = p2_wires[base + j]->inbox;
+      }
+      plan->tokens[0] = leaf.token;
+      for (int j = 1; j < p2_depth; ++j) plan->tokens[j] = DSpark::mask;
+      for (int j = 0; j < p2_depth; ++j) plan->draft[j] = {slot, p2_end + j};
+      plan->sample = saved_sample;
+      plan->sample.max_beam_depth = p2_depth;
+      plan->sample.pass2_depth = 0;
+      plan->active_slots = 1;
+      plan->slot_sample[0] = plan->sample;
+      plan->rope_offset = p1_depth;
+      const bool early_exit2 = plan->sample.conf_cutoff > 0.f;
+      const bf16 *host_embed_stage = nullptr;
+      if (p2_head->stage1_host_embed()) {
+        p2_head->gather_stage1_embed(plan->tokens, p2_depth);
+        host_embed_stage = p2_head->embed_stage_host();
+      }
+      auto forward2 = [&](int c) {
+        auto &card = *cards_[c];
+        auto &q = fab_.compute(c);
+        q.memcpy(card.plan, plan, offsetof(Plan, accepted));
+        card.forward(p2_head->card(c), p2_head->embed_[c], &local[c], p2_depth, p2_depth, 0, false, early_exit2,
+                     host_embed_stage);
+        auto &status = output_[socket]->errors[c - base];
+        sycl::event ev = q.memcpy(status, p2_head->card(c).wire.error, sizeof(status));
+        if (c == base) ev = q.memcpy(output_[socket], card.output, offsetof(Output, errors));
+        return ev;
+      };
+      const uint64_t shape_key2 = Card::graph_key(0, false, early_exit2, p2_depth, p2_depth, 0);
+      bool use_graph2 = graphs_;
+      if (use_graph2 && cards_[base]->graphs.find(shape_key2) == cards_[base]->graphs.end()) {
+        try {
+          for (int c = base; c < base + tp; ++c) {
+            auto &q = fab_.compute(c);
+            sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(), q.get_device());
+            graph.begin_recording(q);
+            try {
+              forward2(c);
+            } catch (...) {
+              graph.end_recording();
+              throw;
+            }
+            graph.end_recording();
+            cards_[c]->graphs.emplace(shape_key2, graph.finalize());
+          }
+        } catch (const sycl::exception &e) {
+          for (int c = base; c < base + tp; ++c) cards_[c]->graphs.erase(shape_key2);
+          if (util::env_is_one("XEN_STEP_GRAPHS")) throw;
+          use_graph2 = false;
+          std::fprintf(stderr, "DSpark: using eager pass-2 draft (%s)\n", e.what());
+        }
+      }
+      for (int c = base; c < base + tp; ++c) {
+        auto &q = fab_.compute(c);
+        auto &card = *cards_[c];
+        if (use_graph2) card.last_event = q.ext_oneapi_graph(card.graphs.at(shape_key2));
+        else card.last_event = forward2(c);
+        card.has_event = true;
+      }
+      uint32_t errors2 = 0;
+      for (int r = 0; r < tp; ++r) {
+        const auto &card = *cards_[base + r];
+        if (card.has_event) {
+          card.last_event.wait_and_throw();
+          card.has_event = false;
+        } else {
+          fab_.compute(base + r).wait_and_throw();
+        }
+        const auto *w = output_[socket]->errors[r];
+        errors2 |= w[0] | w[16] | w[32];
+      }
+      plan->rope_offset = 0;
+      plan->tokens[0] = anchor0;
+      plan->sample = saved_sample;
+      if (errors2) return false;
+      std::array<spark::MarkovBeamCand, spark::markov_beam_max_cand_2pass> merged{};
+      const int merged_n = spark::merge_markov_two_pass_cands(
+          st1, leaf, output_[socket]->beam_state, merged.data(), static_cast<int>(merged.size()));
+      spark::build_markov_beam_tree(merged.data(), merged_n, anchor0, max_nodes, out, false, 0, drop_cut);
+      return true;
+    }
+  }
+
   const auto &st = output_[socket]->beam_state;
-  const int max_nodes = cards_[socket * tp]->markov_beam_nodes;
-  const bool stochastic = plan_[socket]->sample.inv_temp > 0.f;
-  const int depth_cap = plan_[socket]->sample.max_beam_depth > 0 ? plan_[socket]->sample.max_beam_depth : 0;
-  const float drop_cut = (!stochastic && plan_[socket]->sample.beam0_drop_cut > 0.f)
-                             ? plan_[socket]->sample.beam0_drop_cut
-                             : 0.f;
-  spark::build_markov_beam_tree(st.cands, st.cand_count, plan_[socket]->tokens[0], max_nodes, out, stochastic,
+  spark::build_markov_beam_tree(st.cands, st.cand_count, anchor0, max_nodes, out, stochastic,
                                 depth_cap, drop_cut);
   return true;
 }

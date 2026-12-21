@@ -1153,8 +1153,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<StepModel::SpecAccept> acc(static_cast<size_t>(N));
   std::vector<Finish> fin(static_cast<size_t>(N), Finish::none);
   std::vector<Event> evs(static_cast<size_t>(N));
-  // a candidate row's logprobs, scored once its token is drawn: (event index, row, token)
+  std::vector<std::vector<Event>> overflow_evs(static_cast<size_t>(N));
+  // a candidate row's logprobs, scored once its token is drawn: (event packet index, event index, row, token)
   struct LpLater {
+    int ev_idx;
     size_t at;
     size_t row;
     int32_t tok;
@@ -1174,6 +1176,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       const int *par = r.tree.data();
       int *path = paths.data() + off[k];
       for (int j = 0;;) {
+        if (e.n >= Event::kMaxTokens) {
+          overflow_evs[k].push_back(std::move(e));
+          e = Event{};
+          e.id = r.id;
+        }
         const size_t row_i = static_cast<size_t>(off[k]) + static_cast<size_t>(j);
         int32_t tok = dev[row_i];
         if (r.sampler) {  // the sampler's draw at this row (prepared along the row's path)
@@ -1183,7 +1190,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         TokenLogprob lp;
         if (r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)
           const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
-          if (r.host && cn > 0) lp_later[k].push_back({e.logprobs.size(), row_i, tok});
+          if (r.host && cn > 0)
+            lp_later[k].push_back({static_cast<int>(overflow_evs[k].size()), e.logprobs.size(), row_i, tok});
           else if (r.host && lp_ready[k]) Sampler::raw_logprobs_from(row, m_.vocab(), tok, r.prep_lp[static_cast<size_t>(j)], lp);
           else if (r.host) Sampler::raw_logprobs(row, m_.vocab(), tok, r.params.logprobs, lp);
           else lp = dlp[row_i];
@@ -1215,7 +1223,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
                           : r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
       TokenLogprob lp;
       if (r.params.logprobs >= 0 && r.host && cn > 0) {
-        lp_later[k].push_back({e.logprobs.size(), row_i, tok});  // from the model's records after the walk
+        lp_later[k].push_back({0, e.logprobs.size(), row_i, tok});  // from the model's records after the walk
       } else if (r.params.logprobs >= 0) {
         if (r.host && lp_ready[k]) Sampler::raw_logprobs_from(row, m_.vocab(), tok, r.prep_lp[static_cast<size_t>(j)], lp);
         else if (r.host) Sampler::raw_logprobs(row, m_.vocab(), tok, r.params.logprobs, lp);
@@ -1237,8 +1245,14 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       for (const LpLater &x : lp_later[static_cast<size_t>(k)]) lr[x.row] = active_[dec[static_cast<size_t>(k)]].get(), lt[x.row] = x.tok;
     std::vector<TokenLogprob> lps;
     device_lps(lr, lt.data(), lps);
-    for (int k = 0; k < N; ++k)
-      for (const LpLater &x : lp_later[static_cast<size_t>(k)]) evs[static_cast<size_t>(k)].logprobs[x.at] = std::move(lps[x.row]);
+    for (int k = 0; k < N; ++k) {
+      auto &ov = overflow_evs[static_cast<size_t>(k)];
+      for (const LpLater &x : lp_later[static_cast<size_t>(k)]) {
+        Event &dst_ev = (x.ev_idx >= 0 && static_cast<size_t>(x.ev_idx) < ov.size()) ? ov[static_cast<size_t>(x.ev_idx)]
+                                                                                      : evs[static_cast<size_t>(k)];
+        dst_ev.logprobs[x.at] = std::move(lps[x.row]);
+      }
+    }
   }
   // ACL 2025 Token Recycling: capture target top-k candidates (accepted and rejected verify rows)
   // into the shared in-RAM [vocab_id][k=8] adjacency matrix at negligible CPU cost.
@@ -1543,8 +1557,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       }
       const int slot_min_m = lk_only ? lookup_only_min_match(cfg_, *r.sam) : min_m;
       const bool build_tree = (native_tree_ok || beam_tree_active) && tree_cap >= 4;
-      const int depth_cap = std::min(build_tree ? std::max(cap, std::min(tree_cap, Event::kMaxTokens - 1)) : cap,
-                                     Event::kMaxTokens - 1);
+      const int max_tree_depth =
+          beam_tree_active ? std::min(tree_cap, SuffixDrafter::kBeamFusionMaxNodes - 1) : (Event::kMaxTokens - 1);
+      const int depth_cap = std::min(build_tree ? std::max(cap, std::min(tree_cap, max_tree_depth)) : cap,
+                                     build_tree ? max_tree_depth : (Event::kMaxTokens - 1));
       if (k == 0 && pf_ready && pf_res.request_id == r.id && pf_last_row >= 0 && pf_last_row < pf_res.rows) {
         sam_props[k] = r.sam->propose_from_prefetch(pf_res, pf_last_row, r.next, build_tree ? tree_cap : cap,
                                                     depth_cap, slot_min_m, static_cast<int32_t>(m_.vocab()),
@@ -1626,8 +1642,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   }
   {  // the going requests' tokens go to the client here, before the drafter pass below
     std::vector<Event> now;
-    for (int k = 0; k < N; ++k)
-      if (fin[static_cast<size_t>(k)] == Finish::none) now.push_back(std::move(evs[static_cast<size_t>(k)]));
+    for (int k = 0; k < N; ++k) {
+      if (fin[static_cast<size_t>(k)] == Finish::none) {
+        for (auto &oe : overflow_evs[static_cast<size_t>(k)]) now.push_back(std::move(oe));
+        now.push_back(std::move(evs[static_cast<size_t>(k)]));
+      }
+    }
     publish_early(now);
   }
   const auto t_acc0 = clock::now();
@@ -1681,6 +1701,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
                                [&](int32_t tok) { return is_stop(r, tok); });
     }
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
+      for (auto &oe : overflow_evs[static_cast<size_t>(k)]) events_.push_back(std::move(oe));
       Event &e = evs[static_cast<size_t>(k)];
       e.finish = fin[static_cast<size_t>(k)];
       events_.push_back(std::move(e));
@@ -1836,10 +1857,11 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
     return;
   }
 
-  // 2. Non-empty beam-tree fusion (P14-B): when DSpark emitted a beam8/beam16 tree, fuse
-  //    GlobalRamCorpus (3/5/8-gram RAM-REST + Token Recycling) and local SAM continuations into
-  //    r.tree inside R <= 16 (extending Beam-0 leaves up to depth 15 and grafting partial root
-  //    matches while preserving Beam-0 depth-5 protection). Leaves r.drafts/r.tree bit-identical on miss.
+  // 2. Non-empty beam-tree fusion (P14-B / P18-B): when DSpark emitted a beam8/beam16/beam32
+  //    or 2-pass depth-10 tree, fuse GlobalRamCorpus (3/5/8-gram RAM-REST + Token Recycling) and
+  //    local SAM continuations into r.tree inside R <= 32 (extending depth-5/10 leaves by 4..20
+  //    tokens while preserving Beam-0 spine and Beam-1 side-branch protection). Leaves r.drafts/r.tree
+  //    bit-identical on miss.
   if (!r.tree.empty()) {
     if (going == 1 && !r.constraint && m_.supports_native_tree() && r.tree.size() == r.drafts.size() + 1) {
       const int model_rows = std::min(m_.seg_rows_max(), m_.step_rows_at(1));
@@ -1848,9 +1870,11 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
           static_cast<int64_t>(model_rows),
           std::max<int64_t>(0, m_.capacity() - r.pos),
       }));
-      const int max_depth = static_cast<int>(std::min<int64_t>(
+      const int max_depth = static_cast<int>(std::min<int64_t>({
           static_cast<int64_t>(SuffixDrafter::kBeamFusionMaxNodes - 1),
-          std::max<int64_t>(0, m_.capacity() - r.pos - 1)));
+          static_cast<int64_t>(std::max(0, max_nodes - 1)),
+          std::max<int64_t>(0, m_.capacity() - r.pos - 1),
+      }));
       if (max_nodes >= 2 && max_depth >= 1) {
         const int min_leaf_m = std::max(SuffixDrafter::kBeamSkipMatch, sam_min_match());
         (void)r.sam->fuse_beam_tree(r.drafts, r.tree, direct, max_nodes, max_depth, min_leaf_m,
