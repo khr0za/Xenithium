@@ -963,7 +963,7 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
                   kd.template select<64, 1>(64) = esimd::slm_block_load<uint32_t, 64>(so(kKv0Off + i * 128 + 64));
 #pragma unroll
                   for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
-                  c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>(), qa0[rb]);
+                  c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>().read(), qa0[rb]);
                 }
                 {
                   esimd::simd<uint32_t, 128> kd, bd;
@@ -971,7 +971,7 @@ void csa_attn_online_impl(sycl::queue &q, const k::CsaShape &s, int hq, int card
                   kd.template select<64, 1>(64) = esimd::slm_block_load<uint32_t, 64>(so(kKv1Off + i * 128 + 64));
 #pragma unroll
                   for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
-                  c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>(), qa1[rb]);
+                  c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bd.template bit_cast_view<bf16>().read(), qa1[rb]);
                 }
                 const int sp_base = kSpOff + (w_id * kI + i) * 128;
                 esimd::slm_block_store<float, 64>(so(sp_base), esimd::simd<float, 64>(c8.template select<64, 1>(0)));

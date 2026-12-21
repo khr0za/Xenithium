@@ -3016,7 +3016,7 @@ sycl::event b1_fused_gate_up(sycl::queue &q, const MoeShape &s, int kM, const bf
             simd<float, 8> red(0.f);
             for (int p = 0; p < S; ++p)
               red += esimd::slm_block_load<float, 8>(kTab + static_cast<uint32_t>((proj_base + p) * 8 * sizeof(float)));
-            const simd<bf16, 8> out_bf = red;
+            simd<bf16, 8> out_bf = red;
             bf16 *hp = hbuf + static_cast<size_t>(u) * kM * HW + dst_col;
             esimd::block_store<uint32_t, 4>(reinterpret_cast<uint32_t *>(hp), out_bf.template bit_cast_view<uint32_t>().read());
           }
@@ -3264,7 +3264,7 @@ inline void wide_gu_store(const WideArgs &a, simd<float, PR * R> sums, const siz
         simd<float, R> red(0.f);
         for (int p = 0; p < a.S; ++p)
           red += esimd::slm_block_load<float, R>(tab + static_cast<uint32_t>(((proj_base + p) * PR + m) * R * sizeof(float)));
-        const simd<bf16, R> out_bf = red;
+        simd<bf16, R> out_bf = red;
         bf16 *hp = a.h + dst_entry[m] * a.HW + dst_col;
         esimd::block_store<uint32_t, R / 2>(reinterpret_cast<uint32_t *>(hp), out_bf.template bit_cast_view<uint32_t>().read());
       }

@@ -436,7 +436,7 @@ sycl::event attn_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool
             }
           } else {
             const int g = i / kG, h = i % kG;
-#pragma unroll 1
+#pragma unroll
             for (int sub = 0; sub < kSubs; ++sub) {
               if (sub * 16 >= nt) break;
               if (sub > 0) esimd::barrier();
@@ -722,7 +722,7 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
               esimd::simd<bf16, kG * 16> qa_cur(bf16(0.f));
               if (live && nt_r > 0) qa_cur = load_q_row(r_g, vp);
               esimd::simd<float, kTile> sv_r(-INFINITY);
-#pragma unroll 1
+#pragma unroll
               for (int sub = 0; sub < kSubs; ++sub) {
                 esimd::simd<float, 128> c8(0.f);
                 if (live && sub * 16 < nt_r) {
@@ -928,7 +928,7 @@ sycl::event attn_tree_launch(sycl::queue &q, const CsaShape &s, const CsaTp &tp,
 #pragma unroll
           for (int sidx = 0; sidx < kSvPerThread; ++sidx) sv[sidx] = -INFINITY;
 
-#pragma unroll 1
+#pragma unroll
           for (int sub = 0; sub < kSubs; ++sub) {
             if (sub * 16 >= nt) break;
             esimd::simd<bf16, 256> bk;
