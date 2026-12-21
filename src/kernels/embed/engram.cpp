@@ -3,11 +3,14 @@
 #include "../../arch/deepseek41/engram_table.hpp"
 #include "xenithium/rt/l0.hpp"
 
+#include <algorithm>
 #include <atomic>
-#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <cmath>
 #include <functional>
 #include <stdexcept>
+#include <utility>
+
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -130,7 +133,12 @@ struct Staging final : eg::Buffers {
     ctx.free(ready);
   }
   void reset() override {
-    if (failure) std::rethrow_exception(failure);
+    if (failure) {
+      auto ex = std::exchange(failure, nullptr);
+      std::fill_n(ready, kReadyWords, 0u);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      std::rethrow_exception(ex);
+    }
     if (std::atomic_ref(ready[kReadyL14Err]).exchange(0u, std::memory_order_acq_rel) != 0u) {
       std::fill_n(ready, kReadyWords, 0u);
       std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -144,7 +152,7 @@ struct Staging final : eg::Buffers {
     try {
       for (size_t i = 0; i < cards.size(); ++i) {
         const float *src = (kv_node1 && i >= 4) ? kv_node1 : kv;
-        cards[i].dma.copy(cards[i].dst, src, rows * eg::outputs * sizeof(float), false);
+        cards[i].dma.copy(cards[i].dst, src, static_cast<size_t>(rows) * eg::outputs * sizeof(float), false);
       }
       for (auto &card : cards) card.dma.wait();
     } catch (...) {
@@ -209,6 +217,9 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
   }
   uint32_t *ready = b.ready;
   if (first) {
+    // At R=1, restore 1-launch local dense_gemm on Layer 1 (after registering dev in b.cards
+    // so Layer 14 CPU async still sees all ranks).
+    if (rows == 1) return nullptr;
     if (b.bound && b.cards.size() < 4) return nullptr;
     auto &out = b.quad_kv[rank / 4];
     if (!out) {
@@ -277,6 +288,9 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
       if (!state) {
         const uint64_t t0 = esimd::rdtsc();
         while (!state) {
+          const uint64_t t1 = esimd::rdtsc();
+          while (esimd::rdtsc() - t1 < 256u) {
+          }
           esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
           state = esimd::block_load<uint32_t, 16>(flag, uc64)[0];
           if (!state && esimd::rdtsc() - t0 > wait_cycles) break;

@@ -188,9 +188,104 @@ int run_ds(const char *gd, const char *wd) {
   return 0;
 }
 
+// Host model of P5-A mHC VNNI packing ([24][K] -> [K/32][4][256]) and KC=32/KC=8 chunk schedules.
+void test_p5a_vnni_and_kc_schedule() {
+  for (const int H : {4096, 5120}) {
+    const int K = 4 * H;
+    const int kchunks_cap = K / 512;  // mhc_kchunks(s)
+    // 1. KC=32 decode/mid-batch coverage (WG=20 at H=5120, WG=16 at H=4096).
+    const int wg = (H == 5120) ? 20 : 16;
+    const int qtr_n = wg / 4;
+    const int kc_dec = H / (qtr_n * 32);
+    bool ok_dec = (kc_dec == 32 && kc_dec <= kchunks_cap);
+    std::vector<uint8_t> seen(static_cast<size_t>(K), 0);
+    for (int kc = 0; kc < kc_dec; ++kc) {
+      for (int lid = 0; lid < wg; ++lid) {
+        const int st = lid / qtr_n, qtr = lid % qtr_n;
+        const int h0 = (kc * qtr_n + qtr) * 32;
+        const int kcol = st * H + h0;
+        for (int e = 0; e < 32; ++e) {
+          if (kcol + e < 0 || kcol + e >= K || seen[static_cast<size_t>(kcol + e)] != 0) ok_dec = false;
+          else seen[static_cast<size_t>(kcol + e)] = 1;
+        }
+      }
+    }
+    for (uint8_t v : seen) ok_dec = ok_dec && (v == 1);
+    expect(ok_dec, "mHC P5-A KC=32 (WG=" + std::to_string(wg) + ") covers H=" + std::to_string(H) + " exactly once");
+
+    // 2. KC=8 prefill coverage (WG=16, kSteps = mhc_kchunks / 8).
+    const int ksteps = kchunks_cap / 8;
+    bool ok_pf = (kchunks_cap % 8 == 0 && 8 <= kchunks_cap);
+    seen.assign(static_cast<size_t>(K), 0);
+    for (int kc = 0; kc < 8; ++kc) {
+      for (int ks = 0; ks < ksteps; ++ks) {
+        for (int lid = 0; lid < 16; ++lid) {
+          const int st = lid >> 2, qtr = lid & 3;
+          const int h0 = (kc * ksteps + ks) * 128 + qtr * 32;
+          const int kcol = st * H + h0;
+          for (int e = 0; e < 32; ++e) {
+            if (kcol + e < 0 || kcol + e >= K || seen[static_cast<size_t>(kcol + e)] != 0) ok_pf = false;
+            else seen[static_cast<size_t>(kcol + e)] = 1;
+          }
+        }
+      }
+    }
+    for (uint8_t v : seen) ok_pf = ok_pf && (v == 1);
+    expect(ok_pf, "mHC P5-A KC=8 (kSteps=" + std::to_string(ksteps) + ") covers H=" + std::to_string(H) + " exactly once");
+  }
+
+  // 3. Bit-exact VNNI B-tile layout equivalence vs row-major [24][K] DPAS operands.
+  constexpr int kChunk = 32, K = 4 * 5120, c = 17, kcol = c * kChunk;
+  std::vector<uint16_t> fn(static_cast<size_t>(k::kMhcMixes) * K, 0);
+  for (int j = 0; j < k::kMhcMixes; ++j)
+    for (int e = 0; e < kChunk; ++e)
+      fn[static_cast<size_t>(j) * K + kcol + e] = k::bf16_bits(((j * 37 + e * 13) % 97 - 48) * 0.02f);
+  std::vector<uint16_t> vnni(1024, 0);  // 4 DPAS B-tiles [bk00, bk01, bk10, bk11] of 256 bf16
+  for (int tile = 0; tile < 2; ++tile) {
+    const int j_lim = tile == 0 ? 16 : 8;
+    for (int half = 0; half < 2; ++half) {
+      uint16_t *dst = vnni.data() + (tile * 2 + half) * 256;
+      for (int p = 0; p < 8; ++p)
+        for (int j = 0; j < j_lim; ++j) {
+          dst[(p * 16 + j) * 2 + 0] = fn[static_cast<size_t>(tile * 16 + j) * K + kcol + half * 16 + 2 * p];
+          dst[(p * 16 + j) * 2 + 1] = fn[static_cast<size_t>(tile * 16 + j) * K + kcol + half * 16 + 2 * p + 1];
+        }
+    }
+  }
+  std::vector<uint16_t> act(kChunk);
+  for (int e = 0; e < kChunk; ++e) act[e] = k::bf16_bits(((e * 19 + 5) % 41 - 20) * 0.05f);
+  bool vnni_exact = true;
+  for (int j = 0; j < k::kMhcMixes; ++j) {
+    const int tile = j / 16, lane = j % 16;
+    float ref_dot = 0.f, vnni_dot = 0.f;
+    for (int half = 0; half < 2; ++half) {
+      const uint16_t *b = vnni.data() + (tile * 2 + half) * 256;
+      for (int p = 0; p < 8; ++p) {
+        const float a0 = k::bf16_value(act[half * 16 + 2 * p]);
+        const float a1 = k::bf16_value(act[half * 16 + 2 * p + 1]);
+        const float w0 = k::bf16_value(fn[static_cast<size_t>(j) * K + kcol + half * 16 + 2 * p]);
+        const float w1 = k::bf16_value(fn[static_cast<size_t>(j) * K + kcol + half * 16 + 2 * p + 1]);
+        const float v0 = k::bf16_value(b[(p * 16 + lane) * 2 + 0]);
+        const float v1 = k::bf16_value(b[(p * 16 + lane) * 2 + 1]);
+        ref_dot += a0 * w0 + a1 * w1;
+        vnni_dot += a0 * v0 + a1 * v1;
+      }
+    }
+    if (std::memcmp(&ref_dot, &vnni_dot, sizeof(float)) != 0) vnni_exact = false;
+  }
+  for (int half = 0; half < 2; ++half) {
+    const uint16_t *b = vnni.data() + (2 + half) * 256;
+    for (int p = 0; p < 8; ++p)
+      for (int lane = 8; lane < 16; ++lane)
+        if (b[(p * 16 + lane) * 2] != 0 || b[(p * 16 + lane) * 2 + 1] != 0) vnni_exact = false;
+  }
+  expect(vnni_exact, "mHC P5-A VNNI B-tile layout bit-identical to row-major fn with zero-padded Tile 1");
+}
+
 }  // namespace
 
 int main() {
+  test_p5a_vnni_and_kc_schedule();
   const char *gd = std::getenv("XEN_GLM_GOLDEN"), *wd = std::getenv("XEN_MHC_WEIGHTS");
   const char *dgd = std::getenv("XEN_DS_GOLDEN"), *dwd = std::getenv("XEN_DS_MHC_WEIGHTS");
   if (dgd && dwd) run_ds(dgd, dwd);

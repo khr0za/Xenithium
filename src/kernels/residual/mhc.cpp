@@ -3,9 +3,14 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
+
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "residual/mhc_esimd.hpp"
+#include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -316,6 +321,121 @@ sycl::event collapse_launch(sycl::queue &q, const MhcShape &s, int rows, const m
 
 }  // namespace
 
+namespace mhc_esimd {
+namespace {
+
+struct FnKey {
+  ze_context_handle_t ctx;
+  ze_device_handle_t dev;
+  const void *fn;
+  bool operator==(const FnKey &o) const = default;
+};
+
+struct FnKeyHash {
+  size_t operator()(const FnKey &k) const noexcept {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(k.ctx);
+    const uintptr_t b = reinterpret_cast<uintptr_t>(k.dev);
+    const uintptr_t c = reinterpret_cast<uintptr_t>(k.fn);
+    return (a * 11400714819323198485ull) ^ (b * 14029467366897019727ull) ^ (c >> 4);
+  }
+};
+
+struct FnEntry {
+  sycl::context sctx;
+  uint64_t alloc_id = 0;
+  uint64_t seq = 0;
+  int K = 0;
+  bf16 *vnni = nullptr;
+};
+
+struct FnCache {
+  std::mutex mu;
+  std::unordered_map<FnKey, FnEntry, FnKeyHash> map;
+  uint64_t next_seq = 1;
+};
+
+constexpr size_t kMaxFnCachePerCtx = 2048;
+
+FnCache &fn_cache() {
+  // Immortal singleton: avoids calling zeMemFree after Fabric destroys ze_context at process exit.
+  static auto *cache = new FnCache();
+  return *cache;
+}
+
+}  // namespace
+
+bool cache_enabled() { return g_cache; }
+
+const bf16 *cached_fn_vnni(sycl::queue &q, int K, const bf16 *fn) {
+  if (!fn || K <= 0 || (K % kChunk) != 0) return nullptr;
+  if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero) return nullptr;
+  const sycl::context sctx = q.get_context();
+  const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(sctx);
+  const auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+  ze_memory_allocation_properties_t props{};
+  props.stype = ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES;
+  if (zeMemGetAllocProperties(zctx, fn, &props, nullptr) != ZE_RESULT_SUCCESS || props.id == 0) return nullptr;
+
+  const FnKey key{zctx, zdev, fn};
+  FnCache &cache = fn_cache();
+  {
+    std::lock_guard<std::mutex> lk(cache.mu);
+    const auto it = cache.map.find(key);
+    if (it != cache.map.end() && it->second.sctx == sctx && it->second.alloc_id == props.id && it->second.K == K)
+      return it->second.vnni;
+  }
+
+  // Allocate and pack on a non-recording in-order queue so SYCL command-graph capture on q stays pure.
+  const size_t bytes = static_cast<size_t>(K / kChunk) * kVnniChunkElems * sizeof(bf16);
+  ze_device_mem_alloc_desc_t desc{};
+  desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+  void *raw = nullptr;
+  if (zeMemAllocDevice(zctx, &desc, bytes, 4096, zdev, &raw) != ZE_RESULT_SUCCESS || !raw) return nullptr;
+  auto *packed = static_cast<bf16 *>(raw);
+  try {
+    sycl::queue pack_q(sctx, q.get_device(), sycl::property_list{sycl::property::queue::in_order()});
+    pack_fn_vnni(pack_q, K, fn, packed).wait_and_throw();
+  } catch (...) {
+    (void)zeMemFree(zctx, packed);
+    return nullptr;
+  }
+
+  bf16 *to_free = nullptr;
+  bf16 *evict_free = nullptr;
+  const bf16 *result = packed;
+  {
+    std::lock_guard<std::mutex> lk(cache.mu);
+    const auto it = cache.map.find(key);
+    if (it != cache.map.end()) {
+      if (it->second.sctx == sctx && it->second.alloc_id == props.id && it->second.K == K) {
+        result = it->second.vnni;
+        to_free = packed;
+      } else {
+        if (it->second.sctx == sctx) to_free = it->second.vnni;
+        it->second = FnEntry{sctx, props.id, cache.next_seq++, K, packed};
+      }
+    } else {
+      size_t ctx_count = 0;
+      auto oldest = cache.map.end();
+      for (auto cur = cache.map.begin(); cur != cache.map.end(); ++cur) {
+        if (cur->first.ctx != zctx || cur->second.sctx != sctx) continue;
+        ++ctx_count;
+        if (oldest == cache.map.end() || cur->second.seq < oldest->second.seq) oldest = cur;
+      }
+      if (ctx_count >= kMaxFnCachePerCtx && oldest != cache.map.end()) {
+        evict_free = oldest->second.vnni;
+        cache.map.erase(oldest);
+      }
+      cache.map.emplace(key, FnEntry{sctx, props.id, cache.next_seq++, K, packed});
+    }
+  }
+  if (to_free) (void)zeMemFree(zctx, to_free);
+  if (evict_free) (void)zeMemFree(zctx, evict_free);
+  return result;
+}
+
+}  // namespace mhc_esimd
+
 void mhc_cache_set(bool on) { g_cache = on; }
 
 MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
@@ -323,9 +443,10 @@ MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *r
   check(s, rows, w, sc);
   auto *r = const_cast<mhc_bf16 *>(res);  // only POST writes it
   if (mhc_esimd::can_esimd_hidden(s)) {
-    if (!norm_w) return {mhc_esimd::pre_esimd<false, false, false>(q, s, rows, r, nullptr, w, sc, nullptr, x, mix, prev)};
-    return g_cache ? MhcEvents{mhc_esimd::pre_esimd<true, false, true>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)}
-                   : MhcEvents{mhc_esimd::pre_esimd<true, false, false>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)};
+    const mhc_bf16 *fn_vnni = mhc_esimd::cached_fn_vnni(q, s.width(), w.fn);
+    if (!norm_w) return {mhc_esimd::pre_esimd<false, false, false>(q, s, rows, r, nullptr, w, sc, nullptr, x, mix, prev, fn_vnni)};
+    return g_cache ? MhcEvents{mhc_esimd::pre_esimd<true, false, true>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev, fn_vnni)}
+                   : MhcEvents{mhc_esimd::pre_esimd<true, false, false>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev, fn_vnni)};
   }
   if (norm_w && cached(s)) return {pre_launch<true, false, kCachePairs>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)};
   return {norm_w ? pre_launch<true, false>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)
@@ -336,9 +457,10 @@ MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *re
                        const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev) {
   check(s, rows, w, sc);
   if (mhc_esimd::can_esimd_hidden(s)) {
-    if (!norm_w) return {mhc_esimd::pre_esimd<false, true, false>(q, s, rows, res, block, w, sc, nullptr, x, mix, prev)};
-    return g_cache ? MhcEvents{mhc_esimd::pre_esimd<true, true, true>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)}
-                   : MhcEvents{mhc_esimd::pre_esimd<true, true, false>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)};
+    const mhc_bf16 *fn_vnni = mhc_esimd::cached_fn_vnni(q, s.width(), w.fn);
+    if (!norm_w) return {mhc_esimd::pre_esimd<false, true, false>(q, s, rows, res, block, w, sc, nullptr, x, mix, prev, fn_vnni)};
+    return g_cache ? MhcEvents{mhc_esimd::pre_esimd<true, true, true>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev, fn_vnni)}
+                   : MhcEvents{mhc_esimd::pre_esimd<true, true, false>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev, fn_vnni)};
   }
   if (norm_w && cached(s)) return {pre_launch<true, true, kCachePairs>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)};
   return {norm_w ? pre_launch<true, true>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)
