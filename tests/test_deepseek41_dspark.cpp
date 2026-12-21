@@ -3245,6 +3245,25 @@ static void check_p19_b16_draft_sched() {
       !(cost.unique_experts(64) > 120.0))
     throw std::runtime_error("P19-B16: U(R) does not follow the measured expert count");
 
+  // 4. P20: a restored prefix gives the first draft its prompt match, without a draft launch.
+  for (bool restored : {false, true}) {
+    WindowMock m;
+    auto lk = opt;
+    lk.lookup = 3;
+    Sched s(m, B, lk);
+    const std::vector<int32_t> prefix{7, 11, 12, 13, 14, 15, 16, 8}, rest{9, 11, 12};
+    s.begin(0);
+    if (restored) s.prompt(0, prefix.data(), static_cast<int>(prefix.size()));
+    s.prompt(0, rest.data(), static_cast<int>(rest.size()));
+    const auto got = s.first(0, 13, 3, B);
+    if (m.sync_drafts != int(!restored) || (restored && got != std::vector<int32_t>{14, 15, 16}))
+      throw std::runtime_error("P20-B16: wrong first draft after a restored prefix");
+  }
+  // P20: a deep lookup row is worth less than a neural row at depth 3, and the first lookup row more.
+  using xenithium::core::lookup_row_gain;
+  if (!(lookup_row_gain(0.88f, 15) < 0.6 * 0.6 * 0.6) || !(lookup_row_gain(0.88f, 1) > 0.6))
+    throw std::runtime_error("P20-B16: wrong lookup row gain");
+
   std::cout << "DSpark P19-B16: 48-row drafts, 32/48/64/mixed verify rows, pre-draft reuse, measured U(R)\n";
 }
 

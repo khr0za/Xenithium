@@ -618,6 +618,10 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
     if constexpr (requires { m_.note_prompt(slot, total, restored); })
       m_.note_prompt(slot, total, restored);
   }
+  void note_restored(int slot, const int32_t *tokens, int64_t n) override {
+    check_slot(slot);
+    spark_.prompt(slot, tokens, static_cast<int>(n));
+  }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
     (void)next;
     run_prompt(slot, tokens, n, nullptr);

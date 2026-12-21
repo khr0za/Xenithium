@@ -99,6 +99,7 @@ class BareLookupDisabledStepModel final : public core::StepModel {
   void begin(int slot) override { inner_->begin(slot); }
   bool recover(const std::exception &e) override { return inner_->recover(e); }
   void note_prompt(int slot, int64_t total, int64_t restored) override { inner_->note_prompt(slot, total, restored); }
+  void note_restored(int slot, const int32_t *tokens, int64_t n) override { inner_->note_restored(slot, tokens, n); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { inner_->prefill(slot, tokens, n, next); }
   bool prompt_logprobs() const override { return inner_->prompt_logprobs(); }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override {

@@ -860,7 +860,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         if (rr[static_cast<size_t>(k)] <= 1) continue;
         const Req &r = *active_[dec[static_cast<size_t>(k)]];
         const int cur_d = rr[static_cast<size_t>(k)] - 1;
-        const double g = r.lk_used ? (r.sam ? static_cast<double>(r.sam->rate()) : 0.90)
+        const double g = r.lk_used ? lookup_row_gain(r.sam ? r.sam->rate() : 0.90f, cur_d)
                                    : (expected_tokens(r, cur_d) - expected_tokens(r, cur_d - 1));
         if (w < 0 || g < w_gain) {
           w = k;
@@ -3106,6 +3106,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     std::fprintf(stderr, "prefix: %lld of %lld prompt tokens from slot %d (%s) into slot %d\n", static_cast<long long>(start),
                  static_cast<long long>(TN), best.src, in_place ? (best.snap < 0 ? "live state" : "snapshot, in place") : "snapshot, copied", dst);
   m_.note_prompt(dst,TN,start);
+  if (start > 0) m_.note_restored(dst, T.data(), start);
   return dst;
 }
 
