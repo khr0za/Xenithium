@@ -1,5 +1,7 @@
 #include "pp2_tp4.hpp"
 
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+
 #include "head.hpp"
 #include "xenithium/util/env.hpp"
 #include "model_internal.hpp"
@@ -19,22 +21,55 @@ ModelOptions encoder_options(ModelOptions options) {
   return options;
 }
 
-struct Endpoint {
-  Fabric &fabric;
-  Head &head;
-  sycl::queue &queue(int r) { return fabric.compute(r); }
-  Head::bf16 *res(int r) { return head.res(r); }
+struct Receiver {
+  Head::bf16 *data[pp2::ranks];
+  Head::bf16 *res(int r) { return data[r]; }
 };
 }  // namespace
+
+struct pp2::Handoff::Link {
+  Head &head;
+  std::vector<sycl::queue> queues;
+
+  explicit Link(Fabric &fabric, Head &sender) : head(sender) {
+    for (int r = 0; r < ranks; ++r) {
+      const auto family = l0::query_queue_families(fabric.ze_device(r));
+      if (family.copy < 0 || family.copy == family.compute)
+        throw std::runtime_error("deepseek41 PP2 requires a dedicated copy engine");
+      // Import an asynchronous copy-only list in the sender's card context.
+      // A default SYCL queue can route device-to-device copies to compute.
+      ze_command_queue_desc_t desc{};
+      desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+      desc.ordinal = family.copy;
+      desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+      desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+      ze_command_list_handle_t list{};
+      l0::check(zeCommandListCreateImmediate(fabric.ze_context(), fabric.ze_device(r), &desc, &list),
+                "PP2 copy engine");
+      queues.push_back(sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(
+          {list, fabric.device(r), sycl::ext::oneapi::level_zero::ownership::transfer, Fabric::queue_props(false)},
+          fabric.card_context(r)));
+    }
+  }
+
+  sycl::queue &queue(int r) { return queues[r]; }
+  Head::bf16 *res(int r) { return head.res(r); }
+};
 
 Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::string &dir, ModelOptions options)
     : first(check_cards(parent), 0, pp2::ranks), second(parent, pp2::ranks, pp2::ranks),
       encoder(loader, first, dir, encoder_options(options), true),
       continuous(util::env_unless_zero("XEN_DS41_PP2_CONTINUOUS")) {
+  handoff[0].link = handoff[1].link = std::make_shared<pp2::Handoff::Link>(first, *encoder.head_);
   const auto &stats = encoder.load_stats();
   std::fprintf(stderr, "deepseek41 PP2: cards 0-3 layers 0-19, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
                static_cast<unsigned long long>(stats.dense_bytes[0]), static_cast<long long>(stats.hot_bytes[0]),
                static_cast<unsigned long long>(stats.slot_bytes), static_cast<long long>(stats.cold_experts));
+}
+
+void pp2::Handoff::drain() {
+  if (link) for (auto &q : link->queues) q.wait();
+  pending_ = {};
 }
 
 void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, int width) {
@@ -53,10 +88,11 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
     // Only the in-order sender queues see remote addresses (rank ^ 4).
     std::array<sycl::event, pp2::ranks> done;
     for (int c = 0; c < pp2::ranks; ++c) {
-      auto &q = input.fab_.compute(c);
+      auto &q = pp_->handoff[0].link->queue(c);
       const auto &src = input.group_->card[c];
       const auto &dst = group_->card[c];
-      q.memcpy(dst.next_res, src.res, static_cast<size_t>(b.rows) * cfg_.hc * cfg_.hidden * sizeof(*src.res));
+      const auto ready = input.fab_.compute(c).ext_oneapi_submit_barrier();
+      q.memcpy(dst.next_res, src.res, static_cast<size_t>(b.rows) * cfg_.hc * cfg_.hidden * sizeof(*src.res), ready);
       done[c] = q.memcpy(dst.next_mix, src.mix, b.rows * sizeof(*src.mix));
     }
     for (auto &e : done) e.wait_and_throw();
@@ -86,7 +122,11 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
 void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt,
                           bool all_heads, const std::function<void(int, int)> &each) {
   auto &input = pp_->encoder;
-  Endpoint src{pp_->first, *input.head_}, dst{pp_->second, *head_};
+  Receiver dst[2];
+  for (int lane = 0; lane < 2; ++lane) {
+    head_->lane = lane;
+    for (int c = 0; c < nc_; ++c) dst[lane].data[c] = head_->res(c);
+  }
   pp_->prefix.clear();
   for (int i = 0; i < n; ++i)
     if (tokens[i] < 0 || tokens[i] >= cfg_.vocab) throw std::invalid_argument("deepseek41 PP2 token outside the vocabulary");
@@ -103,52 +143,65 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   const bool primed = continuous && carry.matches(slots, count, pos_, tokens, seg_rows);
   if (primed) carry.commit(input.pos_, input.seq_);
   carry = {};
+  bool encoder_recorded = false;
   auto encode = [&](pp2::Chunk chunk) {
     input.head_->lane = (chunk.begin / cap) & 1;
     input.recorded_ = false;
     input.run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows);
-    recorded_ |= input.recorded_;
+    encoder_recorded |= input.recorded_;
   };
   auto copy = [&](pp2::Chunk chunk) {
-    head_->lane = input.head_->lane;
-    pp_->handoff[head_->lane].transfer(src, dst, chunk.rows, cfg_.hidden);
+    const int lane = (chunk.begin / cap) & 1;
+    auto &handoff = pp_->handoff[lane];
+    handoff.transfer(*handoff.link, dst[lane], chunk.rows, cfg_.hidden);
   };
-  auto decode = [&](pp2::Chunk chunk, const auto &lookahead) {
+  auto draft = [&](const auto &members, const auto &anchors, const auto &starts) {
+    int64_t positions[kMaxSlots]{};
+    for (size_t i = 0; i < members.size(); ++i) positions[members[i]] = starts[i];
+    return gpu_draft(members, anchors, preview.depth, positions);
+  };
+  auto decode = [&](pp2::Chunk chunk, bool last) {
+    head_->lane = (chunk.begin / cap) & 1;
     pp_->handoff[head_->lane].consume();
-    const bool last = chunk.begin + chunk.rows == n;
     const bool project = all_heads || last;
-    run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows, project, lookahead);
+    auto run = [&] {
+      run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows, project);
+    };
     if (seg_rows && !last) {
+      // Graphs are keyed by lane and segment width. Keep the output
+      // address stable even when a host request joins a greedy batch.
+      std::array<float *, pp2::ranks> prefix;
+      for (int c = 0; c < nc_; ++c) prefix[c] = cards_[c]->prefix_logits;
+      pp2::with_logits(*head_, prefix, run);
       pp_->prefix = head_->tokens(0, chunk.rows);
-      for (int c = 0; c < nc_; ++c)
-        fab_.compute(c).memcpy(cards_[c]->prefix_logits, head_->card(c).logits,
-                               static_cast<size_t>(chunk.rows) * head_->vocab_per_card() * sizeof(float));
-      if (continuous) {
-        auto draft = [&](const auto &first, const auto &anchors, const auto &starts) {
-          int64_t positions[kMaxSlots]{};
-          for (size_t i = 0; i < first.size(); ++i) positions[first[i]] = starts[i];
-          return gpu_draft(first, anchors, preview.depth, positions);
-        };
+      if (continuous)
         carry.predict(slots, count, pos_, cap_, tokens, seg_rows, pp_->prefix, preview.lengths,
                       preview.depth, preview.width, preview.cutoff, cfg_.eos, draft);
-      }
+    } else {
+      run();
+      // DSpark uses lane zero for scratch. Keep the next first half
+      // on the sender until the second draft has finished.
+      if (carry.width && preview.depth)
+        carry.predict(slots, count, pos_, cap_, tokens + chunk.begin, seg_rows, head_->tokens(0, chunk.rows),
+                      preview.lengths, preview.depth, preview.width, preview.cutoff, cfg_.eos, draft, true);
     }
     if (each && project) each(chunk.begin, chunk.rows);
   };
-  // Stage 1 has submitted the last half. Prepare the next first half
-  // on the other socket. Both queues finish before returning to the engine,
-  // so a prompt, cancellation or slot reset can simply forget this result.
   auto tail = [&] {
-    if (!carry.width) return;
     input.head_->lane = 0;
     carry.stage(input.pos_, input.seq_, [&](const auto *ids, int rows, const int *members, int width) {
       input.run_step(ids, rows, members, width);
-      recorded_ |= input.recorded_;
+      encoder_recorded |= input.recorded_;
     });
   };
   input.in_prompt_ = prompt;
   try {
-    pp2::pipeline(n, cap, encode, copy, decode, primed, tail);
+    pp2::pipeline(n, cap, encode, copy, [&](pp2::Chunk chunk, auto next) {
+      const bool last = chunk.begin + chunk.rows == n;
+      if (!last || carry.width) pp2::overlap(next, [&] { decode(chunk, last); });
+      else decode(chunk, last);
+    }, primed, tail);
+    recorded_ |= encoder_recorded;
   } catch (...) {
     input.in_prompt_ = false;
     drain();

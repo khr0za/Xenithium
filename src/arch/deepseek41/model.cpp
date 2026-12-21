@@ -308,14 +308,26 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   ls_.dense_s = dense_->stats().total_s;
   for (int c = 0; c < nc_; ++c) ls_.dense_bytes[static_cast<size_t>(c)] = dense_->stats().card_alloc.at(static_cast<size_t>(c));
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, p.drafter);
-  if (!opt.dspark_path.empty() && !dspark_) {
-    head_->spark = std::make_unique<DSparkGpu>(fab, *head_, opt.dspark_path, opt.step_graphs && !fab.profiling(), slots_);
-  }
   const SetAlloc set_alloc = [this](int c, size_t bytes) {
     void *ptr = fab_.alloc(static_cast<size_t>(c), bytes);
     set_mem_.push_back(ptr);
     return ptr;
   };
+  if (!opt.dspark_path.empty() && !dspark_) {
+    auto load_draft = [&] {
+      head_->spark = std::make_unique<DSparkGpu>(fab, *head_, opt.dspark_path, opt.step_graphs && !fab.profiling(), slots_);
+    };
+    if (pp_ && pp_->continuous && slots_ > 1) {
+      // DSpark retains these pointers. Its second draft must leave both
+      // target projections intact for a late host logits request.
+      std::array<float *, pp2::ranks> logits;
+      for (int c = 0; c < nc_; ++c)
+        logits[c] = static_cast<float *>(set_alloc(c, Head::kRows * head_->vocab_per_card() * sizeof(float)));
+      pp2::with_logits(*head_, logits, load_draft);
+    } else {
+      load_draft();
+    }
+  }
   sets_ = std::make_unique<Sets>(Sets{MhcSet::from(*dense_, cfg_, nc_), CsaSet::from(fab, *dense_, cfg_, nc_, static_cast<int>(cap_), set_alloc),
                                       EngramSet::from(*dense_, cfg_, nc_), MoeSet::from(*dense_, cfg_, nc_)});
   Sets &S = *sets_;
@@ -621,6 +633,7 @@ void Model::drain() {
     pp_->carry = {};
     pp_->preview = {};
     pp_->encoder.drain();
+    for (auto &handoff : pp_->handoff) handoff.drain();
   }
   fab_.drain();
   // A submission failure can leave uploads without a dependent compute event.
@@ -1274,19 +1287,8 @@ std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const st
   if (depth <= 0) return std::vector<DraftRow>(slots.size());
   if (head_->spark) {
     if (pp_) {
-      auto &carry = pp_->carry;
-      const size_t half = carry.drafts.size();
-      if (half && depth == int(carry.drafts.front().ids.size()) && slots == carry.members) {
-        bool match = true;
-        for (size_t i = 0; i < half; ++i)
-          match &= pos_[slots[i]] == carry.starts[i] && anchors[i] == carry.tokens[i * carry.width];
-        if (match) {
-          auto first = std::move(carry.drafts);
-          auto rest = gpu_draft({slots.begin() + half, slots.end()}, {anchors.begin() + half, anchors.end()}, depth, pos_);
-          first.insert(first.end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
-          return first;
-        }
-      }
+      auto cached = pp_->carry.take_drafts(slots, anchors, depth, pos_);
+      if (!cached.empty()) return cached;
     }
     return gpu_draft(slots, anchors, depth, pos_);
   }

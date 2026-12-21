@@ -8,6 +8,7 @@
 #include "xenithium/model/config.hpp"
 
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -193,8 +194,8 @@ void parity(const d::Config &cfg, int batch, int width) {
     result[r] = tp8.run(seed[r], expected[r]);
   }
 
-  HostGroup src(n), dst(n);
-  pp::Handoff handoff;
+  HostGroup src(n), dst[] = {HostGroup(n), HostGroup(n)};
+  pp::Handoff handoff[2];
   int produced = 0, consumed = 0;
   auto encode = [&](pp::Chunk b) {
     check(b.begin == produced, "encoder schedule");
@@ -208,18 +209,19 @@ void parity(const d::Config &cfg, int batch, int width) {
       ++produced;
     }
   };
-  auto copy = [&](pp::Chunk b) { handoff.transfer(src, dst, b.rows, H); };
+  auto copy = [&](pp::Chunk b) { handoff[b.begin != 0].transfer(src, dst[b.begin != 0], b.rows, H); };
   auto decode = [&](pp::Chunk b, auto lookahead) {
-    handoff.consume();
+    auto &received = dst[b.begin != 0];
+    handoff[b.begin != 0].consume();
     check(consumed == b.begin && produced == b.begin + b.rows, "decoder schedule");
     for (int r = 0; r < 4; ++r)
-      check(!std::memcmp(src.res(r), dst.res(r), b.rows * (sizeof(Streams) + sizeof(k::MhcMix))), "truncated stage state");
+      check(!std::memcmp(src.res(r), received.res(r), b.rows * (sizeof(Streams) + sizeof(k::MhcMix))), "truncated stage state");
     lookahead();
     check(produced == n, "second microbatch missed the overlap");
     for (int i = 0; i < b.rows; ++i) {
       State s;
-      std::memcpy(s.res.data(), dst.res(0) + i * W, sizeof s.res);
-      std::memcpy(&s.mix, pp::mix(dst.res(0), b.rows, H) + i, sizeof s.mix);
+      std::memcpy(s.res.data(), received.res(0) + i * W, sizeof s.res);
+      std::memcpy(&s.mix, pp::mix(received.res(0), b.rows, H) + i, sizeof s.mix);
       if (consumed % width == 0) dec.reset();
       auto final = dec.run(s, got[consumed]);
       check(expected[consumed] == got[consumed], "TP8 and PP2 differ in a layer");
@@ -348,13 +350,14 @@ void schedule() {
                  next();
                  order.push_back(300 + b.begin);
                });
-  check(order == std::vector<int>{0, 132, 200, 32, 300, 132, 232, 64, 332, 101, 264, 364}, "prompt overlap and tail");
+  check(order == std::vector<int>{0, 132, 200, 32, 132, 300, 232, 64, 101, 332, 264, 364}, "prompt overlap and tail");
 
   HostGroup a(1), b(1);
   pp::Handoff link;
   for (int tick = 1; tick <= 2; ++tick) {
     for (int r = 0; r < 4; ++r) std::fill(a.data[r].begin(), a.data[r].end(), tick * 10 + r);
     link.transfer(a, b, 1, H);
+    for (int r = 0; r < 4; ++r) check(a.data[r] != b.data[r], "transfer blocked on a copy");
     link.consume();
     for (int r = 0; r < 4; ++r) check(a.data[r] == b.data[r], "misdirected peer copy");
     bool refused = false;
@@ -365,6 +368,100 @@ void schedule() {
     }
     check(refused, "reused completion flag");
   }
+}
+
+void prefix_logits() {
+  struct Head {
+    struct Card { float *logits; };
+    Card cards[4];
+    const Card &card(int r) const { return cards[r]; }
+  } head;
+  std::array<float, 4> first{}, last{}, scratch{};
+  std::array<float *, 4> prefix, draft, bound;
+  for (int r = 0; r < 4; ++r) {
+    head.cards[r].logits = &last[r];
+    prefix[r] = &first[r];
+    draft[r] = &scratch[r];
+  }
+  pp::with_logits(head, draft, [&] {
+    for (int r = 0; r < 4; ++r) bound[r] = head.card(r).logits;
+  });
+  for (bool host : {false, true}) {
+    pp::with_logits(head, prefix, [&] {
+      for (int r = 0; r < 4; ++r) *head.card(r).logits = float(4 - r);
+    });
+    for (int r = 0; r < 4; ++r) {
+      *head.card(r).logits = float(r + 1);
+      if (!host) *bound[r] = -1;
+    }
+    check(first == std::array<float, 4>{4, 3, 2, 1} && last == std::array<float, 4>{1, 2, 3, 4},
+          "draft or suffix overwrote target logits");
+  }
+}
+
+void dual_draft(int count) {
+  const int half = (count + 1) / 2;
+  std::vector<int> slots, lengths;
+  std::vector<int32_t> input, picks, anchors;
+  int64_t ends[16]{}, accepted[16]{};
+  for (int i = 0; i < count; ++i) {
+    const int slot = 15 - i;
+    slots.push_back(slot);
+    ends[slot] = 100 + i;
+    // Reject at row one, accept a two-row chain, or stop at padding.
+    lengths.push_back(i % 3 == 2 ? 1 : 2);
+    input.insert(input.end(), {3, 5});
+    picks.insert(picks.end(), {i % 3 ? 5 : 7, 11});
+    accepted[slot] = ends[slot] - (i % 3 != 1);
+    anchors.push_back(i % 3 == 1 ? 11 : picks[2 * i]);
+  }
+
+  pp::Carry carry;
+  std::promise<void> running[2], drafted[2];
+  auto stage = [&](int lane) {
+    running[lane].set_value();
+    check(drafted[lane].get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+          "draft did not overlap Stage 0");
+  };
+  int calls = 0;
+  pp::pipeline(count * 2, half * 2, [&](pp::Chunk) { stage(0); }, [](pp::Chunk) {},
+               [&](pp::Chunk chunk, auto next) {
+    const int lane = chunk.begin != 0;
+    auto draft = [&](const auto &members, const auto &ids, const auto &positions) {
+      check(running[lane].get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+            "Stage 0 did not start");
+      ++calls;
+      std::vector<d::DraftRow> rows;
+      for (size_t i = 0; i < members.size(); ++i) {
+        const int slot = members[i];
+        check(positions[i] == accepted[slot] && ids[i] == anchors[15 - slot], "wrong accepted prefix");
+        rows.push_back({{slot, 9}, {8, 6}, {0.75f, 0.25f}});
+      }
+      drafted[lane].set_value();
+      return rows;
+    };
+    pp::overlap(next, [&] {
+      carry.predict(slots.data(), count, ends, 1024, input.data() + chunk.begin, 2,
+                    {picks.begin() + chunk.begin, picks.begin() + chunk.begin + chunk.rows},
+                    lengths, 2, 3, 0.5f, -1, draft, lane);
+    });
+  }, true, [&] { stage(1); });
+  check(calls == 2 && carry.tokens.size() == size_t(half * 3), "expected two drafts and one staged half");
+  for (int i = 0; i < half; ++i)
+    check(carry.tokens[i * 3 + 2] == anchors[i], "low confidence tail was not padded");
+  auto take = [&](int depth) { return carry.take_drafts(slots, anchors, depth, accepted); };
+  check(take(1).empty(), "stale depth");
+  ++anchors.back();
+  check(take(2).empty(), "stale second anchor");
+  --anchors.back();
+  ++accepted[slots.back()];
+  check(take(2).empty(), "stale second position");
+  --accepted[slots.back()];
+  auto rows = take(2);
+  check(int(rows.size()) == count && take(2).empty(), "cache miss or duplicate consumption");
+  for (int i = 0; i < count; ++i)
+    check(rows[i].ids == std::vector<int32_t>{slots[i], 9} && rows[i].alternate[0] == 8 &&
+          rows[i].confidence[1] == 0.25f, "draft rows out of order or incomplete");
 }
 
 void tree_mask(const d::Config &cfg) {
@@ -447,6 +544,8 @@ int main() {
   for (int width : {2, 3, 4}) parity(cfg, 16, width);
   prompt_groups(cfg);
   schedule();
+  prefix_logits();
+  for (int n : {2, 3, 4, 8, 16}) dual_draft(n);
   tree_mask(cfg);
   verify_rollback();
 }
