@@ -773,7 +773,7 @@ sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, cons
   const bool b16 = w.bf16 || (QUAD && hop3::policy().quad_bf16(n));
   const int cols = QUAD ? mail::quad_cols(rows, n, b16) : pair_cols(rows, n, b16);
   const bool split = QUAD && mail::quad_split(rows, static_cast<size_t>(rows) * (n / cols));
-  if (QUAD && (rows >= hop3::kQuadCeMinRows || split)) {
+  if (QUAD && (rows >= hop3::kQuadCeMinRows || split) && !pair_sum_in_mixer(4, n, sum_wire(&w))) {
     sycl::event ce_ev;
     if (try_reduce_quad_ce(q, rows, n, part, w.quad, w.wait_cycles, w.error, b16, kM, n, p, out, &ce_ev)) return ce_ev;
   }
