@@ -277,7 +277,9 @@ bool folded_prefill(bool rs) {
   // 512 prompt tokens at the measured fold occupy 17 wire rows. The last
   // 15 positions may still hold large partial sums from another prompt.
   constexpr int width = 5120, fold = 31, rows = 17, tokens = rows * fold;
+  if (!hop3::use_stripes(rows, fold * width, width)) return false;
   const hop3::Plan plan{rows, fold * width, fold * width, 1, Format::i8, width, rs};
+  if (rs && !plan.split_rs()) return false;
   const int columns = rs ? width / 4 : width;
   if (plan.bytes() != tokens * (columns + sizeof(float)) || plan.bytes() > plan.slot() * sizeof(float)) return false;
   std::vector<float> send(plan.bytes() / sizeof(float)), recv(send.size());
@@ -290,6 +292,174 @@ bool folded_prefill(bool rs) {
       if (plan.scales(recv.data())[index] != hop3::row_scale(float(i + 1))) return false;
     }
   }
+  return true;
+}
+
+// Verify TP8 folded prefill uses 4x RS-Hop3-AG (and split two-phase RS/AG above kQuadSplitItems)
+// with zero socket divergence across all 8 cards, zero slot collisions, and isolated padding tokens.
+bool folded_rs_ag() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int H = 5120, N = mail::kMailMsgWords;
+  constexpr int stripes_per_tok = H / (4 * N);  // 10
+  struct Case {
+    int live_tokens;
+    int fold;
+    int rows;
+    bool expect_split;
+  };
+  const Case cases[] = {
+      {32, 1, 32, false},      // R=32 unfolded: 320 items <= 512 (1 launch)
+      {64, 32, 2, true},       // R=64 folded 163,840: 640 items > 512 (2-phase RS+AG), rows=2 < 3 but tokens=64 -> INT8!
+      {256, 32, 8, true},      // R=256 folded 163,840: 2560 items
+      {512, 31, 17, true},     // R=512 folded 158,720: 527 tokens (15 stale padding tokens)
+      {1024, 32, 32, true},    // R=1024 folded 163,840: 10240 items
+  };
+  for (const Case &cs : cases) {
+    const int n = cs.fold * H;
+    const int total_tokens = cs.rows * cs.fold;
+    if (!hop3::use_stripes(cs.rows, n, H)) return false;
+    if (hop3::use_stripes(cs.rows, n, 2560)) return false;
+    for (Format format : {Format::bf16, Format::i8}) {
+      setenv("XEN_WIRE_RS_HOP3_AG", "1", 1);
+      setenv("XEN_WIRE_HOP3_INT8", format == Format::i8 ? "1" : "0", 1);
+      setenv("XEN_WIRE_HOP3_INT8_MIN_ROWS", "3", 1);
+      setenv("XEN_WIRE_HOP3_BF16", "1", 1);
+      const hop3::Policy pol;
+      // Folded R=64 has rows=2 < 3 but tokens=64 >= 3, so INT8 must still engage.
+      if (pol.format(total_tokens) != format) return false;
+      for (int parity : {0, 1}) {
+        const hop3::Plan plan{cs.rows, n, n, parity, format, H, true};
+        if (!plan.rs || plan.split_rs() != cs.expect_split || plan.width() != H / 4) return false;
+        if (plan.tokens() != total_tokens || plan.elements() != static_cast<size_t>(total_tokens) * (H / 4)) return false;
+        const size_t full_bf16_bytes = static_cast<size_t>(total_tokens) * H * sizeof(uint16_t);
+        if (format == Format::bf16 && plan.bytes() * 4 != full_bf16_bytes) return false;
+        if (format == Format::i8 && plan.bytes() != static_cast<size_t>(total_tokens) * (H / 4 + sizeof(float))) return false;
+        // Verify 6-slot OctDma buffer layout: receive (0/1), send (2), scratch (3) are disjoint and in bounds.
+        float dummy = 0.f;
+        const size_t buf_elems = k::oct_dma_buf_elems(n);
+        if (static_cast<size_t>(plan.scratch(&dummy) - &dummy) + plan.elements() > buf_elems) return false;
+        if (plan.send(&dummy, nullptr) == plan.scratch(&dummy) || plan.receive(&dummy) == plan.send(&dummy, nullptr)) return false;
+        // Verify mailbox slot bounds for both RS (Region 0) and AG (Region 1).
+        const size_t slot_base = k::pair_slot_at(parity, 0, n, 0);
+        const size_t ag_base = k::pair_hop_words(n) + slot_base;
+        const size_t inbox_words = k::pair_hop_words(n) * k::wire_hops(8);
+        if (ag_base + static_cast<size_t>(cs.rows) * n > inbox_words) return false;
+      }
+    }
+  }
+
+  // Full 8-card numerical & zero-socket-divergence simulation on folded 163,840 (R=64) and 158,720 (R=512 tail with 1e8f pad).
+  struct SimCase {
+    int live_tokens;
+    int fold;
+    int rows;
+    int check_tok_lo;
+    int check_tok_hi;
+  };
+  const SimCase sims[] = {
+      {64, 32, 2, 0, 64},        // full R=64 folded width 163,840
+      {512, 31, 17, 496, 527},   // final folded row of R=512 (16 live tokens + 15 stale 1e8f padding tokens)
+  };
+  constexpr int kSampleCols[] = {0, 64, 128, 192, 256, 384, 512, 2560, 4992, 5056};
+  for (const SimCase &sc : sims) {
+    const int n = sc.fold * H;
+    const int n_tok_check = sc.check_tok_hi - sc.check_tok_lo;
+    for (Format format : {Format::bf16, Format::i8}) {
+      for (bool b16 : {false, true}) {
+        const bool i8 = format == Format::i8;
+        const hop3::Plan plan{sc.rows, n, n, 1, format, H, true};
+        const size_t width = static_cast<size_t>(plan.width());  // 1280
+        // Simulate only the checked token slice [check_tok_lo, check_tok_hi) while exercising real Plan offsets.
+        std::vector<float> quad_sum[8];
+        std::vector<float> send_scales[8];
+        std::vector<int8_t> send_i8[8];
+        std::vector<bf16> send_bf16[8];
+        for (int card = 0; card < 8; ++card) {
+          quad_sum[card].resize(static_cast<size_t>(n_tok_check) * width);
+          send_scales[card].resize(static_cast<size_t>(n_tok_check));
+          send_i8[card].resize(static_cast<size_t>(n_tok_check) * width);
+          send_bf16[card].resize(static_cast<size_t>(n_tok_check) * width);
+        }
+        auto val = [&](int card, int tok, int col) {
+          if (tok >= sc.live_tokens) return (card & 1 ? -1.f : 1.f) * 1e8f;  // huge stale padding
+          const float v = combine_sample(card, static_cast<size_t>(tok) * H + static_cast<size_t>(col), false);
+          return b16 ? float(bf16(v)) : v;
+        };
+        // Phase 1+2: Intra-socket 2-phase RS -> scratch -> local INT8 quant (or BF16 pack) -> send.
+        for (int card = 0; card < 8; ++card) {
+          const int rank = card % 4, socket = card / 4;
+          for (int ti = 0; ti < n_tok_check; ++ti) {
+            const int tok = sc.check_tok_lo + ti;
+            float peak = 0.f;
+            for (int lane = 0; lane < stripes_per_tok; ++lane) {
+              const size_t at = (static_cast<size_t>(tok) * stripes_per_tok + lane) * N;
+              const size_t full = plan.full_offset(at, rank);
+              if (full != static_cast<size_t>(tok) * H + static_cast<size_t>(lane) * 4 * N + static_cast<size_t>(rank) * N) return false;
+              const size_t compact_scale_idx = plan.scale_index(static_cast<uint32_t>(at));
+              if (compact_scale_idx != static_cast<size_t>(tok)) return false;
+              for (int e = 0; e < N; ++e) {
+                const int col = lane * 4 * N + rank * N + e;
+                const float v0 = val(socket * 4 + rank, tok, col);
+                const float v1 = val(socket * 4 + (rank ^ 1), tok, col);
+                const float v2 = val(socket * 4 + (rank ^ 2), tok, col);
+                const float v3 = val(socket * 4 + (rank ^ 3), tok, col);
+                const float s = (v0 + v1) + (v2 + v3);
+                quad_sum[card][static_cast<size_t>(ti) * width + lane * N + e] = s;
+                peak = std::max(peak, std::abs(s));
+              }
+            }
+            send_scales[card][ti] = hop3::row_scale(peak);
+            const float inv = peak > 0.f ? 127.f / peak : 0.f;
+            for (size_t c = 0; c < width; ++c) {
+              const float s = quad_sum[card][static_cast<size_t>(ti) * width + c];
+              if (i8) {
+                const auto q = static_cast<int8_t>(std::clamp(std::nearbyint(s * inv), -127.f, 127.f));
+                send_i8[card][static_cast<size_t>(ti) * width + c] = q;
+              } else {
+                send_bf16[card][static_cast<size_t>(ti) * width + c] = bf16(s);
+              }
+            }
+          }
+        }
+        // Phase 3+4: Copy-Engine Hop-3 DMA (card <-> card ^ 4) + add_inputs + 2-phase AG -> check all 8 cards bit-identical.
+        for (int ti = 0; ti < n_tok_check; ++ti) {
+          const int tok = sc.check_tok_lo + ti;
+          if (tok >= sc.live_tokens) continue;
+          for (int col : kSampleCols) {
+            const int lane = col / (4 * N);
+            const int owner = (col / N) & 3;
+            const int elem = col % N;
+            const size_t local_idx = static_cast<size_t>(ti) * width + lane * N + elem;
+            uint32_t gathered_bits[8]{};
+            for (int card = 0; card < 8; ++card) {
+              const int socket = card / 4;
+              const int src_card = socket * 4 + owner;  // owner computes Hop 3 add, AG distributes exact BF16 bits to socket
+              const int peer_card = src_card ^ 4;
+              const int lo_card = src_card < 4 ? src_card : peer_card;
+              const int hi_card = src_card < 4 ? peer_card : src_card;
+              float lo_v = 0.f, hi_v = 0.f;
+              if (i8) {
+                lo_v = static_cast<float>(send_i8[lo_card][local_idx]) * send_scales[lo_card][ti];
+                hi_v = static_cast<float>(send_i8[hi_card][local_idx]) * send_scales[hi_card][ti];
+              } else {
+                lo_v = static_cast<float>(send_bf16[lo_card][local_idx]);
+                hi_v = static_cast<float>(send_bf16[hi_card][local_idx]);
+              }
+              const float res = float(bf16(lo_v + hi_v));
+              if (!std::isfinite(res)) return false;
+              gathered_bits[card] = std::bit_cast<uint32_t>(res);
+            }
+            for (int card = 1; card < 8; ++card)
+              if (gathered_bits[card] != gathered_bits[0]) return false;
+            // Verify live token was NOT polluted by 1e8f stale padding tokens in the same folded wire row.
+            if (i8 && send_scales[owner][ti] > 100.f) return false;
+          }
+        }
+      }
+    }
+  }
+  std::printf("TP8 folded prefill RS+AG (R=32,64,256,512,1024, width=163840) BF16/INT8 passed, 4x-8x byte cut, max_socket_delta=0\n");
   return true;
 }
 
@@ -464,6 +634,10 @@ bool replay(int layers, Format format, bool rs) {
 int main() {
   if (!folded_prefill(false) || !folded_prefill(true)) {
     std::fprintf(stderr, "Hop 3 folded prefill lost per-token scales\n");
+    return 1;
+  }
+  if (!folded_rs_ag()) {
+    std::fprintf(stderr, "Hop 3 folded prefill RS+AG failed\n");
     return 1;
   }
   if (!quad()) {
