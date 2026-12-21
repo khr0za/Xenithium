@@ -399,8 +399,9 @@ void synthetic_checkpoint() {
       heads += spec.name == "output.weight";
       table += spec.name.find("engram_") != std::string::npos;
     }
+    // Sharded shared_exp_i8 (gate_up ROWS, down COLS) saves 26,554,368 B/layer (531,087,360 B per 20-layer stage) on TP4.
     expect(local && heads == stage && table == (stage ? 0 : 4) &&
-               bytes == std::vector<size_t>(4, stage ? 1825304576 : 1979482112),
+               bytes == std::vector<size_t>(4, stage ? 1294217216 : 1448394752),
            "PP2 dense plan stage " + std::to_string(stage) + " per card bytes " + std::to_string(bytes.front()));
   }
   const auto problems = arch->validate(ck, &warnings);
@@ -648,16 +649,17 @@ void synthetic_checkpoint() {
            "Q4_K_M: XIQ.json with q4_k gate / up and q4_k or q6_k down is read and validates");
     // One super-block of 256 weights is 144 B (Q4_K) or 210 B (Q6_K). A card blob = its 2,304 / cards gate rows and up rows
     // (5,120 / 256 = 20 super-blocks each) and, of each of the 5,120 down rows, the whole super-blocks that hold its
-    // 2,304 / cards columns (2 cards: 4.5 -> 5; 4 cards: 2.25 -> 3). The gate and up sections are multiples of 64 B; the
-    // stride is at a 4 KiB border.
+    // 2,304 / cards columns (2 cards: 4.5 -> 5; 4 cards: 2.25 -> 3; 8 cards: 1.125 -> 2). The gate and up sections are
+    // multiples of 64 B; the stride is at a 4 KiB border.
     auto blob = [](int cards, double dn_block) {
-      const double gu = 2304.0 / cards * 20 * 144, dn = 5120.0 * (cards == 4 ? 3 : 5) * dn_block;
+      const int dn_sb = cards == 8 ? 2 : (cards == 4 ? 3 : 5);
+      const double gu = 2304.0 / cards * 20 * 144, dn = 5120.0 * dn_sb * dn_block;
       return std::ceil((2 * gu + dn) / 4096) * 4096;
     };
     {
-      // 2 cards: 5 super-blocks per card row. The q4_k and q6_k down kernels run the 3-block rows of 4 cards only.
+      // 1 card: 9 super-blocks per row (odd > 5), so iq_tp_down_runs rejects it.
       m::DeployParams dp;
-      dp.cards = 2;
+      dp.cards = 1;
       dp.vram_gib = 31.85;
       dp.context = 4096;
       dp.rows = 1;
@@ -667,9 +669,10 @@ void synthetic_checkpoint() {
       } catch (const std::exception &e) {
         what = e.what();
       }
-      expect(what.find("runs on 4 cards only") != std::string::npos, "Q4_K_M budget: 2 cards are refused (" + what + ")");
+      expect(what.find("has no kernel for the 9 down tiles on 1 cards") != std::string::npos,
+             "Q4_K_M budget: 1 card (9 down tiles) is refused (" + what + ")");
     }
-    for (const int cards : {4}) {
+    for (const int cards : {2, 4, 8}) {
       m::DeployParams dp;
       dp.cards = cards;
       dp.vram_gib = 31.85;
