@@ -5,12 +5,15 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 #include "dspark_weights.hpp"
+#include "step_graph.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/tile/inkling2.hpp"
 
@@ -36,6 +39,121 @@ inline uint32_t markov_order_f32(float score) {
   if ((bits & 0x7fffffffu) > 0x7f800000u) return 0u;
   if (bits == 0x80000000u) bits = 0u;
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+inline float markov_score_from_order(uint32_t ord) {
+  if (ord == 0u) return -std::numeric_limits<float>::infinity();
+  const uint32_t bits = (ord & 0x80000000u) ? (ord & 0x7fffffffu) : ~ord;
+  return std::bit_cast<float>(bits);
+}
+
+inline uint64_t markov_mix64(uint64_t z) {
+  z += 0x9e3779b97f4a7c15ull;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
+
+// Uniform draw in (0, 1) matching xenithium::util::gumbel for coupled / stochastic drafts.
+inline float markov_gumbel_u(uint64_t seed, uint64_t pos, uint32_t token) {
+  const uint64_t h = markov_mix64(seed ^ markov_mix64(pos * 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(token)));
+  return (static_cast<float>(static_cast<uint32_t>(h >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+inline float markov_gumbel_host(uint64_t seed, uint64_t pos, uint32_t token) {
+  return -std::log(-std::log(markov_gumbel_u(seed, pos, token)));
+}
+
+struct MarkovSampleParams {
+  uint64_t seed = 0;
+  uint64_t pos = 0;
+  float inv_temp = 0.f;  // 0 => bit-exact greedy
+};
+
+inline constexpr int markov_beam_width = 4;
+inline constexpr int markov_beam_top = 4;
+inline constexpr int markov_tree_max_nodes = NativeTreeMask::kMarkovTreeMax;  // 16 nodes
+inline constexpr int markov_beam_max_cand =
+    1 + markov_beam_top + (DSpark::max_depth - 1) * markov_beam_width * markov_beam_top;
+
+struct MarkovBeamCand {
+  int32_t token = 0;
+  int16_t parent = -1;
+  int8_t depth = 0;
+  int8_t sib_rank = 0;  // Plackett-Luce / Gumbel-Top-K draw order under parent (0..3)
+  float step_prob = 1.f;
+  float cum_prob = 1.f;
+  float logit = 0.f;
+};
+
+struct MarkovBeamState {
+  int32_t prev_tok[markov_beam_width]{};
+  int16_t prev_cand[markov_beam_width]{};
+  int active_beams = 1;
+  int cand_count = 0;
+  float beam_cum_prob[markov_beam_width]{1.f, 0.f, 0.f, 0.f};
+  float main_margin[DSpark::max_depth]{};
+  MarkovBeamCand cands[markov_beam_max_cand]{};
+};
+
+struct MarkovBeamTree {
+  int count = 0;
+  int32_t ids[markov_tree_max_nodes]{};
+  int8_t parent[markov_tree_max_nodes]{};
+  float step_prob[markov_tree_max_nodes]{};
+  float cum_prob[markov_tree_max_nodes]{};
+  NativeTreeMask mask{};
+};
+
+// Best-first frontier tree builder maximizing total expected accepted tokens
+// sum_{u in Tree \ {0}} cum_prob[u] over up to max_nodes <= 16 compact nodes.
+// When preserve_draw_order is true (stochastic Gumbel-Top-K mode), sibling k > 0
+// under a parent is unlocked only after sibling k - 1 joins, preserving exact
+// Plackett-Luce prefix and row-index draw order for lossless Leviathan/Chen tree verify.
+inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, int32_t anchor,
+                                   int max_nodes, MarkovBeamTree &out, bool preserve_draw_order = false) {
+  out = {};
+  if (max_nodes < 1) max_nodes = 1;
+  if (max_nodes > markov_tree_max_nodes) max_nodes = markov_tree_max_nodes;
+  out.count = 1;
+  out.ids[0] = anchor;
+  out.parent[0] = -1;
+  out.step_prob[0] = 1.f;
+  out.cum_prob[0] = 1.f;
+  int8_t mapped[markov_beam_max_cand];
+  int8_t next_sib[markov_beam_max_cand];
+  for (int i = 0; i < markov_beam_max_cand; ++i) {
+    mapped[i] = -1;
+    next_sib[i] = 0;
+  }
+  mapped[0] = 0;
+  const int n = cand_count < markov_beam_max_cand ? cand_count : markov_beam_max_cand;
+  while (out.count < max_nodes) {
+    int best = -1;
+    float best_p = -1.f;
+    for (int i = 1; i < n; ++i) {
+      if (mapped[i] >= 0) continue;
+      const int p = cands[i].parent;
+      if (p < 0 || p >= n || mapped[p] < 0) continue;
+      if (preserve_draw_order && cands[i].sib_rank != next_sib[p]) continue;
+      const float cp = cands[i].cum_prob;
+      if (best < 0 || cp > best_p ||
+          (cp == best_p && (cands[i].depth < cands[best].depth ||
+                            (cands[i].depth == cands[best].depth && i < best)))) {
+        best = i;
+        best_p = cp;
+      }
+    }
+    if (best < 0 || !(best_p > 0.f)) break;
+    const int r = out.count++;
+    mapped[best] = static_cast<int8_t>(r);
+    if (preserve_draw_order) ++next_sib[cands[best].parent];
+    out.ids[r] = cands[best].token;
+    out.parent[r] = mapped[cands[best].parent];
+    out.step_prob[r] = cands[best].step_prob;
+    out.cum_prob[r] = best_p;
+  }
+  NativeTreeMask::build_unchecked(out.parent, out.count, out.mask);
 }
 
 inline int32_t markov_token(uint32_t inverted) {
@@ -90,13 +208,162 @@ inline void prefilter_markov_tiles_ref(const float *logits, int vocab, int top_t
   for (int i = 0; i < top_tiles; ++i) out[i] = keys[i].second;
 }
 
+// Host twin of M=4 prefiltered Markov beam expansion (greedy at inv_temp == 0,
+// Gumbel-Top-K stochastic sampling at inv_temp > 0) emitting up to 16 compact
+// tree nodes and a native uint64_t tree_mask[64] causal ancestor bitmask.
+inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const uint16_t *w1_bf16,
+                                   const int8_t *w2_packed_i8, const float *w2_scale, const float *logits,
+                                   int prefilter_tiles, int max_nodes, MarkovSampleParams sample,
+                                   MarkovBeamTree &out_tree, std::vector<int32_t> *main_ids = nullptr,
+                                   std::vector<int32_t> *main_alt = nullptr,
+                                   std::vector<float> *main_margin = nullptr) {
+  if (depth < 1 || depth > DSpark::max_depth || vocab < 16 || vocab % 16)
+    throw std::invalid_argument("DSpark beam ref: invalid depth or vocab");
+  const int tiles = vocab / 16;
+  const int use_tiles = (prefilter_tiles > 0 && prefilter_tiles < tiles) ? prefilter_tiles : tiles;
+  std::vector<int32_t> cand_tiles(static_cast<size_t>(depth) * use_tiles);
+  for (int r = 0; r < depth; ++r) {
+    if (use_tiles < tiles) {
+      prefilter_markov_tiles_ref(logits + static_cast<size_t>(r) * vocab, vocab, use_tiles,
+                                 cand_tiles.data() + static_cast<size_t>(r) * use_tiles);
+    } else {
+      for (int t = 0; t < tiles; ++t) cand_tiles[static_cast<size_t>(r) * use_tiles + t] = t;
+    }
+  }
+  if (main_ids) main_ids->assign(static_cast<size_t>(depth), 0);
+  if (main_alt) main_alt->assign(static_cast<size_t>(depth), 0);
+  if (main_margin) main_margin->assign(static_cast<size_t>(depth), 0.f);
+
+  MarkovBeamState st{};
+  st.cands[0] = {anchor, -1, 0, 0, 1.f, 1.f, 0.f};
+  st.cand_count = 1;
+  st.prev_tok[0] = anchor;
+  st.prev_cand[0] = 0;
+  st.beam_cum_prob[0] = 1.f;
+  st.active_beams = 1;
+
+  const bool stochastic = sample.inv_temp > 0.f;
+  float x[markov_width];
+  for (int r = 0; r < depth; ++r) {
+    const int start_cand = st.cand_count;
+    const int32_t *rtiles = cand_tiles.data() + static_cast<size_t>(r) * use_tiles;
+    const float *rlogits = logits + static_cast<size_t>(r) * vocab;
+    for (int b = 0; b < st.active_beams; ++b) {
+      const int prev = st.prev_tok[b];
+      for (int j = 0; j < markov_width; ++j)
+        x[j] = kernels::bf16_value(w1_bf16[static_cast<size_t>(prev) * markov_width + j]);
+      uint32_t bsc[markov_beam_top]{}, bid[markov_beam_top]{};
+      float braw[markov_beam_top]{};
+      float bmax = -std::numeric_limits<float>::infinity();
+      float bsum = 0.f;
+      auto better = [](uint32_t s1, uint32_t i1, uint32_t s2, uint32_t i2) {
+        return s1 > s2 || (s1 == s2 && i1 > i2);
+      };
+      for (int ti = 0; ti < use_tiles; ++ti) {
+        const int t = rtiles[ti];
+        const int8_t *tw = w2_packed_i8 + markov_i8_tile(t);
+        float v_scaled[16];
+        float tmax = -std::numeric_limits<float>::infinity();
+        for (int lane = 0; lane < 16; ++lane) {
+          const int tok = t * 16 + lane;
+          float dot = 0.f;
+          for (int c = 0; c < 16; ++c)
+            for (int p = 0; p < 8; ++p) {
+              const int8_t *q = tw + (c * 8 + p) * 32 + lane * 2;
+              dot += x[c * 16 + 2 * p] * float(q[0]) + x[c * 16 + 2 * p + 1] * float(q[1]);
+            }
+          const float raw = dot * w2_scale[tok] + rlogits[tok];
+          v_scaled[lane] = stochastic ? raw * sample.inv_temp : raw;
+          if (v_scaled[lane] > tmax) tmax = v_scaled[lane];
+        }
+        float tsum = 0.f;
+        for (int lane = 0; lane < 16; ++lane) tsum += std::exp(v_scaled[lane] - tmax);
+        if (tsum > 0.f) {
+          if (!(bsum > 0.f)) {
+            bmax = tmax;
+            bsum = tsum;
+          } else {
+            const float mx = std::max(bmax, tmax);
+            bsum = bsum * std::exp(bmax - mx) + tsum * std::exp(tmax - mx);
+            bmax = mx;
+          }
+        }
+        for (int lane = 0; lane < 16; ++lane) {
+          const uint32_t tok = static_cast<uint32_t>(t * 16 + lane);
+          const float v_rank = stochastic
+                                   ? (v_scaled[lane] + markov_gumbel_host(sample.seed, sample.pos + uint64_t(r), tok))
+                                   : v_scaled[lane];
+          const uint32_t ord = markov_order_f32(v_rank);
+          const uint32_t inv_id = 0xfffffffeu - tok;
+          if (!better(ord, inv_id, bsc[markov_beam_top - 1], bid[markov_beam_top - 1])) continue;
+          int pos = markov_beam_top - 1;
+          while (pos > 0 && better(ord, inv_id, bsc[pos - 1], bid[pos - 1])) {
+            bsc[pos] = bsc[pos - 1];
+            bid[pos] = bid[pos - 1];
+            braw[pos] = braw[pos - 1];
+            --pos;
+          }
+          bsc[pos] = ord;
+          bid[pos] = inv_id;
+          braw[pos] = v_scaled[lane];
+        }
+      }
+      const float inv_sum = bsum > 0.f ? (1.f / bsum) : 0.f;
+      if (b == 0) {
+        if (main_ids) (*main_ids)[r] = markov_token(bid[0]);
+        if (main_alt) (*main_alt)[r] = markov_token(bid[1]);
+        st.main_margin[r] = braw[0] - braw[1];
+        if (main_margin) (*main_margin)[r] = st.main_margin[r];
+      }
+      int8_t sib = 0;
+      for (int k = 0; k < markov_beam_top; ++k) {
+        if (bid[k] == 0u || st.cand_count >= markov_beam_max_cand) continue;
+        const float sp = std::exp(braw[k] - bmax) * inv_sum;
+        st.cands[st.cand_count++] = {markov_token(bid[k]), st.prev_cand[b], static_cast<int8_t>(r + 1), sib++,
+                                     sp, st.beam_cum_prob[b] * sp, braw[k]};
+      }
+    }
+    int next_active = 0;
+    if (st.cand_count > start_cand) {
+      int chosen[markov_beam_width]{};
+      chosen[next_active++] = start_cand;  // Beam 0 always tracks the main chain.
+      while (next_active < markov_beam_width) {
+        int best_i = -1;
+        float best_p = -1.f;
+        for (int i = start_cand + 1; i < st.cand_count; ++i) {
+          bool used = false;
+          for (int u = 0; u < next_active; ++u) used |= (chosen[u] == i);
+          if (used) continue;
+          if (best_i < 0 || st.cands[i].cum_prob > best_p) {
+            best_i = i;
+            best_p = st.cands[i].cum_prob;
+          }
+        }
+        if (best_i < 0 || !(best_p > 0.f)) break;
+        chosen[next_active++] = best_i;
+      }
+      for (int b = 0; b < next_active; ++b) {
+        st.prev_tok[b] = st.cands[chosen[b]].token;
+        st.prev_cand[b] = static_cast<int16_t>(chosen[b]);
+        st.beam_cum_prob[b] = st.cands[chosen[b]].cum_prob;
+      }
+    }
+    st.active_beams = next_active;
+  }
+  build_markov_beam_tree(st.cands, st.cand_count, anchor, max_nodes, out_tree, stochastic);
+}
+
 #if defined(SYCL_LANGUAGE_VERSION)
-template <int M> class DSparkMarkov;
+template <int M, bool Stochastic = false> class DSparkMarkov;
 class DSparkMarkovPrefilter;
-class DSparkMarkovTopK;
+template <bool Stochastic = false> class DSparkMarkovTopK;
+template <bool Stochastic = false> class DSparkMarkovBeamTopK;
+class DSparkBeamMerge;
+class DSparkBeamTree;
 class DSparkMerge;
 class DSparkConfidence;
 constexpr size_t markov_scratch_bytes = kernels::kSegs16 * 4 * markov_groups * sizeof(uint32_t);
+static_assert(markov_scratch_bytes >= size_t(markov_beam_width) * markov_groups * 16 * sizeof(uint32_t));
 
 namespace markov_detail {
 namespace es = sycl::ext::intel::esimd;
@@ -140,6 +407,78 @@ inline es::simd<uint32_t, 16> order_scores(es::simd<float, 16> v) SYCL_ESIMD_FUN
   return scores;
 }
 
+inline es::simd<float, 16> esimd_gumbel_16(uint64_t seed, uint64_t pos, uint32_t base_tok) SYCL_ESIMD_FUNCTION {
+  es::simd<float, 16> u;
+  for (int j = 0; j < 16; ++j) u[j] = markov_gumbel_u(seed, pos, base_tok + static_cast<uint32_t>(j));
+  return -es::log(-es::log(u));
+}
+
+inline void beam_insert_top4(uint32_t (&sc)[4], uint32_t (&id)[4], float (&raw)[4],
+                             uint32_t c_sc, uint32_t c_id, float c_raw) SYCL_ESIMD_FUNCTION {
+  if (c_id == 0u) return;
+  auto better = [](uint32_t s1, uint32_t i1, uint32_t s2, uint32_t i2) {
+    return s1 > s2 || (s1 == s2 && i1 > i2);
+  };
+  if (!better(c_sc, c_id, sc[3], id[3])) return;
+  if (id[0] == c_id || id[1] == c_id || id[2] == c_id || id[3] == c_id) return;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    if (better(c_sc, c_id, sc[k], id[k])) {
+      const uint32_t ts = sc[k], ti = id[k];
+      const float tr = raw[k];
+      sc[k] = c_sc;
+      id[k] = c_id;
+      raw[k] = c_raw;
+      c_sc = ts;
+      c_id = ti;
+      c_raw = tr;
+    }
+  }
+}
+
+inline void beam_combine_lse(float &m_a, float &s_a, float m_b, float s_b) SYCL_ESIMD_FUNCTION {
+  if (!(s_b > 0.f)) return;
+  if (!(s_a > 0.f)) {
+    m_a = m_b;
+    s_a = s_b;
+    return;
+  }
+  const float mx = m_a > m_b ? m_a : m_b;
+  es::simd<float, 2> d;
+  d[0] = m_a - mx;
+  d[1] = m_b - mx;
+  const es::simd<float, 2> e = es::exp(d);
+  s_a = s_a * float(e[0]) + s_b * float(e[1]);
+  m_a = mx;
+}
+
+inline es::simd<uint32_t, 16> beam_merge_16(es::simd<uint32_t, 16> a, es::simd<uint32_t, 16> b) SYCL_ESIMD_FUNCTION {
+  uint32_t sc[4], id[4];
+  float raw[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    sc[k] = a[k];
+    id[k] = a[4 + k];
+    raw[k] = std::bit_cast<float>(uint32_t(a[8 + k]));
+  }
+  float mx = std::bit_cast<float>(uint32_t(a[12]));
+  float se = std::bit_cast<float>(uint32_t(a[13]));
+#pragma unroll
+  for (int k = 0; k < 4; ++k)
+    beam_insert_top4(sc, id, raw, b[k], b[4 + k], std::bit_cast<float>(uint32_t(b[8 + k])));
+  beam_combine_lse(mx, se, std::bit_cast<float>(uint32_t(b[12])), std::bit_cast<float>(uint32_t(b[13])));
+  es::simd<uint32_t, 16> out(0u);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    out[k] = sc[k];
+    out[4 + k] = id[k];
+    out[8 + k] = std::bit_cast<uint32_t>(raw[k]);
+  }
+  out[12] = std::bit_cast<uint32_t>(mx);
+  out[13] = std::bit_cast<uint32_t>(se);
+  return out;
+}
+
 // Compute M x 16 INT8 tile dot products over K = 256 reading activations from SLM.
 template <int M>
 inline es::simd<float, M * 16> dot_tile_i8(const int8_t *tile_w, uint32_t w1_slm) SYCL_ESIMD_FUNCTION {
@@ -163,17 +502,17 @@ inline es::simd<float, M * 16> dot_tile_i8(const int8_t *tile_w, uint32_t w1_slm
 
 // Full-vocab L2-resident INT8 Markov scoring. Stages W1[prev] once in SLM
 // per work-group and reuses each 4 KB W2 tile across M = 1, 4, or 8 slots.
-template <int M>
+template <int M, bool Stochastic = false>
 inline void score(sycl::queue &q, int slots, int depth, int r, const int32_t *anchor, const int32_t *tokens,
                   const bf16 *w1, const int8_t *w2, const float *w2_scale, const float *logits, int card,
-                  uint32_t *partial) {
+                  uint32_t *partial, const MarkovSampleParams *sample_dev = nullptr) {
   constexpr int groups = markov_groups, items = 16;
   constexpr int vocab = DSpark::vocab / 4, tiles = vocab / 16;
   constexpr uint32_t best_slm_bytes = M * 4 * items * sizeof(uint32_t);
   constexpr uint32_t w1_slm_bytes = M * markov_width * sizeof(bf16);
   const int base = card * vocab, batches = (slots + M - 1) / M;
-  q.parallel_for<DSparkMarkov<M>>(sycl::nd_range<1>(size_t(batches) * groups * items, items),
-                                  [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  q.parallel_for<DSparkMarkov<M, Stochastic>>(sycl::nd_range<1>(size_t(batches) * groups * items, items),
+                                              [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     es::slm_init<best_slm_bytes + w1_slm_bytes>();
     constexpr auto sc_hint = es::properties{es::cache_hint_L1<es::cache_hint::streaming>,
                                             es::cache_hint_L2<es::cache_hint::cached>, es::alignment<16>};
@@ -181,6 +520,10 @@ inline void score(sycl::queue &q, int slots, int depth, int r, const int32_t *an
     const int first = group / groups * M;
     int row[M], prev[M];
     Pair best[M];
+    MarkovSampleParams sp{};
+    if constexpr (Stochastic) {
+      if (sample_dev) sp = *sample_dev;
+    }
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       row[m] = markov_row(first + m, slots, depth, r);
@@ -193,10 +536,19 @@ inline void score(sycl::queue &q, int slots, int depth, int r, const int32_t *an
     for (int t = group % groups * items + lane; t < tiles; t += groups * items) {
       es::simd<float, M * 16> dot = dot_tile_i8<M>(w2 + markov_i8_tile(t), best_slm_bytes);
       const es::simd<float, 16> sc = es::block_load<float, 16>(w2_scale + size_t(t) * 16, sc_hint);
+      es::simd<float, 16> gumbel(0.f);
+      if constexpr (Stochastic) {
+        if (sp.inv_temp > 0.f) {
+          gumbel = esimd_gumbel_16(sp.seed, sp.pos + static_cast<uint64_t>(r), static_cast<uint32_t>(base + t * 16));
+        }
+      }
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const es::simd<float, 16> v = dot.template select<16, 1>(m * 16) * sc +
-                                      es::block_load<float, 16>(logits + row[m] * vocab + t * 16);
+        es::simd<float, 16> v = dot.template select<16, 1>(m * 16) * sc +
+                                es::block_load<float, 16>(logits + row[m] * vocab + t * 16);
+        if constexpr (Stochastic) {
+          if (sp.inv_temp > 0.f) v = v * sp.inv_temp + gumbel;
+        }
         const es::simd<uint32_t, 16> scores = order_scores(v);
         const es::simd<uint32_t, 16> ids = 0xfffffffeu - es::simd<uint32_t, 16>(base + t * 16, 1);
         const Pair pair = top2(scores, ids);
@@ -302,14 +654,15 @@ inline void prefilter(sycl::queue &q, int rows, const float *logits, int prefilt
 
 // Score only the prefiltered candidate tiles (up to 64 tiles = 1,024 tokens per card).
 // Emits 64 partial pairs per slot in the exact layout consumed by DSparkMerge.
+template <bool Stochastic = false>
 inline void score_prefiltered(sycl::queue &q, int slots, int depth, int r, const int32_t *anchor,
                               const int32_t *tokens, const bf16 *w1, const int8_t *w2, const float *w2_scale,
                               const float *logits, const int32_t *cand_tiles, int prefilter_tiles, int card,
-                              uint32_t *partial) {
+                              uint32_t *partial, const MarkovSampleParams *sample_dev = nullptr) {
   constexpr int groups = markov_groups, vocab = DSpark::vocab / 4;
   const int base = card * vocab;
-  q.parallel_for<DSparkMarkovTopK>(sycl::nd_range<1>(size_t(slots) * groups, groups),
-                                   [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  q.parallel_for<DSparkMarkovTopK<Stochastic>>(sycl::nd_range<1>(size_t(slots) * groups, groups),
+                                               [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     es::slm_init<markov_width * sizeof(bf16)>();
     constexpr auto sc_hint = es::properties{es::cache_hint_L1<es::cache_hint::streaming>,
                                             es::cache_hint_L2<es::cache_hint::cached>, es::alignment<16>};
@@ -326,7 +679,14 @@ inline void score_prefiltered(sycl::queue &q, int slots, int depth, int r, const
       const int t = cand_tiles[row * prefilter_tiles + lane];
       const es::simd<float, 16> dot = dot_tile_i8<1>(w2 + markov_i8_tile(t), 0);
       const es::simd<float, 16> sc = es::block_load<float, 16>(w2_scale + size_t(t) * 16, sc_hint);
-      const es::simd<float, 16> v = dot * sc + es::block_load<float, 16>(logits + row * vocab + t * 16);
+      es::simd<float, 16> v = dot * sc + es::block_load<float, 16>(logits + row * vocab + t * 16);
+      if constexpr (Stochastic) {
+        if (sample_dev && sample_dev->inv_temp > 0.f) {
+          const MarkovSampleParams sp = *sample_dev;
+          v = v * sp.inv_temp +
+              esimd_gumbel_16(sp.seed, sp.pos + static_cast<uint64_t>(r), static_cast<uint32_t>(base + t * 16));
+        }
+      }
       const es::simd<uint32_t, 16> scores = order_scores(v);
       const es::simd<uint32_t, 16> ids = 0xfffffffeu - es::simd<uint32_t, 16>(base + t * 16, 1);
       pair = top2(scores, ids);
@@ -337,74 +697,220 @@ inline void score_prefiltered(sycl::queue &q, int slots, int depth, int r, const
     es::block_store<uint32_t, 2>(dst + 2 * groups, pair.select<2, 1>(2), align);
   });
 }
-}  // namespace markov_detail
 
-inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t *anchor,
-                   const sycl::ext::oneapi::bfloat16 *w1, const int8_t *w2, const float *w2_scale,
-                   const float *logits, const kernels::PickWire &wire, int32_t *tokens, void *scratch,
-                   const sycl::ext::oneapi::bfloat16 *res, const kernels::MhcMix *mix, const float *conf_proj,
-                   float *confidence, int32_t *runner_up, int32_t *cand_tiles = nullptr,
-                   int prefilter_tiles = 0) {
-  namespace es = sycl::ext::intel::esimd;
-  namespace mail = kernels::mail;
-  using bf16 = sycl::ext::oneapi::bfloat16;
-  static constexpr int groups = markov_groups, width = markov_width;
-  static constexpr int half = kernels::kPickWireWords / 2, peers = half / 32;
-  static_assert(peers * 2 >= kernels::kSegs16);
-  const int slots = rows / depth;
-  auto *partial = static_cast<uint32_t *>(scratch);
-  if (prefilter_tiles > 0 && cand_tiles)
-    markov_detail::prefilter(q, rows, logits, prefilter_tiles, cand_tiles);
-  for (int r = 0; r < depth; ++r) {
-    if (prefilter_tiles > 0 && cand_tiles) {
-      markov_detail::score_prefiltered(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits,
-                                       cand_tiles, prefilter_tiles, card, partial);
-    } else if (slots >= 5) {
-      markov_detail::score<8>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial);
-    } else if (slots >= 2) {
-      markov_detail::score<4>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial);
-    } else {
-      markov_detail::score<1>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial);
+// Score M=4 active Markov beam prefixes in parallel over the prefiltered tiles
+// (4 workgroups x 64 lanes using dot_tile_i8<1> -> identical GRF budget to TopK).
+// Emits top-4 (ordered rank score, inverted id, raw scaled logit) + tile (max, sum_exp).
+template <bool Stochastic = false>
+inline void score_prefiltered_beam(sycl::queue &q, int r, const int32_t *anchor, const MarkovBeamState *state,
+                                   const bf16 *w1, const int8_t *w2, const float *w2_scale, const float *logits,
+                                   const int32_t *cand_tiles, int prefilter_tiles, int card, uint32_t *partial,
+                                   const MarkovSampleParams *sample_dev = nullptr) {
+  constexpr int groups = markov_groups, vocab = DSpark::vocab / 4;
+  const int base = card * vocab;
+  q.parallel_for<DSparkMarkovBeamTopK<Stochastic>>(
+      sycl::nd_range<1>(size_t(markov_beam_width) * groups, groups),
+      [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<markov_width * sizeof(bf16)>();
+    constexpr auto sc_hint = es::properties{es::cache_hint_L1<es::cache_hint::streaming>,
+                                            es::cache_hint_L2<es::cache_hint::cached>, es::alignment<16>};
+    const int b = it.get_group(0), lane = it.get_local_id(0);
+    const int active = r == 0 ? 1 : state->active_beams;
+    const int prev = r == 0 ? anchor[0] : state->prev_tok[b < active ? b : 0];
+    if (lane < 16) {
+      const es::simd<bf16, 16> lat = es::block_load<bf16, 16>(w1 + size_t(prev) * markov_width + lane * 16);
+      es::slm_block_store<bf16, 16>(static_cast<uint32_t>(lane * 32), lat);
     }
-
-    // One work-group owns the draft pick parity. Each 128-byte mailbox
-    // message carries one or two slots, so 16 slots fit in a single hop.
-    const size_t active = std::min(slots, peers);
-    q.parallel_for<DSparkMerge>(sycl::nd_range<1>(active, active),
-        [wire, slots, partial, tokens, runner_up, depth, r](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      const int item = it.get_local_id(0);
-      const int offset = (*wire.step & 1) * half + item * 32;
-      es::simd<uint32_t, 32> best(0u);
-      for (int s = item; s < slots; s += peers) {
-        const auto *p = partial + s * 4 * groups;
-        best.select<4, 1>(s / peers * 4) = markov_detail::top2(es::block_load<uint32_t, 2 * groups>(p),
-                                                                 es::block_load<uint32_t, 2 * groups>(p + 2 * groups));
+    es::barrier();
+    es::simd<uint32_t, 16> out(0u);
+    out[12] = 0xff800000u;  // -INFINITY
+    if (b < active && lane < prefilter_tiles) {
+      const int t = cand_tiles[r * prefilter_tiles + lane];
+      const es::simd<float, 16> dot = dot_tile_i8<1>(w2 + markov_i8_tile(t), 0);
+      const es::simd<float, 16> sc = es::block_load<float, 16>(w2_scale + size_t(t) * 16, sc_hint);
+      const es::simd<float, 16> raw = dot * sc + es::block_load<float, 16>(logits + size_t(r) * vocab + size_t(t) * 16);
+      es::simd<float, 16> v_scaled = raw;
+      MarkovSampleParams sp{};
+      if constexpr (Stochastic) {
+        if (sample_dev && sample_dev->inv_temp > 0.f) {
+          sp = *sample_dev;
+          v_scaled *= sp.inv_temp;
+        }
       }
+      const float tmax = es::hmax<float>(v_scaled);
+      const float tsum = es::reduce<float>(es::exp(v_scaled - tmax), std::plus<>());
+      es::simd<float, 16> v_rank = v_scaled;
+      if constexpr (Stochastic) {
+        if (sp.inv_temp > 0.f) {
+          v_rank += esimd_gumbel_16(sp.seed, sp.pos + static_cast<uint64_t>(r),
+                                    static_cast<uint32_t>(base + t * 16));
+        }
+      }
+      es::simd<uint32_t, 16> scores = order_scores(v_rank);
+      es::simd<uint32_t, 16> ids = 0xfffffffeu - es::simd<uint32_t, 16>(static_cast<uint32_t>(base + t * 16), 1u);
+#pragma unroll
+      for (int i = 0; i < markov_beam_top; ++i) {
+        const uint32_t peak = es::hmax<uint32_t>(scores);
+        auto tied = ids;
+        tied.merge(0u, scores != peak);
+        const uint32_t winner = es::hmax<uint32_t>(tied);
+        const auto hit = ids == winner;
+        es::simd<float, 16> sel(0.f);
+        sel.merge(v_scaled, hit);
+        const float w_raw = es::reduce<float>(sel, std::plus<>());
+        out[i] = peak;
+        out[4 + i] = winner;
+        out[8 + i] = std::bit_cast<uint32_t>(w_raw);
+        scores.merge(0u, hit);
+        ids.merge(0u, hit);
+      }
+      out[12] = std::bit_cast<uint32_t>(tmax);
+      out[13] = std::bit_cast<uint32_t>(tsum);
+    }
+    es::block_store<uint32_t, 16>(partial + (size_t(b) * groups + lane) * 16, out,
+                                  es::properties{es::alignment<16>});
+  });
+}
+
+// Merge M=4 beam partials across 64 prefiltered tiles and 4 TP4 cards (2-hop XOR),
+// update next beam prefixes identically on every card, and append beam tree candidates.
+inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kernels::PickWire &wire,
+                       const uint32_t *partial, MarkovBeamState *state, int32_t *tokens, int32_t *runner_up,
+                       float *margin) {
+  namespace mail = kernels::mail;
+  constexpr int groups = markov_groups;
+  constexpr int half = kernels::kPickWireWords / 2;
+  q.parallel_for<DSparkBeamMerge>(sycl::nd_range<1>(markov_beam_width, markov_beam_width),
+                                  [wire, partial, state, anchor, tokens, runner_up, margin, r](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<markov_beam_width * 16 * sizeof(uint32_t)>();
+    const int b = it.get_local_id(0);
+    uint32_t bsc[4]{}, bid[4]{};
+    float braw[4]{};
+    float bmax = -INFINITY, bsum = 0.f;
+    for (int l = 0; l < groups; ++l) {
+      const es::simd<uint32_t, 16> w =
+          es::block_load<uint32_t, 16>(partial + (size_t(b) * groups + l) * 16, es::properties{es::alignment<16>});
+      beam_combine_lse(bmax, bsum, std::bit_cast<float>(uint32_t(w[12])), std::bit_cast<float>(uint32_t(w[13])));
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        beam_insert_top4(bsc, bid, braw, w[k], w[4 + k], std::bit_cast<float>(uint32_t(w[8 + k])));
+    }
+    es::simd<uint32_t, 16> packed(0u);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      packed[k] = bsc[k];
+      packed[4 + k] = bid[k];
+      packed[8 + k] = std::bit_cast<uint32_t>(braw[k]);
+    }
+    packed[12] = std::bit_cast<uint32_t>(bmax);
+    packed[13] = std::bit_cast<uint32_t>(bsum);
+    es::slm_block_store<uint32_t, 16>(static_cast<uint32_t>(b * 64), packed, es::properties{es::alignment<16>});
+    es::barrier();
+
+    if (b < 2) {
+      const int offset = (*wire.step & 1) * half + b * 32;
+      es::simd<uint32_t, 32> msg = es::slm_block_load<uint32_t, 32>(static_cast<uint32_t>(b * 128));
       auto hop = [&](uint32_t *peer, int region) SYCL_ESIMD_FUNCTION {
         const int at = offset + region;
-        mail::mail_send<32>(peer + at, best, kernels::kMailEmpty, 0u);
-        auto got = mail::mail_take<32>(wire.inbox + at, kernels::kMailEmpty, wire.wait_cycles, wire.error, 0u);
-        for (int s = item; s < slots; s += peers) {
-          const int j = s / peers * 4;
-          best.select<4, 1>(j) = markov_detail::combine(best.select<4, 1>(j), got.select<4, 1>(j));
-        }
+        mail::mail_send<32>(peer + at, msg, kernels::kMailEmpty, 0u);
+        es::simd<uint32_t, 32> got =
+            mail::mail_take<32>(wire.inbox + at, kernels::kMailEmpty, wire.wait_cycles, wire.error, 0u);
+        msg.select<16, 1>(0) = beam_merge_16(es::simd<uint32_t, 16>(msg.select<16, 1>(0)),
+                                             es::simd<uint32_t, 16>(got.select<16, 1>(0)));
+        msg.select<16, 1>(16) = beam_merge_16(es::simd<uint32_t, 16>(msg.select<16, 1>(16)),
+                                              es::simd<uint32_t, 16>(got.select<16, 1>(16)));
       };
       hop(wire.peer_inbox, 0);
       hop(wire.peer2_inbox, kernels::kPickWireWords);
-      for (int s = item; s < slots; s += peers) {
-        tokens[s * depth + r] = markov_token(best[s / peers * 4 + 2]);
-        runner_up[s * depth + r] = markov_token(best[s / peers * 4 + 3]);
-      }
-      es::barrier();
-      if (item == 0) ++*wire.step;
-    });
-  }
+      es::slm_block_store<uint32_t, 32>(static_cast<uint32_t>(b * 128), msg, es::properties{es::alignment<16>});
+    }
+    es::barrier();
 
-  // conf_proj consumes the pre-normalization collapse and the previous
-  // latent. Neither input is vocabulary-sharded.
-  if (card != 0) return;
-  constexpr int lanes = 32;
-  q.parallel_for<DSparkConfidence>(sycl::nd_range<1>(size_t(rows) * lanes, lanes), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    if (b != 0) return;
+    const int prev_active = r == 0 ? 1 : state->active_beams;
+    if (r == 0) {
+      state->cands[0] = {anchor[0], -1, 0, 0, 1.f, 1.f, 0.f};
+      state->cand_count = 1;
+      state->prev_cand[0] = 0;
+      state->beam_cum_prob[0] = 1.f;
+    }
+    const int start_cand = state->cand_count;
+    for (int beam = 0; beam < prev_active; ++beam) {
+      es::simd<uint32_t, 16> w = es::slm_block_load<uint32_t, 16>(static_cast<uint32_t>(beam * 64));
+      const float gmax = std::bit_cast<float>(uint32_t(w[12]));
+      const float gsum = std::bit_cast<float>(uint32_t(w[13]));
+      const float inv_sum = gsum > 0.f ? (1.f / gsum) : 0.f;
+      const es::simd<float, 4> raw4 = w.select<4, 1>(8).bit_cast_view<float>().read();
+      const es::simd<float, 4> probs = es::exp(raw4 - gmax) * inv_sum;
+      if (beam == 0) {
+        tokens[r] = markov_token(w[4]);
+        runner_up[r] = markov_token(w[5]);
+        state->main_margin[r] = float(raw4[0]) - float(raw4[1]);
+        if (margin) margin[r] = state->main_margin[r];
+      }
+      const int16_t par_cand = state->prev_cand[beam];
+      const float par_cum = state->beam_cum_prob[beam];
+      int8_t sib = 0;
+      for (int k = 0; k < markov_beam_top; ++k) {
+        if (w[4 + k] == 0u || state->cand_count >= markov_beam_max_cand) continue;
+        const float sp = float(probs[k]);
+        state->cands[state->cand_count++] = {markov_token(w[4 + k]), par_cand, static_cast<int8_t>(r + 1), sib++,
+                                             sp, par_cum * sp, float(raw4[k])};
+      }
+    }
+    int next_active = 0;
+    if (state->cand_count > start_cand) {
+      int c0 = start_cand, c1 = -1, c2 = -1, c3 = -1;
+      next_active = 1;
+      for (int slot = 1; slot < markov_beam_width; ++slot) {
+        int best_i = -1;
+        float best_p = -1.f;
+        for (int i = start_cand + 1; i < state->cand_count; ++i) {
+          if (i == c0 || i == c1 || i == c2 || i == c3) continue;
+          const float cp = state->cands[i].cum_prob;
+          if (best_i < 0 || cp > best_p) {
+            best_i = i;
+            best_p = cp;
+          }
+        }
+        if (best_i < 0 || !(best_p > 0.f)) break;
+        if (slot == 1) c1 = best_i;
+        else if (slot == 2) c2 = best_i;
+        else c3 = best_i;
+        ++next_active;
+      }
+      auto set_beam = [&](int j, int idx) {
+        state->prev_tok[j] = state->cands[idx].token;
+        state->prev_cand[j] = static_cast<int16_t>(idx);
+        state->beam_cum_prob[j] = state->cands[idx].cum_prob;
+      };
+      set_beam(0, c0);
+      if (c1 >= 0) set_beam(1, c1);
+      if (c2 >= 0) set_beam(2, c2);
+      if (c3 >= 0) set_beam(3, c3);
+    }
+    state->active_beams = next_active;
+    ++*wire.step;
+  });
+}
+
+inline void beam_tree(sycl::queue &q, const int32_t *anchor, const MarkovBeamState *state, int max_nodes,
+                      MarkovBeamTree *out_tree, const MarkovSampleParams *sample_dev = nullptr) {
+  q.parallel_for<DSparkBeamTree>(sycl::range<1>(1), [=](sycl::id<1>) {
+    const bool preserve_order = sample_dev && sample_dev->inv_temp > 0.f;
+    build_markov_beam_tree(state->cands, state->cand_count, anchor[0], max_nodes, *out_tree, preserve_order);
+  });
+}
+}  // namespace markov_detail
+
+inline void markov_confidence(sycl::queue &q, int rows, int depth, const int32_t *anchor, const int32_t *tokens,
+                              const sycl::ext::oneapi::bfloat16 *w1, const sycl::ext::oneapi::bfloat16 *res,
+                              const kernels::MhcMix *mix, const float *conf_proj, float *confidence) {
+  namespace es = sycl::ext::intel::esimd;
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  constexpr int lanes = 32, width = markov_width;
+  q.parallel_for<DSparkConfidence>(sycl::nd_range<1>(size_t(rows) * lanes, lanes),
+                                   [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     es::slm_init<lanes * sizeof(float)>();
     const int row = it.get_group(0), lane = it.get_local_id(0);
     es::simd<float, 32> sum(0.f);
@@ -429,6 +935,111 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
     const es::simd<float, 1> e = es::exp(es::simd<float, 1>(-logit));
     confidence[row] = 1.f / (1.f + float(e[0]));
   });
+}
+
+inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t *anchor,
+                   const sycl::ext::oneapi::bfloat16 *w1, const int8_t *w2, const float *w2_scale,
+                   const float *logits, const kernels::PickWire &wire, int32_t *tokens, void *scratch,
+                   const sycl::ext::oneapi::bfloat16 *res, const kernels::MhcMix *mix, const float *conf_proj,
+                   float *confidence, int32_t *runner_up, int32_t *cand_tiles = nullptr,
+                   int prefilter_tiles = 0, bool stochastic = false, const MarkovSampleParams *sample_dev = nullptr,
+                   float *margin = nullptr) {
+  namespace es = sycl::ext::intel::esimd;
+  namespace mail = kernels::mail;
+  static constexpr int groups = markov_groups;
+  static constexpr int half = kernels::kPickWireWords / 2, peers = half / 32;
+  static_assert(peers * 2 >= kernels::kSegs16);
+  const int slots = rows / depth;
+  auto *partial = static_cast<uint32_t *>(scratch);
+  if (prefilter_tiles > 0 && cand_tiles)
+    markov_detail::prefilter(q, rows, logits, prefilter_tiles, cand_tiles);
+  for (int r = 0; r < depth; ++r) {
+    if (prefilter_tiles > 0 && cand_tiles) {
+      if (stochastic)
+        markov_detail::score_prefiltered<true>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits,
+                                               cand_tiles, prefilter_tiles, card, partial, sample_dev);
+      else
+        markov_detail::score_prefiltered<false>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits,
+                                                cand_tiles, prefilter_tiles, card, partial);
+    } else if (!stochastic && slots >= 5) {
+      markov_detail::score<8, false>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial);
+    } else if (slots >= 2) {
+      if (stochastic)
+        markov_detail::score<4, true>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial, sample_dev);
+      else
+        markov_detail::score<4, false>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial);
+    } else {
+      if (stochastic)
+        markov_detail::score<1, true>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial, sample_dev);
+      else
+        markov_detail::score<1, false>(q, slots, depth, r, anchor, tokens, w1, w2, w2_scale, logits, card, partial);
+    }
+
+    // One work-group owns the draft pick parity. Each 128-byte mailbox
+    // message carries one or two slots, so 16 slots fit in a single hop.
+    const size_t active = std::min(slots, peers);
+    q.parallel_for<DSparkMerge>(sycl::nd_range<1>(active, active),
+        [wire, slots, partial, tokens, runner_up, margin, depth, r](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      const int item = it.get_local_id(0);
+      const int offset = (*wire.step & 1) * half + item * 32;
+      es::simd<uint32_t, 32> best(0u);
+      for (int s = item; s < slots; s += peers) {
+        const auto *p = partial + s * 4 * groups;
+        best.select<4, 1>(s / peers * 4) = markov_detail::top2(es::block_load<uint32_t, 2 * groups>(p),
+                                                                 es::block_load<uint32_t, 2 * groups>(p + 2 * groups));
+      }
+      auto hop = [&](uint32_t *peer, int region) SYCL_ESIMD_FUNCTION {
+        const int at = offset + region;
+        mail::mail_send<32>(peer + at, best, kernels::kMailEmpty, 0u);
+        auto got = mail::mail_take<32>(wire.inbox + at, kernels::kMailEmpty, wire.wait_cycles, wire.error, 0u);
+        for (int s = item; s < slots; s += peers) {
+          const int j = s / peers * 4;
+          best.select<4, 1>(j) = markov_detail::combine(best.select<4, 1>(j), got.select<4, 1>(j));
+        }
+      };
+      hop(wire.peer_inbox, 0);
+      hop(wire.peer2_inbox, kernels::kPickWireWords);
+      for (int s = item; s < slots; s += peers) {
+        const int j = s / peers * 4;
+        tokens[s * depth + r] = markov_token(best[j + 2]);
+        runner_up[s * depth + r] = markov_token(best[j + 3]);
+        if (margin) margin[s * depth + r] = markov_score_from_order(best[j + 0]) - markov_score_from_order(best[j + 1]);
+      }
+      es::barrier();
+      if (item == 0) ++*wire.step;
+    });
+  }
+
+  // conf_proj consumes the pre-normalization collapse and the previous
+  // latent. Neither input is vocabulary-sharded.
+  if (card != 0) return;
+  markov_confidence(q, rows, depth, anchor, tokens, w1, res, mix, conf_proj, confidence);
+}
+
+// B=1 M=4 prefiltered Markov beam expansion emitting up to 16-node MarkovBeamTree
+// with native uint64_t tree_mask[64], alongside Beam-0 main chain ids/alternates/confidence.
+inline void markov_beam(sycl::queue &q, int card, int depth, const int32_t *anchor,
+                        const sycl::ext::oneapi::bfloat16 *w1, const int8_t *w2, const float *w2_scale,
+                        const float *logits, const kernels::PickWire &wire, int32_t *tokens, void *scratch,
+                        const sycl::ext::oneapi::bfloat16 *res, const kernels::MhcMix *mix, const float *conf_proj,
+                        float *confidence, int32_t *runner_up, int32_t *cand_tiles, int prefilter_tiles,
+                        MarkovBeamState *beam_state, MarkovBeamTree *out_tree, int max_nodes,
+                        bool stochastic = false, const MarkovSampleParams *sample_dev = nullptr,
+                        float *margin = nullptr) {
+  auto *partial = static_cast<uint32_t *>(scratch);
+  markov_detail::prefilter(q, depth, logits, prefilter_tiles, cand_tiles);
+  for (int r = 0; r < depth; ++r) {
+    if (stochastic)
+      markov_detail::score_prefiltered_beam<true>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
+                                                  prefilter_tiles, card, partial, sample_dev);
+    else
+      markov_detail::score_prefiltered_beam<false>(q, r, anchor, beam_state, w1, w2, w2_scale, logits, cand_tiles,
+                                                   prefilter_tiles, card, partial);
+    markov_detail::beam_merge(q, r, anchor, wire, partial, beam_state, tokens, runner_up, margin);
+  }
+  if (card != 0) return;
+  markov_detail::beam_tree(q, anchor, beam_state, max_nodes, out_tree, sample_dev);
+  markov_confidence(q, depth, depth, anchor, tokens, w1, res, mix, conf_proj, confidence);
 }
 #endif
 
