@@ -1065,7 +1065,8 @@ struct ItlFakeModel final : core::StepModel {
   double ms_per_decode = 2.0;
 
   uint64_t h[2] = {};
-  bool decoding[2] = {};      // true once slot has finished prefill and emitted >= 1 decode step
+  bool decoding[2] = {};      // true while slot is actively decoding (cleared once slot_dec_left hits 0)
+  int slot_dec_left[2] = {-1, -1};  // optional remaining decode steps for slot (-1 = unlimited)
   int32_t last_pf_pick = 1;
   std::vector<int32_t> last_picks;
 
@@ -1119,7 +1120,8 @@ struct ItlFakeModel final : core::StepModel {
     last_picks.assign(slots_in.size(), 0);
     for (size_t i = 0; i < slots_in.size(); ++i) {
       const int sl = slots_in[i];
-      decoding[sl] = true;
+      if (slot_dec_left[sl] > 0) --slot_dec_left[sl];
+      decoding[sl] = slot_dec_left[sl] != 0;
       if (any_pf_in_progress) ++decode_calls_during_pf;
       h[sl] = mix_h(h[sl], tokens[i]);
       last_picks[i] = pick_from(h[sl]);
@@ -1174,7 +1176,9 @@ void test_mixed_load_itl_guard() {
     eng.start(&col);
     core::SamplingParams sp_dec;
     sp_dec.temperature = 0.0f;
-    sp_dec.max_tokens = 36;
+    // Stay actively decoding across all ~14 256-token mixed prefill chunks of 3,297 tokens (~52 decode steps at 50% share).
+    sp_dec.max_tokens = 96;
+    fm.slot_dec_left[0] = sp_dec.max_tokens - 1;
     eng.submit(1, p_dec, sp_dec);
     const bool started = col.wait_tokens(1, 3);
     expect(started, "ITL guard active decode stream started before mixed prefill arrives");
@@ -1183,7 +1187,7 @@ void test_mixed_load_itl_guard() {
     sp_long.temperature = 0.0f;
     sp_long.max_tokens = 4;
     eng.submit(2, p_long, sp_long);
-    const bool done = col.wait_finished(2, 20.0);
+    const bool done = col.wait_finished(1, 20.0) && col.wait_finished(2, 20.0);
 
     int max_mixed_pf = 0;
     for (int r : fm.mixed_pf_calls) max_mixed_pf = std::max(max_mixed_pf, r);
@@ -1195,7 +1199,7 @@ void test_mixed_load_itl_guard() {
                 static_cast<unsigned long long>(itl.pf_holds),
                 fm.decode_calls_during_pf, itl.max_gap_ms);
 
-    expect(done && col.toks[1] == hash_reference(p_dec, 36) && col.toks[2] == hash_reference(p_long, 4),
+    expect(done && col.toks[1] == hash_reference(p_dec, 96) && col.toks[2] == hash_reference(p_long, 4),
            "ITL guard mixed-load decode and 3,297-token prefill produce exact reference outputs");
     expect(!fm.mixed_pf_calls.empty() && max_mixed_pf <= 256,
            "ITL guard enforces hard 256-token mixed-load prefill chunk cap (eliminates 2,048..4,095 PP2 stall)");
@@ -1218,7 +1222,8 @@ void test_mixed_load_itl_guard() {
 
     core::SamplingParams sp_dec;
     sp_dec.temperature = 0.0f;
-    sp_dec.max_tokens = 12;
+    sp_dec.max_tokens = 24;
+    slow_fm.slot_dec_left[0] = sp_dec.max_tokens - 1;
     eng2.submit(1, p_dec, sp_dec);
     col.wait_tokens(1, 2);
 
@@ -1252,7 +1257,8 @@ void test_mixed_load_itl_guard() {
     eng.start(&col);
     core::SamplingParams sp_dec;
     sp_dec.temperature = 0.0f;
-    sp_dec.max_tokens = 40;
+    sp_dec.max_tokens = 96;
+    fm_share.slot_dec_left[0] = sp_dec.max_tokens - 1;
     eng.submit(1, p_dec, sp_dec);
     col.wait_tokens(1, 3);
 
@@ -1260,13 +1266,13 @@ void test_mixed_load_itl_guard() {
     sp_long.temperature = 0.0f;
     sp_long.max_tokens = 4;
     eng.submit(2, p_long, sp_long);
-    const bool done = col.wait_finished(2, 20.0);
+    const bool done = col.wait_finished(1, 20.0) && col.wait_finished(2, 20.0);
     const auto itl_sh = eng.itl_stats();
     eng.stop();
 
     int max_sh_pf = 0;
     for (int r : fm_share.mixed_pf_calls) max_sh_pf = std::max(max_sh_pf, r);
-    expect(done && col.toks[1] == hash_reference(p_dec, 40) && col.toks[2] == hash_reference(p_long, 4),
+    expect(done && col.toks[1] == hash_reference(p_dec, 96) && col.toks[2] == hash_reference(p_long, 4),
            "P7-A prefill_share=0.50 mixed prefill preserves exact reference outputs");
     expect(!fm_share.mixed_pf_calls.empty() && max_sh_pf <= 256 && itl_sh.pf_holds > 0 &&
                fm_share.decode_calls_during_pf >= 5,

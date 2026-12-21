@@ -976,6 +976,7 @@ class FakeModel final : public core::StepModel {
     max_batch = std::max(max_batch, static_cast<int>(slots.size()));
     ++steps;
     if (step_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
+    if (on_step) on_step();
   }
   void picks(int rows, int32_t *out) override {
     for (int i = 0; i < rows; ++i) out[i] = picks_.at(static_cast<size_t>(i));
@@ -1183,6 +1184,7 @@ class FakeModel final : public core::StepModel {
     one_row_verifies += sr == 1;
     if (verify_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(verify_us + verify_us_row * rows));
     ++steps;
+    if (on_step) on_step();
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
     if (on_accept) on_accept();
@@ -1228,8 +1230,8 @@ class FakeModel final : public core::StepModel {
   int verify_us = 0, verify_us_row = 0, one_row_verifies = 0, verifies = 0;
   double spec_cost(int n, int rows) const override { return verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * n * rows : 0; }
   int accepts = 0;
-  // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call)
-  std::function<void()> on_accept, on_first_drafts;
+  // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call) / end of step or verify
+  std::function<void()> on_accept, on_first_drafts, on_step;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
@@ -1857,19 +1859,28 @@ void test_prefill_merge() {
       bc.log_interval_s = 0;
       bc.prefill_merge = 8;
       bc.prefill_part_ms = 1e-6;  // every call beside decoding in parts of one layer
+      core::SamplingParams p1;
+      p1.temperature = 0;
+      p1.max_tokens = 4000;
+      core::SamplingParams pm;
+      pm.temperature = 0;
+      pm.max_tokens = 10;
+      std::vector<std::vector<int32_t>> merged_prompts;
+      for (int i = 0; i < 3; ++i) merged_prompts.push_back(prompt_of(30 + i, 60 + 20 * i));
+      bool submitted = false, cancelled = false;
       core::BatchEngine e(fm, bc);
+      fm.on_step = [&] {
+        if (!submitted && fm.steps >= 3) {
+          submitted = true;
+          for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), std::move(merged_prompts[static_cast<size_t>(i)]), pm);
+        } else if (!cancelled && fm.merge_calls >= 1 && fm.steps_between_parts >= 4) {
+          cancelled = true;
+          e.cancel(3);
+        }
+      };
       Collect c;
       e.start(&c);
-      core::SamplingParams p;
-      p.temperature = 0;
-      p.max_tokens = 4000;
-      e.submit(1, prompt_of(0, 6), p);
-      for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      p.max_tokens = 10;
-      for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
-      for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
-      std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
-      e.cancel(3);
+      e.submit(1, prompt_of(0, 6), p1);
       {
         std::unique_lock<std::mutex> lk(c.mu);
         c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return c.fin.count(2) && c.fin.count(4); });
