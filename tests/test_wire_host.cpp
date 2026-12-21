@@ -55,6 +55,24 @@ float round_bf16(float x) {
   return std::bit_cast<float>(u & 0xffff0000u);
 }
 
+// Sparse expert list in ascending slot order, followed by the shared expert.
+// The separate FP32 combine scans the dense weights instead.
+float combine_sample(int card, size_t at, bool fused) {
+  constexpr int slots[] = {1, 4, 6};
+  const int count = (at / 64 + card) % 4;
+  auto value = [&](int slot) {
+    return (int((at * 13 + card * 137 + slot * 43) % 997) - 498) * 0.013f;
+  };
+  float weight[8]{};
+  for (int i = 0; i < count; ++i) weight[slots[i]] = 0.17f * (i + 1);
+  float acc = 0.f;
+  for (int i = 0; i < (fused ? count : 8); ++i) {
+    const int slot = fused ? slots[i] : i;
+    if (weight[slot] != 0.f) acc = std::fma(value(slot), weight[slot], acc);
+  }
+  return std::fma(value(8), 0.71f, acc);
+}
+
 // One sample per 64 columns covers both halves of every owner tile.
 // Stage all messages before reading any to detect slot collisions.
 bool quad_rows(int rows, int n, bool b16, bool combine) {
@@ -77,8 +95,9 @@ bool quad_rows(int rows, int n, bool b16, bool combine) {
   for (int parity : {0, 1, 0}) {
     const auto base = k::pair_slot_at(parity, 0, n, 0);
     const size_t end = base + rows * n;
-    auto input = [&](int rank, size_t at) {
-      const float x = (rank & 1 ? -1.f : 1.f) * (rank + 1 + float((at / stride + rank * 113) % 991) / 997.f);
+    auto input = [&](int rank, size_t at, bool fused = true) {
+      const float x = combine ? combine_sample(rank, at, fused)
+                              : (rank & 1 ? -1.f : 1.f) * (rank + 1 + float((at / stride + rank * 113) % 991) / 997.f);
       return b16 ? float(bf16(x)) : x;
     };
     for (size_t at = base; at < end; at += stride) {
@@ -114,7 +133,7 @@ bool quad_rows(int rows, int n, bool b16, bool combine) {
       }
     }
     for (size_t at = base; at < end; at += stride) {
-      const float ref = (input(0, at) + input(1, at)) + (input(2, at) + input(3, at));
+      const float ref = (input(0, at, false) + input(1, at, false)) + (input(2, at, false) + input(3, at, false));
       for (int rank = 0; rank < 4; ++rank) {
         float &result = box[rank][(hop + at) / stride];
         if (!striped) result += input(rank, at) + input(rank ^ 1, at);
@@ -254,26 +273,142 @@ bool int8_payload(int rows) {
   return max_rel <= 0.012f;
 }
 
-bool folded_prefill() {
+bool folded_prefill(bool rs) {
   // 512 prompt tokens at the measured fold occupy 17 wire rows. The last
   // 15 positions may still hold large partial sums from another prompt.
   constexpr int width = 5120, fold = 31, rows = 17, tokens = rows * fold;
-  const hop3::Plan plan{rows, fold * width, fold * width, 1, Format::i8, width};
-  if (plan.bytes() != tokens * (width + sizeof(float)) || plan.bytes() > plan.slot() * sizeof(float)) return false;
+  const hop3::Plan plan{rows, fold * width, fold * width, 1, Format::i8, width, rs};
+  const int columns = rs ? width / 4 : width;
+  if (plan.bytes() != tokens * (columns + sizeof(float)) || plan.bytes() > plan.slot() * sizeof(float)) return false;
   std::vector<float> send(plan.bytes() / sizeof(float)), recv(send.size());
   for (int i = 0; i < tokens; ++i)
     plan.scales(send.data())[i] = hop3::row_scale(i < 512 ? float(i + 1) : 1e8f);
   std::memcpy(recv.data(), send.data(), plan.bytes());
   for (int i = 0; i < 512; ++i) {
-    for (int col = 0; col < width; col += 256) {
-      const auto index = plan.scale_index(i * width + col);
+    for (int col = 0; col < columns; col += 256) {
+      const auto index = plan.scale_index(i * columns + col);
       if (plan.scales(recv.data())[index] != hop3::row_scale(float(i + 1))) return false;
     }
   }
   return true;
 }
 
-bool replay(int layers, Format format) {
+// Sample both halves of each tile. The reference stages the FP32 combine
+// before Hop 1 and computes its peaks in full-row order, independently of
+// the compact layout. Alternate parity on the same eight DMA allocations.
+bool oct(bool rs, bool b16, Format format) {
+  constexpr int n = 5120, stride = 64, samples = n / stride;
+  const bool i8 = format == Format::i8;
+  const int width = rs ? n / 4 : n;
+  setenv("XEN_WIRE_RS_HOP3_AG", rs ? "1" : "0", 1);
+  setenv("XEN_WIRE_HOP1_BF16", b16 ? "1" : "0", 1);
+  setenv("XEN_WIRE_HOP3_INT8", i8 ? "1" : "0", 1);
+  const hop3::Policy policy;
+  if (policy.rs != rs || policy.quad_bf16(n) != b16 || policy.quad_bf16(2048) || policy.quad_bf16(2560)) return false;
+  std::vector<float> buffers[8];
+  for (auto &buf : buffers) buf.resize(3 * kPairRows * n);
+  for (int rows = 1; rows <= 32; ++rows) {
+    const hop3::Plan plan{rows, n, n, rows & 1, policy.format(rows), n, policy.rs && hop3::use_stripes(rows, n)};
+    if (plan.format != format || plan.width() != width || plan.elements() != size_t(rows * width)) return false;
+    if (plan.bytes() != size_t(rows * (i8 ? width + 4 : 2 * width))) return false;
+    float *send[8], *recv[8];
+    float ref[2][32 * samples];
+    for (int card = 0; card < 8; ++card) {
+      const int rank = card % 4, socket = card / 4;
+      send[card] = plan.send(buffers[card].data(), nullptr);
+      recv[card] = plan.receive(buffers[card].data());
+      for (int r = 0; r < rows; ++r) {
+        float peak = 0.f, sum[samples];
+        for (int c = 0; c < width; c += stride) {
+          const size_t at = r * width + c;
+          const size_t full = plan.full_offset(at, rank);
+          if (full >= size_t(rows * n) || full % stride) return false;
+          if (rs) {
+            const xenithium::kernels::mail::QuadTile tile{full};
+            if (tile.owner() != rank || tile.partial(0) != (at / 128) * 512 + at % 128) return false;
+          } else if (full != at) return false;
+          float staged[4], v[4];
+          for (int s = 0; s < 4; ++s) {
+            const float x = combine_sample(socket * 4 + s, full + rows, true);
+            staged[s] = combine_sample(socket * 4 + s, full + rows, false);
+            if (std::bit_cast<uint32_t>(x) != std::bit_cast<uint32_t>(staged[s])) return false;
+            if (b16) staged[s] = round_bf16(staged[s]);
+            v[s] = b16 ? float(bf16(x)) : x;
+          }
+          const float combined = (v[rank] + v[rank ^ 1]) + (v[rank ^ 2] + v[rank ^ 3]);
+          sum[c / stride] = combined;
+          peak = std::max(peak, std::abs(combined));
+          const float expected = (staged[0] + staged[1]) + (staged[2] + staged[3]);
+          if (combined != expected) return false;
+          ref[socket][full / stride] = expected;
+        }
+        if (i8) plan.scales(send[card])[r] = hop3::row_scale(peak);
+        for (int c = 0; c < width; c += stride) {
+          const size_t at = r * width + c;
+          const float x = sum[c / stride];
+          if (i8) {
+            const auto code = static_cast<int8_t>(peak ? std::nearbyint(x * (127.f / peak)) : 0.f);
+            std::memcpy(reinterpret_cast<char *>(send[card]) + at, &code, 1);
+          } else {
+            const bf16 packed = x;
+            std::memcpy(reinterpret_cast<char *>(send[card]) + 2 * at, &packed, 2);
+          }
+        }
+      }
+    }
+    for (int card = 0; card < 8; ++card) std::memcpy(recv[card ^ 4], send[card], plan.bytes());
+    for (int r = 0; r < rows; ++r) {
+      float gathered[8][samples];
+      for (auto &row : gathered) std::fill_n(row, samples, NAN);
+      for (int card = 0; card < 8; ++card) {
+        const auto in = plan.add_inputs(send[card], recv[card], card);
+        for (int c = 0; c < width; c += stride) {
+          const int at = r * width + c;
+          auto decode = [&](const float *p) {
+            if (i8) {
+              int8_t code;
+              std::memcpy(&code, reinterpret_cast<const char *>(p) + at, 1);
+              return code * plan.scales(p)[plan.scale_index(at)];
+            }
+            bf16 packed;
+            std::memcpy(&packed, reinterpret_cast<const char *>(p) + 2 * at, 2);
+            return float(packed);
+          };
+          const int col = (plan.full_offset(at, card % 4) % n) / stride;
+          const float result = bf16(decode(in.lo) + decode(in.hi));
+          for (int d = 0; d < (rs ? 4 : 1); ++d) {
+            float &out = gathered[card ^ d][col];
+            if (!std::isnan(out)) return false;
+            out = result;
+          }
+        }
+      }
+      float peak[2][4]{};
+      for (int s = 0; s < 2; ++s) {
+        for (int j = 0; j < samples; ++j) {
+          float &amax = peak[s][rs ? j / 2 % 4 : 0];
+          amax = std::max(amax, std::abs(ref[s][r * samples + j]));
+        }
+      }
+      for (int j = 0; j < samples; ++j) {
+        auto reference = [&](int s) {
+          const float v = ref[s][r * samples + j], m = peak[s][rs ? j / 2 % 4 : 0];
+          if (!i8) return round_bf16(v);
+          return m ? int(std::nearbyint(v * (127.f / m))) * (m * (1.f / 127.f)) : 0.f;
+        };
+        const float expected = round_bf16(reference(0) + reference(1));
+        for (int card = 0; card < 8; ++card) {
+          if (std::bit_cast<uint32_t>(gathered[card][j]) == std::bit_cast<uint32_t>(expected)) continue;
+          std::fprintf(stderr, "R=%d card=%d row=%d col=%d expected=%g got=%g\n", rows, card, r, j * stride, expected, gathered[card][j]);
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool replay(int layers, Format format, bool rs) {
   constexpr int n = 4096;
   std::vector<float> buf(3 * kPairRows * n);
   uint32_t epoch = UINT32_MAX - 50, flag = epoch, local = epoch;
@@ -284,7 +419,7 @@ bool replay(int layers, Format format) {
     const int rows = std::min(kPairRows, kRows[step % std::size(kRows)]);
     for (int call = 0; call < layers; ++call) {
       const int parity = (step * layers + call) & 1;
-      const hop3::Plan plan{rows, n, n, parity, format};
+      const hop3::Plan plan{rows, n, n, parity, format, n, rs};
       float *send = plan.send(buf.data(), nullptr), *recv = plan.receive(buf.data());
       if (recv + plan.bytes() / sizeof(float) > send) return false;
       const int card = call % 8;
@@ -294,7 +429,7 @@ bool replay(int layers, Format format) {
       if (hop3::ready(local, want) || hop3::ready(flag, want)) return false;
       std::memcpy(recv, &want, sizeof(want));
       const size_t groups = plan.add_groups();
-      if (groups != (rows == 1 ? 1u : 8u * rows)) return false;
+      if (groups != (rows == 1 ? 1u : (rs ? 2u : 8u) * rows)) return false;
       size_t winner = groups;
       for (size_t group = 0; group < groups; ++group) {
         if (claimed.exchange(want) == want) continue;
@@ -327,7 +462,7 @@ bool replay(int layers, Format format) {
 }  // namespace
 
 int main() {
-  if (!folded_prefill()) {
+  if (!folded_prefill(false) || !folded_prefill(true)) {
     std::fprintf(stderr, "Hop 3 folded prefill lost per-token scales\n");
     return 1;
   }
@@ -338,7 +473,8 @@ int main() {
   for (int rows : kRows) {
     if (rows > kPairRows) continue;
     for (int n : {4096, 5120}) {
-      if (!quad_rows(rows, n, true, false) || !quad_rows(rows, n, false, false) || !quad_rows(rows, n, false, true)) {
+      if (!quad_rows(rows, n, true, false) || !quad_rows(rows, n, false, false) ||
+          !quad_rows(rows, n, true, true) || !quad_rows(rows, n, false, true)) {
         std::fprintf(stderr, "Quad reduction failed at rows=%d n=%d\n", rows, n);
         return 1;
       }
@@ -348,14 +484,17 @@ int main() {
   unsetenv("XEN_WIRE_HOP3_BF16");
   unsetenv("XEN_WIRE_HOP3_INT8");
   unsetenv("XEN_WIRE_HOP3_INT8_MIN_ROWS");
-  if (hop3::Policy{}.format(32) != Format::bf16) {
+  unsetenv("XEN_WIRE_HOP1_BF16");
+  unsetenv("XEN_WIRE_RS_HOP3_AG");
+  const hop3::Policy defaults;
+  if (defaults.format(32) != Format::bf16 || !defaults.rs || !defaults.hop1_bf16) {
     std::fprintf(stderr, "Hop 3 default failed\n");
     return 1;
   }
   setenv("XEN_WIRE_HOP3_INT8", "1", 1);
   const hop3::Policy policy;
   for (int rows : kRows) {
-    if (policy.format(rows) != (rows < 4 ? Format::bf16 : Format::i8)) {
+    if (policy.format(rows) != (rows < 3 ? Format::bf16 : Format::i8)) {
       std::fprintf(stderr, "Hop 3 INT8 threshold failed at rows=%d\n", rows);
       return 1;
     }
@@ -363,17 +502,31 @@ int main() {
   setenv("XEN_WIRE_HOP3_INT8_MIN_ROWS", "8", 1);
   setenv("XEN_WIRE_HOP3_BF16", "0", 1);
   const hop3::Policy custom;
+  const hop3::Plan compact{6, 5120, 5120, 1, Format::fp32, 5120, true};
+  std::vector<float> storage(3 * compact.slot());
+  if (compact.send(storage.data(), storage.data()) != storage.data() + 2 * compact.slot()) return 1;
   if (custom.format(7) != Format::fp32 || custom.format(8) != Format::i8) {
     std::fprintf(stderr, "Hop 3 INT8 override failed\n");
     return 1;
   }
-  for (Format format : {Format::bf16, Format::i8}) {
-    if (!replay(40, format) || !replay(43, format)) {
-      std::fprintf(stderr, "Hop 3 replay failed for format %d\n", static_cast<int>(format));
-      return 1;
+  setenv("XEN_WIRE_HOP3_INT8_MIN_ROWS", "1", 1);
+  setenv("XEN_WIRE_HOP3_BF16", "1", 1);
+  for (bool rs : {false, true}) {
+    for (Format format : {Format::bf16, Format::i8}) {
+      if (!replay(40, format, rs) || !replay(43, format, rs)) {
+        std::fprintf(stderr, "Hop 3 replay failed for format %d RS=%d\n", static_cast<int>(format), rs);
+        return 1;
+      }
+      for (bool b16 : {false, true}) {
+        if (!oct(rs, b16, format)) {
+          std::fprintf(stderr, "TP8 failed for format %d RS=%d Hop1_BF16=%d\n", static_cast<int>(format), rs, b16);
+          return 1;
+        }
+      }
     }
   }
-  setenv("XEN_WIRE_HOP3_INT8_MIN_ROWS", "1", 1);
+  std::printf("TP8 H=5120 R=1..32 BF16/INT8 RS=0/1 Hop1_BF16=0/1 fused combine and replay passed, max_socket_delta=0\n");
+  setenv("XEN_WIRE_HOP3_INT8", "1", 1);
   for (int rows : kRows) {
     setenv("XEN_WIRE_HOP3_BF16", rows == 1 ? "0" : "1", 1);
     if (!int8_payload(rows)) {

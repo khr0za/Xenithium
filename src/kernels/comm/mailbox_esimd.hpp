@@ -286,25 +286,10 @@ struct QuadTile {
   size_t partial(int src) const { return at - owner() * kMailMsgWords + src * kMailMsgWords; }
 };
 
-template <bool B16_IN, bool B16_OUT, int N>
-inline esimd::simd<float, N> striped_sum(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words,
-                                        uint64_t wait_cycles, uint32_t *error, uint32_t zero) SYCL_ESIMD_FUNCTION {
+template <bool B16_IN, int N>
+inline esimd::simd<float, N> take_stripe(esimd::simd<float, N> v, QuadPeers p, QuadTile tile, uint64_t wait_cycles,
+                                        uint32_t *error, uint32_t zero) SYCL_ESIMD_FUNCTION {
   using bf16 = sycl::ext::oneapi::bfloat16;
-  static_assert(N == 64 || N == kMailMsgWords);
-  const QuadTile tile{at};
-  const int delta = tile.owner() ^ p.rank;
-  const size_t result = hop_words + at;
-  if (delta != 0) {
-    uint32_t *dst = p.peer(delta) + tile.partial(p.rank);
-    if constexpr (B16_IN) mail_send<N / 2>(dst, pack_bf16<N>(v), kPairMailEmpty, kNanPairWord);
-    else mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, kNanWord);
-    if constexpr (B16_OUT) {
-      return unpack_bf16<N>(mail_take<N / 2>(p.own + result, kPairMailEmpty, wait_cycles, error, kNanPairWord));
-    } else {
-      auto words = mail_take<N>(p.own + result, kPairMailEmpty, wait_cycles, error, kNanWord);
-      return words.template bit_cast_view<float>().read();
-    }
-  }
   // Issue all three local reads before testing any of them. A missing
   // source shares one fence and one deadline with the other two.
   constexpr int W = B16_IN ? N / 2 : N;
@@ -345,7 +330,28 @@ inline esimd::simd<float, N> striped_sum(esimd::simd<float, N> v, QuadPeers p, s
   };
   if constexpr (B16_IN) v = esimd::simd<bf16, N>(v);
   const auto pair = opaque<N>(v + take(1), zero);
-  auto sum = pair + opaque<N>(take(2) + take(3), zero);
+  return pair + opaque<N>(take(2) + take(3), zero);
+}
+
+template <bool B16_IN, bool B16_OUT, int N>
+inline esimd::simd<float, N> striped_sum(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words,
+                                        uint64_t wait_cycles, uint32_t *error, uint32_t zero) SYCL_ESIMD_FUNCTION {
+  static_assert(N == 64 || N == kMailMsgWords);
+  const QuadTile tile{at};
+  const int delta = tile.owner() ^ p.rank;
+  const size_t result = hop_words + at;
+  if (delta != 0) {
+    uint32_t *dst = p.peer(delta) + tile.partial(p.rank);
+    if constexpr (B16_IN) mail_send<N / 2>(dst, pack_bf16<N>(v), kPairMailEmpty, kNanPairWord);
+    else mail_send<N>(dst, v.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, kNanWord);
+    if constexpr (B16_OUT) {
+      return unpack_bf16<N>(mail_take<N / 2>(p.own + result, kPairMailEmpty, wait_cycles, error, kNanPairWord));
+    } else {
+      auto words = mail_take<N>(p.own + result, kPairMailEmpty, wait_cycles, error, kNanWord);
+      return words.template bit_cast_view<float>().read();
+    }
+  }
+  auto sum = take_stripe<B16_IN>(v, p, tile, wait_cycles, error, zero);
   // The result already has its final precision for TP4 and BF16 Hop 3.
   // INT8 needs the full FP32 sum until all lanes know the token peak.
 #pragma unroll
