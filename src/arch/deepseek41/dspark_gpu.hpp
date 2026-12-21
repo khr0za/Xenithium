@@ -36,9 +36,15 @@ class DSparkGpu {
   int prompt_slot_ = 0;
   std::array<Plan *, 2> plan_{};
   std::array<Output *, 2> output_{};
+  bool ep2_ = false;
+  std::array<float *, 8> ep2_logits_host_{};
+  mutable std::vector<DraftRow> ep2_staged_;
   int group(int slot) const;
   bool launch(Head &head, const std::array<const kernels::PairWire *, 8> &wires, int socket,
               int rows, int depth, int accepted);
+  bool launch_ep2(Head &head, const std::array<const kernels::PairWire *, 8> &wires,
+                  int rows, int depth, int accepted);
+  bool collect_ep2(DraftRow *out, int count, int depth) const;
   bool graphs_;
 };
 

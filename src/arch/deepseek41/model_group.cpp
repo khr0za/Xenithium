@@ -37,6 +37,7 @@
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/model.hpp"
+#include "xenithium/arch/deepseek41/prefix_cache.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
@@ -55,6 +56,10 @@ namespace k = xenithium::kernels;
 namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = esimd::xmx;
 using bf16 = sycl::ext::oneapi::bfloat16;
+
+class DsPfSharedSwigluK;
+class DsPfSharedAddK;
+class DsPfCsaScoreMt4QK;
 
 namespace {
 double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -110,6 +115,57 @@ class CardBarrier {
 std::mutex g_batch_mu;
 std::unordered_map<const void *, GroupBatchState> g_batch_state;
 std::unordered_map<const Model *, int64_t> g_prompt_end;
+std::unordered_map<const Model *, std::array<int64_t, kMaxSlots>> g_skip_target;
+
+int64_t get_skip_target(const Model *model, int slot) {
+  std::lock_guard<std::mutex> lk(g_batch_mu);
+  if (auto it = g_skip_target.find(model); it != g_skip_target.end()) return it->second[static_cast<size_t>(slot)];
+  return 0;
+}
+
+void set_skip_target(const Model *model, int slot, int64_t target) {
+  std::lock_guard<std::mutex> lk(g_batch_mu);
+  g_skip_target[model][static_cast<size_t>(slot)] = target;
+}
+
+// Run the shared expert in bounded sub-passes (<= kPrefillSharedMaxBatch = 512 rows) so sgu/sh/sy
+// stay compact (~11.4 MiB) instead of scaling with pass_rows (91-182 MiB). Bit-exact with moe_rows_picks.
+void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, const bf16 *x,
+                               const k::MoeWeights &w, const k::MoeRowsScratch &sc,
+                               const float *shared_gate, float *y, int sub_cap) {
+  if (!shared_gate || m <= 0 || s.shared_inter <= 0) return;
+  const int SI = s.shared_w(), H = s.hidden;
+  const int step = std::max(1, sub_cap);
+  int own_lo = 0, own_hi = s.shared_split ? m : 0;
+  if (!s.shared_split) k::pair_split_owner_rows(s.card, m, &own_lo, &own_hi, s.cards);
+  const float clamp = s.act_clamp;
+  const float *sgu = sc.sgu;
+  bf16 *sh = sc.sh;
+  const float *sy = sc.sy;
+  for (int r0 = own_lo; r0 < own_hi; r0 += step) {
+    const int mc = std::min(step, own_hi - r0);
+    const bf16 *xs = x + static_cast<size_t>(r0) * H;
+    k::pf_dense(q, mc, w.shared_gu, xs, H, k::PfOut{sc.sgu, nullptr, 2 * SI}, sc.da8.on());
+    q.parallel_for<DsPfSharedSwigluK>(sycl::range<1>(static_cast<size_t>(mc) * SI), [=](sycl::id<1> id) {
+      const size_t i = id[0];
+      const int r = static_cast<int>(i / SI), cc = static_cast<int>(i % SI);
+      float g = static_cast<float>(bf16(sgu[static_cast<size_t>(r) * 2 * SI + cc]));
+      float u = static_cast<float>(bf16(sgu[static_cast<size_t>(r) * 2 * SI + SI + cc]));
+      if (clamp > 0.f) {
+        g = g < clamp ? g : clamp;
+        u = u < clamp ? (u > -clamp ? u : -clamp) : clamp;
+      }
+      sh[static_cast<size_t>(r) * SI + cc] = bf16(g * (1.f / (1.f + sycl::exp(-g))) * u);
+    });
+    k::pf_dense(q, mc, w.shared_down, sc.sh, SI, k::PfOut{sc.sy, nullptr, H}, sc.da8.on());
+    q.parallel_for<DsPfSharedAddK>(sycl::range<1>(static_cast<size_t>(mc) * H), [=](sycl::id<1> id) {
+      const size_t i = id[0];
+      const int r = r0 + static_cast<int>(i / H);
+      float *o = y + static_cast<size_t>(r0) * H + i;
+      *o = sy[i] * shared_gate[r] + *o;
+    });
+  }
+}
 
 struct PromptScope {
   const Model *m;
@@ -640,12 +696,6 @@ void csa_prefix_sel(sycl::queue &q, int rows, int pos_base, int ratio, int top_k
 void csa_score_sub_esimd(sycl::queue &q, int ratio, int rows, int pos_base, int slot, int xn, int xw, int bound,
                          int cand_blocks, const float *yx, const float *yiq, const float *rope, const k::CsaKv &kv,
                          const k::CsaSel *cand, int cand_row_offset, const k::CsaIndexScratch &sc) {
-  constexpr int W = 8;
-  constexpr int PPT = 32 / W;
-  const int nchunk = (bound + 15) / 16;
-  const long wg = static_cast<long>(rows) * nchunk;
-  const int MT = static_cast<int>(std::min<long>(16, std::max<long>(1, (wg + 2047) / 2048)));
-  const int ngrp = (nchunk + W * MT - 1) / (W * MT);
   const bf16 *ikc = kv.ik;
   const int32_t *pages = kv.pages + static_cast<size_t>(slot) * kv.slot_pages;
   const int32_t *cblk = cand ? cand->blocks + static_cast<size_t>(cand_row_offset) * cand_blocks : nullptr;
@@ -653,6 +703,174 @@ void csa_score_sub_esimd(sycl::queue &q, int ratio, int rows, int pos_base, int 
   uint32_t *out = sc.score;
   int32_t *cnt_out = sc.cnt;
   const int stride = sc.score_stride;
+  const int nchunk = (bound + 15) / 16;
+
+  // 4-Q/WG tiled path for full-key index layers (cblk == nullptr: L2, L8, L14, L20).
+  // 8 ESIMD threads (2 key-tiles x 4 Q-rows) cooperatively load & pack 16-key ikc tiles in SLM once
+  // across 4 Q rows (4x lower ikc bandwidth, 40 KiB SLM, ~64 peak GRFs / 0 spills, bit-exact vs 1-Q/WG).
+  if (!cblk && rows >= 1) {
+    constexpr int kQR = 4;
+    constexpr int kW = 8;
+    constexpr uint32_t kQRowBytes = 32u * 256u;     // 8,192 B per Q row
+    constexpr uint32_t kQSlmBytes = kQR * kQRowBytes;  // 32,768 B
+    constexpr uint32_t kKRawHalfBytes = 16u * 128u;    // 2,048 B (16 keys x 64 bf16)
+    constexpr uint32_t kKRawBase = kQSlmBytes;         // 32,768 B
+    constexpr uint32_t kKDpasHalfBytes = 4u * 512u;    // 2,048 B (4 j-slices x 128 u32)
+    constexpr uint32_t kKDpasBase = kKRawBase + 2u * kKRawHalfBytes;  // 36,864 B
+    constexpr uint32_t kTotalSlm = kKDpasBase + 2u * kKDpasHalfBytes; // 40,960 B
+    const int qgroups = (rows + kQR - 1) / kQR;
+    const long wg = static_cast<long>(qgroups) * ((nchunk + 1) / 2);
+    const int MT = static_cast<int>(std::min<long>(16, std::max<long>(1, (wg + 2047) / 2048)));
+    const int ngrp = (nchunk + 2 * MT - 1) / (2 * MT);
+    q.parallel_for<DsPfCsaScoreMt4QK>(
+        sycl::nd_range<2>({static_cast<size_t>(qgroups), static_cast<size_t>(ngrp) * kW}, {1, kW}),
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kTotalSlm>();
+          const int qg = static_cast<int>(it.get_group(0));
+          const int g = static_cast<int>(it.get_group(1));
+          const int t = static_cast<int>(it.get_local_id(1));
+          const int k_half = t / kQR;
+          const int q_idx = t % kQR;
+          const int r0 = qg * kQR;
+          const int q_live = rows - r0 > kQR ? kQR : (rows - r0);
+          const int cnt_max = (pos_base + r0 + q_live) / ratio;
+          const int r = r0 + q_idx;
+          const int p = pos_base + r;
+          const int cnt_q = q_idx < q_live ? (p + 1) / ratio : 0;
+          if (g == 0 && k_half == 0 && q_idx < q_live) cnt_out[r] = cnt_q;
+          if (cnt_max <= k::kCsaTopK || g * MT * 32 >= cnt_max) return;
+
+          if (q_idx < q_live) {
+            const float *qrow = yiq + static_cast<size_t>(r) * kCsaIH * kCsaID;
+            const float *cr = rope + static_cast<size_t>(p) * k::kCsaRot;
+            const uint32_t q_slm_base = static_cast<uint32_t>(q_idx) * kQRowBytes;
+            const int hb_base = k_half * 2;
+#pragma unroll
+            for (int pi = 0; pi < 16; ++pi) {
+              const int hb = hb_base + (pi / 8);
+              const int kq = pi % 8;
+              const int pc = hb * 8 + kq;
+              const bool rot = kq >= (kCsaID - k::kCsaRot) / 16;
+              esimd::simd<float, 8> rc(1.f), rs(0.f);
+              if (rot) {
+                const int m0 = kq * 8 - (kCsaID - k::kCsaRot) / 2;
+                rc = esimd::block_load<float, 8>(cr + m0);
+                rs = esimd::block_load<float, 8>(cr + k::kCsaRot / 2 + m0);
+              }
+              esimd::simd<bf16, 128> a;
+#pragma unroll
+              for (int rr = 0; rr < 8; ++rr) {
+                esimd::simd<float, 16> v = esimd::block_load<float, 16>(qrow + (hb * 8 + rr) * kCsaID + kq * 16);
+                if (rot) {
+                  esimd::simd<float, 8> x0 = v.template select<8, 2>(0);
+                  esimd::simd<float, 8> x1 = v.template select<8, 2>(1);
+                  v.template select<8, 2>(0) = x0 * rc - x1 * rs;
+                  v.template select<8, 2>(1) = x0 * rs + x1 * rc;
+                }
+                a.template select<16, 1>(rr * 16) = v;
+              }
+              esimd::simd<uint32_t, 64> au = a.template bit_cast_view<uint32_t>();
+              esimd::slm_block_store<uint32_t, 64>(q_slm_base + static_cast<uint32_t>(pc * 256), au);
+            }
+          }
+          esimd::barrier();
+
+          esimd::simd<float, 32> wv(0.f);
+          if (q_idx < q_live)
+            wv = esimd::block_load<float, 32>(yx + static_cast<size_t>(r) * xn + xw) * k::kCsaIdxScale;
+          const uint32_t q_slm_base = static_cast<uint32_t>(q_idx) * kQRowBytes;
+          const uint32_t k_raw_half = kKRawBase + static_cast<uint32_t>(k_half) * kKRawHalfBytes;
+          const uint32_t k_dpas_half = kKDpasBase + static_cast<uint32_t>(k_half) * kKDpasHalfBytes;
+
+#pragma unroll 1
+          for (int m = 0; m < MT; ++m) {
+            const int e_base = (g * MT + m) * 32;
+            if (e_base >= cnt_max) break;
+            const int e0 = e_base + k_half * 16;
+            uint32_t roff[4];
+#pragma unroll
+            for (int pp_loc = 0; pp_loc < 4; ++pp_loc) {
+              int e = e0 + q_idx * 4 + pp_loc;
+              e = e < cnt_max ? e : (cnt_max - 1);
+              roff[pp_loc] = static_cast<uint32_t>(csa_phys_row(pages, e) * kCsaID);
+            }
+            esimd::simd<float, 512> c(0.f);
+#pragma unroll 1
+            for (int h = 0; h < 2; ++h) {
+#pragma unroll
+              for (int pp_loc = 0; pp_loc < 4; ++pp_loc) {
+                esimd::simd<bf16, 64> kr = esimd::block_load<bf16, 64>(ikc + roff[pp_loc] + h * 64);
+                esimd::simd<uint32_t, 32> kru = kr.template bit_cast_view<uint32_t>();
+                esimd::slm_block_store<uint32_t, 32>(
+                    k_raw_half + static_cast<uint32_t>((q_idx * 4 + pp_loc) * 128), kru);
+              }
+              esimd::barrier();
+              {
+                esimd::simd<uint32_t, 128> tmp;
+                const uint32_t k_raw_j = k_raw_half + static_cast<uint32_t>(q_idx * 32);
+#pragma unroll
+                for (int pp = 0; pp < 16; ++pp) {
+                  tmp.template select<8, 1>(pp * 8) =
+                      esimd::slm_block_load<uint32_t, 8>(k_raw_j + static_cast<uint32_t>(pp * 128));
+                }
+                esimd::simd<uint32_t, 128> bd;
+#pragma unroll
+                for (int kpair = 0; kpair < 8; ++kpair) {
+                  bd.template select<16, 1>(kpair * 16) = tmp.template select<16, 8>(kpair);
+                }
+                esimd::slm_block_store<uint32_t, 128>(k_dpas_half + static_cast<uint32_t>(q_idx * 512), bd);
+              }
+              esimd::barrier();
+              if (q_idx < q_live && cnt_q > k::kCsaTopK && e0 < cnt_q) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                  const int kq = h * 4 + j;
+                  esimd::simd<uint32_t, 128> bdk =
+                      esimd::slm_block_load<uint32_t, 128>(k_dpas_half + static_cast<uint32_t>(j * 512));
+                  const esimd::simd<bf16, 256> bk = bdk.template bit_cast_view<bf16>();
+#pragma unroll
+                  for (int hb = 0; hb < 4; ++hb) {
+                    esimd::simd<uint32_t, 64> au =
+                        esimd::slm_block_load<uint32_t, 64>(q_slm_base + static_cast<uint32_t>((hb * 8 + kq) * 256));
+                    const esimd::simd<bf16, 128> aq = au.template bit_cast_view<bf16>();
+                    esimd::simd<float, 128> cc = c.template select<128, 1>(hb * 128);
+                    cc = xmx::dpas<8, 8, float, float, bf16, bf16>(cc, bk, aq);
+                    c.template select<128, 1>(hb * 128) = cc;
+                  }
+                }
+              }
+              esimd::barrier();
+            }
+            if (q_idx < q_live && cnt_q > k::kCsaTopK && e0 < cnt_q) {
+              esimd::simd<float, 16> acc(0.f);
+#pragma unroll
+              for (int hb = 0; hb < 4; ++hb) {
+                esimd::simd<float, 128> cc = c.template select<128, 1>(hb * 128);
+#pragma unroll
+                for (int rr = 0; rr < 8; ++rr) {
+                  esimd::simd<float, 16> v = cc.template select<16, 1>(rr * 16);
+                  v.merge(esimd::simd<float, 16>(0.f), v < 0.f);
+                  acc += v * static_cast<float>(wv[hb * 8 + rr]);
+                }
+              }
+              const esimd::simd<uint32_t, 16> bits = acc.template bit_cast_view<uint32_t>();
+              esimd::simd<uint32_t, 16> key = bits | 0x80000000u;
+              key.merge(~bits, (bits & 0x80000000u) != 0u);
+              const esimd::simd<uint32_t, 16> idx(0u, 1u);
+              uint32_t *dst = out + static_cast<size_t>(r) * stride + e0;
+              if (e0 + 16 <= cnt_q) esimd::block_store<uint32_t, 16>(dst, key);
+              else esimd::scatter<uint32_t, 16>(dst, idx * 4u, key, idx < static_cast<uint32_t>(cnt_q - e0));
+            }
+          }
+        });
+    return;
+  }
+
+  constexpr int W = 8;
+  constexpr int PPT = 32 / W;
+  const long wg = static_cast<long>(rows) * nchunk;
+  const int MT = static_cast<int>(std::min<long>(16, std::max<long>(1, (wg + 2047) / 2048)));
+  const int ngrp = (nchunk + W * MT - 1) / (W * MT);
   q.parallel_for<DsPfCsaScoreMtK>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(ngrp) * W}, {1, W}),
                                   [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<32 * 256>();
@@ -1828,12 +2046,46 @@ void Model::setup_group(const l0::Loader &loader) {
   const int H = cfg_.hidden, L = cfg_.layers, cap = step_cap_;
   const auto &cs = sets_->csa.shape;
   const size_t W = sets_->mhc.shape.width(), Rcap = static_cast<size_t>(std::max(cap, k::kStepRows32));
-  size_t sel_bytes = 0;  // one chunk's selections
-  for (int l : cfg_.index_sources)
-    if (cfg_.needs_index_sel(l)) sel_bytes += Rcap * (cs.top_k + 1) * 4 + (l == cs.cand_src ? Rcap * (cs.cand_blocks + 1) * 4 : 0);
+  // Interval-color non-candidate CSA index sources into reusable slots (1 cur_sel + 1 dedicated cand_src on DS41,
+  // cutting P.sel from 8 slots to 2: -48.1 MiB at G=4096, -96.2 MiB at G=8192).
+  std::vector<int> sel_slot_of(static_cast<size_t>(L), -1);
+  int non_cand_slots = 0;
+  bool has_cand_sel = false;
+  {
+    std::vector<int> slot_end;
+    for (int l : cfg_.index_sources) {
+      if (!cfg_.needs_index_sel(l)) continue;
+      if (l == cs.cand_src) {
+        has_cand_sel = true;
+        continue;
+      }
+      int last_use = l;
+      for (int u = std::max(l, cfg_.first_layer); u < cfg_.layer_end(); ++u) {
+        if (cs.layers[static_cast<size_t>(u)].topk_src == l) last_use = u;
+      }
+      int chosen = -1;
+      for (size_t si = 0; si < slot_end.size(); ++si) {
+        if (slot_end[si] < l) {
+          chosen = static_cast<int>(si);
+          slot_end[si] = last_use;
+          break;
+        }
+      }
+      if (chosen < 0) {
+        chosen = static_cast<int>(slot_end.size());
+        slot_end.push_back(last_use);
+      }
+      sel_slot_of[static_cast<size_t>(l)] = chosen;
+    }
+    non_cand_slots = static_cast<int>(slot_end.size());
+  }
+  const size_t sel_bytes =
+      static_cast<size_t>(non_cand_slots) * Rcap * (cs.top_k + 1) * 4 +
+      (has_cand_sel ? Rcap * (cs.top_k + 1 + cs.cand_blocks + 1) * 4 : 0);
   const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix);
   const size_t per_chunk = k::kSegRec * 4 + sel_bytes + 64 * 8;  // + the allocations' rounding
-  size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_DS_PROMPT_GROUP_MIB", 512))) << 20;
+  const int default_group_mib = (resident && !opt_.pp2_tp4) ? 768 : 512;
+  size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_DS_PROMPT_GROUP_MIB", default_group_mib))) << 20;
   const double floor_gib = std::max(0.0, util::env_real_or("XEN_DS_PROMPT_GROUP_FLOOR_GIB", 3.0));
   auto free_gib = [&](int c) {
     const auto v = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c))));
@@ -1862,7 +2114,18 @@ void Model::setup_group(const l0::Loader &loader) {
     }
   }
   const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
-  auto buffers = [&](int rows) { return k::moe_rows_sizes(sets_->moe.shape_of(0), rows, E); };
+  const auto moe_shape0 = sets_->moe.shape_of(0);
+  auto buffers = [&](int rows) {
+    k::MoeRowsSizes z = k::moe_rows_sizes(moe_shape0, rows, E);
+    if (resident) {
+      // Resident path runs the shared expert in bounded sub-passes (<= kPrefillSharedMaxBatch = 512 rows).
+      const size_t Rs = static_cast<size_t>(std::min(rows, kPrefillSharedMaxBatch));
+      z.sgu = Rs * 2u * static_cast<size_t>(moe_shape0.shared_w());
+      z.sh = Rs * static_cast<size_t>(moe_shape0.shared_w());
+      z.sy = Rs * static_cast<size_t>(moe_shape0.hidden);
+    }
+    return z;
+  };
   auto bytes32 = [](size_t count) { return std::max<size_t>(64, count * 4); };
   auto scratch = [&](const k::MoeRowsSizes &z) {
     return bytes32(z.ids) + bytes32(z.row) + (z.seg + z.blk) * 4 + 2 * 64 +
@@ -1874,15 +2137,22 @@ void Model::setup_group(const l0::Loader &loader) {
   auto da8_q_bytes = [&](size_t rows, int pass) {
     const size_t batch_m = std::min<size_t>(rows, static_cast<size_t>(std::max(kPrefillCsaMaxBatch, kPrefillEngramMaxBatch)));
     const size_t batch_k = static_cast<size_t>(std::max(H, kEngramDim));
-    return std::max<size_t>({size_t{64}, static_cast<size_t>(pass) * H, batch_m * batch_k});
+    const size_t shared_m = resident ? static_cast<size_t>(std::min(pass, kPrefillSharedMaxBatch)) : static_cast<size_t>(pass);
+    return std::max<size_t>({size_t{64}, shared_m * H, batch_m * batch_k});
   };
   auto da8_s_bytes = [&](size_t rows, int pass) {
     const int batch_m = static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(std::max(kPrefillCsaMaxBatch, kPrefillEngramMaxBatch))));
     const int batch_k = std::max(H, kEngramDim);
-    return std::max<size_t>({size_t{64}, k::pf_a8_scales(pass, H) * 4u, k::pf_a8_scales(batch_m, batch_k) * 4u});
+    const int shared_m = resident ? std::min(pass, kPrefillSharedMaxBatch) : pass;
+    return std::max<size_t>({size_t{64}, k::pf_a8_scales(shared_m, H) * 4u, k::pf_a8_scales(batch_m, batch_k) * 4u});
   };
   auto da8_bytes = [&](size_t rows, int pass) { return da8_q_bytes(rows, pass) + da8_s_bytes(rows, pass); };
-  const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", opt_.pp2_tp4 ? 1024 : 4096)) / cap * cap;
+  const int default_want = opt_.pp2_tp4 ? 1024 : (resident ? 8192 : 4096);
+  const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", default_want)) / cap * cap;
+  const bool raw_eng_stage = !pp_ && resident && table_ && table_->prewarmed();
+  const size_t eng_stage_row_bytes =
+      raw_eng_stage ? static_cast<size_t>(kEngramLayers) * kEngramCols * table_->row_bytes()
+                    : static_cast<size_t>(kEngramLayers) * kEngramDim * 2;
   int G = 0;
   ResidentPrompt plan;
   PrefillBatchSpec bspec;
@@ -1908,9 +2178,9 @@ void Model::setup_group(const l0::Loader &loader) {
     bspec.eng_emb = sets_->eng.shape.emb;
     bspec.has_engram = !pp_ && !sets_->eng.layers.empty();
     bspec.staged_engram = !pp_;
-    // S0 and TP8 stage both Engram tables. S1 receives the next residual
-    // and lagged mix while the current group uses the first pair.
-    const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : kEngramLayers * kEngramDim * 2;
+    // S0 and TP8 stage both Engram tables (raw MXFP8/quantized bytes when prewarmed: -46.9 MiB at 4K, -93.8 MiB at 8K).
+    // S1 receives the next residual and lagged mix while the current group uses the first pair.
+    const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : eng_stage_row_bytes;
     auto group_bytes = [&](size_t rows) {
       return (rows + Rcap) * (per_row + extra) + bytes32(rows / cap * k::kSegRec) + rows / cap * sel_bytes;
     };
@@ -1919,15 +2189,8 @@ void Model::setup_group(const l0::Loader &loader) {
              extra_picks(rows) + scratch(buffers(pass)) + da8_bytes(rows, pass);
     };
     const int limit = util::env_set("XEN_DS_PROMPT_STREAM_PASS") ? pse.pass_rows : 0;
-    plan = fit_resident_prompt(want, cap, limit, budget, pse.stream_cap_bytes(resident_hw), available, group_bytes, stream_bytes);
-    if (plan.rows > 0) {
-      const int target_csa = std::min(plan.rows, kPrefillCsaMaxBatch) / cap * cap;
-      const int target_eng = bspec.has_engram ? std::min(plan.rows, kPrefillEngramMaxBatch) / cap * cap : 0;
-      const size_t full_slab = plan_prefill_batch(target_csa, target_eng, bspec).total_bytes;
-      const int want_fold = wire_unit ? std::min(k::kStepRows32, (plan.rows + k::kPairRows - 1) / k::kPairRows) : 0;
-      const size_t desired_ring = full_slab + static_cast<size_t>(std::min(want_fold, 16)) * wire_unit;
-      plan = refine_resident_pass(plan, cap, use_experts, limit, desired_ring, stream_bytes);
-    }
+    plan = fit_resident_with_slab(want, cap, use_experts, limit, budget, pse.stream_cap_bytes(resident_hw),
+                                  available, wire_unit, bspec, group_bytes, stream_bytes);
     G = plan.rows;
   } else {
     const size_t one = per_row * cap + per_chunk;
@@ -1972,7 +2235,7 @@ void Model::setup_group(const l0::Loader &loader) {
       P.next_res = static_cast<bf16 *>(dev(Rd * W * 2));
       P.next_mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
     } else if (resident) {
-      P.eng = static_cast<bf16 *>(dev(Rd * kEngramLayers * kEngramDim * 2));
+      P.eng = static_cast<bf16 *>(dev(Rd * eng_stage_row_bytes));
       const auto family = l0::query_queue_families(fab_.ze_device(static_cast<size_t>(c)));
       if (!profiling_ && !part_prof_ && family.copy >= 0 && family.copy != family.compute) {
         // Import an asynchronous Level Zero copy command list so L1/L14 Engram H2D DMA never steals compute slots.
@@ -1996,23 +2259,31 @@ void Model::setup_group(const l0::Loader &loader) {
     P.seg = static_cast<int32_t *>(dev(NC * k::kSegRec * 4));
     P.sel.assign(NC, std::vector<k::CsaSel>(static_cast<size_t>(L)));
     batch_state.sel_layer[c].assign(static_cast<size_t>(L), k::CsaSel{});
-    // Allocate selections layer-major in one buffer so batched CSA reads contiguous [G] arrays while P.sel[ch][l]
-    // keeps its exact per-chunk views with zero extra VRAM.
+    // Allocate selections layer-major in compacted reusable slots (cur_sel + cand_src) so batched CSA reads
+    // contiguous [G] arrays while P.sel[ch][l] keeps its exact per-chunk views with zero extra VRAM.
     int32_t *cursor = sel_bytes ? static_cast<int32_t *>(dev(NC * sel_bytes)) : nullptr;
     auto take = [&](size_t n) {
       int32_t *start = cursor;
       cursor += Rcap * n;
       return start;
     };
+    std::vector<k::CsaSel> shared_sels(static_cast<size_t>(non_cand_slots));
+    for (int si = 0; si < non_cand_slots; ++si) {
+      shared_sels[static_cast<size_t>(si)].ids = take(NC * cs.top_k);
+      shared_sels[static_cast<size_t>(si)].n = take(NC);
+    }
+    k::CsaSel cand_sel_buf{};
+    if (has_cand_sel) {
+      cand_sel_buf.ids = take(NC * cs.top_k);
+      cand_sel_buf.n = take(NC);
+      cand_sel_buf.blocks = take(NC * cs.cand_blocks);
+      cand_sel_buf.nblocks = take(NC);
+    }
     for (int l : cfg_.index_sources) {
       if (!cfg_.needs_index_sel(l)) continue;
+      const k::CsaSel &src_buf = (l == cs.cand_src) ? cand_sel_buf : shared_sels[static_cast<size_t>(sel_slot_of[static_cast<size_t>(l)])];
       k::CsaSel &sl = batch_state.sel_layer[c][static_cast<size_t>(l)];
-      sl.ids = take(NC * cs.top_k);
-      sl.n = take(NC);
-      if (l == cs.cand_src) {
-        sl.blocks = take(NC * cs.cand_blocks);
-        sl.nblocks = take(NC);
-      }
+      sl = src_buf;
       for (size_t ch = 0; ch < NC; ++ch) {
         k::CsaSel &csel = P.sel[ch][static_cast<size_t>(l)];
         csel.ids = sl.ids + ch * Rcap * cs.top_k;
@@ -2250,7 +2521,7 @@ void Model::setup_group(const l0::Loader &loader) {
   if (!pp_) {
     grp->ids = static_cast<int32_t *>(fab_.alloc_host(Rg * sizeof(int32_t)));
     pin_bytes += Rg * sizeof(int32_t);
-    const size_t eng_bytes = Rg * kEngramLayers * kEngramDim * 2;
+    const size_t eng_bytes = Rg * eng_stage_row_bytes;
     grp->eng = static_cast<uint16_t *>(fab_.alloc_host(eng_bytes));
     std::memset(grp->eng, 0, eng_bytes);
     pin_bytes += eng_bytes;
@@ -2278,6 +2549,7 @@ void Model::release_group() {
   {
     std::lock_guard<std::mutex> lk(g_batch_mu);
     g_batch_state.erase(group_.get());
+    g_skip_target.erase(this);
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   for (auto &P : group_->card) {
@@ -2321,9 +2593,16 @@ void Model::stream_layer(int m, int n) {
     if (np[c] > 0) start(c, 0);
   for (int c = 0; c < nc_; ++c) {  // the hot experts and the shared expert, while the pools fill piece 0
     Group::StreamCard &T = G.st[c];
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    const auto shape = S.moe.shape_of(c);
     k::MoeWeights w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
     w.blobs = T.hot + static_cast<size_t>(m) * E, w.cold = nullptr;
-    k::moe_rows_picks(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
+    if (!cpu_on_) {
+      k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, nullptr);
+      shared_expert_add_subpass(q, shape, n, G.card[c].x, w, T.rsc, T.sg, T.yf, kPrefillSharedMaxBatch);
+    } else {
+      k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), G.card[c].x, T.ids, T.topw, w, T.rsc, T.yf, false, T.sg);
+    }
   }
   // piece k's table (pinned host): each of its experts -> its blob in VRAM half k & 1
   auto piece_tab = [&](int c, int k) {
@@ -2408,6 +2687,7 @@ void Model::note_prompt(int slot, int64_t total, int64_t restored) {
   const int64_t end = total > 0 ? std::min(total, cap_) : 0;
   prompt_end_[slot] = (end > pos_[slot]) ? end : 0;
   prompt_skipped_[slot] = false;
+  set_skip_target(this, slot, 0);
   if (pp_) pp_->encoder.note_prompt(slot, total, restored);
 }
 
@@ -2424,13 +2704,13 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
       if (m.prompt_end_[slot] > 0 && m.pos_[slot] >= m.prompt_end_[slot]) {
         m.prompt_end_[slot] = 0;
         m.prompt_skipped_[slot] = false;
+        set_skip_target(&m, slot, 0);
       }
     }
   } in_prompt{*this, slot};
-  const int64_t call_end = pos_[slot] + n;
   const int64_t noted = prompt_end_[slot] > pos_[slot] ? prompt_end_[slot] : 0;
-  const bool keep_prefix = snap_capacity() > 0;
-  PromptScope pscope(this, keep_prefix ? call_end : std::max(call_end, noted));
+  const int64_t scope_end = prompt_skip_target(pos_[slot], n, noted, group_rows_, snap_capacity(), kPrefixAlign, true);
+  PromptScope pscope(this, scope_end);
   if (pp_ && group_rows_) return pipeline_groups(tokens, n, all_heads, each, slot);
   if (pp_) return pipeline_step(tokens, n, &slot, false, true, all_heads, each);
   if (group_) {
@@ -2453,10 +2733,10 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
 
 void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (!group_) throw std::logic_error("deepseek41 model: prefill_group without the prompt group pass");
-  const int64_t call_end = (slot >= 0 && slot < slots_ ? pos_[slot] : 0) + n;
-  const int64_t noted = (slot >= 0 && slot < slots_ && prompt_end_[slot] > pos_[slot]) ? prompt_end_[slot] : 0;
-  const bool keep_prefix = snap_capacity() > 0;
-  PromptScope pscope(this, keep_prefix ? call_end : std::max(call_end, noted));
+  const int64_t pos_slot = (slot >= 0 && slot < slots_) ? pos_[slot] : 0;
+  const int64_t noted = (slot >= 0 && slot < slots_ && prompt_end_[slot] > pos_slot) ? prompt_end_[slot] : 0;
+  const int64_t scope_end = prompt_skip_target(pos_slot, n, noted, group_rows_, snap_capacity(), kPrefixAlign, true);
+  PromptScope pscope(this, scope_end);
   if (pp_) {
     if (n < 1 || n > group_rows_) throw std::invalid_argument("deepseek41 PP2: invalid group length");
     return pipeline_groups(tokens, n, all_heads, each, slot);
@@ -2673,13 +2953,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   for (int kv_l : cfg_.kv_sources) last_state_layer = std::max(last_state_layer, kv_l);
   for (int eng_l : cfg_.engram.layers) last_state_layer = std::max(last_state_layer, eng_l);
   const int64_t noted_end = prompt_end_[slot] > pos0 ? prompt_end_[slot] : 0;
-  const int64_t fallback_end = noted_end > 0 ? noted_end : (project ? pos0 + n : 0);
-  const bool keep_prefix = snap_capacity() > 0;
-  // Cap PromptSkipPlan at the active prefill call boundary when prefix snapshots are enabled so every
-  // aligned call end retains exact 40-layer sliding-window + KV state for snap_save/CoW restore.
-  const int64_t prompt_end = keep_prefix
-                                 ? std::max(active_prompt_end(this, pos0 + n), project ? pos0 + n : int64_t{0})
-                                 : std::max(active_prompt_end(this, fallback_end), noted_end);
+  const int64_t fallback_end = prompt_skip_target(pos0, n, noted_end, G.rows, snap_capacity(), kPrefixAlign, project);
+  const int64_t prompt_end = active_prompt_end(this, fallback_end);
   const int spark_tail = (head_->spark || dspark_) ? DSpark::feature_rows : 0;
   const PromptSkipPlan skip = PromptSkipPlan::make(
       cfg_.layers, last_state_layer, cfg_.window, prompt_end, all_heads, cfg_.owns(cfg_.layers - 1), spark_tail);
@@ -2872,6 +3147,270 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       bf16 *ol_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.ol_off);
       bf16 *oa_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.oa_off);
 
+      auto run_csa_attn_out = [&](int b0, int B, int pos_base, int out_local0, int B_out, int g_out0, int pos_out_base,
+                                  bool reuse, const bf16 *qr_src, const bf16 *win_src) {
+        if (B_out > 0) {
+          k::pf_dense(q, B_out, w.qb, qr_src + static_cast<size_t>(out_local0) * QR, QR,
+                      k::PfOut{yq_buf, nullptr, hq * kCsaL}, a8);
+          if (c == 0) pf_mark(kPfDense);
+          const bool tier_on = comp && kv_tier_ && kv_tier_->enabled();
+          const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
+          const k::CsaKv *src_kv = comp ? (tier_on ? &dkv : &K.kv[static_cast<size_t>(role.kv_src)]) : nullptr;
+          const int sel_src = reuse ? cand_l : role.topk_src;
+          const k::CsaSel *src_sel = comp ? &bstate->sel_layer[c][static_cast<size_t>(sel_src)] : nullptr;
+          const int ring_rows = K.win[ls].ring_rows > 0 ? K.win[ls].ring_rows : k::kCsaRing;
+          const bool sparse_zone = comp && role.ratio > 0 && (pos_out_base + B_out) / role.ratio > cs.top_k;
+          const bool can_union_cache = sparse_zone && cs.top_k == 512 && bstate->union_buf[c] != nullptr &&
+                                       bstate->union_layout.qgroups > 0 && bstate->union_layout.max_keys == 4 * 512;
+          if (can_union_cache) {
+            if (union_src[c] != sel_src) {
+              std::fill(union_valid[c].begin(), union_valid[c].end(), 0u);
+              union_src[c] = sel_src;
+            }
+            const int lead = std::min(B_out, (4 - (g_out0 & 3)) & 3);
+            const int align_start = g_out0 + lead;
+            const int align_end = g_out0 + B_out;
+            const int full_end = align_end & ~3;
+            const int full_rows = full_end > align_start ? full_end - align_start : 0;
+            if (full_rows > 0) {
+              const auto &ul = bstate->union_layout;
+              int32_t *u_ids = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.ids_off);
+              uint8_t *u_masks = bstate->union_buf[c] + ul.masks_off;
+              int32_t *u_counts = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.counts_off);
+              const int qg0 = align_start / 4;
+              const int qg1 = full_end / 4;
+              // Build any uncached 4-row Q-groups in contiguous runs once per shared index source.
+              for (int qg = qg0; qg < qg1;) {
+                if (union_valid[c][static_cast<size_t>(qg)]) {
+                  ++qg;
+                  continue;
+                }
+                int run_end = qg + 1;
+                while (run_end < qg1 && !union_valid[c][static_cast<size_t>(run_end)]) ++run_end;
+                csa_union_merge_esimd(q, cs.top_k, qg, run_end - qg, run_end * 4, *src_sel, u_ids, u_masks, u_counts);
+                for (int kq = qg; kq < run_end; ++kq) union_valid[c][static_cast<size_t>(kq)] = 1u;
+                qg = run_end;
+              }
+              if (lead > 0) {
+                csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, lead, pos_out_base, pos_base, slot, ring_rows, w,
+                                      K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
+              }
+              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, full_rows, pos_out_base + lead, pos_base, slot,
+                                    ring_rows, w, K.win[ls].rows, win_src, src_kv, src_sel, align_start,
+                                    yq_buf + static_cast<size_t>(lead) * hq * kCsaL,
+                                    ol_buf + static_cast<size_t>(lead) * hq * kCsaL,
+                                    u_ids, u_masks, u_counts, ul.max_keys, qg0);
+              const int tail = align_end - full_end;
+              if (tail > 0) {
+                const int tail_off = lead + full_rows;
+                csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, tail, pos_out_base + tail_off, pos_base, slot,
+                                      ring_rows, w, K.win[ls].rows, win_src, src_kv, src_sel, full_end,
+                                      yq_buf + static_cast<size_t>(tail_off) * hq * kCsaL,
+                                      ol_buf + static_cast<size_t>(tail_off) * hq * kCsaL);
+              }
+            } else {
+              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
+                                    K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
+            }
+          } else {
+            csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
+                                  K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
+          }
+          if (c == 0) pf_mark(kPfCsaAttn);
+          if (hgn == 1) {
+            k::pf_dense(q, B_out, w.oa, ol_buf, hq * kCsaL, k::PfOut{nullptr, oa_buf, w.oa.n}, a8);
+          } else {
+            csa_woa_batch_esimd(q, B_out, w.oa, cs.o_rank, ol_buf, hq * kCsaL, oa_buf, a8);
+          }
+          k::pf_dense(q, B_out, w.ob, oa_buf, w.oa.n,
+                      k::PfOut{yf_base + static_cast<size_t>(g_out0) * H, nullptr, H}, a8);
+          if (c == 0) pf_mark(kPfDense);
+        }
+        // Commit the newest window rows into the persistent slot ring after attention read old positions.
+        csa_win_commit(q, B, pos_base, slot, K.win[ls].ring_rows, win_src, K.win[ls].rows);
+        if (c == 0) pf_mark(kPfCsaAttn);
+        (void)b0;
+      };
+
+      // Score and select [idx_g0 .. idx_g0 + idx_rows) on this rank into out_sel.
+      auto run_idx_score_select = [&](const k::CsaIndexWeights &iw, int idx_rows, int idx_pos0, int idx_g0,
+                                      int sel_bound, bool is_cand_src, const float *yx_out, const bf16 *qr_in,
+                                      const k::CsaSel &out_sel, const k::CsaSel *cand_sel) {
+        k::pf_dense(q, idx_rows, iw.iqb, qr_in, QR, k::PfOut{yiq_buf, nullptr, kCsaIH * kCsaID}, a8);
+        if (c == 0) pf_mark(kPfDense);
+        const int xw = is_kv ? (role.ratio == 2 ? 2 * kCsaL : kCsaL) : 0;
+        const bool chunked = sel_bound > kCsaDirectMax;
+        const int dyn_stride = k::csa_score_stride(sel_bound);
+        const size_t need_score_bytes = static_cast<size_t>(idx_rows) * static_cast<size_t>(dyn_stride) * sizeof(uint32_t);
+        if (!chunked && bstate->layout.idx_score_bytes >= need_score_bytes) {
+          k::CsaIndexScratch isc_batch = K.isc;
+          isc_batch.cnt = reinterpret_cast<int32_t *>(slab + bstate->layout.idx_cnt_off);
+          isc_batch.score = reinterpret_cast<uint32_t *>(slab + bstate->layout.idx_score_off);
+          isc_batch.score_stride = dyn_stride;
+          csa_score_sub_esimd(q, role.ratio, idx_rows, idx_pos0, slot, iw.x.n, xw, sel_bound, cs.cand_blocks,
+                              yx_out, yiq_buf, iw.rope, K.kv[static_cast<size_t>(role.kv_src)], cand_sel, idx_g0, isc_batch);
+          csa_select_sub(q, role.ratio, idx_rows, idx_pos0, true, is_cand_src, cs.cand_blocks,
+                         idx_g0, out_sel, cand_sel, isc_batch);
+        } else {
+          for (int s0 = 0; s0 < idx_rows; s0 += k::kStepRows32) {
+            const int sb = std::min(k::kStepRows32, idx_rows - s0);
+            csa_score_sub_esimd(q, role.ratio, sb, idx_pos0 + s0, slot, iw.x.n, xw, sel_bound, cs.cand_blocks,
+                                yx_out + static_cast<size_t>(s0) * iw.x.n,
+                                yiq_buf + static_cast<size_t>(s0) * kCsaIH * kCsaID,
+                                iw.rope, K.kv[static_cast<size_t>(role.kv_src)], cand_sel, idx_g0 + s0, K.isc);
+            if (!chunked || is_cand_src) {
+              csa_select_sub(q, role.ratio, sb, idx_pos0 + s0, !chunked, is_cand_src, cs.cand_blocks,
+                             idx_g0 + s0, out_sel, cand_sel, K.isc);
+            }
+            if (chunked) {
+              k::QsaScratch qs;
+              qs.cand_key = K.isc.cand_key;
+              qs.cand_id = K.isc.cand_id;
+              qs.cand_n = K.isc.cand_n;
+              qs.sel = out_sel.ids + static_cast<size_t>(idx_g0 + s0) * cs.top_k;
+              qs.sel_n = out_sel.n + (idx_g0 + s0);
+              k::qsa_select(q, sb, K.isc.score, K.isc.score_stride, K.isc.cnt, sel_bound, qs);
+            }
+          }
+        }
+      };
+
+      // Multi-subbatch TP-sharded index layers: batch ALL 4K/8K rows through Phase I (Wa+prep into dead G.card[c].y,
+      // KV store, and this rank's contiguous index shard + async D2H), then execute ONE single q.wait() + idx_barrier
+      // per index layer instead of 4-8 per-1K drains, followed by Phase II (Wqb + online attention + Woa/Wob).
+      const int total_prep = n - prep_start;
+      const int total_out = std::max(0, n - out_start);
+      const int64_t end_bound = pos0 + n;
+      const bool reuse_all = comp && cand_l >= 0 && role.topk_src > cand_l &&
+                             cs.layers[cand_l].ratio == role.ratio && end_bound / role.ratio <= cs.top_k;
+      const bool is_cand_src = l == cand_l;
+      const bool is_cand_use = cand_l >= 0 && cand_l < l;
+      const bool scored_any = is_idx && !reuse_all && total_out > 0 && static_cast<int>(end_bound / role.ratio) > k::kCsaTopK;
+      const bool can_reuse_y = total_prep > 0 && static_cast<size_t>(QR + kCsaL) <= static_cast<size_t>(H);
+      const bool batch_shard_idx = scored_any && nc_ > 1 && total_out >= nc_ && total_prep > bcap && can_reuse_y &&
+                                   bstate->idx_host_ids != nullptr && (!is_cand_src || bstate->idx_host_blocks != nullptr);
+
+      if (batch_shard_idx) {
+        const auto &iw = S.csa.iw[c][ls];
+        const k::CsaSel &out_sel = bstate->sel_layer[c][ls];
+        const k::CsaSel *cand_sel = is_cand_use ? &bstate->sel_layer[c][static_cast<size_t>(cand_l)] : nullptr;
+        const CsaIndexShard sh_all = csa_index_shard(total_out, c, nc_);
+        const int sh_g0 = out_start + sh_all.r0;
+        const int sh_g1 = out_start + sh_all.r1;
+        // G.card[c].y[prep_start..n) was already consumed by mhc_post_pre and is dead until reduce(0).
+        // QR + kCsaL = 1,792 bf16/row fits inside H = 5,120 bf16/row with 0 B extra VRAM.
+        bf16 *y_scratch = G.card[c].y + static_cast<size_t>(prep_start) * H;
+        bf16 *qr_all = y_scratch;
+        bf16 *win_all = y_scratch + static_cast<size_t>(total_prep) * QR;
+        const bool can_share_a8 = a8 && w.a.kind == k::DenseKind::i8 && iw.x.kind == k::DenseKind::i8;
+
+        for (int b0 = prep_start; b0 < n; b0 += bcap) {
+          const int B = std::min(bcap, n - b0);
+          const int pos_base = static_cast<int>(pos0 + b0);
+          const bf16 *x_b = G.card[c].x + static_cast<size_t>(b0) * H;
+          bf16 *qr_b = qr_all + static_cast<size_t>(b0 - prep_start) * QR;
+          bf16 *win_b = win_all + static_cast<size_t>(b0 - prep_start) * kCsaL;
+          const int ov0 = std::max(b0, sh_g0);
+          const int ov1 = std::min(b0 + B, sh_g1);
+          const int ov_rows = ov1 > ov0 ? (ov1 - ov0) : 0;
+          const int ov_nv_bound = ov_rows > 0 ? static_cast<int>((pos0 + ov1) / role.ratio) : 0;
+          const bool ov_scored = ov_rows > 0 && ov_nv_bound > k::kCsaTopK;
+          const bool need_iwx_now = is_kv || ov_scored;
+          k::PfA8 a8_row{};
+          const bool shared_a8 = can_share_a8 && need_iwx_now;
+          if (shared_a8) {
+            a8_row = k::PfA8{a8->q, a8->s, true, false};
+            k::pf_a8_quantize(q, B, x_b, H, H, a8_row);
+            a8_row.ready = true;
+          }
+          k::pf_dense(q, B, w.a, x_b, H, k::PfOut{ya_buf, nullptr, QR + kCsaL}, shared_a8 ? &a8_row : a8);
+          if (c == 0) pf_mark(kPfDense);
+          csa_prep_batch(q, cs, B, pos_base, w, ya_buf, qr_b, win_b);
+          if (c == 0) pf_mark(kPfCsaAttn);
+          if (is_kv) {
+            k::pf_dense(q, B, iw.x, x_b, H, k::PfOut{yx_buf, nullptr, iw.x.n}, shared_a8 ? &a8_row : a8);
+            if (c == 0) pf_mark(kPfDense);
+            csa_store_batch(q, cs, role.ratio, B, pos_base, slot, iw, K.kv[ls], yx_buf);
+            if (c == 0) pf_mark(kPfCsaIdx);
+          }
+          if (ov_rows > 0) {
+            const int ov_loc = ov0 - b0;
+            const int ov_pos0 = static_cast<int>(pos0 + ov0);
+            if (ov_scored) {
+              if (!is_kv) {
+                k::PfA8 a8_sub{};
+                if (shared_a8) a8_sub = k::PfA8{a8->q + static_cast<size_t>(ov_loc) * H, a8->s + ov_loc, true, true};
+                k::pf_dense(q, ov_rows, iw.x, x_b + static_cast<size_t>(ov_loc) * H, H,
+                            k::PfOut{yx_buf, nullptr, iw.x.n}, shared_a8 ? &a8_sub : a8);
+                if (c == 0) pf_mark(kPfDense);
+              }
+              const int sel_bound = is_cand_use ? std::min(ov_nv_bound, cs.cand_blocks * kCsaBS) : ov_nv_bound;
+              const float *yx_out = is_kv ? (yx_buf + static_cast<size_t>(ov_loc) * iw.x.n) : yx_buf;
+              run_idx_score_select(iw, ov_rows, ov_pos0, ov0, sel_bound, is_cand_src, yx_out,
+                                   qr_b + static_cast<size_t>(ov_loc) * QR, out_sel, cand_sel);
+            } else {
+              csa_prefix_sel(q, ov_rows, ov_pos0, role.ratio, cs.top_k, is_cand_src, cs.cand_blocks, ov0, out_sel);
+            }
+            const size_t g_s0 = static_cast<size_t>(ov0);
+            q.memcpy(bstate->idx_host_ids + g_s0 * cs.top_k, out_sel.ids + g_s0 * cs.top_k,
+                     static_cast<size_t>(ov_rows) * cs.top_k * sizeof(int32_t));
+            q.memcpy(bstate->idx_host_n + g_s0, out_sel.n + g_s0, static_cast<size_t>(ov_rows) * sizeof(int32_t));
+            if (is_cand_src) {
+              q.memcpy(bstate->idx_host_blocks + g_s0 * cs.cand_blocks, out_sel.blocks + g_s0 * cs.cand_blocks,
+                       static_cast<size_t>(ov_rows) * cs.cand_blocks * sizeof(int32_t));
+              q.memcpy(bstate->idx_host_nblocks + g_s0, out_sel.nblocks + g_s0,
+                       static_cast<size_t>(ov_rows) * sizeof(int32_t));
+            }
+            if (c == 0) pf_mark(kPfCsaIdx);
+          }
+        }
+        // Single drain + cross-rank allgather for the entire 4K/8K index layer (pinned host USM, 0 cross-socket writes).
+        q.wait();
+        if (!idx_barrier.arrive_and_wait()) return;
+        const size_t g0_sz = static_cast<size_t>(out_start);
+        if (sh_all.r0 > 0) {
+          q.memcpy(out_sel.ids + g0_sz * cs.top_k, bstate->idx_host_ids + g0_sz * cs.top_k,
+                   static_cast<size_t>(sh_all.r0) * cs.top_k * sizeof(int32_t));
+          q.memcpy(out_sel.n + g0_sz, bstate->idx_host_n + g0_sz, static_cast<size_t>(sh_all.r0) * sizeof(int32_t));
+          if (is_cand_src) {
+            q.memcpy(out_sel.blocks + g0_sz * cs.cand_blocks, bstate->idx_host_blocks + g0_sz * cs.cand_blocks,
+                     static_cast<size_t>(sh_all.r0) * cs.cand_blocks * sizeof(int32_t));
+            q.memcpy(out_sel.nblocks + g0_sz, bstate->idx_host_nblocks + g0_sz,
+                     static_cast<size_t>(sh_all.r0) * sizeof(int32_t));
+          }
+        }
+        const int tail_r = total_out - sh_all.r1;
+        if (tail_r > 0) {
+          const size_t g_hi = static_cast<size_t>(sh_g1);
+          q.memcpy(out_sel.ids + g_hi * cs.top_k, bstate->idx_host_ids + g_hi * cs.top_k,
+                   static_cast<size_t>(tail_r) * cs.top_k * sizeof(int32_t));
+          q.memcpy(out_sel.n + g_hi, bstate->idx_host_n + g_hi, static_cast<size_t>(tail_r) * sizeof(int32_t));
+          if (is_cand_src) {
+            q.memcpy(out_sel.blocks + g_hi * cs.cand_blocks, bstate->idx_host_blocks + g_hi * cs.cand_blocks,
+                     static_cast<size_t>(tail_r) * cs.cand_blocks * sizeof(int32_t));
+            q.memcpy(out_sel.nblocks + g_hi, bstate->idx_host_nblocks + g_hi,
+                     static_cast<size_t>(tail_r) * sizeof(int32_t));
+          }
+        }
+        if (c == 0) pf_mark(kPfCsaIdx);
+
+        for (int b0 = prep_start; b0 < n; b0 += bcap) {
+          const int B = std::min(bcap, n - b0);
+          const int pos_base = static_cast<int>(pos0 + b0);
+          const int out_local0 = std::clamp(out_start - b0, 0, B);
+          const int B_out = B - out_local0;
+          const int g_out0 = b0 + out_local0;
+          const int pos_out_base = static_cast<int>(pos0 + g_out0);
+          const int64_t bound = pos0 + static_cast<int64_t>(b0) + B;
+          const bool reuse = comp && cand_l >= 0 && role.topk_src > cand_l &&
+                             cs.layers[cand_l].ratio == role.ratio && bound / role.ratio <= cs.top_k;
+          const bf16 *qr_b = qr_all + static_cast<size_t>(b0 - prep_start) * QR;
+          const bf16 *win_b = win_all + static_cast<size_t>(b0 - prep_start) * kCsaL;
+          run_csa_attn_out(b0, B, pos_base, out_local0, B_out, g_out0, pos_out_base, reuse, qr_b, win_b);
+        }
+        return;
+      }
+
       for (int b0 = prep_start; b0 < n; b0 += bcap) {
         const int B = std::min(bcap, n - b0);
         const int pos_base = static_cast<int>(pos0 + b0);
@@ -2881,34 +3420,43 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         const int pos_out_base = static_cast<int>(pos0 + g_out0);
         const bf16 *x_b = G.card[c].x + static_cast<size_t>(b0) * H;
 
-        // 1. Batched Wa projection (W8A8 PfA8) + q_norm -> qr_buf, kv_norm + RoPE -> win_buf.
-        k::pf_dense(q, B, w.a, x_b, H, k::PfOut{ya_buf, nullptr, QR + kCsaL}, a8);
+        // 1. Batched Wa projection (reusing prequantized PfA8 across Wa and iw.x when both run) + prep.
+        const int64_t bound = pos0 + static_cast<int64_t>(b0) + B;
+        const bool reuse = comp && cand_l >= 0 && role.topk_src > cand_l &&
+                           cs.layers[cand_l].ratio == role.ratio && bound / role.ratio <= cs.top_k;
+        const bool need_idx = is_idx && !reuse && B_out > 0;
+        const int nv_bound = comp ? static_cast<int>(bound / role.ratio) : 0;
+        const bool scored = need_idx && nv_bound > k::kCsaTopK;
+        const bool need_iwx = is_kv || scored;
+        const bool shared_a8 = need_iwx && a8 && w.a.kind == k::DenseKind::i8 && S.csa.iw[c][ls].x.kind == k::DenseKind::i8;
+        k::PfA8 a8_row{};
+        if (shared_a8) {
+          a8_row = k::PfA8{a8->q, a8->s, true, false};
+          k::pf_a8_quantize(q, B, x_b, H, H, a8_row);
+          a8_row.ready = true;
+        }
+        k::pf_dense(q, B, w.a, x_b, H, k::PfOut{ya_buf, nullptr, QR + kCsaL}, shared_a8 ? &a8_row : a8);
         if (c == 0) pf_mark(kPfDense);
         csa_prep_batch(q, cs, B, pos_base, w, ya_buf, qr_buf, win_buf);
         if (c == 0) pf_mark(kPfCsaAttn);
 
         // 2. Batched compressor (kv source) and TP-sharded indexer (index source).
-        const int64_t bound = pos0 + static_cast<int64_t>(b0) + B;
-        const bool reuse = comp && cand_l >= 0 && role.topk_src > cand_l &&
-                           cs.layers[cand_l].ratio == role.ratio && bound / role.ratio <= cs.top_k;
-        const bool need_idx = is_idx && !reuse && B_out > 0;
         if (is_kv || need_idx) {
           const auto &iw = S.csa.iw[c][ls];
-          const int nv_bound = static_cast<int>(bound / role.ratio);
-          const bool scored = need_idx && nv_bound > k::kCsaTopK;
-          const bool is_cand_src = l == cand_l;
-          const bool is_cand_use = cand_l >= 0 && cand_l < l;
           const bool shard_idx = scored && nc_ > 1 && B_out >= nc_ && bstate->idx_host_ids != nullptr &&
                                  (!is_cand_src || bstate->idx_host_blocks != nullptr);
           const CsaIndexShard sh = shard_idx ? csa_index_shard(B_out, c, nc_) : CsaIndexShard{0, B_out, B_out};
           if (is_kv) {
-            k::pf_dense(q, B, iw.x, x_b, H, k::PfOut{yx_buf, nullptr, iw.x.n}, a8);
+            k::pf_dense(q, B, iw.x, x_b, H, k::PfOut{yx_buf, nullptr, iw.x.n}, shared_a8 ? &a8_row : a8);
             if (c == 0) pf_mark(kPfDense);
             csa_store_batch(q, cs, role.ratio, B, pos_base, slot, iw, K.kv[ls], yx_buf);
             if (c == 0) pf_mark(kPfCsaIdx);
           } else if (scored) {
-            k::pf_dense(q, sh.count, iw.x, x_b + static_cast<size_t>(out_local0 + sh.r0) * H, H,
-                        k::PfOut{yx_buf, nullptr, iw.x.n}, a8);
+            const int x_loc = out_local0 + sh.r0;
+            k::PfA8 a8_sub{};
+            if (shared_a8) a8_sub = k::PfA8{a8->q + static_cast<size_t>(x_loc) * H, a8->s + x_loc, true, true};
+            k::pf_dense(q, sh.count, iw.x, x_b + static_cast<size_t>(x_loc) * H, H,
+                        k::PfOut{yx_buf, nullptr, iw.x.n}, shared_a8 ? &a8_sub : a8);
             if (c == 0) pf_mark(kPfDense);
           }
           if (need_idx) {
@@ -2921,49 +3469,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
               const int idx_rows = sh.count;
               const int idx_pos0 = pos_out_base + sh.r0;
               const int idx_g0 = g_out0 + sh.r0;
-              k::pf_dense(q, idx_rows, iw.iqb, qr_buf + static_cast<size_t>(out_local0 + sh.r0) * QR, QR,
-                          k::PfOut{yiq_buf, nullptr, kCsaIH * kCsaID}, a8);
-              if (c == 0) pf_mark(kPfDense);
-              const int xw = is_kv ? (role.ratio == 2 ? 2 * kCsaL : kCsaL) : 0;
               const int sel_bound = is_cand_use ? std::min(nv_bound, cs.cand_blocks * kCsaBS) : nv_bound;
-              const bool chunked = sel_bound > kCsaDirectMax;
               const float *yx_out = is_kv ? (yx_buf + static_cast<size_t>(out_local0 + sh.r0) * iw.x.n) : yx_buf;
-              const int dyn_stride = k::csa_score_stride(sel_bound);
-              const size_t need_score_bytes = static_cast<size_t>(idx_rows) * static_cast<size_t>(dyn_stride) * sizeof(uint32_t);
-              if (!chunked && bstate->layout.idx_score_bytes >= need_score_bytes) {
-                k::CsaIndexScratch isc_batch = K.isc;
-                isc_batch.cnt = reinterpret_cast<int32_t *>(slab + bstate->layout.idx_cnt_off);
-                isc_batch.score = reinterpret_cast<uint32_t *>(slab + bstate->layout.idx_score_off);
-                isc_batch.score_stride = dyn_stride;
-                csa_score_sub_esimd(q, role.ratio, idx_rows, idx_pos0, slot, iw.x.n, xw, sel_bound, cs.cand_blocks,
-                                    yx_out, yiq_buf, iw.rope, K.kv[static_cast<size_t>(role.kv_src)], cand_sel, idx_g0, isc_batch);
-                csa_select_sub(q, role.ratio, idx_rows, idx_pos0, true, is_cand_src, cs.cand_blocks,
-                               idx_g0, out_sel, cand_sel, isc_batch);
-              } else {
-                for (int s0 = 0; s0 < idx_rows; s0 += k::kStepRows32) {
-                  const int sb = std::min(k::kStepRows32, idx_rows - s0);
-                  csa_score_sub_esimd(q, role.ratio, sb, idx_pos0 + s0, slot, iw.x.n, xw, sel_bound, cs.cand_blocks,
-                                      yx_out + static_cast<size_t>(s0) * iw.x.n,
-                                      yiq_buf + static_cast<size_t>(s0) * kCsaIH * kCsaID,
-                                      iw.rope, K.kv[static_cast<size_t>(role.kv_src)], cand_sel, idx_g0 + s0, K.isc);
-                  if (!chunked || is_cand_src) {
-                    csa_select_sub(q, role.ratio, sb, idx_pos0 + s0, !chunked, is_cand_src, cs.cand_blocks,
-                                   idx_g0 + s0, out_sel, cand_sel, K.isc);
-                  }
-                  if (chunked) {
-                    k::QsaScratch qs;
-                    qs.cand_key = K.isc.cand_key;
-                    qs.cand_id = K.isc.cand_id;
-                    qs.cand_n = K.isc.cand_n;
-                    qs.sel = out_sel.ids + static_cast<size_t>(idx_g0 + s0) * cs.top_k;
-                    qs.sel_n = out_sel.n + (idx_g0 + s0);
-                    k::qsa_select(q, sb, K.isc.score, K.isc.score_stride, K.isc.cnt, sel_bound, qs);
-                  }
-                }
-              }
+              run_idx_score_select(iw, idx_rows, idx_pos0, idx_g0, sel_bound, is_cand_src, yx_out,
+                                   qr_buf + static_cast<size_t>(out_local0 + sh.r0) * QR, out_sel, cand_sel);
               if (shard_idx) {
-                // Gather exact selected int32 top-K IDs (and cand_src blocks) across TP ranks via pinned host USM DMA
-                // (zero cross-socket direct GPU shader writes; bit-identical to replicated selection).
                 const size_t g_s0 = static_cast<size_t>(idx_g0);
                 q.memcpy(bstate->idx_host_ids + g_s0 * cs.top_k, out_sel.ids + g_s0 * cs.top_k,
                          static_cast<size_t>(idx_rows) * cs.top_k * sizeof(int32_t));
@@ -3007,88 +3517,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           }
         }
 
-        // 3. Batched Wqb (W8A8) + cached-union multi-row online-softmax attention + W8A8 Woa + W8A8 Wob -> yf_base.
-        if (B_out > 0) {
-          k::pf_dense(q, B_out, w.qb, qr_buf + static_cast<size_t>(out_local0) * QR, QR,
-                      k::PfOut{yq_buf, nullptr, hq * kCsaL}, a8);
-          if (c == 0) pf_mark(kPfDense);
-          const bool tier_on = comp && kv_tier_ && kv_tier_->enabled();
-          const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
-          const k::CsaKv *src_kv = comp ? (tier_on ? &dkv : &K.kv[static_cast<size_t>(role.kv_src)]) : nullptr;
-          const int sel_src = reuse ? cand_l : role.topk_src;
-          const k::CsaSel *src_sel = comp ? &bstate->sel_layer[c][static_cast<size_t>(sel_src)] : nullptr;
-          const int ring_rows = K.win[ls].ring_rows > 0 ? K.win[ls].ring_rows : k::kCsaRing;
-          const bool sparse_zone = comp && role.ratio > 0 && (pos_out_base + B_out) / role.ratio > cs.top_k;
-          const bool can_union_cache = sparse_zone && cs.top_k == 512 && bstate->union_buf[c] != nullptr &&
-                                       bstate->union_layout.qgroups > 0 && bstate->union_layout.max_keys == 4 * 512;
-          if (can_union_cache) {
-            if (union_src[c] != sel_src) {
-              std::fill(union_valid[c].begin(), union_valid[c].end(), 0u);
-              union_src[c] = sel_src;
-            }
-            const int lead = std::min(B_out, (4 - (g_out0 & 3)) & 3);
-            const int align_start = g_out0 + lead;
-            const int align_end = g_out0 + B_out;
-            const int full_end = align_end & ~3;
-            const int full_rows = full_end > align_start ? full_end - align_start : 0;
-            if (full_rows > 0) {
-              const auto &ul = bstate->union_layout;
-              int32_t *u_ids = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.ids_off);
-              uint8_t *u_masks = bstate->union_buf[c] + ul.masks_off;
-              int32_t *u_counts = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.counts_off);
-              const int qg0 = align_start / 4;
-              const int qg1 = full_end / 4;
-              // Build any uncached 4-row Q-groups in contiguous runs once per shared index source.
-              for (int qg = qg0; qg < qg1;) {
-                if (union_valid[c][static_cast<size_t>(qg)]) {
-                  ++qg;
-                  continue;
-                }
-                int run_end = qg + 1;
-                while (run_end < qg1 && !union_valid[c][static_cast<size_t>(run_end)]) ++run_end;
-                csa_union_merge_esimd(q, cs.top_k, qg, run_end - qg, run_end * 4, *src_sel, u_ids, u_masks, u_counts);
-                for (int kq = qg; kq < run_end; ++kq) union_valid[c][static_cast<size_t>(kq)] = 1u;
-                qg = run_end;
-              }
-              if (lead > 0) {
-                csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, lead, pos_out_base, pos_base, slot, ring_rows, w,
-                                      K.win[ls].rows, win_buf, src_kv, src_sel, g_out0, yq_buf, ol_buf);
-              }
-              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, full_rows, pos_out_base + lead, pos_base, slot,
-                                    ring_rows, w, K.win[ls].rows, win_buf, src_kv, src_sel, align_start,
-                                    yq_buf + static_cast<size_t>(lead) * hq * kCsaL,
-                                    ol_buf + static_cast<size_t>(lead) * hq * kCsaL,
-                                    u_ids, u_masks, u_counts, ul.max_keys, qg0);
-              const int tail = align_end - full_end;
-              if (tail > 0) {
-                const int tail_off = lead + full_rows;
-                csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, tail, pos_out_base + tail_off, pos_base, slot,
-                                      ring_rows, w, K.win[ls].rows, win_buf, src_kv, src_sel, full_end,
-                                      yq_buf + static_cast<size_t>(tail_off) * hq * kCsaL,
-                                      ol_buf + static_cast<size_t>(tail_off) * hq * kCsaL);
-              }
-            } else {
-              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
-                                    K.win[ls].rows, win_buf, src_kv, src_sel, g_out0, yq_buf, ol_buf);
-            }
-          } else {
-            csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
-                                  K.win[ls].rows, win_buf, src_kv, src_sel, g_out0, yq_buf, ol_buf);
-          }
-          if (c == 0) pf_mark(kPfCsaAttn);
-          if (hgn == 1) {
-            k::pf_dense(q, B_out, w.oa, ol_buf, hq * kCsaL, k::PfOut{nullptr, oa_buf, w.oa.n}, a8);
-          } else {
-            csa_woa_batch_esimd(q, B_out, w.oa, cs.o_rank, ol_buf, hq * kCsaL, oa_buf, a8);
-          }
-          k::pf_dense(q, B_out, w.ob, oa_buf, w.oa.n,
-                      k::PfOut{yf_base + static_cast<size_t>(g_out0) * H, nullptr, H}, a8);
-          if (c == 0) pf_mark(kPfDense);
-        }
-
-        // 4. Commit the newest window rows into the persistent slot ring after attention read old positions.
-        csa_win_commit(q, B, pos_base, slot, K.win[ls].ring_rows, win_buf, K.win[ls].rows);
-        if (c == 0) pf_mark(kPfCsaAttn);
+        // 3. Batched Wqb + online attention + Woa/Wob + win commit.
+        run_csa_attn_out(b0, B, pos_base, out_local0, B_out, g_out0, pos_out_base, reuse, qr_buf, win_buf);
       }
     };
     auto ffn_input_range = [&](int c, int r0, int rows) {
@@ -3186,7 +3616,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         k::moe_rows_route(q, shape, 0, active_out, x_out, w, T.rsc, false);
         const auto stream = std::chrono::steady_clock::now();
         k::moe_rows_picks(q, shape, active_out, std::min(active_out, G.pass_rows), x_out, T.ids, T.topw, w, T.rsc,
-                          T.yf + static_cast<size_t>(out0) * H, false, T.sg);
+                          T.yf + static_cast<size_t>(out0) * H, false, nullptr);
+        shared_expert_add_subpass(q, shape, active_out, x_out, w, T.rsc, T.sg,
+                                  T.yf + static_cast<size_t>(out0) * H, kPrefillSharedMaxBatch);
         if (c == 0) pf_mark(kPfMoe);
         const auto pass_b = std::chrono::steady_clock::now();
         reduce(1);
@@ -3392,12 +3824,27 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       if (each) each(ch * cap, rows);
     }
   }
+  const bool was_skipped = prompt_skipped_[slot];
+  const int64_t prev_skip_target = get_skip_target(this, slot);
   pos_[slot] += n;
-  if (skip_used_parallel && pos_[slot] < prompt_end) prompt_skipped_[slot] = true;
-  else if (pos_[slot] >= prompt_end) prompt_skipped_[slot] = false;
+  if (skip_used_parallel && pos_[slot] < prompt_end) {
+    prompt_skipped_[slot] = true;
+    set_skip_target(this, slot, prompt_end);
+  } else if (pos_[slot] >= prompt_end) {
+    // Only mark the slot's 40-layer state snapshot-ready when every upper-layer cone row for prompt_end
+    // was computed (either no prior chunk skipped, prior chunk targeted this same prompt_end, or the full
+    // backward cone lies inside [pos0, pos_[slot])).
+    const bool cone_complete = !was_skipped || prev_skip_target == prompt_end || !skip.active ||
+                               skip.in_start(last_state_layer + 1) >= pos0;
+    if (cone_complete) {
+      prompt_skipped_[slot] = false;
+      set_skip_target(this, slot, 0);
+    }
+  }
   if (prompt_end_[slot] > 0 && pos_[slot] >= prompt_end_[slot]) {
     prompt_end_[slot] = 0;
     prompt_skipped_[slot] = false;
+    set_skip_target(this, slot, 0);
   }
   // hit counts: the group's own (every pick of a pass A list is cold)
   const uint64_t picks = static_cast<uint64_t>(n) * cfg_.topk * (L - cfg_.first_layer);

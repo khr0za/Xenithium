@@ -45,15 +45,16 @@ ResidentPrompt fit_resident_prompt(int target, int step, int pass_limit, size_t 
 }
 
 // When expert passes are active and no explicit XEN_DS_PROMPT_STREAM_PASS limit was set, step `pass` down
-// (rows -> rows/2 -> rows/4, floored at min(rows, 1024)) if doing so frees enough ring headroom for both
-// the full batched CSA/Engram slab and folded wire reduction buffers (desired_ring_bytes). Expert passes still
-// sort all `rows * topk` picks once by expert, so only ~1 boundary expert per pass split is read twice.
+// (rows -> rows/2 -> rows/4, floored at min(rows, 1024), or 256 for tight <= 1024-row groups) if doing so frees
+// enough ring headroom for both the full batched CSA/Engram slab and folded wire reduction buffers (desired_ring_bytes).
+// Expert passes still sort all `rows * topk` picks once by expert, so only ~1 boundary expert per pass split is read twice.
 template <class StreamBytes>
 ResidentPrompt refine_resident_pass(ResidentPrompt plan, int step, bool use_experts, int pass_limit,
                                     size_t desired_ring_bytes, StreamBytes stream_bytes) {
   if (!plan.rows || !use_experts || pass_limit > 0 || plan.wire_room >= desired_ring_bytes || step <= 0) return plan;
   const size_t total_stream_room = plan.stream_bytes + plan.wire_room;
-  const int min_pass = std::max(step, std::min(plan.rows, 1024) / step * step);
+  const int pass_floor = plan.rows <= 1024 ? 256 : 1024;
+  const int min_pass = std::max(step, std::min(plan.rows, pass_floor) / step * step);
   for (int cand = (plan.pass / 2 / step) * step; cand >= min_pass; cand = (cand / 2 / step) * step) {
     const size_t sbytes = stream_bytes(plan.rows, cand);
     if (sbytes > total_stream_room) continue;
@@ -65,10 +66,12 @@ ResidentPrompt refine_resident_pass(ResidentPrompt plan, int step, bool use_expe
   return plan;
 }
 
-// Batched CSA / Engram prefill chunk caps and shared scratch slab layout (256-byte aligned sub-buffers).
+// Batched CSA / Engram / shared-expert prefill chunk caps and shared scratch slab layout (256-byte aligned sub-buffers).
 // CSA phases and Engram execute sequentially on each card's in-order queue and share one slab.
 inline constexpr int kPrefillCsaMaxBatch = 1024;
 inline constexpr int kPrefillEngramMaxBatch = 1024;
+inline constexpr int kPrefillSharedMaxBatch = 512;
+inline constexpr int kPrefillWireMaxFold = 8;  // 8 x 128 = 1,024-row reductions (180 MiB on TP8 vs 652-720 MiB)
 
 inline constexpr size_t prefill_align256(size_t bytes) { return (bytes + 255u) & ~size_t{255}; }
 
@@ -256,20 +259,77 @@ struct ResidentWireSlabPlan {
 };
 
 // Partition `ring_bytes` between the shared CSA/Engram prefill slab and folded allreduce wire buffers.
-// Reserving the slab before setup_wire prevents wire folding from starving CSA/Engram down to 32-row chunks,
-// while guaranteeing at least 2x wire units whenever wire folding is eligible and fits.
+// Protects batched CSA/Engram (>= 512 rows when room allows) before reserving 2x wire units, and caps
+// wire_room at `max_fold` units (default 8 = 1,024-row reductions) to keep TP8 prompt-group VRAM compact.
 inline ResidentWireSlabPlan plan_resident_wire_and_slab(int group_rows, int step, int pair_rows,
                                                         size_t wire_unit_bytes, size_t ring_bytes,
-                                                        const PrefillBatchSpec &sp) {
+                                                        const PrefillBatchSpec &sp,
+                                                        int max_fold = kPrefillWireMaxFold) {
   ResidentWireSlabPlan out;
-  const int want_fold = (wire_unit_bytes > 0 && pair_rows > 0)
-                            ? std::min(32, (group_rows + pair_rows - 1) / pair_rows)
+  const int want_fold = (wire_unit_bytes > 0 && pair_rows > 0 && max_fold > 0)
+                            ? std::min(max_fold, (group_rows + pair_rows - 1) / pair_rows)
                             : 0;
-  const size_t min_wire = (want_fold > 1 && ring_bytes >= 2u * wire_unit_bytes) ? 2u * wire_unit_bytes : 0u;
+  const int min_batch = step > 0 ? (std::min(group_rows, 512) / step) * step : 0;
+  const size_t min_slab =
+      min_batch > 0 ? plan_prefill_batch(min_batch, sp.has_engram ? min_batch : 0, sp).total_bytes : 0u;
+  const size_t min_wire =
+      (want_fold > 1 && ring_bytes >= 2u * wire_unit_bytes + min_slab) ? 2u * wire_unit_bytes : 0u;
   const size_t slab_cap = ring_bytes > min_wire ? ring_bytes - min_wire : 0u;
   out.slab = fit_prefill_batch(group_rows, step, slab_cap, sp);
-  out.wire_room = ring_bytes > out.slab.total_bytes ? ring_bytes - out.slab.total_bytes : 0u;
+  const size_t raw_wire = ring_bytes > out.slab.total_bytes ? ring_bytes - out.slab.total_bytes : 0u;
+  const size_t max_wire = static_cast<size_t>(want_fold) * wire_unit_bytes;
+  out.wire_room = std::min(raw_wire, max_wire);
   return out;
+}
+
+// Under very tight VRAM headroom, if `plan.rows > 512` still cannot leave room for a 512-row batched
+// CSA/Engram slab even after stepping `pass` down, step `rows` down to `plan.rows / 2` so attention and
+// Engram stay batched (>= 512 rows) instead of collapsing to 32-row chunks.
+template <class GroupBytes, class StreamBytes>
+ResidentPrompt fit_resident_with_slab(int target, int step, bool use_experts, int pass_limit, size_t group_cap,
+                                      size_t stream_cap, size_t available, size_t wire_unit,
+                                      const PrefillBatchSpec &sp, GroupBytes group_bytes, StreamBytes stream_bytes) {
+  auto plan_for = [&](int want_rows) {
+    ResidentPrompt p =
+        fit_resident_prompt(want_rows, step, pass_limit, group_cap, stream_cap, available, group_bytes, stream_bytes);
+    if (p.rows > 0) {
+      const int target_csa = std::min(p.rows, kPrefillCsaMaxBatch) / step * step;
+      const int target_eng = sp.has_engram ? std::min(p.rows, kPrefillEngramMaxBatch) / step * step : 0;
+      const size_t full_slab = plan_prefill_batch(target_csa, target_eng, sp).total_bytes;
+      const int want_fold = wire_unit ? std::min(kPrefillWireMaxFold, (p.rows + 127) / 128) : 0;
+      const size_t desired_ring = full_slab + static_cast<size_t>(want_fold) * wire_unit;
+      p = refine_resident_pass(p, step, use_experts, pass_limit, desired_ring, stream_bytes);
+    }
+    return p;
+  };
+  ResidentPrompt plan = plan_for(target);
+  const int min_batch = step > 0 ? (std::min(plan.rows, 512) / step) * step : 0;
+  const size_t min_slab =
+      min_batch > 0 ? plan_prefill_batch(min_batch, sp.has_engram ? min_batch : 0, sp).total_bytes : 0u;
+  if (plan.rows > 512 && min_slab > 0 && plan.wire_room < min_slab) {
+    const ResidentPrompt smaller = plan_for(plan.rows / 2);
+    if (smaller.rows >= min_batch && smaller.wire_room >= min_slab) return smaller;
+  }
+  return plan;
+}
+
+// Resolve the effective PromptSkipPlan target end for a prefill call [pos0, pos0 + n).
+// When prefix snapshots are off (snap_cap <= 0), skips all interior chunks toward noted_end.
+// When prefix snapshots are on (snap_cap > 0), targets the final aligned chunk boundary before noted_end
+// (or an explicit early cut where n < group_rows and call_end % snap_align == 0) so earlier interior chunks
+// skip layers 21..39 while preserving exact 40-layer snapshot state (e.g. 16K warm cached=12288).
+inline constexpr int64_t prompt_skip_target(int64_t pos0, int n, int64_t noted_end, int group_rows,
+                                            int snap_cap, int snap_align, bool project) {
+  const int64_t call_end = pos0 + static_cast<int64_t>(n);
+  const int64_t full_end = noted_end > call_end ? noted_end : (project ? call_end : int64_t{0});
+  if (snap_cap <= 0 || full_end <= call_end || group_rows <= 0) return full_end;
+  const bool aligned_call = snap_align <= 1 || (call_end % snap_align) == 0;
+  if (n < group_rows && aligned_call) return call_end;
+  int64_t snap_target =
+      ((full_end - 1) / static_cast<int64_t>(group_rows)) * static_cast<int64_t>(group_rows);
+  if (snap_align > 1) snap_target = (snap_target / snap_align) * snap_align;
+  if (snap_target > pos0 && snap_target < full_end) return snap_target;
+  return full_end;
 }
 
 // Exact causal-cone prompt skip after the last persistent KV/Engram state layer (layer 20 in DeepSeek-V4.1).

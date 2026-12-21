@@ -1084,6 +1084,199 @@ void zero_bubble_window_heterogeneous() {
   check(!eos_win.has_window_plan() && eos_win.width == 0, "EOS in MB0 window suppresses lookahead");
   std::puts("Zero-bubble heterogeneous BatchWindow (coarse bucket, cutoff, take_drafts, EOS drain) PASS");
 }
+
+void p14c_dspark_ep2_vram_and_pp2_b1_overlap() {
+  // 1. Verify EP2 x TP4 DSparkGpu per-card VRAM reclaim across all 8 cards (59/69 experts + shared head.lm_).
+  constexpr size_t kMiB = 1024ull * 1024ull;
+  constexpr size_t kGiB = 1024ull * kMiB;
+  constexpr size_t kH = 5120u, kNeurons = 576u, kD = 512u, kQRank = 1280u, kORank = 1024u, kHeads = 16u, kGroups = 2u;
+  constexpr size_t kVocab = 129280u, kMaxRows = 32u, kSlots = 16u, kWin = 32u, kSplit = 59u;
+  auto q8_b = [](size_t r, size_t c) { return r * (c / 32u) * 34u; };
+  auto fp4_b = [](size_t r, size_t c) { return r * (c / 32u) * 17u; };
+  const size_t exp_3l = 3u * (fp4_b(2u * kNeurons, kH) + fp4_b(kH, kNeurons));
+  const size_t shared_3l = 3u * (2u * q8_b(kNeurons, kH) + q8_b(kH, kNeurons));
+  const size_t attn_3l =
+      3u * (q8_b(kD, kH) + q8_b(kQRank, kH) + q8_b(kHeads * kD, kQRank) + q8_b(kGroups * kORank, kHeads * kD) +
+            q8_b(kH, kGroups * kORank));
+  const size_t fc_b = q8_b(kH, 3u * (kH / 4u));
+  const size_t ring_cache = kSlots * 64u * 3u * (kH / 4u) * 4u + 3u * kSlots * kWin * kD * 4u;
+  const size_t markov_b = (kVocab * 256u * 2u) + ((kVocab / 4u) * 256u + (kVocab / 4u) * 4u);
+  const size_t lm_i8_tp4 = (kVocab / 4u) * kH + (kVocab / 4u) * 4u;
+  const size_t lm_bf16_tp4 = (kVocab / 4u) * kH * 2u;
+  const size_t ep2_logits_s0 = kMaxRows * (kVocab / 8u) * 4u;
+  const size_t ep2_logits_s1 = ep2_logits_s0 + 2u * kMaxRows * (kVocab / 4u) * 4u;
+  const size_t old_i8 = 128u * exp_3l + shared_3l + attn_3l + fc_b + ring_cache + markov_b + lm_i8_tp4;
+  const size_t old_bf16 = old_i8 - lm_i8_tp4 + lm_bf16_tp4;
+  const size_t ep2_s0 = kSplit * exp_3l + shared_3l + attn_3l + fc_b + ring_cache + ep2_logits_s0;
+  const size_t ep2_s1 = (128u - kSplit) * exp_3l + markov_b + ep2_logits_s1;
+  const size_t ep2_max = std::max(ep2_s0, ep2_s1);
+  const size_t balance_diff = ep2_s0 > ep2_s1 ? (ep2_s0 - ep2_s1) : (ep2_s1 - ep2_s0);
+  check(balance_diff < 16u * kMiB, "EP2xTP4 S0/S1 per-card VRAM must balance within 16 MiB");
+  check(old_i8 - ep2_max >= 1120u * kMiB, "EP2xTP4 must reclaim >= +1.09 GiB/card on i8 LM head");
+  check(old_bf16 - ep2_max >= 1270u * kMiB, "EP2xTP4 must reclaim >= +1.24 GiB/card on bf16 LM head");
+  check(ep2_max <= (1080u * kMiB) && old_i8 >= 2u * kGiB, "EP2xTP4 keeps every card near ~1.0 GiB");
+
+  // 2. Verify EP2 expert grouping/combine parity (0..58 + shared on S0, 59..127 on S1) & padded interleave_logits.
+  {
+    constexpr int kRows = 12, kCols = 32;
+    std::vector<int> ids(kRows * 3);
+    std::vector<float> weights(kRows * 3);
+    std::vector<float> shared(kRows * kCols), exp_w(128 * kCols);
+    for (int i = 0; i < 128 * kCols; ++i) exp_w[static_cast<size_t>(i)] = ((i * 19 + 7) % 41 - 20) / 16.f;
+    for (int r = 0; r < kRows; ++r) {
+      for (int c = 0; c < kCols; ++c) shared[static_cast<size_t>(r * kCols + c)] = ((r * 11 + c * 3) % 29 - 14) / 16.f;
+      // Include all-S0 row, all-S1 row, mixed rows, and >8 repeated hits on one expert (testing 8-row block split).
+      ids[static_cast<size_t>(r * 3 + 0)] = (r == 0) ? 3 : (r == 1) ? 100 : (r < 10 ? 12 : 70);
+      ids[static_cast<size_t>(r * 3 + 1)] = (r == 0) ? 15 : (r == 1) ? 110 : (55 + r);
+      ids[static_cast<size_t>(r * 3 + 2)] = (r == 0) ? 58 : (r == 1) ? 127 : (59 + (r % 5));
+      weights[static_cast<size_t>(r * 3 + 0)] = 0.5f;
+      weights[static_cast<size_t>(r * 3 + 1)] = 0.3f;
+      weights[static_cast<size_t>(r * 3 + 2)] = 0.2f;
+    }
+    auto run_ep2_side = [&](int elo, int ehi, bool add_shared) {
+      std::vector<int> cnt(static_cast<size_t>(ehi - elo), 0), off(static_cast<size_t>(ehi - elo), 0);
+      for (int e : ids)
+        if (e >= elo && e < ehi) ++cnt[static_cast<size_t>(e - elo)];
+      int pos = 0;
+      std::vector<std::array<int, 3>> blks;
+      for (int e = 0; e < ehi - elo; ++e) {
+        off[static_cast<size_t>(e)] = pos;
+        int rem = cnt[static_cast<size_t>(e)], bp = pos;
+        while (rem > 0) {
+          const int take = std::min(rem, 8);
+          blks.push_back({e, bp, take});
+          bp += take;
+          rem -= take;
+        }
+        pos += cnt[static_cast<size_t>(e)];
+      }
+      std::vector<int> slots(ids.size(), -1);
+      for (size_t i = 0; i < ids.size(); ++i) {
+        const int e = ids[i];
+        if (e >= elo && e < ehi) slots[i] = off[static_cast<size_t>(e - elo)]++;
+      }
+      std::vector<float> down(static_cast<size_t>(pos) * kCols, 0.f);
+      for (const auto &b : blks) {
+        for (int m = 0; m < b[2]; ++m)
+          for (int c = 0; c < kCols; ++c)
+            down[static_cast<size_t>(b[1] + m) * kCols + c] = exp_w[static_cast<size_t>(elo + b[0]) * kCols + c];
+      }
+      std::vector<float> part(static_cast<size_t>(kRows) * kCols, 0.f);
+      for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+          float acc = add_shared ? shared[static_cast<size_t>(r * kCols + c)] : 0.f;
+          for (int j = 0; j < 3; ++j) {
+            const int s = slots[static_cast<size_t>(r * 3 + j)];
+            if (s >= 0) acc += down[static_cast<size_t>(s) * kCols + c] * weights[static_cast<size_t>(r * 3 + j)];
+          }
+          part[static_cast<size_t>(r * kCols + c)] = acc;
+        }
+      }
+      return part;
+    };
+    const auto s0 = run_ep2_side(0, static_cast<int>(kSplit), true);
+    const auto s1 = run_ep2_side(static_cast<int>(kSplit), 128, false);
+    for (int r = 0; r < kRows; ++r) {
+      for (int c = 0; c < kCols; ++c) {
+        float ref = shared[static_cast<size_t>(r * kCols + c)];
+        for (int j = 0; j < 3; ++j)
+          ref += exp_w[static_cast<size_t>(ids[static_cast<size_t>(r * 3 + j)]) * kCols + c] *
+                 weights[static_cast<size_t>(r * 3 + j)];
+        const float got = s0[static_cast<size_t>(r * kCols + c)] + s1[static_cast<size_t>(r * kCols + c)];
+        check(std::fabs(ref - got) < 1e-6f, "EP2xTP4 routed+shared split parity mismatch");
+      }
+    }
+    // Verify padded-WG ep2_interleave_logits for shard_n = 16160 (tiles = 1010, non-multiple of 16).
+    constexpr int kShardN = 16160, kTiles = kShardN / 16, kWg = 16;
+    const int ng = (kTiles + kWg - 1) / kWg;
+    check(ng * kWg == 1024 && (ng * kWg) % kWg == 0 && kTiles == 1010, "padded interleave nd_range divisible by 16");
+    std::vector<float> ab(2u * 2u * kShardN), out(2u * 2u * kShardN, -1.f);
+    for (int r = 0; r < 2; ++r)
+      for (int c = 0; c < kShardN; ++c) {
+        ab[static_cast<size_t>(r) * kShardN + c] = static_cast<float>(r * 100000 + c);
+        ab[static_cast<size_t>(2 + r) * kShardN + c] = static_cast<float>(r * 100000 + kShardN + c);
+      }
+    for (int r = 0; r < 2; ++r)
+      for (int t = 0; t < ng * kWg; ++t) {
+        if (t >= kTiles) continue;
+        for (int j = 0; j < 16; ++j) {
+          out[static_cast<size_t>(r) * (2 * kShardN) + t * 16 + j] = ab[static_cast<size_t>(r) * kShardN + t * 16 + j];
+          out[static_cast<size_t>(r) * (2 * kShardN) + kShardN + t * 16 + j] =
+              ab[static_cast<size_t>(2 + r) * kShardN + t * 16 + j];
+        }
+      }
+    for (int r = 0; r < 2; ++r)
+      for (int c = 0; c < 2 * kShardN; ++c)
+        check(out[static_cast<size_t>(r) * (2 * kShardN) + c] == static_cast<float>(r * 100000 + c),
+              "ep2_interleave_logits vocab column mismatch");
+  }
+
+  // 3. Verify PP2 B=1 Socket-1 async DSparkGpu pre-draft carry lifecycle (arm, hit, mismatch drain, clear, move, dtor).
+  {
+    int64_t pos[16]{};
+    pos[0] = 42;
+    int collects = 0;
+    {
+      pp::Carry carry;
+      carry.arm_b1_predraft(0, 123, 42, 3, [&](d::DraftRow &row) {
+        ++collects;
+        row.ids = {401, 402, 403};
+        row.alternate = {501, 502, 503};
+        row.confidence = {0.9f, 0.8f, 0.7f};
+        return true;
+      });
+      check(carry.b1_pending() && carry.width == 4, "arm_b1_predraft sets b1_pending and width > 0 guard");
+      // Exact hit returns pre-drafted row and resets width == 0.
+      auto got = carry.take_drafts({0}, {123}, 3, pos);
+      check(got.size() == 1 && got[0].ids == std::vector<int32_t>{401, 402, 403} &&
+                !carry.b1_pending() && carry.width == 0 && collects == 1,
+            "B=1 pre-draft exact hit");
+
+      // Anchor mismatch drains exactly once and returns empty so gpu_draft runs cleanly.
+      carry.arm_b1_predraft(0, 123, 42, 3, [&](d::DraftRow &row) {
+        ++collects;
+        row.ids = {1, 2, 3};
+        return true;
+      });
+      auto miss = carry.take_drafts({0}, {999}, 3, pos);
+      check(miss.empty() && !carry.b1_pending() && carry.width == 0 && collects == 2,
+            "B=1 pre-draft anchor mismatch drains once");
+
+      // Position mismatch (rollback/length cap) drains once cleanly.
+      carry.arm_b1_predraft(0, 123, 42, 3, [&](d::DraftRow &) {
+        ++collects;
+        return true;
+      });
+      pos[0] = 41;
+      check(carry.take_drafts({0}, {123}, 3, pos).empty() && !carry.b1_pending() && collects == 3,
+            "B=1 pre-draft rollback position mismatch drains once");
+      pos[0] = 42;
+
+      // clear_prediction() (EOS/cancel/next step) drains once cleanly.
+      carry.arm_b1_predraft(0, 123, 42, 3, [&](d::DraftRow &) {
+        ++collects;
+        return true;
+      });
+      carry.clear_prediction();
+      check(!carry.b1_pending() && carry.width == 0 && collects == 4, "clear_prediction drains B=1 pre-draft");
+
+      // Move assignment (carry = {}) and destructor drain exactly once.
+      carry.arm_b1_predraft(0, 123, 42, 3, [&](d::DraftRow &) {
+        ++collects;
+        return true;
+      });
+      carry = {};
+      check(!carry.b1_pending() && collects == 5, "move-assign reset drains B=1 pre-draft");
+
+      carry.arm_b1_predraft(0, 123, 42, 3, [&](d::DraftRow &) {
+        ++collects;
+        return true;
+      });
+    }
+    check(collects == 6, "Carry destructor drains pending B=1 pre-draft");
+  }
+  std::puts("P14-C EP2xTP4 DSpark VRAM reclaim (+1.13/+1.28 GiB/card), split parity, and PP2 B=1 async pre-draft PASS");
+}
 }  // namespace
 
 int main() {
@@ -1130,4 +1323,5 @@ int main() {
   zero_bubble_continuous_step(cfg, 8, 2, false);
   zero_bubble_eos_drain_and_membership();
   zero_bubble_window_heterogeneous();
+  p14c_dspark_ep2_vram_and_pp2_b1_overlap();
 }

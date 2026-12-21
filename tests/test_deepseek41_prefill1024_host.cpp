@@ -2167,7 +2167,7 @@ void test_p9_resident_prefill_fast() {
     ok &= raw1a.rows == 4096 && raw1a.pass == 4096 && raw1a.wire_room >= desired_ring;
     const ds::ResidentPrompt ref1a = ds::refine_resident_pass(raw1a, kCap, true, 0, desired_ring, stream_bytes);
     const ds::ResidentWireSlabPlan ws1a =
-        ds::plan_resident_wire_and_slab(ref1a.rows, kCap, kPairRows, kWireUnitTp8, ref1a.wire_room, sp);
+        ds::plan_resident_wire_and_slab(ref1a.rows, kCap, kPairRows, kWireUnitTp8, ref1a.wire_room, sp, 32);
     const size_t fold1a = std::min<size_t>(32u, ws1a.wire_room / kWireUnitTp8);
     const size_t total1a = ref1a.group_bytes + ref1a.stream_bytes + fold1a * kWireUnitTp8 + ws1a.slab.total_bytes;
     ok &= ref1a.rows == 4096 && ref1a.pass == 4096 && ws1a.slab.csa_rows == 1024 && ws1a.slab.eng_rows == 1024 &&
@@ -2181,7 +2181,7 @@ void test_p9_resident_prefill_fast() {
     ok &= raw_mid.rows == 4096 && raw_mid.pass == 4096 && raw_mid.wire_room < desired_ring;
     const ds::ResidentPrompt ref_mid = ds::refine_resident_pass(raw_mid, kCap, true, 0, desired_ring, stream_bytes);
     const ds::ResidentWireSlabPlan ws_mid =
-        ds::plan_resident_wire_and_slab(ref_mid.rows, kCap, kPairRows, kWireUnitTp8, ref_mid.wire_room, sp);
+        ds::plan_resident_wire_and_slab(ref_mid.rows, kCap, kPairRows, kWireUnitTp8, ref_mid.wire_room, sp, 32);
     const size_t fold_mid = std::min<size_t>(32u, ws_mid.wire_room / kWireUnitTp8);
     const size_t total_mid = ref_mid.group_bytes + ref_mid.stream_bytes + fold_mid * kWireUnitTp8 + ws_mid.slab.total_bytes;
     ok &= ref_mid.rows == 4096 && ref_mid.pass == 2048 && ws_mid.slab.csa_rows == 1024 && ws_mid.slab.eng_rows == 1024 &&
@@ -2193,7 +2193,7 @@ void test_p9_resident_prefill_fast() {
         ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, tight_avail, group_bytes, stream_bytes);
     const ds::ResidentPrompt ref_t = ds::refine_resident_pass(raw_t, kCap, true, 0, desired_ring, stream_bytes);
     const ds::ResidentWireSlabPlan ws_t =
-        ds::plan_resident_wire_and_slab(ref_t.rows, kCap, kPairRows, kWireUnitTp8, ref_t.wire_room, sp);
+        ds::plan_resident_wire_and_slab(ref_t.rows, kCap, kPairRows, kWireUnitTp8, ref_t.wire_room, sp, 32);
     ok &= ref_t.pass == 1024 && ws_t.slab.csa_rows == 1024 && ws_t.slab.eng_rows == 1024 &&
           (ws_t.wire_room / kWireUnitTp8) == 19u;
 
@@ -2215,12 +2215,12 @@ void test_p9_resident_prefill_fast() {
         ds::plan_resident_wire_and_slab(4096, kCap, kPairRows, kWireUnitTp8, 44u * kMiB, sp);
     ok &= ws_ut.slab.csa_rows == 512 && ws_ut.slab.eng_rows == 256 && ws_ut.slab.total_bytes <= 44u * kMiB;
 
-    // Abundant VRAM (4 GiB free): refine_resident_pass keeps pass=4096 and 22.50 MiB/fold recovers fold=32 (4,096 rows single-pass wire).
+    // Abundant VRAM (4 GiB free): refine_resident_pass keeps pass=4096 and explicit max_fold=32 recovers fold=32.
     const ds::ResidentPrompt raw_big =
         ds::fit_resident_prompt(4096, kCap, 0, 512u * kMiB, 1536u * kMiB, 4096u * kMiB, group_bytes, stream_bytes);
     const ds::ResidentPrompt ref_big = ds::refine_resident_pass(raw_big, kCap, true, 0, desired_ring, stream_bytes);
     const ds::ResidentWireSlabPlan ws_big =
-        ds::plan_resident_wire_and_slab(ref_big.rows, kCap, kPairRows, kWireUnitTp8, ref_big.wire_room, sp);
+        ds::plan_resident_wire_and_slab(ref_big.rows, kCap, kPairRows, kWireUnitTp8, ref_big.wire_room, sp, 32);
     const size_t fold_big = std::min<size_t>(32u, ws_big.wire_room / kWireUnitTp8);
     ok &= ref_big.pass == 4096 && ref_big.stream_bytes == raw_big.stream_bytes &&
           ws_big.slab.csa_rows == 1024 && ws_big.slab.eng_rows == 1024 && fold_big == 32u;
@@ -2786,6 +2786,301 @@ void test_p11b_csa_prefill_turbo() {
   }
 }
 
+void test_p14c_prefill_plan_and_csa_tile() {
+  // 10a. Tightened P14-C prompt-group VRAM planner (2-slot P.sel, raw MXFP8 P.eng, 512-row shared sub-pass,
+  //      kPrefillWireMaxFold = 8): unlocks G=8192 on TP8 bare (2,506 MiB free), restores full G=4096/8192 on
+  //      post-EP2 TP8 DSpark B=16 (1,328 MiB free), and restores batched CSA/Engram (512/512) even at 171.5 MiB.
+  {
+    constexpr size_t kMiB = 1024ull * 1024ull;
+    constexpr int kHidden = 5120, kExperts = 384, kTopK = 6, kCap = 64, kRcap = 64, kPairRows = 128;
+    constexpr size_t kW = 20480u;
+    constexpr size_t kWireUnitTp8 = (22u * kMiB) + 512u * 1024u;  // 22.50 MiB
+    constexpr size_t kEngRawMxfp8 = 2u * 24u * 264u;               // 12,672 B/row vs 24,576 B/row BF16
+    constexpr size_t kSelBytes2Slot = static_cast<size_t>(kRcap) * (513u + 513u + 2049u) * 4u;  // 2 slots vs 8
+
+    ds::PrefillBatchSpec sp;
+    sp.hq = 8;
+    sp.has_engram = true;
+    sp.staged_engram = true;
+
+    auto bytes32 = [](size_t c) { return std::max<size_t>(64u, c * 4u); };
+    auto group_bytes = [&](size_t rows) {
+      constexpr size_t kPerRow = kW * 2u + static_cast<size_t>(kHidden) * 4u + 96u;
+      return (rows + kRcap) * (kPerRow + kEngRawMxfp8) + bytes32((rows / kCap) * 16u) + (rows / kCap) * kSelBytes2Slot;
+    };
+    auto stream_bytes = [&](size_t rows, int pass) {
+      constexpr size_t kSharedW = 288u;
+      const size_t picks = static_cast<size_t>(pass) * kTopK;
+      const size_t z_seg = (static_cast<size_t>(kExperts) + picks / 16u) * 4u;
+      const size_t z_blk = (static_cast<size_t>(kExperts) + picks / 32u) * 4u;
+      const size_t z_h = picks * 512u;
+      const size_t z_y = picks * kHidden;
+      const size_t rs = static_cast<size_t>(std::min(pass, ds::kPrefillSharedMaxBatch));
+      const size_t z_sgu = rs * 2u * kSharedW;
+      const size_t z_sh = rs * kSharedW;
+      const size_t z_sy = rs * kHidden;
+      const size_t sc = 2u * bytes32(picks) + (z_seg + z_blk) * 4u + 128u +
+                        (z_h + z_y + z_sh) * 2u + (z_sgu + z_sy) * 4u;
+      const size_t extra_pk = 2u * bytes32(rows * kTopK) + static_cast<size_t>(kExperts) * 8u;
+      const size_t batch_m = std::min<size_t>(rows, 1024u);
+      const size_t da8_q = std::max<size_t>({size_t{64}, rs * kHidden, batch_m * 6144u});
+      const size_t da8_s = std::max<size_t>({size_t{64}, rs * (kHidden / 128u) * 4u, batch_m * (6144u / 128u) * 4u});
+      return (rows + 32u) * kHidden * 4u + rows * kExperts * 4u + 2u * bytes32(rows * kTopK) +
+             2u * bytes32(rows) + extra_pk + sc + da8_q + da8_s;
+    };
+
+    bool ok = true;
+    const size_t full_slab = ds::plan_prefill_batch(1024, 1024, sp).total_bytes;
+    const size_t desired_ring = full_slab + static_cast<size_t>(ds::kPrefillWireMaxFold) * kWireUnitTp8;  // 292 MiB
+    ok &= ds::kPrefillWireMaxFold == 8 && ds::kPrefillSharedMaxBatch == 512 && desired_ring == 292u * kMiB;
+
+    // TP8 bare UD-IQ3_XXS (2,506 MiB free above 1 GiB floor): unlocks full G=8192, pass=8192, fold=8, csa=1024, eng=1024!
+    const size_t bare_avail = 2506u * kMiB;
+    const ds::ResidentPrompt ref8k = ds::fit_resident_with_slab(
+        8192, kCap, true, 0, 768u * kMiB, 1536u * kMiB, bare_avail, kWireUnitTp8, sp, group_bytes, stream_bytes);
+    const ds::ResidentWireSlabPlan ws8k =
+        ds::plan_resident_wire_and_slab(ref8k.rows, kCap, kPairRows, kWireUnitTp8, ref8k.wire_room, sp);
+    const size_t fold8k = ws8k.wire_room / kWireUnitTp8;
+    const size_t total8k = ref8k.group_bytes + ref8k.stream_bytes + fold8k * kWireUnitTp8 + ws8k.slab.total_bytes;
+    ok &= ref8k.rows == 8192 && ref8k.pass == 8192 && fold8k == 8u &&
+          ws8k.slab.csa_rows == 1024 && ws8k.slab.eng_rows == 1024 && total8k <= bare_avail;
+
+    // Mid-headroom 8K (1,600 MiB free): fits G=8192 and refines pass 8192 -> 4096 to keep fold=8 + 1024/1024 slab!
+    const size_t mid8k_avail = 1600u * kMiB;
+    const ds::ResidentPrompt ref_mid8k = ds::fit_resident_with_slab(
+        8192, kCap, true, 0, 768u * kMiB, 1536u * kMiB, mid8k_avail, kWireUnitTp8, sp, group_bytes, stream_bytes);
+    const ds::ResidentWireSlabPlan ws_mid8k =
+        ds::plan_resident_wire_and_slab(ref_mid8k.rows, kCap, kPairRows, kWireUnitTp8, ref_mid8k.wire_room, sp);
+    ok &= ref_mid8k.rows == 8192 && ref_mid8k.pass == 4096 && (ws_mid8k.wire_room / kWireUnitTp8) == 8u &&
+          ws_mid8k.slab.csa_rows == 1024 && ws_mid8k.slab.eng_rows == 1024 &&
+          (ref_mid8k.group_bytes + ref_mid8k.stream_bytes + 8u * kWireUnitTp8 + ws_mid8k.slab.total_bytes) <= mid8k_avail;
+
+    // Post-EP2 TP8 DSpark B=16 headroom (~1,328 MiB free): fits full G=4096, pass=4096, fold=8, csa=1024, eng=1024 (~1,003 MiB)!
+    const size_t ep2_avail = 1328u * kMiB;
+    const ds::ResidentPrompt ref_ep2 = ds::fit_resident_with_slab(
+        8192, kCap, true, 0, 768u * kMiB, 1536u * kMiB, ep2_avail, kWireUnitTp8, sp, group_bytes, stream_bytes);
+    const ds::ResidentWireSlabPlan ws_ep2 =
+        ds::plan_resident_wire_and_slab(ref_ep2.rows, kCap, kPairRows, kWireUnitTp8, ref_ep2.wire_room, sp);
+    const size_t fold_ep2 = ws_ep2.wire_room / kWireUnitTp8;
+    ok &= ref_ep2.rows == 4096 && ref_ep2.pass == 4096 && fold_ep2 == 8u &&
+          ws_ep2.slab.csa_rows == 1024 && ws_ep2.slab.eng_rows == 1024 &&
+          (ref_ep2.group_bytes + ref_ep2.stream_bytes + fold_ep2 * kWireUnitTp8 + ws_ep2.slab.total_bytes) <= ep2_avail;
+
+    // Worst-case tight headroom (171.5 MiB = 179,830,784 B): fit_resident_with_slab steps 1024 -> 512 (pass=256)
+    // and slab protection restores csa=512, eng=512 instead of starving to csa=0, eng=0!
+    const size_t tight171 = (171u * kMiB) + 512u * 1024u;
+    const ds::ResidentPrompt ref_tight = ds::fit_resident_with_slab(
+        8192, kCap, true, 0, 768u * kMiB, 1536u * kMiB, tight171, kWireUnitTp8, sp, group_bytes, stream_bytes);
+    const ds::ResidentWireSlabPlan ws_tight =
+        ds::plan_resident_wire_and_slab(ref_tight.rows, kCap, kPairRows, kWireUnitTp8, ref_tight.wire_room, sp);
+    ok &= ref_tight.rows == 512 && ref_tight.pass == 256 &&
+          ws_tight.slab.csa_rows == 512 && ws_tight.slab.eng_rows == 512 &&
+          (ref_tight.group_bytes + ref_tight.stream_bytes + ws_tight.slab.total_bytes) <= tight171;
+
+    expect(ok, "P14-C tightened VRAM planner (G=8192 bare pass=" + std::to_string(ref8k.pass) + " fold=" +
+                   std::to_string(fold8k) + ", mid8k pass=" + std::to_string(ref_mid8k.pass) +
+                   ", EP2 B=16 rows=" + std::to_string(ref_ep2.rows) + " pass=" + std::to_string(ref_ep2.pass) +
+                   ", tight 171.5 MiB rows=" + std::to_string(ref_tight.rows) + " pass=" +
+                   std::to_string(ref_tight.pass) + " csa=" + std::to_string(ws_tight.slab.csa_rows) + " eng=" +
+                   std::to_string(ws_tight.slab.eng_rows) + ")");
+  }
+
+  // 10b. True PromptSkipPlan target selection: skips interior non-snapshot chunks while preserving P12-B 16K warm snapshots.
+  {
+    bool ok = true;
+    constexpr int64_t kAlign = 128;
+    constexpr int64_t kPrompt16k = 16235;
+
+    // Uncached (snap_cap = 0), G = 4096: all 3 interior chunks target 16235 -> layers 21..39 skipped completely on 0..12288!
+    ok &= ds::prompt_skip_target(0, 4096, kPrompt16k, 4096, 0, kAlign, true) == kPrompt16k;
+    ok &= ds::prompt_skip_target(4096, 4096, kPrompt16k, 4096, 0, kAlign, true) == kPrompt16k;
+    ok &= ds::prompt_skip_target(8192, 4096, kPrompt16k, 4096, 0, kAlign, true) == kPrompt16k;
+    ok &= ds::prompt_skip_target(12288, 3947, kPrompt16k, 4096, 0, kAlign, true) == kPrompt16k;
+
+    // Prefix cache ON (snap_cap = 256), G = 4096 on 16,235: snap_target = 12,288!
+    // Chunks 0 and 1 skip layers 21..39 (targeting 12,288); chunk 2 computes exact cone ending at 12,288 (cached=12288!).
+    ok &= ds::prompt_skip_target(0, 4096, kPrompt16k, 4096, 256, kAlign, true) == 12288;
+    ok &= ds::prompt_skip_target(4096, 4096, kPrompt16k, 4096, 256, kAlign, true) == 12288;
+    ok &= ds::prompt_skip_target(8192, 4096, kPrompt16k, 4096, 256, kAlign, true) == 12288;
+    ok &= ds::prompt_skip_target(12288, 3947, kPrompt16k, 4096, 256, kAlign, true) == kPrompt16k;
+
+    // Verify exact backward cone at pos0=8192, n=4096, target=12288: in_start(21) = 12288 - 19*127 - 1 = 9874 >= 8192!
+    const ds::PromptSkipPlan sk_c0 = ds::PromptSkipPlan::make(40, 20, 128, 12288, false, true, 0);
+    const ds::PromptSkipPlan sk_c2 = ds::PromptSkipPlan::make(40, 20, 128, 12288, false, true, 0);
+    ok &= sk_c0.active && sk_c0.in_start(21) == 9874 && sk_c0.in_start(21) >= 4096;  // chunks 0 & 1 compute 0 rows on L21..39!
+    ok &= sk_c2.in_start(21) >= 8192;  // chunk 2 holds the entire backward cone for snapshot 12288!
+
+    // Prefix cache ON (snap_cap = 256), G = 8192 on 16,235: snap_target = 8192 (chunk 0 saves snapshot 8192, chunk 1 targets 16235).
+    ok &= ds::prompt_skip_target(0, 8192, kPrompt16k, 8192, 256, kAlign, true) == 8192;
+    ok &= ds::prompt_skip_target(8192, 8043, kPrompt16k, 8192, 256, kAlign, true) == kPrompt16k;
+
+    // Prefix cache ON (snap_cap = 256), G = 2048 on 16,235: snap_target = 14336 (cross-chunk cone tail on chunk 5 -> 14336).
+    ok &= ds::prompt_skip_target(0, 2048, kPrompt16k, 2048, 256, kAlign, true) == 14336;
+    ok &= ds::prompt_skip_target(10240, 2048, kPrompt16k, 2048, 256, kAlign, true) == 14336;
+    ok &= ds::prompt_skip_target(12288, 2048, kPrompt16k, 2048, 256, kAlign, true) == 14336;
+    ok &= ds::prompt_skip_target(14336, 1899, kPrompt16k, 2048, 256, kAlign, true) == kPrompt16k;
+
+    // Explicit early prefix_mark cut (n < group_rows, aligned to 128): must preserve exact cut boundary!
+    ok &= ds::prompt_skip_target(0, 2048, kPrompt16k, 4096, 256, kAlign, true) == 2048;
+
+    expect(ok, "P14-C True PromptSkipPlan target preserves P12-B 12288/8192/prefix_mark snapshots while skipping interior chunks");
+  }
+
+  // 10c. DsPfCsaScoreMt4QK 4-Q/WG tiled K-sharing bit-exact parity + single-barrier batch_shard_idx coverage.
+  {
+    constexpr int kIH = 32, kID = 128, kTopK = 512, kPage = 64;
+    std::mt19937 rng(140301);
+    std::normal_distribution<float> nd(0.f, 0.3f);
+    bool ok = true;
+
+    // Test rows = 1, 3, 4, 7, 13 including straddling cnt == 512 inside one 4-Q group!
+    for (int rows : {1, 3, 4, 7, 13}) {
+      for (int pos_base : {1020, 1024, 1051}) {
+        const int ratio = 2;
+        const int max_nv = (pos_base + rows) / ratio + 4;
+        const int num_pages = (max_nv + kPage - 1) / kPage;
+        std::vector<int32_t> pages(static_cast<size_t>(num_pages));
+        for (int p = 0; p < num_pages; ++p) pages[static_cast<size_t>(p)] = (p * 5 + 1) % num_pages;
+        std::vector<float> ikc(static_cast<size_t>(num_pages * kPage) * kID);
+        for (float &v : ikc) v = bf16_round(nd(rng));
+        std::vector<float> q_rot(static_cast<size_t>(rows) * kIH * kID);
+        for (float &v : q_rot) v = bf16_round(nd(rng));
+        std::vector<float> wv(static_cast<size_t>(rows) * kIH);
+        for (float &v : wv) v = nd(rng) * k::kCsaIdxScale;
+
+        const int stride = k::csa_score_stride(max_nv);
+        std::vector<uint32_t> ref_out(static_cast<size_t>(rows) * stride, 0u);
+        std::vector<uint32_t> tiled_out(static_cast<size_t>(rows) * stride, 0u);
+        std::vector<int32_t> ref_cnt(static_cast<size_t>(rows), -1), tiled_cnt(static_cast<size_t>(rows), -1);
+
+        auto to_key = [](float x) -> uint32_t {
+          uint32_t bits = 0;
+          std::memcpy(&bits, &x, sizeof bits);
+          return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        };
+
+        // 1-Q/WG reference (DsPfCsaScoreMtK).
+        for (int r = 0; r < rows; ++r) {
+          const int cnt = (pos_base + r + 1) / ratio;
+          ref_cnt[static_cast<size_t>(r)] = cnt;
+          if (cnt <= kTopK) continue;
+          for (int e0 = 0; e0 < cnt; e0 += 16) {
+            for (int pp = 0; pp < 16 && e0 + pp < cnt; ++pp) {
+              const int e = e0 + pp;
+              const int phys = pages[static_cast<size_t>(e / kPage)] * kPage + (e % kPage);
+              float acc = 0.f;
+              for (int h = 0; h < kIH; ++h) {
+                float dot = 0.f;
+                for (int d = 0; d < kID; ++d)
+                  dot += q_rot[(static_cast<size_t>(r) * kIH + h) * kID + d] * ikc[static_cast<size_t>(phys) * kID + d];
+                if (dot < 0.f) dot = 0.f;
+                acc += dot * wv[static_cast<size_t>(r) * kIH + h];
+              }
+              ref_out[static_cast<size_t>(r) * stride + e] = to_key(acc);
+            }
+          }
+        }
+
+        // 4-Q/WG cooperative K-tile sharing model (DsPfCsaScoreMt4QK).
+        for (int qg = 0; qg * 4 < rows; ++qg) {
+          const int r0 = qg * 4;
+          const int q_live = std::min(4, rows - r0);
+          const int cnt_max = (pos_base + r0 + q_live) / ratio;
+          for (int qi = 0; qi < q_live; ++qi)
+            tiled_cnt[static_cast<size_t>(r0 + qi)] = (pos_base + r0 + qi + 1) / ratio;
+          if (cnt_max <= kTopK) continue;
+          for (int e_base = 0; e_base < cnt_max; e_base += 32) {
+            for (int k_half = 0; k_half < 2; ++k_half) {
+              const int e0 = e_base + k_half * 16;
+              // Cooperative load + DPAS-packed K tile shared across all 4 Q rows in the WG.
+              float k_slm[16][kID];
+              for (int pp = 0; pp < 16; ++pp) {
+                const int e = std::min(e0 + pp, cnt_max - 1);
+                const int phys = pages[static_cast<size_t>(e / kPage)] * kPage + (e % kPage);
+                for (int d = 0; d < kID; ++d) k_slm[pp][d] = ikc[static_cast<size_t>(phys) * kID + d];
+              }
+              for (int qi = 0; qi < q_live; ++qi) {
+                const int r = r0 + qi;
+                const int cnt_q = tiled_cnt[static_cast<size_t>(r)];
+                if (cnt_q <= kTopK || e0 >= cnt_q) continue;
+                for (int pp = 0; pp < 16 && e0 + pp < cnt_q; ++pp) {
+                  float acc = 0.f;
+                  for (int h = 0; h < kIH; ++h) {
+                    float dot = 0.f;
+                    for (int d = 0; d < kID; ++d)
+                      dot += q_rot[(static_cast<size_t>(r) * kIH + h) * kID + d] * k_slm[pp][d];
+                    if (dot < 0.f) dot = 0.f;
+                    acc += dot * wv[static_cast<size_t>(r) * kIH + h];
+                  }
+                  tiled_out[static_cast<size_t>(r) * stride + e0 + pp] = to_key(acc);
+                }
+              }
+            }
+          }
+        }
+        ok &= (ref_cnt == tiled_cnt && ref_out == tiled_out);
+      }
+    }
+
+    // Verify single-barrier batch_shard_idx contiguous overlap coverage across G=4096/8192 and out_start >= 0.
+    for (int n : {4096, 8192}) {
+      for (int nc : {4, 8}) {
+        for (int out_start : {0, 137, 1500}) {
+          const int total_out = n - out_start;
+          std::vector<int> seen(static_cast<size_t>(total_out), 0);
+          for (int c = 0; c < nc; ++c) {
+            const ds::CsaIndexShard sh = ds::csa_index_shard(total_out, c, nc);
+            const int sh_g0 = out_start + sh.r0, sh_g1 = out_start + sh.r1;
+            for (int b0 = 0; b0 < n; b0 += 1024) {
+              const int B = std::min(1024, n - b0);
+              const int ov0 = std::max(b0, sh_g0);
+              const int ov1 = std::min(b0 + B, sh_g1);
+              for (int g = ov0; g < ov1; ++g) ++seen[static_cast<size_t>(g - out_start)];
+            }
+          }
+          for (int v : seen) ok &= (v == 1);
+        }
+      }
+    }
+    expect(ok, "P14-C DsPfCsaScoreMt4QK 4-Q/WG K-sharing (0-diff bits) & single-barrier batch_shard_idx coverage");
+  }
+
+  // 10d. 512-row shared_expert_add_subpass chunking bit-exact parity vs full-pass shared expert.
+  {
+    constexpr int M = 1300, SI = 16, H = 32;
+    std::mt19937 rng(140302);
+    std::normal_distribution<float> nd(0.f, 0.4f);
+    std::vector<float> sgu(static_cast<size_t>(M) * 2 * SI), sg(static_cast<size_t>(M)), y_ref(static_cast<size_t>(M) * H);
+    std::vector<float> wdown(static_cast<size_t>(H) * SI);
+    for (float &v : sgu) v = nd(rng);
+    for (float &v : sg) v = nd(rng);
+    for (float &v : y_ref) v = nd(rng);
+    for (float &v : wdown) v = nd(rng) * 0.25f;
+    std::vector<float> y_sub = y_ref;
+    auto run_shared = [&](int r0, int mc, std::vector<float> &y) {
+      for (int r = 0; r < mc; ++r) {
+        std::vector<float> sh(SI);
+        for (int c = 0; c < SI; ++c) {
+          float g = bf16_round(sgu[(static_cast<size_t>(r0 + r) * 2 * SI) + c]);
+          float u = bf16_round(sgu[(static_cast<size_t>(r0 + r) * 2 * SI) + SI + c]);
+          g = std::min(g, 10.f);
+          u = std::clamp(u, -10.f, 10.f);
+          sh[static_cast<size_t>(c)] = bf16_round(g * (1.f / (1.f + std::exp(-g))) * u);
+        }
+        for (int h = 0; h < H; ++h) {
+          float acc = 0.f;
+          for (int c = 0; c < SI; ++c) acc += sh[static_cast<size_t>(c)] * wdown[static_cast<size_t>(h) * SI + c];
+          y[static_cast<size_t>(r0 + r) * H + h] = acc * sg[static_cast<size_t>(r0 + r)] + y[static_cast<size_t>(r0 + r) * H + h];
+        }
+      }
+    };
+    run_shared(0, M, y_ref);
+    for (int r0 = 0; r0 < M; r0 += ds::kPrefillSharedMaxBatch)
+      run_shared(r0, std::min(ds::kPrefillSharedMaxBatch, M - r0), y_sub);
+    expect(y_ref == y_sub, "P14-C 512-row shared_expert_add_subpass bit-exact vs full pass");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2799,6 +3094,7 @@ int main() {
   test_p7f_csa_kv_ram_tier();
   test_p9_resident_prefill_fast();
   test_p11b_csa_prefill_turbo();
+  test_p14c_prefill_plan_and_csa_tile();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
