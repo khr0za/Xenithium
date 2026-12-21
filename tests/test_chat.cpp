@@ -601,8 +601,8 @@ int main(int argc, char **argv) {
     }
   }
 
-  // GLM-5.3-Flash (arch glm53): llama.cpp's renders of its template, its parser (GLM-4.7-style, reasoning always open),
-  // and the Jinja renderer over the same template (tests/data/glm53_chat_template.jinja) against the same renders.
+  // The upstream GLM-5.3 template always opens reasoning. The built-in format also
+  // supports an explicit opt-out, which closes the block in the generation prompt.
   size_t glm_render = 0, glm_parser = 0;
   {
     json::Value gl;
@@ -614,9 +614,22 @@ int main(int argc, char **argv) {
         return cc;
       };
       const auto &r = gl.get_array("render")->arr;
-      for (const auto &c : r) render_case(*fmt_gl, named(c, "glm53/"));
+      for (const auto &c : r) {
+        auto native = named(c, "glm53/");
+        const auto *opts = c.get("options");
+        const auto *enable = opts->get("enable_thinking");
+        const auto *generate = opts->get("add_generation_prompt");
+        if (enable && enable->is_bool() && !enable->b && generate && generate->b && c.get_string("prompt"))
+          native.set("prompt", json::Value::string(*c.get_string("prompt") + "</think>"));
+        render_case(*fmt_gl, native);
+      }
       const auto &pc = gl.get_array("parser")->arr;
-      for (const auto &c : pc) parser_case(*fmt_gl, named(c, "glm53/"));
+      for (const auto &c : pc) {
+        auto native = named(c, "glm53/");
+        const auto *enable = c.get("enable_thinking");
+        if (enable && enable->is_bool() && !enable->b) native.set("thinking", json::Value::boolean(false));
+        parser_case(*fmt_gl, native);
+      }
       glm_render = r.size(), glm_parser = pc.size();
       std::string note;
       auto jf = text::open_chat_format("glm53", "", default_golden("glm53_chat_template.jinja"), &note);
