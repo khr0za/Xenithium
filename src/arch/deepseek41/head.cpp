@@ -58,26 +58,31 @@ inline esimd::simd<uint32_t, N> ordered_bf16_v(esimd::simd<float, N> v) SYCL_ESI
 // Single-launch 0-spill 128-GRF ESIMD fused screened candidate gather + exact greedy pick + PickWire hops.
 // Reads ONLY the per_row exact rescored tiles (e.g. 32 tiles = 512 logits/row instead of 62,080), packs their exact
 // fp32 values into vals_out for tiny pinned D2H carry, and runs exact bf16-rounded argmax with lowest-global-col tie-break.
-// Peak register budget: ~16 GRFs at 128 GRF (0 spills); SLM: 16 KB (2 * 64 rows * 32 threads * 4 B).
+// Uses 64 ESIMD threads (2x 32-thread row halves) so rows 1..64 gather 2x faster and execute PickWire hops in a single pass.
+// Peak register budget: ~16 GRFs at 128 GRF (0 spills); SLM: 16 KB (2 * 64 rows * 32 tile-lanes * 4 B).
 template <bool WIRE>
 sycl::event screen_pick_esimd(sycl::queue &q, const float *logits, int vpc, int rows, const int32_t *tiles, int per_row,
                               int col_base, float *vals_out, k::PickWire w, int32_t *tokens) {
-  constexpr int kWg = 32;
-  constexpr uint32_t kRowBytes = static_cast<uint32_t>(kWg) * sizeof(uint32_t);
+  constexpr int kWg = 64;
+  constexpr int kTileThreads = 32;
+  static_assert(kWg == Head::kRows && kWg == 2 * kTileThreads);
+  constexpr uint32_t kRowBytes = static_cast<uint32_t>(kTileThreads) * sizeof(uint32_t);
   constexpr uint32_t kLoBase = static_cast<uint32_t>(Head::kRows) * kRowBytes;
   return q.parallel_for<DsHeadScreenPickK<WIRE>>(
       sycl::nd_range<1>(kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<2 * Head::kRows * kWg * sizeof(uint32_t)>();
+        esimd::slm_init<2 * Head::kRows * kTileThreads * sizeof(uint32_t)>();
         const int lid = static_cast<int>(it.get_local_id(0));
-        const uint32_t loff = static_cast<uint32_t>(lid) * sizeof(uint32_t);
+        const int half = lid >> 5;
+        const int lane = lid & (kTileThreads - 1);
+        const uint32_t loff = static_cast<uint32_t>(lane) * sizeof(uint32_t);
         const esimd::simd<uint32_t, 16> lane16(0u, 1u);
-        for (int r = 0; r < rows; ++r) {
+        for (int r = half; r < rows; r += 2) {
           uint32_t best_o = 0u;
           uint32_t best_idx = 0xffffffffu;
           const float *row_lg = logits + static_cast<size_t>(r) * vpc;
           const int32_t *row_ti = tiles + static_cast<size_t>(r) * per_row;
           float *row_vo = vals_out + static_cast<size_t>(r) * static_cast<size_t>(per_row) * 16u;
-          for (int ti = lid; ti < per_row; ti += kWg) {
+          for (int ti = lane; ti < per_row; ti += kTileThreads) {
             const int col0 = row_ti[ti] * 16;
             const esimd::simd<float, 16> v = esimd::block_load<float, 16>(row_lg + col0);
             esimd::block_store<float, 16>(row_vo + ti * 16, v);
@@ -103,12 +108,13 @@ sycl::event screen_pick_esimd(sycl::queue &q, const float *logits, int vpc, int 
         esimd::barrier();
         int parity = 0;
         if constexpr (WIRE) parity = w.step[0] & 1;
-        for (int r = lid; r < rows; r += kWg) {
+        if (lid < rows) {
+          const int r = lid;
           const uint32_t rbase = static_cast<uint32_t>(r) * kRowBytes;
-          const esimd::simd<uint32_t, kWg> hi = esimd::slm_block_load<uint32_t, kWg>(rbase);
-          esimd::simd<uint32_t, kWg> lo = esimd::slm_block_load<uint32_t, kWg>(kLoBase + rbase);
+          const esimd::simd<uint32_t, kTileThreads> hi = esimd::slm_block_load<uint32_t, kTileThreads>(rbase);
+          esimd::simd<uint32_t, kTileThreads> lo = esimd::slm_block_load<uint32_t, kTileThreads>(kLoBase + rbase);
           const uint32_t mh = esimd::hmax<uint32_t>(hi);
-          lo.merge(esimd::simd<uint32_t, kWg>(0u), hi != mh);
+          lo.merge(esimd::simd<uint32_t, kTileThreads>(0u), hi != mh);
           const uint32_t ml = esimd::hmax<uint32_t>(lo);
           uint64_t best = (static_cast<uint64_t>(mh) << 32) | static_cast<uint64_t>(ml);
           if constexpr (WIRE) {
@@ -339,7 +345,9 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool d
       screen_.enabled = true;
       screen_.tiles_per_part = T;
       screen_.parts = parts;
-      screen_.max_rows = lm_[0].kind == k::DenseKind::bf16 ? kRows : k::kStepRows32;
+      // Lift screened 2-bit + exact rescored-tile LM head to R <= 64 for both INT8 and BF16,
+      // eliminating the 33 MB full-vocab D2H logits copy on R=17..64 wide trees and B=16 batches.
+      screen_.max_rows = kRows;
       screen_.cards.resize(static_cast<size_t>(C));
       const size_t code_bytes = k::dense_i2_bytes(vpc_, hidden_);
       const size_t scale_bytes = static_cast<size_t>(hidden_ / 128) * static_cast<size_t>(vpc_) * sizeof(float);

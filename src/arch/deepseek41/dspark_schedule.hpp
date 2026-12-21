@@ -440,24 +440,36 @@ inline int prune_beam_tree_grammar(spark::MarkovBeamTree &tree, core::TokenConst
 
 // Select up to max_leaves distinct fork positions maximizing exact expected
 // accepted-token gain reach[j] * p_alt[j], where reach[j] = prod_{i < j} p_top1[i].
+// When ecospec_weight > 0, alternates reusing a token already present in the main
+// chain get a marginal expert-locality discount (higher acceptance per loaded expert).
 inline std::vector<int> select_expected_gain_forks(const std::vector<int32_t> &ids,
                                                    const std::vector<int32_t> &alternate,
                                                    const std::vector<float> &p_top1,
                                                    int max_leaves,
-                                                   const std::vector<float> *p_alt = nullptr) {
+                                                   const std::vector<float> *p_alt = nullptr,
+                                                   double ecospec_weight = 0.0) {
   if (max_leaves <= 0) return {};
   const int n = static_cast<int>(std::min({ids.size(), alternate.size(), p_top1.size()}));
-  std::vector<std::pair<float, int>> scored;
+  std::vector<std::pair<double, int>> scored;
   scored.reserve(static_cast<size_t>(n));
-  float reach = 1.f;
+  double reach = 1.0;
   for (int j = 0; j < n; ++j) {
-    const float p1 = std::clamp(p_top1[j], 0.f, 1.f);
-    const float pa = (p_alt && j < static_cast<int>(p_alt->size()))
-                         ? std::clamp((*p_alt)[j], 0.f, 1.f - p1)
-                         : (1.f - p1);
-    const float gain = reach * pa;
+    const double p1 = static_cast<double>(std::clamp(p_top1[j], 0.f, 1.f));
+    const double pa = (p_alt && j < static_cast<int>(p_alt->size()))
+                          ? static_cast<double>(std::clamp((*p_alt)[j], 0.f, 1.f - static_cast<float>(p1)))
+                          : (1.0 - p1);
+    const double gain = reach * pa;
     reach *= p1;
-    if (alternate[j] != ids[j]) scored.push_back({gain, j});
+    if (alternate[j] != ids[j]) {
+      double score = gain;
+      if (ecospec_weight > 0.0) {
+        bool shared_tok = false;
+        for (int k = 0; k < n; ++k) shared_tok |= (ids[k] == alternate[j]);
+        const double phi = shared_tok ? 0.55 : 1.0;
+        score = gain / (1.0 + ecospec_weight * phi);
+      }
+      scored.push_back({score, j});
+    }
   }
   std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) {
     return a.first != b.first ? a.first > b.first : a.second < b.second;
@@ -467,6 +479,45 @@ inline std::vector<int> select_expected_gain_forks(const std::vector<int32_t> &i
   chosen.reserve(static_cast<size_t>(take));
   for (int k = 0; k < take; ++k) chosen.push_back(scored[k].second);
   return chosen;
+}
+
+// EcoSpec compact tree (up to R = 64 nodes) selected to maximize expected
+// accepted tokens per marginal loaded MoE expert, preserving exact causal
+// parent-index invariants (parent[0] = -1, 0 <= parent[r] < r).
+struct EcoSpecTree {
+  int count = 0;
+  int32_t ids[NativeTreeMask::kMaxNodes]{};
+  int8_t parent[NativeTreeMask::kMaxNodes]{};
+  float step_prob[NativeTreeMask::kMaxNodes]{};
+  float cum_prob[NativeTreeMask::kMaxNodes]{};
+  float marginal_experts[NativeTreeMask::kMaxNodes]{};
+  NativeTreeMask mask{};
+  double expected_tokens = 1.0;
+  double est_unique_experts = 0.0;
+};
+
+// Estimate the fraction phi in [0.25, 1.0] of marginal unique MoE experts a
+// candidate node adds to the already-selected tree: shared token IDs and shared
+// parent/sibling context reuse routing paths and lower marginal expert load.
+inline double ecospec_marginal_expert_factor(int32_t token, int parent_row, int depth,
+                                             const int32_t *sel_tokens, const int8_t *sel_depths,
+                                             const int8_t *sel_children, int sel_count) {
+  double phi = 1.0;
+  bool same_depth_tok = false;
+  bool any_tok = false;
+  for (int i = 0; i < sel_count; ++i) {
+    if (sel_tokens[i] == token) {
+      any_tok = true;
+      if (static_cast<int>(sel_depths[i]) == depth) same_depth_tok = true;
+    }
+  }
+  if (same_depth_tok) phi *= 0.35;
+  else if (any_tok) phi *= 0.55;
+  if (parent_row >= 0 && parent_row < sel_count) {
+    const int sibs = std::min(3, static_cast<int>(sel_children[parent_row]));
+    if (sibs > 0) phi /= (1.0 + 0.25 * static_cast<double>(sibs));
+  }
+  return std::clamp(phi, 0.25, 1.0);
 }
 
 // Temperature-aware sampling parameters for stochastic DSpark + Leviathan/Chen verification.
@@ -595,6 +646,87 @@ inline RejectionStep leviathan_chen_step(const float *p_target, const float *q_d
   return {false, sample_categorical(p_target, vocab, u_residual), static_cast<float>(alpha)};
 }
 
+// Sparse candidate-space softmax distribution for top-k / top-p / min-p sampling
+// over compact (cand_ids, cand_vals) candidate tiles without full-vocab D2H.
+inline void softmax_distribution_cands(const int32_t *cand_ids, const float *cand_vals, int cn,
+                                       const SamplingConfig &cfg, std::vector<std::pair<int32_t, float>> &out) {
+  out.clear();
+  if (cn <= 0 || !cand_ids || !cand_vals) return;
+  if (cfg.temperature <= 0.f) {
+    int best = -1;
+    float best_v = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < cn; ++i) {
+      const float v = cand_vals[i];
+      if (!std::isfinite(v)) continue;
+      if (best < 0 || v > best_v || (v == best_v && cand_ids[i] < cand_ids[best])) {
+        best = i;
+        best_v = v;
+      }
+    }
+    if (best >= 0) out.push_back({cand_ids[best], 1.f});
+    return;
+  }
+  const float inv_t = 1.f / cfg.temperature;
+  float max_v = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < cn; ++i) {
+    const float sv = cand_vals[i] * inv_t;
+    if (std::isfinite(sv) && sv > max_v) max_v = sv;
+  }
+  if (!std::isfinite(max_v)) return;
+  const float floor_v = cfg.min_p > 0.f ? (max_v + std::log(cfg.min_p)) : -std::numeric_limits<float>::infinity();
+  std::vector<std::pair<float, int32_t>> kept;
+  kept.reserve(static_cast<size_t>(cn));
+  for (int i = 0; i < cn; ++i) {
+    const float sv = cand_vals[i] * inv_t;
+    if (sv >= floor_v && std::isfinite(sv)) kept.push_back({sv, cand_ids[i]});
+  }
+  if (kept.empty()) return;
+  auto better = [](const auto &a, const auto &b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  };
+  if (cfg.top_k > 0 && cfg.top_k < static_cast<int>(kept.size())) {
+    std::partial_sort(kept.begin(), kept.begin() + cfg.top_k, kept.end(), better);
+    kept.resize(static_cast<size_t>(cfg.top_k));
+  } else if (cfg.top_p < 1.f) {
+    std::sort(kept.begin(), kept.end(), better);
+  }
+  std::vector<double> w(kept.size());
+  double z = 0.0;
+  for (size_t i = 0; i < kept.size(); ++i) {
+    w[i] = std::exp(static_cast<double>(kept[i].first) - static_cast<double>(max_v));
+    z += w[i];
+  }
+  if (cfg.top_p < 1.f && kept.size() > 1) {
+    const double need = static_cast<double>(cfg.top_p) * z;
+    double acc = 0.0;
+    size_t keep = 0;
+    while (keep < kept.size() && (keep == 0 || acc < need)) acc += w[keep++];
+    kept.resize(keep);
+    w.resize(keep);
+    z = acc;
+  }
+  if (!(z > 0.0)) return;
+  const double inv_z = 1.0 / z;
+  out.reserve(kept.size());
+  for (size_t i = 0; i < kept.size(); ++i) out.push_back({kept[i].second, static_cast<float>(w[i] * inv_z)});
+}
+
+inline int32_t sample_categorical_sparse(const std::vector<std::pair<int32_t, float>> &dist, double u) {
+  double total = 0.0;
+  for (const auto &[tok, p] : dist)
+    if (p > 0.f) total += static_cast<double>(p);
+  if (!(total > 0.0)) return dist.empty() ? 0 : dist.front().first;
+  double r = std::clamp(u, 0.0, 1.0 - 1e-15) * total;
+  int32_t last = dist.front().first;
+  for (const auto &[tok, p] : dist) {
+    if (!(p > 0.f)) continue;
+    last = tok;
+    r -= static_cast<double>(p);
+    if (r < 0.0) return tok;
+  }
+  return last;
+}
+
 struct TreeRejectionResult {
   std::vector<int> path;
   std::vector<int32_t> emitted;
@@ -690,6 +822,114 @@ inline TreeRejectionResult verify_tree_rejection(const int32_t *tokens, const in
     if (accepted_child < 0) {
       const double u_res = rejection_uniform(cfg.seed, base_pos + step, 0x9e3779b97f4a7c15ull);
       res.emitted.push_back(sample_categorical(p_cur.data(), vocab, u_res));
+      break;
+    }
+    cur = accepted_child;
+    ++step;
+  }
+  return res;
+}
+
+// Lossless chain/tree speculative verification directly over compact candidate
+// tiles (cand_ids / cand_vals [rows][cn]) and sparse draft distributions,
+// eliminating full-vocab dense arrays while preserving exact p_target(x).
+inline TreeRejectionResult verify_tree_rejection_cands(
+    const int32_t *tokens, const int *parents, int rows, const int32_t *cand_ids, const float *cand_vals, int cn,
+    const std::vector<std::vector<std::pair<int32_t, float>>> &draft_dists, const SamplingConfig &cfg,
+    uint64_t base_pos) {
+  TreeRejectionResult res;
+  if (rows < 1 || !tokens || !cand_ids || !cand_vals || cn < 1) return res;
+  if (cfg.temperature > 0.f && rows > 1 && static_cast<int>(draft_dists.size()) < rows)
+    throw std::invalid_argument("DSpark candidate rejection verify requires draft_dists when temperature > 0");
+  res.path.push_back(0);
+  int cur = 0;
+  std::vector<std::pair<int32_t, float>> p_cur, q_cur;
+  if (cfg.temperature <= 0.f) {
+    while (true) {
+      softmax_distribution_cands(cand_ids + static_cast<size_t>(cur) * cn, cand_vals + static_cast<size_t>(cur) * cn, cn,
+                                 cfg, p_cur);
+      const int32_t pick = p_cur.empty() ? 0 : p_cur.front().first;
+      res.emitted.push_back(pick);
+      int next = -1;
+      for (int r = cur + 1; r < rows; ++r) {
+        const int p = parents ? parents[r] : (r - 1);
+        if (p == cur && tokens[r] == pick) {
+          next = r;
+          break;
+        }
+      }
+      if (next < 0) break;
+      res.path.push_back(next);
+      ++res.accepted_drafts;
+      cur = next;
+    }
+    return res;
+  }
+  auto prob_of = [](const std::vector<std::pair<int32_t, float>> &dist, int32_t tok) -> double {
+    for (const auto &[id, pr] : dist)
+      if (id == tok) return static_cast<double>(std::max(0.f, pr));
+    return 0.0;
+  };
+  uint64_t step = 0;
+  while (true) {
+    softmax_distribution_cands(cand_ids + static_cast<size_t>(cur) * cn, cand_vals + static_cast<size_t>(cur) * cn, cn,
+                               cfg, p_cur);
+    std::vector<int> children;
+    for (int r = cur + 1; r < rows; ++r) {
+      const int p = parents ? parents[r] : (r - 1);
+      if (p == cur) children.push_back(r);
+    }
+    if (children.empty()) {
+      const double u_bonus = rejection_uniform(cfg.seed, base_pos + step, 0x243f6a8885a308d3ull);
+      res.emitted.push_back(sample_categorical_sparse(p_cur, u_bonus));
+      break;
+    }
+    q_cur = draft_dists[static_cast<size_t>(cur)];
+    int accepted_child = -1;
+    for (size_t ci = 0; ci < children.size(); ++ci) {
+      const int c = children[ci];
+      const int32_t tok = tokens[c];
+      const double p_x = prob_of(p_cur, tok);
+      const double q_x = prob_of(q_cur, tok);
+      const double alpha = q_x > 0.0 ? std::min(1.0, p_x / q_x) : 0.0;
+      const double u_acc = rejection_uniform(cfg.seed, base_pos + step, static_cast<uint64_t>(c) * 2ull + 1ull);
+      if (u_acc < alpha) {
+        accepted_child = c;
+        res.emitted.push_back(tok);
+        res.path.push_back(c);
+        ++res.accepted_drafts;
+        break;
+      }
+      double zp = 0.0;
+      std::vector<std::pair<int32_t, float>> next_p;
+      next_p.reserve(p_cur.size());
+      for (const auto &[id, pv] : p_cur) {
+        const double d = std::max(0.0, static_cast<double>(pv) - prob_of(q_cur, id));
+        if (d > 0.0) {
+          next_p.push_back({id, static_cast<float>(d)});
+          zp += d;
+        }
+      }
+      if (zp > 0.0) {
+        const double inv_zp = 1.0 / zp;
+        for (auto &[id, pv] : next_p) pv = static_cast<float>(static_cast<double>(pv) * inv_zp);
+        p_cur = std::move(next_p);
+      }
+      if (ci + 1 < children.size()) {
+        double zq = 0.0;
+        for (auto &[id, qv] : q_cur) {
+          if (id == tok) qv = 0.f;
+          else if (qv > 0.f) zq += static_cast<double>(qv);
+        }
+        if (zq > 0.0) {
+          const double inv_zq = 1.0 / zq;
+          for (auto &[id, qv] : q_cur) qv = static_cast<float>(static_cast<double>(qv) * inv_zq);
+        }
+      }
+    }
+    if (accepted_child < 0) {
+      const double u_res = rejection_uniform(cfg.seed, base_pos + step, 0x9e3779b97f4a7c15ull);
+      res.emitted.push_back(sample_categorical_sparse(p_cur, u_res));
       break;
     }
     cur = accepted_child;
@@ -999,6 +1239,172 @@ class DraftCostNNLS {
   double c0_ = 10.0, c1_ = 0.40, cu_ = 0.05;
 };
 
+// Best-first EcoSpec tree builder over arbitrary R = 1..64 candidate nodes.
+// Maximizes marginal accepted tokens per marginal MoE expert cost using
+// DraftCostNNLS's c1 + cu * dU(r) * phi(u | T), strictly preserving valid
+// causal parent indices (0 <= parent[r] < r) and, when preserve_draw_order
+// is true, exact Plackett-Luce sibling order for lossless stochastic verify.
+inline void select_ecospec_tree(const spark::MarkovBeamCand *cands, int cand_count, int32_t anchor,
+                                int max_nodes, const DraftCostNNLS &cost, EcoSpecTree &out,
+                                bool preserve_draw_order = false) {
+  out = {};
+  max_nodes = std::clamp(max_nodes, 1, NativeTreeMask::kMaxNodes);
+  out.count = 1;
+  out.ids[0] = anchor;
+  out.parent[0] = -1;
+  out.step_prob[0] = 1.f;
+  out.cum_prob[0] = 1.f;
+  out.marginal_experts[0] = static_cast<float>(cost.unique_experts(1));
+  out.expected_tokens = 1.0;
+  out.est_unique_experts = cost.unique_experts(1);
+  if (!cands || cand_count <= 1) {
+    NativeTreeMask::build_unchecked(out.parent, out.count, out.mask);
+    return;
+  }
+  std::vector<int8_t> mapped(static_cast<size_t>(cand_count), -1);
+  std::vector<int8_t> next_sib(static_cast<size_t>(cand_count), 0);
+  int8_t sel_depths[NativeTreeMask::kMaxNodes]{};
+  int8_t sel_children[NativeTreeMask::kMaxNodes]{};
+  mapped[0] = 0;
+
+  const double c1 = cost.c1() > 1e-6 ? cost.c1() : 0.40;
+  const double cu = cost.cu() > 1e-6 ? cost.cu() : 0.05;
+  while (out.count < max_nodes) {
+    const int r = out.count;
+    const double du_indep = std::max(0.0, cost.unique_experts(r + 1) - cost.unique_experts(r));
+    int best = -1;
+    double best_score = -1.0;
+    double best_phi = 1.0;
+    for (int i = 1; i < cand_count; ++i) {
+      if (mapped[static_cast<size_t>(i)] >= 0) continue;
+      const int p = cands[i].parent;
+      if (p < 0 || p >= cand_count || mapped[static_cast<size_t>(p)] < 0) continue;
+      if (preserve_draw_order && cands[i].sib_rank != next_sib[static_cast<size_t>(p)]) continue;
+      const double cp = static_cast<double>(cands[i].cum_prob);
+      if (!(cp > 0.0)) continue;
+      const int par_row = static_cast<int>(mapped[static_cast<size_t>(p)]);
+      const int depth = static_cast<int>(sel_depths[par_row]) + 1;
+      const double phi = ecospec_marginal_expert_factor(cands[i].token, par_row, depth, out.ids, sel_depths,
+                                                        sel_children, out.count);
+      const double denom = std::max(1e-6, c1 + cu * du_indep * phi);
+      const double sc = cp / denom;
+      if (best < 0 || sc > best_score ||
+          (sc == best_score && (cands[i].depth < cands[best].depth ||
+                                (cands[i].depth == cands[best].depth && i < best)))) {
+        best = i;
+        best_score = sc;
+        best_phi = phi;
+      }
+    }
+    if (best < 0) break;
+    const int par_row = static_cast<int>(mapped[static_cast<size_t>(cands[best].parent)]);
+    mapped[static_cast<size_t>(best)] = static_cast<int8_t>(r);
+    if (preserve_draw_order) ++next_sib[static_cast<size_t>(cands[best].parent)];
+    out.ids[r] = cands[best].token;
+    out.parent[r] = static_cast<int8_t>(par_row);
+    out.step_prob[r] = cands[best].step_prob;
+    out.cum_prob[r] = cands[best].cum_prob;
+    const double d_exp = du_indep * best_phi;
+    out.marginal_experts[r] = static_cast<float>(d_exp);
+    sel_depths[r] = static_cast<int8_t>(sel_depths[par_row] + 1);
+    ++sel_children[par_row];
+    out.expected_tokens += static_cast<double>(cands[best].cum_prob);
+    out.est_unique_experts += d_exp;
+    ++out.count;
+  }
+  NativeTreeMask::build_unchecked(out.parent, out.count, out.mask);
+}
+
+// Re-score and compact a MarkovBeamTree via EcoSpec locality while preserving
+// exact parent-index topology and Plackett-Luce sibling draw order.
+inline void rerank_beam_tree_ecospec(const spark::MarkovBeamTree &in, int max_nodes, const DraftCostNNLS &cost,
+                                     EcoSpecTree &out, bool preserve_draw_order = false) {
+  const int n = std::clamp(in.count, 0, spark::markov_tree_max_nodes);
+  if (n <= 0) {
+    out = {};
+    return;
+  }
+  spark::MarkovBeamCand cands[spark::markov_tree_max_nodes]{};
+  int8_t sib_count[spark::markov_tree_max_nodes]{};
+  int8_t depth[spark::markov_tree_max_nodes]{};
+  cands[0] = {in.ids[0], -1, 0, 0, 1.f, 1.f, 0.f};
+  for (int r = 1; r < n; ++r) {
+    const int p = std::clamp(static_cast<int>(in.parent[r]), 0, r - 1);
+    depth[r] = static_cast<int8_t>(depth[p] + 1);
+    cands[r] = {in.ids[r], static_cast<int16_t>(p), depth[r], sib_count[p]++, in.step_prob[r], in.cum_prob[r], 0.f};
+  }
+  select_ecospec_tree(cands, n, in.ids[0], std::min(max_nodes, n), cost, out, preserve_draw_order);
+}
+
+// Speculative continuation hypothesis for Saguaro/PEARL zero-bubble async drafting.
+struct SpecContinuation {
+  int accepted_rows = 1;
+  int32_t anchor = 0;
+  int64_t next_pos = 0;
+  std::vector<int> path;
+};
+
+// Predict the top-1 (and optional top-2 alternate) continuation branch from a
+// verified segment and target picks so async drafting can start before accept().
+template <class Int = int>
+inline std::vector<SpecContinuation> predict_top2_continuations(
+    const int32_t *tokens, const Int *parents, int rows, const int32_t *picks, int64_t base_pos,
+    int32_t alt_anchor = -1) {
+  std::vector<SpecContinuation> out;
+  if (!tokens || !picks || rows < 1) return out;
+  SpecContinuation top1;
+  top1.path.push_back(0);
+  int cur = 0;
+  while (true) {
+    const int32_t pk = picks[cur];
+    int next = -1;
+    for (int r = cur + 1; r < rows; ++r) {
+      const int p = parents ? static_cast<int>(parents[r]) : (r - 1);
+      if (p == cur && tokens[r] == pk) {
+        next = r;
+        break;
+      }
+    }
+    if (next < 0) {
+      top1.anchor = pk;
+      break;
+    }
+    top1.path.push_back(next);
+    cur = next;
+  }
+  top1.accepted_rows = static_cast<int>(top1.path.size());
+  top1.next_pos = base_pos + top1.accepted_rows;
+  out.push_back(std::move(top1));
+
+  // Optional top-2 branch: either a sibling tree leaf off the last branch point
+  // or the runner-up anchor token for stochastic/sampled speculative pre-drafting.
+  if (parents && rows > 2) {
+    const int fork_parent = out[0].path.size() >= 2 ? out[0].path[out[0].path.size() - 2] : 0;
+    const int taken = out[0].path.size() >= 2 ? out[0].path.back() : -1;
+    for (int r = fork_parent + 1; r < rows; ++r) {
+      if (static_cast<int>(parents[r]) == fork_parent && r != taken) {
+        SpecContinuation top2;
+        for (int u : out[0].path) {
+          top2.path.push_back(u);
+          if (u == fork_parent) break;
+        }
+        top2.path.push_back(r);
+        top2.accepted_rows = static_cast<int>(top2.path.size());
+        top2.anchor = picks[r];
+        top2.next_pos = base_pos + top2.accepted_rows;
+        out.push_back(std::move(top2));
+        return out;
+      }
+    }
+  }
+  if (alt_anchor >= 0 && alt_anchor != out[0].anchor) {
+    SpecContinuation top2 = out[0];
+    top2.anchor = alt_anchor;
+    out.push_back(std::move(top2));
+  }
+  return out;
+}
+
 // BatchEngine owns sampling and lookup after prefill. A logical batch
 // may need several physical target steps.
 template <class M>
@@ -1012,16 +1418,25 @@ class DSparkSchedule {
     std::vector<float> confidence;
     std::vector<int> parents;
     SamplingConfig sampling{};
+    uint64_t sample_pos = 0;
     float pos_accept[kTrackedPos] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f,
                                      -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
     int pos_obs[kTrackedPos]{};
     bool host = false;
+  };
+  struct AsyncPreDraft {
+    bool active = false;
+    std::vector<int> slots;
+    std::vector<int32_t> anchors;
+    std::vector<int64_t> positions;
+    int depth = 0;
   };
   struct Segment {
     int slot, offset, rows, width;
     int branch = -1, branch2 = -1;
     bool native_tree = false;
     NativeTreeMask native_mask{};
+    int64_t base_pos = 0;
   };
   static constexpr bool kTree1 = requires(M &m, const int32_t *t) {
     m.verify_tree(0, t, 7, 0);
@@ -1040,6 +1455,15 @@ class DSparkSchedule {
   };
   static constexpr bool kVerifyWindow = requires(M &m, const BatchWindow &w) {
     m.verify_window(w);
+  };
+  static constexpr bool kAsyncDraft = requires(M &m, const std::vector<int> &slots,
+                                               const std::vector<int32_t> &anchors,
+                                               const std::vector<int64_t> &positions, int depth) {
+    m.submit_draft_async(slots, anchors, positions, depth);
+    { m.take_draft_async(slots, depth) } -> std::same_as<std::vector<DraftRow>>;
+  };
+  static constexpr bool kLogitsCands = requires(M &m, std::vector<int32_t> &ids, std::vector<float> &vals) {
+    { m.logits_cands(1, 1, ids, vals) } -> std::convertible_to<int>;
   };
 
  public:
@@ -1090,7 +1514,9 @@ class DSparkSchedule {
     if (!trees()) return 0;
     if constexpr (kTreeNative) {
       const int req = opt_.tree <= 2 ? (1 + limit() + opt_.tree) : opt_.tree;
-      return std::min({req, NativeTreeMask::kMarkovTreeMax, m_.step_rows_cap()});
+      const int cap = opt_.tree > NativeTreeMask::kMarkovTreeMax ? NativeTreeMask::kMaxNodes
+                                                                 : NativeTreeMask::kMarkovTreeMax;
+      return std::min({req, cap, m_.step_rows_cap()});
     }
     return std::min(m_.step_rows_cap(), 1 + limit() + tree_leaves());
   }
@@ -1103,8 +1529,22 @@ class DSparkSchedule {
   const NativeTreeMask &last_tree_mask() const { return last_tree_mask_; }
   const DraftCostNNLS &cost_model() const { return cost_model_; }
   DraftCostNNLS &cost_model() { return cost_model_; }
-  void set_sampling(int slot, const SamplingConfig &cfg) { slots_[slot].sampling = cfg; }
+  void set_sampling(int slot, const SamplingConfig &cfg) {
+    slots_[slot].sampling = cfg;
+    sync_slot_sample_params(slot);
+  }
+  void set_draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
+    auto &s = slots_[slot];
+    s.sampling.seed = key;
+    s.sampling.temperature = inv_t > 0.f ? (1.f / inv_t) : 0.f;
+    s.sample_pos = pos;
+    if (slot >= 0 && slot < spark::markov_max_slots) {
+      spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {key, pos, inv_t, opt_.cutoff};
+    }
+  }
   const SamplingConfig &sampling(int slot) const { return slots_[slot].sampling; }
+  uint64_t async_draft_hits() const { return async_hits_; }
+  uint64_t async_draft_misses() const { return async_misses_; }
   int optimal_depth(const std::vector<float> &accept_probs, double draft_ms = 0.0) const {
     const int cap = std::min(static_cast<int>(accept_probs.size()), limit());
     return cost_model_.pick_chain_depth(accept_probs.data(), cap, draft_ms);
@@ -1120,7 +1560,11 @@ class DSparkSchedule {
     return std::min(k, limit());
   }
   void begin(int slot) {
+    drain_async_predraft();
     slots_[slot] = {};
+    if (slot >= 0 && slot < spark::markov_max_slots) {
+      spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {0ull, 0ull, 0.f, opt_.cutoff};
+    }
     verified_.clear();
     last_windows_.clear();
     window_mode_ = false;
@@ -1151,15 +1595,18 @@ class DSparkSchedule {
     }
     if constexpr (kTreeBeamDraft && kTreeNative) {
       if (sequences == 1 && trees() && max_tree_nodes() > 1 && beam_draft_enabled()) {
+        sync_slot_sample_params(slot);
         return beam_proposals(s, slot, anchor, count);
       }
     }
+    sync_slot_sample_params(slot);
     auto rows = m_.draft_batch({slot}, {anchor}, count);
     return proposals(s, std::move(rows.front()), count, sequences);
   }
 
   void verify(const std::vector<SpecSeg> &segs) {
     if (segs.empty() || !depth(1)) throw std::invalid_argument("DSpark requires a nonempty batch");
+    drain_async_predraft();
     verified_.clear();
     last_windows_.clear();
     tokens_.clear();
@@ -1190,12 +1637,15 @@ class DSparkSchedule {
           const NativeTreeMask mask = NativeTreeMask::from_parents(s.parent, s.rows);
           last_tree_mask_ = mask;
           if (!mask.is_chain()) {
+            const int64_t p0 = m_.position(s.slot);
             const auto t0 = std::chrono::steady_clock::now();
             m_.verify_tree_mask(s.slot, s.tokens, mask);
             observe_step_time(s.rows, t0);
-            verified_.push_back({s.slot, 0, s.rows, s.rows, -1, -1, true, mask});
+            verified_.push_back({s.slot, 0, s.rows, s.rows, -1, -1, true, mask, p0});
+            tokens_.assign(s.tokens, s.tokens + s.rows);
             picks_ = m_.tokens(s.rows);
             single_ = true;
+            maybe_launch_async_predraft(host);
             return;
           }
         }
@@ -1211,23 +1661,29 @@ class DSparkSchedule {
         if (leaves == 1) {
           if constexpr (kTree1) {
             const int parent = s.parent[chain];
+            const int64_t p0 = m_.position(s.slot);
             const auto t0 = std::chrono::steady_clock::now();
             m_.verify_tree(s.slot, s.tokens, s.rows, parent);
             observe_step_time(s.rows, t0);
-            verified_.push_back({s.slot, 0, s.rows, s.rows, parent, -1});
+            verified_.push_back({s.slot, 0, s.rows, s.rows, parent, -1, false, last_tree_mask_, p0});
+            tokens_.assign(s.tokens, s.tokens + s.rows);
             picks_ = m_.tokens(s.rows);
             single_ = true;
+            maybe_launch_async_predraft(host);
             return;
           }
         } else if (leaves == 2) {
           if constexpr (kTree2) {
             const int p0 = s.parent[chain], p1 = s.parent[chain + 1];
+            const int64_t base_pos = m_.position(s.slot);
             const auto t0 = std::chrono::steady_clock::now();
             m_.verify_tree(s.slot, s.tokens, s.rows, p0, p1);
             observe_step_time(s.rows, t0);
-            verified_.push_back({s.slot, 0, s.rows, s.rows, p0, p1});
+            verified_.push_back({s.slot, 0, s.rows, s.rows, p0, p1, false, last_tree_mask_, base_pos});
+            tokens_.assign(s.tokens, s.tokens + s.rows);
             picks_ = m_.tokens(s.rows);
             single_ = true;
+            maybe_launch_async_predraft(host);
             return;
           }
         }
@@ -1237,7 +1693,7 @@ class DSparkSchedule {
       } else {
         bucket = std::max({bucket, s.rows, 1 + std::min(k, slots_[s.slot].requested)});
       }
-      verified_.push_back({s.slot, int(tokens_.size()), s.rows, 0});
+      verified_.push_back({s.slot, int(tokens_.size()), s.rows, 0, -1, -1, false, {}, m_.position(s.slot)});
       tokens_.insert(tokens_.end(), s.tokens, s.tokens + s.rows);
     }
     // Zero-pad heterogeneous BatchWindow (#49) keeps each slot at exact active rows s.rows.
@@ -1256,10 +1712,12 @@ class DSparkSchedule {
     if constexpr (kVerifyWindow) {
       if (use_window) {
         run_windows(host);
+        maybe_launch_async_predraft(host);
         return;
       }
     }
     run(host);
+    maybe_launch_async_predraft(host);
   }
 
   bool verified() const { return !verified_.empty(); }
@@ -1297,6 +1755,147 @@ class DSparkSchedule {
       run(true);
     }
     out = logits_;
+  }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+    if (rows != int(picks_.size())) throw std::invalid_argument("DSpark logits_cands count");
+    if constexpr (kLogitsCands) {
+      if (single_) {
+        if (window_mode_) return m_.logits_cands(rows, T, ids, vals);
+        const int width = verified_.front().width;
+        if (rows == int(verified_.size()) * width || verified_.size() == 1)
+          return m_.logits_cands(rows, T, ids, vals);
+        std::vector<int32_t> pad_ids;
+        std::vector<float> pad_vals;
+        const int cn = m_.logits_cands(int(verified_.size()) * width, T, pad_ids, pad_vals);
+        ids.resize(static_cast<size_t>(rows) * static_cast<size_t>(cn));
+        vals.resize(ids.size());
+        for (size_t i = 0; i < verified_.size(); ++i) {
+          const auto &s = verified_[i];
+          std::copy_n(pad_ids.data() + i * static_cast<size_t>(width) * static_cast<size_t>(cn),
+                      static_cast<size_t>(s.rows) * static_cast<size_t>(cn),
+                      ids.data() + static_cast<size_t>(s.offset) * static_cast<size_t>(cn));
+          std::copy_n(pad_vals.data() + i * static_cast<size_t>(width) * static_cast<size_t>(cn),
+                      static_cast<size_t>(s.rows) * static_cast<size_t>(cn),
+                      vals.data() + static_cast<size_t>(s.offset) * static_cast<size_t>(cn));
+        }
+        return cn;
+      }
+      // Split verify: re-run windows/chunks collecting candidate tiles per segment.
+      for (const auto &s : verified_) m_.discard_suffix(s.width, s.slot);
+      int cn = 0;
+      if constexpr (kVerifyWindow) {
+        if (window_mode_) {
+          std::vector<int32_t> w_ids;
+          std::vector<float> w_vals;
+          for (const auto &win : last_windows_) {
+            m_.verify_window(win);
+            const int wcn = m_.logits_cands(win.active_rows, T, w_ids, w_vals);
+            if (cn == 0) {
+              cn = wcn;
+              ids.resize(tokens_.size() * static_cast<size_t>(cn));
+              vals.resize(ids.size());
+            }
+            for (const auto &seg : win.segments) {
+              const auto &v = verified_[static_cast<size_t>(seg.seg_index)];
+              std::copy_n(w_ids.data() + static_cast<size_t>(seg.row_offset) * static_cast<size_t>(cn),
+                          static_cast<size_t>(seg.rows) * static_cast<size_t>(cn),
+                          ids.data() + static_cast<size_t>(v.offset) * static_cast<size_t>(cn));
+              std::copy_n(w_vals.data() + static_cast<size_t>(seg.row_offset) * static_cast<size_t>(cn),
+                          static_cast<size_t>(seg.rows) * static_cast<size_t>(cn),
+                          vals.data() + static_cast<size_t>(v.offset) * static_cast<size_t>(cn));
+            }
+          }
+          return cn;
+        }
+      }
+      std::vector<int32_t> c_ids;
+      std::vector<float> c_vals;
+      std::vector<int> slots;
+      std::vector<int32_t> input;
+      std::vector<size_t> batch_idx;
+      std::vector<uint8_t> done(verified_.size(), 0);
+      for (size_t first = 0; first < verified_.size(); ++first) {
+        if (done[first]) continue;
+        const int w = verified_[first].width;
+        const int cap = verify_cap(w);
+        slots.clear();
+        input.clear();
+        batch_idx.clear();
+        for (size_t i = first; i < verified_.size(); ++i) {
+          if (done[i] || verified_[i].width != w) continue;
+          if (int(input.size()) + w > cap) break;
+          done[i] = 1;
+          batch_idx.push_back(i);
+          const auto &s = verified_[i];
+          slots.push_back(s.slot);
+          input.insert(input.end(), tokens_.begin() + s.offset, tokens_.begin() + s.offset + s.rows);
+          input.insert(input.end(), w - s.rows, tokens_[s.offset]);
+        }
+        const int n = int(input.size());
+        m_.verify_batch(slots, input.data(), w);
+        const int ccn = m_.logits_cands(n, T, c_ids, c_vals);
+        if (cn == 0) {
+          cn = ccn;
+          ids.resize(tokens_.size() * static_cast<size_t>(cn));
+          vals.resize(ids.size());
+        }
+        for (size_t bi = 0; bi < batch_idx.size(); ++bi) {
+          const auto &s = verified_[batch_idx[bi]];
+          const size_t start = bi * static_cast<size_t>(w) * static_cast<size_t>(cn);
+          std::copy_n(c_ids.data() + start, static_cast<size_t>(s.rows) * static_cast<size_t>(cn),
+                      ids.data() + static_cast<size_t>(s.offset) * static_cast<size_t>(cn));
+          std::copy_n(c_vals.data() + start, static_cast<size_t>(s.rows) * static_cast<size_t>(cn),
+                      vals.data() + static_cast<size_t>(s.offset) * static_cast<size_t>(cn));
+        }
+      }
+      return cn;
+    } else {
+      (void)T;
+      (void)ids;
+      (void)vals;
+      return 0;
+    }
+  }
+
+  // Exact lossless Leviathan/Chen stochastic speculative verification for a single
+  // verified segment (chain or R=1..64 tree) using full target logits.
+  TreeRejectionResult verify_rejection(const SpecSeg &seg, const float *draft_probs,
+                                       const SamplingConfig &cfg, uint64_t base_pos) {
+    verify({seg});
+    std::vector<float> target_logits;
+    logits(seg.rows, target_logits);
+    return verify_tree_rejection(seg.tokens, seg.parent, seg.rows, target_logits.data(), draft_probs,
+                                 static_cast<int>(m_.config().vocab), cfg, base_pos);
+  }
+
+  // Exact lossless Leviathan/Chen stochastic speculative verification over compact
+  // top-k candidate tiles (falls back to dense logits if M lacks logits_cands).
+  TreeRejectionResult verify_rejection_cands(
+      const SpecSeg &seg, int cand_t, const std::vector<std::vector<std::pair<int32_t, float>>> &draft_dists,
+      const SamplingConfig &cfg, uint64_t base_pos) {
+    verify({seg});
+    if constexpr (kLogitsCands) {
+      if (cand_t > 0) {
+        std::vector<int32_t> c_ids;
+        std::vector<float> c_vals;
+        const int cn = logits_cands(seg.rows, cand_t, c_ids, c_vals);
+        if (cn > 0) {
+          return verify_tree_rejection_cands(seg.tokens, seg.parent, seg.rows, c_ids.data(), c_vals.data(), cn,
+                                             draft_dists, cfg, base_pos);
+        }
+      }
+    }
+    const int vocab = static_cast<int>(m_.config().vocab);
+    std::vector<float> target_logits;
+    logits(seg.rows, target_logits);
+    std::vector<float> dense_q(static_cast<size_t>(seg.rows) * static_cast<size_t>(vocab), 0.f);
+    for (int r = 0; r < seg.rows && r < static_cast<int>(draft_dists.size()); ++r) {
+      for (const auto &[id, pr] : draft_dists[static_cast<size_t>(r)]) {
+        if (id >= 0 && id < vocab) dense_q[static_cast<size_t>(r) * static_cast<size_t>(vocab) + id] = pr;
+      }
+    }
+    return verify_tree_rejection(seg.tokens, seg.parent, seg.rows, target_logits.data(), dense_q.data(), vocab, cfg,
+                                 base_pos);
   }
 
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) {
@@ -1370,8 +1969,10 @@ class DSparkSchedule {
     if (a.size() > 8 && offered) large_depth_ = 4 * kept >= 3 * offered ? 3 : 2;
     verified_.clear();
     if (!slots.empty()) {
+      for (int sl : slots) sync_slot_sample_params(sl);
       if constexpr (kTreeBeamDraft && kTreeNative) {
         if (slots.size() == 1 && trees() && max_tree_nodes() > 1 && beam_draft_enabled()) {
+          drain_async_predraft();
           const int i = selected[0];
           const int cap1 = std::min(a[i].depth, depth(1));
           result[i] = beam_proposals(slots_[slots[0]], slots[0], anchors[0], cap1);
@@ -1382,7 +1983,29 @@ class DSparkSchedule {
                             ? limit()
                             : depth(int(slots.size()));
       count = std::min(count, max_d);
-      if (count <= 0) return result;
+      if (count <= 0) {
+        drain_async_predraft();
+        return result;
+      }
+      if constexpr (kAsyncDraft) {
+        if (async_predraft_.active) {
+          bool hit = async_predraft_.depth == count && async_predraft_.slots == slots &&
+                     async_predraft_.anchors == anchors && async_predraft_.positions.size() == slots.size();
+          for (size_t j = 0; hit && j < slots.size(); ++j)
+            hit &= (m_.position(slots[j]) == async_predraft_.positions[j]);
+          auto pre = m_.take_draft_async(async_predraft_.slots, async_predraft_.depth);
+          async_predraft_.active = false;
+          if (hit && pre.size() == slots.size()) {
+            ++async_hits_;
+            for (size_t j = 0; j < slots.size(); ++j) {
+              const int i = selected[j];
+              result[i] = proposals(slots_[slots[j]], std::move(pre[j]), std::min(a[i].depth, count), int(slots.size()));
+            }
+            return result;
+          }
+          ++async_misses_;
+        }
+      }
       const auto td0 = std::chrono::steady_clock::now();
       auto rows = m_.draft_batch(slots, anchors, count);
       observe_draft_time(td0);
@@ -1390,11 +2013,57 @@ class DSparkSchedule {
         const int i = selected[j];
         result[i] = proposals(slots_[slots[j]], std::move(rows[j]), std::min(a[i].depth, count), int(slots.size()));
       }
+    } else {
+      drain_async_predraft();
     }
     return result;
   }
 
  private:
+  void sync_slot_sample_params(int slot) const {
+    if (slot < 0 || slot >= spark::markov_max_slots) return;
+    const auto &s = slots_[slot];
+    const float inv_t = s.sampling.temperature > 0.f ? (1.f / s.sampling.temperature) : 0.f;
+    spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {s.sampling.seed, s.sample_pos, inv_t, opt_.cutoff};
+  }
+
+  void drain_async_predraft() {
+    if constexpr (kAsyncDraft) {
+      if (async_predraft_.active) {
+        (void)m_.take_draft_async(async_predraft_.slots, async_predraft_.depth);
+        async_predraft_.active = false;
+      }
+    }
+  }
+
+  void maybe_launch_async_predraft(bool host) {
+    if constexpr (kAsyncDraft) {
+      if (host || verified_.empty() || (verified_.size() == 1 && trees() && kTreeBeamDraft && kTreeNative && beam_draft_enabled()))
+        return;
+      const int d = depth(static_cast<int>(verified_.size()));
+      if (d <= 0) return;
+      std::vector<int> p_slots;
+      std::vector<int32_t> p_anchors;
+      std::vector<int64_t> p_pos;
+      p_slots.reserve(verified_.size());
+      p_anchors.reserve(verified_.size());
+      p_pos.reserve(verified_.size());
+      for (const auto &v : verified_) {
+        const int8_t *par = (v.native_tree || v.branch >= 0) ? v.native_mask.parent : nullptr;
+        const auto conts = predict_top2_continuations(tokens_.data() + v.offset, par, v.rows, picks_.data() + v.offset,
+                                                      v.base_pos);
+        if (conts.empty() || conts[0].next_pos + d >= m_.capacity()) return;
+        p_slots.push_back(v.slot);
+        p_anchors.push_back(conts[0].anchor);
+        p_pos.push_back(conts[0].next_pos);
+      }
+      for (int sl : p_slots) sync_slot_sample_params(sl);
+      m_.submit_draft_async(p_slots, p_anchors, p_pos, d);
+      async_predraft_ = {true, std::move(p_slots), std::move(p_anchors), std::move(p_pos), d};
+    } else {
+      (void)host;
+    }
+  }
   void observe_step_time(int rows, std::chrono::steady_clock::time_point t0) {
     bool recorded = false;
     if constexpr (requires { m_.step_recorded(); }) recorded = m_.step_recorded();
@@ -1427,22 +2096,41 @@ class DSparkSchedule {
     s.requested = count;
     if constexpr (kTreeBeamDraft && kTreeNative) {
       const int budget = max_tree_nodes();
-      const auto tree = m_.draft_beam_tree(slot, anchor, count, budget);
-      int keep = tree.count;
-      if (keep > 1 && varlen_b1() && cost_model_.calibrated() && opt_.depths.empty()) {
-        keep = std::max(2, cost_model_.pick_tree_nodes(tree.cum_prob, keep));
-      }
+      const auto raw_tree = m_.draft_beam_tree(slot, anchor, count, budget);
+      const bool preserve_order = s.sampling.temperature > 0.f;
+      const bool may_trim = raw_tree.count > budget || (varlen_b1() && cost_model_.calibrated() && opt_.depths.empty());
       s.parents.clear();
       s.confidence.clear();
       std::vector<int32_t> out;
+      if (may_trim) {
+        EcoSpecTree eco{};
+        rerank_beam_tree_ecospec(raw_tree, budget, cost_model_, eco, preserve_order);
+        int keep = eco.count;
+        if (keep > 1 && varlen_b1() && cost_model_.calibrated() && opt_.depths.empty()) {
+          keep = std::max(2, cost_model_.pick_tree_nodes(eco.cum_prob, keep));
+        }
+        if (keep > 1) {
+          s.parents.reserve(static_cast<size_t>(keep));
+          s.confidence.reserve(static_cast<size_t>(keep - 1));
+          out.reserve(static_cast<size_t>(keep - 1));
+          for (int r = 0; r < keep; ++r) s.parents.push_back(static_cast<int>(eco.parent[r]));
+          for (int r = 1; r < keep; ++r) {
+            out.push_back(eco.ids[r]);
+            s.confidence.push_back(eco.step_prob[r]);
+          }
+          last_tree_mask_ = NativeTreeMask::from_parents(s.parents.data(), keep);
+        }
+        return out;
+      }
+      const int keep = raw_tree.count;
       if (keep > 1) {
         s.parents.reserve(static_cast<size_t>(keep));
         s.confidence.reserve(static_cast<size_t>(keep - 1));
         out.reserve(static_cast<size_t>(keep - 1));
-        for (int r = 0; r < keep; ++r) s.parents.push_back(static_cast<int>(tree.parent[r]));
+        for (int r = 0; r < keep; ++r) s.parents.push_back(static_cast<int>(raw_tree.parent[r]));
         for (int r = 1; r < keep; ++r) {
-          out.push_back(tree.ids[r]);
-          s.confidence.push_back(tree.step_prob[r]);
+          out.push_back(raw_tree.ids[r]);
+          s.confidence.push_back(raw_tree.step_prob[r]);
         }
         last_tree_mask_ = NativeTreeMask::from_parents(s.parents.data(), keep);
       }
@@ -1471,7 +2159,10 @@ class DSparkSchedule {
     // Put siblings last so every truncated prefix remains a valid chain or smaller tree.
     const int leaves = sequences == 1 ? std::min(tree_leaves(), max_width() - (count + 1)) : 0;
     if (leaves > 0) {
-      auto chosen = select_expected_gain_forks(row.ids, row.alternate, s.confidence, leaves);
+      const double du = std::max(0.0, cost_model_.unique_experts(count + 2) - cost_model_.unique_experts(count + 1));
+      const double c1 = cost_model_.c1() > 1e-6 ? cost_model_.c1() : 0.40;
+      const double cu = cost_model_.cu() > 1e-6 ? cost_model_.cu() : 0.05;
+      auto chosen = select_expected_gain_forks(row.ids, row.alternate, s.confidence, leaves, nullptr, (cu * du) / c1);
       const int found = static_cast<int>(chosen.size());
       // Put the deeper fork first so legacy TreeMask keeps the trailing segment inside row_shape 16.
       if (found == 2 && chosen[0] < chosen[1]) std::swap(chosen[0], chosen[1]);
@@ -1502,6 +2193,19 @@ class DSparkSchedule {
       if (!single_ && host) logits_.resize(tokens_.size() * vocab);
       std::vector<float> logits;
       for (const auto &win : last_windows_) {
+        if constexpr (requires { m_.preview_verify(0, 0.f, std::vector<int>{}, 1); }) {
+          if (single_ && !host && win.segments.size() > 1 && !win.has_masked_tail() && win.is_uniform()) {
+            std::vector<int> lengths;
+            int requested = 0;
+            for (const auto &s : verified_) {
+              lengths.push_back(s.rows);
+              requested = std::max(requested, slots_[s.slot].requested);
+            }
+            const int policy = depth(static_cast<int>(win.segments.size()));
+            const int next = std::min(requested, policy);
+            m_.preview_verify(next, opt_.cutoff, std::move(lengths), opt_.lookup ? policy + 1 : next + 1);
+          }
+        }
         const auto t0 = std::chrono::steady_clock::now();
         m_.verify_window(win);
         observe_step_time(win.bucket_rows, t0);
@@ -1598,6 +2302,9 @@ class DSparkSchedule {
   int draft_ms_obs_ = 0;
   NativeTreeMask last_tree_mask_{};
   DraftCostNNLS cost_model_{};
+  AsyncPreDraft async_predraft_{};
+  uint64_t async_hits_ = 0;
+  uint64_t async_misses_ = 0;
 };
 
 }  // namespace xenithium::arch::deepseek41

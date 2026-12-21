@@ -20,6 +20,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <unistd.h>
 
 using xenithium::arch::deepseek41::DSpark;
@@ -1551,6 +1552,201 @@ static std::vector<int32_t> sharded_chain(const std::string &path, int anchor, i
   return result;
 }
 
+// Verify P7-B: EcoSpec R=1..64 expert-locality tree scoring + valid parent invariants,
+// GPU confidence early-exit (beam + chain), candidate-space exact stochastic rejection,
+// and Saguaro/PEARL zero-bubble async pre-drafting pipeline.
+static void check_p7b_ecospec_async_early_exit() {
+  namespace d = xenithium::arch::deepseek41;
+  namespace k = xenithium::kernels;
+  using namespace xenithium::arch::deepseek41::spark;
+
+  // 1. EcoSpec expert-locality tree selection across R = 1, 8, 16, 32, 48, 64.
+  d::DraftCostNNLS cost(1.0, 8.0, 0.30, 0.10, 384, 6);
+  std::vector<MarkovBeamCand> pool;
+  pool.push_back({100, -1, 0, 0, 1.f, 1.f, 0.f});
+  // Depth-1 children off root (0): tokens 10, 11, 12, 13.
+  pool.push_back({10, 0, 1, 0, 0.45f, 0.45f, 1.f});
+  pool.push_back({11, 0, 1, 1, 0.30f, 0.30f, 0.8f});
+  pool.push_back({12, 0, 1, 2, 0.15f, 0.15f, 0.5f});
+  pool.push_back({13, 0, 1, 3, 0.10f, 0.10f, 0.3f});
+  // Depth-2: branch 11 -> token 20 (shared with branch 10 -> 20!) vs isolated branch 12 -> 999
+  // with slightly higher raw cum_prob (0.205 vs 0.20): EcoSpec prefers shared-token branch!
+  pool.push_back({20, 1, 2, 0, 0.50f, 0.225f, 0.9f});
+  pool.push_back({20, 2, 2, 0, 0.667f, 0.200f, 0.85f});   // shares token 20 at depth 2 -> phi = 0.35!
+  pool.push_back({999, 3, 2, 0, 0.99f, 0.205f, 0.86f});   // isolated token 999 -> phi = 1.0
+  // Expand pool to > 80 valid candidates across depths 2..5 to exercise R = 64 selection.
+  for (int p = 1; p < 22 && pool.size() < 88; ++p) {
+    for (int s = 0; s < 4 && pool.size() < 88; ++s) {
+      if (p <= 3 && s == 0) continue;  // already added depth-2 child 0 above
+      const int32_t tok = (s == 0) ? 20 : static_cast<int32_t>(300 + p * 7 + s);
+      const float cp = std::max(0.005f, pool[static_cast<size_t>(p)].cum_prob * (0.45f - 0.08f * float(s)));
+      pool.push_back({tok, static_cast<int16_t>(p), static_cast<int8_t>(pool[static_cast<size_t>(p)].depth + 1),
+                      static_cast<int8_t>(s), 0.3f, cp, 0.1f});
+    }
+  }
+  // Check locality preference on a 7-node budget: root + 4 depth-1 + (1->20) + (2->20 beats 3->999).
+  d::EcoSpecTree eco7{};
+  d::select_ecospec_tree(pool.data(), 8, 100, 7, cost, eco7, false);
+  bool picked_shared = false, picked_isolated = false;
+  for (int r = 1; r < eco7.count; ++r) {
+    if (eco7.ids[r] == 20 && eco7.parent[r] == 2) picked_shared = true;
+    if (eco7.ids[r] == 999) picked_isolated = true;
+  }
+  if (!picked_shared || picked_isolated)
+    throw std::runtime_error("EcoSpec failed to prefer shared-token branch over isolated higher-cost branch");
+
+  for (int R : {1, 8, 16, 32, 48, 64}) {
+    for (bool stoch : {false, true}) {
+      d::EcoSpecTree tree{};
+      d::select_ecospec_tree(pool.data(), static_cast<int>(pool.size()), 100, R, cost, tree, stoch);
+      if (tree.count != R || tree.ids[0] != 100 || tree.parent[0] != -1)
+        throw std::runtime_error("EcoSpec R=1..64 tree root or count invalid");
+      const auto checked = d::NativeTreeMask::from_parents(tree.parent, tree.count);
+      for (int r = 1; r < tree.count; ++r) {
+        if (tree.parent[r] < 0 || tree.parent[r] >= r || tree.mask.tree_mask[r] != checked.tree_mask[r])
+          throw std::runtime_error("EcoSpec parent-index or NativeTreeMask invariant violated");
+      }
+    }
+  }
+
+  // 2. GPU confidence early-exit host mirror: flat/low-confidence beam stops before depth=5;
+  // high-confidence beam runs full depth=5; chain early-exit skips wire steps when all slots drop below cutoff.
+  constexpr int vocab = 256, depth = 5, width = markov_width;
+  std::vector<uint16_t> w1(static_cast<size_t>(vocab) * width, 0);
+  std::vector<uint16_t> w2(static_cast<size_t>(vocab) * width, 0);
+  std::vector<int8_t> w2_packed;
+  std::vector<float> w2_scale;
+  quantize_pack_markov_w2(w2.data(), vocab, w2_packed, w2_scale);
+  std::vector<float> flat_logits(static_cast<size_t>(depth) * vocab, 0.f);  // uniform 1/256 = 0.0039 < 0.02!
+  MarkovBeamTree flat_tree{};
+  int stopped_flat = 0;
+  markov_beam_expand_ref(1, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), flat_logits.data(),
+                         markov_prefilter_max, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f}, flat_tree,
+                         nullptr, nullptr, nullptr, &stopped_flat);
+  if (stopped_flat != 1 || flat_tree.count > 5)
+    throw std::runtime_error("GPU beam confidence early-exit did not stop at depth 1 on flat logits");
+
+  const float chain_conf[2 * 5] = {0.85f, 0.60f, 0.01f, 0.90f, 0.90f, 0.75f, 0.005f, 0.80f, 0.80f, 0.80f};
+  const float cutoffs[2] = {0.02f, 0.02f};
+  std::vector<int> slot_steps;
+  std::vector<float> out_conf;
+  const int wire_steps = markov_chain_early_exit_ref(2, 5, chain_conf, cutoffs, slot_steps, out_conf);
+  if (wire_steps != 2 || slot_steps != std::vector<int>{2, 1} || out_conf[2] != 0.01f || out_conf[3] != 0.f)
+    throw std::runtime_error("GPU chain confidence early-exit mirror mismatch");
+
+  // 3. Candidate-space exact Leviathan/Chen rejection matches dense full-vocab rejection identically.
+  constexpr int Vc = 16;
+  const int par_c[4] = {-1, 0, 1, 0};
+  const int32_t tok_c[4] = {0, 1, 2, 3};
+  std::vector<float> dense_logits(4 * Vc), dense_q(4 * Vc, 0.f);
+  std::vector<int32_t> cand_ids(4 * Vc);
+  std::vector<float> cand_vals(4 * Vc);
+  std::vector<std::vector<std::pair<int32_t, float>>> sparse_q(4);
+  for (int r = 0; r < 4; ++r) {
+    float zq = 0.f;
+    for (int v = 0; v < Vc; ++v) {
+      const float lg = 3.0f - 0.3f * float((v + r) % Vc);
+      dense_logits[static_cast<size_t>(r) * Vc + v] = lg;
+      cand_ids[static_cast<size_t>(r) * Vc + v] = v;
+      cand_vals[static_cast<size_t>(r) * Vc + v] = lg;
+      const float qv = std::exp(lg - 3.0f);
+      dense_q[static_cast<size_t>(r) * Vc + v] = qv;
+      zq += qv;
+    }
+    for (int v = 0; v < Vc; ++v) {
+      dense_q[static_cast<size_t>(r) * Vc + v] /= zq;
+      sparse_q[static_cast<size_t>(r)].push_back({v, dense_q[static_cast<size_t>(r) * Vc + v]});
+    }
+  }
+  for (float temp : {0.0f, 0.7f, 1.0f}) {
+    const d::SamplingConfig cfg{.temperature = temp, .top_k = 8, .top_p = 0.9f, .seed = 0x7777ull};
+    const auto rd = d::verify_tree_rejection(tok_c, par_c, 4, dense_logits.data(), dense_q.data(), Vc, cfg, 11);
+    const auto rc = d::verify_tree_rejection_cands(tok_c, par_c, 4, cand_ids.data(), cand_vals.data(), Vc, sparse_q, cfg, 11);
+    if (rd.path != rc.path || rd.emitted != rc.emitted || rd.accepted_drafts != rc.accepted_drafts)
+      throw std::runtime_error("verify_tree_rejection_cands diverged from dense verify_tree_rejection");
+  }
+
+  // 4. Saguaro/PEARL zero-bubble async pre-drafting through DSparkSchedule (100% greedy hits + safe miss fallback).
+  struct AsyncDraftMock {
+    static uint64_t mix(uint64_t h, int32_t t) {
+      h ^= uint64_t(uint32_t(t)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0xbf58476d1ce4e5b9ull;
+    }
+    static int32_t pick(uint64_t h) { return int32_t(1 + ((h >> 17) % 509)); }
+    struct Cfg { int vocab = 512; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 256; }
+    int step_rows_cap() const { return 64; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return false; }
+    int64_t position(int sl) const { return static_cast<int64_t>(hist[sl].size()) - 1; }
+    std::vector<uint64_t> hist[2]{{0x1111222233334444ull}, {0x5555666677778888ull}};
+    std::vector<int32_t> last_picks;
+    std::vector<d::DraftRow> pending;
+    int sync_drafts = 0, async_submits = 0;
+
+    d::DraftRow make_row(uint64_t base_h, int32_t anchor, int depth) const {
+      d::DraftRow r;
+      uint64_t h = mix(base_h, anchor);
+      for (int j = 0; j < depth; ++j) {
+        const int32_t tok = pick(h);
+        r.ids.push_back(tok);
+        r.alternate.push_back((tok % 509) + 1);
+        r.confidence.push_back(0.92f);
+        h = mix(h, tok);
+      }
+      return r;
+    }
+    void submit_draft_async(const std::vector<int> &slots, const std::vector<int32_t> &anchors,
+                            const std::vector<int64_t> &positions, int depth) {
+      ++async_submits;
+      pending.clear();
+      for (size_t i = 0; i < slots.size(); ++i)
+        pending.push_back(make_row(hist[slots[i]].at(static_cast<size_t>(positions[i])), anchors[i], depth));
+    }
+    std::vector<d::DraftRow> take_draft_async(const std::vector<int> &, int) { return std::exchange(pending, {}); }
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth) {
+      ++sync_drafts;
+      std::vector<d::DraftRow> out;
+      for (size_t i = 0; i < slots.size(); ++i) out.push_back(make_row(hist[slots[i]].back(), anchors[i], depth));
+      return out;
+    }
+    void verify_batch(const std::vector<int> &slots, const int32_t *toks, int width) {
+      last_picks.clear();
+      for (size_t i = 0; i < slots.size(); ++i) {
+        for (int j = 0; j < width; ++j) {
+          hist[slots[i]].push_back(mix(hist[slots[i]].back(), toks[i * width + j]));
+          last_picks.push_back(pick(hist[slots[i]].back()));
+        }
+      }
+    }
+    void discard_suffix(int n, int sl) { hist[sl].resize(hist[sl].size() - static_cast<size_t>(n)); }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+  AsyncDraftMock am;
+  d::DSparkSchedule<AsyncDraftMock> asched(am, 2, {});
+  asched.begin(0);
+  int32_t a0 = 9;
+  auto dr = asched.first(0, a0, 5, 1);  // 1 sync draft for initial proposals
+  for (int step = 0; step < 6; ++step) {
+    std::vector<int32_t> seg{a0};
+    seg.insert(seg.end(), dr.begin(), dr.end());
+    asched.verify({{0, seg.data(), static_cast<int>(seg.size())}});
+    std::vector<int32_t> pks(seg.size());
+    asched.picks(static_cast<int>(seg.size()), pks.data());
+    int keep = 1;
+    while (keep < static_cast<int>(seg.size()) && pks[static_cast<size_t>(keep - 1)] == seg[static_cast<size_t>(keep)]) ++keep;
+    a0 = pks[static_cast<size_t>(keep - 1)];
+    dr = asched.accept({{keep, pks.data(), 5}})[0];
+  }
+  if (am.sync_drafts != 1 || asched.async_draft_hits() != 6 || asched.async_draft_misses() != 0)
+    throw std::runtime_error("Saguaro/PEARL async pre-drafting did not achieve 100% zero-bubble hit rate");
+
+  std::cout << "DSpark P7-B: EcoSpec R=1..64 trees, GPU early-exit (beam+chain), cands rejection parity, "
+            << "and async pre-draft (hits=" << asched.async_draft_hits() << "/6, sync=" << am.sync_drafts << ")\n";
+}
+
 int main(int argc, char **argv) try {
   check_attention();
   check_markov_key();
@@ -1564,6 +1760,7 @@ int main(int argc, char **argv) try {
   check_stochastic_leviathan_chen();
   check_unpadded_dice_and_nnls();
   check_markov_prefilter_floor();
+  check_p7b_ecospec_async_early_exit();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
