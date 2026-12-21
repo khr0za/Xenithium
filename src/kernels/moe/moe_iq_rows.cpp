@@ -137,13 +137,11 @@ inline simd<uint32_t, 8> iq_load_u32x8(const uint8_t *p) SYCL_ESIMD_FUNCTION {
     return esimd::block_load<uint32_t, 8>(reinterpret_cast<const uint32_t *>(p), kAlign4);
   } else {
     const uint32_t *p32 = reinterpret_cast<const uint32_t *>(p - 2);
-    simd<uint32_t, 8> lo = esimd::block_load<uint32_t, 8>(p32, kAlign4);
-    const uint32_t tail = p32[8];
-    simd<uint32_t, 8> hi;
-#pragma unroll
-    for (int ii = 0; ii < 7; ++ii) hi[ii] = lo[ii + 1];
-    hi[7] = tail;
-    return (lo >> 16) | (hi << 16);
+    simd<uint32_t, 9> raw;
+    raw.template select<8, 1>(0) = esimd::block_load<uint32_t, 8>(p32, kAlign4);
+    raw[8] = p32[8];
+    simd<uint16_t, 16> h = raw.template bit_cast_view<uint16_t>().template select<16, 1>(1);
+    return h.template bit_cast_view<uint32_t>().read();
   }
 }
 
@@ -154,14 +152,11 @@ inline simd<uint32_t, 2> iq_load_u32x2(const uint8_t *p) SYCL_ESIMD_FUNCTION {
     return esimd::block_load<uint32_t, 2>(reinterpret_cast<const uint32_t *>(p), kAlign4);
   } else {
     const uint32_t *p32 = reinterpret_cast<const uint32_t *>(p - 2);
-    simd<uint32_t, 2> lo = esimd::block_load<uint32_t, 2>(p32, kAlign4);
-    const uint32_t w0 = static_cast<uint32_t>(lo[0]);
-    const uint32_t w1 = static_cast<uint32_t>(lo[1]);
-    const uint32_t w2 = p32[2];
-    simd<uint32_t, 2> out;
-    out[0] = (w0 >> 16) | (w1 << 16);
-    out[1] = (w1 >> 16) | (w2 << 16);
-    return out;
+    simd<uint32_t, 3> raw;
+    raw.template select<2, 1>(0) = esimd::block_load<uint32_t, 2>(p32, kAlign4);
+    raw[2] = p32[2];
+    simd<uint16_t, 4> h = raw.template bit_cast_view<uint16_t>().template select<4, 1>(1);
+    return h.template bit_cast_view<uint32_t>().read();
   }
 }
 
