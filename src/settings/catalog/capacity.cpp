@@ -418,6 +418,10 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DS_DSPARK_HOST", .label = "DeepSeek V4.1 host drafter", .group = Group::capacity, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
      .brief = "Use the single-slot host drafter on ordinary TP. The two-stage pipeline always drafts on the second socket."},
+    {.key = "XEN_ENGRAM_CPU_ASYNC", .label = "DeepSeek V4.1 CPU Engram projection", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .output = Output::numerics, .hidden = true,
+     .brief = "Set to 1 to project layer 14 on AVX2 CPU cores during the first GPU layers. Requires a prewarmed table and int8 weights. "
+              "CPU sums can round differently. Empty or 0 keeps the GPU projection."},
     {.key = "XEN_ENGRAM_PREWARM", .label = "Engram page-cache pre-warm (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash: pre-warm the Engram n-gram table into the Linux page cache at load using parallel posix_fadvise(WILLNEED) and "
