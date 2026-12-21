@@ -40,6 +40,10 @@ constexpr Setting kEntries[] = {
      .brief = "The threads that read and convert the checkpoint while the model loads.\n"
          "\n"
          "Gives: + load speed, up to the drive's speed."},
+    {.key = "XEN_RT_SPIN_US", .label = "Replay spin time", .group = Group::runtime, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 100000, .empty_ok = true}, .unit = "us", .delivery = Delivery::environment,
+     .brief = "How long DeepSeek-V4.1 graph workers spin before sleeping, in microseconds (default 6000). "
+              "Zero disables spinning. Longer waits reduce wake latency and use more CPU time."},
     {.key = "", .flag = "--stub-step-ms", .label = "Stub step time", .group = Group::runtime, .kind = Kind::real, .bounds = {.lo = 0},
      .bind = bind<&serve::Options::stub_step_ms>(), .unit = "ms", .value_hint = "MS", .hidden = true,
      .brief = "The stub engine's time per decode step (with `XEN_STUB` 1): how long each scripted step takes."},

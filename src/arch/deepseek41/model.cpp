@@ -372,7 +372,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
     K.err = head_->card(c).wire.error + 16;
-    K.err_host = static_cast<uint32_t *>(fab.alloc_host(3 * 64));
+    K.err_host = static_cast<uint32_t *>(fab.alloc_host(c, 3 * 64));
     K.mem.push_back(K.err_host);
     K.pw.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, this, c, nc_, k::pair_wire_words(H, nc_) * 4));
     K.mem.push_back(K.pw.inbox);
@@ -471,7 +471,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
         return p;
       };
       auto halloc = [&](size_t bytes) {
-        void *p = fab.alloc_host(bytes);
+        void *p = fab.alloc_host(c, bytes);
         K.mem.push_back(p);
         std::memset(p, 0, bytes);
         return p;
@@ -718,11 +718,11 @@ void Model::setup_moe_cpu() {
   for (int m = 0; m < M; ++m) iq_lay_.push_back(experts_->layout(m));
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
-    auto *mail = static_cast<k::MoeCpuMail *>(fab_.alloc_host(std::max<size_t>(4096, sizeof(k::MoeCpuMail))));
+    auto *mail = static_cast<k::MoeCpuMail *>(fab_.alloc_host(c, std::max<size_t>(4096, sizeof(k::MoeCpuMail))));
     std::memset(mail, 0, sizeof(k::MoeCpuMail));
-    auto *xh = static_cast<bf16 *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuRows) * H * 2));
+    auto *xh = static_cast<bf16 *>(fab_.alloc_host(c, static_cast<size_t>(k::kMoeCpuRows) * H * 2));
     std::memset(static_cast<void *>(xh), 0, static_cast<size_t>(k::kMoeCpuRows) * H * 2);
-    auto *yh = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuMax) * k::kMoeCpuRows * H * 4));
+    auto *yh = static_cast<float *>(fab_.alloc_host(c, static_cast<size_t>(k::kMoeCpuMax) * k::kMoeCpuRows * H * 4));
     auto *state = static_cast<uint32_t *>(fab_.alloc(static_cast<size_t>(c), 4096));
     K.mem.push_back(mail), K.mem.push_back(xh), K.mem.push_back(yh), K.mem.push_back(state);
     k::moe_cpu_state_init(fab_.compute(static_cast<size_t>(c)), state).wait();
@@ -1245,7 +1245,7 @@ void Model::replay_one(int64_t need) {
     }
   }
   // Never retry after a partial launch. A peer can already be waiting.
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).ext_oneapi_graph(bucket.exec[c]);
+  fab_.replay(bucket.exec);
 }
 
 void Model::capture(int layer, int rows, int pos, const bf16 *res) {
@@ -1530,7 +1530,7 @@ void Model::StepGraph::snapshot(Model &m, bool pick) {
 }
 
 uint32_t Model::StepGraph::finish(Model &m, bool pick) {
-  m.head_->wait();
+  m.fab_.wait_compute();
   uint32_t e = 0;
   for (int c = 0; c < m.nc_; ++c) {
     const auto *w = m.cards_[c]->err_host;

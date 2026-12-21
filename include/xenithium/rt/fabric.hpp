@@ -47,7 +47,14 @@ class Fabric {
   l0::Queue &copy(size_t r) { return copy_.at(r); }
 
   void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
-  void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
+  // Shared buffers follow the first rank of this TP group.
+  void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return alloc_host(0, bytes, kind); }
+  void *alloc_host(size_t r, size_t bytes, l0::MemKind kind = l0::MemKind::Host);
+
+  using Graph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+  // Submit all ranks before returning. The caller can overlap lookahead with execution.
+  void replay(std::span<const Graph> graphs);
+  void wait_compute();
   // Device memory on rank r that kernels on the other ranks may also store to / load
   // from: made resident on every rank, then exported (an IPC handle, kept until release). Without the residency a
   // peer kernel access faults and the device is lost; without the export some of a peer's stores land wrong (whole
@@ -83,6 +90,7 @@ class Fabric {
 
  private:
   std::vector<size_t> ranks_;
+  std::vector<int> nodes_;
   bool profiling_ = true;
   std::vector<ze_device_handle_t> devs_;
   std::vector<sycl::device> sdevs_;
@@ -100,6 +108,8 @@ class Fabric {
     std::vector<std::byte> image{};
   };
   std::vector<HostMail> mail_;
+  struct Replay;
+  std::shared_ptr<Replay> replay_;
 };
 
 }  // namespace xenithium
