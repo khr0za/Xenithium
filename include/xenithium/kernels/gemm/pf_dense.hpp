@@ -40,7 +40,9 @@ struct PfOut {
 // int8 weights with k % 32 == 0 take it; bf16 weights ignore it (the bf16 path).
 
 // The quantiser a W8A8 GEMM runs on its m rows of a (row stride lda, k columns) into a8.q / a8.s (a8.row: one scale per
-// row, else per 128-k group): the same bits, so a GEMM given a8 with PfA8::ready takes them as its own.
+// row, else per 128-k group with scale stride pf_a8_ld(m)): the same bits, so a GEMM given a8 with PfA8::ready takes them
+// as its own for both per-row and per-128-k-group modes. Full 128-k group calls run the double-buffered 4-tile / 2-tile
+// pipelined XMX DPAS SLM body bit-identical to the 2-tile / 1-tile / direct bodies.
 sycl::event pf_a8_quantize(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *a, int lda, int k, const PfA8 &a8);
 
 // C = A W^T. A: m rows of stride lda (multiple of 8 elements; 64-byte aligned base).
