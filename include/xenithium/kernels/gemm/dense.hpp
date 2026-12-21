@@ -81,7 +81,8 @@ inline constexpr int kDenseRows = kDecodeRows;  // M of dense_gemm_m4 (one decod
 int dense_auto_ksplit(int n, int k);
 sycl::event dense_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
 // The same GEMM at the row shape of `rows` live rows (rows.hpp: 1-4 -> M 4, 5-8 -> M 8, 9-16 -> M 16; 17-32 ->
-// M 32: four 8-row quarters per work-group, or two launches at k split 32 / i2 weights):
+// M 32: four 8-row quarters per work-group, or two launches at k split 32 / split i2 weights; i2 weights at k split 1
+// run 17-64 rows in one launch):
 // x and y hold row_shape(rows) rows (rows past `rows` are never used). Row r's
 // bits do not depend on the shape, and the k split depends only on (n, k). 33-64 rows = one 64-row launch or two
 // launches (rows 0-31, then the rest); x and y then hold 64 rows. 65-128 rows = rows 0-63, then the rest, each as its
