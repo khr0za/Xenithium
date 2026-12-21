@@ -911,6 +911,67 @@ void check_prefill_strips() {
   }
 }
 
+// Model the handoff between MoE and the next layer without SYCL. AG
+// writes 128 columns per rank. Each mHC group then reads 160 columns.
+void check_deferred_moe() {
+  constexpr int H = 5120;
+  int transitions = 0;
+  for (int l = 0; l < 40; ++l)
+    transitions += l + 1 < 40 && l + 1 != 1 && l + 1 != 15;
+  CHECK(transitions == 37, "skip the final layer and both Engram entries");
+  std::mt19937 rng(1737);
+  for (int cards : {4, 8}) {
+    for (int rows = cards == 4 ? 1 : 2; rows <= 16; ++rows) {
+      const int n = rows * H;
+      std::vector<float> src(cards * n), ref(n), block(n);
+      std::vector<int> visits(n);
+      for (float &x : src) x = static_cast<float>(static_cast<int>(rng() % 65536) - 32768) / 16384.f;
+      if (rows == 1) {
+        src[0] = 1.003f;
+        src[n] = -1.f;
+        src[2 * n] = src[3 * n] = 0.f;
+      }
+      auto value = [&](int rank, int i) {
+        const float x = src[rank * n + i];
+        return rows == 1 ? x : bf16_round(x);
+      };
+      auto sum = [&](int first, int owner, int i) {
+        auto term = [&](int peer) { return value(first + (owner ^ peer), i); };
+        return bf16_round((term(0) + term(1)) + (term(2) + term(3)));
+      };
+      for (int i = 0; i < n; ++i) {
+        ref[i] = sum(0, 0, i);
+        if (cards == 8) ref[i] = bf16_round(ref[i] + sum(4, 0, i));
+      }
+      if (cards == 8) {
+        for (int owner = 0; owner < 4; ++owner)
+          for (int at = 0; at < n / 4; ++at) {
+            const int i = (at / 128 * 4 + owner) * 128 + at % 128;
+            block[i] = bf16_round(sum(0, owner, i) + sum(4, owner, i));
+            ++visits[i];
+          }
+      } else {
+        for (int item = 0; item < 320; ++item)
+          for (int tile = item; tile < rows * 40; tile += 320)
+            for (int lane = 0; lane < 128; ++lane) {
+              const int i = tile * 128 + lane;
+              block[i] = sum(0, tile & 3, i);
+              ++visits[i];
+            }
+        if (rows == 1) CHECK(block[0] != 0.f, "TP4 single row keeps the FP32 hop 1 input");
+      }
+      bool exact = true;
+      for (int row = 0; row < rows; ++row)
+        for (int group = 0; group < 32; ++group)
+          for (int col = 0; col < 160; ++col) {
+            const int i = row * H + group * 160 + col;
+            exact &= visits[i] == 1 && std::memcmp(&ref[i], &block[i], sizeof(float)) == 0;
+          }
+      CHECK(exact, "deferred MoE preserves every wire value and visits every mHC column once");
+    }
+  }
+}
+
 void check_cpu_masks() {
   static_assert(k::kMoeCpuRows == 64 && k::kMoeCpuMax == 6 * k::kMoeCpuRows);
   alignas(64) k::MoeCpuMail mail{};
@@ -1440,6 +1501,7 @@ int main(int argc, char **argv) {
   check_prefill_k_decoders();
   check_prefill_prequant();
   check_prefill_strips();
+  check_deferred_moe();
   check_cpu_masks();
   check_cpu_jobs();
   check_wide_down_dispatch();

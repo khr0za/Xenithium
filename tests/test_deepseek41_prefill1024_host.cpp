@@ -31,6 +31,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/mhc_ref.hpp"
 #include "xenithium/kernels/tile/iq_tile.hpp"
+#include "../src/arch/deepseek41/prefill_schedule.hpp"
 
 namespace k = xenithium::kernels;
 namespace ds = xenithium::arch::deepseek41;
@@ -3262,6 +3263,97 @@ void test_p16b_cold_mxfp4_prefill_stream_and_skip() {
   }
 }
 
+void test_p17d_prefill_overlap() {
+  constexpr int split = 4096, batch = 1024, ring_size = 160;
+  for (int n : {8192, 8043}) {
+    // Attention and MoE each submit M0 then M1 on one ordered wire queue.
+    // Odd call counts give the two halves opposite starting slots on both passes.
+    bool wire_ok = true;
+    for (int initial : {0, 1}) {
+      int next = initial;
+      for (int pass = 0; pass < 2; ++pass) {
+        int cursor = 0;
+        for (int half = 0; half < 2; ++half) {
+          const int base = half * split, count = half ? n - split : split;
+          auto sum = ds::PromptSum::plan(count, 8);
+          sum.calls |= 1;
+          wire_ok &= next == (initial ^ half);
+          for (int call = 0; call < sum.calls; ++call) {
+            const int rows = sum.start(call + 1) - sum.start(call);
+            const int live = sum.call_tokens(call, count);
+            wire_ok &= sum.slot(initial, half, call) == next && rows > 0 && rows <= k::kPairRows;
+            wire_ok &= base + sum.start(call) * sum.fold == cursor;
+            wire_ok &= live > 0 && live <= rows * sum.fold && cursor + live <= base + count;
+            cursor += live;
+            next ^= 1;
+          }
+        }
+        wire_ok &= cursor == n && next == initial;
+      }
+    }
+    expect(wire_ok, "TP8 folded wire alternates slots and covers each live row twice, n=" + std::to_string(n));
+
+    // Store absolute positions as KV tags. An odd origin puts the first
+    // ratio-2 pair of M1 across the split. Its even row must come from M0.
+    bool causal = true;
+    for (int origin : {0, 777}) {
+      std::array<int, ring_size> ring{};
+      ring.fill(-1);
+      for (int p = std::max(0, origin - ring_size); p < origin; ++p) ring[p % ring_size] = p;
+      int open = origin - 1, closed = origin / 2;
+      for (int half = 0; half < 2; ++half) {
+        const int end = origin + (half ? n : split);
+        for (int start = origin + half * split; start < end; start += batch) {
+          const int limit = std::min(start + batch, end);
+          for (int p = start; p < limit; ++p) {
+            if (p & 1) {
+              const int even = p == start ? open : p - 1;
+              causal &= even == 2 * closed && p == even + 1;
+              ++closed;
+            } else if (p + 1 == limit) {
+              open = p;
+            }
+            // Rows in this batch read their own window buffer. The older
+            // prefix must still be present in the ring until attention ends.
+            for (int k0 = std::max(0, p + 1 - k::kCsaWin); k0 < start; ++k0)
+              causal &= ring[k0 % ring_size] == k0;
+          }
+          for (int p = std::max(start, limit - ring_size); p < limit; ++p) ring[p % ring_size] = p;
+        }
+        causal &= closed == end / 2;
+      }
+    }
+    expect(causal, "CSA window and ratio-2 KV survive M0 to M1 and a short last batch, n=" + std::to_string(n));
+  }
+
+  // The last live window without DSpark has exactly 128 tokens. Its
+  // folded MoE call still uses one slot and keeps the live token count.
+  for (int tokens : {65, 127, 128}) {
+    const auto normal = ds::PromptSum::plan(tokens, 8);
+    const ds::PromptSum folded{8, (tokens + 7) / 8, 1};
+    expect(normal.calls == folded.calls && folded.call_tokens(0, tokens) == tokens &&
+               folded.slot(0, 1, 0) == normal.slot(0, 1, 0),
+           "short MoE prefill preserves live tokens and parity");
+  }
+
+  // An explicit aligned cut in the second 8K group must stay the target
+  // even if an internal half or a folded wire call ends earlier.
+  constexpr int pos = 8192, prompt = 16235;
+  for (int target : {12288, 15360}) {
+    const int n = target - pos;
+    const auto snap = ds::prompt_skip_target(pos, n, prompt, 8192, 256, 128, true);
+    const auto skip = ds::PromptSkipPlan::make(40, 20, 128, snap, false, true, 135);
+    bool exact = snap == target && skip.out_row0(39, pos, n) == n - 1;
+    int fused = 0;
+    for (int l = 0; l < 39; ++l) {
+      const int first = skip.out_row0(l, pos, n);
+      exact &= first == skip.prep_row0(l + 1, pos, n);
+      if (first < n && l + 1 != 1 && l + 1 != 15) ++fused;
+    }
+    expect(exact && fused == 37, "MoE to attention mHC keeps all 37 eligible spans at snapshot " + std::to_string(target));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3277,6 +3369,7 @@ int main() {
   test_p11b_csa_prefill_turbo();
   test_p14c_prefill_plan_and_csa_tile();
   test_p16b_cold_mxfp4_prefill_stream_and_skip();
+  test_p17d_prefill_overlap();
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
