@@ -32,6 +32,10 @@ inline int markov_previous(int row, int step, const int32_t *anchors, const int3
   return step ? tokens[row - 1] : anchors[row];
 }
 
+inline int markov_row(int slot, int slots, int depth, int step) {
+  return (slot < slots ? slot : slots - 1) * depth + step;
+}
+
 inline int markov_tile(int tiles, int group, int tile) {
   return (group * tiles + tile) * 128 * 16;
 }
@@ -43,7 +47,7 @@ inline void pack_markov_w2(uint8_t *rows, int count) {
 }
 
 #if defined(SYCL_LANGUAGE_VERSION)
-class DSparkMarkov;
+template <int M> class DSparkMarkov;
 class DSparkMerge;
 class DSparkConfidence;
 constexpr int markov_groups = 64;
@@ -80,6 +84,73 @@ inline Pair combine(Pair a, Pair b) SYCL_ESIMD_FUNCTION {
   ids.select<2, 1>(2) = b.select<2, 1>(2);
   return top2(scores, ids);
 }
+
+// A W2 tile serves M slots at the same Markov step. Pad the last XMX
+// tile with the last live row and emit only the live winners.
+template <int M>
+inline void score(sycl::queue &q, int slots, int depth, int r, const int32_t *anchor, const int32_t *tokens,
+                  const sycl::ext::oneapi::bfloat16 *w1, const sycl::ext::oneapi::bfloat16 *w2,
+                  const float *logits, int card, uint32_t *partial) {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  constexpr int groups = markov_groups, items = 16, width = 256;
+  constexpr int vocab = DSpark::vocab / 4, tiles = vocab / 16;
+  const int base = card * vocab, batches = (slots + M - 1) / M;
+  q.parallel_for<DSparkMarkov<M>>(sycl::nd_range<1>(size_t(batches) * groups * items, items),
+                                  [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    es::slm_init<M * 4 * items * sizeof(uint32_t)>();
+    const int group = it.get_group(0), lane = it.get_local_id(0);
+    const int first = group / groups * M;
+    int row[M], prev[M];
+    Pair best[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      row[m] = markov_row(first + m, slots, depth, r);
+      prev[m] = markov_previous(row[m], r, anchor, tokens);
+      best[m] = Pair(0u);
+    }
+    for (int t = group % groups * items + lane; t < tiles; t += groups * items) {
+      es::simd<float, M * 16> dot(0.f);
+#pragma unroll
+      for (int g = 0; g < 2; ++g) {
+        es::simd<bf16, M * 128> a;
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+          a.template select<128, 1>(m * 128) = es::block_load<bf16, 128>(w1 + prev[m] * width + g * 128);
+        const auto *b = w2 + markov_tile(tiles, g, t);
+        dot += kernels::bf16t::dot<M>(reinterpret_cast<const uint8_t *>(b), a);
+      }
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const es::simd<float, 16> v = dot.template select<16, 1>(m * 16) +
+                                      es::block_load<float, 16>(logits + row[m] * vocab + t * 16);
+        es::simd<uint32_t, 16> scores, ids;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          const uint64_t key = markov_key(v[j], base + t * 16 + j);
+          scores[j] = uint32_t(key >> 32);
+          ids[j] = uint32_t(key);
+        }
+        const Pair pair = top2(scores, ids);
+        best[m] = t < groups * items ? pair : combine(best[m], pair);
+      }
+    }
+    constexpr auto align = es::properties{es::alignment<8>};
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const int at = (2 * m * items + lane) * 8;
+      es::slm_block_store<uint32_t, 2>(at, best[m].template select<2, 1>(0), align);
+      es::slm_block_store<uint32_t, 2>(at + items * 8, best[m].template select<2, 1>(2), align);
+    }
+    es::barrier();
+    if (lane >= M || first + lane >= slots) return;
+    const int at = 2 * lane * items * 8;
+    Pair pair = top2(es::slm_block_load<uint32_t, 2 * items>(at),
+                     es::slm_block_load<uint32_t, 2 * items>(at + items * 8));
+    auto *dst = partial + (first + lane) * 4 * groups + group % groups * 2;
+    es::block_store<uint32_t, 2>(dst, pair.select<2, 1>(0), align);
+    es::block_store<uint32_t, 2>(dst + 2 * groups, pair.select<2, 1>(2), align);
+  });
+}
 }  // namespace markov_detail
 
 inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t *anchor,
@@ -90,52 +161,14 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
   namespace es = sycl::ext::intel::esimd;
   namespace mail = kernels::mail;
   using bf16 = sycl::ext::oneapi::bfloat16;
-  using markov_detail::Pair;
-  static constexpr int groups = markov_groups, items = 16, width = 256;
+  static constexpr int groups = markov_groups, width = 256;
   static constexpr int half = kernels::kPickWireWords / 2, peers = half / 32;
   static_assert(peers * 2 >= kernels::kSegs16);
-  static constexpr int vocab = DSpark::vocab / 4, tiles = vocab / 16;
   const int slots = rows / depth;
-  const int base = card * vocab;
   auto *partial = static_cast<uint32_t *>(scratch);
   for (int r = 0; r < depth; ++r) {
-    q.parallel_for<DSparkMarkov>(sycl::nd_range<1>(size_t(slots) * groups * items, items),
-        [depth, r, anchor, tokens, w1, w2, logits, base, partial](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      es::slm_init<4 * items * sizeof(uint32_t)>();
-      const int group = it.get_group(0), lane = it.get_local_id(0);
-      const int row = group / groups * depth + r;
-      const int prev = markov_previous(row, r, anchor, tokens);
-      Pair best(0u);
-      for (int t = group % groups * items + lane; t < tiles; t += groups * items) {
-        es::simd<float, 16> dot(0.f);
-#pragma unroll
-        for (int g = 0; g < 2; ++g) {
-          const auto a = es::block_load<bf16, 128>(w1 + prev * width + g * 128);
-          const auto *b = w2 + markov_tile(tiles, g, t);
-          dot += kernels::bf16t::dot<1>(reinterpret_cast<const uint8_t *>(b), a);
-        }
-        dot += es::block_load<float, 16>(logits + row * vocab + t * 16);
-        es::simd<uint32_t, 16> scores, ids;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          const uint64_t key = markov_key(dot[j], base + t * 16 + j);
-          scores[j] = uint32_t(key >> 32);
-          ids[j] = uint32_t(key);
-        }
-        const Pair pair = markov_detail::top2(scores, ids);
-        best = t < groups * items ? pair : markov_detail::combine(best, pair);
-      }
-      constexpr auto align = es::properties{es::alignment<8>};
-      es::slm_block_store<uint32_t, 2>(lane * 8, best.select<2, 1>(0), align);
-      es::slm_block_store<uint32_t, 2>((items + lane) * 8, best.select<2, 1>(2), align);
-      es::barrier();
-      if (lane != 0) return;
-      Pair pair = markov_detail::top2(es::slm_block_load<uint32_t, 2 * items>(0),
-                                      es::slm_block_load<uint32_t, 2 * items>(items * 8));
-      auto *dst = partial + group / groups * 4 * groups + group % groups * 2;
-      es::block_store<uint32_t, 2>(dst, pair.select<2, 1>(0), align);
-      es::block_store<uint32_t, 2>(dst + 2 * groups, pair.select<2, 1>(2), align);
-    });
+    if (slots >= 4) markov_detail::score<4>(q, slots, depth, r, anchor, tokens, w1, w2, logits, card, partial);
+    else markov_detail::score<1>(q, slots, depth, r, anchor, tokens, w1, w2, logits, card, partial);
 
     // One work-group owns the draft pick parity. Each 128-byte mailbox
     // message carries one or two slots, so 16 slots fit in a single hop.

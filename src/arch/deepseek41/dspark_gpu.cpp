@@ -380,7 +380,7 @@ DSparkGpu::DSparkGpu(Fabric &fab, Head &head, const std::string &path, bool grap
     plan_[socket] = static_cast<Plan *>(fab.alloc_host(sizeof(Plan)));
     output_[socket] = static_cast<Output *>(fab.alloc_host(sizeof(Output)));
   }
-  std::fprintf(stderr, "DSpark 1017: %zu TP4 group(s), %d slots, %.3f GiB per active card including cache and scratch\n",
+  std::fprintf(stderr, "DSpark: %zu TP4 group(s), %d slots, %.3f GiB per active card including cache and scratch\n",
                fab.size() / tp - start, slots, cards_[start * tp]->bytes / 1073741824.);
 }
 

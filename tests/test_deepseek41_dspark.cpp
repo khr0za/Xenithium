@@ -97,8 +97,11 @@ static void check_markov_batch() {
     std::vector<int32_t> prev(batch);
     for (int s = 0; s < batch; ++s) inputs[s * depth] = prev[s] = slots[s] * 2 + 1;
     for (int step = 0; step < depth; ++step) {
+      for (int s = batch; s % 4; ++s)
+        if (markov_row(s, batch, depth, step) != (batch - 1) * depth + step)
+          throw std::runtime_error("Markov tile padding crossed slot boundary");
       for (int s = 0; s < batch; ++s) {
-        const int row = s * depth + step;
+        const int row = markov_row(s, batch, depth, step);
         const int id = markov_previous(row, step, inputs.data(), tokens.data());
         if (id != prev[s]) throw std::runtime_error("Markov latent crossed slot boundary");
         float x[width];
@@ -184,9 +187,9 @@ static void check_q8_tiles(int batch, int groups) {
   spark::pack_q8_tiles(packed, groups * N, K);
   std::vector<float> x(batch * groups * K), out(batch * groups * N, NAN), decoded(K);
   for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 13) - 6) / 8;
-  constexpr int M = spark::Q8Tile::height;
-  for (int index = 0; index < (batch + M - 1) / M * groups * (N / 16); ++index) {
-    const spark::Q8Tile t(index, groups, N);
+  const int M = spark::Q8Tile::height(batch), bands = (batch + M - 1) / M;
+  for (int index = 0; index < bands * groups * (N / 16); ++index) {
+    const spark::Q8Tile t(index, bands, N, M);
     const auto *tile = packed.data() + (t.group * N + t.col) * stride;
     for (int r = t.row; r < std::min(t.row + M, batch); ++r) {
       const int row = r * groups + t.group;
@@ -232,7 +235,14 @@ static void check_linear() {
   }
   m::gguf_dequant_row(m::GgmlType::q8_0, q8, qref, cols);
   m::gguf_dequant_row(m::GgmlType::mxfp4, mx, mref, cols);
-  for (int batch : {1, 4, 8, 16}) {
+  for (int batch : {1, 4, 8, 15, 16, 32}) {
+    auto check_routes = [](int rows, int width, auto index) {
+      std::vector<uint8_t> seen(rows * width);
+      for (int i = 0; i < rows * width; ++i)
+        if (seen.at(index(i, rows))++) throw std::runtime_error("DSpark expert tile wrote a route twice");
+    };
+    check_routes(batch * 3, 576, spark::expert_index<576, 16>);
+    check_routes(batch, 5120, spark::expert_index<5120, 64>);
     for (int tp : {4, 8}) {
       check_q8_tiles(batch, 8 / tp);
       const int shard = cols / tp;
@@ -263,7 +273,7 @@ static void check_linear() {
       }
     }
   }
-  std::cout << "DSpark host Q8_0 VNNI, Q8_0/MXFP4 down, TP4/TP8 B=1,4,8,16 vs GGUF max_abs_diff=0\n";
+  std::cout << "DSpark host Q8_0 VNNI, Q8_0/MXFP4 down, TP4/TP8 rows=1,4,8,15,16,32 vs GGUF max_abs_diff=0\n";
 }
 
 // Every tap contributes to every output. Taking a single contiguous slice

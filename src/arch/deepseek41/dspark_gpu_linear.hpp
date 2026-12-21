@@ -26,36 +26,47 @@ inline void pack_q8_tiles(std::vector<uint8_t> &native, int rows, int cols) {
   }
 }
 
-// TP4 has two independent output-A groups in each activation row.
+// Adjacent work-groups reuse one output tile across the batch. Output-A
+// has two independent projections in each activation row.
 struct Q8Tile {
-  static constexpr int height = 4;
+  static constexpr int height(int rows) { return rows < 8 ? 4 : 8; }
   int row, group, col;
 
-  Q8Tile(int index, int groups, int width)
-      : row(index / (width / 16 * groups) * height),
-        group(index / (width / 16) % groups), col(index % (width / 16) * 16) {}
+  Q8Tile(int index, int bands, int width, int m)
+      : row(index % bands * m), group(index / bands / (width / 16)), col(index / bands % (width / 16) * 16) {}
 };
+
+// Sweep the same columns of every route together. At 32 rows this
+// bounds a gate/up sweep to 96 * 16 * 2 * 2720 bytes, so repeated
+// experts can reuse their weights in cache.
+template <int Width, int Tile>
+inline int expert_index(int i, int rows) {
+  static_assert(Width % Tile == 0);
+  const int band = i / Tile;
+  return band % rows * Width + band / rows * Tile + i % Tile;
+}
 
 #if defined(SYCL_LANGUAGE_VERSION)
 namespace es = sycl::ext::intel::esimd;
-template <bool Gate> class DSparkQ8;
+template <bool Gate, int M> class DSparkQ8;
 template <int TP> class DSparkGateUp;
 template <int TP> class DSparkDown;
 
 // As in Inkling's packed_dpas_rows, the second DPAS accumulates the low
 // component of the FP32 input. The int8 codes are exact in both half tiles.
-template <bool Gate>
-inline void project(sycl::queue &q, const uint8_t *w, const uint8_t *up, const float *x, float *out,
-                    int rows, int N, int K, int groups) {
-  constexpr int M = Q8Tile::height, tile = M * 16;
+template <bool Gate, int M>
+inline void project_rows(sycl::queue &q, const uint8_t *w, const uint8_t *up, const float *x, float *out,
+                         int rows, int N, int K, int groups) {
+  constexpr int tile = M * 16;
   constexpr int matrices = Gate ? 2 : 1;
   constexpr int bytes = kernels::i2_dpas_block_bytes(kernels::kI2PackQ8);
-  const int tiles = (rows + M - 1) / M * groups * (N / 16);
-  const int splits = tiles < 256 ? 8 : 4;
+  const int bands = (rows + M - 1) / M, tiles = bands * groups * (N / 16);
+  // Preserve the four-row kernel's FP32 summation order on both shapes.
+  const int splits = (rows + 3) / 4 * groups * (N / 16) < 256 ? 8 : 4;
   const int wg = matrices * splits;
-  q.parallel_for<DSparkQ8<Gate>>(sycl::nd_range<1>(size_t(tiles) * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  q.parallel_for<DSparkQ8<Gate, M>>(sycl::nd_range<1>(size_t(tiles) * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     es::slm_init<matrices * 8 * tile * sizeof(float)>();
-    const Q8Tile t(it.get_group(0), groups, N);
+    const Q8Tile t(it.get_group(0), bands, N, M);
     const int lid = it.get_local_id(0);
     const int blocks = K / 64, split = lid % splits;
     const auto *weights = (lid < splits ? w : up) + (t.group * N + t.col) / 16 * blocks * bytes;
@@ -77,32 +88,40 @@ inline void project(sycl::queue &q, const uint8_t *w, const uint8_t *up, const f
             const int r = t.row + m < rows ? t.row + m : rows - 1;
             const auto v = es::block_load<float, 16>(x + (r * groups + t.group) * K + b * 64 + k);
             const es::simd<sycl::half, 16> main(v);
-            hi.select<16, 1>(m * 16) = main;
-            lo.select<16, 1>(m * 16) = es::simd<sycl::half, 16>(v - es::simd<float, 16>(main));
+            hi.template select<16, 1>(m * 16) = main;
+            lo.template select<16, 1>(m * 16) = es::simd<sycl::half, 16>(v - es::simd<float, 16>(main));
           }
           dot = es::xmx::dpas<8, M, float, float, sycl::half, sycl::half>(dot, right, hi);
           dot = es::xmx::dpas<8, M, float, float, sycl::half, sycl::half>(dot, right, lo);
         }
 #pragma unroll
-        for (int m = 0; m < M; ++m) acc.select<16, 1>(16 * m) += dot.select<16, 1>(16 * m) * scale;
+        for (int m = 0; m < M; ++m) acc.template select<16, 1>(16 * m) += dot.template select<16, 1>(16 * m) * scale;
       }
     }
     es::slm_block_store<float, tile>(lid * tile * sizeof(float), acc);
     es::barrier();
-    if (lid >= M || t.row + lid >= rows) return;
-    es::simd<float, 16> v(0.f), u(0.f);
-    for (int i = 0; i < splits; ++i) {
-      const int addr = (i * tile + lid * 16) * sizeof(float);
-      v += es::slm_block_load<float, 16>(addr);
-      if constexpr (Gate) u += es::slm_block_load<float, 16>(addr + splits * tile * sizeof(float));
+    for (int m = lid; m < M && t.row + m < rows; m += wg) {
+      es::simd<float, 16> v(0.f), u(0.f);
+      for (int i = 0; i < splits; ++i) {
+        const int addr = (i * tile + m * 16) * sizeof(float);
+        v += es::slm_block_load<float, 16>(addr);
+        if constexpr (Gate) u += es::slm_block_load<float, 16>(addr + splits * tile * sizeof(float));
+      }
+      if constexpr (Gate) {
+        v = es::min<float>(v, 10.f);
+        u = es::max<float>(-10.f, es::min<float>(u, 10.f));
+        v = v / (1.f + es::exp(-v)) * u;
+      }
+      es::block_store<float, 16>(out + ((t.row + m) * groups + t.group) * N + t.col, v);
     }
-    if constexpr (Gate) {
-      v = es::min<float>(v, 10.f);
-      u = es::max<float>(-10.f, es::min<float>(u, 10.f));
-      v = v / (1.f + es::exp(-v)) * u;
-    }
-    es::block_store<float, 16>(out + ((t.row + lid) * groups + t.group) * N + t.col, v);
   });
+}
+
+template <bool Gate>
+inline void project(sycl::queue &q, const uint8_t *w, const uint8_t *up, const float *x, float *out,
+                    int rows, int N, int K, int groups) {
+  if (Q8Tile::height(rows) == 8) project_rows<Gate, 8>(q, w, up, x, out, rows, N, K, groups);
+  else project_rows<Gate, 4>(q, w, up, x, out, rows, N, K, groups);
 }
 
 inline void q8(sycl::queue &q, const uint8_t *w, const float *x, float *out, int rows, int N, int K, int groups = 1) {
@@ -180,13 +199,16 @@ inline void experts(sycl::queue &q, const uint8_t *gate, const uint8_t *up, cons
   static_assert(TP == 8 || TP == 4);
   constexpr int width = 2304 / TP, hidden = 5120;
   q.parallel_for<DSparkGateUp<TP>>(sycl::nd_range<1>(size_t(rows) * 3 * width, 8), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int i = it.get_global_id(0);
+    const int work = it.get_global_id(0);
+    const int i = rows < 8 ? work : expert_index<width, 16>(work, 3 * rows);
     const int offset = (ids[i / width] * width + i % width) * (hidden / 32 * 17);
     const float *input = x + i / (3 * width) * hidden;
     scratch[i] = routed_gate_up(gate + offset, up + offset, input);
   });
   q.parallel_for<DSparkDown<TP>>(sycl::nd_range<1>(size_t(rows) * hidden, 8), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int i = it.get_global_id(0), r = i / hidden, col = i % hidden;
+    const int work = it.get_global_id(0);
+    const int i = rows < 8 ? work : expert_index<hidden, 64>(work, rows);
+    const int r = i / hidden, col = i % hidden;
     float sum = 0.f;
     for (int j = 0; j < 3; ++j) {
       const int route = r * 3 + j;
