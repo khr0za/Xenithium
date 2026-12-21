@@ -23,6 +23,8 @@ inline constexpr int kS = kMhcStreams;         // 4
 inline constexpr int kNP = kMhcMixes + 1;      // 25
 inline constexpr int kWg = 16;                 // 4 streams x 4 quarters of 32 elements = 512 elements per WG
 inline constexpr int kWg5120 = 20;             // 4 streams x 5 chunks of 32 elements = 640 elements per WG (KC=32 at H=5120)
+inline constexpr int kWgPipe4096 = 32;         // 32 x 128 = 4096 elements per WG (1:1 Wire AG stripe match)
+inline constexpr int kWgPipe5120 = 40;         // 40 x 128 = 5120 elements per WG (1:1 Wire AG stripe match)
 inline constexpr int kChunk = 32;              // 64-byte bf16 cache-line burst
 inline constexpr int kMaxCachedChunks = 10;    // 10 * 16 * 32 = 5120
 inline constexpr int kVnniChunkElems = 1024;   // 4 contiguous 256-bf16 (512 B) DPAS B-tiles per 32-k chunk
@@ -143,6 +145,13 @@ inline float sum_slm_floats(uint32_t off) SYCL_ESIMD_FUNCTION {
     for (int i = 0; i < 16; ++i) ss += p0[i];
 #pragma unroll
     for (int i = 0; i < 4; ++i) ss += p1[i];
+  } else if constexpr (WG == kWgPipe5120) {
+    const esimd::simd<float, 32> p0 = esimd::slm_block_load<float, 32>(off);
+    const esimd::simd<float, 8> p1 = esimd::slm_block_load<float, 8>(off + 32u * sizeof(float));
+#pragma unroll
+    for (int i = 0; i < 32; ++i) ss += p0[i];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) ss += p1[i];
   } else {
     const esimd::simd<float, WG> parts = esimd::slm_block_load<float, WG>(off);
 #pragma unroll
@@ -286,6 +295,8 @@ template <bool NORM, bool POST, int BR>
 class MhcPreLagMpkSmallK;
 template <bool NORM, bool POST>
 class MhcPreLagMpkMidK;
+template <bool NORM, bool POST, int WG>
+class MhcPreLagSinglePassK;
 template <bool POST, int BR, int WG, bool VNNI>
 class MhcPreP1EsimdK;
 template <bool POST, int BR, int WG, bool VNNI>
@@ -1418,6 +1429,271 @@ sycl::event pre_phase23_esimd(sycl::queue &q, const MhcShape &s, int rows, int K
   });
 }
 
+template <bool POST, int WG>
+inline constexpr uint32_t single_pass_slm_bytes() {
+  constexpr uint32_t kBr = 4u;
+  constexpr uint32_t kWork = POST ? static_cast<uint32_t>(WG) * kBr * 128u * sizeof(bf16)
+                                  : static_cast<uint32_t>(WG) * kBr * 32u * sizeof(float);
+  return kWork + 448u;
+}
+
+// Single-pass 4-row x 128-col/thread mHC post+pre ESIMD body (WG=40 for H=5120, WG=32 for H=4096):
+// Each thread lid owns one 128-bf16 stripe (4 x 32-element chunks), matching Wire AG stripes 1:1.
+// When LAG=true, computes kept = prev.pre . res_new in registers in the same pass as res update and VNNI fn DPAS,
+// eliminating the 4x residual stream re-read, sc.part traffic, and Phase 2+3 launch (<= 68 vector GRFs, 0 spills).
+template <bool POST, bool NORM, bool LAG, int WG, typename FetchBv128>
+inline void single_pass_row_block(const MhcShape &s, int r0, int live, int lid, bf16 *res, const bf16 *fn_vnni,
+                                  const float *base, const float *scale, const float *norm_w, bf16 *x, MhcMix *mix,
+                                  const MhcMix *prev, FetchBv128 &&fetch_bv128) SYCL_ESIMD_FUNCTION {
+  static_assert(WG == kWgPipe4096 || WG == kWgPipe5120, "mhc single_pass_row_block: WG must be 32 or 40");
+  constexpr int kBr = 4;
+  constexpr uint32_t kWork = POST ? static_cast<uint32_t>(WG) * kBr * 128u * sizeof(bf16)
+                                  : static_cast<uint32_t>(WG) * kBr * 32u * sizeof(float);
+  constexpr uint32_t kSlmMixPre = kWork;                                // 4 * 16 = 64 B
+  [[maybe_unused]] constexpr uint32_t kSlmMixPost = kSlmMixPre + 64u;   // 4 * 16 = 64 B
+  [[maybe_unused]] constexpr uint32_t kSlmMixComb = kSlmMixPost + 64u;  // 4 * 64 = 256 B
+  [[maybe_unused]] constexpr uint32_t kSlmXr = kSlmMixComb + 256u;      // 64 B
+  const int H = s.hidden, K = s.width(), iters = s.sinkhorn;
+  const float eps = s.eps, neps = s.norm_eps;
+  const int col128 = lid * 128;
+  if constexpr (!POST) (void)fetch_bv128;
+  if constexpr (!LAG) (void)prev;
+  if constexpr (!NORM) (void)norm_w;
+
+  // Snapshot prev[row].pre and mix[row].{post, comb} into SLM before any thread writes mix[row] (safe when prev == mix).
+  if (lid < live) {
+    const int row = r0 + lid;
+    if constexpr (LAG) {
+      esimd::simd<float, 4> pv(0.f);
+      if (prev) {
+#pragma unroll
+        for (int i = 0; i < kS; ++i) pv[i] = prev[row].pre[i];
+      } else {
+        pv[0] = 1.f;
+      }
+      esimd::slm_block_store<float, 4>(kSlmMixPre + static_cast<uint32_t>(lid * 16), pv);
+    }
+    if constexpr (POST) {
+      const MhcMix &m = mix[row];
+      esimd::simd<float, 4> post_v;
+      esimd::simd<float, 16> comb_v;
+#pragma unroll
+      for (int i = 0; i < kS; ++i) post_v[i] = m.post[i];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) comb_v[i] = m.comb[i];
+      esimd::slm_block_store<float, 4>(kSlmMixPost + static_cast<uint32_t>(lid * 16), post_v);
+      esimd::slm_block_store<float, 16>(kSlmMixComb + static_cast<uint32_t>(lid * 64), comb_v);
+    }
+  }
+  if constexpr (POST) {
+    for (int rb = 0; rb < live; ++rb) {
+      const esimd::simd<bf16, 128> bv128 = fetch_bv128(rb, r0 + rb, col128);
+      esimd::slm_block_store<bf16, 128>(static_cast<uint32_t>((lid * kBr + rb) * 128 * sizeof(bf16)), bv128);
+    }
+  }
+  esimd::barrier();
+
+  esimd::simd<float, kBr * 16> c0(0.f), c1(0.f);
+  esimd::simd<float, kBr> ss_res(0.f);
+  [[maybe_unused]] esimd::simd<float, kBr> ss_x(0.f);
+  [[maybe_unused]] esimd::simd<float, (LAG && NORM) ? kChunk : 1> kept[(LAG && NORM) ? (kBr * 4) : 1];
+
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int off = col128 + c * kChunk;
+    esimd::simd<bf16, kBr * 16> s_lo[kS], s_hi[kS];
+#pragma unroll
+    for (int st = 0; st < kS; ++st) {
+      s_lo[st] = bf16(0.f);
+      s_hi[st] = bf16(0.f);
+    }
+#pragma unroll
+    for (int rb = 0; rb < kBr; ++rb) {
+      if (rb < live) {
+        const int row = r0 + rb;
+        const size_t rbase = static_cast<size_t>(row) * K + off;
+        [[maybe_unused]] esimd::simd<float, kChunk> mv(0.f);
+        [[maybe_unused]] esimd::simd<float, 4> pv(0.f);
+        if constexpr (LAG) pv = esimd::slm_block_load<float, 4>(kSlmMixPre + static_cast<uint32_t>(rb * 16));
+        float ss_r = 0.f;
+        if constexpr (POST) {
+          const esimd::simd<float, kChunk> bv =
+              esimd::slm_block_load<bf16, kChunk>(static_cast<uint32_t>(((lid * kBr + rb) * 4 + c) * kChunk * sizeof(bf16)));
+          const esimd::simd<float, 4> post_v = esimd::slm_block_load<float, 4>(kSlmMixPost + static_cast<uint32_t>(rb * 16));
+          const esimd::simd<float, 16> comb_v = esimd::slm_block_load<float, 16>(kSlmMixComb + static_cast<uint32_t>(rb * 64));
+          const esimd::simd<float, kChunk> a0 = esimd::block_load<bf16, kChunk>(res + rbase);
+          const esimd::simd<float, kChunk> a1 = esimd::block_load<bf16, kChunk>(res + rbase + H);
+          const esimd::simd<float, kChunk> a2 = esimd::block_load<bf16, kChunk>(res + rbase + 2 * H);
+          const esimd::simd<float, kChunk> a3 = esimd::block_load<bf16, kChunk>(res + rbase + 3 * H);
+#pragma unroll
+          for (int st = 0; st < kS; ++st) {
+            const esimd::simd<float, kChunk> va = bv * post_v[st] + a0 * comb_v[st * kS + 0] +
+                                                  a1 * comb_v[st * kS + 1] + a2 * comb_v[st * kS + 2] +
+                                                  a3 * comb_v[st * kS + 3];
+            esimd::simd<bf16, kChunk> rb_v = va;
+            esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H, rb_v);
+            s_lo[st].template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
+            s_hi[st].template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
+            const esimd::simd<float, kChunk> rf = rb_v;
+            ss_r += esimd::reduce<float>(rf * rf, std::plus<>());
+            if constexpr (LAG) {
+              if (st == 0) mv = pv[0] * rf;
+              else mv += pv[st] * rf;
+            }
+          }
+        } else {
+#pragma unroll
+          for (int st = 0; st < kS; ++st) {
+            esimd::simd<bf16, kChunk> rb_v = esimd::block_load<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H);
+            s_lo[st].template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
+            s_hi[st].template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
+            const esimd::simd<float, kChunk> rf = rb_v;
+            ss_r += esimd::reduce<float>(rf * rf, std::plus<>());
+            if constexpr (LAG) {
+              if (st == 0) mv = pv[0] * rf;
+              else mv += pv[st] * rf;
+            }
+          }
+        }
+        ss_res[rb] += ss_r;
+        if constexpr (LAG) {
+          if constexpr (NORM) {
+            kept[rb * 4 + c] = mv;
+            ss_x[rb] += esimd::reduce<float>(mv * mv, std::plus<>());
+          } else {
+            esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(row) * H + off, esimd::simd<bf16, kChunk>(mv));
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int st = 0; st < kS; ++st) {
+      dpas_fn_dots<kBr, true>(fn_vnni, K, static_cast<size_t>(st) * H + off, s_lo[st], s_hi[st], c0, c1);
+    }
+  }
+
+  if constexpr (POST) esimd::barrier();
+#pragma unroll
+  for (int rb = 0; rb < kBr; ++rb) {
+    if (rb < live) {
+      esimd::simd<float, 32> my(0.f);
+      my.template select<16, 1>(0) = c0.template select<16, 1>(rb * 16);
+      my.template select<8, 1>(16) = c1.template select<8, 1>(rb * 16);
+      my[kMhcMixes] = ss_res[rb];
+      if constexpr (LAG && NORM) my[kMhcMixes + 1] = ss_x[rb];
+      esimd::slm_block_store<float, 32>(static_cast<uint32_t>((lid * kBr + rb) * 32 * sizeof(float)), my);
+    }
+  }
+  esimd::barrier();
+
+  if (lid < live) {
+    esimd::simd<float, 32> co = esimd::slm_block_load<float, 32>(static_cast<uint32_t>(lid * 32 * sizeof(float)));
+#pragma unroll 4
+    for (int i = 1; i < WG; ++i)
+      co += esimd::slm_block_load<float, 32>(static_cast<uint32_t>((i * kBr + lid) * 32 * sizeof(float)));
+    [[maybe_unused]] const esimd::simd<float, 4> pre_use =
+        finish_mix_row(co, K, iters, false, eps, neps, base, scale, mix, nullptr, r0 + lid);
+    if constexpr (LAG && NORM) {
+      const float xr = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                       esimd::sqrt_ieee(esimd::simd<float, 1>(co[kMhcMixes + 1] / static_cast<float>(H) + neps)))[0];
+      esimd::slm_scalar_store<float>(kSlmXr + static_cast<uint32_t>(lid * 4), xr);
+    } else if constexpr (!LAG) {
+      esimd::slm_block_store<float, 4>(kSlmMixPre + static_cast<uint32_t>(lid * 16), pre_use);
+    }
+  }
+
+  if constexpr (LAG && NORM) {
+    esimd::barrier();
+    esimd::simd<float, kBr> xr_v(0.f);
+#pragma unroll
+    for (int rb = 0; rb < kBr; ++rb)
+      if (rb < live) xr_v[rb] = esimd::slm_scalar_load<float>(kSlmXr + static_cast<uint32_t>(rb * 4));
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const int off = col128 + c * kChunk;
+      const esimd::simd<float, kChunk> nw = esimd::block_load<float, kChunk>(norm_w + off);
+#pragma unroll
+      for (int rb = 0; rb < kBr; ++rb) {
+        if (rb < live) {
+          esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(r0 + rb) * H + off,
+                                           esimd::simd<bf16, kChunk>((kept[rb * 4 + c] * xr_v[rb]) * nw));
+        }
+      }
+    }
+  } else if constexpr (!LAG) {
+    esimd::barrier();
+    for (int rb = 0; rb < live; ++rb) {
+      if (rb > 0 && NORM) esimd::barrier();
+      const int row = r0 + rb;
+      const size_t rbase = static_cast<size_t>(row) * K;
+      const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmMixPre + static_cast<uint32_t>(rb * 16));
+      const float p0 = pv[0], p1 = pv[1], p2 = pv[2], p3 = pv[3];
+      if constexpr (NORM) {
+        esimd::simd<float, kChunk> tmp[4];
+        esimd::simd<float, kChunk> ss_v(0.f);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int off = col128 + c * kChunk;
+          const esimd::simd<float, kChunk> v0 = esimd::block_load<bf16, kChunk>(res + rbase + off);
+          const esimd::simd<float, kChunk> v1 = esimd::block_load<bf16, kChunk>(res + rbase + H + off);
+          const esimd::simd<float, kChunk> v2 = esimd::block_load<bf16, kChunk>(res + rbase + 2 * H + off);
+          const esimd::simd<float, kChunk> v3 = esimd::block_load<bf16, kChunk>(res + rbase + 3 * H + off);
+          tmp[c] = p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3;
+          ss_v += tmp[c] * tmp[c];
+        }
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid * 4), esimd::reduce<float>(ss_v, std::plus<>()));
+        esimd::barrier();
+        const float ss_tot = sum_slm_floats<WG>(0u);
+        const float xr = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                         esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int off = col128 + c * kChunk;
+          const esimd::simd<float, kChunk> nw = esimd::block_load<float, kChunk>(norm_w + off);
+          esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(row) * H + off,
+                                           esimd::simd<bf16, kChunk>((tmp[c] * xr) * nw));
+        }
+      } else {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int off = col128 + c * kChunk;
+          const esimd::simd<float, kChunk> v0 = esimd::block_load<bf16, kChunk>(res + rbase + off);
+          const esimd::simd<float, kChunk> v1 = esimd::block_load<bf16, kChunk>(res + rbase + H + off);
+          const esimd::simd<float, kChunk> v2 = esimd::block_load<bf16, kChunk>(res + rbase + 2 * H + off);
+          const esimd::simd<float, kChunk> v3 = esimd::block_load<bf16, kChunk>(res + rbase + 3 * H + off);
+          esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(row) * H + off,
+                                           esimd::simd<bf16, kChunk>(p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3));
+        }
+      }
+    }
+  }
+}
+
+template <bool NORM, bool POST, int WG>
+sycl::event pre_esimd_lag_single_pass(sycl::queue &q, const MhcShape &s, int rows, bf16 *res, const bf16 *block,
+                                      const MhcWeights &w, const bf16 *fn_vnni, const float *norm_w, bf16 *x,
+                                      MhcMix *mix, const MhcMix *prev) {
+  constexpr int kBr = 4;
+  const int H = s.hidden;
+  const size_t rg = (static_cast<size_t>(rows) + kBr - 1u) / kBr;
+  const float *base = w.base, *scale = w.scale;
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<MhcPreLagSinglePassK<NORM, POST, WG>>(
+        sycl::nd_range<2>({rg, static_cast<size_t>(WG)}, {1, static_cast<size_t>(WG)}),
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<single_pass_slm_bytes<POST, WG>()>();
+          const int r0 = static_cast<int>(it.get_group(0)) * kBr;
+          const int live = rows - r0 < kBr ? rows - r0 : kBr;
+          const int lid = static_cast<int>(it.get_local_id(1));
+          single_pass_row_block<POST, NORM, true, WG>(
+              s, r0, live, lid, res, fn_vnni, base, scale, norm_w, x, mix, prev,
+              [&](int /*rb*/, int row, int col128) SYCL_ESIMD_FUNCTION {
+                return esimd::block_load<bf16, 128>(block + static_cast<size_t>(row) * H + col128);
+              });
+        });
+  });
+}
+
 template <bool NORM, bool POST, bool CACHE>
 sycl::event pre_esimd(sycl::queue &q, const MhcShape &s, int rows, bf16 *res, const bf16 *block, const MhcWeights &w,
                       const MhcScratch &sc, const float *norm_w, bf16 *x, MhcMix *mix, const MhcMix *prev,
@@ -1434,6 +1710,14 @@ sycl::event pre_esimd(sycl::queue &q, const MhcShape &s, int rows, bf16 *res, co
     if (rows <= 4) return pre_esimd_lag_mpk_small<NORM, POST, 4>(q, s, rows, res, block, w, fn_vnni, sc, norm_w, x, mix, prev);
     if (rows <= 8) return pre_esimd_lag_mpk_small<NORM, POST, 8>(q, s, rows, res, block, w, fn_vnni, sc, norm_w, x, mix, prev);
     return pre_esimd_lag_mpk_mid<NORM, POST>(q, s, rows, res, block, w, fn_vnni, sc, norm_w, x, mix, prev);
+  }
+
+  // DeepSeek-V4.1 prefill single-pass path (R >= 65): fuses POST + VNNI fn DPAS + Sinkhorn + RMSNorm in 1 launch,
+  // eliminating the 4x residual stream VRAM re-read and sc.part round-trip while staying bit-identical across POST=0/1.
+  if (s.lag_pre && (!NORM || CACHE) && rows >= 65 && use_vnni && (s.hidden == 4096 || s.hidden == 5120)) {
+    if (s.hidden == 5120)
+      return pre_esimd_lag_single_pass<NORM, POST, kWgPipe5120>(q, s, rows, res, block, w, fn_vnni, norm_w, x, mix, prev);
+    return pre_esimd_lag_single_pass<NORM, POST, kWgPipe4096>(q, s, rows, res, block, w, fn_vnni, norm_w, x, mix, prev);
   }
 
   // R=1..8: fused 1-launch kernel (KC=32 at H=5120/4096, 0 tail waves, 0 Phase 2+3 starvation).
