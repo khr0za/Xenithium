@@ -101,6 +101,7 @@ struct Staging final : eg::Buffers {
       ctx.free(card.dst);
     }
     for (auto *p : quad_kv) ctx.free(p);
+    ctx.free(kv_node1);
     ctx.free(kv);
     ctx.free(ready);
   }
@@ -111,7 +112,10 @@ struct Staging final : eg::Buffers {
 
   void publish(int rows) override {
     try {
-      for (auto &card : cards) card.dma.copy(card.dst, kv, rows * eg::outputs * sizeof(float), false);
+      for (size_t i = 0; i < cards.size(); ++i) {
+        const float *src = (kv_node1 && i >= 4) ? kv_node1 : kv;
+        cards[i].dma.copy(cards[i].dst, src, rows * eg::outputs * sizeof(float), false);
+      }
       for (auto &card : cards) card.dma.wait();
     } catch (...) {
       failure = std::current_exception();
@@ -128,6 +132,13 @@ struct Staging final : eg::Buffers {
       card.dst = static_cast<float *>(ctx.alloc(kKvCount * sizeof(float), l0::MemKind::Device, card.dev));
     }
     kv = static_cast<float *>(ctx.alloc(kKvCount * sizeof(float), l0::MemKind::Host));
+    if (step.numa_dup) {
+      (void)eg::bind_numa_node(kv, kKvCount * sizeof(float), step.numa_node0, MPOL_MF_MOVE);
+      if (cards.size() > 4 && step.numa_node1 >= 0) {
+        kv_node1 = static_cast<float *>(ctx.alloc(kKvCount * sizeof(float), l0::MemKind::Host));
+        if (kv_node1) (void)eg::bind_numa_node(kv_node1, kKvCount * sizeof(float), step.numa_node1, MPOL_MF_MOVE);
+      }
+    }
     std::vector<int8_t> packed(eg::outputs * eg::width);
     std::vector<float> scale(eg::outputs);
     cards[0].dma.copy(packed.data(), w.w, packed.size(), true);
@@ -168,7 +179,13 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
   if (first) {
     if (b.bound && b.cards.size() < 4) return nullptr;
     auto &out = b.quad_kv[rank / 4];
-    if (!out) out = static_cast<float *>(b.ctx.alloc(kKvCount * sizeof(float), l0::MemKind::Host));
+    if (!out) {
+      out = static_cast<float *>(b.ctx.alloc(kKvCount * sizeof(float), l0::MemKind::Host));
+      if (out && step->numa_dup) {
+        const int target_node = (rank >= 4 && step->numa_node1 >= 0) ? step->numa_node1 : step->numa_node0;
+        (void)eg::bind_numa_node(out, kKvCount * sizeof(float), target_node, MPOL_MF_MOVE);
+      }
+    }
     ev.up = q.memcpy(sc.emb, emb, rows * eg::width * sizeof(*emb));
     if (rows <= 4) project_shard<4>(q, rows, rank, sc.emb, w, out);
     else project_shard<8>(q, rows, rank, sc.emb, w, out);
@@ -195,7 +212,8 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
   if (!b.kv) return nullptr;
   // The copy engines run independently of the recorded compute queues.
   // On a DMA failure consume the pinned result and report it at the next step.
-  const float *dst = b.cards[rank].dst, *host = b.kv;
+  const float *dst = b.cards[rank].dst;
+  const float *host = (b.kv_node1 && rank >= 4) ? b.kv_node1 : b.kv;
   float *kv = sc.kv;
   ev.kv = q.parallel_for(sycl::nd_range<1>(rows * eg::outputs / 8, 64), [=](sycl::nd_item<1> it) {
     uint32_t state = 0;

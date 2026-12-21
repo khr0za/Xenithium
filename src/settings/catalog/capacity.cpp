@@ -43,6 +43,8 @@ constexpr Choice kKvLendGraceSChoices[] = {{"30"}, {"60"}, {"300"}};
 constexpr Choice kExpertExchangeChoices[] = {{"on"}, {"off"}};
 constexpr Choice kDirectLruChoices[] = {{"", "auto (when the cold experts do not fit)"}, {"0", "off (the GGUF map)"}, {"1", "on"}};
 constexpr Choice kPreloadColdChoices[] = {{"", "only when all cold experts fit"}, {"0", "never"}, {"1", "up to the bound"}};
+constexpr Choice kEngramNumaDupChoices[] = {{"auto", "auto (2-socket host with >= 2.5x table size free on Node 1)"},
+    {"1", "force on (2-socket hosts)"}, {"0", "off"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_SLOTS", .flag = "--slots", .label = "Slots", .group = Group::capacity, .kind = Kind::integer,
@@ -427,6 +429,14 @@ constexpr Setting kEntries[] = {
      .brief = "DeepSeek-V4.1-Flash: pre-warm the Engram n-gram table into the Linux page cache at load using parallel posix_fadvise(WILLNEED) and "
          "sequential reads (no mlock), serving decode lookups without NVMe I/O. Empty: on when MemAvailable exceeds table size plus 64 GiB; `0`: off; "
          "`1`: force on."},
+    {.key = "XEN_ENGRAM_NUMA_DUP", .label = "Engram 2x NUMA RAM replicas (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kEngramNumaDupChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash on a 2-socket Linux host: duplicate the read-only host Engram n-gram table into two MPOL_BIND RAM replicas "
+         "(Socket 0 and Socket 1), so Socket 1 GPUs and CPU threads read local DDR4 RAM without cross-socket traffic. Single-socket hosts keep one copy.\n"
+         "\n"
+         "`auto`  duplicate when two online NUMA nodes exist and Node 1 has at least 2.5x table size free (the default when empty)\n"
+         "`1`  force duplication on 2-socket hosts\n"
+         "`0`  off (single copy)"},
     {.key = "XEN_MOE_CPU_PIN0", .label = "CPU pool cores of card 0", .group = Group::capacity, .kind = Kind::text, .bounds = {.empty_ok = true},
      .value_hint = "A-B,C", .delivery = Delivery::environment, .hidden = true,
      .brief = "The MoE CPU pool (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38): the pool of card 0 runs one thread on each listed core, for example "

@@ -32,6 +32,33 @@ inline constexpr uint64_t kEngramPrewarmHeadroomBytes = 64ull << 30;  // 64 GiB 
 bool engram_should_prewarm(uint64_t table_bytes, uint64_t avail_bytes, bool avail_ok, int opt_prewarm,
                            std::optional<std::string_view> env_val);
 
+struct EngramNumaNodeInfo {
+  int node = -1;
+  uint64_t total_bytes = 0;
+  uint64_t avail_bytes = 0;  // MemFree + Inactive(file) + SReclaimable
+  bool ok = false;
+};
+
+struct EngramNumaTopology {
+  std::vector<int> online_nodes;
+  std::vector<int> cpu_to_node;  // Linux CPU id -> NUMA node id (-1 if unknown)
+  EngramNumaNodeInfo node0, node1;
+  int node_count() const { return static_cast<int>(online_nodes.size()); }
+};
+
+// Pure sysfs parsers and Linux NUMA topology detector for 2x Engram RAM duplication.
+std::vector<int> engram_parse_id_list(std::string_view text);
+EngramNumaNodeInfo engram_parse_node_meminfo(int node, std::string_view text);
+EngramNumaTopology engram_detect_numa_topology();
+
+// Auto-enables 2x NUMA RAM duplication on 2-socket hosts when Node 1 has >= 2.5x table_bytes free,
+// or when forced via XEN_ENGRAM_NUMA_DUP=1 / opt_numa_dup=1. Single-socket hosts always return false (0 extra RAM).
+bool engram_should_numa_dup(uint64_t table_bytes, int online_nodes, uint64_t node1_avail_bytes, bool node1_ok,
+                            int opt_numa_dup, std::optional<std::string_view> env_val);
+
+// Maps GPU card rank to socket slot (0 for cards 0..3 or <=4 cards, 1 for cards 4..7 on 2-socket TP8 hosts).
+inline constexpr int engram_rank_numa_slot(int rank, int cards = 8) { return (cards > 4 && rank >= 4) ? 1 : 0; }
+
 // The token ids -> table row ids, with the constants of the GGUF metadata (deepseek41.ple.*, deepseek41.engram.*).
 struct EngramIds {
   std::vector<int32_t> token_map;  // vocabulary id -> n-gram id (< 0: dead)
@@ -60,12 +87,21 @@ class EngramTable {
     size_t cache_bytes = 256u << 20;  // raw-row cache; 0 = off
     double slow_ms = 20.0;            // a gather above this time is counted and logged
     int prewarm = -1;                 // -1 = auto / XEN_ENGRAM_PREWARM, 0 = off, 1 = on
+    int numa_dup = -1;                // -1 = auto / XEN_ENGRAM_NUMA_DUP, 0 = off, 1 = on
   };
   struct PrewarmStats {
     bool active = false;
     uint64_t bytes = 0;
     double seconds = 0.0;
     double resident_pct = 0.0;
+    size_t threads = 0;
+  };
+  struct NumaDupStats {
+    bool active = false;
+    int node0 = 0;
+    int node1 = -1;
+    uint64_t replica_bytes = 0;
+    double seconds = 0.0;
     size_t threads = 0;
   };
   // g: the model's GGUF set (shard 1 has the metadata, the Engram file holds per_layer_token_embd.weight).
@@ -82,16 +118,23 @@ class EngramTable {
 
   // Rows ids [n][48] -> bf16 bits [n][2][6144]. start() queues the drive reads of the rows that are not in the
   // cache; finish() waits for them and decodes. ids must stay valid until finish() returns. One job at a time.
-  void start(const int64_t *ids, int64_t n = 1);
-  void finish(uint16_t *e);
-  void gather(const int64_t *ids, int64_t n, uint16_t *e) {
-    start(ids, n);
-    finish(e);
+  // Optional numa_node (-1 = detect current CPU's NUMA node) selects the local replica when 2x NUMA dup is active.
+  void start(const int64_t *ids, int64_t n = 1, int numa_node = -1);
+  void finish(uint16_t *e, int numa_node = -1);
+  void gather(const int64_t *ids, int64_t n, uint16_t *e, int numa_node = -1) {
+    start(ids, n, numa_node);
+    finish(e, numa_node);
   }
 
   model::RowReader &reader() { return *reader_; }
   bool prewarmed() const { return mapped_rows_ != nullptr; }
   const PrewarmStats &prewarm_stats() const { return prewarm_; }
+  bool numa_duplicated() const { return numa_dup_.active; }
+  const NumaDupStats &numa_dup_stats() const { return numa_dup_; }
+  const uint8_t *table_for_node(int numa_node) const;
+  const uint8_t *table_for_rank(int rank, int cards = 8) const;
+  const uint8_t *table_for_current_cpu() const;
+  int current_cpu_numa_node() const;
   int64_t slow_gathers() const { return slow_; }
   int64_t cache_hits() const { return hits_; }
   int64_t rows_read() const { return reads_; }
@@ -99,6 +142,7 @@ class EngramTable {
 
  private:
   void prewarm_table(const std::string &table_path, uint64_t offset, int64_t rows);
+  bool try_prewarm_numa_dup(const std::string &table_path, uint64_t offset, int64_t rows, const EngramNumaTopology &topo);
 
   struct Slot {
     int64_t id = -1;
@@ -113,14 +157,20 @@ class EngramTable {
   const uint8_t *mapped_base_ = nullptr;
   const uint8_t *mapped_rows_ = nullptr;
   size_t mapped_len_ = 0;
+  void *numa_base_[2] = {nullptr, nullptr};
+  const uint8_t *numa_rows_[2] = {nullptr, nullptr};
+  size_t numa_len_ = 0;
+  std::vector<int> cpu_to_node_;
   int64_t table_rows_ = 0;
   PrewarmStats prewarm_;
+  NumaDupStats numa_dup_;
   std::vector<Slot> cache_;  // direct-mapped
   int shift_ = 64;
 
   // current job
   const int64_t *job_ids_ = nullptr;
   int64_t job_n_ = 0;
+  int job_numa_node_ = -1;
   std::vector<int64_t> miss_ids_;
   std::vector<int64_t> miss_pos_;  // index into job_ids_ of each miss
   std::vector<uint8_t> miss_rows_;

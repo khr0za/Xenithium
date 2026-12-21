@@ -230,7 +230,8 @@ void project(const int8_t *w, const float *x, const float *scale, float *y, int 
 }
 
 struct TableStep final : Step {
-  const uint8_t *mapped;
+  const uint8_t *mapped[2] = {nullptr, nullptr};
+  std::vector<int> cpu_to_node;
   int64_t ids[max_rows * kEngramCols];
   std::vector<float> x, scales;
   std::unique_ptr<int8_t[]> weights;
@@ -239,6 +240,11 @@ struct TableStep final : Step {
   std::atomic<int> left{0};
   std::atomic<bool> pending{false};
   std::unique_ptr<std::barrier<>> gathered;
+
+  int replica_slot_for_cpu(int cpu_id) const {
+    if (!numa_dup || !mapped[1] || cpu_id < 0 || static_cast<size_t>(cpu_id) >= cpu_to_node.size()) return 0;
+    return cpu_to_node[static_cast<size_t>(cpu_id)] == numa_node1 ? 1 : 0;
+  }
 
   void wait() { pending.wait(true); }
 
@@ -267,10 +273,11 @@ struct TableStep final : Step {
     if (!workers.empty()) launch();
   }
 
-  void compute(int i, int count, int first, int end, int n) {
+  void compute(int i, int count, int first, int end, int n, int replica_slot) {
+    const uint8_t *local_mapped = mapped[replica_slot] ? mapped[replica_slot] : mapped[0];
     for (int j = i; j < rows * kEngramCols; j += count) {
       float *out = x.data() + j * kEngramHeadDim;
-      engram_decode_row_f32(mapped + ids[j] * kEngramRowBytes, out);
+      engram_decode_row_f32(local_mapped + ids[j] * kEngramRowBytes, out);
       for (int h = 0; h < kEngramHeadDim; ++h)
         out[h] = std::bit_cast<float>(static_cast<uint32_t>(bf16_rne(out[h])) << 16);
     }
@@ -286,6 +293,11 @@ struct TableStep final : Step {
           case 2: project<2>(w, src, scale, dst, n); break;
           case 3: project<3>(w, src, scale, dst, n); break;
           default: project<4>(w, src, scale, dst, n); break;
+        }
+        if (buffers->kv_node1) {
+          const int mr = std::min(4, rows - r);
+          for (int rr = 0; rr < mr; ++rr)
+            std::memcpy(buffers->kv_node1 + (r + rr) * n + c, dst + rr * n, tile * sizeof(float));
         }
       }
     }
@@ -306,7 +318,8 @@ struct TableStep final : Step {
     auto copied = std::make_shared<std::latch>(count);
     try {
       for (int i = 0; i < count; ++i) {
-        workers.emplace_back([this, i, count, cpu = cpus[i], n, packed, copied] {
+        const int rslot = replica_slot_for_cpu(cpus[i]);
+        workers.emplace_back([this, i, count, cpu = cpus[i], rslot, n, packed, copied] {
           if (cpu >= 0) {
             cpu_set_t set;
             CPU_ZERO(&set);
@@ -330,7 +343,7 @@ struct TableStep final : Step {
             epoch.wait(seen);
             seen = epoch.load();
             if (seen < 0) return;
-            compute(i, count, first, end, n);
+            compute(i, count, first, end, n, rslot);
           }
         });
       }
@@ -352,13 +365,135 @@ std::unordered_map<const EngramTable *, std::shared_ptr<Step>> tables;
 }  // namespace
 
 std::shared_ptr<Step> make_step(const uint8_t *mapped, bool cpu) {
+  return make_step(mapped, nullptr, 0, -1, {}, cpu);
+}
+
+std::shared_ptr<Step> make_step(const uint8_t *mapped_node0, const uint8_t *mapped_node1, int node0, int node1,
+                                std::vector<int> cpu_to_node, bool cpu) {
   auto step = std::make_shared<TableStep>();
-  step->mapped = mapped;
-  step->cpu = cpu && mapped && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  step->mapped[0] = mapped_node0;
+  step->mapped[1] = mapped_node1;
+  step->numa_dup = (mapped_node0 != nullptr && mapped_node1 != nullptr && mapped_node1 != mapped_node0 && node1 >= 0);
+  step->numa_node0 = node0;
+  step->numa_node1 = node1;
+  step->cpu_to_node = std::move(cpu_to_node);
+  step->cpu = cpu && mapped_node0 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   return step;
 }
 
 }  // namespace engram
+
+std::vector<int> engram_parse_id_list(std::string_view text) {
+  std::vector<int> out;
+  size_t i = 0;
+  while (i < text.size()) {
+    while (i < text.size() && (text[i] == ' ' || text[i] == ',' || text[i] == '\n' || text[i] == '\r' || text[i] == '\t')) ++i;
+    if (i >= text.size()) break;
+    auto read_int = [&]() -> int {
+      int v = 0;
+      bool any = false;
+      while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+        v = v * 10 + (text[i] - '0');
+        any = true;
+        ++i;
+      }
+      return any ? v : -1;
+    };
+    const int lo = read_int();
+    if (lo < 0) {
+      while (i < text.size() && text[i] != ',') ++i;
+      continue;
+    }
+    int hi = lo;
+    if (i < text.size() && text[i] == '-') {
+      ++i;
+      const int parsed_hi = read_int();
+      if (parsed_hi >= lo) hi = parsed_hi;
+    }
+    for (int id = lo; id <= hi && out.size() < 4096; ++id) out.push_back(id);
+  }
+  return out;
+}
+
+EngramNumaNodeInfo engram_parse_node_meminfo(int node, std::string_view text) {
+  EngramNumaNodeInfo info;
+  info.node = node;
+  uint64_t mem_free = 0, inactive_file = 0, sreclaimable = 0;
+  bool has_total = false, has_free = false;
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t eol = text.find('\n', pos);
+    if (eol == std::string_view::npos) eol = text.size();
+    const std::string_view line = text.substr(pos, eol - pos);
+    pos = eol + 1;
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos) continue;
+    const std::string_view key = line.substr(0, colon);
+    unsigned long long kb = 0;
+    const std::string tail(line.substr(colon + 1));
+    if (std::sscanf(tail.c_str(), " %llu kB", &kb) != 1) continue;
+    const uint64_t bytes = static_cast<uint64_t>(kb) * 1024ull;
+    if (key.find("MemTotal") != std::string_view::npos) info.total_bytes = bytes, has_total = true;
+    else if (key.find("MemFree") != std::string_view::npos) mem_free = bytes, has_free = true;
+    else if (key.find("Inactive(file)") != std::string_view::npos) inactive_file = bytes;
+    else if (key.find("SReclaimable") != std::string_view::npos) sreclaimable = bytes;
+  }
+  if (has_total && has_free) {
+    info.avail_bytes = mem_free + inactive_file + sreclaimable;
+    if (info.avail_bytes > info.total_bytes) info.avail_bytes = info.total_bytes;
+    info.ok = true;
+  }
+  return info;
+}
+
+EngramNumaTopology engram_detect_numa_topology() {
+  EngramNumaTopology topo;
+  auto read_text = [](const std::string &path) -> std::string {
+    std::ifstream f(path);
+    if (!f) return {};
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+  };
+  topo.online_nodes = engram_parse_id_list(read_text("/sys/devices/system/node/online"));
+  if (topo.online_nodes.empty()) {
+    for (int n = 0; n < 8; ++n) {
+      if (!read_text("/sys/devices/system/node/node" + std::to_string(n) + "/meminfo").empty()) topo.online_nodes.push_back(n);
+    }
+  }
+  for (const int n : topo.online_nodes) {
+    const auto cpus = engram_parse_id_list(read_text("/sys/devices/system/node/node" + std::to_string(n) + "/cpulist"));
+    for (const int c : cpus) {
+      if (c < 0 || c >= 4096) continue;
+      if (static_cast<size_t>(c) >= topo.cpu_to_node.size()) topo.cpu_to_node.resize(static_cast<size_t>(c) + 1, -1);
+      topo.cpu_to_node[static_cast<size_t>(c)] = n;
+    }
+  }
+  if (!topo.online_nodes.empty()) {
+    topo.node0 = engram_parse_node_meminfo(topo.online_nodes[0],
+                                           read_text("/sys/devices/system/node/node" + std::to_string(topo.online_nodes[0]) + "/meminfo"));
+  }
+  if (topo.online_nodes.size() >= 2) {
+    topo.node1 = engram_parse_node_meminfo(topo.online_nodes[1],
+                                           read_text("/sys/devices/system/node/node" + std::to_string(topo.online_nodes[1]) + "/meminfo"));
+  }
+  return topo;
+}
+
+bool engram_should_numa_dup(uint64_t table_bytes, int online_nodes, uint64_t node1_avail_bytes, bool node1_ok,
+                            int opt_numa_dup, std::optional<std::string_view> env_val) {
+  if (table_bytes == 0 || online_nodes < 2) return false;
+  if (opt_numa_dup == 0) return false;
+  if (opt_numa_dup > 0) return true;
+  if (env_val && !env_val->empty()) {
+    if (*env_val == "0") return false;
+    if (*env_val == "1") return true;
+    if (*env_val != "auto") return false;
+  }
+  if (!node1_ok) return false;
+  // Require Node 1 available RAM >= 2.5 * table_bytes without overflow.
+  return static_cast<unsigned __int128>(node1_avail_bytes) * 2 >= static_cast<unsigned __int128>(table_bytes) * 5;
+}
 
 bool engram_should_prewarm(uint64_t table_bytes, uint64_t avail_bytes, bool avail_ok, int opt_prewarm,
                            std::optional<std::string_view> env_val) {
@@ -383,11 +518,23 @@ EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t 
     cache_.resize(size_t{1} << bits);
     shift_ = 64 - bits;
   }
+  const EngramNumaTopology topo = engram_detect_numa_topology();
+  cpu_to_node_ = topo.cpu_to_node;
+  if (!topo.online_nodes.empty()) numa_dup_.node0 = topo.online_nodes[0];
+  if (topo.online_nodes.size() >= 2) numa_dup_.node1 = topo.online_nodes[1];
+
   const uint64_t table_bytes = static_cast<uint64_t>(rows) * kEngramRowBytes;
   const util::HostMem hm = util::host_mem();
   const auto env_val = util::env_text("XEN_ENGRAM_PREWARM");
   if (engram_should_prewarm(table_bytes, hm.available, hm.ok, opt.prewarm, env_val)) {
-    prewarm_table(table_path, offset, rows);
+    const auto numa_env = util::env_text("XEN_ENGRAM_NUMA_DUP");
+    const bool want_numa = engram_should_numa_dup(table_bytes, topo.node_count(), topo.node1.avail_bytes, topo.node1.ok,
+                                                  opt.numa_dup, numa_env);
+    if (!want_numa || !try_prewarm_numa_dup(table_path, offset, rows, topo)) {
+      prewarm_table(table_path, offset, rows);
+      numa_rows_[0] = mapped_rows_;
+      numa_rows_[1] = mapped_rows_;
+    }
   } else if (table_bytes >= (1ull << 30)) {
     std::fprintf(stderr, "engram prewarm: skipped (table %.2f GiB, available %.1f GiB, need > table + 64 GiB or XEN_ENGRAM_PREWARM=1)\n",
                  static_cast<double>(table_bytes) / static_cast<double>(1ull << 30),
@@ -400,8 +547,160 @@ EngramTable::~EngramTable() {
     std::lock_guard lock(engram::tables_mu);
     engram::tables.erase(this);
   }
+  for (int s = 0; s < 2; ++s) {
+    if (numa_base_[s] && numa_len_) ::munmap(numa_base_[s], numa_len_);
+    numa_base_[s] = nullptr;
+    numa_rows_[s] = nullptr;
+  }
   if (mapped_base_ && mapped_len_) ::munmap(const_cast<uint8_t *>(mapped_base_), mapped_len_);
   if (cached_fd_ >= 0) ::close(cached_fd_);
+}
+
+int EngramTable::current_cpu_numa_node() const {
+#if defined(__linux__)
+  const int cpu = ::sched_getcpu();
+  if (cpu >= 0 && static_cast<size_t>(cpu) < cpu_to_node_.size() && cpu_to_node_[static_cast<size_t>(cpu)] >= 0)
+    return cpu_to_node_[static_cast<size_t>(cpu)];
+#endif
+  return numa_dup_.node0;
+}
+
+const uint8_t *EngramTable::table_for_node(int numa_node) const {
+  if (numa_dup_.active && numa_rows_[1] && numa_node == numa_dup_.node1) return numa_rows_[1];
+  return mapped_rows_;
+}
+
+const uint8_t *EngramTable::table_for_rank(int rank, int cards) const {
+  if (numa_dup_.active && numa_rows_[1] && engram_rank_numa_slot(rank, cards) == 1) return numa_rows_[1];
+  return mapped_rows_;
+}
+
+const uint8_t *EngramTable::table_for_current_cpu() const {
+  return table_for_node(current_cpu_numa_node());
+}
+
+bool EngramTable::try_prewarm_numa_dup(const std::string &table_path, uint64_t offset, int64_t rows,
+                                       const EngramNumaTopology &topo) {
+  if (rows <= 0 || topo.online_nodes.size() < 2) return false;
+  const uint64_t table_bytes = static_cast<uint64_t>(rows) * kEngramRowBytes;
+  const int fd = ::open(table_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || static_cast<uint64_t>(st.st_size) < offset + table_bytes) {
+    ::close(fd);
+    return false;
+  }
+  const long ps = ::sysconf(_SC_PAGESIZE);
+  const uint64_t page = ps > 0 ? static_cast<uint64_t>(ps) : 4096ull;
+  const size_t alloc_len = static_cast<size_t>((table_bytes + page - 1) & ~(page - 1));
+  const int n0 = topo.online_nodes[0], n1 = topo.online_nodes[1];
+
+  void *p0 = ::mmap(nullptr, alloc_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void *p1 = p0 != MAP_FAILED ? ::mmap(nullptr, alloc_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+  auto cleanup = [&] {
+    if (p0 && p0 != MAP_FAILED) ::munmap(p0, alloc_len);
+    if (p1 && p1 != MAP_FAILED) ::munmap(p1, alloc_len);
+    ::close(fd);
+  };
+  if (p0 == MAP_FAILED || p1 == MAP_FAILED) {
+    cleanup();
+    return false;
+  }
+#ifdef MADV_HUGEPAGE
+  if (alloc_len >= (4ull << 20)) {
+    (void)::madvise(p0, alloc_len, MADV_HUGEPAGE);
+    (void)::madvise(p1, alloc_len, MADV_HUGEPAGE);
+  }
+#endif
+  if (!engram::bind_numa_node(p0, alloc_len, n0, 0u) || !engram::bind_numa_node(p1, alloc_len, n1, 0u)) {
+    std::fprintf(stderr, "engram numa-dup: MPOL_BIND to nodes %d/%d unavailable (%s), falling back to single copy\n",
+                 n0, n1, std::strerror(errno));
+    cleanup();
+    return false;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t hw = std::thread::hardware_concurrency();
+  const size_t max_threads = std::min<size_t>(16, std::max<size_t>(1, hw / 4));
+  const size_t nthreads = table_bytes < (16ull << 20) ? 1 : max_threads;
+  constexpr size_t kWindow = 16u << 20;
+  std::atomic<bool> io_ok{true};
+
+  auto pread_full = [&](int f, uint8_t *dst, size_t len, uint64_t off) -> bool {
+    size_t done = 0;
+    while (done < len) {
+      const ssize_t got = ::pread(f, dst + done, len - done, static_cast<off_t>(off + done));
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (got == 0) return false;
+      done += static_cast<size_t>(got);
+    }
+    return true;
+  };
+
+  auto worker = [&](size_t tid) {
+    const uint64_t b0 = (table_bytes * tid / nthreads) & ~(page - 1);
+    const uint64_t b1 = tid + 1 == nthreads ? table_bytes : ((table_bytes * (tid + 1) / nthreads) & ~(page - 1));
+    uint8_t *d0 = static_cast<uint8_t *>(p0);
+    uint8_t *d1 = static_cast<uint8_t *>(p1);
+    for (uint64_t off = b0; off < b1 && io_ok.load(std::memory_order_relaxed); off += kWindow) {
+      const size_t len = static_cast<size_t>(std::min<uint64_t>(kWindow, b1 - off));
+      const uint64_t next = off + len;
+      if (next < b1) {
+        const size_t nlen = static_cast<size_t>(std::min<uint64_t>(kWindow, b1 - next));
+        (void)::posix_fadvise(fd, static_cast<off_t>(offset + next), static_cast<off_t>(nlen), POSIX_FADV_WILLNEED);
+      }
+      if (!pread_full(fd, d0 + off, len, offset + off)) {
+        io_ok.store(false, std::memory_order_relaxed);
+        return;
+      }
+      std::memcpy(d1 + off, d0 + off, len);
+      // Release the file page cache so Linux keeps 2x RAM (Node 0 + Node 1), not 3x.
+      (void)::posix_fadvise(fd, static_cast<off_t>(offset + off), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+    }
+  };
+
+  if (nthreads == 1) {
+    worker(0);
+  } else {
+    std::vector<std::thread> pool;
+    pool.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; ++t) pool.emplace_back(worker, t);
+    for (auto &th : pool) th.join();
+  }
+  ::close(fd);
+
+  if (!io_ok.load()) {
+    ::munmap(p0, alloc_len);
+    ::munmap(p1, alloc_len);
+    return false;
+  }
+
+  (void)::mprotect(p0, alloc_len, PROT_READ);
+  (void)::mprotect(p1, alloc_len, PROT_READ);
+  (void)::madvise(p0, alloc_len, MADV_RANDOM);
+  (void)::madvise(p1, alloc_len, MADV_RANDOM);
+
+  numa_base_[0] = p0;
+  numa_base_[1] = p1;
+  numa_rows_[0] = static_cast<const uint8_t *>(p0);
+  numa_rows_[1] = static_cast<const uint8_t *>(p1);
+  numa_len_ = alloc_len;
+  mapped_rows_ = numa_rows_[0];
+
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  prewarm_ = PrewarmStats{true, table_bytes, sec, 100.0, nthreads};
+  numa_dup_ = NumaDupStats{true, n0, n1, table_bytes, sec, nthreads};
+  if (table_bytes >= (1ull << 30)) {
+    std::fprintf(stderr, "engram numa-dup: 2x %.2f GiB bound to NUMA nodes %d and %d in %.2fs (%zu threads, MPOL_BIND, read-only)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30), n0, n1, sec, nthreads);
+  } else {
+    std::fprintf(stderr, "engram numa-dup: 2x %.2f MiB bound to NUMA nodes %d and %d in %.3fs (%zu threads, MPOL_BIND, read-only)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 20), n0, n1, sec, nthreads);
+  }
+  return true;
 }
 
 void EngramTable::prewarm_table(const std::string &table_path, uint64_t offset, int64_t rows) {
@@ -505,11 +804,12 @@ void EngramTable::prewarm_table(const std::string &table_path, uint64_t offset, 
   }
 }
 
-void EngramTable::start(const int64_t *ids, int64_t n) {
+void EngramTable::start(const int64_t *ids, int64_t n, int numa_node) {
   engram::current.reset();
   t0_ns_ = now_ns();
   job_ids_ = ids;
   job_n_ = n;
+  job_numa_node_ = numa_node >= 0 ? numa_node : current_cpu_numa_node();
   miss_ids_.clear();
   miss_pos_.clear();
   const int64_t rows = n * kEngramRowsPerToken;
@@ -528,7 +828,10 @@ void EngramTable::start(const int64_t *ids, int64_t n) {
     {
       std::lock_guard lock(engram::tables_mu);
       auto &entry = engram::tables[this];
-      if (!entry) entry = engram::make_step(mapped_rows_, util::env_is_one("XEN_ENGRAM_CPU_ASYNC"));
+      if (!entry) {
+        entry = engram::make_step(mapped_rows_, numa_dup_.active ? numa_rows_[1] : nullptr, numa_dup_.node0,
+                                  numa_dup_.node1, cpu_to_node_, util::env_is_one("XEN_ENGRAM_CPU_ASYNC"));
+      }
       step = entry;
     }
     step->begin(ids, static_cast<int>(n));
@@ -541,7 +844,7 @@ void EngramTable::start(const int64_t *ids, int64_t n) {
   reader_->start(miss_ids_.data(), miss_ids_.size(), miss_rows_.data());
 }
 
-void EngramTable::finish(uint16_t *e) {
+void EngramTable::finish(uint16_t *e, int numa_node) {
   if (!mapped_rows_) reader_->finish();
   const double ms = static_cast<double>(now_ns() - t0_ns_) * 1e-6;
   if (ms > opt_.slow_ms) {
@@ -550,6 +853,8 @@ void EngramTable::finish(uint16_t *e) {
                  static_cast<long long>(job_n_ * kEngramRowsPerToken), mapped_rows_ ? size_t{0} : miss_ids_.size(), ms,
                  static_cast<long long>(slow_));
   }
+  const int eff_node = numa_node >= 0 ? numa_node : (job_numa_node_ >= 0 ? job_numa_node_ : current_cpu_numa_node());
+  const uint8_t *local_rows = table_for_node(eff_node);
   // Hits first: a miss's cache insert below can take the slot of a hit of this job.
   const int64_t rows = job_n_ * kEngramRowsPerToken;
   std::vector<uint8_t> hit(static_cast<size_t>(rows), 1);
@@ -557,8 +862,8 @@ void EngramTable::finish(uint16_t *e) {
   for (int64_t i = 0; i < rows; ++i)
     if (hit[i]) engram_decode_row_bf16(cache_slot(job_ids_[i])->row, e + i * kEngramHeadDim);
   for (size_t k = 0; k < miss_ids_.size(); ++k) {
-    const uint8_t *row = mapped_rows_ ? (mapped_rows_ + static_cast<size_t>(miss_ids_[k]) * kEngramRowBytes)
-                                      : (miss_rows_.data() + k * kEngramRowBytes);
+    const uint8_t *row = local_rows ? (local_rows + static_cast<size_t>(miss_ids_[k]) * kEngramRowBytes)
+                                    : (miss_rows_.data() + k * kEngramRowBytes);
     engram_decode_row_bf16(row, e + miss_pos_[k] * kEngramHeadDim);
     if (Slot *s = cache_slot(miss_ids_[k])) {
       s->id = miss_ids_[k];
