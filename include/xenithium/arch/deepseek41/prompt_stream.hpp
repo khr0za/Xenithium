@@ -76,6 +76,7 @@ struct PrefillBatchLayout {
   int csa_rows = 0;
   int eng_rows = 0;
   size_t total_bytes = 0;
+  size_t csa_peak_bytes = 0;
   size_t qr_off = 0, win_off = 0, ya_off = 0;
   size_t yx_off = 0, yiq_off = 0;
   size_t idx_cnt_off = 0, idx_score_off = 0, idx_score_bytes = 0;
@@ -143,9 +144,53 @@ inline PrefillBatchLayout plan_prefill_batch(int csa_rows, int eng_rows, const P
     // Always reserve eng_emb so GPU IQ4_NL decode writes decoded BF16 rows into the slab.
     eng_peak = kv_end + prefill_align256(Re * static_cast<size_t>(sp.eng_emb) * 2u);
   }
+  L.csa_peak_bytes = csa_peak;
   L.total_bytes = std::max(csa_peak, eng_peak);
   if (L.csa_rows > 0 && L.total_bytes > L.idx_score_off) L.idx_score_bytes = L.total_bytes - L.idx_score_off;
   return L;
+}
+
+// Precomputed 4-row sorted CSA union & mask cache layout (reused across all layers sharing one index source).
+// On TP8 and PP2 Stage 0 with 1,024-row Engram enabled, [csa_peak_bytes .. total_bytes) leaves 24.37 MiB inside
+// the existing 112 MiB slab, holding the full 4,096-row union cache (10.00 MiB) with 0 B extra VRAM.
+struct CsaUnionLayout {
+  int q_group = 4;
+  int qgroups = 0;
+  int max_keys = 0;
+  size_t ids_off = 0;
+  size_t masks_off = 0;
+  size_t counts_off = 0;
+  size_t total_bytes = 0;
+};
+
+inline constexpr CsaUnionLayout plan_csa_union_cache(int rows, int top_k = 512, int q_group = 4) {
+  CsaUnionLayout U;
+  U.q_group = q_group;
+  if (rows <= 0 || top_k <= 0 || q_group <= 0) return U;
+  U.qgroups = (rows + q_group - 1) / q_group;
+  U.max_keys = q_group * top_k;
+  const size_t n_slots = static_cast<size_t>(U.qgroups) * static_cast<size_t>(U.max_keys);
+  U.ids_off = 0;
+  const size_t ids_end = prefill_align256(n_slots * sizeof(int32_t));
+  U.masks_off = ids_end;
+  const size_t masks_end = ids_end + prefill_align256(n_slots * sizeof(uint8_t));
+  U.counts_off = masks_end;
+  U.total_bytes = masks_end + prefill_align256(static_cast<size_t>(U.qgroups) * sizeof(int32_t));
+  return U;
+}
+
+// Balanced contiguous query-row shard for TP-sharded CSA index scoring (TP8 / TP4 / TP2).
+struct CsaIndexShard {
+  int r0 = 0;
+  int r1 = 0;
+  int count = 0;
+};
+
+inline constexpr CsaIndexShard csa_index_shard(int rows, int rank, int world) {
+  if (rows <= 0 || world <= 0 || rank < 0 || rank >= world) return {};
+  const int r0 = static_cast<int>((static_cast<int64_t>(rank) * rows) / world);
+  const int r1 = static_cast<int>((static_cast<int64_t>(rank + 1) * rows) / world);
+  return {r0, r1, r1 - r0};
 }
 
 // PP2 prompt pipeline microbatch sizing: 256 rows for prompts <= 2,048 tokens (cuts the 2-stage
