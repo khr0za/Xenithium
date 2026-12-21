@@ -1468,7 +1468,7 @@ int run_q4k_tp4(sycl::queue &q) {
       {T::q4_k, T::q4_k}, {T::q4_k, T::q6_k}, {T::q4_k, T::iq4_xs},
       {T::iq3_xxs, T::iq3_s}, {T::iq3_s, T::iq3_xxs}, {T::q6_k, T::mxfp4},
       {T::mxfp4, T::iq4_xs}, {T::iq4_xs, T::q4_k},
-      {T::q3_k, T::mxfp4}, {T::iq3_xxs, T::q3_k},
+      {T::q3_k, T::mxfp4}, {T::iq3_xxs, T::q3_k}, {T::mxfp4, T::mxfp4},
   };
   std::mt19937 rng(11);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1491,6 +1491,8 @@ int run_q4k_tp4(sycl::queue &q) {
       if (t == k::IqType::q4_k) p[2] = 0x1f, p[3] = static_cast<uint8_t>(0x1d | ((i & 1) << 7));
     }
   };
+  const auto streamed = [](T t) { return t == T::mxfp4 || t == T::q3_k || t == T::iq3_xxs || t == T::iq3_s; };
+  const bool defaults = !std::getenv("XEN_IQ_GU") && !std::getenv("XEN_IQ_DN") && !std::getenv("XEN_IQ_PREQ");
   for (const auto &[gu, dn] : formats) {
     k::MoeShape s;
     s.hidden = Hd, s.inter = Id, s.experts = 384, s.topk = kN, s.shared_inter = Id;
@@ -1571,6 +1573,37 @@ int run_q4k_tp4(sycl::queue &q) {
         q.wait();
         q.memcpy(one.data(), sc.partial, p_elems * 4).wait();
         for (size_t i = 0; i < p_elems; ++i) part[i] += one[i];
+        // Compare live entries before summing cards. The default 8-row
+        // launch uses grouped DPAS. Force the wide dp4a tiles and then
+        // quantize in the work-item, including the MXFP4 tail.
+        if (defaults && streamed(gu) && streamed(dn)) {
+          const size_t entries = static_cast<size_t>(kN) * kM;
+          std::vector<bf16> ref_h(entries * HW), got_h(entries * HW);
+          std::vector<float> got(entries * Hd);
+          q.memcpy(ref_h.data(), sc.h, ref_h.size() * sizeof(bf16)).wait();
+          for (bool pq : {true, false}) {
+            const k::IqConfig g_cfg = pq ? k::IqConfig{0, 0, 16} : k::IqConfig{};
+            const k::IqConfig d_cfg = pq ? k::IqConfig{5, 2, 8} : k::IqConfig{};
+            q.fill(sc.partial, -3.f, p_elems).wait();
+            q.fill(sc.h, bf16(-3.f), h_elems).wait();
+            if (!pq) setenv("XEN_IQ_PREQ", "0", 1);
+            k::moe_iq_gate_up(q, s, kM, rows, dx, w, sc, kN, g_cfg);
+            k::moe_iq_down(q, s, kM, rows, w, sc, kN, d_cfg);
+            if (!pq) unsetenv("XEN_IQ_PREQ");
+            q.wait_and_throw();
+            q.memcpy(got_h.data(), sc.h, got_h.size() * sizeof(bf16)).wait();
+            q.memcpy(got.data(), sc.partial, got.size() * sizeof(float)).wait();
+            for (int u = 0; u < kN - 1; ++u)
+              for (int r = 0; r < rows; ++r) {
+                if (!(rt.mask[u] >> r & 1u)) continue;
+                const size_t i = static_cast<size_t>(u) * kM + r;
+                CHECK(std::memcmp(ref_h.data() + i * HW, got_h.data() + i * HW, l.dn_k() * sizeof(bf16)) == 0,
+                      "%s gate_up bits differ card %d slot %d row %d/%d PQ=%d", type_name(gu), c, u, r, rows, pq);
+                CHECK(std::memcmp(one.data() + i * Hd, got.data() + i * Hd, Hd * sizeof(float)) == 0,
+                      "%s down bits differ card %d slot %d row %d/%d PQ=%d", type_name(dn), c, u, r, rows, pq);
+              }
+          }
+        }
       }
       double num = 0, den = 0;
       bool pool_ok = true;
