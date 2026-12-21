@@ -329,6 +329,36 @@ void tile_test(IqType t, int blocks) {
     rows16_avx2(t, weights.data(), stride, blocks, x, rows, result);
     CHECK(std::memcmp(expected, result, rows * sizeof(result[0])) == 0);
   }
+  if (k == 5120) {
+    // TP8 pool jobs can own only the first twelve columns of this tile.
+    for (int rows : {1, 4, 32}) {
+      std::memset(result, 0, sizeof result);
+      rows16_avx2(t, weights.data(), stride, blocks, x, rows, result, 12);
+      for (int r = 0; r < rows; ++r) {
+        CHECK(std::memcmp(expected[r], result[r], 12 * sizeof(float)) == 0);
+        for (int i = 12; i < 16; ++i) CHECK(std::bit_cast<uint32_t>(result[r][i]) == 0);
+      }
+    }
+  }
+  if (blocks == 2 || blocks == 3) {
+    const int cards = blocks == 2 ? 8 : 4;
+    const auto full = inputs;
+    for (int card = 0; card < cards; ++card) {
+      const int first = card * (8 / cards), end = first + 72 / cards;
+      for (int r = 0; r < 32; ++r) {
+        auto *p = inputs.data() + r * k;
+        std::fill_n(p, k, uint16_t{0});
+        std::copy_n(full.data() + r * k + first * 32, (end - first) * 32, p + first * 32);
+      }
+      for (int r = 0; r < 32; ++r)
+        for (int i = 0; i < 16; ++i)
+          expected[r][i] = reference(t, weights.data() + i * stride, x[r], blocks);
+      for (int rows = 1; rows <= 32; ++rows) {
+        rows16_avx2(t, weights.data(), stride, blocks, x, rows, result, 16, {first, end});
+        CHECK(std::memcmp(expected, result, rows * sizeof(result[0])) == 0);
+      }
+    }
+  }
 }
 
 }  // namespace

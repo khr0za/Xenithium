@@ -6,10 +6,11 @@
 // same bits as the GGUF in place; y (both cards summed) is within NMSE 1e-4 of moe_iq_ref. The pool (2 cards) gives the
 // direct calls' bits. Inputs: XEN_MOE_IN (raw fp32 [rows][5120]) if set, else heavy-tailed random rows. GGUF: the
 // folder $XEN_DS_GGUF (xen_test_gguf::ds_files()). Skips (exit 0) when the GGUF is absent. First, with no GGUF: the
-// 4-card split (TP4) on synthetic experts (tp4_synthetic), and Q4_K_M's types on 4 cards against gguf_dequant_row's
-// weights (tp4_q4k).
+// 8-card AVX2 mailbox on mixed native formats (tp8_avx2), the 4-card split on synthetic experts (tp4_synthetic),
+// and Q4_K_M's types on 4 cards against gguf_dequant_row's weights (tp4_q4k).
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -70,7 +71,7 @@ struct Expert {
     const size_t rb = static_cast<size_t>(l.gu_row_bytes()), bb = static_cast<size_t>(k::iq_block_bytes(l.dn));
     v.gate = gate.data() + static_cast<size_t>(c) * l.inter_c() * rb;
     v.up = up.data() + static_cast<size_t>(c) * l.inter_c() * rb;
-    v.down = down.data() + static_cast<size_t>(l.dn_first(c)) * bb;
+    v.down = down.data() + l.dn_byte_offset(c);
     v.dn_stride = static_cast<uint32_t>(I / 256 * bb);
     return v;
   }
@@ -158,7 +159,7 @@ k::IqExpertView fake_resolve(void *ctx, uint64_t hd, int card) {
 }
 uint64_t handle(int m, int e) { return 0x8000000000000000ull | (uint64_t(m) << 32) | uint32_t(e); }
 
-// A whole expert of random codes (no GGUF). Every super-block's fp16 scale is 0.01 (0x211f): random scale bits give inf.
+// A whole expert of random codes (no GGUF). MXFP4 uses E8M0 bytes 119..122. Each fp16 scale is 0.01 (0x211f).
 // iq2_xxs / iq2_xs / q4_k keep it in bytes 0-1, iq1_m in the top nibbles of the 4 uint16 at byte 48, q6_k in bytes 208-209.
 // q4_k's dmin (bytes 2-3) is 0.005 (0x1d1f), negative in every second block.
 Expert synthetic(int cards, k::IqType gu, k::IqType dn, uint32_t seed) {
@@ -171,7 +172,11 @@ Expert synthetic(int cards, k::IqType gu, k::IqType dn, uint32_t seed) {
     for (uint8_t &v : b) v = static_cast<uint8_t>(rng());
     for (size_t i = 0; i < blocks; ++i) {
       uint8_t *p = b.data() + i * bb;
-      if (t == k::IqType::iq1_m) {
+      if (t == k::IqType::mxfp4) {
+        for (int q = 0; q < 8; ++q) p[17 * q] = static_cast<uint8_t>(119 + (i + q) % 4);
+      } else if (t == k::IqType::q3_k) {
+        p[108] = 0x1f, p[109] = 0x21;
+      } else if (t == k::IqType::iq1_m) {
         const uint8_t nib[4] = {0xf, 0x1, 0x1, 0x2};
         for (int n = 0; n < 4; ++n) p[48 + 2 * n + 1] = static_cast<uint8_t>((p[48 + 2 * n + 1] & 0x0f) | (nib[n] << 4));
       } else if (t == k::IqType::q6_k) {
@@ -186,6 +191,69 @@ Expert synthetic(int cards, k::IqType gu, k::IqType dn, uint32_t seed) {
   fill(x.up, gu, static_cast<size_t>(I) * (H / 256));
   fill(x.down, dn, static_cast<size_t>(H) * (I / 256));
   return x;
+}
+
+// The last TP8 card starts 224 values into an IQ3/Q3_K down window. MXFP4 instead
+// reads exactly nine native blocks at byte 1071 of every 1224-byte GGUF row.
+void tp8_avx2() {
+  const auto isa = k::moe_cpu_detect("avx2");
+  if (isa != k::MoeCpuIsa::avx2) {
+    std::puts("[SKIP] TP8 mailbox requires AVX2 and FMA");
+    return;
+  }
+  constexpr int card = 7, n = 4;
+  constexpr float clamp = 10.f;
+  const k::IqType types[n] = {k::IqType::mxfp4, k::IqType::q3_k, k::IqType::iq3_xxs, k::IqType::iq3_s};
+  const auto xin = inputs(4);
+  std::vector<uint16_t> xb(32 * H, 0);
+  for (size_t i = 0; i < xin.size(); ++i) xb[i] = f2bf(xin[i]);
+  std::vector<Expert> xs;
+  k::IqBlobLayout lays[n];
+  uint64_t hd[n];
+  std::vector<float> want[n];
+  for (int e = 0; e < n; ++e) {
+    xs.push_back(synthetic(8, types[e], types[e], 300 + e));
+    const Expert &x = xs.back();
+    lays[e] = x.l;
+    hd[e] = handle(e, e);
+    const auto v = x.gguf(card);
+    CHECK(e == 0 ? x.l.dn_nb() == 9 && v.down == x.down.data() + 1071 && v.dn_stride == 1224
+                 : x.l.h_off(card) == 224 && x.l.dn_nb() == 2, "TP8 expert %d has the wrong down window", e);
+    std::vector<uint16_t> hs, hv;
+    std::vector<float> yv;
+    run_card(k::MoeCpuIsa::none, x.l, v, card, clamp, xb, 0xfu, hs, want[e]);
+    const auto blob = x.blob(card);
+    run_card(isa, x.l, k::iq_view(x.l, blob.data()), card, clamp, xb, 0xfu, hv, yv);
+    CHECK(hv == hs && std::memcmp(yv.data(), want[e].data(), yv.size() * sizeof(float)) == 0,
+          "TP8 expert %d AVX2 card blob differs from scalar GGUF", e);
+  }
+  FakeStore fs{&xs};
+  k::MoeCpuShape s;
+  s.hidden = H, s.inter_c = I / 8, s.card = card, s.cards = 8;
+  s.iq = lays, s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+  k::MoeCpuOptions o;
+  o.isa = isa, o.threads = 8;
+  o.spin_us = 0;  // exercise the helper sleep/wake path between requests
+  alignas(64) k::MoeCpuMail mail{};
+  std::vector<float> y(n * 32 * H), expected(y.size());
+  k::MoeCpuPool pool(s, o, &mail, xb.data(), y.data());
+  auto check = [&](int first, int count, int rows, const uint32_t *masks) {
+    // Any write to a masked row or an inactive expert must fail the comparison.
+    std::fill(y.begin(), y.end(), -777.f);
+    expected = y;
+    for (int e = 0; e < count; ++e)
+      for (int r = 0; r < rows; ++r)
+        if (masks[e] & (1u << r))
+          std::memcpy(expected.data() + (e * 32 + r) * H, want[first + e].data() + r * H, H * sizeof(float));
+    pool.run_once(count, rows, masks, hd + first);
+    CHECK(std::memcmp(y.data(), expected.data(), y.size() * sizeof(float)) == 0,
+          "TP8 AVX2 mailbox differs from scalar at first %d, experts %d, rows %d", first, count, rows);
+  };
+  const uint32_t masks[n] = {1u, 0xau, 0xdu, 0xfu};
+  for (int e = 0; e < n; ++e) check(e, 1, 1, masks);
+  check(0, n, 4, masks);
+  check(1, 3, 4, masks + 1);
+  CHECK(pool.experts() == 11 && pool.row_picks() == 23, "TP8 mailbox expert or row count differs");
 }
 
 // 4 cards (TP4) on synthetic experts of DeepSeek's type pairs: a card has 576 inner columns, inside 3 whole super-blocks
@@ -390,12 +458,13 @@ void tp4_q4k(k::MoeCpuIsa simd) {
 }  // namespace
 
 int main() {
+  tp8_avx2();
   tp4_synthetic(k::moe_cpu_detect("avx512"));
   tp4_q4k(k::moe_cpu_detect("avx512"));
   struct stat st;
   const auto files = xen_test_gguf::ds_files();
   if (stat(files[0].c_str(), &st) != 0) {
-    std::printf("[SKIP] no GGUF at %s (set XEN_DS_GGUF to the DeepSeek-V4.1-Flash GGUF folder; the 4-card synthetic part: %d checks, %d failures)\n",
+    std::printf("[SKIP] no GGUF at %s (set XEN_DS_GGUF to the DeepSeek-V4.1-Flash GGUF folder; synthetic part: %d checks, %d failures)\n",
                 files[0].c_str(), g_checks, g_failures);
     return g_failures ? 1 : 0;
   }
