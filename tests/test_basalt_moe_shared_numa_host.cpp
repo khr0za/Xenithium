@@ -656,62 +656,82 @@ void test_engram_numa_duplication() {
   expect(out_w0 == out_c && out_w1 == out_c && warm.table_for_rank(0, 8) != nullptr && warm.table_for_rank(7, 8) != nullptr,
          "EngramTable gather(node=0/1) and table_for_rank(0..7) match cold reads bit-for-bit");
 
-  // 4e. Verify TableStep routes Socket 1 workers to mapped_node1 and writes both kv and kv_node1.
+  // 4e. Verify TableStep routes Socket 1 workers to mapped_node1 and writes both kv and kv_node1 across all 4 Engram formats.
   if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
     constexpr int cols = 64, dim = eg::width, R = 4;
-    std::vector<uint8_t> replica0 = raw, replica1 = raw;
-    // Map every CPU id to node 1 so every EPYC worker exercises the Socket 1 replica path!
-    std::vector<int> fake_cpu_to_node(512, 1);
-    // Corrupt replica0 intentionally while keeping replica1 valid -> proves workers read replica1!
-    std::fill(replica0.begin(), replica0.end(), uint8_t{0});
-    auto step = eg::make_step(replica0.data(), replica1.data(), 0, 1, fake_cpu_to_node, true);
-
-    struct DualOut final : eg::Buffers {
-      float data0[eg::max_rows * cols]{};
-      float data1[eg::max_rows * cols]{};
-      std::atomic<int> done{0};
-      DualOut() {
-        kv = data0;
-        kv_node1 = data1;
-      }
-      void reset() override { done = 0; }
-      void publish(int rows) override {
-        done = rows;
-        done.notify_one();
-      }
-    };
-    auto out = std::make_unique<DualOut>();
-    DualOut *raw_out = out.get();
-    step->buffers = std::move(out);
-
     std::vector<int8_t> codes(cols * dim), packed(codes.size());
     for (auto &v : codes) v = static_cast<int8_t>(int(rng() % 31) - 15);
     k::pack_dense_i8(codes.data(), cols, dim, packed.data());
     std::vector<float> scale(cols);
     for (int c = 0; c < cols; ++c) scale[c] = (1 + c % 5) / 512.f;
 
-    step->begin(ids.data(), R);
-    step->bind(packed.data(), scale.data(), cols);
-    raw_out->done.wait(0);
-
-    // Compute expected fp64 projection from replica1.
-    std::vector<float> x(R * dim);
-    for (int r = 0; r < R; ++r) {
-      for (int c = 0; c < ds::kEngramCols; ++c) {
-        const int64_t id = ids[r * ds::kEngramRowsPerToken + ds::kEngramCols + c];
-        float f[ds::kEngramHeadDim];
-        ds::engram_decode_row_f32(replica1.data() + id * ds::kEngramRowBytes, f);
-        for (int h = 0; h < ds::kEngramHeadDim; ++h) x[r * dim + c * ds::kEngramHeadDim + h] = bf16_round(f[h]);
+    // Map every CPU id to node 1 so every EPYC worker exercises the Socket 1 replica path!
+    std::vector<int> fake_cpu_to_node(512, 1);
+    for (const ds::EngramFormat fmt : {ds::EngramFormat::iq4_nl, ds::EngramFormat::q6_k, ds::EngramFormat::q8_0, ds::EngramFormat::mxfp8}) {
+      const size_t rb = ds::engram_row_bytes(fmt);
+      std::vector<uint8_t> replica1(static_cast<size_t>(kRows) * rb);
+      for (size_t i = 0; i < replica1.size(); ++i) replica1[i] = static_cast<uint8_t>(rng());
+      for (int64_t r = 0; r < kRows; ++r) {
+        uint8_t *rowp = replica1.data() + static_cast<size_t>(r) * rb;
+        if (fmt == ds::EngramFormat::iq4_nl) {
+          for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) rowp[18 * b] = 0, rowp[18 * b + 1] = 0x38;  // d = 0.5
+        } else if (fmt == ds::EngramFormat::q6_k) {
+          rowp[208] = 0, rowp[209] = 0x30;  // d = 0.125
+        } else if (fmt == ds::EngramFormat::q8_0) {
+          for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) rowp[34 * b] = 0, rowp[34 * b + 1] = 0x30;
+        } else if (fmt == ds::EngramFormat::mxfp8) {
+          for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) {
+            rowp[33 * b] = 123u;  // 2^-4 = 0.0625
+            for (int j = 0; j < 32; ++j)
+              if ((rowp[33 * b + 1 + j] & 0x7fu) == 0x7fu) rowp[33 * b + 1 + j] ^= 1u;
+          }
+        }
       }
+      // Corrupt replica0 intentionally while keeping replica1 valid -> proves workers read replica1!
+      std::vector<uint8_t> replica0(replica1.size(), uint8_t{0});
+      auto step = eg::make_step(replica0.data(), replica1.data(), 0, 1, fake_cpu_to_node, true, static_cast<uint8_t>(fmt));
+
+      struct DualOut final : eg::Buffers {
+        float data0[eg::max_rows * cols]{};
+        float data1[eg::max_rows * cols]{};
+        std::atomic<int> done{0};
+        DualOut() {
+          kv = data0;
+          kv_node1 = data1;
+        }
+        void reset() override { done = 0; }
+        void publish(int rows) override {
+          done = rows;
+          done.notify_one();
+        }
+      };
+      auto out = std::make_unique<DualOut>();
+      DualOut *raw_out = out.get();
+      step->buffers = std::move(out);
+
+      step->begin(ids.data(), R);
+      step->bind(packed.data(), scale.data(), cols);
+      raw_out->done.wait(0);
+
+      // Compute expected fp64 projection from replica1.
+      std::vector<float> x(R * dim);
+      for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < ds::kEngramCols; ++c) {
+          const int64_t id = ids[r * ds::kEngramRowsPerToken + ds::kEngramCols + c];
+          float f[ds::kEngramHeadDim];
+          ds::engram_decode_row_f32(fmt, replica1.data() + static_cast<size_t>(id) * rb, f);
+          for (int h = 0; h < ds::kEngramHeadDim; ++h) x[r * dim + c * ds::kEngramHeadDim + h] = bf16_round(f[h]);
+        }
+      }
+      std::vector<double> ref(R * cols);
+      k::dense_ref_i8(x.data(), codes.data(), scale.data(), R, cols, dim, ref.data());
+      bool dual_ok = step->numa_dup && raw_out->done == R;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        dual_ok &= (raw_out->data0[i] == static_cast<float>(ref[i]));
+        dual_ok &= (raw_out->data1[i] == static_cast<float>(ref[i]));
+      }
+      expect(dual_ok, std::string("TableStep Socket 1 replica async projection bit-exact for ") + ds::engram_format_name(fmt));
     }
-    std::vector<double> ref(R * cols);
-    k::dense_ref_i8(x.data(), codes.data(), scale.data(), R, cols, dim, ref.data());
-    bool dual_ok = step->numa_dup && raw_out->done == R;
-    for (size_t i = 0; i < ref.size(); ++i) {
-      dual_ok &= (raw_out->data0[i] == static_cast<float>(ref[i]));
-      dual_ok &= (raw_out->data1[i] == static_cast<float>(ref[i]));
-    }
-    expect(dual_ok, "TableStep Socket 1 workers read Socket 1 replica and populate both kv and kv_node1 bit-exactly");
   }
 }
 

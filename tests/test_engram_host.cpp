@@ -8,12 +8,16 @@
 //   XEN_DS_GOLDEN   llama.cpp dump folder with INDEX.json, all stages (optional)
 //   XEN_DS_GOLDEN_IDS  llama.cpp dump folder with ids and rows only, e.g. 4 texts x ~200 tokens (optional)
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -207,6 +211,312 @@ void test_prewarm() {
          "prewarmed Engram gather matches non-prewarmed bit-for-bit with zero drive reads");
 }
 
+void write_synthetic_engram_row(ds::EngramFormat fmt, uint8_t *dst, int64_t seed) {
+  std::mt19937 rng(static_cast<uint32_t>(seed * 2654435761u + static_cast<int>(fmt) * 97u + 13u));
+  const size_t rb = ds::engram_row_bytes(fmt);
+  for (size_t i = 0; i < rb; ++i) dst[i] = static_cast<uint8_t>(rng() & 0xffu);
+  if (fmt == ds::EngramFormat::iq4_nl) {
+    for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) {
+      const uint16_t dh = static_cast<uint16_t>(((b ^ seed) & 1 ? 0x8000u : 0x0000u) | (0x2c00u + (rng() & 0x0fffu)));
+      std::memcpy(dst + b * 18, &dh, 2);
+    }
+  } else if (fmt == ds::EngramFormat::q6_k) {
+    const uint16_t dh = static_cast<uint16_t>((seed & 1 ? 0x8000u : 0x0000u) | (0x2400u + (rng() & 0x0fffu)));
+    std::memcpy(dst + 208, &dh, 2);
+  } else if (fmt == ds::EngramFormat::q8_0) {
+    for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) {
+      const uint16_t dh = static_cast<uint16_t>(((b ^ seed) & 1 ? 0x8000u : 0x0000u) | (0x2400u + (rng() & 0x0fffu)));
+      std::memcpy(dst + b * 34, &dh, 2);
+    }
+  } else if (fmt == ds::EngramFormat::mxfp8) {
+    for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) {
+      dst[b * 33] = static_cast<uint8_t>(118u + ((seed + b * 3) % 18u));  // E8M0 finite normal scale
+      for (int j = 0; j < 32; ++j) {
+        uint8_t q = dst[b * 33 + 1 + j];
+        if ((q & 0x7fu) == 0x7fu) q ^= 1u;  // keep finite for general rows; NaN tested separately
+        dst[b * 33 + 1 + j] = q;
+      }
+    }
+  }
+}
+
+void write_minimal_engram_gguf(const std::string &path, uint32_t ggml_type_id, int64_t rows, const std::vector<uint8_t> &payload) {
+  std::ofstream f(path, std::ios::binary);
+  auto put = [&](auto v) { f.write(reinterpret_cast<const char *>(&v), sizeof(v)); };
+  auto put_str = [&](const std::string &s) {
+    put(static_cast<uint64_t>(s.size()));
+    f.write(s.data(), static_cast<std::streamsize>(s.size()));
+  };
+  put(uint32_t{0x46554747u});  // "GGUF"
+  put(uint32_t{3u});           // version 3
+  put(uint64_t{1u});           // n_tensors
+  put(uint64_t{3u});           // n_kv
+  // KV 0: general.alignment = 32 (UINT32 = 4)
+  put_str("general.alignment");
+  put(uint32_t{4u});
+  put(uint32_t{32u});
+  // KV 1: string metadata (STRING = 8)
+  put_str("general.name");
+  put(uint32_t{8u});
+  put_str("synthetic-engram");
+  // KV 2: array metadata (ARRAY = 9 of INT32 = 5)
+  put_str("deepseek41.ple.layers");
+  put(uint32_t{9u});
+  put(uint32_t{5u});
+  put(uint64_t{2u});
+  put(int32_t{1});
+  put(int32_t{14});
+  // Tensor 0: per_layer_token_embd.weight [256, rows]
+  put_str("per_layer_token_embd.weight");
+  put(uint32_t{2u});
+  put(uint64_t{ds::kEngramHeadDim});
+  put(static_cast<uint64_t>(rows));
+  put(ggml_type_id);
+  put(uint64_t{0u});
+  const uint64_t pos = static_cast<uint64_t>(f.tellp());
+  const uint64_t pad = ((pos + 31u) & ~uint64_t{31u}) - pos;
+  for (uint64_t i = 0; i < pad; ++i) put(uint8_t{0u});
+  f.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+  f.flush();
+}
+
+void test_multiformat_decoders() {
+  // Format metadata helpers.
+  expect(ds::engram_row_bytes(ds::EngramFormat::iq4_nl) == 144 && ds::engram_row_bytes(ds::EngramFormat::q6_k) == 210 &&
+             ds::engram_row_bytes(ds::EngramFormat::mxfp8) == 264 && ds::engram_row_bytes(ds::EngramFormat::q8_0) == 272 &&
+             ds::engram_format_from_ggml_id(20u) == ds::EngramFormat::iq4_nl &&
+             ds::engram_format_from_ggml_id(14u) == ds::EngramFormat::q6_k &&
+             ds::engram_format_from_ggml_id(8u) == ds::EngramFormat::q8_0 &&
+             ds::engram_format_from_ggml_id(43u) == ds::EngramFormat::mxfp8 &&
+             !ds::engram_format_from_ggml_id(99u).has_value() &&
+             ds::engram_format_from_row_bytes(210) == ds::EngramFormat::q6_k &&
+             ds::engram_format_from_row_bytes(264) == ds::EngramFormat::mxfp8 &&
+             ds::engram_format_from_row_bytes(272) == ds::EngramFormat::q8_0 &&
+             ds::engram_format_from_name("MXFP8") == ds::EngramFormat::mxfp8 &&
+             ds::engram_format_from_name("Q6_K") == ds::EngramFormat::q6_k &&
+             ds::engram_format_from_name("q8_0") == ds::EngramFormat::q8_0,
+         "EngramFormat row_bytes, ggml_type id, and name helpers cover IQ4_NL/Q6_K/Q8_0/MXFP8");
+
+  // Q6_K CPU reference decode check (16 rows, boundary values and negative scales).
+  {
+    int bad = 0;
+    for (int r = 0; r < 16; ++r) {
+      std::array<uint8_t, ds::kEngramQ6kRowBytes> raw{};
+      write_synthetic_engram_row(ds::EngramFormat::q6_k, raw.data(), r + 1);
+      if (r == 0) {
+        std::fill(raw.begin(), raw.begin() + 128, uint8_t{0xff});  // max nibbles -> 63 - 32 = +31
+        std::fill(raw.begin() + 128, raw.begin() + 192, uint8_t{0xff});
+        raw[0] = 0x00, raw[128] = 0x00;                            // min value -> 0 - 32 = -32
+        raw[192] = static_cast<uint8_t>(int8_t{-128});
+        raw[193] = static_cast<uint8_t>(int8_t{127});
+      }
+      float got_f[ds::kEngramHeadDim]{}, ref_f[ds::kEngramHeadDim]{};
+      uint16_t got_b[ds::kEngramHeadDim]{};
+      ds::engram_decode_row_f32(ds::EngramFormat::q6_k, raw.data(), got_f);
+      ds::engram_decode_row_bf16(ds::EngramFormat::q6_k, raw.data(), got_b);
+      _Float16 dh;
+      std::memcpy(&dh, raw.data() + 208, 2);
+      const float d = static_cast<float>(dh);
+      const auto *sc = reinterpret_cast<const int8_t *>(raw.data() + 192);
+      for (int n = 0; n < 2; ++n) {
+        const uint8_t *ql = raw.data() + n * 64;
+        const uint8_t *qh = raw.data() + 128 + n * 32;
+        const int8_t *sn = sc + n * 8;
+        for (int l = 0; l < 32; ++l) {
+          const int is = l / 16;
+          const int q1 = static_cast<int>((ql[l] & 0xf) | (((qh[l] >> 0) & 3) << 4)) - 32;
+          const int q2 = static_cast<int>((ql[l + 32] & 0xf) | (((qh[l] >> 2) & 3) << 4)) - 32;
+          const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+          const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+          ref_f[n * 128 + l + 0] = d * sn[is + 0] * q1;
+          ref_f[n * 128 + l + 32] = d * sn[is + 2] * q2;
+          ref_f[n * 128 + l + 64] = d * sn[is + 4] * q3;
+          ref_f[n * 128 + l + 96] = d * sn[is + 6] * q4;
+        }
+      }
+      for (int i = 0; i < ds::kEngramHeadDim; ++i) {
+        bad += (std::memcmp(&got_f[i], &ref_f[i], 4) != 0);
+        bad += (got_b[i] != bf16_rne(ref_f[i]));
+      }
+    }
+    expect(bad == 0, "Q6_K Engram row decode f32/bf16 matches GGML reference bit-for-bit (16 rows)");
+  }
+
+  // Q8_0 CPU reference decode check (16 rows).
+  {
+    int bad = 0;
+    for (int r = 0; r < 16; ++r) {
+      std::array<uint8_t, ds::kEngramQ8_0RowBytes> raw{};
+      write_synthetic_engram_row(ds::EngramFormat::q8_0, raw.data(), r + 101);
+      if (r == 0) {
+        raw[2] = static_cast<uint8_t>(int8_t{-128});
+        raw[3] = static_cast<uint8_t>(int8_t{127});
+      }
+      float got_f[ds::kEngramHeadDim]{};
+      uint16_t got_b[ds::kEngramHeadDim]{};
+      ds::engram_decode_row_f32(ds::EngramFormat::q8_0, raw.data(), got_f);
+      ds::engram_decode_row_bf16(ds::EngramFormat::q8_0, raw.data(), got_b);
+      for (int b = 0; b < ds::kEngramHeadDim / 32; ++b) {
+        _Float16 dh;
+        std::memcpy(&dh, raw.data() + b * 34, 2);
+        const float d = static_cast<float>(dh);
+        const auto *qs = reinterpret_cast<const int8_t *>(raw.data() + b * 34 + 2);
+        for (int j = 0; j < 32; ++j) {
+          const float want = static_cast<float>(qs[j]) * d;
+          bad += (std::memcmp(&got_f[b * 32 + j], &want, 4) != 0);
+          bad += (got_b[b * 32 + j] != bf16_rne(want));
+        }
+      }
+    }
+    expect(bad == 0, "Q8_0 Engram row decode f32/bf16 matches GGML reference bit-for-bit (16 rows)");
+  }
+
+  // MXFP8 CPU reference decode check: exhaustive all 256 FP8 E4M3FN codes + E8M0 edge scales (0, 1, 127, 254, 255).
+  {
+    int bad = 0;
+    auto fp8_ref = [](uint8_t q) -> float {
+      const float sgn = (q & 0x80u) ? -1.0f : 1.0f;
+      const int exp = (q >> 3) & 0xF;
+      const int man = q & 0x7;
+      if (exp == 0) return sgn * std::ldexp(static_cast<float>(man), -9);
+      if (exp == 15 && man == 7) return std::copysign(std::nanf(""), sgn);
+      return sgn * std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+    };
+    std::array<uint8_t, ds::kEngramMxfp8RowBytes> raw{};
+    for (int b = 0; b < 8; ++b) {
+      raw[b * 33] = 127u;  // scale = 2^0 = 1.0
+      for (int j = 0; j < 32; ++j) raw[b * 33 + 1 + j] = static_cast<uint8_t>(b * 32 + j);
+    }
+    float got_f[ds::kEngramHeadDim]{};
+    uint16_t got_b[ds::kEngramHeadDim]{};
+    ds::engram_decode_row_f32(ds::EngramFormat::mxfp8, raw.data(), got_f);
+    ds::engram_decode_row_bf16(ds::EngramFormat::mxfp8, raw.data(), got_b);
+    for (int q = 0; q < 256; ++q) {
+      if ((q & 0x7f) == 0x7f) {
+        bad += (!std::isnan(got_f[q]) || (got_b[q] & 0x7fffu) <= 0x7f80u);
+      } else {
+        const float want = fp8_ref(static_cast<uint8_t>(q));
+        bad += (std::memcmp(&got_f[q], &want, 4) != 0);
+        bad += (got_b[q] != bf16_rne(want));
+      }
+    }
+    // Check E8M0 edge exponents: e=0 (2^-127), e=1 (2^-126), e=126 (0.5), e=128 (2.0), e=254 (2^127), e=255 (NaN).
+    const uint8_t edge_e[8] = {0u, 1u, 120u, 126u, 127u, 128u, 254u, 255u};
+    for (int b = 0; b < 8; ++b) {
+      raw[b * 33] = edge_e[b];
+      for (int j = 0; j < 32; ++j) raw[b * 33 + 1 + j] = static_cast<uint8_t>(0x38u);  // FP8 +1.0
+    }
+    ds::engram_decode_row_f32(ds::EngramFormat::mxfp8, raw.data(), got_f);
+    ds::engram_decode_row_bf16(ds::EngramFormat::mxfp8, raw.data(), got_b);
+    for (int b = 0; b < 8; ++b) {
+      const float v = got_f[b * 32];
+      if (edge_e[b] == 255u) {
+        bad += (!std::isnan(v) || (got_b[b * 32] & 0x7fffu) <= 0x7f80u);
+      } else {
+        const float want = std::ldexp(1.0f, static_cast<int>(edge_e[b]) - 127);
+        bad += (std::memcmp(&v, &want, 4) != 0);
+      }
+    }
+    expect(bad == 0, "MXFP8 Engram row decode matches OCP E8M0 + E4M3FN bit-for-bit across all 256 codes and edge scales");
+  }
+}
+
+void test_multiformat_table_and_override() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("xen-engram-fmt-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir / "native");
+
+  constexpr int64_t kRows = 96;
+  // Write minimal config.json + engram_token_map.bin for EngramIds::from_config.
+  {
+    std::vector<int32_t> tmap(16);
+    for (int i = 0; i < 16; ++i) tmap[i] = i;
+    std::ofstream tm(dir / "engram_token_map.bin", std::ios::binary);
+    tm.write(reinterpret_cast<const char *>(tmap.data()), static_cast<std::streamsize>(tmap.size() * sizeof(int32_t)));
+    std::ostringstream cfg;
+    cfg << "{\"engram_layers\":[1,14],\"engram_ngram\":4,\"engram_heads\":8,\"engram_dim\":256,"
+        << "\"engram_pad_id\":2,\"engram_token_map\":\"engram_token_map.bin\","
+        << "\"engram_multipliers\":[3,5,7,11,13,17,19,23],\"engram_head_offsets\":[";
+    for (int i = 0; i < ds::kEngramRowsPerToken; ++i) cfg << (i ? "," : "") << (i * 2);
+    cfg << "],\"engram_head_sizes\":[";
+    for (int i = 0; i < ds::kEngramRowsPerToken; ++i) cfg << (i ? "," : "") << 2;
+    cfg << "]}";
+    std::ofstream cf(dir / "config.json");
+    cf << cfg.str();
+  }
+
+  // Test non-page-aligned (192 B) prewarm + cold + cache across all 4 formats AND GGUF v3 inspect.
+  struct Case {
+    ds::EngramFormat fmt;
+    uint32_t ggml_id;
+    const char *fname;
+  };
+  const Case cases[] = {
+      {ds::EngramFormat::iq4_nl, 20u, "shard-iq4nl.gguf"},
+      {ds::EngramFormat::q6_k, 14u, "shard-q6k.gguf"},
+      {ds::EngramFormat::q8_0, 8u, "shard-q80.gguf"},
+      {ds::EngramFormat::mxfp8, 43u, "shard-mxfp8.gguf_file"},
+  };
+  std::vector<int64_t> ids(4 * ds::kEngramRowsPerToken);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int64_t>((i * 17 + 5) % kRows);
+
+  std::vector<uint8_t> q6k_payload, mxfp8_payload;
+  for (const auto &cs : cases) {
+    const size_t rb = ds::engram_row_bytes(cs.fmt);
+    std::vector<uint8_t> payload(static_cast<size_t>(kRows) * rb);
+    for (int64_t r = 0; r < kRows; ++r) write_synthetic_engram_row(cs.fmt, payload.data() + static_cast<size_t>(r) * rb, r + 300);
+    if (cs.fmt == ds::EngramFormat::q6_k) q6k_payload = payload;
+    if (cs.fmt == ds::EngramFormat::mxfp8) mxfp8_payload = payload;
+    const std::string gpath = (dir / cs.fname).string();
+    write_minimal_engram_gguf(gpath, cs.ggml_id, kRows, payload);
+
+    const ds::EngramShardInfo info = ds::engram_inspect_gguf_file(gpath);
+    expect(info.format == cs.fmt && info.rows == kRows && info.row_bytes() == rb && info.offset % 32 == 0,
+           std::string("engram_inspect_gguf_file parses ") + ds::engram_format_name(cs.fmt) + " (ggml_type " + std::to_string(cs.ggml_id) + ")");
+
+    ds::EngramTable warm(ds::EngramIds{}, gpath, info.offset, kRows, {false, 0, 1000.0, 1, 0}, cs.fmt);
+    ds::EngramTable cold(ds::EngramIds{}, gpath, info.offset, kRows, {false, 1u << 16, 1000.0, 0, 0}, cs.fmt);
+    std::vector<uint16_t> out_w(ids.size() * ds::kEngramHeadDim), out_c(out_w.size()), out_c2(out_w.size()), want(out_w.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      ds::engram_decode_row_bf16(cs.fmt, payload.data() + static_cast<size_t>(ids[i]) * rb, want.data() + i * ds::kEngramHeadDim);
+    warm.gather(ids.data(), 4, out_w.data());
+    cold.gather(ids.data(), 4, out_c.data());
+    cold.gather(ids.data(), 4, out_c2.data());
+    expect(warm.format() == cs.fmt && warm.row_bytes() == rb && out_w == want && out_c == want && out_c2 == want && cold.cache_hits() > 0,
+           std::string("EngramTable prewarm + cold + cache parity for ") + ds::engram_format_name(cs.fmt));
+  }
+
+  // Test EngramTable::open_for_pack: first reads Q6_K from XIQ.json, then standalone MXFP8 file overrides it cleanly.
+  {
+    std::ofstream xf(dir / "native/XIQ.json");
+    xf << "{\"engram\":{\"file\":\"shard-q6k.gguf\",\"offset\":0,\"row_bytes\":210}}";
+    xf.close();
+    expect(ds::engram_find_override(dir.string()).empty(), "engram_find_override returns empty when no standalone override exists");
+    auto tab_q6 = ds::EngramTable::open_for_pack(dir.string(), {false, 0, 1000.0, 0, 0});
+    std::vector<uint16_t> got_q6(ids.size() * ds::kEngramHeadDim), want_q6(got_q6.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      ds::engram_decode_row_bf16(ds::EngramFormat::q6_k, q6k_payload.data() + static_cast<size_t>(ids[i]) * ds::kEngramQ6kRowBytes,
+                                 want_q6.data() + i * ds::kEngramHeadDim);
+    tab_q6->gather(ids.data(), 4, got_q6.data());
+    expect(tab_q6->format() == ds::EngramFormat::q6_k && got_q6 == want_q6,
+           "EngramTable::open_for_pack loads Q6_K from XIQ.json engram.file");
+
+    const std::string ov_path = (dir / "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file").string();
+    write_minimal_engram_gguf(ov_path, ds::kGgmlTypeMxfp8, kRows, mxfp8_payload);
+    expect(ds::engram_find_override(dir.string()) == ov_path, "engram_find_override finds standalone engram-MXFP8.gguf_file");
+    auto tab_mx = ds::EngramTable::open_for_pack(dir.string(), {false, 0, 1000.0, 0, 0});
+    std::vector<uint16_t> got_mx(ids.size() * ds::kEngramHeadDim), want_mx(got_mx.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      ds::engram_decode_row_bf16(ds::EngramFormat::mxfp8, mxfp8_payload.data() + static_cast<size_t>(ids[i]) * ds::kEngramMxfp8RowBytes,
+                                 want_mx.data() + i * ds::kEngramHeadDim);
+    tab_mx->gather(ids.data(), 4, got_mx.data());
+    expect(tab_mx->format() == ds::EngramFormat::mxfp8 && tab_mx->row_bytes() == ds::kEngramMxfp8RowBytes && got_mx == want_mx,
+           "EngramTable::open_for_pack prefers standalone MXFP8 override over XIQ.json");
+  }
+  fs::remove_all(dir);
+}
+
 void test_cache(const GgufModel &g) {
   ds::EngramTable t(g, ds::EngramTable::Options{true, 16u << 20, 20.0});
   std::mt19937 rng(3);
@@ -331,6 +641,8 @@ void test_golden(const GgufModel &g, const ds::EngramIds &h, const std::string &
 int main() {
   test_group_reads();
   test_prewarm();
+  test_multiformat_decoders();
+  test_multiformat_table_and_override();
   const std::string gguf = env_or("XEN_DS_GGUF", "");
   if (gguf.empty() || !exists(gguf)) {
     std::printf("[SKIP] no GGUF: set XEN_DS_GGUF to shard 1 of DeepSeek-V4.1-Flash (now \"%s\")\n", gguf.c_str());

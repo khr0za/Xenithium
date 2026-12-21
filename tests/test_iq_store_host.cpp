@@ -441,6 +441,112 @@ void test_cgroup_room() {
   fs::remove_all(root);
 }
 
+// Synthetic host-mode IqExpertStore load/gather/cold_view/resolve parity for DeepSeek TP8 (inter=2304, 8 cards)
+// across IQ3_XXS, IQ3_S, Q4_K, and MXFP4 without requiring an external GGUF folder.
+void test_synthetic_iq3_q4k_mxfp4_tp8() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("iq-store-iq3-tp8-" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "native");
+
+  constexpr int kH = 256, kInter = 2304, kExp = 2, kLayers = 4, kCards = 8;
+  struct LayerSpec {
+    const char *gu_name, *dn_name;
+    IqType gu, dn;
+  };
+  const LayerSpec specs[kLayers] = {
+      {"iq3_xxs", "mxfp4", IqType::iq3_xxs, IqType::mxfp4},
+      {"iq3_s", "iq3_s", IqType::iq3_s, IqType::iq3_s},
+      {"q4_k", "q4_k", IqType::q4_k, IqType::q4_k},
+      {"mxfp4", "mxfp4", IqType::mxfp4, IqType::mxfp4},
+  };
+
+  std::vector<uint8_t> shard;
+  struct Offs { uint64_t go, gb, uo, ub, dn_o, dn_b; };
+  std::vector<Offs> offs(kLayers);
+  std::mt19937 rng(4138u);
+  auto append_section = [&](uint64_t bytes) -> uint64_t {
+    const uint64_t off = (shard.size() + 63u) & ~uint64_t{63u};
+    shard.resize(static_cast<size_t>(off + bytes));
+    for (uint64_t i = 0; i < bytes; ++i) shard[static_cast<size_t>(off + i)] = static_cast<uint8_t>(rng() & 0xffu);
+    return off;
+  };
+  for (int m = 0; m < kLayers; ++m) {
+    const uint64_t gb = static_cast<uint64_t>(kExp) * kInter * (kH / 256) * kernels::iq_block_bytes(specs[m].gu);
+    const uint64_t db = static_cast<uint64_t>(kExp) * kH * (kInter / 256) * kernels::iq_block_bytes(specs[m].dn);
+    offs[m] = {append_section(gb), gb, append_section(gb), gb, append_section(db), db};
+  }
+  const std::string shard_path = (root / "synthetic-iq3-mxfp4.gguf").string();
+  {
+    std::ofstream sf(shard_path, std::ios::binary);
+    sf.write(reinterpret_cast<const char *>(shard.data()), static_cast<std::streamsize>(shard.size()));
+  }
+  struct stat st_buf{};
+  ::stat(shard_path.c_str(), &st_buf);
+  {
+    std::string j = "{\"format\":\"XIQ1\",\"hidden\":256,\"inter\":2304,\"experts\":2,\"topk\":2,\"first_layer\":0,\n\"shards\":[{\"file\":\"" +
+                    shard_path + "\",\"size\":" + std::to_string(st_buf.st_size) + ",\"mtime\":" +
+                    std::to_string(static_cast<long long>(st_buf.st_mtime)) + "}],\n\"layers\":[";
+    for (int m = 0; m < kLayers; ++m) {
+      j += (m ? ",\n" : "\n") + std::string("{\"m\":") + std::to_string(m) + ",\"layer\":" + std::to_string(m) +
+           ",\"gu\":\"" + specs[m].gu_name + "\",\"dn\":\"" + specs[m].dn_name +
+           "\",\"gate\":{\"file\":\"" + shard_path + "\",\"offset\":" + std::to_string(offs[m].go) + ",\"bytes\":" + std::to_string(offs[m].gb) +
+           "},\"up\":{\"file\":\"" + shard_path + "\",\"offset\":" + std::to_string(offs[m].uo) + ",\"bytes\":" + std::to_string(offs[m].ub) +
+           "},\"down\":{\"file\":\"" + shard_path + "\",\"offset\":" + std::to_string(offs[m].dn_o) + ",\"bytes\":" + std::to_string(offs[m].dn_b) + "}}";
+    }
+    j += "]}\n";
+    std::ofstream(root / "native/XIQ.json") << j;
+  }
+
+  IqStoreConfig cfg;
+  cfg.first_layer = 0, cfg.layers = kLayers, cfg.experts = kExp, cfg.hidden = kH, cfg.inter = kInter, cfg.cards = kCards;
+  IqExpertStore hot_st(cfg), cold_st(cfg);
+  IqStoreOptions opt;
+  opt.model_dir = root.string();
+  opt.populate = false;
+  opt.hash = true;
+  opt.threads = 2;
+  opt.hot_bytes_per_card = -1;
+  hot_st.load(opt);
+  opt.hot_bytes_per_card = 0;
+  opt.hash = false;
+  cold_st.load(opt);
+
+  CHECK(hot_st.verify(2) == 0, "synthetic IQ3/Q4_K/MXFP4 TP8 store: verify() == 0");
+  int bad = 0;
+  for (int m = 0; m < kLayers; ++m) {
+    const auto &lay = hot_st.layout(m);
+    const int bg = kernels::iq_block_bytes(specs[m].gu), bd = kernels::iq_block_bytes(specs[m].dn);
+    const size_t gu_row = static_cast<size_t>(kH / 256) * bg;
+    const size_t dn_full_row = static_cast<size_t>(kInter / 256) * bd;
+    const size_t dn_card_row = static_cast<size_t>(lay.dn_nb()) * bd;
+    bad += (lay.gu != specs[m].gu || lay.dn != specs[m].dn || lay.inter_c() != 288 || lay.dn_nb() != 2 || lay.h_pad != 224);
+    for (int e = 0; e < kExp; ++e) {
+      for (int c = 0; c < kCards; ++c) {
+        const auto vh = kernels::iq_view(lay, hot_st.card_blob(m, e, c));
+        const auto vc = cold_st.cold_view(m, e, c);
+        const auto vr = cold_st.resolve(IqExpertStore::handle(m, e), c);
+        const size_t g_want = static_cast<size_t>(offs[m].go) + (static_cast<size_t>(e) * kInter + c * lay.inter_c()) * gu_row;
+        const size_t u_want = static_cast<size_t>(offs[m].uo) + (static_cast<size_t>(e) * kInter + c * lay.inter_c()) * gu_row;
+        const size_t gu_bytes = static_cast<size_t>(lay.inter_c()) * gu_row;
+        bad += (std::memcmp(vh.gate, shard.data() + g_want, gu_bytes) != 0);
+        bad += (std::memcmp(vh.up, shard.data() + u_want, gu_bytes) != 0);
+        bad += (std::memcmp(vc.gate, shard.data() + g_want, gu_bytes) != 0);
+        bad += (std::memcmp(vr.up, shard.data() + u_want, gu_bytes) != 0);
+        for (int n = 0; n < kH; ++n) {
+          const size_t d_want = static_cast<size_t>(offs[m].dn_o) + (static_cast<size_t>(e) * kH + n) * dn_full_row +
+                                static_cast<size_t>(lay.dn_first(c)) * bd;
+          bad += (std::memcmp(vh.down + static_cast<size_t>(n) * vh.dn_stride, shard.data() + d_want, dn_card_row) != 0);
+          bad += (std::memcmp(vc.down + static_cast<size_t>(n) * vc.dn_stride, shard.data() + d_want, dn_card_row) != 0);
+          bad += (std::memcmp(vr.down + static_cast<size_t>(n) * vr.dn_stride, shard.data() + d_want, dn_card_row) != 0);
+        }
+      }
+    }
+  }
+  CHECK(bad == 0, "synthetic IQ3_XXS/IQ3_S/Q4_K/MXFP4 TP8 store load/gather/cold_view/resolve parity (%d mismatches)", bad);
+  fs::remove_all(root);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -449,6 +555,7 @@ int main(int argc, char **argv) {
   test_advise();
   test_cgroup_room();
   test_advise_worker();
+  test_synthetic_iq3_q4k_mxfp4_tp8();
 
   const char *gd = std::getenv("XEN_GGUF_DIR");
   const std::string gguf = gd ? gd : "";

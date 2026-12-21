@@ -69,8 +69,8 @@ struct Step {
 inline thread_local std::weak_ptr<Step> current;
 inline thread_local uint64_t generation = 0;
 
-std::shared_ptr<Step> make_step(const uint8_t *mapped, bool cpu);
+std::shared_ptr<Step> make_step(const uint8_t *mapped, bool cpu, uint8_t format_id = 0);
 std::shared_ptr<Step> make_step(const uint8_t *mapped_node0, const uint8_t *mapped_node1, int node0, int node1,
-                                std::vector<int> cpu_to_node, bool cpu);
+                                std::vector<int> cpu_to_node, bool cpu, uint8_t format_id = 0);
 
 }  // namespace xenithium::arch::deepseek41::engram

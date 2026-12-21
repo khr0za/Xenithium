@@ -162,23 +162,6 @@ uint16_t f32_to_bf16(float f) {  // round to nearest even (no NaN in a block out
   return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-// The GGUF shard that holds the n-gram table (native/XIQ.json engram.file, written by the pack).
-std::string table_gguf(const std::string &dir) {
-  const std::string path = dir + "/" + kXiqManifest;
-  std::FILE *f = std::fopen(path.c_str(), "rb");
-  if (!f) throw std::runtime_error("deepseek41 model: cannot read " + path);
-  std::string text;
-  char b[65536];
-  for (size_t n; (n = std::fread(b, 1, sizeof b, f)) > 0;) text.append(b, n);
-  std::fclose(f);
-  json::Value v;
-  json::parse(text, v);
-  const json::Value *e = v.get("engram");
-  const json::Value *file = e ? e->get("file") : nullptr;
-  if (!file || file->str.empty()) throw std::runtime_error("deepseek41 model: " + path + " has no engram.file (the n-gram table's shard)");
-  return file->str;
-}
-
 }  // namespace
 
 namespace sx = sycl::ext::oneapi::experimental;
@@ -645,8 +628,8 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   if (cpu_on_ && step_cap_ > k::kMoeCpuRows) step_cap_ = k::kMoeCpuRows;
   if (opt.exchange.on) setup_exchange(rank);
 
-  // ---- the n-gram table (direct reads from its GGUF shard) and the host attention ----
-  if (!pp_) table_ = std::make_unique<EngramTable>(model::GgufModel::open(table_gguf(dir)));
+  // ---- the n-gram table (direct reads / prewarm from standalone override or XIQ.json shard) and host attention ----
+  if (!pp_) table_ = EngramTable::open_for_pack(dir);
   if (opt.host_attention) {
     hattn_ = std::make_unique<HostAttn>(ck_, cfg_, opt.threads);
     ls_.attention = "host (csa_ref, fp32 weights read at each layer's first use)";

@@ -1566,6 +1566,135 @@ void test_p5c_prefill_10k_parity() {
       bit_exact &= (std::memcmp(ref.data(), got.data(), sizeof(ref)) == 0);
     }
     expect(bit_exact, "GPU IQ4_NL Engram decode (w0+w1 144 B layout) bit-exact vs engram_decode_row_bf16 (64 rows)");
+
+    // Q6_K GPU mirror: contiguous 24-head tokens (210 B/head -> even & odd 2-byte aligned heads, 53-dword load + shift).
+    {
+      constexpr int kTok = 3, kHeads = kTok * ds::kEngramCols;
+      std::vector<uint8_t> raw(static_cast<size_t>(kHeads) * ds::kEngramQ6kRowBytes);
+      for (uint8_t &b : raw) b = static_cast<uint8_t>(rng() & 0xffu);
+      for (int h = 0; h < kHeads; ++h) {
+        const uint16_t dh = (h == 0) ? 0x0000u : static_cast<uint16_t>((h & 1 ? 0x8000u : 0x0000u) | (0x2400u + (rng() & 0x0fffu)));
+        std::memcpy(raw.data() + static_cast<size_t>(h) * ds::kEngramQ6kRowBytes + 208, &dh, 2);
+      }
+      bool q6_exact = true;
+      for (int h = 0; h < kHeads; ++h) {
+        std::array<uint16_t, ds::kEngramHeadDim> ref{}, got{};
+        ds::engram_decode_row_bf16(ds::EngramFormat::q6_k, raw.data() + static_cast<size_t>(h) * ds::kEngramQ6kRowBytes, ref.data());
+        const size_t byte_off = static_cast<size_t>(h) * ds::kEngramQ6kRowBytes;
+        const size_t aligned_off = byte_off & ~size_t{3};
+        q6_exact &= (aligned_off + 53u * 4u <= raw.size());
+        std::array<uint32_t, 64> raw32{};
+        std::memcpy(raw32.data(), raw.data() + aligned_off, 53u * 4u);
+        auto *u16 = reinterpret_cast<uint16_t *>(raw32.data());
+        if (byte_off & 2u) {
+          std::array<uint16_t, 112> shifted{};
+          std::memcpy(shifted.data(), u16 + 1, 112u * sizeof(uint16_t));
+          std::memcpy(u16, shifted.data(), 112u * sizeof(uint16_t));
+        }
+        _Float16 dh_f16;
+        std::memcpy(&dh_f16, &u16[104], 2);
+        const float d = static_cast<float>(dh_f16);
+        const auto *u8 = reinterpret_cast<const uint8_t *>(raw32.data());
+        const auto *i8 = reinterpret_cast<const int8_t *>(raw32.data());
+        for (int half = 0; half < 2; ++half) {
+          const int ql_b = half * 64, qh_b = 128 + half * 32, sc_b = 192 + half * 8, out_b = half * 128;
+          for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int16_t q1 = static_cast<int16_t>((u8[ql_b + l] & 0xfu) | ((u8[qh_b + l] & 3u) << 4)) - 32;
+            const int16_t q2 = static_cast<int16_t>((u8[ql_b + 32 + l] & 0xfu) | (((u8[qh_b + l] >> 2) & 3u) << 4)) - 32;
+            const int16_t q3 = static_cast<int16_t>((u8[ql_b + l] >> 4) | (((u8[qh_b + l] >> 4) & 3u) << 4)) - 32;
+            const int16_t q4 = static_cast<int16_t>((u8[ql_b + 32 + l] >> 4) | (((u8[qh_b + l] >> 6) & 3u) << 4)) - 32;
+            got[static_cast<size_t>(out_b + l + 0)] = bf16_u16(static_cast<float>(q1) * (d * static_cast<float>(i8[sc_b + is + 0])));
+            got[static_cast<size_t>(out_b + l + 32)] = bf16_u16(static_cast<float>(q2) * (d * static_cast<float>(i8[sc_b + is + 2])));
+            got[static_cast<size_t>(out_b + l + 64)] = bf16_u16(static_cast<float>(q3) * (d * static_cast<float>(i8[sc_b + is + 4])));
+            got[static_cast<size_t>(out_b + l + 96)] = bf16_u16(static_cast<float>(q4) * (d * static_cast<float>(i8[sc_b + is + 6])));
+          }
+        }
+        q6_exact &= (std::memcmp(ref.data(), got.data(), sizeof(ref)) == 0);
+      }
+      expect(q6_exact, "GPU Q6_K Engram decode (210 B 53-dword even/odd shift) bit-exact vs engram_decode_row_bf16 (72 heads)");
+    }
+
+    // Q8_0 GPU mirror: w0[64 u32] + w1[4 u32] (272 B layout, block 7 split across w0[240..255] + w1[0..15]).
+    {
+      bool q8_exact = true;
+      for (int r = 0; r < kRows; ++r) {
+        std::array<uint8_t, ds::kEngramQ8_0RowBytes> raw{};
+        for (uint8_t &b : raw) b = static_cast<uint8_t>(rng() & 0xffu);
+        for (int blk = 0; blk < 8; ++blk) {
+          const uint16_t dh = (r == 0 && blk == 7) ? 0x0000u : static_cast<uint16_t>((blk & 1 ? 0x8000u : 0x0000u) | (0x2400u + (rng() & 0x0fffu)));
+          std::memcpy(raw.data() + blk * 34, &dh, 2);
+        }
+        std::array<uint16_t, ds::kEngramHeadDim> ref{}, got{};
+        ds::engram_decode_row_bf16(ds::EngramFormat::q8_0, raw.data(), ref.data());
+        std::array<uint32_t, 64> w0{};
+        std::array<uint32_t, 4> w1{};
+        std::memcpy(w0.data(), raw.data(), 256);
+        std::memcpy(w1.data(), raw.data() + 256, 16);
+        const auto *w0_u16 = reinterpret_cast<const uint16_t *>(w0.data());
+        const auto *w0_i8 = reinterpret_cast<const int8_t *>(w0.data());
+        const auto *w1_i8 = reinterpret_cast<const int8_t *>(w1.data());
+        for (int b = 0; b < 8; ++b) {
+          _Float16 dh_f16;
+          std::memcpy(&dh_f16, &w0_u16[b * 17], 2);
+          const float d = static_cast<float>(dh_f16);
+          for (int j = 0; j < 32; ++j) {
+            const int8_t q = (b < 7) ? w0_i8[b * 34 + 2 + j] : (j < 16 ? w0_i8[240 + j] : w1_i8[j - 16]);
+            got[static_cast<size_t>(b * 32 + j)] = bf16_u16(static_cast<float>(q) * d);
+          }
+        }
+        q8_exact &= (std::memcmp(ref.data(), got.data(), sizeof(ref)) == 0);
+      }
+      expect(q8_exact, "GPU Q8_0 Engram decode (w0+w1 272 B layout) bit-exact vs engram_decode_row_bf16 (64 rows)");
+    }
+
+    // MXFP8 GPU mirror: w0[64 u32] + w1[2 u32] (264 B layout, branchless E8M0 + E4M3FN across all 256 codes & random rows).
+    {
+      bool mx_exact = true;
+      for (int r = 0; r < kRows; ++r) {
+        std::array<uint8_t, ds::kEngramMxfp8RowBytes> raw{};
+        for (int blk = 0; blk < 8; ++blk) {
+          raw[blk * 33] = (r == 0) ? static_cast<uint8_t>(blk == 0 ? 0u : (blk == 7 ? 254u : 127u))
+                                   : static_cast<uint8_t>(110u + (rng() % 35u));
+          for (int j = 0; j < 32; ++j) {
+            uint8_t q = (r == 0) ? static_cast<uint8_t>(blk * 32 + j) : static_cast<uint8_t>(rng() & 0xffu);
+            if ((q & 0x7fu) == 0x7fu) q ^= 1u;  // finite check; NaN verified in test_engram_host
+            raw[blk * 33 + 1 + j] = q;
+          }
+        }
+        std::array<uint16_t, ds::kEngramHeadDim> ref{}, got{};
+        ds::engram_decode_row_bf16(ds::EngramFormat::mxfp8, raw.data(), ref.data());
+        std::array<uint32_t, 64> w0{};
+        std::array<uint32_t, 2> w1{};
+        std::memcpy(w0.data(), raw.data(), 256);
+        std::memcpy(w1.data(), raw.data() + 256, 8);
+        const auto *w0_u8 = reinterpret_cast<const uint8_t *>(w0.data());
+        const auto *w1_u8 = reinterpret_cast<const uint8_t *>(w1.data());
+        for (int b = 0; b < 8; ++b) {
+          const uint32_t e = w0_u8[b * 33];
+          const uint32_t d_bits = (e == 0u) ? 0x00400000u : (e == 255u ? 0x7fc00000u : (e << 23));
+          float d;
+          std::memcpy(&d, &d_bits, 4);
+          for (int j = 0; j < 32; ++j) {
+            const uint32_t q32 = (b < 7) ? w0_u8[b * 33 + 1 + j] : (j < 24 ? w0_u8[232 + j] : w1_u8[j - 24]);
+            const uint32_t sgn = (q32 & 0x80u) << 24;
+            const uint32_t exp = (q32 >> 3) & 0xFu;
+            const uint32_t man = q32 & 0x7u;
+            uint32_t bits = sgn | ((exp + 120u) << 23) | (man << 20);
+            const float sub_f = static_cast<float>(man) * 0x1p-9f;
+            uint32_t sub_u;
+            std::memcpy(&sub_u, &sub_f, 4);
+            if (exp == 0u) bits = sgn | sub_u;
+            if ((q32 & 0x7Fu) == 0x7Fu) bits = sgn | 0x7fc00000u;
+            float vf;
+            std::memcpy(&vf, &bits, 4);
+            got[static_cast<size_t>(b * 32 + j)] = bf16_u16(vf * d);
+          }
+        }
+        mx_exact &= (std::memcmp(ref.data(), got.data(), sizeof(ref)) == 0);
+      }
+      expect(mx_exact, "GPU MXFP8 Engram decode (w0+w1 264 B branchless E8M0+E4M3FN) bit-exact vs engram_decode_row_bf16 (64 rows)");
+    }
   }
 
   // 6d. W8A8 block-diagonal csa_woa_batch_esimd mirror (to_s8_operand + s8 DPAS + 128-k group scales) on hgn=2,4.

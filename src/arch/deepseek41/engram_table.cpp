@@ -1,5 +1,5 @@
-// Xenithium · deepseek41 n-gram table: row ids, IQ4_NL row decode, gathers by direct reads.
-// The row ids follow llama.cpp's engram_hash (deepseek41.cpp) and the row decode its dequantize_row_iq4_nl.
+// Xenithium · deepseek41 n-gram table: row ids, IQ4_NL/Q6_K/Q8_0/MXFP8 row decode, gathers by direct reads.
+// The row ids follow llama.cpp's engram_hash (deepseek41.cpp) and the row decodes ggml's dequantize_row_* / OCP MXFP8.
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 
@@ -13,13 +13,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <bit>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <latch>
 #include <mutex>
@@ -50,7 +53,120 @@ uint16_t bf16_rne(float f) {
   return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
+// IEEE-754 fp16 -> fp32 exact conversion.
+float fp16_to_f32(const uint8_t *p) {
+  _Float16 dh;
+  std::memcpy(&dh, p, 2);
+  return static_cast<float>(dh);
+}
+
+// OCP MX E8M0 scale byte -> fp32: 2^(e - 127), e == 0 -> 2^-127 (subnormal), e == 255 -> qNaN.
+inline float e8m0_to_f32(uint8_t e) {
+  const uint32_t bits = (e == 0u) ? 0x00400000u : (e == 255u ? 0x7fc00000u : (static_cast<uint32_t>(e) << 23));
+  return std::bit_cast<float>(bits);
+}
+
+// OCP FP8 E4M3FN byte -> fp32 (1 sign, 4 exp bias 7, 3 mantissa; 0x7f / 0xff = NaN, no Inf).
+constexpr std::array<float, 256> make_fp8_e4m3_lut() {
+  std::array<float, 256> lut{};
+  for (uint32_t q = 0; q < 256u; ++q) {
+    const uint32_t sgn = (q & 0x80u) << 24;
+    const uint32_t exp = (q >> 3) & 0xFu;
+    const uint32_t man = q & 0x7u;
+    if (exp == 0u) {
+      const float mag = static_cast<float>(man) * 0x1p-9f;
+      lut[q] = std::bit_cast<float>(sgn | std::bit_cast<uint32_t>(mag));
+    } else if (exp == 15u && man == 7u) {
+      lut[q] = std::bit_cast<float>(sgn | 0x7fc00000u);
+    } else {
+      lut[q] = std::bit_cast<float>(sgn | ((exp + 120u) << 23) | (man << 20));
+    }
+  }
+  return lut;
+}
+
+inline constexpr std::array<float, 256> kFp8E4m3Lut = make_fp8_e4m3_lut();
+
+void decode_iq4_nl_f32(const uint8_t *row, float *out) {
+  for (int b = 0; b < kEngramHeadDim / 32; ++b) {
+    const uint8_t *blk = row + 18 * b;
+    const float d = fp16_to_f32(blk);
+    const uint8_t *qs = blk + 2;
+    for (int j = 0; j < 16; ++j) {
+      out[32 * b + j] = d * static_cast<float>(kernels::iq::kvalues_iq4nl[qs[j] & 0xf]);
+      out[32 * b + j + 16] = d * static_cast<float>(kernels::iq::kvalues_iq4nl[qs[j] >> 4]);
+    }
+  }
+}
+
+// block_q6_K (210 B -> 256 floats): uint8 ql[128]; uint8 qh[64]; int8 scales[16]; half d.
+void decode_q6_k_f32(const uint8_t *row, float *out) {
+  const float d = fp16_to_f32(row + 208);
+  const uint8_t *ql = row;
+  const uint8_t *qh = row + 128;
+  const auto *sc = reinterpret_cast<const int8_t *>(row + 192);
+  float *y = out;
+  for (int n = 0; n < kEngramHeadDim; n += 128) {
+    for (int l = 0; l < 32; ++l) {
+      const int is = l / 16;
+      const int8_t q1 = static_cast<int8_t>((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+      const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+      const int8_t q3 = static_cast<int8_t>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+      const int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+      y[l + 0] = d * sc[is + 0] * q1;
+      y[l + 32] = d * sc[is + 2] * q2;
+      y[l + 64] = d * sc[is + 4] * q3;
+      y[l + 96] = d * sc[is + 6] * q4;
+    }
+    y += 128;
+    ql += 64;
+    qh += 32;
+    sc += 8;
+  }
+}
+
+// block_q8_0 (8 blocks x 34 B -> 256 floats): half d; int8 qs[32].
+void decode_q8_0_f32(const uint8_t *row, float *out) {
+  for (int b = 0; b < kEngramHeadDim / 32; ++b) {
+    const uint8_t *blk = row + 34 * b;
+    const float d = fp16_to_f32(blk);
+    const auto *qs = reinterpret_cast<const int8_t *>(blk + 2);
+    for (int j = 0; j < 32; ++j) out[32 * b + j] = static_cast<float>(qs[j]) * d;
+  }
+}
+
+// block_mxfp8 (8 blocks x 33 B -> 256 floats): uint8 e (E8M0); uint8 qs[32] (FP8 E4M3FN).
+void decode_mxfp8_f32(const uint8_t *row, float *out) {
+  for (int b = 0; b < kEngramHeadDim / 32; ++b) {
+    const uint8_t *blk = row + 33 * b;
+    const float d = e8m0_to_f32(blk[0]);
+    const uint8_t *qs = blk + 1;
+    for (int j = 0; j < 32; ++j) out[32 * b + j] = kFp8E4m3Lut[qs[j]] * d;
+  }
+}
+
+EngramFormat format_from_id(uint8_t format_id) {
+  switch (format_id) {
+    case static_cast<uint8_t>(EngramFormat::iq4_nl): return EngramFormat::iq4_nl;
+    case static_cast<uint8_t>(EngramFormat::q6_k): return EngramFormat::q6_k;
+    case static_cast<uint8_t>(EngramFormat::q8_0): return EngramFormat::q8_0;
+    case static_cast<uint8_t>(EngramFormat::mxfp8): return EngramFormat::mxfp8;
+    default: throw std::invalid_argument("engram: unsupported format id " + std::to_string(format_id));
+  }
+}
+
 }  // namespace
+
+std::optional<EngramFormat> engram_format_from_name(std::string_view name) {
+  std::string lo;
+  lo.reserve(name.size());
+  for (unsigned char ch : name) lo.push_back(static_cast<char>(std::tolower(ch)));
+  if (lo == "iq4_nl") return EngramFormat::iq4_nl;
+  if (lo == "q6_k") return EngramFormat::q6_k;
+  if (lo == "q8_0") return EngramFormat::q8_0;
+  if (lo == "mxfp8") return EngramFormat::mxfp8;
+  return std::nullopt;
+}
 
 EngramIds EngramIds::from_gguf(const model::GgufModel &g) {
   EngramIds e;
@@ -155,34 +271,216 @@ void EngramIds::ids(const int32_t *seq, int64_t pos, int64_t n, int64_t *out) co
   }
 }
 
-void engram_decode_row_f32(const uint8_t *row, float *out) {
-  for (int b = 0; b < kEngramHeadDim / 32; ++b) {
-    const uint8_t *blk = row + 18 * b;
-    _Float16 dh;
-    std::memcpy(&dh, blk, 2);
-    const float d = static_cast<float>(dh);
-    const uint8_t *qs = blk + 2;
-    for (int j = 0; j < 16; ++j) {
-      out[32 * b + j] = d * static_cast<float>(kernels::iq::kvalues_iq4nl[qs[j] & 0xf]);
-      out[32 * b + j + 16] = d * static_cast<float>(kernels::iq::kvalues_iq4nl[qs[j] >> 4]);
-    }
+void engram_decode_row_f32(EngramFormat fmt, const uint8_t *row, float *out) {
+  switch (fmt) {
+    case EngramFormat::iq4_nl: decode_iq4_nl_f32(row, out); return;
+    case EngramFormat::q6_k: decode_q6_k_f32(row, out); return;
+    case EngramFormat::q8_0: decode_q8_0_f32(row, out); return;
+    case EngramFormat::mxfp8: decode_mxfp8_f32(row, out); return;
   }
+  throw std::invalid_argument("engram: unsupported table format");
 }
 
-void engram_decode_row_bf16(const uint8_t *row, uint16_t *out) {
+void engram_decode_row_bf16(EngramFormat fmt, const uint8_t *row, uint16_t *out) {
   float f[kEngramHeadDim];
-  engram_decode_row_f32(row, f);
+  engram_decode_row_f32(fmt, row, f);
   for (int i = 0; i < kEngramHeadDim; ++i) out[i] = bf16_rne(f[i]);
 }
 
+void engram_decode_row_f32(const uint8_t *row, float *out) { engram_decode_row_f32(EngramFormat::iq4_nl, row, out); }
+
+void engram_decode_row_bf16(const uint8_t *row, uint16_t *out) { engram_decode_row_bf16(EngramFormat::iq4_nl, row, out); }
+
 namespace {
-const model::GgufTensor &table_tensor(const model::GgufModel &g) {
+struct ResolvedTensor {
+  const model::GgufTensor *tensor = nullptr;
+  EngramFormat format = EngramFormat::iq4_nl;
+};
+
+ResolvedTensor table_tensor(const model::GgufModel &g) {
   const model::GgufTensor &t = g.at(kTable);
-  if (t.type != model::GgmlType::iq4_nl || t.row_elems() != kEngramHeadDim || t.row_bytes() != kEngramRowBytes)
-    throw std::runtime_error("engram: per_layer_token_embd.weight is not IQ4_NL rows of 256");
-  return t;
+  const auto fmt = engram_format_from_ggml_id(static_cast<uint32_t>(t.type));
+  if (!fmt || t.row_elems() != kEngramHeadDim || t.row_bytes() != engram_row_bytes(*fmt))
+    throw std::runtime_error("engram: per_layer_token_embd.weight must be IQ4_NL, Q6_K, Q8_0, or MXFP8 rows of 256");
+  return {&t, *fmt};
 }
+
+class GgufHeaderCursor {
+ public:
+  GgufHeaderCursor(int fd, uint64_t size, const std::string &path) : fd_(fd), size_(size), path_(path) {}
+
+  void read_bytes(void *dst, uint64_t n) {
+    auto *out = static_cast<uint8_t *>(dst);
+    while (n > 0) {
+      if (pos_ == end_) refill();
+      const uint64_t take = std::min<uint64_t>(n, end_ - pos_);
+      std::memcpy(out, buf_.data() + (pos_ - base_), take);
+      pos_ += take;
+      out += take;
+      n -= take;
+    }
+  }
+  void skip(uint64_t n) {
+    if (n > size_ - pos_) throw std::runtime_error("engram gguf " + path_ + ": header runs past end of file");
+    pos_ += n;
+    if (pos_ > end_) base_ = end_ = pos_;
+  }
+  template <class T>
+  T get() {
+    T v{};
+    read_bytes(&v, sizeof(v));
+    return v;
+  }
+  std::string str() {
+    const uint64_t n = get<uint64_t>();
+    if (n > (1ull << 28)) throw std::runtime_error("engram gguf " + path_ + ": string length out of range");
+    std::string s(static_cast<size_t>(n), '\0');
+    if (n > 0) read_bytes(s.data(), n);
+    return s;
+  }
+  void skip_value(uint32_t vtype) {
+    switch (vtype) {
+      case 0: case 1: case 7: skip(1); return;
+      case 2: case 3: skip(2); return;
+      case 4: case 5: case 6: skip(4); return;
+      case 10: case 11: case 12: skip(8); return;
+      case 8: skip(get<uint64_t>()); return;
+      case 9: {
+        const uint32_t et = get<uint32_t>();
+        const uint64_t cnt = get<uint64_t>();
+        if (et == 9) throw std::runtime_error("engram gguf " + path_ + ": nested metadata arrays unsupported");
+        uint64_t elem_sz = 0;
+        if (et == 0 || et == 1 || et == 7) elem_sz = 1;
+        else if (et == 2 || et == 3) elem_sz = 2;
+        else if (et == 4 || et == 5 || et == 6) elem_sz = 4;
+        else if (et == 10 || et == 11 || et == 12) elem_sz = 8;
+        if (elem_sz > 0) {
+          if (cnt > (size_ - pos_) / elem_sz) throw std::runtime_error("engram gguf " + path_ + ": array runs past end of file");
+          skip(cnt * elem_sz);
+        } else {
+          for (uint64_t i = 0; i < cnt; ++i) skip_value(et);
+        }
+        return;
+      }
+      default: throw std::runtime_error("engram gguf " + path_ + ": unsupported metadata value type " + std::to_string(vtype));
+    }
+  }
+  uint64_t pos() const { return pos_; }
+
+ private:
+  void refill() {
+    if (pos_ >= size_) throw std::runtime_error("engram gguf " + path_ + ": header runs past end of file");
+    base_ = pos_;
+    const uint64_t want = std::min<uint64_t>(buf_.size(), size_ - pos_);
+    uint64_t done = 0;
+    while (done < want) {
+      const ssize_t r = ::pread(fd_, buf_.data() + done, static_cast<size_t>(want - done), static_cast<off_t>(pos_ + done));
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) throw std::runtime_error("engram gguf " + path_ + ": pread failed");
+      done += static_cast<uint64_t>(r);
+    }
+    end_ = base_ + done;
+  }
+
+  int fd_;
+  uint64_t size_;
+  std::string path_;
+  std::vector<uint8_t> buf_ = std::vector<uint8_t>(64u << 10);
+  uint64_t base_ = 0, pos_ = 0, end_ = 0;
+};
 }  // namespace
+
+EngramShardInfo engram_inspect_gguf_file(const std::string &path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) throw std::runtime_error("engram: cannot open " + path + " (" + std::strerror(errno) + ")");
+  struct FdGuard {
+    int fd;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+  } guard{fd};
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    throw std::runtime_error("engram: not a regular file: " + path);
+  const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+  GgufHeaderCursor cur(fd, file_size, path);
+  if (cur.get<uint32_t>() != 0x46554747u) throw std::runtime_error("engram: not a GGUF file: " + path);
+  const uint32_t version = cur.get<uint32_t>();
+  if (version != 2u && version != 3u)
+    throw std::runtime_error("engram: unsupported GGUF version " + std::to_string(version) + " in " + path);
+  const uint64_t n_tensors = cur.get<uint64_t>();
+  const uint64_t n_kv = cur.get<uint64_t>();
+  uint64_t alignment = 32;
+  for (uint64_t i = 0; i < n_kv; ++i) {
+    const std::string key = cur.str();
+    const uint32_t vtype = cur.get<uint32_t>();
+    if (key == "general.alignment" && vtype == 4u) {
+      const uint32_t a = cur.get<uint32_t>();
+      if (a == 0u || (a & (a - 1u)) != 0u) throw std::runtime_error("engram: invalid general.alignment in " + path);
+      alignment = a;
+    } else {
+      cur.skip_value(vtype);
+    }
+  }
+  bool found = false;
+  EngramShardInfo info;
+  info.path = path;
+  uint64_t rel_off = 0;
+  for (uint64_t i = 0; i < n_tensors; ++i) {
+    const std::string name = cur.str();
+    const uint32_t nd = cur.get<uint32_t>();
+    if (nd == 0u || nd > 4u) throw std::runtime_error("engram: bad dims for " + name + " in " + path);
+    uint64_t dims[4] = {1, 1, 1, 1};
+    for (uint32_t d = 0; d < nd; ++d) dims[d] = cur.get<uint64_t>();
+    const uint32_t ttype = cur.get<uint32_t>();
+    const uint64_t off = cur.get<uint64_t>();
+    if (name == kTable) {
+      const auto fmt = engram_format_from_ggml_id(ttype);
+      if (!fmt)
+        throw std::runtime_error("engram: unsupported tensor type " + std::to_string(ttype) +
+                                 " for per_layer_token_embd.weight in " + path + " (want IQ4_NL, Q6_K, Q8_0, or MXFP8)");
+      if (dims[0] != static_cast<uint64_t>(kEngramHeadDim))
+        throw std::runtime_error("engram: per_layer_token_embd.weight row dim " + std::to_string(dims[0]) + ", want 256");
+      uint64_t rows = 1;
+      for (uint32_t d = 1; d < nd; ++d) {
+        if (dims[d] == 0 || rows > static_cast<uint64_t>(INT64_MAX) / dims[d])
+          throw std::runtime_error("engram: bad row count in " + path);
+        rows *= dims[d];
+      }
+      info.format = *fmt;
+      info.rows = static_cast<int64_t>(rows);
+      rel_off = off;
+      found = true;
+    }
+  }
+  if (!found) throw std::runtime_error("engram: tensor " + std::string(kTable) + " not found in " + path);
+  const uint64_t data_off = (cur.pos() + alignment - 1u) / alignment * alignment;
+  if (data_off > file_size || rel_off > file_size - data_off)
+    throw std::runtime_error("engram: tensor offset past end of " + path);
+  info.offset = data_off + rel_off;
+  const uint64_t need_bytes = static_cast<uint64_t>(info.rows) * info.row_bytes();
+  if (need_bytes > file_size - info.offset)
+    throw std::runtime_error("engram: tensor data runs past end of " + path);
+  return info;
+}
+
+std::string engram_find_override(const std::string &model_dir) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::is_directory(model_dir, ec)) return {};
+  std::vector<std::string> matches;
+  for (const auto &entry : fs::directory_iterator(model_dir, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string raw_name = entry.path().filename().string();
+    std::string name;
+    name.reserve(raw_name.size());
+    for (unsigned char ch : raw_name) name.push_back(static_cast<char>(std::tolower(ch)));
+    const bool engram_name = name.starts_with("engram-") || name.find("-engram-") != std::string::npos;
+    const bool gguf_ext = name.ends_with(".gguf") || name.ends_with(".gguf_file");
+    if (engram_name && gguf_ext) matches.push_back(entry.path().string());
+  }
+  if (matches.empty()) return {};
+  std::sort(matches.begin(), matches.end());
+  return matches.back();
+}
 
 namespace engram {
 namespace {
@@ -231,6 +529,8 @@ void project(const int8_t *w, const float *x, const float *scale, float *y, int 
 
 struct TableStep final : Step {
   const uint8_t *mapped[2] = {nullptr, nullptr};
+  EngramFormat fmt = EngramFormat::iq4_nl;
+  size_t row_bytes = kEngramRowBytes;
   std::vector<int> cpu_to_node;
   int64_t ids[max_rows * kEngramCols];
   std::vector<float> x, scales;
@@ -277,7 +577,7 @@ struct TableStep final : Step {
     const uint8_t *local_mapped = mapped[replica_slot] ? mapped[replica_slot] : mapped[0];
     for (int j = i; j < rows * kEngramCols; j += count) {
       float *out = x.data() + j * kEngramHeadDim;
-      engram_decode_row_f32(local_mapped + ids[j] * kEngramRowBytes, out);
+      engram_decode_row_f32(fmt, local_mapped + static_cast<size_t>(ids[j]) * row_bytes, out);
       for (int h = 0; h < kEngramHeadDim; ++h)
         out[h] = std::bit_cast<float>(static_cast<uint32_t>(bf16_rne(out[h])) << 16);
     }
@@ -364,15 +664,17 @@ std::unordered_map<const EngramTable *, std::shared_ptr<Step>> tables;
 
 }  // namespace
 
-std::shared_ptr<Step> make_step(const uint8_t *mapped, bool cpu) {
-  return make_step(mapped, nullptr, 0, -1, {}, cpu);
+std::shared_ptr<Step> make_step(const uint8_t *mapped, bool cpu, uint8_t format_id) {
+  return make_step(mapped, nullptr, 0, -1, {}, cpu, format_id);
 }
 
 std::shared_ptr<Step> make_step(const uint8_t *mapped_node0, const uint8_t *mapped_node1, int node0, int node1,
-                                std::vector<int> cpu_to_node, bool cpu) {
+                                std::vector<int> cpu_to_node, bool cpu, uint8_t format_id) {
   auto step = std::make_shared<TableStep>();
   step->mapped[0] = mapped_node0;
   step->mapped[1] = mapped_node1;
+  step->fmt = format_from_id(format_id);
+  step->row_bytes = engram_row_bytes(step->fmt);
   step->numa_dup = (mapped_node0 != nullptr && mapped_node1 != nullptr && mapped_node1 != mapped_node0 && node1 >= 0);
   step->numa_node0 = node0;
   step->numa_node1 = node1;
@@ -505,13 +807,15 @@ bool engram_should_prewarm(uint64_t table_bytes, uint64_t avail_bytes, bool avai
 }
 
 EngramTable::EngramTable(const model::GgufModel &g, Options opt)
-    : EngramTable(EngramIds::from_gguf(g), g.shards().at(table_tensor(g).shard).path, table_tensor(g).offset, table_tensor(g).rows(), opt) {}
+    : EngramTable(EngramIds::from_gguf(g), g.shards().at(table_tensor(g).tensor->shard).path, table_tensor(g).tensor->offset,
+                  table_tensor(g).tensor->rows(), opt, table_tensor(g).format) {}
 
-EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt)
-    : ids_(std::move(ids)), opt_(opt), table_rows_(rows) {
+EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt, EngramFormat fmt)
+    : ids_(std::move(ids)), opt_(opt), fmt_(fmt), row_bytes_(engram_row_bytes(fmt)), table_rows_(rows) {
+  if (row_bytes_ == 0 || row_bytes_ > kEngramMaxRowBytes) throw std::invalid_argument("engram: unsupported table format");
   const int64_t last = static_cast<int64_t>(ids_.offset.back()) + ids_.prime.back();
   if (last > rows) throw std::runtime_error("engram: the head offsets reach past the table's rows");
-  reader_ = std::make_unique<model::RowReader>(std::vector<model::RowReader::Segment>{{table_path, offset, rows}}, kEngramRowBytes, 1, opt.direct);
+  reader_ = std::make_unique<model::RowReader>(std::vector<model::RowReader::Segment>{{table_path, offset, rows}}, row_bytes_, 1, opt.direct);
   if (opt.cache_bytes >= 2 * sizeof(Slot)) {  // at least 2 slots: bits >= 1 keeps shift_ below 64
     int bits = 0;
     while ((sizeof(Slot) << (bits + 1)) <= opt.cache_bytes) ++bits;
@@ -523,7 +827,7 @@ EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t 
   if (!topo.online_nodes.empty()) numa_dup_.node0 = topo.online_nodes[0];
   if (topo.online_nodes.size() >= 2) numa_dup_.node1 = topo.online_nodes[1];
 
-  const uint64_t table_bytes = static_cast<uint64_t>(rows) * kEngramRowBytes;
+  const uint64_t table_bytes = static_cast<uint64_t>(rows) * row_bytes_;
   const util::HostMem hm = util::host_mem();
   const auto env_val = util::env_text("XEN_ENGRAM_PREWARM");
   if (engram_should_prewarm(table_bytes, hm.available, hm.ok, opt.prewarm, env_val)) {
@@ -536,10 +840,54 @@ EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t 
       numa_rows_[1] = mapped_rows_;
     }
   } else if (table_bytes >= (1ull << 30)) {
-    std::fprintf(stderr, "engram prewarm: skipped (table %.2f GiB, available %.1f GiB, need > table + 64 GiB or XEN_ENGRAM_PREWARM=1)\n",
-                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30),
+    std::fprintf(stderr, "engram prewarm: skipped (%s table %.2f GiB, available %.1f GiB, need > table + 64 GiB or XEN_ENGRAM_PREWARM=1)\n",
+                 engram_format_name(fmt_), static_cast<double>(table_bytes) / static_cast<double>(1ull << 30),
                  hm.ok ? static_cast<double>(hm.available) / static_cast<double>(1ull << 30) : 0.0);
   }
+}
+
+std::unique_ptr<EngramTable> EngramTable::open_for_pack(const std::string &model_dir, Options opt) {
+  EngramIds ids = EngramIds::from_config(model_dir);
+  std::string table_path = engram_find_override(model_dir);
+  const bool is_override = !table_path.empty();
+  if (!is_override) {
+    const std::string xiq_path = model_dir + "/native/XIQ.json";
+    std::ifstream f(xiq_path, std::ios::binary);
+    if (!f) throw std::runtime_error("deepseek41 engram: cannot read " + xiq_path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    json::Value v;
+    std::string err;
+    if (!json::parse(ss.str(), v, &err)) throw std::runtime_error("deepseek41 engram: " + xiq_path + ": " + err);
+    const json::Value *e = v.get("engram");
+    const json::Value *file = e ? e->get("file") : nullptr;
+    if (!file || !file->is_string() || file->str.empty())
+      throw std::runtime_error("deepseek41 engram: " + xiq_path + " has no engram.file (the n-gram table's shard)");
+    table_path = file->str;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::path(table_path).is_absolute() && !fs::exists(table_path, ec)) {
+      const fs::path in_dir = fs::path(model_dir) / table_path;
+      if (fs::exists(in_dir, ec)) table_path = in_dir.string();
+    }
+  }
+  EngramShardInfo info;
+  try {
+    info = engram_inspect_gguf_file(table_path);
+  } catch (const std::exception &) {
+    // Fallback when engram.file names shard 1 of a split GGUF set rather than the Engram shard directly.
+    const model::GgufModel g = model::GgufModel::open(table_path);
+    const ResolvedTensor rt = table_tensor(g);
+    info.path = g.shards().at(rt.tensor->shard).path;
+    info.offset = rt.tensor->offset;
+    info.rows = rt.tensor->rows();
+    info.format = rt.format;
+  }
+  if (is_override) {
+    std::fprintf(stderr, "engram: using standalone override %s (%s, %zu B/row, %lld rows)\n",
+                 info.path.c_str(), engram_format_name(info.format), info.row_bytes(), static_cast<long long>(info.rows));
+  }
+  return std::make_unique<EngramTable>(std::move(ids), info.path, info.offset, info.rows, opt, info.format);
 }
 
 EngramTable::~EngramTable() {
@@ -582,7 +930,7 @@ const uint8_t *EngramTable::table_for_current_cpu() const {
 bool EngramTable::try_prewarm_numa_dup(const std::string &table_path, uint64_t offset, int64_t rows,
                                        const EngramNumaTopology &topo) {
   if (rows <= 0 || topo.online_nodes.size() < 2) return false;
-  const uint64_t table_bytes = static_cast<uint64_t>(rows) * kEngramRowBytes;
+  const uint64_t table_bytes = static_cast<uint64_t>(rows) * row_bytes_;
   const int fd = ::open(table_path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   struct stat st{};
@@ -694,18 +1042,18 @@ bool EngramTable::try_prewarm_numa_dup(const std::string &table_path, uint64_t o
   prewarm_ = PrewarmStats{true, table_bytes, sec, 100.0, nthreads};
   numa_dup_ = NumaDupStats{true, n0, n1, table_bytes, sec, nthreads};
   if (table_bytes >= (1ull << 30)) {
-    std::fprintf(stderr, "engram numa-dup: 2x %.2f GiB bound to NUMA nodes %d and %d in %.2fs (%zu threads, MPOL_BIND, read-only)\n",
-                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30), n0, n1, sec, nthreads);
+    std::fprintf(stderr, "engram numa-dup: 2x %.2f GiB (%s) bound to NUMA nodes %d and %d in %.2fs (%zu threads, MPOL_BIND, read-only)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30), engram_format_name(fmt_), n0, n1, sec, nthreads);
   } else {
-    std::fprintf(stderr, "engram numa-dup: 2x %.2f MiB bound to NUMA nodes %d and %d in %.3fs (%zu threads, MPOL_BIND, read-only)\n",
-                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 20), n0, n1, sec, nthreads);
+    std::fprintf(stderr, "engram numa-dup: 2x %.2f MiB (%s) bound to NUMA nodes %d and %d in %.3fs (%zu threads, MPOL_BIND, read-only)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 20), engram_format_name(fmt_), n0, n1, sec, nthreads);
   }
   return true;
 }
 
 void EngramTable::prewarm_table(const std::string &table_path, uint64_t offset, int64_t rows) {
   if (rows <= 0) return;
-  const uint64_t table_bytes = static_cast<uint64_t>(rows) * kEngramRowBytes;
+  const uint64_t table_bytes = static_cast<uint64_t>(rows) * row_bytes_;
   const int fd = ::open(table_path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     std::fprintf(stderr, "engram prewarm: open %s failed (%s); keeping O_DIRECT\n", table_path.c_str(), std::strerror(errno));
@@ -796,11 +1144,11 @@ void EngramTable::prewarm_table(const std::string &table_path, uint64_t offset, 
   const double res_pct = probed ? 100.0 * static_cast<double>(resident) / static_cast<double>(probed) : 0.0;
   prewarm_ = PrewarmStats{true, table_bytes, sec, res_pct, nthreads};
   if (table_bytes >= (1ull << 30)) {
-    std::fprintf(stderr, "engram prewarm: %.2f GiB warmed in %.2fs (%.1f%% resident, %zu threads, page-cache mmap, no mlock)\n",
-                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30), sec, res_pct, nthreads);
+    std::fprintf(stderr, "engram prewarm: %.2f GiB (%s) warmed in %.2fs (%.1f%% resident, %zu threads, page-cache mmap, no mlock)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 30), engram_format_name(fmt_), sec, res_pct, nthreads);
   } else {
-    std::fprintf(stderr, "engram prewarm: %.2f MiB warmed in %.3fs (%.1f%% resident, %zu threads, page-cache mmap, no mlock)\n",
-                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 20), sec, res_pct, nthreads);
+    std::fprintf(stderr, "engram prewarm: %.2f MiB (%s) warmed in %.3fs (%.1f%% resident, %zu threads, page-cache mmap, no mlock)\n",
+                 static_cast<double>(table_bytes) / static_cast<double>(1ull << 20), engram_format_name(fmt_), sec, res_pct, nthreads);
   }
 }
 
@@ -830,7 +1178,8 @@ void EngramTable::start(const int64_t *ids, int64_t n, int numa_node) {
       auto &entry = engram::tables[this];
       if (!entry) {
         entry = engram::make_step(mapped_rows_, numa_dup_.active ? numa_rows_[1] : nullptr, numa_dup_.node0,
-                                  numa_dup_.node1, cpu_to_node_, util::env_is_one("XEN_ENGRAM_CPU_ASYNC"));
+                                  numa_dup_.node1, cpu_to_node_, util::env_is_one("XEN_ENGRAM_CPU_ASYNC"),
+                                  static_cast<uint8_t>(fmt_));
       }
       step = entry;
     }
@@ -840,7 +1189,7 @@ void EngramTable::start(const int64_t *ids, int64_t n, int numa_node) {
   }
   if (mapped_rows_) return;
   drive_reads_ += static_cast<int64_t>(miss_ids_.size());
-  miss_rows_.resize(miss_ids_.size() * kEngramRowBytes);
+  miss_rows_.resize(miss_ids_.size() * row_bytes_);
   reader_->start(miss_ids_.data(), miss_ids_.size(), miss_rows_.data());
 }
 
@@ -860,14 +1209,14 @@ void EngramTable::finish(uint16_t *e, int numa_node) {
   std::vector<uint8_t> hit(static_cast<size_t>(rows), 1);
   for (const int64_t i : miss_pos_) hit[i] = 0;
   for (int64_t i = 0; i < rows; ++i)
-    if (hit[i]) engram_decode_row_bf16(cache_slot(job_ids_[i])->row, e + i * kEngramHeadDim);
+    if (hit[i]) engram_decode_row_bf16(fmt_, cache_slot(job_ids_[i])->row, e + i * kEngramHeadDim);
   for (size_t k = 0; k < miss_ids_.size(); ++k) {
-    const uint8_t *row = local_rows ? (local_rows + static_cast<size_t>(miss_ids_[k]) * kEngramRowBytes)
-                                    : (miss_rows_.data() + k * kEngramRowBytes);
-    engram_decode_row_bf16(row, e + miss_pos_[k] * kEngramHeadDim);
+    const uint8_t *row = local_rows ? (local_rows + static_cast<size_t>(miss_ids_[k]) * row_bytes_)
+                                    : (miss_rows_.data() + k * row_bytes_);
+    engram_decode_row_bf16(fmt_, row, e + miss_pos_[k] * kEngramHeadDim);
     if (Slot *s = cache_slot(miss_ids_[k])) {
       s->id = miss_ids_[k];
-      std::memcpy(s->row, row, kEngramRowBytes);
+      std::memcpy(s->row, row, row_bytes_);
     }
   }
 }

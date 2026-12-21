@@ -98,18 +98,22 @@ int64_t active_prompt_end(const Model *model, int64_t fallback) {
   return fallback;
 }
 
-// ---- Batched Engram GPU IQ4_NL decode + gate-and-add kernels (up to 1,024 rows per launch) --------------------------
+// ---- Batched Engram GPU raw decode (IQ4_NL, Q6_K, Q8_0, MXFP8) + gate-and-add kernels (up to 1,024 rows) ------------
 constexpr int kEngChunk = 64;
 constexpr int kEngMaxCh16 = 5;  // 16 * 5 * 64 = 5120
-constexpr size_t kEngramRawTokBytes = static_cast<size_t>(kEngramCols) * kEngramRowBytes;  // 24 * 144 = 3,456 B
+static_assert(static_cast<size_t>(kEngramCols) * kEngramMaxRowBytes <= static_cast<size_t>(kEngramDim) * 2,
+              "raw quantized Engram rows must fit inside the BF16 staging buffer");
 
 class DsPfEngramDecodeIq4nlK;
+class DsPfEngramDecodeQ6kK;
+class DsPfEngramDecodeQ8_0K;
+class DsPfEngramDecodeMxfp8K;
 template <int WG, int MAX_CH>
 class DsPfEngramGateEsimdK;
 class DsPfEngramGateSimtK;
 
 // Decode [rows][24][144 B] raw IQ4_NL Engram rows directly on the GPU into [rows][6144] bf16.
-// Bit-exact with engram_decode_row_bf16; ~9 GRFs/thread (0 spills).
+// Bit-exact with engram_decode_row_bf16(EngramFormat::iq4_nl); ~9 GRFs/thread (0 spills).
 void engram_decode_iq4nl_esimd(sycl::queue &q, int rows, const uint8_t *raw, bf16 *out) {
   if (rows <= 0) return;
   const size_t total_heads = static_cast<size_t>(rows) * kEngramCols;
@@ -118,7 +122,7 @@ void engram_decode_iq4nl_esimd(sycl::queue &q, int rows, const uint8_t *raw, bf1
   q.parallel_for<DsPfEngramDecodeIq4nlK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t h = it.get_global_id(0);
     if (h >= total_heads) return;
-    const uint32_t *src = reinterpret_cast<const uint32_t *>(raw + h * kEngramRowBytes);
+    const uint32_t *src = reinterpret_cast<const uint32_t *>(raw + h * kEngramIq4nlRowBytes);
     esimd::simd<uint32_t, 32> w0 = esimd::block_load<uint32_t, 32>(src);
     esimd::simd<uint32_t, 4> w1 = esimd::block_load<uint32_t, 4>(src + 32);
     auto w0_u16 = w0.template bit_cast_view<uint16_t>();
@@ -144,6 +148,163 @@ void engram_decode_iq4nl_esimd(sycl::queue &q, int rows, const uint8_t *raw, bf1
       esimd::block_store<bf16, 32>(dst + b * 32, vb);
     }
   });
+}
+
+// Decode [rows][24][210 B] raw Q6_K Engram rows directly on the GPU into [rows][6144] bf16.
+// Uses 4-byte aligned 53-dword loads (zero out-of-bounds reads, since total_heads is a multiple of 24) and
+// a 2-byte register shift for odd heads; bit-exact with engram_decode_row_bf16(EngramFormat::q6_k).
+void engram_decode_q6k_esimd(sycl::queue &q, int rows, const uint8_t *raw, bf16 *out) {
+  if (rows <= 0) return;
+  const size_t total_heads = static_cast<size_t>(rows) * kEngramCols;
+  constexpr size_t kWg = 16;
+  const size_t global = ((total_heads + kWg - 1) / kWg) * kWg;
+  q.parallel_for<DsPfEngramDecodeQ6kK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t h = it.get_global_id(0);
+    if (h >= total_heads) return;
+    const size_t byte_off = h * kEngramQ6kRowBytes;
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(raw + (byte_off & ~size_t{3}));
+    constexpr auto kAlign4 = esimd::properties{esimd::alignment<4>};
+    esimd::simd<uint32_t, 64> raw32(0u);
+    raw32.template select<32, 1>(0) = esimd::block_load<uint32_t, 32>(base, kAlign4);
+    raw32.template select<16, 1>(32) = esimd::block_load<uint32_t, 16>(base + 32, kAlign4);
+    raw32.template select<4, 1>(48) = esimd::block_load<uint32_t, 4>(base + 48, kAlign4);
+    raw32[52] = base[52];
+    auto u16 = raw32.template bit_cast_view<uint16_t>();
+    if (byte_off & 2u) {
+      const esimd::simd<uint16_t, 64> lo = u16.template select<64, 1>(1).read();
+      const esimd::simd<uint16_t, 32> mi = u16.template select<32, 1>(65).read();
+      const esimd::simd<uint16_t, 16> hi = u16.template select<16, 1>(97).read();
+      u16.template select<64, 1>(0) = lo;
+      u16.template select<32, 1>(64) = mi;
+      u16.template select<16, 1>(96) = hi;
+    }
+    const uint16_t dh_bits = static_cast<uint16_t>(u16[104]);
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(dh_bits));
+    auto u8 = raw32.template bit_cast_view<uint8_t>();
+    auto i8 = raw32.template bit_cast_view<int8_t>();
+    bf16 *dst = out + h * kEngramHeadDim;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int ql_b = half * 64;
+      const int qh_b = 128 + half * 32;
+      const int sc_b = 192 + half * 8;
+      const int out_b = half * 128;
+      const esimd::simd<uint16_t, 32> ql0 = u8.template select<32, 1>(ql_b).read();
+      const esimd::simd<uint16_t, 32> ql1 = u8.template select<32, 1>(ql_b + 32).read();
+      const esimd::simd<uint16_t, 32> qh = u8.template select<32, 1>(qh_b).read();
+      esimd::simd<int16_t, 32> q1 =
+          esimd::simd<int16_t, 32>((ql0 & static_cast<uint16_t>(0xFu)) | ((qh & static_cast<uint16_t>(3u)) << 4)) - static_cast<int16_t>(32);
+      esimd::simd<int16_t, 32> q2 =
+          esimd::simd<int16_t, 32>((ql1 & static_cast<uint16_t>(0xFu)) | (((qh >> 2) & static_cast<uint16_t>(3u)) << 4)) - static_cast<int16_t>(32);
+      esimd::simd<int16_t, 32> q3 =
+          esimd::simd<int16_t, 32>((ql0 >> 4) | (((qh >> 4) & static_cast<uint16_t>(3u)) << 4)) - static_cast<int16_t>(32);
+      esimd::simd<int16_t, 32> q4 =
+          esimd::simd<int16_t, 32>((ql1 >> 4) | (((qh >> 6) & static_cast<uint16_t>(3u)) << 4)) - static_cast<int16_t>(32);
+      auto store32 = [dst, out_b](int off32, float ds0, float ds1, esimd::simd<int16_t, 32> qv) SYCL_ESIMD_FUNCTION {
+        esimd::simd<bf16, 32> vb;
+        vb.template select<16, 1>(0) = esimd::simd<float, 16>(qv.template select<16, 1>(0).read()) * ds0;
+        vb.template select<16, 1>(16) = esimd::simd<float, 16>(qv.template select<16, 1>(16).read()) * ds1;
+        esimd::block_store<bf16, 32>(dst + out_b + off32, vb);
+      };
+      store32(0, d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 0])), d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 1])), q1);
+      store32(32, d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 2])), d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 3])), q2);
+      store32(64, d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 4])), d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 5])), q3);
+      store32(96, d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 6])), d * static_cast<float>(static_cast<int8_t>(i8[sc_b + 7])), q4);
+    }
+  });
+}
+
+// Decode [rows][24][272 B] raw Q8_0 Engram rows directly on the GPU into [rows][6144] bf16.
+// Bit-exact with engram_decode_row_bf16(EngramFormat::q8_0).
+void engram_decode_q8_0_esimd(sycl::queue &q, int rows, const uint8_t *raw, bf16 *out) {
+  if (rows <= 0) return;
+  const size_t total_heads = static_cast<size_t>(rows) * kEngramCols;
+  constexpr size_t kWg = 16;
+  const size_t global = ((total_heads + kWg - 1) / kWg) * kWg;
+  q.parallel_for<DsPfEngramDecodeQ8_0K>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t h = it.get_global_id(0);
+    if (h >= total_heads) return;
+    const uint32_t *src = reinterpret_cast<const uint32_t *>(raw + h * kEngramQ8_0RowBytes);
+    esimd::simd<uint32_t, 64> w0;
+    w0.template select<32, 1>(0) = esimd::block_load<uint32_t, 32>(src);
+    w0.template select<32, 1>(32) = esimd::block_load<uint32_t, 32>(src + 32);
+    esimd::simd<uint32_t, 4> w1 = esimd::block_load<uint32_t, 4>(src + 64);
+    auto w0_u16 = w0.template bit_cast_view<uint16_t>();
+    auto w0_i8 = w0.template bit_cast_view<int8_t>();
+    auto w1_i8 = w1.template bit_cast_view<int8_t>();
+    bf16 *dst = out + h * kEngramHeadDim;
+#pragma unroll
+    for (int b = 0; b < kEngramHeadDim / 32; ++b) {
+      const uint16_t dh_bits = static_cast<uint16_t>(w0_u16[b * 17]);
+      const float d = static_cast<float>(sycl::bit_cast<sycl::half>(dh_bits));
+      esimd::simd<int8_t, 32> qs;
+      if (b < 7) {
+        qs = w0_i8.template select<32, 1>(b * 34 + 2).read();
+      } else {
+        qs.template select<16, 1>(0) = w0_i8.template select<16, 1>(240).read();
+        qs.template select<16, 1>(16) = w1_i8.read();
+      }
+      esimd::block_store<bf16, 32>(dst + b * 32, esimd::simd<bf16, 32>(esimd::simd<float, 32>(qs) * d));
+    }
+  });
+}
+
+// Decode [rows][24][264 B] raw MXFP8 Engram rows directly on the GPU into [rows][6144] bf16.
+// Bit-exact with engram_decode_row_bf16(EngramFormat::mxfp8) and lossless BF16 checkpoint rows.
+void engram_decode_mxfp8_esimd(sycl::queue &q, int rows, const uint8_t *raw, bf16 *out) {
+  if (rows <= 0) return;
+  const size_t total_heads = static_cast<size_t>(rows) * kEngramCols;
+  constexpr size_t kWg = 16;
+  const size_t global = ((total_heads + kWg - 1) / kWg) * kWg;
+  q.parallel_for<DsPfEngramDecodeMxfp8K>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t h = it.get_global_id(0);
+    if (h >= total_heads) return;
+    const uint32_t *src = reinterpret_cast<const uint32_t *>(raw + h * kEngramMxfp8RowBytes);
+    constexpr auto kAlign8 = esimd::properties{esimd::alignment<8>};
+    esimd::simd<uint32_t, 64> w0;
+    w0.template select<32, 1>(0) = esimd::block_load<uint32_t, 32>(src, kAlign8);
+    w0.template select<32, 1>(32) = esimd::block_load<uint32_t, 32>(src + 32, kAlign8);
+    esimd::simd<uint32_t, 2> w1 = esimd::block_load<uint32_t, 2>(src + 64, kAlign8);
+    auto w0_u8 = w0.template bit_cast_view<uint8_t>();
+    auto w1_u8 = w1.template bit_cast_view<uint8_t>();
+    bf16 *dst = out + h * kEngramHeadDim;
+#pragma unroll
+    for (int b = 0; b < kEngramHeadDim / 32; ++b) {
+      const uint32_t e = static_cast<uint32_t>(w0_u8[b * 33]);
+      const uint32_t d_bits = (e == 0u) ? 0x00400000u : (e == 255u ? 0x7fc00000u : (e << 23));
+      const float d = sycl::bit_cast<float>(d_bits);
+      esimd::simd<uint8_t, 32> qs;
+      if (b < 7) {
+        qs = w0_u8.template select<32, 1>(b * 33 + 1).read();
+      } else {
+        qs.template select<16, 1>(0) = w0_u8.template select<16, 1>(232).read();
+        qs.template select<8, 1>(16) = w0_u8.template select<8, 1>(248).read();
+        qs.template select<8, 1>(24) = w1_u8.read();
+      }
+      const esimd::simd<uint32_t, 32> q32 = qs;
+      const esimd::simd<uint32_t, 32> sgn = (q32 & 0x80u) << 24;
+      const esimd::simd<uint32_t, 32> exp = (q32 >> 3) & 0xFu;
+      const esimd::simd<uint32_t, 32> man = q32 & 0x7u;
+      esimd::simd<uint32_t, 32> bits = sgn | ((exp + 120u) << 23) | (man << 20);
+      esimd::simd<float, 32> sub_f = esimd::simd<float, 32>(man) * 0x1p-9f;
+      const esimd::simd<uint32_t, 32> sub_bits = sgn | sub_f.template bit_cast_view<uint32_t>().read();
+      const esimd::simd<uint32_t, 32> nan_bits = sgn | 0x7fc00000u;
+      bits.merge(sub_bits, exp == 0u);
+      bits.merge(nan_bits, (q32 & 0x7Fu) == 0x7Fu);
+      const esimd::simd<float, 32> vf = bits.template bit_cast_view<float>().read() * d;
+      esimd::block_store<bf16, 32>(dst + b * 32, esimd::simd<bf16, 32>(vf));
+    }
+  });
+}
+
+void engram_decode_raw_esimd(sycl::queue &q, EngramFormat fmt, int rows, const uint8_t *raw, bf16 *out) {
+  switch (fmt) {
+    case EngramFormat::iq4_nl: engram_decode_iq4nl_esimd(q, rows, raw, out); return;
+    case EngramFormat::q6_k: engram_decode_q6k_esimd(q, rows, raw, out); return;
+    case EngramFormat::q8_0: engram_decode_q8_0_esimd(q, rows, raw, out); return;
+    case EngramFormat::mxfp8: engram_decode_mxfp8_esimd(q, rows, raw, out); return;
+  }
+  throw std::invalid_argument("engram_decode_raw_esimd: unsupported Engram format");
 }
 
 template <int WG, int MAX_CH>
@@ -1882,8 +2043,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   const size_t W = hs.width();
   const size_t eng_host_stride = static_cast<size_t>(G.rows) * kEngramDim;
   const size_t eng_dev_stride = static_cast<size_t>(G.rows + std::max(cap, k::kStepRows32)) * kEngramDim;
-  const size_t eng_raw_host_stride = static_cast<size_t>(G.rows) * kEngramRawTokBytes;
-  const size_t eng_raw_dev_stride = static_cast<size_t>(G.rows + std::max(cap, k::kStepRows32)) * kEngramRawTokBytes;
+  const size_t eng_row_bytes = table_ ? table_->row_bytes() : kEngramRowBytes;
+  const size_t eng_raw_tok_bytes = static_cast<size_t>(kEngramCols) * eng_row_bytes;
+  const size_t eng_raw_host_stride = static_cast<size_t>(G.rows) * eng_raw_tok_bytes;
+  const size_t eng_raw_dev_stride = static_cast<size_t>(G.rows + std::max(cap, k::kStepRows32)) * eng_raw_tok_bytes;
   auto rows_of = [&](int ch) { return std::min(cap, n - ch * cap); };
   auto res_of = [&](int c, int ch) { return G.card[c].res + static_cast<size_t>(ch) * cap * W; };
   auto x_of = [&](int c, int ch) { return G.card[c].x + static_cast<size_t>(ch) * cap * H; };
@@ -1917,10 +2080,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       const uint8_t *tbl = table_->table_for_current_cpu();
       for (int r = r_begin; r < r_end; ++r) {
         const int64_t *rids = ids_base + static_cast<size_t>(r) * kEngramRowsPerToken + static_cast<size_t>(ei) * kEngramCols;
-        uint8_t *out_r = dst_base + static_cast<size_t>(r) * kEngramRawTokBytes;
+        uint8_t *out_r = dst_base + static_cast<size_t>(r) * eng_raw_tok_bytes;
         for (int h = 0; h < kEngramCols; ++h) {
-          std::memcpy(out_r + static_cast<size_t>(h) * kEngramRowBytes,
-                      tbl + static_cast<size_t>(rids[h]) * kEngramRowBytes, kEngramRowBytes);
+          std::memcpy(out_r + static_cast<size_t>(h) * eng_row_bytes,
+                      tbl + static_cast<size_t>(rids[h]) * eng_row_bytes, eng_row_bytes);
         }
       }
     };
@@ -1937,7 +2100,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     } else {
       copy_range(0, n);
     }
-    const size_t nbytes = static_cast<size_t>(n) * kEngramRawTokBytes;
+    const size_t nbytes = static_cast<size_t>(n) * eng_raw_tok_bytes;
     for (int c = 0; c < nc_; ++c) {
       auto &p = G.card[c];
       uint8_t *dev_dst = reinterpret_cast<uint8_t *>(p.eng) + static_cast<size_t>(ei) * eng_raw_dev_stride;
@@ -2099,8 +2262,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             const bf16 *emb_src = nullptr;
             if (raw_gpu) {
               const uint8_t *raw_dev = reinterpret_cast<const uint8_t *>(staged) +
-                                       static_cast<size_t>(ei) * eng_raw_dev_stride + row_abs * kEngramRawTokBytes;
-              engram_decode_iq4nl_esimd(q, eb, raw_dev, emb_buf);
+                                       static_cast<size_t>(ei) * eng_raw_dev_stride + row_abs * eng_raw_tok_bytes;
+              engram_decode_raw_esimd(q, table_->format(), eb, raw_dev, emb_buf);
               emb_src = emb_buf;
             } else if (staged) {
               emb_src = staged + ei * eng_dev_stride + eoff;
@@ -2121,8 +2284,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             const size_t eoff = row_abs * kEngramDim;
             if (raw_gpu) {
               const uint8_t *raw_dev = reinterpret_cast<const uint8_t *>(staged) +
-                                       static_cast<size_t>(ei) * eng_raw_dev_stride + row_abs * kEngramRawTokBytes;
-              engram_decode_iq4nl_esimd(q, cnt, raw_dev, esc.emb);
+                                       static_cast<size_t>(ei) * eng_raw_dev_stride + row_abs * eng_raw_tok_bytes;
+              engram_decode_raw_esimd(q, table_->format(), cnt, raw_dev, esc.emb);
             } else if (staged) {
               esc.emb = staged + ei * eng_dev_stride + eoff;
             }
