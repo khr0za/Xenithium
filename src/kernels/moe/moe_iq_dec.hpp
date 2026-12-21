@@ -20,6 +20,11 @@ inline bool iq_dp_window_ok(const IqBlobLayout &l, int card) {
 
 inline constexpr int iq_pad_column(int z, int first, int width) { return z < first ? z : z + width; }
 
+// Only the TP8 and TP4 packed rows have 14-byte K32 records.
+inline constexpr bool iq_compact_down(IqType type, uint32_t stride) {
+  return (type == IqType::q3_k || type == IqType::iq3_s) && (stride == 132 || stride == 260);
+}
+
 // IQ4_XS starts with two little-endian dwords. The first packs d and
 // eight high scale pairs. The second packs eight low scale nibbles.
 template <typename U32>
@@ -225,7 +230,7 @@ inline simd<uint32_t, 34> iq_load_mx_tile(IqTile tile, int r, uint32_t stride, i
 // strides cannot alias them. Keep K, padding and the reduction tree native.
 template <typename DEC>
 inline bool iq_compact_down(uint32_t stride) SYCL_ESIMD_FUNCTION {
-  return (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s) && (stride == 132 || stride == 260);
+  return iq_compact_down(DEC::kType, stride);
 }
 
 // Expand only the super-blocks this item consumes. Padded activation lanes

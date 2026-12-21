@@ -2896,6 +2896,8 @@ template <typename DEC, int LK, int SG, int NB, int MR, uint32_t Codes, uint32_t
 inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, int first, int count, float zero,
                                           iqk::IqCtx &ctx, const Pq &pq = {}, const size_t *entries = nullptr) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
+  static_assert(Global || DEC::kType == IqType::iq3_s || DEC::kType == IqType::q3_k,
+                "Wide K32 gathers require a compact down format");
   simd<float, MR * 8> pair(0.f), quad(0.f), half(0.f), sum(0.f);
 #pragma nounroll
   for (int i = 0; i < 8; ++i) {
@@ -3590,8 +3592,10 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
                     if (half.packed) half.row += sub * 8;
                     else half.p += sub * 8 * a.row_bytes;
                     auto compute = [&]() SYCL_ESIMD_FUNCTION {
-                      if constexpr (DEC::kType != IqType::mxfp4) {
-                        if (DEC::kType == IqType::iq3_xxs || iqk::iq_compact_down<DEC>(a.row_bytes))
+                      // Native IQ3_XXS loads each 98-byte block once, including its scale.
+                      // Only compact weights need the live K32 gathers.
+                      if constexpr (DEC::kType == IqType::iq3_s || DEC::kType == IqType::q3_k) {
+                        if (iqk::iq_compact_down<DEC>(a.row_bytes))
                           return down_3bit_live<DEC, LK, SG, NB, MR, kSlmCodes, kSlmScales>(
                               half.p, a.row_bytes, a.hoff / 32, a.inter_c / 32, a.zero, ctx);
                       }

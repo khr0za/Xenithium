@@ -908,6 +908,18 @@ void check_prefill_strips() {
   }
 }
 
+void check_wide_down_dispatch() {
+  using T = k::IqType;
+  for (int cards : {4, 8}) {
+    for (T t : {T::iq3_xxs, T::iq3_s, T::q3_k}) {
+      const auto l = k::iq_tp_layout(H, I, cards, t, t, true);
+      CHECK(!k::iqk::iq_compact_down(t, l.dn_row_bytes()) &&
+                k::iqk::iq_compact_down(t, l.device_dn_row_bytes()) == (t != T::iq3_xxs),
+            "TP%d %s wide down should gather K32 only for compact IQ3_S and Q3_K", cards, type_name(t));
+    }
+  }
+}
+
 void check_compact_down_records() {
   using namespace k::iqk;
   static_assert(kInt8CompactWords * sizeof(uint32_t) == 36);
@@ -1236,6 +1248,7 @@ int main(int argc, char **argv) {
   check_prefill_k_decoders();
   check_prefill_prequant();
   check_prefill_strips();
+  check_wide_down_dispatch();
   check_compact_down_records();
   // the TP2 layouts of the three DeepSeek expert types (no data needed)
   {
