@@ -575,8 +575,8 @@ void synthetic_checkpoint() {
       o.xiq = make_xiq([&](json::Value &x) {
         auto &layers = x.get("layers")->arr;
         for (size_t l = 0; l < layers.size(); ++l) {
-          const char *gu = (l % 4 == 0) ? "iq2_s" : (l % 4 == 1) ? "iq3_xxs" : (l % 4 == 2) ? "iq3_s" : "mxfp4";
-          const char *dn = (l % 3 == 0) ? "mxfp4" : (l % 3 == 1) ? "iq3_s" : "iq3_xxs";
+          const char *gu = (l % 5 == 0) ? "iq2_s" : (l % 5 == 1) ? "iq3_xxs" : (l % 5 == 2) ? "iq3_s" : (l % 5 == 3) ? "q3_k" : "mxfp4";
+          const char *dn = (l % 4 == 0) ? "mxfp4" : (l % 4 == 1) ? "iq3_s" : (l % 4 == 2) ? "q3_k" : "iq3_xxs";
           layers[l].set("gu", json::Value::string(gu));
           layers[l].set("dn", json::Value::string(dn));
         }

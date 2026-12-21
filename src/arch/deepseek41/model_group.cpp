@@ -1651,11 +1651,13 @@ void Model::setup_group(const l0::Loader &loader) {
       supported = cfg_.hidden == 5120 && cfg_.moe_inter == 2304 && cfg_.experts == 384 && util::env_text("XEN_IQ_ROWS") != "dp4a";
       auto has_gu_dpas = [](k::IqType t) {
         return t == k::IqType::iq1_s || t == k::IqType::iq1_m || t == k::IqType::iq2_xxs || t == k::IqType::iq2_xs ||
-               t == k::IqType::iq2_s || t == k::IqType::iq3_s || t == k::IqType::iq4_xs || t == k::IqType::mxfp4;
+               t == k::IqType::iq2_s || t == k::IqType::iq3_xxs || t == k::IqType::iq3_s || t == k::IqType::iq4_xs ||
+               t == k::IqType::q3_k || t == k::IqType::q4_k || t == k::IqType::mxfp4;
       };
       auto has_dn_dpas = [](k::IqType t) {
         return t == k::IqType::iq1_s || t == k::IqType::iq1_m || t == k::IqType::iq2_xxs || t == k::IqType::iq2_xs ||
-               t == k::IqType::iq3_xxs || t == k::IqType::iq4_xs || t == k::IqType::q6_k || t == k::IqType::mxfp4;
+               t == k::IqType::iq2_s || t == k::IqType::iq3_xxs || t == k::IqType::iq3_s || t == k::IqType::iq4_xs ||
+               t == k::IqType::q3_k || t == k::IqType::q4_k || t == k::IqType::q6_k || t == k::IqType::mxfp4;
       };
       for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
         const auto &layout = experts_->layout(m);

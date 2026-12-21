@@ -18,7 +18,7 @@ enum class GgmlType : uint32_t {
   f32 = 0, f16 = 1, q4_0 = 2, q4_1 = 3, q5_0 = 6, q5_1 = 7, q8_0 = 8, q8_1 = 9,
   q2_k = 10, q3_k = 11, q4_k = 12, q5_k = 13, q6_k = 14, q8_k = 15,
   iq2_xxs = 16, iq2_xs = 17, iq3_xxs = 18, iq1_s = 19, iq4_nl = 20, iq3_s = 21, iq2_s = 22, iq4_xs = 23,
-  i8 = 24, i16 = 25, i32 = 26, i64 = 27, f64 = 28, iq1_m = 29, bf16 = 30, mxfp4 = 39,
+  i8 = 24, i16 = 25, i32 = 26, i64 = 27, f64 = 28, iq1_m = 29, bf16 = 30, mxfp4 = 39, mxfp8 = 43,
 };
 
 const char *ggml_type_name(GgmlType t);   // "q4_k", ...; "?" for an id not in the table
@@ -94,7 +94,7 @@ class GgufModel {
   // pread of bytes [off, off + bytes) of a tensor's data (relative to the tensor's first byte).
   void read(const GgufTensor &t, uint64_t off, uint64_t bytes, void *dst) const;
   // Rows [r0, r0 + n) of a 2-D view (dims[0] x rows()) decoded to fp32: dst holds n x row_elems() floats.
-  // Types: f32, f16, bf16, q8_0, q4_k, q5_k, q6_k, q2_k, q3_k.
+  // Types: f32, f16, bf16, q8_0, q4_k, q5_k, q6_k, q2_k, q3_k, mxfp4, mxfp8.
   void read_rows_f32(const GgufTensor &t, int64_t r0, int64_t n, float *dst) const;
 
   GgufModel() = default;

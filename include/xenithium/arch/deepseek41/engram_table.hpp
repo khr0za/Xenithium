@@ -32,7 +32,7 @@ inline constexpr size_t kEngramMxfp8RowBytes = 264;             // 8 MXFP8 block
 inline constexpr size_t kEngramQ8_0RowBytes = 272;              // 8 Q8_0 blocks of 34 B (2 B fp16 + 32 B int8)
 inline constexpr size_t kEngramRowBytes = kEngramIq4nlRowBytes; // legacy IQ4_NL default
 inline constexpr size_t kEngramMaxRowBytes = kEngramQ8_0RowBytes;
-inline constexpr uint32_t kGgmlTypeMxfp8 = 43u;                 // GGML_TYPE_MXFP8 in Unsloth DeepSeek-V4.1 GGUF
+inline constexpr uint32_t kGgmlTypeMxfp8 = static_cast<uint32_t>(model::GgmlType::mxfp8);  // 43u: OCP MXFP8
 inline constexpr uint64_t kEngramPrewarmHeadroomBytes = 64ull << 30;  // 64 GiB host RAM headroom for auto page-cache pre-warm
 
 enum class EngramFormat : uint8_t { iq4_nl = 0, q6_k = 1, q8_0 = 2, mxfp8 = 3 };

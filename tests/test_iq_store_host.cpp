@@ -442,14 +442,14 @@ void test_cgroup_room() {
 }
 
 // Synthetic host-mode IqExpertStore load/gather/cold_view/resolve parity for DeepSeek TP8 (inter=2304, 8 cards)
-// across IQ3_XXS, IQ3_S, Q4_K, and MXFP4 without requiring an external GGUF folder.
+// across IQ3_XXS, IQ3_S, Q3_K, Q4_K, and MXFP4 (32-elem down sharding) without requiring an external GGUF folder.
 void test_synthetic_iq3_q4k_mxfp4_tp8() {
   namespace fs = std::filesystem;
   const fs::path root = fs::temp_directory_path() / ("iq-store-iq3-tp8-" + std::to_string(::getpid()));
   fs::remove_all(root);
   fs::create_directories(root / "native");
 
-  constexpr int kH = 256, kInter = 2304, kExp = 2, kLayers = 4, kCards = 8;
+  constexpr int kH = 256, kInter = 2304, kExp = 2, kLayers = 5, kCards = 8;
   struct LayerSpec {
     const char *gu_name, *dn_name;
     IqType gu, dn;
@@ -457,6 +457,7 @@ void test_synthetic_iq3_q4k_mxfp4_tp8() {
   const LayerSpec specs[kLayers] = {
       {"iq3_xxs", "mxfp4", IqType::iq3_xxs, IqType::mxfp4},
       {"iq3_s", "iq3_s", IqType::iq3_s, IqType::iq3_s},
+      {"q3_k", "q3_k", IqType::q3_k, IqType::q3_k},
       {"q4_k", "q4_k", IqType::q4_k, IqType::q4_k},
       {"mxfp4", "mxfp4", IqType::mxfp4, IqType::mxfp4},
   };
@@ -519,8 +520,11 @@ void test_synthetic_iq3_q4k_mxfp4_tp8() {
     const int bg = kernels::iq_block_bytes(specs[m].gu), bd = kernels::iq_block_bytes(specs[m].dn);
     const size_t gu_row = static_cast<size_t>(kH / 256) * bg;
     const size_t dn_full_row = static_cast<size_t>(kInter / 256) * bd;
-    const size_t dn_card_row = static_cast<size_t>(lay.dn_nb()) * bd;
-    bad += (lay.gu != specs[m].gu || lay.dn != specs[m].dn || lay.inter_c() != 288 || lay.dn_nb() != 2 || lay.h_pad != 224);
+    const size_t dn_card_row = static_cast<size_t>(lay.dn_row_bytes());
+    const bool mx_dn = specs[m].dn == IqType::mxfp4;
+    bad += (lay.gu != specs[m].gu || lay.dn != specs[m].dn || lay.inter_c() != 288);
+    if (mx_dn) bad += (lay.dn_nb() != 9 || lay.dn_tiles() != 2 || dn_card_row != 153);
+    else bad += (lay.dn_nb() != 2 || lay.h_pad != 224 || dn_card_row != static_cast<size_t>(2 * bd));
     for (int e = 0; e < kExp; ++e) {
       for (int c = 0; c < kCards; ++c) {
         const auto vh = kernels::iq_view(lay, hot_st.card_blob(m, e, c));
@@ -533,9 +537,10 @@ void test_synthetic_iq3_q4k_mxfp4_tp8() {
         bad += (std::memcmp(vh.up, shard.data() + u_want, gu_bytes) != 0);
         bad += (std::memcmp(vc.gate, shard.data() + g_want, gu_bytes) != 0);
         bad += (std::memcmp(vr.up, shard.data() + u_want, gu_bytes) != 0);
+        if (mx_dn) bad += (static_cast<size_t>(lay.dn_byte_offset(c)) != static_cast<size_t>(c) * 153);
         for (int n = 0; n < kH; ++n) {
           const size_t d_want = static_cast<size_t>(offs[m].dn_o) + (static_cast<size_t>(e) * kH + n) * dn_full_row +
-                                static_cast<size_t>(lay.dn_first(c)) * bd;
+                                static_cast<size_t>(lay.dn_byte_offset(c));
           bad += (std::memcmp(vh.down + static_cast<size_t>(n) * vh.dn_stride, shard.data() + d_want, dn_card_row) != 0);
           bad += (std::memcmp(vc.down + static_cast<size_t>(n) * vc.dn_stride, shard.data() + d_want, dn_card_row) != 0);
           bad += (std::memcmp(vr.down + static_cast<size_t>(n) * vr.dn_stride, shard.data() + d_want, dn_card_row) != 0);
@@ -543,7 +548,7 @@ void test_synthetic_iq3_q4k_mxfp4_tp8() {
       }
     }
   }
-  CHECK(bad == 0, "synthetic IQ3_XXS/IQ3_S/Q4_K/MXFP4 TP8 store load/gather/cold_view/resolve parity (%d mismatches)", bad);
+  CHECK(bad == 0, "synthetic IQ3_XXS/IQ3_S/Q3_K/Q4_K/MXFP4 TP8 store load/gather/cold_view/resolve parity (%d mismatches)", bad);
   fs::remove_all(root);
 }
 

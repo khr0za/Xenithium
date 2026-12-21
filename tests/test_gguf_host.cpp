@@ -159,6 +159,70 @@ void test_parser() {
   std::filesystem::remove_all(dir);
 }
 
+void test_mxfp8() {
+  CHECK(static_cast<uint32_t>(GgmlType::mxfp8) == 43u);
+  CHECK(std::strcmp(ggml_type_name(GgmlType::mxfp8), "mxfp8") == 0);
+  CHECK(ggml_block_elems(GgmlType::mxfp8) == 32 && ggml_block_bytes(GgmlType::mxfp8) == 33);
+  CHECK(ggml_row_bytes(GgmlType::mxfp8, 256) == 264);
+
+  uint8_t blk[33] = {};
+  blk[0] = 127;       // E8M0 scale = 1.0
+  blk[1 + 0] = 0x00;  // +0.0
+  blk[1 + 1] = 0x38;  // +1.0
+  blk[1 + 2] = 0xb8;  // -1.0
+  blk[1 + 3] = 0x7e;  // +448.0
+  blk[1 + 4] = 0x01;  // +2^-9
+  blk[1 + 5] = 0x07;  // +7 * 2^-9
+  blk[1 + 6] = 0x7f;  // NaN
+  float y[32] = {};
+  gguf_dequant_row(GgmlType::mxfp8, blk, y, 32);
+  CHECK(y[0] == 0.0f && y[1] == 1.0f && y[2] == -1.0f && y[3] == 448.0f);
+  CHECK(y[4] == (1.0f / 512.0f) && y[5] == (7.0f / 512.0f) && std::isnan(y[6]));
+
+  blk[0] = 129;  // E8M0 scale = 4.0
+  gguf_dequant_row(GgmlType::mxfp8, blk, y, 32);
+  CHECK(y[1] == 4.0f && y[4] == (1.0f / 128.0f));
+
+  blk[0] = 0;  // E8M0 scale = 2^-127
+  gguf_dequant_row(GgmlType::mxfp8, blk, y, 32);
+  CHECK(y[1] == std::ldexp(1.0f, -127));
+
+  blk[0] = 255;  // E8M0 NaN
+  gguf_dequant_row(GgmlType::mxfp8, blk, y, 32);
+  CHECK(std::isnan(y[1]));
+
+  // Round-trip synthetic single-shard GGUF v3 file with an MXFP8 tensor (2 rows x 256 cols = 528 B).
+  const std::string dir = (std::filesystem::temp_directory_path() / ("xen-gguf-mxfp8-" + std::to_string(::getpid()))).string();
+  std::filesystem::create_directories(dir);
+  const std::string path = dir + "/engram-mxfp8.gguf";
+  W w;
+  w.put<uint32_t>(0x46554747u);
+  w.put<uint32_t>(3);
+  w.put<uint64_t>(1);
+  w.put<uint64_t>(0);
+  w.str("per_layer_token_embd.weight");
+  w.put<uint32_t>(2), w.put<uint64_t>(256), w.put<uint64_t>(2);
+  w.put<uint32_t>(43), w.put<uint64_t>(0);
+  while (w.b.size() % 32) w.b.push_back(0);
+  std::vector<uint8_t> raw(2 * 264, 0);
+  for (int b = 0; b < 16; ++b) {
+    raw[static_cast<size_t>(b) * 33] = 127;
+    raw[static_cast<size_t>(b) * 33 + 1] = 0x38;  // +1.0
+    raw[static_cast<size_t>(b) * 33 + 2] = 0xc0;  // -2.0
+  }
+  w.b.insert(w.b.end(), raw.begin(), raw.end());
+  FILE *f = std::fopen(path.c_str(), "wb");
+  std::fwrite(w.b.data(), 1, w.b.size(), f);
+  std::fclose(f);
+  const GgufModel g = GgufModel::open(path);
+  const GgufTensor &t = g.at("per_layer_token_embd.weight");
+  CHECK(t.type == GgmlType::mxfp8 && t.rows() == 2 && t.row_elems() == 256 && t.row_bytes() == 264 && t.bytes == 528);
+  std::vector<float> got(256, 0.f);
+  g.read_rows_f32(t, 1, 1, got.data());
+  CHECK(got[0] == 1.0f && got[1] == -2.0f && got[32] == 1.0f && got[33] == -2.0f);
+  std::filesystem::remove_all(dir);
+}
+
 void test_real() {
   const char *env = std::getenv("XEN_GLM_GGUF");
   const std::string dir = env ? env : "";
@@ -179,6 +243,7 @@ void test_real() {
 
 int main() {
   test_decoders();
+  test_mxfp8();
   test_parser();
   test_real();
   if (failures) {

@@ -381,10 +381,13 @@ const char *iq_name(GgmlType t) {
     case GgmlType::iq2_s: return "iq2_s";
     case GgmlType::iq1_m: return "iq1_m";
     case GgmlType::iq1_s: return "iq1_s";
+    case GgmlType::iq3_xxs: return "iq3_xxs";
     case GgmlType::iq3_s: return "iq3_s";
     case GgmlType::iq4_xs: return "iq4_xs";
-    case GgmlType::q4_k: return "q4_k";  // Q4_K_M: gate, up and half of the down tensors
-    case GgmlType::q6_k: return "q6_k";  // Q4_K_M: the other down tensors
+    case GgmlType::q3_k: return "q3_k";    // UD-IQ3_XXS / UD-IQ3_S: sensitive MoE layers
+    case GgmlType::q4_k: return "q4_k";    // Q4_K_M: gate, up and half of the down tensors
+    case GgmlType::q6_k: return "q6_k";    // Q4_K_M: the other down tensors
+    case GgmlType::mxfp4: return "mxfp4";  // UD-IQ3_* / UD-Q4_K_XL: 4-bit MXFP4 experts
     default: break;
   }
   throw std::runtime_error(std::string("routed experts of type ") + model::ggml_type_name(t) + " are not an XIQ type of this pack");

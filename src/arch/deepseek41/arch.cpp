@@ -248,7 +248,7 @@ int64_t xiq_int(const json::Value &o, const std::string &key, const std::string 
   return static_cast<int64_t>(x->num);
 }
 
-// The expert types this build decodes. q6_k is down-only; all IQ/Q4_K/MXFP4 types work for gate, up, and down.
+// The expert types this build decodes. q6_k is down-only; all IQ/Q3_K/Q4_K/MXFP4 types work for gate, up, and down.
 kernels::IqType xiq_type(const std::string &s, const std::string &where, bool down) {
   using kernels::IqType;
   if (s == "iq1_m") return IqType::iq1_m;
@@ -259,10 +259,11 @@ kernels::IqType xiq_type(const std::string &s, const std::string &where, bool do
   if (s == "iq3_xxs") return IqType::iq3_xxs;
   if (s == "iq3_s") return IqType::iq3_s;
   if (s == "iq4_xs") return IqType::iq4_xs;
+  if (s == "q3_k") return IqType::q3_k;
   if (s == "q4_k") return IqType::q4_k;
   if (s == "mxfp4") return IqType::mxfp4;
   if (s == "q6_k" && down) return IqType::q6_k;
-  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq1_s, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, q4_k, mxfp4" +
+  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq1_s, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, q3_k, q4_k, mxfp4" +
            (down ? ", and q6_k for down)" : " for gate and up)"));
 }
 
