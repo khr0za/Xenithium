@@ -2135,7 +2135,7 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
 }
 
 // Verify P18-C1: Decode Copy-Engine intra-socket RS+AG (kQuadCeMinRows=12 TP4, kOctDecodeCeMinRows=16 TP8),
-// kWideRsMaxTokens=32 lifted MPK/wide-RS bounds, dedicated 1.44 MiB/card dec_recv (0 quad.inbox pollution),
+// kWideRsMaxTokens=32 lifted MPK/wide-RS bounds, dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution),
 // disjoint 8 KiB graph-mode flags & device counters, and bit-exact TP8/TP4 + OctCeAgMhcPostPreMpkK parity at R=8..32.
 bool p18c1_decode_ce_and_r32_mpk() {
   namespace k = xenithium::kernels;
@@ -2147,7 +2147,7 @@ bool p18c1_decode_ce_and_r32_mpk() {
       hop3::kCePollBackoff != 16u || hop3::kDecCeMaxN != 5120)
     return false;
   if ((hop3::kDecCeRsParityBytes % 4096u) != 0 || (hop3::kDecCeAgParityBytes % 4096u) != 0 ||
-      (hop3::kDecCeRecvBytes % 4096u) != 0 || hop3::kDecCeRecvBytes != 1474560u)
+      (hop3::kDecCeRecvBytes % 4096u) != 0 || hop3::kDecCeRecvBytes != 2949120u)
     return false;
   if (hop3::ce_dec_rs_off(0) != 0u || hop3::ce_dec_rs_off(1) != hop3::kDecCeRsParityBytes ||
       hop3::ce_dec_ag_off(0) != 2u * hop3::kDecCeRsParityBytes ||
@@ -2212,6 +2212,23 @@ bool p18c1_decode_ce_and_r32_mpk() {
         if (static_cast<size_t>(rows) * static_cast<size_t>(stripes) > mail::kQuadSplitItems) return false;
         if (!hop3::can_fuse_striped_decode_mhc_mpk(plan, ms32, &dummy_nw)) return false;
         if (!hop3::can_fuse_quad_decode_mhc_mpk(4, rows, ms64, &dummy_nw)) return false;
+        for (bool b16 : {false, true}) {
+          const size_t rs_b = hop3::ce_peer_stride_bytes(rows, plan.width(), b16);
+          const size_t ag_b = hop3::ce_peer_stride_bytes(rows, plan.width(), true);
+          const size_t ss_off = (3u * rs_b + ag_b + 255u) & ~size_t(255u);
+          const size_t ss_bytes = static_cast<size_t>(rows) * 64u * sizeof(float);
+          if (3u * rs_b > hop3::kDecCeRsParityBytes || 3u * ag_b > hop3::kDecCeAgParityBytes) return false;
+          if (ss_off + ss_bytes > plan.slot() * sizeof(float)) return false;
+        }
+      }
+    }
+
+    // TP8 rows 33..64 (B=16 at depths 2 and 3): each copy fits its dec_recv region. Only n 5120 splits, from row 52.
+    if (hop3::kDecCeMaxTokens != 64) return false;
+    for (int rows : {33, 48, 51, 52, 64}) {
+      for (Format fmt : {Format::bf16, Format::fp32}) {
+        const hop3::Plan plan{rows, H, H, rows & 1, fmt, H, true, rows};
+        if (plan.split_rs() != (H == 5120 && rows >= 52)) return false;
         for (bool b16 : {false, true}) {
           const size_t rs_b = hop3::ce_peer_stride_bytes(rows, plan.width(), b16);
           const size_t ag_b = hop3::ce_peer_stride_bytes(rows, plan.width(), true);
@@ -2416,7 +2433,7 @@ int main() {
   unsetenv("XEN_WIRE_HOP1_BF16");
   unsetenv("XEN_WIRE_RS_HOP3_AG");
   const hop3::Policy defaults;
-  if (defaults.format(32) != Format::bf16 || !defaults.rs || !defaults.hop1_bf16) {
+  if (defaults.format(32) != Format::bf16 || !defaults.rs || defaults.hop1_bf16) {
     std::fprintf(stderr, "Hop 3 default failed\n");
     return 1;
   }

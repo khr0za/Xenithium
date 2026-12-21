@@ -17,7 +17,8 @@ struct Policy {
   Format fallback = util::env_unless_zero("XEN_WIRE_HOP3_BF16") ? Format::bf16 : Format::fp32;
 
   bool rs = util::env_unless_zero("XEN_WIRE_RS_HOP3_AG");
-  bool hop1_bf16 = util::env_unless_zero("XEN_WIRE_HOP1_BF16");
+  // Opt-in: the BF16 first hop raises ccs and bcs CAT faults on eight B70 cards. The cause is not known.
+  bool hop1_bf16 = util::env_is_one("XEN_WIRE_HOP1_BF16");
 
   // Other widths can share an FP32 mailbox with the fused HC mixer.
   bool quad_bf16(int n) const { return n >= 4096 && (n % 4096 == 0 || n % 5120 == 0) && hop1_bf16; }
@@ -69,13 +70,14 @@ inline constexpr size_t kCeFlagLineStride = 16;   // 64 B per sender rank
 inline constexpr uint32_t kCeSeqs = 4096;         // monotonic seq in [1, kCeSeqs)
 inline constexpr uint64_t kCePollBackoff = 16;    // L2-cached intra-socket CE flag poll backoff (5.7 ns)
 inline constexpr int kQuadCeMinRows = 12;         // TP4 decode/prefill CE RS+AG crossover (matches kOwnerShareCopyMinRows)
-inline constexpr int kOctDecodeCeMinRows = 16;    // TP8 non-split decode CE RS+AG crossover (R=16..32)
+inline constexpr int kOctDecodeCeMinRows = 16;    // TP8 non-split decode CE RS+AG crossover (R=16..64)
 inline constexpr int kDecCeMaxN = 5120;           // max decode width for dedicated dec_recv buffer (0 inbox pollution)
+inline constexpr int kDecCeMaxTokens = 64;        // max TP8 decode rows in dec_recv (B=16 at depth 3)
 inline constexpr size_t kDecCeRsParityBytes =
-    3u * static_cast<size_t>(kWideRsMaxTokens) * static_cast<size_t>(kDecCeMaxN / 4) * sizeof(float);  // 480 KiB
+    3u * static_cast<size_t>(kDecCeMaxTokens) * static_cast<size_t>(kDecCeMaxN / 4) * sizeof(float);  // 960 KiB
 inline constexpr size_t kDecCeAgParityBytes =
-    3u * static_cast<size_t>(kWideRsMaxTokens) * static_cast<size_t>(kDecCeMaxN / 4) * sizeof(uint16_t);  // 240 KiB
-inline constexpr size_t kDecCeRecvBytes = 2u * kDecCeRsParityBytes + 2u * kDecCeAgParityBytes;            // 1,440 KiB
+    3u * static_cast<size_t>(kDecCeMaxTokens) * static_cast<size_t>(kDecCeMaxN / 4) * sizeof(uint16_t);  // 480 KiB
+inline constexpr size_t kDecCeRecvBytes = 2u * kDecCeRsParityBytes + 2u * kDecCeAgParityBytes;            // 2,880 KiB
 
 inline constexpr uint32_t ce_next_seq(uint32_t seq) { return seq % (kCeSeqs - 1u) + 1u; }
 inline constexpr int ce_send_order(int rank, int k) { return (rank + k) & 3; }
@@ -1069,10 +1071,10 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       fuse_mhc && can_fuse_striped_decode_mhc_mpk(plan, mhc->shape, mhc->norm_w) &&
       mhc->scratch.part != nullptr && mhc->scratch.count != nullptr && wide_rs_i8_enabled(q);
   float *ss_scratch = oct ? plan.scratch(dma.buf[quad.card]) : nullptr;
-  // TP8 Wide Decode Copy-Engine Intra-Socket RS+AG (R=16..32, H=4096/5120):
-  // uses dedicated 1.44 MiB/card dec_recv (0 quad.inbox pollution -> replay-safe with StepGraph shader interleaving),
+  // TP8 Wide Decode Copy-Engine Intra-Socket RS+AG (R=16..64, H=4096/5120):
+  // uses dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution -> replay-safe with StepGraph shader interleaving),
   // Copy-Engine cross-socket Hop 3, and 40-WG OctCeAgMhcPostPreMpkK (full 32-core saturation).
-  const bool dec_ce_eligible = oct && !split && tokens >= kOctDecodeCeMinRows && tokens <= kWideRsMaxTokens &&
+  const bool dec_ce_eligible = oct && !split && tokens >= kOctDecodeCeMinRows && tokens <= kDecCeMaxTokens &&
                                plan.token_width == plan.n && plan.n <= kDecCeMaxN &&
                                (plan.format != Format::i8 || fuse_i8);
   if (dec_ce_eligible) {
@@ -1508,8 +1510,8 @@ sycl::event oct_intra_quad_rs_only(sycl::queue &q, int rows, int n, const PairWi
   const size_t stripes = plan.width() / N;
   const size_t slot_base = pair_slot_at(plan.parity, 0, n, 0);
 
-  // TP8 Wide Decode Copy-Engine RS-only path (R=16..32, zero quad.inbox pollution, StepGraph-safe).
-  if (!split && tokens >= kOctDecodeCeMinRows && tokens <= kWideRsMaxTokens && plan.token_width == plan.n &&
+  // TP8 Wide Decode Copy-Engine RS-only path (R=16..64, zero quad.inbox pollution, StepGraph-safe).
+  if (!split && tokens >= kOctDecodeCeMinRows && tokens <= kDecCeMaxTokens && plan.token_width == plan.n &&
       plan.n <= kDecCeMaxN && (plan.format != Format::i8 || plan.fuse_rs_i8())) {
     const size_t rs_peer_b = ce_peer_stride_bytes(tokens, plan.width(), b16);
     if (3u * rs_peer_b <= kDecCeRsParityBytes && 3u * rs_peer_b <= plan.slot() * sizeof(float)) {

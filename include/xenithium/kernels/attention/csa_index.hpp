@@ -21,6 +21,7 @@
 // stored latent and index key, and iq after the rope, round to bf16; the rest is fp32.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -123,5 +124,23 @@ CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows,
 // native speculative tree path whose verify pass skipped compressed KV mutation). Does not run indexing or selection.
 CsaIndexEvents csa_index_store(sycl::queue &q, const CsaShape &s, int layer, int rows, const csa_bf16 *x,
                                const CsaIndexWeights &w, CsaKv *kv, const CsaStep &step, const CsaIndexScratch &sc);
+
+// The exchange of a sharded prefill selection: card c selected the rows [first[c], first[c + 1]) into sel[c], and every
+// card needs every row. Cards 0-3 are on one socket and cards 4-7 on the other. A card reads the rows of its own socket
+// from the peers' sel, and the rows of the other socket from host memory. Both use its copy engine.
+// Per card: csa_index_gather_stage, a host wait for q, a barrier of all cards, csa_index_gather.
+// An owner must not write its rows again before its socket's cards have read them. A cross-card sum between the gather
+// and that write is enough, because q's work after the gather waits for the copies.
+// The first copy from a peer's buffer maps it and can block until the owner's queue is idle. Run one exchange for each
+// sel at init, card by card, while all queues are idle.
+struct CsaIndexGather {
+  int card = 0, cards = 0;         // at most 8 cards
+  std::array<int, 9> first{};      // [cards + 1] the shards' row bounds, ascending
+  std::array<CsaSel, 8> sel{};     // [cards] every card's selection
+  CsaSel host;                     // the same arrays in pinned host memory (more than 4 cards)
+  int top_k = 0, cand_blocks = 0;  // CsaShape's. cand_blocks 0: no candidate source, ids and n only
+};
+void csa_index_gather_stage(sycl::queue &q, const CsaIndexGather &g);
+sycl::event csa_index_gather(sycl::queue &q, const CsaIndexGather &g);
 
 }  // namespace xenithium::kernels

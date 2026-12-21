@@ -2,6 +2,8 @@
 #include "xenithium/kernels/attention/csa_index.hpp"
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -12,6 +14,9 @@
 #include "topk_wg.hpp"
 
 namespace xenithium::kernels {
+namespace hop3 {
+sycl::queue *copy_queue(sycl::queue &q);  // comm/wire_hop3.hpp
+}
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -1298,6 +1303,64 @@ CsaIndexEvents csa_index_store(sycl::queue &q, const CsaShape &s, int layer, int
   e.x = dense_gemm(q, rows, x, streamed(w.x), sc.yx);
   e.store = store(q, s, ro, rows, w, k, sw, sc, e.store_first);
   return e;
+}
+
+namespace {
+struct SelRows {
+  const CsaSel *dst = nullptr, *src = nullptr;
+  int lo = 0, hi = 0;
+};
+
+// Copies start after q's earlier work, and q's later work waits for them. Without a copy engine they run on q.
+sycl::event copy_sel_rows(sycl::queue &q, const CsaIndexGather &g, std::span<const SelRows> parts) {
+  sycl::queue *ce = hop3::copy_queue(q);
+  sycl::queue &cq = ce ? *ce : q;
+  const sycl::event before = q.ext_oneapi_submit_barrier();
+  sycl::event last = before;
+  for (const SelRows &p : parts) {
+    if (p.hi <= p.lo) continue;
+    const auto copy = [&](int32_t *dst, const int32_t *src, int width) {
+      const size_t at = static_cast<size_t>(p.lo) * static_cast<size_t>(width);
+      const size_t words = static_cast<size_t>(p.hi - p.lo) * static_cast<size_t>(width);
+      last = cq.memcpy(dst + at, src + at, words * sizeof(int32_t), before);
+    };
+    copy(p.dst->ids, p.src->ids, g.top_k);
+    copy(p.dst->n, p.src->n, 1);
+    if (g.cand_blocks > 0) {
+      copy(p.dst->blocks, p.src->blocks, g.cand_blocks);
+      copy(p.dst->nblocks, p.src->nblocks, 1);
+    }
+  }
+  return q.ext_oneapi_submit_barrier({last});
+}
+
+void check_gather(const CsaIndexGather &g) {
+  if (g.cards < 1 || g.cards > 8 || g.card < 0 || g.card >= g.cards || g.top_k < 1)
+    throw std::invalid_argument("csa_index_gather: card or shape out of range");
+}
+}  // namespace
+
+void csa_index_gather_stage(sycl::queue &q, const CsaIndexGather &g) {
+  check_gather(g);
+  if (g.cards <= 4) return;  // one socket: the peers read sel
+  const size_t c = static_cast<size_t>(g.card);
+  const SelRows own{&g.host, &g.sel[c], g.first[c], g.first[c + 1]};
+  copy_sel_rows(q, g, {&own, 1});
+}
+
+sycl::event csa_index_gather(sycl::queue &q, const CsaIndexGather &g) {
+  check_gather(g);
+  const CsaSel *dst = &g.sel[static_cast<size_t>(g.card)];
+  std::array<SelRows, 4> parts{};
+  size_t n = 0;
+  const auto add = [&](const CsaSel &src, int c0, int c1) {
+    parts[n++] = {dst, &src, g.first[static_cast<size_t>(c0)], g.first[static_cast<size_t>(c1)]};
+  };
+  const int sock = g.card & ~3, other = sock ^ 4;
+  for (int o = sock; o < std::min(sock + 4, g.cards); ++o)
+    if (o != g.card) add(g.sel[static_cast<size_t>(o)], o, o + 1);
+  if (g.cards > 4) add(g.host, other, std::min(other + 4, g.cards));
+  return copy_sel_rows(q, g, {parts.data(), n});
 }
 
 }  // namespace xenithium::kernels

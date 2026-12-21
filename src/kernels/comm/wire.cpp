@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __linux__
@@ -3167,6 +3169,7 @@ struct QuadCeEntry {
 struct QuadCeCache {
   std::mutex mu;
   std::unordered_map<QuadCeKey, std::unique_ptr<QuadCeEntry>, QuadCeKeyHash> map;
+  std::unordered_set<ze_context_handle_t> prewarmed;  // contexts whose init is over (prewarm_quad_ce)
 };
 QuadCeCache &quad_ce_cache() {
   static auto *cache = new QuadCeCache();
@@ -3182,7 +3185,7 @@ QuadCeEntry *find_quad_ce_locked(QuadCeCache &cache, ze_context_handle_t zctx, c
 }
 
 QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t inbox_words, bool mark_dirty,
-                                    bool allow_recording = false) {
+                                    bool allow_recording = false, bool prewarm = false) {
   const bool recording = queue_is_recording(q);
   if (!quad.complete() || q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero || !q.is_in_order())
     return nullptr;
@@ -3215,6 +3218,7 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
 
   auto &cache = quad_ce_cache();
   std::unique_lock<std::mutex> lk(cache.mu);
+  if (prewarm) cache.prewarmed.insert(zctx);
   const auto it = cache.map.find(key);
   if (it != cache.map.end()) {
     QuadCeEntry *e = it->second.get();
@@ -3237,6 +3241,14 @@ QuadCeEntry *lookup_or_init_quad_ce(sycl::queue &q, const WireQuad &quad, size_t
       }
       return e;
     }
+  }
+
+  // The residency calls, IPC exports and copy probes below must not race traffic. After a prewarm, every card of the
+  // socket misses here and takes the shader path.
+  if (!prewarm && cache.prewarmed.contains(zctx)) {
+    static std::once_flag once;
+    std::call_once(once, [] { std::fprintf(stderr, "wire: a quad inbox set was not prewarmed, its copy-engine path is off\n"); });
+    return nullptr;
   }
 
   auto entry = std::make_unique<QuadCeEntry>();
@@ -3459,7 +3471,7 @@ bool try_reduce_quad_ce(sycl::queue &q, int rows, int n, const float *part, cons
                             3u * ag_full_b <= hop3::kDecCeAgParityBytes;
 
   if (use_dec_recv) {
-    // Wide decode TP4 CE RS+AG (R=12..32): uses dedicated 1.44 MiB/card dec_recv (0 quad.inbox pollution ->
+    // Wide decode TP4 CE RS+AG (R=12..32): uses dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution ->
     // 100% StepGraph replay-safe with shader R=1..11 interleaving) and 40-WG OctCeAgMhcPostPreMpkK.
     const bool recording = queue_is_recording(q);
     QuadCeEntry *e = lookup_or_init_quad_ce(q, quad, 0, false, true);
@@ -3700,6 +3712,17 @@ bool try_reduce_quad_ce(sycl::queue &q, int rows, int n, const float *part, cons
   return true;
 }
 }  // namespace
+
+bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad) {
+  const bool ready = lookup_or_init_quad_ce(q, quad, 0, false, false, true) != nullptr;
+  if (!quad.complete() || quad.cards != kWireOctMax) return ready;
+  // Hop 3 writes the other socket's buffer from this card's copy queue: run that queue's first cross-socket copy now.
+  const float *own = quad.dma.buf[static_cast<size_t>(quad.card)];
+  float *peer = quad.dma.buf[static_cast<size_t>(quad.card ^ 4)];
+  sycl::queue *cq = own && peer ? hop3::copy_queue(q) : nullptr;
+  if (cq) cq->memcpy(peer, own, 64).wait();
+  return ready;
+}
 
 hop3::CeQuadInfo hop3::ce_prepare_tp8(sycl::queue &q, const WireQuad &quad, int n, int ring_slots) {
   CeQuadInfo info{};
