@@ -7,12 +7,18 @@
 //   3. engram_add (single-pass fused sk/sx/dot ESIMD gate, H=5120, S=4) vs fp64 engram_ref_add.
 //   4. mHC (ESIMD mhc_pre, mhc_post_pre, mhc_post, mhc_collapse, H=5120, lag_pre=true, Sinkhorn-20,
 //      single-pass cached vs uncached bit-exactness) vs fp64 mhc_pre_ref / mhc_post_ref / mhc_collapse_ref.
+#include "../src/arch/deepseek41/engram_table.hpp"
+#include "xenithium/arch/deepseek41/engram_table.hpp"
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <random>
 #include <string>
@@ -162,7 +168,7 @@ void test_moe_route() {
                 sp_max_abs, sp_max_rel);
   expect(sp_max_rel <= 1e-6 && sp_max_abs <= 1e-5, msg);
 
-  // 1b. Fused DPAS k-split=16 router GEMV + sqrt_softplus + bias + top-6 + MoeRoute struct across B=1,4,6,16.
+  // 1b. Fused DPAS k-split=16 router GEMV + sqrt_softplus + bias + top-6 + MoeRoute struct across B=1..32.
   constexpr int H = 5120, E = 384, K = 6, KS = 16, kGroup = 128, kGroups = H / kGroup, kTiles = E / 16;
   constexpr float kScale = 1.5f, kFloor = 1e-20f;
   std::mt19937 rng(4101);
@@ -181,7 +187,7 @@ void test_moe_route() {
     rw[121 * H + h] = rw[120 * H + h];
   }
 
-  for (const int B : {1, 4, 6, 16}) {
+  for (int B = 1; B <= 32; ++B) {
     std::vector<float> x(static_cast<size_t>(B) * H);
     for (auto &v : x) v = bf16_round(nd(rng) * 0.5f);
 
@@ -210,6 +216,19 @@ void test_moe_route() {
           logits_f[static_cast<size_t>(r) * E + t * 16 + lane] = sum;
         }
       }
+    }
+    // The standalone dense launch processes one row at a time per accumulator.
+    // Check every split boundary on the last live row of each dispatch shape.
+    bool same = true;
+    for (int e = 0; e < E; ++e) {
+      float sum = 0;
+      for (int p = 0; p < KS; ++p) {
+        float partial = 0;
+        for (int h = p * kGroups / KS * kGroup; h < (p + 1) * kGroups / KS * kGroup; ++h)
+          partial += x[(B - 1) * H + h] * rw[e * H + h];
+        sum += partial;
+      }
+      same &= std::memcmp(&sum, &logits_f[(B - 1) * E + e], sizeof(float)) == 0;
     }
     // Check GEMV parity vs fp64 on row 0 and last row; also inject extreme-logit row at r == B - 1 if B >= 4.
     for (int r : {0, B - 1}) {
@@ -260,6 +279,23 @@ void test_moe_route() {
       const float d = z + kFloor;
       for (int j = 0; j < K; ++j) got_w[r][j] = (pv[j] / d) * kScale;
 
+      // Standalone top-k by descending fp32 score with the lower ID first.
+      std::array<int, E> order;
+      std::array<float, E> scores;
+      for (int e = 0; e < E; ++e) {
+        order[e] = e;
+        scores[e] = sqrt_softplus_esimd(lr[e]) + bias[e];
+      }
+      std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+      });
+      float total = 0;
+      for (int j = 0; j < K; ++j) total += sqrt_softplus_esimd(lr[order[j]]);
+      for (int j = 0; j < K; ++j) {
+        const float weight = sqrt_softplus_esimd(lr[order[j]]) / (total + kFloor) * kScale;
+        same &= order[j] == got_ids[r][j] && std::memcmp(&weight, &got_w[r][j], sizeof(float)) == 0;
+      }
+
       // Independent llama.cpp fp64 reference
       std::vector<double> pr(E), sel(E);
       for (int e = 0; e < E; ++e) {
@@ -304,9 +340,104 @@ void test_moe_route() {
       for (int j = 1; j < K; ++j) list_ok &= rslots[j] > rslots[j - 1];
     }
     std::snprintf(msg, sizeof msg,
-                  "moe_route B=%d (E=384, K=6, H=5120): top-6 id mismatches=%d, weight max_abs_diff=%.2e, logit max_abs_diff=%.2e, list=%s",
-                  B, id_mismatch, w_max_abs, logit_max_abs, list_ok ? "ok" : "bad");
-    expect(id_mismatch == 0 && w_max_abs <= 1e-5 && logit_max_abs <= 1e-4 && list_ok, msg);
+                  "moe_route B=%d (E=384, K=6, H=5120): dense bits=%s, top-6 id mismatches=%d, weight max_abs_diff=%.2e, logit max_abs_diff=%.2e, list=%s",
+                  B, same ? "equal" : "different", id_mismatch, w_max_abs, logit_max_abs, list_ok ? "ok" : "bad");
+    expect(same && id_mismatch == 0 && w_max_abs <= 1e-5 && logit_max_abs <= 1e-4 && list_ok, msg);
+  }
+}
+
+namespace ds = xenithium::arch::deepseek41;
+namespace eg = ds::engram;
+
+void test_engram_projection() {
+  // Two 128-k groups catch an incorrect stride at the first group boundary.
+  constexpr int n = eg::outputs, kdim = 256;
+  std::mt19937 gen(141);
+  std::vector<int8_t> codes(n * kdim), packed(codes.size());
+  for (auto &v : codes) v = static_cast<int>(gen() % 255) - 127;
+  k::pack_dense_i8(codes.data(), n, kdim, packed.data());
+  bool ok = true;
+  for (int base : {0, 4}) {
+    int next = 0;
+    for (int rank = base; rank < base + 4; ++rank) {
+      ok &= eg::shard_begin(rank) == next;
+      for (int c = next; c < next + eg::shard_cols; c += 16)
+        for (int i = 0; i < kdim; i += 16) {
+          const auto *p = packed.data() + eg::pair_offset(n, c, i);
+          for (int lane = 0; lane < 16; ++lane)
+            for (int j = 0; j < 16; ++j)
+              ok &= p[j / 2 * 32 + lane * 2 + j % 2] == codes[(c + lane) * kdim + i + j];
+        }
+      next += eg::shard_cols;
+    }
+    ok &= next == n;
+  }
+  expect(ok, "L1 each quad covers the full dense matrix in DPAS order");
+
+  constexpr int cols = 64, dim = eg::width;
+  struct Output final : eg::Buffers {
+    float data[eg::max_rows * cols];
+    std::atomic<int> done{0};
+    Output() { kv = data; }
+    void reset() override { done = 0; }
+    void publish(int rows) override {
+      done = rows;
+      done.notify_one();
+    }
+  };
+  // Exact fp32 products and partials let us compare every bit with dense_ref_i8.
+  std::vector<uint8_t> table(97 * ds::kEngramRowBytes);
+  for (auto &v : table) v = gen();
+  for (size_t i = 0; i < table.size(); i += 18) {
+    const _Float16 d = 1.f / 128;
+    std::memcpy(table.data() + i, &d, 2);
+  }
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+  if (!file || std::fwrite(table.data(), 1, table.size(), file.get()) != table.size() || std::fflush(file.get())) {
+    expect(false, "write synthetic Engram rows");
+    return;
+  }
+  if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) {
+    std::puts("SKIP L14 CPU projection requires AVX2 and FMA");
+    return;
+  }
+  ds::EngramIds hash;
+  hash.layers = {1, 14};
+  const auto path = "/proc/self/fd/" + std::to_string(fileno(file.get()));
+  ds::EngramTable warm(hash, path, 0, 97, {false, 1u << 16, 1000., 1});
+  setenv("XEN_ENGRAM_CPU_ASYNC", "1", 1);
+  for (int i = 0; i < cols * dim; ++i) codes[i] = static_cast<int>(gen() % 31) - 15;
+  k::pack_dense_i8(codes.data(), cols, dim, packed.data());
+  std::vector<float> scale(cols);
+  for (int c = 0; c < cols; ++c) scale[c] = (1 + c % 7) / 1024.f;
+  uint64_t generation = 0;
+  for (int rows : {1, 4, 6, 8, 16, 24, 32, 3, 6, 1}) {
+    std::vector<int64_t> ids(rows * ds::kEngramRowsPerToken);
+    for (auto &id : ids) id = gen() % 97;
+    std::vector<uint16_t> gathered(rows * 2 * dim);
+    auto gather = [&] {
+      warm.gather(ids.data(), rows, gathered.data());
+      return eg::current.lock();
+    };
+    auto step = rows == 24 ? std::async(std::launch::async, gather).get() : gather();
+    if (!step || !step->cpu || step->rows != rows || step->generation != ++generation) {
+      expect(false, "table starts CPU projection for the active step");
+      return;
+    }
+    if (!step->buffers) {
+      step->buffers = std::make_unique<Output>();
+      step->bind(packed.data(), scale.data(), cols);
+    }
+    auto &output = static_cast<Output &>(*step->buffers);
+    std::vector<float> x(rows * dim);
+    for (int r = 0; r < rows; ++r)
+      for (int j = 0; j < dim; ++j) x[r * dim + j] = k::bf16_value(gathered[(2 * r + 1) * dim + j]);
+    std::vector<double> ref(rows * cols);
+    k::dense_ref_i8(x.data(), codes.data(), scale.data(), rows, cols, dim, ref.data());
+    output.done.wait(0);
+    ok = output.done == rows;
+    for (size_t i = 0; i < ref.size(); ++i) ok &= output.kv[i] == static_cast<float>(ref[i]);
+    expect(ok, "async L14 gather and projection vs dense_ref_i8 R=" + std::to_string(rows));
   }
 }
 
@@ -707,6 +838,7 @@ void test_mhc() {
 }  // namespace
 
 int main() {
+  test_engram_projection();
   test_moe_route();
   test_head();
   test_engram_add();
