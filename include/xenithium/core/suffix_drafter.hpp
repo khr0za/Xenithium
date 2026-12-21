@@ -54,6 +54,30 @@ constexpr int b1_verify_rows_ceil(int active_rows, int cap = 64) {
   return aligned < cap ? aligned : cap;
 }
 
+// Quantized B=1 verify row counts for draftless lookup mode (no --mtp): omits
+// R=2..6 so sparse-MoE bare decode never spawns mid-decode graph recordings or
+// low-tau multi-row steps.
+inline constexpr int kB1DraftlessBuckets[] = {1, 8, 12, 16, 24, 32, 48, 64};
+
+constexpr int b1_draftless_verify_rows(int active_rows, int cap = 64) {
+  if (cap < 1 || active_rows <= 1) return 1;
+  const int lim = active_rows < cap ? active_rows : cap;
+  if (cap < 8) return lim >= cap ? cap : 1;
+  int best = 1;
+  for (int b : kB1DraftlessBuckets) {
+    if (b <= lim) best = b;
+    else break;
+  }
+  return best;
+}
+
+// Power-of-2 CSA step-graph bound matching deepseek41::StepGraphKey::make (1024..2^30).
+constexpr int64_t csa_graph_bound(int64_t need) {
+  int64_t bound = 1024;
+  while (bound < need && bound < (int64_t{1} << 30)) bound *= 2;
+  return bound;
+}
+
 struct SuffixProposal {
   std::vector<int32_t> tokens;
   std::vector<int> parents;   // empty = chain; non-empty = tree of 1 + tokens.size() (-1 at root, 0 <= p[j] < j)
@@ -244,6 +268,7 @@ class SuffixDrafter {
   static constexpr int kMaxMatch = 64;
   static constexpr int kMaxTreeNodes = GlobalRamCorpus::kMaxTreeNodes;
   static constexpr int kLaunchSkipMatch = 16;
+  static constexpr int kDraftlessColdMatch = 12;
   static constexpr float kLaunchSkipRate = 0.90f;
   static constexpr float kNeuralTailConf = 0.60f;
   static constexpr int kDefaultTailMatch = 6;

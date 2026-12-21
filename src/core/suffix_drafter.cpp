@@ -356,8 +356,8 @@ int GlobalRamCorpus::gather_matches(std::span<const int32_t> tail, int max_cont,
   };
 
   if (tail.size() >= static_cast<size_t>(long_n_)) probe_table(tab_long_, long_n_);
-  if (tail.size() >= static_cast<size_t>(mid_n_) && count < max_out) probe_table(tab_mid_, mid_n_);
-  if (count < max_out) probe_table(tab_short_, short_n_);
+  if (req < long_n_ && tail.size() >= static_cast<size_t>(mid_n_) && count < max_out) probe_table(tab_mid_, mid_n_);
+  if (req < mid_n_ && count < max_out) probe_table(tab_short_, short_n_);
 
   // Sort longest match first (ties keep higher-order / recency discovery order).
   std::stable_sort(out, out + count, [](const RawCand &a, const RawCand &b) { return a.match_len > b.match_len; });
@@ -813,7 +813,7 @@ SuffixDrafter::Match SuffixDrafter::find_best_suffix(const int32_t *tail_ptr, si
   };
 
   if (tail_len >= static_cast<size_t>(kLongOrder)) score_bucket(tab_long_, kLongOrder);
-  if (best.match_len < kLongOrder) score_bucket(tab_short_, short_n_);
+  if (req < kLongOrder && best.match_len < kLongOrder) score_bucket(tab_short_, short_n_);
   return best;
 }
 
@@ -871,7 +871,7 @@ int SuffixDrafter::gather_local_matches(const int32_t *tail_ptr, size_t tail_len
   };
 
   if (tail_len >= static_cast<size_t>(kLongOrder)) probe_tab(tab_long_, kLongOrder);
-  if (count < max_out) probe_tab(tab_short_, short_n_);
+  if (req < kLongOrder && count < max_out) probe_tab(tab_short_, short_n_);
   return count;
 }
 
@@ -936,8 +936,10 @@ SuffixProposal SuffixDrafter::propose(int max_drafts, int min_match, int32_t voc
     }
   }
 
-  // 4. Fallback to periodic / arithmetic series extrapolation.
-  return propose_series(max_drafts, vocab_limit);
+  // 4. Fallback to periodic / arithmetic series extrapolation (honoring min_match).
+  SuffixProposal ser = propose_series(max_drafts, vocab_limit);
+  if (ser.match_len >= req) return ser;
+  return out;
 }
 
 SuffixProposal SuffixDrafter::propose_tree(int max_nodes, int max_depth, int min_match, int32_t vocab_limit,
@@ -970,7 +972,7 @@ SuffixProposal SuffixDrafter::propose_tree(int max_nodes, int max_depth, int min
   }
 
   SuffixProposal ser = propose_series(std::min(max_nodes, max_depth), vocab_limit);
-  if (!ser.tokens.empty()) return ser;
+  if (!ser.tokens.empty() && ser.match_len >= req) return ser;
 
   if (allow_recycle && corpus_) return corpus_->query_recycle_tree(hist_.back(), max_nodes, max_depth, vocab_limit);
   return {};

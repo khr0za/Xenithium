@@ -2216,7 +2216,7 @@ void test_batch_engine() {
       lk_acc[lk] = st.lookup_accepted_tokens;
       for (int r : fm.b1_verify_rows) {
         bool hit = false;
-        for (int b : {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32})
+        for (int b : {1, 8, 12, 16, 24, 32})
           if (b == r) hit = true;
         canon_ok &= hit;
       }
