@@ -505,6 +505,87 @@ void tree_mask(const d::Config &cfg) {
   std::puts("CSA tree mask matches TP8 for five forks at both compression ratios");
 }
 
+void parity_split(const d::Config &cfg, int split_layer, int batch, int width) {
+  const int n = batch * width;
+  auto first = cfg, second = cfg;
+  pp::select_stage(first, 0, split_layer);
+  pp::select_stage(second, 1, split_layer);
+  const auto cross = pp::cross_stage_csa(cfg, split_layer);
+  check(cross.kv_sources == std::vector<int>{20} && cross.sel_sources == std::vector<int>{20} && cross.cand_src == 20,
+        "rebalanced split must expose crossed CSA layer 20");
+  check(pp::csa_kv_row_bytes(cfg, split_layer) == 1280 &&
+            pp::csa_sel_bytes(cfg, split_layer, 1) == (513 + 2049) * sizeof(int32_t),
+        "rebalanced cross-stage CSA byte accounting");
+  Reference tp8(cfg, 8), enc(first, 4), dec(second, 4);
+  std::vector<Trace> expected(n), got(n);
+  std::vector<State> seed(n), result(n);
+  for (int r = 0; r < n; ++r) {
+    for (int i = 0; i < W; ++i) seed[r].res[i] = bf16(((17 * r + 7 * i) % 53 - 26) / 16.f);
+    if (r % width == 0) tp8.reset();
+    result[r] = tp8.run(seed[r], expected[r]);
+  }
+
+  struct CrossRow {
+    std::array<float, k::kCsaRow> kv20{};
+    k::CsaRefSel sel20{};
+  };
+  HostGroup src(n), dst[] = {HostGroup(n), HostGroup(n)};
+  std::vector<CrossRow> src_csa(n), dst_csa[2] = {std::vector<CrossRow>(n), std::vector<CrossRow>(n)};
+  pp::Handoff handoff[2];
+  int produced = 0, consumed = 0;
+  auto encode = [&](pp::Chunk b) {
+    check(b.begin == produced, "rebalanced encoder schedule");
+    for (int i = 0; i < b.rows; ++i) {
+      if (produced % width == 0) enc.reset();
+      auto s = enc.run(seed[produced], got[produced]);
+      for (int r = 0; r < 4; ++r) {
+        std::memcpy(src.res(r) + i * W, s.res.data(), sizeof s.res);
+        std::memcpy(pp::mix(src.res(r), b.rows, H) + i, &s.mix, sizeof s.mix);
+      }
+      const auto &ekv = enc.seq[0].kv[20];
+      check(ekv.n_rows == (produced % width) + 1, "Stage 0 layer 20 wrote ratio-1 compressed row");
+      const size_t row_off = static_cast<size_t>(ekv.n_rows - 1) * k::kCsaRow;
+      std::copy_n(ekv.rows.data() + row_off, k::kCsaRow, src_csa[i].kv20.begin());
+      src_csa[i].sel20 = enc.seq[0].sel[20];
+      ++produced;
+    }
+  };
+  auto copy = [&](pp::Chunk b) {
+    const int lane = b.begin != 0;
+    handoff[lane].transfer(src, dst[lane], b.rows, H);
+    for (int i = 0; i < b.rows; ++i) dst_csa[lane][i] = src_csa[i];
+  };
+  auto decode = [&](pp::Chunk b, auto lookahead) {
+    const int lane = b.begin != 0;
+    auto &received = dst[lane];
+    handoff[lane].consume();
+    check(consumed == b.begin && produced == b.begin + b.rows, "rebalanced decoder schedule");
+    lookahead();
+    check(produced == n, "rebalanced second microbatch missed overlap");
+    for (int i = 0; i < b.rows; ++i) {
+      State s;
+      std::memcpy(s.res.data(), received.res(0) + i * W, sizeof s.res);
+      std::memcpy(&s.mix, pp::mix(received.res(0), b.rows, H) + i, sizeof s.mix);
+      if (consumed % width == 0) dec.reset();
+      for (auto &dseq : dec.seq) {
+        auto &dkv = dseq.kv[20];
+        dkv.rows.insert(dkv.rows.end(), dst_csa[lane][i].kv20.begin(), dst_csa[lane][i].kv20.end());
+        ++dkv.n_rows;
+        dseq.sel[20] = dst_csa[lane][i].sel20;
+      }
+      auto final = dec.run(s, got[consumed]);
+      check(expected[consumed] == got[consumed], "TP8 and rebalanced PP2 differ in a layer");
+      check(!std::memcmp(&final.mix, &result[consumed].mix, sizeof final.mix), "rebalanced head collapse mismatch");
+      check(tp8.project(result[consumed]) == dec.project(final), "rebalanced vocabulary logits or pick differ");
+      ++consumed;
+    }
+  };
+  pp::pipeline(n, pp::chunk_rows(n, batch == 1 ? 0 : width, k::kStepRows32), encode, copy, decode);
+  check(consumed == n, "rebalanced missing output");
+  std::printf("Rebalanced split=%d (%d/%d) 40-layer BF16 residuals, logits and picks match TP8, B=%d width=%d\n",
+              split_layer, split_layer, 40 - split_layer, batch, width);
+}
+
 void verify_rollback() {
   for (int rejected = 0; rejected <= d::DSpark::max_depth; ++rejected) {
     int64_t first = 134, second = first;
@@ -542,6 +623,16 @@ int main() {
   for (int n : {5, 6}) parity(cfg, 1, n);
   parity(cfg, 3, 4);
   for (int width : {2, 3, 4}) parity(cfg, 16, width);
+  for (int sp : {21, 22, 24}) {
+    auto s0 = cfg, s1 = cfg;
+    pp::select_stage(s0, 0, sp);
+    pp::select_stage(s1, 1, sp);
+    const int64_t kv20_4k = 4096ll * k::kCsaRow * 2;
+    check(d::slot_state_bytes(s0, 4096) + d::slot_state_bytes(s1, 4096) == d::slot_state_bytes(cfg, 4096) + kv20_4k,
+          "rebalanced split slot_state_bytes must include replicated kv[20]");
+    parity_split(cfg, sp, 1, 6);
+    parity_split(cfg, sp, 4, 3);
+  }
   prompt_groups(cfg);
   schedule();
   prefix_logits();

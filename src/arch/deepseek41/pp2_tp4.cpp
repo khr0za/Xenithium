@@ -1,24 +1,88 @@
 #include "pp2_tp4.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
+#include "csa_kv_tier_rt.hpp"
 #include "dspark_schedule.hpp"
 #include "head.hpp"
-#include "xenithium/arch/deepseek41/prompt_stream.hpp"
-#include "xenithium/util/env.hpp"
 #include "model_internal.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/model/config.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
 namespace {
+struct PipelineSplitState {
+  pp2::SplitPlan plan{};
+  bool planned = false;
+};
+
+PipelineSplitState &pipeline_split_state() {
+  static thread_local PipelineSplitState st{};
+  return st;
+}
+
 Fabric &check_cards(Fabric &parent) {
+  pp2::set_active_split_layer(pp2::split);
+  pipeline_split_state() = {};
   if (parent.size() != 2 * pp2::ranks) throw std::invalid_argument("deepseek41 PP2 needs eight cards");
   for (size_t r = 0; r < parent.size(); ++r)
     if (parent.rank_index(r) != r) throw std::invalid_argument("deepseek41 PP2 requires cards 0 through 7 in order");
   return parent;
 }
 
-ModelOptions encoder_options(ModelOptions options) {
+pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, const std::string &dir,
+                                   const ModelOptions &options, bool continuous) {
+  const Config cfg = Config::parse(model::ModelConfig::load(dir));
+  const auto types = read_layer_types(dir, cfg.layers);
+  const bool dspark = !options.dspark_path.empty();
+  pp2::SplitInput in;
+  card_dense_bytes_by_layer(cfg, pp2::ranks, options.dense_bytes, dspark,
+                            in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+  in.layer_experts = card_expert_bytes_by_layer(cfg, types, pp2::ranks, true, true);
+  in.dspark_runtime_bytes = dspark ? pp2::dspark_tp4_vram_bytes(options.slots, continuous, cfg.vocab) : 0;
+  in.stage1_extra_bytes =
+      options.slots > 1 ? static_cast<uint64_t>(kernels::kStepRows64) * static_cast<uint64_t>(cfg.vocab / pp2::ranks) * sizeof(float) : 0;
+  in.slots = options.slots;
+  in.context = options.context;
+  // StepGraph replay assumes an even number of layers per stage (unchanged wire parity per step).
+  in.even_only = options.step_graphs;
+
+  uint64_t s0_free = 0, s1_free = 0;
+  bool vram_ok = options.hot_bytes_per_card < 0;
+  for (int c = 0; vram_ok && c < 2 * pp2::ranks; ++c) {
+    const auto v = l0::vram_state(loader.info(parent.rank_index(static_cast<size_t>(c))));
+    if (!v.ok) {
+      vram_ok = false;
+      break;
+    }
+    const uint64_t free_b = static_cast<uint64_t>(v.free);
+    if (c < pp2::ranks) s0_free = c == 0 ? free_b : std::min(s0_free, free_b);
+    else s1_free = c == pp2::ranks ? free_b : std::min(s1_free, free_b);
+  }
+  if (vram_ok) {
+    const uint64_t reserve = static_cast<uint64_t>(std::max(0.0, options.reserve_gib) * 1073741824.0) + pp2::kStageFixedOverheadBytes;
+    in.stage0_vram_budget = s0_free > reserve ? s0_free - reserve : 1;
+    in.stage1_vram_budget = s1_free > reserve ? s1_free - reserve : 1;
+  }
+  return pp2::plan_balanced_split(cfg, in);
+}
+
+ModelOptions encoder_options(const l0::Loader &loader, Fabric &parent, const std::string &dir,
+                             ModelOptions options, bool continuous) {
+  if (!options.layers) {
+    try {
+      const auto plan = plan_pipeline_split(loader, parent, dir, options, continuous);
+      pipeline_split_state() = {plan, true};
+      pp2::set_active_split_layer(plan.split_layer);
+    } catch (...) {
+      pipeline_split_state() = {};
+      pp2::set_active_split_layer(pp2::split);
+    }
+  }
   options.dspark_path.clear();
   return options;
 }
@@ -27,6 +91,113 @@ struct Receiver {
   Head::bf16 *data[pp2::ranks];
   Head::bf16 *res(int r) { return data[r]; }
 };
+
+struct PageSpan {
+  int32_t src_lat_pp = -1;
+  int32_t src_ik_pp = -1;
+  int32_t dst_lat_pp = -1;
+  int32_t dst_ik_pp = -1;
+  int off = 0;
+  int run = 0;
+};
+
+int32_t read_device_page(Fabric &fab, const int32_t *pages, int idx) {
+  int32_t pp = 0;
+  fab.compute(0).memcpy(&pp, pages + idx, sizeof(int32_t)).wait_and_throw();
+  return pp;
+}
+
+void resolve_page_ids(Fabric &fab, const kernels::CsaKv &kv, bool has_prefix, CsaKvTierRuntime *tier,
+                      int layer, int slot, int lp, int32_t &lat_pp, int32_t &ik_pp) {
+  if (tier && tier->enabled()) {
+    if (const auto *tsrc = tier->tier().find_source(layer)) {
+      lat_pp = tsrc->table.lat_phys_at(slot, lp);
+      ik_pp = tsrc->table.ik_phys_at(slot, lp);
+      return;
+    }
+  }
+  const int sp = kv.slot_pages > 0 ? kv.slot_pages : (kv.max_rows / kernels::kCsaPage);
+  const int idx = slot * sp + lp;
+  const int32_t pp = has_prefix ? read_device_page(fab, kv.pages, idx) : static_cast<int32_t>(idx);
+  lat_pp = pp;
+  ik_pp = pp;
+}
+
+struct PageTableSnapshot {
+  // Maps (layer, slot, lp) -> (src_lat_pp, src_ik_pp, dst_lat_pp, dst_ik_pp).
+  // Pre-resolved on the main thread before overlap/prompt_pipeline starts so concurrent copy/send never touches compute(0).
+  struct Entry {
+    int layer = -1;
+    int slot = -1;
+    int lp = -1;
+    int32_t src_lat_pp = -1;
+    int32_t src_ik_pp = -1;
+    int32_t dst_lat_pp = -1;
+    int32_t dst_ik_pp = -1;
+  };
+  std::vector<Entry> entries;
+
+  void add_range(Fabric &src_fab, const kernels::CsaKv &src_kv0, bool src_prefix, CsaKvTierRuntime *src_tier,
+                 Fabric &dst_fab, const kernels::CsaKv &dst_kv0, bool dst_prefix, CsaKvTierRuntime *dst_tier,
+                 int layer, int slot, int64_t pos0, int count) {
+    if (count <= 0) return;
+    const int lp0 = static_cast<int>(pos0 / kernels::kCsaPage);
+    const int lp1 = static_cast<int>((pos0 + count - 1) / kernels::kCsaPage);
+    for (int lp = lp0; lp <= lp1; ++lp) {
+      if (find(layer, slot, lp)) continue;
+      Entry e{layer, slot, lp, -1, -1, -1, -1};
+      resolve_page_ids(src_fab, src_kv0, src_prefix, src_tier, layer, slot, lp, e.src_lat_pp, e.src_ik_pp);
+      resolve_page_ids(dst_fab, dst_kv0, dst_prefix, dst_tier, layer, slot, lp, e.dst_lat_pp, e.dst_ik_pp);
+      entries.push_back(e);
+    }
+  }
+
+  const Entry *find(int layer, int slot, int lp) const {
+    for (const Entry &e : entries)
+      if (e.layer == layer && e.slot == slot && e.lp == lp) return &e;
+    return nullptr;
+  }
+
+  void collect_spans(int layer, int slot, int64_t pos0, int count, std::vector<PageSpan> &out) const {
+    int done = 0;
+    while (done < count) {
+      const int64_t r = pos0 + done;
+      const int lp = static_cast<int>(r / kernels::kCsaPage);
+      const int off = static_cast<int>(r % kernels::kCsaPage);
+      const int run = std::min(count - done, kernels::kCsaPage - off);
+      const Entry *e = find(layer, slot, lp);
+      if (!e) throw std::logic_error("deepseek41 PP2 missing pre-resolved page mapping");
+      out.push_back({e->src_lat_pp, e->src_ik_pp, e->dst_lat_pp, e->dst_ik_pp, off, run});
+      done += run;
+    }
+  }
+};
+
+void enqueue_kv_spans(sycl::queue &q, const kernels::CsaKv &src_kv, const kernels::CsaKv &dst_kv,
+                      const std::vector<PageSpan> &spans, sycl::event &last_ev) {
+  namespace k = kernels;
+  const size_t lat_row_bytes = k::csa_row_payload_bytes(src_kv.fmt);
+  const size_t lat_s_elems = k::csa_row_scale_elems(src_kv.fmt);
+  const size_t ik_row_elems = k::kCsaIdxDim;
+  for (const PageSpan &ps : spans) {
+    const size_t rows = static_cast<size_t>(ps.run);
+    if (ps.src_lat_pp >= 0 && ps.dst_lat_pp >= 0) {
+      const size_t s_row = static_cast<size_t>(ps.src_lat_pp) * k::kCsaPage + static_cast<size_t>(ps.off);
+      const size_t d_row = static_cast<size_t>(ps.dst_lat_pp) * k::kCsaPage + static_cast<size_t>(ps.off);
+      if (src_kv.fmt == k::CsaKvFmt::bf16) {
+        last_ev = q.memcpy(dst_kv.lat + d_row * k::kCsaLat, src_kv.lat + s_row * k::kCsaLat, rows * lat_row_bytes);
+      } else {
+        q.memcpy(dst_kv.lat_q + d_row * lat_row_bytes, src_kv.lat_q + s_row * lat_row_bytes, rows * lat_row_bytes);
+        last_ev = q.memcpy(dst_kv.lat_s + d_row * lat_s_elems, src_kv.lat_s + s_row * lat_s_elems, rows * lat_s_elems * 2);
+      }
+    }
+    if (ps.src_ik_pp >= 0 && ps.dst_ik_pp >= 0) {
+      const size_t s_row = static_cast<size_t>(ps.src_ik_pp) * k::kCsaPage + static_cast<size_t>(ps.off);
+      const size_t d_row = static_cast<size_t>(ps.dst_ik_pp) * k::kCsaPage + static_cast<size_t>(ps.off);
+      last_ev = q.memcpy(dst_kv.ik + d_row * ik_row_elems, src_kv.ik + s_row * ik_row_elems, rows * ik_row_elems * 2);
+    }
+  }
+}
 
 BatchWindow slice_batch_window(const BatchWindow &win, size_t seg_begin, size_t seg_end,
                                bool coarse_tail, int step_cap) {
@@ -57,12 +228,36 @@ BatchWindow slice_batch_window(const BatchWindow &win, size_t seg_begin, size_t 
 }  // namespace
 
 struct pp2::Handoff::Link {
+  struct SelBuf {
+    int32_t *ids = nullptr;
+    int32_t *n = nullptr;
+    int32_t *blocks = nullptr;
+    int32_t *nblocks = nullptr;
+  };
+
+  Fabric &second;
   Head &head;
   std::vector<sycl::queue> queues;
+  int split_layer = pp2::split;
+  pp2::CrossStageCsa cross;
+  int idx_topk = 0;
+  int cand_blocks = 0;
+  std::array<std::array<std::vector<SelBuf>, ranks>, 2> lane_sel;
+  int group_sel_rows = 0;
+  std::array<std::vector<SelBuf>, ranks> next_group_sel;
+  std::vector<void *> second_allocs;
 
-  explicit Link(Fabric &fabric, Head &sender) : head(sender) {
+  void *alloc_stage1(int r, size_t bytes) {
+    void *p = second.alloc(static_cast<size_t>(r), std::max<size_t>(bytes, 64));
+    second_allocs.push_back(p);
+    return p;
+  }
+
+  explicit Link(Fabric &first_fab, Fabric &second_fab, Head &sender, const Config &cfg, int split_l)
+      : second(second_fab), head(sender), split_layer(split_l), cross(pp2::cross_stage_csa(cfg, split_l)),
+        idx_topk(cfg.idx_topk), cand_blocks(cfg.cand_blocks) {
     for (int r = 0; r < ranks; ++r) {
-      const auto family = l0::query_queue_families(fabric.ze_device(r));
+      const auto family = l0::query_queue_families(first_fab.ze_device(r));
       if (family.copy < 0 || family.copy == family.compute)
         throw std::runtime_error("deepseek41 PP2 requires a dedicated copy engine");
       // Import an asynchronous copy-only list in the sender's card context.
@@ -73,11 +268,61 @@ struct pp2::Handoff::Link {
       desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
       desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
       ze_command_list_handle_t list{};
-      l0::check(zeCommandListCreateImmediate(fabric.ze_context(), fabric.ze_device(r), &desc, &list),
+      l0::check(zeCommandListCreateImmediate(first_fab.ze_context(), first_fab.ze_device(r), &desc, &list),
                 "PP2 copy engine");
       queues.push_back(sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(
-          {list, fabric.device(r), sycl::ext::oneapi::level_zero::ownership::transfer, Fabric::queue_props(false)},
-          fabric.card_context(r)));
+          {list, first_fab.device(r), sycl::ext::oneapi::level_zero::ownership::transfer, Fabric::queue_props(false)},
+          first_fab.card_context(r)));
+    }
+    if (!cross.sel_sources.empty()) {
+      const size_t R = static_cast<size_t>(kernels::kStepRows64);
+      for (int lane = 0; lane < 2; ++lane) {
+        for (int r = 0; r < ranks; ++r) {
+          lane_sel[lane][r].resize(cross.sel_sources.size());
+          for (size_t si = 0; si < cross.sel_sources.size(); ++si) {
+            SelBuf &sb = lane_sel[lane][r][si];
+            sb.ids = static_cast<int32_t *>(alloc_stage1(r, R * static_cast<size_t>(idx_topk) * sizeof(int32_t)));
+            sb.n = static_cast<int32_t *>(alloc_stage1(r, R * sizeof(int32_t)));
+            if (cross.sel_sources[si] == cross.cand_src) {
+              sb.blocks = static_cast<int32_t *>(alloc_stage1(r, R * static_cast<size_t>(cand_blocks) * sizeof(int32_t)));
+              sb.nblocks = static_cast<int32_t *>(alloc_stage1(r, R * sizeof(int32_t)));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ~Link() {
+    for (void *p : second_allocs) second.release(p);
+  }
+
+  void ensure_group_sel(int rows) {
+    if (cross.sel_sources.empty() || rows <= group_sel_rows) return;
+    const size_t R = static_cast<size_t>(rows);
+    for (int r = 0; r < ranks; ++r) {
+      next_group_sel[r].resize(cross.sel_sources.size());
+      for (size_t si = 0; si < cross.sel_sources.size(); ++si) {
+        SelBuf &sb = next_group_sel[r][si];
+        sb.ids = static_cast<int32_t *>(alloc_stage1(r, R * static_cast<size_t>(idx_topk) * sizeof(int32_t)));
+        sb.n = static_cast<int32_t *>(alloc_stage1(r, R * sizeof(int32_t)));
+        if (cross.sel_sources[si] == cross.cand_src) {
+          sb.blocks = static_cast<int32_t *>(alloc_stage1(r, R * static_cast<size_t>(cand_blocks) * sizeof(int32_t)));
+          sb.nblocks = static_cast<int32_t *>(alloc_stage1(r, R * sizeof(int32_t)));
+        }
+      }
+    }
+    group_sel_rows = rows;
+  }
+
+  void copy_sel_to_buf(sycl::queue &q, const kernels::CsaSel &src, const SelBuf &dst,
+                       int layer, int rows, sycl::event &last_ev) const {
+    const size_t r = static_cast<size_t>(rows);
+    q.memcpy(dst.ids, src.ids, r * static_cast<size_t>(idx_topk) * sizeof(int32_t));
+    last_ev = q.memcpy(dst.n, src.n, r * sizeof(int32_t));
+    if (layer == cross.cand_src) {
+      q.memcpy(dst.blocks, src.blocks, r * static_cast<size_t>(cand_blocks) * sizeof(int32_t));
+      last_ev = q.memcpy(dst.nblocks, src.nblocks, r * sizeof(int32_t));
     }
   }
 
@@ -87,11 +332,28 @@ struct pp2::Handoff::Link {
 
 Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::string &dir, ModelOptions options)
     : first(check_cards(parent), 0, pp2::ranks), second(parent, pp2::ranks, pp2::ranks),
-      encoder(loader, first, dir, encoder_options(options), true),
+      encoder(loader, first, dir,
+              encoder_options(loader, parent, dir, options, util::env_unless_zero("XEN_DS41_PP2_CONTINUOUS")), true),
       continuous(util::env_unless_zero("XEN_DS41_PP2_CONTINUOUS")) {
-  handoff[0].link = handoff[1].link = std::make_shared<pp2::Handoff::Link>(first, *encoder.head_);
+  pp2::set_active_split_layer(pp2::split);
+  const auto planned = std::exchange(pipeline_split_state(), {});
+  const int actual_split = encoder.cfg_.layer_end();
+  handoff[0].link = handoff[1].link =
+      std::make_shared<pp2::Handoff::Link>(first, second, *encoder.head_, encoder.cfg_, actual_split);
+  if (planned.planned) {
+    const double kGiB = 1073741824.0;
+    std::fprintf(stderr,
+                 "deepseek41 PP2 split plan: split=%d (active=%d, %s), stage0=%.2f GiB (ov %.2f), stage1=%.2f GiB (ov %.2f), cross_kv=%zu\n",
+                 planned.plan.split_layer, actual_split, actual_split == planned.plan.split_layer ? "applied" : "default20",
+                 static_cast<double>(planned.plan.stage0.total_bytes) / kGiB,
+                 static_cast<double>(planned.plan.stage0.overflow_bytes) / kGiB,
+                 static_cast<double>(planned.plan.stage1.total_bytes) / kGiB,
+                 static_cast<double>(planned.plan.stage1.overflow_bytes) / kGiB,
+                 handoff[0].link->cross.kv_sources.size());
+  }
   const auto &stats = encoder.load_stats();
-  std::fprintf(stderr, "deepseek41 PP2: cards 0-3 layers 0-19, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
+  std::fprintf(stderr, "deepseek41 PP2: cards 0-3 layers %d-%d, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
+               encoder.cfg_.first_layer, encoder.cfg_.layer_end() - 1,
                static_cast<unsigned long long>(stats.dense_bytes[0]), static_cast<long long>(stats.hot_bytes[0]),
                static_cast<unsigned long long>(stats.slot_bytes), static_cast<long long>(stats.cold_experts));
 }
@@ -101,6 +363,35 @@ void pp2::Handoff::drain() {
   pending_ = {};
 }
 
+int pp2::Handoff::split_layer() const {
+  return link ? link->split_layer : pp2::split;
+}
+
+void pp2::Handoff::copy_kv_runs(const std::array<std::vector<KvCopyRun>, ranks> &runs) {
+  if (!link) return;
+  std::array<sycl::event, ranks> done{};
+  std::array<bool, ranks> any{};
+  for (int r = 0; r < ranks; ++r) {
+    auto &q = link->queue(r);
+    for (const KvCopyRun &run : runs[static_cast<size_t>(r)]) {
+      if (run.lat_bytes > 0) {
+        done[static_cast<size_t>(r)] = q.memcpy(run.dst_lat, run.src_lat, run.lat_bytes);
+        any[static_cast<size_t>(r)] = true;
+      }
+      if (run.sc_bytes > 0) {
+        done[static_cast<size_t>(r)] = q.memcpy(run.dst_sc, run.src_sc, run.sc_bytes);
+        any[static_cast<size_t>(r)] = true;
+      }
+      if (run.ik_bytes > 0) {
+        done[static_cast<size_t>(r)] = q.memcpy(run.dst_ik, run.src_ik, run.ik_bytes);
+        any[static_cast<size_t>(r)] = true;
+      }
+    }
+  }
+  for (int r = 0; r < ranks; ++r)
+    if (any[static_cast<size_t>(r)]) done[static_cast<size_t>(r)].wait_and_throw();
+}
+
 void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, int width) {
   if (pp_ && pp_->continuous) pp_->preview = {depth, cutoff, std::move(lengths), width};
 }
@@ -108,37 +399,98 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
 void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
                             const std::function<void(int, int)> &each, int slot) {
   auto &input = pp_->encoder;
+  auto &link = *pp_->handoff[0].link;
+  const bool has_cross = !link.cross.empty();
   pp_->prefix.clear();
   pp_->carry = {};
   pp_->preview = {};
+  const int microbatch = pp2_prompt_microbatch(n, std::min(group_rows_, input.group_rows_), step_cap_);
+  const int Rcap = std::max(step_cap_, kernels::kStepRows32);
+  PageTableSnapshot kv_pages;
+  if (has_cross) {
+    input.kv_tier_prepare_write(slot, pos_[slot], n);
+    kv_tier_prepare_write(slot, pos_[slot], n);
+    link.ensure_group_sel(group_->chunks * Rcap);
+    for (const int l : link.cross.kv_sources) {
+      const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
+      const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
+      if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
+        throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
+      kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
+                         fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slot, pos_[slot], n);
+    }
+  }
+  int pending_sel_rows = 0;
   auto send = [&](pp2::Chunk b) {
     input.run_group(tokens + b.begin, b.rows, false, {}, slot, false);
+    const int64_t pos0 = input.pos_[slot] - b.rows;
+    const int sel_rows =
+        has_cross ? std::min(group_->chunks * Rcap, std::max(b.rows, ((b.rows + step_cap_ - 1) / step_cap_) * Rcap)) : 0;
+    std::vector<std::vector<PageSpan>> kv_spans;
+    if (has_cross) {
+      kv_spans.resize(link.cross.kv_sources.size());
+      for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+        kv_pages.collect_spans(link.cross.kv_sources[ki], slot, pos0, b.rows, kv_spans[ki]);
+      }
+    }
     // Separate padded allocations keep tail shapes out of the lagged mix.
     // Only the in-order sender queues see remote addresses (rank ^ 4).
     std::array<sycl::event, pp2::ranks> done;
     for (int c = 0; c < pp2::ranks; ++c) {
-      auto &q = pp_->handoff[0].link->queue(c);
+      auto &q = link.queue(c);
       const auto &src = input.group_->card[c];
       const auto &dst = group_->card[c];
       const auto ready = input.fab_.compute(c).ext_oneapi_submit_barrier();
       q.memcpy(dst.next_res, src.res, static_cast<size_t>(b.rows) * cfg_.hc * cfg_.hidden * sizeof(*src.res), ready);
       done[c] = q.memcpy(dst.next_mix, src.mix, b.rows * sizeof(*src.mix));
+      if (has_cross) {
+        for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+          const int l = link.cross.kv_sources[ki];
+          enqueue_kv_spans(q, input.cards_[c]->kv[static_cast<size_t>(l)], cards_[c]->kv[static_cast<size_t>(l)],
+                           kv_spans[ki], done[c]);
+        }
+        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+          const int l = link.cross.sel_sources[si];
+          link.copy_sel_to_buf(q, src.sel[0][static_cast<size_t>(l)], link.next_group_sel[c][si], l, sel_rows, done[c]);
+        }
+      }
     }
     for (auto &e : done) e.wait_and_throw();
+    pending_sel_rows = sel_rows;
   };
   auto swap = [&] {
+    std::array<sycl::event, pp2::ranks> sel_ev{};
     for (int c = 0; c < pp2::ranks; ++c) {
       auto &p = group_->card[c];
       std::swap(p.res, p.next_res);
       std::swap(p.mix, p.next_mix);
+      if (has_cross && pending_sel_rows > 0) {
+        auto &q = fab_.compute(static_cast<size_t>(c));
+        const size_t r = static_cast<size_t>(pending_sel_rows);
+        for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+          const int l = link.cross.sel_sources[si];
+          const auto &sb = link.next_group_sel[c][si];
+          const auto &dst_sel = p.sel[0][static_cast<size_t>(l)];
+          if (!dst_sel.ids || !dst_sel.n)
+            throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed prompt CSA selection buffer for layer " + std::to_string(l));
+          q.memcpy(dst_sel.ids, sb.ids, r * static_cast<size_t>(link.idx_topk) * sizeof(int32_t));
+          sel_ev[c] = q.memcpy(dst_sel.n, sb.n, r * sizeof(int32_t));
+          if (l == link.cross.cand_src) {
+            q.memcpy(dst_sel.blocks, sb.blocks, r * static_cast<size_t>(link.cand_blocks) * sizeof(int32_t));
+            sel_ev[c] = q.memcpy(dst_sel.nblocks, sb.nblocks, r * sizeof(int32_t));
+          }
+        }
+      }
     }
+    // Finish the fast local D2D copy before prompt_pipeline starts the next overlapping send() into next_group_sel.
+    if (has_cross && pending_sel_rows > 0)
+      for (auto &e : sel_ev) e.wait_and_throw();
   };
   auto consume = [&](pp2::Chunk b, bool last) {
     run_group(tokens + b.begin, b.rows, all_heads, [&](int i, int rows) {
       if (each) each(b.begin + i, rows);
     }, slot, last || all_heads);
   };
-  const int microbatch = pp2_prompt_microbatch(n, std::min(group_rows_, input.group_rows_), step_cap_);
   try {
     pp2::prompt_pipeline(n, microbatch, send, swap, consume);
     if (const auto bits = input.check_queues(false))
@@ -180,10 +532,86 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
     input.run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows);
     encoder_recorded |= input.recorded_;
   };
+  auto bind_lane_sel = [&](int lane) {
+    auto &link = *pp_->handoff[lane].link;
+    if (link.cross.sel_sources.empty()) return;
+    for (int c = 0; c < nc_; ++c) {
+      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+        const int l = link.cross.sel_sources[si];
+        auto &dst_sel = cards_[static_cast<size_t>(c)]->sel[static_cast<size_t>(l)];
+        const auto &sb = link.lane_sel[lane][c][si];
+        dst_sel.ids = sb.ids;
+        dst_sel.n = sb.n;
+        if (l == link.cross.cand_src) {
+          dst_sel.blocks = sb.blocks;
+          dst_sel.nblocks = sb.nblocks;
+        }
+      }
+    }
+  };
+  PageTableSnapshot kv_pages;
+  if (!pp_->handoff[0].link->cross.empty() && native_tree_.rows == 0) {
+    auto &link = *pp_->handoff[0].link;
+    const int span_all = seg_rows ? seg_rows : n;
+    for (int i = 0; i < count; ++i) {
+      input.kv_tier_prepare_write(slots[i], pos_[slots[i]], span_all);
+      kv_tier_prepare_write(slots[i], pos_[slots[i]], span_all);
+    }
+    for (const int l : link.cross.kv_sources) {
+      const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
+      const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
+      if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
+        throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
+      for (int i = 0; i < count; ++i) {
+        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
+                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slots[i], pos_[slots[i]], span_all);
+      }
+    }
+  }
   auto copy = [&](pp2::Chunk chunk) {
     const int lane = (chunk.begin / cap) & 1;
     auto &handoff = pp_->handoff[lane];
-    handoff.transfer(*handoff.link, dst[lane], chunk.rows, cfg_.hidden);
+    auto &link = *handoff.link;
+    if (link.cross.empty()) {
+      handoff.transfer(link, dst[lane], chunk.rows, cfg_.hidden);
+      return;
+    }
+    const int *chunk_slots = slots + (seg_rows ? chunk.begin / seg_rows : 0);
+    const int span = seg_rows ? seg_rows : chunk.rows;
+    const int segs = chunk.rows / span;
+    std::vector<std::vector<PageSpan>> kv_spans;
+    if (native_tree_.rows == 0) {
+      kv_spans.resize(link.cross.kv_sources.size());
+      for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+        const int l = link.cross.kv_sources[ki];
+        for (int i = 0; i < segs; ++i) {
+          const int s = chunk_slots[i];
+          const int64_t p0 = input.pos_[s] - span;
+          kv_pages.collect_spans(l, s, p0, span, kv_spans[ki]);
+        }
+      }
+    }
+    std::array<sycl::event, pp2::ranks> events;
+    for (int r = 0; r < pp2::ranks; ++r) {
+      auto &q = link.queue(r);
+      sycl::event ev = q.memcpy(dst[lane].res(r), link.res(r), pp2::bytes(chunk.rows, cfg_.hidden));
+      if (native_tree_.rows == 0) {
+        for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+          const int l = link.cross.kv_sources[ki];
+          enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
+                           kv_spans[ki], ev);
+        }
+      }
+      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+        const int l = link.cross.sel_sources[si];
+        link.copy_sel_to_buf(q, input.cards_[r]->sel[static_cast<size_t>(l)], link.lane_sel[lane][r][si],
+                             l, chunk.rows, ev);
+      }
+      events[static_cast<size_t>(r)] = ev;
+    }
+    handoff.set_pending([events = std::move(events)]() mutable {
+      for (auto &event : events) event.wait_and_throw();
+    });
   };
   auto draft = [&](const auto &members, const auto &anchors, const auto &starts) {
     int64_t positions[kMaxSlots]{};
@@ -193,6 +621,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
   auto decode = [&](pp2::Chunk chunk, bool last) {
     head_->lane = (chunk.begin / cap) & 1;
     pp_->handoff[head_->lane].consume();
+    bind_lane_sel(head_->lane);
     const bool project = all_heads || last;
     auto run = [&] {
       run_step(tokens + chunk.begin, chunk.rows, slots + (seg_rows ? chunk.begin / seg_rows : 0), seg_rows, project);
@@ -242,11 +671,82 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
 
 void Model::pipeline_window(const BatchWindow &win) {
   auto &input = pp_->encoder;
+  auto &link0 = *pp_->handoff[0].link;
+  const bool has_cross = !link0.cross.empty();
   pp_->prefix.clear();
   pp_->carry = {};
   pp_->preview = {};
   input.in_prompt_ = false;
   input.recorded_ = false;
+
+  PageTableSnapshot kv_pages;
+  if (has_cross) {
+    for (const auto &seg : win.segments) {
+      input.kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
+      kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
+    }
+    for (const int l : link0.cross.kv_sources) {
+      const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
+      const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
+      if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
+        throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
+      for (const auto &seg : win.segments) {
+        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
+                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, seg.slot, seg.pos0, seg.rows);
+      }
+    }
+  }
+  auto bind_lane_sel = [&](int lane) {
+    auto &link = *pp_->handoff[lane].link;
+    if (link.cross.sel_sources.empty()) return;
+    for (int c = 0; c < nc_; ++c) {
+      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+        const int l = link.cross.sel_sources[si];
+        auto &dst_sel = cards_[static_cast<size_t>(c)]->sel[static_cast<size_t>(l)];
+        const auto &sb = link.lane_sel[lane][c][si];
+        dst_sel.ids = sb.ids;
+        dst_sel.n = sb.n;
+        if (l == link.cross.cand_src) {
+          dst_sel.blocks = sb.blocks;
+          dst_sel.nblocks = sb.nblocks;
+        }
+      }
+    }
+  };
+  auto transfer_win = [&](int lane, Receiver &dst_lane, const BatchWindow &mb) {
+    auto &handoff = pp_->handoff[lane];
+    auto &link = *handoff.link;
+    if (link.cross.empty()) {
+      handoff.transfer(link, dst_lane, mb.bucket_rows, cfg_.hidden);
+      return;
+    }
+    std::vector<std::vector<PageSpan>> kv_spans(link.cross.kv_sources.size());
+    for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+      const int l = link.cross.kv_sources[ki];
+      for (const auto &seg : mb.segments) {
+        kv_pages.collect_spans(l, seg.slot, seg.pos0, seg.rows, kv_spans[ki]);
+      }
+    }
+    std::array<sycl::event, pp2::ranks> events;
+    for (int r = 0; r < pp2::ranks; ++r) {
+      auto &q = link.queue(r);
+      sycl::event ev = q.memcpy(dst_lane.res(r), link.res(r), pp2::bytes(mb.bucket_rows, cfg_.hidden));
+      for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
+        const int l = link.cross.kv_sources[ki];
+        enqueue_kv_spans(q, input.cards_[r]->kv[static_cast<size_t>(l)], cards_[r]->kv[static_cast<size_t>(l)],
+                         kv_spans[ki], ev);
+      }
+      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si) {
+        const int l = link.cross.sel_sources[si];
+        link.copy_sel_to_buf(q, input.cards_[r]->sel[static_cast<size_t>(l)], link.lane_sel[lane][r][si],
+                             l, mb.bucket_rows, ev);
+      }
+      events[static_cast<size_t>(r)] = ev;
+    }
+    handoff.set_pending([events = std::move(events)]() mutable {
+      for (auto &event : events) event.wait_and_throw();
+    });
+  };
 
   // Two-Batch Overlap (TBO): split multi-slot continuous-decode windows into two balanced microbatches
   // (mb0 on lane 0, mb1 on lane 1) so Stage 1 decodes mb0 while Stage 0 encodes and transfers mb1.
@@ -266,16 +766,17 @@ void Model::pipeline_window(const BatchWindow &win) {
     try {
       input.head_->lane = 0;
       input.run_window(mb0, true);
-      pp_->handoff[0].transfer(*pp_->handoff[0].link, dst[0], mb0.bucket_rows, cfg_.hidden);
+      transfer_win(0, dst[0], mb0);
       pp2::overlap(
           [&] {
             input.head_->lane = 1;
             input.run_window(mb1, true);
-            pp_->handoff[1].transfer(*pp_->handoff[1].link, dst[1], mb1.bucket_rows, cfg_.hidden);
+            transfer_win(1, dst[1], mb1);
           },
           [&] {
             head_->lane = 0;
             pp_->handoff[0].consume();
+            bind_lane_sel(0);
             std::array<float *, pp2::ranks> prefix;
             for (int c = 0; c < nc_; ++c) prefix[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
             pp2::with_logits(*head_, prefix, [&] { run_window(mb0, true); });
@@ -283,6 +784,7 @@ void Model::pipeline_window(const BatchWindow &win) {
           });
       head_->lane = 1;
       pp_->handoff[1].consume();
+      bind_lane_sel(1);
       run_window(mb1, true);
       recorded_ |= input.recorded_;
     } catch (...) {
@@ -298,9 +800,9 @@ void Model::pipeline_window(const BatchWindow &win) {
   for (int c = 0; c < nc_; ++c) dst0.data[c] = head_->res(c);
   try {
     input.run_window(win, true);
-    auto &handoff = pp_->handoff[0];
-    handoff.transfer(*handoff.link, dst0, win.bucket_rows, cfg_.hidden);
-    handoff.consume();
+    transfer_win(0, dst0, win);
+    pp_->handoff[0].consume();
+    bind_lane_sel(0);
     run_window(win, true);
     recorded_ |= input.recorded_;
   } catch (...) {
