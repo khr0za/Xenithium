@@ -1609,6 +1609,102 @@ void cold_mx_pairs() {
 #endif
 }
 
+void p18d_ranked_hot_and_l3_prefetch_contract() {
+  namespace iq = xenithium::arch::common;
+  namespace k = xenithium::kernels;
+  constexpr int layers = 40, experts = 384;
+  // Integer Zipf counts. Rotate the IDs so a low ID does not imply high demand.
+  std::vector<double> rank(layers * experts), scores;
+  for (int layer = 0; layer < layers; ++layer)
+    for (int r = 0; r < experts; ++r)
+      rank[layer * experts + (73 * r + 11 * layer + 17) % experts] = std::floor(100000 / std::pow(r + 1, 1.05));
+  auto stage = [&](int first, int end, int cards, int permille) {
+    const size_t count = size_t(end - first) * experts * permille / 1000;
+    const std::vector<size_t> bytes(layers, 4096);
+    const auto order = iq::iq_ranked_hot(bytes, experts, cards, count * 4096, rank, first, end, scores);
+    std::vector<uint8_t> hot(rank.size());
+    bool valid = order.size() == count;
+    for (size_t i : order) {
+      if (i < size_t(first) * experts || i >= size_t(end) * experts || hot[i]) {
+        valid = false;
+        continue;
+      }
+      hot[i] = 1;
+    }
+    double total = 0, miss = 0, even = 0;
+    for (int layer = first; layer < end; ++layer) {
+      const size_t cold = iq::iq_best_cold(bytes, experts, layer, layer + 1, 4096, scores, hot);
+      for (int e = 0; e < experts; ++e) {
+        const int i = layer * experts + e;
+        total += rank[i];
+        if (!hot[i]) miss += rank[i];
+        if (size_t(e) * (end - first) + layer - first >= count) even += rank[i];
+        if (cold < rank.size()) valid &= !hot[cold] && (hot[i] ? rank[i] >= rank[cold] : rank[i] <= rank[cold]);
+      }
+    }
+    expect(valid && miss < even && miss <= total * 0.05,
+           "Ranked Zipf miss rate stays below 5 percent for layers " + std::to_string(first) + " to " + std::to_string(end - 1));
+
+    const auto mx = k::IqType::mxfp4;
+    const auto l = k::iq_tp_layout(512, 2304, cards, mx, mx);
+    const iq::IqMxSlab slab(l, 2);
+    std::vector<uint8_t> data(slab.socket_bytes * (cards / 4));
+    bool local = true;
+    for (int c = 0; c < cards; ++c) {
+      const int global = d::moe_global_card(c, first != 0);
+      const size_t base = slab.offset(1, c);
+      local &= int(base / slab.socket_bytes) + (first != 0) == global / 4;
+      int lines = 0;
+      iq::iq_cold_lines(l, slab.view(data.data(), 1, c), [&](const uint8_t *p) {
+        ++lines;
+        const size_t offset = size_t(p - data.data());
+        local &= offset >= base && offset < base + 3 * slab.matrix_bytes;
+      });
+      local &= lines == 80;
+    }
+    expect(local, "Cold hints stay in the predicted slot on the local card and socket");
+  };
+  stage(0, layers, 8, 812);
+  for (int split : {20, 21}) {
+    stage(0, split, 4, 864);
+    stage(split, layers, 4, 864);
+  }
+
+  const std::vector<size_t> bytes{20, 10, 10};
+  const std::vector<uint8_t> hot{0, 0, 1, 0, 0, 0};
+  expect(iq::iq_best_cold(bytes, 2, 0, 3, 10, {10, 9, 8, 4, 4, 3}, hot) == 3 &&
+             iq::iq_best_cold(bytes, 2, 0, 3, 9, {10, 9, 8, 4, 4, 3}, hot) == hot.size(),
+         "The remaining budget fits only the smaller cold blob and ties use the lowest ID");
+
+  iq::IqColdPredictor predictor;
+  predictor.init(1, 4, 4);
+  const std::vector<int> slots{-1, -1, -1, -1, 0, -1, 1, 2, -1, 3, 4, 5, 6, -1, -1, -1};
+  const auto handle = &iq::IqExpertStore::handle;
+  const uint64_t handles[]{0, handle(4, 0), handle(1, -1), handle(2, 0), handle(1, 2), handle(2, 3), handle(1, 0)};
+  const auto batch = predictor.decode(handles, 7, slots);
+  expect(batch.layer == 1 && batch.count == 2 && batch.ids[0] == 2 && batch.ids[1] == 0 &&
+             predictor.decode(nullptr, 1, slots).count == 0 && predictor.decode(handles, 7, {}).count == 0,
+         "The advice callback skips untagged, hot, invalid and other-layer handles");
+  const int bad[]{-1, 1, 4}, a[]{-1, 1, 2, 2, 0}, b[]{3}, c[]{0};
+  expect(predictor.predict(1, nullptr, 1, slots, 1) < 0 && predictor.predict(1, a, 0, slots, 1) < 0 &&
+             predictor.predict(1, bad, 3, slots, 1) < 0 && predictor.predict(0, a, 5, slots, 2) < 0 &&
+             predictor.predict(4, a, 5, slots, 1) < 0 && predictor.predict(1, a, 5, slots, 0) < 0,
+         "Resident advice rejects invalid layers, missing input, hot IDs and a hot fallback");
+  for (int step = 0; step < 2; ++step) {
+    expect(predictor.predict(1, a, 5, slots, 1) == 1 && predictor.predict(2, b, 1, slots, 0) == 0 &&
+               predictor.predict(3, c, 1, slots, 0) < 0,
+           "Cold seeds apply until two adjacent observations and stop at the stage boundary");
+  }
+  expect(predictor.predict(1, a, 5, slots, 1) == 3, "Repeated cold transitions override the frequency seed");
+  iq::IqColdPredictor other;
+  other.init(1, 4, 4);
+  std::array<int, 33> late{};
+  late.fill(-1);
+  late.back() = 2;
+  expect(other.predict(1, late.data(), 33, slots, 1) < 0 && other.predict(1, a, 5, slots, 1) == 1,
+         "Each card has independent history and scans at most 32 IDs");
+}
+
 void target_floor() {
   std::vector<int> cores[2];
   for (int i = 0; i < 96; ++i) cores[i / 48].push_back(i);
@@ -1749,6 +1845,7 @@ int main() {
     pp2_balanced_split();
     cold_mx_slab();
     cold_mx_pairs();
+    p18d_ranked_hot_and_l3_prefetch_contract();
     target_floor();
     p12b_prefix_skip_and_kprof_contract();
     p12e_native_tree_commit_and_async_overlap_contract();

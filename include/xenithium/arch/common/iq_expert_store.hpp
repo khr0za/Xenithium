@@ -6,7 +6,8 @@
 //   - maps every shard read-only and shared (the page cache is the cold store);
 //   - measures eligible MXFP4 tensors before placement. Each layer reserves enough space for its largest
 //     card sections, including groups with raw scales. Only the GPU blobs use the E8M0 palette.
-//   - picks the hot set (count / expert bytes, highest first; ties: lower m, then lower expert id) that fits the budget;
+//   - picks the hot set by count / expert bytes, highest first. Ties use lower m, then lower expert ID.
+//     Native DeepSeek MXFP4 also fills any gap after the ranked prefix with smaller blobs that fit.
 //   - reads each hot expert with O_DIRECT (many reads at once: the NVMe sleeps when it is idle), cuts it into one card
 //     blob per card ([gate rows][up rows][down rows], kernels::IqBlobLayout) in pinned staging, and copies the staging
 //     to VRAM;
@@ -25,7 +26,7 @@
 // THREAD RULE. relocate, spare_take, spare_put, and every call that reads the placement (hot, hot_count, hot_bytes,
 // max_cold, card_blob, spares_free, verify) run on one thread only (the engine thread), at a step boundary, when no
 // CPU pool request is active. gather, prefetch, drop, cold_view, resolve, layout and handle can run on any thread.
-// Only resolve also uses the full slab, and only when live exchange is off and the placement is fixed.
+// Resolve and resident advice can read the full slab when live exchange is off and the placement is fixed.
 //
 // The background read (warm_gib) uses only the manifest, the map and the cold list taken at load; the destructor stops
 // it and waits for it.
@@ -92,6 +93,7 @@
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -147,6 +149,122 @@ struct IqMxSlab {
         std::memcpy(p + 2 * matrix_bytes + i, src + i * cards, row_bytes);
     }
   }
+};
+
+// Find the best remaining expert that fits. The native MXFP4 palette can
+// give layers different strides. Keep the ranked prefix and use any gap
+// for smaller blobs. The same rule seeds the next-layer cold prediction.
+inline size_t iq_best_cold(const std::vector<size_t> &bytes, int experts, int first, int end, uint64_t room,
+                           const std::vector<double> &scores, const std::vector<uint8_t> &hot) {
+  size_t best = hot.size();
+  for (int m = first; m < end; ++m) {
+    if (bytes[m] > room) continue;
+    for (int e = 0; e < experts; ++e) {
+      const size_t i = size_t(m) * experts + e;
+      if (!hot[i] && (best == hot.size() || scores[i] > scores[best])) best = i;
+    }
+  }
+  return best;
+}
+
+// Visit at most 80 cache lines in the caller's card view. Touch two
+// lines per 4 KiB in gate and up. Down can have a full GGUF row stride.
+template <class Hint>
+inline void iq_cold_lines(const kernels::IqBlobLayout &l, const kernels::IqExpertView &v, Hint hint) {
+  const size_t bytes = size_t(l.inter_c()) * l.gu_row_bytes();
+  for (size_t page = 0; page < bytes && page < 16 * 4096; page += 4096) {
+    for (size_t b = page; b < bytes && b < page + 128; b += 64) {
+      hint(v.gate + b);
+      hint(v.up + b);
+    }
+  }
+  for (int r = 0; r < l.hidden && r < 16; ++r) hint(v.down + size_t(r) * v.dn_stride);
+}
+
+// One poller owns the history for each card. Each cold ID has one
+// candidate successor and a saturating vote count. Only consecutive cold
+// requests with adjacent layer IDs train a transition. There is no step ID.
+class IqColdPredictor {
+ public:
+  struct Batch {
+    int layer = -1, count = 0;
+    std::array<int, 32> ids{};
+  };
+
+  void init(int first, int end, int experts) {
+    first_ = first;
+    end_ = end;
+    experts_ = experts;
+    last_ = -1;
+    used_ = 0;
+    edges_.assign(size_t(end - first) * experts, Edge{});
+  }
+
+  // Copy only cold handles for the first valid layer. Never retain a
+  // pointer into the mailbox after the poller completes the request.
+  Batch decode(const uint64_t *handles, int n, const std::vector<int> &slots) const {
+    Batch batch;
+    if (!handles || slots.size() < size_t(end_) * experts_) return batch;
+    for (int i = 0; i < n && i < int(batch.ids.size()); ++i) {
+      const uint64_t h = handles[i];
+      if (!(h >> 63)) continue;
+      const int layer = static_cast<int>((h >> 32) & 0x7FFFFFFFu);
+      const uint32_t e = static_cast<uint32_t>(h);
+      if (layer < first_ || layer >= end_ || e >= uint32_t(experts_)) continue;
+      if (slots[size_t(layer) * experts_ + e] < 0) continue;
+      if (batch.layer < 0) batch.layer = layer;
+      if (layer == batch.layer) batch.ids[batch.count++] = static_cast<int>(e);
+    }
+    return batch;
+  }
+
+  // Return at most one cold ID in layer m + 1. A negative slot identifies
+  // a hot expert. The caller supplies the fixed slab's global slot table.
+  int predict(int m, const int *ids, int n, const std::vector<int> &slots, int fallback = -1) {
+    if (!ids || n <= 0 || m < first_ || m >= end_ || slots.size() < size_t(end_) * experts_) return -1;
+    auto cold = [&](int layer, int e) {
+      return e >= 0 && e < experts_ && slots[size_t(layer) * experts_ + e] >= 0;
+    };
+    std::array<int, 4> current{};
+    int count = 0;
+    for (int i = 0; i < n && i < 32 && count < 4; ++i) {
+      if (!cold(m, ids[i])) continue;
+      int j = 0;
+      while (j < count && current[j] != ids[i]) ++j;
+      if (j == count) current[count++] = ids[i];
+    }
+    if (!count) return -1;
+    if (used_ && last_ == m - 1) {
+      for (int j = 0; j < used_; ++j) {
+        Edge &edge = edges_[size_t(last_ - first_) * experts_ + prev_[j]];
+        if (!edge.votes) edge.id = current[0];
+        if (edge.id != current[0]) --edge.votes;
+        else if (edge.votes < 7) ++edge.votes;
+      }
+    }
+    last_ = m;
+    prev_ = current;
+    used_ = count;
+    if (m + 1 == end_) return -1;
+    int best = cold(m + 1, fallback) ? fallback : -1;
+    int votes = 1;  // Require two observations to override the profile.
+    for (int j = 0; j < count; ++j) {
+      const Edge &edge = edges_[size_t(m - first_) * experts_ + current[j]];
+      if (edge.votes > votes && cold(m + 1, edge.id)) {
+        best = edge.id;
+        votes = edge.votes;
+      }
+    }
+    return best;
+  }
+
+ private:
+  struct Edge {
+    int id = -1, votes = 0;
+  };
+  int first_ = 0, end_ = 0, experts_ = 0, last_ = -1, used_ = 0;
+  std::array<int, 4> prev_{};
+  std::vector<Edge> edges_;
 };
 
 struct IqStoreOptions {
@@ -383,6 +501,11 @@ class IqExpertStore {
   // list) and mincore finds a page of its 3 GGUF ranges out of the page cache (POSIX_FADV_WILLNEED; at most
   // XEN_COLD_PREFETCH_MAX experts of a list, default 16). Any thread. Direct cache on: does nothing, returns 0.
   int advise_cold(const uint64_t *handles, int n) const;
+  // For a fixed resident slab only. One writer per stage-local card.
+  // No pin, I/O, allocation or wait in the poller's callback.
+  int advise_cold(int layer, const int *expert_ids, int count, int card = 0);
+  void *cold_advice_context(int card);
+  static void advise_resident(void *ctx, const uint64_t *handles, int n);
   static int advise_cold_max();  // XEN_COLD_PREFETCH_MAX (default 16), read once
   // Drops the whole pages inside the expert's 3 GGUF ranges from this map and from the page cache (MADV_DONTNEED, then
   // POSIX_FADV_DONTNEED). The bytes stay valid: a later read takes them from the drive again. Any thread. The kernel
@@ -464,6 +587,7 @@ class IqExpertStore {
   enum class DirectUse { decode, scan, warm, exchange };
   DirectParts direct_parts(int m, int e) const;
   void direct_setup(const IqStoreOptions &opt);
+  bool native_mx_stage() const;
   bool full_setup(const IqStoreOptions &opt, uint64_t bound, uint64_t one_size_bytes);
   uint8_t *dslot_ptr(int s) const { return slab_ + (dfull_ ? dext_off_[static_cast<size_t>(s)] : static_cast<size_t>(s) * dslot_bytes_); }
   kernels::IqExpertView slot_view(int s, int m, int e, int card) const;
@@ -516,6 +640,13 @@ class IqExpertStore {
   std::atomic<bool> prewarm_stop_{false}, prewarm_done_{false};
   std::atomic<uint64_t> prewarm_planned_{0}, prewarm_bytes_{0}, prewarm_ns_{0};
   mutable std::atomic<uint64_t> cold_advise_bytes_{0};
+  struct alignas(64) ColdLane {
+    IqExpertStore *store = nullptr;
+    int card = 0;
+    IqColdPredictor predictor;
+  };
+  std::vector<ColdLane> cold_lanes_;
+  std::vector<int> cold_seed_;
   void advise_cold_now(const uint64_t *handles, int n) const;  // the advise thread's work on one list
   std::unique_ptr<IqAdviseWorker> advise_;  // made by load(), stopped before the shard fds close
   std::unique_ptr<std::atomic<uint64_t>[]> advised_ms_;  // [m][expert]: advise_cold's last claim (steady-clock ms)

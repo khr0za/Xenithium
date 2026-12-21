@@ -455,6 +455,40 @@ void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, cons
 
 // ---- the pool ------------------------------------------------------------------------------------------------------
 namespace {
+thread_local bool worker_pinned = false;
+
+// The resident AVX2 schedule claims up to four jobs at once. Bring in at
+// most 16 lines of the next job, split equally between gate and up.
+void prefetch_iq_job(const IqBlobLayout &l, const IqExpertView &v, bool down, int tile, int gu_width, int lead) {
+  const IqType type = down ? l.dn : l.gu;
+  if (type != IqType::mxfp4 && type != IqType::q4_k && type != IqType::iq3_xxs && type != IqType::iq3_s) return;
+  const int width = down ? kW : gu_width;
+  const int bytes = down ? l.dn_row_bytes() : l.gu_row_bytes();
+  const size_t stride = down ? v.dn_stride : static_cast<size_t>(bytes);
+  if (bytes <= 0 || stride < static_cast<size_t>(bytes)) return;
+  const size_t start = static_cast<size_t>(tile) * width * stride;
+  const int budget = std::min(lead, down ? 1024 : 512);
+  auto stream = [&](const uint8_t *base) {
+    // A mapped down row can contain other cards' blocks. Skip those
+    // bytes. Packed rows form one span even with a 153-byte row.
+    const bool packed = stride == static_cast<size_t>(bytes);
+    const int span = packed ? width * bytes : bytes;
+    int left = budget;
+    for (int r = 0; r < (packed ? 1 : width) && left > 0; ++r) {
+      const char *row = reinterpret_cast<const char *>(base + start + r * stride);
+      for (int b = 0; b < span && left > 0; b += 64, left -= 64) {
+        if (budget - left < 256) _mm_prefetch(row + b, _MM_HINT_T1);
+        else _mm_prefetch(row + b, _MM_HINT_T2);
+      }
+    }
+  };
+  if (down) stream(v.down);
+  else {
+    stream(v.gate);
+    stream(v.up);
+  }
+}
+
 // The native mask kernels accept 32 rows. Rebase a high-only mask without
 // changing its tile width. For a mixed mask, gather both halves into the
 // same row list and let the existing kernel batch the active rows.
@@ -747,10 +781,13 @@ void MoeCpuPool::compute_fast(Req &q) {
   const int gj = (tic + gt - 1) / gt, dj = (hc + dt - 1) / dt;
   const int n = q.n, ng = n * gj, total = ng + n * dj;
   auto lead_in = [&](int j) {
-    if (j < ng) moe_cpu_iq_lead_in(*q.lay[j / gj], q.view[j / gj], false, (j % gj) * gu_job_, lead_);
-    else moe_cpu_iq_lead_in(*q.lay[(j - ng) / dj], q.view[(j - ng) / dj], true, ((j - ng) % dj) * dn_job_, lead_);
+    const bool down = j >= ng;
+    const int e = down ? (j - ng) / dj : j / gj;
+    const int tile = down ? ((j - ng) % dj) * dt : (j % gj) * gt;
+    if (fast_) moe_cpu_iq_lead_in(*q.lay[e], q.view[e], down, tile, lead_);
+    else prefetch_iq_job(*q.lay[e], q.view[e], down, tile, q.gu_width, lead_);
   };
-  const bool ahead = fast_ && lead_ > 0;
+  const bool ahead = lead_ > 0 && (fast_ || (local_x_ && worker_pinned));
   for (;;) {
     const RowRange jobs = moe_cpu_claim_jobs(q.next_gu, total, o_.threads);
     if (jobs.lo == jobs.hi) break;
@@ -1020,6 +1057,7 @@ void MoeCpuPool::worker(int t) {
     const int cpu = pin_.empty() ? o_.first_core + t : pin_[static_cast<size_t>(t)];
     CPU_SET(cpu, &set);
     const int err = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    worker_pinned = err == 0;
     if (err) std::fprintf(stderr, "MoE CPU rank %d worker %d affinity to CPU %d failed (%d)\n", s_.card, t, cpu, err);
   }
   auto last = clk::now();
