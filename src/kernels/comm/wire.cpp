@@ -771,7 +771,9 @@ sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, cons
   const int cols = QUAD ? mail::quad_cols(rows, n, b16) : pair_cols(rows, n, b16);
   if (QUAD && mail::quad_split(rows, static_cast<size_t>(rows) * (n / cols))) {  // reduce's launch shape and slots
     sycl::event ce_ev;
-    if (try_reduce_quad_ce(q, rows, n, part, w.quad, w.wait_cycles, w.error, b16, kM, n, p, out, &ce_ev)) return ce_ev;
+    if (!pair_sum_in_mixer(4, n, sum_wire(&w)) &&
+        try_reduce_quad_ce(q, rows, n, part, w.quad, w.wait_cycles, w.error, b16, kM, n, p, out, &ce_ev))
+      return ce_ev;
     hop3::ce_clean_dirty_inbox(q, w.quad, pair_wire_words(n, w.quad.cards), w.wait_cycles, w.error);
     return reduce_quad_split_cols(q, rows, n, part, w.quad, w.wait_cycles, w.error, b16, cols, kM, n, 1, p, out);
   }
