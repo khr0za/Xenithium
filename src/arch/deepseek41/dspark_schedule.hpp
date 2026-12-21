@@ -957,6 +957,109 @@ struct MultiSlotAllocation {
   double tokens_per_ms = 0.0;
 };
 
+// Online per-depth empirical acceptance calibrator mapping raw DSpark softmax
+// step_prob at depth d (0-indexed: d=0 is depth 1) to calibrated acceptance
+// probability p_cal(d, step_prob) fitted from Slot::pos_accept[d], with sane
+// monotonic priors before warmup completes and sibling mass conservation <= 1.
+struct DepthAcceptCalibrator {
+  static constexpr int kTrackedPos = 15;
+  static constexpr float kPriorWeight = 4.0f;
+  static constexpr float kConfidenceSlope = 0.85f;
+  static constexpr float kSiblingBeta = 1.15f;
+
+  static float prior_accept(int depth_idx) {
+    constexpr float kTable[5] = {0.74f, 0.66f, 0.58f, 0.51f, 0.45f};
+    if (depth_idx <= 0) return kTable[0];
+    if (depth_idx < 5) return kTable[depth_idx];
+    return std::max(0.25f, kTable[4] * std::pow(0.92f, static_cast<float>(depth_idx - 4)));
+  }
+
+  static float prior_raw_prob(int depth_idx) {
+    constexpr float kTable[5] = {0.48f, 0.34f, 0.26f, 0.21f, 0.17f};
+    if (depth_idx <= 0) return kTable[0];
+    if (depth_idx < 5) return kTable[depth_idx];
+    return std::max(0.12f, kTable[4] * std::pow(0.92f, static_cast<float>(depth_idx - 4)));
+  }
+
+  static float logit(float p) {
+    const float c = std::clamp(p, 1e-4f, 1.f - 1e-4f);
+    return std::log(c / (1.f - c));
+  }
+
+  static float sigmoid(float z) {
+    if (z >= 0.f) {
+      const float e = std::exp(-z);
+      return 1.f / (1.f + e);
+    }
+    const float e = std::exp(z);
+    return e / (1.f + e);
+  }
+
+  static float empirical_accept(int depth_idx, const float *pos_accept, const int *pos_obs = nullptr) {
+    const float pri = prior_accept(depth_idx);
+    if (!pos_accept || depth_idx < 0 || depth_idx >= kTrackedPos) return pri;
+    if (pos_obs && pos_obs[depth_idx] <= 0) return pri;
+    const float v = pos_accept[depth_idx];
+    if (!(v >= 0.f) || !std::isfinite(v)) return pri;
+    return std::clamp(v, 0.02f, 0.995f);
+  }
+
+  static float reference_raw_prob(int depth_idx, const float *pos_raw_prob, const int *pos_obs = nullptr) {
+    const float pri = prior_raw_prob(depth_idx);
+    if (!pos_raw_prob || depth_idx < 0 || depth_idx >= kTrackedPos) return pri;
+    if (pos_obs && pos_obs[depth_idx] <= 0) return pri;
+    const float v = pos_raw_prob[depth_idx];
+    if (!(v > 0.f) || !std::isfinite(v)) return pri;
+    return std::clamp(v, 0.02f, 0.98f);
+  }
+
+  static float calibrate_step(int depth_idx, float step_prob, const float *pos_accept,
+                              const int *pos_obs = nullptr, const float *pos_raw_prob = nullptr) {
+    if (!(step_prob > 0.f) || !std::isfinite(step_prob)) return 0.f;
+    const float p_emp = empirical_accept(depth_idx, pos_accept, pos_obs);
+    const float p_ref = reference_raw_prob(depth_idx, pos_raw_prob, pos_obs);
+    const float z = logit(p_emp) + kConfidenceSlope * (logit(step_prob) - logit(p_ref));
+    return std::clamp(sigmoid(z), 0.f, 0.995f);
+  }
+
+  // Calibrate every node's cumulative reach probability in a causal tree
+  // (0 <= parent[r] < r) while conserving sibling mass <= 1.0 under each parent.
+  template <class Int = int8_t>
+  static void calibrate_tree_cum_probs(const Int *parents, const float *step_probs, int count,
+                                       const float *pos_accept, const int *pos_obs,
+                                       const float *pos_raw_prob, float *out_cum) {
+    if (!out_cum || count <= 0) return;
+    const int n = std::min(count, NativeTreeMask::kMaxNodes);
+    int8_t depth[NativeTreeMask::kMaxNodes]{};
+    float sum_sp[NativeTreeMask::kMaxNodes]{};
+    float sum_pow[NativeTreeMask::kMaxNodes]{};
+    float child_pow[NativeTreeMask::kMaxNodes]{};
+    for (int r = 1; r < n; ++r) {
+      const int p = parents ? std::clamp(static_cast<int>(parents[r]), 0, r - 1) : (r - 1);
+      depth[r] = static_cast<int8_t>(depth[p] + 1);
+      const float sp = (step_probs && std::isfinite(step_probs[r]) && step_probs[r] > 0.f)
+                           ? std::clamp(step_probs[r], 0.f, 1.f)
+                           : 0.f;
+      sum_sp[p] += sp;
+      const float w = sp > 0.f ? std::pow(sp, kSiblingBeta) : 0.f;
+      child_pow[r] = w;
+      sum_pow[p] += w;
+    }
+    out_cum[0] = 1.f;
+    for (int r = 1; r < n; ++r) {
+      const int p = parents ? std::clamp(static_cast<int>(parents[r]), 0, r - 1) : (r - 1);
+      const int d_idx = static_cast<int>(depth[r]) - 1;
+      float pc = 0.f;
+      if (sum_pow[p] > 0.f && child_pow[r] > 0.f) {
+        const float group_sp = std::min(0.995f, sum_sp[p]);
+        const float p_group = calibrate_step(d_idx, group_sp, pos_accept, pos_obs, pos_raw_prob);
+        pc = p_group * (child_pow[r] / sum_pow[p]);
+      }
+      out_cum[r] = out_cum[p] * pc;
+    }
+  }
+};
+
 // Online exact 3-parameter non-negative least squares (NNLS) fit of per-step
 // target verify latency c(R) = c_0 + c_1 * R + c_u * U(R) (c_0, c_1, c_u >= 0)
 // where U(R) = E * (1 - (1 - k_e / E)^R) models MoE unique-expert occupancy
@@ -1054,6 +1157,43 @@ class DraftCostNNLS {
         best_r = r;
       }
     }
+    return best_r;
+  }
+
+  // Choose the optimal tree node budget (directly across canonical DynaSpec
+  // buckets {2, 4, 6, 8, 12, 16} when snap_canonical is true) by maximizing
+  // calibrated E[tau] / (c_target(R) + draft_ms) from per-depth pos_accept[d].
+  template <class Int = int8_t>
+  int pick_tree_nodes(const Int *parents, const float *step_probs, int max_nodes, const float *pos_accept,
+                      const int *pos_obs = nullptr, const float *pos_raw_prob = nullptr, double draft_ms = 0.0,
+                      bool snap_canonical = true) const {
+    const int n = std::min(max_nodes, NativeTreeMask::kMaxNodes);
+    if (n <= 1 || !step_probs) return std::max(1, n);
+    float cal_cum[NativeTreeMask::kMaxNodes]{};
+    DepthAcceptCalibrator::calibrate_tree_cum_probs(parents, step_probs, n, pos_accept, pos_obs, pos_raw_prob, cal_cum);
+    if (!snap_canonical) return pick_tree_nodes(cal_cum, n, draft_ms);
+    double prefix[NativeTreeMask::kMaxNodes + 1]{};
+    for (int r = 0; r < n; ++r) prefix[r + 1] = prefix[r] + static_cast<double>(std::max(0.f, cal_cum[r]));
+    constexpr int kBuckets[] = {2, 4, 6, 8, 12, 16};
+    const double dms = std::max(0.0, draft_ms);
+    int best_r = std::min(2, n);
+    double best_tps = -1.0;
+    auto eval = [&](int r) {
+      const double tps = prefix[r] / (predict_ms(r) + dms);
+      if (tps > best_tps) {
+        best_tps = tps;
+        best_r = r;
+      }
+    };
+    int last_r = 0;
+    for (int b : kBuckets) {
+      const int r = std::min(b, n);
+      if (r != last_r) {
+        eval(r);
+        last_r = r;
+      }
+    }
+    if (n > 16 && n != last_r) eval(n);
     return best_r;
   }
 
@@ -1248,7 +1388,8 @@ class DraftCostNNLS {
 // is true, exact Plackett-Luce sibling order for lossless stochastic verify.
 inline void select_ecospec_tree(const spark::MarkovBeamCand *cands, int cand_count, int32_t anchor,
                                 int max_nodes, const DraftCostNNLS &cost, EcoSpecTree &out,
-                                bool preserve_draw_order = false) {
+                                bool preserve_draw_order = false, bool protect_main_chain = false,
+                                const float *score_probs = nullptr) {
   out = {};
   max_nodes = std::clamp(max_nodes, 1, NativeTreeMask::kMaxNodes);
   out.count = 1;
@@ -1271,6 +1412,49 @@ inline void select_ecospec_tree(const spark::MarkovBeamCand *cands, int cand_cou
 
   const double c1 = cost.c1() > 1e-6 ? cost.c1() : 0.40;
   const double cu = cost.cu() > 1e-6 ? cost.cu() : 0.05;
+  auto cand_prob = [&](int i) -> double {
+    if (score_probs) return static_cast<double>(std::max(0.f, score_probs[i]));
+    return static_cast<double>(cands[i].cum_prob);
+  };
+  if (protect_main_chain && !preserve_draw_order) {
+    // Protect the greedy Beam-0 spine (sib_rank == 0 chain from root) so raw
+    // uncalibrated T=1 softmax cum_prob decay cannot starve depths 4 and 5.
+    int cur = 0;
+    while (out.count < max_nodes) {
+      int best = -1;
+      double best_p = -1.0;
+      for (int i = 1; i < cand_count; ++i) {
+        if (mapped[static_cast<size_t>(i)] >= 0) continue;
+        if (cands[i].parent != cur || cands[i].sib_rank != 0) continue;
+        if (!(cands[i].cum_prob > 0.f)) continue;
+        const double cp = cand_prob(i);
+        if (best < 0 || cp > best_p) {
+          best = i;
+          best_p = cp;
+        }
+      }
+      if (best < 0) break;
+      const int r = out.count;
+      const int par_row = static_cast<int>(mapped[static_cast<size_t>(cur)]);
+      const int depth = static_cast<int>(sel_depths[par_row]) + 1;
+      const double du_indep = std::max(0.0, cost.unique_experts(r + 1) - cost.unique_experts(r));
+      const double phi = ecospec_marginal_expert_factor(cands[best].token, par_row, depth, out.ids, sel_depths,
+                                                        sel_children, out.count);
+      mapped[static_cast<size_t>(best)] = static_cast<int8_t>(r);
+      out.ids[r] = cands[best].token;
+      out.parent[r] = static_cast<int8_t>(par_row);
+      out.step_prob[r] = cands[best].step_prob;
+      out.cum_prob[r] = cands[best].cum_prob;
+      const double d_exp = du_indep * phi;
+      out.marginal_experts[r] = static_cast<float>(d_exp);
+      sel_depths[r] = static_cast<int8_t>(depth);
+      ++sel_children[par_row];
+      out.expected_tokens += cand_prob(best);
+      out.est_unique_experts += d_exp;
+      ++out.count;
+      cur = best;
+    }
+  }
   while (out.count < max_nodes) {
     const int r = out.count;
     const double du_indep = std::max(0.0, cost.unique_experts(r + 1) - cost.unique_experts(r));
@@ -1282,7 +1466,7 @@ inline void select_ecospec_tree(const spark::MarkovBeamCand *cands, int cand_cou
       const int p = cands[i].parent;
       if (p < 0 || p >= cand_count || mapped[static_cast<size_t>(p)] < 0) continue;
       if (preserve_draw_order && cands[i].sib_rank != next_sib[static_cast<size_t>(p)]) continue;
-      const double cp = static_cast<double>(cands[i].cum_prob);
+      const double cp = cand_prob(i);
       if (!(cp > 0.0)) continue;
       const int par_row = static_cast<int>(mapped[static_cast<size_t>(p)]);
       const int depth = static_cast<int>(sel_depths[par_row]) + 1;
@@ -1310,7 +1494,7 @@ inline void select_ecospec_tree(const spark::MarkovBeamCand *cands, int cand_cou
     out.marginal_experts[r] = static_cast<float>(d_exp);
     sel_depths[r] = static_cast<int8_t>(sel_depths[par_row] + 1);
     ++sel_children[par_row];
-    out.expected_tokens += static_cast<double>(cands[best].cum_prob);
+    out.expected_tokens += cand_prob(best);
     out.est_unique_experts += d_exp;
     ++out.count;
   }
@@ -1318,9 +1502,12 @@ inline void select_ecospec_tree(const spark::MarkovBeamCand *cands, int cand_cou
 }
 
 // Re-score and compact a MarkovBeamTree via EcoSpec locality while preserving
-// exact parent-index topology and Plackett-Luce sibling draw order.
+// exact parent-index topology, greedy Beam-0 spine protection (depths 1..5+),
+// calibrated acceptance scoring, and Plackett-Luce sibling order at T > 0.
 inline void rerank_beam_tree_ecospec(const spark::MarkovBeamTree &in, int max_nodes, const DraftCostNNLS &cost,
-                                     EcoSpecTree &out, bool preserve_draw_order = false) {
+                                     EcoSpecTree &out, bool preserve_draw_order = false,
+                                     const float *pos_accept = nullptr, const int *pos_obs = nullptr,
+                                     const float *pos_raw_prob = nullptr) {
   const int n = std::clamp(in.count, 0, spark::markov_tree_max_nodes);
   if (n <= 0) {
     out = {};
@@ -1335,7 +1522,15 @@ inline void rerank_beam_tree_ecospec(const spark::MarkovBeamTree &in, int max_no
     depth[r] = static_cast<int8_t>(depth[p] + 1);
     cands[r] = {in.ids[r], static_cast<int16_t>(p), depth[r], sib_count[p]++, in.step_prob[r], in.cum_prob[r], 0.f};
   }
-  select_ecospec_tree(cands, n, in.ids[0], std::min(max_nodes, n), cost, out, preserve_draw_order);
+  float cal_cum[spark::markov_tree_max_nodes]{};
+  const float *score_probs = nullptr;
+  if (!preserve_draw_order) {
+    DepthAcceptCalibrator::calibrate_tree_cum_probs(in.parent, in.step_prob, n, pos_accept, pos_obs, pos_raw_prob,
+                                                    cal_cum);
+    score_probs = cal_cum;
+  }
+  select_ecospec_tree(cands, n, in.ids[0], std::min(max_nodes, n), cost, out, preserve_draw_order,
+                      /*protect_main_chain=*/!preserve_draw_order, score_probs);
 }
 
 // Speculative continuation hypothesis for Saguaro/PEARL zero-bubble async drafting.
@@ -1429,6 +1624,8 @@ class DSparkSchedule {
     uint64_t sample_pos = 0;
     float pos_accept[kTrackedPos] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f,
                                      -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
+    float pos_raw_prob[kTrackedPos] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f,
+                                       -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
     int pos_obs[kTrackedPos]{};
     bool host = false;
   };
@@ -1546,9 +1743,7 @@ class DSparkSchedule {
     s.sampling.seed = key;
     s.sampling.temperature = inv_t > 0.f ? (1.f / inv_t) : 0.f;
     s.sample_pos = pos;
-    if (slot >= 0 && slot < spark::markov_max_slots) {
-      spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {key, pos, inv_t, opt_.cutoff};
-    }
+    sync_slot_sample_params(slot);
   }
   const SamplingConfig &sampling(int slot) const { return slots_[slot].sampling; }
   uint64_t async_draft_hits() const { return async_hits_; }
@@ -1570,9 +1765,7 @@ class DSparkSchedule {
   void begin(int slot) {
     drain_async_predraft();
     slots_[slot] = {};
-    if (slot >= 0 && slot < spark::markov_max_slots) {
-      spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {0ull, 0ull, 0.f, opt_.cutoff};
-    }
+    sync_slot_sample_params(slot);
     verified_.clear();
     last_windows_.clear();
     window_mode_ = false;
@@ -1938,6 +2131,7 @@ class DSparkSchedule {
               throw std::invalid_argument("DSpark invalid native tree path");
           }
           m_.accept_tree_path(s.slot, path, p.n);
+          if (s.rows > 1) observe_slot_tree_accept(slots_[s.slot], s.native_mask, path, p.n);
         }
       } else {
         const int chain = s.branch >= 0 ? s.rows - (s.branch2 >= 0 ? 2 : 1) : s.rows;
@@ -1963,12 +2157,12 @@ class DSparkSchedule {
         } else {
           m_.discard_suffix(s.width - p.n, s.slot);
         }
+        if (s.rows > 1) observe_slot_chain_accept(slots_[s.slot], chain - 1, p.n - 1, leaf > 0);
       }
       if (!slots_[s.slot].confidence.empty()) {
         offered += s.rows - 1;
         kept += p.n - 1;
       }
-      if (s.rows > 1) observe_slot_accept(slots_[s.slot], s.rows - 1, p.n - 1);
       if (opt_.lookup > 0 && depth(1) > 0) {
         auto &sl = slots_[s.slot];
         if (sl.history.empty() && s.offset < static_cast<int>(tokens_.size()))
@@ -2040,11 +2234,31 @@ class DSparkSchedule {
   }
 
  private:
+  int adaptive_beam_depth(const Slot &s) const {
+    if (s.pos_obs[0] < 8) return 0;
+    const float p0 = DepthAcceptCalibrator::empirical_accept(0, s.pos_accept, s.pos_obs);
+    const float p1 = DepthAcceptCalibrator::empirical_accept(1, s.pos_accept, s.pos_obs);
+    if (p0 < 0.22f && p1 < 0.15f) return 2;
+    if (s.pos_obs[2] >= 6) {
+      const float p2 = DepthAcceptCalibrator::empirical_accept(2, s.pos_accept, s.pos_obs);
+      const float p3 = DepthAcceptCalibrator::empirical_accept(3, s.pos_accept, s.pos_obs);
+      if (p2 < 0.15f && p3 < 0.12f) return 3;
+    }
+    return 0;
+  }
+
   void sync_slot_sample_params(int slot) const {
     if (slot < 0 || slot >= spark::markov_max_slots) return;
     const auto &s = slots_[slot];
     const float inv_t = s.sampling.temperature > 0.f ? (1.f / s.sampling.temperature) : 0.f;
-    spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {s.sampling.seed, s.sample_pos, inv_t, opt_.cutoff};
+    float drop_cut = 0.f;
+    int max_bd = 0;
+    if (inv_t == 0.f && trees() && opt_.depths.empty() && varlen_b1()) {
+      if (opt_.cutoff > 0.f) drop_cut = std::max(opt_.cutoff, 0.08f);
+      max_bd = adaptive_beam_depth(s);
+    }
+    spark::active_slot_sample_params()[static_cast<size_t>(slot)] = {
+        s.sampling.seed, s.sample_pos, inv_t, opt_.cutoff, drop_cut, max_bd};
   }
 
   void drain_async_predraft() {
@@ -2115,14 +2329,49 @@ class DSparkSchedule {
     ++draft_ms_obs_;
   }
 
-  static void observe_slot_accept(Slot &s, int drafted, int accepted) {
-    constexpr float kPrior = 4.f;
-    for (int j = 0; j < drafted && j <= accepted && j < Slot::kTrackedPos; ++j) {
-      const float x = j < accepted ? 1.f : 0.f;
-      if (s.pos_accept[j] < 0.f) s.pos_accept[j] = 0.65f;
-      const float alpha = std::max(0.08f, 1.f / (kPrior + static_cast<float>(++s.pos_obs[j])));
-      s.pos_accept[j] += (x - s.pos_accept[j]) * alpha;
+  static void observe_slot_depth(Slot &s, int j, float accepted_x, float raw_step_prob) {
+    if (j < 0 || j >= Slot::kTrackedPos) return;
+    constexpr float kPrior = DepthAcceptCalibrator::kPriorWeight;
+    if (s.pos_accept[j] < 0.f) s.pos_accept[j] = DepthAcceptCalibrator::prior_accept(j);
+    const float alpha = std::max(0.08f, 1.f / (kPrior + static_cast<float>(++s.pos_obs[j])));
+    s.pos_accept[j] += (accepted_x - s.pos_accept[j]) * alpha;
+    if (raw_step_prob > 0.f && std::isfinite(raw_step_prob)) {
+      if (s.pos_raw_prob[j] < 0.f) s.pos_raw_prob[j] = DepthAcceptCalibrator::prior_raw_prob(j);
+      const float rp = std::clamp(raw_step_prob, 1e-4f, 0.995f);
+      s.pos_raw_prob[j] += (rp - s.pos_raw_prob[j]) * alpha;
     }
+  }
+
+  static void observe_slot_chain_accept(Slot &s, int drafted, int accepted, bool ended_on_leaf) {
+    for (int j = 0; j < accepted && j < Slot::kTrackedPos; ++j) {
+      const float rp = j < static_cast<int>(s.confidence.size()) ? s.confidence[static_cast<size_t>(j)] : -1.f;
+      observe_slot_depth(s, j, 1.f, rp);
+    }
+    if (!ended_on_leaf && accepted < drafted && accepted < Slot::kTrackedPos) {
+      const float rp =
+          accepted < static_cast<int>(s.confidence.size()) ? s.confidence[static_cast<size_t>(accepted)] : -1.f;
+      observe_slot_depth(s, accepted, 0.f, rp);
+    }
+  }
+
+  static void observe_slot_tree_accept(Slot &s, const NativeTreeMask &mask, const int *path, int n) {
+    for (int j = 0; j + 1 < n && j < Slot::kTrackedPos; ++j) {
+      const int node = path[j + 1];
+      const float rp =
+          (node > 0 && node - 1 < static_cast<int>(s.confidence.size())) ? s.confidence[static_cast<size_t>(node - 1)]
+                                                                         : -1.f;
+      observe_slot_depth(s, j, 1.f, rp);
+    }
+    const int last = path[n - 1];
+    bool has_child = false;
+    float best_child_sp = -1.f;
+    for (int c = last + 1; c < mask.rows; ++c) {
+      if (mask.parent[c] != last) continue;
+      has_child = true;
+      if (c - 1 < static_cast<int>(s.confidence.size()))
+        best_child_sp = std::max(best_child_sp, s.confidence[static_cast<size_t>(c - 1)]);
+    }
+    if (has_child && n - 1 < Slot::kTrackedPos) observe_slot_depth(s, n - 1, 0.f, best_child_sp);
   }
 
   int gram_len() const { return std::clamp(opt_.lookup, 1, 4); }
@@ -2192,7 +2441,7 @@ class DSparkSchedule {
 
   static int snap_beam_bucket(int want, int avail) {
     if (avail <= 2) return std::max(1, avail);
-    constexpr int kBeamBuckets[] = {6, 8, 12, 16};
+    constexpr int kBeamBuckets[] = {2, 4, 6, 8, 12, 16};
     for (int b : kBeamBuckets)
       if (b >= want) return std::min(b, avail);
     return avail;
@@ -2317,10 +2566,13 @@ class DSparkSchedule {
       std::vector<int32_t> out;
       if (may_trim) {
         EcoSpecTree eco{};
-        rerank_beam_tree_ecospec(raw_tree, budget, cost_model_, eco, preserve_order);
+        rerank_beam_tree_ecospec(raw_tree, budget, cost_model_, eco, preserve_order,
+                                 s.pos_accept, s.pos_obs, s.pos_raw_prob);
         int keep = eco.count;
         if (keep > 1 && varlen_b1() && cost_model_.calibrated() && opt_.depths.empty()) {
-          const int opt_r = cost_model_.pick_tree_nodes(eco.cum_prob, keep, draft_ms_est_);
+          const int opt_r = cost_model_.pick_tree_nodes(eco.parent, eco.step_prob, keep,
+                                                        s.pos_accept, s.pos_obs, s.pos_raw_prob,
+                                                        draft_ms_est_, /*snap_canonical=*/true);
           keep = snap_beam_bucket(opt_r, keep);
         }
         if (keep > 1) {
