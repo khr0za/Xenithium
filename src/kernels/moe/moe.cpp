@@ -2432,8 +2432,20 @@ sycl::event dispatch_shared_gate_up(sycl::queue &q, const MoeShape &s, int rows,
   return shared_gate_up_by_ks<4, 8, false>(q, s, rows, kM, x, w, sc, pick(8, 4), pq);
 }
 
+// Preserve both BF16 rounding points and the order of the fused down path.
+template <bool IL>
+inline void swiglu_k32(const bf16 *gate, int inter_c, float clamp, esimd::simd<int32_t, 8> &codes,
+                       esimd::simd<float, 1> &scale) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, 32> gb = esimd::block_load<bf16, 32>(gate);
+  esimd::simd<float, 32> ub = esimd::block_load<bf16, 32>(gate + inter_c);
+  act_clamp<32>(gb, ub, clamp);
+  const esimd::simd<bf16, 32> hv = gb * ub * sigmoid_v<32>(gb);
+  const esimd::simd<float, 32> v = hv;
+  iqk::iq_quant_v<1, IL>(v, codes, scale);
+}
+
 template <int KS, int kTilesWg, int NB, int kR, bool STREAM>
-sycl::event shared_down_launch(sycl::queue &q, const MoeShape &s, int rows, int kM, const MoeWeights &w, const MoeScratch &sc) {
+sycl::event shared_down_launch(sycl::queue &q, const MoeShape &s, int rows, int kM, const MoeWeights &w, const MoeScratch &sc, int prep_ic) {
   constexpr int kAcc = kR * kW;
   constexpr int kRowsBlk = NB * kR;
   constexpr int kWgItems = kTilesWg * KS;
@@ -2442,7 +2454,11 @@ sycl::event shared_down_launch(sycl::queue &q, const MoeShape &s, int rows, int 
   const int8_t *sdn = static_cast<const int8_t *>(w.shared_down.w);
   const float *sdn_scale = w.shared_down.scale;
   const int sdn_calls = w.shared_down.k / kKCall;
-  const bf16 *hbuf = sc.h;
+  bf16 *hbuf = sc.h;
+  const MoeRoute *rt = sc.route;
+  const float clamp = s.act_clamp;
+  const int chunks = std::max(1, (prep_ic / 32 + kWgItems - 1) / kWgItems);
+  const int prep_wgs = prep_ic ? rows * topk * chunks : 0;
   float *part = sc.partial;
   const bool ranked = kM > kStepRows32;
   const size_t entry0 = ranked ? static_cast<size_t>(topk) : static_cast<size_t>(kM) * topk * kM;
@@ -2451,12 +2467,32 @@ sycl::event shared_down_launch(sycl::queue &q, const MoeShape &s, int rows, int 
   const int n_win = ranked ? ((rows + kRowsBlk - 1) / kRowsBlk) : 1;
   const int tile_wgs = (tiles + kTilesWg - 1) / kTilesWg;
   return q.parallel_for<SharedDownK<KS, kTilesWg, NB, kR, STREAM>>(
-      sycl::nd_range<2>({static_cast<size_t>(n_win), static_cast<size_t>(tile_wgs) * kWgItems}, {1, static_cast<size_t>(kWgItems)}),
+      sycl::nd_range<2>({static_cast<size_t>(n_win), static_cast<size_t>(tile_wgs + prep_wgs) * kWgItems}, {1, static_cast<size_t>(kWgItems)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         if constexpr (KS > 1) esimd::slm_init<kTilesWg * KS * kRowsBlk * kW * sizeof(float)>();
         const int win = static_cast<int>(it.get_group(0));
         const int grp = static_cast<int>(it.get_group(1));
         const int lid = static_cast<int>(it.get_local_id(1));
+        // The shared projection and routed K32 preparation use disjoint h
+        // entries. Schedule both after gate/up and before routed down.
+        if (grp >= tile_wgs) {
+          const int task = grp - tile_wgs;
+          const int pick = task / chunks, r = pick / topk, j = pick % topk;
+          const int g = (task % chunks) * kWgItems + lid;
+          if (g >= prep_ic / 32 || j >= rt->row_n[r]) return;
+          const int u = rt->row_slot[r][j];
+          if (!rt->blob[u] || !(rt->mask[u] & (1u << r))) return;
+          bf16 *hp = hbuf + (static_cast<size_t>(u) * kM + r) * HW;
+          esimd::simd<int32_t, 8> codes;
+          esimd::simd<float, 1> scale;
+          swiglu_k32<false>(hp + g * 32, prep_ic, clamp, codes, scale);
+          // [gate BF16][up BF16][codes I8][scales FP32] fits in the
+          // existing row: 5.125 bytes/column vs >= 8 on TP4/TP8.
+          auto *pq = reinterpret_cast<int32_t *>(hp + 2 * prep_ic);
+          esimd::block_store<int32_t, 8>(pq + g * 8, codes);
+          reinterpret_cast<float *>(pq + prep_ic / 4)[g] = scale[0];
+          return;
+        }
         const int tw = kTilesWg > 1 ? lid / KS : 0;
         const int pt = KS > 1 ? lid % KS : 0;
         const int t = grp * kTilesWg + tw;
@@ -2507,35 +2543,35 @@ sycl::event shared_down_launch(sycl::queue &q, const MoeShape &s, int rows, int 
 }
 
 template <int NB, int kR, bool STREAM>
-sycl::event shared_down_by_ks(sycl::queue &q, const MoeShape &s, int rows, int kM, const MoeWeights &w, const MoeScratch &sc, int ks) {
+sycl::event shared_down_by_ks(sycl::queue &q, const MoeShape &s, int rows, int kM, const MoeWeights &w, const MoeScratch &sc, int ks, int prep_ic) {
   if constexpr (NB == 1) {
     if constexpr (kR <= 4) {
-      if (ks >= 8) return shared_down_launch<8, 2, NB, kR, STREAM>(q, s, rows, kM, w, sc);
+      if (ks >= 8) return shared_down_launch<8, 2, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
     }
-    if (ks >= 6) return shared_down_launch<6, 4, NB, kR, STREAM>(q, s, rows, kM, w, sc);
-    if (ks >= 4) return shared_down_launch<4, 4, NB, kR, STREAM>(q, s, rows, kM, w, sc);
-    if (ks >= 3) return shared_down_launch<3, 4, NB, kR, STREAM>(q, s, rows, kM, w, sc);
-    if (ks >= 2) return shared_down_launch<2, 8, NB, kR, STREAM>(q, s, rows, kM, w, sc);
-    return shared_down_launch<1, 16, NB, kR, STREAM>(q, s, rows, kM, w, sc);
+    if (ks >= 6) return shared_down_launch<6, 4, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
+    if (ks >= 4) return shared_down_launch<4, 4, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
+    if (ks >= 3) return shared_down_launch<3, 4, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
+    if (ks >= 2) return shared_down_launch<2, 8, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
+    return shared_down_launch<1, 16, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
   } else {
     if constexpr (NB == 2) {
-      if (ks >= 4) return shared_down_launch<4, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc);
+      if (ks >= 4) return shared_down_launch<4, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
     }
-    if (ks >= 3) return shared_down_launch<3, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc);
-    if (ks >= 2) return shared_down_launch<2, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc);
-    return shared_down_launch<1, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc);
+    if (ks >= 3) return shared_down_launch<3, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
+    if (ks >= 2) return shared_down_launch<2, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
+    return shared_down_launch<1, 1, NB, kR, STREAM>(q, s, rows, kM, w, sc, prep_ic);
   }
 }
 
-sycl::event dispatch_shared_down(sycl::queue &q, const MoeShape &s, int rows, int kM, const MoeWeights &w, const MoeScratch &sc, int dn_ksplit) {
+sycl::event dispatch_shared_down(sycl::queue &q, const MoeShape &s, int rows, int kM, const MoeWeights &w, const MoeScratch &sc, int dn_ksplit, int prep_ic = 0) {
   const int tiles = s.hidden / kW, n_sh = (s.shared_inter / kW) / s.cards;
   auto pick = [&](int kR, int NB) { return dn_ksplit > 0 ? dn_ksplit : moed::shared_down_auto_ks(tiles, n_sh, kR, NB); };
-  if (rows <= 1) return shared_down_by_ks<1, 1, true>(q, s, rows, kM, w, sc, pick(1, 1));
-  if (rows <= 2) return shared_down_by_ks<1, 2, true>(q, s, rows, kM, w, sc, pick(2, 1));
-  if (rows <= 4) return shared_down_by_ks<1, 4, true>(q, s, rows, kM, w, sc, pick(4, 1));
-  if (rows <= 8) return shared_down_by_ks<1, 8, true>(q, s, rows, kM, w, sc, pick(8, 1));
-  if (rows <= 16) return shared_down_by_ks<2, 8, false>(q, s, rows, kM, w, sc, pick(8, 2));
-  return shared_down_by_ks<4, 8, false>(q, s, rows, kM, w, sc, pick(8, 4));
+  if (rows <= 1) return shared_down_by_ks<1, 1, true>(q, s, rows, kM, w, sc, pick(1, 1), prep_ic);
+  if (rows <= 2) return shared_down_by_ks<1, 2, true>(q, s, rows, kM, w, sc, pick(2, 1), prep_ic);
+  if (rows <= 4) return shared_down_by_ks<1, 4, true>(q, s, rows, kM, w, sc, pick(4, 1), prep_ic);
+  if (rows <= 8) return shared_down_by_ks<1, 8, true>(q, s, rows, kM, w, sc, pick(8, 1), prep_ic);
+  if (rows <= 16) return shared_down_by_ks<2, 8, false>(q, s, rows, kM, w, sc, pick(8, 2), prep_ic);
+  return shared_down_by_ks<4, 8, false>(q, s, rows, kM, w, sc, pick(8, 4), prep_ic);
 }
 
 // ---- persistent B=1 fused MoE (IQ routed + shared) and wide R=2..64 IQ verify kernels ----------
@@ -2715,7 +2751,7 @@ inline simd<float, MR * 16> dpas_rows(iqk::IqTile wp, uint32_t stride, iqk::IqCt
 // (populated by down_swiglu_quant_prologue). Bit-identical reduction order to dpas_rows.
 template <typename DEC, int LK, int SG, int NB, int MR, uint32_t kSlmCodes, uint32_t kSlmScales>
 inline simd<float, MR * 16> dpas_rows_slm(iqk::IqTile wp, uint32_t stride, iqk::IqCtx &ctx, int live_mr,
-                                          float zero) SYCL_ESIMD_FUNCTION {
+                                          int first, int count, float zero) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
   constexpr int N = MR * 16;
   constexpr int kGroups = NB * 8;
@@ -2729,8 +2765,8 @@ inline simd<float, MR * 16> dpas_rows_slm(iqk::IqTile wp, uint32_t stride, iqk::
     for (int b = 0; b < NB; ++b) {
       const auto block = wp.block(b, DEC::BX);
       const int group = b * 8 + g;
-      if constexpr (DEC::kType == IqType::mxfp4) {
-        if (static_cast<uint32_t>(group * 17) >= stride) continue;
+      if constexpr (iqk::kStreamIq<DEC>) {
+        if (group < first || group >= first + count) continue;
       }
       simd<uint32_t, MR * 8> a;
       simd<float, MR> dy;
@@ -2755,9 +2791,9 @@ inline simd<float, MR * 16> dpas_rows_slm(iqk::IqTile wp, uint32_t stride, iqk::
   return half + sum;
 }
 
-// Cooperative Down-projection prologue (#37): computes SwiGLU(gate, up) -> bf16 -> INT8 codes + scales
-// directly into SLM for live_mr rows (<= MR). Padded groups outside [hoff, hoff + inter_c) are zeroed in SLM.
-template <bool IL, int NB, int MR, uint32_t kSlmCodes, uint32_t kSlmScales>
+// Stage live K32 records in native group order. Only SLM has padding.
+// B=1 and ranked passes still fuse the quantizer into this prologue.
+template <bool IL, int NB, int MR, uint32_t kSlmCodes, uint32_t kSlmScales, bool Prepared = false>
 inline void down_swiglu_quant_prologue(const bf16 *hbuf, int HW, int inter_c, int hoff, float clamp,
                                        const size_t (&entry)[MR], int live_mr, int lid, int items) SYCL_ESIMD_FUNCTION {
   constexpr int kGroups = NB * 8;
@@ -2775,19 +2811,113 @@ inline void down_swiglu_quant_prologue(const bf16 *hbuf, int HW, int inter_c, in
     } else {
       const int col = (g - g_first) * 32;
       const bf16 *hp = hbuf + entry[m] * HW;
-      simd<float, 32> gb = esimd::block_load<bf16, 32>(hp + col);
-      simd<float, 32> ub = esimd::block_load<bf16, 32>(hp + inter_c + col);
-      act_clamp<32>(gb, ub, clamp);
-      const simd<bf16, 32> hv = gb * ub * sigmoid_v<32>(gb);
-      const simd<float, 32> v = hv;
       simd<int32_t, 8> qv;
       simd<float, 1> dv;
-      iqk::iq_quant_v<1, IL>(v, qv, dv);
+      if constexpr (Prepared) {
+        static_assert(!IL);
+        const auto *pq = reinterpret_cast<const int32_t *>(hp + 2 * inter_c);
+        qv = esimd::block_load<int32_t, 8>(pq + col / 4);
+        dv[0] = reinterpret_cast<const float *>(pq + inter_c / 4)[g - g_first];
+      } else {
+        swiglu_k32<IL>(hp + col, inter_c, clamp, qv, dv);
+      }
       esimd::slm_block_store<uint32_t, 8>(q_off, qv.template bit_cast_view<uint32_t>().read());
       esimd::slm_scalar_store<float>(d_off, dv[0]);
     }
   }
   esimd::barrier();
+}
+
+// Feed the same K32 to eight output columns. Keep iq_dot's original
+// integer tree, scale rounding, Q3_K half order and explicit FP32 FMA.
+template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales>
+inline void down_k32_dot(simd<int32_t, 64> w, simd<float, DEC::NS> sc, int group, float zero,
+                         simd<float, MR * 8> &sum) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int m = 0; m < MR; ++m) {
+    const uint32_t slot = m * NB * 8 + group;
+    const auto q = esimd::slm_block_load<int32_t, 8>(Codes + slot * 32);
+    simd<int32_t, 64> aq;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) aq.template select<8, 1>(j * 8) = q;
+    simd<float, 8> ad(esimd::slm_scalar_load<float>(Scales + slot * 4));
+    auto dst = sum.template select<8, 1>(m * 8);
+    simd<float, 8> v = dst.read();
+    iqk::iq_dot<DEC, 1, 1, 1>(w, sc, aq, ad, 0, 0, zero, v);
+    dst = v;
+  }
+}
+
+// Visit the same eight reduction lanes as dpas_rows_slm, in bit-reversed
+// order. The live interval can start inside the first native super-block.
+// Keep just one decoded K32 across eight columns live at a time.
+template <typename DEC, int LK, int SG, int NB, int MR, uint32_t Codes, uint32_t Scales>
+inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, int first, int count, float zero,
+                                          iqk::IqCtx &ctx) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+  simd<float, MR * 8> pair(0.f), quad(0.f), half(0.f), sum(0.f);
+#pragma nounroll
+  for (int i = 0; i < 8; ++i) {
+    const int g = ((i & 1) << 2) | (i & 2) | (i >> 2);
+    sum = zero;
+#pragma nounroll
+    for (int b = 0; b < NB; ++b) {
+      const int group = b * 8 + g, j = group - first;
+      if (j < 0 || j >= count) continue;
+      simd<int32_t, 64> w;
+      simd<float, DEC::NS> sc;
+      iqk::iq_down_k32<DEC, LK, SG>(rows, stride, b, g, j, ctx, w, sc);
+      down_k32_dot<DEC, NB, MR, Codes, Scales>(w, sc, group, zero, sum);
+    }
+    if (!(i & 1)) pair = sum;
+    else if (!(i & 2)) quad = pair + sum;
+    else {
+      sum = quad + (pair + sum);
+      if (i == 3) half = sum;
+    }
+  }
+  return half + sum;
+}
+
+// For 9/18-block MX shards combine the last one/two K32 groups from
+// eight columns into one/two full vectors. Only read live codes and
+// exponents. The preceding full super-blocks retain their block loads.
+template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales>
+inline void down_mx_tail(iqk::IqTile wp, uint32_t stride, float zero, simd<float, MR * 64> &acc) SYCL_ESIMD_FUNCTION {
+  static_assert(NB == 2 || NB == 3);
+  constexpr int sb = NB - 1;
+  iqk::MxPanel panel{};
+  if (wp.packed) panel = iqk::mx_panel(wp, stride, sb);
+#pragma unroll
+  for (int g = 0; g < NB - 1; ++g) {
+    simd<uint32_t, 32> raw;
+    simd<uint32_t, 8> e;
+    if (wp.packed) {
+      const simd<uint32_t, 8> index(panel.first + g, panel.width);
+      e = iqk::mx_scales<8>(panel, index);
+      const simd<uint32_t, 32> lane(0, 1);
+      const simd<uint32_t, 32> off = ((panel.first + g) + (lane >> 2) * panel.width) * 16u + (lane & 3u) * 4u;
+      raw = esimd::gather<uint32_t, 32>(reinterpret_cast<const uint32_t *>(panel.codes), off);
+    } else {
+      const uint8_t *p = wp.p + 136 * sb + g * 17;
+      e = esimd::gather<uint8_t, 8>(p, simd<uint32_t, 8>(0, stride));
+      const simd<uint32_t, 32> lane(0, 1);
+      const simd<uint32_t, 32> off = (lane >> 4) * stride + (lane & 15u);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        raw.template bit_cast_view<uint8_t>().template select<32, 1>(32 * j) =
+            esimd::gather<uint8_t, 32>(p + 1 + 2 * j * stride, off);
+    }
+    const auto w = iqk::mx_panel_weights<DEC>(raw, 8);
+    simd<float, MR * 8> sum;
+#pragma unroll
+    for (int m = 0; m < MR; ++m)
+      sum.template select<8, 1>(m * 8) = acc.template select<8, 8>(m * 64 + g);
+    down_k32_dot<DEC, NB, MR, Codes, Scales>(w, iqk::mx_half_scales(e), sb * 8 + g, zero, sum);
+#pragma unroll
+    for (int m = 0; m < MR; ++m)
+      acc.template select<8, 8>(m * 64 + g) = sum.template select<8, 1>(m * 8);
+  }
 }
 
 // A single decoded weight block feeds both live rows. Only one block
@@ -2797,8 +2927,10 @@ inline simd<float, MR * R> dp4a_rows_stream_slm(iqk::IqTile wp, uint32_t row_byt
                                                 iqk::IqCtx &ctx) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
   simd<float, MR * R * 8> acc(zero);
+  constexpr bool mx = DEC::kType == IqType::mxfp4 && R == 8 && (NB == 2 || NB == 3);
+  const bool tail = mx && row_bytes == 17 * 9 * (NB - 1);
 #pragma nounroll
-  for (int b = 0; b < NB; ++b) {
+  for (int b = 0; b < NB - int(tail); ++b) {
     simd<int32_t, MR * 64> aq_b;
     simd<float, MR * 8> ad_b;
 #pragma unroll
@@ -2808,6 +2940,9 @@ inline simd<float, MR * R> dp4a_rows_stream_slm(iqk::IqTile wp, uint32_t row_byt
       ad_b.template select<8, 1>(m * 8) = esimd::slm_block_load<float, 8>(kSlmScales + block * 32);
     }
     dp4a_block<DEC, LK, SG, R, MR>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, b, zero);
+  }
+  if constexpr (mx) {
+    if (tail) down_mx_tail<DEC, NB, MR, kSlmCodes, kSlmScales>(wp, row_bytes, zero, acc);
   }
   return iqk::half_sum<MR * R, 2>(iqk::half_sum<MR * R, 4>(iqk::half_sum<MR * R, 8>(acc)));
 }
@@ -3384,7 +3519,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
               wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, tg * 16, kTab, !direct || p0 + MR < n);
             } else {
               if constexpr (FUSE_SWIGLU) {
-                down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales>(a.h, a.HW, a.inter_c, a.hoff, a.clamp, dst_e, live_mr, lid, kDnItems);
+                down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, sparse>(a.h, a.HW, a.inter_c, a.hoff, a.clamp, dst_e, live_mr, lid, kDnItems);
               }
               const int wg_tile0 = tg * tiles_per_task;
 #pragma nounroll
@@ -3400,13 +3535,22 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
                     auto half = wp;
                     if (half.packed) half.row += sub * 8;
                     else half.p += sub * 8 * a.row_bytes;
-                    auto v = dp4a_rows_stream_slm<DEC, LK, SG, NB, 8, kSlmCodes, kSlmScales, MR>(half, a.row_bytes, a.zero, ctx);
+                    auto compute = [&]() SYCL_ESIMD_FUNCTION {
+                      if constexpr (DEC::kType != IqType::mxfp4) {
+                        if (DEC::kType == IqType::iq3_xxs || iqk::iq_compact_down<DEC>(a.row_bytes))
+                          return down_3bit_live<DEC, LK, SG, NB, MR, kSlmCodes, kSlmScales>(
+                              half.p, a.row_bytes, a.hoff / 32, a.inter_c / 32, a.zero, ctx);
+                      }
+                      return dp4a_rows_stream_slm<DEC, LK, SG, NB, 8, kSlmCodes, kSlmScales, MR>(half, a.row_bytes, a.zero, ctx);
+                    };
+                    auto v = compute();
 #pragma unroll
                     for (int m = 0; m < MR; ++m)
                       sums.template select<8, 1>(m * 16 + sub * 8) = v.template select<8, 1>(m * 8);
                   }
                 } else if constexpr (FUSE_SWIGLU) {
-                  sums = dpas_rows_slm<DEC, LK, SG, NB, MR, kSlmCodes, kSlmScales>(wp, a.row_bytes, ctx, live_mr, a.zero);
+                  sums = dpas_rows_slm<DEC, LK, SG, NB, MR, kSlmCodes, kSlmScales>(
+                      wp, a.row_bytes, ctx, live_mr, a.hoff / 32, a.inter_c / 32, a.zero);
                 } else {
                   sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, 0, a.zero);
                 }
@@ -3796,9 +3940,13 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
         else moe_iq_gate_up(q, s, kM, rows, x, w, sc, live_r, iq_cfg);
         if (!pair_shared) e.gate_up = dispatch_shared_gate_up(q, s, rows, kM, x, w, sc, gu_ksplit);
         stamp_part(q, sc, 2);
-        if (use_wide_sub32) iq_wide::wide_iq_down<kM>(q, s, rows, w, sc, live_r);
+        // Matches WideIqGroupedK's direct sparse specialization. Its SLM
+        // prologue reads the records published by the shared-down launch.
+        const bool prepare = use_wide_sub32 && sc.partial && iqk::stream_iq(w.iq.dn);
+        if (prepare) dispatch_shared_down(q, s, rows, kM, w, sc, dn_ksplit, w.iq.inter_c());
+        if (use_wide_sub32) e.down = iq_wide::wide_iq_down<kM>(q, s, rows, w, sc, live_r);
         else moe_iq_down(q, s, kM, rows, w, sc, live_r, iq_cfg);
-        e.down = dispatch_shared_down(q, s, rows, kM, w, sc, dn_ksplit);
+        if (!prepare) e.down = dispatch_shared_down(q, s, rows, kM, w, sc, dn_ksplit);
       }
     } else {
       const int live = live_r;
