@@ -1475,8 +1475,8 @@ static std::string first_bit_diff(const T *ref, const T *got, int n) {
   return {};
 }
 
-// Run the production grouped path on one shard. Defer combine so the test
-// can inspect every routed and shared FP32 partial before any peer sum.
+// Run small fused and wide grouped decode on one shard. Defer combine so the
+// test can inspect every routed and shared FP32 partial before any peer sum.
 void check_wide_iq(sycl::queue &q, k::MoeShape s, const std::vector<float> &x, k::MoeWeights w,
                    uint8_t *const *blob, const k::IqBlobLayout &alt, uint8_t *const *packed) {
   HalfCard mem(q);
@@ -1484,14 +1484,19 @@ void check_wide_iq(sycl::queue &q, k::MoeShape s, const std::vector<float> &x, k
   s.route = k::MoeRouteMode::sqrt_softplus_norm;
   const int h = s.hidden, ic = w.iq.inter_c(), hw = std::max(s.inter, s.shared_inter);
   const int padded = 256 * w.iq.dn_tiles(), off = w.iq.h_off(s.card);
-  const size_t router_bytes = k::dense_packed_elems(s.experts, h) * sizeof(bf16);
-  auto *router = mem.dev(router_bytes);
-  q.memset(router, 0, router_bytes);
-  w.router = {router, nullptr, k::DenseKind::bf16, s.experts, h};
+  // For the normal router, x carries six positive logits in its first
+  // 48 coordinates. The diagonal maps these to exactly the desired IDs.
+  const int nlogits = 8 * s.topk;
+  std::vector<uint16_t> diagonal(s.experts * h), router(k::dense_packed_elems(s.experts, h));
+  for (int e = 0; e < nlogits; ++e) diagonal[e * h + e] = 0x3f80u;
+  k::pack_dense_bf16(diagonal.data(), s.experts, h, router.data());
+  w.router = {mem.up(router.data(), router.size() * sizeof(uint16_t)), nullptr, k::DenseKind::bf16, s.experts, h};
+  std::mt19937 shared_rng(15003);
   auto shared = [&](int n, int cols) {
-    const size_t bytes = k::dense_packed_elems(n, cols);
-    auto *codes = mem.dev(bytes);
-    q.memset(codes, 3, bytes);
+    // A constant code would hide swapped panels or a wrong K offset.
+    std::vector<int8_t> values(k::dense_packed_elems(n, cols));
+    for (auto &v : values) v = static_cast<int8_t>(int(shared_rng() % 15) - 7);
+    auto *codes = mem.up(values.data(), values.size());
     std::vector<float> scales(n);
     for (int i = 0; i < n; ++i) scales[i] = 0.001f * (1 + i % 23);
     const auto *scale = static_cast<const float *>(mem.up(scales.data(), n * sizeof(float)));
@@ -1513,18 +1518,40 @@ void check_wide_iq(sycl::queue &q, k::MoeShape s, const std::vector<float> &x, k
   k::MoeWire wire;
   wire.quad.card = s.card, wire.quad.cards = s.cards;
   wire.quad.inbox.fill(static_cast<uint32_t *>(mem.dev(k::moe_wire_words(s) * sizeof(uint32_t))));
+  // One device simulates a TP4 owner exchange. Each peer contributes
+  // ready FP32 zeros to this card and has a separate inbox for sends.
+  auto owner_wire = wire;
+  const size_t box_bytes = k::owner_sum_words(h) * sizeof(uint32_t);
+  constexpr size_t error_bytes = (k::kWireCapAt + k::kWireCapWords) * sizeof(uint32_t);
+  bf16 *owner_out = nullptr;
+  if (s.cards == 4) {
+    owner_wire.owner.card = s.card;
+    for (auto &box : owner_wire.owner.inbox) box = static_cast<uint32_t *>(mem.dev(box_bytes));
+    owner_wire.error = static_cast<uint32_t *>(mem.dev(error_bytes));
+    owner_out = static_cast<bf16 *>(mem.dev(8 * h * sizeof(bf16)));
+  }
   k::MoeCombine pending;
   k::MoeScratch sc;
   sc.pending = &pending;
   sc.logits = static_cast<float *>(mem.dev(s.rows_cap * s.experts * sizeof(float)));
   sc.route = static_cast<k::MoeRoute *>(mem.dev(sizeof(k::MoeRoute)));
+  q.memset(sc.route, 0, sizeof(k::MoeRoute));
   sc.h = static_cast<bf16 *>(mem.dev(k::moe_h_elems(s) * sizeof(bf16)));
   sc.partial = static_cast<float *>(mem.dev(k::moe_partial_elems(s) * sizeof(float)));
   std::vector<bf16> xb(s.rows_cap * h);
   for (size_t i = 0; i < xb.size(); ++i) xb[i] = bf16(i < x.size() ? x[i] : -x[i % x.size()]);
-  const auto *dx = static_cast<const bf16 *>(mem.up(xb.data(), xb.size() * sizeof(bf16)));
+  auto *dx = static_cast<bf16 *>(mem.dev(xb.size() * sizeof(bf16)));
 
-  for (int rows : {2, 4, 5, 6, 8, 10, 12, 16}) {
+  constexpr std::pair<int, bool> cases[] = {
+      {2, false}, {3, false}, {4, false}, {5, false}, {6, false}, {7, false}, {8, false},
+      {4, true}, {8, true}, {10, false}, {12, false}, {16, false},
+  };
+  const char *row2 = std::getenv("XEN_IQ_ROW2"), *grid = std::getenv("XEN_IQ_GRID6");
+  const bool allow_small = (!row2 || std::strcmp(row2, "0") != 0) && (!grid || std::strcmp(grid, "0") != 0);
+  for (auto [rows, singletons] : cases) {
+    const bool small = rows <= 8 && allow_small;
+    // The wide Q4_K path does not publish a quantized down record.
+    if (!small && w.iq.dn == k::IqType::q4_k) continue;
     const int kM = k::row_shape(rows);
     // Contiguous ids make the sorted route slot equal to the id. Include
     // a shared mask, a pair and singletons. R=4 gives 19 hot slots,
@@ -1533,31 +1560,106 @@ void check_wide_iq(sycl::queue &q, k::MoeShape s, const std::vector<float> &x, k
     int next = 2;
     for (int r = 0; r < rows; ++r) {
       int32_t *p = ids.data() + r * s.topk;
+      if (singletons) {
+        for (int j = 0; j < s.topk; ++j) p[j] = r * s.topk + j;
+        continue;
+      }
       p[0] = 0;
       p[1] = r == 0 || r == rows - 1 ? 1 : next++;
       for (int j = 2; j < s.topk; ++j) p[j] = rows == 4 && r == 1 && j == 2 ? 2 : next++;
     }
-    s.selected_experts = static_cast<const int32_t *>(mem.up(ids.data(), ids.size() * sizeof(int32_t)));
+    // Exercise both the normal route with its input quantization and the
+    // explicit picks with their separate input quantization.
+    const bool normal = small && !singletons;
+    s.selected_experts = normal ? nullptr : static_cast<const int32_t *>(mem.up(ids.data(), ids.size() * sizeof(int32_t)));
+    auto input = xb;
+    if (normal) {
+      for (int r = 0; r < rows; ++r) {
+        std::fill_n(input.data() + r * h, nlogits, bf16(0.f));
+        for (int j = 0; j < s.topk; ++j) input[r * h + ids[r * s.topk + j]] = bf16(0.5f + j * 0.125f);
+      }
+    }
+    q.memcpy(dx, input.data(), input.size() * sizeof(bf16));
+    const int active = 1 + *std::max_element(ids.begin(), ids.end());
+    std::vector<uint32_t> expected(active), masks(active);
+    for (int r = 0; r < rows; ++r)
+      for (int j = 0; j < s.topk; ++j) expected[ids[r * s.topk + j]] |= 1u << r;
     const int shared_slot = kM * s.topk;
     const size_t entries = static_cast<size_t>(shared_slot + 1) * kM;
     std::vector<float> ref(entries * h), got(entries * h);
     std::vector<uint8_t> ref_h(entries * hw * sizeof(bf16)), got_h(ref_h.size()), native_h;
+    const bool check_owner = small && s.cards == 4 && (rows == 4 || rows == 6 || rows == 8);
+    auto owner_sum = [&](const k::MoeWeights &weights, int poison, bool fused) {
+      std::vector<uint8_t> result;
+      if (!check_owner) return result;
+      auto direct = sc;
+      direct.pending = nullptr;
+      for (auto *box : owner_wire.owner.inbox) q.memset(box, 0, box_bytes);
+      q.memset(owner_wire.error, 0, error_bytes);
+      q.memset(owner_out, poison, rows * h * sizeof(bf16));
+      q.memset(direct.h, poison, ref_h.size());
+      q.memset(direct.partial, poison, ref.size() * sizeof(float));
+      k::moe_decode(q, s, rows, dx, weights, direct, &owner_wire, 0, owner_out);
+      result.resize(rows * h * sizeof(float));
+      std::vector<float> local(fused ? rows * h : 0);
+      if (fused) q.memcpy(local.data(), direct.partial, result.size());
+      for (int r = 0; r < rows; ++r) {
+        auto *dst = result.data() + r * h * sizeof(float);
+        const int owner = k::row_owner(r, rows);
+        if (owner == s.card) {
+          q.memcpy(dst, owner_out + r * h, h * sizeof(bf16));
+        } else {
+          // owner_sum_at with parity zero. Preserve all FP32 send bits.
+          const int slot = s.card * k::kOwnerRowsMax + r - k::owner_rows(owner, rows).lo;
+          q.memcpy(dst, owner_wire.owner.inbox[owner] + slot * h, h * sizeof(float));
+        }
+      }
+      uint32_t error = 0;
+      q.memcpy(&error, owner_wire.error, sizeof(error)).wait_and_throw();
+      CHECK(!error, "TP4 owner sum R=%d card %d error %u", rows, s.card, error);
+      // A fallback keeps per-expert partials here. A direct down group
+      // must put the final FP32 row at exactly the offset the wire reads.
+      if (fused) {
+        for (int r = 0; r < rows; ++r)
+          if (k::row_owner(r, rows) != s.card)
+            CHECK(std::memcmp(local.data() + r * h, result.data() + r * h * sizeof(float), h * sizeof(float)) == 0,
+                  "TP4 R=%d card %d row %d direct partial differs from owner send", rows, s.card, r);
+      }
+      return result;
+    };
     auto run = [&](const k::MoeWeights &weights, std::vector<float> &y, std::vector<uint8_t> &buf, int poison) {
       q.memset(sc.h, poison, buf.size());
       q.memset(sc.partial, poison, y.size() * sizeof(float));
+      pending = {};
       k::moe_decode(q, s, rows, dx, weights, sc, &wire, 0, nullptr);
+      CHECK(pending.rows == rows && pending.topk == s.topk && pending.route == sc.route &&
+                pending.partial == sc.partial && pending.wire == &wire,
+            "TP%d R=%d singletons=%d lost deferred combine", s.cards, rows, singletons);
       q.memcpy(buf.data(), sc.h, buf.size());
       q.memcpy(y.data(), sc.partial, y.size() * sizeof(float));
+      q.memcpy(masks.data(), sc.route->mask, masks.size() * sizeof(uint32_t));
       q.wait_and_throw();
+      CHECK(masks == expected, "TP%d R=%d singletons=%d unexpected route masks", s.cards, rows, singletons);
     };
     // A nonempty down override selects the separate IQ launches. Zero
     // retains their default tiling and the padded activation records.
     setenv("XEN_IQ_DN", "0", 1);
     run(w, ref, ref_h, 0x31);
+    const auto owner_ref = owner_sum(w, 0x31, false);
     unsetenv("XEN_IQ_DN");
     for (int pass = 0; pass < (packed ? 2 : 1); ++pass) {
       run(pass ? variant : w, got, got_h, 0x42 + pass);
+      const auto combined = owner_sum(pass ? variant : w, 0x42 + pass, true);
       for (int r = 0; r < rows; ++r) {
+        if (check_owner) {
+          const size_t at = r * h * sizeof(float);
+          const bool owned = k::row_owner(r, rows) == s.card;
+          const size_t bytes = h * (owned ? sizeof(bf16) : sizeof(float));
+          CHECK(std::memcmp(owner_ref.data() + at, combined.data() + at, bytes) == 0 &&
+                    std::any_of(combined.data() + at, combined.data() + at + bytes, [](uint8_t v) { return v != 0; }),
+                "TP4 %s/%s packed=%d card %d row %d/%d %s direct sum differs or is empty",
+                type_name(w.iq.gu), type_name(w.iq.dn), pass, s.card, r, rows, owned ? "owned BF16" : "sent FP32");
+        }
         for (int j = 0; j <= s.topk; ++j) {
           const int slot = j == s.topk ? shared_slot : ids[r * s.topk + j];
           const size_t i = static_cast<size_t>(slot) * kM + r;
@@ -1570,9 +1672,20 @@ void check_wide_iq(sycl::queue &q, k::MoeShape s, const std::vector<float> &x, k
             CHECK(std::memcmp(native_h.data() + at, got_h.data() + at, 4 * ic) == 0,
                   "wide TP%d card %d %s slot %d row %d/%d packed gate/up BF16 bits differ", s.cards, s.card, type_name(w.iq.gu), slot, r, rows);
           const auto *src = ref_h.data() + at + 2 * padded, *dst = got_h.data() + at + 4 * ic;
-          CHECK(std::memcmp(src + off, dst, ic) == 0 && std::memcmp(src + padded + off / 8, dst + ic, ic / 8) == 0,
+          const int start = small ? off : 0, span = small ? padded : ic;
+          CHECK(std::memcmp(src + off, dst + start, ic) == 0 &&
+                    std::memcmp(src + padded + off / 8, dst + span + start / 8, ic / 8) == 0,
                 "wide TP%d card %d %s/%s packed=%d slot %d row %d/%d K32 codes or scales differ",
                 s.cards, s.card, type_name(w.iq.gu), type_name(w.iq.dn), pass, slot, r, rows);
+          if (small) {
+            auto zero = [](const uint8_t *begin, const uint8_t *end) {
+              return std::all_of(begin, end, [](uint8_t v) { return v == 0; });
+            };
+            CHECK(zero(dst, dst + off) && zero(dst + off + ic, dst + padded) &&
+                      zero(dst + padded, dst + padded + off / 8) &&
+                      zero(dst + padded + (off + ic) / 8, dst + padded + padded / 8),
+                  "fused TP%d %s packed=%d slot %d row %d/%d nonzero K32 padding", s.cards, type_name(w.iq.dn), pass, slot, r, rows);
+          }
         }
       }
       if (!pass && packed) native_h = got_h;
@@ -1673,7 +1786,8 @@ void check_iq_shards(sycl::queue &q) {
     const bool test_compact = defaults && (dn == T::q3_k || dn == T::iq3_s);
     const bool test_packed = test_palette || test_compact;
     const char *hpq = std::getenv("XEN_IQ_HPQ");
-    const bool test_wide = defaults && streamed(gu) && streamed(dn) && !(hpq && std::strcmp(hpq, "1") == 0);
+    const bool test_wide = defaults && ((streamed(gu) && streamed(dn)) || (gu == T::q4_k && dn == T::q4_k)) &&
+                           !(hpq && std::strcmp(hpq, "1") == 0);
     if (C == 8 && !test_packed && !test_wide) continue;
     k::MoeShape s;
     s.hidden = Hd, s.inter = Id, s.experts = 384, s.topk = kN, s.shared_inter = Id;
@@ -1924,7 +2038,7 @@ void check_dense_verify(sycl::queue &q) {
 }
 
 int run_q4k_tp4(sycl::queue &q) {
-  // Production pairs input quantization with shared gate/up on non-profiling queues.
+  // Use the production queue properties for small fused and wide grouped decode.
   sycl::queue decode{q.get_context(), q.get_device(), sycl::property_list{sycl::property::queue::in_order()}};
   check_dense_verify(decode);
   check_iq_shards<4>(decode);

@@ -10,6 +10,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "common/inkling2_finish.hpp"
+#include "moe_iq_dec.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 
@@ -665,9 +666,13 @@ class RouteEsimdFilterK;
 
 template <int kM, int MAX_TILES, bool kSqrt, bool kFilter = false>
 sycl::event route_esimd(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld,
-                        const uint8_t *const *blobs, MoeRoute *rt, uint32_t *hits, const float *bias) {
+                        const uint8_t *const *blobs, MoeRoute *rt, uint32_t *hits, const float *bias, const bf16 *x, uint8_t *pq) {
   constexpr int kWg = kRouteWgOf<kM>;
   constexpr uint32_t kSlmBytes = kFilter ? kRouteFilterSlmBytesOf<kM> : kRouteSlmBytesOf<kM>;
+  // Extra groups quantize disjoint input blocks while group zero routes.
+  // The dependent gate/up launch sees both outputs, also on graph replay.
+  const int H = s.hidden, blocks = H / iqk::kQK;
+  const int groups = 1 + (pq ? (rows * blocks + kWg - 1) / kWg : 0);
   const int E = s.experts, K = s.topk;
   const int T = s.shared_inter / kW;
   const int shared_lo = s.card * T / s.cards, shared_hi = (s.card + 1) * T / s.cards;
@@ -679,9 +684,17 @@ sycl::event route_esimd(sycl::queue &q, const MoeShape &s, int rows, const float
                                        RouteEsimdK<kM, MAX_TILES, kSqrt>>;
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<KernelTag>(
-        sycl::nd_range<1>(kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        sycl::nd_range<1>(static_cast<size_t>(groups) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           esimd::slm_init<kSlmBytes>();
           const int part = static_cast<int>(it.get_local_id(0));
+          if constexpr (kM <= 8) {
+            const int group = static_cast<int>(it.get_group(0));
+            if (group) {
+              const int i = (group - 1) * kWg + part;
+              if (i < rows * blocks) iqk::quant_x_block<false>(x, pq, H, i / blocks, i % blocks);
+              return;
+            }
+          }
           route_phase2<kM, MAX_TILES, kSqrt, false, kFilter>(part, rows, E, K, ld, shared_lo, shared_hi, iq_hot, r_scale, r_floor,
                                                              clamp_sum, logits, bias, blobs, hits, rt, spec_budget, aset_topp);
         });
@@ -749,14 +762,15 @@ inline bool can_route_esimd(const MoeShape &s, int rows, const MoeCpuLink &cpu) 
 
 template <int kM>
 inline sycl::event dispatch_route_esimd(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld,
-                                        const uint8_t *const *blobs, MoeRoute *rt, uint32_t *hits, const float *bias) {
+                                        const uint8_t *const *blobs, MoeRoute *rt, uint32_t *hits, const float *bias,
+                                        const bf16 *x = nullptr, uint8_t *pq = nullptr) {
   const float *b = s.route_bias ? bias : nullptr;
   const bool filt = route_filter_active(s, rows);
   auto go = [&](auto sqrt_c, auto filt_c) {
     constexpr bool kSqrt = decltype(sqrt_c)::value;
     constexpr bool kFilt = decltype(filt_c)::value;
-    if (s.experts <= 384) return route_esimd<kM, 24, kSqrt, kFilt>(q, s, rows, logits, ld, blobs, rt, hits, b);
-    return route_esimd<kM, 32, kSqrt, kFilt>(q, s, rows, logits, ld, blobs, rt, hits, b);
+    if (s.experts <= 384) return route_esimd<kM, 24, kSqrt, kFilt>(q, s, rows, logits, ld, blobs, rt, hits, b, x, pq);
+    return route_esimd<kM, 32, kSqrt, kFilt>(q, s, rows, logits, ld, blobs, rt, hits, b, x, pq);
   };
   auto go_filt = [&](auto sqrt_c) {
     return filt ? go(sqrt_c, std::true_type{}) : go(sqrt_c, std::false_type{});
