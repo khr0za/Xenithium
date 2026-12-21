@@ -13,6 +13,8 @@
 #include "moe_iq_dec.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/moe/moe_offload.hpp"
+#include "xenithium/kernels/moe/moe_prune.hpp"
 
 namespace xenithium::kernels::moe_esimd {
 
@@ -118,7 +120,7 @@ template <int kM>
 inline constexpr uint32_t kRouteFilterSlmBytesOf = kRouteSlmPrunedOf<kM> + 64u;
 
 inline constexpr bool route_filter_active(const MoeShape &s, int rows) {
-  return (s.spec_budget > 0 && rows >= 2) || (s.aset_topp > 0.f && s.aset_topp < 1.f);
+  return splitmoe::filter_active(rows, s.spec_budget, s.aset_topp);
 }
 
 template <int kM, int MAX_TILES, bool kSqrt, bool BYPASS_L1, bool kFilter = false>
@@ -152,6 +154,10 @@ inline void route_phase2(int part, int rows, int E, int K, int ld, int shared_lo
 
   int32_t sel_e[kMoeMaxTopk];
   esimd::simd<float, 16> wv(0.f);
+  const auto divide = [](float sum, float kept) SYCL_ESIMD_FUNCTION -> float {
+    const esimd::simd<float, 16> scale = esimd::div_ieee(esimd::simd<float, 16>(sum), esimd::simd<float, 16>(kept));
+    return static_cast<float>(scale[0]);
+  };
   int keep_n = K;
   float orig_sum = 0.f;
   const esimd::simd_mask<16> live_k = esimd::simd<uint32_t, 16>(0u, 1u) < static_cast<uint32_t>(K);
@@ -212,35 +218,8 @@ inline void route_phase2(int part, int rows, int E, int K, int ld, int shared_lo
           tmp_e[j] = sel_e[j];
           tmp_w[j] = wv[j];
         }
-        for (int i = 1; i < K; ++i) {
-          const float wi = tmp_w[i];
-          const int32_t ei = tmp_e[i];
-          int pos = i - 1;
-          while (pos >= 0 && (tmp_w[pos] < wi || (tmp_w[pos] == wi && tmp_e[pos] > ei))) {
-            tmp_w[pos + 1] = tmp_w[pos];
-            tmp_e[pos + 1] = tmp_e[pos];
-            --pos;
-          }
-          tmp_w[pos + 1] = wi;
-          tmp_e[pos + 1] = ei;
-        }
-        constexpr int kMinK = 4;
-        float kept_sum = 0.f;
-        for (int j = 0; j < kMinK; ++j) kept_sum += tmp_w[j];
-        int kn = kMinK;
-        const float threshold = aset_topp * orig_sum;
-        while (kn < K && kept_sum < threshold) {
-          kept_sum += tmp_w[kn];
-          ++kn;
-        }
-        if (kn < K) {
-          keep_n = kn;
-          if (kept_sum > 0.f) {
-            const esimd::simd<float, 16> sv = esimd::div_ieee(esimd::simd<float, 16>(orig_sum), esimd::simd<float, 16>(kept_sum));
-            const float scale = sv[0];
-            for (int j = 0; j < kn; ++j) tmp_w[j] *= scale;
-          }
-          for (int j = kn; j < K; ++j) tmp_w[j] = 0.f;
+        keep_n = splitmoe::aset_prefix(tmp_e, tmp_w, K, orig_sum, aset_topp, divide);
+        if (keep_n < K) {
           for (int j = 0; j < K; ++j) {
             sel_e[j] = tmp_e[j];
             win_idx[j] = static_cast<uint32_t>(tmp_e[j]);
@@ -382,37 +361,10 @@ inline void route_phase2(int part, int rows, int E, int K, int ld, int shared_lo
           }
         }
         if (part >= 1 && part < rows) {
-          int32_t kept_e[kMoeMaxTopk], drop_e[kMoeMaxTopk];
-          float kept_w[kMoeMaxTopk];
-          int new_n = 0, drop_n = 0;
-          float kept_sum = 0.f;
-          for (int j = 0; j < keep_n; ++j) {
-            const int32_t e = sel_e[j];
-            if (esimd::slm_scalar_load<uint32_t>(kSlmKeep + static_cast<uint32_t>(e * 4)) != 0u) {
-              kept_e[new_n] = e;
-              kept_w[new_n] = wv[j];
-              kept_sum += wv[j];
-              ++new_n;
-            } else {
-              drop_e[drop_n++] = e;
-            }
-          }
-          if (new_n < keep_n) {
-            if (new_n > 0 && kept_sum > 0.f) {
-              const esimd::simd<float, 16> sv = esimd::div_ieee(esimd::simd<float, 16>(orig_sum), esimd::simd<float, 16>(kept_sum));
-              const float scale = sv[0];
-              for (int j = 0; j < new_n; ++j) kept_w[j] *= scale;
-            }
-            for (int j = 0; j < new_n; ++j) {
-              sel_e[j] = kept_e[j];
-              wv[j] = kept_w[j];
-            }
-            for (int j = 0; j < drop_n; ++j) {
-              sel_e[new_n + j] = drop_e[j];
-              wv[new_n + j] = 0.f;
-            }
-            keep_n = new_n;
-          }
+          const auto keep = [=](int32_t e) SYCL_ESIMD_FUNCTION -> bool {
+            return esimd::slm_scalar_load<uint32_t>(kSlmKeep + static_cast<uint32_t>(e * 4)) != 0u;
+          };
+          keep_n = splitmoe::compact_budget(sel_e, wv, keep_n, orig_sum, keep, divide);
         }
         esimd::barrier();
       }
