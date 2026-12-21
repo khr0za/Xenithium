@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/arch/deepseek41/step_graph.hpp"
 #include "xenithium/kernels/attention/csa_ref.hpp"
 #include "xenithium/kernels/pack.hpp"
 
@@ -42,6 +43,31 @@ inline uint32_t f32_bits(float f) {
 }
 
 constexpr std::array<int, 9> kRowsAll = {1, 2, 3, 4, 5, 6, 7, 8, 16};
+
+void test_step_graph_bounds() {
+  using Key = xenithium::arch::deepseek41::StepGraphKey;
+  std::vector<Key> cache(Key::buckets);
+  // Warm each bound, then revisit the same graphs from inside each interval.
+  int misses = 0;
+  for (bool warm : {true, false}) {
+    for (int bound : {1024, 2048, 4096, 8192, 16384, 32768}) {
+      const int need = warm ? bound : bound / 2 + 1;
+      for (const auto &key : {Key::make(1, 0, need, 65536, 0, 0),
+                              Key::make(16, 1, need, 65536, 0, 0),
+                              Key::make_native_tree(Key::max_rows, need, 65536, 0, 0)}) {
+        auto &entry = cache.at(key.bucket());
+        if (warm) entry = key;
+        else if (entry != key || key.bound != bound) ++misses;
+      }
+    }
+  }
+  expect(misses == 0, "CSA graph warmup retains six bounds for B1, B16 and full native trees");
+  const auto capped = Key::make(16, 1, 1400, 1472, 0, 0);
+  const auto large = Key::make(16, 1, 65536, 65536, 0, 0);
+  expect(capped.bound == 1472 && cache.at(capped.bucket()).bound == 2048 &&
+             cache.at(large.bucket()).bound == 32768 && cache.at(large.bucket()) != large,
+         "Capped and overflow bounds share their tier but retain exact replay keys");
+}
 
 // ---- Host mirrors of dispatch rules in dense.cpp / csa_proj.cpp / csa_index.cpp ----
 int host_dense_auto_ksplit(int n, int kdim) {
@@ -1455,6 +1481,7 @@ void test_head() {
 }  // namespace
 
 int main() {
+  test_step_graph_bounds();
   test_dense_gemm();
   test_woa();
   test_core_csa();

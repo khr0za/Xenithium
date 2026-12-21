@@ -334,13 +334,17 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
         }
       };
       for (int g = g0; g < g1; ++g) {
-        if (!STREAM && g + 1 < g1) {  // Cached prefetch would put the streamed weights back in L2.
+        if (g + 1 < g1) {
           constexpr int kEB = KIND == DenseKind::bf16 ? 2 : 1, kBytes = kDenseCalls * kCallElems * kEB;
           const uint8_t *nb = static_cast<const uint8_t *>(w) + ((static_cast<size_t>(g) + 1) * tiles + t) * (kDenseCalls * kCallElems) * kEB;
 #pragma unroll
-          for (int j = 0; j < kBytes / 256; ++j)
-            esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nb + j * 256),
-                                          esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+          for (int j = 0; j < kBytes / 256; ++j) {
+            const auto *next = reinterpret_cast<const uint32_t *>(nb + j * 256);
+            // Match the demand load so the prefetch also bypasses L2 for single-use weights.
+            if constexpr (STREAM) esimd::prefetch<uint32_t, 64>(next, kStreamL1L2);
+            else esimd::prefetch<uint32_t, 64>(next, esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                                                       esimd::cache_hint_L2<esimd::cache_hint::cached>});
+          }
         }
         const size_t base = (static_cast<size_t>(g) * tiles + t) * (kDenseCalls * kCallElems);
 #pragma unroll

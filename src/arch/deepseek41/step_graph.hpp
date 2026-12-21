@@ -157,7 +157,8 @@ struct StepGraphKey {
   static constexpr int widths = DSpark::max_depth + 4;
   static constexpr int tree_shapes = DSpark::max_depth * (DSpark::max_depth + 1);
   static constexpr int native_tree_slot = widths + tree_shapes;
-  static constexpr int buckets = (native_tree_slot + 1) * max_rows;
+  static constexpr int first_bound = 1024, bound_slots = 6;
+  static constexpr int buckets = (native_tree_slot + 1) * bound_slots * max_rows;
   int rows, seg_rows;
   int64_t bound;
   int pair, moe;
@@ -165,7 +166,7 @@ struct StepGraphKey {
   bool native_tree = false;
 
   static constexpr StepGraphKey make(int rows, int seg_rows, int64_t need, int64_t cap, int pair, int moe) {
-    int64_t bound = 1024;
+    int64_t bound = first_bound;
     while (bound < need) bound *= 2;
     return {rows, seg_rows, std::min(bound, cap), pair, moe};
   }
@@ -175,10 +176,18 @@ struct StepGraphKey {
     return key;
   }
 
+  // Keep each power of two through 16K resident. Larger bounds share
+  // the last slot, with the full key still checked before replay.
+  constexpr int bound_slot() const {
+    for (int slot = 0; slot < bound_slots - 1; ++slot)
+      if (bound <= (first_bound << slot)) return slot;
+    return bound_slots - 1;
+  }
+
   constexpr int bucket() const {
     const int tree = ancestors ? widths + ancestors2 * DSpark::max_depth + ancestors - 1
                                : (native_tree ? native_tree_slot : seg_rows);
-    return rows - 1 + tree * max_rows;
+    return rows - 1 + (tree * bound_slots + bound_slot()) * max_rows;
   }
   bool operator==(const StepGraphKey &) const = default;
 };
