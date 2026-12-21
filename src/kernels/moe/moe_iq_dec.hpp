@@ -147,16 +147,23 @@ inline simd<uint32_t, N> mx_scales(const MxPanel &panel, simd<uint32_t, N> index
   return (simd<uint32_t, N>(panel.lut) >> (code * 8u)) & 255u;
 }
 
+// Gate/up rows contain whole, dword-aligned 136-byte blocks. Keep the
+// down projection's unaligned loads and partial tiles out of that kernel.
+template <bool GateUp = false>
 inline simd<uint32_t, 34> iq_load_mx_tile(IqTile tile, int r, uint32_t stride, int sb) SYCL_ESIMD_FUNCTION {
-  if (!tile.packed) return iq_load_mx<1>(tile.p + static_cast<size_t>(r) * stride, stride - sb * 136);
+  if (!tile.packed) {
+    const auto *row = tile.p + static_cast<size_t>(r) * stride;
+    if constexpr (GateUp) return iq_load<34>(reinterpret_cast<const uint32_t *>(row));
+    else return iq_load_mx<1>(row, stride - sb * 136);
+  }
   tile.row += r;
   const auto panel = mx_panel(tile, stride, sb);
-  const uint32_t left = stride / 17 - sb * 8;
+  const uint32_t left = GateUp ? 8u : stride / 17 - sb * 8;
   simd<uint32_t, 8> lane(0, 1);
   auto index = lane + panel.first;
-  index.merge(panel.first, lane >= left);
+  if constexpr (!GateUp) index.merge(panel.first, lane >= left);
   auto scales = mx_scales<8>(panel, index);
-  scales.merge(0u, lane >= left);
+  if constexpr (!GateUp) scales.merge(0u, lane >= left);
   const auto *p = reinterpret_cast<const uint32_t *>(panel.codes) + 4 * panel.first;
   simd<uint32_t, 32> codes;
   if (left >= 8) codes = iq_load<32>(p);
@@ -1031,6 +1038,17 @@ inline simd<float, 16> iq_q3_product(simd<float, 16> dot, simd<float, 16> sc, si
   return iq_mad<16>(dot, iq_mad<16>(sc, dy, neg_zero), neg_zero);
 }
 
+// Q3_K has two independently rounded 16-weight products per group.
+// Keep acc + (lo + hi) in that order even when DPAS produces separate
+// vectors for the halves. A literal one lets the backend turn these
+// FMAs back into three reassociable operands. The kernel supplies +0.
+template <int N>
+inline simd<float, N> iq_q3_accumulate(simd<float, N> acc, simd<float, N> lo, simd<float, N> hi, float zero) SYCL_ESIMD_FUNCTION {
+  const simd<float, N> one(1.f + zero);
+  const auto pair = iq_mad<N>(lo, one, hi);
+  return iq_mad<N>(pair, one, acc);
+}
+
 // acc [MR][R][8] (per 32-group partial sums) += block b of weight row r against the pass's MR activation rows.
 template <typename DEC, int NB, int R, int MR>
 inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, simd<int32_t, MR * NB * 64> &aq,
@@ -1046,10 +1064,13 @@ inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, s
     auto dst = acc.template select<8, 1>((m * R + r) * 8);
     if constexpr (DEC::NS == 16) {
       const simd<float, 16> d = dy.template replicate_vs_w_hs<8, 1, 2, 0>(0);
-      simd<float, 16> t;
-      if constexpr (DEC::kType == IqType::q3_k) t = iq_q3_product(simd<float, 16>(p4), sc, d, zero);
-      else t = simd<float, 16>(p4) * (sc * d);
-      dst += t.template select<8, 2>(0) + t.template select<8, 2>(1);
+      if constexpr (DEC::kType == IqType::q3_k) {
+        auto t = iq_q3_product(simd<float, 16>(p4), sc, d, zero);
+        dst = iq_q3_accumulate<8>(dst.read(), t.template select<8, 2>(0).read(), t.template select<8, 2>(1).read(), zero);
+      } else {
+        simd<float, 16> t = simd<float, 16>(p4) * (sc * d);
+        dst += t.template select<8, 2>(0) + t.template select<8, 2>(1);
+      }
     } else {
       const simd<int32_t, 8> p8 = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
       if constexpr (kStreamIq<DEC>) dst = iq_mad<8>(simd<float, 8>(p8), sc * dy, dst.read());
@@ -1099,7 +1120,8 @@ inline void iq_dpas_group(IqTile tile, simd<uint32_t, 16> offsets, int g, uint32
       const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
       if constexpr (DEC::kType == IqType::q3_k) {
         const simd<float, 16> dy16(d);
-        sum.template select<16, 1>(m * 16) += iq_q3_product(q, sc, dy16, zero) + iq_q3_product(p, extra, dy16, zero);
+        auto dst = sum.template select<16, 1>(m * 16);
+        dst = iq_q3_accumulate<16>(dst.read(), iq_q3_product(q, sc, dy16, zero), iq_q3_product(p, extra, dy16, zero), zero);
       } else {
         sum.template select<16, 1>(m * 16) += q * (sc * d) + p * (extra * d);
       }

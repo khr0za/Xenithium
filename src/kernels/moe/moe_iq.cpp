@@ -406,7 +406,7 @@ template <typename DEC, bool GU>
 inline auto iq_stream_block(IqTile tile, int r, uint32_t stride, int sb, int b) SYCL_ESIMD_FUNCTION {
   constexpr int NW = (DEC::BX + 3) / 4;
   if constexpr (DEC::kType == IqType::mxfp4) {
-    return iq_load_mx_tile(tile.block(b, DEC::BX), r, stride, sb + b);
+    return iq_load_mx_tile<GU>(tile.block(b, DEC::BX), r, stride, sb + b);
   } else {
     const uint8_t *row = tile.p + static_cast<size_t>(r) * stride;
     if constexpr (!GU && (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s)) {
@@ -503,14 +503,17 @@ inline simd<float, PR * R> iq_stream_rows(const Args &a, IqTile wp, IqCtx &ctx, 
 
 template <typename DEC, int LK, int SG, int NB, int R, int PR, bool PQ, typename Args, typename Tile, typename Index>
 inline simd<float, PR * R> iq_tile_sums(const Args &a, Tile &tile, IqCtx &ctx, const Index (&src)[PR], int s) SYCL_ESIMD_FUNCTION {
-  if constexpr (kStreamIq<DEC> && DEC::kType != IqType::mxfp4 && std::is_same_v<Args, IqGuArgs> && PQ && PR == 4 && R == 16) {
-    // The 16-column PQ tile can spill at 128 GRFs. Reuse the four
-    // activation rows across eight columns at a time, then join the
-    // results for the original SLM store. Each column keeps its K order.
+  if constexpr (kStreamIq<DEC> && std::is_same_v<Args, IqGuArgs> && PQ && PR == 4 && R == 16) {
+    // Keep 4 x 8 x 8 FP32 accumulators live instead of 4 x 16 x 8.
+    // Packed MXFP4 addresses are relative to the matrix directory, so
+    // advance the logical row and leave the directory pointer intact.
     simd<float, PR * R> sums;
 #pragma nounroll
     for (int col = 0; col < R; col += 8) {
-      auto part = iq_stream_rows<DEC, LK, SG, NB, 8, PR, PQ>(a, IqTile{tile.p + col * a.row_bytes, 0, false}, ctx, src, s);
+      IqTile half = tile;
+      if (half.packed) half.row += col;
+      else half.p += col * a.row_bytes;
+      auto part = iq_stream_rows<DEC, LK, SG, NB, 8, PR, PQ>(a, half, ctx, src, s);
 #pragma unroll
       for (int m = 0; m < PR; ++m)
         sums.template select<8, 1>(m * R + col) = part.template select<8, 1>(m * 8);
