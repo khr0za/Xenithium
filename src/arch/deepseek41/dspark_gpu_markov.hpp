@@ -235,6 +235,46 @@ inline void prefilter_markov_tiles_ref(const float *logits, int vocab, int top_t
   for (int i = 0; i < top_tiles; ++i) out[i] = keys[i].second;
 }
 
+// Canonical bit-exact commutative log-sum-exp combine (host mirror of device beam_combine_lse).
+// Normalizes -0.0f to +0.0f and orders finite positive operands so (m_hi, s_hi) >= (m_lo, s_lo),
+// guaranteeing identical 32-bit results on both sides of every TP4 butterfly hop.
+inline void beam_combine_lse_host(float &m_a, float &s_a, float m_b, float s_b) {
+  uint32_t ma_bits = std::bit_cast<uint32_t>(m_a);
+  uint32_t mb_bits = std::bit_cast<uint32_t>(m_b);
+  if (ma_bits == 0x80000000u) {
+    ma_bits = 0u;
+    m_a = 0.f;
+  }
+  if (mb_bits == 0x80000000u) {
+    mb_bits = 0u;
+    m_b = 0.f;
+  }
+  const bool a_ok = (s_a > 0.f) && ((ma_bits & 0x7f800000u) != 0x7f800000u) &&
+                    ((std::bit_cast<uint32_t>(s_a) & 0x7f800000u) != 0x7f800000u);
+  const bool b_ok = (s_b > 0.f) && ((mb_bits & 0x7f800000u) != 0x7f800000u) &&
+                    ((std::bit_cast<uint32_t>(s_b) & 0x7f800000u) != 0x7f800000u);
+  if (!b_ok) {
+    if (!a_ok) {
+      m_a = -std::numeric_limits<float>::infinity();
+      s_a = 0.f;
+    }
+    return;
+  }
+  if (!a_ok) {
+    m_a = m_b;
+    s_a = s_b;
+    return;
+  }
+  const bool swap = (m_b > m_a) || (ma_bits == mb_bits && std::bit_cast<uint32_t>(s_b) > std::bit_cast<uint32_t>(s_a));
+  const float m_hi = swap ? m_b : m_a;
+  const float s_hi = swap ? s_b : s_a;
+  const float m_lo = swap ? m_a : m_b;
+  const float s_lo = swap ? s_a : s_b;
+  const float scaled = (ma_bits == mb_bits) ? s_lo : static_cast<float>(s_lo * std::exp(m_lo - m_hi));
+  m_a = m_hi;
+  s_a = static_cast<float>(s_hi + scaled);
+}
+
 // Host twin of M=4 prefiltered Markov beam expansion (greedy at inv_temp == 0,
 // Gumbel-Top-K stochastic sampling at inv_temp > 0) emitting up to 16 compact
 // tree nodes and a native uint64_t tree_mask[64] causal ancestor bitmask.
@@ -317,16 +357,7 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
           for (int lane = 0; lane < 16; ++lane)
             if (std::isfinite(v_scaled[lane])) tsum += std::exp(v_scaled[lane] - tmax);
         }
-        if (tsum > 0.f) {
-          if (!(bsum > 0.f)) {
-            bmax = tmax;
-            bsum = tsum;
-          } else {
-            const float mx = std::max(bmax, tmax);
-            bsum = bsum * std::exp(bmax - mx) + tsum * std::exp(tmax - mx);
-            bmax = mx;
-          }
-        }
+        beam_combine_lse_host(bmax, bsum, tmax, tsum);
         for (int lane = 0; lane < 16; ++lane) {
           const uint32_t tok = static_cast<uint32_t>(t * 16 + lane);
           const float v_rank = stochastic
@@ -514,23 +545,51 @@ inline void beam_insert_top4(uint32_t (&sc)[4], uint32_t (&id)[4], float (&raw)[
   }
 }
 
-inline void beam_combine_lse(float &m_a, float &s_a, float m_b, float s_b) SYCL_ESIMD_FUNCTION {
-  if (!(s_b > 0.f)) return;
-  if (!(s_a > 0.f)) {
+inline float beam_opaque_f32(float v, uint32_t zero) SYCL_ESIMD_FUNCTION {
+  return std::bit_cast<float>(std::bit_cast<uint32_t>(v) ^ zero);
+}
+
+inline void beam_combine_lse(float &m_a, float &s_a, float m_b, float s_b, uint32_t zero = 0u) SYCL_ESIMD_FUNCTION {
+  uint32_t ma_bits = std::bit_cast<uint32_t>(m_a);
+  uint32_t mb_bits = std::bit_cast<uint32_t>(m_b);
+  if (ma_bits == 0x80000000u) {
+    ma_bits = 0u;
+    m_a = 0.f;
+  }
+  if (mb_bits == 0x80000000u) {
+    mb_bits = 0u;
+    m_b = 0.f;
+  }
+  const bool a_ok = (s_a > 0.f) && ((ma_bits & 0x7f800000u) != 0x7f800000u) &&
+                    ((std::bit_cast<uint32_t>(s_a) & 0x7f800000u) != 0x7f800000u);
+  const bool b_ok = (s_b > 0.f) && ((mb_bits & 0x7f800000u) != 0x7f800000u) &&
+                    ((std::bit_cast<uint32_t>(s_b) & 0x7f800000u) != 0x7f800000u);
+  if (!b_ok) {
+    if (!a_ok) {
+      m_a = -INFINITY;
+      s_a = 0.f;
+    }
+    return;
+  }
+  if (!a_ok) {
     m_a = m_b;
     s_a = s_b;
     return;
   }
-  const float mx = m_a > m_b ? m_a : m_b;
-  es::simd<float, 2> d;
-  d[0] = m_a - mx;
-  d[1] = m_b - mx;
-  const es::simd<float, 2> e = es::exp(d);
-  s_a = s_a * float(e[0]) + s_b * float(e[1]);
-  m_a = mx;
+  const bool swap = (m_b > m_a) || (ma_bits == mb_bits && std::bit_cast<uint32_t>(s_b) > std::bit_cast<uint32_t>(s_a));
+  const float m_hi = swap ? m_b : m_a;
+  const float s_hi = swap ? s_b : s_a;
+  const float m_lo = swap ? m_a : m_b;
+  const float s_lo = swap ? s_a : s_b;
+  const float scaled = (ma_bits == mb_bits)
+                           ? s_lo
+                           : beam_opaque_f32(s_lo * float(es::exp(es::simd<float, 1>(m_lo - m_hi))[0]), zero);
+  m_a = m_hi;
+  s_a = beam_opaque_f32(s_hi + scaled, zero);
 }
 
-inline es::simd<uint32_t, 16> beam_merge_16(es::simd<uint32_t, 16> a, es::simd<uint32_t, 16> b) SYCL_ESIMD_FUNCTION {
+inline es::simd<uint32_t, 16> beam_merge_16(es::simd<uint32_t, 16> a, es::simd<uint32_t, 16> b,
+                                            uint32_t zero = 0u) SYCL_ESIMD_FUNCTION {
   uint32_t sc[4], id[4];
   float raw[4];
 #pragma unroll
@@ -544,7 +603,7 @@ inline es::simd<uint32_t, 16> beam_merge_16(es::simd<uint32_t, 16> a, es::simd<u
 #pragma unroll
   for (int k = 0; k < 4; ++k)
     beam_insert_top4(sc, id, raw, b[k], b[4 + k], std::bit_cast<float>(uint32_t(b[8 + k])));
-  beam_combine_lse(mx, se, std::bit_cast<float>(uint32_t(b[12])), std::bit_cast<float>(uint32_t(b[13])));
+  beam_combine_lse(mx, se, std::bit_cast<float>(uint32_t(b[12])), std::bit_cast<float>(uint32_t(b[13])), zero);
   es::simd<uint32_t, 16> out(0u);
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
@@ -921,69 +980,78 @@ inline void score_prefiltered_beam(sycl::queue &q, int r, const int32_t *anchor,
 
 // Merge M=4 beam partials across 64 prefiltered tiles and 4 TP4 cards (2-hop XOR),
 // update next beam prefixes identically on every card, and append beam tree candidates.
+// All 4 cards always run the single-thread 64-word PickWire exchange and advance *wire.step
+// in lockstep (including after early-exit) so no card can skip a hop or desync parity.
 inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kernels::PickWire &wire,
                        const uint32_t *partial, MarkovBeamState *state, int32_t *tokens, int32_t *runner_up,
                        float *margin, const MarkovSampleParams *sample_dev = nullptr) {
   namespace mail = kernels::mail;
   constexpr int groups = markov_groups;
   constexpr int half = kernels::kPickWireWords / 2;
+  static_assert(markov_beam_width * 16 == 64 && 64 <= half);
   q.parallel_for<DSparkBeamMerge>(sycl::nd_range<1>(markov_beam_width, markov_beam_width),
                                   [wire, partial, state, anchor, tokens, runner_up, margin, sample_dev, r](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     es::slm_init<markov_beam_width * 16 * sizeof(uint32_t)>();
     const int b = it.get_local_id(0);
+    const uint32_t zero = static_cast<uint32_t>(r < 0);
     const int prev_active = r == 0 ? 1 : state->active_beams;
-    if (prev_active <= 0) {
-      if (b == 0) {
-        tokens[r] = DSpark::mask;
-        runner_up[r] = DSpark::mask;
-        state->main_margin[r] = 0.f;
-        if (margin) margin[r] = 0.f;
-      }
-      return;
-    }
-    uint32_t bsc[4]{}, bid[4]{};
-    float braw[4]{};
-    float bmax = -INFINITY, bsum = 0.f;
-    for (int l = 0; l < groups; ++l) {
-      const es::simd<uint32_t, 16> w =
-          es::block_load<uint32_t, 16>(partial + (size_t(b) * groups + l) * 16, es::properties{es::alignment<16>});
-      beam_combine_lse(bmax, bsum, std::bit_cast<float>(uint32_t(w[12])), std::bit_cast<float>(uint32_t(w[13])));
-#pragma unroll
-      for (int k = 0; k < 4; ++k)
-        beam_insert_top4(bsc, bid, braw, w[k], w[4 + k], std::bit_cast<float>(uint32_t(w[8 + k])));
-    }
     es::simd<uint32_t, 16> packed(0u);
+    packed[12] = 0xff800000u;  // -INFINITY
+    if (b < prev_active) {
+      uint32_t bsc[4]{}, bid[4]{};
+      float braw[4]{};
+      float bmax = -INFINITY, bsum = 0.f;
+      for (int l = 0; l < groups; ++l) {
+        const es::simd<uint32_t, 16> w =
+            es::block_load<uint32_t, 16>(partial + (size_t(b) * groups + l) * 16, es::properties{es::alignment<16>});
+        beam_combine_lse(bmax, bsum, std::bit_cast<float>(uint32_t(w[12])), std::bit_cast<float>(uint32_t(w[13])), zero);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      packed[k] = bsc[k];
-      packed[4 + k] = bid[k];
-      packed[8 + k] = std::bit_cast<uint32_t>(braw[k]);
+        for (int k = 0; k < 4; ++k)
+          beam_insert_top4(bsc, bid, braw, w[k], w[4 + k], std::bit_cast<float>(uint32_t(w[8 + k])));
+      }
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        packed[k] = bsc[k];
+        packed[4 + k] = bid[k];
+        packed[8 + k] = std::bit_cast<uint32_t>(braw[k]);
+      }
+      packed[12] = std::bit_cast<uint32_t>(bmax);
+      packed[13] = std::bit_cast<uint32_t>(bsum);
     }
-    packed[12] = std::bit_cast<uint32_t>(bmax);
-    packed[13] = std::bit_cast<uint32_t>(bsum);
     es::slm_block_store<uint32_t, 16>(static_cast<uint32_t>(b * 64), packed, es::properties{es::alignment<16>});
     es::barrier();
 
-    if (b < 2) {
-      const int offset = (*wire.step & 1) * half + b * 32;
-      es::simd<uint32_t, 32> msg = es::slm_block_load<uint32_t, 32>(static_cast<uint32_t>(b * 128));
-      auto hop = [&](uint32_t *peer, int region) SYCL_ESIMD_FUNCTION {
-        const int at = offset + region;
-        mail::mail_send<32>(peer + at, msg, kernels::kMailEmpty, 0u);
-        es::simd<uint32_t, 32> got =
-            mail::mail_take<32>(wire.inbox + at, kernels::kMailEmpty, wire.wait_cycles, wire.error, 0u);
-        msg.select<16, 1>(0) = beam_merge_16(es::simd<uint32_t, 16>(msg.select<16, 1>(0)),
-                                             es::simd<uint32_t, 16>(got.select<16, 1>(0)));
-        msg.select<16, 1>(16) = beam_merge_16(es::simd<uint32_t, 16>(msg.select<16, 1>(16)),
-                                              es::simd<uint32_t, 16>(got.select<16, 1>(16)));
-      };
-      hop(wire.peer_inbox, 0);
-      hop(wire.peer2_inbox, kernels::kPickWireWords);
-      es::slm_block_store<uint32_t, 32>(static_cast<uint32_t>(b * 128), msg, es::properties{es::alignment<16>});
-    }
-    es::barrier();
-
     if (b != 0) return;
+
+    const int offset = (*wire.step & 1) * half;
+    es::simd<uint32_t, 64> msg = es::slm_block_load<uint32_t, 64>(0u);
+    auto hop = [&](uint32_t *peer, int region) SYCL_ESIMD_FUNCTION {
+      const int at = offset + region;
+      mail::mail_send<64>(peer + at, msg, kernels::kMailEmpty, 0u);
+      es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::system>();
+      es::simd<uint32_t, 64> got =
+          mail::mail_take<64>(wire.inbox + at, kernels::kMailEmpty, wire.wait_cycles, wire.error, 0u);
+      if (prev_active > 0) {
+#pragma unroll
+        for (int beam = 0; beam < markov_beam_width; ++beam) {
+          const int off = beam * 16;
+          msg.select<16, 1>(off) = beam_merge_16(es::simd<uint32_t, 16>(msg.select<16, 1>(off)),
+                                                 es::simd<uint32_t, 16>(got.select<16, 1>(off)), zero);
+        }
+      }
+    };
+    hop(wire.peer_inbox, 0);
+    hop(wire.peer2_inbox, kernels::kPickWireWords);
+    es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::system>();
+
+    if (prev_active <= 0) {
+      tokens[r] = DSpark::mask;
+      runner_up[r] = DSpark::mask;
+      state->main_margin[r] = 0.f;
+      if (margin) margin[r] = 0.f;
+      ++*wire.step;
+      return;
+    }
     if (r == 0) {
       state->cands[0] = {anchor[0], -1, 0, 0, 1.f, 1.f, 0.f};
       state->cand_count = 1;
@@ -992,8 +1060,10 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
       state->beam_cum_prob[0] = 1.f;
     }
     const int start_cand = state->cand_count;
-    for (int beam = 0; beam < prev_active; ++beam) {
-      es::simd<uint32_t, 16> w = es::slm_block_load<uint32_t, 16>(static_cast<uint32_t>(beam * 64));
+#pragma unroll
+    for (int beam = 0; beam < markov_beam_width; ++beam) {
+      if (beam >= prev_active) continue;
+      es::simd<uint32_t, 16> w = msg.select<16, 1>(beam * 16);
       const float gmax = std::bit_cast<float>(uint32_t(w[12]));
       const float gsum = std::bit_cast<float>(uint32_t(w[13]));
       const bool gmax_fin = (uint32_t(w[12]) & 0x7f800000u) != 0x7f800000u;
@@ -1188,6 +1258,7 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
       auto hop = [&](uint32_t *peer, int region) SYCL_ESIMD_FUNCTION {
         const int at = offset + region;
         mail::mail_send<32>(peer + at, best, kernels::kMailEmpty, 0u);
+        es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::system>();
         auto got = mail::mail_take<32>(wire.inbox + at, kernels::kMailEmpty, wire.wait_cycles, wire.error, 0u);
         for (int s = item; s < slots; s += peers) {
           const int j = s / peers * 4;
@@ -1196,6 +1267,7 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
       };
       hop(wire.peer_inbox, 0);
       hop(wire.peer2_inbox, kernels::kPickWireWords);
+      es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::system>();
       for (int s = item; s < slots; s += peers) {
         const int j = s / peers * 4;
         if (early_state && early_state[s] == 0u) {

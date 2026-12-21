@@ -1634,6 +1634,51 @@ static void check_p7b_ecospec_async_early_exit() {
   if (stopped_flat != 1 || flat_tree.count > 5)
     throw std::runtime_error("GPU beam confidence early-exit did not stop at depth 1 on flat logits");
 
+  // TP4 butterfly LSE combine must be bit-identical across all 4 card merge orders
+  // (prevents cross-card active_beams divergence and PickWire deadlock on early-exit).
+  {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float m_cases[8][4] = {
+        {8.125f, 8.125f, 7.75f, 9.03125f},
+        {-0.0f, 0.0f, 0.0f, -0.0f},
+        {12.34567f, 11.98765f, 12.11111f, 12.22222f},
+        {-inf, 3.5f, -inf, 3.5f},
+        {-inf, -inf, -inf, -inf},
+        {nan, 2.25f, 2.25f, nan},
+        {0.1234567f, 0.1234568f, 0.1234566f, 0.1234569f},
+        {-40.f, -41.f, -39.5f, -40.5f},
+    };
+    const float s_cases[8][4] = {
+        {17.3f, 29.1f, 41.7f, 11.9f},
+        {5.25f, 5.25f, 5.25f, 5.25f},
+        {134.125f, 89.33333f, 211.77777f, 64.99999f},
+        {0.f, 12.5f, 0.f, 19.25f},
+        {0.f, 0.f, 0.f, 0.f},
+        {1.f, 8.75f, 8.75f, 2.f},
+        {98.12345f, 98.12346f, 98.12344f, 98.12347f},
+        {3.14159f, 2.71828f, 1.61803f, 1.41421f},
+    };
+    for (int t = 0; t < 8; ++t) {
+      float h1m[4], h1s[4], h2m[4], h2s[4];
+      for (int c = 0; c < 4; ++c) {
+        h1m[c] = m_cases[t][c];
+        h1s[c] = s_cases[t][c];
+        beam_combine_lse_host(h1m[c], h1s[c], m_cases[t][c ^ 1], s_cases[t][c ^ 1]);
+      }
+      for (int c = 0; c < 4; ++c) {
+        h2m[c] = h1m[c];
+        h2s[c] = h1s[c];
+        beam_combine_lse_host(h2m[c], h2s[c], h1m[c ^ 2], h1s[c ^ 2]);
+      }
+      for (int c = 1; c < 4; ++c) {
+        if (std::bit_cast<uint32_t>(h2m[c]) != std::bit_cast<uint32_t>(h2m[0]) ||
+            std::bit_cast<uint32_t>(h2s[c]) != std::bit_cast<uint32_t>(h2s[0]))
+          throw std::runtime_error("TP4 butterfly beam_combine_lse diverged across cards");
+      }
+    }
+  }
+
   const float chain_conf[2 * 5] = {0.85f, 0.60f, 0.01f, 0.90f, 0.90f, 0.75f, 0.005f, 0.80f, 0.80f, 0.80f};
   const float cutoffs[2] = {0.02f, 0.02f};
   std::vector<int> slot_steps;
