@@ -374,7 +374,7 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   int layout_depth(int sequences) const override {
     if (sequences > 1 && spark_.limit() > 0 && !spark_.has_explicit_depths() &&
         draft_depth(sequences) > 0 && m_.step_rows_cap() > kStepRowsDefault)
-      return std::min(spark_.limit(), seg_rows_max() - 1);
+      return std::min(spark_.window_depth(sequences), seg_rows_max() - 1);
     return draft_depth(sequences);
   }
   int step_rows_at(int sequences) const override {

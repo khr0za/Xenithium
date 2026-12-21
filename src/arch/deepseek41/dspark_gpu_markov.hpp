@@ -65,9 +65,12 @@ inline constexpr int dspark_lm_screen_tiles(int head_tiles_per_part, int head_sh
                                      : (want > markov_prefilter_max ? markov_prefilter_max : want);
 }
 
+// Rows of one draft launch: 16 streams at depth 3. With the 16 anchors they fill a 64-row verify step.
+inline constexpr int dspark_draft_rows = 48;
+
 // Maximum DSpark row count where 2-bit lm2 screen + dense_gemm_tiles beats full dense_gemm.
 // On EP2, screening also cuts cross-socket PCIe logits transfers by ~30x so all rows <= max_rows win.
-// On BF16 lm_head, 2-bit screen + rescore beats full BF16 GEMM through max_rows (32).
+// On BF16 lm_head, 2-bit screen + rescore beats full BF16 GEMM through max_rows (dspark_draft_rows).
 // On TP4 INT8 lm_head, rescoring 64 tiles/row beats full INT8 GEMM for rows <= 16.
 inline constexpr int dspark_lm_screen_max_rows(bool is_bf16, bool ep2_mode, int max_rows) {
   if (ep2_mode || is_bf16) return max_rows;

@@ -39,7 +39,7 @@ class DSpark41Ep2ScatterScreened;
 
 namespace {
 constexpr int tp = 4, groups = 8 / tp, heads = groups * 8;
-constexpr int channels = H / tp, neurons = 2304 / tp, max_rows = k::kStepRows32;
+constexpr int channels = H / tp, neurons = 2304 / tp, max_rows = spark::dspark_draft_rows;
 constexpr int D = 512, rank_q = 1280, rank_o = 1024;
 constexpr int window = DSpark::window, depth_max = DSpark::max_depth;
 constexpr int feature_width = DSpark::taps * channels;
@@ -809,6 +809,7 @@ struct DSparkGpu::Card {
     shape.hidden = H;
     shape.norm_eps = 1e-20f;
     shape.lag_pre = true;
+    shape.rows_cap = max_rows;
     hc.part = alloc<float>(k::mhc_part_floats(shape));
     hc.count = alloc<uint32_t>(k::mhc_count_words(shape));
     q.memset(hc.count, 0, k::mhc_count_words(shape) * sizeof(uint32_t)).wait_and_throw();

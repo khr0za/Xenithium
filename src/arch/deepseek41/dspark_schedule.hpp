@@ -1156,10 +1156,10 @@ class DraftCostNNLS {
   static constexpr int kDefaultExperts = 384;  // DeepSeek-V4.1 routed experts
   static constexpr int kDefaultTopK = 6;       // DeepSeek-V4.1 top-k routed experts per token
 
-  static double moe_unique_experts(int rows, int experts = kDefaultExperts, int topk = kDefaultTopK) {
+  static double moe_unique_experts(int rows, double experts = kDefaultExperts, int topk = kDefaultTopK) {
     const double r = static_cast<double>(std::max(1, rows));
-    if (experts <= 0 || topk <= 0) return 0.0;
-    const double e = static_cast<double>(experts);
+    if (!(experts > 0.0) || topk <= 0) return 0.0;
+    const double e = experts;
     const double ke = std::clamp(static_cast<double>(topk), 0.0, e);
     if (ke >= e) return e;
     return e * (-std::expm1(r * std::log1p(-ke / e)));
@@ -1170,9 +1170,23 @@ class DraftCostNNLS {
       : decay_(std::clamp(decay, 0.5, 1.0)),
         experts_(std::max(0, experts)),
         topk_(std::max(0, topk)),
+        pool_(experts_),
         c0_(std::max(0.0, default_c0)),
         c1_(std::max(0.0, default_c1)),
         cu_(experts_ > 0 && topk_ > 0 ? std::max(0.0, default_cu) : 0.0) {}
+
+  // Fit U(R) to a measured count of unique experts per layer. Correlated routing
+  // acts like a smaller uniform pool, so one pool size covers every row count.
+  void observe_unique(int rows, double unique) {
+    if (rows < 2 || experts_ <= topk_ || topk_ <= 0 || !(unique > 0.0) || !std::isfinite(unique)) return;
+    double lo = topk_, hi = experts_;
+    for (int i = 0; i < 40; ++i) {
+      const double mid = 0.5 * (lo + hi);
+      (moe_unique_experts(rows, mid, topk_) < unique ? lo : hi) = mid;
+    }
+    pool_ = pool_measured_ ? pool_ + (hi - pool_) * 0.1 : hi;
+    pool_measured_ = true;
+  }
 
   void observe(int rows, double ms) {
     if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
@@ -1205,7 +1219,8 @@ class DraftCostNNLS {
   double c0() const { return c0_; }
   double c1() const { return c1_; }
   double cu() const { return cu_; }
-  double unique_experts(int rows) const { return moe_unique_experts(rows, experts_, topk_); }
+  double expert_pool() const { return pool_; }
+  double unique_experts(int rows) const { return moe_unique_experts(rows, pool_, topk_); }
   double predict_ms(int rows) const {
     const int r = std::max(1, rows);
     return std::max(1e-6, c0_ + c1_ * static_cast<double>(r) + cu_ * unique_experts(r));
@@ -1468,6 +1483,8 @@ class DraftCostNNLS {
   double decay_ = 0.95;
   int experts_ = kDefaultExperts;
   int topk_ = kDefaultTopK;
+  double pool_ = kDefaultExperts;
+  bool pool_measured_ = false;
   double g_[3][3]{};
   double h_[3]{};
   double stt_ = 0.0;
@@ -1858,6 +1875,11 @@ class DSparkSchedule {
     const int k = sequences <= int(opt_.depths.size()) ? opt_.depths[sequences - 1]
                   : sequences == 1 ? 5 : sequences <= 4 ? 4 : sequences <= 8 ? 3 : large_depth_;
     return std::min(k, limit());
+  }
+  // Deepest draft of a mixed-depth window that keeps all streams in one launch.
+  // The engine then gives the verify rows to the streams that accept the most.
+  int window_depth(int sequences) const {
+    return std::min(limit(), std::max(1, spark::dspark_draft_rows / std::max(1, sequences)));
   }
   void begin(int slot) {
     drain_async_predraft();
@@ -2370,9 +2392,7 @@ class DSparkSchedule {
           return result;
         }
       }
-      const int max_d = (kVerifyWindow && slots.size() > 1 && varlen_het() && opt_.depths.empty())
-                            ? limit()
-                            : depth(int(slots.size()));
+      const int max_d = draft_cap(int(slots.size()));
       count = std::min(count, max_d);
       if (count <= 0) {
         drain_async_predraft();
@@ -2380,17 +2400,23 @@ class DSparkSchedule {
       }
       if constexpr (kAsyncDraft) {
         if (async_predraft_.active) {
-          bool hit = async_predraft_.depth == count && async_predraft_.slots == slots &&
-                     async_predraft_.anchors == anchors && async_predraft_.positions.size() == slots.size();
-          for (size_t j = 0; hit && j < slots.size(); ++j)
-            hit &= (m_.position(slots[j]) == async_predraft_.positions[j]);
+          // A deeper pre-draft, or one with more streams, still serves every stream that it predicted.
+          std::vector<size_t> at;
+          bool hit = async_predraft_.depth >= count;
+          for (size_t j = 0; hit && j < slots.size(); ++j) {
+            const auto it = std::find(async_predraft_.slots.begin(), async_predraft_.slots.end(), slots[j]);
+            const auto i = static_cast<size_t>(it - async_predraft_.slots.begin());
+            hit = it != async_predraft_.slots.end() && async_predraft_.anchors[i] == anchors[j] &&
+                  async_predraft_.positions[i] == m_.position(slots[j]);
+            at.push_back(i);
+          }
           auto pre = m_.take_draft_async(async_predraft_.slots, async_predraft_.depth);
           async_predraft_.active = false;
-          if (hit && pre.size() == slots.size()) {
+          if (hit && pre.size() == async_predraft_.slots.size()) {
             ++async_hits_;
             for (size_t j = 0; j < slots.size(); ++j) {
               const int i = selected[j];
-              result[i] = proposals(slots_[slots[j]], std::move(pre[j]), std::min(a[i].depth, count), int(slots.size()));
+              result[i] = proposals(slots_[slots[j]], std::move(pre[at[j]]), std::min(a[i].depth, count), int(slots.size()));
             }
             return result;
           }
@@ -2411,6 +2437,11 @@ class DSparkSchedule {
   }
 
  private:
+  int draft_cap(int sequences) const {
+    return kVerifyWindow && sequences > 1 && varlen_het() && opt_.depths.empty() ? window_depth(sequences)
+                                                                                 : depth(sequences);
+  }
+
   int adaptive_beam_depth(const Slot &s) const {
     if (s.pos_obs[0] < 8) return 0;
     const float p0 = DepthAcceptCalibrator::empirical_accept(0, s.pos_accept, s.pos_obs);
@@ -2460,8 +2491,12 @@ class DSparkSchedule {
     if constexpr (kAsyncDraft) {
       if (host || verified_.empty() || (verified_.size() == 1 && trees() && kTreeBeamDraft && kTreeNative && beam_draft_enabled()))
         return;
-      const int d = depth(static_cast<int>(verified_.size()));
+      const int d = draft_cap(static_cast<int>(verified_.size()));
       if (d <= 0) return;
+      // The engine sets the noise position of a sampled stream after this step, so its batch drafts later.
+      if (verified_.size() > 1)
+        for (const auto &v : verified_)
+          if (slots_[v.slot].sampling.temperature > 0.f) return;
       std::vector<int> p_slots;
       std::vector<int32_t> p_anchors;
       std::vector<int64_t> p_pos;
@@ -2502,6 +2537,8 @@ class DSparkSchedule {
     if constexpr (requires { m_.step_recorded(); }) recorded = m_.step_recorded();
     if (recorded) return;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // Optional hook: mean unique routed experts per layer in the last step.
+    if constexpr (requires { m_.step_unique_experts(); }) cost_model_.observe_unique(rows, m_.step_unique_experts());
     cost_model_.observe(rows, ms);
   }
 
