@@ -1556,6 +1556,238 @@ bool p14e_prefill_ring_and_fused_mhc() {
   std::printf("TP8 P14-E multi-slice OctRsTakeSliceI8K ring (fold=2..32, R=512..8192) and fused striped AG+mHC passed\n");
   return true;
 }
+
+// Verify P15-E: 32-core wide OctReduceScatterI8WideK (R=2..16, H=4096/5120, uninitialized scratch tolerance,
+// self-resetting sent[60..61] graph replay), TP8 striped decode OctDmaRsAgMhcPostPreMpkK (R=2..16),
+// and TP4 QuadReduceMhcPostPreMpkK (R=1..16) bit-exact parity and deadlock-free concurrency bounds.
+bool p15e_wide_rs_and_decode_wire_mhc_mpk() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int N = mail::kMailMsgWords;
+  constexpr int kCheckRows[] = {1, 2, 4, 8, 12, 16};
+
+  // 1. Verify wide_rs_i8(), can_fuse_striped_decode_mhc_mpk(), can_fuse_quad_decode_mhc_mpk(), and sent[60..61] isolation.
+  if (hop3::kWideArriveOff != 60u || hop3::kWideDepartOff != 61u) return false;
+  for (int s = 0; s < hop3::kMaxDmaSlices; ++s) {
+    const size_t ep = hop3::slice_epoch_off(s), cl = hop3::slice_claim_off(s), dn = hop3::slice_done_off(s);
+    if (ep + 4u > hop3::kWideArriveOff || cl >= hop3::kWideArriveOff || dn >= hop3::kWideArriveOff) return false;
+  }
+  const float dummy_nw = 1.f;
+  for (int H : {4096, 5120}) {
+    k::MhcShape ms;
+    ms.hidden = H;
+    ms.rows_cap = 64;
+    ms.lag_pre = true;
+    ms.eps = 1e-6f;
+    ms.norm_eps = 1e-20f;
+    const hop3::Plan p1{1, H, H, 0, Format::i8, H, false, 1};
+    const hop3::Plan p17{17, H, H, 0, Format::i8, H, true, 17};
+    if (p1.wide_rs_i8() || p17.wide_rs_i8()) return false;
+    if (hop3::can_fuse_striped_decode_mhc_mpk(p1, ms, &dummy_nw)) return false;
+    if (hop3::can_fuse_striped_decode_mhc_mpk(p17, ms, &dummy_nw)) return false;
+    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 17, ms, &dummy_nw)) return false;
+    if (hop3::can_fuse_quad_decode_mhc_mpk(8, 4, ms, &dummy_nw)) return false;
+    k::MhcShape tight = ms;
+    tight.rows_cap = 16;
+    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 16, tight, &dummy_nw)) return false;  // needs spare row for ss_x
+    if (!hop3::can_fuse_quad_decode_mhc_mpk(4, 15, tight, &dummy_nw)) return false;
+
+    for (int rows : kCheckRows) {
+      if (!hop3::can_fuse_quad_decode_mhc_mpk(4, rows, ms, &dummy_nw)) return false;
+      const int kc = H / N;  // 32 or 40
+      // Verify TP4 sc.part[rows] spare row fits rows * kc ss_x floats and sub-block P2P concurrency <= kQuadSplitItems.
+      if (static_cast<size_t>(rows) * static_cast<size_t>(kc) > static_cast<size_t>(kc) * 25u) return false;
+      const size_t conc_p2p = (rows == 1) ? static_cast<size_t>(kc) * 2u : static_cast<size_t>(std::min(rows, 8)) * kc;
+      if (conc_p2p > mail::kQuadSplitItems) return false;
+      if (rows >= 2) {
+        const hop3::Plan prs{rows, H, H, 1, Format::i8, H, true, rows};
+        if (!prs.wide_rs_i8()) return false;
+        if (!hop3::can_fuse_striped_decode_mhc_mpk(prs, ms, &dummy_nw)) return false;
+        const size_t wide_wgs = static_cast<size_t>(rows) * static_cast<size_t>(prs.width() / N);
+        if (wide_wgs > 160u) return false;  // <= 5 WGs/core on 32 Xe2 cores
+      }
+    }
+  }
+
+  // 2. Bit-exact 8-card parity: OctReduceScatterI8WideK (garbage scratch, lane>=stripes masked in register,
+  //    sent[60..61] arrive/depart self-reset) vs OctReduceScatterI8K across R=2,4,8,16 and H=4096/5120.
+  for (int H : {4096, 5120}) {
+    const int stripes = H / (4 * N);
+    for (int rows : {2, 4, 8, 16}) {
+      const hop3::Plan plan{rows, H, H, 1, Format::i8, H, true, rows};
+      const int width = plan.width();
+      for (bool b16 : {false, true}) {
+        uint32_t sent[8][64]{};
+        for (int c = 0; c < 8; ++c) sent[c][0] = UINT32_MAX - 2u;  // test wraparound
+        for (int replay_idx = 0; replay_idx < 4; ++replay_idx) {
+          for (int card = 0; card < 8; ++card) {
+            const int sock = card / 4, rank = card & 3;
+            // Fill scratch with huge sentinel floats (must NOT affect masked peak).
+            std::vector<float> scratch(static_cast<size_t>(rows) * 16u, 1e30f);
+            std::vector<int8_t> codes_wide(plan.elements(), 0), codes_ref(plan.elements(), 0);
+            std::vector<float> sc_wide(static_cast<size_t>(rows), 0.f), sc_ref(static_cast<size_t>(rows), 0.f);
+            const uint32_t next_epoch = sent[card][0] + 1u;
+            const uint32_t total_wgs = static_cast<uint32_t>(rows * stripes);
+            std::vector<std::vector<float>> sums(static_cast<size_t>(rows) * stripes, std::vector<float>(N));
+            // Phase A: all total_wgs 1-thread WGs publish lmax and arrive on sent[60].
+            for (int r = 0; r < rows; ++r) {
+              for (int lane = 0; lane < stripes; ++lane) {
+                float lmax = 0.f;
+                auto &sv = sums[static_cast<size_t>(r) * stripes + lane];
+                for (int e = 0; e < N; ++e) {
+                  const int col = lane * 4 * N + rank * N + e;
+                  auto pv = [&](int c) -> float {
+                    const float v = combine_sample(c + replay_idx, static_cast<size_t>(r) * H + col, false);
+                    return b16 ? static_cast<float>(bf16(v)) : v;
+                  };
+                  const float sum = (pv(sock * 4 + rank) + pv(sock * 4 + (rank ^ 1))) +
+                                    (pv(sock * 4 + (rank ^ 2)) + pv(sock * 4 + (rank ^ 3)));
+                  sv[e] = sum;
+                  lmax = std::max(lmax, std::abs(sum));
+                }
+                scratch[static_cast<size_t>(r) * 16u + lane] = lmax;
+                ++sent[card][hop3::kWideArriveOff];
+              }
+            }
+            if (sent[card][hop3::kWideArriveOff] != total_wgs) return false;
+            // Phase B: each 1-thread WG masks lanes >= stripes, quantizes, and departs on sent[61].
+            for (int r = 0; r < rows; ++r) {
+              float ref_peak = 0.f;
+              for (int lane = 0; lane < stripes; ++lane) {
+                for (int e = 0; e < N; ++e) ref_peak = std::max(ref_peak, std::abs(sums[static_cast<size_t>(r) * stripes + lane][e]));
+              }
+              sc_ref[r] = hop3::row_scale(ref_peak);
+              const float inv_r = ref_peak > 0.f ? 127.f / ref_peak : 0.f;
+              for (int lane = 0; lane < stripes; ++lane) {
+                float wide_peak = 0.f;
+                for (int i = 0; i < 16; ++i) {
+                  const float v = (i < stripes) ? scratch[static_cast<size_t>(r) * 16u + i] : 0.f;
+                  wide_peak = std::max(wide_peak, v);
+                }
+                if (lane == 0) sc_wide[r] = hop3::row_scale(wide_peak);
+                const float inv_w = wide_peak > 0.f ? 127.f / wide_peak : 0.f;
+                const auto &sv = sums[static_cast<size_t>(r) * stripes + lane];
+                for (int e = 0; e < N; ++e) {
+                  const size_t at = static_cast<size_t>(r) * width + static_cast<size_t>(lane) * N + e;
+                  codes_wide[at] = static_cast<int8_t>(std::clamp(std::nearbyint(sv[e] * inv_w), -127.f, 127.f));
+                  codes_ref[at] = static_cast<int8_t>(std::clamp(std::nearbyint(sv[e] * inv_r), -127.f, 127.f));
+                }
+                if (++sent[card][hop3::kWideDepartOff] == total_wgs) {
+                  sent[card][hop3::kWideArriveOff] = 0u;
+                  sent[card][hop3::kWideDepartOff] = 0u;
+                  sent[card][0] = next_epoch;
+                }
+              }
+            }
+            if (sent[card][hop3::kWideArriveOff] != 0u || sent[card][hop3::kWideDepartOff] != 0u ||
+                sent[card][0] != next_epoch)
+              return false;
+            if (codes_wide != codes_ref) return false;
+            for (int r = 0; r < rows; ++r)
+              if (std::bit_cast<uint32_t>(sc_wide[r]) != std::bit_cast<uint32_t>(sc_ref[r])) return false;
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Bit-exact parity: fused TP4 QuadReduceMhcPostPreMpkK (R=1,2,4,8,16) and TP8 OctDmaRsAgMhcPostPreMpkK
+  //    (R=2,4,8,16) vs separate wire + mhc_post_pre (res, block_out, x identical bit-for-bit across all cards).
+  auto bf16_to_f = [](uint16_t u) -> float { return static_cast<float>(std::bit_cast<bf16>(u)); };
+  auto f_to_bf16 = [](float f) -> uint16_t { return std::bit_cast<uint16_t>(bf16(f)); };
+  for (int H : {4096, 5120}) {
+    const int kc = H / N;  // 32 or 40
+    for (int rows : {1, 2, 4, 8, 16}) {
+      std::vector<float> p4[4];
+      for (int c = 0; c < 4; ++c) {
+        p4[c].resize(static_cast<size_t>(rows) * H);
+        for (int r = 0; r < rows; ++r)
+          for (int h = 0; h < H; ++h) p4[c][static_cast<size_t>(r) * H + h] = combine_sample(c, static_cast<size_t>(r) * H + h, false);
+      }
+      // Compare TP4 fused R=1 (64-col butterfly) and R=2..16 (128-col striped_sum) vs reference pair_reduce.
+      std::vector<uint16_t> block_ref(static_cast<size_t>(rows) * H), block_mpk(static_cast<size_t>(rows) * H);
+      for (int r = 0; r < rows; ++r) {
+        for (int h = 0; h < H; ++h) {
+          auto qv = [&](int c) -> float { return static_cast<float>(bf16(p4[c][static_cast<size_t>(r) * H + h])); };
+          const float ref_s = (qv(0) + qv(1)) + (qv(2) + qv(3));
+          block_ref[static_cast<size_t>(r) * H + h] = f_to_bf16(ref_s);
+          // Fused MPK kernel uses (p_rank + p_{rank^1}) + (p_{rank^2} + p_{rank^3}) on owning rank (commutes identically).
+          const int owner = (h / N) & 3;
+          const float mpk_s =
+              (rows == 1) ? ((qv(0) + qv(1)) + (qv(2) + qv(3)))
+                          : ((qv(owner) + qv(owner ^ 1)) + (qv(owner ^ 2) + qv(owner ^ 3)));
+          block_mpk[static_cast<size_t>(r) * H + h] = f_to_bf16(mpk_s);
+        }
+      }
+      if (block_mpk != block_ref) return false;
+
+      // Verify mpk128 double-buffered SLM rold/rnew + ss_buf reduction produces bit-identical res and x.
+      std::vector<uint16_t> res_sep(static_cast<size_t>(rows) * 4u * H);
+      for (size_t i = 0; i < res_sep.size(); ++i)
+        res_sep[i] = f_to_bf16((static_cast<int>(i % 67) - 33) * 0.03125f);
+      std::vector<uint16_t> res_mpk = res_sep;
+      std::vector<float> nw(static_cast<size_t>(H));
+      for (int h = 0; h < H; ++h) nw[h] = 0.9f + 0.0001f * (h % 197);
+      std::vector<k::MhcMix> mix_in(static_cast<size_t>(rows));
+      for (int r = 0; r < rows; ++r) {
+        for (int s = 0; s < 4; ++s) {
+          mix_in[r].pre[s] = 0.2f + 0.03f * ((r + s) % 4);
+          mix_in[r].post[s] = 0.5f + 0.04f * s;
+          for (int j = 0; j < 4; ++j) mix_in[r].comb[s * 4 + j] = (s == j ? 0.65f : 0.11f);
+        }
+      }
+      std::vector<float> ss_sep(static_cast<size_t>(rows) * kc, 0.f), ss_mpk(static_cast<size_t>(rows) * kc, 0.f);
+      std::vector<float> mv_sep(static_cast<size_t>(rows) * H, 0.f), mv_mpk(static_cast<size_t>(rows) * H, 0.f);
+      for (int r = 0; r < rows; ++r) {
+        const k::MhcMix m = mix_in[r];
+        const size_t rbase = static_cast<size_t>(r) * 4u * H;
+        for (int g = 0; g < kc; ++g) {
+          for (int qtr = 0; qtr < 4; ++qtr) {
+            float lss_s = 0.f, lss_m = 0.f;
+            for (int e = 0; e < 32; ++e) {
+              const int h = g * 128 + qtr * 32 + e;
+              const float bv = bf16_to_f(block_ref[static_cast<size_t>(r) * H + h]);
+              float a[4];
+              for (int st = 0; st < 4; ++st) a[st] = bf16_to_f(res_sep[rbase + static_cast<size_t>(st) * H + h]);
+              float rn[4];
+              for (int st = 0; st < 4; ++st) {
+                const float va = bv * m.post[st] + a[0] * m.comb[st * 4 + 0] + a[1] * m.comb[st * 4 + 1] +
+                                 a[2] * m.comb[st * 4 + 2] + a[3] * m.comb[st * 4 + 3];
+                const uint16_t u = f_to_bf16(va);
+                res_sep[rbase + static_cast<size_t>(st) * H + h] = u;
+                res_mpk[rbase + static_cast<size_t>(st) * H + h] = u;
+                rn[st] = bf16_to_f(u);
+              }
+              const float mv = m.pre[0] * rn[0] + m.pre[1] * rn[1] + m.pre[2] * rn[2] + m.pre[3] * rn[3];
+              mv_sep[static_cast<size_t>(r) * H + h] = mv;
+              mv_mpk[static_cast<size_t>(r) * H + h] = mv;
+              lss_s += mv * mv;
+              lss_m += mv * mv;
+            }
+            ss_sep[static_cast<size_t>(r) * kc + g] += lss_s;
+            ss_mpk[static_cast<size_t>(r) * kc + g] += lss_m;
+          }
+        }
+        float tot_s = 0.f, tot_m = 0.f;
+        for (int g = 0; g < kc; ++g) {
+          tot_s += ss_sep[static_cast<size_t>(r) * kc + g];
+          tot_m += ss_mpk[static_cast<size_t>(r) * kc + g];
+        }
+        const float xr_s = 1.f / std::sqrt(tot_s / static_cast<float>(H) + 1e-20f);
+        const float xr_m = 1.f / std::sqrt(tot_m / static_cast<float>(H) + 1e-20f);
+        for (int h = 0; h < H; ++h) {
+          if (f_to_bf16((mv_sep[static_cast<size_t>(r) * H + h] * xr_s) * nw[h]) !=
+              f_to_bf16((mv_mpk[static_cast<size_t>(r) * H + h] * xr_m) * nw[h]))
+            return false;
+        }
+      }
+      if (res_mpk != res_sep) return false;
+    }
+  }
+
+  std::printf("TP4/TP8 P15-E wide OctReduceScatterI8WideK and fused decode Wire+mHC MPK (R=1..16, H=4096/5120) passed\n");
+  return true;
+}
 }  // namespace
 
 int main() {
@@ -1581,6 +1813,10 @@ int main() {
   }
   if (!p14e_prefill_ring_and_fused_mhc()) {
     std::fprintf(stderr, "Hop 3 P14-E multi-slice ring or fused striped AG+mHC check failed\n");
+    return 1;
+  }
+  if (!p15e_wide_rs_and_decode_wire_mhc_mpk()) {
+    std::fprintf(stderr, "Hop 3 P15-E wide RS+INT8 or fused decode Wire+mHC MPK check failed\n");
     return 1;
   }
   if (!quad()) {

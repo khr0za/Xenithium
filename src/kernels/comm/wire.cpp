@@ -999,6 +999,10 @@ template <int BR, int WG, bool I8, bool LAG_MPK>
 class OctDmaWaitAddMhcPostPreK;
 template <int WG, bool NORM, bool LAG>
 class OctDmaAgMhcPostPreSliceK;
+template <int KC, bool I8, bool SMALL>
+class OctDmaRsAgMhcPostPreMpkK;
+template <int KC, bool B16, bool SMALL>
+class QuadReduceMhcPostPreMpkK;
 
 // Fallback intra-quad exchange (RS=0 or unsupported width). Always runs with wg=1
 // (no SLM, no barriers) so tiles spread across all 32 Xe cores instead of packing
@@ -1578,6 +1582,7 @@ sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Pla
   constexpr uint32_t kSlmPostBytes = static_cast<uint32_t>(BR * WG * kChunk * sizeof(bf16));
   constexpr uint32_t kSlmDotsBytes = static_cast<uint32_t>(WG * BR * 32 * sizeof(float));
   constexpr uint32_t kSlmWorkBytes = kSlmPostBytes > kSlmDotsBytes ? kSlmPostBytes : kSlmDotsBytes;
+  static_assert(kSlmPostBytes * 2u == kSlmWorkBytes, "oct_dma_wait_add_mhc_post_pre: double-buffered SLM layout");
   constexpr uint32_t kSlmLocal = kSlmWorkBytes;  // BR * kQtr * 32 floats (128 B/slot; reused for bf16 bv_b)
   constexpr uint32_t kSlmLocalBytes = static_cast<uint32_t>(BR * kQtr * kChunk * sizeof(float));
   constexpr uint32_t kSlmPre = kSlmLocal + kSlmLocalBytes;  // 128 B
@@ -1611,7 +1616,7 @@ sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Pla
           auto decode_chunk = [&](const float *payload, int rb) SYCL_ESIMD_FUNCTION -> esimd::simd<float, kChunk> {
             const size_t off_elem = static_cast<size_t>(rb) * H + h0;
             if constexpr (I8) {
-              const float sc = esimd::block_load<float, 1>(plan.scales(payload) + rb, kUncached4)[0];
+              const float sc = static_cast<float>(esimd::block_load<float, 1>(plan.scales(payload) + rb, kUncached4)[0]);
               auto words = esimd::block_load<uint32_t, kChunk / 4>(
                   reinterpret_cast<const uint32_t *>(payload) + off_elem / 4, kUncached4);
               const esimd::simd<float, kChunk> codes = words.template bit_cast_view<int8_t>().read();
@@ -1704,6 +1709,8 @@ sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Pla
             esimd::simd<bf16, kChunk> rb_v = va;
             if constexpr (LAG_MPK) {
               esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v);
+              esimd::slm_block_store<bf16, kChunk>(
+                  kSlmPostBytes + static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rb_v);
             } else {
               esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v, kPubL2);
             }
@@ -1715,14 +1722,6 @@ sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Pla
 
           if constexpr (LAG_MPK) {
             esimd::barrier();
-            for (int rb = 0; rb < live; ++rb) {
-              esimd::simd<bf16, kChunk> rb_v;
-              rb_v.template select<16, 1>(0) = r_lo.template select<16, 1>(rb * 16);
-              rb_v.template select<16, 1>(16) = r_hi.template select<16, 1>(rb * 16);
-              esimd::slm_block_store<bf16, kChunk>(
-                  static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rb_v);
-            }
-            esimd::barrier();
 
             esimd::simd<float, kChunk> kept[kOwned];
 #pragma unroll
@@ -1730,7 +1729,8 @@ sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Pla
               const int rb = k * kS + st;
               if (rb < live) {
                 const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmPre + static_cast<uint32_t>(rb * 16));
-                const uint32_t sbase = static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
+                const uint32_t sbase =
+                    kSlmPostBytes + static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
                 const esimd::simd<float, kChunk> v0 = esimd::slm_block_load<bf16, kChunk>(sbase + 0u * kChunk * sizeof(bf16));
                 const esimd::simd<float, kChunk> v1 = esimd::slm_block_load<bf16, kChunk>(sbase + 1u * kChunk * sizeof(bf16));
                 const esimd::simd<float, kChunk> v2 = esimd::slm_block_load<bf16, kChunk>(sbase + 2u * kChunk * sizeof(bf16));
@@ -1901,6 +1901,474 @@ sycl::event oct_dma_wait_add_mhc_post_pre_launch(sycl::queue &q, const hop3::Pla
   });
 }
 
+// Shared 16-thread x KC-WG (KC=40 for H=5120, KC=32 for H=4096; 128 cols/WG = 1:1 Wire AG/stripe match)
+// cooperative MPK body for fused decode Wire + mhc_post_pre (TP8 striped R=2..16 and TP4 R=1..16).
+// Keeps peak GRFs <= 56 (0 IGC spills at 128 GRF), double-buffers SLM rold/rnew, and never re-reads block_out.
+namespace mpk128 {
+inline constexpr int kWg = 16;
+inline constexpr int kQtr = 4;
+inline constexpr int kSub = 8;
+inline constexpr int kChunk = mhc_esimd::kChunk;
+inline constexpr int kS = mhc_esimd::kS;
+inline constexpr int kNP = mhc_esimd::kNP;
+inline constexpr uint32_t kSlmPostHalf = static_cast<uint32_t>(kSub * kWg * kChunk * sizeof(bf16));  // 8,192 B
+inline constexpr uint32_t kSlmWorkBytes = static_cast<uint32_t>(kWg * kSub * 32 * sizeof(float));    // 16,384 B
+static_assert(kSlmPostHalf * 2u == kSlmWorkBytes, "mpk128: double-buffered SLM layout");
+inline constexpr uint32_t kSlmBv = kSlmWorkBytes;             // 8 * 128 bf16 = 2,048 B
+inline constexpr uint32_t kSlmPrevPre = kSlmBv + 2048u;       // 16 * 4 floats = 256 B
+inline constexpr uint32_t kSlmSsRow = kSlmPrevPre + 256u;     // 8 * 4 floats = 128 B (reused for xr[0..15])
+inline constexpr uint32_t kSlmFlag = kSlmSsRow + 128u;        // 64 B
+inline constexpr uint32_t kSlmTotal = kSlmFlag + 64u;         // 18,880 B
+
+template <int KC, bool SMALL>
+inline void finish_subblock(int kc, int lid, int st, int qtr, int rs, int live, int H, int K, int h0, size_t kcol,
+                            bf16 *res, const bf16 *fn_vnni, const MhcMix *mix, float *part, float *ss_buf,
+                            size_t ss_stride, esimd::simd<float, kChunk> (&kept)[2]) SYCL_ESIMD_FUNCTION {
+  constexpr auto kPubPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                              esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<4>};
+  esimd::simd<bf16, kSub * 16> r_lo(bf16(0.f)), r_hi(bf16(0.f));
+  esimd::simd<float, kSub> ss(0.f);
+  for (int rb = 0; rb < live; ++rb) {
+    const int row = rs + rb;
+    const size_t rbase = static_cast<size_t>(row) * K;
+    const esimd::simd<float, kChunk> bv =
+        esimd::slm_block_load<bf16, kChunk>(kSlmBv + static_cast<uint32_t>((rb * kQtr + qtr) * kChunk * sizeof(bf16)));
+    const MhcMix &m = mix[row];
+    const uint32_t sbase = static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
+    const esimd::simd<float, kChunk> a0 = esimd::slm_block_load<bf16, kChunk>(sbase + 0u * kChunk * sizeof(bf16));
+    const esimd::simd<float, kChunk> a1 = esimd::slm_block_load<bf16, kChunk>(sbase + 1u * kChunk * sizeof(bf16));
+    const esimd::simd<float, kChunk> a2 = esimd::slm_block_load<bf16, kChunk>(sbase + 2u * kChunk * sizeof(bf16));
+    const esimd::simd<float, kChunk> a3 = esimd::slm_block_load<bf16, kChunk>(sbase + 3u * kChunk * sizeof(bf16));
+    const esimd::simd<float, kChunk> va = bv * m.post[st] + a0 * m.comb[st * kS + 0] + a1 * m.comb[st * kS + 1] +
+                                          a2 * m.comb[st * kS + 2] + a3 * m.comb[st * kS + 3];
+    esimd::simd<bf16, kChunk> rb_v = va;
+    esimd::block_store<bf16, kChunk>(res + rbase + static_cast<size_t>(st) * H + h0, rb_v);
+    esimd::slm_block_store<bf16, kChunk>(
+        kSlmPostHalf + static_cast<uint32_t>(((rb * kQtr + qtr) * kS + st) * kChunk * sizeof(bf16)), rb_v);
+    r_lo.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(0);
+    r_hi.template select<16, 1>(rb * 16) = rb_v.template select<16, 1>(16);
+    const esimd::simd<float, kChunk> rf = rb_v;
+    ss[rb] = esimd::reduce<float>(rf * rf, std::plus<>());
+  }
+  esimd::barrier();
+
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int rb = k * kS + st;
+    if (rb < live) {
+      const int row = rs + rb;
+      const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmPrevPre + static_cast<uint32_t>(row * 16));
+      const uint32_t sbase = kSlmPostHalf + static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
+      const esimd::simd<float, kChunk> v0 = esimd::slm_block_load<bf16, kChunk>(sbase + 0u * kChunk * sizeof(bf16));
+      const esimd::simd<float, kChunk> v1 = esimd::slm_block_load<bf16, kChunk>(sbase + 1u * kChunk * sizeof(bf16));
+      const esimd::simd<float, kChunk> v2 = esimd::slm_block_load<bf16, kChunk>(sbase + 2u * kChunk * sizeof(bf16));
+      const esimd::simd<float, kChunk> v3 = esimd::slm_block_load<bf16, kChunk>(sbase + 3u * kChunk * sizeof(bf16));
+      const esimd::simd<float, kChunk> mv = pv[0] * v0 + pv[1] * v1 + pv[2] * v2 + pv[3] * v3;
+      if constexpr (SMALL) kept[k] = mv;
+      esimd::slm_scalar_store<float>(kSlmSsRow + static_cast<uint32_t>((rb * kQtr + qtr) * 4),
+                                     esimd::reduce<float>(mv * mv, std::plus<>()));
+    }
+  }
+
+  esimd::simd<float, kSub * 16> c0(0.f), c1(0.f);
+  mhc_esimd::dpas_fn_dots<kSub, true>(fn_vnni, K, kcol, r_lo, r_hi, c0, c1);
+
+  esimd::barrier();
+  for (int rb = 0; rb < live; ++rb) {
+    esimd::simd<float, 32> my(0.f);
+    my.template select<16, 1>(0) = c0.template select<16, 1>(rb * 16);
+    my.template select<8, 1>(16) = c1.template select<8, 1>(rb * 16);
+    my[kMhcMixes] = ss[rb];
+    esimd::slm_block_store<float, 32>(static_cast<uint32_t>((lid * kSub + rb) * 32 * sizeof(float)), my);
+  }
+  esimd::barrier();
+
+  if (lid < live) {
+    esimd::simd<float, 32> sum = esimd::slm_block_load<float, 32>(static_cast<uint32_t>(lid * 32 * sizeof(float)));
+#pragma unroll
+    for (int i = 1; i < kWg; ++i)
+      sum += esimd::slm_block_load<float, 32>(static_cast<uint32_t>((i * kSub + lid) * 32 * sizeof(float)));
+    const size_t rpart = static_cast<size_t>(rs + lid) * static_cast<size_t>(KC) * kNP;
+    mhc_esimd::store_part25(part + rpart + static_cast<size_t>(kc) * kNP, sum, kPubPart);
+    float ss_r = 0.f;
+#pragma unroll
+    for (int q_i = 0; q_i < kQtr; ++q_i)
+      ss_r += esimd::slm_scalar_load<float>(kSlmSsRow + static_cast<uint32_t>((lid * kQtr + q_i) * 4));
+    esimd::block_store<float, 1>(ss_buf + static_cast<size_t>(rs + lid) * ss_stride + kc, esimd::simd<float, 1>(ss_r),
+                                 kPubPart);
+  }
+}
+
+template <int KC, bool SMALL>
+inline void finish_epilogue(int kc, int lid, int st, int rows, int H, int K, int h0, int iters, float eps, float neps,
+                            const float *base, const float *scale, const float *norm_w, const bf16 *res, bf16 *x,
+                            MhcMix *mix, float *part, const float *ss_buf, size_t ss_stride, uint32_t *count,
+                            uint64_t wait_cycles, uint32_t *error,
+                            const esimd::simd<float, kChunk> (&kept)[2]) SYCL_ESIMD_FUNCTION {
+  constexpr auto kRdPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                             esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
+  if (!mhc_esimd::coop_arrive_wait(lid, static_cast<uint32_t>(KC), count, kSlmFlag, wait_cycles)) {
+    if (lid == 0) error[0] = 1u;
+    return;
+  }
+
+  // Phase 2A: parallel Sinkhorn across WGs 0..rows-1 (rows <= 16 <= KC).
+  if (kc < rows) {
+    const size_t rpart = static_cast<size_t>(kc) * static_cast<size_t>(KC) * kNP;
+    const int kc0 = lid * KC / kWg;
+    const int kc1 = (lid + 1) * KC / kWg;
+    esimd::simd<float, 32> psum(0.f);
+    for (int i = kc0; i < kc1; ++i) psum += mhc_esimd::load_part25(part + rpart + static_cast<size_t>(i) * kNP, kRdPart);
+    esimd::slm_block_store<float, 32>(static_cast<uint32_t>(lid * 32 * sizeof(float)), psum);
+    esimd::barrier();
+    if (lid == 0) {
+      esimd::simd<float, 32> co = esimd::slm_block_load<float, 32>(0u);
+#pragma unroll
+      for (int i = 1; i < kWg; ++i) co += esimd::slm_block_load<float, 32>(static_cast<uint32_t>(i * 32 * sizeof(float)));
+      (void)mhc_esimd::finish_mix_row(co, K, iters, false, eps, neps, base, scale, mix, nullptr, kc);
+    }
+  }
+
+  // Phase 2B: all KC WGs normalize and store x in parallel (kept[] for rows<=8, L1-resident res for rows=9..16).
+  if (lid < rows) {
+    const float *rss = ss_buf + static_cast<size_t>(lid) * ss_stride;
+    float ss_tot = esimd::reduce<float>(esimd::block_load<float, 32>(rss, kRdPart), std::plus<>());
+    if constexpr (KC == 40) ss_tot += esimd::reduce<float>(esimd::block_load<float, 8>(rss + 32, kRdPart), std::plus<>());
+    const float xr = static_cast<float>(
+        esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0]);
+    esimd::slm_scalar_store<float>(kSlmSsRow + static_cast<uint32_t>(lid * 4), xr);
+  }
+  esimd::barrier();
+
+  const esimd::simd<float, kChunk> nw = esimd::block_load<float, kChunk>(norm_w + h0);
+  if constexpr (SMALL) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int rb = k * kS + st;
+      if (rb < rows) {
+        const float xr = esimd::slm_scalar_load<float>(kSlmSsRow + static_cast<uint32_t>(rb * 4));
+        esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(rb) * H + h0,
+                                         esimd::simd<bf16, kChunk>((kept[k] * xr) * nw));
+      }
+    }
+  } else {
+    for (int r = st; r < rows; r += kS) {
+      const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmPrevPre + static_cast<uint32_t>(r * 16));
+      const size_t rbase = static_cast<size_t>(r) * K + h0;
+      const esimd::simd<float, kChunk> v0 = esimd::block_load<bf16, kChunk>(res + rbase);
+      const esimd::simd<float, kChunk> v1 = esimd::block_load<bf16, kChunk>(res + rbase + H);
+      const esimd::simd<float, kChunk> v2 = esimd::block_load<bf16, kChunk>(res + rbase + 2 * H);
+      const esimd::simd<float, kChunk> v3 = esimd::block_load<bf16, kChunk>(res + rbase + 3 * H);
+      const esimd::simd<float, kChunk> mv = pv[0] * v0 + pv[1] * v1 + pv[2] * v2 + pv[3] * v3;
+      const float xr = esimd::slm_scalar_load<float>(kSlmSsRow + static_cast<uint32_t>(r * 4));
+      esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(r) * H + h0, esimd::simd<bf16, kChunk>((mv * xr) * nw));
+    }
+  }
+
+  mhc_esimd::coop_depart_reset(lid, static_cast<uint32_t>(KC), count);
+}
+}  // namespace mpk128
+
+// Fused 1-launch TP8 striped Hop-3 WaitAdd + intra-quad AG + mhc_post_pre cooperative MPK kernel (R=2..16).
+// Eliminates the separate mhc_post_pre launch and block_out global round-trip, overlaps DMA wait with res preload.
+template <int KC, bool I8, bool SMALL>
+sycl::event oct_dma_rs_ag_mhc_post_pre_mpk_launch(sycl::queue &q, const hop3::Plan &plan, const PairWire &wire,
+                                                  const float *local_in, const float *remote_in, bool local_is_lo,
+                                                  float *ss_scratch, bf16 *block_out, const hop3::MhcPostPreArgs &mhc,
+                                                  const bf16 *fn_vnni) {
+  static_assert(KC == 32 || KC == 40, "oct_dma_rs_ag_mhc_post_pre_mpk: KC must be 32 (H=4096) or 40 (H=5120)");
+  constexpr int N = mail::kMailMsgWords;
+  constexpr size_t kSsStride = 64u;
+  const OctDma &d = wire.quad.dma;
+  const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
+  const mail::QuadPeers qp = mail::intra_quad_peers(wire.quad);
+  const uint32_t *own_flag = d.flags[card];
+  uint32_t *peer_flag = d.flags[peer];
+  uint32_t *sent = d.sent;
+  uint32_t *error = wire.error;
+  const uint64_t wait_cycles = wire.wait_cycles;
+  const bool packed = plan.format == hop3::Format::bf16;
+  const int rows = plan.tokens();
+  const size_t stripes = static_cast<size_t>(plan.width() / N);
+  const uint32_t zero = static_cast<uint32_t>(plan.rows < 0);
+
+  const MhcShape s = mhc.shape;
+  const int H = s.hidden, K = s.width(), iters = s.sinkhorn;
+  const float eps = s.eps, neps = s.norm_eps;
+  const float *base = mhc.weights.base, *scale = mhc.weights.scale, *norm_w = mhc.norm_w;
+  bf16 *res = mhc.res, *x = mhc.x;
+  MhcMix *mix = mhc.mix;
+  const MhcMix *prev = mhc.prev;
+  float *part = mhc.scratch.part;
+  uint32_t *count = mhc.scratch.count;
+
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<OctDmaRsAgMhcPostPreMpkK<KC, I8, SMALL>>(
+        sycl::nd_range<1>(static_cast<size_t>(KC) * mpk128::kWg, mpk128::kWg),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<mpk128::kSlmTotal>();
+          const int kc = static_cast<int>(it.get_group(0));
+          const int lid = static_cast<int>(it.get_local_id(0));
+          const int st = lid >> 2, qtr = lid & 3;
+          const int col128 = kc * N;
+          const int h0 = col128 + qtr * mpk128::kChunk;
+          const size_t kcol = static_cast<size_t>(st) * H + h0;
+          const bool is_owner = (kc & 3) == qp.rank;
+          const int lane = kc >> 2;
+          const int live0 = rows < mpk128::kSub ? rows : mpk128::kSub;
+
+          auto load_prewarm_r0 = [&]() SYCL_ESIMD_FUNCTION {
+            if (lid < rows) {
+              esimd::simd<float, 4> pv(0.f);
+              if (prev) {
+#pragma unroll
+                for (int i = 0; i < mpk128::kS; ++i) pv[i] = prev[lid].pre[i];
+              } else {
+                pv[0] = 1.f;
+              }
+              esimd::slm_block_store<float, 4>(mpk128::kSlmPrevPre + static_cast<uint32_t>(lid * 16), pv);
+            }
+            for (int rb = 0; rb < live0; ++rb) {
+              const size_t rbase = static_cast<size_t>(rb) * K;
+              const esimd::simd<bf16, mpk128::kChunk> rold =
+                  esimd::block_load<bf16, mpk128::kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
+              esimd::slm_block_store<bf16, mpk128::kChunk>(
+                  static_cast<uint32_t>(((rb * mpk128::kQtr + qtr) * mpk128::kS + st) * mpk128::kChunk * sizeof(bf16)),
+                  rold);
+            }
+          };
+
+          if (is_owner) {
+            if (lid != 0) {
+              load_prewarm_r0();
+            } else {
+              bool prewarmed = false;
+              const bool ready = oct_notify_wait(sent + hop3::kSlice0EpochOff, sent + hop3::kSlice0ClaimOff,
+                                                 sent + hop3::kSlice0DoneOff, peer_flag, own_flag, wait_cycles,
+                                                 [&]() SYCL_ESIMD_FUNCTION {
+                                                   load_prewarm_r0();
+                                                   prewarmed = true;
+                                                 });
+              if (!ready) error[0] = 1u;
+              esimd::slm_scalar_store<uint32_t>(mpk128::kSlmFlag, ready);
+              if (ready && !prewarmed) load_prewarm_r0();
+            }
+          } else {
+            load_prewarm_r0();
+            if (lid == 0) esimd::slm_scalar_store<uint32_t>(mpk128::kSlmFlag, 1u);
+          }
+          esimd::barrier();
+          if (!esimd::slm_scalar_load<uint32_t>(mpk128::kSlmFlag)) return;
+
+          auto decode_stripe = [&]<bool Local>(const float *payload, int row, size_t at) SYCL_ESIMD_FUNCTION
+              -> esimd::simd<float, N> {
+            if constexpr (I8) {
+              const float sc = [&]() SYCL_ESIMD_FUNCTION -> float {
+                if constexpr (Local) {
+                  constexpr auto props = esimd::properties{esimd::alignment<4>};
+                  return static_cast<float>(esimd::block_load<float, 1>(plan.scales(payload) + row, props)[0]);
+                } else {
+                  constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                           esimd::cache_hint_L2<esimd::cache_hint::cached>,
+                                                           esimd::alignment<4>};
+                  return static_cast<float>(esimd::block_load<float, 1>(plan.scales(payload) + row, props)[0]);
+                }
+              }();
+              auto words = [&]() SYCL_ESIMD_FUNCTION -> esimd::simd<uint32_t, N / 4> {
+                if constexpr (Local) {
+                  constexpr auto props = esimd::properties{esimd::alignment<64>};
+                  return esimd::block_load<uint32_t, N / 4>(reinterpret_cast<const uint32_t *>(payload) + at / 4, props);
+                } else {
+                  constexpr auto props = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                                           esimd::cache_hint_L2<esimd::cache_hint::cached>,
+                                                           esimd::alignment<64>};
+                  return esimd::block_load<uint32_t, N / 4>(reinterpret_cast<const uint32_t *>(payload) + at / 4, props);
+                }
+              }();
+              const esimd::simd<float, N> codes = words.template bit_cast_view<int8_t>().read();
+              return mail::opaque<N>(codes * sc, zero);
+            } else {
+              if (packed) {
+                const auto words = [&]() SYCL_ESIMD_FUNCTION -> esimd::simd<uint32_t, N / 2> {
+                  if constexpr (Local) {
+                    constexpr auto props = esimd::properties{esimd::alignment<128>};
+                    return esimd::block_load<uint32_t, N / 2>(reinterpret_cast<const uint32_t *>(payload) + at / 2,
+                                                              props);
+                  } else {
+                    return esimd::block_load<uint32_t, N / 2>(reinterpret_cast<const uint32_t *>(payload) + at / 2,
+                                                              kPeerLd);
+                  }
+                }();
+                return mail::unpack_bf16<N>(words);
+              }
+              if constexpr (Local) {
+                constexpr auto props = esimd::properties{esimd::alignment<128>};
+                return esimd::block_load<float, N>(payload + at, props);
+              } else {
+                return esimd::block_load<float, N>(payload + at, kPeerLd);
+              }
+            }
+          };
+
+          esimd::simd<float, mpk128::kChunk> kept[2];
+#pragma unroll 1
+          for (int rs = 0; rs < rows; rs += mpk128::kSub) {
+            const int live = rows - rs < mpk128::kSub ? rows - rs : mpk128::kSub;
+            if (rs > 0) {
+              esimd::barrier();
+              for (int rb = 0; rb < live; ++rb) {
+                const size_t rbase = static_cast<size_t>(rs + rb) * K;
+                const esimd::simd<bf16, mpk128::kChunk> rold =
+                    esimd::block_load<bf16, mpk128::kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
+                esimd::slm_block_store<bf16, mpk128::kChunk>(
+                    static_cast<uint32_t>(((rb * mpk128::kQtr + qtr) * mpk128::kS + st) * mpk128::kChunk * sizeof(bf16)),
+                    rold);
+              }
+            }
+            if (lid < live) {
+              const int row = rs + lid;
+              esimd::simd<bf16, N> bv128;
+              if (is_owner) {
+                const size_t at = (static_cast<size_t>(row) * stripes + static_cast<size_t>(lane)) * N;
+                const esimd::simd<float, N> lv = decode_stripe.template operator()<true>(local_in, row, at);
+                const esimd::simd<float, N> rv = decode_stripe.template operator()<false>(remote_in, row, at);
+                bv128 = local_is_lo ? (lv + rv) : (rv + lv);
+                hop3::gather_send(plan, qp, at, bv128, block_out);
+              } else {
+                bv128 = hop3::gather_take_stripe_128(plan, qp, row, kc, wait_cycles, error, block_out);
+              }
+              esimd::slm_block_store<bf16, N>(mpk128::kSlmBv + static_cast<uint32_t>(lid * N * sizeof(bf16)), bv128);
+            }
+            esimd::barrier();
+            mpk128::finish_subblock<KC, SMALL>(kc, lid, st, qtr, rs, live, H, K, h0, kcol, res, fn_vnni, mix, part,
+                                               ss_scratch, kSsStride, kept);
+          }
+
+          mpk128::finish_epilogue<KC, SMALL>(kc, lid, st, rows, H, K, h0, iters, eps, neps, base, scale, norm_w, res, x,
+                                             mix, part, ss_scratch, kSsStride, count, wait_cycles, error, kept);
+        });
+  });
+}
+
+// Fused 1-launch TP4 intra-socket AllReduce + mhc_post_pre cooperative MPK kernel (R=1..16, H=4096/5120).
+// R=1 uses 64-col butterfly on lid=0..1 (80 threads, bit-exact with pair_reduce); R=2..16 runs 128-col striped_sum
+// in <=8-row sub-blocks (<=320 <= 512 concurrent P2P threads -> 0 deadlock, 2x less P2P traffic at R=13..16).
+template <int KC, bool B16, bool SMALL>
+sycl::event quad_reduce_mhc_post_pre_mpk_launch(sycl::queue &q, int rows, int n, const float *part_in,
+                                                const PairWire &wire, int parity, bf16 *block_out,
+                                                const hop3::MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+  static_assert(KC == 32 || KC == 40, "quad_reduce_mhc_post_pre_mpk: KC must be 32 (H=4096) or 40 (H=5120)");
+  constexpr int N = mail::kMailMsgWords;
+  constexpr size_t kSsStride = static_cast<size_t>(KC);
+  const mail::QuadPeers qp = mail::quad_peers(wire.quad);
+  const size_t hop_words = pair_hop_words(n);
+  const uint64_t wait_cycles = wire.wait_cycles;
+  uint32_t *error = wire.error;
+  const uint32_t zero = static_cast<uint32_t>(rows < 0);
+
+  const MhcShape s = mhc.shape;
+  const int H = s.hidden, K = s.width(), iters = s.sinkhorn;
+  const float eps = s.eps, neps = s.norm_eps;
+  const float *base = mhc.weights.base, *scale = mhc.weights.scale, *norm_w = mhc.norm_w;
+  bf16 *res = mhc.res, *x = mhc.x;
+  MhcMix *mix = mhc.mix;
+  const MhcMix *prev = mhc.prev;
+  float *part = mhc.scratch.part;
+  // rows < s.rows_cap guarantees row `rows` of sc.part holds KC * 25 >= 800 >= 16 * 40 floats for ss_x.
+  float *ss_buf = part + static_cast<size_t>(rows) * static_cast<size_t>(KC) * mpk128::kNP;
+  uint32_t *count = mhc.scratch.count;
+
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<QuadReduceMhcPostPreMpkK<KC, B16, SMALL>>(
+        sycl::nd_range<1>(static_cast<size_t>(KC) * mpk128::kWg, mpk128::kWg),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<mpk128::kSlmTotal>();
+          const int kc = static_cast<int>(it.get_group(0));
+          const int lid = static_cast<int>(it.get_local_id(0));
+          const int st = lid >> 2, qtr = lid & 3;
+          const int col128 = kc * N;
+          const int h0 = col128 + qtr * mpk128::kChunk;
+          const size_t kcol = static_cast<size_t>(st) * H + h0;
+
+          if (lid < rows) {
+            esimd::simd<float, 4> pv(0.f);
+            if (prev) {
+#pragma unroll
+              for (int i = 0; i < mpk128::kS; ++i) pv[i] = prev[lid].pre[i];
+            } else {
+              pv[0] = 1.f;
+            }
+            esimd::slm_block_store<float, 4>(mpk128::kSlmPrevPre + static_cast<uint32_t>(lid * 16), pv);
+          }
+
+          esimd::simd<float, mpk128::kChunk> kept[2];
+#pragma unroll 1
+          for (int rs = 0; rs < rows; rs += mpk128::kSub) {
+            const int live = rows - rs < mpk128::kSub ? rows - rs : mpk128::kSub;
+            if (rs > 0) esimd::barrier();
+            for (int rb = 0; rb < live; ++rb) {
+              const size_t rbase = static_cast<size_t>(rs + rb) * K;
+              const esimd::simd<bf16, mpk128::kChunk> rold =
+                  esimd::block_load<bf16, mpk128::kChunk>(res + rbase + static_cast<size_t>(st) * H + h0);
+              esimd::slm_block_store<bf16, mpk128::kChunk>(
+                  static_cast<uint32_t>(((rb * mpk128::kQtr + qtr) * mpk128::kS + st) * mpk128::kChunk * sizeof(bf16)),
+                  rold);
+            }
+            if (rows == 1) {
+              if (lid < 2) {
+                const int c0 = col128 + lid * 64;
+                const size_t at = pair_slot_at(parity, 0, H, c0);
+                esimd::simd<float, 64> acc = esimd::block_load<float, 64>(part_in + c0);
+                acc = mail::exchange_quad<B16, 64>(acc, qp, at, hop_words, wait_cycles, error);
+                const esimd::simd<bf16, 64> o = acc;
+                if (block_out != nullptr) o.copy_to(block_out + c0);
+                esimd::slm_block_store<bf16, 64>(mpk128::kSlmBv + static_cast<uint32_t>(lid * 64 * sizeof(bf16)), o);
+              }
+            } else if (lid < live) {
+              const int row = rs + lid;
+              const size_t at = pair_slot_at(parity, row, H, col128);
+              esimd::simd<float, N> acc = esimd::block_load<float, N>(part_in + static_cast<size_t>(row) * H + col128);
+              acc = mail::striped_sum<B16, true, N>(acc, qp, at, hop_words, wait_cycles, error, zero);
+              const esimd::simd<bf16, N> o = acc;
+              if (block_out != nullptr) o.copy_to(block_out + static_cast<size_t>(row) * H + col128);
+              esimd::slm_block_store<bf16, N>(mpk128::kSlmBv + static_cast<uint32_t>(lid * N * sizeof(bf16)), o);
+            }
+            esimd::barrier();
+            mpk128::finish_subblock<KC, SMALL>(kc, lid, st, qtr, rs, live, H, K, h0, kcol, res, fn_vnni, mix, part,
+                                               ss_buf, kSsStride, kept);
+          }
+
+          mpk128::finish_epilogue<KC, SMALL>(kc, lid, st, rows, H, K, h0, iters, eps, neps, base, scale, norm_w, res, x,
+                                             mix, part, ss_buf, kSsStride, count, wait_cycles, error, kept);
+        });
+  });
+}
+
+sycl::event reduce_quad_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire,
+                                     int parity, bf16 *block_out, const hop3::MhcPostPreArgs &mhc) {
+  check_quad(wire.quad, "pair_reduce_mhc_post_pre");
+  const int p = parity & 1;
+  const bool valid_mhc = mhc.res && mhc.x && mhc.mix && mhc.weights.fn && mhc.weights.base && mhc.weights.scale &&
+                         mhc.scratch.part && mhc.scratch.count && n == mhc.shape.hidden;
+  const bool can_fuse = valid_mhc && hop3::can_fuse_quad_decode_mhc_mpk(wire.quad.cards, rows, mhc.shape, mhc.norm_w) &&
+                        mhc_esimd::cache_enabled() && mhc_esimd::has_32_xe_cores(q);
+  const bf16 *fn_vnni = can_fuse ? mhc_esimd::cached_fn_vnni(q, mhc.shape.width(), mhc.weights.fn) : nullptr;
+  if (fn_vnni != nullptr) {
+    const bool b16 = wire.bf16 || hop3::policy().quad_bf16(n);
+    const bool small = rows <= mpk128::kSub;
+    auto launch = [&]<int KC, bool B16>() {
+      return small ? quad_reduce_mhc_post_pre_mpk_launch<KC, B16, true>(q, rows, n, part, wire, p, block_out, mhc, fn_vnni)
+                   : quad_reduce_mhc_post_pre_mpk_launch<KC, B16, false>(q, rows, n, part, wire, p, block_out, mhc, fn_vnni);
+    };
+    if (mhc.shape.hidden == 5120) return b16 ? launch.template operator()<40, true>() : launch.template operator()<40, false>();
+    return b16 ? launch.template operator()<32, true>() : launch.template operator()<32, false>();
+  }
+  pair_reduce(q, rows, n, part, &wire, p, block_out);
+  return mhc_post_pre(q, mhc.shape, rows, mhc.res, block_out, mhc.weights, mhc.scratch, mhc.norm_w, mhc.x, mhc.mix,
+                      mhc.prev)
+      .done;
+}
+
 // Per-(ze_context, ze_device) dedicated Level Zero hardware Copy Engine queue (matches Fabric::copy(c) ordinal).
 // Immortal cache avoids destroying command lists after Fabric destroys ze_context at process exit.
 namespace {
@@ -2040,6 +2508,29 @@ void hop3::check_dma(sycl::queue &q, const WireQuad &quad) {
   if (card >= 4) bind_socket_one(d.flags[card]);
 }
 
+bool hop3::wide_rs_i8_enabled(sycl::queue &q) { return mhc_esimd::has_32_xe_cores(q); }
+
+sycl::event hop3::copy_add_rs_ag_mhc_post_pre_mpk(sycl::queue &q, const Plan &plan, const PairWire &wire, float *send,
+                                                  float *ss_scratch, bf16 *block_out, const MhcPostPreArgs &mhc,
+                                                  const bf16 *fn_vnni) {
+  const OctDma &d = wire.quad.dma;
+  const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
+  const bool local_is_lo = wire.quad.card < 4;
+  const bool i8 = plan.format == Format::i8;
+  const bool small = plan.tokens() <= mpk128::kSub;
+  // The peer's VRAM address goes exclusively to the copy engine.
+  q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
+  const float *recv_own = plan.receive(d.buf[card]);
+  auto launch = [&]<int KC, bool I8>() {
+    return small ? oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, I8, true>(q, plan, wire, send, recv_own, local_is_lo,
+                                                                       ss_scratch, block_out, mhc, fn_vnni)
+                 : oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, I8, false>(q, plan, wire, send, recv_own, local_is_lo,
+                                                                        ss_scratch, block_out, mhc, fn_vnni);
+  };
+  if (mhc.shape.hidden == 5120) return i8 ? launch.template operator()<40, true>() : launch.template operator()<40, false>();
+  return i8 ? launch.template operator()<32, true>() : launch.template operator()<32, false>();
+}
+
 sycl::event hop3::copy_add(sycl::queue &q, const Plan &plan, const PairWire &wire, float *send, bf16 *out,
                            bool force_split_ag) {
   const OctDma &d = wire.quad.dma;
@@ -2120,7 +2611,7 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
   const mail::QuadPeers qp = mail::intra_quad_peers(wire.quad);
   const bool i8 = plan.format == Format::i8;
   float *dst_buf = i8 ? qout : send;
-  const int ic = mail::quad_cols(rows, n, false);
+  const int ic = (rows == 1 && n == 5120) ? mail::kMailMsgWords : mail::quad_cols(rows, n, false);
   if (ic == 256) xenithium::kernels::oct_intra_quad<256>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
   else if (ic == 128) xenithium::kernels::oct_intra_quad<128>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
   else xenithium::kernels::oct_intra_quad<kCols>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
@@ -2132,8 +2623,13 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
 }
 
 bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int rows, const float *norm_w) {
-  if (!wire || wire->owner.on() || wire->i8 || wire->bf16 || !wire->quad.on()) return false;
-  if (wire->quad.cards != kWireOctMax || !wire->quad.dma.on() || s.hidden > wire->quad.dma.n_max) return false;
+  if (!wire || wire->owner.on() || wire->i8 || !wire->quad.on()) return false;
+  if (wire->quad.cards == kWireCardsMax) {
+    if (!wire->inbox || !wire->quad.complete()) return false;
+    return hop3::can_fuse_quad_decode_mhc_mpk(wire->quad.cards, rows, s, norm_w) && mhc_esimd::cache_enabled();
+  }
+  if (wire->bf16 || wire->quad.cards != kWireOctMax || !wire->quad.dma.on() || s.hidden > wire->quad.dma.n_max)
+    return false;
   const OctDma &d = wire->quad.dma;
   const int token_width = d.token_width ? d.token_width : s.hidden;
   if (token_width != s.hidden) return false;
@@ -2145,8 +2641,15 @@ bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int
     const hop3::Plan plan{rows, d.n_max, d.n_max, 0, pol.format(tokens), token_width, true, tokens};
     return hop3::can_fuse_striped_mhc_post_pre(plan, s) && mhc_esimd::cache_enabled();
   }
-  if (!norm_w || rows < 1 || rows > 8 || rows > s.rows_cap) return false;
-  if (pol.rs && hop3::use_stripes(rows, s.hidden, token_width)) return false;
+  if (!norm_w || rows < 1 || rows > s.rows_cap) return false;
+  if (pol.rs && hop3::use_stripes(rows, s.hidden, token_width)) {
+    // Attention PairWire sets wire->inbox; MoE temporary make_moe_pw leaves inbox null because
+    // moe_decode runs striped oct_intra_quad directly without deferring into quad.dma.hold.
+    if (!wire->inbox || rows < 2 || rows > hop3::kWideRsMaxTokens) return false;
+    const hop3::Plan plan{rows, s.hidden, d.n_max, 0, pol.format(rows), token_width, true, rows};
+    return hop3::can_fuse_striped_decode_mhc_mpk(plan, s, norm_w) && mhc_esimd::cache_enabled();
+  }
+  if (rows > 8) return false;
   const hop3::Plan plan{rows, s.hidden, d.n_max, 0, pol.format(rows), token_width, false};
   return hop3::can_fuse_mhc_post_pre(plan, s, rows) && mhc_esimd::cache_enabled();
 }
@@ -2156,6 +2659,7 @@ sycl::event pair_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const floa
                                      const MhcScratch &sc, const float *norm_w, bf16 *x, MhcMix *mix,
                                      const MhcMix *prev) {
   const hop3::MhcPostPreArgs mhc{s, res, w, sc, norm_w, x, mix, prev};
+  if (wire.quad.cards == kWireCardsMax) return reduce_quad_mhc_post_pre(q, rows, n, part, wire, parity, block_out, mhc);
   return hop3::reduce_oct_dma_mhc_post_pre(q, rows, n, part, wire, parity, block_out, mhc);
 }
 
@@ -2181,7 +2685,7 @@ sycl::event reduce_oct_dma(sycl::queue &q, int rows, int n, const float *part, c
   const mail::QuadPeers qp = mail::intra_quad_peers(wire.quad);
   const bool i8 = plan.format == hop3::Format::i8;
   float *dst_buf = i8 ? qout : send;
-  const int ic = mail::quad_cols(rows, n, false);
+  const int ic = (rows == 1 && n == 5120) ? mail::kMailMsgWords : mail::quad_cols(rows, n, false);
   if (ic == 256) oct_intra_quad<256>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
   else if (ic == 128) oct_intra_quad<128>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);
   else oct_intra_quad<kCols>(q, plan, part, qp, wire.wait_cycles, wire.error, dst_buf, d.sent);

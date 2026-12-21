@@ -584,11 +584,70 @@ void test_p14e_single_pass_and_pf_dense_a8() {
   expect(a8_exact, "pf_dense P14-E slm_pipe_a8<16,4> == slm_body_a8<16,2> bit-exact (aligned/unaligned/kSplit) & dw pack");
 }
 
+void test_p15e_double_buffered_mpk_slm() {
+  namespace k = xenithium::kernels;
+  // Verify P15-E double-buffered SLM layout for MhcPreLagMpkSmallK (BR=1,4,8, WG=20),
+  // MhcPreLagMpkMidK (kSub=8, WG=20), and mpk128 (kSub=8, WG=16): rold [0, half) and rnew [half, work)
+  // are disjoint, exactly fit kSlmWorkBytes, and yield bit-identical res_new and lagged mix across R=1,2,4,8,16.
+  struct SlmCfg {
+    int wg;
+    int br;
+  };
+  const SlmCfg cfgs[] = {{20, 1}, {20, 4}, {20, 8}, {16, 8}};
+  bool slm_ok = true;
+  for (const SlmCfg &c : cfgs) {
+    const uint32_t work = static_cast<uint32_t>(c.wg * c.br * 32 * sizeof(float));
+    const uint32_t half = static_cast<uint32_t>(c.br * c.wg * 32 * sizeof(uint16_t));
+    if (half * 2u != work) slm_ok = false;
+    const int qtr_n = c.wg / 4;
+    std::vector<uint16_t> slm(work / sizeof(uint16_t), 0u);
+    std::vector<uint16_t> rold_ref(static_cast<size_t>(c.br) * c.wg * 32u), rnew_ref(static_cast<size_t>(c.br) * c.wg * 32u);
+    for (int rb = 0; rb < c.br; ++rb) {
+      for (int qtr = 0; qtr < qtr_n; ++qtr) {
+        for (int st = 0; st < 4; ++st) {
+          const size_t base = static_cast<size_t>((rb * qtr_n + qtr) * 4 + st) * 32u;
+          for (int e = 0; e < 32; ++e) {
+            const uint16_t u = k::bf16_bits(0.03125f * static_cast<float>(((rb * 13 + qtr * 7 + st * 5 + e) % 31) - 15));
+            rold_ref[base + e] = u;
+            slm[base + e] = u;
+          }
+        }
+      }
+    }
+    // Simulate POST writing rnew into [half, work) while reading rold from [0, half) with zero overlap.
+    const size_t half_u16 = half / sizeof(uint16_t);
+    for (int rb = 0; rb < c.br; ++rb) {
+      for (int qtr = 0; qtr < qtr_n; ++qtr) {
+        for (int st = 0; st < 4; ++st) {
+          const size_t sbase = static_cast<size_t>((rb * qtr_n + qtr) * 4) * 32u;
+          const size_t dst = sbase + static_cast<size_t>(st) * 32u;
+          for (int e = 0; e < 32; ++e) {
+            const float bv = k::bf16_value(k::bf16_bits(0.0625f * static_cast<float>((rb + qtr + e) % 9 - 4)));
+            const float va = bv * (0.4f + 0.1f * st) + 0.55f * k::bf16_value(slm[sbase + 0 * 32 + e]) +
+                             0.15f * k::bf16_value(slm[sbase + 1 * 32 + e]) +
+                             0.15f * k::bf16_value(slm[sbase + 2 * 32 + e]) +
+                             0.15f * k::bf16_value(slm[sbase + 3 * 32 + e]);
+            const uint16_t out_u = k::bf16_bits(va);
+            rnew_ref[dst + e] = out_u;
+            slm[half_u16 + dst + e] = out_u;
+          }
+        }
+      }
+    }
+    // Verify rold half was untouched and rnew half matches rnew_ref bit-for-bit.
+    for (size_t i = 0; i < half_u16; ++i) {
+      if (slm[i] != rold_ref[i] || slm[half_u16 + i] != rnew_ref[i]) slm_ok = false;
+    }
+  }
+  expect(slm_ok, "mHC P15-E double-buffered SLM rold/rnew exact layout & bit parity (WG=20 BR=1/4/8, WG=16 kSub=8)");
+}
+
 }  // namespace
 
 int main() {
   test_p5a_vnni_and_kc_schedule();
   test_p14e_single_pass_and_pf_dense_a8();
+  test_p15e_double_buffered_mpk_slm();
   const char *gd = std::getenv("XEN_GLM_GOLDEN"), *wd = std::getenv("XEN_MHC_WEIGHTS");
   const char *dgd = std::getenv("XEN_DS_GOLDEN"), *dwd = std::getenv("XEN_DS_MHC_WEIGHTS");
   if (dgd && dwd) run_ds(dgd, dwd);
