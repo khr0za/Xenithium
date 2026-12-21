@@ -19,7 +19,9 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
+#include "xenithium/kernels/residual/mhc.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -799,6 +801,296 @@ static void test_owner(const xenithium::l0::Loader &loader) {
   }
 }
 
+// Fused multi-card pair_reduce_mhc_post_pre hardware gate (4 cards TP4 and 8 cards TP8, XEN_MHC_CACHE=1 VNNI weights):
+// covers R=1, 4, 8, 9, 12, 16, 24, 32 at H=5120 (KC=40) and R=8, 12, 16, 32 at H=4096 (KC=32), exercising
+// OctDmaRsAgMhcPostPreMpkK (SMALL and WIDE), OctCeAgMhcPostPreMpkK (CE decode), and QuadReduceMhcPostPreMpkK, with
+// both prev=null and prev=mix aliasing, against unfused pair_reduce and fp64 host mhc_post_ref + mhc_pre_ref.
+static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
+  constexpr int kCMax = 8, kNMax = 5120, kRowsCap = 64, kCalls = 2;
+  std::vector<size_t> ranks(static_cast<size_t>(nc));
+  std::iota(ranks.begin(), ranks.end(), size_t(0));
+  xenithium::Fabric f(loader, ranks, false);
+  k::mhc_cache_set(true);
+
+  struct BoundCmp {
+    double scaled = 0, lim = 1.0 / 256.0;
+    size_t off = 0, n = 0;
+    void add_row(const uint16_t *dev, const float *ref, int len) {
+      double ss = 0;
+      for (int i = 0; i < len; ++i) ss += static_cast<double>(ref[i]) * ref[i];
+      const double rms = std::sqrt(ss / len);
+      for (int i = 0; i < len; ++i) {
+        const float d = k::bf16_value(dev[i]);
+        ++n;
+        off += dev[i] != k::bf16_bits(ref[i]);
+        scaled = std::max(scaled, std::fabs(d - ref[i]) / std::max({std::fabs(static_cast<double>(ref[i])), rms, 1e-30}));
+      }
+    }
+    bool ok() const { return scaled <= lim && off * 100 <= n; }
+    std::string text() const {
+      char b[128];
+      std::snprintf(b, sizeof b, "worst %.2e, %zu/%zu off", scaled, off, n);
+      return b;
+    }
+  };
+
+  std::vector<void *> mem;
+  std::vector<ze_ipc_mem_handle_t> intra_ipc;
+  float *part[kCMax]{}, *base_d[kCMax]{}, *scale_d[kCMax]{}, *norm_d[kCMax]{};
+  bf16 *out[kCMax]{}, *out_ref[kCMax]{}, *res_d[kCMax]{}, *x_d[kCMax]{};
+  bf16 *fn_d[2][kCMax]{};
+  k::MhcMix *mix_d[kCMax]{};
+  k::MhcScratch sc[kCMax]{};
+  uint32_t *err[kCMax]{};
+  k::WireQuad wq{};
+  wq.cards = nc;
+  std::array<float *, k::kWireOctMax> dma_hold{};
+  std::array<uint32_t *, k::kWireOctMax> dma_sent{};
+
+  k::MhcShape s_max;
+  s_max.hidden = kNMax;
+  s_max.rows_cap = kRowsCap;
+  const size_t inbox_bytes = k::pair_wire_words(kNMax, nc) * sizeof(uint32_t);
+  const size_t dma_buf_bytes = k::oct_dma_buf_elems(kNMax) * sizeof(float);
+  const size_t dma_hold_bytes = 2ull * static_cast<size_t>(k::kPairRows) * static_cast<size_t>(kNMax) * sizeof(float);
+
+  for (int c = 0; c < nc; ++c) {
+    auto &q = f.compute(static_cast<size_t>(c));
+    auto dalloc = [&](size_t bytes, bool zero = false) {
+      void *p = f.alloc(static_cast<size_t>(c), std::max<size_t>(64, bytes));
+      mem.push_back(p);
+      if (zero) q.memset(p, 0, std::max<size_t>(64, bytes));
+      return p;
+    };
+    part[c] = static_cast<float *>(dalloc(static_cast<size_t>(kRowsCap) * kNMax * sizeof(float)));
+    out[c] = static_cast<bf16 *>(dalloc(static_cast<size_t>(kRowsCap) * kNMax * sizeof(bf16)));
+    out_ref[c] = static_cast<bf16 *>(dalloc(static_cast<size_t>(kRowsCap) * kNMax * sizeof(bf16)));
+    res_d[c] = static_cast<bf16 *>(dalloc(static_cast<size_t>(kRowsCap) * 4u * kNMax * sizeof(bf16)));
+    x_d[c] = static_cast<bf16 *>(dalloc(static_cast<size_t>(kRowsCap) * kNMax * sizeof(bf16)));
+    mix_d[c] = static_cast<k::MhcMix *>(dalloc(static_cast<size_t>(kRowsCap) * sizeof(k::MhcMix)));
+    fn_d[0][c] = static_cast<bf16 *>(dalloc(static_cast<size_t>(k::kMhcMixes) * 4u * 5120u * sizeof(bf16)));
+    fn_d[1][c] = static_cast<bf16 *>(dalloc(static_cast<size_t>(k::kMhcMixes) * 4u * 4096u * sizeof(bf16)));
+    base_d[c] = static_cast<float *>(dalloc(static_cast<size_t>(k::kMhcMixes) * sizeof(float)));
+    scale_d[c] = static_cast<float *>(dalloc(4u * sizeof(float)));
+    norm_d[c] = static_cast<float *>(dalloc(static_cast<size_t>(kNMax) * sizeof(float)));
+    sc[c].part = static_cast<float *>(dalloc(k::mhc_part_floats(s_max) * sizeof(float)));
+    sc[c].count = static_cast<uint32_t *>(dalloc(k::mhc_count_words(s_max) * sizeof(uint32_t), true));
+    err[c] = static_cast<uint32_t *>(dalloc(4096, true));
+    if (nc == 4) {
+      wq.inbox[static_cast<size_t>(c)] = static_cast<uint32_t *>(f.alloc_mailbox(static_cast<size_t>(c), inbox_bytes, false));
+      mem.push_back(wq.inbox[static_cast<size_t>(c)]);
+    } else {
+      void *ib = f.alloc(static_cast<size_t>(c), inbox_bytes);
+      mem.push_back(ib);
+      const int sock = (c / 4) * 4;
+      for (int o = sock; o < sock + 4; ++o) {
+        if (o == c) continue;
+        if (zeContextMakeMemoryResident(f.ze_context(), f.ze_device(static_cast<size_t>(o)), ib, inbox_bytes) !=
+            ZE_RESULT_SUCCESS)
+          throw std::runtime_error("test_mhc_mpk: zeContextMakeMemoryResident failed");
+      }
+      ze_ipc_mem_handle_t h{};
+      if (zeMemGetIpcHandle(f.ze_context(), ib, &h) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_mhc_mpk: zeMemGetIpcHandle failed");
+      intra_ipc.push_back(h);
+      wq.inbox[static_cast<size_t>(c)] = static_cast<uint32_t *>(ib);
+      wq.dma.buf[static_cast<size_t>(c)] = static_cast<float *>(dalloc(dma_buf_bytes, true));
+      void *fl = f.alloc_host(static_cast<size_t>(c), k::kOctDmaFlagBytes);
+      mem.push_back(fl);
+      std::memset(fl, 0, k::kOctDmaFlagBytes);
+      wq.dma.flags[static_cast<size_t>(c)] = static_cast<uint32_t *>(fl);
+      dma_hold[static_cast<size_t>(c)] = static_cast<float *>(dalloc(dma_hold_bytes, true));
+      dma_sent[static_cast<size_t>(c)] = static_cast<uint32_t *>(dalloc(k::kOctDmaFlagBytes, true));
+    }
+    q.wait();
+  }
+  if (nc == 8) {
+    for (int c = 0; c < nc; ++c) {
+      const int p = c ^ 4;
+      void *tmp = f.alloc(static_cast<size_t>(c), 64);
+      auto &q = f.compute(static_cast<size_t>(c));
+      q.memcpy(tmp, wq.dma.buf[static_cast<size_t>(p)], 64).wait();
+      q.memcpy(wq.dma.buf[static_cast<size_t>(p)], tmp, 64).wait();
+      f.release(tmp);
+    }
+  }
+
+  std::mt19937 rng(nc == 8 ? 818u : 418u);
+  std::normal_distribution<float> n01(0.f, 1.f);
+  std::uniform_real_distribution<float> u(0.2f, 2.5f);
+  int parity = 0;
+
+  const int h_list[2] = {5120, 4096};
+  for (int hi = 0; hi < 2; ++hi) {
+    const int H = h_list[hi];
+    const int K = 4 * H;
+    for (int c = 0; c < nc; ++c)
+      k::pair_wire_init(f.compute(static_cast<size_t>(c)), kNMax, wq.inbox[static_cast<size_t>(c)], nc).wait();
+
+    std::vector<uint16_t> fn_h(static_cast<size_t>(k::kMhcMixes) * K);
+    std::vector<float> fn_f(fn_h.size());
+    for (size_t i = 0; i < fn_h.size(); ++i) fn_f[i] = k::bf16_value(fn_h[i] = k::bf16_bits(n01(rng) * 0.03f));
+    std::vector<float> base_h(k::kMhcMixes), scale_h = {0.06f, 0.045f, 0.09f}, nw_h(static_cast<size_t>(H));
+    for (auto &b : base_h) b = n01(rng);
+    for (auto &w : nw_h) w = 1.f + 0.2f * n01(rng);
+    for (int c = 0; c < nc; ++c) {
+      auto &q = f.compute(static_cast<size_t>(c));
+      q.memcpy(fn_d[hi][c], fn_h.data(), fn_h.size() * sizeof(uint16_t));
+      q.memcpy(base_d[c], base_h.data(), base_h.size() * sizeof(float));
+      q.memcpy(scale_d[c], scale_h.data(), scale_h.size() * sizeof(float));
+      q.memcpy(norm_d[c], nw_h.data(), nw_h.size() * sizeof(float));
+      q.wait();
+    }
+
+    k::MhcShape s;
+    s.hidden = H;
+    s.rows_cap = kRowsCap;
+    s.eps = 1e-6f;
+    s.norm_eps = 1e-20f;
+    s.lag_pre = true;
+
+    const std::vector<int> row_cases =
+        (H == 5120) ? std::vector<int>{1, 4, 8, 9, 12, 16, 24, 32} : std::vector<int>{8, 12, 16, 32};
+    for (const int rows : row_cases) {
+      auto wire_of = [&](int c) {
+        k::PairWire w;
+        w.error = err[c];
+        w.wait_cycles = 2800000000ull;
+        w.quad = wq;
+        w.quad.card = c;
+        if (nc == 8) {
+          w.quad.dma.n_max = H;
+          w.quad.dma.hold = dma_hold[static_cast<size_t>(c)];
+          w.quad.dma.sent = dma_sent[static_cast<size_t>(c)];
+        }
+        return w;
+      };
+      const k::PairWire w0 = wire_of(0);
+      const bool supported = k::oct_dma_mhc_post_pre_supported(&w0, s, rows, norm_d[0]);
+
+      size_t blk_diff = 0, card_diff = 0, count_nz = 0;
+      double dp = 0, dc = 0;
+      BoundCmp cres, cx;
+      for (int call = 0; call < kCalls; ++call) {
+        std::vector<float> h_part[kCMax];
+        for (int c = 0; c < nc; ++c) {
+          h_part[c].resize(static_cast<size_t>(rows) * H);
+          for (auto &v : h_part[c]) v = n01(rng) * (0.5f * (call + 1));
+          f.compute(static_cast<size_t>(c)).memcpy(part[c], h_part[c].data(), h_part[c].size() * sizeof(float)).wait();
+        }
+        std::vector<uint16_t> h_res(static_cast<size_t>(rows) * K);
+        std::vector<float> h_resf(h_res.size());
+        for (int r = 0; r < rows; ++r)
+          for (int st = 0; st < 4; ++st) {
+            const float a = u(rng);
+            for (int col = 0; col < H; ++col) {
+              const size_t idx = (static_cast<size_t>(r) * 4u + static_cast<size_t>(st)) * H + col;
+              h_resf[idx] = k::bf16_value(h_res[idx] = k::bf16_bits(n01(rng) * a));
+            }
+          }
+        std::vector<float> dummy_x(static_cast<size_t>(rows) * H);
+        std::vector<k::MhcMix> h_mix0(static_cast<size_t>(rows));
+        k::mhc_pre_ref(s, rows, h_resf.data(), fn_f.data(), base_h.data(), scale_h.data(), nw_h.data(), dummy_x.data(),
+                       h_mix0.data());
+
+        // Reference unfused pair_reduce for bit-exact block_out check.
+        for (int c = 0; c < nc; ++c) {
+          const k::PairWire w = wire_of(c);
+          k::pair_reduce(f.compute(static_cast<size_t>(c)), rows, H, part[c], &w, parity, out_ref[c]);
+        }
+        parity ^= 1;
+        std::vector<uint16_t> ref_blk(static_cast<size_t>(rows) * H);
+        for (int c = 0; c < nc; ++c) f.compute(static_cast<size_t>(c)).wait_and_throw();
+        f.compute(0).memcpy(ref_blk.data(), out_ref[0], ref_blk.size() * sizeof(uint16_t)).wait();
+
+        for (int c = 0; c < nc; ++c) {
+          auto &q = f.compute(static_cast<size_t>(c));
+          q.memcpy(res_d[c], h_res.data(), h_res.size() * sizeof(uint16_t));
+          q.memcpy(mix_d[c], h_mix0.data(), h_mix0.size() * sizeof(k::MhcMix));
+          q.wait();
+        }
+        for (int c = 0; c < nc; ++c) {
+          const k::PairWire w = wire_of(c);
+          const k::MhcWeights mw{fn_d[hi][c], base_d[c], scale_d[c]};
+          const k::MhcMix *prev_ptr = (call == 0) ? nullptr : mix_d[c];
+          k::pair_reduce_mhc_post_pre(f.compute(static_cast<size_t>(c)), rows, H, part[c], w, parity, out[c], s,
+                                      res_d[c], mw, sc[c], norm_d[c], x_d[c], mix_d[c], prev_ptr);
+        }
+        parity ^= 1;
+
+        std::vector<uint16_t> got_blk[kCMax], got_res[kCMax], got_x[kCMax];
+        std::vector<k::MhcMix> got_mix[kCMax];
+        for (int c = 0; c < nc; ++c) {
+          auto &q = f.compute(static_cast<size_t>(c));
+          q.wait_and_throw();
+          got_blk[c].resize(static_cast<size_t>(rows) * H);
+          got_res[c].resize(static_cast<size_t>(rows) * K);
+          got_x[c].resize(static_cast<size_t>(rows) * H);
+          got_mix[c].resize(static_cast<size_t>(rows));
+          q.memcpy(got_blk[c].data(), out[c], got_blk[c].size() * sizeof(uint16_t));
+          q.memcpy(got_res[c].data(), res_d[c], got_res[c].size() * sizeof(uint16_t));
+          q.memcpy(got_x[c].data(), x_d[c], got_x[c].size() * sizeof(uint16_t));
+          q.memcpy(got_mix[c].data(), mix_d[c], got_mix[c].size() * sizeof(k::MhcMix));
+          q.wait();
+        }
+        std::vector<uint32_t> cnt(static_cast<size_t>(kRowsCap), 0u);
+        f.compute(0).memcpy(cnt.data(), sc[0].count, cnt.size() * sizeof(uint32_t)).wait();
+        for (uint32_t v : cnt) count_nz += (v != 0u);
+
+        for (size_t i = 0; i < ref_blk.size(); ++i) blk_diff += (got_blk[0][i] != ref_blk[i]);
+        for (int c = 1; c < nc; ++c) {
+          if (got_blk[c] != got_blk[0]) ++card_diff;
+          if (got_res[c] != got_res[0]) ++card_diff;
+          if (got_x[c] != got_x[0]) ++card_diff;
+          if (std::memcmp(got_mix[c].data(), got_mix[0].data(), got_mix[0].size() * sizeof(k::MhcMix)) != 0)
+            ++card_diff;
+        }
+
+        std::vector<float> blkf(ref_blk.size());
+        for (size_t i = 0; i < ref_blk.size(); ++i) blkf[i] = k::bf16_value(got_blk[0][i]);
+        std::vector<float> after = h_resf;
+        k::mhc_post_ref(s, rows, after.data(), blkf.data(), h_mix0.data());
+        for (int r = 0; r < rows * 4; ++r)
+          cres.add_row(got_res[0].data() + static_cast<size_t>(r) * H, after.data() + static_cast<size_t>(r) * H, H);
+        std::vector<float> after_bf16(after.size());
+        for (size_t i = 0; i < after.size(); ++i) after_bf16[i] = k::bf16_value(k::bf16_bits(after[i]));
+        std::vector<float> ref_x(static_cast<size_t>(rows) * H);
+        std::vector<k::MhcMix> ref_mix(static_cast<size_t>(rows));
+        k::mhc_pre_ref(s, rows, after_bf16.data(), fn_f.data(), base_h.data(), scale_h.data(), nw_h.data(),
+                       ref_x.data(), ref_mix.data(), nullptr, call == 0 ? nullptr : h_mix0.data());
+        for (int r = 0; r < rows; ++r) {
+          cx.add_row(got_x[0].data() + static_cast<size_t>(r) * H, ref_x.data() + static_cast<size_t>(r) * H, H);
+          for (int i = 0; i < 4; ++i) {
+            dp = std::max(dp, static_cast<double>(std::fabs(got_mix[0][r].post[i] - ref_mix[r].post[i])));
+            dp = std::max(dp, static_cast<double>(std::fabs(got_mix[0][r].pre[i] - ref_mix[r].pre[i])));
+            for (int j = 0; j < 4; ++j)
+              dc = std::max(dc, static_cast<double>(std::fabs(got_mix[0][r].comb[i * 4 + j] - ref_mix[r].comb[i * 4 + j])));
+          }
+        }
+      }
+      uint32_t e = 0;
+      for (int c = 0; c < nc; ++c) {
+        uint32_t x = 0;
+        f.compute(static_cast<size_t>(c)).memcpy(&x, err[c], sizeof(uint32_t)).wait();
+        f.compute(static_cast<size_t>(c)).memset(err[c], 0, sizeof(uint32_t)).wait();
+        e |= x;
+      }
+      char msg[320];
+      std::snprintf(msg, sizeof msg,
+                    "pair_reduce_mhc_post_pre %d cards, H=%d, rows=%d (%s), %d calls: sup=%d blk=%zu cards=%zu cnt=%zu dp=%.2e dc=%.2e res(%s) x(%s)%s",
+                    nc, H, rows, rows <= 8 ? "SMALL" : "WIDE", kCalls, supported ? 1 : 0, blk_diff, card_diff, count_nz,
+                    dp, dc, cres.text().c_str(), cx.text().c_str(), e ? " TIMEOUT" : "");
+      expect(supported && blk_diff == 0 && card_diff == 0 && count_nz == 0 && dp <= 1e-5 && dc <= 1e-5 && cres.ok() &&
+                 cx.ok() && e == 0,
+             msg);
+    }
+  }
+
+  f.drain();
+  for (const auto &h : intra_ipc) (void)zeMemPutIpcHandle(f.ze_context(), h);
+  for (void *p : mem) f.release(p);
+}
+
 int main() {
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric f(loader, {0, 1}, false);
@@ -916,7 +1208,10 @@ int main() {
   test_pair_sum_norm(loader, 2);
   if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_pair_sum_norm(loader, 4), test_owner(loader);
   if (loader.size() >= 4) test_quad_split(loader, true);
-  else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
+  if (loader.size() >= 4) test_mhc_mpk(loader, 4);
+  if (loader.size() >= 8) test_mhc_mpk(loader, 8);
+  else std::printf("[SKIP] eight-card pair_reduce_mhc_post_pre: %zu card(s) visible\n", loader.size());
+  if (loader.size() < 4) std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;
 }
