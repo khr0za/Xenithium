@@ -1301,7 +1301,8 @@ void Model::setup_moe_cpu() {
     cs.resolve = &resolve_cold;
     cs.resolve_ctx = experts_.get();
     if (experts_->needs_pin()) cs.pin = &pin_cold, cs.unpin = &unpin_cold;  // moving cache (LRU or live exchange)
-    else if (!experts_->direct() && batch_prefetch) cs.advise = &advise_cold, cs.advise_ctx = experts_.get();
+    else if (batch_prefetch) cs.advise = experts_->full() ? &common::IqExpertStore::advise_resident : &advise_cold,
+                             cs.advise_ctx = experts_->full() ? experts_->cold_advice_context(c) : experts_.get();
     cs.act_clamp = sets_->moe.shape.act_clamp;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
@@ -1431,7 +1432,7 @@ int Model::verify_rows_cap(int width) const {
 void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot) {
   const int max_rps = draft_depth()
                           ? std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
-                                     tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0)
+                                     tree_enabled() ? spark::markov_tree_max_nodes : 0)
                           : std::min(step_cap_, 32);
   if (slots.empty() || slots.size() > size_t(slots_) || rows_per_slot < 1 ||
       rows_per_slot > max_rps || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
@@ -1462,7 +1463,7 @@ void Model::verify_window(const BatchWindow &win) {
       const int rps = win.segments[0].rows;
       const int max_rps = draft_depth()
                               ? std::max(1 + draft_depth() + (tree_enabled() ? 2 : 0),
-                                         tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0)
+                                         tree_enabled() ? spark::markov_tree_max_nodes : 0)
                               : std::min(step_cap_, 32);
       if (rps <= max_rps && win.active_rows <= verify_rows_cap(rps)) {
         std::vector<int> slots;
@@ -2369,7 +2370,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
   const bool can_fuse_moe_mhc =
       fuse_hop3_mhc && H == 5120 &&
-      (nc_ == k::kWireOctMax || (nc_ == k::kWireCardsMax && opt_.pp2_tp4 && rows <= k::kPairRows)) &&
+      (nc_ == k::kWireOctMax || (nc_ == k::kWireCardsMax && opt_.pp2_tp4 && rows <= k::kStepRows32)) &&
       k::oct_dma_mhc_post_pre_supported(&mpw0, hs, rows, S.mhc.attn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   bool moe_deferred = false;
   for (int l = cfg_.first_layer; l < L; ++l) {
@@ -2833,7 +2834,7 @@ void Model::discard_suffix(int rows, int slot) {
   drain_tree_commit_if_pending(this, fab_, nc_);
   const int max_discard = draft_depth()
                               ? std::max(draft_depth() + 1 + (tree_enabled() ? 2 : 0),
-                                         tree_enabled() ? NativeTreeMask::kMarkovTreeMax : 0)
+                                         tree_enabled() ? spark::markov_tree_max_nodes : 0)
                               : std::min(step_cap_, 32);
   if (slot < 0 || slot >= slots_ || rows < 0 || rows > max_discard || rows > pos_[slot])
     throw std::invalid_argument("DSpark: invalid suffix");

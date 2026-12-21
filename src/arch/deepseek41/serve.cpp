@@ -58,7 +58,7 @@ ModelOptions model_options(const serve::Options &o) {
   mo.pp2_tp4 = util::env_is_one("XEN_DS41_PP2_TP4");
   const bool gpu_spark = !s.dspark_path.empty() && o.tp >= 4 && !util::env_is_one("XEN_DS_DSPARK_HOST");
   const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
-  const int beam_nodes = beam_env == 1 ? NativeTreeMask::kMarkovTreeMax : (beam_env > 1 ? std::clamp(beam_env, 2, NativeTreeMask::kMarkovTreeMax) : 0);
+  const int beam_nodes = beam_env == 1 ? spark::markov_tree_max_nodes : (beam_env > 1 ? std::clamp(beam_env, 2, spark::markov_tree_max_nodes) : 0);
   mo.tree = (gpu_spark || (mo.pp2_tp4 && !s.dspark_path.empty())) &&
             (util::env_int_or("XEN_DRAFTER_TREE", o.drafter_tree) > 0 || beam_nodes > 0) &&
             util::env_int_or("XEN_DRAFTER_TREE_SEQS", o.drafter_tree_seqs) > 0;
@@ -232,7 +232,7 @@ class Backend final : public serve::Backend {
           std::any_of(spark.depths.begin(), spark.depths.end(), [](int d) { return d > 0; }))
         throw serve::OptionError(option_rule(), "DSpark requires a positive first depth to enable speculative decoding");
       const int beam_env = util::env_int_or("XEN_DSPARK_BEAM_TREE", 0);
-      const int beam_nodes = beam_env == 1 ? NativeTreeMask::kMarkovTreeMax : (beam_env > 1 ? std::clamp(beam_env, 2, NativeTreeMask::kMarkovTreeMax) : 0);
+      const int beam_nodes = beam_env == 1 ? spark::markov_tree_max_nodes : (beam_env > 1 ? std::clamp(beam_env, 2, spark::markov_tree_max_nodes) : 0);
       spark.tree = std::max(util::env_int_or("XEN_DRAFTER_TREE", o_.drafter_tree), beam_nodes);
       spark.tree_seqs = util::env_int_or("XEN_DRAFTER_TREE_SEQS", o_.drafter_tree_seqs);
       if (spark.tree > 0 && spark.tree_seqs > 0)
