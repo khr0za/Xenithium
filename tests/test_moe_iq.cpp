@@ -1456,6 +1456,22 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
 
 }  // namespace
 
+// Print the first differing BF16 or FP32 lane, including signed zeros.
+template <typename T>
+static std::string first_bit_diff(const T *ref, const T *got, int n) {
+  static_assert(sizeof(T) == 2 || sizeof(T) == 4);
+  for (int i = 0; i < n; ++i) {
+    if (std::memcmp(ref + i, got + i, sizeof(T)) == 0) continue;
+    unsigned a = 0, b = 0;
+    std::memcpy(&a, ref + i, sizeof(T));
+    std::memcpy(&b, got + i, sizeof(T));
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "column %d default=0x%08x variant=0x%08x", i, a, b);
+    return msg;
+  }
+  return {};
+}
+
 // --q4k-tp4: Mixed IQ3+ types on DeepSeek's 4-card layout (hidden 5,120, inner 2,304).
 // Each card stores 18 MXFP4 blocks or three 256-weight super-blocks per down row.
 // One device runs the 4 cards' blobs one after the other and adds the 4 partials. y vs a double reference on
@@ -1579,6 +1595,8 @@ int run_q4k_tp4(sycl::queue &q) {
       q.memcpy(dx, xb.data(), xb.size() * sizeof(bf16)).wait();
       k::MoeRoute rt{};
       rt.count = kN;
+      // At eight rows, slot 0 exercises a 4+2 pass. Slot 1 exercises
+      // a 4+1 pass whose last live row is row 6.
       for (int u = 0; u < kN; ++u) {
         rt.expert[u] = u;
         for (int r = 0; r < rows; ++r)
@@ -1621,9 +1639,11 @@ int run_q4k_tp4(sycl::queue &q) {
                 if (!(rt.mask[u] >> r & 1u)) continue;
                 const size_t i = static_cast<size_t>(u) * kM + r;
                 CHECK(std::memcmp(ref_h.data() + i * HW, got_h.data() + i * HW, l.dn_k() * sizeof(bf16)) == 0,
-                      "%s gate_up bits differ card %d slot %d row %d/%d PQ=%d packed=%d", type_name(gu), c, u, r, rows, pq, weights.iq.mx_gu);
+                      "%s gate_up bits differ card %d slot %d row %d/%d PQ=%d packed=%d %s", type_name(gu), c, u, r, rows, pq, weights.iq.mx_gu,
+                      first_bit_diff(ref_h.data() + i * HW, got_h.data() + i * HW, l.dn_k()).c_str());
                 CHECK(std::memcmp(one.data() + i * Hd, got.data() + i * Hd, Hd * sizeof(float)) == 0,
-                      "%s down bits differ card %d slot %d row %d/%d PQ=%d packed=%d", type_name(dn), c, u, r, rows, pq, weights.iq.mx_dn);
+                      "%s down bits differ card %d slot %d row %d/%d PQ=%d packed=%d %s", type_name(dn), c, u, r, rows, pq, weights.iq.mx_dn,
+                      first_bit_diff(one.data() + i * Hd, got.data() + i * Hd, Hd).c_str());
               }
           };
           compare(w, true, true);

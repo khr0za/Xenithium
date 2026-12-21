@@ -104,7 +104,7 @@ inline simd<float, MR * R> iq_rows(simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)
       simd<int32_t, 64> w;
       simd<float, DEC::NS> sc;
       DEC::template weights<LK, SG>(x8, x16, b * DEC::BX + (kOdd && (r & 1) ? 2 : 0), c, w, sc);
-      iq_dot<DEC, NB, R, MR>(w, sc, aq, ad, r, b, acc);
+      iq_dot<DEC, NB, R, MR>(w, sc, aq, ad, r, b, zero, acc);
       if constexpr (kIqMin<DEC>) {
         const simd<float, 8> mn = DEC::mins(x8, x16, b * DEC::BX + (kOdd && (r & 1) ? 2 : 0));
 #pragma unroll
@@ -495,7 +495,7 @@ inline simd<float, PR * R> iq_stream_rows(const Args &a, IqTile wp, IqCtx &ctx, 
       simd<int32_t, 64> w;
       simd<float, DEC::NS> sc;
       DEC::template weights<LK, SG>(raw.template bit_cast_view<uint8_t>(), raw.template bit_cast_view<uint16_t>(), 0, ctx, w, sc);
-      iq_dot<DEC, 1, R, PR>(w, sc, aq, ad, r, 0, acc);
+      iq_dot<DEC, 1, R, PR>(w, sc, aq, ad, r, 0, a.zero, acc);
     }
   }
   return half_sum<PR * R, 2>(half_sum<PR * R, 4>(half_sum<PR * R, 8>(acc)));
@@ -772,7 +772,7 @@ inline simd<float, MR * 16> iq_dpas_rows(IqTile wp, uint32_t stride, IqCtx &ctx,
         a.template select<8, 1>(m * 8) = iq_load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
         dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, s * NB + b, ctx, a, dy, sum);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, s * NB + b, ctx, a, dy, zero, sum);
     }
     if (!(i & 1)) {
       pair = sum;
@@ -877,7 +877,7 @@ struct IqGroupedK {
         const int pr = iq_decode_width(n - p0, a.row2 != 0);
         if (pr == 4) iq_group_pass<DEC, LK, SG, NB, 4>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
         else if (pr == 2) iq_group_pass<DEC, LK, SG, NB, 2>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
-        else iq_group_pass<DEC, LK, SG, NB, 1>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
+        else iq_group_pass<DEC, LK, SG, NB, kDpasTailRows<DEC>>(a, wp, ctx, m_lo, m_hi, u, n, p0, lid, s, tile, tab);
         p0 += pr;
       }
     }

@@ -2576,7 +2576,7 @@ inline simd<float, N * 8> group_sums(simd<int32_t, N * 64> &aq, simd<float, N * 
 // Q4_K minimum correction between singleton and wider passes.
 template <typename DEC, int LK, int SG, int R, int MR>
 inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64> &aq_b,
-                       simd<float, MR * 8> &ad_b, iqk::IqCtx &ctx, simd<float, MR * R * 8> &acc, int sb) SYCL_ESIMD_FUNCTION {
+                       simd<float, MR * 8> &ad_b, iqk::IqCtx &ctx, simd<float, MR * R * 8> &acc, int sb, float zero) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
   constexpr bool kNeedAlign2 = (DEC::BX % 4) != 0;
   constexpr int NW1 = (DEC::BX + 3) / 4;
@@ -2603,7 +2603,7 @@ inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64
     } else {
       DEC::template weights<LK, SG>(x8, x16, 0, ctx, w, sc);
     }
-    iqk::iq_dot<DEC, 1, R, MR>(w, sc, aq_b, ad_b, r, 0, acc);
+    iqk::iq_dot<DEC, 1, R, MR>(w, sc, aq_b, ad_b, r, 0, zero, acc);
     if constexpr (kHasMin<DEC>) {
       const simd<float, 8> mn = DEC::mins(x8, x16, 0);
 #pragma unroll
@@ -2639,7 +2639,7 @@ inline simd<float, MR * 16> dpas_rows(iqk::IqTile wp, uint32_t stride, iqk::IqCt
         a.template select<8, 1>(m * 8) = load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
         dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, sb, ctx, a, dy, sum);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, sb, ctx, a, dy, zero, sum);
     }
     if (!(i & 1)) {
       pair = sum;
@@ -2683,7 +2683,7 @@ inline simd<float, MR * 16> dpas_rows_slm(iqk::IqTile wp, uint32_t stride, iqk::
         a.template select<8, 1>(m * 8) = esimd::slm_block_load<uint32_t, 8>(kSlmCodes + static_cast<uint32_t>(slot_g * 32));
         dy[m] = esimd::slm_scalar_load<float>(kSlmScales + static_cast<uint32_t>(slot_g * 4));
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, b, ctx, a, dy, sum);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, b, ctx, a, dy, zero, sum);
     }
     if (!(i & 1)) {
       pair = sum;
@@ -2743,7 +2743,7 @@ inline simd<float, R> dp4a_rows_stream_slm(iqk::IqTile wp, uint32_t row_bytes, f
     simd<uint32_t, 64> qv = esimd::slm_block_load<uint32_t, 64>(kSlmCodes + static_cast<uint32_t>(b * 256));
     simd<int32_t, 64> aq_b = qv.template bit_cast_view<int32_t>();
     simd<float, 8> ad_b = esimd::slm_block_load<float, 8>(kSlmScales + static_cast<uint32_t>(b * 32));
-    dp4a_block<DEC, LK, SG, R, 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, b);
+    dp4a_block<DEC, LK, SG, R, 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, b, zero);
   }
   return iqk::half_sum<R, 2>(iqk::half_sum<R, 4>(iqk::half_sum<R, 8>(acc)));
 }
@@ -2759,7 +2759,7 @@ inline simd<float, R> dp4a_rows_stream_pq(iqk::IqTile wp, uint32_t row_bytes, co
     simd<int32_t, 64> aq_b;
     simd<float, 8> ad_b;
     pq_load<1>(pq, src_row, s_idx * NB + b, aq_b, ad_b);
-    dp4a_block<DEC, LK, SG, R, 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, s_idx * NB + b);
+    dp4a_block<DEC, LK, SG, R, 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, s_idx * NB + b, zero);
   }
   return iqk::half_sum<R, 2>(iqk::half_sum<R, 4>(iqk::half_sum<R, 8>(acc)));
 }
@@ -2775,7 +2775,7 @@ inline simd<float, 8> b1_dp4a_stream2(iqk::IqTile wp, uint32_t row_bytes, int sb
   for (int b = 0; b < 2; ++b) {
     simd<int32_t, 64> &aq_b = (b == 0) ? aq0 : aq1;
     simd<float, 8> &ad_b = (b == 0) ? ad0 : ad1;
-    dp4a_block<DEC, LK, SG, 8, 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, sb0 + b);
+    dp4a_block<DEC, LK, SG, 8, 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, sb0 + b, zero);
   }
   return iqk::half_sum<8, 2>(iqk::half_sum<8, 4>(iqk::half_sum<8, 8>(acc)));
 }
@@ -3333,7 +3333,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns) {
             }
             if (pr == 4) run_pass.template operator()<4>(p0);
             else if (pr == 2) run_pass.template operator()<2>(p0);
-            else run_pass.template operator()<1>(p0);
+            else run_pass.template operator()<iqk::kDpasTailRows<DEC>>(p0);
             p0 += pr;
           }
         }
@@ -3365,7 +3365,7 @@ inline simd<float, PR * R> dp4a_rows_stream(iqk::IqTile wp, const WideArgs &a, i
       aq_b.template select<64, 1>(m * 64) = qm;
       ad_b.template select<8, 1>(m * 8) = dm;
     }
-    dp4a_block<DEC, LK, SG, R, PR>(wp.block(b, DEC::BX), a.row_bytes, aq_b, ad_b, ctx, acc, sb);
+    dp4a_block<DEC, LK, SG, R, PR>(wp.block(b, DEC::BX), a.row_bytes, aq_b, ad_b, ctx, acc, sb, a.zero);
   }
   return iqk::half_sum<PR * R, 2>(iqk::half_sum<PR * R, 4>(iqk::half_sum<PR * R, 8>(acc)));
 }
