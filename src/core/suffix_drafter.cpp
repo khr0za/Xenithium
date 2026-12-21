@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <utility>
 
 namespace xenithium::core {
 
@@ -459,8 +460,15 @@ SuffixProposal GlobalRamCorpus::build_tree_from_cands(const RawCand *cands, int 
     for (int ch = trie[u].first_child; ch >= 0; ch = trie[static_cast<size_t>(ch)].next_sibling) {
       auto &nd = trie[static_cast<size_t>(ch)];
       const float base_p = SuffixDrafter::match_confidence(nd.max_match, emp_rate, obs, nd.from_global);
+      // After token 1 matches an exact >= 5-gram span with empirical rate >= 0.50, conditional
+      // continuation along the matched span stays high so primary chains reach depth 8..15 cleanly.
+      const float span_p =
+          (nd.depth >= 2 && nd.max_match >= SuffixDrafter::kBeamSkipMatch &&
+           (obs < 2 || emp_rate >= SuffixDrafter::kBeamSkipRate))
+              ? std::max(base_p, 0.85f)
+              : base_p;
       const float frac = nd.weight / total_w;
-      const float p_edge = std::clamp(base_p * frac, 0.05f, 0.98f);
+      const float p_edge = std::clamp(span_p * frac, 0.05f, 0.98f);
       nd.prob = trie[u].prob * p_edge;
     }
   }
@@ -742,6 +750,8 @@ void SuffixDrafter::reset() {
   cursor_len_ = 0;
   rate_ = 0.88f;
   obs_ = 0;
+  last_graft_mask_ = 0;
+  last_graft_count_ = 0;
 }
 
 void SuffixDrafter::reserve(size_t tokens) { hist_.reserve(tokens); }
@@ -984,7 +994,7 @@ SuffixProposal SuffixDrafter::propose_recycle(int max_nodes, int max_depth, int3
 }
 
 SuffixProposal SuffixDrafter::propose_after(std::span<const int32_t> neural_drafts, int max_extra,
-                                            int min_tail_match) const {
+                                            int min_tail_match, int32_t vocab_limit) const {
   SuffixProposal out;
   if (max_extra <= 0 || neural_drafts.empty() || hist_.empty()) return out;
   const int req = std::max(short_n_, min_tail_match);
@@ -999,23 +1009,436 @@ SuffixProposal SuffixDrafter::propose_after(std::span<const int32_t> neural_draf
   for (size_t i = 0; i < tlen; ++i) tail[i] = virtual_at(start + i, neural_drafts);
 
   const Match hit = find_best_suffix(tail, tlen, total, req);
-  SuffixProposal global_hit;
-  if (corpus_ && hit.match_len < kMaxMatch) {
-    const int min_g = std::max(req, hit.match_len + 1);
-    global_hit = corpus_->query_rest_chain(std::span<const int32_t>(tail, tlen), max_extra, min_g, 0);
+  size_t local_avail = 0;
+  if (hit.next_pos >= 0 && static_cast<size_t>(hit.next_pos) < L) {
+    const size_t cap = std::min<size_t>(static_cast<size_t>(max_extra), L - static_cast<size_t>(hit.next_pos));
+    while (local_avail < cap) {
+      const int32_t tok = hist_[static_cast<size_t>(hit.next_pos) + local_avail];
+      if (tok < 0 || (vocab_limit > 0 && tok >= vocab_limit)) break;
+      ++local_avail;
+    }
   }
-  if (!global_hit.tokens.empty() && global_hit.match_len > hit.match_len) {
+
+  SuffixProposal global_hit;
+  if (corpus_ && (hit.match_len < kMaxMatch || local_avail < static_cast<size_t>(max_extra))) {
+    const int min_g =
+        local_avail < static_cast<size_t>(max_extra) ? std::max(req, hit.match_len) : std::max(req, hit.match_len + 1);
+    global_hit = corpus_->query_rest_chain(std::span<const int32_t>(tail, tlen), max_extra, min_g, vocab_limit);
+  }
+  if (!global_hit.tokens.empty() &&
+      (global_hit.match_len > hit.match_len ||
+       (global_hit.match_len == hit.match_len && global_hit.tokens.size() > local_avail))) {
     global_hit.confidence = match_confidence(global_hit.match_len, rate_, obs_, true);
     return global_hit;
   }
 
-  if (hit.next_pos < 0 || static_cast<size_t>(hit.next_pos) >= L) return out;
-  const size_t avail = std::min<size_t>(static_cast<size_t>(max_extra), L - static_cast<size_t>(hit.next_pos));
-  if (avail == 0) return out;
-  out.tokens.assign(hist_.begin() + hit.next_pos, hist_.begin() + hit.next_pos + static_cast<std::ptrdiff_t>(avail));
+  if (local_avail == 0) return out;
+  out.tokens.assign(hist_.begin() + hit.next_pos,
+                    hist_.begin() + hit.next_pos + static_cast<std::ptrdiff_t>(local_avail));
   out.match_len = hit.match_len;
   out.confidence = match_confidence(hit.match_len, rate_, obs_, false);
   return out;
+}
+
+SuffixProposal SuffixDrafter::propose_from_prefetch(const VerifyPrefetchResult &pref, int accepted_row,
+                                                    int32_t bonus_token, int max_nodes, int max_depth, int min_match,
+                                                    int32_t vocab_limit, bool build_tree) {
+  if (max_nodes <= 0 || max_depth <= 0 || hist_.empty()) return {};
+  const int req = min_match > 0 ? std::max(short_n_, min_match) : short_n_;
+  const size_t L = hist_.size();
+  const size_t tail_len = std::min<size_t>(L, static_cast<size_t>(kMaxMatch));
+  const int32_t *tail_ptr = hist_.data() + (L - tail_len);
+
+  // Fast O(1) sticky cursor when building a chain.
+  if (!build_tree && cursor_next_ >= 0 && cursor_len_ >= req && static_cast<size_t>(cursor_next_) < L) {
+    SuffixProposal cur_out;
+    const size_t avail = std::min<size_t>(static_cast<size_t>(max_nodes), L - static_cast<size_t>(cursor_next_));
+    cur_out.tokens.reserve(avail);
+    for (size_t k = 0; k < avail; ++k) {
+      const int32_t tok = hist_[static_cast<size_t>(cursor_next_) + k];
+      if (tok < 0 || (vocab_limit > 0 && tok >= vocab_limit)) break;
+      cur_out.tokens.push_back(tok);
+    }
+    if (!cur_out.tokens.empty()) {
+      cur_out.match_len = cursor_len_;
+      cur_out.from_cursor = true;
+      cur_out.confidence = match_confidence(cur_out.match_len, rate_, obs_, false);
+      return cur_out;
+    }
+  }
+
+  GlobalRamCorpus::RawCand cands[32];
+  int total = 0;
+  if (L > static_cast<size_t>(req))
+    total += gather_local_matches(tail_ptr, tail_len, max_depth, req, vocab_limit, cands, 16);
+
+  int pref_global = 0;
+  if (pref.valid && bonus_token >= 0 && accepted_row >= 0 && accepted_row < pref.rows &&
+      accepted_row < VerifyPrefetchResult::kMaxRows) {
+    const auto &node = pref.nodes[static_cast<size_t>(accepted_row)];
+    const int cont_lim = std::min(max_depth, kMaxMatch);
+    for (int c = 0; c < node.cand_count && total < 32; ++c) {
+      const auto &src = node.cands[static_cast<size_t>(c)];
+      if (src.len < 2 || src.tokens[0] != bonus_token) continue;
+      const int shifted_match = std::min(kMaxMatch, src.match_len + 1);
+      if (shifted_match < req) continue;
+      GlobalRamCorpus::RawCand dst;
+      dst.match_len = shifted_match;
+      dst.from_global = true;
+      int clen = 0;
+      const int lim = std::min(src.len - 1, cont_lim);
+      for (int k = 0; k < lim; ++k) {
+        const int32_t tok = src.tokens[k + 1];
+        if (tok < 0 || (vocab_limit > 0 && tok >= vocab_limit)) break;
+        dst.tokens[clen++] = tok;
+      }
+      if (clen <= 0) continue;
+      dst.len = clen;
+      cands[total++] = dst;
+      ++pref_global;
+    }
+  }
+
+  // Fallback to synchronous lock-free GlobalRamCorpus lookup only when prefetch had zero matching continuations
+  // (e.g., bonus_token completed a brand-new 5/8-gram whose shorter prefix had 3-gram bucket collisions).
+  if (pref_global == 0 && corpus_ && tail_len >= static_cast<size_t>(req) && total < 32) {
+    total += corpus_->gather_matches(std::span<const int32_t>(tail_ptr, tail_len), max_depth, req, vocab_limit,
+                                     cands + total, 32 - total);
+  }
+
+  if (total > 0) {
+    if (cursor_next_ < 0 && L > static_cast<size_t>(req)) {
+      const Match lm = find_best_suffix(tail_ptr, tail_len, L, req);
+      if (lm.next_pos >= 0 && static_cast<size_t>(lm.next_pos) < L) {
+        cursor_next_ = lm.next_pos;
+        cursor_len_ = lm.match_len;
+      }
+    }
+    if (build_tree) {
+      SuffixProposal tree = GlobalRamCorpus::build_tree_from_cands(cands, total, max_nodes, max_depth, rate_, obs_);
+      if (!tree.tokens.empty()) return tree;
+    } else {
+      int best = 0;
+      for (int i = 1; i < total; ++i) {
+        if (cands[i].match_len > cands[best].match_len ||
+            (cands[i].match_len == cands[best].match_len && cands[i].len > cands[best].len)) {
+          best = i;
+        }
+      }
+      const auto &rc = cands[best];
+      const int take = std::min({rc.len, max_nodes, max_depth});
+      if (take > 0) {
+        SuffixProposal out;
+        out.tokens.assign(rc.tokens, rc.tokens + take);
+        out.match_len = rc.match_len;
+        out.from_global_corpus = rc.from_global;
+        out.confidence = match_confidence(rc.match_len, rate_, obs_, rc.from_global);
+        out.scores.resize(static_cast<size_t>(take));
+        float run = 1.0f;
+        for (int i = 0; i < take; ++i) {
+          run *= out.confidence;
+          out.scores[static_cast<size_t>(i)] = run;
+        }
+        return out;
+      }
+    }
+  }
+
+  SuffixProposal ser = propose_series(std::min(max_nodes, max_depth), vocab_limit);
+  if (!ser.tokens.empty() && ser.match_len >= req) return ser;
+  return {};
+}
+
+SuffixDrafter::BeamFusionResult SuffixDrafter::fuse_beam_tree(std::vector<int32_t> &drafts, std::vector<int> &parents,
+                                                              const SuffixProposal &direct, int max_nodes,
+                                                              int max_depth, int min_leaf_match, int32_t vocab_limit) {
+  BeamFusionResult res{};
+  last_graft_mask_ = 0;
+  last_graft_count_ = 0;
+
+  const int R = static_cast<int>(parents.size());
+  if (R < 2 || drafts.size() + 1 != parents.size() || parents[0] != -1) return res;
+  for (int j = 1; j < R; ++j)
+    if (parents[static_cast<size_t>(j)] < 0 || parents[static_cast<size_t>(j)] >= j) return res;
+
+  const int node_cap = std::min({max_nodes, kBeamFusionMaxNodes, kMaxTreeNodes});
+  const int depth_cap = std::min({max_depth, kBeamFusionMaxNodes - 1, kMaxMatch});
+  if (node_cap < R || depth_cap < 1) return res;
+
+  auto valid_tok = [&](int32_t t) { return t >= 0 && (vocab_limit <= 0 || t < vocab_limit); };
+
+  // Compute depths, child counts, and the protected Beam-0 main chain (first child at each step).
+  std::array<int, kMaxTreeNodes> depth{};
+  std::array<int, kMaxTreeNodes> child_cnt{};
+  std::array<uint8_t, kMaxTreeNodes> prot{};
+  int max_d_in = 0;
+  for (int j = 1; j < R; ++j) {
+    const int p = parents[static_cast<size_t>(j)];
+    depth[static_cast<size_t>(j)] = depth[static_cast<size_t>(p)] + 1;
+    ++child_cnt[static_cast<size_t>(p)];
+    max_d_in = std::max(max_d_in, depth[static_cast<size_t>(j)]);
+  }
+
+  std::vector<int> beam0_nodes;
+  std::vector<int32_t> beam0_toks;
+  beam0_nodes.reserve(static_cast<size_t>(depth_cap) + 1);
+  beam0_toks.reserve(static_cast<size_t>(depth_cap));
+  beam0_nodes.push_back(0);
+  prot[0] = 1;
+  {
+    int cur = 0;
+    while (static_cast<int>(beam0_toks.size()) < depth_cap) {
+      int next = -1;
+      for (int j = cur + 1; j < R; ++j) {
+        if (parents[static_cast<size_t>(j)] == cur) {
+          next = j;
+          break;
+        }
+      }
+      if (next < 0) break;
+      beam0_nodes.push_back(next);
+      beam0_toks.push_back(drafts[static_cast<size_t>(next - 1)]);
+      prot[static_cast<size_t>(next)] = 1;
+      cur = next;
+    }
+  }
+  const int beam0_depth = static_cast<int>(beam0_toks.size());
+  const int beam0_leaf = beam0_nodes.back();
+  res.beam0_depth_before = beam0_depth;
+  res.beam0_depth_after = beam0_depth;
+  res.max_depth_after = max_d_in;
+
+  auto find_orig_child = [&](int p, int32_t tok) -> int {
+    for (int j = p + 1; j < R; ++j)
+      if (parents[static_cast<size_t>(j)] == p && drafts[static_cast<size_t>(j - 1)] == tok) return j;
+    return -1;
+  };
+
+  struct GraftChain {
+    int attach_orig = 0;
+    std::vector<int32_t> tokens;
+    bool extends_beam0 = false;
+  };
+  std::vector<GraftChain> grafts;
+  int planned_nodes = 0;
+  int prot_count = static_cast<int>(beam0_nodes.size());
+
+  auto has_planned_child = [&](int orig_node, int32_t tok) -> bool {
+    for (const auto &g : grafts)
+      if (g.attach_orig == orig_node && !g.tokens.empty() && g.tokens[0] == tok) return true;
+    return false;
+  };
+
+  // Priority 1: Beam-0 leaf suffix extension (GlobalRamCorpus + local SAM) up to depth_cap <= 15 inside R <= 16.
+  bool beam0_extended = false;
+  if (beam0_depth >= 1 && beam0_depth < depth_cap) {
+    const int max_by_cap = std::max(0, node_cap - prot_count);
+    const int want = std::min(depth_cap - beam0_depth, max_by_cap);
+    if (want > 0) {
+      const int eff_min = std::max(short_n_, min_leaf_match);
+      const SuffixProposal leaf_ext = propose_after(beam0_toks, want, eff_min, vocab_limit);
+      if (!leaf_ext.tokens.empty()) {
+        GraftChain gc;
+        gc.attach_orig = beam0_leaf;
+        gc.extends_beam0 = true;
+        for (int32_t tok : leaf_ext.tokens) {
+          if (static_cast<int>(gc.tokens.size()) >= want || !valid_tok(tok)) break;
+          if (gc.tokens.empty() && (find_orig_child(beam0_leaf, tok) >= 0 || has_planned_child(beam0_leaf, tok)))
+            break;
+          gc.tokens.push_back(tok);
+        }
+        if (!gc.tokens.empty()) {
+          planned_nodes += static_cast<int>(gc.tokens.size());
+          beam0_extended = true;
+          grafts.push_back(std::move(gc));
+        }
+      }
+    }
+  }
+
+  // Priority 2: Partial root match (walk matching prefix in existing tree, protect matched ancestors, graft tail).
+  if (!direct.tokens.empty() && !direct.from_recycling && prot_count + planned_nodes < node_cap) {
+    int plen = static_cast<int>(direct.tokens.size());
+    if (direct.is_tree()) {
+      plen = 0;
+      while (plen + 1 < static_cast<int>(direct.parents.size()) &&
+             direct.parents[static_cast<size_t>(plen + 1)] == plen)
+        ++plen;
+    }
+    int cur = 0;
+    int d_idx = 0;
+    while (d_idx < plen) {
+      const int ch = find_orig_child(cur, direct.tokens[static_cast<size_t>(d_idx)]);
+      if (ch < 0) break;
+      if (!prot[static_cast<size_t>(ch)]) {
+        prot[static_cast<size_t>(ch)] = 1;
+        ++prot_count;
+      }
+      cur = ch;
+      ++d_idx;
+    }
+    if (d_idx < plen && depth[static_cast<size_t>(cur)] < depth_cap) {
+      const int rem_depth = depth_cap - depth[static_cast<size_t>(cur)];
+      const int avail_total = std::max(0, node_cap - prot_count - planned_nodes);
+      const int free_room = std::max(0, node_cap - (R + planned_nodes));
+      const int evict_budget =
+          (cur == beam0_leaf && !beam0_extended) ? avail_total : (direct.match_len >= kBeamSkipMatch ? 6 : 3);
+      const int allow = std::min({plen - d_idx, rem_depth, avail_total, free_room + evict_budget});
+      if (allow > 0) {
+        const int32_t first_tok = direct.tokens[static_cast<size_t>(d_idx)];
+        if (valid_tok(first_tok) && find_orig_child(cur, first_tok) < 0 && !has_planned_child(cur, first_tok)) {
+          GraftChain gc;
+          gc.attach_orig = cur;
+          gc.extends_beam0 = (cur == beam0_leaf && !beam0_extended);
+          for (int k = 0; k < allow; ++k) {
+            const int32_t tok = direct.tokens[static_cast<size_t>(d_idx + k)];
+            if (!valid_tok(tok)) break;
+            gc.tokens.push_back(tok);
+          }
+          if (!gc.tokens.empty()) {
+            planned_nodes += static_cast<int>(gc.tokens.size());
+            if (gc.extends_beam0) beam0_extended = true;
+            grafts.push_back(std::move(gc));
+          }
+        }
+      }
+    }
+  }
+
+  // Priority 3: Free-slot Token Recycling fill (zero evictions of DSpark nodes).
+  if (corpus_ && R + planned_nodes < node_cap) {
+    int free_left = node_cap - (R + planned_nodes);
+    if (!beam0_extended && beam0_depth >= 1 && beam0_depth < depth_cap && free_left > 0) {
+      int32_t prev_tok = drafts[static_cast<size_t>(beam0_leaf - 1)];
+      GraftChain gc;
+      gc.attach_orig = beam0_leaf;
+      gc.extends_beam0 = true;
+      const int lim = std::min({2, free_left, depth_cap - beam0_depth});
+      for (int s = 0; s < lim; ++s) {
+        int32_t rec[2];
+        const int rn = corpus_->read_recycled(prev_tok, rec, 2);
+        int32_t pick = -1;
+        for (int r = 0; r < rn; ++r) {
+          if (!valid_tok(rec[r]) || rec[r] == prev_tok) continue;
+          if (s == 0 && (find_orig_child(beam0_leaf, rec[r]) >= 0 || has_planned_child(beam0_leaf, rec[r]))) continue;
+          pick = rec[r];
+          break;
+        }
+        if (pick < 0) break;
+        gc.tokens.push_back(pick);
+        prev_tok = pick;
+      }
+      if (!gc.tokens.empty()) {
+        planned_nodes += static_cast<int>(gc.tokens.size());
+        free_left -= static_cast<int>(gc.tokens.size());
+        beam0_extended = true;
+        grafts.push_back(std::move(gc));
+      }
+    }
+    if (free_left > 0 && !hist_.empty()) {
+      int32_t rec[4];
+      const int rn = corpus_->read_recycled(hist_.back(), rec, 4);
+      int added_root = 0;
+      for (int r = 0; r < rn && free_left > 0 && added_root < 2; ++r) {
+        if (!valid_tok(rec[r])) continue;
+        if (find_orig_child(0, rec[r]) >= 0 || has_planned_child(0, rec[r])) continue;
+        GraftChain gc;
+        gc.attach_orig = 0;
+        gc.tokens.push_back(rec[r]);
+        planned_nodes += 1;
+        --free_left;
+        ++added_root;
+        grafts.push_back(std::move(gc));
+      }
+    }
+  }
+
+  if (planned_nodes <= 0) return res;
+
+  // Peel only lowest-priority (highest-index) non-protected leaves until R_kept + planned_nodes <= node_cap.
+  std::array<uint8_t, kMaxTreeNodes> alive{};
+  for (int j = 0; j < R; ++j) alive[static_cast<size_t>(j)] = 1;
+  int need_prune = std::max(0, (R + planned_nodes) - node_cap);
+  while (need_prune > 0) {
+    int victim = -1;
+    for (int j = R - 1; j >= 1; --j) {
+      if (alive[static_cast<size_t>(j)] && !prot[static_cast<size_t>(j)] && child_cnt[static_cast<size_t>(j)] == 0) {
+        victim = j;
+        break;
+      }
+    }
+    if (victim < 0) break;
+    alive[static_cast<size_t>(victim)] = 0;
+    --child_cnt[static_cast<size_t>(parents[static_cast<size_t>(victim)])];
+    --need_prune;
+    ++res.pruned_nodes;
+  }
+
+  // Compact surviving original nodes in strict index order (preserving relative order and Beam-0 indices 0..5).
+  std::array<int, kMaxTreeNodes> remap{};
+  remap.fill(-1);
+  std::vector<int32_t> new_drafts;
+  std::vector<int> new_parents;
+  std::array<int, kMaxTreeNodes> new_depth{};
+  new_drafts.reserve(static_cast<size_t>(node_cap - 1));
+  new_parents.reserve(static_cast<size_t>(node_cap));
+  new_parents.push_back(-1);
+  remap[0] = 0;
+  new_depth[0] = 0;
+  int max_d_out = 0;
+
+  for (int j = 1; j < R; ++j) {
+    if (!alive[static_cast<size_t>(j)]) continue;
+    const int new_p = remap[static_cast<size_t>(parents[static_cast<size_t>(j)])];
+    const int new_i = static_cast<int>(new_parents.size());
+    remap[static_cast<size_t>(j)] = new_i;
+    new_parents.push_back(new_p);
+    new_drafts.push_back(drafts[static_cast<size_t>(j - 1)]);
+    new_depth[static_cast<size_t>(new_i)] = new_depth[static_cast<size_t>(new_p)] + 1;
+    max_d_out = std::max(max_d_out, new_depth[static_cast<size_t>(new_i)]);
+  }
+
+  // Append planned graft chains with strict node_cap, depth_cap, and sibling-uniqueness checks.
+  int grafted = 0;
+  uint64_t gmask = 0;
+  int beam0_d_after = beam0_depth;
+  for (const auto &gc : grafts) {
+    int cur = remap[static_cast<size_t>(gc.attach_orig)];
+    if (cur < 0) continue;
+    for (int32_t tok : gc.tokens) {
+      if (static_cast<int>(new_parents.size()) >= node_cap || new_depth[static_cast<size_t>(cur)] >= depth_cap) break;
+      bool dup = false;
+      for (int u = cur + 1; u < static_cast<int>(new_parents.size()); ++u) {
+        if (new_parents[static_cast<size_t>(u)] == cur && new_drafts[static_cast<size_t>(u - 1)] == tok) {
+          cur = u;
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+      const int ni = static_cast<int>(new_parents.size());
+      new_parents.push_back(cur);
+      new_drafts.push_back(tok);
+      new_depth[static_cast<size_t>(ni)] = new_depth[static_cast<size_t>(cur)] + 1;
+      max_d_out = std::max(max_d_out, new_depth[static_cast<size_t>(ni)]);
+      if (gc.extends_beam0) beam0_d_after = std::max(beam0_d_after, new_depth[static_cast<size_t>(ni)]);
+      if (ni < 64) gmask |= (uint64_t{1} << static_cast<unsigned>(ni));
+      ++grafted;
+      cur = ni;
+    }
+  }
+
+  if (grafted <= 0) return res;
+  drafts = std::move(new_drafts);
+  parents = std::move(new_parents);
+  res.modified = true;
+  res.grafted_nodes = grafted;
+  res.beam0_depth_after = beam0_d_after;
+  res.max_depth_after = max_d_out;
+  res.graft_mask = gmask;
+  last_graft_mask_ = gmask;
+  last_graft_count_ = grafted;
+  return res;
 }
 
 SuffixProposal SuffixDrafter::propose_series(int max_drafts, int32_t vocab_limit) const {
@@ -1138,6 +1561,22 @@ bool SuffixDrafter::replaces_launch(const SuffixProposal &proposal) const {
   return replaces_launch(proposal.match_len);
 }
 
+bool SuffixDrafter::replaces_beam_launch(const SuffixProposal &proposal) const {
+  if (proposal.tokens.empty() || proposal.from_recycling) return false;
+  if (replaces_launch(proposal)) return true;
+  if (proposal.match_len < kBeamSkipMatch) return false;
+  if (rate_ < kBeamSkipRate) return false;
+  int primary_len = static_cast<int>(proposal.tokens.size());
+  if (proposal.is_tree()) {
+    primary_len = 0;
+    while (primary_len + 1 < static_cast<int>(proposal.parents.size()) &&
+           proposal.parents[static_cast<size_t>(primary_len + 1)] == primary_len) {
+      ++primary_len;
+    }
+  }
+  return primary_len >= kBeamSkipMinDrafts;
+}
+
 float SuffixDrafter::expected_yield(int match_len, int prop_len) const {
   if (match_len < short_n_ || prop_len <= 0) return 1.0f;
   const float p = match_confidence(match_len, rate_, obs_, false);
@@ -1175,5 +1614,191 @@ void SuffixDrafter::observe(int proposed, int accepted) {
 }
 
 float SuffixDrafter::tail_confidence() const { return std::clamp(rate_, 0.10f, 0.99f); }
+
+// =====================================================================================================================
+// SuffixPrefetcher: Reusable Zero-Exposed-Latency Background GlobalRamCorpus Prefetch Worker
+// =====================================================================================================================
+
+SuffixPrefetcher::~SuffixPrefetcher() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    stop_ = true;
+    has_pending_ = false;
+    pending_job_.corpus.reset();
+    cancel_gen_.store(next_gen_, std::memory_order_release);
+  }
+  cv_.notify_all();
+  done_cv_.notify_all();
+  if (worker_.joinable()) worker_.join();
+}
+
+uint64_t SuffixPrefetcher::submit(VerifyPrefetchJob job) {
+  if (!job.corpus || job.rows < 1 || job.rows > VerifyPrefetchJob::kMaxRows || job.tail_len < 1) return 0;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (stop_) return 0;
+  if (!started_) {
+    started_ = true;
+    worker_ = std::thread([this] { worker_loop(); });
+  }
+  if (has_pending_) {
+    completed_gen_ = std::max(completed_gen_, pending_job_.generation);
+    cancelled_jobs_.fetch_add(1, std::memory_order_relaxed);
+  }
+  const uint64_t gen = ++next_gen_;
+  job.generation = gen;
+  if (worker_running_) {
+    uint64_t cur = cancel_gen_.load(std::memory_order_relaxed);
+    while (cur < running_gen_ && !cancel_gen_.compare_exchange_weak(cur, running_gen_, std::memory_order_release)) {}
+  }
+  pending_job_ = std::move(job);
+  has_pending_ = true;
+  cv_.notify_one();
+  return gen;
+}
+
+bool SuffixPrefetcher::take(uint64_t generation, VerifyPrefetchResult &out) {
+  out.valid = false;
+  if (generation == 0) return false;
+  std::unique_lock<std::mutex> lk(mu_);
+  done_cv_.wait(lk, [&] { return stop_ || completed_gen_ >= generation || (!worker_running_ && !has_pending_); });
+  if (result_.valid && result_.generation == generation &&
+      cancel_gen_.load(std::memory_order_acquire) < generation) {
+    out = result_;
+    result_.valid = false;
+    return true;
+  }
+  return false;
+}
+
+void SuffixPrefetcher::cancel(uint64_t request_id) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (has_pending_ && (request_id == 0 || pending_job_.request_id == request_id)) {
+    const uint64_t pgen = pending_job_.generation;
+    has_pending_ = false;
+    pending_job_.corpus.reset();
+    completed_gen_ = std::max(completed_gen_, pgen);
+    cancelled_jobs_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (worker_running_ && (request_id == 0 || running_req_id_ == request_id)) {
+    uint64_t cur = cancel_gen_.load(std::memory_order_relaxed);
+    while (cur < running_gen_ && !cancel_gen_.compare_exchange_weak(cur, running_gen_, std::memory_order_release)) {}
+  }
+  if (result_.valid && (request_id == 0 || result_.request_id == request_id)) result_.valid = false;
+  done_cv_.notify_all();
+}
+
+void SuffixPrefetcher::cancel_and_wait(uint64_t request_id) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (has_pending_ && (request_id == 0 || pending_job_.request_id == request_id)) {
+    const uint64_t pgen = pending_job_.generation;
+    has_pending_ = false;
+    pending_job_.corpus.reset();
+    completed_gen_ = std::max(completed_gen_, pgen);
+    cancelled_jobs_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (worker_running_ && (request_id == 0 || running_req_id_ == request_id)) {
+    uint64_t cur = cancel_gen_.load(std::memory_order_relaxed);
+    while (cur < running_gen_ && !cancel_gen_.compare_exchange_weak(cur, running_gen_, std::memory_order_release)) {}
+  }
+  if (result_.valid && (request_id == 0 || result_.request_id == request_id)) result_.valid = false;
+  done_cv_.notify_all();
+  done_cv_.wait(lk, [&] {
+    if (stop_) return true;
+    const bool run_match = worker_running_ && (request_id == 0 || running_req_id_ == request_id);
+    const bool pend_match = has_pending_ && (request_id == 0 || pending_job_.request_id == request_id);
+    return !run_match && !pend_match;
+  });
+}
+
+void SuffixPrefetcher::worker_loop() {
+  VerifyPrefetchJob job;
+  VerifyPrefetchResult local_res;
+  std::array<int32_t, GlobalRamCorpus::kMaxMatch> vtail{};
+  std::array<int32_t, VerifyPrefetchJob::kMaxRows> path_buf{};
+
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return stop_ || has_pending_; });
+      if (stop_) return;
+      job = std::move(pending_job_);
+      pending_job_.corpus.reset();
+      has_pending_ = false;
+      worker_running_ = true;
+      running_gen_ = job.generation;
+      running_req_id_ = job.request_id;
+    }
+
+    local_res.request_id = job.request_id;
+    local_res.generation = job.generation;
+    local_res.base_pos = job.base_pos;
+    local_res.rows = job.rows;
+    local_res.min_match = job.min_match;
+    local_res.max_cont = job.max_cont;
+    local_res.vocab_limit = job.vocab_limit;
+    local_res.valid = false;
+
+    const int base_tail = std::clamp(job.tail_len, 0, GlobalRamCorpus::kMaxMatch);
+    const int pre_min = std::max(SuffixDrafter::kShortOrder, job.min_match - 1);
+    const int pre_cont = std::min(GlobalRamCorpus::kMaxMatch, std::max(2, job.max_cont + 1));
+    bool aborted = false;
+
+    for (int r = 0; r < job.rows; ++r) {
+      if (cancel_gen_.load(std::memory_order_acquire) >= job.generation) {
+        aborted = true;
+        break;
+      }
+      auto &nd = local_res.nodes[static_cast<size_t>(r)];
+      nd.row = r;
+      nd.cand_count = 0;
+      nd.recycle_count = 0;
+
+      // Reconstruct path tokens after root (r == 0 has empty extra since seg_tokens[0] == tail.back()).
+      int plen = 0;
+      for (int cur = r; cur > 0 && plen < VerifyPrefetchJob::kMaxRows;) {
+        path_buf[static_cast<size_t>(plen++)] = job.seg_tokens[static_cast<size_t>(cur)];
+        const int p = static_cast<int>(job.seg_parents[static_cast<size_t>(cur)]);
+        if (p < 0 || p >= cur) break;
+        cur = p;
+      }
+      for (int i = 0; i < plen / 2; ++i) std::swap(path_buf[static_cast<size_t>(i)], path_buf[static_cast<size_t>(plen - 1 - i)]);
+
+      const int total_len = base_tail + plen;
+      const int vlen = std::min(total_len, GlobalRamCorpus::kMaxMatch);
+      const int keep_base = std::max(0, vlen - plen);
+      const int base_off = base_tail - keep_base;
+      for (int i = 0; i < keep_base; ++i) vtail[static_cast<size_t>(i)] = job.tail[static_cast<size_t>(base_off + i)];
+      const int path_off = plen - (vlen - keep_base);
+      for (int i = 0; i < vlen - keep_base; ++i)
+        vtail[static_cast<size_t>(keep_base + i)] = path_buf[static_cast<size_t>(path_off + i)];
+
+      if (vlen >= pre_min) {
+        nd.cand_count = job.corpus->gather_matches(std::span<const int32_t>(vtail.data(), static_cast<size_t>(vlen)),
+                                                   pre_cont, pre_min, job.vocab_limit, nd.cands.data(),
+                                                   VerifyPrefetchNode::kMaxCands);
+      }
+      if (job.seg_tokens[static_cast<size_t>(r)] >= 0) {
+        nd.recycle_count = job.corpus->read_recycled(job.seg_tokens[static_cast<size_t>(r)], nd.recycled.data(),
+                                                     GlobalRamCorpus::kRecycleK);
+      }
+    }
+    job.corpus.reset();
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      worker_running_ = false;
+      const bool cancelled = aborted || cancel_gen_.load(std::memory_order_acquire) >= job.generation;
+      if (!cancelled && !has_pending_) {
+        local_res.valid = true;
+        result_ = local_res;
+        completed_jobs_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        cancelled_jobs_.fetch_add(1, std::memory_order_relaxed);
+      }
+      completed_gen_ = std::max(completed_gen_, job.generation);
+      done_cv_.notify_all();
+    }
+  }
+}
 
 }  // namespace xenithium::core

@@ -14,12 +14,14 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace xenithium::core {
@@ -260,6 +262,93 @@ class GlobalRamCorpus {
   mutable std::atomic<uint64_t> recycle_hits_{0};
 };
 
+// Bounded per-verify-row prefetch output produced asynchronously while the GPU runs verify().
+struct VerifyPrefetchNode {
+  static constexpr int kMaxCands = 8;
+  int row = -1;
+  int cand_count = 0;
+  std::array<GlobalRamCorpus::RawCand, kMaxCands> cands{};
+  int recycle_count = 0;
+  std::array<int32_t, GlobalRamCorpus::kRecycleK> recycled{};
+};
+
+struct VerifyPrefetchResult {
+  static constexpr int kMaxRows = 16;  // covers B=1 beam8/beam16 verify shapes (R <= 16)
+  uint64_t request_id = 0;
+  uint64_t generation = 0;
+  int64_t base_pos = 0;
+  int rows = 0;
+  int min_match = 3;
+  int max_cont = 15;
+  int32_t vocab_limit = 0;
+  bool valid = false;
+  std::array<VerifyPrefetchNode, kMaxRows> nodes{};
+};
+
+// Self-contained value snapshot submitted before GPU verify(): holds zero raw pointers to Req or SuffixDrafter.
+struct VerifyPrefetchJob {
+  static constexpr int kMaxRows = VerifyPrefetchResult::kMaxRows;
+  uint64_t request_id = 0;
+  uint64_t generation = 0;
+  int64_t base_pos = 0;
+  int tail_len = 0;
+  std::array<int32_t, GlobalRamCorpus::kMaxMatch> tail{};
+  int rows = 0;
+  std::array<int32_t, kMaxRows> seg_tokens{};
+  std::array<int8_t, kMaxRows> seg_parents{};
+  int min_match = 3;
+  int max_cont = 15;
+  int32_t vocab_limit = 0;
+  std::shared_ptr<const GlobalRamCorpus> corpus;
+};
+
+// Reusable single-worker asynchronous host prefetcher for GlobalRamCorpus lookups during GPU verify().
+// Bounded O(1) memory (single pending slot + single completed result), lock-free corpus reads,
+// immediate cancellation, and deterministic join on take()/cancel_and_wait()/destruction.
+class SuffixPrefetcher {
+ public:
+  SuffixPrefetcher() = default;
+  ~SuffixPrefetcher();
+  SuffixPrefetcher(const SuffixPrefetcher &) = delete;
+  SuffixPrefetcher &operator=(const SuffixPrefetcher &) = delete;
+
+  // Non-blocking submit; lazily starts the background worker on first call. Returns generation > 0 (0 if empty).
+  uint64_t submit(VerifyPrefetchJob job);
+
+  // Deterministic join for `generation`: returns true and populates `out` if completed and uncancelled.
+  bool take(uint64_t generation, VerifyPrefetchResult &out);
+
+  // Non-blocking cancellation for `request_id` (0 cancels any active/pending job).
+  void cancel(uint64_t request_id = 0);
+
+  // Cancels matching work and blocks until no matching job is running or pending.
+  void cancel_and_wait(uint64_t request_id = 0);
+
+  uint64_t completed_jobs() const { return completed_jobs_.load(std::memory_order_relaxed); }
+  uint64_t cancelled_jobs() const { return cancelled_jobs_.load(std::memory_order_relaxed); }
+
+ private:
+  void worker_loop();
+
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::thread worker_;
+  bool started_ = false;
+  bool stop_ = false;
+  bool has_pending_ = false;
+  bool worker_running_ = false;
+  uint64_t next_gen_ = 0;
+  uint64_t running_gen_ = 0;
+  uint64_t running_req_id_ = 0;
+  uint64_t completed_gen_ = 0;
+  VerifyPrefetchJob pending_job_{};
+  VerifyPrefetchResult result_{};
+  std::atomic<uint64_t> cancel_gen_{0};
+  std::atomic<uint64_t> completed_jobs_{0};
+  std::atomic<uint64_t> cancelled_jobs_{0};
+};
+
 class SuffixDrafter {
  public:
   static constexpr int kWays = 8;
@@ -270,9 +359,23 @@ class SuffixDrafter {
   static constexpr int kLaunchSkipMatch = 16;
   static constexpr int kDraftlessColdMatch = 12;
   static constexpr float kLaunchSkipRate = 0.90f;
+  static constexpr int kBeamSkipMatch = 5;
+  static constexpr int kBeamSkipMinDrafts = 8;
+  static constexpr int kBeamFusionMaxNodes = 16;  // R <= 16 (root + up to 15 drafts, depth <= 15)
+  static constexpr float kBeamSkipRate = 0.50f;
   static constexpr float kNeuralTailConf = 0.60f;
   static constexpr int kDefaultTailMatch = 6;
   static constexpr size_t kDefaultBuckets = 4096;  // power of 2: 4096 x 8 x 4B = 128 KiB per order
+
+  struct BeamFusionResult {
+    bool modified = false;
+    int grafted_nodes = 0;
+    int pruned_nodes = 0;
+    int beam0_depth_before = 0;
+    int beam0_depth_after = 0;
+    int max_depth_after = 0;
+    uint64_t graft_mask = 0;  // bit j set iff node j (1..R-1) came from suffix/REST/recycling
+  };
 
   explicit SuffixDrafter(int min_order = kShortOrder, size_t buckets = kDefaultBuckets,
                          std::shared_ptr<GlobalRamCorpus> corpus = nullptr);
@@ -310,7 +413,28 @@ class SuffixDrafter {
   // Hybrid neural-to-suffix tail extension: treats history ++ neural_drafts as a virtual sequence
   // (without mutating the index) and checks both local SAM and attached GlobalRamCorpus.
   SuffixProposal propose_after(std::span<const int32_t> neural_drafts, int max_extra,
-                               int min_tail_match = kDefaultTailMatch) const;
+                               int min_tail_match = kDefaultTailMatch, int32_t vocab_limit = 0) const;
+
+  // Build a proposal from an asynchronous verify-time GlobalRamCorpus prefetch joined with the
+  // newly emitted `bonus_token` after `accepted_row` (falls back to synchronous corpus query on miss).
+  SuffixProposal propose_from_prefetch(const VerifyPrefetchResult &pref, int accepted_row, int32_t bonus_token,
+                                       int max_nodes, int max_depth, int min_match = 0, int32_t vocab_limit = 0,
+                                       bool build_tree = true);
+
+  // Fuse GlobalRamCorpus + local SAM + Token Recycling continuations into a non-empty beam tree
+  // (e.g. DSpark beam8/beam16) inside R <= max_nodes (<= 16), preserving Beam-0 depth-5 protection
+  // and exact causal parent invariants. Leaves `drafts` and `parents` bit-identical when no hit exists.
+  BeamFusionResult fuse_beam_tree(std::vector<int32_t> &drafts, std::vector<int> &parents,
+                                  const SuffixProposal &direct, int max_nodes = kBeamFusionMaxNodes,
+                                  int max_depth = kBeamFusionMaxNodes - 1, int min_leaf_match = kBeamSkipMatch,
+                                  int32_t vocab_limit = 0);
+
+  uint64_t last_graft_mask() const { return last_graft_mask_; }
+  int last_graft_count() const { return last_graft_count_; }
+  void clear_graft_state() {
+    last_graft_mask_ = 0;
+    last_graft_count_ = 0;
+  }
 
   // Periodic repetition and arithmetic / strided-counter extrapolation over the recent tail.
   SuffixProposal propose_series(int max_drafts, int32_t vocab_limit = 0) const;
@@ -319,6 +443,10 @@ class SuffixDrafter {
   // and recent SAM verification rate meets kLaunchSkipRate (or cold-start high-confidence span).
   bool replaces_launch(int match_len) const;
   bool replaces_launch(const SuffixProposal &proposal) const;
+
+  // Beam-tree launch-skip decision (P14-B): true on a high-confidence root suffix match
+  // (match_len >= 5, empirical rate >= 0.50, primary depth >= 8) so DSpark can be skipped cleanly.
+  bool replaces_beam_launch(const SuffixProposal &proposal) const;
 
   // Expected accepted draft tokens for a chain or candidate tree proposal.
   float expected_yield(int match_len, int prop_len) const;
@@ -373,6 +501,8 @@ class SuffixDrafter {
   int cursor_len_ = 0;
   float rate_ = 0.88f;  // unbiased initial prior; updated from actual SAM verifications
   uint32_t obs_ = 0;
+  uint64_t last_graft_mask_ = 0;
+  int last_graft_count_ = 0;
 };
 
 }  // namespace xenithium::core
