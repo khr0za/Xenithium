@@ -83,9 +83,25 @@ inline float markov_gumbel_host(uint64_t seed, uint64_t pos, uint32_t token) {
 struct MarkovSampleParams {
   uint64_t seed = 0;
   uint64_t pos = 0;
-  float inv_temp = 0.f;     // 0 => bit-exact greedy
-  float conf_cutoff = 0.f;  // > 0 => GPU confidence early-exit floor
+  float inv_temp = 0.f;        // 0 => bit-exact greedy
+  float conf_cutoff = 0.f;     // > 0 => GPU confidence early-exit floor
+  float beam0_drop_cut = 0.f;  // > 0 => greedy Beam-0 sharp-drop early-exit floor at depths 1..2
+  int32_t max_beam_depth = 0;  // > 0 => cap Markov beam expansion depth (1..DSpark::max_depth)
 };
+
+// Return true when greedy Beam-0 step_prob collapses at depth 1 (r == 0) or
+// drops sharply at depth 2 (r == 1) so expanding depths 3..5 would waste GPU work.
+inline bool markov_beam0_sharp_drop(int r, float p_cur, float p_prev, float drop_cut) {
+  if (!(drop_cut > 0.f)) return false;
+  if (r == 0) return !(p_cur >= drop_cut);
+  if (r == 1) {
+    const float abs_cut = drop_cut * 0.85f;
+    if (!(p_cur >= abs_cut)) return true;
+    const float cliff_cut = drop_cut * 1.6f;
+    if (p_prev >= 0.40f && p_cur < cliff_cut && p_cur < p_prev * 0.22f) return true;
+  }
+  return false;
+}
 
 inline constexpr int markov_max_slots = 16;
 
@@ -141,7 +157,8 @@ struct MarkovBeamTree {
 // slots with depth-calibrated continuation scores (compensating for flat T=1
 // [MASK] softmax decay on depths >= 2) while skipping duplicate (parent, token).
 inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, int32_t anchor,
-                                   int max_nodes, MarkovBeamTree &out, bool preserve_draw_order = false) {
+                                   int max_nodes, MarkovBeamTree &out, bool preserve_draw_order = false,
+                                   int max_depth_cap = 0, float beam0_drop_cut = 0.f) {
   out = {};
   if (max_nodes < 1) max_nodes = 1;
   if (max_nodes > markov_tree_max_nodes) max_nodes = markov_tree_max_nodes;
@@ -158,6 +175,44 @@ inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, 
   }
   mapped[0] = 0;
   const int n = cand_count < markov_beam_max_cand ? cand_count : markov_beam_max_cand;
+  int eff_depth = max_depth_cap > 0 ? max_depth_cap : markov_tree_max_nodes;
+  if (!preserve_draw_order && beam0_drop_cut > 0.f) {
+    int b0_1 = -1;
+    float best_p1 = -1.f;
+    for (int i = 1; i < n; ++i) {
+      if (cands[i].parent == 0 && cands[i].sib_rank == 0 && cands[i].cum_prob > best_p1) {
+        b0_1 = i;
+        best_p1 = cands[i].cum_prob;
+      }
+    }
+    if (b0_1 >= 0) {
+      const float p1 = cands[b0_1].step_prob;
+      if (markov_beam0_sharp_drop(0, p1, 1.f, beam0_drop_cut)) {
+        if (eff_depth > 1) eff_depth = 1;
+      } else {
+        int b0_2 = -1;
+        float best_p2 = -1.f;
+        for (int i = 1; i < n; ++i) {
+          if (cands[i].parent == b0_1 && cands[i].sib_rank == 0 && cands[i].cum_prob > best_p2) {
+            b0_2 = i;
+            best_p2 = cands[i].cum_prob;
+          }
+        }
+        if (b0_2 >= 0 && markov_beam0_sharp_drop(1, cands[b0_2].step_prob, p1, beam0_drop_cut)) {
+          bool alt_strong = false;
+          const float alt_floor = beam0_drop_cut * 1.5f;
+          for (int i = 1; i < n; ++i) {
+            if (i != b0_2 && cands[i].depth == 2 && cands[i].step_prob >= beam0_drop_cut &&
+                cands[i].cum_prob >= alt_floor) {
+              alt_strong = true;
+              break;
+            }
+          }
+          if (!alt_strong && eff_depth > 2) eff_depth = 2;
+        }
+      }
+    }
+  }
   auto add_node = [&](int idx) {
     const int r = out.count++;
     mapped[idx] = static_cast<int8_t>(r);
@@ -174,7 +229,8 @@ inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, 
       int best = -1;
       float best_p = -1.f;
       for (int i = 1; i < n; ++i) {
-        if (mapped[i] >= 0 || cands[i].parent != cur || cands[i].sib_rank != 0) continue;
+        if (mapped[i] >= 0 || cands[i].parent != cur || cands[i].sib_rank != 0 || cands[i].depth > eff_depth)
+          continue;
         const float cp = cands[i].cum_prob;
         if (cp > 0.f && (best < 0 || cp > best_p)) {
           best = i;
@@ -190,7 +246,7 @@ inline void build_markov_beam_tree(const MarkovBeamCand *cands, int cand_count, 
     int best = -1;
     float best_sc = -1.f;
     for (int i = 1; i < n; ++i) {
-      if (mapped[i] >= 0) continue;
+      if (mapped[i] >= 0 || cands[i].depth > eff_depth) continue;
       const int p = cands[i].parent;
       if (p < 0 || p >= n || mapped[p] < 0) continue;
       if (preserve_draw_order && cands[i].sib_rank != next_sib[p]) continue;
@@ -437,7 +493,23 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
       }
     }
     int next_active = 0;
-    if (st.cand_count > start_cand) {
+    const int depth_cap = sample.max_beam_depth > 0 ? sample.max_beam_depth : 0;
+    const float drop_cut = (!stochastic && sample.beam0_drop_cut > 0.f) ? sample.beam0_drop_cut : 0.f;
+    const bool hit_depth_cap = depth_cap > 0 && (r + 1) >= depth_cap;
+    bool beam0_drop = false;
+    if (!hit_depth_cap && drop_cut > 0.f && st.cand_count > start_cand && st.cands[start_cand].parent == st.prev_cand[0]) {
+      beam0_drop = markov_beam0_sharp_drop(r, st.cands[start_cand].step_prob, st.beam_cum_prob[0], drop_cut);
+      if (beam0_drop && r == 1) {
+        const float alt_floor = drop_cut * 1.5f;
+        for (int i = start_cand + 1; i < st.cand_count; ++i) {
+          if (st.cands[i].step_prob >= drop_cut && st.cands[i].cum_prob >= alt_floor) {
+            beam0_drop = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!hit_depth_cap && !beam0_drop && st.cand_count > start_cand) {
       int chosen[markov_beam_width]{};
       // Gate Beam 0 on marginal step_prob so cumulative T=1 softmax decay does not
       // abort confident depth 2..5 main-chain expansions while uniform/flat logits stop at depth 1.
@@ -1271,7 +1343,25 @@ inline void beam_merge(sycl::queue &q, int r, const int32_t *anchor, const kerne
       }
     }
     int next_active = 0;
-    if (state->cand_count > start_cand) {
+    const int depth_cap = (sample_dev && sample_dev->max_beam_depth > 0) ? sample_dev->max_beam_depth : 0;
+    const bool is_stoch = sample_dev && sample_dev->inv_temp > 0.f;
+    const float drop_cut = (!is_stoch && sample_dev && sample_dev->beam0_drop_cut > 0.f) ? sample_dev->beam0_drop_cut : 0.f;
+    const bool hit_depth_cap = depth_cap > 0 && (r + 1) >= depth_cap;
+    bool beam0_drop = false;
+    if (!hit_depth_cap && drop_cut > 0.f && state->cand_count > start_cand &&
+        state->cands[start_cand].parent == state->prev_cand[0]) {
+      beam0_drop = markov_beam0_sharp_drop(r, state->cands[start_cand].step_prob, state->beam_cum_prob[0], drop_cut);
+      if (beam0_drop && r == 1) {
+        const float alt_floor = drop_cut * 1.5f;
+        for (int i = start_cand + 1; i < state->cand_count; ++i) {
+          if (state->cands[i].step_prob >= drop_cut && state->cands[i].cum_prob >= alt_floor) {
+            beam0_drop = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!hit_depth_cap && !beam0_drop && state->cand_count > start_cand) {
       const float cut = (sample_dev && sample_dev->conf_cutoff > 0.f) ? sample_dev->conf_cutoff : 0.f;
       int c0 = start_cand, c1 = -1, c2 = -1, c3 = -1;
       if (!(cut > 0.f) || state->cands[c0].step_prob >= cut) {
@@ -1319,7 +1409,12 @@ inline void beam_tree(sycl::queue &q, const int32_t *anchor, const MarkovBeamSta
                       MarkovBeamTree *out_tree, const MarkovSampleParams *sample_dev = nullptr) {
   q.parallel_for<DSparkBeamTree>(sycl::range<1>(1), [=](sycl::id<1>) {
     const bool preserve_order = sample_dev && sample_dev->inv_temp > 0.f;
-    build_markov_beam_tree(state->cands, state->cand_count, anchor[0], max_nodes, *out_tree, preserve_order);
+    const int depth_cap = (sample_dev && sample_dev->max_beam_depth > 0) ? sample_dev->max_beam_depth : 0;
+    const float drop_cut = (!preserve_order && sample_dev && sample_dev->beam0_drop_cut > 0.f)
+                               ? sample_dev->beam0_drop_cut
+                               : 0.f;
+    build_markov_beam_tree(state->cands, state->cand_count, anchor[0], max_nodes, *out_tree, preserve_order,
+                           depth_cap, drop_cut);
   });
 }
 }  // namespace markov_detail

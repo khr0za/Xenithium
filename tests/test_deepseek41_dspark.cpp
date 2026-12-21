@@ -1988,7 +1988,7 @@ static void check_p12a_beam16_turbo() {
       throw std::runtime_error("P12-A: suffix-extended beam16 diverged from greedy target");
   }
 
-  // 4. Canonical {6, 8, 12, 16} EcoSpec trimming and smart async pre-draft skip on lookup hit.
+  // 4. Canonical {2, 4, 6, 8, 12, 16} EcoSpec trimming and smart async pre-draft skip on lookup hit.
   d::DSparkSchedule<SuffixBeamMock> csched(sm, 1, {.tree = 16, .tree_seqs = 1, .lookup = 0});
   csched.begin(0);
   csched.cost_model().observe(1, 10.8);
@@ -1996,8 +1996,8 @@ static void check_p12a_beam16_turbo() {
   csched.cost_model().observe(16, 42.0);
   const auto trimmed = csched.first(0, 70, 5, 1);
   const int rows_out = 1 + static_cast<int>(trimmed.size());
-  if (rows_out != 6 && rows_out != 8 && rows_out != 12 && rows_out != 16)
-    throw std::runtime_error("P12-A: calibrated beam_proposals did not snap to canonical {6,8,12,16} bucket");
+  if (rows_out != 2 && rows_out != 4 && rows_out != 6 && rows_out != 8 && rows_out != 12 && rows_out != 16)
+    throw std::runtime_error("P12-A: calibrated beam_proposals did not snap to canonical {2,4,6,8,12,16} bucket");
 
   struct AsyncLookupMock {
     struct Cfg { int vocab = 512; } cfg;
@@ -2042,6 +2042,435 @@ static void check_p12a_beam16_turbo() {
             << ", lookup async skip=0 submits\n";
 }
 
+// Verify P14-A: online per-depth empirical acceptance calibration p_cal(d, step_prob),
+// greedy Beam-0 depth-5 spine protection in rerank_beam_tree_ecospec, canonical
+// DynaSpec bucket selection across {2, 4, 6, 8, 12, 16}, lossless Beam-0 confidence
+// early-exit (depth 1/2 sharp drop, adaptive depth cap, bit-identical normal path),
+// and exact NativeTreeMask + greedy target parity through DSparkSchedule.
+static void check_p14a_dynaspec_calibrated() {
+  namespace d = xenithium::arch::deepseek41;
+  namespace k = xenithium::kernels;
+  using namespace xenithium::arch::deepseek41::spark;
+
+  // 1. Monotonic priors, fixed-point calibration, empirical pos_accept fitting, and sibling conservation.
+  for (int j = 0; j < 8; ++j) {
+    const float pa = d::DepthAcceptCalibrator::prior_accept(j);
+    const float pr = d::DepthAcceptCalibrator::prior_raw_prob(j);
+    if (!(pa > 0.f && pa < 1.f && pr > 0.f && pr < 1.f))
+      throw std::runtime_error("P14-A: prior_accept/prior_raw_prob out of (0,1)");
+    if (j > 0 && (pa > d::DepthAcceptCalibrator::prior_accept(j - 1) ||
+                  pr > d::DepthAcceptCalibrator::prior_raw_prob(j - 1)))
+      throw std::runtime_error("P14-A: calibration priors are not monotonically non-increasing");
+    const float fp = d::DepthAcceptCalibrator::calibrate_step(j, pr, nullptr);
+    if (std::abs(fp - pa) > 1e-5f)
+      throw std::runtime_error("P14-A: calibrate_step fixed point violated at prior_raw_prob");
+  }
+  const float pa_hard[15] = {0.35f, 0.25f, 0.18f, 0.12f, 0.08f, 0.08f, 0.08f, 0.08f,
+                             0.08f, 0.08f, 0.08f, 0.08f, 0.08f, 0.08f, 0.08f};
+  const float pr_hard[15] = {0.30f, 0.20f, 0.15f, 0.12f, 0.10f, 0.10f, 0.10f, 0.10f,
+                             0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+  const float pa_easy[15] = {0.90f, 0.85f, 0.80f, 0.76f, 0.72f, 0.70f, 0.68f, 0.66f,
+                             0.64f, 0.62f, 0.60f, 0.58f, 0.56f, 0.54f, 0.52f};
+  const float pr_easy[15] = {0.70f, 0.60f, 0.52f, 0.45f, 0.40f, 0.38f, 0.36f, 0.34f,
+                             0.32f, 0.30f, 0.28f, 0.26f, 0.24f, 0.22f, 0.20f};
+  const int obs_warm[15] = {20, 20, 20, 20, 20, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10};
+  const float p_hard_d0 = d::DepthAcceptCalibrator::calibrate_step(0, 0.45f, pa_hard, obs_warm, pr_hard);
+  const float p_easy_d0 = d::DepthAcceptCalibrator::calibrate_step(0, 0.45f, pa_easy, obs_warm, pr_easy);
+  const float p_sudden_hard = d::DepthAcceptCalibrator::calibrate_step(0, 0.06f, pa_easy, obs_warm, pr_easy);
+  if (!(p_easy_d0 > p_hard_d0 + 0.20f) || !(p_sudden_hard < 0.40f))
+    throw std::runtime_error("P14-A: empirical pos_accept/pos_raw_prob calibration shift failed");
+
+  // 2. Beam-0 depth-5 spine protection inside rerank_beam_tree_ecospec (greedy mode)
+  // while preserving Plackett-Luce sibling draw order in stochastic mode.
+  d::DraftCostNNLS cost_iq3(1.0);
+  cost_iq3.observe(1, 10.2);
+  cost_iq3.observe(4, 13.7);
+  cost_iq3.observe(8, 18.2);
+  cost_iq3.observe(16, 26.6);
+  {
+    MarkovBeamTree raw{};
+    raw.count = 16;
+    raw.ids[0] = 99;
+    raw.parent[0] = -1;
+    raw.step_prob[0] = raw.cum_prob[0] = 1.f;
+    // Beam-0 depth-5 spine suffers heavy raw T=1 softmax decay (cum_prob[5] = 0.00032).
+    const int32_t spine_tok[5] = {10, 20, 30, 40, 50};
+    const float spine_sp[5] = {0.30f, 0.24f, 0.20f, 0.16f, 0.14f};
+    float cp = 1.f;
+    for (int i = 1; i <= 5; ++i) {
+      cp *= spine_sp[i - 1];
+      raw.ids[i] = spine_tok[i - 1];
+      raw.parent[i] = static_cast<int8_t>(i - 1);
+      raw.step_prob[i] = spine_sp[i - 1];
+      raw.cum_prob[i] = cp;
+    }
+    // 10 shallow alternates with much higher raw cum_prob than Beam-0 depths 3..5.
+    const int8_t alt_par[10] = {0, 0, 0, 6, 7, 8, 1, 1, 2, 2};
+    const float alt_sp[10] = {0.25f, 0.22f, 0.18f, 0.40f, 0.35f, 0.30f, 0.28f, 0.24f, 0.26f, 0.22f};
+    for (int j = 0; j < 10; ++j) {
+      const int r = 6 + j;
+      raw.ids[r] = 200 + j;
+      raw.parent[r] = alt_par[j];
+      raw.step_prob[r] = alt_sp[j];
+      raw.cum_prob[r] = raw.cum_prob[alt_par[j]] * alt_sp[j];
+    }
+    d::NativeTreeMask::build_unchecked(raw.parent, raw.count, raw.mask);
+
+    for (int cap : {6, 8, 12, 16}) {
+      d::EcoSpecTree eco{};
+      d::rerank_beam_tree_ecospec(raw, cap, cost_iq3, eco, /*preserve_draw_order=*/false);
+      if (eco.count != cap || eco.mask.max_depth != 5)
+        throw std::runtime_error("P14-A: rerank_beam_tree_ecospec starved greedy Beam-0 depth-5 spine");
+      for (int i = 1; i <= 5; ++i) {
+        if (eco.ids[i] != spine_tok[i - 1] || eco.parent[i] != i - 1)
+          throw std::runtime_error("P14-A: greedy Beam-0 spine displaced from rows 1..5");
+      }
+      const auto chk = d::NativeTreeMask::from_parents(eco.parent, eco.count);
+      for (int r = 0; r < eco.count; ++r) {
+        if (eco.mask.tree_mask[r] != chk.tree_mask[r])
+          throw std::runtime_error("P14-A: rerank_beam_tree_ecospec NativeTreeMask mismatch");
+      }
+    }
+    // Stochastic mode keeps valid Plackett-Luce sibling draw order without forcing greedy spine first.
+    d::EcoSpecTree eco_st{};
+    d::rerank_beam_tree_ecospec(raw, 8, cost_iq3, eco_st, /*preserve_draw_order=*/true);
+    if (eco_st.count != 8 || eco_st.ids[0] != 99 || eco_st.parent[0] != -1)
+      throw std::runtime_error("P14-A: stochastic rerank_beam_tree_ecospec failed");
+    const auto chk_st = d::NativeTreeMask::from_parents(eco_st.parent, eco_st.count);
+    for (int r = 0; r < eco_st.count; ++r) {
+      if (eco_st.mask.tree_mask[r] != chk_st.tree_mask[r])
+        throw std::runtime_error("P14-A: stochastic rerank_beam_tree_ecospec NativeTreeMask mismatch");
+    }
+  }
+
+  // 3. Canonical DynaSpec bucket selection across all 6 buckets {2, 4, 6, 8, 12, 16} + mass conservation.
+  const int8_t par_std[16] = {-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 1, 10, 0, 12, 2, 14};
+  const int8_t par_suf[16] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 12, 1, 14};
+  const int8_t par_rich[16] = {-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 9, 0, 11, 12, 13, 14};
+  const float sp_r2[16] = {1.f, 0.06f, 0.05f, 0.04f, 0.03f, 0.02f, 0.05f, 0.04f,
+                           0.03f, 0.02f, 0.04f, 0.03f, 0.04f, 0.03f, 0.03f, 0.02f};
+  const float sp_r4[16] = {1.f, 0.35f, 0.25f, 0.04f, 0.02f, 0.01f, 0.06f, 0.04f,
+                           0.02f, 0.01f, 0.04f, 0.02f, 0.03f, 0.01f, 0.02f, 0.01f};
+  const float sp_r6[16] = {1.f, 0.88f, 0.82f, 0.76f, 0.72f, 0.68f, 0.04f, 0.10f,
+                           0.08f, 0.05f, 0.03f, 0.08f, 0.02f, 0.05f, 0.02f, 0.05f};
+  const float sp_r8[16] = {1.f, 0.48f, 0.65f, 0.55f, 0.45f, 0.35f, 0.42f, 0.70f,
+                           0.60f, 0.50f, 0.05f, 0.10f, 0.03f, 0.08f, 0.03f, 0.08f};
+  const float sp_r12[16] = {1.f, 0.82f, 0.82f, 0.82f, 0.82f, 0.82f, 0.82f, 0.82f,
+                            0.82f, 0.82f, 0.82f, 0.82f, 0.05f, 0.10f, 0.04f, 0.08f};
+  const float sp_r16[16] = {1.f, 0.36f, 0.70f, 0.65f, 0.60f, 0.55f, 0.34f, 0.70f,
+                            0.65f, 0.60f, 0.55f, 0.26f, 0.70f, 0.65f, 0.60f, 0.55f};
+  // Verify sibling probability mass conservation <= 1.0 under every parent on the rich 3-way tree.
+  float cal_rich[16]{};
+  d::DepthAcceptCalibrator::calibrate_tree_cum_probs(par_rich, sp_r16, 16, nullptr, nullptr, nullptr, cal_rich);
+  for (int u = 0; u < 16; ++u) {
+    float csum = 0.f;
+    for (int r = 1; r < 16; ++r)
+      if (par_rich[r] == u && cal_rich[u] > 0.f) csum += cal_rich[r] / cal_rich[u];
+    if (csum > 1.0001f) throw std::runtime_error("P14-A: sibling calibrated mass exceeded 1.0");
+  }
+  const int b2 = cost_iq3.pick_tree_nodes(par_std, sp_r2, 16, nullptr, nullptr, nullptr, 1.5, true);
+  const int b4 = cost_iq3.pick_tree_nodes(par_std, sp_r4, 16, nullptr, nullptr, nullptr, 1.5, true);
+  const int b6 = cost_iq3.pick_tree_nodes(par_std, sp_r6, 16, nullptr, nullptr, nullptr, 1.5, true);
+  const int b8 = cost_iq3.pick_tree_nodes(par_std, sp_r8, 16, nullptr, nullptr, nullptr, 1.5, true);
+  const int b12 = cost_iq3.pick_tree_nodes(par_suf, sp_r12, 16, nullptr, nullptr, nullptr, 1.5, true);
+  const int b16 = cost_iq3.pick_tree_nodes(par_rich, sp_r16, 16, nullptr, nullptr, nullptr, 1.5, true);
+  if (b2 != 2 || b4 != 4 || b6 != 6 || b8 != 8 || b12 != 12 || b16 != 16)
+    throw std::runtime_error("P14-A: DynaSpec bucket selection missed {2,4,6,8,12,16} regimes: got " +
+                             std::to_string(b2) + "," + std::to_string(b4) + "," + std::to_string(b6) + "," +
+                             std::to_string(b8) + "," + std::to_string(b12) + "," + std::to_string(b16));
+  // Hard empirical slot must shrink rich-tree bucket compared to easy empirical slot.
+  const int b16_hard = cost_iq3.pick_tree_nodes(par_rich, sp_r16, 16, pa_hard, obs_warm, pr_hard, 1.5, true);
+  const int b16_easy = cost_iq3.pick_tree_nodes(par_rich, sp_r16, 16, pa_easy, obs_warm, pr_easy, 1.5, true);
+  if (!(b16_hard < b16_easy))
+    throw std::runtime_error("P14-A: hard empirical pos_accept did not tighten bucket vs easy slot");
+
+  // 4. Lossless Beam-0 confidence early-exit in markov_beam_expand_ref & build_markov_beam_tree:
+  // (a) depth-1 drop, (b) depth-2 sharp cliff, (c) strong-alt rescue, (d) adaptive max_beam_depth,
+  // (e) 100% bit-identical output on normal/high-confidence steps.
+  constexpr int vocab = 256, depth = 5, width = markov_width;
+  std::vector<uint16_t> w1(static_cast<size_t>(vocab) * width, 0);
+  std::vector<uint16_t> w2(static_cast<size_t>(vocab) * width, 0);
+  auto set_edge = [&](int from, int to, int ch, float strength) {
+    w1[static_cast<size_t>(from) * width + ch] = k::bf16_bits(1.f);
+    w2[static_cast<size_t>(to) * width + ch] = k::bf16_bits(strength);
+  };
+  const int main_seq[depth] = {10, 20, 30, 40, 50};
+  const int alt_seq[depth] = {11, 21, 31, 41, 51};
+  set_edge(7, 10, 0, 1.5f);
+  set_edge(7, 11, 0, 1.3f);
+  for (int r = 1; r < depth; ++r) {
+    set_edge(main_seq[r - 1], main_seq[r], r, 1.5f);
+    set_edge(alt_seq[r - 1], alt_seq[r], 8 + r, 1.5f);
+  }
+  std::vector<int8_t> w2_packed;
+  std::vector<float> w2_scale;
+  quantize_pack_markov_w2(w2.data(), vocab, w2_packed, w2_scale);
+
+  // (a) Depth-1 collapse (top-1 step_prob ~ 0.05 < beam0_drop_cut = 0.10) halts at depth 1.
+  std::vector<float> d1_drop_logits(static_cast<size_t>(depth) * vocab, 0.f);
+  for (int r = 0; r < depth; ++r) d1_drop_logits[static_cast<size_t>(r) * vocab + main_seq[r]] = 1.2f;
+  MarkovBeamTree t_d1{};
+  int st_d1 = 0;
+  markov_beam_expand_ref(7, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), d1_drop_logits.data(),
+                         0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 0}, t_d1,
+                         nullptr, nullptr, nullptr, &st_d1);
+  if (st_d1 != 1 || t_d1.mask.max_depth != 1 || t_d1.count > 5)
+    throw std::runtime_error("P14-A: Beam-0 depth-1 sharp drop did not halt at depth 1");
+
+  // (b) Depth-2 sharp relative cliff (strong depth 1 ~ 0.92, cliff at depth 2 ~ 0.115 < 0.92*0.22) halts at depth 2.
+  std::vector<float> d2_cliff_logits(static_cast<size_t>(depth) * vocab, 0.f);
+  d2_cliff_logits[0 * vocab + main_seq[0]] = 6.5f;  // depth 1 very confident (~0.92)
+  for (int r = 1; r < depth; ++r) d2_cliff_logits[static_cast<size_t>(r) * vocab + main_seq[r]] = 2.0f;
+  MarkovBeamTree t_d2{};
+  int st_d2 = 0;
+  markov_beam_expand_ref(7, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), d2_cliff_logits.data(),
+                         0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 0}, t_d2,
+                         nullptr, nullptr, nullptr, &st_d2);
+  if (st_d2 != 2 || t_d2.mask.max_depth != 2)
+    throw std::runtime_error("P14-A: Beam-0 depth-2 sharp cliff did not halt at depth 2");
+
+  // (c) Strong alternate beam at depth 2 (via Markov bigram edge 11->21 while Beam-0 10->20 collapses)
+  // rescues expansion past depth 2.
+  std::vector<uint16_t> w1_r = w1;
+  std::vector<uint16_t> w2_r = w2;
+  w1_r[static_cast<size_t>(alt_seq[0]) * width + 9] = k::bf16_bits(4.0f);
+  w2_r[static_cast<size_t>(alt_seq[1]) * width + 9] = k::bf16_bits(1.75f);  // dot = 7.0 ONLY on alt beam 11 -> 21
+  std::vector<int8_t> w2_r_packed;
+  std::vector<float> w2_r_scale;
+  quantize_pack_markov_w2(w2_r.data(), vocab, w2_r_packed, w2_r_scale);
+  std::vector<float> d2_rescue_logits(static_cast<size_t>(depth) * vocab, 0.f);
+  d2_rescue_logits[0 * vocab + main_seq[0]] = 5.4f;
+  d2_rescue_logits[0 * vocab + alt_seq[0]] = 5.3f;
+  // At r = 1 base logits are flat 0.0: Beam-0 (10->20, dot=1.5) collapses to ~0.017 < 0.085,
+  // while Beam-1 (11->21, dot=7.0) stays strong (~0.81, cum_prob ~ 0.30 >= 0.15) and rescues depths 3..5.
+  for (int r = 2; r < depth; ++r) {
+    d2_rescue_logits[static_cast<size_t>(r) * vocab + alt_seq[r]] = 5.5f;
+    d2_rescue_logits[static_cast<size_t>(r) * vocab + main_seq[r]] = 4.5f;
+  }
+  MarkovBeamTree t_rescue{};
+  int st_rescue = 0;
+  markov_beam_expand_ref(7, depth, vocab, w1_r.data(), w2_r_packed.data(), w2_r_scale.data(), d2_rescue_logits.data(),
+                         0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 0}, t_rescue,
+                         nullptr, nullptr, nullptr, &st_rescue);
+  if (st_rescue != depth || t_rescue.mask.max_depth < 4)
+    throw std::runtime_error("P14-A: depth-2 early-exit prematurely killed strong alternate beam");
+
+  // (d) Normal/high-confidence logits are 100% bit-identical with beam0_drop_cut enabled,
+  // while adaptive max_beam_depth = 2 halts cleanly at depth 2.
+  std::vector<float> conf_logits(static_cast<size_t>(depth) * vocab, 0.f);
+  for (int r = 0; r < depth; ++r) {
+    float *rl = conf_logits.data() + static_cast<size_t>(r) * vocab;
+    rl[main_seq[r]] = 5.0f;
+    rl[alt_seq[r]] = 4.2f;
+    rl[main_seq[r] + 2] = 3.5f;
+  }
+  MarkovBeamTree t_base{}, t_drop{}, t_cap2{};
+  int st_base = 0, st_drop = 0, st_cap2 = 0;
+  markov_beam_expand_ref(7, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), conf_logits.data(),
+                         0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.f, 0}, t_base,
+                         nullptr, nullptr, nullptr, &st_base);
+  markov_beam_expand_ref(7, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), conf_logits.data(),
+                         0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 0}, t_drop,
+                         nullptr, nullptr, nullptr, &st_drop);
+  markov_beam_expand_ref(7, depth, vocab, w1.data(), w2_packed.data(), w2_scale.data(), conf_logits.data(),
+                         0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 2}, t_cap2,
+                         nullptr, nullptr, nullptr, &st_cap2);
+  if (st_base != depth || st_drop != depth || t_base.count != t_drop.count || st_cap2 != 2 ||
+      t_cap2.mask.max_depth != 2)
+    throw std::runtime_error("P14-A: normal-confidence bit-exact parity or max_beam_depth=2 failed");
+  for (int i = 0; i < t_base.count; ++i) {
+    if (t_base.ids[i] != t_drop.ids[i] || t_base.parent[i] != t_drop.parent[i] ||
+        t_base.step_prob[i] != t_drop.step_prob[i] || t_base.cum_prob[i] != t_drop.cum_prob[i] ||
+        t_base.mask.tree_mask[i] != t_drop.mask.tree_mask[i])
+      throw std::runtime_error("P14-A: beam0_drop_cut altered normal-confidence MarkovBeamTree");
+  }
+  // Host build_markov_beam_tree early-exit cap matches depth-2 halt cleanly.
+  MarkovBeamCand hcands[12]{};
+  hcands[0] = {7, -1, 0, 0, 1.f, 1.f, 0.f};
+  hcands[1] = {10, 0, 1, 0, 0.80f, 0.80f, 5.f};
+  hcands[2] = {11, 0, 1, 1, 0.05f, 0.05f, 1.f};
+  hcands[3] = {20, 1, 2, 0, 0.06f, 0.048f, 0.8f};  // sharp cliff at depth 2
+  hcands[4] = {30, 3, 3, 0, 0.50f, 0.024f, 3.f};
+  hcands[5] = {40, 4, 4, 0, 0.50f, 0.012f, 3.f};
+  MarkovBeamTree ht_full{}, ht_drop{}, ht_cap2{};
+  build_markov_beam_tree(hcands, 6, 7, 16, ht_full, false);
+  build_markov_beam_tree(hcands, 6, 7, 16, ht_drop, false, 0, 0.10f);
+  build_markov_beam_tree(hcands, 6, 7, 16, ht_cap2, false, 2, 0.f);
+  if (ht_full.mask.max_depth != 4 || ht_drop.mask.max_depth != 2 || ht_cap2.mask.max_depth != 2)
+    throw std::runtime_error("P14-A: host build_markov_beam_tree early-exit or depth cap mismatch");
+
+  // 5. End-to-end DSparkSchedule DynaSpec run: hard vs easy regimes select R=2..16 dynamically
+  // while preserving 100% lossless bit-exact greedy target output and valid NativeTreeMask.
+  struct DynaSpecMock {
+    struct Cfg { int vocab = 512; } cfg;
+    const Cfg &config() const { return cfg; }
+    int64_t capacity() const { return 256; }
+    int step_rows_cap() const { return 32; }
+    int draft_depth() const { return 5; }
+    bool tree_enabled() const { return true; }
+    bool step_recorded() const { return true; }
+    int64_t position(int) const { return static_cast<int64_t>(hist.size()) - 1; }
+    uint64_t mix(uint64_t h, int32_t t) const {
+      h ^= uint64_t(uint32_t(t)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0xbf58476d1ce4e5b9ull;
+    }
+    int32_t pick(uint64_t h) const { return int32_t(1 + ((h >> 17) % 499)); }
+    std::vector<uint64_t> hist{0x13579bdf2468ace0ull};
+    std::vector<uint64_t> node_state;
+    std::vector<int32_t> last_picks;
+    int regime = 0;  // 0: hard (R=2), 1: confident chain (R=6), 2: 2-way fork (R=8)
+    std::vector<int> seen_rows;
+
+    MarkovBeamTree draft_beam_tree(int, int32_t anchor, int depth, int budget) {
+      MarkovBeamTree t{};
+      const int n = std::min(budget, 16);
+      t.count = n;
+      t.ids[0] = anchor;
+      t.parent[0] = -1;
+      t.step_prob[0] = t.cum_prob[0] = 1.f;
+      uint64_t h0 = mix(hist.back(), anchor);
+      uint64_t h = h0;
+      float cp = 1.f;
+      const float main_sp[5] = {regime == 0 ? 0.05f : (regime == 1 ? 0.85f : 0.48f),
+                                regime == 0 ? 0.05f : (regime == 1 ? 0.85f : 0.65f),
+                                regime == 0 ? 0.05f : (regime == 1 ? 0.85f : 0.55f),
+                                regime == 0 ? 0.05f : (regime == 1 ? 0.85f : 0.45f),
+                                regime == 0 ? 0.05f : (regime == 1 ? 0.85f : 0.35f)};
+      for (int i = 1; i <= std::min(depth, n - 1); ++i) {
+        const int32_t exact = pick(h);
+        const int32_t tok = (regime == 1) ? exact : ((exact % 499) + 1);
+        const float sp = main_sp[i - 1];
+        cp *= sp;
+        t.ids[i] = tok;
+        t.parent[i] = static_cast<int8_t>(i - 1);
+        t.step_prob[i] = sp;
+        t.cum_prob[i] = cp;
+        h = mix(h, tok);
+      }
+      if (regime == 2 && n >= 10) {
+        uint64_t ha = h0;
+        const float asp[4] = {0.42f, 0.70f, 0.60f, 0.50f};
+        float acp = 1.f;
+        int prev = 0;
+        for (int j = 0; j < 4; ++j) {
+          const int r = 6 + j;
+          const int32_t atok = pick(ha);
+          acp *= asp[j];
+          t.ids[r] = atok;
+          t.parent[r] = static_cast<int8_t>(prev);
+          t.step_prob[r] = asp[j];
+          t.cum_prob[r] = acp;
+          ha = mix(ha, atok);
+          prev = r;
+        }
+        for (int i = 10; i < n; ++i) {
+          t.ids[i] = static_cast<int32_t>(300 + i);
+          t.parent[i] = static_cast<int8_t>((i - 10) % 3);
+          t.step_prob[i] = 0.03f;
+          t.cum_prob[i] = 0.01f;
+        }
+      } else {
+        for (int i = depth + 1; i < n; ++i) {
+          t.ids[i] = static_cast<int32_t>(300 + i);
+          t.parent[i] = static_cast<int8_t>((i - depth - 1) % 3);
+          t.step_prob[i] = 0.03f;
+          t.cum_prob[i] = 0.01f;
+        }
+      }
+      d::NativeTreeMask::build_unchecked(t.parent, t.count, t.mask);
+      return t;
+    }
+    void verify_tree_mask(int, const int32_t *toks, const d::NativeTreeMask &mask) {
+      seen_rows.push_back(mask.rows);
+      node_state.resize(static_cast<size_t>(mask.rows));
+      last_picks.resize(static_cast<size_t>(mask.rows));
+      for (int r = 0; r < mask.rows; ++r) {
+        uint64_t h = hist.back();
+        for (int j = 0; j < mask.rows; ++j)
+          if (mask.attends(r, j)) h = mix(h, toks[j]);
+        node_state[static_cast<size_t>(r)] = h;
+        last_picks[static_cast<size_t>(r)] = pick(h);
+      }
+    }
+    void accept_tree_path(int, const int *path, int n) {
+      for (int i = 0; i < n; ++i) hist.push_back(node_state[static_cast<size_t>(path[i])]);
+    }
+    void verify_batch(const std::vector<int> &, const int32_t *toks, int width) {
+      seen_rows.push_back(width);
+      last_picks.clear();
+      for (int i = 0; i < width; ++i) {
+        hist.push_back(mix(hist.back(), toks[i]));
+        last_picks.push_back(pick(hist.back()));
+      }
+    }
+    void discard_suffix(int n, int) { hist.resize(hist.size() - static_cast<size_t>(n)); }
+    std::vector<d::DraftRow> draft_batch(const std::vector<int> &, const std::vector<int32_t> &, int) { return {}; }
+    std::vector<int32_t> tokens(int rows) const { return {last_picks.begin(), last_picks.begin() + rows}; }
+    void logits(int, std::vector<float> &) {}
+  };
+
+  DynaSpecMock dm;
+  d::DSparkSchedule<DynaSpecMock> dsched(dm, 1, {.tree = 16, .tree_seqs = 1, .lookup = 0});
+  dsched.begin(0);
+  dsched.cost_model().observe(1, 10.2);
+  dsched.cost_model().observe(4, 13.7);
+  dsched.cost_model().observe(8, 18.2);
+  dsched.cost_model().observe(16, 26.6);
+  int32_t cur_tok = 17;
+  dm.regime = 0;
+  auto drafts = dsched.first(0, cur_tok, 5, 1);
+  if (1 + static_cast<int>(drafts.size()) != 2)
+    throw std::runtime_error("P14-A: DSparkSchedule did not drop hard token to R=2");
+  std::vector<int32_t> emitted_all;
+  for (int step = 0; step < 6; ++step) {
+    std::vector<int32_t> seg{cur_tok};
+    seg.insert(seg.end(), drafts.begin(), drafts.end());
+    const auto &par = dsched.parents(0);
+    dsched.verify({{0, seg.data(), static_cast<int>(seg.size()), par.empty() ? nullptr : par.data()}});
+    std::vector<int32_t> pks(seg.size());
+    dsched.picks(static_cast<int>(seg.size()), pks.data());
+    std::vector<int> path{0};
+    std::vector<int32_t> em{pks[0]};
+    int cur = 0;
+    while (true) {
+      int nxt = -1;
+      for (int r = cur + 1; r < static_cast<int>(seg.size()); ++r) {
+        const int p = par.empty() ? (r - 1) : par[static_cast<size_t>(r)];
+        if (p == cur && seg[static_cast<size_t>(r)] == em.back()) { nxt = r; break; }
+      }
+      if (nxt < 0) break;
+      path.push_back(nxt);
+      em.push_back(pks[static_cast<size_t>(nxt)]);
+      cur = nxt;
+    }
+    emitted_all.insert(emitted_all.end(), em.begin(), em.end());
+    cur_tok = em.back();
+    dm.regime = (step + 1 < 2) ? 0 : (step + 1 < 4 ? 1 : 2);
+    drafts = dsched.accept({{static_cast<int>(path.size()), em.data(), 5, par.empty() ? nullptr : path.data()}})[0];
+  }
+  uint64_t ref_h = 0x13579bdf2468ace0ull;
+  int32_t ref_t = 17;
+  for (int32_t got : emitted_all) {
+    ref_h = dm.mix(ref_h, ref_t);
+    if (got != dm.pick(ref_h))
+      throw std::runtime_error("P14-A: DynaSpec adaptive schedule diverged from exact greedy target");
+    ref_t = got;
+  }
+  bool saw_r2 = false, saw_r6 = false, saw_tree = false;
+  for (int r : dm.seen_rows) {
+    saw_r2 |= (r == 2);
+    saw_r6 |= (r == 6);
+    saw_tree |= (r >= 8);
+  }
+  if (!saw_r2 || !saw_r6 || !saw_tree)
+    throw std::runtime_error("P14-A: DSparkSchedule did not transition dynamically across R=2, R=6, and R>=8 tree");
+
+  std::cout << "DSpark P14-A: calibrated DynaSpec buckets={" << b2 << "," << b4 << "," << b6 << "," << b8 << ","
+            << b12 << "," << b16 << "}, hard/easy=" << b16_hard << "/" << b16_easy
+            << ", Beam-0 depth-5 protected, early-exit(d1=" << st_d1 << ", d2=" << st_d2 << ", rescue=" << st_rescue
+            << ", cap2=" << st_cap2 << "), bit-exact greedy (" << emitted_all.size() << " tokens)\n";
+}
+
 int main(int argc, char **argv) try {
   check_attention();
   check_markov_key();
@@ -2057,6 +2486,7 @@ int main(int argc, char **argv) try {
   check_markov_prefilter_floor();
   check_p7b_ecospec_async_early_exit();
   check_p12a_beam16_turbo();
+  check_p14a_dynaspec_calibrated();
   check_features<4>();
   check_features<8>();
   const std::string header = argc > 1 ? argv[1] : "tests/data/deepseek41/dspark-1017.header";
