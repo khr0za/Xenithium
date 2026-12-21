@@ -14,7 +14,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
-#include "comm/mailbox_esimd.hpp"
+#include "comm/wire_hop3.hpp"
 #include "moe/moe_iq_launch.hpp"
 #include "moe/moe_route_esimd.hpp"
 #include "moe_dev.hpp"
@@ -2180,13 +2180,25 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
     return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);
   }
   if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
-  if (wire->quad.on() && wire->quad.cards == kWireOctMax && wire->quad.dma.on() && s.hidden <= wire->quad.dma.n_max) {
-    MoeScratch sc_dma = sc;
-    sc_dma.acc = wire->quad.dma.hold;
-    combine<kM, CombineSum::fp32>(q, s, rows, sc_dma, MoeWire{}, 0, out);
+  const auto &quad = wire->quad;
+  const bool oct = quad.on() && quad.cards == kWireOctMax && quad.dma.on() && s.hidden <= quad.dma.n_max;
+  if (oct || (quad.on() && quad.cards == kWireCardsMax && hop3::policy().quad_bf16(s.hidden))) {
     PairWire pw;
-    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.quad = wire->quad;
-    return pair_reduce(q, rows, s.hidden, wire->quad.dma.hold, &pw, parity, out);
+    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.quad = quad;
+    if (hop3::use_stripes(rows, s.hidden) && (!oct || hop3::policy().rs)) {
+      const int H = s.hidden, topk = s.topk;
+      const auto *route = sc.route;
+      const float *partial = sc.partial;
+      return hop3::oct_intra_quad<kM>(q, rows, H, pw, parity, out, [=](int r, int col) SYCL_ESIMD_FUNCTION {
+        return combine_terms<kM, mail::kMailMsgWords, kM <= kMoeCpuRows>(route, partial, r, col, H, topk);
+      });
+    }
+    if (oct) {
+      MoeScratch sc_dma = sc;
+      sc_dma.acc = quad.dma.hold;
+      combine<kM, CombineSum::fp32>(q, s, rows, sc_dma, MoeWire{}, 0, out);
+      return pair_reduce(q, rows, s.hidden, sc_dma.acc, &pw, parity, out);
+    }
   }
   if (wire->quad.on()) return combine_quad<kM>(q, s, rows, sc, *wire, parity & 1, out);
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
