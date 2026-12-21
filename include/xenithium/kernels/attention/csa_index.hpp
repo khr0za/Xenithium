@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/attention/csa.hpp"
@@ -47,17 +48,36 @@ struct CsaIndexWeights {
 // Rows of CsaIndexWeights::x for the layer's role (0 when the layer is no source).
 int csa_index_x_rows(const CsaShape &s, int layer);
 
-// Optional TP group. Give every rank the same dedicated, 128-byte-aligned
-// host USM mailbox (csa_index_mail_bytes bytes, initially all 0xff). Each
-// rank uses its own wire error record. Submit the same ordered calls on all
-// in-order queues, including graph replay. A null mailbox runs replicated.
+// Optional TP group. Use one shared host USM allocation of csa_index_mail_bytes(size)
+// or four device inboxes per socket, each csa_index_mail_bytes(4) / 4 bytes.
+// All buffers must be 128-byte aligned and initialized to 0xff before use.
+// Each rank has its own error record. Repeat the same ordered submissions on
+// all in-order queues, including graph replay. Null host mail runs replicated.
 struct CsaIndexTp {
   int rank = 0, size = 1;
   uint32_t *mail = nullptr;
   uint32_t *error = nullptr;
   uint64_t wait_cycles = step_wait_ticks();
+  bool host_mailbox = true;
+  uint32_t *inbox[4]{};  // device mode: only this rank's four peers, in socket order
 };
 size_t csa_index_mail_bytes(int cards);
+
+struct CsaIndexPlan {
+  int rank, size, first, rows;
+  bool by_row;
+};
+
+// Use the original TP width for the replication cutoff. Each socket has
+// all the weights and keys, so it can independently cover the full query.
+inline constexpr CsaIndexPlan csa_index_plan(int rows, int bound, int rank, int cards) {
+  if (cards < 4 || (rows < cards && bound <= (cards == 8 ? 8192 : 4096)))
+    return {0, 1, 0, rows, false};
+  const int lane = rank % 4;
+  if (rows < 4) return {lane, 4, 0, rows, false};
+  const auto owned = owner_rows(lane, rows);
+  return {lane, 4, owned.lo, owned.rows(), true};
+}
 
 // Decode scratch for up to 64 rows. One set serves each in-order queue.
 // With fusion, cand_key/id hold ordered lists of up to 512 winners per
@@ -65,7 +85,7 @@ size_t csa_index_mail_bytes(int cards);
 // Full scores are available only with keep_scores (diagnostic oracle).
 struct CsaIndexScratch {
   float *yx = nullptr;           // [rows][1056] the x GEMM's output
-  float *yiq = nullptr;          // [rows][4096] iqb output, reused for packed BF16 operands
+  float *yiq = nullptr;          // [rows][4096] FP32 fallback and diagnostic projection
   uint32_t *score = nullptr;     // [rows][score_stride] order keys of the scored rows
   int score_stride = 0;          // >= every kv source's max_rows (csa_score_stride)
   int32_t *cnt = nullptr;        // [rows] scored rows of each row
@@ -79,6 +99,16 @@ int csa_score_stride(int max_rows);  // max_rows rounded up to 64
 
 struct CsaIndexEvents {
   sycl::event x, store, iqb, score, select, chunked, prepare, queries, candidates, share;
+  std::optional<sycl::event> store_first, chunk_merge, queries_send, candidates_send, ids_send, ids_take, blocks_send;
+
+  // The profiler supplies a duration function that returns zero for an empty event.
+  double span_ms(auto duration) const {
+    const auto extra = [&](const auto &event) { return event ? duration(*event) : 0.0; };
+    return duration(x) + extra(store_first) + duration(store) + duration(iqb) + duration(prepare) +
+           extra(queries_send) + duration(queries) + duration(score) + extra(candidates_send) +
+           duration(candidates) + duration(select) + duration(chunked) + extra(chunk_merge) +
+           extra(ids_send) + extra(ids_take) + extra(blocks_send) + duration(share);
+  }
 };
 
 // Layer `layer` of a step: at a kv source, the compressor writes the rows that the step's rows close (kv[layer]); at an

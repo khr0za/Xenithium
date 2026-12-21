@@ -23,6 +23,7 @@
 #include <functional>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -646,6 +647,133 @@ void test_golden(std::vector<Card> &cs, const Model &m, const xenithium::json::V
 }
 
 // ---------------------------------------------------------------- long contexts (synthetic)
+void check_index_plan() {
+  for (int cards : {4, 8}) {
+    bool ok = true;
+    for (int rows = 1; rows <= 16; ++rows)
+      for (int bound : {32, 512, 513, 2048, 2049, 4096, 4097, 8192, 8193, 16384}) {
+        const bool local = rows < cards && bound <= (cards == 8 ? 8192 : 4096);
+        for (int c = 0; c < cards; ++c) {
+          const auto plan = k::csa_index_plan(rows, bound, c, cards);
+          const bool split = !local && rows >= 4;
+          const int first = split ? rows * (c % 4) / 4 : 0;
+          const int end = split ? rows * (c % 4 + 1) / 4 : rows;
+          ok &= plan.size == (local ? 1 : 4) && plan.rank == (local ? 0 : c % 4) &&
+                plan.by_row == split && plan.first == first && plan.rows == end - first;
+        }
+      }
+    expect(ok, fmt("TP%d small contexts replicate and each socket covers all query rows", cards));
+  }
+}
+
+// Layer 4 reads the layer 3 cache without changing it. Keep the same visible
+// rows across bounds to compare a direct list, a merge and a head split.
+void check_segmented_index(xenithium::Fabric &f, std::vector<Card> &cs, k::CsaShape s) {
+  constexpr int R = 16, T = k::kCsaTopK, Q = kIH * kID;
+  s.cand_src = -1;
+  std::vector<int32_t> rec(R * k::kSegRec);
+  for (int r = 0; r < R; ++r) rec[r * k::kSegRec + k::kSegPos] = 2047 - r * 23;
+  rec[2 * k::kSegRec + k::kSegSlot] = -1;
+  rec[3 * k::kSegRec + k::kSegPos] = 30;
+  std::mt19937 rng(1571);
+  std::vector<int8_t> packed(k::dense_packed_elems(Q, s.q_rank));
+  for (auto &v : packed) v = static_cast<int8_t>(int(rng() % 255) - 127);
+  std::vector<float> scale(Q);
+  for (int j = 0; j < Q; ++j) scale[j] = (1.f + j % 13) / 17003.f;
+  for (int c = 0; c < static_cast<int>(cs.size()); ++c) {
+    auto &d = cs[c];
+    d.pos = upn(f, c, rec.data(), rec.size(), d.mem);
+    d.w[4].iqb = {upn(f, c, packed.data(), packed.size(), d.mem), upn(f, c, scale.data(), scale.size(), d.mem),
+                  k::DenseKind::i8, Q, s.q_rank};
+  }
+  auto run = [&](Card &d, int rows, int bound, k::CsaIndexScratch sc) {
+    d.q->memset(d.sel[4].n, 0xff, rows * sizeof(int32_t));
+    d.q->memset(d.sel[4].ids, 0xff, rows * T * sizeof(int32_t));
+    k::csa_index(*d.q, s, 4, rows, d.x, d.qr, d.w[4], d.kv.data(), d.sel.data(), {d.pos, bound, k::kSegRec, 1}, sc);
+  };
+  auto &ref = cs.front();
+  auto sc = ref.sc;
+  sc.tp = {};
+  sc.keep_scores = true;
+  run(ref, R, 2048, sc);
+  const auto ids = rd(*ref.q, ref.sel[4].ids, R * T);
+  const auto n = rd(*ref.q, ref.sel[4].n, R);
+  const auto keys = rd(*ref.q, sc.score, R * sc.score_stride);
+  for (int r = 0; r < R; ++r)
+    if (n[r] != (r == 2 ? 0 : r == 3 ? 31 : T)) throw std::runtime_error("CSA segmented reference count mismatch");
+  for (int i = 0; i < T; ++i)
+    if (ids[T + i] != i) throw std::runtime_error("CSA segmented ties must keep the lowest IDs");
+  sc.keep_scores = false;
+  sc.yiq = nullptr;  // the fused projection needs no FP32 round trip
+  sc.cand_id = nullptr;
+  ref.q->memset(sc.score, 0xff, keys.size() * sizeof(uint32_t));
+  run(ref, 7, 2048, sc);
+  const auto got_keys = rd(*ref.q, sc.score, 7 * sc.score_stride);
+  bool exact = true;
+  for (int r = 0; r < 7; ++r) {
+    if (n[r] < T) continue;
+    const int i = r * sc.score_stride, count = rec[r * k::kSegRec + k::kSegPos] + 1;
+    exact &= std::equal(keys.begin() + i, keys.begin() + i + count, got_keys.begin() + i);
+  }
+  expect(exact, "Fused INT8 projection and RoPE preserve each segmented score key");
+
+  // Restrict peer residency to the same four ranks as the shader writes.
+  // The subgroup owns the IPC handles until every rank finishes its reads.
+  std::vector<std::shared_ptr<void>> inboxes;
+  std::vector<k::CsaIndexScratch> scratch;
+  for (const auto &d : cs) {
+    scratch.push_back(d.sc);
+    scratch.back().yiq = nullptr;
+  }
+  for (size_t first = 0; first + 4 <= cs.size(); first += 4) {
+    bool peer = true;
+    for (size_t src = first; src < first + 4; ++src)
+      for (size_t dst = first; dst < first + 4; ++dst)
+        if (src != dst && !f.can_access(src, dst)) peer = false;
+    if (!peer) continue;  // retain the shared host mailbox
+    auto group = std::make_shared<xenithium::Fabric>(f, first, 4);
+    const size_t bytes = k::csa_index_mail_bytes(4) / 4;
+    for (int i = 0; i < 4; ++i) {
+      auto *p = static_cast<uint32_t *>(group->alloc_mailbox(i, bytes, false));
+      inboxes.emplace_back(p, [group](void *ptr) { group->release(ptr); });
+      group->compute(i).memset(p, 0xff, bytes).wait_and_throw();
+      for (int j = 0; j < 4; ++j) {
+        auto &tp = scratch[first + j].tp;
+        tp.host_mailbox = false;
+        tp.mail = nullptr;
+        tp.inbox[i] = p;
+      }
+    }
+  }
+  std::printf("  CSA segmented INT8 uses %zu device inboxes on %zu cards\n", inboxes.size(), cs.size());
+  bool all_match = true;
+  for (int rows = 1; rows <= R; ++rows) {
+    for (int bound : {2048, 2049, 8193}) {
+      if (rows > 4 && bound != 2048) continue;
+      const bool single_list = rows == 1 && bound == 2048;
+      if (single_list) ref.q->memset(ref.sc.cand_id, 0xff, T * sizeof(int32_t));
+      for (size_t c = 0; c < cs.size(); ++c) run(cs[c], rows, bound, scratch[c]);
+      for (auto &d : cs) d.q->wait_and_throw();
+      if (single_list) {
+        const auto unused = rd(*ref.q, ref.sc.cand_id, T);
+        expect(std::all_of(unused.begin(), unused.end(), [](int32_t id) { return id == -1; }),
+               "One 2048-row group writes final IDs without an intermediate list");
+      }
+      for (auto &d : cs) {
+        if (d.sc.tp.error && rd(*d.q, d.sc.tp.error, 1)[0]) throw std::runtime_error("CSA index mailbox timeout");
+        const auto got = rd(*d.q, d.sel[4].ids, rows * T);
+        const auto count = rd(*d.q, d.sel[4].n, rows);
+        bool same = std::equal(count.begin(), count.end(), n.begin());
+        for (int r = 0; r < rows && same; ++r)
+          same = std::equal(got.begin() + r * T, got.begin() + r * T + n[r], ids.begin() + r * T);
+        if (!same) std::printf("  CSA segmented INT8 mismatch at R=%d bound=%d rank=%d\n", rows, bound, d.sc.tp.rank);
+        all_match &= same;
+      }
+    }
+  }
+  expect(all_match, "Segmented INT8 IDs and counts match the full scorer on every card for R=1..16");
+}
+
 // Reuse the synthetic layer 3 cache. Each layer 4 query sees a different sorted list
 // of 2,048 noncontiguous blocks. The newest block can be short. Row 1 ties all scores.
 void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape &s, int N) {
@@ -672,6 +800,7 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
   auto run = [&](Card &d, int rows, bool reference) {
     auto sc = d.sc;
     sc.keep_scores = reference;
+    if (!reference) sc.yiq = nullptr;
     k::csa_index(*d.q, s, 4, rows, d.x, d.qr, d.w[4], d.kv.data(), d.sel.data(), {d.pos, p + rows, 0, 0}, sc);
   };
   auto &ref = cs.front();
@@ -754,9 +883,9 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
              fmt("fused R=%d card %d: top-512 IDs and counts match exactly", rows, c));
       const auto keys = rd(*d.q, d.sc.cand_key, rows * 16 * T);
       const auto idx = rd(*d.q, d.sc.cand_id, rows * 16 * T);
-      const bool split = distributed && rows >= cards;
+      const auto plan = k::csa_index_plan(rows, KB * B, d.sc.tp.rank, d.sc.tp.size);
       bool exact = true, bounded = true;
-      for (int r = split ? rows * c / cards : 0; r < (split ? rows * (c + 1) / cards : rows); ++r) {
+      for (int r = plan.first; r < plan.first + plan.rows; ++r) {
         const int i = r * 16 * T, end = i + KB * B / chunk * T;
         bounded &= std::all_of(idx.begin() + end, idx.begin() + i + 16 * T, [](int32_t id) { return id == -1; });
         for (int j = i; j < end; ++j) {
@@ -772,6 +901,7 @@ void check_fused(xenithium::Fabric &f, std::vector<Card> &cs, const k::CsaShape 
       expect(bounded, fmt("fused R=%d card %d: unused candidate ID lists remain untouched", rows, c));
     }
   }
+  check_segmented_index(f, cs, s);
 }
 
 // Roles of the test model's layers (0, 2, 2, 1, 1, 1; kv sources 1, 3; index sources 1, 3, 4; candidate source 3) with the
@@ -907,16 +1037,17 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
     for (int i = 0; i < reps; ++i) ev.push_back(run());
     d.q->wait();
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-    double t[7] = {};
+    double t[8] = {};
     for (const auto &e : ev) {
       t[0] += dur(e.x), t[1] += dur(e.store), t[2] += dur(e.iqb), t[3] += dur(e.prepare);
       t[4] += dur(e.score), t[5] += dur(e.select), t[6] += dur(e.chunked);
+      t[7] += e.span_ms(dur);
     }
     for (double &v : t) v /= reps;
     std::printf("  time: context %d, layer %d (%s), 1 row: %.1f us per csa_index (wall); device: x GEMM %.1f, store %.1f, iqb GEMM %.1f, "
                 "prepare %.1f, score %.1f, select %.1f, chunked select %.1f = %.1f us\n",
                 N, l, l == 1 ? "ratio 2, kv + index source" : l == 3 ? "ratio 1, kv + candidate source (model layer 20)" : "index source in the candidates", us,
-                t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6]);
+                t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
   }
   if (N > 3 * KB * k::kCsaBlock + kR) check_fused(f, cs, s, N);
   for (auto &c : cs)
@@ -927,6 +1058,7 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
 
 int main() {
   try {
+    check_index_plan();
     const char *ce = std::getenv("XEN_CSA_CARDS");
     const int cards = ce && *ce ? std::atoi(ce) : 1;
     if (cards != 1 && cards != 2 && cards != 4 && cards != 8) throw std::runtime_error("XEN_CSA_CARDS must be 1, 2, 4 or 8");
