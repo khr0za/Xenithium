@@ -372,7 +372,9 @@ struct DSparkGpu::Card {
     expert_sc.count = alloc<int32_t>(16);
     cand_tiles = markov_prefilter_tiles ? alloc<int32_t>(max_rows * markov_prefilter_max) : nullptr;
     beam_state = markov_beam_nodes ? alloc<MarkovBeamState>(1) : nullptr;
+    if (beam_state) q.memset(beam_state, 0, sizeof(MarkovBeamState)).wait_and_throw();
     early_state = alloc<uint32_t>(k::kSegs16);
+    q.memset(early_state, 0, k::kSegs16 * sizeof(uint32_t)).wait_and_throw();
     scratch = alloc<uint8_t>(markov_scratch_bytes);
     plan = alloc<Plan>(1);
     output = alloc<Output>(1);
