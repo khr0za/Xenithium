@@ -2946,9 +2946,9 @@ void test_p14c_prefill_plan_and_csa_tile() {
         std::vector<float> q_rot(static_cast<size_t>(rows) * kIH * kID);
         for (float &v : q_rot) v = bf16_round(nd(rng));
         std::vector<float> wv(static_cast<size_t>(rows) * kIH);
-        for (float &v : wv) v = nd(rng) * k::kCsaIdxScale;
+        for (float &v : wv) v = nd(rng) * 0.015625f;
 
-        const int stride = k::csa_score_stride(max_nv);
+        const int stride = ((max_nv + 63) / 64 * 64);
         std::vector<uint32_t> ref_out(static_cast<size_t>(rows) * stride, 0u);
         std::vector<uint32_t> tiled_out(static_cast<size_t>(rows) * stride, 0u);
         std::vector<int32_t> ref_cnt(static_cast<size_t>(rows), -1), tiled_cnt(static_cast<size_t>(rows), -1);
