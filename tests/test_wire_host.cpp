@@ -335,12 +335,14 @@ bool folded_rs_ag() {
         const size_t full_bf16_bytes = static_cast<size_t>(total_tokens) * H * sizeof(uint16_t);
         if (format == Format::bf16 && plan.bytes() * 4 != full_bf16_bytes) return false;
         if (format == Format::i8 && plan.bytes() != static_cast<size_t>(total_tokens) * (H / 4 + sizeof(float))) return false;
-        // Verify 6-slot OctDma buffer layout: receive (0/1), send (2), scratch (3) are disjoint and in bounds.
+        // Verify 4-slot OctDma buffer layout: receive (0/1), send (2), scratch (3) are disjoint and in bounds.
         float dummy = 0.f;
         const size_t buf_elems = k::oct_dma_buf_elems(n);
+        if (buf_elems != 4u * plan.slot()) return false;
         if (static_cast<size_t>(plan.scratch(&dummy) - &dummy) + plan.elements() > buf_elems) return false;
         if (plan.send(&dummy, nullptr) == plan.scratch(&dummy) || plan.receive(&dummy) == plan.send(&dummy, nullptr)) return false;
-        // Verify mailbox slot bounds for both RS (Region 0) and AG (Region 1).
+        // Verify mailbox slot bounds for both RS (Region 0) and AG (Region 1) inside 2 intra-socket hops.
+        if (k::wire_hops(8) != k::kQuadHops) return false;
         const size_t slot_base = k::pair_slot_at(parity, 0, n, 0);
         const size_t ag_base = k::pair_hop_words(n) + slot_base;
         const size_t inbox_words = k::pair_hop_words(n) * k::wire_hops(8);
@@ -664,6 +666,177 @@ bool two_slice_int8_rs_ag() {
   return true;
 }
 
+// Verify P11-C: 2-hop TP8 inbox + 4-slot OctDma recover fold=32 (4,096 rows in 1 call) inside the
+// existing v6p9 stream budget, 8-slice 4-slot streaming ring matches 1-slice bit-for-bit across
+// R=2048/4096 (BF16/FP32/INT8) with zero slot-reuse hazard, and active_tokens trims tail padding.
+bool prefill_pipe_4k() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int H = 5120, N = mail::kMailMsgWords;
+  constexpr size_t kMiB = 1048576u;
+
+  // 1. Exact TP8 wire_unit budget proof: inbox (10 MiB) + recv (10 MiB) + hold (2.5 MiB) = 22.5 MiB/fold.
+  const size_t inbox_b = 2ull * kPairRows * H * k::wire_hops(8) * sizeof(uint32_t);
+  const size_t recv_b = k::oct_dma_buf_elems(H) * sizeof(float);
+  const size_t hold_b = static_cast<size_t>(kPairRows) * H * sizeof(float);
+  const size_t unit_b = inbox_b + recv_b + hold_b;
+  if (inbox_b != 10u * kMiB || recv_b != 10u * kMiB || hold_b != 2621440u || unit_b != 23592960u) return false;
+  // v6p9 16K prefill wire_room (~960.86 MiB) previously capped fold=29 (3,712 rows, 942.5 MiB);
+  // now fits full fold=32 (4,096 rows = 1 call, 0 padding) in 720.0 MiB (-222.5 MiB/card).
+  constexpr size_t kV6p9WireRoom = 960u * kMiB;
+  const size_t fold_fit = std::min<size_t>(32u, kV6p9WireRoom / unit_b);
+  if (fold_fit != 32u || 32u * unit_b != 720u * kMiB) return false;
+
+  // 2. Verify active_tokens tail-padding trim (e.g., 512 tokens in 17x31 rows, 130 tokens in 5x32 rows).
+  for (Format fmt : {Format::bf16, Format::i8}) {
+    const hop3::Plan full{17, 31 * H, 31 * H, 0, fmt, H, true};
+    const hop3::Plan trim{17, 31 * H, 31 * H, 0, fmt, H, true, 512};
+    if (full.tokens() != 527 || trim.tokens() != 512 || trim.bytes() >= full.bytes()) return false;
+    if (trim.dma_slices() != 4) return false;
+    int sum = 0;
+    for (int s = 0; s < trim.dma_slices(); ++s) sum += trim.slice_ntok(s, trim.dma_slices());
+    if (sum != 512) return false;
+  }
+
+  // 3. Verify 8-slice 4-slot streaming ring at R=2048 (64x32) and R=4096 (128x32) across BF16/FP32/INT8.
+  constexpr int kCases[] = {64, 128};
+  for (int rows : kCases) {
+    const int n = 32 * H;
+    const int total_tokens = rows * 32;
+    for (Format fmt : {Format::bf16, Format::fp32, Format::i8}) {
+      const hop3::Plan plan{rows, n, n, 1, fmt, H, true, total_tokens};
+      const int ns = plan.dma_slices();
+      if (ns != 8 || hop3::Plan::dma_ring_slots(ns) != 4 || plan.add_wg() != 32u) return false;
+      const size_t stride_floats = plan.slice_stride(ns);
+      const size_t stride_bytes = stride_floats * sizeof(float);
+      if ((stride_bytes % 4096) != 0 || 4u * stride_floats != plan.slot()) return false;
+      if (plan.slice_add_wg(plan.slice_ntok(0, ns)) != 32u) return false;
+
+      // Simulate interleaved 2-ahead 4-slot streaming ring on two sockets with strict slot-occupancy checks
+      // and bit-exact roundtrip comparison (1-slice global buffer vs 8-slice 4-slot ring, socket 0 vs socket 1).
+      const int width = plan.width();
+      const int card = 2;
+      const size_t ring_buf_floats = static_cast<size_t>(std::max(1024, width)) * 4u;  // compact model slot stride
+      // Verify real stride fits every slice's bytes with 4 KiB alignment, and roundtrip boundary tokens through 4 ring slots.
+      std::vector<float> send_ring[2][4], recv_ring[2][4];
+      for (int sock = 0; sock < 2; ++sock) {
+        for (int b = 0; b < 4; ++b) {
+          send_ring[sock][b].assign(ring_buf_floats, 0.f);
+          recv_ring[sock][b].assign(ring_buf_floats, 0.f);
+        }
+      }
+      int owner_slice[2][4] = {{-1, -1, -1, -1}, {-1, -1, -1, -1}};
+      int peer_done_slice[2] = {-1, -1};
+      const int prefetch = 2;
+      auto sample_sum = [&](int sock, int tok, int c) -> float {
+        const int lane = c / N, elem = c % N;
+        const int full_col = lane * 4 * N + card * N + elem;
+        float sum = 0.f;
+        for (int r = 0; r < 4; ++r)
+          sum += combine_sample(sock * 4 + r, static_cast<size_t>(tok) * H + full_col, false);
+        return sum;
+      };
+      // Pack two boundary tokens (local 0 and ntok-1) of slice s into ring slot (s & 3) and Copy-Engine memcpy to peer.
+      auto submit = [&](int s) -> bool {
+        const int slot = s & 3;
+        const int tok0 = plan.slice_tok0(s, ns);
+        const int nt = plan.slice_ntok(s, ns);
+        if (nt < 1 || plan.slice_bytes(nt) > stride_bytes) return false;
+        for (int sock = 0; sock < 2; ++sock) {
+          // Slot reuse at s >= 4 requires peer to have completed WaitAdd(s-4) (enforced by WaitAdd(s-3) on peer's queue).
+          if (owner_slice[sock][slot] >= 0 && peer_done_slice[sock ^ 1] < owner_slice[sock][slot]) return false;
+          owner_slice[sock][slot] = s;
+          float *sm = send_ring[sock][slot].data();
+          for (int bidx = 0; bidx < 2; ++bidx) {
+            const int tok = bidx == 0 ? tok0 : (tok0 + nt - 1);
+            float vals[1280], peak = 0.f;
+            for (int c = 0; c < width; ++c) {
+              vals[c] = sample_sum(sock, tok, c);
+              peak = std::max(peak, std::abs(vals[c]));
+            }
+            if (fmt == Format::i8) {
+              const float sc = hop3::row_scale(peak);
+              const float inv = peak > 0.f ? 127.f / peak : 0.f;
+              plan.slice_scales(sm, 2)[bidx] = sc;
+              for (int c = 0; c < width; ++c) {
+                const auto q = static_cast<int8_t>(std::clamp(std::nearbyint(vals[c] * inv), -127.f, 127.f));
+                std::memcpy(reinterpret_cast<char *>(sm) + static_cast<size_t>(bidx) * width + c, &q, 1);
+              }
+            } else if (fmt == Format::bf16) {
+              for (int c = 0; c < width; ++c) {
+                const bf16 pv = vals[c];
+                std::memcpy(reinterpret_cast<char *>(sm) + (static_cast<size_t>(bidx) * width + c) * 2u, &pv, 2u);
+              }
+            } else {
+              for (int c = 0; c < width; ++c) sm[static_cast<size_t>(bidx) * width + c] = vals[c];
+            }
+          }
+        }
+        // Cross-socket Copy-Engine transfer into peer's ring slot.
+        const size_t xfer = plan.slice_bytes(2);
+        std::memcpy(recv_ring[1][slot].data(), send_ring[0][slot].data(), xfer);
+        std::memcpy(recv_ring[0][slot].data(), send_ring[1][slot].data(), xfer);
+        return true;
+      };
+      for (int s = 0; s < prefetch; ++s)
+        if (!submit(s)) return false;
+      for (int k = 0; k < ns; ++k) {
+        if (k + prefetch < ns && !submit(k + prefetch)) return false;
+        const int slot = k & 3;
+        const int tok0 = plan.slice_tok0(k, ns);
+        const int nt = plan.slice_ntok(k, ns);
+        for (int sock = 0; sock < 2; ++sock)
+          if (owner_slice[sock][slot] != k) return false;
+        const auto in_s0 = plan.add_inputs(send_ring[0][slot].data(), recv_ring[0][slot].data(), card);
+        const auto in_s1 = plan.add_inputs(send_ring[1][slot].data(), recv_ring[1][slot].data(), 4 + card);
+        auto dec = [&](const float *p, size_t at) -> float {
+          if (fmt == Format::i8) {
+            int8_t q = 0;
+            std::memcpy(&q, reinterpret_cast<const char *>(p) + at, 1);
+            return static_cast<float>(q) * plan.slice_scales(p, 2)[plan.scale_index(static_cast<uint32_t>(at))];
+          }
+          if (fmt == Format::bf16) {
+            bf16 pv;
+            std::memcpy(&pv, reinterpret_cast<const char *>(p) + at * 2u, 2u);
+            return static_cast<float>(pv);
+          }
+          return p[at];
+        };
+        for (int bidx = 0; bidx < 2; ++bidx) {
+          const int tok = bidx == 0 ? tok0 : (tok0 + nt - 1);
+          float ref_vals[2][1280], ref_peak[2] = {0.f, 0.f};
+          for (int sock = 0; sock < 2; ++sock) {
+            for (int c = 0; c < width; ++c) {
+              ref_vals[sock][c] = sample_sum(sock, tok, c);
+              ref_peak[sock] = std::max(ref_peak[sock], std::abs(ref_vals[sock][c]));
+            }
+          }
+          for (int c = 0; c < width; c += 64) {
+            const size_t at = static_cast<size_t>(bidx) * width + c;
+            const float r_s0 = static_cast<float>(bf16(dec(in_s0.lo, at) + dec(in_s0.hi, at)));
+            const float r_s1 = static_cast<float>(bf16(dec(in_s1.lo, at) + dec(in_s1.hi, at)));
+            auto ref_side = [&](int sock) -> float {
+              if (fmt == Format::i8) {
+                const float sc = hop3::row_scale(ref_peak[sock]);
+                const float inv = ref_peak[sock] > 0.f ? 127.f / ref_peak[sock] : 0.f;
+                const auto q = static_cast<int8_t>(std::clamp(std::nearbyint(ref_vals[sock][c] * inv), -127.f, 127.f));
+                return static_cast<float>(q) * sc;
+              }
+              return fmt == Format::bf16 ? round_bf16(ref_vals[sock][c]) : ref_vals[sock][c];
+            };
+            const float r_ref = round_bf16(ref_side(0) + ref_side(1));
+            if (std::bit_cast<uint32_t>(r_s0) != std::bit_cast<uint32_t>(r_ref)) return false;
+            if (std::bit_cast<uint32_t>(r_s0) != std::bit_cast<uint32_t>(r_s1)) return false;
+          }
+        }
+        peer_done_slice[0] = peer_done_slice[1] = k;
+      }
+    }
+  }
+  std::printf("TP8 P11-C fold=32 4K single-pass (22.5 MiB/fold, 720 MiB) + 8-slice 4-slot ring + live_tokens passed\n");
+  return true;
+}
+
 // Sample both halves of each tile. The reference stages the FP32 combine
 // before Hop 1 and computes its peaks in full-row order, independently of
 // the compact layout. Alternate parity on the same eight DMA allocations.
@@ -848,6 +1021,10 @@ int main() {
   }
   if (!two_slice_int8_rs_ag()) {
     std::fprintf(stderr, "Hop 3 2-slice INT8 RS+AG or R=1 striping gate failed\n");
+    return 1;
+  }
+  if (!prefill_pipe_4k()) {
+    std::fprintf(stderr, "Hop 3 P11-C 4K single-pass fold=32 or 8-slice streaming ring failed\n");
     return 1;
   }
   if (!quad()) {

@@ -41,15 +41,16 @@ inline constexpr int kOctHops = 3;
 inline constexpr int kWireCapAt = 8, kWireCapWords = 8;
 inline constexpr uint32_t kWireCapArmed = 0xca970a11u, kWireCapDone = 0xca97d0e5u;
 struct OctDma {
-  std::array<float *, kWireOctMax> buf{};       // [card]: 3 hops x 2 parities x kPairRows x n_max fp32 (ready_for_peer_copies)
-  std::array<uint32_t *, kWireOctMax> flags{};  // [card]: 3 hops x 16 words (256 B device mailbox, zeroed once)
+  std::array<float *, kWireOctMax> buf{};       // [card]: 4 slots (2 parities recv + send + scratch) x kPairRows x n_max fp32 (ready_for_peer_copies)
+  std::array<uint32_t *, kWireOctMax> flags{};  // [card]: 4 disjoint 64-byte cache lines (256 B host mailbox, zeroed once)
   float *hold = nullptr;                        // this card's [kPairRows][n_max] fp32 scratch
-  uint32_t *sent = nullptr;                     // this card's 3 hops x 16 words monotonic counters (zeroed once)
+  uint32_t *sent = nullptr;                     // this card's 4-slot monotonic epoch/claim/done counters (256 B, zeroed once)
   int n_max = 0;
   int token_width = 0;                          // folded prefill packs several tokens in a wire row, zero means one
+  int live_tokens = 0;                          // optional exact live tokens <= rows * (n / token_width); 0 = full folded rows
   bool on() const { return hold != nullptr && sent != nullptr && n_max > 0 && buf[0] != nullptr && flags[0] != nullptr; }
 };
-inline size_t oct_dma_buf_elems(int n_max) { return 3ull * 2ull * kPairRows * static_cast<size_t>(n_max); }
+inline size_t oct_dma_buf_elems(int n_max) { return 4ull * kPairRows * static_cast<size_t>(n_max); }
 inline constexpr size_t kOctDmaFlagBytes = 256;
 int oct_dma_min_rows();
 
@@ -67,8 +68,8 @@ struct WireQuad {
     return true;
   }
 };
-// The slot regions an inbox needs for `cards` cards (1 or 2: one; 4: 2 hops; 8: 3 hops).
-inline constexpr int wire_hops(int cards) { return cards == kWireOctMax ? kOctHops : cards == kWireCardsMax ? kQuadHops : 1; }
+// The slot regions an inbox needs for `cards` cards (1 or 2: one; 4 or 8: 2 intra-socket hops, TP8 Hop 3 uses OctDma).
+inline constexpr int wire_hops(int cards) { return cards >= kWireCardsMax ? kQuadHops : 1; }
 
 // ---- a decode step's rows by owner (four cards) --------------------------------------------
 // Work that is the same on every card (qwen38's residual mixers) runs each row of a step on one card,
