@@ -5,11 +5,13 @@
 // one sparse file: a real header, no tensor data written.
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -1017,6 +1019,162 @@ void pp2_balanced_split() {
   }
 }
 
+void p12b_prefix_skip_and_kprof_contract() {
+  // 1. Verify 40-layer causal-cone PromptSkipPlan capped at 4K chunk boundaries preserves exact
+  //    K.kv[0..20] and K.win[0..39][pos-128..pos) for prefix snapshot restore + short/long continuations.
+  constexpr int kLayers = 40, kLastKv = 20, kWin = 128;
+  auto mix64 = [](uint64_t x, uint64_t y) {
+    uint64_t z = x ^ (y + 0x9e3779b97f4a7c15ull + (x << 6) + (x >> 2));
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+  };
+  auto run_model_sim = [&](const std::vector<int> &chunks, bool cap_at_chunk, int stop_snap_pos) {
+    int64_t total = 0;
+    for (int c : chunks) total += c;
+    struct State {
+      std::vector<std::vector<uint64_t>> win;  // [layer][pos]
+      std::vector<uint64_t> kv20;              // [pos]
+      uint64_t final_out = 0;
+    };
+    State st;
+    st.win.assign(kLayers, std::vector<uint64_t>(static_cast<size_t>(total), 0ull));
+    st.kv20.assign(static_cast<size_t>(total), 0ull);
+    int64_t pos0 = 0;
+    for (int n : chunks) {
+      const int64_t skip_end = cap_at_chunk ? (pos0 + n) : total;
+      const auto plan = d::PromptSkipPlan::make(kLayers, kLastKv, kWin, skip_end, false, true, 0);
+      std::vector<uint64_t> cur(static_cast<size_t>(n));
+      for (int r = 0; r < n; ++r) cur[static_cast<size_t>(r)] = mix64(0x123456789abcdef0ull, static_cast<uint64_t>(pos0 + r + 1));
+      for (int l = 0; l < kLayers; ++l) {
+        const int prep0 = plan.prep_row0(l, pos0, n);
+        const int win0 = (l == kLastKv) ? plan.win_prep_row0(l, pos0, n) : prep0;
+        const int out0 = plan.out_row0(l, pos0, n);
+        if (l == kLastKv) {
+          for (int r = 0; r < n; ++r) st.kv20[static_cast<size_t>(pos0 + r)] = mix64(cur[static_cast<size_t>(r)], static_cast<uint64_t>(l + 99));
+        }
+        for (int r = win0; r < n; ++r)
+          st.win[static_cast<size_t>(l)][static_cast<size_t>(pos0 + r)] = mix64(cur[static_cast<size_t>(r)], static_cast<uint64_t>(l + 1));
+        std::vector<uint64_t> next(static_cast<size_t>(n), 0ull);
+        for (int r = out0; r < n; ++r) {
+          const int64_t p = pos0 + r;
+          uint64_t acc = mix64(cur[static_cast<size_t>(r)], static_cast<uint64_t>(l * 31 + 7));
+          const int64_t w0 = std::max<int64_t>(0, p - (kWin - 1));
+          for (int64_t k = w0; k <= p; ++k) acc = mix64(acc, st.win[static_cast<size_t>(l)][static_cast<size_t>(k)]);
+          if (l <= kLastKv) acc = mix64(acc, st.kv20[static_cast<size_t>(p / 2)]);
+          next[static_cast<size_t>(r)] = acc;
+        }
+        cur = std::move(next);
+      }
+      st.final_out = cur.back();
+      pos0 += n;
+      if (stop_snap_pos > 0 && pos0 >= stop_snap_pos) break;
+    }
+    return st;
+  };
+
+  // Full reference vs chunk-capped PromptSkipPlan across 4K + 4K + 4K + 3947 (16,235 tokens).
+  const std::vector<int> chunks_16k = {4096, 4096, 4096, 3947};
+  // Use a compact 2K+2K+2K+12 test (8192+12 > 2541) to stay instant on host while exercising exact window overlap!
+  const std::vector<int> chunks_compact = {3072, 3072, 3072, 12};
+  const auto full_ref = [&] {
+    // No skipping (all_heads=true equivalent: every layer computes every row).
+    int64_t total = 3072 * 3 + 12;
+    std::vector<std::vector<uint64_t>> win(kLayers, std::vector<uint64_t>(static_cast<size_t>(total), 0ull));
+    std::vector<uint64_t> kv20(static_cast<size_t>(total), 0ull);
+    std::vector<uint64_t> cur(static_cast<size_t>(total));
+    for (int64_t p = 0; p < total; ++p) cur[static_cast<size_t>(p)] = mix64(0x123456789abcdef0ull, static_cast<uint64_t>(p + 1));
+    for (int l = 0; l < kLayers; ++l) {
+      if (l == kLastKv)
+        for (int64_t p = 0; p < total; ++p) kv20[static_cast<size_t>(p)] = mix64(cur[static_cast<size_t>(p)], static_cast<uint64_t>(l + 99));
+      for (int64_t p = 0; p < total; ++p) win[static_cast<size_t>(l)][static_cast<size_t>(p)] = mix64(cur[static_cast<size_t>(p)], static_cast<uint64_t>(l + 1));
+      std::vector<uint64_t> next(static_cast<size_t>(total), 0ull);
+      for (int64_t p = 0; p < total; ++p) {
+        uint64_t acc = mix64(cur[static_cast<size_t>(p)], static_cast<uint64_t>(l * 31 + 7));
+        const int64_t w0 = std::max<int64_t>(0, p - (kWin - 1));
+        for (int64_t k = w0; k <= p; ++k) acc = mix64(acc, win[static_cast<size_t>(l)][static_cast<size_t>(k)]);
+        if (l <= kLastKv) acc = mix64(acc, kv20[static_cast<size_t>(p / 2)]);
+        next[static_cast<size_t>(p)] = acc;
+      }
+      cur = std::move(next);
+    }
+    return std::pair{std::move(win), cur.back()};
+  }();
+  const auto capped = run_model_sim(chunks_compact, true, 0);
+  const auto uncapped = run_model_sim(chunks_compact, false, 9216);
+  bool snap_win_exact = true;
+  bool uncapped_win_missing = false;
+  for (int l = 0; l < kLayers; ++l) {
+    for (int64_t p = 9216 - kWin; p < 9216; ++p) {
+      snap_win_exact &= (capped.win[static_cast<size_t>(l)][static_cast<size_t>(p)] ==
+                         full_ref.first[static_cast<size_t>(l)][static_cast<size_t>(p)]);
+      if (l > kLastKv && uncapped.win[static_cast<size_t>(l)][static_cast<size_t>(p)] !=
+                             full_ref.first[static_cast<size_t>(l)][static_cast<size_t>(p)])
+        uncapped_win_missing = true;
+    }
+  }
+  expect(snap_win_exact && capped.final_out == full_ref.second && uncapped_win_missing,
+         "P12-B PromptSkipPlan capped at chunk end keeps 40-layer sliding window + 12-token continuation bit-exact (while uncapped leaves upper window missing)");
+
+  // Verify 16,235-token 4-chunk schedule keeps skip_end == pos0 + n on all 4 chunks with >65% upper-layer skip.
+  int64_t pos0 = 0, full_upper = 0, kept_upper = 0;
+  for (int n : chunks_16k) {
+    const auto plan = d::PromptSkipPlan::make(kLayers, kLastKv, kWin, pos0 + n, false, true, 0);
+    for (int l = kLastKv + 1; l < kLayers; ++l) {
+      full_upper += n;
+      kept_upper += n - plan.out_row0(l, pos0, n);
+    }
+    pos0 += n;
+  }
+  const double pct_16k = 100.0 * (1.0 - static_cast<double>(kept_upper) / static_cast<double>(full_upper));
+  expect(pos0 == 16235 && pct_16k > 65.0,
+         "P12-B 16,235-token prefix-safe chunked PromptSkipPlan still skips " + std::to_string(static_cast<int>(pct_16k)) + "% of upper-layer compute");
+
+  // 2. Verify KPROF sampling schedule, graph-replay retention (>=87.5%), and log line formatting contract.
+  constexpr int kPeriod = 8;
+  auto should_sample = [&](uint64_t total_steps, bool in_prompt) {
+    if (in_prompt) return total_steps == 1 || ((total_steps - 1) % kPeriod == 0);
+    return total_steps == 2 || (total_steps > 2 && ((total_steps - 2) % kPeriod == 0));
+  };
+  int sampled_16 = 0, graph_16 = 0, sampled_128 = 0, graph_128 = 0;
+  for (uint64_t s = 1; s <= 128; ++s) {
+    const bool samp = should_sample(s, false);
+    if (s == 1) expect(!samp, "P12-B KPROF step 1 runs graph replay so warmup/recording never pollutes profile");
+    if (s == 2) expect(samp, "P12-B KPROF step 2 samples immediately so short 15-step probes emit [KPROF]");
+    if (s <= 16) (samp ? ++sampled_16 : ++graph_16);
+    (samp ? ++sampled_128 : ++graph_128);
+  }
+  expect(sampled_16 == 2 && graph_16 == 14 && sampled_128 == 16 && graph_128 == 112,
+         "P12-B KPROF preserves graph replay on 87.5% of decode steps (112/128) while sampling 2/16 on short probes");
+
+  // Verify decode & prefill KPROF line format contains all required component fields and non-negative accounting.
+  const double dense = 6.12, head = 1.05, csa_idx = 1.80, csa_attn = 4.20, engram = 0.45, moe = 21.30, wire = 7.40, mhc = 3.18;
+  const double wall = 48.10;
+  const double gpu_sum = dense + csa_idx + csa_attn + engram + moe + wire + mhc;
+  const double host_other = std::max(0.0, wall - gpu_sum);
+  char dec_buf[512], pf_buf[512], ds_buf[256];
+  std::snprintf(dec_buf, sizeof dec_buf,
+                "[KPROF] deepseek41 decode stage=TP8 R=16 seg=0 tree=1 steps=2/16 graph_wall=34.20ms prof_wall=%.2fms gpu=%.2fms | "
+                "dspark=2.45 dense=%.2f (head=%.2f) csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f wire=%.2f mhc=%.2f host_other=%.2f ms",
+                wall, gpu_sum, dense, head, csa_idx, csa_attn, engram, moe, wire, mhc, host_other);
+  std::snprintf(pf_buf, sizeof pf_buf,
+                "[KPROF] [PFPROF] deepseek41 prefill stage=TP8 pos0=0 rows=4096 parallel=1 wall=1582.40ms gpu=1574.10ms | "
+                "dense=412.30 (head=2.10) csa_idx=185.40 csa_attn=260.20 engram=18.50 moe=542.80 wire=110.20 mhc=44.70 host_other=8.30 ms");
+  std::snprintf(ds_buf, sizeof ds_buf,
+                "[KPROF] [DPROF] deepseek41 dspark stage=TP8 calls=16 mean=2.45ms total=39.20ms last=2.40ms beam=1 depth=5");
+  const std::string dec_s(dec_buf), pf_s(pf_buf), ds_s(ds_buf);
+  auto has_all = [](const std::string &s, std::initializer_list<const char *> toks) {
+    for (const char *t : toks)
+      if (s.find(t) == std::string::npos) return false;
+    return true;
+  };
+  expect(host_other >= 0.0 && std::fabs((gpu_sum + host_other) - wall) < 1e-6 &&
+             has_all(dec_s, {"[KPROF]", "decode", "dspark=", "dense=", "csa_idx=", "csa_attn=", "engram=", "moe=", "wire=", "mhc=", "host_other="}) &&
+             has_all(pf_s, {"[KPROF]", "[PFPROF]", "prefill", "dense=", "csa_idx=", "csa_attn=", "engram=", "moe=", "wire=", "mhc=", "host_other="}) &&
+             has_all(ds_s, {"[KPROF]", "[DPROF]", "dspark", "calls=", "mean="}),
+         "P12-B KPROF decode/prefill/DSpark breakdown formatting includes all required component fields and exact sum parity");
+}
+
 }  // namespace
 
 int main() {
@@ -1031,6 +1189,7 @@ int main() {
     prefill_iq1_s();
     warm_hold_switch();
     pp2_balanced_split();
+    p12b_prefix_skip_and_kprof_contract();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;

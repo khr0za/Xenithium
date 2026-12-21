@@ -37,6 +37,7 @@
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
@@ -125,10 +126,252 @@ std::string grouped(uint64_t v) {  // 172032 -> "172,032"
 double span_ms(const sycl::event &e) {
   try {
     namespace ep = sycl::info::event_profiling;
-    return static_cast<double>(static_cast<int64_t>(e.get_profiling_info<ep::command_end>() - e.get_profiling_info<ep::command_start>())) * 1e-6;
+    const uint64_t s = e.get_profiling_info<ep::command_start>();
+    const uint64_t t = e.get_profiling_info<ep::command_end>();
+    return t > s ? static_cast<double>(t - s) * 1e-6 : 0.0;
   } catch (const sycl::exception &) {
     return 0;
   }
+}
+
+double barrier_delta_ms(const sycl::event &a, const sycl::event &b) {
+  try {
+    namespace ep = sycl::info::event_profiling;
+    const uint64_t t0 = a.get_profiling_info<ep::command_end>();
+    const uint64_t t1 = b.get_profiling_info<ep::command_end>();
+    return t1 > t0 ? static_cast<double>(t1 - t0) * 1e-6 : 0.0;
+  } catch (const sycl::exception &) {
+    return 0.0;
+  }
+}
+
+enum KprofCat : int {
+  kKprofHead = 0,
+  kKprofMhc = 1,
+  kKprofEngram = 2,
+  kKprofAttnSlot = 3,
+  kKprofMoeSlot = 4,
+  kKprofCats = 5,
+};
+
+struct KprofRun {
+  std::vector<std::pair<int, sycl::event>> marks;
+  std::vector<k::CsaEvents> csa_prep;
+  std::vector<std::pair<sycl::event, sycl::event>> csa_idx;
+  std::vector<k::CsaEvents> csa_dec;
+  std::vector<k::MoeEvents> moe;
+};
+
+thread_local KprofRun *tl_kprof_run = nullptr;
+
+struct KprofScope {
+  KprofRun *prev = nullptr;
+  explicit KprofScope(KprofRun *r) : prev(tl_kprof_run) { tl_kprof_run = r; }
+  ~KprofScope() { tl_kprof_run = prev; }
+};
+
+struct KprofShapeKey {
+  bool in_prompt = false;
+  int rows = 0;
+  int seg_rows = 0;
+  bool native_tree = false;
+  bool operator<(const KprofShapeKey &o) const {
+    if (in_prompt != o.in_prompt) return in_prompt < o.in_prompt;
+    if (rows != o.rows) return rows < o.rows;
+    if (seg_rows != o.seg_rows) return seg_rows < o.seg_rows;
+    return native_tree < o.native_tree;
+  }
+};
+
+struct KprofShapeAcc {
+  uint64_t total_steps = 0;
+  uint64_t graph_steps = 0;
+  double graph_wall_ms = 0.0;
+  uint64_t prof_steps = 0;
+  uint64_t last_printed_prof = 0;
+  double prof_wall_ms = 0.0, gpu_span_ms = 0.0;
+  double dense_ms = 0.0, head_ms = 0.0, csa_idx_ms = 0.0, csa_attn_ms = 0.0;
+  double engram_ms = 0.0, moe_ms = 0.0, wire_ms = 0.0, mhc_ms = 0.0, host_other_ms = 0.0;
+};
+
+struct KprofDsparkAcc {
+  uint64_t calls = 0;
+  double total_ms = 0.0;
+  double last_ms = 0.0;
+  int last_depth = 0;
+  bool beam = false;
+  bool async_active = false;
+  std::chrono::steady_clock::time_point async_t0{};
+  int async_depth = 0;
+};
+
+struct KprofState {
+  int period = 8;
+  std::string stage;
+  std::map<KprofShapeKey, KprofShapeAcc> shapes;
+  KprofDsparkAcc dspark;
+
+  bool should_sample(const KprofShapeKey &key) {
+    auto &a = shapes[key];
+    ++a.total_steps;
+    if (key.in_prompt) return a.total_steps == 1 || ((a.total_steps - 1) % static_cast<uint64_t>(period) == 0);
+    // Step 1 warms/records the command graph cleanly; step 2 + every `period` steps captures GPU component timings.
+    return a.total_steps == 2 || (a.total_steps > 2 && ((a.total_steps - 2) % static_cast<uint64_t>(period) == 0));
+  }
+
+  void observe_graph_step(const KprofShapeKey &key, double wall_ms) {
+    auto &a = shapes[key];
+    ++a.graph_steps;
+    a.graph_wall_ms += wall_ms;
+  }
+
+  void observe_dspark(double ms, int depth, bool beam) {
+    ++dspark.calls;
+    dspark.total_ms += ms;
+    dspark.last_ms = ms;
+    dspark.last_depth = depth;
+    dspark.beam = beam;
+  }
+
+  void print_shape(const KprofShapeKey &key, const KprofShapeAcc &a) const {
+    if (a.prof_steps == 0) return;
+    const double n = static_cast<double>(a.prof_steps);
+    const double gwall = a.graph_steps ? a.graph_wall_ms / static_cast<double>(a.graph_steps) : 0.0;
+    const double ds_ms = dspark.calls ? dspark.total_ms / static_cast<double>(dspark.calls) : 0.0;
+    if (key.in_prompt) {
+      std::fprintf(stderr,
+                   "[KPROF] [PFPROF] deepseek41 prefill_step stage=%s R=%d seg=%d steps=%llu prof_wall=%.2fms gpu=%.2fms | "
+                   "dense=%.2f (head=%.2f) csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f wire=%.2f mhc=%.2f host_other=%.2f ms\n",
+                   stage.c_str(), key.rows, key.seg_rows, static_cast<unsigned long long>(a.prof_steps),
+                   a.prof_wall_ms / n, a.gpu_span_ms / n, a.dense_ms / n, a.head_ms / n, a.csa_idx_ms / n,
+                   a.csa_attn_ms / n, a.engram_ms / n, a.moe_ms / n, a.wire_ms / n, a.mhc_ms / n, a.host_other_ms / n);
+    } else {
+      std::fprintf(stderr,
+                   "[KPROF] deepseek41 decode stage=%s R=%d seg=%d tree=%d steps=%llu/%llu graph_wall=%.2fms prof_wall=%.2fms gpu=%.2fms | "
+                   "dspark=%.2f dense=%.2f (head=%.2f) csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f wire=%.2f mhc=%.2f host_other=%.2f ms\n",
+                   stage.c_str(), key.rows, key.seg_rows, key.native_tree ? 1 : 0,
+                   static_cast<unsigned long long>(a.prof_steps), static_cast<unsigned long long>(a.total_steps),
+                   gwall, a.prof_wall_ms / n, a.gpu_span_ms / n, ds_ms, a.dense_ms / n, a.head_ms / n,
+                   a.csa_idx_ms / n, a.csa_attn_ms / n, a.engram_ms / n, a.moe_ms / n, a.wire_ms / n, a.mhc_ms / n,
+                   a.host_other_ms / n);
+    }
+  }
+
+  void observe_prof_step(const KprofShapeKey &key, const KprofRun &run, double wall_ms) {
+    if (run.marks.size() < 2) return;
+    namespace ep = sycl::info::event_profiling;
+    double cat_ms[kKprofCats] = {};
+    uint64_t first_ns = 0, prev_ns = 0, last_ns = 0;
+    bool have_prev = false;
+    for (size_t i = 0; i < run.marks.size(); ++i) {
+      uint64_t cur_ns = 0;
+      try {
+        cur_ns = run.marks[i].second.get_profiling_info<ep::command_end>();
+      } catch (const sycl::exception &) {
+        continue;
+      }
+      if (!have_prev) {
+        first_ns = cur_ns;
+        have_prev = true;
+      } else {
+        const int cat = run.marks[i].first;
+        if (cat >= 0 && cat < kKprofCats && cur_ns > prev_ns)
+          cat_ms[cat] += static_cast<double>(cur_ns - prev_ns) * 1e-6;
+      }
+      prev_ns = cur_ns;
+      last_ns = cur_ns;
+    }
+    const double gpu_span = (have_prev && last_ns > first_ns) ? static_cast<double>(last_ns - first_ns) * 1e-6 : 0.0;
+    double dense_attn = 0.0, csa_attn = 0.0, csa_idx = 0.0, attn_wire = 0.0;
+    for (const auto &e : run.csa_prep) {
+      dense_attn += span_ms(e.a);
+      csa_attn += span_ms(e.prep);
+    }
+    for (const auto &p : run.csa_idx) csa_idx += barrier_delta_ms(p.first, p.second);
+    for (const auto &e : run.csa_dec) {
+      dense_attn += span_ms(e.qb) + span_ms(e.oa) + span_ms(e.ob);
+      csa_attn += span_ms(e.attn) + span_ms(e.merge);
+      attn_wire += span_ms(e.reduce);
+    }
+    double moe_wire = 0.0;
+    for (const auto &e : run.moe) moe_wire += span_ms(e.combine);
+    const double moe_slot = cat_ms[kKprofMoeSlot];
+    moe_wire = std::min(moe_wire, moe_slot);
+    const double moe_ms = std::max(0.0, moe_slot - moe_wire);
+    const double wire_ms = attn_wire + moe_wire;
+    const double head_ms = cat_ms[kKprofHead];
+    const double dense_ms = dense_attn + head_ms;
+    const double mhc_ms = cat_ms[kKprofMhc];
+    const double engram_ms = cat_ms[kKprofEngram];
+    const double gpu_sum = dense_ms + csa_idx + csa_attn + engram_ms + moe_ms + wire_ms + mhc_ms;
+    const double host_other = std::max(0.0, wall_ms - gpu_sum);
+
+    auto &a = shapes[key];
+    ++a.prof_steps;
+    a.prof_wall_ms += wall_ms;
+    a.gpu_span_ms += gpu_span;
+    a.dense_ms += dense_ms;
+    a.head_ms += head_ms;
+    a.csa_idx_ms += csa_idx;
+    a.csa_attn_ms += csa_attn;
+    a.engram_ms += engram_ms;
+    a.moe_ms += moe_ms;
+    a.wire_ms += wire_ms;
+    a.mhc_ms += mhc_ms;
+    a.host_other_ms += host_other;
+    if (a.prof_steps == 1 || (a.prof_steps - a.last_printed_prof) >= 4) {
+      print_shape(key, a);
+      a.last_printed_prof = a.prof_steps;
+    }
+  }
+
+  void flush() {
+    for (auto &[key, a] : shapes) {
+      if (a.prof_steps > a.last_printed_prof) {
+        print_shape(key, a);
+        a.last_printed_prof = a.prof_steps;
+      }
+    }
+    if (dspark.calls > 0) {
+      std::fprintf(stderr,
+                   "[KPROF] [DPROF] deepseek41 dspark stage=%s calls=%llu mean=%.2fms total=%.2fms last=%.2fms beam=%d depth=%d\n",
+                   stage.c_str(), static_cast<unsigned long long>(dspark.calls),
+                   dspark.total_ms / static_cast<double>(dspark.calls), dspark.total_ms, dspark.last_ms,
+                   dspark.beam ? 1 : 0, dspark.last_depth);
+    }
+  }
+};
+
+std::mutex g_kprof_mu;
+std::unordered_map<const Model *, std::unique_ptr<KprofState>> g_kprof_state;
+
+KprofState *kprof_get(const Model *m) {
+  std::lock_guard<std::mutex> lk(g_kprof_mu);
+  const auto it = g_kprof_state.find(m);
+  return it != g_kprof_state.end() ? it->second.get() : nullptr;
+}
+
+void kprof_init(const Model *m, std::string stage) {
+  const int step_env = util::env_int_or("XEN_PROFILE_STEP", 0);
+  if (!util::env_flag("XEN_PF_PROFILE") && step_env <= 0) return;
+  auto st = std::make_unique<KprofState>();
+  st->period = step_env >= 2 ? step_env : 8;
+  st->stage = std::move(stage);
+  std::lock_guard<std::mutex> lk(g_kprof_mu);
+  g_kprof_state[m] = std::move(st);
+}
+
+void kprof_release(const Model *m) {
+  std::unique_ptr<KprofState> st;
+  {
+    std::lock_guard<std::mutex> lk(g_kprof_mu);
+    const auto it = g_kprof_state.find(m);
+    if (it != g_kprof_state.end()) {
+      st = std::move(it->second);
+      g_kprof_state.erase(it);
+    }
+  }
+  if (st) st->flush();
 }
 
 // The CPU pool's view of a cold expert: the GGUF map through the store (MoeCpuShape::resolve).
@@ -304,7 +547,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   };
   if (!opt.dspark_path.empty() && !dspark_) {
     auto load_draft = [&] {
-      head_->spark = std::make_unique<DSparkGpu>(fab, *head_, opt.dspark_path, opt.step_graphs && !fab.profiling(), slots_);
+      head_->spark = std::make_unique<DSparkGpu>(fab, *head_, opt.dspark_path, opt.step_graphs && !profiling_, slots_);
     };
     if (pp_ && pp_->continuous && slots_ > 1) {
       // DSpark retains these pointers. Its second draft must leave both
@@ -316,6 +559,9 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     } else {
       load_draft();
     }
+  }
+  if (fab_.profiling()) {
+    kprof_init(this, opt_.pp2_tp4 ? (cfg_.owns(cfg_.layers - 1) ? "PP2-S1" : "PP2-S0") : ("TP" + std::to_string(nc_)));
   }
   sets_ = std::make_unique<Sets>(Sets{MhcSet::from(*dense_, cfg_, nc_), CsaSet::from(fab, *dense_, cfg_, nc_, static_cast<int>(cap_), set_alloc),
                                       EngramSet::from(*dense_, cfg_, nc_), MoeSet::from(*dense_, cfg_, nc_)});
@@ -724,6 +970,7 @@ void Model::drain() {
 
 Model::~Model() {
   drain();  // with the CPU pools alive: a kernel still on a card may wait for a pool's answer
+  kprof_release(this);
   prefix_.reset();
   kv_tier_.reset();
   graph_.reset();
@@ -1003,9 +1250,12 @@ spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth
   }
   std::array<const k::PairWire *, 8> wires{};
   for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
+  KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
+  const auto t_ds = std::chrono::steady_clock::now();
   recorded_ |= head_->spark->submit(*head_, wires, pos_, &slot, &anchor, 1, depth);
   if (!head_->spark->beam_result(tree, slot))
     throw std::runtime_error("DSpark wire timeout" + wire_captures());
+  if (kp) kp->observe_dspark(since_ms(t_ds), depth, true);
   const int lim = std::clamp(budget, 1, spark::markov_tree_max_nodes);
   if (tree.count > lim) {
     tree.count = lim;
@@ -1231,7 +1481,7 @@ void Model::accept_tree(int slot, int keep, int leaf) {
 // A segment contains consecutive tokens of one slot. Zero denotes one sequence.
 void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows, bool project, const std::function<void()> &lookahead) {
   drain_async_draft();
-  project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
+  project = project || profiling_ || part_prof_ || !opt_.dump_dir.empty();
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
     std::fprintf(stderr, "deepseek41 model: TEST: %s found: the next pool request sleeps %d ms\n", test_stall_file_.c_str(), 2 * opt_.moe_cpu.timeout_ms + 100);
@@ -1289,10 +1539,16 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   if (!native_tree && kv_tier_ && kv_tier_->enabled()) {
     for (int i = 0; i < count; ++i) kv_tier_prepare_write(slot[i], pos_[slot[i]], span);
   }
+  KprofState *kp = (fab_.profiling() && !profiling_ && !part_prof_) ? kprof_get(this) : nullptr;
+  const KprofShapeKey kkey{in_prompt_, rows, seg_rows, native_tree};
+  const bool kprof_sample = kp && kp->should_sample(kkey);
+  KprofRun krun;
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       (native_tree || seg_rows < StepGraphKey::widths) &&
-                      (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ && !fab_.profiling() &&
-                      !part_prof_ && !hattn_ && opt_.dump_dir.empty() && !(kv_tier_ && kv_tier_->has_cold_pages());
+                      (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ &&
+                      !part_prof_ && !kprof_sample && !hattn_ && opt_.dump_dir.empty() &&
+                      !(kv_tier_ && kv_tier_->has_cold_pages());
+  const bool was_recorded = recorded_;
   try {
     const auto read_start = std::chrono::steady_clock::now();
     if (table_) table_->start(eng_ids_.data(), rows);
@@ -1304,6 +1560,9 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
                             ? StepGraphKey::make_native_tree(rows, need, cap_, pair_parity_, moe_parity_)
                             : StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
       replay_one(need);
+    } else if (kprof_sample) {
+      KprofScope kscope(&krun);
+      submit_step(rows, need, seg_rows, table_ != nullptr, project);
     } else {
       submit_step(rows, need, seg_rows, table_ != nullptr, project);
     }
@@ -1321,6 +1580,11 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   if (wire_bits) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
   count_hits(rows, pool0, decode);
   if (exchange_) exchange_->tick(decode ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
+  if (kprof_sample) {
+    kp->observe_prof_step(kkey, krun, t_.table + t_.submit + t_.wait);
+  } else if (kp && replay && !(recorded_ && !was_recorded)) {
+    kp->observe_graph_step(kkey, t_.table + t_.submit + t_.wait);
+  }
   if (prun_) {
     part_collect(rows);
     prun_.reset();
@@ -1341,7 +1605,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
 // Zero-pad heterogeneous per-slot step with optional coarse-bucket slot=-1 masked tail rows.
 void Model::run_window(const BatchWindow &win, bool project) {
   drain_async_draft();
-  project = project || profiling_ || fab_.profiling() || part_prof_ || !opt_.dump_dir.empty();
+  project = project || profiling_ || part_prof_ || !opt_.dump_dir.empty();
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
     std::fprintf(stderr, "deepseek41 model: TEST: %s found: the next pool request sleeps %d ms\n",
@@ -1391,11 +1655,16 @@ void Model::run_window(const BatchWindow &win, bool project) {
   if (kv_tier_ && kv_tier_->enabled()) {
     for (const auto &seg : win.segments) kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
   }
+  KprofState *kp = (fab_.profiling() && !profiling_ && !part_prof_) ? kprof_get(this) : nullptr;
+  const KprofShapeKey kkey{false, rows, seg_rows, false};
+  const bool kprof_sample = kp && kp->should_sample(kkey);
+  KprofRun krun;
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
                       seg_rows < StepGraphKey::widths &&
                       (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ &&
-                      !fab_.profiling() && !part_prof_ && !hattn_ && opt_.dump_dir.empty() &&
+                      !part_prof_ && !kprof_sample && !hattn_ && opt_.dump_dir.empty() &&
                       !(kv_tier_ && kv_tier_->has_cold_pages());
+  const bool was_recorded = recorded_;
   try {
     const auto read_start = std::chrono::steady_clock::now();
     if (table_) table_->start(eng_ids_.data(), rows);
@@ -1405,6 +1674,9 @@ void Model::run_window(const BatchWindow &win, bool project) {
       if (!graph_) graph_ = std::make_unique<StepGraph>();
       graph_->current = StepGraphKey::make(rows, seg_rows, need, cap_, pair_parity_, moe_parity_);
       replay_one(need);
+    } else if (kprof_sample) {
+      KprofScope kscope(&krun);
+      submit_step(rows, need, seg_rows, table_ != nullptr, project);
     } else {
       submit_step(rows, need, seg_rows, table_ != nullptr, project);
     }
@@ -1422,6 +1694,11 @@ void Model::run_window(const BatchWindow &win, bool project) {
     throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
   count_hits(rows, pool0, decode);
   if (exchange_) exchange_->tick(1);
+  if (kprof_sample) {
+    kp->observe_prof_step(kkey, krun, t_.table + t_.submit + t_.wait);
+  } else if (kp && replay && !(recorded_ && !was_recorded)) {
+    kp->observe_graph_step(kkey, t_.table + t_.submit + t_.wait);
+  }
   if (prun_) {
     part_collect(rows);
     prun_.reset();
@@ -1521,8 +1798,13 @@ void Model::Card::submit_attention_prep_index(sycl::queue &q, const Config &cfg,
     st.reuse_kv = true;
   }
   const k::CsaWeights &w = csa.w[cc][ls];
-  k::csa_prep(q, cs, tp, l, rows, input, w, win[ls], st, csc);
-  if (source) k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
+  const k::CsaEvents ce = k::csa_prep(q, cs, tp, l, rows, input, w, win[ls], st, csc);
+  if (tl_kprof_run && c == 0) tl_kprof_run->csa_prep.push_back(ce);
+  if (source) {
+    if (tl_kprof_run && c == 0) tl_kprof_run->csa_idx.push_back({q.ext_oneapi_submit_barrier(), {}});
+    k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
+    if (tl_kprof_run && c == 0) tl_kprof_run->csa_idx.back().second = q.ext_oneapi_submit_barrier();
+  }
 }
 
 void Model::Card::submit_attention_decode(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
@@ -1563,16 +1845,19 @@ void Model::Card::submit_attention_decode(sycl::queue &q, const Config &cfg, con
     scratch.defer_sum = true;
     k::CsaTp local_tp{1, 0};
     local_tp.rows_cap = k::kStepRows64;
-    k::csa_decode(q, csa.local, local_tp, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    const k::CsaEvents ce = k::csa_decode(q, csa.local, local_tp, l, rows, local, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    if (tl_kprof_run && c == 0) tl_kprof_run->csa_dec.push_back(ce);
     return;
   }
   if (defer_reduce) {
     auto scratch = csc;
     scratch.defer_sum = true;
-    k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    const k::CsaEvents ce = k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, scratch, nullptr, 0, output);
+    if (tl_kprof_run && c == 0) tl_kprof_run->csa_dec.push_back(ce);
     return;
   }
-  k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, csc, &pw, parity, output);
+  const k::CsaEvents ce = k::csa_decode(q, cs, tp, l, rows, w, win[ls], src_kv, src_sel, st, csc, &pw, parity, output);
+  if (tl_kprof_run && c == 0) tl_kprof_run->csa_dec.push_back(ce);
 }
 
 void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
@@ -1608,6 +1893,14 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   const bool dump = !opt_.dump_dir.empty();
   const bool native_tree = native_tree_.rows > 0;
   const int segs = seg_rows ? rows / seg_rows : 1;
+  KprofRun *krun = tl_kprof_run;
+  auto kmark = [&](int cat) {
+    if (krun) krun->marks.emplace_back(cat, fab_.compute(0).ext_oneapi_submit_barrier());
+  };
+  if (krun) {
+    krun->marks.reserve(static_cast<size_t>(L - cfg_.first_layer) * 5 + 8);
+    kmark(-1);
+  }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -1621,6 +1914,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   if (opt_.pp2_tp4)
     for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
   if (prun_) part_mark(kPartHead);
+  if (krun && !pp_) kmark(kKprofHead);
   if (dump) dump_dev("hc_init", -1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
   auto make_moe_pw = [](const k::MoeWire &mw) {
     k::PairWire pw;
@@ -1629,7 +1923,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     pw.quad = mw.quad;
     return pw;
   };
-  const bool fuse_hop3_mhc = !hattn_ && !dump && !prun_ && nc_ == k::kWireOctMax && !opt_.pp2_tp4;
+  const bool fuse_hop3_mhc = !hattn_ && !dump && !prun_ && !krun && nc_ == k::kWireOctMax && !opt_.pp2_tp4;
   const bool can_fuse_attn_mhc =
       fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
@@ -1670,9 +1964,11 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         if (ei >= 0) {  // the previous layer's FFN post, the n-gram add, then this layer's attention pre
           if (l > 0) k::mhc_post(q, hs, rows, res, K.y, K.mix);
           if (prun_ && c == 0) part_mark(kPartMhc);
+          if (krun && c == 0 && l > 0) kmark(kKprofMhc);
           const auto *e = reinterpret_cast<const k::engram_bf16 *>(eng_pin_ + static_cast<size_t>(ei) * R * kEngramDim);
           k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
           if (prun_ && c == 0) part_mark(kPartTable);
+          if (krun && c == 0) kmark(kKprofEngram);
           k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
         } else if (l == cfg_.first_layer) {
           k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
@@ -1680,6 +1976,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
           k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix, prev);
         }
         if (prun_ && c == 0) part_mark(kPartMhc);
+        if (krun && c == 0) kmark(kKprofMhc);
         if (head_->spark && l >= DSpark::first_layer)
           head_->spark->capture(c, l - DSpark::first_layer, rows, -1, K.seg, res, seg_rows);
       }
@@ -1693,6 +1990,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     const bool fuse_attn_now = can_fuse_attn_mhc && S.mhc.ffn_norm[0][static_cast<size_t>(l)] != nullptr;
     submit_attention(l, rows, bound, seg_rows, fuse_attn_now);
     if (prun_) part_mark(kPartAttn);
+    if (krun) kmark(kKprofAttnSlot);
     if (dump) dump_dev("attn_out", l, cards_[0]->y, static_cast<size_t>(rows) * H, true);
     if (fuse_attn_now) {
       const size_t ls = static_cast<size_t>(l);
@@ -1715,6 +2013,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       if (!fuse_attn_now)
         k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix, K.mix);
       if (prun_ && c == 0) part_mark(kPartMhc);
+      if (krun && c == 0) kmark(kKprofMhc);
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
       sc.defer_oct_reduce = defer_moe_now;
@@ -1726,6 +2025,10 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       if (prun_ && c == 0) {
         prun_->moe.push_back(ev);
         part_mark(kPartMoe);
+      }
+      if (krun && c == 0) {
+        krun->moe.push_back(ev);
+        kmark(kKprofMoeSlot);
       }
     }
     if (defer_moe_now) moe_deferred = true;
@@ -1744,6 +2047,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     k::mhc_post(fab_.compute(static_cast<size_t>(c)), hs, rows, head_->res(c), K.y, K.mix);
     prev[static_cast<size_t>(c)] = K.mix;  // F_39
   }
+  if (krun) kmark(kKprofMhc);
   if (!cfg_.owns(cfg_.layers - 1)) return;
   if (prun_) part_mark(kPartMhc);
   if (dump) dump_dev("l_out", L - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
@@ -1751,6 +2055,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   if (dump) dump_dev("result_norm", -1, head_->card(0).out, static_cast<size_t>(rows) * H, true);
   head_->lm_pick(rows, in_prompt_ || dump);
   if (prun_) part_mark(kPartHead);
+  if (krun) kmark(kKprofHead);
 }
 
 // Both 20- and 40-layer steps leave wire parities unchanged. Keep one
@@ -1859,6 +2164,8 @@ std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const st
     return gpu_draft(slots, anchors, depth, pos_);
   }
   const auto anchor = anchors.front();
+  KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
+  const auto t_ds = std::chrono::steady_clock::now();
   dspark_->commit(static_cast<int>(pos_[0]), features_);
   auto project = [&](const DSpark::Block &rows) {
     head_->project_draft(rows);
@@ -1867,6 +2174,7 @@ std::vector<DraftRow> Model::draft_batch(const std::vector<int> &slots, const st
     return result;
   };
   auto draft = dspark_->draft(anchor, depth, head_->embedding(anchor), head_->embedding(DSpark::mask), project);
+  if (kp) kp->observe_dspark(since_ms(t_ds), depth, false);
   std::vector<DraftRow> result(1);
   result.front() = {std::move(draft.ids), {}, std::move(draft.confidence)};
   return result;
@@ -1877,6 +2185,8 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
   std::vector<DraftRow> result(slots.size());
   std::array<const k::PairWire *, 8> wires{};
   for (int c = 0; c < nc_; ++c) wires[c] = &cards_[c]->pw;
+  KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
+  const auto t_ds = std::chrono::steady_clock::now();
   const int width = k::kStepRows32 / depth;
   for (int i = 0; i < static_cast<int>(slots.size());) {
     const int count = draft_span(nc_ == 8, slots.data() + i, static_cast<int>(slots.size()) - i, width);
@@ -1885,6 +2195,7 @@ std::vector<DraftRow> Model::gpu_draft(const std::vector<int> &slots, const std:
       throw std::runtime_error("DSpark wire timeout" + wire_captures());
     i += count;
   }
+  if (kp) kp->observe_dspark(since_ms(t_ds), depth, false);
   return result;
 }
 
@@ -1896,9 +2207,14 @@ void Model::drain_async_draft() {
     async_draft_depth_ = 0;
     return;
   }
+  KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
   std::vector<DraftRow> discard(async_draft_slots_.size());
   (void)head_->spark->result(discard.data(), async_draft_slots_.data(),
                              static_cast<int>(async_draft_slots_.size()), async_draft_depth_);
+  if (kp && kp->dspark.async_active) {
+    kp->observe_dspark(since_ms(kp->dspark.async_t0), kp->dspark.async_depth, false);
+    kp->dspark.async_active = false;
+  }
   async_draft_slots_.clear();
   async_draft_depth_ = 0;
 }
@@ -1931,6 +2247,12 @@ void Model::submit_draft_async(const std::vector<int> &slots, const std::vector<
   }
   std::array<const k::PairWire *, 8> wires{};
   for (int c = 0; c < nc_; ++c) wires[static_cast<size_t>(c)] = &cards_[static_cast<size_t>(c)]->pw;
+  KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
+  if (kp) {
+    kp->dspark.async_t0 = std::chrono::steady_clock::now();
+    kp->dspark.async_depth = depth;
+    kp->dspark.async_active = true;
+  }
   recorded_ |= head_->spark->submit(*head_, wires, slot_pos, slots.data(), anchors.data(), count, depth);
   async_draft_slots_ = slots;
   async_draft_depth_ = depth;
@@ -1947,7 +2269,12 @@ std::vector<DraftRow> Model::take_draft_async(const std::vector<int> &slots, int
   }
   const int count = static_cast<int>(async_draft_slots_.size());
   std::vector<DraftRow> result(static_cast<size_t>(count));
+  KprofState *kp = fab_.profiling() ? kprof_get(this) : nullptr;
   const bool ok = head_->spark->result(result.data(), async_draft_slots_.data(), count, async_draft_depth_);
+  if (kp && kp->dspark.async_active) {
+    kp->observe_dspark(since_ms(kp->dspark.async_t0), kp->dspark.async_depth, false);
+    kp->dspark.async_active = false;
+  }
   const bool match = (slots == async_draft_slots_ && depth == async_draft_depth_);
   async_draft_slots_.clear();
   async_draft_depth_ = 0;
@@ -2188,10 +2515,14 @@ uint32_t Model::wire_errors() { return check_queues(true) | (pp_ ? pp_->encoder.
 
 double Model::gpu_span_ms() const {
   if (opt_.pp2_tp4 || !fab_.profiling()) return -1;
-  const auto &e = head_->events(0);
-  return static_cast<double>(e.pick.get_profiling_info<sycl::info::event_profiling::command_end>() -
-                             e.embed.get_profiling_info<sycl::info::event_profiling::command_start>()) /
-         1e6;
+  try {
+    const auto &e = head_->events(0);
+    return static_cast<double>(e.pick.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                               e.embed.get_profiling_info<sycl::info::event_profiling::command_start>()) /
+           1e6;
+  } catch (const sycl::exception &) {
+    return -1;
+  }
 }
 
 Model::MoeCpuStats Model::moe_cpu_stats() const {
