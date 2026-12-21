@@ -20,6 +20,7 @@ struct Policy {
   // Opt-in: the BF16 first hop raises ccs and bcs CAT faults on eight B70 cards. The cause is not known.
   bool hop1_bf16 = util::env_is_one("XEN_WIRE_HOP1_BF16");
 
+  // For the fused four-card sums only: pair_reduce keeps its operands exact unless its wire has bf16 set.
   // Other widths can share an FP32 mailbox with the fused HC mixer.
   bool quad_bf16(int n) const { return n >= 4096 && (n % 4096 == 0 || n % 5120 == 0) && hop1_bf16; }
   Format format(int rows) const { return int8 && rows >= min_rows ? Format::i8 : fallback; }

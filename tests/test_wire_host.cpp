@@ -2223,9 +2223,9 @@ bool p18c1_decode_ce_and_r32_mpk() {
       }
     }
 
-    // TP8 rows 33..64 (B=16 at depths 2 and 3): each copy fits its dec_recv region. Only n 5120 splits, from row 52.
+    // TP8 rows 1..64: each copy fits its dec_recv region with either first hop. Only n 5120 splits, from row 52.
     if (hop3::kDecCeMaxTokens != 64) return false;
-    for (int rows : {33, 48, 51, 52, 64}) {
+    for (int rows = 1; rows <= 64; ++rows) {
       for (Format fmt : {Format::bf16, Format::fp32}) {
         const hop3::Plan plan{rows, H, H, rows & 1, fmt, H, true, rows};
         if (plan.split_rs() != (H == 5120 && rows >= 52)) return false;
