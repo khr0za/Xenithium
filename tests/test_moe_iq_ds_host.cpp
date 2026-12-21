@@ -185,7 +185,7 @@ void check_decode_tile(const k::IqBlobLayout &l, const char *name, int card, std
       int8_t w[32];
       d[g * cols + c] = decode_group(t, raw.data() + c * stride + g / 8 * bs, g % 8, w);
       for (int word = 0; word < 8; ++word) {
-        const int off = g / 8 * 256 * cols + 4 * k::iqk::iq_dpas_index(c, g % 8, word);
+        const int off = g * 32 * cols + 4 * k::iqk::iq_dpas_index(c, word);
         std::memcpy(packed.data() + off, w + 4 * word, 4);
       }
     }
@@ -203,7 +203,7 @@ void check_decode_tile(const k::IqBlobLayout &l, const char *name, int card, std
       int p0 = 0, passes = 0;
       bool ok = true;
       auto pass = [&]<int MR>() {
-        const int live = std::min(n - p0, 8);
+        const int live = std::min(n - p0, 4);
         if (MR < live || MR / 2 >= live) return false;
         int idx[MR];
         k::iqk::iq_next_rows(mm, idx);
@@ -232,11 +232,10 @@ void check_decode_tile(const k::IqBlobLayout &l, const char *name, int card, std
           case 1: ok = pass.operator()<1>(); break;
           case 2: ok = pass.operator()<2>(); break;
           case 4: ok = pass.operator()<4>(); break;
-          case 8: ok = pass.operator()<8>(); break;
           default: ok = false;
         }
       }
-      CHECK(ok && !mm && passes == (n + 7) / 8, "TP%d NB%d %s %s card %d rows %d mask %08x", l.cards, l.dn_nb(), type_name(t), name, card, rows, mask);
+      CHECK(ok && !mm && passes == (n + 3) / 4, "TP%d NB%d %s %s card %d rows %d mask %08x", l.cards, l.dn_nb(), type_name(t), name, card, rows, mask);
     }
   }
 }

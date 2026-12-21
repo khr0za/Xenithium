@@ -5,9 +5,9 @@
 
 namespace xenithium::kernels::iqk {
 
-// Each expert mask needs at most eight rows per signed DPAS repeat.
+// Four rows leave room for the eight independent group accumulators.
 inline constexpr int iq_decode_width(int left, bool row2 = true) {
-  return iq_pass_rows_n(left, left <= 4 ? 4 : 8, row2);
+  return iq_pass_rows_n(left, 4, row2);
 }
 
 // Inactive lanes repeat the last live row for loads only. The caller masks stores.
@@ -25,6 +25,6 @@ inline void iq_next_rows(uint32_t &mm, int (&row)[MR]) {
 }
 
 // B is VNNI packed. Each dword holds four consecutive signed weights.
-inline constexpr int iq_dpas_index(int col, int group, int word) { return (group * 8 + word) * 16 + col; }
+inline constexpr int iq_dpas_index(int col, int word) { return word * 16 + col; }
 
 }  // namespace xenithium::kernels::iqk
