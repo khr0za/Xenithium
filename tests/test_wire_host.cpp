@@ -1788,6 +1788,341 @@ bool p15e_wide_rs_and_decode_wire_mhc_mpk() {
   std::printf("TP4/TP8 P15-E wide OctReduceScatterI8WideK and fused decode Wire+mHC MPK (R=1..16, H=4096/5120) passed\n");
   return true;
 }
+
+// Verify P17-A: Copy-Engine intra-socket RS+AG for TP8 prefill (8-slice 4-slot ring + dual-parity M0/M1),
+// TP4 prefill CE BF16/FP32 RS+AG (15,360 B/tok vs 30,720 B/tok), 64 B flag isolation, Hop-3 backoff cuts,
+// and eager OctDmaRsAgMhcPostPreMpkK sent[62] copy-completion mirror across wraparound.
+bool p17a_ce_intra_socket_and_decode_hooks() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int N = mail::kMailMsgWords;
+
+  // 1. Verify backoff cuts, sent[62] isolation, rotated send order, quad_bf16 folded widths, and 8 KiB CE flag layout.
+  if (hop3::kWinnerPollBackoff != 16u || hop3::kL2SpinBackoff != 16u) return false;
+  if (hop3::kCopyDoneOff != 62u || hop3::kCopyDoneOff <= hop3::kWideDepartOff ||
+      hop3::kCopyDoneOff >= k::kOctDmaFlagBytes / sizeof(uint32_t))
+    return false;
+  for (int s = 0; s < hop3::kMaxDmaSlices; ++s) {
+    if (hop3::slice_epoch_off(s) + 4u > hop3::kCopyDoneOff || hop3::slice_claim_off(s) >= hop3::kCopyDoneOff ||
+        hop3::slice_done_off(s) >= hop3::kCopyDoneOff)
+      return false;
+  }
+  constexpr size_t kCeFlagWordsTotal = 8192u / sizeof(uint32_t);
+  std::vector<uint8_t> used(kCeFlagWordsTotal, 0u);
+  auto mark_block = [&](size_t off) -> bool {
+    if ((off % hop3::kCeFlagLineStride) != 0 || off + hop3::kCeFlagLinesWords > kCeFlagWordsTotal) return false;
+    for (size_t i = 0; i < hop3::kCeFlagLinesWords; ++i)
+      if (used[off + i]++) return false;
+    return true;
+  };
+  for (int p = 0; p < 2; ++p) {
+    for (int s = 0; s < hop3::kMaxDmaSlices; ++s) {
+      if (!mark_block(hop3::ce_rs_flag_off(p, s)) || !mark_block(hop3::ce_ag_flag_off(p, s))) return false;
+    }
+  }
+  if (!mark_block(hop3::ce_reset_flag_off())) return false;
+
+  // Rotated send order: no card sends to itself and no destination receives twice at the same step k.
+  for (int step = 1; step < 4; ++step) {
+    uint8_t dst_seen[4]{};
+    for (int rank = 0; rank < 4; ++rank) {
+      const int dst = hop3::ce_send_order(rank, step);
+      if (dst < 0 || dst >= 4 || dst == rank || dst_seen[dst]++) return false;
+    }
+  }
+
+  setenv("XEN_WIRE_HOP1_BF16", "1", 1);
+  const hop3::Policy p_b16;
+  if (!p_b16.quad_bf16(4096) || !p_b16.quad_bf16(5120) || !p_b16.quad_bf16(20480) || !p_b16.quad_bf16(40960))
+    return false;
+  if (p_b16.quad_bf16(1152) || p_b16.quad_bf16(2048) || p_b16.quad_bf16(2560)) return false;
+  setenv("XEN_WIRE_HOP1_BF16", "0", 1);
+  const hop3::Policy p_f32;
+  if (p_f32.quad_bf16(5120) || p_f32.quad_bf16(20480) || p_f32.quad_bf16(40960)) return false;
+
+  // 2. Verify TP8 CE RS+AG buffer fits (single-stream 2/4/8 slices + dual-parity M0/M1) and 8-card bit-exactness.
+  struct Tp8Case {
+    int rows;
+    int fold;
+    int H;
+    int live_tokens;
+  };
+  const Tp8Case tp8_cases[] = {
+      {2, 32, 5120, 64},
+      {17, 31, 5120, 512},
+      {32, 32, 4096, 1024},
+      {64, 32, 5120, 2048},
+      {128, 32, 5120, 4096},
+  };
+  for (const Tp8Case &tc : tp8_cases) {
+    const int n = tc.fold * tc.H;
+    for (Format fmt : {Format::i8, Format::bf16, Format::fp32}) {
+      const hop3::Plan plan{tc.rows, n, n, 1, fmt, tc.H, true, tc.live_tokens};
+      const int ns = plan.dma_slices();
+      if (ns < 2 || !plan.split_rs()) return false;
+      for (bool b16 : {false, true}) {
+        if (!plan.ce_rs_ag_fits(ns, b16)) return false;
+      }
+      if (!plan.ce_dual_parity_fits(true)) return false;
+    }
+  }
+
+  // Full 8-card bit-exact CE RS+Hop3+AG simulation on H=4096 and H=5120 (b16=0/1, Format::i8/bf16, 8-slice 4-slot ring).
+  for (int H : {4096, 5120}) {
+    const int stripes = H / (4 * N);
+    const int width = H / 4;
+    constexpr int rows = 128, fold = 32, total_toks = 4096;
+    const int n = fold * H;
+    for (Format fmt : {Format::i8, Format::bf16}) {
+      const hop3::Plan plan{rows, n, n, 0, fmt, H, true, total_toks};
+      const int ns = plan.dma_slices();
+      if (ns != 8) return false;
+      for (bool b16 : {false, true}) {
+        // Verify 8-slice 4-slot ring slot-reuse causality: slice k+3 reuses slot ((k-1)&3) ONLY after AgTake(k)
+        // observed all 3 peers' AG_CE(k) flags and WaitAdd(k) observed cross-socket peer's Hop-3(k) flag.
+        int rs_slot_owner[8][4];
+        int ag_slot_owner[8][4];
+        int peer_take_done[8];
+        int peer_wait_done[8];
+        int peer_ag_done[8];
+        for (int c = 0; c < 8; ++c) {
+          for (int s = 0; s < 4; ++s) rs_slot_owner[c][s] = ag_slot_owner[c][s] = -1;
+          peer_take_done[c] = peer_wait_done[c] = peer_ag_done[c] = -1;
+        }
+        auto submit_ce = [&](int s) -> bool {
+          const int slot = s & 3;
+          for (int c = 0; c < 8; ++c) {
+            const int sock = c & ~3;
+            for (int p = 0; p < 4; ++p) {
+              if (rs_slot_owner[sock + p][slot] >= 0 && peer_take_done[sock + p] < rs_slot_owner[sock + p][slot])
+                return false;
+              if (ag_slot_owner[sock + p][slot] >= 0 && peer_ag_done[sock + p] < ag_slot_owner[sock + p][slot])
+                return false;
+            }
+            if (rs_slot_owner[c ^ 4][slot] >= 0 && peer_wait_done[c ^ 4] < rs_slot_owner[c ^ 4][slot]) return false;
+            rs_slot_owner[c][slot] = s;
+          }
+          for (int c = 0; c < 8; ++c) peer_take_done[c] = s;
+          return true;
+        };
+        for (int s = 0; s < 4; ++s)
+          if (!submit_ce(s)) return false;
+        for (int kk = 0; kk < ns; ++kk) {
+          const int slot = kk & 3;
+          for (int c = 0; c < 8; ++c) {
+            if (rs_slot_owner[c][slot] != kk) return false;
+            peer_wait_done[c] = kk;
+            ag_slot_owner[c][slot] = kk;
+          }
+          for (int c = 0; c < 8; ++c) peer_ag_done[c] = kk;
+          if (kk >= 1 && kk + 3 < ns) {
+            if (!submit_ce(kk + 3)) return false;
+          }
+        }
+
+        // Bit-exact 8-card numerical parity on boundary tokens of all 8 slices (CE RS+Hop3+AG vs reference).
+        for (int s = 0; s < ns; ++s) {
+          const int tok0 = plan.slice_tok0(s, ns);
+          const int ntok = plan.slice_ntok(s, ns);
+          for (int tok : {tok0, tok0 + ntok - 1}) {
+            std::vector<float> quad_ce[8], quad_ref[8];
+            std::vector<int8_t> i8_ce[8];
+            std::vector<bf16> bf_ce[8];
+            float sc_ce[8]{};
+            for (int c = 0; c < 8; ++c) {
+              quad_ce[c].resize(static_cast<size_t>(width));
+              quad_ref[c].resize(static_cast<size_t>(width));
+              i8_ce[c].resize(static_cast<size_t>(width));
+              bf_ce[c].resize(static_cast<size_t>(width));
+            }
+            // Pack 3 peers into local staging + copy to peer inbox sub-buffer (d-1).
+            std::vector<float> peer_inbox_r0[8][3];
+            for (int c = 0; c < 8; ++c)
+              for (int sub = 0; sub < 3; ++sub) peer_inbox_r0[c][sub].resize(static_cast<size_t>(width));
+            for (int c = 0; c < 8; ++c) {
+              const int sock = c & ~3, rank = c & 3;
+              for (int d = 1; d <= 3; ++d) {
+                const int dst_rank = rank ^ d;
+                for (int lane = 0; lane < stripes; ++lane) {
+                  for (int e = 0; e < N; ++e) {
+                    const int col = lane * 4 * N + dst_rank * N + e;
+                    const float raw = combine_sample(c, static_cast<size_t>(tok) * H + col, false);
+                    const float val = b16 ? static_cast<float>(bf16(raw)) : raw;
+                    peer_inbox_r0[sock + dst_rank][d - 1][static_cast<size_t>(lane) * N + e] = val;
+                  }
+                }
+              }
+            }
+            for (int c = 0; c < 8; ++c) {
+              const int sock = c & ~3, rank = c & 3;
+              float peak = 0.f;
+              for (int lane = 0; lane < stripes; ++lane) {
+                for (int e = 0; e < N; ++e) {
+                  const int col = lane * 4 * N + rank * N + e;
+                  const size_t at = static_cast<size_t>(lane) * N + e;
+                  const float raw_self = combine_sample(c, static_cast<size_t>(tok) * H + col, false);
+                  const float v_self = b16 ? static_cast<float>(bf16(raw_self)) : raw_self;
+                  const float sum_ce =
+                      (v_self + peer_inbox_r0[c][0][at]) + (peer_inbox_r0[c][1][at] + peer_inbox_r0[c][2][at]);
+                  auto rv = [&](int r) -> float {
+                    const float v = combine_sample(sock + r, static_cast<size_t>(tok) * H + col, false);
+                    return b16 ? static_cast<float>(bf16(v)) : v;
+                  };
+                  const float sum_ref = (rv(0) + rv(1)) + (rv(2) + rv(3));
+                  if (std::bit_cast<uint32_t>(sum_ce) != std::bit_cast<uint32_t>(sum_ref)) return false;
+                  quad_ce[c][at] = sum_ce;
+                  peak = std::max(peak, std::abs(sum_ce));
+                }
+              }
+              sc_ce[c] = hop3::row_scale(peak);
+              const float inv = peak > 0.f ? 127.f / peak : 0.f;
+              for (int idx = 0; idx < width; ++idx) {
+                if (fmt == Format::i8)
+                  i8_ce[c][idx] = static_cast<int8_t>(std::clamp(std::nearbyint(quad_ce[c][idx] * inv), -127.f, 127.f));
+                else
+                  bf_ce[c][idx] = bf16(quad_ce[c][idx]);
+              }
+            }
+            // Hop-3 add + CE AG broadcast into peer inbox Region 1 sub-buffer (d-1) + scatter into out.
+            std::vector<uint16_t> out_ce[8];
+            std::vector<uint16_t> peer_inbox_r1[8][3];
+            for (int c = 0; c < 8; ++c) {
+              out_ce[c].assign(static_cast<size_t>(H), 0u);
+              for (int sub = 0; sub < 3; ++sub) peer_inbox_r1[c][sub].assign(static_cast<size_t>(width), 0u);
+            }
+            for (int c = 0; c < 8; ++c) {
+              const int sock = c & ~3, rank = c & 3;
+              const int lo_c = c < 4 ? c : (c ^ 4);
+              const int hi_c = c < 4 ? (c ^ 4) : c;
+              for (int lane = 0; lane < stripes; ++lane) {
+                for (int e = 0; e < N; ++e) {
+                  const size_t at = static_cast<size_t>(lane) * N + e;
+                  const float lo_v = (fmt == Format::i8) ? (static_cast<float>(i8_ce[lo_c][at]) * sc_ce[lo_c])
+                                                         : static_cast<float>(bf_ce[lo_c][at]);
+                  const float hi_v = (fmt == Format::i8) ? (static_cast<float>(i8_ce[hi_c][at]) * sc_ce[hi_c])
+                                                         : static_cast<float>(bf_ce[hi_c][at]);
+                  const uint16_t bits = std::bit_cast<uint16_t>(bf16(lo_v + hi_v));
+                  out_ce[c][lane * 4 * N + rank * N + e] = bits;
+                  for (int d = 1; d <= 3; ++d) peer_inbox_r1[sock + (rank ^ d)][d - 1][at] = bits;
+                }
+              }
+            }
+            for (int c = 0; c < 8; ++c) {
+              const int rank = c & 3;
+              for (int lane = 0; lane < stripes; ++lane) {
+                for (int d = 1; d <= 3; ++d) {
+                  for (int e = 0; e < N; ++e) {
+                    const size_t at = static_cast<size_t>(lane) * N + e;
+                    out_ce[c][lane * 4 * N + (rank ^ d) * N + e] = peer_inbox_r1[c][d - 1][at];
+                  }
+                }
+              }
+            }
+            for (int c = 1; c < 8; ++c)
+              if (out_ce[c] != out_ce[0]) return false;
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Verify TP4 CE BF16/FP32 RS+AG (15,360 B/tok BF16 vs 30,720 B/tok FP32 Hop-2) + mHC fusion gate.
+  if (3u * hop3::ce_peer_stride_bytes(1, 5120 / 4, true) * 2u != 15360u) return false;
+  for (int H : {4096, 5120}) {
+    k::MhcShape ms;
+    ms.hidden = H;
+    ms.rows_cap = 1024;
+    if (hop3::can_fuse_quad_prefill_ce_mhc(4, 16, 0, ms)) return false;
+    if (!hop3::can_fuse_quad_prefill_ce_mhc(4, 33, 0, ms)) return false;
+    if (!hop3::can_fuse_quad_prefill_ce_mhc(4, 128, 512, ms)) return false;
+    if (hop3::can_fuse_quad_prefill_ce_mhc(8, 128, 512, ms)) return false;
+
+    const int stripes = H / (4 * N);
+    const int width = H / 4;
+    for (bool b16 : {false, true}) {
+      constexpr int ntok = 5;
+      std::vector<float> r0[4][3];
+      std::vector<uint16_t> r1[4][3], out4[4], ref4(static_cast<size_t>(ntok) * H, 0u);
+      for (int c = 0; c < 4; ++c) {
+        out4[c].assign(static_cast<size_t>(ntok) * H, 0u);
+        for (int sub = 0; sub < 3; ++sub) {
+          r0[c][sub].resize(static_cast<size_t>(ntok) * width);
+          r1[c][sub].resize(static_cast<size_t>(ntok) * width);
+        }
+      }
+      for (int t = 0; t < ntok; ++t) {
+        for (int h = 0; h < H; ++h) {
+          auto pv = [&](int c) -> float {
+            const float v = combine_sample(c, static_cast<size_t>(t) * H + h, false);
+            return b16 ? static_cast<float>(bf16(v)) : v;
+          };
+          ref4[static_cast<size_t>(t) * H + h] = std::bit_cast<uint16_t>(bf16((pv(0) + pv(1)) + (pv(2) + pv(3))));
+        }
+      }
+      for (int c = 0; c < 4; ++c) {
+        for (int d = 1; d <= 3; ++d) {
+          const int dst = c ^ d;
+          for (int t = 0; t < ntok; ++t) {
+            for (int lane = 0; lane < stripes; ++lane) {
+              for (int e = 0; e < N; ++e) {
+                const int col = lane * 4 * N + dst * N + e;
+                const float raw = combine_sample(c, static_cast<size_t>(t) * H + col, false);
+                r0[dst][d - 1][(static_cast<size_t>(t) * stripes + lane) * N + e] =
+                    b16 ? static_cast<float>(bf16(raw)) : raw;
+              }
+            }
+          }
+        }
+      }
+      for (int c = 0; c < 4; ++c) {
+        for (int t = 0; t < ntok; ++t) {
+          for (int lane = 0; lane < stripes; ++lane) {
+            for (int e = 0; e < N; ++e) {
+              const int col = lane * 4 * N + c * N + e;
+              const size_t at = (static_cast<size_t>(t) * stripes + lane) * N + e;
+              const float raw = combine_sample(c, static_cast<size_t>(t) * H + col, false);
+              const float self_v = b16 ? static_cast<float>(bf16(raw)) : raw;
+              const uint16_t bits =
+                  std::bit_cast<uint16_t>(bf16((self_v + r0[c][0][at]) + (r0[c][1][at] + r0[c][2][at])));
+              out4[c][static_cast<size_t>(t) * H + col] = bits;
+              for (int d = 1; d <= 3; ++d) r1[c ^ d][d - 1][at] = bits;
+            }
+          }
+        }
+      }
+      for (int c = 0; c < 4; ++c) {
+        for (int t = 0; t < ntok; ++t) {
+          for (int lane = 0; lane < stripes; ++lane) {
+            for (int d = 1; d <= 3; ++d) {
+              for (int e = 0; e < N; ++e) {
+                const size_t at = (static_cast<size_t>(t) * stripes + lane) * N + e;
+                out4[c][static_cast<size_t>(t) * H + lane * 4 * N + (c ^ d) * N + e] = r1[c][d - 1][at];
+              }
+            }
+          }
+        }
+        if (out4[c] != ref4) return false;
+      }
+    }
+  }
+
+  // 4. Verify eager MPK sent[62] copy-completion mirror across uint32_t wraparound + recorded-graph skip.
+  uint32_t epoch = UINT32_MAX - 2u;
+  uint32_t copy_done = epoch;
+  for (int step = 0; step < 12; ++step) {
+    ++epoch;
+    if (hop3::ready(copy_done, epoch)) return false;  // must wait until cq->memcpy mirrors epoch to sent[62]
+    if (step % 3 == 1) {
+      // Simulate recorded-graph step advancing epoch without touching sent[62].
+      continue;
+    }
+    copy_done = epoch;  // cq->memcpy completion mirror landed
+    if (!hop3::ready(copy_done, epoch)) return false;
+  }
+
+  std::printf("TP8/TP4 P17-A Copy-Engine intra-socket RS+AG (15,360 B/tok), dual-parity, and eager MPK mirror passed\n");
+  return true;
+}
 }  // namespace
 
 int main() {
@@ -1817,6 +2152,10 @@ int main() {
   }
   if (!p15e_wide_rs_and_decode_wire_mhc_mpk()) {
     std::fprintf(stderr, "Hop 3 P15-E wide RS+INT8 or fused decode Wire+mHC MPK check failed\n");
+    return 1;
+  }
+  if (!p17a_ce_intra_socket_and_decode_hooks()) {
+    std::fprintf(stderr, "Hop 3 P17-A Copy-Engine intra-socket RS+AG or decode hook check failed\n");
     return 1;
   }
   if (!quad()) {
