@@ -640,48 +640,55 @@ inline simd<int8_t, 512> iq_dpas_b(const uint8_t *block, simd<uint32_t, 16> offs
   return bv.template bit_cast_view<int8_t>();
 }
 
-// Keep the same eight sums and binary reduction as iq_rows. Do not expand
-// the next block while the preceding block's operands are live.
+// Walk the reduction tree in leaf order (0,4,2,6,1,5,3,7). This is
+// iq_rows' three half sums with just one pending left operand per level.
+// Read one 32-byte activation group per row, not a full super-block.
 template <typename DEC, int LK, int SG, int NB, int MR>
 inline simd<float, MR * 16> iq_dpas_rows(const uint8_t *wp, uint32_t stride, IqCtx &ctx, const IqPq &pq,
                                          size_t base, const int (&idx)[MR], int s, float zero) SYCL_ESIMD_FUNCTION {
   namespace xmx = esimd::xmx;
   constexpr int N = MR * 16;
   const simd<uint32_t, 16> offsets(0, stride);
-  simd<float, 8 * N> acc(zero);
+  simd<float, N> pair(0.f), quad(0.f), half(0.f), sum(0.f);
 #pragma nounroll
-  for (int b = 0; b < NB; ++b) {
-    const uint8_t *block = wp + b * DEC::BX;
-    auto bits = iq_words(block, offsets);
-    const simd<float, 16> d = bits.template bit_cast_view<sycl::half>().read();
-    simd<int32_t, MR * 64> aq;
-    simd<float, MR * 8> ad;
-#pragma unroll
-    for (int m = 0; m < MR; ++m) {
-      simd<int32_t, 64> q;
-      simd<float, 8> dy;
-      iq_pq_load<1>(pq, base + idx[m], s * NB + b, q, dy);
-      aq.template select<64, 1>(m * 64) = q;
-      ad.template select<8, 1>(m * 8) = dy;
-    }
+  for (int i = 0; i < 8; ++i) {
+    const int g = ((i & 1) << 2) | (i & 2) | (i >> 2);
+    sum = zero;
 #pragma nounroll
-    for (int g = 0; g < 8; ++g) {
+    for (int b = 0; b < NB; ++b) {
+      const uint8_t *block = wp + b * DEC::BX;
+      auto bits = iq_words(block, offsets);
+      const simd<float, 16> d = bits.template bit_cast_view<sycl::half>().read();
       simd<float, 16> sc;
       const auto bv = iq_dpas_b<DEC, LK, SG>(block, offsets, g, d, ctx, sc);
-      simd<int32_t, MR * 8> a;
+      const int group = (s * NB + b) * 8 + g;
+      simd<uint32_t, MR * 8> a;
+      simd<float, MR> dy;
 #pragma unroll
-      for (int m = 0; m < MR; ++m) a.template select<8, 1>(m * 8) = aq.template select<8, 1>(m * 64 + g * 8);
+      for (int m = 0; m < MR; ++m) {
+        const uint8_t *rp = pq.base + (base + idx[m]) * pq.rstride;
+        a.template select<8, 1>(m * 8) = iq_load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
+        dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
+      }
       const simd<int8_t, MR * 32> av = a.template bit_cast_view<int8_t>();
       simd<int32_t, N> dot = xmx::dpas<8, MR, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8,
                                        xmx::dpas_argument_type::s8, N, 512, MR * 32>(simd<int32_t, N>(0), bv, av);
 #pragma unroll
       for (int m = 0; m < MR; ++m) {
         const simd<float, 16> p = dot.template select<16, 1>(m * 16).read();
-        acc.template select<16, 1>(g * N + m * 16) += p * (sc * static_cast<float>(ad[m * 8 + g]));
+        sum.template select<16, 1>(m * 16) += p * (sc * static_cast<float>(dy[m]));
       }
     }
+    if (!(i & 1)) {
+      pair = sum;
+    } else if (!(i & 2)) {
+      quad = pair + sum;
+    } else {
+      sum = quad + (pair + sum);
+      if (i == 3) half = sum;
+    }
   }
-  return half_sum<1, 2 * N>(half_sum<1, 4 * N>(half_sum<1, 8 * N>(acc)));
+  return half + sum;
 }
 
 template <typename DEC, int LK, int SG, int NB, int MR, typename Args>
