@@ -20,7 +20,7 @@ using bf16 = csa_bf16;
 constexpr int kL = kCsaLat, kID = kCsaIdxDim, kIH = kCsaIdxHeads, kBS = kCsaBlock;
 constexpr int kStoreWg = 16;                  // ESIMD store work-group: 16 threads x 32 latent dims / 8 ik rows
 constexpr int kDirectMax = 16384;           // rows a one-work-group select takes (topk_wg: counts < 32,768)
-constexpr int kSelectSmallBound = 4096;     // select uses L=256 WG for bound <= 4096, L=1024 above
+constexpr int kSelectSmallBound = 1024;     // select uses L=256 WG only for bound <= 1024 (rows * jobs >= 8), L=1024 above 1K
 constexpr int kOpenRow = 2 * kL;            // floats per open entry: v | g
 
 struct SegW {
@@ -668,7 +668,7 @@ void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id
 
 inline uint64_t orand_part(uint32_t k) { return (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(~k); }
 
-// ---- select: one work-group of L items (256 when bound <= 4096, else 1024) per (row, job). Sizes the SLM key
+// ---- select: one work-group of L items (256 when bound <= 1024 and rows * jobs >= 8, else 1024) per (row, job). Sizes the SLM key
 // cache to min(device_cap, bound) instead of always allocating 64 KB. Exact, ties to the lowest index, ascending (topk_f).
 template <int L>
 class CsaSelectK;

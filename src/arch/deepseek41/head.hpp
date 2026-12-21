@@ -4,6 +4,7 @@
 #pragma once
 
 #include "dspark_gpu.hpp"
+#include <array>
 #include <cstdint>
 #include <vector>
 #include <sycl/sycl.hpp>
@@ -21,6 +22,7 @@ namespace xenithium::arch::deepseek41 {
 class Head {
  public:
   static constexpr int kRows = kernels::kStepRows64;  // rows of every per-step buffer
+  static constexpr int kLanes = 2;                    // PP2 double-buffered microbatch lanes
   using bf16 = sycl::ext::oneapi::bfloat16;
 
   struct Card {
@@ -52,9 +54,29 @@ class Head {
   void final_norm(int rows, const kernels::MhcShape &shape, const kernels::MhcMix *const *prev);
   std::vector<float> embedding(int id) const;
   void project_draft(const std::vector<std::vector<float>> &rows);
-  void lm_pick(int rows);
+  void lm_pick(int rows, bool exact_full = false);
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
+  // Pointer to Model::in_prompt_ so 1-arg lm_pick callers (e.g. prompt groups) stay full-vocab exact during prompts.
+  void set_exact_flag(const bool *flag) { exact_flag_ = flag; }
+  bool screen_enabled() const { return screen_.enabled; }
+  int screen_max_rows() const { return screen_.enabled ? screen_.max_rows : 0; }
+  int screen_tiles_per_part() const { return screen_.tiles_per_part; }
+  int max_cand_tiles() const { return screen_.enabled ? screen_.tiles_per_part : cand_.max_t; }
+  bool will_screen(int rows, bool exact_full = false) const;
+  bool lane_screened(int ln) const { return cand_.lane_screened[static_cast<size_t>(ln & 1)]; }
+  int lane_rows(int ln) const { return cand_.lane_rows[static_cast<size_t>(ln & 1)]; }
+  int lane_tiles_per_row(int ln) const { return cand_.lane_tiles[static_cast<size_t>(ln & 1)]; }
+  void note_lane_step(int ln, int rows, bool screened, int tiles_per_row);
+  void reset_lanes();
+  // Read logits for single-stage (prefix_rows == 0) or PP2 two-microbatch steps (lane 0 prefix + active lane suffix).
+  // Screened lanes scatter already-pinned rescored candidates with zero GPU stall; unscreened lanes use parallel pinned DMA.
+  void read_logits(int rows, int prefix_rows, const float *const *prefix_dev, std::vector<float> &out);
+  // Sampled top-T candidate tiles per part and card (bf16-rounded values, global ids), zero-stall on screened lanes.
+  int cand_tiles(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals,
+                 const float *const *dev_logits = nullptr, int ln = -1);
+  int cand_tiles_pp2(int rows, int prefix_rows, const float *const *prefix_dev, int T,
+                     std::vector<int32_t> &ids, std::vector<float> &vals);
   // The pick wire's error word; capture: the first timed-out pick's record (comm/wire.hpp, kWireCapWords words), read
   // with it.
   uint32_t wire_error(int c, uint32_t *capture = nullptr);
@@ -66,6 +88,41 @@ class Head {
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }
 
  private:
+  struct ScreenCard {
+    kernels::DenseWeights lm2;
+    void *codes = nullptr;
+    float *scales = nullptr;
+  };
+  struct ScreenState {
+    bool enabled = false;
+    int tiles_per_part = 0;
+    int parts = 1;
+    int max_rows = kernels::kStepRows32;
+    std::vector<ScreenCard> cards;
+  };
+  struct CandCard {
+    void *sel_scratch = nullptr;
+    std::array<int32_t *, kLanes> tiles{};
+    std::array<float *, kLanes> vals{};
+  };
+  struct CandState {
+    int parts = 1;
+    int max_t = kernels::kHeadTilesMax;
+    int max_per_row = 0;
+    std::vector<CandCard> cards;
+    int32_t *host_tiles = nullptr;  // pinned [kLanes][cards][kRows][max_per_row]
+    float *host_vals = nullptr;     // pinned [kLanes][cards][kRows][max_per_row][16]
+    std::array<bool, kLanes> lane_screened{};
+    std::array<int, kLanes> lane_rows{};
+    std::array<int, kLanes> lane_tiles{};
+  };
+
+  int32_t *cand_host_tiles(int ln, size_t c) const;
+  float *cand_host_vals(int ln, size_t c) const;
+  void read_dev_parallel(int dst_r0, int n_rows, const float *const *dev_ptrs, std::vector<float> &out);
+  int cand_tiles_into(int ln, int rows, int T, const float *const *dev_logits, int dst_r0,
+                      std::vector<int32_t> &ids, std::vector<float> &vals);
+
   size_t lane_stride_ = 0;
   Fabric &fab_;
   int hidden_ = 0, streams_ = 0, vpc_ = 0;
@@ -76,6 +133,10 @@ class Head {
   std::vector<Events> ev_;
   int32_t *ids_host_ = nullptr;
   uint64_t *socket_keys_ = nullptr;  // after the IDs in the same pinned page
+  const bool *exact_flag_ = nullptr;
+  ScreenState screen_;
+  CandState cand_;
+  float *full_host_ = nullptr;        // lazily allocated pinned [cards][kRows][vpc_] for unscreened read_logits
 };
 
 }  // namespace xenithium::arch::deepseek41

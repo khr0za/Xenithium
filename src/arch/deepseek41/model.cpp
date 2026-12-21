@@ -186,6 +186,9 @@ struct Model::StepGraph {
     StepGraphKey key{};
     std::vector<sx::command_graph<sx::graph_state::executable>> exec;
     bool eager = false;
+    bool head_screened = false;
+    int head_tiles = 0;
+    const float *logits_ptr = nullptr;
   };
   StepGraphKey current{};
   // A chain and a batch with the same row count use different CSA indexing.
@@ -308,6 +311,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   ls_.dense_s = dense_->stats().total_s;
   for (int c = 0; c < nc_; ++c) ls_.dense_bytes[static_cast<size_t>(c)] = dense_->stats().card_alloc.at(static_cast<size_t>(c));
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, p.drafter);
+  head_->set_exact_flag(&in_prompt_);
   const SetAlloc set_alloc = [this](int c, size_t bytes) {
     void *ptr = fab_.alloc(static_cast<size_t>(c), bytes);
     set_mem_.push_back(ptr);
@@ -637,6 +641,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     }
   }
   setup_moe_cpu();
+  if (cpu_on_ && step_cap_ > k::kMoeCpuRows) step_cap_ = k::kMoeCpuRows;
   if (opt.exchange.on) setup_exchange(rank);
 
   // ---- the n-gram table (direct reads from its GGUF shard) and the host attention ----
@@ -673,6 +678,7 @@ void Model::drain() {
     pp_->encoder.drain();
     for (auto &handoff : pp_->handoff) handoff.drain();
   }
+  if (head_) head_->reset_lanes();
   fab_.drain();
   // A submission failure can leave uploads without a dependent compute event.
   if (group_)
@@ -805,6 +811,7 @@ void Model::begin_sequence(int slot) {
     pp_->encoder.begin_sequence(slot);
     pp_->prefix.clear();
   }
+  if (head_) head_->reset_lanes();
   if (slot == native_tree_slot_) native_tree_slot_ = -1;
   if (hattn_) hattn_->reset();
   if (dspark_) dspark_->reset();
@@ -945,6 +952,7 @@ void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int 
     for (int l : cfg_.kv_sources) {
       if (!cfg_.owns(l)) continue;
       const bf16 *tx = K.tree_x[static_cast<size_t>(l)];
+      if (!tx) continue;
       for (int j = 0; j < n; ++j)
         q.memcpy(K.x + static_cast<size_t>(j) * H, tx + static_cast<size_t>(path[j]) * H, static_cast<size_t>(H) * 2);
       k::csa_index_store(q, sets_->csa.shape, l, n, K.x, sets_->csa.iw[static_cast<size_t>(c)][static_cast<size_t>(l)],
@@ -1111,6 +1119,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     part_mark(-1);
   }
   const bool replay = project && opt_.step_graphs && !in_prompt_ && rows <= StepGraphKey::max_rows &&
+                      (native_tree || seg_rows < StepGraphKey::widths) &&
                       (nc_ == 8 || opt_.pp2_tp4 || (nc_ == 4 && head_->spark)) && cfg_.layers == 40 && !profiling_ && !fab_.profiling() &&
                       !part_prof_ && !hattn_ && opt_.dump_dir.empty();
   try {
@@ -1344,7 +1353,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   if (dump) dump_dev("l_out", L - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
   head_->final_norm(rows, hs, prev.data());
   if (dump) dump_dev("result_norm", -1, head_->card(0).out, static_cast<size_t>(rows) * H, true);
-  head_->lm_pick(rows);
+  head_->lm_pick(rows, in_prompt_ || dump);
   if (prun_) part_mark(kPartHead);
 }
 
@@ -1357,8 +1366,9 @@ void Model::replay_one(int64_t need) {
     submit_step(key.rows, bound, key.seg_rows, false);
     StepGraph::snapshot(*this, true);
   };
+  const float *logits_ptr = cfg_.owns(cfg_.layers - 1) ? head_->card(0).logits : nullptr;
   if (bucket.eager) return submit(need);
-  if (bucket.key != key) {
+  if (bucket.key != key || bucket.logits_ptr != logits_ptr) {
     recorded_ = true;
     bucket = {};
     std::vector<sx::command_graph<sx::graph_state::modifiable>> recording;
@@ -1379,6 +1389,9 @@ void Model::replay_one(int64_t need) {
       end();
       for (auto &g : recording) bucket.exec.push_back(g.finalize());
       bucket.key = key;
+      bucket.head_screened = head_->lane_screened(head_->lane);
+      bucket.head_tiles = head_->lane_tiles_per_row(head_->lane);
+      bucket.logits_ptr = logits_ptr;
       std::fprintf(stderr, "deepseek41: recorded TP%d graph, first layer %d, rows %d, segmented %d, CSA bound %lld\n",
                    nc_, cfg_.first_layer, key.rows, key.seg_rows, static_cast<long long>(key.bound));
     } catch (const sycl::exception &e) {
@@ -1395,6 +1408,7 @@ void Model::replay_one(int64_t need) {
   }
   // Never retry after a partial launch. A peer can already be waiting.
   fab_.replay(bucket.exec);
+  head_->note_lane_step(head_->lane, key.rows, bucket.head_screened, bucket.head_tiles);
 }
 
 void Model::capture(int layer, int rows, int pos, const bf16 *res) {
@@ -1503,18 +1517,11 @@ std::vector<int32_t> Model::tokens(int rows) {
 void Model::logits(int rows, std::vector<float> &out) {
   if (rows < 0 || rows > Head::kRows + (pp_ ? int(pp_->prefix.size()) : 0))
     throw std::invalid_argument("deepseek41 model logits: rows exceed the two head buffers");
-  const size_t V = static_cast<size_t>(head_->vocab_per_card());
-  std::vector<float> part(static_cast<size_t>(rows) * V);
-  out.resize(static_cast<size_t>(rows) * nc_ * V);
-  for (int c = 0; c < nc_; ++c) {
-    const size_t prefix = pp_ ? std::min(static_cast<size_t>(rows), pp_->prefix.size()) * V : 0;
-    auto &q = fab_.compute(c);
-    if (prefix) q.memcpy(part.data(), cards_[c]->prefix_logits, prefix * sizeof(float));
-    if (part.size() > prefix) q.memcpy(part.data() + prefix, head_->card(c).logits, (part.size() - prefix) * sizeof(float));
-    q.wait_and_throw();
-    for (int r = 0; r < rows; ++r)
-      std::copy_n(part.data() + static_cast<size_t>(r) * V, V, out.data() + (static_cast<size_t>(r) * nc_ + c) * V);
-  }
+  const int prefix = pp_ ? std::min(rows, static_cast<int>(pp_->prefix.size())) : 0;
+  std::array<const float *, kMaxCards> prefix_dev{};
+  if (prefix > 0)
+    for (int c = 0; c < nc_; ++c) prefix_dev[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
+  head_->read_logits(rows, prefix, prefix > 0 ? prefix_dev.data() : nullptr, out);
 }
 
 void Model::route_ids(int rows, std::vector<int32_t> &ids) {
@@ -1653,7 +1660,7 @@ std::string Model::wire_capture_text(int c, const uint32_t *w, const uint32_t *h
   };
   one("pair wire", w + k::kWireCapAt, K.pw.inbox, k::pair_wire_words(cfg_.hidden, nc_), false);
   one("MoE wire", w + 16 + k::kWireCapAt, K.mw.inbox, k::moe_wire_words(sets_->moe.shape_of(c)), true);
-  one("head pick", hw, head_->card(c).wire.inbox, 1024, false);
+  one("head pick", hw, head_->card(c).wire.inbox, k::kPickWireWords8, false);
   return d;
 }
 
@@ -1745,7 +1752,8 @@ bool Model::wait_warm(double max_s) const {
 
 Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
   if (pp_) throw std::logic_error("deepseek41 PP2 does not support the moe_only probe");
-  if (rows < 1 || rows > k::kStepRows64) throw std::invalid_argument("deepseek41 moe_only: rows 1..64");
+  if (rows < 1 || rows > k::kStepRows64 || (cpu_on_ && rows > k::kMoeCpuRows))
+    throw std::invalid_argument("deepseek41 moe_only: rows out of range");
   if (!fab_.profiling()) throw std::runtime_error("deepseek41 moe_only: needs a fabric with profiling queues");
   Sets &S = *sets_;
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
