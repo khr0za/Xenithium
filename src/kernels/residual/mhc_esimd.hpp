@@ -483,16 +483,21 @@ sycl::event pre_esimd_lag_mpk_small(sycl::queue &q, const MhcShape &s, int rows,
 
           // Phase 2B: all 32 WGs normalize and store x directly from kept[] registers.
           if constexpr (NORM) {
+            if (lid < live) {
+              const esimd::simd<float, kKc> sv =
+                  esimd::block_load<float, kKc>(part + static_cast<size_t>(lid) * kRowPartStride + kRowSsOff, kRdPart);
+              const float ss_tot = esimd::reduce<float>(sv, std::plus<>());
+              const float xr = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                               esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0];
+              esimd::slm_scalar_store<float>(kSlmSsRow + static_cast<uint32_t>(lid * 4), xr);
+            }
+            esimd::barrier();
             const esimd::simd<float, kChunk> nw = esimd::block_load<float, kChunk>(norm_w + h0);
 #pragma unroll
             for (int k = 0; k < kOwned; ++k) {
               const int rb = k * kS + st;
               if (rb < live) {
-                const esimd::simd<float, kKc> sv =
-                    esimd::block_load<float, kKc>(part + static_cast<size_t>(rb) * kRowPartStride + kRowSsOff, kRdPart);
-                const float ss_tot = esimd::reduce<float>(sv, std::plus<>());
-                const float xr = esimd::div_ieee(esimd::simd<float, 1>(1.f),
-                                                 esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0];
+                const float xr = esimd::slm_scalar_load<float>(kSlmSsRow + static_cast<uint32_t>(rb * 4));
                 esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(rb) * H + h0,
                                                  esimd::simd<bf16, kChunk>((kept[k] * xr) * nw));
               }
@@ -706,6 +711,15 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
 
           // Phase 2B: all 32 WGs write normalized x in parallel from L1-resident res slices.
           if constexpr (NORM) {
+            for (int r = lid; r < rows; r += WG) {
+              const esimd::simd<float, kKc> sv =
+                  esimd::block_load<float, kKc>(part + static_cast<size_t>(r) * kRowPartStride + kRowSsOff, kRdPart);
+              const float ss_tot = esimd::reduce<float>(sv, std::plus<>());
+              const float xr = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                               esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0];
+              esimd::slm_scalar_store<float>(kSlmSsRow + static_cast<uint32_t>(r * 4), xr);
+            }
+            esimd::barrier();
             const esimd::simd<float, kChunk> nw = esimd::block_load<float, kChunk>(norm_w + h0);
             for (int r = st; r < rows; r += kS) {
               const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(kSlmPrevPre + static_cast<uint32_t>(r * 16));
@@ -715,11 +729,7 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
               const esimd::simd<float, kChunk> v2 = esimd::block_load<bf16, kChunk>(res + rbase + 2 * H);
               const esimd::simd<float, kChunk> v3 = esimd::block_load<bf16, kChunk>(res + rbase + 3 * H);
               const esimd::simd<float, kChunk> mv = pv[0] * v0 + pv[1] * v1 + pv[2] * v2 + pv[3] * v3;
-              const esimd::simd<float, kKc> sv =
-                  esimd::block_load<float, kKc>(part + static_cast<size_t>(r) * kRowPartStride + kRowSsOff, kRdPart);
-              const float ss_tot = esimd::reduce<float>(sv, std::plus<>());
-              const float xr = esimd::div_ieee(esimd::simd<float, 1>(1.f),
-                                               esimd::sqrt_ieee(esimd::simd<float, 1>(ss_tot / static_cast<float>(H) + neps)))[0];
+              const float xr = esimd::slm_scalar_load<float>(kSlmSsRow + static_cast<uint32_t>(r * 4));
               esimd::block_store<bf16, kChunk>(x + static_cast<size_t>(r) * H + h0,
                                                esimd::simd<bf16, kChunk>((mv * xr) * nw));
             }
