@@ -60,15 +60,15 @@ Use the same pack, prompt tokens, placement, reserve, context, clocks and queue 
 
 Read-only inspection of `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` found GGUF v3, architecture `dflash`, 57 metadata entries and 78 tensors. The file is 7,976,914,240 bytes. Its nine routed expert tensors use MXFP4 (type 39). Dense and shared projections use Q8_0, both rank-256 Markov tables use bf16, and the confidence projection uses fp32. Inkling 2 expects a 2,304-wide Basalt model, four features, eight positions and recurrent weights. The 1017 file needs a different block implementation. This checkout has no `src/spec/` directory. The integration uses the existing StepModel and BatchEngine interface.
 
-Use `--mtp dspark` for a sidecar in the target pack or `--mtp DIR` for its directory. GPU drafting supports 1 to 16 slots. Set at least six step rows for five proposals. The two-card path and `XEN_DS_DSPARK_HOST=1` on ordinary TP use the single-slot host reference.
+Use `--mtp dspark` for a sidecar in the target pack or `--mtp DIR` for its directory. The server selects the last regular `dspark-*.gguf` file in filename order and logs the path. GPU drafting supports 1 to 16 slots. Set at least six step rows for five proposals. The two-card path and `XEN_DS_DSPARK_HOST=1` on ordinary TP use the single-slot host reference.
 
 Each slot stays with one TP4 group. On TP8, even slots use cards 4–7 and odd slots use cards 0–3. A single slot needs only the second group. Each group builds its own vocabulary projection at load time. The three feature taps, attention, expert reductions and Markov picks stay within that group. In [PP2](PP2.md), cards 4–7 draft for every slot.
 
-The target verifies each anchor and its proposals together. A batch can use several 32-row steps. Rejection rewinds each slot separately. Only accepted positions enter the draft KV cache. The graph cache separates accepted row counts from forward passes by row count and depth.
+The target verifies each anchor and its proposals together. TP8 verifies up to 32 rows per pass. PP2 verifies up to 64 rows in two overlapping microbatches of at most 32 rows each. At 16 slots with two proposals each, PP2 verifies 24 rows per microbatch. Rejection rewinds each slot separately. Only accepted positions enter the draft KV cache. The graph cache separates accepted row counts from forward passes by row count and depth.
 
 - `XEN_DRAFT_DEPTHS` overrides the adaptive depth by active batch size.
-- `XEN_DRAFT_CONF_CUT` stops proposals at the first DICE confidence below the threshold. Zero disables the cutoff.
-- A positive `XEN_DRAFTER_TREE` uses the last proposal row for an alternate at the weakest eligible prediction. Set it to zero for chains only. `XEN_DRAFTER_TREE_SEQS` limits the batch size for trees.
+- `XEN_DRAFT_CONF_CUT` stops proposals at the first DICE confidence below the threshold. Zero disables the cutoff. Verification pads short drafts to the graph width when the context permits. It removes padding before the next draft.
+- With `XEN_DRAFTER_TREE` enabled, DeepSeek 4.1 keeps only the main chain. CSA stores one history per slot, so a sibling would need a separate target pass.
 - `XEN_LOOKUP` sets the match length for prompt lookup. Use 2 through 8 tokens or 0 to disable it.
 
 ## Host evidence

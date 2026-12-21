@@ -76,6 +76,12 @@ inline void rollback(int rejected, int64_t &first, int64_t &second, std::vector<
   history.resize(static_cast<size_t>(first));
 }
 
+// Each stage reuses its step scratch once per microbatch. Round down
+// before doubling so an odd chain width cannot overflow the first half.
+constexpr int verify_rows_cap(int step_cap, int width) {
+  return 2 * (step_cap / width) * width;
+}
+
 // Never split an anchor from its draft tokens.
 constexpr int chunk_rows(int rows, int seg_rows, int step_cap) {
   return seg_rows ? ((rows / seg_rows + 1) / 2) * seg_rows : step_cap;

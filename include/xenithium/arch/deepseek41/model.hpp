@@ -147,6 +147,7 @@ class Model {
   std::vector<DraftRow> draft_batch(const std::vector<int> &slots, const std::vector<int32_t> &anchors, int depth);
   void begin_verify() { recorded_ = false; }
   bool step_recorded() const { return recorded_; }
+  int verify_rows_cap(int width) const;
   void verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot);
   void discard_suffix(int rows, int slot = 0);
   int step_rows_cap() const { return step_cap_; }

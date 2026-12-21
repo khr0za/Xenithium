@@ -277,7 +277,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
 
   if (!opt.dspark_path.empty()) {
     if (step_cap_ < 2 || H != DSpark::width || cfg_.vocab != DSpark::vocab || L != 40 || cfg_.hc != 4)
-      throw std::invalid_argument("DSpark requires the full 1017 target and at least two step rows");
+      throw std::invalid_argument("DSpark requires the full DeepSeek 4.1 target and at least two step rows");
     if (!pp_ && (nc_ == 2 || util::env_is_one("XEN_DS_DSPARK_HOST"))) {
       if (slots_ > 1) throw std::invalid_argument("Batched DSpark requires GPU drafting on TP4 or TP8");
       dspark_ = std::make_unique<DSpark>(opt.dspark_path);
@@ -788,9 +788,13 @@ void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
   run_step(tokens, n, slot, 1);
 }
 
+int Model::verify_rows_cap(int width) const {
+  return pp_ ? pp2::verify_rows_cap(step_cap_, width) : step_cap_;
+}
+
 void Model::verify_batch(const std::vector<int> &slots, const int32_t *tokens, int rows_per_slot) {
   if (slots.empty() || slots.size() > size_t(slots_) || rows_per_slot < 1 ||
-      rows_per_slot > 1 + draft_depth() || slots.size() * rows_per_slot > size_t(step_cap_))
+      rows_per_slot > 1 + draft_depth() || slots.size() * rows_per_slot > size_t(verify_rows_cap(rows_per_slot)))
     throw std::invalid_argument("DSpark: invalid verification batch");
   if (slots.size() == 1) return step(tokens, rows_per_slot, slots.front());
   uint32_t seen = 0;
@@ -1196,7 +1200,8 @@ std::vector<int32_t> Model::tokens(int rows) {
 }
 
 void Model::logits(int rows, std::vector<float> &out) {
-  if (rows < 0 || rows > Head::kRows) throw std::invalid_argument("deepseek41 model logits: rows 0..32");
+  if (rows < 0 || rows > Head::kRows + (pp_ ? int(pp_->prefix.size()) : 0))
+    throw std::invalid_argument("deepseek41 model logits: rows exceed the two head buffers");
   const size_t V = static_cast<size_t>(head_->vocab_per_card());
   std::vector<float> part(static_cast<size_t>(rows) * V);
   out.resize(static_cast<size_t>(rows) * nc_ * V);

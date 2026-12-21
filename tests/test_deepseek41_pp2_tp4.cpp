@@ -244,10 +244,10 @@ void schedule() {
   }
   std::array<Key, Key::buckets> used{};
   for (int width = 1; width <= 1 + d::DSpark::max_depth; ++width) {
-    for (int batch = 1; batch <= 16 && batch * width <= k::kStepRows32; ++batch) {
+    for (int batch = 1; batch <= 16 && batch * width <= pp::verify_rows_cap(k::kStepRows32, width); ++batch) {
       const int n = batch * width, seg = batch == 1 ? 0 : width;
       auto stage = [&](pp::Chunk b) {
-        check(b.begin % width == 0 && b.rows % width == 0, "split a verification chain");
+        check(b.rows <= k::kStepRows32 && b.begin % width == 0 && b.rows % width == 0, "split a verification chain");
         int32_t record[16 * k::kSegRec]{};
         const auto *first = slots + b.begin / width;
         auto need = d::stage_segments(record, pos, first, b.rows, seg);
@@ -262,7 +262,7 @@ void schedule() {
                 "slot, position or graph bound");
         }
       };
-      stage({0, n});  // TP8 sees the whole physical step.
+      if (n <= k::kStepRows32) stage({0, n});  // TP8 sees the whole physical step.
       int seen = 0;
       const int cap = pp::chunk_rows(n, seg, k::kStepRows32);
       pp::pipeline(n, cap, stage, [](pp::Chunk) {}, [&](pp::Chunk b, auto next) {
@@ -273,7 +273,7 @@ void schedule() {
       check(seen == n, "partial batch");
     }
   }
-  std::puts("TP8 and PP2xTP4 graph keys and CSA positions match for decode and verify through 32 rows");
+  std::puts("Graph keys and CSA positions match through 32 TP8 and 64 PP2 rows");
   std::vector<int> order;
   pp::pipeline(65, 32, [&](pp::Chunk b) { order.push_back(b.begin); },
                [&](pp::Chunk b) { order.push_back(100 + b.rows); },
@@ -337,6 +337,7 @@ int main() {
   for (int n : {1, 4, 8, 16}) parity(cfg, n, 1);
   for (int n : {5, 6}) parity(cfg, 1, n);
   parity(cfg, 3, 4);
+  for (int width : {2, 3, 4}) parity(cfg, 16, width);
   schedule();
   verify_rollback();
 }

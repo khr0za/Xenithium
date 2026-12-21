@@ -14,6 +14,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <latch>
 #include <map>
@@ -29,6 +32,8 @@
 #include "xenithium/settings/check.hpp"
 #include "../src/arch/deepseek41/pp2_tp4.hpp"
 #include "../src/arch/deepseek41/step_graph.hpp"
+#include "../src/arch/deepseek41/prefill_schedule.hpp"
+#include "../src/kernels/comm/wire_hop3.hpp"
 
 namespace core = xenithium::core;
 namespace d = xenithium::arch::deepseek41;
@@ -299,7 +304,11 @@ void graph_steps() {
 }
 
 struct DraftModel : MultiModel<16> {
+  int64_t position(int slot) const { return pos[slot]; }
   bool pipeline = false;
+  int verify_rows_cap(int width) const {
+    return pipeline ? pp::verify_rows_cap(kRowsCap, width) : kRowsCap;
+  }
   int overlaps = 0;
   int64_t encoded[16]{};
   std::vector<int32_t> sequence[16];
@@ -327,7 +336,7 @@ struct DraftModel : MultiModel<16> {
   void verify_batch(const std::vector<int> &slots, const int32_t *t, int width) {
     ++verified;
     const int n = int(slots.size()) * width;
-    if (n > kRowsCap) ++errors;
+    if (n > verify_rows_cap(width)) ++errors;
     std::vector<int32_t> out;
     auto decode = [&](pp::Chunk b) {
       for (int i = b.begin; i < b.begin + b.rows; i += width) {
@@ -409,22 +418,42 @@ void speculative_chain() {
   }
 }
 
+// Probe the final live vector of a folded 512-token prefill. Its peak
+// encodes a synthetic target input. Padding from a prior request must
+// not change that input, even if its peak is much larger.
+int32_t int8_prompt_tail(int32_t value, int slot) {
+  namespace hop = xenithium::kernels::hop3;
+  constexpr int H = d::DSpark::width;
+  const auto sum = d::PromptSum::plan(512, 31);
+  const hop::Plan plan{sum.rows, H * sum.fold, H * sum.fold, slot & 1, hop::Format::i8, H};
+  std::vector<float> peaks(plan.tokens());
+  for (int i = 0; i < sum.rows * sum.fold; ++i) {
+    auto &peak = peaks[plan.scale_index(i * H)];
+    peak = std::max(peak, i < 512 ? float(value) : 1e6f);
+  }
+  const float scale = hop::row_scale(peaks[plan.scale_index(511 * H)]);
+  return std::lround(std::nearbyint(value / scale) * scale);
+}
+
 void speculative_batch(bool pipeline) {
-  for (const auto &[n, depth] : {std::pair{1, 5}, {4, 4}, {8, 3}, {16, 2}}) {
+  for (const auto &[n, depth] : {std::pair{1, 5}, {4, 4}, {8, 3}, {16, 1}, {16, 2}, {16, 3}}) {
     DraftModel fm;
     fm.pipeline = pipeline;
-    d::StepAdapter<DraftModel> a(fm, 128);
+    d::DSparkOptions opt;
+    if (n == 16) opt.depths.assign(n, depth);
+    d::StepAdapter<DraftModel> a(fm, 128, opt);
     std::vector<core::StepModel::SpecSeg> segs;
     std::vector<core::StepModel::SpecAccept> acc;
     std::vector<std::vector<int32_t>> input(n), ref(n);
     std::vector<float> logits;
     for (int i = 0; i < n; ++i) {
       const int slot = 15 - i;
-      const auto prompt = prompt_of(i, 5 + i);
+      auto prompt = prompt_of(i, 5 + i);
+      ref[i] = reference(prompt, 2 * depth + 2);
+      if (!pipeline && n == 16) prompt.back() = int8_prompt_tail(prompt.back(), slot);
       a.begin(slot);
       a.prefill(slot, prompt.data(), int(prompt.size()), -1);
       if (!i) a.prefill_logits(logits);
-      ref[i] = reference(prompt, 2 * depth + 2);
       const int keep = 1 + i % (1 + depth);
       input[i].assign(ref[i].begin(), ref[i].begin() + depth + 1);
       if (keep <= depth) input[i][keep] = 0;
@@ -446,9 +475,11 @@ void speculative_batch(bool pipeline) {
         same &= picks[row] == ref[i][j + 1] && logits[row * kVocab + ref[i][j + 1]] == kTop;
       }
     }
-    if (pipeline && n > 1) same &= fm.overlaps == fm.verified;
+    if (pipeline && n > 1) same &= fm.overlaps == 1 && fm.verified == 1;
+    if (!pipeline && n == 16) same &= fm.verified == (depth == 1 ? 1 : 2);
     expect(same, std::string(pipeline ? "PP2 × TP4" : "TP8") +
-           " DSpark: reverse slot order, split verification, independent rollback and next drafts at B=" + std::to_string(n));
+           " DSpark: reverse slots, picks, logits, rollback and drafts at B=" + std::to_string(n) +
+           " rows=" + std::to_string(picks.size()) + (!pipeline && n == 16 ? " with INT8 prefill" : ""));
   }
 }
 
@@ -493,7 +524,7 @@ void speculative_adaptive(bool pipeline) {
   a.picks(48, picks.data());
   for (int i = 0; i < 16; ++i) acc[i] = {1, picks.data() + 3 * i, 3};
   a.accept(acc);
-  expect(!fm.errors && a.draft_depth(16) == 2 && fm.rejected == 32,
+  expect(!fm.errors && a.draft_depth(16) == 2 && fm.rejected == 8 + 32,
          "DSpark: rejection shortens the next batch");
 }
 
@@ -554,6 +585,21 @@ void speculative_schedule(bool pipeline) {
   cut.begin(0);
   const auto ids = cut.first_drafts(0, 4, 5, 1);
   expect(ids.size() == 2 && cut.draft_probs(0).size() == 2, "DSpark: stop before a low-confidence prediction");
+  const int32_t short_chain[] = {4, ids.at(0), ids.at(1)};
+  const int before = fm.verified;
+  cut.verify({{0, short_chain, 3}});
+  cut.picks(3, picks);
+  std::vector<float> logits;
+  cut.logits(3, logits);
+  const bool padded = fm.pos[0] == 6 && logits.size() == 3 * kVocab && logits[2 * kVocab + picks[2]] == kTop;
+  cut.accept({{3, picks, 0}});
+  expect(padded && fm.verified == before + 1 && fm.pos[0] == 3 && !fm.errors,
+         "DSpark: DICE uses one six-row pass and keeps only three real positions and logits");
+  fm.cap = 4;
+  cut.verify({{0, short_chain, 1}});
+  cut.picks(1, picks);
+  cut.accept({{1, picks, 0}});
+  expect(fm.pos[0] == 4 && !fm.errors, "DSpark: padding respects the last context position");
 
   d::StepAdapter<DraftModel> tuned(fm, 128, {.cutoff = 0, .depths = {4, 3}});
   tuned.begin(0);
@@ -571,13 +617,13 @@ void speculative_schedule(bool pipeline) {
     core::SamplingParams p;
     p.temperature = 0;
     p.max_tokens = 23;
-    if (wrong < 0) p.logprobs = 1;  // score both branches and restore the main suffix
+    if (wrong < 0) p.logprobs = 1;
     const auto pr = prompt_of(3, 39);
     engine.submit(1, pr, p);
     const bool done = c.wait(1);
     engine.stop();
-    expect(done && !tree.errors && c.toks[1] == reference(pr, 23) && tree.verified > tree.drafted,
-           "DSpark: sibling and main paths preserve exact continuation, wrong index " + std::to_string(wrong));
+    expect(done && !tree.errors && c.toks[1] == reference(pr, 23) && tree.verified == tree.drafted,
+           "DSpark: one target pass per draft with trees requested, wrong index " + std::to_string(wrong));
   }
 }
 
@@ -891,6 +937,25 @@ void options() {
   expect(refused([](serve::Options &x) { x.slots = 1; x.mtp = "/no/such/sidecar"; }) &&
          refused([](serve::Options &x) { x.drafter_model = "/m"; }) && refused([](serve::Options &x) { x.mtp = "dspark"; x.step_rows = 1; }),
          "options: missing sidecar, block drafter and single-row DSpark steps are refused");
+  char tmp[] = "dspark-XXXXXX";
+  if (!mkdtemp(tmp)) throw std::runtime_error("cannot create DSpark test directory");
+  const auto pack = std::filesystem::path(tmp) / "DeepSeek-V4.1-Flash-1214-GGUF";
+  std::filesystem::create_directories(pack / "dspark-directory.gguf");
+  std::ofstream(pack / "target.gguf");
+  serve::Options sidecar;
+  sidecar.mtp = pack.string() + "/";
+  expect(throws([&] { d::check_options(sidecar); }), "DSpark: skip directories and unrelated GGUF files");
+  for (const auto name : {"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "dspark-local.gguf"}) {
+    const auto file = pack / name;
+    std::ofstream(file).close();
+    bool found = false;
+    expect(!throws([&] { found = d::check_options(sidecar).dspark_path == file; }) && found,
+           std::string("DSpark: discover ") + name);
+    std::filesystem::remove(file);
+    sidecar.mtp = "dspark";
+    sidecar.model_dir = pack;
+  }
+  std::filesystem::remove_all(tmp);
   namespace st = xenithium::settings;
   const st::Values values = {{"XEN_MTP", "dspark"}, {"XEN_Q38_TP", "8"}, {"XEN_SLOTS", "16"}, {"XEN_GRAPHS", "1"},
                              {"XEN_DRAFTER_TREE", "3"}, {"XEN_LOOKUP", "4"}, {"XEN_DRAFT_DEPTHS", "5,4,3"}};

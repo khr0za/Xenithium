@@ -142,6 +142,9 @@ class Backend final : public serve::Backend {
         throw serve::OptionError(option_rule(), "DSpark requires a positive first depth to enable speculative decoding");
       spark.tree = util::env_int_or("XEN_DRAFTER_TREE", o_.drafter_tree);
       spark.tree_seqs = util::env_int_or("XEN_DRAFTER_TREE_SEQS", o_.drafter_tree_seqs);
+      if (spark.tree > 0 && spark.tree_seqs > 0)
+        std::fprintf(stderr, "server: DeepSeek 4.1 verifies only the main chain to avoid replaying the target for sibling branches\n");
+      std::fprintf(stderr, "server: DSpark sidecar %s\n", mo.dspark_path.c_str());
       spark.cutoff = static_cast<float>(checked_env_number("XEN_DRAFT_CONF_CUT", o_.drafter_cut, 0, 1, "probability in [0, 1]"));
       const int lookup = util::env_int_or("XEN_LOOKUP", o_.lookup);
       spark.lookup = lookup == 1 ? o_.lookup : std::clamp(lookup, 0, 8);
@@ -199,9 +202,9 @@ class Backend final : public serve::Backend {
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
   std::string drafter() const override {
     if (!model_->draft_depth()) return "none";
-    if (util::env_is_one("XEN_DS41_PP2_TP4")) return "dspark-1017-tp4-socket1";
-    if (model_->cards() == 2 || util::env_is_one("XEN_DS_DSPARK_HOST")) return "dspark-1017-host";
-    return "dspark-1017-tp" + std::to_string(model_->cards());
+    if (util::env_is_one("XEN_DS41_PP2_TP4")) return "dspark-tp4-socket1";
+    if (model_->cards() == 2 || util::env_is_one("XEN_DS_DSPARK_HOST")) return "dspark-host";
+    return "dspark-tp" + std::to_string(model_->cards());
   }
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 0; }  // prompt calls never split (prefill_layers 0)

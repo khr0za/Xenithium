@@ -83,9 +83,17 @@ inline ServeSettings check_options(const serve::Options &o) {
     if (s.step_rows < 2)
       throw serve::OptionError(option_rule(), "deepseek41 DSpark needs at least two step rows");
     const std::filesystem::path dir = o.mtp == "dspark" ? o.model_dir : o.mtp;
-    s.dspark_path = (dir / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf").string();
-    if (!std::filesystem::is_regular_file(s.dspark_path))
-      throw serve::OptionError(option_rule(), "deepseek41 DSpark sidecar missing at " + s.dspark_path);
+    if (std::filesystem::is_directory(dir)) {
+      // Directory iteration order varies. Prefer the last filename so
+      // the 1214 pack wins over 1017 if both sidecars are installed.
+      for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with("dspark-") && name.ends_with(".gguf") && entry.is_regular_file())
+          s.dspark_path = std::max(s.dspark_path, entry.path().string());
+      }
+    }
+    if (s.dspark_path.empty())
+      throw serve::OptionError(option_rule(), "deepseek41 DSpark needs a dspark-*.gguf file in " + dir.string());
   }
   // --moe-cpu-pct, --moe-cpu-min-cold and --moe-cpu-min-rows do not apply: no kernel reads a cold expert, so the CPU
   // pool computes every one.
@@ -268,10 +276,11 @@ class StepAdapter final : public core::StepModel {
   int layout_depth(int sequences) const override { return draft_depth(sequences); }
   int step_rows_at(int sequences) const override { return sequences * (1 + draft_depth(sequences)); }
   int seg_rows_max() const override { return 1 + spark_.limit(); }
-  bool verifies_trees(std::span<const int> slots, std::span<const int>) const override { return spark_.trees(int(slots.size())); }
+  // CSA stores a single lineage per slot. A sibling would displace the
+  // main suffix and require another target pass to restore it.
+  bool verifies_trees(std::span<const int>, std::span<const int>) const override { return false; }
   int draft_depth(int sequences) const override { return spark_.depth(sequences); }
   int64_t kv_ahead(int depth) const override { return 1 + depth; }
-  std::vector<int> draft_parents(int slot) const override { return spark_.parents(slot); }
   std::vector<float> draft_probs(int slot) const override { return spark_.confidence(slot); }
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
     check_slot(slot);
