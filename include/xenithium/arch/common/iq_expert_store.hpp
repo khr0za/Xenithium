@@ -89,6 +89,14 @@
 //     load() only back_fill writes to the slab (to an extent that back_take gave).
 // back_take and back_fill may run on any thread.
 //
+// The host mirror (XEN_DIRECT_MIRROR=1, default off): the full slab with an extent for every expert of the stage, hot
+// ones too, and no spare extents. An exchange then copies the entering expert to the cards and copies nothing back: the
+// leaving expert's extent still holds its bytes. It needs live exchange (spares > 0) and the room for every expert
+// (UD-Q4_K_XL: 269 GiB). Without either, load() prints one line and makes the full slab above.
+//
+// Late cold layers (XEN_COLD_LAYER_MIN=N, default off): every expert of the model layers below N is on the cards, and
+// cold experts are only in layers N and above. layer_all_resident(layer) tells the caller which layers have none.
+//
 // Host mode (the constructor without a Fabric): no card is used. The hot card blobs go to host memory in place of
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
@@ -442,6 +450,9 @@ class IqExpertStore {
   void load(const IqStoreOptions &);
   const kernels::IqBlobLayout &layout(int m) const;  // m = MoE slot
   int hot_count(int m) const;
+  // True when every expert of this model layer is on the cards, so its MoE needs no CPU request. False before load() and
+  // for a layer outside this stage. Live exchange swaps two experts of one slot, so the answer is fixed after load().
+  bool layer_all_resident(int layer) const;
   int64_t hot_bytes(int card) const;  // bytes of the hot card blobs on this card now (sum of hot count x stride)
   int max_cold(int *m = nullptr) const;  // the largest cold count of one slot; *m = the first slot with it
   bool hot(int m, int expert) const;
@@ -457,7 +468,9 @@ class IqExpertStore {
   IqDirectStats direct_stats(bool take_max = false) const;  // take_max: max_read_ms starts again at 0
   // The full slab (the header comment). full() is fixed at load. full_line: "full slab: 4,136 extents (32 spare) in
   // 45.71 GiB; after load: 0 experts read from the drive (0 B), 0 pins through the map, 12 experts back from VRAM; ...".
-  bool full() const { return dfull_; }
+  // The host mirror gives false: its exchange needs no back_take, no back_fill and no copy from the cards.
+  bool full() const { return dfull_ && !dmirror_; }
+  bool mirror() const { return dmirror_; }
   std::string full_line() const;
   // One exchange in slot m, the leaving expert. back_take: a spare extent of slot m's size that no pin holds (-1: none,
   // or no full slab). back_fill: writes the expert's bytes into the taken extent from its card blobs (blobs[c]:
@@ -588,6 +601,8 @@ class IqExpertStore {
   DirectParts direct_parts(int m, int e) const;
   void direct_setup(const IqStoreOptions &opt);
   bool native_mx_stage() const;
+  bool place_late_cold(const std::vector<size_t> &blob_bytes, int64_t budget, const std::vector<double> *rank,
+                       const std::function<void(size_t)> &place);
   bool full_setup(const IqStoreOptions &opt, uint64_t bound, uint64_t one_size_bytes);
   uint8_t *dslot_ptr(int s) const { return slab_ + (dfull_ ? dext_off_[static_cast<size_t>(s)] : static_cast<size_t>(s) * dslot_bytes_); }
   kernels::IqExpertView slot_view(int s, int m, int e, int card) const;
@@ -670,6 +685,7 @@ class IqExpertStore {
   mutable std::atomic<uint64_t> dread_bytes_{0}, dbuffered_{0}, dmax_ns_{0};
   // ---- the full slab. A slot is an extent: dext_off_ and dext_bytes_ are fixed at load; dfree_ holds the spare extents ----
   bool dfull_ = false;
+  bool dmirror_ = false;  // XEN_DIRECT_MIRROR: with dfull_, an extent for every expert, hot ones too
   IqMxSlab dmx_;  // socket_bytes == 0 for the ordinary file-aligned extents
   std::vector<size_t> dext_off_, dext_bytes_;  // [slot] the extent's place in the slab, its size
   std::vector<size_t> dclass_;                 // [m] the extent size of slot m's experts
