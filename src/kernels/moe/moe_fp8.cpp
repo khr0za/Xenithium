@@ -92,9 +92,11 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
           }
           const int n = c - b * kR;  // this block's rows and those after it
           // The block on its row tier (uniform per work-group): M rows per DPAS call, the same sums per row.
-          // Registers at 8 rows: fp8t::dot's 76 + 16 (ag, au) = 92 of 128.
+          // Registers at 8 rows: fp8t::dot's 76 + 16 (ag, au) = 92 of 128, and IGC spilled 384 - 896 bytes on top of its
+          // temporaries. So 8 streamed rows hold one weight load at a time (84); the block prefetch still runs ahead.
           by_slot_tier<RC>(c, [&]<int M, bool STREAM>() SYCL_ESIMD_FUNCTION {
             constexpr int kA = M * kW;
+            constexpr bool kAhead = M < kR || !STREAM;
             int rows[M];
             mask_rows<M>(lo, hi, b * kR, rows);
             esimd::simd<float, kA> ag(0.f), au(0.f);
@@ -102,8 +104,8 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
             for (int g = part * gm.G / KS; g < g1; ++g) {
               const esimd::simd<bf16, M * kGroup> a = a_rows<M>(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
               const float sg = scl[g * 2 * gm.CB + cb] * kWiden, su = scl[g * 2 * gm.CB + gm.CB + cb] * kWiden;
-              ag += fp8t::dot<M, STREAM>(block_at(codes, w8::gu_block(gm.TI, j, g, 0)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 0, g1))) * sg;
-              au += fp8t::dot<M, STREAM>(block_at(codes, w8::gu_block(gm.TI, j, g, 1)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 1, g1))) * su;
+              ag += fp8t::dot<M, STREAM, kAhead>(block_at(codes, w8::gu_block(gm.TI, j, g, 0)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 0, g1))) * sg;
+              au += fp8t::dot<M, STREAM, kAhead>(block_at(codes, w8::gu_block(gm.TI, j, g, 1)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 1, g1))) * su;
             }
             if constexpr (KS > 1) {
               esimd::slm_block_store<float, kA>(2 * part * kSlot, ag);

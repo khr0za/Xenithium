@@ -67,15 +67,16 @@ inline esimd::simd<float, N> fma_acc(esimd::simd<float, N> acc, esimd::simd<floa
 
 // Gate and up of fixed k part p for M rows of tile j: one DPAS chain each, from zero. STREAM: the tile's one reader
 // (tile/w8_load.hpp), an item of the k groups below g_end: each block prefetches the next one, across the item's parts.
-// Registers at 8 rows: i8t::chain's 76 + 8 (the other sum) = 84 of 128, + 16 where one item adds all parts (k split 1).
-template <int M, bool STREAM = false>
+// Registers at 8 rows: i8t::chain's 76 + 8 (the other sum) = 84 of 128. A caller that holds its two running sums across
+// the chains (+ 16) takes AHEAD false (- 8): at 100 IGC spills.
+template <int M, bool STREAM = false, bool AHEAD = true>
 inline void part_chains(const Geo &gm, const bf16 *x, const int (&rows)[M], const uint8_t *codes, int j, int p, esimd::simd<float, M * kW> &cg,
                         esimd::simd<float, M * kW> &cu, int g_end = 0) SYCL_ESIMD_FUNCTION {
   cg = esimd::simd<float, M * kW>(0.f), cu = esimd::simd<float, M * kW>(0.f);
   for (int g = i8_part_begin(gm.G, p); g < i8_part_begin(gm.G, p + 1); ++g) {
     const esimd::simd<bf16, M * kGroup> a = a_rows<M>(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
-    cg = i8t::chain<M, STREAM>(cg, block_at(codes, w8::gu_block(gm.TI, j, g, 0)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 0, g_end)));
-    cu = i8t::chain<M, STREAM>(cu, block_at(codes, w8::gu_block(gm.TI, j, g, 1)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 1, g_end)));
+    cg = i8t::chain<M, STREAM, AHEAD>(cg, block_at(codes, w8::gu_block(gm.TI, j, g, 0)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 0, g_end)));
+    cu = i8t::chain<M, STREAM, AHEAD>(cu, block_at(codes, w8::gu_block(gm.TI, j, g, 1)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 1, g_end)));
   }
 }
 
@@ -122,25 +123,22 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
             constexpr int kA = M * kW;
             int rows[M];
             mask_rows<M>(lo, hi, b * kR, rows);
-            esimd::simd<float, kA> tg(0.f), tu(0.f);
             const int p1 = (item + 1) * (kI8Parts / KS), g_end = i8_part_begin(gm.G, p1);
             for (int p = item * (kI8Parts / KS); p < p1; ++p) {
               esimd::simd<float, kA> cg, cu;
               part_chains<M, STREAM>(gm, x, rows, codes, j, p, cg, cu, g_end);
-              if constexpr (KS > 1) {
-                esimd::slm_block_store<float, kA>(2 * p * kSlot, cg);
-                esimd::slm_block_store<float, kA>((2 * p + 1) * kSlot, cu);
-              } else {
-                tg = tg + cg, tu = tu + cu;
-              }
+              // k split 1 too: its running sums would be 16 more registers across the chains (IGC spilled 1,792 bytes)
+              esimd::slm_block_store<float, kA>(2 * p * kSlot, cg);
+              esimd::slm_block_store<float, kA>((2 * p + 1) * kSlot, cu);
             }
             if constexpr (KS > 1) {
               esimd::barrier();
               if (item != 0) return;
-              for (int p = 0; p < kI8Parts; ++p) {  // the same order as the one-item sum above
-                tg = tg + esimd::slm_block_load<float, kA>(2 * p * kSlot);
-                tu = tu + esimd::slm_block_load<float, kA>((2 * p + 1) * kSlot);
-              }
+            }
+            esimd::simd<float, kA> tg(0.f), tu(0.f);
+            for (int p = 0; p < kI8Parts; ++p) {  // in part order at every k split
+              tg = tg + esimd::slm_block_load<float, kA>(2 * p * kSlot);
+              tu = tu + esimd::slm_block_load<float, kA>((2 * p + 1) * kSlot);
             }
             const esimd::simd<float, kW> sg = esimd::block_load<float, kW>(scl + j * kW);
             const esimd::simd<float, kW> su = esimd::block_load<float, kW>(scl + gm.I + j * kW);
@@ -301,7 +299,7 @@ sycl::event moe_rows_i8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs,
       esimd::simd<float, kA> tg(0.f), tu(0.f);
       for (int p = 0; p < kI8Parts; ++p) {  // the decode kernel's parts and order
         esimd::simd<float, kA> cg, cu;
-        part_chains<M>(gm, x, rows, codes, j, p, cg, cu);
+        part_chains<M, false, (M < kR)>(gm, x, rows, codes, j, p, cg, cu);
         tg = tg + cg, tu = tu + cu;
       }
       const esimd::simd<float, kW> sg = esimd::block_load<float, kW>(scl + j * kW);
