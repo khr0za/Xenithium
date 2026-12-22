@@ -488,6 +488,7 @@ struct CeReduceHandle {
 void check_dma(sycl::queue &q, const WireQuad &quad);
 bool wide_rs_i8_enabled(sycl::queue &q);
 sycl::queue *copy_queue(sycl::queue &q);
+bool prefill_ce_enabled();
 CeQuadInfo ce_prepare_tp8(sycl::queue &q, const WireQuad &quad, int n, int ring_slots);
 CeQuadInfo ce_prepare_tp8_decode(sycl::queue &q, const WireQuad &quad);
 sycl::event ce_device_flag(sycl::queue &q, int own_rank, uint32_t *const flags[kWireCardsMax], size_t flag_off,
@@ -1219,11 +1220,11 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   }
   const int nslices = oct ? plan.dma_slices() : 1;
   if (oct && nslices >= 2) {
-    // Off while a host reboot (PCI SERR) near the first folded prompt is open: folded sums use the shader ring below.
-    constexpr bool kEnablePrefillCeRsAg = false;
+    // Off (prefill_ce_set) while a host reboot (PCI SERR) near the first folded prompt is open: folded sums use the
+    // shader ring below.
     // Folded prefill only: the copies leave raw data in quad.inbox. The next shader call cleans it, but a recorded
     // decode step would read it as mail. No decode set is folded.
-    if (kEnablePrefillCeRsAg && split && plan.token_width < plan.n && plan.ce_rs_ag_fits(nslices, b16)) {
+    if (prefill_ce_enabled() && split && plan.token_width < plan.n && plan.ce_rs_ag_fits(nslices, b16)) {
       const int ring = Plan::dma_ring_slots(nslices);
       const CeQuadInfo ce = ce_prepare_tp8(q, quad, n, ring);
       if (ce.ok()) {

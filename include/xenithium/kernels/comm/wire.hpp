@@ -184,6 +184,9 @@ sycl::event pair_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const floa
 // context, an inbox set of that context that has no prewarm uses the shader path. False: this set has no
 // copy-engine path inside the socket.
 bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad);
+// Folded TP8 prompt sums on the copy engines instead of the shader ring. Off at start-up: only the wire test turns it on.
+// Every card must use the same setting, so change it while all queues are idle.
+void prefill_ce_set(bool on);
 // The exchange pair_reduce runs on a wire (row_sum.hpp).
 inline SumWire sum_wire(const PairWire *w) {
   if (!w) return SumWire::none;
