@@ -1,8 +1,11 @@
 #include "layers.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace xenithium::arch::deepseek41 {
 
@@ -127,6 +130,59 @@ CsaSet CsaSet::from(Fabric &fab, const load::DenseStore &dense, const Config &cf
       iw.rope_positions = positions;
     }
   return s;
+}
+
+void CsaSet::copy_mate_ob(Fabric &fab, int layers, const SetAlloc &alloc) {
+  constexpr int S = 4;  // cards per socket
+  if (cards != 2 * S || fab.size() != static_cast<size_t>(cards) || w.size() != fab.size() || layers < 1 || w[0].size() < static_cast<size_t>(layers))
+    throw std::invalid_argument("deepseek41 csa: the mates' attn_output_b copies need 8 cards and layers of the set");
+  const size_t L = static_cast<size_t>(layers);
+  const int n = w[0][0].ob.n, kk = w[0][0].ob.k;
+  for (const auto &card : w)
+    for (size_t l = 0; l < L; ++l) {
+      const k::DenseWeights &ob = card[l].ob;
+      if (!ob.valid() || ob.kind != k::DenseKind::i8 || ob.n != n || ob.k != kk)
+        throw std::runtime_error("deepseek41 csa: the mates' attn_output_b copies need int8 slices of one shape");
+    }
+  const size_t codes = static_cast<size_t>(n) * static_cast<size_t>(kk), scales = static_cast<size_t>(n) * 4;
+  const size_t scale_off = (codes + 4095) / 4096 * 4096, stride = static_cast<size_t>(mate_ob_slice_bytes(n, kk));
+  std::vector<std::vector<std::array<k::DenseWeights, 4>>> out(w.size(), std::vector<std::array<k::DenseWeights, 4>>(L));
+  fab.drain();
+  for (int s = 0; s < cards; s += S) {
+    auto at = [s](int r) { return static_cast<size_t>(s + r); };
+    auto wait = [&] {
+      for (int r = 0; r < S; ++r) fab.compute(at(r)).wait_and_throw();
+    };
+    std::array<uint8_t *, S> mem{};
+    for (int r = 0; r < S; ++r) mem[static_cast<size_t>(r)] = static_cast<uint8_t *>(alloc(s + r, 3 * L * stride));
+    const std::unique_ptr<uint8_t, std::function<void(uint8_t *)>> host(static_cast<uint8_t *>(fab.alloc_host(at(0), S * stride)),
+                                                                        [&fab](uint8_t *p) { fab.release(p); });
+    for (size_t l = 0; l < L; ++l) {
+      for (int r = 0; r < S; ++r) {
+        const k::DenseWeights &ob = w[at(r)][l].ob;
+        uint8_t *dst = host.get() + static_cast<size_t>(r) * stride;
+        fab.compute(at(r)).memcpy(dst, ob.w, codes);
+        fab.compute(at(r)).memcpy(dst + scale_off, ob.scale, scales);
+      }
+      wait();
+      for (int r = 0; r < S; ++r) {
+        uint8_t *dst = mem[static_cast<size_t>(r)] + 3 * l * stride;
+        for (int o = 0; o < S; ++o) {
+          k::DenseWeights &m = out[at(r)][l][static_cast<size_t>(o)];
+          m = w[at(o)][l].ob;
+          if (o == r) continue;
+          const uint8_t *src = host.get() + static_cast<size_t>(o) * stride;
+          fab.compute(at(r)).memcpy(dst, src, codes);
+          fab.compute(at(r)).memcpy(dst + scale_off, src + scale_off, scales);
+          m.w = dst;
+          m.scale = reinterpret_cast<const float *>(dst + scale_off);
+          dst += stride;
+        }
+      }
+      wait();
+    }
+  }
+  mate_ob = std::move(out);
 }
 
 int EngramSet::index_of(int layer) const {

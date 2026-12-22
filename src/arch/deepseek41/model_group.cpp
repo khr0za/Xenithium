@@ -48,6 +48,7 @@
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/attention/csa_pf_attn.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/comm/xgmi_keepalive.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
@@ -76,6 +77,7 @@ int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
 
 constexpr int kPrefillHalf = 4096;
+static_assert(RowGather::kRanks == k::kWireCardsMax);
 
 // Keep consecutive wire calls on opposite receive slots. An odd number
 // of calls per half starts M0 and M1 on opposite slots on both passes.
@@ -2792,7 +2794,6 @@ void Model::setup_group(const l0::Loader &loader) {
   grp->seg_host = static_cast<int32_t *>(fab_.alloc_host(seg_bytes));
   std::memset(grp->seg_host, 0, seg_bytes);
   pin_bytes += seg_bytes;
-  gst_.dev_bytes = dev_bytes, gst_.pinned_bytes = pin_bytes;
   if (resident && nc_ == 8 && G > kPrefillHalf && grp->fold > 1 && batch_state.layout.csa_rows >= cap) {
     try {
       for (int c = 0; c < nc_; ++c)
@@ -2802,6 +2803,42 @@ void Model::setup_group(const l0::Loader &loader) {
       for (auto &side : batch_state.wire_q) side.reset();
     }
   }
+  // The BF16 attention gather: the socket mates' attn_output_b slices for as many layers as the free VRAM holds, and the
+  // row exchange's inboxes. Its sums keep the standard path's bits only with the BF16 third hop.
+  std::string gather_note;
+  if (batch_state.wire_q[0]) {
+    const bool exact = grp->fold == kPrefillWireMaxFold && util::env_unless_zero("XEN_WIRE_HOP3_BF16");
+    const int want = exact ? env_int("XEN_DS_ATTN_GATHER_LAYERS", cfg_.layer_end()) : 0;
+    const int width = cfg_.o_width() / nc_, batch = batch_state.layout.csa_rows;
+    MateObRoom room;
+    room.cards = nc_, room.group_rows = G, room.resident = true, room.int8_dense = opt_.dense_bytes == 1;
+    room.floor_bytes = static_cast<int64_t>(floor_gib * 1073741824.0);
+    room.exchange_bytes = static_cast<int64_t>(k::socket_row_scatter_words(batch, width) * sizeof(uint32_t));
+    double left = free_min;
+    for (int c = 0; left >= 0 && c < nc_; ++c) left = std::min(left, free_gib(c));
+    // The reading can miss buffers that no launch has touched yet: count the group's bytes against the first reading too.
+    if (left >= 0)
+      room.free_bytes = std::max<int64_t>(0, std::min(static_cast<int64_t>(left * 1073741824.0),
+                                                      static_cast<int64_t>(free_min * 1073741824.0) - static_cast<int64_t>(dev_bytes)));
+    const int layers = std::clamp(want, 0, mate_ob_layers(cfg_, room));
+    size_t copies = 0;
+    if (layers > 0) {
+      grp->setup_scatter(*this, batch, width);
+      sets_->csa.copy_mate_ob(fab_, layers, [&](int c, size_t bytes) {
+        void *p = fab_.alloc(static_cast<size_t>(c), bytes);
+        grp->card[c].mem.push_back(p);
+        copies += c == 0 ? bytes : 0;
+        return p;
+      });
+      copies += static_cast<size_t>(room.exchange_bytes);
+      dev_bytes += copies;
+    }
+    char g[160];
+    std::snprintf(g, sizeof g, "; bf16-attn-gather layers %d of %d (%.1f MiB per card, %.2f GiB free before it)", layers, cfg_.layer_end(),
+                  static_cast<double>(copies) / 1048576.0, room.free_bytes < 0 ? -1.0 : static_cast<double>(room.free_bytes) / 1073741824.0);
+    gather_note = g;
+  }
+  gst_.dev_bytes = dev_bytes, gst_.pinned_bytes = pin_bytes;
   group_rows_ = G;
   {
     std::lock_guard<std::mutex> lk(g_batch_mu);
@@ -2811,7 +2848,7 @@ void Model::setup_group(const l0::Loader &loader) {
   char b[256];
   std::snprintf(b, sizeof b, "on: %d rows (%d steps of %d), VRAM %zu bytes per card (group cap %.0f MiB), pinned host %zu bytes%s", G, G / cap, cap,
                 dev_bytes, static_cast<double>(budget) / 1048576.0, pin_bytes, resident ? " shared" : " on card 0 including shared buffers");
-  ls_.prompt_group = b + floor_note + stream_note;
+  ls_.prompt_group = b + floor_note + stream_note + gather_note;
   std::fprintf(stderr, "deepseek41: prompt group %s\n", ls_.prompt_group.c_str());
 }
 
@@ -2833,6 +2870,7 @@ void Model::release_group() {
     if (P.eng_queue) P.eng_queue->wait();
     for (void *p : P.mem) fab_.release(p);
   }
+  sets_->csa.mate_ob.clear();  // the copies were in P.mem
   if (group_->seg_host) fab_.release(group_->seg_host);
   if (group_->ids) fab_.release(group_->ids);
   if (group_->eng) fab_.release(group_->eng);
@@ -3063,6 +3101,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
   kv_tier_prepare_write(slot, pos0, n);
+  const k::ScopedXgmiKeepalive keepalive(nc_ == 8);
   const auto t_all = std::chrono::steady_clock::now();
   // With the live exchange (XEN_DS_PROMPT_STREAM_XCHG): each card's hot tables as the store places the experts now. The
   // exchange changes the store and the cards' tables only in tick(), at a decode step boundary, and prefill_group calls
@@ -3319,6 +3358,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   // Each card writes its own entries. each_card joins before the next layer.
   bool input_ready[kMaxCards]{};
   std::optional<sycl::event> wire_tail[kMaxCards];
+  int gather_flips = 0;  // 1: the layers with gathered attention sums made an odd number of wire calls
   if (parallel) {
     hs.rows_cap = n;
     if (k::mhc_part_floats(hs) > static_cast<size_t>(n) * H)
@@ -3609,7 +3649,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       }
     };
     auto batched_csa_range = [&](int c, int prep_start, int out_start, float *yf_base, CardBarrier &idx_barrier,
-                                 bool pipeline, auto &&before_batch, auto &&after_batch) {
+                                 bool pipeline, auto &&before_batch, auto &&gather_rows, auto &&after_batch) {
       auto &q = fab_.compute(c);
       auto drain_index = [&] {
         const auto start = std::chrono::steady_clock::now();
@@ -3715,8 +3755,17 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           } else {
             csa_woa_batch_esimd(q, B_out, w.oa, cs.o_rank, ol_buf, hq * kCsaL, oa_buf, a8);
           }
-          k::pf_dense(q, B_out, w.ob, oa_buf, w.oa.n,
-                      k::PfOut{yf_base + static_cast<size_t>(g_out0) * H, nullptr, H}, a8);
+          if (const RowGather *own = gather_rows(g_out0, B_out, oa_buf, w.oa.n, ol_buf)) {
+            // This card's rows of the four attn_output_a buffers of its socket, each through its card's slice.
+            const int rows = own->own();
+            for (int r = 0; r < RowGather::kRanks; ++r)
+              k::pf_dense(q, rows, S.csa.mate_ob[static_cast<size_t>(c)][ls][static_cast<size_t>(r)],
+                          ol_buf + static_cast<size_t>(r * rows) * w.oa.n, w.oa.n,
+                          k::PfOut{yf_base + static_cast<size_t>(own->part + r * rows) * H, nullptr, H}, a8);
+          } else {
+            k::pf_dense(q, B_out, w.ob, oa_buf, w.oa.n,
+                        k::PfOut{yf_base + static_cast<size_t>(g_out0) * H, nullptr, H}, a8);
+          }
           if (c == 0) pf_mark(kPfDense);
         }
         // Commit the newest window rows into the persistent slot ring after attention read old positions.
@@ -3956,15 +4005,15 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         run_csa_attn_out(b0, B, pos_base, out_local0, B_out, g_out0, pos_out_base, reuse, qr_buf, win_buf);
       }
     };
-    auto ffn_input_range = [&](int c, int r0, int rows) {
+    auto ffn_mix = [&](sycl::queue &q, int c, int r0, int rows, const k::MhcScratch &scratch) {
       const size_t cs = static_cast<size_t>(c);
-      auto &q = fab_.compute(cs);
-      Card &K = *cards_[cs];
-      const auto &scratch = parallel ? G.st[c].hsc : K.hsc;
-      k::mhc_post_pre(q, hs, rows, G.card[c].res + static_cast<size_t>(r0) * W,
-                      G.card[c].y + static_cast<size_t>(r0) * H, S.mhc.ffn[cs][ls], scratch,
-                      S.mhc.ffn_norm[cs][ls], G.card[c].x + static_cast<size_t>(r0) * H,
-                      G.card[c].mix + static_cast<size_t>(r0), G.card[c].mix + static_cast<size_t>(r0));
+      return k::mhc_post_pre(q, hs, rows, G.card[c].res + static_cast<size_t>(r0) * W,
+                             G.card[c].y + static_cast<size_t>(r0) * H, S.mhc.ffn[cs][ls], scratch,
+                             S.mhc.ffn_norm[cs][ls], G.card[c].x + static_cast<size_t>(r0) * H,
+                             G.card[c].mix + static_cast<size_t>(r0), G.card[c].mix + static_cast<size_t>(r0)).done;
+    };
+    auto ffn_input_range = [&](int c, int r0, int rows) {
+      ffn_mix(fab_.compute(static_cast<size_t>(c)), c, r0, rows, parallel ? G.st[c].hsc : cards_[c]->hsc);
       if (c == 0) pf_mark(kPfMhc);
     };
     auto ffn_input = [&](int c, int ch) {
@@ -4041,6 +4090,17 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         const auto *norm = S.mhc.attn_norm[c][ls + 1];
         fuse_next = norm && (pipeline ? fits_halves(c, norm) : can_mix(c, moe_sum, active_out, norm));
       }
+      // The layers with the socket mates' attn_output_b slices move BF16 attn_output_a rows in place of FP32 partials.
+      const int csa_start = (use_skip && l == last_state_layer) ? win0 : prep0;
+      std::vector<RowGather> gathers;
+      if (res_l && can_batch_csa && active_sum.fold > 1 && !S.csa.mate_ob.empty() && ls < S.csa.mate_ob[0].size() && G.st[0].rsc.da8.on())
+        gathers = plan_row_gather(csa_start, out0, n, bstate->layout.csa_rows);
+      // Every sum of a layer takes the other slot than the one before it, and the MoE sums follow the attention's.
+      const int attn_calls = !gathers.empty() ? static_cast<int>(gathers.size())
+                             : pipeline       ? halves[0].calls + halves[1].calls
+                                              : active_sum.calls;
+      const int moe_calls = pipeline ? halves[0].calls + halves[1].calls : fuse_next ? moe_sum.calls : active_sum.calls;
+      const int moe_slot = pair_parity_ ^ (attn_calls & 1);
       if (pf_prof) pf_layers[ls].rows = active_out, pf_layers[ls].pipelined = pipeline;
       CardBarrier idx_barrier(nc_);
       crew->run([&](int c) {
@@ -4072,13 +4132,52 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           }
           return done;
         };
+        // The BF16 gather of one CSA batch: this card's rows from its socket, on the queue that runs the sums, so that one
+        // card never has two waiting launches at a time. Null on a layer that keeps the standard sum.
+        size_t gathered = 0;
+        auto gather_rows = [&](int row, int rows, const bf16 *oa, int width, bf16 *own_rows) -> const RowGather * {
+          if (gathers.empty()) return nullptr;
+          const size_t i = gathered++;
+          const RowGather &g = gathers.at(i);
+          if (g.row != row || g.rows != rows) throw std::logic_error("deepseek41: the attention gather's calls do not match the CSA batches");
+          if (c == 0) pf_mark(kPfDense);
+          const auto &wire = G.wide[c];
+          auto &queue = pipeline ? *bstate->wire_q[c] : q;
+          sycl::event start;
+          if (pipeline) start = queue.ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});
+          const auto done = k::socket_row_scatter(queue, rows, width, oa, G.scatter[c], G.scatter_slot ^ static_cast<int>(i & 1),
+                                                  wire.error, wire.wait_cycles, own_rows);
+          if (pipeline) {
+            if (pf_prof && c == 0) pf_wire.push_back({l, start, queue.ext_oneapi_submit_barrier()});
+            q.ext_oneapi_submit_barrier({done});
+          }
+          if (c == 0) pf_mark(kPfWire);
+          return &g;
+        };
+        // The attention sums of the gathered calls in rows [base, base + count).
+        auto reduce_gathered = [&](sycl::queue &queue, int base, int count) {
+          auto wire = G.wide[c];
+          for (size_t i = 0; i < gathers.size(); ++i) {
+            const RowGather &g = gathers[i];
+            if (g.row < base || g.row >= base + count) continue;
+            wire.quad.dma.live_tokens = g.rows;
+            k::pair_reduce_row_owner(queue, (g.rows + G.fold - 1) / G.fold, G.fold * H, T.yf + static_cast<size_t>(g.part) * H, wire,
+                                     pair_parity_ ^ static_cast<int>(i & 1), G.card[c].y + static_cast<size_t>(g.row) * H);
+          }
+        };
         // Serialize the shared send buffers and epochs on one wire queue.
         // Only the consuming half of the compute stream waits for each AG.
         auto launch_half = [&](int pass, int half) {
           auto &side = *bstate->wire_q[c];
+          const int base = half * kPrefillHalf, count = half ? tail : kPrefillHalf;
           const auto start = side.ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});
-          const auto done = reduce(side, pass, half * kPrefillHalf, half ? tail : kPrefillHalf, halves[half],
-                                   pair_parity_ ^ half, pass == 0 || fuse_next);
+          sycl::event done;
+          if (pass == 0 && !gathers.empty()) {
+            reduce_gathered(side, base, count);
+            done = ffn_mix(side, c, base, count, k::MhcScratch{T.yf + static_cast<size_t>(base) * H, T.hsc.count + base});
+          } else {
+            done = reduce(side, pass, base, count, halves[half], (pass ? moe_slot : pair_parity_) ^ half, pass == 0 || fuse_next);
+          }
           if (pf_prof && c == 0) pf_wire.push_back({l, start, side.ext_oneapi_submit_barrier()});
           // Charge q's stall behind this launch to the wire. Without this mark, the next compute mark takes it.
           if (c == 0) pf_mark(kPfWire);
@@ -4120,8 +4219,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         if (can_batch_csa) {
           if (use_skip && l == last_state_layer && win0 > 0 && cfg_.is_kv_source(l))
             batched_kv_store_only(c, 0, win0);
-          const int csa_start = (use_skip && l == last_state_layer) ? win0 : prep0;
-          batched_csa_range(c, csa_start, out0, T.yf, idx_barrier, pipeline, before_batch, after_batch);
+          batched_csa_range(c, csa_start, out0, T.yf, idx_barrier, pipeline, before_batch, gather_rows, after_batch);
         } else {
           for (int ch = 0; ch < NC; ++ch) attention(c, ch, 0, T.yf + static_cast<size_t>(ch) * cap * H);
         }
@@ -4135,8 +4233,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           q.ext_oneapi_submit_barrier({attention0});
           if (c == 0) pf_mark(kPfWire);
         } else {
-          const bool fused = can_mix(c, active_sum, active_out, S.mhc.ffn_norm[c][ls]);
-          reduce(q, 0, out0, active_out, active_sum, pair_parity_, fused);
+          const bool fused = gathers.empty() && can_mix(c, active_sum, active_out, S.mhc.ffn_norm[c][ls]);
+          if (gathers.empty()) reduce(q, 0, out0, active_out, active_sum, pair_parity_, fused);
+          else reduce_gathered(q, out0, active_out);
           if (c == 0) pf_mark(kPfWire);
           if (!fused) ffn_input_range(c, out0, active_out);
         }
@@ -4176,7 +4275,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             // Next layer can prepare CSA for M0 while the last AG writes M1.
             if (!fuse_next) join_tail(l);
           } else {
-            reduce(q, 1, out0, active_out, fuse_next ? moe_sum : active_sum, active_sum.slot(pair_parity_, 1, 0), fuse_next);
+            reduce(q, 1, out0, active_out, fuse_next ? moe_sum : active_sum, moe_slot, fuse_next);
           }
           input_ready[c] = fuse_next;
           if (c == 0) pf_mark(kPfWire);
@@ -4211,6 +4310,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       });
       if (pf_prof) pf_layers[ls].submit = ms_since(t0);
       if (res_l) {
+        const int next_slot = moe_slot ^ (moe_calls & 1);
+        gather_flips ^= pair_parity_ ^ next_slot;
+        pair_parity_ = next_slot;
+        G.scatter_slot ^= static_cast<int>(gathers.size() & 1);
         ++gst_.stream_layers;
         if (active_out <= 0) break;
         continue;
@@ -4527,6 +4630,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       if (each) each(ch * cap, rows);
     }
   }
+  // The queues are idle, so every wire slot is empty. A step graph is keyed by the parity that its step starts with: give
+  // back the one from before this pass, as the standard sums do.
+  pair_parity_ ^= gather_flips;
   const bool was_skipped = prompt_skipped_[slot];
   const int64_t prev_skip_target = get_skip_target(this, slot);
   pos_[slot] += n;

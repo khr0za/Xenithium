@@ -4,6 +4,7 @@
 // (alloc gives the memory; the model frees it).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <vector>
@@ -41,6 +42,13 @@ struct CsaSet {
   }
   int cards = 2;
   static CsaSet from(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int cards, int positions, const SetAlloc &alloc);
+  // The attn_output_b slices of a card's socket (cards 4s .. 4s + 3), [card][layer][rank in the socket]: the own entry is
+  // w[card][layer].ob, the others are copies in this card's memory. Empty until copy_mate_ob.
+  std::vector<std::vector<std::array<kernels::DenseWeights, 4>>> mate_ob;
+  // Makes mate_ob for layers 0 .. layers - 1 of a TP8 set with int8 slices (mate_ob_layers says whether it fits). Each card
+  // copies its own slice to pinned host memory and the mates' slices from there, so no card touches another card's memory.
+  // For the load only: one thread, no other work on the queues.
+  void copy_mate_ob(Fabric &fab, int layers, const SetAlloc &alloc);
 };
 
 struct EngramSet {

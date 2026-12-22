@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -293,7 +294,7 @@ template <bool NORM, bool POST, bool CACHE, int BR, int WG, bool VNNI>
 class MhcPreFusedEsimdK;
 template <bool NORM, bool POST, int BR>
 class MhcPreLagMpkSmallK;
-template <bool NORM, bool POST>
+template <bool NORM, bool POST, typename Src>
 class MhcPreLagMpkMidK;
 template <bool NORM, bool POST, int WG>
 class MhcPreLagSinglePassK;
@@ -521,10 +522,15 @@ sycl::event pre_esimd_lag_mpk_small(sycl::queue &q, const MhcShape &s, int rows,
 // Eliminates the Phase 2+3 launch and PIPE_CONTROL barrier completely. Preloads VNNI fn B-tiles
 // once into 32 GRFs across all 8-row sub-blocks; each WG's 160-column res slice stays hot inside
 // that Xe2 core's 256 KiB L1 cache (20-80 KiB/core) for Phase 2B RMSNorm across all 32 Xe2 cores.
-template <bool NORM, bool POST>
+// Src: BlockInMemory reads `block`, which an earlier launch wrote. Another source (hop3::CeBlockSource) brings the block
+// itself: wait() once per work-group, then take() once per 32-column chunk. The additions and their order stay the same.
+struct BlockInMemory {};
+template <bool NORM, bool POST, typename Src = BlockInMemory>
 sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, bf16 *res, const bf16 *block,
                                   const MhcWeights &w, const bf16 *fn_vnni, const MhcScratch &sc, const float *norm_w,
-                                  bf16 *x, MhcMix *mix, const MhcMix *prev) {
+                                  bf16 *x, MhcMix *mix, const MhcMix *prev, const Src &src = {}) {
+  constexpr bool kTakes = !std::is_same_v<Src, BlockInMemory>;
+  static_assert(POST || !kTakes, "mhc pre_esimd_lag_mpk_mid: only the post step reads a block");
   constexpr int WG = kWg5120;  // 20
   constexpr int kQtr = WG / kS;  // 5
   constexpr int kKc = 32;
@@ -548,7 +554,9 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
   constexpr uint32_t kSlmPrevPre = kSlmSums + kSlmWorkBytes;                                  // 64 * 16 = 1,024 B
   constexpr uint32_t kSlmSsRow = kSlmPrevPre + static_cast<uint32_t>(kMaxRows * 16);         // 8 * 5 * 4 = 160 B (256 B)
   constexpr uint32_t kSlmFlag = kSlmSsRow + 256u;                                             // 64 B
-  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;                                              // 42,304 B
+  constexpr uint32_t kSlmBlock = kSlmFlag + 64u;                                              // kTakes: 8 * 5 * 64 = 2,560 B
+  constexpr uint32_t kSlmTotal =
+      kSlmBlock + (kTakes ? static_cast<uint32_t>(kSub * kQtr * kChunk * sizeof(bf16)) : 0u);  // 42,304 B, kTakes: 44,864 B
 
   constexpr auto kPubPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                               esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<4>};
@@ -556,7 +564,7 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
                                              esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<4>};
 
   return q.submit([&](sycl::handler &h) {
-    h.parallel_for<MhcPreLagMpkMidK<NORM, POST>>(
+    h.parallel_for<MhcPreLagMpkMidK<NORM, POST, Src>>(
         sycl::nd_range<1>(static_cast<size_t>(kKc) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           esimd::slm_init<kSlmTotal>();
           const int kc = static_cast<int>(it.get_group(0));
@@ -582,7 +590,13 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
           const esimd::simd<bf16, 256> bk01 = esimd::block_load<bf16, 256>(vp + 256);
           const esimd::simd<bf16, 256> bk10 = esimd::block_load<bf16, 256>(vp + 512);
           const esimd::simd<bf16, 256> bk11 = esimd::block_load<bf16, 256>(vp + 768);
+          if constexpr (kTakes) {
+            if (lid == 0) esimd::slm_scalar_store<uint32_t>(kSlmFlag, src.wait() ? 1u : 0u);
+          }
           esimd::barrier();
+          if constexpr (kTakes) {
+            if (esimd::slm_scalar_load<uint32_t>(kSlmFlag) == 0u) return;
+          }
 
 #pragma unroll 1
           for (int rs = 0; rs < rows; rs += kSub) {
@@ -591,6 +605,13 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
             esimd::simd<bf16, kSub * 16> r_lo(bf16(0.f)), r_hi(bf16(0.f));
             esimd::simd<float, kSub> ss(0.f);
             if constexpr (POST) {
+              if constexpr (kTakes) {
+                if (st == 0) {  // one thread loads the chunk for the four streams
+                  for (int rb = 0; rb < live; ++rb)
+                    esimd::slm_block_store<bf16, kChunk>(
+                        kSlmBlock + static_cast<uint32_t>((rb * kQtr + qtr) * kChunk * sizeof(bf16)), src.take(rs + rb, h0));
+                }
+              }
               for (int rb = 0; rb < live; ++rb) {
                 const size_t rbase = static_cast<size_t>(rs + rb) * K;
                 const esimd::simd<bf16, kChunk> rold =
@@ -602,8 +623,13 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
               for (int rb = 0; rb < live; ++rb) {
                 const int row = rs + rb;
                 const size_t rbase = static_cast<size_t>(row) * K;
-                const esimd::simd<float, kChunk> bv =
-                    esimd::block_load<bf16, kChunk>(block + static_cast<size_t>(row) * H + h0);
+                esimd::simd<bf16, kChunk> bo;
+                if constexpr (kTakes)
+                  bo = esimd::slm_block_load<bf16, kChunk>(
+                      kSlmBlock + static_cast<uint32_t>((rb * kQtr + qtr) * kChunk * sizeof(bf16)));
+                else
+                  bo = esimd::block_load<bf16, kChunk>(block + static_cast<size_t>(row) * H + h0);
+                const esimd::simd<float, kChunk> bv = bo;
                 const float mp = mix[row].post[st];
                 const esimd::simd<float, 4> mc = esimd::block_load<float, 4>(mix[row].comb + st * kS);
                 const uint32_t sbase = static_cast<uint32_t>((rb * kQtr + qtr) * kS * kChunk * sizeof(bf16));
@@ -694,7 +720,14 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, b
             }
           }
 
-          coop_arrive_wait(lid, static_cast<uint32_t>(kKc), count, kSlmFlag);
+          if constexpr (kTakes) {  // bounded: a group whose take timed out does not arrive
+            if (!coop_arrive_wait(lid, static_cast<uint32_t>(kKc), count, kSlmFlag, src.wait_cycles)) {
+              if (lid == 0) src.error[0] = 1u;
+              return;
+            }
+          } else {
+            coop_arrive_wait(lid, static_cast<uint32_t>(kKc), count, kSlmFlag);
+          }
 
           // Phase 2A: parallel Sinkhorn across all 32 WGs.
           for (int r = kc; r < rows; r += kKc) {

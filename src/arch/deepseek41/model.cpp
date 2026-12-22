@@ -648,6 +648,22 @@ size_t Model::Group::setup_wire(Model &model, size_t room) {
   return fold * unit;
 }
 
+void Model::Group::setup_scatter(Model &model, int rows_max, int width) {
+  auto &fab = model.fab_;
+  const size_t words = k::socket_row_scatter_words(rows_max, width);
+  fab.drain();
+  std::array<uint32_t *, kMaxCards> inbox{};
+  for (int c = 0; c < model.nc_; ++c) {
+    inbox[c] = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, &model, c, model.nc_, words * sizeof(uint32_t)));
+    model.cards_[c]->mem.push_back(inbox[c]);  // as setup_wire's: the TP8 IPC handles live until the model unloads
+    k::owner_mail_init(fab.compute(c), inbox[c], words).wait();
+  }
+  for (int c = 0; c < model.nc_; ++c) {
+    scatter[c].card = c % k::kWireCardsMax;
+    for (int r = 0; r < k::kWireCardsMax; ++r) scatter[c].inbox[r] = inbox[c - scatter[c].card + r];
+  }
+}
+
 Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt)
     : Model(loader, parent, dir, opt, false) {}
 
@@ -2404,11 +2420,11 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   };
   const bool fuse_hop3_mhc = !hattn_ && !dump && !prun_ && !krun && (nc_ == k::kWireOctMax || nc_ == k::kWireCardsMax);
   const bool can_fuse_attn_mhc =
-      fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
+      fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)], true);
   const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
   const bool can_fuse_moe_mhc =
       fuse_hop3_mhc && H == 5120 &&
-      (nc_ == k::kWireOctMax || (nc_ == k::kWireCardsMax && opt_.pp2_tp4 && rows <= k::kStepRows32)) &&
+      (nc_ == k::kWireOctMax || (nc_ == k::kWireCardsMax && opt_.pp2_tp4 && rows <= k::kStepRows64)) &&
       k::oct_dma_mhc_post_pre_supported(&mpw0, hs, rows, S.mhc.attn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   bool moe_deferred = false;
   for (int l = cfg_.first_layer; l < L; ++l) {

@@ -138,6 +138,11 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_WIRE_HOP3_BF16", .label = "TP8 BF16 DMA", .group = Group::numerics, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "The third hop uses BF16 by default. Set 0 for FP32."},
+    {.key = "XEN_WIRE_XGMI_KEEPALIVE", .label = "TP8 socket link keep-alive", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Set 1 on a TP8 host with two AMD EPYC sockets whose xGMI link width is not fixed. During a prompt, four host threads "
+         "read memory of the other socket, so that the link stays wide and the third hop stays fast. They use only the CPUs that "
+         "the process may use. The default is off."},
     {.key = "XEN_TP8_DMA_MIN_ROWS", .label = "DeepSeek V4 DMA threshold", .group = Group::numerics, .kind = Kind::integer,
      .bounds = {.lo = 1, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Minimum rows for DeepSeek V4 TP8 DMA. DeepSeek V4.1 uses DMA at every row count."},

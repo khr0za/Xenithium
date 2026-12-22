@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "mailbox_esimd.hpp"
 #include "xenithium/kernels/residual/mhc.hpp"
@@ -124,11 +126,14 @@ struct Plan {
   int token_width = n;
   bool rs = false;
   int active_tokens = 0;
+  // Row-owner mode when not 0 (pair_reduce_row_owner): each rank owns whole tokens, not columns. Equals elements().
+  size_t owner_stride = 0;
 
   // A compact tile contains just one rank's 128 columns from each stripe.
   int width() const { return rs ? token_width / 4 : token_width; }
   size_t full_offset(size_t compact, int rank) const {
     constexpr size_t tile = mail::kMailMsgWords;
+    if (owner_stride) return static_cast<size_t>(rank) * owner_stride + compact;
     return rs ? (compact / tile * 4 + rank) * tile + compact % tile : compact;
   }
   int tokens() const { return active_tokens > 0 ? active_tokens : rows * (n / token_width); }
@@ -301,6 +306,13 @@ inline bool can_fuse_striped_decode_mhc_mpk(const Plan &plan, const MhcShape &s,
          norm_w != nullptr;
 }
 
+// The decode copy-engine path from 52 rows (split_rs): its all-gather feeds mhc_post_pre's own 9..64-row kernel, so the
+// fused step equals the separate launch bit for bit. A deferred MoE sum has no copy-engine path and stops at 51 rows.
+inline bool can_fuse_decode_ce_mhc(const Plan &plan, const MhcShape &s, const float *norm_w) {
+  return can_fuse_striped_mhc_post_pre(plan, s) && plan.dec_ce() && plan.split_rs() && s.hidden == 5120 && s.lag_pre &&
+         plan.tokens() <= 64 && s.rows_cap >= plan.tokens() && norm_w != nullptr;
+}
+
 inline bool can_fuse_quad_decode_mhc_mpk(int cards, int rows, const MhcShape &s, const float *norm_w) {
   return cards == kWireCardsMax && rows >= 1 && rows <= kWideRsMaxTokens &&
          rows + mpk_spare_rows(rows) <= s.rows_cap && s.rows_cap >= 2 && s.streams == kMhcStreams && s.lag_pre &&
@@ -415,14 +427,14 @@ inline void gather(const Plan &plan, mail::QuadPeers qp, size_t at, esimd::simd<
 
 // Take one exact 128-bf16 intra-quad AG stripe (col128 = lid * 128) for fused striped prefill AG + mhc_post_pre.
 // Own rank loads its already-written stripe from block_out; peer ranks poll and reset the 64-word AG mailbox message
-// and write block_out so downstream observers see identical bits.
-inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan &plan, mail::QuadPeers qp, int row,
-                                                                     int lid, uint64_t wait_cycles, uint32_t *error,
-                                                                     bf16 *block_out) SYCL_ESIMD_FUNCTION {
+// and write block_out so downstream observers see identical bits. mine: this card's sum wrote the stripe.
+inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_128(const Plan &plan, mail::QuadPeers qp, int row, int lid,
+                                                              bool mine, uint64_t wait_cycles, uint32_t *error,
+                                                              bf16 *block_out) SYCL_ESIMD_FUNCTION {
   constexpr int N = mail::kMailMsgWords;
   constexpr int W = N / 2;
   const size_t full = static_cast<size_t>(row) * static_cast<size_t>(plan.token_width) + static_cast<size_t>(lid) * N;
-  if ((lid & 3) == qp.rank) return esimd::block_load<bf16, N>(block_out + full);
+  if (mine) return esimd::block_load<bf16, N>(block_out + full);
   const size_t base = pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0);
   uint32_t *src = qp.own + base + full;
   esimd::simd<uint32_t, W> words = esimd::block_load<uint32_t, W>(src, mail::kUc);
@@ -442,6 +454,11 @@ inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan 
   esimd::simd<bf16, N> v = mail::unpack_bf16<N>(words);
   v.copy_to(block_out + full);
   return v;
+}
+inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan &plan, mail::QuadPeers qp, int row,
+                                                                     int lid, uint64_t wait_cycles, uint32_t *error,
+                                                                     bf16 *block_out) SYCL_ESIMD_FUNCTION {
+  return gather_take_128(plan, qp, row, lid, (lid & 3) == qp.rank, wait_cycles, error, block_out);
 }
 
 struct CeQuadInfo {
@@ -485,6 +502,18 @@ struct CeReduceHandle {
   sycl::event ev_ag_ce{};
 };
 
+// XEN_PF_PROFILE on profiling queues: the launches of one folded eight-card prompt sum on the shader ring, in queue order.
+//   hop1_rs      pack and store the partials into the three peers of the socket
+//   hop1_take    wait for the peers' partials and add them
+//   hop3_cross   copy the socket's sum to the other socket
+//   add_ag_send  wait for the other socket's sum, add it and store the result into the three peers
+//   ag_take_mhc  wait for the peers' results, take them and run the mHC mixer (fused sums)
+enum class Hop { hop1_rs, hop1_take, hop3_cross, add_ag_send, ag_take_mhc };
+inline constexpr int kHops = 5;
+using HopLaunches = std::vector<std::pair<Hop, sycl::event>>;
+bool hop_profile(const sycl::queue &q);
+void hop_report(int card, int tokens, bool mhc, HopLaunches launches);
+
 void check_dma(sycl::queue &q, const WireQuad &quad);
 bool wide_rs_i8_enabled(sycl::queue &q);
 sycl::queue *copy_queue(sycl::queue &q);
@@ -518,6 +547,12 @@ sycl::event ce_ag_mhc_post_pre_mpk(sycl::queue &q, int own_rank, int rows, size_
                                    size_t peer_stride_bytes, const uint32_t *ce_flags_own, uint32_t ag_seq,
                                    const uint32_t *ag_cnt_ptr, uint64_t wait_cycles, uint32_t *error, float *ss_buf,
                                    size_t ss_stride, bf16 *block_out, const MhcPostPreArgs &mhc, const bf16 *fn_vnni);
+// The same all-gather into mhc_post_pre's kernel for 9..64 rows (can_fuse_decode_ce_mhc).
+struct CeBlockSource;
+sycl::event ce_ag_mhc_post_pre_mid(sycl::queue &q, int own_rank, int rows, size_t stripes, const uint8_t *recv_base,
+                                   size_t peer_stride_bytes, const uint32_t *ce_flags_own, uint32_t ag_seq,
+                                   const uint32_t *ag_cnt_ptr, uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
+                                   const MhcPostPreArgs &mhc, const bf16 *fn_vnni);
 sycl::event gather_take(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, uint64_t wait_cycles, uint32_t *error, bf16 *out);
 sycl::event gather_take_slice(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, int tok0, int ntok,
                               uint64_t wait_cycles, uint32_t *error, bf16 *out);
@@ -1080,6 +1115,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   const bool fuse_mhc_mpk =
       fuse_mhc && can_fuse_striped_decode_mhc_mpk(plan, mhc->shape, mhc->norm_w) &&
       mhc->scratch.part != nullptr && mhc->scratch.count != nullptr && wide_rs_i8_enabled(q);
+  const bool fuse_mhc_mid = fuse_mhc && can_fuse_decode_ce_mhc(plan, mhc->shape, mhc->norm_w) &&
+                            mhc->scratch.part != nullptr && mhc->scratch.count != nullptr && wide_rs_i8_enabled(q);
   float *ss_scratch = oct ? plan.scratch(dma.buf[quad.card]) : nullptr;
   // TP8 Wide Decode Copy-Engine Intra-Socket RS+AG (R=16..64, H=4096/5120):
   // uses dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution -> replay-safe with StepGraph shader interleaving),
@@ -1205,6 +1242,9 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         if (fuse_mhc_mpk) {
           last_ev = ce_ag_mhc_post_pre_mpk(q, rank, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
                                            ag_cnt_ptr, wait_cycles, error, ss_disjoint, 64u, out, *mhc, fn_vnni);
+        } else if (fuse_mhc_mid) {
+          last_ev = ce_ag_mhc_post_pre_mid(q, rank, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
+                                           ag_cnt_ptr, wait_cycles, error, out, *mhc, fn_vnni);
         } else if (fuse_mhc) {
           last_ev = ce_ag_mhc_post_pre_slice(q, rank, 0, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
                                              wait_cycles, error, out, *mhc, fn_vnni, ag_cnt_ptr);
@@ -1364,6 +1404,12 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       float *recv_own_base = plan.receive(dma.buf[card]);
       const bool is_i8 = plan.format == Format::i8;
       const Format fmt = plan.format;
+      const bool profile = plan.token_width < plan.n && hop_profile(q);
+      HopLaunches launches;
+      auto timed = [&](Hop hop, const sycl::event &ev) {
+        if (profile) launches.emplace_back(hop, ev);
+        return ev;
+      };
 
       auto run_rs_slice = [&]<bool B16>(int tok0, int ntok, float *send_s, uint32_t *epoch_s) -> sycl::event {
         const sycl::nd_range<2> qrange({static_cast<size_t>(ntok), stripes}, {1, stripes});
@@ -1374,7 +1420,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
                                                                wait_cycles, error, send_s,
                                                                plan.slice_scales(send_s, ntok), epoch_s, input});
         }
-        q.parallel_for(qrange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, tok0, zero, input});
+        timed(Hop::hop1_rs,
+              q.parallel_for(qrange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, tok0, zero, input}));
         if (fuse_i8) {
           return q.parallel_for(
               qrange, OctRsTakeSliceI8K<MoeRows, B16, Input>{qp, slot_base, stripes, token_width, tok0, zero,
@@ -1398,8 +1445,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         uint32_t *epoch_s = sent + slice_epoch_off(slot);
         const sycl::event ev_ready = b16 ? run_rs_slice.template operator()<true>(tok0, ntok, send_s, epoch_s)
                                          : run_rs_slice.template operator()<false>(tok0, ntok, send_s, epoch_s);
-        (void)ev_ready;
-        q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok));
+        timed(Hop::hop1_take, ev_ready);
+        timed(Hop::hop3_cross, q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok)));
       };
 
       // Full 4-slot streaming ring: fill all min(nslices, 4) slots upfront on q (UR-managed cross-socket copy).
@@ -1414,15 +1461,18 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         float *send_s = send + static_cast<size_t>(slot) * s_stride;
         float *recv_own_s = recv_own_base + static_cast<size_t>(slot) * s_stride;
         const sycl::event ev_add = wait_add_rs_slice(q, plan, wire, slot, tok0, ntok, send_s, recv_own_s, out, fuse_mhc);
+        timed(Hop::add_ag_send, ev_add);
         if (k >= 1 && k + kMaxDmaSlices - 1 < nslices) submit_rs_dma(k + kMaxDmaSlices - 1);
         if (fuse_mhc) {
-          last_ev = gather_take_mhc_post_pre_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out, *mhc, fn_vnni);
+          last_ev = timed(Hop::ag_take_mhc, gather_take_mhc_post_pre_slice(q, plan, qp, tok0, ntok, wait_cycles, error,
+                                                                           out, *mhc, fn_vnni));
         } else if (static_cast<size_t>(ntok) * stripes > mail::kQuadSplitItems) {
-          last_ev = gather_take_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out);
+          last_ev = timed(Hop::ag_take_mhc, gather_take_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out));
         } else {
           last_ev = ev_add;
         }
       }
+      if (profile) hop_report(quad.card, tokens, fuse_mhc, std::move(launches));
       return last_ev;
     }
   }
