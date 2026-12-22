@@ -54,6 +54,14 @@ int64_t slot_state_bytes(const Config &c, int64_t context) {
   return bytes;
 }
 
+int mate_ob_layers(const Config &c, const MateObRoom &room) {
+  if (room.cards != 8 || !room.resident || !room.int8_dense || room.group_rows <= kMateObRowsOver || room.free_bytes < 0 ||
+      c.first_layer != 0 || c.layer_end() < kMateObLayers)
+    return 0;
+  const int64_t need = 3 * kMateObLayers * mate_ob_slice_bytes(c.hidden, c.o_width() / room.cards) + room.exchange_bytes;
+  return room.free_bytes - room.floor_bytes - kMateObMargin >= need ? kMateObLayers : 0;
+}
+
 std::string block_name(int layer, const std::string &rest) { return "blk." + std::to_string(layer) + "." + rest; }
 
 int64_t EngramDims::rows_of_layer(int i) const {
