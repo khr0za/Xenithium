@@ -3,6 +3,7 @@
 
 #include "mxfp4.hpp"
 #include "xenithium/arch/nemochonk/prefill_kernels.hpp"
+#include "xenithium/kernels/linear_attention/gdp_rows.hpp"
 
 #include <bit>
 #include <cmath>
@@ -620,7 +621,7 @@ sycl::event gdp_recurrence_prefill(sycl::queue &q, int rows, int local_heads, in
 
   if (coef && k_dim == 128 && n_hh == 3 && (v_dim % 4) == 0) {
     note(q, Stage::recurrence, gdp_recurrence_coef(q, rows, local_heads, n_hh, v_dim, qkv_silu, decay_beta, a_log, dt_bias, coef));
-    return gdp_recurrence_rows(q, rows, local_heads, v_dim, n_hh, qkv_silu, coef, ssm_state_slot, out);
+    return kernels::gdp_rows(q, rows, local_heads, v_dim, n_hh, qkv_silu, coef, ssm_state_slot, out);
   }
 
   // Generic fallback for non-128 k_dim.

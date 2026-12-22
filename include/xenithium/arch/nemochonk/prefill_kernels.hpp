@@ -36,13 +36,9 @@ sycl::event moe_w2_rows(sycl::queue &q, int max_blocks, int topk, int inter_loca
 // z_part [row][latent] = the sum of a row's routes in k order.
 sycl::event moe_sum_routes(sycl::queue &q, int rows, int topk, int latent, const float *z_exp, float *z_part);
 
-// The recurrence at k 128, 3 householder steps, v_dim a multiple of 4. coef [rows][heads][8] (gdp_recurrence_coef):
-// decay, the 3 keys' 1 / norm, the 3 betas, the query's scale / norm.
+// The factors of kernels::gdp_rows, coef [rows][heads][8]: decay, the 3 keys' 1 / norm, the 3 betas, the query's scale / norm.
 sycl::event gdp_recurrence_coef(sycl::queue &q, int rows, int heads, int n_hh, int v_dim, const bf16 *qkv, const float *decay_beta,
                                 const float *a_log, const float *dt_bias, float *coef);
-sycl::event gdp_recurrence_rows(sycl::queue &q, int rows, int heads, int v_dim, int n_hh, const bf16 *qkv, const float *coef,
-                                float *state, bf16 *out);
-
 // scores [rows][stride] for keys 0 .. stride - 1 (a multiple of 16; keys past a row's position get a score too: the
 // selection stops at the row's own length). 4 index heads x 128. qpack: [ceil(rows / 4)][2048] bf16.
 sycl::event index_score_rows(sycl::queue &q, int rows, int64_t stride, const float *query, const float *weights, int w_stride,
