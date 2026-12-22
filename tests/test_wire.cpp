@@ -804,7 +804,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
 }
 
 // Fused multi-card pair_reduce_mhc_post_pre hardware gate (4 cards TP4 and 8 cards TP8, XEN_MHC_CACHE=1 VNNI weights):
-// covers R=1, 4, 8, 9, 12, 16, 24, 32 at H=5120 (KC=40) and R=8, 12, 16, 32 at H=4096 (KC=32), exercising
+// covers R=1, 4, 8, 9, 12, 16, 24, 32, 48, 64 at H=5120 (KC=40) and R=8, 12, 16, 32 at H=4096 (KC=32), exercising
 // OctDmaRsAgMhcPostPreMpkK (SMALL and WIDE), OctCeAgMhcPostPreMpkK (CE decode), and QuadReduceMhcPostPreMpkK, with
 // both prev=null and prev=mix aliasing, against unfused pair_reduce and fp64 host mhc_post_ref + mhc_pre_ref.
 static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
@@ -953,7 +953,7 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
     s.lag_pre = true;
 
     const std::vector<int> row_cases =
-        (H == 5120) ? std::vector<int>{1, 4, 8, 9, 12, 16, 24, 32} : std::vector<int>{8, 12, 16, 32};
+        (H == 5120) ? std::vector<int>{1, 4, 8, 9, 12, 16, 24, 32, 48, 64} : std::vector<int>{8, 12, 16, 32};
     for (const int rows : row_cases) {
       auto wire_of = [&](int c) {
         k::PairWire w;
@@ -1088,7 +1088,8 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
                     "pair_reduce_mhc_post_pre %d cards, H=%d, rows=%d (%s), %d calls: sup=%d blk=%zu cards=%zu cnt=%zu dp=%.2e dc=%.2e res(%s) x(%s)%s",
                     nc, H, rows, rows <= 8 ? "SMALL" : "WIDE", kCalls, supported ? 1 : 0, blk_diff, card_diff, count_nz,
                     dp, dc, cres.text().c_str(), cx.text().c_str(), e ? " TIMEOUT" : "");
-      expect(supported && blk_diff == 0 && card_diff == 0 && count_nz == 0 && dp <= 1e-5 && dc <= 1e-5 && cres.ok() &&
+      // Above 32 rows a decode step asks for the fused call only if kWideRsMaxTokens allows it. The call itself must work.
+      expect((supported || rows > 32) && blk_diff == 0 && card_diff == 0 && count_nz == 0 && dp <= 1e-5 && dc <= 1e-5 && cres.ok() &&
                  cx.ok() && e == 0,
              msg);
     }
@@ -1258,10 +1259,11 @@ static void test_oct_rows(const xenithium::l0::Loader &loader) {
   for (void *p : mem) f.release(p);
 }
 
-// Eight-card folded prefill sum (fold=8, token_width=5120, n=40960, rows=128 full / 125 with 993 live tokens):
-// covers the multi-slice streaming ring path exercised by n >= 1024 prefill after quad CE prewarm.
-static void test_oct_prefill_folded(const xenithium::l0::Loader &loader) {
-  constexpr int kC = 8, kTokenWidth = 5120, kFold = 8, kN = kTokenWidth * kFold, kRowsMax = k::kPairRows, kCalls = 2;
+// Eight-card folded prefill sum (token_width=5120, 128 full rows, then 125 rows with a short last row) after a quad CE
+// prewarm. Fold 8 (n=40960) runs four slices. Fold 16 runs eight, which use each slot of the four-slot ring twice.
+static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fold) {
+  constexpr int kC = 8, kTokenWidth = 5120, kRowsMax = k::kPairRows, kCalls = 2;
+  const int kN = kTokenWidth * fold;
   xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, false);
   const size_t inbox_bytes = k::pair_wire_words(kN, kC) * sizeof(uint32_t);
   const size_t row_bytes = static_cast<size_t>(kRowsMax) * kN * sizeof(float);
@@ -1306,14 +1308,14 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader) {
   };
   int warm = 0;
   for (int c = 0; c < kC; ++c) warm += k::prewarm_quad_ce(f.compute(c), wire_of(c, 0).quad);
-  expect(warm == kC, "prewarm_quad_ce folded (n 40960): " + std::to_string(warm) + " of 8 cards have the copy-engine path");
+  expect(warm == kC, "prewarm_quad_ce folded (n " + std::to_string(kN) + "): " + std::to_string(warm) + " of 8 cards have the copy-engine path");
 
   std::mt19937 rng(2020);
   std::normal_distribution<float> nd(0.f, 1.f);
   int parity = 0;
   struct Shape { int rows, live_tokens; };
-  for (const Shape sh : {Shape{128, 0}, Shape{125, 993}}) {
-    const int active_tok = sh.live_tokens > 0 ? sh.live_tokens : sh.rows * kFold;
+  for (const Shape sh : {Shape{128, 0}, Shape{125, 125 * fold - 7}}) {
+    const int active_tok = sh.live_tokens > 0 ? sh.live_tokens : sh.rows * fold;
     size_t differ = 0, over = 0;
     for (int call = 0; call < kCalls; ++call) {
       std::vector<float> h[kC];
@@ -1494,7 +1496,7 @@ int main() {
   if (loader.size() >= 8) test_mhc_mpk(loader, 8);
   else std::printf("[SKIP] eight-card pair_reduce_mhc_post_pre: %zu card(s) visible\n", loader.size());
   if (loader.size() >= 4) test_index_gather(loader, 4);
-  if (loader.size() >= 8) test_index_gather(loader, 8), test_oct_rows(loader), test_oct_prefill_folded(loader);  // last: they prewarm the copy engines
+  if (loader.size() >= 8) test_index_gather(loader, 8), test_oct_rows(loader), test_oct_prefill_folded(loader, 8), test_oct_prefill_folded(loader, 16);  // last: they prewarm the copy engines
   if (loader.size() < 4) std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;
