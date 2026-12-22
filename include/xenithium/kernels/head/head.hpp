@@ -40,6 +40,9 @@ inline constexpr int kPickChunk = 4096;
 inline constexpr int kPickMaxRows = kMaxRows;
 inline constexpr uint32_t kMailEmpty = 0xFFFFFFFFu;
 
+// logits[row][0, n) = capped_logit of each, in place (kernels/drafter/logit_cap.hpp), ld = n: before any reader of them.
+sycl::event cap_logits(sycl::queue &q, int rows, int n, float *logits, float mult, float cap);
+
 int pick_chunks(int n);  // chunks per row for n columns
 size_t pick_scratch_bytes(int n);
 

@@ -1,6 +1,6 @@
 // Xenithium · the qwen35 runtime's serving backend: the dense Qwen3.8-27B (its own MTP drafter or a DFlash 2 block
-// drafter), and the archs that run on the same runtime: llama (Nanbeige4.3, dense) and flint (Recursive Flint INT4,
-// MoE). TP2 or TP1. Arch-specific resolution of the shared settings lives here (resolve()).
+// drafter), and the archs that run on the same runtime: llama (Nanbeige4.3, dense), flint (Recursive Flint INT4,
+// MoE) and muse_glimmer (Muse Glimmer 1.5, dense BF16 or int8). TP2 or TP1. Arch-specific resolution of the shared settings lives here (resolve()).
 #include "xenithium/arch/qwen35/serve.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
@@ -17,6 +17,7 @@
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/flint/moe.hpp"
 #include "xenithium/arch/llama/arch.hpp"
+#include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/arch/qwen35/lora_plan.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
@@ -42,7 +43,7 @@ int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
 // The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off. What it
 // refuses is its settings profile's (src/arch/<id>/settings.cpp: serve::open_backend checks it first).
 serve::Options resolve(serve::Options o, std::string_view arch_id) {
-  const bool llama = arch_id == "llama", flint = arch_id == "flint";
+  const bool llama = arch_id == "llama", flint = arch_id == "flint", muse = arch_id == "muse_glimmer";
   o.ple_read_ahead = false;  // (qwen38's n-gram table: these archs have none to read)
   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
   const bool pf_attn_auto = o.prefill_attn == "auto";
@@ -51,13 +52,13 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   // or bf16 KV (tree-masked group attention; int8-v4 reads int4 V and its bf16 scales). Tree steps run under every
   // decode attention numerics, and with page selection too for the steps under its page budget: the model drafts chains
   // once a sequence of the step passes it, Model::selects_pages.
-  const bool trees = !llama && !flint && o.drafter != 0 && !o.drafter_model.empty() && o.drafter_tree > 0;
+  const bool trees = !llama && !flint && !muse && o.drafter != 0 && !o.drafter_model.empty() && o.drafter_tree > 0;
   if (trees && o.attn_select > 0)
     std::fprintf(stderr, "server: draft trees for steps under the page budget (--attn-select %d pages); a sequence past it, and the ones decoding beside it, draft chains\n",
                  o.attn_select);
   // auto = int8-fast where it is built - the dense 27B's heads on the int8 K codes, dense or page-selected - else exact
-  // (bf16 KV, llama / flint)
-  if (o.decode_attn == "auto") o.decode_attn = !llama && !flint && kv8 ? "int8-fast" : "exact";
+  // (bf16 KV, llama / flint / muse_glimmer)
+  if (o.decode_attn == "auto") o.decode_attn = !llama && !flint && !muse && kv8 ? "int8-fast" : "exact";
   if (o.lm_head == "auto") {  // by the directory's head formats: int8 rows need lm_head.weight, int4 rows lm_head.qweight
     try {
       const auto ck = model::Checkpoint::open(o.model_dir);
@@ -66,6 +67,14 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
     } catch (const std::exception &) {
       o.lm_head = "int8";  // an unreadable directory fails the load with its own message
     }
+  }
+  if (muse) {
+    o.lm_head = "bf16", o.prefill_w4 = "dequant";  // no int4 matrix: the W4A8 paths stay off
+    if (pf_attn_auto) o.prefill_attn = "exact";
+    if (o.drafter_model.empty()) o.drafter = 0;  // no MTP layer
+    // DFlash 2 drafts chains (the tree verify needs a KV move the rings lack) over the whole vocabulary, at every stream count
+    o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_mtp_from = 0, o.draft_vocab = 0, o.drafter_int4 = 0;
+    return o;
   }
   if (!llama && !flint) return o;
   const char *name = llama ? "llama" : "flint";
@@ -97,8 +106,10 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   return o;
 }
 
-ModelOptions model_options(const serve::Options &o, bool flint) {
+ModelOptions model_options(const serve::Options &o, std::string_view arch_id) {
+  const bool flint = arch_id == "flint", muse = arch_id == "muse_glimmer";
   ModelOptions mo;
+  if (muse) mo.dense_bytes = o.dense_bytes;
   mo.slots = o.slots;
   mo.step_rows = o.step_rows_or(32);  // 32 = the default (the model runs llama / flint at 8)
   mo.context = o.context;
@@ -139,7 +150,7 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   // the prefill two-card sums (split and rows wires, the drafters' too) on bf16 partials
   mo.prefill_wire_bf16 = o.prefill_wire != "fp32";  // auto = bf16
   mo.yarn_tiers = o.yarn_tiers == "on";
-  mo.head_w4 = !flint && o.lm_head != "int8";  // lm_head.qweight (arch flint: its lm_head as loaded)
+  mo.head_w4 = !flint && !muse && o.lm_head != "int8";  // lm_head.qweight (arch flint, muse_glimmer: the lm_head as loaded)
   mo.head_rescore = !flint && o.lm_head == "int4-rescore" ? o.lm_head_tiles : 0;
   mo.draft_head = o.draft_head == "auto" ? -1 : o.draft_head == "int4" ? 1 : 0;
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // (arch flint: its ring windows in the snapshot)
@@ -157,7 +168,7 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
     mo.seg_rows = o.seg_rows, mo.dflash_tree_wide = o.drafter_tree_wide;  // 16 needs DSpine b16 (the model checks the block)
     mo.mtp_from = o.drafter_mtp_from;  // both drafters
-    mo.dflash_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;  // q, o, gate | up, down as int4 (RTN at load)
+    mo.dflash_dense_bytes = o.drafter_int4 != 0 ? 4 : muse ? o.dense_bytes : 1;  // q, o, gate | up, down as int4 (RTN at load)
   }
   mo.lora_dir = o.lora;  // (an arch outside serve_entry's lora_archs never gets here with one)
   // Depth 4..6 needs a 5- to 7-row verify: raise the GDN pending logs to 8 rows. DFlash / DSpine already do.
@@ -207,14 +218,15 @@ constexpr double kFirstUseKeepGib = 1.5;
 memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
   constexpr double G = memory::kGiB;
   const serve::Options o = resolve(opt, arch_id);
-  const bool llama = arch_id == "llama", flint = arch_id == "flint", dense27 = !llama && !flint;
+  const bool llama = arch_id == "llama", flint = arch_id == "flint", muse = arch_id == "muse_glimmer", dense27 = !llama && !flint && !muse;
   const int C = cards_of(o);
   const double half = 2.0 / C;  // what splits over the cards by head or row: a TP2 card holds half of it
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
-  const Config c = llama ? arch::llama::parse_config(cfg) : flint ? arch::flint::runtime_config(cfg) : Config::parse(cfg);
+  const Config c = llama ? arch::llama::parse_config(cfg) : flint ? arch::flint::runtime_config(cfg) : muse ? arch::muse_glimmer::runtime_config(cfg) : Config::parse(cfg);
   model::DeployParams p;
   p.cards = C, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4";
+  if (muse) p.dense_bytes = o.dense_bytes;
   const model::Budget b = arch->budget(ck, p);
   // the drafters: the MTP layer (the dense 27B's own; with a block drafter only when --drafter-mtp-from > 0), DFlash 2 / DSpine
   int block = 0;  // 1 DFlash 2, 2 DSpine
@@ -242,7 +254,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   } m;
   // the weights as the load reads them: the dense store's plan sized from the checkpoint's tensors, and arch flint's
   // MoE blobs (every routed expert resident)
-  const ModelOptions mo = model_options(o, flint);
+  const ModelOptions mo = model_options(o, arch_id);
   const std::vector<size_t> dense_bytes = load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo), C);
   m.weights_gib = static_cast<double>(*std::ranges::max_element(dense_bytes)) / G;
   if (flint) m.weights_gib += static_cast<double>(std::ranges::count(c.moe, true)) * arch::flint::moe_layer_card_bytes(c, C) / G;
@@ -291,19 +303,20 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   constexpr Unsized kDense27Unsized{.whole_gib = 0.344, .split_gib = 0.228, .first_use_gib = 0.24},
                     kLlamaUnsized{.whole_gib = 0.298, .split_gib = 0.056, .first_use_gib = 0.10},
                     kFlintUnsized{.whole_gib = 0.125, .split_gib = 0.235, .first_use_gib = 0.14},
+                    kMuseUnsized{.whole_gib = 0.344, .split_gib = 0.228, .first_use_gib = 0.24},  // (the dense 27B's: no load measured yet)
                     kDense27MtpUnsized{.whole_gib = 0.278, .split_gib = 0.008, .first_use_gib = 0.0},
                     kDense27BlockUnsized{.whole_gib = 0.411, .split_gib = 0.066, .first_use_gib = 0.0};
-  const Unsized &target_unsized = dense27 ? kDense27Unsized : llama ? kLlamaUnsized : kFlintUnsized;
+  const Unsized &target_unsized = dense27 ? kDense27Unsized : llama ? kLlamaUnsized : muse ? kMuseUnsized : kFlintUnsized;
   m.scratch_gib += target_unsized.gib(half);
   if (dense27 && mtp && !block) m.scratch_gib += kDense27MtpUnsized.gib(half);
-  if (dense27 && block) m.scratch_gib += kDense27BlockUnsized.gib(half);
+  if ((dense27 || muse) && block) m.scratch_gib += kDense27BlockUnsized.gib(half);
   const double first_use = target_unsized.first_use_gib;
   const serve::VisionPlan vp = serve::vision_plan(o, cfg, C);
   if (vp.on) m.scratch_gib += vp.max_gib();
   const LoraVram lora = lora_vram(o, c, C, chunk);
   m.weights_gib += lora.weights_gib, m.scratch_gib += lora.scratch_gib;
-  // arch flint: the sliding layers' rings, apart from the pool's pages (Model::ring_bytes_of)
-  const double rings = flint ? static_cast<double>(sliding_ring_bytes(c, mo, C)) : 0.0;
+  // the sliding layers' rings, apart from the pool's pages (Model::ring_bytes_of)
+  const double rings = c.windowed() ? static_cast<double>(sliding_ring_bytes(c, mo, C)) : 0.0;
   // the reserve as the server takes it (backend start()): a start without a warm-up keeps the first-use VRAM free too
   const double reserve = o.reserve_gib + (o.warmup ? 0.0 : kFirstUseKeepGib);
   if (!o.warmup) m.scratch_gib -= first_use;
@@ -351,9 +364,8 @@ memory::Demand demand(const serve::Options &opt, const model::ModelConfig &cfg, 
 class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) : o_(resolve(opt, arch_id)), arch_(arch_id) {
-    const bool flint = arch_id == "flint";
     const serve::VisionPlan vp = serve::vision_plan(o_, cfg, cards_of(o_));
-    ModelOptions mo = model_options(o_, flint);
+    ModelOptions mo = model_options(o_, arch_id);
     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
       lora_vram(o_, arch_id == "llama" ? arch::llama::parse_config(cfg) : Config::parse(cfg), cards_of(o_), mo.prefill_chunk);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
@@ -458,7 +470,9 @@ class Backend final : public serve::Backend {
     else if (m.has_drafter())
       drafter = "MTP drafter (depth " + std::to_string(o_.mtp_depth) + ", draft vocabulary " +
                  std::to_string(m.drafter()->draft_vocab()) + ")";
-    const char *what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)" : "qwen35";
+    const char *what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)"
+                       : arch_ == "muse_glimmer" ? (o_.dense_bytes == 2 ? "muse_glimmer (BF16 weights, qwen35 runtime, step graphs)" : "muse_glimmer (int8 group-32 weights, qwen35 runtime, step graphs)")
+                       : "qwen35";
     std::fprintf(stderr, "server: %s model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s, prefill chunk %d (attention %s, W4 %s), lm_head %s, W4 split %d items; %s\n",
                  what, m.load_seconds(), tp_desc.c_str(), m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), m.prefill_chunk(), o_.prefill_attn.c_str(),
                  o_.prefill_w4.c_str(), head_desc.c_str(), o_.w4_items, drafter.c_str());
@@ -467,7 +481,7 @@ class Backend final : public serve::Backend {
                    lora->base_model().empty() ? "not named" : lora->base_model().c_str(), lora->plan().rank, static_cast<double>(lora->plan().scale),
                    lora->plan().at.size(), static_cast<double>(lora->bytes_per_card()) / 1073741824.0);
     serve::log_rope(m.capacity(), m.config().max_positions, m.yarn_factor(),
-                    arch_ == "flint" ? "its rotary layers attend within a window, its full-attention layers have no rotary" : nullptr, m.rope_tiers() > 1);
+                    m.config().windowed() ? "its rotary layers attend within a window, its full-attention layers have no rotary" : nullptr, m.rope_tiers() > 1);
     if (m.rope_tiers() > 1) {
       std::vector<std::pair<int64_t, double>> tiers;
       for (int i = 0; i < m.rope_tiers(); ++i) tiers.emplace_back(m.rope_tier_limit(i), m.rope_tier_factor(i));
@@ -505,7 +519,7 @@ class Backend final : public serve::Backend {
 }  // namespace
 
 serve::BackendEntry serve_entry() {
-  return {"qwen35", {"qwen35", "llama", "flint"},
+  return {"qwen35", {"qwen35", "llama", "flint", "muse_glimmer"},
           [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view arch_id) -> std::unique_ptr<serve::Backend> {
             return std::make_unique<Backend>(o, cfg, arch_id);
           },

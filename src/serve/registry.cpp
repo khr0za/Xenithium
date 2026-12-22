@@ -18,7 +18,7 @@ namespace xenithium::serve {
 const std::vector<BackendEntry> &backend_registry() {
   static const std::vector<BackendEntry> entries = {
       arch::qwen38::serve_entry(),
-      arch::qwen35::serve_entry(),  // also the llama and flint archs
+      arch::qwen35::serve_entry(),  // also the llama, flint and muse_glimmer archs
       arch::glm53::serve_entry(),
       arch::deepseek4::serve_entry(),
       arch::deepseek41::serve_entry(),

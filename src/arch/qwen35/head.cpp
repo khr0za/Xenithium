@@ -39,7 +39,9 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
   hidden_ = cfg.hidden;
   vpc_ = card_vocab(cfg, C);
   eps_ = static_cast<float>(cfg.rms_eps);
-  plain_ = cfg.flint ? 2 : !cfg.norm_offset ? 1 : 0;  // arch llama: bf16(w x bf16(norm(x))); arch flint: bf16(w x norm(x))
+  plain_ = cfg.flint || cfg.muse ? 2 : !cfg.norm_offset ? 1 : 0;  // arch llama: bf16(w x bf16(norm(x))); arch flint, muse: bf16(w x norm(x))
+  embed_norm_ = cfg.muse;
+  logit_mult_ = cfg.logit_mult, logit_cap_ = cfg.logit_cap;
   const std::string P = cfg.prefix;
   const HeadBytes bytes = bytes_of(cfg, C, int8_copy, rows_);
   cards_.resize(static_cast<size_t>(C));
@@ -120,7 +122,14 @@ void Head::set_ids(const int32_t *ids, int rows) {
 }
 
 void Head::embed(int rows) {
-  for (size_t c = 0; c < cards_.size(); ++c) ev_[c].embed = gather_on(fab_.compute(c), static_cast<int>(c), ids_host_, rows, cards_[c].res);
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    ev_[c].embed = gather_on(fab_.compute(c), static_cast<int>(c), ids_host_, rows, cards_[c].res);
+    ev_[c].embed = embed_norm(fab_.compute(c), rows, cards_[c].res, ev_[c].embed);
+  }
+}
+
+sycl::event Head::embed_norm(sycl::queue &q, int rows, bf16 *x, const sycl::event &gathered) const {
+  return embed_norm_ ? kernels::rms_norm(q, rows, hidden_, x, nullptr, nullptr, nullptr, eps_, x, 3) : gathered;
 }
 
 sycl::event Head::gather(int c, const int32_t *ids, int rows, bf16 *out) { return gather_on(fab_.compute(static_cast<size_t>(c)), c, ids, rows, out); }
@@ -160,6 +169,7 @@ void Head::lm_run(size_t c, int rows, const bf16 *x, float *logits) {
   Events &e = ev_[c];
   if (mode_ == HeadMode::int8 && !lm8_.empty()) e.lm = kernels::dense_gemm(q, rows, x, lm8_[c], logits);
   else e.lm = lm_gemm(q, rows, x, lm_[c], logits);
+  if (logit_cap_ > 0.f) e.lm = kernels::cap_logits(q, rows, vpc_, logits, logit_mult_, logit_cap_);
   e.selmax = e.sel = e.rescore = e.lm;
   if (mode_ != HeadMode::rescore) return;
   Card &k = cards_[c];

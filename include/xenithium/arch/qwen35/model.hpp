@@ -157,6 +157,7 @@ struct ModelOptions {
   // A DFlash 2 block drafter (dflash.hpp) from this directory instead of the MTP layer (mtp is then ignored): a verify
   // carries up to 8 rows of one sequence (the GDN's 8-row log), the drafter reads the target's features. Its matrices
   // int8 per row (1) or bf16 (2); the draft vocabulary is mtp_vocab.
+  int dense_bytes = 1;  // arch muse_glimmer: its Linears as int8 group-32 rows (1) or BF16 (2); the other archs read their checkpoint's int4
   std::string dflash_dir;
   int dflash_dense_bytes = 1;
   bool dflash_profile = false;  // diagnostic: DFlashOptions:profile (stage wall times; waits inside the pass)
@@ -345,13 +346,13 @@ namespace trained_qsa { class Device; }
 [[nodiscard]] std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt);
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
 // The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds).
-[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool windowed);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
 [[nodiscard]] bool loads_mtp(const ModelOptions &opt);
 [[nodiscard]] MtpOptions mtp_options_of(const ModelOptions &opt, bool eight_rows);
 // What Mlp::reserve_rows takes from the model at the load (none: the prefill slices run the decode MLP).
-[[nodiscard]] std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards);
+[[nodiscard]] std::optional<MlpRowsSetup> mlp_rows_setup(const Config &cfg, const ModelOptions &opt, int cards);
 // The k each kernel workspace the load reserves is sized for (the reserve and the memory plan read the same):
 // the W4A8 prefill's activation codes (w4a16_pf_a8_reserve: the widest k a many-row W4 GEMM reads), arch flint's
 // affine row sums (w4a16_pf_aff_reserve: its widest W4 matrix k on a card), the W4A8 decode's codes
@@ -802,7 +803,9 @@ class Model {
 
  private:
   // arch llama / flint: opt_ as arch_options gives it, their W4 GEMMs without W4A8 (model.cpp)
-  void apply_arch_options(bool llama, bool flint);
+  void apply_arch_options();
+  // arch muse_glimmer: a mixer's or MLP's whole output through its own norm, in place, before the residual add
+  void out_norm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *w, sycl::ext::oneapi::bfloat16 *out) const;
   // the decoder norms (kernels::rms_norm plain): 0 = (1 + w), 1 = arch llama's bf16(w x bf16(y)), 2 = arch flint's bf16(w x y)
   int plain_norm() const { return cfg_.flint ? 2 : !cfg_.norm_offset ? 1 : 0; }
   struct DSeg {  // a segment the drafter runs: its slot, the position of its pass-1 row 0, its kept rows
