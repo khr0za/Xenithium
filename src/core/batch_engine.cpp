@@ -4291,9 +4291,9 @@ void BatchEngine::loop() {
           for (const int32_t t : r->prompt)
             if (t < V) ids.push_back(t);
             else if (const int32_t mt = media_lp(t); mt >= 0) ids.push_back(mt);
-          r->sampler = std::make_unique<Sampler>(r->params, ids);
+          r->sampler = std::make_unique<Sampler>(r->params, ids, m_.couples_filtered());
         } else {
-          r->sampler = std::make_unique<Sampler>(r->params, r->prompt);
+          r->sampler = std::make_unique<Sampler>(r->params, r->prompt, m_.couples_filtered());
         }
       }
       if (r->params.constraint) r->constraint = r->params.constraint->start();
