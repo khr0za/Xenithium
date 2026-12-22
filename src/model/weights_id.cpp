@@ -42,7 +42,9 @@ bool read_bytes(std::ifstream &f, std::string &out, uint64_t n) {
 
 std::optional<std::string> weights_id(const std::string &model_dir, std::string &err) {
   std::error_code ec;
-  const fs::path dir(model_dir), config = dir / "config.json";
+  const fs::path dir(model_dir);
+  fs::path config = dir / "config.json";
+  if (!fs::is_regular_file(config, ec) && fs::is_regular_file(dir / "params.json", ec)) config = dir / "params.json";
   util::Sha256 h;
   {
     std::ifstream f(config, std::ios::binary);

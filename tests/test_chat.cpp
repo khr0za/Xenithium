@@ -747,6 +747,74 @@ int main(int argc, char **argv) {
     else check(false, "chat_golden_qwen4.json");
   }
 
+  // Mistral v15 (nemochonk) reasoning + parallel tool-call parser and multi-turn rendering.
+  {
+    auto mf = text::make_chat_format(text::ChatTemplate::mistral_v15);
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"web_search","parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}}}])", tools);
+
+    auto run_parse = [&](const std::string &raw, bool byte_by_byte, bool suppress, std::string &reas, std::string &cont,
+                         std::vector<std::pair<std::string, std::string>> &calls) {
+      reas.clear();
+      cont.clear();
+      calls.clear();
+      auto p = suppress ? mf->parser_no_tool_calls(false) : mf->parser(false, &tools);
+      std::vector<text::Delta> ds;
+      if (byte_by_byte) {
+        for (size_t i = 0; i < raw.size(); ++i) p->feed(std::string_view(raw).substr(i, 1), ds);
+      } else {
+        p->feed(raw, ds);
+      }
+      p->finish(ds);
+      for (const auto &d : ds) {
+        if (d.kind == text::Delta::reasoning) reas += d.text;
+        else if (d.kind == text::Delta::content) cont += d.text;
+        else if (d.kind == text::Delta::tool_start) calls.push_back({d.text, ""});
+        else if (d.kind == text::Delta::tool_args && !calls.empty()) calls.back().second = d.text;
+      }
+    };
+
+    const std::string multi =
+        "[THINK]Need to search.[/THINK]"
+        "[TOOL_CALLS]web_search[ARGS]{\"query\": \"q1\", \"limit\": 6}"
+        "[TOOL_CALLS]web_search[ARGS]{\"query\": \"q2\", \"limit\": 6}";
+    std::string r1, c1, r2, c2;
+    std::vector<std::pair<std::string, std::string>> tc1, tc2;
+    run_parse(multi, false, false, r1, c1, tc1);
+    run_parse(multi, true, false, r2, c2, tc2);
+    check(r1 == "Need to search." && c1.empty() && tc1.size() == 2 && tc1[0].first == "web_search" &&
+              tc1[0].second == "{\"query\": \"q1\", \"limit\": 6}" && tc1[1].second == "{\"query\": \"q2\", \"limit\": 6}",
+          "mistral_v15: parallel [TOOL_CALLS]name[ARGS]json");
+    check(r1 == r2 && c1 == c2 && tc1 == tc2, "mistral_v15: streaming byte-by-byte == whole");
+
+    // With [CALL_ID]
+    run_parse("[TOOL_CALLS]web_search[CALL_ID]abc123[ARGS]{\"query\": \"id_test\", \"limit\": \"5\"}", true, false, r1, c1, tc1);
+    check(tc1.size() == 1 && tc1[0].first == "web_search" && tc1[0].second == "{\"query\": \"id_test\", \"limit\": 5}",
+          "mistral_v15: [CALL_ID] + schema int coercion");
+
+    // Legacy JSON array format
+    run_parse("[TOOL_CALLS][{\"name\": \"web_search\", \"arguments\": {\"query\": \"legacy\"}}]", true, false, r1, c1, tc1);
+    check(tc1.size() == 1 && tc1[0].first == "web_search" && tc1[0].second == "{\"query\": \"legacy\"}",
+          "mistral_v15: legacy JSON array fallback");
+
+    // Suppressed (tool_choice none)
+    run_parse("Hello[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}", true, true, r1, c1, tc1);
+    check(tc1.empty() && c1 == "Hello", "mistral_v15: tool_choice none drops calls");
+
+    // Multi-turn render with assistant tool_calls + tool result
+    json::Value msgs;
+    json::parse(R"([
+      {"role":"user","content":"Search news"},
+      {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"news\"}"}}]},
+      {"role":"tool","tool_call_id":"c1","content":"{\"hits\":[]}"}
+    ])", msgs);
+    std::string rendered, rerr;
+    text::ChatOptions opt;
+    check(mf->render(msgs, &tools, opt, rendered, rerr) &&
+              rendered.find("[TOOL_CALLS]web_search[ARGS]{\"query\":\"news\"}</s>[TOOL_RESULTS]{\"hits\":[]}[/TOOL_RESULTS]") != std::string::npos,
+          "mistral_v15: multi-turn assistant tool_calls + tool result render");
+  }
+
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
               "glm53 %zu render (+ jinja), %zu parser; deepseek41 %zu jinja render, %zu parser; muse_glimmer %zu jinja render, %zu parser; jinja %zu render cases\n",
               render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, glm_render, glm_parser, ds_render, ds_parser,

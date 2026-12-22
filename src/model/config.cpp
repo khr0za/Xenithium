@@ -24,7 +24,8 @@ std::string read_text_file(const std::string &path) {
 ModelConfig ModelConfig::load(const std::string &model_dir) {
   ModelConfig c;
   c.dir_ = std::filesystem::absolute(model_dir).lexically_normal().string();
-  const std::string path = c.dir_ + "/config.json";
+  std::string path = c.dir_ + "/config.json";
+  if (!std::filesystem::exists(path) && std::filesystem::exists(c.dir_ + "/params.json")) path = c.dir_ + "/params.json";
   std::string err;
   if (!json::parse(read_text_file(path), c.root_, &err)) throw std::runtime_error(path + ": " + err);
   if (!c.root_.is_object()) throw std::runtime_error(path + ": not a JSON object");
