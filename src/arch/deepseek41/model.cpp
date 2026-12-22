@@ -648,6 +648,22 @@ size_t Model::Group::setup_wire(Model &model, size_t room) {
   return fold * unit;
 }
 
+void Model::Group::setup_scatter(Model &model, int rows_max, int width) {
+  auto &fab = model.fab_;
+  const size_t words = k::socket_row_scatter_words(rows_max, width);
+  fab.drain();
+  std::array<uint32_t *, kMaxCards> inbox{};
+  for (int c = 0; c < model.nc_; ++c) {
+    inbox[c] = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, &model, c, model.nc_, words * sizeof(uint32_t)));
+    model.cards_[c]->mem.push_back(inbox[c]);  // as setup_wire's: the TP8 IPC handles live until the model unloads
+    k::owner_mail_init(fab.compute(c), inbox[c], words).wait();
+  }
+  for (int c = 0; c < model.nc_; ++c) {
+    scatter[c].card = c % k::kWireCardsMax;
+    for (int r = 0; r < k::kWireCardsMax; ++r) scatter[c].inbox[r] = inbox[c - scatter[c].card + r];
+  }
+}
+
 Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt)
     : Model(loader, parent, dir, opt, false) {}
 

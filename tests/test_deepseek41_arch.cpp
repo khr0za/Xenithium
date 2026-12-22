@@ -211,13 +211,38 @@ void parse_ok() {
       r.free_bytes = r.floor_bytes + d::kMateObMargin + spare_mib * mib;
       return d::mate_ob_layers(c, r);
     };
-    expect(d::mate_ob_slice_bytes(c.hidden, c.o_width() / 8) == 5263360 && layers(live, 860) == 20 && layers(live, 686) == 20 &&
-               layers(live, 306) == 20 && layers(live, 305) == 0 && layers(live, 280) == 0,
-           "mate slices: 20 layers x 3 x 5.02 MiB + the exchange buffers fit in 306 MiB, not in 305 or a drafter load's 280");
+    // One layer is 3 x 5.02 = 15.06 MiB, beside 4.5 MiB of exchange buffers.
+    expect(d::mate_ob_slice_bytes(c.hidden, c.o_width() / 8) == 5263360 && layers(live, 860) == 40 && layers(live, 607) == 40 &&
+               layers(live, 606) == 39 && layers(live, 306) == 20,
+           "mate slices: all 40 layers fit in 607 MiB, 39 in 606 and 20 in 306");
+    expect(layers(live, 305) == 0 && layers(live, 280) == 0 && layers(live, 0) == 0 && layers(live, -900) == 0,
+           "mate slices: none when the 20 layers with full rows do not fit (305 MiB, a drafter load's 280, no room)");
     auto half = live, cold = live, bf = live, tp4 = live;
     half.group_rows = 4096, cold.resident = false, bf.int8_dense = false, tp4.cards = 4;
     expect(layers(half, 999) == 0 && layers(cold, 999) == 0 && layers(bf, 999) == 0 && layers(tp4, 999) == 0 && d::mate_ob_layers(c, live) == 0,
            "mate slices: none for a 4,096-row group, a cold tier, bf16 weights, 4 cards or unknown free VRAM");
+  }
+  {  // the attention gather's calls: every output row once, in order, and no call's partials over an earlier call's
+    auto covers = [](int start, int out, int n, int batch) {
+      int row = out, used = 0;
+      for (const d::RowGather &g : d::plan_row_gather(start, out, n, batch)) {
+        const int end = g.part + 4 * g.own();
+        const bool last = g.row + g.rows == n;
+        if (g.row != row || g.rows < 1 || g.rows > batch || (g.row + g.rows - start) % batch != (last ? (n - start) % batch : 0)) return false;
+        if (g.part < used || g.part > g.row || end < g.row + g.rows || end > (last ? n + 3 : g.row + g.rows)) return false;
+        row += g.rows, used = end;
+      }
+      return row == n;
+    };
+    bool all = true;
+    for (int out = 0; out < 2600; ++out) all &= covers(0, out, 8062, 1024) && covers(out, out, 8062, 1024) && covers(0, out, 2603, 512);
+    expect(all && covers(0, 0, 8192, 1024) && covers(0, 8061, 8062, 1024), "attention gather: the calls cover the output rows of full, trimmed and one-row ranges");
+    const auto full = d::plan_row_gather(0, 0, 8192, 1024), cut = d::plan_row_gather(0, 5649, 8062, 1024);
+    expect(full.size() == 8 && full[5].row == 5120 && full[5].part == 5120 && full[5].own() == 256 && cut.size() == 3 && cut[0].row == 5649 &&
+               cut[0].rows == 495 && cut[0].part == 5648 && cut[0].own() == 124 && cut[2].row == 7168 && cut[2].rows == 894 && cut[2].part == 7168,
+           "attention gather: 8 calls of 1,024 rows, and a first call of 495 rows that starts its partials one row early");
+    expect(d::plan_row_gather(0, 1, 2048, 1024).size() == 2 && d::plan_row_gather(0, 1, 2048, 1022).empty() && d::plan_row_gather(0, 64, 64, 32).empty(),
+           "attention gather: no calls when the partials would overlap (a batch of 1,022 rows) or when there is no output");
   }
   const auto arch = m::open_arch(mc);
   expect(arch->id() == "deepseek41" && arch->describe().find("48 rows of 256") != std::string::npos, "registry: model_type deepseek41 opens arch deepseek41");

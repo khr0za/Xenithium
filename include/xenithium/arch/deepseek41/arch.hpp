@@ -125,8 +125,10 @@ int64_t slot_state_bytes(const Config &c, int64_t context);
 
 // The socket mates' attn_output_b slices on a card (CsaSet::copy_mate_ob). A TP8 prompt group can then run its socket's
 // four slices on its own quarter of the rows, so the socket exchanges bf16 attn_output_a rows (1,024 values per token and
-// card) in place of fp32 partial sums. Only the layers that run all rows of a group (0-19) get the copies.
-inline constexpr int kMateObLayers = 20;
+// card) in place of fp32 partial sums. The first layers get the copies: layers 0-19 run all rows of a group, and the later
+// ones only the rows that the prompt's last token needs. A load with no room for the first 20 (16 slots with a drafter)
+// keeps its VRAM.
+inline constexpr int kMateObMinLayers = 20;
 inline constexpr int kMateObRowsOver = 4096;                 // a group of no more rows has no pipelined halves
 inline constexpr int64_t kMateObMargin = int64_t{64} << 20;  // stays free above the floor, as with the prompt group
 // One int8 slice of n rows and k columns: the codes, then the fp32 row scales, each on whole 4 KiB pages.
@@ -142,8 +144,8 @@ struct MateObRoom {
   int64_t floor_bytes = 0;      // what the load must leave free
   int64_t exchange_bytes = 0;   // the row exchange's own buffers per card
 };
-// The layers to copy: kMateObLayers, or 0 when the group is not a resident TP8 one of more than kMateObRowsOver rows or
-// the copies do not fit.
+// The layers to copy: 0 .. N - 1 for the most layers that fit above the floor and the margin. 0 when fewer than
+// kMateObMinLayers fit or the group is not a resident TP8 one of more than kMateObRowsOver rows.
 int mate_ob_layers(const Config &c, const MateObRoom &room);
 
 // GGUF tensor name of block `layer`: "blk.<layer>.<rest>".

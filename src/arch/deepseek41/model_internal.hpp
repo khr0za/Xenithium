@@ -91,6 +91,11 @@ struct Model::Group {
   int fold = 1;
   kernels::PairWire wide[kMaxCards];
   size_t setup_wire(Model &model, size_t room);
+  // The BF16 attention gather's inboxes (kernels::socket_row_scatter), TP8 only: calls of up to rows_max rows of `width`
+  // values. For the load only: one thread, idle queues.
+  kernels::OwnerMail scatter[kMaxCards];
+  int scatter_slot = 0;  // the parity of the next scatter
+  void setup_scatter(Model &model, int rows_max, int width);
   struct PerCard {
     sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
     sycl::ext::oneapi::bfloat16 *eng = nullptr;  // [table layer][rows + kStepRows32][6144]

@@ -1653,7 +1653,7 @@ static void test_attn_gather(const xenithium::l0::Loader &loader) {
 
   int mail_parity = 0;
   std::vector<uint16_t> want(kOutElems), got(kOutElems), own_src(static_cast<size_t>(kCap) * kO);
-  for (const int rows : {1024, 4096, 993})
+  for (const int rows : {1024, 4096, 993, 897, 120, 1})  // a prompt's first and last CSA batches can have any row count
     for (const int first : {0, 1}) {  // the parity of the gather's sums
       std::printf("[RUN] BF16 attention gather, %d rows, parity %d\n", rows, first);
       for (int c = 0; c < kC; ++c)

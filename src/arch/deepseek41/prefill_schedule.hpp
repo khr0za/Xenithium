@@ -1,6 +1,7 @@
 // Xenithium · DeepSeek 4.1 prompt submission on in-order per-card queues.
 #pragma once
 
+#include <algorithm>
 #include <exception>
 #include <thread>
 #include <vector>
@@ -48,6 +49,34 @@ struct PromptSum {
     return rem < (hi - lo) ? rem : (hi - lo);
   }
 };
+
+// One call of the BF16 attention gather (wire.hpp socket_row_scatter .. pair_reduce_row_owner), in group rows. The card
+// of rank r in its socket owns rows [row + r own, row + (r + 1) own), and its four fp32 partials [4][own][hidden] start
+// at row `part` of the partial buffer.
+struct RowGather {
+  int row, rows, part;
+  static constexpr int kRanks = 4;  // cards per socket
+  int own() const { return (rows + kRanks - 1) / kRanks; }
+};
+
+// The calls for output rows [out, n) of a layer whose CSA batches of up to `batch` rows start at row `start`: one call
+// for each batch with output. The four partials need 4 own() rows, up to 3 more than the call has. A call before another
+// one takes them below its first row, and the last call takes them past row n. Empty when a call would then overwrite
+// rows that an earlier call still needs, or rows below 0: the layer keeps the standard sum.
+inline std::vector<RowGather> plan_row_gather(int start, int out, int n, int batch) {
+  std::vector<RowGather> calls;
+  int used = 0;  // the end of the earlier calls' partials
+  for (int b = start; batch > 0 && b < n; b += batch) {
+    const int lo = std::max(b, out), hi = std::min(b + batch, n);
+    if (lo >= hi) continue;
+    RowGather g{lo, hi - lo, lo};
+    if (hi < n) g.part -= RowGather::kRanks * g.own() - g.rows;
+    if (g.part < used) return {};
+    used = g.part + RowGather::kRanks * g.own();
+    calls.push_back(g);
+  }
+  return calls;
+}
 
 // Wire slots advance once per chunk. Each queue must see the same slot sequence,
 // including an odd tail and the transition from attention to the MoE sum.

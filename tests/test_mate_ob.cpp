@@ -2,8 +2,9 @@
 // (int8, [5120][1024]) on a quarter of the rows in place of its own slice on all rows. That is lossless only if pf_dense
 // (W8A8, one activation scale per row and 128-k group) gives a row the same fp32 bits in both calls, so every word is
 // compared here, before any sum or rounding.
-//   card 0:    1,024 rows vs 4 x 256, 128 vs 4 x 32 (the direct body), 500 vs 4 x 125, for four slices
-//   8 cards:   CsaSet::copy_mate_ob's bytes, then each card's quarter with the copies vs the owners' full calls
+//   card 0:    1,024 rows vs 4 x 256, 128 vs 4 x 32 (the direct body), 500 vs 4 x 125, 36 vs 4 x 9 and 4 vs 4 x 1, for
+//              four slices
+//   8 cards:   CsaSet::copy_mate_ob's bytes on the first 2 of 3 layers (it copies as many as fit), then each card's quarter with the copies vs the owners' full calls
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -150,7 +151,7 @@ void row_split(Card &card) {
   for (int r = 0; r < kRanks; ++r) {
     const k::DenseWeights w = card.upload(make_slice(4100u + static_cast<unsigned>(r)));
     const std::vector<bf16> x = make_rows(4200u + static_cast<unsigned>(r));
-    for (const int rows : {1024, 128, 500}) {
+    for (const int rows : {1024, 128, 500, 36, 4}) {
       const int part = rows / 4;
       const auto full = card.run(w, x, 0, rows, kPoisonFull);
       size_t bad = 0;
@@ -167,7 +168,7 @@ void row_split(Card &card) {
 }
 
 void mate_copies(xenithium::Fabric &fab, std::vector<std::unique_ptr<Card>> &cards) {
-  constexpr size_t L = 2;
+  constexpr size_t L = 2, kSetLayers = 3;
   std::vector<void *> mem;
   const ds::SetAlloc alloc = [&](int c, size_t bytes) {
     mem.push_back(fab.alloc(static_cast<size_t>(c), bytes));
@@ -175,14 +176,17 @@ void mate_copies(xenithium::Fabric &fab, std::vector<std::unique_ptr<Card>> &car
   };
   ds::CsaSet set;
   set.cards = static_cast<int>(cards.size());
-  set.w.assign(cards.size(), std::vector<k::CsaWeights>(L));
+  set.w.assign(cards.size(), std::vector<k::CsaWeights>(kSetLayers));
   std::vector<std::vector<HostSlice>> slices(cards.size());
   for (size_t c = 0; c < cards.size(); ++c)
-    for (size_t l = 0; l < L; ++l) {
+    for (size_t l = 0; l < kSetLayers; ++l) {
       slices[c].push_back(make_slice(static_cast<unsigned>(5000 + 10 * c + l)));
       set.w[c][l].ob = cards[c]->upload(slices[c][l]);
     }
   set.copy_mate_ob(fab, static_cast<int>(L), alloc);
+  bool prefix = set.mate_ob.size() == cards.size();
+  for (const auto &card : set.mate_ob) prefix &= card.size() == L;
+  expect(prefix, "8 cards: slices for layers 0 and 1 of 3, none for layer 2");
 
   std::vector<std::vector<bf16>> x;
   for (size_t c = 0; c < cards.size(); ++c) x.push_back(make_rows(static_cast<unsigned>(6000 + c)));
