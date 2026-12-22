@@ -45,18 +45,21 @@ namespace moe_mhc {
 namespace esimd = sycl::ext::intel::esimd;
 using bf16 = moe_bf16;
 
-// Keep the producer, consumer and SLM snapshot on the same wire limit.
+// Keep the producer, consumer and SLM snapshot on the same wire limit. This file is valid for a limit of 32 or 64 rows.
 inline constexpr int kDecodeRows = hop3::kWideRsMaxTokens;
-static_assert(kDecodeRows <= kStepRows32 && kDecodeRows <= kPairRows);
-
-inline bool striped_oct(const WireQuad &quad, int rows, int n) {
-  return quad.cards == kWireOctMax && quad.dma.on() && n == 5120 && rows >= 2 &&
-         rows <= kDecodeRows && quad.dma.n_max == n && hop3::policy().rs &&
-         (!quad.dma.token_width || quad.dma.token_width == n) && !quad.dma.live_tokens;
-}
+static_assert(kDecodeRows <= kStepRows64 && kDecodeRows <= kPairRows);
 
 inline hop3::Plan decode_plan(int rows, int n, int parity) {
   return {rows, n, n, parity & 1, hop3::policy().format(rows), n, true, rows};
+}
+
+// The scatter launches one waiting item per row and stripe. split_rs: more than kQuadSplitItems of them (above 51 rows
+// at H=5120), where cards can wait for tiles that are not resident. The model's gate has the same limit.
+inline bool striped_oct(const WireQuad &quad, int rows, int n) {
+  return quad.cards == kWireOctMax && quad.dma.on() && n == 5120 && rows >= 2 &&
+         rows <= kDecodeRows && quad.dma.n_max == n && hop3::policy().rs &&
+         (!quad.dma.token_width || quad.dma.token_width == n) && !quad.dma.live_tokens &&
+         !decode_plan(rows, n, 0).split_rs();
 }
 
 // The same functors and FP32 combine input as oct_intra_quad. Leave
@@ -172,9 +175,9 @@ sycl::event finish(sycl::queue &q, const hop3::Plan &plan, const PairWire &pw, c
   constexpr int kQuadStripes = 5120 / mail::kMailMsgWords;
   constexpr int kOctStripes = kQuadStripes / kWireCardsMax;
   constexpr int kQuadBatch = kSub * kQuadStripes;
-  // TP4 repeats the same 320 items up to four times. TP8 needs at most
-  // 320 items in one pass. Both stay within the single-pass mailbox limit.
-  static_assert(kDecodeRows * kOctStripes <= kQuadBatch && kQuadBatch <= kKc * WG);
+  // The same 320 items repeat until every row is done: one pass per 8 rows on TP4, one per 32 rows on TP8.
+  // Each pass stays within the single-pass mailbox limit.
+  static_assert(kQuadBatch % kOctStripes == 0 && kQuadBatch <= kKc * WG);
   static_assert(kQuadBatch <= mail::kQuadSplitItems);
   constexpr size_t kRowPartStride = 40 * kNP;
   constexpr size_t kRowSsOff = kKc * kNP;
@@ -192,9 +195,9 @@ sycl::event finish(sycl::queue &q, const hop3::Plan &plan, const PairWire &pw, c
   constexpr uint32_t kSlmPrevPre = kSlmWorkBytes;
   constexpr uint32_t kSlmSsRow = kSlmPrevPre + kDecodeRows * kS * sizeof(float);
   constexpr uint32_t kSlmFlag = kSlmSsRow + 256u;
-  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;  // 21,056 B at R=16, 21,312 B at R=32
+  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;  // 21,312 B for 32 rows, 21,824 B for 64 rows
   static_assert(kSub * kQtr * sizeof(float) <= 256 && kDecodeRows * sizeof(float) <= 256);
-  static_assert(kSlmTotal <= 21312 && kRowSsOff + kKc <= kRowPartStride);
+  static_assert(kSlmTotal <= 21824 && kRowSsOff + kKc <= kRowPartStride);
 
   constexpr auto kPubPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                               esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<4>};
@@ -220,11 +223,13 @@ sycl::event finish(sycl::queue &q, const hop3::Plan &plan, const PairWire &pw, c
             }
             esimd::barrier();
             if (!esimd::slm_scalar_load<uint32_t>(kSlmFlag)) return;
-            if (item < rows * kOctStripes) {
-              const size_t at = static_cast<size_t>(item) * 128;
-              const auto lo = decode<Packed>(plan, card < 4 ? input : remote, item / kOctStripes, at, zero);
-              const auto hi = decode<Packed>(plan, card < 4 ? remote : input, item / kOctStripes, at, zero);
-              hop3::gather(plan, qp, at, esimd::simd<bf16, 128>(lo + hi), cycles, error, block);
+            if (item < kQuadBatch) {
+              for (int tile = item; tile < rows * kOctStripes; tile += kQuadBatch) {
+                const size_t at = static_cast<size_t>(tile) * 128;
+                const auto lo = decode<Packed>(plan, card < 4 ? input : remote, tile / kOctStripes, at, zero);
+                const auto hi = decode<Packed>(plan, card < 4 ? remote : input, tile / kOctStripes, at, zero);
+                hop3::gather(plan, qp, at, esimd::simd<bf16, 128>(lo + hi), cycles, error, block);
+              }
             }
           } else {
             // At most 320 simultaneous stripes. R=1 uses FP32 hop 1,
