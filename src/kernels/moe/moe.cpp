@@ -4272,8 +4272,8 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
   // most experts serve one or two rows. They use the same sparse decode.
   constexpr bool sparse = FUSE_SWIGLU && iqk::kStreamIq<DEC>;
   constexpr int R_ONE = GU ? 8 : (NB == 2 ? 4 : 2);
-  constexpr int LK = iqk::iq_lookup_mode<DEC, GU>(), SG = 2;
-  constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
+  constexpr int LK = iqk::iq_grouped_lookup_mode<DEC, GU>(), SG = 2;
+  constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
   constexpr int kRed = GU ? (PAIRED ? 40 : 2 * kIqSMax) * kMaxMr * 16 * static_cast<int>(sizeof(float)) : 0;
   // One cooperative K32 load supplies 512 columns of sparse down.
   // Each item keeps the same 16 output columns and reduction order.
@@ -4327,7 +4327,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
         const int task_groups = adapt ? (tiles_per_task == 5 ? 2 : tiles_per_task == 2 ? 5 : 10) : fixed_groups;
         const int total_tasks = wide_pass_bound(active_slots, a.pairs) * task_groups;
         // hot_n is produced on the device, including during graph replay.
-        // Discard excess groups before staging the IQ3 lookup table.
+        // Discard excess groups before staging the lookup table.
         if (total_tasks <= 0 || (direct && wg_id >= total_tasks)) return;
         // Without spare tasks in the bound, no expert has a second pass.
         const bool more = total_tasks > active_slots * task_groups;
@@ -4339,7 +4339,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
         }
         // Sparse down uses the K32 prologue's barrier for the LUT too.
         // The codes and scales begin at kTab, clear of the lookup table.
-        if constexpr (LK == 3) iqk::iq_slm_table<DEC, GU || !sparse>(lid, items);
+        if constexpr (LK >= 3) iqk::iq_slm_table<DEC, GU || !sparse>(lid, items);
         iqk::IqCtx ctx = iqk::iq_ctx<DEC::kIL>();
 
         for (int iter = 0; !direct || iter == 0; ++iter) {

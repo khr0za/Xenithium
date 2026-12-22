@@ -962,6 +962,16 @@ inline constexpr int iq_lookup_mode() {
   return GU && DEC::kTableBytes ? 3 : 1;
 }
 
+// The grouped 9- to 64-row kernels also keep the IQ2 grids of gate/up in SLM
+// (2, 4 and 8 KB). A lookup reads 16 random entries. From global memory that
+// is up to 16 cache lines of L1 for 128 bytes, and it limits the gate at one
+// row per expert: IQ3_XXS reads 1.2 to 1.5 times the bytes in less time.
+template <typename DEC, bool GU>
+inline constexpr int iq_grouped_lookup_mode() {
+  constexpr int mode = iq_lookup_mode<DEC, GU>();
+  return GU && mode == 2 ? 4 : mode;
+}
+
 // The directory entry of a packed tile, read once for all of its groups.
 // The blocks of one tile always share a panel. Native tiles have none.
 template <typename DEC>
