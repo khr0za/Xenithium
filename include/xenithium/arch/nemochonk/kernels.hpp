@@ -69,6 +69,9 @@ sycl::event residual_add_bf16(sycl::queue &q, size_t n, const bf16 *x, const bf1
 // Gather selected rows: dst[i, :] = src[src_rows[i], :] for i in 0..n_rows-1.
 sycl::event gather_rows_bf16(sycl::queue &q, int n_rows, int dim, const bf16 *src, const int32_t *src_rows, bf16 *dst);
 
+// dst[r, :] = src[r, col0 .. col0 + cols), packed.
+sycl::event take_columns_bf16(sycl::queue &q, int rows, int dim, int col0, int cols, const bf16 *src, bf16 *dst);
+
 // Float32 -> BF16 cast
 sycl::event f32_to_bf16(sycl::queue &q, size_t n, const float *in, bf16 *out);
 
@@ -93,10 +96,13 @@ sycl::event gdp_conv1d_silu_verify(sycl::queue &q, int n_segs, int seg_rows, int
                                    const int32_t *seg_slots, const float *qkv_in, const bf16 *conv_w,
                                    const bf16 *conv_state_all, bf16 *conv_snap_all, bf16 *qkv_out);
 
+// Columns of the decay + beta projection's output: whole 16-column GEMM tiles (12 heads: 48; 6 heads: 24 -> 32).
+constexpr int decay_beta_cols(int heads, int n_hh) { return (heads * (1 + n_hh) + 15) / 16 * 16; }
+
 // Householder-3 Gated DeltaProduct recurrence:
 // qkv_silu: [rows, q_ch + k_ch + v_ch] bf16 where
 //   q_ch = local_heads * 128, k_ch = local_heads * 3 * 128, v_ch = local_heads * 3 * 64.
-// decay_beta: [rows, local_heads + local_heads * 3] fp32 (decay[0..local_heads), beta[local_heads..)).
+// decay_beta: [rows, decay_beta_cols] fp32 (decay[0..local_heads), beta[local_heads..local_heads * 4), the rest unused).
 // a_log, dt_bias: [local_heads] fp32.
 // ssm_state_slot: [local_heads, 64, 128] fp32 (updated in place).
 // out: [rows, local_heads * 64] bf16.
@@ -226,7 +232,7 @@ sycl::event dsa_mqa_i8_prefill(sycl::queue &q, int rows, int local_q_heads, int 
                                const int32_t *topk_pos, int topk, bf16 *out,
                                const AttnRowsScratch *scratch = nullptr);
 
-// Staged INT8 decode uses one aligned row per selected key, shared by all eight heads.
+// Staged INT8 decode uses one aligned row per selected key, shared by the card's heads (at most eight).
 struct alignas(64) MqaRow {
   float dot[8], key_scale, value_scale;
   alignas(64) int8_t value[256];

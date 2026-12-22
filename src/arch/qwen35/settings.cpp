@@ -219,6 +219,7 @@ st::Profile runtime_profile(const RuntimeShape &shape) {
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.rules = shared_rules(shape);
   for (const st::Rule &r : backend_rules()) p.rules.push_back(r);
+  p.narrow = {{.key = "XEN_TP", .without = {"4"}, .why = "this arch runs on one or two cards"}};
   return p;
 }
 
@@ -244,7 +245,8 @@ st::Profile settings_profile(const model::ModelConfig *) {
            C::two_stage_head, C::lm_head_formats, C::block_drafter, C::drafter_switch, C::two_drafters, C::draft_trees, C::draft_scheduling,
            C::onednn_prefill, C::vision, C::kv_lend, C::dense_step, C::gqa_prefill, C::adapters, C::yarn};
   p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE", "XEN_DENSE_BYTES", "XEN_TP_SPLIT"};
-  p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = 16}, {.key = "XEN_DRAFTER_MTP_FROM", .lo = 0, .hi = 16}};
+  p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});
+  p.narrow.push_back({.key = "XEN_DRAFTER_MTP_FROM", .lo = 0, .hi = 16});
   std::vector<st::Rule> rules = dense27_rules();
   rules.insert(rules.end(), p.rules.begin(), p.rules.end());
   p.rules = std::move(rules);

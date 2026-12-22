@@ -451,6 +451,12 @@ sycl::event gather_rows_bf16(sycl::queue &q, int n_rows, int dim, const bf16 *sr
   });
 }
 
+sycl::event take_columns_bf16(sycl::queue &q, int rows, int dim, int col0, int cols, const bf16 *src, bf16 *dst) {
+  return q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(cols)), [=](sycl::id<2> idx) {
+    dst[idx[0] * cols + idx[1]] = src[idx[0] * dim + col0 + idx[1]];
+  });
+}
+
 sycl::event f32_to_bf16(sycl::queue &q, size_t n, const float *in, bf16 *out) {
   return q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
     out[idx[0]] = static_cast<bf16>(in[idx[0]]);
@@ -571,7 +577,7 @@ sycl::event gdp_conv1d_silu_verify(sycl::queue &q, int n_segs, int seg_rows, int
 sycl::event gdp_recurrence_coef(sycl::queue &q, int rows, int heads, int n_hh, int v_dim, const bf16 *qkv, const float *decay_beta,
                                 const float *a_log, const float *dt_bias, float *coef) {
   constexpr int K = 128, kSg = 16;
-  const int total = heads * (K + n_hh * (K + v_dim)), db_stride = heads * (1 + n_hh);
+  const int total = heads * (K + n_hh * (K + v_dim)), db_stride = decay_beta_cols(heads, n_hh);
   const float q_scale = 1.0f / std::sqrt(static_cast<float>(K));
   return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * heads * kSg, kSg),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
@@ -609,7 +615,7 @@ sycl::event gdp_recurrence_prefill(sycl::queue &q, int rows, int local_heads, in
   const int k_ch = local_heads * n_hh * k_dim;
   const int v_ch = local_heads * n_hh * v_dim;
   const int total_ch = q_ch + k_ch + v_ch;
-  const int db_stride = local_heads * (1 + n_hh);
+  const int db_stride = decay_beta_cols(local_heads, n_hh);
   const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_dim));
 
   if (coef && k_dim == 128 && n_hh == 3 && (v_dim % 4) == 0) {
@@ -696,7 +702,7 @@ sycl::event gdp_recurrence_decode(sycl::queue &q, int batch, int local_heads, in
   const int k_ch = local_heads * n_hh * k_dim;
   const int v_ch = local_heads * n_hh * v_dim;
   const int total_ch = q_ch + k_ch + v_ch;
-  const int db_stride = local_heads * (1 + n_hh);
+  const int db_stride = decay_beta_cols(local_heads, n_hh);
   const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_dim));
   const size_t slot_state_elems = static_cast<size_t>(local_heads) * v_dim * k_dim;
 
@@ -854,7 +860,7 @@ sycl::event gdp_recurrence_verify(sycl::queue &q, int n_segs, int seg_rows, int 
   const int k_ch = local_heads * n_hh * k_dim;
   const int v_ch = local_heads * n_hh * v_dim;
   const int total_ch = q_ch + k_ch + v_ch;
-  const int db_stride = local_heads * (1 + n_hh);
+  const int db_stride = decay_beta_cols(local_heads, n_hh);
   const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_dim));
   const size_t slot_state_elems = static_cast<size_t>(local_heads) * v_dim * k_dim;
 
@@ -1921,8 +1927,8 @@ sycl::event dsa_mqa_i8_prefill(sycl::queue &q, int rows, int local_q_heads, int 
                                const int8_t *k_cache_slot, const float *k_scale_slot,
                                const int8_t *v_cache_slot, const float *v_scale_slot,
                                const int32_t *topk_pos, int topk, bf16 *out, const AttnRowsScratch *scratch) {
-  if (scratch && rows >= kAttnMinRows && local_q_heads == 8 && head_dim == 256 && topk == 2048)
-    return dsa_attn_rows(q, rows, pos0, q_f32, q_stride, k_cache_slot, k_scale_slot, v_cache_slot, v_scale_slot, topk_pos, *scratch, out,
+  if (scratch && rows >= kAttnMinRows && (local_q_heads == 8 || local_q_heads == 4) && head_dim == 256 && topk == 2048)
+    return dsa_attn_rows(q, rows, local_q_heads, pos0, q_f32, q_stride, k_cache_slot, k_scale_slot, v_cache_slot, v_scale_slot, topk_pos, *scratch, out,
                          [](const sycl::queue &on, const sycl::event &ev) { note(on, Stage::attention, ev); });
   return dsa_mqa_prefill_impl<true>(q, rows, local_q_heads, head_dim, pos0, q_f32, q_stride,
                                     k_cache_slot, k_scale_slot, v_cache_slot, v_scale_slot, topk_pos, topk, out);
@@ -1934,10 +1940,11 @@ sycl::event dsa_mqa_i8_decode(sycl::queue &q, int batch, int local_q_heads, int 
                               const int8_t *k_cache_all, const float *k_scale_all,
                               const int8_t *v_cache_all, const float *v_scale_all,
                               const int32_t *topk_pos, int topk, bf16 *out, MqaRow *work) {
-  if (work && topk_pos && batch <= kMqaBatch && local_q_heads == 8 && head_dim == 256 && topk == 2048) {
-    // A workgroup owns one selected position. Compute all eight dot products
+  if (work && topk_pos && batch <= kMqaBatch && local_q_heads <= 8 && head_dim == 256 && topk == 2048) {
+    // A workgroup owns one selected position: a sub-group per head. Compute the dot products
     // in parallel, gather V once and leave the serial softmax a compact scan.
-    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(batch) * topk * 128, 128),
+    const size_t wg = static_cast<size_t>(local_q_heads) * 16;
+    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(batch) * topk * wg, wg),
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
       const int r = it.get_group(0);
       const int hd = it.get_local_id(0) / 16, lane = it.get_local_id(0) % 16;

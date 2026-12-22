@@ -167,17 +167,18 @@ moves them into the model's file.
 A model that runs on more than one card count keeps each setup's settings in its own file beside the model's:
 `<id>.tp<N>.env`, where N is the setup's card count. Presets: `qwen38-w4a16-intel.tp1.env` / `.tp2.env` / `.tp4.env`,
 `qwen38-flash-next.tp1.env` / `.tp2.env` / `.tp4.env`, `qwen38-27b-intel.tp1.env` / `.tp2.env`, `qwen38-27b.tp1.env`, `swift15-27b-int4-baked-qsa.tp2.env`,
-`qwen4-35b-a3b.tp1.env` / `.tp2.env`, `qwen4-35b-a3b-fp8.tp2.env`, `flint-int4.tp1.env` and `nanbeige43-33b.tp1.env` in
-`models/presets/`.
+`qwen4-35b-a3b.tp1.env` / `.tp2.env`, `qwen4-35b-a3b-fp8.tp2.env`, `flint-int4.tp1.env`, `nanbeige43-33b.tp1.env` and
+`nemochonk-nano-95b-a7b.tp4.env` in `models/presets/`.
 
 The presets' slots and prefill chunk: 16 slots on two and four cards (8 on Flint and Nanbeige, their most), 4 on one
 card; prefill chunks of 4,096 tokens on Qwen3.8-Flash-Next and Flint, 2,048 on Qwen3.8-27B and Nanbeige. On one card,
 where the model leaves less room for the KV, Qwen3.8-27B's presets take a 131,072-token max context and Nanbeige's
-114,688 (one request of 262,144 does not fit beside it on a B70). As for the
+114,688 (one request of 262,144 does not fit beside it on a B70). NemoChonk Nano: 4 slots of 131,072 tokens on two
+cards, 8 of 262,144 on four, chunks of 4,096. As for the
 model's file, your own `models/<id>.tp<N>.env` replaces the preset of the same name and is the only one written.
 
-- The setup key picks the file: `XEN_Q38_TP` for qwen38, `XEN_TP` for qwen35 / llama / flint. Its value comes from the
-  environment, then the settings file, then the model's file, else `2`.
+- The setup key picks the file: `XEN_Q38_TP` for qwen38, `XEN_TP` for qwen35 / llama / flint / nemochonk. Its value
+  comes from the environment, then the settings file, then the model's file, else `2`.
 - The model's file holds what all setups share: the "Model & network" settings (`XEN_MODEL`, `XEN_SERVED_NAME`,
   `XEN_HOST`, `XEN_PORT`, ...) and the setup key itself, the setup to start.
 - The setup's file holds everything else for that card count (slots, KV pool, drafter, CPU path, prefill chunk, ...).
@@ -213,7 +214,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_MEDIA_TIMEOUT` | `30` | `--media-timeout` | Seconds all of a request's downloads may take together: connect, redirects and bodies. A slower link gets HTTP 400.<br><br>Note: a request's downloads also share one size cap of 256 MiB. |
 | `XEN_SLOTS` | `4` | `--slots` | How many requests are decoded at the same time. More requests wait in the queue.<br><br>Gives: + tokens per second in all when several requests run at once.<br>Takes: - speed of each single stream (the streams share every step).<br>KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool grows with the slots, up to 4 contexts.<br><br>Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card. |
 | `XEN_CONTEXT` | `262144` | `--context` | The longest conversation ONE request may reach, prompt plus answer. It is the API's `max_model_len`.<br><br>A limit, not a reservation: all slots share the KV pool, and a request takes KV only as it grows.<br><br>Past the trained length (262,144 on qwen35 / qwen38, 524,288 on Nanbeige) the engine turns on YaRN by itself, with the smallest factor that reaches the limit: 524,288 on a 262,144 model = factor 2.00.<br>&bull; qwen35, qwen38 and Nanbeige: each request gets its own factor (`XEN_YARN_TIERS`), so short requests keep the trained numerics.<br>&bull; flint needs no YaRN.<br><br>Limits: up to 1,048,576 tokens. The load refuses a limit whose KV for one request does not fit the cards, and names the largest that does. |
-| `XEN_TP` | `2` | `--tp` | How many cards the model runs on.<br><br>`2`  both cards; the cards exchange sums every layer<br>`1`  one card (`XEN_CARD`); the other stays free for a second server<br><br>Gives (2): + decode speed, + prompt reading speed, + KV pool.<br>Takes (2): - both cards.<br>KV context: with one card the whole model sits on it, so far fewer KV tokens fit. |
+| `XEN_TP` | `2` | `--tp` | How many cards the model runs on.<br><br>`2`  two cards; they exchange sums every layer<br>`4`  cards 0-3 (nemochonk only)<br>`1`  one card (`XEN_CARD`); the other stays free for a second server<br><br>Gives (2): + decode speed, + prompt reading speed, + KV pool.<br>Takes (2): - both cards.<br>KV context: with one card the whole model sits on it, so far fewer KV tokens fit. |
 | `XEN_CARD` | `0` | `--card` | With one card (`XEN_TP` 1): which card the server runs on, 0 or 1.<br><br>Tip: two servers on different cards and ports serve two copies of the model.<br>Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it. |
 | `XEN_EMU_CARD` | `off` | `--emu-card` | Runs as another card on these B70s, for testing without it.<br><br>`off`  the real cards<br>`b70`  Arc Pro B70: 32 Xe cores, 32 GB (a B70 as itself, for a list)<br>`b65`  Arc Pro B65: 20 Xe cores, 32 GB<br>`b60`  Arc Pro B60: 20 Xe cores, 24 GB<br>`b50`  Arc Pro B50: 16 Xe cores, 16 GB<br>`off,b60`  one value per card, in the order of the load log's `card N:` lines: card 0 as it is, card 1 as a B60 (a pair of unlike cards). A card past the list's end runs as it is.<br><br>What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.<br>What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation.<br>Note: unlike cards all run the launch shapes of the smallest, and each holds what the one with the least memory can. |
 | `XEN_LAUNCH_PROFILE` | `auto` | `--launch-profile` | The kernels' launch shapes for another card's Xe cores, on this card's memory (for testing).<br><br>`auto`  from the card (or the `XEN_EMU_CARD` card)<br>`b70`  32 Xe cores<br>`b65`  20 Xe cores<br>`b60`  20 Xe cores<br>`b50`  16 Xe cores<br><br>Unlike `XEN_EMU_CARD` it hides no memory, so a model that needs a B70's memory runs with a smaller card's shapes. A card with more cores than the card runs with is refused. The load log's `profile:` line names what was chosen. |

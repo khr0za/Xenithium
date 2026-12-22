@@ -25,7 +25,7 @@ settings::Profile settings_profile(const model::ModelConfig *cfg) {
   p.reads = {"XEN_TP", "XEN_GRAPHS", "XEN_WIRE", "XEN_GDN_W4", "XEN_LM_HEAD", "XEN_HOT"};
   // Values the runtime has no path for are refused, never replaced by one it has.
   p.narrow = {
-      {.key = "XEN_TP", .without = {"1", "4"}, .why = "nemochonk runs on two cards only (TP2)"},
+      {.key = "XEN_TP", .without = {"1"}, .why = "nemochonk runs on two or four cards"},
       {.key = "XEN_SLOTS", .lo = 1, .hi = kMaxSlots},
       {.key = "XEN_PREFILL_CHUNK", .hi = kMaxPrefillChunk, .multiple_of = 16, .why = "a multiple of 16 for nemochonk, at most 4,096"},
       {.key = "XEN_MTP_DEPTH", .without = {"4", "5", "6"}, .why = "1-3 for nemochonk"},

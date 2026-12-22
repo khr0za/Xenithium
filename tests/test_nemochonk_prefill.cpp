@@ -1,5 +1,5 @@
 // NemoChonk's prompt kernels (prefill_kernels.hpp) against the kernels decode and small prompts run: the same inputs,
-// the sums in another order, so equal to rounding. Real shapes of one TP2 card.
+// the sums in another order, so equal to rounding. Real shapes of one card of two and of four.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -62,10 +62,10 @@ void near(const char *what, int rows, const T *want, const T *got, size_t n, dou
   std::printf("%s %s, %d rows: relative rms %.2e (limit %.0e)\n", ok ? "PASS" : "FAIL", what, rows, rel, limit);
 }
 
-void recurrence(int rows) {
-  const int heads = 12, v = 64, width = heads * (128 + 3 * 128 + 3 * v);
+void recurrence(int rows, int heads) {
+  const int v = 64, width = heads * (128 + 3 * 128 + 3 * v);
   auto *qkv = make<bf16>(static_cast<size_t>(rows) * width, [] { return bf16(normal(rng)); });
-  auto *decay = make<float>(static_cast<size_t>(rows) * heads * 4, [] { return normal(rng); });
+  auto *decay = make<float>(static_cast<size_t>(rows) * decay_beta_cols(heads, 3), [] { return normal(rng); });
   auto *a_log = make<float>(heads, [] { return normal(rng) - 3.0f; }), *dt = make<float>(heads, [] { return normal(rng); });
   const size_t state = static_cast<size_t>(heads) * v * 128, out = static_cast<size_t>(rows) * heads * v;
   auto *s1 = make<float>(state, [] { return normal(rng); }), *s2 = dev<float>(state);
@@ -78,8 +78,8 @@ void recurrence(int rows) {
   release();
 }
 
-void experts(int rows) {
-  const int n = 32, topk = 10, inter = 2048, latent = 768;
+void experts(int rows, int inter) {
+  const int n = 32, topk = 10, latent = 768;
   std::vector<int32_t> ids(static_cast<size_t>(rows) * topk);
   std::vector<int32_t> all(n);
   for (int e = 0; e < n; ++e) all[static_cast<size_t>(e)] = e;
@@ -125,8 +125,8 @@ void experts(int rows) {
   release();
 }
 
-void attention(int rows, bool selected) {
-  const int len = 9001, dim = 256, topk = 2048, stride = 2688, first = selected ? len - rows : 700;
+void attention(int rows, int heads, bool selected) {
+  const int len = 9001, dim = 256, topk = 2048, stride = heads * 256 + 640, first = selected ? len - rows : 700;
   auto code = [] { return static_cast<int8_t>(static_cast<int>(rng() % 255) - 127); };
   auto *k = make<int8_t>(static_cast<size_t>(len) * dim, code), *v = make<int8_t>(static_cast<size_t>(len) * dim, code);
   auto scale = [] { return 0.01f * (1 + std::abs(normal(rng))); };
@@ -141,10 +141,10 @@ void attention(int rows, bool selected) {
   }
   const AttnRowsScratch sc{dev<bf16>(static_cast<size_t>(kAttnBatch) * 4096), dev<float>(static_cast<size_t>(kAttnBatch) * 16384),
                            dev<float>(static_cast<size_t>(kAttnBatch) * 512), dev<float>(static_cast<size_t>(kAttnBatch) * 64)};
-  const size_t n = static_cast<size_t>(rows) * 8 * dim;
+  const size_t n = static_cast<size_t>(rows) * heads * dim;
   auto *o1 = dev<bf16>(n), *o2 = dev<bf16>(n);
-  dsa_mqa_i8_prefill(q, rows, 8, dim, first, query, stride, k, ks, v, vs, sel, topk, o1).wait();
-  dsa_mqa_i8_prefill(q, rows, 8, dim, first, query, stride, k, ks, v, vs, sel, topk, o2, &sc).wait();
+  dsa_mqa_i8_prefill(q, rows, heads, dim, first, query, stride, k, ks, v, vs, sel, topk, o1).wait();
+  dsa_mqa_i8_prefill(q, rows, heads, dim, first, query, stride, k, ks, v, vs, sel, topk, o2, &sc).wait();
   near(selected ? "attention over a selection" : "attention over the prefix", rows, o1, o2, n, 1e-3);
   release();
 }
@@ -187,10 +187,13 @@ void index_rows(int rows, int len) {
 
 int main() {
   for (int rows : {9, 100, 512}) {
-    recurrence(rows);
-    experts(rows);
-    attention(rows, true);
-    attention(rows, false);
+    for (int cards : {2, 4}) {
+      std::printf("one card of %d:\n", cards);
+      recurrence(rows, 24 / cards);
+      experts(rows, 4096 / cards);
+      attention(rows, 16 / cards, true);
+      attention(rows, 16 / cards, false);
+    }
   }
   for (int len : {3001, 16384, 40009}) index_rows(17, len), index_rows(128, len);
   std::printf("nemochonk-prefill: %d failed\n", failures);

@@ -56,8 +56,8 @@ struct AttnRowsScratch {
 };
 
 // Several passes make several launches: each but the last is handed to `log` (null: none).
-// 8 heads x 256 on this card, int8 KV, 2,048 selected positions per row (topk_pos null: the prefix, <= 2,048 tokens).
-sycl::event dsa_attn_rows(sycl::queue &q, int rows, int64_t pos0, const float *query, int q_stride, const int8_t *k_codes,
+// heads: 8 or 4 on this card (two or four cards), 256 dims each; int8 KV, 2,048 selected positions per row (topk_pos null: the prefix, <= 2,048 tokens).
+sycl::event dsa_attn_rows(sycl::queue &q, int rows, int heads, int64_t pos0, const float *query, int q_stride, const int8_t *k_codes,
                           const float *k_scale, const int8_t *v_codes, const float *v_scale, const int32_t *topk_pos,
                           const AttnRowsScratch &sc, bf16 *out, void (*log)(const sycl::queue &, const sycl::event &) = nullptr);
 
