@@ -48,7 +48,6 @@ struct OctDma {
   int n_max = 0;
   int token_width = 0;                          // folded prefill packs several tokens in a wire row, zero means one
   int live_tokens = 0;                          // optional exact live tokens <= rows * (n / token_width); 0 = full folded rows
-  bool split_take = false;                      // a prompt sum's Hop 1 takes in their own launches: the tests' reference
   bool on() const { return hold != nullptr && sent != nullptr && n_max > 0 && buf[0] != nullptr && flags[0] != nullptr; }
 };
 inline size_t oct_dma_buf_elems(int n_max) { return 4ull * kPairRows * static_cast<size_t>(n_max); }
