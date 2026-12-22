@@ -276,19 +276,34 @@ struct IqChunk {
   simd<float, 8> scale, extra;  // second scale (NS=16) or Q4_K minimum
 };
 
+// The codes that each DPAS of a chunk reads. NS = 16: the 16 weights of the second scale in codes and those of the first
+// scale in low, zeros elsewhere. The split is the same for every 16-row tile, so it is made once per chunk.
+struct IqSplit {
+  simd<int8_t, 256> codes, low;
+};
+
+template <typename DEC>
+inline IqSplit iq_dp_split(simd<int8_t, 256> codes) SYCL_ESIMD_FUNCTION {
+  IqSplit s{codes, codes};
+  if constexpr (DEC::NS == 16) {
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      s.codes.template select<16, 1>(m * 32) = 0;
+      s.low.template select<16, 1>(m * 32 + 16) = 0;
+    }
+  }
+  return s;
+}
+
 template <typename DEC, int NT>
-inline void iq_dp_accumulate(const IqChunk &a, const simd<int8_t, 512> &B, simd<float, 16> sd,
+inline void iq_dp_accumulate(const IqChunk &a, const IqSplit &w, const simd<int8_t, 512> &B, simd<float, 16> sd,
                              simd<float, 16> asum, int t, simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
-  auto ci = xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, a.codes);
+  simd<int32_t, 128> ci =
+      xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, w.codes);
   simd<int32_t, 128> first;
-  if constexpr (DEC::NS == 16) {
-    simd<int8_t, 256> low = a.codes;
-#pragma unroll
-    for (int m = 0; m < 8; ++m) low.template select<16, 1>(m * 32 + 16) = 0;
-    first = xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, low);
-    ci -= first;
-  }
+  if constexpr (DEC::NS == 16)
+    first = xmx::dpas<8, 8, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(B, w.low);
   if constexpr (DEC::NS == 8 && DEC::kType != IqType::q4_k) {
     // Two adjacent weight rows share sd. Issue a 32-lane conversion
     // and multiply-add, preserving the original FP32 scale product.
@@ -321,6 +336,7 @@ inline void iq_dp_accumulate(const IqChunk &a, const simd<int8_t, 512> &B, simd<
 template <typename DEC, int NT, bool SINGLE>
 inline void iq_dp_strip(const IqChunk &lo, const IqChunk &hi, uint32_t sb, int jc, int n,
                        simd<float, NT * 128> &acc0, simd<float, NT * 128> &acc1) SYCL_ESIMD_FUNCTION {
+  const IqSplit s0 = iq_dp_split<DEC>(lo.codes), s1 = iq_dp_split<DEC>(hi.codes);
 #pragma unroll
   for (int t = 0; t < NT; ++t) {
     if (t * 16 >= n) break;
@@ -337,8 +353,8 @@ inline void iq_dp_strip(const IqChunk &lo, const IqChunk &hi, uint32_t sb, int j
           B, simd<int8_t, 32>(1));
       asum = simd<float, 16>(sums) * sd;
     }
-    iq_dp_accumulate<DEC, NT>(lo, B, sd, asum, t, acc0);
-    if constexpr (!SINGLE) iq_dp_accumulate<DEC, NT>(hi, B, sd, asum, t, acc1);
+    iq_dp_accumulate<DEC, NT>(lo, s0, B, sd, asum, t, acc0);
+    if constexpr (!SINGLE) iq_dp_accumulate<DEC, NT>(hi, s1, B, sd, asum, t, acc1);
   }
 }
 
