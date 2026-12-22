@@ -592,15 +592,38 @@ struct Model::StepGraph {
     bool head_screened = false;
     int head_tiles = 0;
     const float *logits_ptr = nullptr;
+    std::array<std::vector<StepPart>, k::kWireCardsMax> parts;  // the stamps in the graph, by card
   };
   StepGraphKey current{};
+  // The step profile (StepStamps): the replayed step's bucket, and the totals by rows since the last report.
+  struct Profile {
+    using Clock = std::chrono::steady_clock;
+    struct Total {
+      int steps = 0;
+      double wall = 0, gap = 0;  // ms: the steps, and from the end of the step before to the end of each
+      std::array<double, k::kWireCardsMax> gap_ticks{};
+      std::array<std::array<double, static_cast<size_t>(StepPart::count)>, k::kWireCardsMax> ticks{};
+    };
+    const Bucket *step = nullptr;
+    bool recorded = false;
+    Clock::time_point start, end;
+    std::array<uint64_t, k::kWireCardsMax> last{};  // each card's last stamp
+    std::map<int, Total> totals;
+  } profile;
   std::function<void()> before_engram;
   // A change of sampling mode changes the copies recorded for a screened lane.
   std::array<Bucket, 2 * Head::kLanes * StepGraphKey::buckets> cache;
 
   static void snapshot(Model &m, bool pick);
   static uint32_t finish(Model &m, bool pick);
+  void read_stamps(Model &m, int period);
 };
+
+// XEN_PROFILE_STEP=N, PP2 x TP4 without XEN_PF_PROFILE: a report for every N steps of a row count (1: 64), 0: off.
+static int step_stamp_period(const Fabric &fab, bool pp2) {
+  const int n = pp2 && !fab.profiling() ? util::env_int_or("XEN_PROFILE_STEP", 0) : 0;
+  return n == 1 ? 64 : std::max(0, n);
+}
 
 // The prompt and step wires share the in-order queue, error word and
 // monotonic DMA counters. Wider inboxes need their own peer mappings.
@@ -845,6 +868,11 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     K.err = head_->card(c).wire.error + 16;
     K.err_host = static_cast<uint32_t *>(fab.alloc_host(c, 3 * 64));
     K.mem.push_back(K.err_host);
+    if (step_stamp_period(fab, opt.pp2_tp4)) {
+      K.stamps.dev = static_cast<uint64_t *>(dev(StepStamps::kWords * 8));
+      K.stamps.host = static_cast<uint64_t *>(fab.alloc_host(c, StepStamps::kWords * 8));
+      K.mem.push_back(K.stamps.host);
+    }
     K.pw.inbox = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, this, c, nc_, k::pair_wire_words(H, nc_) * 4));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
@@ -2307,9 +2335,11 @@ void Model::Card::submit_attention_prep_index(sycl::queue &q, const Config &cfg,
   const k::CsaWeights &w = csa.w[cc][ls];
   const k::CsaEvents ce = k::csa_prep(q, cs, tp, l, rows, input, w, win[ls], st, csc);
   if (tl_kprof_run && c == 0) tl_kprof_run->csa_prep.push_back(ce);
+  stamps.add(q, StepPart::csa_prep);
   if (source) {
     const auto ie = k::csa_index(q, cs, l, rows, input, csc.qr, csa.iw[cc][ls], kv.data(), selections, st, isc);
     if (tl_kprof_run && c == 0) tl_kprof_run->csa_idx.push_back(ie);
+    stamps.add(q, StepPart::csa_idx);
   }
 }
 
@@ -2373,6 +2403,7 @@ void Model::Card::submit_attention(sycl::queue &q, const Config &cfg, const CsaS
   submit_attention_prep_index(q, cfg, csa, c, l, rows, bound, input, record, selections, seg_rows, tmask, tpos);
   submit_attention_decode(q, cfg, csa, c, l, rows, bound, output, record, selections, seg_rows, parity, partial, tmask, tpos,
                           defer_reduce, decode_kv);
+  stamps.add(q, StepPart::csa_attn);
 }
 
 // The host reference on card 0's x (one row), its output to both cards' y.
@@ -2407,6 +2438,11 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     krun->marks.reserve(static_cast<size_t>(L - cfg_.first_layer) * 5 + 8);
     kmark(-1);
   }
+  auto stamp = [&](int c, StepPart p) { cards_[static_cast<size_t>(c)]->stamps.add(fab_.compute(static_cast<size_t>(c)), p); };
+  auto stamp_all = [&](StepPart p) {
+    for (int c = 0; c < nc_; ++c) stamp(c, p);
+  };
+  stamp_all(StepPart::start);
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -2421,6 +2457,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     for (int c = 0; c < nc_; ++c) cards_[c]->mix = pp2::mix(head_->res(c), rows, H);
   if (prun_) part_mark(kPartHead);
   if (krun && !pp_) kmark(kKprofHead);
+  stamp_all(StepPart::embed);
   if (dump) dump_dev("hc_init", -1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
   auto make_moe_pw = [](const k::MoeWire &mw) {
     k::PairWire pw;
@@ -2445,6 +2482,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       auto cut = std::move(graph_->before_engram);
       graph_->before_engram = {};
       cut();
+      stamp_all(StepPart::engram_wait);
     }
     if (pending && (ei >= 0 || l == L - 1)) {
       const auto t0 = std::chrono::steady_clock::now();
@@ -2464,9 +2502,11 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       }
       moe_parity_ ^= 1;
       moe_deferred = false;
+      stamp_all(StepPart::moe_sum_mhc);
       if (head_->spark && l >= DSpark::first_layer) {
         for (int c = 0; c < nc_; ++c)
           head_->spark->capture(c, l - DSpark::first_layer, rows, -1, cards_[static_cast<size_t>(c)]->seg, head_->res(c), seg_rows);
+        stamp_all(StepPart::capture);
       }
     } else {
       for (int c = 0; c < nc_; ++c) {
@@ -2480,10 +2520,12 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
           if (l > 0) k::mhc_post(q, hs, rows, res, K.y, K.mix);
           if (prun_ && c == 0) part_mark(kPartMhc);
           if (krun && c == 0 && l > 0) kmark(kKprofMhc);
+          if (l > 0) stamp(c, StepPart::mhc);
           const auto *e = reinterpret_cast<const k::engram_bf16 *>(eng_pin_ + static_cast<size_t>(ei) * R * kEngramDim);
           k::engram_add(q, S.eng.shape, rows, e, S.eng.w[cs][static_cast<size_t>(ei)], K.esc, res);
           if (prun_ && c == 0) part_mark(kPartTable);
           if (krun && c == 0) kmark(kKprofEngram);
+          stamp(c, StepPart::engram);
           k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], input, K.mix, prev);
         } else if (l == cfg_.first_layer) {
           k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], input, K.mix, prev);
@@ -2492,8 +2534,11 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         }
         if (prun_ && c == 0) part_mark(kPartMhc);
         if (krun && c == 0) kmark(kKprofMhc);
-        if (head_->spark && l >= DSpark::first_layer)
+        stamp(c, StepPart::mhc);
+        if (head_->spark && l >= DSpark::first_layer) {
           head_->spark->capture(c, l - DSpark::first_layer, rows, -1, K.seg, res, seg_rows);
+          stamp(c, StepPart::capture);
+        }
       }
     }
     if (dspark_) capture(l, rows, -1, head_->res(0), seg_rows);
@@ -2515,6 +2560,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
         const size_t cs = static_cast<size_t>(c);
         k::pair_reduce_mhc_post_pre(q, rows, H, K.csc.partial, K.pw, pair_parity_, K.y, hs, head_->res(c),
                                     S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix, K.mix);
+        stamp(c, StepPart::attn_sum_mhc);
       }
       pair_parity_ ^= 1;
     }
@@ -2525,8 +2571,10 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       auto &q = fab_.compute(static_cast<size_t>(c));
       Card &K = *cards_[static_cast<size_t>(c)];
       const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
-      if (!fuse_attn_now)
+      if (!fuse_attn_now) {
         k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix, K.mix);
+        stamp(c, StepPart::mhc);
+      }
       if (prun_ && c == 0) part_mark(kPartMhc);
       if (krun && c == 0) kmark(kKprofMhc);
       k::MoeScratch sc = K.msc;
@@ -2538,6 +2586,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       if (in_prompt_) msh.spec_budget = 0;  // MoE-Spec applies only to decode / speculative verification
       const auto ev = k::moe_decode(q, msh, rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                     cpu_on_ ? &cpu_link_[c] : nullptr);
+      stamp(c, defer_moe_now ? StepPart::moe : StepPart::moe_and_sum);
       if (prun_ && c == 0) {
         prun_->moe.push_back(ev);
         part_mark(kPartMoe);
@@ -2564,6 +2613,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
     prev[static_cast<size_t>(c)] = K.mix;  // F_39
   }
   if (krun) kmark(kKprofMhc);
+  stamp_all(StepPart::mhc);
   if (!cfg_.owns(cfg_.layers - 1)) return;
   if (prun_) part_mark(kPartMhc);
   if (dump) dump_dev("l_out", L - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
@@ -2572,6 +2622,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   head_->lm_pick(rows, in_prompt_ || dump);
   if (prun_) part_mark(kPartHead);
   if (krun) kmark(kKprofHead);
+  stamp_all(StepPart::head);
 }
 
 // Every step starts at wire parity 0 (StepGraph::finish), also on a stage with an odd layer count. Keep one
@@ -2583,13 +2634,25 @@ void Model::replay_one(int64_t need) {
   const int lane = head_->lane + (copy_candidates ? Head::kLanes : 0);
   auto &bucket = graph_->cache[lane * StepGraphKey::buckets + key.bucket()];
   auto submit = [&](int64_t bound, bool pending) {
+    struct Stamped {
+      Model &m;
+      ~Stamped() {
+        for (int c = 0; c < m.nc_; ++c) m.cards_[c]->stamps.parts = nullptr;
+      }
+    } stamped{*this};
+    if (cards_[0]->stamps.dev)
+      for (int c = 0; c < nc_; ++c) bucket.parts[c].clear(), cards_[c]->stamps.parts = &bucket.parts[c];
     submit_step(key.rows, bound, key.seg_rows, pending);
+    if (cards_[0]->stamps.dev)
+      for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(cards_[c]->stamps.host, cards_[c]->stamps.dev, bucket.parts[c].size() * 8);
     StepGraph::snapshot(*this, true);
   };
+  auto &prof = graph_->profile;
+  if (cards_[0]->stamps.dev) prof.step = &bucket, prof.recorded = false, prof.start = std::chrono::steady_clock::now();
   if (bucket.eager) return submit(need, table_ != nullptr);
   if (bucket.key != key || bucket.logits_ptr != logits_ptr) {
     drain_tree_commit_if_pending(this, fab_, nc_);
-    recorded_ = true;
+    recorded_ = prof.recorded = true;
     bucket = {};
     std::vector<sx::command_graph<sx::graph_state::modifiable>> recording;
     int active = 0;
@@ -3117,8 +3180,64 @@ void Model::StepGraph::snapshot(Model &m, bool pick) {
     m.fab_.compute(c).memcpy(m.cards_[c]->err_host + first, m.head_->card(c).wire.error + first, (48 - first) * sizeof(uint32_t));
 }
 
+// Adds the finished step to the totals of its row count. The stamps count GPU cycles, whose rate follows the card's clock,
+// so each card's rate comes from the host's time between the ends of two steps. The sum of the parts then checks step_ms.
+void Model::StepGraph::read_stamps(Model &m, int period) {
+  const auto now = Profile::Clock::now();
+  const Bucket &b = *std::exchange(profile.step, nullptr);
+  const int cards = std::min<int>(m.nc_, k::kWireCardsMax);
+  const double gap = std::chrono::duration<double, std::milli>(now - profile.end).count();
+  auto &t = profile.totals[current.rows];
+  const bool use = !profile.recorded && gap < 500;  // a graph just recorded, or a pause before this step
+  for (int c = 0; c < cards; ++c) {
+    const auto &parts = b.parts[c];
+    if (parts.empty()) return;
+    const uint64_t *at = m.cards_[c]->stamps.host, last = at[parts.size() - 1];
+    if (use) {
+      t.gap_ticks[c] += static_cast<double>(last - profile.last[c]);
+      for (size_t i = 1; i < parts.size(); ++i)
+        t.ticks[c][static_cast<size_t>(parts[i])] += static_cast<double>(static_cast<int64_t>(at[i] - at[i - 1]));
+    }
+    profile.last[c] = last;
+  }
+  profile.end = now;
+  if (!use) return;
+  t.gap += gap;
+  t.wall += std::chrono::duration<double, std::milli>(now - profile.start).count();
+  if (++t.steps < period) return;
+  static constexpr const char *names[] = {"start",        "embed",   "engram_wait", "engram",      "mhc",         "csa_prep", "csa_idx", "csa_attn",
+                                          "attn_sum_mhc", "capture", "moe",         "moe_and_sum", "moe_sum_mhc", "head"};
+  static_assert(std::size(names) == static_cast<size_t>(StepPart::count));
+  auto ms = [&](int c, StepPart p) { return t.ticks[c][static_cast<size_t>(p)] * t.gap / t.gap_ticks[c] / t.steps; };
+  std::string line, moe, sums, ghz;
+  char s[64];
+  auto add = [&](std::string &to, const char *f, auto... v) { std::snprintf(s, sizeof s, f, v...), to += s; };
+  double sum = 0;
+  for (size_t p = 1; p < std::size(names); ++p) {
+    double mean = 0;
+    for (int c = 0; c < cards; ++c) mean += ms(c, static_cast<StepPart>(p)) / cards;
+    if (mean > 0) add(line, " %s=%.2f", names[p], mean);
+    sum += mean;
+  }
+  for (int c = 0; c < cards; ++c) {
+    const char *sep = c ? "/" : "";
+    add(moe, "%s%.2f", sep, ms(c, StepPart::moe) + ms(c, StepPart::moe_and_sum));
+    add(sums, "%s%.2f", sep, ms(c, StepPart::attn_sum_mhc) + ms(c, StepPart::moe_sum_mhc));
+    add(ghz, "%s%.2f", sep, t.gap_ticks[c] / t.gap * 1e-6);
+  }
+  std::fprintf(stderr,
+               "deepseek41: step profile, layers %d-%d, rows %d, %d steps: step_ms=%.2f parts_ms=%.2f |%s | by card: moe=%s sums_mhc=%s ghz=%s\n",
+               m.cfg_.first_layer, m.cfg_.layer_end() - 1, current.rows, t.steps, t.wall / t.steps, sum, line.c_str(), moe.c_str(), sums.c_str(),
+               ghz.c_str());
+  t = {};
+}
+
 uint32_t Model::StepGraph::finish(Model &m, bool pick) {
   m.fab_.wait_compute();
+  if (m.graph_ && m.graph_->profile.step) {
+    static const int period = step_stamp_period(m.fab_, true);
+    m.graph_->read_stamps(m, period);
+  }
   // Every card of the stage is idle, so its mailboxes are empty and either parity is free. Start each step at parity 0.
   // A stage with an odd layer count then replays one graph per shape, as an even one does.
   m.pair_parity_ = m.moe_parity_ = 0;
