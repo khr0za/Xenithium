@@ -3871,6 +3871,7 @@ struct WideArgs {
   float *partial;
   uint32_t *work_ctr;
   int H, HW, kM, topk, S, G, nl, cap, row2, inter_c, tiles_per_task;
+  int pairs;  // the step's (row, expert) picks when a task runs one pass, 0 when it runs all passes of its expert
   uint32_t row_bytes, gate_off, up_off, down_off;
   bool packed, inspect, down_il;
   float clamp, zero;
@@ -3883,6 +3884,49 @@ template <bool RANKED>
 inline size_t wide_entry(const MoeRoute *rt, int u, int r, int kM, int topk) SYCL_ESIMD_FUNCTION {
   if constexpr (RANKED) return static_cast<size_t>(ranked_entry(r, listed_rank(rt, u, r), topk));
   else return static_cast<size_t>(u) * kM + r;
+}
+
+// The most passes that `slots` listed experts can need for `pairs` picks. An expert
+// with n rows needs ceil(n / kMaxMr) passes, thus at most (n - 1) / kMaxMr after its
+// first one. The bound does not decrease when slots increases.
+inline constexpr int wide_pass_bound(int slots, int pairs) {
+  return slots + (slots > 0 && pairs > slots ? (pairs - slots) / kMaxMr : 0);
+}
+
+// Pass e of the passes after the first one of each listed expert, in list order:
+// its place in MoeRoute::hot * 16 + the pass number (1 to 7), or -1 past the last one.
+template <bool RANKED>
+inline int wide_extra_pass(const MoeRoute *rt, int slots, int e) SYCL_ESIMD_FUNCTION {
+  static_assert(kMaxMr == 8 && kStepRows64 <= 8 * kMaxMr);
+  const simd<int32_t, 32> lane(0, 1);
+#pragma nounroll
+  for (int h = 0; h < slots; h += 32) {
+    auto raw = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t *>(rt->hot + h));
+    simd<uint32_t, 32> at = raw.template bit_cast_view<uint16_t>().read();
+    const esimd::simd_mask<32> dead = lane >= slots - h;
+    at.merge(0u, dead);
+    at *= 4u;
+    simd<uint32_t, 32> rows = esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask, at));
+    if constexpr (RANKED) rows += esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask_hi[0], at));
+    rows.merge(1u, dead | (rows == 0u));
+    // The running sum of (rows - 1) / 8.
+    simd<uint32_t, 32> sum = (rows - 1u) >> 3;
+    sum.template select<31, 1>(1) += sum.template select<31, 1>(0).read();
+    sum.template select<30, 1>(2) += sum.template select<30, 1>(0).read();
+    sum.template select<28, 1>(4) += sum.template select<28, 1>(0).read();
+    sum.template select<24, 1>(8) += sum.template select<24, 1>(0).read();
+    sum.template select<16, 1>(16) += sum.template select<16, 1>(0).read();
+    const int total = static_cast<int>(static_cast<uint32_t>(sum[31]));
+    if (e < total) {
+      const esimd::simd_mask<32> before = sum <= static_cast<uint32_t>(e);
+      const int j = static_cast<int>(esimd::cbit(esimd::pack_mask(before)));
+      sum.merge(0u, !before);
+      const int first = static_cast<int>(esimd::hmax<uint32_t>(sum));
+      return (h + j) * 16 + (e - first + 1);
+    }
+    e -= total;
+  }
+  return -1;
 }
 
 template <int R, int PR, bool FUSE_SWIGLU = false>
@@ -4146,8 +4190,11 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
   // Graph replay can change hot_n. Bound each range at its last slot.
   constexpr int pair_at = 20, five_at = 50;
   const bool adapt = sparse && !GU && wg_tiles == 10;
-  const int max_tasks = adapt ? std::max({10 * std::min(a.nl, pair_at - 1), 5 * std::min(a.nl, five_at - 1), 2 * a.nl})
-                              : a.nl * fixed_groups;
+  // A task is one pass of an expert on one tile group. In series in one
+  // group, the 5 to 8 passes of a hot expert outlast the rest of the step.
+  const auto passes = [&](int slots) { return wide_pass_bound(std::min(a.nl, slots), a.pairs); };
+  const int max_tasks = adapt ? std::max({10 * passes(pair_at - 1), 5 * passes(five_at - 1), 2 * passes(a.nl)})
+                              : passes(a.nl) * fixed_groups;
   const int wg_cap = direct ? max_tasks : iqk::iq_pk_wg_count(max_tasks, items);
 
   using Kernel = std::conditional_t<PAIRED, PairedIqK<DEC, NB, GU>, WideIqGroupedK<DEC, NB, GU, RANKED, FUSE_SWIGLU>>;
@@ -4170,10 +4217,13 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                                            : (a.rt->count < a.nl ? a.rt->count : a.nl);
         const int tiles_per_task = adapt ? (active_slots >= five_at ? 5 : active_slots >= pair_at ? 2 : 1) : fixed_tiles;
         const int task_groups = adapt ? (tiles_per_task == 5 ? 2 : tiles_per_task == 2 ? 5 : 10) : fixed_groups;
-        const int total_tasks = active_slots * task_groups;
+        const int total_tasks = wide_pass_bound(active_slots, a.pairs) * task_groups;
         // hot_n is produced on the device, including during graph replay.
         // Discard excess groups before staging the IQ3 lookup table.
         if (total_tasks <= 0 || (direct && wg_id >= total_tasks)) return;
+        if (direct && wg_id >= active_slots * task_groups &&
+            wide_extra_pass<RANKED>(a.rt, active_slots, wg_id / task_groups - active_slots) < 0)
+          return;
         // Sparse down uses the K32 prologue's barrier for the LUT too.
         // The codes and scales begin at kTab, clear of the lookup table.
         if constexpr (LK == 3) iqk::iq_slm_table<DEC, GU || !sparse>(lid, items);
@@ -4199,20 +4249,38 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
             task = wg_id + iter * wg_cap;
           }
           if (task >= total_tasks) break;
-          const int hi = task / task_groups;
+          int hi = task / task_groups, pass = 0;
           const int tg = task - hi * task_groups;
+          // First the first pass of each expert, then the other passes.
+          if (hi >= active_slots) {
+            const int found = wide_extra_pass<RANKED>(a.rt, active_slots, hi - active_slots);
+            if (found < 0) break;
+            hi = found >> 4;
+            pass = found & 15;
+          }
           int u = hi;
           if (a.cap > 0) u = a.rt->hot[hi];
           if (u >= a.nl || u >= a.rt->count) continue;
           const uint8_t *blob = a.rt->blob[u];
           uint32_t m_lo = a.rt->mask[u];
           uint32_t m_hi = RANKED ? a.rt->mask_hi[0][u] : 0u;
-          const int n = __builtin_popcount(m_lo) + (RANKED ? __builtin_popcount(m_hi) : 0);
+          int n = __builtin_popcount(m_lo) + (RANKED ? __builtin_popcount(m_hi) : 0);
           if (!blob || n == 0) continue;
+          const bool single = n == 1;
+          if (a.pairs > 0) {
+            // Keep the rows of this pass only. All passes before it are full.
+#pragma nounroll
+            for (int i = pass * kMaxMr; i > 0; --i) {
+              if (m_lo) m_lo &= m_lo - 1u;
+              else m_hi &= m_hi - 1u;
+            }
+            n -= pass * kMaxMr;
+            if (n > kMaxMr) n = kMaxMr;
+          }
           if constexpr (GU) blob += lid < (PAIRED ? kPairedGateItems / 2 : a.S) ? a.gate_off : a.up_off;
           else blob += a.down_off;
 
-          if (!sparse && n == 1) {
+          if (!sparse && single) {
             const uint32_t pass_mask = m_lo;
             int idx[1];
             iqk::iq_next_rows64<1>(m_lo, m_hi, idx);
@@ -4294,6 +4362,8 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
               }
               if constexpr (PAIRED) paired_gu_reduce<MR>(a, u, pass_mask, n - p0, lid, tg, kTab);
             } else {
+              // The first tile comes from DRAM while the items stage the codes.
+              if constexpr (sparse) iqk::iq_tile_ahead<DEC, NB>(blob, (tg * tiles_per_task * kDnItems + lid) * 16, a.row_bytes, a.packed);
               if constexpr (FUSE_SWIGLU) {
                 // Ranked steps have no launch that publishes K32 records.
                 down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, (direct && sparse) || PAIRED>(
@@ -4304,6 +4374,9 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
               for (int tw = 0; tw < tiles_per_task; ++tw) {
                 const int tile = (wg_tile0 + tw) * kDnItems + lid;
                 const auto wp = iqk::iq_tile<DEC>(blob, tile * 16, a.row_bytes, 0, a.packed);
+                if constexpr (sparse) {
+                  if (tw + 1 < tiles_per_task) iqk::iq_tile_ahead<DEC, NB>(blob, (tile + kDnItems) * 16, a.row_bytes, a.packed);
+                }
                 simd<float, MR * 16> sums;
                 if constexpr (sparse && MR <= 2) {
                   // Eight columns per decode instead of four (TP8) or
@@ -4313,6 +4386,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                     auto half = wp;
                     if (half.packed) half.row += sub * 8;
                     else half.p += sub * 8 * a.row_bytes;
+                    iqk::iq_tile_prefetch<DEC, NB, 8>(half, iqk::iq_tile_panel<DEC>(half, a.row_bytes, 0), a.row_bytes);
                     auto compute = [&]() SYCL_ESIMD_FUNCTION {
                       // Native IQ3_XXS loads each 98-byte block once, including its scale.
                       // Only compact weights need the live K32 gathers.
@@ -4530,6 +4604,7 @@ sycl::event wide_iq_gate_up(sycl::queue &q, const MoeShape &s, int rows, const b
   }
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = util::env_unless_zero("XEN_IQ_GRID6") ? iq_grid_rows(nl, std::min(rows, kM)) : 0;
+  a.pairs = a.cap > 0 ? std::min(rows, kM) * s.topk : 0;
   a.row2 = util::env_unless_zero("XEN_IQ_ROW2") ? 1 : 0;
 
   if (util::env_unless_zero("XEN_IQ_PREQ") && sc.partial) {
@@ -4573,6 +4648,7 @@ sycl::event wide_iq_down(sycl::queue &q, const MoeShape &s, int rows, const MoeW
   a.clamp = s.act_clamp, a.zero = 0.f;
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = util::env_unless_zero("XEN_IQ_GRID6") ? iq_grid_rows(nl, std::min(rows, kM)) : 0;
+  a.pairs = a.cap > 0 ? std::min(rows, kM) * s.topk : 0;
   a.row2 = util::env_unless_zero("XEN_IQ_ROW2") ? 1 : 0;
 
   const bool preq_on = util::env_unless_zero("XEN_IQ_PREQ");
@@ -4648,6 +4724,7 @@ inline void dispatch_paired_iq(sycl::queue &q, const MoeShape &s, int rows, int 
   a.topk = s.topk;
   a.nl = rows * s.topk;
   a.cap = iq_grid_rows(a.nl, rows);
+  a.pairs = a.nl;
   a.row2 = 1;
   a.inter_c = l.inter_c();
   a.hoff = l.h_off(s.card);

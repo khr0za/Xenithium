@@ -960,11 +960,10 @@ inline MxPanel iq_tile_panel(IqTile tile, uint32_t stride, int sb) SYCL_ESIMD_FU
 
 // Request every cache line of a 16-column tile together. The groups are
 // read in tree order, so the tile would else wait for DRAM at each new
-// line. No request leaves the rows of the tile.
-template <typename DEC, int NB>
+// line. No request leaves the rows of the tile. COLS = 8 takes half a tile.
+template <typename DEC, int NB, int COLS = 16, esimd::cache_hint L1 = esimd::cache_hint::cached>
 inline void iq_tile_prefetch(IqTile tile, const MxPanel &panel, uint32_t stride) SYCL_ESIMD_FUNCTION {
-  constexpr auto hints = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
-                                           esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  constexpr auto hints = esimd::properties{esimd::cache_hint_L1<L1>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
   const uint8_t *p = tile.p;
   uint32_t pitch = stride, bytes = NB * DEC::BX;
   if (bytes > stride) bytes = stride;
@@ -975,10 +974,19 @@ inline void iq_tile_prefetch(IqTile tile, const MxPanel &panel, uint32_t stride)
       bytes = (panel.width < NB * 8u ? panel.width : NB * 8u) * 16;
     }
   }
-  const simd<uint32_t, 16> offsets(0, pitch);
+  const simd<uint32_t, COLS> offsets(0, pitch);
 #pragma nounroll
-  for (uint32_t off = 0; off < bytes; off += 64) esimd::prefetch<uint8_t, 16>(p + off, offsets, hints);
-  esimd::prefetch<uint8_t, 16>(p + (bytes - 1), offsets, hints);
+  for (uint32_t off = 0; off < bytes; off += 64) esimd::prefetch<uint8_t, COLS>(p + off, offsets, hints);
+  esimd::prefetch<uint8_t, COLS>(p + (bytes - 1), offsets, hints);
+}
+
+// Move the down tile that an item decodes next from DRAM to L2. L1 is too
+// small for two tiles of each of the 64 threads.
+template <typename DEC, int NB>
+inline void iq_tile_ahead(const uint8_t *base, int col, uint32_t stride, bool packed) SYCL_ESIMD_FUNCTION {
+  const IqTile tile = iq_tile<DEC>(base, col, stride, 0, packed);
+  const MxPanel panel = iq_tile_panel<DEC>(tile, stride, 0);
+  iq_tile_prefetch<DEC, NB, 16, esimd::cache_hint::uncached>(tile, panel, stride);
 }
 
 // Gather the same group from 16 output columns. Even 32-bit fields can be
