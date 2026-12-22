@@ -14,7 +14,9 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 
 // Profiling: several kernels make more launches than the one whose event they return. While a log is set, those on
 // its queue are written there. Null (the default) = no log. Not thread-safe: the model's own thread sets and runs it.
-enum class Stage : uint8_t { conv, experts, score, select };
+enum class Stage : uint8_t { conv, recurrence, score, select, attention };
+struct AttnRowsScratch;  // prefill_kernels.hpp
+
 struct LaunchLog {
   const sycl::queue *queue = nullptr;
   std::vector<std::pair<Stage, sycl::event>> launches;
@@ -101,7 +103,7 @@ sycl::event gdp_conv1d_silu_verify(sycl::queue &q, int n_segs, int seg_rows, int
 sycl::event gdp_recurrence_prefill(sycl::queue &q, int rows, int local_heads, int k_dim, int v_dim, int n_hh,
                                    const bf16 *qkv_silu, const float *decay_beta,
                                    const float *a_log, const float *dt_bias,
-                                   float *ssm_state_slot, bf16 *out);
+                                   float *ssm_state_slot, bf16 *out, float *coef = nullptr);
 
 sycl::event gdp_recurrence_decode(sycl::queue &q, int batch, int local_heads, int k_dim, int v_dim, int n_hh,
                                   const int32_t *slot_ids, const bf16 *qkv_silu, const float *decay_beta,
@@ -187,7 +189,8 @@ sycl::event dsa_indexer_topk(sycl::queue &q, int rows, int idx_heads, int idx_di
 sycl::event dsa_indexer_topk_i8(sycl::queue &q, int rows, int idx_heads, int idx_dim, int topk,
                                 int64_t pos0, const float *q_idx, const float *w_idx, int w_stride,
                                 const int8_t *idx_k_cache_slot, const float *idx_k_scale_slot,
-                                float *scores_scratch, int32_t *topk_pos, SelectionRow *selection_work = nullptr);
+                                float *scores_scratch, int32_t *topk_pos, SelectionRow *selection_work = nullptr,
+                                int64_t key_rows = 0, bf16 *query_pack = nullptr);
 
 // Device-driven decode indexer (reads slot_ids & positions on device for SYCL command_graph replay!).
 sycl::event dsa_indexer_topk_decode(sycl::queue &q, int batch, int idx_heads, int idx_dim, int topk,
@@ -220,7 +223,8 @@ sycl::event dsa_mqa_i8_prefill(sycl::queue &q, int rows, int local_q_heads, int 
                                const float *q_f32, int q_stride,
                                const int8_t *k_cache_slot, const float *k_scale_slot,
                                const int8_t *v_cache_slot, const float *v_scale_slot,
-                               const int32_t *topk_pos, int topk, bf16 *out);
+                               const int32_t *topk_pos, int topk, bf16 *out,
+                               const AttnRowsScratch *scratch = nullptr);
 
 // Staged INT8 decode uses one aligned row per selected key, shared by all eight heads.
 struct alignas(64) MqaRow {
@@ -248,13 +252,16 @@ sycl::event moe_route_sigmoid(sycl::queue &q, int rows, int num_experts, int top
                               int32_t *topk_ids, float *topk_weights,
                               const float *z_f32 = nullptr, bf16 *z_bf16 = nullptr, int latent = 0);
 
-// Scratch buffers for grouped-expert prefill (allocated once per card, < 8 MiB).
+// Scratch buffers for grouped-expert prefill (allocated once per card).
 struct MoeTileScratch {
-  int32_t *num_tiles = nullptr;  // [1]
+  int32_t *num_tiles = nullptr;  // [2]: tiles, blocks
   int32_t *tile_exp = nullptr;   // [max_tiles]
   int32_t *tile_cnt = nullptr;   // [max_tiles]
   int32_t *tile_r = nullptr;     // [max_tiles * 8]
   int32_t *tile_k = nullptr;     // [max_tiles * 8]
+  int32_t *blocks = nullptr;     // [max_blocks * 4]: expert, first tile, tiles
+  bf16 *z_pack = nullptr;        // [max_tiles * 8 * latent]
+  bf16 *h_pack = nullptr;        // [max_tiles * 8 * inter_local]
   float *z_exp = nullptr;        // [max_rows * topk * latent]
 };
 
@@ -266,12 +273,12 @@ sycl::event moe_build_tiles(sycl::queue &q, int rows, int topk, int num_experts,
 sycl::event moe_mxfp4_w1_act(sycl::queue &q, int rows, int topk, int inter_local, int latent, float clamp_scale,
                              const bf16 *z_in, const int32_t *topk_ids,
                              const uint8_t *const *w1_data_ptrs, const uint8_t *const *w1_scale_ptrs,
-                             bf16 *h_out, const MoeTileScratch *ts = nullptr, int num_experts = 512);
+                             bf16 *h_out);
 
 // MXFP4 W2 weighted accumulate (per-expert pointer tables support hot VRAM + cold host-pinned offload):
 sycl::event moe_mxfp4_w2_accum(sycl::queue &q, int rows, int topk, int inter_local, int latent,
                                const bf16 *h_in, const int32_t *topk_ids, const float *topk_weights,
                                const uint8_t *const *w2_data_ptrs, const uint8_t *const *w2_scale_ptrs,
-                               float *z_part, const MoeTileScratch *ts = nullptr, int num_experts = 512);
+                               float *z_part);
 
 }  // namespace xenithium::arch::nemochonk

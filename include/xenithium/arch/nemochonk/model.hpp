@@ -123,6 +123,9 @@ class Model {
                     int out_buf, int64_t decode_grid_len, int draft_pass, int fixed_slot, bool use_noise);
   void gemm_card(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
+  void ensure_index_scores();
+  std::pair<sycl::event, sycl::event> run_experts(int c, int rows, const uint8_t *const *w1_data, const uint8_t *const *w1_scale,
+                                                  const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
   sycl::event all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]);
   void wait_meta_evs();
 
