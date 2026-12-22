@@ -281,6 +281,7 @@ void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, cons
       *o = sy[i] * shared_gate[r] + *o;
     });
   }
+  sc.mark_stage(k::MoeRowsStage::shared);
 }
 
 struct PromptScope {
@@ -2898,6 +2899,7 @@ void Model::stream_layer(int m, int n) {
     w.blobs = T.hot + static_cast<size_t>(m) * E, w.cold = nullptr;
     const bf16 *x_in = G.card[c].x + row_off;
     float *yf_out = T.yf + row_off;
+    T.rsc.mark_stage(k::MoeRowsStage::other);  // the host's wait for pass A and the cold list
     k::moe_rows_picks(q, shape, n, std::min(n, G.pass_rows), x_in, T.ids, T.topw, w, T.rsc, yf_out, false, nullptr);
     shared_expert_add_subpass(q, shape, n, x_in, w, T.rsc, G.pass_rows, T.sg, yf_out);
   });
@@ -2922,6 +2924,7 @@ void Model::stream_layer(int m, int n) {
     q.memcpy(T.tab + static_cast<size_t>(k) * E, tab, static_cast<size_t>(E) * 8);
     k::MoeWeights w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
     w.blobs = T.tab + static_cast<size_t>(k) * E, w.cold = nullptr;
+    T.rsc.mark_stage(k::MoeRowsStage::other);  // the piece's fill wait and copies
     k::moe_rows_picks(q, S.moe.shape_of(c), n, std::min(n, G.pass_rows), G.card[c].x + row_off, T.ids, T.topw, w,
                       T.rsc, T.yf + row_off, true);
     if (c == 0) gst_.streamed += static_cast<uint64_t>(piece_n(c, k)), gst_.stream_bytes += static_cast<uint64_t>(piece_n(c, k)) * stride;
@@ -3108,8 +3111,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   };
   const bool pf_prof = fab_.profiling() && !profiling_ && !part_prof_ &&
                        (util::env_flag("XEN_PF_PROFILE") || util::env_int_or("XEN_PROFILE_STEP", 0) > 0);
+  constexpr int kPfMoeParts = static_cast<int>(k::MoeRowsStage::count);
   struct PfMark {
-    int cat, layer;
+    int cat, layer, part;  // part: a MoeRowsStage of kPfMoe
     sycl::event end;
   };
   struct PfWireSpan {
@@ -3118,6 +3122,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   };
   struct PfLayer {
     double ms[kPfCats] = {};
+    double moe[kPfMoeParts] = {};  // ms[kPfMoe] by part
     double wire_busy = 0.0, idx_wait = 0.0, submit = 0.0;
     int rows = 0, unique = 0;
     bool pipelined = false;
@@ -3132,16 +3137,23 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   const size_t pf_stride = static_cast<size_t>(n) * cfg_.topk;
   if (pf_prof) {
     const size_t layers = static_cast<size_t>(L - cfg_.first_layer);
-    pf_marks.reserve(layers * 64 + 16);
+    pf_marks.reserve(layers * 96 + 16);
     pf_wire.reserve(layers * 4);
     pf_layers.resize(static_cast<size_t>(L));
     pf_ids.reset(static_cast<int32_t *>(fab_.alloc_host(layers * pf_stride * sizeof(int32_t))), [this](int32_t *p) { fab_.release(p); });
   }
   int pf_layer = -1;
-  auto pf_mark_at = [&](int cat, int layer) {
-    if (pf_prof) pf_marks.push_back({cat, layer, fab_.compute(0).ext_oneapi_submit_barrier()});
+  auto pf_mark_at = [&](int cat, int layer, int part = static_cast<int>(k::MoeRowsStage::other)) {
+    if (pf_prof) pf_marks.push_back({cat, layer, part, fab_.compute(0).ext_oneapi_submit_barrier()});
   };
   auto pf_mark = [&](int cat) { pf_mark_at(cat, pf_layer); };
+  // Card 0's routed experts mark their own parts. The marks split kPfMoe, so the parts add up to it.
+  const k::MoeRowsMark pf_moe_part = [&](k::MoeRowsStage s) { pf_mark_at(kPfMoe, pf_layer, static_cast<int>(s)); };
+  struct PfMoeGuard {
+    k::MoeRowsScratch &rsc;
+    ~PfMoeGuard() { rsc.mark = nullptr; }
+  } pf_moe_guard{G.st[0].rsc};
+  if (pf_prof) G.st[0].rsc.mark = &pf_moe_part;
   // One pinned source per group, valid until the final head wait. The gather
   // writes directly to each card's residual while the host reads Engram rows.
   if (!pp_) std::memcpy(G.ids, tokens, static_cast<size_t>(n) * sizeof(int32_t));
@@ -4139,9 +4151,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             const auto start = std::chrono::steady_clock::now();
             k::moe_rows_picks(q, shape, rows, std::min(rows, G.pass_rows), x, T.ids, T.topw, w, T.rsc,
                               T.yf + off, false, nullptr);
-            if (pf_prof && c == 0)
+            if (pf_prof && c == 0) {
               q.memcpy(pf_ids.get() + static_cast<size_t>(l - cfg_.first_layer) * pf_stride + static_cast<size_t>(first) * cfg_.topk,
                        T.ids, static_cast<size_t>(rows) * cfg_.topk * sizeof(int32_t));
+              pf_mark(kPfMoe);
+            }
             shared_expert_add_subpass(q, shape, rows, x, w, T.rsc, G.pass_rows, T.sg, T.yf + off);
             return start;
           };
@@ -4188,7 +4202,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             k::moe_route_picks(q, shape, sc.route, rows, T.ids + static_cast<size_t>(r_off) * cfg_.topk,
                                T.topw + static_cast<size_t>(r_off) * cfg_.topk, T.sg + r_off);
           }
-          if (c == 0) pf_mark(kPfMoe);
+          if (c == 0) pf_mark_at(kPfMoe, pf_layer, static_cast<int>(k::MoeRowsStage::route));
         }
         } catch (...) {
           idx_barrier.abort();
@@ -4565,7 +4579,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         if (mark.cat >= 0 && cur_ns > prev_ns) {
           const double span = static_cast<double>(cur_ns - prev_ns) * 1e-6;
           ms[mark.cat] += span;
-          if (mark.layer >= 0) pf_layers[static_cast<size_t>(mark.layer)].ms[mark.cat] += span;
+          if (mark.layer >= 0) {
+            auto &p = pf_layers[static_cast<size_t>(mark.layer)];
+            p.ms[mark.cat] += span;
+            if (mark.cat == kPfMoe) p.moe[mark.part] += span;
+          }
         }
       }
       prev_ns = cur_ns;
@@ -4595,14 +4613,19 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       }
       const double wire = p.ms[kPfWire], busy = p.pipelined ? p.wire_busy : wire;
       const double compute = std::accumulate(std::begin(p.ms), std::end(p.ms), 0.0) - wire;
+      auto moe_ms = [&](k::MoeRowsStage s) { return p.moe[static_cast<int>(s)]; };
       std::fprintf(stderr,
                    "[KPROF] [PFLAYER] deepseek41 prefill stage=%s pos0=%lld layer=%d rows=%d pipe=%d uniq=%d | "
                    "gpu=%.2f compute=%.2f wire_wait=%.2f wire_busy=%.2f hide=%.3f idx_wait=%.2f submit=%.2f | "
                    "dense=%.2f csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f mhc=%.2f | "
+                   "moe: route=%.2f group_prequant=%.2f gate_up=%.2f down=%.2f combine=%.2f shared=%.2f other=%.2f | "
                    "cold=%d pieces=%d drain=%.2f stream=%.2f fill=%.2f fill_wait=%.2f card_wait=%.2f ms\n",
                    stage.c_str(), static_cast<long long>(pos0), l, p.rows, p.pipelined ? 1 : 0, p.unique, compute + wire, compute,
                    wire, busy, busy > 0.0 ? 1.0 - wire / busy : 0.0, p.idx_wait, p.submit, p.ms[kPfDense], p.ms[kPfCsaIdx],
-                   p.ms[kPfCsaAttn], p.ms[kPfEngram], p.ms[kPfMoe], p.ms[kPfMhc], p.cold, p.pieces, p.drain, p.stream, p.fill,
+                   p.ms[kPfCsaAttn], p.ms[kPfEngram], p.ms[kPfMoe], p.ms[kPfMhc], moe_ms(k::MoeRowsStage::route),
+                   moe_ms(k::MoeRowsStage::group_prequant), moe_ms(k::MoeRowsStage::gate_up), moe_ms(k::MoeRowsStage::down),
+                   moe_ms(k::MoeRowsStage::combine), moe_ms(k::MoeRowsStage::shared), moe_ms(k::MoeRowsStage::other), p.cold,
+                   p.pieces, p.drain, p.stream, p.fill,
                    p.fill_wait, p.card_wait);
     }
   }
