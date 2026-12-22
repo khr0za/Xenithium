@@ -3,11 +3,23 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
+#include <vector>
+
 #include <sycl/sycl.hpp>
 
 namespace xenithium::arch::nemochonk {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
+
+// Profiling: several kernels make more launches than the one whose event they return. While a log is set, those on
+// its queue are written there. Null (the default) = no log. Not thread-safe: the model's own thread sets and runs it.
+enum class Stage : uint8_t { conv, experts, score, select };
+struct LaunchLog {
+  const sycl::queue *queue = nullptr;
+  std::vector<std::pair<Stage, sycl::event>> launches;
+};
+void log_launches(LaunchLog *log);
 
 // Wide residual read + RMSNorm:
 //   mix[r, d] = sum_{s=0}^{S-1} bf16(sigmoid(read_logit[s])) * R[r, s, d]

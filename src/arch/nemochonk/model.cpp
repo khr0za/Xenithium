@@ -377,7 +377,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
 
   const auto t0 = Clock::now();
   prof_ = fab_.profiling() && util::env_flag("XEN_DEC_PROFILE");
-  if (prof_) use_graphs_ = false;
+  if (prof_) {
+    use_graphs_ = false;
+    prof_log_.queue = &fab_.compute(0);
+    log_launches(&prof_log_);
+  }
   load_weights(loader, model_dir, opt.draft_head);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   stats_.total_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -397,6 +401,10 @@ enum ProfCat {
   kProfGdpRec,
   kProfGdpNorm,
   kProfDsaGemm,
+  kProfDsaPrep,
+  kProfDsaScore,
+  kProfDsaSelect,
+  kProfDsaShare,
   kProfDsaAttn,
   kProfDenseFfn,
   kProfSharedFfn,
@@ -406,51 +414,71 @@ enum ProfCat {
   kProfMoeUp,
   kProfAllReduce,
   kProfLmHead,
+  kProfMtpGemm,
+  kProfMtpAttn,
+  kProfMtpMoe,
+  kProfMtpPick,
   kProfCount
 };
 constexpr const char *kProfNames[kProfCount] = {
     "embed",      "wide_read", "wide_write", "gdp_gemm",   "gdp_conv",   "gdp_rec",
-    "gdp_norm",   "dsa_gemm",  "dsa_attn",   "dense_ffn",  "shared_ffn", "moe_router",
-    "moe_w1",     "moe_w2",    "moe_up",     "all_reduce", "lm_head"};
+    "gdp_norm",   "dsa_gemm",  "dsa_prep",   "dsa_score",  "dsa_select", "dsa_share",
+    "dsa_attn",   "dense_ffn",  "shared_ffn", "moe_router",
+    "moe_w1",     "moe_w2",    "moe_up",     "all_reduce", "lm_head",
+    "mtp_gemm",   "mtp_attn",   "mtp_moe",    "mtp_pick"};
 }  // namespace
 
 void Model::prof_rec(int bucket, sycl::event ev) {
   if (prof_) prof_evs_.emplace_back(bucket, std::move(ev));
 }
 
-void Model::prof_flush(const char *tag, double wall_ms) {
-  if (!prof_ || prof_evs_.empty()) return;
+// One line per call, card 0's launches in the order they ran. For each stage: its kernels' own time + the idle time
+// before them (submission, or a launch this profile does not name) / launches. busy + idle of all stages = span.
+void Model::prof_flush(const char *tag, int rows, int64_t pos, Clock::time_point t0) {
+  if (!prof_) return;
+  const auto ms_since = [&t0] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+  const double submit = ms_since();
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
-  double ms[kProfCount] = {};
-  int cnt[kProfCount] = {};
-  uint64_t t_min = UINT64_MAX, t_max = 0;
-  for (auto &[b, ev] : prof_evs_) {
-    const uint64_t s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
-    const uint64_t e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
-    ms[b] += static_cast<double>(e - s) * 1e-6;
-    cnt[b] += 1;
-    if (s < t_min) t_min = s;
-    if (e > t_max) t_max = e;
+  const double wall = ms_since();
+  for (auto &[stage, ev] : prof_log_.launches) {
+    const int b = stage == Stage::conv      ? kProfGdpConv
+                  : stage == Stage::experts ? kProfMoeW2
+                  : stage == Stage::score   ? kProfDsaScore
+                                            : kProfDsaSelect;
+    prof_evs_.emplace_back(b, std::move(ev));
   }
-  double gpu_sum = 0.0;
-  int total_calls = 0;
-  for (int i = 0; i < kProfCount; ++i) {
-    gpu_sum += ms[i];
-    total_calls += cnt[i];
-  }
-  const double gpu_span = (t_max > t_min) ? static_cast<double>(t_max - t_min) * 1e-6 : 0.0;
-  std::fprintf(stderr, "\n=== nemochonk profile [%s] wall=%.2f ms | gpu_span=%.2f ms | gpu_sum=%.2f ms | gaps=%.2f ms | kernels=%d ===\n",
-               tag, wall_ms, gpu_span, gpu_sum, gpu_span - gpu_sum, total_calls);
-  for (int i = 0; i < kProfCount; ++i) {
-    if (cnt[i] == 0) continue;
-    std::fprintf(stderr, "  %-12s : %6.2f ms (%5.1f%% of span, %4d calls, %6.1f us/call)\n",
-                 kProfNames[i], ms[i], gpu_span > 0 ? (100.0 * ms[i] / gpu_span) : 0.0,
-                 cnt[i], 1000.0 * ms[i] / cnt[i]);
-  }
+  prof_log_.launches.clear();
+  struct Span {
+    uint64_t start, end;
+    int bucket;
+  };
+  std::vector<Span> spans;
+  spans.reserve(prof_evs_.size());
+  for (auto &[b, ev] : prof_evs_)
+    spans.push_back({ev.get_profiling_info<sycl::info::event_profiling::command_start>(),
+                     ev.get_profiling_info<sycl::info::event_profiling::command_end>(), b});
   prof_evs_.clear();
+  if (spans.empty()) return;
+  std::sort(spans.begin(), spans.end(), [](const Span &a, const Span &b) { return a.start < b.start; });
+  double busy[kProfCount] = {}, idle[kProfCount] = {};
+  int calls[kProfCount] = {};
+  uint64_t at = spans.front().start;
+  for (const Span &sp : spans) {
+    if (sp.start > at) idle[sp.bucket] += static_cast<double>(sp.start - at) * 1e-6;
+    const uint64_t from = std::max(at, sp.start);
+    if (sp.end > from) busy[sp.bucket] += static_cast<double>(sp.end - from) * 1e-6;
+    at = std::max(at, sp.end);
+    ++calls[sp.bucket];
+  }
+  std::fprintf(stderr, "nemochonk profile: %s rows %d pos %lld wall %.3f submit %.3f span %.3f ms |", tag, rows,
+               static_cast<long long>(pos), wall, submit, static_cast<double>(at - spans.front().start) * 1e-6);
+  for (int i = 0; i < kProfCount; ++i)
+    if (calls[i]) std::fprintf(stderr, " %s %.3f+%.3f/%d", kProfNames[i], busy[i], idle[i], calls[i]);
+  std::fprintf(stderr, "\n");
 }
 
 Model::~Model() {
+  if (prof_) log_launches(nullptr);
   graphs_.reset();
   for (int c = 0; c < nc_; ++c) {
     if (card_[c]) {
@@ -1454,7 +1482,8 @@ sycl::event Model::gemm_card_ev(int c, int rows, const bf16 *x, const k::DenseWe
 }
 
 void Model::gemm_card(int c, int rows, const bf16 *x, const k::DenseWeights &w, float *y_f32, bf16 *y_b16) {
-  (void)gemm_card_ev(c, rows, x, w, y_f32, y_b16);
+  const auto ev = gemm_card_ev(c, rows, x, w, y_f32, y_b16);
+  if (c == 0) prof_rec(kProfMtpGemm, ev);  // the drafter's GEMMs: the trunk calls gemm_card_ev
 }
 
 sycl::event Model::all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]) {
@@ -1529,7 +1558,8 @@ void Model::exchange_index_rows(int rows, bool decode) {
   }
   for (int c = 0; c < 2; ++c) {
     auto &q = fab_.compute(c);
-    k::pair_split_wait(q, sp[c], seq);
+    const auto ev = k::pair_split_wait(q, sp[c], seq);
+    if (c == 0) prof_rec(kProfDsaShare, ev);
     // Replayed graphs reuse their captured tag. Consume it before the
     // attention output all-reduce, which gates the next peer write.
     if (decode) q.memset(sp[c].flags + k::kPairSplitOutWord, 0, 4 * sizeof(uint32_t));
@@ -1667,14 +1697,14 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                                       k_src, v_src, dsa_stride, cm.dsa_k_cache[ai], cm.dsa_v_cache[ai]);
           }
         }
-        if (c == 0) prof_rec(kProfDsaAttn, ekv);
+        if (c == 0) prof_rec(kProfDsaPrep, ekv);
 
         // Indexer K update (always maintain indexer K cache so contexts crossing 2048 work seamlessly)
         if (bs.has_indexer) {
           const float *ik_src = cm.qkv_f32 + local_q_dim + 2 * kv_dim;
           auto ei2 = layernorm_f32_to_bf16(q, rows, cfg_.dsa_idx_dim, ik_src, dsa_stride, lw.idx_k_norm_w, lw.idx_k_norm_b,
                                            static_cast<float>(cfg_.dsa_norm_eps), cm.idx_k_bf16);
-          if (c == 0) prof_rec(kProfDsaAttn, ei2);
+          if (c == 0) prof_rec(kProfDsaPrep, ei2);
           if (is_prefill) {
             sycl::event ei3;
             if (kv_int8_) {
@@ -1685,14 +1715,14 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
               ei3 = dsa_idx_k_write_prefill(q, rows, cfg_.dsa_idx_dim, pos0, cm.idx_k_bf16,
                                             cm.dsa_idx_k_cache[ai] + slot_tok_off * cfg_.dsa_idx_dim);
             }
-            if (c == 0) prof_rec(kProfDsaAttn, ei3);
+            if (c == 0) prof_rec(kProfDsaPrep, ei3);
             if (need_sparse) {
               auto ei4 = layernorm_bf16(q, rows, H, cm.x_attn, lw.idx_q_norm_w, lw.idx_q_norm_b,
                                         static_cast<float>(cfg_.dsa_norm_eps), cm.idx_q_in);
               auto ei5 = gemm_card_ev(c, rows, cm.idx_q_in, lw.idx_wq_b, cm.idx_q_f32);
               auto ei6 = gemm_card_ev(c, rows, cm.x_attn, lw.idx_weights_proj, cm.idx_w_f32);
               if (c == 0) {
-                prof_rec(kProfDsaAttn, ei4);
+                prof_rec(kProfDsaPrep, ei4);
                 prof_rec(kProfDsaGemm, ei5);
                 prof_rec(kProfDsaGemm, ei6);
               }
@@ -1720,7 +1750,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                       cm.dsa_idx_k_cache[ai] + slot_tok_off * cfg_.dsa_idx_dim, cm.idx_scores,
                       cm.idx_topk + static_cast<size_t>(r0) * cfg_.dsa_topk, cm.idx_work);
                 }
-                if (c == 0) prof_rec(kProfDsaAttn, ei7);
+                if (c == 0) prof_rec(kProfDsaSelect, ei7);
               }
             }
           } else {
@@ -1732,7 +1762,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
               ei3 = dsa_idx_k_write_decode(q, rows, cfg_.dsa_idx_dim, cap_, cm.d_slots, cm.d_positions,
                                            cm.idx_k_bf16, cm.dsa_idx_k_cache[ai]);
             }
-            if (c == 0) prof_rec(kProfDsaAttn, ei3);
+            if (c == 0) prof_rec(kProfDsaPrep, ei3);
             if (need_sparse) {
               auto ei4 = layernorm_bf16(q, rows, H, cm.x_attn, lw.idx_q_norm_w, lw.idx_q_norm_b,
                                         static_cast<float>(cfg_.dsa_norm_eps), cm.idx_q_in);
@@ -1754,10 +1784,10 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                                               cm.dsa_idx_k_cache[ai], cm.idx_scores, cm.idx_topk, cm.idx_work);
               }
               if (c == 0) {
-                prof_rec(kProfDsaAttn, ei4);
+                prof_rec(kProfDsaPrep, ei4);
                 prof_rec(kProfDsaGemm, ei5);
                 prof_rec(kProfDsaGemm, ei6);
-                prof_rec(kProfDsaAttn, ei7);
+                prof_rec(kProfDsaSelect, ei7);
               }
             }
           }
@@ -1984,7 +2014,7 @@ void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *
   {
     float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
     bf16 *outs[kMaxCards] = {card_[0]->mtp_x, card_[1]->mtp_x};
-    (void)all_reduce(rows, H, parts, outs);
+    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
   }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
@@ -2044,7 +2074,7 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
   {
     float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
     bf16 *outs[kMaxCards] = {card_[0]->mtp_x, card_[1]->mtp_x};
-    (void)all_reduce(rows, H, parts, outs);
+    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
   }
 
   const bool share = !kv_only && kv_int8_ && rows >= 2 && nc_ == 2 && decode_grid_len >= 65536;
@@ -2103,9 +2133,10 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     const auto &mw = cm.mtp;
     const int32_t *topk_ptr = decode_grid_len > 0 ? cm.idx_topk : nullptr;
     if (kv_int8_) {
-      dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+      const auto ea = dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
                         cm.qkv_f32, dsa_stride, cm.mtp_k_cache_i8, cm.mtp_k_scale,
                         cm.mtp_v_cache_i8, cm.mtp_v_scale, topk_ptr, cfg_.dsa_topk, cm.gdp_o, cm.mqa_work);
+      if (c == 0) prof_rec(kProfMtpAttn, ea);
     } else {
       dsa_mqa_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
                      cm.qkv_f32, dsa_stride, cm.mtp_k_cache, cm.mtp_v_cache, topk_ptr, cfg_.dsa_topk, cm.gdp_o);
@@ -2116,7 +2147,7 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
   {
     float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
     bf16 *outs[kMaxCards] = {card_[0]->y_attn, card_[1]->y_attn};
-    (void)all_reduce(rows, H, parts, outs);
+    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
   }
 
   // 3. Residual add + Shared FFN + Shortcut Routed MoE
@@ -2133,7 +2164,7 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
   {
     float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
     bf16 *outs[kMaxCards] = {card_[0]->y_sh, card_[1]->y_sh};
-    (void)all_reduce(rows, H, parts, outs);
+    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
   }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
@@ -2146,16 +2177,18 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
                       cm.part_latent, cm.z_in, cfg_.latent_dim);
     const MoeTileScratch *ts = (rows > 8) ? &cm.moe_tiles : nullptr;
     if (ts) moe_build_tiles(q, rows, cfg_.topk, cfg_.num_experts, cm.topk_ids, *ts);
-    moe_mxfp4_w1_act(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim, clamp_scale,
+    const auto ew1 = moe_mxfp4_w1_act(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim, clamp_scale,
                      cm.z_in, cm.topk_ids, mw.exp_w1_data_ptrs, mw.exp_w1_scale_ptrs, cm.moe_h, ts, cfg_.num_experts);
-    moe_mxfp4_w2_accum(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim,
+    if (c == 0) prof_rec(kProfMtpMoe, ew1);
+    const auto ew2 = moe_mxfp4_w2_accum(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim,
                        cm.moe_h, cm.topk_ids, cm.topk_weights, mw.exp_w2_data_ptrs, mw.exp_w2_scale_ptrs,
                        cm.part_latent, ts, cfg_.num_experts);
+    if (c == 0) prof_rec(kProfMtpMoe, ew2);
   }
   {
     float *parts[kMaxCards] = {card_[0]->part_latent, card_[1]->part_latent};
     bf16 *outs[kMaxCards] = {card_[0]->z_out, card_[1]->z_out};
-    (void)all_reduce(rows, cfg_.latent_dim, parts, outs);
+    prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, parts, outs));
   }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
@@ -2183,8 +2216,9 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
                       0, 0, fixed_slot < 0 ? cm.d_seg_recs : nullptr, k::kSegRec, 1, fixed_slot,
                       cm.d_noise, draft_pass);
     }
-    k::greedy_pick(q, cm.logits_f32, cm.vocab_local, lm_rows, cm.vocab_local, cm.vocab_base,
+    const auto ep = k::greedy_pick(q, cm.logits_f32, cm.vocab_local, lm_rows, cm.vocab_local, cm.vocab_base,
                    cm.pick_scratch, &cm.pick_wire, cm.mtp_tok[out_buf]);
+    if (c == 0) prof_rec(kProfMtpPick, ep);
   }
 }
 
@@ -2221,10 +2255,7 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
       run_mtp_prefill_kv(slot, pos0, kv_rows, nxt.data());
     }
   }
-  if (prof_) {
-    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
-    prof_flush("prefill", std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-  }
+  prof_flush("prefill", n, pos0, t0);
   pos_[static_cast<size_t>(slot)] = pos0 + n;
 }
 
@@ -2355,10 +2386,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
   }
   run_blocks(batch, false, -1, 0, decode_grid_len);
   run_head(batch, 0);
-  if (prof_) {
-    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
-    prof_flush("decode", std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-  }
+  prof_flush("decode", batch, max_len, t0);
   for (int b = 0; b < batch; ++b) pos_[static_cast<size_t>(h_slots_[b])]++;
 }
 
@@ -2427,6 +2455,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
   };
 
   wait_meta_evs();
+  const auto t0 = Clock::now();
   const bool use_noise = (max_d > 0 && h_noise_ != nullptr && h_noise_[slot].inv_t > 0.0f);
   // Pass 1: (last_h_slots[slot], first) at MTP KV pos = p_last (distinct chain slot per depth avoids H2D overwrite race)
   h_tokens_[0] = first;
@@ -2465,6 +2494,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
     fab_.compute(0).memcpy(&out[static_cast<size_t>(d)], card_[0]->mtp_tok[nxt_buf], sizeof(int32_t));
     cur_buf = nxt_buf;
   }
+  prof_flush("first_drafts", 1, p_last, t0);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   return out;
 }
@@ -2574,6 +2604,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
     return;
   }
 
+  const auto t0 = Clock::now();
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(total_rows) * sizeof(int32_t)));
@@ -2584,6 +2615,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
   }
   run_blocks(total_rows, false, -1, 0, decode_grid_len, n_segs, seg_rows);
   run_head(total_rows, 0, false, -1, /*save_verify_h=*/true);
+  prof_flush("verify", total_rows, max_len, t0);
   last_rows_ = total_rows;
   last_pick_row_ = 0;
 }
@@ -2742,7 +2774,9 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     wire_parity_ = it->second.end_wire_parity;
     rows_wire_parity_ = it->second.end_rows_wire_parity;
   } else {
+    const auto t0 = Clock::now();
     emit_accept_body();
+    prof_flush("accept", total_kept, max_len_all, t0);
   }
 
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(n_segs));
