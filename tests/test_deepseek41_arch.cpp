@@ -1092,9 +1092,8 @@ void pp2_balanced_split() {
            "PP2 UD-Q4_K_XL bare stays at split=20 (Stage 0 already >= Stage 1)");
   }
   {
-    // PP2 + GPU DSpark on UD-Q4_K_XL: host-pinned Stage 1 token_embd cuts Stage 1 overflow by 1.233 GiB
-    // (beating legacy split=21 while keeping split=20 with zero cross-stage kv[20]), and explicit legacy VRAM
-    // skew still exercises odd-split balancing (20 -> 21).
+    // PP2 + GPU DSpark on UD-Q4_K_XL: no split fits. Split 20 has the lower peak overflow, but Stage 1 also runs DSpark
+    // in each cycle, so split 21 has the shorter cycle. Even splits only: 20.
     d::pp2::SplitInput in;
     d::card_dense_bytes_by_layer(full, 4, 1, true, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
     in.layer_experts = q4_exp;
@@ -1116,10 +1115,11 @@ void pp2_balanced_split() {
     legacy.even_only = true;
     const auto plan_even = d::pp2::plan_balanced_split(full, legacy);
     const uint64_t peak21 = std::max(plan_any.stage0.overflow_bytes, plan_any.stage1.overflow_bytes);
-    expect(host_any.split_layer == 20 && host_even.split_layer == 20 && host_any.cross.empty() &&
+    expect(host_any.split_layer == 21 && host_even.split_layer == 20 && host_even.cross.empty() &&
+               host_any.cross.kv_sources == std::vector<int>{20} && host_any.stage1.overflow_bytes > 0 &&
                host_any.stage1.overflow_bytes < peak21 && plan_any.split_layer == 21 &&
                peak21 + (800ull << 20) < s1_20.overflow_bytes && plan_even.split_layer == 20,
-           "PP2 UD-Q4_K_XL + DSpark keeps split=20 with lower peak overflow under host-pinned embed (legacy VRAM skew shifts 20->21)");
+           "PP2 UD-Q4_K_XL + DSpark takes split=21: Stage 1's DSpark time counts as overflow");
   }
 }
 

@@ -258,6 +258,10 @@ inline StageBudget evaluate_stage(const Config &cfg, const SplitInput &in, int s
   return b;
 }
 
+// Stage 1 runs DSpark in each cycle too. Wave 5 (UD-Q4_K_XL, 16 slots, depth 2): 6 ms, the time that about 1.5 GiB more
+// overflow costs a stage.
+inline constexpr uint64_t kDsparkOverflowBytes = 1536ull << 20;
+
 inline SplitPlan plan_balanced_split(const Config &cfg, const SplitInput &in) {
   if (static_cast<int>(in.layer_dense.size()) != layers || static_cast<int>(in.layer_experts.size()) != layers)
     throw std::invalid_argument("deepseek41 PP2 split planner requires 40 per-layer dense and expert sizes");
@@ -278,9 +282,13 @@ inline SplitPlan plan_balanced_split(const Config &cfg, const SplitInput &in) {
   if (base.stage0.total_bytes >= base.stage1.total_bytes) return base;
 
   SplitPlan best = base;
+  // The overflow of the slower stage, which sets the decode cycle.
+  auto max_ov = [&](const SplitPlan &p) {
+    const uint64_t drafter = p.stage1.dspark_bytes > 0 && !in.even_only ? kDsparkOverflowBytes : 0;
+    return std::max(p.stage0.overflow_bytes, p.stage1.overflow_bytes + drafter);
+  };
   auto better = [&](const SplitPlan &a, const SplitPlan &b) {
-    const uint64_t a_max_ov = std::max(a.stage0.overflow_bytes, a.stage1.overflow_bytes);
-    const uint64_t b_max_ov = std::max(b.stage0.overflow_bytes, b.stage1.overflow_bytes);
+    const uint64_t a_max_ov = max_ov(a), b_max_ov = max_ov(b);
     if (a_max_ov != b_max_ov) return a_max_ov < b_max_ov;
     const uint64_t a_tot_ov = a.stage0.overflow_bytes + a.stage1.overflow_bytes;
     const uint64_t b_tot_ov = b.stage0.overflow_bytes + b.stage1.overflow_bytes;

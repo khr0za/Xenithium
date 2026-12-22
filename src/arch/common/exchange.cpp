@@ -7,10 +7,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include <sycl/sycl.hpp>
 
@@ -43,6 +45,13 @@ std::array<Span, 3> gguf_spans(const IqExpertStore &s, int m, int e) {
     return Span{a & ~(page - 1), a + n};
   };
   return {span(v.gate, gu), span(v.up, gu), span(v.down, dn)};
+}
+
+void pin_thread(int cpu) {  // the calling thread
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 }
 
 bool event_done(const sycl::event &e) {
@@ -92,6 +101,7 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   // the scorer on the CPU after the worker's when there is one: a gather or back_fill batch then does not delay a score
   const int hw = static_cast<int>(std::thread::hardware_concurrency());
   so.async = !o.sync, so.cpu = o.worker_cpu >= 0 && o.worker_cpu + 1 < hw ? o.worker_cpu + 1 : o.worker_cpu;
+  mate_cpu_ = so.cpu != o.worker_cpu ? so.cpu : -1;
   score_ = std::make_unique<ExchangeScorer>(M_, E_, std::move(hot), t.rank, so, seen.data());
   if (o.async_tick && !o.sync) {
     dma_ = std::make_unique<Counters>();
@@ -335,11 +345,25 @@ void ExpertExchange::run_worker_job(Batch &b) {
     // The store's direct cache holds the cold experts, and the page cache holds none: no page drop, no read through the
     // map. The entering expert comes from the cache or from an O_DIRECT read; the leaving one is read into the cache
     // (full slab: the entering one is always in the slab, and the leaving one comes back from VRAM, start_copies).
-    for (Move &x : b.moves) {
-      x.cold = false;
-      x.ok = store_.gather_cards(x.m, x.in, x.stage.data());
-      if (x.ok && !store_.full()) store_.prefetch(x.m, x.out);
-    }
+    std::atomic<size_t> next{0};
+    auto gather = [&] {
+      for (size_t i; (i = next.fetch_add(1)) < b.moves.size();) {
+        Move &x = b.moves[i];
+        x.cold = false;
+        x.ok = store_.gather_cards(x.m, x.in, x.stage.data());
+        if (x.ok && !store_.full()) store_.prefetch(x.m, x.out);
+      }
+    };
+    // Every entering expert is in memory (mirror, full slab): the scorer's CPU, almost idle, cuts half of them. One
+    // thread needs 64 ms for 8 experts on 4 cards, more than a decode step, and the next batch waits for it.
+    std::thread mate;
+    if (!o_.sync && mate_cpu_ >= 0 && b.moves.size() > 1 && (store_.mirror() || store_.full()))
+      mate = std::thread([&] {
+        pin_thread(mate_cpu_);
+        gather();
+      });
+    gather();
+    if (mate.joinable()) mate.join();
     b.prefetch_ms = 0;
     b.worker_ms = ms_since(t0);
     return;
@@ -378,12 +402,7 @@ void ExpertExchange::fill_back(Batch &b) {
 }
 
 void ExpertExchange::worker_main() {
-  if (o_.worker_cpu >= 0) {
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(o_.worker_cpu, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-  }
+  if (o_.worker_cpu >= 0) pin_thread(o_.worker_cpu);
   for (;;) {
     Batch *b = nullptr, *back = nullptr;
     {
