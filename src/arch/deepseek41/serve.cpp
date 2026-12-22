@@ -486,6 +486,48 @@ class Backend final : public serve::Backend {
     return recorded;
   }
 
+  // The same for PP2 x TP4, where the engine verifies two halves of the streams, one per lane, with two-phase commands.
+  // This sends the same commands (verify_batch puts the logits of lane 0 elsewhere, so the engine would record its graphs
+  // again). Slot 0 is in both halves: a half of empty slots only would get the smallest CSA bound.
+  int prewarm_pp2_graphs(Model &m, const std::vector<int32_t> &unit, bool kv_shared, double budget_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int half = core::pp2_two_mb_first_half(m.slots());
+    std::vector<int> slots;
+    std::vector<int32_t> toks;
+    int recorded = 0;
+    for (int s = 0; s < half; ++s) {
+      spark::active_slot_sample_params()[static_cast<size_t>(s)] = {};
+      if (s > 0) m.begin_sequence(s);
+      if (s > 0 && kv_shared && !m.kv_reserve(s, 1 + m.draft_depth())) return 0;
+      slots.push_back(s);
+    }
+    for (int n = half; n >= 1; --n) {
+      const int w = 1 + adapter_->draft_depth(std::min(2 * n, m.slots()));
+      if (n * w > m.step_rows_cap()) continue;
+      toks.resize(static_cast<size_t>(n * w));
+      for (size_t i = 0; i < toks.size(); ++i) toks[i] = unit[i % unit.size()];
+      for (int lane = 0; lane < 2; ++lane) {
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >= budget_ms)
+          return recorded;
+        pp2::TwoPhaseCmd cmd{};
+        cmd.lane = lane;
+        cmd.slots = slots.data();
+        cmd.count = n;
+        cmd.tokens = toks.data();
+        cmd.seg_rows = w;
+        cmd.rows = n * w;
+        m.begin_verify();
+        for (const auto op : {pp2::TwoPhaseOp::Stage0Start, pp2::TwoPhaseOp::Stage1Finish}) {
+          cmd.op = op;
+          (void)pp2::dispatch_two_phase(m, cmd);
+        }
+        if (m.step_recorded()) ++recorded;
+        for (int s = 0; s < n; ++s) m.discard_suffix(w, s);
+      }
+    }
+    return recorded;
+  }
+
   void prewarm_step_graphs(Model &m, const std::vector<int32_t> &seed) {
     if (!step_graphs_ || m.config().layers != 40 || m.capacity() < 1024) return;
     const bool multi_bound = StepGraphKey::make(1, 0, 1024, 16384, 0, 0).bucket() !=
@@ -536,7 +578,9 @@ class Backend final : public serve::Backend {
     auto elapsed_ms = [&] {
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - batch_ms;
     };
-    constexpr double kBudgetMs = 2600.0, kBatchBudgetMs = 1800.0;
+    constexpr double kBudgetMs = 2600.0, kBatchBudgetMs = 1800.0, kPp2BudgetMs = 3000.0;
+    const auto *pipe = dynamic_cast<const core::Pp2DecodePipeline *>(adapter_.get());
+    const bool pp2_halves = pipe && pipe->pp2_2mb_enabled() && adapter_->draft_depth(m.slots()) > 0;
     const bool batched = m.slots() > 1 && adapter_->unequal_classes() && !util::env_is_one("XEN_DS41_PP2_TP4");
     int recorded = 0, recorded_batch = 0;
     std::string warmed_bounds;
@@ -596,10 +640,11 @@ class Backend final : public serve::Backend {
           m.accept_tree_path(0, root_path, 1);
           m.discard_suffix(1, 0);
         }
-        if (batched && bound == 4096) {  // 2K-4K positions
+        if ((batched || pp2_halves) && bound == 4096) {  // 2K-4K positions
           const double before = elapsed_ms();
           cleanup.used = m.slots();
-          recorded_batch = prewarm_batch_graphs(m, unit, kv_shared, kBatchBudgetMs);
+          recorded_batch = pp2_halves ? prewarm_pp2_graphs(m, unit, kv_shared, kPp2BudgetMs)
+                                      : prewarm_batch_graphs(m, unit, kv_shared, kBatchBudgetMs);
           batch_ms += elapsed_ms() - before;
         }
         if (!warmed_bounds.empty()) warmed_bounds += ", ";
