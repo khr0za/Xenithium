@@ -45,6 +45,10 @@ const char *kv_name(k::QsaKv kv) {
     default: return "bf16";
   }
 }
+// QsaWeights::v_mean of the int8-v4 cards make_card makes: none; all zero; or a row per kv head (the same on every card
+// that holds the head) as large as the V rows themselves, so a path that leaves the mean out is far off.
+enum class VMean { none, zero, rows };
+VMean g_v_mean = VMean::none;
 
 // bf16 steps between a device value and bf16(ref): |dev - r| over the bf16 spacing at max(|r|, the row's rms) (2^(e - 8)
 // for a magnitude in [2^(e-1), 2^e)); the rms floor keeps values that cancel to near zero from counting tiny spacings
@@ -126,7 +130,7 @@ struct Fnv {
 };
 void digest(const std::string &key, const Fnv &f) { std::printf("[DIGEST] %s %016llx\n", key.c_str(), static_cast<unsigned long long>(f.h)); }
 std::string dkey(const k::QsaShape &s, const char *kvn, const char *what) {
-  return "G" + std::to_string(s.lgrp()) + "/q" + std::to_string(s.q_heads) + "/" + kvn + "/" + what;
+  return "G" + std::to_string(s.lgrp()) + "/q" + std::to_string(s.q_heads) + "/" + kvn + (g_v_mean == VMean::none ? "/" : "/centred/") + what;
 }
 
 // ---------------------------------------------------------------- select
@@ -244,6 +248,7 @@ struct Card {
   k::QsaShape s;
   k::QsaWeights w;
   std::vector<float> qkv_deq, o_deq;  // reference weights of this card
+  std::vector<float> v_mean;          // host copy of w.v_mean [hkv][256] (g_v_mean), empty without
   k::QsaCache c;
   k::QsaScratch sc;
   k::PairWire wire;
@@ -315,6 +320,18 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   d.w.k_norm = reinterpret_cast<const bf16 *>(up(f, c, bits(m.kn), d.mem));
   d.w.iq_norm = reinterpret_cast<const bf16 *>(up(f, c, bits(m.iqn), d.mem));
   d.w.ik_norm = reinterpret_cast<const bf16 *>(up(f, c, bits(m.ikn), d.mem));
+  if (g_v_mean != VMean::none && k::qsa_kv_v4(kv)) {
+    // the size of a V value for x of size 1, as a power of two (the V rows are the last ones of qkv)
+    const size_t vrows = static_cast<size_t>(m.s.kv_heads) * D;
+    double ss = 0;
+    for (size_t i = m.qkv.size() - vrows * H; i < m.qkv.size(); ++i) ss += static_cast<double>(m.qkv[i]) * m.qkv[i];
+    const float sd = std::ldexp(1.f, std::ilogb(std::sqrt(ss / static_cast<double>(vrows))));
+    std::mt19937 mr(4711);
+    std::vector<float> all(vrows);
+    for (auto &v : all) v = g_v_mean == VMean::zero ? 0.f : bfr(test_gauss(mr) * sd);
+    d.v_mean.assign(all.begin() + s.kv0() * D, all.begin() + (s.kv0() + hkv) * D);
+    d.w.v_mean = up(f, c, d.v_mean, d.mem);
+  }
   // cache: logical pages -> physical pages of a pool
   const int lp = cap / k::kQsaPage;
   d.pool_pages = lp * pool_mul;
@@ -523,7 +540,7 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
           for (int j = 0; j < D; ++j) kref[j] = static_cast<float>(cd[j]) * sc;
           if (v4) {
             uint16_t gs[k::kQsaV4Scales];
-            k::qsa_ref_v4(vv.data(), cd.data(), gs);
+            k::qsa_ref_v4(vv.data(), cd.data(), gs, d.v_mean.empty() ? nullptr : &d.v_mean[static_cast<size_t>(kh) * D]);
             for (int j = 0; j < D; ++j) vref[j] = static_cast<float>(cd[j]) * k::bf16_value(gs[j / k::kQsaV4Group]);
           } else {
             k::qsa_ref_i8(vv.data(), D, cd.data(), &sc);
@@ -573,6 +590,9 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
           }
         if (v4)  // the stored rows back in the original basis (int8-v4 stores V rotated; the transform is its own inverse)
           for (size_t t2 = 0; t2 < toks.size(); ++t2) k::qsa_ref_vrot(V.data() + t2 * D, D);
+        if (!d.v_mean.empty())  // centred: the stored rows are v - mean
+          for (size_t t2 = 0; t2 < toks.size(); ++t2)
+            for (int j = 0; j < D; ++j) V[t2 * D + j] += d.v_mean[static_cast<size_t>(kh) * D + j];
         for (int hh = 0; hh < s.grp(); ++hh) {
           const int h = kh * s.grp() + hh;
           std::vector<double> oo(D);
@@ -1167,6 +1187,25 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
     std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, xmx prefill attention: run to run and by %d-row launches bit-identical", tag, M, p0,
                   kRowsWide);
     expect(bx2.attn == bx.attn && bx2.out == bx.out && bxw.attn == bx.attn && bxw.out == bx.out && bxw.next == bx.next, what);
+  }
+  if (k::qsa_kv_v4(kv)) {  // the calibration's sums (QsaRowsScratch::v_sum): the call's V rows, added to what the buffer holds
+    const size_t n = static_cast<size_t>(s.hkv()) * 256, ldy = static_cast<size_t>(d.w.qkv.n);
+    rs.v_sum = static_cast<float *>(dev(n * 4));
+    d.q->fill(rs.v_sum, 1.f, n).wait();
+    const Got bs = path(true);
+    const auto sums = rd(*d.q, rs.v_sum, n), y = rd(*d.q, rs.y, static_cast<size_t>(M) * ldy);
+    rs.v_sum = nullptr;
+    bool ok = true;
+    for (size_t j = 0; j < n; ++j) {
+      double want = 1, mag = 1;
+      for (int r = 0; r < M; ++r) {
+        const double v = bfr(y[static_cast<size_t>(r) * ldy + static_cast<size_t>(s.q_n()) + n + j]);
+        want += v, mag += std::fabs(v);
+      }
+      ok &= std::fabs(sums[j] - want) <= 1e-5 * mag;
+    }
+    std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d: v_sum == the sum of the call's V rows per kv head and dim; the outputs keep their bits", tag, M, p0);
+    expect(ok && bs.attn == b8.attn && bs.out == b8.out && bs.v == b8.v, what);
   }
   free_card(f, d);
 }
@@ -1990,6 +2029,32 @@ void test_every(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
   free_card(f, e);
 }
 
+// Centred V (QsaWeights::v_mean): all-zero means == no means, bit for bit (the finish's added launch form changes
+// nothing by itself); means with another KV refuse.
+void test_v_mean_zero(xenithium::Fabric &f, const Model &m, const char *tag) {
+  const auto plan = make_plan(2400, 77);
+  const auto run = [&](VMean means) {
+    g_v_mean = means;
+    Card d = make_card(f, 0, m, 1, k::QsaKv::i8v4, 1, false, 0);
+    g_v_mean = VMean::none;
+    Trace t = run_plan(d, m, plan, 1000, 0, {}, nullptr, nullptr, nullptr, nullptr);
+    free_card(f, d);
+    return t;
+  };
+  const Trace a = run(VMean::none), b = run(VMean::zero);
+  expect(a.out == b.out && a.attn == b.attn && a.sel == b.sel, std::string(tag) + ", int8-v4 KV: all-zero V means == no means: out, attn, selection, bit for bit");
+  Card e = make_card(f, 0, m, 1, k::QsaKv::i8, 1, false, 0);
+  e.w.v_mean = static_cast<const float *>(e.dev(f, 0, 2 * 256 * 4));
+  bool refused = false;
+  try {
+    k::qsa_decode(*e.q, e.s, 4, e.x, e.w, e.c, e.rope, k::QsaStep{e.pos, 4}, e.sc, nullptr, 0, e.out);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  expect(refused, "V means with the int8 KV: qsa_decode refuses");
+  free_card(f, e);
+}
+
 // XEN_TEST_QSA_ONLY=a,b,...: run only these sections (default: all of them)
 bool section(const char *name) {
   const char *e = std::getenv("XEN_TEST_QSA_ONLY");
@@ -2086,6 +2151,43 @@ int main() {
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_rows(f, im8, kv, 6, 37, "group 8, integer data,");  // (int8-v4: g6's short xmx rows at 8 heads)
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
       }
+    }
+    // Centred V: every int8-v4 path again with means as large as the V rows (a finish without the mean fails): decode
+    // against the references, segments, every, trees, the prompt rows (SIMD, and xmx at 6 and 8 q heads), the cards'
+    // splits
+    if (section("centred")) {
+      const k::QsaKv v4 = k::QsaKv::i8v4;
+      const Model m8 = make_model(2048, 31, 16);
+      test_v_mean_zero(f, model, "model dims");
+      g_v_mean = VMean::rows;
+      test_decode(f, model, v4, "centred V, model dims");
+      test_decode(f, m8, v4, "centred V, group 8");
+      test_segments(f, model, v4, "centred V, model dims, int8-v4 KV:");
+      test_every(f, model, v4, "centred V, model dims");
+      test_trees(f, 1, model, v4, {1500, 9000}, "centred V, trees");
+      test_trees(f, 1, m8, v4, {1500, 9000}, "centred V, group 8 trees");
+      test_rows(f, make_int_model(2560, 23), v4, 2000, 300, "centred V, integer data,");
+      const Model im6 = make_int_model(2560, 23, 12), im8 = make_int_model(2048, 33, 16);
+      for (const Model *im : {&im6, &im8}) {
+        const char *t = im == &im6 ? "centred V, group 6, integer data," : "centred V, group 8, integer data,";
+        test_rows(f, *im, v4, 6, 37, t);
+        test_rows(f, *im, v4, 2000, 300, t);
+      }
+      if (f.size() > 1) {
+        test_cards(f, model, v4, "centred V, int8-v4 KV");
+        test_cards(f, m8, v4, "centred V, group 8, int8-v4 KV");
+      }
+      if (loader.size() >= 4) {
+        xenithium::Fabric f4(loader, {0, 1, 2, 3});
+        test_cards(f4, model, v4, "centred V, int8-v4 KV");
+        test_cards_owner(f4, model, v4, "centred V, int8-v4 KV");
+        test_cards_split(f4, model, v4, "centred V, int8-v4");
+        for (const bool split : {false, true}) {
+          test_rows_cards(f4, v4, 2000, 300, split);
+          test_trees(f4, 4, model, v4, {3000}, split ? "centred V, trees, KV split by tokens" : "centred V, trees", split);
+        }
+      }
+      g_v_mean = VMean::none;
     }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

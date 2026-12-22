@@ -325,11 +325,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     throw std::invalid_argument("qwen38 model: 64-row steps on two cards need FP8 or int8 experts (the int4 experts take them on four cards)");
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
+  if (opt.kv_v_mean && opt.kv != k::QsaKv::i8v4)
+    throw std::invalid_argument("qwen38 model: V centring (kv_v_mean) is a form of the int8-v4 KV; load with that KV or without the centring");
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
-  const PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead};
+  const PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead && !opt.ple_ram, .ram = opt.ple_ram};
   if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, ple_opt);
   else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, ple_opt);
   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
@@ -486,6 +488,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       for (int g = 0; g < z.kv_pair_regions; ++g) k::qsa_pair_init(q, sc.pair.inbox + kv_pair_region_words_ * g, R8, qsh.hq());
       sc.pair.error = K.pw.error;
       sc.pair.rows_max = R8;
+    }
+    if (z.qsa_v_mean > 0) {  // int8-v4 V centring: the means (set by calibrate_v_means) and the calibration's sums
+      K.v_mean = static_cast<float *>(dev(z.qsa_v_mean));
+      K.v_sum = static_cast<float *>(dev(z.qsa_v_mean));
     }
     // PLE
     K.ple_st.slot_elems = z.ple_slot_elems;
@@ -1913,13 +1919,9 @@ void Model::dec_owner_init() {
 
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
-  static const std::pair<int, int> hc_ks = [] {
-    std::pair<int, int> v{0, 0};
-    if (const auto e = util::env_text("XEN_HC_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &v.first, &v.second);
-    return v;
-  }();
   if (!dec_by_owner(rows))
-    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, hc_ks.first, hc_ks.second, m.pending);
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, opt_.hc_dec_down_ksplit,
+                       opt_.hc_dec_up_ksplit, m.pending);
   k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
@@ -2071,12 +2073,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.tree = gdn_tree, g.tree_S = K.tree_S;
         k::GdnScratch gsc = K.gsc;
         if (attn_hc) gsc.pending = &attn_sum[c];
-        static const std::pair<int, int> gks = [] {
-          std::pair<int, int> v{0, 0};
-          if (const auto e = util::env_text("XEN_GDN_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &v.first, &v.second);
-          return v;
-        }();
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya, gks.first, gks.second);
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya,
+                                     opt_.gdn_dec_qkvz_ksplit, opt_.gdn_dec_out_ksplit);
         mark(c, StepProfile::gdn, e.qkvz, attn_hc ? e.out : e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }

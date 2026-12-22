@@ -155,6 +155,10 @@ struct ModelOptions {
   // MoE's scratch are laid out by it.
   int step_rows_cap = 0;
   kernels::QsaKv kv = kernels::QsaKv::i8;  // target KV (int8 + one scale per token and kv head)
+  // int8-v4 only: V centred on a fixed mean per QSA layer and kv head (kernels::QsaWeights::v_mean). The means come
+  // from Model::calibrate_v_means (a fixed text's prompt) before any other request; until then the layers run
+  // uncentred.
+  bool kv_v_mean = false;
   // How the two cards of a kv head (four cards: 2 kv heads) store its KV (kernels/attention/qsa.hpp): heads = both all of
   // its tokens; tokens = each every other token (a quarter of the K / V per card; the partner's q heads replicated, one
   // pair exchange per attention layer, a numerics change). The MTP layer's KV follows. Four cards only.
@@ -163,6 +167,7 @@ struct ModelOptions {
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
   int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
+  bool ple_ram = false;  // the PLE table read into host RAM at load (server --ple-ram; the read-ahead is then off)
   // The PLE read-ahead (PleReadAhead; server --ple-read-ahead): a prompt call queues its own n-gram table rows when it
   // starts and the engine's hint queues the next call's (StepModel::prefill_ahead), read on a second reader while the
   // cards compute. The table's bytes either way.
@@ -222,6 +227,10 @@ struct ModelOptions {
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
+  // The decode HC mixers' and GDN projections' k splits (XEN_HC_DEC_KS / XEN_GDN_DEC_KS, parsed in serve.cpp's
+  // model_options by parse_decode_ksplits); 0 = the kernels' own. HC splits keep the bits; GDN splits move the fp32 order.
+  int hc_dec_down_ksplit = 0, hc_dec_up_ksplit = 0;
+  int gdn_dec_qkvz_ksplit = 0, gdn_dec_out_ksplit = 0;
   // Card balance of the MoE: expert TP, each card 1/2 of every routed expert (a load-time
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
@@ -783,6 +792,15 @@ class Model {
   // card 0 first); fn returns false to stop. It waits on both cards per layer: calibration only.
   using GdnCapture = std::function<bool(int layer, int rows, const uint16_t *x, const uint16_t *core)>;
   void set_gdn_capture(GdnCapture fn) { gdn_cap_ = std::move(fn); }
+  // int8-v4 V centring (ModelOptions::kv_v_mean): runs `tokens` (a fixed text, at most the context) as slot 0's prompt
+  // with graphs off, sums every QSA layer's V rows per kv head as the prompt reads them, and points each layer's weights
+  // at its means (kernels::QsaWeights::v_mean; the cards of a kv head take the lowest card's sums, so they hold the
+  // same bits). From then on every writer centres V and every finish adds the mean back. Slot 0 is left empty. Call
+  // once, before any other request (a KV written before it is uncentred) and before any graph is recorded (a graph
+  // keeps the uncentred kernels). Returns the rows the means were taken over.
+  int calibrate_v_means(std::span<const int32_t> tokens);
+  bool centres_v() const { return opt_.kv_v_mean; }  // ModelOptions::kv_v_mean
+  bool v_means_set() const { return v_means_set_; }
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
@@ -1108,6 +1126,11 @@ class Model {
   std::unique_ptr<ExpertStore> experts_;
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
+  bool v_calibrating_ = false;  // calibrate_v_means: the prompt calls sum the QSA layers' V rows (v_calib_sum)
+  bool v_means_set_ = false;    // calibrate_v_means ran: the QSA layers' weights point at their means
+  // calibrate_v_means: card c's sum buffer of QSA layer `layer` while it runs, else null (QsaRowsScratch::v_sum)
+  float *v_calib_sum(int c, int layer) const;
+  void set_v_means(int rows);  // the means from the sums of `rows` rows, into every card and layer (calibrate_v_means)
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;

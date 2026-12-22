@@ -59,6 +59,8 @@ std::vector<st::Rule> option_rules() {
        .why = "only with TP2 (four cards always run by owner rows)"},
       {.id = "qsa-prefill.xmx-needs-int8-v4", .keys = {"XEN_QSA_PREFILL"}, .when = st::is("XEN_KV", "int8-v4"),
        .why = "xmx needs the int8-v4 KV (XEN_KV); simd is the only kernel here", .unsupported = st::Unsupported::refused},
+      {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
+       .why = "centres the int8-v4 KV's values: needs XEN_KV int8-v4"},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
        .when = st::all_of({st::is("XEN_DRAFTER", "1"), dflash}), .why = "needs the DFlash drafter"},
       {.id = "draft-trees.chains-beside-mtp", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
@@ -116,7 +118,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_KV_V4_CENTRE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

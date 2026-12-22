@@ -16,8 +16,10 @@ namespace xenithium::kernels {
 // in the kernel's 8 lanes); rec / rstride / seg_rows: the rows' positions and slots (rows.hpp seg_row); qrows:
 // [rows][hkv x grp][256] (rotated, as the K codes); sel / sel_n: the rows' selected blocks; qcodes:
 // [rows][hkv][kQsaPfXmxQcodeBytes] scratch (QsaRowsScratch::xmx_qcodes); y / ldy: qkv projection (fp32, head h's gate
-// at y[r ldy + 512 h + 256 ..]); out: [rows][hkv x grp][256] gated output. Launches q's codes, then the attention.
+// at y[r ldy + 512 h + 256 ..]); out: [rows][hkv x grp][256] gated output; v_mean: the V means (QsaWeights::v_mean,
+// [hkv][256]; null = none), added in the finish. Launches q's codes, then the attention.
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int grp, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, const float *y, int ldy, qsa_bf16 *out);
+                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, const float *y, int ldy, qsa_bf16 *out,
+                            const float *v_mean = nullptr);
 
 }  // namespace xenithium::kernels

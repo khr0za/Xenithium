@@ -110,6 +110,7 @@ struct DecodeBytes {
   static constexpr int kActBuffers = 4;   // xa, ya, xm, ym
   static constexpr int kWireErrors = 2;   // the pair and MoE wires' error words
   static constexpr int kParities = 2;     // a GDN layer's windows and pending logs per parity
+  static constexpr int kVMeanBuffers = 2;  // qsa_v_mean: the means and the calibration's sums
   size_t act{}, seg{}, lp{}, wire_error{};
   size_t pair_inbox{}, moe_inbox{};
   size_t moe_logits{}, moe_route{}, moe_h{}, moe_partial{}, moe_xr{};
@@ -124,6 +125,9 @@ struct DecodeBytes {
   size_t kv_pair_region_words{};
   int kv_pair_regions{};
   size_t qsa_pend{}, qsa_pair_inbox{};
+  // int8-v4 V centring (ModelOptions::kv_v_mean; 0: off): the QSA layers' V means and the calibration's sums, each
+  // [qsa layers][hkv][256] fp32 (kernels::QsaWeights::v_mean, QsaRowsScratch::v_sum)
+  size_t qsa_v_mean{};
   size_t ple_emb{}, ple_kv{}, ple_gated{};
   size_t expert_table{};  // expert_table_bytes
   // the slots' states (state_bytes); the GDN's per slot in elements, as kernels::GdnState carries them

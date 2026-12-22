@@ -11,8 +11,10 @@
 #include <span>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/qwen38/decode_ksplits.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/settings.hpp"
@@ -123,6 +125,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
   mo.kv_split = o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads;
+  mo.kv_v_mean = o.kv_v4_centre && mo.kv == kernels::QsaKv::i8v4;  // (on by default: another KV has nothing to centre)
   qsa_prefill_options(o, Config::parse(cfg), mo);
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
   mo.mtp_kv = mo.kv;
@@ -131,7 +134,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
-  mo.ple_read_ahead = o.ple_read_ahead;
+  mo.ple_ram = o.ple_ram;
+  mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg));
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
@@ -148,7 +152,10 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.ple_dir = o.ple_dir;  // --ple-dir: the n-gram table from another folder (empty: the model's)
   if (o.lm_head == "int4") throw std::invalid_argument("qwen38: --lm-head int4 alone is not served (use int4-rescore)");
   mo.head_rescore = o.lm_head == "int4-rescore" ? Head::kRescoreTiles : 0;  // auto / int8 = the int8 / bf16 head
-  if (const auto e = util::env_text("XEN_MOE_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &mo.moe_gu_ksplit, &mo.moe_dn_ksplit);
+  // the decode k-split tuning switches (decode_ksplits.hpp: 0 = the kernels' own; a bad value is refused)
+  std::tie(mo.moe_gu_ksplit, mo.moe_dn_ksplit) = parse_decode_ksplits("XEN_MOE_DEC_KS", util::env_text("XEN_MOE_DEC_KS"), "gate_up,down");
+  std::tie(mo.hc_dec_down_ksplit, mo.hc_dec_up_ksplit) = parse_decode_ksplits("XEN_HC_DEC_KS", util::env_text("XEN_HC_DEC_KS"), "down,up");
+  std::tie(mo.gdn_dec_qkvz_ksplit, mo.gdn_dec_out_ksplit) = parse_decode_ksplits("XEN_GDN_DEC_KS", util::env_text("XEN_GDN_DEC_KS"), "qkvz,out");
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
   mo.exchange = o.expert_exchange == "on";
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
@@ -436,8 +443,9 @@ class Backend final : public serve::Backend {
   void drain() override { model_->drain(); }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
-    if (!warmup) return;
     Model &m = *model_;
+    if (m.centres_v()) calibrate_v_means(tok);  // before any request and any graph (Model::calibrate_v_means)
+    if (!warmup) return;
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking
     const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));
@@ -458,6 +466,20 @@ class Backend final : public serve::Backend {
   }
 
  private:
+  // int8-v4 V centring: the V means from the server's fixed calibration text (serve::calibration_tokens), cut to the
+  // context; the ranking of hot experts does not learn from it.
+  void calibrate_v_means(const text::Tokenizer &tok) {
+    Model &m = *model_;
+    std::vector<int32_t> tokens = serve::calibration_tokens(tok);
+    tokens.resize(static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(tokens.size()), m.capacity())));
+    const auto t0 = std::chrono::steady_clock::now();
+    m.set_learning(false);
+    const int rows = m.calibrate_v_means(tokens);
+    m.set_learning(true);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "server: int8-v4 V means from %d calibration tokens (%.0f ms)\n", rows, ms);
+  }
+
   // The layouts' buckets: the first (2,048 tokens: rows that select every block) and the one up to 65,536 tokens
   // (Model::bound_bucket), which together hold every step whose rows sit within 64K tokens.
   static constexpr int64_t kLayoutBoundMax = 65536;

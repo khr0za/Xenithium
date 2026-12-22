@@ -68,6 +68,8 @@
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/device.hpp"
+#include "xenithium/serve/backend.hpp"
+#include "xenithium/text/tokenizer.hpp"
 #include "kv.hpp"
 
 #include "probe.hpp"  // the run-wide flags
@@ -194,6 +196,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     for (const auto &c : st) longest = std::max<int64_t>(longest, static_cast<int64_t>(c.size()));
   mo.context = std::max<int64_t>({context, longest, generate > 0 ? std::max<int64_t>(at, longest) + 16LL * generate + 64 : int64_t{0}});
   mo.kv = probe_kv(kv_bytes);
+  mo.kv_v_mean = g_kv_v4_centre;  // (refused at load without the int8-v4 KV)
   mo.hot = hot;
   mo.threads = threads;
   mo.verify_experts = verify;
@@ -233,6 +236,14 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   q38::Model m(loader, fab, model, mo);
   const auto &ls = m.load_stats();
   const auto &cfg = m.config();
+  if (m.centres_v()) {  // as the server at its start: before any other prompt and any graph
+    xenithium::text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(model, err)) throw std::runtime_error(err);
+    std::vector<int32_t> tokens = xenithium::serve::calibration_tokens(tok);
+    tokens.resize(static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(tokens.size()), m.capacity())));
+    std::printf("model: int8-v4 V means from %d calibration tokens\n", m.calibrate_v_means(tokens));
+  }
   // ----: --gdn-cap FILE, the GDN trunk's calibration inputs from the eager decode steps of the scoring
   // runs (use --rows 4). One of every --gdn-cap-every steps, up to --gdn-cap-rows rows per layer. FILE = XGC1: uint32
   // 'XGC1', int32 hidden, int32 value width, int32 linear layers, then records (int32 layer, int32 rows, bf16 x [rows][hidden],

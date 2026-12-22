@@ -16,7 +16,9 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -26,6 +28,7 @@
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen38/decode_ksplits.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/dspine_head.hpp"
@@ -82,6 +85,27 @@ std::string first_bytes_hex(const std::string &path, uint64_t off, int n) {
     s += x;
   }
   return s;
+}
+
+// qwen38's decode k-split switches (decode_ksplits.hpp): "a,b" of 0 or powers of two up to 16, anything else refused
+// with the setting and value named
+void decode_ksplits() {
+  namespace q38 = xenithium::arch::qwen38;
+  expect(q38::parse_decode_ksplits("XEN_MOE_DEC_KS", std::nullopt, "gate_up,down") == std::pair{0, 0} &&
+             q38::parse_decode_ksplits("XEN_MOE_DEC_KS", "", "gate_up,down") == std::pair{0, 0} &&
+             q38::parse_decode_ksplits("XEN_MOE_DEC_KS", "8,1", "gate_up,down") == std::pair{8, 1} &&
+             q38::parse_decode_ksplits("XEN_GDN_DEC_KS", "0,16", "qkvz,out") == std::pair{0, 16},
+         "decode k splits: unset / empty = the kernels' own; 8,1 and 0,16 read");
+  for (const char *bad : {"8", "x", "8,", ",1", "3,1", "8,-2", "32,1", "8,1,2", "8, 1"}) {
+    std::string what;
+    try {
+      (void)q38::parse_decode_ksplits("XEN_HC_DEC_KS", bad, "down,up");
+    } catch (const std::invalid_argument &e) {
+      what = e.what();
+    }
+    expect(what.find(std::string("XEN_HC_DEC_KS=") + bad + ": two k splits as down,up") != std::string::npos,
+           std::string("decode k splits: '") + bad + "' refused, naming the setting (" + what + ")");
+  }
 }
 
 // The checkpoint folder's identity: same folder = same id, a changed header or size = another; mtimes and the
@@ -1668,6 +1692,7 @@ void decode_floor_bytes() {
 
 int main() {
   try {
+    decode_ksplits();
     mtp_depth_cap();
     drafter_archs();
     bf16_round();

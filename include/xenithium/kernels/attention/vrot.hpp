@@ -57,18 +57,30 @@ inline float vrot_lane(const Group &grp, const SubGroup &sg, const Slm &slm, int
 
 // The gated finish of one 32-dim block of a rotated output row: o / l back in the original basis, rounded to bf16,
 // times the bf16 sigmoid of the gate (gp: the block's fp32 gate values), stored as bf16 at op. The fa body's finish
-// and its tail merge both end here; a new attention body over int8-v4 ends here too.
-inline void vrot_finish_gated(sycl::ext::intel::esimd::simd<float, kVRotBlock> x, float l, const float *gp,
-                              sycl::ext::oneapi::bfloat16 *op) SYCL_ESIMD_FUNCTION {
+// and its tail merge both end here; a new attention body over int8-v4 ends here too. MEAN (centred V rows, qsa.hpp
+// QsaWeights::v_mean): the block's fp32 means (mp) added after the rotation, before the rounding.
+template <bool MEAN>
+inline void vrot_finish_gated_block(sycl::ext::intel::esimd::simd<float, kVRotBlock> x, float l, const float *gp, const float *mp,
+                                    sycl::ext::oneapi::bfloat16 *op) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;
   using bf16 = sycl::ext::oneapi::bfloat16;
   constexpr int N = kVRotBlock;
   x = x / l;
   vrot_fwht<N>(x);
-  const esimd::simd<float, N> a = esimd::simd<bf16, N>(x * kVRotNorm);
+  esimd::simd<float, N> o = x * kVRotNorm;
+  if constexpr (MEAN) o += esimd::block_load<float, N>(mp);
+  const esimd::simd<float, N> a = esimd::simd<bf16, N>(o);
   const esimd::simd<float, N> gt = esimd::simd<bf16, N>(esimd::block_load<float, N>(gp));
   const esimd::simd<float, N> sg = esimd::simd<bf16, N>(esimd::simd<float, N>(1.f) / (esimd::simd<float, N>(1.f) + esimd::exp(-gt)));
   esimd::block_store<bf16, N>(op, esimd::simd<bf16, N>(a * sg));
+}
+inline void vrot_finish_gated(sycl::ext::intel::esimd::simd<float, kVRotBlock> x, float l, const float *gp,
+                              sycl::ext::oneapi::bfloat16 *op) SYCL_ESIMD_FUNCTION {
+  vrot_finish_gated_block<false>(x, l, gp, nullptr, op);
+}
+inline void vrot_finish_gated(sycl::ext::intel::esimd::simd<float, kVRotBlock> x, float l, const float *gp, const float *mp,
+                              sycl::ext::oneapi::bfloat16 *op) SYCL_ESIMD_FUNCTION {
+  vrot_finish_gated_block<true>(x, l, gp, mp, op);
 }
 
 }  // namespace xenithium::kernels

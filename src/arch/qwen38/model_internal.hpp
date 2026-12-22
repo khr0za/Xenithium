@@ -49,6 +49,9 @@ struct Model::Card {
   float *tree_S = nullptr;  // the GDN tree core's saved states (kernels::gdn_tree_S_elems; DFlash trees)
   kernels::QsaScratch qsc;
   std::vector<kernels::QsaCache> qc;                                // [layer] (full layers)
+  // int8-v4 V centring (ModelOptions::kv_v_mean): [qsa layers][hkv][256] fp32. v_mean: the layers' means
+  // (kernels::QsaWeights::v_mean points into it once calibrate_v_means set them); v_sum: the calibration's sums.
+  float *v_mean = nullptr, *v_sum = nullptr;
   float *lp = nullptr;                                              // logprob records [kLpMaxRows][kLpRec]
   float *lp_xt = nullptr;                                           // the rows' target logits [buf_rows] (logprob_stats, on first use)
   kernels::PleState ple_st;
