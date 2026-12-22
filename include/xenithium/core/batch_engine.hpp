@@ -451,6 +451,9 @@ class StepModel {
   // rows compute every row as a cold prefill does (qwen35: 64): the engine sizes a
   // continued prompt's calls so (pf_call_rows, pc_cut)
   virtual int snap_align() const { return 1; }
+  // A budgeted prefill may need larger batches than the snapshot granularity.
+  // A stricter override must be a multiple of snap_align and fit twice in a chunk.
+  virtual int prefill_budget_align() const { return snap_align(); }
   // YaRN per request. Tier t holds positions < rope_tier_limit(t), ascending (the last = the
   // capacity); a fresh sequence runs in the tier set_rope_tier names (after begin, before its first prefill). One tier =
   // one factor for every request.
