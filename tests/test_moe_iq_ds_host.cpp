@@ -537,7 +537,7 @@ void check_small_decode() {
 
 // Check the list partition, SLM budget and legacy padded records used as a reference below.
 void check_p5c_moe_rows_int8() {
-  // 1. Hot-expert partition [0, hot_rows) into 256-row entries + [hot_rows, count) into blk_rows blocks.
+  // 1. Hot-expert partition [0, hot_rows) into 128-row entries + [hot_rows, count) into blk_rows blocks.
   {
     bool part_ok = true;
     for (int blk_rows : {32, 64}) {
@@ -573,13 +573,13 @@ void check_p5c_moe_rows_int8() {
   {
     constexpr uint32_t kTabMax = 8192u;
     bool slm_ok = true;
-    for (int nt : {1, 2, 4, 8, 16}) {
-      const uint32_t buf = static_cast<uint32_t>(nt * (nt == 16 ? k::iqk::kInt8WideTileStride : k::iqk::kInt8SbTileStride));
-      const uint32_t raw = kTabMax + (nt >= 8 ? 1u : 2u) * buf;
+    for (int nt : {1, 2, 4, 8}) {
+      const uint32_t buf = static_cast<uint32_t>(nt * k::iqk::kInt8SbTileStride);
+      const uint32_t raw = kTabMax + (nt == 8 ? 1u : 2u) * buf;
       const uint32_t slm = raw < 4096u ? 4096u : raw;
       slm_ok &= slm <= 65536u && (nt > 1 || slm < 32768u);
     }
-    CHECK(slm_ok, "SLM capacity for NT=1,2,4,8,16 and at least two small groups per 64 KiB");
+    CHECK(slm_ok, "SLM capacity for NT=1,2,4,8 and at least two small groups per 64 KiB");
   }
 
   // 3. Fused SwiGLU -> INT8 + scale 64-byte sc.h record round-trip, pad-column zero preservation, and r>=n zeroing.
@@ -957,7 +957,7 @@ void check_prefill_strips() {
   for (auto &chunk : w)
     for (auto &v : chunk) v = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
 
-  for (int count : {1, 16, 17, 32, 33, 64, 65, 96, 128, 129, 160, 256, 300, 321, 512}) {
+  for (int count : {1, 16, 17, 32, 33, 64, 65, 96, 128, 160, 256}) {
     const int blocks = iq_hot_blocks(count);
     const int hot = std::min(count, blocks * kInt8HotBlkRows);
     std::vector<int8_t> x(count * 256);
@@ -968,31 +968,22 @@ void check_prefill_strips() {
     for (int first = 0; first < count;) {
       const int n = std::min(first < hot ? kInt8HotBlkRows : 64, count - first);
       const int nt = iq_dp_nt_for_rows(n);
-      exact &= nt == (n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 4 : n <= 128 ? 8 : 16);
+      exact &= nt == (n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 4 : 8);
       if (!exact) break;
-      // NT=16 stages the super-block in two halves of four chunks.
-      const bool wide = nt == 16;
-      const int stride = wide ? kInt8WideTileStride : kInt8SbTileStride;
-      const int chunks = wide ? kInt8WideChunks : kInt8ChunksPerSb;
-      std::vector<uint8_t> slm(nt * stride);
-      const int items = iq_gate_threads(I / 8) * (wide ? 4 : nt == 8 ? 2 : 1);
-      for (int g = 0; g < groups; ++g) {
-        const int base = g / chunks * chunks;
-        if (g == base) {
-          for (int j = 0; j < items; ++j) {
-            for (int r = j; r < n; r += items) {
-              for (int kq = 0; kq < chunks * 8; ++kq) {
-                const size_t off = wide ? static_cast<size_t>(r / 16) * stride + r % 16 * 4 + kq * 64 : iq_vnni4_byte_off(r, kq);
-                std::memcpy(slm.data() + off, x.data() + (first + r) * 256 + (base * 8 + kq) * 4, 4);
-              }
-            }
-          }
+      std::vector<uint8_t> slm(nt * kInt8SbTileStride);
+      const int items = iq_gate_threads(I / 8) * (nt == 8 ? 2 : 1);
+      for (int j = 0; j < items; ++j) {
+        for (int r = j; r < n; r += items) {
+          for (int kq = 0; kq < 64; ++kq)
+            std::memcpy(slm.data() + iq_vnni4_byte_off(r, kq), x.data() + (first + r) * 256 + kq * 4, 4);
         }
+      }
+      for (int g = 0; g < groups; ++g) {
         ++loads;
         const float sw = (g - 3.5f) / 41.f;
         for (int t = 0; t * 16 < n; ++t) {
           int32_t dot[128];
-          iq_dpas_s8_host(w[g], slm.data() + t * stride + (g - base) * kInt8TileBytes, dot);
+          iq_dpas_s8_host(w[g], slm.data() + t * kInt8SbTileStride + g * kInt8TileBytes, dot);
           for (int j = 0; j < 16 && t * 16 + j < n; ++j) {
             const int r = first + t * 16 + j;
             for (int m = 0; m < 8; ++m) {
@@ -1007,7 +998,7 @@ void check_prefill_strips() {
       }
       first += n;
     }
-    CHECK(exact && loads == groups * ((count + 255) / 256) &&
+    CHECK(exact && loads == groups * ((count + 127) / 128) &&
               std::memcmp(got.data(), ref.data(), count * 8 * sizeof(float)) == 0,
           "persistent K32 reuse and adaptive tiles for M=%d", count);
 

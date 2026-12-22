@@ -303,8 +303,7 @@ void run_rows(sycl::queue &q, k::MoeShape s, const k::MoeWeights &w, const std::
     q.memcpy(x32, xb.data(), xb.size() * sizeof(bf16)).wait();
   }
   const uint8_t **tab = sycl::malloc_device<const uint8_t *>(3, q);
-  // mode 0: moe_iq_rows_* (segments or blocks of 32); 1: moe_iq_rows_*_dpas with blocks of 64 rows; 2: dp4a (must throw);
-  // 3: moe_iq_rows_*_dpas with blocks of 256 rows
+  // mode 0: moe_iq_rows_* (segments or blocks of 32); 1: moe_iq_rows_*_dpas with blocks of 64 rows; 2: dp4a (must throw)
   auto pass = [&](const std::vector<Seg> &lst, bool blocks, int mode, const char *what) {
     std::vector<int32_t> ent, rowmap;
     for (const Seg &g : lst) {
@@ -346,10 +345,9 @@ void run_rows(sycl::queue &q, k::MoeShape s, const k::MoeWeights &w, const std::
         unsetenv("XEN_IQ_ROWS");
         break;
       }
-      if (mode == 1 || mode == 3) {
-        const int blk_rows = mode == 1 ? 64 : 256;
-        k::moe_iq_rows_gate_up_dpas(q, s, max_lst, x32, wl, rs, true, blk_rows);
-        k::moe_iq_rows_down_dpas(q, s, max_lst, wl, rs, true, blk_rows);
+      if (mode == 1) {
+        k::moe_iq_rows_gate_up_dpas(q, s, max_lst, x32, wl, rs, true, 64);
+        k::moe_iq_rows_down_dpas(q, s, max_lst, wl, rs, true, 64);
       } else {
         k::moe_iq_rows_gate_up(q, s, max_lst, x32, wl, rs, blocks ? max_lst : 0);
         k::moe_iq_rows_down(q, s, max_lst, wl, rs, blocks ? max_lst : 0);
@@ -397,11 +395,6 @@ void run_rows(sycl::queue &q, k::MoeShape s, const k::MoeWeights &w, const std::
   pass(segs, false, 0, "DPAS segments");
   pass(blks, true, 0, "DPAS blocks");
   pass(blks, true, 1, "DPAS blocks of 64 rows");
-  std::vector<Seg> hot = {{0, {}}, {1, {}}, {0, {}}, {2, {0, 1, 2}}};  // 16, 13 and 7 tiles, and the null blob
-  const int hot_n[3] = {256, 200, 100};
-  for (int i = 0; i < 3; ++i)
-    for (int r = 0; r < hot_n[i]; ++r) hot[i].rows.push_back((r * 7 + i) % kXRows);
-  pass(hot, true, 3, "DPAS blocks of 256 rows");
   pass(segs, false, 2, "XEN_IQ_ROWS=dp4a");
   sycl::free(tab, q), sycl::free(x32, q);
 }
