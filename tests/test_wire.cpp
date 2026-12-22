@@ -6,6 +6,7 @@
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 // test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
 #include <algorithm>
+#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -1384,8 +1386,12 @@ static float noise(uint32_t seed, size_t i) {
 // Folded eight-card sums as a long prompt submits them: one host thread per card, kCalls sums back to back with
 // alternating parity, no host wait before the end. Opt-in (--folded-ce-stress), because the copy-engine ring is a
 // suspect in a host reboot. Each mode runs on the shader ring first. The copy-engine ring must give the same bits.
-static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold) {
+// two_queues: the sums run on a second queue, as in a prompt group of more than 4,224 rows. Every kGatherEvery sums, the
+// compute queue exchanges a CSA selection of 4,096 rows. It waits for the sum queue first. The model does not do that
+// for the first half of a group, so a pass here does not cover the model's order.
+static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold, bool two_queues) {
   constexpr int kC = 8, kH = 5120, kCalls = 84, kParts = 3, kGateRows = 7;
+  constexpr int kGatherEvery = 8, kSelRows = 4096, kTop = 512, kSelWords = kSelRows * (kTop + 1);
   constexpr const char *kModes[] = {"pair_reduce then mhc_post_pre", "pair_reduce_mhc_post_pre",
                                     "pair_reduce_mhc_post_pre with 7-row sums on the step wire"};
   const int n = kH * fold, cap = k::kPairRows * fold;
@@ -1475,6 +1481,35 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
     }
   }
   wide.dma.token_width = kH;
+  std::unique_ptr<sycl::queue> side[kC];
+  k::CsaIndexGather gather;
+  if (two_queues) {
+    gather.cards = kC, gather.top_k = kTop;
+    const auto sel_at = [](void *p) {
+      auto *ids = static_cast<int32_t *>(p);
+      return k::CsaSel{ids, ids + kSelRows * kTop, nullptr, nullptr};
+    };
+    for (int c = 0; c < kC; ++c) {
+      side[c] = std::make_unique<sycl::queue>(f.card_context(c), f.device(c), xenithium::Fabric::queue_props(false));
+      gather.first[c + 1] = kSelRows * (c + 1) / kC;
+      gather.sel[c] = sel_at(zeroed(c, kSelWords * sizeof(int32_t)));
+      for (int o = c & ~3; o < (c & ~3) + 4; ++o)
+        if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), gather.sel[c].ids,
+                                                  kSelWords * sizeof(int32_t)) != ZE_RESULT_SUCCESS)
+          throw std::runtime_error("test_folded_ce_stress: zeContextMakeMemoryResident failed");
+    }
+    mem.push_back(f.alloc_host(kSelWords * sizeof(int32_t)));
+    std::memset(mem.back(), 0, kSelWords * sizeof(int32_t));
+    gather.host = sel_at(mem.back());
+    // The first copy maps the peer's buffer. Run it card by card on idle queues, as the model does at init.
+    for (const bool stage : {true, false})
+      for (int c = 0; c < kC; ++c) {
+        gather.card = c;
+        if (stage) k::csa_index_gather_stage(f.compute(c), gather);
+        else k::csa_index_gather(f.compute(c), gather);
+        f.compute(c).wait();
+      }
+  }
   int warm = 0;
   for (int c = 0; c < kC; ++c) {
     Card &b = cards[c];
@@ -1495,8 +1530,31 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
   expect(warm == 2 * kC && fused, "folded stress set-up, fold " + std::to_string(fold) + ": " + std::to_string(warm) +
                                       " of 16 copy-engine paths, fused sums " + (fused ? "on" : "off"));
 
-  const auto run_card = [&](int c, int mode) {
+  // Every word of the selection differs from the other words and from the exchange before.
+  const auto sel_word = [](int exchange, int i) { return exchange * kSelWords + i; };
+  std::barrier<> all_cards(kC);
+  const auto exchange_selection = [&](int c, int exchange) {
     auto &q = f.compute(c);
+    k::CsaIndexGather g = gather;
+    g.card = c;
+    q.ext_oneapi_submit_barrier({side[c]->ext_oneapi_submit_barrier()});
+    int32_t *ids = g.sel[c].ids, *count = g.sel[c].n;
+    const int lo = g.first[c], own_rows = g.first[c + 1] - lo;
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(own_rows) * kTop), [=](sycl::id<1> e) {
+      const int i = lo * kTop + static_cast<int>(e[0]);
+      ids[i] = sel_word(exchange, i);
+    });
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(own_rows)), [=](sycl::id<1> e) {
+      const int r = lo + static_cast<int>(e[0]);
+      count[r] = sel_word(exchange, kSelRows * kTop + r);
+    });
+    k::csa_index_gather_stage(q, g);
+    q.wait();
+    all_cards.arrive_and_wait();
+    side[c]->ext_oneapi_submit_barrier({k::csa_index_gather(q, g)});
+  };
+  const auto run_card = [&](int c, int mode) {
+    auto &q = two_queues ? *side[c] : f.compute(c);
     const Card &b = cards[c];
     bf16 *res = b.res;
     q.parallel_for(sycl::range<1>(res_elems), [=](sycl::id<1> e) { res[e[0]] = noise(200u, e[0]); });
@@ -1506,6 +1564,7 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
       const int tokens = token_counts[static_cast<size_t>(call) % token_counts.size()];
       const int rows = (tokens + fold - 1) / fold, parity = call & 1;
       const float *part = b.part[call % kParts];
+      if (two_queues && call > 0 && call % kGatherEvery == 0) exchange_selection(c, call / kGatherEvery);
       k::PairWire w = b.wide;
       w.quad.dma.live_tokens = tokens;
       if (mode == 2 && call % 7 == 1) k::pair_reduce(q, kGateRows, kH, b.gate_part, &b.step, parity, b.gate);
@@ -1523,17 +1582,29 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
   for (int call = 0; call < kCalls; ++call) tokens_per_run += token_counts[static_cast<size_t>(call) % token_counts.size()];
   // Every call updates res, so the final res depends on the sum of every call.
   std::vector<uint16_t> want[std::size(kModes)], got(res_elems + x_elems + gate_elems);
+  std::vector<int32_t> sel(two_queues ? kSelWords : 0);
   for (const bool ce : {false, true})
     for (int mode = 0; mode < static_cast<int>(std::size(kModes)); ++mode) {
-      const std::string name = std::string(ce ? "copy-engine" : "shader") + " ring, fold " + std::to_string(fold) + ", " +
-                               std::to_string(kCalls) + " calls: " + kModes[mode];
+      const std::string name = std::string(ce ? "copy-engine" : "shader") + " ring, fold " + std::to_string(fold) +
+                               (two_queues ? ", two queues, " : ", ") + std::to_string(kCalls) + " calls: " + kModes[mode];
       std::printf("[RUN] %s\n", name.c_str());
       k::prefill_ce_set(ce);
       const auto t0 = std::chrono::steady_clock::now();
       std::vector<std::future<void>> submits;
-      for (int c = 0; c < kC; ++c) submits.push_back(std::async(std::launch::async, run_card, c, mode));
+      for (int c = 0; c < kC; ++c)
+        submits.push_back(std::async(std::launch::async, [&, c] {
+          try {
+            run_card(c, mode);
+          } catch (const std::exception &e) {  // the other cards would wait for this one
+            std::printf("[FAIL] %s: card %d: %s\n", name.c_str(), c, e.what());
+            std::_Exit(1);
+          }
+        }));
       for (auto &t : submits) t.get();
-      for (int c = 0; c < kC; ++c) f.compute(c).wait_and_throw();
+      for (int c = 0; c < kC; ++c) {
+        if (two_queues) side[c]->wait_and_throw();
+        f.compute(c).wait_and_throw();
+      }
       const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
       std::printf("[TIME] %s: %.2f us per token (sum and mHC)\n", name.c_str(), us / tokens_per_run);
       size_t differ = 0, not_finite = 0;
@@ -1550,6 +1621,10 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
         for (size_t i = 0; i < got.size(); ++i) {
           differ += got[i] != want[mode][i];
           not_finite += (got[i] & 0x7f80u) == 0x7f80u;
+        }
+        if (two_queues) {
+          q.memcpy(sel.data(), gather.sel[c].ids, kSelWords * sizeof(int32_t)).wait();
+          for (int i = 0; i < kSelWords; ++i) differ += sel[i] != sel_word((kCalls - 1) / kGatherEvery, i);
         }
       }
       const bool ok = differ == 0 && not_finite == 0 && timeouts == 0;
@@ -1571,9 +1646,15 @@ int main(int argc, char **argv) {
     std::printf("[ENV] %s=%s\n", name, v ? v : "(unset)");
   }
   const auto loader = xenithium::l0::Loader::open();
-  // --folded-ce-stress [8 | 16 | 32], alone: it can take the host down. Folds 8 and 16 passed once, 32 rebooted the host.
+  // --folded-ce-stress [8 | 8-2q | 16 | 32], alone: it can take the host down. The model uses fold 8. Folds 8 and 16
+  // passed once on one queue, 32 rebooted the host.
   if (argc > 1 && std::strcmp(argv[1], "--folded-ce-stress") == 0) {
-    test_folded_ce_stress(loader, argc > 2 ? std::atoi(argv[2]) : 16);
+    const std::string arg = argc > 2 ? argv[2] : "8";
+    if (arg != "8" && arg != "8-2q" && arg != "16" && arg != "32") {
+      std::printf("--folded-ce-stress: expected 8, 8-2q, 16 or 32, got %s\n", arg.c_str());
+      return 2;
+    }
+    test_folded_ce_stress(loader, std::atoi(arg.c_str()), arg == "8-2q");
     std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
   }
