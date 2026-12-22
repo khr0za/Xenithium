@@ -2201,12 +2201,12 @@ inline constexpr uint32_t kSlmWorkBytes = static_cast<uint32_t>(kWg * kSub * 32 
 static_assert(kSlmPostHalf * 2u == kSlmWorkBytes, "mpk128: double-buffered SLM layout");
 inline constexpr uint32_t kSlmBv = kSlmWorkBytes;  // 8 * 128 bf16 = 2,048 B
 inline constexpr uint32_t kSlmPrevPre = kSlmBv + 2048u;
-inline constexpr uint32_t kSlmPrevPreBytes = static_cast<uint32_t>(hop3::kWideRsMaxTokens) * 16u;  // 32 * 16 = 512 B
+inline constexpr uint32_t kSlmPrevPreBytes = static_cast<uint32_t>(hop3::kDecCeMaxTokens) * 16u;  // 64 * 16 = 1,024 B
 inline constexpr uint32_t kSlmSsRow = kSlmPrevPre + kSlmPrevPreBytes;
-inline constexpr uint32_t kSlmSsRowBytes =
-    static_cast<uint32_t>((kSub * kQtr > hop3::kWideRsMaxTokens ? kSub * kQtr : hop3::kWideRsMaxTokens) * sizeof(float));
+inline constexpr uint32_t kSlmSsRowBytes = static_cast<uint32_t>(hop3::kDecCeMaxTokens * sizeof(float));  // 256 B
+static_assert(kSub * kQtr <= hop3::kDecCeMaxTokens);
 inline constexpr uint32_t kSlmFlag = kSlmSsRow + kSlmSsRowBytes;  // 64 B
-inline constexpr uint32_t kSlmTotal = kSlmFlag + 64u;             // 19,136 B
+inline constexpr uint32_t kSlmTotal = kSlmFlag + 64u;             // 19,776 B
 
 struct NoPrewarm {
   inline void operator()() const SYCL_ESIMD_FUNCTION {}
@@ -2577,7 +2577,7 @@ inline bool epilogue_mix_and_xr(int kc, int lid, int rows, size_t H, size_t K, i
     return false;
   }
 
-  // Phase 2A: parallel Sinkhorn across WGs 0..rows-1 (rows <= 32 <= KC).
+  // Phase 2A: parallel Sinkhorn, row r on WG r % KC (rows <= 64: at most two rows per WG).
   for (int r = kc; r < rows; r += KC) {
     const size_t rpart = static_cast<size_t>(r) * static_cast<size_t>(KC) * static_cast<size_t>(kNP);
     const int kc0 = lid * KC / kWg;
@@ -2597,7 +2597,7 @@ inline bool epilogue_mix_and_xr(int kc, int lid, int rows, size_t H, size_t K, i
     if (r + KC < rows) esimd::barrier();
   }
 
-  // Phase 2B: all KC WGs normalize and store x in parallel (kept0/kept1 for rows<=8, L1-resident res for rows=9..32).
+  // Phase 2B: all KC WGs normalize and store x in parallel (kept0/kept1 for rows<=8, L1-resident res for rows=9..64).
   for (int r = lid; r < rows; r += kWg) {
     const float *rss = ss_buf + static_cast<size_t>(r) * ss_stride;
     float ss_tot = esimd::reduce<float>(esimd::block_load<float, 32>(rss, kRdPart), std::plus<>());
@@ -4220,18 +4220,26 @@ sycl::event hop3::copy_add_rs_ag_mhc_post_pre_mpk(sycl::queue &q, const Plan &pl
   const bool local_is_lo = wire.quad.card < 4;
   const bool i8 = plan.format == Format::i8;
   const bool small = plan.tokens() <= mpk128::kSub;
+  static_assert(kI8FusedMaxTokens == mpk128::kSub);
+  if (i8 && !small) {
+    copy_add(q, plan, wire, send, block_out, true);
+    return gather_take_mhc_post_pre_slice(q, plan, mail::intra_quad_peers(wire.quad), 0, plan.tokens(),
+                                          wire.wait_cycles, wire.error, block_out, mhc, fn_vnni);
+  }
   // Cross-socket Hop 3 runs on q.memcpy (UR-managed copy path, never the raw imported bcs copy_queue).
   q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
   constexpr bool eager_copy = false;
   const float *recv_own = plan.receive(d.buf[card]);
-  auto launch = [&]<int KC, bool I8>() {
-    return small ? oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, I8, true>(q, plan, wire, send, recv_own, local_is_lo,
-                                                                       ss_scratch, block_out, mhc, fn_vnni, eager_copy)
-                 : oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, I8, false>(q, plan, wire, send, recv_own, local_is_lo,
-                                                                        ss_scratch, block_out, mhc, fn_vnni, eager_copy);
+  auto launch = [&]<int KC>() {
+    if (i8)
+      return oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, true, true>(q, plan, wire, send, recv_own, local_is_lo,
+                                                                   ss_scratch, block_out, mhc, fn_vnni, eager_copy);
+    return small ? oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, false, true>(q, plan, wire, send, recv_own, local_is_lo,
+                                                                          ss_scratch, block_out, mhc, fn_vnni, eager_copy)
+                 : oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, false, false>(q, plan, wire, send, recv_own, local_is_lo,
+                                                                           ss_scratch, block_out, mhc, fn_vnni, eager_copy);
   };
-  if (mhc.shape.hidden == 5120) return i8 ? launch.template operator()<40, true>() : launch.template operator()<40, false>();
-  return i8 ? launch.template operator()<32, true>() : launch.template operator()<32, false>();
+  return mhc.shape.hidden == 5120 ? launch.template operator()<40>() : launch.template operator()<32>();
 }
 
 sycl::event hop3::copy_add(sycl::queue &q, const Plan &plan, const PairWire &wire, float *send, bf16 *out,

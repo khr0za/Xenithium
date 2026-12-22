@@ -17,8 +17,8 @@ struct Policy {
   Format fallback = util::env_unless_zero("XEN_WIRE_HOP3_BF16") ? Format::bf16 : Format::fp32;
 
   bool rs = util::env_unless_zero("XEN_WIRE_RS_HOP3_AG");
-  // Opt-in: with the BF16 first hop on and INT8 hop 3 off, xenithium-test-wire hangs on the eight-B70 host. The cause is
-  // not known. The ccs CAT faults belong to XEN_WIRE_HOP3_INT8=1: they also occur with this flag off.
+  // Opt-in until xenithium-test-wire passes with it on the eight-B70 host. It hung there three times, each time after a
+  // run with XEN_WIRE_HOP3_INT8=1 had lost the cards. No fault is known in the BF16 code.
   bool hop1_bf16 = util::env_is_one("XEN_WIRE_HOP1_BF16");
 
   // For the fused four-card sums only: pair_reduce keeps its operands exact unless its wire has bf16 set.
@@ -59,7 +59,10 @@ inline constexpr size_t kSlice3DoneOff = 44;
 inline constexpr size_t kWideArriveOff = 60;
 inline constexpr size_t kWideDepartOff = 61;
 inline constexpr size_t kCopyDoneOff = 62;
-inline constexpr int kWideRsMaxTokens = 32;
+inline constexpr int kWideRsMaxTokens = 32;  // kDecodeRows in moe.cpp follows it. The kernels here hold 64 rows.
+// INT8 hop 3 above this many rows uses the launches from before 85106e70. With the two kernels of that commit,
+// xenithium-test-wire lost all eight cards at 9 INT8 rows. The faulting instruction is not known.
+inline constexpr int kI8FusedMaxTokens = 8;
 
 // Hop-3 cross-socket polling backoffs (GT clock ticks at 2.8 GHz: 16 ticks = 5.7 ns).
 inline constexpr uint64_t kWinnerPollBackoff = 16;
@@ -72,7 +75,7 @@ inline constexpr size_t kCeFlagLineStride = 16;   // 64 B per sender rank
 inline constexpr uint32_t kCeSeqs = 4096;         // monotonic seq in [1, kCeSeqs)
 inline constexpr uint64_t kCePollBackoff = 16;    // L2-cached intra-socket CE flag poll backoff (5.7 ns)
 inline constexpr int kQuadCeMinRows = 12;         // TP4 decode/prefill CE RS+AG crossover (matches kOwnerShareCopyMinRows)
-inline constexpr int kOctDecodeCeMinRows = 16;    // TP8 non-split decode CE RS+AG crossover (R=16..64)
+inline constexpr int kOctDecodeCeMinRows = 16;    // TP8 decode CE RS+AG crossover (R=16..64)
 inline constexpr int kDecCeMaxN = 5120;           // max decode width for dedicated dec_recv buffer (0 inbox pollution)
 inline constexpr int kDecCeMaxTokens = 64;        // max TP8 decode rows in dec_recv (B=16 at depth 3)
 inline constexpr size_t kDecCeRsParityBytes =
@@ -181,6 +184,11 @@ struct Plan {
   bool fuse_rs_i8() const {
     const size_t stripes = static_cast<size_t>(width() / mail::kMailMsgWords);
     return rs && format == Format::i8 && stripes >= 8 && stripes <= 16;
+  }
+  // The decode copy-engine path. dec_recv holds whole rows, so the mailbox limit behind split_rs() does not apply.
+  bool dec_ce() const {
+    return rs && token_width == n && n <= kDecCeMaxN && tokens() >= kOctDecodeCeMinRows &&
+           tokens() <= kDecCeMaxTokens && (format != Format::i8 || fuse_rs_i8());
   }
   bool wide_rs_i8() const { return fuse_rs_i8() && !split_rs() && tokens() >= 2 && tokens() <= kWideRsMaxTokens; }
   bool ce_rs_ag_fits(int nslices, bool b16) const {
@@ -1076,10 +1084,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   // TP8 Wide Decode Copy-Engine Intra-Socket RS+AG (R=16..64, H=4096/5120):
   // uses dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution -> replay-safe with StepGraph shader interleaving),
   // Copy-Engine cross-socket Hop 3, and 40-WG OctCeAgMhcPostPreMpkK (full 32-core saturation).
-  const bool dec_ce_eligible = oct && !split && tokens >= kOctDecodeCeMinRows && tokens <= kDecCeMaxTokens &&
-                               plan.token_width == plan.n && plan.n <= kDecCeMaxN &&
-                               (plan.format != Format::i8 || fuse_i8);
-  if (dec_ce_eligible) {
+  if (oct && plan.dec_ce()) {
     const size_t rs_peer_b = ce_peer_stride_bytes(tokens, plan.width(), b16);
     const size_t ag_peer_b = ce_peer_stride_bytes(tokens, plan.width(), true);
     const size_t ss_off = (3u * rs_peer_b + ag_peer_b + 255u) & ~size_t(255u);
@@ -1214,11 +1219,9 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   }
   const int nslices = oct ? plan.dma_slices() : 1;
   if (oct && nslices >= 2) {
-    // Folded prefill multi-slice CE RS+AG (raw bcs writes into quad.inbox) is gated off:
-    // route folded prefill through the proven shader RS + q.memcpy Hop 3 + shader AG streaming ring below.
-    constexpr bool kEnablePrefillCeRsAg = false;
-    if constexpr (kEnablePrefillCeRsAg) {
-      if (split && plan.ce_rs_ag_fits(nslices, b16)) {
+    // Folded prefill only: the copies leave raw data in quad.inbox. The next shader call cleans it, but a recorded
+    // decode step would read it as mail. No decode set is folded.
+    if (split && plan.token_width < plan.n && plan.ce_rs_ag_fits(nslices, b16)) {
       const int ring = Plan::dma_ring_slots(nslices);
       const CeQuadInfo ce = ce_prepare_tp8(q, quad, n, ring);
       if (ce.ok()) {
@@ -1351,7 +1354,6 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         return last_ev;
       }
     }
-    }
     if (copy_queue(q) != nullptr) {
       ce_clean_dirty_inbox(q, quad, pair_wire_words(n, quad.cards), wait_cycles, error);
       const size_t card = static_cast<size_t>(quad.card), peer = card ^ 4;
@@ -1425,7 +1427,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
 
   ce_clean_dirty_inbox(q, quad, pair_wire_words(n, quad.cards), wait_cycles, error);
   if (fuse_i8) {
-    const bool wide = !split && plan.wide_rs_i8() && wide_rs_i8_enabled(q);
+    const bool wide = plan.wide_rs_i8() && tokens <= kI8FusedMaxTokens && wide_rs_i8_enabled(q);
     const sycl::nd_range<2> qrange({static_cast<size_t>(tokens), stripes}, {1, stripes});
     const sycl::nd_range<2> wrange({static_cast<size_t>(tokens), stripes}, {1, 1});
     auto run_fused_i8 = [&]<bool B16>() -> sycl::event {
@@ -1505,8 +1507,7 @@ sycl::event oct_intra_quad_rs_only(sycl::queue &q, int rows, int n, const PairWi
   const size_t slot_base = pair_slot_at(plan.parity, 0, n, 0);
 
   // TP8 Wide Decode Copy-Engine RS-only path (R=16..64, zero quad.inbox pollution, StepGraph-safe).
-  if (!split && tokens >= kOctDecodeCeMinRows && tokens <= kDecCeMaxTokens && plan.token_width == plan.n &&
-      plan.n <= kDecCeMaxN && (plan.format != Format::i8 || plan.fuse_rs_i8())) {
+  if (plan.dec_ce()) {
     const size_t rs_peer_b = ce_peer_stride_bytes(tokens, plan.width(), b16);
     if (3u * rs_peer_b <= kDecCeRsParityBytes && 3u * rs_peer_b <= plan.slot() * sizeof(float)) {
       const CeQuadInfo ce = ce_prepare_tp8_decode(q, quad);
@@ -1587,7 +1588,7 @@ sycl::event oct_intra_quad_rs_only(sycl::queue &q, int rows, int n, const PairWi
 
   ce_clean_dirty_inbox(q, quad, pair_wire_words(n, quad.cards), wait_cycles, error);
   if (plan.fuse_rs_i8()) {
-    const bool wide = !split && plan.wide_rs_i8() && wide_rs_i8_enabled(q);
+    const bool wide = plan.wide_rs_i8() && tokens <= kI8FusedMaxTokens && wide_rs_i8_enabled(q);
     const sycl::nd_range<2> qrange({static_cast<size_t>(tokens), stripes}, {1, stripes});
     const sycl::nd_range<2> wrange({static_cast<size_t>(tokens), stripes}, {1, 1});
     auto run_fused_i8 = [&]<bool B16>() -> sycl::event {
