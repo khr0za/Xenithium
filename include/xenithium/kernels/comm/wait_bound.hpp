@@ -13,6 +13,9 @@
 //   ticks at the lowest measured rate, so the real time is at most 500 ms (about 0.43x of it at 2.8 GHz). The floor is
 //   the test machine's GT min_freq (1200 MHz in tile0/gt0/freq0/min_freq; max 2800): with min_freq at the hardware's
 //   400 MHz a bound could last 3x the stated ms.
+// - deepseek41 on 8 cards (TP8): 5000 ms for a step wait, about 2.1 s at 2.8 GHz. One host thread submits each kernel to
+//   the 8 cards in turn, and the first step also pays for the first use of each kernel, so a card can wait longer than
+//   the 214 ms that 500 ms lasts at 2.8 GHz. This is above the preempt timeout: a hung step can end in an engine reset.
 // XEN_STEP_WAIT_MS / XEN_PROMPT_WAIT_MS set a bound for every model: ms in ticks at the 1.2 GHz floor, 1..10000.
 //
 // Host-side only (the structs' default member initialisers; kernels get the value by copy).
@@ -36,12 +39,12 @@ inline long wait_env_ms(const char *name, long max_ms) {
   const std::optional<long long> v = util::env_int(name);
   return v ? static_cast<long>(std::clamp<long long>(*v, 1, max_ms)) : 0L;
 }
-// On = the floor defaults (glm53, deepseek41). The model sets it before it builds its first option struct.
-inline std::atomic<bool> &wait_floor_flag() {
-  static std::atomic<bool> on{false};
-  return on;
+// The step wait's floor default in ms, 0 = upstream's bounds. The model sets it before it builds its first option struct.
+inline std::atomic<uint64_t> &wait_floor_step_ms() {
+  static std::atomic<uint64_t> ms{0};
+  return ms;
 }
-inline void wait_floor_defaults() { wait_floor_flag().store(true, std::memory_order_relaxed); }
+inline void wait_floor_defaults(uint64_t step_ms = 500) { wait_floor_step_ms().store(step_ms, std::memory_order_relaxed); }
 
 // One step's waits (decode, verify, draft: pair wire, owner share, head pick, drafter top-k, MoE wire, PLE): the
 // partner lags by one step's work or a host stall. XEN_STEP_WAIT_MS, at most 10000.
@@ -49,7 +52,8 @@ inline void wait_floor_defaults() { wait_floor_flag().store(true, std::memory_or
 inline uint64_t step_wait_ticks() {
   static const long env_ms = wait_env_ms("XEN_STEP_WAIT_MS", 10000);
   if (env_ms > 0) return wait_ticks_ms(static_cast<uint64_t>(env_ms));
-  return wait_floor_flag().load(std::memory_order_relaxed) ? wait_ticks_ms(500) : rt::wait_bound_cycles(1000);
+  const uint64_t floor_ms = wait_floor_step_ms().load(std::memory_order_relaxed);
+  return floor_ms ? wait_ticks_ms(floor_ms) : rt::wait_bound_cycles(1000);
 }
 // A prompt call's waits (rows wire, split send, QSA pair mail, MoE rows wire): the partner can lag by a layer of a long
 // call, or by host work between the two cards' submissions. XEN_PROMPT_WAIT_MS, at most 10000 (the floor default stays
@@ -57,7 +61,7 @@ inline uint64_t step_wait_ticks() {
 inline uint64_t prompt_wait_ticks() {
   static const long env_ms = wait_env_ms("XEN_PROMPT_WAIT_MS", 10000);
   if (env_ms > 0) return wait_ticks_ms(static_cast<uint64_t>(env_ms));
-  return wait_floor_flag().load(std::memory_order_relaxed) ? wait_ticks_ms(500) : rt::wait_bound_cycles(4000);
+  return wait_floor_step_ms().load(std::memory_order_relaxed) ? wait_ticks_ms(500) : rt::wait_bound_cycles(4000);
 }
 
 }  // namespace xenithium::kernels

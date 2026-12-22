@@ -131,10 +131,10 @@ struct StepTimes {
 };
 
 class Model {
-  // The first member: the GPU-side waits of this process take the floor defaults (500 ms at 1.2 GHz,
-  // kernels/comm/wait_bound.hpp) before another member builds a kernel option struct.
+  // The first member: the GPU-side waits of this process take the floor defaults (500 ms at 1.2 GHz, a
+  // TP8 step 5000 ms, kernels/comm/wait_bound.hpp) before another member builds a kernel option struct.
   struct WaitFloor {
-    WaitFloor() { kernels::wait_floor_defaults(); }
+    explicit WaitFloor(uint64_t step_ms) { kernels::wait_floor_defaults(step_ms); }
   } wait_floor_;
 
  public:

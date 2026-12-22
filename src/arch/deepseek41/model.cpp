@@ -652,7 +652,8 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
     : Model(loader, parent, dir, opt, false) {}
 
 Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder)
-    : pp_(opt.pp2_tp4 && !encoder ? std::make_unique<Pipeline>(loader, parent, dir, opt) : nullptr),
+    : wait_floor_(parent.size() == kMaxCards && !opt.pp2_tp4 ? 5000 : 500),
+      pp_(opt.pp2_tp4 && !encoder ? std::make_unique<Pipeline>(loader, parent, dir, opt) : nullptr),
       fab_(pp_ ? pp_->second : parent), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   Fabric &fab = fab_;
   const auto t_all = std::chrono::steady_clock::now();
