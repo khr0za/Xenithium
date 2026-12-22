@@ -59,7 +59,9 @@ inline constexpr size_t kSlice3DoneOff = 44;
 inline constexpr size_t kWideArriveOff = 60;
 inline constexpr size_t kWideDepartOff = 61;
 inline constexpr size_t kCopyDoneOff = 62;
-inline constexpr int kWideRsMaxTokens = 64;  // kDecodeRows in moe.cpp follows it. The kernels here hold 64 rows.
+// kDecodeRows in moe.cpp follows it. The kernels here hold 64 rows, but servers hung in a 64-row prompt pass with 64
+// here (cause open).
+inline constexpr int kWideRsMaxTokens = 32;
 // INT8 hop 3 above this many rows uses the launches from before 85106e70. With the two kernels of that commit,
 // xenithium-test-wire lost all eight cards at 9 INT8 rows. The faulting instruction is not known.
 inline constexpr int kI8FusedMaxTokens = 8;
@@ -185,9 +187,10 @@ struct Plan {
     const size_t stripes = static_cast<size_t>(width() / mail::kMailMsgWords);
     return rs && format == Format::i8 && stripes >= 8 && stripes <= 16;
   }
-  // The decode copy-engine path. dec_recv holds whole rows, so the mailbox limit behind split_rs() does not apply.
+  // The decode copy-engine path. dec_recv can hold the split_rs() sizes (52 to 64 rows at H=5120), but they stay on the
+  // mailbox path while the 64-row server hang is open.
   bool dec_ce() const {
-    return rs && token_width == n && n <= kDecCeMaxN && tokens() >= kOctDecodeCeMinRows &&
+    return rs && !split_rs() && token_width == n && n <= kDecCeMaxN && tokens() >= kOctDecodeCeMinRows &&
            tokens() <= kDecCeMaxTokens && (format != Format::i8 || fuse_rs_i8());
   }
   bool wide_rs_i8() const { return fuse_rs_i8() && !split_rs() && tokens() >= 2 && tokens() <= kWideRsMaxTokens; }

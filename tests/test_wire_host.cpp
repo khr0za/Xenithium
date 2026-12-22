@@ -1581,11 +1581,11 @@ bool p15e_wide_rs_and_decode_wire_mhc_mpk() {
     ms.eps = 1e-6f;
     ms.norm_eps = 1e-20f;
     const hop3::Plan p1{1, H, H, 0, Format::i8, H, false, 1};
-    const hop3::Plan p65{65, H, H, 0, Format::i8, H, true, 65};
-    if (p1.wide_rs_i8() || p65.wide_rs_i8()) return false;
+    const hop3::Plan p33{33, H, H, 0, Format::i8, H, true, 33};
+    if (p1.wide_rs_i8() || p33.wide_rs_i8()) return false;
     if (hop3::can_fuse_striped_decode_mhc_mpk(p1, ms, &dummy_nw)) return false;
-    if (hop3::can_fuse_striped_decode_mhc_mpk(p65, ms, &dummy_nw)) return false;
-    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 65, ms, &dummy_nw)) return false;
+    if (hop3::can_fuse_striped_decode_mhc_mpk(p33, ms, &dummy_nw)) return false;
+    if (hop3::can_fuse_quad_decode_mhc_mpk(4, 33, ms, &dummy_nw)) return false;
     if (hop3::can_fuse_quad_decode_mhc_mpk(8, 4, ms, &dummy_nw)) return false;
     k::MhcShape tight = ms;
     tight.rows_cap = 16;
@@ -2135,7 +2135,7 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
 }
 
 // Verify P18-C1: Decode Copy-Engine intra-socket RS+AG (kQuadCeMinRows=12 TP4, kOctDecodeCeMinRows=16 TP8),
-// kWideRsMaxTokens=64 lifted MPK/wide-RS bounds, dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution),
+// kWideRsMaxTokens=32 lifted MPK/wide-RS bounds, dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution),
 // disjoint 8 KiB graph-mode flags & device counters, and bit-exact TP8/TP4 + OctCeAgMhcPostPreMpkK parity at R=8..32.
 bool p18c1_decode_ce_and_r32_mpk() {
   namespace k = xenithium::kernels;
@@ -2143,7 +2143,7 @@ bool p18c1_decode_ce_and_r32_mpk() {
   constexpr int N = mail::kMailMsgWords;
 
   // 1. Verify lifted constants, 4 KiB page alignment of dec_recv, and 0 overlap across all 21 blocks in 8 KiB flags.
-  if (hop3::kWideRsMaxTokens != 64 || hop3::kQuadCeMinRows != 12 || hop3::kOctDecodeCeMinRows != 16 ||
+  if (hop3::kWideRsMaxTokens != 32 || hop3::kQuadCeMinRows != 12 || hop3::kOctDecodeCeMinRows != 16 ||
       hop3::kCePollBackoff != 16u || hop3::kDecCeMaxN != 5120)
     return false;
   if ((hop3::kDecCeRsParityBytes % 4096u) != 0 || (hop3::kDecCeAgParityBytes % 4096u) != 0 ||
