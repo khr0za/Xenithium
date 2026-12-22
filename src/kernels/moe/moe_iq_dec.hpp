@@ -1628,7 +1628,7 @@ inline simd<int32_t, MR * 16> iq_dpas_dot(simd<int8_t, 512> b, simd<int8_t, MR *
 
 // The gate/up formats that serve 5 to 8 rows with iq_gate_columns.
 template <typename DEC>
-constexpr bool kGateColumns = kStreamIq<DEC>;
+constexpr bool kGateColumns = kStreamIq<DEC> || DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s;
 
 // Eight rows of one K512 split against 16 output columns. iq_dpas_group makes
 // the weights the VNNI operand, so it collects every field of every K32 group
@@ -1733,7 +1733,13 @@ inline simd<float, 128> iq_gate_columns(IqTile tile, uint32_t stride, IqCtx &ctx
             if constexpr (NS == 16) {
               const simd<float, 16> p2 = dot.template replicate_vs_w_hs<2, 16, 8, 1>(c * 16 + 8);
               const simd<float, 16> sc2 = scales.template replicate_vs_w_hs<2, NS, 8, 0>(c * NS + g * 2 + 1);
-              dst = iq_q3_accumulate<16>(dst.read(), iq_q3_product(p, sc, dy, zero), iq_q3_product(p2, sc2, dy, zero), zero);
+              if constexpr (DEC::kType == IqType::q3_k) {
+                dst = iq_q3_accumulate<16>(dst.read(), iq_q3_product(p, sc, dy, zero), iq_q3_product(p2, sc2, dy, zero), zero);
+              } else {
+                // The products and sums of iq_dpas_group, not fused.
+#pragma clang fp contract(off)
+                dst += p * (sc * dy) + p2 * (sc2 * dy);
+              }
             } else {
               dst = iq_mad<16>(p, sc * dy, dst.read());
             }

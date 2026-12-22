@@ -1030,8 +1030,9 @@ std::vector<uint8_t> tp8_blob(const k::IqBlobLayout &l, int card, std::mt19937 &
 // dpasc8 is iq_gate_columns: DPAS with the weights read by column.
 std::string tp8_path(IqT t, int mr, bool gate) {
   const bool live = t == IqT::iq3_xxs || t == IqT::iq3_s || t == IqT::q3_k || t == IqT::mxfp4;
-  const int dot = gate ? (live || t == IqT::iq2_xs || t == IqT::iq2_s ? 4 : 1) : live ? 2 : 1;
-  if (gate && live && mr == 8) return "dpasc8";
+  const bool columns = live || t == IqT::iq2_xs || t == IqT::iq2_s;
+  const int dot = gate ? (columns ? 4 : 1) : live ? 2 : 1;
+  if (gate && columns && mr == 8) return "dpasc8";
   return std::string(mr <= dot ? "dp4a" : "dpas") + "x" + std::to_string(mr);
 }
 
