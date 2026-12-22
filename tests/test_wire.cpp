@@ -1258,6 +1258,116 @@ static void test_oct_rows(const xenithium::l0::Loader &loader) {
   for (void *p : mem) f.release(p);
 }
 
+// Eight-card folded prefill sum (fold=8, token_width=5120, n=40960, rows=128 full / 125 with 993 live tokens):
+// covers the multi-slice streaming ring path exercised by n >= 1024 prefill after quad CE prewarm.
+static void test_oct_prefill_folded(const xenithium::l0::Loader &loader) {
+  constexpr int kC = 8, kTokenWidth = 5120, kFold = 8, kN = kTokenWidth * kFold, kRowsMax = k::kPairRows, kCalls = 2;
+  xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, false);
+  const size_t inbox_bytes = k::pair_wire_words(kN, kC) * sizeof(uint32_t);
+  const size_t row_bytes = static_cast<size_t>(kRowsMax) * kN * sizeof(float);
+  float *part[kC], *hold[kC];
+  bf16 *out[kC];
+  uint32_t *err[kC], *sent[kC];
+  std::vector<ze_ipc_mem_handle_t> ipc;
+  std::vector<void *> mem;
+  k::WireQuad wq;
+  wq.cards = kC;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto zeroed = [&](size_t bytes) {
+      mem.push_back(f.alloc(c, bytes));
+      q.memset(mem.back(), 0, bytes).wait();
+      return mem.back();
+    };
+    part[c] = static_cast<float *>(zeroed(row_bytes));
+    out[c] = static_cast<bf16 *>(zeroed(row_bytes / 2));
+    hold[c] = static_cast<float *>(zeroed(2 * row_bytes));
+    sent[c] = static_cast<uint32_t *>(zeroed(k::kOctDmaFlagBytes));
+    err[c] = static_cast<uint32_t *>(zeroed(4096));
+    wq.dma.buf[c] = static_cast<float *>(zeroed(k::oct_dma_buf_elems(kN) * sizeof(float)));
+    wq.inbox[c] = static_cast<uint32_t *>(zeroed(inbox_bytes));
+    for (int o = c & ~3; o < (c & ~3) + 4; ++o)
+      if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), wq.inbox[c], inbox_bytes) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_oct_prefill_folded: zeContextMakeMemoryResident failed");
+    if (zeMemGetIpcHandle(f.ze_context(), wq.inbox[c], &ipc.emplace_back()) != ZE_RESULT_SUCCESS)
+      throw std::runtime_error("test_oct_prefill_folded: zeMemGetIpcHandle failed");
+    k::pair_wire_init(q, kN, wq.inbox[c], kC).wait();
+    wq.dma.flags[c] = static_cast<uint32_t *>(f.alloc_host(c, k::kOctDmaFlagBytes));
+    std::memset(wq.dma.flags[c], 0, k::kOctDmaFlagBytes);
+    mem.push_back(wq.dma.flags[c]);
+  }
+  const auto wire_of = [&](int c, int live_tokens) {
+    k::PairWire w;
+    w.error = err[c], w.wait_cycles = 2800000000ull;
+    w.quad = wq, w.quad.card = c;
+    w.quad.dma.n_max = kN, w.quad.dma.token_width = kTokenWidth, w.quad.dma.live_tokens = live_tokens;
+    w.quad.dma.hold = hold[c], w.quad.dma.sent = sent[c];
+    return w;
+  };
+  int warm = 0;
+  for (int c = 0; c < kC; ++c) warm += k::prewarm_quad_ce(f.compute(c), wire_of(c, 0).quad);
+  expect(warm == kC, "prewarm_quad_ce folded (n 40960): " + std::to_string(warm) + " of 8 cards have the copy-engine path");
+
+  std::mt19937 rng(2020);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  int parity = 0;
+  struct Shape { int rows, live_tokens; };
+  for (const Shape sh : {Shape{128, 0}, Shape{125, 993}}) {
+    const int active_tok = sh.live_tokens > 0 ? sh.live_tokens : sh.rows * kFold;
+    size_t differ = 0, over = 0;
+    for (int call = 0; call < kCalls; ++call) {
+      std::vector<float> h[kC];
+      for (int c = 0; c < kC; ++c) {
+        h[c].resize(static_cast<size_t>(sh.rows) * kN);
+        for (auto &v : h[c]) v = nd(rng) * (call + 1);
+        f.compute(c).memcpy(part[c], h[c].data(), h[c].size() * sizeof(float)).wait();
+      }
+      for (int c = 0; c < kC; ++c) {
+        const k::PairWire w = wire_of(c, sh.live_tokens);
+        k::pair_reduce(f.compute(c), sh.rows, kN, part[c], &w, parity, out[c]);
+      }
+      parity ^= 1;
+      std::vector<uint16_t> got[kC];
+      for (int c = 0; c < kC; ++c) {
+        got[c].resize(static_cast<size_t>(active_tok) * kTokenWidth);
+        f.compute(c).memcpy(got[c].data(), out[c], got[c].size() * 2).wait();
+      }
+      for (int tok = 0; tok < active_tok; ++tok) {
+        float s[2] = {0.f, 0.f}, top[2] = {0.f, 0.f};
+        const auto sums = [&](int e) {
+          for (int k0 = 0; k0 < 2; ++k0) {
+            const size_t at = static_cast<size_t>(tok) * kTokenWidth + e;
+            s[k0] = (h[4 * k0][at] + h[4 * k0 + 1][at]) + (h[4 * k0 + 2][at] + h[4 * k0 + 3][at]);
+          }
+        };
+        for (int e = 0; e < kTokenWidth; ++e) sums(e), top[0] = std::max(top[0], std::fabs(s[0])), top[1] = std::max(top[1], std::fabs(s[1]));
+        const float lim = (top[0] + top[1]) / 100.f;
+        for (int e = 0; e < kTokenWidth; ++e) {
+          sums(e);
+          const size_t at = static_cast<size_t>(tok) * kTokenWidth + e;
+          over += !(std::fabs(k::bf16_value(got[0][at]) - (s[0] + s[1])) <= lim);
+          for (int c = 1; c < kC; ++c) differ += got[c][at] != got[0][at];
+        }
+      }
+    }
+    uint32_t e = 0;
+    for (int c = 0; c < kC; ++c) {
+      uint32_t x = 0;
+      f.compute(c).memcpy(&x, err[c], 4).wait();
+      e |= x;
+    }
+    expect(differ == 0 && over == 0 && e == 0,
+           "pair_reduce folded eight cards, n " + std::to_string(kN) + ", " + std::to_string(sh.rows) + " rows (" +
+               std::to_string(active_tok) + " tokens), " + std::to_string(kCalls) +
+               " calls: every card equal, near the fp32 sum" +
+               (differ ? " (cards disagree in " + std::to_string(differ) + ")" : "") +
+               (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e ? " TIMEOUT" : ""));
+  }
+  f.drain();
+  for (const auto &hnd : ipc) (void)zeMemPutIpcHandle(f.ze_context(), hnd);
+  for (void *p : mem) f.release(p);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
   for (const char *name : {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"}) {
@@ -1384,7 +1494,7 @@ int main() {
   if (loader.size() >= 8) test_mhc_mpk(loader, 8);
   else std::printf("[SKIP] eight-card pair_reduce_mhc_post_pre: %zu card(s) visible\n", loader.size());
   if (loader.size() >= 4) test_index_gather(loader, 4);
-  if (loader.size() >= 8) test_index_gather(loader, 8), test_oct_rows(loader);  // last: it prewarms the copy engines
+  if (loader.size() >= 8) test_index_gather(loader, 8), test_oct_rows(loader), test_oct_prefill_folded(loader);  // last: they prewarm the copy engines
   if (loader.size() < 4) std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;
