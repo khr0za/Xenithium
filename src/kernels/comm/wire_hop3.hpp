@@ -1219,9 +1219,11 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   }
   const int nslices = oct ? plan.dma_slices() : 1;
   if (oct && nslices >= 2) {
+    // Off while a host reboot (PCI SERR) near the first folded prompt is open: folded sums use the shader ring below.
+    constexpr bool kEnablePrefillCeRsAg = false;
     // Folded prefill only: the copies leave raw data in quad.inbox. The next shader call cleans it, but a recorded
     // decode step would read it as mail. No decode set is folded.
-    if (split && plan.token_width < plan.n && plan.ce_rs_ag_fits(nslices, b16)) {
+    if (kEnablePrefillCeRsAg && split && plan.token_width < plan.n && plan.ce_rs_ag_fits(nslices, b16)) {
       const int ring = Plan::dma_ring_slots(nslices);
       const CeQuadInfo ce = ce_prepare_tp8(q, quad, n, ring);
       if (ce.ok()) {
