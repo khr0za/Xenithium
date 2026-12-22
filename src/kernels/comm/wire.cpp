@@ -3716,11 +3716,10 @@ bool try_reduce_quad_ce(sycl::queue &q, int rows, int n, const float *part, cons
 bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad) {
   const bool ready = lookup_or_init_quad_ce(q, quad, 0, false, false, true) != nullptr;
   if (!quad.complete() || quad.cards != kWireOctMax) return ready;
-  // Hop 3 writes the other socket's buffer from this card's copy queue: run that queue's first cross-socket copy now.
+  // Cross-socket Hop 3 runs on q.memcpy (UR-managed copy path, never the raw imported bcs copy_queue).
   const float *own = quad.dma.buf[static_cast<size_t>(quad.card)];
   float *peer = quad.dma.buf[static_cast<size_t>(quad.card ^ 4)];
-  sycl::queue *cq = own && peer ? hop3::copy_queue(q) : nullptr;
-  if (cq) cq->memcpy(peer, own, 64).wait();
+  if (own && peer && !queue_is_recording(q)) q.memcpy(peer, own, 64).wait();
   return ready;
 }
 
@@ -4073,8 +4072,8 @@ sycl::event hop3::ce_reduce_hop3_ag_start(sycl::queue &q, CeReduceHandle &h) {
                                                                                   h.rs_seq, h.send_buf, epoch_s,
                                                                                   h.plan.format, in_fn});
     }
-    h.ev_dma = h.ce.cq->memcpy(h.recv_peer, h.send_buf, h.plan.slice_bytes(tokens), ev_ready);
-    q.ext_oneapi_submit_barrier({h.ev_dma});
+    (void)ev_ready;
+    h.ev_dma = q.memcpy(h.recv_peer, h.send_buf, h.plan.slice_bytes(tokens));
     const sycl::event ev_add =
         wait_add_ce_slice(q, h.plan, h.wire, h.hop3_slot, 0, tokens, h.send_buf, h.recv_own, h.out, h.ag_send_buf);
     const size_t r1_off = (pair_hop_words(h.plan.n) + pair_slot_at(p, 0, h.plan.n, 0)) * sizeof(uint32_t);
@@ -4210,18 +4209,9 @@ sycl::event hop3::copy_add_rs_ag_mhc_post_pre_mpk(sycl::queue &q, const Plan &pl
   const bool local_is_lo = wire.quad.card < 4;
   const bool i8 = plan.format == Format::i8;
   const bool small = plan.tokens() <= mpk128::kSub;
-  // The peer's VRAM address goes exclusively to the copy engine. When eager (not recording a StepGraph),
-  // launch cq->memcpy on the hardware Copy Engine queue + mirror epoch into sent[kCopyDoneOff] so
-  // OctDmaRsAgMhcPostPreMpkK overlaps its res preload with cross-socket DMA.
-  bool eager_copy = false;
-  if (sycl::queue *cq = copy_queue(q)) {
-    const sycl::event ev_ready = q.ext_oneapi_submit_barrier();
-    const sycl::event ev_dma = cq->memcpy(plan.receive(d.buf[peer]), send, plan.bytes(), ev_ready);
-    cq->memcpy(d.sent + hop3::kCopyDoneOff, d.sent + hop3::kSlice0EpochOff, sizeof(uint32_t), ev_dma);
-    eager_copy = true;
-  } else {
-    q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
-  }
+  // Cross-socket Hop 3 runs on q.memcpy (UR-managed copy path, never the raw imported bcs copy_queue).
+  q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
+  constexpr bool eager_copy = false;
   const float *recv_own = plan.receive(d.buf[card]);
   auto launch = [&]<int KC, bool I8>() {
     return small ? oct_dma_rs_ag_mhc_post_pre_mpk_launch<KC, I8, true>(q, plan, wire, send, recv_own, local_is_lo,

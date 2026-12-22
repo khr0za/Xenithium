@@ -1158,15 +1158,11 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
                                                                                rs_seq, send, sent, fmt, input,
                                                                                rs_cnt_ptr});
         }
-        // Cross-socket Hop 3 strictly on Copy Engine (zero cross-socket shader writes).
+        // Cross-socket Hop 3 runs on q.memcpy (UR-managed copy path, never the raw imported bcs copy_queue).
         float *recv_peer = plan.receive(dma.buf[peer]);
         float *recv_own = plan.receive(dma.buf[card]);
-        if (ce.recording) {
-          q.memcpy(recv_peer, send, plan.bytes());
-        } else {
-          const sycl::event ev_dma = ce.cq->memcpy(recv_peer, send, plan.bytes(), ev_ready);
-          q.ext_oneapi_submit_barrier({ev_dma});
-        }
+        (void)ev_ready;
+        q.memcpy(recv_peer, send, plan.bytes());
         const sycl::event ev_add = wait_add_ce_slice(q, plan, wire, 0, 0, tokens, send, recv_own, out, ag_send_s);
         uint32_t ag_seq = 0;
         const uint32_t *own_ag_flags = nullptr;
@@ -1237,9 +1233,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         const size_t r1_parity_off = (pair_hop_words(n) + pair_slot_at(plan.parity, 0, n, 0)) * sizeof(uint32_t);
         const Format fmt = plan.format;
 
-        sycl::event ev_dma[kMaxPipeSlices];
         sycl::event ev_ag_ce[kMaxPipeSlices];
-        auto submit_ce_rs_slice = [&](int s) -> sycl::event {
+        auto submit_ce_rs_slice = [&](int s) {
           const int slot = s & (kMaxDmaSlices - 1);
           const int tok0 = plan.slice_tok0(s, nslices);
           const int ntok = plan.slice_ntok(s, nslices);
@@ -1294,11 +1289,12 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
                                                                                  error, own_r0, rs_peer_b, own_rs_flags,
                                                                                  rs_seq, send_s, epoch_s, fmt, input});
           }
-          return cq->memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok), ev_ready);
+          (void)ev_ready;
+          q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok));
         };
 
         const int init_submit = nslices < kMaxDmaSlices ? nslices : kMaxDmaSlices;
-        for (int s = 0; s < init_submit; ++s) ev_dma[s] = submit_ce_rs_slice(s);
+        for (int s = 0; s < init_submit; ++s) submit_ce_rs_slice(s);
         sycl::event last_ev;
         for (int k = 0; k < nslices; ++k) {
           const int slot = k & (kMaxDmaSlices - 1);
@@ -1313,7 +1309,6 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
           const uint32_t ag_seq = ce_next_ag_seq(q, quad, plan.parity, slot);
           const size_t ag_flag_off = ce_ag_flag_off(plan.parity, slot);
 
-          q.ext_oneapi_submit_barrier({ev_dma[k]});
           const sycl::event ev_add =
               wait_add_ce_slice(q, plan, wire, slot, tok0, ntok, send_s, recv_own_s, out, ag_send_s);
           sycl::event last_ag_copy;
@@ -1346,15 +1341,14 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
           // ev_ag_ce[k-1] ensuring local cq finished reading Slot 3 slot ((k-1)&3).
           if (k >= 1 && k + kMaxDmaSlices - 1 < nslices) {
             q.ext_oneapi_submit_barrier({ev_ag_ce[k - 1]});
-            const int next_s = k + kMaxDmaSlices - 1;
-            ev_dma[next_s] = submit_ce_rs_slice(next_s);
+            submit_ce_rs_slice(k + kMaxDmaSlices - 1);
           }
         }
         ce_record_last_event(q, quad, ev_ag_ce[nslices - 1]);
         return last_ev;
       }
     }
-    if (sycl::queue *cq = copy_queue(q)) {
+    if (copy_queue(q) != nullptr) {
       ce_clean_dirty_inbox(q, quad, pair_wire_words(n, quad.cards), wait_cycles, error);
       const size_t card = static_cast<size_t>(quad.card), peer = card ^ 4;
       const size_t s_stride = plan.slice_stride(nslices);
@@ -1387,7 +1381,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         return is_i8 ? quant_i8_rs_slice(q, plan, tok0, ntok, dst_buf, send_s, epoch_s) : ev_take;
       };
 
-      auto submit_rs_dma = [&](int s) -> sycl::event {
+      auto submit_rs_dma = [&](int s) {
         const int slot = s & (kMaxDmaSlices - 1);
         const int tok0 = plan.slice_tok0(s, nslices);
         const int ntok = plan.slice_ntok(s, nslices);
@@ -1396,15 +1390,14 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         uint32_t *epoch_s = sent + slice_epoch_off(slot);
         const sycl::event ev_ready = b16 ? run_rs_slice.template operator()<true>(tok0, ntok, send_s, epoch_s)
                                          : run_rs_slice.template operator()<false>(tok0, ntok, send_s, epoch_s);
-        return cq->memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok), ev_ready);
+        (void)ev_ready;
+        q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok));
       };
 
-      // Full 4-slot streaming ring: fill all min(nslices, 4) slots upfront so Copy-Engine DMAs stream back-to-back
-      // behind RS compute. For nslices > 4, slice k+3 reuses slot ((k-1)&3) right after WaitAdd(k) observes peer's
-      // WaitAdd(k), proving peer finished WaitAdd(k-1) on its in-order queue and overlapping DMA(k+3) with AG/mHC(k).
+      // Full 4-slot streaming ring: fill all min(nslices, 4) slots upfront on q (UR-managed cross-socket copy).
+      // For nslices > 4, slice k+3 reuses slot ((k-1)&3) right after WaitAdd(k) observes peer's WaitAdd(k).
       const int init_submit = nslices < kMaxDmaSlices ? nslices : kMaxDmaSlices;
-      sycl::event ev_dma[kMaxPipeSlices];
-      for (int s = 0; s < init_submit; ++s) ev_dma[s] = submit_rs_dma(s);
+      for (int s = 0; s < init_submit; ++s) submit_rs_dma(s);
       sycl::event last_ev;
       for (int k = 0; k < nslices; ++k) {
         const int slot = k & (kMaxDmaSlices - 1);
@@ -1412,12 +1405,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         const int ntok = plan.slice_ntok(k, nslices);
         float *send_s = send + static_cast<size_t>(slot) * s_stride;
         float *recv_own_s = recv_own_base + static_cast<size_t>(slot) * s_stride;
-        q.ext_oneapi_submit_barrier({ev_dma[k]});
         const sycl::event ev_add = wait_add_rs_slice(q, plan, wire, slot, tok0, ntok, send_s, recv_own_s, out, fuse_mhc);
-        if (k >= 1 && k + kMaxDmaSlices - 1 < nslices) {
-          const int next_s = k + kMaxDmaSlices - 1;
-          ev_dma[next_s] = submit_rs_dma(next_s);
-        }
+        if (k >= 1 && k + kMaxDmaSlices - 1 < nslices) submit_rs_dma(k + kMaxDmaSlices - 1);
         if (fuse_mhc) {
           last_ev = gather_take_mhc_post_pre_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out, *mhc, fn_vnni);
         } else if (static_cast<size_t>(ntok) * stripes > mail::kQuadSplitItems) {
