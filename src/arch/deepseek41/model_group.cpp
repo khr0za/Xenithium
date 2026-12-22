@@ -3328,26 +3328,148 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           float *kv_buf = reinterpret_cast<float *>(bstate->slab[c] + bstate->layout.eng_kv_off);
           bf16 *emb_buf = reinterpret_cast<bf16 *>(bstate->slab[c] + bstate->layout.eng_emb_off);
           const int KV = S.eng.shape.kv_n();
-          for (int off_r = 0; off_r < rows; off_r += eb_cap) {
-            const int eb = std::min(eb_cap, rows - off_r);
-            const size_t row_abs = static_cast<size_t>(r0 + off_r);
+          const auto &ekv = S.eng.w[c][ei].kv;
+          const float *gate_w = S.eng.w[c][ei].gate;
+          auto table_rows = [&](size_t row_abs, int eb, bf16 *buf) -> const bf16 * {
             const size_t eoff = row_abs * kEngramDim;
-            const bf16 *emb_src = nullptr;
             if (raw_gpu) {
               const uint8_t *raw_dev = reinterpret_cast<const uint8_t *>(staged) +
                                        static_cast<size_t>(ei) * eng_raw_dev_stride + row_abs * eng_raw_tok_bytes;
-              engram_decode_raw_esimd(q, table_->format(), eb, raw_dev, emb_buf);
-              emb_src = emb_buf;
-            } else if (staged) {
-              emb_src = staged + ei * eng_dev_stride + eoff;
-            } else {
-              const auto *host = reinterpret_cast<const bf16 *>(G.eng + ei * eng_host_stride + eoff);
-              q.memcpy(emb_buf, host, static_cast<size_t>(eb) * kEngramDim * sizeof(bf16));
-              emb_src = emb_buf;
+              engram_decode_raw_esimd(q, table_->format(), eb, raw_dev, buf);
+              return buf;
             }
-            k::pf_dense(q, eb, S.eng.w[c][ei].kv, emb_src, kEngramDim, k::PfOut{kv_buf, nullptr, KV}, a8);
-            engram_gate_batch(q, S.eng.shape, eb, kv_buf, S.eng.w[c][ei].gate,
-                              G.card[c].res + row_abs * W);
+            if (staged) return staged + ei * eng_dev_stride + eoff;
+            const auto *host = reinterpret_cast<const bf16 *>(G.eng + ei * eng_host_stride + eoff);
+            q.memcpy(buf, host, static_cast<size_t>(eb) * kEngramDim * sizeof(bf16));
+            return buf;
+          };
+          // Only the gates need the key columns (4/5 of the projection), and a row has one fp32 gate per stream. So
+          // each TP8 card runs the full projection for its own eighth of the rows, the cards sum the gates, and each
+          // card projects only the value columns for all rows. A gate crosses the bf16 sum as its 4 bytes: whole
+          // numbers up to 255, zero on the 7 other cards, thus exact. The INT8 wire would round them.
+          static const bool int8_wire = util::env_is_one("XEN_WIRE_HOP3_INT8");
+          const int streams = S.eng.shape.streams, groups = ekv.k / 128;
+          const int gate_rows = (rows * streams * 4 + H - 1) / H;
+          const int own0 = rows * c / 8, own = rows * (c + 1) / 8 - own0;
+          const int kb = std::max(1, eb_cap / 2);
+          const size_t gsum_off = prefill_align256(static_cast<size_t>(gate_rows) * H * sizeof(float));
+          const size_t work_off = gsum_off + prefill_align256(static_cast<size_t>(gate_rows) * H * sizeof(bf16));
+          const size_t key_emb_off = work_off + prefill_align256(static_cast<size_t>(kb) * KV * sizeof(float));
+          const size_t val_off = work_off + prefill_align256(static_cast<size_t>(H) * ekv.k);
+          const size_t val_emb_off = val_off + prefill_align256(static_cast<size_t>(eb_cap) * H * sizeof(float));
+          const size_t emb_row = static_cast<size_t>(kEngramDim) * sizeof(bf16);
+          const bool split_gate =
+              nc_ == 8 && !int8_wire && rows >= 1024 && gate_rows <= k::kPairRows && ekv.kind == k::DenseKind::i8 &&
+              ekv.k == kEngramDim && ekv.k % 128 == 0 && H <= kEngMaxCh16 * 16 * kEngChunk && H % (16 * kEngChunk) == 0 &&
+              std::max(key_emb_off + kb * emb_row, val_emb_off + eb_cap * emb_row) <=
+                  bstate->layout.eng_emb_off + eb_cap * emb_row;
+          if (split_gate) {
+            uint8_t *slab = bstate->slab[c];
+            float *gpart = reinterpret_cast<float *>(slab);
+            bf16 *gsum = reinterpret_cast<bf16 *>(slab + gsum_off);
+            float *key_kv = reinterpret_cast<float *>(slab + work_off);
+            uint8_t *val_w = slab + work_off;
+            float *val = reinterpret_cast<float *>(slab + val_off);
+            const int hid = H, C = streams * H, nchunks = H / (16 * kEngChunk);
+            const float eps = S.eng.shape.eps, inv_sqrt_h = 1.f / std::sqrt(static_cast<float>(H));
+            q.memset(gpart, 0, static_cast<size_t>(gate_rows) * H * sizeof(float));
+            for (int off_r = 0; off_r < own; off_r += kb) {
+              const int eb = std::min(kb, own - off_r);
+              const size_t row_abs = static_cast<size_t>(r0 + own0 + off_r);
+              const bf16 *emb = table_rows(row_abs, eb, reinterpret_cast<bf16 *>(slab + key_emb_off));
+              k::pf_dense(q, eb, ekv, emb, kEngramDim, k::PfOut{key_kv, nullptr, KV}, a8);
+              const bf16 *xres = G.card[c].res + row_abs * W;
+              float *gout = gpart + static_cast<size_t>(own0 + off_r) * streams * 4;
+              // engram_gate_batch_esimd up to the gate, term for term.
+              q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(eb) * streams * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                esimd::slm_init<16 * 4 * sizeof(float)>();
+                const int g = static_cast<int>(it.get_group(0));
+                const int row = g / streams, st = g % streams;
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const float *krow = key_kv + static_cast<size_t>(row) * KV + static_cast<size_t>(st) * hid;
+                const float *grow = gate_w + static_cast<size_t>(st) * hid;
+                const bf16 *xrow = xres + static_cast<size_t>(row) * C + static_cast<size_t>(st) * hid;
+                esimd::simd<float, kEngChunk> sk_v(0.f), sx_v(0.f), sd_v(0.f);
+                for (int i = 0; i < nchunks; ++i) {
+                  const int off = (i * 16 + lid) * kEngChunk;
+                  const esimd::simd<float, kEngChunk> kk = esimd::block_load<float, kEngChunk>(krow + off);
+                  const esimd::simd<float, kEngChunk> xv = esimd::block_load<bf16, kEngChunk>(xrow + off);
+                  const esimd::simd<float, kEngChunk> gg = esimd::block_load<float, kEngChunk>(grow + off);
+                  sk_v += kk * kk;
+                  sx_v += xv * xv;
+                  sd_v += (xv * kk) * gg;
+                }
+                esimd::simd<float, 4> part(0.f);
+                part[0] = esimd::reduce<float>(sk_v, std::plus<>());
+                part[1] = esimd::reduce<float>(sx_v, std::plus<>());
+                part[2] = esimd::reduce<float>(sd_v, std::plus<>());
+                esimd::slm_block_store<float, 4>(static_cast<uint32_t>(lid * 4 * sizeof(float)), part);
+                esimd::barrier();
+                if (lid != 0) return;
+                esimd::simd<float, 4> tot = esimd::slm_block_load<float, 4>(0u);
+#pragma unroll
+                for (int i = 1; i < 16; ++i) tot += esimd::slm_block_load<float, 4>(static_cast<uint32_t>(i * 4 * sizeof(float)));
+                const float rk = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                                 esimd::sqrt_ieee(esimd::simd<float, 1>(tot[0] / static_cast<float>(hid) + eps)))[0];
+                const float rx = esimd::div_ieee(esimd::simd<float, 1>(1.f),
+                                                 esimd::sqrt_ieee(esimd::simd<float, 1>(tot[1] / static_cast<float>(hid) + eps)))[0];
+                const float dot = (tot[2] * (rx * rk)) * inv_sqrt_h;
+                const float abs_dot = dot < 0.f ? -dot : dot;
+                const float mag = esimd::sqrt_ieee(esimd::simd<float, 1>(abs_dot > 1e-6f ? abs_dot : 1e-6f))[0];
+                esimd::simd<float, 1> gt = esimd::div_ieee(
+                    esimd::simd<float, 1>(1.f),
+                    esimd::simd<float, 1>(1.f) + esimd::exp(esimd::simd<float, 1>(dot < 0.f ? mag : -mag)));
+                const esimd::simd<uint8_t, 4> bytes = gt.bit_cast_view<uint8_t>();
+                const esimd::simd<uint32_t, 4> wide_bytes = bytes;
+                const esimd::simd<float, 4> vals = wide_bytes;
+                esimd::block_store<float, 4>(gout + static_cast<size_t>(g) * 4, vals);
+              });
+            }
+            // The wide sums before and after this call keep it alone on the step wire, which shares their DMA counters.
+            k::pair_reduce(q, gate_rows, H, gpart, &K.pw, pair_parity_, gsum);
+            // The value columns end each 128-k group of the packed weights (pack.hpp). One dense matrix of them takes
+            // the same GEMM: a column's bits do not depend on the columns beside it.
+            const size_t span = static_cast<size_t>(H) * 128 / sizeof(uint64_t);
+            const size_t pitch = static_cast<size_t>(KV) * 128 / sizeof(uint64_t);
+            const auto *w_src = reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(ekv.w) + static_cast<size_t>(C) * 128);
+            auto *w_dst = reinterpret_cast<uint64_t *>(val_w);
+            q.parallel_for(sycl::range<2>(static_cast<size_t>(groups), span),
+                           [=](sycl::id<2> i) { w_dst[i[0] * span + i[1]] = w_src[i[0] * pitch + i[1]]; });
+            k::DenseWeights vw = ekv;
+            vw.w = val_w;
+            vw.scale = ekv.scale + C;
+            vw.n = H;
+            for (int off_r = 0; off_r < rows; off_r += eb_cap) {
+              const int eb = std::min(eb_cap, rows - off_r);
+              const size_t row_abs = static_cast<size_t>(r0 + off_r);
+              const bf16 *emb = table_rows(row_abs, eb, reinterpret_cast<bf16 *>(slab + val_emb_off));
+              k::pf_dense(q, eb, vw, emb, kEngramDim, k::PfOut{val, nullptr, H}, a8);
+              bf16 *xres = G.card[c].res + row_abs * W;
+              const bf16 *gin = gsum + static_cast<size_t>(off_r) * streams * 4;
+              const int cols = H / kEngChunk;
+              q.parallel_for(sycl::range<1>(static_cast<size_t>(eb) * cols), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+                const int item = static_cast<int>(id[0]), row = item / cols, off = item % cols * kEngChunk;
+                const esimd::simd<float, kEngChunk> vv = esimd::block_load<float, kEngChunk>(val + static_cast<size_t>(row) * hid + off);
+                for (int st = 0; st < streams; ++st) {
+                  const esimd::simd<float, 4> vals = esimd::block_load<bf16, 4>(gin + (static_cast<size_t>(row) * streams + st) * 4);
+                  const esimd::simd<uint32_t, 4> wide_bytes = vals;
+                  esimd::simd<uint8_t, 4> bytes = wide_bytes;
+                  const esimd::simd<float, 1> gt = bytes.bit_cast_view<float>();
+                  bf16 *x = xres + static_cast<size_t>(row) * C + static_cast<size_t>(st) * hid + off;
+                  const esimd::simd<float, kEngChunk> xx = esimd::block_load<bf16, kEngChunk>(x);
+                  const float gf = static_cast<float>(gt[0]);
+                  esimd::block_store<bf16, kEngChunk>(x, esimd::simd<bf16, kEngChunk>(xx + vv * gf));
+                }
+              });
+            }
+          } else {
+            for (int off_r = 0; off_r < rows; off_r += eb_cap) {
+              const int eb = std::min(eb_cap, rows - off_r);
+              const size_t row_abs = static_cast<size_t>(r0 + off_r);
+              const bf16 *emb_src = table_rows(row_abs, eb, emb_buf);
+              k::pf_dense(q, eb, ekv, emb_src, kEngramDim, k::PfOut{kv_buf, nullptr, KV}, a8);
+              engram_gate_batch(q, S.eng.shape, eb, kv_buf, gate_w, G.card[c].res + row_abs * W);
+            }
           }
         } else {
           auto esc = K.esc;
@@ -3885,6 +4007,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           const auto done = reduce(side, pass, half * kPrefillHalf, half ? tail : kPrefillHalf, halves[half],
                                    pair_parity_ ^ half, pass == 0 || fuse_next);
           if (pf_prof && c == 0) pf_wire.push_back({l, start, side.ext_oneapi_submit_barrier()});
+          // Charge q's stall behind this launch to the wire. Without this mark, the next compute mark takes it.
+          if (c == 0) pf_mark(kPfWire);
           return done;
         };
         auto join_tail = [&](int from) {
@@ -3963,8 +4087,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           const auto stream = moe_range(out0, pipeline ? kPrefillHalf : active_out);
           sycl::event moe0;
           if (pipeline) {
-            moe0 = launch_half(1, 0);
             if (c == 0) pf_mark(kPfMoe);
+            moe0 = launch_half(1, 0);
             q.ext_oneapi_submit_barrier({attention1});
             if (c == 0) pf_mark(kPfWire);
             moe_range(kPrefillHalf, tail);
