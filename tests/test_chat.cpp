@@ -499,6 +499,35 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
       check(parser->tool_calls() == 1 && got && *got == value, "qwen4 parser: a value that quotes the markup is kept whole (pieces of " + std::to_string(step) + "): " + args);
     }
   }
+  {  // a call in the reasoning: a mention or an example when a </think> follows, a call when the reply ends with it
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}])", tools);
+    const std::string call = "<tool_call>\n<function=w>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>";
+    struct Case { const char *what; std::string reply, reasoning, content; int calls; };
+    const Case cases[] = {
+        {"a mention", "Use <tool_call> and </tool_call>.\n</think>\n\n" + call, "Use <tool_call> and </tool_call>.\n", "", 1},
+        {"mentions side by side", "<tool_call> <tool_call><b></think>Hi", "<tool_call> <tool_call><b>", "Hi", 0},
+        {"an example, then the call", "Draft:\n" + call + "\nGood.</think>\n\n" + call, "Draft:\n" + call + "\nGood.", "", 1},
+        {"an example without <tool_call>", "Draft: <function=w>\n</function> ok</think>Done", "Draft: <function=w>\n</function> ok", "Done", 0},
+        {"a call that ends the reply", "Now.\n" + call, "Now.\n", "", 1},
+        {"a JSON call that ends the reply", "Now.\n<tool_call>\n{\"name\": \"w\", \"arguments\": {\"a\": \"1\"}}\n</tool_call>", "Now.\n", "", 1},
+        {"a mention cut by the end", "Use <tool_call>", "Use <tool_call>", "", 0},
+        {"an argument with </think>", "Now.\n<tool_call>\n<function=w>\n<parameter=a>\nx</think>y\n</parameter>\n</function>\n</tool_call>", "Now.\n", "", 1}};
+    for (const char *format : {"qwen4", "qwen38"})
+      for (const Case &c : cases)
+        for (const size_t step : {size_t{1}, size_t{5}, c.reply.size()}) {
+          auto parser = text::open_chat_format(format)->parser(true, &tools);
+          std::vector<text::Delta> d;
+          for (size_t i = 0; i < c.reply.size(); i += step) parser->feed(std::string_view(c.reply).substr(i, step), d);
+          parser->finish(d);
+          std::string reasoning, content;
+          for (const auto &x : d)
+            if (x.kind == text::Delta::reasoning) reasoning += x.text;
+            else if (x.kind == text::Delta::content) content += x.text;
+          check(parser->tool_calls() == c.calls && reasoning == c.reasoning && content == c.content,
+                std::string(format) + " parser, in the reasoning: " + c.what + " (pieces of " + std::to_string(step) + "): " + std::to_string(parser->tool_calls()) + " calls [" + reasoning + "] [" + content + "]");
+        }
+  }
   check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
   {
     const char *tmp = std::getenv("TMPDIR");

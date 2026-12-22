@@ -33,6 +33,12 @@ class Qwen3Parser final : public text::OutputParser {
     out_ = &out;
     if (thinking_) lex1_.finish([&](Lit k, std::string_view t) { pass1(k, t); });
     if (probing_) end_probe();
+    if (draft_state_ == kUndecided) end_draft();
+    else if (draft_state_ == kCall) {  // no </think> came: the call was meant
+      draft_state_ = kNoDraft;
+      s1_ = kAfter;
+      pass2_text(draft_);
+    }
     lex2_.finish([&](Lit k, std::string_view t) { pass2(k, t); });
     flush_hold();
     if (s2_ != kContent) end_call();  // a call cut off by the end of generation still counts
@@ -53,14 +59,18 @@ class Qwen3Parser final : public text::OutputParser {
 
  private:
   enum S1 : uint8_t { kReasoning, kAfter };
+  enum Draft : uint8_t { kNoDraft, kUndecided, kCall };  // a <tool_call> in the reasoning: none, what follows it not seen, a call
   enum S2 : uint8_t { kContent, kPreamble, kName, kArgs, kBetween };
 
   // Pass 1: reasoning runs to </think>, or to <tool_call> (an implicit end; the tag stays in
-  // the content), or to `<function=NAME>` for one of the request's tools. <think> inside reasoning and every later
+  // the content), or to `<function=NAME>` for one of the request's tools. With tools in the request a call opened in the
+  // reasoning is held first (draft): a </think> after it says it was a mention or an example, and it stays reasoning.
+  // <think> inside reasoning and every later
   // </think> are dropped, as are special tokens; other tool markup is plain text here.
   void pass1(Lit k, std::string_view t) {
     if (k == kSpecial) return;
     if (s1_ == kReasoning) {
+      if (draft_state_ != kNoDraft) return draft(k, t);
       if (k == kThinkStart) return;
       // A call can also arrive inside the thinking block, as `<function=NAME>` with no `</think>` and no
       // `<tool_call>`. When NAME is one of the request's tools that is an implicit end of reasoning too; the
@@ -68,14 +78,16 @@ class Qwen3Parser final : public text::OutputParser {
       if (probing_) {
         if (k == kText && probe_.size() < 128) return void(probe_ += t);
         if (k == kCloseAngle && known_name(std::string_view(probe_).substr(10))) {
-          s1_ = kAfter;
           probing_ = false;
-          pass2_text(probe_ + std::string(t));
+          draft_ = probe_ + std::string(t);
+          draft_param_ = false;
+          draft_state_ = kCall;
           return;
         }
         end_probe();
       }
       if (k == kFuncPrefix && !names_.empty()) return void(probing_ = true), void(probe_ = t);
+      if (k == kToolStart && !names_.empty()) return begin_draft(t);
       if (k == kThinkEnd || k == kToolStart) {
         s1_ = kAfter;
         if (k == kToolStart) pass2_text(t);
@@ -90,6 +102,37 @@ class Qwen3Parser final : public text::OutputParser {
   void reasoning_text(std::string_view t) {
     if (!out_->empty() && out_->back().kind == text::Delta::reasoning) out_->back().text += t;
     else out_->push_back({text::Delta::reasoning, std::string(t), 0});
+  }
+  void begin_draft(std::string_view t) {
+    draft_ = t;
+    draft_param_ = false;
+    draft_state_ = kUndecided;
+  }
+  void end_draft() {  // not a call: the held text is reasoning
+    draft_state_ = kNoDraft;
+    reasoning_text(draft_);
+    draft_.clear();
+  }
+  // Text after a <tool_call> in the reasoning. It is a call's when what follows opens one of the forms pass 2 reads
+  // (`<function=`, the two with a lost prefix, JSON); any other text makes the tag a mention. A call's text is held to
+  // the end of the generation, or to a </think> outside its parameters.
+  void draft(Lit k, std::string_view t) {
+    if (k == kThinkEnd) {
+      if (draft_param_) return;  // an argument's text (dropped, as after the reasoning)
+      end_draft();
+      s1_ = kAfter;
+      return;
+    }
+    if (draft_state_ == kUndecided && k == kToolStart) return end_draft(), begin_draft(t);
+    draft_ += t;
+    if (k == kParamStart) draft_param_ = true;
+    else if (k == kParamEnd || k == kFuncEnd) draft_param_ = false;
+    if (draft_state_ == kCall) return;
+    constexpr std::string_view kTag = "<tool_call>", kBare = "function=";
+    const std::string_view body = std::string_view(draft_).substr(skip_space(draft_, kTag.size()));
+    if (body.empty() || (body.size() < kBare.size() && starts_with(kBare, body))) return;  // more text decides
+    if (k == kFuncPrefix || body.front() == '{' || body.front() == '=' || starts_with(body, kBare)) draft_state_ = kCall;
+    else end_draft();
   }
   void end_probe() {  // not a call to a request tool: the held text is reasoning
     probing_ = false;
@@ -341,7 +384,9 @@ class Qwen3Parser final : public text::OutputParser {
   std::string hold_;  // content held while it may be a prefix-less call's `=NAME>` line
   bool gt_ = false, line_start_ = true, in_param_ = false, probing_ = false;  // probing_: pass 1 holds `<function=NAME` in probe_
   bool open_ = false, tool_seen_ = false, named_ = false, called_ = false, emitted_ = false;
-  std::string held_, after_, probe_;
+  Draft draft_state_ = kNoDraft;
+  bool draft_param_ = false;  // inside one of the held call's parameters
+  std::string held_, after_, probe_, draft_;
   int calls_ = 0;
 };
 
