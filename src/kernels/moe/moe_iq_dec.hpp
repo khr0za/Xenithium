@@ -1817,7 +1817,7 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
 
 // Formats whose grouped 5- to 8-row gate/up passes take iq_lane_gate8.
 template <typename DEC>
-constexpr bool kLaneGate8 = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::q3_k;
+constexpr bool kLaneGate8 = kLaneGate<DEC> && DEC::kType != IqType::mxfp4;
 
 // Eight rows of iq_sparse_gate from one decode per column. The codes of
 // eight rows and both blocks would fill 64 GRFs. This holds one block of
