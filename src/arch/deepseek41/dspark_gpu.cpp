@@ -879,14 +879,16 @@ struct DSparkGpu::Card {
     } else {
       k::embed_gather(q, embedding, plan->tokens, n, H, 4, target.res);
     }
-    bool first = true;
-    auto pre = [&](const Mixer &m) {
-      if (first) k::mhc_pre(q, shape, n, target.res, m.weights, hc, m.norm, target.out, mix);
-      else k::mhc_post_pre(q, shape, n, target.res, block, m.weights, hc, m.norm, target.out, mix, mix);
-      first = false;
+    // The sum of the block before and the mixer in front of the next one, in one launch where the wire can.
+    auto sum_pre = [&](int parity, const Mixer &m) {
+      k::pair_reduce_mhc_post_pre(q, n, H, part, *wire, parity, block, shape, target.res, m.weights, hc, m.norm,
+                                  target.out, mix, mix);
     };
+    bool first = true;
     for (const auto &L : layer) {
-      pre(L.attn);
+      if (first) k::mhc_pre(q, shape, n, target.res, L.attn.weights, hc, L.attn.norm, target.out, mix);
+      else sum_pre(1, L.attn);
+      first = false;
       q8(q, L.kv, target.out, keys, n, D, H, 1, x, accepted);
       store_keys(q, n, pos, accepted, plan->accepted, keys, L.kv_norm, L.cache, rope_cs);
       q8(q, L.qa, target.out, qr, n, rank_q, H);
@@ -895,14 +897,13 @@ struct DSparkGpu::Card {
       attention(q, n, heads, depth, pos, query, L.cache, keys, L.sinks, rope_cs);
       q8(q, L.oa, query, oa, n, rank_o, heads / groups * D, groups);
       q8(q, L.ob, oa, part, n, H, groups * rank_o);
-      k::pair_reduce(q, n, H, part, wire, 0, block);
 
-      pre(L.ffn);
+      sum_pre(0, L.ffn);
       route(q, n, target.out, L.router, L.bias, ids, weights);
       shared_gate_up(q, L.shared_gate, L.shared_up, target.out, gate, n, neurons);
       experts<tp>(q, L.gate_up, L.down, target.out, ids, weights, expert_sc, part, n, L.shared_down, gate);
-      k::pair_reduce(q, n, H, part, wire, 1, block);
     }
+    k::pair_reduce(q, n, H, part, wire, 1, block);
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
     int active_pf_tiles = markov_prefilter_tiles;
