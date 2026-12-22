@@ -128,6 +128,14 @@ class Model {
                                                   const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
   // out = the cards' sum of part, on every card; the members name each card's buffers.
   sycl::event all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
+  struct SplitSum;  // one sum over the cards of a prompt's rows: every card's queues, partial, result and lane
+  SplitSum split_sum(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
+  void pack_experts(int c, int rows);
+  sycl::event sum_experts(int c, int rows, const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
+  void route_experts(int c, int rows, const LayerWeights &lw);
+  void write_mixer_read_ffn(int c, int rows, const LayerWeights &lw);
+  void shared_expert(int c, int rows, const LayerWeights &lw);
+  void run_moe_beside_sums(int rows, size_t block);
   void link_cards(int max_rows);
   void mtp_fuse(int rows, const int32_t *const tok_in[kMaxCards], const bf16 *const h_in[kMaxCards]);
   void wait_meta_evs();
