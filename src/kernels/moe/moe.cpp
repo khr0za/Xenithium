@@ -3575,7 +3575,8 @@ sycl::event b1_fused_gate_up(sycl::queue &q, const MoeShape &s, int kM, const bf
   const uint32_t row_bytes = static_cast<uint32_t>(l.gu_row_bytes());
   const bool packed = l.mx_gu;
   const uint32_t gate_off = static_cast<uint32_t>(l.gate), up_off = static_cast<uint32_t>(l.up);
-  const float clamp = s.act_clamp, zero = 0.f;
+  const float clamp = s.act_clamp;
+  float zero = 0.f;  // Not const: a kernel argument that the device compiler cannot fold (iq_q3_product).
   const MoeRoute *rt = sc.route;
   uint32_t *ctr_gu = use_steal_gu ? &sc.route->iq_gu_task : nullptr;
   bf16 *hbuf = sc.h;
@@ -3698,7 +3699,8 @@ sycl::event b1_fused_down(sycl::queue &q, const MoeShape &s, int kM, const MoeWe
   const int inter_c = l.inter_c(), hoff = l.h_off(s.card);
   const uint32_t row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), down_off = static_cast<uint32_t>(l.down);
   const bool packed = l.mx_dn;
-  const float clamp = s.act_clamp, zero = 0.f;
+  const float clamp = s.act_clamp;
+  float zero = 0.f;  // Not const: a kernel argument that the device compiler cannot fold (iq_q3_product).
   const MoeRoute *rt = sc.route;
   uint32_t *ctr_dn = &sc.route->iq_dn_task;
   const bf16 *hbuf = sc.h;
