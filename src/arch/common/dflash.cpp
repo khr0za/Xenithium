@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,7 @@
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/nvfp4.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/fused.hpp"
 
@@ -143,8 +145,12 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   need(!c.target_layers.empty() && c.mask_id >= 0 && c.mask_id < c.vocab, "target_layer_ids / mask_token_id");
   need(c.window >= 2, "sliding_window");
   // GPTQ int4 Linears (dflash_dense_plan): the loader reads scale x (code - 8) per 128-k group, in order
-  if (const json::Value *q = t.get("quantization_config"); q && !q->is_null()) {
-    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq");
+  const json::Value *q = t.get("quantization_config");
+  if (q && !q->is_null() && ModelConfig::str_or(*q, "quant_method", "") == "modelopt") {  // NVFP4 Linears (load_nvfp4)
+    need(ModelConfig::str_or(*q, "quant_algo", "") == "W4A16_NVFP4" && ModelConfig::need_int(*q, "group_size") == model::kNvfp4Group,
+         "quantization_config: modelopt quant_algo W4A16_NVFP4, group_size 16");
+  } else if (q && !q->is_null()) {
+    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq or modelopt");
     need(ModelConfig::need_int(*q, "bits") == 4 && ModelConfig::need_int(*q, "group_size") == k::kW4Group, "quantization_config: bits 4, group_size 128");
     const json::Value *sym = q->get("sym"), *act = q->get("desc_act");
     need(sym && sym->is_bool() && sym->b, "quantization_config: sym true");
@@ -173,6 +179,20 @@ size_t bridge_bytes(int n, int kk, bool i8) { return k::dense_packed_elems(n, kk
 // DSpine's vocabulary tables on card 0 cover the draft head's candidates: the draft vocabulary's rows, else all.
 int64_t dspine_table_rows(int sub_k, int64_t vocab) { return sub_k > 0 ? sub_k + 128 : vocab; }
 
+// DFlashOptions::logit_mult / logit_cap against the target's config.json (a target without one is not compared)
+void check_target_cap(const std::string &target_dir, const DFlashOptions &opt) {
+  if (!std::filesystem::exists(target_dir + "/config.json")) return;
+  const auto mc = ModelConfig::load(target_dir);
+  auto num = [&](const char *key, double none) {
+    const json::Value *v = mc.text().get(key);
+    return static_cast<float>(v && v->is_number() ? v->num : none);
+  };
+  const float mult = num("output_multiplier", 1.0), cap = std::max(0.f, num("final_logit_softcapping", 0.0));
+  if (mult != opt.logit_mult || cap != opt.logit_cap)
+    throw std::invalid_argument("dflash: the target's logits have output_multiplier " + std::to_string(mult) + " and final_logit_softcapping " + std::to_string(cap) +
+                                ", DFlashOptions::logit_mult / logit_cap are " + std::to_string(opt.logit_mult) + " / " + std::to_string(opt.logit_cap));
+}
+
 }  // namespace
 
 DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, const std::vector<int64_t> &target_eos, int cards, int64_t capacity,
@@ -181,7 +201,9 @@ DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, c
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   const bool ds = cfg.kind == DFlashConfig::Kind::dspine;
   DFlashVram v;
-  v.weights_bytes = static_cast<double>(load::dense_card_bytes(ck, dflash_dense_plan(ck, cfg, opt.dense_bytes), cards).front());
+  std::vector<DFlashNvfp4> nvfp4;
+  v.weights_bytes = static_cast<double>(load::dense_card_bytes(ck, dflash_dense_plan(ck, cfg, opt.dense_bytes, &nvfp4), cards).front());
+  v.weights_bytes += static_cast<double>(dflash_nvfp4_card_bytes(ck, nvfp4, cards, opt.dense_bytes));
   if (opt.vocab > 0) {
     const model::Checkpoint tck = model::Checkpoint::open(target_dir);
     const model::DenseSpec head = dflash_head_spec(tck, opt.vocab, dflash_specials_row(target_eos), opt.head_w4, opt.dense_bytes);
@@ -217,6 +239,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     throw std::runtime_error("dflash: the drafter's hidden / vocabulary / target layers do not match the target");
   for (int l : cfg_.target_layers)
     if (l < 0 || l + 1 >= tcfg.layers) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
+  check_target_cap(target_dir, opt);
   const int H = cfg_.hidden, L = cfg_.layers, D = k::kDfDim;
   if ((cfg_.q_heads % C) || (cfg_.kv_heads % C) || (cfg_.inter % C) || (static_cast<int64_t>(cfg_.target_layers.size()) * H) % (C * 128))
     throw std::runtime_error("dflash: heads / intermediate / features must split over the cards");
@@ -229,7 +252,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   ring_ = dflash_ring_rows(cfg_.window, step_rows);
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   dense_ = std::make_unique<load::DenseStore>(fab);
-  dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);
+  std::vector<DFlashNvfp4> nvfp4;
+  dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes, &nvfp4), opt.threads);
   if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64 (MtpOptions::vocab)
     if (opt.vocab % 32 || tcfg.eos.empty()) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 32, and an eos id");
     if (opt.vocab % (16 * C)) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 64 at four cards (16 rows per card)");
@@ -259,6 +283,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   std::vector<std::pair<const model::TensorInfo *, const bf16 **>> books;
   cards_.resize(static_cast<size_t>(C));
   bytes_.assign(static_cast<size_t>(C), 0);
+  const std::vector<std::map<std::string, load::DeviceTensor>> converted = load_nvfp4(ck, nvfp4);
   if (opt.rows < 0 || opt.rows > kRows) throw std::invalid_argument("dflash: rows 0..kRows");
   rows_ = opt.rows > 0 ? opt.rows : kRows;
   const size_t R = static_cast<size_t>(rows_), NS = static_cast<size_t>(opt.slots);
@@ -267,7 +292,11 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   for (int c = 0; c < C; ++c) {
     Card &cd = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    auto at = [&](const std::string &n) -> const load::DeviceTensor & { return dense_->at(c, n); };
+    auto at = [&](const std::string &n) -> const load::DeviceTensor & {
+      const auto &m = converted[static_cast<size_t>(c)];
+      const auto it = m.find(n);
+      return it != m.end() ? it->second : dense_->at(c, n);
+    };
     auto vec = [&](const std::string &n) { return reinterpret_cast<const bf16 *>(at(n).ptr); };
     auto dev = [&](size_t b) {
       b = std::max<size_t>(b, 4096);
@@ -675,6 +704,45 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
   fab_.release(stage);
 }
 
+std::vector<std::map<std::string, load::DeviceTensor>> DFlash::load_nvfp4(const model::Checkpoint &ck, const std::vector<DFlashNvfp4> &mats) {
+  const bool i8 = opt_.dense_bytes != 2;
+  std::vector<std::map<std::string, load::DeviceTensor>> out(cards_.size());
+  for (const DFlashNvfp4 &m : mats) {
+    const DFlashShape s = dflash_nvfp4_shape(ck, m, static_cast<int>(cards_.size()));
+    std::vector<std::vector<uint16_t>> slices = dflash_nvfp4_read(ck, m, static_cast<int>(cards_.size()), opt_.threads);
+    const size_t kk = static_cast<size_t>(s.k), tile_bytes = k::dense_packed_elems(s.n, s.k) * (i8 ? 1 : 2);
+    for (size_t c = 0; c < cards_.size(); ++c) {
+      const std::vector<uint16_t> &w = slices[c];
+      std::vector<uint8_t> tiles(tile_bytes);
+      std::vector<float> scale(i8 ? static_cast<size_t>(s.n) : 0);
+      if (i8) {
+        std::vector<int8_t> codes(w.size());
+        dflash_rows_parallel(s.n, opt_.threads, [&](int r0, int r1) {
+          k::quantize_i8_rows(w.data() + r0 * kk, r1 - r0, s.k, codes.data() + r0 * kk, scale.data() + r0);
+          k::pack_dense_i8_rows(codes.data(), s.n, s.k, r0, r1, reinterpret_cast<int8_t *>(tiles.data()));
+        });
+      } else {
+        dflash_rows_parallel(s.n, opt_.threads, [&](int r0, int r1) { k::pack_dense_bf16_rows(w.data(), s.n, s.k, r0, r1, reinterpret_cast<uint16_t *>(tiles.data())); });
+      }
+      auto put = [&](const void *src, size_t bytes) {
+        void *p = fab_.alloc(c, bytes);
+        cards_[c].mem.push_back(p);
+        bytes_[c] += bytes;
+        fab_.compute(c).memcpy(p, src, bytes).wait();
+        return p;
+      };
+      load::DeviceTensor t;
+      t.store = i8 ? model::DenseSpec::Store::i8 : model::DenseSpec::Store::bf16;
+      t.ptr = static_cast<const uint8_t *>(put(tiles.data(), tile_bytes));
+      if (i8) t.scale = static_cast<const float *>(put(scale.data(), scale.size() * 4));
+      t.rows = s.n, t.cols = s.k;
+      t.bytes = tile_bytes + scale.size() * 4;
+      out[c].emplace(m.key, t);
+    }
+  }
+  return out;
+}
+
 DFlash::~DFlash() {
   for (size_t c = 0; c < fab_.size(); ++c) fab_.compute(c).wait();
   graphs_.clear();
@@ -891,6 +959,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     // until its queue drains, and card 0's merge waits on card 1's list (a 1 s mailbox timeout per pass)
     Card &cd = cards_[0];
     auto &q = fab_.compute(0);
+    if (opt_.logit_cap > 0.f || opt_.logit_mult != 1.f) k::df_cap_keys(q, rb, cd.keys, opt_.logit_mult, opt_.logit_cap);
     q.memcpy(cd.noise, host_ + kNoiseOff, static_cast<size_t>(ns) * sizeof(k::DraftNoiseRec));  // read at replay
     if (cfg_.kind == DFlashConfig::Kind::dspine) {
       const k::DsTail tail{cd.res, H, eps, cd.brms, cd.bmsg};
