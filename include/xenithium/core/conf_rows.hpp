@@ -30,6 +30,25 @@ inline int bin_logit(float p) {
   return std::clamp(static_cast<int>(x * static_cast<float>(kLogitBins)), 0, kLogitBins - 1);
 }
 
+// A draft's chance from its probability q under the drafter: sigmoid(bias[position] + slope * logit(q)), fitted online by
+// one gradient step per verified draft. It starts at q. Unlike the bins it separates the drafts above q 0.9 from the
+// first steps on, and a hit or miss at one q also moves the chances of the others.
+template <int kPositions>
+struct Fit {
+  float bias[kPositions] = {};
+  float slope = 1.f;
+  static float logit(float q) {
+    const float c = q > 1e-4f ? std::min(q, 1.f - 1e-4f) : 1e-4f;  // a NaN too
+    return std::log(c / (1.f - c));
+  }
+  float chance(int j, float q) const { return 1.f / (1.f + std::exp(-(bias[j] + slope * logit(q)))); }
+  void observe(int j, float q, bool hit) {
+    const float miss = (hit ? 1.f : 0.f) - chance(j, q);
+    bias[j] += 0.05f * miss;
+    slope = std::clamp(slope + 0.005f * miss * logit(q), 0.1f, 2.f);
+  }
+};
+
 // XEN_CONF_EXTRA_MS: the ms the wide layouts' second drafter pass adds to every layout's update (the pick only compares
 // layouts of one stream count, so it moves the trade of rows for ms, not the order of the streams). Unset, empty or not
 // a number in [0, 20]: `def`.

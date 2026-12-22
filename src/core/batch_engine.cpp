@@ -2093,10 +2093,18 @@ double BatchEngine::expected_tokens(const Req &r, int d) const {
 
 // Rows by the drafts' confidence (BatchConfig::conf_rows). A draft's chance is the acceptance learned for its position
 // and the bin of its probability under the drafter (the position's engine-wide mean until that bin is seen). The bins:
-// q in 10 linear bins, or with BatchConfig::conf_logit_bins logit(q) in 16 (conf_rows.hpp).
+// q in 10 linear bins, or with BatchConfig::conf_logit_bins logit(q) in 16 (conf_rows.hpp). With conf_fit_ the chance is
+// conf::Fit's instead, and a token of SAM's tail has the chance that SAM gives it.
 double BatchEngine::conf_tokens(const Req &r, int d) const {
   double e = 1, run = 1;
+  const int neural = static_cast<int>(r.drafts.size()) - r.lk_tail;
   for (int j = 0; j < d && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
+    if (conf_fit_) {
+      const float q = r.conf[static_cast<size_t>(j)];
+      run *= j < neural ? fit_.chance(j, q) : q;
+      e += run;
+      continue;
+    }
     const float c = conf_p_[j][conf::bin_of(r.conf[static_cast<size_t>(j)], cfg_.conf_logit_bins)];
     run *= c >= 0 ? c : glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
     e += run;
@@ -2109,6 +2117,10 @@ double BatchEngine::conf_tokens(const Req &r, int d) const {
 void BatchEngine::conf_observe(const Req &r, int drafted, int accepted) {
   constexpr float kConfAlpha = 0.01f;
   for (int j = 0; j < drafted && j <= accepted && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
+    if (conf_fit_) {
+      fit_.observe(j, r.conf[static_cast<size_t>(j)], j < accepted);
+      continue;
+    }
     float &p = conf_p_[j][conf::bin_of(r.conf[static_cast<size_t>(j)], cfg_.conf_logit_bins)];
     if (p < 0) p = glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
     p += ((j < accepted ? 1.f : 0.f) - p) * kConfAlpha;
@@ -3180,6 +3192,7 @@ void BatchEngine::loop() {
   const int pp2_mb_cap = pp2_2mb_on ? std::max(1, pp2_pipe->pp2_mb_row_cap()) : 0;
   // The streams of a half share the rows of its uniform step by their drafts' confidence (pp2_share_rows).
   const bool pp2_het = pp2_2mb_on && unequal_on() && het_window_supported(m_);
+  conf_fit_ = pp2_het;
   const int pp2_deep = std::max(1, std::min({m_.seg_rows_max(), Event::kMaxTokens, kDepthMax + 1}));  // most rows of one
   // SAM's drafts in a half of unequal segments: a copied chain may run past the drafter's depth (lookup_deep).
   const bool pp2_sam = pp2_het && cfg_.lookup > 0;

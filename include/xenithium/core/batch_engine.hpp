@@ -804,6 +804,8 @@ class BatchEngine final : public Engine {
   // model's layout set, false = the mode does not apply to this step (rr stays).
   static constexpr int kConfBins = 10;  // (BatchConfig::conf_logit_bins: conf::kLogitBins, 16; the table holds the larger)
   float conf_p_[kDepthMax][conf::kBinsMax];
+  bool conf_fit_ = false;  // the halves of PP2 x TP4 share their rows by fit_ in place of conf_p_ (set by loop())
+  conf::Fit<kDepthMax> fit_;
   double conf_tokens(const Req &r, int d) const;
   void conf_observe(const Req &r, int drafted, int accepted);
   bool conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const;
