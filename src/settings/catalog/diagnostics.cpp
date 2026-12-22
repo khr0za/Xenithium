@@ -181,7 +181,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DEPTH_TRACE", .label = "Adaptive depth log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic for the adaptive draft depth (XEN_ADAPTIVE_DEPTH): a log line each time it changes the depth or the drafter layers used at a "
-         "stream count, with the tokens per millisecond before and after.\n"
+         "stream count, with the tokens per millisecond before and after. On DeepSeek-4.1 PP2 x TP4 also the mean stage times of the "
+         "decode pipeline, a line every 64 cycles.\n"
          "\n"
          "Takes: nothing measurable."},
     {.key = "XEN_QSA_TRIAL_ROUTE_LOG", .label = "Trained selection route log", .group = Group::diagnostics, .kind = Kind::toggle,

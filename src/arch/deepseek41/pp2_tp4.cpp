@@ -488,6 +488,7 @@ struct pp2::Handoff::Link {
     int rows = 0;
     bool deferred_copy = false;
     bool recorded = false;
+    double ms = 0;  // the step's wall time (XEN_DEPTH_TRACE=1), read after the join
     std::vector<int> slots;
     std::vector<int32_t> tokens;
     Receiver dst_lane{};
@@ -815,6 +816,10 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
     if (cmd->op == pp2::TwoPhaseOp::Query) {
       cmd->supported = (pp_ != nullptr && pp_->continuous && slots_ >= 4 && !opt_.host_attention && opt_.dump_dir.empty());
       cmd->step_cap = step_cap_;
+      if (pp_ && pp_->handoff[0].link) {
+        cmd->stage0_ms = pp_->handoff[0].link->tp_stage.ms;
+        cmd->split = pp_->handoff[0].split_layer();
+      }
       return;
     }
     if (!pp_) throw std::logic_error("deepseek41 PP2 2-phase command on non-PP2 model");
@@ -950,6 +955,8 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
       pp2::Handoff::Link *lk = &link;
       // Capture strictly by value (pointers/PODs outliving worker) so async execution holds zero stack refs.
       auto run_s0 = [self, enc, lk, has_cross, ln, defer_copy, err_words, bind_src_sel_fn, enqueue_tp_transfer_fn]() {
+        static const bool timed = util::env_starts_with_one("XEN_DEPTH_TRACE");
+        const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto &st_ref = lk->tp_stage;
         enc->head_->lane = ln;
         bind_src_sel_fn(enc, lk, ln);
@@ -962,6 +969,7 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
         } else {
           enqueue_tp_transfer_fn(self, enc, lk, has_cross, err_words, st_ref);
         }
+        if (timed) st_ref.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       };
       if (cmd->async) {
         link.worker.start(std::move(run_s0));
