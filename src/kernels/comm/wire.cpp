@@ -2,15 +2,19 @@
 #include "xenithium/kernels/comm/wire.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -3096,6 +3100,117 @@ sycl::event copy_add_mhc_post_pre_impl(sycl::queue &q, const hop3::Plan &plan, c
 }
 }  // namespace
 
+namespace {
+// Prints one [WIREHOP] line for each folded eight-card sum. Its own thread polls the events, so no submission waits.
+class HopReport {
+ public:
+  void add(int card, int tokens, bool mhc, hop3::HopLaunches launches) {
+    std::lock_guard<std::mutex> lk(mu_);
+    calls_[static_cast<size_t>(card)].push_back({tokens, mhc, std::move(launches)});
+    if (!printer_.joinable()) printer_ = std::jthread([this](std::stop_token stop) { run(stop); });
+  }
+
+ private:
+  struct Call {
+    int tokens = 0;
+    bool mhc = false;
+    hop3::HopLaunches launches;
+  };
+  using Set = std::array<Call, kWireOctMax>;  // the same sum on every card
+  using Times = std::array<double, hop3::kHops + 2>;  // us per token: the hops, the gaps between launches, the total
+
+  void run(std::stop_token stop) {
+    try {
+      for (int index = 0;;) {
+        Set set;
+        if (take(set)) print(index++, set);
+        else if (stop.stop_requested()) return;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[KPROF] [WIREHOP] stopped: %s\n", e.what());
+    }
+  }
+
+  bool take(Set &set) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto &card : calls_)
+      if (card.empty() || card.front().launches.back().second.get_info<sycl::info::event::command_execution_status>() !=
+                              sycl::info::event_command_status::complete)
+        return false;
+    for (size_t c = 0; c < set.size(); ++c) {
+      set[c] = std::move(calls_[c].front());
+      calls_[c].pop_front();
+    }
+    return true;
+  }
+
+  void print(int index, const Set &set) {
+    namespace ep = sycl::info::event_profiling;
+    std::array<Times, kWireOctMax> us{};
+    for (size_t c = 0; c < set.size(); ++c) {
+      const auto &launches = set[c].launches;
+      const double scale = 1e-3 / set[c].tokens;
+      const uint64_t begin = launches.front().second.get_profiling_info<ep::command_start>();
+      if (c == 0 && index == 0) begin_ = begin;
+      if (c == 0) begin_ms_ = static_cast<double>(begin - begin_) * 1e-6;
+      double busy = 0.0;
+      for (const auto &[hop, ev] : launches) {
+        const double t = scale * static_cast<double>(ev.get_profiling_info<ep::command_end>() -
+                                                     ev.get_profiling_info<ep::command_start>());
+        us[c][static_cast<size_t>(hop)] += t;
+        busy += t;
+      }
+      const double total =
+          scale * static_cast<double>(launches.back().second.get_profiling_info<ep::command_end>() - begin);
+      us[c][hop3::kHops] = total - busy;
+      us[c][hop3::kHops + 1] = total;
+    }
+    std::string line = "[KPROF] [WIREHOP] call=" + std::to_string(index) + " t_ms=" + std::to_string(begin_ms_) +
+                       " tokens=" + std::to_string(set[0].tokens) + " mhc=" + std::to_string(set[0].mhc);
+    const auto group = [&](const char *name, const Times &t) {
+      char text[200];
+      std::snprintf(text, sizeof text,
+                    " | %s total_us_per_tok=%.2f hop1_rs=%.2f hop1_take=%.2f hop3_cross=%.2f add_ag_send=%.2f "
+                    "ag_take_mhc=%.2f gap=%.2f",
+                    name, t[6], t[0], t[1], t[2], t[3], t[4], t[5]);
+      line += text;
+    };
+    const auto mean = [&](size_t lo, size_t hi) {
+      Times t{};
+      for (size_t c = lo; c < hi; ++c)
+        for (size_t i = 0; i < t.size(); ++i) t[i] += us[c][i] / static_cast<double>(hi - lo);
+      return t;
+    };
+    // The card that waits least shows the work in a stage. The mean less this value is mostly wait time.
+    Times least = us[0];
+    for (const Times &t : us)
+      for (size_t i = 0; i < t.size(); ++i) least[i] = std::min(least[i], t[i]);
+    group("mean", mean(0, 8));
+    group("cards0-3", mean(0, 4));
+    group("cards4-7", mean(4, 8));
+    group("least", least);
+    std::fprintf(stderr, "%s\n", line.c_str());
+  }
+
+  std::mutex mu_;
+  std::array<std::deque<Call>, kWireOctMax> calls_;
+  uint64_t begin_ = 0;     // card 0's clock at the first sum
+  double begin_ms_ = 0.0;  // the start of the printed sum after it
+  std::jthread printer_;   // last: it stops before the rest goes
+};
+}  // namespace
+
+bool hop3::hop_profile(const sycl::queue &q) {
+  static const bool on = util::env_flag("XEN_PF_PROFILE");
+  return on && q.has_property<sycl::property::queue::enable_profiling>();
+}
+
+void hop3::hop_report(int card, int tokens, bool mhc, HopLaunches launches) {
+  static HopReport report;
+  report.add(card, tokens, mhc, std::move(launches));
+}
+
 sycl::queue *hop3::copy_queue(sycl::queue &q) {
   if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero || queue_is_recording(q)) return nullptr;
   const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
@@ -4482,6 +4597,118 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
     return reduce_i8<kCols>(q, rows, n, part, *wire, p, out);
   }
   return reduce_wire<false>(q, rows, n, part, *wire, p, out);
+}
+
+// ---- a prompt's attention output by row owner (wire.hpp) ----
+class SocketRowSendK;
+class SocketRowTakeK;
+class RowOwnerSumK;
+namespace {
+constexpr int kScatterWords = 128, kScatterCols = 2 * kScatterWords;
+// The slot of (the owner's row, the source's rank ^ the owner's, column) in the owner's inbox. The parity is inside the
+// row index: a call with fewer rows then never writes a word that the call before it still has to take.
+inline size_t scatter_slot(int own_row, int delta, int parity, int width, int col) SYCL_ESIMD_FUNCTION {
+  return ((static_cast<size_t>(own_row) * 3 + (delta - 1)) * 2 + parity) * (width / 2) + col / 2;
+}
+}  // namespace
+
+sycl::event socket_row_scatter(sycl::queue &q, int rows, int width, const bf16 *src, const OwnerMail &box, int parity,
+                               uint32_t *error, uint64_t wait_cycles, bf16 *dst) {
+  if (rows < 1 || width < kScatterCols || width % kScatterCols) throw std::invalid_argument("socket_row_scatter: rows >= 1, width % 256 == 0");
+  if (!box.complete() || !error || !q.is_in_order())
+    throw std::invalid_argument("socket_row_scatter: needs the rank in 0..3 (got " + std::to_string(box.card) + "), every inbox, an error word and an in-order queue");
+  const mail::OwnerBoxes boxes = mail::owner_boxes(box);
+  const int own = (rows + kWireCardsMax - 1) / kWireCardsMax, rank = box.card, p = parity & 1;
+  const sycl::nd_range<2> range({static_cast<size_t>(own), static_cast<size_t>(width / kScatterCols)}, {1, 1});
+  // Two launches, as quad_split: the sends wait for nothing, so no card's takes can keep a peer's sends from starting.
+  q.parallel_for<SocketRowSendK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int row = static_cast<int>(it.get_global_id(0)), col = static_cast<int>(it.get_global_id(1)) * kScatterCols;
+#pragma unroll
+    for (int d = 1; d < kWireCardsMax; ++d) {
+      const int owner = rank ^ d, r = owner * own + row;
+      esimd::simd<uint32_t, kScatterWords> words(0u);
+      if (r < rows) {
+        esimd::simd<bf16, kScatterCols> v;
+        v.copy_from(src + static_cast<size_t>(r) * width + col);
+        words = mail::pack_bf16<kScatterCols>(v);
+      }
+      mail::mail_send_words<kScatterWords>(boxes.of[owner] + scatter_slot(row, d, p, width, col), words, kPairMailEmpty, mail::kNanPairWord);
+    }
+  });
+  return q.parallel_for<SocketRowTakeK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int row = static_cast<int>(it.get_global_id(0)), col = static_cast<int>(it.get_global_id(1)) * kScatterCols;
+#pragma unroll
+    for (int d = 0; d < kWireCardsMax; ++d) {
+      esimd::simd<uint32_t, kScatterWords> words(0u);
+      if (d != 0) {
+        words = mail::mail_take_words<kScatterWords>(boxes.of[rank] + scatter_slot(row, d, p, width, col), kPairMailEmpty, wait_cycles, error, mail::kNanPairWord);
+      } else if (rank * own + row < rows) {
+        esimd::simd<bf16, kScatterCols> v;
+        v.copy_from(src + static_cast<size_t>(rank * own + row) * width + col);
+        words = mail::pack_bf16<kScatterCols>(v);
+      }
+      mail::unpack_bf16<kScatterCols>(words).copy_to(dst + static_cast<size_t>((rank ^ d) * own + row) * width + col);
+    }
+  });
+}
+
+// The folded shader ring (hop3::oct_intra_quad) without its hop 1: the same slices, flags, copies and all-gather, in the
+// row-owner form of the plan.
+sycl::event pair_reduce_row_owner(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
+  constexpr int N = mail::kMailMsgWords;
+  const WireQuad &quad = wire.quad;
+  const OctDma &dma = quad.dma;
+  check_quad(quad, "pair_reduce_row_owner");
+  const int width = dma.token_width ? dma.token_width : n;
+  if (quad.cards != kWireOctMax || !dma.on() || !wire.error || n > dma.n_max) throw std::invalid_argument("pair_reduce_row_owner: eight cards with the Hop 3 DMA wire");
+  if (rows < 1 || rows > kM || width < 4 * N || width % (4 * N) || n % width) throw std::invalid_argument("pair_reduce_row_owner: rows 1..kPairRows, whole tokens of a multiple of 512 columns");
+  hop3::check_dma(q, quad);
+  const int most = rows * (n / width);
+  const int tokens = dma.live_tokens > 0 && dma.live_tokens < most ? dma.live_tokens : most;
+  const int own = (tokens + kWireCardsMax - 1) / kWireCardsMax;
+  const size_t block = static_cast<size_t>(own) * width;  // one rank's rows
+  const hop3::Plan plan{rows, n, dma.n_max, parity & 1, hop3::Format::bf16, width, true, own * kWireCardsMax, block};
+  const mail::QuadPeers qp = mail::intra_quad_peers(quad);
+  const size_t card = static_cast<size_t>(quad.card), lanes = static_cast<size_t>(plan.width() / N);
+  const int nslices = plan.dma_slices();
+  const size_t stride = plan.slice_stride(nslices);
+  float *send = plan.send(dma.buf[card], dma.hold);
+  float *recv_peer = plan.receive(dma.buf[card ^ 4]), *recv_own = plan.receive(dma.buf[card]);
+  const uint32_t zero = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument, unknown to the compiler
+
+  // A slice's "tokens" are quarter rows here: runs of plan.width() values of this card's own rows.
+  const auto submit = [&](int s) {
+    const size_t slot = static_cast<size_t>(s & (hop3::kMaxDmaSlices - 1));
+    const int ntok = plan.slice_ntok(s, nslices);
+    const float *from = part + plan.slice_elements(plan.slice_tok0(s, nslices));
+    bf16 *to = reinterpret_cast<bf16 *>(send + slot * stride);
+    uint32_t *epoch_at = dma.sent + hop3::slice_epoch_off(static_cast<int>(slot));
+    q.parallel_for<RowOwnerSumK>(sycl::nd_range<2>({static_cast<size_t>(ntok), lanes}, {1, lanes}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      const size_t at = (it.get_global_id(0) * lanes + it.get_global_id(1)) * N;
+      const esimd::simd<float, N> p0 = esimd::block_load<float, N>(from + at);
+      const esimd::simd<float, N> p1 = esimd::block_load<float, N>(from + block + at);
+      const esimd::simd<float, N> p2 = esimd::block_load<float, N>(from + 2 * block + at);
+      const esimd::simd<float, N> p3 = esimd::block_load<float, N>(from + 3 * block + at);
+      const esimd::simd<bf16, N> sum = mail::opaque<N>(p0 + p1, zero) + mail::opaque<N>(p2 + p3, zero);
+      sum.copy_to(to + at);
+      if (at == 0) {  // hop 3's epoch: wait_add_rs_slice raises and waits for this count
+        esimd::simd<uint32_t, 4> epoch = esimd::block_load<uint32_t, 4>(epoch_at);
+        epoch += 1u;
+        esimd::block_store<uint32_t, 4>(epoch_at, epoch);
+      }
+    });
+    q.memcpy(recv_peer + slot * stride, to, plan.slice_bytes(ntok));
+  };
+  for (int s = 0; s < std::min(nslices, hop3::kMaxDmaSlices); ++s) submit(s);
+  sycl::event last;
+  for (int s = 0; s < nslices; ++s) {
+    const int slot = s & (hop3::kMaxDmaSlices - 1), tok0 = plan.slice_tok0(s, nslices), ntok = plan.slice_ntok(s, nslices);
+    const size_t at = static_cast<size_t>(slot) * stride;
+    hop3::wait_add_rs_slice(q, plan, wire, slot, tok0, ntok, send + at, recv_own + at, out, true);
+    if (s >= 1 && s + hop3::kMaxDmaSlices - 1 < nslices) submit(s + hop3::kMaxDmaSlices - 1);
+    last = hop3::gather_take_slice(q, plan, qp, tok0, ntok, wire.wait_cycles, wire.error, out);
+  }
+  return last;
 }
 
 }  // namespace xenithium::kernels

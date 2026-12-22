@@ -166,6 +166,35 @@ sycl::event pair_wire_init(sycl::queue &q, int n_max, uint32_t *inbox, int cards
 // part fp32 [rows][n] (rows < `rows` read); out bf16 [rows][n]; rows 1..8. n % 64 == 0, n <= the inbox's n_max.
 sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, const PairWire *wire, int parity,
                         sycl::ext::oneapi::bfloat16 *out);
+
+// ---- a prompt's attention output by row owner (eight cards) ----------------------------------------------------------
+// pair_reduce moves every card's fp32 partial [rows][n]. The attention's partial is a dense matrix times a narrow bf16
+// row, and every card of a socket can hold the socket's four matrices. So the narrow rows move instead:
+//   1  socket_row_scatter      every card gets its own rows of the socket's four narrow buffers
+//   2  the caller              multiplies each source card's rows by that card's matrix: four fp32 partials
+//   3  pair_reduce_row_owner   adds them, adds the other socket's sum and shares the result inside the socket
+// The result has pair_reduce's bits (fp32 hop 1, bf16 hop 3). Steps 1 and 3 take the same rows of the prompt.
+// Card `rank` of a socket owns rows [rank own, (rank + 1) own) of a call, own = ceil(rows / 4). Rows past the end are
+// zero in step 1, and step 3 writes them, so `out` needs room for 4 own rows.
+
+// Words of one card's inbox for socket_row_scatter calls of up to rows_max rows. Give this use its own inboxes, set up
+// one card at a time while the queues are idle: resident on the socket's other cards and exported, as the sums' inboxes
+// are, then owner_mail_init.
+constexpr size_t socket_row_scatter_words(int rows_max, int width) {
+  return 2ull * 3 * static_cast<size_t>((rows_max + kWireCardsMax - 1) / kWireCardsMax) * static_cast<size_t>(width / 2);
+}
+// src bf16 [rows][width] of this card. dst bf16 [4][own][width]: this card's own rows from each card of the socket, by
+// rank. width % 256 == 0, the same on every call of an inbox. mail.card = the card's rank in its socket. Every card of
+// the socket makes the same calls on one in-order queue, with the parity alternating. Only same-socket shader stores.
+sycl::event socket_row_scatter(sycl::queue &q, int rows, int width, const sycl::ext::oneapi::bfloat16 *src,
+                               const OwnerMail &mail, int parity, uint32_t *error, uint64_t wait_cycles,
+                               sycl::ext::oneapi::bfloat16 *dst);
+// pair_reduce's arguments, inboxes and parity sequence (a call of either may follow the other), with dma.token_width
+// (a multiple of 512) and dma.live_tokens. part fp32 [4][own][token_width]: this card's own rows from each card of the
+// socket, by rank. The mHC mixer is a launch of its own after this call. Shader ring only.
+sycl::event pair_reduce_row_owner(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity,
+                                  sycl::ext::oneapi::bfloat16 *out);
+
 struct MhcShape;
 struct MhcWeights;
 struct MhcScratch;

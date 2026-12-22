@@ -6,6 +6,8 @@
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 // test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,12 +17,14 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/residual/mhc.hpp"
@@ -1370,13 +1374,372 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
   for (void *p : mem) f.release(p);
 }
 
-int main() {
+// Fused eight-card sums as a 2,017-row prompt submits them (fold 8, 1,024 then 993 tokens, four sums a layer, 40 layers),
+// timed by hop: [WIREHOP] lines on stderr, four for each layer. Opt-in (--shader-hop-profile). Shader ring only: no
+// same-socket copy-engine command runs, not even the prewarm.
+static void test_shader_hop_profile(const xenithium::l0::Loader &loader) {
+  constexpr int kC = 8, kH = 5120, kFold = 8, kN = kH * kFold, kCap = k::kPairRows * kFold, kCalls = 160;
+  constexpr int kTokens[2] = {1024, 993};
+  constexpr size_t kElems = static_cast<size_t>(kCap) * kH, kResElems = 4 * kElems;
+  xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, true);
+  k::mhc_cache_set(true);
+  k::MhcShape s;
+  s.hidden = kH, s.rows_cap = kCap, s.eps = 1e-6f, s.norm_eps = 1e-20f, s.lag_pre = true;
+
+  std::mt19937 rng(2317);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> h(kElems), base(k::kMhcMixes), norm(kH);
+  std::vector<bf16> h_res(kResElems), fn(static_cast<size_t>(k::kMhcMixes) * 4 * kH);
+  const float scale[3] = {0.06f, 0.045f, 0.09f};
+  for (auto &v : h_res) v = nd(rng);
+  for (auto &v : fn) v = nd(rng) * 0.03f;
+  for (auto &v : base) v = nd(rng);
+  for (auto &v : norm) v = 1.f + 0.2f * nd(rng);
+
+  struct Card {
+    float *part, *norm;
+    bf16 *out, *res, *x;
+    k::MhcMix *mix;
+    k::MhcWeights weights;
+    k::MhcScratch scratch;
+    k::PairWire wire;
+  } cards[kC];
+  std::vector<void *> mem;
+  k::WireQuad quad;
+  quad.cards = kC, quad.dma.n_max = kN, quad.dma.token_width = kH;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto zeroed = [&](size_t bytes) {
+      mem.push_back(f.alloc(c, bytes));
+      q.memset(mem.back(), 0, bytes).wait();
+      return mem.back();
+    };
+    const auto upload = [&](const void *src, size_t bytes, size_t alloc_bytes = 0) {
+      void *p = zeroed(std::max(bytes, alloc_bytes));
+      q.memcpy(p, src, bytes).wait();
+      return p;
+    };
+    Card &b = cards[c];
+    for (auto &v : h) v = nd(rng);
+    b.part = static_cast<float *>(upload(h.data(), kElems * sizeof(float)));
+    b.norm = static_cast<float *>(upload(norm.data(), kH * sizeof(float)));
+    b.out = static_cast<bf16 *>(zeroed(kElems * sizeof(bf16)));
+    b.res = static_cast<bf16 *>(upload(h_res.data(), kResElems * sizeof(bf16)));
+    b.x = static_cast<bf16 *>(zeroed(kElems * sizeof(bf16)));
+    b.mix = static_cast<k::MhcMix *>(zeroed(kCap * sizeof(k::MhcMix)));
+    // 16 MiB, like the model's weight blocks: mhc packs the weights of a smaller allocation again on every call.
+    b.weights = {static_cast<bf16 *>(upload(fn.data(), fn.size() * sizeof(bf16), size_t(16) << 20)),
+                 static_cast<float *>(upload(base.data(), base.size() * sizeof(float))),
+                 static_cast<float *>(upload(scale, sizeof scale))};
+    b.scratch.part = static_cast<float *>(zeroed(k::mhc_part_floats(s) * sizeof(float)));
+    b.scratch.count = static_cast<uint32_t *>(zeroed(k::mhc_count_words(s) * sizeof(uint32_t)));
+    b.wire.error = static_cast<uint32_t *>(zeroed(4096));
+    b.wire.wait_cycles = 2800000000ull;
+    b.wire.quad.dma.hold = static_cast<float *>(zeroed(static_cast<size_t>(k::kPairRows) * kN * sizeof(float)));
+    b.wire.quad.dma.sent = static_cast<uint32_t *>(zeroed(k::kOctDmaFlagBytes));
+    const size_t inbox_bytes = k::pair_wire_words(kN, kC) * sizeof(uint32_t);
+    quad.inbox[c] = static_cast<uint32_t *>(zeroed(inbox_bytes));
+    for (int o = c & ~3; o < (c & ~3) + 4; ++o)
+      if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), quad.inbox[c], inbox_bytes) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_shader_hop_profile: zeContextMakeMemoryResident failed");
+    k::pair_wire_init(q, kN, quad.inbox[c], kC).wait();
+    quad.dma.buf[c] = static_cast<float *>(zeroed(k::oct_dma_buf_elems(kN) * sizeof(float)));
+    quad.dma.flags[c] = static_cast<uint32_t *>(f.alloc_host(c, k::kOctDmaFlagBytes));
+    std::memset(quad.dma.flags[c], 0, k::kOctDmaFlagBytes);
+    mem.push_back(quad.dma.flags[c]);
+  }
+  bool fused = true;
+  for (int c = 0; c < kC; ++c) {
+    k::PairWire &w = cards[c].wire;
+    auto *hold = w.quad.dma.hold;
+    auto *sent = w.quad.dma.sent;
+    w.quad = quad, w.quad.card = c, w.quad.dma.hold = hold, w.quad.dma.sent = sent;
+    for (const int t : kTokens) {
+      w.quad.dma.live_tokens = t;
+      fused = fused && k::oct_dma_mhc_post_pre_supported(&w, s, (t + kFold - 1) / kFold, cards[c].norm);
+    }
+  }
+  expect(fused, "shader hop profile set-up: fused eight-card sums supported");
+  if (!fused) return;
+
+  // The second run empties the queues after each layer, to see whether a short pause keeps the fast speed.
+  for (const bool drain : {false, true}) {
+    const std::string name = "shader ring, fold 8, 160 fused sums, " +
+                             std::string(drain ? "queues emptied every 4 sums" : "back to back");
+    std::this_thread::sleep_for(std::chrono::seconds(1));  // start cool, and let the last [WIREHOP] lines out
+    std::printf("[RUN] %s\n", name.c_str());
+    for (int c = 0; c < kC; ++c) {
+      const Card &b = cards[c];
+      k::mhc_pre(f.compute(c), s, kCap, b.res, b.weights, b.scratch, b.norm, b.x, b.mix);
+    }
+    f.drain();
+    const auto start = std::chrono::steady_clock::now();
+    const auto submit = [&](int c, int lo, int hi) {
+      const Card &b = cards[c];
+      for (int call = lo; call < hi; ++call) {
+        const int tokens = kTokens[call & 1];
+        k::PairWire w = b.wire;
+        w.quad.dma.live_tokens = tokens;
+        k::pair_reduce_mhc_post_pre(f.compute(c), (tokens + kFold - 1) / kFold, kN, b.part, w, call & 1, b.out, s, b.res,
+                                    b.weights, b.scratch, b.norm, b.x, b.mix, b.mix);
+      }
+    };
+    const int step = drain ? 4 : kCalls;
+    for (int lo = 0; lo < kCalls; lo += step) {
+      {
+        std::vector<std::jthread> threads;
+        for (int c = 0; c < kC; ++c) threads.emplace_back([&, c] { submit(c, lo, lo + step); });
+      }
+      f.drain();
+    }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    std::printf("[TIME] %s: %.2f us per token (sum and mHC)\n", name.c_str(), us / (kCalls / 2 * (kTokens[0] + kTokens[1])));
+
+    size_t differ = 0, not_finite = 0;
+    int timeouts = 0;
+    std::vector<uint16_t> want(kElems), got(kElems);
+    for (int c = 0; c < kC; ++c) {
+      uint32_t e = 0;
+      f.compute(c).memcpy(got.data(), cards[c].out, kElems * sizeof(bf16));
+      f.compute(c).memcpy(&e, cards[c].wire.error, sizeof e).wait();
+      timeouts += e != 0;
+      if (c == 0) want = got;
+      for (size_t i = 0; i < kElems; ++i) {
+        differ += got[i] != want[i];
+        not_finite += (got[i] & 0x7f80u) == 0x7f80u;
+      }
+    }
+    expect(differ == 0 && not_finite == 0 && timeouts == 0,
+           name + ": every card equal (" + std::to_string(differ) + " words differ, " + std::to_string(not_finite) +
+               " not finite, " + std::to_string(timeouts) + " cards timed out)");
+  }
+  for (void *p : mem) f.release(p);
+}
+
+// The BF16 attention gather against pair_reduce, on real dense launches (opt-in: --bf16-attn-gather-test). Every card
+// has an int8 matrix [5,120][1,024] and bf16 rows of 1,024 values.
+//   standard  pf_dense on every row, then pair_reduce at fold 8
+//   gather    socket_row_scatter, pf_dense with each of the socket's four matrices on the card's own rows, then
+//             pair_reduce_row_owner
+// Both write the same bits on every card. The two sums take turns on one inbox with no host wait between them, as a
+// prompt's attention and MoE sums do. Shader ring only: no same-socket copy-engine command runs, not even the prewarm.
+static void test_attn_gather(const xenithium::l0::Loader &loader) {
+  constexpr int kC = 8, kR = k::kWireCardsMax, kH = 5120, kO = 1024, kFold = 8, kN = kH * kFold;
+  constexpr int kCap = k::kPairRows * kFold, kRowsMax = 4 * kCap, kTimed = 160;
+  constexpr size_t kOutElems = static_cast<size_t>(kRowsMax) * kH, kSrcElems = static_cast<size_t>(kRowsMax) * kO;
+  xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, false);
+
+  std::mt19937 rng(1024);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<bf16> h_src[kC];
+  std::vector<int8_t> h_codes[kC];  // packed
+  std::vector<float> h_scale[kC];
+  for (int c = 0; c < kC; ++c) {
+    h_src[c].resize(kSrcElems);
+    for (auto &v : h_src[c]) v = nd(rng);
+    std::vector<int8_t> codes(static_cast<size_t>(kH) * kO);
+    for (auto &v : codes) v = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+    h_codes[c].resize(k::dense_packed_elems(kH, kO));
+    k::pack_dense_i8(codes.data(), kH, kO, h_codes[c].data());
+    h_scale[c].resize(kH);
+    for (auto &v : h_scale[c]) v = 0.001f * (1.f + static_cast<float>(rng() % 1000) / 1000.f);
+  }
+
+  struct Card {
+    bf16 *src, *own_src, *want, *got;  // own_src: the scatter's output
+    float *part, *own_part;            // the standard partial, and the four of the card's own rows
+    k::DenseWeights ob[kR];            // the socket's matrices, by rank
+    k::OwnerMail mail;
+    k::PairWire wire;
+  } cards[kC];
+  std::vector<void *> mem;
+  std::vector<ze_ipc_mem_handle_t> ipc;
+  k::WireQuad quad;
+  quad.cards = kC, quad.dma.n_max = kN, quad.dma.token_width = kH;
+  std::array<uint32_t *, kC> scatter_inbox{};
+  const size_t scatter_words = k::socket_row_scatter_words(kCap, kO);
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto zeroed = [&](size_t bytes) {
+      mem.push_back(f.alloc(c, bytes));
+      q.memset(mem.back(), 0, bytes).wait();
+      return mem.back();
+    };
+    const auto upload = [&](const void *src, size_t bytes) {
+      void *p = zeroed(bytes);
+      q.memcpy(p, src, bytes).wait();
+      return p;
+    };
+    const auto inbox = [&](size_t words) {  // as the model's: the socket's other cards may write it, and it is exported
+      void *p = zeroed(words * sizeof(uint32_t));
+      for (int o = c & ~3; o < (c & ~3) + kR; ++o)
+        if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), p, words * sizeof(uint32_t)) != ZE_RESULT_SUCCESS)
+          throw std::runtime_error("test_attn_gather: zeContextMakeMemoryResident failed");
+      if (zeMemGetIpcHandle(f.ze_context(), p, &ipc.emplace_back()) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_attn_gather: zeMemGetIpcHandle failed");
+      return static_cast<uint32_t *>(p);
+    };
+    Card &b = cards[c];
+    b.src = static_cast<bf16 *>(upload(h_src[c].data(), kSrcElems * sizeof(bf16)));
+    b.own_src = static_cast<bf16 *>(zeroed(static_cast<size_t>(kCap) * kO * sizeof(bf16)));
+    b.want = static_cast<bf16 *>(zeroed(kOutElems * sizeof(bf16)));
+    b.got = static_cast<bf16 *>(zeroed(kOutElems * sizeof(bf16)));
+    b.part = static_cast<float *>(zeroed(static_cast<size_t>(kCap) * kH * sizeof(float)));
+    b.own_part = static_cast<float *>(zeroed(static_cast<size_t>(kCap) * kH * sizeof(float)));
+    for (int r = 0; r < kR; ++r) {
+      const int o = (c & ~3) + r;
+      k::DenseWeights &w = b.ob[r];
+      w.kind = k::DenseKind::i8, w.n = kH, w.k = kO;
+      w.w = upload(h_codes[o].data(), h_codes[o].size());
+      w.scale = static_cast<const float *>(upload(h_scale[o].data(), kH * sizeof(float)));
+    }
+    b.wire.error = static_cast<uint32_t *>(zeroed(4096));
+    b.wire.wait_cycles = 2800000000ull;
+    b.wire.quad.dma.hold = static_cast<float *>(zeroed(static_cast<size_t>(k::kPairRows) * kN * sizeof(float)));
+    b.wire.quad.dma.sent = static_cast<uint32_t *>(zeroed(k::kOctDmaFlagBytes));
+    scatter_inbox[c] = inbox(scatter_words);
+    k::owner_mail_init(q, scatter_inbox[c], scatter_words).wait();
+    quad.inbox[c] = inbox(k::pair_wire_words(kN, kC));
+    k::pair_wire_init(q, kN, quad.inbox[c], kC).wait();
+    quad.dma.buf[c] = static_cast<float *>(zeroed(k::oct_dma_buf_elems(kN) * sizeof(float)));
+    quad.dma.flags[c] = static_cast<uint32_t *>(f.alloc_host(c, k::kOctDmaFlagBytes));
+    std::memset(quad.dma.flags[c], 0, k::kOctDmaFlagBytes);
+    mem.push_back(quad.dma.flags[c]);
+  }
+  for (int c = 0; c < kC; ++c) {
+    Card &b = cards[c];
+    auto *hold = b.wire.quad.dma.hold;
+    auto *sent = b.wire.quad.dma.sent;
+    b.wire.quad = quad, b.wire.quad.card = c, b.wire.quad.dma.hold = hold, b.wire.quad.dma.sent = sent;
+    b.mail.card = c & 3;
+    for (int r = 0; r < kR; ++r) b.mail.inbox[r] = scatter_inbox[(c & ~3) + r];
+    void *line = f.alloc(c, 64);  // map the other socket's DMA buffer while the queues are idle
+    f.compute(c).memcpy(line, quad.dma.buf[c ^ 4], 64).wait();
+    f.compute(c).memcpy(quad.dma.buf[c ^ 4], line, 64).wait();
+    f.release(line);
+  }
+
+  // The launches of one card for rows [r0, r0 + rows), at most one fold-8 call. dense = false: the wire alone.
+  const auto wire_of = [&](int c, int rows) {
+    k::PairWire w = cards[c].wire;
+    w.quad.dma.live_tokens = rows;
+    return w;
+  };
+  const auto standard = [&](int c, int r0, int rows, int parity, bool dense) {
+    const Card &b = cards[c];
+    auto &q = f.compute(c);
+    if (dense) k::pf_dense(q, rows, b.ob[c & 3], b.src + static_cast<size_t>(r0) * kO, kO, k::PfOut{b.part, nullptr, kH});
+    const k::PairWire w = wire_of(c, rows);
+    k::pair_reduce(q, (rows + kFold - 1) / kFold, kN, b.part, &w, parity, b.want + static_cast<size_t>(r0) * kH);
+  };
+  const auto gather = [&](int c, int r0, int rows, int mail_parity, int parity, bool dense) {
+    const Card &b = cards[c];
+    auto &q = f.compute(c);
+    const size_t own = static_cast<size_t>((rows + kR - 1) / kR);
+    k::socket_row_scatter(q, rows, kO, b.src + static_cast<size_t>(r0) * kO, b.mail, mail_parity, b.wire.error, b.wire.wait_cycles, b.own_src);
+    for (int r = 0; dense && r < kR; ++r)
+      k::pf_dense(q, static_cast<int>(own), b.ob[r], b.own_src + r * own * kO, kO, k::PfOut{b.own_part + r * own * kH, nullptr, kH});
+    k::pair_reduce_row_owner(q, (rows + kFold - 1) / kFold, kN, b.own_part, wire_of(c, rows), parity, b.got + static_cast<size_t>(r0) * kH);
+  };
+  const auto timeouts = [&] {
+    int n = 0;
+    for (int c = 0; c < kC; ++c) {
+      uint32_t e = 0;
+      f.compute(c).memcpy(&e, cards[c].wire.error, sizeof e).wait();
+      n += e != 0;
+    }
+    return n;
+  };
+
+  int mail_parity = 0;
+  std::vector<uint16_t> want(kOutElems), got(kOutElems), own_src(static_cast<size_t>(kCap) * kO);
+  for (const int rows : {1024, 4096, 993})
+    for (const int first : {0, 1}) {  // the parity of the gather's sums
+      std::printf("[RUN] BF16 attention gather, %d rows, parity %d\n", rows, first);
+      for (int c = 0; c < kC; ++c)
+        for (bf16 *p : {cards[c].want, cards[c].got}) f.compute(c).memset(p, 0, kOutElems * sizeof(bf16)).wait();
+      int r0 = 0, n = 0;
+      for (; r0 < rows; r0 += n) {
+        n = std::min(rows - r0, kCap);
+        for (int c = 0; c < kC; ++c) gather(c, r0, n, mail_parity, first, true), standard(c, r0, n, first ^ 1, true);
+        mail_parity ^= 1;
+      }
+      f.drain();
+      size_t moved = 0, differ = 0, empty = 0;
+      const int last0 = r0 - n, own = (n + kR - 1) / kR;  // own_src holds the last call's rows
+      for (int c = 0; c < kC; ++c) {
+        auto &q = f.compute(c);
+        q.memcpy(own_src.data(), cards[c].own_src, static_cast<size_t>(kR) * own * kO * sizeof(bf16));
+        q.memcpy(want.data(), cards[c].want, static_cast<size_t>(rows) * kH * sizeof(bf16));
+        q.memcpy(got.data(), cards[c].got, static_cast<size_t>(rows) * kH * sizeof(bf16)).wait();
+        for (int r = 0; r < kR; ++r)
+          for (int i = 0; i < own; ++i) {
+            const int row = (c & 3) * own + i;
+            for (int e = 0; e < kO; ++e) {
+              const uint16_t sent = row < n ? bits(h_src[(c & ~3) + r][static_cast<size_t>(last0 + row) * kO + e]) : 0;
+              moved += own_src[(static_cast<size_t>(r) * own + i) * kO + e] != sent;
+            }
+          }
+        for (size_t i = 0; i < static_cast<size_t>(rows) * kH; ++i) differ += got[i] != want[i], empty += (want[i] & 0x7fffu) == 0;
+      }
+      const int late = timeouts();
+      const std::string name = "BF16 attention gather, " + std::to_string(rows) + " rows, parity " + std::to_string(first);
+      expect(moved == 0, name + ": every card holds its rows of the socket's four sources (" + std::to_string(moved) + " words differ)");
+      expect(differ == 0 && empty < static_cast<size_t>(rows) * kH / 10 && late == 0,
+             name + ": every word on eight cards == pair_reduce (" + std::to_string(differ) + " words differ, " + std::to_string(empty) +
+                 " zero, " + std::to_string(late) + " cards timed out)");
+      if (late) return;  // the mailboxes may hold words of a call that failed
+    }
+
+  // The wire alone, on the partials left above: the dense work is the same for both.
+  for (int round = 1; round <= 2; ++round)
+    for (const bool gathered : {false, true}) {
+      const auto start = std::chrono::steady_clock::now();
+      {
+        std::vector<std::jthread> threads;
+        for (int c = 0; c < kC; ++c)
+          threads.emplace_back([&, c] {
+            for (int i = 0; i < kTimed; ++i) {
+              if (gathered) gather(c, 0, kCap, i & 1, i & 1, false);
+              else standard(c, 0, kCap, i & 1, false);
+            }
+          });
+      }
+      f.drain();
+      const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+      std::printf("[TIME] round %d, %s, %d calls of %d rows: %.2f us per token\n", round,
+                  gathered ? "scatter + pair_reduce_row_owner" : "standard pair_reduce", kTimed, kCap, us / kTimed / kCap);
+    }
+  const int late = timeouts();
+  expect(late == 0, "BF16 attention gather, timed calls: " + std::to_string(late) + " cards timed out");
+  for (const auto &h : ipc) (void)zeMemPutIpcHandle(f.ze_context(), h);
+  for (void *p : mem) f.release(p);
+}
+
+int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
-  for (const char *name : {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"}) {
+  constexpr const char *kWireEnv[] = {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"};
+  for (const char *name : kWireEnv) {
     const char *v = std::getenv(name);
     std::printf("[ENV] %s=%s\n", name, v ? v : "(unset)");
   }
   const auto loader = xenithium::l0::Loader::open();
+  if (argc > 1) {
+    const bool hops = std::strcmp(argv[1], "--shader-hop-profile") == 0, gather = std::strcmp(argv[1], "--bf16-attn-gather-test") == 0;
+    if ((!hops && !gather) || loader.size() < 8) {
+      std::printf("usage: xenithium-test-wire [--shader-hop-profile | --bf16-attn-gather-test], the options need eight cards\n");
+      return 2;
+    }
+    if (hops) {
+      setenv("XEN_PF_PROFILE", "1", 1);
+      test_shader_hop_profile(loader);
+    } else {
+      for (const char *name : kWireEnv) unsetenv(name);  // the gather has the bits of the default wire: fp32 hop 1, bf16 hop 3
+      test_attn_gather(loader);
+    }
+    std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+  }
   xenithium::Fabric f(loader, {0, 1}, false);
   constexpr int kRowsMax = 64, kNMax = 5120, kCalls = 3;
   float *part[2];
