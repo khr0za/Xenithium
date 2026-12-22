@@ -4037,12 +4037,10 @@ inline int wide_listed_pass(uint32_t list, int slots, int e) SYCL_ESIMD_FUNCTION
   return e - before < slots ? (e - before) * 16 : -1;
 }
 
+// Reduce the K splits that every item has stored in SLM.
 template <int R, int PR, bool FUSE_SWIGLU = false>
-inline void wide_gu_store(const WideArgs &a, simd<float, PR * R> sums, const size_t (&dst_entry)[PR], int n, int p0, int lid,
-                          int col_off, int tab, bool reuse_slm = true) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-  for (int m = 0; m < PR; ++m)
-    esimd::slm_block_store<float, R>(tab + static_cast<uint32_t>((lid * PR + m) * R * sizeof(float)), sums.template select<R, 1>(m * R).read());
+inline void wide_gu_reduce(const WideArgs &a, const size_t (&dst_entry)[PR], int n, int p0, int lid, int col_off, int tab,
+                           bool reuse_slm = true) SYCL_ESIMD_FUNCTION {
   esimd::barrier();
   if constexpr (FUSE_SWIGLU) {
     // Items 2 m and 2 m + 1 reduce gate and up of row m, so that the group
@@ -4083,6 +4081,15 @@ inline void wide_gu_store(const WideArgs &a, simd<float, PR * R> sums, const siz
     }
   }
   if (reuse_slm) esimd::barrier();
+}
+
+template <int R, int PR, bool FUSE_SWIGLU = false>
+inline void wide_gu_store(const WideArgs &a, simd<float, PR * R> sums, const size_t (&dst_entry)[PR], int n, int p0, int lid,
+                          int col_off, int tab, bool reuse_slm = true) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int m = 0; m < PR; ++m)
+    esimd::slm_block_store<float, R>(tab + static_cast<uint32_t>((lid * PR + m) * R * sizeof(float)), sums.template select<R, 1>(m * R).read());
+  wide_gu_reduce<R, PR, FUSE_SWIGLU>(a, dst_entry, n, p0, lid, col_off, tab, reuse_slm);
 }
 
 #include "moe_small_shared.hpp"
@@ -4478,15 +4485,22 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                 const int slot = PAIRED ? paired_gate_slot(lid, turn) : lid;
                 const int gu_col = PAIRED ? tg * 32 + slot / 10 % 2 * 16 : tg * 16;
                 const auto wp = iqk::iq_tile<DEC>(blob, gu_col, a.row_bytes, s_idx * NB, a.packed);
-                simd<float, MR * 16> sums;
-                if constexpr (FUSE_SWIGLU && MR <= iqk::kGroupedGateRows<DEC>) {
+                if constexpr (FUSE_SWIGLU && MR == 8 && iqk::kLaneGate8<DEC>) {
                   static_assert(NB == 2);
-                  sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+                  // It stores its sums where paired_gu_store and wide_gu_store put them.
+                  iqk::iq_lane_gate8<DEC, LK>(wp, a.row_bytes, a.pq, src_r, s_idx, a.zero, static_cast<uint32_t>(kTab + slot * MR * 64));
+                  if constexpr (!PAIRED) wide_gu_reduce<16, MR, true>(a, dst_e, n, p0, lid, gu_col, kTab, !direct || p0 + MR < n);
                 } else {
-                  sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+                  simd<float, MR * 16> sums;
+                  if constexpr (FUSE_SWIGLU && MR <= iqk::kGroupedGateRows<DEC>) {
+                    static_assert(NB == 2);
+                    sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+                  } else {
+                    sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+                  }
+                  if constexpr (PAIRED) paired_gu_store<MR>(sums, slot, kTab);
+                  else wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, gu_col, kTab, !direct || p0 + MR < n);
                 }
-                if constexpr (PAIRED) paired_gu_store<MR>(sums, slot, kTab);
-                else wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, gu_col, kTab, !direct || p0 + MR < n);
               }
               if constexpr (PAIRED) paired_gu_reduce<MR>(a, u, pass_mask, n - p0, lid, tg, kTab);
             } else {

@@ -1540,6 +1540,7 @@ inline simd<int32_t, 64> mx_panel_weights(simd<uint32_t, 32> raw) SYCL_ESIMD_FUN
 // Its cost is one block load per column plus a few steps per row. The DPAS
 // tile gathers every field of every group from 16 rows, up to five gathers per
 // K32 for Q3_K, and pays off at 8 rows. IQ2_XXS has short fields and keeps DPAS.
+// The grouped kernels have a DP4A pass for 8 rows of some formats (kLaneGate8).
 template <typename DEC>
 constexpr int kDotGateRows = kStreamIq<DEC> || DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s ? 4 : 0;
 
@@ -1812,6 +1813,67 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
     for (int m = 0; m < MR; ++m) sums[m * 16 + col] = red[m];
   }
   return sums;
+}
+
+// Formats whose grouped 5- to 8-row gate/up passes take iq_lane_gate8.
+template <typename DEC>
+constexpr bool kLaneGate8 = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::q3_k;
+
+// Eight rows of iq_sparse_gate from one decode per column. The codes of
+// eight rows and both blocks would fill 64 GRFs. This holds one block of
+// codes (32 GRFs) and the partial sums of four columns (16) at a time and
+// reads the codes again from L1 for the next four columns. The sums keep
+// the order of iq_sparse_gate: block 0, block 1, then the tree. Row m of the
+// 16 columns goes to SLM at out + 64 m, so no register holds the results.
+template <typename DEC, int LK, typename Pq>
+inline void iq_lane_gate8(IqTile tile, uint32_t stride, const Pq &pq, const size_t (&src)[8], int s, float zero,
+                          uint32_t out) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+  constexpr int MR = 8, C = 4;
+  static_assert(kLaneGate<DEC> && DEC::BX <= 128 && DEC::BX % 2 == 0);
+  constexpr auto cached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  const size_t pitch = stride;
+#pragma unroll
+  for (int c = 0; c < C; ++c) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(tile.p + c * pitch), cached);
+#pragma nounroll
+  for (int col = 0; col < 16; col += C) {
+    const uint8_t *rows = tile.p + static_cast<size_t>(col) * pitch;
+    simd<float, C * MR * 8> acc(zero);
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      // This branch also ends the basic block of block 0. The scheduler
+      // cannot move the codes of block 1 above it, beside those of block 0.
+      if (b == 1 && col + C < 16) {
+#pragma unroll
+        for (int c = C; c < 2 * C; ++c) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rows + c * pitch), cached);
+      }
+      simd<int32_t, MR * 64> aq;
+      simd<float, MR * 8> ad;
+#pragma unroll
+      for (int m = 0; m < MR; ++m) {
+        const auto *p = pq.base + src[m] * pq.rstride;
+        aq.template select<64, 1>(m * 64) = iq_lane_codes<DEC>(reinterpret_cast<const int32_t *>(p) + s * 128 + b * 64);
+        ad.template select<8, 1>(m * 8) = esimd::block_load<float, 8>(reinterpret_cast<const float *>(p + pq.doff) + s * 16 + b * 8);
+      }
+#pragma unroll
+      for (int c = 0; c < C; ++c) {
+        simd<uint32_t, 64> raw = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rows + c * pitch), cached);
+        simd<int32_t, 64> w;
+        simd<float, DEC::NS> sc;
+        iq_lane_weights<DEC, LK>(raw, b * DEC::BX, w, sc);
+        iq_lane_dot<DEC, 1, MR>(w, sc, aq, ad, 0, zero, acc, c * MR * 8);
+      }
+    }
+    simd<float, MR * C> sums;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const simd<float, MR * 8> one = acc.template select<MR * 8, 1>(c * MR * 8);
+      sums.template select<MR, C>(c) = half_sum<MR, 2>(half_sum<MR, 4>(half_sum<MR, 8>(one)));
+    }
+#pragma unroll
+    for (int m = 0; m < MR; ++m)
+      esimd::slm_block_store<float, C>(out + static_cast<uint32_t>(m * 64 + col * 4), sums.template select<C, 1>(m * C).read());
+  }
 }
 
 template <int MR>
