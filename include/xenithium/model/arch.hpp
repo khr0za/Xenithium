@@ -109,7 +109,9 @@ struct DenseSpec {
   // then holds it exactly like a w4 tensor (DeviceTensor:store == w4).
   // w4d: a GPTQ int4 Linear (`name` is its `qweight` [k/8][n], `scales` [k/128][n] and the symmetric `qzeros` beside it)
   // dequantised at load (value = scale x (code - 8)) to the dense precision `dense_bytes, stored as that matrix.
-  enum class Store : uint8_t { i8, bf16, raw, w4, w4r, w4d };
+  // i8g32: a BF16 Linear [n][k] quantised at load to int8 codes with one bf16 scale per (row, 32 consecutive k):
+  // DenseKind::i8g32. A cols split needs slices of whole 32-k groups, so a card's codes and scales are the whole matrix's.
+  enum class Store : uint8_t { i8, bf16, raw, w4, w4r, w4d, i8g32 };
   // w4 orientation: ct = compressed-tensors `weight_packed` [n][k/8] + `weight_scale` [n][k/128];
   // gptq = AutoRound / GPTQ `qweight` [k/8][n] + `scales` [k/128][n] + `qzeros` [k/128][n/8] (must be the
   // symmetric 0x77777777 words). Both land in the same W4 block layout on the card.

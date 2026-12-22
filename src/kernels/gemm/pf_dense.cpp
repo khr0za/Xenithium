@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/w8g32.hpp"
 
 #include "xenithium/kernels/tile/dpas_int8.hpp"
 #include "xenithium/kernels/tile/row_quant.hpp"
@@ -1450,6 +1451,7 @@ bool rows_outweigh_weights(int m, const DenseWeights &w, bool a_int8) {
 
 Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 = nullptr) {
   if (!w.valid()) throw std::invalid_argument("pf_dense: invalid weights");
+  if (w.kind == DenseKind::i8g32) throw std::invalid_argument("pf_dense: i8g32 weights run in pf_dense only");
   if (m < 1 || lda < w.k || lda % 8 != 0) throw std::invalid_argument("pf_dense: bad m / lda");
   Args A;
   A.w = w.w;
@@ -1874,6 +1876,7 @@ sycl::event pf_a8_quantize(sycl::queue &q, int m, const bf16 *a, int lda, int k,
 }
 
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, const PfA8 *a8) {
+  if (w.kind == DenseKind::i8g32) return w8g32_pf(q, m, w, a, lda, out);  // bf16 activations whatever a8 says
   Args A = base(m, w, a, lda, a8);
   A.f32 = out.f32;
   A.b16 = out.b16;
@@ -1909,6 +1912,7 @@ sycl::event pf_dense_tiles(sycl::queue &q, int m, const DenseWeights &w, const b
 
 bool pf_dense_pairable(int m, const DenseWeights &w0, const DenseWeights &w1, bool a8_0, bool a8_1) {
   if (!w0.valid() || !w1.valid() || m < 1) return false;
+  if (w0.kind == DenseKind::i8g32 || w1.kind == DenseKind::i8g32) return false;
   const bool u0 = a8_0 && w0.kind == DenseKind::i8, u1 = a8_1 && w1.kind == DenseKind::i8;
   if (w0.kind == DenseKind::i8 && w1.kind == DenseKind::i8 && u0 != u1) return false;
   const auto args = [m](const DenseWeights &w) {
