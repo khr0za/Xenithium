@@ -847,11 +847,21 @@ struct DSparkGpu::Card {
     plan = alloc<Plan>(1);
   }
 
+  // A TP4 launch asks for bf16 partials in its sums. The verifier decides every token, so a draft needs no fp32
+  // operands, and the link between two cards (about 7 GB/s) is most of a sum's time. Only the copy-engine sums take
+  // them (hop3::kQuadCeMinRows rows and more): fewer rows keep the fp32 shader sum.
+  static k::PairWire draft_wire(const k::PairWire &wire, int rows) {
+    k::PairWire w = wire;
+    w.bf16 = wire.bf16 && rows >= 12;
+    return w;
+  }
+
   void encode(const k::PairWire *wire, int first, int n, int parity) {
     auto &q = fab.compute(c);
     gather_features(q, n, plan->accepted + first, ring, features);
     q8(q, fc, features, part, n, H, feature_width);
-    k::pair_reduce(q, n, H, part, wire, parity, block);
+    const k::PairWire sum = draft_wire(*wire, n);
+    k::pair_reduce(q, n, H, part, &sum, parity, block);
     norm(q, n, H, block, enc_norm, x);
   }
 
@@ -879,9 +889,10 @@ struct DSparkGpu::Card {
     } else {
       k::embed_gather(q, embedding, plan->tokens, n, H, 4, target.res);
     }
+    const k::PairWire sum = draft_wire(*wire, n);
     // The sum of the block before and the mixer in front of the next one, in one launch where the wire can.
     auto sum_pre = [&](int parity, const Mixer &m) {
-      k::pair_reduce_mhc_post_pre(q, n, H, part, *wire, parity, block, shape, target.res, m.weights, hc, m.norm,
+      k::pair_reduce_mhc_post_pre(q, n, H, part, sum, parity, block, shape, target.res, m.weights, hc, m.norm,
                                   target.out, mix, mix);
     };
     bool first = true;
@@ -903,7 +914,7 @@ struct DSparkGpu::Card {
       shared_gate_up(q, L.shared_gate, L.shared_up, target.out, gate, n, neurons);
       experts<tp>(q, L.gate_up, L.down, target.out, ids, weights, expert_sc, part, n, L.shared_down, gate);
     }
-    k::pair_reduce(q, n, H, part, wire, 1, block);
+    k::pair_reduce(q, n, H, part, &sum, 1, block);
     k::mhc_post(q, shape, n, target.res, block, mix);
     k::mhc_collapse(q, shape, n, target.res, mix, output_norm, target.out);
     int active_pf_tiles = markov_prefilter_tiles;
@@ -1378,6 +1389,7 @@ bool DSparkGpu::launch(Head &head, const std::array<const k::PairWire *, 8> &wir
     w.quad = {};
     w.quad.card = c % tp;
     for (int j = 0; j < tp; ++j) w.quad.inbox[j] = wires[base + j]->inbox;
+    w.bf16 = true;  // Card::draft_wire
   }
   auto commit = [&](int c) {
     auto &card = *cards_[c];
