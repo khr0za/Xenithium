@@ -3956,6 +3956,10 @@ bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad) {
   return ready;
 }
 
+bool quad_ce_ready(sycl::queue &q, const WireQuad &quad) {
+  return quad.cards == kWireCardsMax && lookup_or_init_quad_ce(q, quad, 0, false, true) != nullptr;
+}
+
 hop3::CeQuadInfo hop3::ce_prepare_tp8(sycl::queue &q, const WireQuad &quad, int n, int ring_slots) {
   CeQuadInfo info{};
   if (ring_slots < 1 || ring_slots > kMaxDmaSlices || (kPairRows % ring_slots) != 0) return info;

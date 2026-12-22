@@ -2581,6 +2581,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
       sc.defer_oct_reduce = defer_moe_now;
+      if (nc_ == k::kWireCardsMax) sc.acc = K.mw.quad.dma.hold;  // the attention partial, idle until the next layer
       if (c == 0 && hits_ && !in_prompt_ && (rows == 1 || seg_rows || native_tree_.rows > 0))
         sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
       k::MoeShape msh = S.moe.shape_of(c);

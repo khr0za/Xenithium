@@ -2311,6 +2311,14 @@ bool p18c1_decode_ce_and_r32_mpk() {
       }
     }
 
+    // TP4 rows 12..64: consecutive sums on one inbox set (parity 0, then 1) receive in separate parts of dec_recv.
+    for (int rows = hop3::kQuadCeMinRows; rows <= hop3::kDecCeMaxTokens; ++rows) {
+      const size_t rs = 3u * hop3::ce_peer_stride_bytes(rows, H / 4, false), ag = 3u * hop3::ce_peer_stride_bytes(rows, H / 4, true);
+      if (hop3::ce_dec_rs_off(0) + rs > hop3::ce_dec_rs_off(1) || hop3::ce_dec_rs_off(1) + rs > hop3::ce_dec_ag_off(0) ||
+          hop3::ce_dec_ag_off(0) + ag > hop3::ce_dec_ag_off(1) || hop3::ce_dec_ag_off(1) + ag > hop3::kDecCeRecvBytes)
+        return false;
+    }
+
     // TP8 rows 1..64: each copy fits its dec_recv region with either first hop. Only n 5120 splits, from row 52.
     if (hop3::kDecCeMaxTokens != 64) return false;
     for (int rows = 1; rows <= 64; ++rows) {

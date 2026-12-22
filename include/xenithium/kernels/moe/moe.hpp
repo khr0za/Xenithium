@@ -258,7 +258,7 @@ struct MoeScratch {
   // r x (topk + 1) + j is row r's j-th listed slot (the route's row_slot; j = topk: the shared one). Sized at the capacity.
   moe_bf16 *h = nullptr;  // [entry][max(inter, shared_inter)]
   float *partial = nullptr;  // [entry][hidden]
-  float *acc = nullptr;  // [kMoeRows][hidden]: the combine's rows as fp32, for the owner sum by copies (MoeWire::copy); null = none
+  float *acc = nullptr;  // [kMoeRows][hidden]: the combine's rows as fp32, for a sum by copies (owner or TP4); null = none
   moe_bf16 *xr = nullptr;  // [8][hidden]: the rotated x (MoeShape:rot only)
   // MoeShape:a8 only: int8 x [8][hidden] + scales [8][hidden / 128]; int8 h laid out as h
   // (moe_h_elems bytes) + scales [shape x topk x shape][inter_local / 64] (moe_hs_elems).

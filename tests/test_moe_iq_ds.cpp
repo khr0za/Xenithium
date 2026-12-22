@@ -23,6 +23,8 @@
 // --bench-decode-tp8 [q4] [iters]: no data needed. Times the decode MoE of 40 layers on one device, as card 7 of TP8
 // (run_bench_decode_tp): fixed picks, 144 distinct expert blobs per layer, no profiling queue, no wire.
 // --bench-decode-tp4 [q4] [iters]: the same for 20 layers of 576-column shards, as card 3 of TP4 (one PP2 x TP4 stage).
+// --tp4-sum-time: no data needed. Cards 0-3 (one socket). Times and checks the TP4 decode sum kernels alone, with no MoE
+// before them (run_tp4_sum_time). It is here because the wire test does not link moe.cpp.
 // Device: the first GPU of the SYCL selector (ZE_AFFINITY_MASK picks the card). No data: prints [SKIP] and passes.
 #include <algorithm>
 #include <array>
@@ -44,11 +46,17 @@
 
 #include "../src/kernels/moe/moe_iq_launch.hpp"
 #include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
+#include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/moe/iq_compact.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/residual/mhc.hpp"
+#include "xenithium/rt/fabric.hpp"
 
+namespace xenithium::kernels {
+decltype(pair_reduce_mhc_post_pre) moe_reduce_mhc_post_pre;  // moe.cpp
+}
 namespace k = xenithium::kernels;
 using bf16 = k::moe_bf16;
 
@@ -1287,9 +1295,177 @@ int run_bench_decode_tp(sycl::queue &q, int cards, bool q4, int iters) {
   return g_failures ? 1 : 0;
 }
 
+// The TP4 decode sums as a step runs them: 40 back to back in a recorded graph per card, the parity alternating. The hot
+// inbox set is prewarmed and takes the copy path. The cold set is not, so its sums take the mailbox kernels. Every sum has
+// the same partials, so each block must be the host's bf16((p0 + p1) + (p2 + p3)) on every card.
+int run_tp4_sum_time(const xenithium::l0::Loader &loader) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  constexpr int kC = 4, kCap = 64, kSums = 40, kReplays = 5, kRounds = 7, kMoeSums = 18;
+  constexpr size_t kElems = static_cast<size_t>(kCap) * H;
+  if (loader.size() < kC) {
+    std::printf("[SKIP] --tp4-sum-time: %zu card(s) visible\n", loader.size());
+    return 0;
+  }
+  xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
+  k::mhc_cache_set(true);
+  k::MhcShape s;
+  s.hidden = H, s.rows_cap = kCap, s.eps = 1e-6f, s.norm_eps = 1e-20f, s.lag_pre = true;
+
+  std::mt19937 rng(2828);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> parts[kC], base(k::kMhcMixes), norm(H);
+  std::vector<bf16> h_res(4 * kElems), fn(static_cast<size_t>(k::kMhcMixes) * 4 * H), want(kElems);
+  const float scale[3] = {0.06f, 0.045f, 0.09f};
+  for (auto &v : h_res) v = nd(rng);
+  for (auto &v : fn) v = nd(rng) * 0.03f;
+  for (auto &v : base) v = nd(rng);
+  for (auto &v : norm) v = 1.f + 0.2f * nd(rng);
+  for (auto &p : parts) {
+    p.resize(kElems);
+    for (auto &v : p) v = nd(rng);
+  }
+  for (size_t i = 0; i < kElems; ++i) {
+    volatile float lo = parts[0][i] + parts[1][i], hi = parts[2][i] + parts[3][i];  // volatile: no reassociation
+    want[i] = bf16(lo + hi);
+  }
+
+  struct Card {
+    float *part, *norm;
+    bf16 *out, *res, *x;
+    k::MhcMix *mix;
+    k::MhcWeights weights;
+    k::MhcScratch scratch;
+    k::PairWire hot, cold;
+  } cards[kC];
+  std::vector<void *> mem;
+  k::WireQuad hot, cold;
+  hot.cards = cold.cards = kC;
+  const size_t inbox_bytes = k::pair_wire_words(H, kC) * sizeof(uint32_t);
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto upload = [&](const void *src, size_t bytes, size_t alloc_bytes = 0) {
+      mem.push_back(f.alloc(c, std::max(bytes, alloc_bytes)));
+      if (src) q.memcpy(mem.back(), src, bytes).wait();
+      else q.memset(mem.back(), 0, bytes).wait();
+      return mem.back();
+    };
+    Card &b = cards[c];
+    b.part = static_cast<float *>(upload(parts[c].data(), kElems * sizeof(float)));
+    b.norm = static_cast<float *>(upload(norm.data(), H * sizeof(float)));
+    b.out = static_cast<bf16 *>(upload(nullptr, kElems * sizeof(bf16)));
+    b.res = static_cast<bf16 *>(upload(h_res.data(), h_res.size() * sizeof(bf16)));
+    b.x = static_cast<bf16 *>(upload(nullptr, kElems * sizeof(bf16)));
+    b.mix = static_cast<k::MhcMix *>(upload(nullptr, kCap * sizeof(k::MhcMix)));
+    // 16 MiB, like the model's weight blocks: mhc packs the weights of a smaller allocation again on every call.
+    b.weights = {static_cast<bf16 *>(upload(fn.data(), fn.size() * sizeof(bf16), size_t(16) << 20)),
+                 static_cast<float *>(upload(base.data(), base.size() * sizeof(float))),
+                 static_cast<float *>(upload(scale, sizeof scale))};
+    b.scratch.part = static_cast<float *>(upload(nullptr, k::mhc_part_floats(s) * sizeof(float)));
+    b.scratch.count = static_cast<uint32_t *>(upload(nullptr, k::mhc_count_words(s) * sizeof(uint32_t)));
+    b.hot.error = b.cold.error = static_cast<uint32_t *>(upload(nullptr, 4096));
+    b.hot.wait_cycles = b.cold.wait_cycles = 2800000000ull;
+    for (k::WireQuad *w : {&hot, &cold}) {
+      w->inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, inbox_bytes));
+      mem.push_back(w->inbox[c]);
+      k::pair_wire_init(q, H, w->inbox[c], kC).wait();
+    }
+  }
+  bool ready = true;
+  for (int c = 0; c < kC; ++c) {
+    Card &b = cards[c];
+    b.hot.quad = hot, b.cold.quad = cold;
+    b.hot.quad.card = b.cold.quad.card = c;
+    b.hot.inbox = hot.inbox[c], b.cold.inbox = cold.inbox[c];
+    ready = k::prewarm_quad_ce(f.compute(c), b.hot.quad) && ready;
+  }
+  for (int c = 0; c < kC; ++c) ready = ready && k::quad_ce_ready(f.compute(c), cards[c].hot.quad) && !k::quad_ce_ready(f.compute(c), cards[c].cold.quad);
+  CHECK(ready, "the prewarmed inbox set must have the copy path and the other set must not");
+  if (!ready) return 1;
+
+  constexpr const char *kArms[] = {"mHC alone",
+                                   "copy path, sum and mHC (attention, and MoE from 12 rows)",
+                                   "MoE mailbox kernel, sum and mHC (MoE before)",
+                                   "attention mailbox kernel, sum and mHC",
+                                   "copy path, sum alone",
+                                   "mailbox kernels, sum alone"};
+  constexpr int kArmCount = static_cast<int>(std::size(kArms));
+  const auto submit = [&](int c, int arm, int rows, int parity) {
+    auto &q = f.compute(c);
+    const Card &b = cards[c];
+    if (arm == 0) k::mhc_post_pre(q, s, rows, b.res, b.out, b.weights, b.scratch, b.norm, b.x, b.mix, b.mix);
+    else if (arm >= 4) k::pair_reduce(q, rows, H, b.part, arm == 4 ? &b.hot : &b.cold, parity, b.out);
+    else
+      (arm == 2 ? k::moe_reduce_mhc_post_pre : k::pair_reduce_mhc_post_pre)(q, rows, H, b.part, arm == 1 ? b.hot : b.cold, parity, b.out, s, b.res, b.weights,
+                                                                           b.scratch, b.norm, b.x, b.mix, b.mix);
+  };
+  for (const int rows : {4, 16, 24, 32}) {
+    double best[kArmCount]{};
+    for (int arm = 0; arm < kArmCount; ++arm) {
+      std::printf("[RUN] rows %d, %s\n", rows, kArms[arm]);
+      const size_t n = static_cast<size_t>(rows) * H;
+      for (int c = 0; c < kC; ++c) {  // the eager mixer also packs the weights before a graph records
+        auto &q = f.compute(c);
+        q.memcpy(cards[c].res, h_res.data(), h_res.size() * sizeof(bf16));
+        k::mhc_pre(q, s, rows, cards[c].res, cards[c].weights, cards[c].scratch, cards[c].norm, cards[c].x, cards[c].mix);
+        submit(c, 0, rows, 0);
+        if (arm) q.memset(cards[c].out, 0, n * sizeof(bf16));
+      }
+      f.drain();
+      std::vector<sx::command_graph<sx::graph_state::executable>> exec;
+      for (int c = 0; c < kC; ++c) {
+        sx::command_graph<sx::graph_state::modifiable> graph(f.compute(c).get_context(), f.compute(c).get_device());
+        graph.begin_recording(f.compute(c));
+        for (int i = 0; i < kSums; ++i) submit(c, arm, rows, i & 1);
+        graph.end_recording();
+        exec.push_back(graph.finalize());
+      }
+      std::vector<double> us;
+      for (int round = 0; round <= kRounds; ++round) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kReplays; ++i)
+          for (int c = 0; c < kC; ++c) f.compute(c).ext_oneapi_graph(exec[c]);
+        f.drain();
+        const double t = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / (kReplays * kSums);
+        if (round) us.push_back(t);  // round 0 warms up
+      }
+      std::sort(us.begin(), us.end());
+      best[arm] = us[us.size() / 2];
+      size_t bad = 0;
+      uint32_t timeouts = 0;
+      for (int c = 0; c < kC; ++c) {
+        std::vector<bf16> got(n);
+        uint32_t e = 0;
+        f.compute(c).memcpy(got.data(), cards[c].out, n * sizeof(bf16)).wait();
+        f.compute(c).memcpy(&e, cards[c].hot.error, sizeof e).wait();
+        timeouts += e != 0;
+        for (size_t i = 0; arm && i < n; ++i) bad += std::memcmp(&got[i], &want[i], sizeof(bf16)) != 0;
+      }
+      CHECK(bad == 0 && timeouts == 0, "rows %d, %s: %zu words differ from the host's sum, %u cards timed out", rows, kArms[arm], bad, timeouts);
+      if (timeouts) return 1;  // the inboxes are not empty any more
+      std::printf("[TIME] rows %d, %s: median %.1f us, best %.1f us per call\n", rows, kArms[arm], best[arm], us.front());
+    }
+    if (rows >= 12)
+      std::printf("[TIME] rows %d, MoE mailbox kernel less the copy path: %.1f us per call, %.2f ms per stage of %d deferred sums\n", rows, best[2] - best[1],
+                  (best[2] - best[1]) * kMoeSums / 1000.0, kMoeSums);
+  }
+  for (void *p : mem) f.release(p);
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "--tp4-sum-time") {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
+    unsetenv("XEN_WIRE_HOP1_BF16");            // the host's sum is the default wire's: fp32 partials
+    try {
+      return run_tp4_sum_time(xenithium::l0::Loader::open());
+    } catch (const std::exception &e) {
+      std::printf("[FAIL] exception: %s\n", e.what());
+      return 1;
+    }
+  }
   const bool tp4 = argc > 1 && std::string(argv[1]) == "--bench-decode-tp4";
   if (tp4 || (argc > 1 && std::string(argv[1]) == "--bench-decode-tp8")) {  // no test data, no profiling (it turns the live paths off)
     const bool q4 = argc > 2 && std::string(argv[2]) == "q4";
