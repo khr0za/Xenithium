@@ -278,6 +278,10 @@ void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, cons
       }
       sh[static_cast<size_t>(r) * SI + cc] = bf16(g * (1.f / (1.f + sycl::exp(-g))) * u);
     });
+    if (const k::PfA8 *a8 = sc.da8.on(); a8 && !a8->row && w.shared_down.kind == k::DenseKind::i8) {
+      k::pf_dense(q, mc, w.shared_down, sh, SI, k::PfOut{y + static_cast<size_t>(r0) * H, nullptr, H, shared_gate + r0}, a8);
+      continue;
+    }
     k::pf_dense(q, mc, w.shared_down, sh, SI, k::PfOut{sy, nullptr, H}, sc.da8.on());
     q.parallel_for<DsPfSharedAddK>(sycl::range<1>(static_cast<size_t>(mc) * H), [=](sycl::id<1> id) {
       const size_t i = id[0];
@@ -4170,16 +4174,31 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           if (c == 0) pf_mark(kPfWire);
           return &g;
         };
-        // The attention sums of the gathered calls in rows [base, base + count).
-        auto reduce_gathered = [&](sycl::queue &queue, int base, int count) {
+        // The attention sums of the gathered calls in rows [base, base + count). A range of 65 rows or more also runs the
+        // mixer in each call's last launch: the bits of one ffn_mix over the range. Empty: the caller runs ffn_mix.
+        auto reduce_gathered = [&](sycl::queue &queue, int base, int count, const PromptSum &sum) {
           auto wire = G.wide[c];
+          const auto *norm = S.mhc.ffn_norm[c][ls];
+          const bool mix = count >= 65 && H == 5120 && hs.lag_pre && can_mix(c, sum, count, norm);
+          std::optional<sycl::event> mixed;
           for (size_t i = 0; i < gathers.size(); ++i) {
             const RowGather &g = gathers[i];
             if (g.row < base || g.row >= base + count) continue;
             wire.quad.dma.live_tokens = g.rows;
-            k::pair_reduce_row_owner(queue, (g.rows + G.fold - 1) / G.fold, G.fold * H, T.yf + static_cast<size_t>(g.part) * H, wire,
-                                     pair_parity_ ^ static_cast<int>(i & 1), G.card[c].y + static_cast<size_t>(g.row) * H);
+            const int rows = (g.rows + G.fold - 1) / G.fold, parity = pair_parity_ ^ static_cast<int>(i & 1);
+            const size_t off = static_cast<size_t>(g.row) * H;
+            float *part = T.yf + static_cast<size_t>(g.part) * H;
+            if (!mix) {
+              k::pair_reduce_row_owner(queue, rows, G.fold * H, part, wire, parity, G.card[c].y + off);
+              continue;
+            }
+            // Not T.hsc: its part is the start of T.yf, where a later call's partials can be.
+            mixed = k::pair_reduce_row_owner_mhc(queue, rows, G.fold * H, part, wire, parity, G.card[c].y + off, hs,
+                                                 G.card[c].res + static_cast<size_t>(g.row) * W, S.mhc.ffn[c][ls],
+                                                 k::MhcScratch{part, T.hsc.count + g.row}, norm, G.card[c].x + off,
+                                                 G.card[c].mix + g.row, G.card[c].mix + g.row);
           }
+          return mixed;
         };
         // Serialize the shared send buffers and epochs on one wire queue.
         // Only the consuming half of the compute stream waits for each AG.
@@ -4189,8 +4208,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           const auto start = side.ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});
           sycl::event done;
           if (pass == 0 && !gathers.empty()) {
-            reduce_gathered(side, base, count);
-            done = ffn_mix(side, c, base, count, k::MhcScratch{T.yf + static_cast<size_t>(base) * H, T.hsc.count + base});
+            const auto mixed = reduce_gathered(side, base, count, halves[half]);
+            done = mixed ? *mixed : ffn_mix(side, c, base, count, k::MhcScratch{T.yf + static_cast<size_t>(base) * H, T.hsc.count + base});
           } else {
             done = reduce(side, pass, base, count, halves[half], (pass ? moe_slot : pair_parity_) ^ half, pass == 0 || fuse_next);
           }
@@ -4250,9 +4269,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           q.ext_oneapi_submit_barrier({attention0});
           if (c == 0) pf_mark(kPfWire);
         } else {
-          const bool fused = gathers.empty() && can_mix(c, active_sum, active_out, S.mhc.ffn_norm[c][ls]);
+          bool fused = gathers.empty() && can_mix(c, active_sum, active_out, S.mhc.ffn_norm[c][ls]);
           if (gathers.empty()) reduce(q, 0, out0, active_out, active_sum, pair_parity_, fused);
-          else reduce_gathered(q, out0, active_out);
+          else fused = reduce_gathered(q, out0, active_out, active_sum).has_value();
           if (c == 0) pf_mark(kPfWire);
           if (!fused) ffn_input_range(c, out0, active_out);
         }

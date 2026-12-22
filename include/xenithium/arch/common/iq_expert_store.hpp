@@ -461,7 +461,8 @@ class IqExpertStore {
   bool direct() const { return direct_; }
   // Leave the pool's pin callback null for a fixed slab. A moving cache
   // (LRU or live exchange) still needs a pin for the duration of each job.
-  bool needs_pin() const { return direct_ && (!dfull_ || !spare_pools_.empty()); }
+  // Not the host mirror: after load() no extent moves or changes.
+  bool needs_pin() const { return direct_ && (!dfull_ || (!dmirror_ && !spare_pools_.empty())); }
   kernels::IqPin pin(uint64_t handle, int card);
   void unpin(int slot);
   void scan(bool on) { scan_.store(on, std::memory_order_relaxed); }
