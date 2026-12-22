@@ -3734,6 +3734,10 @@ bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad) {
   return ready;
 }
 
+static bool g_prefill_ce = false;
+void prefill_ce_set(bool on) { g_prefill_ce = on; }
+bool hop3::prefill_ce_enabled() { return g_prefill_ce; }
+
 hop3::CeQuadInfo hop3::ce_prepare_tp8(sycl::queue &q, const WireQuad &quad, int n, int ring_slots) {
   CeQuadInfo info{};
   if (ring_slots < 1 || ring_slots > kMaxDmaSlices || (kPairRows % ring_slots) != 0) return info;

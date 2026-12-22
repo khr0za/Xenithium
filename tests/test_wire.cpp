@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -1370,13 +1371,207 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
   for (void *p : mem) f.release(p);
 }
 
-int main() {
+// Cheap device noise in [-1, 1): one value per (seed, index).
+static float noise(uint32_t seed, size_t i) {
+  uint32_t h = (static_cast<uint32_t>(i) + seed * 0x9e3779b9u) * 0x85ebca6bu;
+  h ^= h >> 13;
+  h *= 0xc2b2ae35u;
+  h ^= h >> 16;
+  return static_cast<float>(static_cast<int32_t>(h)) * 0x1p-31f;
+}
+
+// Folded eight-card sums as a long prompt submits them: one host thread per card, kCalls sums back to back with
+// alternating parity, no host wait before the end. Opt-in (--folded-ce-stress), because the copy-engine ring is a
+// suspect in a host reboot. Each mode runs on the shader ring first. The copy-engine ring must give the same bits.
+static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold) {
+  constexpr int kC = 8, kH = 5120, kCalls = 84, kParts = 3, kGateRows = 7;
+  constexpr const char *kModes[] = {"pair_reduce then mhc_post_pre", "pair_reduce_mhc_post_pre",
+                                    "pair_reduce_mhc_post_pre with 7-row sums on the step wire"};
+  const int n = kH * fold, cap = k::kPairRows * fold;
+  std::vector<int> token_counts;
+  for (const int t : {1024, 993, 2017, 4096})
+    if (t <= cap) token_counts.push_back(t);
+  xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, false);
+  k::mhc_cache_set(true);
+
+  k::MhcShape s;
+  s.hidden = kH, s.rows_cap = cap, s.eps = 1e-6f, s.norm_eps = 1e-20f, s.lag_pre = true;
+  const size_t res_elems = static_cast<size_t>(cap) * 4 * kH, x_elems = static_cast<size_t>(cap) * kH;
+  const size_t gate_elems = static_cast<size_t>(kGateRows) * kH;
+  struct Card {
+    float *part[kParts], *gate_part, *norm;
+    bf16 *out, *res, *x, *gate;
+    k::MhcMix *mix;
+    k::MhcWeights weights;
+    k::MhcScratch scratch;
+    k::PairWire wide, step;
+  } cards[kC];
+  std::vector<void *> mem;
+  std::vector<ze_ipc_mem_handle_t> ipc;
+  const auto zeroed = [&](int c, size_t bytes) {
+    mem.push_back(f.alloc(c, bytes));
+    f.compute(c).memset(mem.back(), 0, bytes).wait();
+    return mem.back();
+  };
+
+  std::mt19937 rng(2217);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<bf16> fn(static_cast<size_t>(k::kMhcMixes) * 4 * kH);
+  std::vector<float> base(k::kMhcMixes), norm(kH);
+  const float scale[3] = {0.06f, 0.045f, 0.09f};
+  for (auto &v : fn) v = nd(rng) * 0.03f;
+  for (auto &v : base) v = nd(rng);
+  for (auto &v : norm) v = 1.f + 0.2f * nd(rng);
+
+  k::WireQuad wide, step;  // the prompt wire and the step wire: own inboxes and buffers, shared flags, counters, error word
+  wide.cards = step.cards = kC;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto upload = [&](const void *src, size_t bytes) {
+      mem.push_back(f.alloc(c, bytes));
+      q.memcpy(mem.back(), src, bytes).wait();
+      return mem.back();
+    };
+    Card &b = cards[c];
+    for (int i = 0; i < kParts; ++i) {
+      float *p = b.part[i] = static_cast<float *>(zeroed(c, x_elems * sizeof(float)));
+      const uint32_t seed = static_cast<uint32_t>(1 + c * kParts + i);
+      q.parallel_for(sycl::range<1>(x_elems), [=](sycl::id<1> e) { p[e[0]] = noise(seed, e[0]); }).wait();
+    }
+    float *gp = b.gate_part = static_cast<float *>(zeroed(c, gate_elems * sizeof(float)));
+    const uint32_t gate_seed = static_cast<uint32_t>(100 + c);
+    q.parallel_for(sycl::range<1>(gate_elems), [=](sycl::id<1> e) { gp[e[0]] = noise(gate_seed, e[0]); }).wait();
+    b.out = static_cast<bf16 *>(zeroed(c, x_elems * sizeof(bf16)));
+    b.res = static_cast<bf16 *>(zeroed(c, res_elems * sizeof(bf16)));
+    b.x = static_cast<bf16 *>(zeroed(c, x_elems * sizeof(bf16)));
+    b.gate = static_cast<bf16 *>(zeroed(c, gate_elems * sizeof(bf16)));
+    b.mix = static_cast<k::MhcMix *>(zeroed(c, static_cast<size_t>(cap) * sizeof(k::MhcMix)));
+    b.norm = static_cast<float *>(upload(norm.data(), norm.size() * sizeof(float)));
+    // 16 MiB, like the model's weight blocks: mhc packs the weights of a smaller allocation again on every call.
+    auto *fn_d = static_cast<bf16 *>(zeroed(c, size_t(16) << 20));
+    q.memcpy(fn_d, fn.data(), fn.size() * sizeof(bf16)).wait();
+    b.weights = {fn_d, static_cast<float *>(upload(base.data(), base.size() * sizeof(float))),
+                 static_cast<float *>(upload(scale, sizeof scale))};
+    b.scratch.part = static_cast<float *>(zeroed(c, k::mhc_part_floats(s) * sizeof(float)));
+    b.scratch.count = static_cast<uint32_t *>(zeroed(c, k::mhc_count_words(s) * sizeof(uint32_t)));
+    b.wide.error = b.step.error = static_cast<uint32_t *>(zeroed(c, 4096));
+    b.wide.wait_cycles = b.step.wait_cycles = 2800000000ull;
+    auto *flags = static_cast<uint32_t *>(f.alloc_host(c, k::kOctDmaFlagBytes));
+    std::memset(flags, 0, k::kOctDmaFlagBytes);
+    mem.push_back(flags);
+    for (auto [w, n_max] : {std::pair{&wide, n}, std::pair{&step, kH}}) {
+      const size_t bytes = k::pair_wire_words(n_max, kC) * sizeof(uint32_t);
+      w->inbox[c] = static_cast<uint32_t *>(zeroed(c, bytes));
+      for (int o = c & ~3; o < (c & ~3) + 4; ++o)
+        if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), w->inbox[c], bytes) != ZE_RESULT_SUCCESS)
+          throw std::runtime_error("test_folded_ce_stress: zeContextMakeMemoryResident failed");
+      if (zeMemGetIpcHandle(f.ze_context(), w->inbox[c], &ipc.emplace_back()) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_folded_ce_stress: zeMemGetIpcHandle failed");
+      k::pair_wire_init(q, n_max, w->inbox[c], kC).wait();
+      w->dma.buf[c] = static_cast<float *>(zeroed(c, k::oct_dma_buf_elems(n_max) * sizeof(float)));
+      w->dma.flags[c] = flags;
+      w->dma.n_max = n_max;
+    }
+  }
+  wide.dma.token_width = kH;
+  int warm = 0;
+  for (int c = 0; c < kC; ++c) {
+    Card &b = cards[c];
+    auto *sent = static_cast<uint32_t *>(zeroed(c, k::kOctDmaFlagBytes));
+    b.wide.quad = wide, b.step.quad = step;
+    for (k::PairWire *w : {&b.wide, &b.step}) {
+      w->quad.card = c, w->quad.dma.sent = sent;
+      w->quad.dma.hold = static_cast<float *>(zeroed(c, static_cast<size_t>(k::kPairRows) * w->quad.dma.n_max * sizeof(float)));
+      warm += k::prewarm_quad_ce(f.compute(c), w->quad);
+    }
+  }
+  bool fused = true;
+  for (const int t : token_counts) {
+    k::PairWire w = cards[0].wide;
+    w.quad.dma.live_tokens = t;
+    fused = fused && k::oct_dma_mhc_post_pre_supported(&w, s, (t + fold - 1) / fold, cards[0].norm);
+  }
+  expect(warm == 2 * kC && fused, "folded stress set-up, fold " + std::to_string(fold) + ": " + std::to_string(warm) +
+                                      " of 16 copy-engine paths, fused sums " + (fused ? "on" : "off"));
+
+  const auto run_card = [&](int c, int mode) {
+    auto &q = f.compute(c);
+    const Card &b = cards[c];
+    bf16 *res = b.res;
+    q.parallel_for(sycl::range<1>(res_elems), [=](sycl::id<1> e) { res[e[0]] = noise(200u, e[0]); });
+    q.memset(b.gate, 0, gate_elems * sizeof(bf16));
+    k::mhc_pre(q, s, cap, b.res, b.weights, b.scratch, b.norm, b.x, b.mix);
+    for (int call = 0; call < kCalls; ++call) {
+      const int tokens = token_counts[static_cast<size_t>(call) % token_counts.size()];
+      const int rows = (tokens + fold - 1) / fold, parity = call & 1;
+      const float *part = b.part[call % kParts];
+      k::PairWire w = b.wide;
+      w.quad.dma.live_tokens = tokens;
+      if (mode == 2 && call % 7 == 1) k::pair_reduce(q, kGateRows, kH, b.gate_part, &b.step, parity, b.gate);
+      if (mode == 0) {
+        k::pair_reduce(q, rows, n, part, &w, parity, b.out);
+        k::mhc_post_pre(q, s, tokens, b.res, b.out, b.weights, b.scratch, b.norm, b.x, b.mix, b.mix);
+      } else {
+        k::pair_reduce_mhc_post_pre(q, rows, n, part, w, parity, b.out, s, b.res, b.weights, b.scratch, b.norm, b.x, b.mix,
+                                    b.mix);
+      }
+    }
+  };
+
+  // Every call updates res, so the final res depends on the sum of every call.
+  std::vector<uint16_t> want[std::size(kModes)], got(res_elems + x_elems + gate_elems);
+  for (const bool ce : {false, true})
+    for (int mode = 0; mode < static_cast<int>(std::size(kModes)); ++mode) {
+      const std::string name = std::string(ce ? "copy-engine" : "shader") + " ring, fold " + std::to_string(fold) + ", " +
+                               std::to_string(kCalls) + " calls: " + kModes[mode];
+      std::printf("[RUN] %s\n", name.c_str());
+      k::prefill_ce_set(ce);
+      std::vector<std::future<void>> submits;
+      for (int c = 0; c < kC; ++c) submits.push_back(std::async(std::launch::async, run_card, c, mode));
+      for (auto &t : submits) t.get();
+      for (int c = 0; c < kC; ++c) f.compute(c).wait_and_throw();
+      size_t differ = 0, not_finite = 0;
+      uint32_t timeouts = 0;
+      for (int c = 0; c < kC; ++c) {
+        auto &q = f.compute(c);
+        q.memcpy(got.data(), cards[c].res, res_elems * sizeof(bf16));
+        q.memcpy(got.data() + res_elems, cards[c].x, x_elems * sizeof(bf16));
+        q.memcpy(got.data() + res_elems + x_elems, cards[c].gate, gate_elems * sizeof(bf16));
+        uint32_t e = 0;
+        q.memcpy(&e, cards[c].wide.error, sizeof e).wait();
+        timeouts += e != 0;
+        if (!ce && c == 0) want[mode] = got;
+        for (size_t i = 0; i < got.size(); ++i) {
+          differ += got[i] != want[mode][i];
+          not_finite += (got[i] & 0x7f80u) == 0x7f80u;
+        }
+      }
+      const bool ok = differ == 0 && not_finite == 0 && timeouts == 0;
+      expect(ok, name + (ok ? "" : ": " + std::to_string(differ) + " words differ, " + std::to_string(not_finite) +
+                                       " not finite, " + std::to_string(timeouts) + " cards timed out"));
+      // After a timeout the copy engines can still hold copies of these buffers. Do not free the buffers under them.
+      if (!ok) std::_Exit(1);
+    }
+  k::prefill_ce_set(false);
+  f.drain();
+  for (const auto &h : ipc) (void)zeMemPutIpcHandle(f.ze_context(), h);
+  for (void *p : mem) f.release(p);
+}
+
+int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
   for (const char *name : {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"}) {
     const char *v = std::getenv(name);
     std::printf("[ENV] %s=%s\n", name, v ? v : "(unset)");
   }
   const auto loader = xenithium::l0::Loader::open();
+  if (argc > 1 && std::strcmp(argv[1], "--folded-ce-stress") == 0) {  // alone: it can take the host down
+    k::prefill_ce_set(true);
+    for (const int fold : {8, 16}) test_oct_prefill_folded(loader, fold);
+    for (const int fold : {8, 16, 32}) test_folded_ce_stress(loader, fold);
+    std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+  }
   xenithium::Fabric f(loader, {0, 1}, false);
   constexpr int kRowsMax = 64, kNMax = 5120, kCalls = 3;
   float *part[2];
