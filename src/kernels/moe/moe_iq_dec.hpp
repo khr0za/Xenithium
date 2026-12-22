@@ -962,6 +962,16 @@ inline constexpr int iq_lookup_mode() {
   return GU && DEC::kTableBytes ? 3 : 1;
 }
 
+// The grouped 9- to 64-row kernels also keep the IQ2 grids of gate/up in SLM
+// (2, 4 and 8 KB). A lookup reads 16 random entries. From global memory that
+// is up to 16 cache lines of L1 for 128 bytes, and it limits the gate at one
+// row per expert: IQ3_XXS reads 1.2 to 1.5 times the bytes in less time.
+template <typename DEC, bool GU>
+inline constexpr int iq_grouped_lookup_mode() {
+  constexpr int mode = iq_lookup_mode<DEC, GU>();
+  return GU && mode == 2 ? 4 : mode;
+}
+
 // The directory entry of a packed tile, read once for all of its groups.
 // The blocks of one tile always share a panel. Native tiles have none.
 template <typename DEC>
@@ -1530,8 +1540,178 @@ inline simd<int32_t, 64> mx_panel_weights(simd<uint32_t, 32> raw) SYCL_ESIMD_FUN
 // Its cost is one block load per column plus a few steps per row. The DPAS
 // tile gathers every field of every group from 16 rows, up to five gathers per
 // K32 for Q3_K, and pays off at 8 rows. IQ2_XXS has short fields and keeps DPAS.
+// The grouped kernels have a DP4A pass for 8 rows of some formats (kLaneGate8).
 template <typename DEC>
 constexpr int kDotGateRows = kStreamIq<DEC> || DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s ? 4 : 0;
+
+// The same limit in the grouped 9- to 64-row kernels, where IQ2_XXS also
+// reads the K512 pairs of a one-row pass this way.
+template <typename DEC>
+constexpr int kGroupedGateRows = DEC::kType == IqType::iq2_xxs ? 1 : kDotGateRows<DEC>;
+
+// SIMD16 lane order. iq_dot multiplies 64 dwords and then adds neighbours
+// in pairs: three integer steps per row and block that do no DP4A. Here
+// dword 8 g + 4 t + j of a K256 block (K32 group g, 16-weight half t) sits
+// in lane (g, t) of register j. Four chained DP4A give the sum of each half
+// with no further step. The integers, and so all FP32 steps, stay the same.
+// Formats with a scale per half keep the eight t = 0 lanes first.
+template <typename DEC>
+constexpr bool kLaneGate = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::q3_k || DEC::kType == IqType::mxfp4 ||
+                           DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s;
+
+// The codes of one row and block, permuted by the load itself.
+template <typename DEC>
+inline simd<int32_t, 64> iq_lane_codes(const int32_t *q) SYCL_ESIMD_FUNCTION {
+  const simd<uint32_t, 16> lane(0, 1);
+  simd<uint32_t, 16> at;
+  if constexpr (DEC::NS == 16) at = ((lane & 7u) << 5) | ((lane >> 3) << 4);
+  else at = lane << 4;
+  return esimd::gather<int32_t, 64, 4>(q, at);
+}
+
+// iq_signs in lane order: byte 16 jj + lane of sb signs registers 2 jj and 2 jj + 1.
+inline simd<int32_t, 64> iq_lane_signs(simd<uint32_t, 64> g, simd<uint16_t, 32> sb) SYCL_ESIMD_FUNCTION {
+  simd<uint16_t, 64> t;
+#pragma unroll
+  for (int jj = 0; jj < 2; ++jj) {
+    t.template select<16, 1>(32 * jj) = sb.template select<16, 1>(16 * jj).read() & static_cast<uint16_t>(0xF);
+    t.template select<16, 1>(32 * jj + 16) = sb.template select<16, 1>(16 * jj).read() >> static_cast<uint16_t>(4);
+  }
+  const simd<uint32_t, 64> b = (simd<uint32_t, 64>(t) * 0x00204081u) & 0x01010101u;
+  simd<uint32_t, 64> w = (g ^ (b * 0xFFu)) + b;
+  return w.template bit_cast_view<int32_t>();
+}
+
+// The weights of block b of one column in lane order. The scales are those
+// of DEC::weights, with the eight t = 0 halves first if there are 16.
+template <typename DEC, int LK>
+inline void iq_lane_weights(simd<uint32_t, 64> &raw, int o, simd<int32_t, 64> &w, simd<float, DEC::NS> &sc) SYCL_ESIMD_FUNCTION {
+  auto x8 = raw.template bit_cast_view<uint8_t>();
+  auto x16 = raw.template bit_cast_view<uint16_t>();
+  if constexpr (DEC::kType == IqType::iq3_xxs) {
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2])));
+    const simd<uint32_t, 8> alo = simd<uint16_t, 8>(x16.template select<8, 2>(o / 2 + 33));
+    const simd<uint32_t, 8> ahi = simd<uint16_t, 8>(x16.template select<8, 2>(o / 2 + 34));
+    simd<uint32_t, 8> aux = alo | (ahi << 16);
+    const simd<uint32_t, 16> auxb = aux.template replicate_vs_w_hs<8, 1, 2, 0>(0);
+    const simd<uint32_t, 16> half = (simd<uint32_t, 16>(0, 1) & 1u) * 14u;
+    simd<uint16_t, 64> idx;
+    simd<uint16_t, 32> sb;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) idx.template select<16, 1>(16 * j) = simd<uint16_t, 16>(simd<uint8_t, 16>(x8.template select<16, 4>(o + 2 + j)));
+#pragma unroll
+    for (int jj = 0; jj < 2; ++jj) {
+      const simd<uint32_t, 16> s7 = (auxb >> (half + static_cast<uint32_t>(7 * jj))) & 127u;
+      sb.template select<16, 1>(16 * jj) = simd<uint16_t, 16>(s7 | ((esimd::cbit(s7) & 1u) << 7));
+    }
+    sc = iq3xxs_scale<8>(simd<float, 8>(aux >> 28u), simd<float, 8>(d));
+    w = iq_lane_signs(iq_lookup32<LK == 2 ? 1 : LK>(idx, iq::iq3xxs_grid), sb);
+  } else if constexpr (DEC::kType == IqType::q3_k) {
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[(o + DEC::kD) / 2])));
+    const simd<uint32_t, 4> hi = simd<uint8_t, 4>(x8.template select<4, 1>(o + DEC::kScales + 8));
+    simd<float, 16> set;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const simd<uint32_t, 4> lo = simd<uint8_t, 4>(x8.template select<4, 1>(o + DEC::kScales + 4 * (i & 1)));
+      set.template select<4, 1>(4 * i) = (simd<float, 4>(DEC::scale_bits(lo, hi, i)) - 32.f) * d;
+    }
+    sc.template select<8, 1>(0) = set.template select<8, 2>(0);
+    sc.template select<8, 1>(8) = set.template select<8, 2>(1);
+    simd<uint8_t, 32> mask = x8.template select<32, 1>(o);
+    simd<uint8_t, 64> low = x8.template select<64, 1>(o + DEC::kQs);
+    const simd<uint32_t, 8> hm = mask.template bit_cast_view<uint32_t>();
+    const simd<uint32_t, 16> qs = low.template bit_cast_view<uint32_t>();
+    const simd<uint32_t, 16> g = simd<uint32_t, 16>(0, 1) & 7u;
+    const simd<uint32_t, 8> shift = (simd<uint32_t, 8>(0, 1) & 3u) * 2u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      simd<uint32_t, 16> two;
+      two.template select<8, 1>(0) = qs.template replicate_vs_w_hs<2, 8, 4, 0>(j) >> shift;
+      two.template select<8, 1>(8) = qs.template replicate_vs_w_hs<2, 8, 4, 0>(4 + j) >> shift;
+      const simd<uint32_t, 16> top = (hm.template replicate_vs_w_hs<2, 4, 8, 0>(j) >> g) & 0x01010101u;
+      simd<uint32_t, 16> codes = (((two & 0x03030303u) | (top << 2)) + 0x7c7c7c7cu) ^ 0x80808080u;
+      w.template select<16, 1>(16 * j) = codes.template bit_cast_view<int32_t>();
+    }
+  } else {
+    static_assert(DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s);
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2])));
+    simd<uint16_t, 32> idx, sb;
+    if constexpr (DEC::kType == IqType::iq2_xs) {
+      simd<uint16_t, 32> qv;
+#pragma unroll
+      for (int l = 0; l < 4; ++l)  // entry l = 2 t + jj of every group
+        qv.template select<8, 1>(16 * (l & 1) + 8 * (l >> 1)) = x16.template select<8, 4>(o / 2 + 1 + l);
+      idx = qv & static_cast<uint16_t>(511);
+      const simd<uint32_t, 32> s7 = simd<uint32_t, 32>(qv >> static_cast<uint16_t>(9));
+      sb = s7 | ((esimd::cbit(s7) & 1u) << 7);
+    } else {
+      const simd<uint16_t, 8> qh = simd<uint8_t, 8>(x8.template select<8, 1>(o + 66));
+#pragma unroll
+      for (int l = 0; l < 4; ++l) {
+        const int at = 16 * (l & 1) + 8 * (l >> 1);
+        const simd<uint16_t, 8> top = (qh >> static_cast<uint16_t>(2 * l)) & static_cast<uint16_t>(3);
+        idx.template select<8, 1>(at) = simd<uint16_t, 8>(simd<uint8_t, 8>(x8.template select<8, 4>(o + 2 + l))) | (top << static_cast<uint16_t>(8));
+        sb.template select<8, 1>(at) = simd<uint16_t, 8>(simd<uint8_t, 8>(x8.template select<8, 4>(o + 34 + l)));
+      }
+    }
+    const simd<uint32_t, 8> ls = simd<uint8_t, 8>(x8.template select<8, 1>(o + (DEC::kType == IqType::iq2_xs ? 66 : 74)));
+    sc.template select<8, 1>(0) = (simd<float, 8>(ls & 15u) + 0.5f) * (0.25f * d);
+    sc.template select<8, 1>(8) = (simd<float, 8>(ls >> 4u) + 0.5f) * (0.25f * d);
+    simd<uint32_t, 64> g;
+#pragma unroll
+    for (int jj = 0; jj < 2; ++jj) {
+      // Both dwords of an entry: the first of all 16 lanes, then the second.
+      const simd<uint32_t, 16> at = simd<uint32_t, 16>(idx.template select<16, 1>(16 * jj)) * 8u;
+      if constexpr (LK >= 3) g.template select<32, 1>(32 * jj) = esimd::slm_gather<uint32_t, 32, 2>(at);
+      else g.template select<32, 1>(32 * jj) = esimd::gather<uint32_t, 32, 2>(DEC::table32(), at);
+    }
+    w = iq_lane_signs(g, sb);
+  }
+}
+
+// mx_panel_weights in lane order: the low nibbles of dword 4 g + j are half 0, the high nibbles half 1.
+inline simd<int32_t, 64> mx_lane_weights(simd<uint32_t, 32> raw) SYCL_ESIMD_FUNCTION {
+  const simd<uint32_t, 16> shift = (simd<uint32_t, 16>(0, 1) & 1u) << 2;
+  simd<uint32_t, 64> w;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const simd<uint32_t, 16> codes = raw.template replicate_vs_w_hs<8, 4, 2, 0>(j) >> shift;
+    w.template select<16, 1>(16 * j) = mx_code_values<16>(codes);
+  }
+  return w.template bit_cast_view<int32_t>().read();
+}
+
+// iq_dot in lane order for one column. The partial sums of row m start at at + 8 m.
+template <typename DEC, int NB, int MR, int NA>
+inline void iq_lane_dot(simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, simd<int32_t, MR * NB * 64> &aq,
+                        simd<float, MR * NB * 8> &ad, int b, float zero, simd<float, NA> &acc, int at) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+#pragma unroll
+  for (int m = 0; m < MR; ++m) {
+    const int base = (m * NB + b) * 64;
+    simd<int32_t, 16> p(0);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      p = esimd::dp4a<int32_t, int32_t, int32_t, int32_t, 16>(p, w.template select<16, 1>(16 * j).read(),
+                                                              aq.template select<16, 1>(base + 16 * j).read());
+    const simd<float, 8> dy = ad.template select<8, 1>((m * NB + b) * 8);
+    auto dst = acc.template select<8, 1>(at + m * 8);
+    if constexpr (DEC::NS == 16) {
+      const simd<float, 16> d = dy.template replicate_w<2, 8>(0);
+      if constexpr (DEC::kType == IqType::q3_k) {
+        auto t = iq_q3_product(simd<float, 16>(p), sc, d, zero);
+        dst = iq_q3_accumulate<8>(dst.read(), t.template select<8, 1>(0).read(), t.template select<8, 1>(8).read(), zero);
+      } else {
+        simd<float, 16> t = simd<float, 16>(p) * (sc * d);
+        dst += t.template select<8, 1>(0) + t.template select<8, 1>(8);
+      }
+    } else {
+      static_assert(kStreamIq<DEC>);
+      const simd<int32_t, 8> p8 = p.template select<8, 2>(0) + p.template select<8, 2>(1);
+      dst = iq_mad<8>(simd<float, 8>(p8), sc * dy, dst.read());
+    }
+  }
+}
 
 // The gate split is always two adjacent 256-weight blocks. Its start
 // and stride are dword-aligned even for 98- and 110-byte formats. Load
@@ -1543,15 +1723,21 @@ template <typename DEC, int LK, int SG, int MR, typename Pq>
 inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &ctx, const Pq &pq,
                                            const size_t (&src)[MR], int s, float zero) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
-  static_assert(MR <= kDotGateRows<DEC> && DEC::BX % 2 == 0);
+  static_assert(MR <= kGroupedGateRows<DEC> && DEC::BX % 2 == 0);
+  constexpr bool lanes = kLaneGate<DEC>;
   simd<int32_t, MR * 128> aq;
   simd<float, MR * 16> ad;
 #pragma unroll
   for (int m = 0; m < MR; ++m) {
     const auto *p = pq.base + src[m] * pq.rstride;
     const auto *q = reinterpret_cast<const int32_t *>(p) + s * 128;
-    aq.template select<64, 1>(m * 128) = esimd::block_load<int32_t, 64>(q);
-    aq.template select<64, 1>(m * 128 + 64) = esimd::block_load<int32_t, 64>(q + 64);
+    if constexpr (lanes) {
+      aq.template select<64, 1>(m * 128) = iq_lane_codes<DEC>(q);
+      aq.template select<64, 1>(m * 128 + 64) = iq_lane_codes<DEC>(q + 64);
+    } else {
+      aq.template select<64, 1>(m * 128) = esimd::block_load<int32_t, 64>(q);
+      aq.template select<64, 1>(m * 128 + 64) = esimd::block_load<int32_t, 64>(q + 64);
+    }
     ad.template select<16, 1>(m * 16) = esimd::block_load<float, 16>(reinterpret_cast<const float *>(p + pq.doff) + s * 16);
   }
 
@@ -1590,9 +1776,9 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
         }
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
-          const auto w = mx_panel_weights(pair.template select<32, 1>(b * 32).read());
+          auto w = mx_lane_weights(pair.template select<32, 1>(b * 32).read());
           const auto sc = mx_half_scales(e.template select<8, 1>(b * 8).read());
-          iq_dot<DEC, 2, 1, MR>(w, sc, aq, ad, 0, b, zero, acc);
+          iq_lane_dot<DEC, 2, MR>(w, sc, aq, ad, b, zero, acc, 0);
         }
       }
     }
@@ -1605,9 +1791,21 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
       for (int b = 0; b < 2; ++b) {
         simd<int32_t, 64> w;
         simd<float, DEC::NS> sc;
-        DEC::template weights<LK, SG>(raw.template bit_cast_view<uint8_t>(), raw.template bit_cast_view<uint16_t>(),
-                                      b * DEC::BX, ctx, w, sc);
-        iq_dot<DEC, 2, 1, MR>(w, sc, aq, ad, 0, b, zero, acc);
+        if constexpr (lanes && DEC::kType != IqType::mxfp4) {
+          iq_lane_weights<DEC, LK>(raw, b * DEC::BX, w, sc);
+        } else {
+          DEC::template weights<LK, SG>(raw.template bit_cast_view<uint8_t>(), raw.template bit_cast_view<uint16_t>(),
+                                        b * DEC::BX, ctx, w, sc);
+        }
+        if constexpr (DEC::kType == IqType::mxfp4) {
+          // Native blocks are not the packed launch format. Permute them here.
+          simd<int32_t, 64> v;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) v.template select<16, 1>(16 * j) = w.template select<16, 4>(j);
+          w = v;
+        }
+        if constexpr (lanes) iq_lane_dot<DEC, 2, MR>(w, sc, aq, ad, b, zero, acc, 0);
+        else iq_dot<DEC, 2, 1, MR>(w, sc, aq, ad, 0, b, zero, acc);
       }
     }
     const auto red = half_sum<MR, 2>(half_sum<MR, 4>(half_sum<MR, 8>(acc)));
@@ -1615,6 +1813,67 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
     for (int m = 0; m < MR; ++m) sums[m * 16 + col] = red[m];
   }
   return sums;
+}
+
+// Formats whose grouped 5- to 8-row gate/up passes take iq_lane_gate8.
+template <typename DEC>
+constexpr bool kLaneGate8 = DEC::kType == IqType::iq3_xxs || DEC::kType == IqType::q3_k;
+
+// Eight rows of iq_sparse_gate from one decode per column. The codes of
+// eight rows and both blocks would fill 64 GRFs. This holds one block of
+// codes (32 GRFs) and the partial sums of four columns (16) at a time and
+// reads the codes again from L1 for the next four columns. The sums keep
+// the order of iq_sparse_gate: block 0, block 1, then the tree. Row m of the
+// 16 columns goes to SLM at out + 64 m, so no register holds the results.
+template <typename DEC, int LK, typename Pq>
+inline void iq_lane_gate8(IqTile tile, uint32_t stride, const Pq &pq, const size_t (&src)[8], int s, float zero,
+                          uint32_t out) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+  constexpr int MR = 8, C = 4;
+  static_assert(kLaneGate<DEC> && DEC::BX <= 128 && DEC::BX % 2 == 0);
+  constexpr auto cached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  const size_t pitch = stride;
+#pragma unroll
+  for (int c = 0; c < C; ++c) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(tile.p + c * pitch), cached);
+#pragma nounroll
+  for (int col = 0; col < 16; col += C) {
+    const uint8_t *rows = tile.p + static_cast<size_t>(col) * pitch;
+    simd<float, C * MR * 8> acc(zero);
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      // This branch also ends the basic block of block 0. The scheduler
+      // cannot move the codes of block 1 above it, beside those of block 0.
+      if (b == 1 && col + C < 16) {
+#pragma unroll
+        for (int c = C; c < 2 * C; ++c) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rows + c * pitch), cached);
+      }
+      simd<int32_t, MR * 64> aq;
+      simd<float, MR * 8> ad;
+#pragma unroll
+      for (int m = 0; m < MR; ++m) {
+        const auto *p = pq.base + src[m] * pq.rstride;
+        aq.template select<64, 1>(m * 64) = iq_lane_codes<DEC>(reinterpret_cast<const int32_t *>(p) + s * 128 + b * 64);
+        ad.template select<8, 1>(m * 8) = esimd::block_load<float, 8>(reinterpret_cast<const float *>(p + pq.doff) + s * 16 + b * 8);
+      }
+#pragma unroll
+      for (int c = 0; c < C; ++c) {
+        simd<uint32_t, 64> raw = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(rows + c * pitch), cached);
+        simd<int32_t, 64> w;
+        simd<float, DEC::NS> sc;
+        iq_lane_weights<DEC, LK>(raw, b * DEC::BX, w, sc);
+        iq_lane_dot<DEC, 1, MR>(w, sc, aq, ad, 0, zero, acc, c * MR * 8);
+      }
+    }
+    simd<float, MR * C> sums;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const simd<float, MR * 8> one = acc.template select<MR * 8, 1>(c * MR * 8);
+      sums.template select<MR, C>(c) = half_sum<MR, 2>(half_sum<MR, 4>(half_sum<MR, 8>(one)));
+    }
+#pragma unroll
+    for (int m = 0; m < MR; ++m)
+      esimd::slm_block_store<float, C>(out + static_cast<uint32_t>(m * 64 + col * 4), sums.template select<C, 1>(m * C).read());
+  }
 }
 
 template <int MR>
