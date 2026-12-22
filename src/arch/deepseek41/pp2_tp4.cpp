@@ -767,10 +767,10 @@ Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::s
                  handoff[0].link->cross.kv_sources.size());
   }
   const auto &stats = encoder.load_stats();
-  std::fprintf(stderr, "deepseek41 PP2: cards 0-3 layers %d-%d, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts\n",
+  std::fprintf(stderr, "deepseek41 PP2: cards 0-3 layers %d-%d, per card dense %llu hot %lld per slot %llu bytes, %lld cold experts, expert exchange %s\n",
                encoder.cfg_.first_layer, encoder.cfg_.layer_end() - 1,
                static_cast<unsigned long long>(stats.dense_bytes[0]), static_cast<long long>(stats.hot_bytes[0]),
-               static_cast<unsigned long long>(stats.slot_bytes), static_cast<long long>(stats.cold_experts));
+               static_cast<unsigned long long>(stats.slot_bytes), static_cast<long long>(stats.cold_experts), stats.exchange.c_str());
 }
 
 void pp2::Handoff::drain() {

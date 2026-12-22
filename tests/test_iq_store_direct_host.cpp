@@ -326,6 +326,14 @@ void test_full(const std::string &dir, uint64_t lru_slot_bytes) {
   IqStoreOptions o;
   o.model_dir = dir, o.hot_bytes_per_card = blobs, o.populate = false, o.threads = 2, o.rank = &rank, o.spares = 1;
   o.direct_lru = o.direct_full = true;
+  {  // room for every expert, none left for the spares: every expert is hot and there is no spare blob
+    IqStoreOptions all = o;
+    all.hot_bytes_per_card = (blobs - 4096) / 4 * kExperts;
+    IqExpertStore sa(config());
+    sa.load(all);
+    CHECK(sa.hot_count(0) == kExperts && sa.hot_count(1) == kExperts && sa.spares_free() == 0, "all experts fit: %d and %d hot, %d spare blobs",
+          sa.hot_count(0), sa.hot_count(1), sa.spares_free());
+  }
   IqExpertStore st(config());
   st.load(o);
 

@@ -592,9 +592,13 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
   if (opt.spares < 0) fail("spares < 0");
   int64_t budget = opt.hot_bytes_per_card;
-  if (opt.spares > 0) {
+  // Every expert fits: no exchange can run, and spares could push experts off the cards.
+  int64_t all_bytes = 0;
+  for (int m = first_; m < end_; ++m) all_bytes += static_cast<int64_t>(E) * static_cast<int64_t>(bb[static_cast<size_t>(m)]);
+  const int spares = budget >= 0 && all_bytes <= budget ? 0 : opt.spares;
+  if (spares > 0) {
     int64_t spare_bytes = 0;
-    for (const size_t z : sizes) spare_bytes += static_cast<int64_t>(opt.spares) * static_cast<int64_t>(z);
+    for (const size_t z : sizes) spare_bytes += static_cast<int64_t>(spares) * static_cast<int64_t>(z);
     if (budget >= 0 && budget < spare_bytes)
       fail("hot budget " + std::to_string(budget) + " B is smaller than the spares (" + std::to_string(spare_bytes) + " B)");
     if (budget >= 0) budget -= spare_bytes;
@@ -634,12 +638,12 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
       dev_[static_cast<size_t>(c) * L + m] = static_cast<uint8_t *>(p);
     }
   alloc_n_ = hot_;
-  if (opt.spares > 0)
+  if (spares > 0)
     for (const size_t z : sizes) {
       SparePool sp;
       sp.stride = z;
-      sp.count = opt.spares;
-      const size_t n = static_cast<size_t>(opt.spares) * z;
+      sp.count = spares;
+      const size_t n = static_cast<size_t>(spares) * z;
       for (int c = 0; c < cards_; ++c) {
         void *p = fab_ != nullptr ? fab_->alloc(static_cast<size_t>(c), n) : std::aligned_alloc(kPage, n);
         if (p == nullptr) fail("cannot allocate " + std::to_string(n) + " bytes of spare blobs");

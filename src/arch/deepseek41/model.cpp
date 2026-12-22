@@ -696,8 +696,8 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   const auto mc = model::ModelConfig::load(dir);
   cfg_ = Config::parse(mc);
   if (opt.pp2_tp4) {
-    if (nc_ != pp2::ranks || opt.layers || opt.exchange.on || opt.host_attention || !opt.dump_dir.empty())
-      throw std::invalid_argument("deepseek41 PP2 requires two TP4 groups, full device attention, no exchange or dumps");
+    if (nc_ != pp2::ranks || opt.layers || opt.host_attention || !opt.dump_dir.empty())
+      throw std::invalid_argument("deepseek41 PP2 requires two TP4 groups, full device attention and no dumps");
     pp2::select_stage(cfg_, encoder ? 0 : 1, pp_ ? pp_->handoff[0].split_layer() : pp2::active_split_layer());
   }
   const int full_layers = cfg_.layers;
@@ -1256,6 +1256,8 @@ Model::~Model() {
   prefix_.reset();
   kv_tier_.reset();
   graph_.reset();
+  if (exchange_ && opt_.pp2_tp4 && !pp_)  // the server prints stage 1's line
+    std::fprintf(stderr, "deepseek41 PP2 stage 0: expert exchange since load: %s\n", exchange_->stats_line().c_str());
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
   // the pools' threads end before the group goes: they read its mailboxes, x rows and pinned ring halves, and the host
   // buffers freed below
@@ -1288,6 +1290,7 @@ void Model::setup_exchange(const std::vector<double> &rank) {
   q.memset(hits_, 0, n * 4).wait();
   common::ExchangeTables t;
   t.slots = M, t.experts = E, t.topk = cfg_.topk;
+  t.first = cfg_.first_layer, t.end = cfg_.layer_end();  // every layer is a slot; a PP2 stage has its own part
   for (int c = 0; c < nc_; ++c) {
     t.tab.push_back(cards_[static_cast<size_t>(c)]->tab);
     t.cold.push_back(cards_[static_cast<size_t>(c)]->cold);
@@ -1297,8 +1300,13 @@ void Model::setup_exchange(const std::vector<double> &rank) {
   common::ExchangeOptions o = opt_.exchange;
   // the worker on the first core after the pools (card c's pool takes cores c x threads and up)
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-  const int first_free = nc_ * std::clamp(opt_.moe_cpu.threads, 1, 64);
-  if (o.worker_cpu < 0 && first_free < hw) o.worker_cpu = first_free;
+  const int threads = std::clamp(opt_.moe_cpu.threads, 1, 64), first_free = nc_ * threads;
+  if (opt_.pp2_tp4) {
+    // each stage has its own worker and scorer, on the stage's socket and inside the process's CPU mask
+    if (o.worker_cpu < 0) o.worker_cpu = k::moe_cpu_helper_cpu(pp_ ? 1 : 0, threads);
+  } else if (o.worker_cpu < 0 && first_free < hw) {
+    o.worker_cpu = first_free;
+  }
   exchange_ = std::make_unique<common::ExpertExchange>(fab_, *experts_, t, o);
   ls_.exchange = exchange_->setup_line();
 }
@@ -1314,7 +1322,10 @@ void Model::setup_moe_cpu() {
     throw std::invalid_argument("deepseek41 model: " + cold + " need the MoE CPU pool; moe_cpu mode must be auto, avx512 or avx2");
   if (cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("deepseek41 model: top-k past the CPU pool's request size");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
-  const int threads = std::clamp(o.threads, 1, 64);
+  const int asked = std::clamp(o.threads, 1, 64), threads = nc_ == 4 || nc_ == 8 ? k::moe_cpu_fit_threads(asked) : asked;
+  if (threads != asked)
+    std::fprintf(stderr, "deepseek41 model: MoE CPU pools: %d threads per card in place of %d (the cores in the CPU mask)\n", threads, asked);
+  opt_.moe_cpu.threads = threads;  // setup_exchange reads it
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   if (const std::optional<long long> e = util::env_int("XEN_DS_CPU_TIMEOUT_MS"))  // debug: a cold page cache (first full-pack runs) reads the drive
     o.timeout_ms = static_cast<int>(std::clamp<long long>(*e, 1, 600000));  // empty: --moe-cpu-timeout-ms
