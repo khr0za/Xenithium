@@ -1447,6 +1447,15 @@ int choose(const Args &A, int nt, bool a8 = false) {
   return nt;
 }
 
+// W8A8: 4 or 2 tiles per work-group by whole waves of work-groups (128 resident per B70 at 128 GRF: a8r_wave_wgs). A
+// 4-tile work-group counts as 1.6 2-tile ones, so 4 tiles where 8 x waves(4) < 5 x waves(2).
+bool four_tiles_a8(sycl::queue &q, const Args &A) {
+  const int rgs = (A.m + kWg * 16 - 1) / (kWg * 16);
+  const long wave = a8r_wave_wgs(q);
+  auto waves = [&](int t) { return (static_cast<long>((A.tiles + t - 1) / t) * rgs + wave - 1) / wave; };
+  return 8 * waves(4) < 5 * waves(2);
+}
+
 template <int MB, int EPI>
 sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) {
   static_assert(MB == 16, "the SLM path runs 16-row blocks");
@@ -1465,12 +1474,7 @@ sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) 
         if (ks >= 2 && items < kPfDirectItems) return launch_direct_a8r_ks(q, A, ks);
       }
       if (nt == 0) {
-        // 4 tiles x 1 group per barrier or 2 tiles x 2, by whole waves of work-groups (128 resident per B70 at 128 GRF:
-        // a8r_wave_wgs): a 4-tile work-group counts as 1.6 2-tile ones, so 4 tiles where 8 x waves(4) < 5 x waves(2).
-        const int rgs = (A.m + kWg * MB - 1) / (kWg * MB);
-        const long wave = a8r_wave_wgs(q);
-        auto waves = [&](int t) { return (static_cast<long>((A.tiles + t - 1) / t) * rgs + wave - 1) / wave; };
-        const bool four = 8 * waves(4) < 5 * waves(2);
+        const bool four = four_tiles_a8(q, A);  // 4 tiles x 1 group per barrier or 2 tiles x 2
         if (A.tail == 0) return launch_pipe_a8r_tiles(q, A, four ? 4 : 2);  // whole groups: the pipelined body (same bits)
         return four ? launch_a8r<MB, 4, 1>(q, A) : launch_a8r<MB, 2, 2>(q, A);
       }
@@ -1481,8 +1485,12 @@ sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) 
   }
   if (a8) {
     if (c == -16) return launch_direct_a8<EPI>(q, A);
-    if (A.tail == 0 && c == 4) return launch_pipe_a8<MB, 4, EPI>(q, A);
-    if (A.tail == 0 && c == 2) return launch_pipe_a8<MB, 2, EPI>(q, A);
+    // Auto tiles: 4 only where they save waves. kPfMinWgs alone gave 1,024 rows x 1,024 columns 64 4-tile work-groups,
+    // half of a B70's thread slots; 128 2-tile ones fill them. The 1.6 is the per-row body's: not
+    // measured on this one, which loads A once per tile at either count (so its 4-tile work-group should cost more).
+    const bool two = nt == 0 && A.ks == 1 && !four_tiles_a8(q, A);
+    if (A.tail == 0 && c == 4 && !two) return launch_pipe_a8<MB, 4, EPI>(q, A);
+    if (A.tail == 0 && c >= 2) return launch_pipe_a8<MB, 2, EPI>(q, A);
     if (c >= 2) return launch_a8<MB, 2, EPI>(q, A);
     return launch_a8<MB, 1, EPI>(q, A);
   }

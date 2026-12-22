@@ -1038,7 +1038,8 @@ void test_pf_dense_a8(xenithium::Device &dev) {
   using bf16 = sycl::ext::oneapi::bfloat16;
   struct Shape { int n, k, m; };
   const Shape shapes[] = {{336, 10240, 300}, {10240, 320, 256}, {8192, 2560, 13}, {8192, 2560, 30}, {2560, 3072, 30},
-                          {1280, 2560, 1031}, {2560, 640, 1},   {5120, 320, 300}, {16, 64, 7},      {48, 96, 20}};
+                          {1280, 2560, 1031}, {2560, 640, 1},   {5120, 320, 300}, {16, 64, 7},      {48, 96, 20},
+                          {1024, 512, 1000}};  // auto takes 2 tiles where 4 would fill half of a B70's thread slots
   auto &q = dev.compute();
   for (const Shape s : shapes) {
     const int lda = s.k + 8, gpr = (s.k + 127) / 128, lds = kernels::pf_a8_ld(s.m);
