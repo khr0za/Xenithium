@@ -155,29 +155,6 @@ inline PrefillBatchLayout plan_prefill_batch(int csa_rows, int eng_rows, const P
   return L;
 }
 
-// The attention scratch of a layer that has no index and stores no compressed rows, on batches of twice csa_rows: half the
-// launches of its dense projections. It needs no score table, so it fits in the first csa_peak_bytes of the same slab,
-// with its own W8A8 scratch after it (the shared one holds csa_rows rows). csa_rows == 0: no room, keep the normal batch.
-struct PrefillWideBatch {
-  PrefillBatchLayout layout;
-  size_t a8_q_off = 0, a8_s_off = 0;
-};
-
-inline PrefillWideBatch plan_wide_batch(const PrefillBatchLayout &L, int group_rows, const PrefillBatchSpec &sp, int hidden) {
-  const int rows = 2 * L.csa_rows;
-  if (L.csa_rows < kPrefillCsaMaxBatch || group_rows < rows) return {};
-  PrefillBatchSpec s = sp;
-  s.has_engram = false;
-  s.idx_x_max = s.idx_heads = s.idx_dim = s.idx_score_cols = 0;
-  PrefillWideBatch W;
-  W.layout = plan_prefill_batch(rows, 0, s);
-  const size_t R = static_cast<size_t>(rows), k = static_cast<size_t>(std::max(hidden, sp.hq * sp.lat));
-  W.a8_q_off = prefill_align256(W.layout.total_bytes);
-  W.a8_s_off = W.a8_q_off + prefill_align256(R * k);
-  const size_t end = W.a8_s_off + prefill_align256((k + 127) / 128 * ((R + 15) / 16 * 16) * sizeof(float));
-  return end <= L.csa_peak_bytes ? W : PrefillWideBatch{};
-}
-
 // Precomputed 4-row sorted CSA union & mask cache layout (reused across all layers sharing one index source).
 // On TP8 and PP2 Stage 0 with 1,024-row Engram enabled, [csa_peak_bytes .. total_bytes) leaves 24.37 MiB inside
 // the existing 112 MiB slab, holding the full 4,096-row union cache (10.00 MiB) with 0 B extra VRAM.
