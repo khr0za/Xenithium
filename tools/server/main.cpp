@@ -190,7 +190,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
       }
   }
   if (out.empty())
-    for (const char *t : {"<|im_end|>", "<|endoftext|>"})
+    for (const char *t : {"<|im_end|>", "<|endoftext|>", "</s>"})
       if (int32_t id = tok.token_id(t); id >= 0) out.push_back(id);
   return out;
 }

@@ -153,6 +153,320 @@ class Qwen4Chat final : public text::ChatFormat {
   }
 };
 
+// Mistral Tekken v15 (NemoChonk): segmented prompt with [SYSTEM_PROMPT], [AVAILABLE_TOOLS], [MODEL_SETTINGS],
+// [INST]/[/INST], [TOOL_CALLS]/[ARGS], [TOOL_RESULTS]/[/TOOL_RESULTS], and streaming [THINK]/[/THINK] +
+// [TOOL_CALLS]name[ARGS]{...} (with optional [CALL_ID] or legacy JSON array) output parser.
+class MistralV15OutputParser final : public text::OutputParser {
+ public:
+  MistralV15OutputParser(bool tools, const Value *schemas, bool suppress = false)
+      : tools_(tools), suppress_(suppress), schemas_(schemas) {}
+
+  void feed(std::string_view text, std::vector<text::Delta> &out) override {
+    out_ = &out;
+    buf_.append(text);
+    drain(false);
+  }
+  void finish(std::vector<text::Delta> &out) override {
+    out_ = &out;
+    drain(true);
+    if (in_call()) flush_call();
+    if (suppress_) {
+      emit_content(held_);
+    } else if (calls_ == 0 && !called_) {
+      if (!(tool_seen_ && !emitted_ && all_space(held_))) emit_content(held_);
+    }
+    held_.clear();
+  }
+  int tool_calls() const override { return calls_; }
+  bool tool_markup() const override { return called_; }
+
+ private:
+  enum class State : uint8_t { content, think, call_name, call_id, call_args };
+  enum class Tag : uint8_t { none, think_open, think_close, tool_calls, args, call_id };
+  struct TagSpec {
+    std::string_view lit;
+    Tag tag;
+  };
+  static constexpr TagSpec kTags[] = {
+      {"[THINK]", Tag::think_open},       {"[/THINK]", Tag::think_close},
+      {"[TOOL_CALLS]", Tag::tool_calls},  {"[ARGS]", Tag::args},
+      {"[CALL_ID]", Tag::call_id},
+  };
+
+  bool in_call() const { return st_ == State::call_name || st_ == State::call_id || st_ == State::call_args; }
+
+  void emit_reasoning(std::string_view sv) {
+    if (sv.empty()) return;
+    if (!out_->empty() && out_->back().kind == text::Delta::reasoning) out_->back().text.append(sv);
+    else out_->push_back({text::Delta::reasoning, std::string(sv), 0});
+  }
+
+  void emit_content(std::string_view sv) {
+    if (sv.empty()) return;
+    emitted_ = true;
+    if (!out_->empty() && out_->back().kind == text::Delta::content) out_->back().text.append(sv);
+    else out_->push_back({text::Delta::content, std::string(sv), 0});
+  }
+
+  void push_content(std::string_view sv) {
+    if (sv.empty()) return;
+    if (suppress_) {
+      held_.append(sv);
+      return;
+    }
+    held_.append(sv);
+    const size_t end = last_nonspace_end(held_);
+    if (end == 0) return;
+    emit_content(std::string_view(held_).substr(0, end));
+    held_.erase(0, end);
+  }
+
+  bool tool_known(const std::string &name) const {
+    if (!schemas_ || !schemas_->is_array()) return true;
+    for (const auto &t : schemas_->arr) {
+      const Value *f = t.get_object("function");
+      const std::string *n = f ? f->get_string("name") : t.get_string("name");
+      if (n && *n == name) return true;
+    }
+    return false;
+  }
+
+  void emit_one_call(const std::string &name, Value args) {
+    if (suppress_ || name.empty()) return;
+    if (tools_ && !tool_known(name)) return;
+    if (!args.is_object()) args = Value::object();
+    fix_arg_types(args, schemas_, name);
+    called_ = true;
+    if (!tools_) return;
+    out_->push_back({text::Delta::tool_start, name, calls_});
+    out_->push_back({text::Delta::tool_args, json::dump(args, json::Style::python), calls_});
+    ++calls_;
+  }
+
+  void flush_call() {
+    st_ = State::content;
+    const std::string name(py_strip(name_));
+    const std::string raw_args(py_strip(args_));
+    name_.clear();
+    args_.clear();
+    if (suppress_) return;
+    if (name.empty() && raw_args.empty()) return;
+
+    // Legacy Mistral JSON format: [TOOL_CALLS][{"name": "...", "arguments": {...}}]
+    if (raw_args.empty() && !name.empty() && (name.front() == '[' || name.front() == '{')) {
+      Value body;
+      if (py_json_loads(name, body)) {
+        auto handle_obj = [&](const Value &obj) {
+          if (!obj.is_object()) return;
+          const Value *nm = obj.get("name");
+          if (!nm || !nm->is_string() || nm->str.empty()) return;
+          Value a = Value::object();
+          const Value *av = obj.get("arguments");
+          if (!av) av = obj.get("parameters");
+          if (av && av->is_object()) a = *av;
+          else if (av && av->is_string()) {
+            if (!py_json_loads(av->str, a) || !a.is_object()) a = Value::object();
+          }
+          emit_one_call(nm->str, std::move(a));
+        };
+        if (body.is_array()) {
+          for (const auto &item : body.arr) handle_obj(item);
+        } else {
+          handle_obj(body);
+        }
+        return;
+      }
+    }
+
+    if (name.empty()) return;
+    Value args = Value::object();
+    if (!raw_args.empty()) {
+      if (!py_json_loads(raw_args, args) || !args.is_object()) {
+        // Malformed / truncated JSON arguments: pass raw string through if tools enabled & known.
+        if (tools_ && !tool_known(name)) return;
+        called_ = true;
+        if (!tools_) return;
+        out_->push_back({text::Delta::tool_start, name, calls_});
+        out_->push_back({text::Delta::tool_args, raw_args, calls_});
+        ++calls_;
+        return;
+      }
+    }
+    emit_one_call(name, std::move(args));
+  }
+
+  void on_text(std::string_view sv) {
+    if (sv.empty()) return;
+    switch (st_) {
+      case State::think: emit_reasoning(sv); break;
+      case State::content: push_content(sv); break;
+      case State::call_name: name_.append(sv); break;
+      case State::call_id: break;
+      case State::call_args: args_.append(sv); break;
+    }
+  }
+
+  void on_tag(Tag tag) {
+    switch (tag) {
+      case Tag::think_open:
+        if (in_call()) flush_call();
+        st_ = State::think;
+        break;
+      case Tag::think_close:
+        if (st_ == State::think) st_ = State::content;
+        break;
+      case Tag::tool_calls:
+        if (in_call()) flush_call();
+        tool_seen_ = true;
+        st_ = State::call_name;
+        name_.clear();
+        args_.clear();
+        break;
+      case Tag::call_id:
+        if (st_ == State::call_name) st_ = State::call_id;
+        else if (st_ == State::call_args) args_.append("[CALL_ID]");
+        else on_text("[CALL_ID]");
+        break;
+      case Tag::args:
+        if (st_ == State::call_name || st_ == State::call_id) st_ = State::call_args;
+        else if (st_ == State::call_args) args_.append("[ARGS]");
+        else on_text("[ARGS]");
+        break;
+      case Tag::none: break;
+    }
+  }
+
+  void drain(bool final) {
+    const std::string_view b = buf_;
+    size_t from = 0, i = 0;
+    while (i < b.size()) {
+      if (b[i] != '[') {
+        ++i;
+        continue;
+      }
+      const std::string_view rest = b.substr(i);
+      Tag hit = Tag::none;
+      size_t hit_len = 0;
+      bool partial = false;
+      for (const auto &sp : kTags) {
+        if (starts_with(rest, sp.lit)) {
+          hit = sp.tag;
+          hit_len = sp.lit.size();
+          break;
+        }
+        if (rest.size() < sp.lit.size() && starts_with(sp.lit, rest)) partial = true;
+      }
+      if (hit != Tag::none) {
+        if (i > from) on_text(b.substr(from, i - from));
+        on_tag(hit);
+        i += hit_len;
+        from = i;
+      } else if (partial && !final) {
+        break;
+      } else {
+        ++i;
+      }
+    }
+    if (i > from) on_text(b.substr(from, i - from));
+    buf_.erase(0, i);
+  }
+
+  const bool tools_, suppress_;
+  const Value *schemas_;
+  std::vector<text::Delta> *out_ = nullptr;
+  std::string buf_, name_, args_, held_;
+  State st_ = State::content;
+  bool tool_seen_ = false, called_ = false, emitted_ = false;
+  int calls_ = 0;
+};
+
+class MistralV15Chat final : public text::ChatFormat {
+ public:
+  bool segmented() const override { return true; }
+  bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
+                       std::string &err) const override {
+    std::vector<Message> msgs;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = false, .images = opt.images})) return false;
+    out.clear();
+    auto push_sp = [&](std::string s) { out.push_back({std::move(s), true}); };
+    auto push_data = [&](std::string s) {
+      if (!s.empty()) out.push_back({std::move(s), false});
+    };
+    push_sp("<s>");
+    std::string effort = "high";
+    if (opt.reasoning_effort && opt.reasoning_effort->is_string() && !opt.reasoning_effort->str.empty()) {
+      const std::string e = ascii_lower(opt.reasoning_effort->str);
+      if (e == "low" || e == "high" || e == "max") effort = e;
+      else if (e == "medium") effort = "high";
+    } else if (opt.enable_thinking == text::Flag::no) {
+      effort = "low";
+    }
+    bool first_user = true;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+      const Message &m = msgs[i];
+      if (m.role == "system") {
+        push_sp("[SYSTEM_PROMPT]");
+        push_data(m.joined("\n"));
+        push_sp("[/SYSTEM_PROMPT]");
+      } else if (m.role == "user") {
+        if (first_user) {
+          if (tools && tools->is_array() && !tools->arr.empty()) {
+            push_sp("[AVAILABLE_TOOLS]");
+            push_data(json::dump(*tools));
+            push_sp("[/AVAILABLE_TOOLS]");
+          }
+          push_sp("[MODEL_SETTINGS]");
+          push_data("{\"reasoning_effort\": \"" + effort + "\"}");
+          push_sp("[/MODEL_SETTINGS]");
+          first_user = false;
+        }
+        push_sp("[INST]");
+        push_data(m.joined("\n"));
+        push_sp("[/INST]");
+      } else if (m.role == "assistant") {
+        if (m.reasoning && m.reasoning->is_string() && !m.reasoning->str.empty()) {
+          push_sp("[THINK]");
+          push_data(m.reasoning->str);
+          push_sp("[/THINK]");
+        }
+        push_data(m.joined("\n"));
+        for (const auto &c : m.calls) {
+          push_sp("[TOOL_CALLS]");
+          push_data(c.name);
+          push_sp("[ARGS]");
+          push_data(c.args.is_string() ? c.args.str : json::dump(c.args));
+        }
+        push_sp("</s>");
+      } else if (m.role == "tool") {
+        push_sp("[TOOL_RESULTS]");
+        push_data(m.joined("\n"));
+        push_sp("[/TOOL_RESULTS]");
+      }
+    }
+    return true;
+  }
+  bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
+    std::vector<text::PromptSegment> segs;
+    if (!render_segments(messages, tools, opt, segs, err)) return false;
+    out.clear();
+    for (const auto &s : segs) out += s.text;
+    return true;
+  }
+  bool thinking(const Value *) const override { return false; }  // model emits explicit [THINK] ... [/THINK]
+  std::unique_ptr<text::OutputParser> parser(bool, bool tools) const override {
+    return std::make_unique<MistralV15OutputParser>(tools, nullptr, false);
+  }
+  std::unique_ptr<text::OutputParser> parser(bool, const Value *tools) const override {
+    return std::make_unique<MistralV15OutputParser>(tools != nullptr, tools, false);
+  }
+  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool) const override {
+    return std::make_unique<MistralV15OutputParser>(false, nullptr, true);
+  }
+  void finish_content(std::string &content, bool tool_markup) const override {
+    if (tool_markup) content.erase(0, skip_space(content, 0));
+  }
+};
+
 // The checkpoint's template through the Jinja interpreter, over the normalised conversation.
 class JinjaChat final : public text::ChatFormat {
  public:
@@ -254,6 +568,7 @@ std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> b
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
   if (t == ChatTemplate::qwen4) return std::make_unique<Qwen4Chat>();
+  if (t == ChatTemplate::mistral_v15) return std::make_unique<MistralV15Chat>();
   return std::make_unique<Qwen3Chat>(t);
 }
 

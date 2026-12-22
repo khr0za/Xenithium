@@ -18,7 +18,7 @@ namespace xenithium::text {
 // calls <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>, reasoning on by default).
 // qwen4: Qwen4's encoder (encoding_qwen4.py): segments (render_segments), the reasoning_effort system turn, the qwen3
 // reasoning parser with Qwen4Detector's argument typing.
-enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint, qwen4 };
+enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint, qwen4, mistral_v15 };
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t = ChatTemplate::qwen38);
 
 // A format whose prompts come from a Jinja template (text/jinja.hpp) over the normalised conversation (the request

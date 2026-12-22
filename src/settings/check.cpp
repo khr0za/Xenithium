@@ -181,7 +181,8 @@ std::optional<PathVerdict> path_problem(const Setting &s, std::string_view v, co
   }
   const std::string path = absolute(root, v);
   if (!is_dir(path)) return PathVerdict{.message = "directory not found"};
-  if (s.path == PathRole::checkpoint && !is_file(path + "/config.json")) return PathVerdict{.message = "no config.json in this directory"};
+  if (s.path == PathRole::checkpoint && !is_file(path + "/config.json") && !is_file(path + "/params.json"))
+    return PathVerdict{.message = "no config.json or params.json in this directory"};
   if (s.path == PathRole::directory || !p.check_path) return std::nullopt;
   return p.check_path(s.path, path);
 }
