@@ -1220,8 +1220,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   }
   const int nslices = oct ? plan.dma_slices() : 1;
   if (oct && nslices >= 2) {
-    // Off (prefill_ce_set) while a host reboot (PCI SERR) near the first folded prompt is open: folded sums use the
-    // shader ring below.
+    // Off unless XEN_PREFILL_CE=1: folded sums use the shader ring below.
     // Folded prefill only: the copies leave raw data in quad.inbox. The next shader call cleans it, but a recorded
     // decode step would read it as mail. No decode set is folded.
     if (prefill_ce_enabled() && split && plan.token_width < plan.n && plan.ce_rs_ag_fits(nslices, b16)) {
@@ -1256,6 +1255,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
           const size_t rs_flag_off = ce_rs_flag_off(plan.parity, slot);
           const sycl::nd_range<2> qrange({static_cast<size_t>(ntok), stripes}, {1, stripes});
 
+          sycl::event last_rs_copy;
           const sycl::event ev_pack =
               b16 ? q.parallel_for(qrange, OctRsPackBf16K<MoeRows, true, Input>{rank, stripes, tok0, zero, pack_s,
                                                                                 rs_peer_b, input})
@@ -1270,8 +1270,9 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
             const uint8_t *local_p = pack_s + static_cast<size_t>(d - 1) * rs_peer_b;
             if (k == 1) cq->memcpy(peer_r0, local_p, rs_peer_b, ev_pack);
             else cq->memcpy(peer_r0, local_p, rs_peer_b);
-            cq->memcpy(ce.flags[peer_rank] + rs_flag_off + static_cast<size_t>(rank) * kCeFlagLineStride,
-                       ce.seq_tab + static_cast<size_t>(rs_seq) * kCeFlagLineStride, kCeFlagLineStride * sizeof(uint32_t));
+            last_rs_copy = cq->memcpy(ce.flags[peer_rank] + rs_flag_off + static_cast<size_t>(rank) * kCeFlagLineStride,
+                                      ce.seq_tab + static_cast<size_t>(rs_seq) * kCeFlagLineStride,
+                                      kCeFlagLineStride * sizeof(uint32_t));
           }
           const uint8_t *own_r0 = reinterpret_cast<const uint8_t *>(qp.own) + r0_parity_off +
                                   static_cast<size_t>(slot) * ce.inbox_slot_bytes;
@@ -1299,6 +1300,9 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
                                                                                  rs_seq, send_s, epoch_s, fmt, input});
           }
           (void)ev_ready;
+          // Like the shader ring, a card never has same-socket and cross-socket copies in flight together. cq is in
+          // order, so this also waits for the earlier AG copies, and the next cq copy waits for a kernel behind q.memcpy.
+          q.ext_oneapi_submit_barrier({last_rs_copy});
           q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok));
         };
 

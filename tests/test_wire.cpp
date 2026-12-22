@@ -6,6 +6,7 @@
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 // test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1518,6 +1519,8 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
     }
   };
 
+  int tokens_per_run = 0;
+  for (int call = 0; call < kCalls; ++call) tokens_per_run += token_counts[static_cast<size_t>(call) % token_counts.size()];
   // Every call updates res, so the final res depends on the sum of every call.
   std::vector<uint16_t> want[std::size(kModes)], got(res_elems + x_elems + gate_elems);
   for (const bool ce : {false, true})
@@ -1526,10 +1529,13 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
                                std::to_string(kCalls) + " calls: " + kModes[mode];
       std::printf("[RUN] %s\n", name.c_str());
       k::prefill_ce_set(ce);
+      const auto t0 = std::chrono::steady_clock::now();
       std::vector<std::future<void>> submits;
       for (int c = 0; c < kC; ++c) submits.push_back(std::async(std::launch::async, run_card, c, mode));
       for (auto &t : submits) t.get();
       for (int c = 0; c < kC; ++c) f.compute(c).wait_and_throw();
+      const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      std::printf("[TIME] %s: %.2f us per token (sum and mHC)\n", name.c_str(), us / tokens_per_run);
       size_t differ = 0, not_finite = 0;
       uint32_t timeouts = 0;
       for (int c = 0; c < kC; ++c) {
@@ -1560,15 +1566,14 @@ static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold)
 
 int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
-  for (const char *name : {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"}) {
+  for (const char *name : {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG", "XEN_PREFILL_CE"}) {
     const char *v = std::getenv(name);
     std::printf("[ENV] %s=%s\n", name, v ? v : "(unset)");
   }
   const auto loader = xenithium::l0::Loader::open();
-  if (argc > 1 && std::strcmp(argv[1], "--folded-ce-stress") == 0) {  // alone: it can take the host down
-    k::prefill_ce_set(true);
-    for (const int fold : {8, 16}) test_oct_prefill_folded(loader, fold);
-    for (const int fold : {8, 16, 32}) test_folded_ce_stress(loader, fold);
+  // --folded-ce-stress [8 | 16 | 32], alone: it can take the host down. Folds 8 and 16 passed once, 32 rebooted the host.
+  if (argc > 1 && std::strcmp(argv[1], "--folded-ce-stress") == 0) {
+    test_folded_ce_stress(loader, argc > 2 ? std::atoi(argv[2]) : 16);
     std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
   }

@@ -3734,7 +3734,9 @@ bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad) {
   return ready;
 }
 
-static bool g_prefill_ce = false;
+// Opt-in: the eight-B70 host rebooted twice (PCI SERR) with it on. Both runs had fused sums at fold 32. The cause is
+// not known.
+static bool g_prefill_ce = util::env_is_one("XEN_PREFILL_CE");
 void prefill_ce_set(bool on) { g_prefill_ce = on; }
 bool hop3::prefill_ce_enabled() { return g_prefill_ce; }
 
