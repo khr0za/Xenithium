@@ -144,7 +144,7 @@ struct Model::MtpWeights {
   bf16 *norm_e = nullptr;
   bf16 *norm_h = nullptr;
   bf16 *out_norm = nullptr;
-  k::DenseWeights linear_half{};  // TP2 col-split of mtp_linear [3072, 6144] -> [3072, 3072]/card
+  k::DenseWeights linear_part{};  // the card's columns of mtp_linear [3072, 6144]
 
   bf16 *attn_norm = nullptr;
   k::DenseWeights dsa_wqkv_idxk{};
@@ -378,7 +378,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       mtp_depth_(std::clamp(opt.mtp_depth, 1, cfg_.mtp_depth)),
       hot_experts_opt_(opt.hot_experts),
       reserve_gib_(opt.reserve_gib) {
-  if (nc_ != 2) throw std::runtime_error("nemochonk: currently requires TP=2 (2 GPUs)");
+  if (nc_ != 2 && nc_ != kMaxCards) throw std::runtime_error("nemochonk: needs two or four cards");
   for (int c = 0; c < nc_; ++c) card_[c] = std::make_unique<CardMem>();
 
   const auto t0 = Clock::now();
@@ -759,7 +759,7 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
       const int qkv_gate_ch_l = qkv_ch_l + o_ch_l;
       std::vector<uint16_t> qkv_buf(static_cast<size_t>(qkv_gate_ch_l) * H);
       std::vector<uint16_t> conv_buf(static_cast<size_t>(qkv_ch_l) * 4);
-      std::vector<uint16_t> db_buf(static_cast<size_t>(local_gdp_heads * (1 + cfg_.gdp_householder)) * H);
+      std::vector<uint16_t> db_buf(static_cast<size_t>(decay_beta_cols(local_gdp_heads, cfg_.gdp_householder)) * H);
       std::vector<uint16_t> a_log_raw(static_cast<size_t>(local_gdp_heads));
       std::vector<uint16_t> dt_raw(static_cast<size_t>(local_gdp_heads));
       std::vector<uint16_t> onorm_raw(static_cast<size_t>(o_ch_l));
@@ -788,7 +788,7 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
         fds.read_slice(ck, mp + "attention.w_beta.weight", static_cast<uint64_t>(c) * beta_ch_l * H * 2,
                        db_buf.data() + static_cast<size_t>(local_gdp_heads) * H, static_cast<size_t>(beta_ch_l) * H * 2);
         // Keep tiny decay/beta projection BF16 for exact SSM dynamics.
-        card_[c]->blocks[bi].gdp_w_decay_beta = pack_and_upload_bf16(c, db_buf.data(), local_gdp_heads + beta_ch_l, H);
+        card_[c]->blocks[bi].gdp_w_decay_beta = pack_and_upload_bf16(c, db_buf.data(), decay_beta_cols(local_gdp_heads, cfg_.gdp_householder), H);
 
         fds.read_slice(ck, mp + "attention.decay.A_log", static_cast<uint64_t>(c) * local_gdp_heads * 2,
                        a_log_raw.data(), a_log_raw.size() * 2);
@@ -927,9 +927,9 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
     fds.read_tensor(ck, mp + "routed_expert_norm.weight", rn.data(), rn.size() * 2);
     fds.read_tensor(ck, mp + "router_biases", rb.data(), rb.size() * sizeof(float));
 
-    k::DenseWeights lin_half[kMaxCards];
+    k::DenseWeights lin_part[kMaxCards];
     // Keep MTP dense projections BF16 (only 1 layer = ~55 MiB/card, preserves high outlier-ratio mtp_linear precision!).
-    load_col_split("mtp_linear.weight", H, 2 * H, lin_half, false);
+    load_col_split("mtp_linear.weight", H, 2 * H, lin_part, false);
 
     // Fused DSA [wq (row-split) | wk (rep) | wv (rep) | idx_wk (rep)]
     const int kv_dim = cfg_.kv_heads * cfg_.head_dim;
@@ -972,7 +972,7 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
       mw.norm_e = static_cast<bf16 *>(upload(c, ne.data(), ne.size() * 2));
       mw.norm_h = static_cast<bf16 *>(upload(c, nh.data(), nh.size() * 2));
       mw.out_norm = static_cast<bf16 *>(upload(c, on.data(), on.size() * 2));
-      mw.linear_half = lin_half[c];
+      mw.linear_part = lin_part[c];
       mw.attn_norm = static_cast<bf16 *>(upload(c, an.data(), an.size() * 2));
       mw.dsa_wo = dwo[c];
       mw.idx_q_norm_w = static_cast<bf16 *>(upload(c, qnw.data(), qnw.size() * 2));
@@ -1002,7 +1002,7 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
   alloc_state_and_scratch();
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 
-  // 4. Routed MXFP4 experts: 28 main MoE layers (+ 1 MTP MoE layer if enabled) x 512 experts, TP=2 split.
+  // 4. Routed MXFP4 experts: 28 main MoE layers (+ 1 MTP MoE layer if enabled) x 512 experts, each split by its inner columns.
   const auto t_exp0 = Clock::now();
   const int E = cfg_.num_experts;
   const int n_moe_total = cfg_.n_moe + (mtp_loaded_ ? 1 : 0);
@@ -1388,13 +1388,14 @@ void Model::alloc_state_and_scratch() {
     }
 
     // Head & pick buffers
+    const size_t pick_words = nc_ == kMaxCards ? k::kPickWireWords4 : k::kPickWireWords;
     cm.logits_f32 = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(max_dec_rows) * cm.vocab_local * sizeof(float)));
     cm.pick_scratch = cm.alloc(fab_, c, k::pick_scratch_bytes(cm.vocab_local));
     cm.d_picks = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(k::kPickMaxRows) * sizeof(int32_t)));
-    cm.pick_inbox = static_cast<uint32_t *>(cm.alloc_mail(fab_, c, k::kPickWireWords * sizeof(uint32_t)));
+    cm.pick_inbox = static_cast<uint32_t *>(cm.alloc_mail(fab_, c, pick_words * sizeof(uint32_t)));
     cm.pick_step = static_cast<int32_t *>(cm.alloc(fab_, c, sizeof(int32_t)));
     cm.pick_err = static_cast<uint32_t *>(cm.alloc(fab_, c, sizeof(uint32_t)));
-    q.memset(cm.pick_inbox, 0xFF, k::kPickWireWords * sizeof(uint32_t));
+    q.memset(cm.pick_inbox, 0xFF, pick_words * sizeof(uint32_t));
     q.memset(cm.pick_step, 0, sizeof(int32_t));
     q.memset(cm.pick_err, 0, sizeof(uint32_t));
 
@@ -1412,9 +1413,9 @@ void Model::alloc_state_and_scratch() {
     q.memset(cm.rows_wire_err, 0, sizeof(uint32_t));
 
     // DMA split-copy prefill all-reduce (rows >= 64) + W8A8 prefill GEMM scratch
-    const size_t sp_recv_elems = k::pair_split_recv_elems(max_rows, H, nc_);
+    const size_t sp_recv_elems = k::pair_split_recv_elems(max_rows, H, nc_, c);
     cm.split_recv = static_cast<float *>(cm.alloc(fab_, c, sp_recv_elems * sizeof(float)));
-    cm.split_stage = static_cast<bf16 *>(cm.alloc(fab_, c, sp_recv_elems * sizeof(bf16)));
+    cm.split_stage = static_cast<bf16 *>(cm.alloc(fab_, c, k::pair_split_stage_elems(max_rows, H, nc_, c) * sizeof(bf16)));
     // Use a separate flag line so the index exchange cannot overtake an
     // outstanding mixer reduction on the peer.
     cm.index_flags = static_cast<uint32_t *>(cm.alloc_mail(fab_, c, k::kPairSplitFlagBytes));
@@ -1453,30 +1454,7 @@ void Model::alloc_state_and_scratch() {
   h_logits_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(max_dec_rows) * static_cast<size_t>(cfg_.vocab) * sizeof(float)));
   cands_ = std::make_unique<arch::HeadCands>(fab_, card_[0]->vocab_local, max_dec_rows);
 
-  // Link peer mailboxes across cards 0 and 1 (BF16 wire halves PCIe exchange bytes)
-  for (int c = 0; c < nc_; ++c) {
-    const int p = c ^ 1;
-    card_[c]->pick_wire = {card_[c]->pick_inbox, card_[p]->pick_inbox, card_[c]->pick_step, card_[c]->pick_err};
-    card_[c]->wire = {card_[c]->wire_inbox, card_[p]->wire_inbox, card_[c]->wire_err};
-    card_[c]->wire.bf16 = wire_bf16_;
-    card_[c]->rows_wire = {card_[c]->rows_wire_inbox, card_[p]->rows_wire_inbox, card_[c]->rows_wire_err, max_rows, H};
-    card_[c]->rows_wire.bf16 = wire_bf16_;
-    card_[c]->split.recv = card_[c]->split_recv;
-    card_[c]->split.flags = card_[c]->split_flags;
-    card_[c]->split.peer_recv = card_[p]->split_recv;
-    card_[c]->split.peer_flags = card_[p]->split_flags;
-    card_[c]->split.error = card_[c]->split_err;
-    card_[c]->split.rows_max = max_rows;
-    card_[c]->split.n_max = H;
-    card_[c]->split.bf16 = wire_bf16_;
-    card_[c]->split.stage = card_[c]->split_stage;
-    card_[c]->split.cards = nc_;
-    card_[c]->split.card = c;
-    void *peer_bufs[6] = {card_[c]->idx_topk, card_[c]->split_recv, card_[c]->y_attn, card_[c]->y_sh,
-                          card_[c]->z_out,
-                          mtp_loaded_ ? card_[c]->mtp_x : card_[c]->y_attn};
-    fab_.ready_for_peer_copies(static_cast<size_t>(c), peer_bufs);
-  }
+  link_cards(max_rows);
 
   // Prefix-cache snapshot sizing (lazy pinned host allocation on first snap_save).
   const size_t conv_bytes = static_cast<size_t>(cfg_.n_linear) * 3 * qkv_ch_l * sizeof(bf16);
@@ -1488,6 +1466,44 @@ void Model::alloc_state_and_scratch() {
     const int cap = static_cast<int>(std::floor((snap_gib_ * 1073741824.0) / total_one));
     snap_cap_ = std::clamp(cap, 0, 512);
     snaps_.resize(static_cast<size_t>(snap_cap_));
+  }
+}
+
+// Each card's wires, once every card's buffers exist: a null peer inbox would fault the device.
+void Model::link_cards(int max_rows) {
+  const int H = cfg_.hidden;
+  const bool quad = nc_ == k::kWireCardsMax;
+  k::WireQuad wq, rq;
+  for (int c = 0; c < nc_ && quad; ++c) wq.inbox[static_cast<size_t>(c)] = card_[c]->wire_inbox, rq.inbox[static_cast<size_t>(c)] = card_[c]->rows_wire_inbox;
+  for (int c = 0; c < nc_; ++c) {
+    const int p = c ^ 1;
+    auto &cm = *card_[c];
+    cm.pick_wire = {cm.pick_inbox, card_[p]->pick_inbox, cm.pick_step, cm.pick_err};
+    if (quad) cm.pick_wire.peer2_inbox = card_[c ^ 2]->pick_inbox;
+    cm.wire = {cm.wire_inbox, card_[p]->wire_inbox, cm.wire_err};
+    cm.wire.bf16 = wire_bf16_;
+    cm.rows_wire = {cm.rows_wire_inbox, card_[p]->rows_wire_inbox, cm.rows_wire_err, max_rows, H};
+    cm.rows_wire.bf16 = wire_bf16_;
+    if (quad) {
+      wq.card = rq.card = c;
+      cm.wire.quad = wq;
+      cm.rows_wire.quad = rq;
+    }
+    k::PairSplit &sp = cm.split;
+    sp.recv = cm.split_recv;
+    sp.flags = cm.split_flags;
+    sp.peer_recv = card_[p]->split_recv;
+    sp.peer_flags = card_[p]->split_flags;
+    sp.error = cm.split_err;
+    sp.rows_max = max_rows;
+    sp.n_max = H;
+    sp.bf16 = wire_bf16_;
+    sp.stage = cm.split_stage;
+    sp.cards = nc_;
+    sp.card = c;
+    for (int d = 0; d < nc_; ++d) sp.recv_of[d] = card_[d]->split_recv, sp.flags_of[d] = card_[d]->split_flags;
+    void *peer_bufs[6] = {cm.idx_topk, cm.split_recv, cm.y_attn, cm.y_sh, cm.z_out, mtp_loaded_ ? cm.mtp_x : cm.y_attn};
+    fab_.ready_for_peer_copies(static_cast<size_t>(c), peer_bufs);
   }
 }
 
@@ -1506,29 +1522,29 @@ void Model::gemm_card(int c, int rows, const bf16 *x, const k::DenseWeights &w, 
   if (c == 0) prof_rec(kProfMtpGemm, ev);  // the drafter's GEMMs: the trunk calls gemm_card_ev
 }
 
-sycl::event Model::all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]) {
-  sycl::event ev0;
-  if (rows <= 8) {
-    const int par = wire_parity_;
-    wire_parity_ ^= 1;
-    for (int c = 0; c < nc_; ++c) {
-      auto ev = k::pair_reduce(fab_.compute(static_cast<size_t>(c)), rows, n, part[c], &card_[c]->wire, par, out[c]);
-      if (c == 0) ev0 = ev;
-    }
-  } else if (rows >= k::kPairSplitMinRows) {
+sycl::event Model::all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out) {
+  if (rows >= k::kPairSplitMinRows) {
     split_seq_ = k::pair_split_next_seq(split_seq_);
-    sycl::queue *qs[2] = {&fab_.compute(0), &fab_.compute(1)};
-    const float *cpart[2] = {part[0], part[1]};
-    const k::PairSplit sp[2] = {card_[0]->split, card_[1]->split};
-    auto ev = k::pair_split_rows(qs, rows, n, cpart, out, sp, split_seq_);
-    ev0 = ev.done[0];
-  } else {
-    const int par = rows_wire_parity_;
-    rows_wire_parity_ ^= 1;
+    sycl::queue *qs[kMaxCards] = {};
+    const float *parts[kMaxCards] = {};
+    bf16 *outs[kMaxCards] = {};
+    k::PairSplit sp[kMaxCards];
     for (int c = 0; c < nc_; ++c) {
-      auto ev = k::pair_reduce_rows(fab_.compute(static_cast<size_t>(c)), rows, n, part[c], &card_[c]->rows_wire, par, out[c]);
-      if (c == 0) ev0 = ev;
+      const CardMem &cm = *card_[c];
+      qs[c] = &fab_.compute(static_cast<size_t>(c)), parts[c] = cm.*part, outs[c] = cm.*out, sp[c] = cm.split;
     }
+    return k::pair_split_rows(qs, rows, n, parts, outs, sp, split_seq_).done[0];
+  }
+  sycl::event ev0;
+  int &parity = rows <= 8 ? wire_parity_ : rows_wire_parity_;
+  const int par = parity;
+  parity ^= 1;
+  for (int c = 0; c < nc_; ++c) {
+    CardMem &cm = *card_[c];
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    const auto ev = rows <= 8 ? k::pair_reduce(q, rows, n, cm.*part, &cm.wire, par, cm.*out)
+                              : k::pair_reduce_rows(q, rows, n, cm.*part, &cm.rows_wire, par, cm.*out);
+    if (c == 0) ev0 = ev;
   }
   return ev0;
 }
@@ -1568,21 +1584,25 @@ void Model::begin_sequence(int slot) {
 void Model::exchange_index_rows(int rows, bool decode) {
   if (!decode) index_seq_ = k::pair_split_next_seq(index_seq_);
   const uint32_t seq = decode ? 1 : index_seq_;
-  void *buffers[2] = {card_[0]->idx_topk, card_[1]->idx_topk};
+  void *buffers[kMaxCards] = {};
+  uint32_t *flags[kMaxCards] = {};
+  for (int c = 0; c < nc_; ++c) buffers[c] = card_[c]->idx_topk, flags[c] = decode ? card_[c]->decode_index_flags : card_[c]->index_flags;
   const k::SplitShare sets[] = {{buffers, static_cast<size_t>(cfg_.dsa_topk) * sizeof(int32_t)}};
-  k::PairSplit sp[2] = {card_[0]->split, card_[1]->split};
-  for (int c = 0; c < 2; ++c) {
-    sp[c].flags = decode ? card_[c]->decode_index_flags : card_[c]->index_flags;
-    sp[c].peer_flags = decode ? card_[c ^ 1]->decode_index_flags : card_[c ^ 1]->index_flags;
-    k::pair_split_share(fab_.compute(c), nullptr, c, rows, sets, sp[c], seq);
+  k::PairSplit sp[kMaxCards];
+  for (int c = 0; c < nc_; ++c) {
+    sp[c] = card_[c]->split;
+    sp[c].flags = flags[c];
+    sp[c].peer_flags = flags[c ^ 1];
+    std::copy_n(flags, nc_, sp[c].flags_of);
+    k::pair_split_share(fab_.compute(static_cast<size_t>(c)), nullptr, c, rows, sets, sp[c], seq);
   }
-  for (int c = 0; c < 2; ++c) {
-    auto &q = fab_.compute(c);
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
     const auto ev = k::pair_split_wait(q, sp[c], seq);
     if (c == 0) prof_rec(kProfDsaShare, ev);
-    // Replayed graphs reuse their captured tag. Consume it before the
-    // attention output all-reduce, which gates the next peer write.
-    if (decode) q.memset(sp[c].flags + k::kPairSplitOutWord, 0, 4 * sizeof(uint32_t));
+    // Replayed graphs reuse their captured tag. Consume it (a line per source card) before the
+    // attention output all-reduce, which gates the other cards' next write.
+    if (decode) q.memset(flags[c] + k::kPairSplitOutWord, 0, (nc_ == 2 ? 4 : 4 * static_cast<size_t>(nc_)) * sizeof(uint32_t));
   }
 }
 
@@ -1704,10 +1724,10 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
       const int dsa_stride = local_q_dim + 2 * kv_dim + (bs.has_indexer ? cfg_.dsa_idx_dim : 0);
       // The indexer projections and key cache are replicated. Score each
       // prompt row once and exchange only its selected positions before the
-      // two cards consume them with their respective attention heads.
-      const bool share = bs.has_indexer && need_sparse && nc_ == 2 &&
+      // cards consume them with their respective attention heads.
+      const bool share = bs.has_indexer && need_sparse &&
                          (is_prefill ? rows >= k::kPairSplitMinRows && pos0 + rows >= 8192
-                                     : kv_int8_ && rows >= 2 && decode_grid_len >= 65536);
+                                     : kv_int8_ && rows >= nc_ && decode_grid_len >= 65536);
       const size_t ai = static_cast<size_t>(bs.attn_idx);
       const size_t slot_tok_off = static_cast<size_t>(prefill_slot) * static_cast<size_t>(cap_);
       for (int c = 0; c < nc_; ++c) {
@@ -1876,9 +1896,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
 
     // All-reduce mixer output -> y_attn, then write into wide residual R
     {
-      float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
-      bf16 *outs[kMaxCards] = {card_[0]->y_attn, card_[1]->y_attn};
-      prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
+      prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_attn));
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         const auto &lw = card_[c]->blocks[bi];
@@ -1912,9 +1930,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
           prof_rec(kProfDenseFfn, e3);
         }
       }
-      float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
-      bf16 *outs[kMaxCards] = {card_[0]->y_sh, card_[1]->y_sh};
-      prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
+      prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         const auto &lw = card_[c]->blocks[bi];
@@ -1936,11 +1952,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
           prof_rec(kProfSharedFfn, e3);
         }
       }
-      {
-        float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
-        bf16 *outs[kMaxCards] = {card_[0]->y_sh, card_[1]->y_sh};
-        prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
-      }
+      prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
 
       // Routed experts (on x_shortcut saved BEFORE mixer write!)
       for (int c = 0; c < nc_; ++c) {
@@ -1961,11 +1973,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
           prof_rec(kProfMoeW2, e6);
         }
       }
-      {
-        float *parts[kMaxCards] = {card_[0]->part_latent, card_[1]->part_latent};
-        bf16 *outs[kMaxCards] = {card_[0]->z_out, card_[1]->z_out};
-        prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, parts, outs));
-      }
+      prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, &CardMem::part_latent, &CardMem::z_out));
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         auto &cm = *card_[c];
@@ -2018,6 +2026,27 @@ void Model::run_head(int rows, int last_row_only, bool save_prefill_h, int save_
   last_pick_row_ = 0;
 }
 
+// The drafter's input on every card: mtp_x = mtp_linear . [norm_e(embedding) | norm_h(h)]. The columns are split over the
+// cards, so the first half of the cards takes the embedding, the second half h.
+void Model::mtp_fuse(int rows, const int32_t *const tok_in[kMaxCards], const bf16 *const h_in[kMaxCards]) {
+  const int H = cfg_.hidden, half = nc_ / 2, cols = H / half;
+  const float eps = static_cast<float>(cfg_.norm_eps);
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    bf16 *normed = half == 1 ? cm.x_attn : cm.x_ffn;
+    if (c < half) {
+      k::embed_gather(q, embed_host_, tok_in[c], rows, H, 1, cm.mtp_e);
+      rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, normed);
+    } else {
+      rmsnorm_bf16(q, rows, H, h_in[c], cm.mtp.norm_h, eps, normed);
+    }
+    if (half > 1) take_columns_bf16(q, rows, H, c % half * cols, cols, normed, cm.x_attn);
+    gemm_card(c, rows, cm.x_attn, cm.mtp.linear_part, cm.part_hidden);
+  }
+  prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::mtp_x));
+}
+
 void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens, bool from_last_h) {
   if (!mtp_loaded_ || rows <= 0) return;
   const int H = cfg_.hidden;
@@ -2027,30 +2056,22 @@ void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *
   const int dsa_stride = local_q_dim + 2 * kv_dim + cfg_.dsa_idx_dim;
   const size_t slot_tok_off = static_cast<size_t>(slot) * static_cast<size_t>(cap_);
 
-  // Card 0 holds mtp_linear[:, 0:H] (embedding half), Card 1 holds mtp_linear[:, H:2H] (hidden half).
   const int mp = mtp_prefill_tok_parity_;
   mtp_prefill_tok_parity_ ^= 1;
   for (auto &ev : h_mtp_tok_evs_[mp]) ev.wait();
   h_mtp_tok_evs_[mp].clear();
   std::memcpy(h_mtp_tokens_[mp], next_tokens, static_cast<size_t>(rows) * sizeof(int32_t));
+  const int32_t *tok[kMaxCards] = {};
+  const bf16 *h[kMaxCards] = {};
   for (int c = 0; c < nc_; ++c) {
-    auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
-    if (c == 0) {
-      h_mtp_tok_evs_[mp].push_back(q.memcpy(cm.d_tokens, h_mtp_tokens_[mp], static_cast<size_t>(rows) * sizeof(int32_t)));
-      k::embed_gather(q, embed_host_, cm.d_tokens, rows, H, 1, cm.mtp_e);
-      rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, cm.x_attn);
-    } else {
-      const bf16 *h_src = from_last_h ? (cm.last_h_slots + static_cast<size_t>(slot) * H) : cm.prefill_h;
-      rmsnorm_bf16(q, rows, H, h_src, cm.mtp.norm_h, eps, cm.x_attn);
-    }
-    gemm_card(c, rows, cm.x_attn, cm.mtp.linear_half, cm.part_hidden);
+    if (c < nc_ / 2)  // the cards that read the embeddings (mtp_fuse)
+      h_mtp_tok_evs_[mp].push_back(
+          fab_.compute(static_cast<size_t>(c)).memcpy(cm.d_tokens, h_mtp_tokens_[mp], static_cast<size_t>(rows) * sizeof(int32_t)));
+    tok[c] = cm.d_tokens;
+    h[c] = from_last_h ? cm.last_h_slots + static_cast<size_t>(slot) * H : cm.prefill_h;
   }
-  {
-    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
-    bf16 *outs[kMaxCards] = {card_[0]->mtp_x, card_[1]->mtp_x};
-    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
-  }
+  mtp_fuse(rows, tok, h);
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
@@ -2093,25 +2114,10 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
   const int dsa_stride = local_q_dim + 2 * kv_dim + cfg_.dsa_idx_dim;
   const int shared_inter_l = cfg_.shared_inter / nc_;
 
-  // 1. Input fusion: mtp_linear . [norm_e(e) | norm_h(h)] via TP2 col-split (card 0 = e, card 1 = h).
-  for (int c = 0; c < nc_; ++c) {
-    auto &q = fab_.compute(static_cast<size_t>(c));
-    auto &cm = *card_[c];
-    if (c == 0) {
-      k::embed_gather(q, embed_host_, tok_in[c], rows, H, 1, cm.mtp_e);
-      rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, cm.x_attn);
-    } else {
-      rmsnorm_bf16(q, rows, H, h_in[c], cm.mtp.norm_h, eps, cm.x_attn);
-    }
-    gemm_card(c, rows, cm.x_attn, cm.mtp.linear_half, cm.part_hidden);
-  }
-  {
-    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
-    bf16 *outs[kMaxCards] = {card_[0]->mtp_x, card_[1]->mtp_x};
-    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
-  }
+  // 1. Input fusion
+  mtp_fuse(rows, tok_in, h_in);
 
-  const bool share = !kv_only && kv_int8_ && rows >= 2 && nc_ == 2 && decode_grid_len >= 65536;
+  const bool share = !kv_only && kv_int8_ && rows >= nc_ && decode_grid_len >= 65536;
   // 2. DSA MQA + KV/indexer update (+ pre-attention shortcut MoE pre-norm!)
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
@@ -2178,11 +2184,7 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     gemm_card(c, rows, cm.gdp_o, mw.dsa_wo, cm.part_hidden);
   }
 
-  {
-    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
-    bf16 *outs[kMaxCards] = {card_[0]->y_attn, card_[1]->y_attn};
-    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
-  }
+  prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_attn));
 
   // 3. Residual add + Shared FFN + Shortcut Routed MoE
   for (int c = 0; c < nc_; ++c) {
@@ -2195,11 +2197,7 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     clamped_relu2_f32_to_bf16(q, static_cast<size_t>(rows) * shared_inter_l, cm.qkv_f32, cm.qkv_bf16, clamp_scale);
     gemm_card(c, rows, cm.qkv_bf16, mw.shared_w2, cm.part_hidden);
   }
-  {
-    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
-    bf16 *outs[kMaxCards] = {card_[0]->y_sh, card_[1]->y_sh};
-    prof_rec(kProfAllReduce, all_reduce(rows, H, parts, outs));
-  }
+  prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
@@ -2213,11 +2211,7 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     if (c == 0) prof_rec(kProfMtpMoe, ew1);
     if (c == 0) prof_rec(kProfMtpMoe, ew2);
   }
-  {
-    float *parts[kMaxCards] = {card_[0]->part_latent, card_[1]->part_latent};
-    bf16 *outs[kMaxCards] = {card_[0]->z_out, card_[1]->z_out};
-    prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, parts, outs));
-  }
+  prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, &CardMem::part_latent, &CardMem::z_out));
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
@@ -2293,7 +2287,7 @@ int32_t Model::prefill_pick() {
   int32_t tok = 0;
   auto &q = fab_.compute(0);
   q.memcpy(&tok, card_[0]->d_picks, sizeof(int32_t)).wait();
-  fab_.compute(1).wait();
+  for (int c = 1; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   for (int i = 0; i < 2; ++i) {
     h_prefill_tok_evs_[i].clear();
     h_mtp_tok_evs_[i].clear();
@@ -2417,7 +2411,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
 void Model::picks(int rows, int32_t *out) {
   auto &q = fab_.compute(0);
   q.memcpy(out, card_[0]->d_picks, static_cast<size_t>(rows) * sizeof(int32_t)).wait();
-  fab_.compute(1).wait();
+  for (int c = 1; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   h_meta_evs_.clear();
 }
 
@@ -2446,7 +2440,8 @@ void Model::logits(int rows, std::vector<float> &out) {
 }
 
 int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
-  const std::vector<const float *> ptrs = {card_[0]->logits_f32, card_[1]->logits_f32};
+  std::vector<const float *> ptrs;
+  for (int c = 0; c < nc_; ++c) ptrs.push_back(card_[c]->logits_f32);
   const int n = cands_->run(ptrs, rows, T, ids, vals);
   h_meta_evs_.clear();
   return n;
@@ -2718,9 +2713,9 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
         q.memcpy(cm.d_gather_rows, h_lm_gather_, static_cast<size_t>(n_segs) * sizeof(int32_t));
       }
     }
-    const bf16 *h_ptrs[kMaxCards] = {card_[0]->mtp_h_in, card_[1]->mtp_h_in};
-    const int32_t *t_ptrs[kMaxCards] = {card_[0]->d_tokens, card_[1]->d_tokens};
-    const int32_t *g_ptrs[kMaxCards] = {card_[0]->d_gather_rows, card_[1]->d_gather_rows};
+    const bf16 *h_ptrs[kMaxCards] = {};
+    const int32_t *t_ptrs[kMaxCards] = {}, *g_ptrs[kMaxCards] = {};
+    for (int c = 0; c < nc_; ++c) h_ptrs[c] = card_[c]->mtp_h_in, t_ptrs[c] = card_[c]->d_tokens, g_ptrs[c] = card_[c]->d_gather_rows;
     run_mtp_step(total_kept, /*kv_only=*/(max_depth == 0), n_segs, (total_kept == n_segs ? nullptr : g_ptrs),
                  h_ptrs, t_ptrs, 0, decode_grid_len, 0, -1, use_noise);
     if (max_depth == 0) return;
@@ -2807,7 +2802,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
 
   std::vector<int32_t> draft_grid(static_cast<size_t>(max_depth) * static_cast<size_t>(n_segs));
   fab_.compute(0).memcpy(draft_grid.data(), card_[0]->d_draft_out, draft_grid.size() * sizeof(int32_t)).wait();
-  fab_.compute(1).wait();
+  for (int c = 1; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 
   // Save last hidden state for any individual finishing segment in a mixed batch.
   bool saved_any_last_h = false;

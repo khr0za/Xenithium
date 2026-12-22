@@ -1,4 +1,4 @@
-// Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2 on 2x Arc Pro B70).
+// Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2 or 4 on Arc Pro B70).
 #pragma once
 
 #include <chrono>
@@ -17,7 +17,7 @@
 
 namespace xenithium::arch::nemochonk {
 
-inline constexpr int kMaxCards = 2;
+inline constexpr int kMaxCards = 4;  // two or four cards
 
 enum class DraftHead { shared, int8, int4 };
 
@@ -30,7 +30,7 @@ struct ModelOptions {
   bool lm_head_int8 = true;  // per-row INT8 quantization for LM head (halves LM head VRAM & BW)
   DraftHead draft_head = DraftHead::shared;  // independent draft-only output rows
   bool kv_int8 = true;       // per-token INT8 DSA KV + indexer K cache (~5.1 KiB/tok vs 10 KiB/tok BF16)
-  bool wire_bf16 = true;     // BF16 two-card all-reduce wire (halves PCIe exchange bytes)
+  bool wire_bf16 = true;     // BF16 all-reduce wire (halves PCIe exchange bytes)
   bool graphs = true;        // SYCL command_graph replay for decode/verify steps
   bool mtp = true;           // load and enable 1-layer depth-3 MTP speculative drafter if present in checkpoint
   int mtp_depth = 3;         // speculative draft depth (1..3)
@@ -126,7 +126,10 @@ class Model {
   void ensure_index_scores();
   std::pair<sycl::event, sycl::event> run_experts(int c, int rows, const uint8_t *const *w1_data, const uint8_t *const *w1_scale,
                                                   const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
-  sycl::event all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]);
+  // out = the cards' sum of part, on every card; the members name each card's buffers.
+  sycl::event all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
+  void link_cards(int max_rows);
+  void mtp_fuse(int rows, const int32_t *const tok_in[kMaxCards], const bf16 *const h_in[kMaxCards]);
   void wait_meta_evs();
 
   bool prof_ = false;

@@ -147,9 +147,9 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
     }
     return {0, 1, 2, 3, 4, 5, 6, 7};
   }
-  if (tp == 4) {  // qwen38, glm53, deepseek4, deepseek41 at TP4 (devices 0-3)
+  if (tp == 4) {  // qwen38, glm53, deepseek4, deepseek41, nemochonk at TP4 (devices 0-3)
     if (!tp4_ok) {
-      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38, glm53, deepseek4 and deepseek41)", static_cast<int>(arch.size()), arch.data(),
+      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38, glm53, deepseek4, deepseek41 and nemochonk)", static_cast<int>(arch.size()), arch.data(),
                     tp1_ok ? "one or two cards" : "two cards only");
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
@@ -161,7 +161,8 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
   }
   if (!tp1_ok) {
     if (tp != 2) {
-      std::snprintf(b, sizeof b, "--tp 1: %.*s runs on two cards only (TP2)", static_cast<int>(arch.size()), arch.data());  // (TP4: above)
+      std::snprintf(b, sizeof b, "--tp 1: %.*s runs on %s", static_cast<int>(arch.size()), arch.data(),
+                    tp4_ok ? "two or four cards" : "two cards only (TP2)");  // (TP4: above)
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 2) {

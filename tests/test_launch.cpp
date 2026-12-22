@@ -493,9 +493,9 @@ void test_catalog(const std::string &root) {
     const Spec *tp = cat.find("XEN_TP"), *cd = cat.find("XEN_CARD"), *wr = cat.find("XEN_WIRE");
     Values one = dv;
     one["XEN_TP"] = "1";
-    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 2 && unused_reason(*tp, "qwen35", dv).empty() &&
+    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 3 && unused_reason(*tp, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", dv).empty(),
-           "TP: a qwen35 choice (2 / 1), default 2, flag from the docs");
+           "TP: a qwen35 choice (2 / 4 / 1), default 2, flag from the docs");
     expect(cd && cd->def == "0" && cd->flag == "--card" && unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
            "card: default 0, flag from the docs, shown with XEN_TP=1 and 2");
     expect(wr && unused_reason(*wr, "qwen35", dv).empty() && !unused_reason(*wr, "qwen35", one).empty(), "two-card wire: hidden with TP1");

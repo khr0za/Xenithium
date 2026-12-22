@@ -372,6 +372,13 @@ void test_tp_split() {
            std::string("qwen35 on one card refuses ") + split + " and names the fix");
   }
   expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", "even"}, {"XEN_TP", "1"}}), "XEN_TP_SPLIT"), "qwen35 on one card takes even");
+  // four cards: nemochonk's, refused by the other archs of the same setting; one card: refused by nemochonk
+  expect(!finding_on(check_on("nemochonk", {{"XEN_TP", "4"}}), "XEN_TP") && !finding_on(check_on("nemochonk", {{"XEN_TP", "2"}}), "XEN_TP") &&
+             finding_on(check_on("nemochonk", {{"XEN_TP", "1"}}), "XEN_TP"),
+         "nemochonk runs on two or four cards");
+  for (const char *arch : {"qwen35", "llama", "flint"})
+    expect(finding_on(check_on(arch, {{"XEN_TP", "4"}}), "XEN_TP") && !finding_on(check_on(arch, {{"XEN_TP", "1"}}), "XEN_TP"),
+           std::string(arch) + " refuses four cards");
   const st::Report malformed35 = check_on("qwen35", {{"XEN_TP_SPLIT", "nonsense"}});
   expect(finding(malformed35, "tp-split.form") != nullptr, "qwen35 refuses a value of no form with the forms it takes");
   // the archs of that runtime without an uneven split refuse any value but even, saying what it takes

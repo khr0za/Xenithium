@@ -10,7 +10,7 @@ namespace {
 
 constexpr Choice kSlotsChoices[] = {{"1"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}, {"64"}};
 constexpr Choice kContextChoices[] = {{"8192"}, {"32768"}, {"65536"}, {"131072"}, {"262144"}, {"524288"}, {"1048576"}};
-constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kTpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kCardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b70", "Arc Pro B70 (32 cores, 32 GB)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
@@ -83,7 +83,8 @@ constexpr Setting kEntries[] = {
      .moves_memory = true, .file = FileScope::model,
      .brief = "How many cards the model runs on.\n"
          "\n"
-         "`2`  both cards; the cards exchange sums every layer\n"
+         "`2`  two cards; they exchange sums every layer\n"
+         "`4`  cards 0-3 (nemochonk only)\n"
          "`1`  one card (`XEN_CARD`); the other stays free for a second server\n"
          "\n"
          "Gives (2): + decode speed, + prompt reading speed, + KV pool.\n"
