@@ -1594,6 +1594,40 @@ void p24_pp2_share_rows() {
   check(core::pp2_share_rows({good, good}, V{6, 6}, 1).rows.empty(), "P24 no share below one row a stream");
 }
 
+// The budget of both halves goes where the tokens per ms peak, and comes back when the text or the cost changes.
+void p26_pp2_row_budget() {
+  xenithium::core::Pp2RowBudget b;
+  const double code[]{0, 0, 1.92, 2.60, 3.15, 3.56, 3.80}, prose[]{0, 0, 1.75, 2.03, 2.18, 2.24, 2.27};  // by rows a stream
+  const double cost[]{0, 0, 27, 34, 40, 50, 62};
+  auto run = [&](const double *tokens, int cycles) {
+    int w = 0;
+    for (int i = 0; i < cycles; ++i) {
+      for (int v = 2; v <= 6; ++v) b.expect(v, tokens[v]);
+      w = b.width(4, 6);
+      b.observe(w, cost[w]);
+    }
+    return w;
+  };
+  check(run(code, 31) == 4, "P26 the budget holds until its cycles are timed");
+  const int best = run(code, 400);
+  check(best == 3 || best == 4, "P26 code text stays near four rows a stream");
+  check(run(prose, 400) == 2, "P26 text with few accepted drafts gets two rows a stream");
+  check(run(code, 400) >= 3, "P26 the budget comes back with the drafts");
+
+  // One slow spell at five rows a stream does not close that budget for good.
+  xenithium::core::Pp2RowBudget late;
+  const double copy[]{0, 0, 1.93, 2.80, 3.55, 4.25, 4.90};
+  int tried = 0, w = 0;
+  for (int i = 0; i < 2000; ++i) {
+    for (int v = 2; v <= 6; ++v) late.expect(v, copy[v]);
+    w = late.width(4, 6);
+    tried += i < 500 && w == 5;
+    late.observe(w, w == 5 ? (i < 500 ? 80 : 44) : cost[w]);
+  }
+  check(tried > 0 && tried < 100 && w >= 5, "P26 an old time is measured again");
+  check(late.width(4, 3) == 3 && late.width() == 3 && late.width(4, 6) == 3, "P26 the budget follows a lower limit");
+}
+
 void p17b_pp2_two_mb_and_device_flag_handoff() {
   namespace core = xenithium::core;
 
@@ -2360,5 +2394,6 @@ int main() {
   p16b_cold_pp2_grouped_prefill(cfg);
   p17b_pp2_two_mb_and_device_flag_handoff();
   p24_pp2_share_rows();
+  p26_pp2_row_budget();
   p18a_spec_pp2_multi_root_forest();
 }

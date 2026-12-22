@@ -447,8 +447,8 @@ constexpr Setting kEntries[] = {
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash DSpark drafter: verify only the drafts worth a row, without padding every stream to the same width, and size the "
          "drafts by online NNLS cost. At one stream: the drafts that confidence keeps. With several streams: each stream gets rows by its drafts' "
-         "confidence. On PP2 x TP4 the two halves keep a fixed row count, and lookup drafts (`XEN_LOOKUP`) share the rows. `0`: equal padded rows. "
-         "`1`: on. Empty: on with more than one slot, tree drafts or `XEN_STEP_ROWS` above 32."},
+         "confidence. On PP2 x TP4 the two halves keep one row count, and lookup drafts (`XEN_LOOKUP`) share the rows. `XEN_DRAFT_DEPTHS` fixes "
+         "that count. Without it, the engine picks the count with the most expected tokens per ms. `0`: equal padded rows. `1`: on. Empty: on with more than one slot, tree drafts or `XEN_STEP_ROWS` above 32."},
     {.key = "XEN_MOE_SPEC_BUDGET", .label = "MoE-Spec per-layer expert budget (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 512, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash opt-in MoE-Spec budgeting for multi-token decode and speculative verification (`rows >= 2`). Pins row 0 experts "
