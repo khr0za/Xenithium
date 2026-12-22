@@ -77,6 +77,9 @@ int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
 
 constexpr int kPrefillHalf = 4096;
+// The card has one compute engine, and each step of a folded sum runs or polls on it. A second queue then hides none of the
+// wire, so a group runs on one queue. Set true when the wire's transfers and its waits both leave the compute engine.
+constexpr bool kWireLeavesComputeEngine = false;
 static_assert(RowGather::kRanks == k::kWireCardsMax);
 
 // Keep consecutive wire calls on opposite receive slots. An odd number
@@ -2794,7 +2797,7 @@ void Model::setup_group(const l0::Loader &loader) {
   grp->seg_host = static_cast<int32_t *>(fab_.alloc_host(seg_bytes));
   std::memset(grp->seg_host, 0, seg_bytes);
   pin_bytes += seg_bytes;
-  if (resident && nc_ == 8 && G > kPrefillHalf && grp->fold > 1 && batch_state.layout.csa_rows >= cap) {
+  if (kWireLeavesComputeEngine && resident && nc_ == 8 && G > kPrefillHalf && grp->fold > 1 && batch_state.layout.csa_rows >= cap) {
     try {
       for (int c = 0; c < nc_; ++c)
         batch_state.wire_q[c] = std::make_unique<sycl::queue>(fab_.card_context(c), fab_.device(c), Fabric::queue_props(fab_.profiling()));
