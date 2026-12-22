@@ -126,11 +126,14 @@ struct Plan {
   int token_width = n;
   bool rs = false;
   int active_tokens = 0;
+  // Row-owner mode when not 0 (pair_reduce_row_owner): each rank owns whole tokens, not columns. Equals elements().
+  size_t owner_stride = 0;
 
   // A compact tile contains just one rank's 128 columns from each stripe.
   int width() const { return rs ? token_width / 4 : token_width; }
   size_t full_offset(size_t compact, int rank) const {
     constexpr size_t tile = mail::kMailMsgWords;
+    if (owner_stride) return static_cast<size_t>(rank) * owner_stride + compact;
     return rs ? (compact / tile * 4 + rank) * tile + compact % tile : compact;
   }
   int tokens() const { return active_tokens > 0 ? active_tokens : rows * (n / token_width); }
