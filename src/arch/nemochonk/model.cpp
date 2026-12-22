@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -308,6 +309,7 @@ struct Model::CardMem {
   uint32_t *split_flags = nullptr;
   uint32_t *split_err = nullptr;
   k::PairSplit split{};
+  std::optional<sycl::queue> side;  // a prompt's split sums: the copies, beside the compute queue's kernels
   k::PfA8 pf_a8{};
 
   void *alloc(Fabric &fab, int c, size_t bytes) {
@@ -1426,6 +1428,10 @@ void Model::alloc_state_and_scratch() {
     cm.split_err = static_cast<uint32_t *>(cm.alloc(fab_, c, sizeof(uint32_t)));
     q.memset(cm.split_flags, 0, k::kPairSplitFlagBytes);
     q.memset(cm.split_err, 0, sizeof(uint32_t));
+    auto *seq_tab = static_cast<uint32_t *>(cm.alloc(fab_, c, k::kPairSplitSeqTabBytes));
+    k::pair_split_seq_tab_init(q, seq_tab);
+    cm.split.seq_tab = seq_tab;
+    cm.side.emplace(fab_.card_context(static_cast<size_t>(c)), fab_.device(static_cast<size_t>(c)), Fabric::queue_props(fab_.profiling()));
 
     const int max_k = std::max(H, cfg_.dense_inter / nc_);
     cm.pf_a8.q = static_cast<int8_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * max_k));
@@ -1522,18 +1528,31 @@ void Model::gemm_card(int c, int rows, const bf16 *x, const k::DenseWeights &w, 
   if (c == 0) prof_rec(kProfMtpGemm, ev);  // the drafter's GEMMs: the trunk calls gemm_card_ev
 }
 
+struct Model::SplitSum {
+  sycl::queue *q[kMaxCards] = {}, *side[kMaxCards] = {};
+  const float *part[kMaxCards] = {};
+  bf16 *out[kMaxCards] = {};
+  k::PairSplit sp[kMaxCards];
+  int rows = 0, n = 0;
+  uint32_t seq = 0;
+};
+
+Model::SplitSum Model::split_sum(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out) {
+  split_seq_ = k::pair_split_next_seq(split_seq_);
+  SplitSum s;
+  s.rows = rows, s.n = n, s.seq = split_seq_;
+  for (int c = 0; c < nc_; ++c) {
+    CardMem &cm = *card_[c];
+    s.q[c] = &fab_.compute(static_cast<size_t>(c)), s.side[c] = &*cm.side;
+    s.part[c] = cm.*part, s.out[c] = cm.*out, s.sp[c] = cm.split;
+  }
+  return s;
+}
+
 sycl::event Model::all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out) {
   if (rows >= k::kPairSplitMinRows) {
-    split_seq_ = k::pair_split_next_seq(split_seq_);
-    sycl::queue *qs[kMaxCards] = {};
-    const float *parts[kMaxCards] = {};
-    bf16 *outs[kMaxCards] = {};
-    k::PairSplit sp[kMaxCards];
-    for (int c = 0; c < nc_; ++c) {
-      const CardMem &cm = *card_[c];
-      qs[c] = &fab_.compute(static_cast<size_t>(c)), parts[c] = cm.*part, outs[c] = cm.*out, sp[c] = cm.split;
-    }
-    return k::pair_split_rows(qs, rows, n, parts, outs, sp, split_seq_).done[0];
+    const SplitSum s = split_sum(rows, n, part, out);
+    return k::pair_split_rows(s.q, rows, n, s.part, s.out, s.sp, s.seq).done[0];
   }
   sycl::event ev0;
   int &parity = rows <= 8 ? wire_parity_ : rows_wire_parity_;
@@ -1624,17 +1643,97 @@ std::pair<sycl::event, sycl::event> Model::run_experts(int c, int rows, const ui
     const auto e1 = moe_mxfp4_w1_act(q, rows, topk, inter, latent, clamp_scale, cm.z_in, cm.topk_ids, w1_data, w1_scale, cm.moe_h);
     return {e1, moe_mxfp4_w2_accum(q, rows, topk, inter, latent, cm.moe_h, cm.topk_ids, cm.topk_weights, w2_data, w2_scale, cm.part_latent)};
   }
-  const MoeTileScratch &ts = cm.moe_tiles;
-  const int blocks = moe_max_blocks(rows, topk, experts);
-  const auto log = [&](const sycl::event &ev) {
-    if (c == 0) prof_rec(kProfMoePack, ev);
+  pack_experts(c, rows);
+  const auto e1 = moe_w1_rows(q, moe_max_blocks(rows, topk, experts), inter, latent, clamp_scale, w1_data, w1_scale, cm.moe_tiles);
+  return {e1, sum_experts(c, rows, w2_data, w2_scale)};
+}
+
+// The prompt kernels around W1: the rows packed per expert; then W2 and the sum of a row's routes (W2's event).
+void Model::pack_experts(int c, int rows) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  auto &cm = *card_[c];
+  const auto e1 = moe_build_tiles(q, rows, cfg_.topk, cfg_.num_experts, cm.topk_ids, cm.moe_tiles);
+  const auto e2 = moe_pack_rows(q, moe_max_tiles(rows, cfg_.topk, cfg_.num_experts), cfg_.latent_dim, cm.z_in, cm.moe_tiles);
+  if (c == 0) prof_rec(kProfMoePack, e1), prof_rec(kProfMoePack, e2);
+}
+sycl::event Model::sum_experts(int c, int rows, const uint8_t *const *w2_data, const uint8_t *const *w2_scale) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  auto &cm = *card_[c];
+  const auto ev = moe_w2_rows(q, moe_max_blocks(rows, cfg_.topk, cfg_.num_experts), cfg_.topk, cfg_.moe_inter / nc_, cfg_.latent_dim,
+                              cm.topk_weights, w2_data, w2_scale, cm.moe_tiles);
+  const auto es = moe_sum_routes(q, rows, cfg_.topk, cfg_.latent_dim, cm.moe_tiles.z_exp, cm.part_latent);
+  if (c == 0) prof_rec(kProfMoePack, es);
+  return ev;
+}
+
+void Model::route_experts(int c, int rows, const LayerWeights &lw) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  auto &cm = *card_[c];
+  const auto e1 = gemm_card_ev(c, rows, cm.x_shortcut, lw.router_gate, cm.router_logits);
+  const auto e2 = gemm_card_ev(c, rows, cm.x_shortcut, lw.routed_down, cm.part_latent);
+  const auto e3 = moe_route_sigmoid(q, rows, cfg_.num_experts, cfg_.topk, static_cast<float>(cfg_.routed_scale), cm.router_logits, lw.router_bias,
+                                    cm.topk_ids, cm.topk_weights, cm.part_latent, cm.z_in, cfg_.latent_dim);
+  if (c == 0) prof_rec(kProfMoeRouter, e1), prof_rec(kProfMoeRouter, e2), prof_rec(kProfMoeRouter, e3);
+}
+
+void Model::write_mixer_read_ffn(int c, int rows, const LayerWeights &lw) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  auto &cm = *card_[c];
+  const auto e1 = wide_write(q, rows, cfg_.hidden, cfg_.num_residuals, cm.R, cm.y_attn, nullptr, lw.attn_write, lw.attn_ret, static_cast<float>(cfg_.max_forget));
+  const auto e2 = wide_read_rmsnorm(q, rows, cfg_.hidden, cfg_.num_residuals, cm.R, lw.ffn_read, lw.ffn_norm, static_cast<float>(cfg_.norm_eps), cm.x_ffn);
+  if (c == 0) prof_rec(kProfWideWrite, e1), prof_rec(kProfWideRead, e2);
+}
+
+void Model::shared_expert(int c, int rows, const LayerWeights &lw) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  auto &cm = *card_[c];
+  const auto e1 = gemm_card_ev(c, rows, cm.x_ffn, lw.shared_w1, cm.qkv_f32);
+  const auto e2 = clamped_relu2_f32_to_bf16(q, static_cast<size_t>(rows) * (cfg_.shared_inter / nc_), cm.qkv_f32, cm.qkv_bf16, static_cast<float>(cfg_.clamp_scale));
+  const auto e3 = gemm_card_ev(c, rows, cm.qkv_bf16, lw.shared_w2, cm.part_hidden);
+  if (c == 0) prof_rec(kProfSharedFfn, e1), prof_rec(kProfSharedFfn, e2), prof_rec(kProfSharedFfn, e3);
+}
+
+// An expert block of a prompt call from the mixer's partial (part_hidden) to the shared expert's sum (y_sh) and the routed
+// experts' partial (part_latent). The routed experts read x_shortcut, taken before the mixer's write, so their kernels run
+// while the two sums' copies are on the link. One lane serves both sums: a card that has every row of a sum knows the
+// others have read its part of it.
+void Model::run_moe_beside_sums(int rows, size_t block) {
+  const int H = cfg_.hidden;
+  const auto send = [&](const SplitSum &s) {
+    for (int c = 0; c < nc_; ++c) k::pair_split_send(*s.q[c], s.side[c], c, s.rows, s.n, s.part[c], s.sp[c], s.seq);
   };
-  log(moe_build_tiles(q, rows, topk, experts, cm.topk_ids, ts));
-  log(moe_pack_rows(q, moe_max_tiles(rows, topk, experts), latent, cm.z_in, ts));
-  const auto e1 = moe_w1_rows(q, blocks, inter, latent, clamp_scale, w1_data, w1_scale, ts);
-  const auto e2 = moe_w2_rows(q, blocks, topk, inter, latent, cm.topk_weights, w2_data, w2_scale, ts);
-  log(moe_sum_routes(q, rows, topk, latent, ts.z_exp, cm.part_latent));
-  return {e1, e2};
+  const auto finish = [&](const SplitSum &s) { k::pair_split_finish(s.q, s.side, s.rows, s.n, s.part, s.out, s.sp, s.seq, nullptr, k::SplitRows::deferred); };
+  const auto wait = [&](const SplitSum &s, int c) {
+    const auto ev = k::pair_split_wait(*s.q[c], s.sp[c], s.seq);
+    if (c == 0) prof_rec(kProfAllReduce, ev);
+  };
+
+  const SplitSum mixer = split_sum(rows, H, &CardMem::part_hidden, &CardMem::y_attn);
+  send(mixer);
+  for (int c = 0; c < nc_; ++c) {
+    route_experts(c, rows, card_[c]->blocks[block]);
+    pack_experts(c, rows);
+  }
+  finish(mixer);
+  for (int c = 0; c < nc_; ++c) {
+    CardMem &cm = *card_[c];
+    const LayerWeights &lw = cm.blocks[block];
+    const auto ev = moe_w1_rows(*mixer.q[c], moe_max_blocks(rows, cfg_.topk, cfg_.num_experts), cfg_.moe_inter / nc_, cfg_.latent_dim,
+                                static_cast<float>(cfg_.clamp_scale), lw.exp_w1_data_ptrs, lw.exp_w1_scale_ptrs, cm.moe_tiles);
+    if (c == 0) prof_rec(kProfMoeW1, ev);
+    wait(mixer, c);
+    write_mixer_read_ffn(c, rows, lw);
+    shared_expert(c, rows, lw);
+  }
+  const SplitSum shared = split_sum(rows, H, &CardMem::part_hidden, &CardMem::y_sh);
+  send(shared);
+  for (int c = 0; c < nc_; ++c) {
+    const LayerWeights &lw = card_[c]->blocks[block];
+    const auto ev = sum_experts(c, rows, lw.exp_w2_data_ptrs, lw.exp_w2_scale_ptrs);
+    if (c == 0) prof_rec(kProfMoeW2, ev);
+  }
+  finish(shared);
+  for (int c = 0; c < nc_; ++c) wait(shared, c);
 }
 
 void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
@@ -1644,12 +1743,10 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
   const float eps = static_cast<float>(cfg_.norm_eps);
   const float max_forget = static_cast<float>(cfg_.max_forget);
   const float clamp_scale = static_cast<float>(cfg_.clamp_scale);
-  const float routed_scale = static_cast<float>(cfg_.routed_scale);
   const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
   const int qkv_ch_l = local_gdp_heads * (cfg_.gdp_qk_dim * (1 + cfg_.gdp_householder) + cfg_.gdp_v_dim * cfg_.gdp_householder);
   const int local_q_heads = cfg_.q_heads / nc_;
   const int dense_inter_l = cfg_.dense_inter / nc_;
-  const int shared_inter_l = cfg_.shared_inter / nc_;
 
   // Check if any row exceeds dsa_topk (need sparse indexer scoring)
   const bool need_sparse = is_prefill ? (pos0 + rows > cfg_.dsa_topk) : (decode_grid_len > 0);
@@ -1894,28 +1991,24 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
       }
     }
 
-    // All-reduce mixer output -> y_attn, then write into wide residual R
-    {
+    const bool beside = is_prefill && bs.has_ffn && bs.is_moe && rows >= k::kPairSplitSendMinRows;
+    if (beside) {
+      run_moe_beside_sums(rows, bi);
+    } else {
+      // All-reduce mixer output -> y_attn, then write into wide residual R
       prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_attn));
-      for (int c = 0; c < nc_; ++c) {
-        auto &q = fab_.compute(static_cast<size_t>(c));
-        const auto &lw = card_[c]->blocks[bi];
-        auto ew = wide_write(q, rows, H, S, card_[c]->R, card_[c]->y_attn, nullptr, lw.attn_write, lw.attn_ret, max_forget);
-        if (c == 0) prof_rec(kProfWideWrite, ew);
+      if (!bs.has_ffn) {
+        for (int c = 0; c < nc_; ++c) {
+          const auto &lw = card_[c]->blocks[bi];
+          auto ew = wide_write(fab_.compute(static_cast<size_t>(c)), rows, H, S, card_[c]->R, card_[c]->y_attn, nullptr, lw.attn_write, lw.attn_ret, max_forget);
+          if (c == 0) prof_rec(kProfWideWrite, ew);
+        }
+        continue;
       }
+      for (int c = 0; c < nc_; ++c) write_mixer_read_ffn(c, rows, card_[c]->blocks[bi]);
     }
 
-    // Step C: Optional FFN (Dense or Latent Shortcut MoE)
-    if (!bs.has_ffn) continue;
-
-    for (int c = 0; c < nc_; ++c) {
-      auto &q = fab_.compute(static_cast<size_t>(c));
-      auto &cm = *card_[c];
-      const auto &lw = cm.blocks[bi];
-      auto e = wide_read_rmsnorm(q, rows, H, S, cm.R, lw.ffn_read, lw.ffn_norm, eps, cm.x_ffn);
-      if (c == 0) prof_rec(kProfWideRead, e);
-    }
-
+    // Step C: FFN (Dense or Latent Shortcut MoE)
     if (!bs.is_moe) {
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
@@ -1938,39 +2031,15 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
         if (c == 0) prof_rec(kProfWideWrite, ew);
       }
     } else {
-      // Shared expert (on x_ffn)
-      for (int c = 0; c < nc_; ++c) {
-        auto &q = fab_.compute(static_cast<size_t>(c));
-        auto &cm = *card_[c];
-        const auto &lw = cm.blocks[bi];
-        auto e1 = gemm_card_ev(c, rows, cm.x_ffn, lw.shared_w1, cm.qkv_f32);
-        auto e2 = clamped_relu2_f32_to_bf16(q, static_cast<size_t>(rows) * shared_inter_l, cm.qkv_f32, cm.qkv_bf16, clamp_scale);
-        auto e3 = gemm_card_ev(c, rows, cm.qkv_bf16, lw.shared_w2, cm.part_hidden);
-        if (c == 0) {
-          prof_rec(kProfSharedFfn, e1);
-          prof_rec(kProfSharedFfn, e2);
-          prof_rec(kProfSharedFfn, e3);
-        }
-      }
-      prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
-
-      // Routed experts (on x_shortcut saved BEFORE mixer write!)
-      for (int c = 0; c < nc_; ++c) {
-        auto &q = fab_.compute(static_cast<size_t>(c));
-        auto &cm = *card_[c];
-        const auto &lw = cm.blocks[bi];
-        auto e1 = gemm_card_ev(c, rows, cm.x_shortcut, lw.router_gate, cm.router_logits);
-        auto e3 = gemm_card_ev(c, rows, cm.x_shortcut, lw.routed_down, cm.part_latent);
-        auto e2 = moe_route_sigmoid(q, rows, cfg_.num_experts, cfg_.topk, routed_scale,
-                                    cm.router_logits, lw.router_bias, cm.topk_ids, cm.topk_weights,
-                                    cm.part_latent, cm.z_in, cfg_.latent_dim);
-        const auto [e5, e6] = run_experts(c, rows, lw.exp_w1_data_ptrs, lw.exp_w1_scale_ptrs, lw.exp_w2_data_ptrs, lw.exp_w2_scale_ptrs);
-        if (c == 0) {
-          prof_rec(kProfMoeRouter, e1);
-          prof_rec(kProfMoeRouter, e3);
-          prof_rec(kProfMoeRouter, e2);
-          prof_rec(kProfMoeW1, e5);
-          prof_rec(kProfMoeW2, e6);
+      if (!beside) {
+        // Shared expert (on x_ffn), then the routed experts (on x_shortcut saved BEFORE mixer write!)
+        for (int c = 0; c < nc_; ++c) shared_expert(c, rows, card_[c]->blocks[bi]);
+        prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
+        for (int c = 0; c < nc_; ++c) {
+          const auto &lw = card_[c]->blocks[bi];
+          route_experts(c, rows, lw);
+          const auto [e1, e2] = run_experts(c, rows, lw.exp_w1_data_ptrs, lw.exp_w1_scale_ptrs, lw.exp_w2_data_ptrs, lw.exp_w2_scale_ptrs);
+          if (c == 0) prof_rec(kProfMoeW1, e1), prof_rec(kProfMoeW2, e2);
         }
       }
       prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, &CardMem::part_latent, &CardMem::z_out));
