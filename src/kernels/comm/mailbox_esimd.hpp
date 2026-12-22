@@ -286,8 +286,9 @@ struct QuadTile {
   size_t partial(int src) const { return at - owner() * kMailMsgWords + src * kMailMsgWords; }
 };
 
-template <bool B16_IN, int N>
-inline esimd::simd<float, N> take_stripe(esimd::simd<float, N> v, QuadPeers p, QuadTile tile, uint64_t wait_cycles,
+// Tile::partial(src): the word of the partial of rank src in the owner's inbox.
+template <bool B16_IN, int N, typename Tile>
+inline esimd::simd<float, N> take_stripe(esimd::simd<float, N> v, QuadPeers p, Tile tile, uint64_t wait_cycles,
                                         uint32_t *error, uint32_t zero) SYCL_ESIMD_FUNCTION {
   using bf16 = sycl::ext::oneapi::bfloat16;
   // Issue all three local reads before testing any of them. A missing

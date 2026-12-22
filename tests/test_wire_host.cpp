@@ -1441,7 +1441,9 @@ bool p14e_prefill_ring_and_fused_mhc() {
             } else {
               uint32_t packed = static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16);
               if (packed == k::kPairMailEmpty) packed = mail::kNanPairWord;
-              inbox[ag_base + own + e / 2] = packed;
+              uint32_t &word = inbox[ag_base + plan.gather_slot(at, sender) + e / 2];
+              if (word != k::kPairMailEmpty) return false;
+              word = packed;
             }
           }
         }
@@ -1451,11 +1453,12 @@ bool p14e_prefill_ring_and_fused_mhc() {
     for (int row = 0; row < ntok; ++row) {
       for (int lid = 0; lid < wg; ++lid) {
         const size_t full = static_cast<size_t>(row) * H + static_cast<size_t>(lid) * N;
+        const size_t slot = ag_base + plan.gather_slot((static_cast<size_t>(row) * stripes + lid / 4) * N, lid & 3);
         if ((lid & 3) != my_rank) {
           for (int w = 0; w < N / 2; ++w) {
-            const uint32_t packed = inbox[ag_base + full + w];
+            const uint32_t packed = inbox[slot + w];
             if (packed == k::kPairMailEmpty) return false;
-            inbox[ag_base + full + w] = k::kPairMailEmpty;
+            inbox[slot + w] = k::kPairMailEmpty;
             block_fuse[full + 2 * w] = static_cast<uint16_t>(packed & 0xffffu);
             block_fuse[full + 2 * w + 1] = static_cast<uint16_t>(packed >> 16);
           }
