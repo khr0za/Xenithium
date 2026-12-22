@@ -21,7 +21,7 @@ class NemoChonkBackend final : public serve::Backend {
  public:
   NemoChonkBackend(const serve::Options &o, const model::ModelConfig &cfg)
       : loader_(l0::Loader::open()),
-        ranks_(serve::cards_for(loader_, o.tp == 1 ? 2 : o.tp, o.card, "nemochonk", false, false)),
+        ranks_(serve::cards_for(loader_, o.tp, o.card, "nemochonk", false, false)),
         fab_(loader_, ranks_, util::env_flag("XEN_DEC_PROFILE")),  // event times cost host time: only for a profile
         model_(loader_, fab_, cfg.dir(), make_opts(o)),
         adapter_(model_) {
@@ -68,7 +68,6 @@ class NemoChonkBackend final : public serve::Backend {
     mo.prefill_chunk = o.prefill_chunk > 0 ? std::clamp(o.prefill_chunk, 16, 1024) : 512;
     mo.threads = o.threads > 0 ? o.threads : 16;
     mo.dense_int8 = (o.gdn_w4 != "bf16");
-    mo.lm_head_int8 = (o.lm_head != "bf16");
     if (o.draft_head == "int4") mo.draft_head = DraftHead::int4;
     if (o.draft_head == "int8") mo.draft_head = DraftHead::int8;
     mo.kv_int8 = (o.kv != "bf16");

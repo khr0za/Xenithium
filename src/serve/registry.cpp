@@ -20,18 +20,12 @@ namespace xenithium::serve {
 const std::vector<BackendEntry> &backend_registry() {
   static const std::vector<BackendEntry> entries = {
       arch::qwen38::serve_entry(),
-<<<<<<< HEAD
       arch::qwen35::serve_entry(),  // also the llama, flint and muse_glimmer archs
       arch::glm53::serve_entry(),
       arch::deepseek4::serve_entry(),
       arch::deepseek41::serve_entry(),
       arch::inkling2::serve_entry(),
-||||||| parent of 06718cc2 (nemochonk: integrate TP2 inference, prefix reuse and native MTP)
-      arch::qwen35::serve_entry(),  // also the llama and flint archs
-=======
-      arch::qwen35::serve_entry(),  // also the llama and flint archs
       arch::nemochonk::serve_entry(),
->>>>>>> 06718cc2 (nemochonk: integrate TP2 inference, prefix reuse and native MTP)
   };
   return entries;
 }

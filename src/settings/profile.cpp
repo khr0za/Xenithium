@@ -9,7 +9,7 @@ namespace xenithium::settings {
 
 bool applies(const Setting &s, const Profile &p) {
   if (p.arch.empty()) return true;
-  if (std::ranges::find(p.reads, s.id()) != p.reads.end()) return true;
+  if (std::ranges::find(p.reads, s.id()) != p.reads.end()) return true;  // listed by name: whatever the setting needs
   if (s.needs.has(Capability::arch_listed)) return false;
   for (int c = 0; c < kCapabilityCount; ++c)
     if (const auto cap = static_cast<Capability>(c); s.needs.has(cap) && !p.has.has(cap)) return false;
