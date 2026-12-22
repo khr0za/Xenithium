@@ -103,6 +103,53 @@ inline Pp2RowShare pp2_share_rows(const std::vector<std::vector<double>> &gain, 
   return s;
 }
 
+// The rows a stream of a PP2 half gets on average (Pp2DecodePipeline::pp2_auto_rows): the most expected tokens per ms.
+// Both halves take the same budget. A cycle runs one half on Stage 0 beside the other half on Stage 1 and lasts as long
+// as the slower stage, so a half that drops rows alone gives its tokens away and saves no time.
+class Pp2RowBudget {
+ public:
+  static constexpr int kMin = 2, kMax = 16, kHold = 32;  // kHold: the timed cycles at one budget before the next move
+  // The next half's rows a stream: `start` until the first move, at most hi.
+  int width(int start, int hi) {
+    if (w_ == 0) w_ = start;
+    hi_ = std::clamp(hi, kMin, kMax);
+    return std::clamp(w_, kMin, hi_);
+  }
+  // The tokens a stream of this half is expected to gain at w rows a stream.
+  void expect(int w, double tokens) { tok_[w] = tok_[w] > 0 ? tok_[w] + 0.05 * (tokens - tok_[w]) : tokens; }
+  // A cycle with both halves at w rows a stream. True when the budget moves, by one row a stream.
+  bool observe(int w, double ms) {
+    if (++n_[w] <= kHold) {
+      ms_[w] += (ms - ms_[w]) / n_[w];
+    } else {  // the cards slow down as they warm up: every budget's time moves with this one's
+      const double f = 1 + 0.05 * (ms / ms_[w] - 1);
+      for (double &v : ms_) v *= f;
+    }
+    if (w != w_ || ++since_ < kHold) return false;
+    int to = w;
+    double top = tok_[w] / ms_[w];
+    const double now = top;
+    for (const int v : {w - 1, w + 1}) {
+      if (v < kMin || v > hi_ || tok_[v] <= 0) continue;
+      // Not timed yet: the live runs' cost, 1.8 rows' worth of time a stream beside its rows. A near tie is tried once.
+      const double rate = tok_[v] / (n_[v] > 0 ? ms_[v] : ms_[w] * (1.8 + v) / (1.8 + w)) * (n_[v] > 0 ? 0.98 : 1.03);
+      if (rate > now && (to == w || rate > top)) to = v, top = rate;
+    }
+    if (to == w) return false;
+    w_ = to;
+    since_ = 0;
+    return true;
+  }
+  double tokens(int w) const { return tok_[w]; }
+  double ms(int w) const { return ms_[w]; }
+  int width() const { return w_; }
+
+ private:
+  int w_ = 0, hi_ = kMax, since_ = 0;
+  int n_[kMax + 1] = {};
+  double tok_[kMax + 1] = {}, ms_[kMax + 1] = {};
+};
+
 class StepModel {
  public:
   virtual ~StepModel() = default;

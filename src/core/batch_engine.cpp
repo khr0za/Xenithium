@@ -3197,11 +3197,14 @@ void BatchEngine::loop() {
   // SAM's drafts in a half of unequal segments: a copied chain may run past the drafter's depth (lookup_deep).
   const bool pp2_sam = pp2_het && cfg_.lookup > 0;
   const int pp2_sam_rows = cfg_.lookup_deep ? std::min(Event::kMaxTokens, kDepthMax + 1) : pp2_deep;
+  const bool pp2_auto = pp2_het && pp2_pipe->pp2_auto_rows();
+  Pp2RowBudget pp2_rows;
   struct Pp2Mb {
     bool active = false;
     bool spec = false;
     int lane = 0;
     int width = 1;  // rows of each segment, 0 = segments of unequal rows
+    int budget = 0;  // then the rows a stream on average
     int total_b = 0;
     std::vector<uint64_t> req_ids;
     std::vector<int> slots;
@@ -3319,9 +3322,23 @@ void BatchEngine::loop() {
           before = e;
         }
       }
-      auto share = pp2_share_rows(gain, cap, M * seg_lim);
+      int budget = seg_lim;
+      if (pp2_auto) {
+        const int hi = std::min({pp2_deep, pp2_mb_cap / M, Pp2RowBudget::kMax});
+        for (int w = Pp2RowBudget::kMin; w <= hi; ++w) {
+          const auto s = pp2_share_rows(gain, cap, M * w);
+          if (s.rows.empty()) break;
+          double tokens = M;
+          for (size_t k = 0; k < gain.size(); ++k)
+            tokens = std::accumulate(gain[k].begin(), gain[k].begin() + (s.valid[k] - 1), tokens);
+          pp2_rows.expect(w, tokens / M);
+        }
+        budget = pp2_rows.width(seg_lim, hi);
+      }
+      auto share = pp2_share_rows(gain, cap, M * budget);
       if (!share.rows.empty()) {
         mb.width = 0;
+        mb.budget = budget;
         mb.rv = std::move(share.valid);
         rows = std::move(share.rows);
       }
@@ -4791,6 +4808,12 @@ void BatchEngine::loop() {
               if (!inflight.spec || !m_.step_recorded())  // a bare step does not reset the flag
                 pp2_observe({static_cast<int>(dec.size()), static_cast<int>(next_mb.slots.size()), static_cast<int>(next_mb.toks.size()),
                              static_cast<int>(inflight.slots.size()), static_cast<int>(inflight.toks.size())});
+            }
+            if (pp2_auto && next_mb.budget > 0 && next_mb.budget == inflight.budget && !m_.step_recorded() &&
+                pp2_rows.observe(next_mb.budget, ms) && pp2_trace) {
+              const int was = next_mb.budget, now = pp2_rows.width();
+              std::fprintf(stderr, "engine: PP2 rows a stream %d -> %d: expected tokens %.2f -> %.2f, cycle_ms=%.2f at %d\n", was, now,
+                           pp2_rows.tokens(was), pp2_rows.tokens(now), pp2_rows.ms(was), was);
             }
             step_ms_.push_back(ms);
             step_add.observe(ms * 1e-3);
