@@ -30,6 +30,8 @@ log-prob below -16.
       65 GB, which leaves almost no room. Use a job with a higher limit, or use the engine's BF16 run as the reference.
 - [ ] `xenithium-probe` is built. Its command `muse-logits` writes the engine's logits, `[chunks][255][202048]` in fp32. The
       command passed a syntax check only: **it has not run on a card.** The engine rounds each logit to BF16.
+- [ ] The kernel tests pass on a card, in this order: `xenithium-test-w8g32`, `xenithium-test-gqa-muse`, then the older
+      `xenithium-test-gqa`, `xenithium-test-gqa128`, `xenithium-test-gqa-flint` and `xenithium-test-dflash`. The build log shows no spill.
 - [ ] Two free cards on one socket. Select them with `ZE_AFFINITY_MASK`, for example `0,1`.
 
 ## 1. Make the token sets
@@ -85,7 +87,17 @@ done
 
 - [ ] All four pass. The limit 0.002 is a choice, one tenth of the final limit: both sides round to BF16, so the result
       is not zero. If a set fails, stop and find the engine error. When only `long` fails, look at the sliding window.
-- [ ] The decode path agrees too: repeat with `--rows 1`, `--rows 4` and `--rows 16` on `code` with one chunk.
+- [ ] The decode path agrees with the prefill path, on one chunk:
+
+```bash
+$PY scripts/muse_kld.py tokens --model $REF --text $OUT/code.txt --chunks 1 --out $OUT/code1.tok
+for r in 0 1 4 16; do
+  xenithium-probe muse-logits --model $REF --tokens $OUT/code1.tok --out $OUT/code1.r$r.f32 --dense-bytes 2 --kv-bytes 2 --rows $r
+done
+for r in 1 4 16; do
+  $PY scripts/muse_kld.py score --tokens $OUT/code1.tok --ref $OUT/code1.r0.f32 --test $OUT/code1.r$r.f32 --max-kld 0.002
+done
+```
 
 ## 4. W8 g32 against the reference
 
