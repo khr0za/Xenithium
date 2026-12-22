@@ -64,9 +64,7 @@ inline void replay(bool pending, auto submit_prefix, auto finish, auto submit_re
 }
 
 inline constexpr int max_rows = 64, width = 6144, outputs = 25600;
-inline constexpr int quad = 4, tile = 16;
-inline constexpr int shard_cols = outputs / quad;
-inline constexpr int shard_begin(int rank) { return rank % quad * shard_cols; }
+inline constexpr int tile = 16;
 
 // Dense packing interleaves the 16 output lanes of each pair of input codes.
 inline constexpr int pair_offset(int n, int col, int k) {

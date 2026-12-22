@@ -39,66 +39,11 @@ int gate_items(int H) {
 namespace eg = arch::deepseek41::engram;
 constexpr size_t kKvCount = eg::max_rows * eg::outputs;
 
-// 64-byte cache-line-isolated host flags in HostUncached USM (16 uint32_t = 64 B per line):
-//   lines 0..7   (words   0..127): Layer 1 quad rank arrival flags
-//   lines 8..15  (words 128..255): Layer 1 per-rank peer arrival bitmasks
-//   line 16      (word  256)     : Layer 14 CPU -> GPU ready state (1 = DMA dst, 2 = host fallback)
-//   line 17      (word  272)     : Layer 14 GPU -> CPU wait timeout flag
-constexpr int kReadyRankStride = 16;
-constexpr int kReadyMaskBase = 128;
-constexpr int kReadyL14 = 256;
-constexpr int kReadyL14Err = 272;
-constexpr int kReadyWords = 288;
+// Host flags in HostUncached USM, one 64-byte cache line (16 words) each.
+constexpr int kReadyL14 = 0;      // Layer 14 CPU -> GPU ready state (1 = DMA dst, 2 = host fallback)
+constexpr int kReadyL14Err = 16;  // Layer 14 GPU -> CPU wait timeout flag
+constexpr int kReadyWords = 32;
 
-// A quad writes four disjoint output slices to one pinned HostUncached allocation. No
-// peer stores or reduction. Keep all 384 DPAS calls in the dense KS=1 order.
-template <int M>
-class EngramShard;
-template <int M>
-sycl::event project_shard(sycl::queue &q, int rows, int rank, const engram_bf16 *x, DenseWeights w, float *out,
-                          const float *shared = nullptr, const uint32_t *mask = nullptr) {
-  const int tiles = (shared ? eg::outputs : eg::shard_cols) / eg::tile;
-  const int first = shared ? 0 : eg::shard_begin(rank);
-  const auto *codes = static_cast<const int8_t *>(w.w);
-  const float *scale = w.scale;
-  return q.parallel_for<EngramShard<M>>(sycl::range<1>(((rows + M - 1) / M) * tiles), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
-    constexpr auto uc64 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
-                                            esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<64>};
-    const int row = (static_cast<int>(id[0]) / tiles) * M;
-    const int col = first + static_cast<int>(id[0]) % tiles * eg::tile;
-    // On a missing or late peer, compute its columns locally. No launch
-    // waits indefinitely for a peer that failed before queue submission.
-    if (shared && (esimd::block_load<uint32_t, 16>(mask, uc64)[0] & (1u << (col / eg::shard_cols)))) {
-#pragma unroll
-      for (int r = 0; r < M; ++r) {
-        const int i = (row + r) * eg::outputs + col;
-        if (row + r < rows)
-          esimd::block_store<float, 16>(out + i, esimd::block_load<float, 16>(shared + i, uc64));
-      }
-      return;
-    }
-    esimd::simd<float, M * 16> acc(0.f);
-    for (int k = 0; k < eg::width; k += 16) {
-      esimd::simd<engram_bf16, M * 16> a;
-#pragma unroll
-      for (int r = 0; r < M; ++r)
-        a.template select<16, 1>(r * 16) = esimd::block_load<engram_bf16, 16>(x + (row + r) * eg::width + k);
-      const esimd::simd<float, 256> f = esimd::block_load<int8_t, 256>(codes + eg::pair_offset(eg::outputs, col, k));
-      acc = esimd::xmx::dpas<8, M, float, float, engram_bf16, engram_bf16>(acc, esimd::simd<engram_bf16, 256>(f), a);
-    }
-    const auto sv = esimd::block_load<float, 16>(scale + col);
-#pragma unroll
-    for (int r = 0; r < M; ++r)
-      if (row + r < rows) {
-        const auto val = acc.template select<16, 1>(r * 16).read() * sv;
-        if (!shared) esimd::block_store<float, 16>(out + (row + r) * eg::outputs + col, val, uc64);
-        else esimd::block_store<float, 16>(out + (row + r) * eg::outputs + col, val);
-      }
-    if (!shared) esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-  });
-}
-
-class EngramQuadSyncK;
 class EngramCpuWaitK;
 
 struct CardCopy {
@@ -111,7 +56,6 @@ struct Staging final : eg::Buffers {
   l0::Context ctx;
   std::vector<CardCopy> cards;
   const void *pin = nullptr;
-  float *quad_kv[2]{};
   uint32_t *ready;
   bool bound = false;
   std::exception_ptr failure;
@@ -127,7 +71,6 @@ struct Staging final : eg::Buffers {
       card.dma = {};  // settle even a partially submitted batch before freeing either endpoint
       ctx.free(card.dst);
     }
-    for (auto *p : quad_kv) ctx.free(p);
     ctx.free(kv_node1);
     ctx.free(kv);
     ctx.free(ready);
@@ -190,11 +133,13 @@ struct Staging final : eg::Buffers {
   }
 };
 
-// Only the model's [2][max_rows][6144] pinned step is eligible. Grouped prefill
-// can gather many chunks on another thread into a different allocation.
+// Layer 14's projection from the CPU (XEN_ENGRAM_CPU_ASYNC). Null: the caller runs dense_gemm on this card. Only the
+// model's [2][max_rows][6144] pinned step is eligible. Grouped prefill can gather many chunks on another thread into a
+// different allocation. Layer 1 only registers its card: dense_gemm reads the weights once for up to 64 rows, so a
+// split over four cards (one read per 8 rows, then a round trip through host memory) saves no reads from 9 rows.
 const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeights w, EngramScratch sc, EngramEvents &ev) {
   const auto step = eg::current.lock();
-  if (!step || step->generation != eg::generation || step->rows != rows) return nullptr;
+  if (!step || !step->cpu || step->generation != eg::generation || step->rows != rows) return nullptr;
   const auto ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
   const auto dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
   void *base = nullptr;
@@ -208,53 +153,13 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
   if (b.ctx.handle() != ctx || (b.pin && b.pin != base)) return nullptr;
 
   // submit_step visits cards in fabric order, including during graph capture.
-  // Each group of four gets a separate allocation in the shared L0 context.
   int rank = 0;
   while (rank < static_cast<int>(b.cards.size()) && b.cards[rank].dev != dev) ++rank;
   if (rank == static_cast<int>(b.cards.size())) {
     if (!first || b.bound || rank >= 8) return nullptr;
     b.cards.push_back({dev, {}, nullptr});
   }
-  uint32_t *ready = b.ready;
-  if (first) {
-    // At R=1, restore 1-launch local dense_gemm on Layer 1 (after registering dev in b.cards
-    // so Layer 14 CPU async still sees all ranks).
-    if (rows == 1) return nullptr;
-    if (b.bound && b.cards.size() < 4) return nullptr;
-    auto &out = b.quad_kv[rank / 4];
-    if (!out) {
-      out = static_cast<float *>(b.ctx.alloc(kKvCount * sizeof(float), l0::MemKind::HostUncached));
-      if (out && step->numa_dup) {
-        const int target_node = (rank >= 4 && step->numa_node1 >= 0) ? step->numa_node1 : step->numa_node0;
-        (void)eg::bind_numa_node(out, kKvCount * sizeof(float), target_node, MPOL_MF_MOVE);
-      }
-    }
-    ev.up = q.memcpy(sc.emb, emb, rows * eg::width * sizeof(*emb));
-    if (rows <= 4) project_shard<4>(q, rows, rank, sc.emb, w, out);
-    else project_shard<8>(q, rows, rank, sc.emb, w, out);
-    uint32_t *mask = ready + kReadyMaskBase + rank * kReadyRankStride;
-    const int quad_base = (rank / 4) * 4;
-    q.parallel_for<EngramQuadSyncK>(sycl::nd_range<1>(1, 1), [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
-      constexpr auto uc64 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
-                                              esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<64>};
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-      esimd::block_store<uint32_t, 16>(ready + rank * kReadyRankStride, esimd::simd<uint32_t, 16>(1u), uc64);
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-      uint32_t arrived = 0u;
-      for (int poll = 0; poll < 128 && arrived != 15u; ++poll) {
-        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          if (esimd::block_load<uint32_t, 16>(ready + (quad_base + j) * kReadyRankStride, uc64)[0] != 0u)
-            arrived |= 1u << j;
-      }
-      esimd::block_store<uint32_t, 16>(mask, esimd::simd<uint32_t, 16>(arrived), uc64);
-      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-    });
-    ev.kv = rows <= 4 ? project_shard<4>(q, rows, rank, sc.emb, w, sc.kv, out, mask)
-                      : project_shard<8>(q, rows, rank, sc.emb, w, sc.kv, out, mask);
-    return sc.kv;
-  }
+  if (first) return nullptr;
 
   if (!b.bound) {
     if (rank != 0) return nullptr;
@@ -272,8 +177,8 @@ const float *step_kv(sycl::queue &q, int rows, const engram_bf16 *emb, DenseWeig
   const float *dst = b.cards[rank].dst;
   const float *host = (b.kv_node1 && rank >= 4) ? b.kv_node1 : b.kv;
   float *kv = sc.kv;
-  uint32_t *flag = ready + kReadyL14;
-  uint32_t *err = ready + kReadyL14Err;
+  uint32_t *flag = b.ready + kReadyL14;
+  uint32_t *err = b.ready + kReadyL14Err;
   const uint64_t wait_cycles = step_wait_ticks();
   const int total = rows * eg::outputs;
   constexpr int kWaitItems = 16, kV = 64;
