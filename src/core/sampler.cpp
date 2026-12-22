@@ -57,7 +57,7 @@ void select_top(const float *x, int64_t vocab, size_t n, Keep keep, std::vector<
 
 }  // namespace
 
-Sampler::Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt) : p_(p) {
+Sampler::Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt, bool couple_filtered) : p_(p), couple_filtered_(couple_filtered) {
   if (p.has_seed) key_ = static_cast<uint64_t>(p.seed);
   else key_ = std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32);
   if (p_.repetition_penalty != 1.0f)
@@ -339,7 +339,7 @@ double Sampler::uniform() const {
 }
 
 bool Sampler::coupled() const {
-  return p_.temperature > 0.0f && ((p_.top_k > 0 && p_.top_k <= kMaxCandidates) || p_.min_p > 0.0f || p_.top_p < 1.0f);
+  return p_.temperature > 0.0f && ((p_.top_k > 0 && p_.top_k <= kMaxCandidates) || (couple_filtered_ && (p_.min_p > 0.0f || p_.top_p < 1.0f)));
 }
 
 Sampler::DraftNoise Sampler::draft_noise() const {

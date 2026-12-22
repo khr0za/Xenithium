@@ -32,6 +32,7 @@ class StepModelAdapter final : public core::StepModel {
     m_.draft_sampling(slot, key, pos, inv_t);
   }
 
+  bool couples_filtered() const override { return true; }  // its recommended sampling is min_p alone
   int draft_depth(int sequences) const override {
     if (!m_.has_mtp() || sequences <= 0) return 0;
     const int max_per_seq = m_.max_verify_rows() / sequences - 1;

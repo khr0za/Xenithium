@@ -13,8 +13,8 @@
 // (probability p(draft), the most a deterministic draft can get, and the output follows p). So a seeded request writes
 // the same text whatever the draft depth its step gave it (alone, or one of 8 streams).
 //
-// Coupled drafting: a filtered sampled request (temperature > 0 with top_k in [1, kMaxCandidates], min_p > 0, or
-// top_p < 1) draws by Gumbel-max instead, argmax over its kept set of log w + util::gumbel(key, position, token), and
+// Coupled drafting: a sampled request with top_k in [1, kMaxCandidates] (and, for a model that asks for it, one with
+// min_p > 0 or top_p < 1 alone) draws by Gumbel-max instead, argmax over its kept set of log w + util::gumbel(key, position, token), and
 // hands the same (key, position, 1 / T) to the drafter (draft_noise), which picks argmax of logit / T + the same noise:
 // its draft is then the target's token whenever the two distributions put their noise-perturbed maxima on the same
 // token (the acceptance rises from p(argmax q) toward sum min(p, q)). Still a function of (seed, position) only.
@@ -40,7 +40,8 @@ class Sampler {
   static constexpr int kMaxCandidates = 256;  // top_k up to this reads the row once (candidates)
 
   // prompt: for the repetition penalty (prompt tokens count as seen).
-  Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt);
+  // couple_filtered: a request with min_p or top_p and no top_k is coupled too (StepModel::couples_filtered).
+  Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt, bool couple_filtered = false);
 
   // Picks the next token from one row of logits (`vocab` floats). Fills `lp` (when not
   // null) with the raw logprob of the picked token and the `top_n` best alternatives.
@@ -139,6 +140,7 @@ class Sampler {
   double uniform() const;
 
   SamplingParams p_;
+  bool couple_filtered_ = false;
   uint64_t key_ = 0;    // the seed, or a random one
   uint64_t n_out_ = 0;  // tokens emitted so far (accept): the position of the next draw
   std::unordered_map<int32_t, int32_t> out_counts_;  // output tokens

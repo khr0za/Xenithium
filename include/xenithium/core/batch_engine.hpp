@@ -335,6 +335,8 @@ class StepModel {
   // A sampled request's drafter noise for its next drafts (Sampler::draft_noise; inv_t 0 = argmax drafts),
   // set before first_drafts / accept on every drafting request. A model without coupled drafting ignores it.
   virtual void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) { (void)slot, (void)key, (void)pos, (void)inv_t; }
+  // Whether requests with min_p or top_p and no top_k are coupled as well (Sampler): it changes what a seed writes.
+  virtual bool couples_filtered() const { return false; }
   virtual void verify(const std::vector<SpecSeg> &segs) { (void)segs; }
   virtual std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) { return std::vector<std::vector<int32_t>>(a.size()); }
   // A prefill call in parts: prefill_begin as prefill (n <= prefill_chunk), then
