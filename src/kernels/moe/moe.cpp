@@ -453,6 +453,9 @@ sycl::event moe_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const float
     } else pair_reduce(q, rows, n, input, &wire, parity, out);
     return mhc_post_pre(q, s, rows, res, out, w, sc, norm_w, x, mix, prev).done;
   }
+  // From 12 rows the TP4 sum takes the attention sum's copy path. The MoE inboxes have their own receive buffers there.
+  if (quad && rows >= hop3::kQuadCeMinRows && quad_ce_ready(q, wire.quad))
+    return pair_reduce_mhc_post_pre(q, rows, n, part, wire, parity, out, s, res, w, sc, norm_w, x, mix, prev);
   const hop3::MhcPostPreArgs a{s, res, w, sc, norm_w, x, mix, prev};
   if (oct)
     return plan.format == hop3::Format::i8 ? moe_mhc::finish<true, true>(q, plan, wire, input, out, a, fn)
@@ -2735,6 +2738,14 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
       if (sc.defer_oct_reduce) return ev;
       return pair_reduce(q, rows, s.hidden, sc_dma.acc, &pw, parity, out);
     }
+  }
+  // The copy path sends 0.56 of the butterfly's bytes and makes the same two additions.
+  if (quad.on() && quad.cards == kWireCardsMax && sc.acc && s.hidden == 5120 && rows >= hop3::kQuadCeMinRows &&
+      rows <= moe_mhc::kDecodeRows && quad_ce_ready(q, quad)) {
+    combine<kM, CombineSum::fp32>(q, s, rows, sc, MoeWire{}, 0, out, direct);
+    PairWire pw;
+    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.quad = quad;
+    return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);
   }
   if (wire->quad.on()) return combine_quad<kM>(q, s, rows, sc, *wire, parity & 1, out, direct);
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out, direct);

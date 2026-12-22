@@ -225,6 +225,9 @@ sycl::event pair_reduce_row_owner_mhc(sycl::queue &q, int rows, int n, const flo
 // context, an inbox set of that context that has no prewarm uses the shader path. False: this set has no
 // copy-engine path inside the socket.
 bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad);
+// True: a four-card sum of 12..64 rows on this inbox set takes the copy path (own receive buffers, no inbox slot). The
+// answer is the same on every card of the set, also while q records a graph.
+bool quad_ce_ready(sycl::queue &q, const WireQuad &quad);
 // The exchange pair_reduce runs on a wire (row_sum.hpp).
 inline SumWire sum_wire(const PairWire *w) {
   if (!w) return SumWire::none;
