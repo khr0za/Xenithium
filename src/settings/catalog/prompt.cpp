@@ -29,14 +29,14 @@ constexpr Setting kEntries[] = {
      .value_hint = "N", .moves_memory = true,
      .brief = "How many prompt tokens are processed in one go.\n"
          "\n"
-         "`0`  the model's default: qwen38 4,096, qwen35 2,048, nemochonk 512 (at most 1,024)\n"
+         "`0`  the model's default: qwen38 and nemochonk 4,096, qwen35 2,048\n"
          "\n"
          "Gives (bigger): + prompt reading speed on long prompts.\n"
          "Takes (bigger): - VRAM for the prompt buffers.\n"
          "KV context (qwen35): the buffers come out of the auto KV pool: against 2,048, a chunk of 4,096 holds a few percent fewer tokens, 8,192 "
          "about a tenth fewer, 16,384 over a quarter fewer.",
-     .docs = "How many prompt tokens are processed in one go.<br><br>`0`  the model's default: qwen38 4,096, qwen35 / llama / flint "
-        "2,048<br><br>Gives (bigger): + prompt reading speed on long prompts.<br>Takes (bigger): - VRAM for the prompt buffers.<br>KV context "
+     .docs = "How many prompt tokens are processed in one go.<br><br>`0`  the model's default: qwen38 / nemochonk 4,096, qwen35 / llama / "
+        "flint 2,048<br><br>Gives (bigger): + prompt reading speed on long prompts.<br>Takes (bigger): - VRAM for the prompt buffers.<br>KV context "
         "(qwen35): the buffers come out of the auto KV pool: against 2,048, a chunk of 4,096 holds a few percent fewer tokens, 8,192 about a "
         "tenth fewer, 16,384 over a quarter fewer."},
     {.key = "XEN_PREFILL_STALL_MS", .flag = "--prefill-stall-ms", .label = "Prefill stall budget", .group = Group::prompt, .kind = Kind::real,
