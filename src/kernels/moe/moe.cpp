@@ -4045,12 +4045,16 @@ inline void wide_gu_store(const WideArgs &a, simd<float, PR * R> sums, const siz
     esimd::slm_block_store<float, R>(tab + static_cast<uint32_t>((lid * PR + m) * R * sizeof(float)), sums.template select<R, 1>(m * R).read());
   esimd::barrier();
   if constexpr (FUSE_SWIGLU) {
-    if (lid < 2) {
-      const int proj_base = lid * a.S;
-      const int dst_col = lid * a.inter_c + col_off;
+    // Items 2 m and 2 m + 1 reduce gate and up of row m, so that the group
+    // does not wait for two items to reduce all rows. Fewer than PR splits
+    // (2 S items) leave all rows to the first two items.
+    const bool spread = a.S >= PR;
 #pragma unroll
-      for (int m = 0; m < PR; ++m) {
-        if (p0 + m >= n) break;
+    for (int m = 0; m < PR; ++m) {
+      const int proj = spread ? lid - 2 * m : lid;
+      if (p0 + m < n && (proj == 0 || proj == 1)) {
+        const int proj_base = proj * a.S;
+        const int dst_col = proj * a.inter_c + col_off;
         simd<float, R> red(0.f);
         for (int p = 0; p < a.S; ++p)
           red += esimd::slm_block_load<float, R>(tab + static_cast<uint32_t>(((proj_base + p) * PR + m) * R * sizeof(float)));
