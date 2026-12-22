@@ -1,11 +1,13 @@
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2).
 #include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/arch/nemochonk/prefill_kernels.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -27,8 +29,9 @@ namespace xenithium::arch::nemochonk {
 
 namespace k = kernels;
 using Clock = std::chrono::steady_clock;
+constexpr int kDecodeMoeRows = 8;  // more rows run the experts grouped (prefill_kernels.hpp)
 constexpr int kIdxRows = 128;  // maximum query rows per index selection
-constexpr int kIdxScoreBatch = 16;  // bounds idx_scores scratch to 64 MiB even at 1M context!
+constexpr int kIdxScoreBatch = 16;  // the scores of 16 rows at the full context: 64 MiB at 1M, within L2 at 128K
 
 namespace {
 
@@ -272,11 +275,14 @@ struct Model::CardMem {
   SelectionRow *idx_work = nullptr;
   MqaRow *mqa_work = nullptr;
   float *idx_scores = nullptr;     // [kIdxScoreBatch, cap], re-tiled for shorter contexts
+  bf16 *idx_q_pack = nullptr;      // [kIdxRows, 512], the prompt score's queries
+  float *gdp_coef = nullptr;       // [max_rows, 24 / cards, 8]
+  AttnRowsScratch attn_rows;
   int32_t *idx_topk = nullptr;     // [max_rows, topk]
   float *router_logits = nullptr;  // [max_rows, 512]
   int32_t *topk_ids = nullptr;     // [max_rows, topk]
   float *topk_weights = nullptr;   // [max_rows, topk]
-  bf16 *moe_h = nullptr;           // [max_rows, topk, inter_local]
+  bf16 *moe_h = nullptr;           // [kDecodeMoeRows, topk, inter_local]
   MoeTileScratch moe_tiles{};      // grouped-expert prefill scratch (< 8 MiB)
 
   // Head & greedy pick
@@ -409,6 +415,7 @@ enum ProfCat {
   kProfDenseFfn,
   kProfSharedFfn,
   kProfMoeRouter,
+  kProfMoePack,
   kProfMoeW1,
   kProfMoeW2,
   kProfMoeUp,
@@ -423,7 +430,7 @@ enum ProfCat {
 constexpr const char *kProfNames[kProfCount] = {
     "embed",      "wide_read", "wide_write", "gdp_gemm",   "gdp_conv",   "gdp_rec",
     "gdp_norm",   "dsa_gemm",  "dsa_prep",   "dsa_score",  "dsa_select", "dsa_share",
-    "dsa_attn",   "dense_ffn",  "shared_ffn", "moe_router",
+    "dsa_attn",   "dense_ffn",  "shared_ffn", "moe_router", "moe_pack",
     "moe_w1",     "moe_w2",    "moe_up",     "all_reduce", "lm_head",
     "mtp_gemm",   "mtp_attn",   "mtp_moe",    "mtp_pick"};
 }  // namespace
@@ -442,8 +449,9 @@ void Model::prof_flush(const char *tag, int rows, int64_t pos, Clock::time_point
   const double wall = ms_since();
   for (auto &[stage, ev] : prof_log_.launches) {
     const int b = stage == Stage::conv      ? kProfGdpConv
-                  : stage == Stage::experts ? kProfMoeW2
+                  : stage == Stage::recurrence ? kProfGdpRec
                   : stage == Stage::score   ? kProfDsaScore
+                  : stage == Stage::attention ? kProfDsaAttn
                                             : kProfDsaSelect;
     prof_evs_.emplace_back(b, std::move(ev));
   }
@@ -1349,20 +1357,32 @@ void Model::alloc_state_and_scratch() {
     cm.idx_k_bf16 = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.dsa_idx_dim * sizeof(bf16)));
     cm.idx_w_f32 = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * 16 * sizeof(float)));
     cm.idx_work = static_cast<SelectionRow *>(cm.alloc(fab_, c, kIdxRows * sizeof(SelectionRow)));
+    cm.gdp_coef = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * local_gdp_heads * 8 * sizeof(float)));
+    if (kv_int8_) {
+      cm.idx_q_pack = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kIdxRows) * 512 * sizeof(bf16)));
+      cm.attn_rows = {.q = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kAttnBatch) * 4096 * sizeof(bf16))),
+                      .s = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(kAttnBatch) * 8 * 2048 * sizeof(float))),
+                      .max = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(kAttnBatch) * 64 * 8 * sizeof(float))),
+                      .sum = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(kAttnBatch) * 8 * 8 * sizeof(float)))};
+    }
     if (kv_int8_ && cap_ > cfg_.dsa_topk && cfg_.dsa_topk == 2048)
       cm.mqa_work = static_cast<MqaRow *>(cm.alloc(fab_, c, kMqaBatch * cfg_.dsa_topk * sizeof(MqaRow)));
     cm.idx_topk = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.dsa_topk * sizeof(int32_t)));
     cm.router_logits = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.num_experts * sizeof(float)));
     cm.topk_ids = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.topk * sizeof(int32_t)));
     cm.topk_weights = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.topk * sizeof(float)));
-    cm.moe_h = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.topk * moe_inter_l * sizeof(bf16)));
+    cm.moe_h = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kDecodeMoeRows) * cfg_.topk * moe_inter_l * sizeof(bf16)));
     {
-      const size_t max_tiles = static_cast<size_t>(max_rows) * cfg_.topk;
-      cm.moe_tiles.num_tiles = static_cast<int32_t *>(cm.alloc(fab_, c, sizeof(int32_t)));
+      const size_t max_tiles = static_cast<size_t>(moe_max_tiles(max_rows, cfg_.topk, cfg_.num_experts));
+      const size_t max_blocks = static_cast<size_t>(moe_max_blocks(max_rows, cfg_.topk, cfg_.num_experts));
+      cm.moe_tiles.num_tiles = static_cast<int32_t *>(cm.alloc(fab_, c, 2 * sizeof(int32_t)));
       cm.moe_tiles.tile_exp = static_cast<int32_t *>(cm.alloc(fab_, c, max_tiles * sizeof(int32_t)));
       cm.moe_tiles.tile_cnt = static_cast<int32_t *>(cm.alloc(fab_, c, max_tiles * sizeof(int32_t)));
       cm.moe_tiles.tile_r = static_cast<int32_t *>(cm.alloc(fab_, c, max_tiles * 8 * sizeof(int32_t)));
       cm.moe_tiles.tile_k = static_cast<int32_t *>(cm.alloc(fab_, c, max_tiles * 8 * sizeof(int32_t)));
+      cm.moe_tiles.blocks = static_cast<int32_t *>(cm.alloc(fab_, c, max_blocks * 4 * sizeof(int32_t)));
+      cm.moe_tiles.z_pack = static_cast<bf16 *>(cm.alloc(fab_, c, max_tiles * 8 * cfg_.latent_dim * sizeof(bf16)));
+      cm.moe_tiles.h_pack = static_cast<bf16 *>(cm.alloc(fab_, c, max_tiles * 8 * moe_inter_l * sizeof(bf16)));
       cm.moe_tiles.z_exp = static_cast<float *>(
           cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.topk * cfg_.latent_dim * sizeof(float)));
     }
@@ -1566,6 +1586,37 @@ void Model::exchange_index_rows(int rows, bool decode) {
   }
 }
 
+// The index's score rows, from the first context past dsa_topk on. Not while a command_graph records.
+void Model::ensure_index_scores() {
+  if (card_[0]->idx_scores) return;
+  for (int c = 0; c < nc_; ++c)
+    card_[c]->idx_scores = static_cast<float *>(card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
+}
+
+// The routed experts of card c's rows (cm.z_in, topk_ids, topk_weights) into cm.part_latent: W1's event, the last one's.
+std::pair<sycl::event, sycl::event> Model::run_experts(int c, int rows, const uint8_t *const *w1_data, const uint8_t *const *w1_scale,
+                                                       const uint8_t *const *w2_data, const uint8_t *const *w2_scale) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  auto &cm = *card_[c];
+  const int inter = cfg_.moe_inter / nc_, latent = cfg_.latent_dim, topk = cfg_.topk, experts = cfg_.num_experts;
+  const float clamp_scale = static_cast<float>(cfg_.clamp_scale);
+  if (rows <= kDecodeMoeRows) {
+    const auto e1 = moe_mxfp4_w1_act(q, rows, topk, inter, latent, clamp_scale, cm.z_in, cm.topk_ids, w1_data, w1_scale, cm.moe_h);
+    return {e1, moe_mxfp4_w2_accum(q, rows, topk, inter, latent, cm.moe_h, cm.topk_ids, cm.topk_weights, w2_data, w2_scale, cm.part_latent)};
+  }
+  const MoeTileScratch &ts = cm.moe_tiles;
+  const int blocks = moe_max_blocks(rows, topk, experts);
+  const auto log = [&](const sycl::event &ev) {
+    if (c == 0) prof_rec(kProfMoePack, ev);
+  };
+  log(moe_build_tiles(q, rows, topk, experts, cm.topk_ids, ts));
+  log(moe_pack_rows(q, moe_max_tiles(rows, topk, experts), latent, cm.z_in, ts));
+  const auto e1 = moe_w1_rows(q, blocks, inter, latent, clamp_scale, w1_data, w1_scale, ts);
+  const auto e2 = moe_w2_rows(q, blocks, topk, inter, latent, cm.topk_weights, w2_data, w2_scale, ts);
+  log(moe_sum_routes(q, rows, topk, latent, ts.z_exp, cm.part_latent));
+  return {e1, e2};
+}
+
 void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
                        int64_t decode_grid_len, int verify_n_segs, int verify_seg_rows) {
   const int H = cfg_.hidden;
@@ -1579,17 +1630,10 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
   const int local_q_heads = cfg_.q_heads / nc_;
   const int dense_inter_l = cfg_.dense_inter / nc_;
   const int shared_inter_l = cfg_.shared_inter / nc_;
-  const int moe_inter_l = cfg_.moe_inter / nc_;
 
   // Check if any row exceeds dsa_topk (need sparse indexer scoring)
   const bool need_sparse = is_prefill ? (pos0 + rows > cfg_.dsa_topk) : (decode_grid_len > 0);
-  if (need_sparse && !card_[0]->idx_scores) {
-    // Bounded to kIdxScoreBatch (16) rows = 64 MiB even at 1M context!
-    for (int c = 0; c < nc_; ++c) {
-      card_[c]->idx_scores = static_cast<float *>(
-          card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
-    }
-  }
+  if (need_sparse) ensure_index_scores();
 
   for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
     const BlockSpec &bs = cfg_.blocks[bi];
@@ -1626,7 +1670,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                           static_cast<size_t>(prefill_slot) * local_gdp_heads * cfg_.gdp_v_dim * cfg_.gdp_qk_dim;
           ec = gdp_conv1d_silu_prefill(q, rows, qkv_ch_l, qkv_gate_stride, cm.qkv_f32, lw.gdp_conv_w, conv_st, cm.qkv_bf16);
           er = gdp_recurrence_prefill(q, rows, local_gdp_heads, cfg_.gdp_qk_dim, cfg_.gdp_v_dim, cfg_.gdp_householder,
-                                      cm.qkv_bf16, cm.decay_beta_f32, lw.gdp_a_log, lw.gdp_dt_bias, ssm_st, cm.gdp_o);
+                                      cm.qkv_bf16, cm.decay_beta_f32, lw.gdp_a_log, lw.gdp_dt_bias, ssm_st, cm.gdp_o, cm.gdp_coef);
         } else if (verify_n_segs > 0) {
           const size_t li = static_cast<size_t>(bs.linear_idx);
           ec = gdp_conv1d_silu_verify(q, verify_n_segs, verify_seg_rows, qkv_ch_l, qkv_gate_stride, cm.d_seg_slots,
@@ -1729,7 +1773,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
               // Reuse the full score buffer for short prompts. Each call writes
               // br * (pos0 + r0 + br) scores, bounded by kIdxScoreBatch * cap_.
               const int group_rows = static_cast<int>(std::min<int64_t>(
-                  kIdxRows, static_cast<int64_t>(kIdxScoreBatch) * cap_ / (pos0 + rows)));
+                  kIdxRows, static_cast<int64_t>(kIdxScoreBatch) * cap_ / ((pos0 + rows + 15) / 16 * 16)));
               const auto [lo, hi] = share ? k::pair_split_owner_rows(cm.split, c, rows) : k::RowRange{0, rows};
               for (int r0 = lo; r0 < hi; r0 += group_rows) {
                 const int br = std::min(group_rows, hi - r0);
@@ -1741,7 +1785,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                       cm.idx_w_f32 + static_cast<size_t>(r0) * 16, 16,
                       cm.dsa_idx_k_cache_i8[ai] + slot_tok_off * cfg_.dsa_idx_dim,
                       cm.dsa_idx_k_scale[ai] + slot_tok_off, cm.idx_scores,
-                      cm.idx_topk + static_cast<size_t>(r0) * cfg_.dsa_topk, cm.idx_work);
+                      cm.idx_topk + static_cast<size_t>(r0) * cfg_.dsa_topk, cm.idx_work, cap_, cm.idx_q_pack);
                 } else {
                   ei7 = dsa_indexer_topk(
                       q, br, cfg_.dsa_idx_heads, cfg_.dsa_idx_dim, cfg_.dsa_topk, pos0 + r0,
@@ -1806,7 +1850,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                                     cm.dsa_k_cache_i8[ai] + slot_tok_off * cfg_.head_dim,
                                     cm.dsa_k_scale[ai] + slot_tok_off,
                                     cm.dsa_v_cache_i8[ai] + slot_tok_off * cfg_.head_dim,
-                                    cm.dsa_v_scale[ai] + slot_tok_off, topk_ptr, cfg_.dsa_topk, cm.gdp_o);
+                                    cm.dsa_v_scale[ai] + slot_tok_off, topk_ptr, cfg_.dsa_topk, cm.gdp_o, &cm.attn_rows);
           } else {
             ea = dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
                                    cm.qkv_f32, dsa_stride, cm.dsa_k_cache_i8[ai], cm.dsa_k_scale[ai],
@@ -1908,16 +1952,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
         auto e2 = moe_route_sigmoid(q, rows, cfg_.num_experts, cfg_.topk, routed_scale,
                                     cm.router_logits, lw.router_bias, cm.topk_ids, cm.topk_weights,
                                     cm.part_latent, cm.z_in, cfg_.latent_dim);
-        const MoeTileScratch *ts = (rows > 8) ? &cm.moe_tiles : nullptr;
-        if (ts) {
-          auto et = moe_build_tiles(q, rows, cfg_.topk, cfg_.num_experts, cm.topk_ids, *ts);
-          if (c == 0) prof_rec(kProfMoeRouter, et);
-        }
-        auto e5 = moe_mxfp4_w1_act(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim, clamp_scale,
-                                   cm.z_in, cm.topk_ids, lw.exp_w1_data_ptrs, lw.exp_w1_scale_ptrs, cm.moe_h, ts, cfg_.num_experts);
-        auto e6 = moe_mxfp4_w2_accum(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim,
-                                     cm.moe_h, cm.topk_ids, cm.topk_weights, lw.exp_w2_data_ptrs, lw.exp_w2_scale_ptrs,
-                                     cm.part_latent, ts, cfg_.num_experts);
+        const auto [e5, e6] = run_experts(c, rows, lw.exp_w1_data_ptrs, lw.exp_w1_scale_ptrs, lw.exp_w2_data_ptrs, lw.exp_w2_scale_ptrs);
         if (c == 0) {
           prof_rec(kProfMoeRouter, e1);
           prof_rec(kProfMoeRouter, e3);
@@ -2057,7 +2092,6 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
   const int kv_dim = cfg_.kv_heads * cfg_.head_dim;
   const int dsa_stride = local_q_dim + 2 * kv_dim + cfg_.dsa_idx_dim;
   const int shared_inter_l = cfg_.shared_inter / nc_;
-  const int moe_inter_l = cfg_.moe_inter / nc_;
 
   // 1. Input fusion: mtp_linear . [norm_e(e) | norm_h(h)] via TP2 col-split (card 0 = e, card 1 = h).
   for (int c = 0; c < nc_; ++c) {
@@ -2175,14 +2209,8 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     moe_route_sigmoid(q, rows, cfg_.num_experts, cfg_.topk, routed_scale,
                       cm.router_logits, mw.router_bias, cm.topk_ids, cm.topk_weights,
                       cm.part_latent, cm.z_in, cfg_.latent_dim);
-    const MoeTileScratch *ts = (rows > 8) ? &cm.moe_tiles : nullptr;
-    if (ts) moe_build_tiles(q, rows, cfg_.topk, cfg_.num_experts, cm.topk_ids, *ts);
-    const auto ew1 = moe_mxfp4_w1_act(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim, clamp_scale,
-                     cm.z_in, cm.topk_ids, mw.exp_w1_data_ptrs, mw.exp_w1_scale_ptrs, cm.moe_h, ts, cfg_.num_experts);
+    const auto [ew1, ew2] = run_experts(c, rows, mw.exp_w1_data_ptrs, mw.exp_w1_scale_ptrs, mw.exp_w2_data_ptrs, mw.exp_w2_scale_ptrs);
     if (c == 0) prof_rec(kProfMtpMoe, ew1);
-    const auto ew2 = moe_mxfp4_w2_accum(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim,
-                       cm.moe_h, cm.topk_ids, cm.topk_weights, mw.exp_w2_data_ptrs, mw.exp_w2_scale_ptrs,
-                       cm.part_latent, ts, cfg_.num_experts);
     if (c == 0) prof_rec(kProfMtpMoe, ew2);
   }
   {
@@ -2316,13 +2344,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
       decode_grid_len = std::min<int64_t>(cap_, decode_grid_len * 2);
       ++sparse_bucket;
     }
-    if (!card_[0]->idx_scores) {
-      // Allocate outside command_graph recording!
-      for (int c = 0; c < nc_; ++c) {
-        card_[c]->idx_scores = static_cast<float *>(
-            card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
-      }
-    }
+    ensure_index_scores();
   }
 
   // Fast path: SYCL command_graph replay for BOTH short context (bucket 0) and sparse long context up to 1M!
@@ -2445,12 +2467,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
 
   auto calc_grid_len = [&](int64_t pos_val) -> int64_t {
     if (pos_val + 1 <= cfg_.dsa_topk) return 0;
-    if (!card_[0]->idx_scores) {
-      for (int c = 0; c < nc_; ++c) {
-        card_[c]->idx_scores = static_cast<float *>(
-            card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
-      }
-    }
+    ensure_index_scores();
     return std::min<int64_t>(cap_, pos_val + 1);
   };
 
@@ -2543,12 +2560,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
       decode_grid_len = std::min<int64_t>(cap_, decode_grid_len * 2);
       ++sparse_bucket;
     }
-    if (!card_[0]->idx_scores) {
-      for (int c = 0; c < nc_; ++c) {
-        card_[c]->idx_scores = static_cast<float *>(
-            card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
-      }
-    }
+    ensure_index_scores();
   }
 
   if (use_graphs_ && total_rows <= kMaxVerifyRows) {
@@ -2677,12 +2689,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
       decode_grid_len = std::min<int64_t>(cap_, decode_grid_len * 2);
       ++sparse_bucket;
     }
-    if (!card_[0]->idx_scores) {
-      for (int c = 0; c < nc_; ++c) {
-        card_[c]->idx_scores = static_cast<float *>(
-            card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
-      }
-    }
+    ensure_index_scores();
   }
 
   const bool use_noise = (noise_any_ && max_depth > 0);
