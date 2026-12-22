@@ -4275,9 +4275,9 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
   // Ranked steps (33 to 64 rows) spread their picks over more experts, so
   // most experts serve one or two rows. They use the same sparse decode.
   constexpr bool sparse = FUSE_SWIGLU && iqk::kStreamIq<DEC>;
-  // IQ2_XS and IQ2_S take the pair loads of iq_sparse_gate at one row, too.
+  // The IQ2 gates take the pair loads of iq_sparse_gate at one row, too.
   // The one-row branch below waits for DRAM at each block of each column.
-  constexpr bool pair_gate = GU && FUSE_SWIGLU && iqk::kDotGateRows<DEC> > 0;
+  constexpr bool pair_gate = GU && FUSE_SWIGLU && iqk::kGroupedGateRows<DEC> > 0;
   constexpr int R_ONE = GU ? 8 : (NB == 2 ? 4 : 2);
   constexpr int LK = iqk::iq_grouped_lookup_mode<DEC, GU>(), SG = 2;
   constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
@@ -4479,7 +4479,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                 const int gu_col = PAIRED ? tg * 32 + slot / 10 % 2 * 16 : tg * 16;
                 const auto wp = iqk::iq_tile<DEC>(blob, gu_col, a.row_bytes, s_idx * NB, a.packed);
                 simd<float, MR * 16> sums;
-                if constexpr (FUSE_SWIGLU && MR <= iqk::kDotGateRows<DEC>) {
+                if constexpr (FUSE_SWIGLU && MR <= iqk::kGroupedGateRows<DEC>) {
                   static_assert(NB == 2);
                   sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
                 } else {

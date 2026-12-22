@@ -1543,6 +1543,11 @@ inline simd<int32_t, 64> mx_panel_weights(simd<uint32_t, 32> raw) SYCL_ESIMD_FUN
 template <typename DEC>
 constexpr int kDotGateRows = kStreamIq<DEC> || DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s ? 4 : 0;
 
+// The same limit in the grouped 9- to 64-row kernels, where IQ2_XXS also
+// reads the K512 pairs of a one-row pass this way.
+template <typename DEC>
+constexpr int kGroupedGateRows = DEC::kType == IqType::iq2_xxs ? 1 : kDotGateRows<DEC>;
+
 // The gate split is always two adjacent 256-weight blocks. Its start
 // and stride are dword-aligned even for 98- and 110-byte formats. Load
 // one pair per output column and feed all rows from the same decode, with
@@ -1553,7 +1558,7 @@ template <typename DEC, int LK, int SG, int MR, typename Pq>
 inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &ctx, const Pq &pq,
                                            const size_t (&src)[MR], int s, float zero) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
-  static_assert(MR <= kDotGateRows<DEC> && DEC::BX % 2 == 0);
+  static_assert(MR <= kGroupedGateRows<DEC> && DEC::BX % 2 == 0);
   simd<int32_t, MR * 128> aq;
   simd<float, MR * 16> ad;
 #pragma unroll
