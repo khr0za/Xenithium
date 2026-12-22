@@ -580,9 +580,9 @@ struct Server::Impl final : core::EventSink {
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
-    // special in Qwen4's vocabulary; Inkling 2's reply parts (Inkling2Parser splits reasoning from content on them)
+    // special in Qwen4's vocabulary; Inkling 2's and Muse Glimmer's reply parts (their parsers split reasoning from content on them)
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
-                          "<|end_message|>"})
+                          "<|end_message|>", "<|start|>", "<|message|>", "<|eom|>"})
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
