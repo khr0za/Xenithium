@@ -3407,6 +3407,9 @@ inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, 
 #pragma clang fp reassociate(off)
   static_assert(Global || DEC::kType == IqType::iq3_s || DEC::kType == IqType::q3_k,
                 "Wide K32 gathers require a compact down format");
+  constexpr bool kHeld = DEC::kType == IqType::q3_k && (NB == 2 || NB == 3);  // the two compact shapes
+  iqk::Q3kDownRows<kHeld ? NB : 2> held;
+  if constexpr (kHeld) held.load(rows);
   simd<float, MR * 8> pair(0.f), quad(0.f), half(0.f), sum(0.f);
 #pragma nounroll
   for (int i = 0; i < 8; ++i) {
@@ -3418,7 +3421,8 @@ inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, 
       if (j < 0 || j >= count) continue;
       simd<int32_t, 64> w;
       simd<float, DEC::NS> sc;
-      iqk::iq_down_k32<DEC, LK, SG>(rows, stride, b, g, j, ctx, w, sc);
+      if constexpr (kHeld) held.group(b, j, w, sc);
+      else iqk::iq_down_k32<DEC, LK, SG>(rows, stride, b, g, j, ctx, w, sc);
       down_k32_dot<DEC, NB, MR, Codes, Scales, Global>(w, sc, group, zero, sum, pq, entries);
     }
     if (!(i & 1)) pair = sum;
@@ -3431,7 +3435,20 @@ inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, 
   return half + sum;
 }
 
-// For 9/18-block MX shards combine the last one/two K32 groups from
+// One K32 group g after the last full super-block, a lane per column.
+template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global>
+inline void down_mx_tail_dot(simd<uint32_t, 32> raw, simd<uint32_t, 8> e, int g, float zero, simd<float, MR * 64> &acc,
+                             const Pq &pq, const size_t *entries) SYCL_ESIMD_FUNCTION {
+  simd<float, MR * 8> sum;
+#pragma unroll
+  for (int m = 0; m < MR; ++m) sum.template select<8, 1>(m * 8) = acc.template select<8, 8>(m * 64 + g);
+  down_k32_dot<DEC, NB, MR, Codes, Scales, Global>(iqk::mx_panel_weights(raw), iqk::mx_half_scales(e), (NB - 1) * 8 + g, zero, sum, pq,
+                                                   entries);
+#pragma unroll
+  for (int m = 0; m < MR; ++m) acc.template select<8, 8>(m * 64 + g) = sum.template select<8, 1>(m * 8);
+}
+
+// For native 9/18-block MX rows combine the last one/two K32 groups from
 // eight columns into one/two full vectors. Only read live codes and
 // exponents. The preceding full super-blocks retain their block loads.
 template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global = false>
@@ -3439,37 +3456,79 @@ inline void down_mx_tail(iqk::IqTile wp, uint32_t stride, float zero, simd<float
                           const Pq &pq = {}, const size_t *entries = nullptr) SYCL_ESIMD_FUNCTION {
   static_assert(NB == 2 || NB == 3);
   constexpr int sb = NB - 1;
-  iqk::MxPanel panel{};
-  if (wp.packed) panel = iqk::mx_panel(wp, stride, sb);
 #pragma unroll
   for (int g = 0; g < NB - 1; ++g) {
     simd<uint32_t, 32> raw;
-    simd<uint32_t, 8> e;
-    if (wp.packed) {
-      const simd<uint32_t, 8> index(panel.first + g, panel.width);
-      e = iqk::mx_scales<8>(panel, index);
-      const simd<uint32_t, 32> lane(0, 1);
-      const simd<uint32_t, 32> off = ((panel.first + g) + (lane >> 2) * panel.width) * 16u + (lane & 3u) * 4u;
-      raw = esimd::gather<uint32_t, 32>(reinterpret_cast<const uint32_t *>(panel.codes), off);
+    const uint8_t *p = wp.p + 136 * sb + g * 17;
+    simd<uint32_t, 8> e = esimd::gather<uint8_t, 8>(p, simd<uint32_t, 8>(0, stride));
+    const simd<uint32_t, 32> lane(0, 1);
+    const simd<uint32_t, 32> off = (lane >> 4) * stride + (lane & 15u);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      raw.template bit_cast_view<uint8_t>().template select<32, 1>(32 * j) =
+          esimd::gather<uint8_t, 32>(p + 1 + 2 * j * stride, off);
+    down_mx_tail_dot<DEC, NB, MR, Codes, Scales, Global>(raw, e, g, zero, acc, pq, entries);
+  }
+}
+
+// The activations of super-block b for each row of the pass.
+template <int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global>
+inline void down_activations(int b, simd<int32_t, MR * 64> &aq, simd<float, MR * 8> &ad, const Pq &pq,
+                             const size_t *entries) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int m = 0; m < MR; ++m) {
+    if constexpr (Global) {
+      simd<int32_t, 64> q;
+      simd<float, 8> d;
+      pq_load<1>(pq, entries[m], b, q, d);
+      aq.template select<64, 1>(m * 64) = q;
+      ad.template select<8, 1>(m * 8) = d;
     } else {
-      const uint8_t *p = wp.p + 136 * sb + g * 17;
-      e = esimd::gather<uint8_t, 8>(p, simd<uint32_t, 8>(0, stride));
-      const simd<uint32_t, 32> lane(0, 1);
-      const simd<uint32_t, 32> off = (lane >> 4) * stride + (lane & 15u);
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        raw.template bit_cast_view<uint8_t>().template select<32, 1>(32 * j) =
-            esimd::gather<uint8_t, 32>(p + 1 + 2 * j * stride, off);
+      const auto block = static_cast<uint32_t>(m * NB + b);
+      aq.template select<64, 1>(m * 64) = esimd::slm_block_load<int32_t, 64>(Codes + block * 256);
+      ad.template select<8, 1>(m * 8) = esimd::slm_block_load<float, 8>(Scales + block * 32);
     }
-    const auto w = iqk::mx_panel_weights(raw);
-    simd<float, MR * 8> sum;
+  }
+}
+
+// Eight packed MXFP4 down rows of a TP8 (NB = 2) or TP4 (NB = 3) shard. In
+// a panel their codes are contiguous, and so are their exponent indexes.
+// Read all of them before the first dot, so the thread waits for DRAM once.
+// One load per row makes it wait 8 times per super-block. The codes take 18
+// GRFs at TP8 and 36 at TP4. The sums and their order are dp4a_block's.
+template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global>
+inline void down_mx_panel(iqk::IqTile wp, uint32_t stride, float zero, simd<float, MR * 64> &acc, const Pq &pq,
+                          const size_t *entries) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+  static_assert(NB == 2 || NB == 3);
+  constexpr int kWidth = 9 * (NB - 1), kGroups = 8 * kWidth, kRest = kGroups % 32;  // K32 groups per row, in eight rows
+  const auto panel = iqk::mx_panel(wp, stride, 0);
+  simd<uint32_t, 4 * kGroups> codes = iqk::iq_load_rows<4 * kGroups>(reinterpret_cast<const uint32_t *>(panel.codes) + 4 * panel.first);
+  simd<uint8_t, kGroups> exponents;
 #pragma unroll
-    for (int m = 0; m < MR; ++m)
-      sum.template select<8, 1>(m * 8) = acc.template select<8, 8>(m * 64 + g);
-    down_k32_dot<DEC, NB, MR, Codes, Scales, Global>(w, iqk::mx_half_scales(e), sb * 8 + g, zero, sum, pq, entries);
+  for (int i = 0; i + 32 <= kGroups; i += 32)
+    exponents.template select<32, 1>(i) = simd<uint8_t, 32>(iqk::mx_scales<32>(panel, simd<uint32_t, 32>(panel.first + i, 1)));
+  exponents.template select<kRest, 1>(kGroups - kRest) =
+      simd<uint8_t, kRest>(iqk::mx_scales<kRest>(panel, simd<uint32_t, kRest>(panel.first + kGroups - kRest, 1)));
+#pragma nounroll
+  for (int b = 0; b < NB - 1; ++b) {
+    simd<int32_t, MR * 64> aq_b;
+    simd<float, MR * 8> ad_b;
+    down_activations<NB, MR, Codes, Scales, Global>(b, aq_b, ad_b, pq, entries);
+#pragma nounroll
+    for (int r = 0; r < 8; ++r) {
+      const simd<uint32_t, 32> raw = codes.template select<32, 1>(r * kWidth * 4 + b * 32);
+      const simd<uint32_t, 8> e = simd<uint8_t, 8>(exponents.template select<8, 1>(r * kWidth + b * 8));
+      iqk::iq_dot<DEC, 1, 8, MR>(iqk::mx_panel_weights(raw), iqk::mx_half_scales(e), aq_b, ad_b, r, 0, zero, acc);
+    }
+  }
 #pragma unroll
-    for (int m = 0; m < MR; ++m)
-      acc.template select<8, 8>(m * 64 + g) = sum.template select<8, 1>(m * 8);
+  for (int g = 0; g < NB - 1; ++g) {
+    simd<uint32_t, 32> raw;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) raw.template select<4, 1>(4 * r) = codes.template select<4, 1>((r * kWidth + 8 * (NB - 1) + g) * 4);
+    const simd<uint32_t, 8> e = simd<uint8_t, 8>(exponents.template select<8, kWidth>(8 * (NB - 1) + g));
+    down_mx_tail_dot<DEC, NB, MR, Codes, Scales, Global>(raw, e, g, zero, acc, pq, entries);
   }
 }
 
@@ -3482,24 +3541,17 @@ inline simd<float, MR * R> dp4a_down_rows(iqk::IqTile wp, uint32_t row_bytes, fl
   simd<float, MR * R * 8> acc(zero);
   constexpr bool mx = DEC::kType == IqType::mxfp4 && R == 8 && (NB == 2 || NB == 3);
   const bool tail = mx && row_bytes == 17 * 9 * (NB - 1);
+  if constexpr (mx) {
+    if (wp.packed) {
+      down_mx_panel<DEC, NB, MR, kSlmCodes, kSlmScales, Global>(wp, row_bytes, zero, acc, pq, entries);
+      return iqk::half_sum<MR * R, 2>(iqk::half_sum<MR * R, 4>(iqk::half_sum<MR * R, 8>(acc)));
+    }
+  }
 #pragma nounroll
   for (int b = 0; b < NB - int(tail); ++b) {
     simd<int32_t, MR * 64> aq_b;
     simd<float, MR * 8> ad_b;
-#pragma unroll
-    for (int m = 0; m < MR; ++m) {
-      if constexpr (Global) {
-        simd<int32_t, 64> q;
-        simd<float, 8> d;
-        pq_load<1>(pq, entries[m], b, q, d);
-        aq_b.template select<64, 1>(m * 64) = q;
-        ad_b.template select<8, 1>(m * 8) = d;
-      } else {
-        const auto block = static_cast<uint32_t>(m * NB + b);
-        aq_b.template select<64, 1>(m * 64) = esimd::slm_block_load<int32_t, 64>(kSlmCodes + block * 256);
-        ad_b.template select<8, 1>(m * 8) = esimd::slm_block_load<float, 8>(kSlmScales + block * 32);
-      }
-    }
+    down_activations<NB, MR, kSlmCodes, kSlmScales, Global>(b, aq_b, ad_b, pq, entries);
     dp4a_block<DEC, LK, SG, R, MR, Global && MR == 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, b, zero);
   }
   if constexpr (mx) {
