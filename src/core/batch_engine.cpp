@@ -3181,6 +3181,9 @@ void BatchEngine::loop() {
   // The streams of a half share the rows of its uniform step by their drafts' confidence (pp2_share_rows).
   const bool pp2_het = pp2_2mb_on && unequal_on() && het_window_supported(m_);
   const int pp2_deep = std::max(1, std::min({m_.seg_rows_max(), Event::kMaxTokens, kDepthMax + 1}));  // most rows of one
+  // SAM's drafts in a half of unequal segments: a copied chain may run past the drafter's depth (lookup_deep).
+  const bool pp2_sam = pp2_het && cfg_.lookup > 0;
+  const int pp2_sam_rows = cfg_.lookup_deep ? std::min(Event::kMaxTokens, kDepthMax + 1) : pp2_deep;
   struct Pp2Mb {
     bool active = false;
     bool spec = false;
@@ -3293,13 +3296,13 @@ void BatchEngine::loop() {
       std::vector<int> cap(idxs.size());
       for (size_t k = 0; k < idxs.size(); ++k) {
         const Req &r = *active_[idxs[k]];
-        cap[k] = room_of(r, pp2_deep);
+        cap[k] = room_of(r, pp2_sam && (r.lk_used || r.lk_tail > 0) ? pp2_sam_rows : pp2_deep);
         if (kv_shared_) cap[k] = static_cast<int>(std::clamp<int64_t>(m_.kv_held_tokens(r.slot) - r.pos, 1, cap[k]));
         const int dh = std::min(held_of(r, cap[k]), std::max(0, r.params.max_tokens - r.generated - 1));
         double before = 1;
         for (int d = 1; d <= dh; ++d) {
           const double e = conf_tokens(r, d);
-          gain[k].push_back(r.conf.empty() ? row_gain(r, d, false) : e - before);
+          gain[k].push_back(r.conf.empty() ? row_gain(r, d, r.lk_used) : e - before);
           before = e;
         }
       }
@@ -3649,11 +3652,19 @@ void BatchEngine::loop() {
       if (rk < 2 || fin[static_cast<size_t>(k)] != Finish::none) continue;
       const int accepted = confirmed(k);
       if (r.lk_used) continue;
-      const int neural_drafted = r.lk_tail > 0 ? std::max(0, (rk - 1) - r.lk_tail) : (rk - 1);
+      // the step may have cut SAM's tail behind the neural drafts
+      const int neural_drafted = std::clamp(static_cast<int>(r.drafts.size()) - r.lk_tail, 0, rk - 1);
       const int neural_acc = std::min(accepted, neural_drafted);
       if (neural_drafted > 0) {
         depth_observe(r, neural_drafted, neural_acc);
         if (cfg_.conf_rows || pp2_het) conf_observe(r, neural_drafted, neural_acc);
+      }
+      const int tail = rk - 1 - neural_drafted;
+      if (tail > 0 && accepted >= neural_drafted) {
+        if (r.sam) r.sam->observe(tail, accepted - neural_drafted);
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        stats_.lookup_steps++;
+        stats_.lookup_accepted_tokens += static_cast<uint64_t>(accepted - neural_drafted);
       }
     }
     const int d_cap = std::min({eff_draft_depth(mb.total_b), m_.seg_rows_max() - 1,
@@ -3694,6 +3705,19 @@ void BatchEngine::loop() {
         if (fin[static_cast<size_t>(k)] == Finish::none) now.push_back(std::move(evs[static_cast<size_t>(k)]));
       publish_early(now);
     }
+    // SAM proposes for every going stream. The drafter still runs for all of them (its step graph depends on the number of
+    // streams), and below each stream keeps the chain that is worth more.
+    std::vector<SuffixProposal> sam_props(static_cast<size_t>(M));
+    if (pp2_sam && M > 1 && next_d > 0) {
+      parallel(static_cast<size_t>(M), [&](size_t k) {
+        Req &r = *active_[dec_mb[k]];
+        if (fin[k] != Finish::none || !r.sam) return;
+        sam_sync(r);
+        sam_score(r);
+        const int cap = static_cast<int>(std::min<int64_t>(pp2_sam_rows - 1, m_.capacity() - r.pos - 1));
+        if (cap > 0) sam_props[k] = r.sam->propose(cap, sam_min_match(), static_cast<int32_t>(m_.vocab()));
+      });
+    }
     std::vector<std::vector<int32_t>> drafts;
     pp2_timed(pp2_now.dspark, [&] { drafts = m_.accept(acc); });
     for (int k = 0; k < M; ++k) {
@@ -3716,6 +3740,20 @@ void BatchEngine::loop() {
                    ? m_.draft_probs(r.slot)
                    : std::vector<float>{};
       trim_drafts_by_conf(r);
+      if (pp2_sam && M > 1 && next_d > 0 && fin[static_cast<size_t>(k)] == Finish::none && r.sam) {
+        SuffixProposal &p = sam_props[static_cast<size_t>(k)];
+        const int n = static_cast<int>(r.drafts.size()), pn = static_cast<int>(p.tokens.size());
+        const double neural = r.conf.empty() ? expected_tokens(r, n) : conf_tokens(r, n);
+        if (n > 0 && pn > 0 && !p.from_recycling && !p.is_tree() &&
+            r.sam->expected_yield(p.match_len, std::min(n, pn)) > neural) {  // worth more on the same rows
+          r.drafts = std::move(p.tokens);
+          r.conf.clear();
+          r.lk_used = true;
+        } else {
+          if (pn > 0 && r.sam_pend.size() < 64) r.sam_pend.push_back({r.sam->size(), p.tokens});
+          sam_extend_or_branch(r, p, std::max(2, static_cast<int>(going_i.size())), pp2_sam_rows - 1);
+        }
+      }
       if (fin[static_cast<size_t>(k)] == Finish::none && r.constraint) {
         const int rem_tok = std::max(0, r.params.max_tokens - r.generated - 1);
         const int rem_cap = static_cast<int>(std::max<int64_t>(0, m_.capacity() - r.pos - 1));

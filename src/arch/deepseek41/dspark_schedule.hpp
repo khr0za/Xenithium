@@ -2167,7 +2167,7 @@ class DSparkSchedule {
     if (logits_.empty()) {
       // Only a switch to host logits after a split device-only verify
       // needs the chunks whose logits the last step replaced.
-      for (const auto &s : verified_) m_.discard_suffix(s.width, s.slot);
+      for (const auto &s : verified_) discard(s.width, s.slot);
       if constexpr (kVerifyWindow) {
         if (window_mode_) {
           run_windows(true);
@@ -2204,7 +2204,7 @@ class DSparkSchedule {
         return cn;
       }
       // Split verify: re-run windows/chunks collecting candidate tiles per segment.
-      for (const auto &s : verified_) m_.discard_suffix(s.width, s.slot);
+      for (const auto &s : verified_) discard(s.width, s.slot);
       int cn = 0;
       if constexpr (kVerifyWindow) {
         if (window_mode_) {
@@ -2371,7 +2371,7 @@ class DSparkSchedule {
             m_.accept_tree(s.slot, p.n, leaf == 1);
           }
         } else {
-          m_.discard_suffix(s.width - p.n, s.slot);
+          discard(s.width - p.n, s.slot);
         }
         if (s.rows > 1) observe_slot_chain_accept(slots_[s.slot], chain - 1, p.n - 1, leaf > 0);
       }
@@ -2455,6 +2455,13 @@ class DSparkSchedule {
   }
 
  private:
+  // The model takes back at most max_width() rows in one call. A copied chain in a PP2 window step can be longer.
+  void discard(int rows, int slot) {
+    const int most = limit() > 0 ? max_width() : rows;
+    for (; rows > most; rows -= most) m_.discard_suffix(most, slot);
+    m_.discard_suffix(rows, slot);
+  }
+
   int draft_cap(int sequences) const {
     return kVerifyWindow && sequences > 1 && varlen_het() && opt_.depths.empty() ? window_depth(sequences)
                                                                                  : depth(sequences);
