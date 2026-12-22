@@ -74,7 +74,7 @@ template <QsaKv KV>
 sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &w, const GqaCache &c, const bf16 *rope, const SegW &sw,
                  const GqaScratch &sc) {
   const int hq = s.hq(), hkv = s.hkv(), units = hq + hkv, ldy = w.qkv_n(), qn = s.q_n();
-  const int D = s.head_dim, half = s.rot / 2, rot = s.rot, qstride = (s.gate ? 2 : 1) * s.head_dim;
+  const int D = s.head_dim, half = s.rot / 2, rot = s.rot, qstride = s.q_stride();
   const bool norm = s.qk_norm;
   const float nadd = s.norm_plus1 ? 1.f : 0.f;
   const int ring = c.ring_pages;
@@ -86,6 +86,7 @@ sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &
   const int32_t *pages0 = c.pages, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const bf16 *qnw = w.q_norm, *knw = w.k_norm;
+  const float qscale = s.q_scale;  // the weightless norms' q factor (GqaShape::q_scale)
   const bool mrope = s.mrope;
   const int rdelta = s.rope_delta;
   const bf16 *rrows = s.rope_rows;
@@ -107,11 +108,12 @@ sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &
                                : rope + static_cast<size_t>(rpos + (mrope ? (rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : rdelta) : 0)) * rot;
       // qwen35: the (1 + w) norm then the rope over the first 64 dims; llama: no norm (n = the bf16 projection), the rope
       // over all D dims (pairs d, d + half; the table row = half cos | half sin)
-      auto norm_rope = [&](float v, const bf16 *nw) {
+      auto norm_rope = [&](float v, const bf16 *nw, float scale) {
         float n = v;
         if (norm) {
           const float ss = sycl::reduce_over_group(grp, v * v, sycl::plus<float>());
-          n = bfr(v * sycl::rsqrt(ss / static_cast<float>(D) + eps) * (nadd + static_cast<float>(nw[d])));
+          if (nw) n = bfr(v * sycl::rsqrt(ss / static_cast<float>(D) + eps) * (nadd + static_cast<float>(nw[d])));
+          else n = bfr(v * sycl::rsqrt(ss / static_cast<float>(D) + eps) * scale);
         }
         buf[d] = n;
         sycl::group_barrier(grp);
@@ -126,12 +128,12 @@ sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &
       };
       const float *yr = y + static_cast<size_t>(r) * ldy;
       if (u < hq) {
-        const float o = norm_rope(bfr(yr[u * qstride + d]), qnw);
+        const float o = norm_rope(bfr(yr[u * qstride + d]), qnw, qscale);
         qo[(static_cast<size_t>(r) * hq + u) * D + d] = bf16(o);
         return;
       }
       const int kh = u - hq;
-      const float kn = norm_rope(bfr(yr[qn + kh * D + d]), knw);
+      const float kn = norm_rope(bfr(yr[qn + kh * D + d]), knw, 1.f);
       const float vv = bfr(yr[qn + (hkv + kh) * D + d]);
       const size_t slot = (static_cast<size_t>(pages[ring ? (p / kPage) % ring : p / kPage]) * hkv + kh) * kPage + (p % kPage);
       if constexpr (KV != QsaKv::bf16) {
@@ -222,7 +224,7 @@ template <QsaKv KV, int D>
 sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &w, const GqaCache &c, const bf16 *rope, const SegW &sw,
                    const GqaScratch &sc) {
   const int hq = s.hq(), hkv = s.hkv(), units = hq + hkv, ldy = w.qkv_n(), qn = s.q_n();
-  const int rot = s.rot, qstride = (s.gate ? 2 : 1) * D;
+  const int rot = s.rot, qstride = s.q_stride();
   const bool norm = s.qk_norm;
   const float nadd = s.norm_plus1 ? 1.f : 0.f;
   const int ring = c.ring_pages;
@@ -234,6 +236,7 @@ sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights
   const int32_t *pages0 = c.pages, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const bf16 *qnw = w.q_norm, *knw = w.k_norm;
+  const float qscale = s.q_scale;  // the weightless norms' q factor (GqaShape::q_scale)
   const bool mrope = s.mrope;  // the row's rope row at position + delta (GqaShape::mrope; no rope_rows here)
   const int rdelta = s.rope_delta;
   return q.parallel_for<GqaPrepEK<KV, D>>(sycl::nd_range<1>(static_cast<size_t>(rows) * units, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -243,16 +246,20 @@ sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights
     const int p = sr.pos;
     const int rp = p + (mrope ? (rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : rdelta) : 0);
     const int32_t *pages = pages0 + static_cast<size_t>(sr.slot) * slot_pages;
-    auto norm_rope = [&](esimd::simd<float, D> v, const bf16 *nw) SYCL_ESIMD_FUNCTION {
+    auto norm_rope = [&](esimd::simd<float, D> v, const bf16 *nw, float scale) SYCL_ESIMD_FUNCTION {
       esimd::simd<float, D> n = v;
       if (norm) {
         const float ss = sumsq<D>(v);
         const esimd::simd<float, 1> mv(ss / static_cast<float>(D) + eps);
         // 1 / sqrt: IEEE divide of the IEEE root
         const float rs = esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(mv))[0];
-        const esimd::simd<float, D> wv = esimd::block_load<bf16, D>(nw);
         const esimd::simd<float, D> t = v * rs;
-        n = esimd::simd<bf16, D>(t * (wv + nadd));
+        if (nw) {
+          const esimd::simd<float, D> wv = esimd::block_load<bf16, D>(nw);
+          n = esimd::simd<bf16, D>(t * (wv + nadd));
+        } else {
+          n = esimd::simd<bf16, D>(t * scale);
+        }
       }
       if (rot == D) {  // NeoX over every dim (arch flint's sliding layers; the D 128 shapes): pairs d, d + D / 2
         constexpr int H2 = D / 2;
@@ -268,12 +275,12 @@ sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights
     const float *yr = y + static_cast<size_t>(r) * ldy;
     if (u < hq) {
       const esimd::simd<float, D> v = esimd::simd<bf16, D>(esimd::block_load<float, D>(yr + u * qstride));
-      const esimd::simd<bf16, D> o = norm_rope(v, qnw);
+      const esimd::simd<bf16, D> o = norm_rope(v, qnw, qscale);
       o.copy_to(qo + (static_cast<size_t>(r) * hq + u) * D);
       return;
     }
     const int kh = u - hq;
-    const esimd::simd<float, D> kn = norm_rope(esimd::simd<bf16, D>(esimd::block_load<float, D>(yr + qn + kh * D)), knw);
+    const esimd::simd<float, D> kn = norm_rope(esimd::simd<bf16, D>(esimd::block_load<float, D>(yr + qn + kh * D)), knw, 1.f);
     const esimd::simd<float, D> vv = esimd::simd<bf16, D>(esimd::block_load<float, D>(yr + qn + (hkv + kh) * D));
     const size_t slot = (static_cast<size_t>(pages[ring ? (p / kPage) % ring : p / kPage]) * hkv + kh) * kPage + (p % kPage);
     if constexpr (KV == QsaKv::i8) {
@@ -545,6 +552,8 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
   const bf16 *sinks = sw.sinks;
   static_assert(!VRot || (D == 256 && Gate && kMD == 16), "int8-v4: head_dim 256 with the gate");
   static_assert(!Trained || VRot, "the trained selection runs on the int8-v4 KV");
+  constexpr bool kBlock = D == 128 && Gate;  // arch muse: the block gate (GqaShape::gate_block), win_splits() splits
+  const int wide = s.win_splits();
   using Kernel = std::conditional_t<VRot, std::conditional_t<Trained, GqaTrainedMergeVrK, GqaMergeVrK>, GqaMergeK<D, Gate>>;
   return q.parallel_for<Kernel>(sycl::nd_range<1>(static_cast<size_t>(rows) * hq * kMI, kMI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     if constexpr (VRot) esimd::slm_init<kMI * kMD * 4>();  // the items' rows: 16-dim halves of the 32-dim blocks
@@ -556,7 +565,10 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
     // windowed: the row's tiles lo .. its last, tile t in split t % kGqaWinSplits (in tile order)
     const int wlo = win > 0 ? (ntok > win ? ntok - win : 0) / kTile : 0;
     const int nt = win > 0 ? (ntok - 1) / kTile - wlo + 1 : cut_nsp(ntiles, (Trained && nsel > 0) ? sel_tps(ntiles) : cut_tps(ntiles));
-    auto split_of = [=](int t) SYCL_ESIMD_FUNCTION { return win > 0 ? (wlo + t) % kGqaWinSplits : t; };
+    auto split_of = [=](int t) SYCL_ESIMD_FUNCTION {
+      if constexpr (kBlock) return win > 0 ? (wlo + t) % wide : t;
+      else return win > 0 ? (wlo + t) % kGqaWinSplits : t;
+    };
     const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kGqaSplits * G + hh) * kPartStride;
     const uint32_t ts = static_cast<uint32_t>(G * kPartStride);  // floats between splits
     esimd::simd<float, kGqaSplits> mv, lv;
@@ -565,7 +577,13 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
       const esimd::simd<uint32_t, kL> t = esimd::simd<uint32_t, kL>(b * kL, 1);
       const esimd::simd_mask<kL> live = t < static_cast<uint32_t>(nt);
       esimd::simd<uint32_t, kL> tw = t;
-      if (win > 0) tw = (t + static_cast<uint32_t>(wlo)) % static_cast<uint32_t>(kGqaWinSplits);
+      if constexpr (kBlock) {  // t < wide on the live lanes, so one subtraction is the modulo
+        const uint32_t w0 = win > 0 ? static_cast<uint32_t>(wlo % wide) : 0u, ws = win > 0 ? static_cast<uint32_t>(wide) : 0xffffffffu;
+        tw = t + w0;
+        tw.merge(esimd::simd<uint32_t, kL>(tw - ws), tw >= ws);
+      } else {
+        if (win > 0) tw = (t + static_cast<uint32_t>(wlo)) % static_cast<uint32_t>(kGqaWinSplits);
+      }
       const esimd::simd<uint32_t, kL> off = esimd::merge(tw, esimd::simd<uint32_t, kL>(0), live) * (ts * 4) + D * 4;
       mv.template select<kL, 1>(b * kL) = esimd::gather<float, kL>(pb, off);
       lv.template select<kL, 1>(b * kL) = esimd::gather<float, kL>(pb, off + 4);
@@ -612,7 +630,8 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
       a = esimd::simd<bf16, kMD>(O / L);
     }
     if constexpr (Gate) {
-      const esimd::simd<float, kMD> gt = esimd::simd<bf16, kMD>(esimd::block_load<float, kMD>(y + static_cast<size_t>(r) * ldy + h * 2 * D + D + i * kMD));
+      const int gcol = kBlock ? gqa_gate_col(true, hq, h, D) : h * 2 * D + D;
+      const esimd::simd<float, kMD> gt = esimd::simd<bf16, kMD>(esimd::block_load<float, kMD>(y + static_cast<size_t>(r) * ldy + gcol + i * kMD));
       const esimd::simd<float, kMD> sg = esimd::simd<bf16, kMD>(1.f / (1.f + esimd::exp(-gt)));
       esimd::block_store<bf16, kMD>(out + (static_cast<size_t>(r) * hq + h) * D + i * kMD, esimd::simd<bf16, kMD>(a * sg));
     } else {
@@ -625,10 +644,12 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
 
 template <int D>
 class GqaMergeSpK;
+template <int D>
+class GqaMergeSpGateK;  // arch muse: the block gate, win_splits() splits
 // GqaShape::split_merge: one work-group of 16 items per (row, q head); item i merges splits i, i + 16, i + 32, i + 48
 // over all D dims (fp32, ascending), then the 16 partial o / sums are summed in item order through SLM (+ the sink).
-template <int D>
-sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw, const GqaScratch &sc) {
+template <int D, bool Gate = false>
+sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, int ldy, const SegW &sw, const GqaScratch &sc) {
   constexpr int kI = 16, kMD = D / kI, kPS = D + 16, kPer = kGqaSplits / kI;
   const int hq = s.hq(), hkv = s.hkv(), G = s.grp();
   const float *part = sc.part;
@@ -636,7 +657,10 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw
   const int rstride = sw.stride, seg_rows = sw.seg_rows, win = s.window;
   const bf16 *sinks = sw.sinks;
   bf16 *out = sc.attn;
-  return q.parallel_for<GqaMergeSpK<D>>(sycl::nd_range<1>(static_cast<size_t>(rows) * hq * kI, kI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  const float *y = sc.y;
+  const int wide = s.win_splits();
+  using Kernel = std::conditional_t<Gate, GqaMergeSpGateK<D>, GqaMergeSpK<D>>;
+  return q.parallel_for<Kernel>(sycl::nd_range<1>(static_cast<size_t>(rows) * hq * kI, kI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<(kI * D + 2 * kI) * 4>();
     const int g = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
     const int r = g / hq, h = g % hq, kvh = h / G, hh = h % G;
@@ -653,7 +677,7 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw
       const int t = i + kI * k;
       mj[k] = -INFINITY, lj[k] = 0.f;
       if (t < nt) {
-        const int sp = win > 0 ? (wlo + t) % kGqaWinSplits : t;
+        const int sp = win > 0 ? (wlo + t) % (Gate ? wide : kGqaWinSplits) : t;
         const esimd::simd<float, 4> ml = esimd::block_load<float, 4>(pb + static_cast<size_t>(sp) * ts + D);
         mj[k] = ml[0], lj[k] = ml[1];
         mloc = mloc > mj[k] ? mloc : mj[k];
@@ -673,7 +697,7 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw
     for (int k = 0; k < kPer; ++k) {
       const int t = i + kI * k;
       if (t < nt) {
-        const int sp = win > 0 ? (wlo + t) % kGqaWinSplits : t;
+        const int sp = win > 0 ? (wlo + t) % (Gate ? wide : kGqaWinSplits) : t;
         const esimd::simd<float, 1> e = esimd::exp(esimd::simd<float, 1>(mj[k] - M));
         o += esimd::block_load<float, D>(pb + static_cast<size_t>(sp) * ts) * e[0];
         l += lj[k] * e[0];
@@ -695,26 +719,37 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, const SegW &sw
       const esimd::simd<float, 1> es = esimd::exp(esimd::simd<float, 1>(sk - M));
       L += es[0];
     }
-    esimd::block_store<bf16, kMD>(out + (static_cast<size_t>(r) * hq + h) * D + i * kMD, esimd::simd<bf16, kMD>(acc / L));
+    if constexpr (Gate) {  // merge_d's finish
+      const esimd::simd<float, kMD> a = esimd::simd<bf16, kMD>(acc / L);
+      const esimd::simd<float, kMD> gt = esimd::simd<bf16, kMD>(esimd::block_load<float, kMD>(y + static_cast<size_t>(r) * ldy + gqa_gate_col(true, hq, h, D) + i * kMD));
+      const esimd::simd<float, kMD> sg = esimd::simd<bf16, kMD>(1.f / (1.f + esimd::exp(-gt)));
+      esimd::block_store<bf16, kMD>(out + (static_cast<size_t>(r) * hq + h) * D + i * kMD, esimd::simd<bf16, kMD>(a * sg));
+    } else {
+      (void)y;
+      (void)ldy;
+      esimd::block_store<bf16, kMD>(out + (static_cast<size_t>(r) * hq + h) * D + i * kMD, esimd::simd<bf16, kMD>(acc / L));
+    }
   });
 }
 
 sycl::event merge(sycl::queue &q, const GqaShape &s, int rows, int ldy, const SegW &sw, const GqaScratch &sc, const int32_t *sel_n = nullptr) {
   if (s.split_merge) {
-    if (s.head_dim != 128 || s.gate || sel_n) throw std::invalid_argument("gqa merge: the split merge is built for head_dim 128 without the gate or selection");
-    return merge_sp<128>(q, s, rows, sw, sc);
+    if (s.head_dim != 128 || (s.gate && !s.gate_block) || sel_n)
+      throw std::invalid_argument("gqa merge: the split merge is built for head_dim 128 without the gate or with the block gate, no selection");
+    return s.gate ? merge_sp<128, true>(q, s, rows, ldy, sw, sc) : merge_sp<128>(q, s, rows, ldy, sw, sc);
   }
   if (s.head_dim == 256 && s.gate && s.kv == QsaKv::i8v4) return merge_d<256, true, false, true>(q, s, rows, ldy, sw, sc, sel_n);
   if (s.head_dim == 256 && s.gate) return merge_d<256, true>(q, s, rows, ldy, sw, sc, sel_n);
   if (s.head_dim == 128 && !s.gate) return merge_d<128, false>(q, s, rows, ldy, sw, sc, sel_n);
-  throw std::invalid_argument("gqa merge: head_dim 256 with the gate or 128 without");
+  if (s.head_dim == 128 && s.gate_block) return merge_d<128, true>(q, s, rows, ldy, sw, sc, sel_n);
+  throw std::invalid_argument("gqa merge: head_dim 256 with the gate, or 128 without it or with the block gate");
 }
 
 sycl::event prep_kv(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &w, const GqaCache &c, const bf16 *rope, const SegW &sw,
                     const GqaScratch &sc, bool decode = false) {
-  // decode steps: the ESIMD prep at D 128 without gate, rotary over every dim or none (arch flint's and llama's shapes)
+  // decode steps: the ESIMD prep at D 128 without gate or with the block gate, rotary over every dim or none (arch flint's and llama's shapes)
   if (s.kv == QsaKv::i8v4 && s.head_dim != kD) throw std::invalid_argument("gqa: int8-v4 KV (4-bit V) is built for head_dim 256");
-  if (decode && g_prep_e && s.head_dim == 128 && !s.gate && (s.rot == 128 || s.rot == 0) && !s.rope_rows)
+  if (decode && g_prep_e && s.head_dim == 128 && (!s.gate || s.gate_block) && (s.rot == 128 || s.rot == 0) && !s.rope_rows)
     return s.kv == QsaKv::i8 ? prep_e<QsaKv::i8, 128>(q, s, rows, w, c, rope, sw, sc) : prep_e<QsaKv::bf16, 128>(q, s, rows, w, c, rope, sw, sc);
   switch (s.kv) {
     case QsaKv::i8: return prep<QsaKv::i8>(q, s, rows, w, c, rope, sw, sc);
@@ -782,8 +817,9 @@ sycl::event attn_seg128(sycl::queue &q, const GqaShape &s, int rows, const GqaCa
   XEN_SEG(8, 2, 128)
   XEN_SEG(8, 4, 128)
   XEN_SEG(8, 8, 128)
+  XEN_SEG(16, 1, 128)  // arch muse: 16 q heads per group, as (8, 2, 128); wider groups are not built (registers)
 #undef XEN_SEG
-  throw std::invalid_argument("gqa_decode: attention groups of 1 / 2 / 4 / 8 rows (grp 6, grp 7 / 8 at head_dim 128) or 1 / 2 / 4 (grp 12)");
+  throw std::invalid_argument("gqa_decode: attention groups of 1 / 2 / 4 / 8 rows (grp 6, grp 7 / 8 at head_dim 128), 1 / 2 / 4 (grp 12) or 1 (grp 16 at head_dim 128)");
 }
 
 // The attention over a step's selected pages, in the group gqa_attn_group picked: gqa_seg.cpp's 256-GRF
@@ -801,11 +837,15 @@ sycl::event attn_sel(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
 
 // Groups of 8 rows spill at either register file: wider segments run as groups of 4 (grp 6) / 2 (grp 12).
 static bool gqa_weights_ok(const GqaShape &s, const GqaWeights &w) {
-  if (s.qk_norm && (!w.q_norm || !w.k_norm)) return false;
+  // arch muse: head_dim 128 with the block gate; its q / k norms may be weightless (both null), q then x q_scale
+  const bool block = s.head_dim == 128 && s.gate && s.gate_block, unit = block && s.qk_norm && !w.q_norm && !w.k_norm;
+  if (s.gate_block && !block) return false;
+  if (s.q_scale != 1.f && !unit) return false;
+  if (s.qk_norm && !unit && (!w.q_norm || !w.k_norm)) return false;
   // the built shapes: qwen35 (256, gate, (1 + w) norms), llama (128, no gate, no norms, rot 128), flint (128, no gate,
-  // plain norms, rot 128 or 0, window, sinks)
-  if (s.head_dim != kD && (s.head_dim != 128 || s.gate || (s.qk_norm && s.norm_plus1) || (s.rot != 128 && s.rot != 0))) return false;
-  if (s.window < 0 || (s.window > 0 && (s.window + kStepRows8 - 2) / kTile + 2 > kGqaWinSplits)) return false;  // a group's tiles fit the splits
+  // plain norms, rot 128 or 0, window, sinks), muse (128, the block gate, rot 128 or 0, window)
+  if (s.head_dim != kD && (s.head_dim != 128 || (s.gate && !block) || (s.qk_norm && s.norm_plus1 && !unit) || (s.rot != 128 && s.rot != 0))) return false;
+  if (s.window < 0 || (s.window > 0 && ((s.window + kStepRows8 - 2) / kTile + 2 > s.win_splits() || s.win_splits() > kGqaSplits))) return false;  // a group's tiles fit the splits
   if (w.dense())
     return w.o_d.valid() && w.qkv_d.n >= s.qkv_n() && w.qkv_d.k == s.hidden && w.o_d.n == s.hidden && w.o_d.k == s.o_k();
   return w.qkv.valid() && w.o.valid() && w.qkv.n >= s.qkv_n() && w.qkv.k == s.hidden && w.o.n == s.hidden && w.o.k == s.o_k();
@@ -834,6 +874,7 @@ GqaGroup gqa_attn_group(const GqaShape &s, int seg, int pos_bound) {
     if (seg <= 1 || (s.window > 0 && seg <= 4)) return {1, 128};
     return {2, 128};
   }
+  if (s.head_dim == 128 && s.grp() == 16) return {1, 128};  // muse: one row = 16 q heads per group (flint's 2-row size), no spill
   if (s.head_dim == 128) {  // llama (grp 7): o is half the size of qwen35's at the same rows
     if (seg <= 1) return {1, pos_bound >= 32768 ? 256 : 128};
     if (seg <= 2) return {2, 256};
@@ -1010,8 +1051,8 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
                     seg_size(rows, step.seg_rows) > kTreeRows))
     throw std::invalid_argument("gqa_decode: a tree step runs on records, the dense group kernel, int8 / int8-v4 / bf16 KV at head_dim 256, <= 16 rows per segment");
   // grid splits: the most any row can use (positions < pos_bound); idle work-groups return at once. Windowed: one per
-  // tile slot (kGqaWinSplits)
-  const int ns = s.window > 0 ? kGqaWinSplits : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
+  // tile slot (GqaShape::win_splits)
+  const int ns = s.window > 0 ? s.win_splits() : std::min(kGqaSplits, (step.pos_bound + kTile - 1) / kTile);
   GqaEvents e;
   e.qkv = w.dense() ? dense_gemm(q, rows, x, w.qkv_d, sc.y, qkv_ks) : w4a16_gemm_rows(q, rows, x, w.qkv.w, w.qkv.scales, sc.y, w.qkv.n, w.qkv.k, qkv_ks);
   if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, rows, x, w, sc.y);  // before the norms / rope
@@ -1270,25 +1311,26 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   if (m < 1 || pos0 < 0) throw std::invalid_argument("gqa_rows: rows / position");
   if (s.q_heads % s.kv_heads || s.q_heads % s.cards || s.kv_heads % s.cards || s.hidden % 64)
     throw std::invalid_argument("gqa_rows: heads must split over the cards and kv heads, hidden % 64 == 0");
-  if (w.dense() || !gqa_weights_ok(s, w)) throw std::invalid_argument("gqa_rows: W4 weight shapes matching the shape");
+  if (!gqa_weights_ok(s, w)) throw std::invalid_argument("gqa_rows: weight shapes do not match the shape");
   if (c.max_tokens % kPage || pos0 + m > c.max_tokens) throw std::invalid_argument("gqa_rows: the rows run past the cache");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gqa_rows: a wire is needed exactly with two cards");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_rows: int8 KV needs scale pools");
   if (s.kv == QsaKv::i8v4 && (s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_rows: int8-v4 KV (V rotated, vrot.hpp) is built for head_dim 256 with the gate");
   if (qsa_kv_v4(s.kv) && attn != kGqaAttnFa && attn != kGqaAttnBatch)  // the fa body and the decode-kernel batch path
     throw std::invalid_argument("gqa_rows: int8-v4 KV runs the fa body (attention 3) or the batch path (0)");
-  const int ldy = w.qkv.n, hq = s.hq(), ok = s.o_k();
+  const int ldy = w.qkv_n(), hq = s.hq(), ok = s.o_k();
   GqaEvents e;
   if (!sc.qkv_ready) {
-    e.qkv = w4a16_gemm_pf(q, m, x, s.hidden, w.qkv.w, w.qkv.scales, sc.y, ldy, w.qkv.n, w.qkv.k);
+    if (w.dense()) e.qkv = pf_dense(q, m, w.qkv_d, x, s.hidden, PfOut{sc.y, nullptr, ldy});
+    else e.qkv = w4a16_gemm_pf(q, m, x, s.hidden, w.qkv.w, w.qkv.scales, sc.y, ldy, w.qkv.n, w.qkv.k);
     if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, m, x, w, sc.y);  // before the norms / rope
   }
   const GqaScratch all{sc.y, sc.q, sc.part, sc.attn, sc.partial};
   e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, all);
   if (c.kmin) gqa_bounds_range(q, s, c, pos0, m);  // the chunk's pages' key bounds
-  const bool fl = s.head_dim == 128 && s.grp() == 8;  // arch flint: the fa body takes the window / ring / sinks
+  const bool fl = s.head_dim == 128 && (s.grp() == 8 || s.grp() == 16);  // arch flint: the fa body takes the window / ring / sinks; muse: no sinks
   if (block && (s.window > 0 || w.sinks) && !(fl && attn == kGqaAttnFa))
-    throw std::invalid_argument("gqa_rows: a window / sinks run on the batch body (attention 0) or, at grp 8, the fa body (3)");
+    throw std::invalid_argument("gqa_rows: a window / sinks run on the batch body (attention 0) or, at grp 8 / 16, the fa body (3)");
   if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
     throw std::invalid_argument("gqa_rows: the KV ring must hold the window and the chunk (ring_pages >= (window + m - 2) / 64 + 2)");
   // page sets once the call's context passes the budget (under it every row block would keep all its
@@ -1310,7 +1352,7 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
     const GqaScratch v{sc.y + static_cast<size_t>(b0) * ldy, sc.q + static_cast<size_t>(b0) * hq * s.head_dim, sc.part, sc.attn + static_cast<size_t>(b0) * ok,
                        sc.partial};
     const SegW sw{pos4 + b0 / 4, 0, 0, w.sinks};
-    const int ns = s.window > 0 ? kGqaWinSplits : std::min(kGqaSplits, (pos0 + b0 + rows + kTile - 1) / kTile);
+    const int ns = s.window > 0 ? s.win_splits() : std::min(kGqaSplits, (pos0 + b0 + rows + kTile - 1) / kTile);
     // the decode path's group attention (a row's bits = a decode step's for the same projections)
     const GqaGroup gg = gqa_attn_group(s, rows, pos0 + b0 + rows);
     e.attn = gg.grf == 128 ? attn_seg128(q, s, rows, c, sw, v, ns, gg.rows, gg.pf) : gqa_attn_seg_xl(q, s, rows, c, sw.rec, 0, 0, v.q, v.part, ns, gg.rows, gg.pf);
@@ -1330,6 +1372,7 @@ GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights 
   GqaEvents e;
   const bool o_lora = w.lora && w.lora->o.present();
   auto o_gemm = [&](int lo, int rows) {
+    if (w.dense()) return pf_dense(q, rows, w.o_d, sc.attn + static_cast<size_t>(lo) * ok, ok, PfOut{sc.partial + static_cast<size_t>(lo) * s.hidden, nullptr, s.hidden});
     return w4a16_gemm_pf(q, rows, sc.attn + static_cast<size_t>(lo) * ok, ok, w.o.w, w.o.scales, sc.partial + static_cast<size_t>(lo) * s.hidden, s.hidden,
                          w.o.n, w.o.k);
   };

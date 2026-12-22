@@ -169,6 +169,8 @@ xenithium_test(gqa GPU LIBS xenithium_kernels)
 xenithium_test(tqsa-accept GPU LIBS xenithium_kernels)  # XEN_ACCEPT_BATCH: batched == per-segment accept, byte for byte
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
+xenithium_test(gqa-muse GPU TIMEOUT 600 LIBS xenithium_kernels)
+xenithium_test(gqa-muse-host)  # Muse Glimmer shape: window splits, KV ring pages, gate columns, one attention row cut and merged (no SYCL, no card)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)

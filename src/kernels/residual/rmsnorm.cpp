@@ -19,7 +19,7 @@ constexpr int kSlots = 64;  // most items per row (SLM sum slots)
 enum class Add : int { none, bf16, f32 };
 
 // PLAIN: 0 = bf16(y x (1 + w)), 1 = bf16(w x bf16(y)) (LlamaRMSNorm / Qwen3RMSNorm), 2 = bf16(w x y) (FlintRMSNorm: the
-// weight times the fp32 normed value, one rounding)
+// weight times the fp32 normed value, one rounding), 3 = bf16(y) (weightless: w is not read)
 template <Add A, int PLAIN, bool Q8>
 class RmsNormK;
 class RmsQ8ScalesColsK;
@@ -45,7 +45,8 @@ sycl::event launch(sycl::queue &q, int rows, int H, rn_bf16 *res, const rn_bf16 
       esimd::block_store<rn_bf16, kC>(res + off, rb);
       v = rb;
     }
-    const esimd::simd<float, kC> wv = esimd::block_load<rn_bf16, kC>(w + static_cast<size_t>(i) * kC);
+    esimd::simd<float, kC> wv;
+    if constexpr (PLAIN != 3) wv = esimd::block_load<rn_bf16, kC>(w + static_cast<size_t>(i) * kC);
     esimd::slm_scalar_store<float>(static_cast<uint32_t>(i) * 4, esimd::reduce<float>(v * v, std::plus<>()));
     if (i == 0)
       for (int s = ni; s < kSlots; ++s) esimd::slm_scalar_store<float>(static_cast<uint32_t>(s) * 4, 0.f);
@@ -60,6 +61,8 @@ sycl::event launch(sycl::queue &q, int rows, int H, rn_bf16 *res, const rn_bf16 
       o = yb * wv;
     } else if constexpr (PLAIN == 2) {  // FlintRMSNorm: bf16(w x y)
       o = y * wv;
+    } else if constexpr (PLAIN == 3) {
+      o = y;
     } else {
       o = y * wv + y;  // (1 + w)
     }
@@ -95,9 +98,9 @@ void check(int rows, int hidden) {
 sycl::event rms_norm(sycl::queue &q, int rows, int hidden, rn_bf16 *res, const rn_bf16 *add_bf16, const float *add_f32, const rn_bf16 *w,
                      float eps, rn_bf16 *xn, int plain) {
   check(rows, hidden);
-  if (!res || !w || !xn) throw std::invalid_argument("rms_norm: buffers");
+  if (!res || (!w && plain != 3) || !xn) throw std::invalid_argument("rms_norm: buffers");
   if (add_bf16 && add_f32) throw std::invalid_argument("rms_norm: at most one pending add");
-  if (plain < 0 || plain > 2) throw std::invalid_argument("rms_norm: plain 0..2");
+  if (plain < 0 || plain > 3) throw std::invalid_argument("rms_norm: plain 0..3");
   if (plain == 1) {  // arch llama: bf16(w x bf16(y))
     if (add_bf16) return launch<Add::bf16, 1>(q, rows, hidden, res, add_bf16, nullptr, w, eps, xn);
     if (add_f32) return launch<Add::f32, 1>(q, rows, hidden, res, nullptr, add_f32, w, eps, xn);
@@ -107,6 +110,10 @@ sycl::event rms_norm(sycl::queue &q, int rows, int hidden, rn_bf16 *res, const r
     if (add_bf16) return launch<Add::bf16, 2>(q, rows, hidden, res, add_bf16, nullptr, w, eps, xn);
     if (add_f32) return launch<Add::f32, 2>(q, rows, hidden, res, nullptr, add_f32, w, eps, xn);
     return launch<Add::none, 2>(q, rows, hidden, res, nullptr, nullptr, w, eps, xn);
+  }
+  if (plain == 3) {
+    if (add_bf16 || add_f32) throw std::invalid_argument("rms_norm: the weightless norm takes no pending add");
+    return launch<Add::none, 3>(q, rows, hidden, res, nullptr, nullptr, nullptr, eps, xn);
   }
   if (add_bf16) return launch<Add::bf16, 0>(q, rows, hidden, res, add_bf16, nullptr, w, eps, xn);
   if (add_f32) return launch<Add::f32, 0>(q, rows, hidden, res, nullptr, add_f32, w, eps, xn);
@@ -118,7 +125,7 @@ sycl::event rms_norm_q8(sycl::queue &q, int rows, int hidden, rn_bf16 *res, cons
   check(rows, hidden);
   if (!res || !w || !xn || !q8.q || !q8.s || q8.lds < rows) throw std::invalid_argument("rms_norm_q8: buffers");
   if (add_bf16 && add_f32) throw std::invalid_argument("rms_norm_q8: at most one pending add");
-  if (plain == 2) throw std::invalid_argument("rms_norm_q8: the one-rounding plain norm (arch flint) has no W4A8 codes path");
+  if (plain >= 2) throw std::invalid_argument("rms_norm_q8: plain 2 and 3 have no W4A8 codes path");
   if (plain == 1) {
     if (add_bf16) return launch<Add::bf16, 1, true>(q, rows, hidden, res, add_bf16, nullptr, w, eps, xn, q8);
     if (add_f32) return launch<Add::f32, 1, true>(q, rows, hidden, res, nullptr, add_f32, w, eps, xn, q8);

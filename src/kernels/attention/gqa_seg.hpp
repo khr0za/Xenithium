@@ -280,7 +280,7 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     const int tps0 = (Blocks && pick) ? sel_tps(nsel) : cut_tps(pick ? nsel : (vpos[0] + 1 + kTile - 1) / kTile);
     int tps = 0, ntok_max = 0, ntl_max = 0;
     bool any = false;
-    // windowed (arch flint): split sp = the one tile wt of the group with wt % kGqaWinSplits == sp (the group's tiles
+    // windowed (arch flint; muse: win_splits() for kGqaWinSplits): split sp = the one tile wt of the group with wt % kGqaWinSplits == sp (the group's tiles
     // run from its first row's lowest to its last row's last: <= kGqaWinSplits); a row is active on wt inside its window
     const bool winl = win > 0;
     if (winl && cls) return;
@@ -288,7 +288,8 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     int wt = 0;
     if (winl) {
       const int lo0 = (s0.pos + 1 > win ? s0.pos + 1 - win : 0) / kTile;
-      wt = lo0 + ((sp - lo0 % kGqaWinSplits) % kGqaWinSplits + kGqaWinSplits) % kGqaWinSplits;
+      if constexpr (G == 16) wt = gqa_win_split_tile(lo0, sp, ns);  // ns = GqaShape::win_splits()
+      else wt = lo0 + ((sp - lo0 % kGqaWinSplits) % kGqaWinSplits + kGqaWinSplits) % kGqaWinSplits;
       tps = 1;
     }
 #pragma unroll
