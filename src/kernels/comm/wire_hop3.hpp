@@ -606,6 +606,13 @@ inline sycl::nd_range<1> send_range(size_t msgs, size_t run) {
   return sycl::nd_range<1>(((msgs + run - 1) / run + kSendWg - 1) / kSendWg * kSendWg, kSendWg);
 }
 
+// tile / lanes without a division in the kernel. Exact for 8 lanes below 65,536 tiles and for 10 below 81,920, where the
+// product still fits in 32 bits. A sum has at most 40,960 tiles.
+inline constexpr uint32_t lane_inverse(int lanes) {
+  return ((1u << 19) + static_cast<uint32_t>(lanes) - 1u) / static_cast<uint32_t>(lanes);
+}
+inline constexpr int tile_token(int tile, uint32_t lane_mul) { return static_cast<int>((static_cast<uint32_t>(tile) * lane_mul) >> 19); }
+
 // One stripe's partials of a slice in the owner's inbox. A sender's run holds its partials for one owner, and the four
 // runs fill the slice's own rows.
 struct RsTile {
@@ -630,7 +637,9 @@ struct OctRsSendK {
   uint32_t zero;
   Input input;
   // The host fills these. A tile of expert rows is a sum of many loads, so those tiles keep an item each.
-  int lanes = token_width / (4 * mail::kMailMsgWords), all = ntok * lanes;
+  int lanes = token_width / (4 * mail::kMailMsgWords);
+  uint32_t lane_mul = lane_inverse(lanes);
+  int all = ntok * lanes;
   int per_item = MoeRows > 0 ? 1 : static_cast<int>(send_run(static_cast<size_t>(all)));
   sycl::nd_range<1> range() const { return send_range(static_cast<size_t>(all), static_cast<size_t>(per_item)); }
 
@@ -638,7 +647,7 @@ struct OctRsSendK {
     constexpr int N = mail::kMailMsgWords;
     const int first = static_cast<int>(it.get_global_id(0)) * per_item;
     const int last = first + per_item < all ? first + per_item : all;
-    int local_tok = first / lanes, lane = first % lanes;
+    int local_tok = tile_token(first, lane_mul), lane = first - local_tok * lanes;
 #pragma unroll 1
     for (int t = first; t < last; ++t) {
       const int tok = tok0 + local_tok, col = lane * 4 * N;

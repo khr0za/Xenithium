@@ -1584,6 +1584,11 @@ bool p27_prompt_slice_layout() {
       if (decode.packed_gather() || owner.packed_gather() || !linear(decode) || !linear(owner)) return false;
     }
 
+  // Hop 1's token of a tile (OctRsSendK), over every tile count for which the 32-bit product is exact.
+  for (int lanes : {8, 10})
+    for (int tile = 0; tile < lanes * 8192; ++tile)
+      if (hop3::tile_token(tile, hop3::lane_inverse(lanes)) != tile / lanes) return false;
+
   // Prompt sums: the senders' messages stay in the sum's half of the inbox and share no word, and the takes empty them all.
   std::vector<hop3::Plan> plans{row_owner(65, 5120, 0), row_owner(127, 5120, 1), row_owner(128, 4096, 1)};
   for (int H : {4096, 5120})
