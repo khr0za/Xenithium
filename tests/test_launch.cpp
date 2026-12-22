@@ -164,7 +164,7 @@ void test_catalog(const std::string &root) {
   expect(check_value(*hot, "auto", "qwen38", root).empty() && check_value(*hot, "/nonexistent/hot-rank.xrc", "qwen38", root).empty(),
          "XEN_HOT_RANK: auto valid, and a file that does not exist yet is fine (the server records it)");
   const Spec *hotn = cat.find("XEN_HOT");
-  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38, glm53, deepseek4, deepseek41 only" && hotn->kind == Kind::Int,
+  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38, glm53, deepseek4, deepseek41, nemochonk only" && hotn->kind == Kind::Int,
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
@@ -469,9 +469,9 @@ void test_catalog(const std::string &root) {
              unused_reason(*pfd, "qwen38", dv).empty() && !unused_reason(*pfd, "qwen35", dv).empty(),
          "prefill dense trunk: a qwen38 choice (w8a16 / w8a8 / w8a8-row), default w8a8-row (round 36), flag from the docs");
   const Spec *gw4 = cat.find("XEN_GDN_W4");
-  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 3 && gw4->choices[2] == "int4-qkvz" &&
-             unused_reason(*gw4, "qwen38", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
-         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz), default int8, flag from the docs");
+  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 4 && gw4->choices[2] == "int4-qkvz" && gw4->choices[3] == "bf16" &&
+             unused_reason(*gw4, "qwen38", dv).empty() && unused_reason(*gw4, "nemochonk", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
+         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz) and nemochonk's trunk (int8 / bf16), default int8, flag from the docs");
   const Spec *a8k = cat.find("XEN_PREFILL_A8_KEEP");
   {
     Values on = dv, off = dv;  // a8 is the default, so the default shows it and exact hides it

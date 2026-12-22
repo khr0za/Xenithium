@@ -13,7 +13,8 @@ constexpr Choice kW8ExpertActChoices[] = {{"bf16", "bf16 (W8A16, the same numeri
 constexpr Choice kDenseBytesChoices[] = {{"1", "int8 per row (default)"}, {"2", "bf16 dense trunk and lm_head"}};
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
-constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
+constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"},
+    {"bf16", "bf16 as in the checkpoint (NemoChonk)"}};
 constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
@@ -130,13 +131,14 @@ constexpr Setting kEntries[] = {
          "\n"
          "Note: on a W4A16 checkpoint `w4a8` gives no speed and changes the numerics."},
     {.key = "XEN_GDN_W4", .flag = "--gdn-w4", .label = "GDN projections", .group = Group::numerics, .kind = Kind::choice,
-     .bounds = {.choices = kGdnW4Choices}, .bind = bind<&serve::Options::gdn_w4>(), .value_hint = "int8|int4|int4-qkvz",
+     .bounds = {.choices = kGdnW4Choices}, .bind = bind<&serve::Options::gdn_w4>(), .value_hint = "int8|int4|int4-qkvz|bf16",
      .needs = {Capability::moe_numerics},
      .brief = "qwen38, opt-in: format of the GDN (linear attention) projections.\n"
          "\n"
          "`int8`  converted at load\n"
          "`int4`  the folder's GPTQ int4 tensors (a gdn4-calib checkpoint)\n"
          "`int4-qkvz`  in_proj int4 only\n"
+         "`bf16`  the checkpoint's own rows, twice the memory of int8 (nemochonk only: its dense trunk)\n"
          "\n"
          "Gives (int4): + decode speed in long contexts.\n"
          "Takes (int4): - quality: further from the full-precision model than int8. `int4-qkvz` sits between the two on both."},
@@ -487,7 +489,7 @@ constexpr Setting kEntries[] = {
          "Takes (more): - nothing noticeable."},
     {.key = "XEN_GRAPHS", .flag = "--graphs", .label = "Step graphs", .group = Group::numerics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::graphs>(), .value_hint = "0|1", .needs = {Capability::step_graphs},
-     .brief = "qwen38 / flint: replays pre-recorded GPU step graphs instead of launching each kernel separately.\n"
+     .brief = "qwen38 / flint / nemochonk: replays pre-recorded GPU step graphs instead of launching each kernel separately.\n"
          "\n"
          "`on`  replay the graphs\n"
          "`off`  plain launches (for debugging)\n"

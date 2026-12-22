@@ -158,6 +158,8 @@ constexpr Setting kEntries[] = {
          "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
          "least one max context\n"
          "\n"
+         "nemochonk has no pool: it allocates max context x slots at load and does not use this setting.\n"
+         "\n"
          "Gives (a larger number): + room for long conversations running side by side.\n"
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
          "Note: when the pool runs out, the newest stream pauses and recomputes later. Nothing is lost."},
@@ -221,7 +223,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_RESERVE", .flag = "--reserve", .label = "VRAM reserve", .group = Group::capacity, .kind = Kind::real,
      .bounds = {.lo = 0, .hi = 30, .choices = kReserveChoices}, .bind = bind<&serve::Options::reserve_gib>(), .unit = "GiB/card", .value_hint = "GIB",
      .moves_memory = true,
-     .brief = "GiB of VRAM kept free on each card after loading.\n"
+     .brief = "GiB of VRAM kept free on each card after loading (nemochonk: at least 0.5).\n"
          "\n"
          "Gives: + room for other programs that need GPU memory, and for the driver.\n"
          "Takes: - hot experts on qwen38 (slower decode and prompts), - auto KV pool on qwen35 / llama / flint.\n"
