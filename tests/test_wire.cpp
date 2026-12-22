@@ -7,6 +7,7 @@
 // test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
@@ -1911,6 +1913,183 @@ static void test_attn_gather(const xenithium::l0::Loader &loader) {
   for (void *p : mem) f.release(p);
 }
 
+// One launch of the bandwidth probe: each item stores `slots` messages of W words to one card, or in turn to three.
+template <int W, bool Stream>
+struct BwStoreK {
+  uint32_t *to0, *to1, *to2;  // this sender's region on each receiver, to1 and to2 null with one receiver
+  int slots;
+  size_t stride;  // words between messages
+  uint32_t seed;
+
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    namespace esimd = sycl::ext::intel::esimd;
+    constexpr auto kL1 = Stream ? esimd::cache_hint::streaming : esimd::cache_hint::uncached;
+    constexpr auto props = esimd::properties{esimd::cache_hint_L1<kL1>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+                                             esimd::alignment<64>};
+    const int first = static_cast<int>(it.get_global_id(0)) * slots;
+    for (int s = first; s < first + slots; ++s) {
+      const esimd::simd<uint32_t, W> words(seed + static_cast<uint32_t>(s) * static_cast<uint32_t>(W), 1u);
+      const size_t at = static_cast<size_t>(s) * stride;
+      esimd::block_store<uint32_t, W>(to0 + at, words, props);
+      if (to1 != nullptr) {
+        esimd::block_store<uint32_t, W>(to1 + at, words, props);
+        esimd::block_store<uint32_t, W>(to2 + at, words, props);
+      }
+    }
+  }
+};
+
+// The rate of writes between the cards of socket 0 (opt-in: --same-socket-bw-probe). The fabric holds cards 0-3 only, so
+// nothing crosses the sockets. Shader stores by default. With copy_engine the same links on the copy engines, last: a
+// ring with same-socket copies on all four cards has rebooted the host (PCI SERR).
+// Round 0 checks every word that arrives. Rounds 1-3 are for the rates, from the host's clock.
+static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_engine) {
+  constexpr int kC = 4, kRounds = 4;
+  constexpr size_t kBoxWords = size_t(4) << 20, kRegion = kBoxWords / kC, kRunBytes = size_t(512) << 20;
+  using Links = std::array<std::array<int, 3>, kC>;  // [card]: the cards it writes to, -1 for none
+  constexpr Links kOneWay{{{1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}}};
+  constexpr Links kPair{{{1, -1, -1}, {0, -1, -1}, {-1, -1, -1}, {-1, -1, -1}}};
+  constexpr Links kTwoPairs{{{1, -1, -1}, {0, -1, -1}, {3, -1, -1}, {2, -1, -1}}};
+  constexpr Links kRing{{{1, -1, -1}, {2, -1, -1}, {3, -1, -1}, {0, -1, -1}}};
+  constexpr Links kFanOut{{{3, 2, 1}, {-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}}};
+  constexpr Links kFanIn{{{-1, -1, -1}, {0, -1, -1}, {0, -1, -1}, {0, -1, -1}}};
+  constexpr Links kAll{{{3, 2, 1}, {2, 3, 0}, {1, 0, 3}, {0, 1, 2}}};  // hop 1's order: card ^ 3, ^ 2, ^ 1
+
+  xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
+  uint32_t *box[kC];
+  for (int c = 0; c < kC; ++c) box[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, kBoxWords * 4));
+  std::vector<uint32_t> host(kBoxWords);
+  const auto seed = [](int card) { return static_cast<uint32_t>(card + 1) << 24; };
+
+  // send(card) writes `bytes` and returns when the card's queue is empty. The cards start together.
+  const auto run = [&](int round, const char *name, const Links &links, const auto &bytes, const auto &send) {
+    std::vector<int> senders;
+    for (int c = 0; c < kC; ++c)
+      if (links[c][0] >= 0) senders.push_back(c);
+    std::array<double, kC> gbps{};
+    std::barrier<> start(static_cast<std::ptrdiff_t>(senders.size()));
+    {
+      std::vector<std::jthread> threads;
+      for (const int c : senders)
+        threads.emplace_back([&, c] {
+          start.arrive_and_wait();
+          const auto t0 = std::chrono::steady_clock::now();
+          send(c);
+          gbps[c] = static_cast<double>(bytes(c)) / std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+        });
+    }
+    std::printf("[BW] round %d, %s: %.1f %.1f %.1f %.1f GB/s out of cards 0-3\n", round, name, gbps[0], gbps[1], gbps[2], gbps[3]);
+  };
+  const auto clear = [&] {
+    for (int c = 0; c < kC; ++c) f.compute(c).memset(box[c], 0, kBoxWords * 4).wait();
+  };
+  // `count` messages of `words` words, `stride` apart, from each sender at first(card)
+  const auto check = [&](const char *name, const Links &links, size_t words, size_t count, size_t stride, const auto &first) {
+    size_t wrong = 0;
+    for (int d = 0; d < kC; ++d) {
+      f.compute(d).memcpy(host.data(), box[d], kBoxWords * 4).wait();
+      for (int c = 0; c < kC; ++c) {
+        if (std::find(links[c].begin(), links[c].end(), d) == links[c].end()) continue;
+        for (size_t m = 0; m < count; ++m)
+          for (size_t w = 0; w < words; ++w)
+            wrong += host[first(c) + m * stride + w] != seed(c) + static_cast<uint32_t>(m * words + w);
+      }
+    }
+    expect(wrong == 0, std::string("same-socket probe, ") + name + ": " + std::to_string(wrong) + " words wrong");
+  };
+
+  struct Arm {
+    const char *name;
+    Links links;
+    int bytes, items, slots;    // a message, the items of a launch, the messages of an item to each receiver
+    size_t stride = 0;          // bytes between messages, the senders' messages in between. 0: a region for each sender
+    bool stream = false, in_turn = false;  // L1 streaming hint, one launch for each receiver
+  };
+  const Arm arms[] = {
+      // links: 512 B messages, 3.9 MB launches
+      {"links, card 0 to 1", kOneWay, 512, 2560, 3},
+      {"links, cards 0 and 1 both ways", kPair, 512, 2560, 3},
+      {"links, pairs 0-1 and 2-3 both ways", kTwoPairs, 512, 2560, 3},
+      {"links, ring 0-1-2-3-0", kRing, 512, 2560, 3},
+      {"links, card 0 to 1, 2 and 3", kFanOut, 512, 2560, 1},
+      {"links, cards 1, 2 and 3 to 0", kFanIn, 512, 2560, 3},
+      // all four cards to their three peers
+      {"hop1_rs as it is: 512 B at 2 KB, 2560 items", kAll, 512, 2560, 1, 2048},
+      {"add_ag_send as it is: 256 B at 2 KB, 2560 items", kAll, 256, 2560, 1, 2048},
+      {"packed 512 B, 2560 items", kAll, 512, 2560, 1},
+      {"packed 256 B, 2560 items", kAll, 256, 2560, 2},
+      {"packed 128 B, 2560 items", kAll, 128, 2560, 4},
+      {"packed 64 B, 2560 items", kAll, 64, 2560, 8},
+      {"packed 512 B, L1 streaming, 2560 items", kAll, 512, 2560, 1, 0, true},
+      {"packed 512 B, 1280 items", kAll, 512, 1280, 2},
+      {"packed 512 B, 320 items", kAll, 512, 320, 8},
+      {"packed 512 B, 80 items", kAll, 512, 80, 32},
+      {"packed 512 B, 2560 items, one launch for each peer", kAll, 512, 2560, 1, 0, false, true},
+      {"packed 512 B, 15 KB launches", kAll, 512, 10, 1},
+      {"packed 512 B, 61 KB launches", kAll, 512, 40, 1},
+      {"packed 512 B, 246 KB launches", kAll, 512, 160, 1},
+      {"packed 512 B, 983 KB launches", kAll, 512, 640, 1},
+  };
+  const auto store = [](sycl::queue &q, const Arm &a, uint32_t *to0, uint32_t *to1, uint32_t *to2, size_t stride, uint32_t first) {
+    const sycl::nd_range<1> range(static_cast<size_t>(a.items), 10);  // hop 1's work-group
+    const auto launch = [&]<int W, bool Stream>() { q.parallel_for(range, BwStoreK<W, Stream>{to0, to1, to2, a.slots, stride, first}); };
+    if (a.stream) launch.template operator()<128, true>();
+    else if (a.bytes == 512) launch.template operator()<128, false>();
+    else if (a.bytes == 256) launch.template operator()<64, false>();
+    else if (a.bytes == 128) launch.template operator()<32, false>();
+    else launch.template operator()<16, false>();
+  };
+  for (int round = 0; round < kRounds; ++round)
+    for (const Arm &a : arms) {
+      const size_t words = static_cast<size_t>(a.bytes) / 4, count = static_cast<size_t>(a.items) * a.slots;
+      const size_t stride = a.stride ? a.stride / 4 : words;
+      const auto first = [&](int c) { return static_cast<size_t>(c) * (a.stride ? words : kRegion); };
+      const auto launch_bytes = [&](int c) { return count * a.bytes * (a.links[c][1] >= 0 ? 3 : 1); };
+      const auto launches = [&](int c) { return std::min<size_t>(2000, kRunBytes / launch_bytes(c)); };
+      if (round == 0) clear();
+      run(round, a.name, a.links, [&](int c) { return launches(c) * launch_bytes(c); }, [&](int c) {
+        auto &q = f.compute(c);
+        uint32_t *to[3];
+        for (int i = 0; i < 3; ++i) to[i] = a.links[c][i] < 0 ? nullptr : box[a.links[c][i]] + first(c);
+        for (size_t n = launches(c); n > 0; --n) {
+          if (!a.in_turn) store(q, a, to[0], to[1], to[2], stride, seed(c));
+          else for (uint32_t *one : to) store(q, a, one, nullptr, nullptr, stride, seed(c));
+        }
+        q.wait();
+      });
+      if (round == 0) check(a.name, a.links, words, count, stride, first);
+    }
+
+  if (copy_engine) {
+    uint32_t *src[kC];
+    for (int c = 0; c < kC; ++c) {
+      src[c] = static_cast<uint32_t *>(f.alloc(c, kRegion * 4));
+      std::iota(host.begin(), host.begin() + kRegion, seed(c));
+      f.compute(c).memcpy(src[c], host.data(), kRegion * 4).wait();
+      f.ready_for_peer_copies(c, box[c]);
+    }
+    const std::pair<const char *, Links> links[] = {{"card 0 to 1", kOneWay}, {"cards 0 and 1 both ways", kPair},
+                                                    {"ring 0-1-2-3-0", kRing}, {"every card to its three peers", kAll}};
+    for (int round = 0; round < kRounds; ++round)
+      for (const auto &[label, to] : links)
+        for (const size_t kib : {256, 1024, 4096}) {
+          const std::string name = std::string("copy engine, ") + label + ", " + std::to_string(kib) + " KiB copies";
+          const auto first = [&](int c) { return static_cast<size_t>(c) * kRegion; };
+          if (round == 0) clear();
+          std::printf("[RUN] %s\n", name.c_str());
+          run(round, name.c_str(), to, [&](int) { return kRunBytes; }, [&, &to = to](int c) {
+            std::vector<xenithium::l0::Queue::CopyOp> ops;
+            for (size_t n = 0; n < kRunBytes / (kib << 10); ++n)
+              ops.push_back({box[to[c][to[c][1] < 0 ? 0 : n % 3]] + first(c), src[c], kib << 10});
+            f.copy(c).copy_batch(ops);
+          });
+          if (round == 0) check(name.c_str(), to, kib << 8, 1, 0, first);
+        }
+    for (uint32_t *p : src) f.release(p);
+  }
+  for (uint32_t *p : box) f.release(p);
+}
+
 int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
   constexpr const char *kWireEnv[] = {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"};
@@ -1921,12 +2100,16 @@ int main(int argc, char **argv) {
   const auto loader = xenithium::l0::Loader::open();
   if (argc > 1) {
     const bool hops = std::strcmp(argv[1], "--shader-hop-profile") == 0, gather = std::strcmp(argv[1], "--bf16-attn-gather-test") == 0;
-    const bool ring = std::strcmp(argv[1], "--prefill-ring-test") == 0;
-    if ((!hops && !gather && !ring) || loader.size() < 8) {
-      std::printf("usage: xenithium-test-wire [--shader-hop-profile | --prefill-ring-test | --bf16-attn-gather-test], the options need eight cards\n");
+    const bool ring = std::strcmp(argv[1], "--prefill-ring-test") == 0, bw = std::strcmp(argv[1], "--same-socket-bw-probe") == 0;
+    const bool copy_engine = bw && argc > 2 && std::strcmp(argv[2], "--copy-engine") == 0;
+    if ((!hops && !gather && !ring && !bw) || (argc > 2 && !copy_engine) || loader.size() < 8) {
+      std::printf("usage: xenithium-test-wire [--shader-hop-profile | --prefill-ring-test | --bf16-attn-gather-test |\n"
+                  "                            --same-socket-bw-probe [--copy-engine]], the options need eight cards\n");
       return 2;
     }
-    if (hops) {
+    if (bw) {
+      test_same_socket_bw(loader, copy_engine);
+    } else if (hops) {
       setenv("XEN_PF_PROFILE", "1", 1);
       test_shader_hop_profile(loader);
     } else if (ring) {
