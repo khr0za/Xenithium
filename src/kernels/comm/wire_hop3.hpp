@@ -1214,9 +1214,11 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   }
   const int nslices = oct ? plan.dma_slices() : 1;
   if (oct && nslices >= 2) {
-    // Copy-Engine Intra-Socket RS + Cross-Socket Hop-3 DMA + Copy-Engine Intra-Socket AG:
-    // eliminates shader kUc P2P writes on Hop 1 and Hop 2 (14.3 GB/s x8 / ~26 GB/s x16 vs 6.5 GB/s shader).
-    if (split && plan.ce_rs_ag_fits(nslices, b16)) {
+    // Folded prefill multi-slice CE RS+AG (raw bcs writes into quad.inbox) is gated off:
+    // route folded prefill through the proven shader RS + q.memcpy Hop 3 + shader AG streaming ring below.
+    constexpr bool kEnablePrefillCeRsAg = false;
+    if constexpr (kEnablePrefillCeRsAg) {
+      if (split && plan.ce_rs_ag_fits(nslices, b16)) {
       const int ring = Plan::dma_ring_slots(nslices);
       const CeQuadInfo ce = ce_prepare_tp8(q, quad, n, ring);
       if (ce.ok()) {
@@ -1348,6 +1350,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         ce_record_last_event(q, quad, ev_ag_ce[nslices - 1]);
         return last_ev;
       }
+    }
     }
     if (copy_queue(q) != nullptr) {
       ce_clean_dirty_inbox(q, quad, pair_wire_words(n, quad.cards), wait_cycles, error);
