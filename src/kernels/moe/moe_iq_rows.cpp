@@ -982,6 +982,20 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
   }
 }
 
+// Super-block b0 + HB of an IQ2_* gate/up kernel (two SLM buffers). The reads of the next super-block's x go out before
+// this one's weight loads and go to SLM after its arithmetic, so that no thread waits for x alone. n_next: n, or 0 after
+// the last super-block. The reads run without a branch: the 24 registers are then free outside this function.
+template <typename DEC, int HB, int NT, bool ODD, int Units, int Mine, typename CTX>
+inline void iq_dp_sb_ahead(const IqDpArgs &a, const bf16 *const (&rp)[Mine], simd<uint64_t, Units * 16> rows, IqTile w0, IqTile w1,
+                           bool live, int b0, int j, int items, uint32_t buf, uint32_t buf_next, int n, int n_next, CTX &c,
+                           simd<float, kBank<DEC, NT>> &acc0, simd<float, kBank<DEC, NT>> &acc1) SYCL_ESIMD_FUNCTION {
+  const int next = b0 + HB + 1, n_x = a.prequant ? n_next : 0;
+  if (!a.prequant) iq_dp_stage_bf16<DEC::kIL>(rp, j, items, next, buf_next, n_next);
+  const auto x = iq_dp_read_gate<Units>(reinterpret_cast<const uint32_t *>(a.src), rows, j, items, next, n_x);
+  if (live) iq_dp_sb<DEC, HB, NT, ODD, false>(w0, w1, a.row_bytes, b0, buf, n, a.k_lo, a.k_hi, c, acc0, acc1);
+  iq_dp_store_gate<Units>(x, j, items, buf_next, n_x);
+}
+
 // Keep the same BF16 rounding point as the staged combine. Only a row
 // with one listed pick can have a single writer per output element.
 template <int Width>
@@ -1110,6 +1124,7 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles, int slice
   constexpr int kMine = (NT * 16 + min_items - 1) / min_items;
   // The 512-byte parts of a super-block that one item stages, at most.
   constexpr int kUnits = (NT * (DOWN ? kInt8ChunksPerSb : kGateParts) + min_items - 1) / min_items;
+  constexpr bool ahead = !DOWN && kIq2Dec<DEC>;
   // Down collects its output rows in the B buffers.
   static_assert(!DOWN || (single ? NT / 2 : NT) * 16 * 512 <= (single ? 1 : 2) * NT * kInt8SbTileStride);
   static_assert(2 * kBank<DEC, NT> * sizeof(float) <= 64 * 64);
@@ -1187,20 +1202,24 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles, int slice
             if constexpr (single) {
               iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0, sb0, n);
               esimd::barrier();
-            } else if (b0 + 1 < NB) {
+            } else if (!ahead && b0 + 1 < NB) {
               iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0 + 1, sb1, n);
             }
-            if (live) iq_dp_sb<DEC, 0, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb0, n, a.k_lo, a.k_hi, c, acc0, acc1);
+            if constexpr (ahead)
+              iq_dp_sb_ahead<DEC, 0, NT, ODD, kUnits>(a, rp, rows, w0, w1, live, b0, j, items, sb0, sb1, n, b0 + 1 < NB ? n : 0, c, acc0, acc1);
+            else if (live) iq_dp_sb<DEC, 0, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb0, n, a.k_lo, a.k_hi, c, acc0, acc1);
             esimd::barrier();
             if constexpr (P == 2) {
               if (b0 + 1 < NB) {
                 if constexpr (single) {
                   iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0 + 1, sb1, n);
                   esimd::barrier();
-                } else if (b0 + 2 < NB) {
+                } else if (!ahead && b0 + 2 < NB) {
                   iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0 + 2, sb0, n);
                 }
-                if (live) iq_dp_sb<DEC, 1, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb1, n, a.k_lo, a.k_hi, c, acc0, acc1);
+                if constexpr (ahead)
+                  iq_dp_sb_ahead<DEC, 1, NT, ODD, kUnits>(a, rp, rows, w0, w1, live, b0, j, items, sb1, sb0, n, b0 + 2 < NB ? n : 0, c, acc0, acc1);
+                else if (live) iq_dp_sb<DEC, 1, NT, ODD, DOWN>(w0, w1, a.row_bytes, b0, sb1, n, a.k_lo, a.k_hi, c, acc0, acc1);
                 esimd::barrier();
               }
             }
