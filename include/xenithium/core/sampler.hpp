@@ -13,11 +13,11 @@
 // (probability p(draft), the most a deterministic draft can get, and the output follows p). So a seeded request writes
 // the same text whatever the draft depth its step gave it (alone, or one of 8 streams).
 //
-// Coupled drafting: a request on the candidate path (temperature > 0, top_k in [1, kMaxCandidates]) draws
-// by Gumbel-max instead, argmax over its kept set of log w + util::gumbel(key, position, token), and hands the same
-// (key, position, 1 / T) to the drafter (draft_noise), which picks argmax of logit / T + the same noise: its draft is
-// then the target's token whenever the two distributions put their noise-perturbed maxima on the same token (the
-// acceptance rises from p(argmax q) toward sum min(p, q)). Still a function of (seed, position) only.
+// Coupled drafting: a filtered sampled request (temperature > 0 with top_k in [1, kMaxCandidates], min_p > 0, or
+// top_p < 1) draws by Gumbel-max instead, argmax over its kept set of log w + util::gumbel(key, position, token), and
+// hands the same (key, position, 1 / T) to the drafter (draft_noise), which picks argmax of logit / T + the same noise:
+// its draft is then the target's token whenever the two distributions put their noise-perturbed maxima on the same
+// token (the acceptance rises from p(argmax q) toward sum min(p, q)). Still a function of (seed, position) only.
 //
 // Speed: with top_k in [1, kMaxCandidates] (the checkpoint default is 20) the row is
 // read once. Only the tokens a modifier touches (logit_bias, the penalties' seen tokens) get
@@ -101,7 +101,7 @@ class Sampler {
     int32_t pick = -1;                             // the greedy pick (T <= 0), else -1
     std::vector<std::pair<int32_t, float>> mods;   // touched tokens and their processed logits
     std::vector<uint8_t> flag;                     // [vocab]: 1 = in mods (cleared after each call)
-    std::vector<float> work;
+    std::vector<float> work, block_max;
     std::vector<int32_t> idx;
     std::vector<double> w;                         // kept tokens' unnormalised weights (parallel to idx)
   };
