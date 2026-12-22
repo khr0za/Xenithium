@@ -81,6 +81,8 @@ xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling
 target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(muse-glimmer-arch LIBS xenithium_model)  # Muse Glimmer 1.5 arch module: config, tensor map, dense plan and budget on a sparse checkpoint, the CPU reference vs transformers
+target_compile_definitions(xenithium-test-muse-glimmer-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-arch LIBS xenithium_model)  # GLM-5.3-Flash arch module: config, tensor roles, validate / dense plan / budget on a synthetic pack
 target_compile_definitions(xenithium-test-glm53-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(deepseek4-arch LIBS xenithium_model xenithium_text)

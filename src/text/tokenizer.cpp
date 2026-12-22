@@ -293,6 +293,10 @@ size_t match_flint(const char32_t *c, size_t hi, size_t i) {
 //   \p{N}{1,3}
 //    ?[^\s\p{L}\p{N}]+[\r\n/]*
 //   \s*[\r\n]+ | \s+(?!\S) | \s+
+// Muse-Glimmer-1.5 ships the same expression in its tokenizer.json (kO200kWords).
+constexpr std::string_view kO200kWords =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
 // End of the match at c[i] in c[0, n). A code point that no alternative takes is a piece of its own.
 size_t match_o200k(const char32_t *c, size_t n, size_t i) {
   if (const size_t e = match_cased_words(c, n, i)) return e;
@@ -463,7 +467,7 @@ struct Tokenizer::Impl {
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
   bool joyai = false;  // with flint: the joyai-llm sequence (split 3 is kJoyaiWords)
-  bool o200k = false;  // the pre-tokenizer is the inkling2 (o200k) expression (match_o200k)
+  bool o200k = false;  // the pre-tokenizer is the o200k expression (match_o200k: inkling2, Muse-Glimmer-1.5)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
   // becomes its UTF-8 bytes' <0xXX> tokens; decoding maps U+2581 back to ' ', joins each run of byte tokens (a run that is
@@ -556,7 +560,8 @@ bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
   const json::Value &split = seq->arr[0], &bl = seq->arr.back();
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
-  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM && *rx != kSplitPatternN3)))
+  o200k = !flint && rx && *rx == kO200kWords;
+  if (!flint && !o200k && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM && *rx != kSplitPatternN3)))
     return fail("pre_tokenizer: split pattern not implemented");
   split_digits = !flint && *rx == kSplitPatternN3 ? 3 : 1;
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden

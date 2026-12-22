@@ -237,4 +237,7 @@ std::unique_ptr<ChatFormat> make_deepseek41_chat_format();
 // Inkling 2 Mini's format (template_inkling2.cpp): the prompt comes from the pack's chat_template.jinja (no built-in
 // renderer); the qwen3 reasoning + XML tool-call parser.
 std::unique_ptr<ChatFormat> make_inkling2_chat_format();
+// Muse-Glimmer-1.5's format (parser_muse_glimmer.cpp): one recipient per message + <atem:invoke> tool calls. The prompt
+// comes from the checkpoint's chat_template.jinja (no built-in renderer).
+std::unique_ptr<ChatFormat> make_muse_glimmer_chat_format();
 }  // namespace xenithium:text

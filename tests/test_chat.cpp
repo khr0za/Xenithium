@@ -667,6 +667,37 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Muse-Glimmer-1.5 (arch muse_glimmer): the Jinja renderer over its template against transformers' renders, and its
+  // recipient / atem parser. It has no built-in renderer.
+  size_t mg_render = 0, mg_parser = 0;
+  {
+    json::Value mg;
+    auto fmt_mg = text::open_chat_format("muse_glimmer");
+    if (check(fmt_mg != nullptr, "open_chat_format(muse_glimmer)") && load_golden(default_golden("chat_golden_muse_glimmer.json"), mg)) {
+      auto named = [](const json::Value &c, const std::string &prefix) {
+        json::Value cc = c;
+        cc.set("name", json::Value::string(prefix + *c.get_string("name")));
+        return cc;
+      };
+      const auto &r = mg.get_array("render")->arr;
+      std::string note;
+      auto jf = text::open_chat_format("muse_glimmer", "", default_golden("muse_glimmer_chat_template.jinja"), &note);
+      if (check(jf != nullptr, "jinja muse_glimmer: " + note)) {
+        for (const auto &c : r) {
+          json::Value cc = named(c, "jinja-muse_glimmer/"), opts = *c.get("options");
+          opts.set("bos_token", json::Value::string("<|begin_of_text|>"));  // from tokenizer_config.json when a folder is served
+          cc.set("options", std::move(opts));
+          render_case(*jf, cc);
+        }
+      }
+      const auto &pc = mg.get_array("parser")->arr;
+      for (const auto &c : pc) parser_case(*fmt_mg, named(c, "muse_glimmer/"));
+      mg_render = r.size(), mg_parser = pc.size();
+    } else {
+      check(false, "chat_golden_muse_glimmer.json");
+    }
+  }
+
   // The Jinja renderer (text/jinja.hpp) over each checkpoint's own template against the same golden renders: the
   // interpreter's gate. A checkpoint that is not on this machine is skipped.
   size_t jinja_cases = 0;
@@ -677,7 +708,8 @@ int main(int argc, char **argv) {
       const char *arch, *dir, *golden;
     } sets[] = {{"qwen38", "qwen38-w4a16", "chat_golden.json"},
                 {"llama", "nanbeige43-33b-int4", "chat_golden_nanbeige.json"},
-                {"flint", "flint-int4", "chat_golden_flint.json"}};
+                {"flint", "flint-int4", "chat_golden_flint.json"},
+                {"muse_glimmer", "Muse-Glimmer-1.5-30B-Uncensored", "chat_golden_muse_glimmer.json"}};
     for (const auto &st : sets) {
       const std::string dir = models + "/" + st.dir;
       std::ifstream probe(dir + "/tokenizer_config.json");
@@ -717,9 +749,9 @@ int main(int argc, char **argv) {
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
-              "glm53 %zu render (+ jinja), %zu parser; deepseek41 %zu jinja render, %zu parser; jinja %zu render cases\n",
+              "glm53 %zu render (+ jinja), %zu parser; deepseek41 %zu jinja render, %zu parser; muse_glimmer %zu jinja render, %zu parser; jinja %zu render cases\n",
               render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, glm_render, glm_parser, ds_render, ds_parser,
-              jinja_cases);
+              mg_render, mg_parser, jinja_cases);
   std::printf("chat: %d tool-call recovery cases\n", g_recovery);
   std::printf("chat: qwen4 %zu render cases (%zu with ids), %zu parser cases; its Jinja template %zu of %zu renders identical\n", q4.render, q4.ids,
               q4.parser, q4.jinja_same, q4.jinja);
