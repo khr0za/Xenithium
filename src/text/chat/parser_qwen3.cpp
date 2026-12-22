@@ -104,7 +104,8 @@ class Qwen3Parser final : public text::OutputParser {
   // <tool_call> and <function=) and between </function> and </tool_call> is dropped, except
   // that a preamble closed by </tool_call> with no <function= is read as a Hermes-style JSON
   // call ({"name": ..., "arguments": ...}); inside the arguments everything but </function> is
-  // argument text, and a </tool_call> outside any <parameter=> also closes the call.
+  // argument text, and a </tool_call> outside any <parameter=> also closes the call (Qwen4: a </parameter> inside a line
+  // is the value's text, as in qwen4_args).
   void pass2(Lit k, std::string_view t) {
     if (k == kSpecial) return;
     switch (s2_) {
@@ -158,7 +159,7 @@ class Qwen3Parser final : public text::OutputParser {
         if (k == kFuncEnd) return end_call(), void(s2_ = kBetween);
         if (k == kToolEnd && !in_param_) return end_call(), void(s2_ = kContent), void(line_start_ = false);
         if (k == kParamStart) in_param_ = true;
-        else if (k == kParamEnd) in_param_ = false;
+        else if (k == kParamEnd && (!qwen4_ || args_.ends_with('\n'))) in_param_ = false;
         args_ += t;
         return;
       case kBetween:

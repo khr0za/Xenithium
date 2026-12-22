@@ -481,6 +481,24 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
           "qwen4 reasoning_effort off alone");
   }
   // A segmented format: "auto" keeps the built-in renderer (a flat Jinja string cannot tokenize message data apart).
+  {  // a value that quotes the call markup: a </parameter> inside a line ends nothing, so a </tool_call> after it is text too
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"content":{"type":"string"}}}}}])", tools);
+    const std::string value = "Use:\n<tool_call>\n  <parameter name=\"a\">1</parameter>\n</tool_call>\nDone.";
+    const std::string reply = "<tool_call>\n<function=w>\n<parameter=content>\n" + value + "\n</parameter>\n</function>\n</tool_call>";
+    for (const size_t step : {size_t{1}, size_t{7}, reply.size()}) {  // streamed in pieces and whole
+      auto parser = text::open_chat_format("qwen4")->parser(false, &tools);
+      std::vector<text::Delta> d;
+      for (size_t i = 0; i < reply.size(); i += step) parser->feed(std::string_view(reply).substr(i, step), d);
+      parser->finish(d);
+      std::string args;
+      for (const auto &x : d)
+        if (x.kind == text::Delta::tool_args) args += x.text;
+      json::Value v;
+      const std::string *got = json::parse(args, v) ? v.get_string("content") : nullptr;
+      check(parser->tool_calls() == 1 && got && *got == value, "qwen4 parser: a value that quotes the markup is kept whole (pieces of " + std::to_string(step) + "): " + args);
+    }
+  }
   check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
   {
     const char *tmp = std::getenv("TMPDIR");
