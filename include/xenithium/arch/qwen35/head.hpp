@@ -117,6 +117,9 @@ class Head {
   void set_ext(const std::vector<const bf16 *> &pools, int32_t base) { ext_ = pools, ext_base_ = base; }
   // the embedding of `rows` ids (device or pinned host) on queue q from card c's table
   sycl::event gather_on(sycl::queue &q, int c, const int32_t *ids, int rows, bf16 *out) const;
+  // arch muse_glimmer: the weightless norm of gathered rows, in place (the target's first residual; the DFlash drafter
+  // reads the rows without it). The other archs launch nothing and get `gathered` back.
+  sycl::event embed_norm(sycl::queue &q, int rows, bf16 *x, const sycl::event &gathered) const;
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }
   int hidden() const { return hidden_; }
   int vocab_per_card() const { return vpc_; }
@@ -126,7 +129,9 @@ class Head {
   Fabric &fab_;
   int hidden_ = 0, vpc_ = 0, rows_ = kRows;
   float eps_ = 1e-6f;
-  int plain_ = 0;  // the final norm (kernels::rms_norm plain): 1 = arch llama's w x norm(x), 2 = arch flint's (one rounding)
+  int plain_ = 0;  // the final norm (kernels::rms_norm plain): 1 = arch llama's w x norm(x), 2 = arch flint's and muse_glimmer's (one rounding)
+  bool embed_norm_ = false;
+  float logit_mult_ = 1.f, logit_cap_ = 0.f;  // arch muse_glimmer: the logits every reader sees are cap x tanh(mult x / cap)
   std::vector<Card> cards_;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
   std::vector<Events> ev_;

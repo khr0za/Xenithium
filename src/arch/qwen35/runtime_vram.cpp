@@ -21,7 +21,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
   v.scratch_bytes += Head::bytes_of(cfg, dims.cards, opt.head_rescore > 0, dims.rows_cap).total();
   v.scratch_bytes += HeadCands::card_bytes(Head::card_vocab(cfg, dims.cards), dims.rows_cap);
   v.scratch_bytes += Mlp::bytes_of(cfg, dims.cards, dims.rows_cap).total();
-  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(opt, dims.cards))
+  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(cfg, opt, dims.cards))
     v.scratch_bytes += Mlp::rows_bytes_of(cfg, dims.cards, opt.prefill_chunk, *rows).total();
   if (loads_mtp(opt)) {
     const MtpBytes mtp = Mtp::bytes_of(cfg, dims.cards, card, mtp_options_of(opt, eight_rows));
@@ -33,15 +33,15 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
     v.scratch_bytes += flint::moe_rows_card_bytes(cfg, dims.cards, opt.prefill_chunk) +
                        kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, dims.cards));
   if (opt.prefill_w4_a8) v.scratch_bytes += kernels::w4a16_pf_a8_scratch_bytes(opt.prefill_chunk, prefill_a8_max_k(cfg));
-  if (!eight_rows) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, dims.cards));  // (Model::a8_rows_init)
+  if (!eight_rows && !cfg.w_dense) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, dims.cards));  // (Model::a8_rows_init)
   return v;
 }
 
 }  // namespace
 
 ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs) {
-  const bool llama = cfg.llama(), flint = cfg.flint, eight_rows = llama || flint;
-  const ModelOptions run = arch_options(opt, llama, flint);  // the options the load runs with
+  const bool eight_rows = cfg.llama() || cfg.flint;
+  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed());  // the options the load runs with
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const GdnSet gdn = GdnSet::layout(cfg, cards);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);

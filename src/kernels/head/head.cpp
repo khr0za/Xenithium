@@ -1,4 +1,5 @@
 #include "xenithium/kernels/head/head.hpp"
+#include "xenithium/kernels/drafter/logit_cap.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/util/gumbel.hpp"
 
@@ -32,6 +33,7 @@ inline uint64_t make_key(float logit, uint32_t global_index) {
 }
 
 class EmbedGather;
+class CapLogits;
 class EmbedGatherExt;
 template <bool WIRE>
 class PickMerge;
@@ -104,6 +106,15 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
 }
 
 }  // namespace
+
+sycl::event cap_logits(sycl::queue &q, int rows, int n, float *logits, float mult, float cap) {
+  constexpr size_t kItems = 512;
+  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(n);
+  return q.parallel_for<CapLogits>(sycl::nd_range<1>((total + kItems - 1) / kItems * kItems, kItems), [=](sycl::nd_item<1> it) {
+    const size_t i = it.get_global_id(0);
+    if (i < total) logits[i] = capped_logit(logits[i], mult, cap);
+  });
+}
 
 sycl::event embed_gather(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res) {
   if (hidden > 0 && hidden % head_esimd::kEmbedChunk == 0)
