@@ -2,15 +2,19 @@
 #include "xenithium/kernels/comm/wire.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -3095,6 +3099,117 @@ sycl::event copy_add_mhc_post_pre_impl(sycl::queue &q, const hop3::Plan &plan, c
       .done;
 }
 }  // namespace
+
+namespace {
+// Prints one [WIREHOP] line for each folded eight-card sum. Its own thread polls the events, so no submission waits.
+class HopReport {
+ public:
+  void add(int card, int tokens, bool mhc, hop3::HopLaunches launches) {
+    std::lock_guard<std::mutex> lk(mu_);
+    calls_[static_cast<size_t>(card)].push_back({tokens, mhc, std::move(launches)});
+    if (!printer_.joinable()) printer_ = std::jthread([this](std::stop_token stop) { run(stop); });
+  }
+
+ private:
+  struct Call {
+    int tokens = 0;
+    bool mhc = false;
+    hop3::HopLaunches launches;
+  };
+  using Set = std::array<Call, kWireOctMax>;  // the same sum on every card
+  using Times = std::array<double, hop3::kHops + 2>;  // us per token: the hops, the gaps between launches, the total
+
+  void run(std::stop_token stop) {
+    try {
+      for (int index = 0;;) {
+        Set set;
+        if (take(set)) print(index++, set);
+        else if (stop.stop_requested()) return;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[KPROF] [WIREHOP] stopped: %s\n", e.what());
+    }
+  }
+
+  bool take(Set &set) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto &card : calls_)
+      if (card.empty() || card.front().launches.back().second.get_info<sycl::info::event::command_execution_status>() !=
+                              sycl::info::event_command_status::complete)
+        return false;
+    for (size_t c = 0; c < set.size(); ++c) {
+      set[c] = std::move(calls_[c].front());
+      calls_[c].pop_front();
+    }
+    return true;
+  }
+
+  void print(int index, const Set &set) {
+    namespace ep = sycl::info::event_profiling;
+    std::array<Times, kWireOctMax> us{};
+    for (size_t c = 0; c < set.size(); ++c) {
+      const auto &launches = set[c].launches;
+      const double scale = 1e-3 / set[c].tokens;
+      const uint64_t begin = launches.front().second.get_profiling_info<ep::command_start>();
+      if (c == 0 && index == 0) begin_ = begin;
+      if (c == 0) begin_ms_ = static_cast<double>(begin - begin_) * 1e-6;
+      double busy = 0.0;
+      for (const auto &[hop, ev] : launches) {
+        const double t = scale * static_cast<double>(ev.get_profiling_info<ep::command_end>() -
+                                                     ev.get_profiling_info<ep::command_start>());
+        us[c][static_cast<size_t>(hop)] += t;
+        busy += t;
+      }
+      const double total =
+          scale * static_cast<double>(launches.back().second.get_profiling_info<ep::command_end>() - begin);
+      us[c][hop3::kHops] = total - busy;
+      us[c][hop3::kHops + 1] = total;
+    }
+    std::string line = "[KPROF] [WIREHOP] call=" + std::to_string(index) + " t_ms=" + std::to_string(begin_ms_) +
+                       " tokens=" + std::to_string(set[0].tokens) + " mhc=" + std::to_string(set[0].mhc);
+    const auto group = [&](const char *name, const Times &t) {
+      char text[200];
+      std::snprintf(text, sizeof text,
+                    " | %s total_us_per_tok=%.2f hop1_rs=%.2f hop1_take=%.2f hop3_cross=%.2f add_ag_send=%.2f "
+                    "ag_take_mhc=%.2f gap=%.2f",
+                    name, t[6], t[0], t[1], t[2], t[3], t[4], t[5]);
+      line += text;
+    };
+    const auto mean = [&](size_t lo, size_t hi) {
+      Times t{};
+      for (size_t c = lo; c < hi; ++c)
+        for (size_t i = 0; i < t.size(); ++i) t[i] += us[c][i] / static_cast<double>(hi - lo);
+      return t;
+    };
+    // The card that waits least shows the work in a stage. The mean less this value is mostly wait time.
+    Times least = us[0];
+    for (const Times &t : us)
+      for (size_t i = 0; i < t.size(); ++i) least[i] = std::min(least[i], t[i]);
+    group("mean", mean(0, 8));
+    group("cards0-3", mean(0, 4));
+    group("cards4-7", mean(4, 8));
+    group("least", least);
+    std::fprintf(stderr, "%s\n", line.c_str());
+  }
+
+  std::mutex mu_;
+  std::array<std::deque<Call>, kWireOctMax> calls_;
+  uint64_t begin_ = 0;     // card 0's clock at the first sum
+  double begin_ms_ = 0.0;  // the start of the printed sum after it
+  std::jthread printer_;   // last: it stops before the rest goes
+};
+}  // namespace
+
+bool hop3::hop_profile(const sycl::queue &q) {
+  static const bool on = util::env_flag("XEN_PF_PROFILE");
+  return on && q.has_property<sycl::property::queue::enable_profiling>();
+}
+
+void hop3::hop_report(int card, int tokens, bool mhc, HopLaunches launches) {
+  static HopReport report;
+  report.add(card, tokens, mhc, std::move(launches));
+}
 
 sycl::queue *hop3::copy_queue(sycl::queue &q) {
   if (q.get_device().get_backend() != sycl::backend::ext_oneapi_level_zero || queue_is_recording(q)) return nullptr;

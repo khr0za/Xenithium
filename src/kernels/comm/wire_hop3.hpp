@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "mailbox_esimd.hpp"
 #include "xenithium/kernels/residual/mhc.hpp"
@@ -484,6 +486,18 @@ struct CeReduceHandle {
   sycl::event ev_dma{};
   sycl::event ev_ag_ce{};
 };
+
+// XEN_PF_PROFILE on profiling queues: the launches of one folded eight-card prompt sum on the shader ring, in queue order.
+//   hop1_rs      pack and store the partials into the three peers of the socket
+//   hop1_take    wait for the peers' partials and add them
+//   hop3_cross   copy the socket's sum to the other socket
+//   add_ag_send  wait for the other socket's sum, add it and store the result into the three peers
+//   ag_take_mhc  wait for the peers' results, take them and run the mHC mixer (fused sums)
+enum class Hop { hop1_rs, hop1_take, hop3_cross, add_ag_send, ag_take_mhc };
+inline constexpr int kHops = 5;
+using HopLaunches = std::vector<std::pair<Hop, sycl::event>>;
+bool hop_profile(const sycl::queue &q);
+void hop_report(int card, int tokens, bool mhc, HopLaunches launches);
 
 void check_dma(sycl::queue &q, const WireQuad &quad);
 bool wide_rs_i8_enabled(sycl::queue &q);
@@ -1364,6 +1378,12 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       float *recv_own_base = plan.receive(dma.buf[card]);
       const bool is_i8 = plan.format == Format::i8;
       const Format fmt = plan.format;
+      const bool profile = plan.token_width < plan.n && hop_profile(q);
+      HopLaunches launches;
+      auto timed = [&](Hop hop, const sycl::event &ev) {
+        if (profile) launches.emplace_back(hop, ev);
+        return ev;
+      };
 
       auto run_rs_slice = [&]<bool B16>(int tok0, int ntok, float *send_s, uint32_t *epoch_s) -> sycl::event {
         const sycl::nd_range<2> qrange({static_cast<size_t>(ntok), stripes}, {1, stripes});
@@ -1374,7 +1394,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
                                                                wait_cycles, error, send_s,
                                                                plan.slice_scales(send_s, ntok), epoch_s, input});
         }
-        q.parallel_for(qrange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, tok0, zero, input});
+        timed(Hop::hop1_rs,
+              q.parallel_for(qrange, OctRsSendK<MoeRows, B16, Input>{qp, slot_base, token_width, tok0, zero, input}));
         if (fuse_i8) {
           return q.parallel_for(
               qrange, OctRsTakeSliceI8K<MoeRows, B16, Input>{qp, slot_base, stripes, token_width, tok0, zero,
@@ -1398,8 +1419,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         uint32_t *epoch_s = sent + slice_epoch_off(slot);
         const sycl::event ev_ready = b16 ? run_rs_slice.template operator()<true>(tok0, ntok, send_s, epoch_s)
                                          : run_rs_slice.template operator()<false>(tok0, ntok, send_s, epoch_s);
-        (void)ev_ready;
-        q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok));
+        timed(Hop::hop1_take, ev_ready);
+        timed(Hop::hop3_cross, q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok)));
       };
 
       // Full 4-slot streaming ring: fill all min(nslices, 4) slots upfront on q (UR-managed cross-socket copy).
@@ -1414,15 +1435,18 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         float *send_s = send + static_cast<size_t>(slot) * s_stride;
         float *recv_own_s = recv_own_base + static_cast<size_t>(slot) * s_stride;
         const sycl::event ev_add = wait_add_rs_slice(q, plan, wire, slot, tok0, ntok, send_s, recv_own_s, out, fuse_mhc);
+        timed(Hop::add_ag_send, ev_add);
         if (k >= 1 && k + kMaxDmaSlices - 1 < nslices) submit_rs_dma(k + kMaxDmaSlices - 1);
         if (fuse_mhc) {
-          last_ev = gather_take_mhc_post_pre_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out, *mhc, fn_vnni);
+          last_ev = timed(Hop::ag_take_mhc, gather_take_mhc_post_pre_slice(q, plan, qp, tok0, ntok, wait_cycles, error,
+                                                                           out, *mhc, fn_vnni));
         } else if (static_cast<size_t>(ntok) * stripes > mail::kQuadSplitItems) {
-          last_ev = gather_take_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out);
+          last_ev = timed(Hop::ag_take_mhc, gather_take_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out));
         } else {
           last_ev = ev_add;
         }
       }
+      if (profile) hop_report(quad.card, tokens, fuse_mhc, std::move(launches));
       return last_ev;
     }
   }

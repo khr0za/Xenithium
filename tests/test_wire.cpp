@@ -6,6 +6,7 @@
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 // test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sycl/sycl.hpp>
@@ -1370,13 +1372,165 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
   for (void *p : mem) f.release(p);
 }
 
-int main() {
+// Fused eight-card sums as a 2,017-row prompt submits them (fold 8, 1,024 then 993 tokens, four sums a layer, 40 layers),
+// timed by hop: [WIREHOP] lines on stderr, four for each layer. Opt-in (--shader-hop-profile). Shader ring only: no
+// same-socket copy-engine command runs, not even the prewarm.
+static void test_shader_hop_profile(const xenithium::l0::Loader &loader) {
+  constexpr int kC = 8, kH = 5120, kFold = 8, kN = kH * kFold, kCap = k::kPairRows * kFold, kCalls = 160;
+  constexpr int kTokens[2] = {1024, 993};
+  constexpr size_t kElems = static_cast<size_t>(kCap) * kH, kResElems = 4 * kElems;
+  xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, true);
+  k::mhc_cache_set(true);
+  k::MhcShape s;
+  s.hidden = kH, s.rows_cap = kCap, s.eps = 1e-6f, s.norm_eps = 1e-20f, s.lag_pre = true;
+
+  std::mt19937 rng(2317);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> h(kElems), base(k::kMhcMixes), norm(kH);
+  std::vector<bf16> h_res(kResElems), fn(static_cast<size_t>(k::kMhcMixes) * 4 * kH);
+  const float scale[3] = {0.06f, 0.045f, 0.09f};
+  for (auto &v : h_res) v = nd(rng);
+  for (auto &v : fn) v = nd(rng) * 0.03f;
+  for (auto &v : base) v = nd(rng);
+  for (auto &v : norm) v = 1.f + 0.2f * nd(rng);
+
+  struct Card {
+    float *part, *norm;
+    bf16 *out, *res, *x;
+    k::MhcMix *mix;
+    k::MhcWeights weights;
+    k::MhcScratch scratch;
+    k::PairWire wire;
+  } cards[kC];
+  std::vector<void *> mem;
+  k::WireQuad quad;
+  quad.cards = kC, quad.dma.n_max = kN, quad.dma.token_width = kH;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto zeroed = [&](size_t bytes) {
+      mem.push_back(f.alloc(c, bytes));
+      q.memset(mem.back(), 0, bytes).wait();
+      return mem.back();
+    };
+    const auto upload = [&](const void *src, size_t bytes, size_t alloc_bytes = 0) {
+      void *p = zeroed(std::max(bytes, alloc_bytes));
+      q.memcpy(p, src, bytes).wait();
+      return p;
+    };
+    Card &b = cards[c];
+    for (auto &v : h) v = nd(rng);
+    b.part = static_cast<float *>(upload(h.data(), kElems * sizeof(float)));
+    b.norm = static_cast<float *>(upload(norm.data(), kH * sizeof(float)));
+    b.out = static_cast<bf16 *>(zeroed(kElems * sizeof(bf16)));
+    b.res = static_cast<bf16 *>(upload(h_res.data(), kResElems * sizeof(bf16)));
+    b.x = static_cast<bf16 *>(zeroed(kElems * sizeof(bf16)));
+    b.mix = static_cast<k::MhcMix *>(zeroed(kCap * sizeof(k::MhcMix)));
+    // 16 MiB, like the model's weight blocks: mhc packs the weights of a smaller allocation again on every call.
+    b.weights = {static_cast<bf16 *>(upload(fn.data(), fn.size() * sizeof(bf16), size_t(16) << 20)),
+                 static_cast<float *>(upload(base.data(), base.size() * sizeof(float))),
+                 static_cast<float *>(upload(scale, sizeof scale))};
+    b.scratch.part = static_cast<float *>(zeroed(k::mhc_part_floats(s) * sizeof(float)));
+    b.scratch.count = static_cast<uint32_t *>(zeroed(k::mhc_count_words(s) * sizeof(uint32_t)));
+    b.wire.error = static_cast<uint32_t *>(zeroed(4096));
+    b.wire.wait_cycles = 2800000000ull;
+    b.wire.quad.dma.hold = static_cast<float *>(zeroed(static_cast<size_t>(k::kPairRows) * kN * sizeof(float)));
+    b.wire.quad.dma.sent = static_cast<uint32_t *>(zeroed(k::kOctDmaFlagBytes));
+    const size_t inbox_bytes = k::pair_wire_words(kN, kC) * sizeof(uint32_t);
+    quad.inbox[c] = static_cast<uint32_t *>(zeroed(inbox_bytes));
+    for (int o = c & ~3; o < (c & ~3) + 4; ++o)
+      if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), quad.inbox[c], inbox_bytes) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_shader_hop_profile: zeContextMakeMemoryResident failed");
+    k::pair_wire_init(q, kN, quad.inbox[c], kC).wait();
+    quad.dma.buf[c] = static_cast<float *>(zeroed(k::oct_dma_buf_elems(kN) * sizeof(float)));
+    quad.dma.flags[c] = static_cast<uint32_t *>(f.alloc_host(c, k::kOctDmaFlagBytes));
+    std::memset(quad.dma.flags[c], 0, k::kOctDmaFlagBytes);
+    mem.push_back(quad.dma.flags[c]);
+  }
+  bool fused = true;
+  for (int c = 0; c < kC; ++c) {
+    k::PairWire &w = cards[c].wire;
+    auto *hold = w.quad.dma.hold;
+    auto *sent = w.quad.dma.sent;
+    w.quad = quad, w.quad.card = c, w.quad.dma.hold = hold, w.quad.dma.sent = sent;
+    for (const int t : kTokens) {
+      w.quad.dma.live_tokens = t;
+      fused = fused && k::oct_dma_mhc_post_pre_supported(&w, s, (t + kFold - 1) / kFold, cards[c].norm);
+    }
+  }
+  expect(fused, "shader hop profile set-up: fused eight-card sums supported");
+  if (!fused) return;
+
+  // The second run empties the queues after each layer, to see whether a short pause keeps the fast speed.
+  for (const bool drain : {false, true}) {
+    const std::string name = "shader ring, fold 8, 160 fused sums, " +
+                             std::string(drain ? "queues emptied every 4 sums" : "back to back");
+    std::this_thread::sleep_for(std::chrono::seconds(1));  // start cool, and let the last [WIREHOP] lines out
+    std::printf("[RUN] %s\n", name.c_str());
+    for (int c = 0; c < kC; ++c) {
+      const Card &b = cards[c];
+      k::mhc_pre(f.compute(c), s, kCap, b.res, b.weights, b.scratch, b.norm, b.x, b.mix);
+    }
+    f.drain();
+    const auto start = std::chrono::steady_clock::now();
+    const auto submit = [&](int c, int lo, int hi) {
+      const Card &b = cards[c];
+      for (int call = lo; call < hi; ++call) {
+        const int tokens = kTokens[call & 1];
+        k::PairWire w = b.wire;
+        w.quad.dma.live_tokens = tokens;
+        k::pair_reduce_mhc_post_pre(f.compute(c), (tokens + kFold - 1) / kFold, kN, b.part, w, call & 1, b.out, s, b.res,
+                                    b.weights, b.scratch, b.norm, b.x, b.mix, b.mix);
+      }
+    };
+    const int step = drain ? 4 : kCalls;
+    for (int lo = 0; lo < kCalls; lo += step) {
+      {
+        std::vector<std::jthread> threads;
+        for (int c = 0; c < kC; ++c) threads.emplace_back([&, c] { submit(c, lo, lo + step); });
+      }
+      f.drain();
+    }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    std::printf("[TIME] %s: %.2f us per token (sum and mHC)\n", name.c_str(), us / (kCalls / 2 * (kTokens[0] + kTokens[1])));
+
+    size_t differ = 0, not_finite = 0;
+    int timeouts = 0;
+    std::vector<uint16_t> want(kElems), got(kElems);
+    for (int c = 0; c < kC; ++c) {
+      uint32_t e = 0;
+      f.compute(c).memcpy(got.data(), cards[c].out, kElems * sizeof(bf16));
+      f.compute(c).memcpy(&e, cards[c].wire.error, sizeof e).wait();
+      timeouts += e != 0;
+      if (c == 0) want = got;
+      for (size_t i = 0; i < kElems; ++i) {
+        differ += got[i] != want[i];
+        not_finite += (got[i] & 0x7f80u) == 0x7f80u;
+      }
+    }
+    expect(differ == 0 && not_finite == 0 && timeouts == 0,
+           name + ": every card equal (" + std::to_string(differ) + " words differ, " + std::to_string(not_finite) +
+               " not finite, " + std::to_string(timeouts) + " cards timed out)");
+  }
+  for (void *p : mem) f.release(p);
+}
+
+int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
   for (const char *name : {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"}) {
     const char *v = std::getenv(name);
     std::printf("[ENV] %s=%s\n", name, v ? v : "(unset)");
   }
   const auto loader = xenithium::l0::Loader::open();
+  if (argc > 1) {
+    if (std::strcmp(argv[1], "--shader-hop-profile") != 0 || loader.size() < 8) {
+      std::printf("usage: xenithium-test-wire [--shader-hop-profile], the option needs eight cards\n");
+      return 2;
+    }
+    setenv("XEN_PF_PROFILE", "1", 1);
+    test_shader_hop_profile(loader);
+    std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+  }
   xenithium::Fabric f(loader, {0, 1}, false);
   constexpr int kRowsMax = 64, kNMax = 5120, kCalls = 3;
   float *part[2];
