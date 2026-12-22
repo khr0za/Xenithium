@@ -2420,7 +2420,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   };
   const bool fuse_hop3_mhc = !hattn_ && !dump && !prun_ && !krun && (nc_ == k::kWireOctMax || nc_ == k::kWireCardsMax);
   const bool can_fuse_attn_mhc =
-      fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
+      fuse_hop3_mhc && k::oct_dma_mhc_post_pre_supported(&cards_[0]->pw, hs, rows, S.mhc.ffn_norm[0][static_cast<size_t>(cfg_.first_layer)], true);
   const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
   const bool can_fuse_moe_mhc =
       fuse_hop3_mhc && H == 5120 &&
