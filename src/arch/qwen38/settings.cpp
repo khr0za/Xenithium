@@ -118,7 +118,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_KV_V4_CENTRE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_KV_V4_CENTRE", "XEN_PREFILL_MERGE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

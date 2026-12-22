@@ -57,7 +57,7 @@ struct Options {
   int prefill_chunk = 0;  // 0 = the arch's
   double prefill_stall_ms = 100;
   double prefill_part_ms = -1;  // -1 = the arch's
-  int prefill_merge = 16;  // qwen35: the waiting prompts one prefill call may carry; 1 = one each
+  int prefill_merge = 16;  // qwen35, qwen38: the waiting prompts one prefill call may carry; 1 = one each
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8
   int attn_tail = 2;  // qwen35 / llama prefill attention context splits: 1 = the last wave's work-groups, 2 = + calls under one wave, 0 = none

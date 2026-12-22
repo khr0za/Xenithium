@@ -75,7 +75,7 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
 int Model::snap_save(int slot) {
   if (snap_cap_ <= 0) return -1;
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
-  if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a snapshot with the slot's prefill call pending");
+  if (pf_run_has(slot)) throw std::logic_error("qwen38 model: a snapshot with the slot's prefill call pending");
   const Seq &sq = seqs_[static_cast<size_t>(slot)];
   if (!sq.pf_committed || sq.pending) throw std::logic_error("qwen38 model: a snapshot is taken right after a prefill call");
   int id = -1;
@@ -123,7 +123,7 @@ void Model::snap_free(int id) {
 void Model::snap_restore(int slot, int id) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
-  if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a restore with the slot's prefill call pending");
+  if (pf_run_has(slot)) throw std::logic_error("qwen38 model: a restore with the slot's prefill call pending");
   SnapRec &r = snaps_[static_cast<size_t>(id)];
   if (kv_held_tokens(slot) < r.pos) throw std::logic_error("qwen38 model: the slot holds no pages for the snapshot's positions");
   if (dflash_) dflash_->settle(slot, 0);  // the slot's deferred rows are replaced with the snapshot's rings
@@ -180,7 +180,7 @@ void Model::snap_fork(int dst, int src, int id) {
 bool Model::live_ok(int slot) const {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   const Seq &sq = seqs_[static_cast<size_t>(slot)];
-  if (sq.broken || sq.pending || pf_run_slot() == slot) return false;
+  if (sq.broken || sq.pending || pf_run_has(slot)) return false;
   // a prefill call replays up to 4 pending GDN rows (kSegAccept), as a chain (not a tree's branch)
   return sq.pf_committed || (sq.last_rows <= k::kGdnRows && (sq.last_rows == 0 || sq.path == 0));
 }

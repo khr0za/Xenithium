@@ -122,15 +122,15 @@ constexpr Setting kEntries[] = {
          "Use it to time a fused launch against the launches it replaced, and to find the fused launch that a GPU gate fails on."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "
-         "with XEN_STEP_GRAPHS). Each holds about 10 MiB per card; once the cap is reached the least recently used one is dropped, and the log "
-         "says so once.\n"
+     .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `160` "
+         "for qwen38 on 32 GB cards, `72` with XEN_STEP_GRAPHS). Each holds about 10 MiB per card; once the cap is reached the least recently used "
+         "one is dropped, and the log says so once.\n"
          "\n"
          "Lower: + VRAM headroom on tight cards. Takes: - a recording (~20-40 ms) whenever a dropped step shape comes back.\n"
          "Output: the same.",
-     .docs = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "
-        "with `XEN_STEP_GRAPHS`). Each holds about 10 MiB per card; once the cap is reached the least recently used one is dropped, and the log "
-        "says so once.<br><br>Lower: + VRAM headroom on tight cards. Takes: - a recording (~20-40 ms) whenever a dropped step shape comes "
+     .docs = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `160` "
+        "for qwen38 on 32 GB cards, `72` with `XEN_STEP_GRAPHS`). Each holds about 10 MiB per card; once the cap is reached the least recently used "
+        "one is dropped, and the log says so once.<br><br>Lower: + VRAM headroom on tight cards. Takes: - a recording (~20-40 ms) whenever a dropped step shape comes "
         "back.<br>Output: the same."},
     {.key = "XEN_STEP_GRAPHS_MAX", .label = "Decode step graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .unit = "graphs", .delivery = Delivery::environment, .needs = {Capability::dense_step},

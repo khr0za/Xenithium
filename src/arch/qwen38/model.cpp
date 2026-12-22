@@ -138,6 +138,7 @@ arch::DFlashOptions dflash_options_of(const ModelOptions &opt) {
   dop.conf_cut = opt.dflash_conf_cut;
   dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
   dop.tree_seqs = std::max(1, opt.dflash_tree_seqs), dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
+  dop.graphs_large = arch::kDraftGraphsLarge;
   return dop;
 }
 
@@ -3076,6 +3077,12 @@ void Model::note_tree(int slot, size_t drafts, int seg) {
 // single-sequence passes only). Steps of two or more sequences draft without the cut, where the tree is the same
 // rows' better guesses.
 int Model::tree_step_seqs(int step_seqs) const { return step_seqs <= 1 && opt_.dflash_conf_cut > 0 ? arch::DFlash::kChainsOnly : step_seqs; }
+
+int Model::record_draft_pass(arch::DraftPassShape p) {
+  if (!dflash_) return 0;
+  p.step_seqs = tree_step_seqs(p.step_seqs);
+  return dflash_->record_pass(p);
+}
 
 std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<arch::DFlash::Seg> &segs, int ctx_rows, int depth, int step_seqs) {
   const int ns = static_cast<int>(segs.size());

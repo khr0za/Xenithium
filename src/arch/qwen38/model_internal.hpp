@@ -245,6 +245,16 @@ struct Model::PfRun {
   int slot = 0;
   int64_t pos0 = 0;
   int gp0 = 0;
+  // The slots whose rows the call carries, packed in order (one, but for prefill_begin(segs)); slot / pos0 / gp0 above
+  // are the first's.
+  struct Seg {
+    int slot = 0;
+    int row0 = 0, m = 0;  // the call's rows [row0, row0 + m)
+    int w0 = 0;           // its first slice record in Pf::words
+    int64_t pos0 = 0;     // the slot's position at row0
+    int gp0 = 0;          // the slot's GDN parity as the call starts
+  };
+  std::vector<Seg> segs;
   std::vector<kernels::HcState> cs;  // the chunk's HC state per card
   int start_cur[kMaxCards] = {}, start_lcur[kMaxCards] = {};
   int l = 0;                   // the next layer

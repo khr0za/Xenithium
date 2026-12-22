@@ -452,6 +452,7 @@ class Backend final : public serve::Backend {
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
     serve::log_warm_up_wire_errors(m.wire_errors());
+    prewarm_drafts(false);  // before the longer buckets: every step of 1-4 streams replays these
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
     // tokens (131,072, ...) does not record them. With --conf-rows the layout set comes between: first the buckets
     // the layouts cover (up to kLayoutBoundMax), then the layouts there, then the longer buckets. The graph VRAM the
@@ -463,9 +464,32 @@ class Backend final : public serve::Backend {
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    prewarm_drafts(true);
   }
 
  private:
+  // The DFlash drafter's pass graphs of 1-4 streams (draft_prewarm_shapes), recorded without running, so that no early
+  // step waits for a recording. They stop at the drafter's graph cap, and where the tighter card would keep less than
+  // first-use recordings need.
+  void prewarm_drafts(bool shallow) {
+    Model &m = *model_;
+    if (!m.has_dflash()) return;
+    constexpr double kFloorGiB = (kGraphRoomMiB + 32) / 1024;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto shapes = arch::draft_prewarm_shapes(m.slots(), [&](int seqs) { return m.mtp_drafts(seqs) ? 0 : adapter_->draft_depth(seqs); }, shallow);
+    int n = 0;
+    bool floor_hit = false;
+    for (const arch::DraftPassShape &p : shapes) {
+      const double f = serve::vram_free_gib(*loader_, *fab_);
+      floor_hit = f >= 0 && f < kFloorGiB;
+      if (floor_hit) break;
+      n += m.record_draft_pass(p);
+    }
+    std::fprintf(stderr, "server: drafter pass graphs recorded ahead (%s): %d for %zu shapes in %.0f ms%s; VRAM free %.3f GiB\n", shallow ? "shallower steps" : "full depth", n,
+                 shapes.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), floor_hit ? " (stopped at the VRAM floor)" : "",
+                 serve::vram_free_gib(*loader_, *fab_));
+  }
+
   // int8-v4 V centring: the V means from the server's fixed calibration text (serve::calibration_tokens), cut to the
   // context; the ranking of hot experts does not learn from it.
   void calibrate_v_means(const text::Tokenizer &tok) {

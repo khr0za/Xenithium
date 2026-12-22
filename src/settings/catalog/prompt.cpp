@@ -57,7 +57,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MERGE", .flag = "--prefill-merge", .label = "Prompts per prefill call", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 16, .choices = kPrefillMergeChoices}, .bind = bind<&serve::Options::prefill_merge>(), .unit = "prompts",
      .value_hint = "1..16", .needs = {Capability::arch_listed},
-     .brief = "qwen35: short prompts that are waiting together are read in one call instead of one call each. Most of a short call's time does not "
+     .brief = "qwen35, qwen38: short prompts that are waiting together are read in one call instead of one call each. Most of a short call's time does not "
          "depend on its length, so a burst of new requests gets its first tokens sooner.\n"
          "\n"
          "`1`  a call per prompt\n"
@@ -68,7 +68,8 @@ constexpr Setting kEntries[] = {
          "Gives: + tokens per second in all and + mean time to first token when many short requests arrive at once.\n"
          "Takes: - time to first token of the earliest prompts of a small burst: the prompts of a shared call get their first token together.\n"
          "Output: identical. Each prompt's rows are computed as in its own call.\n"
-         "Note: only prompts of 33 to 511 tokens share a call, up to 1,023 rows in all."},
+         "Note: only prompts of 33 to 511 tokens share a call, up to 1,023 rows in all. qwen38 (one or two cards per replica, no MTP layer): 1 to 511 "
+         "tokens left to read, up to a prefill chunk in all."},
     {.key = "XEN_PREFILL_COLD_STAGE", .flag = "--prefill-cold-stage", .label = "Cold-expert staging", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefillColdStageChoices}, .bind = bind<&serve::Options::prefill_cold_stage>(), .unit = "blobs", .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true,

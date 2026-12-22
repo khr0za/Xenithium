@@ -681,7 +681,27 @@ class Model {
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
-  void prefill_abort();
+  void prefill_abort();  // (a call for several slots: every one of them)
+  // One prefill call for several slots (core::StepModel::prefill_begin_many; server --prefill-merge): each segment's
+  // rows continue its own slot. The rows go through the layers together (one launch per mixer, expert stage, projection
+  // and card sum), and what a sequence owns (GDN state, KV, n-gram ring, drafter context) runs per segment. A row's
+  // kernels and inputs are those of its slot's own call. Then prefill_advance as for one slot; the head runs once, on
+  // every segment's last row: prefill_head_row(slot) is the slot's row in tokens() / logits().
+  // One or two cards with expert TP and no MTP layer (else prefill_merge_max() is 1).
+  struct PrefillSeg {
+    int slot = 0;
+    const int32_t *tokens = nullptr;
+    int n = 0;
+  };
+  static constexpr int kPfMergeMax = 16;      // segments a call takes at most
+  static constexpr int kPfMergeSegMax = 511;  // a segment's most rows: a longer call is not dominated by its fixed cost
+  static constexpr int kPfMergeAlign = 4;     // each segment's rows count as whole 4-row slices (the slice records)
+  int prefill_merge_max() const;
+  int prefill_merge_rows() const;  // rows of a call for several slots (0: none here)
+  // Whether the slot's next n tokens may share a call (its state can take a prefill call, text only, 1..kPfMergeSegMax).
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const;
+  void prefill_begin(std::span<const PrefillSeg> segs);
+  int prefill_head_row(int slot) const;  // of the last prefill call; throws for a slot that was not in it
   // Drafts after a prefill: pass 1's last row with `first` as its next token (rerun when
   // that differs from the pick it ran with), then passes 2..depth. Waits.
   // seqs: the decoding sequences of the step the request joins (with both drafters it picks the drafter, mtp_drafts).
@@ -772,6 +792,8 @@ class Model {
   // the capacity) for every key recorded so far but the layout keys (call after a warm-up has recorded the first
   // bucket's). Host state unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
   int record_bucket_graphs(int64_t max_bound = -1);
+  // The DFlash drafter's pass graphs of one shape (draft_prewarm_shapes), recorded without running; returns how many.
+  int record_draft_pass(arch::DraftPassShape p);
   // Records, without running them, the step graphs of these chain layouts ((rows, seg_rows code) pairs: the code as
   // verify_batch makes it) at every QSA bound bucket up to max_bound, from every step start state a recorded graph
   // holds (its parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For
@@ -980,7 +1002,14 @@ class Model {
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
+  void pf_start(std::span<const PrefillSeg> segs, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
   void pf_layers(int count);  // the next `count` layers of the pending call
+  // A call for several slots (PfRun::segs): its GDN / QSA layer on every segment, its head and commit
+  sycl::event pf_gdn_segs(int c, int layer, const kernels::PairRowsWire &pw);  // card c; returns the peer copy it sent
+  void pf_qsa_segs(int layer, bool split);                                     // every card
+  void pf_finish_segs();
+  void pf_drafter_context();                     // the pending call's rows into the DFlash drafter's context
+  std::vector<int64_t> pf_ple_ids(bool commit);  // its n-gram table row ids; commit: the slots' contexts advance past it
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
   // everything the layers' launches take from the host.
@@ -1154,6 +1183,7 @@ class Model {
   uint16_t *pf_ple_ = nullptr;      // a prefill chunk's PLE rows, bf16 [prefill_chunk][E] (pinned)
   std::vector<int32_t> pf_words_;   // host source of the chunk's slice records (rows.hpp)
   std::unique_ptr<PfRun> pf_run_;   // the pending prefill call
+  std::vector<std::pair<int, int>> pf_heads_;  // the last finished prefill call's (slot, head row)
   int64_t cap_ = 0;
   double yarn_factor_ = 1.0;
   std::vector<int64_t> tier_limit_, tier_base_;  // per tier its positions and first row in the rope table
@@ -1227,7 +1257,8 @@ class Model {
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
-  int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
+  int pf_run_slot() const;  // prefill.cpp: the pending split call's (first) slot, -1 = none
+  bool pf_run_has(int slot) const;  // the pending split call carries this slot's rows
   // One sequence slot's host state.
   struct Seq {
     int64_t pos = 0;

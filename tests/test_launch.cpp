@@ -698,8 +698,8 @@ void test_validate(const std::string &root) {
            "prefill page selection: 0 (dense) by default, up to 4096 pages, qwen35 only");
     const Spec *pm = cat.find("XEN_PREFILL_MERGE");
     expect(pm && pm->def == "16" && chk("XEN_PREFILL_MERGE", "8", "qwen35").empty() && !chk("XEN_PREFILL_MERGE", "0", "qwen35").empty() &&
-               !chk("XEN_PREFILL_MERGE", "17", "qwen35").empty() && !unused_reason(*pm, "qwen38", Values{}).empty() && !unused_reason(*pm, "llama", Values{}).empty(),
-           "prompts per prefill call: 16 by default, 1 (a call per prompt) to 16, qwen35 only");
+               !chk("XEN_PREFILL_MERGE", "17", "qwen35").empty() && unused_reason(*pm, "qwen38", Values{}).empty() && !unused_reason(*pm, "llama", Values{}).empty(),
+           "prompts per prefill call: 16 by default, 1 (a call per prompt) to 16, qwen35 and qwen38 only");
     const Spec *sh = cat.find("XEN_SELECT_HEADS");
     expect(sh && sh->def == "auto" && chk("XEN_SELECT_HEADS", "same", "qwen35").empty() && !chk("XEN_SELECT_HEADS", "table", "qwen35").empty() &&
                !unused_reason(*sh, "qwen38", Values{}).empty(),

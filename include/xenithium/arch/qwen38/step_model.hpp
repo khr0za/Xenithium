@@ -62,6 +62,13 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  // One call for several waiting prompts (Model::prefill_begin of segments).
+  int prefill_merge_max() const override { return m_.prefill_merge_max(); }
+  int prefill_merge_rows() const override { return m_.prefill_merge_rows(); }
+  int prefill_merge_pad() const override { return Model::kPfMergeAlign; }
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override { return m_.prefill_mergeable(slot, tokens, n); }
+  void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
+  void prefill_result(int slot) override;
   // Prompt logprobs: the head runs on every 4-row slice of the prefill.
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;
