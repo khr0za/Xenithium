@@ -3,25 +3,17 @@
 
 #include <algorithm>
 #include <array>
-#include <map>
-#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <utility>
 
 #include <sycl/ext/intel/esimd.hpp>
-#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "xenithium/kernels/attention/qsa.hpp"  // qsa_select: the chunked exact top-512 (more than 16,384 rows)
 #include "comm/mailbox_esimd.hpp"
 #include "topk_wg.hpp"
-#include "xenithium/rt/l0.hpp"
 
 namespace xenithium::kernels {
-namespace hop3 {
-sycl::queue *copy_queue(sycl::queue &q);  // comm/wire_hop3.hpp
-}
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -1316,40 +1308,9 @@ struct SelRows {
   int lo = 0, hi = 0;
 };
 
-// The gather's own copy-engine queue, one for each (context, device). hop3::copy_queue is in order and the prefill sums
-// share it, so a gather on it would wait behind a sum's copies. Null where hop3::copy_queue is null. Never freed.
-sycl::queue *index_copy_queue(sycl::queue &q) {
-  if (!hop3::copy_queue(q)) return nullptr;
-  const auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
-  const auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
-  struct Entry {
-    sycl::context ctx;
-    sycl::queue *queue;
-  };
-  static std::mutex mu;
-  static auto &cache = *new std::map<std::pair<ze_context_handle_t, ze_device_handle_t>, Entry>;
-  std::lock_guard<std::mutex> lk(mu);
-  const auto key = std::make_pair(zctx, zdev);
-  if (const auto it = cache.find(key); it != cache.end() && it->second.ctx == q.get_context()) return it->second.queue;
-  ze_command_queue_desc_t desc{};
-  desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
-  desc.ordinal = static_cast<uint32_t>(l0::query_queue_families(zdev).copy);
-  desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
-  desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
-  ze_command_list_handle_t list{};
-  if (zeCommandListCreateImmediate(zctx, zdev, &desc, &list) != ZE_RESULT_SUCCESS) return nullptr;
-  auto *cq = new sycl::queue(sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(
-      {list, q.get_device(), sycl::ext::oneapi::level_zero::ownership::transfer,
-       sycl::property_list{sycl::property::queue::in_order()}},
-      q.get_context()));
-  cache.insert_or_assign(key, Entry{q.get_context(), cq});
-  return cq;
-}
-
-// Copies start after q's earlier work, and q's later work waits for them. Without a copy engine they run on q.
+// The copies run on q, after its earlier work and before its later work. Do not put them on a raw copy-engine list: its
+// barrier on q can hold the engine that the prefill sums' copies need.
 sycl::event copy_sel_rows(sycl::queue &q, const CsaIndexGather &g, std::span<const SelRows> parts) {
-  sycl::queue *ce = index_copy_queue(q);
-  sycl::queue &cq = ce ? *ce : q;
   const sycl::event before = q.ext_oneapi_submit_barrier();
   sycl::event last = before;
   for (const SelRows &p : parts) {
@@ -1357,7 +1318,7 @@ sycl::event copy_sel_rows(sycl::queue &q, const CsaIndexGather &g, std::span<con
     const auto copy = [&](int32_t *dst, const int32_t *src, int width) {
       const size_t at = static_cast<size_t>(p.lo) * static_cast<size_t>(width);
       const size_t words = static_cast<size_t>(p.hi - p.lo) * static_cast<size_t>(width);
-      last = cq.memcpy(dst + at, src + at, words * sizeof(int32_t), before);
+      last = q.memcpy(dst + at, src + at, words * sizeof(int32_t), before);
     };
     copy(p.dst->ids, p.src->ids, g.top_k);
     copy(p.dst->n, p.src->n, 1);
