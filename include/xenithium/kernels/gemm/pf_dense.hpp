@@ -29,6 +29,11 @@ struct PfOut {
   float *f32 = nullptr;  // m x ld
   sycl::ext::oneapi::bfloat16 *b16 = nullptr;  // m x ld
   int ld = 0;  // 0 = n
+  // [m] or null. Set: the call adds to f32 in place of storing, f32[r][c] = fma(C[r][c], gate[r], f32[r][c]): one launch and
+  // no scratch output for a gated residual (the shared expert). The bits of a pf_dense call into a scratch s and a kernel
+  // f32 = s * gate + f32 that the compiler contracts to one mad. pf_dense / pf_dense_tiles on W8A8 with group scales and
+  // fp32 output only; every other call throws.
+  const float *gate = nullptr;
 };
 
 // W8A8. The activations quantised to int8 per (row, 128-k group; a k % 128 tail is its own
