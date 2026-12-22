@@ -3893,24 +3893,36 @@ inline constexpr int wide_pass_bound(int slots, int pairs) {
   return slots + (slots > 0 && pairs > slots ? (pairs - slots) / kMaxMr : 0);
 }
 
-// Pass e of the passes after the first one of each listed expert, in list order:
-// its place in MoeRoute::hot * 16 + the pass number (1 to 7), or -1 past the last one.
+// The passes that each of the experts h to h + 31 of MoeRoute::hot needs after its first one, 0 past the last expert.
 template <bool RANKED>
-inline int wide_extra_pass(const MoeRoute *rt, int slots, int e) SYCL_ESIMD_FUNCTION {
+inline simd<uint32_t, 32> wide_more_passes(const MoeRoute *rt, int slots, int h) SYCL_ESIMD_FUNCTION {
+  const simd<int32_t, 32> lane(0, 1);
+  auto raw = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t *>(rt->hot + h));
+  simd<uint32_t, 32> at = raw.template bit_cast_view<uint16_t>().read();
+  const esimd::simd_mask<32> dead = lane >= slots - h;
+  at.merge(0u, dead);
+  at *= 4u;
+  simd<uint32_t, 32> rows = esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask, at));
+  if constexpr (RANKED) rows += esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask_hi[0], at));
+  rows.merge(1u, dead | (rows == 0u));
+  simd<uint32_t, 32> more = (rows - 1u) >> 3;
+  return more;
+}
+
+// The passes of a launch are in list order, and the passes of an expert are next to each other: they run at the same
+// time and share one DRAM read of its weights. This finds pass e: the expert's place in MoeRoute::hot * 16 + the pass
+// number (0 to 7), or -1 past the last pass.
+template <bool RANKED>
+inline int wide_pass_at(const MoeRoute *rt, int slots, int e) SYCL_ESIMD_FUNCTION {
   static_assert(kMaxMr == 8 && kStepRows64 <= 8 * kMaxMr);
   const simd<int32_t, 32> lane(0, 1);
 #pragma nounroll
   for (int h = 0; h < slots; h += 32) {
-    auto raw = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t *>(rt->hot + h));
-    simd<uint32_t, 32> at = raw.template bit_cast_view<uint16_t>().read();
-    const esimd::simd_mask<32> dead = lane >= slots - h;
-    at.merge(0u, dead);
-    at *= 4u;
-    simd<uint32_t, 32> rows = esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask, at));
-    if constexpr (RANKED) rows += esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask_hi[0], at));
-    rows.merge(1u, dead | (rows == 0u));
-    // The running sum of (rows - 1) / 8.
-    simd<uint32_t, 32> sum = (rows - 1u) >> 3;
+    simd<uint32_t, 32> sum = wide_more_passes<RANKED>(rt, slots, h);
+    simd<uint32_t, 32> one(1u);
+    one.merge(0u, lane >= slots - h);
+    sum += one;
+    // The running sum of the passes.
     sum.template select<31, 1>(1) += sum.template select<31, 1>(0).read();
     sum.template select<30, 1>(2) += sum.template select<30, 1>(0).read();
     sum.template select<28, 1>(4) += sum.template select<28, 1>(0).read();
@@ -3922,11 +3934,53 @@ inline int wide_extra_pass(const MoeRoute *rt, int slots, int e) SYCL_ESIMD_FUNC
       const int j = static_cast<int>(esimd::cbit(esimd::pack_mask(before)));
       sum.merge(0u, !before);
       const int first = static_cast<int>(esimd::hmax<uint32_t>(sum));
-      return (h + j) * 16 + (e - first + 1);
+      return (h + j) * 16 + (e - first);
     }
     e -= total;
   }
   return -1;
+}
+
+// A group that takes many tasks keeps the other form of the same order in SLM: the place of the expert of every pass
+// that is not a first one, ascending. Such a pass k is pass place + k + 1 of the launch.
+inline constexpr int kListedPasses = 64;
+inline constexpr uint32_t kPassListSlm = kListedPasses * 4;
+
+template <bool RANKED>
+inline void wide_list_passes(const MoeRoute *rt, int slots, uint32_t list) SYCL_ESIMD_FUNCTION {
+  esimd::slm_block_store<uint32_t, 64>(list, simd<uint32_t, 64>(1u << 16));
+  int k = 0;
+#pragma nounroll
+  for (int h = 0; h < slots; h += 32) {
+    const simd<uint32_t, 32> more = wide_more_passes<RANKED>(rt, slots, h);
+    uint32_t left = esimd::pack_mask(more != 0u);
+    while (left) {
+      const int j = __builtin_ctz(left);
+      left &= left - 1u;
+      const uint32_t passes = more[j];
+      for (uint32_t i = 0; i < passes && k < kListedPasses; ++i, ++k)
+        esimd::slm_scalar_store<uint32_t>(list + static_cast<uint32_t>(k * 4), static_cast<uint32_t>(h + j));
+    }
+  }
+}
+
+inline int wide_count_below(simd<uint32_t, 64> v, uint32_t limit) SYCL_ESIMD_FUNCTION {
+  const esimd::simd_mask<32> lo = v.template select<32, 1>(0).read() < limit;
+  const esimd::simd_mask<32> hi = v.template select<32, 1>(32).read() < limit;
+  return static_cast<int>(esimd::cbit(esimd::pack_mask(lo))) + static_cast<int>(esimd::cbit(esimd::pack_mask(hi)));
+}
+
+// wide_pass_at from the list in SLM.
+inline int wide_listed_pass(uint32_t list, int slots, int e) SYCL_ESIMD_FUNCTION {
+  const simd<uint32_t, 64> place = esimd::slm_block_load<uint32_t, 64>(list);
+  const simd<uint32_t, 64> order = place + simd<uint32_t, 64>(1u, 1u);
+  const int before = wide_count_below(order, static_cast<uint32_t>(e) + 1u);
+  if (before > 0) {
+    const uint32_t at = place[before - 1];
+    if (at + static_cast<uint32_t>(before) == static_cast<uint32_t>(e))
+      return static_cast<int>(at) * 16 + before - wide_count_below(place, at);
+  }
+  return e - before < slots ? (e - before) * 16 : -1;
 }
 
 template <int R, int PR, bool FUSE_SWIGLU = false>
@@ -4172,7 +4226,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
   constexpr int kDnItems = sparse && !GU ? 32 : 16;
   constexpr int gu_turns = PAIRED ? kPairedGateHalves : 1;
   constexpr uint32_t kSlmTask = kTab + kRed;
-  constexpr uint32_t kSlmCodes = kSlmTask + (direct ? 0u : 64u);
+  constexpr uint32_t kSlmCodes = kSlmTask + (direct ? 0u : 64u + kPassListSlm);
   constexpr uint32_t kSlmScales = kSlmCodes + static_cast<uint32_t>(kMaxMr * NB * 256);
   constexpr uint32_t kRouted = !GU && FUSE_SWIGLU ? kSlmScales + kMaxMr * NB * 32 : kSlmCodes;
   constexpr uint32_t kShared = PAIRED ? (GU ? kWideSharedGuSlm : kWideSharedDnSlm) : 0;
@@ -4221,43 +4275,56 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
         // hot_n is produced on the device, including during graph replay.
         // Discard excess groups before staging the IQ3 lookup table.
         if (total_tasks <= 0 || (direct && wg_id >= total_tasks)) return;
-        if (direct && wg_id >= active_slots * task_groups &&
-            wide_extra_pass<RANKED>(a.rt, active_slots, wg_id / task_groups - active_slots) < 0)
-          return;
+        // Without spare tasks in the bound, no expert has a second pass.
+        const bool more = total_tasks > active_slots * task_groups;
+        int own = 0;
+        if constexpr (direct) {
+          own = wg_id / task_groups * 16;
+          if (more) own = wide_pass_at<RANKED>(a.rt, active_slots, wg_id / task_groups);
+          if (own < 0) return;
+        }
         // Sparse down uses the K32 prologue's barrier for the LUT too.
         // The codes and scales begin at kTab, clear of the lookup table.
         if constexpr (LK == 3) iqk::iq_slm_table<DEC, GU || !sparse>(lid, items);
         iqk::IqCtx ctx = iqk::iq_ctx<DEC::kIL>();
 
         for (int iter = 0; !direct || iter == 0; ++iter) {
-          int task;
+          // The expert's place in the list * 16 + its pass, and the tile group.
+          int found, tg;
           if constexpr (direct) {
-            task = wg_id;
+            found = own;
+            tg = wg_id % task_groups;
           } else if (a.work_ctr) {
-            if (iter > 0) esimd::barrier();
+            if (iter == 0 && more && lid == 0) wide_list_passes<RANKED>(a.rt, active_slots, kSlmTask + 64);
+            if (iter > 0 || more) esimd::barrier();
             if (lid == 0) {
               const auto old = esimd::atomic_update<esimd::atomic_op::inc, uint32_t, 1>(
                   a.work_ctr, esimd::simd<uint32_t, 1>(0u), esimd::simd_mask<1>(1));
-              esimd::slm_scalar_store<uint32_t>(kSlmTask, old[0]);
+              const int task = static_cast<int>(static_cast<uint32_t>(old[0]));
+              int next = -1;
+              if (task < total_tasks) {
+                const int e = task / task_groups;
+                next = more ? wide_listed_pass(kSlmTask + 64, active_slots, e) : e * 16;
+                if (next >= 0) next = next * 256 + (task - e * task_groups);
+              }
+              esimd::slm_scalar_store<uint32_t>(kSlmTask, static_cast<uint32_t>(next));
             }
             esimd::barrier();
-            task = static_cast<int>(esimd::slm_scalar_load<uint32_t>(kSlmTask));
+            found = static_cast<int>(esimd::slm_scalar_load<uint32_t>(kSlmTask));
+            tg = found & 255;
+            found >>= 8;
           } else {
             if constexpr (!GU && FUSE_SWIGLU) {
               if (iter > 0) esimd::barrier();
             }
-            task = wg_id + iter * wg_cap;
+            const int task = wg_id + iter * wg_cap;
+            if (task >= total_tasks) break;
+            const int e = task / task_groups;
+            found = more ? wide_pass_at<RANKED>(a.rt, active_slots, e) : e * 16;
+            tg = task - e * task_groups;
           }
-          if (task >= total_tasks) break;
-          int hi = task / task_groups, pass = 0;
-          const int tg = task - hi * task_groups;
-          // First the first pass of each expert, then the other passes.
-          if (hi >= active_slots) {
-            const int found = wide_extra_pass<RANKED>(a.rt, active_slots, hi - active_slots);
-            if (found < 0) break;
-            hi = found >> 4;
-            pass = found & 15;
-          }
+          if (found < 0) break;
+          const int hi = found >> 4, pass = found & 15;
           int u = hi;
           if (a.cap > 0) u = a.rt->hot[hi];
           if (u >= a.nl || u >= a.rt->count) continue;
@@ -4599,6 +4666,7 @@ sycl::event wide_iq_gate_up(sycl::queue &q, const MoeShape &s, int rows, const b
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = util::env_unless_zero("XEN_IQ_GRID6") ? iq_grid_rows(nl, std::min(rows, kM)) : 0;
   a.pairs = a.cap > 0 ? std::min(rows, kM) * s.topk : 0;
+  if (a.pairs > kListedPasses * kMaxMr) a.pairs = 0;
   a.row2 = util::env_unless_zero("XEN_IQ_ROW2") ? 1 : 0;
 
   if (util::env_unless_zero("XEN_IQ_PREQ") && sc.partial) {
@@ -4643,6 +4711,7 @@ sycl::event wide_iq_down(sycl::queue &q, const MoeShape &s, int rows, const MoeW
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = util::env_unless_zero("XEN_IQ_GRID6") ? iq_grid_rows(nl, std::min(rows, kM)) : 0;
   a.pairs = a.cap > 0 ? std::min(rows, kM) * s.topk : 0;
+  if (a.pairs > kListedPasses * kMaxMr) a.pairs = 0;
   a.row2 = util::env_unless_zero("XEN_IQ_ROW2") ? 1 : 0;
 
   const bool preq_on = util::env_unless_zero("XEN_IQ_PREQ");
