@@ -308,6 +308,30 @@ void prompt_groups(d::Config cfg) {
   }
 }
 
+// Several prompts through one pipeline: every chunk is sent and consumed once and in order, a prompt ends with last, and
+// each consumer reads the chunk that was sent for it while the next one is sent.
+void many_prompts() {
+  const std::vector<int> lengths{217, 1, 256, 600, 217};
+  std::vector<std::array<int, 3>> want, sent, got;  // {prompt, begin, rows}
+  for (int p = 0; p < static_cast<int>(lengths.size()); ++p)
+    for (int b = 0; b < lengths[p]; b += 256) want.push_back({p, b, std::min(256, lengths[p] - b)});
+  std::array<int, 3> current{}, next{};
+  bool ok = true;
+  pp::prompts_pipeline(
+      lengths, 256,
+      [&](size_t p, pp::Chunk b) {
+        next = {static_cast<int>(p), b.begin, b.rows};
+        sent.push_back(next);
+      },
+      [&] { std::swap(current, next); },
+      [&](size_t p, pp::Chunk b, bool last) {
+        got.push_back({static_cast<int>(p), b.begin, b.rows});
+        ok &= current == got.back() && last == (b.begin + b.rows == lengths[p]);
+      });
+  check(ok && sent == want && got == want, "prompts pipeline order");
+  std::printf("Prompts pipeline: %zu chunks of %zu prompts in order\n", want.size(), lengths.size());
+}
+
 void schedule() {
   using Key = d::StepGraphKey;
   int64_t pos[16];
@@ -2268,6 +2292,7 @@ int main() {
     parity_split(cfg, sp, 4, 3);
   }
   prompt_groups(cfg);
+  many_prompts();
   schedule();
   prefix_logits();
   for (int n : {2, 3, 4, 8, 16}) dual_draft(n);
