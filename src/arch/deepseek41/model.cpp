@@ -600,8 +600,9 @@ struct Model::StepGraph {
     using Clock = std::chrono::steady_clock;
     struct Total {
       int steps = 0;
-      double wall = 0, gap = 0;  // ms: the steps, and from the end of the step before to the end of each
-      std::array<double, k::kWireCardsMax> gap_ticks{};
+      double wall = 0;  // ms
+      // Each card's clock rate: its cycles and the ms from the end of the step before to the end of each step.
+      std::array<double, k::kWireCardsMax> gap_ticks{}, gap_ms{};
       std::array<std::array<double, static_cast<size_t>(StepPart::count)>, k::kWireCardsMax> ticks{};
     };
     const Bucket *step = nullptr;
@@ -3182,33 +3183,40 @@ void Model::StepGraph::snapshot(Model &m, bool pick) {
 
 // Adds the finished step to the totals of its row count. The stamps count GPU cycles, whose rate follows the card's clock,
 // so each card's rate comes from the host's time between the ends of two steps. The sum of the parts then checks step_ms.
+// A card's count can start again at a lower value between two steps (seen in the windows with pauses between the steps).
+// Such a pair gives no rate, and its unsigned difference made the rate of the whole window 2^64 cycles too high.
 void Model::StepGraph::read_stamps(Model &m, int period) {
   const auto now = Profile::Clock::now();
   const Bucket &b = *std::exchange(profile.step, nullptr);
   const int cards = std::min<int>(m.nc_, k::kWireCardsMax);
   const double gap = std::chrono::duration<double, std::milli>(now - profile.end).count();
   auto &t = profile.totals[current.rows];
-  const bool use = !profile.recorded && gap < 500;  // a graph just recorded, or a pause before this step
+  bool use = !profile.recorded && gap < 500;  // a graph just recorded, or a pause before this step
+  for (int c = 0; c < cards; ++c) {
+    if (b.parts[c].empty()) return;
+    const uint64_t *at = m.cards_[c]->stamps.host;
+    use = use && std::is_sorted(at, at + b.parts[c].size());
+  }
   for (int c = 0; c < cards; ++c) {
     const auto &parts = b.parts[c];
-    if (parts.empty()) return;
     const uint64_t *at = m.cards_[c]->stamps.host, last = at[parts.size() - 1];
     if (use) {
-      t.gap_ticks[c] += static_cast<double>(last - profile.last[c]);
+      if (at[0] > profile.last[c]) t.gap_ticks[c] += static_cast<double>(last - profile.last[c]), t.gap_ms[c] += gap;
       for (size_t i = 1; i < parts.size(); ++i)
-        t.ticks[c][static_cast<size_t>(parts[i])] += static_cast<double>(static_cast<int64_t>(at[i] - at[i - 1]));
+        t.ticks[c][static_cast<size_t>(parts[i])] += static_cast<double>(at[i] - at[i - 1]);
     }
     profile.last[c] = last;
   }
   profile.end = now;
   if (!use) return;
-  t.gap += gap;
   t.wall += std::chrono::duration<double, std::milli>(now - profile.start).count();
   if (++t.steps < period) return;
+  for (int c = 0; c < cards; ++c)
+    if (t.gap_ticks[c] <= 0) return;  // no rate yet: report after a later step
   static constexpr const char *names[] = {"start",        "embed",   "engram_wait", "engram",      "mhc",         "csa_prep", "csa_idx", "csa_attn",
                                           "attn_sum_mhc", "capture", "moe",         "moe_and_sum", "moe_sum_mhc", "head"};
   static_assert(std::size(names) == static_cast<size_t>(StepPart::count));
-  auto ms = [&](int c, StepPart p) { return t.ticks[c][static_cast<size_t>(p)] * t.gap / t.gap_ticks[c] / t.steps; };
+  auto ms = [&](int c, StepPart p) { return t.ticks[c][static_cast<size_t>(p)] * t.gap_ms[c] / t.gap_ticks[c] / t.steps; };
   std::string line, moe, sums, ghz;
   char s[64];
   auto add = [&](std::string &to, const char *f, auto... v) { std::snprintf(s, sizeof s, f, v...), to += s; };
@@ -3223,7 +3231,7 @@ void Model::StepGraph::read_stamps(Model &m, int period) {
     const char *sep = c ? "/" : "";
     add(moe, "%s%.2f", sep, ms(c, StepPart::moe) + ms(c, StepPart::moe_and_sum));
     add(sums, "%s%.2f", sep, ms(c, StepPart::attn_sum_mhc) + ms(c, StepPart::moe_sum_mhc));
-    add(ghz, "%s%.2f", sep, t.gap_ticks[c] / t.gap * 1e-6);
+    add(ghz, "%s%.2f", sep, t.gap_ticks[c] / t.gap_ms[c] * 1e-6);
   }
   std::fprintf(stderr,
                "deepseek41: step profile, layers %d-%d, rows %d, %d steps: step_ms=%.2f parts_ms=%.2f |%s | by card: moe=%s sums_mhc=%s ghz=%s\n",
