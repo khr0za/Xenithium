@@ -3407,6 +3407,9 @@ inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, 
 #pragma clang fp reassociate(off)
   static_assert(Global || DEC::kType == IqType::iq3_s || DEC::kType == IqType::q3_k,
                 "Wide K32 gathers require a compact down format");
+  constexpr bool kHeld = DEC::kType == IqType::q3_k && (NB == 2 || NB == 3);  // the two compact shapes
+  iqk::Q3kDownRows<kHeld ? NB : 2> held;
+  if constexpr (kHeld) held.load(rows);
   simd<float, MR * 8> pair(0.f), quad(0.f), half(0.f), sum(0.f);
 #pragma nounroll
   for (int i = 0; i < 8; ++i) {
@@ -3418,7 +3421,8 @@ inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, 
       if (j < 0 || j >= count) continue;
       simd<int32_t, 64> w;
       simd<float, DEC::NS> sc;
-      iqk::iq_down_k32<DEC, LK, SG>(rows, stride, b, g, j, ctx, w, sc);
+      if constexpr (kHeld) held.group(b, j, w, sc);
+      else iqk::iq_down_k32<DEC, LK, SG>(rows, stride, b, g, j, ctx, w, sc);
       down_k32_dot<DEC, NB, MR, Codes, Scales, Global>(w, sc, group, zero, sum, pq, entries);
     }
     if (!(i & 1)) pair = sum;
@@ -3431,7 +3435,20 @@ inline simd<float, MR * 8> down_3bit_live(const uint8_t *rows, uint32_t stride, 
   return half + sum;
 }
 
-// For 9/18-block MX shards combine the last one/two K32 groups from
+// One K32 group g after the last full super-block, a lane per column.
+template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global>
+inline void down_mx_tail_dot(simd<uint32_t, 32> raw, simd<uint32_t, 8> e, int g, float zero, simd<float, MR * 64> &acc,
+                             const Pq &pq, const size_t *entries) SYCL_ESIMD_FUNCTION {
+  simd<float, MR * 8> sum;
+#pragma unroll
+  for (int m = 0; m < MR; ++m) sum.template select<8, 1>(m * 8) = acc.template select<8, 8>(m * 64 + g);
+  down_k32_dot<DEC, NB, MR, Codes, Scales, Global>(iqk::mx_panel_weights(raw), iqk::mx_half_scales(e), (NB - 1) * 8 + g, zero, sum, pq,
+                                                   entries);
+#pragma unroll
+  for (int m = 0; m < MR; ++m) acc.template select<8, 8>(m * 64 + g) = sum.template select<8, 1>(m * 8);
+}
+
+// For native 9/18-block MX rows combine the last one/two K32 groups from
 // eight columns into one/two full vectors. Only read live codes and
 // exponents. The preceding full super-blocks retain their block loads.
 template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global = false>
@@ -3439,37 +3456,79 @@ inline void down_mx_tail(iqk::IqTile wp, uint32_t stride, float zero, simd<float
                           const Pq &pq = {}, const size_t *entries = nullptr) SYCL_ESIMD_FUNCTION {
   static_assert(NB == 2 || NB == 3);
   constexpr int sb = NB - 1;
-  iqk::MxPanel panel{};
-  if (wp.packed) panel = iqk::mx_panel(wp, stride, sb);
 #pragma unroll
   for (int g = 0; g < NB - 1; ++g) {
     simd<uint32_t, 32> raw;
-    simd<uint32_t, 8> e;
-    if (wp.packed) {
-      const simd<uint32_t, 8> index(panel.first + g, panel.width);
-      e = iqk::mx_scales<8>(panel, index);
-      const simd<uint32_t, 32> lane(0, 1);
-      const simd<uint32_t, 32> off = ((panel.first + g) + (lane >> 2) * panel.width) * 16u + (lane & 3u) * 4u;
-      raw = esimd::gather<uint32_t, 32>(reinterpret_cast<const uint32_t *>(panel.codes), off);
+    const uint8_t *p = wp.p + 136 * sb + g * 17;
+    simd<uint32_t, 8> e = esimd::gather<uint8_t, 8>(p, simd<uint32_t, 8>(0, stride));
+    const simd<uint32_t, 32> lane(0, 1);
+    const simd<uint32_t, 32> off = (lane >> 4) * stride + (lane & 15u);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      raw.template bit_cast_view<uint8_t>().template select<32, 1>(32 * j) =
+          esimd::gather<uint8_t, 32>(p + 1 + 2 * j * stride, off);
+    down_mx_tail_dot<DEC, NB, MR, Codes, Scales, Global>(raw, e, g, zero, acc, pq, entries);
+  }
+}
+
+// The activations of super-block b for each row of the pass.
+template <int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global>
+inline void down_activations(int b, simd<int32_t, MR * 64> &aq, simd<float, MR * 8> &ad, const Pq &pq,
+                             const size_t *entries) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int m = 0; m < MR; ++m) {
+    if constexpr (Global) {
+      simd<int32_t, 64> q;
+      simd<float, 8> d;
+      pq_load<1>(pq, entries[m], b, q, d);
+      aq.template select<64, 1>(m * 64) = q;
+      ad.template select<8, 1>(m * 8) = d;
     } else {
-      const uint8_t *p = wp.p + 136 * sb + g * 17;
-      e = esimd::gather<uint8_t, 8>(p, simd<uint32_t, 8>(0, stride));
-      const simd<uint32_t, 32> lane(0, 1);
-      const simd<uint32_t, 32> off = (lane >> 4) * stride + (lane & 15u);
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        raw.template bit_cast_view<uint8_t>().template select<32, 1>(32 * j) =
-            esimd::gather<uint8_t, 32>(p + 1 + 2 * j * stride, off);
+      const auto block = static_cast<uint32_t>(m * NB + b);
+      aq.template select<64, 1>(m * 64) = esimd::slm_block_load<int32_t, 64>(Codes + block * 256);
+      ad.template select<8, 1>(m * 8) = esimd::slm_block_load<float, 8>(Scales + block * 32);
     }
-    const auto w = iqk::mx_panel_weights(raw);
-    simd<float, MR * 8> sum;
+  }
+}
+
+// Eight packed MXFP4 down rows of a TP8 (NB = 2) or TP4 (NB = 3) shard. In
+// a panel their codes are contiguous, and so are their exponent indexes.
+// Read all of them before the first dot, so the thread waits for DRAM once.
+// One load per row makes it wait 8 times per super-block. The codes take 18
+// GRFs at TP8 and 36 at TP4. The sums and their order are dp4a_block's.
+template <typename DEC, int NB, int MR, uint32_t Codes, uint32_t Scales, bool Global>
+inline void down_mx_panel(iqk::IqTile wp, uint32_t stride, float zero, simd<float, MR * 64> &acc, const Pq &pq,
+                          const size_t *entries) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+  static_assert(NB == 2 || NB == 3);
+  constexpr int kWidth = 9 * (NB - 1), kGroups = 8 * kWidth, kRest = kGroups % 32;  // K32 groups per row, in eight rows
+  const auto panel = iqk::mx_panel(wp, stride, 0);
+  simd<uint32_t, 4 * kGroups> codes = iqk::iq_load_rows<4 * kGroups>(reinterpret_cast<const uint32_t *>(panel.codes) + 4 * panel.first);
+  simd<uint8_t, kGroups> exponents;
 #pragma unroll
-    for (int m = 0; m < MR; ++m)
-      sum.template select<8, 1>(m * 8) = acc.template select<8, 8>(m * 64 + g);
-    down_k32_dot<DEC, NB, MR, Codes, Scales, Global>(w, iqk::mx_half_scales(e), sb * 8 + g, zero, sum, pq, entries);
+  for (int i = 0; i + 32 <= kGroups; i += 32)
+    exponents.template select<32, 1>(i) = simd<uint8_t, 32>(iqk::mx_scales<32>(panel, simd<uint32_t, 32>(panel.first + i, 1)));
+  exponents.template select<kRest, 1>(kGroups - kRest) =
+      simd<uint8_t, kRest>(iqk::mx_scales<kRest>(panel, simd<uint32_t, kRest>(panel.first + kGroups - kRest, 1)));
+#pragma nounroll
+  for (int b = 0; b < NB - 1; ++b) {
+    simd<int32_t, MR * 64> aq_b;
+    simd<float, MR * 8> ad_b;
+    down_activations<NB, MR, Codes, Scales, Global>(b, aq_b, ad_b, pq, entries);
+#pragma nounroll
+    for (int r = 0; r < 8; ++r) {
+      const simd<uint32_t, 32> raw = codes.template select<32, 1>(r * kWidth * 4 + b * 32);
+      const simd<uint32_t, 8> e = simd<uint8_t, 8>(exponents.template select<8, 1>(r * kWidth + b * 8));
+      iqk::iq_dot<DEC, 1, 8, MR>(iqk::mx_panel_weights(raw), iqk::mx_half_scales(e), aq_b, ad_b, r, 0, zero, acc);
+    }
+  }
 #pragma unroll
-    for (int m = 0; m < MR; ++m)
-      acc.template select<8, 8>(m * 64 + g) = sum.template select<8, 1>(m * 8);
+  for (int g = 0; g < NB - 1; ++g) {
+    simd<uint32_t, 32> raw;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) raw.template select<4, 1>(4 * r) = codes.template select<4, 1>((r * kWidth + 8 * (NB - 1) + g) * 4);
+    const simd<uint32_t, 8> e = simd<uint8_t, 8>(exponents.template select<8, kWidth>(8 * (NB - 1) + g));
+    down_mx_tail_dot<DEC, NB, MR, Codes, Scales, Global>(raw, e, g, zero, acc, pq, entries);
   }
 }
 
@@ -3482,24 +3541,17 @@ inline simd<float, MR * R> dp4a_down_rows(iqk::IqTile wp, uint32_t row_bytes, fl
   simd<float, MR * R * 8> acc(zero);
   constexpr bool mx = DEC::kType == IqType::mxfp4 && R == 8 && (NB == 2 || NB == 3);
   const bool tail = mx && row_bytes == 17 * 9 * (NB - 1);
+  if constexpr (mx) {
+    if (wp.packed) {
+      down_mx_panel<DEC, NB, MR, kSlmCodes, kSlmScales, Global>(wp, row_bytes, zero, acc, pq, entries);
+      return iqk::half_sum<MR * R, 2>(iqk::half_sum<MR * R, 4>(iqk::half_sum<MR * R, 8>(acc)));
+    }
+  }
 #pragma nounroll
   for (int b = 0; b < NB - int(tail); ++b) {
     simd<int32_t, MR * 64> aq_b;
     simd<float, MR * 8> ad_b;
-#pragma unroll
-    for (int m = 0; m < MR; ++m) {
-      if constexpr (Global) {
-        simd<int32_t, 64> q;
-        simd<float, 8> d;
-        pq_load<1>(pq, entries[m], b, q, d);
-        aq_b.template select<64, 1>(m * 64) = q;
-        ad_b.template select<8, 1>(m * 8) = d;
-      } else {
-        const auto block = static_cast<uint32_t>(m * NB + b);
-        aq_b.template select<64, 1>(m * 64) = esimd::slm_block_load<int32_t, 64>(kSlmCodes + block * 256);
-        ad_b.template select<8, 1>(m * 8) = esimd::slm_block_load<float, 8>(kSlmScales + block * 32);
-      }
-    }
+    down_activations<NB, MR, kSlmCodes, kSlmScales, Global>(b, aq_b, ad_b, pq, entries);
     dp4a_block<DEC, LK, SG, R, MR, Global && MR == 1>(wp.block(b, DEC::BX), row_bytes, aq_b, ad_b, ctx, acc, b, zero);
   }
   if constexpr (mx) {
@@ -3575,7 +3627,8 @@ sycl::event b1_fused_gate_up(sycl::queue &q, const MoeShape &s, int kM, const bf
   const uint32_t row_bytes = static_cast<uint32_t>(l.gu_row_bytes());
   const bool packed = l.mx_gu;
   const uint32_t gate_off = static_cast<uint32_t>(l.gate), up_off = static_cast<uint32_t>(l.up);
-  const float clamp = s.act_clamp, zero = 0.f;
+  const float clamp = s.act_clamp;
+  float zero = 0.f;  // Not const: a kernel argument that the device compiler cannot fold (iq_q3_product).
   const MoeRoute *rt = sc.route;
   uint32_t *ctr_gu = use_steal_gu ? &sc.route->iq_gu_task : nullptr;
   bf16 *hbuf = sc.h;
@@ -3698,7 +3751,8 @@ sycl::event b1_fused_down(sycl::queue &q, const MoeShape &s, int kM, const MoeWe
   const int inter_c = l.inter_c(), hoff = l.h_off(s.card);
   const uint32_t row_bytes = static_cast<uint32_t>(l.device_dn_row_bytes()), down_off = static_cast<uint32_t>(l.down);
   const bool packed = l.mx_dn;
-  const float clamp = s.act_clamp, zero = 0.f;
+  const float clamp = s.act_clamp;
+  float zero = 0.f;  // Not const: a kernel argument that the device compiler cannot fold (iq_q3_product).
   const MoeRoute *rt = sc.route;
   uint32_t *ctr_dn = &sc.route->iq_dn_task;
   const bf16 *hbuf = sc.h;
@@ -3893,24 +3947,36 @@ inline constexpr int wide_pass_bound(int slots, int pairs) {
   return slots + (slots > 0 && pairs > slots ? (pairs - slots) / kMaxMr : 0);
 }
 
-// Pass e of the passes after the first one of each listed expert, in list order:
-// its place in MoeRoute::hot * 16 + the pass number (1 to 7), or -1 past the last one.
+// The passes that each of the experts h to h + 31 of MoeRoute::hot needs after its first one, 0 past the last expert.
 template <bool RANKED>
-inline int wide_extra_pass(const MoeRoute *rt, int slots, int e) SYCL_ESIMD_FUNCTION {
+inline simd<uint32_t, 32> wide_more_passes(const MoeRoute *rt, int slots, int h) SYCL_ESIMD_FUNCTION {
+  const simd<int32_t, 32> lane(0, 1);
+  auto raw = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t *>(rt->hot + h));
+  simd<uint32_t, 32> at = raw.template bit_cast_view<uint16_t>().read();
+  const esimd::simd_mask<32> dead = lane >= slots - h;
+  at.merge(0u, dead);
+  at *= 4u;
+  simd<uint32_t, 32> rows = esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask, at));
+  if constexpr (RANKED) rows += esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask_hi[0], at));
+  rows.merge(1u, dead | (rows == 0u));
+  simd<uint32_t, 32> more = (rows - 1u) >> 3;
+  return more;
+}
+
+// The passes of a launch are in list order, and the passes of an expert are next to each other: they run at the same
+// time and share one DRAM read of its weights. This finds pass e: the expert's place in MoeRoute::hot * 16 + the pass
+// number (0 to 7), or -1 past the last pass.
+template <bool RANKED>
+inline int wide_pass_at(const MoeRoute *rt, int slots, int e) SYCL_ESIMD_FUNCTION {
   static_assert(kMaxMr == 8 && kStepRows64 <= 8 * kMaxMr);
   const simd<int32_t, 32> lane(0, 1);
 #pragma nounroll
   for (int h = 0; h < slots; h += 32) {
-    auto raw = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t *>(rt->hot + h));
-    simd<uint32_t, 32> at = raw.template bit_cast_view<uint16_t>().read();
-    const esimd::simd_mask<32> dead = lane >= slots - h;
-    at.merge(0u, dead);
-    at *= 4u;
-    simd<uint32_t, 32> rows = esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask, at));
-    if constexpr (RANKED) rows += esimd::cbit(esimd::gather<uint32_t, 32>(rt->mask_hi[0], at));
-    rows.merge(1u, dead | (rows == 0u));
-    // The running sum of (rows - 1) / 8.
-    simd<uint32_t, 32> sum = (rows - 1u) >> 3;
+    simd<uint32_t, 32> sum = wide_more_passes<RANKED>(rt, slots, h);
+    simd<uint32_t, 32> one(1u);
+    one.merge(0u, lane >= slots - h);
+    sum += one;
+    // The running sum of the passes.
     sum.template select<31, 1>(1) += sum.template select<31, 1>(0).read();
     sum.template select<30, 1>(2) += sum.template select<30, 1>(0).read();
     sum.template select<28, 1>(4) += sum.template select<28, 1>(0).read();
@@ -3922,11 +3988,53 @@ inline int wide_extra_pass(const MoeRoute *rt, int slots, int e) SYCL_ESIMD_FUNC
       const int j = static_cast<int>(esimd::cbit(esimd::pack_mask(before)));
       sum.merge(0u, !before);
       const int first = static_cast<int>(esimd::hmax<uint32_t>(sum));
-      return (h + j) * 16 + (e - first + 1);
+      return (h + j) * 16 + (e - first);
     }
     e -= total;
   }
   return -1;
+}
+
+// A group that takes many tasks keeps the other form of the same order in SLM: the place of the expert of every pass
+// that is not a first one, ascending. Such a pass k is pass place + k + 1 of the launch.
+inline constexpr int kListedPasses = 64;
+inline constexpr uint32_t kPassListSlm = kListedPasses * 4;
+
+template <bool RANKED>
+inline void wide_list_passes(const MoeRoute *rt, int slots, uint32_t list) SYCL_ESIMD_FUNCTION {
+  esimd::slm_block_store<uint32_t, 64>(list, simd<uint32_t, 64>(1u << 16));
+  int k = 0;
+#pragma nounroll
+  for (int h = 0; h < slots; h += 32) {
+    const simd<uint32_t, 32> more = wide_more_passes<RANKED>(rt, slots, h);
+    uint32_t left = esimd::pack_mask(more != 0u);
+    while (left) {
+      const int j = __builtin_ctz(left);
+      left &= left - 1u;
+      const uint32_t passes = more[j];
+      for (uint32_t i = 0; i < passes && k < kListedPasses; ++i, ++k)
+        esimd::slm_scalar_store<uint32_t>(list + static_cast<uint32_t>(k * 4), static_cast<uint32_t>(h + j));
+    }
+  }
+}
+
+inline int wide_count_below(simd<uint32_t, 64> v, uint32_t limit) SYCL_ESIMD_FUNCTION {
+  const esimd::simd_mask<32> lo = v.template select<32, 1>(0).read() < limit;
+  const esimd::simd_mask<32> hi = v.template select<32, 1>(32).read() < limit;
+  return static_cast<int>(esimd::cbit(esimd::pack_mask(lo))) + static_cast<int>(esimd::cbit(esimd::pack_mask(hi)));
+}
+
+// wide_pass_at from the list in SLM.
+inline int wide_listed_pass(uint32_t list, int slots, int e) SYCL_ESIMD_FUNCTION {
+  const simd<uint32_t, 64> place = esimd::slm_block_load<uint32_t, 64>(list);
+  const simd<uint32_t, 64> order = place + simd<uint32_t, 64>(1u, 1u);
+  const int before = wide_count_below(order, static_cast<uint32_t>(e) + 1u);
+  if (before > 0) {
+    const uint32_t at = place[before - 1];
+    if (at + static_cast<uint32_t>(before) == static_cast<uint32_t>(e))
+      return static_cast<int>(at) * 16 + before - wide_count_below(place, at);
+  }
+  return e - before < slots ? (e - before) * 16 : -1;
 }
 
 template <int R, int PR, bool FUSE_SWIGLU = false>
@@ -4172,7 +4280,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
   constexpr int kDnItems = sparse && !GU ? 32 : 16;
   constexpr int gu_turns = PAIRED ? kPairedGateHalves : 1;
   constexpr uint32_t kSlmTask = kTab + kRed;
-  constexpr uint32_t kSlmCodes = kSlmTask + (direct ? 0u : 64u);
+  constexpr uint32_t kSlmCodes = kSlmTask + (direct ? 0u : 64u + kPassListSlm);
   constexpr uint32_t kSlmScales = kSlmCodes + static_cast<uint32_t>(kMaxMr * NB * 256);
   constexpr uint32_t kRouted = !GU && FUSE_SWIGLU ? kSlmScales + kMaxMr * NB * 32 : kSlmCodes;
   constexpr uint32_t kShared = PAIRED ? (GU ? kWideSharedGuSlm : kWideSharedDnSlm) : 0;
@@ -4221,43 +4329,56 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
         // hot_n is produced on the device, including during graph replay.
         // Discard excess groups before staging the IQ3 lookup table.
         if (total_tasks <= 0 || (direct && wg_id >= total_tasks)) return;
-        if (direct && wg_id >= active_slots * task_groups &&
-            wide_extra_pass<RANKED>(a.rt, active_slots, wg_id / task_groups - active_slots) < 0)
-          return;
+        // Without spare tasks in the bound, no expert has a second pass.
+        const bool more = total_tasks > active_slots * task_groups;
+        int own = 0;
+        if constexpr (direct) {
+          own = wg_id / task_groups * 16;
+          if (more) own = wide_pass_at<RANKED>(a.rt, active_slots, wg_id / task_groups);
+          if (own < 0) return;
+        }
         // Sparse down uses the K32 prologue's barrier for the LUT too.
         // The codes and scales begin at kTab, clear of the lookup table.
         if constexpr (LK == 3) iqk::iq_slm_table<DEC, GU || !sparse>(lid, items);
         iqk::IqCtx ctx = iqk::iq_ctx<DEC::kIL>();
 
         for (int iter = 0; !direct || iter == 0; ++iter) {
-          int task;
+          // The expert's place in the list * 16 + its pass, and the tile group.
+          int found, tg;
           if constexpr (direct) {
-            task = wg_id;
+            found = own;
+            tg = wg_id % task_groups;
           } else if (a.work_ctr) {
-            if (iter > 0) esimd::barrier();
+            if (iter == 0 && more && lid == 0) wide_list_passes<RANKED>(a.rt, active_slots, kSlmTask + 64);
+            if (iter > 0 || more) esimd::barrier();
             if (lid == 0) {
               const auto old = esimd::atomic_update<esimd::atomic_op::inc, uint32_t, 1>(
                   a.work_ctr, esimd::simd<uint32_t, 1>(0u), esimd::simd_mask<1>(1));
-              esimd::slm_scalar_store<uint32_t>(kSlmTask, old[0]);
+              const int task = static_cast<int>(static_cast<uint32_t>(old[0]));
+              int next = -1;
+              if (task < total_tasks) {
+                const int e = task / task_groups;
+                next = more ? wide_listed_pass(kSlmTask + 64, active_slots, e) : e * 16;
+                if (next >= 0) next = next * 256 + (task - e * task_groups);
+              }
+              esimd::slm_scalar_store<uint32_t>(kSlmTask, static_cast<uint32_t>(next));
             }
             esimd::barrier();
-            task = static_cast<int>(esimd::slm_scalar_load<uint32_t>(kSlmTask));
+            found = static_cast<int>(esimd::slm_scalar_load<uint32_t>(kSlmTask));
+            tg = found & 255;
+            found >>= 8;
           } else {
             if constexpr (!GU && FUSE_SWIGLU) {
               if (iter > 0) esimd::barrier();
             }
-            task = wg_id + iter * wg_cap;
+            const int task = wg_id + iter * wg_cap;
+            if (task >= total_tasks) break;
+            const int e = task / task_groups;
+            found = more ? wide_pass_at<RANKED>(a.rt, active_slots, e) : e * 16;
+            tg = task - e * task_groups;
           }
-          if (task >= total_tasks) break;
-          int hi = task / task_groups, pass = 0;
-          const int tg = task - hi * task_groups;
-          // First the first pass of each expert, then the other passes.
-          if (hi >= active_slots) {
-            const int found = wide_extra_pass<RANKED>(a.rt, active_slots, hi - active_slots);
-            if (found < 0) break;
-            hi = found >> 4;
-            pass = found & 15;
-          }
+          if (found < 0) break;
+          const int hi = found >> 4, pass = found & 15;
           int u = hi;
           if (a.cap > 0) u = a.rt->hot[hi];
           if (u >= a.nl || u >= a.rt->count) continue;
@@ -4362,8 +4483,6 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
               }
               if constexpr (PAIRED) paired_gu_reduce<MR>(a, u, pass_mask, n - p0, lid, tg, kTab);
             } else {
-              // The first tile comes from DRAM while the items stage the codes.
-              if constexpr (sparse) iqk::iq_tile_ahead<DEC, NB>(blob, (tg * tiles_per_task * kDnItems + lid) * 16, a.row_bytes, a.packed);
               if constexpr (FUSE_SWIGLU) {
                 // Ranked steps have no launch that publishes K32 records.
                 down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, (direct && sparse) || PAIRED>(
@@ -4374,9 +4493,6 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
               for (int tw = 0; tw < tiles_per_task; ++tw) {
                 const int tile = (wg_tile0 + tw) * kDnItems + lid;
                 const auto wp = iqk::iq_tile<DEC>(blob, tile * 16, a.row_bytes, 0, a.packed);
-                if constexpr (sparse) {
-                  if (tw + 1 < tiles_per_task) iqk::iq_tile_ahead<DEC, NB>(blob, (tile + kDnItems) * 16, a.row_bytes, a.packed);
-                }
                 simd<float, MR * 16> sums;
                 if constexpr (sparse && MR <= 2) {
                   // Eight columns per decode instead of four (TP8) or
@@ -4386,7 +4502,6 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                     auto half = wp;
                     if (half.packed) half.row += sub * 8;
                     else half.p += sub * 8 * a.row_bytes;
-                    iqk::iq_tile_prefetch<DEC, NB, 8>(half, iqk::iq_tile_panel<DEC>(half, a.row_bytes, 0), a.row_bytes);
                     auto compute = [&]() SYCL_ESIMD_FUNCTION {
                       // Native IQ3_XXS loads each 98-byte block once, including its scale.
                       // Only compact weights need the live K32 gathers.
@@ -4605,6 +4720,7 @@ sycl::event wide_iq_gate_up(sycl::queue &q, const MoeShape &s, int rows, const b
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = util::env_unless_zero("XEN_IQ_GRID6") ? iq_grid_rows(nl, std::min(rows, kM)) : 0;
   a.pairs = a.cap > 0 ? std::min(rows, kM) * s.topk : 0;
+  if (a.pairs > kListedPasses * kMaxMr) a.pairs = 0;
   a.row2 = util::env_unless_zero("XEN_IQ_ROW2") ? 1 : 0;
 
   if (util::env_unless_zero("XEN_IQ_PREQ") && sc.partial) {
@@ -4649,6 +4765,7 @@ sycl::event wide_iq_down(sycl::queue &q, const MoeShape &s, int rows, const MoeW
   const int slots = kM * s.topk, nl = live < 0 || live > slots ? slots : live;
   a.nl = nl, a.cap = util::env_unless_zero("XEN_IQ_GRID6") ? iq_grid_rows(nl, std::min(rows, kM)) : 0;
   a.pairs = a.cap > 0 ? std::min(rows, kM) * s.topk : 0;
+  if (a.pairs > kListedPasses * kMaxMr) a.pairs = 0;
   a.row2 = util::env_unless_zero("XEN_IQ_ROW2") ? 1 : 0;
 
   const bool preq_on = util::env_unless_zero("XEN_IQ_PREQ");

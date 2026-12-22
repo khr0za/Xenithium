@@ -112,6 +112,19 @@ inline simd<uint32_t, N> iq_load(const uint32_t *p) SYCL_ESIMD_FUNCTION {
   return v;
 }
 
+// N dwords of several rows, then PAD zeros. The loads write one array in
+// place, without iq_load's nested results, which are too large to copy here.
+template <int N, int PAD = 0>
+inline simd<uint32_t, N + PAD> iq_load_rows(const uint32_t *p) SYCL_ESIMD_FUNCTION {
+  constexpr int REST = N % 64;
+  simd<uint32_t, N + PAD> v;
+#pragma unroll
+  for (int i = 0; i + 64 <= N; i += 64) v.template select<64, 1>(i) = iq_load<64>(p + i);
+  if constexpr (REST > 0) v.template select<REST, 1>(N - REST) = iq_load<REST>(p + (N - REST));
+  if constexpr (PAD > 0) v.template select<PAD, 1>(N) = 0u;
+  return v;
+}
+
 // Compact MXFP4 down rows can start on any byte. Keep the aligned fast
 // path and supply zeros for missing groups in the last 256-weight tile.
 // Never round a memory transaction into the next row (or the next expert).
@@ -960,10 +973,11 @@ inline MxPanel iq_tile_panel(IqTile tile, uint32_t stride, int sb) SYCL_ESIMD_FU
 
 // Request every cache line of a 16-column tile together. The groups are
 // read in tree order, so the tile would else wait for DRAM at each new
-// line. No request leaves the rows of the tile. COLS = 8 takes half a tile.
-template <typename DEC, int NB, int COLS = 16, esimd::cache_hint L1 = esimd::cache_hint::cached>
+// line. No request leaves the rows of the tile.
+template <typename DEC, int NB>
 inline void iq_tile_prefetch(IqTile tile, const MxPanel &panel, uint32_t stride) SYCL_ESIMD_FUNCTION {
-  constexpr auto hints = esimd::properties{esimd::cache_hint_L1<L1>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  constexpr auto hints = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                           esimd::cache_hint_L2<esimd::cache_hint::cached>};
   const uint8_t *p = tile.p;
   uint32_t pitch = stride, bytes = NB * DEC::BX;
   if (bytes > stride) bytes = stride;
@@ -974,19 +988,10 @@ inline void iq_tile_prefetch(IqTile tile, const MxPanel &panel, uint32_t stride)
       bytes = (panel.width < NB * 8u ? panel.width : NB * 8u) * 16;
     }
   }
-  const simd<uint32_t, COLS> offsets(0, pitch);
+  const simd<uint32_t, 16> offsets(0, pitch);
 #pragma nounroll
-  for (uint32_t off = 0; off < bytes; off += 64) esimd::prefetch<uint8_t, COLS>(p + off, offsets, hints);
-  esimd::prefetch<uint8_t, COLS>(p + (bytes - 1), offsets, hints);
-}
-
-// Move the down tile that an item decodes next from DRAM to L2. L1 is too
-// small for two tiles of each of the 64 threads.
-template <typename DEC, int NB>
-inline void iq_tile_ahead(const uint8_t *base, int col, uint32_t stride, bool packed) SYCL_ESIMD_FUNCTION {
-  const IqTile tile = iq_tile<DEC>(base, col, stride, 0, packed);
-  const MxPanel panel = iq_tile_panel<DEC>(tile, stride, 0);
-  iq_tile_prefetch<DEC, NB, 16, esimd::cache_hint::uncached>(tile, panel, stride);
+  for (uint32_t off = 0; off < bytes; off += 64) esimd::prefetch<uint8_t, 16>(p + off, offsets, hints);
+  esimd::prefetch<uint8_t, 16>(p + (bytes - 1), offsets, hints);
 }
 
 // Gather the same group from 16 output columns. Even 32-bit fields can be
@@ -1401,6 +1406,59 @@ inline void iq_compact_weights(const uint8_t *row, uint32_t stride, int sb, IqCt
   }
 }
 
+// One Q3_K K32 group of eight output columns, from the fields of its
+// eight compact records: a high-bit mask and two low planes per column in
+// iq_pack_down_row order, and both six-bit scales in one halfword.
+inline void iq_q3k_columns(simd<uint32_t, 8> masks, simd<uint32_t, 8> lo0, simd<uint32_t, 8> lo1, simd<uint16_t, 8> meta,
+                           simd<float, 8> d, simd<int32_t, 64> &w, simd<float, 16> &sc) SYCL_ESIMD_FUNCTION {
+  simd<uint32_t, 16> ls;
+  ls.template select<8, 2>(0) = meta & uint16_t{63};
+  ls.template select<8, 2>(1) = meta >> uint16_t{8};
+  sc = (simd<float, 16>(ls) - 32.f) * d.template replicate_vs_w_hs<8, 1, 2, 0>(0);
+  const simd<uint32_t, 64> shift = simd<uint32_t, 64>(0, 1) & 7u;
+  const auto mask = masks.template replicate_vs_w_hs<8, 1, 8, 0>(0);
+  simd<uint32_t, 16> halves;
+  halves.template select<8, 2>(0) = lo0;
+  halves.template select<8, 2>(1) = lo1;
+  const auto lo = halves.template replicate_vs_w_hs<16, 1, 4, 0>(0);
+  const auto code = ((lo >> ((shift & 3u) * 2u)) & 0x03030303u) | (((mask >> shift) & 0x01010101u) << 2);
+  simd<uint32_t, 64> packed = (code + 0x7c7c7c7cu) ^ 0x80808080u;
+  w = packed.template bit_cast_view<int32_t>();
+}
+
+// Eight consecutive compact Q3_K down rows of a TP8 (NB = 2) or TP4
+// (NB = 3) shard, in registers. The rows are contiguous and start on a
+// dword, so a few block loads leave together. One gather per field and
+// K32 group instead makes the thread wait for DRAM 3 times per group.
+template <int NB>
+struct Q3kDownRows {
+  enum : int { kGroups = 9 * (NB - 1), kHeader = 2 + 2 * NB, kStride = kHeader + 14 * kGroups, kDwords = 2 * kStride };
+  simd<uint32_t, kDwords + 8> raw;  // the last record is read with one halfword more
+  simd<float, NB * 8> d;            // [super-block][column]
+
+  void load(const uint8_t *rows) SYCL_ESIMD_FUNCTION {
+    raw = iq_load_rows<kDwords, 8>(reinterpret_cast<const uint32_t *>(rows));
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+      simd<uint16_t, 8> fp = raw.template bit_cast_view<uint16_t>().template select<8, kStride / 2>(1 + b);
+      const simd<float, 8> scale = fp.template bit_cast_view<sycl::half>().read();
+      d.template select<8, 1>(b * 8) = scale;
+    }
+  }
+
+  // Live group j of every column. It belongs to super-block b.
+  void group(int b, int j, simd<int32_t, 64> &w, simd<float, 16> &sc) SYCL_ESIMD_FUNCTION {
+    const int at = kHeader / 2 + 7 * j;
+    auto words = raw.template bit_cast_view<uint16_t>();
+    simd<uint16_t, 64> rec;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) rec.template select<8, 1>(8 * r) = words.template select<8, 1>(at + r * (kStride / 2));
+    auto dw = rec.template bit_cast_view<uint32_t>();
+    iq_q3k_columns(dw.template select<8, 4>(0).read(), dw.template select<8, 4>(1).read(), dw.template select<8, 4>(2).read(),
+                   rec.template select<8, 8>(6).read(), d.template select<8, 1>(b * 8).read(), w, sc);
+  }
+};
+
 // Sparse down transposes eight output columns into the eight lanes of
 // iq_dot. A lane now holds one live K32 from one output column. The
 // compact record is 14 bytes: two overlapping 8-byte halfword gathers
@@ -1432,24 +1490,9 @@ inline void iq_down_k32(const uint8_t *rows, uint32_t stride, int sb, int g, int
     meta = high.template select<8, 4>(3);
   }
   if constexpr (DEC::kType == IqType::q3_k) {
-    // One high-bit mask and two low planes per column, in iq_pack_down_row order.
     auto planes = low.template bit_cast_view<uint32_t>();
-    const simd<uint32_t, 8> masks = planes.template select<8, 2>(0);
-    const simd<uint32_t, 8> lo0 = planes.template select<8, 2>(1);
-    const simd<uint32_t, 8> lo1 = aux.template bit_cast_view<uint32_t>();
-    simd<uint32_t, 16> ls;
-    ls.template select<8, 2>(0) = meta & uint16_t{63};
-    ls.template select<8, 2>(1) = meta >> uint16_t{8};
-    sc = (simd<float, 16>(ls) - 32.f) * d.template replicate_vs_w_hs<8, 1, 2, 0>(0);
-    const simd<uint32_t, 64> shift = simd<uint32_t, 64>(0, 1) & 7u;
-    const auto mask = masks.template replicate_vs_w_hs<8, 1, 8, 0>(0);
-    simd<uint32_t, 16> halves;
-    halves.template select<8, 2>(0) = lo0;
-    halves.template select<8, 2>(1) = lo1;
-    const auto lo = halves.template replicate_vs_w_hs<16, 1, 4, 0>(0);
-    const auto code = ((lo >> ((shift & 3u) * 2u)) & 0x03030303u) | (((mask >> shift) & 0x01010101u) << 2);
-    simd<uint32_t, 64> packed = (code + 0x7c7c7c7cu) ^ 0x80808080u;
-    w = packed.template bit_cast_view<int32_t>();
+    iq_q3k_columns(planes.template select<8, 2>(0).read(), planes.template select<8, 2>(1).read(),
+                   aux.template bit_cast_view<uint32_t>().read(), meta, d, w, sc);
   } else {
     simd<uint16_t, 64> idx = low.template bit_cast_view<uint8_t>().read();
     simd<uint16_t, 32> signs;
