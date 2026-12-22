@@ -27,6 +27,7 @@
 // differ by fp32 summation order.
 #pragma once
 
+#include <functional>
 #include <span>
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +47,11 @@ inline constexpr int kMoeSegRows = 16;  // list rows per segment (DPAS M = 2 x 8
 inline constexpr int kMoeBlkRows = 32;
 // W4A8: x columns per int8 scale (MoeRowsScratch:xs holds hidden / kMoeXGroup scales per row).
 inline constexpr int kMoeXGroup = 128;
+
+// Prefill profiling: the parts of one MoE call. The caller's mark runs on the submitting thread after the last launch of a
+// part. `other` is the caller's own work between the parts (cold ring copies and waits, profiler copies).
+enum class MoeRowsStage : int { route, group_prequant, gate_up, down, combine, shared, other, count };
+using MoeRowsMark = std::function<void(MoeRowsStage)>;
 
 struct MoeRowsScratch {
   float *logits = nullptr;  // [rows_max][router.n]
@@ -105,6 +111,10 @@ struct MoeRowsScratch {
   int32_t *iq_single = nullptr;  // list position -> flattened pick index, or -1
   bool iq_accumulate = false;
   bool iq_bins = false;  // regular list only. blk_n contains total, end of NT=1, end of NT=2
+  const MoeRowsMark *mark = nullptr;  // null = profiling is off: no mark and no extra launch
+  void mark_stage(MoeRowsStage stage) const {
+    if (mark) (*mark)(stage);
+  }
 };
 // Group picks in expert order. rows maps list position to token. slots maps (token, rank) to list position.
 sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
