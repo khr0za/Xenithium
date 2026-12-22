@@ -115,7 +115,8 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
   if (sp.append.empty()) return;
   if ((sp.split != DenseSpec::Split::replicate && sp.split != DenseSpec::Split::rows) || sp.store == DenseSpec::Store::raw)
     throw std::runtime_error("dense store: " + sp.name + ": appended rows need a replicated or row-split matrix");
-  for (const auto &an : sp.append) {
+  for (size_t i = 0; i < sp.append.size(); ++i) {
+    const std::string &an = sp.append[i];
     const model::TensorInfo &a = ck.at(an);
     const int64_t a_n = w4 || w4d ? w4_n(a, layout) : a.dim(0);
     if (a.dtype != t.dtype || ((w4 || w4d) ? w4_k(a, layout) : a.numel() / std::max<int64_t>(1, a.dim(0))) != cols_all)
@@ -126,7 +127,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       if (layout == W4L::gptq) it.src_z.push_back(&ck.at(w4_zeros_name(an)));
       if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
     }
-    if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C) {
+    if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C && static_cast<int>(i) >= sp.append_heads_from) {
       // fewer heads than cards: this card's head whole
       if (C % sp.append_heads || a_n % sp.append_heads) throw std::runtime_error("dense store: " + an + ": heads do not divide over the cards");
       const int64_t hr = a_n / sp.append_heads, h = static_cast<int64_t>(c) * sp.append_heads / C;

@@ -136,6 +136,7 @@ struct DenseSpec {
   // QSA k / v: 2 kv heads); with fewer heads than cards, card c takes head c x append_heads / cards whole (TP4: cards
   // 2h and 2h + 1 hold kv head h), else its own 1/cards. 0 = the plain split.
   int append_heads = 0;
+  int append_heads_from = 0;  // the first appended tensor append_heads counts for; the ones before it take the plain split
   // qwen38 TP4 with the KV split by tokens (kernels/attention/qsa.hpp): under a rows split, after this card's own rows
   // and before the appended ones, the first `peer_keep` rows of every `peer_block` rows of the partner's (card ^ 1) slice
   // (the partner's q heads without their gates: blocks of q | gate = 512 rows, keep 256). 0 = none.
