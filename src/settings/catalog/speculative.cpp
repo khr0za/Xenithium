@@ -443,10 +443,12 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .hi = 16, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash DSpark drafter at one stream: expand an M=4 prefiltered Markov beam into a compact tree with native ancestor "
          "bitmasks. `0` or empty: off. `1`: 16 nodes. `2`..`16`: maximum tree nodes including the root."},
-    {.key = "XEN_DSPARK_VARLEN", .label = "DSpark unpadded B=1 varlen verify (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::toggle,
+    {.key = "XEN_DSPARK_VARLEN", .label = "DSpark rows by draft confidence (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash DSpark drafter at one stream: verify only active tokens after confidence truncation without padding back to full "
-         "chain width and enable online NNLS draft cost sizing in linear mode. `0` or empty: legacy linear padding (always on in tree mode). `1`: on."},
+     .brief = "DeepSeek-V4.1-Flash DSpark drafter: verify only the drafts worth a row, without padding every stream to the same width, and size the "
+         "drafts by online NNLS cost. At one stream: the drafts that confidence keeps. With several streams: each stream gets rows by its drafts' "
+         "confidence. On PP2 x TP4 the two halves keep a fixed row count, and lookup drafts (`XEN_LOOKUP`) share the rows. `0`: equal padded rows. "
+         "`1`: on. Empty: on with more than one slot, tree drafts or `XEN_STEP_ROWS` above 32."},
     {.key = "XEN_MOE_SPEC_BUDGET", .label = "MoE-Spec per-layer expert budget (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 512, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash opt-in MoE-Spec budgeting for multi-token decode and speculative verification (`rows >= 2`). Pins row 0 experts "
