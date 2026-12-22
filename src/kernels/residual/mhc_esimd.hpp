@@ -521,28 +521,22 @@ sycl::event pre_esimd_lag_mpk_small(sycl::queue &q, const MhcShape &s, int rows,
 // Eliminates the Phase 2+3 launch and PIPE_CONTROL barrier completely. Preloads VNNI fn B-tiles
 // once into 32 GRFs across all 8-row sub-blocks; each WG's 160-column res slice stays hot inside
 // that Xe2 core's 256 KiB L1 cache (20-80 KiB/core) for Phase 2B RMSNorm across all 32 Xe2 cores.
-// R=33..64 (batched DSpark steps, too wide for the wire + mHC fusion) splits the rows into two sets of at most 32.
-// Each set has its own 32 work-groups and counter words, and the sets run at the same time: 40 of a core's 64 threads,
-// and at most 4 sub-blocks in series, not 8. The first set is a multiple of 8 rows, so each row keeps its DPAS lane
-// and its order of sums: the same bits as one set.
 template <bool NORM, bool POST>
-sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows_all, bf16 *res_all, const bf16 *block_all,
+sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows, bf16 *res, const bf16 *block,
                                   const MhcWeights &w, const bf16 *fn_vnni, const MhcScratch &sc, const float *norm_w,
-                                  bf16 *x_all, MhcMix *mix_all, const MhcMix *prev_all) {
+                                  bf16 *x, MhcMix *mix, const MhcMix *prev) {
   constexpr int WG = kWg5120;  // 20
   constexpr int kQtr = WG / kS;  // 5
   constexpr int kKc = 32;
   constexpr int kSub = 8;
-  constexpr int kMaxRows = 32;  // rows of one set
+  constexpr int kMaxRows = 64;
   constexpr size_t kRowPartStride = 40 * kNP;
   constexpr size_t kRowSsOff = kKc * kNP;
   const int H = s.hidden, K = s.width(), iters = s.sinkhorn;
   const float eps = s.eps, neps = s.norm_eps;
   const float *base = w.base, *scale = w.scale;
-  float *part_all = sc.part;
-  uint32_t *count_all = sc.count;
-  const int sets = rows_all > kMaxRows ? 2 : 1;
-  const int set0 = sets == 2 ? ((rows_all + 1) / 2 + kSub - 1) / kSub * kSub : rows_all;  // 24 or 32 of 33..64 rows
+  float *part = sc.part;
+  uint32_t *count = sc.count;
 
   constexpr uint32_t kSlmWorkBytes = static_cast<uint32_t>(WG * kSub * 32 * sizeof(float));  // 20,480 B
   constexpr uint32_t kSlmPostHalf = static_cast<uint32_t>(kSub * WG * kChunk * sizeof(bf16)); // 10,240 B
@@ -551,10 +545,10 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows_al
   // The partial sums have their own region, disjoint from the res slices. Thus each 8-row sub-block needs no barrier
   // before the partial stores and none before the next res stores (POST: 5 -> 3 barriers, no POST: 4 -> 2).
   constexpr uint32_t kSlmSums = kSlmWorkBytes;                                                // 20,480 B
-  constexpr uint32_t kSlmPrevPre = kSlmSums + kSlmWorkBytes;                                  // 32 * 16 = 512 B
+  constexpr uint32_t kSlmPrevPre = kSlmSums + kSlmWorkBytes;                                  // 64 * 16 = 1,024 B
   constexpr uint32_t kSlmSsRow = kSlmPrevPre + static_cast<uint32_t>(kMaxRows * 16);         // 8 * 5 * 4 = 160 B (256 B)
   constexpr uint32_t kSlmFlag = kSlmSsRow + 256u;                                             // 64 B
-  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;                                              // 41,792 B
+  constexpr uint32_t kSlmTotal = kSlmFlag + 64u;                                              // 42,304 B
 
   constexpr auto kPubPart = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                               esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<4>};
@@ -563,21 +557,9 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows_al
 
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<MhcPreLagMpkMidK<NORM, POST>>(
-        sycl::nd_range<1>(static_cast<size_t>(sets) * kKc * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        sycl::nd_range<1>(static_cast<size_t>(kKc) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           esimd::slm_init<kSlmTotal>();
-          const int g = static_cast<int>(it.get_group(0));
-          const int kc = g % kKc;
-          // This group's set: rows [row0, row0 + rows) of the call. A second set has 9 rows or more, so its two
-          // counter words are inside count[rows_cap].
-          const int row0 = g < kKc ? 0 : set0;
-          const int rows = g < kKc ? set0 : rows_all - set0;
-          bf16 *res = res_all + static_cast<size_t>(row0) * K;
-          [[maybe_unused]] const bf16 *block = POST ? block_all + static_cast<size_t>(row0) * H : nullptr;
-          bf16 *x = x_all + static_cast<size_t>(row0) * H;
-          MhcMix *mix = mix_all + row0;
-          const MhcMix *prev = prev_all ? prev_all + row0 : nullptr;
-          float *part = part_all + static_cast<size_t>(row0) * kRowPartStride;
-          uint32_t *count = count_all + row0;
+          const int kc = static_cast<int>(it.get_group(0));
           const int lid = static_cast<int>(it.get_local_id(0));
           const int st = lid / kQtr, qtr = lid % kQtr;
           const int h0 = (kc * kQtr + qtr) * kChunk;
@@ -714,9 +696,8 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows_al
 
           coop_arrive_wait(lid, static_cast<uint32_t>(kKc), count, kSlmFlag);
 
-          // Phase 2A: parallel Sinkhorn, one row per WG (a set has at most 32 rows).
-          if (kc < rows) {
-            const int r = kc;
+          // Phase 2A: parallel Sinkhorn across all 32 WGs.
+          for (int r = kc; r < rows; r += kKc) {
             const size_t rpart = static_cast<size_t>(r) * kRowPartStride;
             if (lid < kWg) {
               const esimd::simd<float, 32> p0 = load_part25(part + rpart + static_cast<size_t>(2 * lid) * kNP, kRdPart);
@@ -731,6 +712,7 @@ sycl::event pre_esimd_lag_mpk_mid(sycl::queue &q, const MhcShape &s, int rows_al
                 co += esimd::slm_block_load<float, 32>(static_cast<uint32_t>(i * 32 * sizeof(float)));
               (void)finish_mix_row(co, K, iters, false, eps, neps, base, scale, mix, nullptr, r);
             }
+            if (r + kKc < rows) esimd::barrier();
           }
 
           // Phase 2B: all 32 WGs write normalized x in parallel from L1-resident res slices.
