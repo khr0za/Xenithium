@@ -202,6 +202,23 @@ void parse_ok() {
   expect(s.rope_plain.base == 10000.f && s.rope_plain.ext_factor == 0.f && s.rope_comp.base == 160000.f && s.rope_comp.freq_scale == 1.f / 16 &&
              s.rope_comp.ext_factor == 1.f && s.rope_comp.n_ctx_orig == 65536 && s.rope_comp.beta_fast == 32.f && s.rope_comp.beta_slow == 1.f,
          "config: rope plain base 10000; compressed layers base 160000 with YaRN x16, 65,536, beta 32 / 1");
+  {  // the mates' attn_output_b copies: only beside a resident TP8 group of 8,192 rows, and only where they fit
+    const int64_t mib = int64_t{1} << 20;
+    d::MateObRoom live;
+    live.cards = 8, live.group_rows = 8192, live.resident = true, live.int8_dense = true;
+    live.floor_bytes = 512 * mib, live.exchange_bytes = 9 * mib / 2;
+    auto layers = [&](d::MateObRoom r, int64_t spare_mib) {  // spare: past the floor and the margin
+      r.free_bytes = r.floor_bytes + d::kMateObMargin + spare_mib * mib;
+      return d::mate_ob_layers(c, r);
+    };
+    expect(d::mate_ob_slice_bytes(c.hidden, c.o_width() / 8) == 5263360 && layers(live, 860) == 20 && layers(live, 686) == 20 &&
+               layers(live, 306) == 20 && layers(live, 305) == 0 && layers(live, 280) == 0,
+           "mate slices: 20 layers x 3 x 5.02 MiB + the exchange buffers fit in 306 MiB, not in 305 or a drafter load's 280");
+    auto half = live, cold = live, bf = live, tp4 = live;
+    half.group_rows = 4096, cold.resident = false, bf.int8_dense = false, tp4.cards = 4;
+    expect(layers(half, 999) == 0 && layers(cold, 999) == 0 && layers(bf, 999) == 0 && layers(tp4, 999) == 0 && d::mate_ob_layers(c, live) == 0,
+           "mate slices: none for a 4,096-row group, a cold tier, bf16 weights, 4 cards or unknown free VRAM");
+  }
   const auto arch = m::open_arch(mc);
   expect(arch->id() == "deepseek41" && arch->describe().find("48 rows of 256") != std::string::npos, "registry: model_type deepseek41 opens arch deepseek41");
 }
