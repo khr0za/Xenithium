@@ -433,6 +433,7 @@ class Model {
   struct PrefixCache;
   void kv_tier_prepare_write(int slot, int64_t pos0, int64_t tokens);
   void prefix_upload_pages();
+  const int32_t *prefix_page_row(int layer, int slot) const;  // the slot's row of the host page table. nullptr = fixed layout
   void prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save);
   void prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t> &buf, bool save);
   std::shared_ptr<PrefixCache> prefix_;

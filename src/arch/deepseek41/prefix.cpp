@@ -314,6 +314,13 @@ void Model::prefix_upload_pages() {
   if (raw_d1) prefix_->pool.r1().clear_dirty();
 }
 
+// The cards hold copies of this table (prefix_upload_pages), so a page lookup needs no device read.
+const int32_t *Model::prefix_page_row(int layer, int slot) const {
+  if (!prefix_ || !prefix_->pool.shared()) return nullptr;
+  const auto &pages = cfg_.ratios[static_cast<size_t>(layer)] > 1 ? prefix_->pool.r2() : prefix_->pool.r1();
+  return pages.table().data() + static_cast<size_t>(slot) * static_cast<size_t>(pages.slot_pages());
+}
+
 void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save) {
   const size_t bytes = prefix_->state_bytes;
   if (save) buf.resize(bytes);

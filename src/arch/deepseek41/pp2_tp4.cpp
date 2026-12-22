@@ -240,13 +240,8 @@ struct PageSpan {
   int run = 0;
 };
 
-int32_t read_device_page(Fabric &fab, const int32_t *pages, int idx) {
-  int32_t pp = 0;
-  fab.compute(0).memcpy(&pp, pages + idx, sizeof(int32_t)).wait_and_throw();
-  return pp;
-}
-
-void resolve_page_ids(Fabric &fab, const kernels::CsaKv &kv, bool has_prefix, CsaKvTierRuntime *tier,
+// row: the slot's row of the host page table (Model::prefix_page_row). nullptr = the fixed layout.
+void resolve_page_ids(const kernels::CsaKv &kv, const int32_t *row, CsaKvTierRuntime *tier,
                       int layer, int slot, int lp, int32_t &lat_pp, int32_t &ik_pp) {
   if (tier && tier->enabled()) {
     if (const auto *tsrc = tier->tier().find_source(layer)) {
@@ -256,8 +251,7 @@ void resolve_page_ids(Fabric &fab, const kernels::CsaKv &kv, bool has_prefix, Cs
     }
   }
   const int sp = kv.slot_pages > 0 ? kv.slot_pages : (kv.max_rows / kernels::kCsaPage);
-  const int idx = slot * sp + lp;
-  const int32_t pp = has_prefix ? read_device_page(fab, kv.pages, idx) : static_cast<int32_t>(idx);
+  const int32_t pp = row ? row[lp] : static_cast<int32_t>(slot * sp + lp);
   lat_pp = pp;
   ik_pp = pp;
 }
@@ -276,8 +270,8 @@ struct PageTableSnapshot {
   };
   std::vector<Entry> entries;
 
-  void add_range(Fabric &src_fab, const kernels::CsaKv &src_kv0, bool src_prefix, CsaKvTierRuntime *src_tier,
-                 Fabric &dst_fab, const kernels::CsaKv &dst_kv0, bool dst_prefix, CsaKvTierRuntime *dst_tier,
+  void add_range(const kernels::CsaKv &src_kv0, const int32_t *src_row, CsaKvTierRuntime *src_tier,
+                 const kernels::CsaKv &dst_kv0, const int32_t *dst_row, CsaKvTierRuntime *dst_tier,
                  int layer, int slot, int64_t pos0, int count) {
     if (count <= 0) return;
     const int lp0 = static_cast<int>(pos0 / kernels::kCsaPage);
@@ -285,8 +279,8 @@ struct PageTableSnapshot {
     for (int lp = lp0; lp <= lp1; ++lp) {
       if (find(layer, slot, lp)) continue;
       Entry e{layer, slot, lp, -1, -1, -1, -1};
-      resolve_page_ids(src_fab, src_kv0, src_prefix, src_tier, layer, slot, lp, e.src_lat_pp, e.src_ik_pp);
-      resolve_page_ids(dst_fab, dst_kv0, dst_prefix, dst_tier, layer, slot, lp, e.dst_lat_pp, e.dst_ik_pp);
+      resolve_page_ids(src_kv0, src_row, src_tier, layer, slot, lp, e.src_lat_pp, e.src_ik_pp);
+      resolve_page_ids(dst_kv0, dst_row, dst_tier, layer, slot, lp, e.dst_lat_pp, e.dst_ik_pp);
       entries.push_back(e);
     }
   }
@@ -976,8 +970,8 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
           if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
             throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
           for (int s : st.slots) {
-            st.kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                                  fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, s, input.pos_[s], st.seg_rows);
+            st.kv_pages.add_range(src_kv0, input.prefix_page_row(l, s), input.kv_tier_.get(),
+                                  dst_kv0, prefix_page_row(l, s), kv_tier_.get(), l, s, input.pos_[s], st.seg_rows);
           }
         }
       }
@@ -1096,8 +1090,8 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
       if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
         throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
       for (const auto &p : prompts)
-        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, p.slot, pos_[p.slot], p.n);
+        kv_pages.add_range(src_kv0, input.prefix_page_row(l, p.slot), input.kv_tier_.get(),
+                           dst_kv0, prefix_page_row(l, p.slot), kv_tier_.get(), l, p.slot, pos_[p.slot], p.n);
     }
   }
   int pending_sel_rows = 0;
@@ -1288,8 +1282,8 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
         if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
           throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
-        kv_pages_b1.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                              fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slot, p0, rlen);
+        kv_pages_b1.add_range(src_kv0, input.prefix_page_row(l, slot), input.kv_tier_.get(),
+                              dst_kv0, prefix_page_row(l, slot), kv_tier_.get(), l, slot, p0, rlen);
       }
     }
     auto transfer_b1 = [&](int src_lane, int dst_lane) {
@@ -2020,8 +2014,8 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
         throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
       for (int i = 0; i < count; ++i) {
-        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slots[i], pos_[slots[i]], span_all);
+        kv_pages.add_range(src_kv0, input.prefix_page_row(l, slots[i]), input.kv_tier_.get(),
+                           dst_kv0, prefix_page_row(l, slots[i]), kv_tier_.get(), l, slots[i], pos_[slots[i]], span_all);
       }
     }
   }
@@ -2166,8 +2160,8 @@ void Model::pipeline_window(const BatchWindow &win) {
       if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
         throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
       for (const auto &seg : win.segments) {
-        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, seg.slot, seg.pos0, seg.rows);
+        kv_pages.add_range(src_kv0, input.prefix_page_row(l, seg.slot), input.kv_tier_.get(),
+                           dst_kv0, prefix_page_row(l, seg.slot), kv_tier_.get(), l, seg.slot, seg.pos0, seg.rows);
       }
     }
   }
