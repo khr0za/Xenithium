@@ -243,6 +243,7 @@ class ExpertExchange {
   int64_t cache_bytes_ = 0;
   std::vector<std::pair<int, int>> pending_drops_;  // popped from cache_, for the next batch
 
+  int mate_cpu_ = -1;  // the scorer's CPU, when it is not the worker's: a second gather thread (run_worker_job)
   std::thread worker_;
   std::mutex mu_;
   std::condition_variable cv_;
