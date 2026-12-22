@@ -173,6 +173,7 @@ xenithium_test(gqa-muse GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-muse-host)  # Muse Glimmer shape: window splits, KV ring pages, gate columns, one attention row cut and merged (no SYCL, no card)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
+xenithium_test(dflash-muse-host LIBS xenithium_model)  # Muse Glimmer drafter: NVFP4 decode and card slices, logit cap, 16-row block words (no SYCL, no card)
 xenithium_test(ple GPU LIBS xenithium_kernels)
 xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the host reference through the loaded adapter, zero-adapter invariance, the guards
 xenithium_test(engram GPU LIBS xenithium_kernels)  # DeepSeek-V4.1 n-gram table block vs the host reference, and its time
