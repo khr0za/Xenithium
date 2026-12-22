@@ -772,8 +772,8 @@ inline void markov_beam_expand_ref(int32_t anchor, int depth, int vocab, const u
   build_markov_beam_tree(st.cands, st.cand_count, anchor, max_nodes, out_tree, stochastic);
 }
 
-// Host mirror of GPU chain early-exit gating (DSparkStepConfidence + DSparkMerge skip).
-// Returns the number of Markov steps executed on GPU before all slots stopped.
+// Host mirror of GPU chain early-exit gating (DSparkStepConfidence).
+// Returns the number of Markov steps scored on GPU before all slots stopped (DSparkMerge runs every step).
 inline int markov_chain_early_exit_ref(int slots, int depth, const float *step_conf, const float *cutoffs,
                                        std::vector<int> &slot_steps, std::vector<float> &out_conf) {
   slot_steps.assign(static_cast<size_t>(slots), 0);
@@ -1197,8 +1197,7 @@ inline void score_prefiltered(sycl::queue &q, int slots, int depth, int r, const
 }
 
 // Per-step GPU confidence evaluation + early-exit gating before Markov W2 DPAS.
-// Runs identically on every TP4 card from bit-identical post-XOR inputs so all
-// cards agree on early_state[slot] and can skip wasted PickWire hops in lockstep.
+// early_state[slot] is this card's own result: it gates local work only, never a PickWire hop.
 inline void step_confidence(sycl::queue &q, int slots, int depth, int r, const int32_t *anchor,
                             const int32_t *tokens, const bf16 *w1, const bf16 *res, const kernels::MhcMix *mix,
                             const float *conf_proj, float *confidence, const MarkovSampleParams *sample_dev,
@@ -1770,22 +1769,12 @@ inline void markov(sycl::queue &q, int card, int rows, int depth, const int32_t 
 
     // One work-group owns the draft pick parity. Each 128-byte mailbox
     // message carries one or two slots, so 16 slots fit in a single hop.
+    // Every card runs both hops and advances the parity, also when all its
+    // slots stopped: early_state is this card's own, and a skip strands the peers.
     const size_t active = std::min(slots, peers);
     q.parallel_for<DSparkMerge>(sycl::nd_range<1>(active, active),
         [wire, slots, partial, tokens, runner_up, margin, early_state, depth, r](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       const int item = it.get_local_id(0);
-      if (early_state) {
-        uint32_t any_live = 0u;
-        for (int s = 0; s < slots; ++s) any_live |= early_state[s];
-        if (!any_live) {
-          for (int s = item; s < slots; s += peers) {
-            tokens[s * depth + r] = DSpark::mask;
-            runner_up[s * depth + r] = DSpark::mask;
-            if (margin) margin[s * depth + r] = 0.f;
-          }
-          return;
-        }
-      }
       const int offset = (*wire.step & 1) * half + item * 32;
       es::simd<uint32_t, 32> best(0u);
       for (int s = item; s < slots; s += peers) {
