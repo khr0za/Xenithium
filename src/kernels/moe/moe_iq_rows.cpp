@@ -347,31 +347,27 @@ inline simd<uint32_t, 128> iq_mx_codes(const MxPanel &panel, int g0, int live) S
 // Each half stays within one 32-row MX panel, even on a partial down tile.
 // quad: iq_mx_codes of the four chunks that hold jc (packed only).
 inline IqChunk iq_chunk_mx(IqTile wbase, const MxPanel &panel, uint32_t row_bytes, int sb_idx, int jc,
-                           simd<int16_t, 16> lut, simd<uint32_t, 128> quad) SYCL_ESIMD_FUNCTION {
-  simd<int8_t, 256> A;
+                           simd<uint32_t, 128> quad) SYCL_ESIMD_FUNCTION {
+  simd<uint32_t, 32> raw;  // the 16 code bytes of each row
   simd<uint32_t, 8> e;
   if (wbase.packed) {
     e = mx_scales<8>(panel, simd<uint32_t, 8>(panel.first + static_cast<uint32_t>(jc), panel.width));
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      simd<uint32_t, 4> qw = quad.template select<4, 1>(r * 16 + (jc & 3) * 4);
-      const simd<uint16_t, 16> q = simd<uint8_t, 16>(qw.template bit_cast_view<uint8_t>());
-      A.template select<16, 1>(r * 32) = lut.iselect(simd<uint16_t, 16>(q & 15u));
-      A.template select<16, 1>(r * 32 + 16) = lut.iselect(simd<uint16_t, 16>(q >> 4));
-    }
+    for (int r = 0; r < 8; ++r)
+      raw.template select<4, 1>(r * 4) = quad.template select<4, 1>(r * 16 + (jc & 3) * 4);
   } else {
     const size_t blk_off = static_cast<size_t>(sb_idx * 8 + jc) * 17u;
     const simd<uint32_t, 16> b16(0, 1);
+    auto bytes = raw.template bit_cast_view<uint8_t>();
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
       const uint8_t *bp = wbase.p + static_cast<size_t>(r) * row_bytes + blk_off;
       e[r] = bp[0];
-      const simd<uint16_t, 16> q = simd<uint8_t, 16>(esimd::gather<uint8_t, 16>(bp + 1, b16));
-      A.template select<16, 1>(r * 32) = lut.iselect(simd<uint16_t, 16>(q & 15u));
-      A.template select<16, 1>(r * 32 + 16) = lut.iselect(simd<uint16_t, 16>(q >> 4));
+      bytes.template select<16, 1>(r * 16) = esimd::gather<uint8_t, 16>(bp + 1, b16);
     }
   }
-  return {A, mx_half_scales(e), simd<float, 8>(0.f)};
+  simd<int32_t, 64> w = mx_signed_rows(raw);
+  return {w.template bit_cast_view<int8_t>().read(), mx_half_scales(e), simd<float, 8>(0.f)};
 }
 
 // Compact Q3_K and IQ3_S store 14 bytes for each live group. The first
@@ -784,9 +780,6 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
   const int index = b0 + HB;
   const size_t off = static_cast<size_t>(index) * DEC::BX;
   if constexpr (DEC::kType == IqType::mxfp4) {
-    simd<int16_t, 16> lut;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) lut[i] = DecMxfp4Device::values[i];
     MxPanel p0{}, p1{};
     if (w0.packed) {
       p0 = mx_panel(w0, row_bytes, index);
@@ -800,9 +793,9 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
         q0 = iq_mx_codes(p0, g0, ch.hi - g0);
         if constexpr (paired) q1 = iq_mx_codes(p1, g0, ch.hi - g0);
       }
-      auto lo = iq_chunk_mx(w0, p0, row_bytes, index, j, lut, q0);
+      auto lo = iq_chunk_mx(w0, p0, row_bytes, index, j, q0);
       IqChunk hi;
-      if constexpr (paired) hi = iq_chunk_mx(w1, p1, row_bytes, index, j, lut, q1);
+      if constexpr (paired) hi = iq_chunk_mx(w1, p1, row_bytes, index, j, q1);
       iq_dp_pair<DEC, NT>(lo, hi, sb, j, n, acc0, acc1);
     }
   } else if constexpr (DEC::kType == IqType::iq4_xs) {
