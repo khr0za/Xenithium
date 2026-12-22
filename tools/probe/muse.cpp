@@ -1,9 +1,10 @@
 // xenithium-probe muse-logits: the logits of teacher-forced chunks as fp32, for scripts/muse_kld.py score (docs/muse-glimmer-kld.md).
 // xenithium-probe muse-logits --model DIR --tokens SET.tok --out FILE.f32 [--dense-bytes 1|2] [--kv-bytes 1|2] [--rows 0|1..16]
-//                             [--pf-chunk N] [--graphs 0|1] [--tp 1|2]
+//                             [--drafter DIR] [--pf-chunk N] [--graphs 0|1] [--tp 1|2]
 // SET.tok: int32 chunks, then per chunk int32 length + ids. Each chunk starts from an empty cache. Out: positions length / 2 ..
 // length - 2 of every chunk, [rows][vocab], after the logit cap, no header. --rows 0 (default) = the prefill path, N = decode
-// steps of N rows. The values are Model::logits' (rounded to bf16).
+// steps of N rows (past 8 the engine needs --drafter, a 16-row block drafter, its drafts are not used). The values are
+// Model::logits' (rounded to bf16).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -33,13 +34,15 @@ int cmd_muse_logits(int argc, char **argv) {
     else if (a == "--dense-bytes") mo.dense_bytes = std::stoi(v);
     else if (a == "--kv-bytes") mo.kv = std::stoi(v) == 2 ? xenithium::kernels::QsaKv::bf16 : xenithium::kernels::QsaKv::i8;
     else if (a == "--rows") rows = std::stoi(v);
+    else if (a == "--drafter") mo.dflash_dir = v;
     else if (a == "--pf-chunk") mo.prefill_chunk = std::stoi(v);
     else if (a == "--graphs") graphs = v != "0";
     else if (a == "--tp") tp = std::stoi(v);
     else throw std::invalid_argument("muse-logits: unknown option " + a);
   }
   if (dir.empty() || tokens.empty() || out.empty() || rows < 0 || rows > 16 || tp < 1 || tp > 2)
-    throw std::invalid_argument("muse-logits: --model DIR --tokens SET.tok --out FILE.f32 [--dense-bytes 1|2] [--kv-bytes 1|2] [--rows 0|1..16] [--pf-chunk N] [--graphs 0|1] [--tp 1|2]");
+    throw std::invalid_argument("muse-logits: --model DIR --tokens SET.tok --out FILE.f32 [--dense-bytes 1|2] [--kv-bytes 1|2] [--rows 0|1..16] [--drafter DIR] [--pf-chunk N] [--graphs 0|1] [--tp 1|2]");
+  if (rows > 8 && mo.dflash_dir.empty()) throw std::invalid_argument("muse-logits: --rows past 8 needs --drafter DIR");
   std::ifstream f(tokens, std::ios::binary);
   auto word = [&] {
     int32_t x = 0;
@@ -57,6 +60,7 @@ int cmd_muse_logits(int argc, char **argv) {
   mo.slots = 1, mo.mtp = false, mo.prefill_attn_p_lo = true, mo.prefill_w4_a8 = false;
   if (rows > 4) mo.rows8 = true;
   if (rows > 8) mo.seg_rows = 16;
+  mo.dflash_dense_bytes = mo.dense_bytes;
 
   const auto l0 = xenithium::l0::Loader::open();
   std::vector<size_t> cards;

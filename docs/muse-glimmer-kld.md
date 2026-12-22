@@ -87,12 +87,13 @@ done
 
 - [ ] All four pass. The limit 0.002 is a choice, one tenth of the final limit: both sides round to BF16, so the result
       is not zero. If a set fails, stop and find the engine error. When only `long` fails, look at the sliding window.
-- [ ] The decode path agrees with the prefill path, on one chunk:
+- [ ] The decode path agrees with the prefill path, on one chunk. `DRAFT` is the folder of Muse-Glimmer-1.5-30B-NVFP4-assistant.
+      The engine takes 16 rows of one sequence only with a 16-row drafter loaded:
 
 ```bash
 $PY scripts/muse_kld.py tokens --model $REF --text $OUT/code.txt --chunks 1 --out $OUT/code1.tok
 for r in 0 1 4 16; do
-  xenithium-probe muse-logits --model $REF --tokens $OUT/code1.tok --out $OUT/code1.r$r.f32 --dense-bytes 2 --kv-bytes 2 --rows $r
+  xenithium-probe muse-logits --model $REF --tokens $OUT/code1.tok --out $OUT/code1.r$r.f32 --dense-bytes 2 --kv-bytes 2 --rows $r --drafter $DRAFT
 done
 for r in 1 4 16; do
   $PY scripts/muse_kld.py score --tokens $OUT/code1.tok --ref $OUT/code1.r0.f32 --test $OUT/code1.r$r.f32 --max-kld 0.002
