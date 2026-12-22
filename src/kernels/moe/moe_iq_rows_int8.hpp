@@ -25,20 +25,14 @@ inline constexpr int kInt8SbTileStride = kInt8SbBBytes + kInt8SbDBytes;  // 4,60
 
 // A paired item owns 16 output columns. For two strips it owns eight
 // columns, so 128 rows still need only 64 GRFs of FP32 accumulators.
-// NT=16 owns four columns, which keeps 256 rows in the same 64 GRFs.
 inline constexpr int iq_dp_nt_for_rows(int n) {
-  return n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 4 : n <= 128 ? 8 : 16;
+  return n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 4 : 8;
 }
-// NT=16 stages half a super-block at a time: 16 whole tiles need 73,728 B
-// of SLM, above the 64 KiB limit. Half tiles need 36,864 B.
-inline constexpr int kInt8WideChunks = kInt8ChunksPerSb / 2;
-inline constexpr int kInt8WideBBytes = kInt8WideChunks * kInt8TileBytes;                   // 2,048 B
-inline constexpr int kInt8WideTileStride = kInt8WideBBytes + kInt8WideChunks * 16 * 4;     // 2,304 B
 inline constexpr int iq_gate_threads(int inter_c) { return inter_c == 288 ? 12 : 16; }
 inline constexpr int kInt8HotThreshold = 65;
-inline constexpr int kInt8HotBlkRows = 256;
+inline constexpr int kInt8HotBlkRows = 128;
 
-// Number of 256-row hot blocks for an expert with `count` rows in a pass.
+// Number of 128-row hot blocks for an expert with `count` rows in a pass.
 // Only the last entry can be partial. Up to 64 trailing rows go on
 // the regular list. The number of hot entries cannot exceed picks / 65.
 inline constexpr int iq_hot_blocks(int count) {
