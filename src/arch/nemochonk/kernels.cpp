@@ -10,6 +10,12 @@
 namespace xenithium::arch::nemochonk {
 namespace {
 
+LaunchLog *g_log = nullptr;
+
+void note(const sycl::queue &q, Stage stage, const sycl::event &ev) {
+  if (g_log && g_log->queue && *g_log->queue == q) g_log->launches.emplace_back(stage, ev);
+}
+
 namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = esimd::xmx;
 
@@ -71,6 +77,8 @@ inline float softplus_f32(float x) {
 }
 
 }  // namespace
+
+void log_launches(LaunchLog *log) { g_log = log; }
 
 sycl::event wide_read_rmsnorm(sycl::queue &q, int rows, int hidden, int streams,
                               const bf16 *R, const float *read_logit, const bf16 *weight, float eps,
@@ -496,7 +504,7 @@ sycl::event gdp_conv1d_silu_prefill(sycl::queue &q, int rows, int total_ch, int 
                                     bf16 *conv_state_slot, bf16 *qkv_out) {
   if (rows >= 4) {
     // 2D parallel across (row, channel) for coalesced DRAM access, then update 3-tap tail state.
-    q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(total_ch)), [=](sycl::id<2> idx) {
+    const auto main = q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(total_ch)), [=](sycl::id<2> idx) {
       const int t = static_cast<int>(idx[0]);
       const int ch = static_cast<int>(idx[1]);
       const bf16 *wt = conv_w + static_cast<size_t>(ch) * 4;
@@ -508,6 +516,7 @@ sycl::event gdp_conv1d_silu_prefill(sycl::queue &q, int rows, int total_ch, int 
                         static_cast<float>(wt[2]) * tap(t - 1) + static_cast<float>(wt[3]) * tap(t);
       qkv_out[static_cast<size_t>(t) * total_ch + ch] = static_cast<bf16>(silu_f32(acc));
     });
+    note(q, Stage::conv, main);
     return q.parallel_for(sycl::range<1>(static_cast<size_t>(total_ch)), [=](sycl::id<1> idx) {
       const int ch = static_cast<int>(idx[0]);
       conv_state_slot[ch] = static_cast<bf16>(qkv_in[static_cast<size_t>(rows - 3) * in_stride + ch]);
@@ -1362,7 +1371,7 @@ sycl::event select_long(sycl::queue &q, int rows, int stride, const int64_t *pos
   const int tiles = (stride + tile - 1) / tile;
   const sycl::nd_range<1> grid(static_cast<size_t>(rows) * tiles * wg, wg);
   const sycl::nd_range<1> per_row(static_cast<size_t>(rows) * wg, wg);
-  q.parallel_for(grid, [=](sycl::nd_item<1> it) {
+  auto ev = q.parallel_for(grid, [=](sycl::nd_item<1> it) {
     const int b = it.get_group(0) / tiles, t = it.get_group(0) % tiles;
     const int len = (positions ? positions[b] : pos0 + b) + 1;
     float lo = 1e30f, hi = -1e30f;
@@ -1379,7 +1388,8 @@ sycl::event select_long(sycl::queue &q, int rows, int stride, const int64_t *pos
       work[b].maxv[t] = hi;
     }
   });
-  q.parallel_for(per_row, [=](sycl::nd_item<1> it) {
+  note(q, Stage::select, ev);
+  ev = q.parallel_for(per_row, [=](sycl::nd_item<1> it) {
     const int lid = it.get_local_id(0);
     auto &s = work[it.get_group(0)];
     const float lo = sycl::reduce_over_group(it.get_group(), lid < tiles ? s.minv[lid] : 1e30f, sycl::minimum<float>());
@@ -1390,10 +1400,11 @@ sycl::event select_long(sycl::queue &q, int rows, int stride, const int64_t *pos
       s.hi = hi;
     }
   });
+  note(q, Stage::select, ev);
   // In-order queues separate rounds. Shard each local bin by lane and
   // publish at most one integer addition per nonempty bin per tile.
   for (int pass = 0; pass < 7; ++pass) {
-    q.submit([&](sycl::handler &h) {
+    ev = q.submit([&](sycl::handler &h) {
       sycl::local_accessor<int, 1> hist(256, h);
       h.parallel_for(grid, [=](sycl::nd_item<1> it) {
         const int b = it.get_group(0) / tiles, t = it.get_group(0) % tiles;
@@ -1429,7 +1440,8 @@ sycl::event select_long(sycl::queue &q, int rows, int stride, const int64_t *pos
         if (lid == 0 && above) Global(s.bins[16]).fetch_add(above);
       });
     });
-    q.parallel_for(sycl::range<1>(rows), [=](sycl::id<1> row) {
+    note(q, Stage::select, ev);
+    ev = q.parallel_for(sycl::range<1>(rows), [=](sycl::id<1> row) {
       auto &s = work[row[0]];
       int cum = s.bins[16];
       const float lo = s.lo, hi = s.hi, step = (hi - lo) * 0.0625f;
@@ -1443,8 +1455,9 @@ sycl::event select_long(sycl::queue &q, int rows, int stride, const int64_t *pos
       }
       for (int i = 0; i < 17; ++i) s.bins[i] = 0;
     });
+    note(q, Stage::select, ev);
   }
-  q.parallel_for(grid, [=](sycl::nd_item<1> it) {
+  ev = q.parallel_for(grid, [=](sycl::nd_item<1> it) {
     const int b = it.get_group(0) / tiles, t = it.get_group(0) % tiles;
     const int len = (positions ? positions[b] : pos0 + b) + 1;
     auto &s = work[b];
@@ -1462,7 +1475,8 @@ sycl::event select_long(sycl::queue &q, int rows, int stride, const int64_t *pos
       s.ties[t] = ties;
     }
   });
-  q.parallel_for(per_row, [=](sycl::nd_item<1> it) {
+  note(q, Stage::select, ev);
+  ev = q.parallel_for(per_row, [=](sycl::nd_item<1> it) {
     auto &s = work[it.get_group(0)];
     const int t = it.get_local_id(0);
     const int above = t < tiles ? s.above[t] : 0;
@@ -1476,6 +1490,7 @@ sycl::event select_long(sycl::queue &q, int rows, int stride, const int64_t *pos
     s.above[t] = a + sycl::min(z, budget);
     s.ties[t] = sycl::min(ties, sycl::max(0, budget - z));
   });
+  note(q, Stage::select, ev);
   return q.parallel_for(grid, [=](sycl::nd_item<1> it) {
     const int b = it.get_group(0) / tiles, t = it.get_group(0) % tiles;
     const int len = (positions ? positions[b] : pos0 + b) + 1;
@@ -1568,12 +1583,12 @@ sycl::event index_rows(sycl::queue &q, int rows, int heads, int dim, int topk, i
     // Short strips expose enough parallel work for single-token decode.
     // Longer strips amortize the query loads over a large prompt.
     auto launch = [&]<int strip>() {
-      score_native<strip, IsInt8>(q, rows, stride, pos0, cap, slots, positions, topk, query, weights,
-                                  w_stride, scale, keys, scales, scores_scratch);
+      note(q, Stage::score, score_native<strip, IsInt8>(q, rows, stride, pos0, cap, slots, positions, topk, query, weights,
+                                                          w_stride, scale, keys, scales, scores_scratch));
     };
     if (IsInt8 && !positions && !slots && rows >= 16 && stride >= 16384) {
-      score_native<64, IsInt8, 2>(q, rows, stride, pos0, cap, slots, positions, topk, query, weights,
-                                   w_stride, scale, keys, scales, scores_scratch);
+      note(q, Stage::score, score_native<64, IsInt8, 2>(q, rows, stride, pos0, cap, slots, positions, topk, query, weights,
+                                                         w_stride, scale, keys, scales, scores_scratch));
     } else if (rows >= 16) launch.template operator()<64>();
     else if (stride <= 16384) launch.template operator()<8>();
     else if (stride <= 32768) launch.template operator()<16>();
@@ -2502,7 +2517,7 @@ sycl::event moe_mxfp4_w2_accum(sycl::queue &q, int rows, int topk, int inter_loc
     const int32_t *tile_k = ts->tile_k;
     float *z_exp = ts->z_exp;
 
-    q.submit([&](sycl::handler &h) {
+    const auto experts = q.submit([&](sycl::handler &h) {
       h.parallel_for(
           sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(max_tiles), static_cast<size_t>(n_tiles)),
                             sycl::range<2>(1, kWg)),
@@ -2560,6 +2575,7 @@ sycl::event moe_mxfp4_w2_accum(sycl::queue &q, int rows, int topk, int inter_loc
             }
           });
     });
+    note(q, Stage::experts, experts);
 
     return q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(latent)),
                           [=](sycl::id<2> idx) {

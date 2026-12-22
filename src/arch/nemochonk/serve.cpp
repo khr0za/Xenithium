@@ -11,6 +11,7 @@
 #include "xenithium/arch/nemochonk/step_model.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::nemochonk {
 
@@ -21,7 +22,7 @@ class NemoChonkBackend final : public serve::Backend {
   NemoChonkBackend(const serve::Options &o, const model::ModelConfig &cfg)
       : loader_(l0::Loader::open()),
         ranks_(serve::cards_for(loader_, o.tp == 1 ? 2 : o.tp, o.card, "nemochonk", false, false)),
-        fab_(loader_, ranks_, false),
+        fab_(loader_, ranks_, util::env_flag("XEN_DEC_PROFILE")),  // event times cost host time: only for a profile
         model_(loader_, fab_, cfg.dir(), make_opts(o)),
         adapter_(model_) {
     const auto &st = model_.load_stats();

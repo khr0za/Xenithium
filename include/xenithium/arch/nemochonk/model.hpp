@@ -1,6 +1,7 @@
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2 on 2x Arc Pro B70).
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -132,8 +133,9 @@ class Model {
     int calls = 0;
   };
   void prof_rec(int bucket, sycl::event ev);
-  void prof_flush(const char *tag, double wall_ms);
+  void prof_flush(const char *tag, int rows, int64_t pos, std::chrono::steady_clock::time_point t0);
   std::vector<std::pair<int, sycl::event>> prof_evs_;
+  LaunchLog prof_log_;
 
   Fabric &fab_;
   Config cfg_;
