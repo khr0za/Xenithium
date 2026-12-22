@@ -161,6 +161,7 @@ class BareLookupDisabledStepModel final : public core::StepModel {
   int kv_page_tokens() const override { return inner_->kv_page_tokens(); }
   int snap_align() const override { return inner_->snap_align(); }
   bool prefix_strict() const override { return inner_->prefix_strict(); }
+  bool snap_unmarked() const override { return inner_->snap_unmarked(); }
   bool kv_fork_shares() const override { return inner_->kv_fork_shares(); }
   int ram_prefix_capacity() const override { return inner_->ram_prefix_capacity(); }
   bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens) override {
@@ -449,6 +450,42 @@ class Backend final : public serve::Backend {
     return (model_ && model_->cards() >= 8) ? 25.0 : 35.0;
   }
 
+  // The graphs of the batched verify at this CSA bound (slot 0 holds the prompt that gives it, the other slots are
+  // empty): a burst of requests records them otherwise in its first steps, each a pause for every stream. First the
+  // zero-pad windows (one graph per row bucket), then one depth for all slots (one graph per depth).
+  int prewarm_batch_graphs(Model &m, const std::vector<int32_t> &unit, bool kv_shared, double budget_ms) {
+    constexpr int kWide = 5;
+    const int cap = m.step_rows_cap(), n = m.slots(), most = std::min(cap, adapter_->step_rows_at(n));
+    std::vector<int32_t> toks(kWide);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = unit[i % unit.size()];
+    std::vector<std::vector<int>> plans;  // rows of slot 0, 1, ...
+    for (const int r : {16, 24, 32, 48, 64, 12, 8}) {
+      std::vector<int> p{1};  // one row, then up to kWide each: never one depth for all
+      for (int left = r - 1; left > 0; left -= kWide) p.push_back(std::min(left, kWide));
+      if (r <= most && static_cast<int>(p.size()) <= n) plans.push_back(std::move(p));
+    }
+    for (int w = 2; w <= std::min(4, 1 + m.draft_depth()); ++w)
+      if (n * w <= most) plans.emplace_back(static_cast<size_t>(n), w);
+    const auto t0 = std::chrono::steady_clock::now();
+    int recorded = 0;
+    for (int s = 0; s < n; ++s) {
+      spark::active_slot_sample_params()[static_cast<size_t>(s)] = {};
+      if (s > 0) m.begin_sequence(s);
+      if (s > 0 && kv_shared && !m.kv_reserve(s, kWide)) return 0;
+    }
+    for (const auto &p : plans) {
+      if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >= budget_ms) break;
+      std::vector<core::StepModel::SpecSeg> segs;
+      for (size_t s = 0; s < p.size(); ++s) segs.push_back({static_cast<int>(s), toks.data(), p[s]});
+      const auto wins = pack_batch_windows(segs, [&](int s) { return m.position(s); }, n, m.capacity(), cap, true);
+      m.begin_verify();
+      m.verify_window(wins.front());
+      if (m.step_recorded()) ++recorded;
+      for (size_t s = 0; s < p.size(); ++s) m.discard_suffix(p[s], static_cast<int>(s));
+    }
+    return recorded;
+  }
+
   void prewarm_step_graphs(Model &m, const std::vector<int32_t> &seed) {
     if (!step_graphs_ || m.config().layers != 40 || m.capacity() < 1024) return;
     const bool multi_bound = StepGraphKey::make(1, 0, 1024, 16384, 0, 0).bucket() !=
@@ -477,10 +514,13 @@ class Backend final : public serve::Backend {
       std::mutex &pf_mu;
       int &pf_calls;
       double &pf_total;
+      int used = 1;  // slots 0 .. used - 1
       ~Cleanup() {
         try {
-          model.begin_sequence(0);
-          if (shared) model.kv_release(0);
+          for (int s = 0; s < used; ++s) {
+            model.begin_sequence(s);
+            if (shared) model.kv_release(s);
+          }
         } catch (...) {
         }
         spark::active_slot_sample_params()[0] = {};
@@ -492,11 +532,13 @@ class Backend final : public serve::Backend {
     } cleanup{m, kv_shared, pf_ema_mu_, last_pf_calls_, last_pf_total_ms_};
 
     const auto t0 = std::chrono::steady_clock::now();
+    double batch_ms = 0;  // the batched graphs have a budget of their own
     auto elapsed_ms = [&] {
-      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - batch_ms;
     };
-    constexpr double kBudgetMs = 2600.0;
-    int recorded = 0;
+    constexpr double kBudgetMs = 2600.0, kBatchBudgetMs = 1800.0;
+    const bool batched = m.slots() > 1 && adapter_->unequal_classes() && !util::env_is_one("XEN_DS41_PP2_TP4");
+    int recorded = 0, recorded_batch = 0;
     std::string warmed_bounds;
     double pf_ms_per_tok = 0.0;
     const int pf_chunk = std::max(1, adapter_->prefill_chunk());
@@ -554,13 +596,19 @@ class Backend final : public serve::Backend {
           m.accept_tree_path(0, root_path, 1);
           m.discard_suffix(1, 0);
         }
+        if (batched && bound == 4096) {  // 2K-4K positions
+          const double before = elapsed_ms();
+          cleanup.used = m.slots();
+          recorded_batch = prewarm_batch_graphs(m, unit, kv_shared, kBatchBudgetMs);
+          batch_ms += elapsed_ms() - before;
+        }
         if (!warmed_bounds.empty()) warmed_bounds += ", ";
         warmed_bounds += std::to_string(bound);
       }
       std::fprintf(stderr,
-                   "server: StepGraph pre-warm recorded %d graph(s) in %.0f ms (bounds [%s], %zu linear + %zu tree buckets, multi-bound %s)\n",
+                   "server: StepGraph pre-warm recorded %d graph(s) in %.0f ms (bounds [%s], %zu linear + %zu tree buckets, multi-bound %s), %d batched in %.0f ms\n",
                    recorded, elapsed_ms(), warmed_bounds.c_str(), lin_rows.size(), tree_rows.size(),
-                   multi_bound ? "on" : "off");
+                   multi_bound ? "on" : "off", recorded_batch, batch_ms);
     } catch (const std::exception &e) {
       m.recover_after_pool_timeout(kRecoverWaitMs);
       std::fprintf(stderr, "server: StepGraph pre-warm skipped after error (%s); server continues\n", e.what());

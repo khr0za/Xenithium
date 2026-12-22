@@ -335,6 +335,9 @@ class StepModel {
   virtual int rope_tiers() const { return 1; }
   virtual int64_t rope_tier_limit(int t) const { (void)t; return capacity(); }
   virtual void set_rope_tier(int slot, int t) { (void)slot, (void)t; }
+  // A cold prompt that carries no prefix_mark and fits one prefill call is cut near its end, so that a snapshot
+  // exists for the next request with the same prefix (pc_cut). false: such a prompt leaves none.
+  virtual bool snap_unmarked() const { return false; }
   virtual bool prefix_strict() const { return draft_depth(1) > 0; }
   // Snapshots from inside a prefill call. snap_inside(): the model can; snap_arm(slot,
   // pos) before the slot's next prefill call (pos a multiple of snap_align strictly inside it): the call also captures the
@@ -476,7 +479,8 @@ struct BatchConfig {
   bool conf_logit_bins = false;
   // Cohort prefill draining (XEN_PREFILL_COHORT): when >= 2 prompts arrive together while nothing is decoding, finish
   // prefilling that cohort in full chunks without slicing or interleaving decode, then enter lockstep batched decode.
-  // Never delays already-decoding streams; bounded to requests admitted in the cohort. false = legacy loop.
+  // Decoding streams wait for a cohort only when they are fewer than its prompts and each prompt has at most 256
+  // tokens left (the tails of a cached burst). Bounded to requests admitted in the cohort. false = legacy loop.
   bool prefill_cohort = false;
   // Short-prompt prefill coalescing (XEN_PF_COALESCE_MS 0..2000, XEN_PF_COALESCE_MIN 2..16): while other streams
   // decode, briefly hold a small waiting set of short mergeable prompts so staggered arrivals coalesce into one merged
@@ -750,6 +754,10 @@ class BatchEngine final : public Engine {
   // else the model's draft_pass_ms difference to a measured depth). Held as pick_layout's (kLayMargin, depth_hold).
   void pick_deep(const std::vector<size_t> &going, int d, std::vector<int> &depth);
   double ver_est(int N, int rows) const;  // the verify of N segments and `rows` rows: measured, else a measured neighbour scaled by the model's cost, else 0
+  // the window water-fill and its row trim (StepModel::spec_cost_rows > 0)
+  static constexpr int kGainObs = 4;  // a request's drafted steps before its own acceptance values its rows
+  double het_step_ms(int N, int rows, bool drafting) const;
+  double row_gain(const Req &r, int d, bool lookup) const;
   double deep_ms_[kSeqMax + 1][kDepthMax + 1] = {};  // EMA of the accept's ms per (sequences, deepest draft after it)
   int deep_n_[kSeqMax + 1][kDepthMax + 1] = {};
   int cur_k2_[kSeqMax + 1] = {}, cur_d2_[kSeqMax + 1] = {};  // the held deeper class (0 requests: none)
