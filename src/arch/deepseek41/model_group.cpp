@@ -160,6 +160,42 @@ class CardBarrier {
   bool aborted_ = false;
 };
 
+// Holds an Engram layer's uploads until each card's queue reaches a marker. An upload (52 MB for 8,192 rows) fills the
+// one copy engine of a B70, and the sums' Hop 3 needs the same engine: a sum that meets an upload stalls all eight cards.
+class UploadGate {
+ public:
+  void mark(int c, sycl::event after) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      after_[c] = std::move(after);
+    }
+    cv_.notify_all();
+  }
+  // A card without a marker uploads at once.
+  void release() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      open_ = true;
+    }
+    cv_.notify_all();
+  }
+  void wait(int c) {
+    std::optional<sycl::event> after;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return open_ || after_[c].has_value(); });
+      after = after_[c];
+    }
+    if (after) after->wait();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::optional<sycl::event> after_[kMaxCards];
+  bool open_ = false;
+};
+
 // each_card() with submitter threads that stay parked between the layers of one prefill group.
 // Card 0 stays on the caller. Every card joins before the first error by card number is rethrown.
 class CardCrew {
@@ -3220,7 +3256,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   // Taps use absolute positions without segment records, including on PP2 stage 1.
   if (head_->spark) head_->spark->prompt_slot(slot);
   sycl::event uploaded[kEngramLayers][kMaxCards];
+  UploadGate upload_gate[kEngramLayers];
+  // Engram layer ei uploads behind the routed experts of this layer, where the wire is idle.
+  const int upload_first = S.eng.layers.empty() ? -1 : S.eng.layers[0] - 1;
+  auto upload_layer = [upload_first](int ei) { return upload_first + ei; };
   const bool raw_gpu = !pp_ && G.card[0].eng != nullptr && table_ && table_->prewarmed();
+  const bool async_eng = n >= 16 || NC > 1;
   auto prepare_raw_layer = [&](int ei) {
     if (!cfg_.owns(S.eng.layers[ei])) return;
     uint8_t *dst_base = reinterpret_cast<uint8_t *>(G.eng) + static_cast<size_t>(ei) * eng_raw_host_stride;
@@ -3265,6 +3306,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     for (int c = 0; c < nc_; ++c) {
       auto &p = G.card[c];
       uint8_t *dev_dst = reinterpret_cast<uint8_t *>(p.eng) + static_cast<size_t>(ei) * eng_raw_dev_stride;
+      if (async_eng) upload_gate[ei].wait(c);
       uploaded[ei][c] = p.eng_queue->memcpy(dev_dst, dst_base, nbytes);
     }
   };
@@ -3273,13 +3315,14 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   std::future<void> gather_l1;
   struct GatherGuard {
     std::future<void> &f;
+    UploadGate (&gates)[kEngramLayers];
     ~GatherGuard() {
+      for (auto &g : gates) g.release();
       if (f.valid()) {
         try { f.get(); } catch (...) {}
       }
     }
-  } gather_guard{gather_l1};
-  const bool async_eng = n >= 16 || NC > 1;
+  } gather_guard{gather_l1, upload_gate};
   if (raw_gpu) {
     // Overlap Engram ID lookup + split L1/L14 raw block gathers + copy-engine H2D DMA asynchronously behind
     // embed_group / Layer 0 (for L1) and Layers 1..13 (for L14).
@@ -3348,6 +3391,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     std::lock_guard<std::mutex> lk(g_batch_mu);
     if (auto it = g_batch_state.find(&G); it != g_batch_state.end()) bstate = &it->second;
   }
+  // Two queues per card leave no layer part with an idle wire.
+  if (!parallel || nc_ != 8 || n < kPrefillHalf || (bstate && bstate->wire_q[0]))
+    for (auto &g : upload_gate) g.release();
   int union_src[kMaxCards];
   std::vector<uint8_t> union_valid[kMaxCards];
   for (int c = 0; c < kMaxCards; ++c) {
@@ -3416,6 +3462,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     pf_layer = l;
     const int m = cfg_.moe_slot(l);
     const int ei = S.eng.index_of(l);
+    for (int e = 0; e < kEngramLayers; ++e)
+      if (l > upload_layer(e)) upload_gate[e].release();
     if (raw_gpu) {
       if (async_eng) {
         if (ei == 0 && gather_l0.valid()) gather_l0.get();
@@ -4273,6 +4321,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           if (gathers.empty()) reduce(q, 0, out0, active_out, active_sum, pair_parity_, fused);
           else fused = reduce_gathered(q, out0, active_out, active_sum).has_value();
           if (c == 0) pf_mark(kPfWire);
+          for (int e = 0; e < kEngramLayers; ++e)
+            if (l == upload_layer(e)) upload_gate[e].mark(c, q.ext_oneapi_submit_barrier());
           if (!fused) ffn_input_range(c, out0, active_out);
         }
         const auto &w = S.moe.w[c][m];
