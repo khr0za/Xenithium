@@ -1613,6 +1613,19 @@ void p26_pp2_row_budget() {
   check(best == 3 || best == 4, "P26 code text stays near four rows a stream");
   check(run(prose, 400) == 2, "P26 text with few accepted drafts gets two rows a stream");
   check(run(code, 400) >= 3, "P26 the budget comes back with the drafts");
+
+  // One slow spell at five rows a stream does not close that budget for good.
+  xenithium::core::Pp2RowBudget late;
+  const double copy[]{0, 0, 1.93, 2.80, 3.55, 4.25, 4.90};
+  int tried = 0, w = 0;
+  for (int i = 0; i < 2000; ++i) {
+    for (int v = 2; v <= 6; ++v) late.expect(v, copy[v]);
+    w = late.width(4, 6);
+    tried += i < 500 && w == 5;
+    late.observe(w, w == 5 ? (i < 500 ? 80 : 44) : cost[w]);
+  }
+  check(tried > 0 && tried < 100 && w >= 5, "P26 an old time is measured again");
+  check(late.width(4, 3) == 3 && late.width() == 3 && late.width(4, 6) == 3, "P26 the budget follows a lower limit");
 }
 
 void p17b_pp2_two_mb_and_device_flag_handoff() {

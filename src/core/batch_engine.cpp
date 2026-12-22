@@ -3197,7 +3197,7 @@ void BatchEngine::loop() {
   // SAM's drafts in a half of unequal segments: a copied chain may run past the drafter's depth (lookup_deep).
   const bool pp2_sam = pp2_het && cfg_.lookup > 0;
   const int pp2_sam_rows = cfg_.lookup_deep ? std::min(Event::kMaxTokens, kDepthMax + 1) : pp2_deep;
-  const bool pp2_auto = pp2_het && pp2_pipe->pp2_auto_rows();
+  const bool pp2_auto = pp2_het && cfg_.batch_depth_cap.empty() && pp2_pipe->pp2_auto_rows();
   Pp2RowBudget pp2_rows;
   struct Pp2Mb {
     bool active = false;

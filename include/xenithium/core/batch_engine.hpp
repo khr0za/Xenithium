@@ -109,16 +109,22 @@ inline Pp2RowShare pp2_share_rows(const std::vector<std::vector<double>> &gain, 
 class Pp2RowBudget {
  public:
   static constexpr int kMin = 2, kMax = 16, kHold = 32;  // kHold: the timed cycles at one budget before the next move
+  static constexpr int kStale = 1024;  // the cycles after which a budget's time is forgotten
   // The next half's rows a stream: `start` until the first move, at most hi.
   int width(int start, int hi) {
-    if (w_ == 0) w_ = start;
     hi_ = std::clamp(hi, kMin, kMax);
-    return std::clamp(w_, kMin, hi_);
+    const int w = std::clamp(w_ ? w_ : start, kMin, hi_);
+    if (w != w_) since_ = 0;
+    return w_ = w;
   }
   // The tokens a stream of this half is expected to gain at w rows a stream.
   void expect(int w, double tokens) { tok_[w] = tok_[w] > 0 ? tok_[w] + 0.05 * (tokens - tok_[w]) : tokens; }
   // A cycle with both halves at w rows a stream. True when the budget moves, by one row a stream.
   bool observe(int w, double ms) {
+    ++cycle_;
+    for (int v = kMin; v <= kMax; ++v)
+      if (cycle_ - seen_[v] > kStale) n_[v] = 0, ms_[v] = 0;
+    seen_[w] = cycle_;
     if (++n_[w] <= kHold) {
       ms_[w] += (ms - ms_[w]) / n_[w];
     } else {  // the cards slow down as they warm up: every budget's time moves with this one's
@@ -146,6 +152,7 @@ class Pp2RowBudget {
 
  private:
   int w_ = 0, hi_ = kMax, since_ = 0;
+  int64_t cycle_ = 0, seen_[kMax + 1] = {};  // the cycle that timed each budget last
   int n_[kMax + 1] = {};
   double tok_[kMax + 1] = {}, ms_[kMax + 1] = {};
 };
