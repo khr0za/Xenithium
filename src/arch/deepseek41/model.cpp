@@ -2424,7 +2424,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   const k::PairWire mpw0 = make_moe_pw(cards_[0]->mw);
   const bool can_fuse_moe_mhc =
       fuse_hop3_mhc && H == 5120 &&
-      (nc_ == k::kWireOctMax || (nc_ == k::kWireCardsMax && opt_.pp2_tp4 && rows <= k::kStepRows32)) &&
+      (nc_ == k::kWireOctMax || (nc_ == k::kWireCardsMax && opt_.pp2_tp4 && rows <= k::kStepRows64)) &&
       k::oct_dma_mhc_post_pre_supported(&mpw0, hs, rows, S.mhc.attn_norm[0][static_cast<size_t>(cfg_.first_layer)]);
   bool moe_deferred = false;
   for (int l = cfg_.first_layer; l < L; ++l) {
