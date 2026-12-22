@@ -46,6 +46,7 @@
 #include "xenithium/arch/deepseek41/prefix_cache.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/kernels/attention/csa_index.hpp"
+#include "xenithium/kernels/attention/csa_pf_attn.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
@@ -1325,49 +1326,69 @@ void csa_union_merge_esimd(sycl::queue &q, int top_k, int qg_start, int qg_count
         }
         esimd::barrier();
 
-        auto slm_lb = [&](int r_list, int n_list, int32_t val) SYCL_ESIMD_FUNCTION {
-          int lo = 0, hi = n_list;
-          while (lo < hi) {
-            const int mid = (lo + hi) >> 1;
-            if (esimd::slm_scalar_load<int32_t>(so(kListsOff + r_list * kMaxK + mid)) < val) lo = mid + 1;
-            else hi = mid;
+        // Parallel bijective rank in total order (val, list_idx): every element writes a unique slot in [0, tot). A thread
+        // ranks elements 32 lid .. 32 lid + 31 together: at most 10 SIMD32 halvings per other list of <= 512 ids.
+        constexpr int kLanes = kMaxU / kWg;  // 32
+        const int s0 = lid * kLanes;
+        const esimd::simd<int32_t, kLanes> lane(0, 1);
+        const esimd::simd_mask<kLanes> live = lane < tot - s0;
+        if (s0 < tot) {
+          const esimd::simd<int32_t, kLanes> idx = lane + s0;
+          esimd::simd<int32_t, kLanes> lq(0), lb0(0);
+#pragma unroll
+          for (int r = 1; r < kQR; ++r) {
+            const esimd::simd_mask<kLanes> in = idx >= base[r];
+            lq.merge(esimd::simd<int32_t, kLanes>(r), in);
+            lb0.merge(esimd::simd<int32_t, kLanes>(base[r]), in);
           }
-          return lo;
-        };
-
-        // Parallel bijective rank in total order (val, list_idx): every element writes a unique slot in [0, tot).
-        for (int idx = lid; idx < tot; idx += kWg) {
-          const int q = idx >= base[2] ? (idx >= base[3] ? 3 : 2) : (idx >= base[1] ? 1 : 0);
-          const int bq = q == 0 ? base[0] : (q == 1 ? base[1] : (q == 2 ? base[2] : base[3]));
-          const int j = idx - bq;
-          const int32_t x = esimd::slm_scalar_load<int32_t>(so(kListsOff + q * kMaxK + j));
-          int mpos = j;
-          bool dup = false;
-          uint32_t mask = 1u << static_cast<uint32_t>(q);
+          const esimd::simd<int32_t, kLanes> j = idx - lb0;
+          const esimd::simd<uint32_t, kLanes> xo = (lq * kMaxK + j + kListsOff) * 4;
+          const esimd::simd<int32_t, kLanes> x = esimd::slm_gather<int32_t, kLanes>(xo, live);
+          esimd::simd<int32_t, kLanes> mpos = j;
+          esimd::simd<uint32_t, kLanes> mask = esimd::simd<uint32_t, kLanes>(1u) << esimd::simd<uint32_t, kLanes>(lq);
+          esimd::simd<uint32_t, kLanes> dup(0u);
 #pragma unroll
           for (int r = 0; r < kQR; ++r) {
-            if (r == q || len[r] == 0) continue;
-            const int lb = slm_lb(r, len[r], x);
-            const bool eq = lb < len[r] && esimd::slm_scalar_load<int32_t>(so(kListsOff + r * kMaxK + lb)) == x;
-            if (r < q) {
-              mpos += lb + (eq ? 1 : 0);
-              if (eq) dup = true;
-            } else {
-              mpos += lb;
-              if (eq) mask |= (1u << static_cast<uint32_t>(r));
+            if (len[r] == 0) continue;
+            const esimd::simd_mask<kLanes> act = live & (lq != r);
+            esimd::simd<int32_t, kLanes> lo(0), hi(len[r]);
+#pragma unroll 1
+            for (int step = 0; step < 10; ++step) {
+              const esimd::simd_mask<kLanes> go = act & (lo < hi);
+              if (!go.any()) break;
+              const esimd::simd<int32_t, kLanes> mid = (lo + hi) >> 1;
+              const esimd::simd<uint32_t, kLanes> mo = (mid + (kListsOff + r * kMaxK)) * 4;
+              const esimd::simd<int32_t, kLanes> v = esimd::slm_gather<int32_t, kLanes>(mo, go);
+              const esimd::simd_mask<kLanes> below = go & (v < x);
+              const esimd::simd_mask<kLanes> above = go & (v >= x);
+              lo.merge(mid + 1, below);
+              hi.merge(mid, above);
             }
+            const esimd::simd_mask<kLanes> inside = act & (lo < len[r]);
+            const esimd::simd<uint32_t, kLanes> eo = (lo + (kListsOff + r * kMaxK)) * 4;
+            const esimd::simd<int32_t, kLanes> v = esimd::slm_gather<int32_t, kLanes>(eo, inside);
+            const esimd::simd_mask<kLanes> eq = inside & (v == x);
+            const esimd::simd_mask<kLanes> eq_before = eq & (lq > r);
+            const esimd::simd_mask<kLanes> eq_after = eq & (lq < r);
+            mpos.merge(mpos + lo, act);
+            mpos.merge(mpos + 1, eq_before);
+            dup.merge(esimd::simd<uint32_t, kLanes>(1u), eq_before);
+            mask.merge(mask | (1u << static_cast<uint32_t>(r)), eq_after);
           }
-          esimd::slm_scalar_store<int32_t>(so(kMidOff + mpos), x);
-          esimd::slm_scalar_store<uint32_t>(so(kMmaskOff + mpos), dup ? 0u : mask);
+          mask.merge(esimd::simd<uint32_t, kLanes>(0u), dup != 0u);
+          const esimd::simd<uint32_t, kLanes> io = (mpos + kMidOff) * 4;
+          const esimd::simd<uint32_t, kLanes> ko = (mpos + kMmaskOff) * 4;
+          esimd::slm_scatter<int32_t, kLanes>(io, x, live);
+          esimd::slm_scatter<uint32_t, kLanes>(ko, mask, live);
         }
         esimd::barrier();
 
         // Parallel 64-thread prefix sum + stream compaction into global union cache.
-        const int s0 = lid * 32;
-        const int s1 = tot < s0 + 32 ? tot : s0 + 32;
-        int my_cnt = 0;
-        for (int p = s0; p < s1; ++p)
-          if (esimd::slm_scalar_load<uint32_t>(so(kMmaskOff + p)) != 0u) ++my_cnt;
+        esimd::simd<uint32_t, kLanes> km = esimd::slm_block_load<uint32_t, kLanes>(so(kMmaskOff + s0));
+        const esimd::simd_mask<kLanes> keep = live & (km != 0u);
+        esimd::simd<int32_t, kLanes> ones(0);
+        ones.merge(esimd::simd<int32_t, kLanes>(1), keep);
+        const int my_cnt = esimd::reduce<int32_t>(ones, std::plus<>());
         esimd::slm_scalar_store<int32_t>(so(kScan0Off + lid), my_cnt);
         esimd::barrier();
 
@@ -1387,12 +1408,28 @@ void csa_union_merge_esimd(sycl::queue &q, int top_k, int qg_start, int qg_count
         int out_p = esimd::slm_scalar_load<int32_t>(so(kScan0Off + lid)) - my_cnt;
         int32_t *dst_id = out_ids + static_cast<size_t>(qg) * kMaxU;
         uint8_t *dst_m = out_masks + static_cast<size_t>(qg) * kMaxU;
-        for (int p = s0; p < s1; ++p) {
-          const uint32_t m = esimd::slm_scalar_load<uint32_t>(so(kMmaskOff + p));
-          if (m != 0u) {
-            dst_id[out_p] = esimd::slm_scalar_load<int32_t>(so(kMidOff + p));
-            dst_m[out_p] = static_cast<uint8_t>(m);
-            ++out_p;
+        if (my_cnt > 0) {
+          // Prefix sum of the kept lanes, then one scatter of the ids.
+          esimd::simd<int32_t, kLanes> to = ones, prev = to;
+          to.template select<31, 1>(1) += prev.template select<31, 1>(0);
+          prev = to;
+          to.template select<30, 1>(2) += prev.template select<30, 1>(0);
+          prev = to;
+          to.template select<28, 1>(4) += prev.template select<28, 1>(0);
+          prev = to;
+          to.template select<24, 1>(8) += prev.template select<24, 1>(0);
+          prev = to;
+          to.template select<16, 1>(16) += prev.template select<16, 1>(0);
+          const esimd::simd<uint32_t, kLanes> id_at = (to + (out_p - 1)) * 4;
+          const esimd::simd<int32_t, kLanes> kid = esimd::slm_block_load<int32_t, kLanes>(so(kMidOff + s0));
+          esimd::scatter<int32_t, kLanes>(dst_id, id_at, kid, keep);
+#pragma unroll
+          for (int l = 0; l < kLanes; ++l) {
+            const uint32_t m = static_cast<uint32_t>(km[l]);
+            if (m != 0u && s0 + l < tot) {
+              dst_m[out_p] = static_cast<uint8_t>(m);
+              ++out_p;
+            }
           }
         }
         const int u_pad = (u_total + 63) & ~63;
@@ -1985,6 +2022,30 @@ void csa_attn_online_esimd(sycl::queue &q, const k::CsaShape &s, int hq, int car
                            const float *yq, bf16 *ol, const int32_t *u_ids = nullptr, const uint8_t *u_masks = nullptr,
                            const int32_t *u_counts = nullptr, int u_max_keys = 0, int u_qg_offset = 0) {
   if (rows <= 0) return;
+  // Whole 4-row groups with a cached union run in the 256-GRF kernel: the same math in the same order, less SLM traffic.
+  if (comp && ratio > 0 && u_ids != nullptr && rows % k::kCsaPfGroupRows == 0) {
+    k::CsaPfGroups g;
+    g.hq = hq;
+    g.card = card;
+    g.ratio = ratio;
+    g.rows = rows;
+    g.pos_out = pos_out_base;
+    g.pos_batch = pos_prep_base;
+    g.slot = slot;
+    g.ring_rows = ring_rows > 0 ? ring_rows : k::kCsaRing;
+    g.win_ring = win_ring;
+    g.win_batch = win_batch;
+    g.yq = yq;
+    g.ol = ol;
+    g.sel_n = sel->n + sel_row_offset;
+    g.u_ids = u_ids;
+    g.u_masks = u_masks;
+    g.u_counts = u_counts;
+    g.u_max_keys = u_max_keys;
+    g.first_union = u_qg_offset;
+    k::csa_pf_attn_groups(q, s, w, *kv, g);
+    return;
+  }
   const int hgn = hq / kCsaG;
   // Use 8 Q rows/WG (RB=2) in the dense/prefix regime where all Q rows share identical keys; use 4 Q rows/WG (RB=1)
   // in the sparse Zone B regime to keep the merged key union compact, retain all 4 KV sub-tiles, and reuse cached unions.

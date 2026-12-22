@@ -21,9 +21,12 @@
 //   core    llama.cpp's qr_norm and kv (as bf16) put into sc.qr and the window, then csa_decode: out per-row rel L2
 //           <= 5e-2 against llama.cpp's attn_out
 //   e2e     the device's own qr and window: out against attn_out (printed only)
+// Check 3: csa_pf_attn_groups (csa_pf_attn.hpp, the prefill attention of 4-row groups) on synthetic rows, no input files:
+// 16 heads, 16 rows at positions with a dense prefix, a mixed launch, and top-512 selections with merged key lists. The
+// window rows come from the ring and from the batch. Per (row, head): relative L2 <= 4e-3 against the host in fp64.
 // XEN_CSA_CARDS = 1: one card with all 64 heads. 2 (default): two cards with 32 heads each and the pair wire; both
 // cards' out must be bit-identical.
-//   XEN_CSA_CHECKS  "12" (default): the checks to run; "b": the time bench (one card, XEN_CSA_CARDS=1)
+//   XEN_CSA_CHECKS  "123" (default): the checks to run; "b": the time bench (one card, XEN_CSA_CARDS=1)
 //   XEN_CSA_DRY=1   the host part alone (no device)
 //   XEN_CSA_GGUF    the test GGUF (scripts/ds41_mini_gguf.py)
 //   XEN_CSA_GOLDEN  check 1's golden folder (llama.cpp dumps with INDEX.json)
@@ -46,6 +49,7 @@
 
 #include "xenithium/kernels/attention/csa.hpp"
 #include "xenithium/kernels/attention/csa_index.hpp"
+#include "xenithium/kernels/attention/csa_pf_attn.hpp"
 #include "xenithium/kernels/attention/csa_ref.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -992,6 +996,162 @@ void bench(xenithium::Fabric &f) {
   for (void *p : d.mem) f.release(p);
 }
 
+
+// ---------------------------------------------------------------- check 3: the prefill attention of 4-row groups
+void check3(xenithium::Fabric &f) {
+  constexpr int kHq = 16, kRowsN = 16, kTop = 512, kGr = k::kCsaPfGroupRows, kList = kGr * kTop, kPg = 64, kKeys = kPg * k::kCsaPage;
+  constexpr int kRing = k::kCsaRing, kSlot = 1, kCard = 1, kOld = 24, kPos = 2 * kKeys, kRot0 = kD - k::kCsaRot;
+  auto &q = f.compute(0);
+  std::vector<void *> mem;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  k::CsaShape s;
+  s.top_k = kTop;
+  const auto rope = k::csa_rope_table(k::csa_rope_plain(10000.f), kPos);
+  const auto normal = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float &x : v) x = bfr(nd(rng) * scale);
+    return v;
+  };
+  const auto to_bf = [](const std::vector<float> &v) {
+    std::vector<uint16_t> b(v.size());
+    for (size_t i = 0; i < v.size(); ++i) b[i] = k::bf16_bits(v[i]);
+    return b;
+  };
+  const auto keys = normal(static_cast<size_t>(kKeys) * kD, 1.f);  // logical compressed rows
+  const auto sinks = normal(static_cast<size_t>(2) * kHq, 2.f);
+  std::vector<int32_t> pages(2 * kPg, 0);
+  std::iota(pages.begin() + kPg, pages.end(), 0);
+  std::shuffle(pages.begin() + kPg, pages.end(), rng);
+  std::vector<float> phys(keys.size());
+  for (int i = 0; i < kKeys; ++i)
+    std::copy_n(&keys[static_cast<size_t>(i) * kD], kD,
+                &phys[(static_cast<size_t>(pages[kSlot * kPg + i / k::kCsaPage]) * k::kCsaPage + i % k::kCsaPage) * kD]);
+  const auto phys_b = to_bf(phys);
+  k::CsaKv kv;
+  kv.lat = reinterpret_cast<bf16 *>(upn(f, 0, phys_b.data(), phys_b.size(), mem));
+  kv.pages = upn(f, 0, pages.data(), pages.size(), mem);
+  kv.max_rows = kKeys;
+  kv.slot_pages = kPg;
+  k::CsaWeights w;
+  w.sinks = upn(f, 0, sinks.data(), sinks.size(), mem);
+  w.rope = upn(f, 0, rope.data(), rope.size(), mem);
+  auto *ol = static_cast<bf16 *>(dev(f, 0, static_cast<size_t>(kRowsN) * kHq * kD * sizeof(bf16), mem));
+
+  struct Case {
+    int pos, ratio;
+  };
+  for (const Case c : {Case{100, 2}, Case{1012, 2}, Case{3001, 2}, Case{4000, 1}}) {
+    const int pos_batch = c.pos - kOld;
+    const auto win = normal(static_cast<size_t>(c.pos + kRowsN) * kD, 1.f);  // window rows by position
+    const auto win_b = to_bf(win);
+    std::vector<uint16_t> ring(static_cast<size_t>(2) * kRing * kD, 0x7fc0);  // NaN: a row that no query may read
+    for (int p = std::max(0, pos_batch - kRing); p < pos_batch; ++p)
+      std::copy_n(&win_b[static_cast<size_t>(p) * kD], kD, &ring[(static_cast<size_t>(kSlot) * kRing + p % kRing) * kD]);
+    const auto yq = normal(static_cast<size_t>(kRowsN) * kHq * kD, 3.f);
+    // Selections: every visible key, or 512 of a pool of 900 that the rows share.
+    std::vector<std::vector<int32_t>> sel(kRowsN);
+    std::vector<int32_t> pool((c.pos + 1) / c.ratio), n(kRowsN);
+    std::iota(pool.begin(), pool.end(), 0);
+    std::shuffle(pool.begin(), pool.end(), rng);
+    if (pool.size() > 900) pool.resize(900);
+    for (int r = 0; r < kRowsN; ++r) {
+      const int nv = (c.pos + r + 1) / c.ratio;
+      if (nv <= kTop) {
+        sel[r].resize(nv);
+        std::iota(sel[r].begin(), sel[r].end(), 0);
+      } else {
+        std::shuffle(pool.begin(), pool.end(), rng);
+        sel[r].assign(pool.begin(), pool.begin() + std::min<int>(kTop, static_cast<int>(pool.size())));
+        std::sort(sel[r].begin(), sel[r].end());
+      }
+      n[r] = static_cast<int32_t>(sel[r].size());
+    }
+    constexpr int kFirst = 3;  // the launch's first list
+    std::vector<int32_t> u_ids(static_cast<size_t>(kFirst + kRowsN / kGr) * kList, 0), u_n(kFirst + kRowsN / kGr, 0);
+    std::vector<uint8_t> u_mask(u_ids.size(), 0);
+    for (int g = 0; g < kRowsN / kGr; ++g) {
+      std::vector<uint8_t> m(kKeys, 0);
+      for (int r = 0; r < kGr; ++r)
+        for (int32_t id : sel[g * kGr + r]) m[id] |= static_cast<uint8_t>(1 << r);
+      const size_t at = static_cast<size_t>(kFirst + g) * kList;
+      int cnt = 0;
+      for (int id = 0; id < kKeys; ++id)
+        if (m[id]) {
+          u_ids[at + cnt] = id;
+          u_mask[at + cnt++] = m[id];
+        }
+      for (int t = cnt; t % 64; ++t) u_ids[at + t] = u_ids[at + cnt - 1];
+      u_n[kFirst + g] = cnt;
+    }
+    std::vector<void *> tmp;
+    k::CsaPfGroups g;
+    g.hq = kHq;
+    g.card = kCard;
+    g.ratio = c.ratio;
+    g.rows = kRowsN;
+    g.pos_out = c.pos;
+    g.pos_batch = pos_batch;
+    g.slot = kSlot;
+    g.ring_rows = kRing;
+    g.win_ring = reinterpret_cast<const bf16 *>(upn(f, 0, ring.data(), ring.size(), tmp));
+    g.win_batch = reinterpret_cast<const bf16 *>(upn(f, 0, &win_b[static_cast<size_t>(pos_batch) * kD], static_cast<size_t>(kOld + kRowsN) * kD, tmp));
+    g.yq = upn(f, 0, yq.data(), yq.size(), tmp);
+    g.ol = ol;
+    g.sel_n = upn(f, 0, n.data(), n.size(), tmp);
+    g.u_ids = upn(f, 0, u_ids.data(), u_ids.size(), tmp);
+    g.u_masks = upn(f, 0, u_mask.data(), u_mask.size(), tmp);
+    g.u_counts = upn(f, 0, u_n.data(), u_n.size(), tmp);
+    g.u_max_keys = kList;
+    g.first_union = kFirst;
+    k::csa_pf_attn_groups(q, s, w, kv, g).wait_and_throw();
+    const auto got = rd16(q, ol, static_cast<size_t>(kRowsN) * kHq * kD);
+    double worst = 0;
+    for (int r = 0; r < kRowsN; ++r) {
+      const int p = c.pos + r;
+      const float *cs = &rope[static_cast<size_t>(p) * k::kCsaRot];
+      std::vector<const float *> ks;
+      for (int t = std::max(0, p + 1 - k::kCsaWin); t <= p; ++t) ks.push_back(&win[static_cast<size_t>(t) * kD]);
+      for (int32_t id : sel[r]) ks.push_back(&keys[static_cast<size_t>(id) * kD]);
+      for (int h = 0; h < kHq; ++h) {
+        std::vector<float> qv(&yq[(static_cast<size_t>(r) * kHq + h) * kD], &yq[(static_cast<size_t>(r) * kHq + h) * kD] + kD);
+        for (int m = 0; m < k::kCsaRot / 2; ++m) {
+          const float a = qv[kRot0 + 2 * m], b = qv[kRot0 + 2 * m + 1], co = cs[m], si = cs[k::kCsaRot / 2 + m];
+          qv[kRot0 + 2 * m] = a * co - b * si;
+          qv[kRot0 + 2 * m + 1] = a * si + b * co;
+        }
+        for (float &x : qv) x = bfr(x);
+        std::vector<double> sc(ks.size()), o(kD, 0.0);
+        const double sink = sinks[kCard * kHq + h];
+        double mx = sink;
+        for (size_t t = 0; t < ks.size(); ++t) {
+          double d = 0;
+          for (int i = 0; i < kD; ++i) d += static_cast<double>(qv[i]) * ks[t][i];
+          sc[t] = d / std::sqrt(512.0);
+          mx = std::max(mx, sc[t]);
+        }
+        double den = std::exp(sink - mx);
+        for (size_t t = 0; t < ks.size(); ++t) {
+          const double e = std::exp(sc[t] - mx);
+          den += e;
+          for (int i = 0; i < kD; ++i) o[i] += e * ks[t][i];
+        }
+        std::vector<float> want(kD);
+        for (int i = 0; i < kD; ++i) want[i] = static_cast<float>(o[i] / den);
+        for (int m = 0; m < k::kCsaRot / 2; ++m) {
+          const float a = want[kRot0 + 2 * m], b = want[kRot0 + 2 * m + 1], co = cs[m], si = cs[k::kCsaRot / 2 + m];
+          want[kRot0 + 2 * m] = a * co + b * si;
+          want[kRot0 + 2 * m + 1] = b * co - a * si;
+        }
+        const double e = rel_l2_bf(&got[(static_cast<size_t>(r) * kHq + h) * kD], want.data(), kD);
+        worst = std::isfinite(e) ? std::max(worst, e) : INFINITY;
+      }
+    }
+    expect(worst <= 4e-3, fmt("prefill groups at position %d, ratio %d: worst relative L2 %.2e (limit 4e-3)", c.pos, c.ratio, worst));
+    for (void *p : tmp) f.release(p);
+  }
+  for (void *p : mem) f.release(p);
+}
 }  // namespace
 
 int main() {
@@ -1000,7 +1160,7 @@ int main() {
     const int cards = ce && *ce ? std::atoi(ce) : 2;
     if (cards != 1 && cards != 2) throw std::runtime_error("XEN_CSA_CARDS must be 1 or 2");
     const char *ke = std::getenv("XEN_CSA_CHECKS");
-    const std::string checks = ke && *ke ? ke : "12";
+    const std::string checks = ke && *ke ? ke : "123";
     const char *de = std::getenv("XEN_CSA_DRY");
     if (de && *de == '1') {  // the host part alone (no device is opened): the reference, the golden files
       if (checks.find('1') != std::string::npos) check1(nullptr, cards);
@@ -1011,6 +1171,7 @@ int main() {
       xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
       if (checks.find('1') != std::string::npos) check1(&f, cards);
       if (checks.find('2') != std::string::npos) check2(&f, cards);
+      if (checks.find('3') != std::string::npos) check3(f);
       if (checks.find('b') != std::string::npos) {
         if (cards != 1) throw std::runtime_error("the bench (XEN_CSA_CHECKS b) runs on one card: XEN_CSA_CARDS=1");
         bench(f);
