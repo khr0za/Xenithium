@@ -3714,12 +3714,23 @@ bool try_reduce_quad_ce(sycl::queue &q, int rows, int n, const float *part, cons
 }  // namespace
 
 bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad) {
+  // One line per call, written step by step: if a copy never ends, the line stops at its card and step.
+  std::fprintf(stderr, "wire: prewarm card %d: inbox", quad.card);
   const bool ready = lookup_or_init_quad_ce(q, quad, 0, false, false, true) != nullptr;
-  if (!quad.complete() || quad.cards != kWireOctMax) return ready;
+  std::fputs(ready ? " ok" : " off", stderr);
+  if (!quad.complete() || quad.cards != kWireOctMax) {
+    std::fprintf(stderr, "\n");
+    return ready;
+  }
   // Cross-socket Hop 3 runs on q.memcpy (UR-managed copy path, never the raw imported bcs copy_queue).
   const float *own = quad.dma.buf[static_cast<size_t>(quad.card)];
   float *peer = quad.dma.buf[static_cast<size_t>(quad.card ^ 4)];
-  if (own && peer && !queue_is_recording(q)) q.memcpy(peer, own, 64).wait();
+  if (own && peer && !queue_is_recording(q)) {
+    std::fprintf(stderr, ", copy to card %d", quad.card ^ 4);
+    q.memcpy(peer, own, 64).wait();
+    std::fprintf(stderr, " ok");
+  }
+  std::fprintf(stderr, "\n");
   return ready;
 }
 

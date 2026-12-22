@@ -17,7 +17,8 @@ struct Policy {
   Format fallback = util::env_unless_zero("XEN_WIRE_HOP3_BF16") ? Format::bf16 : Format::fp32;
 
   bool rs = util::env_unless_zero("XEN_WIRE_RS_HOP3_AG");
-  // Opt-in: the BF16 first hop raises ccs and bcs CAT faults on eight B70 cards. The cause is not known.
+  // Opt-in: with the BF16 first hop on and INT8 hop 3 off, xenithium-test-wire hangs on the eight-B70 host. The cause is
+  // not known. The ccs CAT faults belong to XEN_WIRE_HOP3_INT8=1: they also occur with this flag off.
   bool hop1_bf16 = util::env_is_one("XEN_WIRE_HOP1_BF16");
 
   // For the fused four-card sums only: pair_reduce keeps its operands exact unless its wire has bf16 set.
