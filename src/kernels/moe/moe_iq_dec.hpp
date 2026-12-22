@@ -97,13 +97,15 @@ using bf16 = moe_bf16;
 constexpr int kQK = 256;  // weights of one super-block
 
 // N dwords from a 4-byte aligned address, at most 64 dwords per send.
-// Sparse K512 pairs have one consumer for both rows. Bypass L2 for their
-// bulk loads, but cache short fragments and metadata shared by nearby items.
+// Stream marks data with one consumer. Only a whole 256-byte load bypasses
+// L2 for it. The shorter parts of a split load share cache lines with each
+// other and with the next item, and without L2 DRAM reads such a line twice
+// (1.7 to 1.9 times the weight bytes for the 74- to 110-byte blocks).
 template <int N, bool Stream = false>
 inline simd<uint32_t, N> iq_load(const uint32_t *p) SYCL_ESIMD_FUNCTION {
   constexpr int P = N >= 64 ? 64 : N >= 32 ? 32 : N >= 16 ? 16 : N >= 8 ? 8 : N >= 4 ? 4 : N >= 3 ? 3 : N >= 2 ? 2 : 1;
   simd<uint32_t, N> v;
-  constexpr auto l2 = Stream && P >= 16 ? esimd::cache_hint::uncached : esimd::cache_hint::cached;
+  constexpr auto l2 = Stream && P >= 64 ? esimd::cache_hint::uncached : esimd::cache_hint::cached;
   v.template select<P, 1>(0) =
       esimd::block_load<uint32_t, P>(p, esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<l2>});
   if constexpr (N > P) v.template select<N - P, 1>(P) = iq_load<N - P, Stream>(p + P);
@@ -759,10 +761,13 @@ struct DecQ3k {
       simd<uint8_t, 32> bytes = x8.template select<32, 1>(o + kQs + 32 * n);
       const simd<uint32_t, 8> qs = bytes.template bit_cast_view<uint32_t>();
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
+      for (int j = 0; j < 4; j += 2) {  // groups g and g + 1 in one SIMD16 step (unpack with a shift per half)
         const int g = 4 * n + j;
-        auto codes = unpack(hm, qs, g);
-        w.template select<8, 1>(g * 8) = codes.template bit_cast_view<int32_t>();
+        const simd<uint32_t, 16> at = (simd<uint32_t, 16>(0, 1) >> 3) + static_cast<uint32_t>(j);
+        const simd<uint32_t, 16> low = (qs.template replicate_w<2, 8>(0) >> (at * 2u)) & 0x03030303u;
+        const simd<uint32_t, 16> top = (hm.template replicate_w<2, 8>(0) >> (at + static_cast<uint32_t>(4 * n))) & 0x01010101u;
+        simd<uint32_t, 16> codes = ((low | (top << 2)) + 0x7c7c7c7cu) ^ 0x80808080u;
+        w.template select<16, 1>(g * 8) = codes.template bit_cast_view<int32_t>();
       }
     }
   }
@@ -955,11 +960,10 @@ inline MxPanel iq_tile_panel(IqTile tile, uint32_t stride, int sb) SYCL_ESIMD_FU
 
 // Request every cache line of a 16-column tile together. The groups are
 // read in tree order, so the tile would else wait for DRAM at each new
-// line. No request leaves the rows of the tile.
-template <typename DEC, int NB>
+// line. No request leaves the rows of the tile. COLS = 8 takes half a tile.
+template <typename DEC, int NB, int COLS = 16, esimd::cache_hint L1 = esimd::cache_hint::cached>
 inline void iq_tile_prefetch(IqTile tile, const MxPanel &panel, uint32_t stride) SYCL_ESIMD_FUNCTION {
-  constexpr auto hints = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
-                                           esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  constexpr auto hints = esimd::properties{esimd::cache_hint_L1<L1>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
   const uint8_t *p = tile.p;
   uint32_t pitch = stride, bytes = NB * DEC::BX;
   if (bytes > stride) bytes = stride;
@@ -970,10 +974,19 @@ inline void iq_tile_prefetch(IqTile tile, const MxPanel &panel, uint32_t stride)
       bytes = (panel.width < NB * 8u ? panel.width : NB * 8u) * 16;
     }
   }
-  const simd<uint32_t, 16> offsets(0, pitch);
+  const simd<uint32_t, COLS> offsets(0, pitch);
 #pragma nounroll
-  for (uint32_t off = 0; off < bytes; off += 64) esimd::prefetch<uint8_t, 16>(p + off, offsets, hints);
-  esimd::prefetch<uint8_t, 16>(p + (bytes - 1), offsets, hints);
+  for (uint32_t off = 0; off < bytes; off += 64) esimd::prefetch<uint8_t, COLS>(p + off, offsets, hints);
+  esimd::prefetch<uint8_t, COLS>(p + (bytes - 1), offsets, hints);
+}
+
+// Move the down tile that an item decodes next from DRAM to L2. L1 is too
+// small for two tiles of each of the 64 threads.
+template <typename DEC, int NB>
+inline void iq_tile_ahead(const uint8_t *base, int col, uint32_t stride, bool packed) SYCL_ESIMD_FUNCTION {
+  const IqTile tile = iq_tile<DEC>(base, col, stride, 0, packed);
+  const MxPanel panel = iq_tile_panel<DEC>(tile, stride, 0);
+  iq_tile_prefetch<DEC, NB, 16, esimd::cache_hint::uncached>(tile, panel, stride);
 }
 
 // Gather the same group from 16 output columns. Even 32-bit fields can be
@@ -1470,16 +1483,24 @@ inline simd<int32_t, 64> mx_panel_weights(simd<uint32_t, 32> raw) SYCL_ESIMD_FUN
   return w.template bit_cast_view<int32_t>().read();
 }
 
+// The widest gate/up pass that decodes a K512 pair per column and uses DP4A.
+// Its cost is one block load per column plus a few steps per row. The DPAS
+// tile gathers every field of every group from 16 rows, up to five gathers per
+// K32 for Q3_K, and pays off at 8 rows. IQ2_XXS has short fields and keeps DPAS.
+template <typename DEC>
+constexpr int kDotGateRows = kStreamIq<DEC> || DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s ? 4 : 0;
+
 // The gate split is always two adjacent 256-weight blocks. Its start
 // and stride are dword-aligned even for 98- and 110-byte formats. Load
-// one pair per output column and feed both tokens from the same decode.
-// At MR=2 the input lives in 18 Xe2 GRFs. The rolled column loop keeps
-// one raw pair (<=272 bytes) and eight partial sums per row at a time.
+// one pair per output column and feed all rows from the same decode, with
+// the next two columns on their way. The input takes nine Xe2 GRFs per row.
+// The rolled column loop keeps one raw pair (<=272 bytes) and eight partial
+// sums per row at a time.
 template <typename DEC, int LK, int SG, int MR, typename Pq>
 inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &ctx, const Pq &pq,
                                            const size_t (&src)[MR], int s, float zero) SYCL_ESIMD_FUNCTION {
 #pragma clang fp reassociate(off)
-  static_assert(kStreamIq<DEC> && MR <= 2 && DEC::BX % 2 == 0);
+  static_assert(MR <= kDotGateRows<DEC> && DEC::BX % 2 == 0);
   simd<int32_t, MR * 128> aq;
   simd<float, MR * 16> ad;
 #pragma unroll
@@ -1494,10 +1515,16 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
   MxPanel panel{};
   if constexpr (DEC::kType == IqType::mxfp4)
     if (tile.packed) panel = mx_panel(tile, stride, 2 * s);
+  constexpr auto cached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  const uint8_t *first = tile.packed ? panel.codes + static_cast<size_t>(panel.first) * 16 : tile.p;
+  const size_t pitch = tile.packed ? static_cast<size_t>(panel.width) * 16 : static_cast<size_t>(stride);
+  esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(first + pitch), cached);
   simd<float, MR * 16> sums;
 #pragma nounroll
   for (int col = 0; col < 16; ++col) {
     simd<float, MR * 8> acc(zero);
+    const uint8_t *row = first + static_cast<size_t>(col) * pitch;
+    if (col < 14) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(row + 2 * pitch), cached);
     if constexpr (DEC::kType == IqType::mxfp4) {
       if (tile.packed) {
         // Panel width is 32 groups. This aligned pair stays in one
@@ -1505,9 +1532,9 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
         const uint32_t i = panel.first + col * panel.width;
         // Every 32x32 panel starts on a cache line, including after
         // raw-scale panels. Each K512 pair starts 256 bytes apart.
-        auto pair = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(panel.codes) + i * 4,
-            esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-                              esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>});
+        auto pair = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(row),
+            esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                              esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<16>});
         simd<uint32_t, 16> e;
         if (panel.raw) {
           auto scales = iq_load<4>(reinterpret_cast<const uint32_t *>(panel.scales + i));
@@ -1527,8 +1554,10 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
       }
     }
     if (DEC::kType != IqType::mxfp4 || !tile.packed) {
-      const auto *row = tile.p + static_cast<size_t>(col) * stride;
-      auto raw = iq_load<DEC::BX / 2, true>(reinterpret_cast<const uint32_t *>(row));
+      // One 256-byte load covers a pair of up to 220 bytes. The rest is the
+      // next pair, or the matrix after this one: down follows gate and up.
+      constexpr int NW = DEC::BX / 2 > 64 ? DEC::BX / 2 : 64;
+      auto raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(row));
 #pragma unroll
       for (int b = 0; b < 2; ++b) {
         simd<int32_t, 64> w;
