@@ -41,6 +41,12 @@ enum class MoeCpuIsa { none = 0, avx2 = 1, avx512bf16 = 2 };
 // The best ISA this CPU runs (cpuid); `want`: "auto" (the best), "avx512", "avx2" (that one or none).
 MoeCpuIsa moe_cpu_detect(const std::string &want = "auto");
 const char *moe_cpu_isa_name(MoeCpuIsa isa);
+// Four pools on each of two sockets: `threads` for each pool, or fewer when the CPU mask of this process (taskset) has
+// fewer cores. Without this limit the pools would take cores outside the mask. Another topology: `threads`.
+int moe_cpu_fit_threads(int threads);
+// A CPU of `socket` for a helper thread, with the next CPU free too: a core that the four pools do not use, else the
+// second thread of one of their cores. Only CPUs in the mask. -1: none.
+int moe_cpu_helper_cpu(int socket, int threads);
 
 // Leave several single-job claims per worker for the uneven tail.
 inline constexpr int moe_cpu_job_chunk(int remaining, int workers) {

@@ -572,6 +572,30 @@ std::vector<int> core_list(const char *name) {
   return out;
 }
 
+// The CPUs in this process's mask on a host with two sockets: the first CPU of each core by socket, and the core's other
+// CPU in sibling[first] (0: not in the mask). False: another topology, or it cannot be read.
+bool socket_cores(std::vector<int> (&cores)[2], int (&sibling)[CPU_SETSIZE]) {
+  std::string online;
+  cpu_set_t allowed;
+  if (!(std::ifstream("/sys/devices/system/node/online") >> online) || online != "0-1" ||
+      sched_getaffinity(0, sizeof allowed, &allowed) != 0) return false;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (!CPU_ISSET(cpu, &allowed)) continue;
+    const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+    int first = -1;
+    if (!(std::ifstream(path + "/topology/thread_siblings_list") >> first)) return false;
+    if (first < 0 || first >= CPU_SETSIZE) return false;
+    if (first != cpu) {
+      sibling[first] = cpu;
+      continue;
+    }
+    const int node = access((path + "/node0").c_str(), F_OK) == 0 ? 0 : 1;
+    if (node && access((path + "/node1").c_str(), F_OK) != 0) return false;
+    cores[node].push_back(cpu);
+  }
+  return true;
+}
+
 // The model supplies [card * threads, (card + 1) * threads). On two
 // 48-core sockets, 8 threads/card would put six groups on one node
 // and two on the other. TP8 and PP2 use the same 4+4 card order.
@@ -579,30 +603,14 @@ std::vector<int> core_list(const char *name) {
 std::vector<int> numa_cores(const MoeCpuShape &s, const MoeCpuOptions &o) {
   if (!s.iq || o.isa != MoeCpuIsa::avx2 || (s.cards != 4 && s.cards != 8) || s.card < 0 || s.card >= 8 ||
       s.hidden != 5120 || s.inter_c != 2304 / s.cards || o.first_core != s.card * o.threads) return {};
-  std::string online;
-  cpu_set_t allowed;
-  if (!(std::ifstream("/sys/devices/system/node/online") >> online) || online != "0-1" ||
-      sched_getaffinity(0, sizeof allowed, &allowed) != 0) return {};
   std::vector<int> cores[2];
   int sibling[CPU_SETSIZE] = {};
-  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-    if (!CPU_ISSET(cpu, &allowed)) continue;
-    const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
-    int first = -1;
-    if (!(std::ifstream(path + "/topology/thread_siblings_list") >> first)) return {};
-    if (first < 0 || first >= CPU_SETSIZE) return {};
-    if (first != cpu) {
-      sibling[first] = cpu;
-      continue;
-    }
-    const int node = access((path + "/node0").c_str(), F_OK) == 0 ? 0 : 1;
-    if (node && access((path + "/node1").c_str(), F_OK) != 0) return {};
-    cores[node].push_back(cpu);
-  }
+  if (!socket_cores(cores, sibling)) return {};
   const auto count = static_cast<size_t>(4 * o.threads);
   for (auto &ids : cores) {
     if (ids.size() < count) return {};
-    // PP2 has no exchange worker. Keep primary CPUs on both sockets.
+    // PP2 keeps primary CPUs on both sockets. Its exchange threads take
+    // other CPUs (moe_cpu_helper_cpu).
     if (s.cards == 4) continue;
     // Model::setup_exchange reserves CPU 8 * threads for its worker.
     if (ids.size() > count) ids.erase(std::remove(ids.begin(), ids.end(), 8 * o.threads), ids.end());
@@ -615,6 +623,27 @@ std::vector<int> numa_cores(const MoeCpuShape &s, const MoeCpuOptions &o) {
   return arch::deepseek41::moe_card_cores(cores, s.card, o.threads);
 }
 }  // namespace
+
+int moe_cpu_fit_threads(int threads) {
+  std::vector<int> cores[2];
+  int sibling[CPU_SETSIZE] = {};
+  if (!socket_cores(cores, sibling)) return threads;
+  const int fit = static_cast<int>(std::min(cores[0].size(), cores[1].size()) / 4);
+  return fit > 0 ? std::min(threads, fit) : threads;
+}
+
+int moe_cpu_helper_cpu(int socket, int threads) {
+  std::vector<int> cores[2];
+  int sibling[CPU_SETSIZE] = {};
+  if (socket < 0 || socket > 1 || threads < 1 || !socket_cores(cores, sibling)) return -1;
+  const std::vector<int> &own = cores[socket];
+  std::vector<int> cpus(own.begin() + static_cast<std::ptrdiff_t>(std::min(own.size(), static_cast<size_t>(4 * threads))), own.end());
+  for (size_t i = 0; i < own.size(); ++i)
+    if (sibling[own[i]] && i % static_cast<size_t>(threads) != 0) cpus.push_back(sibling[own[i]]);  // not a poller's core
+  for (const int id : cpus)
+    if (std::find(cpus.begin(), cpus.end(), id + 1) != cpus.end()) return id;
+  return -1;
+}
 
 MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y)
     : s_(s), o_(o), mail_(mail), x_(x), y_(y) {

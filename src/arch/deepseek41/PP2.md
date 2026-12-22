@@ -14,7 +14,7 @@ Set `XEN_DS41_PP2_TP4=1` for the DeepSeek 4.1 server. It selects devices 0–7 i
 
 Layer 20 starts a new KV cache, changes compression from two tokens per row to one and produces the candidate blocks. All candidate consumers are on Stage 1. The open compressor blocks stay on Stage 0. Moving the split later would require sharing layer 20's state. The loader checks the parsed source map.
 
-Stage 0 owns token history, the embedding gather and both Engram additions at layers 1 and 14. Each stage loads its own attention, mixer, router and expert weights with global layer numbers. Expert placement is fixed after loading. Each rank handles 16 query heads, two output groups and 576 routed expert columns.
+Stage 0 owns token history, the embedding gather and both Engram additions at layers 1 and 14. Each stage loads its own attention, mixer, router and expert weights with global layer numbers. With `XEN_DIRECT_MIRROR=1`, each stage with cold experts runs its own live expert exchange: a worker and a scorer on its socket, swaps at that stage's step boundaries. Without it, expert placement is fixed after loading. Each rank handles 16 query heads, two output groups and 576 routed expert columns.
 
 Stage 0 finishes the FFN post at layer 19. The next attention pre needs all four residual streams and the previous mix's four FP32 pre coefficients. Keeping the whole mix record avoids a pack kernel. For decode, each rank sends one contiguous buffer per microbatch to rank +4. The buffer contains all live BF16 streams followed by the FP32 mix records. This costs 40,960 + 96 bytes per row per rank. No KV, selection, Engram table or expert activation crosses the split.
 

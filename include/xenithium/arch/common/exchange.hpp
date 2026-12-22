@@ -111,6 +111,7 @@ struct ExchangeOptions {
 // What the exchange changes and reads on the cards.
 struct ExchangeTables {
   int slots = 0, experts = 0, topk = 0;
+  int first = 0, end = 0;             // the store's slots are [first, end) of them (a PP2 stage); end 0 = slots
   std::vector<const uint8_t **> tab;  // [card] device [slots][experts]: hot = the card blob, cold = IqExpertStore::handle
   std::vector<uint8_t *> cold;        // [card] device [slots][experts]: 0 = hot, 2 = cold (the CPU pool's)
   uint32_t *hits = nullptr;           // card 0, device [slots][experts]: += 1 for each decode step that reads the expert,

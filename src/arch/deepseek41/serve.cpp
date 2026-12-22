@@ -78,7 +78,9 @@ ModelOptions model_options(const serve::Options &o) {
   mo.threads = o.threads;
   const std::optional<std::string_view> limit_env = util::env_text("XEN_EXCHANGE_LIMIT");
   const int limit = exchange_limit(o.expert_exchange, limit_env ? limit_env->data() : nullptr);
-  mo.exchange.on = limit >= 0 && !mo.pp2_tp4;
+  // PP2: each stage has its own exchange, with the host mirror only. Without it the pools must pin every cold expert,
+  // and the fast AVX2 path is off.
+  mo.exchange.on = limit >= 0 && (!mo.pp2_tp4 || util::env_is_one("XEN_DIRECT_MIRROR"));
   mo.exchange.limit = std::max(0, limit);
   mo.exchange.cache_gib = checked_env_number("XEN_EXCHANGE_CACHE_GIB", mo.exchange.cache_gib, 0, 1e6, "GiB, 0 = no limit");
   return mo;
@@ -214,7 +216,7 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch deepseek41 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
     std::fprintf(stderr, "server: expert exchange %s (%s)\n", ls.exchange.c_str(),
-                 mo.pp2_tp4 ? "PP2 uses fixed expert placement" : o_.expert_exchange == "off" ? "--expert-exchange off"
+                 mo.pp2_tp4 && !mo.exchange.on ? "PP2 needs XEN_DIRECT_MIRROR=1 for it" : o_.expert_exchange == "off" ? "--expert-exchange off"
                  : !util::env_set("XEN_EXCHANGE_LIMIT") ? "the default limit 2; XEN_EXCHANGE_LIMIT=0 turns it off"
                                                     : "XEN_EXCHANGE_LIMIT");
     std::fprintf(stderr, "server: prompt group pass %s\n", ls.prompt_group.c_str());
