@@ -3899,6 +3899,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         }
         // One drain and one copy-engine exchange for the whole row range. A socket's cards read each other's VRAM.
         const auto gather = index_gather(*bstate, cs, nc_, c, ls, out_first, out_rows, is_cand_src);
+        if (pipeline) {
+          // The drain below must also cover this card's wire queue. Its shader writes to the socket mates and the copies
+          // of their selections must not run at the same time.
+          q.ext_oneapi_submit_barrier({bstate->wire_q[c]->ext_oneapi_submit_barrier()});
+          if (c == 0) pf_mark(kPfWire);
+        }
         k::csa_index_gather_stage(q, gather);
         if (!drain_index()) return false;
         k::csa_index_gather(q, gather);
