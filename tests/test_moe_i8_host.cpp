@@ -8,6 +8,8 @@
 //   W8A8            the int8-activation reference (i8_gate_up_a8_ref, i8_down_a8_ref) against W8A16 on a multi-row tile;
 //   the decode grid the 8-bit decode launches' plain code (w8_step.hpp, also the FP8 experts'): the rows of a slot from
 //                   its two mask words (rows 0-63), the grid at every shape, each 8-row block of a slot computed once;
+//   the weight blocks  a routed slot of up to 8 rows streams its weights past L2, so each block must have one reader, and
+//                   each prefetch must name the block read next; the walk over int8 and FP8 blobs is the references' bits;
 //   W8A8 gate_up    the launch's items (a8_item): a work-group of the quantising form is one 64-column scale group of
 //                   one (segment, half); its rule (a 16-column maximum per item, their maximum per group) gives the
 //                   quantiser launch's codes and scales (i8_quantize_act), zero groups and ties included.
@@ -20,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/moe/i8_experts.hpp"
 #include "xenithium/kernels/moe/w8_step.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -103,6 +106,12 @@ void test_quantiser() {
   expect(std::fabs(err2 - e2) <= 1e-12 * sum2 && std::fabs(ref2 - sum2) <= 1e-12 * sum2, "quantiser: returns the squared error and the squared norm");
 }
 
+// A code's byte in its 2048-byte block, the header's rule: call j = k / 16, byte (kin / 2) * 32 + lane * 2 + (kin & 1).
+size_t in_block(int kk, int lane) {
+  const int j = (kk % 128) / 16, kin = kk % 16;
+  return static_cast<size_t>(j) * 256 + static_cast<size_t>(kin / 2) * 32 + static_cast<size_t>(lane) * 2 + static_cast<size_t>(kin & 1);
+}
+
 void test_layout_and_pack() {
   constexpr int kQ4Hidden = 2048, kQ4Inter = 512, kQ4Layers = 40, kQ4Experts = 256;
   const k::I8ExpertLayout q4 = k::i8_expert_layout(kQ4Hidden, kQ4Inter, 2);
@@ -123,10 +132,6 @@ void test_layout_and_pack() {
   const Expert e = make_expert(H, I, 7u);
   const k::I8ExpertLayout l = k::i8_expert_layout(H, I, 2);
   const int IC = I / 2, TI = IC / 16, T = H / 16;
-  auto in_block = [](int kk, int lane) {  // the header's rule: call j = k / 16, byte (kin / 2) * 32 + lane * 2 + (kin & 1)
-    const int j = (kk % 128) / 16, kin = kk % 16;
-    return static_cast<size_t>(j) * 256 + static_cast<size_t>(kin / 2) * 32 + static_cast<size_t>(lane) * 2 + static_cast<size_t>(kin & 1);
-  };
   bool ok = l.stride % 1024 == 0;
   std::vector<uint8_t> blob(l.stride, 0xAA);
   for (int c = 0; c < 2; ++c) {
@@ -252,6 +257,157 @@ void test_step_grid() {
          "decode grid: the 64-row shape launches one grid row per slot (264 with the shared slot's 8), the 32-row shape four");
 }
 
+// The 2048-byte blocks the decode items read and prefetch (w8_step.hpp).
+void test_block_walk() {
+  namespace w8 = k::w8;
+  // An item's walk: every block inside the section, each one the block named "next" by the one before it, -1 at the end.
+  struct Walk {
+    std::vector<int> readers;
+    ptrdiff_t want = -1;
+    bool first = true, ok = true;
+    explicit Walk(size_t blocks) : readers(blocks, 0) {}
+    void begin() { first = true; }
+    void read(ptrdiff_t b, ptrdiff_t next) {
+      ok &= (first || b == want) && b >= 0 && b < static_cast<ptrdiff_t>(readers.size());
+      if (ok) ++readers[static_cast<size_t>(b)];
+      want = next, first = false;
+    }
+    void end() { ok &= first || want == -1; }
+    bool once() const { return ok && std::all_of(readers.begin(), readers.end(), [](int n) { return n == 1; }); }
+  };
+  bool gu_ok = true, dn_ok = true;
+  for (int G : {4, 8, 16, 20})
+    for (int TI : {8, 16, 32})
+      for (int KS : {1, 2, 4, 8}) {
+        Walk w(static_cast<size_t>(G) * 2 * TI);
+        for (int j = 0; j < TI; ++j)
+          for (int part = 0; part < KS; ++part) {
+            const int g1 = (part + 1) * G / KS;
+            gu_ok &= k::i8_part_begin(G, (part + 1) * (k::kI8Parts / KS)) == g1;  // both formats cut k at the same groups
+            w.begin();
+            for (int g = part * G / KS; g < g1; ++g)
+              for (int up = 0; up < 2; ++up) w.read(w8::gu_block(TI, j, g, up), w8::gu_next(TI, j, g, up, g1));
+            w.end();
+          }
+        gu_ok &= w.once();
+      }
+  for (int T : {8, 16, 128, 160})
+    for (int CB : {1, 2, 4})
+      for (int TW : {1, 2}) {
+        Walk w(static_cast<size_t>(CB) * T);
+        for (int t0 = 0; t0 < T; t0 += TW) {
+          w.begin();
+          for (int g = 0; g < CB; ++g)
+            for (int tw = 0; tw < TW; ++tw) w.read(w8::dn_block(T, t0 + tw, g), w8::dn_next(T, t0, TW, g, tw, CB));
+          w.end();
+        }
+        dn_ok &= w.once();
+      }
+  expect(gu_ok, "decode gate_up: each block of a single-use slot has one reader at every k split, and each prefetch names the block read next");
+  expect(dn_ok, "decode down: the same with one and with two output tiles per item");
+  expect(w8::single_use(1) && w8::single_use(8) && !w8::single_use(9), "decode: a slot of up to 8 rows (one block) streams its weights, a larger one reads them through L2");
+  // Qwen4-35B-A3B has 128 down tiles: one row's 8 slots keep an item per tile, a step of 64 slots and more pairs them.
+  expect(w8::dn_item_tiles(8, 128) == 1 && w8::dn_item_tiles(63, 128) == 1 && w8::dn_item_tiles(64, 128) == 2 && w8::dn_item_tiles(256, 128) == 2,
+         "decode down: two tiles per item only while the launch keeps two items per hardware thread of a card");
+}
+
+// The decode launches' arithmetic over a packed blob, addressed as the kernels address it, against the references bit for
+// bit: integer activations, codes of a few bits and power-of-two scales, so that every sum is exact in fp32.
+template <typename Value>
+float block_dot(const uint8_t *blk, const float *a, int lane, Value value) {
+  float s = 0.f;
+  for (int kk = 0; kk < 128; ++kk) s += a[kk] * value(blk[in_block(kk, lane)]);
+  return s;
+}
+std::vector<float> small_ints(int n, std::mt19937 &rng) {
+  std::vector<float> v(static_cast<size_t>(n));
+  for (auto &x : v) x = static_cast<float>(static_cast<int>(rng() % 9u) - 4);
+  return v;
+}
+std::vector<float> pow2_scales(size_t n, std::mt19937 &rng) {
+  std::vector<float> v(n);
+  for (auto &s : v) s = std::ldexp(1.f, -static_cast<int>(rng() % 3u) - 6);
+  return v;
+}
+
+void test_blob_walk() {
+  namespace w8 = k::w8;
+  constexpr int H = 1024, I = 512, rows = 3, cards = 2, IC = I / cards, TI = IC / 16, T = H / 16, G = H / 128, CB = IC / 128, HB = H / 128;
+  constexpr size_t n = static_cast<size_t>(H) * I;
+  std::mt19937 rng(53u);
+  const std::vector<float> x = small_ints(rows * H, rng), h = small_ints(rows * IC, rng);
+
+  std::vector<int8_t> ig(n), iu(n), id(n);
+  for (auto *w : {&ig, &iu, &id})
+    for (auto &c : *w) c = static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127);
+  const std::vector<float> igs = pow2_scales(I, rng), ius = pow2_scales(I, rng), ids = pow2_scales(H, rng);
+  const k::I8ExpertSrc isrc{ig.data(), iu.data(), id.data(), igs.data(), ius.data(), ids.data()};
+  const k::I8ExpertLayout il = k::i8_expert_layout(H, I, cards);
+
+  std::vector<uint8_t> fg(n), fu(n), fd(n);  // e4m3, exponents -2 .. 2
+  for (auto *w : {&fg, &fu, &fd})
+    for (auto &c : *w) c = static_cast<uint8_t>((rng() % 2u) << 7 | (5u + rng() % 5u) << 3 | rng() % 8u);
+  const size_t blocks = static_cast<size_t>(I / 128) * HB;
+  const std::vector<float> fgs = pow2_scales(blocks, rng), fus = pow2_scales(blocks, rng), fds = pow2_scales(blocks, rng);
+  const k::Fp8ExpertSrc fsrc{fg.data(), fu.data(), fd.data(), fgs.data(), fus.data(), fds.data()};
+  const k::Fp8ExpertLayout fl = k::fp8_expert_layout(H, I, cards);
+
+  const auto i8 = [](uint8_t c) { return static_cast<float>(static_cast<int8_t>(c)); };
+  const auto fp8 = [](uint8_t c) { return k::e4m3_value(c); };
+  bool i8_ok = true, fp8_ok = true, exact = true;
+  std::vector<uint8_t> ib(il.stride), fb(fl.stride);
+  for (int card = 0; card < cards; ++card) {
+    k::i8_pack_expert(il, isrc, card, ib.data());
+    k::fp8_pack_expert(fl, fsrc, card, fb.data());
+    const auto *igu = reinterpret_cast<const float *>(ib.data() + il.gu_scales), *idn = reinterpret_cast<const float *>(ib.data() + il.dn_scales);
+    const auto *fgu = reinterpret_cast<const float *>(fb.data() + fl.gu_scales), *fdn = reinterpret_cast<const float *>(fb.data() + fl.dn_scales);
+    const k::I8GateUpRef iref = k::i8_gate_up_ref(il, isrc, card, x.data(), rows);
+    const k::I8DownRef idref = k::i8_down_ref(il, isrc, card, h.data(), rows, false);
+    const k::Fp8DownRef fdref = k::fp8_down_ref(fl, fsrc, card, h.data(), rows, false);
+    exact &= iref.order_free && idref.order_free && fdref.order_free;
+    for (int KS : {1, 2, 4, 8}) {
+      const k::Fp8GateUpRef fref = k::fp8_gate_up_ref(fl, fsrc, card, x.data(), rows, KS);
+      exact &= fref.order_free;
+      for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < IC; ++c) {
+          const int j = c / 16, lane = c % 16, cb = c / 128;
+          float is[2] = {0.f, 0.f}, fs[2] = {0.f, 0.f};
+          for (int part = 0; part < KS; ++part)
+            for (int g = part * G / KS; g < (part + 1) * G / KS; ++g)
+              for (int up = 0; up < 2; ++up) {
+                const size_t at = static_cast<size_t>(w8::gu_block(TI, j, g, up)) * k::kFp8TileBytes;
+                const float *a = x.data() + static_cast<size_t>(r) * H + g * 128;
+                is[up] += block_dot(ib.data() + il.gu_codes + at, a, lane, i8);
+                fs[up] += block_dot(fb.data() + fl.gu_codes + at, a, lane, fp8) * fgu[g * 2 * CB + up * CB + cb];
+              }
+          const size_t o = static_cast<size_t>(r) * IC + c;
+          i8_ok &= is[0] * igu[c] == iref.g[o] && is[1] * igu[IC + c] == iref.u[o];
+          fp8_ok &= fs[0] == fref.g[o] && fs[1] == fref.u[o];
+        }
+    }
+    for (int TW : {1, 2})
+      for (int r = 0; r < rows; ++r)
+        for (int t0 = 0; t0 < T; t0 += TW)
+          for (int tw = 0; tw < TW; ++tw)
+            for (int lane = 0; lane < 16; ++lane) {
+              const int c = (t0 + tw) * 16 + lane, cb = t0 * 16 / 128;  // the item's first tile names the FP8 scale block
+              float is = 0.f, fs = 0.f;
+              for (int g = 0; g < CB; ++g) {
+                const size_t at = static_cast<size_t>(w8::dn_block(T, t0 + tw, g)) * k::kFp8TileBytes;
+                const float *a = h.data() + static_cast<size_t>(r) * IC + g * 128;
+                is += block_dot(ib.data() + il.dn_codes + at, a, lane, i8);
+                fs += block_dot(fb.data() + fl.dn_codes + at, a, lane, fp8) * fdn[g * HB + cb];
+              }
+              const size_t o = static_cast<size_t>(r) * H + c;
+              i8_ok &= is * idn[c] == idref.y[o];
+              fp8_ok &= fs == fdref.y[o];
+            }
+  }
+  expect(exact, "blob walk: every sum is exact in any order (the comparisons below are bit for bit)");
+  expect(i8_ok, "blob walk, int8: gate, up (k splits 1-8) and down (1 and 2 tiles per item) at the kernels' block numbers are the reference's bits");
+  expect(fp8_ok, "blob walk, FP8: the same");
+}
+
 // The W8A8 gate_up's items and the quantising form's rule.
 void test_a8_quant() {
   namespace w8 = k::w8;
@@ -306,6 +462,8 @@ int main() {
   test_layout_and_pack();
   test_references();
   test_step_grid();
+  test_block_walk();
+  test_blob_walk();
   test_a8_quant();
   std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
   return g_failures ? 1 : 0;
