@@ -3178,16 +3178,20 @@ void BatchEngine::loop() {
   auto *pp2_pipe = dynamic_cast<Pp2DecodePipeline *>(&m_);
   const bool pp2_2mb_on = pp2_pipe != nullptr && pp2_pipe->pp2_2mb_enabled();
   const int pp2_mb_cap = pp2_2mb_on ? std::max(1, pp2_pipe->pp2_mb_row_cap()) : 0;
+  // The streams of a half share the rows of its uniform step by their drafts' confidence (pp2_share_rows).
+  const bool pp2_het = pp2_2mb_on && unequal_on() && het_window_supported(m_);
+  const int pp2_deep = std::max(1, std::min({m_.seg_rows_max(), Event::kMaxTokens, kDepthMax + 1}));  // most rows of one
   struct Pp2Mb {
     bool active = false;
     bool spec = false;
     int lane = 0;
-    int width = 1;
+    int width = 1;  // rows of each segment, 0 = segments of unequal rows
     int total_b = 0;
     std::vector<uint64_t> req_ids;
     std::vector<int> slots;
-    std::vector<int32_t> toks;  // flat [count * width]
-    std::vector<int> rv;        // valid non-padded rows per segment (1..width)
+    std::vector<int32_t> toks;  // the segments' rows, one after the other
+    std::vector<int> at;        // the first row of each segment, then the row count (a spec step)
+    std::vector<int> rv;        // valid non-padded rows per segment
     bool host = false;
   };
   Pp2Mb inflight;
@@ -3246,7 +3250,7 @@ void BatchEngine::loop() {
     std::vector<StepModel::SpecSeg> segs;
     segs.reserve(mb.slots.size());
     for (size_t k = 0; k < mb.slots.size(); ++k)
-      segs.push_back({mb.slots[k], mb.toks.data() + k * static_cast<size_t>(mb.width), mb.width, nullptr});
+      segs.push_back({mb.slots[k], mb.toks.data() + mb.at[k], mb.at[k + 1] - mb.at[k], nullptr});
     return segs;
   };
   auto build_pp2_mb = [&](const std::vector<size_t> &idxs, bool spec, int lane, int total_b) -> Pp2Mb {
@@ -3274,37 +3278,68 @@ void BatchEngine::loop() {
     }
     const int d_policy = eff_draft_depth(total_b);
     const int seg_lim = std::min({1 + d_policy, m_.seg_rows_max(), std::max(1, pp2_mb_cap / std::max(1, M)), Event::kMaxTokens});
-    int min_room = seg_lim;
-    int max_d_held = 0;
-    std::vector<int> held(idxs.size(), 0);
-    for (size_t k = 0; k < idxs.size(); ++k) {
-      const Req &r = *active_[idxs[k]];
-      const int room = static_cast<int>(std::min<int64_t>(seg_lim, std::max<int64_t>(1, m_.capacity() - r.pos)));
-      min_room = std::min(min_room, room);
-      int dh = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(r.drafts.size()), std::max<int64_t>(0, room - 1)));
+    // the drafts a stream may verify in a segment of at most `room` rows
+    auto held_of = [&](const Req &r, int room) {
+      int dh = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(r.drafts.size()), std::max(0, room - 1)));
       if (!r.tree.empty() && dh > 0) dh = std::max(0, first_path_rows(r.tree, 1 + dh) - 1);
-      held[k] = dh;
-      max_d_held = std::max(max_d_held, dh);
+      return dh;
+    };
+    auto room_of = [&](const Req &r, int most) {
+      return static_cast<int>(std::min<int64_t>(most, std::max<int64_t>(1, m_.capacity() - r.pos)));
+    };
+    std::vector<int> rows;  // the rows of each segment
+    if (pp2_het && M > 1 && seg_lim > 1) {
+      std::vector<std::vector<double>> gain(idxs.size());
+      std::vector<int> cap(idxs.size());
+      for (size_t k = 0; k < idxs.size(); ++k) {
+        const Req &r = *active_[idxs[k]];
+        cap[k] = room_of(r, pp2_deep);
+        if (kv_shared_) cap[k] = static_cast<int>(std::clamp<int64_t>(m_.kv_held_tokens(r.slot) - r.pos, 1, cap[k]));
+        const int dh = std::min(held_of(r, cap[k]), std::max(0, r.params.max_tokens - r.generated - 1));
+        double before = 1;
+        for (int d = 1; d <= dh; ++d) {
+          const double e = conf_tokens(r, d);
+          gain[k].push_back(r.conf.empty() ? row_gain(r, d, false) : e - before);
+          before = e;
+        }
+      }
+      auto share = pp2_share_rows(gain, cap, M * seg_lim);
+      if (!share.rows.empty()) {
+        mb.width = 0;
+        mb.rv = std::move(share.valid);
+        rows = std::move(share.rows);
+      }
     }
-    const int w = std::max(1, std::min(min_room, 1 + max_d_held));
-    mb.width = w;
-    mb.toks.resize(idxs.size() * static_cast<size_t>(w));
+    if (rows.empty()) {
+      int min_room = seg_lim;
+      int max_d_held = 0;
+      std::vector<int> held(idxs.size(), 0);
+      for (size_t k = 0; k < idxs.size(); ++k) {
+        const Req &r = *active_[idxs[k]];
+        const int room = room_of(r, seg_lim);
+        min_room = std::min(min_room, room);
+        held[k] = held_of(r, room);
+        max_d_held = std::max(max_d_held, held[k]);
+      }
+      mb.width = std::max(1, std::min(min_room, 1 + max_d_held));
+      rows.assign(idxs.size(), mb.width);
+      for (const int h : held) mb.rv.push_back(std::min(mb.width, 1 + h));
+    }
+    mb.at.push_back(0);
     for (size_t k = 0; k < idxs.size(); ++k) {
       const Req &r = *active_[idxs[k]];
-      const int valid = std::min(w, 1 + held[k]);
       mb.req_ids.push_back(r.id);
       mb.slots.push_back(r.slot);
-      mb.rv.push_back(valid);
       mb.host |= r.host;
-      int32_t *t = mb.toks.data() + k * static_cast<size_t>(w);
-      t[0] = r.next;
-      for (int j = 1; j < w; ++j) t[j] = j < valid ? r.drafts[static_cast<size_t>(j - 1)] : t[0];
+      for (int j = 0; j < rows[k]; ++j) mb.toks.push_back(j > 0 && j < mb.rv[k] ? r.drafts[static_cast<size_t>(j - 1)] : r.next);
+      mb.at.push_back(static_cast<int>(mb.toks.size()));
     }
     return mb;
   };
   auto kv_ready_without_preempt = [&](const std::vector<size_t> &idxs, bool spec, int total_b) -> bool {
     if (!kv_shared_ && tiers_ <= 1) return true;
-    const int64_t ahead = spec ? m_.kv_ahead(std::max(1, eff_draft_depth(total_b))) : 1;
+    const int d = eff_draft_depth(total_b);
+    const int64_t ahead = spec ? m_.kv_ahead(std::max(1, pp2_het && d > 0 ? pp2_deep - 1 : d)) : 1;
     int64_t need_free = 0;
     const int64_t page = std::max<int64_t>(1, m_.kv_page_tokens());
     for (size_t i : idxs) {
@@ -3425,15 +3460,14 @@ void BatchEngine::loop() {
       return;
     }
 
-    // Speculative uniform-width PP2 Stage 1 finish + host verify/sample/emit + Socket-1 DSpark accept.
-    const int w = mb.width;
-    const int rows = M * w;
+    // Speculative PP2 Stage 1 finish + host verify/sample/emit + Socket-1 DSpark accept.
+    const int rows = mb.at.back();
     for (size_t idx : dec_mb) {
       ++active_[idx]->dec_steps;
       active_[idx]->dec_peers += static_cast<uint64_t>(std::max(0, mb.total_b - 1));
     }
     const auto segs = build_pp2_segs(mb);
-    pp2_timed(pp2_now.stage1, [&] { pp2_pipe->pp2_stage1_verify_finish(mb.lane, segs, w); });
+    pp2_timed(pp2_now.stage1, [&] { pp2_pipe->pp2_stage1_verify_finish(mb.lane, segs, mb.width); });
     std::vector<int32_t> dev(static_cast<size_t>(rows));
     m_.picks(rows, dev.data());
     int cn = 0;
@@ -3452,7 +3486,7 @@ void BatchEngine::loop() {
         const Req &r = *active_[dec_mb[static_cast<size_t>(k)]];
         if (!r.host && r.params.logprobs >= 0) {
           for (int j = 0; j < mb.rv[static_cast<size_t>(k)]; ++j)
-            lr[static_cast<size_t>(k * w + j)] = &r, any_dlp = true;
+            lr[static_cast<size_t>(mb.at[static_cast<size_t>(k)] + j)] = &r, any_dlp = true;
         }
       }
       if (any_dlp) device_lps(lr, dev.data(), dlp);
@@ -3476,14 +3510,14 @@ void BatchEngine::loop() {
       parallel(jobs.size(), [&](size_t q) {
         const auto [k, j] = jobs[q];
         Req &r = *active_[dec_mb[static_cast<size_t>(k)]];
-        const size_t row_i = static_cast<size_t>(k * w + j);
+        const size_t row_i = static_cast<size_t>(mb.at[static_cast<size_t>(k)] + j);
         if (cn > 0) {
           r.sampler->prepare_cands(cand_ids_.data() + row_i * static_cast<size_t>(cn),
                                    cand_vals_.data() + row_i * static_cast<size_t>(cn), cn, r.prep[static_cast<size_t>(j)]);
           return;
         }
         const float *row = logits_.data() + row_i * V;
-        const int32_t *t = mb.toks.data() + static_cast<size_t>(k * w);
+        const int32_t *t = mb.toks.data() + mb.at[static_cast<size_t>(k)];
         if (prepared[static_cast<size_t>(k)])
           r.sampler->prepare_row(row, m_.vocab(), t + 1, j, r.prep[static_cast<size_t>(j)]);
         if (lp_ready[static_cast<size_t>(k)])
@@ -3518,14 +3552,14 @@ void BatchEngine::loop() {
     parallel(static_cast<size_t>(M), [&](size_t k) {
       Req &r = *active_[dec_mb[k]];
       const int rk = mb.rv[k];
-      const int32_t *t = mb.toks.data() + k * static_cast<size_t>(w);
-      int32_t *nx = next.data() + k * static_cast<size_t>(w);
+      const int32_t *t = mb.toks.data() + mb.at[k];
+      int32_t *nx = next.data() + mb.at[k];
       Event &e = evs[k];
       e.id = r.id;
       int keep = 0;
       Finish f = Finish::none;
       for (int j = 0; j < rk; ++j) {
-        const size_t row_i = k * static_cast<size_t>(w) + static_cast<size_t>(j);
+        const size_t row_i = static_cast<size_t>(mb.at[k] + j);
         const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
         const int32_t draft = j + 1 < rk ? t[j + 1] : -1;
         int32_t tok = dev[row_i];
@@ -3567,9 +3601,9 @@ void BatchEngine::loop() {
         for (int k = 0; k < M; ++k) {
           const Req &r = *active_[dec_mb[static_cast<size_t>(k)]];
           const int rk = mb.rv[static_cast<size_t>(k)];
-          const int32_t *t = mb.toks.data() + static_cast<size_t>(k * w);
+          const int32_t *t = mb.toks.data() + mb.at[static_cast<size_t>(k)];
           for (int j = 0; j < rk; ++j) {
-            const size_t row_i = static_cast<size_t>(k * w + j);
+            const size_t row_i = static_cast<size_t>(mb.at[static_cast<size_t>(k)] + j);
             const int32_t prev = t[j];
             if (prev < 0) continue;
             int cnt = 0;
@@ -3600,7 +3634,7 @@ void BatchEngine::loop() {
     auto confirmed = [&](int k) {
       const auto &a = acc[static_cast<size_t>(k)];
       const int rk = mb.rv[static_cast<size_t>(k)];
-      const int32_t *t = mb.toks.data() + static_cast<size_t>(k * w);
+      const int32_t *t = mb.toks.data() + mb.at[static_cast<size_t>(k)];
       int accepted = 0;
       while (accepted < a.n && accepted + 1 < rk && a.next[accepted] == t[accepted + 1]) ++accepted;
       return accepted;
@@ -3619,14 +3653,15 @@ void BatchEngine::loop() {
       const int neural_acc = std::min(accepted, neural_drafted);
       if (neural_drafted > 0) {
         depth_observe(r, neural_drafted, neural_acc);
-        if (cfg_.conf_rows) conf_observe(r, neural_drafted, neural_acc);
+        if (cfg_.conf_rows || pp2_het) conf_observe(r, neural_drafted, neural_acc);
       }
     }
     const int d_cap = std::min({eff_draft_depth(mb.total_b), m_.seg_rows_max() - 1,
                                 std::max(0, pp2_mb_cap / std::max(1, M) - 1), Event::kMaxTokens - 1});
     int next_d = 0;
     if (!going_i.empty() && d_cap > 0) {
-      next_d = (m_.depth_fixed(mb.total_b) || !cfg_.adaptive_depth) ? d_cap : pick_depth(going_i, d_cap);
+      if (pp2_het && M > 1) next_d = pp2_deep - 1;  // the model caps it, and build_pp2_mb shares the rows
+      else next_d = (m_.depth_fixed(mb.total_b) || !cfg_.adaptive_depth) ? d_cap : pick_depth(going_i, d_cap);
     }
     for (int k = 0; k < M; ++k) {
       auto &a = acc[static_cast<size_t>(k)];
@@ -3677,7 +3712,7 @@ void BatchEngine::loop() {
       r.lk_used = false;
       r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
       r.tree.clear();
-      r.conf = (cfg_.conf_rows || cfg_.draft_conf_cut > 0.0f || cfg_.lookup > 0) && !r.drafts.empty()
+      r.conf = (cfg_.conf_rows || pp2_het || cfg_.draft_conf_cut > 0.0f || cfg_.lookup > 0) && !r.drafts.empty()
                    ? m_.draft_probs(r.slot)
                    : std::vector<float>{};
       trim_drafts_by_conf(r);

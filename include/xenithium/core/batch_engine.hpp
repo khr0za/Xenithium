@@ -70,6 +70,39 @@ namespace xenithium::core {
 // The expected tokens from row d of a lookup chain: the row counts only if it and the d - 1 rows before it match.
 inline double lookup_row_gain(float rate, int d) { return std::pow(static_cast<double>(rate), d); }
 
+// Shares the rows of one PP2 half between its streams. Each stream has one row. Each further row goes to the stream whose
+// next draft is worth most: gain[k][j] is the expected tokens of draft j + 1 of stream k, and falls with j. Rows left over
+// pad a segment (one row count replays one step graph), at most cap[k] rows in all. rows is empty when they do not fit.
+struct Pp2RowShare {
+  std::vector<int> valid;  // the rows of stream k that hold its next token and its drafts
+  std::vector<int> rows;   // the same and the padding
+};
+inline Pp2RowShare pp2_share_rows(const std::vector<std::vector<double>> &gain, const std::vector<int> &cap, int budget) {
+  const size_t n = gain.size();
+  Pp2RowShare s{std::vector<int>(n, 1), {}};
+  int left = budget - static_cast<int>(n);
+  if (left < 0) return s;
+  while (left > 0) {
+    size_t best = n;
+    for (size_t k = 0; k < n; ++k) {
+      const size_t d = static_cast<size_t>(s.valid[k] - 1);
+      if (s.valid[k] >= cap[k] || d >= gain[k].size()) continue;
+      if (best == n || gain[k][d] > gain[best][static_cast<size_t>(s.valid[best] - 1)]) best = k;
+    }
+    if (best == n) break;
+    ++s.valid[best];
+    --left;
+  }
+  s.rows = s.valid;
+  for (size_t k = 0; k < n && left > 0; ++k) {
+    const int add = std::min(left, std::max(0, cap[k] - s.rows[k]));
+    s.rows[k] += add;
+    left -= add;
+  }
+  if (left > 0) s.rows.clear();
+  return s;
+}
+
 class StepModel {
  public:
   virtual ~StepModel() = default;

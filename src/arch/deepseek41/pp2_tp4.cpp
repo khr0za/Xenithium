@@ -491,6 +491,8 @@ struct pp2::Handoff::Link {
     double ms = 0;  // the step's wall time (XEN_DEPTH_TRACE=1), read after the join
     std::vector<int> slots;
     std::vector<int32_t> tokens;
+    BatchWindow window;                    // TwoPhaseCmd::window, empty without one
+    std::vector<BatchWindowSegment> segs;  // each slot's rows, with or without a window
     Receiver dst_lane{};
     PageTableSnapshot kv_pages;
   };
@@ -902,10 +904,7 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
         kv_spans.resize(lk->cross.kv_sources.size());
         for (size_t ki = 0; ki < lk->cross.kv_sources.size(); ++ki) {
           const int l = lk->cross.kv_sources[ki];
-          for (int s : st.slots) {
-            const int64_t p0 = enc->pos_[s] - st.seg_rows;
-            st.kv_pages.collect_spans(l, s, p0, st.seg_rows, kv_spans[ki]);
-          }
+          for (const auto &seg : st.segs) st.kv_pages.collect_spans(l, seg.slot, seg.pos0, seg.rows, kv_spans[ki]);
         }
       }
       std::array<uint32_t, pp2::ranks> seqs{};
@@ -928,14 +927,24 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
       lk->arm_device_flag_handoff(handoff, ln, seqs, ew);
     };
 
+    const auto check_window = [&](const BatchWindow &win) {
+      bool ok = win.valid(slots_, cap_) && !win.empty() && win.bucket_rows <= step_cap_;
+      for (const auto &seg : win.segments) ok = ok && seg.pos0 == pos_[seg.slot];
+      for (const auto &row : win.rows) ok = ok && row.token >= 0 && row.token < cfg_.vocab;
+      if (!ok) throw std::invalid_argument("deepseek41 PP2 2-phase invalid window");
+    };
     if (cmd->op == pp2::TwoPhaseOp::Stage0Start) {
       const int ln = cmd->lane & 1;
-      if (cmd->count < 1 || cmd->seg_rows < 1 || cmd->rows != cmd->count * cmd->seg_rows || cmd->rows > step_cap_ ||
-          !cmd->slots || !cmd->tokens)
-        throw std::invalid_argument("deepseek41 PP2 2-phase Stage0Start invalid shape");
-      for (int i = 0; i < cmd->rows; ++i)
-        if (cmd->tokens[i] < 0 || cmd->tokens[i] >= cfg_.vocab)
-          throw std::invalid_argument("deepseek41 PP2 token outside the vocabulary");
+      if (cmd->window) {
+        check_window(*cmd->window);
+      } else {
+        if (cmd->count < 1 || cmd->seg_rows < 1 || cmd->rows != cmd->count * cmd->seg_rows || cmd->rows > step_cap_ ||
+            !cmd->slots || !cmd->tokens)
+          throw std::invalid_argument("deepseek41 PP2 2-phase Stage0Start invalid shape");
+        for (int i = 0; i < cmd->rows; ++i)
+          if (cmd->tokens[i] < 0 || cmd->tokens[i] >= cfg_.vocab)
+            throw std::invalid_argument("deepseek41 PP2 token outside the vocabulary");
+      }
       pp_->carry.clear_prediction();
       pp_->preview = {};
       link.wait_host_lane(ln);
@@ -947,32 +956,42 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
       head_->lane = saved_lane;
       auto &st = link.tp_stage;
       st.lane = ln;
-      st.seg_rows = cmd->seg_rows;
-      st.rows = cmd->rows;
       st.deferred_copy = false;
       st.recorded = false;
-      st.slots.assign(cmd->slots, cmd->slots + cmd->count);
-      st.tokens.assign(cmd->tokens, cmd->tokens + cmd->rows);
+      st.segs.clear();
+      if (cmd->window) {
+        st.window = *cmd->window;
+        st.rows = st.window.bucket_rows;
+        st.segs = st.window.segments;
+      } else {
+        st.window = {};
+        st.seg_rows = cmd->seg_rows;
+        st.rows = cmd->rows;
+        st.slots.assign(cmd->slots, cmd->slots + cmd->count);
+        st.tokens.assign(cmd->tokens, cmd->tokens + cmd->rows);
+        for (int i = 0; i < cmd->count; ++i) {
+          const int s = cmd->slots[i];
+          if (s < 0 || s >= slots_) throw std::invalid_argument("deepseek41 PP2 2-phase slot out of range");
+          st.segs.push_back({s, i, i * st.seg_rows, st.seg_rows, pos_[s]});
+        }
+      }
       st.dst_lane = dst_lane;
       st.kv_pages.entries.clear();
-      for (int s : st.slots) {
-        if (s < 0 || s >= slots_) throw std::invalid_argument("deepseek41 PP2 2-phase slot out of range");
-        if (input.pos_[s] != pos_[s]) throw std::logic_error("deepseek41 PP2 2-phase stage position mismatch");
-      }
+      for (const auto &seg : st.segs)
+        if (input.pos_[seg.slot] != pos_[seg.slot]) throw std::logic_error("deepseek41 PP2 2-phase stage position mismatch");
       if (has_cross) {
-        for (int s : st.slots) {
-          input.kv_tier_prepare_write(s, input.pos_[s], st.seg_rows);
-          kv_tier_prepare_write(s, pos_[s], st.seg_rows);
+        for (const auto &seg : st.segs) {
+          input.kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
+          kv_tier_prepare_write(seg.slot, seg.pos0, seg.rows);
         }
         for (const int l : link.cross.kv_sources) {
           const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
           const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
           if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
             throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
-          for (int s : st.slots) {
-            st.kv_pages.add_range(src_kv0, input.prefix_page_row(l, s), input.kv_tier_.get(),
-                                  dst_kv0, prefix_page_row(l, s), kv_tier_.get(), l, s, input.pos_[s], st.seg_rows);
-          }
+          for (const auto &seg : st.segs)
+            st.kv_pages.add_range(src_kv0, input.prefix_page_row(l, seg.slot), input.kv_tier_.get(),
+                                  dst_kv0, prefix_page_row(l, seg.slot), kv_tier_.get(), l, seg.slot, seg.pos0, seg.rows);
         }
       }
       const bool defer_copy = cmd->defer_dst0_copy && (ln == 0);
@@ -988,7 +1007,8 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
         bind_src_sel_fn(enc, lk, ln);
         enc->in_prompt_ = false;
         enc->recorded_ = false;
-        enc->run_step(st_ref.tokens.data(), st_ref.rows, st_ref.slots.data(), st_ref.seg_rows);
+        if (!st_ref.window.empty()) enc->run_window(st_ref.window, true);
+        else enc->run_step(st_ref.tokens.data(), st_ref.rows, st_ref.slots.data(), st_ref.seg_rows);
         st_ref.recorded = enc->recorded_;
         if (defer_copy) {
           st_ref.deferred_copy = true;
@@ -1008,14 +1028,16 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
 
     if (cmd->op == pp2::TwoPhaseOp::Stage1Finish) {
       const int ln = cmd->lane & 1;
-      if (cmd->count < 1 || cmd->seg_rows < 1 || cmd->rows != cmd->count * cmd->seg_rows || cmd->rows > step_cap_ ||
-          !cmd->slots || !cmd->tokens)
+      if (cmd->window) check_window(*cmd->window);
+      else if (cmd->count < 1 || cmd->seg_rows < 1 || cmd->rows != cmd->count * cmd->seg_rows || cmd->rows > step_cap_ ||
+               !cmd->slots || !cmd->tokens)
         throw std::invalid_argument("deepseek41 PP2 2-phase Stage1Finish invalid shape");
       pp_->prefix.clear();
       head_->lane = ln;
       pp_->handoff[ln].consume();
       bind_dst_sel(ln);
-      run_step(cmd->tokens, cmd->rows, cmd->slots, cmd->seg_rows, true);
+      if (cmd->window) run_window(*cmd->window, true);
+      else run_step(cmd->tokens, cmd->rows, cmd->slots, cmd->seg_rows, true);
       return;
     }
 

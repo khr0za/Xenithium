@@ -1576,6 +1576,24 @@ void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
   std::puts("P16-B cold PP2 grouped prefill (microbatch, step_cap align, S1 budget, S0 serve_group disarm) PASS");
 }
 
+// The rows of a PP2 half: by the drafts' worth, always the full budget, within each stream's room.
+void p24_pp2_share_rows() {
+  namespace core = xenithium::core;
+  using V = std::vector<int>;
+  const std::vector<double> good{0.95, 0.9, 0.85, 0.8, 0.75}, mid{0.7, 0.5, 0.3, 0.2, 0.1}, bad{0.15, 0.05, 0.01, 0.0, 0.0};
+  const V room(8, 6);
+  auto s = core::pp2_share_rows({good, bad, good, bad, mid, mid, mid, mid}, room, 32);
+  check(s.valid == V{6, 1, 6, 1, 5, 5, 4, 4} && s.rows == s.valid, "P24 rows go to the drafts of most worth");
+  s = core::pp2_share_rows(std::vector<std::vector<double>>(8, mid), room, 32);
+  check(s.rows == V(8, 4), "P24 equal streams get equal rows");
+  s = core::pp2_share_rows({good, {}, {}, {}}, V(4, 6), 16);
+  check(s.valid == V{6, 1, 1, 1} && s.rows == V{6, 6, 3, 1}, "P24 missing drafts leave padding, not a smaller step");
+  s = core::pp2_share_rows({good, good, mid, mid}, V{2, 6, 6, 6}, 16);
+  check(s.valid == V{2, 6, 4, 4} && s.rows == s.valid, "P24 a stream near its limit gives its rows away");
+  check(core::pp2_share_rows({good, good}, V{2, 2}, 8).rows.empty(), "P24 no share without room for the budget");
+  check(core::pp2_share_rows({good, good}, V{6, 6}, 1).rows.empty(), "P24 no share below one row a stream");
+}
+
 void p17b_pp2_two_mb_and_device_flag_handoff() {
   namespace core = xenithium::core;
 
@@ -2341,5 +2359,6 @@ int main() {
   p15b_pp2_b1_pearl_overlap();
   p16b_cold_pp2_grouped_prefill(cfg);
   p17b_pp2_two_mb_and_device_flag_handoff();
+  p24_pp2_share_rows();
   p18a_spec_pp2_multi_root_forest();
 }

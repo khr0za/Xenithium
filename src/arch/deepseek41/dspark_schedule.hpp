@@ -1887,7 +1887,7 @@ class DSparkSchedule {
     sync_slot_sample_params(slot);
     verified_.clear();
     last_windows_.clear();
-    window_mode_ = false;
+    window_mode_ = pp2_window_ = false;
   }
   void prompt(int slot, const int32_t *tokens, int n) {
     last_ = slot;
@@ -1934,7 +1934,7 @@ class DSparkSchedule {
     verified_.clear();
     last_windows_.clear();
     tokens_.clear();
-    window_mode_ = false;
+    window_mode_ = pp2_window_ = false;
     uint64_t seen = 0;
     std::vector<uint8_t> seen_wide;
     if (slots_.size() > 64) seen_wide.assign(slots_.size(), 0);
@@ -2046,10 +2046,23 @@ class DSparkSchedule {
     maybe_launch_async_predraft(host);
   }
 
-  // Deterministic 2-microbatch PP2 Stage 0 start (uniform width per microbatch, zero verified_ mutation).
+  // Deterministic 2-microbatch PP2 Stage 0 start (zero verified_ mutation).
+  // width 0: a window step, where each segment runs its own rows. Else all segments are padded to `width` rows.
   void pp2_stage0_verify_start(int lane, const std::vector<SpecSeg> &segs, int width, bool async,
                                bool defer_dst0_copy) {
-    if (segs.empty() || width < 1) throw std::invalid_argument("DSpark PP2 2-phase empty verify batch");
+    if (segs.empty() || width < 0) throw std::invalid_argument("DSpark PP2 2-phase empty verify batch");
+    if (width == 0) {
+      const BatchWindow win = pp2_window(segs);
+      pp2::TwoPhaseCmd cmd{};
+      cmd.op = pp2::TwoPhaseOp::Stage0Start;
+      cmd.lane = lane & 1;
+      cmd.window = &win;
+      cmd.async = async;
+      cmd.defer_dst0_copy = defer_dst0_copy;
+      if (!pp2::dispatch_two_phase(m_, cmd))
+        throw std::logic_error("DSpark PP2 2-phase Stage0Start unhandled by model");
+      return;
+    }
     const int n = static_cast<int>(segs.size()) * width;
     if (n > m_.step_rows_cap()) throw std::invalid_argument("DSpark PP2 2-phase verify exceeds step_rows_cap");
     std::vector<int> slots;
@@ -2081,29 +2094,32 @@ class DSparkSchedule {
 
   // Deterministic 2-microbatch PP2 Stage 1 finish (populates verified_ & picks_ for picks/logits/accept).
   void pp2_stage1_verify_finish(int lane, const std::vector<SpecSeg> &segs, int width) {
-    if (segs.empty() || width < 1) throw std::invalid_argument("DSpark PP2 2-phase empty verify batch");
+    if (segs.empty() || width < 0) throw std::invalid_argument("DSpark PP2 2-phase empty verify batch");
     drain_async_predraft();
-    const int n = static_cast<int>(segs.size()) * width;
+    BatchWindow win;
+    if (width == 0) win = pp2_window(segs);
+    const int n = width == 0 ? win.bucket_rows : static_cast<int>(segs.size()) * width;
     if (n > m_.step_rows_cap()) throw std::invalid_argument("DSpark PP2 2-phase verify exceeds step_rows_cap");
     verified_.clear();
     last_windows_.clear();
     tokens_.clear();
     picks_.clear();
     logits_.clear();
-    window_mode_ = false;
+    window_mode_ = pp2_window_ = width == 0;
     single_ = true;
     std::vector<int> slots;
     std::vector<int32_t> input;
     slots.reserve(segs.size());
     input.reserve(static_cast<size_t>(n));
     for (const auto &s : segs) {
-      if (s.slot < 0 || s.slot >= int(slots_.size()) || !s.tokens || s.rows < 1 || s.rows > width)
+      const int w = width == 0 ? s.rows : width;
+      if (s.slot < 0 || s.slot >= int(slots_.size()) || !s.tokens || s.rows < 1 || s.rows > w)
         throw std::invalid_argument("DSpark PP2 2-phase invalid verify segment");
-      verified_.push_back({s.slot, int(tokens_.size()), s.rows, width, -1, -1, false, {}, m_.position(s.slot)});
+      verified_.push_back({s.slot, int(tokens_.size()), s.rows, w, -1, -1, false, {}, m_.position(s.slot)});
       tokens_.insert(tokens_.end(), s.tokens, s.tokens + s.rows);
       slots.push_back(s.slot);
       input.insert(input.end(), s.tokens, s.tokens + s.rows);
-      input.insert(input.end(), width - s.rows, s.tokens[0]);
+      input.insert(input.end(), w - s.rows, s.tokens[0]);
     }
     pp2::TwoPhaseCmd cmd{};
     cmd.op = pp2::TwoPhaseOp::Stage1Finish;
@@ -2113,16 +2129,17 @@ class DSparkSchedule {
     cmd.tokens = input.data();
     cmd.seg_rows = width;
     cmd.rows = n;
+    if (width == 0) cmd.window = &win;
     const auto t0 = std::chrono::steady_clock::now();
     if (!pp2::dispatch_two_phase(m_, cmd))
       throw std::logic_error("DSpark PP2 2-phase Stage1Finish unhandled by model");
     observe_step_time(n, t0);
     picks_.resize(tokens_.size());
     const auto ids = m_.tokens(n);
-    for (size_t i = 0; i < verified_.size(); ++i) {
-      const auto &s = verified_[i];
-      const size_t start = i * static_cast<size_t>(width);
+    size_t start = 0;
+    for (const auto &s : verified_) {
       std::copy_n(ids.data() + start, s.rows, picks_.data() + s.offset);
+      start += static_cast<size_t>(s.width);
     }
   }
 
@@ -2392,7 +2409,8 @@ class DSparkSchedule {
           return result;
         }
       }
-      const int max_d = draft_cap(int(slots.size()));
+      // After a PP2 window step the engine shares its rows by the drafts' confidence, so an explicit depth does not cap them.
+      const int max_d = pp2_window_ ? window_depth(int(slots.size())) : draft_cap(int(slots.size()));
       count = std::min(count, max_d);
       if (count <= 0) {
         drain_async_predraft();
@@ -2440,6 +2458,14 @@ class DSparkSchedule {
   int draft_cap(int sequences) const {
     return kVerifyWindow && sequences > 1 && varlen_het() && opt_.depths.empty() ? window_depth(sequences)
                                                                                  : depth(sequences);
+  }
+
+  // The one window of a PP2 half: each segment at its own rows, no masked tail (the engine pads a segment instead).
+  BatchWindow pp2_window(const std::vector<SpecSeg> &segs) const {
+    auto w = pack_batch_windows(segs, [this](int sl) { return m_.position(sl); }, int(slots_.size()), m_.capacity(),
+                                m_.step_rows_cap(), false);
+    if (w.size() != 1) throw std::invalid_argument("DSpark PP2 2-phase verify exceeds step_rows_cap");
+    return std::move(w.front());
   }
 
   int adaptive_beam_depth(const Slot &s) const {
@@ -2988,6 +3014,7 @@ class DSparkSchedule {
   std::vector<float> logits_;
   bool single_ = false;
   bool window_mode_ = false;
+  bool pp2_window_ = false;  // the last verify was a PP2 window step
   double draft_ms_est_ = 0.0;
   int draft_ms_obs_ = 0;
   NativeTreeMask last_tree_mask_{};

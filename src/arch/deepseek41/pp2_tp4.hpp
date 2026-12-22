@@ -22,6 +22,7 @@
 namespace xenithium::arch::deepseek41 {
 
 class Model;
+struct BatchWindow;  // dspark_schedule.hpp
 
 namespace pp2 {
 
@@ -85,6 +86,9 @@ struct TwoPhaseCmd {
   double stage0_ms = 0;  // Query: TwoPhaseStage::ms
   int split = 0;         // Query: the active split layer
   int prompt_rows = 0;   // Query: the most tokens of one PromptMany prompt (one chunk), 0 = no PromptMany
+  // Stage0Start, Stage1Finish: segments of unequal rows, in place of slots, count, tokens, seg_rows and rows.
+  // Stage 0 copies it.
+  const BatchWindow *window = nullptr;
   std::span<const PromptSeg> prompts;    // PromptMany: different slots
   std::function<void(int, int)> prompt;  // PromptMany: (i, rows) after prompts[i], its last token in head row rows - 1
 };

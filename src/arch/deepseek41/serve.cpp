@@ -489,6 +489,8 @@ class Backend final : public serve::Backend {
   // The same for PP2 x TP4, where the engine verifies two halves of the streams, one per lane, with two-phase commands.
   // This sends the same commands (verify_batch puts the logits of lane 0 elsewhere, so the engine would record its graphs
   // again). Slot 0 is in both halves: a half of empty slots only would get the smallest CSA bound.
+  // With unequal_classes() the engine verifies two or more streams in a window step, whose graph depends on the row count
+  // and not on each stream's share of it.
   int prewarm_pp2_graphs(Model &m, const std::vector<int32_t> &unit, bool kv_shared, double budget_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     const int half = core::pp2_two_mb_first_half(m.slots());
@@ -516,6 +518,13 @@ class Backend final : public serve::Backend {
         cmd.tokens = toks.data();
         cmd.seg_rows = w;
         cmd.rows = n * w;
+        std::vector<BatchWindow> wins;
+        if (n > 1 && w > 1 && adapter_->unequal_classes()) {
+          std::vector<core::StepModel::SpecSeg> segs;
+          for (int s = 0; s < n; ++s) segs.push_back({s, toks.data() + s * w, w});
+          wins = pack_batch_windows(segs, [&](int s) { return m.position(s); }, m.slots(), m.capacity(), n * w, false);
+          cmd.window = &wins.front();
+        }
         m.begin_verify();
         for (const auto op : {pp2::TwoPhaseOp::Stage0Start, pp2::TwoPhaseOp::Stage1Finish}) {
           cmd.op = op;

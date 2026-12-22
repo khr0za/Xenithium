@@ -308,6 +308,7 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
     if (!pp2::dispatch_two_phase(m_, cmd))
       throw std::logic_error("deepseek41 adapter: PP2 2-phase Stage0Start unhandled");
   }
+  // width 0 (here and in pp2_stage1_verify_finish): each segment runs its own rows (unequal_classes()).
   void pp2_stage0_verify_start(int lane, const std::vector<SpecSeg> &segs, int width,
                                bool async, bool defer_dst0_copy) override {
     if (!pp2_2mb_) throw std::logic_error("deepseek41 adapter: PP2 2-phase decode is not enabled");
