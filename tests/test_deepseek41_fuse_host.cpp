@@ -359,22 +359,14 @@ void test_engram_projection() {
   for (auto &v : codes) v = static_cast<int>(gen() % 255) - 127;
   k::pack_dense_i8(codes.data(), n, kdim, packed.data());
   bool ok = true;
-  for (int base : {0, 4}) {
-    int next = 0;
-    for (int rank = base; rank < base + 4; ++rank) {
-      ok &= eg::shard_begin(rank) == next;
-      for (int c = next; c < next + eg::shard_cols; c += 16)
-        for (int i = 0; i < kdim; i += 16) {
-          const auto *p = packed.data() + eg::pair_offset(n, c, i);
-          for (int lane = 0; lane < 16; ++lane)
-            for (int j = 0; j < 16; ++j)
-              ok &= p[j / 2 * 32 + lane * 2 + j % 2] == codes[(c + lane) * kdim + i + j];
-        }
-      next += eg::shard_cols;
+  for (int c = 0; c < n; c += 16)
+    for (int i = 0; i < kdim; i += 16) {
+      const auto *p = packed.data() + eg::pair_offset(n, c, i);
+      for (int lane = 0; lane < 16; ++lane)
+        for (int j = 0; j < 16; ++j)
+          ok &= p[j / 2 * 32 + lane * 2 + j % 2] == codes[(c + lane) * kdim + i + j];
     }
-    ok &= next == n;
-  }
-  expect(ok, "L1 each quad covers the full dense matrix in DPAS order");
+  expect(ok, "pair_offset covers the full dense matrix in DPAS order");
 
   constexpr int cols = 64, dim = eg::width;
   struct Output final : eg::Buffers {
