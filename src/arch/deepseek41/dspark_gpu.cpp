@@ -849,10 +849,11 @@ struct DSparkGpu::Card {
 
   // A TP4 launch asks for bf16 partials in its sums. The verifier decides every token, so a draft needs no fp32
   // operands, and the link between two cards (about 7 GB/s) is most of a sum's time. Only the copy-engine sums take
-  // them (hop3::kQuadCeMinRows rows and more): fewer rows keep the fp32 shader sum.
+  // them (hop3::kQuadCeMinRows rows and more): fewer rows keep the fp32 shader sum. So do the commits of a new prompt
+  // above 64 rows.
   static k::PairWire draft_wire(const k::PairWire &wire, int rows) {
     k::PairWire w = wire;
-    w.bf16 = wire.bf16 && rows >= 12;
+    w.bf16 = wire.bf16 && rows >= 12 && rows <= 64;
     return w;
   }
 
