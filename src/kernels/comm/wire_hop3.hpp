@@ -59,7 +59,7 @@ inline constexpr size_t kSlice3DoneOff = 44;
 inline constexpr size_t kWideArriveOff = 60;
 inline constexpr size_t kWideDepartOff = 61;
 inline constexpr size_t kCopyDoneOff = 62;
-inline constexpr int kWideRsMaxTokens = 32;  // kDecodeRows in moe.cpp follows it. The kernels here hold 64 rows.
+inline constexpr int kWideRsMaxTokens = 64;  // kDecodeRows in moe.cpp follows it. The kernels here hold 64 rows.
 // INT8 hop 3 above this many rows uses the launches from before 85106e70. With the two kernels of that commit,
 // xenithium-test-wire lost all eight cards at 9 INT8 rows. The faulting instruction is not known.
 inline constexpr int kI8FusedMaxTokens = 8;

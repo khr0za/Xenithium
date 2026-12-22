@@ -549,8 +549,8 @@ and the server stops the model.
 
 - `XEN_STEP_WAIT_MS`: The bound of each GPU-side wait in a decode, verify or draft step, in ms (1..10000), counted in
   ticks at 1.2 GHz (so at a 2.8 GHz GT clock the wait ends after about 0.43 of it). Empty: qwen38, qwen35, flint and
-  llama wait 1000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz, which stays below the driver's 640 ms
-  preemption timeout on a slow card. Output: the same.
+  llama wait 1000 ms at 2.8 GHz; glm53 and non-TP8 deepseek41 wait 500 ms at 1.2 GHz, which stays below the driver's
+  640 ms preemption timeout on a slow card; deepseek41 TP8 waits 5000 ms at 1.2 GHz. Output: the same.
 - `XEN_PROMPT_WAIT_MS`: The bound of each GPU-side wait in a prompt call, in ms (1..10000), counted the same way: the
   partner card can lag by a layer of a long call. Empty: qwen38, qwen35, flint and llama wait 4000 ms at 2.8 GHz; glm53
   and deepseek41 wait 500 ms at 1.2 GHz. Output: the same.
@@ -707,7 +707,7 @@ Read by the server itself like the switches above. Leave them unset in productio
 | `XEN_QSA_SCORE_Q` | qwen38 prompt QSA score: a work-group scores 4 consecutive 4-row groups from one K load.<br><br>`empty`  on (the default)<br>`0`  one group a work-group<br><br>Output: identical (the same DPAS sequence). |
 | `XEN_QSA_SEL_BATCH` | qwen38 prompt QSA score + select: as many 64-row batches a launch as the score buffer holds at the call's stride.<br><br>`empty`  on (the default)<br>`0`  64 rows a launch<br><br>Output: identical. |
 | `XEN_MOE_COMBINE_CI` | The one-card MoE prompt combine: 64-column chunks per work item (1, 2, 4 or 8).<br><br>`empty`  4 (the default)<br><br>Output: identical. |
-| `XEN_STEP_WAIT_MS` | Every model: the bound of each GPU-side wait in a decode, verify or draft step, in ms (1 to 10000), counted in ticks at 1.2 GHz. A wait that runs into its bound stops the model.<br><br>`empty`  qwen38, qwen35, flint and llama wait 1000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz<br><br>Output: the same. |
+| `XEN_STEP_WAIT_MS` | Every model: the bound of each GPU-side wait in a decode, verify or draft step, in ms (1 to 10000), counted in ticks at 1.2 GHz. A wait that runs into its bound stops the model.<br><br>`empty`  qwen38, qwen35, flint and llama wait 1000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz (deepseek41 TP8 waits 5000 ms)<br><br>Output: the same. |
 | `XEN_PROMPT_WAIT_MS` | Every model: the bound of each GPU-side wait in a prompt call, in ms (1 to 10000), counted in ticks at 1.2 GHz. The partner card can lag by a layer of a long call.<br><br>`empty`  qwen38, qwen35, flint and llama wait 4000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz<br><br>Output: the same. |
 | `XEN_STORE_COPY_WAIT_MS` | GLM-5.3-Flash and DeepSeek-V4.1-Flash: how long the IQ expert store waits for one copy to a card before it stops with an error, in ms. Empty: 10000. At most 600000. |
 | `XEN_PROFILE_STEP` | GLM-5.3-Flash diagnostic: the GPU time of each part of the generation step, per card. One generation step in 32 (or in the number given, 2 or more) runs as single kernel launches with a barrier after each part, not as a recorded graph. For each 16 such steps the log gets one line per card (KDA and MLA attention, experts on the GPU, experts on the CPU, the wait for the CPU results, the sums between the cards) and one for the host (the slowest card, the expert exchange, and with `XEN_MTP_PROFILE=1` the draft pass and the KDA recovery). Empty or 0: off.<br><br>Takes: - decode speed: a profiled step is slower than the others, and every queue collects timestamps. Never use it to measure speed. |

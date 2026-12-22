@@ -286,7 +286,7 @@ constexpr Setting kEntries[] = {
      .brief = "Every model: the bound of each GPU-side wait in a decode, verify or draft step, in ms (1 to 10000), counted in ticks at 1.2 GHz. A wait "
          "that runs into its bound stops the model.\n"
          "\n"
-         "`empty`  qwen38, qwen35, flint and llama wait 1000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz\n"
+         "`empty`  qwen38, qwen35, flint and llama wait 1000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz (deepseek41 TP8 waits 5000 ms)\n"
          "\n"
          "Output: the same."},
     {.key = "XEN_PROMPT_WAIT_MS", .label = "GPU wait bound in a prompt call", .group = Group::diagnostics, .kind = Kind::integer,
