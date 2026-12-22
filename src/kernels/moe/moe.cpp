@@ -4283,7 +4283,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                 const int gu_col = PAIRED ? tg * 32 + slot / 10 % 2 * 16 : tg * 16;
                 const auto wp = iqk::iq_tile<DEC>(blob, gu_col, a.row_bytes, s_idx * NB, a.packed);
                 simd<float, MR * 16> sums;
-                if constexpr (sparse && MR <= 2) {
+                if constexpr (FUSE_SWIGLU && MR <= iqk::kDotGateRows<DEC>) {
                   static_assert(NB == 2);
                   sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
                 } else {

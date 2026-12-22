@@ -1007,10 +1007,11 @@ std::vector<uint8_t> tp8_blob(const k::IqBlobLayout &l, std::mt19937 &rng) {
   return out;
 }
 
-// The decode of a pass of mr rows, as the grouped kernels choose it at 9 to 64 rows (moe.cpp: sparse, iq_decode_width_mr).
-std::string tp8_path(IqT t, int mr) {
+// The decode of a pass of mr rows, as the grouped kernels choose it at 9 to 64 rows (moe.cpp: sparse, iqk::kDotGateRows).
+std::string tp8_path(IqT t, int mr, bool gate) {
   const bool live = t == IqT::iq3_xxs || t == IqT::iq3_s || t == IqT::q3_k || t == IqT::mxfp4;
-  return std::string(mr == 1 || (mr == 2 && live) ? "dp4a" : "dpas") + "x" + std::to_string(mr);
+  const int dot = gate ? (live || t == IqT::iq2_xs || t == IqT::iq2_s ? 4 : 1) : live ? 2 : 1;
+  return std::string(mr <= dot ? "dp4a" : "dpas") + "x" + std::to_string(mr);
 }
 
 int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
@@ -1259,8 +1260,8 @@ int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
       const auto part = split(run_list(i), b.c.rows, 3);
       const double ms = part[0] + part[1] + part[2];
       std::printf("    %d rows (R %d, U %3d)  L%02d  %-7s / %-5s  gate_up_ms %6.2f %s  down_ms %6.2f %s  route_ms %5.2f  %6.2f us/pass\n", b.mr,
-                  b.c.rows, b.c.uniq, first[i], type_name(runs[i].gu), type_name(runs[i].dn), part[1], tp8_path(runs[i].gu, b.mr).c_str(), part[2],
-                  tp8_path(runs[i].dn, b.mr).c_str(), part[0], (ms - fixed[b.c.rows]) * 1e3 / 40 / b.c.uniq);
+                  b.c.rows, b.c.uniq, first[i], type_name(runs[i].gu), type_name(runs[i].dn), part[1], tp8_path(runs[i].gu, b.mr, true).c_str(), part[2],
+                  tp8_path(runs[i].dn, b.mr, false).c_str(), part[0], (ms - fixed[b.c.rows]) * 1e3 / 40 / b.c.uniq);
     }
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
