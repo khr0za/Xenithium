@@ -1,8 +1,8 @@
 # 8x Intel Arc Pro B70 + Dual AMD EPYC 7R13 LLM Inference Engineering Playbook
 
 **Platform:** `8x Intel Arc Pro B70` (`BMG-G31`) + Dual `AMD EPYC 7R13` + `ASRock Rack ROME2D32GM-2T` + `1.0 TiB` DDR4-2933
-**Repository:** `khr0za/Xenithium` (`origin/v6-pass1` through `origin/v6-pass23-*`, anchored on `origin/v6-pass22-unified` `529753fe` and `origin/v6-pass23-diag` `e459a226`)
-**Snapshot date:** Dec 22, 2026, 2:46 AM EST (`2026-12-22T07:46:00Z`)
+**Repository:** `khr0za/Xenithium` (`origin/v6-pass1` through `origin/v6-pass28-*`). The newest tested build is `6500f3eb` (Wave 8). Sections that name `529753fe` or `e459a226` describe the state before Wave 2c
+**Snapshot date:** Dec 22, 2026, 3:45 PM EST (`2026-12-22T20:45:00Z`). `asrock-gpu` (`core5`) is offline since 2:23:50 PM EST, so the Q4 part of Wave 8 is pending
 **Audience:** Any human or agent building or optimizing an LLM inference engine on this hardware stack, including `Qwen4-35B-A3B` and `Ember 1.1` / `Muse-Glimmer-1.5`
 
 **Measurement tags used across this document:**
@@ -31,6 +31,7 @@ Use this page as the hard floor before designing any kernel, parallelism layout,
 | PCIe links | `8` bifurcated `x8x8` root ports via `SXTAIGOOD` MCIO risers (`ACS` off, `iommu=pt`) | All `8` upstream switch ports (`8086:e2ff`) train at PCIe Gen4 `16.0 GT/s x8` | `seen` |
 | PCIe P2P BW | `56/56` direct L0 P2P pairs active | Pairwise L0 P2P `14.06–14.30 GB/s` (`S0->S0`, `S1->S1`, `S0->S1`), `9.86–10.22 GB/s` (`S1->S0`). `4`-card RingRS `7.5 GB/s` (`7.7–7.8 GB/s` RingAR). `8`-card RingAR `7.2 GB/s` | `seen` |
 | Shader P2P BW | Intra-socket ESIMD `kUc` BAR writes (`card ^ 1`, `card ^ 2`) | `6.10–7.02 GB/s/card` (`6.55 GB/s` fast vs `4.28 GB/s` slow bimodal state, `3.85` vs `5.80 us/tok`) | `seen` |
+| CPU-to-CPU link (xGMI) | HSMP message `0x0C` sets the link width | Hop 3 of the `8`-card ring: `2.14 us/tok` before the x16 lock, `0.34 us/tok` after it. See 4.3 | `seen` |
 | Host H2D / D2H | `8x B70` PCIe 4.0 x8 | Pinned single-GPU H2D `14.37–14.44 GB/s`, D2H `7.35–8.09 GB/s` (`node0`) vs `2.10–2.30 GB/s` (`node1`). Aggregate pageable H2D `115.15 GB/s`, D2H `55.90 GB/s` | `seen` |
 | Wall power | Two `1300 W` ATX Titanium PSUs on one `15 A / 1,800 W` wall circuit | Persistent `8x 150 W` PL1 / `165 W` PL2 GPU + `2x 200 W` CPU caps. Live serving `1,191–1,480 W` GPU+CPU DC (`~1,400–1,650 W` AC `modeled`). Full synthetic stress `1,612.7 W` DC (`~1,945–2,050 W` AC `modeled`) | `seen` / `modeled` |
 | Toolchain | Ubuntu `26.04.1 LTS`, kernel `7.0.0-48-generic`, `xe 1.1.0` | `icpx 2026.2.1-990`, `ocloc 26.44.40734.8`, `libze1 1.34.0`, GuC `70.58.0` | `seen` |
@@ -43,7 +44,7 @@ Use this page as the hard floor before designing any kernel, parallelism layout,
 4. **Keep every kernel outside `libxenithium_kernels_xl.so` at `<= 128` GRFs with `0` new IGC spills.** Never rely on `grf_size<256>` on ESIMD AOT because `ocloc` ignores it (`seen`). Always diff build spill logs and check `ldd` `.so` SHA-256 against `$BUILD/libxenithium_kernels_xl.so`.
 5. **Never split cooperative-barrier kernels into concurrent full-device sets without occupancy proof.** Splitting `33–64`-row `mHC` into two concurrent `32`-WG sets (`bde14cc7`) hung `4/4` `--mtp` startups with zero timeout (`dead end`).
 6. **Do not build two-queue compute-wire overlap on a shader ring.** Each B70 card exposes only `1` compute engine (`ccs0`, `seen`). Spinning wire kernels on `wire_q` starve `q` and hide `0%` of wire time (`hide = -0.001`, `seen`).
-7. **Pick parallelism geometry to match the workload and dual-socket topology.** Use `PP2 x TP4` (`split=22`) for `B=16` decode to cut `80` cross-socket hops to `1` (`506.8` vs `430.5 tok/s`, `+17.7%`, `seen`). Use `TP8` for `16K` cold prefill (`2,762` vs `1,889 tok/s`, `seen`). Keep TP groups power-of-two (`2`, `4`, `8`).
+7. **Pick parallelism geometry to match the workload and dual-socket topology.** Use `PP2 x TP4` (`split=21`) for `B=16` decode. It cuts `80` cross-socket hops to `1` (Wave 2c, d2: `532.0` against `452.1 tok/s`, `seen`). Use `TP8` for `16K` cold prefill (`5,313 tok/s`, Wave 7, `seen`). Keep TP groups power-of-two (`2`, `4`, `8`).
 8. **Enforce strict hardware quality gates before tuning speed.** `UD-IQ1_S` (`KLD 0.457`) degrades real coding accuracy (`dead end`). Ship `UD-IQ3_XXS` (`KLD 0.0625`, `100%` VRAM) for speed, `UD-Q4_K_XL` (`KLD 0.0090`) for `< 0.025` KLD quality, and `MXFP8` Engram (`0.0000` RMSE, `2x` NUMA DDR4, `seen`).
 9. **Measure `B=16` throughput with `windowed_steady_tok_s`, never `overlap_decode_tps`.** Staggered starts inflate `overlap_decode_tps` by up to `+42%` (`525.25` vs honest `209.7` / `369.13` on `771d5208`, `seen`). Always run `sync_b16_probe_v2.py` with `512`-token distinct prompts and `1 Hz` CPU+GPU watt logging.
 10. **Pin LLM workloads to dedicated CCDs and enforce power caps before every run.** Pin LLM jobs to CPUs `0-23,48-71,96-119,144-167` with `8x 150 W` GPU and `2x 200 W` CPU caps active. Wrap multi-card Level Zero commands in `timeout --foreground` (`seen`).
@@ -213,7 +214,7 @@ Any ESIMD file built inside `libxenithium_kernels_xl.so` (`-device bmg -options 
   - `ede20a9a` (`v6-pass9-wire-zero-spill`): Streamed `PairReduceI8K<1024>` in `G=32` strips (`~172 -> ~46` GRFs, `2,816 B -> 0 B`).
   - `fc34d103` (`v6-pass10-fix-wire-combine-spills`): Halved `combine_terms` `kBatch = COLS <= 64 ? 8 : 4` (cutting `pv[]` from `64` to `32` GRFs), clearing `56` spills (`48` `wire_hop3` + `8` `MoeCombineK`, server `353 -> 298`).
   - `d29016db` (`v6-pass12-fix-csa-rb2-spill`): Turned off `kv_hold` register retention on `RB=2`, removing the final `1,024 B` `DsPfCsaAttnOnlineK<2>` spill (`8/8` audit groups `0/0`, server `297`).
-- **Spill diff check (`seen`):** Log full `cmake --build` output to `build_<sha>.log` and compare unique `Spill memory used` lines against baseline. Checked baselines: `1,300` total lines (`297` server kernels) on `529753fe`. `706` lines on `xenithium-test-moe-iq-ds` across `deb9fad7`, `1ec32de7`, and `3148b7b9`. `85` kernels (`0` wire or mHC spills) on `xenithium-test-wire`.
+- **Spill diff check (`seen`):** Log full `cmake --build` output to `build_<sha>.log` and compare unique `Spill memory used` lines against baseline. Checked baselines: `1,300` total lines (`297` server kernels) on `529753fe`. `706` lines on `xenithium-test-moe-iq-ds` across `deb9fad7`, `1ec32de7`, and `3148b7b9`. `85` kernels (`0` wire or mHC spills) on `xenithium-test-wire`. Limits since Wave 4: `382` server kernels, `85` for the XL library and the wire test, `353` for `xenithium-test-moe-iq-ds`. `e5221ba6` gave `386` server kernels (`+4`), so Wave 6a rejected it (`seen`).
 - **The `ldd` `.so` match trap (`seen`):** `xenithium-server` links `$BUILD/libxenithium_kernels_xl.so` dynamically via rpath. Copying a sealed binary (for example `xenithium-server.v6p22-clean`) and then compiling another branch in `$BUILD` silently swaps the XL `.so` under the sealed binary! Always run this exact guard before benchmarking:
   ```bash
   LDD_SO_LINE="$(ldd "$SERVER" | grep "libxenithium_kernels_xl.so" || true)"
@@ -248,10 +249,11 @@ Any ESIMD file built inside `libxenithium_kernels_xl.so` (`-device bmg -options 
 | 12 | Set `XEN_STEP_WAIT_MS=5000` on TP8 (`8b58baad`/`d14deb37`) | Unset `500 ms` assumed `1.2 GHz` (`600M` ticks = only `214.3 ms` at `2.8 GHz`), causing false `wire error bits 1` during `1.3–1.57 s` first-use Layer 0 load. `5000 ms` gives `2,142.9 ms` at `2.8 GHz`. | `seen` |
 | 13 | Distinguish teardown noise from runtime GPU faults | `kill -KILL` of active queues triggers `xe_vm_close` `bcs`/`ccs` `FaultLevel: 4` `-ENOENT` (`-EINVAL` on older Turin) in dmesg. That is teardown noise, not a runtime fault. | `seen` |
 | 14 | Guard `xe` `dma-buf` host-RAM sink and NEO pool reuse | Multi-card IPC `dma-buf` exports can silently drain host GTT (`64.9 -> 0.2 GiB` in vLLM `#53822`). Use `EnableDeferBacking=0` or `ZE_AFFINITY_MASK`. NEO `UsmMemAllocPool` recycles `<= 1 MiB` IDs, so cache only `>= 16 MiB` `DenseStore` blocks (`ba5778e8`). | `seen` |
+| 15 | Compute mailbox slot numbers on the host | Do not divide by a run-time value in a wire kernel. On `3cdce511`, `8`-card `pair_reduce_mhc_post_pre` at `rows=9` lost the device, with page faults on all `8` cards (12:23 PM EST). The upper half of the fault address was wrong by `0x300`. `cb14847a` (slots from the host) and `24198a9c` (no division for the first token) removed the fault. The Wave 7 wire test passed `540/0`, with rows `9`, `52` and `64`. An IGC 64-bit error is the suspected cause, not a proven one. | `seen` |
 
 ### 3.5 Single Compute Engine (`ccs0`), `StepGraph` Pre-Warm, and `engram` `"slow gather"`
 
-- **Why two-queue compute-wire overlap failed (`40364063` -> `26490560` -> `4ffd561c`, `dead end`):** Each B70 card has only `1` compute engine (`ccs0`, `rt/card.hpp:12-14`, `seen`). On the shader ring, `wire_q` sends via EU stores and spins on mailbox flags on `ccs0`, starving `q`. `26490560` fixed a `[PFLAYER]` accounting bug that had falsely booked one wire half to MoE (`hide = 0.25–0.55`, `dead end`). Real `16K` data on `771d5208` fit `gpu = 40.6 ms + 1.00 * wire_busy` (`hide = -0.001` on `e25546f9`, `seen` — `0%` hidden). Unmerged commit `4ffd561c` (`kWireLeavesComputeEngine = false`) removes `wire_q` to avoid `20` vs `16` wire calls/layer and split `4,096`-row MoE passes.
+- **Why two-queue compute-wire overlap failed (`40364063` -> `26490560` -> `4ffd561c`, `dead end`):** Each B70 card has only `1` compute engine (`ccs0`, `rt/card.hpp:12-14`, `seen`). On the shader ring, `wire_q` sends via EU stores and spins on mailbox flags on `ccs0`, starving `q`. `26490560` fixed a `[PFLAYER]` accounting bug that had falsely booked one wire half to MoE (`hide = 0.25–0.55`, `dead end`). Real `16K` data on `771d5208` fit `gpu = 40.6 ms + 1.00 * wire_busy` (`hide = -0.001` on `e25546f9`, `seen` — `0%` hidden). `2825fa66` (merged, `kWireLeavesComputeEngine = false`) runs the TP8 prompt group on one queue per card. One queue is `3.2%` faster than two (Wave 3c, `seen`).
 - **`StepGraph` multi-bound capture and PP2 batched pre-warm (`1d1da7ef`, `seen`):** Disabling `StepGraph` (`XEN_STEP_GRAPHS=0`) slows `B=1` decode `15x` (`103.76 -> 6.91 tok/s`, `seen`). Before `1d1da7ef`, `serve.cpp:540` excluded `PP2` from batched pre-warm (`0 batched in 0 ms`), causing `39` (`d2`) and `22` (`d3`) mid-benchmark TP4 graph captures at CSA bound `4096`. `1d1da7ef` (`prewarm_pp2_graphs`, `kPp2BudgetMs=3000.0`) pre-warms `8..1` streams/half on both lanes at bound `4096` (`16 batched in 1,653 ms` on `529753fe`, `seen`), cutting post-serving captures from `39 -> 6–7` (`d2`) and `22 -> 4` (`d3`, `seen`/`modeled`).
 - **`engram` `"slow gather"` warm-up trap (`seen`):** `EngramTable::start()` records `t0_ns_` (`engram_table.cpp:1157`) before Layer 0 submission, and `finish()` measures `now_ns() - t0_ns_` (`engram_table.cpp:1200`) after Layer 0 submission ends. Logged `slow gather` lines (`93.4 ms`, `313.8 ms`, `1,399.1 ms`, `1,569.5 ms`, all `0 from the drive`) include first-use SYCL/L0 kernel load and `StepGraph` recording time, not DDR4 stall. Steady-state RAM gathers stay below the `20 ms` log threshold (`seen`).
 
@@ -294,25 +296,56 @@ Commit `0a1a2fde` (`v6-pass17-ce-wire-prefill`) added same-socket `bcs` copy-eng
 
 - **Safe wire architecture (`seen`):** Run intra-socket Hops 1–2 (`card ^ 1`, `card ^ 2`) via ESIMD shader ring (`~2–5 us/hop` decode, `~15–20 us` full TP4 barrier). Stage cross-socket Hop 3 (`card ^ 4`) via pinned host RAM `q.memcpy` (`~62–80 us/hop`). `16K` prefill sends `25,600 B/tok` = `19.1 GB/card` (`15,360 B` FP32 RS + `7,680 B` BF16 AG + `2,560 B` Hop 3, `modeled`). On `529753fe`, wire took `4,308 ms` (`5.77 us/tok`, `73.8%` of `16K` wall time, `seen`).
 - **PCIe 4.0 x8 floor vs `4`-card active contention (`seen` / `modeled`):** Single-pair `14.3 GB/s` gives a `1,337 ms` (`1.79 us/tok`) link floor. Under `4`-card active load, bandwidth drops to `7.4–7.9 GB/s` (`~3.1 us/tok` = `2,290 ms` floor for Hop 1 + AG).
-- **The `2-Speed` (`3.85` vs `5.80 us/tok`) discovery (`seen`):** Across all `4` saved `16K` profiles and `stress_a027eea6.txt`, identical shader-ring kernels flip between two speeds. The fast state runs at `~3.85 us/tok` for `~100 ms` across layers `0–3` and resets near layers `20–22` (plus `3.83 us/tok` on stress iter `13`). The slow state flips to `~5.80 us/tok` between layers `3` and `4`, adding `+1.95 us/tok` = **`+1,433 ms`** across `16K` prefill (`seen`/`modeled`). Hardware tests ruled out AMD Data Fabric scaling (`5.84–5.87 us/tok`), GPU clock/PL2 throttling (`2,753/2,800 MHz` mean, `1,800 MHz` ran `+1.04 s` slower), and host submit lead (`seen`). Unmerged diagnostic branch `517b0981` (`origin/v6-pass23-wire-hop-timer`) adds `[KPROF] [WIREHOP]` and `--shader-hop-profile` to split `hop1_rs`, `hop1_take`, `hop3_cross`, `add_ag_send`, `ag_take_mhc`, and `gap` across `mean`, `cards0-3`, `cards4-7`, and `least`.
-- **`csa_index_gather` two-queue barrier hazard (`model_group.cpp:3839-3844` on `529753fe` / `:3851-3856` on `e459a226`, `seen`):** Because `4ffd561c` (`kWireLeavesComputeEngine = false`) stays unmerged, `wire_q[c]` remains active for resident TP8 prompts `> 4,096` rows. `drain_index()` waits only on compute queue `q`, and `before_batch` calls `join_tail(l - 1)` only at row `4,096`. Thus half-0 `csa_index_gather_stage(q)` / `csa_index_gather(q)` P2P copies on `q` overlap the previous layer's `wire_tail` on `wire_q` (commit `a027eea6` warns that `--folded-ce-stress 8-2q` waits on `side[c]` first and does not cover this overlap). Required guard (or merge `4ffd561c` to remove `wire_q` entirely):
+- **The `2-Speed` (`3.85` vs `5.80 us/tok`) discovery (`seen`):** Across all `4` saved `16K` profiles and `stress_a027eea6.txt`, identical shader-ring kernels flip between two speeds. The fast state runs at `~3.85 us/tok` for `~100 ms` across layers `0–3` and resets near layers `20–22` (plus `3.83 us/tok` on stress iter `13`). The slow state flips to `~5.80 us/tok` between layers `3` and `4`, adding `+1.95 us/tok` = **`+1,433 ms`** across `16K` prefill (`seen`/`modeled`). GPU clocks and host submit lead are not the cause (`seen`). **The cause is the CPU-to-CPU link width, see the next item.** `517b0981` (merged) adds `[KPROF] [WIREHOP]` and `--shader-hop-profile` to split `hop1_rs`, `hop1_take`, `hop3_cross`, `add_ag_send`, `ag_take_mhc`, and `gap` across `mean`, `cards0-3`, `cards4-7`, and `least`.
+- **Fix for the `2-Speed`: lock the xGMI link at x16 (`seen`):** Hop 3 ran at about `0.3`, `0.55` or `2.15 us/tok`. All `8` cards changed speed together (`7213a0d7`). The steps agree with x16, x8 and x2 link widths.
+  - Send HSMP message `0x0C` with value `0x0202` to sockets `0` and `1` through `/dev/hsmp`. Value `0x0002` restores the automatic width.
+  - Result: `hop3_cross` `2.14 -> 0.34 us/tok`. Check the lock again after each reboot.
+  - `XEN_WIRE_XGMI_KEEPALIVE=1` (`ff876e27`, off by default) is the fallback for a host without this control.
+- **Hop 1 message form (`1b0ae503`, `seen`):** The `4` cards of a socket share less bandwidth than one pair gets. Packed `512 B` messages from `80` items are the best measured form.
+
+  | `4` cards send at the same time | GB/s per card | Time |
+  |---|---:|---:|
+  | Old form | `8.1` | — |
+  | Packed `512 B`, `80` items | `9.6–9.9` | `56 ms` |
+  | L1 streaming, `2,560` items | `11.3 / 11.0 / 6.4 / 6.4` | `83 ms` |
+
+  With L1 streaming, cards `0` and `1` finish at `47 ms`. Cards `2` and `3` need `52 ms` for their first quarter and `83 ms` in total. One pair alone gets `14.2 GB/s`, and cards `0` and `1` without the other two get `12.8` each. The suspected cause is a shared PCIe root that serves two cards first. Do not use L1 streaming for the ring.
+- **Ring time now (`seen`):** The median fell from `3.760` (Wave 6b) to `3.280 us/tok` (Wave 7), and the mean from `3.776` to `3.418`. The changes were `1b0ae503`, `cb14847a` and `24198a9c`.
+- **TP4 decode sums use the copy path (`59c1d1ad`, in `6500f3eb`, `seen`):** From `12` rows, the MoE sum leaves the mailbox kernel. No new GPU kernel was necessary. The values are bench medians.
+
+  | Rows | Mailbox kernel | Copy path | Commit |
+  |---:|---:|---:|---|
+  | `4` | `111.4 us` | `32.0 us` | `c3b86889` (`1–11` rows): bench of the path only. The commit is not compiled and not merged |
+  | `16` | `188.3 us` | `83.3 us` | `59c1d1ad` |
+  | `24` | `248.8 us` | `118.3 us` | `59c1d1ad` |
+  | `32` | `303.2 us` | `153.5 us` | `59c1d1ad` |
+
+  At `32` rows this is `2.69 ms` for the `18` sums of a stage (`modeled` from the bench).
+- **`csa_index_gather` two-queue barrier hazard (`model_group.cpp:3839-3844` on `529753fe` / `:3851-3856` on `e459a226`, `seen`):** On these two builds `wire_q[c]` is active for resident TP8 prompts `> 4,096` rows. `drain_index()` waits only on compute queue `q`, and `before_batch` calls `join_tail(l - 1)` only at row `4,096`. Thus half-0 `csa_index_gather_stage(q)` / `csa_index_gather(q)` P2P copies on `q` overlap the previous layer's `wire_tail` on `wire_q` (commit `a027eea6` warns that `--folded-ce-stress 8-2q` waits on `side[c]` first and does not cover this overlap). `2825fa66` removes the overlap in the default mode, and `6500f3eb` also has this guard (`model_group.cpp:3976`):
   ```cpp
   if (pipeline) q.ext_oneapi_submit_barrier({bstate->wire_q[c]->ext_oneapi_submit_barrier()});
   ```
 
 ### 4.4 Rule 4: Lossless `BF16` `1,024`-Dim Attention Gather Before `w.ob` (`b3960e13` + `8c35af26`)
 
-Today each card runs local `w.ob` (`1,024 -> 5,120`) and all-reduces `5,120` FP32 values (`25,600 B/tok`). Instead, scatter `1,024` `BF16` attention outputs to socket row owners **before** `w.ob` via safe shader stores (`b3960e13` + `8c35af26`, `modeled`):
+**Status: live since `fec594ec` (`seen`).** All `40` layers use it, for `605.3 MiB` per card. Before it, each card ran local `w.ob` (`1,024 -> 5,120`) and all-reduced `5,120` FP32 values (`25,600 B/tok`). Now the cards scatter `1,024` `BF16` attention outputs to socket row owners **before** `w.ob` (`b3960e13` + `8c35af26` + `b4860995`).
+
+| Wave 4, `8da1ece7`, `16K` cold | Gather off | Gather on |
+|---|---:|---:|
+| Prefill, two runs (`tok/s`) | `3,834.8 / 3,831.1` | `4,678.7 / 4,689.5` |
+
+The attention sum fell from `3.10` to `1.41 us/tok` (`seen`). Do not use two queues with the gather off: `fec594ec` hung `2` of `2` times, and the cause is not known. The estimates from before the test stay below for reference:
 
 - **Wire savings (`modeled`):** Hop 1 drops `10x` (`15,360 -> 1,536 B/tok`), cutting attention wire **`-54%`** (`25,600 -> 11,776 B/tok`). Total `16K` wire drops **`19.1 -> 14.0 GB/card`**, cutting PCIe x8 floor from `1,337 ms` to `976 ms` (all `40` layers) or `1,023 ms` (layers `0–19`).
 - **Why bit-exact (`seen` in code, `modeled` on GPU):** `w.ob` stores `int8` weights (`5.02 MiB/slice`). `b3960e13` (`CsaSet::copy_mate_ob`) copies `3` mates' slices via pinned host staging at load (`15.06 MiB/layer` = **`301.2 MiB/card`** for layers `0–19`, covering `87%` of `16K` row-layers, plus `4.5 MiB` scratch). W8A8 `pf_dense` computes per-`(row, 128-col)` scales and exact `int32` sums independently per row, so `4` quarter-row calls stay bit-exact. `8c35af26` (`socket_row_scatter` + `pair_reduce_row_owner`) adds `(own + own^1) + (own^2 + own^3)` in exact `take_stripe` FP32 order, rounds to BF16, and runs Hop 3 (`q.memcpy` BF16) + AG.
-- **VRAM fit matrix (`modeled`):** Fits `1`-slot (`860 MiB` spare) and `16`-slot bare (`686 MiB` spare). Does not fit `16`-slot + drafter (`280 MiB` spare) or `UD-Q4_K_XL` `4,096`-row group (`100–200 MiB` column-split fallback needed).
-- **Modeled `16K` prefill ceiling (with `1,533 ms` compute `seen`):** Baseline `529753fe` hit `2,780 tok/s` (`4,308 ms` wire, `seen`). Layers `0–19` reach `~3,360 tok/s` (`~3,300 ms`), all `40` layers reach `~3,470 tok/s` (`~3,150 ms`), and adding the `3.85 us/tok` fast ring reaches `~4,470 tok/s` (`~2,105 ms`, `modeled`).
+- **VRAM (`modeled` before the test):** The first estimate said that `16` slots with the drafter did not fit. Read the free VRAM in the server log before you add a buffer.
+- **First estimate against the result:** The estimate was `~3,470 tok/s` for all `40` layers and `~4,470` with the fast ring (`modeled`). Wave 4 gave `4,689.5` (`seen`).
 
 ### 4.5 Rule 5: Parallelism Geometry on Dual-Socket 8-GPU Hardware
 
-- **`PP2 x TP4` (`split=22`) beats `TP8` on `B=16` decode (`seen`):** `split=22` places layers `0–21` + Engram on Socket 0 (`28.69 GiB/card`). It puts layers `22–39` + LM head + DSpark on Socket 1 (`28.27 GiB/card`) with `0` cold experts (`e5244cfa`). It cuts `80` cross-socket allreduces/step down to `1` activation handoff, doubles MoE column width (`576` vs `288` cols), and overlaps Socket 1 DSpark with Socket 0 compute. Live `529753fe` (`seen`): `PP2 x TP4 d2` hit **`506.78 tok/s`** `windowed_steady` (`512`-tok) vs `TP8 d2` **`430.51 tok/s`** (**`+17.7%`**). Note: `split=21` breaks `StepGraph` even-layer wire parity (`dead end`), and `split=20` or `24` crowd or overflow `31.3 GiB` on `UD-IQ3_XXS`.
-- **`TP8` beats `PP2 x TP4` (`512`-row chunks) on `16K` cold prefill (`seen`):** `TP8` reached **`2,762.5 tok/s`** (`5.88 s`, `529753fe`) vs `PP2 x TP4` **`1,888.7 tok/s`** (`8.60 s`, `e25546f9`, `dead end` for cold prefill). `PromptSkipPlan` skips most work in layers `20–39`, leaving `93%` of `16K` prefill on Socket 0's `4` cards (`6,133 ms` S0 vs `1,119 ms` S1 tail, `seen`) while Socket 1 idles.
+- **`PP2 x TP4` (`split=22`) beats `TP8` on `B=16` decode (`seen`):** `split=22` places layers `0–21` + Engram on Socket 0 (`28.69 GiB/card`). It puts layers `22–39` + LM head + DSpark on Socket 1 (`28.27 GiB/card`) with `0` cold experts (`e5244cfa`). It cuts `80` cross-socket allreduces/step down to `1` activation handoff, doubles MoE column width (`576` vs `288` cols), and overlaps Socket 1 DSpark with Socket 0 compute. Live `529753fe` (`seen`): `PP2 x TP4 d2` hit **`506.78 tok/s`** `windowed_steady` (`512`-tok) vs `TP8 d2` **`430.51 tok/s`** (**`+17.7%`**).
+- **The live split is `21` for IQ3 and Q4 (`seen`):** `b48bdc27` resets the wire parity at the end of each step, so odd splits keep their step graphs. IQ3 then uses `27.30 / 29.67 GiB` per card with no overflow. `e4e1c235` also counts the DSpark time when no split fits (Q4). The planner selects the split. No setting for it exists.
+- **`TP8` beats `PP2 x TP4` (`512`-row chunks) on `16K` cold prefill (`seen`, before Wave 2c):** `TP8` reached **`2,762.5 tok/s`** (`5.88 s`, `529753fe`) vs `PP2 x TP4` **`1,888.7 tok/s`** (`8.60 s`, `e25546f9`, `dead end` for cold prefill). `PromptSkipPlan` skips most work in layers `20–39`, leaving `93%` of `16K` prefill on Socket 0's `4` cards (`6,133 ms` S0 vs `1,119 ms` S1 tail, `seen`) while Socket 1 idles.
 - **Why `12` or `14` GPUs (`6+6` or `7+7`) break TP divisibility (`modeled`, `dead end`):** DeepSeek-V4.1-Flash uses `d = 5120`, `64` heads, `2304` MoE inter, `40` layers, and `384` experts. `5120` divides evenly by `2`, `4`, `8`, and `16`, never by `6`, `7`, `12`, or `14`. Xenithium wire also requires power-of-two TP groups. Dual-socket `6+6` forces `PP3 x TP4` to split Stage 1 (`2+2`) across sockets (re-introducing per-token cross-socket wire). Dual-socket scaling aligns only at `16` GPUs (`8+8`), whereas single-socket EPYC SP5 DDR5 aligns at `8` (`x16`) or `12` (`PP3 x TP4` `x8`).
 - **Why Expert Parallelism (`EP`) loses to `TP`/`PP` at `B=1..16` (`modeled`, `dead end`):**
   - `DP8 Attn + EP8 MoE`: `7.29 GiB` dense + `25.93 GiB` experts = `33.3 GiB/card`, overflowing `31.3 GiB` VRAM by `16.3 GiB` total plus `1.4–1.8x` Zipf skew.
@@ -322,9 +355,9 @@ Today each card runs local `w.ob` (`1,024 -> 5,120`) and all-reduces `5,120` FP3
 
 ---
 
-## 5. Complete Optimization Catalog (`v6-pass1` through `v6-pass23`)
+## 5. Complete Optimization Catalog (`v6-pass1` through `v6-pass28`)
 
-The `ideas.json` ledger holds `154` cards across `v6-pass1` through `v6-pass22` (`68` `verified`, `58` `progress`, `13` `archived`, `6` `planned`, `5` `rejected`, `2` `testing`, `2` `done`, `seen`). Live `UD-IQ3_XXS` `B=16` steady decode rose from `269.73 tok/s` (`v6-pass8`) to **`506.78 tok/s`** (`529753fe`, `seen`). `16K` cold prefill rose from `896 tok/s` (`v6-pass8`) to **`2,762.5 tok/s`** (`529753fe`, peaking at `2,910.1 tok/s` in `v6-pass11` and `2,779.7 tok/s` in `v6-pass20`, `seen`).
+The `ideas.json` ledger holds `154` cards across `v6-pass1` through `v6-pass22` (`68` `verified`, `58` `progress`, `13` `archived`, `6` `planned`, `5` `rejected`, `2` `testing`, `2` `done`, `seen`). Live `UD-IQ3_XXS` `B=16` steady decode rose from `269.73 tok/s` (`v6-pass8`) to **`506.78 tok/s`** (`529753fe`, `seen`). `16K` cold prefill rose from `896 tok/s` (`v6-pass8`) to **`2,762.5 tok/s`** (`529753fe`, peaking at `2,910.1 tok/s` in `v6-pass11` and `2,779.7 tok/s` in `v6-pass20`, `seen`). Waves 2c to 8 then gave **`685.7 tok/s`** decode and **`5,313 tok/s`** prefill on IQ3, and **`547.5 tok/s`** decode on Q4 (`seen`).
 
 ### 5.1 Milestone Throughput Progression (`seen`)
 
@@ -343,6 +376,22 @@ The `ideas.json` ledger holds `154` cards across `v6-pass1` through `v6-pass22` 
 | `v6p22` base (`3437cd25`) | `UD-IQ3_XXS` | — | `360.40` steady (`PP2 d2`) | — | — | Honest `512`-tok v2 baseline (mHC reverted) |
 | **`v6p22` (`529753fe`)** | **`UD-IQ3_XXS`** | **`97.83`** post-pf | **`506.78`** steady (`+40.6%` `PP2 d2`), **`430.51`** (`TP8 d2`) | **`2,762.5`** (`5.88 s`) | — | Decode MoE Rockets (`deb9fad7`/`1ec32de7`) + `799fc3fa` + `1d1da7ef` |
 
+**Waves 2c to 8, all on Dec 22, 2026 (`seen`).** Decode is `windowed_steady_tok_s` at `B=16` with `512` tokens. `agg` is `agg_decode_tps`. Prefill is `16K` cold on IQ3 `TP8`, two runs.
+
+| Wave / build | IQ3 prefill (`tok/s`) | IQ3 `PP2 d3` decode | Q4 decode | Main change |
+|---|---:|---:|---:|---|
+| 2c `65a0891f` | `2,777.0` (Wave 2A, `e459a226`) | `551.1` (`d2 532.0`, `d4 498.3`) | `TP8 d2 260.5` | `split=21`, decode MoE `down` |
+| 3b `0a17d743` | `3,534.1` | `602.8` | `TP8 d2 312.7`, `PP2 d2 229.6` | Q4 hot ranks on all `40` layers |
+| 4 `8da1ece7` | `4,678.7 / 4,689.5` | `626.6` (`160 W`: `640.7`) | `TP8 d2 309.0`, `d3 298.9` | BF16 gather, `d85e8869`, `f5963fca` |
+| 5 `dc7a5b6a` | `5,054 / 4,974` | `645.8` (`661.2` agg) | `PP2 d2 465.3` (`485.0` agg), `d3 445.6` | Live expert exchange on `PP2` (`49061e6d`) |
+| 6b `510267cd` | `5,098 / 5,016` | `655.4` (`666.4` agg) | `PP2 d2 547.5` (`550.5` agg) | Q4 `split=21`, two exchange threads, `--reserve 0.8` |
+| 7 `1c8c54b8` | `5,313 / 5,198` | — | `PP2 d3 542.9` (`553.8` agg) | Packed Hop 1, wire fault fixed |
+| 8 `6500f3eb` | TTFT `3.04 / 3.09 s` | **`685.7`** (`695.3` agg, `1,175 W`) | **pending** | TP4 sums on the copy path (`59c1d1ad`) |
+
+- Wave 6b ran at a host load of `17–20` and Wave 7 at `5–12`. Part of the Wave 7 gain can come from the lower load.
+- Wave 8 is a log result. Its JSON files and server logs are still on `core5`. The dashboard does not have them.
+- A warm `16K` prompt with `8,192` cached tokens has a TTFT of `1.79 s` (Wave 5, `seen`).
+
 ### 5.2 Decode MoE Kernels (Transferable to Any Quantized MoE Engine on Xe2)
 
 | Optimization | SHA (Branch / Unified) | Files & Functions | Bottleneck & Exact Trick | Measured Before -> After | Transferability |
@@ -356,7 +405,26 @@ The `ideas.json` ledger holds `154` cards across `v6-pass1` through `v6-pass22` 
 | Paired shared+routed IQ & `decode_wide<64>` | `9ed2af95`, `de23b17c`, `3b54f92e` (`v6-pass18`, `v6-pass20`) | `moe.cpp` (`WideShared`, `decode_wide<64>`) | Paired shared+routed IQ through `R=32`, fused shared gate/up + quant at `R=33..64`, widened down WGs `256 -> 512` cols. | Enabled wide `B=16` steps in `771d5208` (`seen`) | High (shared-expert MoEs) |
 | **Decode MoE dword panel gathers & 20-item gate WG** | **`deb9fad7`** (`0e5397de` in `529753fe`) | `moe.cpp`, `moe_iq.cpp`, `moe_iq_dec.hpp` (`kPairedGateItems=20`), `test_moe_iq_ds.cpp` | Cut DPAS gathers per K32 (`IQ3_XXS 7->3`, `Q3_K 35->5..7`, `IQ3_S 2`) and cut paired gate WG `40 -> 20` items (`64`-thr core). Added 1-card `--bench-decode-tp8`. | `R=48 U=98 zipf`: IQ3 `70.55 -> 62.44 ms` (`113.7 GB/s`), Q4 `104.52 -> 102.51 ms`, `13/13` bit-exact hashes (`seen`) | **Direct win for Qwen4/Ember** |
 | **MXFP4 dword bit-math rocket (replace `iselect` LUT)** | **`1ec32de7`** (`6a4486f5` in `529753fe`) | `moe.cpp`, `moe_iq_dec.hpp` (`mx_code_values`, `mx_panel_weights`) | `iselect` LUT made MXFP4 experts take `19–24 us` vs `11–15 us` in IQ3 mix (`seen`). Replaced LUT with `64`-weight/SIMD16 dword bit-math (`0` added spills). | 1-card `R=48 U=98 zipf`: Q4 **`104.52 -> 37.60 ms` (`2.78x`, `234.4 GB/s`, peak `333.9 GB/s` / `55.3%` of `604`, `77/77` bit-exact)**. IQ3 **`70.55 -> 40.56 ms` (`1.74x`, `175.0 GB/s`)**. Live `PP2 d2` **`+40.6%`** (`360.4 -> 506.8 tok/s`, `seen`) | **Must-port for NVFP4/MXFP4** |
-| **IQ3/Q3_K/IQ2 `256 B` cached gate/up + DP4A to 4 rows** | **`3148b7b9`** (`v6-pass23-moe-iq3-gateup-rocket`, unmerged) | `moe.cpp`, `moe_iq_dec.hpp` (`iq_load`, `iq_sparse_gate`, `kDotGateRows=4`) | Unaligned `196 B`/`220 B` L2-bypassing loads caused `1.92x` (IQ3) and `1.82x` (Q3_K) DRAM double-reads (`modeled`), causing `28.83 ms` (`1`-row) / `43.24 ms` (`2`-row) `iq3_xxs` `gate_up` cliff (`seen`). Restricted L2 bypass to `P>=64`, read `256 B` L2-cached + `2`-col prefetch, moved `2–4`-row gate/up to DP4A. | Job `#8089` Part 1 (`seen`): `0` spills, `0` faults, Q4 `77/77` (`1`-row `15.97 -> 13.37 ms`, `2`-row `27.39 -> 25.82 ms`, `4`-row `24.34 -> 22.09 ms`), IQ3 `10/693 -> 8/693`. Modeled IQ3 `R=48 U=98`: `40.56 -> ~32 ms` | **Critical Xe2 L2 alignment rule** |
+| **IQ3/Q3_K/IQ2 `256 B` cached gate/up + DP4A to 4 rows** | **`3148b7b9`** (`v6-pass23-moe-iq3-gateup-rocket`, merged in Wave 2c) | `moe.cpp`, `moe_iq_dec.hpp` (`iq_load`, `iq_sparse_gate`, `kDotGateRows=4`) | Unaligned `196 B`/`220 B` L2-bypassing loads caused `1.92x` (IQ3) and `1.82x` (Q3_K) DRAM double-reads (`modeled`), causing `28.83 ms` (`1`-row) / `43.24 ms` (`2`-row) `iq3_xxs` `gate_up` cliff (`seen`). Restricted L2 bypass to `P>=64`, read `256 B` L2-cached + `2`-col prefetch, moved `2–4`-row gate/up to DP4A. | Job `#8089` Part 1 (`seen`): `0` spills, `0` faults, Q4 `77/77` (`1`-row `15.97 -> 13.37 ms`, `2`-row `27.39 -> 25.82 ms`, `4`-row `24.34 -> 22.09 ms`), IQ3 `10/693 -> 8/693`. Modeled IQ3 `R=48 U=98`: `40.56 -> ~32 ms` | **Critical Xe2 L2 alignment rule** |
+| Eight `down` rows at once in the `1`- and `2`-row passes | `d85e8869` (in `8da1ece7`) | `moe_iq_dec.hpp` | The `down` pass of sparse experts read one row at a time. | TP8 IQ3 `R=48 U=98`: `32.83 -> 31.31 ms`, equal hashes (`seen`) | High |
+
+**Stop here for `gate_up` decode changes (Wave 6a, `seen`).** Three attempts gave no net gain, see 6.1. The remaining question is the VRAM bandwidth that decode MoE uses:
+- The formula for independent routing gives `121` experts per layer at `24` rows, about `90%` of `608 GB/s` on Q4 stage 0 (`modeled`).
+- The exchange log of Wave 6b shows `57.04` unique experts per slot and step. With that count the result is about `43%` (`modeled`).
+- The log count possibly does not describe a full `24`-row step. The question is open. Do not use "MoE is at the memory limit" as a fact.
+
+**Real `UD-IQ3_XXS` layer types, from the GGUF headers (`seen`).** Table `kIq3Layers` (`tests/test_moe_iq_ds.cpp:921`) is still wrong at `6500f3eb`.
+
+| Layers | Gate and up | Down |
+|---|---|---|
+| `0–1` | `iq2_xs` | `mxfp4` |
+| `2–4` | `iq2_xxs` | `mxfp4` |
+| `5–9` | `iq2_s` | `mxfp4` |
+| `10–14` | `iq2_s` | `q3_k` |
+| `15–24` | `iq3_xxs` | `mxfp4` |
+| `25–34` | `q3_k` | `mxfp4` |
+| `35–37`, `39` | `iq3_xxs` | `iq3_s` |
+| `38` | `q3_k` | `q3_k` |
 
 ### 5.3 Prefill MoE, CSA, Dense GEMM, mHC, and Engram Optimizations
 
@@ -367,10 +435,27 @@ The `ideas.json` ledger holds `154` cards across `v6-pass1` through `v6-pass22` 
 | Prequantized K32 MoE prefill + `fold=32` wire + CSA union | `876a763e`, `039e9fe0`, `cdd1ab12` (`v6-pass11`) | `moe_rows.cpp`, `moe_iq_rows.cpp`, `wire_hop3.hpp`, `model_group.cpp` | Packed `36 B` down records (`-94.4%` quants `modeled`), shrank TP8 `wire_unit` `32.5 -> 22.5 MiB/fold` (`-222.5 MiB/card`), added `64`-thr ESIMD top-512 CSA union. | `IQ3` `16K` cold prefill `2,230 -> 2,910 tok/s` (`+30.5%`, `seen`) | High |
 | Multi-chunk prefill MoE + IQ2 grid + `kMaxXlGroup=32` | `5dd1db37`, `bfa74a6e` (`v6-pass21-moe-rocket`) | `moe_iq_rows.cpp`, `moe.cpp` | Added multi-K32 loads, `64`-bit IQ2 grid lookups, and `<= 32` WG guard in XL. | `16K` `[PFPROF]` MoE halved `2,242 -> 1,158 ms` (`seen`) | High (XL prefill MoE) |
 | **Prefill MXFP4 bit-math rocket** | **`799fc3fa`** (`v6-pass22-prefill-moe-mxfp4`, in `529753fe`) | `moe_iq_rows.cpp` (`iq_chunk_mx`), `moe_mxfp4_dec.hpp` | Replaced `iselect` LUT in prefill MoE with `15` int ops per `64` weights (`0/65,536` dword diffs in Python `modeled`). | `16K` `[PFPROF]` MoE dropped further `1,158 -> 1,002 ms` (`seen`) | **Must-port for NVFP4/MXFP4** |
-| **7-part `[PFLAYER]` prefill MoE profiler** | **`04d1a770`** (`v6-pass23-prefill-moe-prof`, in `e459a226`) | `moe_rows.{hpp,cpp}` (`MoeRowsStage`), `model_group.cpp` | Splits `[PFLAYER]` `moe=` into `route`, `group_prequant`, `gate_up`, `down`, `combine`, `shared`, `other` to expose the `~560 ms` stall inside `1,002 ms` MoE (`modeled`). | Building in Job `#8089` Part 2 (`modeled`) | High (diagnostics) |
+| **7-part `[PFLAYER]` prefill MoE profiler** | **`04d1a770`** (`v6-pass23-prefill-moe-prof`, in `e459a226`) | `moe_rows.{hpp,cpp}` (`MoeRowsStage`), `model_group.cpp` | Splits `[PFLAYER]` `moe=` into `route`, `group_prequant`, `gate_up`, `down`, `combine`, `shared`, `other` to expose the `~560 ms` stall inside `1,002 ms` MoE (`modeled`). | In use since Wave 2A, see the table below (`seen`) | High (diagnostics) |
 | `256`-GRF `csa_pf_attn` + SIMD32 union merge | `0630bf32` (`v6-pass21-csa-attn-xmx`, in `529753fe`) | `csa_pf_attn.{hpp,cpp}` (`XL`), `model_group.cpp` | `csa_attn` took `502 ms` of `16K` prefill (`seen`). Replaced with `16`-thr `256`-GRF kernel (`1.1 -> 0.4 MiB` SLM, `23 -> 8` barriers/64 keys `modeled`) + SIMD32 union. | `16K` `[PFPROF]` `csa_attn` dropped `223 -> 85 ms` (`seen`) | High (long-ctx attention) |
 | `2x` NUMA-duplicated `MXFP8` Engram + `8x` row-split key proj | `622347fc`, `d6af0cd7`, **`ea49dff4`**, `28709cb8` (`v6-pass4/6/21`) | `engram_table.{hpp,cpp}`, `model_group.cpp` (`split_gate`) | `MPOL_BIND` duplicates `188.83 GiB` bit-exact `MXFP8` Engram (`0.0000` RMSE, `seen`) per socket (`0` disk reads, `0.37–1.10 s` warm prewarm). `ea49dff4` splits TP8 key proj `8x` by rows across cards (`25.6 ms` baseline `seen`), and `28709cb8` widens L0 overlap `16 -> 64` rows. | `16K` `[PFPROF]` `engram` dropped `51.2 -> 20.0 ms` (`seen`) | High (any large embedding table) |
 | Multi-row mHC, `Woa`, `pf_dense` 4-tile, `csa_idx` | `9ae8f103`, `c7183bd0`, `5f88fd3a`, `443ae0bd`, `812987f7` | `mhc_esimd.hpp`, `csa_proj.cpp`, `pf_dense.cpp`, `csa_index.cpp` | `HGN_WG=2` CSA, hoisted `Woa` `KS=8`, `512 B` double-buffered streaming `dense`, `slm_pipe_a8<16,4>` `pf_dense` (`<= 104` GRFs), socket-local `csa_idx` mailboxes, separate mHC SLM reducing barriers `5 -> 3` (`POST`) / `4 -> 2`. | `R=16` mHC `5.04 -> 1.77 ms` (`2.85x`), `Woa` `1.69 -> 0.46 ms` (`3.67x`), `16K` `dense` `202 -> 114 ms` (`seen`) | High (core Xe2 primitives) |
+
+**Prefill changes of Waves 3 to 8:**
+
+| Change | SHA | Result |
+|---|---|---|
+| BF16 attention gather | `fec594ec` | About `+22%` prefill, see 4.4 (`seen`) |
+| Block stores for prefill MoE tiles, joined `down` output | `f5963fca` | `down` per `mxfp4` layer: about `7.0 -> 3.6–3.8 ms` (Wave 4, `seen`) |
+| Skip layers `20–39` under the last prefix snapshot | `e6724202` | The first chunk runs layers `0–19` only (`seen`) |
+| Upload Engram rows while the wire is idle | `c5fa9e4e` | In Wave 5 and later. Its own gain was not measured |
+| Prompt attention back on `1,024`-row batches | `7a209f1f` | Reverts the batch size of `007c0ca0`, which raised `dense` from `207.9` to `223.4 ms` (`seen`). The cause is not proven |
+
+| `[PFLAYER]`, `16K` cold (`ms`, `seen`) | GPU total | Wire and wait | Gate/up | Down | Dense |
+|---|---:|---:|---:|---:|---:|
+| Wave 5 `dc7a5b6a` | `3,226.5` | `2,047.2` | `329.2` | `184.6` | `207.9` |
+| Wave 7 `1c8c54b8` | `3,112.5` | `1,961.5` | `298.5` | `185.6` | `221.2` |
+
+The wire is still `63%` of the GPU time, so it stays the first target.
 
 ### 5.4 `UD-Q4_K_XL` Cold Layers, Host Mirror, and Dual-EPYC NUMA CPU MoE
 
@@ -382,6 +467,19 @@ Because `UD-Q4_K_XL` (`277.4 GiB` backbone, `KLD 0.0090`) exceeds `250.4 GiB` VR
   - `XEN_DIRECT_MIRROR=1`: Allocates a direct host slab for every expert (hot and cold) so live expert exchanges (`3f4c931d`) copy zero bytes back from VRAM.
 - **NUMA-split `16`-channel AVX2 CPU MoE (`e3a5ad4f`, `cdc5fc28`, `9190f651`, `7fc8ca5c`, `3ef63799`, `1c26a9ba`, `a595046d`):** Binds MXFP4 slabs per socket (`MPOL_BIND` via `/sys/devices/system/node/node1`). Overlaps GPU hot experts with `96`-core AVX2+FMA cold work (`MoeCpuLink`). Lifts `kMoeCpuRows` to `64`, adds grouped cold prefill streaming (`max_ring_slots=64`), and prefetches cold experts into `384 MiB` EPYC L3 (`modeled` cut TP8 cold misses `18.49% -> 3.58%`). First live bare `UD-Q4_K_XL` (`v6p16` `33106391`, `seen`): `37.82 tok/s` (`2K`), `37.42 tok/s` (`16K`), `587.9 tok/s` cold prefill, `0` drive reads, `0` wire errors.
 
+**Q4 recipe for `B=16` (`547.5 tok/s`, Wave 6b, `seen`):** `XEN_DS41_PP2_TP4=1`, depth `2`, `--hot-rank ds-dec-P234-frozen.xrc`, `XEN_COLD_LAYER_MIN=0`, `XEN_DIRECT_MIRROR=1`, `--moe-cpu-threads 6`, `--reserve 0.8`. There is no `--pp2` flag. For decode this replaces `XEN_COLD_LAYER_MIN=21`, which put all cold experts into `19` layers (`TP8 d2`: `260.5 -> 312.7 tok/s`, together with the ranks and `6` threads).
+
+| Q4 `PP2 d2` | Split | VRAM hit | Stage 0 / 1 (`ms`) | Cycle (`ms`) | Steady `tok/s` |
+|---|---:|---:|---:|---:|---:|
+| Wave 3b `0a17d743` | `20` | `88.2%` | `50.30 / 78.59` | — | `229.6` |
+| Wave 5 `dc7a5b6a` | `20` | `98.0%` | `30.76 / 38.98` | `45.06` | `465.3` |
+| Wave 6b `510267cd`, `--reserve 0.8` | `21` | `99.2%` | `34.07 / 32.37` | `38.28` | `547.5` |
+
+- `49061e6d` started the live expert exchange on both `PP2` stages. This is the main cause of the step to `465.3`.
+- `e4e1c235` moves one layer to stage 0, because stage 1 also runs DSpark. `e04d31e2` uses two threads for an exchange batch (`64–68 -> 30.5–34.3 ms`).
+- With `--reserve 2.0` the same build gave `526.4 tok/s`. Overflow at `0.8` is `5.24 / 3.26 GiB` per card.
+- Depth `3` gives no gain on Q4: `542.9 tok/s` with a cycle of `46.48 ms` (Wave 7).
+
 ### 5.5 `DSpark`, `lm2` Screen, CoW `KvPages`, `U(R)` NNLS, and Runtime Scheduling
 
 - **Socket-1 TP4 + EP2 `DSpark` (`ea5cea6c`, `64b3d697`, `77c23901`, `3f403c5f`, `f632bf19`):** Runs `DSpark` on Socket-1 TP4 in PP2 (`0.11 ms` handoff). Uses EP2 x TP4 across `8` cards in TP8 (`77c23901`). EP2 reclaims `1.09–2.14 GiB/card` to clear the `0.73 GiB` `VRAM_PG_CLAMP` (`modeled`). `f632bf19` sizes multi-slot drafting to `48` rows (`16` streams x depth `3`). `05a9c3df` fixed Beam-16 starvation (marginal `step_prob >= 0.02`, Beam-0 spine protection), lifting TP8 `16K` Beam-8 `topk64` `+80%` to `94.69 tok/s` (`seen`).
@@ -392,7 +490,7 @@ Because `UD-Q4_K_XL` (`277.4 GiB` backbone, `KLD 0.0090`) exceeds `250.4 GiB` VR
 - **PP2 prewarm (`1d1da7ef`), `prefill_begin_many` (`8109f8be`), PP2 timers (`343598f9`), and NUMA runtime (`30ef9c2d`, `dc76060b`):**
   - `30ef9c2d`: Pinned 8-card L0 graph replay workers to local NUMA nodes (`0.110 us` median skew over `10,000` releases, `seen`). `dc76060b` added `memory_order_seq_cst` to stop futex lost wakeups.
   - `1d1da7ef`: Batched PP2 pre-warm (`39 -> 6–7` post-serving graph records, `seen`/`modeled`).
-  - `8109f8be` (unmerged): Pipelined `PromptMany` for up to `16` short PP2 cached tails (`<= 256` resident / `<= 512` cold). Targets the `4.27 s` TTFT lag (`seen`, modeled spread `2.0–2.2 s`, `+15%` agg at `256` tok).
+  - `8109f8be` (merged in Wave 2c): Pipelined `PromptMany` for up to `16` short PP2 cached tails (`<= 256` resident / `<= 512` cold). Targets the `4.27 s` TTFT lag (`seen`, modeled spread `2.0–2.2 s`, `+15%` agg at `256` tok).
   - `343598f9` (in `e459a226`): Under `XEN_DEPTH_TRACE=1`, prints `64`-cycle mean `stage0_ms`, `stage1_ms`, `accept_ms`, `dspark_ms`, `cycle_ms`, `s0_idle_ms`, `s1_wait_ms`, `start_ms`, `gap_ms`, and `split`.
 
 ### 5.6 Basalt Trick Audit (`6/52` -> Ported Set, Session `d60fa227`)
@@ -427,7 +525,12 @@ Read this section before starting any new model or engine port. Every item below
 | **`XEN_WIRE_HOP1_BF16=1` / `HOP3_INT8=1` default** | `78c03ad8`, `5b5d0464`, `4ffd561c` | Non-lossless rounding, only `-35%` wire bytes, lost all `8` cards at `9` INT8 rows (`85106e70`, capped `<= 8`), and regressed `16K` prefill `-7.6%` (`2,459.5` vs `2,662.5`). Keep `=0` default. | `dead end` (`seen`) |
 | **Host DSpark (`XEN_DS_DSPARK_HOST=1`)** | `v6-pass8` (`ideas.json` #71) | `0.7–0.8 tok/s` (`3,640 ms/step`) and spilled `424–701` cold experts on PP2. Permanently retired. | `dead end` (`seen`) |
 | **Alternative engines / non-power-of-two GPU swaps** | `ideas.json` #18–20 | `basalt` (CUDA-only), `vLLM-XPU` (`oneCCL` crashes + `dma-buf` GTT sink), `llama.cpp` SYCL (`14.8 tok/s`, `6–8x` slower), `RTX PRO 5000` swap (`1,180` vs `2,136 GB/s` 4x B70), `TP4 + RAM` (`5.1 tok/s`). | `dead end` (`seen` / `modeled`) |
-| **`160 W` GPU cap on prefill / `FP8` KV prefill / `MaxReadReq=4096B` / back MCIO port** | `v6p16`, `v6p4`, `task784` | `160 W` regressed prefill (`2,488` vs `2,780` at `150 W`) near wall limit. `FP8`/`FP4` KV halved `16K` prefill. `MaxReadReq` gave `0%` delta. Back MCIO port found `0` GPUs across `30` BIOS combos. | `dead end` (`seen`) |
+| **`160 W` GPU cap on prefill / `FP8` KV prefill / `MaxReadReq=4096B` / back MCIO port** | `v6p16`, `v6p4`, `task784` | `160 W` regressed prefill (`2,488` vs `2,780` at `150 W`) near wall limit. On IQ3 decode it gave only `+2.3%` (Wave 4). `FP8`/`FP4` KV halved `16K` prefill. `MaxReadReq` gave `0%` delta. Back MCIO port found `0` GPUs across `30` BIOS combos. | `dead end` (`seen`) |
+| **More `gate_up` decode variants** | `e5221ba6`, `81b02979`, `0e2865b2`, `bcd4760b`, `9165da0f` | `e5221ba6`: `+4` spill kernels. `81b02979`: `361` against the limit of `353`. `0e2865b2` and `bcd4760b`: `15–43%` slower and too many spills. `9165da0f`: equal hashes, IQ3 `0.6–1.5%` faster, but Q4 `1.5–1.6%` slower. None is in `6500f3eb`. | `dead end` (`seen`) |
+| **`55b2852c` prefill change** | Wave 5 | No gain (`4,620` against `4,611 tok/s`). | `dead end` (`seen`) |
+| **Hop 1 partials of the next slice in this slice's take** | `39ba18fb` (reverted `99dc7672`) | Slower in all `3` pairs of runs: `3.78` against `3.59 us/tok`. | `dead end` (`seen`) |
+| **L1 streaming stores in the `4`-card ring** | `0644bb6a` probe | Two of four cards starve: `83 ms` against `56 ms` for packed `512 B` messages. See 4.3. | `dead end` (`seen`) |
+| **Stage 0 and 1 differ in `moe_and_sum`** | `XEN_PROFILE_STEP=64` | Not a defect: `4.19 ms` for `3` layers on stage 0, `1.33 ms` for `1` layer on stage 1. The time per layer is equal. | `dead end` (`seen`) |
 
 ### 6.2 Quality Gates and Quantization Reference Table (`seen`)
 
@@ -474,30 +577,50 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
    - Never pass `XEN_IQ_ROWS=dp4a` (throws at `moe_iq.cpp:1093`).
    - Always match exact batch/spec settings when comparing spilled CPU MoE overhead (`+8.21 ms` bare vs `+69.09 ms` DSpark K3, not mixed `+90 ms`).
    - Account for cold NVMe `188.83 GiB` Engram prewarm (`148.41 s` cold vs `1.08 s` page-cache warm, `seen`) by setting server startup timeouts to `>= 360 s`.
+7. **Traps of Waves 3 to 8 (`seen`):**
+   - **Greedy text is not a lossless check.** Two cold runs of the same prompt split at token `27`. The largest logprob change was `0.46` for the first token and `1.88` in the top `5`. Use unit hashes. A small error in the warm path is not excluded.
+   - **Clock restart in the step profile:** A card's clock count can restart. Then the profile shows parts of `0.00 ms` and clocks near `1e10 GHz`. `2` of `7` IQ3 lines and `2` of `8` Q4 lines of Wave 6b are not usable. `5e753e4f` fixes the profile.
+   - **Q4 hit rate:** Read the "all requests" value, not the "in this window" value.
+   - **`prefill_tok_s` counts cached tokens.** A warm run printed `9,051`. Use the TTFT for warm prompts.
+   - **Fault filters gave false stops.** Old devcoredump lines, OOM kills and crashes of other sessions matched the filter. Match the test's own PID and start time.
 
 ---
 
-## 7. Living Appendix: Open Wave 2/3 Work In Flight and Update Template
+## 7. Living Appendix: Open Work, Readiness and Update Template
 
-### 7.1 Exact Status of Unmerged / In-Flight Work (as of Dec 22, 2026, 2:46 AM EST)
+### 7.1 Open Work (Dec 22, 2026, 3:45 PM EST)
 
-| Item / Commit SHA | Branch / Session | Status at 2:46 AM EST | Scope, Numbers, and Next Step |
-|---|---|---|---|
-| **`3148b7b9`** | `origin/v6-pass23-moe-iq3-gateup-rocket` | **Built & 1-card tested** in Job `#8089` Part 1 (`0` spills, `0` faults, Q4 `77/77`, `4`-row `24.34 -> 22.09 ms`, IQ3 `8/693`, `seen`). Unmerged. | Fixes IQ3 (`1.92x`) and Q3_K (`1.82x`) DRAM double-reads (`modeled`). Sync full `R=48 U=98` table from Job `#8089`, then merge into `v6-pass23-unified`. |
-| **`e459a226`** (`343598f9` + `04d1a770`) | `origin/v6-pass23-diag` | **Building** in Job `#8089` Part 2 (`kEnablePrefillCeRsAg = false` checked, `seen`). | Runs live `PP2 d3/d4/d5` (`XEN_STEP_ROWS=64`, `XEN_DEPTH_TRACE=1`), 7-part `[PFLAYER]` MoE split on `TP8 16K`, and RAM-guarded (`>= 550 GiB`) `UD-Q4_K_XL TP8 d2`. |
-| **`8109f8be`** | `origin/v6-pass23-prefill-begin-many` | **Pushed, uncompiled with `icpx`, unmerged** (`5` Mac fake-model + TSan tests pass `seen`). | Pipelined `PromptMany` for up to `16` short PP2 cached tails (`<= 256` res / `<= 512` cold). Modeled spread `4.27 -> 2.0–2.2 s`, `+15%` agg at `256` tok. Compile and test live. |
-| **`517b0981`** | `origin/v6-pass23-wire-hop-timer` | **Pushed, uncompiled, queued** after Job `#8089`. | Adds `--shader-hop-profile` and `[WIREHOP]` per-hop timers to solve the **`3.85` vs `5.80 us/tok`** (`+1,433 ms`) shader-ring speed flip (`seen`). |
-| **`b3960e13`** + **`8c35af26`** | `origin/v6-pass23-wob-dup-test` + `origin/v6-pass23-bf16-attn-gather` | **Pushed, uncompiled, queued** after Job `#8089`. No `model_group.cpp` caller yet. | Lossless `BF16` `1,024`-dim attention gather + `301.2 MiB` `int8` `w.ob` mate dup (`L0–19`, `-54%` attn wire, `19.1 -> 14.0 GB/card` `modeled`). Run `xenithium-test-mate-ob` and `--bf16-attn-gather-test`, then wire into `model_group.cpp`. |
-| **`4ffd561c`** + `model_group.cpp:3841` guard | `origin/v6-pass21-prefill-pipe-csa` | **Unmerged** (not in `529753fe` or `e459a226`). | Removes `wire_q` (`kWireLeavesComputeEngine = false`) eliminating `20` vs `16` wire calls and closing the `csa_index_gather` two-queue overlap window at `model_group.cpp:3839-3844`. |
-| **`down` + `moe_small_fused.hpp`** | Next MoE track (`4f63a27e`) | **Not started**. | `3148b7b9` left `down` (`14–17 ms` at `R=48 U=98` `seen`), `8`-row DPAS gathers, and `moe_small_fused.hpp` (`2–8`-row `40`-item WGs) untouched. |
-| **Session `1c7cab21` `S1..S4` compute-wire overlap** | Read-only design (`1c7cab21`) | **Paused / blocked (`dead end` as designed)** after `a027eea6` retired `bcs` CE ring. | Modeled `6,000–7,200 tok/s` (`hide 0.45–0.60`), yet `S1`/`S3` relied on `bcs` CE. Only Hop 3 (`q.memcpy`) leaves `ccs0`. Re-scope around `b3960e13` + `8c35af26` + `3.85 us/tok` ring fix. |
+`core5` stopped its answers at 2:23:50 PM EST, during the IQ3 `PP2 d3` profile run of Wave 8. The cause is not known. Its wired port `enp34s0f0` lost its carrier earlier, at 1:27 PM EST.
+
+**When `core5` is back:**
+1. Start no GPU test before Benchmark confirms the copy of its records.
+2. Copy the Wave 8 JSON files and server logs to `core4`.
+3. Check the `8x 150 W` and `2x 200 W` caps, and set the xGMI x16 lock again.
+4. Restore the source folder from `6500f3eb` (detached HEAD) to `e459a226`.
+
+| Open item | State | Next step |
+|---|---|---|
+| Q4 on `6500f3eb` (Wave 8, Part 4) | Not started | Run `PP2 d2` with the recipe of 5.4 |
+| IQ3 step profile and health checks of Wave 8 | Stopped by the outage | Run them again |
+| `c3b86889` (`origin/v6-pass28-tp4-lowrows`) | Static review passed. Not compiled, not in `6500f3eb` | Compile it, then run the wire test and `B=1` decode |
+| `7a209f1f` | In `6500f3eb`. Its profile is still on `core5` | Compare `dense` with `207.9 ms` |
+| Hang with two queues and the gather off (`fec594ec`) | `2` of `2`, cause not known | Keep one queue |
+| VRAM bandwidth share of decode MoE | Two estimates, `43%` and `90%` (`modeled`) | Log the unique experts of full steps |
+| `kIq3Layers` in the MoE bench | Wrong layer types | Use the table in 5.2 |
 
 ### 7.2 Handoff Notes for Upcoming `Qwen4-35B-A3B` and `Ember 1.1` Sessions
 
 - **Staged weights on `asrock-gpu:/home/agents/asrock-llm/models/` (`~206 GB`, `8/8 PASS`, `seen`):**
-  - `Qwen4-35B-A3B`: `NVFP4` (`44 GB`), `FP8` (`57 GB`), `DFlash2` (`0.8 GB`). Desktop baselines: `140.2 tok/s` int4 bare / `201.1 tok/s` with `DFlash2` (`seen`).
+  - `Qwen4-35B-A3B`: `INT4` (`Qwen4-35B-A3B-model-rtn-INT4`, `42–44 GB`, not `NVFP4`), `FP8` (`57 GB`), `DFlash2` (`0.8 GB`). Desktop baselines: `140.2 tok/s` int4 bare / `201.1 tok/s` with `DFlash2` (`seen`).
   - `Qwen3.8-27B`: `NVFP4` (`21 GB`), `FP8` (`29 GB`), `dspine` (`3.8 GB`).
   - `Muse-Glimmer-1.5-30B`: `NVFP4` (`17 GB`), `FP8` (`33 GB`). Note: literal `Ember 1.1` weights were not present on `desktop` (`seen`).
+- **Readiness after DeepSeek:** Both branches contain `6500f3eb`. No compile of either branch is on record, and both wait for `core5`.
+
+  | Task | Branch / SHA | Static review | KLD check (limit `0.02`) |
+  |---|---|---|---|
+  | `884` Qwen4-35B | `origin/qwen4-35b-v2-on-p28` = `36922753` | PASS on `da146f88`, before the merge | Not run |
+  | `885` Muse-Glimmer-1.5 | `origin/muse-glimmer-1.5-v2-on-p28` = `66c50150` | PASS, as the lead reported | `docs/muse-glimmer-kld.md` and `scripts/muse_kld.py` on the branch. Not run on the 30B weights |
+
 - **Immediate reuse checklist for Tasks `884` (`Qwen4-35B`) and `885` (`Ember 1.1`):**
   1. Fit the full model on one socket (`DP2 x TP4`, `DP4 x TP2`, or `DP8`) whenever `125 GiB`/socket allows it. That drops cross-socket Hop 3 traffic to `0` (`0` `PCI SERR` risk, `~15–20 us` TP4 barriers, `seen`).
   2. Reuse the MXFP4/NVFP4 dword bit-math (`1ec32de7`, `799fc3fa`), `256 B` L2-cached gate loads (`3148b7b9`), and `20`-item paired gate WGs (`deb9fad7`). Also enforce the `<= 32` XL WG rule (`5b571069`), `0` new `128`-GRF spills, and `sync_b16_probe_v2.py` `windowed_steady_tok_s` from day one.
