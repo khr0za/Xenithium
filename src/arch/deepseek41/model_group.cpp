@@ -3364,6 +3364,10 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   // Each card writes its own entries. each_card joins before the next layer.
   bool input_ready[kMaxCards]{};
   std::optional<sycl::event> wire_tail[kMaxCards];
+  // The wire queue's events that the main queue waits for, kept until the queues are idle. Without this copy, the
+  // [WIREHOP] timer (XEN_PF_PROFILE=1) drops the last one when a sum ends, while the main queue's wait can still be queued.
+  // A runtime that uses the event again at that point leaves the wait without an end.
+  std::vector<sycl::event> waited[kMaxCards];
   int gather_flips = 0;  // 1: the layers with gathered attention sums made an odd number of wire calls
   if (parallel) {
     hs.rows_cap = n;
@@ -4190,6 +4194,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           } else {
             done = reduce(side, pass, base, count, halves[half], (pass ? moe_slot : pair_parity_) ^ half, pass == 0 || fuse_next);
           }
+          waited[c].push_back(done);
           if (pf_prof && c == 0) pf_wire.push_back({l, start, side.ext_oneapi_submit_barrier()});
           // Charge q's stall behind this launch to the wire. Without this mark, the next compute mark takes it.
           if (c == 0) pf_mark(kPfWire);
