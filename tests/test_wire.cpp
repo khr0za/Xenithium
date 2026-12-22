@@ -1305,6 +1305,9 @@ static void test_oct_rows(const xenithium::l0::Loader &loader) {
 static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fold) {
   constexpr int kC = 8, kTokenWidth = 5120, kRowsMax = k::kPairRows, kCalls = 2;
   const int kN = kTokenWidth * fold;
+  // The default wire is fp32 in the socket and bf16 between the sockets, so the host has the exact bits.
+  const bool exact = !xenithium::util::env_is_one("XEN_WIRE_HOP1_BF16") && !xenithium::util::env_is_one("XEN_WIRE_HOP3_INT8") &&
+                     xenithium::util::env_unless_zero("XEN_WIRE_HOP3_BF16");
   xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, false);
   const size_t inbox_bytes = k::pair_wire_words(kN, kC) * sizeof(uint32_t);
   const size_t row_bytes = static_cast<size_t>(kRowsMax) * kN * sizeof(float);
@@ -1357,7 +1360,7 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
   struct Shape { int rows, live_tokens; };
   for (const Shape sh : {Shape{128, 0}, Shape{125, 125 * fold - 7}}) {
     const int active_tok = sh.live_tokens > 0 ? sh.live_tokens : sh.rows * fold;
-    size_t differ = 0, over = 0, forms_differ = 0;
+    size_t differ = 0, over = 0, inexact = 0;
     for (int call = 0; call < kCalls; ++call) {
       std::vector<float> h[kC];
       for (int c = 0; c < kC; ++c) {
@@ -1365,30 +1368,23 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
         for (auto &v : h[c]) v = nd(rng) * (call + 1);
         f.compute(c).memcpy(part[c], h[c].data(), h[c].size() * sizeof(float)).wait();
       }
-      // Both forms of the ring, [split_take]: the same bits. They change places, so each runs on both parities.
-      std::vector<uint16_t> form[2][kC];
-      for (const bool split : {call % 2 != 0, call % 2 == 0}) {
-        for (int c = 0; c < kC; ++c) {
-          k::PairWire w = wire_of(c, sh.live_tokens);
-          w.quad.dma.split_take = split;
-          f.compute(c).memset(out[c], 0, row_bytes / 2).wait();
-          k::pair_reduce(f.compute(c), sh.rows, kN, part[c], &w, parity, out[c]);
-        }
-        parity ^= 1;
-        for (int c = 0; c < kC; ++c) {
-          form[split][c].resize(static_cast<size_t>(active_tok) * kTokenWidth);
-          f.compute(c).memcpy(form[split][c].data(), out[c], form[split][c].size() * 2).wait();
-        }
+      for (int c = 0; c < kC; ++c) {
+        const k::PairWire w = wire_of(c, sh.live_tokens);
+        k::pair_reduce(f.compute(c), sh.rows, kN, part[c], &w, parity, out[c]);
       }
-      const auto &got = form[0];
-      for (int c = 0; c < kC; ++c)
-        for (size_t i = 0; i < got[c].size(); ++i) forms_differ += got[c][i] != form[1][c][i];
+      parity ^= 1;
+      std::vector<uint16_t> got[kC];
+      for (int c = 0; c < kC; ++c) {
+        got[c].resize(static_cast<size_t>(active_tok) * kTokenWidth);
+        f.compute(c).memcpy(got[c].data(), out[c], got[c].size() * 2).wait();
+      }
       for (int tok = 0; tok < active_tok; ++tok) {
         float s[2] = {0.f, 0.f}, top[2] = {0.f, 0.f};
         const auto sums = [&](int e) {
           for (int k0 = 0; k0 < 2; ++k0) {
             const size_t at = static_cast<size_t>(tok) * kTokenWidth + e;
-            s[k0] = (h[4 * k0][at] + h[4 * k0 + 1][at]) + (h[4 * k0 + 2][at] + h[4 * k0 + 3][at]);
+            const volatile float lo = h[4 * k0][at] + h[4 * k0 + 1][at], hi = h[4 * k0 + 2][at] + h[4 * k0 + 3][at];
+            s[k0] = lo + hi;
           }
         };
         for (int e = 0; e < kTokenWidth; ++e) sums(e), top[0] = std::max(top[0], std::fabs(s[0])), top[1] = std::max(top[1], std::fabs(s[1]));
@@ -1397,6 +1393,7 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
           sums(e);
           const size_t at = static_cast<size_t>(tok) * kTokenWidth + e;
           over += !(std::fabs(k::bf16_value(got[0][at]) - (s[0] + s[1])) <= lim);
+          inexact += exact && got[0][at] != bits(bf16(static_cast<float>(bf16(s[0])) + static_cast<float>(bf16(s[1]))));
           for (int c = 1; c < kC; ++c) differ += got[c][at] != got[0][at];
         }
       }
@@ -1407,14 +1404,13 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
       f.compute(c).memcpy(&x, err[c], 4).wait();
       e |= x;
     }
-    expect(differ == 0 && over == 0 && forms_differ == 0 && e == 0,
+    expect(differ == 0 && over == 0 && inexact == 0 && e == 0,
            "pair_reduce folded eight cards, n " + std::to_string(kN) + ", " + std::to_string(sh.rows) + " rows (" +
                std::to_string(active_tok) + " tokens), " + std::to_string(kCalls) +
-               " calls: every card equal, near the fp32 sum, the same bits with split takes" +
+               " calls: every card equal, " + (exact ? "every bit == host" : "near the fp32 sum") +
                (differ ? " (cards disagree in " + std::to_string(differ) + ")" : "") +
                (over ? " (" + std::to_string(over) + " over the bound)" : "") +
-               (forms_differ ? " (" + std::to_string(forms_differ) + " words differ between the forms)" : "") +
-               (e ? " TIMEOUT" : ""));
+               (inexact ? " (" + std::to_string(inexact) + " words != host)" : "") + (e ? " TIMEOUT" : ""));
   }
   f.drain();
   for (const auto &hnd : ipc) (void)zeMemPutIpcHandle(f.ze_context(), hnd);
@@ -1423,9 +1419,8 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
 
 // Fused eight-card sums as a 2,017-row prompt submits them (fold 8, 1,024 then 993 tokens, four sums a layer, 40 layers),
 // timed by hop: [WIREHOP] lines on stderr, four for each layer. Opt-in (--shader-hop-profile). Shader ring only: no
-// same-socket copy-engine command runs, not even the prewarm. compare_takes (--prefill-ring-test): the two forms of the
-// ring in turn, back to back, with the bits of the first run.
-static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool compare_takes = false) {
+// same-socket copy-engine command runs, not even the prewarm. ring (--prefill-ring-test): three runs back to back.
+static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool ring = false) {
   constexpr int kC = 8, kH = 5120, kFold = 8, kN = kH * kFold, kCap = k::kPairRows * kFold, kCalls = 160;
   constexpr int kTokens[2] = {1024, 993};
   constexpr size_t kElems = static_cast<size_t>(kCap) * kH, kResElems = 4 * kElems;
@@ -1516,19 +1511,15 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool co
   struct Run {
     bool drain;
     double pace_gbps;  // 0: no host reads
-    bool split_take = false;
   };
-  std::vector<Run> runs{{false, 0.0}, {true, 0.0}, {true, 1.5}, {true, kPace}, {true, 6.0}, {true, 1000.0}, {false, kPace}, {true, 0.0}};
-  if (compare_takes) runs = {{false, 0.0, true}, {false, 0.0}, {false, 0.0, true}, {false, 0.0}, {false, 0.0, true}, {false, 0.0}};
-  std::vector<uint16_t> want(kElems), got(kElems);
-  double form_us[2] = {0.0, 0.0};  // [split_take], us per token, the best run
-  for (const Run &run : runs) {
-    const auto [drain, pace, split_take] = run;
+  std::vector<Run> runs{{false, 0.0}, {true, 0.0}, {true, 1.5}, {true, kPace},
+                        {true, 6.0}, {true, 1000.0}, {false, kPace}, {true, 0.0}};
+  if (ring) runs.assign(3, {false, 0.0});
+  for (const auto [drain, pace] : runs) {
     char reads_name[64] = "";
     if (pace > 0.0) std::snprintf(reads_name, sizeof reads_name, ", host reads at %.1f GB/s each way", pace);
     const std::string name = "shader ring, fold 8, 160 fused sums, " +
-                             std::string(drain ? "queues emptied every 4 sums" : "back to back") + reads_name +
-                             (split_take ? ", split takes" : "");
+                             std::string(drain ? "queues emptied every 4 sums" : "back to back") + reads_name;
     std::this_thread::sleep_for(std::chrono::seconds(1));  // start cool, and let the last [WIREHOP] lines out
     std::printf("[RUN] %s\n", name.c_str());
     std::optional<k::XgmiKeepalive> reads;
@@ -1540,12 +1531,12 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool co
     f.drain();
     if (reads) reads->start();
     const auto start = std::chrono::steady_clock::now();
-    const auto submit = [&, take_alone = split_take](int c, int lo, int hi) {
+    const auto submit = [&](int c, int lo, int hi) {
       const Card &b = cards[c];
       for (int call = lo; call < hi; ++call) {
         const int tokens = kTokens[call & 1];
         k::PairWire w = b.wire;
-        w.quad.dma.live_tokens = tokens, w.quad.dma.split_take = take_alone;
+        w.quad.dma.live_tokens = tokens;
         k::pair_reduce_mhc_post_pre(f.compute(c), (tokens + kFold - 1) / kFold, kN, b.part, w, call & 1, b.out, s, b.res,
                                     b.weights, b.scratch, b.norm, b.x, b.mix, b.mix);
       }
@@ -1559,10 +1550,7 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool co
       f.drain();
     }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
-    const double per_token = us / (kCalls / 2 * (kTokens[0] + kTokens[1]));
-    std::printf("[TIME] %s: %.2f us per token (sum and mHC)\n", name.c_str(), per_token);
-    double &best = form_us[split_take];
-    best = best == 0.0 ? per_token : std::min(best, per_token);
+    std::printf("[TIME] %s: %.2f us per token (sum and mHC)\n", name.c_str(), us / (kCalls / 2 * (kTokens[0] + kTokens[1])));
     if (reads) {
       reads->stop();
       std::printf("[READS] socket 1 to 0 %.1f GB/s, socket 0 to 1 %.1f GB/s, the link was narrow again %d times\n",
@@ -1573,12 +1561,13 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool co
 
     size_t differ = 0, not_finite = 0;
     int timeouts = 0;
+    std::vector<uint16_t> want(kElems), got(kElems);
     for (int c = 0; c < kC; ++c) {
       uint32_t e = 0;
       f.compute(c).memcpy(got.data(), cards[c].out, kElems * sizeof(bf16));
       f.compute(c).memcpy(&e, cards[c].wire.error, sizeof e).wait();
       timeouts += e != 0;
-      if (c == 0 && (!compare_takes || &run == &runs.front())) want = got;
+      if (c == 0) want = got;
       for (size_t i = 0; i < kElems; ++i) {
         differ += got[i] != want[i];
         not_finite += (got[i] & 0x7f80u) == 0x7f80u;
@@ -1587,11 +1576,7 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool co
     expect(differ == 0 && not_finite == 0 && timeouts == 0,
            name + ": every card equal (" + std::to_string(differ) + " words differ, " + std::to_string(not_finite) +
                " not finite, " + std::to_string(timeouts) + " cards timed out)");
-    for (int c = 0; compare_takes && c < kC; ++c) f.compute(c).memset(cards[c].out, 0, kElems * sizeof(bf16)).wait();
   }
-  if (compare_takes)
-    std::printf("[TIME] best run: split takes %.2f, takes in the next send %.2f us per token (%+.1f %%)\n", form_us[1], form_us[0],
-                100.0 * (form_us[0] / form_us[1] - 1.0));
   for (void *p : mem) f.release(p);
 }
 
@@ -1954,6 +1939,8 @@ static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_e
   constexpr Links kFanOut{{{3, 2, 1}, {-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}}};
   constexpr Links kFanIn{{{-1, -1, -1}, {0, -1, -1}, {0, -1, -1}, {0, -1, -1}}};
   constexpr Links kAll{{{3, 2, 1}, {2, 3, 0}, {1, 0, 3}, {0, 1, 2}}};  // hop 1's order: card ^ 3, ^ 2, ^ 1
+  constexpr Links kRotated{{{1, 2, 3}, {2, 3, 0}, {3, 0, 1}, {0, 1, 2}}};  // card + 1, + 2, + 3
+  constexpr Links kTwoSenders{{{3, 2, 1}, {2, 3, 0}, {-1, -1, -1}, {-1, -1, -1}}};
 
   xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
   uint32_t *box[kC];
@@ -1966,7 +1953,7 @@ static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_e
     std::vector<int> senders;
     for (int c = 0; c < kC; ++c)
       if (links[c][0] >= 0) senders.push_back(c);
-    std::array<double, kC> gbps{};
+    std::array<double, kC> gbps{}, ms{};
     std::barrier<> start(static_cast<std::ptrdiff_t>(senders.size()));
     {
       std::vector<std::jthread> threads;
@@ -1975,10 +1962,12 @@ static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_e
           start.arrive_and_wait();
           const auto t0 = std::chrono::steady_clock::now();
           send(c);
-          gbps[c] = static_cast<double>(bytes(c)) / std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+          ms[c] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          gbps[c] = static_cast<double>(bytes(c)) * 1e-6 / ms[c];
         });
     }
-    std::printf("[BW] round %d, %s: %.1f %.1f %.1f %.1f GB/s out of cards 0-3\n", round, name, gbps[0], gbps[1], gbps[2], gbps[3]);
+    std::printf("[BW] round %d, %s: %.1f %.1f %.1f %.1f GB/s out of cards 0-3, the last card ended after %.0f ms\n",
+                round, name, gbps[0], gbps[1], gbps[2], gbps[3], *std::max_element(ms.begin(), ms.end()));
   };
   const auto clear = [&] {
     for (int c = 0; c < kC; ++c) f.compute(c).memset(box[c], 0, kBoxWords * 4).wait();
@@ -2014,8 +2003,8 @@ static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_e
       {"links, card 0 to 1, 2 and 3", kFanOut, 512, 2560, 1},
       {"links, cards 1, 2 and 3 to 0", kFanIn, 512, 2560, 3},
       // all four cards to their three peers
-      {"hop1_rs as it is: 512 B at 2 KB, 2560 items", kAll, 512, 2560, 1, 2048},
-      {"add_ag_send as it is: 256 B at 2 KB, 2560 items", kAll, 256, 2560, 1, 2048},
+      {"hop1_rs before the packing: 512 B at 2 KB, 2560 items", kAll, 512, 2560, 1, 2048},
+      {"add_ag_send before the packing: 256 B at 2 KB, 2560 items", kAll, 256, 2560, 1, 2048},
       {"packed 512 B, 2560 items", kAll, 512, 2560, 1},
       {"packed 256 B, 2560 items", kAll, 256, 2560, 2},
       {"packed 128 B, 2560 items", kAll, 128, 2560, 4},
@@ -2023,21 +2012,38 @@ static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_e
       {"packed 512 B, L1 streaming, 2560 items", kAll, 512, 2560, 1, 0, true},
       {"packed 512 B, 1280 items", kAll, 512, 1280, 2},
       {"packed 512 B, 320 items", kAll, 512, 320, 8},
-      {"packed 512 B, 80 items", kAll, 512, 80, 32},
+      {"packed 512 B, 160 items", kAll, 512, 160, 16},
+      {"packed 512 B, 80 items (hop1_rs)", kAll, 512, 80, 32},
+      {"packed 512 B, 80 items, 2 MB launches (add_ag_send)", kAll, 512, 80, 16},
+      {"packed 512 B, 40 items", kAll, 512, 40, 64},
       {"packed 512 B, 2560 items, one launch for each peer", kAll, 512, 2560, 1, 0, false, true},
       {"packed 512 B, 15 KB launches", kAll, 512, 10, 1},
       {"packed 512 B, 61 KB launches", kAll, 512, 40, 1},
       {"packed 512 B, 246 KB launches", kAll, 512, 160, 1},
       {"packed 512 B, 983 KB launches", kAll, 512, 640, 1},
+      // L1 streaming: can all four cards have the fast rate together, or does one pair wait for the other?
+      {"L1 streaming, card 0 to 1", kOneWay, 512, 2560, 3, 0, true},
+      {"L1 streaming, cards 0 and 1 both ways", kPair, 512, 2560, 3, 0, true},
+      {"L1 streaming, only cards 0 and 1 send, 2560 items", kTwoSenders, 512, 2560, 1, 0, true},
+      {"L1 streaming, 640 items", kAll, 512, 640, 4, 0, true},
+      {"L1 streaming, 320 items", kAll, 512, 320, 8, 0, true},
+      {"L1 streaming, 160 items", kAll, 512, 160, 16, 0, true},
+      {"L1 streaming, 80 items", kAll, 512, 80, 32, 0, true},
+      {"L1 streaming, 2560 items, one launch for each peer", kAll, 512, 2560, 1, 0, true, true},
+      {"L1 streaming, 80 items, one launch for each peer", kAll, 512, 80, 32, 0, true, true},
+      {"L1 streaming, 2560 items, one launch for each peer, rotated", kRotated, 512, 2560, 1, 0, true, true},
+      {"L1 streaming, 80 items, one launch for each peer, rotated", kRotated, 512, 80, 32, 0, true, true},
   };
   const auto store = [](sycl::queue &q, const Arm &a, uint32_t *to0, uint32_t *to1, uint32_t *to2, size_t stride, uint32_t first) {
     const sycl::nd_range<1> range(static_cast<size_t>(a.items), 10);  // hop 1's work-group
-    const auto launch = [&]<int W, bool Stream>() { q.parallel_for(range, BwStoreK<W, Stream>{to0, to1, to2, a.slots, stride, first}); };
-    if (a.stream) launch.template operator()<128, true>();
-    else if (a.bytes == 512) launch.template operator()<128, false>();
-    else if (a.bytes == 256) launch.template operator()<64, false>();
-    else if (a.bytes == 128) launch.template operator()<32, false>();
-    else launch.template operator()<16, false>();
+    const auto launch = [&]<int W, bool Stream>() {
+      return q.parallel_for(range, BwStoreK<W, Stream>{to0, to1, to2, a.slots, stride, first});
+    };
+    if (a.stream) return launch.template operator()<128, true>();
+    if (a.bytes == 512) return launch.template operator()<128, false>();
+    if (a.bytes == 256) return launch.template operator()<64, false>();
+    if (a.bytes == 128) return launch.template operator()<32, false>();
+    return launch.template operator()<16, false>();
   };
   for (int round = 0; round < kRounds; ++round)
     for (const Arm &a : arms) {
@@ -2047,16 +2053,28 @@ static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_e
       const auto launch_bytes = [&](int c) { return count * a.bytes * (a.links[c][1] >= 0 ? 3 : 1); };
       const auto launches = [&](int c) { return std::min<size_t>(2000, kRunBytes / launch_bytes(c)); };
       if (round == 0) clear();
+      double quarter_ms[kC][4] = {};  // a card's time at each quarter of its launches: two pairs in turn show here
       run(round, a.name, a.links, [&](int c) { return launches(c) * launch_bytes(c); }, [&](int c) {
         auto &q = f.compute(c);
         uint32_t *to[3];
         for (int i = 0; i < 3; ++i) to[i] = a.links[c][i] < 0 ? nullptr : box[a.links[c][i]] + first(c);
-        for (size_t n = launches(c); n > 0; --n) {
-          if (!a.in_turn) store(q, a, to[0], to[1], to[2], stride, seed(c));
-          else for (uint32_t *one : to) store(q, a, one, nullptr, nullptr, stride, seed(c));
+        const auto t0 = std::chrono::steady_clock::now();
+        sycl::event quarter[4];
+        for (size_t n = 0, all = launches(c); n < all; ++n) {
+          sycl::event &last = quarter[n * 4 / all];
+          if (!a.in_turn) last = store(q, a, to[0], to[1], to[2], stride, seed(c));
+          else for (uint32_t *one : to) last = store(q, a, one, nullptr, nullptr, stride, seed(c));
+        }
+        for (int i = 0; a.stream && i < 4; ++i) {
+          quarter[i].wait();
+          quarter_ms[c][i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
         q.wait();
       });
+      for (int c = 0; a.stream && c < kC; ++c)
+        if (a.links[c][0] >= 0)
+          std::printf("[BW]   card %d ended its quarters after %.0f %.0f %.0f %.0f ms\n", c, quarter_ms[c][0], quarter_ms[c][1],
+                      quarter_ms[c][2], quarter_ms[c][3]);
       if (round == 0) check(a.name, a.links, words, count, stride, first);
     }
 
