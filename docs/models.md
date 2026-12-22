@@ -66,7 +66,7 @@ gives `<dir>/config.json: cannot open`; a folder with no weights gives `<dir>: n
 ### The architecture is picked from `config.json`
 
 The `model_type` field of `config.json` selects the architecture module. Its value is what the checkpoint ships
-with, not the engine's name for the family, so three of the seven differ from the architecture's name:
+with, not the engine's name for the family, so several differ from the architecture's name:
 
 | Architecture | `model_type` in `config.json` |
 | --- | --- |
@@ -77,6 +77,7 @@ with, not the engine's name for the family, so three of the seven differ from th
 | `flint` (Recursive Flint) | `flint` |
 | `glm53` (GLM-5.3-Flash) | `glm53` (written by `blueshift-bake gguf-pack`) |
 | `deepseek41` (DeepSeek-V4.1-Flash) | `deepseek41` (written by `blueshift-bake gguf-pack-ds41`) |
+| `nemochonk` (Mistral 5 NemoChonk Nano) | none: recognised by its `params.json` |
 
 A `model_type` no module serves is refused at load with the value it read:
 `<dir>: no architecture module serves model_type '<value>'`. [Supported
@@ -127,6 +128,7 @@ models](../README.md#supported-models) table use, so a download under that name 
 | `qwen38-27b-dflash2-int4-gptq` (drafter) | `qwen35` | [Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
 | `nanbeige43-33b-int4` | `llama` | [Nanbeige/Nanbeige4.3-33B-INT4](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) |
 | `flint-int4` | `flint` | [RecursiveSI/flint-int4](https://huggingface.co/RecursiveSI/flint-int4) |
+| `NemoChonk-Nano-95B-A7B-Preview` | `nemochonk` | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
 
 A drafter (a `DFlash 2` or `DSpine` block drafter, or the checkpoint's own MTP layer) is a separate checkpoint
 folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders.
