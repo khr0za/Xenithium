@@ -74,6 +74,8 @@ struct TwoPhaseCmd {
   bool handled = false;
   bool supported = false;
   int step_cap = 0;
+  double stage0_ms = 0;  // Query: TwoPhaseStage::ms
+  int split = 0;         // Query: the active split layer
 };
 
 inline TwoPhaseCmd *&two_phase_cmd_slot() {

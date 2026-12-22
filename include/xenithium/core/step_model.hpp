@@ -45,6 +45,14 @@ class Pp2DecodePipeline {
 
   // Drain and discard any pending 2-phase Stage 0 work (error recovery, shutdown, or abort).
   virtual void pp2_stage0_drain() = 0;
+
+  // For the XEN_DEPTH_TRACE=1 stage times: the wall ms of the last joined Stage 0 step (0 without the trace) and the
+  // first layer of Stage 1.
+  struct StageInfo {
+    double stage0_ms = 0;
+    int split = 0;
+  };
+  virtual StageInfo pp2_stage_info() const { return {}; }
 };
 
 // Minimum active decoding requests required to enter deterministic 2-microbatch PP2 decode.

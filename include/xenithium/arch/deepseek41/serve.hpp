@@ -349,6 +349,12 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
     cmd.op = pp2::TwoPhaseOp::Drain;
     (void)pp2::dispatch_two_phase(m_, cmd);
   }
+  StageInfo pp2_stage_info() const override {
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::Query;
+    if (!pp2_2mb_ || !pp2::dispatch_two_phase(m_, cmd)) return {};
+    return {cmd.stage0_ms, cmd.split};
+  }
   int slots() const override {
     if constexpr (kMulti) return m_.slots();
     return 1;

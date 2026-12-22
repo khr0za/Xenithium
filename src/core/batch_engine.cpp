@@ -4,12 +4,14 @@
 #include "xenithium/util/host_mem.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <stdexcept>
 
@@ -3190,6 +3192,51 @@ void BatchEngine::loop() {
   };
   Pp2Mb inflight;
 
+  // XEN_DEPTH_TRACE=1: the mean stage times of the overlapped PP2 cycles of one shape, a line every 64 cycles and
+  // the rest when the engine goes idle. Cycles that recorded a step graph are left out.
+  // cycle = start + stage1 + accept + dspark + s1_wait. gap = the time between two cycles (prefill calls included).
+  const bool pp2_trace = pp2_2mb_on && util::env_starts_with_one("XEN_DEPTH_TRACE");
+  struct Pp2Times {
+    int n = 0, gaps = 0, split = 0;
+    double start = 0, stage0 = 0, stage1 = 0, finish = 0, dspark = 0, join = 0, cycle = 0, gap = 0;
+  };
+  Pp2Times pp2_now;                                // the running cycle
+  std::map<std::array<int, 5>, Pp2Times> pp2_sum;  // by streams, then Stage 0's and Stage 1's streams and rows
+  clock::time_point pp2_end{};                     // the last cycle's end, unset after a drain
+  auto pp2_timed = [&](double &ms, auto &&fn) {
+    if (!pp2_trace) return fn();
+    const auto t = clock::now();
+    fn();
+    ms = dsec(clock::now() - t).count() * 1e3;
+  };
+  auto pp2_print = [](const std::array<int, 5> &key, const Pp2Times &s) {
+    const double n = s.n;
+    std::fprintf(stderr,
+                 "engine: PP2 mean of %d cycles: stage0_ms=%.2f stage1_ms=%.2f accept_ms=%.2f dspark_ms=%.2f cycle_ms=%.2f "
+                 "s0_idle_ms=%.2f s1_wait_ms=%.2f start_ms=%.2f gap_ms=%.2f split=%d active_seqs=%d step_rows=%d "
+                 "(stage 0: %d seqs %d rows, stage 1: %d seqs %d rows)\n",
+                 s.n, s.stage0 / n, s.stage1 / n, (s.finish - s.stage1 - s.dspark) / n, s.dspark / n, s.cycle / n,
+                 (s.cycle - s.stage0) / n, s.join / n, s.start / n, s.gap / std::max(1, s.gaps), s.split, key[0], key[4], key[1],
+                 key[2], key[3], key[4]);
+  };
+  auto pp2_observe = [&](const std::array<int, 5> &key) {
+    Pp2Times &s = pp2_sum[key];
+    const auto info = pp2_pipe->pp2_stage_info();
+    s.split = info.split;
+    s.stage0 += info.stage0_ms;
+    s.start += pp2_now.start;
+    s.stage1 += pp2_now.stage1;
+    s.finish += pp2_now.finish;
+    s.dspark += pp2_now.dspark;
+    s.join += pp2_now.join;
+    s.cycle += pp2_now.cycle;
+    s.gap += pp2_now.gap;
+    s.gaps += pp2_now.gaps;
+    if (++s.n < 64) return;
+    pp2_print(key, s);
+    s = {};
+  };
+
   auto find_active_idx = [&](uint64_t id) -> size_t {
     for (size_t i = 0; i < active_.size(); ++i)
       if (active_[i]->id == id) return i;
@@ -3286,7 +3333,7 @@ void BatchEngine::loop() {
       dec_mb[static_cast<size_t>(k)] = idx;
     }
     if (!mb.spec) {
-      pp2_pipe->pp2_stage1_step_finish(mb.lane, mb.slots, mb.toks.data());
+      pp2_timed(pp2_now.stage1, [&] { pp2_pipe->pp2_stage1_step_finish(mb.lane, mb.slots, mb.toks.data()); });
       std::vector<int32_t> dev(static_cast<size_t>(M));
       m_.picks(M, dev.data());
       int cn = 0;
@@ -3386,7 +3433,7 @@ void BatchEngine::loop() {
       active_[idx]->dec_peers += static_cast<uint64_t>(std::max(0, mb.total_b - 1));
     }
     const auto segs = build_pp2_segs(mb);
-    pp2_pipe->pp2_stage1_verify_finish(mb.lane, segs, w);
+    pp2_timed(pp2_now.stage1, [&] { pp2_pipe->pp2_stage1_verify_finish(mb.lane, segs, w); });
     std::vector<int32_t> dev(static_cast<size_t>(rows));
     m_.picks(rows, dev.data());
     int cn = 0;
@@ -3612,7 +3659,8 @@ void BatchEngine::loop() {
         if (fin[static_cast<size_t>(k)] == Finish::none) now.push_back(std::move(evs[static_cast<size_t>(k)]));
       publish_early(now);
     }
-    auto drafts = m_.accept(acc);
+    std::vector<std::vector<int32_t>> drafts;
+    pp2_timed(pp2_now.dspark, [&] { drafts = m_.accept(acc); });
     for (int k = 0; k < M; ++k) {
       const size_t idx = dec_mb[static_cast<size_t>(k)];
       Req &r = *active_[idx];
@@ -3655,6 +3703,7 @@ void BatchEngine::loop() {
   auto drain_pp2_inflight = [&](std::vector<std::pair<size_t, Finish>> &done_out, uint64_t &gen_out,
                                 StepHistogram &step_out, bool retire_now) {
     if (!inflight.active) return;
+    pp2_end = {};
     const PhaseScope draining(*this, LoopClock::Phase::decode);
     const auto t0 = clock::now();
     finish_pp2_mb(inflight, done_out, gen_out);
@@ -3681,6 +3730,12 @@ void BatchEngine::loop() {
   while (true) {
     const bool idle = active_.empty() && waiting_.empty() && resume_.empty() && !inflight.active;
     if (idle) switch_phase(LoopClock::Phase::idle);
+    if (idle && !pp2_sum.empty()) {
+      for (const auto &[key, s] : pp2_sum)
+        if (s.n > 0) pp2_print(key, s);
+      pp2_sum.clear();
+      pp2_end = {};
+    }
     {
       std::unique_lock<std::mutex> lk(mu_);
       if (idle) {
@@ -4632,16 +4687,25 @@ void BatchEngine::loop() {
             const bool defer_dst0 = inflight.spec && (next_lane == 0);
             Pp2Mb next_mb = build_pp2_mb(other, want_spec, next_lane, static_cast<int>(dec.size()));
             const auto t0 = clock::now();
-            start_pp2_stage0(next_mb, /*async=*/true, defer_dst0);
+            pp2_now = {};
+            pp2_timed(pp2_now.start, [&] { start_pp2_stage0(next_mb, /*async=*/true, defer_dst0); });
             try {
-              finish_pp2_mb(inflight, done, gen_add);
+              pp2_timed(pp2_now.finish, [&] { finish_pp2_mb(inflight, done, gen_add); });
             } catch (...) {
               pp2_pipe->pp2_stage0_drain();
               inflight.active = false;
               throw;
             }
-            pp2_pipe->pp2_stage0_join(next_lane);
+            pp2_timed(pp2_now.join, [&] { pp2_pipe->pp2_stage0_join(next_lane); });
             const double ms = dsec(clock::now() - t0).count() * 1e3;
+            if (pp2_trace) {
+              pp2_now.cycle = ms;
+              if (pp2_end != clock::time_point{}) pp2_now.gap = dsec(t0 - pp2_end).count() * 1e3, pp2_now.gaps = 1;
+              pp2_end = clock::now();
+              if (!inflight.spec || !m_.step_recorded())  // a bare step does not reset the flag
+                pp2_observe({static_cast<int>(dec.size()), static_cast<int>(next_mb.slots.size()), static_cast<int>(next_mb.toks.size()),
+                             static_cast<int>(inflight.slots.size()), static_cast<int>(inflight.toks.size())});
+            }
             step_ms_.push_back(ms);
             step_add.observe(ms * 1e-3);
             observe_decode_gap(ms);
