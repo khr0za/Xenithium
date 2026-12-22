@@ -3885,6 +3885,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           const auto done = reduce(side, pass, half * kPrefillHalf, half ? tail : kPrefillHalf, halves[half],
                                    pair_parity_ ^ half, pass == 0 || fuse_next);
           if (pf_prof && c == 0) pf_wire.push_back({l, start, side.ext_oneapi_submit_barrier()});
+          // Charge q's stall behind this launch to the wire. Without this mark, the next compute mark takes it.
+          if (c == 0) pf_mark(kPfWire);
           return done;
         };
         auto join_tail = [&](int from) {
@@ -3963,8 +3965,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           const auto stream = moe_range(out0, pipeline ? kPrefillHalf : active_out);
           sycl::event moe0;
           if (pipeline) {
-            moe0 = launch_half(1, 0);
             if (c == 0) pf_mark(kPfMoe);
+            moe0 = launch_half(1, 0);
             q.ext_oneapi_submit_barrier({attention1});
             if (c == 0) pf_mark(kPfWire);
             moe_range(kPrefillHalf, tail);
