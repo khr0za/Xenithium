@@ -214,6 +214,22 @@ inline simd<float, N> mx_half_scales(simd<uint32_t, N> e) SYCL_ESIMD_FUNCTION {
   return bits.template bit_cast_view<float>().read();
 }
 
+// The low 4-bit code of every byte as its signed MXFP4 value (twice the E2M1
+// weight, DecMxfp4::values), 64 weights per SIMD16 step. Codes 0 to 3 stay,
+// 4 to 7 become 4, 6, 8, 12, bit 3 negates and -0 gives 0. The high nibbles
+// are ignored and no carry crosses a byte. A table lookup (iselect) instead
+// costs one register-indirect read per weight.
+template <int N>
+inline simd<uint32_t, N> mx_code_values(simd<uint32_t, N> x) SYCL_ESIMD_FUNCTION {
+  const simd<uint32_t, N> mag = x & 0x07070707u;
+  const simd<uint32_t, N> big = (x >> 2) & 0x01010101u;
+  const simd<uint32_t, N> add = mag & (big | (big << 1));
+  const simd<uint32_t, N> v = mag + add + ((add & (add >> 1)) << 1);
+  const simd<uint32_t, N> neg = x & 0x08080808u;
+  const simd<uint32_t, N> mask = (neg << 1) - (neg >> 3);  // 15 in each negative byte
+  return (v + 0x80808080u - ((v & mask) << 1)) ^ 0x80808080u;
+}
+
 template <bool GateUp, bool Stream = false>
 inline void mx_panel_load(const MxPanel &panel, uint32_t left, simd<uint32_t, 32> &codes,
                           simd<uint32_t, 8> &scales) SYCL_ESIMD_FUNCTION {
@@ -1241,21 +1257,15 @@ inline simd<int8_t, 512> iq_dpas_b(const DpasColumns &col, int g, int compact, i
       e = col.byte(17 * g);
     }
     sc = mx_half_scales(e);
-    simd<uint16_t, 16> lut;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) lut[j] = static_cast<uint8_t>(DEC::values[j]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      simd<uint32_t, 16> lo(0u), hi(0u);
-      const simd<uint32_t, 16> word = codes.template select<16, 1>(16 * k);
+      simd<uint32_t, 16> word = codes.template select<16, 1>(16 * k);
+      if (!packed) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const auto q = packed ? (word >> (8 * j)) & 255u : col.byte(17 * g + 1 + 4 * k + j);
-        lo |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q & 15u))) << (8 * j);
-        hi |= simd<uint32_t, 16>(lut.iselect(simd<uint16_t, 16>(q >> 4))) << (8 * j);
+        for (int j = 0; j < 4; ++j) word |= col.byte(17 * g + 1 + 4 * k + j) << (8 * j);
       }
-      bv.template select<16, 1>(iq_dpas_index(0, k)) = lo;
-      bv.template select<16, 1>(iq_dpas_index(0, k + 4)) = hi;
+      bv.template select<16, 1>(iq_dpas_index(0, k)) = mx_code_values<16>(word);
+      bv.template select<16, 1>(iq_dpas_index(0, k + 4)) = mx_code_values<16>(word >> 4);
     }
   }
   return bv.template bit_cast_view<int8_t>();
@@ -1448,21 +1458,16 @@ inline void iq_down_k32(const uint8_t *rows, uint32_t stride, int sb, int g, int
 }
 
 // Packed E2M1 planes hold the low 16 codes of each group in the low
-// nibbles. Keep them in activation order, including the zero-filled tail.
-template <typename DEC>
-inline simd<int32_t, 64> mx_panel_weights(simd<uint32_t, 32> raw, uint32_t left) SYCL_ESIMD_FUNCTION {
-  simd<int16_t, 16> lut;
+// nibbles. Keep them in activation order. The zero-filled groups of a
+// short last tile decode to zero.
+inline simd<int32_t, 64> mx_panel_weights(simd<uint32_t, 32> raw) SYCL_ESIMD_FUNCTION {
+  const simd<uint32_t, 8> shift = simd<uint32_t, 8>(0, 1) & 4u;  // four dwords of low nibbles, then four of high
+  simd<uint32_t, 64> w;
 #pragma unroll
-  for (int j = 0; j < 16; ++j) lut[j] = DEC::values[j];
-  simd<int8_t, 256> codes(0);
+  for (int g = 0; g < 8; ++g) w.template select<8, 1>(8 * g) = raw.template replicate_w<2, 4>(4 * g) >> shift;
 #pragma unroll
-  for (int g = 0; g < 8; ++g) {
-    if (g == 2 && left < 8) break;  // TP8/TP4 have one/two groups in the last tile.
-    const simd<uint16_t, 16> q = simd<uint8_t, 16>(raw.template bit_cast_view<uint8_t>().template select<16, 1>(16 * g));
-    codes.template select<16, 1>(32 * g) = lut.iselect(simd<uint16_t, 16>(q & 15u));
-    codes.template select<16, 1>(32 * g + 16) = lut.iselect(simd<uint16_t, 16>(q >> 4));
-  }
-  return codes.template bit_cast_view<int32_t>();
+  for (int i = 0; i < 64; i += 16) w.template select<16, 1>(i) = mx_code_values<16>(w.template select<16, 1>(i).read());
+  return w.template bit_cast_view<int32_t>().read();
 }
 
 // The gate split is always two adjacent 256-weight blocks. Its start
@@ -1515,7 +1520,7 @@ inline simd<float, MR * 16> iq_sparse_gate(IqTile tile, uint32_t stride, IqCtx &
         }
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
-          const auto w = mx_panel_weights<DEC>(pair.template select<32, 1>(b * 32).read(), 8);
+          const auto w = mx_panel_weights(pair.template select<32, 1>(b * 32).read());
           const auto sc = mx_half_scales(e.template select<8, 1>(b * 8).read());
           iq_dot<DEC, 2, 1, MR>(w, sc, aq, ad, 0, b, zero, acc);
         }

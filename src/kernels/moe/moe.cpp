@@ -3189,7 +3189,7 @@ inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64
         simd<uint32_t, 8> exponents;
         iqk::mx_panel_load<false, Stream>(panel, left, raw, exponents);
         panel.first += panel.width;
-        const auto w = iqk::mx_panel_weights<DEC>(raw, left);
+        const auto w = iqk::mx_panel_weights(raw);
         iqk::iq_dot<DEC, 1, R, MR>(w, iqk::mx_half_scales(exponents), aq_b, ad_b, r, 0, zero, acc);
       }
       return;
@@ -3461,7 +3461,7 @@ inline void down_mx_tail(iqk::IqTile wp, uint32_t stride, float zero, simd<float
         raw.template bit_cast_view<uint8_t>().template select<32, 1>(32 * j) =
             esimd::gather<uint8_t, 32>(p + 1 + 2 * j * stride, off);
     }
-    const auto w = iqk::mx_panel_weights<DEC>(raw, 8);
+    const auto w = iqk::mx_panel_weights(raw);
     simd<float, MR * 8> sum;
 #pragma unroll
     for (int m = 0; m < MR; ++m)
