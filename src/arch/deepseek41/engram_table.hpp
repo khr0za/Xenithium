@@ -50,7 +50,8 @@ inline thread_local bool copy_head_candidates = true;
 
 namespace xenithium::arch::deepseek41::engram {
 
-inline constexpr int overlap_rows = 16;
+// Up to this many rows, layer 0 runs while the host decodes the step's table rows.
+inline constexpr int overlap_rows = 64;
 
 // Submit the independent layers first. Only the host must wait for
 // the gather. In-order queues keep the two device graphs in sequence.
