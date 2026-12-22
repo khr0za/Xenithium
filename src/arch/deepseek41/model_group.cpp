@@ -95,6 +95,7 @@ class CardCrew;
 // Per-group batched CSA/Engram scratch state (owned by model_group.cpp without changing model_internal.hpp).
 struct GroupBatchState {
   PrefillBatchLayout layout;
+  PrefillWideBatch wide;  // the same slab for the layers that take 2 x layout.csa_rows rows per batch
   uint8_t *slab[kMaxCards] = {};
   std::vector<k::CsaSel> sel_layer[kMaxCards];
   CsaUnionLayout union_layout{};
@@ -270,7 +271,8 @@ void set_skip_target(const Model *model, int slot, int64_t target) {
 // Its own sgu/sh/sy hold kPrefillSharedMaxBatch = 512 rows (~11.4 MiB). The routed output sc.y (pass_rows x topk rows)
 // is free here: the routed call before this one is done with it (in-order queue), and the next one writes it before it
 // reads it. When 1,024 rows fit in it, the steps are twice as long: half the launches, and two column tiles per
-// work-group read each activation row half as often. 1,024 is also the A8 scratch's row limit.
+// work-group read each activation row half as often. The A8 scratch holds 1,024 rows. A step of 2,048 rows also takes
+// its own A8 scratch from sc.y.
 // Bit-exact with moe_rows_picks for any step.
 void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, const bf16 *x,
                                const k::MoeWeights &w, const k::MoeRowsScratch &sc, int pass_rows,
@@ -280,20 +282,32 @@ void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, cons
   int step = kPrefillSharedMaxBatch;
   float *sgu = sc.sgu, *sy = sc.sy;
   bf16 *sh = sc.sh;
-  {
-    constexpr int kWide = std::min(kPrefillCsaMaxBatch, kPrefillEngramMaxBatch);
+  const k::PfA8 *a8 = sc.da8.on();
+  k::PfA8 a8_wide{};
+  constexpr int kWide = std::min(kPrefillCsaMaxBatch, kPrefillEngramMaxBatch);
+  for (const int wide : {2 * kWide, kWide}) {
+    if (wide > kWide && (m <= kWide || !a8 || a8->row)) continue;
     auto line = [](size_t bytes) { return (bytes + 63) / 64 * 64; };
-    const size_t rows = static_cast<size_t>(kWide);
+    const size_t rows = static_cast<size_t>(wide);
     const size_t gu_bytes = line(rows * 2 * static_cast<size_t>(SI) * sizeof(float));
     const size_t h_bytes = line(rows * static_cast<size_t>(SI) * sizeof(bf16));
     const size_t y_bytes = rows * static_cast<size_t>(H) * sizeof(float);
     const size_t room = static_cast<size_t>(pass_rows) * static_cast<size_t>(s.topk) * static_cast<size_t>(H) * sizeof(bf16);
-    if (sc.y && m > step && gu_bytes + h_bytes + y_bytes <= room) {
+    const size_t k_max = static_cast<size_t>(std::max(H, SI));
+    const size_t q_bytes = wide > kWide ? line(rows * k_max) : 0;
+    const size_t s_bytes = wide > kWide ? (k_max + 127) / 128 * static_cast<size_t>(k::pf_a8_ld(wide)) * sizeof(float) : 0;
+    const size_t a8_off = gu_bytes + h_bytes + line(y_bytes);
+    if (sc.y && m > step && (wide > kWide ? a8_off + q_bytes + s_bytes : gu_bytes + h_bytes + y_bytes) <= room) {
       auto *base = reinterpret_cast<uint8_t *>(sc.y);
       sgu = reinterpret_cast<float *>(base);
       sh = reinterpret_cast<bf16 *>(base + gu_bytes);
       sy = reinterpret_cast<float *>(base + gu_bytes + h_bytes);
-      step = kWide;
+      step = wide;
+      if (wide > kWide) {
+        a8_wide = k::PfA8{reinterpret_cast<int8_t *>(base + a8_off), reinterpret_cast<float *>(base + a8_off + q_bytes), false, false};
+        a8 = &a8_wide;
+      }
+      break;
     }
   }
   int own_lo = 0, own_hi = s.shared_split ? m : 0;
@@ -302,7 +316,7 @@ void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, cons
   for (int r0 = own_lo; r0 < own_hi; r0 += step) {
     const int mc = std::min(step, own_hi - r0);
     const bf16 *xs = x + static_cast<size_t>(r0) * H;
-    k::pf_dense(q, mc, w.shared_gu, xs, H, k::PfOut{sgu, nullptr, 2 * SI}, sc.da8.on());
+    k::pf_dense(q, mc, w.shared_gu, xs, H, k::PfOut{sgu, nullptr, 2 * SI}, a8);
     q.parallel_for<DsPfSharedSwigluK>(sycl::range<1>(static_cast<size_t>(mc) * SI), [=](sycl::id<1> id) {
       const size_t i = id[0];
       const int r = static_cast<int>(i / SI), cc = static_cast<int>(i % SI);
@@ -314,11 +328,11 @@ void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, cons
       }
       sh[static_cast<size_t>(r) * SI + cc] = bf16(g * (1.f / (1.f + sycl::exp(-g))) * u);
     });
-    if (const k::PfA8 *a8 = sc.da8.on(); a8 && !a8->row && w.shared_down.kind == k::DenseKind::i8) {
+    if (a8 && !a8->row && w.shared_down.kind == k::DenseKind::i8) {
       k::pf_dense(q, mc, w.shared_down, sh, SI, k::PfOut{y + static_cast<size_t>(r0) * H, nullptr, H, shared_gate + r0}, a8);
       continue;
     }
-    k::pf_dense(q, mc, w.shared_down, sh, SI, k::PfOut{sy, nullptr, H}, sc.da8.on());
+    k::pf_dense(q, mc, w.shared_down, sh, SI, k::PfOut{sy, nullptr, H}, a8);
     q.parallel_for<DsPfSharedAddK>(sycl::range<1>(static_cast<size_t>(mc) * H), [=](sycl::id<1> id) {
       const size_t i = id[0];
       const int r = r0 + static_cast<int>(i / H);
@@ -2762,6 +2776,8 @@ void Model::setup_group(const l0::Loader &loader) {
               dev_bytes += u_lay.total_bytes;
             }
           }
+          // After the union cache's place is set: the wide batch stays below csa_peak_bytes, so it never touches the cache.
+          batch_state.wide = plan_wide_batch(batch_state.layout, G, bspec, H);
           // Shared pinned host USM staging for TP-sharded CSA index scoring allgather (0 B VRAM, 0 cross-socket writes).
           if (nc_ > 1) {
             auto host_stage = [&](size_t bytes) {
@@ -3723,107 +3739,140 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       const auto &cs = S.csa.shape;
       const auto &role = cs.layers[ls];
       const auto &w = S.csa.w[c][ls];
-      const k::PfA8 *a8 = G.st[c].rsc.da8.on();
       const int hq = S.csa.tp_of(c).hq(cs), hgn = hq / kCsaG;
       const int QR = cs.q_rank;
       const bool comp = role.ratio > 0;
       const bool is_kv = cfg_.is_kv_source(l);
       const bool is_idx = cfg_.is_index_source(l);
       const int cand_l = cs.cand_src;
-      const int bcap = bstate->layout.csa_rows;
       uint8_t *slab = bstate->slab[c];
-      bf16 *qr_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.qr_off);
-      bf16 *win_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.win_off);
-      float *ya_buf = reinterpret_cast<float *>(slab + bstate->layout.ya_off);
-      float *yx_buf = reinterpret_cast<float *>(slab + bstate->layout.yx_off);
-      float *yiq_buf = reinterpret_cast<float *>(slab + bstate->layout.yiq_off);
-      float *yq_buf = reinterpret_cast<float *>(slab + bstate->layout.yq_off);
-      bf16 *ol_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.ol_off);
-      bf16 *oa_buf = reinterpret_cast<bf16 *>(slab + bstate->layout.oa_off);
+      // A layer without an index or compressed rows takes two grid batches at a time: half the launches of its dense
+      // projections, with the same bits. The gather and the split halves keep the grid.
+      const int grid = bstate->layout.csa_rows;
+      const k::PfA8 *a8 = G.st[c].rsc.da8.on();
+      const bool wide = !is_kv && !is_idx && !pipeline && n - prep_start > grid && bstate->wide.layout.csa_rows > grid && a8 && !a8->row;
+      const k::PfA8 a8_wide{reinterpret_cast<int8_t *>(slab + bstate->wide.a8_q_off),
+                            reinterpret_cast<float *>(slab + bstate->wide.a8_s_off), false, false};
+      if (wide) a8 = &a8_wide;
+      const PrefillBatchLayout &lay = wide ? bstate->wide.layout : bstate->layout;
+      const int bcap = lay.csa_rows;
+      bf16 *qr_buf = reinterpret_cast<bf16 *>(slab + lay.qr_off);
+      bf16 *win_buf = reinterpret_cast<bf16 *>(slab + lay.win_off);
+      float *ya_buf = reinterpret_cast<float *>(slab + lay.ya_off);
+      float *yx_buf = reinterpret_cast<float *>(slab + lay.yx_off);
+      float *yiq_buf = reinterpret_cast<float *>(slab + lay.yiq_off);
+      float *yq_buf = reinterpret_cast<float *>(slab + lay.yq_off);
+      bf16 *ol_buf = reinterpret_cast<bf16 *>(slab + lay.ol_off);
+      bf16 *oa_buf = reinterpret_cast<bf16 *>(slab + lay.oa_off);
 
+      // The online attention of B_out output rows from group row g_out0 (position pos_out_base): yq, ol = their rows.
+      auto attend = [&](int pos_base, int B_out, int g_out0, int pos_out_base, const bf16 *win_src, const float *yq, bf16 *ol) {
+        const bool tier_on = comp && kv_tier_ && kv_tier_->enabled();
+        const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
+        const k::CsaKv *src_kv = comp ? (tier_on ? &dkv : &K.kv[static_cast<size_t>(role.kv_src)]) : nullptr;
+        // Rows that end inside the first top_k compressed rows share the candidate layer's selection.
+        const bool reuse = comp && cand_l >= 0 && role.topk_src > cand_l && cs.layers[cand_l].ratio == role.ratio &&
+                           (pos_out_base + B_out) / role.ratio <= cs.top_k;
+        const int sel_src = reuse ? cand_l : role.topk_src;
+        const k::CsaSel *src_sel = comp ? &bstate->sel_layer[c][static_cast<size_t>(sel_src)] : nullptr;
+        const int ring_rows = K.win[ls].ring_rows > 0 ? K.win[ls].ring_rows : k::kCsaRing;
+        const bool sparse_zone = comp && role.ratio > 0 && (pos_out_base + B_out) / role.ratio > cs.top_k;
+        const bool can_union_cache = sparse_zone && cs.top_k == 512 && bstate->union_buf[c] != nullptr &&
+                                     bstate->union_layout.qgroups > 0 && bstate->union_layout.max_keys == 4 * 512;
+        if (can_union_cache) {
+          if (union_src[c] != sel_src) {
+            std::fill(union_valid[c].begin(), union_valid[c].end(), 0u);
+            union_src[c] = sel_src;
+          }
+          const int lead = std::min(B_out, (4 - (g_out0 & 3)) & 3);
+          const int align_start = g_out0 + lead;
+          const int align_end = g_out0 + B_out;
+          const int full_end = align_end & ~3;
+          const int full_rows = full_end > align_start ? full_end - align_start : 0;
+          if (full_rows > 0) {
+            const auto &ul = bstate->union_layout;
+            int32_t *u_ids = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.ids_off);
+            uint8_t *u_masks = bstate->union_buf[c] + ul.masks_off;
+            int32_t *u_counts = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.counts_off);
+            const int qg0 = align_start / 4;
+            const int qg1 = full_end / 4;
+            // Build any uncached 4-row Q-groups in contiguous runs once per shared index source.
+            for (int qg = qg0; qg < qg1;) {
+              if (union_valid[c][static_cast<size_t>(qg)]) {
+                ++qg;
+                continue;
+              }
+              int run_end = qg + 1;
+              while (run_end < qg1 && !union_valid[c][static_cast<size_t>(run_end)]) ++run_end;
+              csa_union_merge_esimd(q, cs.top_k, qg, run_end - qg, run_end * 4, *src_sel, u_ids, u_masks, u_counts);
+              for (int kq = qg; kq < run_end; ++kq) union_valid[c][static_cast<size_t>(kq)] = 1u;
+              qg = run_end;
+            }
+            if (lead > 0) {
+              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, lead, pos_out_base, pos_base, slot, ring_rows, w,
+                                    K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq, ol);
+            }
+            csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, full_rows, pos_out_base + lead, pos_base, slot,
+                                  ring_rows, w, K.win[ls].rows, win_src, src_kv, src_sel, align_start,
+                                  yq + static_cast<size_t>(lead) * hq * kCsaL,
+                                  ol + static_cast<size_t>(lead) * hq * kCsaL,
+                                  u_ids, u_masks, u_counts, ul.max_keys, qg0);
+            const int tail = align_end - full_end;
+            if (tail > 0) {
+              const int tail_off = lead + full_rows;
+              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, tail, pos_out_base + tail_off, pos_base, slot,
+                                    ring_rows, w, K.win[ls].rows, win_src, src_kv, src_sel, full_end,
+                                    yq + static_cast<size_t>(tail_off) * hq * kCsaL,
+                                    ol + static_cast<size_t>(tail_off) * hq * kCsaL);
+            }
+          } else {
+            csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
+                                  K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq, ol);
+          }
+        } else {
+          csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
+                                K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq, ol);
+        }
+      };
       auto run_csa_attn_out = [&](int b0, int B, int pos_base, int out_local0, int B_out, int g_out0, int pos_out_base,
-                                  bool reuse, const bf16 *qr_src, const bf16 *win_src) {
+                                  const bf16 *qr_src, const bf16 *win_src) {
         if (B_out > 0) {
           k::pf_dense(q, B_out, w.qb, qr_src + static_cast<size_t>(out_local0) * QR, QR,
                       k::PfOut{yq_buf, nullptr, hq * kCsaL}, a8);
           if (c == 0) pf_mark(kPfDense);
-          const bool tier_on = comp && kv_tier_ && kv_tier_->enabled();
-          const k::CsaKv dkv = tier_on ? kv_tier_->kv_for_decode(c, role.kv_src, K.kv[static_cast<size_t>(role.kv_src)]) : k::CsaKv{};
-          const k::CsaKv *src_kv = comp ? (tier_on ? &dkv : &K.kv[static_cast<size_t>(role.kv_src)]) : nullptr;
-          const int sel_src = reuse ? cand_l : role.topk_src;
-          const k::CsaSel *src_sel = comp ? &bstate->sel_layer[c][static_cast<size_t>(sel_src)] : nullptr;
-          const int ring_rows = K.win[ls].ring_rows > 0 ? K.win[ls].ring_rows : k::kCsaRing;
-          const bool sparse_zone = comp && role.ratio > 0 && (pos_out_base + B_out) / role.ratio > cs.top_k;
-          const bool can_union_cache = sparse_zone && cs.top_k == 512 && bstate->union_buf[c] != nullptr &&
-                                       bstate->union_layout.qgroups > 0 && bstate->union_layout.max_keys == 4 * 512;
-          if (can_union_cache) {
-            if (union_src[c] != sel_src) {
-              std::fill(union_valid[c].begin(), union_valid[c].end(), 0u);
-              union_src[c] = sel_src;
+          // fn(first output row, rows) for the part of each grid batch
+          auto by_grid = [&](auto &&fn) {
+            for (int g0 = 0; g0 < B; g0 += grid) {
+              const int lo = std::max(g0, out_local0), hi = std::min(g0 + grid, B);
+              if (lo < hi) fn(lo - out_local0, hi - lo);
             }
-            const int lead = std::min(B_out, (4 - (g_out0 & 3)) & 3);
-            const int align_start = g_out0 + lead;
-            const int align_end = g_out0 + B_out;
-            const int full_end = align_end & ~3;
-            const int full_rows = full_end > align_start ? full_end - align_start : 0;
-            if (full_rows > 0) {
-              const auto &ul = bstate->union_layout;
-              int32_t *u_ids = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.ids_off);
-              uint8_t *u_masks = bstate->union_buf[c] + ul.masks_off;
-              int32_t *u_counts = reinterpret_cast<int32_t *>(bstate->union_buf[c] + ul.counts_off);
-              const int qg0 = align_start / 4;
-              const int qg1 = full_end / 4;
-              // Build any uncached 4-row Q-groups in contiguous runs once per shared index source.
-              for (int qg = qg0; qg < qg1;) {
-                if (union_valid[c][static_cast<size_t>(qg)]) {
-                  ++qg;
-                  continue;
-                }
-                int run_end = qg + 1;
-                while (run_end < qg1 && !union_valid[c][static_cast<size_t>(run_end)]) ++run_end;
-                csa_union_merge_esimd(q, cs.top_k, qg, run_end - qg, run_end * 4, *src_sel, u_ids, u_masks, u_counts);
-                for (int kq = qg; kq < run_end; ++kq) union_valid[c][static_cast<size_t>(kq)] = 1u;
-                qg = run_end;
-              }
-              if (lead > 0) {
-                csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, lead, pos_out_base, pos_base, slot, ring_rows, w,
-                                      K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
-              }
-              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, full_rows, pos_out_base + lead, pos_base, slot,
-                                    ring_rows, w, K.win[ls].rows, win_src, src_kv, src_sel, align_start,
-                                    yq_buf + static_cast<size_t>(lead) * hq * kCsaL,
-                                    ol_buf + static_cast<size_t>(lead) * hq * kCsaL,
-                                    u_ids, u_masks, u_counts, ul.max_keys, qg0);
-              const int tail = align_end - full_end;
-              if (tail > 0) {
-                const int tail_off = lead + full_rows;
-                csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, tail, pos_out_base + tail_off, pos_base, slot,
-                                      ring_rows, w, K.win[ls].rows, win_src, src_kv, src_sel, full_end,
-                                      yq_buf + static_cast<size_t>(tail_off) * hq * kCsaL,
-                                      ol_buf + static_cast<size_t>(tail_off) * hq * kCsaL);
-              }
-            } else {
-              csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
-                                    K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
-            }
-          } else {
-            csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
-                                  K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
-          }
+          };
+          // A launch over two grid batches needs the kernel and the row groups of one batch: past the prefix that all rows
+          // share, or on the window alone with a last batch that keeps the 8-row groups.
+          const bool join = out_local0 == 0 && (g_out0 & 3) == 0 &&
+                            (comp ? (pos_out_base + grid) / role.ratio > cs.top_k : (B_out - 1) % grid + 1 >= 256);
+          auto attend_rows = [&](int r0, int rows) {
+            const size_t at = static_cast<size_t>(r0) * hq * kCsaL;
+            attend(pos_base, rows, g_out0 + r0, pos_out_base + r0, win_src, yq_buf + at, ol_buf + at);
+          };
+          if (join) attend_rows(0, B_out);
+          else by_grid(attend_rows);
           if (c == 0) pf_mark(kPfCsaAttn);
           if (hgn == 1) {
             k::pf_dense(q, B_out, w.oa, ol_buf, hq * kCsaL, k::PfOut{nullptr, oa_buf, w.oa.n}, a8);
           } else {
             csa_woa_batch_esimd(q, B_out, w.oa, cs.o_rank, ol_buf, hq * kCsaL, oa_buf, a8);
           }
-          if (const RowGather *own = gather_rows(g_out0, B_out, oa_buf, w.oa.n, ol_buf)) {
+          bool gathered = false;
+          by_grid([&](int r0, int rows) {
+            const RowGather *own = gather_rows(g_out0 + r0, rows, oa_buf + static_cast<size_t>(r0) * w.oa.n, w.oa.n, ol_buf);
+            if (!own) return;
+            gathered = true;
             // This card's rows of the four attn_output_a buffers of its socket, each through its card's slice.
-            const int rows = own->own();
-            for (int r = 0; r < RowGather::kRanks; ++r)
-              k::pf_dense(q, rows, S.csa.mate_ob[static_cast<size_t>(c)][ls][static_cast<size_t>(r)],
-                          ol_buf + static_cast<size_t>(r * rows) * w.oa.n, w.oa.n,
-                          k::PfOut{yf_base + static_cast<size_t>(own->part + r * rows) * H, nullptr, H}, a8);
-          } else {
+            k::pf_dense_slices(q, own->own(), S.csa.mate_ob[static_cast<size_t>(c)][ls], ol_buf, w.oa.n,
+                               k::PfOut{yf_base + static_cast<size_t>(own->part) * H, nullptr, H}, *a8);
+          });
+          if (!gathered) {
             k::pf_dense(q, B_out, w.ob, oa_buf, w.oa.n,
                         k::PfOut{yf_base + static_cast<size_t>(g_out0) * H, nullptr, H}, a8);
           }
@@ -3978,12 +4027,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           const int B_out = B - out_local0;
           const int g_out0 = b0 + out_local0;
           const int pos_out_base = static_cast<int>(pos0 + g_out0);
-          const int64_t bound = pos0 + static_cast<int64_t>(b0) + B;
-          const bool reuse = comp && cand_l >= 0 && role.topk_src > cand_l &&
-                             cs.layers[cand_l].ratio == role.ratio && bound / role.ratio <= cs.top_k;
           const bf16 *qr_b = batch_qr(b0);
           const bf16 *win_b = qr_b + static_cast<size_t>(B) * QR;
-          run_csa_attn_out(b0, B, pos_base, out_local0, B_out, g_out0, pos_out_base, reuse, qr_b, win_b);
+          run_csa_attn_out(b0, B, pos_base, out_local0, B_out, g_out0, pos_out_base, qr_b, win_b);
         }
         return true;
       };
@@ -4069,7 +4115,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         }
 
         // 3. Batched Wqb + online attention + Woa/Wob + win commit.
-        run_csa_attn_out(b0, B, pos_base, out_local0, B_out, g_out0, pos_out_base, reuse, qr_buf, win_buf);
+        run_csa_attn_out(b0, B, pos_base, out_local0, B_out, g_out0, pos_out_base, qr_buf, win_buf);
       }
     };
     auto ffn_mix = [&](sycl::queue &q, int c, int r0, int rows, const k::MhcScratch &scratch) {
