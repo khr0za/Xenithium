@@ -5,15 +5,8 @@
 // widths pair_cols picks, including a halved one), several calls back to back alternating the parity with new data each
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 // test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
-#include <linux/mempolicy.h>
-#include <sched.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +25,7 @@
 
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/comm/xgmi_keepalive.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
@@ -1382,76 +1376,6 @@ static void test_oct_prefill_folded(const xenithium::l0::Loader &loader, int fol
   for (void *p : mem) f.release(p);
 }
 
-// Two host threads on each socket that read the other socket's memory, to keep the link between the CPUs busy in both
-// directions. They stop with the object.
-class FarReads {
- public:
-  FarReads() {
-    cpu_set_t allowed;
-    CPU_ZERO(&allowed);
-    sched_getaffinity(0, sizeof allowed, &allowed);
-    for (int node = 0; node < 2; ++node) {
-      const std::string dir = "/sys/devices/system/node/node" + std::to_string(node) + "/cpu";
-      for (int cpu = CPU_SETSIZE - 1, left = 2; cpu >= 0 && left > 0; --cpu)
-        if (CPU_ISSET(cpu, &allowed) && access((dir + std::to_string(cpu)).c_str(), F_OK) == 0) {
-          threads_.emplace_back([this, cpu, node](std::stop_token stop) { read(stop, cpu, node); });
-          --left;
-        }
-    }
-    while (ready_ < static_cast<int>(threads_.size())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::this_thread::sleep_for(std::chrono::seconds(1));  // the link goes quiet, then the first milliseconds show its speed
-    last_ = std::chrono::steady_clock::now();
-    go_ = true;
-    go_.notify_all();
-    const auto start = last_;
-    for (const int ms : {1, 2, 5, 10, 20, 50, 100, 200}) {
-      std::this_thread::sleep_until(start + std::chrono::milliseconds(ms));
-      report("up to " + std::to_string(ms) + " ms");
-    }
-  }
-
-  bool ok() const { return bound_ == 4; }
-
-  // The speed since the last report.
-  void report(const std::string &when) {
-    const auto now = std::chrono::steady_clock::now();
-    const double ns = std::chrono::duration<double, std::nano>(now - last_).count();
-    const uint64_t to0 = bytes_[0].exchange(0), to1 = bytes_[1].exchange(0);
-    std::printf("[READS] %s: socket 1 to 0 %.1f GB/s, socket 0 to 1 %.1f GB/s\n", when.c_str(),
-                static_cast<double>(to0) / ns, static_cast<double>(to1) / ns);
-    last_ = now;
-  }
-
- private:
-  void read(std::stop_token stop, int cpu, int node) {
-    constexpr size_t kBytes = size_t(256) << 20, kStep = size_t(64) << 10;  // an L3 cache holds 32 MiB
-    cpu_set_t one;
-    CPU_ZERO(&one);
-    CPU_SET(cpu, &one);
-    void *p = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    const unsigned long far = 1ul << (node ^ 1);
-    // mbind uses one bit less of the mask than its count says: 3 for the two nodes.
-    const bool ok = p != MAP_FAILED && sched_setaffinity(0, sizeof one, &one) == 0 &&
-                    syscall(SYS_mbind, p, kBytes, MPOL_BIND, &far, 3ul, 0ul) == 0;
-    if (ok) std::memset(p, 1, kBytes);
-    bound_ += ok;
-    ++ready_;
-    go_.wait(false);
-    const auto *data = static_cast<const volatile uint8_t *>(p);
-    for (size_t at = 0; ok && !stop.stop_requested(); at = (at + kStep) % kBytes) {
-      for (size_t i = 0; i < kStep; i += 64) (void)data[at + i];
-      bytes_[node] += kStep;
-    }
-    if (p != MAP_FAILED) munmap(p, kBytes);
-  }
-
-  std::atomic<int> ready_ = 0, bound_ = 0;
-  std::atomic<bool> go_ = false;
-  std::atomic<uint64_t> bytes_[2] = {0, 0};  // read by each socket since the last report
-  std::chrono::steady_clock::time_point last_;
-  std::vector<std::jthread> threads_;  // last: they stop before the rest goes
-};
-
 // Fused eight-card sums as a 2,017-row prompt submits them (fold 8, 1,024 then 993 tokens, four sums a layer, 40 layers),
 // timed by hop: [WIREHOP] lines on stderr, four for each layer. Opt-in (--shader-hop-profile). Shader ring only: no
 // same-socket copy-engine command runs, not even the prewarm.
@@ -1540,24 +1464,29 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader) {
   expect(fused, "shader hop profile set-up: fused eight-card sums supported");
   if (!fused) return;
 
-  // Hop 3 has a fast and a slow speed. If the link between the CPUs narrows when it has little traffic, the runs with host
-  // reads across the sockets are fast, and the last run, without them, is slow again.
+  // Hop 3 is slow while the link between the CPUs is narrow (xgmi_keepalive.hpp). On a host that fixes the link's width the
+  // runs without host reads are fast too. The others compare the paces of the reads, 1,000 being no pause at all.
+  constexpr double kPace = k::XgmiKeepalive::kPaceGbps;
   struct Run {
-    bool drain, reads;
+    bool drain;
+    double pace_gbps;  // 0: no host reads
   };
-  for (const auto [drain, reads] : {Run{false, false}, {true, false}, {false, true}, {true, true}, {true, false}}) {
+  for (const auto [drain, pace] : {Run{false, 0.0}, {true, 0.0}, {true, 1.5}, {true, kPace}, {true, 6.0}, {true, 1000.0},
+                                   {false, kPace}, {true, 0.0}}) {
+    char reads_name[64] = "";
+    if (pace > 0.0) std::snprintf(reads_name, sizeof reads_name, ", host reads at %.1f GB/s each way", pace);
     const std::string name = "shader ring, fold 8, 160 fused sums, " +
-                             std::string(drain ? "queues emptied every 4 sums" : "back to back") +
-                             (reads ? ", host reads across the sockets" : "");
+                             std::string(drain ? "queues emptied every 4 sums" : "back to back") + reads_name;
     std::this_thread::sleep_for(std::chrono::seconds(1));  // start cool, and let the last [WIREHOP] lines out
     std::printf("[RUN] %s\n", name.c_str());
-    std::optional<FarReads> far;
-    if (reads) expect(far.emplace().ok(), "host reads: four threads on their CPUs, memory on the other socket");
+    std::optional<k::XgmiKeepalive> reads;
+    if (pace > 0.0) expect(reads.emplace(pace).ready(), "host reads: threads and memory on both sockets");
     for (int c = 0; c < kC; ++c) {
       const Card &b = cards[c];
       k::mhc_pre(f.compute(c), s, kCap, b.res, b.weights, b.scratch, b.norm, b.x, b.mix);
     }
     f.drain();
+    if (reads) reads->start();
     const auto start = std::chrono::steady_clock::now();
     const auto submit = [&](int c, int lo, int hi) {
       const Card &b = cards[c];
@@ -1579,8 +1508,13 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader) {
     }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
     std::printf("[TIME] %s: %.2f us per token (sum and mHC)\n", name.c_str(), us / (kCalls / 2 * (kTokens[0] + kTokens[1])));
-    if (far) far->report("during the sums");
-    far.reset();
+    if (reads) {
+      reads->stop();
+      std::printf("[READS] socket 1 to 0 %.1f GB/s, socket 0 to 1 %.1f GB/s, the link was narrow again %d times\n",
+                  static_cast<double>(reads->bytes_to(0)) * 1e-3 / us, static_cast<double>(reads->bytes_to(1)) * 1e-3 / us,
+                  reads->narrowed());
+      reads.reset();
+    }
 
     size_t differ = 0, not_finite = 0;
     int timeouts = 0;

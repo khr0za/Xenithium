@@ -4307,7 +4307,7 @@ static void bind_socket_one(uint32_t *flag) {
   for (auto addr : seen)
     if (addr == base) return;
   const unsigned long mask = 1ul << 1;
-  syscall(SYS_mbind, reinterpret_cast<void *>(base), page, MPOL_BIND, &mask, 2ul, MPOL_MF_MOVE);
+  syscall(SYS_mbind, reinterpret_cast<void *>(base), page, MPOL_BIND, &mask, sizeof mask * 8, MPOL_MF_MOVE);
   seen[next++ % 8] = base;
 #else
   (void)flag;

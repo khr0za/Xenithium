@@ -48,6 +48,7 @@
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/attention/csa_pf_attn.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/comm/xgmi_keepalive.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
@@ -3100,6 +3101,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
   kv_tier_prepare_write(slot, pos0, n);
+  const k::ScopedXgmiKeepalive keepalive(nc_ == 8);
   const auto t_all = std::chrono::steady_clock::now();
   // With the live exchange (XEN_DS_PROMPT_STREAM_XCHG): each card's hot tables as the store places the experts now. The
   // exchange changes the store and the cards' tables only in tick(), at a decode step boundary, and prefill_group calls
