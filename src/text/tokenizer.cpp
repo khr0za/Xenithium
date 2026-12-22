@@ -234,6 +234,9 @@ size_t match_punct_space(const char32_t *c, size_t hi, size_t i) {
 }
 
 // ---- Mistral Tekken v15 pre-tokenizer & base64 decoder -----------------------------------------------
+// The pattern match_tekken implements; a file with another one is refused.
+constexpr std::string_view kTekkenPattern =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 size_t match_tekken(const char32_t *c, size_t n, size_t i) {
   const char32_t x = c[i];
   const bool lead_ok = !is_nl(x) && !uni::is_letter(x) && !uni::is_number(x);
@@ -562,6 +565,7 @@ struct Tokenizer::Impl {
   bool o200k = false;  // the pre-tokenizer is the o200k expression (match_o200k: inkling2, Muse-Glimmer-1.5)
   bool tekken = false;  // Mistral tekken.json (Tiktoken-style lowest-rank BPE)
   int32_t tekken_special_count = 0;
+  size_t tekken_longest = 0;  // bytes of the longest token
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
   // becomes its UTF-8 bytes' <0xXX> tokens; decoding maps U+2581 back to ' ', joins each run of byte tokens (a run that is
@@ -836,6 +840,7 @@ bool Tokenizer::Impl::load_tekken(const json::Value &root, const std::string &pa
   const json::Value *vocab = root.get_array("vocab");
   const json::Value *specs = root.get_array("special_tokens");
   if (!cfg || !vocab) return fail("tekken.json: config or vocab missing");
+  if (const std::string *rx = cfg->get_string("pattern"); !rx || *rx != kTekkenPattern) return fail("tekken.json: config.pattern not implemented");
   const json::Value *v_total = cfg->get("default_vocab_size");
   const json::Value *v_spec = cfg->get("default_num_special_tokens");
   int32_t vocab_size_cfg = (v_total && v_total->is_int()) ? static_cast<int32_t>(std::stoll(v_total->str)) : 0;
@@ -857,6 +862,7 @@ bool Tokenizer::Impl::load_tekken(const json::Value &root, const std::string &pa
     if (!decode_base64(*tb, decoded)) return fail("tekken.json: invalid base64 in vocab");
     int32_t id = rank + tekken_special_count;
     by_bytes.emplace(decoded, id);
+    tekken_longest = std::max(tekken_longest, decoded.size());
     by_id[static_cast<size_t>(id)] = decoded;
   }
   for (int b = 0; b < 256; ++b) {
@@ -908,49 +914,57 @@ void Tokenizer::Impl::bpe_tekken(std::string_view bytes, std::vector<int32_t> &o
       return;
     }
   }
-  const size_t n = bytes.size();
-  struct Part {
-    size_t start;
-    int32_t rank;
+  // As merge(), but any two neighbours whose joined bytes are a token may merge, by its rank (the id's order).
+  struct Sym {
+    int32_t start, end, prev, next;
   };
-  std::vector<Part> parts(n + 1);
-  auto lookup_rank = [&](size_t a, size_t b) -> int32_t {
-    auto it = by_bytes.find(std::string(bytes.substr(a, b - a)));
-    return it == by_bytes.end() ? INT32_MAX : it->second;
+  struct Cand {
+    int32_t id, pos, end;
+    bool operator>(const Cand &o) const { return id != o.id ? id > o.id : pos > o.pos; }
   };
-  for (size_t i = 0; i <= n; ++i) parts[i] = {i, INT32_MAX};
-  for (size_t i = 0; i + 1 < n; ++i) parts[i].rank = lookup_rank(parts[i].start, parts[i + 2].start);
-  while (parts.size() > 2) {
-    int32_t best_rank = INT32_MAX;
-    size_t best_i = 0;
-    for (size_t i = 0; i + 2 < parts.size(); ++i) {
-      if (parts[i].rank < best_rank) {
-        best_rank = parts[i].rank;
-        best_i = i;
-      }
-    }
-    if (best_rank == INT32_MAX) break;
-    parts.erase(parts.begin() + static_cast<ptrdiff_t>(best_i + 1));
-    if (best_i + 2 < parts.size()) parts[best_i].rank = lookup_rank(parts[best_i].start, parts[best_i + 2].start);
-    else parts[best_i].rank = INT32_MAX;
-    if (best_i > 0) parts[best_i - 1].rank = lookup_rank(parts[best_i - 1].start, parts[best_i + 1].start);
+  const int32_t n = static_cast<int32_t>(bytes.size());
+  std::vector<Sym> sym(static_cast<size_t>(n));
+  std::vector<int32_t> ids(static_cast<size_t>(n));
+  for (int32_t i = 0; i < n; ++i) {
+    sym[i] = {i, i + 1, i - 1, i + 1 < n ? i + 1 : -1};
+    ids[i] = byte_id[static_cast<uint8_t>(bytes[static_cast<size_t>(i)])];
   }
-  std::vector<int32_t> ids;
-  ids.reserve(parts.size() - 1);
-  for (size_t i = 0; i + 1 < parts.size(); ++i) {
-    auto it = by_bytes.find(std::string(bytes.substr(parts[i].start, parts[i + 1].start - parts[i].start)));
-    if (it != by_bytes.end()) {
-      ids.push_back(it->second);
-    } else {
-      for (size_t k = parts[i].start; k < parts[i + 1].start; ++k) ids.push_back(byte_id[static_cast<uint8_t>(bytes[k])]);
+  std::vector<Cand> heap;
+  heap.reserve(static_cast<size_t>(n));
+  std::string joined;
+  auto push = [&](int32_t p) {
+    if (sym[p].next < 0) return;
+    const int32_t end = sym[sym[p].next].end;
+    if (static_cast<size_t>(end - sym[p].start) > tekken_longest) return;
+    joined.assign(bytes.substr(static_cast<size_t>(sym[p].start), static_cast<size_t>(end - sym[p].start)));
+    if (const auto it = by_bytes.find(joined); it != by_bytes.end()) {
+      heap.push_back({it->second, p, end});
+      std::push_heap(heap.begin(), heap.end(), std::greater<>());
     }
+  };
+  for (int32_t i = 0; i + 1 < n; ++i) push(i);
+  while (!heap.empty()) {
+    std::pop_heap(heap.begin(), heap.end(), std::greater<>());
+    const Cand c = heap.back();
+    heap.pop_back();
+    Sym &l = sym[c.pos];
+    // stale: the left side is gone or grew past it, or the right side grew
+    if (ids[c.pos] < 0 || l.next < 0 || sym[l.next].end != c.end) continue;
+    const int32_t r = l.next;
+    ids[c.pos] = c.id;
+    l.end = c.end;
+    l.next = sym[r].next;
+    if (l.next >= 0) sym[l.next].prev = c.pos;
+    ids[r] = -1;  // dead
+    if (l.prev >= 0) push(l.prev);
+    push(c.pos);
   }
+  std::erase(ids, -1);
   out.insert(out.end(), ids.begin(), ids.end());
-  if (bytes.size() <= 128) {
-    std::lock_guard<std::mutex> lock(cache_mu);
-    if (cache.size() >= kCacheMax) cache.clear();
-    cache.emplace(std::string(bytes), std::move(ids));
-  }
+  if (bytes.size() > 128) return;
+  std::lock_guard<std::mutex> lock(cache_mu);
+  if (cache.size() >= kCacheMax) cache.clear();
+  cache.emplace(std::string(bytes), std::move(ids));
 }
 
 // Added tokens: matched on the raw text first (a normalised one only when there is no normaliser: then the two match

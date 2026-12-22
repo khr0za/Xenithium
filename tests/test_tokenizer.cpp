@@ -7,9 +7,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -632,7 +634,70 @@ std::string golden(const char *env, const char *file) {
 
 }  // namespace
 
+// Tekken (tekken.json): a small vocabulary of its own. The merges against the plain form of the rule (the lowest-ranked
+// neighbours whose joined bytes are a token, leftmost first), a long run, and a split pattern it does not implement.
+void test_tekken() {
+  std::string dir = (std::filesystem::temp_directory_path() / "xenithium-tekken-XXXXXX").string();
+  CHECK(::mkdtemp(dir.data()), "mkdtemp");
+  const std::vector<std::string> joined = {"--", "ab", "bc", "abc", "----", "ca", "aa", "aab", "--------", "bca", "cab", "abcab"};
+  const std::string pattern =
+      R"([^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+)";
+  auto base64 = [](const std::string &b) {
+    static const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    for (size_t i = 0; i < b.size(); i += 3) {
+      uint32_t x = 0;
+      for (size_t j = 0; j < 3; ++j) x = x << 8 | (i + j < b.size() ? static_cast<uint8_t>(b[i + j]) : 0);
+      for (size_t j = 0; j < 4; ++j) o += i + j <= b.size() ? t[x >> (18 - 6 * j) & 63] : '=';
+    }
+    return o;
+  };
+  auto write = [&](const std::string &rx) {
+    std::ofstream f(dir + "/tekken.json");
+    f << R"({"config":{"pattern":")" << rx << R"(","default_vocab_size":)" << 10 + 256 + joined.size()
+      << R"(,"default_num_special_tokens":10,"version":"v15"},"special_tokens":[{"rank":1,"token_str":"<s>","is_control":true}],"vocab":[)";
+    for (size_t i = 0; i < 256 + joined.size(); ++i)
+      f << (i ? "," : "") << R"({"rank":)" << i << R"(,"token_bytes":")" << base64(i < 256 ? std::string(1, static_cast<char>(i)) : joined[i - 256]) << "\"}";
+    f << "]}";
+  };
+  auto plain = [&](const std::string &text) {
+    std::vector<std::string> part;
+    for (char c : text) part.emplace_back(1, c);
+    auto rank = [&](const std::string &b) { return b.size() == 1 ? static_cast<size_t>(static_cast<uint8_t>(b[0])) : 256 + static_cast<size_t>(std::find(joined.begin(), joined.end(), b) - joined.begin()); };
+    for (;;) {
+      size_t best = 256 + joined.size(), at = 0;
+      for (size_t i = 0; i + 1 < part.size(); ++i)
+        if (const size_t r = rank(part[i] + part[i + 1]); r < best) best = r, at = i;
+      if (best == 256 + joined.size()) break;
+      part[at] += part[at + 1];
+      part.erase(part.begin() + static_cast<ptrdiff_t>(at) + 1);
+    }
+    std::vector<int32_t> ids;
+    for (const auto &p : part) ids.push_back(static_cast<int32_t>(10 + rank(p)));
+    return ids;
+  };
+  write(pattern);
+  std::string err;
+  tx::Tokenizer tok, other;
+  const bool loaded = tok.load(dir, err);
+  CHECK(loaded, "tekken load: %s", err.c_str());
+  if (loaded) {
+    uint32_t x = 1;
+    for (int n = 1; n < 200; ++n) {
+      std::string text;
+      for (int i = 0; i < n; ++i) x = x * 1664525 + 1013904223, text += "abc"[(x >> 16) % 3];  // one letter run = one piece
+      CHECK(tok.encode(text) == plain(text), "tekken merges of %s", text.c_str());
+    }
+    const auto run = tok.encode(std::string(100003, '-'));
+    CHECK(run.size() == 12500 + 2 && run.front() == 10 + 264 && run.back() == 10 + '-', "tekken long run: %zu ids", run.size());
+  }
+  write(R"(\\S+|\\s+)");
+  CHECK(!other.load(dir, err) && err.find("pattern") != std::string::npos, "another split pattern must be refused: %s", err.c_str());
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
+  test_tekken();
   test_utf8();
   test_stop_matcher();
   // byte-level (Qwen family), SentencePiece-style (Nanbeige4.3) and Flint; XENITHIUM_TOKENIZER_MODEL[_SP] /
