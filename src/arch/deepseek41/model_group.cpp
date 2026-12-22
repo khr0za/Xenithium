@@ -2416,6 +2416,15 @@ void Model::setup_group(const l0::Loader &loader) {
     // Allocate selections layer-major in compacted reusable slots (cur_sel + cand_src) so batched CSA reads
     // contiguous [G] arrays while P.sel[ch][l] keeps its exact per-chunk views with zero extra VRAM.
     int32_t *cursor = sel_bytes ? static_cast<int32_t *>(dev(NC * sel_bytes)) : nullptr;
+    if (cursor && nc_ >= 4) {
+      // The socket's other cards read this buffer (csa_index_gather). Make it resident there while the queues are idle.
+      q.wait();
+      const int sock = c & ~3;
+      for (int o = sock; o < std::min(sock + 4, nc_); ++o)
+        if (o != c)
+          l0::check(zeContextMakeMemoryResident(fab_.ze_context(), fab_.ze_device(static_cast<size_t>(o)), cursor, NC * sel_bytes),
+                    "CSA selection peer residency");
+    }
     auto take = [&](size_t n) {
       int32_t *start = cursor;
       cursor += Rcap * n;
