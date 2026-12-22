@@ -4725,11 +4725,11 @@ void BatchEngine::loop() {
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
         if (pf_decoding && !lp_long) n = std::min(n, budget_rows());
         if (pf_decoding && !lp_long) {
-          // a budgeted call keeps snap_align's rule too (a multiple of it, no tail under it left behind): the model's
+          // a budgeted call keeps the model's alignment rule too (a multiple of it, no tail under it left behind): the model's
           // calls of fewer rows run another GDN path (the chunked scan needs 64-row chunks), which gives other bits than
           // one call. With mixed_itl_cap active, enforce the hard 256-token prefill chunk cap and never let large
           // alignment (e.g. PP2 align=2048) or tail absorption inflate a mixed-load prefill call past 256 rows.
-          const int64_t al = std::max(1, m_.snap_align()), rem = static_cast<int64_t>(q.prompt.size() - q.prefilled);
+          const int64_t al = std::max(1, m_.prefill_budget_align()), rem = static_cast<int64_t>(q.prompt.size() - q.prefilled);
           int64_t nn = n;
           if (mixed_itl_cap) {
             const int64_t cfg_cap = (cfg_.itl_guard && cfg_.itl_max_prefill_rows > 0)
