@@ -853,15 +853,28 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       rr[static_cast<size_t>(k)] = 1 + d;
       total += rr[static_cast<size_t>(k)];
     }
-    while (total > R) {
+    // Below R the cut goes on (several requests, not on an exploring step) and the rows with the most expected
+    // tokens per ms run: drafts of every source (the drafter, a suffix match) pay for their rows here.
+    const bool gate = N > 1 && N <= kSeqMax && !lk_only && !explore_now_ && !m_.depth_fixed(N) && m_.spec_cost_rows(N, N, true) > 0;
+    bool drafting = false;
+    double tok = N, best_tps = -1;
+    std::vector<int> best_rr;
+    for (int k = 0; k < N && gate; ++k) {
+      const Req &r = *active_[dec[static_cast<size_t>(k)]];
+      drafting |= !r.lk_used && !r.drafts.empty();
+      for (int d = 1; d < rr[static_cast<size_t>(k)]; ++d) tok += row_gain(r, d, r.lk_used);
+    }
+    for (;;) {
+      if (gate && total <= R)
+        if (const double ms = het_step_ms(N, total, drafting); ms > 0 && tok / ms > best_tps) best_tps = tok / ms, best_rr = rr;
+      if (total <= (gate ? N : R)) break;
       int w = -1;
       double w_gain = 0.0;
       for (int k = 0; k < N; ++k) {
         if (rr[static_cast<size_t>(k)] <= 1) continue;
         const Req &r = *active_[dec[static_cast<size_t>(k)]];
         const int cur_d = rr[static_cast<size_t>(k)] - 1;
-        const double g = r.lk_used ? lookup_row_gain(r.sam ? r.sam->rate() : 0.90f, cur_d)
-                                   : (expected_tokens(r, cur_d) - expected_tokens(r, cur_d - 1));
+        const double g = row_gain(r, cur_d, r.lk_used);
         if (w < 0 || g < w_gain) {
           w = k;
           w_gain = g;
@@ -870,7 +883,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       if (w < 0) break;
       --rr[static_cast<size_t>(w)];
       --total;
+      tok -= w_gain;
     }
+    if (!best_rr.empty()) rr = std::move(best_rr);
     // Keep active slot ordering stable across steps in zero-pad BatchWindow mode so PP2 microbatch 0
     // retains stable slot membership when draft lengths vary across slots.
     // Keep B=1 variable lookup proposals on exact canonical zero-pad verify buckets (and quantized draftless buckets).
@@ -1405,7 +1420,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // one depth for all (pick_depth); where that is no drafts and the model takes unequal segments, each going
   // request its own depth (pick_layout: some draft, the rest run one row)
   std::vector<int> req_depth;
-  int depth = (!lk_only && going > 0) ? pick_depth(going_i, eff_draft_depth(going)) : 0;
+  const bool het_fill = !lk_only && het_win && going > 1 && going <= kSeqMax && !m_.depth_fixed(going) &&
+                        m_.spec_cost_rows(going, going, true) > 0;  // the water-fill below sets each request's depth
+  bool plain_probe = false;  // the next step runs one row per request, to time it
+  int depth = (!lk_only && !het_fill && going > 0) ? pick_depth(going_i, eff_draft_depth(going)) : 0;
   // one going request that accepted wide_from() or more drafts drafts the wide block next
   int wide = lk_only ? 0 : m_.wide_depth();
   if (cfg_.batch_depth_cap.size() > 1 && cfg_.batch_depth_cap[1] >= 0) wide = std::min(wide, eff_draft_depth(1));
@@ -1414,9 +1432,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   lay_steady_ = true;  // every request drafting after this step drafted after the last one too
   if (lk_only) {
     if (uneq) req_depth.assign(static_cast<size_t>(going), 0);
-  } else if (het_win && going > 1 && !m_.depth_fixed(going) && m_.spec_cost_rows(going, going, true) > 0) {
-    // Global multi-slot draft budget allocation (#50): marginal-gain water-filling across
-    // concurrent slots using the model's U(R) cost curve up to step_rows_at(going) (<= 64).
+  } else if (het_fill) {
+    // Global multi-slot draft budget allocation (#50): marginal-gain water-filling across concurrent slots up to
+    // step_rows_at(going) (<= 64), by the measured step times (het_step_ms). No drafts at all is one of its layouts:
+    // a plain step is timed midway between two exploring steps (with poor drafts, every 4th step until it has a time).
     const int R = std::min(m_.step_rows_at(going), kHetRows);
     int dcap = std::min({kDepthMax, m_.layout_depth(going), m_.seg_rows_max() - 1, std::max(0, R - going)});
     if (!cfg_.batch_depth_cap.empty()) {
@@ -1426,7 +1445,16 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     req_depth.assign(static_cast<size_t>(going), 0);
     if (dcap > 0) {
       const uint64_t ex = static_cast<uint64_t>(std::max(0, cfg_.depth_explore));
-      if (ex > 0 && spec_steps_ % ex == 0) {
+      int &held = cur_k_[going];  // the requests that draft (0: a plain layout)
+      bool seen = true;
+      double first_ok = 0;  // the mean acceptance of a first draft
+      for (const size_t i : going_i) {
+        seen &= active_[i]->acc_n[0] >= kGainObs;
+        first_ok += (expected_tokens(*active_[i], 1) - 1.0) / going;
+      }
+      // Good drafts need no plain time early: a wide step costs no more per row than a plain one.
+      const bool probe_early = ver_n_[going][going] < 3 && spec_steps_ % 4 == 2 && first_ok < 0.8;
+      if (ex > 0 && spec_steps_ % (held == 0 && seen ? 4 * ex : ex) == 0) {
         explore_now_ = true;
         int rem = std::max(0, R - going);
         const int base_e = std::min(dcap, rem / going);
@@ -1439,16 +1467,21 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
           req_depth[idx] += add;
           rem -= add;
         }
+      } else if (ex > 1 && held != 0 && (spec_steps_ % ex == ex / 2 || probe_early)) {
+        plain_probe = true;
       } else {
         std::vector<int> cur(static_cast<size_t>(going), 0);
         std::vector<double> next_g(static_cast<size_t>(going), 0.0);
         for (int j = 0; j < going; ++j) {
           const Req &r = *active_[going_i[static_cast<size_t>(j)]];
-          next_g[static_cast<size_t>(j)] = expected_tokens(r, 1) - 1.0;
+          next_g[static_cast<size_t>(j)] = row_gain(r, 1, false);
         }
         double expected = static_cast<double>(going);
-        const double ms0 = m_.spec_cost_rows(going, going, false);
+        const double ms0 = het_step_ms(going, going, false);
         double best_tps = ms0 > 0 ? expected / ms0 : 0.0;
+        const double plain_tps = best_tps;
+        // drafting starts again only by a margin: its first pass also reads the context rows deferred meanwhile
+        if (held == 0) best_tps *= 1 + kLayMargin;
         const int max_extra = std::max(0, R - going);
         for (int k = 1; k <= max_extra; ++k) {
           int best_j = -1;
@@ -1465,16 +1498,22 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
           expected += best_g;
           if (nd < dcap) {
             const Req &r = *active_[going_i[bj]];
-            next_g[bj] = expected_tokens(r, nd + 1) - expected_tokens(r, nd);
+            next_g[bj] = row_gain(r, nd + 1, false);
           } else {
             next_g[bj] = 0.0;
           }
-          const double ms = m_.spec_cost_rows(going, going + k, true);
+          const double ms = het_step_ms(going, going + k, true);
           if (ms > 0 && expected / ms > best_tps) {
             best_tps = expected / ms;
             req_depth = cur;
           }
         }
+        const int k = static_cast<int>(std::count_if(req_depth.begin(), req_depth.end(), [](int d) { return d > 0; }));
+        static const bool trace = util::env_starts_with_one("XEN_DEPTH_TRACE");
+        if (trace && (k == 0) != (held == 0))
+          std::fprintf(stderr, "engine: window at %d sequences: %d draft, %d before (plain %.4f, best %.4f tokens per ms)\n",
+                       going, k, held, plain_tps, best_tps);
+        held = k;
       }
     }
   } else if (uneq && going > 0 && depth == 0) {
@@ -1509,7 +1548,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<SuffixProposal> sam_props(static_cast<size_t>(N));
   std::vector<uint8_t> sam_replace(static_cast<size_t>(N), 0);
   std::vector<int> sam_caps(static_cast<size_t>(N), 0);
-  if (cfg_.lookup > 0 && going > 0) {
+  if (cfg_.lookup > 0 && going > 0 && !plain_probe) {
     const int min_m = sam_min_match();
     const int step_rows = lk_only ? lk_only_rows : m_.step_rows_at(going);
     const int model_seg_max = lk_only ? lk_only_seg_max : m_.seg_rows_max();
@@ -1834,6 +1873,9 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
       r.lk_used = true;
       return;
     }
+    // Between several streams each row must pay: a recycled token (one token of context) seldom does, and its misses
+    // would lower the rate that the suffix matches are valued by.
+    if (going > 1 && !lk_only) return;
     // Zero-cost ACL 2025 Token Recycling fallback when no suffix/REST match exists.
     const int rec_nodes = native_tree
                               ? static_cast<int>(std::min<int64_t>(one_rows[0] - 1, std::max<int64_t>(0, m_.capacity() - r.pos - 1)))
@@ -2112,14 +2154,28 @@ double BatchEngine::ver_est(int N, int rows) const {
   const int R = std::min(m_.step_rows_at(N), kHetRows);
   if (rows < N || rows > R) return 0;
   if (ver_n_[N][rows] >= 3) return ver_ms_[N][rows];
-  double best = 0;
-  int bd = 1 << 30;
-  for (int r2 = N; r2 <= R; ++r2) {
-    const double a = m_.spec_cost_rows(N, rows, false), b = m_.spec_cost_rows(N, r2, false);
-    if (ver_n_[N][r2] < 3 || a <= 0 || b <= 0) continue;
-    if (std::abs(r2 - rows) < bd) bd = std::abs(r2 - rows), best = ver_ms_[N][r2] * a / b;
-  }
-  return best;
+  const double a = m_.spec_cost_rows(N, rows, false);
+  if (a <= 0) return 0;
+  for (int off = 1; off <= R - N; ++off)  // the nearest measured count, the lower one first
+    for (const int r2 : {rows - off, rows + off}) {
+      if (r2 < N || r2 > R || ver_n_[N][r2] < 3) continue;
+      if (const double b = m_.spec_cost_rows(N, r2, false); b > 0) return ver_ms_[N][r2] * a / b;
+    }
+  return 0;
+}
+
+// ms of a window step: the measured verify plus the model's drafting pass, else the model's whole cost.
+double BatchEngine::het_step_ms(int N, int rows, bool drafting) const {
+  const double m = m_.spec_cost_rows(N, rows, drafting), v = ver_est(N, rows);
+  return v > 0 ? v + m - m_.spec_cost_rows(N, rows, false) : m;
+}
+
+// The tokens the d-th draft row of r is expected to give. A request the drafter was seldom tried on counts as a good
+// one: its first steps draft, and the acceptance they show decides the later ones.
+double BatchEngine::row_gain(const Req &r, int d, bool lookup) const {
+  if (lookup) return lookup_row_gain(r.sam ? r.sam->rate() : 0.90f, d);
+  if (r.acc_n[0] < kGainObs) return lookup_row_gain(0.90f, d);
+  return expected_tokens(r, d) - expected_tokens(r, d - 1);
 }
 
 // Two classes. The one depth for all (pick_depth, d > 0) leaves max_rows - N (1 + d) rows free; k of the N going
@@ -2550,11 +2606,15 @@ bool BatchEngine::is_free(int slot) const { return std::find(free_slots_.begin()
 // down to snap_align, and at least snap_align rows before the prompt's end (on the dense 27B the rows of a call under 64
 // rows differ in the last bits from the same rows inside a longer call; 64+ rows at multiples of 64 are bit-identical),
 // so both sides of the cut keep a cold prefill's numerics. -1: no cut.
+// A cold prompt without a mark that fits one call leaves no snapshot at all: with StepModel::snap_unmarked its end is the mark.
 int64_t BatchEngine::pc_cut(const Req &r) const {
-  if (!pc_on_ || r.params.prefix_mark < 0 || r.params.prefix_mark < cfg_.prefix_mark_min) return -1;
+  if (!pc_on_) return -1;
   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
-  const int64_t mk = std::min<int64_t>(r.params.prefix_mark, TN - 1);
-  const int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
+  const bool unmarked = r.params.prefix_mark < 0 && r.cached == 0 && TN <= m_.prefill_chunk() && m_.snap_unmarked();
+  const int64_t mark = unmarked ? TN : r.params.prefix_mark;
+  if (mark < 0 || mark < cfg_.prefix_mark_min) return -1;
+  const int64_t mk = std::min<int64_t>(mark, TN - 1);
+  const int64_t a = std::min<int64_t>(mark / al * al, (TN - al) / al * al);
   // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)
   if (cfg_.prefix_mark_last) {
     const int64_t ch = std::max(1, m_.prefill_chunk()), a2 = mk / al * al;
@@ -3916,21 +3976,26 @@ void BatchEngine::loop() {
       size_t best = active_.size();
       bool decoding = false;
       bool any_cohort_pf = false;
-      int pf_waiting = 0;
+      int pf_waiting = 0, n_decoding = 0;
+      bool short_tails = true;  // every waiting prompt's rest fits one call beside decode
       uint64_t max_pf_id = 0;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         if (r.prefilled == r.prompt.size()) {
           decoding |= r.next >= 0;
+          n_decoding += r.next >= 0;
           continue;
         }
         ++pf_waiting;
+        short_tails &= r.prompt.size() - r.prefilled <= static_cast<size_t>(kMixedPrefillCap);
         max_pf_id = std::max(max_pf_id, r.id);
         if (cohort_prefill_ && r.id <= cohort_max_id_) any_cohort_pf = true;
       }
       if (cfg_.prefill_cohort) {
         if (cohort_prefill_ && !any_cohort_pf) cohort_prefill_ = false;
-        if (!decoding && pf_waiting >= 2 && !cohort_prefill_) {
+        // The tails of a burst of cached prompts drain together also when its first requests decode already: the few
+        // wait for the many, one short call each, and the batch decodes full.
+        if ((!decoding || (short_tails && pf_waiting > n_decoding)) && pf_waiting >= 2 && !cohort_prefill_) {
           cohort_prefill_ = true;
           cohort_max_id_ = max_pf_id;
         }

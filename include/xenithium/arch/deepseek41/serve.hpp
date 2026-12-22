@@ -478,6 +478,8 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   }
   int snap_align() const override { return snap_capacity() > 0 ? kPrefixAlign : alignment_; }
   bool prefix_strict() const override { return false; }
+  // The chat template has no marker that the server finds, so its prompts carry no prefix_mark.
+  bool snap_unmarked() const override { return snap_capacity() > 0; }
   int kv_page_tokens() const override { return kPrefixAlign; }
   int64_t kv_pool_tokens() const override {
     if constexpr (kKvPool) return m_.kv_pool_tokens();
