@@ -310,7 +310,10 @@ constexpr Setting kEntries[] = {
          "one for the host (the slowest card, the expert exchange, and with `XEN_MTP_PROFILE=1` the draft pass and the KDA recovery). Empty or 0: "
          "off.\n"
          "\n"
-         "Takes: - decode speed: a profiled step is slower than the others, and every queue collects timestamps. Never use it to measure speed."},
+         "Takes: - decode speed: a profiled step is slower than the others, and every queue collects timestamps. Never use it to measure speed.\n"
+         "\n"
+         "DeepSeek-V4.1-Flash on PP2 x TP4: every step graph also records GPU cycle stamps between its launches, and the log gets one line per stage "
+         "for each N steps of a row count (1: 64) with the mean ms of each part."},
     {.key = "XEN_MTP_PROFILE", .label = "MTP draft profile (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash diagnostic with XEN_PROFILE_STEP: the step profile's host line also times the draft pass and the KDA recovery. On only with "

@@ -53,6 +53,9 @@ class Pp2DecodePipeline {
     int split = 0;
   };
   virtual StageInfo pp2_stage_info() const { return {}; }
+
+  // The engine picks the rows of a half (Pp2RowBudget). false: draft_depth fixes them.
+  virtual bool pp2_auto_rows() const { return false; }
 };
 
 // Minimum active decoding requests required to enter deterministic 2-microbatch PP2 decode.

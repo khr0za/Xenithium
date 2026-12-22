@@ -39,6 +39,21 @@ struct Model::Sets {
 
 // One card's per-step buffers, the sequence's states and the wires. Step buffers hold kStepRows64 rows, zeroed, so rows
 // past a step's live rows stay finite for the GEMMs' row shapes.
+// The parts of a PP2 x TP4 step that XEN_PROFILE_STEP times. A part ends at its stamp and starts at the one before.
+enum class StepPart : uint8_t { start, embed, engram_wait, engram, mhc, csa_prep, csa_idx, csa_attn, attn_sum_mhc, capture, moe, moe_and_sum, moe_sum_mhc, head, count };
+
+// One card's stamps: a GPU cycle count (kernels::stamp) between two launches, recorded with them in the step graph.
+struct StepStamps {
+  static constexpr size_t kWords = 512;
+  uint64_t *dev = nullptr, *host = nullptr;  // [kWords], null without the profile
+  std::vector<StepPart> *parts = nullptr;    // the step being submitted, null between steps
+  void add(sycl::queue &q, StepPart p) {
+    if (!parts || parts->size() == kWords) return;
+    kernels::stamp(q, dev + parts->size());
+    parts->push_back(p);
+  }
+};
+
 struct Model::Card {
   using bf16 = sycl::ext::oneapi::bfloat16;
   std::vector<void *> mem;               // every allocation below (released by the model)
@@ -51,6 +66,7 @@ struct Model::Card {
   uint32_t *err_host = nullptr;          // pinned snapshot of pick, pair and MoE errors
   uint32_t *err = nullptr;               // the wires' error words: [0] pw, [16] mw
   kernels::PairWire pw;                  // the attention two-card sums
+  StepStamps stamps;
   // CSA (device attention)
   void submit_attention(sycl::queue &q, const Config &cfg, const CsaSet &csa, int c, int l, int rows, int64_t bound,
                         bf16 *input, bf16 *output, int32_t *record, kernels::CsaSel *selections, int seg_rows, int parity,
