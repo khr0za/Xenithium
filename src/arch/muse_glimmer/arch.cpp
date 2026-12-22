@@ -196,6 +196,9 @@ class MuseGlimmer final : public model::Arch {
   // k; gate | up by intermediate row in one matrix, down along k; norms replicated; lm_head by vocabulary row; the
   // embedding in pinned host memory. dense_bytes 2: the checkpoint's BF16. 1: int8 in groups of 32 of the decoder's
   // Linears, converted at load; the lm_head stays BF16.
+  // Four cards (KvShard::tokens): cards 2h and 2h + 1 share kv head h, each with its k / v rows whole and half of its
+  // tokens. A card attends the q heads of both over its tokens: [q x own | q x partner's | gate x own | k | v]. No
+  // runtime loads this plan yet.
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     using S = model::DenseSpec;
     std::vector<S> out;
@@ -221,6 +224,10 @@ class MuseGlimmer final : public model::Arch {
       for (const char *n : kLayerNorms) add(L(l, n), R, S::Store::raw, Component::norm, l);
       add(L(l, "self_attn.q_proj.weight"), S::Split::rows, mat, Component::attention, l,
           {L(l, "self_attn.gate_proj.weight"), L(l, "self_attn.k_proj.weight"), L(l, "self_attn.v_proj.weight")});
+      if (kv_by_tokens(p)) {
+        out.back().append_heads = c_.kv_heads, out.back().append_heads_from = 1;
+        out.back().peer_block = out.back().peer_keep = c_.q_dim() / p.cards;
+      }
       add(L(l, "self_attn.o_proj.weight"), S::Split::cols, mat, Component::attention, l);
       add(L(l, "mlp.gate_proj.weight"), S::Split::rows, mat, Component::dense_mlp, l, {L(l, "mlp.up_proj.weight")});
       add(L(l, "mlp.down_proj.weight"), S::Split::cols, mat, Component::dense_mlp, l);
@@ -228,10 +235,9 @@ class MuseGlimmer final : public model::Arch {
     return out;
   }
 
-  // Per-card bytes. Four cards (KvShard::tokens): each card holds a quarter of the q heads and half the tokens of the one
-  // kv head it shares with its partner, so a kv head's k / v projections are on both cards.
+  // Per-card bytes, of the placement dense_plan gives.
   model::Budget budget(const model::Checkpoint &, const model::DeployParams &p) const override {
-    const bool by_tokens = p.kv_shard == model::DeployParams::KvShard::tokens && p.cards > c_.kv_heads;
+    const bool by_tokens = kv_by_tokens(p);
     const int kv_split = by_tokens ? c_.kv_heads : p.cards;
     if (p.cards < 1 || c_.kv_heads % kv_split || p.cards % kv_split || c_.q_heads % p.cards || c_.vocab % (16ll * p.cards) || c_.inter % (32 * p.cards))
       throw std::runtime_error("muse_glimmer budget: the head / vocab / intermediate counts do not split over " + std::to_string(p.cards) + " cards" +
@@ -248,7 +254,7 @@ class MuseGlimmer final : public model::Arch {
     else row("embedding", c_.vocab * H * 2, 0, "replicated bf16 table");
     const double lm = c_.vocab * H * 2 / C;
     row("lm_head", lm, lm, "bf16, vocab-parallel");
-    const double attn = ((3 * QD / C + 2 * KD / kv_split) * H * w) * c_.layers;
+    const double attn = (((by_tokens ? 4 : 3) * QD / C + 2 * KD / kv_split) * H * w) * c_.layers;  // (by tokens: the partner's q rows too)
     row("attention x" + std::to_string(c_.layers), attn, attn, fmt + "; heads split (q, gate, k, v one GEMM)");
     const double mlp = 3 * I * H / C * w * c_.layers;
     row("dense MLP x" + std::to_string(c_.layers), mlp, mlp, fmt + "; gate | up by intermediate row, down along k");
@@ -276,6 +282,8 @@ class MuseGlimmer final : public model::Arch {
   }
 
  private:
+  bool kv_by_tokens(const model::DeployParams &p) const { return p.kv_shard == model::DeployParams::KvShard::tokens && p.cards > c_.kv_heads; }
+
   Config c_;
 };
 

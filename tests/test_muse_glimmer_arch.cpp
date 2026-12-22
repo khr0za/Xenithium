@@ -137,29 +137,39 @@ void test_plan(const fs::path &dir) {
   const auto bad = arch->validate(ck, &warnings);
   check(bad.empty() && warnings.size() == 2, "validate: the 30B's map passes, vision and the edit record are named" + (bad.empty() ? "" : ": " + bad[0]));
 
-  for (const int dense_bytes : {2, 1}) {
-    m::DeployParams p;
-    p.cards = 2, p.dense_bytes = dense_bytes, p.context = 65536, p.seqs = 4, p.rows = 16;
-    const auto plan = arch->dense_plan(ck, p);
-    size_t text = 0;
-    for (const auto &sp : plan) text += 1 + sp.append.size();
-    check(text == ts.size() - 1, "plan: every text tensor once");
-    const std::vector<size_t> bytes = xenithium::load::dense_card_bytes(ck, plan, 2);
-    const m::Budget b = arch->budget(ck, p);
+  auto weights_match = [&](const m::DeployParams &p) {
+    const std::vector<size_t> bytes = xenithium::load::dense_card_bytes(ck, arch->dense_plan(ck, p), p.cards);
     double weights = 0;
-    for (const auto &r : b.rows)
+    for (const auto &r : arch->budget(ck, p).rows)
       if (!r.name.starts_with("KV")) weights += r.resident_bytes;
     const double off = weights / static_cast<double>(bytes[0]) - 1;
-    check(bytes[0] == bytes[1] && std::abs(off) < 2e-3, "budget: weights within 0.2 % of the store's (" + std::to_string(weights / (1 << 30)) + " GiB per card, dense_bytes " +
-                                                             std::to_string(dense_bytes) + ", off by " + std::to_string(off * 100) + " %)");
-    // bf16 KV: 13 full layers x K and V of one 128-dim head per card
-    check(b.kv_bytes_per_token == 13 * 2 * 128 * 2, "budget: 6,656 bytes of KV per token and card");
-  }
+    check(std::ranges::count(bytes, bytes[0]) == p.cards && std::abs(off) < 2e-3,
+          "budget: weights within 0.2 % of the store's (" + std::to_string(p.cards) + " cards, " + std::to_string(weights / (1 << 30)) + " GiB per card, dense_bytes " +
+              std::to_string(p.dense_bytes) + ", off by " + std::to_string(off * 100) + " %)");
+  };
   m::DeployParams four;
-  four.cards = 4;
+  four.cards = 4, four.context = 65536, four.seqs = 4, four.rows = 16;
+  for (const int dense_bytes : {2, 1}) {
+    m::DeployParams p = four;
+    p.cards = 2, p.dense_bytes = dense_bytes;
+    size_t text = 0;
+    for (const auto &sp : arch->dense_plan(ck, p)) text += 1 + sp.append.size();
+    check(text == ts.size() - 1, "plan: every text tensor once");
+    weights_match(p);
+    // bf16 KV: 13 full layers x K and V of one 128-dim head per card
+    check(arch->budget(ck, p).kv_bytes_per_token == 13 * 2 * 128 * 2, "budget: 6,656 bytes of KV per token and card");
+  }
   check(throws([&] { (void)arch->budget(ck, four); }), "budget: four cards need the kv heads' tokens split");
   four.kv_shard = m::DeployParams::KvShard::tokens;
   check(arch->budget(ck, four).kv_bytes_per_token == 13 * 2 * 128 * 2 / 2, "budget: four cards hold half of a kv head's tokens each");
+  for (const int dense_bytes : {2, 1}) four.dense_bytes = dense_bytes, weights_match(four);
+  using Ranges = std::vector<std::pair<int64_t, int64_t>>;
+  for (const auto &s : xenithium::load::dense_slices(ck, arch->dense_plan(ck, four), 4))
+    if (s.t->name.ends_with("layers.0.self_attn.q_proj.weight")) {
+      const int64_t q = 1024 * s.card, peer = 1024 * (s.card ^ 1), kv = 128 * (s.card / 2);
+      check(s.src_rows == Ranges{{q, q + 1024}, {peer, peer + 1024}, {q, q + 1024}, {kv, kv + 128}, {kv, kv + 128}},
+            "plan: card " + std::to_string(s.card) + " of four holds its q, its partner's q, its gate and kv head " + std::to_string(s.card / 2));
+    }
 
   ts[1].shape[1] = 6655;
   write_sparse(dir / "model.safetensors", ts);
