@@ -75,6 +75,10 @@ int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
 
 constexpr int kPrefillHalf = 4096;
+// The card has one compute engine. While each step of a folded sum runs on it, or polls a peer's flag on it, a second
+// queue hides none of the wire. The halves then only add wire calls and a second MoE pass. Set true when the wire's
+// transfers and its waits both leave the compute engine.
+constexpr bool kWireLeavesComputeEngine = false;
 
 // Keep consecutive wire calls on opposite receive slots. An odd number
 // of calls per half starts M0 and M1 on opposite slots on both passes.
@@ -2731,7 +2735,8 @@ void Model::setup_group(const l0::Loader &loader) {
   std::memset(grp->seg_host, 0, seg_bytes);
   pin_bytes += seg_bytes;
   gst_.dev_bytes = dev_bytes, gst_.pinned_bytes = pin_bytes;
-  if (resident && nc_ == 8 && G > kPrefillHalf && grp->fold > 1 && batch_state.layout.csa_rows >= cap) {
+  if (kWireLeavesComputeEngine && resident && nc_ == 8 && G > kPrefillHalf && grp->fold > 1 &&
+      batch_state.layout.csa_rows >= cap) {
     try {
       for (int c = 0; c < nc_; ++c)
         batch_state.wire_q[c] = std::make_unique<sycl::queue>(fab_.card_context(c), fab_.device(c), Fabric::queue_props(fab_.profiling()));
