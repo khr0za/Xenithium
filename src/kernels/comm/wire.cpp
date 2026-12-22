@@ -743,7 +743,7 @@ bool try_reduce_quad_ce(sycl::queue &q, int rows, int n, const float *part, cons
 // The wire's instance by its slot columns (pair_cols): the two-card or the four-card exchange.
 template <bool QUAD>
 sycl::event reduce_rows_wire(sycl::queue &q, int m, int n, const float *part, const PairRowsWire &w, int p, bf16 *out) {
-  const bool b16 = w.bf16 || (QUAD && hop3::policy().quad_bf16(n));
+  const bool b16 = w.bf16;
   const int cols = QUAD ? mail::quad_cols(m, n, b16) : pair_cols(m, n, b16);
   const bool split = QUAD && mail::quad_split(m, static_cast<size_t>(m) * (n / cols));
   if (QUAD && (m >= hop3::kQuadCeMinRows || split)) {
@@ -772,7 +772,7 @@ sycl::event reduce_rows_wire(sycl::queue &q, int m, int n, const float *part, co
 }
 template <bool QUAD>
 sycl::event reduce_wire(sycl::queue &q, int rows, int n, const float *part, const PairWire &w, int p, bf16 *out) {
-  const bool b16 = w.bf16 || (QUAD && hop3::policy().quad_bf16(n));
+  const bool b16 = w.bf16;
   const int cols = QUAD ? mail::quad_cols(rows, n, b16) : pair_cols(rows, n, b16);
   const bool split = QUAD && mail::quad_split(rows, static_cast<size_t>(rows) * (n / cols));
   if (QUAD && (rows >= hop3::kQuadCeMinRows || split) && !pair_sum_in_mixer(4, n, sum_wire(&w))) {
@@ -3714,12 +3714,23 @@ bool try_reduce_quad_ce(sycl::queue &q, int rows, int n, const float *part, cons
 }  // namespace
 
 bool prewarm_quad_ce(sycl::queue &q, const WireQuad &quad) {
+  // One line per call, written step by step: if a copy never ends, the line stops at its card and step.
+  std::fprintf(stderr, "wire: prewarm card %d: inbox", quad.card);
   const bool ready = lookup_or_init_quad_ce(q, quad, 0, false, false, true) != nullptr;
-  if (!quad.complete() || quad.cards != kWireOctMax) return ready;
+  std::fputs(ready ? " ok" : " off", stderr);
+  if (!quad.complete() || quad.cards != kWireOctMax) {
+    std::fprintf(stderr, "\n");
+    return ready;
+  }
   // Cross-socket Hop 3 runs on q.memcpy (UR-managed copy path, never the raw imported bcs copy_queue).
   const float *own = quad.dma.buf[static_cast<size_t>(quad.card)];
   float *peer = quad.dma.buf[static_cast<size_t>(quad.card ^ 4)];
-  if (own && peer && !queue_is_recording(q)) q.memcpy(peer, own, 64).wait();
+  if (own && peer && !queue_is_recording(q)) {
+    std::fprintf(stderr, ", copy to card %d", quad.card ^ 4);
+    q.memcpy(peer, own, 64).wait();
+    std::fprintf(stderr, " ok");
+  }
+  std::fprintf(stderr, "\n");
   return ready;
 }
 
@@ -3972,7 +3983,7 @@ hop3::CeReduceHandle hop3::ce_reduce_rs_start(sycl::queue &q, int rows, int n, c
     return h;
   }
   if (quad.cards == kWireCardsMax && (n % (4 * mail::kMailMsgWords)) == 0 && rows >= 2) {
-    h.b16 = wire.bf16 || policy().quad_bf16(n);
+    h.b16 = wire.bf16;
     const size_t inbox_words = pair_wire_words(n, quad.cards);
     QuadCeEntry *e = lookup_or_init_quad_ce(q, quad, inbox_words, true);
     sycl::queue *cq = copy_queue(q);

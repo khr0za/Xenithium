@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -69,8 +70,6 @@ static void test_quad(const xenithium::l0::Loader &loader) {
   for (const bool b16 : {false, true})
     for (const int n : {2560, 5120, 1152})
       for (const int rows : {1, 2, 3, 4, 5, 8, 9, 12, 16, 17, 24, 32, 40, 48, 63, 64}) {
-        // XEN_WIRE_HOP1_BF16=1 rounds the operands of an fp32 wire too, at this width
-        const bool round_in = b16 || (n == 5120 && xenithium::util::env_is_one("XEN_WIRE_HOP1_BF16"));
         size_t bad = 0, differ = 0;
         for (int call = 0; call < kCalls; ++call) {
           std::vector<float> h[kC];
@@ -99,7 +98,7 @@ static void test_quad(const xenithium::l0::Loader &loader) {
           }
           for (size_t e = 0; e < got[0].size(); ++e) {
             float v[kC];
-            for (int c = 0; c < kC; ++c) v[c] = round_in ? static_cast<float>(bf16(h[c][e])) : h[c][e];
+            for (int c = 0; c < kC; ++c) v[c] = b16 ? static_cast<float>(bf16(h[c][e])) : h[c][e];
             volatile float lo = v[0] + v[1], hi = v[2] + v[3];
             volatile float sum = lo + hi;
             for (int c = 0; c < kC; ++c) bad += bits(bf16(static_cast<float>(sum))) != got[c][e], differ += got[c][e] != got[0][e];
@@ -810,6 +809,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
 // both prev=null and prev=mix aliasing, against unfused pair_reduce and fp64 host mhc_post_ref + mhc_pre_ref.
 static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
   constexpr int kCMax = 8, kNMax = 5120, kRowsCap = 64, kCalls = 2;
+  std::printf("[RUN] test_mhc_mpk %d cards: setup\n", nc);
   std::vector<size_t> ranks(static_cast<size_t>(nc));
   std::iota(ranks.begin(), ranks.end(), size_t(0));
   xenithium::Fabric f(loader, ranks, false);
@@ -996,9 +996,12 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
         k::mhc_pre_ref(s, rows, h_resf.data(), fn_f.data(), base_h.data(), scale_h.data(), nw_h.data(), dummy_x.data(),
                        h_mix0.data());
 
-        // Reference unfused pair_reduce for bit-exact block_out check.
+        // Reference unfused pair_reduce for bit-exact block_out check. Four cards: XEN_WIRE_HOP1_BF16=1 rounds the fused
+        // call's operands only, so the reference asks for the bf16 wire.
+        std::printf("[RUN] pair_reduce %d cards, H=%d, rows=%d, call %d\n", nc, H, rows, call);
         for (int c = 0; c < nc; ++c) {
-          const k::PairWire w = wire_of(c);
+          k::PairWire w = wire_of(c);
+          w.bf16 = nc == 4 && xenithium::util::env_is_one("XEN_WIRE_HOP1_BF16");
           k::pair_reduce(f.compute(static_cast<size_t>(c)), rows, H, part[c], &w, parity, out_ref[c]);
         }
         parity ^= 1;
@@ -1012,6 +1015,7 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
           q.memcpy(mix_d[c], h_mix0.data(), h_mix0.size() * sizeof(k::MhcMix));
           q.wait();
         }
+        std::printf("[RUN] pair_reduce_mhc_post_pre %d cards, H=%d, rows=%d, call %d\n", nc, H, rows, call);
         for (int c = 0; c < nc; ++c) {
           const k::PairWire w = wire_of(c);
           const k::MhcWeights mw{fn_d[hi][c], base_d[c], scale_d[c]};
@@ -1255,6 +1259,11 @@ static void test_oct_rows(const xenithium::l0::Loader &loader) {
 }
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
+  for (const char *name : {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"}) {
+    const char *v = std::getenv(name);
+    std::printf("[ENV] %s=%s\n", name, v ? v : "(unset)");
+  }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric f(loader, {0, 1}, false);
   constexpr int kRowsMax = 64, kNMax = 5120, kCalls = 3;
