@@ -24,6 +24,7 @@
 // (run_bench_decode_tp8): fixed picks, 144 distinct expert blobs per layer, no profiling queue, no wire.
 // Device: the first GPU of the SYCL selector (ZE_AFFINITY_MASK picks the card). No data: prints [SKIP] and passes.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1006,6 +1007,12 @@ std::vector<uint8_t> tp8_blob(const k::IqBlobLayout &l, std::mt19937 &rng) {
   return out;
 }
 
+// The decode of a pass of mr rows, as the grouped kernels choose it at 9 to 64 rows (moe.cpp: sparse, iq_decode_width_mr).
+std::string tp8_path(IqT t, int mr) {
+  const bool live = t == IqT::iq3_xxs || t == IqT::iq3_s || t == IqT::q3_k || t == IqT::mxfp4;
+  return std::string(mr == 1 || (mr == 2 && live) ? "dp4a" : "dpas") + "x" + std::to_string(mr);
+}
+
 int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
   const auto &runs = q4 ? kQ4Layers : kIq3Layers;
   HalfCard hc(q);  // owns the device memory
@@ -1093,7 +1100,7 @@ int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
     if (null) w.blobs = null_blobs;
     s.selected_experts = ids;
     pending = {};
-    k::moe_decode(q, s, rows, x, w, sc, &wire, 0, nullptr);
+    return k::moe_decode(q, s, rows, x, w, sc, &wire, 0, nullptr);
   };
   // The live routed partials of the last step: [rows][6][hidden] in the row's slot order, and their expert ids.
   auto rt = std::make_unique<k::MoeRoute>();
@@ -1122,6 +1129,36 @@ int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
       if (it >= 0) ms.push_back(dt.count());
     }
     return median(ms);
+  };
+
+  // {route, gate/up, down} in ms over `list`, median step. The host waits for each launch's event, so the queue needs no
+  // profiling and the kernels stay the live ones. Each part includes one wake-up of the host. gate/up and down include
+  // the shared expert's launch.
+  auto split = [&](const std::vector<int> &list, int rows, int n) {
+    std::vector<double> part[3];
+    for (int it = -1; it < n; ++it) {
+      double sum[3] = {};
+      for (int l : list) {
+        auto t0 = std::chrono::steady_clock::now();
+        k::MoeEvents e = step(l, rows, dx, layer_picks(l), false);
+        auto lap = [&](int i) {
+          const auto t1 = std::chrono::steady_clock::now();
+          sum[i] += std::chrono::duration<double, std::milli>(t1 - t0).count();
+          t0 = t1;
+        };
+        e.router.wait(), e.route.wait(), lap(0);
+        e.gate_up.wait(), lap(1);
+        e.down.wait(), lap(2);
+      }
+      q.wait_and_throw();
+      for (int i = 0; i < 3 && it >= 0; ++i) part[i].push_back(sum[i]);
+    }
+    return std::array<double, 3>{median(part[0]), median(part[1]), median(part[2])};
+  };
+  auto run_list = [&](size_t i) {  // 40 launches of one format
+    std::vector<int> list(40);
+    for (int j = 0; j < 40; ++j) list[j] = first[i] + j % runs[i].layers;
+    return list;
   };
 
   std::printf("bench-decode-tp8 %s: card %d of %d, %d layers, %d blobs per layer, %.2f MB per expert (mean), %d steps per case\n",
@@ -1201,11 +1238,30 @@ int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
   load(fc);
   std::printf("  by format, R 48, U 98, zipf, 40 launches:\n");
   for (size_t i = 0; i < runs.size(); ++i) {
-    std::vector<int> list(40);
-    for (int j = 0; j < 40; ++j) list[j] = first[i] + j % runs[i].layers;
+    const auto list = run_list(i);
     const double ms = time(list, fc.rows, false, std::max(3, iters / 2)), mb = layer[first[i]].iq.bytes / 1e6;
-    std::printf("    L%02d  %-7s / %-5s  %.2f MB per expert  %6.2f ms  %7.2f us/pair  %6.1f GB/s\n", first[i], type_name(runs[i].gu),
-                type_name(runs[i].dn), mb, ms, (ms - fixed[fc.rows]) * 1e3 / 40 / (fc.rows * kTopk), fc.uniq * 40 * mb / ms);
+    const auto part = split(list, fc.rows, 3);
+    std::printf("    L%02d  %-7s / %-5s  %.2f MB per expert  %6.2f ms  %7.2f us/pair  %6.1f GB/s  gate_up_ms %6.2f  down_ms %6.2f\n", first[i],
+                type_name(runs[i].gu), type_name(runs[i].dn), mb, ms, (ms - fixed[fc.rows]) * 1e3 / 40 / (fc.rows * kTopk),
+                fc.uniq * 40 * mb / ms, part[1], part[2]);
+  }
+
+  // One pass width at a time: every expert has mr rows, so each line is the cost of one kernel path.
+  struct Bucket {
+    int mr;
+    Tp8Case c;
+  };
+  const Bucket buckets[] = {{1, {16, 96, false}}, {2, {48, 144, false}}, {4, {64, 96, false}}, {8, {64, 48, false}}};
+  std::printf("  by rows per expert, 40 launches, us per expert pass without the null-blob step:\n");
+  for (const auto &b : buckets) {
+    load(b.c);
+    for (size_t i = 0; i < runs.size(); ++i) {
+      const auto part = split(run_list(i), b.c.rows, 3);
+      const double ms = part[0] + part[1] + part[2];
+      std::printf("    %d rows (R %d, U %3d)  L%02d  %-7s / %-5s  gate_up_ms %6.2f %s  down_ms %6.2f %s  route_ms %5.2f  %6.2f us/pass\n", b.mr,
+                  b.c.rows, b.c.uniq, first[i], type_name(runs[i].gu), type_name(runs[i].dn), part[1], tp8_path(runs[i].gu, b.mr).c_str(), part[2],
+                  tp8_path(runs[i].dn, b.mr).c_str(), part[0], (ms - fixed[b.c.rows]) * 1e3 / 40 / b.c.uniq);
+    }
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
