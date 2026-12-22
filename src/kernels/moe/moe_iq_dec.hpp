@@ -1529,7 +1529,8 @@ inline simd<int32_t, 64> mx_panel_weights(simd<uint32_t, 32> raw) SYCL_ESIMD_FUN
 // The widest gate/up pass that decodes a K512 pair per column and uses DP4A.
 // Its cost is one block load per column plus a few steps per row. The DPAS
 // tile gathers every field of every group from 16 rows, up to five gathers per
-// K32 for Q3_K, and pays off at 8 rows. IQ2_XXS has short fields and keeps DPAS.
+// K32 for Q3_K. IQ2_XXS has short fields and keeps it. Wider passes of the
+// formats in kGateColumns use iq_gate_columns.
 template <typename DEC>
 constexpr int kDotGateRows = kStreamIq<DEC> || DEC::kType == IqType::iq2_xs || DEC::kType == IqType::iq2_s ? 4 : 0;
 
@@ -1623,6 +1624,137 @@ inline simd<int32_t, MR * 16> iq_dpas_dot(simd<int8_t, 512> b, simd<int8_t, MR *
   constexpr int N = MR * 16;
   return xmx::dpas<8, MR, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8,
                    xmx::dpas_argument_type::s8, N, 512, MR * 32>(simd<int32_t, N>(0), b, a);
+}
+
+// The gate/up formats that serve 5 to 8 rows with iq_gate_columns.
+template <typename DEC>
+constexpr bool kGateColumns = kStreamIq<DEC>;
+
+// Eight rows of one K512 split against 16 output columns. iq_dpas_group makes
+// the weights the VNNI operand, so it collects every field of every K32 group
+// from 16 rows of the matrix, and each such gather costs 16 cache lines. Here
+// the operands change places. The A rows are the weights of eight columns,
+// decoded in place from one load per column and K256 block. The lanes of B
+// are the eight input rows, which one gather returns in VNNI order.
+// The dots are exact integers. Each group keeps its own FP32 sum over the two
+// blocks, and the groups add up in the tree order of dpas_rows.
+// The largest live arrays are 32 GRFs of weights and 32 GRFs of sums.
+template <typename DEC, int LK, int SG, typename Pq>
+inline simd<float, 128> iq_gate_columns(IqTile tile, uint32_t stride, IqCtx &ctx, const Pq &pq,
+                                        const size_t (&src)[8], int s, float zero) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
+  constexpr int NS = DEC::NS;
+  constexpr bool mx = DEC::kType == IqType::mxfp4;
+  static_assert(kGateColumns<DEC> && !DEC::kIL && (NS == 8 || NS == 16) && DEC::BX % 2 == 0);
+  const auto panel = iq_tile_panel<DEC>(tile, stride, 2 * s);
+  iq_tile_prefetch<DEC, 2>(tile, panel, stride);
+  const uint8_t *top = tile.p;
+  size_t pitch = stride;
+  if constexpr (mx) {
+    if (tile.packed) {
+      top = panel.codes + static_cast<size_t>(panel.first) * 16;
+      pitch = static_cast<size_t>(panel.width) * 16;
+    }
+  }
+  simd<uint32_t, 16> at;  // lanes m and m + 8 read input row m
+#pragma unroll
+  for (int m = 0; m < 8; ++m) at.template select<2, 8>(m) = static_cast<uint32_t>(src[m] * pq.rstride);
+
+  simd<float, 64> left(0.f), total(0.f);  // [column][row]
+#pragma nounroll
+  for (int h = 0; h < 2; ++h) {
+    simd<float, 512> acc(zero);  // [group][column][row]
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      simd<int32_t, 512> wt;  // [group][column][8 dwords]
+      simd<float, 8 * NS> scales;
+#pragma nounroll
+      for (int col = 0; col < 8; ++col) {
+        const uint8_t *row = top + static_cast<size_t>(h * 8 + col) * pitch;
+        simd<int32_t, 64> w;
+        simd<float, NS> sc;
+        if constexpr (mx) {
+          if (tile.packed) {
+            // The two blocks are the halves of one aligned 256-byte pair. Its
+            // 16 scales are raw bytes or one dword of palette codes.
+            const uint32_t i = panel.first + static_cast<uint32_t>(h * 8 + col) * panel.width;
+            const simd<uint32_t, 32> raw = iq_load<32>(reinterpret_cast<const uint32_t *>(row + b * 128));
+            simd<uint32_t, 8> e;
+            if (panel.raw) {
+              simd<uint32_t, 2> bytes = iq_load<2>(reinterpret_cast<const uint32_t *>(panel.scales + i + 8 * b));
+              e = bytes.template bit_cast_view<uint8_t>().read();
+            } else {
+              const uint32_t codes = reinterpret_cast<const uint32_t *>(panel.scales)[i / 16];
+              const simd<uint32_t, 8> shifts(static_cast<uint32_t>(16 * b), 2u);
+              const simd<uint32_t, 8> index = (simd<uint32_t, 8>(codes) >> shifts) & 3u;
+              e = (simd<uint32_t, 8>(panel.lut) >> (index * 8u)) & 255u;
+            }
+            w = mx_panel_weights(raw);
+            sc = mx_half_scales(e);
+          }
+        }
+        if (!mx || !tile.packed) {
+          // The pair starts on a dword. Its second block can start 2 bytes
+          // after one. The load ends inside the 256 bytes of iq_sparse_gate.
+          constexpr int NW = DEC::BX / 4 > 32 ? DEC::BX / 4 : 32;
+          const int lead = (b * DEC::BX) & 3;
+          auto raw = iq_load<NW>(reinterpret_cast<const uint32_t *>(row + (b * DEC::BX - lead)));
+          DEC::template weights<LK, SG>(raw.template bit_cast_view<uint8_t>(), raw.template bit_cast_view<uint16_t>(),
+                                        lead, ctx, w, sc);
+        }
+#pragma unroll
+        for (int g = 0; g < 8; ++g) wt.template select<8, 1>(g * 64 + col * 8) = w.template select<8, 1>(g * 8).read();
+        scales.template select<NS, 1>(col * NS) = sc;
+      }
+
+      const size_t block = static_cast<size_t>(2 * s + b);
+      const uint8_t *codes = pq.base + block * kQK;
+      const uint8_t *steps = pq.base + pq.doff + block * 32;
+#pragma unroll
+      for (int g4 = 0; g4 < 8; g4 += 4) {
+        simd<uint32_t, 64> dy_bits = esimd::gather<uint32_t, 64, 4>(reinterpret_cast<const uint32_t *>(steps + g4 * 4), at);
+#pragma unroll
+        for (int g = g4; g < g4 + 4; ++g) {
+          simd<uint32_t, 128> x = esimd::gather<uint32_t, 128, 8>(reinterpret_cast<const uint32_t *>(codes + g * 32), at);
+          if constexpr (NS == 16) {
+            // Lanes 0 to 7 sum the first 16 weights, lanes 8 to 15 the others.
+#pragma unroll
+            for (int k = 0; k < 8; ++k) x.template select<8, 1>(k * 16 + (k < 4 ? 8 : 0)) = 0u;
+          }
+          simd<int32_t, 64> rows = wt.template select<64, 1>(g * 64).read();
+          simd<int32_t, 128> dot = iq_dpas_dot<8>(x.template bit_cast_view<int8_t>().read(), rows.template bit_cast_view<int8_t>().read());
+          simd<uint32_t, 16> dy_row = dy_bits.template select<16, 1>((g - g4) * 16).read();
+          const simd<float, 16> dy = dy_row.template bit_cast_view<float>().read();
+#pragma unroll
+          for (int c = 0; c < 8; c += 2) {  // two columns of eight rows in one SIMD16 step
+            auto dst = acc.template select<16, 1>(g * 64 + c * 8);
+            const simd<float, 16> p = dot.template replicate_vs_w_hs<2, 16, 8, 1>(c * 16);
+            const simd<float, 16> sc = scales.template replicate_vs_w_hs<2, NS, 8, 0>(c * NS + g * (NS / 8));
+            if constexpr (NS == 16) {
+              const simd<float, 16> p2 = dot.template replicate_vs_w_hs<2, 16, 8, 1>(c * 16 + 8);
+              const simd<float, 16> sc2 = scales.template replicate_vs_w_hs<2, NS, 8, 0>(c * NS + g * 2 + 1);
+              dst = iq_q3_accumulate<16>(dst.read(), iq_q3_product(p, sc, dy, zero), iq_q3_product(p2, sc2, dy, zero), zero);
+            } else {
+              dst = iq_mad<16>(p, sc * dy, dst.read());
+            }
+          }
+        }
+      }
+    }
+    const simd<float, 64> g04 = acc.template select<64, 1>(0).read() + acc.template select<64, 1>(4 * 64).read();
+    const simd<float, 64> g26 = acc.template select<64, 1>(2 * 64).read() + acc.template select<64, 1>(6 * 64).read();
+    const simd<float, 64> g15 = acc.template select<64, 1>(1 * 64).read() + acc.template select<64, 1>(5 * 64).read();
+    const simd<float, 64> g37 = acc.template select<64, 1>(3 * 64).read() + acc.template select<64, 1>(7 * 64).read();
+    total = (g04 + g26) + (g15 + g37);
+    if (h == 0) left = total;
+  }
+  simd<float, 128> sums;
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    sums.template select<8, 1>(m * 16) = left.template select<8, 8>(m).read();
+    sums.template select<8, 1>(m * 16 + 8) = total.template select<8, 8>(m).read();
+  }
+  return sums;
 }
 
 template <typename DEC, int LK, int SG, int MR>

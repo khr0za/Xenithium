@@ -4475,6 +4475,9 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                 if constexpr (FUSE_SWIGLU && MR <= iqk::kDotGateRows<DEC>) {
                   static_assert(NB == 2);
                   sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+                } else if constexpr (FUSE_SWIGLU && MR == 8 && iqk::kGateColumns<DEC>) {
+                  static_assert(NB == 2);
+                  sums = iqk::iq_gate_columns<DEC, LK, SG>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
                 } else {
                   sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
                 }
