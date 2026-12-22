@@ -762,6 +762,11 @@ inline simd<float, MR * 16> iq_dpas_rows(IqTile wp, uint32_t stride, IqCtx &ctx,
                                          const size_t (&src_row)[MR], int s, float zero) SYCL_ESIMD_FUNCTION {
   constexpr int N = MR * 16;
   const simd<uint32_t, 16> offsets(0, stride);
+  const auto panel = iqk::iq_tile_panel<DEC>(wp, stride, s * NB);
+  iqk::iq_tile_prefetch<DEC, NB>(wp, panel, stride);
+  simd<uint32_t, MR> row_at;
+#pragma unroll
+  for (int m = 0; m < MR; ++m) row_at[m] = static_cast<uint32_t>(src_row[m] * pq.rstride);
   simd<float, N> pair(0.f), quad(0.f), half(0.f), sum(0.f);
 #pragma nounroll
   for (int i = 0; i < 8; ++i) {
@@ -775,14 +780,14 @@ inline simd<float, MR * 16> iq_dpas_rows(IqTile wp, uint32_t stride, IqCtx &ctx,
         if (static_cast<uint32_t>(group * 17) >= stride) continue;
       }
       simd<uint32_t, MR * 8> a;
-      simd<float, MR> dy;
 #pragma unroll
       for (int m = 0; m < MR; ++m) {
         const uint8_t *rp = pq.base + src_row[m] * pq.rstride;
         a.template select<8, 1>(m * 8) = iq_load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
-        dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, s * NB + b, ctx, a, dy, zero, sum);
+      const auto *scales = reinterpret_cast<const float *>(pq.base + pq.doff);
+      const simd<float, MR> dy = esimd::gather<float, MR, 1>(scales + group, row_at);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, panel.block(b), offsets, g, stride, s * NB + b, ctx, a, dy, zero, sum);
     }
     if (!(i & 1)) {
       pair = sum;

@@ -3237,6 +3237,11 @@ inline simd<float, MR * 16> dpas_rows(iqk::IqTile wp, uint32_t stride, iqk::IqCt
 #pragma clang fp reassociate(off)
   constexpr int N = MR * 16;
   const simd<uint32_t, 16> offsets(0, stride);
+  const auto panel = iqk::iq_tile_panel<DEC>(wp, stride, s * NB);
+  iqk::iq_tile_prefetch<DEC, NB>(wp, panel, stride);
+  simd<uint32_t, MR> row_at;
+#pragma unroll
+  for (int m = 0; m < MR; ++m) row_at[m] = static_cast<uint32_t>(src_row[m] * pq.rstride);
   simd<float, N> pair(0.f), quad(0.f), half(0.f), sum(0.f);
 #pragma nounroll
   for (int i = 0; i < 8; ++i) {
@@ -3253,14 +3258,14 @@ inline simd<float, MR * 16> dpas_rows(iqk::IqTile wp, uint32_t stride, iqk::IqCt
         if (static_cast<uint32_t>(group * 17) >= stride) continue;
       }
       simd<uint32_t, MR * 8> a;
-      simd<float, MR> dy;
 #pragma unroll
       for (int m = 0; m < MR; ++m) {
         const uint8_t *rp = pq.base + src_row[m] * pq.rstride;
         a.template select<8, 1>(m * 8) = load_c<8>(reinterpret_cast<const uint32_t *>(rp + group * 32));
-        dy[m] = reinterpret_cast<const float *>(rp + pq.doff)[group];
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, sb, ctx, a, dy, zero, sum);
+      const auto *scales = reinterpret_cast<const float *>(pq.base + pq.doff);
+      const simd<float, MR> dy = esimd::gather<float, MR, 1>(scales + group, row_at);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, panel.block(b), offsets, g, stride, sb, ctx, a, dy, zero, sum);
     }
     if (!(i & 1)) {
       pair = sum;
@@ -3283,6 +3288,12 @@ inline simd<float, MR * 16> dpas_rows_slm(iqk::IqTile wp, uint32_t stride, iqk::
   constexpr int N = MR * 16;
   constexpr int kGroups = NB * 8;
   const simd<uint32_t, 16> offsets(0, stride);
+  const auto panel = iqk::iq_tile_panel<DEC>(wp, stride, 0);
+  iqk::iq_tile_prefetch<DEC, NB>(wp, panel, stride);
+  // The slots past live_mr repeat the last live row.
+  simd<uint32_t, MR> slot(0, 1);
+  slot.merge(static_cast<uint32_t>(live_mr - 1), slot >= static_cast<uint32_t>(live_mr));
+  const simd<uint32_t, MR> scale_at = kSlmScales + slot * static_cast<uint32_t>(kGroups * 4);
   simd<float, N> pair(0.f), quad(0.f), half(0.f), sum(0.f);
 #pragma nounroll
   for (int i = 0; i < 8; ++i) {
@@ -3296,15 +3307,15 @@ inline simd<float, MR * 16> dpas_rows_slm(iqk::IqTile wp, uint32_t stride, iqk::
         if (group < first || group >= first + count) continue;
       }
       simd<uint32_t, MR * 8> a;
-      simd<float, MR> dy;
 #pragma unroll
       for (int m = 0; m < MR; ++m) {
         const int mr = m < live_mr ? m : (live_mr - 1);
         const int slot_g = mr * kGroups + group;
         a.template select<8, 1>(m * 8) = esimd::slm_block_load<uint32_t, 8>(kSlmCodes + static_cast<uint32_t>(slot_g * 32));
-        dy[m] = esimd::slm_scalar_load<float>(kSlmScales + static_cast<uint32_t>(slot_g * 4));
       }
-      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, offsets, g, stride, b, ctx, a, dy, zero, sum);
+      const simd<uint32_t, MR> at = scale_at + static_cast<uint32_t>(group * 4);
+      const simd<float, MR> dy = esimd::slm_gather<float, MR, 1>(at);
+      iqk::iq_dpas_group<DEC, LK, SG, MR>(block, panel.block(b), offsets, g, stride, b, ctx, a, dy, zero, sum);
     }
     if (!(i & 1)) {
       pair = sum;
@@ -4029,16 +4040,30 @@ inline void wide_shared_dn(const WideShared &sh, int task, int lid, int items) S
   }
 }
 
-// Forty items cover both halves of gate and up, ten K512 splits
-// each. One item per live row reduces both halves in the original
-// split order. Only the parity reader needs the BF16 projections.
+// Gate and up of one 32-column tile are 40 tasks: two halves of ten K512
+// splits each. A core has 64 threads, so 40 items leave 24 of them idle.
+// Twenty items do both halves in turn, and three groups fit a core.
+// 40 gives one half per item again. The SLM slots do not depend on it.
+inline constexpr int kPairedGateItems = 20;
+static_assert(kPairedGateItems == 20 || kPairedGateItems == 40);
+inline constexpr int kPairedGateHalves = 40 / kPairedGateItems;
+inline constexpr int paired_gate_slot(int lid, int turn) {
+  constexpr int side = kPairedGateItems / 2;
+  return lid / side * 20 + lid % side + turn * side;
+}
+
 template <int MR>
-inline void paired_gu_store(const WideArgs &a, simd<float, MR * 16> sums, int u, uint32_t bits, int left,
-                            int lid, int tile, uint32_t tab) SYCL_ESIMD_FUNCTION {
-#pragma clang fp reassociate(off)
+inline void paired_gu_store(simd<float, MR * 16> sums, int slot, uint32_t tab) SYCL_ESIMD_FUNCTION {
 #pragma unroll
   for (int m = 0; m < MR; ++m)
-    esimd::slm_block_store<float, 16>(tab + (lid * MR + m) * 64, sums.template select<16, 1>(16 * m).read());
+    esimd::slm_block_store<float, 16>(tab + (slot * MR + m) * 64, sums.template select<16, 1>(16 * m).read());
+}
+
+// One item per live row reduces both halves in the original split
+// order. Only the parity reader needs the BF16 projections.
+template <int MR>
+inline void paired_gu_reduce(const WideArgs &a, int u, uint32_t bits, int left, int lid, int tile, uint32_t tab) SYCL_ESIMD_FUNCTION {
+#pragma clang fp reassociate(off)
   esimd::barrier();
   if (lid < MR && lid < left) {
     // Start at the first remaining row. This needs at most seven
@@ -4101,6 +4126,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
   // One cooperative K32 load supplies 512 columns of sparse down.
   // Each item keeps the same 16 output columns and reduction order.
   constexpr int kDnItems = sparse && !GU ? 32 : 16;
+  constexpr int gu_turns = PAIRED ? kPairedGateHalves : 1;
   constexpr uint32_t kSlmTask = kTab + kRed;
   constexpr uint32_t kSlmCodes = kSlmTask + (direct ? 0u : 64u);
   constexpr uint32_t kSlmScales = kSlmCodes + static_cast<uint32_t>(kMaxMr * NB * 256);
@@ -4110,7 +4136,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
   static_assert(!PAIRED || kSlmTotal <= (GU ? iqk::kPairedGateSlm : iqk::kPairedDownSlm));
   static_assert(kSlmTotal <= 65536u, "wide_iq_grouped exceeds Xe2 SLM capacity");
 
-  const int items = GU ? (PAIRED ? 40 : 2 * a.S) : kDnItems;
+  const int items = GU ? (PAIRED ? kPairedGateItems : 2 * a.S) : kDnItems;
   const int wg_tiles = GU ? (columns / (PAIRED ? 32 : 16)) : (columns / (kDnItems * 16));
   const int shared_groups = PAIRED ? (GU ? sh.gu_tasks : sh.dn_tasks) : 0;
   const int fixed_tiles = !GU && a.tiles_per_task > 0 && wg_tiles % a.tiles_per_task == 0 ? a.tiles_per_task : 1;
@@ -4183,8 +4209,7 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
           uint32_t m_hi = RANKED ? a.rt->mask_hi[0][u] : 0u;
           const int n = __builtin_popcount(m_lo) + (RANKED ? __builtin_popcount(m_hi) : 0);
           if (!blob || n == 0) continue;
-          const int gu_col = PAIRED ? tg * 32 + (lid / 10 % 2) * 16 : tg * 16;
-          if constexpr (GU) blob += lid < (PAIRED ? 20 : a.S) ? a.gate_off : a.up_off;
+          if constexpr (GU) blob += lid < (PAIRED ? kPairedGateItems / 2 : a.S) ? a.gate_off : a.up_off;
           else blob += a.down_off;
 
           if (!sparse && n == 1) {
@@ -4194,18 +4219,24 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
             const size_t entry = wide_entry<RANKED>(a.rt, u, idx[0], a.kM, a.topk);
             if constexpr (GU) {
               const size_t de[1] = {entry};
-              // Keep the 8-column decode footprint, but publish both halves
-              // to SLM together. Each column still sums K parts in order.
-              simd<float, 16> sums;
 #pragma nounroll
-              for (int sub = 0; sub < 2; ++sub) {
-                const int col_off = gu_col + sub * 8;
-                const auto wp_sub = iqk::iq_tile<DEC>(blob, col_off, a.row_bytes, s_idx * NB, a.packed);
-                sums.template select<8, 1>(sub * 8) =
-                    dp4a_rows_stream_pq<DEC, LK, SG, NB, 8>(wp_sub, a.row_bytes, a.pq, static_cast<size_t>(idx[0]), s_idx, a.zero, ctx);
+              for (int turn = 0; turn < gu_turns; ++turn) {
+                const int slot = PAIRED ? paired_gate_slot(lid, turn) : lid;
+                const int gu_col = PAIRED ? tg * 32 + slot / 10 % 2 * 16 : tg * 16;
+                // Keep the 8-column decode footprint, but publish both halves
+                // to SLM together. Each column still sums K parts in order.
+                simd<float, 16> sums;
+#pragma nounroll
+                for (int sub = 0; sub < 2; ++sub) {
+                  const int col_off = gu_col + sub * 8;
+                  const auto wp_sub = iqk::iq_tile<DEC>(blob, col_off, a.row_bytes, s_idx * NB, a.packed);
+                  sums.template select<8, 1>(sub * 8) =
+                      dp4a_rows_stream_pq<DEC, LK, SG, NB, 8>(wp_sub, a.row_bytes, a.pq, static_cast<size_t>(idx[0]), s_idx, a.zero, ctx);
+                }
+                if constexpr (PAIRED) paired_gu_store<1>(sums, slot, kTab);
+                else wide_gu_store<16, 1, FUSE_SWIGLU>(a, sums, de, 1, 0, lid, gu_col, kTab, !direct);
               }
-              if constexpr (PAIRED) paired_gu_store<1>(a, sums, u, pass_mask, 1, lid, tg, kTab);
-              else wide_gu_store<16, 1, FUSE_SWIGLU>(a, sums, de, 1, 0, lid, gu_col, kTab, !direct);
+              if constexpr (PAIRED) paired_gu_reduce<1>(a, u, pass_mask, 1, lid, tg, kTab);
             } else {
               if constexpr (FUSE_SWIGLU) {
                 const size_t e1[1] = {entry};
@@ -4246,16 +4277,22 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
             }
             const int live_mr = (n - p0) < MR ? (n - p0) : MR;
             if constexpr (GU) {
-              const auto wp = iqk::iq_tile<DEC>(blob, gu_col, a.row_bytes, s_idx * NB, a.packed);
-              simd<float, MR * 16> sums;
-              if constexpr (sparse && MR <= 2) {
-                static_assert(NB == 2);
-                sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
-              } else {
-                sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+#pragma nounroll
+              for (int turn = 0; turn < gu_turns; ++turn) {
+                const int slot = PAIRED ? paired_gate_slot(lid, turn) : lid;
+                const int gu_col = PAIRED ? tg * 32 + slot / 10 % 2 * 16 : tg * 16;
+                const auto wp = iqk::iq_tile<DEC>(blob, gu_col, a.row_bytes, s_idx * NB, a.packed);
+                simd<float, MR * 16> sums;
+                if constexpr (sparse && MR <= 2) {
+                  static_assert(NB == 2);
+                  sums = iqk::iq_sparse_gate<DEC, LK, SG, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+                } else {
+                  sums = dpas_rows<DEC, LK, SG, NB, MR>(wp, a.row_bytes, ctx, a.pq, src_r, s_idx, a.zero);
+                }
+                if constexpr (PAIRED) paired_gu_store<MR>(sums, slot, kTab);
+                else wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, gu_col, kTab, !direct || p0 + MR < n);
               }
-              if constexpr (PAIRED) paired_gu_store<MR>(a, sums, u, pass_mask, n - p0, lid, tg, kTab);
-              else wide_gu_store<16, MR, FUSE_SWIGLU>(a, sums, dst_e, n, p0, lid, gu_col, kTab, !direct || p0 + MR < n);
+              if constexpr (PAIRED) paired_gu_reduce<MR>(a, u, pass_mask, n - p0, lid, tg, kTab);
             } else {
               if constexpr (FUSE_SWIGLU) {
                 // Ranked steps have no launch that publishes K32 records.
