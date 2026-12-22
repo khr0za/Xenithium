@@ -20,13 +20,18 @@
 // columns (the whole shared expert: at TP2 a card computes 1,152 of them), local combine (no wire).
 // --rows-check [layer]: moe_rows (the prompt path) on the bench-decode card model: topk vs moe_route bit for bit, y vs
 // moe_decode, blocks vs segments; then moe_rows' timing for 512 and 4096 rows.
+// --bench-decode-tp8 [q4] [iters]: no data needed. Times the decode MoE of 40 layers on one device, as card 7 of TP8
+// (run_bench_decode_tp8): fixed picks, 144 distinct expert blobs per layer, no profiling queue, no wire.
 // Device: the first GPU of the SYCL selector (ZE_AFFINITY_MASK picks the card). No data: prints [SKIP] and passes.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -36,6 +41,8 @@
 #include <sycl/sycl.hpp>
 
 #include "../src/kernels/moe/moe_iq_launch.hpp"
+#include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"
+#include "xenithium/kernels/moe/iq_compact.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -82,6 +89,10 @@ const char *type_name(k::IqType t) {
   switch (t) {
     case k::IqType::iq2_xxs: return "iq2_xxs";
     case k::IqType::iq2_xs: return "iq2_xs";
+    case k::IqType::iq2_s: return "iq2_s";
+    case k::IqType::iq3_xxs: return "iq3_xxs";
+    case k::IqType::q3_k: return "q3_k";
+    case k::IqType::mxfp4: return "mxfp4";
     case k::IqType::iq1_m: return "iq1_m";
     default: return "?";
   }
@@ -885,9 +896,336 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
   return g_failures ? 1 : 0;
 }
 
+// ---- --bench-decode-tp8 [q4] [iters]: the routed decode MoE of 40 layers on one card, as card 7 of TP8 -----------------
+// A step of R rows has 6 R (row, expert) pairs over U unique experts. U sets the bytes a step must read, R / U sets how
+// often one decoded weight is used. The live paths need a queue without profiling, so the time is the wall clock of 40
+// moe_decode calls and one wait. The combine stays pending (no wire). "fixed" is the same step with null blobs: router,
+// route, shared expert and activation quantization. GB/s counts each unique expert's blob once, against the whole time.
+// Parity: every row of a step vs the same row in a 1-row step, on every live partial of the first layer of each format.
+struct Tp8Run {
+  k::IqType gu, dn;
+  int layers;
+};
+using IqT = k::IqType;
+const std::vector<Tp8Run> kIq3Layers = {  // UD-IQ3_XXS, layers 0 to 39
+    {IqT::iq2_xxs, IqT::mxfp4, 3}, {IqT::iq2_xs, IqT::mxfp4, 2},   {IqT::iq2_s, IqT::mxfp4, 5},
+    {IqT::iq3_xxs, IqT::mxfp4, 5}, {IqT::iq2_s, IqT::q3_k, 5},     {IqT::iq3_xxs, IqT::mxfp4, 5},
+    {IqT::q3_k, IqT::mxfp4, 10},   {IqT::iq3_xxs, IqT::q3_k, 4},   {IqT::q3_k, IqT::q3_k, 1},
+};
+const std::vector<Tp8Run> kQ4Layers = {{IqT::mxfp4, IqT::mxfp4, 40}};  // UD-Q4_K_XL
+constexpr int kTp8 = 8, kTp8Card = 7, kTp8Blobs = 144, kTp8Rows = 64;
+constexpr double kB70GBs = 604.0;
+
+struct Tp8Case {
+  int rows, uniq;
+  bool zipf;
+};
+// 1, 4, 8 rows per expert at R = 16, 64, 64. Then R = 48 (288 pairs) over U. U = 98 cannot take 4 or 8 rows per expert:
+// that is 392 or 784 pairs, and 64 rows have 384.
+const Tp8Case kTp8Cases[] = {
+    {4, 15, true},   {16, 41, true},  {24, 50, true},   {48, 80, true},   {48, 98, true},  {64, 98, true},
+    {16, 96, false}, {64, 96, false}, {64, 48, false},  {48, 36, false},  {48, 64, false}, {48, 98, false}, {48, 144, false},
+};
+
+// `rows` x 6 expert ids, each of `uniq` experts at least once and at most once per row. zipf: the pairs above one per
+// expert follow 1 / rank. Every expert goes to the rows with the most open picks, so any such count list fits.
+std::vector<int32_t> tp8_picks(int rows, int uniq, bool zipf, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::vector<int> count(uniq, 1), id(kTp8Blobs), open(rows, kTopk), order(rows);
+  int left = rows * kTopk - uniq;
+  if (zipf) {
+    std::vector<double> cdf(uniq);
+    double z = 0;
+    for (int i = 0; i < uniq; ++i) cdf[i] = z += 1.0 / (i + 1);
+    while (left > 0) {
+      const double t = rng() / 4294967296.0 * z;
+      const auto i = std::min<size_t>(std::upper_bound(cdf.begin(), cdf.end(), t) - cdf.begin(), uniq - 1);
+      if (count[i] < rows) ++count[i], --left;
+    }
+  } else {
+    for (int i = 0; i < left; ++i) ++count[i % uniq];
+  }
+  std::iota(id.begin(), id.end(), 0);
+  std::shuffle(id.begin(), id.end(), rng);
+  std::iota(order.begin(), order.end(), 0);
+  std::vector<int32_t> picks(static_cast<size_t>(rows) * kTopk);
+  for (int u = 0; u < uniq; ++u) {
+    std::shuffle(order.begin(), order.end(), rng);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return open[a] > open[b]; });
+    for (int j = 0; j < count[u]; ++j) {
+      const int r = order[j];
+      picks[static_cast<size_t>(r) * kTopk + (kTopk - open[r])] = id[u];
+      --open[r];
+    }
+  }
+  return picks;
+}
+
+// The production layout of a TP8 blob: packed MXFP4 panels and compact Q3_K down rows.
+k::IqBlobLayout tp8_layout(IqT gu, IqT dn) {
+  auto l = k::iq_tp_layout(H, I, kTp8, gu, dn, true);
+  if (gu == IqT::mxfp4 || dn == IqT::mxfp4)
+    k::mxgpu::configure(l, gu == IqT::mxfp4 ? k::mxgpu::packed_bytes(l.inter_c(), H / 32) : 0,
+                        dn == IqT::mxfp4 ? k::mxgpu::packed_bytes(H, l.dn_nb()) : 0);
+  return l;
+}
+
+// One valid blob with random codes. Every FP16 block scale is 0.01, every MXFP4 panel has four exponents.
+std::vector<uint8_t> tp8_blob(const k::IqBlobLayout &l, std::mt19937 &rng) {
+  auto fill = [&](IqT t, size_t bytes) {
+    std::vector<uint8_t> b((bytes + 3) / 4 * 4);
+    for (size_t i = 0; i < b.size(); i += 4) {
+      const uint32_t v = static_cast<uint32_t>(rng());
+      std::memcpy(b.data() + i, &v, 4);
+    }
+    const size_t step = static_cast<size_t>(k::iq_native_bytes(t));
+    for (size_t i = 0; i < bytes; i += step) {
+      if (t == IqT::mxfp4) {
+        b[i] = static_cast<uint8_t>(121 + i / step % 4);
+      } else {
+        uint8_t *d = b.data() + i + (t == IqT::q3_k ? 108 : 0);
+        d[0] = 0x1f, d[1] = 0x21;
+      }
+    }
+    return b;
+  };
+  std::vector<uint8_t> out(l.stride, 0);
+  const size_t grb = static_cast<size_t>(l.gu_row_bytes()), drb = static_cast<size_t>(l.dn_row_bytes());
+  for (const size_t at : {l.gate, l.up}) {
+    const auto m = fill(l.gu, l.inter_c() * grb);
+    if (l.mx_gu) k::mxgpu::pack(m.data(), grb, l.inter_c(), H / 32, out.data() + at, l.up - l.gate);
+    else std::memcpy(out.data() + at, m.data(), l.inter_c() * grb);
+  }
+  const auto m = fill(l.dn, H * drb);
+  if (l.mx_dn) {
+    k::mxgpu::pack(m.data(), drb, H, l.dn_nb(), out.data() + l.down, l.bytes - l.down);
+  } else {
+    for (int n = 0; n < H; ++n)
+      k::iq_pack_down_row(l, kTp8Card, m.data() + n * drb, out.data() + l.down + static_cast<size_t>(n) * l.device_dn_row_bytes());
+  }
+  return out;
+}
+
+int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
+  const auto &runs = q4 ? kQ4Layers : kIq3Layers;
+  HalfCard hc(q);  // owns the device memory
+  std::mt19937 rng(20261222);
+  std::normal_distribution<float> nd(0.f, 1.f);
+
+  k::MoeShape s;
+  s.hidden = H, s.inter = I, s.experts = kE, s.topk = kTopk, s.shared_inter = I;
+  s.cards = kTp8, s.card = kTp8Card, s.tp = true, s.iq = true, s.act_clamp = kClamp, s.rows_cap = kTp8Rows;
+  s.route = k::MoeRouteMode::sqrt_softplus_norm, s.route_scale = 1.5f, s.route_floor = 1e-20f;
+  s.shared_gate = false, s.shared_split = true;
+
+  k::MoeWeights base;
+  {
+    std::vector<uint16_t> bits(static_cast<size_t>(kE) * H), packed(k::dense_packed_elems(kE, H));
+    for (auto &v : bits) {
+      const bf16 b(0.02f * nd(rng));
+      std::memcpy(&v, &b, 2);
+    }
+    k::pack_dense_bf16(bits.data(), kE, H, packed.data());
+    base.router = k::DenseWeights{hc.up(packed.data(), packed.size() * 2), nullptr, k::DenseKind::bf16, kE, H};
+    auto i8 = [&](int n, int cols) {
+      std::vector<int8_t> codes(k::dense_packed_elems(n, cols));
+      for (auto &v : codes) v = static_cast<int8_t>(static_cast<int>(rng() % 15) - 7);
+      const std::vector<float> scale(n, 0.001f);
+      return k::DenseWeights{hc.up(codes.data(), codes.size()), static_cast<const float *>(hc.up(scale.data(), scale.size() * 4)),
+                             k::DenseKind::i8, n, cols};
+    };
+    base.shared_gu = i8(2 * s.shared_w(), H);
+    base.shared_down = i8(H, s.shared_w());
+  }
+
+  // Expert e of a layer holds one of six random blobs (e % 6), at its own address.
+  std::vector<k::MoeWeights> layer;
+  std::vector<int> first;  // each run's first layer
+  size_t mix_bytes = 0;    // one expert in every layer
+  for (const auto &run : runs) {
+    k::MoeWeights w = base;
+    w.iq = tp8_layout(run.gu, run.dn);
+    const size_t st = w.iq.stride;
+    std::vector<uint8_t> host(st * kTopk);
+    for (int i = 0; i < kTopk; ++i) {
+      const auto b = tp8_blob(w.iq, rng);
+      std::memcpy(host.data() + i * st, b.data(), st);
+    }
+    first.push_back(static_cast<int>(layer.size()));
+    for (int l = 0; l < run.layers; ++l) {
+      auto *mem = sycl::malloc_device<uint8_t>(st * kTp8Blobs, q);
+      if (!mem) throw std::runtime_error("bench-decode-tp8: no device memory for the blobs");
+      hc.mem.push_back(mem);
+      for (int e = 0; e < kTp8Blobs; e += kTopk) q.memcpy(mem + e * st, host.data(), host.size());
+      std::vector<const uint8_t *> table(kE, nullptr);
+      for (int e = 0; e < kTp8Blobs; ++e) table[e] = mem + e * st;
+      w.blobs = static_cast<const uint8_t *const *>(hc.up(table.data(), table.size() * sizeof(void *)));
+      layer.push_back(w);
+      mix_bytes += w.iq.bytes;
+    }
+    q.wait_and_throw();
+  }
+  const int nl = static_cast<int>(layer.size());
+  const std::vector<const uint8_t *> none(kE, nullptr);
+  const auto *null_blobs = static_cast<const uint8_t *const *>(hc.up(none.data(), none.size() * sizeof(void *)));
+
+  // A 1-row step reads the row's whole 4-row shape.
+  std::vector<bf16> xb(static_cast<size_t>(kTp8Rows + 4) * H);
+  for (size_t i = 0; i < xb.size(); ++i) xb[i] = bf16(0.08f * nd(rng) * (i % 509 == 3 ? 25.f : 1.f));
+  const auto *dx = static_cast<const bf16 *>(hc.up(xb.data(), xb.size() * sizeof(bf16)));
+
+  k::MoeWire wire;
+  wire.quad.card = s.card, wire.quad.cards = s.cards;
+  wire.quad.inbox.fill(static_cast<uint32_t *>(hc.dev(k::moe_wire_words(s) * sizeof(uint32_t))));
+  k::MoeCombine pending;
+  k::MoeScratch sc;
+  sc.pending = &pending;
+  sc.logits = static_cast<float *>(hc.dev(static_cast<size_t>(kTp8Rows) * kE * sizeof(float)));
+  sc.route = static_cast<k::MoeRoute *>(hc.dev(sizeof(k::MoeRoute)));
+  q.memset(sc.route, 0, sizeof(k::MoeRoute));
+  sc.h = static_cast<bf16 *>(hc.dev(k::moe_h_elems(s) * sizeof(bf16)));
+  sc.partial = static_cast<float *>(hc.dev(k::moe_partial_elems(s) * sizeof(float)));
+  auto *picks = static_cast<int32_t *>(hc.dev(static_cast<size_t>(nl) * kTp8Rows * kTopk * sizeof(int32_t)));
+  auto layer_picks = [&](int l) { return picks + static_cast<size_t>(l) * kTp8Rows * kTopk; };
+
+  auto step = [&](int l, int rows, const bf16 *x, const int32_t *ids, bool null) {
+    k::MoeWeights w = layer[l];
+    if (null) w.blobs = null_blobs;
+    s.selected_experts = ids;
+    pending = {};
+    k::moe_decode(q, s, rows, x, w, sc, &wire, 0, nullptr);
+  };
+  // The live routed partials of the last step: [rows][6][hidden] in the row's slot order, and their expert ids.
+  auto rt = std::make_unique<k::MoeRoute>();
+  auto read = [&](int rows, float *y, int32_t *ids) {
+    q.memcpy(rt.get(), sc.route, sizeof(k::MoeRoute)).wait_and_throw();
+    const int kM = k::row_shape(rows);
+    for (int r = 0; r < rows; ++r) {
+      if (rt->row_n[r] != kTopk) throw std::runtime_error("bench-decode-tp8: a row lost an expert");
+      for (int j = 0; j < kTopk; ++j) {
+        const int u = rt->row_slot[r][j];
+        const size_t entry = rows > k::kStepRows32 ? static_cast<size_t>(r) * (kTopk + 1) + j : static_cast<size_t>(u) * kM + r;
+        ids[r * kTopk + j] = rt->expert[u];
+        q.memcpy(y + (static_cast<size_t>(r) * kTopk + j) * H, sc.partial + entry * H, H * sizeof(float));
+      }
+    }
+    q.wait_and_throw();
+  };
+  // Median wall time in ms of one step over `list` (each layer with its own picks).
+  auto time = [&](const std::vector<int> &list, int rows, bool null, int n) {
+    std::vector<double> ms;
+    for (int it = -2; it < n; ++it) {
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int l : list) step(l, rows, dx, layer_picks(l), null);
+      q.wait_and_throw();
+      const std::chrono::duration<double, std::milli> dt = std::chrono::steady_clock::now() - t0;
+      if (it >= 0) ms.push_back(dt.count());
+    }
+    return median(ms);
+  };
+
+  std::printf("bench-decode-tp8 %s: card %d of %d, %d layers, %d blobs per layer, %.2f MB per expert (mean), %d steps per case\n",
+              q4 ? "UD-Q4_K_XL" : "UD-IQ3_XXS", kTp8Card, kTp8, nl, kTp8Blobs, mix_bytes / 1e6 / nl, iters);
+
+  // Row r of blob i in a 1-row step: ref[run][r][i][hidden].
+  std::vector<std::vector<float>> ref(runs.size());
+  {
+    int32_t ids[kTopk];
+    std::iota(ids, ids + kTopk, 0);
+    const auto *six = static_cast<const int32_t *>(hc.up(ids, sizeof ids));
+    for (size_t i = 0; i < runs.size(); ++i) {
+      ref[i].resize(static_cast<size_t>(kTp8Rows) * kTopk * H);
+      for (int r = 0; r < kTp8Rows; ++r) {
+        step(first[i], 1, dx + static_cast<size_t>(r) * H, six, false);
+        read(1, ref[i].data() + static_cast<size_t>(r) * kTopk * H, ids);
+        CHECK(std::is_sorted(ids, ids + kTopk) && ids[0] == 0 && ids[kTopk - 1] == kTopk - 1, "bench-decode-tp8: 1-row slot order");
+      }
+    }
+  }
+
+  std::vector<int> all(nl);
+  std::iota(all.begin(), all.end(), 0);
+  double fixed[kTp8Rows + 1] = {};
+  std::vector<float> y(static_cast<size_t>(kTp8Rows) * kTopk * H);
+  std::vector<int32_t> ids(static_cast<size_t>(kTp8Rows) * kTopk);
+  auto load = [&](const Tp8Case &c) {
+    std::vector<int32_t> p(static_cast<size_t>(nl) * kTp8Rows * kTopk, 0);
+    for (int l = 0; l < nl; ++l) {
+      const auto one = tp8_picks(c.rows, c.uniq, c.zipf, 7919u * l + 31u * c.rows + c.uniq);
+      std::copy(one.begin(), one.end(), p.begin() + static_cast<size_t>(l) * kTp8Rows * kTopk);
+    }
+    q.memcpy(picks, p.data(), p.size() * sizeof(int32_t)).wait_and_throw();
+  };
+  std::printf("   R    U  picks    pairs  pairs/U      ms   fixed  us/pair    GB/s  of 604  partials vs 1-row steps\n");
+  for (const auto &c : kTp8Cases) {
+    load(c);
+    size_t diff = 0, total = 0;
+    double max_abs = 0;
+    uint64_t hash = 1469598103934665603ull;
+    std::string kinds;  // the formats that are not bit-exact
+    for (size_t i = 0; i < runs.size(); ++i) {
+      step(first[i], c.rows, dx, layer_picks(first[i]), false);
+      read(c.rows, y.data(), ids.data());
+      double num = 0, den = 0;
+      size_t bad = 0;
+      for (int e = 0; e < c.rows * kTopk; ++e) {
+        const float *a = y.data() + static_cast<size_t>(e) * H;
+        const float *b = ref[i].data() + (static_cast<size_t>(e / kTopk) * kTopk + ids[e] % kTopk) * H;
+        for (int n = 0; n < H; ++n) {
+          uint32_t v;
+          std::memcpy(&v, a + n, 4);
+          hash = (hash ^ v) * 1099511628211ull;
+          bad += std::memcmp(a + n, b + n, 4) != 0;
+          const double d = static_cast<double>(a[n]) - b[n];
+          max_abs = std::max(max_abs, std::fabs(d));
+          num += d * d, den += static_cast<double>(b[n]) * b[n];
+        }
+      }
+      CHECK(den > 0 && num <= kBoundVar * den, "bench-decode-tp8 R=%d U=%d %s/%s: NMSE %.3g vs 1-row steps", c.rows, c.uniq,
+            type_name(runs[i].gu), type_name(runs[i].dn), den > 0 ? num / den : -1.0);
+      if (bad) kinds += std::string(kinds.empty() ? "" : ",") + type_name(runs[i].gu) + "/" + type_name(runs[i].dn);
+      diff += bad, total += static_cast<size_t>(c.rows) * kTopk * H;
+    }
+    if (fixed[c.rows] == 0) fixed[c.rows] = time(all, c.rows, true, iters);
+    const double ms = time(all, c.rows, false, iters), gbs = c.uniq * static_cast<double>(mix_bytes) / 1e6 / ms;
+    const int pairs = c.rows * kTopk;
+    std::printf("  %2d  %3d  %-7s  %5d  %7.2f  %6.2f  %6.2f  %7.2f  %6.1f  %5.1f%%  ", c.rows, c.uniq, c.zipf ? "zipf" : "uniform", pairs,
+                static_cast<double>(pairs) / c.uniq, ms, fixed[c.rows], (ms - fixed[c.rows]) * 1e3 / nl / pairs, gbs, 100 * gbs / kB70GBs);
+    if (diff) std::printf("%zu of %zu differ, max_abs_err %.3g (%s)", diff, total, max_abs, kinds.c_str());
+    else std::printf("bit-exact, max_abs_err 0");
+    std::printf(", hash %016llx\n", static_cast<unsigned long long>(hash));
+  }
+
+  // The formats on their own: a run's layers in turn, 40 launches, so the cost of each decoder shows.
+  const Tp8Case fc{48, 98, true};
+  load(fc);
+  std::printf("  by format, R 48, U 98, zipf, 40 launches:\n");
+  for (size_t i = 0; i < runs.size(); ++i) {
+    std::vector<int> list(40);
+    for (int j = 0; j < 40; ++j) list[j] = first[i] + j % runs[i].layers;
+    const double ms = time(list, fc.rows, false, std::max(3, iters / 2)), mb = layer[first[i]].iq.bytes / 1e6;
+    std::printf("    L%02d  %-7s / %-5s  %.2f MB per expert  %6.2f ms  %7.2f us/pair  %6.1f GB/s\n", first[i], type_name(runs[i].gu),
+                type_name(runs[i].dn), mb, ms, (ms - fixed[fc.rows]) * 1e3 / 40 / (fc.rows * kTopk), fc.uniq * 40 * mb / ms);
+  }
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "--bench-decode-tp8") {  // no test data, no profiling (it turns the live paths off)
+    const bool q4 = argc > 2 && std::string(argv[2]) == "q4";
+    const int at = q4 ? 3 : 2;
+    try {
+      sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()};
+      std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+      return run_bench_decode_tp8(q, q4, argc > at ? std::max(1, std::atoi(argv[at])) : 8);
+    } catch (const std::exception &e) {
+      std::printf("[FAIL] exception: %s\n", e.what());
+      return 1;
+    }
+  }
   const char *env = std::getenv("XEN_DS_IQ_DATA");
   if (!env || !*env) {
     std::printf("[SKIP] moe-iq-ds: set XEN_DS_IQ_DATA to the DeepSeek IQ test data\n");
