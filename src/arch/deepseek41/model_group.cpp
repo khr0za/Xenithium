@@ -2804,14 +2804,17 @@ void Model::setup_group(const l0::Loader &loader) {
     }
   }
   // The BF16 attention gather: the socket mates' attn_output_b slices for as many layers as the free VRAM holds, and the
-  // row exchange's inboxes. Its sums keep the standard path's bits only with the BF16 third hop.
+  // row exchange's inboxes. Its sums keep the standard path's bits only with the BF16 third hop. Only the resident layers of
+  // a group with cold experts run them.
   std::string gather_note;
-  if (batch_state.wire_q[0]) {
-    const bool exact = grp->fold == kPrefillWireMaxFold && util::env_unless_zero("XEN_WIRE_HOP3_BF16");
+  if (nc_ == 8 && grp->stream) {
+    const bool exact = grp->fold == kPrefillWireMaxFold && batch_state.layout.csa_rows >= cap && kv_fmt_ == k::CsaKvFmt::bf16 &&
+                       util::env_unless_zero("XEN_WIRE_HOP3_BF16");
     const int want = exact ? env_int("XEN_DS_ATTN_GATHER_LAYERS", cfg_.layer_end()) : 0;
     const int width = cfg_.o_width() / nc_, batch = batch_state.layout.csa_rows;
     MateObRoom room;
-    room.cards = nc_, room.group_rows = G, room.resident = true, room.int8_dense = opt_.dense_bytes == 1;
+    room.cards = nc_, room.int8_dense = opt_.dense_bytes == 1;
+    while (room.resident_layers < cfg_.layer_end() && (!cpu_on_ || experts_->layer_all_resident(room.resident_layers))) ++room.resident_layers;
     room.floor_bytes = static_cast<int64_t>(floor_gib * 1073741824.0);
     room.exchange_bytes = static_cast<int64_t>(k::socket_row_scatter_words(batch, width) * sizeof(uint32_t));
     double left = free_min;

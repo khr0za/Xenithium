@@ -291,9 +291,9 @@ constexpr Setting kEntries[] = {
      .brief = "DeepSeek-V4.1-Flash with the prompt group: VRAM that each card keeps free after the group's buffers. Empty: 3.0."},
     {.key = "XEN_DS_ATTN_GATHER_LAYERS", .label = "Prompt attention gather layers (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .unit = "layers", .delivery = Delivery::environment, .hidden = true,
-     .brief = "DeepSeek-V4.1-Flash on TP8 with an 8192-row prompt group: the most layers whose attention sums move BF16 rows inside a "
-         "socket in place of FP32 partials. The result is the same. Each layer takes 15 MiB per card. Empty: every layer that fits "
-         "above the group's VRAM floor. 0: off."},
+     .brief = "DeepSeek-V4.1-Flash on TP8 with the prompt group: the most layers whose attention sums move BF16 rows inside a "
+         "socket in place of FP32 partials. The result is the same. Each layer takes 15 MiB per card and needs all its experts in VRAM. "
+         "Empty: every layer that fits above the group's VRAM floor. 0: off."},
     {.key = "XEN_DS_GROUP_CHECK", .label = "Prompt group wire checks (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash checks wire errors at group completion (0), after pass A (1), or after both passes (2). Resident PP2 "
