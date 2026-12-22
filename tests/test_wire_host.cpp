@@ -1441,9 +1441,7 @@ bool p14e_prefill_ring_and_fused_mhc() {
             } else {
               uint32_t packed = static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16);
               if (packed == k::kPairMailEmpty) packed = mail::kNanPairWord;
-              uint32_t &word = inbox[ag_base + plan.gather_slot(at, sender) + e / 2];
-              if (word != k::kPairMailEmpty) return false;
-              word = packed;
+              inbox[ag_base + own + e / 2] = packed;
             }
           }
         }
@@ -1453,12 +1451,11 @@ bool p14e_prefill_ring_and_fused_mhc() {
     for (int row = 0; row < ntok; ++row) {
       for (int lid = 0; lid < wg; ++lid) {
         const size_t full = static_cast<size_t>(row) * H + static_cast<size_t>(lid) * N;
-        const size_t slot = ag_base + plan.gather_slot((static_cast<size_t>(row) * stripes + lid / 4) * N, lid & 3);
         if ((lid & 3) != my_rank) {
           for (int w = 0; w < N / 2; ++w) {
-            const uint32_t packed = inbox[slot + w];
+            const uint32_t packed = inbox[ag_base + full + w];
             if (packed == k::kPairMailEmpty) return false;
-            inbox[slot + w] = k::kPairMailEmpty;
+            inbox[ag_base + full + w] = k::kPairMailEmpty;
             block_fuse[full + 2 * w] = static_cast<uint16_t>(packed & 0xffffu);
             block_fuse[full + 2 * w + 1] = static_cast<uint16_t>(packed >> 16);
           }
@@ -1557,6 +1554,89 @@ bool p14e_prefill_ring_and_fused_mhc() {
   }
 
   std::printf("TP8 P14-E multi-slice OctRsTakeSliceI8K ring (fold=2..32, R=512..8192) and fused striped AG+mHC passed\n");
+  return true;
+}
+
+// The words of the all-gather and of Hop 1 in a card's inbox. Decode sums keep a word for each value: c0fdb693 packed
+// them too, and xenithium-test-wire lost all eight cards at 9 rows. This checks the layout, not the GPU kernels.
+bool p27_prompt_slice_layout() {
+  namespace k = xenithium::kernels;
+  namespace mail = k::mail;
+  constexpr int N = mail::kMailMsgWords, W = N / 2;
+  const auto row_owner = [](int rows, int H, int parity) {
+    const int own = (rows + 3) / 4;
+    return hop3::Plan{rows, H, H, parity, Format::bf16, H, true, own * 4, static_cast<size_t>(own) * H};
+  };
+  // Both layouts are linear in the tile and the rank, and 32-bit math gives the same words as 64-bit math.
+  const auto linear = [](const hop3::Plan &plan) {
+    const size_t base = k::pair_hop_words(plan.n) + k::pair_slot_at(plan.parity, 0, plan.n, 0);
+    const hop3::GatherSlots wide = hop3::gather_slots(plan, false), packed = hop3::gather_slots(plan, true);
+    for (size_t tile = 0; tile < plan.elements() / N; ++tile)
+      for (int rank = 0; rank < 4; ++rank)
+        if (wide.at(static_cast<uint32_t>(tile), rank) != base + plan.full_offset(tile * N, rank) ||
+            packed.at(static_cast<uint32_t>(tile), rank) != base + (static_cast<size_t>(rank) * plan.elements() + tile * N) / 2)
+          return false;
+    return true;
+  };
+  for (int H : {4096, 5120})
+    for (int rows = 1; rows <= hop3::kDecCeMaxTokens; ++rows) {
+      const hop3::Plan decode{rows, H, H, rows & 1, Format::bf16, H, true, rows}, owner = row_owner(rows, H, rows & 1);
+      if (decode.packed_gather() || owner.packed_gather() || !linear(decode) || !linear(owner)) return false;
+    }
+
+  // Prompt sums: the senders' messages stay in the sum's half of the inbox and share no word, and the takes empty them all.
+  std::vector<hop3::Plan> plans{row_owner(65, 5120, 0), row_owner(127, 5120, 1), row_owner(128, 4096, 1)};
+  for (int H : {4096, 5120})
+    for (int tokens : {205, 206, 208, 700, 1017, 2047, 2048, 4013, 4096})
+      plans.push_back({(tokens + 31) / 32, 32 * H, 32 * H, tokens & 1, Format::bf16, H, true, tokens});
+  int packed_sums = 0;
+  for (const hop3::Plan &plan : plans) {
+    if (!linear(plan)) return false;
+    const int H = plan.token_width, wg = H / N, stripes = plan.width() / N, own = plan.tokens() / 4, ns = plan.dma_slices();
+    const size_t half = k::pair_slot_at(1, 0, plan.n, 0) - k::pair_slot_at(0, 0, plan.n, 0);
+    const size_t slot_base = k::pair_slot_at(plan.parity, 0, plan.n, 0);
+    // Hop 1, FP32: 128 words from each sender for a tile of each owner. All four senders of a slice fill the slice's rows.
+    if (!plan.owner_stride) {
+      std::vector<uint8_t> full(half / N, 0);
+      for (int s = 0; s < ns; ++s) {
+        const int tok0 = plan.slice_tok0(s, ns), ntok = plan.slice_ntok(s, ns);
+        for (int tok = 0; tok < ntok; ++tok)
+          for (int lane = 0; lane < stripes; ++lane)
+            for (int src = 0; src < 4; ++src) {
+              const size_t at = hop3::RsTile(slot_base, H, tok0, ntok, tok, lane).partial(src) - slot_base;
+              if (at % N || at < static_cast<size_t>(tok0) * H || at + N > static_cast<size_t>(tok0 + ntok) * H || full[at / N]++) return false;
+            }
+      }
+    }
+    if (!plan.packed_gather()) continue;
+    ++packed_sums;
+    const hop3::GatherSlots slots = hop3::gather_slots(plan, true);
+    std::vector<uint8_t> full(half / W, 0);
+    for (int s = 0; s < ns; ++s) {
+      const int ntok = plan.slice_ntok(s, ns);
+      // gather_take_slice runs only for slices above this limit
+      if (!plan.owner_stride && ntok * stripes <= static_cast<int>(mail::kQuadSplitItems)) return false;
+      const uint32_t tile0 = static_cast<uint32_t>(plan.slice_elements(plan.slice_tok0(s, ns)) / N);
+      for (uint32_t m = 0; m < plan.slice_elements(ntok) / (2 * N); ++m)
+        for (int rank = 0; rank < 4; ++rank) {
+          const size_t at = slots.at(tile0 + 2 * m, rank) - slots.base;
+          if (at % N || at + N > half || full[at / W]++ || full[at / W + 1]++) return false;
+        }
+    }
+    const int rows = plan.owner_stride ? 4 * own : plan.tokens();
+    for (int row = 0; row < rows; ++row)
+      for (int lid = 0; lid < wg; ++lid) {
+        const int from = plan.owner_stride ? row / own : lid & 3;
+        const int tile = plan.owner_stride ? (row - from * own) * wg + lid : row * stripes + lid / 4;
+        const size_t at = slots.at(static_cast<uint32_t>(tile), from) - slots.base;
+        if (at % W || full[at / W]-- != 1) return false;
+      }
+    if (std::any_of(full.begin(), full.end(), [](uint8_t f) { return f != 0; })) return false;
+  }
+  // The row-owner sums, 7 sums at H = 5120 (from 208 tokens) and 6 at H = 4096. The others have slices of 512 tiles or fewer.
+  if (packed_sums != 3 + 7 + 6) return false;
+
+  std::printf("TP8 P27 decode and prompt-slice mailbox layouts passed\n");
   return true;
 }
 
@@ -2401,6 +2481,10 @@ int main() {
   }
   if (!p14e_prefill_ring_and_fused_mhc()) {
     std::fprintf(stderr, "Hop 3 P14-E multi-slice ring or fused striped AG+mHC check failed\n");
+    return 1;
+  }
+  if (!p27_prompt_slice_layout()) {
+    std::fprintf(stderr, "Hop 3 P27 decode or prompt-slice mailbox layout check failed\n");
     return 1;
   }
   if (!p15e_wide_rs_and_decode_wire_mhc_mpk()) {

@@ -1250,19 +1250,22 @@ sycl::event hop3::gather_take_slice(sycl::queue &q, const Plan &plan, mail::Quad
   const size_t items = static_cast<size_t>(ntok) * stripes;
   const size_t global = (items + kWg - 1) / kWg * kWg;
   const size_t base_at = static_cast<size_t>(tok0) * stripes * N;
+  const GatherSlots slots = gather_slots(plan, plan.packed_gather());
   return q.parallel_for<OctGatherTakeSliceK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     if (gid >= items) return;
     const size_t at = base_at + gid * N;
-    hop3::gather_take_item(plan, qp, at, wait_cycles, error, out);
+    hop3::gather_take_item<true>(plan, qp, at, wait_cycles, error, out, slots);
   });
 }
 
 template <int WG, bool NORM, bool LAG>
 sycl::event oct_dma_ag_mhc_post_pre_slice_launch(sycl::queue &q, const hop3::Plan &plan, mail::QuadPeers qp, int tok0,
                                                  int ntok, uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
-                                                 const hop3::MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+                                                 const hop3::MhcPostPreArgs &mhc, const bf16 *fn_vnni,
+                                                 hop3::GatherSlots slots) {
   constexpr int kBr = 4;
+  const int stripes = plan.width() / mail::kMailMsgWords;
   const MhcShape s = mhc.shape;
   const float *base = mhc.weights.base, *scale = mhc.weights.scale, *norm_w = mhc.norm_w;
   bf16 *res = mhc.res, *x = mhc.x;
@@ -1280,7 +1283,8 @@ sycl::event oct_dma_ag_mhc_post_pre_slice_launch(sycl::queue &q, const hop3::Pla
           mhc_esimd::single_pass_row_block<true, NORM, LAG, WG>(
               s, r0, live, lid, res, fn_vnni, base, scale, norm_w, x, mix, prev,
               [&](int /*rb*/, int row, int /*col128*/) SYCL_ESIMD_FUNCTION {
-                return hop3::gather_take_stripe_128(plan, qp, row, lid, wait_cycles, error, block_out);
+                const size_t slot = slots.at(static_cast<uint32_t>(row * stripes + lid / 4), lid & 3);
+                return hop3::gather_take_128<true>(plan, qp, row, lid, (lid & 3) == qp.rank, wait_cycles, error, block_out, slot);
               });
         });
   });
@@ -1288,21 +1292,22 @@ sycl::event oct_dma_ag_mhc_post_pre_slice_launch(sycl::queue &q, const hop3::Pla
 
 sycl::event hop3::gather_take_mhc_post_pre_slice(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, int tok0, int ntok,
                                                  uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
-                                                 const MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+                                                 const MhcPostPreArgs &mhc, const bf16 *fn_vnni, bool packed) {
+  const GatherSlots slots = gather_slots(plan, packed);
   const bool wg40 = mhc.shape.hidden == 5120;
   const bool norm = mhc.norm_w != nullptr;
   const bool lag = mhc.shape.lag_pre;
   auto launch = [&]<int WG>() {
     if (norm) {
       return lag ? oct_dma_ag_mhc_post_pre_slice_launch<WG, true, true>(q, plan, qp, tok0, ntok, wait_cycles, error,
-                                                                        block_out, mhc, fn_vnni)
+                                                                        block_out, mhc, fn_vnni, slots)
                  : oct_dma_ag_mhc_post_pre_slice_launch<WG, true, false>(q, plan, qp, tok0, ntok, wait_cycles, error,
-                                                                         block_out, mhc, fn_vnni);
+                                                                         block_out, mhc, fn_vnni, slots);
     }
     return lag ? oct_dma_ag_mhc_post_pre_slice_launch<WG, false, true>(q, plan, qp, tok0, ntok, wait_cycles, error,
-                                                                       block_out, mhc, fn_vnni)
+                                                                       block_out, mhc, fn_vnni, slots)
                : oct_dma_ag_mhc_post_pre_slice_launch<WG, false, false>(q, plan, qp, tok0, ntok, wait_cycles, error,
-                                                                        block_out, mhc, fn_vnni);
+                                                                        block_out, mhc, fn_vnni, slots);
   };
   return wg40 ? launch.template operator()<mhc_esimd::kWgPipe5120>()
               : launch.template operator()<mhc_esimd::kWgPipe4096>();
@@ -1580,7 +1585,7 @@ sycl::event oct_dma_wait_add_rs_slice(sycl::queue &q, const hop3::Plan &plan, co
   });
 }
 
-// The BF16 form of a slice whose takes are in a later launch: two tiles in a message, from hop3::kSendItems items.
+// A slice of a Plan::packed_gather sum: two tiles in a message, from hop3::kSendItems items.
 sycl::event oct_dma_add_send_slice(sycl::queue &q, const hop3::Plan &plan, const PairWire &wire, int slice, int tok0,
                                    int ntok, const float *send_slice, const float *recv_slice, bf16 *out) {
   constexpr int N = mail::kMailMsgWords, COLS = 2 * N;
@@ -1588,9 +1593,10 @@ sycl::event oct_dma_add_send_slice(sycl::queue &q, const hop3::Plan &plan, const
   const size_t card = static_cast<size_t>(wire.quad.card), peer = card ^ 4;
   const bool local_is_lo = wire.quad.card < 4;
   const auto qp = mail::intra_quad_peers(wire.quad);
-  const size_t msgs = plan.slice_elements(ntok) / COLS, per_item = hop3::send_run(msgs);
-  const size_t slice_at = plan.slice_elements(tok0);
-  const size_t box = pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0);
+  const uint32_t msgs = static_cast<uint32_t>(plan.slice_elements(ntok) / COLS);
+  const uint32_t per_item = static_cast<uint32_t>(hop3::send_run(msgs));
+  const uint32_t tile0 = static_cast<uint32_t>(plan.slice_elements(tok0) / N);
+  const hop3::GatherSlots slots = hop3::gather_slots(plan, true);
   const uint64_t wait_cycles = wire.wait_cycles;
   uint32_t *error = wire.error;
   const uint32_t *own_flag = d.flags[card] + hop3::slice_flag_off(slice);
@@ -1611,17 +1617,19 @@ sycl::event oct_dma_add_send_slice(sycl::queue &q, const hop3::Plan &plan, const
     }
     esimd::barrier();
     if (esimd::slm_scalar_load<uint32_t>(0) == 0u) return;
-    const size_t first = it.get_global_id(0) * per_item, last = first + per_item < msgs ? first + per_item : msgs;
+    const uint32_t first = static_cast<uint32_t>(it.get_global_id(0)) * per_item;
+    const uint32_t last = first + per_item < msgs ? first + per_item : msgs;
 #pragma unroll 1
-    for (size_t m = first; m < last; ++m) {
-      const esimd::simd<float, COLS> local_v = mail::unpack_bf16<COLS>(esimd::block_load<uint32_t, N>(local_in + m * N, kLocal));
-      const esimd::simd<float, COLS> remote_v = mail::unpack_bf16<COLS>(esimd::block_load<uint32_t, N>(remote_in + m * N, kPeerLd));
+    for (uint32_t m = first; m < last; ++m) {
+      const esimd::simd<float, COLS> local_v = mail::unpack_bf16<COLS>(esimd::block_load<uint32_t, N>(local_in + static_cast<size_t>(m) * N, kLocal));
+      const esimd::simd<float, COLS> remote_v = mail::unpack_bf16<COLS>(esimd::block_load<uint32_t, N>(remote_in + static_cast<size_t>(m) * N, kPeerLd));
       esimd::simd<bf16, COLS> sum = local_is_lo ? (local_v + remote_v) : (remote_v + local_v);
       const esimd::simd<uint32_t, N> words = mail::pack_bf16<COLS>(sum);
-      const size_t at = slice_at + m * COLS;
+      const uint32_t tile = tile0 + 2 * m;
+      const size_t at = static_cast<size_t>(tile) * N, slot = slots.at(tile, qp.rank);
 #pragma unroll
       for (int k = 1; k <= 3; ++k)
-        mail::mail_send<N>(qp.peer(k) + box + plan.gather_slot(at, qp.rank), words, kPairMailEmpty, mail::kNanPairWord);
+        mail::mail_send<N>(qp.peer(k) + slot, words, kPairMailEmpty, mail::kNanPairWord);
       const esimd::simd<bf16, N> lo = sum.template select<N, 1>(0).read(), hi = sum.template select<N, 1>(N).read();
       lo.copy_to(out + plan.full_offset(at, qp.rank));
       hi.copy_to(out + plan.full_offset(at + N, qp.rank));
@@ -1631,8 +1639,7 @@ sycl::event oct_dma_add_send_slice(sycl::queue &q, const hop3::Plan &plan, const
 
 sycl::event hop3::wait_add_rs_slice(sycl::queue &q, const Plan &plan, const PairWire &wire, int slice, int tok0,
                                     int ntok, float *send_slice, float *recv_slice, bf16 *out, bool force_split_ag) {
-  const bool split_ag = force_split_ag || plan.slice_elements(ntok) / mail::kMailMsgWords > mail::kQuadSplitItems;
-  if (plan.format == Format::bf16 && split_ag && plan.width() % (2 * mail::kMailMsgWords) == 0)
+  if (plan.packed_gather())
     return oct_dma_add_send_slice(q, plan, wire, slice, tok0, ntok, send_slice, recv_slice, out);
   if (plan.format == Format::i8)
     return oct_dma_wait_add_rs_slice<true>(q, plan, wire, slice, tok0, ntok, send_slice, recv_slice, out, force_split_ag);
@@ -4775,18 +4782,24 @@ sycl::event row_owner_take_mhc(sycl::queue &q, const hop3::Plan &plan, mail::Qua
   const MhcMix *prev = mhc.prev;
   uint32_t *error = wire.error;
   const uint64_t wait_cycles = wire.wait_cycles;
+  const hop3::GatherSlots slots = hop3::gather_slots(plan, plan.packed_gather());
   const sycl::nd_range<2> range({static_cast<size_t>(own), static_cast<size_t>(WG)}, {1, static_cast<size_t>(WG)});
   return q.parallel_for<RowOwnerTakeMhcK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<mhc_esimd::single_pass_slm_bytes<true, WG>()>();
     const int r0 = static_cast<int>(it.get_group(0)) * kBr, lid = static_cast<int>(it.get_local_id(1));
     const int live = tokens - r0 < kBr ? tokens - r0 : kBr;
     const auto owner = [=](int row) SYCL_ESIMD_FUNCTION -> int { return (row >= own) + (row >= 2 * own) + (row >= 3 * own); };
-    for (int row = r0 + live; row < r0 + kBr; ++row)
-      (void)hop3::gather_take_128(plan, qp, row, lid, owner(row), wait_cycles, error, out);
+    for (int row = r0 + live; row < r0 + kBr; ++row) {
+      const int from = owner(row);
+      const size_t slot = slots.at(static_cast<uint32_t>((row - from * own) * WG + lid), from);
+      (void)hop3::gather_take_128<true>(plan, qp, row, lid, from == qp.rank, wait_cycles, error, out, slot);
+    }
     mhc_esimd::single_pass_row_block<true, true, true, WG>(
         s, r0, live, lid, res, fn_vnni, base, scale, norm_w, x, mix, prev,
         [&](int /*rb*/, int row, int /*col128*/) SYCL_ESIMD_FUNCTION -> esimd::simd<bf16, N> {
-          return hop3::gather_take_128(plan, qp, row, lid, owner(row), wait_cycles, error, out);
+          const int from = owner(row);
+          const size_t slot = slots.at(static_cast<uint32_t>((row - from * own) * WG + lid), from);
+          return hop3::gather_take_128<true>(plan, qp, row, lid, from == qp.rank, wait_cycles, error, out, slot);
         });
   });
 }

@@ -136,8 +136,6 @@ struct Plan {
     if (owner_stride) return static_cast<size_t>(rank) * owner_stride + compact;
     return rs ? (compact / tile * 4 + rank) * tile + compact % tile : compact;
   }
-  // The all-gather's mailbox word of a result: 64 words for a tile, one run without gaps for each rank.
-  size_t gather_slot(size_t compact, int rank) const { return (static_cast<size_t>(rank) * elements() + compact) / 2; }
   int tokens() const { return active_tokens > 0 ? active_tokens : rows * (n / token_width); }
   size_t elements() const { return static_cast<size_t>(tokens()) * width(); }
   uint32_t scale_index(uint32_t offset) const { return offset / width(); }
@@ -186,6 +184,12 @@ struct Plan {
     return ns;
   }
   bool two_slice() const { return dma_slices() >= 2; }
+  // The slices of a BF16 prompt sum send their all-gather without gaps when a later launch takes every slice. One sum
+  // has one layout, because the words of the two layouts overlap. Decode sums (up to 64 rows) keep a word for each value.
+  bool packed_gather() const {
+    if (!rs || format != Format::bf16 || width() % (2 * mail::kMailMsgWords) != 0 || tokens() <= kWideRsMaxTokens) return false;
+    return owner_stride != 0 || slice_elements(tokens() / dma_slices()) / mail::kMailMsgWords > mail::kQuadSplitItems;
+  }
   int slice_mid() const { return tokens() / 2; }
   size_t slice1_offset() const { return slot() / 2; }
   bool fuse_rs_i8() const {
@@ -365,20 +369,36 @@ inline bool wait_ce_flags(const uint32_t *lines, int self_rank, uint32_t want, u
   return true;
 }
 
+// The all-gather's messages of a prompt slice in a card's inbox, 64 words for a tile of 128 results. The host computes
+// the three numbers, so a kernel finds a message with 32-bit math and no division.
+struct GatherSlots {
+  uint32_t base = 0, rank_step = 0, tile_step = 0;
+  size_t at(uint32_t tile, int rank) const { return base + static_cast<uint32_t>(rank) * rank_step + tile * tile_step; }
+};
+inline GatherSlots gather_slots(const Plan &plan, bool packed) {
+  constexpr size_t N = mail::kMailMsgWords;
+  return {static_cast<uint32_t>(pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0)),
+          static_cast<uint32_t>(packed ? plan.elements() / 2 : plan.full_offset(0, 1)),
+          static_cast<uint32_t>(packed ? N / 2 : plan.full_offset(N, 0))};
+}
+
 inline void gather_send(const Plan &plan, mail::QuadPeers qp, size_t at, esimd::simd<bf16, mail::kMailMsgWords> v,
                         bf16 *out) SYCL_ESIMD_FUNCTION {
   constexpr int N = mail::kMailMsgWords;
   const size_t base = pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0);
+  const size_t own = plan.full_offset(at, qp.rank);
   const auto words = mail::pack_bf16<N>(v);
 #pragma unroll
   for (int d = 1; d <= 3; ++d)
-    mail::mail_send<N / 2>(qp.peer(d) + base + plan.gather_slot(at, qp.rank), words, kPairMailEmpty, mail::kNanPairWord);
-  v.copy_to(out + plan.full_offset(at, qp.rank));
+    mail::mail_send<N / 2>(qp.peer(d) + base + own, words, kPairMailEmpty, mail::kNanPairWord);
+  v.copy_to(out + own);
 }
 
 // Issue all 3 intra-quad AG reads in parallel with one shared system fence and deadline.
-inline void gather_take_item(const Plan &plan, mail::QuadPeers qp, size_t at,
-                             uint64_t wait_cycles, uint32_t *error, bf16 *out) SYCL_ESIMD_FUNCTION {
+// SLOTS: a prompt slice's messages are at `slots`. Otherwise they have a word for each value (gather_send).
+template <bool SLOTS = false>
+inline void gather_take_item(const Plan &plan, mail::QuadPeers qp, size_t at, uint64_t wait_cycles, uint32_t *error,
+                             bf16 *out, GatherSlots slots = {}) SYCL_ESIMD_FUNCTION {
   constexpr int N = mail::kMailMsgWords;
   constexpr int W = N / 2;
   const size_t base = pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0);
@@ -388,7 +408,8 @@ inline void gather_take_item(const Plan &plan, mail::QuadPeers qp, size_t at,
 #pragma unroll
   for (int i = 0; i < 3; ++i) {
     off[i] = plan.full_offset(at, qp.rank ^ (i + 1));
-    src[i] = qp.own + base + plan.gather_slot(at, qp.rank ^ (i + 1));
+    if constexpr (SLOTS) src[i] = qp.own + slots.at(static_cast<uint32_t>(at / N), qp.rank ^ (i + 1));
+    else src[i] = qp.own + base + off[i];
     words[i] = esimd::block_load<uint32_t, W>(src[i], mail::kUc);
   }
   auto missing = [&]() SYCL_ESIMD_FUNCTION {
@@ -428,18 +449,18 @@ inline void gather(const Plan &plan, mail::QuadPeers qp, size_t at, esimd::simd<
 
 // Take one exact 128-bf16 intra-quad AG stripe (col128 = lid * 128) for fused striped prefill AG + mhc_post_pre.
 // Own rank loads its already-written stripe from block_out; peer ranks poll and reset the 64-word AG mailbox message
-// and write block_out so downstream observers see identical bits. from: the rank whose sum wrote the stripe.
+// and write block_out so downstream observers see identical bits. mine: this card's sum wrote the stripe.
+// SLOT: a prompt slice's message is at word `slot` of the inbox (GatherSlots::at).
+template <bool SLOT = false>
 inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_128(const Plan &plan, mail::QuadPeers qp, int row, int lid,
-                                                              int from, uint64_t wait_cycles, uint32_t *error,
-                                                              bf16 *block_out) SYCL_ESIMD_FUNCTION {
+                                                              bool mine, uint64_t wait_cycles, uint32_t *error,
+                                                              bf16 *block_out, size_t slot = 0) SYCL_ESIMD_FUNCTION {
   constexpr int N = mail::kMailMsgWords;
   constexpr int W = N / 2;
   const size_t full = static_cast<size_t>(row) * static_cast<size_t>(plan.token_width) + static_cast<size_t>(lid) * N;
-  if (from == qp.rank) return esimd::block_load<bf16, N>(block_out + full);
+  if (mine) return esimd::block_load<bf16, N>(block_out + full);
   const size_t base = pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0);
-  const size_t compact = plan.owner_stride ? full - static_cast<size_t>(from) * plan.owner_stride
-                                           : static_cast<size_t>(row) * plan.width() + static_cast<size_t>(lid / 4) * N;
-  uint32_t *src = qp.own + base + plan.gather_slot(compact, from);
+  uint32_t *src = qp.own + (SLOT ? slot : base + full);
   esimd::simd<uint32_t, W> words = esimd::block_load<uint32_t, W>(src, mail::kUc);
   if ((words == kPairMailEmpty).any()) {
     const uint64_t t0 = esimd::rdtsc();
@@ -461,7 +482,7 @@ inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_128(const Plan &plan, 
 inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan &plan, mail::QuadPeers qp, int row,
                                                                      int lid, uint64_t wait_cycles, uint32_t *error,
                                                                      bf16 *block_out) SYCL_ESIMD_FUNCTION {
-  return gather_take_128(plan, qp, row, lid, lid & 3, wait_cycles, error, block_out);
+  return gather_take_128(plan, qp, row, lid, (lid & 3) == qp.rank, wait_cycles, error, block_out);
 }
 
 struct CeQuadInfo {
@@ -561,7 +582,7 @@ sycl::event gather_take_slice(sycl::queue &q, const Plan &plan, mail::QuadPeers 
                               uint64_t wait_cycles, uint32_t *error, bf16 *out);
 sycl::event gather_take_mhc_post_pre_slice(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, int tok0, int ntok,
                                            uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
-                                           const MhcPostPreArgs &mhc, const bf16 *fn_vnni);
+                                           const MhcPostPreArgs &mhc, const bf16 *fn_vnni, bool packed = false);
 sycl::event copy_add(sycl::queue &q, const Plan &plan, const PairWire &wire, float *send, bf16 *out,
                      bool force_split_ag = false);
 sycl::event copy_add_mhc_post_pre(sycl::queue &q, const Plan &plan, const PairWire &wire, float *send,
@@ -588,12 +609,12 @@ inline sycl::nd_range<1> send_range(size_t msgs, size_t run) {
 // One stripe's partials of a slice in the owner's inbox. A sender's run holds its partials for one owner, and the four
 // runs fill the slice's own rows.
 struct RsTile {
-  size_t at, run;
+  size_t slot_base;
+  int at, run;  // words: a slot has at most kPairRows * n
   RsTile(size_t slot_base, int token_width, int tok0, int ntok, int local_tok, int lane)
-      : at(slot_base + static_cast<size_t>(tok0) * token_width +
-           static_cast<size_t>(local_tok) * (token_width / 4) + static_cast<size_t>(lane) * mail::kMailMsgWords),
-        run(static_cast<size_t>(ntok) * (token_width / 4)) {}
-  size_t partial(int src) const { return at + static_cast<size_t>(src) * run; }
+      : slot_base(slot_base), at(tok0 * token_width + local_tok * (token_width / 4) + lane * mail::kMailMsgWords),
+        run(ntok * (token_width / 4)) {}
+  size_t partial(int src) const { return slot_base + static_cast<size_t>(at + src * run); }
 };
 
 // Named ESIMD functor structs avoid SYCL kernel name collisions across callers and
@@ -608,15 +629,13 @@ struct OctRsSendK {
   int ntok;
   uint32_t zero;
   Input input;
-
-  size_t tiles() const { return static_cast<size_t>(ntok) * (token_width / (4 * mail::kMailMsgWords)); }
-  // A tile of expert rows is a sum of many loads. Those tiles keep an item each.
-  size_t run() const { return MoeRows > 0 ? 1 : send_run(tiles()); }
-  sycl::nd_range<1> range() const { return send_range(tiles(), run()); }
+  // The host fills these. A tile of expert rows is a sum of many loads, so those tiles keep an item each.
+  int lanes = token_width / (4 * mail::kMailMsgWords), all = ntok * lanes;
+  int per_item = MoeRows > 0 ? 1 : static_cast<int>(send_run(static_cast<size_t>(all)));
+  sycl::nd_range<1> range() const { return send_range(static_cast<size_t>(all), static_cast<size_t>(per_item)); }
 
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     constexpr int N = mail::kMailMsgWords;
-    const int lanes = token_width / (4 * N), all = static_cast<int>(tiles()), per_item = static_cast<int>(run());
     const int first = static_cast<int>(it.get_global_id(0)) * per_item;
     const int last = first + per_item < all ? first + per_item : all;
     int local_tok = first / lanes, lane = first % lanes;
@@ -643,6 +662,7 @@ struct OctRsTakeK {
   size_t slot_base;
   size_t stripes;
   int token_width;
+  int tokens;
   uint32_t zero;
   uint64_t wait_cycles;
   uint32_t *error;
@@ -656,7 +676,7 @@ struct OctRsTakeK {
     const int tok = static_cast<int>(it.get_global_id(0)), lane = static_cast<int>(it.get_global_id(1));
     const int col = lane * 4 * N;
     const size_t at = (static_cast<size_t>(tok) * stripes + lane) * N;
-    const RsTile tile(slot_base, token_width, 0, plan.tokens(), tok, lane);
+    const RsTile tile(slot_base, token_width, 0, tokens, tok, lane);
     const auto v = mail::opaque<N>(input(tok, col + qp.rank * N), zero);
     const auto sum = mail::take_stripe<B16>(v, qp, tile, wait_cycles, error, zero);
     if constexpr (!Oct) {
@@ -1502,7 +1522,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         if (k >= 1 && k + kMaxDmaSlices - 1 < nslices) submit_rs_dma(k + kMaxDmaSlices - 1);
         if (fuse_mhc) {
           last_ev = timed(Hop::ag_take_mhc, gather_take_mhc_post_pre_slice(q, plan, qp, tok0, ntok, wait_cycles, error,
-                                                                           out, *mhc, fn_vnni));
+                                                                           out, *mhc, fn_vnni, plan.packed_gather()));
         } else if (static_cast<size_t>(ntok) * stripes > mail::kQuadSplitItems) {
           last_ev = timed(Hop::ag_take_mhc, gather_take_slice(q, plan, qp, tok0, ntok, wait_cycles, error, out));
         } else {
@@ -1551,8 +1571,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
       const OctRsSendK<MoeRows, B16, Input> rs_send{qp, slot_base, token_width, 0, tokens, zero, input};
       q.parallel_for(rs_send.range(), rs_send);
       return q.parallel_for(
-          range, OctRsTakeK<MoeRows, Oct, B16, Input>{plan, qp, slot_base, stripes, token_width, zero, wait_cycles,
-                                                      error, dst_buf, sent, out, input});
+          range, OctRsTakeK<MoeRows, Oct, B16, Input>{plan, qp, slot_base, stripes, token_width, tokens, zero,
+                                                      wait_cycles, error, dst_buf, sent, out, input});
     }
     return q.parallel_for(
         range, OctReduceScatterK<MoeRows, Oct, B16, Input>{plan, qp, slot_base, stripes, token_width, zero, wait_cycles,
@@ -1707,8 +1727,8 @@ sycl::event oct_intra_quad_rs_only(sycl::queue &q, int rows, int n, const PairWi
       const OctRsSendK<MoeRows, B16, Input> rs_send{qp, slot_base, token_width, 0, tokens, zero, input};
       q.parallel_for(rs_send.range(), rs_send);
       return q.parallel_for(
-          range, OctRsTakeK<MoeRows, true, B16, Input>{plan, qp, slot_base, stripes, token_width, zero, wait_cycles,
-                                                       error, dst_buf, sent, nullptr, input});
+          range, OctRsTakeK<MoeRows, true, B16, Input>{plan, qp, slot_base, stripes, token_width, tokens, zero,
+                                                       wait_cycles, error, dst_buf, sent, nullptr, input});
     }
     return q.parallel_for(
         range, OctReduceScatterK<MoeRows, true, B16, Input>{plan, qp, slot_base, stripes, token_width, zero,
