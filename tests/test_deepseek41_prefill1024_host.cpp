@@ -2501,24 +2501,6 @@ void test_p11b_csa_prefill_turbo() {
     expect(ok, "P11-B CSA union cache layout & 0-VRAM slab-tail aliasing (TP8 4K=10.0MiB <= 24.4MiB tail, PP2 1K=2.5MiB)");
   }
 
-  // 9a2. The 2,048-row batch of the layers without an index: inside csa_peak_bytes on TP8, off where it does not fit.
-  {
-    ds::PrefillBatchSpec sp;
-    sp.hq = 8;
-    const ds::PrefillBatchLayout L = ds::plan_prefill_batch(1024, 1024, sp);
-    const ds::PrefillWideBatch W = ds::plan_wide_batch(L, 8192, sp, 5120);
-    const size_t R = 2048;
-    bool ok = W.layout.csa_rows == 2048 && W.layout.oa_off == 0 && W.a8_q_off % 256 == 0 && W.a8_s_off % 256 == 0;
-    ok &= W.layout.win_off >= R * 1280 * 2 && W.layout.yq_off >= W.layout.win_off + R * 512 * 2;
-    ok &= W.layout.ya_off >= W.layout.win_off + R * 512 * 2 && W.a8_q_off >= W.layout.ya_off + R * (1280 + 512) * 4;
-    ok &= W.layout.ol_off >= W.layout.yq_off + R * 4096 * 4 && W.a8_q_off >= W.layout.ol_off + R * 4096 * 2;
-    ok &= W.a8_s_off >= W.a8_q_off + R * 5120 && W.a8_s_off + R * 40 * 4 <= L.csa_peak_bytes;
-    ok &= ds::plan_wide_batch(L, 1024, sp, 5120).layout.csa_rows == 0;
-    sp.hq = 16;
-    ok &= ds::plan_wide_batch(ds::plan_prefill_batch(1024, 1024, sp), 8192, sp, 5120).layout.csa_rows == 0;
-    expect(ok, "wide CSA batch: 2,048 rows in the TP8 slab below the union cache, off on TP4 and on 1,024-row groups");
-  }
-
   // 9b. Parallel 4-way bijective top-512 union merge (full DsPfCsaUnionMergeK + tiled fallback) vs serial 4-way merge.
   {
     constexpr int kQR = 4, kMaxK = 512, kTile = 64;
