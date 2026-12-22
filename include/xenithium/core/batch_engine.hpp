@@ -347,6 +347,9 @@ class StepModel {
   virtual void snap_fork(int dst, int src, int id) { (void)dst, (void)src, (void)id; }
   virtual void snap_free(int id) { (void)id; }
   virtual bool snap_live(int slot) const { (void)slot; return false; }
+  // The shortest prompt that may continue from snapshot id (0: any). deepseek41: a snapshot without the upper layers'
+  // windows serves only a prompt that ends far enough after it to compute every window row that it reads.
+  virtual int64_t snap_prompt_min(int id) const { (void)id; return 0; }
   virtual void resume(int slot) { (void)slot; }
   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
   virtual int64_t kv_held_tokens(int slot) const { (void)slot; return 0; }
@@ -837,6 +840,7 @@ class BatchEngine final : public Engine {
     int64_t pos = 0;
     int id = -1;
     bool mark = false;  // at a request's cut (pc_cut) or its prompt's end (kept over the plain call-end ones)
+    int64_t min_prompt = 0;  // StepModel::snap_prompt_min
   };
   struct SlotCache {
     std::vector<int32_t> hist;  // parked: the tokens behind the slot's state, and the one after them (pc_park)

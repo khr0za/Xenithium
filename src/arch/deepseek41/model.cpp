@@ -1402,6 +1402,7 @@ void Model::begin_sequence(int slot) {
   pos_[slot] = 0;
   prompt_end_[slot] = 0;
   prompt_skipped_[slot] = false;
+  upper_from_[slot] = 0;
 }
 
 void Model::kv_tier_prepare_write(int slot, int64_t pos0, int64_t tokens) {

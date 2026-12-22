@@ -390,22 +390,32 @@ ResidentPrompt fit_resident_with_slab(int target, int step, bool use_experts, in
   return plan;
 }
 
+// The rows before a prompt's end that layers 20..39 read (PromptSkipPlan::span with the drafter's tail of 144):
+// 144 + 19 * 127. A prompt that ends this far past a position reads no window row of these layers below it.
+inline constexpr int64_t kUpperSpan = 2557;
+
 // Resolve the effective PromptSkipPlan target end for a prefill call [pos0, pos0 + n).
 // When prefix snapshots are off (snap_cap <= 0), skips all interior chunks toward noted_end.
-// When prefix snapshots are on (snap_cap > 0), targets the final aligned chunk boundary before noted_end
-// (or an explicit early cut where n < group_rows and call_end % snap_align == 0) so earlier interior chunks
-// skip layers 21..39 while preserving exact 40-layer snapshot state (e.g. 16K warm cached=12288).
+// When prefix snapshots are on, the last aligned chunk boundary before noted_end leaves a snapshot. A prompt that ends
+// kUpperSpan or more rows after it skips layers 21..39 there too: the snapshot is lower-only (Model::snap_save), and
+// only a prompt with as many rows after it continues from it. Else the boundary is the target, for a full snapshot.
+// An explicit early cut (n < group_rows and call_end % snap_align == 0) is always a target: short prompts share it.
 inline constexpr int64_t prompt_skip_target(int64_t pos0, int n, int64_t noted_end, int group_rows,
                                             int snap_cap, int snap_align, bool project) {
   const int64_t call_end = pos0 + static_cast<int64_t>(n);
   const int64_t full_end = noted_end > call_end ? noted_end : (project ? call_end : int64_t{0});
   if (snap_cap <= 0 || full_end <= call_end || group_rows <= 0) return full_end;
   const bool aligned_call = snap_align <= 1 || (call_end % snap_align) == 0;
-  if (n < group_rows && aligned_call) return call_end;
+  if (n < group_rows && aligned_call) {
+    // 2414 <= n < kUpperSpan after a skipped call: run_group sees the rows of layer 21, but layer 20 lacks up to 127
+    // window rows. Such a cut stays a skipped one, so that its snapshot is lower-only.
+    const bool short_window = pos0 > 0 && n >= kUpperSpan - 143 && n < kUpperSpan;
+    return short_window ? full_end : call_end;
+  }
   int64_t snap_target =
       ((full_end - 1) / static_cast<int64_t>(group_rows)) * static_cast<int64_t>(group_rows);
   if (snap_align > 1) snap_target = (snap_target / snap_align) * snap_align;
-  if (snap_target > pos0 && snap_target < full_end) return snap_target;
+  if (snap_target > pos0 && full_end - snap_target < kUpperSpan) return snap_target;
   return full_end;
 }
 
@@ -430,6 +440,12 @@ struct PromptSkipPlan {
     p.prompt_end = end_pos;
     p.active = !all_heads && owns_final_layer && last_kv >= 0 && last_kv < total_layers && end_pos > 0 && win >= 1;
     return p;
+  }
+
+  // Rows before prompt_end that `last_kv_layer` and the layers after it read from their windows: win_prep_start of
+  // last_kv_layer is prompt_end - span().
+  int64_t span() const {
+    return static_cast<int64_t>(tail_keep) + static_cast<int64_t>(layers - 1 - last_kv_layer) * static_cast<int64_t>(window - 1);
   }
 
   // Earliest absolute position whose input residual (mHC attn pre) is needed at layer `l`.

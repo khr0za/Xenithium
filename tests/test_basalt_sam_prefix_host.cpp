@@ -2443,9 +2443,12 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
     FakeDs41Config cfg{kVocab};
     d::Ds41KvPool pool{kSlots, kCap, true, true, true};
     bool cap_skip_for_prefix = true;
+    bool lower_snaps = false;  // the real target policy with lower-only snapshots
+    int64_t upper_from[kSlots] = {};
+    int lower_saves = 0;
 
     struct SnapRec {
-      bool used = false;
+      bool used = false, lower = false;
       int64_t pos = 0;
       uint64_t h = kSeed;
       std::vector<int32_t> seq;
@@ -2476,6 +2479,7 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
       pos[slot] = 0;
       prompt_end[slot] = 0;
       prompt_skipped[slot] = false;
+      upper_from[slot] = 0;
       h[slot] = kSeed;
       seq[slot].clear();
       begun[slot] = true;
@@ -2495,7 +2499,8 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
       const int64_t pos0 = pos[slot];
       const int64_t noted_end = prompt_end[slot] > pos0 ? prompt_end[slot] : 0;
       const bool keep_prefix = cap_skip_for_prefix && snap_capacity() > 0;
-      const int64_t skip_end = keep_prefix ? (pos0 + n) : std::max(pos0 + n, noted_end);
+      const int64_t skip_end = lower_snaps ? d::prompt_skip_target(pos0, n, noted_end, kGroupRows, snap_cap, d::kPrefixAlign, true)
+                               : keep_prefix ? (pos0 + n) : std::max(pos0 + n, noted_end);
       const d::PromptSkipPlan skip =
           d::PromptSkipPlan::make(kLayers, kLastKv, kWin, skip_end, all_heads, true, 0);
       for (int l = kLastKv + 1; l < kLayers; ++l) {
@@ -2512,6 +2517,7 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
       if (skip.active && pos[slot] < skip_end) prompt_skipped[slot] = true;
       else if (pos[slot] >= skip_end) prompt_skipped[slot] = false;
       if (prompt_end[slot] > 0 && pos[slot] >= prompt_end[slot]) {
+        if (upper_from[slot] > 0 && pos[slot] < upper_from[slot] + d::kUpperSpan) ++errors;  // it read missing window rows
         prompt_end[slot] = 0;
         prompt_skipped[slot] = false;
       }
@@ -2557,8 +2563,15 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
 
     int snap_capacity() const { return snap_cap; }
     uint64_t snap_host_bytes() const { return 8 * 1024 * 1024; }
+    bool upper_ready(int slot) const {
+      return !prompt_skipped[slot] && (upper_from[slot] == 0 || pos[slot] >= upper_from[slot] + d::kUpperSpan);
+    }
+    int64_t snap_prompt_min(int id) const {
+      const auto &rec = snaps[static_cast<size_t>(id)];
+      return rec.lower ? rec.pos + d::kUpperSpan : 0;
+    }
     int snap_save(int slot) {
-      if (prompt_skipped[slot]) {
+      if (prompt_skipped[slot] && (!lower_snaps || prompt_end[slot] - pos[slot] > kGroupRows)) {
         ++snap_refused_skipped;
         return -2;
       }
@@ -2575,6 +2588,8 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
       rec.pos = pos[slot];
       rec.h = h[slot];
       rec.seq = seq[slot];
+      rec.lower = !upper_ready(slot);
+      lower_saves += rec.lower;
       ++snap_saves;
       return id;
     }
@@ -2582,6 +2597,7 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
     void snap_restore(int slot, int id) {
       const auto &rec = snaps[static_cast<size_t>(id)];
       pos[slot] = rec.pos;
+      upper_from[slot] = rec.lower ? rec.pos : 0;
       prompt_end[slot] = 0;
       prompt_skipped[slot] = false;
       h[slot] = rec.h;
@@ -2593,13 +2609,14 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
       const auto &rec = snaps[static_cast<size_t>(id)];
       if (!pool.share(dst, src, rec.pos)) ++errors;
       pos[dst] = rec.pos;
+      upper_from[dst] = rec.lower ? rec.pos : 0;
       prompt_end[dst] = 0;
       prompt_skipped[dst] = false;
       h[dst] = rec.h;
       seq[dst] = rec.seq;
       begun[dst] = true;
     }
-    bool snap_live(int slot) const { return pos[slot] > 0 && !prompt_skipped[slot]; }
+    bool snap_live(int slot) const { return pos[slot] > 0 && upper_ready(slot); }
     void resume_sequence(int slot) { begun[slot] = true; }
   };
 
@@ -2690,6 +2707,47 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
                div8k_rows == (9000 - 8192) && col.toks[3] == ref_div8k,
            "P12-B fix: 16K warm prefix hits cached=12288 (3947 rows, bit-exact), 8K sibling hits cached=8192, intra-chunk skip=" +
                std::to_string(static_cast<int>(skip_pct)) + "%");
+  }
+
+  // 3. Lower-only snapshots: the cold 16K run computes layers 21..39 only near its end and leaves a lower-only snapshot at
+  //    12,288. The same prompt continues from it. A 14,000-token sibling needs upper rows below 12,288, so it runs cold
+  //    and leaves a full snapshot, which a 13,500-token sibling then continues from.
+  {
+    Prefix16kPromptSkipModel fm;
+    fm.lower_snaps = true;
+    d::StepAdapter<Prefix16kPromptSkipModel> adapter(fm, 4096, {}, d::kPrefixAlign);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = true;
+    bc.prefix_min_tokens = 1024;
+    bc.prefix_mark_min = 1024;
+    bc.lookup = 0;
+    core::BatchEngine eng(adapter, bc);
+    Collect col;
+    eng.start(&col);
+    core::SamplingParams sp;
+    sp.max_tokens = 16;
+    sp.temperature = 0.0f;
+    auto run = [&](uint64_t id, const std::vector<int32_t> &p) {  // the rows it prefilled, -1: a wrong output
+      const int rows0 = fm.total_prefill_rows;
+      eng.submit(id, p, sp);
+      return col.wait_finished(id) && col.toks[id] == hash_reference(p, 16) ? fm.total_prefill_rows - rows0 : -1;
+    };
+    auto sibling = [&](size_t n, int salt) {
+      std::vector<int32_t> p(prompt_16k.begin(), prompt_16k.begin() + static_cast<std::ptrdiff_t>(n));
+      for (size_t i = 12288; i < n; ++i) p[i] = static_cast<int32_t>(1 + (i * 73 + static_cast<size_t>(salt)) % (kVocab - 1));
+      return p;
+    };
+    const int cold = run(1, prompt_16k), cold_lower = fm.lower_saves, cold_saves = fm.snap_saves;
+    const int64_t upper_kept = fm.upper_kept_rows;
+    const int warm = run(2, prompt_16k);
+    const int sib_a = run(3, sibling(14000, 5));
+    const int sib_b = run(4, sibling(13500, 11));
+    eng.stop();
+    expect(cold == 16235 && cold_saves == 1 && cold_lower == 1 && upper_kept < 19 * d::kUpperSpan && warm == 3947 &&
+               sib_a == 14000 && sib_b == 13500 - 12288 && fm.errors == 0,
+           "lower-only snapshot: the 16K repeat prefills 3947 rows, a short sibling runs cold, the next one hits 12288");
   }
 }
 

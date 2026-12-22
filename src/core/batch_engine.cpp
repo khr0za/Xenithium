@@ -2847,7 +2847,7 @@ void BatchEngine::pc_snapshot(int slot, int64_t pos, bool mark, bool inside) {
     if (!pc_free_one(slot, mark)) return;  // nothing it may displace
     id = save();
   }
-  c.snaps.push_back({pos, id, mark});
+  c.snaps.push_back({pos, id, mark, m_.snap_prompt_min(id)});
   ++pc_count_;
   while (c.snaps.size() > kSlotSnaps) {
     const size_t k = pc_victim(c);
@@ -2953,7 +2953,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     auto better = [&](int64_t R, int rank) { return best.src < 0 || R > best.R || (R == best.R && rank > best.rank); };
     if (!b && c.live >= 0 && live_usable(c.live) && better(c.live, 2)) best = {s, c.live, -1, 2};
     for (size_t k = c.snaps.size(); k-- > 0;)
-      if (usable(c.snaps[k].pos)) {
+      if (TN >= c.snaps[k].min_prompt && usable(c.snaps[k].pos)) {
         if (better(c.snaps[k].pos, b ? 0 : 1)) best = {s, c.snaps[k].pos, static_cast<int>(k), b ? 0 : 1};
         break;
       }

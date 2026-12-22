@@ -1133,7 +1133,8 @@ void p12b_prefix_skip_and_kprof_contract() {
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     return z ^ (z >> 31);
   };
-  auto run_model_sim = [&](const std::vector<int> &chunks, bool cap_at_chunk, int stop_snap_pos) {
+  // spoil > 0: the call that starts there continues a lower-only snapshot (no window row of layers 20..39 below it)
+  auto run_model_sim = [&](const std::vector<int> &chunks, bool cap_at_chunk, int stop_snap_pos, int tail = 0, int64_t spoil = 0) {
     int64_t total = 0;
     for (int c : chunks) total += c;
     struct State {
@@ -1147,7 +1148,9 @@ void p12b_prefix_skip_and_kprof_contract() {
     int64_t pos0 = 0;
     for (int n : chunks) {
       const int64_t skip_end = cap_at_chunk ? (pos0 + n) : total;
-      const auto plan = d::PromptSkipPlan::make(kLayers, kLastKv, kWin, skip_end, false, true, 0);
+      const auto plan = d::PromptSkipPlan::make(kLayers, kLastKv, kWin, skip_end, false, true, tail);
+      if (spoil > 0 && pos0 == spoil)
+        for (int l = kLastKv; l < kLayers; ++l) std::fill_n(st.win[static_cast<size_t>(l)].begin(), spoil, 0ull);
       std::vector<uint64_t> cur(static_cast<size_t>(n));
       for (int r = 0; r < n; ++r) cur[static_cast<size_t>(r)] = mix64(0x123456789abcdef0ull, static_cast<uint64_t>(pos0 + r + 1));
       for (int l = 0; l < kLayers; ++l) {
@@ -1219,6 +1222,26 @@ void p12b_prefix_skip_and_kprof_contract() {
   }
   expect(snap_win_exact && capped.final_out == full_ref.second && uncapped_win_missing,
          "P12-B PromptSkipPlan capped at chunk end keeps 40-layer sliding window + 12-token continuation bit-exact (while uncapped leaves upper window missing)");
+
+  // A lower-only snapshot at L: a prompt of L + kUpperSpan tokens gets the cold run's last output, windows (the last 128
+  // rows of every layer) and drafter rows (the last 144 of layers 37..39), in one call or in several. With one row less
+  // it does not.
+  {
+    const int64_t total = 3072 * 3 + 12;
+    auto exact = [&](int rest, std::vector<int> calls) {
+      const int64_t L = total - rest;
+      calls.insert(calls.begin(), static_cast<int>(L));
+      const auto r = run_model_sim(calls, false, 0, 144, L);
+      bool same = r.final_out == full_ref.second;
+      for (int l = 0; l < kLayers; ++l)
+        for (int64_t p = total - (l >= 37 ? 144 : kWin); p < total; ++p)
+          same &= r.win[static_cast<size_t>(l)][static_cast<size_t>(p)] == full_ref.first[static_cast<size_t>(l)][static_cast<size_t>(p)];
+      return same;
+    };
+    constexpr int kSpan = static_cast<int>(d::kUpperSpan);
+    expect(exact(kSpan, {kSpan}) && exact(kSpan, {1024, 1024, kSpan - 2048}) && !exact(kSpan - 1, {kSpan - 1}),
+           "a lower-only prefix snapshot continues bit-exact from kUpperSpan rows on, and not with one row less");
+  }
 
   // Verify 16,235-token 4-chunk schedule keeps skip_end == pos0 + n on all 4 chunks with >65% upper-layer skip.
   int64_t pos0 = 0, full_upper = 0, kept_upper = 0;

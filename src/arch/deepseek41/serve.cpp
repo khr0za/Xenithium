@@ -155,6 +155,7 @@ class BareLookupDisabledStepModel final : public core::StepModel {
   void snap_fork(int dst, int src, int id) override { inner_->snap_fork(dst, src, id); }
   void snap_free(int id) override { inner_->snap_free(id); }
   bool snap_live(int slot) const override { return inner_->snap_live(slot); }
+  int64_t snap_prompt_min(int id) const override { return inner_->snap_prompt_min(id); }
   void resume(int slot) override { inner_->resume(slot); }
   void kv_trim(int slot, int64_t tokens) override { inner_->kv_trim(slot, tokens); }
   int64_t kv_held_tokens(int slot) const override { return inner_->kv_held_tokens(slot); }

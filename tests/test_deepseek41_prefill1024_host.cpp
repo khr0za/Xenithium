@@ -2898,12 +2898,14 @@ void test_p14c_prefill_plan_and_csa_tile() {
     ok &= ds::prompt_skip_target(8192, 4096, kPrompt16k, 4096, 0, kAlign, true) == kPrompt16k;
     ok &= ds::prompt_skip_target(12288, 3947, kPrompt16k, 4096, 0, kAlign, true) == kPrompt16k;
 
-    // Prefix cache ON (snap_cap = 256), G = 4096 on 16,235: snap_target = 12,288!
-    // Chunks 0 and 1 skip layers 21..39 (targeting 12,288); chunk 2 computes exact cone ending at 12,288 (cached=12288!).
-    ok &= ds::prompt_skip_target(0, 4096, kPrompt16k, 4096, 256, kAlign, true) == 12288;
-    ok &= ds::prompt_skip_target(4096, 4096, kPrompt16k, 4096, 256, kAlign, true) == 12288;
-    ok &= ds::prompt_skip_target(8192, 4096, kPrompt16k, 4096, 256, kAlign, true) == 12288;
-    ok &= ds::prompt_skip_target(12288, 3947, kPrompt16k, 4096, 256, kAlign, true) == kPrompt16k;
+    // Prefix cache ON (snap_cap = 256), G = 4096 on 16,235: 3,947 rows follow 12,288, so every chunk skips layers
+    // 21..39 toward the prompt's end and the snapshot at 12,288 is lower-only. 14,844 is the last prompt length with a
+    // full one there.
+    ok &= ds::PromptSkipPlan::make(40, 20, 128, 1, false, true, 144).span() == ds::kUpperSpan;
+    for (int64_t p : {0, 4096, 8192, 12288})
+      ok &= ds::prompt_skip_target(p, p < 12288 ? 4096 : 3947, kPrompt16k, 4096, 256, kAlign, true) == kPrompt16k;
+    ok &= ds::prompt_skip_target(8192, 4096, 12288 + ds::kUpperSpan - 1, 4096, 256, kAlign, true) == 12288;
+    ok &= ds::prompt_skip_target(8192, 4096, 12288 + ds::kUpperSpan, 4096, 256, kAlign, true) == 12288 + ds::kUpperSpan;
 
     // Verify exact backward cone at pos0=8192, n=4096, target=12288: in_start(21) = 12288 - 19*127 - 1 = 9874 >= 8192!
     const ds::PromptSkipPlan sk_c0 = ds::PromptSkipPlan::make(40, 20, 128, 12288, false, true, 0);
@@ -2911,8 +2913,8 @@ void test_p14c_prefill_plan_and_csa_tile() {
     ok &= sk_c0.active && sk_c0.in_start(21) == 9874 && sk_c0.in_start(21) >= 4096;  // chunks 0 & 1 compute 0 rows on L21..39!
     ok &= sk_c2.in_start(21) >= 8192;  // chunk 2 holds the entire backward cone for snapshot 12288!
 
-    // Prefix cache ON (snap_cap = 256), G = 8192 on 16,235: snap_target = 8192 (chunk 0 saves snapshot 8192, chunk 1 targets 16235).
-    ok &= ds::prompt_skip_target(0, 8192, kPrompt16k, 8192, 256, kAlign, true) == 8192;
+    // Prefix cache ON (snap_cap = 256), G = 8192 on 16,235: chunk 0 skips layers 21..39 and leaves a lower-only 8192.
+    ok &= ds::prompt_skip_target(0, 8192, kPrompt16k, 8192, 256, kAlign, true) == kPrompt16k;
     ok &= ds::prompt_skip_target(8192, 8043, kPrompt16k, 8192, 256, kAlign, true) == kPrompt16k;
 
     // Prefix cache ON (snap_cap = 256), G = 2048 on 16,235: snap_target = 14336 (cross-chunk cone tail on chunk 5 -> 14336).
@@ -2923,6 +2925,9 @@ void test_p14c_prefill_plan_and_csa_tile() {
 
     // Explicit early prefix_mark cut (n < group_rows, aligned to 128): must preserve exact cut boundary!
     ok &= ds::prompt_skip_target(0, 2048, kPrompt16k, 4096, 256, kAlign, true) == 2048;
+    // After a skipped chunk a cut of 2,432 rows lacks window rows of layer 20: it stays a skipped one.
+    ok &= ds::prompt_skip_target(4096, 2432, kPrompt16k, 4096, 256, kAlign, true) == kPrompt16k;
+    ok &= ds::prompt_skip_target(4096, 2560, kPrompt16k, 4096, 256, kAlign, true) == 4096 + 2560;
 
     expect(ok, "P14-C True PromptSkipPlan target preserves P12-B 12288/8192/prefix_mark snapshots while skipping interior chunks");
   }
@@ -3221,10 +3226,10 @@ void test_p16b_cold_mxfp4_prefill_stream_and_skip() {
     ok &= ds::prompt_skip_target(14336, 1024, kPrompt16k, 1024, 256, 128, true) == 15360;
     ok &= ds::prompt_skip_target(15360, 875, kPrompt16k, 1024, 256, 128, true) == kPrompt16k;
 
-    // Cold TP8 (G=4096) with prefix snapshots ON: snap_target = 12288, skipping layers 21..39 on chunks 0..1!
-    ok &= ds::prompt_skip_target(0, 4096, kPrompt16k, 4096, 256, 128, true) == 12288;
-    ok &= ds::prompt_skip_target(4096, 4096, kPrompt16k, 4096, 256, 128, true) == 12288;
-    ok &= ds::prompt_skip_target(8192, 4096, kPrompt16k, 4096, 256, 128, true) == 12288;
+    // Cold TP8 (G=4096) with prefix snapshots ON: chunks 0..2 skip layers 21..39 (the snapshot at 12288 is lower-only)!
+    ok &= ds::prompt_skip_target(0, 4096, kPrompt16k, 4096, 256, 128, true) == kPrompt16k;
+    ok &= ds::prompt_skip_target(4096, 4096, kPrompt16k, 4096, 256, 128, true) == kPrompt16k;
+    ok &= ds::prompt_skip_target(8192, 4096, kPrompt16k, 4096, 256, 128, true) == kPrompt16k;
 
     // Simulate wire parity across all 40 layers of the final 4K chunk (pos0=12288, n=3947) with PromptSkip:
     // streaming layers run reduce(0) + reduce(1) (even calls); small tail fallback layers run reduce(0) only

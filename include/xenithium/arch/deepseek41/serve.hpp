@@ -581,6 +581,11 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
     (void)slot;
     return false;
   }
+  int64_t snap_prompt_min(int id) const override {
+    if constexpr (requires { m_.snap_prompt_min(id); }) return m_.snap_prompt_min(id);
+    (void)id;
+    return 0;
+  }
   void resume(int slot) override {
     check_slot(slot);
     spark_.begin(slot);

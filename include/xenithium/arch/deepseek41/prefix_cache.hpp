@@ -141,6 +141,7 @@ class RamPrefixArchive {
     std::vector<int32_t> tokens;
     Payload payload;
     size_t bytes = 0;
+    int64_t min_prompt = 0;  // the shortest prompt that may continue from it (0: any)
   };
 
   RamPrefixArchive() = default;
@@ -157,7 +158,7 @@ class RamPrefixArchive {
     used_bytes_ = 0;
   }
 
-  bool save(std::span<const int32_t> tokens, Payload payload, size_t bytes) {
+  bool save(std::span<const int32_t> tokens, Payload payload, size_t bytes, int64_t min_prompt = 0) {
     if (max_entries_ <= 0 || tokens.empty() || (max_bytes_ > 0 && bytes > max_bytes_)) return false;
     // Deduplicate identical token sequences (refresh to MRU).
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
@@ -165,9 +166,12 @@ class RamPrefixArchive {
         used_bytes_ -= it->bytes;
         Entry e = std::move(*it);
         entries_.erase(it);
-        e.payload = std::move(payload);
-        e.bytes = bytes;
-        used_bytes_ += bytes;
+        if (min_prompt <= e.min_prompt) {  // else the entry serves shorter prompts than the new state: keep it
+          e.payload = std::move(payload);
+          e.bytes = bytes;
+          e.min_prompt = min_prompt;
+        }
+        used_bytes_ += e.bytes;
         entries_.push_back(std::move(e));
         evict_to_fit();
         return true;
@@ -185,6 +189,7 @@ class RamPrefixArchive {
     e.tokens.assign(tokens.begin(), tokens.end());
     e.payload = std::move(payload);
     e.bytes = bytes;
+    e.min_prompt = min_prompt;
     used_bytes_ += bytes;
     entries_.push_back(std::move(e));
     return true;
@@ -200,6 +205,7 @@ class RamPrefixArchive {
       const size_t n = it->tokens.size();
       if (n < best_len || n >= prompt.size() || static_cast<int64_t>(n) < min_tokens) continue;
       if (align > 1 && static_cast<int64_t>(n) % align != 0) continue;
+      if (static_cast<int64_t>(prompt.size()) < it->min_prompt) continue;
       if (std::equal(it->tokens.begin(), it->tokens.end(), prompt.begin())) {
         best_len = n;
         best_it = it;

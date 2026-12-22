@@ -312,6 +312,7 @@ class Model {
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
   bool snap_live(int slot) const;
+  int64_t snap_prompt_min(int id) const;  // the shortest prompt that may continue from it (0: any, a full snapshot)
   void resume_sequence(int slot);
   int ram_prefix_capacity() const;
   bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens);
@@ -389,6 +390,9 @@ class Model {
   int64_t cap_ = 0, pos_[kMaxSlots] = {};  // pos_[slot]: the sequence's next position
   int64_t prompt_end_[kMaxSlots] = {};     // noted full prompt end per slot for multi-chunk PromptSkipPlan
   bool prompt_skipped_[kMaxSlots] = {};    // true while upper layers were skipped on an interior prefill chunk
+  int64_t upper_from_[kMaxSlots] = {};     // > 0: the slot continued a lower-only snapshot taken at this position
+  int64_t upper_span() const;              // rows after such a position until the upper windows are exact again
+  bool upper_ready(int slot) const { return !prompt_skipped_[slot] && (upper_from_[slot] == 0 || pos_[slot] >= upper_from_[slot] + upper_span()); }
   int step_cap_ = 32;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;

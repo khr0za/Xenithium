@@ -10,6 +10,7 @@
 #include "dspark_gpu.hpp"
 #include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/arch/deepseek41/prefix_cache.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "csa_kv_tier_rt.hpp"
 
 #include <algorithm>
@@ -32,6 +33,9 @@ struct Model::PrefixCache {
     std::vector<int32_t> seq;
     std::vector<uint8_t> state;  // win rings + ratio-2 open blocks (single copy per stage)
     int enc_id = -1;             // PP2 Stage 0 linked snapshot id
+    // Lower-only: valid are every layer's compressed KV and the windows of the layers below the last KV source (20).
+    // The windows of layers 20..39 are NOT populated, so only a prompt of pos + upper_span() tokens continues here.
+    bool lower = false;
   };
 
   struct StageRam {
@@ -44,6 +48,7 @@ struct Model::PrefixCache {
     std::vector<int32_t> seq;
     StageRam local;
     StageRam enc;  // PP2 Stage 0 state + compressed KV
+    bool lower = false;  // SnapRec::lower
   };
 
   Fabric &fab;
@@ -516,10 +521,27 @@ uint64_t Model::snap_host_bytes() const {
   return static_cast<uint64_t>(prefix_->state_bytes + (pp_ && pp_->encoder.prefix_ ? pp_->encoder.prefix_->state_bytes : 0));
 }
 
+// The compressed KV has its last writer at layer 20, which stores every row of a skipped call too. Layers 20..39 keep
+// besides it only their window of the last 128 rows. Unknown window rows at positions < L reach 127 positions further
+// per layer, so a prompt of L + span tokens reads none of them, for its last token, the drafter's rows or a later step.
+int64_t Model::upper_span() const {
+  int last = -1;
+  for (int l : cfg_.kv_sources) last = std::max(last, l);
+  for (int l : cfg_.engram.layers) last = std::max(last, l);
+  return PromptSkipPlan::make(cfg_.layers, last, cfg_.window, 1, false, true, DSpark::feature_rows).span();
+}
+
+int64_t Model::snap_prompt_min(int id) const {
+  if (!prefix_ || id < 0 || id >= static_cast<int>(prefix_->snaps.size())) return 0;
+  const PrefixCache::SnapRec &rec = prefix_->snaps[static_cast<size_t>(id)];
+  return rec.used && rec.lower ? rec.pos + upper_span() : 0;
+}
+
 int Model::snap_save(int slot) {
   if (!prefix_ || prefix_->snap_cap <= 0) return -1;
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 prefix: invalid slot");
-  if (prompt_skipped_[slot]) return -2;
+  // of the skipped calls only the prompt's last one leaves a (lower-only) snapshot
+  if (prompt_skipped_[slot] && prompt_end_[slot] - pos_[slot] > group_rows_) return -2;
   int id = -1;
   for (size_t i = 0; i < prefix_->snaps.size() && id < 0; ++i)
     if (!prefix_->snaps[i].used) id = static_cast<int>(i);
@@ -536,6 +558,7 @@ int Model::snap_save(int slot) {
   PrefixCache::SnapRec &rec = prefix_->snaps[static_cast<size_t>(id)];
   rec.pos = pos_[slot];
   rec.enc_id = enc_id;
+  rec.lower = !upper_ready(slot);
   if (!pp_) {
     const size_t n = std::min<size_t>(seq_[slot].size(), static_cast<size_t>(std::max<int64_t>(0, pos_[slot])));
     rec.seq.assign(seq_[slot].begin(), seq_[slot].begin() + static_cast<std::ptrdiff_t>(n));
@@ -573,6 +596,7 @@ void Model::snap_restore(int slot, int id) {
   pos_[slot] = rec.pos;
   prompt_end_[slot] = 0;
   prompt_skipped_[slot] = false;
+  upper_from_[slot] = rec.lower ? rec.pos : 0;
   if (!pp_) seq_[slot] = rec.seq;
   if (slot == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
@@ -635,6 +659,7 @@ void Model::snap_fork(int dst, int src, int id) {
   pos_[dst] = rec.pos;
   prompt_end_[dst] = 0;
   prompt_skipped_[dst] = false;
+  upper_from_[dst] = rec.lower ? rec.pos : 0;
   if (!pp_) seq_[dst] = rec.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
@@ -643,7 +668,7 @@ void Model::snap_fork(int dst, int src, int id) {
 
 bool Model::snap_live(int slot) const {
   if (!prefix_ || slot < 0 || slot >= slots_) return false;
-  return pos_[slot] > 0 && !prompt_skipped_[slot];
+  return pos_[slot] > 0 && upper_ready(slot);
 }
 
 void Model::resume_sequence(int slot) {
@@ -667,14 +692,14 @@ bool Model::ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> toke
   PrefixCache::RamPayload pay;
   pay.pos = pos;
   pay.seq.assign(tokens.begin(), tokens.end());
-  const bool at_pos = (pos == pos_[slot]);
-  if (at_pos && prompt_skipped_[slot]) return false;
+  const bool at_pos = pos == pos_[slot] && upper_ready(slot);
   if (!at_pos) {
-    // Slot decoded past `pos`: compressed KV pages [0, pos / ratio) are still intact in VRAM, while the
-    // recurrent window + open-block state at `pos` comes from the matching snapshot captured at `pos`.
+    // Slot decoded past `pos` (or its upper windows are not exact): compressed KV pages [0, pos / ratio) are still
+    // intact in VRAM, while the recurrent window + open-block state at `pos` comes from the matching snapshot
+    // captured at `pos`, a full one before a lower-only one.
     const PrefixCache::SnapRec *match = nullptr;
     for (const auto &rec : prefix_->snaps) {
-      if (!rec.used || rec.pos != pos) continue;
+      if (!rec.used || rec.pos != pos || (match && rec.lower)) continue;
       const std::vector<int32_t> *rseq = nullptr;
       if (pp_) {
         if (!pp_->encoder.prefix_ || rec.enc_id < 0 ||
@@ -687,11 +712,12 @@ bool Model::ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> toke
       }
       if (rseq->size() == tokens.size() && std::equal(rseq->begin(), rseq->end(), tokens.begin())) {
         match = &rec;
-        break;
+        if (!rec.lower) break;
       }
     }
     if (!match) return false;
     pay.local.state = match->state;
+    pay.lower = match->lower;
     if (pp_ && pp_->encoder.prefix_)
       pay.enc.state = pp_->encoder.prefix_->snaps[static_cast<size_t>(match->enc_id)].state;
   }
@@ -708,7 +734,8 @@ bool Model::ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> toke
   if (enc_fut.valid()) enc_fut.get();
   const size_t bytes = pay.local.state.size() + pay.local.kv.size() + pay.enc.state.size() + pay.enc.kv.size() +
                        pay.seq.size() * sizeof(int32_t);
-  return prefix_->ram.save(tokens, std::move(pay), bytes);
+  const int64_t min_prompt = pay.lower ? pos + upper_span() : 0;
+  return prefix_->ram.save(tokens, std::move(pay), bytes, min_prompt);
 }
 
 int Model::ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &pos) const {
@@ -747,6 +774,7 @@ void Model::ram_prefix_restore(int dst, int entry_id) {
   pos_[dst] = pay.pos;
   prompt_end_[dst] = 0;
   prompt_skipped_[dst] = false;
+  upper_from_[dst] = pay.lower ? pay.pos : 0;
   if (!pp_) seq_[dst] = pay.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
