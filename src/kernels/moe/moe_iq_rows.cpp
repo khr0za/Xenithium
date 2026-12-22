@@ -917,6 +917,72 @@ inline void iq_dp_sb(IqTile w0, IqTile w1, uint32_t row_bytes, int b0, uint32_t 
   }
 }
 
+// The lines of `bytes` bytes at p in the item's eight weight rows. No request leaves the rows.
+inline void iq_dp_prefetch_rows(const uint8_t *p, uint32_t pitch, uint32_t bytes) SYCL_ESIMD_FUNCTION {
+  constexpr auto hints = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                           esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  const simd<uint32_t, 8> rows(0u, pitch);
+#pragma nounroll
+  for (uint32_t off = 0; off < bytes; off += 64) esimd::prefetch<uint8_t, 8>(p + off, rows, hints);
+  esimd::prefetch<uint8_t, 8>(p + (bytes - 1), rows, hints);
+}
+
+// Request what super-block sb reads: this item's weights and, for gate/up, its parts of the prequantised records (x).
+// A kernel with one SLM buffer has one work-group on a core. All of its threads wait at the same load, so nothing else
+// hides that time. Call it before the work that comes ahead of sb. It changes no value.
+template <typename DEC, bool DOWN>
+inline void iq_dp_prefetch_weights(const IqDpArgs &a, IqTile w, int sb) SYCL_ESIMD_FUNCTION {
+  const SbChunks ch = DOWN ? iq_sb_live_chunks(sb, a.k_lo, a.k_hi) : SbChunks{0, kInt8ChunksPerSb};
+  if (!ch.any()) return;
+  if constexpr (DEC::kType == IqType::mxfp4) {
+    if (w.packed) {
+      const MxPanel panel = mx_panel(w, a.row_bytes, static_cast<uint32_t>(sb));
+      const uint32_t first = panel.first + static_cast<uint32_t>(ch.lo);
+      iq_dp_prefetch_rows(panel.codes + static_cast<size_t>(first) * 16u, panel.width * 16u, static_cast<uint32_t>(ch.count()) * 16u);
+      const uint32_t shift = panel.raw ? 0u : 2u;
+      const simd<uint32_t, 8> at = simd<uint32_t, 8>(first, panel.width) >> shift;
+      esimd::prefetch<uint8_t, 8>(panel.scales, at,
+                                  esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                                    esimd::cache_hint_L2<esimd::cache_hint::cached>});
+      return;
+    }
+  }
+  if constexpr (DOWN && (DEC::kType == IqType::q3_k || DEC::kType == IqType::iq3_s)) {
+    if (iq_compact_down<DEC>(a.row_bytes)) {  // short rows: all of the row with the first super-block
+      if (sb == 0) iq_dp_prefetch_rows(w.p, a.row_bytes, a.row_bytes);
+      return;
+    }
+  }
+  // An unpacked MXFP4 down row can end inside its last super-block.
+  const uint32_t bytes = DEC::kType == IqType::mxfp4 ? static_cast<uint32_t>(ch.hi) * 17u : static_cast<uint32_t>(DEC::BX);
+  iq_dp_prefetch_rows(w.p + static_cast<size_t>(sb) * DEC::BX, a.row_bytes, bytes);
+}
+
+// The reads of iq_dp_stage_gate for super-block sb. A part of a record is 32 aligned bytes, so it lies in one line.
+template <int Units>
+inline void iq_dp_prefetch_gate(const uint32_t *x, simd<uint64_t, Units * 16> rows, int j, int items, int sb,
+                                int n) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int i = 0; i < Units; ++i) {
+    const int u = j + i * items, t = u / kGateParts, part = u % kGateParts;
+    if (t * 16 >= n) break;
+    esimd::prefetch<uint8_t, 16>(reinterpret_cast<const uint8_t *>(x + sb * kIqXWords + part * 8),
+                                 rows.template select<16, 1>(i * 16).read(),
+                                 esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                                   esimd::cache_hint_L2<esimd::cache_hint::cached>});
+  }
+}
+
+template <typename DEC, bool DOWN, int Units>
+inline void iq_dp_prefetch_next(const IqDpArgs &a, IqTile w, simd<uint64_t, Units * 16> rows, bool live, int j, int items,
+                                int sb, int NB, int n) SYCL_ESIMD_FUNCTION {
+  if (sb >= NB) return;
+  if constexpr (!DOWN) {
+    if (a.prequant) iq_dp_prefetch_gate<Units>(reinterpret_cast<const uint32_t *>(a.src), rows, j, items, sb, n);
+  }
+  if (live) iq_dp_prefetch_weights<DEC, DOWN>(a, w, sb);
+}
+
 // Keep the same BF16 rounding point as the staged combine. Only a row
 // with one listed pick can have a single writer per output element.
 template <int Width>
@@ -1115,12 +1181,16 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles, int slice
           if constexpr (!single) iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, 0, kTab, n);
           if constexpr (kTab) iq_slm_table<DEC, !single>(j, items);
           else if constexpr (!single) esimd::barrier();
+          if constexpr (single) {  // the first weights arrive during the first staging
+            if (live) iq_dp_prefetch_weights<DEC, DOWN>(a, w0, 0);
+          }
           for (int b0 = 0; b0 < NB; b0 += P) {
             const uint32_t sb0 = kTab + (single ? 0 : (b0 & 1) * kBuf);
             const uint32_t sb1 = kTab + (single ? 0 : ((b0 + 1) & 1) * kBuf);
             if constexpr (single) {
               iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0, sb0, n);
               esimd::barrier();
+              iq_dp_prefetch_next<DEC, DOWN, kUnits>(a, w0, rows, live, j, items, b0 + 1, NB, n);
             } else if (b0 + 1 < NB) {
               iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0 + 1, sb1, n);
             }
@@ -1131,6 +1201,7 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles, int slice
                 if constexpr (single) {
                   iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0 + 1, sb1, n);
                   esimd::barrier();
+                  iq_dp_prefetch_next<DEC, DOWN, kUnits>(a, w0, rows, live, j, items, b0 + 2, NB, n);
                 } else if (b0 + 2 < NB) {
                   iq_dp_stage<DEC::kIL, DOWN, kUnits>(a, rp, rows, p0, j, items, b0 + 2, sb0, n);
                 }
