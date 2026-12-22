@@ -1387,8 +1387,8 @@ static float noise(uint32_t seed, size_t i) {
 // alternating parity, no host wait before the end. Opt-in (--folded-ce-stress), because the copy-engine ring is a
 // suspect in a host reboot. Each mode runs on the shader ring first. The copy-engine ring must give the same bits.
 // two_queues: the sums run on a second queue, as in a prompt group of more than 4,224 rows. Every kGatherEvery sums, the
-// compute queue exchanges a CSA selection of 4,096 rows. It waits for the sum queue first. The model does not do that
-// for the first half of a group, so a pass here does not cover the model's order.
+// compute queue exchanges a CSA selection of 4,096 rows. It waits for the sum queue first. The model does not: a sum of
+// the other half can still run beside its exchange. A pass here does not cover that overlap.
 static void test_folded_ce_stress(const xenithium::l0::Loader &loader, int fold, bool two_queues) {
   constexpr int kC = 8, kH = 5120, kCalls = 84, kParts = 3, kGateRows = 7;
   constexpr int kGatherEvery = 8, kSelRows = 4096, kTop = 512, kSelWords = kSelRows * (kTop + 1);
