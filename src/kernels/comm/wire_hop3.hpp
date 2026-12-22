@@ -306,6 +306,13 @@ inline bool can_fuse_striped_decode_mhc_mpk(const Plan &plan, const MhcShape &s,
          norm_w != nullptr;
 }
 
+// The decode copy-engine path from 52 rows (split_rs): its all-gather feeds mhc_post_pre's own 9..64-row kernel, so the
+// fused step equals the separate launch bit for bit. A deferred MoE sum has no copy-engine path and stops at 51 rows.
+inline bool can_fuse_decode_ce_mhc(const Plan &plan, const MhcShape &s, const float *norm_w) {
+  return can_fuse_striped_mhc_post_pre(plan, s) && plan.dec_ce() && plan.split_rs() && s.hidden == 5120 && s.lag_pre &&
+         plan.tokens() <= 64 && s.rows_cap >= plan.tokens() && norm_w != nullptr;
+}
+
 inline bool can_fuse_quad_decode_mhc_mpk(int cards, int rows, const MhcShape &s, const float *norm_w) {
   return cards == kWireCardsMax && rows >= 1 && rows <= kWideRsMaxTokens &&
          rows + mpk_spare_rows(rows) <= s.rows_cap && s.rows_cap >= 2 && s.streams == kMhcStreams && s.lag_pre &&
@@ -535,6 +542,12 @@ sycl::event ce_ag_mhc_post_pre_mpk(sycl::queue &q, int own_rank, int rows, size_
                                    size_t peer_stride_bytes, const uint32_t *ce_flags_own, uint32_t ag_seq,
                                    const uint32_t *ag_cnt_ptr, uint64_t wait_cycles, uint32_t *error, float *ss_buf,
                                    size_t ss_stride, bf16 *block_out, const MhcPostPreArgs &mhc, const bf16 *fn_vnni);
+// The same all-gather into mhc_post_pre's kernel for 9..64 rows (can_fuse_decode_ce_mhc).
+struct CeBlockSource;
+sycl::event ce_ag_mhc_post_pre_mid(sycl::queue &q, int own_rank, int rows, size_t stripes, const uint8_t *recv_base,
+                                   size_t peer_stride_bytes, const uint32_t *ce_flags_own, uint32_t ag_seq,
+                                   const uint32_t *ag_cnt_ptr, uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
+                                   const MhcPostPreArgs &mhc, const bf16 *fn_vnni);
 sycl::event gather_take(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, uint64_t wait_cycles, uint32_t *error, bf16 *out);
 sycl::event gather_take_slice(sycl::queue &q, const Plan &plan, mail::QuadPeers qp, int tok0, int ntok,
                               uint64_t wait_cycles, uint32_t *error, bf16 *out);
@@ -1097,6 +1110,8 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   const bool fuse_mhc_mpk =
       fuse_mhc && can_fuse_striped_decode_mhc_mpk(plan, mhc->shape, mhc->norm_w) &&
       mhc->scratch.part != nullptr && mhc->scratch.count != nullptr && wide_rs_i8_enabled(q);
+  const bool fuse_mhc_mid = fuse_mhc && can_fuse_decode_ce_mhc(plan, mhc->shape, mhc->norm_w) &&
+                            mhc->scratch.part != nullptr && mhc->scratch.count != nullptr && wide_rs_i8_enabled(q);
   float *ss_scratch = oct ? plan.scratch(dma.buf[quad.card]) : nullptr;
   // TP8 Wide Decode Copy-Engine Intra-Socket RS+AG (R=16..64, H=4096/5120):
   // uses dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution -> replay-safe with StepGraph shader interleaving),
@@ -1222,6 +1237,9 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         if (fuse_mhc_mpk) {
           last_ev = ce_ag_mhc_post_pre_mpk(q, rank, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
                                            ag_cnt_ptr, wait_cycles, error, ss_disjoint, 64u, out, *mhc, fn_vnni);
+        } else if (fuse_mhc_mid) {
+          last_ev = ce_ag_mhc_post_pre_mid(q, rank, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
+                                           ag_cnt_ptr, wait_cycles, error, out, *mhc, fn_vnni);
         } else if (fuse_mhc) {
           last_ev = ce_ag_mhc_post_pre_slice(q, rank, 0, tokens, stripes, own_r1, ag_peer_b, own_ag_flags, ag_seq,
                                              wait_cycles, error, out, *mhc, fn_vnni, ag_cnt_ptr);

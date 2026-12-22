@@ -935,6 +935,18 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
     const int K = 4 * H;
     for (int c = 0; c < nc; ++c)
       k::pair_wire_init(f.compute(static_cast<size_t>(c)), kNMax, wq.inbox[static_cast<size_t>(c)], nc).wait();
+    if (nc == 8 && hi == 0) {
+      int warm = 0;
+      for (int c = 0; c < nc; ++c) {
+        k::WireQuad own = wq;
+        own.card = c;
+        own.dma.n_max = kNMax;
+        own.dma.hold = dma_hold[static_cast<size_t>(c)];
+        own.dma.sent = dma_sent[static_cast<size_t>(c)];
+        warm += k::prewarm_quad_ce(f.compute(static_cast<size_t>(c)), own);
+      }
+      expect(warm == nc, "test_mhc_mpk prewarm_quad_ce: " + std::to_string(warm) + " of 8 cards have the copy-engine path");
+    }
 
     std::vector<uint16_t> fn_h(static_cast<size_t>(k::kMhcMixes) * K);
     std::vector<float> fn_f(fn_h.size());
@@ -959,7 +971,7 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
     s.lag_pre = true;
 
     const std::vector<int> row_cases =
-        (H == 5120) ? std::vector<int>{1, 4, 8, 9, 12, 16, 24, 32, 48, 64} : std::vector<int>{8, 12, 16, 32};
+        (H == 5120) ? std::vector<int>{1, 4, 8, 9, 12, 16, 24, 32, 48, 52, 64} : std::vector<int>{8, 12, 16, 32};
     for (const int rows : row_cases) {
       auto wire_of = [&](int c) {
         k::PairWire w;
@@ -975,9 +987,11 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
         return w;
       };
       const k::PairWire w0 = wire_of(0);
-      const bool supported = k::oct_dma_mhc_post_pre_supported(&w0, s, rows, norm_d[0]);
+      const bool supported = k::oct_dma_mhc_post_pre_supported(&w0, s, rows, norm_d[0], true);
+      // Eight cards from 52 rows: the fused call runs mhc_post_pre's own kernel, so every bit must be the same.
+      const bool same_kernel = nc == 8 && H == 5120 && rows > 51;
 
-      size_t blk_diff = 0, card_diff = 0, count_nz = 0;
+      size_t split_diff = 0, blk_diff = 0, card_diff = 0, count_nz = 0;
       double dp = 0, dc = 0;
       BoundCmp cres, cx;
       for (int call = 0; call < kCalls; ++call) {
@@ -1050,6 +1064,24 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
         f.compute(0).memcpy(cnt.data(), sc[0].count, cnt.size() * sizeof(uint32_t)).wait();
         for (uint32_t v : cnt) count_nz += (v != 0u);
 
+        if (same_kernel) {
+          for (int c = 0; c < nc; ++c) {
+            auto &q = f.compute(static_cast<size_t>(c));
+            q.memcpy(res_d[c], h_res.data(), h_res.size() * sizeof(uint16_t));
+            q.memcpy(mix_d[c], h_mix0.data(), h_mix0.size() * sizeof(k::MhcMix));
+            k::mhc_post_pre(q, s, rows, res_d[c], out_ref[c], k::MhcWeights{fn_d[hi][c], base_d[c], scale_d[c]}, sc[c],
+                            norm_d[c], x_d[c], mix_d[c], call == 0 ? nullptr : mix_d[c]);
+            std::vector<uint16_t> res1(got_res[c].size()), x1(got_x[c].size());
+            std::vector<k::MhcMix> mix1(got_mix[c].size());
+            q.memcpy(res1.data(), res_d[c], res1.size() * sizeof(uint16_t));
+            q.memcpy(x1.data(), x_d[c], x1.size() * sizeof(uint16_t));
+            q.memcpy(mix1.data(), mix_d[c], mix1.size() * sizeof(k::MhcMix));
+            q.wait_and_throw();
+            split_diff += (res1 != got_res[c]) + (x1 != got_x[c]) +
+                          (std::memcmp(mix1.data(), got_mix[c].data(), mix1.size() * sizeof(k::MhcMix)) != 0);
+          }
+        }
+
         for (size_t i = 0; i < ref_blk.size(); ++i) blk_diff += (got_blk[0][i] != ref_blk[i]);
         for (int c = 1; c < nc; ++c) {
           if (got_blk[c] != got_blk[0]) ++card_diff;
@@ -1091,11 +1123,12 @@ static void test_mhc_mpk(const xenithium::l0::Loader &loader, int nc) {
       }
       char msg[320];
       std::snprintf(msg, sizeof msg,
-                    "pair_reduce_mhc_post_pre %d cards, H=%d, rows=%d (%s), %d calls: sup=%d blk=%zu cards=%zu cnt=%zu dp=%.2e dc=%.2e res(%s) x(%s)%s",
-                    nc, H, rows, rows <= 8 ? "SMALL" : "WIDE", kCalls, supported ? 1 : 0, blk_diff, card_diff, count_nz,
+                    "pair_reduce_mhc_post_pre %d cards, H=%d, rows=%d (%s), %d calls: sup=%d split=%zu blk=%zu cards=%zu cnt=%zu dp=%.2e dc=%.2e res(%s) x(%s)%s",
+                    nc, H, rows, rows <= 8 ? "SMALL" : "WIDE", kCalls, supported ? 1 : 0, split_diff, blk_diff, card_diff,
+                    count_nz,
                     dp, dc, cres.text().c_str(), cx.text().c_str(), e ? " TIMEOUT" : "");
-      // Above 32 rows a decode step asks for the fused call only if kWideRsMaxTokens allows it. The call itself must work.
-      expect((supported || rows > 32) && blk_diff == 0 && card_diff == 0 && count_nz == 0 && dp <= 1e-5 && dc <= 1e-5 && cres.ok() &&
+      // Four cards above 32 rows: a step asks for the fused call only if kWideRsMaxTokens allows it. The call must work.
+      expect((supported || (nc == 4 && rows > 32)) && split_diff == 0 && blk_diff == 0 && card_diff == 0 && count_nz == 0 && dp <= 1e-5 && dc <= 1e-5 && cres.ok() &&
                  cx.ok() && e == 0,
              msg);
     }

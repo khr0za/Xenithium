@@ -2774,6 +2774,53 @@ sycl::event hop3::ce_ag_mhc_post_pre_mpk(sycl::queue &q, int own_rank, int rows,
                                                mhc, fn_vnni);
 }
 
+// The decode all-gather as the block of mhc_post_pre's 9..64-row kernel: this card's stripes from out, the other three
+// cards' stripes from their copies in recv. take() also writes them to out.
+struct hop3::CeBlockSource {
+  int rank;
+  size_t stripes;
+  const uint8_t *recv;
+  size_t peer_stride;
+  const uint32_t *flags;
+  uint32_t seq;
+  const uint32_t *cnt;
+  uint64_t wait_cycles;
+  uint32_t *error;
+  bf16 *out;
+  size_t hidden;
+
+  bool wait() const SYCL_ESIMD_FUNCTION {
+    return wait_ce_flags(flags, rank, ce_resolve_want(cnt, seq), wait_cycles, error);
+  }
+  esimd::simd<bf16, 32> take(int row, int col) const SYCL_ESIMD_FUNCTION {
+    constexpr int N = mail::kMailMsgWords;
+    constexpr auto kLd = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                           esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<64>};
+    const int stripe = col / N, owner = stripe & 3;
+    bf16 *dst = out + static_cast<size_t>(row) * hidden + static_cast<size_t>(col);
+    if (owner == rank) return esimd::block_load<bf16, 32>(dst);
+    const size_t at = (static_cast<size_t>(row) * stripes + static_cast<size_t>(stripe >> 2)) * static_cast<size_t>(N) +
+                      static_cast<size_t>(col % N);
+    const uint32_t *from =
+        reinterpret_cast<const uint32_t *>(recv + static_cast<size_t>((owner ^ rank) - 1) * peer_stride) + at / 2u;
+    const esimd::simd<uint32_t, 16> words = esimd::block_load<uint32_t, 16>(from, kLd);
+    const esimd::simd<bf16, 32> v = mail::unpack_bf16<32>(words);
+    v.copy_to(dst);
+    return v;
+  }
+};
+
+sycl::event hop3::ce_ag_mhc_post_pre_mid(sycl::queue &q, int own_rank, int rows, size_t stripes,
+                                         const uint8_t *recv_base, size_t peer_stride_bytes,
+                                         const uint32_t *ce_flags_own, uint32_t ag_seq, const uint32_t *ag_cnt_ptr,
+                                         uint64_t wait_cycles, uint32_t *error, bf16 *block_out,
+                                         const MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+  const CeBlockSource src{own_rank, stripes, recv_base, peer_stride_bytes, ce_flags_own, ag_seq, ag_cnt_ptr,
+                          wait_cycles, error, block_out, static_cast<size_t>(mhc.shape.hidden)};
+  return mhc_esimd::pre_esimd_lag_mpk_mid<true, true>(q, mhc.shape, rows, mhc.res, block_out, mhc.weights, fn_vnni,
+                                                      mhc.scratch, mhc.norm_w, mhc.x, mhc.mix, mhc.prev, src);
+}
+
 // Fused 1-launch TP8 striped Hop-3 WaitAdd + intra-quad AG + mhc_post_pre cooperative MPK kernel (R=2..32).
 // Eliminates the separate mhc_post_pre launch and block_out global round-trip, overlaps DMA wait with res preload.
 template <int KC, bool I8, bool SMALL>
@@ -4468,7 +4515,8 @@ sycl::event hop3::reduce_oct_dma_mhc_post_pre(sycl::queue &q, int rows, int n, c
   return copy_add_mhc_post_pre_impl(q, plan, wire, send, block_out, mhc, fn_vnni);
 }
 
-bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int rows, const float *norm_w) {
+bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int rows, const float *norm_w,
+                                    bool own_partial) {
   if (!wire || wire->owner.on() || wire->i8 || !wire->quad.on()) return false;
   if (wire->quad.cards == kWireCardsMax) {
     if (!wire->quad.complete()) return false;
@@ -4497,7 +4545,9 @@ bool oct_dma_mhc_post_pre_supported(const PairWire *wire, const MhcShape &s, int
     // Accept both Attention and deferred MoE decode (R=2..16) whenever wire->quad.complete() is true.
     if (rows < 2 || rows > hop3::kWideRsMaxTokens) return false;
     const hop3::Plan plan{rows, s.hidden, d.n_max, 0, pol.format(rows), token_width, true, rows};
-    return hop3::can_fuse_striped_decode_mhc_mpk(plan, s, norm_w) && mhc_esimd::cache_enabled();
+    return (hop3::can_fuse_striped_decode_mhc_mpk(plan, s, norm_w) ||
+            (own_partial && hop3::can_fuse_decode_ce_mhc(plan, s, norm_w))) &&
+           mhc_esimd::cache_enabled();
   }
   if (rows > 8) return false;
   const hop3::Plan plan{rows, s.hidden, d.n_max, 0, pol.format(rows), token_width, false};
