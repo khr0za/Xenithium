@@ -22,6 +22,8 @@ namespace xenithium::kernels {
 
 template <int MB, int NT, int EPI>
 class PfPipeA8;
+template <int NT>
+class PfPipeA8Slices;
 
 namespace {
 
@@ -1514,8 +1516,9 @@ int choose(const Args &A, int nt, bool a8 = false) {
 
 // W8A8: 4 or 2 tiles per work-group by whole waves of work-groups (128 resident per B70 at 128 GRF: a8r_wave_wgs). A
 // 4-tile work-group counts as 1.6 2-tile ones, so 4 tiles where 8 x waves(4) < 5 x waves(2).
-bool four_tiles_a8(sycl::queue &q, const Args &A) {
-  const int rgs = (A.m + kWg * 16 - 1) / (kWg * 16);
+// copies: the launch holds this many calls of A's shape (pf_dense_slices).
+bool four_tiles_a8(sycl::queue &q, const Args &A, int copies = 1) {
+  const int rgs = (A.m + kWg * 16 - 1) / (kWg * 16) * copies;
   const long wave = a8r_wave_wgs(q);
   auto waves = [&](int t) { return (static_cast<long>((A.tiles + t - 1) / t) * rgs + wave - 1) / wave; };
   return 8 * waves(4) < 5 * waves(2);
@@ -1804,6 +1807,31 @@ sycl::event run_one(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) {
   return dispatch<16, EPI>(q, A, kind, nt);
 }
 
+// pf_dense_slices: the slices' work-groups side by side, each on the pipelined body with its slice's weights and rows.
+// A = slice 0 with the scale stride of all rows.
+template <int NT>
+sycl::event launch_pipe_a8_slices(sycl::queue &q, const Args &A, const std::array<DenseWeights, kPfSlices> &ws) {
+  static_assert(kPfSlices == 4, "the kernel selects one of 4 weight pointers");
+  const int per = static_cast<int>(slm_wgs<16, NT, DenseKind::i8, kStore>(A));
+  const Args a = A;
+  const void *w0 = ws[0].w, *w1 = ws[1].w, *w2 = ws[2].w, *w3 = ws[3].w;
+  const float *c0 = ws[0].scale, *c1 = ws[1].scale, *c2 = ws[2].scale, *c3 = ws[3].scale;
+  return q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<PfPipeA8Slices<NT>>(sycl::nd_range<1>(static_cast<size_t>(kPfSlices * per) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * NT * kOps8 * kOp8>();
+      const int g = static_cast<int>(it.get_group(0)), s = g / per;
+      const size_t r0 = static_cast<size_t>(s) * static_cast<size_t>(a.m);
+      Args b = a;
+      b.w = s < 2 ? (s == 0 ? w0 : w1) : (s == 2 ? w2 : w3);
+      b.scale = s < 2 ? (s == 0 ? c0 : c1) : (s == 2 ? c2 : c3);
+      b.aq = a.aq + r0 * static_cast<size_t>(a.full * kGroup);
+      b.as = a.as + r0;
+      b.f32 = a.f32 + r0 * static_cast<size_t>(a.ld);
+      slm_pipe_a8<16, NT, kStore>(b, g - s * per, static_cast<int>(it.get_local_id(0)));
+    });
+  });
+}
+
 // PfOut::gate: the call adds to its output. Refused where no body carries it, before anything runs.
 bool adds(Args &A, const PfOut &out) {
   if (!out.gate) return false;
@@ -1813,6 +1841,32 @@ bool adds(Args &A, const PfOut &out) {
 }
 
 }  // namespace
+
+sycl::event pf_dense_slices(sycl::queue &q, int m, const std::array<DenseWeights, kPfSlices> &ws, const bf16 *a, int lda,
+                            const PfOut &out, const PfA8 &a8) {
+  const DenseWeights &w = ws[0];
+  const int ld = out.ld > 0 ? out.ld : w.n;
+  if (m < 1 || !out.f32 || out.b16 || out.gate || ld < w.n) throw std::invalid_argument("pf_dense_slices: rows / output");
+  bool one = m > kPfDirectRows && m % 16 == 0 && w.k % kGroup == 0 && !a8.row && !a8.ready;
+  for (const DenseWeights &v : ws) {
+    if (!v.valid() || v.n != w.n || v.k != w.k) throw std::invalid_argument("pf_dense_slices: the slices differ in shape");
+    one = one && v.kind == DenseKind::i8;
+  }
+  if (!one) {
+    sycl::event done;
+    for (int s = 0; s < kPfSlices; ++s) {
+      const size_t r0 = static_cast<size_t>(s) * static_cast<size_t>(m);
+      done = pf_dense(q, m, ws[static_cast<size_t>(s)], a + r0 * lda, lda, PfOut{out.f32 + r0 * ld, nullptr, ld}, &a8);
+    }
+    return done;
+  }
+  Args A = base(m, w, a, lda, &a8);
+  A.f32 = out.f32;
+  A.ld = ld;
+  A.lds = pf_a8_ld(kPfSlices * m);  // one quantiser call over the rows of all slices
+  launch_a8_quant(q, a, lda, kPfSlices * m, w.k, a8.q, a8.s);
+  return four_tiles_a8(q, A, kPfSlices) ? launch_pipe_a8_slices<4>(q, A, ws) : launch_pipe_a8_slices<2>(q, A, ws);
+}
 
 sycl::event pf_a8_quantize(sycl::queue &q, int m, const bf16 *a, int lda, int k, const PfA8 &a8) {
   if (m < 1 || k < 32 || k % 32 || lda < k || !a || !a8.q || !a8.s) throw std::invalid_argument("pf_a8_quantize: rows / k / buffers");

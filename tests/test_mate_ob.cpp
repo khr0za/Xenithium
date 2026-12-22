@@ -3,7 +3,7 @@
 // (W8A8, one activation scale per row and 128-k group) gives a row the same fp32 bits in both calls, so every word is
 // compared here, before any sum or rounding.
 //   card 0:    1,024 rows vs 4 x 256, 128 vs 4 x 32 (the direct body), 500 vs 4 x 125, 36 vs 4 x 9 and 4 vs 4 x 1, for
-//              four slices
+//              four slices. pf_dense_slices (the four slices in one launch) vs four pf_dense calls
 //   8 cards:   CsaSet::copy_mate_ob's bytes on the first 2 of 3 layers (it copies as many as fit), then each card's quarter with the copies vs the owners' full calls
 #include <array>
 #include <cmath>
@@ -115,6 +115,17 @@ class Card {
     return out;
   }
 
+  // The first 4 x rows rows of x as one pf_dense_slices call: rows [s rows, (s + 1) rows) through ws[s].
+  std::vector<uint32_t> run_slices(const std::array<k::DenseWeights, k::kPfSlices> &ws, const std::vector<bf16> &x, int rows, uint32_t poison) {
+    const size_t all = static_cast<size_t>(k::kPfSlices * rows), words = all * kN;
+    std::vector<uint32_t> out(words);
+    q_.memcpy(x_, x.data(), all * kK * sizeof(bf16));
+    q_.fill(reinterpret_cast<uint32_t *>(y_), poison, words).wait_and_throw();
+    k::pf_dense_slices(q_, rows, ws, x_, kK, k::PfOut{y_, nullptr, kN}, a8_).wait_and_throw();
+    q_.memcpy(out.data(), y_, words * 4).wait_and_throw();
+    return out;
+  }
+
   bool holds(const k::DenseWeights &w, const HostSlice &s) {
     std::vector<int8_t> codes(kCodes);
     std::vector<float> scale(kN);
@@ -164,6 +175,21 @@ void row_split(Card &card) {
         expect(direct == 0 && slm == 0, "slice " + std::to_string(r) + ": 32 rows on the direct body and on the 4-tile body == the 128-row call");
       }
     }
+  }
+}
+
+// One launch for four slices (256, 128 and 48 rows each) and the four-call path (125 and 32 rows) == four pf_dense calls.
+void one_launch(Card &card) {
+  std::array<k::DenseWeights, k::kPfSlices> ws;
+  for (size_t r = 0; r < ws.size(); ++r) ws[r] = card.upload(make_slice(4300u + static_cast<unsigned>(r)));
+  const std::vector<bf16> x = make_rows(4400u);
+  for (const int rows : {256, 128, 48, 125, 32}) {
+    const auto all = card.run_slices(ws, x, rows, kPoisonFull);
+    size_t bad = 0;
+    for (int r = 0; r < k::kPfSlices; ++r)
+      bad += differing(card.run(ws[static_cast<size_t>(r)], x, r * rows, rows, kPoisonPart), all, r * rows);
+    expect(bad == 0, "pf_dense_slices on 4 x " + std::to_string(rows) + " rows == 4 pf_dense calls, " + std::to_string(bad) + " of " +
+                         std::to_string(all.size()) + " words differ");
   }
 }
 
@@ -225,6 +251,7 @@ int run() {
   std::vector<std::unique_ptr<Card>> cards;
   for (size_t c = 0; c < count; ++c) cards.push_back(std::make_unique<Card>(fab, c));
   row_split(*cards[0]);
+  one_launch(*cards[0]);
   if (count == 8)
     mate_copies(fab, cards);
   else
