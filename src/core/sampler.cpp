@@ -184,15 +184,39 @@ void Sampler::full_path(const float *logits, int64_t vocab, const uint64_t *allo
     for (int64_t i = 0; i < vocab; ++i)
       if (!bit(allowed, i)) x[i] = kNegInf;
   const float inv_t = 1.0f / p_.temperature;
+  // Independent maxima let the compiler vectorize temperature scaling. With
+  // min_p most vocabulary blocks need no second pass. Keep original id order.
+  constexpr int64_t block = 256;
+  constexpr int lanes = 16;
+  row.block_max.resize(static_cast<size_t>((vocab + block - 1) / block));
   float m = kNegInf;
-  for (int64_t i = 0; i < vocab; ++i) {
-    x[i] *= inv_t;
-    m = std::max(m, x[i]);
+  for (int64_t base = 0; base < vocab; base += block) {
+    float peaks[lanes];
+    std::fill_n(peaks, lanes, kNegInf);
+    const int64_t end = std::min(base + block, vocab);
+    int64_t i = base;
+    for (; i + lanes <= end; i += lanes) {
+      for (int j = 0; j < lanes; ++j) {
+        x[i + j] *= inv_t;
+        peaks[j] = std::max(peaks[j], x[i + j]);
+      }
+    }
+    float peak = *std::max_element(peaks, peaks + lanes);
+    for (; i < end; ++i) {
+      x[i] *= inv_t;
+      peak = std::max(peak, x[i]);
+    }
+    row.block_max[static_cast<size_t>(base / block)] = peak;
+    m = std::max(m, peak);
   }
   const float floor_x = p_.min_p > 0.0f ? m + std::log(p_.min_p) : kNegInf;
   idx.clear();
-  for (int64_t i = 0; i < vocab; ++i)
-    if (x[i] >= floor_x && x[i] > kNegInf) idx.push_back(static_cast<int32_t>(i));
+  for (int64_t base = 0; base < vocab; base += block) {
+    if (row.block_max[static_cast<size_t>(base / block)] < floor_x) continue;
+    const int64_t end = std::min(base + block, vocab);
+    for (int64_t i = base; i < end; ++i)
+      if (x[i] >= floor_x && x[i] > kNegInf) idx.push_back(static_cast<int32_t>(i));
+  }
   auto better = [&](int32_t a, int32_t b) { return x[a] > x[b] || (x[a] == x[b] && a < b); };
   if (p_.top_k > 0 && static_cast<size_t>(p_.top_k) < idx.size()) {
     std::nth_element(idx.begin(), idx.begin() + p_.top_k, idx.end(), better);
@@ -314,7 +338,9 @@ double Sampler::uniform() const {
   return (static_cast<double>(h >> 11) + 0.5) * 0x1p-53;  // (0, 1), 53 bits
 }
 
-bool Sampler::coupled() const { return p_.temperature > 0.0f && p_.top_k > 0 && p_.top_k <= kMaxCandidates; }
+bool Sampler::coupled() const {
+  return p_.temperature > 0.0f && ((p_.top_k > 0 && p_.top_k <= kMaxCandidates) || p_.min_p > 0.0f || p_.top_p < 1.0f);
+}
 
 Sampler::DraftNoise Sampler::draft_noise() const {
   DraftNoise d;

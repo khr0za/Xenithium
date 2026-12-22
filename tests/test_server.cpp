@@ -349,6 +349,26 @@ void reference_distribution(const std::vector<float> &raw, const core::SamplingP
 }
 
 void test_sampler_fast() {
+  // Full-vocabulary web-chat sampling, including a peak in a partial final block.
+  for (int v : {255, 256, 257, 262144}) {
+    core::SamplingParams p;
+    p.temperature = 0.7f;
+    p.top_k = 0;
+    p.top_p = 0.95f;
+    p.min_p = 0.005f;
+    p.presence_penalty = 0.6f;
+    std::vector<float> logits(v, -30.0f);
+    for (int i = 0; i < v; i += 521) logits[i] = 4.0f;
+    logits[1] = 4.5f;
+    logits[v - 1] = 6.0f;
+    core::Sampler sampler(p, {});
+    sampler.accept(1);
+    std::vector<int32_t> ids, ref;
+    std::vector<double> weights, expected;
+    sampler.distribution(logits.data(), v, ids, weights);
+    reference_distribution(logits, p, {}, {1}, nullptr, ref, expected);
+    expect(ids == ref && weights == expected, "sampler: min_p block filtering matches reference V=" + std::to_string(v));
+  }
   std::mt19937_64 rng(5);
   std::normal_distribution<float> nd(0.0f, 3.0f);
   int cases = 0, bad = 0;
