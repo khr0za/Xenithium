@@ -257,6 +257,15 @@ void test_unsupported() {
   const st::Report xmx = check_on("qwen38", {{"XEN_QSA_PREFILL", "xmx"}, {"XEN_KV", "int8"}});
   const st::Finding *f = finding(xmx, "unused.qsa-prefill.xmx-needs-int8-v4");
   expect(f && f->severity == st::Severity::error, "unsupported refused: a greyed value the server refuses is an error");
+  // XEN_KV_V4_CENTRE is on by default and read with the int8-v4 KV only: quiet at its default, said when set for another KV
+  constexpr std::string_view centre = "unused.kv-v4-centre.needs-int8-v4";
+  expect(!finding(check_on("qwen38", {{"XEN_KV", "int8"}}), centre) && !finding(check_on("qwen38", {{"XEN_KV", "bf16"}}), centre),
+         "XEN_KV_V4_CENTRE: its default says nothing with the int8 and bf16 KV");
+  const st::Report moot = check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8"}});
+  const st::Finding *c = finding(moot, centre);
+  expect(c && c->severity == st::Severity::unused, "XEN_KV_V4_CENTRE 0 with the int8 KV: unused, not refused");
+  expect(!finding(check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}}), centre), "XEN_KV_V4_CENTRE 0 with the int8-v4 KV: read");
+  expect(finding(check_on("qwen35", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}}), "unused.qwen35"), "XEN_KV_V4_CENTRE: qwen35 does not read it");
   const st::Report foreign = check_on("qwen38", {{"XEN_ATTN_SELECT", "512"}});
   const st::Finding *g = finding(foreign, "unused.qwen38");
   expect(g && g->severity == st::Severity::unused, "unsupported ignored: a value the arch does not read is said, not refused");

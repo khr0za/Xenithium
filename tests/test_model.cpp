@@ -16,16 +16,20 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
 #include <unistd.h>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/arch/common/draft_graphs.hpp"
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen38/decode_ksplits.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/dspine_head.hpp"
@@ -82,6 +86,27 @@ std::string first_bytes_hex(const std::string &path, uint64_t off, int n) {
     s += x;
   }
   return s;
+}
+
+// qwen38's decode k-split switches (decode_ksplits.hpp): "a,b" of 0 or powers of two up to 16, anything else refused
+// with the setting and value named
+void decode_ksplits() {
+  namespace q38 = xenithium::arch::qwen38;
+  expect(q38::parse_decode_ksplits("XEN_MOE_DEC_KS", std::nullopt, "gate_up,down") == std::pair{0, 0} &&
+             q38::parse_decode_ksplits("XEN_MOE_DEC_KS", "", "gate_up,down") == std::pair{0, 0} &&
+             q38::parse_decode_ksplits("XEN_MOE_DEC_KS", "8,1", "gate_up,down") == std::pair{8, 1} &&
+             q38::parse_decode_ksplits("XEN_GDN_DEC_KS", "0,16", "qkvz,out") == std::pair{0, 16},
+         "decode k splits: unset / empty = the kernels' own; 8,1 and 0,16 read");
+  for (const char *bad : {"8", "x", "8,", ",1", "3,1", "8,-2", "32,1", "8,1,2", "8, 1"}) {
+    std::string what;
+    try {
+      (void)q38::parse_decode_ksplits("XEN_HC_DEC_KS", bad, "down,up");
+    } catch (const std::invalid_argument &e) {
+      what = e.what();
+    }
+    expect(what.find(std::string("XEN_HC_DEC_KS=") + bad + ": two k splits as down,up") != std::string::npos,
+           std::string("decode k splits: '") + bad + "' refused, naming the setting (" + what + ")");
+  }
 }
 
 // The checkpoint folder's identity: same folder = same id, a changed header or size = another; mtimes and the
@@ -835,6 +860,23 @@ void select_share() {
 }
 
 
+
+// The drafter's pass graphs (draft_graphs.hpp): the cap rule and the shapes a server records before its first request.
+void draft_graphs() {
+  namespace a = xenithium::arch;
+  expect(a::draft_graph_cap({}, false, 160, 30.3) == 160 && a::draft_graph_cap({}, false, 160, 23.9) == 96 && a::draft_graph_cap({}, false, 0, 30.3) == 96,
+         "drafter graphs: 160 on a 32 GB card where the arch asks for it, else 96");
+  expect(a::draft_graph_cap({}, true, 160, 30.3) == 72 && a::draft_graph_cap(200, true, 160, 23.9) == 200 && a::draft_graph_cap(1, false, 0, 30.3) == 4,
+         "drafter graphs: 72 beside step graphs; XEN_DRAFT_GRAPHS wins, at least 4");
+  const auto depth = [](int seqs) { return seqs == 1 ? 7 : seqs == 4 ? 0 : 3; };
+  const auto full = a::draft_prewarm_shapes(16, depth, false), shallow = a::draft_prewarm_shapes(16, depth, true);
+  const std::vector<a::DraftPassShape> want_full = {{1, 0, 8, 1}, {1, 8, 8, 1}, {1, 0, 4, 2}, {2, 4, 4, 2}, {1, 0, 4, 3}, {3, 4, 4, 3}};
+  expect(full == want_full, "drafter graphs: the first drafts and the steady step of 1-3 sequences; no shape at depth 0");
+  const std::vector<a::DraftPassShape> want_shallow = {{1, 7, 8, 1}, {1, 6, 8, 1}, {1, 5, 8, 1}, {1, 4, 8, 1}, {1, 3, 8, 1}, {1, 2, 8, 1}, {1, 1, 8, 1},
+                                                       {2, 3, 3, 2}, {2, 2, 2, 2}, {3, 3, 3, 3}, {3, 2, 2, 3}};
+  expect(shallow == want_shallow, "drafter graphs: a lone sequence's shorter verifies, then the shallower depths, deepest first");
+  expect(a::draft_prewarm_shapes(1, depth, false).size() == 2, "drafter graphs: no shape of more sequences than slots");
+}
 
 // Host stand-in for DenseStore's GPTQ drafter path: a group dequantises as scale x (code - 8), and
 // pack_w4_gptq preserves those codes (the path o / gate / down take when the drafter is held int4).
@@ -1668,6 +1710,7 @@ void decode_floor_bytes() {
 
 int main() {
   try {
+    decode_ksplits();
     mtp_depth_cap();
     drafter_archs();
     bf16_round();
@@ -1682,6 +1725,7 @@ int main() {
     real_model_flint();
     decode_floor_bytes();
     real_model_qwen35_gptq();
+    draft_graphs();
     dflash_gptq_dequant();
     dspine_gptq_lm_head();
     qwen35_gptq_format();

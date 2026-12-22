@@ -37,6 +37,7 @@
 // bf16(amax / 7), code = rne(x (1 / s)) clamped to +-7 (IEEE divisions), two codes per byte (dim 2j in the low nibble,
 // 2j + 1 in the high one): a V row is 128 bytes + 16 bytes of scales (int8: 256 + 4). The codes widen to bf16 exactly;
 // each attention item's 16 dims share one scale per token, folded into its P (fp32) before P's hi / lo split.
+// Centred (QsaWeights::v_mean set): the row rotated and coded is v - mean (fp32), and the finish adds the mean back.
 //
 // The KV split by tokens (QsaShape::split = tokens; four cards over two kv heads): the two cards that hold a kv head
 // (cards 2k and 2k + 1, kv_ways() 2) split its tokens instead of both storing all of them. The card with kv_side() s
@@ -97,6 +98,11 @@ struct QsaWeights {
   DenseWeights o;    // int8 [hidden][hq x 256]: this card's k slice of o_proj
   const qsa_bf16 *q_norm = nullptr, *k_norm = nullptr;    // [256]
   const qsa_bf16 *iq_norm = nullptr, *ik_norm = nullptr;  // [128]
+  // int8-v4 V centring: fp32 [hkv][256], a fixed mean V row of each of this card's kv heads (null = off). The writer
+  // stores the codes of v - mean (then rotated, as above); every attention finish adds the mean back after the rotation
+  // back, before the bf16 rounding: the softmax weights sum to 1, so the output is the attention over v. The mean takes
+  // the heads' common offset out of the int4 grid. The cards that hold one kv head carry the same bits.
+  const float *v_mean = nullptr;
 };
 
 // ---- cache --------------------------------------------------------------------------------------
@@ -313,6 +319,9 @@ struct QsaRowsScratch {
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]
   QsaPairMail pair{};
   int pair_parity = 0;
+  // Calibration of QsaWeights::v_mean: set = fp32 [hkv][256] += the call's V rows as prep reads them (bf16 values),
+  // rows in order (one launch after the projections); null = nothing launched.
+  float *v_sum = nullptr;
 };
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const qsa_bf16 *x, const QsaWeights &w, const QsaCache &c, const qsa_bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,

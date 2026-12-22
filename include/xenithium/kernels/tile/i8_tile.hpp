@@ -11,6 +11,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/tile/dpas_int8.hpp"
+#include "xenithium/kernels/tile/w8_load.hpp"
 
 namespace xenithium::kernels::i8t {
 
@@ -24,21 +25,44 @@ inline constexpr int kBlockBytes = 2048;  // one (group, tile) block
 inline constexpr int kCalls = 8, kKPerCall = 16, kCallBytes = 256;  // the block as bf16 DPAS calls
 inline constexpr int kCalls8 = 4, kK8 = 32, kOp8 = 512;             // the block as s8 x s8 DPAS calls
 
+// One bf16 DPAS call's codes, widened exactly (|q| <= 127) in two halves: 8 registers of fp32 live at a time, not 16.
+inline esimd::simd<bf16, kCallBytes> widen_call(esimd::simd<uint8_t, kCallBytes> raw) SYCL_ESIMD_FUNCTION {
+  constexpr int kHalf = kCallBytes / 2;
+  esimd::simd<int8_t, kCallBytes> c = raw.template bit_cast_view<int8_t>();
+  esimd::simd<bf16, kCallBytes> b;
+  const esimd::simd<float, kHalf> f0 = c.template select<kHalf, 1>(0);
+  b.template select<kHalf, 1>(0) = f0;
+  const esimd::simd<float, kHalf> f1 = c.template select<kHalf, 1>(kHalf);
+  b.template select<kHalf, 1>(kHalf) = f1;
+  return b;
+}
+
 // W8A16: acc (M x 16 fp32) continued over one block: acc + A (M x 128 bf16) x codes, one DPAS chain of 8 calls.
-template <int M>
-inline esimd::simd<float, M * kWidth> chain(esimd::simd<float, M * kWidth> acc, const uint8_t *wp, esimd::simd<bf16, M * kGroup> a_group)
-    SYCL_ESIMD_FUNCTION {
+// STREAM: the single-use loads of w8_load.hpp; next: the block this thread reads after this one (prefetched; nullptr:
+// none). Registers at M = 8 (64 bytes each): 32 (A) + 16 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (acc) = 76.
+template <int M, bool STREAM = false>
+inline esimd::simd<float, M * kWidth> chain(esimd::simd<float, M * kWidth> acc, const uint8_t *wp, esimd::simd<bf16, M * kGroup> a_group,
+                                            const uint8_t *next = nullptr) SYCL_ESIMD_FUNCTION {
+  static_assert(kBlockBytes == w8t::kBlockBytes && 2 * kCallBytes == w8t::kLoadBytes);
+  if constexpr (STREAM) {
+    if (next) w8t::prefetch_block(next);
+  }
+  esimd::simd<uint8_t, w8t::kLoadBytes> cur = w8t::load<STREAM>(wp);
 #pragma unroll
-  for (int j = 0; j < kCalls; ++j) {
-    esimd::simd<uint8_t, kCallBytes> raw = esimd::block_load<uint8_t, kCallBytes>(wp + j * kCallBytes);
-    const esimd::simd<int8_t, kCallBytes> c = raw.template bit_cast_view<int8_t>();
-    const esimd::simd<float, kCallBytes> f = c;  // exact
-    const esimd::simd<bf16, kCallBytes> bj = f;  // exact (|q| <= 127)
-    esimd::simd<bf16, M * kKPerCall> a_tile;
+  for (int p = 0; p < w8t::kLoads; ++p) {
+    esimd::simd<uint8_t, w8t::kLoadBytes> nxt;
+    if (p + 1 < w8t::kLoads) nxt = w8t::load<STREAM>(wp + (p + 1) * w8t::kLoadBytes);
 #pragma unroll
-    for (int row = 0; row < M; ++row)
-      a_tile.template select<kKPerCall, 1>(row * kKPerCall) = a_group.template select<kKPerCall, 1>(row * kGroup + j * kKPerCall);
-    acc = xmx::dpas<8, M, float, float, bf16, bf16>(acc, bj, a_tile);
+    for (int i = 0; i < 2; ++i) {
+      const int j = 2 * p + i;
+      const esimd::simd<bf16, kCallBytes> bj = widen_call(cur.template select<kCallBytes, 1>(i * kCallBytes));
+      esimd::simd<bf16, M * kKPerCall> a_tile;
+#pragma unroll
+      for (int row = 0; row < M; ++row)
+        a_tile.template select<kKPerCall, 1>(row * kKPerCall) = a_group.template select<kKPerCall, 1>(row * kGroup + j * kKPerCall);
+      acc = xmx::dpas<8, M, float, float, bf16, bf16>(acc, bj, a_tile);
+    }
+    if (p + 1 < w8t::kLoads) cur = nxt;
   }
   return acc;
 }

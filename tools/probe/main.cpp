@@ -64,10 +64,10 @@
 // outputs bit-equal (exit 1 if not) or, for a bit-changing field, its largest difference; a pasteable block last
 // glm53 --model DIR [...] the GLM-5.3-Flash device model on two cards: prompt, decode, fed and golden checks (glm53.cpp)
 // deepseek41 --model DIR [...] the DeepSeek-V4.1-Flash device model on two cards: the same checks, perplexity (deepseek41.cpp)
-// model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
+// model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-v4-centre 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
 // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
 // [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
-// [--qsa-prefill simd|xmx] [--qsa-prefill-rows N] [--prefill-owner-rows 0|1] [--ple-read-ahead 0|1] (the server's prompt flags)
+// [--qsa-prefill simd|xmx] [--qsa-prefill-rows N] [--prefill-owner-rows 0|1] [--ple-read-ahead 0|1] [--ple-ram 0|1] (the server's prompt flags)
 // the whole model on both cards (model.cpp): teacher-forced perplexity on a token file at
 // each row count, then greedy decode timing; one load for everything
 // Every timed loop warms the card by wall time first (warmup.hpp), uses full-entropy data and
@@ -1901,6 +1901,7 @@ int main(int argc, char **argv) {
     else if (a == "--qsa-prefill-rows") g_q38_qsa_prefill_rows = static_cast<int>(v);
     else if (a == "--prefill-owner-rows") g_q38_prefill_owner_rows = v != 0;
     else if (a == "--ple-read-ahead") g_q38_ple_read_ahead = v != 0;
+    else if (a == "--ple-ram") g_q38_ple_ram = v != 0;
     else if (a == "--dec-moe-a8") g_dec_moe_a8 = v != 0 ? 1 : 0;
     else if (a == "--kv-lend") g_kv_lend = std::atoi(val) != 0;
     else if (a == "--kv-lend-keep") g_kv_lend_keep = std::atoll(val);
@@ -1986,6 +1987,7 @@ int main(int argc, char **argv) {
     else if (a == "--pf-merge-at") g_pf_merge_at = std::atoi(val);
     else if (a == "--mtp-defer") g_mtp_defer = std::atoi(val);
     else if (a == "--kv-v4") g_kv_v4 = std::atoi(val) != 0;
+    else if (a == "--kv-v4-centre") g_kv_v4_centre = std::atoi(val) != 0;
     else if (a == "--kv-split") {
       if (std::string(val) != "heads" && std::string(val) != "tokens") throw std::invalid_argument("--kv-split heads|tokens");
       g_kv_tokens = std::string(val) == "tokens";

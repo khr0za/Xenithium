@@ -14,6 +14,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/tile/bf16_tile.hpp"
+#include "xenithium/kernels/tile/w8_load.hpp"
 
 namespace xenithium::kernels::fp8t {
 
@@ -34,33 +35,44 @@ inline esimd::simd<bf16, N> widen(esimd::simd<uint8_t, N> b) SYCL_ESIMD_FUNCTION
   return f;
 }
 
-// gsum (M x 16 fp32, in units of 2^-8 * scale) = A (M x 128 bf16) * one FP8 block, or
-// its first CALLS DPAS calls (16 k each: a partial last K group, no padding read).
-template <int M, int CALLS = w4::kCalls>
-inline esimd::simd<float, M * kW4Width> dot(const uint8_t *wp, esimd::simd<bf16, M * kW4Group> a_group)
+// One DPAS call's codes, widened in two halves: 8 registers of fp32 live at a time, not 16.
+inline esimd::simd<bf16, bf16t::kCallElems> widen_call(esimd::simd<uint8_t, bf16t::kCallElems> c) SYCL_ESIMD_FUNCTION {
+  constexpr int kHalf = bf16t::kCallElems / 2;
+  esimd::simd<bf16, bf16t::kCallElems> b;
+  b.template select<kHalf, 1>(0) = widen<kHalf>(c.template select<kHalf, 1>(0));
+  b.template select<kHalf, 1>(kHalf) = widen<kHalf>(c.template select<kHalf, 1>(kHalf));
+  return b;
+}
+
+// gsum (M x 16 fp32, in units of 2^-8 * scale) = A (M x 128 bf16) * one FP8 block. STREAM: the single-use loads of
+// w8_load.hpp; next: the block this thread reads after this one (prefetched; nullptr: none).
+// Registers at M = 8 (64 bytes each): 32 (A) + 16 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (gsum) = 76.
+template <int M, bool STREAM = false>
+inline esimd::simd<float, M * kW4Width> dot(const uint8_t *wp, esimd::simd<bf16, M * kW4Group> a_group, const uint8_t *next = nullptr)
     SYCL_ESIMD_FUNCTION {
-  constexpr int kCalls = CALLS, kCallElems = bf16t::kCallElems;  // 256 bytes per call
-  constexpr int kBytes = kCalls * kCallElems;
-  esimd::simd<uint8_t, kBytes> raw;
-  if constexpr (kBytes % 512 == 0) {
-#pragma unroll
-    for (int j = 0; j < kBytes / 512; ++j)
-      raw.template select<512, 1>(j * 512) = esimd::block_load<uint8_t, 512>(wp + j * 512);
-  } else {
-#pragma unroll
-    for (int j = 0; j < kBytes / 256; ++j)
-      raw.template select<256, 1>(j * 256) = esimd::block_load<uint8_t, 256>(wp + j * 256);
+  constexpr int kCallElems = bf16t::kCallElems;  // 256 bytes per call, two calls per load
+  static_assert(w4::kCalls * kCallElems == w8t::kBlockBytes && 2 * kCallElems == w8t::kLoadBytes);
+  if constexpr (STREAM) {
+    if (next) w8t::prefetch_block(next);
   }
   esimd::simd<float, M * kW4Width> gsum(0.f);
+  esimd::simd<uint8_t, w8t::kLoadBytes> cur = w8t::load<STREAM>(wp);
 #pragma unroll
-  for (int j = 0; j < kCalls; ++j) {
-    const esimd::simd<bf16, kCallElems> bj = widen<kCallElems>(raw.template select<kCallElems, 1>(j * kCallElems));
-    esimd::simd<bf16, M * w4::kKPerCall> a_tile;
+  for (int p = 0; p < w8t::kLoads; ++p) {
+    esimd::simd<uint8_t, w8t::kLoadBytes> nxt;
+    if (p + 1 < w8t::kLoads) nxt = w8t::load<STREAM>(wp + (p + 1) * w8t::kLoadBytes);
 #pragma unroll
-    for (int row = 0; row < M; ++row)
-      a_tile.template select<w4::kKPerCall, 1>(row * w4::kKPerCall) =
-          a_group.template select<w4::kKPerCall, 1>(row * kW4Group + j * w4::kKPerCall);
-    gsum = xmx::dpas<8, M, float, float, bf16, bf16>(gsum, bj, a_tile);
+    for (int i = 0; i < 2; ++i) {
+      const int j = 2 * p + i;
+      const esimd::simd<bf16, kCallElems> bj = widen_call(cur.template select<kCallElems, 1>(i * kCallElems));
+      esimd::simd<bf16, M * w4::kKPerCall> a_tile;
+#pragma unroll
+      for (int row = 0; row < M; ++row)
+        a_tile.template select<w4::kKPerCall, 1>(row * w4::kKPerCall) =
+            a_group.template select<w4::kKPerCall, 1>(row * kW4Group + j * w4::kKPerCall);
+      gsum = xmx::dpas<8, M, float, float, bf16, bf16>(gsum, bj, a_tile);
+    }
+    if (p + 1 < w8t::kLoads) cur = nxt;
   }
   return gsum;
 }

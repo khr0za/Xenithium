@@ -75,8 +75,8 @@ constexpr int kQcPiece = 256;
 constexpr int kQcPiecesPerItem = 3 * kQcPart / (kDQ * kQcPiece);  // 6
 static_assert(kQcPiecesPerItem * kDQ * kQcPiece == 3 * kQcPart, "the items' pieces cover the three digits");
 
-// G: the q heads per kv head on the card (qsa_pf_xmx_heads)
-template <int G>
+// G: the q heads per kv head on the card (qsa_pf_xmx_heads); MEAN: see attend
+template <int G, bool MEAN>
 class QsaPfXmxK;
 template <int G>
 class QsaPfXmxQCodeK;
@@ -171,9 +171,10 @@ inline void nib_transpose8(esimd::simd<uint32_t, 256> &t) SYCL_ESIMD_FUNCTION {
   }
 }
 
-template <int G>
+// MEAN: the kv head's V means (v_mean [hkv][256], QsaWeights::v_mean) added in the finish
+template <int G, bool MEAN>
 sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows, const int32_t *sel,
-                   const int32_t *sel_n, const uint8_t *codes, const float *y, int ldy, qsa_bf16 *out) {
+                   const int32_t *sel_n, const uint8_t *codes, const float *y, int ldy, qsa_bf16 *out, const float *v_mean) {
   static_assert(qsa_pf_xmx_heads(G), "8 or 6 heads in the 8 DPAS lanes, two per item's softmax");
   const uint32_t *kp = reinterpret_cast<const uint32_t *>(c.k);
   const uint8_t *vp = c.v;
@@ -181,7 +182,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
   const uint32_t *vsp = reinterpret_cast<const uint32_t *>(c.vs);
   const int32_t *pages0 = c.pages;
   const int slot_pages = c.slot_pages;
-  return q.parallel_for<QsaPfXmxK<G>>(
+  return q.parallel_for<QsaPfXmxK<G, MEAN>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kDQ)}, {1, 1, kDQ}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -400,7 +401,11 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
             for (int tt = 0; tt < 2; ++tt)
 #pragma unroll
               for (int jj = 0; jj < 4; ++jj) x.template select<4, 8>(4 * tt + jj) = o.template select<4, 1>(((2 * gg + tt) * G + h) * 16 + jj * 4);
-            vrot_finish_gated(x, lsum[h], gate + gg * kVRotBlock, orow + gg * kVRotBlock);
+            if constexpr (MEAN)
+              vrot_finish_gated(x, lsum[h], gate + gg * kVRotBlock, v_mean + static_cast<size_t>(kvh) * kD + d0 + gg * kVRotBlock,
+                                orow + gg * kVRotBlock);
+            else
+              vrot_finish_gated(x, lsum[h], gate + gg * kVRotBlock, orow + gg * kVRotBlock);
           }
         }
       });
@@ -409,14 +414,16 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
 }  // namespace
 
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int grp, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes_buf, const float *y, int ldy, qsa_bf16 *out) {
+                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes_buf, const float *y, int ldy, qsa_bf16 *out,
+                            const float *v_mean) {
   const int aq = hkv * grp;
   if (rows < 1 || hkv < 1 || !qsa_pf_xmx_heads(grp) || !c.k || !c.v || !c.ks || !c.vs || !c.pages || !qrows || !qcodes_buf || !y || ldy < 2 * kD * aq || !out)
     throw std::invalid_argument("qsa_attn_pf_xmx: rows, 8 or 6 q heads per kv head (" + std::to_string(grp) + ", hkv " + std::to_string(hkv) +
                                 "), the int8-v4 cache with its scales, q, its codes' buffer, the gates and the output");
   auto launch = [&]<int G>(std::integral_constant<int, G>) {
     qcodes<G>(q, rows, hkv, qrows, qcodes_buf);  // (in order on q: the attention reads them; the next batch's waits for this one)
-    return attend<G>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, y, ldy, out);
+    return v_mean ? attend<G, true>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, y, ldy, out, v_mean)
+                  : attend<G, false>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, y, ldy, out, nullptr);
   };
   return grp == kG ? launch(std::integral_constant<int, kG>{}) : launch(std::integral_constant<int, 6>{});
 }

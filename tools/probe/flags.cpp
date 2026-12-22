@@ -82,6 +82,8 @@ std::string g_q38_qsa_prefill = "simd";
 int g_q38_qsa_prefill_rows = 64;
 bool g_q38_prefill_owner_rows = false;
 bool g_q38_ple_read_ahead = true;
+bool g_q38_ple_ram = false;  // --ple-ram 0|1
+bool g_kv_v4_centre = false;  // --kv-v4-centre 0|1: xenithium-probe model with --kv-v4 1, ModelOptions::kv_v_mean
 int g_q38_moe_dn_ks = 0;
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).

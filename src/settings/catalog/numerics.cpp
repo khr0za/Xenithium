@@ -514,6 +514,19 @@ constexpr Setting kEntries[] = {
          "Gives: + prompt reading and decode speed when the model's drive is slow at random reads.\n"
          "Takes: - disk space for the copies (Qwen4-35B-A3B FP8: 21 GB in 11 files).\n"
          "Output: the same."},
+    {.key = "XEN_PLE_RAM", .flag = "--ple-ram", .label = "N-gram table in host RAM", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::ple_ram>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
+     .brief = "qwen38: the model's whole n-gram table is read into host RAM at load; every prompt and decode step copies its rows from "
+         "memory instead of reading them from the drive.\n"
+         "\n"
+         "`1`  in RAM (the read-ahead is then off: nothing to read ahead)\n"
+         "`0`  read from the drive as needed\n"
+         "\n"
+         "Gives: + prompt reading and decode speed when the table does not stay in the page cache (Qwen4-35B-A3B on one Arc Pro "
+         "B65, int8 table in RAM vs BF16 on NVMe: prefill +71 %, decode +7 %).\n"
+         "Takes: - host RAM for the whole table (int8: ~20 GiB for Qwen4-35B-A3B), held for the server's life. - load time to "
+         "read it.\n"
+         "Output: identical."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
      .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,

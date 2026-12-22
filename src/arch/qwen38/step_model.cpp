@@ -56,6 +56,19 @@ void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int
   last_ = (n - 1) % kernels::kDecodeRows;
 }
 
+void StepModelAdapter::prefill_begin_many(const std::vector<PrefillSeg> &segs) {
+  std::vector<Model::PrefillSeg> s;
+  s.reserve(segs.size());
+  for (const PrefillSeg &g : segs) s.push_back({.slot = g.slot, .tokens = g.tokens, .n = g.n});  // (no MTP layer: next is not read)
+  m_.prefill_begin(std::span<const Model::PrefillSeg>(s));
+  last_ = 0;
+}
+
+void StepModelAdapter::prefill_result(int slot) {
+  m_.use_slot(slot);
+  last_ = m_.prefill_head_row(slot);  // the member's row of the call's one head pass
+}
+
 void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {
   m_.use_slot(slot);
   m_.prefill(

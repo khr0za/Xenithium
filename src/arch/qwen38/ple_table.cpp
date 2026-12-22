@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -86,8 +88,16 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, const PleTabl
   }
   if (rows != L_.padded_rows)
     throw std::runtime_error("ple: the shards hold " + std::to_string(rows) + " rows, the layout wants " + std::to_string(L_.padded_rows));
-  if (opt.read_ahead) ahead_ = std::make_unique<PleReadAhead>(segs, row_bytes_, opt.threads);
+  if (opt.read_ahead && !opt.ram) ahead_ = std::make_unique<PleReadAhead>(segs, row_bytes_, opt.threads);
   reader_ = std::make_unique<model::RowReader>(std::move(segs), row_bytes_, opt.threads);
+  if (opt.ram) {
+    const auto t0 = std::chrono::steady_clock::now();
+    reader_->load_to_ram();
+    reader_->drop_cache();  // the copy in RAM is the table now: no second copy in the page cache
+    std::fprintf(stderr, "qwen38: PLE table (%.2f GiB) read into host RAM in %.1f s\n",
+                 static_cast<double>(rows) * static_cast<double>(row_bytes_) / (1ull << 30),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
 }
 
 void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const {

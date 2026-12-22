@@ -117,9 +117,11 @@ void qsa_ref_vrot(float *x, int n) {
   }
 }
 
-void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales) {
+void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales, const float *mean) {
   float xr[kQsaDim];
   std::copy(x, x + kQsaDim, xr);
+  if (mean)
+    for (int i = 0; i < kQsaDim; ++i) xr[i] -= mean[i];
   qsa_ref_vrot(xr, kQsaDim);
   for (int g = 0; g < kQsaV4Scales; ++g) {
     const float *xg = xr + g * kQsaV4Group;

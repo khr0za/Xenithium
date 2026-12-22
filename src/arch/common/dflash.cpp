@@ -915,6 +915,59 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   mark(9);
 }
 
+int DFlash::tree_nodes(int ns, int block_rows, int step_seqs) const {
+  if (!drafts_trees_at(std::max(ns, step_seqs)) || block_rows < 2) return 0;
+  return std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1});
+}
+
+size_t DFlash::graph_cap() const {
+  double gib = std::numeric_limits<double>::infinity();  // the smallest card's
+  for (size_t c = 0; c < cards_.size(); ++c)
+    gib = std::min(gib, static_cast<double>(fab_.compute(c).get_device().get_info<sycl::info::device::global_mem_size>()) / 1073741824.0);
+  return draft_graph_cap(util::env_int("XEN_DRAFT_GRAPHS"), util::env_starts_with_one("XEN_STEP_GRAPHS"), opt_.graphs_large, gib);
+}
+
+// A pass's launches recorded from the key's start parity, one graph per card; nothing runs and par_ stays.
+DFlash::Graph DFlash::record(const GraphKey &key) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  const auto [ns, ctx_rows, block_rows, ctx_row0, start_par, tree] = key;
+  const auto tr = std::chrono::steady_clock::now();
+  const size_t C = cards_.size();
+  std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+  for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
+  const int p0 = par_;
+  par_ = start_par;
+  for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
+  try {
+    submit(ns, ctx_rows, block_rows, ctx_row0, tree);
+  } catch (...) {
+    for (size_t c = 0; c < C; ++c) g[c].end_recording();
+    par_ = p0;
+    throw;
+  }
+  for (size_t c = 0; c < C; ++c) g[c].end_recording();
+  Graph e;
+  e.end_par = par_;
+  par_ = p0;
+  for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
+  ++graphs_n_;
+  graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+  return e;
+}
+
+int DFlash::record_pass(const DraftPassShape &p) {
+  if (opt_.profile || p.ns < 1 || p.ns > opt_.slots || p.ctx_rows < 0 || p.block_rows < 2 || p.block_rows > cfg_.block || p.ns * std::max(p.ctx_rows, p.block_rows) > rows_)
+    return 0;
+  int n = 0;
+  for (const int par : {par_, par_ ^ 1}) {  // a pass with context rows flips the parity of the next one's start
+    const GraphKey key{p.ns, p.ctx_rows, p.block_rows, 0, par, tree_nodes(p.ns, p.block_rows, p.step_seqs)};
+    if (graphs_.count(key) || graphs_.size() >= graph_cap()) continue;
+    graphs_.emplace(key, record(key)).first->second.used = ++graph_tick_;
+    ++n;
+  }
+  return n;
+}
+
 std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int ctx_rows, int block_rows, int ctx_row0, int step_seqs) {
   const int ns = static_cast<int>(segs.size());
   if (ns < 1 || ns > k::kMaxSegs || ctx_rows < 0 || block_rows < 0 || block_rows == 1 || ctx_row0 < 0 || ctx_row0 + ns * ctx_rows > rows_ || ns * block_rows > rows_ ||
@@ -946,9 +999,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
   // sequences. Sampled segments draft the same tree (the engine walks it with the sampler's draws); with
   // DFlashOptions::tree_noise (DSpine) their tree scores also carry those draws. The tree holds at most the step's depth (block_rows - 1 drafts):
   // a best-first tree of that budget, not the preorder prefix of a larger one (several sequences draft shallower blocks).
-  const int tree = drafts_trees_at(std::max(ns, step_seqs)) && block_rows >= 2
-                       ? std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1})
-                       : 0;
+  const int tree = tree_nodes(ns, block_rows, step_seqs);
   tree_par_.assign(static_cast<size_t>(ns), {});
   int32_t *ids = host_ + kIdsOff, *rec = host_ + kRecOff, *anc = host_ + kAnchorOff;
   std::memset(rec, 0, k::kMaxSegs * k::kSegRec * 4);
@@ -976,11 +1027,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
       // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass waits for
       // its graphs on every card (below, and at the next pass's start), so an evicted graph is never in flight.
-      static const size_t cap = [] {
-        if (const auto n = util::env_int("XEN_DRAFT_GRAPHS")) return static_cast<size_t>(std::max<long long>(4, *n));
-        // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
-        return util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
-      }();
+      const size_t cap = graph_cap();
       while (graphs_.size() >= cap) {
         auto lru = graphs_.begin();
         for (auto g = graphs_.begin(); g != graphs_.end(); ++g)
@@ -989,27 +1036,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         if (graphs_evicted_++ == 0)
           std::fprintf(stderr, "dflash: pass graphs at the cap of %zu (XEN_DRAFT_GRAPHS): the least recently used is evicted from now on\n", cap);
       }
-      namespace sx = sycl::ext::oneapi::experimental;
-      const auto tr = std::chrono::steady_clock::now();
-      std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
-      for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
-      const int p0 = par_;
-      for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
-      try {
-        submit(ns, ctx_rows, block_rows, ctx_row0, tree);
-      } catch (...) {
-        for (size_t c = 0; c < C; ++c) g[c].end_recording();
-        par_ = p0;
-        throw;
-      }
-      for (size_t c = 0; c < C; ++c) g[c].end_recording();
-      Graph e;
-      e.end_par = par_;
-      par_ = p0;
-      for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
-      it = graphs_.emplace(key, std::move(e)).first;
-      ++graphs_n_;
-      graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+      it = graphs_.emplace(key, record(key)).first;
     }
     it->second.used = ++graph_tick_;
     // both cards' graphs in flight together: the mailbox waits inside pair up across the cards

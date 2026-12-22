@@ -49,6 +49,9 @@ struct Model::Card {
   float *tree_S = nullptr;  // the GDN tree core's saved states (kernels::gdn_tree_S_elems; DFlash trees)
   kernels::QsaScratch qsc;
   std::vector<kernels::QsaCache> qc;                                // [layer] (full layers)
+  // int8-v4 V centring (ModelOptions::kv_v_mean): [qsa layers][hkv][256] fp32. v_mean: the layers' means
+  // (kernels::QsaWeights::v_mean points into it once calibrate_v_means set them); v_sum: the calibration's sums.
+  float *v_mean = nullptr, *v_sum = nullptr;
   float *lp = nullptr;                                              // logprob records [kLpMaxRows][kLpRec]
   float *lp_xt = nullptr;                                           // the rows' target logits [buf_rows] (logprob_stats, on first use)
   kernels::PleState ple_st;
@@ -242,6 +245,16 @@ struct Model::PfRun {
   int slot = 0;
   int64_t pos0 = 0;
   int gp0 = 0;
+  // The slots whose rows the call carries, packed in order (one, but for prefill_begin(segs)); slot / pos0 / gp0 above
+  // are the first's.
+  struct Seg {
+    int slot = 0;
+    int row0 = 0, m = 0;  // the call's rows [row0, row0 + m)
+    int w0 = 0;           // its first slice record in Pf::words
+    int64_t pos0 = 0;     // the slot's position at row0
+    int gp0 = 0;          // the slot's GDN parity as the call starts
+  };
+  std::vector<Seg> segs;
   std::vector<kernels::HcState> cs;  // the chunk's HC state per card
   int start_cur[kMaxCards] = {}, start_lcur[kMaxCards] = {};
   int l = 0;                   // the next layer

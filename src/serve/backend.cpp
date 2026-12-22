@@ -59,6 +59,62 @@ std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok
   return w;
 }
 
+std::vector<int32_t> calibration_tokens(const text::Tokenizer &tok) {
+  // Kinds of text a served model reads, each a few hundred tokens: the means it gives should not lean on one of them.
+  static constexpr std::string_view kText =
+      "Harbour notes, early spring. The ferry leaves at ten past seven and again at half past five; in fog it waits at the "
+      "breakwater until the pilot boat signals. Most mornings the fish market opens before the bakery, so the first smell "
+      "on the quay is salt and diesel rather than bread. The council has argued for three years about a second pier. One "
+      "side says the town lives from the boats and needs the room; the other says a pier will bring the cruise ships, and "
+      "with them the crowds that emptied the old quarter of the next town along the coast. Nobody disputes that the sea "
+      "wall needs repairs before the autumn storms.\n\n"
+      "## Installing the sensor kit\n\n"
+      "1. Switch off the mains supply at the distribution board and confirm with a tester that the circuit is dead.\n"
+      "2. Mount the hub at least 30 cm from any metal enclosure; the radio range drops by about half inside a cabinet.\n"
+      "3. Pair each sensor by holding its button for five seconds until the LED blinks green twice.\n"
+      "4. If a sensor reports a battery below 15 %, replace both cells at once (CR2032, never rechargeable).\n\n"
+      "```python\n"
+      "from dataclasses import dataclass, field\n\n"
+      "@dataclass\n"
+      "class Invoice:\n"
+      "    number: str\n"
+      "    lines: list[tuple[str, int, float]] = field(default_factory=list)\n\n"
+      "    def total(self, tax_rate: float = 0.2) -> float:\n"
+      "        net = sum(qty * price for _, qty, price in self.lines)\n"
+      "        return round(net * (1 + tax_rate), 2)\n\n"
+      "def overdue(invoices, today):\n"
+      "    return [inv for inv in invoices if inv.due < today and not inv.paid]\n"
+      "```\n\n"
+      "```cpp\n"
+      "template <typename T>\n"
+      "std::optional<T> parse_number(std::string_view s) {\n"
+      "  T value{};\n"
+      "  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);\n"
+      "  if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;\n"
+      "  return value;\n"
+      "}\n"
+      "```\n\n"
+      "{\"order_id\": 48213, \"customer\": {\"name\": \"M. Okafor\", \"city\": \"Leeds\"}, \"items\": [{\"sku\": \"KB-204\", "
+      "\"qty\": 2, \"price\": 34.5}, {\"sku\": \"MS-11\", \"qty\": 1, \"price\": 19.99}], \"status\": \"shipped\", "
+      "\"tracking\": \"GB7731099042\"}\n\n"
+      "| Year | Revenue (m) | Staff | Sites |\n|------|-------------|-------|-------|\n| 2019 | 12.4 | 87 | 3 |\n"
+      "| 2020 | 9.8 | 81 | 3 |\n| 2021 | 14.1 | 95 | 4 |\n| 2022 | 17.6 | 112 | 5 |\n\n"
+      "User: Can you explain why my bread came out dense? I used the same recipe as last week.\n"
+      "Assistant: A few things change between bakes even with the same recipe. The most common is the dough temperature: a "
+      "colder kitchen slows the yeast, so the same rising time gives less volume. Check whether the dough doubled before "
+      "shaping, not just whether the timer ran out. Flour also varies from bag to bag in how much water it takes.\n"
+      "User: It was colder, yes. Should I add more yeast?\n"
+      "Assistant: Better to give it more time or a warmer spot, around 24 to 26 degrees. More yeast speeds it up but the "
+      "flavour gets flatter.\n\n"
+      "SELECT c.name, COUNT(o.id) AS orders, SUM(o.total) AS spent\nFROM customers c JOIN orders o ON o.customer_id = c.id\n"
+      "WHERE o.created_at >= DATE '2024-01-01'\nGROUP BY c.name HAVING COUNT(o.id) > 3\nORDER BY spent DESC LIMIT 20;\n\n"
+      "The proof is short. Suppose n is the smallest counterexample. Then n is not prime, so n = ab with 1 < a, b < n, and "
+      "both a and b satisfy the claim by minimality. Multiplying their factorisations gives one for n, a contradiction. "
+      "Hence every integer greater than one is a product of primes; uniqueness needs Euclid's lemma and is left to the "
+      "next section.\n";
+  return tok.encode(kText);
+}
+
 double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
   double lo = 1e30;
   for (size_t c = 0; c < fab.size(); ++c) {

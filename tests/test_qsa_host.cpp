@@ -119,6 +119,42 @@ void test_host() {
                   std::sqrt(e8 / ss));
     expect(ok, what);
   }
+  {
+    // int8-v4 codes of centred V rows (QsaWeights::v_mean): the codes of x - mean; an all-zero mean changes nothing; on
+    // rows that share an offset four times their spread, the centred codes are the closer ones.
+    std::mt19937 rng(12);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> mean(256), zero(256, 0.f);
+    for (auto &v : mean) v = 4.f * nd(rng);
+    bool same = true;
+    double err[2] = {0, 0};  // squared error of the restored rows: plain, centred
+    for (int rep = 0; rep < 100; ++rep) {
+      std::vector<float> x(256), less(256);
+      for (int i = 0; i < 256; ++i) x[i] = bfr(mean[i] + nd(rng)), less[i] = x[i] - mean[i];
+      std::vector<int8_t> c[4];
+      uint16_t sc[4][k::kQsaV4Scales];
+      for (auto &v : c) v.resize(256);
+      k::qsa_ref_v4(x.data(), c[0].data(), sc[0]);
+      k::qsa_ref_v4(x.data(), c[1].data(), sc[1], mean.data());
+      k::qsa_ref_v4(less.data(), c[2].data(), sc[2]);
+      k::qsa_ref_v4(x.data(), c[3].data(), sc[3], zero.data());
+      same &= c[1] == c[2] && std::equal(sc[1], sc[1] + k::kQsaV4Scales, sc[2]);
+      same &= c[0] == c[3] && std::equal(sc[0], sc[0] + k::kQsaV4Scales, sc[3]);
+      for (int way = 0; way < 2; ++way) {
+        std::vector<float> back(256);
+        for (int i = 0; i < 256; ++i) back[i] = static_cast<float>(c[way][i]) * k::bf16_value(sc[way][i / k::kQsaV4Group]);
+        k::qsa_ref_vrot(back.data(), 256);
+        for (int i = 0; i < 256; ++i) {
+          const double e = static_cast<double>(back[i]) + (way ? mean[i] : 0.f) - x[i];
+          err[way] += e * e;
+        }
+      }
+    }
+    char what[240];
+    std::snprintf(what, sizeof what, "int8-v4 codes of centred V rows: the codes of x - mean, a zero mean changes nothing; RMS error centred / plain %.2f",
+                  std::sqrt(err[1] / err[0]));
+    expect(same && err[1] < 0.25 * err[0], what);
+  }
 }
 
 void test_trained_pages() {

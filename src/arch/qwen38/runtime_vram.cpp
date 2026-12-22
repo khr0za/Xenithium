@@ -211,6 +211,7 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
     z.qsa_pend = k::qsa_pair_floats(d.buf_rows, qsh.hq()) * 4;
     z.qsa_pair_inbox = z.kv_pair_region_words * static_cast<size_t>(z.kv_pair_regions) * 4;
   }
+  if (opt.kv_v_mean) z.qsa_v_mean = static_cast<size_t>(d.qsa_layers) * static_cast<size_t>(qsh.hkv()) * k::kQsaDim * 4;
   // PLE
   z.rope = static_cast<size_t>(d.rope_rows) * k::kQsaRopeRow * 2;
   z.ple_slot_elems = k::ple_ring_elems(d.ple);
@@ -242,6 +243,7 @@ size_t DecodeBytes::scratch_bytes() const {
   sum += buf(qsa_y) + buf(qsa_yi) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_cand_key) + buf(qsa_cand_id) + buf(qsa_cand_n) + buf(qsa_sel) +
          buf(qsa_sel_n) + buf(qsa_part) + buf(qsa_attn) + buf(qsa_partial);
   if (kv_pair_regions > 0) sum += buf(qsa_pend) + qsa_pair_inbox;
+  if (qsa_v_mean > 0) sum += kVMeanBuffers * buf(qsa_v_mean);
   sum += buf(ple_emb) + buf(ple_kv) + buf(ple_gated);
   return sum + expert_table;
 }

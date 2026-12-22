@@ -78,8 +78,9 @@ void qsa_ref_i8(const float *x, int n, int8_t *codes, float *scale);
 void qsa_ref_vrot(float *x, int n);
 // int8-v4's V row as stored (qsa.hpp), 256 values: x rotated (qsa_ref_vrot), then per group of kQsaV4Group dims a bf16
 // scale s = bf16(amax / 7) (bits in scales[g]), codes = rne(x (1 / s)) clamped to +-7 (both divisions IEEE); an
-// all-zero group: s = 0, codes 0. The codes x scales are the rotated row.
-void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales);
+// all-zero group: s = 0, codes 0. The codes x scales are the rotated row. mean (QsaWeights::v_mean's row of the kv
+// head; null = none): x - mean (fp32) is the row rotated and coded.
+void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales, const float *mean = nullptr);
 // Compressed key of a block from its 4 raw keys (bf16 values [4][128]), rope row of its first token.
 void qsa_ref_compress(const float *raw4, const float *w, const uint16_t *rope_row, float eps, float *kc);
 // Block score: sum_h relu(iq_h . kc) / sqrt(128); iq [4][128].

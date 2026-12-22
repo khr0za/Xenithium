@@ -164,6 +164,18 @@ constexpr Setting kEntries[] = {
          "VRAM goes to hot experts.\n"
          "Takes (int8-v4): - prompt reading speed on the 27B, - a small numerics change, - on the 27B no decode page selection "
          "(`XEN_ATTN_SELECT`); the trained page selection and the long-prompt page selection run on it."},
+    {.key = "XEN_KV_V4_CENTRE", .flag = "--kv-v4-centre", .label = "int8-v4: centred values", .group = Group::capacity, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::kv_v4_centre>(), .value_hint = "0|1", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "int8-v4 KV: store each value row minus a fixed mean row of its layer and KV head, and add the mean back after attention. The int4 "
+         "codes then cover the rows' spread around the mean instead of the mean itself. The means are taken once at start from a fixed prompt "
+         "of the server's own (a few hundred milliseconds), before any request.\n"
+         "\n"
+         "`0`  values coded as they are\n"
+         "`1`  values centred\n"
+         "\n"
+         "Gives: + accuracy of the int8-v4 KV, at the same memory and the same speed.\n"
+         "Takes: - a numerics change; the start reads one short prompt more.\n"
+         "Needs: XEN_KV int8-v4 on qwen38; not used with another KV."},
     {.key = "XEN_KV_SPLIT", .flag = "--kv-split", .label = "KV split on four cards", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kKvSplitChoices}, .bind = bind<&serve::Options::kv_split>(), .value_hint = "heads|tokens",
      .needs = {Capability::moe_runtime_cards}, .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,

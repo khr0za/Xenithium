@@ -135,6 +135,9 @@ void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_p
 // steps, MTP-1, a short prompt split in parts beside decoding, sampling, logprobs, prompt logprobs), plus one more
 // short request per slot past 4 (the 5-8-segment step graphs). Prompts are cut to fit `cap` tokens.
 std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots = 4);
+// A fixed, varied text (prose, code, data, a dialogue), tokenized, for statistics a model takes once at start
+// (qwen38's int8-v4 V means): the same tokens on every start with the same tokenizer.
+std::vector<int32_t> calibration_tokens(const text::Tokenizer &tok);
 
 // --kv-pool-tokens auto for the MoE archs whose pool is booked before the hot-expert fit (qwen38): min(slots, 4)
 // contexts shared by the slots. `trained` > 0 (qwen38, YaRN past its trained positions): each of

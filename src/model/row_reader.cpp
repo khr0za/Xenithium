@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cerrno>
@@ -15,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace xenithium::model {
@@ -310,6 +312,13 @@ bool RowReader::claim(uint64_t job, size_t n, size_t *row) {
 
 void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
   if (n == 0) return;
+  if (!ram_.empty()) {  // the table in RAM: copies on the caller, no pool wake-up
+    for (size_t i = 0; i < n; ++i) {
+      if (ids[i] < 0 || ids[i] >= rows_) throw std::runtime_error("row reader: id " + std::to_string(ids[i]) + " out of range");
+      std::memcpy(out + i * row_bytes_, ram_.data() + static_cast<size_t>(ids[i]) * row_bytes_, row_bytes_);
+    }
+    return;
+  }
   if (uring()) {
     start(ids, n, out);
     return finish();
@@ -357,7 +366,7 @@ size_t RowReader::gather_distinct(const int64_t *ids, size_t n, uint8_t *out) {
   // (row id << kPlaceBits | place, sorted: equal rows side by side; a run's row is read once)
   constexpr int kPlaceBits = 24;
   constexpr uint64_t kPlaceMask = (uint64_t{1} << kPlaceBits) - 1;
-  if (n < kDistinctMinRows || n > kPlaceMask) {
+  if (n < kDistinctMinRows || n > kPlaceMask || !ram_.empty()) {  // (in RAM: a copy per place costs less than the sort)
     gather(ids, n, out);
     return n;
   }
@@ -421,6 +430,46 @@ void RowReader::finish() {
   }
   n_ = 0;
   if (failed_) throw std::runtime_error(error_);
+}
+
+void RowReader::load_to_ram() {
+  if (!ram_.empty()) return;
+  if (direct_) throw std::runtime_error("row reader: a direct reader does not load its table into RAM");
+  std::vector<uint8_t> ram(static_cast<size_t>(rows_) * row_bytes_);
+  struct Piece {  // <= 64 MiB of one segment
+    int fd;
+    uint64_t off;
+    size_t len;
+    uint8_t *dst;
+  };
+  std::vector<Piece> pieces;
+  constexpr size_t kPiece = size_t{64} << 20;
+  for (const auto &s : segs_) {
+    const size_t bytes = static_cast<size_t>(s.rows) * row_bytes_;
+    for (size_t at = 0; at < bytes; at += kPiece)
+      pieces.push_back({s.fd, s.offset + at, std::min(kPiece, bytes - at), ram.data() + static_cast<size_t>(s.first) * row_bytes_ + at});
+  }
+  std::atomic<size_t> next{0};
+  std::atomic<bool> bad{false};
+  auto run = [&] {
+    for (size_t k; !bad && (k = next.fetch_add(1)) < pieces.size();) {
+      const Piece &p = pieces[k];
+      for (size_t got = 0; got < p.len;) {
+        const ssize_t r = ::pread(p.fd, p.dst + got, p.len - got, static_cast<off_t>(p.off + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+          bad = true;
+          break;
+        }
+        got += static_cast<size_t>(r);
+      }
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int t = 0; t < threads(); ++t) pool.emplace_back(run);
+  for (auto &t : pool) t.join();
+  if (bad) throw std::runtime_error("row reader: short read loading the table into RAM");
+  ram_ = std::move(ram);
 }
 
 void RowReader::drop_cache() const {

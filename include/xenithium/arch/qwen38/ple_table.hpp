@@ -25,6 +25,9 @@ namespace xenithium::arch::qwen38 {
 struct PleTableOptions {
   int threads = 64;         // row readers (the read-ahead's reader has as many)
   bool read_ahead = false;  // read_ahead queues reads (PleReadAhead); false: it is a no-op and take_ahead misses
+  // ram: the whole table read into host memory at load; gathers are memory copies, the read-ahead is off and the
+  // table's files leave the page cache.
+  bool ram = false;
 };
 
 class PleTable {

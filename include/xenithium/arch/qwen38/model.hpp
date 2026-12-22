@@ -155,6 +155,10 @@ struct ModelOptions {
   // MoE's scratch are laid out by it.
   int step_rows_cap = 0;
   kernels::QsaKv kv = kernels::QsaKv::i8;  // target KV (int8 + one scale per token and kv head)
+  // int8-v4 only: V centred on a fixed mean per QSA layer and kv head (kernels::QsaWeights::v_mean). The means come
+  // from Model::calibrate_v_means (a fixed text's prompt) before any other request; until then the layers run
+  // uncentred.
+  bool kv_v_mean = false;
   // How the two cards of a kv head (four cards: 2 kv heads) store its KV (kernels/attention/qsa.hpp): heads = both all of
   // its tokens; tokens = each every other token (a quarter of the K / V per card; the partner's q heads replicated, one
   // pair exchange per attention layer, a numerics change). The MTP layer's KV follows. Four cards only.
@@ -163,6 +167,7 @@ struct ModelOptions {
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
   int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
+  bool ple_ram = false;  // the PLE table read into host RAM at load (server --ple-ram; the read-ahead is then off)
   // The PLE read-ahead (PleReadAhead; server --ple-read-ahead): a prompt call queues its own n-gram table rows when it
   // starts and the engine's hint queues the next call's (StepModel::prefill_ahead), read on a second reader while the
   // cards compute. The table's bytes either way.
@@ -222,6 +227,10 @@ struct ModelOptions {
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
+  // The decode HC mixers' and GDN projections' k splits (XEN_HC_DEC_KS / XEN_GDN_DEC_KS, parsed in serve.cpp's
+  // model_options by parse_decode_ksplits); 0 = the kernels' own. HC splits keep the bits; GDN splits move the fp32 order.
+  int hc_dec_down_ksplit = 0, hc_dec_up_ksplit = 0;
+  int gdn_dec_qkvz_ksplit = 0, gdn_dec_out_ksplit = 0;
   // Card balance of the MoE: expert TP, each card 1/2 of every routed expert (a load-time
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
@@ -672,7 +681,27 @@ class Model {
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
-  void prefill_abort();
+  void prefill_abort();  // (a call for several slots: every one of them)
+  // One prefill call for several slots (core::StepModel::prefill_begin_many; server --prefill-merge): each segment's
+  // rows continue its own slot. The rows go through the layers together (one launch per mixer, expert stage, projection
+  // and card sum), and what a sequence owns (GDN state, KV, n-gram ring, drafter context) runs per segment. A row's
+  // kernels and inputs are those of its slot's own call. Then prefill_advance as for one slot; the head runs once, on
+  // every segment's last row: prefill_head_row(slot) is the slot's row in tokens() / logits().
+  // One or two cards with expert TP and no MTP layer (else prefill_merge_max() is 1).
+  struct PrefillSeg {
+    int slot = 0;
+    const int32_t *tokens = nullptr;
+    int n = 0;
+  };
+  static constexpr int kPfMergeMax = 16;      // segments a call takes at most
+  static constexpr int kPfMergeSegMax = 511;  // a segment's most rows: a longer call is not dominated by its fixed cost
+  static constexpr int kPfMergeAlign = 4;     // each segment's rows count as whole 4-row slices (the slice records)
+  int prefill_merge_max() const;
+  int prefill_merge_rows() const;  // rows of a call for several slots (0: none here)
+  // Whether the slot's next n tokens may share a call (its state can take a prefill call, text only, 1..kPfMergeSegMax).
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const;
+  void prefill_begin(std::span<const PrefillSeg> segs);
+  int prefill_head_row(int slot) const;  // of the last prefill call; throws for a slot that was not in it
   // Drafts after a prefill: pass 1's last row with `first` as its next token (rerun when
   // that differs from the pick it ran with), then passes 2..depth. Waits.
   // seqs: the decoding sequences of the step the request joins (with both drafters it picks the drafter, mtp_drafts).
@@ -763,6 +792,8 @@ class Model {
   // the capacity) for every key recorded so far but the layout keys (call after a warm-up has recorded the first
   // bucket's). Host state unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
   int record_bucket_graphs(int64_t max_bound = -1);
+  // The DFlash drafter's pass graphs of one shape (draft_prewarm_shapes), recorded without running; returns how many.
+  int record_draft_pass(arch::DraftPassShape p);
   // Records, without running them, the step graphs of these chain layouts ((rows, seg_rows code) pairs: the code as
   // verify_batch makes it) at every QSA bound bucket up to max_bound, from every step start state a recorded graph
   // holds (its parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For
@@ -783,6 +814,15 @@ class Model {
   // card 0 first); fn returns false to stop. It waits on both cards per layer: calibration only.
   using GdnCapture = std::function<bool(int layer, int rows, const uint16_t *x, const uint16_t *core)>;
   void set_gdn_capture(GdnCapture fn) { gdn_cap_ = std::move(fn); }
+  // int8-v4 V centring (ModelOptions::kv_v_mean): runs `tokens` (a fixed text, at most the context) as slot 0's prompt
+  // with graphs off, sums every QSA layer's V rows per kv head as the prompt reads them, and points each layer's weights
+  // at its means (kernels::QsaWeights::v_mean; the cards of a kv head take the lowest card's sums, so they hold the
+  // same bits). From then on every writer centres V and every finish adds the mean back. Slot 0 is left empty. Call
+  // once, before any other request (a KV written before it is uncentred) and before any graph is recorded (a graph
+  // keeps the uncentred kernels). Returns the rows the means were taken over.
+  int calibrate_v_means(std::span<const int32_t> tokens);
+  bool centres_v() const { return opt_.kv_v_mean; }  // ModelOptions::kv_v_mean
+  bool v_means_set() const { return v_means_set_; }
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
@@ -962,7 +1002,14 @@ class Model {
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
+  void pf_start(std::span<const PrefillSeg> segs, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
   void pf_layers(int count);  // the next `count` layers of the pending call
+  // A call for several slots (PfRun::segs): its GDN / QSA layer on every segment, its head and commit
+  sycl::event pf_gdn_segs(int c, int layer, const kernels::PairRowsWire &pw);  // card c; returns the peer copy it sent
+  void pf_qsa_segs(int layer, bool split);                                     // every card
+  void pf_finish_segs();
+  void pf_drafter_context();                     // the pending call's rows into the DFlash drafter's context
+  std::vector<int64_t> pf_ple_ids(bool commit);  // its n-gram table row ids; commit: the slots' contexts advance past it
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
   // everything the layers' launches take from the host.
@@ -1108,6 +1155,11 @@ class Model {
   std::unique_ptr<ExpertStore> experts_;
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
+  bool v_calibrating_ = false;  // calibrate_v_means: the prompt calls sum the QSA layers' V rows (v_calib_sum)
+  bool v_means_set_ = false;    // calibrate_v_means ran: the QSA layers' weights point at their means
+  // calibrate_v_means: card c's sum buffer of QSA layer `layer` while it runs, else null (QsaRowsScratch::v_sum)
+  float *v_calib_sum(int c, int layer) const;
+  void set_v_means(int rows);  // the means from the sums of `rows` rows, into every card and layer (calibrate_v_means)
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
@@ -1131,6 +1183,7 @@ class Model {
   uint16_t *pf_ple_ = nullptr;      // a prefill chunk's PLE rows, bf16 [prefill_chunk][E] (pinned)
   std::vector<int32_t> pf_words_;   // host source of the chunk's slice records (rows.hpp)
   std::unique_ptr<PfRun> pf_run_;   // the pending prefill call
+  std::vector<std::pair<int, int>> pf_heads_;  // the last finished prefill call's (slot, head row)
   int64_t cap_ = 0;
   double yarn_factor_ = 1.0;
   std::vector<int64_t> tier_limit_, tier_base_;  // per tier its positions and first row in the rope table
@@ -1204,7 +1257,8 @@ class Model {
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
-  int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
+  int pf_run_slot() const;  // prefill.cpp: the pending split call's (first) slot, -1 = none
+  bool pf_run_has(int slot) const;  // the pending split call carries this slot's rows
   // One sequence slot's host state.
   struct Seq {
     int64_t pos = 0;

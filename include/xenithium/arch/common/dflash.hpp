@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/arch/common/draft_graphs.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
@@ -151,6 +152,9 @@ struct DFlashOptions {
   // (ModelOptions::seg_rows 16).
   int wide = 0;
   int tree_wide = 15;
+  // > 0 = the most pass graphs kept on cards of kLargeCardGiB and more, with XEN_DRAFT_GRAPHS and XEN_STEP_GRAPHS unset
+  // (draft_graph_cap); 0 = kDraftGraphs on every card.
+  int graphs_large = 0;
 };
 
 // --drafter-tree-noise's value (auto | on | off, checked by the server's options) as DFlashOptions::TreeNoise
@@ -217,6 +221,9 @@ class DFlash {
   // for (trees up to DFlashOptions::tree_seqs); kChainsOnly: the step verifies no trees, the pass drafts chains.
   static constexpr int kChainsOnly = std::numeric_limits<int>::max();
   std::vector<std::vector<int32_t>> pass(const std::vector<Seg> &segs, int ctx_rows, int block_rows, int ctx_row0 = 0, int step_seqs = 1);
+  // Records the graphs that passes of this shape replay (either start parity), without running them; returns how many.
+  // 0: held already, a shape no pass takes, DFlashOptions::profile, or the cap is reached (nothing is evicted for it).
+  int record_pass(const DraftPassShape &p);
   // After a tree pass (DFlashOptions::tree), the verify rows' parent rows of segment seg: [0] = -1 (the anchor's row),
   // [r] = draft r's parent row (drafts in pass() order are rows 1..); empty after a chain pass. A prefix of the drafts
   // is a tree.
@@ -380,8 +387,11 @@ class DFlash {
     int end_par = 0;
     uint64_t used = 0;  // the last replay (graph_tick_): the least recently used is evicted at the cap
   };
-  // at most XEN_DRAFT_GRAPHS (default 96) entries; each holds ~10 MiB of device memory per card
+  // at most graph_cap() entries (XEN_DRAFT_GRAPHS, draft_graphs.hpp); each holds ~10 MiB of device memory per card
   std::map<GraphKey, Graph> graphs_;
+  size_t graph_cap() const;
+  Graph record(const GraphKey &key);
+  int tree_nodes(int ns, int block_rows, int step_seqs) const;  // the tree a pass drafts (0 = the chain)
   // The last pass's graph runs, per card: every launch that reads or writes the pinned words is in one of them. Empty
   // with DFlashOptions::profile, whose passes end with the queues drained.
   std::vector<sycl::event> pass_ev_;

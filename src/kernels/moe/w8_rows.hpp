@@ -11,6 +11,7 @@
 #include <sycl/sycl.hpp>
 
 #include "moe_dev.hpp"
+#include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/w8_step.hpp"
 
@@ -45,6 +46,25 @@ inline void by_tier_to(int c, Body &&body) SYCL_ESIMD_FUNCTION {
   if constexpr (RC == 1) body.template operator()<1>();
   else by_row_tier(c, body);
 }
+
+// A block of a routed slot of c rows in a decode launch whose blocks hold at most RC rows: body<rows, STREAM>. A
+// single-use slot (one block) streams its weights past L2 on its row tier. A slot of more rows reads them through L2 and
+// runs every block on 8 rows, its short tail too: one more body in the launch, not four.
+template <int RC, typename Body>
+inline void by_slot_tier(int c, Body &&body) SYCL_ESIMD_FUNCTION {
+  if constexpr (RC == 1) {
+    body.template operator()<1, true>();
+  } else {
+    if (!single_use(c)) body.template operator()<kR, false>();
+    else if (c <= 1) body.template operator()<1, true>();
+    else if (c <= 2) body.template operator()<2, true>();
+    else if (c <= 4) body.template operator()<4, true>();
+    else body.template operator()<kR, true>();
+  }
+}
+
+// Block nb of a codes section (w8_step.hpp's numbers), nullptr for -1.
+inline const uint8_t *block_at(const uint8_t *codes, ptrdiff_t nb) SYCL_ESIMD_FUNCTION { return nb < 0 ? nullptr : codes + nb * kFp8TileBytes; }
 
 // The rows of 8-row half hb of a segment [p0, p0 + n): M list positions, past the last the last repeats.
 template <int M>
