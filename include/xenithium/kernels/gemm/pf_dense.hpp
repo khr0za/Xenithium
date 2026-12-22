@@ -14,6 +14,7 @@
 // so prefill and decode outputs differ by fp32 summation order only.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -53,6 +54,14 @@ sycl::event pf_a8_quantize(sycl::queue &q, int m, const sycl::ext::oneapi::bfloa
 // C = A W^T. A: m rows of stride lda (multiple of 8 elements; 64-byte aligned base).
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda,
                      const PfOut &out, const PfA8 *a8 = nullptr);
+
+// kPfSlices GEMMs of one shape in one launch, with the bits of kPfSlices pf_dense calls. Slice s takes rows [s m, (s + 1) m)
+// of a through ws[s] and writes the same rows of out (fp32 only). One quantiser launch covers all rows, so a8 holds
+// kPfSlices x m rows. One launch needs int8 weights with k % 128 == 0, group scales, and m > 32 with m % 16 == 0. Any
+// other call runs as kPfSlices pf_dense calls.
+inline constexpr int kPfSlices = 4;
+sycl::event pf_dense_slices(sycl::queue &q, int m, const std::array<DenseWeights, kPfSlices> &ws,
+                            const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out, const PfA8 &a8);
 
 // A W8A16 call of an int8 matrix with >= min_m rows runs on oneDNN (onednn_pf.hpp onednn_i8_pf; pf_dense, the
 // pair's matrices each on their own, pf_dense_splitk; not pf_dense_tiles) only where oneDNN gives the engine's bits: the
