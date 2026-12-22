@@ -111,7 +111,8 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   static_assert(D == 256 || D == 128, "head_dim 256 (gated) or 128");
   static_assert(!SEL || (D == 256 && !FL), "page sets: head_dim 256, no window / ring");
   constexpr int kD = D;
-  constexpr bool kGate = D == 256;                    // qwen35's sigmoid output gate; llama has none
+  constexpr bool kBlock = D == 128 && G == 16;        // arch muse: the gate's rows follow all q rows (GqaShape::gate_block)
+  constexpr bool kGate = D == 256 || kBlock;          // qwen35's sigmoid output gate; llama has none
   constexpr int kDc = kD / 16;                        // 16-dim chunks per head
   constexpr int kVOff = kDc * kSubs * kOpBytes;       // V operands [sub][dc]
   constexpr int kSlm = 2 * kDc * kSubs * kOpBytes;    // 64 KB (D 256), 32 KB (D 128)
@@ -596,7 +597,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             if constexpr (FL) a = esimd::simd<bf16, 16>(ov * E / L);
             else a = esimd::simd<bf16, 16>(ov / L);
             if constexpr (kGate) {
-              const float *gp = y + static_cast<size_t>(row) * ldy + hh * 2 * kD + kD;
+              const float *gp = y + static_cast<size_t>(row) * ldy + (kBlock ? gqa_gate_col(true, hq, hh, kD) : hh * 2 * kD + kD);
               const esimd::simd<float, 16> gt = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(gp + dc * 16));
               const esimd::simd<float, 16> sg = esimd::simd<bf16, 16>(esimd::simd<float, 16>(1.f) / (esimd::simd<float, 16>(1.f) + esimd::exp(-gt)));
               esimd::block_store<bf16, 16>(op + dc * 16, esimd::simd<bf16, 16>(a * sg));
@@ -729,17 +730,17 @@ FaTail fa_tail_plan(sycl::queue &q, int W) {
 }
 
 // arch flint (grp 8, D 128, FL): P hi + lo or hi only; on the int8 KV also int8 q.k as hi + lo q codes with P hi only
-// (QK 2)
-template <int QB>
+// (QK 2). arch muse: grp 16 with the block gate, the same numerics.
+template <int QB, int G = 8>
 sycl::event fa_flint(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
                      bf16 *attn, bool p_lo, int qk, const bf16 *sinks) {
   if (s.kv == QsaKv::i8) {
-    if (qk == 2) return attn_fa<QsaKv::i8, 8, QB, false, 2, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
-    return p_lo ? attn_fa<QsaKv::i8, 8, QB, true, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks)
-                : attn_fa<QsaKv::i8, 8, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
+    if (qk == 2) return attn_fa<QsaKv::i8, G, QB, false, 2, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
+    return p_lo ? attn_fa<QsaKv::i8, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks)
+                : attn_fa<QsaKv::i8, G, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
   }
-  return p_lo ? attn_fa<QsaKv::bf16, 8, QB, true, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks)
-              : attn_fa<QsaKv::bf16, 8, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
+  return p_lo ? attn_fa<QsaKv::bf16, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks)
+              : attn_fa<QsaKv::bf16, G, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
 }
 
 // The page-selected instances, in the numerics page selection is built for: exact (bf16 q.k, P hi + lo) on
@@ -853,7 +854,7 @@ int gqa_attn_fa_tail() { return g_tail_on; }
 
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
   if (rows_per_group > 0) return rows_per_group;
-  if (s.head_dim == 128) return 32;  // llama (grp 7) and flint (grp 8)
+  if (s.head_dim == 128) return s.grp() == 16 ? 16 : 32;  // llama (grp 7) and flint (grp 8); muse (grp 16): 2 x 16 = 32 items
   return s.grp() == 6 ? 40 : 16;
 }
 
@@ -868,6 +869,16 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
     if (!page_sets->valid() || blocks > page_sets->blocks) throw std::invalid_argument("gqa_attn_fa: the page sets hold fewer row blocks than the call has");
   }
   if (s.kv == QsaKv::i8v4 && (s.head_dim != 256 || s.grp() != 6)) throw std::invalid_argument("gqa_attn_fa: int8-v4 KV is built for 6 q heads per kv head at head_dim 256");
+  if (s.head_dim == 128 && s.grp() == 16) {  // arch muse: window, ring, the block gate; 2 x 16 = 32 items at 16 rows
+    if (!s.gate || !s.gate_block || sinks) throw std::invalid_argument("gqa_attn_fa: grp 16 (muse) runs with the block gate and without sinks");
+    if (qk != 0 && (qk != 2 || p_lo || s.kv != QsaKv::i8)) throw std::invalid_argument("gqa_attn_fa: grp 16 (muse): qk 0, or 2 on the int8 KV with P hi only");
+    if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < gqa_win_tiles(s.window, m)))
+      throw std::invalid_argument("gqa_attn_fa: the KV ring must hold the window and the call's rows");
+    if (rows_per_group != 0 && rows_per_group != 16) throw std::invalid_argument("gqa_attn_fa: grp 16 runs 16 rows per group");
+    const sycl::event e = fa_flint<16, 16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, nullptr);
+    if (merge_ev) *merge_ev = e;
+    return e;
+  }
   if (s.head_dim == 128 && s.grp() == 8) {  // arch flint: window, ring, sinks; 2 / 3 / 4 x 8 = 16 / 24 / 32 items
     if (s.gate) throw std::invalid_argument("gqa_attn_fa: grp 8 (flint) runs without gate");
     if (qk != 0 && (qk != 2 || p_lo || s.kv != QsaKv::i8)) throw std::invalid_argument("gqa_attn_fa: grp 8 (flint): qk 0, or 2 on the int8 KV with P hi only");
