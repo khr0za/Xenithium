@@ -2546,7 +2546,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows, bool pending, boo
   if (krun) kmark(kKprofHead);
 }
 
-// Both 20- and 40-layer steps leave wire parities unchanged. Keep one
+// Every step starts at wire parity 0 (StepGraph::finish), also on a stage with an odd layer count. Keep one
 // bound per shape so interleaved decode and verification can both replay.
 void Model::replay_one(int64_t need) {
   const auto key = graph_->current;
@@ -3091,6 +3091,9 @@ void Model::StepGraph::snapshot(Model &m, bool pick) {
 
 uint32_t Model::StepGraph::finish(Model &m, bool pick) {
   m.fab_.wait_compute();
+  // Every card of the stage is idle, so its mailboxes are empty and either parity is free. Start each step at parity 0.
+  // A stage with an odd layer count then replays one graph per shape, as an even one does.
+  m.pair_parity_ = m.moe_parity_ = 0;
   uint32_t e = 0;
   for (int c = 0; c < m.nc_; ++c) {
     const auto *w = m.cards_[c]->err_host;

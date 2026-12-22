@@ -183,8 +183,8 @@ pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, con
       options.slots > 1 ? static_cast<uint64_t>(kernels::kStepRows64) * static_cast<uint64_t>(cfg.vocab / pp2::ranks) * sizeof(float) : 0;
   in.slots = options.slots;
   in.context = options.context;
-  // StepGraph replay assumes an even number of layers per stage (unchanged wire parity per step).
-  in.even_only = options.step_graphs;
+  // Step graphs replay at odd layer counts too. A one-slot server keeps the even splits it was measured with.
+  in.even_only = options.step_graphs && options.slots == 1;
 
   uint64_t s0_free = 0, s1_free = 0;
   bool vram_ok = options.hot_bytes_per_card < 0;
@@ -1587,7 +1587,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         const auto skey = StepGraphKey::make(frows, fplan.seg_rows, fplan.max_pos_need, input.cap_,
                                              input.pair_parity_, input.moe_parity_);
         const bool can_graph = input.opt_.step_graphs && !input.profiling_ && !input.part_prof_ && !input.hattn_ &&
-                               input.opt_.dump_dir.empty() && ((l1 - l0) % 2 == 0) &&
+                               input.opt_.dump_dir.empty() &&
                                !(input.kv_tier_ && input.kv_tier_->enabled());
         if (can_graph) {
           namespace sx = sycl::ext::oneapi::experimental;

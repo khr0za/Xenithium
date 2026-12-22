@@ -213,7 +213,7 @@ struct SplitInput {
   int64_t context = 4096;
   uint64_t stage0_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
   uint64_t stage1_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
-  bool even_only = false;               // true: keep even layer counts on both stages (preserves StepGraph parity)
+  bool even_only = false;               // true: try even layer counts only, and take the lowest VRAM peak
 };
 
 struct SplitPlan {
@@ -267,8 +267,9 @@ inline SplitPlan plan_balanced_split(const Config &cfg, const SplitInput &in) {
   };
   const SplitPlan base = make_plan(split);
   const bool budgeted = in.stage0_vram_budget > 0 && in.stage1_vram_budget > 0;
+  auto fits = [&](const SplitPlan &p) { return budgeted && p.stage0.overflow_bytes == 0 && p.stage1.overflow_bytes == 0; };
   // Keep split=20 when both stages already fit within their VRAM budgets (avoids replicating kv[20] and sel[20]).
-  if (budgeted && base.stage0.overflow_bytes == 0 && base.stage1.overflow_bytes == 0) return base;
+  if (fits(base)) return base;
   // Never shift past 20 when Stage 0 is already at least as heavy as Stage 1.
   if (base.stage0.total_bytes >= base.stage1.total_bytes) return base;
 
@@ -293,6 +294,8 @@ inline SplitPlan plan_balanced_split(const Config &cfg, const SplitInput &in) {
   const int step = in.even_only ? 2 : 1;
   for (int s = min_split + step; s <= max_split; s += step) {
     const SplitPlan cand = make_plan(s);
+    // Past split=20, Stage 0 is the slower stage and sets the decode cycle. Give it the fewest layers that fit.
+    if (!in.even_only && fits(cand)) return cand;
     if (better(cand, best)) best = cand;
   }
   return best;
