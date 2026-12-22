@@ -427,14 +427,14 @@ inline void gather(const Plan &plan, mail::QuadPeers qp, size_t at, esimd::simd<
 
 // Take one exact 128-bf16 intra-quad AG stripe (col128 = lid * 128) for fused striped prefill AG + mhc_post_pre.
 // Own rank loads its already-written stripe from block_out; peer ranks poll and reset the 64-word AG mailbox message
-// and write block_out so downstream observers see identical bits.
-inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan &plan, mail::QuadPeers qp, int row,
-                                                                     int lid, uint64_t wait_cycles, uint32_t *error,
-                                                                     bf16 *block_out) SYCL_ESIMD_FUNCTION {
+// and write block_out so downstream observers see identical bits. mine: this card's sum wrote the stripe.
+inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_128(const Plan &plan, mail::QuadPeers qp, int row, int lid,
+                                                              bool mine, uint64_t wait_cycles, uint32_t *error,
+                                                              bf16 *block_out) SYCL_ESIMD_FUNCTION {
   constexpr int N = mail::kMailMsgWords;
   constexpr int W = N / 2;
   const size_t full = static_cast<size_t>(row) * static_cast<size_t>(plan.token_width) + static_cast<size_t>(lid) * N;
-  if ((lid & 3) == qp.rank) return esimd::block_load<bf16, N>(block_out + full);
+  if (mine) return esimd::block_load<bf16, N>(block_out + full);
   const size_t base = pair_hop_words(plan.n) + pair_slot_at(plan.parity, 0, plan.n, 0);
   uint32_t *src = qp.own + base + full;
   esimd::simd<uint32_t, W> words = esimd::block_load<uint32_t, W>(src, mail::kUc);
@@ -454,6 +454,11 @@ inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan 
   esimd::simd<bf16, N> v = mail::unpack_bf16<N>(words);
   v.copy_to(block_out + full);
   return v;
+}
+inline esimd::simd<bf16, mail::kMailMsgWords> gather_take_stripe_128(const Plan &plan, mail::QuadPeers qp, int row,
+                                                                     int lid, uint64_t wait_cycles, uint32_t *error,
+                                                                     bf16 *block_out) SYCL_ESIMD_FUNCTION {
+  return gather_take_128(plan, qp, row, lid, (lid & 3) == qp.rank, wait_cycles, error, block_out);
 }
 
 struct CeQuadInfo {

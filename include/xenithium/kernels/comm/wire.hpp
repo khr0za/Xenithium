@@ -191,7 +191,7 @@ sycl::event socket_row_scatter(sycl::queue &q, int rows, int width, const sycl::
                                sycl::ext::oneapi::bfloat16 *dst);
 // pair_reduce's arguments, inboxes and parity sequence (a call of either may follow the other), with dma.token_width
 // (a multiple of 512) and dma.live_tokens. part fp32 [4][own][token_width]: this card's own rows from each card of the
-// socket, by rank. The mHC mixer is a launch of its own after this call. Shader ring only.
+// socket, by rank. The mHC mixer is a launch of its own after this call (or pair_reduce_row_owner_mhc). Shader ring only.
 sycl::event pair_reduce_row_owner(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity,
                                   sycl::ext::oneapi::bfloat16 *out);
 
@@ -209,6 +209,15 @@ sycl::event pair_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const floa
                                      sycl::ext::oneapi::bfloat16 *res, const MhcWeights &w, const MhcScratch &sc,
                                      const float *norm_w, sycl::ext::oneapi::bfloat16 *x, MhcMix *mix,
                                      const MhcMix *prev = nullptr);
+// pair_reduce_row_owner, then mhc_post_pre on its rows (out is the block). At hidden 5120 with lag_pre and norm_w, one
+// launch takes the rows and mixes them. The bits are those of one mhc_post_pre over a range of 65 rows or more, also for
+// a short last call of such a range. For a range of 64 rows or fewer, call the two functions: mhc_post_pre has another
+// kernel there and its last bits can differ.
+sycl::event pair_reduce_row_owner_mhc(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity,
+                                      sycl::ext::oneapi::bfloat16 *out, const MhcShape &s,
+                                      sycl::ext::oneapi::bfloat16 *res, const MhcWeights &w, const MhcScratch &sc,
+                                      const float *norm_w, sycl::ext::oneapi::bfloat16 *x, MhcMix *mix,
+                                      const MhcMix *prev = nullptr);
 // Set up the copy-engine path of one inbox set for one card: peer residency, IPC exports and copy probes. Call it in a
 // serial loop over every card, with that card's compute queue, after the inboxes are initialized and while all queues
 // are idle. The first call sets up all four cards of the socket. On eight cards, each call also copies 64 bytes

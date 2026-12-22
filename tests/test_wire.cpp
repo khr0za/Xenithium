@@ -1577,6 +1577,7 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader) {
 //             pair_reduce_row_owner
 // Both write the same bits on every card. The two sums take turns on one inbox with no host wait between them, as a
 // prompt's attention and MoE sums do. Shader ring only: no same-socket copy-engine command runs, not even the prewarm.
+// Then pair_reduce_row_owner_mhc against its two parts, bit for bit, and the time of every form.
 static void test_attn_gather(const xenithium::l0::Loader &loader) {
   constexpr int kC = 8, kR = k::kWireCardsMax, kH = 5120, kO = 1024, kFold = 8, kN = kH * kFold;
   constexpr int kCap = k::kPairRows * kFold, kRowsMax = 4 * kCap, kTimed = 160;
@@ -1686,14 +1687,20 @@ static void test_attn_gather(const xenithium::l0::Loader &loader) {
     const k::PairWire w = wire_of(c, rows);
     k::pair_reduce(q, (rows + kFold - 1) / kFold, kN, b.part, &w, parity, b.want + static_cast<size_t>(r0) * kH);
   };
-  const auto gather = [&](int c, int r0, int rows, int mail_parity, int parity, bool dense) {
+  const auto own_rows = [&](int c, int r0, int rows, int mail_parity, bool dense) {
     const Card &b = cards[c];
     auto &q = f.compute(c);
     const size_t own = static_cast<size_t>((rows + kR - 1) / kR);
     k::socket_row_scatter(q, rows, kO, b.src + static_cast<size_t>(r0) * kO, b.mail, mail_parity, b.wire.error, b.wire.wait_cycles, b.own_src);
     for (int r = 0; dense && r < kR; ++r)
       k::pf_dense(q, static_cast<int>(own), b.ob[r], b.own_src + r * own * kO, kO, k::PfOut{b.own_part + r * own * kH, nullptr, kH});
-    k::pair_reduce_row_owner(q, (rows + kFold - 1) / kFold, kN, b.own_part, wire_of(c, rows), parity, b.got + static_cast<size_t>(r0) * kH);
+  };
+  const auto row_sum = [&](int c, int r0, int rows, int parity, bf16 *out) {
+    k::pair_reduce_row_owner(f.compute(c), (rows + kFold - 1) / kFold, kN, cards[c].own_part, wire_of(c, rows), parity, out + static_cast<size_t>(r0) * kH);
+  };
+  const auto gather = [&](int c, int r0, int rows, int mail_parity, int parity, bool dense) {
+    own_rows(c, r0, rows, mail_parity, dense);
+    row_sum(c, r0, rows, parity, cards[c].got);
   };
   const auto timeouts = [&] {
     int n = 0;
@@ -1745,24 +1752,135 @@ static void test_attn_gather(const xenithium::l0::Loader &loader) {
       if (late) return;  // the mailboxes may hold words of a call that failed
     }
 
-  // The wire alone, on the partials left above: the dense work is the same for both.
+  // pair_reduce_row_owner_mhc against pair_reduce_row_owner and one mhc_post_pre over all rows, both from res0 and mix0.
+  // Side 0 is the two launches, side 1 the fused call.
+  struct Mixer {
+    bf16 *res0, *res[2], *x[2];
+    k::MhcMix *mix0, *mix[2];
+    float *norm;
+    k::MhcWeights w;
+    k::MhcScratch sc;
+  } mixers[kC];
+  k::MhcShape shape;
+  shape.hidden = kH, shape.rows_cap = kRowsMax, shape.eps = 1e-6f, shape.norm_eps = 1e-20f, shape.lag_pre = true;
+  const size_t kResElems = kOutElems * k::kMhcStreams;
+  {
+    std::vector<bf16> h_fn(static_cast<size_t>(k::kMhcMixes) * k::kMhcStreams * kH), h_res(kResElems);
+    for (auto &v : h_fn) v = 0.03f * nd(rng);
+    std::vector<bf16> some(1000003);  // a prime: no two rows are the same
+    for (auto &v : some) v = nd(rng);
+    for (size_t i = 0; i < kResElems; ++i) h_res[i] = some[i % some.size()];
+    std::vector<float> h_base(k::kMhcMixes), h_scale{0.06f, 0.045f, 0.09f}, h_norm(kH);
+    for (auto &v : h_base) v = nd(rng);
+    for (auto &v : h_norm) v = 1.f + 0.2f * nd(rng);
+    for (int c = 0; c < kC; ++c) {
+      auto &q = f.compute(c);
+      const auto room = [&](size_t bytes) {
+        mem.push_back(f.alloc(c, bytes));
+        q.memset(mem.back(), 0, bytes).wait();
+        return mem.back();
+      };
+      const auto upload = [&](const auto &v) {
+        void *p = room(v.size() * sizeof(v[0]));
+        q.memcpy(p, v.data(), v.size() * sizeof(v[0])).wait();
+        return p;
+      };
+      Mixer &m = mixers[c];
+      m.res0 = static_cast<bf16 *>(upload(h_res));
+      m.mix0 = static_cast<k::MhcMix *>(room(kRowsMax * sizeof(k::MhcMix)));
+      for (int side = 0; side < 2; ++side) {
+        m.res[side] = static_cast<bf16 *>(room(kResElems * sizeof(bf16)));
+        m.x[side] = static_cast<bf16 *>(room(kOutElems * sizeof(bf16)));
+        m.mix[side] = static_cast<k::MhcMix *>(room(kRowsMax * sizeof(k::MhcMix)));
+      }
+      m.norm = static_cast<float *>(upload(h_norm));
+      m.w = k::MhcWeights{static_cast<const bf16 *>(upload(h_fn)), static_cast<const float *>(upload(h_base)), static_cast<const float *>(upload(h_scale))};
+      m.sc.part = static_cast<float *>(room(k::mhc_part_floats(shape) * sizeof(float)));
+      m.sc.count = static_cast<uint32_t *>(room(k::mhc_count_words(shape) * sizeof(uint32_t)));
+      k::mhc_pre(q, shape, kRowsMax, m.res0, m.w, m.sc, m.norm, m.x[0], m.mix0);
+      q.wait_and_throw();
+    }
+  }
+  const auto fused_sum = [&](int c, int r0, int rows, int parity) {
+    const Card &b = cards[c];
+    const Mixer &m = mixers[c];
+    const size_t at = static_cast<size_t>(r0) * kH;
+    k::pair_reduce_row_owner_mhc(f.compute(c), (rows + kFold - 1) / kFold, kN, b.own_part, wire_of(c, rows), parity, b.got + at, shape,
+                                 m.res[1] + at * k::kMhcStreams, m.w, m.sc, m.norm, m.x[1] + at, m.mix[1] + r0, m.mix[1] + r0);
+  };
+  const auto mix_all = [&](int c, int rows) {
+    const Mixer &m = mixers[c];
+    k::mhc_post_pre(f.compute(c), shape, rows, m.res[0], cards[c].want, m.w, m.sc, m.norm, m.x[0], m.mix[0], m.mix[0]);
+  };
+  for (const int rows : {1024, 4096, 993, 120, 1054})  // 1054: a last call of 30 rows, two of them padded to 32
+    for (const int first : {0, 1}) {
+      std::printf("[RUN] pair_reduce_row_owner_mhc, %d rows, parity %d\n", rows, first ^ 1);
+      for (int c = 0; c < kC; ++c) {
+        const Mixer &m = mixers[c];
+        for (int side = 0; side < 2; ++side) {
+          f.compute(c).memcpy(m.res[side], m.res0, kResElems * sizeof(bf16));
+          f.compute(c).memcpy(m.mix[side], m.mix0, kRowsMax * sizeof(k::MhcMix));
+          f.compute(c).memset(m.x[side], 0, kOutElems * sizeof(bf16));
+        }
+      }
+      f.drain();
+      for (int r0 = 0, n = 0; r0 < rows; r0 += n) {
+        n = std::min(rows - r0, kCap);
+        for (int c = 0; c < kC; ++c) own_rows(c, r0, n, mail_parity, true), row_sum(c, r0, n, first, cards[c].want), fused_sum(c, r0, n, first ^ 1);
+        mail_parity ^= 1;
+      }
+      for (int c = 0; c < kC; ++c) mix_all(c, rows);
+      f.drain();
+      size_t block = 0, res = 0, x = 0, mix = 0;  // cards with a difference
+      std::vector<uint8_t> a, b;
+      for (int c = 0; c < kC; ++c) {
+        const auto differs = [&](const void *p, const void *r, size_t bytes) {
+          a.resize(bytes), b.resize(bytes);
+          f.compute(c).memcpy(a.data(), p, bytes);
+          f.compute(c).memcpy(b.data(), r, bytes).wait();
+          return a != b;
+        };
+        const Mixer &m = mixers[c];
+        const size_t row_bytes = static_cast<size_t>(rows) * kH * sizeof(bf16);
+        block += differs(cards[c].want, cards[c].got, row_bytes);
+        res += differs(m.res[0], m.res[1], k::kMhcStreams * row_bytes);
+        x += differs(m.x[0], m.x[1], row_bytes);
+        mix += differs(m.mix[0], m.mix[1], static_cast<size_t>(rows) * sizeof(k::MhcMix));
+      }
+      const int late = timeouts();
+      expect(block + res + x + mix == 0 && late == 0,
+             "pair_reduce_row_owner_mhc, " + std::to_string(rows) + " rows, parity " + std::to_string(first ^ 1) +
+                 ": every bit == pair_reduce_row_owner + mhc_post_pre (cards that differ: block " + std::to_string(block) + ", res " +
+                 std::to_string(res) + ", x " + std::to_string(x) + ", mix " + std::to_string(mix) + ", timed out " + std::to_string(late) + ")");
+      if (late) return;
+    }
+
+  // The wire alone, on the partials left above: the dense work is the same for all. The last two forms add the mixer.
   for (int round = 1; round <= 2; ++round)
-    for (const bool gathered : {false, true}) {
+    for (const int form : {0, 1, 2, 3}) {
+      constexpr const char *kForms[] = {"standard pair_reduce", "scatter + pair_reduce_row_owner",
+                                        "scatter + pair_reduce_row_owner + mhc_post_pre", "scatter + pair_reduce_row_owner_mhc"};
       const auto start = std::chrono::steady_clock::now();
       {
         std::vector<std::jthread> threads;
         for (int c = 0; c < kC; ++c)
           threads.emplace_back([&, c] {
             for (int i = 0; i < kTimed; ++i) {
-              if (gathered) gather(c, 0, kCap, i & 1, i & 1, false);
-              else standard(c, 0, kCap, i & 1, false);
+              if (form == 0) {
+                standard(c, 0, kCap, i & 1, false);
+                continue;
+              }
+              own_rows(c, 0, kCap, i & 1, false);
+              if (form == 3) fused_sum(c, 0, kCap, i & 1);
+              else row_sum(c, 0, kCap, i & 1, cards[c].want);
+              if (form == 2) mix_all(c, kCap);
             }
           });
       }
       f.drain();
       const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
       std::printf("[TIME] round %d, %s, %d calls of %d rows: %.2f us per token\n", round,
-                  gathered ? "scatter + pair_reduce_row_owner" : "standard pair_reduce", kTimed, kCap, us / kTimed / kCap);
+                  kForms[form], kTimed, kCap, us / kTimed / kCap);
     }
   const int late = timeouts();
   expect(late == 0, "BF16 attention gather, timed calls: " + std::to_string(late) + " cards timed out");

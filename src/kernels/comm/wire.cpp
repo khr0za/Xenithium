@@ -4653,6 +4653,7 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
 class SocketRowSendK;
 class SocketRowTakeK;
 class RowOwnerSumK;
+class RowOwnerTakeMhcK;
 namespace {
 constexpr int kScatterWords = 128, kScatterCols = 2 * kScatterWords;
 // The slot of (the owner's row, the source's rank ^ the owner's, column) in the owner's inbox. The parity is inside the
@@ -4702,9 +4703,46 @@ sycl::event socket_row_scatter(sycl::queue &q, int rows, int width, const bf16 *
   });
 }
 
+namespace {
+int row_owner_tokens(int rows, int n, const OctDma &dma) {
+  const int most = rows * (dma.token_width ? n / dma.token_width : 1);
+  return dma.live_tokens > 0 && dma.live_tokens < most ? dma.live_tokens : most;
+}
+
+// The all-gather's take of every slice and mhc_post_pre's single pass, in one launch. The plan's rows are a multiple of 4,
+// one work-group for each 4. The last group also takes the padding rows after `tokens`: their mailbox words must go.
+sycl::event row_owner_take_mhc(sycl::queue &q, const hop3::Plan &plan, mail::QuadPeers qp, int tokens, int own,
+                               const PairWire &wire, bf16 *out, const hop3::MhcPostPreArgs &mhc, const bf16 *fn_vnni) {
+  constexpr int kBr = 4, WG = mhc_esimd::kWgPipe5120, N = mail::kMailMsgWords;
+  static_assert(kBr == kWireCardsMax);
+  const MhcShape s = mhc.shape;
+  const float *base = mhc.weights.base, *scale = mhc.weights.scale, *norm_w = mhc.norm_w;
+  bf16 *res = mhc.res, *x = mhc.x;
+  MhcMix *mix = mhc.mix;
+  const MhcMix *prev = mhc.prev;
+  uint32_t *error = wire.error;
+  const uint64_t wait_cycles = wire.wait_cycles;
+  const int first = qp.rank * own, last = first + own;  // this card's rows
+  const sycl::nd_range<2> range({static_cast<size_t>(own), static_cast<size_t>(WG)}, {1, static_cast<size_t>(WG)});
+  return q.parallel_for<RowOwnerTakeMhcK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<mhc_esimd::single_pass_slm_bytes<true, WG>()>();
+    const int r0 = static_cast<int>(it.get_group(0)) * kBr, lid = static_cast<int>(it.get_local_id(1));
+    const int live = tokens - r0 < kBr ? tokens - r0 : kBr;
+    for (int row = r0 + live; row < r0 + kBr; ++row)
+      (void)hop3::gather_take_128(plan, qp, row, lid, row >= first && row < last, wait_cycles, error, out);
+    mhc_esimd::single_pass_row_block<true, true, true, WG>(
+        s, r0, live, lid, res, fn_vnni, base, scale, norm_w, x, mix, prev,
+        [&](int /*rb*/, int row, int /*col128*/) SYCL_ESIMD_FUNCTION -> esimd::simd<bf16, N> {
+          return hop3::gather_take_128(plan, qp, row, lid, row >= first && row < last, wait_cycles, error, out);
+        });
+  });
+}
+
 // The folded shader ring (hop3::oct_intra_quad) without its hop 1: the same slices, flags, copies and all-gather, in the
-// row-owner form of the plan.
-sycl::event pair_reduce_row_owner(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
+// row-owner form of the plan. mhc: one launch after the last slice takes every slice's rows and mixes them. Each slice
+// has its own mailbox rows, and no card's sum waits for another card's take.
+sycl::event row_owner_reduce(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out,
+                             const hop3::MhcPostPreArgs *mhc, const bf16 *fn_vnni) {
   constexpr int N = mail::kMailMsgWords;
   const WireQuad &quad = wire.quad;
   const OctDma &dma = quad.dma;
@@ -4713,8 +4751,7 @@ sycl::event pair_reduce_row_owner(sycl::queue &q, int rows, int n, const float *
   if (quad.cards != kWireOctMax || !dma.on() || !wire.error || n > dma.n_max) throw std::invalid_argument("pair_reduce_row_owner: eight cards with the Hop 3 DMA wire");
   if (rows < 1 || rows > kM || width < 4 * N || width % (4 * N) || n % width) throw std::invalid_argument("pair_reduce_row_owner: rows 1..kPairRows, whole tokens of a multiple of 512 columns");
   hop3::check_dma(q, quad);
-  const int most = rows * (n / width);
-  const int tokens = dma.live_tokens > 0 && dma.live_tokens < most ? dma.live_tokens : most;
+  const int tokens = row_owner_tokens(rows, n, dma);
   const int own = (tokens + kWireCardsMax - 1) / kWireCardsMax;
   const size_t block = static_cast<size_t>(own) * width;  // one rank's rows
   const hop3::Plan plan{rows, n, dma.n_max, parity & 1, hop3::Format::bf16, width, true, own * kWireCardsMax, block};
@@ -4756,9 +4793,30 @@ sycl::event pair_reduce_row_owner(sycl::queue &q, int rows, int n, const float *
     const size_t at = static_cast<size_t>(slot) * stride;
     hop3::wait_add_rs_slice(q, plan, wire, slot, tok0, ntok, send + at, recv_own + at, out, true);
     if (s >= 1 && s + hop3::kMaxDmaSlices - 1 < nslices) submit(s + hop3::kMaxDmaSlices - 1);
-    last = hop3::gather_take_slice(q, plan, qp, tok0, ntok, wire.wait_cycles, wire.error, out);
+    if (!mhc) last = hop3::gather_take_slice(q, plan, qp, tok0, ntok, wire.wait_cycles, wire.error, out);
   }
-  return last;
+  return mhc ? row_owner_take_mhc(q, plan, qp, tokens, own, wire, out, *mhc, fn_vnni) : last;
+}
+}  // namespace
+
+sycl::event pair_reduce_row_owner(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out) {
+  return row_owner_reduce(q, rows, n, part, wire, parity, out, nullptr, nullptr);
+}
+
+sycl::event pair_reduce_row_owner_mhc(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out,
+                                      const MhcShape &s, bf16 *res, const MhcWeights &w, const MhcScratch &sc,
+                                      const float *norm_w, bf16 *x, MhcMix *mix, const MhcMix *prev) {
+  const OctDma &dma = wire.quad.dma;
+  const int tokens = row_owner_tokens(rows, n, dma);
+  const bool fuse = s.hidden == 5120 && (dma.token_width ? dma.token_width : n) == s.hidden && s.streams == kMhcStreams &&
+                    s.lag_pre && norm_w && res && x && mix && w.fn && w.base && w.scale && tokens <= s.rows_cap &&
+                    mhc_esimd::cache_enabled();
+  if (const bf16 *fn_vnni = fuse ? mhc_esimd::cached_fn_vnni(q, s.width(), w.fn) : nullptr) {
+    const hop3::MhcPostPreArgs mhc{s, res, w, sc, norm_w, x, mix, prev};
+    return row_owner_reduce(q, rows, n, part, wire, parity, out, &mhc, fn_vnni);
+  }
+  pair_reduce_row_owner(q, rows, n, part, wire, parity, out);
+  return mhc_post_pre(q, s, tokens, res, out, w, sc, norm_w, x, mix, prev).done;
 }
 
 }  // namespace xenithium::kernels
