@@ -922,9 +922,9 @@ struct Tp8Case {
   bool zipf;
 };
 // 1, 4, 8 rows per expert at R = 16, 64, 64. Then R = 48 (288 pairs) over U. U = 98 cannot take 4 or 8 rows per expert:
-// that is 392 or 784 pairs, and 64 rows have 384.
+// that is 392 or 784 pairs, and 64 rows have 384. R = 32 is a PP2 x TP4 step with three draft tokens, here on a TP8 shard.
 const Tp8Case kTp8Cases[] = {
-    {4, 15, true},   {16, 41, true},  {24, 50, true},   {48, 80, true},   {48, 98, true},  {64, 98, true},
+    {4, 15, true},   {16, 41, true},  {24, 50, true},   {32, 61, true},   {48, 80, true},   {48, 98, true},  {64, 98, true},
     {16, 96, false}, {64, 96, false}, {64, 48, false},  {48, 36, false},  {48, 64, false}, {48, 98, false}, {48, 144, false},
 };
 
@@ -1231,7 +1231,8 @@ int run_bench_decode_tp8(sycl::queue &q, bool q4, int iters) {
                 static_cast<double>(pairs) / c.uniq, ms, fixed[c.rows], (ms - fixed[c.rows]) * 1e3 / nl / pairs, gbs, 100 * gbs / kB70GBs);
     if (diff) std::printf("%zu of %zu differ, max_abs_err %.3g (%s)", diff, total, max_abs, kinds.c_str());
     else std::printf("bit-exact, max_abs_err 0");
-    std::printf(", hash %016llx\n", static_cast<unsigned long long>(hash));
+    const auto part = split(all, c.rows, 3);
+    std::printf(", hash %016llx  gate_up_ms %.2f  down_ms %.2f\n", static_cast<unsigned long long>(hash), part[1], part[2]);
   }
 
   // The formats on their own: a run's layers in turn, 40 launches, so the cost of each decoder shows.

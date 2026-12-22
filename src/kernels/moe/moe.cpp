@@ -4362,8 +4362,6 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
               }
               if constexpr (PAIRED) paired_gu_reduce<MR>(a, u, pass_mask, n - p0, lid, tg, kTab);
             } else {
-              // The first tile comes from DRAM while the items stage the codes.
-              if constexpr (sparse) iqk::iq_tile_ahead<DEC, NB>(blob, (tg * tiles_per_task * kDnItems + lid) * 16, a.row_bytes, a.packed);
               if constexpr (FUSE_SWIGLU) {
                 // Ranked steps have no launch that publishes K32 records.
                 down_swiglu_quant_prologue<DEC::kIL, NB, MR, kSlmCodes, kSlmScales, (direct && sparse) || PAIRED>(
@@ -4374,9 +4372,6 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
               for (int tw = 0; tw < tiles_per_task; ++tw) {
                 const int tile = (wg_tile0 + tw) * kDnItems + lid;
                 const auto wp = iqk::iq_tile<DEC>(blob, tile * 16, a.row_bytes, 0, a.packed);
-                if constexpr (sparse) {
-                  if (tw + 1 < tiles_per_task) iqk::iq_tile_ahead<DEC, NB>(blob, (tile + kDnItems) * 16, a.row_bytes, a.packed);
-                }
                 simd<float, MR * 16> sums;
                 if constexpr (sparse && MR <= 2) {
                   // Eight columns per decode instead of four (TP8) or
@@ -4386,7 +4381,6 @@ sycl::event wide_iq_grouped(sycl::queue &q, const WideArgs &a, int columns, cons
                     auto half = wp;
                     if (half.packed) half.row += sub * 8;
                     else half.p += sub * 8 * a.row_bytes;
-                    iqk::iq_tile_prefetch<DEC, NB, 8>(half, iqk::iq_tile_panel<DEC>(half, a.row_bytes, 0), a.row_bytes);
                     auto compute = [&]() SYCL_ESIMD_FUNCTION {
                       // Native IQ3_XXS loads each 98-byte block once, including its scale.
                       // Only compact weights need the live K32 gathers.
