@@ -37,8 +37,6 @@ class SmallIqDownK;
 template <typename DEC, int NB, bool GU>
 class PairedIqK;
 
-class MoeQuadSingleFp32K;
-
 // Decode uses 32 groups of 160 columns for mHC at H=5120. Wire AG
 // uses 40 stripes of 128 columns. Keep the original mHC reduction tree.
 namespace moe_mhc {
@@ -419,49 +417,27 @@ decltype(pair_reduce_mhc_post_pre) moe_reduce_mhc_post_pre;
 sycl::event moe_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity,
                                     moe_bf16 *out, const MhcShape &s, moe_bf16 *res, const MhcWeights &w,
                                     const MhcScratch &sc, const float *norm_w, moe_bf16 *x, MhcMix *mix, const MhcMix *prev) {
-  namespace esimd = sycl::ext::intel::esimd;
-  const bool oct = moe_mhc::striped_oct(wire.quad, rows, n);
-  const bool quad = wire.quad.cards == kWireCardsMax && n == 5120 && rows >= 1 && rows <= moe_mhc::kDecodeRows;
-  if (!oct && !quad)
+  // TP4: the attention sum's kernels, on the MoE inboxes. They take 32 us at 4 rows, the fused kernel below took 111 us.
+  if (!moe_mhc::striped_oct(wire.quad, rows, n))
     return pair_reduce_mhc_post_pre(q, rows, n, part, wire, parity, out, s, res, w, sc, norm_w, x, mix, prev);
   const auto plan = moe_mhc::decode_plan(rows, n, parity);
   const auto &d = wire.quad.dma;
-  if (!wire.inbox || !wire.error || !wire.quad.complete() || (!oct && !part) || !out || !sc.part || !sc.count ||
-      !res || !x || !mix || !norm_w ||
+  if (!wire.inbox || !wire.error || !wire.quad.complete() || !out || !sc.part || !sc.count || !res || !x || !mix || !norm_w ||
       !w.fn || !w.base || !w.scale || s.hidden != n || !s.lag_pre || s.rows_cap < rows || s.streams != kMhcStreams)
     throw std::invalid_argument("moe_reduce_mhc_post_pre: invalid deferred projection");
-  float *send = oct ? plan.send(d.buf[wire.quad.card], d.hold) : nullptr;
-  const float *input = oct ? send : part;
-  const bool i8_ok = !oct || plan.format != hop3::Format::i8 || rows <= moe_mhc::kI8FusedRows;
-  const bool can_fuse = i8_ok && s.rows_cap >= 4 && mhc_esimd::cache_enabled() && mhc_esimd::has_32_xe_cores(q);
+  float *send = plan.send(d.buf[wire.quad.card], d.hold);
+  const bool i8 = plan.format == hop3::Format::i8;
+  const bool can_fuse = (!i8 || rows <= moe_mhc::kI8FusedRows) && s.rows_cap >= 4 && mhc_esimd::cache_enabled() &&
+                        mhc_esimd::has_32_xe_cores(q);
   const auto *fn = can_fuse ? mhc_esimd::cached_fn_vnni(q, s.width(), w.fn) : nullptr;
-  const bool b16 = rows >= 2 && hop3::policy().quad_bf16(n);
   hop3::ce_clean_dirty_inbox(q, wire.quad, pair_wire_words(n, wire.quad.cards), wire.wait_cycles, wire.error);
   if (!fn) {
-    if (oct) hop3::copy_add(q, plan, wire, send, out);
-    else if (rows == 1) {
-      const auto qp = mail::quad_peers(wire.quad);
-      const auto wait = wire.wait_cycles;
-      auto *err = wire.error;
-      q.parallel_for<MoeQuadSingleFp32K>(sycl::nd_range<1>(80, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const int c = static_cast<int>(it.get_global_id(0)) * 64;
-        const auto v = esimd::block_load<float, 64>(input + c);
-        const esimd::simd<moe_bf16, 64> y = mail::quad_sum<64>(v, qp, pair_slot_at(plan.parity, 0, 5120, c), pair_hop_words(5120),
-                                                              kMoeMailEmpty, wait, err);
-        y.copy_to(out + c);
-      });
-    } else pair_reduce(q, rows, n, input, &wire, parity, out);
+    hop3::copy_add(q, plan, wire, send, out);
     return mhc_post_pre(q, s, rows, res, out, w, sc, norm_w, x, mix, prev).done;
   }
-  // From 12 rows the TP4 sum takes the attention sum's copy path. The MoE inboxes have their own receive buffers there.
-  if (quad && rows >= hop3::kQuadCeMinRows && quad_ce_ready(q, wire.quad))
-    return pair_reduce_mhc_post_pre(q, rows, n, part, wire, parity, out, s, res, w, sc, norm_w, x, mix, prev);
   const hop3::MhcPostPreArgs a{s, res, w, sc, norm_w, x, mix, prev};
-  if (oct)
-    return plan.format == hop3::Format::i8 ? moe_mhc::finish<true, true>(q, plan, wire, input, out, a, fn)
-                                          : moe_mhc::finish<true, false>(q, plan, wire, input, out, a, fn);
-  return b16 ? moe_mhc::finish<false, true>(q, plan, wire, input, out, a, fn)
-             : moe_mhc::finish<false, false>(q, plan, wire, input, out, a, fn);
+  return i8 ? moe_mhc::finish<true, true>(q, plan, wire, send, out, a, fn)
+            : moe_mhc::finish<true, false>(q, plan, wire, send, out, a, fn);
 }
 
 namespace {

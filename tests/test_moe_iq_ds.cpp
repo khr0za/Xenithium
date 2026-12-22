@@ -1297,10 +1297,11 @@ int run_bench_decode_tp(sycl::queue &q, int cards, bool q4, int iters) {
 
 // The TP4 decode sums as a step runs them: 40 back to back in a recorded graph per card, the parity alternating. The hot
 // inbox set is prewarmed and takes the copy path. The cold set is not, so its sums take the mailbox kernels. Every sum has
-// the same partials, so each block must be the host's bf16((p0 + p1) + (p2 + p3)) on every card.
+// the same partials, so each block must be the host's bf16((p0 + p1) + (p2 + p3)) on every card. The MoE sum must take
+// the attention sum's time. Its old fused kernel took 111, 188, 249 and 303 us at 4, 16, 24 and 32 rows (Wave 8).
 int run_tp4_sum_time(const xenithium::l0::Loader &loader) {
   namespace sx = sycl::ext::oneapi::experimental;
-  constexpr int kC = 4, kCap = 64, kSums = 40, kReplays = 5, kRounds = 7, kMoeSums = 18;
+  constexpr int kC = 4, kCap = 64, kSums = 40, kReplays = 5, kRounds = 7;
   constexpr size_t kElems = static_cast<size_t>(kCap) * H;
   if (loader.size() < kC) {
     std::printf("[SKIP] --tp4-sum-time: %zu card(s) visible\n", loader.size());
@@ -1383,8 +1384,8 @@ int run_tp4_sum_time(const xenithium::l0::Loader &loader) {
   if (!ready) return 1;
 
   constexpr const char *kArms[] = {"mHC alone",
-                                   "copy path, sum and mHC (attention, and MoE from 12 rows)",
-                                   "MoE mailbox kernel, sum and mHC (MoE before)",
+                                   "attention sum and mHC (copy path from 12 rows)",
+                                   "MoE sum and mHC (copy path from 12 rows)",
                                    "attention mailbox kernel, sum and mHC",
                                    "copy path, sum alone",
                                    "mailbox kernels, sum alone"};
@@ -1395,10 +1396,10 @@ int run_tp4_sum_time(const xenithium::l0::Loader &loader) {
     if (arm == 0) k::mhc_post_pre(q, s, rows, b.res, b.out, b.weights, b.scratch, b.norm, b.x, b.mix, b.mix);
     else if (arm >= 4) k::pair_reduce(q, rows, H, b.part, arm == 4 ? &b.hot : &b.cold, parity, b.out);
     else
-      (arm == 2 ? k::moe_reduce_mhc_post_pre : k::pair_reduce_mhc_post_pre)(q, rows, H, b.part, arm == 1 ? b.hot : b.cold, parity, b.out, s, b.res, b.weights,
+      (arm == 2 ? k::moe_reduce_mhc_post_pre : k::pair_reduce_mhc_post_pre)(q, rows, H, b.part, arm == 3 ? b.cold : b.hot, parity, b.out, s, b.res, b.weights,
                                                                            b.scratch, b.norm, b.x, b.mix, b.mix);
   };
-  for (const int rows : {4, 16, 24, 32}) {
+  for (const int rows : {1, 4, 8, 11, 16, 24, 32}) {
     double best[kArmCount]{};
     for (int arm = 0; arm < kArmCount; ++arm) {
       std::printf("[RUN] rows %d, %s\n", rows, kArms[arm]);
@@ -1444,9 +1445,7 @@ int run_tp4_sum_time(const xenithium::l0::Loader &loader) {
       if (timeouts) return 1;  // the inboxes are not empty any more
       std::printf("[TIME] rows %d, %s: median %.1f us, best %.1f us per call\n", rows, kArms[arm], best[arm], us.front());
     }
-    if (rows >= 12)
-      std::printf("[TIME] rows %d, MoE mailbox kernel less the copy path: %.1f us per call, %.2f ms per stage of %d deferred sums\n", rows, best[2] - best[1],
-                  (best[2] - best[1]) * kMoeSums / 1000.0, kMoeSums);
+    std::printf("[TIME] rows %d, MoE sum less the attention sum: %.1f us per call\n", rows, best[2] - best[1]);
   }
   for (void *p : mem) f.release(p);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
