@@ -3401,6 +3401,7 @@ struct Server::Impl final : core::EventSink {
     if (ch.parser) {
       if (g.tool_parse_log) ch.raw += out_text;
       ch.parser->feed(out_text, deltas);
+      if (finishing && !stopped && ev.finish == core::Finish::length) ch.parser->cut();
       if (finishing) ch.parser->finish(deltas);
     }
     if (g.forced) {  // the content is the call(s): collected, never sent as content

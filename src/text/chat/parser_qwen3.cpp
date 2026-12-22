@@ -29,17 +29,21 @@ class Qwen3Parser final : public text::OutputParser {
     else pass2_text(text);  // thinking off: the reasoning pass returns the text untouched
   }
 
+  void cut() override { cut_ = true; }
+
   void finish(std::vector<text::Delta> &out) override {
     out_ = &out;
     if (thinking_) lex1_.finish([&](Lit k, std::string_view t) { pass1(k, t); });
     if (probing_) end_probe();
-    if (draft_state_ == kUndecided) end_draft();
+    if (draft_state_ == kUndecided || (draft_state_ == kCall && cut_)) end_draft();  // cut: the reasoning was still going
     else if (draft_state_ == kCall) {  // no </think> came: the call was meant
       draft_state_ = kNoDraft;
       s1_ = kAfter;
       pass2_text(draft_);
     }
     lex2_.finish([&](Lit k, std::string_view t) { pass2(k, t); });
+    if (cut_ && depth_ > 0) mask_quote();
+    while (!cut_ && logging_) read_unquoted();
     flush_hold();
     if (s2_ != kContent) end_call();  // a call cut off by the end of generation still counts
     if (!tool_seen_) {
@@ -148,7 +152,7 @@ class Qwen3Parser final : public text::OutputParser {
   // that a preamble closed by </tool_call> with no <function= is read as a Hermes-style JSON
   // call ({"name": ..., "arguments": ...}); inside the arguments everything but </function> is
   // argument text, and a </tool_call> outside any <parameter=> also closes the call (Qwen4: a </parameter> inside a line
-  // is the value's text, as in qwen4_args).
+  // is the value's text, as in qwen4_args). A value may quote a whole call: see quote.
   void pass2(Lit k, std::string_view t) {
     if (k == kSpecial) return;
     switch (s2_) {
@@ -199,6 +203,7 @@ class Qwen3Parser final : public text::OutputParser {
         else name_ += t;
         return;
       case kArgs:
+        if (quote(k, t)) return;
         if (k == kFuncEnd) return end_call(), void(s2_ = kBetween);
         if (k == kToolEnd && !in_param_) return end_call(), void(s2_ = kContent), void(line_start_ = false);
         if (k == kParamStart) in_param_ = true;
@@ -213,7 +218,65 @@ class Qwen3Parser final : public text::OutputParser {
     }
   }
 
+  // A call quoted in an argument (a file about this format): from "<tool_call>" and "<function" to
+  // "</function>" and "</tool_call>".
+  // The format has no escape for its tags, so they are paired: inside a quote nothing ends the argument. The quote is
+  // kept with its '<' masked, which the argument readers do not take for markup. A quote that is never closed takes the
+  // call's own end for its close and leaves the call open: finish then reads the text again without quotes. True: `t` is
+  // dealt with.
+  bool quote(Lit k, std::string_view t) {
+    if (logging_) log_.emplace_back(k, t);
+    if (quotes_off_ || (depth_ == 0 && !in_param_)) return false;
+    bool opened = false;
+    if (k == kToolStart) {
+      watching_ = true;
+      near_.clear();
+      if (depth_ == 0) quote_at_ = args_.size();
+    } else if (watching_) {
+      constexpr std::string_view kFunction = "<function";
+      near_ += t;
+      const std::string_view body = std::string_view(near_).substr(skip_space(near_, 0));
+      opened = starts_with(body, kFunction);
+      watching_ = !opened && (body.empty() || starts_with(kFunction, body));
+    }
+    if (opened && depth_++ == 0 && !logging_) {
+      logging_ = true;
+      log_.assign(1, {k, std::string(t)});
+      before_quote_ = args_;
+    }
+    if (depth_ == 0) return false;
+    args_ += t;
+    if (k == kToolEnd && function_ended_ && --depth_ == 0) mask_quote();
+    function_ended_ = k == kFuncEnd || (function_ended_ && k == kText && all_space(t));
+    return true;
+  }
+  void mask_quote() {
+    std::string q;
+    for (const char c : std::string_view(args_).substr(quote_at_)) c == '<' ? q += kMasked : q += c;
+    args_.replace(quote_at_, npos, q);
+    masked_ = true;
+  }
+  static void unmask(Value &v) {
+    for (size_t i = v.str.find(kMasked); i != npos; i = v.str.find(kMasked, i + 1)) v.str.replace(i, kMasked.size(), "<");
+    for (auto &x : v.arr) unmask(x);
+    for (auto &kv : v.obj) unmask(kv.second);
+  }
+  void read_unquoted() {
+    std::vector<std::pair<Lit, std::string>> log;
+    log.swap(log_);
+    args_.swap(before_quote_);
+    reset_quotes();
+    in_param_ = quotes_off_ = true;
+    for (const auto &[k, t] : log) pass2(k, t);
+  }
+  void reset_quotes() {
+    log_.clear();
+    logging_ = quotes_off_ = watching_ = masked_ = function_ended_ = false;
+    depth_ = 0;
+  }
+
   void begin_call(S2 next) {
+    reset_quotes();
     tool_seen_ = open_ = true;
     in_param_ = false;
     name_.clear();
@@ -287,6 +350,7 @@ class Qwen3Parser final : public text::OutputParser {
   // A call is complete: it is a tool call when its name is non-empty after strip; it is emitted
   // whole, since nothing about it changes later.
   void end_call() {
+    logging_ = false;
     if (!open_) return;
     if (raw_) {  // tool_choice "none": the call's markup is dropped, nothing is returned
       open_ = false;
@@ -309,6 +373,7 @@ class Qwen3Parser final : public text::OutputParser {
       args = all_space(args_) ? Value::object() : convert_args(args_);
       fix_arg_types(args, schemas_, name);
     }
+    if (masked_) unmask(args);
     std::string args_text = json::dump(args, json::Style::python);
     called_ = true;
     if (!tools_) return;  // a request without tools: the call is parsed (it shapes the content) but not returned
@@ -384,6 +449,14 @@ class Qwen3Parser final : public text::OutputParser {
   std::string hold_;  // content held while it may be a prefix-less call's `=NAME>` line
   bool gt_ = false, line_start_ = true, in_param_ = false, probing_ = false;  // probing_: pass 1 holds `<function=NAME` in probe_
   bool open_ = false, tool_seen_ = false, named_ = false, called_ = false, emitted_ = false;
+  static constexpr std::string_view kMasked = "\xEF\xB7\x90";  // U+FDD0, not a character: no text holds it
+  std::vector<std::pair<Lit, std::string>> log_;  // logging_: what came since the argument's first quote opened
+  std::string near_;  // watching_: the text since a <tool_call> in an argument
+  std::string before_quote_;  // logging_: args_ then
+  size_t quote_at_ = 0;  // in args_
+  int depth_ = 0;  // quotes open
+  bool logging_ = false, watching_ = false, masked_ = false, quotes_off_ = false, cut_ = false;
+  bool function_ended_ = false;  // in a quote: only space since a </function>
   Draft draft_state_ = kNoDraft;
   bool draft_param_ = false;  // inside one of the held call's parameters
   std::string held_, after_, probe_, draft_;

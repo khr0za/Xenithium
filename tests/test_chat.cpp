@@ -528,6 +528,33 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
                 std::string(format) + " parser, in the reasoning: " + c.what + " (pieces of " + std::to_string(step) + "): " + std::to_string(parser->tool_calls()) + " calls [" + reasoning + "] [" + content + "]");
         }
   }
+  {  // an argument that quotes whole calls, laid out as the format writes them; a reply cut at its limit
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}}}])", tools);
+    auto call = [](const std::string &a) { return "<tool_call>\n<function=w>\n<parameter=a>\n" + a + "\n</parameter>\n</function>\n</tool_call>"; };
+    const std::string plain = call("1"), odd = "<tool_call>\n<function name=\"N\">\n<parameter name=\"P\">\n</parameter>\n</function>\n</tool_call>";
+    const std::string text = "Use `<tool_call>`:\n```\n" + plain + "\n```\nor\n" + odd + "\nand " + plain + ". End `</tool_call>`.", deep = "x\n" + call("y\n" + plain + "\nz") + "\nw",
+                      open = "Starts with\n<tool_call>\n<function=NAME>\nand so on.";
+    struct Case { const char *what; std::string reply; bool cut; std::vector<std::string> a; };
+    const Case cases[] = {{"quotes", call(text), false, {text}}, {"quotes, then a second call", call(text) + "\n" + plain, false, {text, "1"}}, {"a quote in a quote", call(deep), false, {deep}},
+                          {"a quote left open", call(open), false, {open}}, {"a quote left open, then a second call", call(open) + "\n" + call(text), false, {open, text}},
+                          {"two plain calls", plain + "\n" + plain, false, {"1", "1"}}, {"cut in a draft", "Try\n" + plain + "\nor maybe", true, {}}};
+    for (const char *format : {"qwen4", "qwen38"})
+      for (const Case &c : cases)
+        for (const size_t step : {size_t{1}, size_t{9}, c.reply.size()}) {
+          auto parser = text::open_chat_format(format)->parser(c.cut, &tools);  // the cut one is in its reasoning
+          std::vector<text::Delta> d;
+          for (size_t i = 0; i < c.reply.size(); i += step) parser->feed(std::string_view(c.reply).substr(i, step), d);
+          if (c.cut) parser->cut();
+          parser->finish(d);
+          std::vector<std::string> got;
+          for (const auto &x : d)
+            if (json::Value v; x.kind == text::Delta::tool_args && json::parse(x.text, v)) got.push_back(v.get_string("a") ? *v.get_string("a") : "?");
+          std::string all;
+          for (const auto &g : got) all += "[" + g + "]";
+          check(got == c.a && parser->tool_calls() == static_cast<int>(c.a.size()), std::string(format) + " parser: " + c.what + " (pieces of " + std::to_string(step) + "): " + all);
+        }
+  }
   check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
   {
     const char *tmp = std::getenv("TMPDIR");

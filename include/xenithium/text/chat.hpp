@@ -67,6 +67,7 @@ class OutputParser {
   virtual ~OutputParser() = default;
   virtual void feed(std::string_view text, std::vector<Delta> &out) = 0;
   virtual void finish(std::vector<Delta> &out) = 0;  // end of generation: release everything held back
+  virtual void cut() {}  // before finish: the reply stopped at its token limit, not at an end the model chose
   virtual int tool_calls() const = 0;  // tool calls emitted so far
   // Tool-call markup was seen (a call, possibly dropped: no tools, a malformed call); a
   // non-streaming result strips the content then (finish_content).
