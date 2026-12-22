@@ -48,6 +48,9 @@ using bf16 = moe_bf16;
 // Keep the producer, consumer and SLM snapshot on the same wire limit. This file is valid for a limit of 32 or 64 rows.
 inline constexpr int kDecodeRows = hop3::kWideRsMaxTokens;
 static_assert(kDecodeRows <= kStepRows64 && kDecodeRows <= kPairRows);
+// The same limit as hop3::kI8FusedMaxTokens (v6-pass21-wire-rocket): xenithium-test-wire lost the cards at 9 rows with
+// the fused INT8 kernels. Above it, the scatter and the consumer use the separate INT8 launches.
+inline constexpr int kI8FusedRows = 8;
 
 inline hop3::Plan decode_plan(int rows, int n, int parity) {
   return {rows, n, n, parity & 1, hop3::policy().format(rows), n, true, rows};
@@ -80,7 +83,7 @@ sycl::event scatter(sycl::queue &q, const PairWire &pw, const hop3::Plan &p, Inp
   if (p.format != hop3::Format::i8)
     return q.parallel_for(grid, hop3::OctReduceScatterK<M, true, B16, Input>{
         p, qp, slot, stripes, p.n, zero, pw.wait_cycles, pw.error, send, d.sent, nullptr, input});
-  if (p.wide_rs_i8() && hop3::wide_rs_i8_enabled(q))
+  if (p.wide_rs_i8() && p.rows <= kI8FusedRows && hop3::wide_rs_i8_enabled(q))
     return q.parallel_for(grid, hop3::OctReduceScatterI8WideK<M, B16, Input>{
         qp, slot, stripes, p.n, p.rows, zero, pw.wait_cycles, pw.error, send, p.scales(send), p.scratch(d.buf[quad.card]), d.sent, input});
   return q.parallel_for(sycl::nd_range<2>({tokens, stripes}, {1, stripes}), hop3::OctReduceScatterI8K<M, B16, Input>{
@@ -429,7 +432,8 @@ sycl::event moe_reduce_mhc_post_pre(sycl::queue &q, int rows, int n, const float
     throw std::invalid_argument("moe_reduce_mhc_post_pre: invalid deferred projection");
   float *send = oct ? plan.send(d.buf[wire.quad.card], d.hold) : nullptr;
   const float *input = oct ? send : part;
-  const bool can_fuse = s.rows_cap >= 4 && mhc_esimd::cache_enabled() && mhc_esimd::has_32_xe_cores(q);
+  const bool i8_ok = !oct || plan.format != hop3::Format::i8 || rows <= moe_mhc::kI8FusedRows;
+  const bool can_fuse = i8_ok && s.rows_cap >= 4 && mhc_esimd::cache_enabled() && mhc_esimd::has_32_xe_cores(q);
   const auto *fn = can_fuse ? mhc_esimd::cached_fn_vnni(q, s.width(), w.fn) : nullptr;
   const bool b16 = rows >= 2 && hop3::policy().quad_bf16(n);
   hop3::ce_clean_dirty_inbox(q, wire.quad, pair_wire_words(n, wire.quad.cards), wire.wait_cycles, wire.error);
