@@ -308,6 +308,30 @@ void prompt_groups(d::Config cfg) {
   }
 }
 
+// Several prompts through one pipeline: every chunk is sent and consumed once and in order, a prompt ends with last, and
+// each consumer reads the chunk that was sent for it while the next one is sent.
+void many_prompts() {
+  const std::vector<int> lengths{217, 1, 256, 600, 217};
+  std::vector<std::array<int, 3>> want, sent, got;  // {prompt, begin, rows}
+  for (int p = 0; p < static_cast<int>(lengths.size()); ++p)
+    for (int b = 0; b < lengths[p]; b += 256) want.push_back({p, b, std::min(256, lengths[p] - b)});
+  std::array<int, 3> current{}, next{};
+  bool ok = true;
+  pp::prompts_pipeline(
+      lengths, 256,
+      [&](size_t p, pp::Chunk b) {
+        next = {static_cast<int>(p), b.begin, b.rows};
+        sent.push_back(next);
+      },
+      [&] { std::swap(current, next); },
+      [&](size_t p, pp::Chunk b, bool last) {
+        got.push_back({static_cast<int>(p), b.begin, b.rows});
+        ok &= current == got.back() && last == (b.begin + b.rows == lengths[p]);
+      });
+  check(ok && sent == want && got == want, "prompts pipeline order");
+  std::printf("Prompts pipeline: %zu chunks of %zu prompts in order\n", want.size(), lengths.size());
+}
+
 void schedule() {
   using Key = d::StepGraphKey;
   int64_t pos[16];
@@ -2231,6 +2255,40 @@ void p18a_spec_pp2_multi_root_forest() {
   }
   std::puts("P18-A SpecPP2-B1 multi-root forest, CSA per-row prefix_end, and continuous hit/miss parity PASS");
 }
+
+// UD-IQ3_XXS, 16 slots x 8192, DSpark, --reserve 0.8: the server of the live PP2 runs.
+void split_plan(const d::Config &cfg) {
+  std::vector<d::LayerTypes> types(40);
+  for (int l = 0; l < 40; ++l)
+    types[l] = {l < 3 ? "iq2_xxs" : l < 5 ? "iq2_xs" : l < 10 || (l >= 15 && l < 20) ? "iq2_s"
+                : l < 25 || (l >= 35 && l < 39) ? "iq3_xxs" : "q3_k",
+                l < 15 || (l >= 20 && l < 35) ? "mxfp4" : "q3_k"};
+  constexpr double GiB = 1073741824.0;
+  pp::SplitInput in;
+  d::card_dense_bytes_by_layer(cfg, 4, 1, true, in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
+  in.dspark_embed_bytes = 0;
+  in.layer_experts = d::card_expert_bytes_by_layer(cfg, types, 4, true, true);
+  in.dspark_runtime_bytes = pp::dspark_tp4_vram_bytes(16, true, cfg.vocab);
+  in.stage1_extra_bytes = 64ull * (cfg.vocab / 4) * 4;
+  in.slots = 16;
+  in.context = 8192;
+  in.stage0_vram_budget = static_cast<uint64_t>((31.50 - 0.8) * GiB);
+  in.stage1_vram_budget = static_cast<uint64_t>((31.44 - 0.8) * GiB);
+  const auto any = pp::plan_balanced_split(cfg, in);
+  std::printf("split plan: %d, stage 0 %.2f GiB, stage 1 %.2f GiB\n", any.split_layer, any.stage0.total_bytes / GiB,
+              any.stage1.total_bytes / GiB);
+  check(pp::evaluate_stage(cfg, in, 1, 20).overflow_bytes > 0, "split 20 must overflow stage 1");
+  check(any.split_layer == 21 && !any.stage0.overflow_bytes && !any.stage1.overflow_bytes,
+        "the first split that fits both stages is 21");
+  check(any.cross.kv_sources == std::vector<int>{20} && any.cross.sel_sources == std::vector<int>{20} && any.cross.cand_src == 20,
+        "split 21 crosses the same CSA sources as split 22");
+  in.even_only = true;
+  check(pp::plan_balanced_split(cfg, in).split_layer == 22, "a one-slot server keeps an even split");
+  in.even_only = false;
+  in.stage1_vram_budget = any.stage1.total_bytes - 1;
+  const auto less = pp::plan_balanced_split(cfg, in);
+  check(less.split_layer == 22 && !less.stage1.overflow_bytes, "split 22 when 21 does not fit stage 1");
+}
 }  // namespace
 
 int main() {
@@ -2267,7 +2325,9 @@ int main() {
     parity_split(cfg, sp, 1, 6);
     parity_split(cfg, sp, 4, 3);
   }
+  split_plan(cfg);
   prompt_groups(cfg);
+  many_prompts();
   schedule();
   prefix_logits();
   for (int n : {2, 3, 4, 8, 16}) dual_draft(n);

@@ -183,8 +183,8 @@ pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, con
       options.slots > 1 ? static_cast<uint64_t>(kernels::kStepRows64) * static_cast<uint64_t>(cfg.vocab / pp2::ranks) * sizeof(float) : 0;
   in.slots = options.slots;
   in.context = options.context;
-  // StepGraph replay assumes an even number of layers per stage (unchanged wire parity per step).
-  in.even_only = options.step_graphs;
+  // Step graphs replay at odd layer counts too. A one-slot server keeps the even splits it was measured with.
+  in.even_only = options.step_graphs && options.slots == 1;
 
   uint64_t s0_free = 0, s1_free = 0;
   bool vram_ok = options.hot_bytes_per_card < 0;
@@ -240,13 +240,8 @@ struct PageSpan {
   int run = 0;
 };
 
-int32_t read_device_page(Fabric &fab, const int32_t *pages, int idx) {
-  int32_t pp = 0;
-  fab.compute(0).memcpy(&pp, pages + idx, sizeof(int32_t)).wait_and_throw();
-  return pp;
-}
-
-void resolve_page_ids(Fabric &fab, const kernels::CsaKv &kv, bool has_prefix, CsaKvTierRuntime *tier,
+// row: the slot's row of the host page table (Model::prefix_page_row). nullptr = the fixed layout.
+void resolve_page_ids(const kernels::CsaKv &kv, const int32_t *row, CsaKvTierRuntime *tier,
                       int layer, int slot, int lp, int32_t &lat_pp, int32_t &ik_pp) {
   if (tier && tier->enabled()) {
     if (const auto *tsrc = tier->tier().find_source(layer)) {
@@ -256,8 +251,7 @@ void resolve_page_ids(Fabric &fab, const kernels::CsaKv &kv, bool has_prefix, Cs
     }
   }
   const int sp = kv.slot_pages > 0 ? kv.slot_pages : (kv.max_rows / kernels::kCsaPage);
-  const int idx = slot * sp + lp;
-  const int32_t pp = has_prefix ? read_device_page(fab, kv.pages, idx) : static_cast<int32_t>(idx);
+  const int32_t pp = row ? row[lp] : static_cast<int32_t>(slot * sp + lp);
   lat_pp = pp;
   ik_pp = pp;
 }
@@ -276,8 +270,8 @@ struct PageTableSnapshot {
   };
   std::vector<Entry> entries;
 
-  void add_range(Fabric &src_fab, const kernels::CsaKv &src_kv0, bool src_prefix, CsaKvTierRuntime *src_tier,
-                 Fabric &dst_fab, const kernels::CsaKv &dst_kv0, bool dst_prefix, CsaKvTierRuntime *dst_tier,
+  void add_range(const kernels::CsaKv &src_kv0, const int32_t *src_row, CsaKvTierRuntime *src_tier,
+                 const kernels::CsaKv &dst_kv0, const int32_t *dst_row, CsaKvTierRuntime *dst_tier,
                  int layer, int slot, int64_t pos0, int count) {
     if (count <= 0) return;
     const int lp0 = static_cast<int>(pos0 / kernels::kCsaPage);
@@ -285,8 +279,8 @@ struct PageTableSnapshot {
     for (int lp = lp0; lp <= lp1; ++lp) {
       if (find(layer, slot, lp)) continue;
       Entry e{layer, slot, lp, -1, -1, -1, -1};
-      resolve_page_ids(src_fab, src_kv0, src_prefix, src_tier, layer, slot, lp, e.src_lat_pp, e.src_ik_pp);
-      resolve_page_ids(dst_fab, dst_kv0, dst_prefix, dst_tier, layer, slot, lp, e.dst_lat_pp, e.dst_ik_pp);
+      resolve_page_ids(src_kv0, src_row, src_tier, layer, slot, lp, e.src_lat_pp, e.src_ik_pp);
+      resolve_page_ids(dst_kv0, dst_row, dst_tier, layer, slot, lp, e.dst_lat_pp, e.dst_ik_pp);
       entries.push_back(e);
     }
   }
@@ -389,6 +383,12 @@ BatchWindow build_carry_window(const pp2::Carry &carry) {
   out.pos_need = std::max<int64_t>(pos_need, out.bucket_rows);
   return out;
 }
+
+// The rows of one chunk of a prompt of n tokens (pipeline_groups). cold: an expert of a stage is on the CPU pool.
+int prompt_chunk_rows(int n, int group_rows, int step_cap, bool cold) {
+  return cold ? pp2_cold_prompt_microbatch(n, group_rows, step_cap) : pp2_prompt_microbatch(n, group_rows, step_cap);
+}
+
 }  // namespace
 
 struct pp2::Handoff::Link {
@@ -820,10 +820,36 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
         cmd->stage0_ms = pp_->handoff[0].link->tp_stage.ms;
         cmd->split = pp_->handoff[0].split_layer();
       }
+      // Not with the KV tier: both stages would prepare its writes at the same time, for two slots.
+      const auto tiered = [](const Model &m) { return m.kv_tier_ && m.kv_tier_->enabled(); };
+      if (pp_ && group_rows_ && pp_->encoder.group_rows_ && opt_.dump_dir.empty() && !tiered(*this) && !tiered(pp_->encoder))
+        cmd->prompt_rows = prompt_chunk_rows(1, std::min(group_rows_, pp_->encoder.group_rows_), step_cap_,
+                                             cpu_on_ || pp_->encoder.cpu_on_);
       return;
     }
     if (!pp_) throw std::logic_error("deepseek41 PP2 2-phase command on non-PP2 model");
     auto &input = pp_->encoder;
+    if (cmd->op == pp2::TwoPhaseOp::PromptMany) {
+      const int chunk = prompt_chunk_rows(1, std::min(group_rows_, input.group_rows_), step_cap_, cpu_on_ || input.cpu_on_);
+      uint32_t seen = 0;
+      for (const auto &p : cmd->prompts) {
+        if (p.slot < 0 || p.slot >= slots_ || (seen >> p.slot & 1u) || !p.tokens || p.n < 1 || p.n > chunk ||
+            pos_[p.slot] + p.n > cap_ || input.pos_[p.slot] != pos_[p.slot])
+          throw std::invalid_argument("deepseek41 PP2 prompts: invalid slot, length or position");
+        seen |= 1u << p.slot;
+      }
+      if (cmd->prompts.empty()) return;
+      // As in prompt(). Its PromptScope is not needed: run_group finds the same end for a prompt of one chunk.
+      in_prompt_ = true;
+      struct InPrompt {
+        bool &on;
+        ~InPrompt() { on = false; }
+      } in_prompt{in_prompt_};
+      if (experts_) experts_->scan(true);
+      pp2::two_phase_cmd_slot() = cmd;  // pipeline_groups takes the prompts from it
+      pipeline_groups(nullptr, 0, false, {}, 0);
+      return;
+    }
     auto &link = *pp_->handoff[0].link;
     const bool has_cross = !link.cross.empty();
     const std::array<uint32_t *, pp2::ranks> err_words = [&]() {
@@ -944,8 +970,8 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
           if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
             throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
           for (int s : st.slots) {
-            st.kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                                  fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, s, input.pos_[s], st.seg_rows);
+            st.kv_pages.add_range(src_kv0, input.prefix_page_row(l, s), input.kv_tier_.get(),
+                                  dst_kv0, prefix_page_row(l, s), kv_tier_.get(), l, s, input.pos_[s], st.seg_rows);
           }
         }
       }
@@ -1016,8 +1042,15 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
   if (pp_ && pp_->continuous) pp_->preview = {depth, cutoff, std::move(lengths), width};
 }
 
+// One prompt, or the prompts of a TwoPhaseOp::PromptMany command (the arguments are not used then). Each prompt runs the
+// same run_group calls on both stages in either case. Only what the other stage does at that time differs.
 void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
                             const std::function<void(int, int)> &each, int slot) {
+  const pp2::TwoPhaseCmd *many = std::exchange(pp2::two_phase_cmd_slot(), nullptr);
+  const pp2::PromptSeg one{slot, tokens, n};
+  const std::span<const pp2::PromptSeg> prompts = many ? many->prompts : std::span<const pp2::PromptSeg>(&one, 1);
+  std::vector<int> lengths;
+  for (const auto &p : prompts) lengths.push_back(p.n);
   auto &input = pp_->encoder;
   auto &link = *pp_->handoff[0].link;
   const bool has_cross = !link.cross.empty();
@@ -1040,37 +1073,39 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
       }
     }
   }
-  const int common_group = std::min(group_rows_, input.group_rows_);
-  const bool any_cold = cpu_on_ || input.cpu_on_;
-  const int microbatch = any_cold ? pp2_cold_prompt_microbatch(n, common_group, step_cap_)
-                                  : pp2_prompt_microbatch(n, common_group, step_cap_);
+  const int microbatch = prompt_chunk_rows(*std::max_element(lengths.begin(), lengths.end()),
+                                           std::min(group_rows_, input.group_rows_), step_cap_, cpu_on_ || input.cpu_on_);
   const int Rcap = std::max(step_cap_, kernels::kStepRows32);
   const int max_sel_rows = std::min(group_->chunks, input.group_->chunks) * Rcap;
   PageTableSnapshot kv_pages;
   if (has_cross) {
-    input.kv_tier_prepare_write(slot, pos_[slot], n);
-    kv_tier_prepare_write(slot, pos_[slot], n);
+    for (const auto &p : prompts) {
+      input.kv_tier_prepare_write(p.slot, pos_[p.slot], p.n);
+      kv_tier_prepare_write(p.slot, pos_[p.slot], p.n);
+    }
     link.ensure_group_sel(max_sel_rows);
     for (const int l : link.cross.kv_sources) {
       const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
       const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
       if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
         throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
-      kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                         fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slot, pos_[slot], n);
+      for (const auto &p : prompts)
+        kv_pages.add_range(src_kv0, input.prefix_page_row(l, p.slot), input.kv_tier_.get(),
+                           dst_kv0, prefix_page_row(l, p.slot), kv_tier_.get(), l, p.slot, pos_[p.slot], p.n);
     }
   }
   int pending_sel_rows = 0;
-  auto send = [&](pp2::Chunk b) {
-    input.run_group(tokens + b.begin, b.rows, false, {}, slot, false);
-    const int64_t pos0 = input.pos_[slot] - b.rows;
+  auto send = [&](size_t pi, pp2::Chunk b) {
+    const pp2::PromptSeg &p = prompts[pi];
+    input.run_group(p.tokens + b.begin, b.rows, false, {}, p.slot, false);
+    const int64_t pos0 = input.pos_[p.slot] - b.rows;
     const int sel_rows =
         has_cross ? std::min(max_sel_rows, std::max(b.rows, ((b.rows + step_cap_ - 1) / step_cap_) * Rcap)) : 0;
     std::vector<std::vector<PageSpan>> kv_spans;
     if (has_cross) {
       kv_spans.resize(link.cross.kv_sources.size());
       for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
-        kv_pages.collect_spans(link.cross.kv_sources[ki], slot, pos0, b.rows, kv_spans[ki]);
+        kv_pages.collect_spans(link.cross.kv_sources[ki], p.slot, pos0, b.rows, kv_spans[ki]);
       }
     }
     // Separate padded allocations keep tail shapes out of the lagged mix.
@@ -1126,17 +1161,19 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
         }
       }
     }
-    // Finish the fast local D2D copy before prompt_pipeline starts the next overlapping send() into next_group_sel.
+    // Finish the fast local D2D copy before prompts_pipeline starts the next overlapping send() into next_group_sel.
     if (has_cross && pending_sel_rows > 0)
       for (auto &e : sel_ev) e.wait_and_throw();
   };
-  auto consume = [&](pp2::Chunk b, bool last) {
-    run_group(tokens + b.begin, b.rows, all_heads, [&](int i, int rows) {
-      if (each) each(b.begin + i, rows);
-    }, slot, last || all_heads);
+  auto consume = [&](size_t pi, pp2::Chunk b, bool last) {
+    const pp2::PromptSeg &p = prompts[pi];
+    run_group(p.tokens + b.begin, b.rows, all_heads, [&](int i, int rows) {
+      if (many) many->prompt(static_cast<int>(pi), rows);
+      else if (each) each(b.begin + i, rows);
+    }, p.slot, last || all_heads);
   };
   try {
-    pp2::prompt_pipeline(n, microbatch, send, swap, consume);
+    pp2::prompts_pipeline(lengths, microbatch, send, swap, consume);
     if (const auto bits = input.check_queues(false))
       throw std::runtime_error("deepseek41 PP2 stage 0 wire error " + std::to_string(bits) + input.wire_captures());
   } catch (...) {
@@ -1245,8 +1282,8 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
         if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
           throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
-        kv_pages_b1.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                              fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slot, p0, rlen);
+        kv_pages_b1.add_range(src_kv0, input.prefix_page_row(l, slot), input.kv_tier_.get(),
+                              dst_kv0, prefix_page_row(l, slot), kv_tier_.get(), l, slot, p0, rlen);
       }
     }
     auto transfer_b1 = [&](int src_lane, int dst_lane) {
@@ -1544,7 +1581,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
         const auto skey = StepGraphKey::make(frows, fplan.seg_rows, fplan.max_pos_need, input.cap_,
                                              input.pair_parity_, input.moe_parity_);
         const bool can_graph = input.opt_.step_graphs && !input.profiling_ && !input.part_prof_ && !input.hattn_ &&
-                               input.opt_.dump_dir.empty() && ((l1 - l0) % 2 == 0) &&
+                               input.opt_.dump_dir.empty() &&
                                !(input.kv_tier_ && input.kv_tier_->enabled());
         if (can_graph) {
           namespace sx = sycl::ext::oneapi::experimental;
@@ -1977,8 +2014,8 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
       if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
         throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
       for (int i = 0; i < count; ++i) {
-        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slots[i], pos_[slots[i]], span_all);
+        kv_pages.add_range(src_kv0, input.prefix_page_row(l, slots[i]), input.kv_tier_.get(),
+                           dst_kv0, prefix_page_row(l, slots[i]), kv_tier_.get(), l, slots[i], pos_[slots[i]], span_all);
       }
     }
   }
@@ -2123,8 +2160,8 @@ void Model::pipeline_window(const BatchWindow &win) {
       if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
         throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
       for (const auto &seg : win.segments) {
-        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, seg.slot, seg.pos0, seg.rows);
+        kv_pages.add_range(src_kv0, input.prefix_page_row(l, seg.slot), input.kv_tier_.get(),
+                           dst_kv0, prefix_page_row(l, seg.slot), kv_tier_.get(), l, seg.slot, seg.pos0, seg.rows);
       }
     }
   }

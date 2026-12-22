@@ -900,6 +900,79 @@ void grouped_slots(int slots, bool pp2) {
   expect(same && fm.errors == 0 && fm.most == slots, label + " fills all decode slots and keeps independent greedy replies");
 }
 
+// Short prompts that share a prefill call (TwoPhaseOp::PromptMany): each prompt gets its own first token and logits row,
+// although the head keeps only the last prompt's rows, and each reply is the one that the request gets alone.
+void merged_prompts() {
+  struct FakePp2 : MultiModel<16> {
+    int prompt_rows = kRowsCap;
+    std::vector<int> calls;  // the prompts of every merged call
+    void preview_verify(int, float, std::vector<int>, int) {
+      auto *cmd = std::exchange(pp::two_phase_cmd_slot(), nullptr);
+      if (!cmd) return;
+      cmd->handled = true;
+      if (cmd->op == pp::TwoPhaseOp::Query) cmd->prompt_rows = prompt_rows;
+      if (cmd->op != pp::TwoPhaseOp::PromptMany) return;
+      calls.push_back(static_cast<int>(cmd->prompts.size()));
+      for (size_t i = 0; i < cmd->prompts.size(); ++i) {
+        step(cmd->prompts[i].tokens, cmd->prompts[i].n, cmd->prompts[i].slot);
+        cmd->prompt(static_cast<int>(i), cmd->prompts[i].n);
+      }
+    }
+  };
+  {
+    FakePp2 fm;
+    d::StepAdapter<FakePp2> a(fm, 128);
+    expect(a.prefill_merge_max() == 16 && a.prefill_merge_rows() == 16 * kRowsCap && a.prefill_mergeable(0, nullptr, kRowsCap) &&
+               !a.prefill_mergeable(0, nullptr, kRowsCap + 1) && !a.pp2_2mb_enabled(),
+           "merged prompts: only a prompt of one chunk shares a call");
+    const int slot[3] = {5, 0, 9}, len[3] = {kRowsCap, 1, 17};
+    std::vector<std::vector<int32_t>> pr;
+    std::vector<core::StepModel::PrefillSeg> segs;
+    for (int i = 0; i < 3; ++i) pr.push_back(prompt_of(i, len[i]));
+    for (int i = 0; i < 3; ++i) {
+      a.begin(slot[i]);
+      segs.push_back({slot[i], pr[static_cast<size_t>(i)].data(), len[i], -1});
+    }
+    a.prefill_begin_many(segs);
+    bool same = a.prefill_advance(1);
+    for (int i : {2, 0, 1}) {
+      std::vector<float> row;
+      const int32_t want = reference(pr[static_cast<size_t>(i)], 1)[0];
+      a.prefill_result(slot[i]);
+      a.prefill_logits(row);
+      same &= a.prefill_pick() == want && row.size() == static_cast<size_t>(kVocab) && row[static_cast<size_t>(want)] == kTop;
+    }
+    expect(same, "merged prompts: every prompt keeps its own pick and logits");
+    const auto alone = prompt_of(7, 20);
+    a.begin(3);
+    a.prefill(3, alone.data(), 20, -1);
+    expect(a.prefill_pick() == reference(alone, 1)[0] && throws([&] { a.prefill_result(3); }) && fm.errors == 0,
+           "merged prompts: a single prompt after a merged call reads the head again");
+    fm.prompt_rows = 0;
+    d::StepAdapter<FakePp2> off(fm, 128);
+    expect(off.prefill_merge_max() == 1 && !off.prefill_mergeable(0, nullptr, 1), "merged prompts: off when the model does not offer them");
+  }
+  FakePp2 fm;
+  d::StepAdapter<FakePp2> a(fm, 128);
+  std::latch admitted(1);
+  a.on_begin([&] { admitted.wait(); });
+  auto cfg = batch_config();
+  cfg.prefill_merge = 16;
+  core::BatchEngine engine(a, cfg);
+  Collect c;
+  engine.start(&c);
+  core::SamplingParams params;
+  params.temperature = 0;
+  params.max_tokens = 24;
+  for (int i = 1; i <= 8; ++i) engine.submit(static_cast<uint64_t>(i), prompt_of(i, 20 + i), params);
+  admitted.count_down();
+  bool same = c.wait(8);
+  engine.stop();
+  for (int i = 1; i <= 8; ++i) same &= c.toks[static_cast<uint64_t>(i)] == reference(prompt_of(i, 20 + i), params.max_tokens);
+  expect(same && fm.errors == 0 && !fm.calls.empty() && fm.calls.front() > 1,
+         "merged prompts: the engine shares a call and each reply is the one the request gets alone");
+}
+
 // A model of 4 sequences. The adapter alone: each slot keeps its own sequence through steps of several slots in any
 // row order. The engine: 6 requests at once decode 4 to a step (2 wait for a slot), and every reply is the one the
 // request gets alone.
@@ -1650,6 +1723,7 @@ int main() {
     multi_slots();
     for (int slots : {4, 8, 16}) grouped_slots(slots, false);
     grouped_slots(16, true);
+    merged_prompts();
     engine_greedy();
     meter();
     options();

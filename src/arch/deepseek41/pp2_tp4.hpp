@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <functional>
 #include <future>
+#include <span>
 #include <vector>
 
 #include "dspark_batch.hpp"
@@ -59,7 +60,14 @@ inline constexpr bool flag_ready(uint32_t got, uint32_t want) {
 // so StepAdapter and DSparkSchedule drive Stage 0 / Stage 1 independently without changing model.hpp.
 inline constexpr int kTwoPhaseCmdMagic = -0x50325032;
 
-enum class TwoPhaseOp : int { Query, Stage0Start, Stage0Join, Stage1Finish, Drain };
+enum class TwoPhaseOp : int { Query, Stage0Start, Stage0Join, Stage1Finish, Drain, PromptMany };
+
+// One request's prompt tokens in a PromptMany call.
+struct PromptSeg {
+  int slot = 0;
+  const int32_t *tokens = nullptr;
+  int n = 0;
+};
 
 struct TwoPhaseCmd {
   TwoPhaseOp op = TwoPhaseOp::Query;
@@ -76,6 +84,9 @@ struct TwoPhaseCmd {
   int step_cap = 0;
   double stage0_ms = 0;  // Query: TwoPhaseStage::ms
   int split = 0;         // Query: the active split layer
+  int prompt_rows = 0;   // Query: the most tokens of one PromptMany prompt (one chunk), 0 = no PromptMany
+  std::span<const PromptSeg> prompts;    // PromptMany: different slots
+  std::function<void(int, int)> prompt;  // PromptMany: (i, rows) after prompts[i], its last token in head row rows - 1
 };
 
 inline TwoPhaseCmd *&two_phase_cmd_slot() {
@@ -202,7 +213,7 @@ struct SplitInput {
   int64_t context = 4096;
   uint64_t stage0_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
   uint64_t stage1_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
-  bool even_only = false;               // true: keep even layer counts on both stages (preserves StepGraph parity)
+  bool even_only = false;               // true: try even layer counts only, and take the lowest VRAM peak
 };
 
 struct SplitPlan {
@@ -256,8 +267,9 @@ inline SplitPlan plan_balanced_split(const Config &cfg, const SplitInput &in) {
   };
   const SplitPlan base = make_plan(split);
   const bool budgeted = in.stage0_vram_budget > 0 && in.stage1_vram_budget > 0;
+  auto fits = [&](const SplitPlan &p) { return budgeted && p.stage0.overflow_bytes == 0 && p.stage1.overflow_bytes == 0; };
   // Keep split=20 when both stages already fit within their VRAM budgets (avoids replicating kv[20] and sel[20]).
-  if (budgeted && base.stage0.overflow_bytes == 0 && base.stage1.overflow_bytes == 0) return base;
+  if (fits(base)) return base;
   // Never shift past 20 when Stage 0 is already at least as heavy as Stage 1.
   if (base.stage0.total_bytes >= base.stage1.total_bytes) return base;
 
@@ -282,6 +294,8 @@ inline SplitPlan plan_balanced_split(const Config &cfg, const SplitInput &in) {
   const int step = in.even_only ? 2 : 1;
   for (int s = min_split + step; s <= max_split; s += step) {
     const SplitPlan cand = make_plan(s);
+    // Past split=20, Stage 0 is the slower stage and sets the decode cycle. Give it the fewest layers that fit.
+    if (!in.even_only && fits(cand)) return cand;
     if (better(cand, best)) best = cand;
   }
   return best;
@@ -425,23 +439,38 @@ struct Chunk {
 
 // The producer sends into the inactive receiver buffers. Swap only after
 // both the transfer and the previous consumer have finished on every rank.
+// Prompts run one after the other: the first chunk of the next prompt is sent
+// while the last chunk of the prompt before it is consumed.
+// send(prompt, chunk) and consume(prompt, chunk, last chunk of its prompt).
 template <class Send, class Swap, class Consume>
-void prompt_pipeline(int n, int cap, Send send, Swap swap, Consume consume) {
-  Chunk current{0, std::min(n, cap)};
-  send(current);
+void prompts_pipeline(std::span<const int> lengths, int cap, Send send, Swap swap, Consume consume) {
+  if (lengths.empty()) return;
+  size_t p = 0;
+  Chunk current{0, std::min(lengths[0], cap)};
+  send(p, current);
   for (;;) {
     swap();
     const int end = current.begin + current.rows;
-    if (end == n) {
-      consume(current, true);
+    const bool last = end == lengths[p];
+    const size_t q = last ? p + 1 : p;
+    if (q == lengths.size()) {
+      consume(p, current, true);
       return;
     }
-    const Chunk next{end, std::min(n - end, cap)};
-    auto pending = std::async(std::launch::async, send, next);
-    consume(current, false);
+    const int begin = last ? 0 : end;
+    const Chunk next{begin, std::min(lengths[q] - begin, cap)};
+    auto pending = std::async(std::launch::async, send, q, next);
+    consume(p, current, last);
     pending.get();
+    p = q;
     current = next;
   }
+}
+
+template <class Send, class Swap, class Consume>
+void prompt_pipeline(int n, int cap, Send send, Swap swap, Consume consume) {
+  prompts_pipeline(std::span<const int>(&n, 1), cap, [&](size_t, Chunk b) { send(b); }, swap,
+                   [&](size_t, Chunk b, bool last) { consume(b, last); });
 }
 
 // ---- B=1 PP2 x TP4 Concurrent Socket-1 PEARL DSpark + Socket-0 Lookahead (100% lossless) -------------------------------
