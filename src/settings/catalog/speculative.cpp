@@ -278,14 +278,14 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DRAFT_HEAD", .flag = "--draft-head", .label = "Draft head rows", .group = Group::speculative, .kind = Kind::choice,
      .bounds = {.choices = kDraftHeadChoices}, .bind = bind<&serve::Options::draft_head>(), .value_hint = "auto|int8|int4",
      .needs = {Capability::two_stage_head},
-     .brief = "qwen35: format of the drafter's output rows.\n"
+     .brief = "Output row format for the qwen35 and nemochonk drafters.\n"
          "\n"
          "`auto`  like the main output layer (`XEN_LM_HEAD`)\n"
          "`int8`  8-bit rows\n"
          "`int4`  4-bit rows\n"
          "\n"
          "Gives (int4): + decode speed at one stream.\n"
-         "Takes (int4): - nothing in the output: it only affects guesses.\n"
+         "NemoChonk builds a separate INT4 draft head at load time (198 MiB per card on TP2). Draft acceptance may change.\n"
          "Output: the same."},
     {.key = "XEN_ADAPTIVE_DEPTH", .flag = "--adaptive-depth", .label = "Adaptive draft depth", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::adaptive_depth>(), .value_hint = "0|1", .needs = {Capability::block_drafter},

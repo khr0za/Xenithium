@@ -1,0 +1,85 @@
+// Xenithium · core::StepModel adapter over nemochonk::Model.
+#pragma once
+
+#include <vector>
+
+#include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/core/batch_engine.hpp"
+
+namespace xenithium::arch::nemochonk {
+
+class StepModelAdapter final : public core::StepModel {
+ public:
+  explicit StepModelAdapter(Model &m) : m_(m) {}
+  int slots() const override { return m_.slots(); }
+  int64_t capacity() const override { return m_.capacity(); }
+  int64_t vocab() const override { return m_.config().vocab; }
+  int max_rows() const override { return m_.has_mtp() ? m_.max_verify_rows() : m_.slots(); }
+  int seg_rows_max() const override { return m_.has_mtp() ? (1 + m_.mtp_depth()) : 1; }
+  int prefill_chunk() const override { return m_.prefill_chunk(); }
+  void begin(int slot) override { m_.begin_sequence(slot); }
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill(slot, tokens, n, next); }
+  int32_t prefill_pick() override { return m_.prefill_pick(); }
+  void prefill_logits(std::vector<float> &row) override { m_.prefill_logits(row); }
+  void step(const std::vector<int> &slots, const int32_t *tokens) override { m_.step(slots, tokens); }
+  void picks(int rows, int32_t *out) override { m_.picks(rows, out); }
+  void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+  int cand_tiles() const override { return m_.cand_tiles(); }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
+    return m_.logits_cands(rows, T, ids, vals);
+  }
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override {
+    m_.draft_sampling(slot, key, pos, inv_t);
+  }
+
+  int draft_depth(int sequences) const override {
+    if (!m_.has_mtp() || sequences <= 0) return 0;
+    const int max_per_seq = m_.max_verify_rows() / sequences - 1;
+    return max_per_seq > 0 ? std::min(m_.mtp_depth(), max_per_seq) : 0;
+  }
+
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int) override {
+    if (!m_.has_mtp()) return {};
+    return m_.first_drafts(slot, first, depth);
+  }
+
+  void verify(const std::vector<SpecSeg> &segs) override {
+    std::vector<Model::VerifySeg> v;
+    v.reserve(segs.size());
+    for (const auto &s : segs) v.push_back({s.slot, s.tokens, s.rows});
+    m_.verify_batch(v);
+  }
+
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    std::vector<Model::AcceptSeg> v;
+    v.reserve(a.size());
+    for (const auto &x : a) v.push_back({x.n, x.next, x.depth});
+    return m_.accept_batch(v);
+  }
+
+  // Prefix cache: recurrent GDP + MTP hidden snapshots in pinned host RAM; DSA KV in place or D2D-forked.
+  int snap_capacity() const override { return m_.snap_capacity(); }
+  std::optional<uint64_t> snap_host_bytes() const override {
+    if (m_.snap_capacity() <= 0) return std::nullopt;
+    return static_cast<uint64_t>(m_.cards()) * static_cast<uint64_t>(m_.snap_card_bytes());
+  }
+  int snap_save(int slot) override { return m_.snap_save(slot); }
+  void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
+  void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
+  void snap_free(int id) override { m_.snap_free(id); }
+  bool snap_live(int slot) const override { return m_.snap_live(slot); }
+  void resume(int slot) override { m_.resume(slot); }
+  int snap_align() const override { return 1; }
+  // Keep the W8A8 prefill path when a simultaneous decode splits a large
+  // prompt. A tiny final call would switch GEMMs and change its logits.
+  int prefill_budget_align() const override {
+    const int chunk = m_.prefill_chunk();
+    return chunk >= 128 && chunk % 64 == 0 ? 64 : 1;
+  }
+  bool prefix_strict() const override { return false; }
+
+ private:
+  Model &m_;
+};
+
+}  // namespace xenithium::arch::nemochonk
