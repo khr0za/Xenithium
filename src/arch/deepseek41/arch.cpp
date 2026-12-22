@@ -55,13 +55,10 @@ int64_t slot_state_bytes(const Config &c, int64_t context) {
 }
 
 int mate_ob_layers(const Config &c, const MateObRoom &room) {
-  if (room.cards != 8 || !room.resident || !room.int8_dense || room.group_rows <= kMateObRowsOver || room.free_bytes < 0 ||
-      c.first_layer != 0)
-    return 0;
+  if (room.cards != 8 || !room.int8_dense || room.free_bytes < 0 || c.first_layer != 0) return 0;
   const int64_t spare = room.free_bytes - room.floor_bytes - kMateObMargin - room.exchange_bytes;
   const int64_t layer = 3 * mate_ob_slice_bytes(c.hidden, c.o_width() / room.cards);
-  const int64_t layers = std::min<int64_t>(spare / layer, c.layer_end());
-  return layers >= kMateObMinLayers ? static_cast<int>(layers) : 0;
+  return static_cast<int>(std::clamp<int64_t>(spare / layer, 0, std::min(room.resident_layers, c.layer_end())));
 }
 
 std::string block_name(int layer, const std::string &rest) { return "blk." + std::to_string(layer) + "." + rest; }

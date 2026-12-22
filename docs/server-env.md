@@ -518,7 +518,7 @@ page selection's switches: on only with the value `1`).
 | `XEN_DS_PROMPT_GROUP_ROWS` | DeepSeek-V4.1-Flash rounds the group down to whole steps. The default is 1024 rows on PP2 and 4096 otherwise. Resident groups shrink to fit free VRAM. |
 | `XEN_DS_PROMPT_GROUP_MIB` | DeepSeek-V4.1-Flash with the prompt group: VRAM per card for the group's buffers; the group gets fewer rows when they do not fit. Empty: 512. |
 | `XEN_DS_PROMPT_GROUP_FLOOR_GIB` | DeepSeek-V4.1-Flash with the prompt group: VRAM that each card keeps free after the group's buffers. Empty: 3.0. |
-| `XEN_DS_ATTN_GATHER_LAYERS` | DeepSeek-V4.1-Flash on TP8 with an 8192-row prompt group: the most layers whose attention sums move BF16 rows inside a socket in place of FP32 partials. The result is the same. Each layer takes 15 MiB per card. Empty: every layer that fits above the group's VRAM floor. 0: off. |
+| `XEN_DS_ATTN_GATHER_LAYERS` | DeepSeek-V4.1-Flash on TP8 with the prompt group: the most layers whose attention sums move BF16 rows inside a socket in place of FP32 partials. The result is the same. Each layer takes 15 MiB per card and needs all its experts in VRAM. Empty: every layer that fits above the group's VRAM floor. 0: off. |
 | `XEN_DS_GROUP_CHECK` | DeepSeek-V4.1-Flash checks wire errors at group completion (0), after pass A (1), or after both passes (2). Resident PP2 and hybrid TP8 default to 0 without profiling. CPU pools default to 1 on TP2 and 2 otherwise. |
 | `XEN_DS_PASSB_DRAIN` | DeepSeek-V4.1-Flash can wait after each pass B. This defaults to off for resident PP2 and hybrid TP8 without profiling. XEN_DS_GROUP_CHECK=2 always waits. |
 | `XEN_DS_PROMPT_STREAM` | DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8 when free VRAM allows. Unset: on for resident PP2 and TP8, off for cold-tier loads. 1: also enables cold expert VRAM ring streaming (needs XEN_DS_PROMPT_STREAM_XCHG with live exchange). 0: off. |
@@ -664,8 +664,8 @@ pool) when the next request starts and at exit, and MemAvailable every 10 s.
 - `XEN_DS_PROMPT_GROUP`: the prompt group pass (as glm53's `XEN_PROMPT_GROUP`). Empty or `1`: on. `0`: the prompt runs
   in decode steps. `XEN_DS_PROMPT_GROUP_ROWS` (default 1024 for PP2 and 4096 otherwise) sets the rows per group call, `XEN_DS_PROMPT_GROUP_MIB`
   (empty: 512) the VRAM per card for its buffers and `XEN_DS_PROMPT_GROUP_FLOOR_GIB` (empty: 3.0) the VRAM each card
-  keeps free after them. On TP8 a group of 8,192 rows also copies the socket mates' `attn_output_b` slices, for up to
-  `XEN_DS_ATTN_GATHER_LAYERS` layers (empty: every layer that fits, `0`: off), and logs the count.
+  keeps free after them. On TP8 the group also copies the socket mates' `attn_output_b` slices, for up to
+  `XEN_DS_ATTN_GATHER_LAYERS` layers with all experts in VRAM (empty: every layer that fits, `0`: off), and logs the count.
 - Set `XEN_DS_PROMPT_STREAM=1` for resident grouped XMX on PP2 or TP8. Set `XEN_DS_PROMPT_STREAM_EXPERTS=1`
   for expert passes. The server uses a full resident group per pass unless `XEN_DS_PROMPT_STREAM_PASS` limits it.
   With cold experts the stream can use a ring on TP2 or TP8. Live exchange needs `XEN_DS_PROMPT_STREAM_XCHG=1`.

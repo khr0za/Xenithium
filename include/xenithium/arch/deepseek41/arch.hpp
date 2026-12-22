@@ -126,10 +126,7 @@ int64_t slot_state_bytes(const Config &c, int64_t context);
 // The socket mates' attn_output_b slices on a card (CsaSet::copy_mate_ob). A TP8 prompt group can then run its socket's
 // four slices on its own quarter of the rows, so the socket exchanges bf16 attn_output_a rows (1,024 values per token and
 // card) in place of fp32 partial sums. The first layers get the copies: layers 0-19 run all rows of a group, and the later
-// ones only the rows that the prompt's last token needs. A load with no room for the first 20 (16 slots with a drafter)
-// keeps its VRAM.
-inline constexpr int kMateObMinLayers = 20;
-inline constexpr int kMateObRowsOver = 4096;                 // a group of no more rows has no pipelined halves
+// ones only the rows that the prompt's last token needs. Each copied layer gives its gain without the others.
 inline constexpr int64_t kMateObMargin = int64_t{64} << 20;  // stays free above the floor, as with the prompt group
 // One int8 slice of n rows and k columns: the codes, then the fp32 row scales, each on whole 4 KiB pages.
 inline constexpr int64_t mate_ob_slice_bytes(int64_t n, int64_t k) {
@@ -137,15 +134,14 @@ inline constexpr int64_t mate_ob_slice_bytes(int64_t n, int64_t k) {
 }
 // What the load knows once the prompt group has its buffers.
 struct MateObRoom {
-  int cards = 0, group_rows = 0;
-  bool resident = false;        // every expert is in VRAM (no cold tier)
+  int cards = 0;
+  int resident_layers = 0;      // layers 0 .. resident_layers - 1 have every expert in VRAM
   bool int8_dense = false;      // ModelOptions::dense_bytes == 1
   int64_t free_bytes = -1;      // free VRAM of the fullest card, -1 = unknown
   int64_t floor_bytes = 0;      // what the load must leave free
   int64_t exchange_bytes = 0;   // the row exchange's own buffers per card
 };
-// The layers to copy: 0 .. N - 1 for the most layers that fit above the floor and the margin. 0 when fewer than
-// kMateObMinLayers fit or the group is not a resident TP8 one of more than kMateObRowsOver rows.
+// The layers to copy: 0 .. N - 1 for the most resident layers that fit above the floor and the margin. 0 unless TP8.
 int mate_ob_layers(const Config &c, const MateObRoom &room);
 
 // GGUF tensor name of block `layer`: "blk.<layer>.<rest>".

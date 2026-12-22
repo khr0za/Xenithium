@@ -77,6 +77,9 @@ int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
 
 constexpr int kPrefillHalf = 4096;
+// The card has one compute engine, and each step of a folded sum runs or polls on it. A second queue then hides none of the
+// wire, so a group runs on one queue. Set true when the wire's transfers and its waits both leave the compute engine.
+constexpr bool kWireLeavesComputeEngine = false;
 static_assert(RowGather::kRanks == k::kWireCardsMax);
 
 // Keep consecutive wire calls on opposite receive slots. An odd number
@@ -2794,7 +2797,7 @@ void Model::setup_group(const l0::Loader &loader) {
   grp->seg_host = static_cast<int32_t *>(fab_.alloc_host(seg_bytes));
   std::memset(grp->seg_host, 0, seg_bytes);
   pin_bytes += seg_bytes;
-  if (resident && nc_ == 8 && G > kPrefillHalf && grp->fold > 1 && batch_state.layout.csa_rows >= cap) {
+  if (kWireLeavesComputeEngine && resident && nc_ == 8 && G > kPrefillHalf && grp->fold > 1 && batch_state.layout.csa_rows >= cap) {
     try {
       for (int c = 0; c < nc_; ++c)
         batch_state.wire_q[c] = std::make_unique<sycl::queue>(fab_.card_context(c), fab_.device(c), Fabric::queue_props(fab_.profiling()));
@@ -2804,14 +2807,17 @@ void Model::setup_group(const l0::Loader &loader) {
     }
   }
   // The BF16 attention gather: the socket mates' attn_output_b slices for as many layers as the free VRAM holds, and the
-  // row exchange's inboxes. Its sums keep the standard path's bits only with the BF16 third hop.
+  // row exchange's inboxes. Its sums keep the standard path's bits only with the BF16 third hop. Only the resident layers of
+  // a group with cold experts run them.
   std::string gather_note;
-  if (batch_state.wire_q[0]) {
-    const bool exact = grp->fold == kPrefillWireMaxFold && util::env_unless_zero("XEN_WIRE_HOP3_BF16");
+  if (nc_ == 8 && grp->stream) {
+    const bool exact = grp->fold == kPrefillWireMaxFold && batch_state.layout.csa_rows >= cap && kv_fmt_ == k::CsaKvFmt::bf16 &&
+                       util::env_unless_zero("XEN_WIRE_HOP3_BF16");
     const int want = exact ? env_int("XEN_DS_ATTN_GATHER_LAYERS", cfg_.layer_end()) : 0;
     const int width = cfg_.o_width() / nc_, batch = batch_state.layout.csa_rows;
     MateObRoom room;
-    room.cards = nc_, room.group_rows = G, room.resident = true, room.int8_dense = opt_.dense_bytes == 1;
+    room.cards = nc_, room.int8_dense = opt_.dense_bytes == 1;
+    while (room.resident_layers < cfg_.layer_end() && (!cpu_on_ || experts_->layer_all_resident(room.resident_layers))) ++room.resident_layers;
     room.floor_bytes = static_cast<int64_t>(floor_gib * 1073741824.0);
     room.exchange_bytes = static_cast<int64_t>(k::socket_row_scatter_words(batch, width) * sizeof(uint32_t));
     double left = free_min;
@@ -3358,6 +3364,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   // Each card writes its own entries. each_card joins before the next layer.
   bool input_ready[kMaxCards]{};
   std::optional<sycl::event> wire_tail[kMaxCards];
+  // The wire queue's events that the main queue waits for, kept until the queues are idle. The waits then do not depend on
+  // when the runtime uses a released event again.
+  std::vector<sycl::event> waited[kMaxCards];
   int gather_flips = 0;  // 1: the layers with gathered attention sums made an odd number of wire calls
   if (parallel) {
     hs.rows_cap = n;
@@ -3899,6 +3908,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
         }
         // One drain and one copy-engine exchange for the whole row range. A socket's cards read each other's VRAM.
         const auto gather = index_gather(*bstate, cs, nc_, c, ls, out_first, out_rows, is_cand_src);
+        if (pipeline) {
+          // The drain below must also cover this card's wire queue. Its shader writes to the socket mates and the copies
+          // of their selections must not run at the same time.
+          q.ext_oneapi_submit_barrier({bstate->wire_q[c]->ext_oneapi_submit_barrier()});
+          if (c == 0) pf_mark(kPfWire);
+        }
         k::csa_index_gather_stage(q, gather);
         if (!drain_index()) return false;
         k::csa_index_gather(q, gather);
@@ -4149,6 +4164,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
                                                   wire.error, wire.wait_cycles, own_rows);
           if (pipeline) {
             if (pf_prof && c == 0) pf_wire.push_back({l, start, queue.ext_oneapi_submit_barrier()});
+            waited[c].push_back(done);
             q.ext_oneapi_submit_barrier({done});
           }
           if (c == 0) pf_mark(kPfWire);
@@ -4178,6 +4194,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           } else {
             done = reduce(side, pass, base, count, halves[half], (pass ? moe_slot : pair_parity_) ^ half, pass == 0 || fuse_next);
           }
+          waited[c].push_back(done);
           if (pf_prof && c == 0) pf_wire.push_back({l, start, side.ext_oneapi_submit_barrier()});
           // Charge q's stall behind this launch to the wire. Without this mark, the next compute mark takes it.
           if (c == 0) pf_mark(kPfWire);
