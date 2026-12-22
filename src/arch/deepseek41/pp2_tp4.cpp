@@ -389,6 +389,12 @@ BatchWindow build_carry_window(const pp2::Carry &carry) {
   out.pos_need = std::max<int64_t>(pos_need, out.bucket_rows);
   return out;
 }
+
+// The rows of one chunk of a prompt of n tokens (pipeline_groups). cold: an expert of a stage is on the CPU pool.
+int prompt_chunk_rows(int n, int group_rows, int step_cap, bool cold) {
+  return cold ? pp2_cold_prompt_microbatch(n, group_rows, step_cap) : pp2_prompt_microbatch(n, group_rows, step_cap);
+}
+
 }  // namespace
 
 struct pp2::Handoff::Link {
@@ -820,10 +826,36 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
         cmd->stage0_ms = pp_->handoff[0].link->tp_stage.ms;
         cmd->split = pp_->handoff[0].split_layer();
       }
+      // Not with the KV tier: both stages would prepare its writes at the same time, for two slots.
+      const auto tiered = [](const Model &m) { return m.kv_tier_ && m.kv_tier_->enabled(); };
+      if (pp_ && group_rows_ && pp_->encoder.group_rows_ && opt_.dump_dir.empty() && !tiered(*this) && !tiered(pp_->encoder))
+        cmd->prompt_rows = prompt_chunk_rows(1, std::min(group_rows_, pp_->encoder.group_rows_), step_cap_,
+                                             cpu_on_ || pp_->encoder.cpu_on_);
       return;
     }
     if (!pp_) throw std::logic_error("deepseek41 PP2 2-phase command on non-PP2 model");
     auto &input = pp_->encoder;
+    if (cmd->op == pp2::TwoPhaseOp::PromptMany) {
+      const int chunk = prompt_chunk_rows(1, std::min(group_rows_, input.group_rows_), step_cap_, cpu_on_ || input.cpu_on_);
+      uint32_t seen = 0;
+      for (const auto &p : cmd->prompts) {
+        if (p.slot < 0 || p.slot >= slots_ || (seen >> p.slot & 1u) || !p.tokens || p.n < 1 || p.n > chunk ||
+            pos_[p.slot] + p.n > cap_ || input.pos_[p.slot] != pos_[p.slot])
+          throw std::invalid_argument("deepseek41 PP2 prompts: invalid slot, length or position");
+        seen |= 1u << p.slot;
+      }
+      if (cmd->prompts.empty()) return;
+      // As in prompt(). Its PromptScope is not needed: run_group finds the same end for a prompt of one chunk.
+      in_prompt_ = true;
+      struct InPrompt {
+        bool &on;
+        ~InPrompt() { on = false; }
+      } in_prompt{in_prompt_};
+      if (experts_) experts_->scan(true);
+      pp2::two_phase_cmd_slot() = cmd;  // pipeline_groups takes the prompts from it
+      pipeline_groups(nullptr, 0, false, {}, 0);
+      return;
+    }
     auto &link = *pp_->handoff[0].link;
     const bool has_cross = !link.cross.empty();
     const std::array<uint32_t *, pp2::ranks> err_words = [&]() {
@@ -1016,8 +1048,15 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
   if (pp_ && pp_->continuous) pp_->preview = {depth, cutoff, std::move(lengths), width};
 }
 
+// One prompt, or the prompts of a TwoPhaseOp::PromptMany command (the arguments are not used then). Each prompt runs the
+// same run_group calls on both stages in either case. Only what the other stage does at that time differs.
 void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
                             const std::function<void(int, int)> &each, int slot) {
+  const pp2::TwoPhaseCmd *many = std::exchange(pp2::two_phase_cmd_slot(), nullptr);
+  const pp2::PromptSeg one{slot, tokens, n};
+  const std::span<const pp2::PromptSeg> prompts = many ? many->prompts : std::span<const pp2::PromptSeg>(&one, 1);
+  std::vector<int> lengths;
+  for (const auto &p : prompts) lengths.push_back(p.n);
   auto &input = pp_->encoder;
   auto &link = *pp_->handoff[0].link;
   const bool has_cross = !link.cross.empty();
@@ -1040,37 +1079,39 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
       }
     }
   }
-  const int common_group = std::min(group_rows_, input.group_rows_);
-  const bool any_cold = cpu_on_ || input.cpu_on_;
-  const int microbatch = any_cold ? pp2_cold_prompt_microbatch(n, common_group, step_cap_)
-                                  : pp2_prompt_microbatch(n, common_group, step_cap_);
+  const int microbatch = prompt_chunk_rows(*std::max_element(lengths.begin(), lengths.end()),
+                                           std::min(group_rows_, input.group_rows_), step_cap_, cpu_on_ || input.cpu_on_);
   const int Rcap = std::max(step_cap_, kernels::kStepRows32);
   const int max_sel_rows = std::min(group_->chunks, input.group_->chunks) * Rcap;
   PageTableSnapshot kv_pages;
   if (has_cross) {
-    input.kv_tier_prepare_write(slot, pos_[slot], n);
-    kv_tier_prepare_write(slot, pos_[slot], n);
+    for (const auto &p : prompts) {
+      input.kv_tier_prepare_write(p.slot, pos_[p.slot], p.n);
+      kv_tier_prepare_write(p.slot, pos_[p.slot], p.n);
+    }
     link.ensure_group_sel(max_sel_rows);
     for (const int l : link.cross.kv_sources) {
       const auto &src_kv0 = input.cards_[0]->kv[static_cast<size_t>(l)];
       const auto &dst_kv0 = cards_[0]->kv[static_cast<size_t>(l)];
       if (!dst_kv0.ik || (!dst_kv0.lat && !dst_kv0.lat_q))
         throw std::logic_error("deepseek41 PP2 Stage 1 missing crossed CSA KV cache for layer " + std::to_string(l));
-      kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
-                         fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, slot, pos_[slot], n);
+      for (const auto &p : prompts)
+        kv_pages.add_range(input.fab_, src_kv0, input.prefix_ != nullptr, input.kv_tier_.get(),
+                           fab_, dst_kv0, prefix_ != nullptr, kv_tier_.get(), l, p.slot, pos_[p.slot], p.n);
     }
   }
   int pending_sel_rows = 0;
-  auto send = [&](pp2::Chunk b) {
-    input.run_group(tokens + b.begin, b.rows, false, {}, slot, false);
-    const int64_t pos0 = input.pos_[slot] - b.rows;
+  auto send = [&](size_t pi, pp2::Chunk b) {
+    const pp2::PromptSeg &p = prompts[pi];
+    input.run_group(p.tokens + b.begin, b.rows, false, {}, p.slot, false);
+    const int64_t pos0 = input.pos_[p.slot] - b.rows;
     const int sel_rows =
         has_cross ? std::min(max_sel_rows, std::max(b.rows, ((b.rows + step_cap_ - 1) / step_cap_) * Rcap)) : 0;
     std::vector<std::vector<PageSpan>> kv_spans;
     if (has_cross) {
       kv_spans.resize(link.cross.kv_sources.size());
       for (size_t ki = 0; ki < link.cross.kv_sources.size(); ++ki) {
-        kv_pages.collect_spans(link.cross.kv_sources[ki], slot, pos0, b.rows, kv_spans[ki]);
+        kv_pages.collect_spans(link.cross.kv_sources[ki], p.slot, pos0, b.rows, kv_spans[ki]);
       }
     }
     // Separate padded allocations keep tail shapes out of the lagged mix.
@@ -1126,17 +1167,19 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
         }
       }
     }
-    // Finish the fast local D2D copy before prompt_pipeline starts the next overlapping send() into next_group_sel.
+    // Finish the fast local D2D copy before prompts_pipeline starts the next overlapping send() into next_group_sel.
     if (has_cross && pending_sel_rows > 0)
       for (auto &e : sel_ev) e.wait_and_throw();
   };
-  auto consume = [&](pp2::Chunk b, bool last) {
-    run_group(tokens + b.begin, b.rows, all_heads, [&](int i, int rows) {
-      if (each) each(b.begin + i, rows);
-    }, slot, last || all_heads);
+  auto consume = [&](size_t pi, pp2::Chunk b, bool last) {
+    const pp2::PromptSeg &p = prompts[pi];
+    run_group(p.tokens + b.begin, b.rows, all_heads, [&](int i, int rows) {
+      if (many) many->prompt(static_cast<int>(pi), rows);
+      else if (each) each(b.begin + i, rows);
+    }, p.slot, last || all_heads);
   };
   try {
-    pp2::prompt_pipeline(n, microbatch, send, swap, consume);
+    pp2::prompts_pipeline(lengths, microbatch, send, swap, consume);
     if (const auto bits = input.check_queues(false))
       throw std::runtime_error("deepseek41 PP2 stage 0 wire error " + std::to_string(bits) + input.wire_captures());
   } catch (...) {

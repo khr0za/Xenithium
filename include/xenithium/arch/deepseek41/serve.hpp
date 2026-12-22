@@ -281,9 +281,12 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
     chunk_ = std::max(cap, (prefill_chunk + cap - 1) / cap * cap);
     pp2::TwoPhaseCmd qcmd{};
     qcmd.op = pp2::TwoPhaseOp::Query;
-    if (pp2::dispatch_two_phase(m_, qcmd) && qcmd.supported) {
-      pp2_2mb_ = true;
-      pp2_mb_cap_ = qcmd.step_cap > 0 ? qcmd.step_cap : cap;
+    if (pp2::dispatch_two_phase(m_, qcmd)) {
+      merge_rows_ = std::min(qcmd.prompt_rows, chunk_);
+      if (qcmd.supported) {
+        pp2_2mb_ = true;
+        pp2_mb_cap_ = qcmd.step_cap > 0 ? qcmd.step_cap : cap;
+      }
     }
   }
   bool pp2_2mb_enabled() const override { return pp2_2mb_; }
@@ -639,13 +642,56 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
     (void)next;
     run_prompt(slot, tokens, n, &on_rows);
   }
-  int32_t prefill_pick() override { return m_.tokens(last_ + 1)[static_cast<size_t>(last_)]; }
+  // Several short prompts in one call, PP2 only: stage 0 runs a prompt while stage 1 runs the one before it, as with the
+  // chunks of one long prompt. Each prompt is one chunk and runs the group calls that it runs alone, so its KV, picks and
+  // logits do not depend on the others. TP8 has no second stage to overlap, so it takes one prompt per call.
+  int prefill_merge_max() const override { return merge_rows_ > 0 ? slots() : 1; }
+  int prefill_merge_rows() const override { return slots() * merge_rows_; }
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override {
+    (void)slot, (void)tokens;
+    return n >= 1 && n <= merge_rows_;
+  }
+  // Runs the whole call (prefill_advance has nothing left). The head holds one prompt's rows at a time, so each prompt's
+  // pick and logits row are read as soon as it ends.
+  void prefill_begin_many(const std::vector<PrefillSeg> &segs) override {
+    std::vector<pp2::PromptSeg> prompts;
+    int rows = 0;
+    for (const auto &s : segs) {
+      check_slot(s.slot);
+      spark_.prompt(s.slot, s.tokens, s.n);
+      prompts.push_back({s.slot, s.tokens, s.n});
+      rows += s.n;
+    }
+    merged_.assign(segs.size(), {});
+    merged_at_ = -1;
+    pp2::TwoPhaseCmd cmd{};
+    cmd.op = pp2::TwoPhaseOp::PromptMany;
+    cmd.prompts = prompts;
+    cmd.prompt = [&](int i, int head_rows) {
+      last_ = head_rows - 1;
+      auto &r = merged_[static_cast<size_t>(i)];
+      r.slot = prompts[static_cast<size_t>(i)].slot;
+      r.pick = m_.tokens(head_rows)[static_cast<size_t>(last_)];
+      last_logits(r.logits);
+    };
+    if (meter_) meter_->before();
+    if (!pp2::dispatch_two_phase(m_, cmd)) throw std::logic_error("deepseek41 adapter: PP2 PromptMany unhandled");
+    if (meter_) meter_->after(rows);
+  }
+  void prefill_result(int slot) override {
+    const auto it = std::find_if(merged_.begin(), merged_.end(), [&](const auto &r) { return r.slot == slot; });
+    if (it == merged_.end()) throw std::logic_error("deepseek41 adapter: slot " + std::to_string(slot) + " had no prompt in the last merged call");
+    merged_at_ = static_cast<int>(it - merged_.begin());
+    spark_.prompt(slot, nullptr, 0);  // host_logits() marks this slot
+  }
+  int32_t prefill_pick() override {
+    if (merged_at_ >= 0) return merged_[static_cast<size_t>(merged_at_)].pick;
+    return m_.tokens(last_ + 1)[static_cast<size_t>(last_)];
+  }
   void prefill_logits(std::vector<float> &row) override {
     spark_.host_logits();
-    m_.logits(last_ + 1, all_);
-    const auto v = static_cast<size_t>(m_.config().vocab);
-    row.assign(all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_) * v),
-               all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_ + 1) * v));
+    if (merged_at_ >= 0) row = merged_[static_cast<size_t>(merged_at_)].logits;
+    else last_logits(row);
   }
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
     if constexpr (kMulti) {  // one row of each sequence; the model refuses a slot named twice
@@ -716,11 +762,19 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   void check_slot(int slot) const {
     if (slot < 0 || slot >= slots()) throw std::invalid_argument("deepseek41 adapter: slot " + std::to_string(slot) + " (the model holds " + std::to_string(slots()) + ")");
   }
+  // The logits of head row last_.
+  void last_logits(std::vector<float> &row) {
+    m_.logits(last_ + 1, all_);
+    const auto v = static_cast<size_t>(m_.config().vocab);
+    row.assign(all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_) * v),
+               all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_ + 1) * v));
+  }
   // n prompt tokens after the sequence's position, in steps of up to step_rows_cap rows. on_rows (prompt logprobs) gets
   // each step's logits, rows counted from tokens[0].
   void run_prompt(int slot, const int32_t *tokens, int n, const RowsFn *on_rows) {
     check_slot(slot);
     if (n < 1 || n > chunk_) throw std::invalid_argument("deepseek41 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
+    merged_at_ = -1;
     spark_.prompt(slot, tokens, n);
     if constexpr (requires { m_.prompt_group_rows(); }) {
       const auto each = [&](int i, int rows) {
@@ -764,6 +818,14 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   bool pp2_2mb_ = false;
   int pp2_mb_cap_ = 0;
   std::vector<float> all_;  // logits of one step [rows][vocab]
+  int merge_rows_ = 0;      // the most tokens of a prompt that shares a prefill call, 0 = none does
+  struct Merged {
+    int slot = -1;
+    int32_t pick = -1;
+    std::vector<float> logits;  // [vocab]
+  };
+  std::vector<Merged> merged_;  // the first tokens of the last merged call
+  int merged_at_ = -1;          // the one that prefill_pick and prefill_logits read, -1 = the last single prompt
   std::function<void()> on_begin_;
 };
 
