@@ -65,7 +65,7 @@ class NemoChonkBackend final : public serve::Backend {
     ModelOptions mo;
     mo.slots = std::clamp(o.slots, 1, 16);
     mo.context = o.context > 0 ? std::min<int64_t>(o.context, 1048576) : 131072;
-    mo.prefill_chunk = o.prefill_chunk > 0 ? std::clamp(o.prefill_chunk, 16, 1024) : 512;
+    mo.prefill_chunk = o.prefill_chunk > 0 ? std::clamp(o.prefill_chunk, 16, 4096) : 4096;
     mo.threads = o.threads > 0 ? o.threads : 16;
     mo.dense_int8 = (o.gdn_w4 != "bf16");
     if (o.draft_head == "int4") mo.draft_head = DraftHead::int4;

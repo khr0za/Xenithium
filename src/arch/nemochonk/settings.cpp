@@ -5,7 +5,7 @@
 namespace xenithium::arch::nemochonk {
 
 namespace {
-constexpr double kMaxSlots = 16, kMaxPrefillChunk = 1024;  // the model's buffers
+constexpr double kMaxSlots = 16, kMaxPrefillChunk = 4096;  // the model's buffers
 }
 
 settings::Profile settings_profile(const model::ModelConfig *cfg) {
@@ -27,7 +27,7 @@ settings::Profile settings_profile(const model::ModelConfig *cfg) {
   p.narrow = {
       {.key = "XEN_TP", .without = {"1", "4"}, .why = "nemochonk runs on two cards only (TP2)"},
       {.key = "XEN_SLOTS", .lo = 1, .hi = kMaxSlots},
-      {.key = "XEN_PREFILL_CHUNK", .hi = kMaxPrefillChunk, .multiple_of = 16, .why = "a multiple of 16 for nemochonk (0: 512)"},
+      {.key = "XEN_PREFILL_CHUNK", .hi = kMaxPrefillChunk, .multiple_of = 16, .why = "a multiple of 16 for nemochonk, at most 4,096"},
       {.key = "XEN_MTP_DEPTH", .without = {"4", "5", "6"}, .why = "1-3 for nemochonk"},
       {.key = "XEN_KV", .without = {"int8-v4"}, .why = "nemochonk supports int8 or bf16 DSA KV"},
       {.key = "XEN_WIRE", .without = {"int8"}, .why = "the int8 wire is built for the dense 27B (bf16 or fp32 here)"},

@@ -364,7 +364,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       nc_(static_cast<int>(fab.size())),
       slots_(std::max(1, opt.slots)),
       cap_(std::max<int64_t>(256, opt.context)),
-      chunk_(std::clamp(opt.prefill_chunk, 16, 1024)),
+      chunk_(std::clamp(opt.prefill_chunk, 16, 4096)),
       threads_(std::max(1, opt.threads)),
       pos_(static_cast<size_t>(slots_), 0),
       mtp_needs_prev_(static_cast<size_t>(slots_), false),
@@ -2283,6 +2283,8 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
       run_mtp_prefill_kv(slot, pos0, kv_rows, nxt.data());
     }
   }
+  // The engine times this call to size the next one while other requests decode (BatchConfig::prefill_stall_ms).
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   prof_flush("prefill", n, pos0, t0);
   pos_[static_cast<size_t>(slot)] = pos0 + n;
 }

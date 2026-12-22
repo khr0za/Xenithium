@@ -24,7 +24,7 @@ enum class DraftHead { shared, int8, int4 };
 struct ModelOptions {
   int64_t context = 32768;
   int slots = 2;
-  int prefill_chunk = 512;
+  int prefill_chunk = 4096;
   int threads = 16;
   bool dense_int8 = true;    // per-row INT8 quantization for dense trunk GEMMs (halves dense VRAM & BW)
   bool lm_head_int8 = true;  // per-row INT8 quantization for LM head (halves LM head VRAM & BW)
