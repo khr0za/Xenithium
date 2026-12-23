@@ -14,7 +14,8 @@ A variant is <checkpoint mode>:<scan>.
 To add a form, add one line to forms().
 
 Modes: --rounds N (speed), --check (loss and gradients against nr:stack), --core (one operator call).
-Run it below gpu4.lock. It sets the mask for card 4 itself and does not read the other cards.
+Run it with card4.sh, which takes gpu4.lock and shows only card 4. Do not set ZE_AFFINITY_MASK: it does
+not keep the other cards closed. The bench does not read the other cards.
 """
 import argparse
 import json
@@ -25,7 +26,6 @@ from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(HERE), os.environ.get("SPEED_DIR", "/home/agents/asrock-train/speed")]
-os.environ.update(ZE_AFFINITY_MASK="4", ZE_ENABLE_PCI_ID_DEVICE_ORDER="1")  # before torch: card 4 only
 import measure  # noqa: E402
 
 measure.HERE = HERE  # samples go here, not in the folder of the speed session
@@ -113,7 +113,8 @@ def check(a):
 
 def core(a, path):
     """The operator alone at the 27B shapes, with a sync after each call: forward below no_grad, and
-    forward + backward."""
+    forward + backward. The joules for each call count more than the ms: a step of the 8 layers is
+    at the power cap, so its energy sets its time."""
     import torch
     from gdn_ops.gdn import _preprocess
     r = lambda *s: torch.randn(*s, device="xpu")
@@ -126,10 +127,10 @@ def core(a, path):
         for n, f in {"preprocess": lambda: _preprocess(*ts, 64, True), **fns}.items():
             with torch.no_grad():
                 s, p = measure.repeat(f, a.secs, path)
-            emit(part="core", round=rd, what=f"{n} fwd", ms=round(s * 1e3, 2), **p)
+            emit(part="core", round=rd, what=f"{n} fwd", ms=round(s * 1e3, 2), joules=round(s * p["watts"], 2), **p)
             if n in fns:
                 s, p = measure.repeat(lambda: torch.autograd.grad(f()[0], ts, dy), a.secs, path)
-                emit(part="core", round=rd, what=f"{n} fwd+bwd", ms=round(s * 1e3, 2), **p)
+                emit(part="core", round=rd, what=f"{n} fwd+bwd", ms=round(s * 1e3, 2), joules=round(s * p["watts"], 2), **p)
 
 
 def main():
@@ -147,6 +148,10 @@ def main():
     from gdn_ops import gdn, scan_fn
     assert scan_fn._kernel() is not None, "build_recur/gdn_recur.so is not built: `kernel` would measure torch"
     print("operator:", gdn.__file__, scan_fn.SO, flush=True)
+
+    def no_fallback(*_):
+        raise RuntimeError("scan_fn used recur_torch: `kernel` did not run the kernel")
+    scan_fn.recur_torch = no_fallback
     if a.check:
         check(a)
     elif a.core:
