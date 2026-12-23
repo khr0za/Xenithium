@@ -4,6 +4,11 @@
 // block's scale x 2^8, and the gate / up / h / y rounding points are the int4 path's (moe.hpp): g, u, h bf16, y fp32
 // (decode, bf16 under MoeShape::down_bf16) or bf16 (moe_rows). The blob is fp8_experts.hpp's per-card TP layout.
 //
+// The other weight form of the same kernels, MoeShape::i8g32: signed int8 codes with one bf16 scale per (output column,
+// 32 k), in i8g32_experts.hpp's blob (tile/i8_tile.hpp's chain_g32). Each 32-k group is its own DPAS chain from zero, then
+// acc = fma(sum, scale, acc) in k order. Every function below takes either form, by MoeShape::format. Host reference:
+// i8g32_gate_up_ref / i8g32_down_ref.
+//
 // moe_decode and moe_rows call these for the routed slots when MoeShape::fp8; routing, the combine and the wires are
 // the int4 path's launches, and so is the shared expert unless the decode launches carry it (MoeShape::w8_fused). A
 // slot's / segment's rows are packed in ascending order into blocks of 8
@@ -16,13 +21,11 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/moe/fp8_experts.hpp"
+#include "xenithium/kernels/moe/i8g32_experts.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 
 namespace xenithium::kernels {
-
-// fp8_expert_layout's sections for a card's span as the MoeWeights::blob offsets (stride: its blob stride, optional).
-MoeBlobLayout moe_fp8_blob(int hidden, int inter, util::CardSpan span, size_t *stride = nullptr);
 
 // Decode: gate_up of routed slots [0, live) of the route record -> sc.h (moe.cpp's entries: [slot x shape + row] up to
 // the 32-row shape, by (row, rank) on the 64-row shape; max(inter, shared_inter) columns), h = bf16(silu(bf16 g) bf16 u);
@@ -42,7 +45,7 @@ sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs
 sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 
 // moe_rows with the block list (MoeRowsScratch::blk): the same outputs with the same bits, a work-group per block of
-// <= kMoeBlkRows list rows of one expert, each FP8 tile loaded and widened once per block (moe_rows_fp8_blk.cpp).
+// <= kMoeBlkRows list rows of one expert, each weight tile loaded and widened once per block (moe_rows_fp8_blk.cpp).
 // moe_rows_fp8_blk_shape: this card's columns are 16 or 32 tiles in whole 128-k scale groups, hidden a multiple of 256.
 [[nodiscard]] bool moe_rows_fp8_blk_shape(const MoeShape &s);
 sycl::event moe_rows_fp8_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);

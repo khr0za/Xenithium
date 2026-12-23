@@ -113,7 +113,8 @@ struct MoeShape {
   int rows_cap = kStepRows32;
   // How the routed experts' blobs hold their weights: w4 = the int4 blobs above (moe_tp_layout / the EP blob); fp8 = E4M3
   // with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16); i8 = signed int8 with one scale per
-  // output row (moe_i8.hpp: i8_experts.hpp's TP blobs, W8A16, and W8A8 in moe_rows when its a8 is set). Both 8-bit
+  // output row (moe_i8.hpp: i8_experts.hpp's TP blobs, W8A16, and W8A8 in moe_rows when its a8 is set); i8g32 = signed
+  // int8 with one bf16 scale per (output row, 32 k) (moe_fp8.hpp: i8g32_experts.hpp's TP blobs, W8A16). The 8-bit
   // formats need tp and none of rot, w4_bias, the CPU path, decode a8 or steps past 64 rows (moe_decode and moe_rows
   // refuse them).
   MoeWeightFormat format = MoeWeightFormat::w4;

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the routed experts as signed int8 with one scale per output row (MoeShape::i8; the "w8r1" blobs of
 // i8_experts.hpp, the FP8 blob's sections and code order).
 //
@@ -25,9 +26,6 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 
 namespace xenithium::kernels {
-
-// i8_expert_layout's sections for a card's span as the MoeWeights::blob offsets (stride: its blob stride, optional).
-MoeBlobLayout moe_i8_blob(int hidden, int inter, util::CardSpan span, size_t *stride = nullptr);
 
 // Decode: gate_up of routed slots [0, live) of the route record -> sc.h, and down -> sc.partial: moe_fp8.hpp's
 // arguments (shape, step_rows, shared, shared_parts) and scratch entries. ksplit work-items per tile share the
