@@ -1256,12 +1256,15 @@ def worker(args):
                             zero_grad.append(n)
                         sq_t = sq_t + v.square()
                 sq = float(sq_t.item())
+                del gn, it_gn, sq_t
             else:
                 if grads_nz:
                     gn = torch._foreach_norm(grads_nz)
                     sq = float(torch.stack([g.float() for g in gn]).square().sum().item())
+                    del gn
                 else:
                     sq = 0.0
+            del grads_nz
         else:
             norms = [p.grad.norm().float() if p.grad is not None else torch.zeros((), device=device) for _, p in named]
             if step == 1:
