@@ -11,6 +11,7 @@ copies    two copies of Qwen4, and each of two sessions stays on its slot
 unload    unload with a running answer, then all, and no card is open
 """
 import argparse
+import glob
 import http.client
 import json
 import os
@@ -204,7 +205,9 @@ def own_cards():
 def step_four():
     free = [s["slot"] for s in slots() if s["state"] in ("free", "ready")]
     say("usable slots:", free, "| not usable:", [(s["slot"], s["state"], s["note"]) for s in slots() if s["slot"] not in free])
-    for i in range(0, 4, max(1, len(free))):
+    if not free:
+        return check(False, "a slot is free")
+    for i in range(0, 4, len(free)):
         group = FOUR[i:i + len(free)]
         began = time.time()
         for m in group:
@@ -368,7 +371,10 @@ def wait_up(p):
     closed = [s for s in range(4) if s not in ONLY]
     if closed:
         call("POST", "/manager/reserve", {"slots": closed, "note": "not for this test"})
-    say("the manager runs, slots:", [(s["state"], s["note"]) for s in slots()])
+    caps = [int(open(p).read()) // 10**6 for p in glob.glob("/sys/class/drm/renderD*/device/hwmon/hwmon*/power1_cap")]
+    if not A.mock and (len(caps) != 8 or max(caps) > 150):
+        sys.exit(f"the power limit is not 150 W on all 8 cards: {caps}")
+    say("the manager runs, power limits", caps, "W, slots:", [(s["state"], s["note"]) for s in slots()])
 
 
 def main():
