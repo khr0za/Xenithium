@@ -84,19 +84,19 @@
         "fp8-bf16": {
           "kv_format": "bf16",
           "kld": {
-            "value": 0.0185,
+            "value": 0.0179,
             "unit": "nats per token",
-            "note": "code 0.004, prose 0.039. Prose alone is above the limit of 0.02."
+            "note": "1 stream. With 16 streams: 0.0154."
           },
           "speed": {
             "unit": "tokens/s",
             "streams": {
-              "1": 261,
-              "4": 529,
-              "8": 608,
-              "16": 690
+              "1": 281,
+              "4": 633,
+              "8": 744,
+              "16": 843
             },
-            "prompt": 8850,
+            "prompt": 8377,
             "note": null
           },
           "kv_limit_tokens": 819200,
@@ -109,7 +109,7 @@
             "--kv-pool-tokens",
             "819200"
           ],
-          "server": "/home/agents/asrock-llm/build/xenithium-kv-97bd8268/xenithium-server",
+          "server": "/home/agents/asrock-llm/build/xenithium-upmerge-d2656c6a/xenithium-server",
           "kv_store": true
         },
         "fp8-int8": {
@@ -123,8 +123,10 @@
           "kld": {
             "value": 0.0219,
             "unit": "nats per token",
-            "note": "Above the limit of 0.02."
-          }
+            "note": "Above the limit of 0.02. Measured with the engine before the merge of Dec 23."
+          },
+          "server": "/home/agents/asrock-llm/build/xenithium-upmerge-d2656c6a/xenithium-server",
+          "kv_store": true
         },
         "fp8-int8-v4": {
           "kv_format": "int8-v4",
@@ -138,14 +140,27 @@
             "note": "The limit is calculated."
           },
           "kld": {
-            "value": 0.0213,
+            "value": 0.0182,
             "unit": "nats per token",
-            "note": "Above the limit of 0.02."
+            "note": "1 stream. With 16 streams: 0.0157. On the tokens of the prompt it is 0.0202."
           },
           "args": [
             "--kv-pool-tokens",
             "2048000"
-          ]
+          ],
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 287,
+              "4": 632,
+              "8": 732,
+              "16": 840
+            },
+            "prompt": 9410,
+            "note": null
+          },
+          "server": "/home/agents/asrock-llm/build/xenithium-upmerge-d2656c6a/xenithium-server",
+          "kv_store": true
         }
       }
     },
@@ -198,20 +213,20 @@
         "w8-bf16": {
           "kv_format": "bf16",
           "kld": {
-            "value": 0.0024,
+            "value": 0.0008,
             "unit": "nats per token",
-            "note": null
+            "note": "1 stream. With 16 streams: 0.0016."
           },
           "speed": {
             "unit": "tokens/s",
             "streams": {
               "1": 56,
-              "4": 183,
-              "8": 259,
-              "16": 399
+              "4": 187,
+              "8": 262,
+              "16": 394
             },
-            "prompt": 2295,
-            "note": "1 and 16 streams and the prompt speed are from the faster prompt build."
+            "prompt": 2234,
+            "note": null
           },
           "kv_limit_tokens": null,
           "long_chats": null,
@@ -220,7 +235,7 @@
             "--slots",
             "16"
           ],
-          "server": "/home/agents/asrock-llm/build/blueshift-kv-06492934/xenithium-server"
+          "server": "/home/agents/asrock-llm/build/xenithium-upmerge-d2656c6a/xenithium-server"
         },
         "w8-int8": {
           "kv_format": "int8",
@@ -233,8 +248,10 @@
           "long_chats": null,
           "args": [
             "--slots",
-            "8"
-          ]
+            "16"
+          ],
+          "server": "/home/agents/asrock-llm/build/xenithium-upmerge-d2656c6a/xenithium-server",
+          "kv_store": true
         }
       }
     },
@@ -286,18 +303,18 @@
           "kld": {
             "value": 0.0044,
             "unit": "nats per token",
-            "note": "With the faster prompt build."
+            "note": "1 stream. With 16 streams: 0.0031."
           },
           "speed": {
             "unit": "tokens/s",
             "streams": {
-              "1": 99,
-              "4": 269,
-              "8": 340,
-              "16": 455
+              "1": 100,
+              "4": 263,
+              "8": 341,
+              "16": 448
             },
-            "prompt": 2249,
-            "note": "1 and 16 streams and the prompt speed are from the faster prompt build."
+            "prompt": 2190,
+            "note": null
           },
           "kv_limit_tokens": 276288,
           "long_chats": {
@@ -309,7 +326,8 @@
             "--slots",
             "16"
           ],
-          "server": "/home/agents/asrock-llm/build/blueshift-kv-06492934/xenithium-server"
+          "server": "/home/agents/asrock-llm/build/xenithium-upmerge-d2656c6a/xenithium-server",
+          "kv_store": true
         },
         "w8-int8": {
           "kv_format": "int8",
