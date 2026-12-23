@@ -29,6 +29,7 @@
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -133,7 +134,9 @@ double ev_us(const sycl::event &e) {
 // decode attention per 64-row batch); int8 q.k as hi + lo codes with P hi only (qk 1 -> 2), no W4A8 (the checkpoint is
 // affine W4A16). Applied over whatever the caller asked; prefill_slices stays the caller's (the bit-identical scaffold).
 // Arch muse_glimmer takes the same (its Linears are dense: no W4 GEMM runs).
-ModelOptions arch_options(ModelOptions o, bool llama, bool windowed) {
+// A BF16 checkpoint (Config::w_dense) has no int4 matrix: no W4A8, whose norms may leave the bf16 xn unwritten.
+ModelOptions arch_options(ModelOptions o, bool llama, bool windowed, bool w_dense) {
+  if (w_dense) o.prefill_w4_a8 = false;
   if (llama) {
     if (o.prefill_attn != k::kGqaAttnBatch) o.prefill_attn = k::kGqaAttnFa;
     if (o.prefill_attn_qk == 1) o.prefill_attn_qk = 2;
@@ -151,8 +154,21 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool windowed) {
 }
 
 void Model::apply_arch_options() {
-  opt_ = arch_options(opt_, cfg_.llama(), cfg_.windowed());
-  if (cfg_.llama() || cfg_.windowed()) k::w4a16_pf_set_a8(false);  // (process-wide)
+  opt_ = arch_options(opt_, cfg_.llama(), cfg_.windowed(), cfg_.w_dense);
+  if (cfg_.llama() || cfg_.windowed() || cfg_.w_dense) k::w4a16_pf_set_a8(false);  // (process-wide)
+}
+
+// The many-row q|k|v and q|k|v|z projections of a layer into fp32 rows (sc.qkv_ready / qkvz_ready): the int4 or the
+// dense matrix.
+static void pf_project(sycl::queue &q, int rows, const k::gqa_bf16 *x, int H, const k::GqaWeights &w, float *y) {
+  const int n = w.qkv_n();
+  if (w.dense()) k::pf_dense(q, rows, w.qkv_d, x, H, k::PfOut{.f32 = y, .ld = n});
+  else k::w4a16_gemm_pf(q, rows, x, H, w.qkv.w, w.qkv.scales, y, n, n, w.qkv.k);
+}
+static void pf_project(sycl::queue &q, int rows, const k::gdn_bf16 *x, int H, const k::GdnWeights &w, float *y) {
+  const int n = w.qkvz.n;
+  if (!w.qkvz4.w) k::pf_dense(q, rows, w.qkvz, x, H, k::PfOut{.f32 = y, .ld = n});
+  else k::w4a16_gemm_pf(q, rows, x, H, w.qkvz4.w, w.qkvz4.scales, y, n, w.qkvz4.n, H);
 }
 
 // The W4A8 body that auto picks: on one card (no two-card sums, so no sends hide the consumer GEMMs) the direct body;
@@ -491,6 +507,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (muse && (loads_mtp(opt) || opt.dflash_tree > 0))  // no MTP layer, and the rings lack the tree verify's KV move
     throw std::invalid_argument("qwen35 model: arch muse_glimmer drafts chains from a DFlash 2 checkpoint (mtp / mtp_from 0, dflash_tree 0)");
   if (muse && !opt.lora_dir.empty()) throw std::invalid_argument("qwen35 model: arch muse_glimmer takes no adapter (its Linears are dense)");
+  if (!muse && cfg_.w_dense && !opt.lora_dir.empty())
+    throw std::invalid_argument("qwen35 model: a BF16 checkpoint takes no adapter (the adapter paths run on the int4 Linears)");
   if (opt.dense_bytes != 1 && opt.dense_bytes != 2) throw std::invalid_argument("qwen35 model: dense_bytes 1 or 2");
   apply_arch_options();
   const int C = static_cast<int>(fab.size());
@@ -1403,7 +1421,7 @@ size_t sliding_ring_bytes(const AttnSet &attn, int ring_rows, int slots, int car
 
 size_t sliding_ring_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   const bool eight_rows = cfg.llama() || cfg.flint;
-  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed());
+  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed(), cfg.w_dense);
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
   size_t most = 0;
@@ -3411,15 +3429,15 @@ bool Model::pf_step(int layers) {
       if (pre_in && full) {
         const k::GqaWeights &w = attn_.w[c][l];
         proj = [&](int lo, int hi) {
-          k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n, w.qkv.n,
-                           w.qkv.n, w.qkv.k);
-          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n);
+          const bf16 *x = cd.pf_xn + static_cast<size_t>(lo) * H;
+          float *y = cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv_n();
+          pf_project(q, hi - lo, x, H, w, y);
+          k::gqa_lora_qkv(q, hi - lo, x, w, y);
         };
       } else if (pre_in) {
         const k::GdnWeights &w = gdn_.w[c][l];
         proj = [&](int lo, int hi) {
-          k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkvz4.w, w.qkvz4.scales, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n,
-                           w.qkvz.n, w.qkvz4.n, H);
+          pf_project(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n);
         };
       }
       // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
@@ -3462,13 +3480,13 @@ bool Model::pf_step(int layers) {
         if (multi) {  // q|k|v and o over all rows, the K / V writes and the attention per segment
           auto &q = fab_.compute(c);
           const k::GqaWeights &w = attn_.w[c][l];
-          k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y, w.qkv.n, w.qkv.n, w.qkv.k);
+          pf_project(q, m, cd.pf_xn, H, w, cd.pf_gqa.y);
           k::gqa_lora_qkv(q, m, cd.pf_xn, w, cd.pf_gqa.y);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
             k::GqaRowsScratch ss = cd.pf_gqa;
             ss.qkv_ready = true, ss.o_later = true;
-            ss.y += r0 * static_cast<size_t>(w.qkv.n);
+            ss.y += r0 * static_cast<size_t>(w.qkv_n());
             ss.attn += r0 * static_cast<size_t>(ash.o_k());
             k::GqaShape as = ash;
             as.rope_rows = sg.rope ? cd.pf_rope + r0 * static_cast<size_t>(ash.rot) : nullptr;  // (a zero delta: the rope by position)
@@ -3566,7 +3584,7 @@ bool Model::pf_step(int layers) {
           const auto gs = gdn_.shape_of(static_cast<int>(c));
           k::PairRowsWire pw = cd.pf_wire;
           pw.split = split;
-          k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkvz4.w, w.qkvz4.scales, cd.pf_gdn.yq, w.qkvz.n, w.qkvz4.n, H);
+          pf_project(q, m, cd.pf_xn, H, w, cd.pf_gdn.yq);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
             const k::GdnState g = gdn_view(cd.gdn[l], sg.slot);

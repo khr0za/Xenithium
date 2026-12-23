@@ -80,14 +80,16 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DENSE_BYTES", .flag = "--dense-bytes", .label = "Dense trunk precision", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kDenseBytesChoices}, .bind = bind<&serve::Options::dense_bytes>(), .value_hint = "1|2",
      .needs = {Capability::moe_numerics}, .output = Output::numerics, .moves_memory = true,
-     .brief = "qwen38 and muse_glimmer: precision of the dense weights in VRAM.\n"
+     .brief = "qwen38, muse_glimmer and the BF16 Qwen3.8-27B: precision of the dense weights in VRAM.\n"
          "\n"
-         "`1`  int8 converted at load (the default): one scale per row, on muse_glimmer one per 32 weights (its `lm_head` stays bf16)\n"
+         "`1`  int8 converted at load (the default): one scale per row, on muse_glimmer and the BF16 Qwen3.8-27B one per 32 weights "
+         "(their `lm_head` stays bf16)\n"
          "`2`  bf16 dense trunk, shared experts, and `lm_head` while routed experts keep their checkpoint format; on muse_glimmer every matrix, "
-         "its drafter's too\n"
+         "its drafter's too; on the BF16 Qwen3.8-27B every matrix of the model\n"
          "\n"
          "Gives (`2`): + quality closer to the BF16 model, especially with 8-bit routed experts.\n"
          "Takes (`2`): - VRAM for the wider weights, leaving less room for hot experts or KV (muse_glimmer: about 11 GiB per card of two).\n"
+         "Note: an int4 Qwen3.8-27B checkpoint keeps its int4 weights at both values.\n"
          "Output: a numerics change with `2`."},
     {.key = "XEN_PREFILL_DENSE", .flag = "--prefill-dense", .label = "Prefill dense trunk", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillDenseChoices}, .bind = bind<&serve::Options::prefill_dense>(), .value_hint = "w8a8|w8a8-row|w8a16",

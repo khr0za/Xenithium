@@ -157,7 +157,7 @@ struct ModelOptions {
   // A DFlash 2 block drafter (dflash.hpp) from this directory instead of the MTP layer (mtp is then ignored): a verify
   // carries up to 8 rows of one sequence (the GDN's 8-row log), the drafter reads the target's features. Its matrices
   // int8 per row (1) or bf16 (2); the draft vocabulary is mtp_vocab.
-  int dense_bytes = 1;  // arch muse_glimmer: its Linears as int8 group-32 rows (1) or BF16 (2); the other archs read their checkpoint's int4
+  int dense_bytes = 1;  // a BF16 checkpoint's Linears (muse_glimmer, Qwen3.8-27B) as int8 group-32 rows (1) or BF16 (2); an int4 one's stay int4
   std::string dflash_dir;
   int dflash_dense_bytes = 1;
   bool dflash_profile = false;  // diagnostic: DFlashOptions:profile (stage wall times; waits inside the pass)
@@ -345,8 +345,9 @@ namespace trained_qsa { class Device; }
 // one factor for every request. The rotary table holds the context's rows, then each tier's.
 [[nodiscard]] std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt);
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
-// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds).
-[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool windowed);
+// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds), and
+// no W4A8 on dense Linears (Config::w_dense).
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool windowed, bool w_dense);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
 [[nodiscard]] bool loads_mtp(const ModelOptions &opt);

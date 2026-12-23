@@ -35,6 +35,7 @@
 #include "xenithium/arch/common/dspine_head.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/load/dense_layout.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -1184,6 +1185,106 @@ void qwen35_gptq_format() {
   fs::remove_all(dir);
 }
 
+// The unquantised Qwen3.8-27B (BF16, no quantization_config) on a sparse checkpoint with its real names and shapes: the
+// tensor map, the stores and the budget at both --dense-bytes values.
+void qwen35_bf16() {
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-q35-bf16-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  std::string types;
+  for (int l = 0; l < 64; ++l) types += std::string(l ? "," : "") + (l % 4 == 3 ? "\"full_attention\"" : "\"linear_attention\"");
+  auto config = [&](const std::string &quant) {
+    std::ofstream(dir / "config.json")
+        << R"({"model_type":"qwen3_5",)" + quant +
+               R"("text_config":{"attention_bias":false,"attn_output_gate":true,"full_attention_interval":4,"head_dim":256,"hidden_act":"silu",)"
+               R"("hidden_size":5120,"intermediate_size":17408,"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,)"
+               R"("linear_num_value_heads":48,"linear_value_head_dim":128,"max_position_embeddings":262144,"mtp_num_hidden_layers":1,)"
+               R"("mtp_use_dedicated_embeddings":false,"num_attention_heads":24,"num_hidden_layers":64,"num_key_value_heads":4,)"
+               R"("output_gate_type":"swish","partial_rotary_factor":0.25,"rms_norm_eps":1e-06,"rope_parameters":{"rope_theta":10000000,)"
+               R"("rope_type":"default","mrope_section":[11,11,10],"mrope_interleaved":true},"tie_word_embeddings":false,"vocab_size":248320,)"
+               "\"layer_types\":[" + types + "]}}";
+    return m::ModelConfig::load(dir.string());
+  };
+  std::string msg;
+  const bool refused = throws([&] { (void)xenithium::arch::qwen35::Config::parse(config(R"("quantization_config":{"quant_method":"fp8"},)")); }, &msg);
+  expect(refused && msg.find("quant_method 'fp8'") != std::string::npos,
+         "qwen35 bf16: another quantization_config is still refused (" + msg + ")");
+  const auto cfg = config("");
+  const auto c = xenithium::arch::qwen35::Config::parse(cfg);
+  expect(c.w_dense && c.w_bits == 16 && c.w_group == 32 && c.packed_name("a") == "a.weight" && !c.muse, "qwen35 bf16: no quantization_config = dense Linears");
+
+  struct Entry {
+    std::string name;
+    std::vector<int64_t> shape;
+  };
+  const std::string P = "model.language_model.";
+  std::vector<Entry> ts = {{"lm_head.weight", {248320, 5120}}, {P + "embed_tokens.weight", {248320, 5120}}, {P + "norm.weight", {5120}}};
+  for (int l = 0; l < 64; ++l) {
+    const std::string L = P + "layers." + std::to_string(l) + ".", A = L + "self_attn.", G = L + "linear_attn.";
+    ts.push_back({L + "input_layernorm.weight", {5120}}), ts.push_back({L + "post_attention_layernorm.weight", {5120}});
+    if (l % 4 == 3)
+      for (Entry e : {Entry{"q_proj", {12288, 5120}}, Entry{"k_proj", {1024, 5120}}, Entry{"v_proj", {1024, 5120}}, Entry{"o_proj", {5120, 6144}}, Entry{"q_norm", {256}},
+                      Entry{"k_norm", {256}}})
+        ts.push_back({A + e.name + ".weight", e.shape});
+    else
+      for (Entry e : {Entry{"in_proj_qkv.weight", {10240, 5120}}, Entry{"in_proj_z.weight", {6144, 5120}}, Entry{"out_proj.weight", {5120, 6144}},
+                      Entry{"in_proj_a.weight", {48, 5120}}, Entry{"in_proj_b.weight", {48, 5120}}, Entry{"conv1d.weight", {10240, 1, 4}}, Entry{"A_log", {48}},
+                      Entry{"dt_bias", {48}}, Entry{"norm.weight", {128}}})
+        ts.push_back({G + e.name, e.shape});
+    ts.push_back({L + "mlp.gate_proj.weight", {17408, 5120}}), ts.push_back({L + "mlp.up_proj.weight", {17408, 5120}}), ts.push_back({L + "mlp.down_proj.weight", {5120, 17408}});
+  }
+  auto write = [&] {  // the header alone: the data is a hole of the right length
+    std::string h = "{";
+    uint64_t off = 0;
+    for (const Entry &t : ts) {
+      uint64_t n = 2;
+      std::string shape;
+      for (const int64_t d : t.shape) shape += (shape.empty() ? "" : ",") + std::to_string(d), n *= static_cast<uint64_t>(d);
+      h += (h.size() > 1 ? ",\"" : "\"") + t.name + "\":{\"dtype\":\"BF16\",\"shape\":[" + shape + "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + n) + "]}";
+      off += n;
+    }
+    write_shard(dir / "model.safetensors", h + "}", "");
+    fs::resize_file(dir / "model.safetensors", fs::file_size(dir / "model.safetensors") + off);
+    return m::Checkpoint::open(dir.string());
+  };
+  const auto arch = m::open_arch(cfg);
+  const auto ck = write();
+  const auto bad = arch->validate(ck, nullptr);
+  expect(arch->id() == "qwen35" && bad.empty(), "qwen35 bf16: validate() takes the release's names and shapes" + (bad.empty() ? "" : ": " + bad[0]));
+
+  using Store = m::DenseSpec::Store;
+  for (const int cards : {1, 2})
+    for (const int db : {1, 2}) {
+      m::DeployParams p;
+      p.cards = cards, p.dense_bytes = db, p.embed_on_host = true;
+      const auto plan = arch->dense_plan(ck, p);
+      size_t placed = 0, linears = 0, off_store = 0;
+      for (const auto &sp : plan) {
+        placed += 1 + sp.append.size();
+        const bool lin = sp.name.find("_proj") != std::string::npos && sp.name.find("in_proj_a") == std::string::npos && sp.name.find("in_proj_b") == std::string::npos;
+        linears += lin;
+        if (lin ? sp.store != (db == 1 ? Store::i8g32 : Store::bf16) : sp.name == "lm_head.weight" ? sp.store != Store::bf16 : sp.store != Store::raw) ++off_store;
+      }
+      const std::string at = "qwen35 bf16 (dense_bytes " + std::to_string(db) + ", " + std::to_string(cards) + " card(s)): ";
+      expect(placed == ts.size() && linears == 256 && off_store == 0, at + "every tensor placed once, 256 Linears " + (db == 1 ? "int8 group-32" : "bf16") + ", the lm_head bf16");
+      const auto bytes = xenithium::load::dense_card_bytes(ck, plan, cards);
+      double weights = 0, mlp = 0;
+      for (const auto &r : arch->budget(ck, p).rows) {
+        if (r.name.rfind("KV", 0) != 0) weights += r.resident_bytes;
+        if (r.name.rfind("dense MLP", 0) == 0) mlp = r.resident_bytes;
+      }
+      expect(mlp == 64.0 * 3 * 17408 * 5120 * (db == 1 ? 1.0625 : 2.0) / cards, at + "the MLP costs " + (db == 1 ? "1.0625" : "2") + " bytes per weight");
+      const double off = weights / static_cast<double>(bytes[0]) - 1;
+      expect(std::fabs(off) < 2e-3, at + "the budget's weights within 0.2 % of the store's (" + std::to_string(weights / (1 << 30)) + " GiB per card, off by " +
+                                        std::to_string(off * 100) + " %)");
+    }
+
+  ts.erase(ts.begin());
+  expect(arch->validate(write(), nullptr) == std::vector<std::string>{"missing lm_head.weight"}, "qwen35 bf16: validate() names a missing lm_head");
+  fs::remove_all(dir);
+}
+
 void mtp35_plan() {
   using R = std::vector<std::pair<int64_t, int64_t>>;
   const R ranges{{0, 98304}, {248000, 248128}};
@@ -1729,6 +1830,7 @@ int main() {
     dflash_gptq_dequant();
     dspine_gptq_lm_head();
     qwen35_gptq_format();
+    qwen35_bf16();
     dflash_gptq_plan();
     mtp35_plan();
     select_share();

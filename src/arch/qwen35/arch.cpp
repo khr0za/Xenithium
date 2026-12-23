@@ -1,6 +1,7 @@
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/settings.hpp"
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/kernels/pack.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -80,9 +81,11 @@ Config Config::parse(const ModelConfig &mc) {
   // (gptqmodel's GPTQ: top-level bits / group_size / sym / format, the tensors in the auto_gptq orientation)
   const json::Value *q = mc.root().get("quantization_config");
   if (!q) q = t.get("quantization_config");
-  if (!q) invariant("quantization_config missing (only int4 W4A16 checkpoints are served)");
-  c.w_method = ModelConfig::str_or(*q, "quant_method", "");
-  if (c.w_method == "compressed-tensors") {
+  c.w_method = q ? ModelConfig::str_or(*q, "quant_method", "") : "none";
+  if (!q) {  // the unquantised release: every Linear a BF16 `.weight`, stored int8 group-32 or BF16 (dense_plan)
+    c.w_dense = true, c.w_sym = true;
+    c.w_bits = 16, c.w_group = kernels::kI8G32;
+  } else if (c.w_method == "compressed-tensors") {
     c.w_format = ModelConfig::str_or(*q, "format", "");
     const json::Value &groups = ModelConfig::need(*q, "config_groups");
     if (!groups.is_object() || groups.obj.size() != 1) invariant("quantization_config.config_groups (want exactly one group)");
@@ -145,7 +148,7 @@ Config Config::parse(const ModelConfig &mc) {
       if (2 * sum != rot) invariant("mrope_section does not sum to half the rotary dims");
     }
   }
-  if (c.w_bits != 4 || c.w_group != 128 || !c.w_sym) invariant("weights must be symmetric int4, group 128");
+  if (!c.w_dense && (c.w_bits != 4 || c.w_group != 128 || !c.w_sym)) invariant("weights must be symmetric int4, group 128");
   if (c.hidden % c.w_group || c.inter % c.w_group || c.lin_qkv() % c.w_group || (c.q_heads * c.head_dim) % c.w_group)
     invariant("a Linear's input dim is not a multiple of the group");
   if (c.tie_embeddings) invariant("tied embeddings are not expected in this family");
@@ -191,8 +194,9 @@ class Qwen35 final : public model::Arch {
       << ", output gate " << (c_.attn_output_gate ? "yes (q | gate per head)" : "no") << ", q/k norm\n"
       << "  GDN: " << c_.lin_k_heads << " k / " << c_.lin_v_heads << " v heads x " << c_.lin_k_dim << "/" << c_.lin_v_dim
       << ", conv " << c_.conv_kernel << ", gate " << c_.output_gate << "\n"
-      << "  MLP: dense SwiGLU, inter " << c_.inter << "; Linears int" << c_.w_bits << " group " << c_.w_group
-      << (c_.w_sym ? " sym" : " asym") << " (" << c_.w_method << " " << c_.w_format
+      << "  MLP: dense SwiGLU, inter " << c_.inter << "; Linears "
+      << (c_.w_dense ? "bf16 (stored as int8 with a bf16 scale per " + std::to_string(c_.w_group) + " weights, or as bf16"
+                     : "int" + std::to_string(c_.w_bits) + " group " + std::to_string(c_.w_group) + (c_.w_sym ? " sym" : " asym") + " (" + c_.w_method + " " + c_.w_format)
       << "; in_proj_a/b and lm_head bf16)\n"
       << "  positions " << c_.max_positions << ", rms eps " << c_.rms_eps << ", MTP layers in config " << c_.mtp_layers
       << (c_.mtp_dedicated_embeddings ? " (own embeddings)" : " (shared embeddings)");
@@ -245,9 +249,11 @@ class Qwen35 final : public model::Arch {
         bad.push_back(name + ": " + t->dtype_str + " " + fmt(t->shape) + ", want BF16 / F16 " + fmt(shape));
     };
     const int64_t pack = 32 / c_.w_bits, G = c_.w_group;
-    // An int4 Linear of n output rows and k inputs, in the checkpoint's layout.
+    // A trunk Linear of n output rows and k inputs, in the checkpoint's layout.
     auto want_w4 = [&](const std::string &module, int64_t n, int64_t k) {
-      if (c_.w_gptq()) {
+      if (c_.w_dense) {
+        want2(module + ".weight", {n, k});
+      } else if (c_.w_gptq()) {
         want(module + ".qweight", DType::i32, {k / pack, n});
         want(module + ".scales", DType::f16, {k / G, n});
         want(module + ".qzeros", DType::i32, {k / G, n / pack});
@@ -260,7 +266,7 @@ class Qwen35 final : public model::Arch {
     const int64_t H = c_.hidden, I = c_.inter;
     want2(T("embed_tokens.weight"), {c_.vocab, H});
     // The head: a bf16 / f16 weight, or an int4-only head (the checkpoint's lm_head.qweight, no bf16 rows)
-    if (ck.find("lm_head.qweight"))
+    if (!c_.w_dense && ck.find("lm_head.qweight"))
       want_w4("lm_head", c_.vocab, H);
     else
       want2("lm_head.weight", {c_.vocab, H});
@@ -370,11 +376,12 @@ class Qwen35 final : public model::Arch {
   //   norms replicated; lm_head: vocab rows split; embedding: pinned host.
   // int4 Linears are Store::w4 under their packed name (`weight_packed` or `qweight`; the loader reads
   // the scales beside it, `w4_layout` says which orientation); bf16 matrices follow `dense_bytes`.
+  // In a BF16 checkpoint (`w_dense`) the Linears are Store::i8g32 (dense_bytes 1) or bf16 (2); its lm_head stays bf16.
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     using S = model::DenseSpec;
     std::vector<S> out;
-    const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
-    const S::Store lin = S::Store::w4;
+    const S::Store mat = p.dense_bytes == 1 && !c_.w_dense ? S::Store::i8 : S::Store::bf16;
+    const S::Store lin = !c_.w_dense ? S::Store::w4 : p.dense_bytes == 1 ? S::Store::i8g32 : S::Store::bf16;
     auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer, std::vector<int64_t> sections = {}) {
       if (!ck.find(name)) throw std::runtime_error("qwen35 dense plan: missing " + name);
       S sp;
@@ -395,7 +402,7 @@ class Qwen35 final : public model::Arch {
     add(T("embed_tokens.weight"), S::Split::host, S::Store::raw, Component::embedding, -1);
     if (ck.find("lm_head.weight"))
       add("lm_head.weight", S::Split::rows, mat, Component::lm_head, -1);
-    else if (ck.find("lm_head.qweight"))  // an int4-only head: kept int4 under the bf16 head's name
+    else if (!c_.w_dense && ck.find("lm_head.qweight"))  // an int4-only head: kept int4 under the bf16 head's name
       add("lm_head.qweight", S::Split::rows, S::Store::w4, Component::lm_head, -1);
     else
       throw std::runtime_error("qwen35 dense plan: missing lm_head (weight or qweight)");
@@ -450,8 +457,10 @@ model::Budget Qwen35::budget(const model::Checkpoint &ck, const model::DeployPar
   // A bf16 [rows][cols] weight stored at the dense precision (8-bit adds one fp32 scale per row).
   auto dense = [&](double rows, double cols, double split) { return rows * cols * db / split + (db == 1 ? rows / split * 4 : 0); };
   auto bf16 = [&](double rows, double cols, double split) { return rows * cols * 2 / split; };
-  // A pack-quantized Linear as stored: int4 codes + one fp16 scale per (row, group of k).
-  auto w4 = [&](double rows, double cols, double split) { return rows * cols / split * (c_.w_bits / 8.0 + 2.0 / c_.w_group); };
+  // A trunk Linear as stored: int4 or int8 codes + one fp16 / bf16 scale per (row, group of k), or bf16.
+  const double wb = !c_.w_dense ? c_.w_bits / 8.0 + 2.0 / c_.w_group : p.dense_bytes == 1 ? 1.0 + 2.0 / c_.w_group : 2.0;
+  const std::string fmt = !c_.w_dense ? "int4 g128" : p.dense_bytes == 1 ? "int8 g32" : "bf16";
+  auto lin_bytes = [&](double rows, double cols, double split) { return rows * cols / split * wb; };
 
   model::Budget b;
   const double H = c_.hidden, I = c_.inter;
@@ -466,22 +475,22 @@ model::Budget Qwen35::budget(const model::Checkpoint &ck, const model::DeployPar
     else row("embedding", table, 0, "replicated table");
   }
   {
-    const double lm = dense(static_cast<double>(c_.vocab), H, C);
+    const double lm = c_.w_dense ? bf16(static_cast<double>(c_.vocab), H, C) : dense(static_cast<double>(c_.vocab), H, C);
     row("lm_head", lm, lm, "vocab-parallel, each card a contiguous half of the rows (bf16 in the checkpoint)");
   }
   {
     const double QD = static_cast<double>(c_.q_heads) * c_.head_dim, KD = static_cast<double>(c_.kv_heads) * c_.head_dim;
-    const double per = w4(c_.q_rows(), H, C) + w4(KD, H, C) * 2 + w4(H, QD, C);
-    row("attention x" + std::to_string(full), per * full, per * full, "int4 g128; heads split (q | gate, k, v one GEMM)");
+    const double per = lin_bytes(c_.q_rows(), H, C) + lin_bytes(KD, H, C) * 2 + lin_bytes(H, QD, C);
+    row("attention x" + std::to_string(full), per * full, per * full, fmt + "; heads split (q | gate, k, v one GEMM)");
   }
   {
     const double V = static_cast<double>(c_.lin_v_heads) * c_.lin_v_dim;
-    const double per = w4(c_.lin_qkv(), H, C) + w4(V, H, C) + bf16(2.0 * c_.lin_v_heads, H, C) + w4(H, V, C) + bf16(c_.lin_qkv(), c_.conv_kernel, C);
-    row("linear attention (GDN) x" + std::to_string(lin), per * lin, per * lin, "int4 g128; heads split; a / b projections bf16");
+    const double per = lin_bytes(c_.lin_qkv(), H, C) + lin_bytes(V, H, C) + bf16(2.0 * c_.lin_v_heads, H, C) + lin_bytes(H, V, C) + bf16(c_.lin_qkv(), c_.conv_kernel, C);
+    row("linear attention (GDN) x" + std::to_string(lin), per * lin, per * lin, fmt + "; heads split; a / b projections bf16");
   }
   {
-    const double per = w4(2 * I, H, C) + w4(H, I, C);
-    row("dense MLP x" + std::to_string(c_.layers), per * c_.layers, per * c_.layers, "int4 g128; gate | up by intermediate row, down along k");
+    const double per = lin_bytes(2 * I, H, C) + lin_bytes(H, I, C);
+    row("dense MLP x" + std::to_string(c_.layers), per * c_.layers, per * c_.layers, fmt + "; gate | up by intermediate row, down along k");
   }
   {
     const double norms = bf16(2.0 * c_.layers + 1, H, 1) + bf16(2.0 * full, c_.head_dim, 1) + bf16(lin, c_.lin_v_dim, 1);
@@ -624,7 +633,7 @@ std::vector<model::DenseSpec> mtp_dense_plan(const model::Checkpoint &ck, int de
 model::ArchEntry entry() {
   return {
       "qwen35",
-      "Qwen3.8-27B / Qwen3.5 dense (qwen3_5): hybrid GDN + gated GQA, dense SwiGLU MLP, compressed-tensors int4 W4A16",
+      "Qwen3.8-27B / Qwen3.5 dense (qwen3_5): hybrid GDN + gated GQA, dense SwiGLU MLP, int4 W4A16 or BF16",
       "dense Qwen3.8-27B",
       "qwen3_5",
       [](const ModelConfig &mc) {

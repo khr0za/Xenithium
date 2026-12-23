@@ -40,6 +40,17 @@ namespace {
 // The cards these archs run on: --tp 1 one, else two (serve::cards_for refuses --tp 4 here, qwen38's).
 int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
 
+// The BF16 Qwen3.8-27B (no quantization_config): its Linears are dense (Config::w_dense). An unreadable directory is not
+// (the load fails with its own message).
+bool bf16_27b(const serve::Options &o, std::string_view arch_id) {
+  if (arch_id != "qwen35") return false;
+  try {
+    return Config::parse(model::ModelConfig::load(o.model_dir)).w_dense;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
 // The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off. What it
 // refuses is its settings profile's (src/arch/<id>/settings.cpp: serve::open_backend checks it first).
 serve::Options resolve(serve::Options o, std::string_view arch_id) {
@@ -76,7 +87,14 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
     o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_mtp_from = 0, o.draft_vocab = 0, o.drafter_int4 = 0;
     return o;
   }
-  if (!llama && !flint) return o;
+  if (bf16_27b(o, arch_id)) {
+    o.lm_head = "bf16", o.prefill_w4 = "dequant";  // no int4 matrix (as muse_glimmer)
+    return o;
+  }
+  if (!llama && !flint) {
+    o.dense_bytes = 1;  // the int4 checkpoints' own formats: --dense-bytes is the BF16 checkpoint's
+    return o;
+  }
   const char *name = llama ? "llama" : "flint";
   if (llama && o.drafter != 0 && !o.drafter_model.empty())  // a launcher env shared with qwen35 may carry one: ignored, said once
     std::fprintf(stderr, "server: arch %s serves without a drafter (--drafter-model %s ignored)\n", name, o.drafter_model.c_str());
@@ -109,7 +127,7 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
 ModelOptions model_options(const serve::Options &o, std::string_view arch_id) {
   const bool flint = arch_id == "flint", muse = arch_id == "muse_glimmer";
   ModelOptions mo;
-  if (muse) mo.dense_bytes = o.dense_bytes;
+  if (muse || arch_id == "qwen35") mo.dense_bytes = o.dense_bytes;  // (resolve: 1 on an int4 checkpoint)
   mo.slots = o.slots;
   mo.step_rows = o.step_rows_or(32);  // 32 = the default (the model runs llama / flint at 8)
   mo.context = o.context;
@@ -150,7 +168,7 @@ ModelOptions model_options(const serve::Options &o, std::string_view arch_id) {
   // the prefill two-card sums (split and rows wires, the drafters' too) on bf16 partials
   mo.prefill_wire_bf16 = o.prefill_wire != "fp32";  // auto = bf16
   mo.yarn_tiers = o.yarn_tiers == "on";
-  mo.head_w4 = !flint && !muse && o.lm_head != "int8";  // lm_head.qweight (arch flint, muse_glimmer: the lm_head as loaded)
+  mo.head_w4 = !flint && !muse && o.lm_head != "int8" && o.lm_head != "bf16";  // lm_head.qweight (arch flint, the BF16 checkpoints: the lm_head as loaded)
   mo.head_rescore = !flint && o.lm_head == "int4-rescore" ? o.lm_head_tiles : 0;
   mo.draft_head = o.draft_head == "auto" ? -1 : o.draft_head == "int4" ? 1 : 0;
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // (arch flint: its ring windows in the snapshot)
@@ -202,6 +220,7 @@ LoraVram lora_vram(const serve::Options &o, const Config &c, int cards, int chun
   if (o.lora.empty()) return {};
   constexpr double G = 1073741824.0;
   try {
+    if (c.w_dense) throw std::runtime_error("a BF16 checkpoint takes no adapter (serve it with an int4 checkpoint)");
     const model::Adapter adapter = model::Adapter::open(o.lora, c.prefix + "layers.");
     const LoraPlan p = lora_plan(c, adapter, cards);
     // (the MLP's unfused gate | up rows the adapter needs: model_vram, Mlp::rows_bytes_of)
@@ -226,7 +245,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
   const Config c = llama ? arch::llama::parse_config(cfg) : flint ? arch::flint::runtime_config(cfg) : muse ? arch::muse_glimmer::runtime_config(cfg) : Config::parse(cfg);
   model::DeployParams p;
   p.cards = C, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4";
-  if (muse) p.dense_bytes = o.dense_bytes;
+  if (muse || dense27) p.dense_bytes = o.dense_bytes;
   const model::Budget b = arch->budget(ck, p);
   // the drafters: the MTP layer (the dense 27B's own; with a block drafter only when --drafter-mtp-from > 0), DFlash 2 / DSpine
   int block = 0;  // 1 DFlash 2, 2 DSpine
@@ -472,7 +491,8 @@ class Backend final : public serve::Backend {
                  std::to_string(m.drafter()->draft_vocab()) + ")";
     const char *what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)"
                        : arch_ == "muse_glimmer" ? (o_.dense_bytes == 2 ? "muse_glimmer (BF16 weights, qwen35 runtime, step graphs)" : "muse_glimmer (int8 group-32 weights, qwen35 runtime, step graphs)")
-                       : "qwen35";
+                       : !m.config().w_dense ? "qwen35"
+                       : o_.dense_bytes == 2 ? "qwen35 (BF16 weights)" : "qwen35 (int8 group-32 weights)";
     std::fprintf(stderr, "server: %s model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s, prefill chunk %d (attention %s, W4 %s), lm_head %s, W4 split %d items; %s\n",
                  what, m.load_seconds(), tp_desc.c_str(), m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), m.prefill_chunk(), o_.prefill_attn.c_str(),
                  o_.prefill_w4.c_str(), head_desc.c_str(), o_.w4_items, drafter.c_str());
