@@ -15,6 +15,7 @@
 // each TP2 half; slot rows a route does not carry stay untouched. A 1-row step runs gate_up's 1 KiB form. Steps of 33,
 // 63 and 64 rows run the 64-row shape (two mask words, ranked entries) on ragged slots: one of every row (whole 8-row
 // blocks and a tail), one across the mask words' boundary, one with rows 32 and up only, one with the last row only.
+// Prompt blocks: moe_rows with the block list against the segment kernels, bit for bit.
 // Block checks (bounded): moe_decode and moe_rows end to end on real-valued data (synthetic experts, and the FP8
 // checkpoint's own layers when present: $XEN_FP8_CKPT, default ~/models/qwen4-35b-a3b-fp8, only the routed experts
 // read): top-8 ids == the host reference's, run-to-run bit-identical, a8 refused, and out within the int4 MoE gate's
@@ -1080,6 +1081,54 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
   expect(sum.ok(), what);
 }
 
+// ---- the block list (MoeRowsScratch::blk, moe_rows_fp8_blk.cpp) against the segment kernels: the same bits ------------
+// 300 rows, each a scaled copy of one of x's rows (a scale keeps the route), so that some experts get several full
+// blocks and others a few rows; the first 5, 45, 70 and all of them.
+void test_rows_blocks(xenithium::Fabric &f, Bank &b, const std::vector<float> &x) {
+  constexpr int kRows = 300;
+  const int H = b.H, base = static_cast<int>(x.size()) / H;
+  std::vector<float> xs(static_cast<size_t>(kRows) * H);
+  for (int r = 0; r < kRows; ++r) {
+    const int from = r < base ? r : r < 230 ? 0 : r < 270 ? 1 : r % base;
+    for (int i = 0; i < H; ++i) xs[static_cast<size_t>(r) * H + i] = x[static_cast<size_t>(from) * H + i] * (1.f + static_cast<float>(r) / 256.f);
+  }
+  const auto xb = bf_bits_of(xs);
+  for (const int cards : {1, 2})
+    for (int c = 0; c < cards; ++c) {
+      Dev d = make_dev(f, b, cards, c, xb, kRows);
+      if (!k::moe_rows_fp8_blk_shape(d.s)) throw std::runtime_error("test_rows_blocks: shape");
+      k::MoeRowsScratch rb = d.rs;
+      const auto z = k::moe_rows_sizes(d.s, kRows, b.router_n);
+      rb.blk = static_cast<int32_t *>(f.alloc(0, z.blk * 4));
+      rb.blk_n = static_cast<int32_t *>(f.alloc(0, 64));
+      d.mem.push_back(rb.blk), d.mem.push_back(rb.blk_n);
+      k::MoeRowsWire rw;
+      rw.split = true, rw.rows_max = kRows;
+      for (const int M : {5, 45, 70, kRows}) {
+        const auto run = [&](const k::MoeRowsScratch &sc) {
+          k::moe_rows(*d.q, d.s, M, d.x, d.w, sc, cards > 1 ? &rw : nullptr, 0, d.out, false);
+          d.q->wait_and_throw();
+          const size_t n = static_cast<size_t>(M) * H;
+          if (cards > 1) return read_back<uint32_t>(*d.q, sc.part, n);
+          const auto o = read16(*d.q, d.out, n);
+          return std::vector<uint32_t>(o.begin(), o.end());
+        };
+        const auto seg = run(d.rs), blk = run(rb);
+        size_t off = 0;
+        for (size_t i = 0; i < seg.size(); ++i) off += seg[i] != blk[i];
+        const int nb = read_back<int32_t>(*d.q, rb.blk_n, 1)[0];
+        const auto bl = read_back<int32_t>(*d.q, rb.blk, static_cast<size_t>(nb) * 4);
+        int most = 0, least = 1 << 30;
+        for (int i = 0; i < nb; ++i) most = std::max(most, bl[static_cast<size_t>(i) * 4 + 2]), least = std::min(least, bl[static_cast<size_t>(i) * 4 + 2]);
+        char what[300];
+        std::snprintf(what, sizeof what, "%s rows TP%d card %d m %d: %d blocks of %d-%d rows == the segment kernels (%zu of %zu values differ)",
+                      b.name.c_str(), cards, c, M, nb, least, most, off, seg.size());
+        expect(off == 0, what);
+      }
+      free_dev(f, d);
+    }
+}
+
 // ---- W8A8: the int8 experts under moe_rows' a8 (int8 activations) --------------------------------------------------
 // One card, and a TP2 half in split mode: every segment's h against i8_gate_up_a8_ref, its y against i8_down_a8_ref
 // fed the device's h. The references' sums are integers, so only sigmoid and a quantisation tie can differ: the block
@@ -1305,6 +1354,7 @@ void run_bank(xenithium::Fabric &f, Bank &b, int R, const std::vector<int> &dec,
   for (const int M : rows_m) test_rows(f, b, x, M);
   if (b.i8)
     for (const int M : rows_m) test_rows_a8(f, b, x, M);
+  if (!b.i8) test_rows_blocks(f, b, x);
   test_row_invariance(f, b, x);
 }
 
