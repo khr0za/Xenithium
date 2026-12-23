@@ -1,5 +1,5 @@
 {
-  "server": "$ROOT/build/xenithium-upmerge-d2656c6a/xenithium-server",
+  "server": "$ROOT/build/xenithium-release-fb30b631/xenithium-server",
   "idle_minutes": 15,
   "load_timeout_s": 1200,
   "base_port": 8011,
@@ -55,8 +55,6 @@
         "2",
         "--slots",
         "16",
-        "--wire",
-        "fp32",
         "--reserve",
         "3.0"
       ],
@@ -91,12 +89,12 @@
           "speed": {
             "unit": "tokens/s",
             "streams": {
-              "1": 281,
-              "4": 633,
-              "8": 744,
-              "16": 843
+              "1": 282,
+              "4": 631,
+              "8": 739,
+              "16": 846
             },
-            "prompt": 8377,
+            "prompt": 8395,
             "note": null
           },
           "kv_limit_tokens": 819200,
@@ -218,8 +216,8 @@
             "unit": "tokens/s",
             "streams": {
               "1": 56,
-              "4": 187,
-              "8": 262,
+              "4": 188,
+              "8": 253,
               "16": 394
             },
             "prompt": 2234,
@@ -299,7 +297,7 @@
               "1": 100,
               "4": 263,
               "8": 341,
-              "16": 448
+              "16": 446
             },
             "prompt": 2190,
             "note": null
