@@ -1,6 +1,6 @@
 // Headless Chrome for the image checks. Modes:
 //   images  the made-up test pages (small_text, chart, wide, phone) as PNG
-//   coords  pages with named targets, each as PNG + JSON with the target rectangles
+//   coords  pages with named targets, each as PNG + JSON with the target rectangles (--all 1: about 100 in place of 40)
 //   drive   runs backoffice.html for loop.py: one JSON command per line in, one JSON answer per line out
 //
 // node browser.mjs images --playwright DIR --out DIR
@@ -171,6 +171,10 @@ async function coords(out) {
     for (const [name, html] of Object.entries(coordPages)) {
       const image = `${name}_${width}x${height}.png`;
       const page = await shoot(document_(coordCss, html()), width, height, path.join(out, image));
+      if (opt('all')) await page.evaluate(() => { // --all 1: every other control whose text is on the page only once
+        const text = e => e.innerText.replaceAll('\u00a0', ' ').trim(), all = [...document.querySelectorAll('button,a,label')];
+        for (const e of all) if (!e.dataset.t && text(e) && all.filter(o => text(o) === text(e)).length === 1) e.dataset.t = text(e), e.dataset.q = `Click "${text(e)}"`;
+      });
       const found = await page.evaluate(() => [...document.querySelectorAll('[data-t]')].map(e => {
         const b = e.getBoundingClientRect();
         if (!e.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2))) throw Error('hidden: ' + e.dataset.t);
