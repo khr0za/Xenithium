@@ -270,13 +270,6 @@ size_t match_tekken(const char32_t *c, size_t n, size_t i) {
     if (size_t e = try_alt2(i + 1)) return e;
   }
   if (size_t e = try_alt2(i)) return e;
-  if (uni::is_number(x)) {
-    size_t j = i;
-    while (j < n && uni::is_number(c[j])) ++j;
-    size_t len = j - i;
-    size_t take = len % 3;
-    return i + (take ? take : 3);
-  }
   auto is_other = [](char32_t ch) { return !uni::is_space(ch) && !uni::is_letter(ch) && !uni::is_number(ch); };
   {
     size_t j = n + 1;
@@ -1247,8 +1240,12 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
   }
   std::string piece;
   if (tekken) {
+    size_t digits = 0;  // the end of the digit run at i, counted once: a client can send a run of millions
     for (size_t i = 0; i < cps.size();) {
-      size_t j = match_tekken(cps.data(), cps.size(), i);
+      if (i >= digits && uni::is_number(cps[i]))
+        for (digits = i; digits < cps.size() && uni::is_number(cps[digits]);) ++digits;
+      const size_t head = i < digits ? (digits - i) % 3 : 0;  // groups of three from the run's end
+      size_t j = i < digits ? i + (head ? head : 3) : match_tekken(cps.data(), cps.size(), i);
       if (j <= i) j = i + 1;
       if (ascii) {
         bpe_tekken(text.substr(i, j - i), out);

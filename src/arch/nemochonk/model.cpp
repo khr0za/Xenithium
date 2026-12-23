@@ -310,9 +310,9 @@ struct Model::CardMem {
   k::PickWire pick_wire{};
 
   // Two-card all-reduce wires + DMA split-copy prefill all-reduce + W8A8 prefill scratch
-  uint32_t *wire_inbox = nullptr;
+  uint32_t *wire_inbox = nullptr, *ffn_wire_inbox = nullptr;  // sums of the hidden width, and of every other width
   uint32_t *wire_err = nullptr;
-  k::PairWire wire{};
+  k::PairWire wire{}, ffn_wire{};
   uint32_t *rows_wire_inbox = nullptr;
   uint32_t *rows_wire_err = nullptr;
   k::PairRowsWire rows_wire{};
@@ -372,10 +372,12 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int, int>, Entry> verify_map;
   // Keyed by (n_segs, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP.
   std::map<std::tuple<int, int, int, int, int, int>, Entry> accept_map;
+  int dropped = 0;  // times that all of them went for room
 };
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir, const ModelOptions &opt)
-    : fab_(fab),
+    : loader_(loader),
+      fab_(fab),
       cfg_(Config::parse(model::ModelConfig::load(model_dir))),
       nc_(static_cast<int>(fab.size())),
       slots_(std::max(1, opt.slots)),
@@ -1389,6 +1391,10 @@ void Model::alloc_state_and_scratch() {
     cm.wire_inbox = static_cast<uint32_t *>(cm.alloc_mail(fab_, c, w_words * sizeof(uint32_t)));
     cm.wire_err = static_cast<uint32_t *>(cm.alloc(fab_, c, sizeof(uint32_t)));
     k::pair_wire_init(q, H + cfg_.latent_dim, cm.wire_inbox, nc_);
+    // A slot's address depends on the sum's width, so sums of another width take their own inbox: in one inbox, a sum
+    // could write over the rows of the sum before it.
+    cm.ffn_wire_inbox = static_cast<uint32_t *>(cm.alloc_mail(fab_, c, w_words * sizeof(uint32_t)));
+    k::pair_wire_init(q, H + cfg_.latent_dim, cm.ffn_wire_inbox, nc_);
     q.memset(cm.wire_err, 0, sizeof(uint32_t));
 
     const size_t rw_words = k::pair_rows_wire_words(max_rows, H, nc_);
@@ -1541,8 +1547,10 @@ bool Model::kv_reserve(int slot, int64_t tokens) {
 void Model::link_cards(int max_rows) {
   const int H = cfg_.hidden;
   const bool quad = nc_ == k::kWireCardsMax;
-  k::WireQuad wq, rq;
-  for (int c = 0; c < nc_ && quad; ++c) wq.inbox[static_cast<size_t>(c)] = card_[c]->wire_inbox, rq.inbox[static_cast<size_t>(c)] = card_[c]->rows_wire_inbox;
+  k::WireQuad wq, fq, rq;
+  for (int c = 0; c < nc_ && quad; ++c)
+    wq.inbox[static_cast<size_t>(c)] = card_[c]->wire_inbox, fq.inbox[static_cast<size_t>(c)] = card_[c]->ffn_wire_inbox,
+    rq.inbox[static_cast<size_t>(c)] = card_[c]->rows_wire_inbox;
   for (int c = 0; c < nc_; ++c) {
     const int p = c ^ 1;
     auto &cm = *card_[c];
@@ -1550,11 +1558,14 @@ void Model::link_cards(int max_rows) {
     if (quad) cm.pick_wire.peer2_inbox = card_[c ^ 2]->pick_inbox;
     cm.wire = {cm.wire_inbox, card_[p]->wire_inbox, cm.wire_err};
     cm.wire.bf16 = wire_bf16_;
+    cm.ffn_wire = {cm.ffn_wire_inbox, card_[p]->ffn_wire_inbox, cm.wire_err};
+    cm.ffn_wire.bf16 = wire_bf16_;
     cm.rows_wire = {cm.rows_wire_inbox, card_[p]->rows_wire_inbox, cm.rows_wire_err, max_rows, H};
     cm.rows_wire.bf16 = wire_bf16_;
     if (quad) {
-      wq.card = rq.card = c;
+      wq.card = fq.card = rq.card = c;
       cm.wire.quad = wq;
+      cm.ffn_wire.quad = fq;
       cm.rows_wire.quad = rq;
     }
     k::PairSplit &sp = cm.split;
@@ -1611,6 +1622,21 @@ Model::SplitSum Model::split_sum(int rows, int n, float *CardMem::*part, bf16 *C
   return s;
 }
 
+// Before a graph is recorded: the queues are empty, and each card has room for it. The KV pool takes the memory that the
+// weights leave, and mixed traffic can record hundreds of graphs, so all of them go when little is left.
+void Model::graph_room() {
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  static const double room = util::env_real_or("XEN_GRAPH_ROOM_MIB", 128.0);
+  double lo = std::numeric_limits<double>::max();
+  for (int c = 0; c < nc_; ++c)
+    if (const auto vs = l0::vram_state(loader_.info(fab_.rank_index(static_cast<size_t>(c)))); vs.ok)
+      lo = std::min(lo, static_cast<double>(vs.free) / 1048576.0);
+  if (lo >= room) return;
+  if (!graphs_->dropped++)
+    std::fprintf(stderr, "nemochonk: step graphs: %.0f MiB free on the tighter card (< %.0f, XEN_GRAPH_ROOM_MIB): the recorded graphs start again\n", lo, room);
+  graphs_->map.clear(), graphs_->verify_map.clear(), graphs_->accept_map.clear();
+}
+
 sycl::event Model::all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out) {
   if (rows >= k::kPairSplitMinRows) {
     const SplitSum s = split_sum(rows, n, part, out);
@@ -1623,7 +1649,7 @@ sycl::event Model::all_reduce(int rows, int n, float *CardMem::*part, bf16 *Card
   for (int c = 0; c < nc_; ++c) {
     CardMem &cm = *card_[c];
     auto &q = fab_.compute(static_cast<size_t>(c));
-    const auto ev = rows <= 8 ? k::pair_reduce(q, rows, n, cm.*part, &cm.wire, par, cm.*out)
+    const auto ev = rows <= 8 ? k::pair_reduce(q, rows, n, cm.*part, n == cfg_.hidden ? &cm.wire : &cm.ffn_wire, par, cm.*out)
                               : k::pair_reduce_rows(q, rows, n, cm.*part, &cm.rows_wire, par, cm.*out);
     if (c == 0) ev0 = ev;
   }
@@ -2491,7 +2517,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
     const auto key = std::make_tuple(batch, batch <= 8 ? wire_parity_ : rows_wire_parity_, sparse_bucket);
     auto it = graphs_->map.find(key);
     if (it == graphs_->map.end()) {
-      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+      graph_room();
       const int start_par = wire_parity_, start_rows_par = rows_wire_parity_;
       std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
       g.reserve(static_cast<size_t>(nc_));
@@ -2715,7 +2741,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
     const auto key = std::make_tuple(n_segs, seg_rows, start_p, sparse_bucket);
     auto it = graphs_->verify_map.find(key);
     if (it == graphs_->verify_map.end()) {
-      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+      graph_room();
       const int saved_wp = wire_parity_;
       const int saved_rwp = rows_wire_parity_;
       std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
@@ -2825,7 +2851,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
   for (int d = 1; d < max_depth; ++d) {
     for (int s = 0; s < n_segs; ++s) {
       const int slot = verify_slots_[static_cast<size_t>(s)];
-      h_positions_chain_[static_cast<size_t>(d) * kMaxVerifyRows + s] = pos_[static_cast<size_t>(slot)] - 1 + d;
+      h_positions_chain_[static_cast<size_t>(d) * kMaxVerifyRows + s] = std::min(cap_ - 1, pos_[static_cast<size_t>(slot)] - 1 + d);  // a segment at its limit drafts in the row it has
     }
   }
 
@@ -2900,7 +2926,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     const auto key = std::make_tuple(n_segs, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
     auto it = graphs_->accept_map.find(key);
     if (it == graphs_->accept_map.end()) {
-      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+      graph_room();
       const int saved_wp = wire_parity_;
       const int saved_rwp = rows_wire_parity_;
       std::vector<sx::command_graph<sx::graph_state::modifiable>> g;

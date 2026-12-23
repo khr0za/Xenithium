@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/deepseek4/arch.hpp"
 
 #include "batch.hpp"
@@ -588,7 +589,7 @@ settings::Profile settings_profile(const ModelConfig *) {
       {.key = "XEN_W8_EXPERT_ACT", .without = {"int8"}, .why = "deepseek4 has no W8 experts"},
       {.key = "XEN_PREFILL_DENSE", .without = {"w8a8", "w8a16"}, .why = "deepseek4 uses the packed projection types for prefill"},
       {.key = "XEN_DECODE_MOE", .without = {"auto", "w4a8"}, .why = "deepseek4 uses the expert types in XIQ.json"},
-      {.key = "XEN_GDN_W4", .without = {"int4", "int4-qkvz"}, .why = "deepseek4 has no GDN layers"},
+      {.key = "XEN_GDN_W4", .without = {"int4", "int4-qkvz", "bf16"}, .why = "deepseek4 has no GDN layers"},
   };
   return p;
 }

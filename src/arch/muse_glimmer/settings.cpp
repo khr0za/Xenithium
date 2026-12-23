@@ -1,7 +1,9 @@
+// Changed by khr0za.
 // Xenithium · the muse_glimmer arch's settings profile (Muse Glimmer 1.5 on the qwen35 runtime): a block drafter and no
 // MTP layer, decode step graphs always on, rotary attention inside its windows only, BF16 or int8 group-32 weights.
 #include "xenithium/arch/muse_glimmer/settings.hpp"
 
+#include <algorithm>
 #include <vector>
 
 #include "xenithium/arch/qwen35/settings.hpp"
@@ -33,7 +35,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
   p.reads = {"XEN_DENSE_BYTES"};
   p.windowed_rotary = true;
   qwen35::refuse_dense27_features(p);
-  p.narrow.front().hi = 16;  // XEN_SLOTS: 16- and 32-row steps
+  std::ranges::find(p.narrow, "XEN_SLOTS", &st::Narrow::key)->hi = 16;  // 16- and 32-row steps
   std::vector<st::Rule> rules = own_rules();
   rules.insert(rules.end(), p.rules.begin(), p.rules.end());
   p.rules = std::move(rules);

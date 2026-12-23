@@ -319,6 +319,7 @@ void test_unsupported() {
   const st::Report nine = check_on("llama", {{"XEN_SLOTS", "9"}});
   const st::Finding *slots = finding_on(nine, "XEN_SLOTS");
   expect(slots && slots->message == "between 1 and 8", "an arch's narrower range: llama runs at most 8 slots");
+  expect(!finding_on(check_on("muse_glimmer", {{"XEN_SLOTS", "16"}}), "XEN_SLOTS"), "muse_glimmer runs 16 slots, although it takes llama's narrower ranges");
   const st::Report zero = check_on("llama", {{"XEN_SLOTS", "0"}});
   const st::Finding *slots0 = finding_on(zero, "XEN_SLOTS");
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");

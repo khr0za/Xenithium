@@ -140,6 +140,7 @@ class Model {
   std::pair<sycl::event, sycl::event> run_experts(int c, int rows, const uint8_t *const *w1_data, const uint8_t *const *w1_scale,
                                                   const uint8_t *const *w2_data, const uint8_t *const *w2_scale, float *out);
   // out = the cards' sum of part, on every card; the members name each card's buffers.
+  void graph_room();
   sycl::event all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
   struct SplitSum;  // one sum over the cards of a prompt's rows: every card's queues, partial, result and lane
   SplitSum split_sum(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
@@ -164,6 +165,7 @@ class Model {
   std::vector<std::pair<int, sycl::event>> prof_evs_;
   LaunchLog prof_log_;
 
+  const l0::Loader &loader_;
   Fabric &fab_;
   Config cfg_;
   int nc_ = 2;
