@@ -207,8 +207,20 @@ def step_idle():
     unload()
 
 
+def sums(models, each):
+    """Each stream gets its own multiplication, all at the same time, so that a mix-up between streams shows."""
+    jobs = [(m, f"What is {17 + i} * {23 + i}? End with the number.", 3000) for m in models for i in range(each)]
+    rs = together(jobs)
+    for m in models:
+        right = sum(str((17 + i) * (23 + i)) in r["text"].replace(",", "")
+                    for i, r in ((i % each, r) for i, r in enumerate(rs)) if r["model"] == m)
+        print("PASS" if right == each else "FAIL", m, f"{right} of {each} answers are correct", flush=True)
+    for r in rs[::each]:
+        show(r)
+
+
 def step_pair44():
-    start()
+    start(idle_minutes=2)
     for m in (Q, M):
         t = time.time()
         status, d = call("POST", "/manager/load", {"model": m, "slots": 2})
@@ -219,11 +231,15 @@ def step_pair44():
     wall = max(r["end"] for r in rs) - min(r["start"] for r in rs)
     for m in (Q, M):
         print(m, "tokens", sum(r["usage"].get("completion_tokens", 0) for r in rs if r["model"] == m), f"in {wall:.1f} s")
-    print("PASS 4+4")
+    print("PASS" if all(r["text"] or r["reasoning"] for r in rs) else "FAIL: an empty answer", "4+4", slots(), flush=True)
+    watts("16 streams just ended, 4 pairs loaded", 5)
+    sums((Q, M), 8)
+    servers()
+    unload()
 
 
 def step_four():
-    start()
+    start(idle_minutes=2)
     together([(Q, f"Write a story, number {i}.", 256) for i in range(16)])
     end = time.time() + 300
     while slots().count(f"ready:{Q}") < 4 and time.time() < end:
@@ -231,7 +247,10 @@ def step_four():
     rs = together([(Q, f"Write a long story, number {i}.", 1024) for i in range(16)])
     wall = max(r["end"] for r in rs) - min(r["start"] for r in rs)
     n = sum(r["usage"].get("completion_tokens", 0) for r in rs)
-    print("PASS" if slots().count(f"ready:{Q}") == 4 else "FAIL", slots(), f"{n} tokens in {wall:.1f} s = {n/wall:.0f} tok/s")
+    print("PASS" if slots().count(f"ready:{Q}") == 4 else "FAIL", slots(), f"{n} tokens in {wall:.1f} s = {n/wall:.0f} tok/s", flush=True)
+    sums((Q,), 16)
+    servers()
+    unload()
 
 
 def step_context():
