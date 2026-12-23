@@ -524,6 +524,12 @@ class SlotManagerTest(unittest.TestCase):
         self.until(lambda: self.slots() == ["external"] * 4)
         self.assertEqual(self.chat("a")[1]["error"]["type"], "gpus_locked")
 
+    def test_shared_slots_are_the_last_choice(self):
+        self.tearDown()
+        self.boot(config_extra={"shared_slots": [2, 3]})
+        self.assertEqual([self.chat(m)[1]["cards"] for m in "ab"], ["0,1", "2,3"])
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "c", "dry_run": True})[1]["slots"], [2])
+
     def test_port_in_use(self):
         with socket.create_server(("127.0.0.1", self.base_port)):
             status, data = self.chat("a")

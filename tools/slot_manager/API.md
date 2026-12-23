@@ -219,6 +219,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
   - A test on all cards takes `gpu.lock`. Then no model can load anywhere.
   - A loaded model holds the lock of its slot, and shares `gpu.lock`. So a test waits until the model unloads.
   - The state shows such a slot as `external`, and `note` says which program has it. A program that takes no lock is also seen, when it holds more than 1 GiB on a card.
+  - Other programs use slots 2 and 3 too (`shared_slots` in `models.json`). There, 64 MiB of another program is enough to close the slot, and an automatic load takes slots 0 and 1 first.
 - `POST /manager/reserve {"slots": [2, 3], "note": "training"}` keeps slots free of models. `POST /manager/release {"slots": [2, 3]}` ends that.
 - `GET /manager/status` is the same as `/manager/state`.
 

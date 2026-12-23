@@ -19,6 +19,11 @@
       "/home/agents/asrock-llm/slot3.lock"
     ]
   ],
+  "shared_slots": [
+    2,
+    3
+  ],
+  "idle_power": null,
   "session_days": 14,
   "kv_store_dir": null,
   "max_waiting": 64,
@@ -55,7 +60,7 @@
         "3.0"
       ],
       "weight_quant": "FP8",
-      "load_s": 60,
+      "load_s": 38,
       "request_defaults": {
         "temperature": 1.0,
         "top_p": 0.95,
@@ -167,7 +172,7 @@
         "3.0"
       ],
       "weight_quant": "W8",
-      "load_s": 60,
+      "load_s": 27,
       "request_defaults": {
         "temperature": 1.0,
         "top_p": 0.95,
@@ -246,7 +251,7 @@
         "3.0"
       ],
       "weight_quant": "W8",
-      "load_s": 30,
+      "load_s": 27,
       "request_defaults": {
         "temperature": 1.0,
         "top_p": 0.95,

@@ -30,9 +30,11 @@ CPUS = ("0-23,96-119", "48-71,144-167")
 ALL = (0, 1, 2, 3)
 GROUPS = {1: ((0,), (1,), (2,), (3,)), 2: ((0, 1), (2, 3)), 4: (ALL,)}
 FOREIGN_VRAM_KIB = 1 << 20  # Below 1 GiB, for example a browser, the engine's own VRAM reserve is enough.
+SHARED_VRAM_KIB = 64 << 10  # A shared slot must be empty. This much is only an open card.
 DRAIN_TIMEOUT = 3600
 ENGINE_SLOTS = 16  # Requests that one engine runs at the same time, if it does not say another number.
-LOAD_GUESS_S = 60
+LOAD_GUESS_S = 40
+TOGETHER = (1.0, 1.0, 1.7, 1.85, 2.0)  # How much longer a load takes when 1, 2, 3 or 4 servers load. Measured on Dec 23, 2026 (3 is a guess).
 
 
 class Refused(Exception):
@@ -49,6 +51,7 @@ class Replica:
         self.started = self.last_used = time.monotonic()
         self.inflight = self.tokens = 0  # The running requests, and the KV tokens that they can need.
         self.healthy, self.locks = True, []
+        self.together = 1  # How many servers loaded at the same time as this one.
         self.keeps_sessions = False  # The engine has a KV store with session keys.
         self.kv, self.engine_slots, self.counters, self.rates = {}, ENGINE_SLOTS, None, {"answer": None, "prompt": None}
 
@@ -120,6 +123,7 @@ class Manager:
         self.card_cache = (0.0, {}, {})
         self.gpu_lock_path = config.get("gpu_lock")
         self.gpu_lock = None
+        self.shared = set(config.get("shared_slots", ()))  # Slots that other programs use too: the last choice, and only when they are empty.
         self.slot_locks = config.get("slot_locks") or [[]] * 4  # The lock files of each slot. A test on some cards takes only theirs.
         self.reserved_file = os.path.join(self.run, "reserved.json")
         self.reserved = {}
@@ -358,7 +362,7 @@ class Manager:
         for (card, _), (kib, pid) in clients.items():
             vram[card] += kib / (1 << 20)
             with contextlib.suppress(OSError):
-                if kib > FOREIGN_VRAM_KIB and os.getsid(pid) not in own:
+                if kib > (SHARED_VRAM_KIB if card // 2 in self.shared else FOREIGN_VRAM_KIB) and os.getsid(pid) not in own:
                     foreign.setdefault(card // 2, set()).add(pid)
         foreign = {s: sorted(p) for s, p in foreign.items()}
         self.card_cache = (time.monotonic(), vram, foreign)
@@ -410,9 +414,10 @@ class Manager:
             return self.on_slot(s) is None and not self.closed(s)
 
         fits = [g for g in GROUPS[n] if all(free(s) or (n > 1 and ours(s)) for s in g)]
-        # The most own slots first, then the model's own socket, then the emptier socket.
+        # The most own slots first, then slots that no other program uses, then the model's own socket, then the emptier socket.
         return min(fits, default=None, key=lambda g: (
             -sum(ours(s) for s in g),
+            len(self.shared & set(g)),
             not any(ours(s) for s in ALL if SOCKETS[s] == SOCKETS[g[0]]),
             -sum(free(s) for s in ALL if SOCKETS[s] == SOCKETS[g[0]]), g))
 
@@ -488,7 +493,7 @@ class Manager:
             if any(self.closed(s) and self.on_slot(s) not in same for s in g):
                 continue
             victims = list(dict.fromkeys([r for s in g if (r := self.on_slot(s)) and r not in same] + other))
-            choices.append((sum(r.inflight + 1 for r in victims), -len(held & set(g)), max((r.last_used for r in victims), default=0),
+            choices.append((sum(r.inflight + 1 for r in victims), -len(held & set(g)), len(self.shared & set(g)), max((r.last_used for r in victims), default=0),
                             not any(SOCKETS[s] == SOCKETS[g[0]] for s in held), -sum(self.on_slot(s) is None and not self.closed(s)
                                                                                     for s in ALL if SOCKETS[s] == SOCKETS[g[0]]), g, victims))
         if not choices:
@@ -734,6 +739,9 @@ class Manager:
             with open(self.pid_file(r), "w") as f:
                 f.write(f"{pid} {self.start_time(pid)}\n")
             self.replicas.append(r)
+            loading = [o for o in self.replicas if o.state == "loading"]
+            for o in loading:
+                o.together = max(o.together, len(loading))
             self.log(f"loading {model} on slots {list(slots)} (PID {r.proc.pid}, port {r.port})")
             threading.Thread(target=self.await_ready, args=(r,), daemon=True).start()
 
@@ -748,7 +756,7 @@ class Manager:
                 with self.lock:
                     if r.state == "loading":
                         r.state, r.last_used = "ready", time.monotonic()
-                        self.load_times[r.model] = round(time.monotonic() - began, 1)
+                        self.load_times[r.model] = round((time.monotonic() - began) / TOGETHER[r.together], 1)  # as if it loaded alone
                         with open(self.load_times_file, "w") as f:
                             json.dump(self.load_times, f)
                         self.log(f"ready {r.model} on slots {list(r.slots)} after {time.monotonic() - began:.0f} s")
@@ -1038,7 +1046,7 @@ class Manager:
         if not loading:
             return None
         took = now - max(r.started for r in loading)
-        expected = self.load_times.get(model) or self.specs[model].get("load_s", LOAD_GUESS_S)
+        expected = (self.load_times.get(model) or self.specs[model].get("load_s", LOAD_GUESS_S)) * TOGETHER[max(r.together for r in loading)]
         return {"stage": "loading", "percent": min(99, int(100 * took / expected)), "elapsed_s": round(took), "left_s": max(0, round(expected - took)), "detail": None}
 
     def cards(self, slots):
