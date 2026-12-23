@@ -4364,6 +4364,7 @@ void BatchEngine::loop() {
       int pf_waiting = 0, n_decoding = 0;
       bool short_tails = true;  // every waiting prompt's rest fits one call beside decode
       uint64_t max_pf_id = 0;
+      int64_t pf_rows_left = 0;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         if (r.prefilled == r.prompt.size()) {
@@ -4372,6 +4373,7 @@ void BatchEngine::loop() {
           continue;
         }
         ++pf_waiting;
+        pf_rows_left += static_cast<int64_t>(r.prompt.size() - r.prefilled);
         short_tails &= r.prompt.size() - r.prefilled <= static_cast<size_t>(kMixedPrefillCap);
         max_pf_id = std::max(max_pf_id, r.id);
         if (cohort_prefill_ && r.id <= cohort_max_id_) any_cohort_pf = true;
@@ -4380,7 +4382,8 @@ void BatchEngine::loop() {
         if (cohort_prefill_ && !any_cohort_pf) cohort_prefill_ = false;
         // The tails of a burst of cached prompts drain together also when its first requests decode already: the few
         // wait for the many, one short call each, and the batch decodes full.
-        if ((!decoding || (short_tails && pf_waiting > n_decoding)) && pf_waiting >= 2 && !cohort_prefill_) {
+        if ((!decoding || (short_tails && pf_waiting > n_decoding)) && pf_waiting >= 2 && !cohort_prefill_ &&
+            (cfg_.prefill_cohort_rows <= 0 || pf_rows_left <= cfg_.prefill_cohort_rows)) {
           cohort_prefill_ = true;
           cohort_max_id_ = max_pf_id;
         }
@@ -4727,6 +4730,7 @@ void BatchEngine::loop() {
         auto call_rows = [&](const Req &q, bool lp_rows) {
         const bool lp_long = pf_decoding && !lp_rows && part_ms > 0 && L > 1 && m_.prefill_long_parts();
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
+        if (lp_long && n > m_.prefill_long_rows() + kPfQuantum) n = m_.prefill_long_rows();
         if (pf_decoding && !lp_long) n = std::min(n, budget_rows());
         if (pf_decoding && !lp_long) {
           // a budgeted call keeps the model's alignment rule too (a multiple of it, no tail under it left behind): the model's

@@ -7590,6 +7590,29 @@ void test_track_a_optimizations(const std::string &dir) {
     cohort_first &= fm.pf_log.size() == 7 && fm.pf_log[5].n == 4 && fm.pf_log[5].steps_before >= 1 && fm.pf_log[6].n == 4 && fm.pf_log[6].steps_before >= 1;
     expect(cohort_first, "track-a: cohort finishes long member and enters decode before newly arrived short prompts prefill");
   }
+  // 2c. BatchConfig::prefill_cohort_rows: a prompt too long for a cohort does not stop the decoding of the short one that
+  //     came with it.
+  for (const int64_t limit : {int64_t{0}, int64_t{32}}) {
+    FakeModel fm(4, 512, 16, 256);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_cohort = true;
+    bc.prefill_cohort_rows = limit;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 8;
+    e.submit(1, {11, 12, 13, 14, 15, 16, 17, 18}, p);
+    e.submit(2, std::vector<int32_t>(64, 50), p);
+    e.start(&c);
+    expect(c.wait(2, 15.0), "track-a: a short and a long prompt complete");
+    e.stop();
+    const int steps_before_last = fm.pf_log.empty() ? -1 : fm.pf_log.back().steps_before;
+    expect(limit == 0 ? steps_before_last == 0 : steps_before_last > 0,
+           "track-a: cohort limit " + std::to_string(limit) + ": " + std::to_string(steps_before_last) + " decode steps before the long prompt's last call");
+  }
   // 3. Batch-aware depth cap + confidence early-stop trim + logit(q) conf_rows + wide_depth cap: lossless output parity
   {
     constexpr int V = 256;

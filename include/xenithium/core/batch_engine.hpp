@@ -353,6 +353,8 @@ class StepModel {
   // budget's) and every call runs in parts of whole layers sized to prefill_part_ms, long prompts too. For a model whose
   // call has a large fixed cost (the dense 27B), small budget calls waste it.
   virtual bool prefill_long_parts() const { return false; }
+  // The rows of such a call at most: a prompt that comes meanwhile waits until the call is done.
+  virtual int prefill_long_rows() const { return prefill_chunk(); }
   virtual void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) { (void)slot, (void)tokens, (void)n, (void)next; }
   virtual bool prefill_advance(int layers) { (void)layers; return true; }
   virtual void prefill_abort() {}
@@ -661,6 +663,9 @@ struct BatchConfig {
   // Decoding streams wait for a cohort only when they are fewer than its prompts and each prompt has at most 256
   // tokens left (the tails of a cached burst). Bounded to requests admitted in the cohort. false = legacy loop.
   bool prefill_cohort = false;
+  // A cohort starts only when its prompts have at most this many tokens left in all (0 = no limit): a long prompt among
+  // them would stop the decoding of the others until it is read.
+  int64_t prefill_cohort_rows = 0;
   // Short-prompt prefill coalescing (XEN_PF_COALESCE_MS 0..2000, XEN_PF_COALESCE_MIN 2..16): while other streams
   // decode, briefly hold a small waiting set of short mergeable prompts so staggered arrivals coalesce into one merged
   // prefill call. Never holds when nothing decodes (0 ms at 1u), when an unmergeable prompt waits, or past the cap.

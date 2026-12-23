@@ -102,6 +102,12 @@ class Model {
   void set_images(ImageStore *images) { images_ = images; }
   ImageStore *images() const { return images_; }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next_tok = -1);
+  // The same call in parts: prefill_begin, then prefill_advance(blocks) until it returns true. Steps of other slots may
+  // run between the parts. One block hands only R to the next, and a step writes only R's first kMaxVerifyRows rows:
+  // each part keeps those.
+  void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next_tok);
+  bool prefill_advance(int blocks);
+  void prefill_abort() { pf_.slot = -1; }
   int32_t prefill_pick();
   void prefill_logits(std::vector<float> &row);
 
@@ -152,7 +158,9 @@ class Model {
   int32_t kv_page(int slot) const { return static_cast<int32_t>(kv_.base(slot)); }
   void exchange_index_rows(int rows, bool decode);
   void run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
-                  int64_t decode_grid_len, int verify_n_segs = 0, int verify_seg_rows = 0);
+                  int64_t decode_grid_len, int verify_n_segs = 0, int verify_seg_rows = 0,
+                  size_t first = 0, size_t count = SIZE_MAX);
+  size_t part_state_bytes() const { return static_cast<size_t>(kMaxVerifyRows) * cfg_.num_residuals * cfg_.hidden * sizeof(bf16); }
   void run_head(int rows, int last_row_only, bool save_prefill_h = false, int save_last_slot = -1, bool save_verify_h = false);
   void run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens, bool from_last_h = false);
   void run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *const d_lm_gather[kMaxCards],
@@ -227,6 +235,13 @@ class Model {
   std::unique_ptr<arch::HeadCands> cands_;
 
   std::vector<int64_t> pos_;  // [slots]
+  struct {
+    int slot = -1;  // -1: no call in parts
+    std::vector<int32_t> tokens;
+    int32_t next = -1;
+    size_t block = 0;  // the next one
+    std::chrono::steady_clock::time_point t0;
+  } pf_;
   KvExtents kv_;
   int64_t kv_pool_opt_ = -1, kv_moves_ = 0;
   std::vector<bool> mtp_needs_prev_;  // [slots] refresh MTP KV row (pos-1) on next prefill after cache resume/restore

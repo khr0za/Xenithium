@@ -253,6 +253,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   // the caller disabled stall budgeting (--prefill-stall-ms 0) for batch throughput.
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : (o.prefill_stall_ms <= 0 ? 0.0 : arch_part_ms);
   bc.prefill_cohort = xenithium::util::env_unless_zero("XEN_PREFILL_COHORT");
+  bc.prefill_cohort_rows = xenithium::util::env_int_or("XEN_PREFILL_COHORT_ROWS", 0);
   {
     const std::string coalesce_ms(xenithium::util::env_text("XEN_PF_COALESCE_MS").value_or(""));
     const std::string coalesce_min(xenithium::util::env_text("XEN_PF_COALESCE_MIN").value_or(""));

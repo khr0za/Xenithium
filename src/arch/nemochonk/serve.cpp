@@ -61,7 +61,7 @@ class NemoChonkBackend final : public serve::Backend {
 
   core::StepModel &step_model() override { return adapter_; }
   int64_t vocab() const override { return model_.config().vocab; }
-  double prefill_part_ms() const override { return 0; }
+  double prefill_part_ms() const override { return 12; }  // or a decode step, when that is longer
   void drain() override { model_.drain(); }
   server::MediaHook *media() override { return images_.get(); }
 

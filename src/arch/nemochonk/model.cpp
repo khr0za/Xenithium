@@ -256,6 +256,7 @@ struct Model::CardMem {
   uint8_t *kv_stage = nullptr;  // [kKvStage]: a move whose ranges overlap
   int64_t *d_positions = nullptr;
   bf16 *R = nullptr;               // [max_rows, 3, hidden]
+  bf16 *R_part = nullptr;          // [kMaxVerifyRows, 3, hidden]: R's first rows between two parts of a prompt call
   bf16 *x_attn = nullptr;          // [max_rows, hidden]
   bf16 *x_shortcut = nullptr;      // [max_rows, hidden]
   bf16 *x_ffn = nullptr;           // [max_rows, hidden]
@@ -1318,6 +1319,7 @@ void Model::alloc_state_and_scratch() {
     cm.d_kv_pages = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * sizeof(int32_t)));
     cm.d_positions = static_cast<int64_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * sizeof(int64_t)));
     cm.R = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.num_residuals * H * sizeof(bf16)));
+    cm.R_part = static_cast<bf16 *>(cm.alloc(fab_, c, part_state_bytes()));
     cm.x_attn = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * H * sizeof(bf16)));
     cm.x_shortcut = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * H * sizeof(bf16)));
     cm.x_ffn = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * H * sizeof(bf16)));
@@ -1836,7 +1838,7 @@ void Model::run_moe_beside_sums(int rows, size_t block) {
 }
 
 void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
-                       int64_t decode_grid_len, int verify_n_segs, int verify_seg_rows) {
+                       int64_t decode_grid_len, int verify_n_segs, int verify_seg_rows, size_t first, size_t count) {
   const int H = cfg_.hidden;
   const int S = cfg_.num_residuals;
   const float eps = static_cast<float>(cfg_.norm_eps);
@@ -1851,7 +1853,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
   const bool need_sparse = is_prefill ? (pos0 + rows > cfg_.dsa_topk) : (decode_grid_len > 0);
   if (need_sparse) ensure_index_scores();
 
-  for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
+  for (size_t bi = first; bi < cfg_.blocks.size() && bi - first < count; ++bi) {
     const BlockSpec &bs = cfg_.blocks[bi];
 
     // Step A: Wide residual read for mixer (+ shortcut MoE read BEFORE mixer write!)
@@ -2421,12 +2423,18 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
 }
 
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
+  prefill_begin(slot, tokens, n, next_tok);
+  prefill_advance(static_cast<int>(cfg_.blocks.size()));
+}
+
+void Model::prefill_begin(int slot, const int32_t *tokens, int n, int32_t next_tok) {
+  if (pf_.slot >= 0) throw std::logic_error("nemochonk: a prompt call while another one is in parts");
   if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot");
   if (n <= 0 || n > chunk_) throw std::invalid_argument("nemochonk: prefill n out of range");
   const int64_t pos0 = pos_[static_cast<size_t>(slot)];
   if (pos0 + n > kv_held_tokens(slot)) throw std::runtime_error("nemochonk: a prompt call past the slot's KV");
 
-  const auto t0 = Clock::now();
+  pf_.t0 = Clock::now();
   std::vector<int32_t> mapped;
   if (images_) {
     std::vector<int32_t> ids(tokens, tokens + n);
@@ -2452,7 +2460,27 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
     auto ee = k::embed_gather(q, embed_host_, card_[c]->d_tokens, n, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
     if (c == 0) prof_rec(kProfEmbed, ee);
   }
-  run_blocks(n, true, slot, pos0, 0);
+  pf_.slot = slot;
+  pf_.tokens.assign(tokens, tokens + n);
+  pf_.next = next_tok;
+  pf_.block = 0;
+}
+
+bool Model::prefill_advance(int blocks) {
+  if (pf_.slot < 0 || blocks < 1) throw std::logic_error("nemochonk: no prompt call in parts");
+  const int slot = pf_.slot, n = static_cast<int>(pf_.tokens.size());
+  const int32_t *tokens = pf_.tokens.data(), next_tok = pf_.next;
+  const int64_t pos0 = pos_[static_cast<size_t>(slot)];
+  if (pf_.block > 0)
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).memcpy(card_[c]->R, card_[c]->R_part, part_state_bytes());
+  run_blocks(n, true, slot, pos0, 0, 0, 0, pf_.block, static_cast<size_t>(blocks));
+  pf_.block += static_cast<size_t>(blocks);
+  if (pf_.block < cfg_.blocks.size()) {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).memcpy(card_[c]->R_part, card_[c]->R, part_state_bytes());
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();  // the engine times each part
+    return false;
+  }
+  pf_.slot = -1;
   run_head(n, 1, /*save_prefill_h=*/mtp_loaded_, /*save_last_slot=*/mtp_loaded_ ? slot : -1, false);
   if (mtp_loaded_) {
     const int kv_rows = (next_tok >= 0) ? n : (n - 1);
@@ -2465,8 +2493,9 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   }
   // The engine times this call to size the next one while other requests decode (BatchConfig::prefill_stall_ms).
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
-  prof_flush("prefill", n, pos0, t0);
+  prof_flush("prefill", n, pos0, pf_.t0);
   pos_[static_cast<size_t>(slot)] = pos0 + n;
+  return true;
 }
 
 int32_t Model::prefill_pick() {

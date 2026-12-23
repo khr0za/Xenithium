@@ -2,11 +2,13 @@
 // Xenithium · core::StepModel adapter over nemochonk::Model.
 #pragma once
 
+#include <algorithm>
 #include <vector>
 
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/arch/nemochonk/vision.hpp"
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::nemochonk {
 
@@ -28,6 +30,12 @@ class StepModelAdapter final : public core::StepModel {
   void kv_release(int slot) override { m_.kv_trim(slot, 0); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill(slot, tokens, n, next); }
+  int prefill_layers() const override { return static_cast<int>(m_.config().blocks.size()); }
+  bool prefill_long_parts() const override { return long_rows_ > 0; }
+  int prefill_long_rows() const override { return std::min(prefill_chunk(), long_rows_); }
+  void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill_begin(slot, tokens, n, next); }
+  bool prefill_advance(int blocks) override { return m_.prefill_advance(blocks); }
+  void prefill_abort() override { m_.prefill_abort(); }
   bool prefill_inputs_begin(int, const int32_t *tokens, int n) override { return m_.images() && m_.images()->begin(tokens, n); }
   bool prefill_inputs_advance(double budget_ms) override { return m_.images()->advance(budget_ms); }
   void prefill_inputs_abort() override {
@@ -115,6 +123,7 @@ class StepModelAdapter final : public core::StepModel {
 
  private:
   Model &m_;
+  int long_rows_ = util::env_int_or("XEN_PREFILL_LONG_ROWS", 2048);  // prefill_long_rows; 0: the stall budget's calls
 };
 
 }  // namespace xenithium::arch::nemochonk
