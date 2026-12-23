@@ -16,7 +16,8 @@ ap.add_argument("--host", help="core5's address for the API (default: its LAN ad
 ap.add_argument("--port", type=int, default=8000)
 ap.add_argument("--serve", default="/home/agents/asrock-llm/serve")
 ap.add_argument("--lock", default="/home/agents/asrock-llm/gpu.lock")
-ap.add_argument("--lock4", default="/home/agents/asrock-llm/gpu4.lock", help="the lock of card 4, taken after --lock. context does not take it")
+ap.add_argument("--lock4", default="/home/agents/asrock-llm/gpu4.lock", help="the lock of card 4, taken after --lock if slot 2 is in --only")
+ap.add_argument("--only", help="the slots that the step may use, for example 0,3. The default is 0 for context, and all for the other steps")
 ap.add_argument("--models", default="qwen4-35b,muse-1.5")
 ap.add_argument("--other", help="idle: a second computer that also asks for an answer, through `coordinator run`")
 ap.add_argument("--wait", type=int, default=0, help="seconds to wait for gpu.lock. The 10 minutes start when the step gets it")
@@ -25,6 +26,7 @@ A = ap.parse_args()
 if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
 Q, M = A.models.split(",")
+ONLY = [int(x) for x in (A.only or ("0" if A.step == "context" else "0,1,2,3")).split(",")]
 KEY = None
 BEGAN = 0  # when the step got gpu.lock
 PID = None  # flock on core5, which becomes `timeout` and passes SIGTERM to the manager
@@ -131,7 +133,7 @@ def start(**change):
         "c.update(o); json.dump(c,open(sys.argv[3],'w'))") +
         f" {A.serve}/models.json {shlex.quote(over)} {A.serve}/run-manager/live_models.json")
     PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup flock --no-fork -w {A.wait} -E 75 {A.lock} "
-              + ("" if A.step == "context" else f"flock --no-fork -w 300 -E 75 {A.lock4} ") + f"timeout {A.hold} "
+              + ("" if 2 not in ONLY else f"flock --no-fork -w 300 -E 75 {A.lock4} ") + f"timeout {A.hold} "
               "./start_manager.sh run-manager/live_models.json >logs/manager.log 2>&1 </dev/null & echo $!")
     print(f"PID {PID} on core5 waits for the lock, {A.wait} s at most", flush=True)
     end = time.time() + A.wait + 330
@@ -141,8 +143,8 @@ def start(**change):
             KEY = ssh('cat "${KEY_FILE:-$HOME/.config/asrock-llm/api.key}"', check=False)
             if KEY and call("GET", "/manager/status", timeout=5)[0] == 200:
                 BEGAN = time.time()
-                # context uses cards 0 and 1 only. A reservation stays in a file, so each step sets its own.
-                keep = [1, 2, 3] if A.step == "context" else []
+                # A reservation stays in a file, so each step sets its own.
+                keep = [x for x in range(4) if x not in ONLY]
                 call("POST", "/manager/release", {"slots": [0, 1, 2, 3]})
                 if keep and call("POST", "/manager/reserve", {"slots": keep, "note": "not for this test"})[0] != 200:
                     sys.exit("FAIL: cannot reserve the other slots")
