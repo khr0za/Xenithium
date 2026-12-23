@@ -114,11 +114,54 @@ void kernel_cases(sycl::queue &q) {
       .wait();
   q.memcpy(qh.data(), dq, qh.size() * 2);
   q.memcpy(kvh.data(), dkv, kvh.size() * 2).wait();
+  const std::vector<uint16_t> unrotated = qkv;
   k::vit_rope_ref(n, heads, hd, cs.data(), sn.data(), qkv.data());
   bad = 0;
   for (size_t p = 0; p < static_cast<size_t>(n); ++p)
     for (size_t j = 0; j < 3 * qw; ++j) bad += qkv[p * 3 * qw + j] != (j < qw ? qh[p * qw + j] : kvh[p * 2 * qw + j - qw]);
   CHECK(bad == 0, "vit_rope: %zu of %zu words differ from the host reference", bad, qkv.size());
+  {  // from fp32 rows of the same values: the same words without a centre; with one, bf16(the rotated key - the centre)
+    std::vector<float> wide(unrotated.size()), centre(qw);
+    for (size_t i = 0; i < wide.size(); ++i) wide[i] = k::bf16_value(unrotated[i]);
+    auto *df = sycl::malloc_device<float>(wide.size(), q), *dm = sycl::malloc_device<float>(qw, q);
+    q.memcpy(df, wide.data(), wide.size() * 4).wait();
+    k::vit_key_centre(q, n, heads, hd, dc, ds, df, static_cast<int>(3 * qw), dm).wait();
+    q.memcpy(centre.data(), dm, qw * 4).wait();
+    for (const float *use : {static_cast<const float *>(nullptr), static_cast<const float *>(dm)}) {
+      k::vit_rope(q, n, heads, hd, dc, ds, df, static_cast<int>(3 * qw), use, {.data = reinterpret_cast<bf16 *>(dq), .row_words = static_cast<int>(qw)},
+                  {.data = reinterpret_cast<bf16 *>(dkv), .row_words = static_cast<int>(2 * qw)})
+          .wait();
+      q.memcpy(qh.data(), dq, qh.size() * 2);
+      q.memcpy(kvh.data(), dkv, kvh.size() * 2).wait();
+      size_t off = 0;
+      double worst = 0;  // of the mean of all rotated keys, against the centre (n <= the rows it samples: the same rows)
+      for (size_t j = 0; j < 3 * qw; ++j) {
+        const size_t h = j / hd, i = j % hd, half = static_cast<size_t>(hd) / 2, at = i % half;
+        double sum = 0;
+        for (size_t t = 0; t < static_cast<size_t>(n); ++t) {
+          const float *row = wide.data() + t * 3 * qw + h * hd, c = cs[t * half + at], sine = sn[t * half + at];
+          const bool key = j >= qw && j < 2 * qw;
+          float want = row[i];
+          if (j < 2 * qw) want = i < half ? std::fma(row[i], c, -(row[i + half] * sine)) : std::fma(row[i], c, row[i - half] * sine);
+          sum += want;
+          if (key && use) want -= centre[j - qw];
+          off += k::bf16_bits(want) != (j < qw ? qh[t * qw + j] : kvh[t * 2 * qw + j - qw]);
+        }
+        if (use && j >= qw && j < 2 * qw) worst = std::max(worst, std::abs(sum / n - centre[j - qw]));
+      }
+      CHECK(off == 0, "vit_rope from fp32 rows, %s: %zu words differ", use ? "centred keys" : "no centre", off);
+      CHECK(n > 128 || worst < 1e-4, "vit_key_centre is %.6f off the mean rotated key", worst);
+    }
+    std::vector<uint16_t> levels(256);
+    for (int v = 0; v < 256; ++v) levels[static_cast<size_t>(v)] = k::bf16_bits((static_cast<float>(v) - 127.5f) / 127.5f);
+    q.memcpy(dq, levels.data(), 512).wait();
+    k::vit_pixels(q, 256, reinterpret_cast<bf16 *>(dq)).wait();
+    q.memcpy(levels.data(), dq, 512).wait();
+    int lost = 0;
+    for (int v = 0; v < 256; ++v) lost += k::bf16_value(levels[static_cast<size_t>(v)]) != static_cast<float>(v);
+    CHECK(lost == 0, "vit_pixels: %d of 256 pixel values do not come back", lost);
+    sycl::free(df, q), sycl::free(dm, q);
+  }
   {  // vit_rope in place on one qkv buffer, at a head_dim whose 35 angles take the one-word items (its own generator:
      // the cases below keep their inputs)
     std::mt19937 rng1(1670);
@@ -485,7 +528,7 @@ constexpr LinearCase kLinearCases[] = {
 };
 
 // m rows of `sh` on random data: run to run the same, row 0 near a double reference (bias, activation, residual).
-void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt19937 &rng) {
+void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt19937 &rng, bool fp32_too) {
   std::normal_distribution<float> nd(0.f, 1.f);
   std::vector<uint16_t> a(static_cast<size_t>(m) * sh.k), w(static_cast<size_t>(sh.n) * sh.k), b(sh.n), r(static_cast<size_t>(m) * sh.n);
   for (auto &v : a) v = k::bf16_bits(nd(rng));
@@ -516,7 +559,7 @@ void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt199
     const double g = k::bf16_value(o1[j]);
     num += (g - acc) * (g - acc), den += acc * acc;
   }
-  if (!sh.fp32_out) {  // the fp32 output rounds to the bf16 one (a sum near the middle of two bf16 values may go either way)
+  if (fp32_too) {  // the fp32 output rounds to the bf16 one (a sum near the middle of two bf16 values may go either way)
     k::VitLinearShape wide = sh;
     wide.fp32_out = true;
     auto *fr = sycl::malloc_device<float>(r.size(), q), *fout = sycl::malloc_device<float>(r.size(), q);
@@ -541,7 +584,7 @@ void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt199
 void linear_cases(sycl::queue &q) {
   std::mt19937 rng(11);
   for (const int m0 : {308, 936, 4048})
-    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng);
+    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng, true);
   std::printf("  vit_linear: the tower's 7 shapes at 308 / 936 / 4048 patches checked (row 0 vs double, run to run)\n");
 }
 
@@ -558,7 +601,7 @@ void linear_prepare_cases(sycl::queue &q) {
   const k::VitBuildTotals before = k::vit_build_totals();
   std::mt19937 rng(12);
   for (const int m0 : kNewPatches)
-    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng);
+    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng, false);
   const k::VitBuildTotals after = k::vit_build_totals();
   const uint64_t builds = after.builds - before.builds;
   const double ms_per_build = (after.ms - before.ms) / static_cast<double>(std::max<uint64_t>(builds, 1));
@@ -990,7 +1033,7 @@ void concurrent_cases(const std::string &model_dir) {
   }
   xenithium::Fabric fab(loader, ids, false);
   const int cards = static_cast<int>(fab.size());
-  constexpr int kSplitW = 1024, kSplitH = 512;  // 2,048 patches of 16 px: two cards at the default 1,024 patches per card
+  constexpr int kSplitW = 1024, kSplitH = 512;  // 2,048 patches of 16 px: two cards at 1,024 patches per card
   const int max_patches = kSplitW * kSplitH / (vc.patch * vc.patch);
   constexpr int kSplitAt = 2;  // the split image's place in the queue: small ones before and after it
   const int small_images = 2 * cards + 1;
@@ -1014,7 +1057,7 @@ void concurrent_cases(const std::string &model_dir) {
     fab.compute(c).memcpy(r.data(), p, bytes).wait();
     return r;
   };
-  xenithium::arch::VisionTower tower(fab, ck, vc, max_patches);
+  xenithium::arch::VisionTower tower(fab, ck, vc, max_patches, {.min_patches_per_card = 1024});
   CHECK(tower.cards_for(ins[kSplitAt].patches_n()) == 2 && tower.cards_for(ins[0].patches_n()) == 1, "the split image takes 2 cards (%d), a small one 1 (%d)",
         tower.cards_for(ins[kSplitAt].patches_n()), tower.cards_for(ins[0].patches_n()));
   std::vector<std::vector<uint16_t>> alone(K);

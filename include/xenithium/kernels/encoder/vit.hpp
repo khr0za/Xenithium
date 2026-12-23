@@ -17,9 +17,14 @@
 //                 IEEE; each row's 16 lanes sum the columns c = lane + 16 j in order, then lane 0 the 16 partials in order
 //                 (width 1,152, the tower's, with 16-byte aligned x, y, gamma, beta moves by sub-group block
 //                 messages; any other the same sums by per-lane loads)
-//   The state that a tower's blocks add to stays in fp32: vit_pos_add and vit_layer_norm take fp32 x (the same sums, x
-//   and the products not rounded), vit_linear with fp32_out adds to it. Rounded to bf16 after each of 27 blocks' two
-//   sums, Qwen4's image rows were 3% off an fp32 tower's, and that alone moved its answers by 0.024 nats per token.
+//   What the towers keep out of bf16 (Qwen4's image rows were 3% off an fp32 tower's, which alone moved its answers by
+//   0.007 to 0.041 nats per token; the share of each rounding alone, in an fp32 tower, in brackets):
+//     - the state the blocks add to: vit_layer_norm takes fp32 x, vit_linear with fp32_out adds to it;
+//     - the pixels (1.3% on a photo): vit_pixels turns the normalised bf16 values back to 0 .. 255, which bf16 holds
+//       exactly; vit_embed_add then applies x = x scale + shift + position with shift = bias - the weights' row sums;
+//     - q, k, v before the rope (1.5%): vit_rope from an fp32 projection rounds once, after the rotation;
+//     - the keys' common part (2.0% -> 1.1%): a vector taken off every key adds the same to all of a query's scores, so
+//       the softmax does not change, and the smaller keys and scores round finer (vit_key_centre).
 // oneDNN (vit_onednn.cpp, the XL library beside the dnnl link; not bit-exact against a host loop: the gate is the
 // whole tower against golden outputs, tests/test_vision.cpp):
 //   vit_linear:     out = bf16(act(a . w^T + bias) [+ res]): bf16 inputs, fp32 accumulation and post-ops, one rounding
@@ -76,9 +81,19 @@ struct VitRows {
 };
 
 sycl::event vit_pos_add(sycl::queue &q, int n, int hidden, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, vit_bf16 *x);
-sycl::event vit_pos_add(sycl::queue &q, int n, int hidden, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, float *x);
 sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, VitRows<const vit_bf16> qkv, VitRows<vit_bf16> q_out,
                      VitRows<vit_bf16> kv_out);
+// patches[i] = the pixel 0 .. 255 of the normalised value (p - 127.5) / 127.5 it holds (mean and std 0.5).
+sycl::event vit_pixels(sycl::queue &q, size_t count, vit_bf16 *patches);
+// x[p][h] = x[p][h] scale + shift[h] + sum over 4 taps of table[idx[p][k]][h] w[p][k], in fp32
+sycl::event vit_embed_add(sycl::queue &q, int n, int hidden, float scale, const float *shift, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, float *x);
+sycl::event vit_embed_add(sycl::queue &q, int n, int hidden, float scale, const float *shift, const vit_bf16 *table, const int32_t *idx, const float *w, float *x);
+// centre [heads][hd]: the mean rotated key of kCentreRows rows spread over the n (any vector would do, vit_rope's note).
+sycl::event vit_key_centre(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, float *centre);
+// vit_rope from fp32 rows [n][3][heads][hd] (row stride row_words), each output rounded once; centre (null: none) is
+// taken off every key. Every key of an attention needs the same centre.
+sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, const float *centre,
+                     VitRows<vit_bf16> q_out, VitRows<vit_bf16> kv_out);
 sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const vit_bf16 *x, const float *gamma, const float *beta, float eps, vit_bf16 *y);
 sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const float *x, const float *gamma, const float *beta, float eps, vit_bf16 *y);
 sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const float *x, const float *gamma, const float *beta, float eps, float *y);

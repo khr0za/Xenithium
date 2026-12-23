@@ -53,7 +53,7 @@ BlockLayout block_layout(const model::VisionConfig &v) {
 }
 size_t embed_bytes(const model::VisionConfig &v) {
   const size_t H = static_cast<size_t>(v.hidden);
-  return (H * static_cast<size_t>(v.patch_dim()) + H + static_cast<size_t>(v.num_pos) * H) * 2;
+  return (H * static_cast<size_t>(v.patch_dim()) + static_cast<size_t>(v.num_pos) * H) * 2 + H * 4;
 }
 size_t merger_bytes(const model::VisionConfig &v) {
   const size_t M = static_cast<size_t>(v.merged_dim()), O = static_cast<size_t>(v.out_hidden);
@@ -69,14 +69,14 @@ int tower_cards(const model::VisionConfig &v, int cards) { return k::vit_attenti
 
 int merge_group(const model::VisionConfig &v) { return v.merge * v.merge; }
 
-// The tower's linear layers, every one with a bias: the calls and the kernels prepared at load read their shapes here.
+// The tower's linear layers: the calls and the kernels prepared at load read their shapes here.
 struct TowerLinears {
   k::VitLinearShape embed, qkv, proj, fc1, fc2, merger_fc1, merger_fc2;
 };
 TowerLinears tower_linears(const model::VisionConfig &v) {
   const int H = v.hidden, I = v.inter, P = v.patch_dim(), M = v.merged_dim(), O = v.out_hidden;
-  return {.embed = {.n = H, .k = P, .lda = P, .ldo = H, .bias = true, .fp32_out = true},
-          .qkv = {.n = 3 * H, .k = H, .lda = H, .ldo = 3 * H, .bias = true},
+  return {.embed = {.n = H, .k = P, .lda = P, .ldo = H, .fp32_out = true},  // its bias: vit_embed_add's shift
+          .qkv = {.n = 3 * H, .k = H, .lda = H, .ldo = 3 * H, .bias = true, .fp32_out = true},
           .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
           .fc1 = {.n = I, .k = H, .lda = H, .ldo = I, .act = k::VitAct::gelu_tanh, .bias = true},
           .fc2 = {.n = H, .k = I, .lda = I, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
@@ -113,14 +113,13 @@ int card_rows_max(const model::VisionConfig &v, int max_patches, int tower_cards
 }
 
 // The scratch one tower card holds, per buffer, for every image of up to max_patches patches: the card's own rows for
-// everything but kv, which holds every row of the image (the other cards copy their rows in). q and kv exist only on a
-// tower of several cards (on one card the attention reads the projection's rows in place). The allocation and
+// everything but kv, which holds every row of the image (the other cards copy their rows in). The allocation and
 // bytes_on() read the same sizes.
 struct ScratchBytes {
   size_t rows = 0;     // [rows][hidden] bf16: the norm output and the attention output; each of the two hidden states has twice that (fp32)
   size_t q = 0;        // [rows][hidden]
   size_t kv = 0;       // [patches][2 x hidden]: k, then v
-  size_t mlp = 0;      // [rows][max(inter, 3 x hidden)]: the MLP's hidden, before it the block's q / k / v projection
+  size_t mlp = 0;      // [rows]: the MLP's hidden [inter] in bf16, before it the block's q / k / v projection [3 x hidden] in fp32
   size_t rope = 0;     // each of cos and sin: [rows][head_dim / 2] fp32
   size_t patches = 0;  // [rows][patch_dim]
   size_t pos_idx = 0;  // [rows][4] int32
@@ -130,11 +129,10 @@ struct ScratchBytes {
 };
 ScratchBytes scratch_bytes(const model::VisionConfig &v, int max_patches, int tower_cards, int min_patches_per_card) {
   const size_t r = static_cast<size_t>(card_rows_max(v, max_patches, tower_cards, min_patches_per_card)), H = static_cast<size_t>(v.hidden);
-  const bool split = tower_cards > 1;
   return {.rows = r * H * 2,
-          .q = split ? r * H * 2 : 0,
-          .kv = split ? static_cast<size_t>(max_patches) * 2 * H * 2 : 0,
-          .mlp = r * static_cast<size_t>(std::max(v.inter, 3 * v.hidden)) * 2,
+          .q = r * H * 2,
+          .kv = static_cast<size_t>(max_patches) * 2 * H * 2,
+          .mlp = r * std::max(static_cast<size_t>(v.inter) * 2, 3 * H * 4),
           .rope = r * static_cast<size_t>(v.head_dim() / 2) * 4,
           .patches = r * static_cast<size_t>(v.patch_dim()) * 2,
           .pos_idx = r * 4 * 4,
@@ -156,6 +154,19 @@ constexpr int kAttentionRowsQuantum = 512;
 constexpr int kFirstAttentionShare = 16;
 
 }  // namespace
+
+std::vector<float> pixel_shift(const model::Checkpoint &ck, const std::string &weight, const std::string &bias, int hidden, int patch_dim) {
+  std::vector<uint16_t> w, b;
+  read_tower_tensor(ck, weight, w, int64_t{hidden} * patch_dim);
+  if (!bias.empty()) read_tower_tensor(ck, bias, b, hidden);
+  std::vector<float> shift(static_cast<size_t>(hidden));
+  for (size_t h = 0; h < shift.size(); ++h) {
+    double sum = 0;
+    for (size_t j = 0; j < static_cast<size_t>(patch_dim); ++j) sum += k::bf16_value(w[h * static_cast<size_t>(patch_dim) + j]);
+    shift[h] = static_cast<float>((b.empty() ? 0.0 : k::bf16_value(b[h])) - sum);
+  }
+  return shift;
+}
 
 void read_tower_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) {
   const model::TensorInfo &t = ck.at(name);
@@ -278,13 +289,15 @@ VisionTower::Block VisionTower::block_at(const char *bytes) const {
 // slice's first patch); kv holds every row of the image at its own index.
 struct VisionTower::Card {
   int c = 0;
-  bf16 *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr;
+  bf16 *patch_w = nullptr, *pos = nullptr;
+  float *patch_shift = nullptr;  // [hidden]: the patch embedding's bias - its weights' row sums (vit_embed_add)
   float *mn_g = nullptr, *mn_b = nullptr;
   bf16 *m1_w = nullptr, *m1_b = nullptr, *m2_w = nullptr, *m2_b = nullptr;
   float *x[2] = {};  // [rows][hidden]: the state the blocks add to
   bf16 *xn = nullptr, *o = nullptr;  // [rows][hidden]
-  bf16 *h = nullptr;  // [rows][inter]: the MLP's hidden; [rows][3 x hidden] before it: the block's q / k / v projection
-  bf16 *q = nullptr, *kv = nullptr;  // a tower of several cards only: [rows][hidden]; [patches][2 x hidden], k then v
+  bf16 *h = nullptr;  // [rows][inter]: the MLP's hidden; [rows][3 x hidden] fp32 before it: the block's q / k / v projection
+  bf16 *q = nullptr, *kv = nullptr;  // [rows][hidden]; [patches][2 x hidden], k then v
+  float *centre = nullptr;           // [hidden]: vit_key_centre
   bf16 *patches = nullptr, *pw = nullptr, *mrg = nullptr;
   int32_t *idx = nullptr;
   float *cs = nullptr, *sn = nullptr;
@@ -387,7 +400,8 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
     wait_cards(cards_.size());
     return out;
   };
-  const auto patch_w = bf16_on_cards("patch_embed.proj.weight", H * vc_.patch_dim()), patch_b = bf16_on_cards("patch_embed.proj.bias", H);
+  const auto patch_w = bf16_on_cards("patch_embed.proj.weight", H * vc_.patch_dim());
+  const std::vector<float> shift = pixel_shift(ck, "model.visual.patch_embed.proj.weight", "model.visual.patch_embed.proj.bias", vc_.hidden, vc_.patch_dim());
   const auto pos = bf16_on_cards("pos_embed.weight", vc_.num_pos * H);
   const BlockLayout l = block_layout(vc_);
   stream_ = std::make_unique<BlockStream>(fab_, cards_.size(), l.bytes, vc_.depth);
@@ -411,7 +425,9 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
   const auto m2_w = bf16_on_cards("merger.linear_fc2.weight", O * M), m2_b = bf16_on_cards("merger.linear_fc2.bias", O);
   for (size_t i = 0; i < cards_.size(); ++i) {
     Card &C = *cards_[i];
-    C.patch_w = patch_w[i], C.patch_b = patch_b[i], C.pos = pos[i];
+    C.patch_w = patch_w[i], C.pos = pos[i];
+    C.patch_shift = static_cast<float *>(device_alloc(C.c, shift.size() * 4));
+    fab_.compute(static_cast<size_t>(C.c)).memcpy(C.patch_shift, shift.data(), shift.size() * 4).wait();
     C.mn_g = mn_g[i], C.mn_b = mn_b[i];
     C.m1_w = m1_w[i], C.m1_b = m1_b[i], C.m2_w = m2_w[i], C.m2_b = m2_b[i];
   }
@@ -424,8 +440,9 @@ void VisionTower::alloc_scratch() {
     for (auto &x : C.x) x = static_cast<float *>(device_alloc(C.c, 2 * sb.rows));
     C.xn = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
     C.o = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
-    if (sb.q) C.q = static_cast<bf16 *>(device_alloc(C.c, sb.q));
-    if (sb.kv) C.kv = static_cast<bf16 *>(device_alloc(C.c, sb.kv));
+    C.q = static_cast<bf16 *>(device_alloc(C.c, sb.q));
+    C.kv = static_cast<bf16 *>(device_alloc(C.c, sb.kv));
+    C.centre = static_cast<float *>(device_alloc(C.c, static_cast<size_t>(vc_.hidden) * 4));
     C.h = static_cast<bf16 *>(device_alloc(C.c, sb.mlp));
     C.cs = static_cast<float *>(device_alloc(C.c, sb.rope));
     C.sn = static_cast<float *>(device_alloc(C.c, sb.rope));
@@ -459,22 +476,23 @@ void VisionTower::upload_rows(Card &C, const model::VisionInput &in, RowSlice s,
 void VisionTower::embed_rows(Card &C, RowSlice s, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
   const int H = vc_.hidden;
-  k::vit_linear(q, s.rows, tower_linears(vc_).embed, C.patches, C.patch_w, C.patch_b, nullptr, C.x[0]);
-  k::vit_pos_add(q, s.rows, H, C.pos, C.idx, C.pw, C.x[0]);
+  k::vit_pixels(q, static_cast<size_t>(s.rows) * static_cast<size_t>(vc_.patch_dim()), C.patches);
+  k::vit_linear(q, s.rows, tower_linears(vc_).embed, C.patches, C.patch_w, nullptr, nullptr, C.x[0]);
+  k::vit_embed_add(q, s.rows, H, kPixelScale, C.patch_shift, C.pos, C.idx, C.pw, C.x[0]);
   ops.mark(q, TowerOp::embed);
 }
 
 // Where a block's q / k / v sit for the attention: q of the card's rows, k / v of every row of the image.
 struct VisionTower::QkvViews {
   k::VitRows<bf16> q, kv;
+  bool centred = false;
 };
 
-// An image on one card keeps q / k / v in place in its projection rows (h). Split over cards, q goes to the card's q and
-// k / v to the image's rows of kv, contiguous, so one copy per card moves them to the others.
+// q goes to the card's q and k / v to the image's rows of kv, contiguous, so one copy per card moves a split image's to
+// the others. The keys of an image on one card are centred; a split image's cards would each need the others' mean.
 VisionTower::QkvViews VisionTower::qkv_views(const Card &C, bool split) const {
   const int H = vc_.hidden;
-  if (!split) return {.q = {.data = C.h, .row_words = 3 * H}, .kv = {.data = C.h + H, .row_words = 3 * H}};
-  return {.q = {.data = C.q, .row_words = H}, .kv = {.data = C.kv, .row_words = 2 * H}};
+  return {.q = {.data = C.q, .row_words = H}, .kv = {.data = C.kv, .row_words = 2 * H}, .centred = !split};
 }
 
 // One image's encode under way: the cards it runs on, where it is, and what its units took so far (every block runs
@@ -560,13 +578,15 @@ std::vector<size_t> VisionTower::free_cards() const {
 void VisionTower::qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &at, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
   const int H = vc_.hidden;
-  bf16 *qkv = C.h;
+  auto *qkv = reinterpret_cast<float *>(C.h);
+  const float *centre = at.centred ? C.centre : nullptr;
   const k::VitRows<bf16> own_kv{.data = at.kv.data + static_cast<size_t>(s.begin) * static_cast<size_t>(at.kv.row_words), .row_words = at.kv.row_words};
   k::vit_layer_norm(q, s.rows, H, C.x[0], B.n1g, B.n1b, kLnEps, C.xn);
   ops.mark(q, TowerOp::norm);
   k::vit_linear(q, s.rows, tower_linears(vc_).qkv, C.xn, B.qkv_w, B.qkv_b, nullptr, qkv);
   ops.mark(q, TowerOp::qkv);
-  k::vit_rope(q, s.rows, vc_.heads, vc_.head_dim(), C.cs, C.sn, {.data = qkv, .row_words = 3 * H}, at.q, own_kv);
+  if (centre) k::vit_key_centre(q, s.rows, vc_.heads, vc_.head_dim(), C.cs, C.sn, qkv, 3 * H, C.centre);
+  k::vit_rope(q, s.rows, vc_.heads, vc_.head_dim(), C.cs, C.sn, qkv, 3 * H, centre, at.q, own_kv);
   ops.mark(q, TowerOp::rope);
 }
 

@@ -85,6 +85,10 @@ struct EncodeTimes {
 
 // One bf16 tensor of a tower as raw bits; throws unless it is bf16 with `expect` elements.
 void read_tower_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect);
+// A patch embedding [hidden][patch_dim] applied to pixels 0 .. 255 in place of (p - 127.5) / 127.5: W v + b = (W p) kPixelScale + shift,
+// shift = b - the sum of each row of W (no bias: an empty name).
+inline constexpr float kPixelScale = 1.f / 127.5f;
+[[nodiscard]] std::vector<float> pixel_shift(const model::Checkpoint &ck, const std::string &weight, const std::string &bias, int hidden, int patch_dim);
 
 // A tower as the store runs it (one image at a time names its patches by `in`, which must live until its encode ends).
 class ImageTower {

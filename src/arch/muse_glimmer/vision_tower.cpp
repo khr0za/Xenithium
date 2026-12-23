@@ -35,7 +35,7 @@ struct Linears {
 Linears linears_of(const VisionConfig &v) {
   const int H = v.hidden, I = v.inter, P = v.projector, D = v.patch_dim();
   return {.embed = {.n = H, .k = D, .lda = D, .ldo = H, .fp32_out = true},
-          .qkv = {.n = H, .k = H, .lda = H, .ldo = 3 * H, .bias = true},
+          .qkv = {.n = H, .k = H, .lda = H, .ldo = 3 * H, .bias = true, .fp32_out = true},
           .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
           .fc1 = {.n = I, .k = H, .lda = H, .ldo = I, .act = k::VitAct::gelu_erf, .bias = true},
           .fc2 = {.n = H, .k = I, .lda = I, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
@@ -48,20 +48,20 @@ Linears linears_of(const VisionConfig &v) {
 struct Sizes {
   size_t hidden = 0;   // [n][hidden] bf16: the norm's output, q, the attention's output; x twice, in fp32
   size_t kv = 0;       // [n][2 x hidden]
-  size_t mlp = 0;      // [n][max(inter, 3 x hidden)]
+  size_t mlp = 0;      // [n]: [inter] bf16, or the q / k / v projection [3 x hidden] fp32
   size_t patches = 0;  // [n][patch_dim]
   size_t rope = 0;     // each of cos / sin
   size_t pos = 0;      // each of the table's rows and weights: [n][4]
   size_t slots = 0;    // [n] int32
   size_t merged = 0, adapter = 0;  // [tokens][merged]; each of two [tokens][projector]
-  [[nodiscard]] size_t total() const { return 7 * hidden + kv + mlp + patches + 2 * rope + 2 * pos + slots + merged + 2 * adapter + 18 * kAllocSlack; }
+  [[nodiscard]] size_t total() const { return 7 * hidden + kv + mlp + patches + 2 * rope + 2 * pos + slots + merged + 2 * adapter + 20 * kAllocSlack; }
 };
 Sizes sizes_of(const VisionConfig &v, int max_patches) {
   const size_t n = static_cast<size_t>(max_patches), H = static_cast<size_t>(v.hidden);
   const size_t tokens = n / static_cast<size_t>(v.merge * v.merge);
   return {.hidden = n * H * 2,
           .kv = n * 2 * H * 2,
-          .mlp = n * static_cast<size_t>(std::max(v.inter, 3 * v.hidden)) * 2,
+          .mlp = n * std::max(static_cast<size_t>(v.inter) * 2, 3 * H * 4),
           .patches = n * static_cast<size_t>(v.patch_dim()) * 2,
           .rope = n * static_cast<size_t>(v.head_dim() / 2) * 4,
           .pos = n * 4 * 4,
@@ -92,19 +92,9 @@ BlockLayout block_layout(const VisionConfig &v) {
 
 size_t weight_bytes(const VisionConfig &v) {
   const size_t H = static_cast<size_t>(v.hidden), P = static_cast<size_t>(v.projector);
-  const size_t ends = (H * static_cast<size_t>(v.patch_dim()) + static_cast<size_t>(v.side) * v.side * H) * 2 + 4 * H * 4;
+  const size_t ends = (H * static_cast<size_t>(v.patch_dim()) + static_cast<size_t>(v.side) * v.side * H) * 2 + 6 * H * 4;
   const size_t projector = (P * static_cast<size_t>(v.merged) + P * P + static_cast<size_t>(v.text_hidden) * P) * 2;
-  return BlockStream::bytes_on_card(block_layout(v).bytes) + ends + projector + 9 * kAllocSlack;
-}
-
-// x[r] += sum over 4 taps of table[idx[r][t]] x w[r][t]
-sycl::event add_positions(sycl::queue &q, int rows, int H, const bf16 *table, const int32_t *idx, const float *w, float *x) {
-  return q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(H)), [=](sycl::id<2> id) {
-    const size_t r = id[0], d = id[1], h = static_cast<size_t>(H);
-    float s = 0;
-    for (size_t t = 0; t < 4; ++t) s += static_cast<float>(table[static_cast<size_t>(idx[r * 4 + t]) * h + d]) * w[r * 4 + t];
-    x[r * h + d] += s;
-  });
+  return BlockStream::bytes_on_card(block_layout(v).bytes) + ends + projector + 10 * kAllocSlack;
 }
 
 // out[token][channel x group + place] = x[slots[token x group + place]][channel]
@@ -126,6 +116,7 @@ struct Tower::Block {
 
 struct Tower::Card {
   bf16 *patch_w = nullptr, *pos_table = nullptr;
+  float *patch_shift = nullptr, *centre = nullptr;  // [hidden]: vit_embed_add's shift, vit_key_centre
   float *pre_g = nullptr, *pre_b = nullptr, *post_g = nullptr, *post_b = nullptr;
   bf16 *adapter1 = nullptr, *adapter2 = nullptr, *projection = nullptr;
 
@@ -197,6 +188,8 @@ void Tower::load_weights(const model::Checkpoint &ck) {
   const std::string T = "model.vision_tower.";
   matrix(T + "patch_embedder.patch_embedding.weight", H * vc_.patch_dim(), [](Card &C) -> bf16 *& { return C.patch_w; });
   matrix(T + "patch_embedder.position_embedding_table.weight", int64_t{vc_.side} * vc_.side * H, [](Card &C) -> bf16 *& { return C.pos_table; });
+  const std::vector<float> shift = pixel_shift(ck, T + "patch_embedder.patch_embedding.weight", "", vc_.hidden, vc_.patch_dim());
+  to_cards(shift.data(), shift.size() * 4, [&](Card &C, void *p) { C.patch_shift = static_cast<float *>(p); });
   norm(T + "ln_pre.weight", [](Card &C) -> float *& { return C.pre_g; });
   norm(T + "ln_pre.bias", [](Card &C) -> float *& { return C.pre_b; });
   norm(T + "ln_post.weight", [](Card &C) -> float *& { return C.post_g; });
@@ -250,7 +243,7 @@ void Tower::alloc_scratch() {
     C.kv = words(s.kv), C.mlp = words(s.mlp), C.patches = words(s.patches);
     C.cos = floats(s.rope), C.sin = floats(s.rope), C.pos_w = floats(s.pos), C.pos_idx = ints(s.pos), C.slots = ints(s.slots);
     C.merged = words(s.merged), C.a[0] = words(s.adapter), C.a[1] = words(s.adapter);
-    C.scale = floats(kAllocSlack);
+    C.scale = floats(kAllocSlack), C.centre = floats(static_cast<size_t>(vc_.hidden) * 4);
     fab_.compute(c).memcpy(C.scale, &scale, sizeof scale).wait();
   }
 }
@@ -360,8 +353,9 @@ void Tower::embed(Job &j) {
   q.memcpy(C.cos, j.tables.cos.data(), n * half * 4);
   q.memcpy(C.sin, j.tables.sin.data(), n * half * 4);
   q.memcpy(C.slots, j.tables.merge.data(), j.tables.merge.size() * 4);
+  k::vit_pixels(q, n * static_cast<size_t>(vc_.patch_dim()), C.patches);
   k::vit_linear(q, rows, linears_of(vc_).embed, C.patches, C.patch_w, nullptr, nullptr, C.x[1]);
-  add_positions(q, rows, vc_.hidden, C.pos_table, C.pos_idx, C.pos_w, C.x[1]);
+  k::vit_embed_add(q, rows, vc_.hidden, kPixelScale, C.patch_shift, C.pos_table, C.pos_idx, C.pos_w, C.x[1]);
   k::vit_layer_norm(q, rows, vc_.hidden, C.x[1], C.pre_g, C.pre_b, static_cast<float>(vc_.eps), C.x[0]);
 }
 
@@ -374,8 +368,10 @@ void Tower::block(Job &j, int layer) {
   sycl::queue &q = fab_.compute(j.card);
   const Block B = block_at(stream_->bring(j.card, layer));
   k::vit_layer_norm(q, n, H, C.x[0], B.n1g, B.n1b, eps, C.xn);
-  for (size_t p = 0; p < 3; ++p) k::vit_linear(q, n, L.qkv, C.xn, B.attn_w[p], B.attn_b[p], nullptr, C.mlp + p * h);
-  k::vit_rope(q, n, heads, hd, C.cos, C.sin, {.data = C.mlp, .row_words = 3 * H}, {.data = C.q, .row_words = H}, {.data = C.kv, .row_words = 2 * H});
+  auto *qkv = reinterpret_cast<float *>(C.mlp);
+  for (size_t p = 0; p < 3; ++p) k::vit_linear(q, n, L.qkv, C.xn, B.attn_w[p], B.attn_b[p], nullptr, qkv + p * h);
+  k::vit_key_centre(q, n, heads, hd, C.cos, C.sin, qkv, 3 * H, C.centre);
+  k::vit_rope(q, n, heads, hd, C.cos, C.sin, qkv, 3 * H, C.centre, {.data = C.q, .row_words = H}, {.data = C.kv, .row_words = 2 * H});
   const std::vector<int32_t> whole{0, n};
   const std::vector<int32_t> &windows = vc_.full[static_cast<size_t>(layer)] ? whole : j.order.windows;
   for (size_t w = 0; w + 1 < windows.size(); ++w) {

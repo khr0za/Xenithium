@@ -14,8 +14,14 @@
 namespace xenithium::kernels {
 
 namespace {
-template <class X>
 class VitPosAddK;
+class VitPixelsK;
+template <class W>
+class VitEmbedAddK;
+template <int Lanes>
+class VitKeyCentreK;
+template <int Lanes>
+class VitRopeFp32K;
 template <int Lanes>
 class VitRopeK;
 template <class X, class Y>
@@ -75,6 +81,74 @@ sycl::event rope_items(sycl::queue &q, int n, int heads, int hd, const float *cs
       const size_t v_head = h < H ? h : h - H, v_at = (h < H ? 0 : hf) + i;
       *reinterpret_cast<Words *>(kv_row + (H + v_head) * D + v_at) = *reinterpret_cast<const Words *>(in + (2 * H + v_head) * D + v_at);
     }
+  });
+}
+
+// The rope from fp32 rows: items of `Lanes` angles of one q or k head, or 2 x Lanes values of one v head.
+template <int Lanes>
+sycl::event rope_fp32_items(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, const float *centre,
+                            VitRows<vit_bf16> q_out, VitRows<vit_bf16> kv_out) {
+  using Words = sycl::vec<uint16_t, Lanes>;
+  using Floats = sycl::vec<float, Lanes>;
+  auto *q_words = reinterpret_cast<uint16_t *>(q_out.data), *kv_words = reinterpret_cast<uint16_t *>(kv_out.data);
+  const int q_row = q_out.row_words, kv_row = kv_out.row_words;
+  const sycl::range<3> items(static_cast<size_t>(n), static_cast<size_t>(3 * heads), static_cast<size_t>(hd / 2 / Lanes));
+  return q.parallel_for<VitRopeFp32K<Lanes>>(items, [=](sycl::id<3> id) {
+    const size_t p = id[0], h = id[1], i = id[2] * Lanes, H = static_cast<size_t>(heads), D = static_cast<size_t>(hd), hf = D / 2;
+    const float *in = qkv + p * static_cast<size_t>(row_words) + h * D + i;
+    uint16_t *out = (h < H ? q_words + p * static_cast<size_t>(q_row) + h * D : kv_words + p * static_cast<size_t>(kv_row) + (h - H) * D) + i;
+    const Floats x1 = *reinterpret_cast<const Floats *>(in), x2 = *reinterpret_cast<const Floats *>(in + hf);
+    Words y1, y2;
+    if (h < 2 * H) {
+      const Floats c = *reinterpret_cast<const Floats *>(cs + p * hf + i), s = *reinterpret_cast<const Floats *>(sn + p * hf + i);
+      Floats o1(0.f), o2(0.f);
+      if (centre && h >= H) {
+        const float *at = centre + (h - H) * D + i;
+        o1 = *reinterpret_cast<const Floats *>(at), o2 = *reinterpret_cast<const Floats *>(at + hf);
+      }
+#pragma unroll
+      for (int l = 0; l < Lanes; ++l) {
+        y1[l] = f32_to_bf16(sycl::fma(x1[l], c[l], -(x2[l] * s[l])) - o1[l]);
+        y2[l] = f32_to_bf16(sycl::fma(x2[l], c[l], x1[l] * s[l]) - o2[l]);
+      }
+    } else {
+#pragma unroll
+      for (int l = 0; l < Lanes; ++l) y1[l] = f32_to_bf16(x1[l]), y2[l] = f32_to_bf16(x2[l]);
+    }
+    *reinterpret_cast<Words *>(out) = y1;
+    *reinterpret_cast<Words *>(out + hf) = y2;
+  });
+}
+
+// Rows the key centre is the mean of: more rows move it less than the keys' own spread.
+constexpr int kCentreRows = 128;
+template <int Lanes>
+sycl::event key_centre_items(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, float *centre) {
+  using Floats = sycl::vec<float, Lanes>;
+  const int rows = sycl::min(n, kCentreRows);
+  return q.parallel_for<VitKeyCentreK<Lanes>>(sycl::range<2>(static_cast<size_t>(heads), static_cast<size_t>(hd / 2 / Lanes)), [=](sycl::id<2> id) {
+    const size_t h = id[0], i = id[1] * Lanes, D = static_cast<size_t>(hd), hf = D / 2;
+    Floats s1(0.f), s2(0.f);
+    for (int r = 0; r < rows; ++r) {
+      const size_t p = static_cast<size_t>(r) * static_cast<size_t>(n) / static_cast<size_t>(rows);
+      const float *in = qkv + p * static_cast<size_t>(row_words) + (static_cast<size_t>(heads) + h) * D + i;
+      const Floats x1 = *reinterpret_cast<const Floats *>(in), x2 = *reinterpret_cast<const Floats *>(in + hf);
+      const Floats c = *reinterpret_cast<const Floats *>(cs + p * hf + i), s = *reinterpret_cast<const Floats *>(sn + p * hf + i);
+      s1 += x1 * c - x2 * s, s2 += x2 * c + x1 * s;
+    }
+    *reinterpret_cast<Floats *>(centre + h * D + i) = s1 / static_cast<float>(rows);
+    *reinterpret_cast<Floats *>(centre + h * D + i + hf) = s2 / static_cast<float>(rows);
+  });
+}
+
+template <class W>
+sycl::event embed_add(sycl::queue &q, int n, int hidden, float scale, const float *shift, const vit_bf16 *table, const int32_t *idx, const W *w, float *x) {
+  return q.parallel_for<VitEmbedAddK<W>>(sycl::range<2>(static_cast<size_t>(n), static_cast<size_t>(hidden)), [=](sycl::id<2> id) {
+    const size_t p = id[0], h = id[1];
+    float s = 0.f;
+    for (int k = 0; k < 4; ++k) s += static_cast<float>(table[static_cast<size_t>(idx[p * 4 + k]) * hidden + h]) * static_cast<float>(w[p * 4 + k]);
+    float &o = x[p * hidden + h];
+    o = sycl::fma(o, scale, shift[h]) + s;
   });
 }
 
@@ -181,28 +255,43 @@ sycl::event layer_norm(sycl::queue &q, int m, int n, const X *x, const float *ga
   if (aligned && n == kLnBlocksTower * kLnChunkColumns) return layer_norm_blocks<kLnBlocksTower>(q, m, x, gamma, beta, eps, y);
   return layer_norm_any(q, m, n, x, gamma, beta, eps, y);
 }
-
-// bf16 x rounds each product, their sum and the result; fp32 x rounds none.
-template <class X>
-sycl::event pos_add(sycl::queue &q, int n, int hidden, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, X *x) {
-  return q.parallel_for<VitPosAddK<X>>(sycl::range<2>(static_cast<size_t>(n), static_cast<size_t>(hidden)), [=](sycl::id<2> id) {
-    const size_t p = id[0], h = id[1];
-    float s = 0.f;
-    for (int k = 0; k < 4; ++k) {
-      const float e = static_cast<float>(X(static_cast<float>(table[static_cast<size_t>(idx[p * 4 + k]) * hidden + h]) * static_cast<float>(w[p * 4 + k])));
-      s = k == 0 ? e : s + e;
-    }
-    X &o = x[p * hidden + h];
-    o = X(static_cast<float>(o) + static_cast<float>(X(s)));
-  });
-}
 }  // namespace
 
 sycl::event vit_pos_add(sycl::queue &q, int n, int hidden, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, vit_bf16 *x) {
-  return pos_add(q, n, hidden, table, idx, w, x);
+  return q.parallel_for<VitPosAddK>(sycl::range<2>(static_cast<size_t>(n), static_cast<size_t>(hidden)), [=](sycl::id<2> id) {
+    const size_t p = id[0], h = id[1];
+    float s = 0.f;
+    for (int k = 0; k < 4; ++k) {
+      const float e = static_cast<float>(vit_bf16(static_cast<float>(table[static_cast<size_t>(idx[p * 4 + k]) * hidden + h]) * static_cast<float>(w[p * 4 + k])));
+      s = k == 0 ? e : s + e;
+    }
+    vit_bf16 &o = x[p * hidden + h];
+    o = vit_bf16(static_cast<float>(o) + static_cast<float>(vit_bf16(s)));
+  });
 }
-sycl::event vit_pos_add(sycl::queue &q, int n, int hidden, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, float *x) {
-  return pos_add(q, n, hidden, table, idx, w, x);
+
+sycl::event vit_pixels(sycl::queue &q, size_t count, vit_bf16 *patches) {
+  return q.parallel_for<VitPixelsK>(sycl::range<1>(count), [=](sycl::id<1> i) {
+    patches[i] = vit_bf16(sycl::rint(static_cast<float>(patches[i]) * 127.5f + 127.5f));  // off by a quarter at most before rint
+  });
+}
+
+sycl::event vit_embed_add(sycl::queue &q, int n, int hidden, float scale, const float *shift, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, float *x) {
+  return embed_add(q, n, hidden, scale, shift, table, idx, w, x);
+}
+sycl::event vit_embed_add(sycl::queue &q, int n, int hidden, float scale, const float *shift, const vit_bf16 *table, const int32_t *idx, const float *w, float *x) {
+  return embed_add(q, n, hidden, scale, shift, table, idx, w, x);
+}
+
+sycl::event vit_key_centre(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, float *centre) {
+  if ((hd / 2) % kRopeWideLanes == 0) return key_centre_items<kRopeWideLanes>(q, n, heads, hd, cs, sn, qkv, row_words, centre);
+  return key_centre_items<1>(q, n, heads, hd, cs, sn, qkv, row_words, centre);
+}
+
+sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, const float *centre,
+                     VitRows<vit_bf16> q_out, VitRows<vit_bf16> kv_out) {
+  if ((hd / 2) % kRopeWideLanes == 0) return rope_fp32_items<kRopeWideLanes>(q, n, heads, hd, cs, sn, qkv, row_words, centre, q_out, kv_out);
+  return rope_fp32_items<1>(q, n, heads, hd, cs, sn, qkv, row_words, centre, q_out, kv_out);
 }
 
 sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, VitRows<const vit_bf16> qkv, VitRows<vit_bf16> q_out,
