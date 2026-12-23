@@ -1,4 +1,4 @@
-# DeepSeek 400K client. python3 -I client.py <mode> ... ; modes: kld, repeat, one, shared, chat, verdict, compare. Greedy, streamed, stdlib only.
+# DeepSeek 400K client. python3 -I client.py <mode> ... ; modes: kld, repeat, one, shared, stop, chat, verdict, compare. Greedy, streamed, stdlib only.
 import http.client, json, math, re, sys, threading, time
 from pathlib import Path
 HOST, PORT = "127.0.0.1", 8100
@@ -146,11 +146,12 @@ def main():
             print(f"REPEAT {name} prompt={n} runs={times} identical_to_run_1={same} first_token_max_logprob_diff={d:.6f}", flush=True)
         out.write_text(json.dumps(res)); return
     want = int(sys.argv[4]); tmo = float(sys.argv[5])
-    doc, n = fit(lines, want); print(f"PROMPT tokens={n} chars={len(doc)}", flush=True)
-    for w, _, s in FACTS: print(f"FACT_AT {w}: token {count(doc[:doc.index(s)], '')}", flush=True)
+    if mode == "stop": doc = out.with_name("shared_doc.txt").read_text()  # the shared prompt of the mode `shared`, from the cache
+    else: doc, n = fit(lines, want); print(f"PROMPT tokens={n} chars={len(doc)}", flush=True)
+    for w, _, s in FACTS if mode != "stop" else (): print(f"FACT_AT {w}: token {count(doc[:doc.index(s)], '')}", flush=True)
     if mode == "one":
         r = stream(doc, ASK, 512, tmo); out.write_text(json.dumps(r)); sys.exit(0 if summary("cold_1_stream", r) else 1)
-    if mode == "shared":
+    if mode in ("shared", "stop"):
         S, extra = int(sys.argv[6]), lines[-9000:]
         LONG = " Describe at least 40 files, with at least three sentences for each file. Write at least 2,500 words."
         def private(i, toks=3000, more=LONG):  # about 3,000 tokens for each stream: the snapshot continues only prompts 2,541 tokens or more past it
@@ -160,10 +161,12 @@ def main():
                 if len(t) > toks * 3.2: break
             return f"\n\nReviewer {i}. This extra file belongs only to you:\n{t}" + ASK + f" Start your description with file number {i + 1}." + more
         a, b = [], []
-        ta = threading.Thread(target=stream, args=(doc, ASK, 256, tmo, None, a)); ta.start(); time.sleep(2)
-        tb = threading.Thread(target=stream, args=(doc, private(S), 8, tmo, None, b)); tb.start(); ta.join(); tb.join()
-        ok = summary("cold_first_of_shared", a[0]) & summary("second_from_cache", b[0], False)
-        if not ok or b[0]["cached"] < 0.9 * n: out.write_text(json.dumps([a, b])); print("RESULT shared STOP: the second prompt did not use the cache"); sys.exit(1)
+        if mode == "shared":
+            out.with_name("shared_doc.txt").write_text(doc)
+            ta = threading.Thread(target=stream, args=(doc, ASK, 256, tmo, None, a)); ta.start(); time.sleep(2)
+            tb = threading.Thread(target=stream, args=(doc, private(S), 8, tmo, None, b)); tb.start(); ta.join(); tb.join()
+            ok = summary("cold_first_of_shared", a[0]) & summary("second_from_cache", b[0], False)
+            if not ok or b[0]["cached"] < 0.9 * n: out.write_text(json.dumps([a, b])); print("RESULT shared STOP: the second prompt did not use the cache"); sys.exit(1)
         num = lambda t: re.split(r"(?:\| [\d.]+ ){8}", t)[0]  # the text before a row of numbers
         def burst(tag, n_max, more, **kw):
             """All 16 streams together. The engine reads the prompts that wait when a group starts, then it writes. Two short prompts
@@ -185,8 +188,7 @@ def main():
             print(f"RESULT {tag}_{S}_streams all_write_tok_s={rate:.1f} window_s={sec:.1f} ttft_first_s={min(r['ev'][0] for r in good) - t0:.2f} ttft_last_s={max(r['ev'][0] for r in good) - t0:.2f} "
                   f"all_answers_s={max(r['ev'][-1] for r in good) - t0:.1f} tokens={sum(r['gen'] for r in good)} facts_all_four={sum(all(c in r['text'] for c in CODES) for r in good)}/{len(good)}", flush=True)
             return rs, len(good) == S and all(num(r["text"]) == r["text"] and all(c in r["text"] for c in CODES) for r in good)
-        # 1: the prompts of the run with rows of numbers, with the stop token active. 2: long answers of equal length, for the speed.
-        r1, ok1 = burst("stop", 1200, "", ignore_eos=False); out.write_text(json.dumps({"a": a, "b": b, "stop": r1}))
-        r2, ok2 = burst("speed", 1200, LONG); out.write_text(json.dumps({"a": a, "b": b, "stop": r1, "speed": r2}))
-        sys.exit(0 if ok1 and ok2 else 1)
+        # stop: the prompts of the run with rows of numbers, with the stop token active. shared: long answers of equal length, for the speed.
+        r, ok = burst("stop", 1200, "", ignore_eos=False) if mode == "stop" else burst("speed", 1200, LONG)
+        out.write_text(json.dumps({"a": a, "b": b, mode: r})); sys.exit(0 if ok else 1)
 main()

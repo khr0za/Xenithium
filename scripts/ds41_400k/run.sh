@@ -7,8 +7,8 @@ taskset -pc 0-23,48-71,96-119,144-167 $$ >/dev/null
 set +u; source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1; set -u
 NEW=$A/build/ds41-merged; OLD=$A/build/xenithium-unified
 OAPI=/opt/intel/oneapi/dnnl/latest/lib:/opt/intel/oneapi/compiler/latest/lib:/opt/intel/oneapi/mkl/latest/lib:${LD_LIBRARY_PATH:-}
-PACK=/dev/shm/ds41_400k_iq3; PORT=8100; SRV=""; PWR=""; T0=$(date '+%F %T'); BOOT=$(cat /proc/sys/kernel/random/boot_id)
-BDF="03 07 25 29 83 87 a3 a7"; mkdir -p $R/logs $R/out; exec > >(tee -a $R/run.log) 2>&1
+PACK=/dev/shm/ds41_400k_iq3; PORT=8100; SRV=""; PWR=""; T0=$(date '+%F %T'); T1=$(date +%s); BOOT=$(cat /proc/sys/kernel/random/boot_id)
+BDF="03 07 25 29 83 87 a3 a7"; HOT=$R/out/too_hot; mkdir -p $R/logs $R/out; rm -f $HOT; exec > >(tee -a $R/run.log) 2>&1
 say() { echo "[$(TZ=America/New_York date '+%I:%M:%S %p %Z')] $*"; }
 stop_server() {
   [ -n "$SRV" ] || return 0
@@ -16,9 +16,9 @@ stop_server() {
   kill -0 $SRV 2>/dev/null && { say "SERVER_KILL after 120 s"; kill -KILL $SRV; }
   wait $SRV 2>/dev/null; SRV=""; say "SERVER_STOPPED in $(( $(date +%s) - t )) s"; sleep 3
 }
-finish() { trap - EXIT; [ -n "${CL:-}" ] && kill $CL 2>/dev/null; stop_server; [ -n "$PWR" ] && kill $PWR 2>/dev/null; rm -rf $PACK
+finish() { trap - EXIT; [ -n "${CL:-}" ] && kill $CL 2>/dev/null; stop_server; [ -n "$PWR" ] && kill $PWR 2>/dev/null; [ -n "${GUARD:-}" ] && kill $GUARD 2>/dev/null; dimm_max $T1; rm -rf $PACK
   if [ -z "$(faults)" ]; then touch $R/out/no_fault; else say "KERNEL_FAULT at the end"; fi; say "CLEAN_STOP rc=$1"; exit $1; }
-trap 'finish $?' EXIT; trap 'say SIGNAL; finish 130' INT TERM HUP
+trap 'finish $?' EXIT; trap 'say "SIGNAL $(cat $HOT 2>/dev/null)"; finish 130' INT TERM HUP
 faults() { journalctl -k --since "$T0" --no-pager 2>/dev/null | grep -iE "engine reset|GT reset|timedout job|devcoredump|coredump|wedged|machine check|\bmce\b|hardware error|AER:|SERR|CAT error|fault" | grep -viE "has been deleted|apparmor|general protection|segfault"; }
 health() {
   local h n=0 f; [ "$(cat /proc/sys/kernel/random/boot_id)" = "$BOOT" ] || { say "REBOOT"; finish 4; }
@@ -30,6 +30,7 @@ health() {
 }
 vram() { python3 -I $R/vram.py "$@"; }
 sampler_max() { awk -F, -v a="$1" 'NR>1 && $1>=a {g=0; for(i=11;i<=18;i++) g+=$i; n++; s+=g; c+=$2; if(g>m)m=g} END {if(n) printf "WATTS cards_mean=%.0f cards_max=%.0f cpu_mean=%.0f samples=%d\n", s/n, m, c/n, n}' $R/out/power_1hz.csv; }
+dimm_max() { awk -F, -v a="$1" '$1>=a && $2+0>m {m=$2+0; n++} END {if(n) print "DIMM_MAX " m " C"}' $R/out/dimm.csv 2>/dev/null; }
 server() {  # <name> <build> <binary> <env...> -- <args...>
   local name=$1 b=$2 bin=$3 t; shift 3; local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   say "SERVER $name: ${e[*]} $*"
@@ -48,8 +49,8 @@ server() {  # <name> <build> <binary> <env...> -- <args...>
   grep -hE "split plan|model loaded|stage 1 loaded|prompt group on|tiering|KV pool|cold [0-9]" $R/logs/$name.log | cut -c1-330; vram $SRV
 }
 client() {  # <seconds> <args...>: the client has the time limit; the server ends its work and stops by TERM
-  local s=$1 t=$(date +%s); shift; timeout -k 10 $s python3 -I $R/client.py "$@" & CL=$!; wait $CL; local rc=$?; CL=""
-  sampler_max $t; [ -n "$SRV" ] && vram $SRV
+  local s=$1 t=$(date +%s); shift; timeout -k 10 $s python3 -Iu $R/client.py "$@" & CL=$!; wait $CL; local rc=$?; CL=""
+  sampler_max $t; dimm_max $t; [ -n "$SRV" ] && vram $SRV
   curl -s -m 5 http://127.0.0.1:$PORT/metrics | grep -E "^(vllm:kv_cache_usage|xenithium:(kv_pool|kv_used|prefix|preempt))" | cut -c1-160 | head; return $rc; }
 end() { grep -hE "wire error|tiering|preempt|cold [1-9]|timeout" $R/logs/$1.log | grep -v "0 timeouts" | cut -c1-200 | sort | uniq -c | tail -8; stop_server; health "after $1"; }
 TP8=(XEN_DS41_PP2_TP4=0 XEN_DS_PROMPT_GROUP=1 XEN_LOOKUP=0 XEN_DS_ATTN_GATHER_LAYERS=)
@@ -83,14 +84,17 @@ short16() {  # <label> [streams]
     --prompt-tokens 2048 --max-tokens 512 --concurrency ${2:-16} --workload code --quant iq3_xxs --seed v6p28w8_pp2d3_1797965629 --distinct-prompts --ignore-eos \
     --prewarm-prompts --require-all-cached --temperature 0.0 --label $1 --out-json $R/out/$1.json --dump-texts $R/out/$1.texts > $R/logs/$1.log 2>&1 & CL=$!
   wait $CL; local rc=$?; CL=""; say "SHORT16 $1 rc=$rc $(grep -oE "SYNC_B=.*" $R/logs/$1.log | tail -1 | cut -c1-300)"; }
+more() { [ $(( ${DEADLINE:-9999999999} - $(date +%s) )) -gt $1 ]; }  # more than so many seconds are left
 p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
   # Another program's card memory during the load can take the room of the fast prompt path: 870 tok/s in place of 2,000.
   grep -q "prompt group off" $R/logs/shared.log && { say "prompt group off: no free card memory"; return 1; }
-  short16 short16
+  # In the order of value: a stop for time or temperature takes the last ones.
   client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$? n
+  more 60 && short16 short16
+  more 60 && client 300 stop $R/source.txt $R/out/stop.json 402500 280 16
   # For the API entry: the speeds at fewer streams, and one everyday question with the server's own sampling defaults.
-  for n in 1 4 8; do [ $(( ${DEADLINE:-9999999999} - $(date +%s) )) -gt 60 ] && short16 short$n $n; done
-  [ $(( ${DEADLINE:-9999999999} - $(date +%s) )) -gt 60 ] && client 50 chat - $R/out/chat.json
+  for n in 1 4 8; do more 60 && short16 short$n $n; done
+  more 60 && client 50 chat - $R/out/chat.json
   end shared; return $rc; }
 # The same bench on the build before the corrections of the order (31550374), for their cost.
 p_before() { server before $NEW-before $NEW-before/xenithium-server "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
@@ -103,11 +107,13 @@ vram --free-check || { say "a card is not free: stop"; finish 11; }
 [ $(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo) -ge 300 ] || { say "less than 300 GiB of RAM free"; finish 1; }
 health start
 python3 -I $A/results/task789-deepseek-v6p24/wave8/parts/sampler.py $R/out/power_1hz.csv & PWR=$!
+python3 -I $R/vram.py --cool 80 || finish 12
+python3 -I $R/vram.py --guard $$ ${DIMM_LIMIT:-80} $R/out/dimm.csv $HOT & GUARD=$!  # 80 C: a clean stop; the board's limit is 84 C
 $OLD/xenithium-bake.v6p20-clean gguf-pack-ds41 --gguf $M/DeepSeek-V4.1-Flash-1214-GGUF-UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf --out $PACK > $R/logs/pack.log 2>&1 || { say PACK_FAIL; finish 1; }
 E=$M/DeepSeek-V4.1-Flash-1214-engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file; ln -sf $E $PACK/; mkdir -p $PACK/dspark_pinned
 ln -sf $M/DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf $PACK/dspark_pinned/
 bad=0
-declare -A NEED=([gate]=3 [repeat]=6 [before]=4 [kld]=7 [one]=8 [shared]=11 [max]=8)  # minutes a phase may take; no start when less is left
+declare -A NEED=([gate]=3 [repeat]=6 [before]=4 [kld]=7 [one]=8 [shared]=8 [max]=8)  # minutes a phase may take; no start when less is left
 for p in "$@"; do left=$(( (${DEADLINE:-$(( $(date +%s) + 4200 ))} - $(date +%s)) / 60 ))
   [ $left -ge ${NEED[$p]} ] || { say "phase $p needs ${NEED[$p]} min, $left min are left: not started"; bad=1; continue; }
   [ -e $R/SKIP.$p ] && { say "$p is left out (SKIP.$p)"; continue; }
