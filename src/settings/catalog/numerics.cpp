@@ -433,8 +433,10 @@ constexpr Setting kEntries[] = {
          "`off`  bf16\n"
          "`row`  int8, one scale per row: too far from the full-precision model (its KLD check failed)\n"
          "\n"
-         "Gives (group): + prompt reading speed.\n"
-         "Takes (group): - a small numerics change against `off`. - VRAM for one prompt call's codes."},
+         "Gives (group): + prompt reading speed: a 16K prompt on two Arc Pro B70 at 150 W reads at 2,363 tok/s instead of 1,970 "
+         "(Muse-Glimmer-1.5-30B) and at 2,291 instead of 1,937 (Qwen3.8-27B).\n"
+         "Takes (group): - a small numerics change: mean KLD against the BF16 weights 0.0024 instead of 0.0008 (Muse) and 0.0044 instead of 0.0013 "
+         "(Qwen3.8-27B). - VRAM for one prompt call's codes."},
     {.key = "XEN_LM_HEAD", .flag = "--lm-head", .label = "lm_head format", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kLmHeadChoices}, .bind = bind<&serve::Options::lm_head>(), .value_hint = "auto|int8|int4|int4-rescore",
      .needs = {Capability::lm_head_formats}, .moves_memory = true,
