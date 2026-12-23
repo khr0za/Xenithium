@@ -52,8 +52,7 @@ def run_once(m, x, idx, w, forward):
     x = x.detach().requires_grad_()
     m.zero_grad(set_to_none=True)
     y = forward(m, x, idx, w)
-    torch.manual_seed(1)
-    gy = torch.randn_like(y)
+    gy = torch.randn(y.shape, generator=torch.Generator().manual_seed(1)).to(y.device, y.dtype)
     y.backward(gy)
     grads = [x.grad.float().cpu(), m.gate_up_proj.grad.float().cpu(), m.down_proj.grad.float().cpu()]
     return y.detach().float().cpu(), grads
