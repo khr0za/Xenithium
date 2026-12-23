@@ -245,7 +245,9 @@ def step_busy():
 
 
 def step_session():
-    model = BF16 if slot_of(BF16) is not None else next(s["model"] for s in slots() if s["state"] == "ready")
+    model = BF16
+    if slot_of(model) is None and not load(model):
+        return
     talk = [{"role": "user", "content": "".join(f"Entry {i:05d}: the depot stores {i * 37 % 1009} crates.\n" for i in range(900)) + f"Run {time.time()}. Reply with OK."}]
     one = chat(model, talk, "live-s1", 2000)
     say("   first turn", numbers(one))
@@ -259,7 +261,9 @@ def step_session():
 
 
 def step_queue():
-    model = BF16 if slot_of(BF16) is not None else next(s["model"] for s in slots() if s["state"] == "ready")
+    model = BF16
+    if slot_of(model) is None and not load(model):
+        return
     began = time.time()
     rs = together([lambda i=i: chat(model, f"{STORY} It is number {i}.", f"live-q{i}", 500) for i in range(20)])
     ok = [r for r in rs if isinstance(r, dict)]
