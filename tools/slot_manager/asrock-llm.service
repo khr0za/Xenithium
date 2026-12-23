@@ -1,4 +1,4 @@
-# PREPARED, NOT INSTALLED. Needs the owner's approval. One command installs and starts it:
+# Approved by the owner, installed on core5 on 2026-12-23. One command installs and starts it:
 #   sudo install -m 644 /home/agents/asrock-llm/serve/asrock-llm.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now asrock-llm
 # It runs in its own slice, inference.slice. It changes no existing slice.
 [Unit]

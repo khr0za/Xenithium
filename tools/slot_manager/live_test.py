@@ -190,6 +190,8 @@ def watts(label, seconds=20):
 
 def start(**change):
     global KEY, PID, BEGAN
+    if ssh(f"ss -ltnH 'sport = :{A.port}'"):  # the tests release all slots at the end, so they must never reach the real service
+        sys.exit(f"FAIL: port {A.port} is in use, probably by the asrock-llm service. Nothing was started or changed.")
     # This test holds the GPU lock itself, so the manager must not take it.
     over = json.dumps({**change, "gpu_lock": ""})
     ssh(f"mkdir -p {A.serve}/run-manager {A.serve}/logs && python3 -I -c " + shlex.quote(
