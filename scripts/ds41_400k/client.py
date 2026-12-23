@@ -1,4 +1,4 @@
-# DeepSeek 400K client. python3 -I client.py <mode> ... ; modes: kld, repeat, one, shared, chat, compare. Greedy, streamed, stdlib only.
+# DeepSeek 400K client. python3 -I client.py <mode> ... ; modes: kld, repeat, one, shared, chat, verdict, compare. Greedy, streamed, stdlib only.
 import http.client, json, math, re, sys, threading, time
 from pathlib import Path
 HOST, PORT = "127.0.0.1", 8100
@@ -106,6 +106,11 @@ def main():
                 n, tot, kl, mx, same = cmp(a, b)
                 print(f"KLD {name}: identical={same} positions={n}/{tot} mean_kld={kl:.6f} max_logprob_diff={mx:.6f}")
         return
+    if mode == "verdict":  # verdict - <repeat.json> <oldest valid time>
+        if not all(p.exists() and p.stat().st_mtime >= int(sys.argv[4]) for p in (out, out.with_name("no_fault"))): return
+        res = json.loads(out.read_text())
+        if {k: len(v) for k, v in res.items()} != {"short": 4, "60k": 3}: return
+        print("repeat=ok" if all(x == v[0] for v in res.values() for x in v[1:]) else "repeat=fail"); return
     if mode == "chat":
         q = {"model": "default", "messages": [{"role": "user", "content": "How do I keep basil alive on a kitchen windowsill in winter?"}], "max_tokens": 1500, "stream": True,
              "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": True}}

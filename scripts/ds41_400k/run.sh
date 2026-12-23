@@ -16,7 +16,8 @@ stop_server() {
   kill -0 $SRV 2>/dev/null && { say "SERVER_KILL after 120 s"; kill -KILL $SRV; }
   wait $SRV 2>/dev/null; SRV=""; say "SERVER_STOPPED in $(( $(date +%s) - t )) s"; sleep 3
 }
-finish() { trap - EXIT; [ -n "${CL:-}" ] && kill $CL 2>/dev/null; stop_server; [ -n "$PWR" ] && kill $PWR 2>/dev/null; rm -rf $PACK; say "CLEAN_STOP rc=$1"; exit $1; }
+finish() { trap - EXIT; [ -n "${CL:-}" ] && kill $CL 2>/dev/null; stop_server; [ -n "$PWR" ] && kill $PWR 2>/dev/null; rm -rf $PACK
+  if [ -z "$(faults)" ]; then touch $R/out/no_fault; else say "KERNEL_FAULT at the end"; fi; say "CLEAN_STOP rc=$1"; exit $1; }
 trap 'finish $?' EXIT; trap 'say SIGNAL; finish 130' INT TERM HUP
 faults() { journalctl -k --since "$T0" --no-pager 2>/dev/null | grep -iE "engine reset|GT reset|timedout job|devcoredump|coredump|wedged|machine check|\bmce\b|hardware error|AER:|SERR|CAT error|fault" | grep -viE "has been deleted|apparmor|general protection|segfault"; }
 health() {
@@ -88,7 +89,8 @@ p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 -
   short16 short16
   client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$? n
   # For the API entry: the speeds at fewer streams, and one everyday question with the server's own sampling defaults.
-  for n in 1 4 8; do short16 short$n $n; done; client 120 chat - $R/out/chat.json
+  for n in 1 4 8; do [ $(( ${DEADLINE:-9999999999} - $(date +%s) )) -gt 60 ] && short16 short$n $n; done
+  [ $(( ${DEADLINE:-9999999999} - $(date +%s) )) -gt 60 ] && client 50 chat - $R/out/chat.json
   end shared; return $rc; }
 # The same bench on the build before the corrections of the order (31550374), for their cost.
 p_before() { server before $NEW-before $NEW-before/xenithium-server "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
@@ -105,7 +107,7 @@ $OLD/xenithium-bake.v6p20-clean gguf-pack-ds41 --gguf $M/DeepSeek-V4.1-Flash-121
 E=$M/DeepSeek-V4.1-Flash-1214-engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file; ln -sf $E $PACK/; mkdir -p $PACK/dspark_pinned
 ln -sf $M/DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf $PACK/dspark_pinned/
 bad=0
-declare -A NEED=([gate]=3 [repeat]=6 [before]=4 [kld]=7 [one]=8 [shared]=13 [max]=8)  # minutes a phase may take; no start when less is left
+declare -A NEED=([gate]=3 [repeat]=6 [before]=4 [kld]=7 [one]=8 [shared]=11 [max]=8)  # minutes a phase may take; no start when less is left
 for p in "$@"; do left=$(( (${DEADLINE:-$(( $(date +%s) + 4200 ))} - $(date +%s)) / 60 ))
   [ $left -ge ${NEED[$p]} ] || { say "phase $p needs ${NEED[$p]} min, $left min are left: not started"; bad=1; continue; }
   [ -e $R/SKIP.$p ] && { say "$p is left out (SKIP.$p)"; continue; }
