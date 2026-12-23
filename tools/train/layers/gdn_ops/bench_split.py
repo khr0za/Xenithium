@@ -61,7 +61,7 @@ def main():
     C = 64
 
     pre = lambda: _preprocess(q0, k0, v0, g0, b0, C, True)
-    pp = pre()
+    pp = pre()[:6]  # drop the trailing shapes tuple; _scan takes the 6 tensors + initial_state
     scan = lambda: _scan(*pp, None)
     fwd = lambda: gated_delta_net(q0, k0, v0, g0, b0, chunk_size=C)
 
@@ -70,17 +70,24 @@ def main():
         out, _ = gated_delta_net(qr, kr, vr, gr, br, chunk_size=C)
         out.float().pow(2).sum().backward()
 
+    def pre_fwd_bwd():
+        qr, kr, vr, gr, br = (x.clone().requires_grad_(True) for x in (q0, k0, v0, g0, b0))
+        outs = _preprocess(qr, kr, vr, gr, br, C, True)
+        sum(o.float().pow(2).sum() for o in outs[:6]).backward()
+
     t_pre = timed(pre, a.iters, sync)
     t_scan = timed(scan, a.iters, sync)
     t_fwd = timed(fwd, a.iters, sync)
     t_fb = timed(fwd_bwd, a.iters, sync)
+    t_prefb = timed(pre_fwd_bwd, a.iters, sync)
 
     print(f"shape={a.shape} T={a.T} dtype={a.dtype} iters={a.iters}")
     print(f"  _preprocess        {t_pre:8.3f} ms")
     print(f"  _scan              {t_scan:8.3f} ms   ({t_scan/t_fwd*100:4.1f}% of fwd)")
     print(f"  full forward       {t_fwd:8.3f} ms")
-    print(f"  forward+backward   {t_fb:8.3f} ms")
-    print(f"  pre+scan sum       {t_pre+t_scan:8.3f} ms  (rest of fwd = overhead/reshape)")
+    print(f"  forward+backward   {t_fb:8.3f} ms   (backward approx {t_fb - t_fwd:7.3f} ms)")
+    print(f"  preprocess fwd+bwd {t_prefb:8.3f} ms   (preprocess backward is most of this)")
+    print(f"  pre+scan sum       {t_pre+t_scan:8.3f} ms  (standalone, overlaps in real fwd)")
     return 0
 
 
