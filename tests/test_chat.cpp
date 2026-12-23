@@ -535,6 +535,15 @@ int main(int argc, char **argv) {
   if (!load_golden(path, golden)) return 2;
   auto fmt = text::open_chat_format("qwen38");
   if (!check(fmt != nullptr, "open_chat_format(qwen38)")) return 1;
+  {  // a tool result with images keeps its parts in order (found by Wrapzii for Muse, Niluthon/Xenithium 1fbb03ef)
+    json::Value msgs;
+    json::parse(R"([{"role":"user","content":"go"},{"role":"tool","tool_call_id":"t","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"u"}},{"type":"text","text":"b"},{"type":"image_url","image_url":{"url":"v"}}]}])", msgs);
+    text::ChatOptions opt;
+    opt.images = true;
+    std::string out, err;
+    const std::string pad = "<|vision_start|><|image_pad|><|vision_end|>";
+    check(fmt->render(msgs, nullptr, opt, out, err) && out.find("a" + pad + "b" + pad) != std::string::npos, "tool images stay at their places: " + out + err);
+  }
 
   const auto &render = golden.get_array("render")->arr;
   const auto &parser = golden.get_array("parser")->arr;

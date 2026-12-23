@@ -32,7 +32,7 @@ struct Request {
 
 struct Limits {
   size_t max_header_bytes = 64 * 1024;
-  size_t max_body_bytes = 64ull * 1024 * 1024;
+  size_t max_body_bytes = 256ull * 1024 * 1024;  // an agent sends all its screenshots again in each step: 100 of 1.8 MB fit
 };
 
 class RequestParser {

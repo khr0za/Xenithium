@@ -354,8 +354,9 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
       if (!r || r->is_null()) r = m.get("reasoning_content");
       if (r && !r->is_null()) msg.reasoning = r;
     } else if (*role == "tool") {
-      // Tool results sent as text parts are joined with '\n' into one string (unless the format renders parts).
-      if (o.join_tool_parts) msg.parts.assign(1, msg.joined("\n"));
+      // Tool results sent as text parts are joined with '\n' into one string (unless the format renders parts). A result
+      // with an image keeps its parts, so that each image stays at its place in the text.
+      if (o.join_tool_parts && msg.image.empty()) msg.parts.assign(1, msg.joined("\n"));
       if (const Value *id = m.get("tool_call_id"); id && !id->is_null()) msg.tool_call_id = id;
     }
     developer |= *role == "developer";

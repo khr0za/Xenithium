@@ -78,7 +78,7 @@ class Console {
   // The HTTP entry: Host check, static files, the write header, the session, then the routes.
   void handle(const http::Request &req, const Peer &peer, Response &res);
   // The same checks on a request's head alone, before its body is read: the body size its path may bring (1 MiB; the
-  // imports and the engine proxy, which carries images, 64 MiB), or nullopt once refused through `res`.
+  // imports and the engine proxy, which carries images, 256 MiB), or nullopt once refused through `res`.
   std::optional<size_t> admit_head(const http::Request &head, const Peer &peer, Response &res);
   // The limits the console's HttpServer runs with: admit_head, and the defaults for connections and slow clients.
   [[nodiscard]] ServeLimits serve_limits();

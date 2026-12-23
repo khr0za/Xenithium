@@ -9,7 +9,7 @@
 // Attention: 32 q / 2 kv heads x 128, q and k through a weightless RMS norm, q scaled by qk_scale_factor, out =
 // o_proj(attn x sigmoid(gate_proj(x))). `layer_types`: a sliding layer attends the current token and sliding_window - 1
 // before it with rotary over all 128 dims, a full layer attends everything without positions (layer_rope_theta 0).
-// MLP: SwiGLU, inter 19968. Untied lm_head. The vision tower's tensors are recognised and not loaded.
+// MLP: SwiGLU, inter 19968. Untied lm_head. The vision tower is vision_tower.hpp, loaded with XEN_VISION=1.
 #pragma once
 
 #include <cstdint>

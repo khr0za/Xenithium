@@ -84,7 +84,7 @@ constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
 // How long a connection closed after an answer keeps reading what its client still sends, so the client gets to read
 // the answer before the socket goes (linger_close).
 constexpr auto kLinger = std::chrono::seconds(2);
-// A request body's limit on a server without media input. The default 64 MiB is for inline images and video; text
+// A request body's limit on a server without media input. The default 256 MiB is for inline images and video; text
 // alone fills a 262144-token context in about 1 MiB (2.4 MiB as JSON \u escapes of CJK), so 16 MiB leaves room for
 // long tool lists and token-id prompts.
 constexpr size_t kTextOnlyBodyBytes = size_t{16} << 20;
@@ -1421,7 +1421,7 @@ struct Server::Impl final : core::EventSink {
   }
 
   // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
-  // request while keys are required: its body could be 64 MiB the server has no use for. A wrong token, or an address
+  // request while keys are required: its body could be 256 MiB the server has no use for. A wrong token, or an address
   // waiting out its wrong tokens: the same.
   std::optional<ApiError> refused_from_head(Conn& c, const http::Request& req) {
     c.bearer_judged = true;
