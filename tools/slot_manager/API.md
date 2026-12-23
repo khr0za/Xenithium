@@ -132,7 +132,14 @@ Answers:
 
 **POST /manager/cancel** `{"model": "<id or name>"}` cancels it: 200 `{"result": "cancelled", "ids": ["<id>"]}`. `result` is `not_waiting` if no load of this model waits, for example because it started a moment before. Then use `/manager/unload`. An unload of the model without `slot` cancels the wait too.
 
-Two loads cannot claim the same slot. A chat request for a model that is not loaded can also load it: that takes a free slot, or the slot of a model with no request, the longest idle first.
+Two loads cannot claim the same slot. A chat request for a model that is not loaded can also load it:
+
+1. It takes a free slot.
+2. No slot is free, for example because other programs hold the other slots: the model that is idle for the longest time makes room. "Idle" means that no request runs or waits for it. Its chats stay in the KV store.
+   The slot stays with this server between the two models. The new model shows `loading`, `claimed_by` of the slot has its id, and `api_waits.sh` gives 1, so no test must stop.
+3. No slot is free and no model is idle: the chat waits, and `api_waits.sh` gives 0. A test then stops and gives its cards.
+
+A second copy of a loaded model takes only a free slot. `POST /manager/load` never unloads a model without `confirm: true`, and it obeys `slot`.
 
 ## POST /manager/unload
 
@@ -252,7 +259,8 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 
 The manager writes one line for each event to the journal of its service: `journalctl -u asrock-llm`. No line has the text of a chat, the API key or the name of a session.
 
-- **Loads and unloads:** `loading <model> on slots ...`, `ready <model> ... after N s`, `stopping`, `stopped`, `load of <model> waits for cards`, `load of <model>: <why it failed>`.
+- **Loads and unloads:** `loading <model> on slots ...`, `ready <model> ... after N s`, `stopping <model> on slots ...: <reason>`, `stopped`, `load of <model> waits for cards`, `load of <model>: <why it failed>`.
+- **Reasons of `stopping`:** `exchange for <new model>, slots: <state of each slot>`, `unload call`, `no request for 15 minutes`, `reservation`, `it exited`, `failed load`, `the service stops`.
 - **Power limit:** `card N: the power limit was 175 W, set to 150 W`.
 - **Requests:** `request` and then `key=value` fields. A field without a value is not in the line.
 

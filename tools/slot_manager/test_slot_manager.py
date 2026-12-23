@@ -658,6 +658,74 @@ class SlotManagerTest(unittest.TestCase):
         self.until(lambda: self.slots() == ["external"] * 4)
         self.assertEqual(self.call("POST", "/manager/load", {"model": "a"})[1]["error"]["type"], "gpus_locked")
 
+    def boot_with_one_slot(self):
+        """Another program holds slot 1, and slots 2 and 3 are reserved. Return the lock files, the log and a function that says if api_waits.sh gives 0."""
+        self.tearDown()
+        tmp = tempfile.mkdtemp()
+        paths = [os.path.join(tmp, f"slot{s}.lock") for s in range(4)]
+        self.boot(tmp=tmp, config_extra={"slot_locks": [[p] for p in paths]}, MOCK_LOAD_S="1")
+        lines = []
+        self.m.log = lines.append
+        self.other = subprocess.Popen(["flock", "--no-fork", "-w", "5", paths[1], "sleep", "60"])
+        self.addCleanup(self.other.wait)
+        self.addCleanup(self.other.kill)
+        self.until(lambda: self.slots()[1] == "external")
+        self.assertEqual(self.call("POST", "/manager/reserve", {"slots": [2, 3], "note": "x"})[0], 200)
+        shutil.copy(os.path.join(HERE, "api_waits.sh"), tmp)
+        pathlib.Path(tmp, "api.key").write_text(KEY)
+        env = {**os.environ, "API": "http://%s:%s" % self.server.server_address}
+        return paths, lines, lambda: subprocess.run([tmp + "/api_waits.sh"], env=env, capture_output=True).returncode == 0
+
+    def test_idle_model_makes_room_when_the_other_slots_are_held(self):
+        paths, lines, waits = self.boot_with_one_slot()
+        self.assertEqual(self.chat("a")[0], 200)
+        t, out = self.hold("b", 0)
+        said, free = [], []
+        while t.is_alive():
+            said.append(waits())
+            free.append(subprocess.run(["flock", "-n", paths[0], "true"]).returncode)
+        self.assertEqual((out[0][0], self.slots()[0]), (200, "b"))
+        self.assertGreater(len(said), 5)
+        self.assertEqual((set(said), set(free)), ({False}, {1}))  # No other program must stop, and none can take the slot between the two.
+        self.assertIn("stopping a on slots [0]: exchange for b, slots: 0 ready, 1 external, 2 reserved, 3 reserved", lines)
+        # A client that names a slot gets that slot or an error, and a load call without "confirm" changes nothing.
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "a", "slot": 1})[1]["error"]["type"], "slots_busy")
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "a"})[1]["error"]["type"], "confirm_needed")
+        self.assertEqual(self.slots()[0], "b")
+        # A chat that comes while the last model leaves.
+        self.call("POST", "/manager/unload", {"model": "b", "wait": False})
+        self.assertEqual(self.chat("c")[0], 200)
+
+    def test_busy_model_stays_and_the_other_program_is_asked(self):
+        paths, lines, waits = self.boot_with_one_slot()
+        self.chat("a")
+        t, out = self.hold("a", 3)
+        self.until(lambda: self.m.demand("a"))
+        t2, out2 = self.hold("b", 0)
+        self.until(waits, 2)
+        self.assertEqual(self.slots()[0], "a")
+        self.other.kill()  # The other program gives slot 1 back.
+        t2.join()
+        self.assertEqual((out2[0][0], self.slots()[:2], t.is_alive()), (200, ["a", "b"], True))
+        t.join()
+        self.assertEqual(out[0][0], 200)
+        self.assertFalse([x for x in lines if "exchange" in x])
+
+    def test_requests_during_an_exchange_are_not_lost(self):
+        self.boot_with_one_slot()
+        self.chat("a", session_id="s1")
+        stop = self.m.finish_stop
+        self.m.finish_stop = lambda r: (time.sleep(0.5), stop(r))
+        held = [self.hold("b", 0.5)]
+        while not self.m.claims:
+            time.sleep(0.01)
+        self.assertEqual((self.m.claims, self.slots()[0]), ({0: "b"}, "a"))
+        held += [self.hold("a", 0.2, session_id="s1"), self.hold("b", 0.5), self.hold("a", 0.2)]
+        for t, out in held:
+            t.join()
+            self.assertEqual(out[0][0], 200)
+        self.assertEqual((self.slots()[0], self.m.claims, self.m.kept), ("a", {}, {}))
+
     def test_shared_slots_are_the_last_choice(self):
         self.tearDown()
         self.boot(config_extra={"shared_slots": [2, 3]})

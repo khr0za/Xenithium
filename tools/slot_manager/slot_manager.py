@@ -498,7 +498,7 @@ class Manager:
         return 0, max(o.last_used for o in self.replicas if o.model == r.model)
 
     def place(self, model):
-        """Start a small model for a request on a free slot, or stop an idle model to make room. The caller waits and calls again."""
+        """Start a small model for a request on a free slot, or in place of an idle model. The caller waits and calls again."""
         group = self.pick_free(model, 1)
         if group:
             return self.start(model, group, self.default_options(model))
@@ -507,9 +507,9 @@ class Manager:
             r = self.on_slot(s)
             if r is None or s in self.claims or s in self.reserved:
                 continue
-            if r.state == "stopping":
-                return None  # The slot becomes free soon.
-            if self.can_evict([r]):
+            if r.state == "stopping":  # The slot becomes free soon.
+                choices.append(((-1, 0), s, r))
+            elif self.can_evict([r]):
                 choices.append((self.idle_since(r), s, r))
         big = next((r.model for r in self.replicas if self.whole(r.model)), None)
         if big and not self.claims:
@@ -517,7 +517,16 @@ class Manager:
                                              f"{self.idle_s / 60:g} minutes without a request, or on POST /manager/unload.")
         if not choices:
             raise Refused(503, "slots_busy", f"no slot is free for {model}, and no loaded model is idle. {self.describe()}")
-        self.stop(min(choices, key=lambda c: c[:2])[2])
+        *_, slot, old = min(choices, key=lambda c: c[:2])
+        self.take_gpu_lock()
+        self.claims[slot] = model  # So the lock of the slot stays here between the two models, and api_waits.sh sees that no more cards are necessary.
+        self.stop(old, self.exchange(model))
+        work = model, self.default_options(model), (slot,), [old], time.monotonic()
+        threading.Thread(target=self.load_quietly, args=work, daemon=True).start()
+
+    def exchange(self, model):
+        """Why a model makes room, for the log."""
+        return f"exchange for {model}, slots: " + ", ".join(f"{s['slot']} {s['state']}" for s in self.slot_status())
 
     def describe(self):
         parts = []
@@ -650,7 +659,7 @@ class Manager:
     def take_cards(self, model, options, group, victims, began):
         """Unload what is on the cards, and start the model. The caller holds the lock."""
         try:
-            self.vacate(victims, began)
+            self.vacate(victims, began, self.exchange(model))
             self.start(model, group, options)
         finally:
             for s in group:
@@ -686,7 +695,7 @@ class Manager:
     def failed(self, model, message):
         self.failures[model] = (time.monotonic(), message, int(time.time() * 1000))
 
-    def vacate(self, replicas, began):
+    def vacate(self, replicas, began, why="unload call"):
         """Take no new requests on these replicas, let the present ones end, and stop them. The caller holds the lock."""
         for r in replicas:
             r.draining = time.monotonic()
@@ -694,7 +703,7 @@ class Manager:
             while left := [r for r in replicas if r in self.replicas]:
                 for r in left:
                     if r.state != "stopping" and not r.inflight and not self.awaited(r):
-                        self.stop(r)
+                        self.stop(r, why)
                 self.wait(began, DRAIN_TIMEOUT, "the running requests did not end in time")
         finally:
             for r in replicas:
@@ -749,7 +758,7 @@ class Manager:
             self.reserved.update(dict.fromkeys(slots, str(note)))
             self.save_reserved()
             for r in there:
-                self.stop(r)
+                self.stop(r, "reservation")
             self.wait_stopped(lambda r: set(r.slots) & set(slots))
             self.drop_gpu_lock()
 
@@ -898,7 +907,7 @@ class Manager:
                     said = [line for line in log.read_text(errors="replace").splitlines() if line.strip()][-1:]
                     log = self.keep_engine_log(r.key, ".failed") or log
                     self.failed(r.model, f"{r.model} {why} while it loaded. It said: {''.join(said)[:300] or 'nothing'}. Log: {log}")
-                    self.stop(r)
+                    self.stop(r, "failed load")
                 return
             time.sleep(0.2 if not self.pin else 1)
 
@@ -913,13 +922,13 @@ class Manager:
         finally:
             conn.close()
 
-    def stop(self, r):
+    def stop(self, r, why):
         """Take the replica out of its pool now, and stop its process in a thread."""
         if r.state == "stopping":
             return
         r.state = "stopping"
         self.lock.notify_all()
-        self.log(f"stopping {r.model} on slots {list(r.slots)}")
+        self.log(f"stopping {r.model} on slots {list(r.slots)}: {why}")
         threading.Thread(target=self.finish_stop, args=(r,), daemon=True).start()
 
     @staticmethod
@@ -1008,9 +1017,9 @@ class Manager:
                         continue
                     if r.proc.poll() is not None:
                         self.log(f"{r.model} on slots {list(r.slots)} exited with code {r.proc.returncode}")
-                        self.stop(r)
+                        self.stop(r, "it exited")
                     elif now - r.last_used > self.idle_s and self.can_stop([r]):
-                        self.stop(r)
+                        self.stop(r, f"no request for {self.idle_s / 60:g} minutes")
 
     @staticmethod
     def ask(r, path, method="GET"):
@@ -1116,7 +1125,7 @@ class Manager:
         with self.lock:
             self.closing = True
             for r in self.replicas:
-                self.stop(r)
+                self.stop(r, "the service stops")
             self.wait_stopped(lambda r: True)
             with self.power_lock:
                 pass  # Let a power change that runs now finish.
