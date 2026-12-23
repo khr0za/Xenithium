@@ -173,6 +173,9 @@ def speed(measure, a):
             for scan in a.scans[::-1 if r % 2 else 1]:
                 use_scan(measure, scan, a.ops)
                 use_experts(a.experts)
+                if getattr(a, "fast_other", False):
+                    import fast_other
+                    fast_other.patch_qwen4_other(m)
                 recomp = a.recompute if scan == "core" else "all"
                 use_rl = (scan == "core")
 
@@ -238,6 +241,9 @@ def split(measure, a):
     for scan in a.scans:
         M = use_scan(measure, scan, a.ops)
         use_experts(a.experts)
+        if getattr(a, "fast_other", False):
+            import fast_other
+            fast_other.patch_qwen4_other(m)
         ms = {}
         order = ("linear layer", "attn_hc", "mlp_hc", "linear attention", "scan core",
                  "MoE block", "router", "shared_expert", "experts",
@@ -307,7 +313,10 @@ def check(measure, a):
         ref = None
         for scan in ("stack", "core"):
             use_scan(measure, scan, a.ops)
-            use_experts(a.experts)
+            use_experts("bmm" if scan == "stack" else a.experts)
+            if scan == "core" and getattr(a, "fast_other", False):
+                import fast_other
+                fast_other.patch_qwen4_other(m)
             recomp = a.recompute if scan == "core" else "all"
             m.zero_grad(set_to_none=True)
             x.grad = None
