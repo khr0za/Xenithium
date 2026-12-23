@@ -53,12 +53,14 @@ TP8=(XEN_DS41_PP2_TP4=0 XEN_DS_PROMPT_GROUP=1 XEN_LOOKUP=0 XEN_DS_ATTN_GATHER_LA
 PP2=(XEN_DS41_PP2_TP4=1 XEN_DS41_PP2_CONTINUOUS=1 XEN_DSPARK_VARLEN=1 XEN_LOOKUP=4 XEN_LOOKUP_DEEP=0 XEN_STEP_ROWS=64 XEN_DEPTH_TRACE=1 XEN_ADAPTIVE_DEPTH=1
   XEN_DRAFT_DEPTHS=3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3 XEN_PREFIX_CACHE=1 XEN_PREFIX_CACHE_GIB=64 XEN_PC_FORK_UNSHARED=1)
 SB=$NEW/xenithium-server; SO=$OLD/xenithium-server.w8-6500f3eb
-seltest() { say "card test of the selector at $1 tokens"
-  LD_LIBRARY_PATH=$NEW:$OAPI ZE_AFFINITY_MASK=0 XEN_CSA_LONG=$1 timeout --foreground 240 $NEW/xenithium-test-csa-index > $R/out/csa_index_$1.txt 2>&1; local rc=$?
-  grep -E "FAIL|long|PASSED" $R/out/csa_index_$1.txt | cut -c1-240 | tail -8; return $rc; }
-# Even sizes only: at an odd size the step starts inside a pair, and the test does not give the device the pair's first
-# token (70,001 is the control: layer 1's compressed row must fail there too, below the old limit).
-p_gate() { for n in 262146 524200; do seltest $n || return 1; done; seltest 70001 || say "control at 70,001 failed: expected, see the FAIL line"; }
+seltest() { local b=$1 n=$2 o=$R/out/csa_index_$(basename $1)_$2.txt; say "card test of the selector at $n tokens, $(basename $b)"
+  LD_LIBRARY_PATH=$b:$OAPI ZE_AFFINITY_MASK=0 XEN_CSA_LONG=$n timeout --foreground 240 $b/xenithium-test-csa-index > $o 2>&1; local rc=$?
+  grep -E "FAIL|long|PASSED" $o | cut -c1-240 | tail -8; return $rc; }
+# Control first: old kernels and the old test, which left out the first half of the pair at an odd size. Layer 1's
+# compressed row must fail there (512 of 1024, 128 of 256), below the old limit.
+p_gate() { local c=$A/build/xenithium-ds400k-old n
+  if [ -x $c/xenithium-test-csa-index ]; then seltest $c 70001 && say "CONTROL: the old code passes at 70,001" || say "CONTROL: the old code fails at 70,001"; fi
+  for n in 262145 524200; do seltest $NEW $n || return 1; done; }
 p_kld() { local b
   for b in old new; do if [ $b = old ]; then server kld_old $OLD $SO "${TP8[@]}" -- --slots 1 --context 65536 --reserve 2.0 --prefix-cache-gib 0
     else server kld_new $NEW $SB "${TP8[@]}" -- --slots 1 --context 65536 --reserve 2.0 --prefix-cache-gib 0; fi || return 1
@@ -83,6 +85,7 @@ bad=0
 declare -A NEED=([gate]=3 [kld]=7 [one]=8 [shared]=11 [max]=8)  # minutes a phase may take; no start when less is left
 for p in "$@"; do left=$(( (${DEADLINE:-$(( $(date +%s) + 4200 ))} - $(date +%s)) / 60 ))
   [ $left -ge ${NEED[$p]} ] || { say "phase $p needs ${NEED[$p]} min, $left min are left: not started"; bad=1; continue; }
+  [ -e $R/SKIP.$p ] && { say "$p is left out (SKIP.$p)"; continue; }
   [ -e $R/DONE.$p ] && { say "$p is done already"; continue; }
   say "=== phase $p"; if p_$p; then touch $R/DONE.$p; say "PHASE_OK $p"; else say "PHASE_FAILED $p"; bad=1; stop_server; health "failed $p"; [ $p = gate ] && break; fi; done
 finish $bad

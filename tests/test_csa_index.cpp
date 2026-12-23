@@ -967,6 +967,13 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
       }
       d.q->memcpy(d.kv[l].ik, ik.data(), ik.size() * 2).wait();
     }
+    if (s.layers[l].ratio == 2 && P % 2) {  // odd P: position P - 1 left its value and gate logits in the open pair
+      std::vector<float> o(2 * kLat);
+      for (float &v : o) v = nd(rng);
+      st.kv[l].open_v.assign(o.begin(), o.begin() + kLat), st.kv[l].open_v.resize(2 * kLat, 0.f);
+      st.kv[l].open_s.assign(o.begin() + kLat, o.end()), st.kv[l].open_s.resize(2 * kLat, 0.f);
+      for (auto &d : cs) d.q->memcpy(d.kv[l].open + static_cast<size_t>((P - 1) / 2 % k::kCsaOpen) * 2 * kLat, o.data(), o.size() * 4).wait();
+    }
   }
   std::vector<uint16_t> xb(static_cast<size_t>(NL) * kR * H, 0), qb(static_cast<size_t>(NL) * kR * QR, 0);
   std::vector<RefSel> ref(static_cast<size_t>(R) * NL);
