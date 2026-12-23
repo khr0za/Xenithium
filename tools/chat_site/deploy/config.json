@@ -1,7 +1,0 @@
-{
-  "hosts": ["local.khromem.com"],
-  "allowed": ["100.64.0.0/10", "192.168.1.0/24"],
-  "cert": "/etc/chat-site/cert.pem", "key": "/etc/chat-site/key.pem",
-  "data": "/var/lib/chat-site",
-  "api_urls": ["http://100.120.145.28:8000", "http://192.168.1.48:8000"], "api_key_file": "/etc/chat-site/api-key"
-}

@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily copy of the chats to core2
+Description=Daily copy of the chats to the backup computer
 
 [Timer]
 OnCalendar=*-*-* 04:20

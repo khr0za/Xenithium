@@ -1,5 +1,5 @@
 [Unit]
-Description=Chat site for the local models (local.khromem.com)
+Description=Chat site for the local models
 Requires=chat-site.socket
 After=chat-site.socket
 
@@ -15,9 +15,8 @@ RestartSec=2
 MemoryMax=512M
 CPUQuota=50%
 TasksMax=200
-# Its own connections reach only the inference API's computer, at its tailnet and its home address (`api_urls` in config.json): not Coordinator, the home network or the tailnet.
+# Its own connections reach only the addresses of `api_urls`: install.sh writes them to the drop-in local.conf.
 IPAddressDeny=any
-IPAddressAllow=100.120.145.28 192.168.1.48
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict

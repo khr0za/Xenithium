@@ -160,10 +160,10 @@ class SiteTest(unittest.TestCase):
     # ---- the gate
 
     def test_an_address_outside_the_list_gets_no_answer(self):
-        site = self.serve(server.make({**self.config, "allowed": ["100.64.0.0/10", "192.168.1.0/24"]})[0])
+        site = self.serve(server.make({**self.config, "allowed": ["192.0.2.0/24", "198.51.100.0/24"]})[0])
         with socket.create_connection(site.server_address, 5) as s:
             try:
-                s.sendall(f"GET / HTTP/1.1\r\nHost: {HOST}\r\nX-Forwarded-For: 100.64.0.1\r\n\r\n".encode())
+                s.sendall(f"GET / HTTP/1.1\r\nHost: {HOST}\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n".encode())
                 got = s.recv(100)
             except ConnectionError:
                 got = b""

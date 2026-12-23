@@ -1,5 +1,5 @@
 #!/bin/bash
-# On core2, the forced command of the key chat-site-backup: store one copy of the chats, and keep the newest 14.
+# On the backup computer, the forced command of the key chat-site-backup: store one copy of the chats, and keep the newest 14.
 set -eu
 umask 077
 cd "$(dirname "$0")"
