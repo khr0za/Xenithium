@@ -7,7 +7,8 @@
   vision_ref.py score  --ref REF [--max-kld 0.02]
   vision_ref.py embeds --ref REF --dump DIR
 
-The order above is the full check. `hf` writes, for each image with one question, the prompt, the ids, the resized
+The order above is the full check. Shorter: `hf --prompts`, `score --base-url`, `hf --force`, `score` (one pass per image, no
+greedy tokens of the reference's own). `hf` writes, for each image with one question, the prompt, the ids, the resized
 image (all that --prompts does, without the weights), the image rows as they enter the text model (IMAGE.fp32.npy from
 the tower in fp32 = the truth, IMAGE.bf16.npy from the tower in bf16) and N greedy tokens with their full-vocabulary log-probs (IMAGE.logp.npy). `score --base-url` lets the server write its own N
 greedy tokens with top-20 log-probs into REF/served.json, `hf --force` scores exactly those tokens with the reference
@@ -52,7 +53,7 @@ def images_in(path):
 
 def refs_in(path):
     out = {p.stem: json.loads(p.read_text()) for p in sorted(pathlib.Path(path).glob("*.json")) if p.name != "served.json"}
-    out = {name: j for name, j in out.items() if "tokens" in j}
+    out = {name: j for name, j in out.items() if "ids" in j}
     if not out:
         sys.exit(f"{path}: no reference")
     return out
@@ -245,7 +246,11 @@ def cmd_hf(a):
                 sys.exit(f"{p.stem}: the prompt is not the one of {meta}")
             s, t = served[p.stem], time.time()  # {"text": ...} instead of tokens: a transcription written by hand
             tokens = s["tokens"] if "tokens" in s else ref.proc.tokenizer.encode(s["text"], add_special_tokens=False)[: a.tokens]
-            logp = ref.forced(inputs, torch.from_numpy(np.load(out / f"{p.stem}.fp32.npy")), tokens)
+            rows = {d: out / f"{p.stem}.{d}.npy" for d in ("fp32", "bf16")}
+            for d, f in rows.items():
+                if not f.exists():
+                    np.save(f, ref.image_rows(inputs, getattr(torch, {"fp32": "float32", "bf16": "bfloat16"}[d])).numpy())
+            logp = ref.forced(inputs, torch.from_numpy(np.load(rows["fp32"])), tokens)
             np.save(out / f"{p.stem}.forced.npy", logp)
             j["forced_tokens"] = tokens
             write_json(meta, j)
@@ -367,6 +372,9 @@ def cmd_score(a):
             continue
         s = served[name]
         tokens = s["tokens"]
+        if j.get("forced_tokens") != tokens and "tokens" not in j:
+            print(f"{name:<14} served, the reference has no rows yet: hf --force {path}   {prompt_check(j, s)}")
+            continue
         if j.get("forced_tokens") == tokens:
             logp, n = np.load(ref / f"{name}.forced.npy", mmap_mode="r"), len(tokens)
         else:  # the row of the first different token still has the same context
@@ -380,7 +388,9 @@ def cmd_score(a):
         prompt = prompt_check(j, s)
         ok &= prompt.startswith("same")
         total += rows
-        print(f"{name:<14} {f'{n}/{len(tokens)}':>7} {k.mean():9.5f} {k.max():9.5f} {listed.mean():10.5f} {top1.mean():6.1%} {j['bf16_kld']:9.5f}  {prompt}")
+        print(f"{name:<14} {f'{n}/{len(tokens)}':>7} {k.mean():9.5f} {k.max():9.5f} {listed.mean():10.5f} {top1.mean():6.1%} {j.get('bf16_kld', math.nan):9.5f}  {prompt}")
+    if not total:
+        return
     k, listed, top1 = np.array(total, np.float64).T
     mean = max(k.mean(), listed.mean())
     ok &= mean <= a.max_kld
