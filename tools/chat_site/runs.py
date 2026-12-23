@@ -9,8 +9,9 @@ from api import ApiError
 
 
 class Run:
-    def __init__(self, store, api, chat, message, make_body):
+    def __init__(self, store, api, chat, message, make_body, thoughts):
         self.store, self.api, self.chat, self.message, self.make_body = store, api, chat, message, make_body
+        self.thoughts = thoughts  # From the answer that this one continues.
         self.events, self.more = [], threading.Condition()
         self.done, self.stopped, self.stream = False, False, None
 
@@ -32,8 +33,8 @@ class Run:
             self.stream.close()
 
     def work(self):
-        text, thinking, stats, error = [], [], {}, None
-        began, first = time.monotonic(), None
+        text, thinking, stats, error = [], [self.thoughts + "\n\n"] if self.thoughts else [], {}, None
+        began, first, thinks, thought = time.monotonic(), None, None, 0  # `thought`: seconds of thinking.
         try:
             self.stream = self.api.chat(self.make_body())
             if not self.stopped:
@@ -41,7 +42,12 @@ class Run:
                     if kind in ("text", "thinking"):
                         first = first or time.monotonic()
                         (text if kind == "text" else thinking).append(value)
-                        self.emit(kind, text=value)
+                        if kind == "thinking":
+                            thinks = thinks or time.monotonic()
+                            thought = round(time.monotonic() - thinks, 1)
+                            self.emit(kind, text=value, seconds=thought)
+                        else:
+                            self.emit(kind, text=value)
                     elif kind == "status":
                         self.emit("status", text=value)
                     elif kind == "stats":
@@ -57,6 +63,8 @@ class Run:
             error, stats["stopped"] = None, True
         if first:
             stats.setdefault("ttft_ms", round((first - began) * 1000))
+        if thinks:
+            stats["thinking_s"] = thought
         self.store.finish(self.message, "".join(text), "".join(thinking), stats, error)
         self.emit("done", stats=stats, error=error)
 
@@ -66,8 +74,8 @@ class Runs:
         self.store, self.api = store, api
         self.lock, self.live = threading.Lock(), {}
 
-    def start(self, chat, message, make_body):
-        run = Run(self.store, self.api, chat, message, make_body)
+    def start(self, chat, message, make_body, thoughts=""):
+        run = Run(self.store, self.api, chat, message, make_body, thoughts)
         with self.lock:
             self.live[chat] = run
         threading.Thread(target=self.work, args=(run,), daemon=True).start()

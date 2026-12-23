@@ -32,7 +32,9 @@ class FakeApi(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != self.auth:
             return self.reply({"error": {"type": "authentication_error", "message": "no"}}, 401)
         self.reply({"/manager/options": {"options": [{"key": "temperature", "scope": "request", "type": "number"},
-                                                     {"key": "context", "scope": "load", "type": "integer"}]},
+                                                     {"key": "context", "scope": "load", "type": "integer"},
+                                                     {"key": "max_tokens", "scope": "request", "type": "integer"},
+                                                     {"key": "thinking", "scope": "request", "type": "boolean"}]},
                     "/manager/state": {"models": self.models, "slots": [], "cards": []},
                     "/manager/sessions": {"sessions": []}}[self.path.split("?")[0]])
 
@@ -41,6 +43,8 @@ class FakeApi(BaseHTTPRequestHandler):
         self.seen.append(body)
         if body["messages"][-1]["content"] == "refuse":
             return self.reply({"error": {"type": "queue_full", "message": "full"}}, 429)
+        if body["messages"][-1]["content"] == "nearly full" and "max_tokens" in body:
+            return self.reply({"error": {"type": "BadRequestError", "message": "This model's maximum context length is 9 tokens."}}, 400)
         self.send_response(200)
         self.end_headers()
 
@@ -116,6 +120,7 @@ class SiteTest(unittest.TestCase):
         sent = FakeApi.seen[0]
         self.assertEqual(sent["messages"], [{"role": "system", "content": "Be short."}, {"role": "user", "content": "hi"}])
         self.assertEqual(sent["temperature"], 0.5)
+        self.assertEqual(sent["max_tokens"], 32000)
         self.assertNotIn("context", sent)  # An option of the load, not of the request.
 
     def test_the_session_key_stays_the_same_and_the_api_key_stays_on_the_server(self):
@@ -139,6 +144,20 @@ class SiteTest(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 5)
         answer = self.json("chats/" + chat)["messages"][1]
         self.assertEqual((answer["text"], answer["error"], answer["stats"]["stopped"]), ("Hello", None, True))
+
+    def test_a_limit_above_the_rest_of_the_context_is_left_out(self):
+        self.assertIsNone(self.events(self.ask("nearly full"))[-1]["error"])
+        self.assertEqual(["max_tokens" in body for body in FakeApi.seen], [True, False])
+
+    def test_an_answer_continues_from_its_thoughts(self):
+        chat = self.ask("hi")
+        self.events(chat)
+        self.json(f"chats/{chat}/again", {"message": self.json("chats/" + chat)["head"], "go_on": True, "less": True})
+        self.events(chat)
+        sent, answer = FakeApi.seen[1], self.json("chats/" + chat)["messages"][1]
+        self.assertIn("<thoughts>\nHm.\n</thoughts>", sent["messages"][-1]["content"])
+        self.assertIs(sent["thinking"], False)
+        self.assertEqual((answer["text"], answer["thinking"], len(answer["versions"])), ("Hello there", "Hm.\n\nHm.", 2))
 
     def test_an_image_goes_only_to_a_model_that_can_see(self):
         self.addCleanup(setattr, FakeApi, "models", [])
