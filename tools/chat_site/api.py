@@ -234,6 +234,7 @@ class Api:
             "quant": m["weight_quant"], "kv": m["kv_format"], "default": m.get("default", False),
             "context": m["context"], "drafter": m.get("drafter"), "images": bool(m.get("images")),
             "kld": (m.get("kld") or {}).get("value"), "kld_unit": (m.get("kld") or {}).get("unit"), "speed": speed.get("1"),
+            "chat_speed": (m.get("speed") or {}).get("normal_chat"),
             "long_chats": m.get("long_chats"),
             "live_speed": sum((s.get("tokens_per_s") or {}).get("answer") or 0 for s in slots),
             "cards_needed": m["cards_needed"], "cards": sorted(c for s in slots for c in s["cards"]), "state": m["state"],

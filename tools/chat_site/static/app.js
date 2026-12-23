@@ -405,7 +405,7 @@ function showBar() {
       m.cards.length ? el('span', {}, cardsText(m.cards)) : null,
       vram === null ? null : el('span', {}, `${number(vram)} GB`),
       watts === null ? null : el('span', {}, `${number(watts)} W`),
-      m.live_speed ? el('span', {}, `${number(m.live_speed)} tokens/s now`) : m.state === 'ready' && m.speed ? el('span', {}, `${number(m.speed)} tokens/s`) : null);
+      m.live_speed ? el('span', {}, `${number(m.live_speed)} tokens/s now`) : m.state === 'ready' && (m.chat_speed || m.speed) ? el('span', {}, `${number(m.chat_speed || m.speed)} tokens/s`) : null);
   }));
   if (!shown.length) $('bar').append(el('span', { class: 'soft' }, state.ok ? 'No model is loaded' : 'The model server is not running'));
 }
@@ -429,7 +429,7 @@ function modelRow(m) {
       m.progress && !waits && el('small', {}, `${m.progress.text}. ${progressText(m.progress)}`), m.progress && !waits && m.progress.percent !== null && el('progress', { max: 100, value: m.progress.percent })),
     cell('Weights', m.quant), cell('KV cache', m.kv), cell('Context, tokens', m.context && number(m.context)),
     cell('Long chats at once', m.long_chats && el('span', {}, number(m.long_chats.count), el('small', {}, `of ${number(m.long_chats.tokens_each)} tokens`))),
-    cell('KLD', m.kld === null ? null : String(m.kld)), cell('Tokens per second', m.speed && number(m.speed)), cell('Cards needed', m.cards_needed),
+    cell('KLD', m.kld === null ? null : String(m.kld)), cell('Tokens per second', (m.speed || m.chat_speed) && el('span', {}, m.speed ? number(m.speed) : '–', m.chat_speed && el('small', {}, `about ${number(m.chat_speed)} in a normal chat`))), cell('Cards needed', m.cards_needed),
     cell('Memory now, GB', vram && number(vram, 1)), cell('Watts now', watts && number(watts)),
     el('td', { class: 'act' }, waits && el('button', { type: 'button', onclick: () => act(() => cancelLoad(m)), ariaLabel: `Cancel the load of ${m.name}` }, 'Cancel'), buttons));
 }
@@ -442,7 +442,7 @@ function showModels() {
     back,
     el('div', { class: 'wide' }, el('table', {}, head(COLUMNS), el('tbody', {}, [true, false].flatMap(loaded => state.models.filter(m => (m.state !== 'unloaded') === loaded)).map(modelRow)))),
     el('p', { class: 'soft' }, 'KLD is the difference from the original model. Lower is better, and 0 is equal.'),
-    el('p', { class: 'soft' }, 'Long chats at once: this many long chats can answer at the same time. More chats wait in the queue. Tokens per second is for one chat.'),
+    el('p', { class: 'soft' }, 'Long chats at once: this many long chats can answer at the same time. More chats wait in the queue. Tokens per second is for one chat in a speed test. Everyday questions are slower.'),
     el('h2', {}, 'Cards'),
     el('div', { class: 'wide' }, el('table', {}, head(['Card', 'Model', 'Memory used, GB', 'Memory total, GB', 'Watts']), el('tbody', {}, state.cards.map(c => el('tr', {},
       el('td', { class: 'name' }, el('b', {}, `Card ${c.n}`)), cell('Model', modelOf(c.model)?.name || c.note || 'Free'),
