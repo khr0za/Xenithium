@@ -6,7 +6,7 @@
   live_test.py four            16 Qwen4 streams, which must start 4 pairs
   live_test.py context MODEL N one request of about N tokens, with the model's context set to N + 8192, then the idle unload
 """
-import argparse, http.client, json, os, shlex, subprocess, sys, threading, time
+import argparse, http.client, json, math, os, re, shlex, subprocess, sys, threading, time
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("step", choices=["idle", "pair44", "four", "context"])
@@ -25,6 +25,7 @@ if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
 Q, M = A.models.split(",")
 KEY = None
+BEGAN = 0  # when the step got gpu.lock
 PID = None  # flock on core5, which becomes `timeout` and passes SIGTERM to the manager
 
 
@@ -55,6 +56,8 @@ def chat(model, text, tokens=400, retry=0):
     t1 = time.time()
     if status == 503 and d["error"]["type"] == "slots_busy" and retry > 0:  # a browser can hold a card for some seconds
         print("try again:", d["error"]["message"], flush=True)
+        for p in set(re.findall(r"\d{3,}", d["error"]["message"])):  # start time, command name and working folder only
+            print(p, ssh(f"ps -o lstart=,comm= -p {p}; readlink /proc/{p}/cwd", check=False).replace("\n", " | "), flush=True)
         time.sleep(10)
         return chat(model, text, tokens, retry - 10)
     if status != 200:
@@ -118,7 +121,7 @@ def watts(label, seconds=20):
 
 
 def start(**change):
-    global KEY, PID
+    global KEY, PID, BEGAN
     # This test holds the GPU lock itself, so the manager must not take it.
     over = json.dumps({**change, "gpu_lock": ""})
     ssh(f"mkdir -p {A.serve}/run-manager {A.serve}/logs && python3 -I -c " + shlex.quote(
@@ -135,6 +138,7 @@ def start(**change):
         try:
             KEY = ssh('cat "${KEY_FILE:-$HOME/.config/asrock-llm/api.key}"', check=False)
             if KEY and call("GET", "/manager/status", timeout=5)[0] == 200:
+                BEGAN = time.time()
                 return print(time.strftime("%H:%M:%SZ", time.gmtime()), "manager runs:", slots(), flush=True)
         except (OSError, subprocess.SubprocessError):
             pass
@@ -237,12 +241,32 @@ def step_context():
     if call("GET", "/manager/status")[1]["models"] and model.startswith("deepseek"):
         print("load", call("POST", "/manager/load", {"model": model})[0], flush=True)
     line = lambda i: f"Entry {i:05d}: the depot stores {i * 37 % 1009} crates.\n"
-    probe = chat(model, "".join(line(i) for i in range(1000)) + "Reply with OK.", 8, 120)["usage"]["prompt_tokens"]
-    n = int(want / (probe / 1000))
-    text = "".join(line(i) if i != n // 3 else "The secret word is marmalade.\n" for i in range(n))
-    r = chat(model, text + "What is the secret word? Reply with the word.", 512)
-    print("PASS" if "marmalade" in r["text"].lower() else "FAIL", model, r["usage"], f"{r['end']-r['start']:.0f} s", r["text"][-80:], flush=True)
-    show(r)
+    first = chat(model, "".join(line(i) for i in range(1000)) + "Reply with OK.", 8, 120)
+    show(first)
+    per_line = first["usage"]["prompt_tokens"] / 1000
+    ttft = lambda r: r["timings"]["ttft_ms"] / 1000
+
+    def ask(tokens):
+        """A fact near the start and one near the end. The first line differs, so that no cached prefix helps."""
+        n = int(tokens / per_line)
+        lines = [f"Report of {tokens} tokens.\n"] + [line(i) for i in range(n)]
+        lines[20], lines[-20] = "The secret word is marmalade.\n", "The gate code is 7315.\n"
+        r = chat(model, "".join(lines) + "What is the secret word, and what is the gate code? Reply with both.", 3000)
+        ok = "marmalade" in r["text"].lower() and "7315" in r["text"]
+        print("PASS" if ok else "FAIL", model, f"first token after {ttft(r):.1f} s", r["usage"], flush=True)
+        show(r)
+        return r
+
+    mid = ask(60000)
+    # Time = a*n + b*n*n through the two points. 220 s stay for the answer, the refusal check, the unload and the stop.
+    (n1, t1), (n2, t2) = ((r["usage"]["prompt_tokens"], ttft(r)) for r in (first, mid))
+    b = max(0, (t2 / n2 - t1 / n1) / (n2 - n1))
+    a = t2 / n2 - b * n2
+    left = A.hold - (time.time() - BEGAN) - 220
+    fits = left / a if not b else (math.sqrt(a * a + 4 * b * left) - a) / (2 * b)
+    size = min(want, int(fits * 0.95))
+    print(f"calculated for {want} tokens: {a*want + b*want*want:.0f} s, time left: {left:.0f} s, prompt used: {size} tokens", flush=True)
+    ask(size)
     full(model)
     servers()
     unload()
