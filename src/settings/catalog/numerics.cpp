@@ -11,6 +11,7 @@ namespace {
 constexpr Choice kPrefillMoeChoices[] = {{"auto"}, {"w4a8"}, {"w4a16"}, {"w4a16-fast"}};
 constexpr Choice kW8ExpertActChoices[] = {{"bf16", "bf16 (W8A16, the same numerics as generation)"}, {"int8", "int8 (W8A8, numerics change)"}};
 constexpr Choice kDenseBytesChoices[] = {{"1", "int8 per row (default)"}, {"2", "bf16 dense trunk and lm_head"}};
+constexpr Choice kDenseScalesChoices[] = {{"row", "one scale per row (default)"}, {"group32", "one scale per 32 weights"}};
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"},
@@ -98,6 +99,18 @@ constexpr Setting kEntries[] = {
          "Takes (`2`): - VRAM for the wider weights, leaving less room for hot experts or KV (muse_glimmer: about 11 GiB per card of two).\n"
          "Note: an int4 Qwen3.8-27B checkpoint keeps its int4 weights at both values.\n"
          "Output: a numerics change with `2`."},
+    {.key = "XEN_DENSE_SCALES", .flag = "--dense-scales", .label = "Dense trunk scales", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kDenseScalesChoices}, .bind = bind<&serve::Options::dense_scales>(), .value_hint = "row|group32",
+     .needs = {Capability::moe_numerics}, .output = Output::numerics, .moves_memory = true,
+     .brief = "qwen38: with `--dense-bytes 1`, how many weights of the int8 trunk share one scale.\n"
+         "\n"
+         "`row`  one scale per matrix row (the default)\n"
+         "`group32`  one scale per 32 weights, as on muse_glimmer and the BF16 Qwen3.8-27B; the hyper-connections, and beside 8-bit experts the "
+         "shared expert, load in bf16; prompts then read with one activation scale per 128 columns unless `--prefill-dense` is set\n"
+         "\n"
+         "Gives (`group32`): + quality close to `--dense-bytes 2`, most on pictures, for less VRAM and with more speed.\n"
+         "Takes (`group32`): - VRAM: 0.5 GiB per card of two on Qwen4-35B-A3B, where `--dense-bytes 2` takes 1.2. - decode speed against `row`.\n"
+         "Output: a numerics change with `group32`."},
     {.key = "XEN_BF16_TENSORS", .flag = "--bf16-tensors", .label = "Trunk matrices in bf16", .group = Group::numerics, .kind = Kind::text,
      .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::bf16_tensors>(), .value_hint = "LIST",
      .needs = {Capability::moe_numerics}, .output = Output::numerics, .moves_memory = true, .file = FileScope::model,
@@ -107,7 +120,7 @@ constexpr Setting kEntries[] = {
          "`empty`  every trunk matrix in int8\n"
          "\n"
          "Gives: + quality closer to the BF16 model for less VRAM than `--dense-bytes 2`.\n"
-         "Note: the shared expert is int8 only.\n"
+         "Note: beside int4 experts the shared expert is int8 only.\n"
          "Output: a numerics change."},
     {.key = "XEN_PREFILL_DENSE", .flag = "--prefill-dense", .label = "Prefill dense trunk", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillDenseChoices}, .bind = bind<&serve::Options::prefill_dense>(), .value_hint = "w8a8|w8a8-row|w8a16",

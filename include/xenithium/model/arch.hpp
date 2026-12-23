@@ -59,6 +59,7 @@ struct DeployParams {
   int64_t context = 8192;  // tokens per sequence slot
   int seqs = 1;  // sequence slots
   int dense_bytes = 1;  // dense weights on the card: 1 = 8-bit (converted at load), 2 = bf16
+  bool dense_group32 = false;  // qwen38, dense_bytes 1: a scale per 32 weights, not per row (ModelOptions::dense_group32)
   int kv_bytes = 2;  // 2 = bf16 KV, 1 = 8-bit KV (+ one fp32 scale per token and head)
   bool kv_v4 = false;  // with kv_bytes 1: V as 4-bit codes (qwen38's int8-v4 KV)
   bool drafter = false;  // an MTP drafter layer is loaded (adds its KV and weights)
