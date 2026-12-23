@@ -6,7 +6,7 @@ NEW=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 SERVE=$1
 . "$NEW/local.env"
 if [ -z "${SERVICE:-}" ]; then
-  unit=$(grep -lF -- "$SERVE/" /etc/systemd/system/*.service 2>/dev/null | head -1)  # the service that runs from this folder now
+  unit=$(grep -lF -- "$SERVE/" /etc/systemd/system/*.service 2>/dev/null | head -1) || true  # the service that runs from this folder now
   echo "nothing changed: local.env has no SERVICE. Add this line to the local.env beside deploy.sh:" >&2
   echo "SERVICE=\"$(basename "${unit:-llm-slots}" .service)\"" >&2; exit 1
 fi
