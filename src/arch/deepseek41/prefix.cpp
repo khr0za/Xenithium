@@ -513,6 +513,13 @@ int64_t Model::kv_held_tokens(int slot) const {
   return pp_ && pp_->encoder.prefix_ ? std::min(loc, pp_->encoder.prefix_->pool.held_tokens(slot)) : loc;
 }
 
+void Model::kv_check_held(int slot, int64_t pos0, int64_t tokens) const {
+  if (!prefix_ || !prefix_->pool.shared()) return;
+  if (const int64_t held = prefix_->pool.held_tokens(slot); pos0 + tokens > held)
+    throw std::logic_error("deepseek41: slot " + std::to_string(slot) + " writes positions " + std::to_string(pos0) + " .. " +
+                           std::to_string(pos0 + tokens - 1) + ", but has KV pages for " + std::to_string(held) + " only");
+}
+
 bool Model::kv_fork_shares() const { return prefix_ && prefix_->pool.shared(); }
 
 int Model::snap_capacity() const { return prefix_ ? prefix_->snap_cap : 0; }

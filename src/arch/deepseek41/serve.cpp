@@ -621,7 +621,7 @@ class Backend final : public serve::Backend {
                                     : 0.0;
           if (el + est_pf >= kBudgetMs) break;
         }
-        if (kv_shared && !m.kv_reserve(0, target_pos + max_r)) break;
+        if (kv_shared && !m.kv_reserve(0, target_pos + 2 * max_r)) break;
         if (target_pos > cur_pos) {
           const int64_t delta = target_pos - cur_pos;
           const auto pf0 = std::chrono::steady_clock::now();

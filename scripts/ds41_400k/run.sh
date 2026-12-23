@@ -68,7 +68,7 @@ p_kld() { local b
   python3 -I $R/client.py compare $R/out/kld_old.json $R/out/kld_new.json; }
 p_one() { server one $NEW $SB "${TP8[@]}" -- --slots 1 --context 409600 --kv-pool-tokens 409600 --reserve 1.5 || return 1
   client 700 one $R/source.txt $R/out/one.json 402500 600; local rc=$?; end one; return $rc; }
-p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 491520 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
+p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
   client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$?; end shared; return $rc; }
 p_max() { server max $NEW $SB "${TP8[@]}" -- --slots 1 --context 524224 --kv-pool-tokens 524224 --reserve 1.0 || return 1
   client 900 one $R/source.txt $R/out/max.json 523000 800; local rc=$?; end max; return $rc; }

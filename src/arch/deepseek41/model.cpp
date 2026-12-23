@@ -1640,6 +1640,7 @@ spark::MarkovBeamTree Model::draft_beam_tree(int slot, int32_t anchor, int depth
 }
 
 void Model::commit_native_tree_stage(int slot, int64_t p0, const int *path, int n, bool wait_cards, bool prepare_tier) {
+  kv_check_held(slot, p0, n);
   if (prepare_tier) kv_tier_prepare_write(slot, p0, n);
   const int H = cfg_.hidden;
   const int n_layers = cfg_.layer_end() - cfg_.first_layer;
@@ -2025,6 +2026,8 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   const int span = seg_rows ? seg_rows : rows;
   const int count = rows / span;
   const bool native_tree = native_tree_.rows > 0;
+  if (!native_tree)  // a tree's rows go to the KV pages at its commit
+    for (int i = 0; i < count; ++i) kv_check_held(slot[i], pos_[slot[i]], span);
   int64_t need = stage_segments(seg_pin_, pos_, slot, rows, seg_rows);
   if (native_tree) need = std::max<int64_t>(rows, pos_[*slot] + native_tree_.max_depth + 1);
   if (table_) {
@@ -2163,6 +2166,7 @@ void Model::run_window(const BatchWindow &win, bool project) {
   if (!pp_) head_->set_ids(toks, rows);
   t_ = StepTimes{};
   const int seg_rows = 1;
+  for (const auto &seg : win.segments) kv_check_held(seg.slot, seg.pos0, seg.rows);
   const int64_t need = win.stage_row_records(seg_pin_, k::kSegRec);
   if (table_) {
     const auto id_start = std::chrono::steady_clock::now();

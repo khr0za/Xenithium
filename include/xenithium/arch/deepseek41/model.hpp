@@ -439,6 +439,8 @@ class Model {
   GroupStats gst_;
   struct PrefixCache;
   void kv_tier_prepare_write(int slot, int64_t pos0, int64_t tokens);
+  // Throws when positions [pos0, pos0 + tokens) of the slot have no KV pages: the kernels would write them to page 0.
+  void kv_check_held(int slot, int64_t pos0, int64_t tokens) const;
   void prefix_upload_pages();
   const int32_t *prefix_page_row(int layer, int slot) const;  // the slot's row of the host page table. nullptr = fixed layout
   void prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save);

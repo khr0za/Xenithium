@@ -429,7 +429,9 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   bool supports_sam_branch() const override { return spark_.trees(); }
   int wide_depth() const override { return spark_.trees() ? seg_rows_max() - 1 : 0; }
   int draft_depth(int sequences) const override { return spark_.depth(sequences); }
-  int64_t kv_ahead(int depth) const override { return 1 + depth; }
+  // A step's rows, then the next step's: with PP2 x TP4, Stage 0 computes those ahead and writes their KV rows after a
+  // full accept. A row without a page of its own goes to physical page 0, the first page of a prompt that every fork shares.
+  int64_t kv_ahead(int depth) const override { return 2 * static_cast<int64_t>(std::max(1 + depth, seg_rows_max())); }
   std::vector<float> draft_probs(int slot) const override { return spark_.confidence(slot); }
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
     check_slot(slot);

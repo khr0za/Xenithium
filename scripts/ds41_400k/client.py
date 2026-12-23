@@ -136,14 +136,22 @@ def main():
         if not ok or b[0]["cached"] < 0.9 * n: out.write_text(json.dumps([a, b])); print("RESULT shared STOP: the second prompt did not use the cache"); sys.exit(1)
         ev, rs = threading.Event(), []
         ts = [threading.Thread(target=stream, args=(doc, private(i), 1200, tmo, ev, rs)) for i in range(S)]
-        [t.start() for t in ts]; time.sleep(1); ev.set(); [t.join() for t in ts]
+        # A new prompt of about 10,000 tokens keeps the engine busy until all streams wait. The engine then reads all their
+        # private parts before it writes (XEN_PREFILL_COHORT). Else they start one after the other.
+        gate = threading.Thread(target=stream, args=("\n".join(lines[-16000:])[:32000], "\nSay OK.", 1, tmo))
+        [t.start() for t in ts]; gate.start(); time.sleep(0.5); ev.set(); [t.join() for t in ts]; gate.join()
         out.write_text(json.dumps({"a": a, "b": b, "s": rs})); good = [r for r in rs if r["ok"]]
         print(f"SHARED ok={len(good)}/{S} cached_min={min((r['cached'] for r in good), default=0)} prompt_max={max((r['prompt'] for r in good), default=0)}")
         for r in rs:
             if not r["ok"]: print("SHARED_ERR", r["err"])
+        # a stream whose visible text ends early or loops has broken state, although the server counts its tokens
+        for r in sorted(good, key=lambda r: r["ev"][0]):
+            w = r["text"][-600:].split()
+            print(f"STREAM first_s={r['ttft_s']:.1f} text_s={r['decode_s']:.1f} gen={r['gen']} chars={len(r['text'])} last_words_unique={len(set(w)) / max(len(w), 1):.2f} "
+                  f"facts={sum(c in r['text'] for c in CODES)} end={r['text'][-60:]!r}")
         if not good: sys.exit(1)
         rate, sec = window(good); t0 = min(r["t0"] for r in good)
         print(f"RESULT shared_{S}_streams write_tok_s={rate:.1f} window_s={sec:.1f} ttft_first_s={min(r['ev'][0] for r in good) - t0:.2f} ttft_last_s={max(r['ev'][0] for r in good) - t0:.2f} "
               f"per_stream_tok_s={rate / len(good):.2f} facts_all_four={sum(all(c in r['text'] for c in CODES) for r in good)}/{len(good)}")
-        sys.exit(0 if len(good) == S and sec > 0 else 1)
+        sys.exit(0 if len(good) == S and sec > 0 and all(len(r["text"]) > 2 * r["gen"] for r in good) else 1)
 main()

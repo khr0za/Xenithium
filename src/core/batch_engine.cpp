@@ -3388,7 +3388,7 @@ void BatchEngine::loop() {
   auto kv_ready_without_preempt = [&](const std::vector<size_t> &idxs, bool spec, int total_b) -> bool {
     if (!kv_shared_ && tiers_ <= 1) return true;
     const int d = eff_draft_depth(total_b);
-    const int64_t ahead = spec ? m_.kv_ahead(std::max(1, pp2_het && d > 0 ? pp2_deep - 1 : d)) : 1;
+    const int64_t ahead = spec ? m_.kv_ahead(std::max(1, pp2_het && d > 0 ? std::max(pp2_deep, pp2_sam ? pp2_sam_rows : 0) - 1 : d)) : 1;
     int64_t need_free = 0;
     const int64_t page = std::max<int64_t>(1, m_.kv_page_tokens());
     for (size_t i : idxs) {

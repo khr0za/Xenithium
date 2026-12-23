@@ -20,6 +20,7 @@
 #include <functional>
 #include <latch>
 #include <map>
+#include <numeric>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -328,6 +329,8 @@ struct DraftModel : MultiModel<16> {
   }
   int overlaps = 0;
   int64_t encoded[16]{};
+  const int64_t *held = nullptr;  // positions with KV pages, for each slot (PooledModel)
+  int unheld = 0;                 // Stage 0 segments that ran past them
   std::vector<int32_t> sequence[16];
   std::vector<uint64_t> history[16];
   int wrong = -1, uncertain = -1, rejected = 0, verified = 0, drafted = 0, largest = 0;
@@ -390,6 +393,7 @@ struct DraftModel : MultiModel<16> {
             lane[bank].push_back(state = mix(state, ids[i + j]));
           }
           encoded[slot] += span;
+          if (held && encoded[slot] > held[slot]) ++unheld;
         }
       };
       auto encode = [&](pp::Chunk b) {
@@ -471,6 +475,46 @@ struct DraftModel : MultiModel<16> {
     return rows;
   }
 };
+
+// A shared KV pool with one-token pages: a slot holds exactly the positions that the engine reserved.
+struct PooledModel : DraftModel {
+  static constexpr int64_t kPool = 1 << 16;
+  int64_t pages[16]{};
+  PooledModel() { held = pages; }
+  int64_t kv_pool_tokens() const { return kPool; }
+  int64_t kv_free_tokens() const { return kPool - std::accumulate(pages, pages + 16, int64_t{0}); }
+  bool kv_reserve(int slot, int64_t n) { pages[slot] = std::max(pages[slot], n); return true; }
+  void kv_release(int slot) { pages[slot] = 0; }
+  void kv_trim(int slot, int64_t n) { pages[slot] = std::min(pages[slot], n); }
+  int64_t kv_held_tokens(int slot) const { return pages[slot]; }
+  bool kv_fork_shares() const { return true; }
+};
+
+// Stage 0 computes the next step's rows ahead. On the cards, a row past the slot's pages goes to page 0 of the pool, which
+// is the first page of a prompt that other slots share.
+void lookahead_has_pages(int batch, int wrong) {
+  PooledModel fm;
+  fm.active = batch;
+  fm.pipeline = fm.continuous = true;
+  fm.wrong = wrong;
+  d::StepAdapter<PooledModel> adapter(fm, 128);
+  auto config = batch_config();
+  config.adaptive_depth = false;
+  config.batch_depth_cap.assign(17, 3);
+  core::BatchEngine engine(adapter, config);
+  Collect sink;
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.max_tokens = 150;
+  p.ignore_eos = true;
+  engine.start(&sink);
+  for (int id = 1; id <= batch; ++id) engine.submit(id, prompt_of(id, 20 + id), p);
+  const bool done = sink.wait(batch);
+  engine.stop();
+  expect(done && !fm.errors && fm.hits > 0 && fm.unheld == 0,
+         "KV pool: the look-ahead rows of Stage 0 have pages, B=" + std::to_string(batch) + " wrong=" + std::to_string(wrong) +
+         " hits=" + std::to_string(fm.hits) + " rows without a page=" + std::to_string(fm.unheld));
+}
 
 // Force a mid-stream EOS, then let the engine refill the freed slot.
 // All other requests ignore EOS and stop at different token budgets.
@@ -1712,6 +1756,8 @@ int main() {
     graph_steps();
     adapter_alone();
     speculative_chain();
+    for (int wrong : {-1, 1})
+      for (int batch : {3, 8, 16}) lookahead_has_pages(batch, wrong);
     for (int batch : {1, 2, 4, 8, 16})
       for (bool bare : {false, true}) continuous_engine(batch, bare);
     for (bool pipeline : {false, true}) {

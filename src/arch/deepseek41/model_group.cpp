@@ -3160,6 +3160,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   if (pos0 + n > cap_) throw std::runtime_error("deepseek41 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
+  kv_check_held(slot, pos0, n);
   kv_tier_prepare_write(slot, pos0, n);
   const k::ScopedXgmiKeepalive keepalive(nc_ == 8);
   const auto t_all = std::chrono::steady_clock::now();
