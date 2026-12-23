@@ -283,14 +283,6 @@ constexpr Setting kEntries[] = {
          "`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards\n"
          "\n"
          "Output: identical (every form gives the same bits)."},
-    {.key = "XEN_W8_STREAM", .label = "8-bit expert reads past L2", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
-     .needs = {Capability::moe_numerics}, .hidden = true,
-     .brief = "How a decode step reads the 8-bit experts (FP8 or int8) that at most 8 of its rows use.\n"
-         "\n"
-         "`0`  through the L2 cache, 8 rows per call\n"
-         "`1`  past the L2 cache with a prefetch, on the rows in use\n"
-         "\n"
-         "Output: identical."},
     {.key = "XEN_MOE_COMBINE_CI", .label = "MoE prompt combine chunks", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 8, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::moe_numerics}, .hidden = true,
      .brief = "The one-card MoE prompt combine: 64-column chunks per work item (1, 2, 4 or 8).\n"

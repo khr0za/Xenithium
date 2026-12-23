@@ -534,7 +534,7 @@ constexpr Setting kEntries[] = {
          "Output: identical."},
     {.key = "XEN_PREFILL_OWNER_ROWS", .flag = "--prefill-owner-rows", .label = "Two-card prompt rows by owner", .group = Group::numerics,
      .kind = Kind::toggle, .bind = bind<&serve::Options::prefill_owner_rows>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
-     .unsupported = Unsupported::refused,
+     .unsupported = Unsupported::refused, .default_note = "`1` for Qwen4 on two cards, else `0`",
      .brief = "qwen38 on two cards: a long prompt's rows are split between the two cards as four cards always split them. Each card mixes, routes and "
          "quantises only its own half of the rows (otherwise both cards repeat that work for every row), and the cards swap the results on the "
          "copy engine while the next part computes.\n"

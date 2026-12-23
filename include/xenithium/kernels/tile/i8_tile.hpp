@@ -38,20 +38,15 @@ inline esimd::simd<bf16, kCallBytes> widen_call(esimd::simd<uint8_t, kCallBytes>
 }
 
 // W8A16: acc (M x 16 fp32) continued over one block: acc + A (M x 128 bf16) x codes, one DPAS chain of 8 calls.
-// STREAM: the single-use loads of w8_load.hpp; next: the block this thread reads after this one (prefetched; nullptr:
-// none). Registers at M = 8 (64 bytes each): 32 (A) + 16 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (acc) = 76.
-template <int M, bool STREAM = false>
-inline esimd::simd<float, M * kWidth> chain(esimd::simd<float, M * kWidth> acc, const uint8_t *wp, esimd::simd<bf16, M * kGroup> a_group,
-                                            const uint8_t *next = nullptr) SYCL_ESIMD_FUNCTION {
+// Registers at M = 8 (64 bytes each): 32 (A) + 16 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (acc) = 76.
+template <int M>
+inline esimd::simd<float, M * kWidth> chain(esimd::simd<float, M * kWidth> acc, const uint8_t *wp, esimd::simd<bf16, M * kGroup> a_group) SYCL_ESIMD_FUNCTION {
   static_assert(kBlockBytes == w8t::kBlockBytes && 2 * kCallBytes == w8t::kLoadBytes);
-  if constexpr (STREAM) {
-    if (next) w8t::prefetch_block(next);
-  }
-  esimd::simd<uint8_t, w8t::kLoadBytes> cur = w8t::load<STREAM>(wp);
+  esimd::simd<uint8_t, w8t::kLoadBytes> cur = w8t::load(wp);
 #pragma unroll
   for (int p = 0; p < w8t::kLoads; ++p) {
     esimd::simd<uint8_t, w8t::kLoadBytes> nxt;
-    if (p + 1 < w8t::kLoads) nxt = w8t::load<STREAM>(wp + (p + 1) * w8t::kLoadBytes);
+    if (p + 1 < w8t::kLoads) nxt = w8t::load(wp + (p + 1) * w8t::kLoadBytes);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int j = 2 * p + i;

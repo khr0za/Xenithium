@@ -45,23 +45,19 @@ inline esimd::simd<bf16, bf16t::kCallElems> widen_call(esimd::simd<uint8_t, bf16
   return b;
 }
 
-// gsum (M x 16 fp32, in units of 2^-8 * scale) = A (M x 128 bf16) * one FP8 block. STREAM: the single-use loads of
-// w8_load.hpp; next: the block this thread reads after this one (prefetched; nullptr: none).
+// gsum (M x 16 fp32, in units of 2^-8 * scale) = A (M x 128 bf16) * one FP8 block.
 // Registers at M = 8 (64 bytes each): 32 (A) + 16 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (gsum) = 76.
-template <int M, bool STREAM = false>
-inline esimd::simd<float, M * kW4Width> dot(const uint8_t *wp, esimd::simd<bf16, M * kW4Group> a_group, const uint8_t *next = nullptr)
+template <int M>
+inline esimd::simd<float, M * kW4Width> dot(const uint8_t *wp, esimd::simd<bf16, M * kW4Group> a_group)
     SYCL_ESIMD_FUNCTION {
   constexpr int kCallElems = bf16t::kCallElems;  // 256 bytes per call, two calls per load
   static_assert(w4::kCalls * kCallElems == w8t::kBlockBytes && 2 * kCallElems == w8t::kLoadBytes);
-  if constexpr (STREAM) {
-    if (next) w8t::prefetch_block(next);
-  }
   esimd::simd<float, M * kW4Width> gsum(0.f);
-  esimd::simd<uint8_t, w8t::kLoadBytes> cur = w8t::load<STREAM>(wp);
+  esimd::simd<uint8_t, w8t::kLoadBytes> cur = w8t::load(wp);
 #pragma unroll
   for (int p = 0; p < w8t::kLoads; ++p) {
     esimd::simd<uint8_t, w8t::kLoadBytes> nxt;
-    if (p + 1 < w8t::kLoads) nxt = w8t::load<STREAM>(wp + (p + 1) * w8t::kLoadBytes);
+    if (p + 1 < w8t::kLoads) nxt = w8t::load(wp + (p + 1) * w8t::kLoadBytes);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int j = 2 * p + i;

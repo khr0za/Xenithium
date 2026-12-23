@@ -7,7 +7,6 @@
 #include <cstdint>
 
 #include "xenithium/kernels/rows.hpp"
-#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels::w8 {
 
@@ -59,34 +58,10 @@ inline void mask_rows(uint32_t lo, uint32_t hi, int skip, int (&rows)[M]) {
 // run as many work-groups at a time as their shared local memory holds).
 [[nodiscard]] constexpr size_t gu_slm_bytes(int parts, int rows) { return 2 * static_cast<size_t>(parts) * rows * kW * sizeof(float); }
 
-// ---- the 2048-byte weight blocks a decode item reads -------------------------------------------------------------
-// A slot of c rows is single-use when its rows are one 8-row block: each of its tiles then has one reader in the launch
-// and is read past L2 (tile/w8_load.hpp). A slot of more rows has several blocks on the same tiles: through L2.
-[[nodiscard]] constexpr bool single_use(int c) { return c <= kR; }
-
+// ---- the 2048-byte weight blocks a decode item reads (all through L2) --------------------------------------------
 // Block numbers in a blob's gate | up section (TI gate tiles, then TI up tiles per 128-k group) and its down section.
 [[nodiscard]] constexpr ptrdiff_t gu_block(int TI, int j, int g, int up) { return (static_cast<ptrdiff_t>(g) * 2 + up) * TI + j; }
 [[nodiscard]] constexpr ptrdiff_t dn_block(int T, int t, int g) { return static_cast<ptrdiff_t>(g) * T + t; }
-// The block an item reads after the one named, -1 after its last. gate_up: gate g, up g, gate g + 1, ... below g1.
-// down: tiles t0 .. t0 + TW - 1 of group g, then of g + 1, ... below CB.
-[[nodiscard]] constexpr ptrdiff_t gu_next(int TI, int j, int g, int up, int g1) {
-  return up == 0 ? gu_block(TI, j, g, 1) : g + 1 < g1 ? gu_block(TI, j, g + 1, 0) : -1;
-}
-[[nodiscard]] constexpr ptrdiff_t dn_next(int T, int t0, int TW, int g, int tw, int CB) {
-  return tw + 1 < TW ? dn_block(T, t0 + tw + 1, g) : g + 1 < CB ? dn_block(T, t0, g + 1) : -1;
-}
-
-// XEN_W8_STREAM=1: a decode step's single-use experts stream past L2 on their row tier, two down tiles per item (default:
-// 0, they read through L2 on 8 rows, one tile per item).
-[[nodiscard]] inline bool stream_slots() {
-  static const bool on = util::env_flag("XEN_W8_STREAM");
-  return on;
-}
-
-// Output tiles per down item: 2 (they share each h load) while the routed slots still give two items per hardware
-// thread of a card, else 1: a small step needs its items spread over the threads. T is a multiple of 8.
-inline constexpr int kCardThreads = 2048;
-[[nodiscard]] constexpr int dn_item_tiles(int live, int T) { return static_cast<int64_t>(live) * (T / 2) >= 2 * kCardThreads ? 2 : 1; }
 
 // The W8A8 prompt gate_up (moe_rows_i8_gate_up_a8): item gid of a segment's 2 x TI (8-row half, 16-column tile)
 // items. With the h quantiser in the launch a work-group is kA8QuantTiles items in gid order: the tiles of one

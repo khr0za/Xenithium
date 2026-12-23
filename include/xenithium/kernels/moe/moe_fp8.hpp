@@ -6,9 +6,9 @@
 //
 // moe_decode and moe_rows call these for the routed slots when MoeShape::fp8; routing, the combine and the wires are
 // the int4 path's launches, and so is the shared expert unless the decode launches carry it (MoeShape::w8_fused). A
-// slot's / segment's rows are packed in ascending order into blocks of 8;
-// a block of 1, 2, 3-4 or 5-8 rows computes on a DPAS repeat count of 1, 2, 4 or 8 (the row tiers of w8_rows.hpp; a
-// short tier's tail repeats the last row and is never stored). A row's sums do not depend on its tier: the same bits
+// slot's / segment's rows are packed in ascending order into blocks of 8
+// (a short block's tail repeats the last row and is never stored). A decode block computes on a DPAS repeat count of 8, or
+// of 1 in a 1-row step; a moe_rows block of 1, 2, 3-4 or 5-8 rows on 1, 2, 4 or 8 (the row tiers of w8_rows.hpp). A row's sums do not depend on its tier: the same bits
 // as the 8-row body. No W4A8, no rotation. Host reference: fp8_gate_up_ref / fp8_down_ref (fp8_experts.hpp).
 #pragma once
 
