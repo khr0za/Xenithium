@@ -1,0 +1,53 @@
+"""Use the fast gated-delta core in a transformers model, and choose the recompute for each layer.
+
+    from transformers.models.qwen3_5 import modeling_qwen3_5
+    from gdn_ops.connect import connect, run_layer
+    connect(modeling_qwen3_5)                       # one time, before the first step
+    h = run_layer(layer, h, recompute="core", **kw)  # in place of checkpoint(layer, h, ...)
+
+recompute="all":  the full layer is computed again in the backward. Smallest VRAM.
+recompute="core": the activations of the layer stay in VRAM and only the gated-delta core is
+                  computed again. Less work, more VRAM. A full-attention layer keeps everything.
+"""
+import torch
+from torch.utils.checkpoint import checkpoint
+
+from . import scan_fn
+from .core_fn import gated_delta_core
+
+_core_recompute = False
+
+
+def connect(modeling):
+    """Replace modeling.torch_chunk_gated_delta_rule. A call with a recurrent state (generation with
+    a cache) or without the query/key normalisation still goes to the transformers function."""
+    if torch.xpu.is_available() and scan_fn._kernel() is None:
+        raise RuntimeError(f"{scan_fn.SO} is not built (build_recur.py)")
+    original = modeling.torch_chunk_gated_delta_rule
+
+    def core(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
+             use_qk_l2norm_in_kernel=False, **kw):
+        if initial_state is not None or output_final_state or not use_qk_l2norm_in_kernel:
+            return original(query, key, value, g, beta, chunk_size, initial_state, output_final_state,
+                            use_qk_l2norm_in_kernel, **kw)
+        args = (query, key, value, g, beta, chunk_size)
+        if _core_recompute:
+            return checkpoint(gated_delta_core, *args, use_reentrant=False), None
+        return gated_delta_core(*args), None
+
+    modeling.torch_chunk_gated_delta_rule = core
+
+
+def run_layer(layer, h, recompute, **kw):
+    global _core_recompute
+    if recompute not in ("all", "core"):
+        raise ValueError(f"recompute: {recompute!r}")
+    if not torch.is_grad_enabled():
+        return layer(h, **kw)
+    if recompute == "all":
+        return checkpoint(layer, h, use_reentrant=False, **kw)
+    _core_recompute = True
+    try:
+        return layer(h, **kw)
+    finally:
+        _core_recompute = False

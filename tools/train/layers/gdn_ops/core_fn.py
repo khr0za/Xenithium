@@ -15,7 +15,10 @@ a tensor that is the same for all value heads of a key head has R = 1.
 import torch
 import torch.nn.functional as F
 
-import scan_fn
+try:
+    from . import scan_fn
+except ImportError:  # run from this folder
+    import scan_fn
 
 EPS = 1e-6
 
