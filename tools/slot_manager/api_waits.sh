@@ -10,6 +10,7 @@ import json, sys
 try: s = json.load(sys.stdin)
 except ValueError: sys.exit(1)
 there = {x[k] for x in s["slots"] for k in ("model", "claimed_by")}  # claimed_by: it takes the place of an idle model now.
-waits = [q for q in s["queue"] if q.get("kind") == "load" or q["model"] not in there]
+waits = [q for q in s["queue"] if q.get("priority") != "agent"]  # An agent never stops a test.
+waits = [q for q in waits if q.get("kind") == "load" or q["model"] not in there]
 for q in waits: print("waits for cards:", q["model"], q["waited_s"], "s")
 sys.exit(0 if waits else 1)'

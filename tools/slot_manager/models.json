@@ -30,9 +30,18 @@
   "max_waiting": 64,
   "card_vram_gib": 32,
   "card_watt_limit": 150,
+  "agents": {
+    "streams": 12,
+    "kv_share": 0.75,
+    "chat_minutes": 15,
+    "end_s": 60,
+    "wait_minutes": 10
+  },
   "models": {
     "qwen4-35b": {
       "name": "Qwen4-35B-A3B",
+      "tools": true,
+      "abliterated": false,
       "slots": 1,
       "streams": 4,
       "context": 479232,
@@ -162,6 +171,8 @@
     },
     "muse-1.5": {
       "name": "Muse-Glimmer-1.5-30B",
+      "tools": true,
+      "abliterated": true,
       "slots": 1,
       "streams": 4,
       "context": 474112,
@@ -245,6 +256,8 @@
     },
     "qwen38-27b": {
       "name": "Qwen3.8-27B",
+      "tools": true,
+      "abliterated": false,
       "slots": 1,
       "streams": 4,
       "context": 252928,

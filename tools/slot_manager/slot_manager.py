@@ -1212,10 +1212,10 @@ class Manager:
         for s in ALL:
             r = self.on_slot(s)
             row = {"slot": s, "cards": [2 * s, 2 * s + 1], "socket": SOCKETS[s], "state": "free", "model": None, "claimed_by": self.claims.get(s),
-                   "note": None, "running": 0, "idle_s": None, "unload_in_s": None, "tokens_per_s": {"answer": None, "prompt": None}, "kv": None}
+                   "note": None, "running": 0, "agents": 0, "idle_s": None, "unload_in_s": None, "tokens_per_s": {"answer": None, "prompt": None}, "kv": None}
             if r:
                 drains = r.draining is not None and r.state != "stopping"
-                row.update(state="draining" if drains else r.state, model=r.model, port=r.port, pid=r.proc.pid, running=r.inflight)
+                row.update(state="draining" if drains else r.state, model=r.model, port=r.port, pid=r.proc.pid, running=r.inflight, agents=r.agents)
                 if r.state == "ready":
                     idle = 0 if r.inflight else round(now - r.last_used)
                     row.update(idle_s=idle, unload_in_s=None if r.inflight or drains else max(0, round(self.idle_s - idle)),
@@ -1285,9 +1285,19 @@ class Manager:
             line += [{"kind": "load", "model": m, "session_id": None, "priority": "chat", "place": 1, "of": 1, "waited_s": round(now - w.joined)} for m, w in self.wanted.items()]
             return {"slots": slots, "cards": self.cards(slots), "queue": line, "models": self.models()["data"], "idle_minutes": self.idle_s / 60, "kv_store": store}
 
+    def load_state(self, m, state, room):
+        """In one word, what a new agent request for this model gets."""
+        if "unavailable" in self.specs[m]:
+            return "unavailable"
+        return {"ready": "loaded", "loading": "loading"}.get(state) or ("free_to_load" if room and not self.whole(m) else "waits")
+
+    def room_for_agent(self):
+        return self.pick_free("", 1) is not None or any(
+            r.state == "stopping" or (self.can_evict([r]) and not self.used_by_chat(r)) for s in ALL if s not in self.claims and s not in self.reserved and (r := self.on_slot(s)))
+
     def models(self):
         with self.lock:
-            data = []
+            data, room = [], self.room_for_agent()
             for m in self.specs:
                 mine = [r for r in self.replicas if r.model == m]
                 states, options = {r.state for r in mine}, mine[0].options if mine else self.default_options(m)
@@ -1295,7 +1305,7 @@ class Manager:
                 if state != "ready" and (m in self.claims.values() or m in self.wanted):
                     state = "loading"
                 failure = self.failures.get(m)
-                data.append({**self.catalog.entry(m), **options, "max_model_len": options["context"], "state": state,
+                data.append({**self.catalog.entry(m), **options, "max_model_len": options["context"], "state": state, "load_state": self.load_state(m, state, room),
                              "progress": self.progress(m) if state == "loading" or m in self.wanted else None, "slots": sorted(s for r in mine for s in r.slots),
                              "running": sum(r.inflight for r in mine), "waiting": len(self.waiting(m)),
                              "last_error": {"at_ms": failure[2], "message": failure[1]} if failure else None})

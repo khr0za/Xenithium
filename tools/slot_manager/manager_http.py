@@ -34,6 +34,7 @@ def managed_handler(manager, api_key):
 class ManagedHandler(Handler):
     manager = None
     api_key = None
+    retry_after = None
     note = None  # The numbers of a chat request, for its log line.
 
     def authorized(self):
@@ -48,7 +49,19 @@ class ManagedHandler(Handler):
         self.reply_early(404, {"error": {"message": "no such call", "type": "not_found"}})
 
     def refuse(self, e):
-        self.reply(e.status, {"error": {"message": str(e), "type": e.kind}, **e.extra})
+        self.retry_after = e.extra.get("retry_after")
+        self.reply(e.status, {**self.error_of(e), **{k: v for k, v in e.extra.items() if k != "retry_after"}})
+
+    @staticmethod
+    def error_of(e):
+        again = {"code": e.status, "retry_after": e.extra["retry_after"]} if "retry_after" in e.extra else {}
+        return {"error": {"message": str(e), "type": e.kind, **again}}
+
+    def end_headers(self):
+        if self.retry_after:
+            self.send_header("Retry-After", str(self.retry_after))
+            self.retry_after = None
+        super().end_headers()
 
     def reply(self, status, obj):
         if self.command == "POST" and status >= 400 and self.note is None and not self.path.startswith("/manager/"):
@@ -188,22 +201,25 @@ class ManagedHandler(Handler):
         req["model"] = model
         if session:
             req["session_id"] = session
+        agent = self.is_agent(req)
+        req["session_class"] = "agent" if agent else "chat"  # For the KV store of the engine.
+        self.check_images(req, m.specs[model])
         self.set_thinking(req, m.specs[model])
         limits = [n for k in ("max_tokens", "max_completion_tokens") if type(n := req.get(k)) is int and n > 0]
         tokens = len(body) // BYTES_PER_TOKEN + min([ANSWER_TOKENS, *limits])
         user = session or session_key(self.headers, body)
         self.stream, self.streaming = req.get("stream") is True, False
-        self.note = {"id": self.request_id, "model": model, "session": hashlib.sha256(session.encode()).hexdigest()[:12] if session else None,
+        self.note = {"id": self.request_id, "model": model, "priority": req["session_class"], "session": hashlib.sha256(session.encode()).hexdigest()[:12] if session else None,
                      "slot": None, "streams": None, "status": None, "wait_ms": None}
         t = None
         try:
-            t = m.join(model, session, user, tokens)
+            t = m.join(model, session, user, tokens, agent)
             self.serve_ticket(t, json.dumps(req).encode())
         except Refused as e:
             self.note.update(status=e.status, end=e.kind)
             if not self.streaming:
                 raise
-            self.send_error_event({"message": str(e), "type": e.kind})
+            self.send_error_event(self.error_of(e)["error"])
         except (ClientLeft, ConnectionError, socket.timeout):
             self.note["end"] = "client_left"
             self.close_connection = True
@@ -211,6 +227,18 @@ class ManagedHandler(Handler):
             if t:
                 m.leave(t)
             self.write_line()
+
+    def is_agent(self, req):
+        value = req.pop("priority", None) or self.headers.get("X-Priority") or "chat"
+        if value not in ("chat", "agent"):
+            raise Refused(400, "invalid_request_error", 'priority must be "chat" or "agent"')
+        return value == "agent"
+
+    @staticmethod
+    def check_images(req, spec):
+        parts = [p for m in req.get("messages") or [] if isinstance(m, dict) and isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict)]
+        if not spec.get("images") and any(p.get("type") in ("image_url", "input_image", "video_url") or "image_url" in p or "video_url" in p for p in parts):
+            raise Refused(400, "images_not_supported", f"{spec['root']} takes only text here. Send no image. GET /v1/models has \"images\": true for a model that takes them")
 
     @staticmethod
     def set_thinking(req, spec):
@@ -240,11 +268,14 @@ class ManagedHandler(Handler):
                 try:
                     conn.connect()
                     conn.sock.settimeout(READ_TIMEOUT)
+                    t.sock = conn.sock
+                    self.check_cut(t)
                     conn.request("POST", self.path, body=body, headers={"Content-Type": "application/json", "X-Request-Id": self.request_id})
                     resp = conn.getresponse()
                 except socket.timeout:  # Do not send a long request a second time after a timeout.
                     raise Refused(504, "timeout", "the model server did not answer in time")
                 except (OSError, http.client.HTTPException):
+                    self.check_cut(t)
                     r.healthy = False
                     t.tried.add(r.key)
                     self.manager.leave_replica(t)
@@ -252,6 +283,10 @@ class ManagedHandler(Handler):
                 return self.relay_answer(t, resp)
             finally:
                 conn.close()
+
+    def check_cut(self, t):
+        if t.cut:
+            raise self.manager.try_again(f"A chat needs the cards of {t.model}, so this agent request had to end.", 30)
 
     def wait_for_slot(self, t):
         said, said_at, began = None, 0, time.monotonic()
@@ -307,10 +342,12 @@ class ManagedHandler(Handler):
             try:
                 data = resp.read1(65536)
             except (OSError, http.client.HTTPException):
+                self.check_cut(t)
                 self.note["end"] = "cut"  # No final chunk, so the client sees a cut stream.
                 self.close_connection = True
                 return
             if not data:
+                self.check_cut(t)
                 break
             tail = (tail + data)[-65536:]
             self.send_part(data)
@@ -338,7 +375,9 @@ class ManagedHandler(Handler):
     def relay_whole(self, t, resp, kind):
         try:
             data = resp.read()
+            self.check_cut(t)
         except (OSError, http.client.HTTPException):
+            self.check_cut(t)
             raise Refused(502, "no_answer", "the model server ended the answer too early")
         self.note["status"] = resp.status
         if resp.status >= 400:
