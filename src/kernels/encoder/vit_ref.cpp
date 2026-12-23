@@ -37,6 +37,20 @@ void vit_rope_ref(int n, int heads, int hd, const float *cs, const float *sn, ui
     }
 }
 
+void vit_rope_ref(int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, const float *centre, uint16_t *out) {
+  const int half = hd / 2;
+  const size_t width = static_cast<size_t>(heads) * hd;
+  for (size_t p = 0; p < static_cast<size_t>(n); ++p)
+    for (size_t j = 0; j < 3 * width; ++j) {
+      const float *head = qkv + p * 3 * width + j / hd * hd;
+      const size_t i = j % hd, at = p * half + i % half;
+      float v = head[i];
+      if (j < 2 * width) v = i < static_cast<size_t>(half) ? std::fma(v, cs[at], -(head[i + half] * sn[at])) : std::fma(v, cs[at], head[i - half] * sn[at]);
+      if (centre && j >= width && j < 2 * width) v -= centre[j - width];
+      out[p * 3 * width + j] = bf16_bits(v);
+    }
+}
+
 void vit_layer_norm_ref(int m, int n, const uint16_t *x, const float *gamma, const float *beta, float eps, uint16_t *y) {
   constexpr int L = 16;
   for (int r = 0; r < m; ++r) {

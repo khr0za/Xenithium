@@ -133,6 +133,8 @@ void kernel_cases(sycl::queue &q) {
           .wait();
       q.memcpy(qh.data(), dq, qh.size() * 2);
       q.memcpy(kvh.data(), dkv, kvh.size() * 2).wait();
+      std::vector<uint16_t> want(wide.size());
+      k::vit_rope_ref(n, heads, hd, cs.data(), sn.data(), wide.data(), use ? centre.data() : nullptr, want.data());
       size_t off = 0;
       double worst = 0;  // of the mean of all rotated keys, against the centre (n <= the rows it samples: the same rows)
       for (size_t j = 0; j < 3 * qw; ++j) {
@@ -140,12 +142,8 @@ void kernel_cases(sycl::queue &q) {
         double sum = 0;
         for (size_t t = 0; t < static_cast<size_t>(n); ++t) {
           const float *row = wide.data() + t * 3 * qw + h * hd, c = cs[t * half + at], sine = sn[t * half + at];
-          const bool key = j >= qw && j < 2 * qw;
-          float want = row[i];
-          if (j < 2 * qw) want = i < half ? std::fma(row[i], c, -(row[i + half] * sine)) : std::fma(row[i], c, row[i - half] * sine);
-          sum += want;
-          if (key && use) want -= centre[j - qw];
-          off += k::bf16_bits(want) != (j < qw ? qh[t * qw + j] : kvh[t * 2 * qw + j - qw]);
+          sum += i < half ? row[i] * c - row[i + half] * sine : row[i] * c + row[i - half] * sine;
+          off += want[t * 3 * qw + j] != (j < qw ? qh[t * qw + j] : kvh[t * 2 * qw + j - qw]);
         }
         if (use && j >= qw && j < 2 * qw) worst = std::max(worst, std::abs(sum / n - centre[j - qw]));
       }
@@ -1103,7 +1101,7 @@ void concurrent_cases(const std::string &model_dir) {
   int64_t pool_rows = 0;
   for (const auto &in : ins) pool_rows += in.tokens(vc.merge);
   for (const bool ahead : {false, true}) {
-    xenithium::arch::VisionStore store(fab, std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, max_patches), vc, vocab, pool_rows);
+    xenithium::arch::VisionStore store(fab, std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, max_patches, xenithium::arch::VisionTowerOptions{.min_patches_per_card = 1024}), vc, vocab, pool_rows);
     std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> leases;
     std::vector<int32_t> prompt;
     for (const auto &im : scaled) {
