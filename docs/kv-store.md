@@ -17,10 +17,14 @@ A model continues a prompt at a position `R` from two things:
 Only rows that a prompt read wrote are stored, never rows of decode steps. So a restored cache holds the bits that the
 slot had, and the next turn continues at the same `R` as without a restart.
 
+DeepSeek-V4.1-Flash: all cards of a pipeline stage hold the same bytes, so a file has one part for each stage, and a load
+writes it to every card of the stage. The store stays off when its KV pages have a tier in RAM. Not run on the cards yet.
+
 | model, BF16 KV, 2 cards | KV per token | one state |
 |---|---:|---:|
 | Qwen4-35B-A3B | 21.4 KiB (400K tokens: 8.2 GiB) | 74.5 MiB |
 | Qwen3.8-27B | 66.0 KiB (240K tokens: 15.1 GiB) | 309.3 MiB |
+| Muse-Glimmer-1.5-30B | 13.0 KiB (400K tokens: 5.0 GiB) | 122.9 MiB |
 
 ## Speed
 
@@ -33,6 +37,8 @@ in the page cache. Every answer was bit-identical to a run without the store. Th
 | Qwen4-35B-A3B, 400K | 55.0 s | 0.19 s | 0.61 s | 3.2 s |
 | Qwen3.8-27B, 60K | 32.4 s | 0.7 s | 0.9 to 1.2 s | 1.8 to 8.2 s |
 | Qwen3.8-27B, 240K | 219 s | 1.2 s | 2.0 s | 8.4 s |
+| Muse-Glimmer-1.5-30B, 56K | 27.4 s | 0.6 to 0.9 s | 0.9 s | 1.2 to 1.4 s |
+| Muse-Glimmer-1.5-30B, 224K | 159 s | 0.6 s | 1.2 s | 1.6 s |
 
 ## Keys
 
