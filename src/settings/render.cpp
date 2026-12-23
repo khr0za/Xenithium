@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include "xenithium/core/kv_store.hpp"
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/util/json.hpp"
@@ -81,12 +82,13 @@ Value snapshot_entry(const Catalog &cat, const Setting &s) {
 constexpr std::string_view kNoStoredBytes[] = {
     // names, addresses, access (the chat template: the text is in the keys)
     "XEN_SERVED_NAME", "XEN_CHAT_TEMPLATE", "XEN_HOST", "XEN_PORT", "XEN_CORS_ORIGIN", "XEN_ADMIN_TOKEN", "XEN_API_KEYS_FILE", "XEN_PRESET_NAME",
+    "XEN_LOOPBACK_ADMIN",
     // images: only the part before the first one is stored
     "XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT", "XEN_VISION_FFMPEG",
-    "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS",
+    "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE",
     // how much is held at once, and which card or memory holds it
     "XEN_SLOTS", "XEN_CARD", "XEN_Q38_CARD", "XEN_KV_POOL_TOKENS", "XEN_RESERVE", "XEN_HOT", "XEN_HOT_GIB", "XEN_HOT_RANK", "XEN_HOT_RANK_FILE",
-    "XEN_EXPERT_EXCHANGE", "XEN_WAIT_WARM_S", "XEN_KV_LEND", "XEN_KV_LEND_KEEP", "XEN_KV_LEND_PARK_S", "XEN_KV_LEND_PRESSURE", "XEN_KV_LEND_GRACE_S",
+    "XEN_EXPERT_EXCHANGE", "XEN_EXPERT_CACHE", "XEN_EXPERT_CACHE_KEEP", "XEN_WAIT_WARM_S", "XEN_KV_LEND", "XEN_KV_LEND_KEEP", "XEN_KV_LEND_PARK_S", "XEN_KV_LEND_PRESSURE", "XEN_KV_LEND_GRACE_S",
     "XEN_KV_ADMIT",
     // when prompts are read, and which caches are kept (XEN_PREFIX_LIVE is not here: it reads prompt rows after decoded ones)
     "XEN_PREFILL_STALL_MS", "XEN_PREFILL_PART_MS", "XEN_PREFILL_MERGE", "XEN_PREFILL_SHARE", "XEN_PREFILL_COHORT", "XEN_PF_COALESCE_MS",
@@ -162,7 +164,21 @@ std::string snapshot_json(std::span<const Profile> profiles) {
     out += (first ? "\n" : ",\n") + json::dump(Value::string(p.arch)) + ": " + json::dump(keys);
     first = false;
   }
-  out += "\n}}\n";
+  out += "\n},\n\"kv_store_version\": " + std::to_string(core::kKvStoreVersion) + "}\n";
+  return out;
+}
+
+std::vector<std::string> stored_default_changes(std::string_view old_snapshot) {
+  std::vector<std::string> out;
+  Value old;
+  if (!json::parse(old_snapshot, old)) return out;
+  const Value *version = old.get("kv_store_version"), *entries = old.get_array("settings");
+  if (!entries || (version && version->num != core::kKvStoreVersion)) return out;
+  for (const Value &e : entries->arr) {
+    const std::string *key = e.get_string("key"), *flag = e.get_string("flag"), *was = e.get_string("default");
+    const Setting *s = key && flag && was ? catalog().find(key->empty() ? *flag : *key) : nullptr;
+    if (s && changes_stored_bytes(*s) && *was != catalog().default_of(*s)) out.emplace_back(s->id());
+  }
   return out;
 }
 
@@ -172,8 +188,9 @@ std::string store_layout(const Values &values, const std::function<std::string(c
     if (!changes_stored_bytes(s)) continue;
     const auto v = values.find(s.id());
     std::string value = v == values.end() ? catalog().default_of(s) : v->second;
-    if (s.delivery == Delivery::environment && value.empty()) continue;
-    if (s.path != PathRole::none && !value.empty()) value = content_id(value);
+    const bool content = s.path != PathRole::none && !value.empty();  // a file: its content counts, also at the default path
+    if (!content && (value == catalog().default_of(s) || (s.delivery == Delivery::environment && value.empty()))) continue;
+    if (content) value = content_id(value);
     if (util::secret_name(s.id())) value = util::sha256_hex(value);  // the text goes to the disk
     out += std::string(s.id()) + "=" + value + "\n";
   }

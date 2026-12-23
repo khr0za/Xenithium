@@ -60,8 +60,10 @@ stored one time, and a changed or shortened chat finds its longest equal part. I
 image is stored, because image ids are not the same after a restart.
 
 A **layout** is the text of everything that the bytes depend on: weights id, arch, cards, KV format, drafter, YaRN
-tiers, buffer sizes, every setting that changes numbers, and `kKvStoreVersion`. Its hash names the folder, so a cache of
-another layout is never opened. A change of the KV layout in the code must raise `kKvStoreVersion`.
+tiers, buffer sizes, every setting that changes numbers and is not at its default, and `kKvStoreVersion`. Its hash names
+the folder, so a cache of another layout is never opened. An engine that adds a setting keeps the stored chats. Raise
+`kKvStoreVersion` when the code changes the KV layout, or when a default changes that the bytes depend on.
+`blueshift-settings snapshot --write` refuses such a default until the version is raised.
 
 `session_id` in the request (1 to 128 characters) names the chat: for the list, the delete call and the time limit. A
 request without it finds its cache by the keys too.

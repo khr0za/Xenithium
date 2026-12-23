@@ -468,6 +468,22 @@ void test_store_layout() {
   const std::string token = "not-for-the-disk";
   const std::string hashed = text({{"XEN_ADMIN_TOKEN", token}, {"XEN_API_KEYS_FILE", token}, {"XEN_PROMPT_STREAM_PASS", token}});  // PASS: a secret's name
   expect(!has(hashed, token) && hashed != base, "store layout: a value under a secret's name is never in the text itself");
+  std::string lines;
+  for (const st::Setting &s : st::catalog().all())
+    if (s.path == st::PathRole::none && has("\n" + text(st::catalog().defaults()), "\n" + std::string(s.id()) + "=")) lines += std::string(s.id()) + " ";
+  expect(lines.empty() && has(text({{"XEN_MODEL", st::catalog().default_of(*st::catalog().find("XEN_MODEL"))}}), "XEN_MODEL=id:"),
+         "store layout: a setting at its default has no line, so a new one keeps the stored caches; a file always has one (but: " + lines + ")");
+  const std::string now = st::snapshot_json(xenithium::model::arch_profiles());
+  const auto was = [&](const std::string &key, std::string snapshot) {  // the snapshot of a build where key had another default
+    const size_t at = snapshot.find("\"default\":\"", snapshot.find("{\"key\":\"" + key + "\"")) + 11;
+    return snapshot.insert(at, "9");
+  };
+  std::string older = now;
+  const std::string version = "\"kv_store_version\": ";
+  older.replace(older.find(version), version.size(), version + "9");
+  expect(st::stored_default_changes(now).empty() && st::stored_default_changes(was("XEN_SEG_ROWS", now)) == std::vector<std::string>{"XEN_SEG_ROWS"} &&
+             st::stored_default_changes(was("XEN_PORT", now)).empty() && st::stored_default_changes(was("XEN_SEG_ROWS", older)).empty(),
+         "store layout: a changed default that stored caches depend on needs another kKvStoreVersion");
   std::string out;
   for (const st::Setting &s : st::catalog().all())
     if (s.output != st::Output::same && !has("\n" + text({{std::string(s.id()), "x"}}), "\n" + std::string(s.id()) + "=")) out += std::string(s.id()) + " ";

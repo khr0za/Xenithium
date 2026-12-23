@@ -36,6 +36,9 @@ behind `--settings` and `scripts/start-server.sh`, the launcher's row and help p
 | refusals that need the checkpoint, the plan or the cards | the runtime's `serve.cpp` | a throw of `serve::OptionError(rule, message)` naming a declared rule (`EngineRule`, the runtime's `BackendRule`) |
 | generated | `docs/server-env.md` tables, `tests/data/settings_catalog.json` | `build/blueshift-settings docs --write`, `snapshot --write` |
 
+A default that changes, or a new one that does not do what the engine did before, makes the stored chats of the KV store
+wrong: raise `kKvStoreVersion` (`docs/kv-store.md`; `snapshot --write` refuses a changed default without it).
+
 Nothing else names a setting: `tools/server/`, `tools/launch/`, `scripts/start-server.sh` and `src/settings/` (outside
 the catalog files) need no edit for a new one, and none of them may compare an arch id.
 

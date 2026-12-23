@@ -2,7 +2,8 @@
 // blueshift-settings: the settings catalog's generators and gates, and the resolver's views of a settings file.
 //   blueshift-settings snapshot --write|--check [FILE]   tests/data/settings_catalog.json: every default, range and
 //                                                       visibility, one line per setting, and the keys each arch reads
-//                                                       (a change is a diff in review)
+//                                                       (a change is a diff in review). --write refuses a changed
+//                                                       default that the KV store's caches depend on (kKvStoreVersion)
 //   blueshift-settings docs --write|--check [FILE]       the generated tables of docs/server-env.md (between its
 //                                                       marker lines; the prose around them is hand-written)
 //   blueshift-settings lint-presets [DIR]                 every file of models/presets/: each key a setting, each value
@@ -222,6 +223,13 @@ int main(int argc, char **argv) {
   const std::string_view cmd = args.empty() ? std::string_view() : std::string_view(args[0]);
   if (cmd == "snapshot" && args.size() >= 2 && (args[1] == "--write" || args[1] == "--check")) {
     const std::string path = args.size() > 2 ? args[2] : std::string(kSnapshotFile);
+    std::string old;
+    if (args[1] == "--write" && read_file(path, old))
+      if (const std::vector<std::string> changed = st::stored_default_changes(old); !changed.empty()) {
+        for (const std::string &key : changed) std::fprintf(stderr, "%s has a new default, and the KV store's caches depend on it\n", key.c_str());
+        std::fprintf(stderr, "raise kKvStoreVersion (include/xenithium/core/kv_store.hpp), build and write again: nothing written\n");
+        return 1;
+      }
     return write_or_check(args[1], path, st::snapshot_json(xenithium::model::arch_profiles()), "build/blueshift-settings snapshot --write");
   }
   if (cmd == "docs" && args.size() >= 2 && (args[1] == "--write" || args[1] == "--check"))
