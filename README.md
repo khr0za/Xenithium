@@ -28,16 +28,30 @@ Tokens per second, all streams together. BF16 KV cache, 150 W per card.
 
 Qwen4-35B-A3B reads a prompt of 400K tokens in **53.5 s** on 2 cards.
 
-### 8 cards
+### Smaller models on 8 cards
 
-Tokens per second, all streams together. BF16 KV cache, 150 W per card.
+Tokens per second, all streams together. Four copies on 2 cards each, BF16 KV cache, 150 W per card, short prompts.
 
-| Model | Weights | 16 streams | 16K prompt, tok/s |
-| :--- | :--- | ---: | ---: |
-| **Qwen4-35B-A3B** | FP8 | **2,033** | – |
-| **Muse-Glimmer-1.5-30B** | W8 int8 | **747** | – |
-| **DeepSeek-V4.1-Flash** | UD-IQ3_XXS | **686** | **5,313** |
-| **DeepSeek-V4.1-Flash** | UD-Q4_K_XL | **548** | – |
+| Model | Weights | 16 streams | 32 streams | KLD against BF16 |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** | FP8 + int8 | **1,956** | **2,502** | 0.0185 |
+| **Qwen3.8-27B** | W8 int8 | **1,040** | **1,382** | 0.0044 |
+| **Muse-Glimmer-1.5-30B** | W8 int8 | **762** | **1,007** | 0.0024 |
+
+| Model | Four 16K prompts together, tok/s |
+| :--- | ---: |
+| **Qwen4-35B-A3B** | **31,842** |
+| **Qwen3.8-27B** | **8,271** |
+| **Muse-Glimmer-1.5-30B** | **8,708** |
+
+### DeepSeek-V4.1-Flash on 8 cards
+
+Tokens per second. One model on all 8 cards, BF16 KV cache, 150 W per card.
+
+| Weights | 16 streams | 16K prompt, tok/s |
+| :--- | ---: | ---: |
+| UD-IQ3_XXS | **686** | **5,313** |
+| UD-Q4_K_XL | **548** | – |
 
 <details>
 <summary><b>How we measured</b></summary>
@@ -45,8 +59,7 @@ Tokens per second, all streams together. BF16 KV cache, 150 W per card.
 
 - Measured in December 2026 on Arc Pro B70 cards with a limit of 150 W each. The runs on 2 cards use a drafter: DFlash 2 for Qwen4-35B-A3B and Muse-Glimmer, DSpine b16 for Qwen3.8-27B.
 - KLD is the mean difference from the BF16 model. Lower is better, and our limit is 0.02. For Qwen4-35B-A3B, prose alone is 0.039 and code is 0.004.
-- Some values come from earlier builds: 4 and 8 streams of Muse-Glimmer and Qwen3.8-27B, and Qwen4-35B-A3B on 8 cards.
-- On 8 cards, Qwen4-35B-A3B runs as four copies on 2 cards each. DeepSeek-V4.1-Flash is one model on all 8 cards.
+- On 2 cards, the values of Muse-Glimmer and Qwen3.8-27B at 4 and 8 streams come from an earlier build.
 - "–" means that we have no measured value.
 
 </details>
