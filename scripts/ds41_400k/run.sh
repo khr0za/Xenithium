@@ -1,8 +1,8 @@
 #!/bin/bash
-# DeepSeek-V4.1-Flash UD-IQ3_XXS at 400K, core5, 8 cards. Start it only with launch.sh (locks, time limit).
+# DeepSeek-V4.1-Flash UD-IQ3_XXS at 400K, 8 cards. Start it only with launch.sh (locks, time limit).
 # Phases: gate kld one shared max. A finished phase leaves DONE.<phase> and is skipped at the next start.
 set -uo pipefail
-A=/home/agents/asrock-llm; R=$A/results/ds400k; M=$A/models
+R=$(cd "$(dirname "$0")" && pwd); A=$(cd "$R/../.." && pwd); M=$A/models
 taskset -pc 0-23,48-71,96-119,144-167 $$ >/dev/null
 set +u; source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1; set -u
 NEW=$A/build/xenithium-ds400k; OLD=$A/build/xenithium-unified

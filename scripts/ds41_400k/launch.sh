@@ -2,7 +2,7 @@
 # launch.sh <stop time, e.g. "05:52"> <last start time, e.g. "05:35"> [phases]. Eastern time. NOT_BEFORE="05:00" is the first
 # start time, RUN_MIN=23 the longest run in minutes. Waits in the queue of all locks (gpu.lock first) and then for free cards until the last start time, then runs detached. Without phases, the time left at the start sets the order.
 # timeout is inside the locks and sends TERM: run.sh then stops the server cleanly (120 s at most).
-R=/home/agents/asrock-llm/results/ds400k; cd /home/agents/asrock-llm || exit 1
+R=$(cd "$(dirname "$0")" && pwd); cd "$R/../.." || exit 1  # the locks and the models are two folders up
 export RUN_MIN R FIRST=$(TZ=America/New_York date -d "${NOT_BEFORE:-00:00}" +%s) LAST=$(TZ=America/New_York date -d "$2" +%s) DEADLINE=$(TZ=America/New_York date -d "$1" +%s); W=$(( $(TZ=America/New_York date -d "$2" +%s) - $(date +%s) )); shift 2
 S=$(( DEADLINE - $(date +%s) )); [ $S -gt 600 ] && [ $S -lt 7200 ] && [ $W -gt 0 ] || { echo "times are wrong ($S s, $W s from now)"; exit 1; }
 setsid nohup flock --no-fork -w $W gpu.lock flock --no-fork -w 300 gpu4.lock flock --no-fork -w 300 slot0.lock flock --no-fork -w 300 slot1.lock \
