@@ -8,7 +8,7 @@
     "qwen4-35b": {
       "slots": 1,
       "streams": 4,
-      "context": 262144,
+      "context": 479232,
       "aliases": [
         "qwen4",
         "qwen4-35b-a3b",
@@ -39,7 +39,7 @@
     "muse-1.5": {
       "slots": 1,
       "streams": 4,
-      "context": 262144,
+      "context": 474112,
       "aliases": [
         "muse",
         "muse-glimmer-1.5",
