@@ -1,6 +1,6 @@
 #!/bin/bash
 # DeepSeek-V4.1-Flash UD-IQ3_XXS at 400K, 8 cards. Start it only with launch.sh (locks, time limit).
-# Phases: gate kld one shared max. A finished phase leaves DONE.<phase> and is skipped at the next start.
+# Phases: gate wire kld one shared max. A finished phase leaves DONE.<phase> and is skipped at the next start.
 set -uo pipefail
 R=$(cd "$(dirname "$0")" && pwd); A=$(cd "$R/../.." && pwd); M=$A/models
 taskset -pc 0-23,48-71,96-119,144-167 $$ >/dev/null
@@ -61,6 +61,10 @@ seltest() { local b=$1 n=$2 o=$R/out/csa_index_$(basename $1)_$2.txt; say "card 
 p_gate() { local c=$A/build/xenithium-ds400k-old n
   if [ -x $c/xenithium-test-csa-index ]; then seltest $c 70001 && say "CONTROL: the old code passes at 70,001" || say "CONTROL: the old code fails at 70,001"; fi
   for n in 262145 524200; do seltest $NEW $n || return 1; done; }
+# Eight-card sums with new values in each call: a control with the old order of the copy between the sockets, then the new one.
+p_wire() { local b rc=0; for b in test-wire-control xenithium-test-wire; do say "card test: $b"
+    LD_LIBRARY_PATH=$NEW:$OAPI ZE_AFFINITY_MASK=0,1,2,3,4,5,6,7 timeout --foreground 120 $NEW/$b --late-copy-test > $R/out/$b.txt 2>&1; rc=$?
+    grep -E "PASS|FAIL|LATE|failed|usage" $R/out/$b.txt | cut -c1-240 | tail -14; health "after $b"; done; return $rc; }
 p_kld() { local b
   for b in old new; do if [ $b = old ]; then server kld_old $OLD $SO "${TP8[@]}" -- --slots 1 --context 65536 --reserve 2.0 --prefix-cache-gib 0
     else server kld_new $NEW $SB "${TP8[@]}" -- --slots 1 --context 65536 --reserve 2.0 --prefix-cache-gib 0; fi || return 1
@@ -71,12 +75,12 @@ p_one() { server one $NEW $SB "${TP8[@]}" -- --slots 1 --context 409600 --kv-poo
 p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
   # Another program's card memory during the load can take the room of the fast prompt path: 870 tok/s in place of 2,000.
   grep -q "prompt group off" $R/logs/shared.log && { say "prompt group off: no free card memory"; return 1; }
-  client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$?
   # The 16-stream bench of 685.7 tok/s (Wave 8) again, with its prompts, and now with its texts: that build had the page error.
-  BENCH_OMIT_REASONING_EFFORT=1 timeout 150 python3 $A/results/task789-deepseek-v6p20/fasttrack/tools/sync_b16_probe_v2.py --url http://127.0.0.1:$PORT/v1/chat/completions --timeout 90 \
+  BENCH_OMIT_REASONING_EFFORT=1 timeout 330 python3 $A/results/task789-deepseek-v6p20/fasttrack/tools/sync_b16_probe_v2.py --url http://127.0.0.1:$PORT/v1/chat/completions --timeout 300 \
     --prompt-tokens 2048 --max-tokens 512 --concurrency 16 --workload code --quant iq3_xxs --seed v6p28w8_pp2d3_1797965629 --distinct-prompts --ignore-eos \
     --prewarm-prompts --require-all-cached --temperature 0.0 --label short16 --out-json $R/out/short16.json --dump-texts $R/out/short16.texts > $R/logs/short16.log 2>&1
   say "SHORT16 rc=$? $(grep -oE "SYNC_B=.*" $R/logs/short16.log | tail -1 | cut -c1-300)"
+  client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$?
   end shared; return $rc; }
 p_max() { server max $NEW $SB "${TP8[@]}" -- --slots 1 --context 524224 --kv-pool-tokens 524224 --reserve 1.0 || return 1
   client 900 one $R/source.txt $R/out/max.json 523000 800; local rc=$?; end max; return $rc; }
@@ -90,7 +94,7 @@ $OLD/xenithium-bake.v6p20-clean gguf-pack-ds41 --gguf $M/DeepSeek-V4.1-Flash-121
 E=$M/DeepSeek-V4.1-Flash-1214-engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file; ln -sf $E $PACK/; mkdir -p $PACK/dspark_pinned
 ln -sf $M/DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf $PACK/dspark_pinned/
 bad=0
-declare -A NEED=([gate]=3 [kld]=7 [one]=8 [shared]=11 [max]=8)  # minutes a phase may take; no start when less is left
+declare -A NEED=([gate]=3 [wire]=4 [kld]=7 [one]=8 [shared]=11 [max]=8)  # minutes a phase may take; no start when less is left
 for p in "$@"; do left=$(( (${DEADLINE:-$(( $(date +%s) + 4200 ))} - $(date +%s)) / 60 ))
   [ $left -ge ${NEED[$p]} ] || { say "phase $p needs ${NEED[$p]} min, $left min are left: not started"; bad=1; continue; }
   [ -e $R/SKIP.$p ] && { say "$p is left out (SKIP.$p)"; continue; }

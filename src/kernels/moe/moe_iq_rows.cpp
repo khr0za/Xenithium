@@ -295,6 +295,13 @@ inline IqSplit iq_dp_split(simd<int8_t, 256> codes) SYCL_ESIMD_FUNCTION {
   return s;
 }
 
+// a b + acc with one rounding, spelled out: from a plain `acc += a b` the compiler can fuse either product of the first two
+// terms, differently per kernel (moe_rows_gu.cpp, fma_acc). Which kernel computes a row depends on timing.
+template <int N>
+inline simd<float, N> iq_fma(simd<float, N> a, simd<float, N> b, simd<float, N> acc) SYCL_ESIMD_FUNCTION {
+  return simd<float, N>(__builtin_elementwise_fma(a.data(), b.data(), acc.data()));
+}
+
 template <typename DEC, int NT>
 inline void iq_dp_accumulate(const IqChunk &a, const IqSplit &w, const simd<int8_t, 512> &B, simd<float, 16> sd,
                              simd<float, 16> asum, int t, simd<float, NT * 128> &acc) SYCL_ESIMD_FUNCTION {
@@ -313,7 +320,7 @@ inline void iq_dp_accumulate(const IqChunk &a, const IqSplit &w, const simd<int8
       scale.template select<16, 1>(0) = sd * static_cast<float>(a.scale[m]);
       scale.template select<16, 1>(16) = sd * static_cast<float>(a.scale[m + 1]);
       const simd<float, 32> p = ci.template select<32, 1>(m * 16).read();
-      acc.template select<32, 1>(t * 128 + m * 16) += p * scale;
+      acc.template select<32, 1>(t * 128 + m * 16) = iq_fma<32>(p, scale, acc.template select<32, 1>(t * 128 + m * 16).read());
     }
   } else {
 #pragma unroll
@@ -326,8 +333,8 @@ inline void iq_dp_accumulate(const IqChunk &a, const IqSplit &w, const simd<int8
         const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
         dst += q * (sd * s0) + p * (sd * static_cast<float>(a.extra[m]));
       } else {
-        dst += p * (sd * s0);
-        dst -= asum * static_cast<float>(a.extra[m]);
+        dst = iq_fma<16>(p, sd * s0, dst.read());
+        dst = iq_fma<16>(asum, simd<float, 16>(-static_cast<float>(a.extra[m])), dst.read());
       }
     }
   }
@@ -834,7 +841,7 @@ inline void iq_dp_half(IqTile wbase, uint32_t row_bytes, int b0, uint32_t sb, in
           const simd<float, 16> q = first.template select<16, 1>(m * 16).read();
           dst += q * (sd * sw) + p * (sd * static_cast<float>(extra[m * 8 + jc]));
         } else {
-          dst += p * (sd * sw);
+          dst = iq_fma<16>(p, sd * sw, dst.read());
         }
       }
     }

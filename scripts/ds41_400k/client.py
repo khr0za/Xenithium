@@ -136,37 +136,29 @@ def main():
         tb = threading.Thread(target=stream, args=(doc, private(S), 8, tmo, None, b)); tb.start(); ta.join(); tb.join()
         ok = summary("cold_first_of_shared", a[0]) & summary("second_from_cache", b[0], False)
         if not ok or b[0]["cached"] < 0.9 * n: out.write_text(json.dumps([a, b])); print("RESULT shared STOP: the second prompt did not use the cache"); sys.exit(1)
-        ev, rs = threading.Event(), []
-        ts = [threading.Thread(target=stream, args=(doc, private(i), 1200, tmo, ev, rs, i)) for i in range(S)]
-        # A new prompt of about 20,000 tokens (10 s) keeps the engine busy until all streams wait. The engine then reads all their
-        # private parts before it writes (XEN_PREFILL_COHORT). Else they start one after the other.
-        gate = threading.Thread(target=stream, args=("\n".join(lines[-16000:])[:64000], "\nSay OK.", 1, tmo))
-        [t.start() for t in ts]; gate.start(); time.sleep(0.5); ev.set(); [t.join() for t in ts]; gate.join()
-        out.write_text(json.dumps({"a": a, "b": b, "s": rs})); good = [r for r in rs if r["ok"]]
-        print(f"SHARED ok={len(good)}/{S} cached_min={min((r['cached'] for r in good), default=0)} prompt_max={max((r['prompt'] for r in good), default=0)}")
-        for r in rs:
-            if not r["ok"]: print("SHARED_ERR", r["err"])
-        # a stream whose visible text ends early or loops has broken state, although the server counts its tokens
-        for r in sorted(good, key=lambda r: r["ev"][0]):
-            w = r["text"][-600:].split()
-            print(f"STREAM first_s={r['ttft_s']:.1f} text_s={r['decode_s']:.1f} gen={r['gen']} chars={len(r['text'])} last_words_unique={len(set(w)) / max(len(w), 1):.2f} "
-                  f"facts={sum(c in r['text'] for c in CODES)} end={r['text'][-60:]!r}")
-        if not good: sys.exit(1)
-        rate, sec = window(good); t0 = min(r["t0"] for r in good)
-        print(f"RESULT shared_{S}_streams write_tok_s={rate:.1f} window_s={sec:.1f} ttft_first_s={min(r['ev'][0] for r in good) - t0:.2f} ttft_last_s={max(r['ev'][0] for r in good) - t0:.2f} "
-              f"per_stream_tok_s={rate / len(good):.2f} facts_all_four={sum(all(c in r['text'] for c in CODES) for r in good)}/{len(good)}")
-        # Is a row of numbers at the end of a text broken state, or only the text after the model's stop token (ignore_eos)?
-        # The same prompt alone, with the stop token active: it must stop where the numbers start in the text of the 16.
-        num = lambda t: re.split(r"(?:\| [\d.]+ ){8}", t)[0]
-        todo = [(r["i"], r["text"], LONG) for r in good if num(r["text"]) != r["text"]][:2]
-        old = out.parent.parent / "run2/shared.json"
-        if old.exists(): todo += [(i, next(r["text"] for r in json.loads(old.read_text())["s"] if r["prompt"] == p), "") for i, p in ((15, 406238), (1, 405674))]
-        res = []
-        for i, t, more in todo:
-            r = stream(doc, private(i, more=more), 1200, 60, i=i, ignore_eos=False); res.append(r); a, n = r["text"], num(t)
-            same = next((k for k, (x, y) in enumerate(zip(a, t)) if x != y), min(len(a), len(t)))
-            print(f"ALONE i={i} finish={r['finish']} gen={r['gen']} chars={len(a)} same_chars={same} numbers_start_at={len(n) if n != t else None} "
-                  f"end={a[-70:]!r} then_in_16={t[len(a):len(a) + 90]!r}", flush=True)
-        (out.parent / "alone.json").write_text(json.dumps(res))
-        sys.exit(0 if len(good) == S and sec > 0 and all(len(r["text"]) > 2 * r["gen"] for r in good) else 1)
+        num = lambda t: re.split(r"(?:\| [\d.]+ ){8}", t)[0]  # the text before a row of numbers
+        def burst(tag, n_max, more, **kw):
+            """All 16 streams together. The engine reads the prompts that wait when a group starts, then it writes. Two short prompts
+            with one token each form the first group (8,000 tokens or more: 8 s), so all 16 streams wait for the second one."""
+            ev, rs = threading.Event(), []
+            ts = [threading.Thread(target=stream, args=(doc, private(i, more=more), n_max, tmo, ev, rs, i), kwargs=kw) for i in range(S)]
+            gates = [threading.Thread(target=stream, args=(f"Gate {tag} {g}\n" + "\n".join(lines[-20000 + 2000 * g:])[:40000], "\nSay OK.", 1, tmo)) for g in range(2)]
+            [t.start() for t in gates]; time.sleep(1.0); [t.start() for t in ts]; ev.set(); [t.join() for t in ts + gates]
+            good = [r for r in rs if r["ok"]]
+            print(f"SHARED {tag} ok={len(good)}/{S} cached_min={min((r['cached'] for r in good), default=0)} prompt_max={max((r['prompt'] for r in good), default=0)}")
+            for r in rs:
+                if not r["ok"]: print("SHARED_ERR", tag, r["err"])
+            for r in sorted(good, key=lambda r: r["ev"][0]):  # the server counts tokens also when the visible text is broken
+                w = r["text"][-600:].split()
+                print(f"STREAM {tag} i={r['i']} first_s={r['ttft_s']:.1f} text_s={r['decode_s']:.1f} gen={r['gen']} finish={r['finish']} chars={len(r['text'])} number_row={num(r['text']) != r['text']} "
+                      f"last_words_unique={len(set(w)) / max(len(w), 1):.2f} facts={sum(c in r['text'] for c in CODES)} end={r['text'][-60:]!r}")
+            if not good: return rs, False
+            rate, sec = window(good); t0 = min(r["t0"] for r in good)
+            print(f"RESULT {tag}_{S}_streams all_write_tok_s={rate:.1f} window_s={sec:.1f} ttft_first_s={min(r['ev'][0] for r in good) - t0:.2f} ttft_last_s={max(r['ev'][0] for r in good) - t0:.2f} "
+                  f"all_answers_s={max(r['ev'][-1] for r in good) - t0:.1f} tokens={sum(r['gen'] for r in good)} facts_all_four={sum(all(c in r['text'] for c in CODES) for r in good)}/{len(good)}", flush=True)
+            return rs, len(good) == S and all(num(r["text"]) == r["text"] and all(c in r["text"] for c in CODES) for r in good)
+        # 1: the prompts of the run with rows of numbers, with the stop token active. 2: long answers of equal length, for the speed.
+        r1, ok1 = burst("stop", 1200, "", ignore_eos=False); out.write_text(json.dumps({"a": a, "b": b, "stop": r1}))
+        r2, ok2 = burst("speed", 1200, LONG); out.write_text(json.dumps({"a": a, "b": b, "stop": r1, "speed": r2}))
+        sys.exit(0 if ok1 and ok2 else 1)
 main()

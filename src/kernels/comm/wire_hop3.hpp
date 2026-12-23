@@ -31,6 +31,15 @@ struct Policy {
 
 constexpr float row_scale(float amax) { return amax > 0.f ? amax * (1.f / 127.f) : 1.f; }
 
+// Hop 3's copy into the peer card's VRAM. The next kernel on q raises the peer's arrival flag, and the data has no word that
+// shows a late write: a kernel that overtakes the copy (comm/copy.hpp, copy offload) makes the peer add the sum of two calls
+// before. So the queue waits for the copy's own event first. A recorded graph has that edge already.
+inline sycl::event copy_to_peer(sycl::queue &q, void *peer, const void *src, size_t bytes) {
+  const sycl::event copied = q.memcpy(peer, src, bytes);
+  if (q.ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) q.ext_oneapi_submit_barrier({copied});
+  return copied;
+}
+
 // A peer may already have sent the next parity. Counts wrap together.
 constexpr bool ready(uint32_t got, uint32_t want) { return static_cast<int32_t>(got - want) >= 0; }
 
@@ -1271,7 +1280,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         float *recv_peer = plan.receive(dma.buf[peer]);
         float *recv_own = plan.receive(dma.buf[card]);
         (void)ev_ready;
-        q.memcpy(recv_peer, send, plan.bytes());
+        copy_to_peer(q, recv_peer, send, plan.bytes());
         const sycl::event ev_add = wait_add_ce_slice(q, plan, wire, 0, 0, tokens, send, recv_own, out, ag_send_s);
         uint32_t ag_seq = 0;
         const uint32_t *own_ag_flags = nullptr;
@@ -1404,7 +1413,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
                                                                                  rs_seq, send_s, epoch_s, fmt, input});
           }
           (void)ev_ready;
-          q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok));
+          copy_to_peer(q, recv_peer_s, send_s, plan.slice_bytes(ntok));
         };
 
         const int init_submit = nslices < kMaxDmaSlices ? nslices : kMaxDmaSlices;
@@ -1512,7 +1521,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
         const sycl::event ev_ready = b16 ? run_rs_slice.template operator()<true>(tok0, ntok, send_s, epoch_s)
                                          : run_rs_slice.template operator()<false>(tok0, ntok, send_s, epoch_s);
         timed(Hop::hop1_take, ev_ready);
-        timed(Hop::hop3_cross, q.memcpy(recv_peer_s, send_s, plan.slice_bytes(ntok)));
+        timed(Hop::hop3_cross, copy_to_peer(q, recv_peer_s, send_s, plan.slice_bytes(ntok)));
       };
 
       // Full 4-slot streaming ring: fill all min(nslices, 4) slots upfront on q (UR-managed cross-socket copy).

@@ -3173,7 +3173,7 @@ sycl::event copy_add_mhc_post_pre_impl(sycl::queue &q, const hop3::Plan &plan, c
     const bool local_is_lo = wire.quad.card < 4;
     const bool i8 = plan.format == hop3::Format::i8;
     // The peer's VRAM address goes exclusively to the copy engine.
-    q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
+    hop3::copy_to_peer(q, plan.receive(d.buf[peer]), send, plan.bytes());
     const auto inputs = plan.add_inputs(send, plan.receive(d.buf[card]), wire.quad.card);
     const bool wg20 = mhc.shape.hidden == 5120;
     const bool lag_mpk = wg20 && mhc.shape.lag_pre && mhc.shape.rows_cap >= 2 && mhc_esimd::has_32_xe_cores(q);
@@ -4310,7 +4310,7 @@ sycl::event hop3::ce_reduce_hop3_ag_start(sycl::queue &q, CeReduceHandle &h) {
                                                                                   h.plan.format, in_fn});
     }
     (void)ev_ready;
-    h.ev_dma = q.memcpy(h.recv_peer, h.send_buf, h.plan.slice_bytes(tokens));
+    h.ev_dma = hop3::copy_to_peer(q, h.recv_peer, h.send_buf, h.plan.slice_bytes(tokens));
     const sycl::event ev_add =
         wait_add_ce_slice(q, h.plan, h.wire, h.hop3_slot, 0, tokens, h.send_buf, h.recv_own, h.out, h.ag_send_buf);
     const size_t r1_off = (pair_hop_words(h.plan.n) + pair_slot_at(p, 0, h.plan.n, 0)) * sizeof(uint32_t);
@@ -4453,7 +4453,7 @@ sycl::event hop3::copy_add_rs_ag_mhc_post_pre_mpk(sycl::queue &q, const Plan &pl
                                           wire.wait_cycles, wire.error, block_out, mhc, fn_vnni);
   }
   // Cross-socket Hop 3 runs on q.memcpy (UR-managed copy path, never the raw imported bcs copy_queue).
-  q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
+  hop3::copy_to_peer(q, plan.receive(d.buf[peer]), send, plan.bytes());
   constexpr bool eager_copy = false;
   const float *recv_own = plan.receive(d.buf[card]);
   auto launch = [&]<int KC>() {
@@ -4476,7 +4476,7 @@ sycl::event hop3::copy_add(sycl::queue &q, const Plan &plan, const PairWire &wir
   const auto qp = mail::intra_quad_peers(wire.quad);
   const bool i8 = plan.format == Format::i8;
   // The peer's VRAM address goes exclusively to the copy engine.
-  q.memcpy(plan.receive(d.buf[peer]), send, plan.bytes());
+  hop3::copy_to_peer(q, plan.receive(d.buf[peer]), send, plan.bytes());
   const auto inputs = plan.add_inputs(send, plan.receive(d.buf[card]), wire.quad.card);
   auto add = [&]<int Cols>() {
     if (i8)
@@ -4854,7 +4854,7 @@ sycl::event row_owner_reduce(sycl::queue &q, int rows, int n, const float *part,
         esimd::block_store<uint32_t, 4>(epoch_at, epoch);
       }
     });
-    q.memcpy(recv_peer + slot * stride, to, plan.slice_bytes(ntok));
+    hop3::copy_to_peer(q, recv_peer + slot * stride, to, plan.slice_bytes(ntok));
   };
   for (int s = 0; s < std::min(nslices, hop3::kMaxDmaSlices); ++s) submit(s);
   sycl::event last;

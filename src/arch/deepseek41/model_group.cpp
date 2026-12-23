@@ -48,6 +48,7 @@
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/attention/csa_pf_attn.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/kernels/comm/xgmi_keepalive.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
@@ -3758,6 +3759,12 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
 
       auto run_csa_attn_out = [&](int b0, int B, int pos_base, int out_local0, int B_out, int g_out0, int pos_out_base,
                                   bool reuse, const bf16 *qr_src, const bf16 *win_src) {
+        // The newest window rows go into the slot's ring after the attention read the old positions, and before
+        // attn_output_a: its rows start at the slab's offset 0 and can reach win_src (16 heads, more than 640 rows).
+        auto commit_window = [&] {
+          csa_win_commit(q, B, pos_base, slot, K.win[ls].ring_rows, win_src, K.win[ls].rows);
+          if (c == 0) pf_mark(kPfCsaAttn);
+        };
         if (B_out > 0) {
           k::pf_dense(q, B_out, w.qb, qr_src + static_cast<size_t>(out_local0) * QR, QR,
                       k::PfOut{yq_buf, nullptr, hq * kCsaL}, a8);
@@ -3825,7 +3832,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
             csa_attn_online_esimd(q, cs, hq, c, comp, role.ratio, B_out, pos_out_base, pos_base, slot, ring_rows, w,
                                   K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
           }
-          if (c == 0) pf_mark(kPfCsaAttn);
+          commit_window();
           if (hgn == 1) {
             k::pf_dense(q, B_out, w.oa, ol_buf, hq * kCsaL, k::PfOut{nullptr, oa_buf, w.oa.n}, a8);
           } else {
@@ -3841,9 +3848,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
           }
           if (c == 0) pf_mark(kPfDense);
         }
-        // Commit the newest window rows into the persistent slot ring after attention read old positions.
-        csa_win_commit(q, B, pos_base, slot, K.win[ls].ring_rows, win_src, K.win[ls].rows);
-        if (c == 0) pf_mark(kPfCsaAttn);
+        if (B_out == 0) commit_window();
         after_batch(b0 + B);
       };
 
@@ -4691,7 +4696,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
-      q.memcpy(head_->res(c), G.card[c].res + last_r * W, W * 2);
+      k::copy_by_kernel(q, head_->res(c), G.card[c].res + last_r * W, W * 2);  // mhc_post must not overtake the copy
       k::mhc_post(q, hs, 1, head_->res(c), G.card[c].y + last_r * H, G.card[c].mix + last_r);
       prev[static_cast<size_t>(c)] = G.card[c].mix + last_r;  // F_39
     }
@@ -4710,7 +4715,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
-        q.memcpy(head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
+        k::copy_by_kernel(q, head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
         k::mhc_post(q, hs, rows, head_->res(c), y_of(c, ch), mix_of(c, ch));
         prev[static_cast<size_t>(c)] = mix_of(c, ch);  // F_39
       }

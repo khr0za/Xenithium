@@ -1580,6 +1580,98 @@ static void test_shader_hop_profile(const xenithium::l0::Loader &loader, bool ri
   for (void *p : mem) f.release(p);
 }
 
+// Eight-card sums whose values change in every call, back to back as a prompt submits them (opt-in: --late-copy-test). The
+// other ring tests send equal values in each call, so they cannot see a peer that reads the rows of an earlier call: hop 3's
+// flag is in host memory, its data in VRAM. Call i adds 8 cards x (1 + i % 31), a whole number that BF16 holds exactly. Each
+// card counts its wrong words on the card, with no host wait between the calls.
+static void test_late_copy(const xenithium::l0::Loader &loader) {
+  constexpr int kC = 8, kH = 5120, kFold = 8, kN = kH * kFold, kCalls = 640;
+  constexpr size_t kElems = static_cast<size_t>(k::kPairRows) * kN;
+  xenithium::Fabric f(loader, {0, 1, 2, 3, 4, 5, 6, 7}, false);
+  std::vector<void *> mem;
+  float *part[kC];
+  bf16 *out[kC];
+  uint32_t *wrong[kC];  // [kCalls]
+  k::PairWire wire[kC];
+  k::WireQuad quad;
+  quad.cards = kC, quad.dma.n_max = kN, quad.dma.token_width = kH;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    const auto zeroed = [&](size_t bytes) {
+      mem.push_back(f.alloc(c, bytes));
+      q.memset(mem.back(), 0, bytes).wait();
+      return mem.back();
+    };
+    part[c] = static_cast<float *>(zeroed(kElems * sizeof(float)));
+    out[c] = static_cast<bf16 *>(zeroed(kElems * sizeof(bf16)));
+    wrong[c] = static_cast<uint32_t *>(zeroed(kCalls * sizeof(uint32_t)));
+    wire[c].error = static_cast<uint32_t *>(zeroed(4096));
+    wire[c].wait_cycles = 2800000000ull;
+    wire[c].quad.dma.hold = static_cast<float *>(zeroed(kElems * sizeof(float)));
+    wire[c].quad.dma.sent = static_cast<uint32_t *>(zeroed(k::kOctDmaFlagBytes));
+    const size_t inbox_bytes = k::pair_wire_words(kN, kC) * sizeof(uint32_t);
+    quad.inbox[c] = static_cast<uint32_t *>(zeroed(inbox_bytes));
+    for (int o = c & ~3; o < (c & ~3) + 4; ++o)
+      if (o != c && zeContextMakeMemoryResident(f.ze_context(), f.ze_device(o), quad.inbox[c], inbox_bytes) != ZE_RESULT_SUCCESS)
+        throw std::runtime_error("test_late_copy: zeContextMakeMemoryResident failed");
+    k::pair_wire_init(q, kN, quad.inbox[c], kC).wait();
+    quad.dma.buf[c] = static_cast<float *>(zeroed(k::oct_dma_buf_elems(kN) * sizeof(float)));
+    quad.dma.flags[c] = static_cast<uint32_t *>(f.alloc_host(c, k::kOctDmaFlagBytes));
+    std::memset(quad.dma.flags[c], 0, k::kOctDmaFlagBytes);
+    mem.push_back(quad.dma.flags[c]);
+  }
+  for (int c = 0; c < kC; ++c) {
+    auto *hold = wire[c].quad.dma.hold;
+    auto *sent = wire[c].quad.dma.sent;
+    wire[c].quad = quad, wire[c].quad.card = c, wire[c].quad.dma.hold = hold, wire[c].quad.dma.sent = sent;
+  }
+  for (const int tokens : {485, 1024}) {
+    const int rows = (tokens + kFold - 1) / kFold;
+    const size_t live = static_cast<size_t>(tokens) * kH;
+    for (int c = 0; c < kC; ++c) f.compute(c).memset(wrong[c], 0, kCalls * sizeof(uint32_t)).wait();
+    {
+      std::vector<std::jthread> threads;
+      for (int c = 0; c < kC; ++c)
+        threads.emplace_back([&, c] {
+          auto &q = f.compute(c);
+          for (int call = 0; call < kCalls; ++call) {
+            const float value = static_cast<float>(1 + call % 31), sum = value * kC;
+            float *p = part[c];
+            const bf16 *o = out[c];
+            uint32_t *count = wrong[c] + call;
+            q.parallel_for(sycl::range<1>(live), [=](sycl::id<1> i) { p[i] = value; });
+            k::PairWire w = wire[c];
+            w.quad.dma.live_tokens = tokens;
+            k::pair_reduce(q, rows, kN, p, &w, call & 1, out[c]);
+            q.parallel_for(sycl::range<1>(live), [=](sycl::id<1> i) {
+              if (static_cast<float>(o[i]) != sum)
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device>(*count).fetch_add(1u);
+            });
+          }
+        });
+    }
+    f.drain();
+    size_t words = 0, calls = 0;
+    int timeouts = 0;
+    for (int c = 0; c < kC; ++c) {
+      std::vector<uint32_t> n(kCalls);
+      uint32_t e = 0;
+      f.compute(c).memcpy(n.data(), wrong[c], kCalls * sizeof(uint32_t));
+      f.compute(c).memcpy(&e, wire[c].error, sizeof e).wait();
+      timeouts += e != 0;
+      for (int i = 0; i < kCalls; ++i)
+        if (n[i]) {
+          if (++calls <= 8) std::printf("[LATE] card %d, call %d: %u wrong words\n", c, i, n[i]);
+          words += n[i];
+        }
+    }
+    expect(words == 0 && timeouts == 0, "eight-card sums with new values in each call, " + std::to_string(tokens) + " tokens, " +
+                                            std::to_string(kCalls) + " calls: " + std::to_string(words) + " wrong words in " +
+                                            std::to_string(calls) + " sums, " + std::to_string(timeouts) + " cards timed out");
+  }
+  for (void *p : mem) f.release(p);
+}
+
 // The BF16 attention gather against pair_reduce, on real dense launches (opt-in: --bf16-attn-gather-test). Every card
 // has an int8 matrix [5,120][1,024] and bf16 rows of 1,024 values.
 //   standard  pf_dense on every row, then pair_reduce at fold 8
@@ -2120,12 +2212,16 @@ int main(int argc, char **argv) {
     const bool hops = std::strcmp(argv[1], "--shader-hop-profile") == 0, gather = std::strcmp(argv[1], "--bf16-attn-gather-test") == 0;
     const bool ring = std::strcmp(argv[1], "--prefill-ring-test") == 0, bw = std::strcmp(argv[1], "--same-socket-bw-probe") == 0;
     const bool copy_engine = bw && argc > 2 && std::strcmp(argv[2], "--copy-engine") == 0;
-    if ((!hops && !gather && !ring && !bw) || (argc > 2 && !copy_engine) || loader.size() < 8) {
+    const bool late = std::strcmp(argv[1], "--late-copy-test") == 0;
+    if ((!hops && !gather && !ring && !bw && !late) || (argc > 2 && !copy_engine) || loader.size() < 8) {
       std::printf("usage: xenithium-test-wire [--shader-hop-profile | --prefill-ring-test | --bf16-attn-gather-test |\n"
+                  "                            --late-copy-test |\n"
                   "                            --same-socket-bw-probe [--copy-engine]], the options need eight cards\n");
       return 2;
     }
-    if (bw) {
+    if (late) {
+      test_late_copy(loader);
+    } else if (bw) {
       test_same_socket_bw(loader, copy_engine);
     } else if (hops) {
       setenv("XEN_PF_PROFILE", "1", 1);
