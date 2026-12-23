@@ -12,6 +12,7 @@
 
 #include "w8g32_body.hpp"
 #include "xenithium/kernels/tile/dpas_int8.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 
@@ -337,11 +338,10 @@ sycl::event launch_pf_a8(sycl::queue &q, const Job &job, const PfA8 &a8, bool ro
 // host-ordered per card).
 // XEN_W8_PF_A8 (off | row | group; unset or empty = off) sets the mode at its first use, w8g32_pf_set_a8 or _default_a8 after that.
 W8PfA8 pf_a8_from_env() {
-  const char *e = std::getenv("XEN_W8_PF_A8");
-  const std::string_view v = e ? e : "";
+  const std::string v(util::env_text("XEN_W8_PF_A8").value_or(""));
   if (v.empty() || v == "off") return W8PfA8::off;
-  if (v != "row" && v != "group") throw std::invalid_argument("XEN_W8_PF_A8: off, row or group, got " + std::string(v));
-  std::fprintf(stderr, "w8g32: XEN_W8_PF_A8=%s: prefill calls of 33+ rows run on int8 activations\n", e);
+  if (v != "row" && v != "group") throw std::invalid_argument("XEN_W8_PF_A8: off, row or group, got " + v);
+  std::fprintf(stderr, "w8g32: XEN_W8_PF_A8=%s: prefill calls of 33+ rows run on int8 activations\n", v.c_str());
   return v == "row" ? W8PfA8::row : W8PfA8::group;
 }
 std::atomic<W8PfA8> &pf_a8_mode() {
@@ -412,8 +412,7 @@ sycl::event w8g32_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
 void w8g32_pf_set_a8(W8PfA8 mode) { pf_a8_mode() = mode; }
 W8PfA8 w8g32_pf_a8() { return pf_a8_mode(); }
 void w8g32_pf_default_a8(W8PfA8 mode) {
-  const char *e = std::getenv("XEN_W8_PF_A8");
-  if (!e || !*e) pf_a8_mode() = mode;
+  if (!util::env_set("XEN_W8_PF_A8")) pf_a8_mode() = mode;
 }
 size_t w8g32_pf_a8_scratch_bytes(int m, int k) { return static_cast<size_t>(m) * static_cast<size_t>(k) + pf_a8_scales(m, k) * 4; }
 

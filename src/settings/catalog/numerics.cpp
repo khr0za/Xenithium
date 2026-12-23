@@ -39,6 +39,7 @@ constexpr Choice kPrefillGemmRowsChoices[] = {{"1024", "1,024 (prompts of 2,048+
     {"256", "256 (numerics change; with KV lending)"}, {"128", "128 (numerics change; with KV lending)"}};
 constexpr Choice kPrefillA8BodyChoices[] = {{"auto", "auto (slm on two cards, direct on one)"}, {"slm", "slm (shared-memory staging)"},
     {"direct", "direct (no shared memory)"}};
+constexpr Choice kW8PrefillA8Choices[] = {{"group", "group (one scale per 128 columns)"}, {"off", "off (bf16 activations)"}, {"row", "row (one scale per row)"}};
 constexpr Choice kPrefillA8KeepChoices[] = {{"", "none (every GEMM W4A8)"}, {"gdn+attn", "gdn+attn (only the MLP on W4A8)"}, {"gdn", "gdn"},
     {"down", "down"}};
 constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has both heads, int4 if int4-only, else int8)"},
@@ -411,6 +412,18 @@ constexpr Setting kEntries[] = {
          "Gives (keeping more): + exactness: closer to the `exact` prompt path.\n"
          "Takes (keeping more): - prompt reading speed: part of a8's gain.\n"
          "Names: `qkvz`, `out`, `gdn`, `qkv`, `o`, `attn`, `gu`, `down`, `mlp`, `all`. `FAMILY@L0-L1` picks a range of layers."},
+    {.key = "XEN_W8_PF_A8", .label = "Int8 weights: prefill activations", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kW8PrefillA8Choices, .empty_ok = true}, .value_hint = "group|off|row", .delivery = Delivery::environment,
+     .needs = {Capability::dense_step}, .output = Output::numerics, .hidden = true,
+     .brief = "qwen35 with int8 weights from a BF16 checkpoint (`XEN_DENSE_BYTES` 1): the activations of prompt calls of 33 rows and more.\n"
+         "\n"
+         "`empty`  the model's default: `group`\n"
+         "`group`  int8, one scale per row and 128 columns\n"
+         "`off`  bf16\n"
+         "`row`  int8, one scale per row: too far from the full-precision model (its KLD check failed)\n"
+         "\n"
+         "Gives (group): + prompt reading speed.\n"
+         "Takes (group): - a small numerics change against `off`. - VRAM for one prompt call's codes."},
     {.key = "XEN_LM_HEAD", .flag = "--lm-head", .label = "lm_head format", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kLmHeadChoices}, .bind = bind<&serve::Options::lm_head>(), .value_hint = "auto|int8|int4|int4-rescore",
      .needs = {Capability::lm_head_formats}, .moves_memory = true,
