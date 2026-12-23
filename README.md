@@ -12,18 +12,19 @@
 
 Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds are in tokens per second. A 16-stream value is the total of all 16 streams.
 
-| Model | Cards | Weights | 1 stream | 16 streams | Reading a 16K prompt | KLD |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B** | 2 | FP8 experts, int8 for the rest | @Q4_1@ | @Q4_16@ | @Q4_P@ | 0.0179 |
-| **NemoChonk-Nano-95B** | 2 | MXFP4 (4-bit) experts, int8 for the rest | @NC_1@ | @NC_16@ | @NC_P@ | 0.0028 |
-| **Qwen3.8-27B** | 2 | int8 | @Q3_1@ | @Q3_16@ | @Q3_P@ | 0.0044 |
-| **Muse-Glimmer-1.5-30B** | 2 | int8 | @MU_1@ | @MU_16@ | @MU_P@ | 0.0008 |
-| **DeepSeek-V4.1-Flash** | 8 | GGUF UD-IQ3_XXS (3-bit) | 98 | 686 | 5,313 | 0.0200 |
-| **DeepSeek-V4.1-Flash** | 8 | GGUF UD-Q4_K_XL (4-bit) | – | 548 | – | 0.0047 |
+| Model | Cards | Weights | KV cache | 1 stream | 16 streams | Reading a 16K prompt | KLD |
+| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** | 2 | FP8 experts, int8 for the rest | BF16 | @Q4_1@ | @Q4_16@ | @Q4_P@ | @Q4_K@ |
+| **NemoChonk-Nano-95B** | 2 | MXFP4 (4-bit) experts, int8 for the rest | int8 | @NC_1@ | @NC_16@ | @NC_P@ | @NC_K@ |
+| **Qwen3.8-27B** | 2 | int8 | BF16 | @Q3_1@ | @Q3_16@ | @Q3_P@ | @Q3_K@ |
+| **Muse-Glimmer-1.5-30B** | 2 | int8 | BF16 | @MU_1@ | @MU_16@ | @MU_P@ | @MU_K@ |
+| **DeepSeek-V4.1-Flash** ¹ | 8 | GGUF UD-IQ3_XXS (3-bit) | BF16 | 98 | 686 | 5,313 | 0.0200 ² |
+| **DeepSeek-V4.1-Flash** ¹ | 8 | GGUF UD-Q4_K_XL (4-bit) | BF16 | – | 548 | – | 0.0047 ² |
 
 **KLD** is the distance from the full-precision model. Lower is better, and our limit is 0.02. DeepSeek UD-IQ3_XXS is at that limit, and the other rows are below it.
 
-The DeepSeek speeds come from [older builds](#limits) and a [different test](#how-we-measured), so do not compare them with the other rows. Unsloth published the DeepSeek KLD values. "–" means that we have no value.
+¹ Measured on December 22, 2026, with older builds and a [different test](#how-we-measured). We did not measure DeepSeek again with the present code, and we do not know yet if it runs on 8 cards ([limits](#limits)). Do not compare these rows with the other rows. "–" means that we have no value.<br>
+² Published by Unsloth for these files, not measured in Blueshift. UD-IQ3_XXS is compared with BF16, and UD-Q4_K_XL with UD-Q8_K_XL.
 
 The table shows short tests at temperature 0. A normal chat is slower: with 1 stream, Qwen4-35B-A3B wrote about 235 tokens per second (mean of 3 chats).
 

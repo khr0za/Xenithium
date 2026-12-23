@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Changed by khr0za.
 # The engine's toolchain environment: oneAPI 2026.2 with its own oneDNN (scripts/install-deps.sh installs both). Source
 # it, do not run it:
 #   source scripts/oneapi-env.sh
@@ -14,6 +15,10 @@ elif [ -f /opt/intel/oneapi/setvars.sh ]; then
   # component layout without the versioned umbrella dir (apt packages alone, e.g. the Docker image): each component's
   # newest version
   . /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1
+  # a newer runtime without the compiler (another package can install one) is then the "newest version": take 2026.2's
+  if ! command -v icpx >/dev/null && [ -f /opt/intel/oneapi/compiler/2026.2/env/vars.sh ]; then
+    . /opt/intel/oneapi/compiler/2026.2/env/vars.sh >/dev/null 2>&1
+  fi
 fi
 if [ -n "$_xen_dnnl" ] && [ -f "$_xen_dnnl/lib/libdnnl.so" ]; then
   export DNNLROOT=$_xen_dnnl
