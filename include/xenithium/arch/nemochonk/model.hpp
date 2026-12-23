@@ -11,6 +11,7 @@
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/nemochonk/kernels.hpp"
+#include "xenithium/arch/nemochonk/kv_extents.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -25,6 +26,7 @@ enum class DraftHead { shared, int8, int4 };
 struct ModelOptions {
   int64_t context = 32768;
   int slots = 2;
+  int64_t kv_pool_tokens = -1;  // KV that the slots share, in tokens; -1 = what fits beside every expert, at least one context
   int prefill_chunk = 4096;
   int threads = 16;
   bool dense_int8 = true;    // per-row INT8 quantization for dense trunk GEMMs (halves dense VRAM & BW)
@@ -62,6 +64,12 @@ class Model {
   const LoadStats &load_stats() const { return stats_; }
   int slots() const { return slots_; }
   int64_t capacity() const { return cap_; }
+  // The KV pool (KvExtents). kv_reserve may move the ranges of other slots.
+  int64_t kv_pool_tokens() const { return kv_.pages() * KvExtents::kPage; }
+  int64_t kv_free_tokens() const { return kv_.free() * KvExtents::kPage; }
+  int64_t kv_held_tokens(int slot) const { return kv_.held(slot) * KvExtents::kPage; }
+  bool kv_reserve(int slot, int64_t tokens);
+  void kv_trim(int slot, int64_t tokens) { kv_.trim(slot, (tokens + KvExtents::kPage - 1) / KvExtents::kPage); }
   int prefill_chunk() const { return chunk_; }
   int cards() const { return nc_; }
   bool has_mtp() const { return mtp_loaded_; }
@@ -115,6 +123,9 @@ class Model {
 
   void load_weights(const l0::Loader &loader, const std::string &model_dir, DraftHead draft_head);
   void alloc_state_and_scratch();
+  void alloc_kv(const l0::Loader &loader, size_t expert_bytes);
+  size_t kv_base(int slot) const { return static_cast<size_t>(kv_.base(slot) * KvExtents::kPage); }  // the slot's row of position 0
+  int32_t kv_page(int slot) const { return static_cast<int32_t>(kv_.base(slot)); }
   void exchange_index_rows(int rows, bool decode);
   void run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
                   int64_t decode_grid_len, int verify_n_segs = 0, int verify_seg_rows = 0);
@@ -174,12 +185,14 @@ class Model {
   std::vector<sycl::event> h_meta_evs_;
   int32_t *h_tokens_ = nullptr;
   int32_t *h_slots_ = nullptr;
+  int32_t *h_kv_pages_ = nullptr;  // each row's slot as its first KV page: the kernels address page x kPage + position
   int64_t *h_positions_ = nullptr;
   int32_t *h_seg_slots_ = nullptr;
   int32_t *h_seg_keep_ = nullptr;
   int32_t *h_gather_rows_ = nullptr;
   int32_t *h_lm_gather_ = nullptr;
   int32_t *h_slots_chain_ = nullptr;
+  int32_t *h_kv_pages_chain_ = nullptr;
   int64_t *h_positions_chain_ = nullptr;  // [8 * kMaxVerifyRows] (per chained MTP depth)
   int32_t *h_seg_recs_ = nullptr;         // [kMaxVerifyRows * kSegRec] for coupled draft_gumbel
   kernels::DraftNoiseRec *h_noise_ = nullptr;
@@ -188,6 +201,8 @@ class Model {
   std::unique_ptr<arch::HeadCands> cands_;
 
   std::vector<int64_t> pos_;  // [slots]
+  KvExtents kv_;
+  int64_t kv_pool_opt_ = -1;
   std::vector<bool> mtp_needs_prev_;  // [slots] refresh MTP KV row (pos-1) on next prefill after cache resume/restore
   struct SnapEntry {
     bool used = false;

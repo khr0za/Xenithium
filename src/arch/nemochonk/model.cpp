@@ -31,6 +31,7 @@ namespace xenithium::arch::nemochonk {
 
 namespace k = kernels;
 using Clock = std::chrono::steady_clock;
+constexpr size_t kKvStage = size_t{4} << 20;
 constexpr int kDecodeMoeRows = 8;  // more rows run the experts grouped (prefill_kernels.hpp)
 constexpr int kIdxRows = 128;  // maximum query rows per index selection
 constexpr int kIdxScoreBatch = 16;  // the scores of 16 rows at the full context: 64 MiB at 1M, within L2 at 128K
@@ -249,6 +250,14 @@ struct Model::CardMem {
   // Scratch buffers (sized for max_rows = max(chunk_, 64))
   int32_t *d_tokens = nullptr;
   int32_t *d_slots = nullptr;
+  int32_t *d_kv_pages = nullptr;
+  struct KvBuf {
+    uint8_t *at;
+    size_t row_bytes;
+    bool mtp;
+  };
+  std::vector<KvBuf> kv_bufs;  // every KV buffer, [kv_pool_tokens] rows each
+  uint8_t *kv_stage = nullptr;  // [kKvStage]: a move whose ranges overlap
   int64_t *d_positions = nullptr;
   bf16 *R = nullptr;               // [max_rows, 3, hidden]
   bf16 *x_attn = nullptr;          // [max_rows, hidden]
@@ -370,6 +379,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       chunk_(std::clamp(opt.prefill_chunk, 16, 4096)),
       threads_(std::max(1, opt.threads)),
       pos_(static_cast<size_t>(slots_), 0),
+      kv_pool_opt_(opt.kv_pool_tokens),
       mtp_needs_prev_(static_cast<size_t>(slots_), false),
       snap_gib_(std::max(0.0, opt.snap_gib)),
       dense_int8_(opt.dense_int8),
@@ -511,12 +521,14 @@ Model::~Model() {
   }
   if (h_tokens_) fab_.release(h_tokens_);
   if (h_slots_) fab_.release(h_slots_);
+  if (h_kv_pages_) fab_.release(h_kv_pages_);
   if (h_positions_) fab_.release(h_positions_);
   if (h_seg_slots_) fab_.release(h_seg_slots_);
   if (h_seg_keep_) fab_.release(h_seg_keep_);
   if (h_gather_rows_) fab_.release(h_gather_rows_);
   if (h_lm_gather_) fab_.release(h_lm_gather_);
   if (h_slots_chain_) fab_.release(h_slots_chain_);
+  if (h_kv_pages_chain_) fab_.release(h_kv_pages_chain_);
   if (h_positions_chain_) fab_.release(h_positions_chain_);
   if (h_seg_recs_) fab_.release(h_seg_recs_);
   if (h_noise_) fab_.release(h_noise_);
@@ -1003,7 +1015,7 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
   std::fprintf(stderr, "nemochonk: dense weights loaded in %.1fs%s\n", stats_.dense_s,
                mtp_loaded_ ? " (incl. MTP layer)" : "");
 
-  // Allocate KV caches, GDP states, and scratch BEFORE MoE experts so auto-sizing sees exact remaining VRAM.
+  // GDP states and scratch, then the KV pool, before the experts: each sizes itself by the VRAM that is left.
   alloc_state_and_scratch();
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 
@@ -1017,6 +1029,12 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
   const size_t w2s_exp = static_cast<size_t>(latent) * (moe_inter_l / 32);
   const size_t per_exp_bytes = w1d_exp + w1s_exp + w2d_exp + w2s_exp;
   const int64_t total_experts = static_cast<int64_t>(n_moe_total) * E;
+  const size_t lazy_idx_bytes =
+      (cap_ > cfg_.dsa_topk) ? (static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)) : 0;
+  const size_t reserve_bytes =
+      static_cast<size_t>(std::max(0.25, reserve_gib_) * 1073741824.0) + lazy_idx_bytes;
+  alloc_kv(loader, static_cast<size_t>(total_experts) * per_exp_bytes + reserve_bytes);
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 
   // Query tighter card free VRAM after dense + KV + scratch allocation.
   size_t min_free_bytes = std::numeric_limits<size_t>::max();
@@ -1024,10 +1042,6 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
     const auto vs = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c))));
     if (vs.ok) min_free_bytes = std::min(min_free_bytes, vs.free);
   }
-  const size_t lazy_idx_bytes =
-      (cap_ > cfg_.dsa_topk) ? (static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)) : 0;
-  const size_t reserve_bytes =
-      static_cast<size_t>(std::max(0.25, reserve_gib_) * 1073741824.0) + lazy_idx_bytes;
   int64_t hot_total = total_experts;
   if (hot_experts_opt_ > 0) {
     hot_total = std::clamp<int64_t>(hot_experts_opt_, 0, total_experts);
@@ -1268,48 +1282,6 @@ void Model::alloc_state_and_scratch() {
       q.memcpy(cm.gdp_ssm_state_ptrs, sst_h.data(), ptr_b);
     }
 
-    // DSA KV caches + indexer K caches (INT8 + per-token FP32 scale OR BF16) + 1 MTP DSA layer
-    if (kv_int8_) {
-      cm.dsa_k_cache_i8.resize(static_cast<size_t>(cfg_.n_attn));
-      cm.dsa_k_scale.resize(static_cast<size_t>(cfg_.n_attn));
-      cm.dsa_v_cache_i8.resize(static_cast<size_t>(cfg_.n_attn));
-      cm.dsa_v_scale.resize(static_cast<size_t>(cfg_.n_attn));
-      cm.dsa_idx_k_cache_i8.resize(static_cast<size_t>(cfg_.n_attn));
-      cm.dsa_idx_k_scale.resize(static_cast<size_t>(cfg_.n_attn));
-      const size_t n_toks = static_cast<size_t>(slots_) * static_cast<size_t>(cap_);
-      for (int i = 0; i < cfg_.n_attn; ++i) {
-        cm.dsa_k_cache_i8[static_cast<size_t>(i)] = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.head_dim));
-        cm.dsa_k_scale[static_cast<size_t>(i)] = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
-        cm.dsa_v_cache_i8[static_cast<size_t>(i)] = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.head_dim));
-        cm.dsa_v_scale[static_cast<size_t>(i)] = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
-        cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.dsa_idx_dim));
-        cm.dsa_idx_k_scale[static_cast<size_t>(i)] = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
-      }
-      if (mtp_loaded_) {
-        cm.mtp_k_cache_i8 = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.head_dim));
-        cm.mtp_k_scale = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
-        cm.mtp_v_cache_i8 = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.head_dim));
-        cm.mtp_v_scale = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
-        cm.mtp_idx_k_cache_i8 = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.dsa_idx_dim));
-        cm.mtp_idx_k_scale = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
-      }
-    } else {
-      cm.dsa_k_cache.resize(static_cast<size_t>(cfg_.n_attn));
-      cm.dsa_v_cache.resize(static_cast<size_t>(cfg_.n_attn));
-      cm.dsa_idx_k_cache.resize(static_cast<size_t>(cfg_.n_attn));
-      const size_t kvb = static_cast<size_t>(slots_) * static_cast<size_t>(cap_) * cfg_.head_dim * sizeof(bf16);
-      const size_t ikb = static_cast<size_t>(slots_) * static_cast<size_t>(cap_) * cfg_.dsa_idx_dim * sizeof(bf16);
-      for (int i = 0; i < cfg_.n_attn; ++i) {
-        cm.dsa_k_cache[static_cast<size_t>(i)] = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
-        cm.dsa_v_cache[static_cast<size_t>(i)] = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
-        cm.dsa_idx_k_cache[static_cast<size_t>(i)] = static_cast<bf16 *>(cm.alloc(fab_, c, ikb));
-      }
-      if (mtp_loaded_) {
-        cm.mtp_k_cache = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
-        cm.mtp_v_cache = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
-        cm.mtp_idx_k_cache = static_cast<bf16 *>(cm.alloc(fab_, c, ikb));
-      }
-    }
     if (mtp_loaded_) {
       cm.last_h_slots = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(slots_) * H * sizeof(bf16)));
       cm.verify_h = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * H * sizeof(bf16)));
@@ -1335,6 +1307,7 @@ void Model::alloc_state_and_scratch() {
     // Scratch buffers
     cm.d_tokens = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * sizeof(int32_t)));
     cm.d_slots = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * sizeof(int32_t)));
+    cm.d_kv_pages = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * sizeof(int32_t)));
     cm.d_positions = static_cast<int64_t *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * sizeof(int64_t)));
     cm.R = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.num_residuals * H * sizeof(bf16)));
     cm.x_attn = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * H * sizeof(bf16)));
@@ -1449,12 +1422,14 @@ void Model::alloc_state_and_scratch() {
   }
   h_tokens_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
   h_slots_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
+  h_kv_pages_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
   h_positions_ = static_cast<int64_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int64_t)));
   h_seg_slots_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
   h_seg_keep_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
   h_gather_rows_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
   h_lm_gather_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
   h_slots_chain_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+  h_kv_pages_chain_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
   h_positions_chain_ = static_cast<int64_t *>(fab_.alloc_host(static_cast<size_t>(8) * kMaxVerifyRows * sizeof(int64_t)));
   h_seg_recs_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * k::kSegRec * sizeof(int32_t)));
   std::memset(h_seg_recs_, 0, static_cast<size_t>(kMaxVerifyRows) * k::kSegRec * sizeof(int32_t));
@@ -1476,6 +1451,82 @@ void Model::alloc_state_and_scratch() {
     snap_cap_ = std::clamp(cap, 0, 512);
     snaps_.resize(static_cast<size_t>(snap_cap_));
   }
+}
+
+// The KV pool, after every other buffer but the experts': by itself it takes what they leave.
+void Model::alloc_kv(const l0::Loader &loader, size_t expert_bytes) {
+  const size_t elem = kv_int8_ ? 1 : sizeof(bf16), scale = kv_int8_ ? sizeof(float) : 0;
+  const size_t key = static_cast<size_t>(cfg_.head_dim) * elem, idx = static_cast<size_t>(cfg_.dsa_idx_dim) * elem;
+  const size_t layers = static_cast<size_t>(cfg_.n_attn) + (mtp_loaded_ ? 1 : 0), row = layers * (2 * key + idx + 3 * scale);
+  const int64_t whole = slots_ * cap_, one = std::min<int64_t>(whole, cap_);
+  int64_t tokens = std::clamp<int64_t>(kv_pool_opt_, one, whole);
+  if (kv_pool_opt_ < 0) {
+    size_t room = std::numeric_limits<size_t>::max();
+    for (int c = 0; c < nc_; ++c)
+      if (const auto vs = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c)))); vs.ok) room = std::min(room, vs.free);
+    room -= std::min(room, expert_bytes);
+    tokens = std::clamp<int64_t>(static_cast<int64_t>(std::min<size_t>(room / row, static_cast<size_t>(whole))), one, whole);
+  }
+  const int64_t pages = (tokens + KvExtents::kPage - 1) / KvExtents::kPage;
+  kv_ = KvExtents(slots_, pages);
+  const size_t rows = static_cast<size_t>(pages * KvExtents::kPage);
+  std::fprintf(stderr, "nemochonk: KV pool of %zu tokens (%.2f GiB per card), at most %lld for one request\n", rows,
+               static_cast<double>(rows * row) / 1073741824.0, static_cast<long long>(cap_));
+  for (int c = 0; c < nc_; ++c) {
+    CardMem &cm = *card_[c];
+    cm.kv_stage = static_cast<uint8_t *>(cm.alloc(fab_, c, kKvStage));
+    const auto buf = [&](size_t row_bytes, bool mtp) {
+      auto *at = static_cast<uint8_t *>(cm.alloc(fab_, c, rows * row_bytes));
+      cm.kv_bufs.push_back({at, row_bytes, mtp});
+      return at;
+    };
+    const auto layer = [&](bool mtp, auto &&i8, auto &&b16) {
+      if (kv_int8_) {
+        int8_t *k = reinterpret_cast<int8_t *>(buf(key, mtp)), *v = reinterpret_cast<int8_t *>(buf(key, mtp)), *x = reinterpret_cast<int8_t *>(buf(idx, mtp));
+        float *ks = reinterpret_cast<float *>(buf(scale, mtp)), *vs = reinterpret_cast<float *>(buf(scale, mtp)), *xs = reinterpret_cast<float *>(buf(scale, mtp));
+        i8(k, ks, v, vs, x, xs);
+      } else {
+        bf16 *k = reinterpret_cast<bf16 *>(buf(key, mtp)), *v = reinterpret_cast<bf16 *>(buf(key, mtp)), *x = reinterpret_cast<bf16 *>(buf(idx, mtp));
+        b16(k, v, x);
+      }
+    };
+    for (int i = 0; i < cfg_.n_attn; ++i)
+      layer(false,
+            [&](int8_t *k, float *ks, int8_t *v, float *vs, int8_t *x, float *xs) {
+              cm.dsa_k_cache_i8.push_back(k), cm.dsa_k_scale.push_back(ks), cm.dsa_v_cache_i8.push_back(v), cm.dsa_v_scale.push_back(vs);
+              cm.dsa_idx_k_cache_i8.push_back(x), cm.dsa_idx_k_scale.push_back(xs);
+            },
+            [&](bf16 *k, bf16 *v, bf16 *x) { cm.dsa_k_cache.push_back(k), cm.dsa_v_cache.push_back(v), cm.dsa_idx_k_cache.push_back(x); });
+    if (mtp_loaded_)
+      layer(true,
+            [&](int8_t *k, float *ks, int8_t *v, float *vs, int8_t *x, float *xs) {
+              cm.mtp_k_cache_i8 = k, cm.mtp_k_scale = ks, cm.mtp_v_cache_i8 = v, cm.mtp_v_scale = vs;
+              cm.mtp_idx_k_cache_i8 = x, cm.mtp_idx_k_scale = xs;
+            },
+            [&](bf16 *k, bf16 *v, bf16 *x) { cm.mtp_k_cache = k, cm.mtp_v_cache = v, cm.mtp_idx_k_cache = x; });
+  }
+}
+
+bool Model::kv_reserve(int slot, int64_t tokens) {
+  const auto moves = kv_.reserve(slot, (std::min(tokens, cap_) + KvExtents::kPage - 1) / KvExtents::kPage);
+  if (!moves) return false;
+  for (const KvExtents::Move &m : *moves)
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(static_cast<size_t>(c));  // in order: after the steps that wrote the rows, before the next one
+      for (const CardMem::KvBuf &b : card_[c]->kv_bufs) {
+        const size_t page = static_cast<size_t>(KvExtents::kPage) * b.row_bytes, bytes = static_cast<size_t>(m.pages) * page;
+        const size_t gap = static_cast<size_t>(std::abs(m.to - m.from)) * page;
+        uint8_t *src = b.at + static_cast<size_t>(m.from) * page, *dst = b.at + static_cast<size_t>(m.to) * page;
+        const bool staged = gap < std::min(bytes, kKvStage);
+        const size_t part = staged ? kKvStage : std::min(bytes, gap);  // parts that do not overlap themselves
+        for (size_t done = 0; done < bytes; done += part) {
+          const size_t n = std::min(part, bytes - done), at = m.to < m.from ? done : bytes - done - n;
+          if (staged) q.memcpy(card_[c]->kv_stage, src + at, n);
+          q.memcpy(dst + at, staged ? card_[c]->kv_stage : src + at, n);
+        }
+      }
+    }
+  return true;
 }
 
 // Each card's wires, once every card's buffers exist: a null peer inbox would fault the device.
@@ -1829,7 +1880,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                          (is_prefill ? rows >= k::kPairSplitMinRows && pos0 + rows >= 8192
                                      : kv_int8_ && rows >= nc_ && decode_grid_len >= 65536);
       const size_t ai = static_cast<size_t>(bs.attn_idx);
-      const size_t slot_tok_off = static_cast<size_t>(prefill_slot) * static_cast<size_t>(cap_);
+      const size_t slot_tok_off = is_prefill ? kv_base(prefill_slot) : 0;
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         auto &cm = *card_[c];
@@ -1848,7 +1899,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                                           cm.dsa_v_cache_i8[ai] + slot_tok_off * cfg_.head_dim,
                                           cm.dsa_v_scale[ai] + slot_tok_off);
           } else {
-            ekv = dsa_kv_write_i8_decode(q, rows, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions, k_src, v_src, dsa_stride,
+            ekv = dsa_kv_write_i8_decode(q, rows, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions, k_src, v_src, dsa_stride,
                                          cm.dsa_k_cache_i8[ai], cm.dsa_k_scale[ai], cm.dsa_v_cache_i8[ai], cm.dsa_v_scale[ai]);
           }
         } else {
@@ -1857,7 +1908,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
             bf16 *vc = cm.dsa_v_cache[ai] + slot_tok_off * cfg_.head_dim;
             ekv = dsa_kv_write_prefill(q, rows, cfg_.head_dim, pos0, k_src, v_src, dsa_stride, kc, vc);
           } else {
-            ekv = dsa_kv_write_decode(q, rows, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+            ekv = dsa_kv_write_decode(q, rows, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions,
                                       k_src, v_src, dsa_stride, cm.dsa_k_cache[ai], cm.dsa_v_cache[ai]);
           }
         }
@@ -1920,10 +1971,10 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
           } else {
             sycl::event ei3;
             if (kv_int8_) {
-              ei3 = dsa_idx_k_write_i8_decode(q, rows, cfg_.dsa_idx_dim, cap_, cm.d_slots, cm.d_positions,
+              ei3 = dsa_idx_k_write_i8_decode(q, rows, cfg_.dsa_idx_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions,
                                               cm.idx_k_bf16, cm.dsa_idx_k_cache_i8[ai], cm.dsa_idx_k_scale[ai]);
             } else {
-              ei3 = dsa_idx_k_write_decode(q, rows, cfg_.dsa_idx_dim, cap_, cm.d_slots, cm.d_positions,
+              ei3 = dsa_idx_k_write_decode(q, rows, cfg_.dsa_idx_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions,
                                            cm.idx_k_bf16, cm.dsa_idx_k_cache[ai]);
             }
             if (c == 0) prof_rec(kProfDsaPrep, ei3);
@@ -1936,14 +1987,14 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
               if (kv_int8_) {
                 const auto [lo, hi] = share ? k::pair_split_owner_rows(cm.split, c, rows) : k::RowRange{0, rows};
                 ei7 = dsa_indexer_topk_i8_decode(q, hi - lo, cfg_.dsa_idx_heads, cfg_.dsa_idx_dim, cfg_.dsa_topk,
-                                                 cap_, decode_grid_len, cm.d_slots + lo, cm.d_positions + lo,
+                                                 KvExtents::kPage, decode_grid_len, cm.d_kv_pages + lo, cm.d_positions + lo,
                                                  cm.idx_q_f32 + lo * cfg_.dsa_idx_heads * cfg_.dsa_idx_dim,
                                                  cm.idx_w_f32 + lo * 16, 16,
                                                  cm.dsa_idx_k_cache_i8[ai], cm.dsa_idx_k_scale[ai],
                                                  cm.idx_scores, cm.idx_topk + lo * cfg_.dsa_topk, cm.idx_work);
               } else {
                 ei7 = dsa_indexer_topk_decode(q, rows, cfg_.dsa_idx_heads, cfg_.dsa_idx_dim, cfg_.dsa_topk,
-                                              cap_, decode_grid_len, cm.d_slots, cm.d_positions,
+                                              KvExtents::kPage, decode_grid_len, cm.d_kv_pages, cm.d_positions,
                                               cm.idx_q_f32, cm.idx_w_f32, 16,
                                               cm.dsa_idx_k_cache[ai], cm.idx_scores, cm.idx_topk, cm.idx_work);
               }
@@ -1972,7 +2023,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
                                     cm.dsa_v_cache_i8[ai] + slot_tok_off * cfg_.head_dim,
                                     cm.dsa_v_scale[ai] + slot_tok_off, topk_ptr, cfg_.dsa_topk, cm.gdp_o, &cm.attn_rows);
           } else {
-            ea = dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+            ea = dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions,
                                    cm.qkv_f32, dsa_stride, cm.dsa_k_cache_i8[ai], cm.dsa_k_scale[ai],
                                    cm.dsa_v_cache_i8[ai], cm.dsa_v_scale[ai], topk_ptr, cfg_.dsa_topk, cm.gdp_o, cm.mqa_work);
           }
@@ -1982,7 +2033,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
             bf16 *vc = cm.dsa_v_cache[ai] + slot_tok_off * cfg_.head_dim;
             ea = dsa_mqa_prefill(q, rows, local_q_heads, cfg_.head_dim, pos0, cm.qkv_f32, dsa_stride, kc, vc, topk_ptr, cfg_.dsa_topk, cm.gdp_o);
           } else {
-            ea = dsa_mqa_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+            ea = dsa_mqa_decode(q, rows, local_q_heads, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions,
                                 cm.qkv_f32, dsa_stride, cm.dsa_k_cache[ai], cm.dsa_v_cache[ai], topk_ptr, cfg_.dsa_topk, cm.gdp_o);
           }
         }
@@ -2126,7 +2177,7 @@ void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *
   const int local_q_dim = (cfg_.q_heads / nc_) * cfg_.head_dim;
   const int kv_dim = cfg_.kv_heads * cfg_.head_dim;
   const int dsa_stride = local_q_dim + 2 * kv_dim + cfg_.dsa_idx_dim;
-  const size_t slot_tok_off = static_cast<size_t>(slot) * static_cast<size_t>(cap_);
+  const size_t slot_tok_off = kv_base(slot);
 
   const int mp = mtp_prefill_tok_parity_;
   mtp_prefill_tok_parity_ ^= 1;
@@ -2202,18 +2253,18 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     const float *v_src = cm.qkv_f32 + local_q_dim + kv_dim;
     const float *ik_src = cm.qkv_f32 + local_q_dim + 2 * kv_dim;
     if (kv_int8_) {
-      dsa_kv_write_i8_decode(q, rows, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions, k_src, v_src, dsa_stride,
+      dsa_kv_write_i8_decode(q, rows, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions, k_src, v_src, dsa_stride,
                              cm.mtp_k_cache_i8, cm.mtp_k_scale, cm.mtp_v_cache_i8, cm.mtp_v_scale);
       layernorm_f32_to_bf16(q, rows, cfg_.dsa_idx_dim, ik_src, dsa_stride, mw.idx_k_norm_w, mw.idx_k_norm_b,
                             static_cast<float>(cfg_.dsa_norm_eps), cm.idx_k_bf16);
-      dsa_idx_k_write_i8_decode(q, rows, cfg_.dsa_idx_dim, cap_, cm.d_slots, cm.d_positions, cm.idx_k_bf16,
+      dsa_idx_k_write_i8_decode(q, rows, cfg_.dsa_idx_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions, cm.idx_k_bf16,
                                 cm.mtp_idx_k_cache_i8, cm.mtp_idx_k_scale);
     } else {
-      dsa_kv_write_decode(q, rows, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions, k_src, v_src, dsa_stride,
+      dsa_kv_write_decode(q, rows, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions, k_src, v_src, dsa_stride,
                           cm.mtp_k_cache, cm.mtp_v_cache);
       layernorm_f32_to_bf16(q, rows, cfg_.dsa_idx_dim, ik_src, dsa_stride, mw.idx_k_norm_w, mw.idx_k_norm_b,
                             static_cast<float>(cfg_.dsa_norm_eps), cm.idx_k_bf16);
-      dsa_idx_k_write_decode(q, rows, cfg_.dsa_idx_dim, cap_, cm.d_slots, cm.d_positions, cm.idx_k_bf16,
+      dsa_idx_k_write_decode(q, rows, cfg_.dsa_idx_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions, cm.idx_k_bf16,
                              cm.mtp_idx_k_cache);
     }
     if (kv_only) continue;
@@ -2226,13 +2277,13 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
       if (kv_int8_) {
         const auto [lo, hi] = share ? k::pair_split_owner_rows(cm.split, c, rows) : k::RowRange{0, rows};
         dsa_indexer_topk_i8_decode(q, hi - lo, cfg_.dsa_idx_heads, cfg_.dsa_idx_dim, cfg_.dsa_topk,
-                                   cap_, decode_grid_len, cm.d_slots + lo, cm.d_positions + lo,
+                                   KvExtents::kPage, decode_grid_len, cm.d_kv_pages + lo, cm.d_positions + lo,
                                    cm.idx_q_f32 + lo * cfg_.dsa_idx_heads * cfg_.dsa_idx_dim,
                                    cm.idx_w_f32 + lo * 16, 16,
                                    cm.mtp_idx_k_cache_i8, cm.mtp_idx_k_scale, cm.idx_scores, cm.idx_topk + lo * cfg_.dsa_topk, cm.idx_work);
       } else {
         dsa_indexer_topk_decode(q, rows, cfg_.dsa_idx_heads, cfg_.dsa_idx_dim, cfg_.dsa_topk,
-                                cap_, decode_grid_len, cm.d_slots, cm.d_positions,
+                                KvExtents::kPage, decode_grid_len, cm.d_kv_pages, cm.d_positions,
                                 cm.idx_q_f32, cm.idx_w_f32, 16, cm.mtp_idx_k_cache, cm.idx_scores, cm.idx_topk, cm.idx_work);
       }
     }
@@ -2245,12 +2296,12 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     const auto &mw = cm.mtp;
     const int32_t *topk_ptr = decode_grid_len > 0 ? cm.idx_topk : nullptr;
     if (kv_int8_) {
-      const auto ea = dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+      const auto ea = dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions,
                         cm.qkv_f32, dsa_stride, cm.mtp_k_cache_i8, cm.mtp_k_scale,
                         cm.mtp_v_cache_i8, cm.mtp_v_scale, topk_ptr, cfg_.dsa_topk, cm.gdp_o, cm.mqa_work);
       if (c == 0) prof_rec(kProfMtpAttn, ea);
     } else {
-      dsa_mqa_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+      dsa_mqa_decode(q, rows, local_q_heads, cfg_.head_dim, KvExtents::kPage, cm.d_kv_pages, cm.d_positions,
                      cm.qkv_f32, dsa_stride, cm.mtp_k_cache, cm.mtp_v_cache, topk_ptr, cfg_.dsa_topk, cm.gdp_o);
     }
     gemm_card(c, rows, cm.gdp_o, mw.dsa_wo, cm.part_hidden);
@@ -2320,7 +2371,7 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot");
   if (n <= 0 || n > chunk_) throw std::invalid_argument("nemochonk: prefill n out of range");
   const int64_t pos0 = pos_[static_cast<size_t>(slot)];
-  if (pos0 + n > cap_) throw std::runtime_error("nemochonk: context capacity exceeded");
+  if (pos0 + n > kv_held_tokens(slot)) throw std::runtime_error("nemochonk: a prompt call past the slot's KV");
 
   const auto t0 = Clock::now();
   if (mtp_loaded_ && mtp_needs_prev_[static_cast<size_t>(slot)]) {
@@ -2399,8 +2450,9 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
     if (s < 0 || s >= slots_) throw std::out_of_range("nemochonk: bad slot in step");
     h_tokens_[b] = tokens[b];
     h_slots_[b] = s;
+    h_kv_pages_[b] = kv_page(s);
     h_positions_[b] = pos_[static_cast<size_t>(s)];
-    if (h_positions_[b] >= cap_) throw std::runtime_error("nemochonk: context capacity exceeded");
+    if (h_positions_[b] >= kv_held_tokens(s)) throw std::runtime_error("nemochonk: a step past the slot's KV");
     max_len = std::max(max_len, h_positions_[b] + 1);
   }
   int sparse_bucket = 0;
@@ -2436,6 +2488,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
           auto &q = fab_.compute(static_cast<size_t>(c));
           q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(batch) * sizeof(int32_t));
           q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(batch) * sizeof(int32_t));
+          q.memcpy(card_[c]->d_kv_pages, h_kv_pages_, static_cast<size_t>(batch) * sizeof(int32_t));
           q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(batch) * sizeof(int64_t));
           k::embed_gather(q, embed_host_, card_[c]->d_tokens, batch, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
         }
@@ -2472,6 +2525,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(batch) * sizeof(int32_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(batch) * sizeof(int32_t)));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_kv_pages, h_kv_pages_, static_cast<size_t>(batch) * sizeof(int32_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(batch) * sizeof(int64_t)));
     auto ee = k::embed_gather(q, embed_host_, card_[c]->d_tokens, batch, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
     if (c == 0) prof_rec(kProfEmbed, ee);
@@ -2548,6 +2602,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
   // Pass 1: (last_h_slots[slot], first) at MTP KV pos = p_last (distinct chain slot per depth avoids H2D overwrite race)
   h_tokens_[0] = first;
   h_slots_[0] = slot;
+  h_kv_pages_[0] = kv_page(slot);
   h_positions_chain_[0] = p_last;
   for (int d = 1; d < max_d; ++d) h_positions_chain_[d] = p_last + d;
   const bf16 *h_ptrs[kMaxCards];
@@ -2556,6 +2611,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     q.memcpy(card_[c]->d_tokens, h_tokens_, sizeof(int32_t));
     q.memcpy(card_[c]->d_slots, h_slots_, sizeof(int32_t));
+    q.memcpy(card_[c]->d_kv_pages, h_kv_pages_, sizeof(int32_t));
     q.memcpy(card_[c]->d_positions, h_positions_chain_, sizeof(int64_t));
     if (use_noise) q.memcpy(card_[c]->d_noise, h_noise_, static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec));
     h_ptrs[c] = card_[c]->last_h_slots + static_cast<size_t>(slot) * H;
@@ -2609,7 +2665,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
     const int slot = segs[static_cast<size_t>(s)].slot;
     if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot in verify_batch");
     const int64_t p0 = pos_[static_cast<size_t>(slot)];
-    if (p0 + seg_rows > cap_) throw std::runtime_error("nemochonk: context capacity exceeded in verify_batch");
+    if (p0 + seg_rows > kv_held_tokens(slot)) throw std::runtime_error("nemochonk: a verify past the slot's KV");
     verify_slots_[static_cast<size_t>(s)] = slot;
     verify_pos0_[static_cast<size_t>(s)] = p0;
     h_seg_slots_[s] = slot;
@@ -2617,6 +2673,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
       const int row = s * seg_rows + j;
       h_tokens_[row] = segs[static_cast<size_t>(s)].tokens[j];
       h_slots_[row] = slot;
+      h_kv_pages_[row] = kv_page(slot);
       h_positions_[row] = p0 + j;
     }
     max_len = std::max(max_len, p0 + seg_rows);
@@ -2656,6 +2713,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
           auto &q = fab_.compute(static_cast<size_t>(c));
           q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(total_rows) * sizeof(int32_t));
           q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t));
+          q.memcpy(card_[c]->d_kv_pages, h_kv_pages_, static_cast<size_t>(total_rows) * sizeof(int32_t));
           q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t));
           q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t));
           k::embed_gather(q, embed_host_, card_[c]->d_tokens, total_rows, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
@@ -2692,6 +2750,7 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(total_rows) * sizeof(int32_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t)));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_kv_pages, h_kv_pages_, static_cast<size_t>(total_rows) * sizeof(int32_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t)));
     h_meta_evs_.push_back(q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t)));
     k::embed_gather(q, embed_host_, card_[c]->d_tokens, total_rows, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
@@ -2726,6 +2785,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     h_seg_slots_[s] = slot;
     h_seg_keep_[s] = keep;
     h_slots_chain_[s] = slot;
+    h_kv_pages_chain_[s] = kv_page(slot);
     h_seg_recs_[static_cast<size_t>(s) * k::kSegRec + k::kSegSlot] = slot;
     pos_[static_cast<size_t>(slot)] = p0 + keep;
 
@@ -2733,6 +2793,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
       h_gather_rows_[total_kept] = s * verify_seg_rows_ + j;
       h_tokens_[total_kept] = acc[static_cast<size_t>(s)].next[j];
       h_slots_[total_kept] = slot;
+      h_kv_pages_[total_kept] = kv_page(slot);
       h_positions_[total_kept] = p0 + j;
       ++total_kept;
     }
@@ -2782,6 +2843,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
       gather_rows_bf16(q, total_kept, H, cm.verify_h, cm.d_gather_rows, cm.mtp_h_in);
       q.memcpy(cm.d_tokens, h_tokens_, static_cast<size_t>(total_kept) * sizeof(int32_t));
       q.memcpy(cm.d_slots, h_slots_, static_cast<size_t>(total_kept) * sizeof(int32_t));
+      q.memcpy(cm.d_kv_pages, h_kv_pages_, static_cast<size_t>(total_kept) * sizeof(int32_t));
       q.memcpy(cm.d_positions, h_positions_, static_cast<size_t>(total_kept) * sizeof(int64_t));
       if (max_depth > 0 && total_kept != n_segs) {
         q.memcpy(cm.d_gather_rows, h_lm_gather_, static_cast<size_t>(n_segs) * sizeof(int32_t));
@@ -2801,6 +2863,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         q.memcpy(card_[c]->d_slots, h_slots_chain_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+        q.memcpy(card_[c]->d_kv_pages, h_kv_pages_chain_, static_cast<size_t>(n_segs) * sizeof(int32_t));
         q.memcpy(card_[c]->d_positions, h_positions_chain_ + static_cast<size_t>(d) * kMaxVerifyRows,
                  static_cast<size_t>(n_segs) * sizeof(int64_t));
         h_ptrs[c] = card_[c]->mtp_h_chain[cur_buf];
@@ -2992,53 +3055,11 @@ void Model::snap_fork(int dst, int src, int id) {
 
   const size_t n_toks = static_cast<size_t>(snaps_[static_cast<size_t>(id)].pos);
   const size_t m_toks = n_toks > 1 ? (n_toks - 1) : 0;
-  const size_t dst_off = static_cast<size_t>(dst) * static_cast<size_t>(cap_);
-  const size_t src_off = static_cast<size_t>(src) * static_cast<size_t>(cap_);
-  const size_t hd = static_cast<size_t>(cfg_.head_dim);
-  const size_t idxd = static_cast<size_t>(cfg_.dsa_idx_dim);
-
-  for (int c = 0; c < nc_; ++c) {
-    auto &q = fab_.compute(static_cast<size_t>(c));
-    auto &cm = *card_[c];
-    if (kv_int8_) {
-      for (int i = 0; i < cfg_.n_attn; ++i) {
-        q.memcpy(cm.dsa_k_cache_i8[static_cast<size_t>(i)] + dst_off * hd,
-                 cm.dsa_k_cache_i8[static_cast<size_t>(i)] + src_off * hd, n_toks * hd);
-        q.memcpy(cm.dsa_k_scale[static_cast<size_t>(i)] + dst_off,
-                 cm.dsa_k_scale[static_cast<size_t>(i)] + src_off, n_toks * sizeof(float));
-        q.memcpy(cm.dsa_v_cache_i8[static_cast<size_t>(i)] + dst_off * hd,
-                 cm.dsa_v_cache_i8[static_cast<size_t>(i)] + src_off * hd, n_toks * hd);
-        q.memcpy(cm.dsa_v_scale[static_cast<size_t>(i)] + dst_off,
-                 cm.dsa_v_scale[static_cast<size_t>(i)] + src_off, n_toks * sizeof(float));
-        q.memcpy(cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] + dst_off * idxd,
-                 cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] + src_off * idxd, n_toks * idxd);
-        q.memcpy(cm.dsa_idx_k_scale[static_cast<size_t>(i)] + dst_off,
-                 cm.dsa_idx_k_scale[static_cast<size_t>(i)] + src_off, n_toks * sizeof(float));
-      }
-      if (mtp_loaded_ && m_toks > 0) {
-        q.memcpy(cm.mtp_k_cache_i8 + dst_off * hd, cm.mtp_k_cache_i8 + src_off * hd, m_toks * hd);
-        q.memcpy(cm.mtp_k_scale + dst_off, cm.mtp_k_scale + src_off, m_toks * sizeof(float));
-        q.memcpy(cm.mtp_v_cache_i8 + dst_off * hd, cm.mtp_v_cache_i8 + src_off * hd, m_toks * hd);
-        q.memcpy(cm.mtp_v_scale + dst_off, cm.mtp_v_scale + src_off, m_toks * sizeof(float));
-        q.memcpy(cm.mtp_idx_k_cache_i8 + dst_off * idxd, cm.mtp_idx_k_cache_i8 + src_off * idxd, m_toks * idxd);
-        q.memcpy(cm.mtp_idx_k_scale + dst_off, cm.mtp_idx_k_scale + src_off, m_toks * sizeof(float));
-      }
-    } else {
-      for (int i = 0; i < cfg_.n_attn; ++i) {
-        q.memcpy(cm.dsa_k_cache[static_cast<size_t>(i)] + dst_off * hd,
-                 cm.dsa_k_cache[static_cast<size_t>(i)] + src_off * hd, n_toks * hd * sizeof(bf16));
-        q.memcpy(cm.dsa_v_cache[static_cast<size_t>(i)] + dst_off * hd,
-                 cm.dsa_v_cache[static_cast<size_t>(i)] + src_off * hd, n_toks * hd * sizeof(bf16));
-        q.memcpy(cm.dsa_idx_k_cache[static_cast<size_t>(i)] + dst_off * idxd,
-                 cm.dsa_idx_k_cache[static_cast<size_t>(i)] + src_off * idxd, n_toks * idxd * sizeof(bf16));
-      }
-      if (mtp_loaded_ && m_toks > 0) {
-        q.memcpy(cm.mtp_k_cache + dst_off * hd, cm.mtp_k_cache + src_off * hd, m_toks * hd * sizeof(bf16));
-        q.memcpy(cm.mtp_v_cache + dst_off * hd, cm.mtp_v_cache + src_off * hd, m_toks * hd * sizeof(bf16));
-        q.memcpy(cm.mtp_idx_k_cache + dst_off * idxd, cm.mtp_idx_k_cache + src_off * idxd, m_toks * idxd * sizeof(bf16));
-      }
-    }
-  }
+  if (kv_held_tokens(dst) < static_cast<int64_t>(n_toks)) throw std::logic_error("nemochonk: snap_fork without the KV of its rows");
+  for (int c = 0; c < nc_; ++c)
+    for (const CardMem::KvBuf &b : card_[c]->kv_bufs)
+      if (const size_t rows = b.mtp ? m_toks : n_toks)
+        fab_.compute(static_cast<size_t>(c)).memcpy(b.at + kv_base(dst) * b.row_bytes, b.at + kv_base(src) * b.row_bytes, rows * b.row_bytes);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 }
 
@@ -3049,7 +3070,7 @@ void Model::snap_free(int id) {
 }
 
 bool Model::snap_live(int slot) const {
-  return slot >= 0 && slot < slots_ && pos_[static_cast<size_t>(slot)] > 0;
+  return slot >= 0 && slot < slots_ && pos_[static_cast<size_t>(slot)] > 0 && kv_held_tokens(slot) >= pos_[static_cast<size_t>(slot)];
 }
 
 void Model::resume(int slot) {

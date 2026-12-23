@@ -73,6 +73,7 @@ class NemoChonkBackend final : public serve::Backend {
     if (o.draft_head == "int4") mo.draft_head = DraftHead::int4;
     if (o.draft_head == "int8") mo.draft_head = DraftHead::int8;
     mo.kv_int8 = (o.kv != "bf16");
+    mo.kv_pool_tokens = o.kv_pool_tokens;
     mo.wire_bf16 = (o.wire != "fp32");
     mo.graphs = o.graphs;
     mo.mtp = (o.drafter != 0);
