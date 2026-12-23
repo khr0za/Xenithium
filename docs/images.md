@@ -32,8 +32,14 @@ change it.
   and the height of the picture."
 - One argument `coordinate`, an array `[x, y]`, is the form that the Qwen models write by themselves. With two arguments
   `x` and `y`, Qwen4 wrote both numbers into `x` in 15 of 80 answers.
-- Use `temperature: 0`. In a long chat with a long system text, Qwen4 mixes the two scales (x from 0 to 1000, y in pixels).
-  Transformers with the original weights does the same: it gives the wrong first digit of y 23% there.
+- Keep the system text short, and let it fit the task. On 98 marked targets Qwen4 hit 94 with one sentence of system text, and
+  87 with 8,000 characters of rules for an agent. A system text that asks for another task than the user cost 10 more.
+- Let the tool ask for the control's name before the coordinate (`name` required, and first in the schema). Name the corners in
+  the rule: "[0, 0] is the top left corner of the picture, [1000, 1000] the bottom right corner". Together: 6 more hits of 98.
+- A larger picture or a better JPEG quality (75 or 92) gave no clear gain. The standard error of these counts is about 4.
+- Use `temperature: 0`. The same request then gives the same click again, so say in the tool's answer where a wrong click went.
+- What stays wrong is mostly one of the two scales mixed in (x from 0 to 1000, y in pixels). Transformers with the original
+  weights makes such errors too.
 
 `tools/vision_check/coords.py` measures this for any model. `tools/vision_check/loop.py` plays a page of 40 steps with a new
 screenshot in each step, and `--cases` checks single requests.
