@@ -502,6 +502,7 @@ class MistralV15Chat final : public text::ChatFormat {
     return true;
   }
   bool thinking(const Value *) const override { return false; }  // model emits explicit [THINK] ... [/THINK]
+  bool opens_thinking() const override { return true; }
   std::unique_ptr<text::OutputParser> parser(bool, bool tools) const override {
     return std::make_unique<MistralV15OutputParser>(tools, nullptr, false);
   }
@@ -594,6 +595,7 @@ class JinjaChat final : public text::ChatFormat {
   bool thinking_with_effort(const Value *v, const Value *effort) const override { return base_->thinking_with_effort(v, effort); }
   bool effort_off_disables_thinking() const override { return base_->effort_off_disables_thinking(); }
   bool thinking_of(const Value *v, const Value *kwargs, const Value *effort) const override { return base_->thinking_of(v, kwargs, effort); }
+  bool opens_thinking() const override { return base_->opens_thinking(); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
