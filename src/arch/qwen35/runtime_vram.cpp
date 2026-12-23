@@ -41,7 +41,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
 
 ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs) {
   const bool eight_rows = cfg.llama() || cfg.flint;
-  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed());  // the options the load runs with
+  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed(), cfg.w_dense);  // the options the load runs with
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const GdnSet gdn = GdnSet::layout(cfg, cards);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);

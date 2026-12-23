@@ -36,20 +36,25 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
         return m;
       };
       kernels::GdnWeights w;
-      w.qkvz4 = w4("in_proj_qkv");
-      w.out4 = w4("out_proj");
-      w.qkvz.n = w.qkvz4.n;  // strides for the core / state layouts
-      w.qkvz.k = w.qkvz4.k;
-      w.out.n = w.out4.n;
-      w.out.k = w.out4.k;
+      if (cfg.w_dense) {
+        w.qkvz = dense.at(c, cfg.packed_name(L + "in_proj_qkv")).dense();
+        w.out = dense.at(c, cfg.packed_name(L + "out_proj")).dense();
+      } else {
+        w.qkvz4 = w4("in_proj_qkv");
+        w.out4 = w4("out_proj");
+        w.qkvz.n = w.qkvz4.n;  // strides for the core / state layouts
+        w.qkvz.k = w.qkvz4.k;
+        w.out.n = w.out4.n;
+        w.out.k = w.out4.k;
+      }
       w.a = raw("in_proj_a.weight");
       w.b = raw("in_proj_b.weight");
       w.conv = raw("conv1d.weight");
       w.a_log = raw("A_log");
       w.dt_bias = raw("dt_bias");
       w.norm = raw("norm.weight");
-      if (w.qkvz4.n != s.qkvz_n() || w.qkvz4.k != s.hidden || dense.at(c, L + "in_proj_a.weight").rows != s.vh() ||
-          dense.at(c, L + "in_proj_b.weight").rows != s.vh() || w.out4.n != s.hidden || w.out4.k != s.val_w() ||
+      if (w.qkvz.n != s.qkvz_n() || w.qkvz.k != s.hidden || dense.at(c, L + "in_proj_a.weight").rows != s.vh() ||
+          dense.at(c, L + "in_proj_b.weight").rows != s.vh() || w.out.n != s.hidden || w.out.k != s.val_w() ||
           dense.at(c, L + "conv1d.weight").rows != s.conv_ch())
         throw std::runtime_error("qwen35 gdn: unexpected shapes for layer " + std::to_string(l) + " (qkv needs z appended; a, b raw)");
       g.w[c][l] = w;
