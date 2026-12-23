@@ -15,7 +15,7 @@ namespace {
 
 // Rows [m0, m0 + R) of output tiles [t0, t0 + NT) (GLU: gate tiles t0.., then the up tiles of the same columns) to the caller.
 template <bool GLU, int R, int NT>
-inline void store_rows(const Job &J, const float *tab, bf16 *hout, int out_tiles, int m0, int t0, const esimd::simd<float, R * kW> (&acc)[NT]) SYCL_ESIMD_FUNCTION {
+inline void store_rows(const Job &J, const float *tab, bf16 *hout, int out_tiles, int m0, int t0, esimd::simd<float, R * kW> (&acc)[NT]) SYCL_ESIMD_FUNCTION {
   constexpr int kOut = GLU ? NT / 2 : NT;
 #pragma unroll
   for (int r = 0; r < R; ++r) {
@@ -147,7 +147,7 @@ sycl::event launch_a8(sycl::queue &q, const Job &job, const PfA8 &a8, const floa
           const int mt = tile(tt);
           if (mt < 0) continue;
           const esimd::simd<bf16, kOps * kW> s16 = esimd::block_load<bf16, kOps * kW>(J.scale + code_at(J, g, mt, 0) / kI8G32);
-          const esimd::simd<float, kOps * kW> s = s16;
+          esimd::simd<float, kOps * kW> s = s16;
           esimd::simd<float, kW> off(0.f);
 #pragma unroll
           for (int i = 0; i < kOps; ++i) off += s.template select<kW, 1>(i * kW);
