@@ -160,12 +160,15 @@ If the request waited (see below), the headers were sent before a slot was known
 **While the request waits** for longer than about one second, the stream starts with SSE comments, one each second and each time that something changes. OpenAI's clients ignore them.
 
 ```
-: status {"state": "loading", "model": "qwen4-35b:fp8-bf16", "stage": "loading", "percent": 42, "left_s": 16}
+: status {"state": "loading", "model": "qwen4-35b:fp8-bf16", "stage": "waiting", "percent": 0, "left_s": null, "detail": "no slot is free for ... slot 0: external (a test holds slot0.lock: PID ...)"}
+
+: status {"state": "loading", "model": "qwen4-35b:fp8-bf16", "stage": "loading", "percent": 42, "left_s": 16, "detail": null}
 
 : status {"state": "queued", "model": "qwen4-35b:fp8-bf16", "place": 2, "of": 3}
 
 ```
 
+If another program uses the cards, the chat request waits (`stage` `waiting`, the cause in `detail`) and starts when a slot is free. After 20 minutes it gets the error `slots_busy` or `gpus_locked`. `POST /manager/load` gets that error at once.
 `place` 1 is next. Then the HTTP status 200 is already sent, so a later error comes as `data: {"error": {"type", "message"}}` and the stream ends without `[DONE]`.
 While the engine reads a long prompt, a comment `: keep-alive` comes every 5 seconds. The first token of a very long prompt can take minutes, so use a stream and no short time limit. A request that is not streamed only waits. Its place is in `queue` in `/manager/state`.
 

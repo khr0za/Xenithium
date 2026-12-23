@@ -1,4 +1,5 @@
-# PREPARED, NOT INSTALLED. Needs the owner's approval. One command installs and starts it:
+# Approved by the owner. Installed 2026-12-23 by core4/cbf469be for core4/1d4da84a. Do not replace or restart: ask core4/1d4da84a.
+# One command installs and starts it:
 #   sudo install -m 644 /home/agents/asrock-llm/serve/asrock-llm.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now asrock-llm
 # It runs in its own slice, inference.slice. It changes no existing slice.
 [Unit]
@@ -17,10 +18,11 @@ DeviceAllow=char-drm rw
 MemoryMax=400G
 OOMScoreAdjust=500
 ExecStartPre=/home/agents/asrock-llm/serve/stop_dp4.sh /home/agents/asrock-llm/serve/run-manager
+ExecStartPre=/bin/rm -f /home/agents/asrock-llm/serve/run-manager/live_models.json /home/agents/asrock-llm/serve/run-manager/reserved.json
 ExecStart=/home/agents/asrock-llm/serve/start_manager.sh
 KillMode=mixed
 TimeoutStopSec=120
-Restart=on-failure
+Restart=always
 RestartSec=10
 
 [Install]

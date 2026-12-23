@@ -67,6 +67,7 @@ class Ticket:
         self.model, self.session, self.user, self.tokens = model, session, user, tokens
         self.joined = time.monotonic()
         self.replica, self.tried, self.turn = None, set(), None
+        self.blocked = None  # Why no slot can take it now, if another program has the cards.
 
 
 def render_nodes():
@@ -179,7 +180,15 @@ class Manager:
                     if self.whole(t.model):
                         raise Refused(409, "model_not_loaded", f"{t.model} uses all cards and loads only on request: "
                                                                f'POST /manager/load {{"model": "{t.model}"}}')
-                    self.place(t.model)
+                    try:
+                        self.place(t.model)
+                        t.blocked = None
+                    except Refused as e:
+                        # Another program gives the cards back at some time, so the request waits. Other causes are errors at once.
+                        outside = e.kind == "gpus_locked" or (e.kind == "slots_busy" and any(s in self.foreign() or self.tested(s) for s in ALL))
+                        if not outside or time.monotonic() - t.joined > self.load_timeout:
+                            raise
+                        t.blocked = str(e)
             first = self.waiting(t.model)[0] is t
             pick = self.pick(t, ready) if ready and first else None
             no_room = ready and first and not pick and all(r.state == "ready" for r in mine)
@@ -267,8 +276,8 @@ class Manager:
             line = self.waiting(t.model)
             if any(r.model == t.model and r.state == "ready" for r in self.replicas):
                 return {"state": "queued", "model": t.model, "place": line.index(t) + 1, "of": len(line)}
-            p = self.progress(t.model) or {"stage": "waiting", "percent": 0, "left_s": None}
-            return {"state": "loading", "model": t.model, **{k: p[k] for k in ("stage", "percent", "left_s")}}
+            p = self.progress(t.model) or {"stage": "waiting", "percent": 0, "left_s": None, "detail": t.blocked}
+            return {"state": "loading", "model": t.model, **{k: p[k] for k in ("stage", "percent", "left_s", "detail")}}
 
     def check_available(self, model):
         if "unavailable" in self.specs[model]:

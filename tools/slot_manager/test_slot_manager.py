@@ -91,10 +91,7 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual((status, data["auth"]), (200, None))  # The key does not reach the backend.
 
     def test_early_errors_reach_a_client_that_still_sends(self):
-        body = json.dumps({"model": "a", "messages": [{"role": "user", "content": "x" * 200_000}]}).encode()
-        gpu = open(self.m.gpu_lock_path, "w")
-        self.addCleanup(gpu.close)
-        fcntl.flock(gpu, fcntl.LOCK_EX)
+        body = json.dumps({"model": "soon", "messages": [{"role": "user", "content": "x" * 200_000}]}).encode()
         chat = "/v1/chat/completions"
         for want, path, key, length in ((401, chat, None, len(body)), (401, chat, "wrong", len(body)), (404, "/v1/nothing", KEY, len(body)),
                                         (413, chat, KEY, 1 << 40), (503, chat, KEY, len(body))):
@@ -411,10 +408,14 @@ class SlotManagerTest(unittest.TestCase):
     def test_gpu_lock(self):
         with open(self.m.gpu_lock_path, "w") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
-            for status, data in (self.chat("a"), self.call("POST", "/manager/load", {"model": "big"})):
-                self.assertEqual((status, data["error"]["type"]), (503, "gpus_locked"))
+            status, data = self.call("POST", "/manager/load", {"model": "big"})
+            self.assertEqual((status, data["error"]["type"]), (503, "gpus_locked"))
+            t, out = self.hold("a", 0)  # A chat waits for the end of the benchmark, and says why.
+            self.until(lambda: self.m.waiting("a") and self.m.waiting("a")[0].blocked)
+            self.assertIn("a benchmark or a test holds", self.m.wait_status(self.m.waiting("a")[0])["detail"])
             fcntl.flock(other, fcntl.LOCK_UN)
-            self.assertEqual(self.chat("a")[0], 200)
+            t.join(8)
+            self.assertEqual(out[0][0], 200)
             self.assertEqual(self.chat("b")[0], 200)
             with self.assertRaises(BlockingIOError):  # A benchmark waits while a model is loaded.
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -522,7 +523,7 @@ class SlotManagerTest(unittest.TestCase):
         self.call("POST", "/manager/unload", {"model": "b"})
         self.call("POST", "/manager/unload", {"model": "c"})
         self.until(lambda: self.slots() == ["external"] * 4)
-        self.assertEqual(self.chat("a")[1]["error"]["type"], "gpus_locked")
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "a"})[1]["error"]["type"], "gpus_locked")
 
     def test_shared_slots_are_the_last_choice(self):
         self.tearDown()
