@@ -119,6 +119,7 @@ double write_i8g32_experts(const q::ArShape &s, const std::vector<uint16_t> &gu,
   std::vector<double> err2(E, 0.0), ref2(E, 0.0);
   pfor(s.experts, threads, [&](int ei) {
     const size_t e = static_cast<size_t>(ei);
+    double e2 = 0, r2 = 0;  // (err2 and ref2 share cache lines between the threads)
     for (size_t p = 0; p < 3; ++p) {
       const uint16_t *w = p < 2 ? gu.data() + (e * 2 + p) * W : dn.data() + e * W;
       int8_t *c = codes.data() + (e * 3 + p) * W;
@@ -126,9 +127,10 @@ double write_i8g32_experts(const q::ArShape &s, const std::vector<uint16_t> &gu,
       k::quantize_i8g32_rows(w, p < 2 ? s.inter : s.hidden, p < 2 ? s.hidden : s.inter, c, sc);
       for (size_t i = 0; i < W; ++i) {
         const double x = k::bf16_value(w[i]), d = static_cast<double>(c[i]) * k::bf16_value(sc[i / k::kI8g32K]) - x;
-        err2[e] += d * d, ref2[e] += x * x;
+        e2 += d * d, r2 += x * x;
       }
     }
+    err2[e] = e2, ref2[e] = r2;
   });
   std::vector<q::StTensor> ts;
   ts.reserve(E * 6);
