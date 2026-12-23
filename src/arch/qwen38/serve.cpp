@@ -135,12 +135,6 @@ std::string drafter_feature_of(const serve::Options &o, const Config &c) {
   return o.drafter_feature;
 }
 
-// --wire for the decode sums: bf16, the option's default, is Qwen4's default too (its two-card preset names it). Flash-Next keeps
-// its fp32 sums unless the wire is named.
-bool decode_wire_bf16_of(const serve::Options &o, const Config &c) {
-  return o.wire == "bf16" && (c.family == Config::Family::qwen4 || setting_named("XEN_WIRE", "--wire"));
-}
-
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   ModelOptions mo;
   mo.slots = o.slots;
@@ -167,7 +161,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
-  mo.decode_wire_bf16 = decode_wire_bf16_of(o, Config::parse(cfg));
+  // --wire: Qwen4 only (settings.cpp), bf16 by default as qwen35. Flash-Next keeps its fp32 decode sums
+  mo.decode_wire_bf16 = o.wire == "bf16" && Config::parse(cfg).family == Config::Family::qwen4;
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -420,6 +415,8 @@ class Backend final : public serve::Backend {
     }
     serve::log_ranking(m.ranking(), o_.hot_rank);
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());  // --moe-cpu
+    if (m.cards() == 2)  // --wire
+      std::fprintf(stderr, "server: decode card sums: GDN and QSA %s, MoE fp32\n", mo.decode_wire_bf16 ? "bf16" : "fp32");
     std::fprintf(stderr, "server: KV lending %s\n", ls.kv_lend.c_str());  // --kv-lend
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());  // --expert-exchange
     if (m.has_dflash())  // --drafter-feature

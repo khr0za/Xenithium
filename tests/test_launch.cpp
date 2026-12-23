@@ -488,15 +488,15 @@ void test_catalog(const std::string &root) {
                !unused_reason(*ab, "qwen38", on).empty() && !unused_reason(*ab, "llama", on).empty() && !unused_reason(*ab, "flint", on).empty(),
            "W4A8 GEMM body: a qwen35 choice auto / slm / direct, default auto, flag from the docs, shown only with XEN_PREFILL_W4=a8");
   }
-  {  // TP1 / TP2 and TP1's card (shown only with TP1); the wire is TP2's
+  {  // TP1 / TP2 and the card (TP1's, or the first of TP2's pair); the wire is TP2's
     const Spec *tp = cat.find("XEN_TP"), *cd = cat.find("XEN_CARD"), *wr = cat.find("XEN_WIRE");
     Values one = dv;
     one["XEN_TP"] = "1";
     expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 2 && unused_reason(*tp, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", dv).empty(),
            "TP: a qwen35 choice (2 / 1), default 2, flag from the docs");
-    expect(cd && cd->def == "0" && cd->flag == "--card" && !unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
-           "TP1 card: default 0, flag from the docs, shown only with XEN_TP=1");
+    expect(cd && cd->def == "0" && cd->flag == "--card" && unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
+           "card: default 0, flag from the docs, shown with XEN_TP=1 and 2");
     expect(wr && unused_reason(*wr, "qwen35", dv).empty() && !unused_reason(*wr, "qwen35", one).empty(), "two-card wire: hidden with TP1");
     const Spec *pw = cat.find("XEN_PREFILL_WIRE");
     expect(pw && pw->def == "auto" && pw->flag == "--prefill-wire" && pw->choices.size() == 3 && unused_reason(*pw, "qwen35", dv).empty() &&
@@ -539,8 +539,8 @@ void test_catalog(const std::string &root) {
     expect(t8 && t8->def == "2" && t8->flag == "--tp" && unused_reason(*t8, "qwen38", one).empty() && !unused_reason(*t8, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", one).empty(),
            "qwen38 TP: its own qwen38 setting (default 2), apart from qwen35's XEN_TP");
-    expect(c8 && c8->def == "0" && c8->flag == "--card" && !unused_reason(*c8, "qwen38", one).empty() && unused_reason(*c8, "qwen38", one8).empty(),
-           "qwen38 TP1 card: shown only with XEN_Q38_TP=1, not with qwen35's XEN_TP=1");
+    expect(c8 && c8->def == "0" && c8->flag == "--card" && unused_reason(*c8, "qwen38", dv).empty() && unused_reason(*c8, "qwen38", one8).empty(),
+           "qwen38 card: shown with XEN_Q38_TP=1 and 2");
   }
   const Spec *lmh = cat.find("XEN_LM_HEAD");
   expect(lmh && lmh->def == "auto" && lmh->flag == "--lm-head" && lmh->choices.size() == 4 && lmh->choices[0] == "auto" && unused_reason(*lmh, "qwen35", dv).empty() &&

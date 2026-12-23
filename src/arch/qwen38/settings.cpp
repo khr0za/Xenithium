@@ -132,6 +132,10 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   if (cfg) {
     const Config c = Config::parse(*cfg);
     p.max_hot = static_cast<int64_t>(c.layers) * c.experts;  // every layer is a MoE layer (XEN_HOT counts over all)
+    if (c.family == Config::Family::qwen4) {  // Flash-Next's decode sums are fp32 only
+      p.reads.push_back("XEN_WIRE");
+      p.narrow.push_back({.key = "XEN_WIRE", .without = {"int8"}, .why = "the int8 wire is built for the dense 27B (bf16 or fp32 here)"});
+    }
   }
   return p;
 }
