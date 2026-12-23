@@ -60,7 +60,7 @@ class FakeApi(BaseHTTPRequestHandler):
 
 class SiteTest(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # The backup thread can still write.
         self.addCleanup(folder.cleanup)
         FakeApi.seen, FakeApi.hold = [], threading.Event()
         self.addCleanup(FakeApi.hold.set)
@@ -184,7 +184,7 @@ class WordsTest(unittest.TestCase):
 
 class StoreTest(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # The backup thread can still write.
         self.addCleanup(folder.cleanup)
         self.store = Store(folder.name + "/data")
         self.addCleanup(self.store.db.close)
