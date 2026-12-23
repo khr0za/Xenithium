@@ -41,7 +41,20 @@ change it.
 - What stays wrong is mostly one of the two scales mixed in (x from 0 to 1000, y in pixels). Transformers with the original
   weights makes such errors too.
 
-`tools/vision_check/coords.py` measures this for any model. `tools/vision_check/loop.py` plays a page of 40 steps with a new
+### A separate call that only finds the point
+
+An agent with long rules can keep them: it names the control, and a second small call finds the point. On the 98 targets Qwen4
+hit 98 this way, in 0.31 s for each call, and it said "not shown" for 96 of 98 controls that were not in the picture. The call
+has no history and no tools, `temperature: 0`, thinking off, and:
+
+- system: `You find controls on screenshots. Coordinates are [x, y], not pixels: [0, 0] is the top left corner of the picture,
+  [1000, 1000] the bottom right corner, [500, 500] the middle.`
+- user, first this text, then the one picture: `Find the control for this step: <description>. First look if the picture shows
+  this control. Answer only with JSON: {"shown": true or false, "point_2d": [x, y] or null, "label": "the text on the control"}.`
+
+The question about `shown` has to come first. Without it Qwen4 made up a point for 97 of 98 controls that were not there.
+
+`tools/vision_check/coords.py` measures this for any model (`--locate`: the separate call). `tools/vision_check/loop.py` plays a page of 40 steps with a new
 screenshot in each step, and `--cases` checks single requests.
 
 ## How an image is encoded

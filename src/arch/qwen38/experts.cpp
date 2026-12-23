@@ -11,12 +11,33 @@
 #include <vector>
 #include <stdexcept>
 
+#include "xenithium/kernels/moe/i8_experts.hpp"
+#include "xenithium/kernels/moe/i8g32_experts.hpp"
 #include "xenithium/kernels/moe/tp_blob.hpp"
 #include "xenithium/kernels/pack.hpp"
 
 namespace xenithium::arch::qwen38 {
 
 namespace k = xenithium::kernels;
+using Format = Config::ExpertFormat;
+
+namespace {
+
+// The blob format's name in a prepacked file's, nullptr for a format without prepacked files.
+const char *native_tag(Format format) {
+  switch (format) {
+    case Format::int4: return "s4";
+    case Format::int8: return "w8r1";
+    case Format::int8g32: return "w8g32";
+    case Format::fp8:
+    case Format::bf16: break;
+  }
+  return nullptr;
+}
+
+[[noreturn]] void not_w8(const char *who) { throw std::logic_error(std::string("qwen38 ") + who + ": the experts are not 8-bit"); }
+
+}  // namespace
 
 ExpertLayout ExpertLayout::of(const Config &c) {
   ExpertLayout l;
@@ -39,7 +60,8 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
 }
 
 double expert_read_bytes_per_layer(const Config &c) {
-  const double each = c.w8_experts() ? 3.0 * c.hidden * c.moe_inter : static_cast<double>(ExpertLayout::of(c).stride);
+  const double codes = 3.0 * c.hidden * c.moe_inter;
+  const double each = c.int8g32_experts() ? codes * (1.0 + 2.0 / k::kI8g32K) : c.w8_experts() ? codes : static_cast<double>(ExpertLayout::of(c).stride);
   return static_cast<double>(c.experts) * each;
 }
 
@@ -48,19 +70,22 @@ bool prepacked_experts_fit(const Config &c, bool moe_tp, const util::CardSpans &
 }
 
 bool reads_experts_ahead(const std::string &model_dir, const Config &c, bool moe_tp, const util::CardSpans &spans) {
-  return !(prepacked_experts_fit(c, moe_tp, spans) && native_blob_dir(model_dir, c.int8_experts()));
+  return !(prepacked_experts_fit(c, moe_tp, spans) && native_blob_dir(model_dir, c.experts_format));
 }
 
-std::string native_expert_file(int layer, bool int8) {
-  char name[32];
-  std::snprintf(name, sizeof name, int8 ? "/experts-L%02d.w8r1.tp2" : "/experts-L%02d.s4.tp2", layer);
+std::string native_expert_file(int layer, Format format) {
+  const char *tag = native_tag(format);
+  if (!tag) throw std::logic_error("qwen38 native_expert_file: this expert format has no prepacked blobs");
+  char name[40];
+  std::snprintf(name, sizeof name, "/experts-L%02d.%s.tp2", layer, tag);
   return name;
 }
 
-std::optional<std::string> native_blob_dir(const std::string &model_dir, bool int8) {
+std::optional<std::string> native_blob_dir(const std::string &model_dir, Format format) {
+  if (!native_tag(format)) return std::nullopt;
   const std::string dir = model_dir + "/native";
-  if (std::filesystem::exists(dir + native_expert_file(0, int8))) return dir;
-  if (!int8 && std::filesystem::exists(dir + "/experts-L00.tp2"))
+  if (std::filesystem::exists(dir + native_expert_file(0, format))) return dir;
+  if (format == Format::int4 && std::filesystem::exists(dir + "/experts-L00.tp2"))
     throw std::runtime_error(dir + " holds prepacked expert blobs in the older nibble order (experts-LNN.tp2); the engine reads the gate|up codes in the s4 order now: "
                              "rewrite them with `blueshift-bake pack-native --model <checkpoint> --out " + dir + "` (or remove the files to pack at load)");
   return std::nullopt;
@@ -75,70 +100,68 @@ std::vector<const model::TensorInfo *> expert_tensors(const model::Checkpoint &c
 
 std::string layer_experts_prefix(int layer) { return std::string(kPrefix) + "layers." + std::to_string(layer) + ".mlp.experts."; }
 
-std::vector<const model::TensorInfo *> expert_tensors_fp8(const model::Checkpoint &ck, const std::string &prefix, int expert) {
+k::Fp8ExpertLayout w8_expert_layout(const Config &c, util::CardSpan span) {
+  switch (c.experts_format) {
+    case Format::fp8: return k::fp8_expert_layout(c.hidden, c.moe_inter, span);
+    case Format::int8: return k::i8_expert_layout(c.hidden, c.moe_inter, span);
+    case Format::int8g32: return k::i8g32_expert_layout(c.hidden, c.moe_inter, span);
+    case Format::int4:
+    case Format::bf16: break;
+  }
+  not_w8("w8_expert_layout");
+}
+
+std::vector<const model::TensorInfo *> expert_tensors_w8(const model::Checkpoint &ck, const Config &c, const std::string &prefix, int expert) {
   std::vector<const model::TensorInfo *> v;
   const std::string p = prefix + std::to_string(expert) + ".";
   for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
-    for (const char *part : {"weight", "weight_scale_inv"}) v.push_back(&ck.at(p + proj + part));
+    for (const char *part : {"weight", c.fp8_experts() ? "weight_scale_inv" : "weight_scale"}) v.push_back(&ck.at(p + proj + part));
   return v;
 }
 
-void check_expert_fp8(const k::Fp8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t) {
-  const int64_t H = lay.hidden, I = lay.inter, B = k::kFp8Block;
-  const std::vector<int64_t> shp[6] = {{I, H}, {I / B, H / B}, {I, H}, {I / B, H / B}, {H, I}, {H / B, I / B}};
-  if (t.size() != 6) throw std::runtime_error("qwen38 fp8 expert: want 6 tensors");
-  for (int i = 0; i < 6; ++i) {
-    const model::DType want = i % 2 ? model::DType::f32 : model::DType::f8_e4m3;
-    if (t[static_cast<size_t>(i)]->dtype != want || t[static_cast<size_t>(i)]->shape != shp[i])
-      throw std::runtime_error(t[static_cast<size_t>(i)]->name + ": want " + (i % 2 ? "F32 [out/128][in/128]" : "F8_E4M3 [out][in]") + " for the FP8 expert layout");
+void check_expert_w8(const Config &c, const std::vector<const model::TensorInfo *> &t) {
+  if (t.size() != 6) throw std::runtime_error("qwen38 8-bit expert: want 6 tensors");
+  for (size_t i = 0; i < t.size(); ++i) {
+    const int64_t out = i < 4 ? c.moe_inter : c.hidden, in = i < 4 ? c.hidden : c.moe_inter;
+    model::DType dtype = c.fp8_experts() ? model::DType::f8_e4m3 : model::DType::i8;
+    std::vector<int64_t> shape = {out, in};
+    const char *want = c.fp8_experts() ? "F8_E4M3 [out][in]" : "I8 [out][in]";
+    if (i % 2) {
+      switch (c.experts_format) {
+        case Format::fp8: dtype = model::DType::f32, shape = {out / k::kFp8Block, in / k::kFp8Block}, want = "F32 [out/128][in/128]"; break;
+        case Format::int8: dtype = model::DType::f32, shape = {out}, want = "F32 [out]"; break;
+        case Format::int8g32: dtype = model::DType::bf16, shape = {out, in / k::kI8g32K}, want = "BF16 [out][in/32]"; break;
+        case Format::int4:
+        case Format::bf16: not_w8("check_expert_w8");
+      }
+    }
+    if (t[i]->dtype != dtype || t[i]->shape != shape) throw std::runtime_error(t[i]->name + ": want " + want + " for the 8-bit expert layout");
   }
 }
 
-void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, uint8_t *out) {
-  const auto t = expert_tensors_fp8(ck, prefix, expert);
-  check_expert_fp8(lay, t);
-  std::array<const uint8_t *, 6> bytes{};
-  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = buf.data(*t[i]);
-  k::fp8_pack_expert(lay, fp8_expert_src(bytes), out);
-}
-
-k::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes) {
-  auto f32 = [](const uint8_t *p) { return reinterpret_cast<const float *>(p); };
-  return {.gate = bytes[0], .up = bytes[2], .down = bytes[4], .gate_s = f32(bytes[1]), .up_s = f32(bytes[3]), .down_s = f32(bytes[5])};
-}
-
-std::vector<const model::TensorInfo *> expert_tensors_i8(const model::Checkpoint &ck, const std::string &prefix, int expert) {
-  std::vector<const model::TensorInfo *> v;
-  const std::string p = prefix + std::to_string(expert) + ".";
-  for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
-    for (const char *part : {"weight", "weight_scale"}) v.push_back(&ck.at(p + proj + part));
-  return v;
-}
-
-void check_expert_i8(const k::I8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t) {
-  const int64_t H = lay.hidden, I = lay.inter;
-  const std::vector<int64_t> shp[6] = {{I, H}, {I}, {I, H}, {I}, {H, I}, {H}};
-  if (t.size() != 6) throw std::runtime_error("qwen38 int8 expert: want 6 tensors");
-  for (int i = 0; i < 6; ++i) {
-    const model::DType want = i % 2 ? model::DType::f32 : model::DType::i8;
-    if (t[static_cast<size_t>(i)]->dtype != want || t[static_cast<size_t>(i)]->shape != shp[i])
-      throw std::runtime_error(t[static_cast<size_t>(i)]->name + ": want " + (i % 2 ? "F32 [out]" : "I8 [out][in]") + " for the int8 expert layout");
+void pack_expert_w8(const Config &c, const k::Fp8ExpertLayout &lay, std::span<const uint8_t *const, 6> bytes, uint8_t *out) {
+  auto i8 = [&](size_t i) { return reinterpret_cast<const int8_t *>(bytes[i]); };
+  auto bf16 = [&](size_t i) { return reinterpret_cast<const uint16_t *>(bytes[i]); };
+  auto f32 = [&](size_t i) { return reinterpret_cast<const float *>(bytes[i]); };
+  switch (c.experts_format) {
+    case Format::fp8:
+      return k::fp8_pack_expert(lay, {.gate = bytes[0], .up = bytes[2], .down = bytes[4], .gate_s = f32(1), .up_s = f32(3), .down_s = f32(5)}, out);
+    case Format::int8: return k::i8_pack_expert(lay, {.gate = i8(0), .up = i8(2), .down = i8(4), .gate_s = f32(1), .up_s = f32(3), .down_s = f32(5)}, out);
+    case Format::int8g32:
+      return k::i8g32_pack_expert(lay, {.gate = i8(0), .up = i8(2), .down = i8(4), .gate_s = bf16(1), .up_s = bf16(3), .down_s = bf16(5)}, out);
+    case Format::int4:
+    case Format::bf16: break;
   }
+  not_w8("pack_expert_w8");
 }
 
-void pack_expert_i8(const k::I8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert,
-                    uint8_t *out) {
-  const auto t = expert_tensors_i8(ck, prefix, expert);
-  check_expert_i8(lay, t);
+void pack_expert_w8(const Config &c, const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix,
+                    int expert, uint8_t *out) {
+  const auto t = expert_tensors_w8(ck, c, prefix, expert);
+  check_expert_w8(c, t);
   std::array<const uint8_t *, 6> bytes{};
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = buf.data(*t[i]);
-  k::i8_pack_expert(lay, i8_expert_src(bytes), out);
-}
-
-k::I8ExpertSrc i8_expert_src(std::span<const uint8_t *const, 6> bytes) {
-  auto i8 = [](const uint8_t *p) { return reinterpret_cast<const int8_t *>(p); };
-  auto f32 = [](const uint8_t *p) { return reinterpret_cast<const float *>(p); };
-  return {.gate = i8(bytes[0]), .up = i8(bytes[2]), .down = i8(bytes[4]), .gate_s = f32(bytes[1]), .up_s = f32(bytes[3]), .down_s = f32(bytes[5])};
+  pack_expert_w8(c, lay, bytes, out);
 }
 
 void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, int layer, int expert,

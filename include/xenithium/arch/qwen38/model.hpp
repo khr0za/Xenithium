@@ -447,7 +447,8 @@ struct ModelOptions {
 // Why `opt` (its cards' expert spans among it) cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
 // run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
 // card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. int8 experts (ExpertFormat::int8,
-// kernels/moe/moe_i8.hpp) have the same limits, but prefill_moe_a8 selects their W8A8 prompt reads. The serving backend refuses such options
+// kernels/moe/moe_i8.hpp) have the same limits, but prefill_moe_a8 selects their W8A8 prompt reads. ExpertFormat::int8g32
+// has FP8's limits. The serving backend refuses such options
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt);
 

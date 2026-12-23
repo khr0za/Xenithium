@@ -1,4 +1,6 @@
-// Xenithium · signed int8 weight tiles on XMX (the routed experts' "w8r1" blobs, i8_experts.hpp).
+// Changed by khr0za.
+// Xenithium · signed int8 weight tiles on XMX (the routed experts' "w8r1" blobs, i8_experts.hpp, and their "w8g32" blobs,
+// i8g32_experts.hpp).
 // Layout: the FP8 tile layout (fp8_tile.hpp): block (128-k group g, 16-column tile t) is 2048 bytes, 8 bf16 DPAS calls
 // of 16 k x 16 columns in VNNI order, one int8 code per element.
 //   W8A16: a code widens to bf16 exactly (|q| <= 127 has 7 significant bits) and the block is the bf16 B operand.
@@ -8,6 +10,7 @@
 #include <cstdint>
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/tile/dpas_int8.hpp"
@@ -24,6 +27,7 @@ inline constexpr int kGroup = 128;       // k per block
 inline constexpr int kBlockBytes = 2048;  // one (group, tile) block
 inline constexpr int kCalls = 8, kKPerCall = 16, kCallBytes = 256;  // the block as bf16 DPAS calls
 inline constexpr int kCalls8 = 4, kK8 = 32, kOp8 = 512;             // the block as s8 x s8 DPAS calls
+inline constexpr int kScaleGroups = 4, kBlockScales = kScaleGroups * kWidth;  // "w8g32": a block's 32-k groups and its bf16 scales
 
 // One bf16 DPAS call's codes, widened exactly (|q| <= 127) in two halves: 8 registers of fp32 live at a time, not 16.
 inline esimd::simd<bf16, kCallBytes> widen_call(esimd::simd<uint8_t, kCallBytes> raw) SYCL_ESIMD_FUNCTION {
@@ -58,6 +62,52 @@ inline esimd::simd<float, M * kWidth> chain(esimd::simd<float, M * kWidth> acc, 
       acc = xmx::dpas<8, M, float, float, bf16, bf16>(acc, bj, a_tile);
     }
     if (p + 1 < w8t::kLoads) cur = nxt;
+  }
+  return acc;
+}
+
+// "w8g32": the scales [4][16] of block nb of a codes section, `scales` the section's scales.
+inline const bf16 *block_scales(const uint8_t *scales, ptrdiff_t nb) SYCL_ESIMD_FUNCTION {
+  return reinterpret_cast<const bf16 *>(scales) + nb * kBlockScales;
+}
+
+// acc[r] = fma(sum[r], s, acc[r]) for R rows of a tile: one 32-k group's sums join on the group's 16 column scales.
+template <int R>
+inline esimd::simd<float, R * kWidth> fold(esimd::simd<float, R * kWidth> acc, esimd::simd<float, R * kWidth> sum, esimd::simd<bf16, kWidth> scale) SYCL_ESIMD_FUNCTION {
+  const esimd::simd<float, kWidth> s = scale;
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const esimd::simd<float, kWidth> x = sum.template select<kWidth, 1>(r * kWidth), y = acc.template select<kWidth, 1>(r * kWidth);
+    acc.template select<kWidth, 1>(r * kWidth) = sycl::ext::intel::experimental::esimd::fma(x, s, y);
+  }
+  return acc;
+}
+
+// W8A16 of a "w8g32" block: acc (M x 16 fp32) continued over its four 32-k groups in k order, each a DPAS chain of two
+// calls from zero, then fold. sp: the block's scales. The codes come through L2 as w8t::load's, a call's 256 bytes at a
+// time with one call in advance: with two calls per load gate_up's 8-row items spill.
+// Registers at M = 8: 32 (A) + 8 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (sum) + 8 (acc) + 2 (scales) = 78.
+template <int M>
+inline esimd::simd<float, M * kWidth> chain_g32(esimd::simd<float, M * kWidth> acc, const uint8_t *wp, const bf16 *sp, esimd::simd<bf16, M * kGroup> a_group) SYCL_ESIMD_FUNCTION {
+  esimd::simd<bf16, kBlockScales> scales = esimd::block_load<bf16, kBlockScales>(sp);
+  esimd::simd<uint8_t, kCallBytes> cur = esimd::block_load<uint8_t, kCallBytes>(wp);
+#pragma unroll
+  for (int g = 0; g < kScaleGroups; ++g) {
+    esimd::simd<float, M * kWidth> sum(0.f);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int j = 2 * g + i;
+      esimd::simd<uint8_t, kCallBytes> nxt;
+      if (j + 1 < kCalls) nxt = esimd::block_load<uint8_t, kCallBytes>(wp + (j + 1) * kCallBytes);
+      const esimd::simd<bf16, kCallBytes> bj = widen_call(cur);
+      esimd::simd<bf16, M * kKPerCall> a_tile;
+#pragma unroll
+      for (int row = 0; row < M; ++row)
+        a_tile.template select<kKPerCall, 1>(row * kKPerCall) = a_group.template select<kKPerCall, 1>(row * kGroup + j * kKPerCall);
+      sum = xmx::dpas<8, M, float, float, bf16, bf16>(sum, bj, a_tile);
+      if (j + 1 < kCalls) cur = nxt;
+    }
+    acc = fold<M>(acc, sum, scales.template select<kWidth, 1>(g * kWidth));
   }
   return acc;
 }

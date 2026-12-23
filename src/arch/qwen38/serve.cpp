@@ -87,7 +87,9 @@ std::string_view prefill_moe_of(const serve::Options &o, const Config &c, const 
 bool prefill_moe_a8_of(const serve::Options &o, const Config &c, const util::CardSpans &expert_spans) {
   const bool w8a8 = o.w8_expert_act == "int8";
   if (w8a8 && !c.int8_experts())
-    throw serve::OptionError(backend_rule(BackendRule::experts), "--w8-expert-act int8 needs int8 experts (blueshift-bake rtn --bits 8); this checkpoint has none");
+    throw serve::OptionError(backend_rule(BackendRule::experts),
+                             "--w8-expert-act int8 needs int8 experts with one scale per output row (w8r1: blueshift-bake rtn --bits 8 without --group); "
+                             "this checkpoint has none");
   if (!c.int8_experts()) return prefill_moe_of(o, c, expert_spans) == "w4a8";
   if (o.prefill_moe == "w4a8")
     throw serve::OptionError(backend_rule(BackendRule::experts),
@@ -588,10 +590,11 @@ class Backend final : public serve::Backend {
     if (m.has_dflash())  // --drafter-feature
       std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
-    const std::string_view pf_moe = m.config().fp8_experts()    ? "w8a16 (FP8 experts)"
-                                    : !m.config().int8_experts() ? prefill_moe_of(o_, m.config(), mo.expert_spans)
-                                    : o_.w8_expert_act == "int8" ? "w8a8 (int8 experts, --w8-expert-act int8)"
-                                                                 : "w8a16 (int8 experts)";
+    const std::string_view pf_moe = m.config().fp8_experts()       ? "w8a16 (FP8 experts)"
+                                    : m.config().int8g32_experts() ? "w8a16 (int8 experts, a scale per 32 inputs)"
+                                    : !m.config().int8_experts()   ? prefill_moe_of(o_, m.config(), mo.expert_spans)
+                                    : o_.w8_expert_act == "int8"   ? "w8a8 (int8 experts, --w8-expert-act int8)"
+                                                                   : "w8a16 (int8 experts)";
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
     std::fprintf(stderr, "server: prompt attention on %s, %d rows per launch (--qsa-prefill %s)\n",
