@@ -30,12 +30,6 @@
 #include "xenithium/kernels/tile/rot_quant.hpp"
 #include "xenithium/util/env.hpp"
 
-#include "xenithium/util/dec_ab.hpp"
-namespace xenithium::kernels::upfp8 {
-sycl::event moe_fp8_gate_up(sycl::queue &q, const MoeShape &s, int shape, int live, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ksplit);
-sycl::event moe_fp8_down(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc);
-}  // namespace xenithium::kernels::upfp8
-
 namespace xenithium::kernels {
 template <typename DEC>
 class SmallIqGateK;
@@ -2776,15 +2770,6 @@ void w8_experts(sycl::queue &q, const MoeShape &s, int rows, int live, const bf1
     return s.i8() ? moe_i8_down(q, s, kM, live, w, sc, rows, shared_parts) : moe_fp8_down(q, s, kM, live, w, sc, rows, shared_parts);
   };
   int part = 2;  // after the router and the route
-  if (util::dec_ab(4) && s.fp8() && kM <= kStepRows32) {
-    e.gate_up = gate_up_ks<kM, false>(q, s, x, x, w, sc, ks, 0);
-    e.w8_gate_up = upfp8::moe_fp8_gate_up(q, s, kM, live, x, w, sc, ks);
-    stamp_part(q, sc, part++);
-    e.down = down_ks<kM, false>(q, s, w, sc, dks, 0, rows);
-    e.w8_down = upfp8::moe_fp8_down(q, s, kM, live, w, sc);
-    stamp_part(q, sc, part++);
-    return;
-  }
   if (s.w8_fused) {
     e.gate_up = gate_up(true);
     stamp_part(q, sc, part++);

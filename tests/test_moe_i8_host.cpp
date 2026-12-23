@@ -8,8 +8,8 @@
 //   W8A8            the int8-activation reference (i8_gate_up_a8_ref, i8_down_a8_ref) against W8A16 on a multi-row tile;
 //   the decode grid the 8-bit decode launches' plain code (w8_step.hpp, also the FP8 experts'): the rows of a slot from
 //                   its two mask words (rows 0-63), the grid at every shape, each 8-row block of a slot computed once;
-//   the weight blocks  a routed slot of up to 8 rows streams its weights past L2, so each block must have one reader, and
-//                   each prefetch must name the block read next; the walk over int8 and FP8 blobs is the references' bits;
+//   the weight blocks  the decode items read each block of a slot once; the walk over int8 and FP8 blobs is the
+//                   references' bits;
 //   W8A8 gate_up    the launch's items (a8_item): a work-group of the quantising form is one 64-column scale group of
 //                   one (segment, half); its rule (a 16-column maximum per item, their maximum per group) gives the
 //                   quantiser launch's codes and scales (i8_quantize_act), zero groups and ties included.
@@ -257,22 +257,17 @@ void test_step_grid() {
          "decode grid: the 64-row shape launches one grid row per slot (264 with the shared slot's 8), the 32-row shape four");
 }
 
-// The 2048-byte blocks the decode items read and prefetch (w8_step.hpp).
+// The 2048-byte blocks the decode items read (w8_step.hpp): each block of the section by one item, once.
 void test_block_walk() {
   namespace w8 = k::w8;
-  // An item's walk: every block inside the section, each one the block named "next" by the one before it, -1 at the end.
   struct Walk {
     std::vector<int> readers;
-    ptrdiff_t want = -1;
-    bool first = true, ok = true;
+    bool ok = true;
     explicit Walk(size_t blocks) : readers(blocks, 0) {}
-    void begin() { first = true; }
-    void read(ptrdiff_t b, ptrdiff_t next) {
-      ok &= (first || b == want) && b >= 0 && b < static_cast<ptrdiff_t>(readers.size());
+    void read(ptrdiff_t b) {
+      ok &= b >= 0 && b < static_cast<ptrdiff_t>(readers.size());
       if (ok) ++readers[static_cast<size_t>(b)];
-      want = next, first = false;
     }
-    void end() { ok &= first || want == -1; }
     bool once() const { return ok && std::all_of(readers.begin(), readers.end(), [](int n) { return n == 1; }); }
   };
   bool gu_ok = true, dn_ok = true;
@@ -284,10 +279,8 @@ void test_block_walk() {
           for (int part = 0; part < KS; ++part) {
             const int g1 = (part + 1) * G / KS;
             gu_ok &= k::i8_part_begin(G, (part + 1) * (k::kI8Parts / KS)) == g1;  // both formats cut k at the same groups
-            w.begin();
             for (int g = part * G / KS; g < g1; ++g)
-              for (int up = 0; up < 2; ++up) w.read(w8::gu_block(TI, j, g, up), w8::gu_next(TI, j, g, up, g1));
-            w.end();
+              for (int up = 0; up < 2; ++up) w.read(w8::gu_block(TI, j, g, up));
           }
         gu_ok &= w.once();
       }
@@ -296,16 +289,13 @@ void test_block_walk() {
       for (int TW : {1, 2}) {
         Walk w(static_cast<size_t>(CB) * T);
         for (int t0 = 0; t0 < T; t0 += TW) {
-          w.begin();
           for (int g = 0; g < CB; ++g)
-            for (int tw = 0; tw < TW; ++tw) w.read(w8::dn_block(T, t0 + tw, g), w8::dn_next(T, t0, TW, g, tw, CB));
-          w.end();
+            for (int tw = 0; tw < TW; ++tw) w.read(w8::dn_block(T, t0 + tw, g));
         }
         dn_ok &= w.once();
       }
-  expect(gu_ok, "decode gate_up: each block of a single-use slot has one reader at every k split, and each prefetch names the block read next");
+  expect(gu_ok, "decode gate_up: each block has one reader at every k split");
   expect(dn_ok, "decode down: the same with one and with two output tiles per item");
-  expect(w8::single_use(1) && w8::single_use(8) && !w8::single_use(9), "decode: a slot of up to 8 rows (one block) streams its weights, a larger one reads them through L2");
   // Qwen4-35B-A3B has 128 down tiles: one row's 8 slots keep an item per tile, a step of 64 slots and more pairs them.
   expect(w8::dn_item_tiles(8, 128) == 1 && w8::dn_item_tiles(63, 128) == 1 && w8::dn_item_tiles(64, 128) == 2 && w8::dn_item_tiles(256, 128) == 2,
          "decode down: two tiles per item only while the launch keeps two items per hardware thread of a card");

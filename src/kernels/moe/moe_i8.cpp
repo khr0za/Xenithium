@@ -20,7 +20,7 @@ using bf16 = moe_bf16;
 using w8::a_rows;
 using w8::block_at;
 using w8::by_row_tier;
-using w8::by_slot_tier;
+using w8::by_tier_to;
 using w8::Geo;
 using w8::geo_of;
 using w8::gu_slm_bytes;
@@ -65,17 +65,16 @@ inline esimd::simd<float, N> fma_acc(esimd::simd<float, N> acc, esimd::simd<floa
   return esimd::simd<float, N>(__builtin_elementwise_fma(a.data(), b.data(), acc.data()));
 }
 
-// Gate and up of fixed k part p for M rows of tile j: one DPAS chain each, from zero. STREAM: the tile's one reader
-// (tile/w8_load.hpp), an item of the k groups below g_end: each block prefetches the next one, across the item's parts.
-// Registers at 8 rows: i8t::chain's 76 + 8 (the other sum) = 84 of 128, + 16 where one item adds all parts (k split 1).
-template <int M, bool STREAM = false>
+// Gate and up of fixed k part p for M rows of tile j: one DPAS chain each, from zero.
+// Registers at 8 rows: i8t::chain's 68 or 76 + 8 (the other sum), + 16 where one item adds all parts (k split 1).
+template <int M, w8t::Loads L = w8t::Loads::two>
 inline void part_chains(const Geo &gm, const bf16 *x, const int (&rows)[M], const uint8_t *codes, int j, int p, esimd::simd<float, M * kW> &cg,
-                        esimd::simd<float, M * kW> &cu, int g_end = 0) SYCL_ESIMD_FUNCTION {
+                        esimd::simd<float, M * kW> &cu) SYCL_ESIMD_FUNCTION {
   cg = esimd::simd<float, M * kW>(0.f), cu = esimd::simd<float, M * kW>(0.f);
   for (int g = i8_part_begin(gm.G, p); g < i8_part_begin(gm.G, p + 1); ++g) {
     const esimd::simd<bf16, M * kGroup> a = a_rows<M>(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
-    cg = i8t::chain<M, STREAM>(cg, block_at(codes, w8::gu_block(gm.TI, j, g, 0)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 0, g_end)));
-    cu = i8t::chain<M, STREAM>(cu, block_at(codes, w8::gu_block(gm.TI, j, g, 1)), a, block_at(codes, w8::gu_next(gm.TI, j, g, 1, g_end)));
+    cg = i8t::chain<M, L>(cg, block_at(codes, w8::gu_block(gm.TI, j, g, 0)), a);
+    cu = i8t::chain<M, L>(cu, block_at(codes, w8::gu_block(gm.TI, j, g, 1)), a);
   }
 }
 
@@ -118,15 +117,15 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
           }
           const int n = c - b * kR;  // this block's rows and those after it
           // The block on its row tier (uniform per work-group): M rows per DPAS call, the same sums per row.
-          by_slot_tier<RC>(c, [&]<int M, bool STREAM>() SYCL_ESIMD_FUNCTION {
+          by_tier_to<RC>(c, [&]<int M>() SYCL_ESIMD_FUNCTION {
             constexpr int kA = M * kW;
             int rows[M];
             mask_rows<M>(lo, hi, b * kR, rows);
             esimd::simd<float, kA> tg(0.f), tu(0.f);
-            const int p1 = (item + 1) * (kI8Parts / KS), g_end = i8_part_begin(gm.G, p1);
+            const int p1 = (item + 1) * (kI8Parts / KS);
             for (int p = item * (kI8Parts / KS); p < p1; ++p) {
               esimd::simd<float, kA> cg, cu;
-              part_chains<M, STREAM>(gm, x, rows, codes, j, p, cg, cu, g_end);
+              part_chains<M, w8t::kDecodeLoads<M>>(gm, x, rows, codes, j, p, cg, cu);
               if constexpr (KS > 1) {
                 esimd::slm_block_store<float, kA>(2 * p * kSlot, cg);
                 esimd::slm_block_store<float, kA>((2 * p + 1) * kSlot, cu);
@@ -158,8 +157,8 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
 
 // ---- decode down: an item per (slot, 8-row block, TW output tiles) -------------------------------------------------
 // shared_parts > 0: the shared slot's work-groups lead the grid (its k parts, w8_rows.hpp). TW 2 (w8_step.hpp's
-// dn_item_tiles): the two tiles share each 128-k h load. Registers at 8 rows: i8t::chain's 76 + 8 (the other tile's
-// sum) = 84 of 128.
+// dn_item_tiles): the two tiles share each 128-k h load. Registers at 8 rows: i8t::chain's 68 + 8 (the other tile's
+// sum) = 76 of 128.
 template <int TW>
 sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows, const StepGrid &grid, int shared_parts, const MoeWeights &w,
                      const MoeScratch &sc) {
@@ -192,7 +191,7 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows
     const float *scl = reinterpret_cast<const float *>(blob + lay.dn_scales);
     for (int b = v % grid.slot_rows; b * kR < c; b += grid.slot_rows) {  // as gate_up
       const int n = c - b * kR;
-      by_slot_tier<kR>(c, [&]<int M, bool STREAM>() SYCL_ESIMD_FUNCTION {
+      by_tier_to<kR>(c, [&]<int M>() SYCL_ESIMD_FUNCTION {
         constexpr int kA = M * kW;
         int rows[M], ent[M];
         mask_rows<M>(lo, hi, b * kR, rows);
@@ -204,7 +203,7 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows
 #pragma unroll
           for (int tw = 0; tw < TW; ++tw) {
             esimd::simd<float, kA> sum = acc.template select<kA, 1>(tw * kA);
-            sum = i8t::chain<M, STREAM>(sum, block_at(codes, w8::dn_block(gm.T, t0 + tw, g)), a, block_at(codes, w8::dn_next(gm.T, t0, TW, g, tw, gm.CB)));
+            sum = i8t::chain<M, w8t::kDecodeLoads<M>>(sum, block_at(codes, w8::dn_block(gm.T, t0 + tw, g)), a);
             acc.template select<kA, 1>(tw * kA) = sum;
           }
         }
