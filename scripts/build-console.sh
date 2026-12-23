@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds the web console: xenithium-launch with the browser app built in, and xenithium-server, which the console
+# Changed by khr0za.
+# Builds the web console: blueshift-launch with the browser app built in, and blueshift-server, which the console
 # launches. One command, in build/ (the same tree as scripts/build-host.sh). docs/console.md is the guide.
-#   scripts/build-console.sh               xenithium-launch + xenithium-server (the server's first build takes minutes)
-#   scripts/build-console.sh --no-server   xenithium-launch only (the server is already built)
+#   scripts/build-console.sh               blueshift-launch + blueshift-server (the server's first build takes minutes)
+#   scripts/build-console.sh --no-server   blueshift-launch only (the server is already built)
 #   scripts/build-console.sh --yes         download Node.js without asking when none is found
 # The app needs Node.js 20.19+ or 22.12+ at build time only (never at run time). The first of these is used:
 #   XEN_NODE_DIR=DIR   a Node.js folder (DIR/bin/node and DIR/bin/npm)
@@ -103,8 +104,8 @@ else
   cmake -S . -B build -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release "${cmake_args[@]}"
 fi
 
-targets=(xenithium-launch)
-((build_server)) && targets+=(xenithium-server)
+targets=(blueshift-launch)
+((build_server)) && targets+=(blueshift-server)
 for t in "${targets[@]}"; do
   echo "build-console: building $t"
   cmake --build build -j "$(nproc)" --target "$t"

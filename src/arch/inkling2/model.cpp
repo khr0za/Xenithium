@@ -2,7 +2,7 @@
 //
 // DeviceModel::forward is the device twin of kernels::RefModel::forward_row (kernels/moe/inkling2_ref.cpp): the same
 // order of operations, on T rows at a time. A difference between the two backends is located with
-// `xenithium-inkling2-quality --compare-host`.
+// `blueshift-inkling2-quality --compare-host`.
 //
 // Decode and verify replay the in-order queue's graph for that row count and output layout.
 #include "xenithium/arch/inkling2/model.hpp"

@@ -1,9 +1,10 @@
-// xenithium-evalrun: a small downstream gate against an OpenAI-compatible server.
-// xenithium-evalrun --url http://127.0.0.1:8000 --out DIR [--concurrency 4] [--tasks gsm8k,humaneval,needle]
+// Changed by khr0za.
+// blueshift-evalrun: a small downstream gate against an OpenAI-compatible server.
+// blueshift-evalrun --url http://127.0.0.1:8000 --out DIR [--concurrency 4] [--tasks gsm8k,humaneval,needle]
 // [--datasets ~/ai/datasets] [--gsm8k-n 400] [--shots 8] [--python /usr/bin/python3]
 // [--model DIR (tokenizer, for the needle haystack)] [--needle-ctx 16384,32768]
 // [--needle-depths 0.1,0.3,0.5,0.7,0.9] [--needle-reps 2]
-// xenithium-evalrun --compare DIR_A DIR_B (accuracy of both and the paired flips per task)
+// blueshift-evalrun --compare DIR_A DIR_B (accuracy of both and the paired flips per task)
 // Every request is a chat turn with thinking off, greedy (temperature 0), model "xenithium".
 // gsm8k: the first N of gsm8k/test.jsonl; prompt = the first `shots` train.jsonl solutions (calculator marks
 // <<...>> removed) as Question / Answer pairs, then the question (~1,000 prompt tokens at 8 shots: the
@@ -87,7 +88,7 @@ std::string field(const Value &v, const char *k) {
 // One chat turn, thinking off, greedy. Returns the reply's content ("" + err on failure).
 std::string chat(const Opts &o, const std::string &user, int max_tokens, std::string &err) {
   Value body = Value::object(), msgs = Value::array(), m = Value::object(), kw = Value::object();
-  body.set("model", Value::string("xenithium"));
+  body.set("model", Value::string("blueshift"));
   body.set("temperature", Value::real(0.0));
   body.set("max_tokens", Value::integer(max_tokens));
   m.set("role", Value::string("user"));
@@ -379,7 +380,7 @@ int main(int argc, char **argv) {
         o.needle_depths.clear();
         for (const auto &t : split(val(), ',')) o.needle_depths.push_back(std::stod(t));
       } else {
-        std::fprintf(stderr, "xenithium-evalrun: unknown option %s\n", a.c_str());
+        std::fprintf(stderr, "blueshift-evalrun: unknown option %s\n", a.c_str());
         return 2;
       }
     }
@@ -400,7 +401,7 @@ int main(int argc, char **argv) {
       std::fflush(stdout);
     }
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "xenithium-evalrun: %s\n", e.what());
+    std::fprintf(stderr, "blueshift-evalrun: %s\n", e.what());
     return 1;
   }
   return 0;

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The launcher's screens.
 #include "app.hpp"
 
@@ -33,6 +34,7 @@
 #include "log_tail.hpp"
 #include "proc.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/serve/served_name.hpp"
 #include "xenithium/settings/check.hpp"
 #include "xenithium/settings/resolve.hpp"
 #include "xenithium/util/env.hpp"
@@ -619,7 +621,7 @@ struct App::Impl {
   std::vector<Issue> issues;
   Values issues_for;
   std::string issues_arch;
-  // The memory plan (xenithium-server --plan through start-server.sh SERVE_PLAN: the memory calculator, no model load,
+  // The memory plan (blueshift-server --plan through start-server.sh SERVE_PLAN: the memory calculator, no model load,
   // ~0.4 s), computed off the UI thread for the launch values; plan_gen moves with each result. On the cards' free VRAM
   // now, or on idle cards while a server runs (a launch needs them free). nullopt = none (plan_err says why).
   std::optional<memory::Plan> plan;
@@ -724,9 +726,9 @@ struct App::Impl {
     if (cfg.env_path.empty()) cfg.env_path = join_path(cfg.root, "server.env");
     if (cfg.state_dir.empty()) cfg.state_dir = join_path(cfg.root, "build/launch");
     if (cfg.profiles_dir.empty()) cfg.profiles_dir = join_path(cfg.root, "profiles");
-    if (cfg.bench_bin.empty()) cfg.bench_bin = join_path(cfg.root, "build/xenithium-bench");
+    if (cfg.bench_bin.empty()) cfg.bench_bin = join_path(cfg.root, "build/blueshift-bench");
     if (cfg.bench_runs.empty()) {
-      const std::string_view runs = util::env_text("XEN_BENCH_RUNS").value_or("");  // the variable xenithium-bench itself reads
+      const std::string_view runs = util::env_text("XEN_BENCH_RUNS").value_or("");  // the variable blueshift-bench itself reads
       cfg.bench_runs = !runs.empty() ? std::string(runs) : join_path(home_dir(), ".xenithium/bench/runs");
     }
     if (cfg.experts_dir.empty()) cfg.experts_dir = join_path(cfg.root, ".cache/experts");
@@ -950,7 +952,7 @@ struct App::Impl {
     if (model.name.empty()) return;
     const std::string def = defs.count("XEN_SERVED_NAME") ? defs.at("XEN_SERVED_NAME") : "";
     const std::string cur = val("XEN_SERVED_NAME");
-    if (on_model_switch || cur.empty() || cur == def) vals["XEN_SERVED_NAME"] = model.name;
+    if (on_model_switch || cur.empty() || cur == def || cur == serve::kOldServedName) vals["XEN_SERVED_NAME"] = model.name;
   }
 
   void change(const std::string &key, const std::string &v) {
@@ -1618,7 +1620,7 @@ struct App::Impl {
   // First run (no settings file yet): what the launcher is and the three steps to a running server.
   void show_welcome() {
     std::vector<std::string> lines = {
-        "This launcher sets up and runs xenithium-server, the engine's OpenAI-compatible API.",
+        "This launcher sets up and runs blueshift-server, the engine's OpenAI-compatible API.",
         "",
         "  1  Pick a model: m (every checkpoint under " + tilde(models_dir()) + ").",
         "  2  Check the settings: each one explains itself in the help panel; the defaults are measured",
@@ -1629,7 +1631,7 @@ struct App::Impl {
         tab_shown(kChat) ? "Chat (3) talks to the running server; Benchmark (4) runs the benchmark against it. ? lists every key."
                          : "Benchmark (3) runs the benchmark against the running server. ? lists every key.",
     };
-    message("Welcome to xenithium launch", lines, th::plain);
+    message("Welcome to Blueshift launch", lines, th::plain);
     pops.back().width = 100;
   }
 
@@ -1693,7 +1695,7 @@ struct App::Impl {
   bool write_pointer() {
     std::string text;
     read_text(cfg.env_path, text);
-    EnvFile e = EnvFile::parse(text.empty() ? "# xenithium server settings, read by scripts/start-server.sh (docs/server-env.md).\n"
+    EnvFile e = EnvFile::parse(text.empty() ? "# Blueshift server settings, read by scripts/start-server.sh (docs/server-env.md).\n"
                                             "# The settings live per model in models/<id>.env; this file names the one to start."
                                             : text);
     for (const auto &s : cat.specs)
@@ -1738,7 +1740,7 @@ struct App::Impl {
     if (text.empty())
       f = EnvFile::parse(model_file ? "# " + model.name + " (" + model.arch + "): its settings, read by scripts/start-server.sh (docs/server-env.md,\n"
                                      "# \"Per-model settings files\"); edit by hand or with scripts/launch.sh.\n"
-                                    : "# xenithium server settings, read by scripts/start-server.sh (docs/server-env.md).\n"
+                                    : "# Blueshift server settings, read by scripts/start-server.sh (docs/server-env.md).\n"
                                       "# Only settings that differ from the defaults are listed; edit by hand or with scripts/launch.sh.\n");
     const bool split = model_file && !setup_target.empty();
     if (split) {  // The shared settings only; the rest go to the setup's file (save_setup)
@@ -2033,7 +2035,7 @@ struct App::Impl {
     int rport = 0;
     const pid_t rp = running_pid(s, &rport);
     if (rp > 0) {
-      message("A server is running", {"xenithium-server pid " + std::to_string(rp) + " serves on port " + std::to_string(rport) + ".",
+      message("A server is running", {"blueshift-server pid " + std::to_string(rp) + " serves on port " + std::to_string(rport) + ".",
                                       "Stop it first: Logs tab, x."},
               th::warn);
       return;
@@ -2052,8 +2054,8 @@ struct App::Impl {
       if (state == 0) blocked = true;
       p.items.push_back(it);
     };
-    const std::string bin = join_path(cfg.root, "build/xenithium-server");
-    check(access(bin.c_str(), X_OK) == 0 ? 1 : 0, "server binary", access(bin.c_str(), X_OK) == 0 ? "build/xenithium-server" : "missing: scripts/build-host.sh xenithium-server");
+    const std::string bin = join_path(cfg.root, "build/blueshift-server");
+    check(access(bin.c_str(), X_OK) == 0 ? 1 : 0, "server binary", access(bin.c_str(), X_OK) == 0 ? "build/blueshift-server" : "missing: scripts/build-host.sh blueshift-server");
     const bool stub = val("XEN_STUB") == "1";
     if (model.arch.empty() && !stub) check(0, "model " + model.name, model.error.empty() ? "not served" : model.error);
     else check(1, "model " + model.name, model.arch.empty() ? "stub engine" : model.arch + "  " + human_bytes(model.bytes));
@@ -2209,7 +2211,7 @@ struct App::Impl {
               th::warn);
       return;
     }
-    std::vector<std::string> lines = {"xenithium-server pid " + std::to_string(pid) + " on port " + std::to_string(port) +
+    std::vector<std::string> lines = {"blueshift-server pid " + std::to_string(pid) + " on port " + std::to_string(port) +
                                       (ours ? " (started here)" : " (started outside the launcher)")};
     if (!cmd.empty()) lines.push_back(ellipsize(tilde(cmd), 200));
     lines.push_back("SIGTERM: it stops listening, ends its requests and exits.");
@@ -2264,7 +2266,7 @@ struct App::Impl {
     std::ifstream c("/proc/" + std::to_string(pid) + "/comm");
     std::string comm;
     std::getline(c, comm);
-    if (comm != "xenithium-probe" && comm != "bash") return;
+    if (!engine_comm(comm, "probe") && comm != "bash") return;
     rank_job.adopt(static_cast<pid_t>(pid), join_path(cfg.state_dir, "rank.log"), mpath.substr(mpath.find_last_of('/') + 1), std::max(0.0, proc_age(static_cast<pid_t>(pid))));
     rank_job_model = mpath, rank_job_out = out;
     rank_job_t0 = static_cast<int64_t>(std::time(nullptr)) - static_cast<int64_t>(std::max(0.0, proc_age(static_cast<pid_t>(pid))));
@@ -2301,7 +2303,7 @@ struct App::Impl {
     const int W = c.w();
     const Style bar{th::text, th::bar, 0};
     c.fill(0, 0, W, 1, bar);
-    int x = c.put(0, 1, " \xe2\x97\x86 xenithium ", Style{th::royal_lt, th::bar, kBold}) + 1;
+    int x = c.put(0, 1, " \xe2\x97\x86 blueshift ", Style{th::royal_lt, th::bar, kBold}) + 1;
     x += c.put(0, x, "launch", Style{th::grey, th::bar, 0}) + 3;
     tab_at.clear();
     const char *plain[] = {"Settings", "Logs", "Chat", "Benchmark"};
@@ -2348,7 +2350,7 @@ struct App::Impl {
       cards = "cards: " + s.containers[0] + (s.containers.size() > 1 ? " +" + std::to_string(s.containers.size() - 1) : "");
       cards_st = Style{th::yellow, th::bar, 0};
     } else if (rp > 0) {
-      cards = "cards: xenithium";
+      cards = "cards: blueshift";
       cards_st = Style{th::green, th::bar, 0};
     } else {
       cards = "cards free";
@@ -2535,8 +2537,8 @@ struct App::Impl {
     chip(1, x, tilde(model.path), th::dim);
     // Line 2: readiness.
     int x2 = 2;
-    const std::string bin = join_path(cfg.root, "build/xenithium-server");
-    if (access(bin.c_str(), X_OK) != 0) chip(2, x2, "\xe2\x9c\x97 server not built (scripts/build-host.sh xenithium-server)", th::err);
+    const std::string bin = join_path(cfg.root, "build/blueshift-server");
+    if (access(bin.c_str(), X_OK) != 0) chip(2, x2, "\xe2\x9c\x97 server not built (scripts/build-host.sh blueshift-server)", th::err);
     int64_t ctx = 0;
     ctx = std::atoll(val("XEN_CONTEXT").c_str());
     chip(2, x2, val("XEN_SLOTS") + " slots, " + (ctx >= 1024 ? std::to_string(ctx / 1024) + "K" : val("XEN_CONTEXT")) + " max context", th::plain);
@@ -3220,7 +3222,7 @@ struct App::Impl {
       picks.push_back({bench_mode_title(mode), [this, mode] { mode == BenchMode::Streams ? bench_streams() : bench_run(mode); }});
     picks.push_back({"Cancel", nullptr});
     confirm("Run the benchmark",
-            {"xenithium-bench against the running server. The run's notes record the server's launch settings.",
+            {"blueshift-bench against the running server. The run's notes record the server's launch settings.",
              "Depths past the server's max context are skipped and said so in the report."},
             std::move(picks));
   }
@@ -3272,7 +3274,7 @@ struct App::Impl {
     pops.back().width = 90;
   }
 
-  // Launch `xenithium-bench run` against the running server, on the served name from /v1/models. `more` = further
+  // Launch `blueshift-bench run` against the running server, on the served name from /v1/models. `more` = further
   // `run` arguments of the mode, `more_notes` = further run notes.
   void bench_run(BenchMode mode, const std::vector<std::string> &more = {}, const std::vector<std::pair<std::string, std::string>> &more_notes = {}) {
     const Snapshot s = snap();
@@ -3311,7 +3313,7 @@ struct App::Impl {
     if (tag.empty()) tag = "run";
     tag += std::string("-") + bench_mode_name(mode);
     if (!is_file(cfg.bench_bin)) {
-      say("no " + tilde(cfg.bench_bin) + " (scripts/build-host.sh xenithium-bench, or --bench-bin)", th::err);
+      say("no " + tilde(cfg.bench_bin) + " (scripts/build-host.sh blueshift-bench, or --bench-bin)", th::err);
       return;
     }
     std::vector<std::string> extra = bench_mode_args(mode);
@@ -3330,7 +3332,7 @@ struct App::Impl {
     else {
       bench_log.reset(log);
       bench_log_scroll = 0;  // follow the new run from its first line
-      say("running xenithium-bench: " + tag, th::dim);
+      say("running blueshift-bench: " + tag, th::dim);
     }
   }
 
@@ -3384,7 +3386,7 @@ struct App::Impl {
     for (const BenchRun::Miss &m : r.quality_misses)  // each wrong answer on a line of its own, in the failure colour
       line("          \xE2\x9C\x97 " + m.item + ": expected \"" + m.expected + "\", got " + m.got, th::err);
     line("page      " + tilde(join_path(r.path, "report.html")) + "   (charts; open it in a browser)", th::dim);
-    line("tables    xenithium-bench report " + tilde(r.path) + "   (every scenario; compare A B sets two runs side by side)", th::dim);
+    line("tables    blueshift-bench report " + tilde(r.path) + "   (every scenario; compare A B sets two runs side by side)", th::dim);
     if (!r.notes.empty()) {
       // The launch settings make ~100 notes: pack them as KEY=value pairs into the width.
       line("notes (" + std::to_string(r.notes.size()) + ")", th::acc);
@@ -3634,7 +3636,7 @@ struct App::Impl {
     c.clear();
     if (c.w() < 64 || c.h() < 18) {
       int y = 0;
-      for (const auto &l : wrap("The terminal is " + std::to_string(c.w()) + "x" + std::to_string(c.h()) + "; xenithium launch needs 64x18.", c.w()))
+      for (const auto &l : wrap("The terminal is " + std::to_string(c.w()) + "x" + std::to_string(c.h()) + "; Blueshift launch needs 64x18.", c.w()))
         c.put(y++, 0, l, th::warn);
       c.put(y, 0, "q quits", th::dim);
       return;
@@ -3677,7 +3679,7 @@ struct App::Impl {
                         "  \xe2\x86\x91\xe2\x86\x93 PgUp PgDn   scroll              End   follow    F4   new conversation",
                         tab_shown(kChat) ? "Benchmark (4)" : "Benchmark (3)",
                         "  \xe2\x86\x91\xe2\x86\x93 PgUp PgDn   move a run          \xe2\x8f\x8e    its report      esc   back from it",
-                        "  r              run xenithium-bench   x   stop it",
+                        "  r              run blueshift-bench   x   stop it",
                         "  m              mode: easy (conventional code and prose, the default) or hard (the engine's own code)",
                         "  j k g G        the log: scroll \xc2\xb7 top \xc2\xb7 follow         w   wrap",
                         "Everywhere",
@@ -3687,7 +3689,7 @@ struct App::Impl {
                         "Values that differ from the default are orange; \xe2\x97\x8f marks unsaved ones; red is invalid.",
                         "A launch runs scripts/start-server.sh with exactly the command shown under Command.",
                     });
-    pops.back().title = "xenithium launch \xc2\xb7 keys";
+    pops.back().title = "Blueshift launch \xc2\xb7 keys";
     pops.back().width = 92;
   }
 
@@ -4136,7 +4138,7 @@ std::string App::exit_note() const {
   if (s.pid > 0 && s.ours_alive) {
     const std::string host = p_->val("XEN_HOST");
     const std::string h = (host == "0.0.0.0" || host.empty()) ? (p_->lan.empty() ? "127.0.0.1" : p_->lan) : host;
-    return "xenithium-server keeps running: pid " + std::to_string(s.pid) + ", http://" + h + ":" + std::to_string(s.port) + "/v1, log " +
+    return "blueshift-server keeps running: pid " + std::to_string(s.pid) + ", http://" + h + ":" + std::to_string(s.port) + "/v1, log " +
            tilde(p_->log.path) + "\n(stop it with scripts/launch.sh -> x, or kill " + std::to_string(s.pid) + ")" + (job.empty() ? "" : "\n" + job);
   }
   return job;

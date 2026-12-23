@@ -1,14 +1,15 @@
-// xenithium-server's command line: every flag comes from the settings catalog (src/settings/catalog/: its value, default
+// Changed by khr0za.
+// blueshift-server's command line: every flag comes from the settings catalog (src/settings/catalog/: its value, default
 // and description; docs/server-env.md is generated from it) and each value is checked against its setting there; then
 // the whole configuration is judged against the model's arch profile (src/arch/<id>/settings.cpp: what it reads,
 // refuses and limits). Model-specific resolution (an arch's `auto` values) is in its serving backend.
 //
-//   xenithium-server --model DIR [options]      --help: the flags with their defaults; --help all: the hidden ones too
-//   xenithium-server --stub --model DIR ...     GPU-less: a scripted engine behind the real server
-//   xenithium-server --plan [idle] --model DIR  the load's memory plan as JSON, no model load: on the cards' free VRAM
+//   blueshift-server --model DIR [options]      --help: the flags with their defaults; --help all: the hidden ones too
+//   blueshift-server --stub --model DIR ...     GPU-less: a scripted engine behind the real server
+//   blueshift-server --plan [idle] --model DIR  the load's memory plan as JSON, no model load: on the cards' free VRAM
 //                                               now (sysman, read-only), or `idle` cards (the card table); --check: the
 //                                               same. Exit 2 when it does not fit (the plan still printed).
-//   xenithium-server --settings FILE [flags]    the layers of a settings file (settings::resolve: the model's and the
+//   blueshift-server --settings FILE [flags]    the layers of a settings file (settings::resolve: the model's and the
 //                                               setup's files, the environment, FILE, then the flags); "" = no file.
 //                                               With --print-command: the equivalent explicit command, then exit;
 //                                               with --explain [all]: where each value comes from, then exit.
@@ -91,7 +92,7 @@ int parse_flags(const std::vector<std::string> &flags, serve::Options &o) {
   for (size_t i = 0; i < flags.size(); ++i) {
     const std::string_view a = flags[i];
     const st::Setting *s = st::catalog().find_flag(a);
-    if (!s) return refuse("unknown option " + std::string(a) + " (xenithium-server --help; docs/server-env.md)");
+    if (!s) return refuse("unknown option " + std::string(a) + " (blueshift-server --help; docs/server-env.md)");
     if (s->presence_flag) {
       if (!s->bind.set(o, "1")) return refuse(std::string(a) + ": not a switch");
       continue;

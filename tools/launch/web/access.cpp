@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · who may use the console (access.hpp).
 #include "access.hpp"
 
@@ -211,7 +212,7 @@ std::optional<std::string> AccessControl::refusal() const {
   if (!env_.token && !env_.auth)
     if (std::optional<std::string> p = file_refusal()) return p;
   if (!bind_.loopback && !decision().auth)
-    return "xenithium-launch --web " + bind_.text() +
+    return "blueshift-launch --web " + bind_.text() +
            " listens beyond this machine, and nobody has decided about a console sign-in token. Set XEN_CONSOLE_TOKEN (16 to 256 characters) in "
            "config/console.env (scripts/console.sh start makes the file with one) or the environment, or XEN_CONSOLE_AUTH=off to leave the console "
            "open; or start it once on " +

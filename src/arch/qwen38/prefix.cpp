@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 prefix cache: snapshots of a slot's sequence state, restore, fork, trim.
 //
 // The state of a slot outside its KV pages (model.hpp, "the prefix cache"): per GDN layer S and both conv windows, per

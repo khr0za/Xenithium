@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/server/server.hpp"
 
 #include <arpa/inet.h>
@@ -42,6 +43,7 @@
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
+#include "xenithium/serve/served_name.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -1101,7 +1103,7 @@ struct Server::Impl final : core::EventSink {
     if (p == "/v1/models") return send_json(c, 200, models_body(), ka, head);
     if (p.rfind("/v1/models/", 0) == 0) {  // retrieve one model
       const std::string id = p.substr(std::strlen("/v1/models/"));
-      if (id != engine.model().name)
+      if (!serve::names_model(id, engine.model().name))
         return send_error(c, {404, "The model `" + id + "` does not exist.", "NotFoundError", "model"}, ka);
       return send_json(c, 200, model_body(), ka, head);
     }
@@ -1395,7 +1397,7 @@ struct Server::Impl final : core::EventSink {
     json::write_string(m.name, s);
     s += ",\"object\":\"model\",\"created\":";
     append_int(s, static_cast<long long>(std::time(nullptr)));
-    s += ",\"owned_by\":\"xenithium\",\"root\":";
+    s += ",\"owned_by\":\"blueshift\",\"root\":";
     json::write_string(m.name, s);
     s += ",\"parent\":null,\"max_model_len\":";
     append_int(s, m.max_model_len);  // the longest ONE request (prompt + output): the context per slot
@@ -1842,7 +1844,7 @@ struct Server::Impl final : core::EventSink {
     }
 
     const auto& model = engine.model();
-    if (const std::string* m = r.get_string("model"); m && !m->empty() && *m != model.name)
+    if (const std::string* m = r.get_string("model"); m && !m->empty() && !serve::names_model(*m, model.name))
       return send_error({404, "The model `" + *m + "` does not exist.", "NotFoundError", "model"});
 
     ApiError err;

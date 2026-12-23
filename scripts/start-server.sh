@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Starts xenithium-server (build it first: scripts/build-host.sh xenithium-server).
+# Changed by khr0za.
+# Starts blueshift-server (build it first: scripts/build-host.sh blueshift-server).
 # Settings come from ./server.env when present (KEY=value lines), else the defaults; every setting is documented in
 # docs/server-env.md. SERVE_ENV=FILE reads FILE instead of ./server.env (scripts/launch.sh uses it). The server itself
-# layers the settings (xenithium-server --settings: the model's and the setup's files under models/, the environment,
+# layers the settings (blueshift-server --settings: the model's and the setup's files under models/, the environment,
 # the settings file). Extra arguments are appended to the command line (a later flag wins). SERVE_DRY_RUN=1 prints the
 # equivalent command instead of running it; SERVE_PLAN=1 (or idle) prints the load's memory plan.
 set -euo pipefail
@@ -13,11 +14,11 @@ if [[ -n "${SERVE_ENV:-}" && ! -f "$env_file" ]]; then
   exit 1
 fi
 [[ -f "$env_file" ]] || env_file=""
-[[ -x build/xenithium-server ]] || { echo "start-server: build/xenithium-server missing; run scripts/build-host.sh xenithium-server" >&2; exit 1; }
+[[ -x build/blueshift-server ]] || { echo "start-server: build/blueshift-server missing; run scripts/build-host.sh blueshift-server" >&2; exit 1; }
 # the server resolves the settings, also for a dry run, so it needs its libraries (oneAPI's runtime, oneDNN) from a
 # caller without the toolchain environment too (the container's health check, a plain shell)
 [[ ":${LD_LIBRARY_PATH:-}:" == *oneapi* ]] || source scripts/oneapi-env.sh
-server=(./build/xenithium-server --settings "$env_file")
+server=(./build/blueshift-server --settings "$env_file")
 if [[ "${SERVE_DRY_RUN:-0}" == 1 ]]; then exec "${server[@]}" --print-command "$@"; fi
 # SERVE_PLAN=1: the load's memory plan as JSON (VRAM per card, pinned host RAM, KV tokens, hot experts, what will not
 # work) on the cards' free VRAM now; SERVE_PLAN=idle: on idle cards. No model load, so it runs beside a live server (the
@@ -34,9 +35,9 @@ for w in "${cmd[@]}"; do [[ $w == --stub ]] && stub=1; done
 while read -r pid args; do
   [[ -z "$pid" ]] && continue
   if [[ "$tp" == 1 && " $args " == *" --tp 1 "* && " $args " != *" --card $card "* ]]; then continue; fi
-  echo "start-server: a xenithium-server is already running (pid $pid)$([[ "$tp" == 1 ]] && echo " on card $card or both cards")" >&2
+  echo "start-server: a blueshift-server is already running (pid $pid)$([[ "$tp" == 1 ]] && echo " on card $card or both cards")" >&2
   exit 1
-done < <(pgrep -a -x xenithium-serve || true)
+done < <(pgrep -a -x '(blueshift|xenithium)-serve' || true)
 if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
   echo "start-server: port $port is in use" >&2
   exit 1

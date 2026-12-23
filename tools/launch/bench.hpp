@@ -1,8 +1,9 @@
+// Changed by khr0za.
 // The launcher's Bench tab: scan the runs directory, read each run's results.json, group the runs by the served
 // model and show each run's headline numbers (the weighted decode, the prefill, decode-at-depth and concurrency
-// tables). It also launches a new `xenithium-bench run` (tools/bench) against the running server and reports its
+// tables). It also launches a new `blueshift-bench run` (tools/bench) against the running server and reports its
 // progress.
-// A run record is `<runs dir>/<ts>-<name>/results.json` as xenithium-bench writes it: `env` (model, endpoint, host,
+// A run record is `<runs dir>/<ts>-<name>/results.json` as blueshift-bench writes it: `env` (model, endpoint, host,
 // notes) and `summary` (decode_tps, decode_by_category[], prefill[], deep_decode[], concurrency[]). A results.json
 // of any other tool is skipped.
 #pragma once
@@ -47,7 +48,7 @@ struct BenchModel {
   std::vector<BenchRun> runs;  // newest first
 };
 
-// What a run measures: a suite of xenithium-bench (`xenithium-bench list` describes each) or one of its scenarios.
+// What a run measures: a suite of blueshift-bench (`blueshift-bench list` describes each) or one of its scenarios.
 // Standard = the numbers to quote for a build (decode, concurrency, prefill to 128K, decode at depth, an agent
 // session, structured output); Quick = every headline number once; Full = every scenario to the server's context;
 // Long = the long-context set (prefill to 250K, decode at depth, the needle, a long agent session); Load = many
@@ -65,7 +66,7 @@ inline constexpr BenchMode kBenchModes[] = {BenchMode::Standard, BenchMode::Quic
 std::string bench_method_text(const BenchRun &r);
 const char *bench_mode_name(BenchMode m);  // "standard", "quick"... (the run tag's suffix, the bench_mode note)
 const char *bench_mode_title(BenchMode m);  // the menu line: what it runs and about how long it takes
-// The `xenithium-bench run` arguments of the mode: its suite or its scenario.
+// The `blueshift-bench run` arguments of the mode: its suite or its scenario.
 std::vector<std::string> bench_mode_args(BenchMode m);
 // The Streams mode's stream counts from what the user typed ("8, 1 24"): whole numbers from 1 to kMaxBenchStreams,
 // separated by commas or spaces, at most kMaxBenchLevels of them; returned sorted without repeats ("1,8,24") for
@@ -100,7 +101,7 @@ class BenchSession {
   const std::vector<BenchModel> &models() const { return models_; }
   int total_runs() const;
 
-  // Launch `xenithium-bench run --url E --model M --name TAG [extra...]. `bin` is the xenithium-bench binary, `log`
+  // Launch `blueshift-bench run --url E --model M --name TAG [extra...]. `bin` is the blueshift-bench binary, `log`
   // where its output goes, `cwd` the working dir, `extra` the mode's arguments, --out and the --note KEY=VALUE
   // pairs. Returns false (and sets state.error) when one is already running or it could not be started.
   bool start(const std::string &bin, const std::string &endpoint, const std::string &model, const std::string &tag,

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · internal to src/text/chat/: the pieces the built-in chat formats share (request normalisation, the
 // literal lexer of the output parsers, tool-call argument typing) and the entry points of each renderer and parser.
 // Not installed: the public surface is xenithium/text/chat_formats.hpp.

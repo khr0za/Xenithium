@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the decode MoE's optional CPU path for cold experts (moe_cpu.hpp).
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"

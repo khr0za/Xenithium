@@ -1,3 +1,4 @@
+// Changed by khr0za.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
@@ -46,7 +47,7 @@ function thirdPartyNotices(): Plugin {
       this.emitFile({
         type: 'asset',
         fileName: 'THIRD-PARTY-NOTICES.txt',
-        source: `Xenithium console: third-party software and fonts in this build.${rule}${sections.join(rule)}\n`,
+        source: `Blueshift console: third-party software and fonts in this build.${rule}${sections.join(rule)}\n`,
       });
     },
   };

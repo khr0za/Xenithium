@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Gated DeltaNet prefill recurrence as a chunked bf16-DPAS scan.
 // gdn_rows' step 5 (gdn_rows.hpp) over full chunks of 64 rows. Per value head, row form:
 // S *= a_t; d = (v_t - S k_t) b_t; S += d k_t^T; o_t = bf16(S q_t)

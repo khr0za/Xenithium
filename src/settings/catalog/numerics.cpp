@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Numerics & kernels" settings: precision and kernel choices.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -69,7 +70,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_W8_EXPERT_ACT", .flag = "--w8-expert-act", .label = "Prefill int8 expert activations", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kW8ExpertActChoices}, .bind = bind<&serve::Options::w8_expert_act>(), .value_hint = "bf16|int8",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,
-     .brief = "qwen38, int8 experts (`xenithium-bake rtn --bits 8`): precision of the expert activations while reading the prompt.\n"
+     .brief = "qwen38, int8 experts (`blueshift-bake rtn --bits 8`): precision of the expert activations while reading the prompt.\n"
          "\n"
          "`bf16`  W8A16, the same numerics as generation (the default)\n"
          "`int8`  W8A8: each row's input and its gated intermediate become int8 codes with one scale per 128 / 64 values, and the experts "

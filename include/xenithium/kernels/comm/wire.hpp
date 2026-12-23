@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · two-card sum of fp32 partials through the mailbox (generic all-reduce).
 //
 // out = bf16(p_self + p_peer) for `rows` x n columns. fp32 addition commutes, so both cards

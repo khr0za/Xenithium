@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Changed by khr0za.
 # `docker compose` for this project (compose.yaml) with the host's ids and folders filled in:
 #   scripts/docker.sh build | up -d server | up -d console | logs -f server | down | run --rm launch | run --rm tools CMD ...
 # Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), XEN_BUILD_REV (the
@@ -62,5 +63,10 @@ if ((${#dirs[@]})); then
     done
   } > "$over"
   compose+=(-f "$over")
+fi
+if [[ "${1:-}" == build ]]; then
+  "${compose[@]}" "$@"
+  docker tag blueshift:beta xenithium:beta  # the image's old name
+  exit
 fi
 exec "${compose[@]}" "$@"

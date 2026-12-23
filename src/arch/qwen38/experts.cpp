@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/qwen38/experts.hpp"
 
 #include <algorithm>
@@ -56,7 +57,7 @@ std::optional<std::string> native_blob_dir(const std::string &model_dir, bool in
   if (std::filesystem::exists(dir + native_expert_file(0, int8))) return dir;
   if (!int8 && std::filesystem::exists(dir + "/experts-L00.tp2"))
     throw std::runtime_error(dir + " holds prepacked expert blobs in the older nibble order (experts-LNN.tp2); the engine reads the gate|up codes in the s4 order now: "
-                             "rewrite them with `xenithium-bake pack-native --model <checkpoint> --out " + dir + "` (or remove the files to pack at load)");
+                             "rewrite them with `blueshift-bake pack-native --model <checkpoint> --out " + dir + "` (or remove the files to pack at load)");
   return std::nullopt;
 }
 

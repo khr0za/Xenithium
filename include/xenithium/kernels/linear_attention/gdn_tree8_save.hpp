@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · where the 8-row GDN tree core keeps a draft tree's only saved state, as a pure function of the launch
 // profile and the call. Both forms store and load the same floats, so the choice moves no bit, only how many work-groups
 // a core holds: the shared-memory form reserves 64 KiB on every launch of the instance (118 KiB total, one work-group

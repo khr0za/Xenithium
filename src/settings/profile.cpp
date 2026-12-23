@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · whether an arch reads a setting: every capability the setting needs is the runtime's, or the arch lists
 // the key itself (a one-setting oddity).
 #include <algorithm>

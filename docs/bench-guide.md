@@ -1,6 +1,6 @@
 # Benchmarking guide
 
-`xenithium-bench` is the engine's benchmark. It is one small program that talks to any server with an
+`blueshift-bench` is the engine's benchmark. It is one small program that talks to any server with an
 OpenAI-compatible API (`/v1/chat/completions`). It measures this engine, the same engine on another machine, another
 engine's server or a hosted API, all in the same way.
 
@@ -45,10 +45,10 @@ What it measures:
 ## Build it
 
 ```bash
-scripts/build-host.sh xenithium-bench      # builds build/xenithium-bench (seconds; no GPU needed)
+scripts/build-host.sh blueshift-bench      # builds build/blueshift-bench (seconds; no GPU needed)
 ```
 
-The program needs no GPU and no Python, and links only the system's C and C++ libraries: copy `build/xenithium-bench`
+The program needs no GPU and no Python, and links only the system's C and C++ libraries: copy `build/blueshift-bench`
 to another Linux machine of the same or a newer distribution and run it there.
 
 ## Your first run
@@ -56,8 +56,8 @@ to another Linux machine of the same or a newer distribution and run it there.
 Start a server (see the [launcher guide](launcher.md)), then:
 
 ```bash
-build/xenithium-bench run --suite quick                  # ~3 min: every headline number once
-build/xenithium-bench run                                # ~13 min: the standard suite, the numbers to quote
+build/blueshift-bench run --suite quick                  # ~3 min: every headline number once
+build/blueshift-bench run                                # ~13 min: the standard suite, the numbers to quote
 ```
 
 The default address is `http://127.0.0.1:8000/v1`, and the model is the first one the server lists.
@@ -65,11 +65,11 @@ The default address is `http://127.0.0.1:8000/v1`, and the model is the first on
 Other commands:
 
 ```bash
-build/xenithium-bench list                       # every suite and scenario, with each parameter's default
-build/xenithium-bench report  RUN                # a finished run's tables again (RUN = its directory)
-build/xenithium-bench compare RUN_A RUN_B        # B against A, metric by metric
-build/xenithium-bench html    RUN                # write the run's HTML page again
-build/xenithium-bench help                       # every option
+build/blueshift-bench list                       # every suite and scenario, with each parameter's default
+build/blueshift-bench report  RUN                # a finished run's tables again (RUN = its directory)
+build/blueshift-bench compare RUN_A RUN_B        # B against A, metric by metric
+build/blueshift-bench html    RUN                # write the run's HTML page again
+build/blueshift-bench help                       # every option
 ```
 
 ## How it measures
@@ -120,8 +120,8 @@ A suite is a ready-made list of scenarios. Choose one with `--suite`:
 To run only some scenarios, list them instead of a suite:
 
 ```bash
-build/xenithium-bench run --scenario decode,concurrency
-build/xenithium-bench run --scenario prefill,needle --set prefill.depths=32000,128000
+build/blueshift-bench run --scenario decode,concurrency
+build/blueshift-bench run --scenario prefill,needle --set prefill.depths=32000,128000
 ```
 
 ## Scenarios
@@ -178,7 +178,7 @@ it checks which optional extras the server accepts and only uses those.
 **A server on another machine**
 
 ```bash
-build/xenithium-bench run --url http://192.0.2.10:8000/v1 --suite quick --name lan-box
+build/blueshift-bench run --url http://192.0.2.10:8000/v1 --suite quick --name lan-box
 ```
 
 `http://host:port` is enough: the tool adds `/v1`. A URL with its own path keeps it.
@@ -187,7 +187,7 @@ build/xenithium-bench run --url http://192.0.2.10:8000/v1 --suite quick --name l
 
 ```bash
 export XEN_BENCH_API_KEY=sk-...        # better than --api-key: an argument shows in the process list
-build/xenithium-bench run --url https://gateway.example.com/v1 --model my-model --suite quick
+build/blueshift-bench run --url https://gateway.example.com/v1 --model my-model --suite quick
 ```
 
 `$OPENAI_API_KEY` works as well when `XEN_BENCH_API_KEY` is not set.
@@ -195,7 +195,7 @@ build/xenithium-bench run --url https://gateway.example.com/v1 --model my-model 
 **A hosted API**
 
 ```bash
-build/xenithium-bench run --url https://api.example.com/v1 --model some-model --strict --suite quick
+build/blueshift-bench run --url https://api.example.com/v1 --model some-model --strict --suite quick
 ```
 
 `--strict` sends standard OpenAI fields only, with nothing extra. Use it for an API that rejects unknown fields.
@@ -203,7 +203,7 @@ build/xenithium-bench run --url https://api.example.com/v1 --model some-model --
 **A server that does not report its context size**
 
 ```bash
-build/xenithium-bench run --url http://192.0.2.10:8000/v1 --model my-model --context 131072 --kv-pool 524288
+build/blueshift-bench run --url http://192.0.2.10:8000/v1 --model my-model --context 131072 --kv-pool 524288
 ```
 
 Without `--context` the tool tries every prompt length; lengths the server refuses show up as errors.
@@ -226,10 +226,10 @@ through another address, add `--power on`.
 Run the same command against both, then compare:
 
 ```bash
-build/xenithium-bench run --url http://192.0.2.10:8000/v1 --suite standard --name server-a
-build/xenithium-bench run --url http://192.0.2.11:8000/v1 --suite standard --name server-b
+build/blueshift-bench run --url http://192.0.2.10:8000/v1 --suite standard --name server-a
+build/blueshift-bench run --url http://192.0.2.11:8000/v1 --suite standard --name server-b
 
-build/xenithium-bench compare ~/.xenithium/bench/runs/*-server-a ~/.xenithium/bench/runs/*-server-b
+build/blueshift-bench compare ~/.xenithium/bench/runs/*-server-a ~/.xenithium/bench/runs/*-server-b
 ```
 
 For a fair comparison:
@@ -244,7 +244,7 @@ For a fair comparison:
 Add notes so you remember later what each run was:
 
 ```bash
-build/xenithium-bench run --note gpu=2xB70 --note build=a1b2c3d --note kv=int8
+build/blueshift-bench run --note gpu=2xB70 --note build=a1b2c3d --note kv=int8
 ```
 
 ## From the launcher, or with one script
@@ -286,7 +286,7 @@ is reported beside it; the page's Decode figure switches between the two and its
 **Before sharing a report**, set a lab name so the page does not show your machine's hostname:
 
 ```bash
-XEN_BENCH_ID=my-lab build/xenithium-bench run --suite quick
+XEN_BENCH_ID=my-lab build/blueshift-bench run --suite quick
 ```
 
 ## Changing a scenario
@@ -294,10 +294,10 @@ XEN_BENCH_ID=my-lab build/xenithium-bench run --suite quick
 Every scenario has parameters with defaults. `list` prints them all. Change one with `--set scenario.key=value`:
 
 ```bash
-build/xenithium-bench run --scenario concurrency --set concurrency.levels=1,8,32,64
-build/xenithium-bench run --scenario decode --set decode.passes=5 --set decode.categories=code,json
-build/xenithium-bench run --scenario prefill --set prefill.depths=8000,32000,128000
-build/xenithium-bench run --scenario decode --set decode.weights=even
+build/blueshift-bench run --scenario concurrency --set concurrency.levels=1,8,32,64
+build/blueshift-bench run --scenario decode --set decode.passes=5 --set decode.categories=code,json
+build/blueshift-bench run --scenario prefill --set prefill.depths=8000,32000,128000
+build/blueshift-bench run --scenario decode --set decode.weights=even
 ```
 
 An unknown scenario, key or value is refused before anything is sent.
@@ -327,3 +327,5 @@ Other useful options:
 | token counts are "estimates" | The server sends no usage in the stream. Rates are close but not exact. |
 
 Exit codes in short: `0` = every request answered, `1` = some failed, `2` = usage or setup error.
+
+<!-- Changed by khr0za. -->

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for QSA decode (kernels/attention/qsa.hpp; the host-only rotary / YaRN / int8 code checks are in
 // test_qsa_host.cpp): the exact top-k select (one launch and chunked + merge, to 262,144 blocks), and the whole decode block over
 // a history past the 2,048-token budget, teacher-forced stage by stage:

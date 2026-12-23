@@ -1,4 +1,5 @@
-// Xenithium · `xenithium-launch --web [ADDR]` (run.hpp).
+// Changed by khr0za.
+// Xenithium · `blueshift-launch --web [ADDR]` (run.hpp).
 #include "run.hpp"
 
 #include <signal.h>
@@ -49,30 +50,30 @@ int run_web_console(const WebOptions &o) {
   std::string error;
   const std::optional<Bind> bind = parse_bind(o.bind.empty() ? kDefaultBind : std::string_view(o.bind), error);
   if (!bind) {
-    std::fprintf(stderr, "xenithium-launch: %s\n", error.c_str());
+    std::fprintf(stderr, "blueshift-launch: %s\n", error.c_str());
     return 2;
   }
   Console console({.paths = paths_of(o), .bind = *bind, .environment = AccessEnvironment::from_process()});
   if (const std::optional<std::string> refused = console.access.refusal()) {
-    std::fprintf(stderr, "xenithium-launch: %s\n", refused->c_str());
+    std::fprintf(stderr, "blueshift-launch: %s\n", refused->c_str());
     return 2;
   }
   HttpServer http([&console](const http::Request &req, const Peer &peer, Response &res) { console.handle(req, peer, res); });
   try {
     http.start(bind->host, bind->port);
   } catch (const std::runtime_error &e) {
-    std::fprintf(stderr, "xenithium-launch: %s\n", e.what());
+    std::fprintf(stderr, "blueshift-launch: %s\n", e.what());
     return 2;
   }
   install_stop_handlers();
   console.start();
   const Bind shown{.host = bind->host == "0.0.0.0" ? std::string("127.0.0.1") : bind->host, .port = http.port(), .loopback = bind->loopback};
-  std::printf("xenithium-launch: the web console is at http://%s/%s\n", shown.text().c_str(),
+  std::printf("blueshift-launch: the web console is at http://%s/%s\n", shown.text().c_str(),
               assets_are_placeholder() ? " (this build holds a placeholder page: the app was built without Node.js)" : "");
   std::printf("  models %s; Ctrl-C stops the console (a server it launched keeps running)\n", tilde(console.paths.models_dir).c_str());
   std::fflush(stdout);
   while (!g_stop_signal) std::this_thread::sleep_for(kSignalPoll);
-  std::printf("\nxenithium-launch: the web console stopped%s\n", console.server.state() == ServerState::stopped ? "" : "; the server keeps running");
+  std::printf("\nblueshift-launch: the web console stopped%s\n", console.server.state() == ServerState::stopped ? "" : "; the server keeps running");
   console.stop();
   http.stop();
   return 0;

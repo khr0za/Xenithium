@@ -1,4 +1,5 @@
-// xenithium-bench: how numbers are written in tables, labels and charts.
+// Changed by khr0za.
+// blueshift-bench: how numbers are written in tables, labels and charts.
 #pragma once
 
 #include <cstdint>

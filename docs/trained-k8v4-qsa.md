@@ -6,7 +6,7 @@ Trained QSA selects which parts of the existing pooled `int8-v4` KV cache to rea
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |
-| `XEN_TRAINED_QSA_DELTA_DIR` | Unset (stock) | Directory readable by Xenithium's checkpoint loader, containing the matching trained indexer tensors for Swift. The loader checks layer geometry and tensor names, shapes and types. The export uses F32 tensors and delta RMSNorm multipliers (stored value + 1). Supply weights separately; none are included. |
+| `XEN_TRAINED_QSA_DELTA_DIR` | Unset (stock) | Directory readable by Blueshift's checkpoint loader, containing the matching trained indexer tensors for Swift. The loader checks layer geometry and tensor names, shapes and types. The export uses F32 tensors and delta RMSNorm multipliers (stored value + 1). Supply weights separately; none are included. |
 | `XEN_TRAINED_QSA_TILED_SCORE` | Off | Set to `1` for the tiled chain scorer. Legal chains have at most 16 rows per segment and 32 total rows. Other legal model layouts not covered by the tile use the untiled trained scorer when otherwise sparse-eligible. | **Recommended: `1`.**
 | `XEN_TRAINED_QSA_POOL_FP16` | Off (FP32 summaries) | Set to `1` to store **completed** four-token summaries in FP16 and widen before FP32 scores. This is lossy. Projections stay resident; query, partial tails, staged keys and current block summaries are not rounded to FP16 by this option. | **Recommended: `1`** (needed by the XMX scorer).
 | `XEN_TRAINED_QSA_TREE` | Off | `1`: draft-tree verifier steps can take the trained sparse walk too. Each eligible segment (covered, long, at most 16 tree rows) goes sparse; the other rows of the step stay dense. Needs `XEN_TRAINED_QSA_TILED_SCORE=1` (startup refuses otherwise). Measured: 3 users at 80k, 165 → 179 tok/s. **Recommended: `1`.** |
@@ -48,7 +48,7 @@ Two Arc Pro B60s, Swift-1.5 27B GPTQ int4 baked, DSpine b16 drafter, 6 slots. Re
 XEN_TRAINED_QSA_DELTA_DIR=/path/to/bank XEN_TRAINED_QSA_TILED_SCORE=1 XEN_TRAINED_QSA_POOL_FP16=1 \
 XEN_TRAINED_QSA_TREE=1 XEN_QSA_XMX_SCORE=1 XEN_QSA_GATHER=1 \
 XEN_QSA_RESIDENT_SNAPSHOTS=1 XEN_QSA_RESIDENT_FORK_COPY=1 XEN_PREFILL_SHARE=0.33 \
-xenithium-server --model ~/models/swift15-27b-int4-baked --tp 2 --slots 6 --kv int8-v4 --kv-pool-tokens 884416 --reserve 2.0 \
+blueshift-server --model ~/models/swift15-27b-int4-baked --tp 2 --slots 6 --kv int8-v4 --kv-pool-tokens 884416 --reserve 2.0 \
   --drafter 1 --drafter-model ~/models/qwen38-27b-dspine-b16 --seg-rows 16 --draft-depths 15,7,4,3 \
   --drafter-tree 7 --drafter-tree-wide 15 --drafter-wide 7 --drafter-tree-seqs 2 --drafter-cut 0.02 --drafter-mtp-from 0 \
   --adaptive-depth 1 --lookup 4 --prefill-chunk 2048 --prefill-select 256 \
@@ -79,3 +79,5 @@ The first candidate cold request waited about 1.05 s longer before model prefill
 In a mixed stock-scheduler burst, retrieval was exact for all four requests in both arms. The 36,864-token extension reused 7,936 short-prefix tokens and stayed dense for all 251 verifier steps. A separate repeated short request reused 7,936 tokens in a different slot via a copied snapshot and also stayed dense. Cold 28,672- and 30,720-token requests ran 58/102 and 39/94 sparse verifier steps respectively, with submissions on all 16 trained layers and both ranks. HTTP decode (stock → candidate, in prompt order) was 74.82 → 78.79, 52.38 → 52.34, 66.10 → 67.50, and 131.76 → 118.78 tok/s. These are individual staggered request rates, not joint throughput or a consistent per-request improvement.
 
 Earlier, separate synchronized long-context DSpine experiments measured 159.76 → 203.01 joint tok/s at 4 × 200,002 tokens (QSA mean/slowest 50.75/46.71), and 164.98 → 192.03 at 5 × 176,073 (38.41/36.52). Both arms retrieved all expected values; their full texts differed. These are benchmark-only workloads, not stock-scheduler or production throughput. They did not reach the near-max per-user targets, and the whole-selector five-user replay was about 15.5 ms for 16 layers per rank per verifier step vs. the 5 ms goal. A separate FP16 audit observed changed top-512 membership; retrieval checks do not establish general output parity. The downstream measurements in this section do not include trained sparse prefill, long restored-prefix sparse decode, or experimental threshold/XMX decode scoring. The separate default-off XMX prefill extension and its limits are documented in [trained QSA XMX prefill](trained-qsa-xmx-prefill.md).
+
+<!-- Changed by khr0za. -->

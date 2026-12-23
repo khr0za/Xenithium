@@ -1,4 +1,5 @@
-// xenithium-probe model35 --dflash-check N: the DFlash 2 drafter on the cards against a host reference
+// Changed by khr0za.
+// blueshift-probe model35 --dflash-check N: the DFlash 2 drafter on the cards against a host reference
 // of the checkpoint's drafter (C++, double sums, the reference implementation's bf16 rounding points), on the features the
 // target produced on the cards. Two cycles: the first drafts after a prefill of N prompt tokens (context = the prefill's
 // features), the second after one 8-row verify of those drafts (context + the verify's kept rows from the step's features).

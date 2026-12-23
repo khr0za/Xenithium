@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // OpenAI-compatible HTTP server over the core's Engine interface.
 // One thread runs an epoll loop over the listening socket, every connection and an
 // eventfd the engine signals once per step; generation requests are parsed, rendered and
@@ -175,7 +176,7 @@ struct Config {
   std::optional<DecodeFloor> decode_floor;
 };
 
-// What --report-launch hides: util/secrets.hpp (shared with xenithium-bench, which hides the same in a run's notes).
+// What --report-launch hides: util/secrets.hpp (shared with blueshift-bench, which hides the same in a run's notes).
 using util::hide_url_credentials;
 using util::secret_name;
 using util::secret_value;

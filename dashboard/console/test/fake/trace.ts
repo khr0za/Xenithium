@@ -1,3 +1,4 @@
+// Changed by khr0za.
 /**
  * The fake engine's request traces (generation-trace levels, the request trace), devices and model shapes.
  * Deterministic: the same prompt gives the same trace, so tests and screenshots are stable. Numbers follow
@@ -144,7 +145,7 @@ const EXAMPLES: Record<string, string> = {
     '\nThirty-two small cores\nwake to read the weights once more,\none token at a time.',
 };
 const GENERIC =
-  ' This reply is recorded for the fake engine. With xenithium-server, the engine writes it and the trace shows every step.';
+  ' This reply is recorded for the fake engine. With blueshift-server, the engine writes it and the trace shows every step.';
 const WRONG = [' for', ' in', ' memory', ' the', ' cache', ' that', ' is', ' each', ' a', ' of'];
 const ALTS = (
   ' memory cache active attention current weights whole pool layer same cost time size read model page quick' +

@@ -1,4 +1,5 @@
-// xenithium-bench mock_run: a synthetic run that fills the report's sections by hand, without a server, for the report
+// Changed by khr0za.
+// blueshift-bench mock_run: a synthetic run that fills the report's sections by hand, without a server, for the report
 // gate (tests/test_bench.cpp). The `mock` command runs a full suite against the fake endpoint instead (mock_endpoint.hpp).
 #include "mock.hpp"
 

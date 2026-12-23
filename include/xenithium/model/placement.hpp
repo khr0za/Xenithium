@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · hot-expert placement that follows the traffic: decayed scores per (MoE layer, expert) from the decode
 // reads, and once a round the exchanges that move the best-scoring cold experts into VRAM in place of the weakest hot
 // ones of the same layer (a layer's hot count never changes). Host only: the engine (qwen38::Model, ModelOptions::

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · starting a server, shared by the launcher's screens and the web console (launching.hpp).
 #include "launching.hpp"
 
@@ -17,8 +18,6 @@ namespace {
 
 // The setup a model without a setup value in its file starts with: scripts/start-server.sh's default card count.
 constexpr const char *kDefaultSetup = "2";
-// The kernel cuts /proc/PID/comm to 15 characters: xenithium-server reads as this.
-constexpr const char *kServerComm = "xenithium-serve";
 // The memory plan of one settings file takes ~0.4 s; past this it is reported as timed out.
 constexpr int kPlanTimeoutMs = 15000;
 constexpr int kMsPerSecond = 1000;
@@ -45,7 +44,7 @@ Values launch_values_of(const Catalog &cat, const Values &defaults, std::string_
 }
 
 std::string launch_env_text(const Catalog &cat, const Values &v, std::string_view source, std::span<const std::string_view> from_environment) {
-  std::string out = "# Written by xenithium-launch from " + std::string(source) + "; read by scripts/start-server.sh (SERVE_ENV).\n"
+  std::string out = "# Written by blueshift-launch from " + std::string(source) + "; read by scripts/start-server.sh (SERVE_ENV).\n"
                     "XEN_MODEL_ENV=\n";  // every value is below: no per-model file under them
   for (const auto &s : cat.specs) {
     if (std::ranges::find(from_environment, std::string_view(s.key)) != from_environment.end()) continue;
@@ -186,7 +185,7 @@ std::optional<RecordedServer> recorded_server(const std::string &state_dir) {
   std::ifstream c("/proc/" + std::to_string(pid) + "/comm");
   std::string comm;
   std::getline(c, comm);
-  if (comm != kServerComm) return std::nullopt;
+  if (!engine_comm(comm, "serve")) return std::nullopt;  // the kernel cuts blueshift-server to 15 characters
   return RecordedServer{.pid = static_cast<pid_t>(pid), .port = port};
 }
 

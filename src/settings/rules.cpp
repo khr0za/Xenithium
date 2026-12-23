@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · rule conditions, what a rule reads, and the rules that hold for every arch.
 #include "xenithium/settings/rule.hpp"
 

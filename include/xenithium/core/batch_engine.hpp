@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The serving engine's step loop over any model that can run several sequences per decode
 // step. Model-agnostic: the model is reached only through StepModel; each arch
 // provides an adapter (qwen38: src/arch/qwen38/step_model.cpp).

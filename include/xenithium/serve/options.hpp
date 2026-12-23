@@ -1,4 +1,5 @@
-// Xenithium · every setting of xenithium-server, parsed once and handed to the serving backend of the checkpoint's arch
+// Changed by khr0za.
+// Xenithium · every setting of blueshift-server, parsed once and handed to the serving backend of the checkpoint's arch
 // (serve/backend.hpp). Each bound field has one entry in the settings catalog (src/settings/catalog/: its key, flag,
 // bounds and description; the default is the initialiser here). A backend reads the fields that apply to it;
 // arch-specific resolution of shared settings (e.g. flint's prefill numerics for `auto`) happens in its backend, never
@@ -10,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/serve/served_name.hpp"
+
 namespace xenithium::serve {
 
 struct Options {
@@ -18,7 +21,7 @@ struct Options {
   std::string chat_template = "auto";  // auto | builtin | jinja | FILE
   std::string host = "0.0.0.0";
   int port = 8000;
-  std::string served_name = "xenithium";
+  std::string served_name{kDefaultServedName};
   bool stub = false;  // GPU-less scripted engine behind the real server
   // --plan [idle]: print the load's memory plan as JSON (no model load) and exit, on the cards' free VRAM now (measured)
   // or on idle cards (the card table's figure: a launch that first stops the server holding them, the gates)

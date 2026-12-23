@@ -1,6 +1,7 @@
-// xenithium-lookahead: how well can a prefill call's routed cold experts be
+// Changed by khr0za.
+// blueshift-lookahead: how well can a prefill call's routed cold experts be
 // named before the layer runs? Scores routing predictors offline on a capture from
-// `xenithium-probe model --pf-route-trace F` (XLA1: per prefill call and layer the attention mixer's
+// `blueshift-probe model --pf-route-trace F` (XLA1: per prefill call and layer the attention mixer's
 // output xa, the MLP mixer's output xm = the router's input, and the MoE's routing ids).
 // A predictor applies layer t's router (bf16 [experts][hidden] from the checkpoint, fp32 sums on the
 // host) to some earlier rows and takes each row's top K; the call's predicted set is the union over
@@ -17,7 +18,7 @@
 // routed (both); recall = both / A, precision = both / P; per 512-row call the bytes a prefetch would
 // copy (P x the blob bytes per card) and the routed cold bytes it would miss. Also the recall over
 // all routed experts (hot or cold), which does not depend on the placement.
-// usage: xenithium-lookahead --model DIR --capture F --hot-rank F.xrc [--hot 23251,22585]
+// usage: blueshift-lookahead --model DIR --capture F --hot-rank F.xrc [--hot 23251,22585]
 // [--k 10,12,16,20,24,32] [--threads T] [--labels a,b..]
 #include <algorithm>
 #include <cmath>
@@ -142,7 +143,7 @@ int main(int argc, char **argv) {
     }
   }
   if (model.empty() || capture.empty() || hot_rank.empty()) {
-    std::fprintf(stderr, "usage: xenithium-lookahead --model DIR --capture F --hot-rank F.xrc [--hot N,N] [--k K,K] [--threads T] [--labels a,b]\n");
+    std::fprintf(stderr, "usage: blueshift-lookahead --model DIR --capture F --hot-rank F.xrc [--hot N,N] [--k K,K] [--threads T] [--labels a,b]\n");
     return 2;
   }
   const std::vector<int> hots = int_list(hot_arg), ks = int_list(k_arg);

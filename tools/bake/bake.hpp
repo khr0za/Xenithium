@@ -1,4 +1,5 @@
-// xenithium-bake: shared pieces of the tool's subcommands.
+// Changed by khr0za.
+// blueshift-bake: shared pieces of the tool's subcommands.
 #pragma once
 
 #include <cstdlib>

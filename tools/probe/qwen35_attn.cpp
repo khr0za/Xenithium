@@ -1,5 +1,6 @@
-// xenithium-probe gqa35: the qwen35 gated full-attention decode block on real weights, both cards.
-// xenithium-probe gqa35 --model DIR [--layers 3,31,63] [--iters I] [--kv-bytes 1|2] [--context N]
+// Changed by khr0za.
+// blueshift-probe gqa35: the qwen35 gated full-attention decode block on real weights, both cards.
+// blueshift-probe gqa35 --model DIR [--layers 3,31,63] [--iters I] [--kv-bytes 1|2] [--context N]
 // Loads every full-attention layer (dense plan, heads split: q_proj | k | v as one W4 matrix per card, o_proj's k half
 // as W4, q / k norms replicated). Correctness per requested layer: a history of ~4,200 tokens (past 4,096: the context
 // cut goes from 1 to 2 tiles per split) of ~N(0, 1) bf16 inputs, steps of 1-4 rows with accepts 1-4; on the first

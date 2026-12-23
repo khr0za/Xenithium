@@ -1,4 +1,4 @@
-// xenithium-probe launch: the cost of one kernel launch on each card, inside a replayed SYCL graph (the decode
+// blueshift-probe launch: the cost of one kernel launch on each card, inside a replayed SYCL graph (the decode
 // steps' form) and eager. One card at a time, no cross-card code. --tp 1 runs device 0 only (with ZE_AFFINITY_MASK=1:
 // card B alone). Kernels: the decode profile's stamp (1 item, writes
 // rdtsc) and a small grid (512 work-groups of 16 items, one float store each). Per card and N:

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · gate placement: the live expert exchange's policy (model/placement.hpp). Written for this engine. Host
 // only: a layer's hot count never changes, the strongest cold expert replaces the weakest hot one only past the
 // hysteresis, the per-layer budget and the round's cap hold (largest gaps first), no_enter keeps an expert out, undo

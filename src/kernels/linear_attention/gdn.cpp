@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Gated DeltaNet decode block.
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "linear_attention/gdn_core.hpp"

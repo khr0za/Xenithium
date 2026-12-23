@@ -1,5 +1,6 @@
-// xenithium-probe gdn35: the qwen35 Gated DeltaNet decode block on real weights, both cards.
-// xenithium-probe gdn35 --model DIR [--layers 0,1,2,62] [--iters I]
+// Changed by khr0za.
+// blueshift-probe gdn35: the qwen35 Gated DeltaNet decode block on real weights, both cards.
+// blueshift-probe gdn35 --model DIR [--layers 0,1,2,62] [--iters I]
 // Loads the requested linear-attention layers (dense plan, heads split: in_proj_qkv | z as one W4 matrix, out_proj's k
 // half as W4, a / b / conv / A_log / dt_bias / norm raw bf16). Inputs are ~N(0, 1) bf16 rows (what a normed residual
 // looks like), the same on both cards. Per layer, a plan of steps with 1-4 rows and accept counts 0-4:

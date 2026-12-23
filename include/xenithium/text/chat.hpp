@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // A model family's chat format: the template that turns OpenAI messages into prompt text,
 // and the parser that turns generated text back into reasoning, content and tool calls.
 // The server and the core are written only against this interface; each arch provides its

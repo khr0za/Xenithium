@@ -1,4 +1,4 @@
-// xenithium-probe wirelat: the cost of one TP2 pair exchange (pair_reduce, card 0 <-> card 1) by mailbox placement,
+// blueshift-probe wirelat: the cost of one TP2 pair exchange (pair_reduce, card 0 <-> card 1) by mailbox placement,
 // rows, wire format and width. Each row chains kChain calls on both cards (interleaved submits, so the host skew is
 // paid once) and reports the steady GPU time per call on each card (calls 16 .. kChain) and one call's kernel time.
 // "none" is the same launch with no peer (launch gap + rounding): a call's exchange cost is its time minus none's.

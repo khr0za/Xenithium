@@ -3,7 +3,7 @@
 // against page-cache reads of the same rows (4 KiB border rows, the last row), the row cache, and the ids against
 // llama.cpp's engram_ids-<layer> dumps when a golden set is given. The synthetic read test always runs.
 //   XEN_DS_GGUF     shard 1 of a DeepSeek-V4.1-Flash GGUF (required for the comparisons)
-//   XEN_DS_PACK     a Xenithium model folder (gguf-pack-ds41): its engram_* config gives the same ids (optional)
+//   XEN_DS_PACK     a Blueshift model folder (gguf-pack-ds41): its engram_* config gives the same ids (optional)
 //   XEN_DS_ROWS     the gguf-py rows file (default: tests/data/engram/iq4nl_rows.bin in the source tree)
 //   XEN_DS_GOLDEN   llama.cpp dump folder with INDEX.json, all stages (optional)
 //   XEN_DS_GOLDEN_IDS  llama.cpp dump folder with ids and rows only, e.g. 4 texts x ~200 tokens (optional)

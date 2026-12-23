@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the benchmarks module: the runs this console keeps, benchmark presets and
 // their estimate, what a preset may choose from (the corpora, the bench's scenarios with their parameters, its suites),
 // a run started against the server (relaunched for a settings preset, put back afterwards) with its
@@ -116,7 +117,7 @@ bench::Run measured_or_404(const BenchModule &m, int64_t id) {
   return *run;
 }
 
-// The run's page of the bench library, with the comparison against another run (`xenithium-bench compare`) in a
+// The run's page of the bench library, with the comparison against another run (`blueshift-bench compare`) in a
 // section of its own.
 std::string report_html(const BenchModule &m, int64_t id, std::optional<int64_t> against) {
   const bench::Run run = measured_or_404(m, id);

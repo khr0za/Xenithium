@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · following a log file as it grows (the server's, a benchmark's, a ranking run's), and what a line of it
 // says: shared by the launcher's screens and the web console, so both mark the same lines as errors and warnings.
 #pragma once
@@ -76,7 +77,7 @@ inline LogTone tone_of(std::string_view line) {
       has("out of memory"))
     return LogTone::error;
   if (s.rfind("launcher: the server", 0) == 0 || has("server: crashed")) return LogTone::error;
-  if (has("\xE2\x9C\x97")) return LogTone::error;  // a failed check (xenithium-bench marks wrong answers with it)
+  if (has("\xE2\x9C\x97")) return LogTone::error;  // a failed check (blueshift-bench marks wrong answers with it)
   if (has("warn") || s.rfind("start-server:", 0) == 0) return LogTone::warning;
   if (has("server: serving") || has("server: stub engine")) return LogTone::ready;
   if (s.rfind("server:", 0) == 0) return LogTone::server;

@@ -1,3 +1,4 @@
+# Changed by khr0za.
 # Xenithium build helpers: the two kinds of targets (SYCL device code, host-only code) and the one-line forms for
 # tools and tests. Every target in the tree is declared through these, so a flag change lands everywhere at once.
 
@@ -30,7 +31,8 @@ function(xenithium_host target)
   target_compile_options(${target} PRIVATE -O2 -Wall -Wextra -fp-model=precise)
 endfunction()
 
-# xenithium_tool(NAME [HOST] SOURCES f.cpp ... LIBS lib ...): an executable in build/. SYCL unless HOST.
+# xenithium_tool(NAME [HOST] SOURCES f.cpp ... LIBS lib ...): an executable in build/. SYCL unless HOST. A tool named
+# blueshift-X also gets its old name: the link build/xenithium-X beside it, and the build target xenithium-X.
 function(xenithium_tool name)
   cmake_parse_arguments(T "HOST" "" "SOURCES;LIBS" ${ARGN})
   add_executable(${name} ${T_SOURCES})
@@ -40,6 +42,12 @@ function(xenithium_tool name)
     xenithium_sycl(${name})
   endif()
   target_link_libraries(${name} PRIVATE ${T_LIBS})
+  if(name MATCHES "^blueshift-(.+)$")
+    set(old xenithium-${CMAKE_MATCH_1})
+    add_custom_command(TARGET ${name} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink ${name} $<TARGET_FILE_DIR:${name}>/${old} VERBATIM)
+    add_custom_target(${old} DEPENDS ${name})
+  endif()
 endfunction()
 
 # xenithium_test(NAME [GPU] [TIMEOUT s] [SOURCE f.cpp] LIBS lib ...): the gate binary xenithium-test-NAME (source

@@ -1,4 +1,5 @@
-// xenithium-bench: the client side of an OpenAI-compatible endpoint.
+// Changed by khr0za.
+// blueshift-bench: the client side of an OpenAI-compatible endpoint.
 // One streamed /chat/completions request = one connection; Client:chat time-stamps every event as its bytes arrive
 // and returns a Sample. Nothing here is specific to this engine: the extensions a request may carry (ignore_eos,
 // top_k, chat_template_kwargs.enable_thinking, stream_options.include_usage) are listed in Capabilities, probed once
@@ -137,7 +138,7 @@ class Client {
   double timeout_s_;
 };
 
-// A card the endpoint's model runs on (xenithium-server lists them in GET models; --gpu names them otherwise).
+// A card the endpoint's model runs on (blueshift-server lists them in GET models; --gpu names them otherwise).
 struct Device {
   std::string name;
   uint64_t memory_bytes = 0;  // as the driver reports it; 0 = not known
@@ -154,11 +155,11 @@ struct ModelInfo {
   int64_t kv_pool_tokens = 0;
   int tensor_parallel = 0;
   std::vector<Device> devices;
-  std::string owned_by;  // the engine as the endpoint names it ("xenithium", "vllm", "llamacpp"); empty = not reported
-  // What the server runs (xenithium-server: build, oneapi, drafter) and, when it was started with --report-launch, how
+  std::string owned_by;  // the engine as the endpoint names it ("blueshift", "vllm", "llamacpp"); empty = not reported
+  // What the server runs (blueshift-server: build, oneapi, drafter) and, when it was started with --report-launch, how
   // (launch.args, launch.env); empty = not reported.
   std::string build, oneapi, drafter;
-  util::Machine machine;  // the server's machine (xenithium-server: machine); an empty kernel = not reported
+  util::Machine machine;  // the server's machine (blueshift-server: machine); an empty kernel = not reported
   std::vector<std::string> launch_args;
   std::vector<std::pair<std::string, std::string>> launch_env;
 };

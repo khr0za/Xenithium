@@ -431,7 +431,7 @@ std::vector<float> run(const Tiny &t, const std::vector<int32_t> &ids, int T) {
 
 bool same(const std::vector<float> &a, const std::vector<float> &b) { return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * 4); }
 
-// The verify path of xenithium-inkling2-quality --parity: a prompt chunk of `pre` rows, then windows of T rows. Each
+// The verify path of blueshift-inkling2-quality --parity: a prompt chunk of `pre` rows, then windows of T rows. Each
 // window first runs with wrong ids after its first row (a rejected draft), then again with the true ids at the same
 // position. The logits of the second runs.
 std::vector<float> run_rejected(const Tiny &t, const std::vector<int32_t> &ids, int pre, int T) {

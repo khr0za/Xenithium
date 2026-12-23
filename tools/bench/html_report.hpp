@@ -1,4 +1,5 @@
-// xenithium-bench: a run as one HTML page - the headline figures, the run over time with the cards' power, each
+// Changed by khr0za.
+// blueshift-bench: a run as one HTML page - the headline figures, the run over time with the cards' power, each
 // scenario's charts and table, and the setup.
 // The page is self-contained on purpose: one file, inline style, SVG and script (html_assets.cpp), no font or other
 // request. It opens offline and reads the same years from now; without its script it loses only the interaction

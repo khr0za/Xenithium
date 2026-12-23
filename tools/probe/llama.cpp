@@ -1,14 +1,15 @@
-// xenithium-probe, the llama (Nanbeige4.3-33B) subcommands.
+// Changed by khr0za.
+// blueshift-probe, the llama (Nanbeige4.3-33B) subcommands.
 // w4load (arch llama): one or more layers' int4 g32 + zero-point Linears through DenseStore (W4Layout:ct_zp: the codes
 // as W4 blocks, bf16 scales -> fp16 [k/32][n], zero points -> nibbles [k/64][n], registered for the W4 GEMMs). Per card
 // slice: w4a16_gemm_rows at 4 rows vs w4zp_ref on a slice rebuilt on the host from the raw tensors (independently of the
 // store), run-to-run identity, and the time of the matrix alone; with several layers loaded, each role is also timed
 // rotated over its copies (the matrices past the L2: the honest GB/s).
-// xenithium-probe w4load --model DIR [--layers 0,3 | all] [--iters I] [--threads T] [--tp 1|2]
+// blueshift-probe w4load --model DIR [--layers 0,3 | all] [--iters I] [--threads T] [--tp 1|2]
 // w4pf (arch llama): the many-row (prefill) W4 GEMMs on the zero-point matrices (the dequantised mode, w4a16_rows.cpp)
 // per shape 12-15 and the default, card 0's TP slice of one layer: gate|up (w4a16_gemm_pf_swiglu), down, q|k|v and o
 // (w4a16_gemm_pf), at --rows m (default 512,2048); ms (median of --iters), TFLOPS (2 m n k).
-// xenithium-probe w4pf --model DIR [--layers 0] [--rows 512,2048] [--iters I] [--tp 1|2]
+// blueshift-probe w4pf --model DIR [--layers 0] [--rows 512,2048] [--iters I] [--tp 1|2]
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

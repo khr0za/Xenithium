@@ -1,4 +1,5 @@
-// xenithium-probe's run-wide flags (probe.hpp), set by main.cpp's option parser, and the helpers every command shares.
+// Changed by khr0za.
+// blueshift-probe's run-wide flags (probe.hpp), set by main.cpp's option parser, and the helpers every command shares.
 #include <vector>
 #include <string>
 #include <stdexcept>
@@ -83,7 +84,7 @@ int g_q38_qsa_prefill_rows = 64;
 bool g_q38_prefill_owner_rows = false;
 bool g_q38_ple_read_ahead = true;
 bool g_q38_ple_ram = false;  // --ple-ram 0|1
-bool g_kv_v4_centre = false;  // --kv-v4-centre 0|1: xenithium-probe model with --kv-v4 1, ModelOptions::kv_v_mean
+bool g_kv_v4_centre = false;  // --kv-v4-centre 0|1: blueshift-probe model with --kv-v4 1, ModelOptions::kv_v_mean
 int g_q38_moe_dn_ks = 0;
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).
@@ -120,7 +121,7 @@ std::string g_pf_graph_sizes = "16,32,64,96,127";
 std::string g_moe_cpu = "off";
 int g_moe_cpu_pct = 70, g_moe_cpu_threads = 8, g_moe_cpu_min_cold = 2;  // --moe-cpu-min-cold N
 // --pf-route-trace F: probe model writes every prefill call's MoE inputs and
-// routing to F (XLA1, model.cpp) and exits; xenithium-lookahead scores routing predictors on it.
+// routing to F (XLA1, model.cpp) and exits; blueshift-lookahead scores routing predictors on it.
 std::string g_pf_route_trace;
 // --lp-time N: probe serve times only a P-token prefill plain vs with prompt
 // logprobs on the many-row head, N alternating runs each, prints the medians and a hash of the records

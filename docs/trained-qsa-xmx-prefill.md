@@ -15,7 +15,7 @@ export XEN_ONEAPI=/opt/intel/oneapi/2025.3
 source scripts/oneapi-env.sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER="$XEN_ONEAPI/bin/icpx" -DXENITHIUM_SYCL_DEVICE=bmg
-cmake --build build --target xenithium-server xenithium-test-qsa-host xenithium-test-server
+cmake --build build --target blueshift-server xenithium-test-qsa-host xenithium-test-server
 ctest --test-dir build -R '^(qsa-host|server)$' --output-on-failure
 ```
 
@@ -26,7 +26,7 @@ export XEN_TRAINED_QSA_DELTA_DIR=/path/to/verified/sidecar-directory
 export XEN_TRAINED_QSA_TILED_SCORE=1 XEN_TRAINED_QSA_POOL_FP16=1
 export XEN_TRAINED_QSA_PREFILL_XMX=1  # unset this for the dense-prefill control
 # Optional, default 32768: export XEN_TRAINED_QSA_PREFILL_MIN_POS=32768
-build/xenithium-server --model /path/to/compatible/swift --drafter 1 \
+build/blueshift-server --model /path/to/compatible/swift --drafter 1 \
   --drafter-model /path/to/compatible/drafter --drafter-tree 0 --drafter-mtp-from 0 \
   --host 127.0.0.1 --port 18102 --tp 2 --slots 1 --context 262144 \
   --kv-pool-tokens 262144 --kv int8-v4 --prefill-attn int8-fast \
@@ -43,3 +43,5 @@ Use the same frozen native prompt IDs, greedy settings and output limit in both 
 - **Earlier downstream prefix-cache controls (XMX not involved):** same prefix-cache flags, five configured slots, three distinct 8,007-ID prompts, each cold then repeated, 128 greedy outputs. Cold receipts reused **0** tokens; repeats reused **7,936** in both stock and cache-safe trained-decode arms. All six text hashes matched across builds. Cold and hit median TTFT were respectively **2729.908 / 75.667 ms stock** and **2728.391 / 74.177 ms cache-safe**. These are cache/dense-fallback controls, not measurements of XMX or prefix-cache gains from this patch.
 
 Neither one prompt nor one sampled layer proves general output quality. See the PR description for the exact public-head build and dispatch validation scope.
+
+<!-- Changed by khr0za. -->

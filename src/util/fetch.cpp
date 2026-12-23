@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · media URLs: data: in place, http(s) GET with redirects, size cap and timeout. Written for
 // this engine (POSIX sockets; TLS by util/tls).
 #include "xenithium/util/fetch.hpp"
@@ -285,7 +286,7 @@ bool fetch_url(const std::string &url0, const FetchOptions &opt, std::string &bo
     const bool v6 = u.host.find(':') != std::string::npos;
     const bool def = (!https && u.port == "80") || (https && u.port == "443");
     std::string req = "GET " + u.path + " HTTP/1.1\r\nHost: " + (v6 ? "[" + u.host + "]" : u.host) + (def ? "" : ":" + u.port) +
-                      "\r\nUser-Agent: xenithium\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+                      "\r\nUser-Agent: blueshift\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
     std::string werr;
     if (!st.write_all(req, deadline, werr)) return err = "fetching " + u.host + ": " + werr, false;
 

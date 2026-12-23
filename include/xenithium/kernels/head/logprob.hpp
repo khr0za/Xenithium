@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · log-softmax statistics of logits rows on the card.
 // Logprobs are log-softmax values over the full vocabulary of the
 // bf16-rounded logits. A row's logits are split over the cards (vocab halves), so each card

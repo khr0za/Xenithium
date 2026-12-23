@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the GDN decode core (internal: gdn.cpp instantiates the 4-row segments, gdn_core8.cpp the 8-row ones, both
 // at 128 GRF; gdn_core16.cpp the 16-row tree in the 256-GRF library). See gdn.hpp for the semantics and the row protocol.
 #pragma once

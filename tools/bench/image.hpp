@@ -1,4 +1,5 @@
-// xenithium-bench: the pictures of the image-input scenario, made in the tool (no image files, no library).
+// Changed by khr0za.
+// blueshift-bench: the pictures of the image-input scenario, made in the tool (no image files, no library).
 // A picture is a grid of plainly coloured cells, so a question about it has one checkable answer ("which colour is
 // the centre cell?"). It is sent as a PNG in a data: URL, the form every OpenAI-compatible vision endpoint takes.
 #pragma once

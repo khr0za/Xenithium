@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Xenithium console: not built</title>
+<title>Blueshift console: not built</title>
 <style>
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; color: #1b2233; }
   code, pre { font-family: ui-monospace, monospace; background: #f1f3f7; border-radius: 4px; }
@@ -13,7 +13,7 @@
 </head>
 <body>
 <h1>The console's app is not in this build</h1>
-<p>This <code>xenithium-launch</code> was built without Node.js, so it holds this page instead of the web console.
+<p>This <code>blueshift-launch</code> was built without Node.js, so it holds this page instead of the web console.
 The backend runs: its API answers under <code>/api/</code>.</p>
 <p>To build the app into the launcher, run this in the repository; it finds Node.js (or offers to download it into
 the project's <code>.cache/node/</code>) and builds again:</p>
@@ -21,9 +21,10 @@ the project's <code>.cache/node/</code>) and builds again:</p>
 scripts/console.sh restart</pre>
 <p>By hand: install Node.js 20.19+ or 22.12+ (with npm), then
 <code>cmake -S . -B build -DXENITHIUM_NPM=$(command -v npm)</code> and
-<code>cmake --build build --target xenithium-launch</code>. CMake runs <code>npm ci</code> (when
+<code>cmake --build build --target blueshift-launch</code>. CMake runs <code>npm ci</code> (when
 <code>dashboard/console/node_modules</code> is missing) and <code>npm run build</code> in <code>dashboard/console</code>,
 and embeds its <code>dist/</code>. <code>-DXENITHIUM_CONSOLE=OFF</code> builds this page on purpose. The guide is
 <code>docs/console.md</code>.</p>
 </body>
 </html>
+<!-- Changed by khr0za. -->

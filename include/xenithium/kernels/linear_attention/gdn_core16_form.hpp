@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · how the GDN decode core runs one sequence's 9-16-row verify step (a 16-row draft tree, or the step after
 // one), as a pure function of the launch profile and the call. Both forms run the same expressions on the same values in
 // the same order, so the choice moves no bit, only how many work-groups a core holds and how many launches the step takes.

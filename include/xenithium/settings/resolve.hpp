@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the resolver: one configuration from its layers, the way scripts/start-server.sh layered them, last wins:
 //   defaults < the model's file < the setup's file < the caller's environment < the settings file < flags
 // (the caller's XEN_MODEL_ENV wins over the settings file's). The model's file is models/<id>.env (a user file replaces
@@ -60,7 +61,7 @@ struct Resolved {
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> process_environment();
 
 // How a command line names the server (scripts/start-server.sh runs it from the project folder).
-inline constexpr std::string_view kServerProgram = "./build/xenithium-server";
+inline constexpr std::string_view kServerProgram = "./build/blueshift-server";
 
 // The equivalent explicit command line: every flag entry in catalog order at its resolved value (one per flag: the
 // entry the arch reads), a flag left out when its value is empty and that is its default or the field's initialiser

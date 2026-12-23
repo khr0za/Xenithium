@@ -1,4 +1,5 @@
-// xenithium-bake dense-tune: AutoRound W4A8 of a dense model's MLPs (qwen35, the 27B), from its W4A16 GPTQ export
+// Changed by khr0za.
+// blueshift-bake dense-tune: AutoRound W4A8 of a dense model's MLPs (qwen35, the 27B), from its W4A16 GPTQ export
 // The dense MLP is one "expert" with weight 1 (ArShape experts 1, top-1), so the
 // routed experts' tuner (autoround.hpp) runs it as is: gate_up [2I][H] = gate rows then up rows, down [H][I], 128-k
 // weight groups, the A8 fake quant per (row, 128-k group) of x and of h (the dense W4A8 prefill's quantiser).
@@ -8,7 +9,7 @@
 // [rows][H]): L<l>-a8-x.bin (the MLP input on the W4A8 path), L<l>-a8-res.bin (its residual before the MLP add),
 // L<l>-a16-res.bin and L<l>-a16-mlp.bin (the W4A16 path's residual and MLP output). The block objective:
 // || res_q + m(x_q) - (res_fp + m_fp) ||^2 -> T = res_fp + m_fp - res_q, G = 1.
-// xenithium-bake dense-tune --model W4A16_DIR --cap DIR --layers A-B --seqlen 2048 [--samples N] [--eval 8]
+// blueshift-bake dense-tune --model W4A16_DIR --cap DIR --layers A-B --seqlen 2048 [--samples N] [--eval 8]
 // [--iters 200] [--out DIR] [--gpus N]
 // --out: per layer DIR/mlp-L<l>.safetensors with gate_proj / up_proj / down_proj in the export's GPTQ layout.
 #include <sys/stat.h>
@@ -165,7 +166,7 @@ int cmd_dense_tune(const Args &a) {
   return 0;
 }
 
-// xenithium-bake dense-assemble --model SRC --tuned DIR --out DST: SRC with every tensor of DIR's *.safetensors written over
+// blueshift-bake dense-assemble --model SRC --tuned DIR --out DST: SRC with every tensor of DIR's *.safetensors written over
 // its namesake (same dtype and bytes, in place at the same offsets): a shard that holds one is copied, the rest of SRC is
 // hard-linked. A DST that exists is replaced shard by shard.
 int cmd_dense_assemble(const Args &a) {

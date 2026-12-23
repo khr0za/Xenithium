@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen35 dense SwiGLU MLP on the cards.
 //
 // TP by intermediate column over the two cards: each card holds gate | up rows [2 I/2][H] as one W4

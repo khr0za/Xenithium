@@ -1,5 +1,6 @@
+// Changed by khr0za.
 // Xenithium · the browser app inside the launcher: every file of the console's dist/ (or the placeholder page of a
-// build without Node), written into a C++ source at build time by xenithium-console-embed, served with ETags. Routing
+// build without Node), written into a C++ source at build time by blueshift-console-embed, served with ETags. Routing
 // is by hash (#/serve), so the app is one index.html and its assets; /THIRD-PARTY-NOTICES.txt is a file like the others.
 #pragma once
 
@@ -21,7 +22,7 @@ struct Asset {
 };
 
 namespace embedded {
-// Defined by the generated source (xenithium-console-embed).
+// Defined by the generated source (blueshift-console-embed).
 extern const Asset kAssets[];
 extern const std::size_t kAssetCount;
 extern const bool kPlaceholder;  // the page saying how to build the app, not the app

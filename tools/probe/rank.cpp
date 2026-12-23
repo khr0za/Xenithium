@@ -1,6 +1,7 @@
-// xenithium-probe rank: a hot-expert ranking (XRC1, model/route_counts.hpp) for a MoE checkpoint, from the decode routes
+// Changed by khr0za.
+// blueshift-probe rank: a hot-expert ranking (XRC1, model/route_counts.hpp) for a MoE checkpoint, from the decode routes
 // of real chat turns. The server reads it with --hot-rank (XEN_HOT_RANK); scripts/make-hot-rank.sh runs this.
-// xenithium-probe rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N]
+// blueshift-probe rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N]
 // [--hot N] [--hot-rank F.xrc] [--trace-out F.xrt] [--moe-cpu MODE --moe-cpu-pct P --moe-cpu-threads N]
 // F.jsonl: one OpenAI request per line ({"id", "messages", "max_tokens"}), rendered by the checkpoint's chat template
 // (the server's defaults: generation prompt, thinking as the template decides), prefilled, then greedy decode until an
@@ -259,7 +260,7 @@ int cmd_rank(int argc, char **argv) {
     }
   }
   if (dir.empty() || prompts.empty() || out.empty() || gen < 1) {
-    std::fprintf(stderr, "usage: xenithium-probe rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N] [--hot N] [--hot-rank F.xrc] [--trace-out F.xrt] [--moe-cpu off|auto|avx512|avx2 --moe-cpu-pct P --moe-cpu-threads N]\n");
+    std::fprintf(stderr, "usage: blueshift-probe rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N] [--hot N] [--hot-rank F.xrc] [--trace-out F.xrt] [--moe-cpu off|auto|avx512|avx2 --moe-cpu-pct P --moe-cpu-threads N]\n");
     return 2;
   }
   const std::string arch = arch_of(dir);

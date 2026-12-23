@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate G3 for the FP8 routed experts (MoeShape::fp8, kernels/moe/moe_fp8.hpp): E4M3 codes with 128 x 128 block scales,
 // widened in the DPAS tile.
 //

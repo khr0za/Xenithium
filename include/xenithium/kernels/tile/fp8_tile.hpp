@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · FP8 E4M3 weight tiles on XMX (Xe2 DPAS has no FP8 input): W8A16.
 // Layout: the bf16 tile layout (bf16_tile.hpp) with one byte per element - block
 // (128-k group g, 16-column tile t) is 2048 bytes at (g * tiles + t) * 2048, 8 DPAS

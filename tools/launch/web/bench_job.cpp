@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · one benchmark run, the body of its job (bench_job.hpp).
 #include "bench_job.hpp"
 
@@ -58,7 +59,7 @@ std::string prompts_note(const std::optional<DocumentPrompts> &documents) {
          std::to_string(documents->output_tokens) + " tokens";
 }
 
-// "decode passes=2; prefill depths=8000,32000 runs=1": the steps as `xenithium-bench --set` would write them.
+// "decode passes=2; prefill depths=8000,32000 runs=1": the steps as `blueshift-bench --set` would write them.
 std::string steps_note(const std::vector<BenchPhase> &phases) {
   std::string out;
   for (const BenchPhase &p : phases) {

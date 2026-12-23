@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · what is generated from the catalog: the server's --help, the snapshot that records every default, range
 // and visibility in review (tests/data/settings_catalog.json).
 #pragma once
@@ -7,7 +8,7 @@
 
 namespace xenithium::settings {
 
-// xenithium-server --help: per group, each flag with its value, default and the first sentence of its description;
+// blueshift-server --help: per group, each flag with its value, default and the first sentence of its description;
 // `all` adds the hidden settings' flags.
 [[nodiscard]] std::string help_text(bool all);
 

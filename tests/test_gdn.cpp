@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for the Gated DeltaNet decode block (kernels/linear_attention/gdn.hpp): projections, conv window, gates,
 // delta-rule recurrence, gated norm, out_proj and the two-card sum; and the speculative-row
 // protocol (rows are pending until the next step's accept count).

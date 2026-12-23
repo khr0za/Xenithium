@@ -21,6 +21,10 @@ implementation https://github.com/liranringel/ddtree (MIT licensed). No code fro
 with Xenithium; should any ever be incorporated, this file must additionally carry its copyright notice and
 license text as the MIT license requires.
 
+Blueshift is a changed version of Xenithium by Niluthon. Changes by khr0za.
+Each changed file says so in a comment. Two changed files cannot hold a comment: dashboard/console/src/design/tokens.json
+and tests/data/settings_catalog.json.
+
 ggml / llama.cpp — the GGUF quantisation formats that the GGUF expert paths read.
 Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
 Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,

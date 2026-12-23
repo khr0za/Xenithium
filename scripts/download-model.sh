@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Changed by khr0za.
 # Download a Hugging Face model repository into the models folder, ready to serve.
 #
 #   scripts/download-model.sh <huggingface-repo> [local-name]
@@ -10,7 +11,7 @@
 # its weights in git-LFS, as nearly every checkpoint does. A gated repo needs HF_TOKEN set first.
 #
 # What the folder must contain to be a usable checkpoint is documented in docs/models.md; the
-# Hugging Face repository for every checkpoint and drafter Xenithium is tested with is in the
+# Hugging Face repository for every checkpoint and drafter Blueshift is tested with is in the
 # README's "Supported models" table. Point the server (or a per-model settings file) at the
 # folder it creates:  XEN_MODEL=~/models/<local-name>.
 set -euo pipefail

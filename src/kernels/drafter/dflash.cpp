@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the DFlash 2 drafter's own kernels (see dflash.hpp for the semantics).
 #include "xenithium/kernels/drafter/dflash.hpp"
 

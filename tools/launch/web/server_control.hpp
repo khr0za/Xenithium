@@ -1,7 +1,8 @@
+// Changed by khr0za.
 // Xenithium · the server the console runs: launch, restart (drain first), stop, cancel, and what state it is in.
 // The same server is found and controlled whoever started it: the console (scripts/start-server.sh with the model's
 // settings, as the terminal launcher does), the terminal launcher (build/launch/server.pid), or a start by hand (any
-// running xenithium-server, without its log). State comes from the process, the engine's own state (the status
+// running blueshift-server, without its log). State comes from the process, the engine's own state (the status
 // endpoint and the event stream's state events) and, for an engine without them, its log lines.
 //
 //   stopped -> loading -> warming -> serving -> draining (restart) -> restarting -> warming -> serving
@@ -82,7 +83,7 @@ class ServerControl {
   ServerControl(const ServerControl &) = delete;
   ServerControl &operator=(const ServerControl &) = delete;
 
-  // Finds a running server (the pid file, else any xenithium-server) and starts watching. The server outlives the
+  // Finds a running server (the pid file, else any blueshift-server) and starts watching. The server outlives the
   // console: destroying this object stops the watching only.
   void start();
 

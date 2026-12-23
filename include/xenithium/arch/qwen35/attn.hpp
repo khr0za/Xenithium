@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen35 gated full-attention weights per (card, layer) for kernels:gqa_decode.
 //
 // Dense plan (heads split): q_proj by whole heads (query | gate per head, 12 heads per card) with k_proj and v_proj's

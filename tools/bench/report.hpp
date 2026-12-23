@@ -1,4 +1,5 @@
-// xenithium-bench: a run as data - what was measured against which endpoint - its file form (results.json) and its
+// Changed by khr0za.
+// blueshift-bench: a run as data - what was measured against which endpoint - its file form (results.json) and its
 // renderings (the console tables, a comparison of two runs, the headline numbers other tools read).
 #pragma once
 
@@ -24,17 +25,17 @@ struct RunInfo {
   std::string timestamp;  // "20261116-200500" local time: sorts by time
   std::string host;  // where the tool ran
   std::string endpoint;
-  std::string engine = {};  // the endpoint's owned_by ("xenithium", "vllm"); empty = not reported (runs from before)
-  // What the server runs and how it was started, as it reports it (xenithium-server's GET /v1/models): its build's git
+  std::string engine = {};  // the endpoint's owned_by ("blueshift", "vllm"); empty = not reported (runs from before)
+  // What the server runs and how it was started, as it reports it (blueshift-server's GET /v1/models): its build's git
   // revision, the oneAPI compiler, the drafter ("none", "mtp", "dflash2", "dspine", "...+mtp"); with --report-launch its
   // arguments after the program and the XEN_ variables it saw. Empty = not reported.
   std::string engine_build = {}, engine_oneapi = {}, engine_drafter = {};
   std::vector<std::string> server_args = {};
   std::vector<Label> server_env = {};
-  // Every setting the server read with where its value came from, as xenithium-server answers GET
+  // Every setting the server read with where its value came from, as blueshift-server answers GET
   // /xenithium/v1/config, kept whole (the run file's server_config). nullopt for an endpoint without it.
   std::optional<json::Value> server_config = std::nullopt;
-  std::vector<std::string> command = {};  // this run's xenithium-bench arguments after `run` (--api-key hidden)
+  std::vector<std::string> command = {};  // this run's blueshift-bench arguments after `run` (--api-key hidden)
   std::string model;
   int64_t context_tokens = 0;
   int64_t kv_pool_tokens = 0;  // the endpoint's shared KV pool, where it reports one

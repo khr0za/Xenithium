@@ -27,7 +27,7 @@ XEN_TRAINED_QSA_TREE=1 XEN_TRAINED_QSA_PREFILL_XMX=0 XEN_TRAINED_QSA_PREFILL_MER
 XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG=0 XEN_PF_SUBTILE_SKIP=0 \
 XEN_QSA_XMX_SCORE=1 XEN_QSA_GATHER=1 XEN_QSA_RESIDENT_SNAPSHOTS=1 XEN_QSA_RESIDENT_FORK_COPY=1 \
 XEN_PREFILL_SHARE=0.33 \
-xenithium-server --model ~/models/swift15-27b-int4-baked --tp 2 --card 0 --slots 6 \
+blueshift-server --model ~/models/swift15-27b-int4-baked --tp 2 --card 0 --slots 6 \
   --kv int8-v4 --kv-pool-tokens auto --reserve 2.0 --graphs 1 --warmup 1 \
   --drafter 1 --drafter-model ~/models/qwen38-27b-dspine-b16 --drafter-int4 1 --draft-vocab 98304 \
   --seg-rows 16 --step-rows 0 --draft-depths 15,7,4,3 --adaptive-depth 1 --unequal-segments 1 \
@@ -69,7 +69,7 @@ Every setting below is on master; the table names the pull request that added it
 |---|---|---|
 | #3 | trained K8V4 QSA: `XEN_TRAINED_QSA_DELTA_DIR` (the bank), `XEN_TRAINED_QSA_TILED_SCORE`, `XEN_TRAINED_QSA_POOL_FP16`, `XEN_TRAINED_QSA_PREFILL_XMX` | 2x B60, DSpine b16. Three frozen 8,007-token cold / repeat pairs: identical completions, decode 114.35 → 114.38 tok/s cold, 115.27 → 115.22 on prefix hits |
 | #4 | draft trees on `--kv int8-v4` (`--drafter-tree 7` with int8-v4 KV) | 2x B60, one stream, DSpine b16, 8,007 input tokens, 400 greedy outputs, 16,384-token pool. Only `--drafter-tree` changed (0 vs 7): identical text |
-| #5 | `XEN_DRAFT_GRAPHS` (cap on the drafter's pass graphs, default 96) | 2x B60, DSpine b16, 6 slots, two `xenithium-bench --suite agents` runs on one boot: VRAM flat once the cap is reached, 0 failed. A reviewer's 2x B70 soak at 16 slots: 0 server errors |
+| #5 | `XEN_DRAFT_GRAPHS` (cap on the drafter's pass graphs, default 96) | 2x B60, DSpine b16, 6 slots, two `blueshift-bench --suite agents` runs on one boot: VRAM flat once the cap is reached, 0 failed. A reviewer's 2x B70 soak at 16 slots: 0 server errors |
 | #6 | DSpine b16 against this checkpoint's GPTQ int4 `lm_head` (`--drafter-model` = DSpine with this model) | 2x B60, TP2, 6 slots, the command above |
 | #7 | `--mtp-depth` up to 6 (MTP layer only, no block drafter; on master it sets a lone sequence's depth) | a reviewer's 2x B70: depth 6 gives 3.04 vs 2.65 tokens per step, 22.0 vs 18.1 ms per step, agent mix 137 vs 146 tok/s. The default stays 3 |
 | #8 | `XEN_QSA_GATHER`, `XEN_QSA_XMX_SCORE`, `XEN_TRAINED_QSA_TREE`, `XEN_QSA_RESIDENT_SNAPSHOTS`, `XEN_QSA_RESIDENT_FORK_COPY`, `XEN_PREFILL_SHARE`, `XEN_TRAINED_QSA_PREFILL_MERGED`, `XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG`, `XEN_PF_SUBTILE_SKIP`, `XEN_REQ_LOG`, `--prefill-select` on int8-v4 KV, and the QSA preset | 2x B60, TP2, DSpine b16, K8V4 KV, 6 slots, the xq.11 column above |
@@ -138,3 +138,5 @@ Compared with the bare defaults on the same build (bench `standard`):
 ## Diagnostics: leave them off
 
 `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_PF_LOG`, `XEN_REQ_LOG`, `XEN_QSA_SCORE_CHECK` and `XEN_QSA_PACK_CHECK` only add logging or reference checks. `XEN_QSA_TRIAL_ROUTE_LOG` alone writes one line per stream per step, about 50 MB a day under agent load.
+
+<!-- Changed by khr0za. -->

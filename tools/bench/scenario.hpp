@@ -1,4 +1,5 @@
-// xenithium-bench: a scenario is one benchmark case family (decode, prefill...). It declares its parameters and
+// Changed by khr0za.
+// blueshift-bench: a scenario is one benchmark case family (decode, prefill...). It declares its parameters and
 // measures against a Session. Adding one = a file in scenarios/ and a line in registry.cpp.
 #pragma once
 

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The two-card sums' bits on both cards for every row count and slot width.
 // The four-card forms (test_quad: the mailbox; test_quad_split: the split sum; test_quad_sum_norm: a pending owner sum
 // taken into the HC mixer's combine + norm) when four cards are visible.

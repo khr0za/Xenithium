@@ -8,7 +8,7 @@ This check measures KLD(P_ref || P_test) in nats per token, over all 202,048 ids
 
 ## Results, 2026-12-23
 
-Two Arc Pro B70 at 150 W, W8 g32 weights, BF16 KV, BF16 card sums, `xenithium-probe`. The setting is `XEN_W8_PF_A8`: the
+Two Arc Pro B70 at 150 W, W8 g32 weights, BF16 KV, BF16 card sums, `blueshift-probe`. The setting is `XEN_W8_PF_A8`: the
 activations of prompt calls. Speed: one 16,384-token prompt, median of 3. KLD: the highest mean of the sets.
 
 | Model | `off` (BF16) | `group` (INT8, the default) | `row` |
@@ -39,7 +39,7 @@ log-prob below -16.
 - [ ] Disk: a set takes 2.1 GB as `.kld` and 4.1 GB as `.f32`. Do not use `/tmp` on desktop, it is RAM.
 - [ ] RAM for the Hugging Face run: the checkpoint is 56 GiB. A `coordinator run` command on desktop is limited to
       65 GB, which leaves almost no room. Use a job with a higher limit, or use the engine's BF16 run as the reference.
-- [ ] `xenithium-probe` is built. Its command `muse-logits` writes the engine's logits, `[chunks][255][202048]` in fp32. The
+- [ ] `blueshift-probe` is built. Its command `muse-logits` writes the engine's logits, `[chunks][255][202048]` in fp32. The
       command passed a syntax check only: **it has not run on a card.** The engine rounds each logit to BF16.
 - [ ] The kernel tests pass on a card, in this order: `xenithium-test-w8g32`, `xenithium-test-gqa-muse`, then the older
       `xenithium-test-gqa`, `xenithium-test-gqa128`, `xenithium-test-gqa-flint` and `xenithium-test-dflash`. The build log shows no spill.
@@ -89,7 +89,7 @@ Do this step first. It separates an engine error from the loss of W8. Run the pr
 
 ```bash
 for s in code math wiki long; do
-  xenithium-probe muse-logits --model $REF --tokens $OUT/$s.tok --out $OUT/$s.bf16.f32 --dense-bytes 2 --kv-bytes 2
+  blueshift-probe muse-logits --model $REF --tokens $OUT/$s.tok --out $OUT/$s.bf16.f32 --dense-bytes 2 --kv-bytes 2
 done
 for s in code math wiki long; do
   $PY scripts/muse_kld.py score --tokens $OUT/$s.tok --ref $OUT/$s.hf.kld --test $OUT/$s.bf16.f32 --max-kld 0.002
@@ -104,7 +104,7 @@ done
 ```bash
 $PY scripts/muse_kld.py tokens --model $REF --text $OUT/code.txt --chunks 1 --out $OUT/code1.tok
 for r in 0 1 4 16; do
-  xenithium-probe muse-logits --model $REF --tokens $OUT/code1.tok --out $OUT/code1.r$r.f32 --dense-bytes 2 --kv-bytes 2 --rows $r --drafter $DRAFT
+  blueshift-probe muse-logits --model $REF --tokens $OUT/code1.tok --out $OUT/code1.r$r.f32 --dense-bytes 2 --kv-bytes 2 --rows $r --drafter $DRAFT
 done
 for r in 1 4 16; do
   $PY scripts/muse_kld.py score --tokens $OUT/code1.tok --ref $OUT/code1.r0.f32 --test $OUT/code1.r$r.f32 --max-kld 0.002
@@ -115,7 +115,7 @@ done
 
 ```bash
 for s in code math wiki long; do
-  xenithium-probe muse-logits --model $REF --tokens $OUT/$s.tok --out $OUT/$s.w8.f32 --dense-bytes 1 --kv-bytes 2
+  blueshift-probe muse-logits --model $REF --tokens $OUT/$s.tok --out $OUT/$s.w8.f32 --dense-bytes 1 --kv-bytes 2
 done
 for s in code math wiki long; do
   $PY scripts/muse_kld.py score --tokens $OUT/$s.tok --ref $OUT/$s.hf.kld --test $OUT/$s.w8.f32

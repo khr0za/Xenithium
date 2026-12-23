@@ -1,5 +1,6 @@
-// xenithium-probe serve: the serving engine's step loop on the real model, one load.
-// xenithium-probe serve --model DIR --ppl F [--seqs N] [--prompt-len P] [--generate G] [--context C]
+// Changed by khr0za.
+// blueshift-probe serve: the serving engine's step loop on the real model, one load.
+// blueshift-probe serve --model DIR --ppl F [--seqs N] [--prompt-len P] [--generate G] [--context C]
 // [--pf-chunk N] [--hot-rank F] [--reserve G] [--graphs 0|1] [--kv-bytes 1|2] [--stall-ms MS]
 // [--hot N] [--moe-cpu off|auto|avx512|avx2] (cold experts in host RAM: every check holds on that path too)
 // [--lp-time N] (only the prompt-logprob timing + records hash, then exit)

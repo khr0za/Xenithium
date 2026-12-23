@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.cpp), for int8-v4 KV at 8 or 6 q heads per kv head.
 // qsa.cpp's qsa_rows routes the prefill's tiling here (kQsaPfTiles, no tree, no split by tokens) when
 // QsaRowsScratch::prefill_attn is xmx; the decode keeps its own instance and bits. A work-group walks a row's whole

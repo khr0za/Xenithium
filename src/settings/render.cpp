@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · what is generated from the catalog.
 #include "xenithium/settings/render.hpp"
 
@@ -84,7 +85,7 @@ std::string_view first_sentence(std::string_view brief) {
 
 std::string help_text(bool all) {
   const Catalog &cat = catalog();
-  std::string out = "xenithium-server --model DIR [options]   (every setting: docs/server-env.md; --help all: the hidden ones too)\n";
+  std::string out = "blueshift-server --model DIR [options]   (every setting: docs/server-env.md; --help all: the hidden ones too)\n";
   int hidden = 0;
   for (int g = 0; g < kGroupCount; ++g) {
     std::string block;

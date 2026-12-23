@@ -1,3 +1,4 @@
+// Changed by khr0za.
 /**
  * Lab › Request trace, against the fake engine's request trace, devices and model shape (test/fake/trace.ts).
  * Skipped while the app hides it.
@@ -32,7 +33,7 @@ test.describe('Request trace', () => {
     const tabs = page.getByRole('navigation', { name: 'Lab' });
     await expect(tabs.getByRole('link', { name: 'Experiments' })).toHaveAttribute('aria-current', 'page');
     await tabs.getByRole('link', { name: 'Request trace' }).click();
-    await expect(page).toHaveTitle('Lab · Request trace · Xenithium');
+    await expect(page).toHaveTitle('Lab · Request trace · Blueshift');
     await expect(page.locator('main')).toContainText('Trace a request to see it from text to reply.');
   });
 

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for the step's ends: hyper-connection mixer pieces, embedding gather, greedy pick
 // (one card and across two cards through the mailbox wire).
 // The mixer is not exact: device exp differs from the host's by an fp32 ulp (sigmoid of the

@@ -1,5 +1,6 @@
-// xenithium-probe ple: the PLE block on real weights and the real n-gram table, both cards.
-// xenithium-probe ple --model DIR [--iters I] [--threads T]
+// Changed by khr0za.
+// blueshift-probe ple: the PLE block on real weights and the real n-gram table, both cards.
+// blueshift-probe ple --model DIR [--iters I] [--threads T]
 // Correctness, on the reference sequence
 // with eos inside, the reference layer's residual input and output
 // weights): ids -> rows read from the drive -> dequantised -> the block on each card, steps of

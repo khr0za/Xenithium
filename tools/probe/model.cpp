@@ -1,4 +1,5 @@
-// xenithium-probe model: the whole model on both cards, one load for every run.
+// Changed by khr0za.
+// blueshift-probe model: the whole model on both cards, one load for every run.
 // --ppl FILE teacher-forced perplexity on a token file (int32 n_chunks, then per chunk int32
 // length + ids; tools/bench/ppl_tokens.py in the draft repo writes it from the gate's
 // corpus). Each chunk is a fresh sequence from position 0; a step feeds R consecutive
@@ -19,8 +20,8 @@
 // the even split.
 // --reserve G VRAM (GiB per card) left free after the experts (default ModelOptions, 0.25).
 // --lp-out DIR per scored row the top 32 log-probs + the target's (eval/logprobs.hpp, XLP1) ->
-// DIR/<token file stem>.rows<R>.xlp, for `xenithium-kl compare.
-// --lp-ref F.. reference dumps (`xenithium-kl dump`), one per --ppl file in order: KL(ref || this)
+// DIR/<token file stem>.rows<R>.xlp, for `blueshift-kl compare.
+// --lp-ref F.. reference dumps (`blueshift-kl dump`), one per --ppl file in order: KL(ref || this)
 // per position bucket, exact on this side (full logits), lower bound on the ref's
 // truncated tail; top-1 agreement. Rows must line up (same token file).
 // --bf16 P,P numerics switch: int8 dense-plan matrices whose tensor name contains one of
@@ -49,7 +50,7 @@
 // uint64 a routed expert's blob bytes per card (TP); then per call int32 file index,
 // chunk index, first row's position, rows m; per layer bf16 xa [m][hidden] (the
 // attention mixer's output), bf16 xm [m][hidden] (the MLP mixer's output = the
-// router's input), int32 ids [m][topk] (the MoE's routing). For xenithium-lookahead.
+// router's input), int32 ids [m][topk] (the MoE's routing). For blueshift-lookahead.
 // The timed steps also report the MoE split: each launch's time on both cards and the cold
 // experts per step (unique routed experts not in VRAM: per card per layer, and the critical path
 // = sum over layers of the larger card's count, since the combine waits for the slower card).
@@ -247,7 +248,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   // ----: --gdn-cap FILE, the GDN trunk's calibration inputs from the eager decode steps of the scoring
   // runs (use --rows 4). One of every --gdn-cap-every steps, up to --gdn-cap-rows rows per layer. FILE = XGC1: uint32
   // 'XGC1', int32 hidden, int32 value width, int32 linear layers, then records (int32 layer, int32 rows, bf16 x [rows][hidden],
-  // bf16 core [rows][value width]); `xenithium-bake gdn4-calib` reads it. ----
+  // bf16 core [rows][value width]); `blueshift-bake gdn4-calib` reads it. ----
   std::ofstream gdn_cap_f;
   std::vector<int64_t> gdn_cap_n(static_cast<size_t>(cfg.layers), 0);
   int64_t gdn_cap_steps = 0;
@@ -362,7 +363,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     return rc | pf_graph_gate(m, tok, g_pf_graph_gate, sizes);
   }
 
-  // ---- --pf-route-trace: capture for xenithium-lookahead, then exit ----
+  // ---- --pf-route-trace: capture for blueshift-lookahead, then exit ----
   if (!g_pf_route_trace.empty()) {
     if (!moe_tp) {
       std::fprintf(stderr, "model: --pf-route-trace needs expert TP (the many-row MoE's routing)\n");

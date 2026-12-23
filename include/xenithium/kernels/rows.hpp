@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · rows per decode-shaped step.
 // The decode GEMMs hold every row of a step in registers (DPAS M = rows), so their row count
 // is a compile-time constant. The row-dependent kernels (dense_gemm,

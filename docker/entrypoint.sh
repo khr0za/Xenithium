@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
+# Changed by khr0za.
 # The image's entry point: sets up the toolchain environment (scripts/oneapi-env.sh: oneAPI 2026.2 with its oneDNN),
 # points scripts/start-server.sh and the launcher at the settings file mounted from the host, then runs the command
 # (default scripts/start-server.sh). compose.yaml mounts the project folder at /work.
 #   XEN_SETTINGS = the settings file (default /work/server.env; a missing file = start-server.sh's defaults)
 set -euo pipefail
 cd /opt/xenithium
-export PATH=/opt/xenithium/build:$PATH  # every tool the image ships (xenithium-inspect, -bench, -launch, ...)
+export PATH=/opt/xenithium/build:$PATH  # every tool the image ships (blueshift-inspect, -bench, -launch, ...)
 # shellcheck disable=SC1091
 source scripts/oneapi-env.sh
 settings=${XEN_SETTINGS:-/work/server.env}

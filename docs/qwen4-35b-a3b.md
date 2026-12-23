@@ -49,16 +49,16 @@ What the engine adds for it:
 - **The FP8 checkpoint loads as it is.** Its experts take 16.5 GB per card at TP2 (with the MTP layer), so two 24 GB
   cards leave a few GiB for the KV. It is the quality reference.
 - **The int4 checkpoint** (sym int4 g128 experts, the format Flash-Next is served in) is baked from the BF16 one with
-  `xenithium-bake`: 7.73 GiB of experts per card at TP2, so every expert stays in VRAM next to a large KV pool.
+  `blueshift-bake`: 7.73 GiB of experts per card at TP2, so every expert stays in VRAM next to a large KV pool.
 - **The int8 checkpoint** (signed int8 experts with a scale per output row) is baked from the BF16 one, round to
   nearest, no calibration: 15.10 GiB of experts per card at TP2 (1,583,104 bytes per card and expert), 0.09 GiB more
   than FP8's blobs. `SRC` is the BF16 folder, `OUT` the new model folder:
 
   ```
-  xenithium-bake rtn --src SRC --out OUT --bits 8                # experts-LNN.safetensors, experts-mtp.safetensors
-  xenithium-bake ple --src SRC --out OUT/ple                     # the n-gram table as int8 rows
-  xenithium-bake assemble --src SRC --out OUT --ple OUT/ple --expert-bits 8
-  xenithium-bake pack-native --model OUT --out OUT/native        # experts-LNN.w8r1.tp2: the load reads them as they are
+  blueshift-bake rtn --src SRC --out OUT --bits 8                # experts-LNN.safetensors, experts-mtp.safetensors
+  blueshift-bake ple --src SRC --out OUT/ple                     # the n-gram table as int8 rows
+  blueshift-bake assemble --src SRC --out OUT --ple OUT/ple --expert-bits 8
+  blueshift-bake pack-native --model OUT --out OUT/native        # experts-LNN.w8r1.tp2: the load reads them as they are
   ```
 - **A ready-to-run int4 checkpoint** in that layout (AutoRound-tuned W4A16 experts, BF16 trunk, int8 n-gram rows,
   the MTP layer's experts) is published as
@@ -131,9 +131,9 @@ RAM (`XEN_HOT` sets the count by hand). Until the pool fills they are lent back 
 full a cold expert is read over PCIe in place: decode then pays about 0.12 ms per cold expert a step needs.
 
 ```
-./build/xenithium-server --model ~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound --tp 2 --mtp self --kv int8-v4 ...
-./build/xenithium-server --model ~/models/qwen4-35b-a3b-fp8 --tp 2 --mtp self ...      # FP8 as published
-./build/xenithium-server --model ~/models/qwen4-35b-a3b-int8 --tp 2 --w8-expert-act int8 ...   # int8 experts, prompts on W8A8
+./build/blueshift-server --model ~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound --tp 2 --mtp self --kv int8-v4 ...
+./build/blueshift-server --model ~/models/qwen4-35b-a3b-fp8 --tp 2 --mtp self ...      # FP8 as published
+./build/blueshift-server --model ~/models/qwen4-35b-a3b-int8 --tp 2 --w8-expert-act int8 ...   # int8 experts, prompts on W8A8
 ```
 
 KV per token per card at TP2 (11 QSA layers with the MTP layer, bf16 indexer cache):
@@ -162,3 +162,5 @@ and pass that folder as `--ple-dir`.
 | `xenithium-test-moe-i8-host` | host: the int8 quantiser, the two-card blob (bytes, 1,583,104 per card and expert, 15.10 GiB per card), the W8A16 reference against the fp32 weights, the W8A8 reference against W8A16 |
 | `xenithium-test-qsa` | group 8 against the host references (decode, trees, prefill tilings) over int8, bf16 and int8-v4, Flash-Next's 12 / 6 digests unchanged |
 | `xenithium-test-chat`, `xenithium-test-tokenizer` | the renderer, tokenizer and parser against the checkpoint's own encoder and detector (`tests/data/*_qwen4.json`) |
+
+<!-- Changed by khr0za. -->

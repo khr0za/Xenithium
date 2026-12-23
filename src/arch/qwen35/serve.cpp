@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the qwen35 runtime's serving backend: the dense Qwen3.8-27B (its own MTP drafter or a DFlash 2 block
 // drafter), and the archs that run on the same runtime: llama (Nanbeige4.3, dense), flint (Recursive Flint INT4,
 // MoE) and muse_glimmer (Muse Glimmer 1.5, dense BF16 or int8). TP2 or TP1. Arch-specific resolution of the shared settings lives here (resolve()).

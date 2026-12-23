@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The architecture registry: one line per supported model family.
 #include <algorithm>
 #include <stdexcept>

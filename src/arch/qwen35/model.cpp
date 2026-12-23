@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include <array>
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
@@ -595,7 +596,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (opt.head_rescore > 0 && !opt.head_w4) throw std::invalid_argument("qwen35 model: head_rescore needs head_w4 (the int4 rows score)");
   const bool draft_w4 = draft_rows_w4(opt);
   if ((opt.head_w4 || draft_w4) && !ck.find("lm_head.qweight"))
-    throw std::runtime_error("qwen35 model: an int4 lm_head but " + dir + " has no lm_head.qweight (xenithium-bake head4-calib)");
+    throw std::runtime_error("qwen35 model: an int4 lm_head but " + dir + " has no lm_head.qweight (blueshift-bake head4-calib)");
   dense_->load(ck, dense_plan_of(ck, *arch, opt), opt.threads);
   if (!opt.lora_dir.empty()) lora_ = std::make_unique<LoraSet>(fab, cfg_, opt.lora_dir, opt.prefill_chunk);  // weights + scratch, before any VRAM fit
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, opt.head_rescore > 0, rows_cap_);

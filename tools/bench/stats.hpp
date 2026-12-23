@@ -1,4 +1,5 @@
-// xenithium-bench: the summary of a metric's samples.
+// Changed by khr0za.
+// blueshift-bench: the summary of a metric's samples.
 #pragma once
 
 #include <span>

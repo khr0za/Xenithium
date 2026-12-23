@@ -1,6 +1,6 @@
 # Third-party software and fonts
 
-The Xenithium console contains, or is built from, the third-party works below. Each one stays under its own licence. Those licences allow commercial use and do not apply to the console's own code. The console's own code is part of the engine and under its Apache License 2.0 (the repository's root `LICENSE`).
+The Blueshift console contains, or is built from, the third-party works below. Each one stays under its own licence. Those licences allow commercial use and do not apply to the console's own code. The console's own code is part of the engine and under its Apache License 2.0 (the repository's root `LICENSE`).
 
 ## Fonts in this folder
 
@@ -36,3 +36,5 @@ Every build writes `dist/THIRD-PARTY-NOTICES.txt`, which holds each bundled pack
 ## Tools used only to build and test
 
 Vite, TypeScript, Svelte's compiler, ESLint, Prettier, Vitest, Playwright and axe-core run on the developer's machine. They are not shipped, so their licences place no obligation on the console. Their licence files are in `node_modules/` after `npm ci`.
+
+<!-- Changed by khr0za. -->

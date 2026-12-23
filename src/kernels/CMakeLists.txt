@@ -1,3 +1,4 @@
+# Changed by khr0za.
 # Kernels, one block per family (the directory under src/kernels/ and include/xenithium/kernels/). A new kernel = its
 # .cpp in the family's list: SOURCES (128 GRF), XL (only kernels that spill at 128 GRF) or REF (exact host references).
 #
@@ -54,7 +55,7 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTI
 # difference. Keep it OFF for a build that serves until the gate passes with it ON.
 # The Inkling 2 kernels are compiled with -fp-model=precise for the same reason: the dense and head kernels have a T = 1
 # instance and a T > 1 instance, and a verify window's rows must have the bits of single-row decode
-# (xenithium-inkling2-quality --parity).
+# (blueshift-inkling2-quality --parity).
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gemm/block_scaled.cpp ${CMAKE_CURRENT_SOURCE_DIR}/head/inkling2.cpp
                             ${CMAKE_CURRENT_SOURCE_DIR}/moe/inkling2.cpp ${CMAKE_CURRENT_SOURCE_DIR}/attention/inkling2.cpp
                             ${CMAKE_CURRENT_SOURCE_DIR}/residual/inkling2.cpp ${CMAKE_CURRENT_SOURCE_DIR}/drafter/dspark.cpp

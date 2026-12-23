@@ -1,7 +1,7 @@
 // Xenithium · the GGUF IQ routed experts (GLM-5.3-Flash, DeepSeek-V4.1-Flash): hot experts on the cards, cold experts in
 // place.
 //
-// The experts stay in the GGUF shards, bit for bit. native/XIQ.json (written by xenithium-bake gguf-pack) gives, for each
+// The experts stay in the GGUF shards, bit for bit. native/XIQ.json (written by blueshift-bake gguf-pack) gives, for each
 // MoE slot m, the shard file, offset and bytes of its gate, up and down tensors. The store:
 //   - maps every shard read-only and shared (the page cache is the cold store);
 //   - measures eligible MXFP4 tensors before placement. Each layer reserves enough space for its largest

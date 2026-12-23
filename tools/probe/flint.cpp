@@ -1,23 +1,24 @@
-// xenithium-probe, the flint (Recursive Flint INT4) subcommands.
+// Changed by khr0za.
+// blueshift-probe, the flint (Recursive Flint INT4) subcommands.
 // w4load (arch flint): one or more layers' MLX affine int4 g64 Linears through DenseStore (W4Layout:mlx: the U8 code rows
 // as W4 blocks, bf16 scales and biases [k/64][n], registered for the W4 GEMMs). Per card slice: w4a16_gemm_rows at 4 rows
 // vs w4aff_ref on a slice rebuilt on the host from the raw tensors (independently of the store; rows 0-1 integer
 // activations, rows 2-3 normal), run-to-run identity, and the time of the matrix alone; with 4+ layers loaded, each role is
 // also timed rotated over its copies (past the L2: the honest GB/s). The lm_head is included with --layers head.
-// xenithium-probe w4load --model DIR [--layers 0,2,3 | all] [--iters I] [--threads T] [--tp 1|2]
+// blueshift-probe w4load --model DIR [--layers 0,2,3 | all] [--iters I] [--threads T] [--tp 1|2]
 // gqaflint (arch flint the attention decode of one card's TP2 share (16 q / 2 kv heads x 128, hidden 2048,
 // synthetic W4 projections) per layer kind - sliding (window 513, rope, a 10-page KV ring, sinks) and full (no rope,
 // the whole context, sinks) - at contexts 8K / 32K / 131K / 262K, 1 / 4 / 8 rows, int8 and bf16 KV: the median device
 // time of each launch (qkv, prep, attn, merge, o) and of the attention stage (attn + merge) against its byte floor (the
 // K / V the rows' contexts span, + int8 scales, / the card's read floor).
-// xenithium-probe gqaflint [--iters I] [--context N]
+// blueshift-probe gqaflint [--iters I] [--context N]
 // moeflint: one MoE layer of the checkpoint on both cards (TP2: each card's half of every expert's and the
 // shared expert's intermediate columns, the router replicated). Correctness: rows 1 / 4 / 8 of N(0, 1) bf16 inputs, the
 // cards' partials summed on the host vs the reference over the dequantised checkpoint tensors teacher-forced at the
 // device's route (and the route vs the double reference). Timing on card 0: every launch's median over steps whose
 // inputs rotate through 64 sets (other experts each step: no L2 reuse across steps), against the floor = the bytes of
 // the step's unique experts' blobs + the shared blob + the router / the card's read floor.
-// xenithium-probe moeflint --model DIR [--layers L] [--iters I]
+// blueshift-probe moeflint --model DIR [--layers L] [--iters I]
 #include <algorithm>
 #include <chrono>
 #include <thread>

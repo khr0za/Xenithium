@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · device side of the two-card mailbox (private to src/kernels).
 //
 // Every 32-bit word of a slot is its own flag: `empty` until the peer's (uncached) store lands. A

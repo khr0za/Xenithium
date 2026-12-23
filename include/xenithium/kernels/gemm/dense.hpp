@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · dense decode GEMM: y (4 x n fp32) = x (4 x k bf16) . W^T, W the checkpoint's
 // [n][k] matrix packed by pack_dense_bf16 / pack_dense_i8 (pack.hpp).
 //

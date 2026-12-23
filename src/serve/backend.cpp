@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the helpers every serving backend shares (serve/backend.hpp).
 #include "xenithium/serve/backend.hpp"
 

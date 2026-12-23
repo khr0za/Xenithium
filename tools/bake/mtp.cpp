@@ -1,5 +1,6 @@
-// xenithium-bake mtp: the MTP drafter of a BF16 checkpoint -> a drafter directory (ModelOptions:mtp_dir).
-// xenithium-bake mtp --src BF16_DIR --out DIR [--rotate 1] [--draft-head 1] [--experts-only 0] [--threads N]
+// Changed by khr0za.
+// blueshift-bake mtp: the MTP drafter of a BF16 checkpoint -> a drafter directory (ModelOptions:mtp_dir).
+// blueshift-bake mtp --src BF16_DIR --out DIR [--rotate 1] [--draft-head 1] [--experts-only 0] [--threads N]
 // The source's experts may be fused
 // (mtp.layers.0.mlp.experts.{gate_up_proj,down_proj}) or one tensor per expert and projection
 // (mtp.layers.0.mlp.experts.E.{gate,up,down}_proj.weight, as in Intel's W4A16 AutoRound export's

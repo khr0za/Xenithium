@@ -1,4 +1,5 @@
-// xenithium-probe moe: the MoE decode block on real weights, both cards.
+// Changed by khr0za.
+// blueshift-probe moe: the MoE decode block on real weights, both cards.
 // Loads the hyper-connections, embedding, lm_head, routers and shared experts (dense plan) and
 // the routed experts of the named layers (all 512, so every route is hot; one layer at a time,
 // 0.65 GB per card). The MoE input of layer L is that layer's MLP mixer output on the

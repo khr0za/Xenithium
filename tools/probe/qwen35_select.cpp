@@ -1,6 +1,7 @@
-// xenithium-probe select35 (audit C1): page-selected decode attention on the dense Qwen3.8-27B vs
+// Changed by khr0za.
+// blueshift-probe select35 (audit C1): page-selected decode attention on the dense Qwen3.8-27B vs
 // dense attention, one load for every case.
-// xenithium-probe select35 --model DIR [--ppl F [--pf-lens P,P]] [--doc F,F] [--sel-budgets B,B] [--generate T] [--step-reps N]
+// blueshift-probe select35 --model DIR [--ppl F [--pf-lens P,P]] [--doc F,F] [--sel-budgets B,B] [--generate T] [--step-reps N]
 // [--dec-attn exact|int8-fast] [--queue-prof 0|1] [--sel-kv 1] [--sel-pf 1 [--pf-a8 1] [--pf-chunk R]]
 // Prompts, each prefilled into slot 0 (dense prefill: the selection is a decode-step lever), snapshotted, slot 1 forked
 // from it:

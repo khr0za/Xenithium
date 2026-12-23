@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 routed experts on the cards: EP placement + the streaming loader.
 //
 // Expert parallel: card r owns experts [r * E / C, (r + 1) * E / C) of every layer. Of those,
@@ -38,7 +39,7 @@ struct ExpertStoreOptions {
   int read_ahead = 2;          // layers the reader runs ahead of the packing (when load() starts it)
   bool hash = false;           // keep a 64-bit hash of every packed blob (for verify())
   const std::vector<double> *rank = nullptr;  // routing counts [layer][expert]; null = even split
-  // Prepacked TP blobs (xenithium-bake): <dir>/experts-LNN.tp2, per layer card 0's
+  // Prepacked TP blobs (blueshift-bake): <dir>/experts-LNN.tp2, per layer card 0's
   // [experts][tp stride] then card 1's, read as they are instead of read + packed from the GPTQ
   // tensors. TP over 2 cards only; empty = pack at load.
   std::string native_dir;

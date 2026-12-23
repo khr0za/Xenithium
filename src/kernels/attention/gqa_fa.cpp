@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the many-row gated GQA attention, one work-item per (q head, 8 rows) with all 256 dims of o (prefill,
 // see gqa.hpp, gqa_attn_fa).
 //

@@ -310,7 +310,7 @@ class Glm53 final : public model::Arch {
     namespace fs = std::filesystem;
     const fs::path xiq = fs::path(ck.dir()) / kXiqManifest;
     if (!fs::exists(xiq)) {
-      bad.push_back("missing " + std::string(kXiqManifest) + " (the routed experts' manifest, made by xenithium-bake gguf-pack)");
+      bad.push_back("missing " + std::string(kXiqManifest) + " (the routed experts' manifest, made by blueshift-bake gguf-pack)");
     } else {
       json::Value root;
       std::string err;

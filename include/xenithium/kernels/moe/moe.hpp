@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · MoE decode block: router, top-k, routed experts (int4 GPTQ), shared expert
 // (int8 dense), weighted combine and the two-card all-reduce, for one decode step of <= 8 rows
 // (two row shapes, rows.hpp: 1-4 rows run the 4-row code, 5-8 the 8-row code;).
