@@ -183,9 +183,12 @@ class SlotManagerTest(unittest.TestCase):
         self.chat("a")
         self.assertEqual(self.call("POST", "/manager/reserve", {"slots": [0, 1], "note": "training"})[0], 200)
         self.assertEqual(self.slots()[:2], ["reserved", "reserved"])
-        self.m.foreign = lambda: {3: [123]}
+        self.m.foreign = lambda: {3: [os.getpid(), 2 ** 30]}  # The second PID cannot exist.
         self.assertEqual(self.chat("a")[1]["cards"], "4,5")
-        self.assertEqual(self.call("POST", "/manager/load", {"model": "big"})[0], 409)
+        code, answer = self.call("POST", "/manager/load", {"model": "big"})
+        self.assertEqual(code, 409)
+        with open("/proc/self/comm") as f:
+            self.assertIn(f"cards held by PID {os.getpid()} ({f.read().strip()}, {os.getcwd()}), {2 ** 30}", json.dumps(answer))
         self.chat("b")
         self.assertEqual(self.slots(), ["reserved", "reserved", "b", "external"])
         self.assertEqual(Manager(self.m.config, self.m.run + "2").reserved, {})

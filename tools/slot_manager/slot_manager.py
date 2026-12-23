@@ -9,6 +9,7 @@ import glob
 import http.client
 import json
 import os
+import pathlib
 import signal
 import socket
 import subprocess
@@ -187,6 +188,17 @@ class Manager:
         found = {s: sorted(p) for s, p in found.items()}
         self.foreign_cache = (time.monotonic(), found)
         return found
+
+    @staticmethod
+    def holder(pid):
+        """A foreign process for a message: PID, command name and working folder. Never its arguments or environment."""
+        about = []
+        for read in (lambda: pathlib.Path(f"/proc/{pid}/comm").read_text().strip(), lambda: os.readlink(f"/proc/{pid}/cwd")):
+            try:
+                about.append(read())
+            except OSError:
+                pass  # The process ended, or it belongs to another user.
+        return f"{pid} ({', '.join(about)})" if about else str(pid)
 
     def closed(self, slot):
         return slot in self.reserved or slot in self.foreign()
@@ -538,7 +550,7 @@ class Manager:
             elif s in self.reserved:
                 row.update(state="reserved", note=self.reserved[s])
             elif s in foreign:
-                row.update(state="external", note="cards held by PID " + ", ".join(map(str, foreign[s])))
+                row.update(state="external", note="cards held by PID " + ", ".join(map(self.holder, foreign[s])))
             else:
                 row["state"] = "free"
             out.append(row)
