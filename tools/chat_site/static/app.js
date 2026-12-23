@@ -139,6 +139,7 @@ function update(changed) {
 function showLog() {
   const messages = chat?.messages || [];
   $('log').replaceChildren(...messages.map(m => m.role === 'user' ? userMessage(m) : answer(m)));
+  showBlind();
   if (!messages.length) $('log').append(el('h1', {}, 'What do you want to know?'));
 }
 
@@ -373,6 +374,20 @@ $('text').onpaste = e => {
     act(() => addPictures(files));
   }
 };
+const dropped = e => e.dataTransfer?.types.includes('Files');
+document.ondragover = e => {
+  if (!dropped(e)) return;
+  e.preventDefault();  // Without this, the browser opens the file in place of the page.
+  e.dataTransfer.dropEffect = chosen()?.images ? 'copy' : 'none';
+  $('composer').classList.toggle('drop', !!chosen()?.images);
+};
+document.ondragleave = e => { if (!e.relatedTarget) $('composer').classList.remove('drop'); };
+document.ondrop = e => {
+  if (!dropped(e)) return;
+  e.preventDefault();
+  $('composer').classList.remove('drop');
+  if (chosen()?.images) act(() => addPictures(e.dataTransfer.files));
+};
 $('attach').onclick = () => $('file').click();
 $('file').onchange = () => act(async () => { await addPictures($('file').files); $('file').value = ''; });
 $('stop').onclick = () => act(() => call(`chats/${chat.id}/stop`, {}));
@@ -421,7 +436,7 @@ function modelRow(m) {
   const { vram, watts } = facts(m);
   const colour = { ready: 'good', loading: 'wait', stopping: 'wait' }[m.state] || 'soft';
   return el('tr', {},
-    el('td', { class: 'name' }, el('b', {}, m.title),
+    el('td', { class: 'name' }, el('b', {}, m.title), m.uncensored && el('span', { class: 'mark' }, ' Uncensored'),
       el('small', { class: colour }, m.available ? stateText(m) + (m.cards.length ? ` on ${cardsText(m.cards)}` : '') : `Not available: ${m.why}`),
       m.unload_in_s !== null && el('small', {}, `Unloads in ${Math.max(1, Math.round(m.unload_in_s / 60))} minutes without a request`),
       m.waiting > 0 && el('small', {}, m.waiting === 1 ? '1 request waits' : `${m.waiting} requests wait`), m.error && el('small', { class: 'bad' }, `The last load failed: ${m.error}`),
@@ -563,14 +578,26 @@ async function showOptions() {
       el('button', { type: 'button', onclick: () => act(async () => { await call('defaults', { options: values }); state.defaults = { ...values }; say('New chats now start with these options.'); }) }, 'Use for new chats')));
 }
 
+/** Under a chat with images: says that the chosen model gets only the text. */
+function showBlind() {
+  const model = chosen();
+  $('blind').hidden = !model || model.images || !chat?.messages.some(m => m.images.length);
+  $('blind').textContent = $('blind').hidden ? '' : `${model.name} cannot see images. It gets only the text of this chat, not the images.`;
+}
+
 /** Everything that shows the model or the options of the open chat. */
 function showSettings() {
   const model = chosen();
   $('model').replaceChildren(...state.models.filter(m => m.available || m.id === settings().model).map(m =>
-    el('option', { value: m.id }, m.state === 'ready' ? m.name : `${m.name} (${m.state === 'unloaded' ? 'loads first' : stateText(m).toLowerCase()})`)));
+    el('option', { value: m.id }, (m.uncensored ? `${m.title} Uncensored ${m.quant} ${m.kv}` : m.name) + (m.state === 'ready' ? '' : ` (${m.state === 'unloaded' ? 'loads first' : stateText(m).toLowerCase()})`))));
   $('model').value = model?.id ?? '';
   $('attach').hidden = !model?.images;
-  if (!model?.images && pictures.length) { pictures = []; showPictures(); }
+  if (model && !model.images && pictures.length) {
+    pictures = [];
+    showPictures();
+    say(`${model.name} cannot see images. The page removed the images that you added.`);
+  }
+  showBlind();
   showSendButton();
   if (!$('options').hidden) act(showOptions);
 }
