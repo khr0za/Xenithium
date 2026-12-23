@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live tests of the slot manager. Run on ANOTHER computer than core5. Each step holds gpu.lock on core5 for 10 minutes at most.
+"""Live tests of the slot manager. Run on ANOTHER computer than core5. Each step holds gpu.lock on core5 for 10 minutes at most (--hold).
 
   live_test.py idle            load on request, two models at the same time, idle unload, watts before and after (the goal)
   live_test.py pair44          Qwen4 on one socket and Muse on the other
@@ -19,6 +19,7 @@ ap.add_argument("--lock", default="/home/agents/asrock-llm/gpu.lock")
 ap.add_argument("--models", default="qwen4-35b,muse-1.5")
 ap.add_argument("--other", help="idle: a second computer that also asks for an answer, through `coordinator run`")
 ap.add_argument("--wait", type=int, default=0, help="seconds to wait for gpu.lock. The 10 minutes start when the step gets it")
+ap.add_argument("--hold", type=int, default=600, help="seconds that the step may hold gpu.lock")
 A = ap.parse_args()
 if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
@@ -34,7 +35,7 @@ def ssh(cmd, check=True):
     return r.stdout.strip()
 
 
-def call(method, path, body=None, timeout=590):
+def call(method, path, body=None, timeout=A.hold):
     c = http.client.HTTPConnection(A.host, A.port, timeout=timeout)
     c.request(method, path, json.dumps(body) if body is not None else None, {"Authorization": f"Bearer {KEY}"})
     r = c.getresponse()
@@ -47,11 +48,15 @@ def slots():
     return [f"{s['state']}:{s.get('model', s.get('note', ''))}" for s in call("GET", "/manager/status")[1]["slots"]]
 
 
-def chat(model, text, tokens=400):
+def chat(model, text, tokens=400, retry=0):
     t0 = time.time()
     status, d = call("POST", "/v1/chat/completions", {"model": model, "max_tokens": tokens, "temperature": 0,
                                                      "messages": [{"role": "user", "content": text}]})
     t1 = time.time()
+    if status == 503 and d["error"]["type"] == "slots_busy" and retry > 0:  # a browser can hold a card for some seconds
+        print("try again:", d["error"]["message"], flush=True)
+        time.sleep(10)
+        return chat(model, text, tokens, retry - 10)
     if status != 200:
         sys.exit(f"FAIL {model}: HTTP {status} {d}")
     m = d["choices"][0]["message"]
@@ -121,7 +126,7 @@ def start(**change):
         "for m,v in o.pop('context',{}).items(): c['models'][m]['context']=v\n"
         "c.update(o); json.dump(c,open(sys.argv[3],'w'))") +
         f" {A.serve}/models.json {shlex.quote(over)} {A.serve}/run-manager/live_models.json")
-    PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup flock --no-fork -w {A.wait} -E 75 {A.lock} timeout 600 "
+    PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup flock --no-fork -w {A.wait} -E 75 {A.lock} timeout {A.hold} "
               "./start_manager.sh run-manager/live_models.json >logs/manager.log 2>&1 </dev/null & echo $!")
     print(f"PID {PID} on core5 waits for gpu.lock, {A.wait} s at most", flush=True)
     end = time.time() + A.wait + 30
@@ -231,8 +236,8 @@ def step_context():
     watts("before the load")
     if call("GET", "/manager/status")[1]["models"] and model.startswith("deepseek"):
         print("load", call("POST", "/manager/load", {"model": model})[0], flush=True)
-    line = lambda i: f"Entry {i}: the depot stores {i * 37 % 1009} crates.\n"
-    probe = chat(model, "".join(line(i) for i in range(1000)) + "Reply with OK.", 8)["usage"]["prompt_tokens"]
+    line = lambda i: f"Entry {i:05d}: the depot stores {i * 37 % 1009} crates.\n"
+    probe = chat(model, "".join(line(i) for i in range(1000)) + "Reply with OK.", 8, 120)["usage"]["prompt_tokens"]
     n = int(want / (probe / 1000))
     text = "".join(line(i) if i != n // 3 else "The secret word is marmalade.\n" for i in range(n))
     r = chat(model, text + "What is the secret word? Reply with the word.", 512)
