@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 Model internals shared by model.cpp (the target) and drafter.cpp (the MTP
 // drafter). Not a public header.
 #pragma once

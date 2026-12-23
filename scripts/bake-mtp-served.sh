@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
+# Changed by khr0za.
 # MTP drafter calibration on a served checkpoint: a W4A16 export without a BF16 target to tune against. The
-# drafter's routed experts (RTN g128 from its BF16 experts, `xenithium-bake mtp --experts-only 1`) AutoRound-tuned on the
+# drafter's routed experts (RTN g128 from its BF16 experts, `blueshift-bake mtp --experts-only 1`) AutoRound-tuned on the
 # served target's states after its last layer, the BF16 drafter as the target.
 #   scripts/bake-mtp-served.sh
 # Env: SRC (the served checkpoint), BF16 (the drafter's BF16 experts: Intel's model_extra_tensors directory), RTN (the RTN
@@ -17,12 +18,12 @@ WORK=${WORK:-$HOME/models/.mtp-work-w4a16}
 CALIB=${CALIB:-$HOME/models/.bake-work/calib.xcb}
 SAMPLES=${SAMPLES:-512}
 ITERS=${ITERS:-200}
-BAKE=./build/xenithium-bake
+BAKE=./build/blueshift-bake
 log() { echo "[bake-mtp-served $(date +%H:%M:%S)] $*"; }
 source scripts/containers.sh
 if ! others=$(foreign_containers); then echo "bake-mtp-served: $others; not starting" >&2; exit 1; fi
-if [[ -n "$others" ]] || pgrep -x xenithium-probe >/dev/null || pgrep -x xenithium-serve >/dev/null || pgrep -x xenithium-bake >/dev/null; then
-  echo "cards busy (containers: ${others:-none} / xenithium-probe / xenithium-serve / xenithium-bake): not starting" >&2
+if [[ -n "$others" ]] || pgrep -x '(blueshift|xenithium)-probe' >/dev/null || pgrep -x '(blueshift|xenithium)-serve' >/dev/null || pgrep -x '(blueshift|xenithium)-bake' >/dev/null; then
+  echo "cards busy (containers: ${others:-none} / blueshift-probe / blueshift-server / blueshift-bake): not starting" >&2
   exit 1
 fi
 if [[ ! -f "$RTN/mtp-experts.safetensors" ]]; then

@@ -1,5 +1,6 @@
-// xenithium-bake ple: the PLE n-gram table, BF16 -> int8 rows (one fp32 scale per row).
-// xenithium-bake ple --src BF16_DIR --out DIR [--shards A-B] [--per-file 16] [--threads 32]
+// Changed by khr0za.
+// blueshift-bake ple: the PLE n-gram table, BF16 -> int8 rows (one fp32 scale per row).
+// blueshift-bake ple --src BF16_DIR --out DIR [--shards A-B] [--per-file 16] [--threads 32]
 // Every table shard...ngram_embedding.shard_S.weight` BF16 [rows][dim] becomes U8 [rows][dim + 4]
 // (export.hpp: dim int8 codes, then the fp32 scale amax / 127), the same tensor name, in
 // DIR/ple-int8-NN.safetensors (per-file shards each); the first file also carries the table's

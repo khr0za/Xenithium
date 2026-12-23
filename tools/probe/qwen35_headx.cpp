@@ -1,9 +1,10 @@
-// xenithium-probe head35x: the lm_head's inputs at generation time, for the int4 head's GPTQ.
-// xenithium-probe head35x --model DIR --ppl TRAIN.bin,HELDOUT.bin [--generate 128] --head-x-out FILE
-// Per prompt of each token file (`xenithium-bake prompts`): reset, prefill the prompt, then greedy decode, 1 row per
+// Changed by khr0za.
+// blueshift-probe head35x: the lm_head's inputs at generation time, for the int4 head's GPTQ.
+// blueshift-probe head35x --model DIR --ppl TRAIN.bin,HELDOUT.bin [--generate 128] --head-x-out FILE
+// Per prompt of each token file (`blueshift-bake prompts`): reset, prefill the prompt, then greedy decode, 1 row per
 // step, until `generate` tokens are out; the final-normed hidden state (the lm_head's input, card 0's copy) of every
 // row whose pick is a generated token is kept: the prompt's last row, then each step's row = `generate` rows per
-// prompt. FILE = XHI1 (`xenithium-bake head4-calib`): uint32 'XHI1', int32 hidden, int64 training rows, int64 held-out
+// prompt. FILE = XHI1 (`blueshift-bake head4-calib`): uint32 'XHI1', int32 hidden, int64 training rows, int64 held-out
 // rows, then bf16 rows (the first file's prompts, then the second's). The model runs as served (int8 head unless
 // --head-w4 1; the head's input does not depend on the head).
 #include <chrono>

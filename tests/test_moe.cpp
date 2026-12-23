@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for the MoE decode block (kernels/moe/moe.hpp): router, top-k, routed int4 experts, int8
 // shared expert, weighted combine, and the two-card all-reduce through the mailbox.
 // Synthetic weights at the model's dims (hidden 2560, inter 640, 512 experts, top-10) and at a

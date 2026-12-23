@@ -1,11 +1,12 @@
-// xenithium-bake selftest-calib / tune: block-wise AutoRound of the routed experts on the cards.
-// xenithium-bake selftest-calib --model W4A16_DIR --calib FILE.xcb
+// Changed by khr0za.
+// blueshift-bake selftest-calib / tune: block-wise AutoRound of the routed experts on the cards.
+// blueshift-bake selftest-calib --model W4A16_DIR --calib FILE.xcb
 // Gates the calibration path against the engine before any bake relies on it:
 // (1) blobs packed from the tuner's codes == the engine's pack_expert of the same int4 expert,
 // bit for bit (full blob and both TP halves);
 // (2) one sample through calib_layer layer by layer, the state carried through the host,
 // == prefill of the same tokens: each layer's MoE input and residual, bit for bit.
-// xenithium-bake tune --src BF16_DIR --calib FILE.xcb --ple INT8_PLE_DIR --out DIR --work DIR
+// blueshift-bake tune --src BF16_DIR --calib FILE.xcb --ple INT8_PLE_DIR --out DIR --work DIR
 // [--samples N] [--layers A-B] [--iters 200] [--eval 16] [--gpus N] [--resume 1]
 // [--holdout-spread 1] (held-out samples spread over every source; 0 = the old tail)
 // AutoRound's block-wise pipeline, layer by layer (sequential: each block's inputs come from
@@ -700,13 +701,13 @@ int cmd_tune(const Args &a) {
 
 
 // ---------------------------------------------------------------------------------------------------
-// xenithium-bake mtp-tune: AutoRound of the MTP drafter's routed experts on the quantised
+// blueshift-bake mtp-tune: AutoRound of the MTP drafter's routed experts on the quantised
 // target's hiddens.
-// xenithium-bake mtp-tune --src BF16_DIR --mtp DRAFTER_DIR --work WORK --out DIR
+// blueshift-bake mtp-tune --src BF16_DIR --mtp DRAFTER_DIR --work WORK --out DIR
 // [--calib WORK/calib.xcb] [--samples N] [--iters 200] [--eval 16] [--gpus N]
 // The WORK's sample picks and held-out set come from WORK/samples (cmd_tune); its held-out states are the
 // drafter's held-out samples too.
-// DRAFTER_DIR: `xenithium-bake mtp`'s output (RTN experts; the dense trunk, draft head, config).
+// DRAFTER_DIR: `blueshift-bake mtp`'s output (RTN experts; the dense trunk, draft head, config).
 // WORK: a finished `tune` run's directory: fp.state / q.state hold every sample's state after the
 // target's last layer (the BF16 targets' and the quantised path's), the inputs here. Per sample (m - 1
 // rows: row r drafts the token after r + 1, the calibration's own next token):
@@ -740,7 +741,7 @@ double block_loss(const q38::Model::CalibState &qs, const q38::Model::CalibState
 }  // namespace
 
 int cmd_mtp_tune(const Args &a) {
-  // WORK from `xenithium-bake mtp-states` (the served target's states after its last layer, fp.state
+  // WORK from `blueshift-bake mtp-states` (the served target's states after its last layer, fp.state
   // = q.state): the drafter as served on W4A16 experts (no W4A8 activations), the target's own PLE table, the BF16 experts
   // from --bf16-experts DIR (fused or per expert).
   const bool served = a.num("served", 0) != 0;
@@ -939,12 +940,12 @@ int cmd_mtp_tune(const Args &a) {
 
 
 // ---------------------------------------------------------------------------------------------------
-// xenithium-bake mtp-states: a WORK directory for `mtp-tune --served 1` from a served checkpoint (a W4A16
+// blueshift-bake mtp-states: a WORK directory for `mtp-tune --served 1` from a served checkpoint (a W4A16
 // export: no BF16 target to tune against): every picked sample through the served model as a prefill call runs it
 // (normal mode, its own experts; Model:calib_final_state), the state after the last layer -> WORK/q.state, fp.state a
 // hard link of it (the drafter's targets then differ from its inputs only by the drafter itself), progress / samples as
 // `tune` writes them, calib.xcb linked.
-// xenithium-bake mtp-states --src SERVED_DIR --work WORK --calib FILE [--samples 512] [--eval 16]
+// blueshift-bake mtp-states --src SERVED_DIR --work WORK --calib FILE [--samples 512] [--eval 16]
 int cmd_mtp_states(const Args &a) {
   const std::string src = a.str("src", home() + "/models/qwen38-w4a16"), work = a.str("work"), calib = a.str("calib", home() + "/models/.bake-work/calib.xcb");
   if (work.empty()) throw std::runtime_error("--work is required");
@@ -985,9 +986,9 @@ int cmd_mtp_states(const Args &a) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// xenithium-bake head-capture: the draft head's inputs (the drafter's final mixer output, pass
+// blueshift-bake head-capture: the draft head's inputs (the drafter's final mixer output, pass
 // 1) on the quantised target's states, for the head's calibration (head-calib, host only).
-// xenithium-bake head-capture --src BF16_DIR --mtp DRAFTER_DIR --work WORK --out FILE
+// blueshift-bake head-capture --src BF16_DIR --mtp DRAFTER_DIR --work WORK --out FILE
 // [--samples 256] [--eval-samples 2]
 // The drafter as served (W8 trunk, its experts, mtp-tune's when DRAFTER_DIR is its output) on WORK's
 // q.state after the last layer: --samples training states (an even stride over WORK's training states)
@@ -1061,8 +1062,8 @@ int cmd_head_capture(const Args &a) {
 
 
 // ---------------------------------------------------------------------------------------------------
-// xenithium-bake kld: the bake's quality gate on its own held-out samples.
-// xenithium-bake kld --src BF16_DIR --work WORK --out DIR [--k 64] [--samples 16] [--rtn plain,rot]
+// blueshift-bake kld: the bake's quality gate on its own held-out samples.
+// blueshift-bake kld --src BF16_DIR --work WORK --out DIR [--k 64] [--samples 16] [--rtn plain,rot]
 // [--baked-chain 1 --baked MODEL_DIR] [--a16 1] [--dense-a8 1]
 // The finished bake's WORK holds every sample's state after the last layer on both paths: fp.state =
 // the BF16 model (BF16 trunk + exact BF16 experts), q.state = the baked model's prefill path (int8
@@ -1079,7 +1080,7 @@ int cmd_head_capture(const Args &a) {
 // (on the W4A8 path it must equal baked.xlp, which checks the chain). --a16 1 runs every chain with bf16 MoE activations
 // (W4A16, the decode path's numerics; the prefill W4A8 path is the default): files rtn-*-a16.xlp,
 // chain-baked-a16.xlp.
-// Compare with `xenithium-kl compare DIR/ref.xlp DIR/<test>.xlp` (KL on ref's top k + a tail bucket).
+// Compare with `blueshift-kl compare DIR/ref.xlp DIR/<test>.xlp` (KL on ref's top k + a tail bucket).
 int cmd_kld(const Args &a) {
   const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored");
   const std::string work = a.str("work"), out = a.str("out");

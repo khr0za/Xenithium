@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · plain-residual RMS norm, decode rows (the dense qwen35 family).
 // A position carries one residual stream of `hidden` bf16. Every norm of the family (input and
 // post-attention layer norms, the final norm) is the (1 + w) affine in fp32 with one rounding to

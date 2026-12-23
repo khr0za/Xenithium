@@ -1,5 +1,6 @@
-// xenithium-probe gdn: the Gated DeltaNet decode block on real weights, both cards.
-// xenithium-probe gdn --model DIR [--layers 0,1,2,44] [--iters I]
+// Changed by khr0za.
+// blueshift-probe gdn: the Gated DeltaNet decode block on real weights, both cards.
+// blueshift-probe gdn --model DIR [--layers 0,1,2,44] [--iters I]
 // Loads the hyper-connections, embedding, lm_head and every linear-attention layer (dense plan,
 // heads split). The input of layer L at each step is that layer's attention-mixer output on the
 // identity-block chain (embed -> mixers, blocks = identity, as probe hc) for that step's token

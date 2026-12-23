@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · arch module "qwen35": the dense Qwen3.5 / Qwen3.8-27B family (HF model_type qwen3_5).
 //
 // A hybrid decoder of 48 Gated DeltaNet layers and 16 gated full-attention (GQA) layers with a dense

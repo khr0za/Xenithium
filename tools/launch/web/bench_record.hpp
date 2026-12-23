@@ -1,10 +1,11 @@
+// Changed by khr0za.
 // Xenithium · a benchmark run as the console keeps it (models/console/bench/runs/<id>/results.json): the bench library's
-// run file (`xenithium-bench run`'s results.json: every sample, its "format" and, from a server that reports them,
+// run file (`blueshift-bench run`'s results.json: every sample, its "format" and, from a server that reports them,
 // "server_config": the engine's config endpoint answer at the start of the run) with the console's members beside its own:
 //   the API's Run summary (id, name, preset, imported, file_name, model, corpus, bench, machine, engine, settings_hash,
 //   settings, finished_at_ms, exact, results), and "bands": the step-time bands learned while it ran.
-// `xenithium-bench report`, `html` and `compare` read such a file as it is: they skip members they do not know. The
-// export is the file itself; an import takes that, or a run file of `xenithium-bench` (with or without server_config),
+// `blueshift-bench report`, `html` and `compare` read such a file as it is: they skip members they do not know. The
+// export is the file itself; an import takes that, or a run file of `blueshift-bench` (with or without server_config),
 // whose summary is then made from its own data.
 #pragma once
 
@@ -41,7 +42,7 @@ struct RunContext {
 // The stored file of a run measured here.
 [[nodiscard]] json::Value record_of_run(const bench::Run &run, const RunContext &c);
 // The stored file of an imported results.json under `id`: a console export keeps its summary; a run file of
-// xenithium-bench gets one made from its own data. ApiError 400 invalid when the content is neither.
+// blueshift-bench gets one made from its own data. ApiError 400 invalid when the content is neither.
 [[nodiscard]] json::Value record_of_import(const json::Value &content, int64_t id, std::string_view file_name);
 // The API's Run of a stored file.
 [[nodiscard]] json::Value run_summary(const json::Value &record);

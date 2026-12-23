@@ -1,5 +1,5 @@
-// xenithium-bake gguf-pack-ds4: a DeepSeek-V4-Flash-0731 model folder from its GGUF files (routed experts stay in GGUF).
-// xenithium-bake gguf-pack-ds4 --gguf SHARD1.gguf --out OUT [--layers 0-3] [--threads 16] [--trunk-per-file-gib 4] [--dry-run]
+// blueshift-bake gguf-pack-ds4: a DeepSeek-V4-Flash-0731 model folder from its GGUF files (routed experts stay in GGUF).
+// blueshift-bake gguf-pack-ds4 --gguf SHARD1.gguf --out OUT [--layers 0-3] [--threads 16] [--trunk-per-file-gib 4] [--dry-run]
 // From the GGUF files (arch deepseek4):
 //   config.json, tokenizer.json (pre-tokenizer joyai-llm), chat_template.jinja, trunk-NN.safetensors (every non-expert
 //   tensor of blocks 0-42 + global tensors: matrices BF16, vectors and compressor APE tables F32, ffn_gate_tid2eid I32),
@@ -476,7 +476,7 @@ int cmd_gguf_pack_ds4(const Args &a) {
   write_text(out + "/chat_template.jinja", tmpl);
   write_text(out + "/native/XIQ.json", json::dump(manifest) + "\n");
 
-  std::string s = "xenithium-bake gguf-pack-ds4\n";
+  std::string s = "blueshift-bake gguf-pack-ds4\n";
   s += "layers " + (a.str("layers").empty() ? std::string("0-42") : a.str("layers")) + "\n";
   s += "chat_template tokenizer.chat_template of the GGUF\n";
   source_lines(g, s);

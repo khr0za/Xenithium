@@ -1,4 +1,5 @@
-// xenithium-bench: the short prompts, by category, in two kinds (PromptSet) measured together (measured_prompts).
+// Changed by khr0za.
+// blueshift-bench: the short prompts, by category, in two kinds (PromptSet) measured together (measured_prompts).
 // A category is a kind of output with its own token statistics (code repeats itself and drafts well, prose does not),
 // so the decode rate is reported per category and combined by a weight mix (weight_mixes). The texts are this
 // project's own. Changing one changes every later decode number: bump kMethodVersion (corpus.hpp).

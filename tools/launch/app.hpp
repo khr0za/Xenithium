@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The launcher's screens: Settings (model, settings, help, command preview), Server (status, metrics, live log), Chat
 // and Bench, with popups for choices, models, profiles, launch checks and confirmations.
 // Drawing goes to a Canvas and keys come in as Key, so tests drive whole flows without a terminal.
@@ -18,7 +19,7 @@ struct AppConfig {
   std::string models_dir;  // scanned for checkpoints (default ~/models)
   std::string state_dir;  // launch.env, server.log, server.pid (default <root>/build/launch)
   std::string profiles_dir;  // named env files (default <root>/profiles)
-  std::string bench_bin;  // the xenithium-bench binary (default <root>/build/xenithium-bench)
+  std::string bench_bin;  // the blueshift-bench binary (default <root>/build/blueshift-bench)
   std::string bench_runs;  // where its runs go and are listed from (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)
   std::string experts_dir;  // MoE expert files, one folder per model (default <root>/.cache/experts; docs/server-env.md)
   std::string model_envs_dir;  // per-model settings files <id>.env (default <root>/models; docs/server-env.md)

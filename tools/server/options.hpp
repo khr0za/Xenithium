@@ -1,4 +1,5 @@
-// xenithium-server's command line: the flags of the settings catalog, each value checked against its setting
+// Changed by khr0za.
+// blueshift-server's command line: the flags of the settings catalog, each value checked against its setting
 // (serve::Options holds the values), then the configuration judged against the model's arch profile.
 #pragma once
 

@@ -1,4 +1,5 @@
-// xenithium-bench: questions with one checkable answer, and how a reply is graded.
+// Changed by khr0za.
+// blueshift-bench: questions with one checkable answer, and how a reply is graded.
 // The quality scenario asks them greedily and counts the correct ones per category. They are not a leaderboard
 // benchmark: they are easy to middling on purpose, so a healthy model answers nearly all and a build or setting that
 // damages it (a lossy attention, a bad quantisation, a sampler fault) shows as a drop. Every item is this project's

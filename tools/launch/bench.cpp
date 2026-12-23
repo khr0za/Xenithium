@@ -1,4 +1,5 @@
-// The launcher's Bench tab: the runs scan, the two results.json readers and the `xenithium-bench run`
+// Changed by khr0za.
+// The launcher's Bench tab: the runs scan, the two results.json readers and the `blueshift-bench run`
 // launcher.
 #include "bench.hpp"
 
@@ -26,7 +27,7 @@ namespace xenithium::launch {
 
 namespace {
 
-// One row per mode: its tag, its menu line, and the `xenithium-bench run` arguments.
+// One row per mode: its tag, its menu line, and the `blueshift-bench run` arguments.
 struct ModeRow {
   BenchMode mode;
   const char *name;
@@ -125,7 +126,7 @@ namespace {
 
 namespace json = xenithium::json;
 
-// "32,000" -> 32000 (a depth or stream count label of a xenithium-bench summary).
+// "32,000" -> 32000 (a depth or stream count label of a blueshift-bench summary).
 int label_number(const std::string &label) {
   int value = 0;
   for (const char c : label)

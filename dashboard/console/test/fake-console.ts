@@ -1,6 +1,7 @@
+// Changed by khr0za.
 /**
  * The fake console backend: /api/* and the /engine/* proxy, in memory.
- * A placeholder until `xenithium-launch --web` exists. Writes nothing to disk.
+ * A placeholder until `blueshift-launch --web` exists. Writes nothing to disk.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
@@ -331,7 +332,7 @@ export class FakeConsole {
       12,
       4,
       'info',
-      'launch: xenithium-server --model ~/models/qwen38-flash-next --tp 4 --slots 16',
+      'launch: blueshift-server --model ~/models/qwen38-flash-next --tp 4 --slots 16',
       'console',
     );
     l(12, 4, 'info', 'load: reading 41.2 GB from ~/models/qwen38-flash-next, 12 files');
@@ -1083,7 +1084,7 @@ export class FakeConsole {
     const against = query.get('against');
     return new Html(
       `run-${run.id}.html`,
-      `<!doctype html><meta charset="utf-8"><title>Run ${run.id}</title><h1>Run ${run.id}${against ? ` against run ${Number(against)}` : ''}</h1><p>Placeholder: the real report comes from xenithium-bench.</p>`,
+      `<!doctype html><meta charset="utf-8"><title>Run ${run.id}</title><h1>Run ${run.id}${against ? ` against run ${Number(against)}` : ''}</h1><p>Placeholder: the real report comes from blueshift-bench.</p>`,
     );
   }
 

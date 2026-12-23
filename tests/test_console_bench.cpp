@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the web console's benchmarks and Lab modules (tools/launch/web): benchmark specs (simple, and
 // steps of the bench's scenarios with their parameters) and presets, the options listing the scenarios and suites,
 // the run file (xenithium.bench/1) with its export and import round trip, the step-time bands, and runs end to end
@@ -575,7 +576,7 @@ void test_record_import_export() {
   const json::Value *plain_settings = plain.get_object("settings");
   expect(string_at(*plain.get_object("model"), "id") == "m" && plain.get("bench")->is_null() && bool_at(plain, "exact") == false && plain_settings &&
              plain_settings->obj.empty() && int_at(plain, "finished_at_ms").value_or(0) > 0,
-         "import: a run file of xenithium-bench without server_config gets a summary from its own data");
+         "import: a run file of blueshift-bench without server_config gets a summary from its own data");
   json::Value with_config = parsed(text);
   with_config.set("server_config", config_of({{"XEN_KV", "int8"}}));
   const json::Value configured = runs.import(with_config, "results.json");
@@ -676,7 +677,7 @@ int64_t pid_of(Console &c) { return int_at(c.server.info(), "pid").value_or(0); 
 
 void test_runs_end_to_end(const std::string &self) {
   if (!find_servers().empty()) {
-    std::printf("[SKIP] end to end: a xenithium-server runs on this machine; the console would find it\n");
+    std::printf("[SKIP] end to end: a blueshift-server runs on this machine; the console would find it\n");
     return;
   }
   Rig rig;

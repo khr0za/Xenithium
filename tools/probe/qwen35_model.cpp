@@ -1,5 +1,6 @@
-// xenithium-probe model35: the whole qwen35 model on both cards, one load for every run.
-// xenithium-probe model35 --model DIR [--tp 1|2] [--ppl a.bin,b.bin] [--rows 1,4] [--generate N] [--at P] [--context N]
+// Changed by khr0za.
+// blueshift-probe model35: the whole qwen35 model on both cards, one load for every run.
+// blueshift-probe model35 --model DIR [--tp 1|2] [--ppl a.bin,b.bin] [--rows 1,4] [--generate N] [--at P] [--context N]
 // [--kv-bytes 1|2] [--lp-out DIR] [--lp-ref F,F] [--pf-chunk N]
 // [--pf-slices 0|1] [--pf-attn-slices 0|1] [--pf-attn 0|1|2|3] [--pf-p-lo 0|1] [--pf-w4dq 0|1] [--pf-split 0|1] [--pf-ab CASES] [--pf-reps N] [--pf-lens N,N]
 // --ppl teacher-forced perplexity on token files (int32 n_chunks, then per chunk int32 length + ids: the
@@ -28,10 +29,10 @@
 // --lp-ab "name:key=v...." the --ppl section once per case on one load, dumps in --lp-out/name; keys
 // are the --step-opts keys and the --pf-ab keys, each case starting from the command line's options.
 // --lp-out DIR per --ppl file and row count, the top-32 log-probs of every scored row as an XLP1 dump
-// (DIR/<set>.rowsR.xlp, the `probe model --lp-out` format), for `xenithium-kl compare` or a later --lp-ref.
+// (DIR/<set>.rowsR.xlp, the `probe model --lp-out` format), for `blueshift-kl compare` or a later --lp-ref.
 // --kv-pool N one KV pool of N tokens shared by the slots (0 = fixed per slot, -1 = auto from the free
 // VRAM); --kv-scramble 1 hands its pages out shuffled: every gate above must give the same bits.
-// --lp-ref F.. reference dumps (`xenithium-kl dump, or an --lp-out of this probe), one per --ppl file in order:
+// --lp-ref F.. reference dumps (`blueshift-kl dump, or an --lp-out of this probe), one per --ppl file in order:
 // KL(ref || this) per position bucket on the reference's top k + a tail bucket, exact on this side
 // (the full bf16 logits row), plus each engine's ppl and top-1 agreement.
 #include <algorithm>

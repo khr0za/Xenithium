@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Prompt processing & cache" settings: prompt reading and the prefix cache.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.

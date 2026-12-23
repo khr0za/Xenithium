@@ -9,14 +9,14 @@ The next 41 alternate between CSA-4 with a top-512 indexer and HCA-128.
 ## Build and check the host packer
 
 Use the project's oneAPI environment. The optional GGUF-only build skips
-the tuning commands and device link for `xenithium-bake`. The default build
+the tuning commands and device link for `blueshift-bake`. The default build
 also includes the packer.
 
 ```sh
 cmake -S . -B build -DCMAKE_CXX_COMPILER=icpx -DXENITHIUM_BAKE_GGUF_ONLY=ON
-cmake --build build --target xenithium-bake xenithium-test-deepseek4-arch
+cmake --build build --target blueshift-bake xenithium-test-deepseek4-arch
 ctest --test-dir build -R '^deepseek4-arch$' --output-on-failure
-build/xenithium-bake gguf-pack-ds4 --gguf "$SHARD1" --out "$OUT" --dry-run
+build/blueshift-bake gguf-pack-ds4 --gguf "$SHARD1" --out "$OUT" --dry-run
 ```
 
 Set `SHARD1` to the first file in the five-part UD-Q4_K_XL set. It holds the
@@ -48,7 +48,7 @@ group, exactly one rank's share of a down projection row.
 For 16 concurrent sequences with a 65,536-token context each, use
 
 ```sh
-XEN_MODEL_ENV= build/xenithium-server --model "$OUT" --tp 8 --slots 16 --context 65536 \
+XEN_MODEL_ENV= build/blueshift-server --model "$OUT" --tp 8 --slots 16 --context 65536 \
     --kv bf16 --graphs 1 --prefill-chunk 512 --hot-rank '' --thinking off
 ```
 
@@ -89,7 +89,7 @@ Put `dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf` beside the packed model's
 `config.json` and use
 
 ```sh
-XEN_MODEL_ENV= build/xenithium-server --model "$OUT" --tp 8 --slots 1 --mtp dspark \
+XEN_MODEL_ENV= build/blueshift-server --model "$OUT" --tp 8 --slots 1 --mtp dspark \
     --step-rows 8 --graphs 1 --kv bf16 --hot-rank ''
 ```
 

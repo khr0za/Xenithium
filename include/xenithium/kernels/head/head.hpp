@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the ends of a decode step: embedding in, greedy token out.
 // embed_gather: res[row][s][:] = table[ids[row]][:] for every residual stream s. The table
 // may be pinned host memory (a step reads rows x hidden x 2 bytes over PCIe) or VRAM.

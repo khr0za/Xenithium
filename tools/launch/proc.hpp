@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Processes the launcher runs or watches: the start script (dry run and launch), running servers,
 // the port, Docker containers holding the cards, and the server's /metrics.
 #pragma once
@@ -32,17 +33,19 @@ struct ProcInfo {
   std::string cmdline;  // arguments joined by spaces
   int port = 0;  // --port from the command line (8000 when absent)
 };
-// Running xenithium-server processes (by /proc/PID/comm, which the kernel cuts to 15 chars) that serve: not one run
+// Running blueshift-server processes (by /proc/PID/comm, which the kernel cuts to 15 chars) that serve: not one run
 // to print and exit (serving_command).
 std::vector<ProcInfo> find_servers();
-// Whether a xenithium-server command line (its argv words) serves. --plan / --check, --print-command, --explain and
-// --help (xenithium-server's modes) print and exit: a launcher's plan preview runs one beside a server or while none
+// Whether a blueshift-server command line (its argv words) serves. --plan / --check, --print-command, --explain and
+// --help (blueshift-server's modes) print and exit: a launcher's plan preview runs one beside a server or while none
 // runs, and a console that took it for a server would follow it, refuse launches while it lives and report its exit as
 // a server that stopped.
 [[nodiscard]] bool serving_command(const std::vector<std::string> &args);
 bool pid_alive(pid_t pid);
-// Live processes whose /proc/PID/comm is exactly `comm` (the kernel cuts it to 15 chars: xenithium-probe, xenithium-serve).
+// Live processes whose /proc/PID/comm is exactly `comm` (the kernel cuts it to 15 chars: blueshift-probe, blueshift-serve).
 std::vector<pid_t> pids_named(const std::string &comm);
+// Whether `comm` is the engine program `tool` ("serve", "probe"), started by its name or by its old xenithium- link.
+bool engine_comm(std::string_view comm, std::string_view tool);
 // Seconds since the process started (/proc/PID/stat), -1 when unknown.
 double proc_age(pid_t pid);
 // Bytes the process has read through read / pread so far (/proc/PID/io rchar, page-cache hits included): while a

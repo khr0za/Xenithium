@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 prefill: a prompt's tokens through the model LAYER-MAJOR, in chunks.
 //
 // Within a chunk of m rows (positions pos .. pos + m - 1), layer l runs on every row before layer

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Kernel gate: every kernel bit-exact against its CPU reference.
 // Carried kernels: the int8 DPAS tile, the int8 W8A8 M=4 GEMM (every split-K), the int4
 // W4A16 M=4 GEMM (every split-K) and its gate|up packer.

@@ -1,4 +1,4 @@
-// Xenithium · xenithium-xchg-replay: replays recorded decode routes through model::Placement, the policy of the live
+// Xenithium · blueshift-xchg-replay: replays recorded decode routes through model::Placement, the policy of the live
 // expert exchange, with a copy limit and a delay, and prints the share of the picks that go to experts in VRAM. Host
 // only, no card.
 //
@@ -175,7 +175,7 @@ Stats replay(const Prompt &p, int L, int E, int K, const std::vector<uint8_t> &s
 
 int usage() {
   std::fprintf(stderr,
-               "usage: xenithium-xchg-replay --dir DIR --layers L --experts E --topk K --hot-bytes N\n"
+               "usage: blueshift-xchg-replay --dir DIR --layers L --experts E --topk K --hot-bytes N\n"
                "         [--expert-bytes B[,SLOT:B...]] [--limits 0,1,2,4] [--delay 2] [--half-life 64] [--prior-reads R]\n"
                "  --prior-reads: the prior's reads per layer (default 64 x topk = 64 tokens of picks)\n");
   return 2;

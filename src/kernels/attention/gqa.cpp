@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · dense gated GQA decode (see gqa.hpp for the semantics, the cache layout and the split cut).
 // The prep and the per-tile score / P V body follow QSA's decode kernels (qsa.cpp); particular to this file are
 // the context splits with a running softmax, the 6-head DPAS shape and the W4 projections.

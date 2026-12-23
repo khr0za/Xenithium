@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the launcher (tools/launch): the settings catalog against the real
 // scripts/start-server.sh and docs/server-env.md, env files, validation, the key decoder, text
 // layout, and whole screen flows on an off-screen canvas (no terminal, no processes).
@@ -45,7 +46,7 @@ bool has(const std::string &hay, const std::string &needle) { return hay.find(ne
 void write(const std::string &path, const std::string &text) { std::ofstream(path) << text; }
 
 // A launcher root for the screen tests: the checkout's scripts, docs and models by symlink (the launcher reads them
-// through AppConfig::root) and an executable stub build/xenithium-server. The model card's readiness row adds a "server
+// through AppConfig::root) and an executable stub build/blueshift-server. The model card's readiness row adds a "server
 // not built" chip when the binary is missing and drops the chips that then no longer fit, the ranking chip among them,
 // so a test that reads the row must not depend on whether the source tree it runs from has a built server. The
 // launcher's writes under build/ land here, not in the source tree.
@@ -54,7 +55,7 @@ std::string make_test_root(const std::string &source_root, const std::string &di
   const std::string root = dir + "/root";
   fs::create_directories(root + "/build");
   for (const char *name : {"scripts", "docs", "models"}) fs::create_directory_symlink(source_root + "/" + name, root + "/" + name);
-  const std::string server = root + "/build/xenithium-server";
+  const std::string server = root + "/build/blueshift-server";
   write(server, "#!/bin/sh\n");
   chmod(server.c_str(), 0755);
   return root;
@@ -946,11 +947,11 @@ void test_exit_reason() {
 }
 
 void test_serving_command() {
-  expect(serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", "--port", "8000"}), "servers: a launch's command line serves");
+  expect(serving_command({"./build/blueshift-server", "--settings", "build/launch/launch.env", "--port", "8000"}), "servers: a launch's command line serves");
   for (const char *mode : {"--plan", "--check", "--print-command", "--explain", "--help"})
-    expect(!serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", mode}),
+    expect(!serving_command({"./build/blueshift-server", "--settings", "build/launch/launch.env", mode}),
            std::string("servers: a command line with ") + mode + " prints and exits, so find_servers leaves it out");
-  expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
+  expect(!serving_command({"./build/blueshift-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
 }
 
 void test_app(const std::string &root) {
@@ -1019,10 +1020,10 @@ void test_app(const std::string &root) {
     return screen(c);
   };
   std::string s = run({});
-  expect(has(s, "xenithium") && has(s, "Settings") && has(s, "Logs") && has(s, "moe-a") && has(s, "qwen38"), "first frame: header, model card, settings");
+  expect(has(s, "blueshift") && has(s, "Settings") && has(s, "Logs") && has(s, "moe-a") && has(s, "qwen38"), "first frame: header, model card, settings");
   expect(has(s, "recorded from this run on"), "the model card says a MoE model's ranking is recorded from this run on (none yet)");
   expect(has(s, "8,123") || has(s, "8123"), "the file's port is shown");
-  expect(has(app.preview(), "--port 8123") && has(app.preview(), "xenithium-server"), "preview is the script's dry run with the file's values");
+  expect(has(app.preview(), "--port 8123") && has(app.preview(), "blueshift-server"), "preview is the script's dry run with the file's values");
   expect(!has(s, "W4 k-split target") && has(run({Key::of(Key::End)}), "this model does not use"), "qwen35-only settings hidden for a qwen38 model");  // the KV pool applies to both
   run({Key::of(Key::Home)});
   expect(!app.dirty(), "nothing unsaved after open");
@@ -1436,7 +1437,7 @@ void test_bench(const std::string &root) {
   // alpha's newest run: its report carries the summary's tables and the notes.
   s = run({Key::of(Key::Down), Key::of(Key::Enter)});  // Down skips alpha's header
   expect(app.bench_selected_decode() == "120.0" && has(s, "code 130.0") && has(s, "2000:4300.0") && has(s, "decode at depth 109000:88.0") && has(s, "8:612.0") &&
-             has(s, "xenithium-bench report") && has(s, "XEN_SLOTS=16") && has(s, "efficiency 1.9 tokens per joule") &&
+             has(s, "blueshift-bench report") && has(s, "XEN_SLOTS=16") && has(s, "efficiency 1.9 tokens per joule") &&
              has(s, "quality   97.1 %") && has(s, "report.html"),
          "bench: a run's report shows its summary (categories, prefill, decode at depth, concurrency), its notes and the report command");
   s = run({Key::of(Key::Esc), Key::of(Key::Down), Key::of(Key::Enter)});
@@ -1488,7 +1489,7 @@ void test_bench(const std::string &root) {
   std::set<std::string> mode_names;
   for (const BenchMode mode : kBenchModes) mode_names.insert(bench_mode_name(mode));
   expect(mode_names.size() == std::size(kBenchModes), "bench: every mode has its own tag");
-  const auto ln = launch_notes("# Written by xenithium-launch\nXEN_MODEL_ENV=\nXEN_SLOTS=8\nXEN_QSA_PF_TILES=\nXEN_MODEL='/m/a b'\n");
+  const auto ln = launch_notes("# Written by blueshift-launch\nXEN_MODEL_ENV=\nXEN_SLOTS=8\nXEN_QSA_PF_TILES=\nXEN_MODEL='/m/a b'\n");
   expect(ln.size() == 2 && ln[0].first == "XEN_MODEL" && ln[0].second == "/m/a b" && ln[1].first == "XEN_SLOTS" && ln[1].second == "8",
          "bench: launch notes = the launch.env's non-empty settings, unquoted, in key order");
 

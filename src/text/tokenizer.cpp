@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · BPE tokenizer over tokenizer.json: byte-level (the Qwen family) or
 // SentencePiece-style (Metaspace + byte fallback: Llama-family checkpoints such as Nanbeige4.3).
 // Golden ids: tests/data/tokenizer_golden.json / tokenizer_golden_sp.json.

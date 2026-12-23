@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import Alert from './components/Alert.svelte';
@@ -103,7 +104,7 @@
 </script>
 
 <svelte:window {onkeydown} {onhashchange} {onbeforeunload} />
-<svelte:head><title>{title} · Xenithium</title></svelte:head>
+<svelte:head><title>{title} · Blueshift</title></svelte:head>
 
 {#if app.needsToken}
   <SignIn />
@@ -129,7 +130,7 @@
           <Alert
             level="error"
             title="The console did not answer"
-            text="What you see may be out of date. Check that xenithium-launch is running on the machine. This page reconnects by itself."
+            text="What you see may be out of date. Check that blueshift-launch is running on the machine. This page reconnects by itself."
             assertive
           />
         {/if}

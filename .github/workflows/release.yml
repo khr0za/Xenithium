@@ -1,3 +1,4 @@
+# Changed by khr0za.
 # Publishes a GitHub Release when its tag is pushed: an annotated tag vX.Y.Z on master or a release/* branch, whose
 # message is the release's text (docs/releasing.md). Nothing is built here, so the release is out within a minute: the
 # gates run before the tag, on a machine with Arc cards, and Docker users build the image from the release's source
@@ -48,5 +49,5 @@ jobs:
 
       - name: Publish the release
         run: |
-          gh release create "$TAG" --verify-tag --title "Xenithium $TAG" \
+          gh release create "$TAG" --verify-tag --title "Blueshift $TAG" \
             --notes-file "$RUNNER_TEMP/notes.md" --latest="$LATEST"

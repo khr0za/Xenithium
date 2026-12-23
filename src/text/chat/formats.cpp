@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the built-in chat formats behind text:ChatFormat (xenithium/text/chat_formats.hpp):
 // render: the request normalisation (request.cpp) followed by the arch's chat template rendered by hand
 // (template_*.cpp), or the checkpoint's own template through the Jinja interpreter (JinjaChat).

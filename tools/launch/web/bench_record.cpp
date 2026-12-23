@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · a benchmark run as the console keeps it (bench_record.hpp).
 #include "bench_record.hpp"
 
@@ -62,7 +63,7 @@ std::optional<std::string> label_of(const bench::Row &row, std::string_view name
   return std::nullopt;
 }
 
-// One stream's decode rate: the run's headline mix where it has one (a run of xenithium-bench's own prompts), else the
+// One stream's decode rate: the run's headline mix where it has one (a run of blueshift-bench's own prompts), else the
 // median over its decode requests (the console's documents, which no mix weighs).
 std::optional<double> one_stream_tps(const bench::Run &run) {
   if (const double headline = bench::headline(run).decode_tps; headline > 0) return headline;
@@ -191,7 +192,7 @@ Values settings_of_file(const bench::RunInfo &info, const std::optional<json::Va
   return out;
 }
 
-// The summary of a run file of xenithium-bench: what it says of the model, the cards and the engine.
+// The summary of a run file of blueshift-bench: what it says of the model, the cards and the engine.
 void summarize_bench_file(json::Value &file, const bench::Run &run, std::string_view file_name) {
   const bench::RunInfo &i = run.info;
   std::optional<json::Value> server_config;

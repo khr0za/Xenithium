@@ -1,6 +1,6 @@
 ---
 name: documentation-maintenance
-description: "Use when adding, editing, moving, or removing Xenithium project documentation."
+description: "Use when adding, editing, moving, or removing Blueshift project documentation."
 version: 0.1.0
 author: Xenithium contributors
 license: Apache-2.0
@@ -9,7 +9,7 @@ metadata:
   tags: [documentation, markdown, readme, docs, maintenance]
 ---
 
-# Maintaining Xenithium documentation
+# Maintaining Blueshift documentation
 
 Keep the project's documentation accurate, discoverable, and consistent with the code. Read the relevant existing
 page and the implementation or configuration it describes before changing it. Make the smallest documentation
@@ -29,7 +29,7 @@ Use the existing structure before creating another page:
 | --- | --- |
 | `README.md` | Project overview, quick start, headline performance, supported models, and links to detailed guides. Keep it scannable; put procedural depth in `docs/`. |
 | `docs/models.md` | Checkpoint folder layout, model downloads, architecture names, and local preset names. |
-| `docs/server-env.md` | Server environment variables, CLI flags, and per-model settings behavior. Its tables are generated from the settings catalog (`build/xenithium-settings docs --write`): edit the catalog entry, never a table row; the prose around the tables is hand-written. |
+| `docs/server-env.md` | Server environment variables, CLI flags, and per-model settings behavior. Its tables are generated from the settings catalog (`build/blueshift-settings docs --write`): edit the catalog entry, never a table row; the prose around the tables is hand-written. |
 | `docs/<model-id>/recommended-settings.md` | Recommended settings for one model family, with measured use cases and their prerequisites. Keep each model's settings in its own directory. |
 | `docs/bench-guide.md` and `docs/bench.md` | How to run benchmarks and the benchmark metric/reference details. |
 | Other focused pages in `docs/` | One coherent topic each; link to them from the README index when they are user-facing guides. |
@@ -104,3 +104,5 @@ complete.
       by default and use consistent units and missing-value notation.
 - [ ] No generated HTML benchmark reports or retired Hard Mode references were introduced.
 - [ ] `git diff --check` passes, and the final change contains only the requested documentation work.
+
+<!-- Changed by khr0za. -->

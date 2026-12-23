@@ -1,4 +1,5 @@
-// xenithium-probe prefix: the qwen38 prefix cache, one load for every part.
+// Changed by khr0za.
+// blueshift-probe prefix: the qwen38 prefix cache, one load for every part.
 // prefix --model DIR --ppl F [--mtp DIR] [--prompt-len P] [--generate G] [--seqs TURNS] [--hot-rank F]
 // 0. call boundaries: a prompt's last k rows in a call of their own vs inside the previous calls (which cuts keep the
 // bits: the engine only resumes at cuts that do, StepModel:snap_align);

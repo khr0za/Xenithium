@@ -19,7 +19,7 @@ checkpoint on disk is not touched.
 XEN_LORA_ADAPTER=~/models/my-adapter
 
 # or the flag
-xenithium-server --lora ~/models/my-adapter ...
+blueshift-server --lora ~/models/my-adapter ...
 ```
 
 The launcher has the same setting under **Adapters**. The load prints one line for the adapter:
@@ -135,3 +135,5 @@ is the step-by-step guide (written for coding agents, readable by people): where
 true, the gates.
 - The adapter was trained on the unquantized base and runs here on its int4 quantization: the delta is applied
   exactly, the base's quantization error stays what it is without the adapter.
+
+<!-- Changed by khr0za. -->

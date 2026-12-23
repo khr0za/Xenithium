@@ -1,4 +1,5 @@
-// xenithium-probe internals: the subcommands (one.cpp per op family / model, dispatched by main.cpp) and the
+// Changed by khr0za.
+// blueshift-probe internals: the subcommands (one.cpp per op family / model, dispatched by main.cpp) and the
 // run-wide flags main.cpp's parser sets (defined in flags.cpp). Every probe file includes this instead of declaring
 // its own externs.
 #pragma once
@@ -125,7 +126,7 @@ extern std::string g_pf_graph_sizes;
 extern std::string g_moe_cpu;  // --moe-cpu
 extern int g_moe_cpu_pct, g_moe_cpu_threads, g_moe_cpu_min_cold;
 // --pf-route-trace F: probe model writes every prefill call's MoE inputs and
-// routing to F (XLA1, model.cpp) and exits; xenithium-lookahead scores routing predictors on it.
+// routing to F (XLA1, model.cpp) and exits; blueshift-lookahead scores routing predictors on it.
 extern std::string g_pf_route_trace;
 // --lp-time N: probe serve times only a P-token prefill plain vs with prompt
 // logprobs on the many-row head, N alternating runs each, prints the medians and a hash of the records

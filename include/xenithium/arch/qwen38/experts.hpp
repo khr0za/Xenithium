@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 routed experts: the on-card blob layout and its packer.
 //
 // One expert = one contiguous blob, so placement (hot / cold / lent) moves whole blobs:
@@ -67,7 +68,7 @@ void check_expert_fp8(const kernels::Fp8ExpertLayout &lay, const std::vector<con
 // The packer's source from those six tensors' bytes, in expert_tensors_fp8's order (the F32 scales read in place).
 kernels::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes);
 
-// ---- int8 experts (Config::int8_experts: xenithium-bake rtn --bits 8), packed per card into kernels::i8_expert_layout's
+// ---- int8 experts (Config::int8_experts: blueshift-bake rtn --bits 8), packed per card into kernels::i8_expert_layout's
 // TP blob. The FP8 helpers' forms: the 6 tensors are {gate, up, down}_proj.{weight, weight_scale}.
 std::vector<const model::TensorInfo *> expert_tensors_i8(const model::Checkpoint &ck, const std::string &prefix, int expert);
 // Throws on a dtype or shape other than I8 [out][in] + F32 [out].

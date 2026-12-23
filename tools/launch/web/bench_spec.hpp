@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · what a benchmark measures (a benchmark preset's `spec`) and how it maps onto the bench library's
 // scenarios (tools/bench). A spec has one of two forms:
 //   - simple: decode at one stream always; the concurrency sweep when a stream count is above 1; prefill and decode
@@ -5,7 +6,7 @@
 //     of output_tokens (a fixed length where the engine takes ignore_eos), so two runs of one spec do the same work
 //     whatever the model writes; decode at depth replies with output_tokens too.
 //   - scenarios: the bench's scenarios in order, each with the parameters it changes (`steps`), as a suite of
-//     `xenithium-bench` lists them. Its short prompts (decode, the concurrency sweep, arrivals) are the bench's own,
+//     `blueshift-bench` lists them. Its short prompts (decode, the concurrency sweep, arrivals) are the bench's own,
 //     or corpus documents when the spec names prompt_tokens and output_tokens: a simple spec turned into steps keeps
 //     its work exactly.
 #pragma once

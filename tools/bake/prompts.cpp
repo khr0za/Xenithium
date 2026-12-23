@@ -1,5 +1,6 @@
-// xenithium-bake prompts: chat prompts for a generation-time capture, as a probe token file.
-// xenithium-bake prompts --model MODEL_DIR --out FILE [--datasets DIR] [--split test_sft] [--count 256]
+// Changed by khr0za.
+// blueshift-bake prompts: chat prompts for a generation-time capture, as a probe token file.
+// blueshift-bake prompts --model MODEL_DIR --out FILE [--datasets DIR] [--split test_sft] [--count 256]
 // [--offset 0] [--max-tokens 1024] [--concat TOKENS]
 // Rows of ultrachat_200k's `split` parquet files, `count` of them evenly spaced over the split starting at row
 // `offset` of each stride (two disjoint sets = two offsets, e.g. 0 for calibration and stride / 2 for held-out).

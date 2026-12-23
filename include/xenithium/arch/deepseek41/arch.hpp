@@ -1,6 +1,6 @@
 // Xenithium · arch module "deepseek41": DeepSeek-V4.1-Flash (model_type deepseek41), served from the GGUF IQ2_XXS files.
 //
-// The model folder (`xenithium-bake gguf-pack-ds41`): config.json, trunk-NN.safetensors with every non-expert
+// The model folder (`blueshift-bake gguf-pack-ds41`): config.json, trunk-NN.safetensors with every non-expert
 // tensor under its GGUF name (shape = the GGUF dims reversed = [out][in]; matrices BF16, vectors and small tables F32),
 // engram_token_map.bin (int32 x vocab), and native/XIQ.json: the manifest of the routed experts and of the n-gram table,
 // which both stay in the GGUF shards.

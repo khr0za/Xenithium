@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen35 whole-model decode on the cards: one sequence, 1-4 rows per step. Also serves arch llama (Nanbeige)
 // and arch flint (Recursive Flint INT4: Config::flint - sliding / full GQA with sinks, the MoE layers through
 // arch::flint::MoeSet, affine weights, the 8-bit embedding, the many-row prefill).
@@ -99,7 +100,7 @@ struct ModelOptions {
   bool prefill_w4_dequant = false;
   // (opt-in, defaults off):
   //   head_w4: the lm_head from the checkpoint's lm_head.qweight / scales / qzeros (int4 g128 symmetric, GPTQ orientation:
-  //            `xenithium-bake head4-calib`) on the W4 GEMM, the drafters' draft-vocabulary rows too (a numerics change);
+  //            `blueshift-bake head4-calib`) on the W4 GEMM, the drafters' draft-vocabulary rows too (a numerics change);
   //   prefill_w4_a8: the many-row W4 GEMMs on int8 activations per (row, 128-k group), s8 x s4 DPAS (the int4 blocks
   //            reordered into s4 operands while staged); runtime-switchable through set_prefill_options; a numerics
   //            switch.

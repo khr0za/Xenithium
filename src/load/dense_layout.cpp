@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/load/dense_layout.hpp"
 
 #include <algorithm>

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.hpp) for int8-v4 KV at 8 or 6 q heads per kv head.
 //
 // The SIMD prefill kernel (qsa.cpp attn) widens every int8 K code and int4 V code to bf16 before its multiplies. This

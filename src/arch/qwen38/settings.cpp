@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the qwen38 arch's settings profile (src/arch/qwen38/serve.cpp reads the options).
 #include "xenithium/arch/qwen38/settings.hpp"
 

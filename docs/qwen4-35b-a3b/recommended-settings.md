@@ -10,8 +10,8 @@ described in [server-env](../server-env.md), and the launcher shows the same swi
 Build the server (and the launcher, for the interactive menu and the web console):
 
 ```sh
-scripts/build-host.sh xenithium-server
-scripts/build-host.sh xenithium-launch
+scripts/build-host.sh blueshift-server
+scripts/build-host.sh blueshift-launch
 ```
 
 Download the checkpoint and the DFlash 2 drafter into the models folder (`~/models` unless `MODELS_DIR` is set):
@@ -168,7 +168,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hi"}],"max_tokens":32}'
 ```
 
-Stop the server with `pkill -INT -x xenithium-serve`. Stopping the web console (`scripts/console.sh stop`) does not stop a
+Stop the server with `pkill -INT -x blueshift-serve`. Stopping the web console (`scripts/console.sh stop`) does not stop a
 model server it started.
 
 ## What it measures
@@ -211,3 +211,5 @@ partly come from the build and not only from the two settings.
 `XEN_PF_PROFILE`, `XEN_DEC_PROFILE`, `XEN_PF_LOG` and `XEN_PF_DENSE_ONEDNN_LOG` only add timing or logging, and the
 profiles slow the server down: never quote numbers measured with them on. `XEN_REQ_LOG` (one line per finished
 request) costs nothing measurable.
+
+<!-- Changed by khr0za. -->

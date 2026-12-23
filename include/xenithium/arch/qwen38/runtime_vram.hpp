@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 runtime VRAM: the bytes of every buffer the model's load allocates beside its weights, the KV
 // pages and the hot experts, from the config, the options and the card count alone (no device, no weights).
 //

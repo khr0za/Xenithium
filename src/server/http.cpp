@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/server/http.hpp"
 
 #include <charconv>
@@ -260,7 +261,7 @@ void common(std::string& out, std::string_view content_type, bool keep_alive, st
     out += "\r\n";
   }
   out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
-  out += "Server: xenithium\r\n";
+  out += "Server: Blueshift\r\n";
   out += extra;
 }
 

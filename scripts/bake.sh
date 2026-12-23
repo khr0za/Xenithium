@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Changed by khr0za.
 # Offline bake: BF16 checkpoint -> W4A8 AutoRound experts + int8 PLE, one model directory.
 #   scripts/bake.sh                    # every stage; re-run to resume (finished stages are skipped)
 # Env: SRC (BF16 source), OUT (the baked model), WORK (calibration states, ~54 GB at 512 x 2,048),
@@ -17,7 +18,7 @@ ITERS=${ITERS:-200}
 SEQLEN=${SEQLEN:-2048}
 ROTATE=${ROTATE:-1}
 HOLDOUT_SPREAD=${HOLDOUT_SPREAD:-1}
-BAKE=./build/xenithium-bake
+BAKE=./build/blueshift-bake
 GPU_ARG=(); [[ -n "${GPUS:-}" ]] && GPU_ARG=(--gpus "$GPUS")
 mkdir -p "$OUT" "$WORK/ple"
 log() { echo "[bake $(date +%H:%M:%S)] $*"; }

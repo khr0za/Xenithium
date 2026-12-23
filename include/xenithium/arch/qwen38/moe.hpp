@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 MoE weights per (card, layer) for kernels::moe_decode.
 //
 // Router: mlp.gate (512 rows) with mlp.shared_expert_gate appended (bf16, 528 rows padded).

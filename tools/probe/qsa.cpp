@@ -1,5 +1,6 @@
-// xenithium-probe qsa: QSA decode on real weights, both cards (heads split).
-// xenithium-probe qsa --model DIR [--layers 3,23,47] [--iters I] [--kv-bytes 1|2] [--context N]
+// Changed by khr0za.
+// blueshift-probe qsa: QSA decode on real weights, both cards (heads split).
+// blueshift-probe qsa --model DIR [--layers 3,23,47] [--iters I] [--kv-bytes 1|2] [--context N]
 // Correctness (per requested layer): a history of ~2,400 tokens (past the 2,048-token budget) on
 // the chain input (each step's x = that layer's attention-mixer output on the identity-block chain
 // for 4 token ids, as probe gdn), mostly 4-row steps with some speculative ones; the last steps and

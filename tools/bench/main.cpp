@@ -1,4 +1,5 @@
-// xenithium-bench: the engine's benchmark, against any OpenAI-compatible endpoint (docs/bench.md). This file is the
+// Changed by khr0za.
+// blueshift-bench: the engine's benchmark, against any OpenAI-compatible endpoint (docs/bench.md). This file is the
 // command line: the options (kUsage below is their reference), the run's setup, and where a run is written. The
 // scenarios, the client and the reports are the xenithium_bench library beside it.
 #include <unistd.h>
@@ -42,14 +43,14 @@ constexpr int kMockPrefillTps = 21000;  // the mock's prompt rate, simulated: a 
 constexpr double kMockDilation = 10;  // simulated seconds per real second: the suite's simulated minutes run in a few real ones
 
 constexpr const char *kUsage =
-    "xenithium-bench: benchmark an OpenAI-compatible endpoint (docs/bench.md)\n"
+    "blueshift-bench: benchmark an OpenAI-compatible endpoint (docs/bench.md)\n"
     "\n"
-    "  xenithium-bench run     [options]       run a suite or scenarios; prints each table as it lands\n"
-    "  xenithium-bench list                    the suites and scenarios, with every parameter and its default\n"
-    "  xenithium-bench report  RUN             a finished run's tables (RUN = its directory or results.json)\n"
-    "  xenithium-bench html    RUN [FILE]      the run as one HTML page (default: report.html beside results.json)\n"
-    "  xenithium-bench mock    [DIR]           a full run against a fake endpoint, with failures on purpose: every report section filled, no GPU\n"
-    "  xenithium-bench compare BASE OTHER      OTHER against BASE, metric by metric\n"
+    "  blueshift-bench run     [options]       run a suite or scenarios; prints each table as it lands\n"
+    "  blueshift-bench list                    the suites and scenarios, with every parameter and its default\n"
+    "  blueshift-bench report  RUN             a finished run's tables (RUN = its directory or results.json)\n"
+    "  blueshift-bench html    RUN [FILE]      the run as one HTML page (default: report.html beside results.json)\n"
+    "  blueshift-bench mock    [DIR]           a full run against a fake endpoint, with failures on purpose: every report section filled, no GPU\n"
+    "  blueshift-bench compare BASE OTHER      OTHER against BASE, metric by metric\n"
     "\n"
     "Options of run:\n"
     "  --url URL             the API base (default http://127.0.0.1:8000/v1; http://host:port gets /v1; https works)\n"
@@ -70,7 +71,7 @@ constexpr const char *kUsage =
     "  --context TOKENS      the longest prompt to send (default: what the endpoint reports)\n"
     "  --kv-pool TOKENS      tokens of context the endpoint holds for all requests at once (default: what it\n"
     "                        reports); the scenarios sized by a share of it use this\n"
-    "  --gpu NAME            a card the endpoint runs on, once per card (default: what it reports; xenithium-server\n"
+    "  --gpu NAME            a card the endpoint runs on, once per card (default: what it reports; blueshift-server\n"
     "                        lists its cards), shown in the report's hardware row\n"
     "  --tp N                the endpoint's tensor-parallel width (default: what it reports)\n"
     "  --timeout SECONDS     per request (default 1800)\n"
@@ -101,12 +102,12 @@ struct Options {
 
 // The command line is wrong: say what, and where the reference is.
 [[noreturn]] void usage_error(const std::string &why) {
-  std::fprintf(stderr, "xenithium-bench: %s\n`xenithium-bench help` lists the commands and options.\n", why.c_str());
+  std::fprintf(stderr, "blueshift-bench: %s\n`blueshift-bench help` lists the commands and options.\n", why.c_str());
   std::exit(kExitSetup);
 }
 // The command line is fine but the run cannot start (no endpoint, an unreadable file).
 [[noreturn]] void setup_error(const std::string &why) {
-  std::fprintf(stderr, "xenithium-bench: %s\n", why.c_str());
+  std::fprintf(stderr, "blueshift-bench: %s\n", why.c_str());
   std::exit(kExitSetup);
 }
 
@@ -223,7 +224,7 @@ bool write_file(const fs::path &path, const std::string &text) {
   std::ofstream out(path, std::ios::binary);
   out << text;
   if (out.good()) return true;
-  std::fprintf(stderr, "xenithium-bench: cannot write %s\n", path.c_str());
+  std::fprintf(stderr, "blueshift-bench: cannot write %s\n", path.c_str());
   return false;
 }
 
@@ -262,7 +263,7 @@ int cmd_html(const std::string &where, const std::string &file) {
 
 int cmd_run(const Options &o);
 
-// `xenithium-bench mock [DIR]`: the full suite against the fake endpoint, with failures on purpose, so the report carries
+// `blueshift-bench mock [DIR]`: the full suite against the fake endpoint, with failures on purpose, so the report carries
 // every section a full benchmark fills (errors, misses, alerts). Writes its run directory under DIR (default mock-run).
 int cmd_mock(const std::string &dir_arg) {
   bench::FakeEndpoint fake;
@@ -283,7 +284,7 @@ int cmd_mock(const std::string &dir_arg) {
 }
 
 int cmd_list() {
-  std::printf("Suites (xenithium-bench run --suite ID):\n");
+  std::printf("Suites (blueshift-bench run --suite ID):\n");
   for (const bench::Suite &s : bench::suites()) {
     std::printf("  %-9s ~%d min  %s\n            ", s.id.c_str(), s.minutes, s.about.c_str());
     for (const bench::SuiteStep &step : s.steps) std::printf("%s ", step.scenario.c_str());
@@ -323,7 +324,7 @@ bench::ModelInfo model_to_bench(const bench::Endpoint &endpoint, const Options &
   std::string err;
   if (const auto served = bench::served_model(endpoint, o.model, kSetupTimeoutS, err)) return *served;
   if (o.model.empty()) setup_error("the endpoint " + endpoint.url() + ": " + err);
-  std::fprintf(stderr, "xenithium-bench: %s; going on with --model %s, its context unknown\n", err.c_str(), o.model.c_str());
+  std::fprintf(stderr, "blueshift-bench: %s; going on with --model %s, its context unknown\n", err.c_str(), o.model.c_str());
   bench::ModelInfo info;
   info.id = o.model;
   return info;
@@ -417,7 +418,7 @@ int cmd_run(const Options &o) {
   fs::create_directories(dir, ec);
   if (ec) setup_error("cannot create " + dir.string() + ": " + ec.message());
 
-  std::printf("xenithium-bench: %s, model %s, context %s, KV pool %s; suite %s (%zu scenarios) -> %s\n", info.endpoint.c_str(), model.c_str(),
+  std::printf("blueshift-bench: %s, model %s, context %s, KV pool %s; suite %s (%zu scenarios) -> %s\n", info.endpoint.c_str(), model.c_str(),
               context_tokens > 0 ? std::to_string(context_tokens).c_str() : "not reported (depths are not limited: pass --context)",
               caps.kv_pool_tokens > 0 ? std::to_string(caps.kv_pool_tokens).c_str() : "not reported", plan.suite.c_str(), plan.steps.size(), dir.c_str());
   std::printf("  extensions: ignore_eos %s, top_k %s, thinking switch %s, usage in the stream %s, /metrics %s\n", caps.ignore_eos ? "yes" : "no", caps.top_k ? "yes" : "no",
@@ -439,7 +440,7 @@ int cmd_run(const Options &o) {
   write_file(dir / "report.html", bench::render_html(run));
   int failed = 0;
   for (const bench::ScenarioResult &s : run.scenarios) failed += s.errors;
-  std::printf("\nxenithium-bench: done in %.0f s, %d failed request(s); run %s\n", run.info.seconds, failed, dir.c_str());
+  std::printf("\nblueshift-bench: done in %.0f s, %d failed request(s); run %s\n", run.info.seconds, failed, dir.c_str());
   return failed ? kExitFailedRequests : 0;
 }
 

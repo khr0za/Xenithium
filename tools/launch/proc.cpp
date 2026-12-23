@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Processes the launcher runs or watches.
 #include "proc.hpp"
 
@@ -254,9 +255,15 @@ std::vector<pid_t> pids_named(const std::string &comm_want) {
 }
 
 bool serving_command(const std::vector<std::string> &args) {
-  // xenithium-server's mode words (tools/server/options.cpp, split): each prints and exits
+  // blueshift-server's mode words (tools/server/options.cpp, split): each prints and exits
   static constexpr std::array<std::string_view, 6> kPrintAndExit = {"--plan", "--check", "--print-command", "--explain", "--help", "-h"};
   return std::ranges::none_of(args, [](const std::string &a) { return std::ranges::find(kPrintAndExit, a) != kPrintAndExit.end(); });
+}
+
+bool engine_comm(std::string_view comm, std::string_view tool) {
+  for (const std::string_view prefix : {"blueshift-", "xenithium-"})
+    if (comm.starts_with(prefix) && comm.substr(prefix.size()) == tool) return true;
+  return false;
 }
 
 std::vector<ProcInfo> find_servers() {
@@ -270,7 +277,7 @@ std::vector<ProcInfo> find_servers() {
     std::ifstream c(base + "/comm");
     std::string comm;
     std::getline(c, comm);
-    if (comm != "xenithium-serve") continue;
+    if (!engine_comm(comm, "serve")) continue;
     ProcInfo p;
     p.pid = static_cast<pid_t>(std::atoi(n));
     if (!pid_alive(p.pid)) continue;

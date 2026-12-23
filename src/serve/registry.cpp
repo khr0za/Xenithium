@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the serving backend registry: one line per runtime (serve/backend.hpp).
 #include <algorithm>
 #include <stdexcept>

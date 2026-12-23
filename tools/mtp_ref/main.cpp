@@ -1,6 +1,7 @@
-// xenithium-mtp-ref: host reference of the qwen38 MTP drafter, teacher-forced on the target's own
+// Changed by khr0za.
+// blueshift-mtp-ref: host reference of the qwen38 MTP drafter, teacher-forced on the target's own
 // multi-stream hiddens (probe model --hidden-out), scored by agreement with the target's picks.
-// xenithium-mtp-ref --target DIR --mtp DIR --hidden F.xmh [--depth 1..3] [--eval-from P]
+// blueshift-mtp-ref --target DIR --mtp DIR --hidden F.xmh [--depth 1..3] [--eval-from P]
 // [--experts g32|g128] [--dense bf16|i8] [--attn full|qsa] [--eval-n N]
 // [--drafts-out F] [--ablate X] [--head bf16|i8] [--threads T]
 // --drafts-out: int32 records (chunk, position, d1, d2, d3). --ablate (debug): hidden | embed |
@@ -452,7 +453,7 @@ int main(int argc, char **argv) {
     }
   }
   if (target.empty() || mtp.empty() || hidden.empty() || depth < 1 || depth > 3 || (experts != "g32" && experts != "g128") || (dense != "bf16" && dense != "i8") || (attn != "full" && attn != "qsa") || (head != "bf16" && head != "i8")) {
-    std::fprintf(stderr, "usage: xenithium-mtp-ref --target DIR --mtp DIR --hidden F.xmh [--depth 1..3] [--eval-from P] [--experts g32|g128] [--dense bf16|i8] [--attn full|qsa] [--eval-n N] [--drafts-out F] [--ablate X] [--head bf16|i8] [--threads T]\n");
+    std::fprintf(stderr, "usage: blueshift-mtp-ref --target DIR --mtp DIR --hidden F.xmh [--depth 1..3] [--eval-from P] [--experts g32|g128] [--dense bf16|i8] [--attn full|qsa] [--eval-n N] [--drafts-out F] [--ablate X] [--head bf16|i8] [--threads T]\n");
     return 2;
   }
   try {

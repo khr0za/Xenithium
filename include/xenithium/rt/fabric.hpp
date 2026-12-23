@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · one Level Zero context over several cards.
 // The all-reduce needs this and nothing else does: Level Zero only permits a
 // peer copy between devices that share a context, and the design's wire is a peer

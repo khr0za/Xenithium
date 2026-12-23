@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 step ends on the cards: embedding in, final mixer + lm_head + greedy out.
 //
 // Per card (TP over the vocabulary, everything else replicated):

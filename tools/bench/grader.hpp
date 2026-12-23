@@ -1,4 +1,5 @@
-// xenithium-bench: the loop of the scenarios that ask questions with one checkable answer (quality, finance). Each
+// Changed by khr0za.
+// blueshift-bench: the loop of the scenarios that ask questions with one checkable answer (quality, finance). Each
 // question is sent greedily with the answer instruction, graded by its answer kind (quality.hpp), counted in a row per
 // category, and a wrong answer is kept as a miss for the report.
 #pragma once

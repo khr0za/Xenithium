@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · gate moe-cpu-host: the decode MoE's CPU path for cold experts (kernels/moe/moe_cpu.hpp).
 // Written for this engine. Host only, on random experts of qwen38's per-card TP half-blob layout (hidden 2560, inter 640,
 // two cards): the three ISAs agree bit for bit (h and y, cards 0 / 1, 1 / 2 / 8 rows); the result is within 1e-4 (rel L2)

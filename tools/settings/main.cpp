@@ -1,15 +1,16 @@
-// xenithium-settings: the settings catalog's generators and gates, and the resolver's views of a settings file.
-//   xenithium-settings snapshot --write|--check [FILE]   tests/data/settings_catalog.json: every default, range and
+// Changed by khr0za.
+// blueshift-settings: the settings catalog's generators and gates, and the resolver's views of a settings file.
+//   blueshift-settings snapshot --write|--check [FILE]   tests/data/settings_catalog.json: every default, range and
 //                                                       visibility, one line per setting, and the keys each arch reads
 //                                                       (a change is a diff in review)
-//   xenithium-settings docs --write|--check [FILE]       the generated tables of docs/server-env.md (between its
+//   blueshift-settings docs --write|--check [FILE]       the generated tables of docs/server-env.md (between its
 //                                                       marker lines; the prose around them is hand-written)
-//   xenithium-settings lint-presets [DIR]                 every file of models/presets/: each key a setting, each value
+//   blueshift-settings lint-presets [DIR]                 every file of models/presets/: each key a setting, each value
 //                                                       one its arch takes; a value equal to its default is listed
 //                                                       (kept: a preset may name it on purpose)
-//   xenithium-settings explain FILE [all]                where each value FILE resolves to comes from (all: every key)
-//   xenithium-settings diff A B                          the keys two settings files resolve differently, both origins
-//   xenithium-settings check FILE                        the findings of FILE's configuration up to the model stage
+//   blueshift-settings explain FILE [all]                where each value FILE resolves to comes from (all: every key)
+//   blueshift-settings diff A B                          the keys two settings files resolve differently, both origins
+//   blueshift-settings check FILE                        the findings of FILE's configuration up to the model stage
 // FILE is resolved as the server resolves --settings FILE (from the project folder: models/, the caller's environment).
 // Exit 0 = done / equal / no error, 1 = the file differs or a check found an error, 2 = a usage error.
 #include <algorithm>
@@ -68,7 +69,7 @@ void print_first_difference(std::string_view want, std::string_view have) {
 int write_or_check(const std::string &mode, const std::string &path, const std::string &text, const char *regenerate) {
   if (mode == "--write") {
     if (!write_file(path, text)) {
-      std::fprintf(stderr, "xenithium-settings: cannot write %s\n", path.c_str());
+      std::fprintf(stderr, "blueshift-settings: cannot write %s\n", path.c_str());
       return 2;
     }
     std::printf("wrote %s\n", path.c_str());
@@ -76,11 +77,11 @@ int write_or_check(const std::string &mode, const std::string &path, const std::
   }
   std::string have;
   if (!read_file(path, have)) {
-    std::fprintf(stderr, "xenithium-settings: %s not readable; run `%s`\n", path.c_str(), regenerate);
+    std::fprintf(stderr, "blueshift-settings: %s not readable; run `%s`\n", path.c_str(), regenerate);
     return 1;
   }
   if (have == text) return 0;
-  std::fprintf(stderr, "xenithium-settings: %s is not what the catalog generates; run `%s` and review the diff\n", path.c_str(), regenerate);
+  std::fprintf(stderr, "blueshift-settings: %s is not what the catalog generates; run `%s` and review the diff\n", path.c_str(), regenerate);
   print_first_difference(text, have);
   return 1;
 }
@@ -90,15 +91,15 @@ namespace st = xenithium::settings;
 int docs(const std::string &mode, const std::string &path) {
   std::string text, error;
   if (!read_file(path, text)) {
-    std::fprintf(stderr, "xenithium-settings: %s not readable\n", path.c_str());
+    std::fprintf(stderr, "blueshift-settings: %s not readable\n", path.c_str());
     return 2;
   }
   const auto updated = st::docs_update(text, xenithium::model::arch_profiles(), error);
   if (!updated) {
-    std::fprintf(stderr, "xenithium-settings: %s: %s\n", path.c_str(), error.c_str());
+    std::fprintf(stderr, "blueshift-settings: %s: %s\n", path.c_str(), error.c_str());
     return 2;
   }
-  return write_or_check(mode, path, *updated, "build/xenithium-settings docs --write");
+  return write_or_check(mode, path, *updated, "build/blueshift-settings docs --write");
 }
 
 // FILE as the server resolves --settings FILE from the project folder; nullopt (said) when a layer has an error.
@@ -108,7 +109,7 @@ std::optional<st::Resolved> resolve_file(const std::string &file) {
                                 .environment = st::process_environment(),
                                 .profile_of = xenithium::model::arch_settings_of});
   if (const st::Finding *f = r.report.first_error()) {
-    std::fprintf(stderr, "xenithium-settings: %s\n", f->message.c_str());
+    std::fprintf(stderr, "blueshift-settings: %s\n", f->message.c_str());
     return std::nullopt;
   }
   return r;
@@ -171,7 +172,7 @@ int lint_presets(const std::string &dir) {
   for (const auto &e : fs::directory_iterator(dir, ec))
     if (e.path().extension() == ".env") files.push_back(e.path());
   if (ec || files.empty()) {
-    std::fprintf(stderr, "xenithium-settings: no preset files in %s\n", dir.c_str());
+    std::fprintf(stderr, "blueshift-settings: no preset files in %s\n", dir.c_str());
     return 2;
   }
   std::sort(files.begin(), files.end());
@@ -205,12 +206,12 @@ int lint_presets(const std::string &dir) {
 
 int usage() {
   std::fprintf(stderr,
-               "usage: xenithium-settings snapshot --write|--check [FILE]\n"
-               "       xenithium-settings docs --write|--check [FILE]\n"
-               "       xenithium-settings lint-presets [DIR]\n"
-               "       xenithium-settings explain FILE [all]\n"
-               "       xenithium-settings diff A B\n"
-               "       xenithium-settings check FILE\n");
+               "usage: blueshift-settings snapshot --write|--check [FILE]\n"
+               "       blueshift-settings docs --write|--check [FILE]\n"
+               "       blueshift-settings lint-presets [DIR]\n"
+               "       blueshift-settings explain FILE [all]\n"
+               "       blueshift-settings diff A B\n"
+               "       blueshift-settings check FILE\n");
   return 2;
 }
 
@@ -221,7 +222,7 @@ int main(int argc, char **argv) {
   const std::string_view cmd = args.empty() ? std::string_view() : std::string_view(args[0]);
   if (cmd == "snapshot" && args.size() >= 2 && (args[1] == "--write" || args[1] == "--check")) {
     const std::string path = args.size() > 2 ? args[2] : std::string(kSnapshotFile);
-    return write_or_check(args[1], path, st::snapshot_json(xenithium::model::arch_profiles()), "build/xenithium-settings snapshot --write");
+    return write_or_check(args[1], path, st::snapshot_json(xenithium::model::arch_profiles()), "build/blueshift-settings snapshot --write");
   }
   if (cmd == "docs" && args.size() >= 2 && (args[1] == "--write" || args[1] == "--check"))
     return docs(args[1], args.size() > 2 ? args[2] : std::string(kDocsFile));

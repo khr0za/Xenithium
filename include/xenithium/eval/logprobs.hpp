@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Per-position log-prob records and the KL gate against a reference dump (host only).
 //
 // XLP1 file (little endian): char magic[4] "XLP1", int32 k, int32 n_chunks; per chunk int32 rows,
@@ -5,8 +6,8 @@
 // k log-probs, descending (ties: lower id first); unused slots hold id -1, lp -inf. Row j of a chunk
 // is the distribution after token j, i.e. it predicts token j + 1 (the last row predicts the token
 // after the chunk; its target is the writer's own greedy pick). Written by `probe model --lp-out`
-// and by `xenithium-kl dump` (a server's prompt log-probs: the reference dump); compared by
-// `probe model --lp-ref` (exact on the test side) or `xenithium-kl compare` (dump vs dump).
+// and by `blueshift-kl dump` (a server's prompt log-probs: the reference dump); compared by
+// `probe model --lp-ref` (exact on the test side) or `blueshift-kl compare` (dump vs dump).
 #pragma once
 
 #include <cstdint>

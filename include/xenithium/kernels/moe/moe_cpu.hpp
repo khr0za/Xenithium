@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the decode MoE's optional CPU path for cold experts. Host code only (xenithium_pack).
 // Why: a cold expert lives in pinned host RAM and the card reads it over PCIe, while the host's own cores can read
 // that RAM at the same time. With the path on, the decode route launch hands part of each layer's cold

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · QSA (the full-attention layers): gated GQA over a sparse, indexer-selected set of
 // tokens, decode (rows = 1..4 speculative tokens of one sequence), one card's heads.
 //

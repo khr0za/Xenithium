@@ -1,4 +1,5 @@
-// xenithium-bench: what a scenario works with during a run - the endpoint's client, the corpus, the run's sampling and
+// Changed by khr0za.
+// blueshift-bench: what a scenario works with during a run - the endpoint's client, the corpus, the run's sampling and
 // seed, prompts of a given token length, and requests sent together.
 #pragma once
 

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Model-layer gate (host only): the safetensors catalog on synthetic shards (every
 // corruption must throw), then the real qwen38-w4a16 checkpoint when present
 // (XEN_TEST_MODEL overrides the path; absent = those checks are skipped, not passed).

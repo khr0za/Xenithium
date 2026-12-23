@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Gated DeltaNet over many rows (prefill): gdn.hpp's semantics and rounding
 // points for m consecutive rows of one sequence, one card's heads.
 // 1 qkvz pf_dense -> raw fp32 [m][qkvz.n]

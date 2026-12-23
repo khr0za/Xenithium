@@ -1,4 +1,5 @@
-// xenithium-bench's clock (sim_clock.hpp): the real steady clock, or a dilated one in a mock run.
+// Changed by khr0za.
+// blueshift-bench's clock (sim_clock.hpp): the real steady clock, or a dilated one in a mock run.
 #include "sim_clock.hpp"
 
 #include <thread>

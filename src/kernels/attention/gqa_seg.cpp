@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the group attention of the dense gated GQA decode at 256 GRF (gqa_seg.hpp).
 #include "attention/gqa_seg.hpp"
 

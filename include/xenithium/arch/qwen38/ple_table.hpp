@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 PLE n-gram table on the host: the layout derived from config.json (checked
 // against the buffers the checkpoint stores), the token ids -> table row ids, and the rows read
 // in place from the shards (model::RowReader) and dequantised to bf16 (FP8 code table, int8 rows or BF16).

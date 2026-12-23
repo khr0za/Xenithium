@@ -1,5 +1,6 @@
+// Changed by khr0za.
 // Xenithium · the serving backends: how an arch's runtime is opened behind the generic server.
-// xenithium-server is written against this interface only. It parses serve:Options, opens the checkpoint's arch
+// blueshift-server is written against this interface only. It parses serve:Options, opens the checkpoint's arch
 // (model:open_arch), then asks the backend registry for the runtime that serves that arch. The backend loads its
 // model, prints its load lines, owns every object it built (loader, fabric, model, the core:StepModel adapter), and
 // runs what has to happen between the batch engine's creation and the first request (the warm-up, a KV pool sized to

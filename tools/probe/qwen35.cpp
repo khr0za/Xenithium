@@ -1,11 +1,12 @@
-// xenithium-probe, the qwen35 (Qwen3.8-27B) subcommands: w4load, head35, mlp35.
+// Changed by khr0za.
+// blueshift-probe, the qwen35 (Qwen3.8-27B) subcommands: w4load, head35, mlp35.
 // w4load: the qwen35 trunk's W4 weight path on both cards.
 // Loads one layer's pack-quantized Linears through DenseStore (Store:w4: the compressed-tensors
 // words sliced per card, packed into the W4 blocks + fp16 [k/128][n] scales), then for every matrix
 // on every card runs w4a16_gemm_m4 (4 rows: 2 of small integers, 2 of real bf16 values) and compares
 // with w4a16_ref on a host slice built independently from the raw tensors (slice_rows / col0 applied
 // to the checkpoint words directly). Correctness line first, then the timed table per matrix.
-// xenithium-probe w4load --model DIR [--layers 0,3] [--iters I] [--threads T]
+// blueshift-probe w4load --model DIR [--layers 0,3] [--iters I] [--threads T]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -357,7 +358,7 @@ int cmd_w4load(const std::string &model, const std::string &layers_arg, int iter
 // embed (pinned host table) -> final (1 + w) norm -> lm_head (int8 W8A16, vocab-parallel) -> greedy pick across the
 // cards. Checks: embed exact; norm vs rms_norm_ref (2 ulps of max(|ref|, rms)); lm_head logits vs the double reference
 // on the same int8 rows (sampled columns); pick == host argmax over both halves; cards identical; then per-stage times.
-// xenithium-probe head35 --model DIR [--iters I] [--threads T]
+// blueshift-probe head35 --model DIR [--iters I] [--threads T]
 int cmd_head35(const std::string &model, int iters, int threads) {
   namespace q35 = xenithium::arch::qwen35;
   const auto mc = m::ModelConfig::load(model);
@@ -549,7 +550,7 @@ int cmd_head35(const std::string &model, int iters, int threads) {
 // host slices built independently from the raw tensors (both cards' partials summed in double, one rounding to bf16).
 // Gates: out within 2 bf16 ulps of max(|ref|, row rms) with <= 5 % of elements off; both cards identical; run-to-run
 // identity. Then per-stage times on card 0 (5-8 rows: a GEMM stage is two M = 4 launches and its event times the second only).
-// xenithium-probe mlp35 --model DIR [--layers 0,3] [--rows N] [--iters I] [--threads T]
+// blueshift-probe mlp35 --model DIR [--layers 0,3] [--rows N] [--iters I] [--threads T]
 int cmd_mlp35(const std::string &model, const std::string &layers_arg, int rows, int iters, int threads) {
   namespace q35 = xenithium::arch::qwen35;
   const auto mc = m::ModelConfig::load(model);

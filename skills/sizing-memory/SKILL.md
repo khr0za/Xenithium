@@ -12,7 +12,7 @@ metadata:
 # Keeping the memory plan true
 
 Instructions for a coding agent (and its human) whose change touches what a load allocates: a new device buffer, a
-buffer that grows with a setting, a new drafter or adapter, a new arch. `xenithium-server --plan` (and the launcher,
+buffer that grows with a setting, a new drafter or adapter, a new arch. `blueshift-server --plan` (and the launcher,
 which runs it) says before the load how large the KV pool is, how many experts stay hot, what the host RAM pins, and
 which setting is refused. The plan never promises more than the load gives: its pool is at most the load's.
 
@@ -71,7 +71,9 @@ which setting is refused. The plan never promises more than the load gives: its 
 
 ## Verification
 
-- `build/xenithium-server --settings FILE --plan` prints the plan as JSON (`--plan idle` assumes free cards);
+- `build/blueshift-server --settings FILE --plan` prints the plan as JSON (`--plan idle` assumes free cards);
   exit 2 names the refusal and the largest slots / context that fit.
 - `ctest -L host` passes (`xenithium-test-memory`: pools, experts, host RAM, findings, JSON).
-- `build/xenithium-settings docs --check` exits 0 when a rule changed.
+- `build/blueshift-settings docs --check` exits 0 when a rule changed.
+
+<!-- Changed by khr0za. -->

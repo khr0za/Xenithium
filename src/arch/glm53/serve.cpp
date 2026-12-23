@@ -3,7 +3,7 @@
 // expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run as prompt groups
 // (model_group.cpp: layer by layer over up to 4,096 rows), or with XEN_PROMPT_GROUP=0 through the decode entries in
 // steps of up to 32 rows (step_model.hpp).
-// --mtp DIR: the MTP drafter (block 45 from the sidecar xenithium-glm53-mtp-pack wrote; mtp_drafter.hpp), --mtp-depth 1..3 drafts per verify step while one
+// --mtp DIR: the MTP drafter (block 45 from the sidecar blueshift-glm53-mtp-pack wrote; mtp_drafter.hpp), --mtp-depth 1..3 drafts per verify step while one
 // sequence decodes. With --slots 2.. every decoding sequence drafts (model.hpp: batched drafting): up to 2 drafts each, the
 // engine picks 0, 1 or 2 per number of sequences from its step times; XEN_MTP_BATCH_DEPTH=1|2 fixes the depth, 0 turns
 // batched drafting off (one row of each sequence, no drafts). The prefix cache (--prefix-cache, --prefix-cache-gib), with
@@ -60,7 +60,7 @@ double checked_env_number(const char *name, double def, double lo, double hi, co
 ModelOptions model_options(const serve::Options &o) {
   if (o.hot > 0)
     throw serve::OptionError(option_rule(),"--hot " + std::to_string(o.hot) + ": arch glm53 takes no hot-expert count. The hot experts fill the free VRAM less --reserve GIB");
-  if (!o.drafter_model.empty()) throw serve::OptionError(option_rule(),"--drafter-model: arch glm53 drafts with its own MTP block only (--mtp DIR, the sidecar of xenithium-glm53-mtp-pack)");
+  if (!o.drafter_model.empty()) throw serve::OptionError(option_rule(),"--drafter-model: arch glm53 drafts with its own MTP block only (--mtp DIR, the sidecar of blueshift-glm53-mtp-pack)");
   if (o.vision != 0) throw serve::OptionError(option_rule(),"--vision 1: arch glm53 has no vision tower");
   const ModelOptions def{};
   const int rows = o.step_rows_or(def.step_rows_cap);
@@ -120,7 +120,7 @@ ModelOptions model_options(const serve::Options &o) {
     const std::filesystem::path dir = o.mtp == "self" || o.mtp == "auto" ? std::filesystem::path(o.model_dir) / "mtp" : std::filesystem::path(o.mtp);
     if (!std::filesystem::is_regular_file(dir / kMtpDenseFile) || !std::filesystem::is_regular_file(dir / kMtpExpertFile))
       throw serve::OptionError(option_rule(),"--mtp " + o.mtp + ": " + dir.string() + " is not an MTP sidecar (it needs " + kMtpDenseFile + " and " + kMtpExpertFile +
-                               "). Make one from the model's GGUF folder: xenithium-glm53-mtp-pack --gguf DIR --out " + dir.string());
+                               "). Make one from the model's GGUF folder: blueshift-glm53-mtp-pack --gguf DIR --out " + dir.string());
     const int most = std::min(kSpecRowsMax, rows) - 1;
     if (o.mtp_depth < 1 || o.mtp_depth > most)
       throw serve::OptionError(option_rule(),"--mtp-depth " + std::to_string(o.mtp_depth) + ": arch glm53 drafts 1.." + std::to_string(most) + " tokens per verify step");

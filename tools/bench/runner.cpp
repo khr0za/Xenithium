@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "runner.hpp"
 
 #include <algorithm>
@@ -88,14 +89,14 @@ RunPlan make_plan(const std::string &suite, const std::string &scenarios, const 
     for (const std::string &id : split_commas(scenarios)) plan.steps.push_back({id, {}});
   } else {
     const auto it = std::ranges::find_if(suites(), [&](const Suite &s) { return s.id == suite; });
-    if (it == suites().end()) throw std::invalid_argument("no suite \"" + suite + "\" (see `xenithium-bench list`)");
+    if (it == suites().end()) throw std::invalid_argument("no suite \"" + suite + "\" (see `blueshift-bench list`)");
     plan.suite = it->id;
     plan.steps = it->steps;
   }
   for (const std::string &item : overrides) apply_override(plan, item);
   for (const SuiteStep &step : plan.steps) {
     const Scenario *scenario = find(all, step.scenario);
-    if (!scenario) throw std::invalid_argument("no scenario \"" + step.scenario + "\" (see `xenithium-bench list`)");
+    if (!scenario) throw std::invalid_argument("no scenario \"" + step.scenario + "\" (see `blueshift-bench list`)");
     scenario->check(Params::merged(scenario->params(), step.params));  // merged throws on a parameter the scenario does not have
   }
   return plan;

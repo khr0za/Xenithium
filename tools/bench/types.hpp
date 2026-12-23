@@ -1,4 +1,5 @@
-// xenithium-bench: the values a scenario reports.
+// Changed by khr0za.
+// blueshift-bench: the values a scenario reports.
 // A scenario returns rows; a row is one measured case (its labels say which: depth 32768, level 8, category code)
 // with named metrics, each holding every sample taken. Reports, the run file and `compare` are written against these
 // types only, so a new scenario needs no change outside its own file and the registry.

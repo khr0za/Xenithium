@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // A position carries S residual streams of `hidden` each, laid out [row][stream][hidden].
 // A mixer turns them into one block input (written from the model's definition):
 // 1. combine + norm (per row, stream):

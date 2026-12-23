@@ -12,7 +12,7 @@ metadata:
 # Adding a server setting
 
 Instructions for a coding agent (and its human) who adds, renames, re-defaults or removes a setting of
-`xenithium-server`: a `--flag` / `XEN_*` key, an environment switch the server reads itself, or a value only the
+`blueshift-server`: a `--flag` / `XEN_*` key, an environment switch the server reads itself, or a value only the
 launcher keeps. Every setting is **one entry** of the settings catalog; the server's flag and `--help`, the resolver
 behind `--settings` and `scripts/start-server.sh`, the launcher's row and help panel, the tables of
 `docs/server-env.md`, the JSON snapshot and `--check` are all generated from it. You never write a setting twice.
@@ -34,7 +34,7 @@ behind `--settings` and `scripts/start-server.sh`, the launcher's row and help p
 | what a model reads, narrows, refuses | `src/arch/<id>/settings.cpp` | the arch's `settings::Profile`: capabilities, `reads`, `narrow`, `refuses_unread`, rules |
 | rules for every model | `src/settings/rules.cpp` | `generic_rules()`: needs / refuses / warns as data |
 | refusals that need the checkpoint, the plan or the cards | the runtime's `serve.cpp` | a throw of `serve::OptionError(rule, message)` naming a declared rule (`EngineRule`, the runtime's `BackendRule`) |
-| generated | `docs/server-env.md` tables, `tests/data/settings_catalog.json` | `build/xenithium-settings docs --write`, `snapshot --write` |
+| generated | `docs/server-env.md` tables, `tests/data/settings_catalog.json` | `build/blueshift-settings docs --write`, `snapshot --write` |
 
 Nothing else names a setting: `tools/server/`, `tools/launch/`, `scripts/start-server.sh` and `src/settings/` (outside
 the catalog files) need no edit for a new one, and none of them may compare an arch id.
@@ -78,13 +78,13 @@ the catalog files) need no edit for a new one, and none of them may compare an a
      where models differ. No round numbers, no measurements without their build, no other engines' names. `.docs` only
      when the docs cell must say more than the brief.
 
-   Done when: `scripts/build-host.sh xenithium-settings` builds and `build/xenithium-server --help all` shows the flag
+   Done when: `scripts/build-host.sh blueshift-settings` builds and `build/blueshift-server --help all` shows the flag
    with its default.
 4. **Say which models read it.** Pick an existing `settings::Capability` (`include/xenithium/settings/setting.hpp`)
    that names the feature. Add a new capability only when it gates two settings or more, or two archs or more have
    it; otherwise set `.needs = {Capability::arch_listed}` and add the key to the reading arch's `p.reads`. A capability
    names a feature, never a model. A model that takes a narrower range or fewer values gets a `narrow` line in its
-   profile. Done when: `build/xenithium-settings snapshot --write` shows the key under exactly the archs that read it.
+   profile. Done when: `build/blueshift-settings snapshot --write` shows the key under exactly the archs that read it.
 5. **Write the conditions as rules, not code.** A setting that is only read when another is set: a `needs` rule. A
    combination the server must refuse: a `refuses` rule (with `.why` and, when useful, `.fix`). A start that works but
    deserves a notice: `warns`. Put a rule in the arch's profile when only that arch has it, in `generic_rules()`
@@ -96,7 +96,7 @@ the catalog files) need no edit for a new one, and none of them may compare an a
 6. **Use it.** The runtime reads `o.field` in its `serve.cpp` (`resolve()` turns `auto` into the arch's value) and
    passes it on in its own options. Never parse the flag or `getenv` the key anywhere else. Done when: the value
    reaches the code that acts on it, and the default path is byte-identical to the build before (the model's gates).
-7. **Regenerate and review.** `build/xenithium-settings snapshot --write` and `build/xenithium-settings docs --write`;
+7. **Regenerate and review.** `build/blueshift-settings snapshot --write` and `build/blueshift-settings docs --write`;
    read both diffs: one new snapshot line, one new docs row (plus any refusal rows), nothing else moved. If the
    setting changes what a hand-written paragraph of `docs/server-env.md` says, edit that paragraph too.
 8. **Test.** In `tests/test_settings.cpp`: the rule fires on the bad combination, stays quiet at the defaults, and is
@@ -106,7 +106,7 @@ the catalog files) need no edit for a new one, and none of them may compare an a
 
 ## Changing an existing setting
 
-- **Default:** change the field's initialiser only. The snapshot diff shows the new default; `xenithium-settings
+- **Default:** change the field's initialiser only. The snapshot diff shows the new default; `blueshift-settings
   lint-presets` lists presets that now set the default value (keep or drop each line deliberately). State the measured
   reason in the change.
 - **Range or values:** the entry's `bounds` (every model) or the arch's `narrow` (one model). A value that was
@@ -137,11 +137,13 @@ the catalog files) need no edit for a new one, and none of them may compare an a
 
 ## Verification
 
-- `build/xenithium-server --help all` shows the flag, its default and the first sentence of its brief.
-- `SERVE_DRY_RUN=1 scripts/start-server.sh` (or `build/xenithium-server --settings server.env --print-command`) shows
+- `build/blueshift-server --help all` shows the flag, its default and the first sentence of its brief.
+- `SERVE_DRY_RUN=1 scripts/start-server.sh` (or `build/blueshift-server --settings server.env --print-command`) shows
   the flag at its resolved value; `--explain` names where a non-default value came from.
-- `build/xenithium-settings check FILE` reports the refusals and warnings you added, on a file that triggers them.
-- `build/xenithium-settings docs --check` and `snapshot --check` exit 0; `build/xenithium-settings lint-presets` has
+- `build/blueshift-settings check FILE` reports the refusals and warnings you added, on a file that triggers them.
+- `build/blueshift-settings docs --check` and `snapshot --check` exit 0; `build/blueshift-settings lint-presets` has
   no error.
 - `scripts/test.sh` passes; the launcher (`scripts/launch.sh`) shows the row under its group for the archs that read
   it, greyed with the reason for the others (`a`).
+
+<!-- Changed by khr0za. -->

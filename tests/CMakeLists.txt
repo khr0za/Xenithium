@@ -1,3 +1,4 @@
+# Changed by khr0za.
 # The gates: xenithium_test(NAME [GPU] [TIMEOUT s] LIBS ...) builds build/xenithium-test-NAME from test_NAME.cpp and
 # registers it with ctest under the label host or gpu. scripts/test.sh runs `ctest -L host`, then `-L gpu` when no
 # other process holds the cards. A new gate = one line here.
@@ -5,10 +6,10 @@
 # ---- host --------------------------------------------------------------------------------------------------------------
 xenithium_test(settings LIBS xenithium_model)  # the settings catalog: entries, bindings, rules, the resolver, the snapshot, the docs tables
 # every shipped preset: each key a setting of the catalog, each value one its arch takes
-add_test(NAME settings-presets COMMAND xenithium-settings lint-presets WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+add_test(NAME settings-presets COMMAND blueshift-settings lint-presets WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(settings-presets PROPERTIES LABELS host TIMEOUT 60)
 # `check FILE` names a key that is not a setting of this build, as the server's start does
-add_test(NAME settings-check-unknown-key COMMAND xenithium-settings check tests/data/settings_unknown_key.env
+add_test(NAME settings-check-unknown-key COMMAND blueshift-settings check tests/data/settings_unknown_key.env
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 60
                      PASS_REGULAR_EXPRESSION "settings_unknown_key.env:2: XEN_NOT_A_SETTING is not a setting of this build")
@@ -41,8 +42,8 @@ xenithium_test(containers-script TIMEOUT 120 LIBS xenithium_launch)  # scripts/c
 target_compile_definitions(xenithium-test-containers-script PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(docker-health TIMEOUT 120 LIBS xenithium_launch)  # docker/healthcheck.sh: /health at the address the settings file gives the server (a stub curl)
 # the dry run is the server's own --print-command: the sandbox links the built server
-target_compile_definitions(xenithium-test-docker-health PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" XEN_SERVER_BINARY="$<TARGET_FILE:xenithium-server>")
-add_dependencies(xenithium-test-docker-health xenithium-server)
+target_compile_definitions(xenithium-test-docker-health PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" XEN_SERVER_BINARY="$<TARGET_FILE:blueshift-server>")
+add_dependencies(xenithium-test-docker-health blueshift-server)
 xenithium_test(bench LIBS xenithium_bench)  # the benchmark tool: decoders, corpus pin, suites, run file, a local endpoint end to end
 xenithium_test(quant-host LIBS xenithium_quant)
 xenithium_test(mhc-host LIBS xenithium_model)  # GLM-5.3 mHC reference vs the golden llama.cpp states (skips without them)

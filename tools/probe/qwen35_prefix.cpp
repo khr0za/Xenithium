@@ -1,5 +1,6 @@
-// xenithium-probe prefix35: the prefix cache on the dense Qwen3.8-27B, one load for every part.
-// xenithium-probe prefix35 --model DIR --ppl F [--prompt-len P] [--generate G] [--context C] [--dflash DIR] [--seqs TURNS]
+// Changed by khr0za.
+// blueshift-probe prefix35: the prefix cache on the dense Qwen3.8-27B, one load for every part.
+// blueshift-probe prefix35 --model DIR --ppl F [--prompt-len P] [--generate G] [--context C] [--dflash DIR] [--seqs TURNS]
 // Text: chunk 0 of the token file F (>= P + 12K tokens). Its first P tokens are the "prompt"; prefill calls run as the
 // serving engine sizes them alone (calls end at multiples of prefill_chunk; a cut ends a call early). MTP drafter on
 // (or DFlash with --dflash), int8 KV, a pool shared by 3 slots, pages handed out shuffled. Diagnostics: XEN_P35_NODRAFT=1

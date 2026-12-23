@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Changed by khr0za.
 # Optional: the server records the hot-expert ranking itself while serving (XEN_HOT_RANK=auto, nothing needed
 # before the first start). This script seeds or replaces that file with a calibration run instead: it loads a MoE
 # checkpoint (qwen38 Flash-Next) on both cards, runs the chat prompts of
@@ -12,7 +13,7 @@
 # --prompts default: scripts/data/hot-rank-prompts.jsonl (40 chats: chat, code, maths, writing, agents, 6 languages);
 #           your own: one OpenAI request per line, {"id", "messages", "max_tokens"}
 # --gen     decode tokens per prompt at most (default 192)
-# Needs build/xenithium-probe (scripts/build-host.sh xenithium-probe) and both cards free: no xenithium server or probe
+# Needs build/blueshift-probe (scripts/build-host.sh blueshift-probe) and both cards free: no xenithium server or probe
 # running, no Docker container. Takes the model's load time plus ~1-3 minutes of decoding.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -44,13 +45,13 @@ if ! grep -qE '"model_type": *"qwen4_(exp|moe)"' "$model/config.json"; then
   exit 1
 fi
 [[ -f "$prompts" ]] || { echo "make-hot-rank: prompts $prompts not found" >&2; exit 1; }
-[[ -x build/xenithium-probe ]] || { echo "make-hot-rank: build/xenithium-probe missing; run scripts/build-host.sh xenithium-probe" >&2; exit 1; }
-if ldd build/xenithium-probe 2>/dev/null | grep -q 'not found'; then
-  echo "make-hot-rank: build/xenithium-probe cannot find the oneAPI runtime; source it first (e.g. source /opt/intel/oneapi/2026.1/oneapi-vars.sh)" >&2
+[[ -x build/blueshift-probe ]] || { echo "make-hot-rank: build/blueshift-probe missing; run scripts/build-host.sh blueshift-probe" >&2; exit 1; }
+if ldd build/blueshift-probe 2>/dev/null | grep -q 'not found'; then
+  echo "make-hot-rank: build/blueshift-probe cannot find the oneAPI runtime; source it first (e.g. source /opt/intel/oneapi/2026.1/oneapi-vars.sh)" >&2
   exit 1
 fi
 # one model load at a time: a running server, probe or bake holds the cards (and two loads exhaust host memory)
-for p in xenithium-serve xenithium-probe xenithium-bake; do
+for p in '(blueshift|xenithium)-serve' '(blueshift|xenithium)-probe' '(blueshift|xenithium)-bake'; do
   if pid=$(pgrep -x "$p" | head -1) && [[ -n "$pid" ]]; then
     echo "make-hot-rank: $p (pid $pid) holds the cards; stop it first" >&2
     exit 1
@@ -66,4 +67,4 @@ elif [[ -n "$others" ]]; then
 fi
 echo "make-hot-rank: $name -> $out"
 echo "make-hot-rank: $(grep -c . "$prompts") prompts from $prompts, up to $gen tokens each"
-exec ./build/xenithium-probe rank --model "$model" --prompts "$prompts" --out "$out" --gen "$gen"
+exec ./build/blueshift-probe rank --model "$model" --prompts "$prompts" --out "$out" --gen "$gen"

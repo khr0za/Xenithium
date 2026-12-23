@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · arch module "qwen38": the Qwen4-Exp network: Qwen3.8-Flash-Next (HF model_type qwen4_exp)
 // and Qwen4-35B-A3B (qwen4_moe, the same network at hidden 2048 with its MTP layer in the checkpoint).
 //
@@ -66,7 +67,7 @@ struct Config {
   //         layer's too, as F8_E4M3 [out][in] + F32 weight_scale_inv [out / 128][in / 128] (value = code x scale, one
   //         scale per kernels::kFp8Block square), the trunk BF16; the W8A16 kernels (kernels/moe/moe_fp8.hpp) serve
   //         it as the quality reference: tensor-parallel experts, no W4A8, no rotation, steps of at most 32 rows.
-  //   int8  quantization_config.quant_method "xenithium-int8-row" (xenithium-bake rtn --bits 8): every routed expert,
+  //   int8  quantization_config.quant_method "xenithium-int8-row" (blueshift-bake rtn --bits 8): every routed expert,
   //         the MTP layer's too, as I8 [out][in] + F32 weight_scale [out] (value = code x scale, one scale per output
   //         row, scale = max|row| / 127; kernels/moe/i8_experts.hpp), the trunk BF16; the int8 kernels
   //         (kernels/moe/moe_i8.hpp) serve it under FP8's limits, on W8A16 or (prompt reads, opt-in) W8A8.

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the non-expert weights on the cards, from an arch module's dense plan.
 // Model-agnostic: the arch declares every tensor's split (replicate / rows by sections /
 // cols / host) and storage (int8 per-row, bf16 tiles, raw bytes); this store slices,

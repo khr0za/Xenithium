@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "report.hpp"
 
 #include <algorithm>
@@ -20,7 +21,7 @@ constexpr double kNoticeablePct = 0.5;
 // From this many samples on, a "lower is better" metric (a TTFT, a gap) also shows its worst sample.
 constexpr int kShowWorstFrom = 4;
 constexpr std::string_view kIndent = "  ";
-// Where xenithium-server reports the settings it read, and the schema name its answer starts with
+// Where blueshift-server reports the settings it read, and the schema name its answer starts with
 // (docs/engine-endpoints.md); any later version of the schema is kept whole as well.
 constexpr std::string_view kServerConfigPath = "/xenithium/v1/config";
 constexpr std::string_view kServerConfigSchema = "xenithium.config/";
@@ -832,7 +833,7 @@ std::string method_text(const RunInfo &info) {
 
 std::string render_run(const Run &run) {
   const RunInfo &i = run.info;
-  std::string out = "xenithium-bench run " + i.timestamp + "-" + i.name + "\n";
+  std::string out = "blueshift-bench run " + i.timestamp + "-" + i.name + "\n";
   out += std::string(kIndent) + "endpoint " + i.endpoint + ", model " + i.model + (i.context_tokens ? ", context " + with_thousands(i.context_tokens) + " tokens" : "") +
          (i.kv_pool_tokens ? ", KV pool " + with_thousands(i.kv_pool_tokens) + " tokens" : "") + "\n";
   if (const std::string on = devices_text(i.devices, i.tensor_parallel, ""); !on.empty()) out += std::string(kIndent) + "runs on " + on + "\n";

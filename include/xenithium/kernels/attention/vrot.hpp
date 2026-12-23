@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the rotated V of the int8-v4 KV.
 // A V row (256 dims) is stored as H32 v / sqrt(32) per 32-dim block (the int4 scale groups): the normalized Sylvester
 // Hadamard of order 32 spreads a block's outliers over its 32 dims before the int4 codes and the block's bf16 scale,

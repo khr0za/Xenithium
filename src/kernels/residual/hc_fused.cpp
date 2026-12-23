@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the hyper-connection mixer's fast path (ESIMD): combine + norm in one launch,
 // silu + up GEMM + gate mix in another. Same rounding points as the unfused kernels in hc.cpp;
 // the transcendental functions are the hardware ones (exp, sqrt), so the results stay within

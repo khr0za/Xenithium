@@ -1,4 +1,5 @@
-// xenithium-bench: the server's own counters (a Prometheus /metrics next to the API, where the endpoint has one).
+// Changed by khr0za.
+// blueshift-bench: the server's own counters (a Prometheus /metrics next to the API, where the endpoint has one).
 // Read before and after a scenario; the difference says what the server did for it: how many tokens a speculative
 // step accepted, how much of the prompts came from its prefix cache, whether it preempted. The names are the ones
 // vLLM-compatible servers export, so this works on any of them.

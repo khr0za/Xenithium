@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the serving layer: the host sampler, the batch engine's step
 // loop over a CPU fake model (slot isolation, chunked prefill, stops, cancels, queueing), and the
 // HTTP server end to end over a real socket with the stub engine and with the batch engine.
@@ -33,6 +34,7 @@
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/request_timings.hpp"
+#include "xenithium/serve/served_name.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -4411,6 +4413,10 @@ void test_server(const std::string &tokdir) {
     expect(st == 400, "server: max_tokens 0 answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"model\":\"other\"}", &st);
     expect(st == 404, "server: an unknown model answers 404");
+    using xenithium::serve::names_model;
+    expect(names_model("blueshift", "blueshift") && names_model("xenithium", "blueshift") && names_model("blueshift", "xenithium") &&
+               !names_model("xenithium", "test-model") && !names_model("other", "blueshift"),
+           "server: the default model name and the engine's old name mean the same model, and no other");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":5000}", &st);
     expect(st == 400, "server: prompt + max_tokens over max_model_len answers 400");
   }

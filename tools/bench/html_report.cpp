@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "html_report.hpp"
 
 #include <algorithm>
@@ -496,10 +497,10 @@ std::string nav_html(const Run &run, bool with_anatomy) {
 // ---- the run's facts: labelled rows of chips under the title (what ran, on what, with which settings) ----
 
 // The server's settings, from the best source the run has:
-//   1. the launch the server reported (xenithium-server --report-launch): its XEN_ variables and --flag value pairs, exact;
+//   1. the launch the server reported (blueshift-server --report-launch): its XEN_ variables and --flag value pairs, exact;
 //   2. the launcher's notes (a Bench-tab run carries its launch.env as XEN_* notes);
 //   3. fallback, for other engines and runs from before: the server_cmd note's --flag value pairs and XEN_X=value
-//      words (split at spaces, quotes dropped; `bash -c '... exec xenithium-server --model ...'` reads the same).
+//      words (split at spaces, quotes dropped; `bash -c '... exec blueshift-server --model ...'` reads the same).
 // The launcher's own notes (engine_rev, settings_file) come from the notes either way.
 struct Settings {
   const std::vector<Label> *notes = nullptr;
@@ -646,11 +647,11 @@ std::string bench_command(const RunInfo &i, bool &rebuilt, std::vector<std::stri
     add("--reply-length", i.reply_length);
     if (!i.corpus.empty()) add("--corpus", corpus_name(i.corpus));
   }
-  return command_lines({}, "build/xenithium-bench run", args);
+  return command_lines({}, "build/blueshift-bench run", args);
 }
 
 // Where the engine's code is published (the clone step of "Run this yourself").
-constexpr std::string_view kRepoUrl = "https://github.com/Niluthon/xenithium";
+constexpr std::string_view kRepoUrl = "https://github.com/khr0za/Xenithium";
 
 // "Run this yourself": the run repeated from a fresh machine, for someone who has never run the engine. Numbered steps,
 // each a short why, its commands (one copy button each) and what to look for: what is needed, the code at the run's
@@ -658,7 +659,7 @@ constexpr std::string_view kRepoUrl = "https://github.com/Niluthon/xenithium";
 std::string rerun_html(const Run &run, const Settings &s) {
   const RunInfo &i = run.info;
   const std::string rev = !i.engine_build.empty() ? i.engine_build : s.note("engine_rev");
-  const bool xenithium = i.engine == "xenithium" || (i.engine.empty() && (!rev.empty() || !i.devices.empty() || s.reported));
+  const bool own = i.engine == "blueshift" || i.engine == "xenithium" || (i.engine.empty() && (!rev.empty() || !i.devices.empty() || s.reported));
   const std::string engine = i.engine.empty() ? std::string("the engine") : i.engine;
   std::string steps;
   auto step = [&](const std::string &title, const std::string &about, const std::string &cmd, const std::string &after) {
@@ -680,7 +681,7 @@ std::string rerun_html(const Run &run, const Settings &s) {
   // 1. the code at the run's revision
   const bool dirty = rev.size() > 6 && rev.compare(rev.size() - 6, 6, "-dirty") == 0;
   const std::string commit = dirty ? rev.substr(0, rev.size() - 6) : rev;
-  std::string clone = "git clone " + std::string(kRepoUrl) + "\ncd xenithium";
+  std::string clone = "git clone " + std::string(kRepoUrl) + "\ncd Xenithium";
   if (!commit.empty() && commit != "unknown") clone += "\ngit checkout " + shell_word(commit);
   std::string clone_after;
   if (commit.empty() || commit == "unknown") clone_after = "This run did not record its revision: you get the newest code, which may give other numbers.";
@@ -689,7 +690,7 @@ std::string rerun_html(const Run &run, const Settings &s) {
                   "). If git says it does not know it, the run was built from code that is not published: skip the checkout and use the newest code.";
     if (dirty) clone_after += " <b>Its build also had changes that were never committed, so even this revision may not match it exactly.</b>";
   }
-  step("Get the code", xenithium ? "The engine's code, at the revision this run used." : "The benchmark tool's code.", clone, clone_after);
+  step("Get the code", own ? "The engine's code, at the revision this run used." : "The benchmark tool's code.", clone, clone_after);
 
   // 2. dependencies, and a look at the cards
   step("Install what it needs", "Once per machine. It asks for your password: it installs packages with apt.",
@@ -699,8 +700,8 @@ std::string rerun_html(const Run &run, const Settings &s) {
        "<code>source scripts/oneapi-env.sh</code> again before the commands below.");
 
   // 3. the build
-  step("Build it", xenithium ? "The server and the benchmark tool; this takes several minutes." : "The benchmark tool.",
-       xenithium ? "scripts/build-host.sh xenithium-server xenithium-bench" : "scripts/build-host.sh xenithium-bench",
+  step("Build it", own ? "The server and the benchmark tool; this takes several minutes." : "The benchmark tool.",
+       own ? "scripts/build-host.sh blueshift-server blueshift-bench" : "scripts/build-host.sh blueshift-bench",
        "The programs land in <code>build/</code>.");
 
   // 4. the model files the server read
@@ -751,7 +752,7 @@ std::string rerun_html(const Run &run, const Settings &s) {
                              std::any_of(env.begin(), env.end(), has_hidden);
     if (hidden_left) about += " Where the command shows <code>(hidden)</code>, it held a key, token or password: put your own there.";
     step("Start the server", "Exactly as this run's was started: the server reported its own command line.",
-         oneapi + command_lines(env, "build/xenithium-server", i.server_args), about);
+         oneapi + command_lines(env, "build/blueshift-server", i.server_args), about);
   } else if (!launcher_env.empty()) {
     step("Start the server", "With the launcher settings this run used.", command_lines(launcher_env, "scripts/start-server.sh", {}),
          wait + (std::any_of(launcher_env.begin(), launcher_env.end(), [](const std::string &e) { return e.find("(hidden)") != std::string::npos; })
@@ -763,16 +764,16 @@ std::string rerun_html(const Run &run, const Settings &s) {
                                                            : std::string()));
   } else {
     step("Start the server", "<b>This run did not record how its server was started</b>, so your numbers may differ.",
-         xenithium ? oneapi + (files.empty() ? std::string("build/xenithium-server --model /path/to/the/model") : "build/xenithium-server --model " + shell_word(files[0].second)) : "",
-         (xenithium ? wait + " " : "Start " + escaped(engine) + " as you normally do, serving an OpenAI-compatible API. ") +
-             "Next time, start xenithium-server with <code>--report-launch</code> and the benchmark records the exact command.");
+         own ? oneapi + (files.empty() ? std::string("build/blueshift-server --model /path/to/the/model") : "build/blueshift-server --model " + shell_word(files[0].second)) : "",
+         (own ? wait + " " : "Start " + escaped(engine) + " as you normally do, serving an OpenAI-compatible API. ") +
+             "Next time, start blueshift-server with <code>--report-launch</code> and the benchmark records the exact command.");
   }
 
   // 6. the benchmark
   bool rebuilt = false;
   std::vector<std::string> dropped;
   const std::string bench = bench_command(i, rebuilt, dropped);
-  std::string bench_after = "Run it in a second terminal, in the <code>xenithium</code> folder, while the server is running";
+  std::string bench_after = "Run it in a second terminal, in the <code>Xenithium</code> folder, while the server is running";
   if (i.seconds > 0) bench_after += ": this run took " + duration_text(i.seconds);
   bench_after += ". It talks to <code>http://127.0.0.1:8000/v1</code> unless <code>--url</code> says otherwise: change it if your server listens elsewhere.";
   if (rebuilt) bench_after += " This run did not record its command, so this one is rebuilt from its settings.";
@@ -787,7 +788,7 @@ std::string rerun_html(const Run &run, const Settings &s) {
 
   // 7. the result
   step("Look at your result", "When the benchmark finishes it prints <code>run DIR</code>: open <code>DIR/report.html</code> in a browser, a page like this one.",
-       "build/xenithium-bench compare THIS_RUN YOUR_RUN",
+       "build/blueshift-bench compare THIS_RUN YOUR_RUN",
        "To see your numbers against this run, metric by metric: save this run's <code>results.json</code> (ask whoever shared this page) and give "
        "its folder as <code>THIS_RUN</code>, your run's as <code>YOUR_RUN</code>.");
 
@@ -818,7 +819,7 @@ std::string facts_html(const Run &run) {
   for (const auto &[name, taken] : {std::pair{"ignore_eos", i.capabilities.ignore_eos}, {"top_k", i.capabilities.top_k}, {"thinking switch", i.capabilities.thinking_switch},
                                     {"usage in stream", i.capabilities.stream_usage}, {"/metrics", i.capabilities.metrics}})
     if (taken) extensions += (extensions.empty() ? "API: " : dot) + name;
-  const std::string engine = i.engine.empty() ? (rev.empty() ? "" : "xenithium") : i.engine;
+  const std::string engine = i.engine.empty() ? (rev.empty() ? "" : "blueshift") : i.engine;
   fact_row(rows, "engine",
            {engine.empty() ? "" : engine + (rev.empty() ? "" : " " + rev), i.engine_oneapi.empty() ? "" : "oneAPI " + i.engine_oneapi,
             settings_file.empty() ? "" : settings_file[0] == '(' ? "started outside the launcher" : "launcher settings " + settings_file, extensions});
@@ -959,7 +960,7 @@ std::string header_html(const Run &run) {
   chips += "<li><b>" + with_thousands(all_requests(run)) + "</b> requests</li>";
   if (failed) chips += "<li class=\"bad\"><b>" + std::to_string(failed) + "</b> failed</li>";
   chips += "<li>replies <b>" + escaped(i.reply_length) + "</b></li><li>" + escaped(i.endpoint) + "</li>";
-  return "<header id=\"top\"><div class=\"top\"><div class=\"brand\"><i>\xE2\x97\x86</i>xenithium <b>bench</b></div><div class=\"tools\"></div></div><h1>" + escaped(i.model) +
+  return "<header id=\"top\"><div class=\"top\"><div class=\"brand\"><i>\xE2\x97\x86</i>blueshift <b>bench</b></div><div class=\"tools\"></div></div><h1>" + escaped(i.model) +
          "</h1><ul class=\"chips\">" + chips + "</ul>" + facts_html(run) + "</header>";
 }
 
@@ -982,14 +983,14 @@ std::string with_own_size(std::string page) {
 std::string render_html(const Run &run) {
   const RunInfo &i = run.info;
   const std::string anatomy = anatomy_html(run);
-  std::string page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>xenithium bench" +
+  std::string page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>blueshift bench" +
                      std::string(kDot) + escaped(i.model) + std::string(kDot) + escaped(i.timestamp) + "</title><style>";
   page.append(page_style()).append("</style></head><body>");
   page += header_html(run) + nav_html(run, !anatomy.empty()) + "<main>" + figures_html(figures_of(run)) + checks_html(run);
   page += "<p class=\"hint\" hidden>Point at a chart for its numbers \xC2\xB7 click a legend entry to show or hide its series \xC2\xB7 click a column head to sort a table</p>";
   page += timeline_html(run) + anatomy;
   for (const ScenarioResult &scenario : run.scenarios) page += scenario_html(scenario);
-  page += setup_html(i) + "</main><footer><span>\xE2\x97\x86 xenithium-bench" + std::string(kDot) + "results.json holds every sample behind these charts</span><span>one file, ";
+  page += setup_html(i) + "</main><footer><span>\xE2\x97\x86 blueshift-bench" + std::string(kDot) + "results.json holds every sample behind these charts</span><span>one file, ";
   page.append(kSizeToken).append(" KB").append(kDot).append("no fonts, no network: it opens offline</span></footer><script>").append(page_script()).append("</script></body></html>\n");
   return with_own_size(std::move(page));
 }

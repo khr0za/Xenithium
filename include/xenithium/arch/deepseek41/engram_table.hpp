@@ -1,4 +1,4 @@
-// Xenithium · DeepSeek-V4.1 n-gram table ("Engram") on the host.
+// Blueshift · DeepSeek-V4.1 n-gram table ("Engram") on the host.
 // The table `per_layer_token_embd.weight` (768,022,850 rows of 256 values in IQ4_NL 144 B, Q6_K 210 B, MXFP8 264 B, or
 // Q8_0 272 B) stays on the drive or in host RAM. For each token, 48 rows: 2 table layers (1, 14) x n-gram orders 2, 3,
 // 4 x 8 heads (llama.cpp deepseek41.cpp engram_hash).
@@ -135,7 +135,7 @@ struct EngramIds {
   std::array<uint32_t, kEngramLayers * kEngramCols> prime{}, offset{};
 
   static EngramIds from_gguf(const model::GgufModel &g);
-  // From a Xenithium model folder (xenithium-bake gguf-pack-ds41): config.json engram_* and engram_token_map.bin (int32).
+  // From a Blueshift model folder (blueshift-bake gguf-pack-ds41): config.json engram_* and engram_token_map.bin (int32).
   static EngramIds from_config(const std::string &model_dir);
   // Row ids [n][48] of positions pos .. pos + n - 1 of one sequence. seq[0 .. pos + n) are its tokens from position 0.
   // Order in a token's 48: table layer, then order 2..4, then head (llama.cpp's engram_ids-<layer> column order).
@@ -181,7 +181,7 @@ class EngramTable {
   // The table file, the file offset of row 0, the row count, and the row format (defaults to IQ4_NL).
   EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt,
               EngramFormat fmt = EngramFormat::iq4_nl);
-  // Open the Engram table for a packed Xenithium model directory (uses standalone engram-*.gguf* override if present,
+  // Open the Engram table for a packed Blueshift model directory (uses standalone engram-*.gguf* override if present,
   // otherwise native/XIQ.json engram.file; supports IQ4_NL, Q6_K, Q8_0, and MXFP8).
   static std::unique_ptr<EngramTable> open_for_pack(const std::string &model_dir, Options opt = Options{});
   EngramTable(const EngramTable &) = delete;

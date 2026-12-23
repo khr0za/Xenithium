@@ -1,4 +1,5 @@
-// xenithium-probe: the run-wide flags that set a qwen38 model command's ModelOptions the same way in every command.
+// Changed by khr0za.
+// blueshift-probe: the run-wide flags that set a qwen38 model command's ModelOptions the same way in every command.
 #pragma once
 
 #include <stdexcept>

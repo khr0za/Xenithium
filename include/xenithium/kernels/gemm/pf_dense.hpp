@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · prefill GEMM on XMX: many rows (a prompt chunk) against the decode kernels' packed
 // dense weights, so a chunk reads every weight once instead of once per 4 rows.
 // C (m x n) = A (m x k, bf16 row-major, row stride lda). W^T, W the checkpoint's [n][k]

@@ -1,5 +1,5 @@
-// xenithium-bake gguf-pack-ds41: a DeepSeek-V4.1-Flash model folder from its GGUF files (the routed experts stay there).
-// xenithium-bake gguf-pack-ds41 --gguf SHARD1.gguf --out OUT [--layers 0-2,14,20] [--threads 16] [--trunk-per-file-gib 4]
+// blueshift-bake gguf-pack-ds41: a DeepSeek-V4.1-Flash model folder from its GGUF files (the routed experts stay there).
+// blueshift-bake gguf-pack-ds41 --gguf SHARD1.gguf --out OUT [--layers 0-2,14,20] [--threads 16] [--trunk-per-file-gib 4]
 // From the GGUF files (arch deepseek41) that llama.cpp uses:
 //   config.json, engram_token_map.bin (int32 x vocab), tokenizer.json (pre-tokenizer joyai-llm), chat_template.jinja
 //   (the file beside the GGUF; else the GGUF's template), trunk-NN.safetensors (every non-expert tensor: matrices BF16,
@@ -524,7 +524,7 @@ int cmd_gguf_pack_ds41(const Args &a) {
   write_text(out + "/native/XIQ.json", make_xiq(g));
   write_trunk(g, out, plan, per_file, threads);
 
-  std::string s = "xenithium-bake gguf-pack-ds41\n";
+  std::string s = "blueshift-bake gguf-pack-ds41\n";
   s += "layers " + (a.str("layers").empty() ? std::string("0-39") : a.str("layers")) + "\n";
   s += std::string("chat_template ") + (fs::exists(tmpl) ? tmpl.string() : "tokenizer.chat_template of the GGUF") + "\n";
   source_lines(g, s);

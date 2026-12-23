@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for the byte-level BPE tokenizer: ids equal to the reference tokenizer's
 // AutoTokenizer) on the golden corpus tests/data/tokenizer_golden.json (Qwen4: tokenizer_golden_qwen4.json, its
 // tiktoken tokenizer, scaffolding and data encodes), decodes

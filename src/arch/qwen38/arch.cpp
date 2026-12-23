@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
@@ -118,7 +119,7 @@ Config Config::parse(const ModelConfig &mc) {
     c.experts_format = Config::ExpertFormat::fp8;
     c.w_bits = 8, c.w_group = block, c.w_sym = true, c.w_packing = "fp8_e4m3_block";
   } else if (q && ModelConfig::str_or(*q, "quant_method", "") == "xenithium-int8-row") {
-    // Signed int8 experts with one fp32 scale per output row (xenithium-bake rtn --bits 8, assemble --expert-bits 8).
+    // Signed int8 experts with one fp32 scale per output row (blueshift-bake rtn --bits 8, assemble --expert-bits 8).
     c.w_packing = ModelConfig::str_or(*q, "packing_format", "");
     if (ModelConfig::need_int(*q, "bits") != 8 || !ModelConfig::need_bool(*q, "sym") || c.w_packing != "xenithium:w8r1")
       invariant("quantization_config of xenithium-int8-row (want bits 8, sym true, packing_format xenithium:w8r1)");

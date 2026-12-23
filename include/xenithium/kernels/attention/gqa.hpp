@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · dense gated GQA decode: the full-attention layers of the dense
 // Qwen3.8-27B (arch qwen35), rows = 1..8 speculative tokens of one or several sequences, one card's heads.
 //

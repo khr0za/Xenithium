@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · host-side placement of a DFlash 2 / DSpine drafter's tensors (no SYCL).
 // dflash_dense_plan is shared by the loader and the host tests: a bf16 `.weight` Linear keeps the
 // existing path (int8 / bf16, or RTN int4 for q / o / gate | up / down at dense_bytes 4); a GPTQ

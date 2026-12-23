@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · starting a server, shared by the launcher's screens and the web console: the values a launch hands the
 // start script, the settings file it writes for it, the memory plan of a settings file, a model's own settings, and
 // the pid file that lets a later launcher (terminal or web) find the server again.
@@ -94,7 +95,7 @@ inline constexpr std::string_view kConsoleKeysFileName = "keys.json";
 // the keys the console keeps. Without the file the values are left as they are.
 void use_console_keys_file(Values &launch_values, const std::string &keys_file);
 
-// The server a pid file names, when it still runs as xenithium-server: the one an earlier launcher started.
+// The server a pid file names, when it still runs as blueshift-server: the one an earlier launcher started.
 struct RecordedServer {
   pid_t pid = -1;
   int port = 0;

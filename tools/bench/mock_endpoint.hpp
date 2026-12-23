@@ -1,5 +1,6 @@
-// xenithium-bench's fake endpoint: a loopback OpenAI-style server with fixed replies. The gate runs the tool end to end
-// against it, and `xenithium-bench mock` runs a full suite against it so a report has every section filled.
+// Changed by khr0za.
+// blueshift-bench's fake endpoint: a loopback OpenAI-style server with fixed replies. The gate runs the tool end to end
+// against it, and `blueshift-bench mock` runs a full suite against it so a report has every section filled.
 #pragma once
 
 #include <atomic>

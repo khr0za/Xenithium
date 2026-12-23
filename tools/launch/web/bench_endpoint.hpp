@@ -1,6 +1,7 @@
+// Changed by khr0za.
 // Xenithium · the bench library's client on the engine the console runs (tools/bench/client.hpp): its endpoint with the
 // admin token as the bearer key (a server that requires API keys admits the token), the model it serves and what it
-// accepts beyond the OpenAI fields, probed as `xenithium-bench run` probes them.
+// accepts beyond the OpenAI fields, probed as `blueshift-bench run` probes them.
 #pragma once
 
 #include <optional>

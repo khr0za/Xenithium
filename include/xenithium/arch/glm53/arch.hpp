@@ -1,6 +1,6 @@
 // Xenithium · arch module "glm53": GLM-5.3-Flash (model_type glm53), served from the GGUF UD-IQ2_XXS files.
 //
-// The model folder (`xenithium-bake gguf-pack`): config.json (the keys Config::parse reads), trunk-NN.safetensors with
+// The model folder (`blueshift-bake gguf-pack`): config.json (the keys Config::parse reads), trunk-NN.safetensors with
 // every non-expert tensor of blocks 0-44 + token_embd, output, output_norm under their GGUF names (shape = the GGUF dims
 // reversed = [out][in]; matrices BF16, vectors and small tables F32), and native/XIQ.json, the manifest of the routed experts,
 // which stay in the GGUF shards. Block 45 (MTP) is not loaded.

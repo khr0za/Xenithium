@@ -1,5 +1,6 @@
+// Changed by khr0za.
 // Xenithium · the tables of docs/server-env.md, generated from the catalog and the rules. The prose around them is
-// hand-written; each table sits between two marker lines and `xenithium-settings docs --check` holds it to this.
+// hand-written; each table sits between two marker lines and `blueshift-settings docs --check` holds it to this.
 #pragma once
 
 #include <cstdint>

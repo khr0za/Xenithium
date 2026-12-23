@@ -1,7 +1,8 @@
-// xenithium-inspect: open a model directory through its architecture module, validate the
+// Changed by khr0za.
+// blueshift-inspect: open a model directory through its architecture module, validate the
 // checkpoint against the arch's expectations, and print the per-card byte budget of a
 // deployment (VRAM fit, hot experts, decode floor). Host-only: no card needed.
-// xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]
+// blueshift-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]
 // [--dense-bytes 1|2] [--kv-bytes 1|2] [--drafter] [--unique-experts U]
 // [--card b70|b65|b60|b50] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]
 // Exit status: 0 = the checkpoint is what the arch serves, 1 = validation problems,
@@ -25,7 +26,7 @@ namespace {
 
 void usage() {
   std::fprintf(stderr,
-               "usage: xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]\n"
+               "usage: blueshift-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]\n"
                "         [--dense-bytes 1|2] [--kv-bytes 1|2] [--drafter] [--unique-experts U]\n"
                "         [--card b70|b65|b60|b50] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]\n");
 }
@@ -146,7 +147,7 @@ int main(int argc, char **argv) {
     for (const auto &n : b.notes) std::printf("  - %s\n", n.c_str());
     return problems.empty() ? 0 : 1;
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "xenithium-inspect: %s\n", e.what());
+    std::fprintf(stderr, "blueshift-inspect: %s\n", e.what());
     return 2;
   }
 }

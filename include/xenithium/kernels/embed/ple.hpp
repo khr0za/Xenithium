@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · PLE (per-layer n-gram embedding) decode block, every card on its own copy.
 //
 // Semantics (qwen4_exp PLE layer, from config.json and the checkpoint),

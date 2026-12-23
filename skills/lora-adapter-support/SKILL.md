@@ -1,6 +1,6 @@
 ---
 name: lora-adapter-support
-description: "Use when extending LoRA adapter support in Xenithium."
+description: "Use when extending LoRA adapter support in Blueshift."
 version: 0.1.0
 author: Xenithium contributors
 license: Apache-2.0
@@ -11,7 +11,7 @@ metadata:
 
 # Extending LoRA adapter support
 
-Instructions for a coding agent (and its human) adding adapter support to Xenithium: a new module, a new model
+Instructions for a coding agent (and its human) adding adapter support to Blueshift: a new module, a new model
 arch, a new runtime, or a new adapter variant. The user-facing description of the feature is `docs/lora.md`; read it
 first. This file is about where each piece of code goes and what must stay true.
 
@@ -107,7 +107,7 @@ Example: an arch listed in the qwen35 runtime's `archs` but not in its `lora_arc
 2. Check every prompt and decode path the arch takes that the listed archs do not (its own prefill mode, step rows,
    weight format): each needs steps A.4 and A.5 verified, not assumed.
 3. Add the arch to `lora_archs` in the runtime's `serve_entry()` and the `adapters` capability to its settings profile
-   (`src/arch/<id>/settings.cpp`); regenerate the snapshot (`build/xenithium-settings snapshot --write`) and check the
+   (`src/arch/<id>/settings.cpp`); regenerate the snapshot (`build/blueshift-settings snapshot --write`) and check the
    arch's key list gained `XEN_LORA_ADAPTER`.
 4. Gates and docs as in A.6 and A.7, with a geometry of that arch in the fixture when its shapes differ in kind
    (an output gate, a different head layout).
@@ -162,7 +162,7 @@ Build with zero warnings (`scripts/build-host.sh`), then:
   "What is not established". A number there comes from a run of your branch; name the cards, the model settings and
   the adapter.
 - The setting's brief in its catalog entry (`src/settings/catalog/`) is the launcher's help text and the
-  `docs/server-env.md` row (generated: `build/xenithium-settings docs --write`): it names the archs and the cost.
+  `docs/server-env.md` row (generated: `build/blueshift-settings docs --write`): it names the archs and the cost.
 - `README.md`: the supported models table when a model gains adapters.
 
 ## Pitfalls
@@ -184,6 +184,8 @@ Build with zero warnings (`scripts/build-host.sh`), then:
 - [ ] Without the setting: byte-equal replies against the previous build, on one and two cards.
 - [ ] Every refusal has a host test that checks the message names the key or tensor.
 - [ ] New modules are in the fixture and pass the GPU gate on one and two cards, at decode and prompt row counts.
-- [ ] The memory plan (`xenithium-server --plan`) grows by the adapter's weights and scratch.
+- [ ] The memory plan (`blueshift-server --plan`) grows by the adapter's weights and scratch.
 - [ ] `docs/lora.md` and the catalog entry's brief agree, and every number is from this branch.
 - [ ] The pull request holds only this feature's files, and its description lists what was not measured.
+
+<!-- Changed by khr0za. -->

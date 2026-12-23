@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · dense gated GQA decode: the attention stage with one K / V pass per row group.
 // Private to gqa.cpp / gqa_seg.cpp (the template is instantiated at 128 GRF in the static kernels and
 // at 256 GRF in the xl library; gqa_decode picks per group size: gqa_attn_group); gqa_sel.cpp's page scores use its

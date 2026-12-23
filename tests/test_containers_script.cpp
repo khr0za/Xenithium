@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · gate for scripts/containers.sh and the scripts that need the cards: another container is
 // seen and refused, this project's own are not counted, and a check that cannot ask Docker (a container
 // without the host's socket) is never read as "no containers". Host only: a stub `docker` stands in for
@@ -99,9 +100,9 @@ bool prepare(const fs::path &source, const fs::path &t, Sandbox *s, std::string 
   write_exe(s->stubs / "pgrep", kStubQuiet);
   write_exe(s->stubs / "ps", kStubPs);
   write_exe(s->stubs / "ctest", kStubCtest);
-  write_exe(s->root / "build" / "xenithium-server", kStubServer);
-  write_exe(s->root / "build" / "xenithium-bench", kStubServer);
-  write_exe(s->root / "build" / "xenithium-probe", kStubProbe);
+  write_exe(s->root / "build" / "blueshift-server", kStubServer);
+  write_exe(s->root / "build" / "blueshift-bench", kStubServer);
+  write_exe(s->root / "build" / "blueshift-probe", kStubProbe);
   std::ofstream(s->root / "build" / "CTestTestfile.cmake") << "";
   return link_tools(s->bare, err);
 }

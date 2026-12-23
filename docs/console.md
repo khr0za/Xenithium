@@ -1,15 +1,15 @@
 # The web console
 
-The web console is Xenithium's control panel in a browser. From it you launch a model, change its settings and check
+The web console is Blueshift's control panel in a browser. From it you launch a model, change its settings and check
 the memory plan before a launch, watch the server work (speed, streams, KV pool), see what the power costs, manage
 the API keys clients use, run benchmarks and experiments, and chat with the model.
 
-It is the launcher (`xenithium-launch`) in browser form: it runs on the machine with the cards, starts and stops
-`xenithium-server` the same way the terminal launcher does, and reads and writes the same settings files. Nothing in
+It is the launcher (`blueshift-launch`) in browser form: it runs on the machine with the cards, starts and stops
+`blueshift-server` the same way the terminal launcher does, and reads and writes the same settings files. Nothing in
 it needs the internet; the browser only talks to the console.
 
 ```
-browser  ──>  console (xenithium-launch --web, port 8800)  ──>  xenithium-server (the model, port 8000)
+browser  ──>  console (blueshift-launch --web, port 8800)  ──>  blueshift-server (the model, port 8000)
 ```
 
 - [Quick start](#quick-start)
@@ -63,8 +63,8 @@ programs use are not in this file: they have their own, [`models/console/keys.js
 ## Building it
 
 ```bash
-scripts/build-console.sh               # xenithium-launch (with the app inside) and xenithium-server
-scripts/build-console.sh --no-server   # xenithium-launch only, when the server is built already
+scripts/build-console.sh               # blueshift-launch (with the app inside) and blueshift-server
+scripts/build-console.sh --no-server   # blueshift-launch only, when the server is built already
 ```
 
 What the script does:
@@ -76,17 +76,17 @@ What the script does:
    `.cache/node/` inside the project, checked against nodejs.org's published SHA-256 sums. Nothing is installed
    system-wide. `--yes` answers yes without asking (for scripts).
 3. Points the build (`build/`, the same folder `scripts/build-host.sh` uses) at that Node.js and builds
-   `xenithium-launch`, which builds the app and puts it inside the binary, then `xenithium-server`. The server's first
+   `blueshift-launch`, which builds the app and puts it inside the binary, then `blueshift-server`. The server's first
    build takes several minutes; later builds only rebuild what changed.
 
 After a `git pull`, run it again: it rebuilds only what changed, the app included. Then
 `scripts/console.sh restart` to run the new build.
 
-A `xenithium-launch` built without Node.js still runs, but shows a page saying the app is not built in.
+A `blueshift-launch` built without Node.js still runs, but shows a page saying the app is not built in.
 `scripts/console.sh start` warns about it. Run `scripts/build-console.sh --no-server` to fix it.
 
 Building by hand instead: configure `build/` with `-DXENITHIUM_NPM=/path/to/npm` (and `-DXENITHIUM_NODE=/path/to/node`
-when node is not on `PATH`), then build the `xenithium-launch` target. docs/launcher.md, "Web console", lists every
+when node is not on `PATH`), then build the `blueshift-launch` target. docs/launcher.md, "Web console", lists every
 build option.
 
 ## Starting, stopping, restarting
@@ -122,14 +122,14 @@ restarted and stopped by the other.
 ### Starting it with the machine
 
 The console can run as a systemd user service, so it starts when the machine boots. Create
-`~/.config/systemd/user/xenithium-console.service`, with your project folder in `ExecStart`:
+`~/.config/systemd/user/blueshift-console.service`, with your project folder in `ExecStart`:
 
 ```ini
 [Unit]
-Description=Xenithium web console
+Description=Blueshift web console
 
 [Service]
-ExecStart=/home/you/xenithium-beta/scripts/console.sh run
+ExecStart=/home/you/blueshift/scripts/console.sh run
 Restart=on-failure
 # Stopping the console leaves a model server it launched running (without this, systemd stops it too).
 KillMode=process
@@ -140,11 +140,11 @@ WantedBy=default.target
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now xenithium-console   # start it now and at every login
+systemctl --user enable --now blueshift-console   # start it now and at every login
 loginctl enable-linger "$USER"                     # also at boot, before anyone logs in
-systemctl --user status xenithium-console          # is it running
-journalctl --user -u xenithium-console -f          # its log
-systemctl --user restart xenithium-console         # restart; stop / disable to stop it
+systemctl --user status blueshift-console          # is it running
+journalctl --user -u blueshift-console -f          # its log
+systemctl --user restart blueshift-console         # restart; stop / disable to stop it
 ```
 
 Under systemd, use `systemctl --user` to start, stop and restart it, not `scripts/console.sh start` / `stop`.
@@ -224,7 +224,7 @@ Started with `scripts/console.sh`, the token is `XEN_CONSOLE_TOKEN` in `config/c
 or turning sign-in off (`XEN_CONSOLE_AUTH=off`), writes that file with every other line kept: the browser that made
 the change stays signed in, every other one signs in again, and `scripts/console.sh token` prints the new token. A
 change made in the file by hand applies after `scripts/console.sh restart`. While no token is set, only a browser on
-this machine may set one. (`xenithium-launch --web` started by hand, without `--console-env`, keeps a token set on the
+this machine may set one. (`blueshift-launch --web` started by hand, without `--console-env`, keeps a token set on the
 screen as a salted hash in `models/console/console.json` instead.)
 
 ### Who can use the model server: API keys
@@ -398,7 +398,7 @@ source) and search.
   own) **Edit**, **Copy**, **Delete**; built-in presets are copied, never changed.
 - **New benchmark preset** has two forms. **Simple**: streams at once, prompt and reply lengths, context depths and
   repeats (decode, the concurrency sweep, prefill and decode at depth). **Scenarios**: any of the bench's scenarios
-  (the ones `xenithium-bench list` shows) in the order you choose, each with its own parameters; an empty field keeps
+  (the ones `blueshift-bench list` shows) in the order you choose, each with its own parameters; an empty field keeps
   the scenario's default, shown greyed in the field, with the bench's description of the parameter under it. A
   parameter that counts things (passes, depths, streams) takes whole numbers; a rate, a duration or a percentage
   may have a fraction. A value of the wrong kind is refused when the preset is saved, not when the run starts.
@@ -463,10 +463,12 @@ logs stay local. Checkpoints are found in the models folder: `XEN_MODELS_DIR` in
 | The browser asks for a sign-in token | `scripts/console.sh token` on the machine prints it |
 | A model is greyed out in Configure | The engine cannot serve that folder; the reason is written under it |
 | The plan says it will not load | The plan names the setting to change (fewer streams, a shorter context, a smaller KV pool); **Go to setting** opens it |
-| The plan did not run | The reason says why: `build/xenithium-server` missing (`scripts/build-host.sh xenithium-server`), or it timed out (edit a value to run it again) |
+| The plan did not run | The reason says why: `build/blueshift-server` missing (`scripts/build-host.sh blueshift-server`), or it timed out (edit a value to run it again) |
 | Launch fails or the server stops | Serve shows the error and its log line; **Logs** has the whole server log |
 | Serve shows no live numbers (decode step, tokens per step, streams) while the model serves, or the alert "The server keeps ending its live stream" | The model server was built before the console: `scripts/build-console.sh`, then **Stop** and **Launch** the model so the new server runs |
 | Power shows "no energy counter" | The card's driver exposes no energy counter to this user; power and cost stay empty for it |
 | Host power is marked "~" | The host's counter is readable by root only; the tariff's host estimate is used |
 | API keys say the server does not check them | The running server is an older build: rebuild (`scripts/build-console.sh`) and restart it from Serve |
 | Anything else | `scripts/console.sh logs` and the **Logs** screen |
+
+<!-- Changed by khr0za. -->

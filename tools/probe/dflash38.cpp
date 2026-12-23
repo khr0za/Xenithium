@@ -1,4 +1,5 @@
-// xenithium-probe dflash: the DFlash 2 drafter on qwen38, one load for every run. Written for this engine.
+// Changed by khr0za.
+// blueshift-probe dflash: the DFlash 2 drafter on qwen38, one load for every run. Written for this engine.
 // [--depth D] [--context N] [--graphs 0|1] [--hot-rank F] [--reserve G] [--mtp-vocab K]
 // [--dflash-shift 0|1] [--dflash-cut X] [--dflash-defer N] [--dflash-bytes 1|2] [--dflash-feature stream-mean|attention-input]
 // Prompts: P pieces of N tokens of the token files (the files' chunks concatenated, cut in order); --prompt-len -1: the

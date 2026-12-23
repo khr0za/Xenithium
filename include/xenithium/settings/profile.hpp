@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · an arch's settings profile: what its runtime has (capabilities), the keys it reads beyond them, its
 // tighter bounds, its own rules and the checkpoint's limits. Each arch states it in its host file
 // (src/arch/<id>/settings.cpp) behind the arch registry (model::arch_settings); the library never names an arch.

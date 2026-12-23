@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the architecture interface: what every supported model family provides.
 // The engine is multi-model. Everything above this interface (inspect tool, loader,
 // placement, server) is written against `Arch`; everything model-specific (tensor

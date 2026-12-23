@@ -1,5 +1,6 @@
-// xenithium-bench's fake endpoint (mock_endpoint.hpp): a loopback server with fixed replies, for the gate's end-to-end
-// runs and for `xenithium-bench mock`, which runs a full suite against it.
+// Changed by khr0za.
+// blueshift-bench's fake endpoint (mock_endpoint.hpp): a loopback server with fixed replies, for the gate's end-to-end
+// runs and for `blueshift-bench mock`, which runs a full suite against it.
 #include "mock_endpoint.hpp"
 
 #include <arpa/inet.h>
