@@ -26,7 +26,7 @@ from store import Store
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
-         ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json"}
+         ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json"}
 IMAGE = re.compile(r"data:(image/(?:png|jpeg|webp|gif));base64,(.+)", re.S)
 MAX_BODY = 32 << 20
 HEADERS = {
@@ -138,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.static(url.path)
         match parts[1:]:
             case ["state"]:
-                self.answer(200, {**self.api.state(), "defaults": self.store.defaults()})
+                self.answer(200, {**self.state(), "defaults": self.store.defaults(), "computer": self.computer})
             case ["chats"]:
                 chats = self.store.chats(query.get("q", ""))
                 caches = self.api.caches([c.pop("session_key") for c in chats])
@@ -176,6 +176,15 @@ class Handler(BaseHTTPRequestHandler):
         if not found:
             raise Problem(404, "This chat does not exist. It was possibly deleted.")
         return found
+
+    def state(self):
+        """The state of the models and the cards. The site's own chats have their names in it."""
+        state = self.api.state()
+        for request in state["machine"]["active"] + state["machine"]["queue"] if state["machine"] else []:
+            chat = self.store.by_session(request.pop("session"))
+            if chat:
+                request.update(chat=chat["id"], name=chat["title"])
+        return state
 
     def whole_chat(self, chat):
         out = {**chat, "messages": self.store.branch(chat["id"], chat["head"]), "busy": self.runs.busy(chat["id"]),
@@ -269,6 +278,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.answer(200, self.api.unload(data))
             case ["models", "cancel"]:
                 self.answer(200, self.api.cancel(data))
+            case ["holds", "take-back"]:
+                self.answer(200, self.api.take_back(data.get("hold")))
             case ["defaults"]:
                 self.store.set_defaults(data.get("options", {}))
                 self.answer(200, {})
@@ -334,7 +345,8 @@ def make(config, listening=()):
     with open(config["api_key_file"]) as f:
         api = Api(config["api_urls"], f.read().strip())
     tls = tls_context(config) if "cert" in config else None
-    handler = type("SiteHandler", (Handler,), {"store": store, "api": api, "runs": Runs(store, api), "hosts": config["hosts"]})
+    handler = type("SiteHandler", (Handler,), {"store": store, "api": api, "runs": Runs(store, api), "hosts": config["hosts"],
+                                           "computer": config.get("computer", "The computer")})
     site = Gate(addresses[0], handler, config["allowed"], tls)
     plain = None
     if len(listening) > 1 or "http_port" in config:

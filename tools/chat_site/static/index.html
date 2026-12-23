@@ -4,12 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#14181b" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eef1f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#10151b" media="(prefers-color-scheme: dark)">
 <title>Local chat</title>
 <link rel="icon" href="icon.svg">
 <link rel="apple-touch-icon" href="icon.png">
 <link rel="manifest" href="site.webmanifest">
+<link rel="preload" href="sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="app.css">
 <script type="module" src="app.js"></script>
 </head>
@@ -22,27 +23,30 @@
 <main>
   <header>
     <button id="side-open" class="phone">Chats</button>
-    <div id="bar" aria-label="Loaded models"></div>
-    <button id="models-open">Models</button>
+    <h2 id="title">New chat</h2>
     <button id="options-open">Options</button>
   </header>
+  <button id="strip" type="button"><span></span></button>
   <p id="notice" role="status" hidden></p>
   <div id="log" aria-live="off"></div>
   <form id="composer">
     <p id="blind" class="wait" hidden></p>
     <div id="pictures"></div>
-    <textarea id="text" rows="1" placeholder="Write a message" aria-label="Message"></textarea>
-    <div class="row">
-      <select id="model" aria-label="Model for this chat"></select>
-      <button id="attach" type="button">Image</button>
-      <input id="file" type="file" accept="image/*" multiple hidden>
-      <span class="gap"></span>
-      <button id="stop" type="button" class="main">Stop</button>
-      <button id="send" class="main">Send</button>
+    <div class="box">
+      <textarea id="text" rows="1" placeholder="Write a message" aria-label="Message"></textarea>
+      <div class="row">
+        <select id="model" aria-label="Model for this chat"></select>
+        <button id="attach" type="button">Image</button>
+        <input id="file" type="file" accept="image/*" multiple hidden>
+        <span class="gap"></span>
+        <button id="stop" type="button" class="main">Stop</button>
+        <button id="send" class="main">Send</button>
+      </div>
     </div>
   </form>
-  <section id="models" aria-label="Models" hidden></section>
+  <section id="models" aria-label="The computer and its models" hidden></section>
 </main>
+<aside id="panel" aria-label="The computer"><div></div><button id="panel-models" type="button">Load a model</button></aside>
 <aside id="options" aria-label="Options" hidden></aside>
 <dialog id="ask"></dialog>
 </body>

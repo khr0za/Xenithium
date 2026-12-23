@@ -8,6 +8,8 @@ import threading
 import time
 import urllib.parse
 
+from machine import machine
+
 DOWN = "The model server is not running now. Your chats are safe here, and the page connects when the server runs again."
 MESSAGES = {  # The API's own message follows where it helps.
     "authentication_error": "The site's API key is wrong. Put the correct key in the site's key file.",
@@ -148,6 +150,7 @@ class Api:
         self.headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         self.names = {}  # The name of each model id, for the messages.
         self.lock, self.kept = threading.Lock(), {}
+        self.answered = None  # The time of the last state that the API gave.
 
     def connect(self, timeout):
         """An open connection to the first address that answers."""
@@ -195,6 +198,8 @@ class Api:
             if data is None or time.monotonic() - at > seconds:
                 data = self.call("GET", path)
                 self.kept[path] = (time.monotonic(), data)
+                if path == "/manager/state":
+                    self.answered = time.time()
             return data
 
     # ---- for the page
@@ -203,34 +208,17 @@ class Api:
         try:
             state = self.fresh("/manager/state", 2)
         except ApiError as e:  # `not_found`: a model server without these calls runs on the port.
-            return {"ok": False, "message": DOWN if e.kind in ("error", "not_found") else str(e), "models": [], "cards": []}
+            return {"ok": False, "message": DOWN if e.kind in ("error", "not_found") else str(e), "models": [], "machine": None, "answered": self.answered}
         slots = state["slots"]
         self.names = {m["id"]: f"{m['name']} {m['weight_quant']} {m['kv_format']}" for m in state["models"]}
         models = [self.model(m, [s for s in slots if s["model"] == m["id"]], self.names) for m in state["models"]]
-        notes = {s["slot"]: s for s in slots}
-        cards = [{"n": c["card"], "model": c["model"], "vram_used": c["vram_used_gib"], "vram_total": c["vram_total_gib"],
-                  **self.power(c, notes.get(c["slot"], {})), "note": self.slot_note(notes.get(c["slot"], {}))} for c in state["cards"]]
-        return {"ok": True, "models": models, "cards": cards}
+        return {"ok": True, "models": models, "machine": machine(state, {m["id"]: m for m in models}), "answered": self.answered}
 
     def options(self, model):
         """All options of one model, with its own defaults and choices."""
         found = self.fresh("/manager/options?model=" + urllib.parse.quote(model, safe=""), 60)["options"]
         notes = {m["id"]: m.get("context_note") for m in self.fresh("/manager/state", 2)["models"]}
         return [{**self.option(o), "warning": notes.get(model) if o["key"] == "context" else None} for o in [SYSTEM, *found]]
-
-    @staticmethod
-    def power(card, slot):
-        """The watts, but only while a request runs: after that the API gives the last value. `rest`: what a card does without work."""
-        if "asleep" not in card or slot.get("running"):
-            return {"watts": card["watts"], "rest": None}
-        quiet = card["asleep"] is None and slot.get("state") == "ready"
-        return {"watts": None, "rest": "Asleep" if card["asleep"] else "Quiet" if quiet else None}
-
-    @staticmethod
-    def slot_note(slot):
-        if slot.get("state") == "reserved":
-            return f"Reserved: {slot['note']}" if slot.get("note") else "Reserved"
-        return "Another program" if slot.get("state") == "external" else None
 
     @staticmethod
     def model(m, slots, names):
@@ -310,6 +298,12 @@ class Api:
                 raise
             answer = {**e.body, "result": "confirm_needed"}
         return self.must_unload(answer)
+
+    def take_back(self, hold):
+        """End a hold of cards. Its program gets some seconds to stop."""
+        answer = self.call("POST", f"/manager/holds/{urllib.parse.quote(str(hold), safe='')}/take_back", {}, 30)
+        self.changed()
+        return {"release_by": ((answer.get("handoff") or {}).get("release_by_ms") or 0) / 1000 or None}
 
     def changed(self):
         """The kept state is old now."""

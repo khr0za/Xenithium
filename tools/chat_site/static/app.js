@@ -1,23 +1,14 @@
+import { el, number } from './el.js';
+import { blockText, board, cardsText, clock, patch, span, strip } from './machine.js';
 import { markdown } from './markdown.js';
 
 const $ = id => document.getElementById(id);
-let state = { ok: true, models: [], cards: [], defaults: {} };
+let state = { ok: true, models: [], machine: null, defaults: {}, computer: '' };
 let chat = null;        // The open chat. null: a new one that is not on the server yet.
 let draft = { model: null, options: {} };  // The settings of a new chat before its first message.
 let pictures = [];      // Data URLs for the next message.
 let live = null;        // The answer that is being written.
 let editing = null;     // The id of the message that is being edited.
-
-function el(tag, props = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [name, value] of Object.entries(props)) {
-    if (name === 'class') node.className = value;
-    else if (name.startsWith('data-')) node.setAttribute(name, value);
-    else node[name] = value;
-  }
-  node.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
-  return node;
-}
 
 async function call(path, body) {
   let answer;
@@ -49,12 +40,11 @@ async function act(work) {
   }
 }
 
-/** A question in a dialog. Gives null after Cancel, or else what `value` gives. */
+/** A question in a dialog. Gives null after Cancel, or else what `value` gives. Without `yes` it only shows something. */
 function ask(title, content, yes, { bad = false, value = () => true } = {}) {
   return new Promise(done => {
     const form = el('form', { method: 'dialog' }, el('h2', { tabIndex: -1, autofocus: true }, title), content, el('div', { class: 'row' },
-      el('button', { type: 'button', onclick: () => $('ask').close() }, 'Cancel'),
-      el('button', { class: bad ? 'bad' : 'main' }, yes)));
+      el('button', { type: 'button', onclick: () => $('ask').close() }, yes ? 'Cancel' : 'Close'), yes && el('button', { class: bad ? 'bad' : 'main' }, yes)));
     let result = null;
     form.onsubmit = () => { result = value(); };
     $('ask').onclose = () => done(result);
@@ -63,10 +53,7 @@ function ask(title, content, yes, { bad = false, value = () => true } = {}) {
   });
 }
 
-const number = (n, digits = 0) => n.toLocaleString('en-US', { maximumFractionDigits: digits });
 const day = seconds => new Date(seconds * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-const cardsText = cards => (cards.length === 1 ? 'card ' : 'cards ') + (cards.length > 1 && cards.at(-1) - cards[0] === cards.length - 1
-  ? `${cards[0]} to ${cards.at(-1)}` : cards.join(', '));
 const SOURCES = { cards: ' on the cards', ram: ' in the computer’s memory', disk: ' on the disk' };
 const STATES = { ready: 'Ready', loading: 'Loading', stopping: 'Unloading', unloaded: 'Not loaded' };
 const stateText = m => m.progress?.waits_for_cards && m.state !== 'ready' ? 'Waits for cards' : STATES[m.state];
@@ -113,6 +100,7 @@ async function open(id) {
   if (!id && chat) draft = { model: chat.model, options: { ...state.defaults } };
   chat = id ? await call('chats/' + id) : null;
   document.title = chat ? chat.title : 'Local chat';
+  $('title').textContent = chat ? chat.title : 'New chat';
   showLog();
   showSettings();
   $('log').scrollTop = $('log').scrollHeight;
@@ -127,6 +115,7 @@ function update(changed) {
   editing = null;
   if (isNew) history.replaceState(null, '', '#chat/' + chat.id);
   document.title = chat.title;
+  $('title').textContent = chat.title;
   showLog();
   $('log').scrollTop = $('log').scrollHeight;
   if (chat.busy) follow(chat.id);
@@ -140,7 +129,8 @@ function showLog() {
   const messages = chat?.messages || [];
   $('log').replaceChildren(...messages.map(m => m.role === 'user' ? userMessage(m) : answer(m)));
   showBlind();
-  if (!messages.length) $('log').append(el('h1', {}, 'What do you want to know?'));
+  if (!messages.length) $('log').append(el('div', { class: 'home' }, el('h1', {}, 'What do you want to know?'), el('p', { id: 'ready' })));
+  showReady();
 }
 
 function versions(m) {
@@ -397,78 +387,146 @@ $('model').onchange = () => act(async () => {
   showSettings();
 });
 
-// ---- the model bar and the models page
+// ---- the computer and its models
 
-function facts(m) {
-  const at = m.cards.map(n => state.cards.find(c => c.n === n)).filter(Boolean);
-  const sum = name => at.length && at.every(c => c[name] !== null) ? at.reduce((t, c) => t + c[name], 0) : null;
-  const rests = at.map(c => c.rest);
-  return { vram: sum('vram_used'), watts: sum('watts'), rest: rests.length && rests.every(r => r) ? rests.find(r => r !== 'Asleep') || 'Asleep' : null };
+/** On the page of a new chat: can the chosen model answer now? */
+function showReady() {
+  const m = chosen();
+  if (!$('ready')) return;
+  const block = state.machine?.blocks.find(b => b.model === m?.id);
+  $('ready').textContent = !state.ok ? '' : !m ? 'No model is available now.' : m.state === 'ready' && block ? `${m.title} is ready on ${cardsText(block.cards)}.`
+    : m.state === 'loading' ? `${m.title} loads now.` : `${m.title} is not loaded. It loads when you send the first message.`;
 }
 
-function progressText(p) {
-  if (!p) return '';
-  const left = p.left_s === null ? '' : p.left_s > 90 ? `, about ${Math.round(p.left_s / 60)} minutes left` : `, about ${Math.max(1, Math.round(p.left_s))} seconds left`;
-  return (p.percent === null ? p.text : `${Math.round(p.percent)} %`) + left;
+const row = (name, ...content) => el('li', {}, el('span', { class: 'what' }, name), ...content);
+
+/** What the computer does, in words: the answers, the queue, and who holds cards. */
+function activity(c) {
+  const others = c.blocks.map((b, i) => [b, i]).filter(([b]) => b.kind !== 'model' && b.kind !== 'free');
+  const who = r => r.name ? el('a', { href: '#chat/' + r.chat }, r.name) : r.agent ? 'An agent' : r.kind === 'load' ? 'A load' : 'A chat';
+  const some = c.queue.slice(0, 5), more = c.queue.length - some.length;
+  return [
+    c.active.length ? el('section', {}, el('h3', {}, 'Answers now'), el('ul', {}, c.active.slice(0, 5).map(r => row(who(r), el('span', {}, r.title), el('span', { class: 'num' }, span(r.seconds)))),
+      c.active.length > 5 && row(`${c.active.length - 5} more`))) : null,
+    c.queue.length ? el('section', {}, el('h3', {}, 'Queue'), el('ul', {}, some.map(r => row(who(r), el('span', {}, r.title), el('span', { class: 'num' }, `waits ${span(r.seconds || 0)}`))), more > 0 && row(`${more} more`))) : null,
+    others.length ? el('section', {}, el('h3', {}, 'Cards in other use'), el('ul', {}, others.map(([b, i]) => el('li', { class: 'other' }, el('span', { class: 'what' }, b.title),
+      el('span', {}, [cardsText(b.cards), blockText(b).toLowerCase(), b.who].filter(Boolean).join(', ')),
+      el('button', { type: 'button', class: 'plain', 'data-block': String(i), ariaLabel: `${b.hold ? 'Take back' : 'Details of'} ${b.title}` }, b.hold && b.state === 'held' ? 'Take back' : 'Details'))))) : null,
+    c.waiting_holds.length ? el('section', {}, el('h3', {}, 'Waits for cards'), el('ul', {}, c.waiting_holds.map(h => row(h.title, el('span', {}, h.cards.length ? cardsText(h.cards) : `${h.count} cards`), el('span', { class: 'num' }, h.ready ? `from ${clock(h.ready)}` : ''))))) : null,
+  ];
 }
 
-function showBar() {
-  const shown = state.ok ? state.models.filter(m => m.state !== 'unloaded') : [];
-  $('bar').replaceChildren(...shown.map(m => {
-    const { vram, watts, rest } = facts(m);
-    return el('div', { class: 'loaded' }, el('b', {}, m.title), el('span', { class: 'kind' }, `${m.quant}, ${m.kv} cache`),
-      m.state === 'ready' ? null : el('span', { class: 'wait now' }, m.progress?.waits_for_cards ? stateText(m) : `${STATES[m.state]} ${progressText(m.progress)}`),
-      m.cards.length ? el('span', {}, cardsText(m.cards)) : null,
-      vram === null ? null : el('span', {}, `${number(vram)} GB`),
-      rest ? el('span', {}, rest.toLowerCase()) : watts === null ? null : el('span', {}, `${number(watts)} W`),
-      m.live_speed ? el('span', {}, `${number(m.live_speed)} tokens/s now`) : m.state === 'ready' && (m.chat_speed || m.speed) ? el('span', {}, `${number(m.chat_speed || m.speed)} tokens/s`) : null);
-  }));
-  if (!shown.length) $('bar').append(el('span', { class: 'soft' }, state.ok ? 'No model is loaded' : 'The model server is not running'));
+function summary() {
+  const c = state.machine;
+  if (!state.ok) return state.answered ? `No answer since ${day(state.answered)}, ${clock(state.answered)}` : 'No answer yet';
+  if (!c) return '';
+  const parts = [c.running ? `${c.running} ${c.running === 1 ? 'answer' : 'answers'} now` : 'No answers now'];
+  if (c.queue.length) parts.push(`${c.queue.length} in the queue`);
+  return parts.join(', ');
 }
 
-const cell = (name, value) => value === null || value === undefined ? el('td', { class: 'none' }, '–') : el('td', { 'data-name': name }, value);
-const COLUMNS = ['Model', 'Weights', 'KV cache', 'Context, tokens', 'Long chats at once', 'KLD', 'Tokens per second', 'Cards needed', 'Memory now, GB', 'Watts now', ''];
+const online = () => el('span', { class: 'online' + (state.ok ? '' : ' off') }, state.ok ? 'Online' : 'Offline');
+const computer = () => el('div', { class: 'computer' },
+  el('div', { class: 'who' }, el('h2', {}, state.computer), online(), el('p', {}, summary())),
+  board(state.machine, state.ok), state.ok && state.machine ? activity(state.machine) : null);
 
-function modelRow(m) {
-  const waits = m.progress?.waits_for_cards;
-  const buttons = waits && m.state !== 'ready' ? null : m.state === 'unloaded'
-    ? el('button', { type: 'button', class: 'main', disabled: !m.available, onclick: () => act(() => load(m)), ariaLabel: `Load ${m.name}` }, 'Load')
-    : el('button', { type: 'button', disabled: m.state === 'stopping', onclick: () => act(() => unload(m)), ariaLabel: `Unload ${m.name}` }, 'Unload');
-  const { vram, watts, rest } = facts(m);
-  const colour = { ready: 'good', loading: 'wait', stopping: 'wait' }[m.state] || 'soft';
-  return el('tr', {},
-    el('td', { class: 'name' }, el('b', {}, m.title), m.uncensored && el('span', { class: 'mark' }, ' Uncensored'),
-      el('small', { class: colour }, m.available ? stateText(m) + (m.cards.length ? ` on ${cardsText(m.cards)}` : '') : `Not available: ${m.why}`),
-      m.unload_in_s !== null && el('small', {}, `Unloads in ${Math.max(1, Math.round(m.unload_in_s / 60))} minutes without a request`),
-      m.waiting > 0 && el('small', {}, m.waiting === 1 ? '1 request waits' : `${m.waiting} requests wait`), m.error && el('small', { class: 'bad' }, `The last load failed: ${m.error}`),
-      waits && el('small', {}, `${m.state === 'ready' ? 'One more copy waits for cards. ' : ''}${m.progress.text}`),
-      m.progress && !waits && el('small', {}, `${m.progress.text}. ${progressText(m.progress)}`), m.progress && !waits && m.progress.percent !== null && el('progress', { max: 100, value: m.progress.percent })),
-    cell('Weights', m.quant), cell('KV cache', m.kv), cell('Context, tokens', m.context && number(m.context)),
-    cell('Long chats at once', m.long_chats && el('span', {}, number(m.long_chats.count), el('small', {}, `of ${number(m.long_chats.tokens_each)} tokens`))),
-    cell('KLD', m.kld === null ? null : String(m.kld)), cell('Tokens per second', (m.speed || m.chat_speed) && el('span', {}, m.speed ? number(m.speed) : '–', m.chat_speed && el('small', {}, `about ${number(m.chat_speed)} in a normal chat`))), cell('Cards needed', m.cards_needed),
-    cell('Memory now, GB', vram && number(vram, 1)), cell('Watts now', rest || watts && number(watts)),
-    el('td', { class: 'act' }, waits && el('button', { type: 'button', onclick: () => act(() => cancelLoad(m)), ariaLabel: `Cancel the load of ${m.name}` }, 'Cancel'), buttons));
+function showComputer() {
+  const page = !$('models').hidden;
+  patch($('panel').firstElementChild, computer());
+  patch($('strip').firstElementChild, el('span', { class: 'mini' }, el('span', { class: 'who' }, el('b', {}, state.computer), online(), el('span', { class: 'sum' }, summary())), strip(state.machine, state.ok)));
+  $('strip').ariaLabel = `${state.computer}: ${state.ok ? 'online' : 'offline'}. ${summary()}. Open the picture.`;
+  $('strip').hidden = page;
+  $('panel-models').textContent = page ? 'Back to the chat' : 'Load a model';
+}
+
+const stat = (name, value, unit) => el('div', { class: 'stat' + (value === null || value === undefined ? ' none' : '') }, el('dt', {}, name), el('dd', {}, value ?? '–', unit && value !== null && value !== undefined ? el('small', {}, ' ' + unit) : null));
+
+function variant(m) {
+  const waits = m.progress?.waits_for_cards, colour = { ready: 'good', loading: 'wait', stopping: 'wait' }[m.state] || 'soft';
+  const button = (act, label, more = {}) => el('button', { type: 'button', 'data-act': act, 'data-model': m.id, ariaLabel: `${label} ${m.name}`, ...more }, label);
+  return el('div', { class: 'variant ' + m.state },
+    el('div', { class: 'name' }, el('b', {}, `${m.quant} ${m.kv}`),
+      el('small', { class: colour }, m.available ? stateText(m) + (m.cards.length ? ` on ${cardsText(m.cards)}` : '') : m.why),
+      m.unload_in_s !== null && el('small', {}, `Unloads in ${Math.max(1, Math.round(m.unload_in_s / 60))} min without a request`),
+      m.waiting > 0 && el('small', {}, m.waiting === 1 ? '1 request waits' : `${m.waiting} requests wait`),
+      m.error && el('small', { class: 'bad' }, `The last load failed: ${m.error}`),
+      m.progress && el('small', {}, waits ? `${m.state === 'ready' ? 'One more copy waits for cards. ' : ''}${m.progress.text}` : `${m.progress.text}. ${progressText(m.progress)}`),
+      m.progress && !waits && m.progress.percent !== null && el('progress', { max: 100, value: m.progress.percent })),
+    el('dl', {}, stat('Normal chat', m.chat_speed && number(m.chat_speed), 'tokens/s'), stat('Speed test', m.speed && number(m.speed), 'tokens/s'),
+      stat('Long chats at once', m.long_chats && number(m.long_chats.count), m.long_chats && `of ${number(m.long_chats.tokens_each / 1000)}K`), stat('KLD', m.kld === null ? null : String(m.kld))),
+    el('div', { class: 'act' }, waits && button('cancel', 'Cancel'),
+      waits && m.state !== 'ready' ? null : m.state === 'unloaded' ? button('load', 'Load', { class: 'main', disabled: !m.available }) : button('unload', 'Unload', { disabled: m.state === 'stopping' })));
 }
 
 function showModels() {
-  const back = el('div', { class: 'row' }, el('h1', {}, 'Models'), el('span', { class: 'gap' }), el('button', { type: 'button', onclick: () => { location.hash = chat ? '#chat/' + chat.id : ''; } }, 'Back to the chat'));
-  if (!state.ok) return $('models').replaceChildren(back, el('p', {}, 'The list of models comes from the model server, and it is not running now.'));
-  const head = names => el('thead', {}, el('tr', {}, names.map(n => el('th', {}, n))));
-  $('models').replaceChildren(
-    back,
-    el('div', { class: 'wide' }, el('table', {}, head(COLUMNS), el('tbody', {}, [true, false].flatMap(loaded => state.models.filter(m => (m.state !== 'unloaded') === loaded)).map(modelRow)))),
-    el('p', { class: 'soft' }, 'KLD is the difference from the original model. Lower is better, and 0 is equal.'),
-    el('p', { class: 'soft' }, 'Long chats at once: this many long chats can answer at the same time. More chats wait in the queue. Tokens per second is for one chat in a speed test. Everyday questions are slower.'),
-    el('h2', {}, 'Cards'),
-    el('div', { class: 'wide' }, el('table', {}, head(['Card', 'Model', 'Memory used, GB', 'Memory total, GB', 'Watts']), el('tbody', {}, state.cards.map(c => el('tr', {},
-      el('td', { class: 'name' }, el('b', {}, `Card ${c.n}`)), cell('Model', modelOf(c.model)?.name || c.note || 'Free'),
-      cell('Memory used, GB', c.vram_used === null ? null : number(c.vram_used, 1)), cell('Memory total, GB', c.vram_total === null ? null : number(c.vram_total, 1)),
-      cell('Watts', c.rest || (c.watts === null ? null : number(c.watts)))))))),
-    state.cards.some(c => c.watts === null) ? el('p', { class: 'soft' }, 'The watts show only while a model answers, because a measurement can wake a card. Asleep: the card is in its low power state.') : '');
+  const families = new Map();
+  for (const m of state.ok ? state.models : []) families.set(m.root, [...families.get(m.root) || [], m]);
+  const list = [...families.values()].sort((a, b) => b.some(m => m.state !== 'unloaded') - a.some(m => m.state !== 'unloaded'));
+  const page = el('div', {}, el('div', { class: 'only-narrow' }, computer()),
+    el('div', { class: 'row title' }, el('h1', {}, 'Models'), el('span', { class: 'gap' }), el('button', { type: 'button', 'data-act': 'back' }, 'Back to the chat')),
+    !state.ok ? el('p', {}, 'The list of models comes from the model server, and it does not answer now.') : null,
+    ...list.map(family => el('section', { class: 'family' },
+      el('h2', {}, family[0].title, family[0].uncensored && el('span', { class: 'mark' }, 'Uncensored')),
+      el('p', { class: 'soft' }, `${family[0].cards_needed === 8 ? 'All 8 cards' : `${family[0].cards_needed} cards`}, ${number(Math.max(...family.map(m => m.context || 0)))} tokens of context`),
+      ...family.map(variant))),
+    state.ok ? el('div', { class: 'notes soft' }, el('p', {}, 'Normal chat: about the speed that you see with everyday questions. Speed test: one chat with code and technical tasks.'),
+      el('p', {}, 'Long chats at once: this many long chats can answer at the same time. More chats wait in the queue.'),
+      el('p', {}, 'KLD: the difference from the original model. Lower is better, and 0 is equal.')) : null);
+  if ($('models').firstElementChild) patch($('models').firstElementChild, page); else $('models').append(page);
 }
 
-async function load(m) {
-  const values = await loadOptions(m), fields = await loadFields(m), text = el('p');
+const fact = (name, value) => value === null || value === undefined || value === '' ? null : [el('dt', {}, name), el('dd', {}, value)];
+
+/** A press on a block of the picture: what it is, and what can be done with it. */
+async function openBlock(b) {
+  const cards = b.cards.map(n => state.machine.cards.find(c => c.n === n)), on = cardsText(b.cards);
+  const each = (value, at, unit) => cards.some(c => c[value] !== null) ? cards.filter(c => c[value] !== null).map(c => `${number(c[value], 1)} ${unit}${c[at] ? ` at ${clock(c[at])}` : ''}`).join(', ') : null;
+  const measured = [fact('Memory', each('used', 'used_at', 'GB')), fact('Power', each('watts', 'watts_at', 'W')), fact('Temperature', each('temp', 'temp_at', '°C')), fact('Warning', [...new Set(cards.map(c => c.warning).filter(Boolean))].join(' '))];
+  const facts = (...list) => el('dl', { class: 'facts' }, [...list, ...measured].flat());
+  if (b.kind === 'free') return loadOn(b);
+  if (b.kind === 'model') {
+    const m = modelOf(b.model);
+    let chatWith = false;
+    const go = el('button', { type: 'button', onclick: () => { chatWith = true; $('ask').close(); } }, 'New chat with it');
+    if (await ask(b.title, el('div', {}, facts(fact('Format', b.text), fact('Runs on', on), fact('Does', blockText(b) + (b.agents ? `, ${b.agents} for agents` : '')), fact('Speed now', b.speed && `${number(b.speed)} tokens/s`),
+      fact('Unloads', b.unload_in_s && `in ${Math.max(1, Math.round(b.unload_in_s / 60))} min without a request`)), go), 'Unload')) return unload(m);
+    if (chatWith) {
+      if (chat) await openNew();
+      draft.model = m.id;
+      showSettings();
+      $('text').focus();
+    }
+    return;
+  }
+  const canTake = b.hold && b.state === 'held';
+  if (!await ask(b.title, facts(fact('Runs on', on), fact('State', blockText(b)), fact('Who', b.who), fact('Note', b.kind === 'reserved' && b.note !== b.title ? b.note : null), fact('Must give back', b.handoff && `at ${clock(b.handoff)}`)), canTake ? 'Take the cards back' : null)) return;
+  if (!await ask(`Take ${on} back from “${b.title}”?`, el('p', {}, 'Its program gets 60 seconds to stop. If it does not stop, the cards stay in use, and the picture shows it.'), 'Take back', { bad: true })) return;
+  const { release_by } = await call('holds/take-back', { hold: b.hold });
+  say(release_by ? `${b.title} must give ${on} back by ${clock(release_by)}.` : `${b.title} must give ${on} back now.`);
+  await poll();
+}
+
+async function openNew() {
+  history.replaceState(null, '', '#');
+  await route();
+}
+
+/** Free cards: choose a model for them. */
+async function loadOn(b) {
+  const models = state.models.filter(m => m.available && m.cards_needed === 2);
+  if (!models.length) throw new Error('No model is available for these cards.');
+  const select = el('select', { ariaLabel: 'Model' }, models.map(m => el('option', { value: m.id }, menuName(m) + (m.state === 'ready' ? ' (one more copy)' : ''))));
+  const id = await ask(`Load a model on ${cardsText(b.cards)}`, select, 'Next', { value: () => select.value });
+  if (id) await load(modelOf(id), { slot: b.slot });
+}
+
+function progressText(p) {
+  if (!p || p.percent === null) return '';
+  return `${Math.round(p.percent)} %` + (p.left_s ? `, about ${Math.round(p.left_s)} seconds left` : '');
+}
+
+async function load(m, preset = {}) {
+  const values = { ...await loadOptions(m), ...preset }, fields = await loadFields(m), text = el('p');
   let unloads = [];
   const check = () => call('models/load', { model: m.id, options: values, dry_run: true }).then(answer => {
     unloads = answer.unloads;
@@ -483,7 +541,6 @@ async function load(m) {
   await check();
   if (!await ask(`Load ${m.name}?`, el('div', {}, text, el('details', {}, el('summary', {}, 'Context, drafter, cards, copies'), fields.map(o => option(o, values, check)))), 'Load')) return;
   await startLoad(m, values, unloads.map(u => u.id), true);
-  $('models').scrollTop = 0;  // The model is at the top of the list now.
 }
 
 async function cancelLoad(m) {
@@ -586,11 +643,13 @@ function showBlind() {
   $('blind').textContent = $('blind').hidden ? '' : `${model.name} cannot see images. It gets only the text of this chat, not the images.`;
 }
 
+const menuName = m => m.uncensored ? `${m.title} Uncensored ${m.quant} ${m.kv}` : m.name;
+
 /** Everything that shows the model or the options of the open chat. */
 function showSettings() {
   const model = chosen();
   $('model').replaceChildren(...state.models.filter(m => m.available || m.id === settings().model).map(m =>
-    el('option', { value: m.id }, (m.uncensored ? `${m.title} Uncensored ${m.quant} ${m.kv}` : m.name) + (m.state === 'ready' ? '' : ` (${m.state === 'unloaded' ? 'loads first' : stateText(m).toLowerCase()})`))));
+    el('option', { value: m.id }, menuName(m) + (m.state === 'ready' ? '' : ` (${m.state === 'unloaded' ? 'loads first' : stateText(m).toLowerCase()})`))));
   $('model').value = model?.id ?? '';
   $('attach').hidden = !model?.images;
   if (model && !model.images && pictures.length) {
@@ -599,6 +658,7 @@ function showSettings() {
     say(`${model.name} cannot see images. The page removed the images that you added.`);
   }
   showBlind();
+  showReady();
   showSendButton();
   if (!$('options').hidden) act(showOptions);
 }
@@ -612,13 +672,13 @@ async function poll() {
   clearTimeout(timer);
   try {
     const next = await call('state'), now = JSON.stringify(next);
-    if (!next.ok) say(next.message, true);
+    if (!next.ok) say(next.message);
     else if (!state.ok || $('notice').textContent.startsWith('The site does not answer')) say('');
     const first = !last;
     if (next.ok || !state.models.length) state = next; else state = { ...state, ok: false, message: next.message };
     if (now !== last && !pressed) {
       last = now;
-      showBar();
+      showComputer();
       if (first) draft.options = { ...state.defaults };
       if (!$('models').hidden) showModels();
       if (document.activeElement !== $('model') && !$('options').contains(document.activeElement)) showSettings();
@@ -626,8 +686,8 @@ async function poll() {
   } catch (e) {
     say(e.message, true);
   }
-  const quick = !$('models').hidden || state.models.some(m => m.state === 'loading' || m.state === 'stopping');
-  timer = setTimeout(poll, quick ? 2000 : 10000);
+  const quick = !$('models').hidden || state.machine?.running || state.models.some(m => m.state === 'loading' || m.state === 'stopping');
+  timer = setTimeout(poll, quick ? 2000 : 5000);
 }
 
 async function route() {
@@ -637,6 +697,7 @@ async function route() {
   const models = page === 'models';
   for (const name of ['log', 'composer']) $(name).hidden = models;
   $('models').hidden = !models;
+  showComputer();
   if (models) {
     showModels();
     showChats().catch(() => {});
@@ -665,7 +726,15 @@ $('new').onclick = () => { if (location.hash.length > 1) location.hash = ''; els
 $('search').oninput = () => act(showChats);
 $('side-open').onclick = () => $('side').classList.add('open');
 $('side-close').onclick = () => $('side').classList.remove('open');
-$('models-open').onclick = () => { location.hash = '#models'; };
+const toChat = () => { location.hash = chat ? '#chat/' + chat.id : ''; };
+$('strip').onclick = () => { location.hash = '#models'; };
+$('panel-models').onclick = () => { if ($('models').hidden) location.hash = '#models'; else toChat(); };
+document.addEventListener('click', e => {  // The picture and the list change under the finger, so their buttons have no functions of their own.
+  const button = e.target.closest('[data-block], [data-act]');
+  if (!button || button.disabled) return;
+  if (button.dataset.block) return act(() => openBlock(state.machine.blocks[button.dataset.block]));
+  act(() => ({ load, unload, cancel: cancelLoad, back: toChat })[button.dataset.act](modelOf(button.dataset.model)));
+});
 $('options-open').onclick = () => { $('options').hidden = !$('options').hidden; if (!$('options').hidden) act(showOptions); };
 $('ask').onclick = e => { if (e.target === $('ask')) $('ask').close(); };
 window.onhashchange = () => act(route);

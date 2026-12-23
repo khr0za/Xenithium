@@ -103,6 +103,10 @@ class Store:
                      text, thinking, json.dumps(stats), error, message)
             self.run("UPDATE chats SET updated = ? WHERE id = (SELECT chat FROM messages WHERE id = ?)", time.time(), message)
 
+    def by_session(self, session):
+        found = self.rows("SELECT id, title FROM chats WHERE session_key = ?", session)
+        return found[0] if found else None
+
     def message(self, chat, message):
         found = self.rows("SELECT * FROM messages WHERE chat = ? AND id = ?", chat, message)
         return self.decode(found[0]) if found else None
