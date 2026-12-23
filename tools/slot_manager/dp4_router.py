@@ -3,6 +3,7 @@
 
 With --manage FILE, slot_manager.py starts and stops the replicas on demand."""
 import argparse
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -24,6 +25,7 @@ CAP = 4
 CONNECT_TIMEOUT = 5
 READ_TIMEOUT = 3600
 MAX_BODY = 256 << 20
+EARLY_BODY = 1 << 20
 MAX_SESSIONS = 100_000
 FORWARD = ("content-type", "accept", "authorization", "x-request-id", "x-session-id")
 ALIASES = {
@@ -165,9 +167,8 @@ class Handler(BaseHTTPRequestHandler):
         scheme, _, token = self.headers.get("Authorization", "").partition(" ")
         if scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), self.api_key.encode()):
             return True
-        self.close_connection = True
-        self.reply(401, {"error": {"message": "missing or wrong API key. Send: Authorization: Bearer <key>",
-                                   "type": "authentication_error"}})
+        self.reply_early(401, {"error": {"message": "missing or wrong API key. Send: Authorization: Bearer <key>",
+                                         "type": "authentication_error"}})
         return False
 
     def find_model(self, name):
@@ -194,6 +195,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
+
+    def reply_early(self, status, obj):
+        """Answer before the request body is read, and close. Unread data at the close makes the kernel send a reset, and the client
+        can then lose the answer. So end only our side first, and drop the body, up to EARLY_BODY bytes and 2 seconds."""
+        self.close_connection = True
+        self.reply(status, obj)
+        if not (self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding")):
+            return
+        end, left = time.monotonic() + 2, EARLY_BODY
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_WR)
+            while left > 0 and (wait := end - time.monotonic()) > 0:
+                self.connection.settimeout(wait)
+                data = self.rfile.read1(min(left, 65536))
+                if not data:
+                    break
+                left -= len(data)
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -224,15 +242,13 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         action = path.removeprefix("/manager/") if self.manager and path.startswith("/manager/") else None
         if path not in ("/v1/chat/completions", "/v1/completions") and action not in ("load", "unload", "reserve", "release"):
-            self.close_connection = True
-            return self.reply(404, {"error": {"message": "not found"}})
+            return self.reply_early(404, {"error": {"message": "not found"}})
         try:
             length = int(self.headers["Content-Length"])
         except (TypeError, ValueError):
             length = -1
         if not 0 <= length <= MAX_BODY:
-            self.close_connection = True
-            return self.reply(411 if length < 0 else 413, {"error": {"message": "bad Content-Length"}})
+            return self.reply_early(411 if length < 0 else 413, {"error": {"message": "bad Content-Length"}})
         body = self.rfile.read(length)
         if action:
             return self.manage(action, body)

@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import pathlib
+import queue
 import signal
 import socket
 import subprocess
@@ -90,7 +91,14 @@ class Manager:
         if os.path.exists(self.reserved_file):
             with open(self.reserved_file) as f:
                 self.reserved = {int(k): v for k, v in json.load(f).items()}
+        self.power_script = config.get("idle_power")  # idle_power.sh. Without this setting, the cards keep their power settings.
+        self.power_every = config.get("idle_power_minutes", 5) * 60
+        self.power_queue = queue.SimpleQueue()
+        self.power_lock = threading.Lock()  # Held while the script runs. Take it only below self.lock.
+        self.power_failed = set()
         threading.Thread(target=self.watch, daemon=True).start()
+        if self.power_script:
+            threading.Thread(target=self.keep_idle_power, daemon=True).start()
 
     # ---- requests
 
@@ -413,6 +421,8 @@ class Manager:
 
     def launch(self, model, group):
         whole = self.whole(model)
+        with self.power_lock:
+            pass  # No model starts on a card whose links change now. No new change can start, because self.lock is held.
         if not os.path.isdir(self.specs[model]["path"]):
             raise Refused(502, "load_failed", f"the model folder of {model} is missing: {self.specs[model]['path']}")
         for slots in [group] if whole else [(s,) for s in group if self.on_slot(s) is None]:
@@ -490,6 +500,43 @@ class Manager:
             if not self.draining:
                 self.drop_gpu_lock()
             self.lock.notify_all()
+        self.power_queue.put(r.slots)
+
+    def keep_idle_power(self):
+        """Low idle power for unused cards: at the start, after each unload, and every few minutes for cards that were in use before."""
+        due = 0.0
+        while not self.closing:
+            try:
+                slots = self.power_queue.get(timeout=max(0, due - time.monotonic()))
+            except queue.Empty:
+                slots, due = ALL, time.monotonic() + self.power_every
+            for s in slots:
+                self.lower_power(s)
+
+    def lower_power(self, slot):
+        """The script skips a card that has the setting, or that a process has open. It finds that in /proc and does not open the card."""
+        with self.lock:
+            if self.closing or slot in self.power_failed or self.on_slot(slot):
+                return
+            self.power_lock.acquire()
+        try:
+            with open(self.gpu_lock_path or os.devnull) as f:
+                if self.gpu_lock_path:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                p = subprocess.run([self.power_script, "on", f"{2 * slot},{2 * slot + 1}"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        except BlockingIOError:
+            return  # A benchmark holds the cards.
+        except OSError as e:
+            return self.log(f"idle power, slot {slot}: {e}")
+        finally:
+            self.power_lock.release()
+        if p.returncode not in (0, 3):
+            self.power_failed.add(slot)
+            self.log(f"idle power, slot {slot}: no more tries before a restart, exit {p.returncode}: {p.stdout.strip()}")
+        for line in p.stdout.splitlines():
+            if line.endswith(": on"):
+                self.log("idle power, " + line)
 
     def watch(self):
         while True:
@@ -513,6 +560,8 @@ class Manager:
             for r in self.replicas:
                 self.stop(r)
             self.wait_stopped(lambda r: True)
+            with self.power_lock:
+                pass  # Let a power change that runs now finish.
 
     def pid_file(self, r):
         return f"{self.run}/replica_{r.key}.pid"

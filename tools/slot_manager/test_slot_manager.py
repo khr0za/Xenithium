@@ -26,7 +26,7 @@ class SlotManagerTest(unittest.TestCase):
     def setUp(self):
         self.boot()
 
-    def boot(self, idle_minutes=15, tmp=None, **env):
+    def boot(self, idle_minutes=15, tmp=None, config_extra=(), **env):
         self.tmp = tmp or tempfile.mkdtemp()
         SlotManagerTest.base_port += 10
         spec = lambda **k: {**SMALL, "env": env, **k}
@@ -34,7 +34,7 @@ class SlotManagerTest(unittest.TestCase):
                   "idle_minutes": idle_minutes, "load_timeout_s": 20, "gpu_lock": os.path.join(self.tmp, "gpu.lock"), "base_port": self.base_port,
                   "models": {"a": spec(aliases=["Alias-A"]), "b": spec(), "c": spec(), "d": spec(), "e": spec(),
                              "bad": spec(env={"MOCK_FAIL": "1"}), "big": spec(slots=4),
-                             "gone": spec(path="/missing"), "soon": spec(slots=4, unavailable="no pack")}}
+                             "gone": spec(path="/missing"), "soon": spec(slots=4, unavailable="no pack")}, **dict(config_extra)}
         self.m = Manager(config, os.path.join(self.tmp, "run"))
         self.server = dp4_router.Server(("127.0.0.1", 0), dp4_router.managed_handler(self.m, KEY))
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
@@ -79,6 +79,23 @@ class SlotManagerTest(unittest.TestCase):
             self.assertEqual(self.call("POST", "/manager/load", {"model": "a"}, key=key)[0], 401)
         status, data = self.chat("a")
         self.assertEqual((status, data["auth"]), (200, None))  # The key does not reach the backend.
+
+    def test_early_errors_reach_a_client_that_still_sends(self):
+        body = json.dumps({"model": "a", "messages": [{"role": "user", "content": "x" * 200_000}]}).encode()
+        gpu = open(self.m.gpu_lock_path, "w")
+        self.addCleanup(gpu.close)
+        fcntl.flock(gpu, fcntl.LOCK_EX)
+        chat = "/v1/chat/completions"
+        for want, path, key, length in ((401, chat, None, len(body)), (401, chat, "wrong", len(body)), (404, "/v1/nothing", KEY, len(body)),
+                                        (413, chat, KEY, 1 << 40), (503, chat, KEY, len(body))):
+            for i in range(50):
+                with socket.create_connection(self.server.server_address, timeout=10) as s:
+                    head = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n" + (f"Authorization: Bearer {key}\r\n" if key else "")
+                    s.sendall(head.encode() + b"\r\n" + body[:1000])
+                    for at in range(1000, len(body), 40_000 if i % 2 else len(body)):
+                        time.sleep(0.002)  # The answer comes before the rest of the body. A reset then stops the next send.
+                        s.sendall(body[at:at + (40_000 if i % 2 else len(body))])
+                    self.assertIn(f" {want} ".encode(), s.recv(65536).split(b"\r\n")[0], (want, i))
 
     def test_listeners_follow_the_addresses(self):
         port, servers = self.base_port + 9, {}
@@ -233,6 +250,63 @@ class SlotManagerTest(unittest.TestCase):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.call("POST", "/manager/unload", {"model": "b"})
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def boot_with_power(self, minutes):
+        """A stand-in for idle_power.sh. It records its cards, and it answers "in use" while the file held_<cards> exists."""
+        self.tearDown()
+        tmp = tempfile.mkdtemp()
+        script = os.path.join(tmp, "power.sh")
+        with open(script, "w") as f:
+            f.write(f'#!/bin/bash\n[ -e {tmp}/held_$2 ] && {{ echo "held $2" >>{tmp}/calls; exit 3; }}\necho "$*" >>{tmp}/calls\n')
+        os.chmod(script, 0o755)
+        open(os.path.join(tmp, "gpu.lock"), "w").close()
+        self.boot(tmp=tmp, config_extra={"idle_power": script, "idle_power_minutes": minutes})
+
+    def power_calls(self):
+        try:
+            with open(os.path.join(self.tmp, "calls")) as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def test_idle_power_after_unload(self):
+        self.boot_with_power(60)
+        self.until(lambda: len(self.power_calls()) == 4)  # The pass at the start.
+        self.chat("a")
+        self.chat("b")
+        slot = self.slots().index("b")
+        self.call("POST", "/manager/unload", {"model": "b"})
+        self.until(lambda: len(self.power_calls()) == 5)
+        self.assertEqual(self.power_calls(), ["on 0,1", "on 2,3", "on 4,5", "on 6,7", f"on {2 * slot},{2 * slot + 1}"])
+
+    def test_idle_power_tries_again_but_not_on_a_loaded_model(self):
+        self.boot_with_power(0.5 / 60)
+        self.chat("a")
+        self.assertEqual(self.slots().index("a"), 0)
+        held, calls = os.path.join(self.tmp, "held_6,7"), os.path.join(self.tmp, "calls")
+        open(held, "w").close()
+        time.sleep(0.3)
+        os.truncate(calls, 0)
+        self.until(lambda: self.power_calls().count("held 6,7") >= 2)
+        self.assertNotIn("on 6,7", self.power_calls())
+        os.remove(held)
+        self.until(lambda: "on 6,7" in self.power_calls())
+        self.assertNotIn("on 0,1", self.power_calls())
+        with open(self.m.gpu_lock_path) as other:  # A benchmark holds the cards: no change.
+            self.call("POST", "/manager/unload", {"model": "a"})
+            self.until(lambda: self.lock_alone(other))
+            time.sleep(0.3)
+            os.truncate(calls, 0)
+            time.sleep(1.2)
+            self.assertEqual(self.power_calls(), [])
+
+    @staticmethod
+    def lock_alone(f):
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
 
     def test_port_in_use(self):
         with socket.create_server(("127.0.0.1", self.base_port)):

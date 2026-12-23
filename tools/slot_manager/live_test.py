@@ -4,12 +4,14 @@
   live_test.py idle            load on request, two models at the same time, idle unload, watts before and after (the goal)
   live_test.py pair44          Qwen4 on one socket and Muse on the other
   live_test.py four            16 Qwen4 streams, which must start 4 pairs
+  live_test.py refuse          200 requests without a correct key, and other early errors. No model loads, so it takes no lock
   live_test.py context MODEL N one request of about N tokens, with the model's context set to N + 8192, then the idle unload
 """
 import argparse, http.client, json, math, os, re, shlex, subprocess, sys, threading, time
+from collections import Counter
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-ap.add_argument("step", choices=["idle", "pair44", "four", "context"])
+ap.add_argument("step", choices=["idle", "pair44", "four", "context", "refuse"])
 ap.add_argument("rest", nargs="*")
 ap.add_argument("--ssh", default="agents@core5", help="core5 for ssh")
 ap.add_argument("--host", help="core5's address for the API (default: its LAN address now)")
@@ -26,7 +28,7 @@ A = ap.parse_args()
 if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
 Q, M = A.models.split(",")
-ONLY = [int(x) for x in (A.only or ("0" if A.step == "context" else "0,1,2,3")).split(",")]
+ONLY = [] if A.step == "refuse" else [int(x) for x in (A.only or ("0" if A.step == "context" else "0,1,2,3")).split(",")]
 KEY = None
 BEGAN = 0  # when the step got gpu.lock
 PID = None  # flock on core5, which becomes `timeout` and passes SIGTERM to the manager
@@ -99,6 +101,33 @@ def refusal():
         print("PASS" if set(got) == {401} else "FAIL", f"{label}: {got.count(401)} x HTTP 401, {got.count('reset')} x connection reset, of {len(got)}", flush=True)
 
 
+def step_refuse():
+    start()
+    bad = Counter()
+    for i in range(200):
+        size = 1000 + i * 1000  # 1 KB to 200 KB
+        headers = {"Authorization": "Bearer wrong"} if i % 2 else {}
+        bad[early("/v1/chat/completions", json.dumps({"model": Q, "messages": [{"role": "user", "content": "x" * size}]}), headers)] += 1
+    print("PASS" if set(bad) == {401} else "FAIL", "200 requests without a correct key:", dict(bad), flush=True)
+    good = {"Authorization": f"Bearer {KEY}"}
+    for want, path, headers in ((404, "/v1/nothing", good), (413, "/v1/chat/completions", {**good, "Content-Length": str(1 << 30)}),
+                                (411, "/v1/chat/completions", {**good, "Content-Length": "x"})):
+        got = Counter(early(path, "x" * 100_000, headers) for _ in range(20))
+        print("PASS" if set(got) == {want} else "FAIL", f"20 requests that must get HTTP {want}:", dict(got), flush=True)
+    print(slots(), flush=True)
+
+
+def early(path, body, headers):
+    c = http.client.HTTPConnection(A.host, A.port, timeout=30)
+    try:
+        c.request("POST", path, body, headers)
+        return c.getresponse().status
+    except OSError as e:
+        return type(e).__name__
+    finally:
+        c.close()
+
+
 def other():
     """The other computer reads the key from core5 itself, so that the key is in no command line and no log."""
     body = json.dumps({"model": Q, "max_tokens": 300, "messages": [{"role": "user", "content": "What is the capital of France?"}]})
@@ -137,7 +166,8 @@ def start(**change):
         "for m,v in o.pop('context',{}).items(): c['models'][m]['context']=v\n"
         "c.update(o); json.dump(c,open(sys.argv[3],'w'))") +
         f" {A.serve}/models.json {shlex.quote(over)} {A.serve}/run-manager/live_models.json")
-    PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup flock --no-fork -w {A.wait} -E 75 {A.lock} "
+    PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup "
+              + (f"flock --no-fork -w {A.wait} -E 75 {A.lock} " if ONLY else "")
               + ("" if 2 not in ONLY else f"flock --no-fork -w 300 -E 75 {A.lock4} ") + f"timeout {A.hold} "
               "./start_manager.sh run-manager/live_models.json >logs/manager.log 2>&1 </dev/null & echo $!")
     print(f"PID {PID} on core5 waits for the lock, {A.wait} s at most", flush=True)
