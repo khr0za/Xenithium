@@ -212,7 +212,8 @@ class Api:
         slots = state["slots"]
         self.names = {m["id"]: f"{m['name']} {m['weight_quant']} {m['kv_format']}" for m in state["models"]}
         models = [self.model(m, [s for s in slots if s["model"] == m["id"]], self.names) for m in state["models"]]
-        return {"ok": True, "models": models, "machine": machine(state, {m["id"]: m for m in models}), "answered": self.answered}
+        # `age`: the page asks again when the API can be asked again.
+        return {"ok": True, "models": models, "machine": machine(state, {m["id"]: m for m in models}), "answered": self.answered, "age": round(time.time() - self.answered, 2)}
 
     def options(self, model):
         """All options of one model, with its own defaults and choices."""

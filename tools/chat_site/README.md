@@ -47,6 +47,9 @@ of the settings, run it again: it also gives the addresses to the kernel, and it
 | `chat-site-backup.timer` | each day, the newest copy of the chats goes to `backup_address`. The key can only store a copy (`receive-backup.sh`) |
 | `certbot.timer` | renews the certificate with a DNS check. `renewed.sh` gives the new one to the site |
 
+`sudo deploy/switch.sh new` puts a new version on a site that runs, and `sudo deploy/switch.sh back` returns to the version before. Both wait until no answer
+is in progress, copy the chats first and restart only `chat-site.service`, so the ports stay open and an open page goes on. They change no units or keys. `COMPUTER=<name>` before `deploy/switch.sh new` adds the setting `computer` if it is missing.
+
 To get the chats back: stop `chat-site.socket` and `chat-site.service`, put a copy at `/var/lib/chat-site/chats.db` with owner `chat-site` and mode 600,
 delete `chats.db-wal` and `chats.db-shm`, and start both.
 
@@ -64,4 +67,5 @@ python3 server.py /some/folder/config.json
 ## The picture
 
 Each colour has one meaning. Orange: a card works. Blue-green: a model is ready. Grey: asleep or free. Violet with lines: somebody else has the cards.
-The page shows a value with its time if the card is not measured now, and no value if the API gives none. It asks for the state every 2 to 5 seconds, and the server asks the API every 2 seconds at most.
+The page shows a value with its time if the card is not measured now, and no value if the API gives none. An open page asks for the state every 2 seconds, and the server asks the API every 2 seconds at most, for all pages together.
+A hidden page does not ask.

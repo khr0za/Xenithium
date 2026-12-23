@@ -121,6 +121,7 @@ function update(changed) {
   if (chat.busy) follow(chat.id);
   showSettings();
   showChats().catch(() => {});
+  poll();
 }
 
 // ---- the conversation
@@ -682,10 +683,14 @@ function showSettings() {
 let timer, last = '', pressed = false;  // A new list under a pressed finger would lose the click.
 for (const [event, now] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) addEventListener(event, () => { pressed = now; });
 
+/** Reads the state each 2 seconds, as soon as the server can have a new one. */
 async function poll() {
   clearTimeout(timer);
+  let wait = 3;
   try {
-    const next = await call('state'), now = JSON.stringify(next);
+    const { age, answered, ...next } = await call('state'), now = JSON.stringify(next);
+    if (next.ok) wait = Math.max(.3, 2.1 - age);
+    next.answered = answered;
     if (!next.ok) say(next.message);
     else if (!state.ok || $('notice').textContent.startsWith('The site does not answer')) say('');
     const first = !last;
@@ -700,8 +705,8 @@ async function poll() {
   } catch (e) {
     say(e.message, true);
   }
-  const quick = !$('models').hidden || state.machine?.running || state.models.some(m => m.state === 'loading' || m.state === 'stopping');
-  timer = setTimeout(poll, quick ? 2000 : 5000);
+  clearTimeout(timer);  // A second call can run at the same moment.
+  if (!document.hidden) timer = setTimeout(poll, wait * 1000);
 }
 
 async function route() {
