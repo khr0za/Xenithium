@@ -44,7 +44,10 @@ class Catalog:
             for name in (s["root"], *s.get("aliases", [])):
                 self.names.setdefault(name.lower(), []).append(i)
                 if s["variant"]:
-                    self.names[f"{name}:{s['variant']}".lower()] = [i]
+                    self.names.setdefault(f"{name}:{s['variant']}".lower(), []).append(i)
+        for name, ids in self.names.items():  # For example an abliterated version must never answer for the original.
+            if len({self.specs[i]["root"] for i in ids}) > 1:
+                raise ValueError(f"the name {name!r} in models.json means more than one model: {ids}")
         with open(os.path.join(HERE, "options.json")) as f:
             self.options = json.load(f)
 
@@ -103,8 +106,9 @@ class Catalog:
         """The fixed part of a model's entry in GET /v1/models."""
         s = self.specs[i]
         return {"id": i, "object": "model", "created": 0, "owned_by": "local", "root": s["root"], "name": s.get("name", s["root"]),
-                "variant": s["variant"], "default": s["default"], "kv_store": bool(s.get("kv_store")), "aliases": s.get("aliases", []),
+                "variant": s["variant"], "default": s["default"], "kv_store": bool(s.get("kv_store")), "saved_chats": bool(s.get("kv_store")), "aliases": s.get("aliases", []),
                 "weight_quant": s.get("weight_quant"), "kv_format": s.get("kv_format"), "context_max": s["context_max"], "context_note": s.get("context_note"),
                 "cards_needed": 2 * s["slots"], "slots_needed": s["slots"], "images": s.get("images", False),
+                "tools": s.get("tools", False), "abliterated": s.get("abliterated", False),
                 "kld": s.get("kld"), "speed": s.get("speed"), "kv_limit_tokens": s.get("kv_limit_tokens"), "long_chats": s.get("long_chats"),
                 "available": "unavailable" not in s, "unavailable_reason": s.get("unavailable"), "loads_on_request": s["slots"] != 4}

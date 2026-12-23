@@ -1,9 +1,12 @@
 """Mock-server tests of the slot manager: python3 -m unittest -v test_slot_manager"""
 import fcntl
+import glob
+import hashlib
 import http.client
 import ipaddress
 import json
 import os
+import pathlib
 import shutil
 import socket
 import subprocess
@@ -51,10 +54,10 @@ class SlotManagerTest(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def call(self, method, path, body=None, key=KEY):
+    def call(self, method, path, body=None, key=KEY, **headers):
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
         conn.request(method, path, json.dumps(body) if body is not None else None,
-                     {"Authorization": f"Bearer {key}"} if key else {})
+                     {**({"Authorization": f"Bearer {key}"} if key else {}), **{k.replace("_", "-"): v for k, v in headers.items()}})
         resp = conn.getresponse()
         data = json.loads(resp.read())
         conn.close()
@@ -173,6 +176,26 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual(sorted(self.slots()), ["a", "b", "c", "d"])
         keep[0].join()
         self.assertEqual(keep[1][0][0], 200)
+
+    @unittest.skipUnless(os.path.exists("/dev/dri/renderD128") and shutil.which("bwrap"), "needs bwrap and a render node")
+    def test_sets_the_power_limit_before_a_load(self):
+        self.m.nodes = [("/dev/dri/renderD128", 0)] * 8
+        self.m.config["card_watt_limit"] = 150
+        files = [os.path.join(self.tmp, f"cap{c}") for c in range(8)]
+        for f in files:
+            pathlib.Path(f).write_text("175000000\n")
+        self.m.limit_file = lambda card: files[card]
+
+        def write(path, microwatts):
+            if path == files[1]:
+                raise subprocess.CalledProcessError(1, "sudo")
+            pathlib.Path(path).write_text(str(microwatts))
+        self.m.write_limit = write
+        self.assertEqual(self.chat("a")[0], 200)  # The load goes on.
+        self.assertEqual([int(pathlib.Path(f).read_text()) // 10**6 for f in files[:3]], [150, 175, 175])
+        warnings = [c["warning"] for c in self.call("GET", "/manager/state")[1]["cards"]]
+        self.assertEqual((warnings[0], warnings[2]), (None, None))
+        self.assertIn("175 W, not 150 W", warnings[1])
 
     def test_big_model_loads_only_on_request_and_drains(self):
         self.assertEqual(self.chat("big")[1]["error"]["type"], "model_not_loaded")
@@ -381,9 +404,72 @@ class SlotManagerTest(unittest.TestCase):
         self.chat("a", session_id="chat-1", text="secret words")
         self.until(lambda: any(x.startswith("request ") for x in lines))
         line = next(x for x in lines if x.startswith("request "))
-        for part in ("model=a", "session=chat-1", "slot=0", "ttft_ms=", "cached=0", "answer_tok_s=", "end=ok"):
+        for part in ("model=a", "session=" + hashlib.sha256(b"chat-1").hexdigest()[:12], "slot=0", "streams=1", "ttft_ms=", "cached=0", "answer_tok_s=", "end=ok"):
             self.assertIn(part, line)
         self.assertNotIn("secret", "".join(lines))
+        self.assertNotIn("chat-1", "".join(lines))
+
+    def last_request(self, lines, n):
+        self.until(lambda: len([x for x in lines if x.startswith("request ")]) >= n)
+        return [x for x in lines if x.startswith("request ")][n - 1]
+
+    def test_log_line_for_each_refusal_and_engine_error(self):
+        lines = []
+        self.m.log = lines.append
+        text = "secret words"
+        chat = lambda body, key=KEY, path="/v1/chat/completions": self.call("POST", path, body, key)[0]
+        ask = lambda **more: {"model": "a", "messages": [{"role": "user", "content": text}], **more}
+        for i, (status, end, got) in enumerate((
+                (400, "unknown_model", lambda: chat(ask(model="no such\nmodel " + KEY + "z" * 99))),
+                (400, "invalid_request_error", lambda: chat([text])),
+                (400, "invalid_request_error", lambda: chat(ask(session_id="secret words"))),
+                (401, "authentication_error", lambda: chat(ask(), key="wrong")),
+                (404, "not_found", lambda: chat(ask(), path="/v1/nothing")),
+                (409, "model_not_loaded", lambda: chat(ask(model="big"))),
+                (503, "model_not_available", lambda: chat(ask(model="soon"))))):
+            self.assertEqual(got(), status)
+            line = self.last_request(lines, i + 1)
+            for part in (f"status={status}", f"end={end}", "total_ms=", "id="):
+                self.assertIn(part, line)
+        self.assertIn(" model=nosuchmodel" + "z" * 69 + " ", self.last_request(lines, 1))
+        # An error of the engine: only its type.
+        self.assertEqual(chat(ask(mock_error="refuse")), 400)
+        self.assertIn("err=BadRequestError", self.last_request(lines, 8))
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps(ask(mock_error="stop", stream=True, stream_options={"include_usage": True})), {"Authorization": f"Bearer {KEY}"})
+        self.assertIn(b'"InternalServerError"', conn.getresponse().read())
+        conn.close()
+        line = self.last_request(lines, 9)
+        self.assertIn("err=InternalServerError", line)
+        self.assertIn("end=engine_error", line)
+        self.assertEqual(len([x for x in lines if x.startswith("request ")]), 9)
+        for secret in ("secret", "words", KEY):
+            self.assertNotIn(secret, "".join(lines))
+
+    def test_log_shows_a_stored_chat_that_is_not_found(self):
+        lines = []
+        self.m.log = lines.append
+        text = "x" * 12_000
+        for _ in range(2):
+            self.assertEqual(self.chat("two", session_id="chat-1", text=text)[0], 200)
+        self.assertNotIn("store_miss", self.last_request(lines, 1) + self.last_request(lines, 2))
+        stored = glob.glob(os.path.join(self.tmp, "store", "**", "chat-1.json"), recursive=True)
+        os.remove(stored[0])
+        self.chat("two", session_id="chat-1", text=text)
+        self.assertIn("store_miss=1", self.last_request(lines, 3))
+
+    def test_keeps_the_last_engine_logs_without_the_quoted_answers(self):
+        logs = pathlib.Path(self.m.logs)
+        for i in range(12):
+            (logs / "replica_0.log").write_text(f"server: load {i}\nTOOL_PARSE_MISS id=1 raw_bytes=9 tail=\"secret words\"\nserver: end\n")
+            os.utime(logs / "replica_0.log", (1_800_000_000 + i, 1_800_000_000 + i))
+            self.assertTrue(self.m.keep_engine_log(0))
+        self.chat("a")
+        kept = sorted(logs.glob("replica_0*.log"))
+        self.assertEqual(len(kept), 10)
+        self.assertIn("load 11", kept[-2].read_text() + kept[-1].read_text())
+        self.assertNotIn("secret", "".join(p.read_text() for p in kept))
+        self.assertIn("server: end", kept[0].read_text())
 
     def test_real_models_file(self):
         """Each option has what the site needs, and each variant starts with its own flags."""
@@ -571,6 +657,229 @@ class SlotManagerTest(unittest.TestCase):
         self.call("POST", "/manager/unload", {"model": "c"})
         self.until(lambda: self.slots() == ["external"] * 4)
         self.assertEqual(self.call("POST", "/manager/load", {"model": "a"})[1]["error"]["type"], "gpus_locked")
+
+    def boot_with_one_slot(self):
+        """Another program holds slot 1, and slots 2 and 3 are reserved. Return the lock files, the log and a function that says if api_waits.sh gives 0."""
+        self.tearDown()
+        tmp = tempfile.mkdtemp()
+        paths = [os.path.join(tmp, f"slot{s}.lock") for s in range(4)]
+        self.boot(tmp=tmp, config_extra={"slot_locks": [[p] for p in paths]}, MOCK_LOAD_S="1")
+        lines = []
+        self.m.log = lines.append
+        self.other = subprocess.Popen(["flock", "--no-fork", "-w", "5", paths[1], "sleep", "60"])
+        self.addCleanup(self.other.wait)
+        self.addCleanup(self.other.kill)
+        self.until(lambda: self.slots()[1] == "external")
+        self.assertEqual(self.call("POST", "/manager/reserve", {"slots": [2, 3], "note": "x"})[0], 200)
+        shutil.copy(os.path.join(HERE, "api_waits.sh"), tmp)
+        pathlib.Path(tmp, "api.key").write_text(KEY)
+        env = {**os.environ, "API": "http://%s:%s" % self.server.server_address}
+        return paths, lines, lambda: subprocess.run([tmp + "/api_waits.sh"], env=env, capture_output=True).returncode == 0
+
+    def test_idle_model_makes_room_when_the_other_slots_are_held(self):
+        paths, lines, waits = self.boot_with_one_slot()
+        self.assertEqual(self.chat("a")[0], 200)
+        t, out = self.hold("b", 0)
+        said, free = [], []
+        while t.is_alive():
+            said.append(waits())
+            free.append(subprocess.run(["flock", "-n", paths[0], "true"]).returncode)
+        self.assertEqual((out[0][0], self.slots()[0]), (200, "b"))
+        self.assertGreater(len(said), 5)
+        self.assertEqual((set(said), set(free)), ({False}, {1}))  # No other program must stop, and none can take the slot between the two.
+        self.assertIn("stopping a on slots [0]: exchange for b, slots: 0 ready, 1 external, 2 reserved, 3 reserved", lines)
+        # A client that names a slot gets that slot or an error, and a load call without "confirm" changes nothing.
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "a", "slot": 1})[1]["error"]["type"], "slots_busy")
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "a"})[1]["error"]["type"], "confirm_needed")
+        self.assertEqual(self.slots()[0], "b")
+        # A chat that comes while the last model leaves.
+        self.call("POST", "/manager/unload", {"model": "b", "wait": False})
+        self.assertEqual(self.chat("c")[0], 200)
+
+    def test_busy_model_stays_and_the_other_program_is_asked(self):
+        paths, lines, waits = self.boot_with_one_slot()
+        self.chat("a")
+        t, out = self.hold("a", 3)
+        self.until(lambda: self.m.demand("a"))
+        t2, out2 = self.hold("b", 0)
+        self.until(waits, 2)
+        self.assertEqual(self.slots()[0], "a")
+        self.other.kill()  # The other program gives slot 1 back.
+        t2.join()
+        self.assertEqual((out2[0][0], self.slots()[:2], t.is_alive()), (200, ["a", "b"], True))
+        t.join()
+        self.assertEqual(out[0][0], 200)
+        self.assertFalse([x for x in lines if "exchange" in x])
+
+    def test_requests_during_an_exchange_are_not_lost(self):
+        self.boot_with_one_slot()
+        self.chat("a", session_id="s1")
+        stop = self.m.finish_stop
+        self.m.finish_stop = lambda r: (time.sleep(0.5), stop(r))
+        held = [self.hold("b", 0.5)]
+        while not self.m.claims:
+            time.sleep(0.01)
+        self.assertEqual((self.m.claims, self.slots()[0]), ({0: "b"}, "a"))
+        held += [self.hold("a", 0.2, session_id="s1"), self.hold("b", 0.5), self.hold("a", 0.2)]
+        for t, out in held:
+            t.join()
+            self.assertEqual(out[0][0], 200)
+        self.assertEqual((self.slots()[0], self.m.claims, self.m.kept), ("a", {}, {}))
+
+    def test_agent_takes_a_free_slot_but_not_the_slot_of_a_chat(self):
+        """Rules 1, 2 and 5: an agent waits, no test must stop for it, and it gets a clear error at its limit."""
+        paths, lines, waits = self.boot_with_one_slot()
+        self.assertEqual(self.chat("a", priority="agent")[0], 200)  # Slot 0 is free.
+        self.assertEqual(self.chat("b", priority="agent")[0], 200)  # Only an agent used a, so b can have the slot.
+        self.assertEqual(self.chat("b")[0], 200)
+        self.assertEqual((self.model("b")["load_state"], self.model("a")["load_state"], self.model("soon")["load_state"]), ("loaded", "waits", "unavailable"))
+        self.m.agent_rules["wait_minutes"] = 1.5 / 60
+        t, out = self.hold("a", 0, priority="agent")
+        self.until(lambda: self.m.waiting("a"))
+        time.sleep(0.3)
+        self.assertFalse(waits())
+        self.assertEqual([q["priority"] for q in self.call("GET", "/manager/state")[1]["queue"]], ["agent"])
+        self.assertEqual(self.chat("b", priority="agent")[0], 200)  # It can use the model that is there.
+        t.join()
+        error = out[0][1]["error"]
+        self.assertEqual((out[0][0], error["type"], error["code"], error["retry_after"], self.slots()[0]), (503, "try_again", 503, 60, "b"))
+        self.assertIn("priority=agent", [x for x in lines if "end=try_again" in x][0])  # Rule 6
+        self.m.agent_rules["chat_minutes"] = 0
+        self.assertEqual((self.model("a")["load_state"], self.chat("a", priority="agent")[0], self.slots()[0]), ("free_to_load", 200, "a"))
+        # A model that a person loaded, without a chat until now.
+        self.m.agent_rules["chat_minutes"] = 15
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "c", "confirm": True})[0], 200)
+        self.assertEqual(self.chat("a", priority="agent")[0], 503)
+
+    def test_chats_go_first_and_agents_leave_streams_free(self):
+        self.m.agent_rules.update(streams=2, kv_share=0.75)
+        done = []
+        def ask(name, **more):
+            t = threading.Thread(target=lambda: done.append((name, self.chat("a", 0.6, **more)[0])))
+            t.start()
+            self.addCleanup(t.join)
+        self.chat("a")
+        for i in range(4):
+            ask(f"agent{i}", priority="agent")
+        self.until(lambda: self.m.demand("a") == 4)
+        time.sleep(0.2)
+        self.assertEqual((self.m.replicas[0].agents, len(self.m.waiting("a"))), (2, 2))
+        ask("chat")
+        self.until(lambda: self.m.replicas[0].inflight == 3, 1)  # The chat does not wait behind the agents.
+        self.until(lambda: len(done) == 5)
+        self.assertEqual({s for _, s in done}, {200})
+        self.assertEqual(self.slots().count("a"), 1)  # Agents get no second copy.
+        with self.m.lock:  # In the queue, a chat is before an agent that came first.
+            line = [self.m.join("a", None, u, 1, agent) for u, agent in (("x", True), ("y", False), ("z", True))]
+            self.assertEqual([t.user for t in self.m.waiting("a")], ["y", "x", "z"])
+        for t in line:
+            self.m.leave(t)
+
+    def test_agent_requests_leave_kv_memory_for_chats(self):
+        r = slot_manager.Replica("a", (0,), 1, {})
+        r.kv, r.inflight, r.agents, r.tokens, r.agent_tokens = {"pool_tokens": 1000}, 1, 1, 500, 500
+        self.assertEqual([self.m.fits(r, n, agent) for n, agent in ((250, True), (251, True), (500, False), (501, False))], [True, False, True, False])
+
+    def test_chat_takes_the_cards_of_agents(self):
+        """Rule 4, streamed and not: the agents get some time, then a clear error."""
+        paths, lines, waits = self.boot_with_one_slot()
+        self.m.agent_rules["end_s"] = 1
+        self.assertEqual(self.chat("a", priority="agent")[0], 200)
+        t, out = self.hold("a", 0.8, priority="agent")  # It ends in time.
+        t2, out2 = self.hold("a", 20, priority="agent")
+        t3, out3 = self.hold("a", 20, priority="agent", stream=True)
+        self.until(lambda: self.m.replicas[0].agents == 3)
+        began = time.time()
+        t4, out4 = self.hold("b", 0)
+        self.until(lambda: self.m.claims)
+        said = waits()
+        late = self.hold("a", 0, priority="agent")  # No new agent request there.
+        t4.join()
+        self.assertEqual((out4[0][0], self.slots()[0], said), (200, "b", False))
+        self.assertLess(time.time() - began, 6)
+        for x in (t, t2, t3):
+            x.join()
+        self.assertEqual(out[0][0], 200)
+        for o in (out2, out3):
+            self.assertEqual((o[0][0], o[0][1]["error"]["type"], o[0][1]["error"]["retry_after"]), (503, "try_again", 30))
+        self.assertEqual(len([x for x in lines if "end=try_again" in x]), 2)
+        self.assertEqual(self.m.waiting("a")[0].agent, True)
+        self.m.agent_rules["wait_minutes"] = 0
+        late[0].join()
+        self.assertEqual(late[1][0][0], 503)
+
+    def test_stream_of_an_agent_ends_with_a_clear_error(self):
+        self.boot_with_one_slot()
+        self.m.agent_rules["end_s"] = 0
+        for r in self.m.specs.values():
+            r["env"]["MOCK_TOK_S"] = "3"
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"model": "a", "stream": True, "messages": [{"role": "user", "content": "x"}]}),
+                     {"Authorization": f"Bearer {KEY}", "X-Priority": "agent"})
+        resp = conn.getresponse()
+        while b'"content"' not in resp.readline():
+            pass
+        t, out = self.hold("b", 0, max_tokens=1)
+        rest = resp.read().decode()  # The end is a complete HTTP answer.
+        error = json.loads(rest.strip().rsplit("data: ", 1)[1])["error"]
+        self.assertEqual((resp.status, error["type"], error["code"], error["retry_after"]), (200, "try_again", 503, 30))
+        t.join()
+        self.assertEqual(out[0][0], 200)
+
+    def test_class_and_images_of_a_request(self):
+        for more, want in (({}, "chat"), ({"priority": "chat"}, "chat"), ({"priority": "agent"}, "agent")):
+            status, data = self.chat("a", **more)
+            self.assertEqual((status, data["request"]["session_class"], "priority" in data["request"]), (200, want, False))
+        for bad in ("high", ["agent"], 1):
+            self.assertEqual(self.chat("a", priority=bad)[0], 400)
+        body = {"model": "a", "priority": "chat", "session_id": "core4:3c7ae27c-2218", "messages": []}
+        status, data = self.call("POST", "/v1/chat/completions", body, X_Priority="agent")  # An agent if one of the two says so.
+        self.assertEqual((status, data["mock"]["request"]["session_class"], data["mock"]["request"]["session_id"]), (200, "agent", "core4:3c7ae27c-2218"))
+        image = [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+        status, data = self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})
+        self.assertEqual((status, data["error"]["type"]), (400, "images_not_supported"))
+        self.m.specs["a"]["images"] = True
+        image[0]["content"][1]["image_url"]["url"] += "A" * 3_000_000
+        self.m.specs["a"]["env"]["MOCK_KV_TOKENS"] = "20000"
+        planned, join = [], self.m.join
+        self.m.join = lambda model, session, user, tokens, agent: (planned.append(tokens), join(model, session, user, tokens, agent))[1]
+        self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})  # The mock counts the data as text and refuses it.
+        self.assertLess(planned[0], 10_000)  # The data of an image is not text.
+        self.m.join = join
+        self.m.agent_rules["wait_minutes"] = 0
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"model": "b", "priority": "agent", "messages": []}), {"Authorization": f"Bearer {KEY}"})
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, resp.getheader("Retry-After")), (503, "60"))
+        conn.close()
+
+    def test_load_and_unload_calls_of_an_agent(self):
+        paths, lines, waits = self.boot_with_one_slot()
+        load = lambda m, **more: self.call("POST", "/manager/load", {"model": m, **more}, X_Priority="agent")
+        self.assertEqual(load("a")[0], 200)
+        self.assertEqual(load("b")[1]["error"]["type"], "confirm_needed")
+        self.assertEqual((load("b", confirm=True)[0], self.slots()[0]), (200, "b"))  # No person used a.
+        self.assertEqual(self.chat("b")[0], 200)
+        for status, data in (load("a", confirm=True), self.call("POST", "/manager/unload", {"model": "b", "confirm": True}, X_Priority="agent")):
+            self.assertEqual((status, data["error"]["type"]), (503, "try_again"))
+        self.assertEqual(self.slots()[0], "b")
+        # A load that waits stops a test only if a person asked for it.
+        self.call("POST", "/manager/unload", {"model": "b"})
+        with open(self.m.gpu_lock_path, "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertEqual(load("a", wait_for_cards=True)[1]["result"], "waiting")
+            self.assertFalse(waits())
+            self.assertEqual(self.call("POST", "/manager/load", {"model": "a", "wait_for_cards": True})[1]["result"], "waiting")
+            self.assertTrue(waits())
+        self.until(lambda: self.model("a")["state"] == "ready")
+
+    def test_names_of_two_models_stay_apart(self):
+        spec = lambda **k: {**SMALL, "variants": {"w8": {}}, **k}
+        c = catalog.Catalog({"models": {"q": spec(aliases=["q-1"]), "q-abliterated": spec(abliterated=True)}})
+        self.assertEqual([c.find(n) for n in ("q", "Q-1", "q:w8", "q-abliterated", "q-ab")], [["q:w8"], ["q:w8"], ["q:w8"], ["q-abliterated:w8"], []])
+        self.assertEqual([c.entry(i)["abliterated"] for i in c.specs], [False, True])
+        with self.assertRaises(ValueError):
+            catalog.Catalog({"models": {"q": spec(), "q-abliterated": spec(aliases=["Q"])}})
 
     def test_shared_slots_are_the_last_choice(self):
         self.tearDown()
