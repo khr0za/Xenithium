@@ -212,7 +212,7 @@ void dense_ref_i8(const float *x, const int8_t *codes, const float *scale, int m
 // (128-k group g, tile t), [g][t][32-k group of g (4)][lane (16)], then the k % 128 tail as [t][32-k group][lane]. So one
 // 128-byte load holds a code block's scales. 1 + 2 / 32 bytes per weight. n % 16 == 0, k % 32 == 0.
 inline constexpr int kI8G32 = 32;
-size_t i8g32_scales(int n, int k);  // n * (k / 32) bf16 values
+inline size_t i8g32_scales(int n, int k) { return static_cast<size_t>(n) * (k / kI8G32); }  // bf16 values
 size_t dense_elem(int n, int k, int row, int col);  // the packed position of element (row, col), bf16 and int8 tiles
 size_t i8g32_scale_elem(int n, int k, int row, int group);  // the packed position of scale (row, k / 32 = group)
 // w bf16 bits [n][k] -> codes [n][k] and scale bf16 bits [n][k / 32]: scale = bf16(amax / 127), code = rne(w / scale)

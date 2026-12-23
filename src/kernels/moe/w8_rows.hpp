@@ -49,13 +49,14 @@ inline void by_tier_to(int c, Body &&body) SYCL_ESIMD_FUNCTION {
 
 // A block of a routed slot of c rows in a decode launch whose blocks hold at most RC rows: body<rows, STREAM>. A
 // single-use slot (one block) streams its weights past L2 on its row tier. A slot of more rows reads them through L2 and
-// runs every block on 8 rows, its short tail too: one more body in the launch, not four.
+// runs every block on 8 rows, its short tail too: one more body in the launch, not four. stream false (stream_slots):
+// every slot of a launch of more than one row runs like the second kind.
 template <int RC, typename Body>
-inline void by_slot_tier(int c, Body &&body) SYCL_ESIMD_FUNCTION {
+inline void by_slot_tier(bool stream, int c, Body &&body) SYCL_ESIMD_FUNCTION {
   if constexpr (RC == 1) {
     body.template operator()<1, true>();
   } else {
-    if (!single_use(c)) body.template operator()<kR, false>();
+    if (!stream || !single_use(c)) body.template operator()<kR, false>();
     else if (c <= 1) body.template operator()<1, true>();
     else if (c <= 2) body.template operator()<2, true>();
     else if (c <= 4) body.template operator()<4, true>();

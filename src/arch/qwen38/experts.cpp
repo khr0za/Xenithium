@@ -11,6 +11,7 @@
 #include <vector>
 #include <stdexcept>
 
+#include "xenithium/kernels/moe/tp_blob.hpp"
 #include "xenithium/kernels/pack.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -42,8 +43,12 @@ double expert_read_bytes_per_layer(const Config &c) {
   return static_cast<double>(c.experts) * each;
 }
 
-bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards, bool int8) {
-  return !(moe_tp && cards == 2 && native_blob_dir(model_dir, int8));
+bool prepacked_experts_fit(const Config &c, bool moe_tp, const util::CardSpans &spans) {
+  return moe_tp && spans.cards == kPrepackedCards && spans == k::moe_even_spans(c.moe_inter, kPrepackedCards);
+}
+
+bool reads_experts_ahead(const std::string &model_dir, const Config &c, bool moe_tp, const util::CardSpans &spans) {
+  return !(prepacked_experts_fit(c, moe_tp, spans) && native_blob_dir(model_dir, c.int8_experts()));
 }
 
 std::string native_expert_file(int layer, bool int8) {
@@ -89,13 +94,12 @@ void check_expert_fp8(const k::Fp8ExpertLayout &lay, const std::vector<const mod
   }
 }
 
-void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, int card,
-                     uint8_t *out) {
+void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, uint8_t *out) {
   const auto t = expert_tensors_fp8(ck, prefix, expert);
   check_expert_fp8(lay, t);
   std::array<const uint8_t *, 6> bytes{};
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = buf.data(*t[i]);
-  k::fp8_pack_expert(lay, fp8_expert_src(bytes), card, out);
+  k::fp8_pack_expert(lay, fp8_expert_src(bytes), out);
 }
 
 k::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes) {
@@ -122,13 +126,13 @@ void check_expert_i8(const k::I8ExpertLayout &lay, const std::vector<const model
   }
 }
 
-void pack_expert_i8(const k::I8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, int card,
+void pack_expert_i8(const k::I8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert,
                     uint8_t *out) {
   const auto t = expert_tensors_i8(ck, prefix, expert);
   check_expert_i8(lay, t);
   std::array<const uint8_t *, 6> bytes{};
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = buf.data(*t[i]);
-  k::i8_pack_expert(lay, i8_expert_src(bytes), card, out);
+  k::i8_pack_expert(lay, i8_expert_src(bytes), out);
 }
 
 k::I8ExpertSrc i8_expert_src(std::span<const uint8_t *const, 6> bytes) {

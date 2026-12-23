@@ -20,6 +20,10 @@ enum class Source : uint8_t {
 
 struct CardMemory {
   std::string pci{};          // "0000:0a:00.0"; empty for a table figure
+  // The card table's key of the card this one runs as ("b70"; util::kCards): the card it is emulated as, else the card
+  // it is. Empty for a card outside the table. What a choice that must not move with the memory other processes hold
+  // goes by (a split that changes the output's last bits).
+  std::string kind{};
   double free_gib = 0;        // what a load may take now (an emulated card's share of it)
   double idle_free_gib = 0;   // what an idle card of this kind has free (the card table; the emulated card's)
   Source source = Source::card_table;
@@ -46,7 +50,7 @@ enum class CardFigures : uint8_t { measured, idle };
 struct ReadOptions {
   int cards = 2;       // the setup's card count (TP1 / TP2 / TP4)
   int first_card = 0;  // TP1: the card it runs on (--card)
-  std::string_view emu_card{};  // XEN_EMU_CARD's value: the memory an emulated card has
+  std::string_view emu_card{};  // XEN_EMU_CARD's value: the memory each card has as the card it is emulated as
   CardFigures figures = CardFigures::measured;
 };
 

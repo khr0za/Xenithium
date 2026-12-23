@@ -183,8 +183,7 @@ struct Reply {
   }
 };
 
-Reply fetch(int port, std::string method, std::string target, std::string body = {}) {
-  std::vector<std::pair<std::string, std::string>> headers;
+Reply fetch(int port, std::string method, std::string target, std::string body = {}, std::vector<std::pair<std::string, std::string>> headers = {}) {
   if (method != "GET") headers.emplace_back("X-Xenithium-Console", "1");
   UpstreamCall call;
   Reply r;
@@ -230,6 +229,12 @@ void test_routes(const fs::path &dir) {
          "routes: the console made its admin token at start (32 random bytes) and uses it");
   expect(json::dump(empty.body).find(made_token.token) == std::string::npos, "routes: the admin token is not in the answer");
   expect(fetch(port, "PUT", "/api/keys/require", R"({"require":true})").error_code() == "no_keys", "routes: requiring keys without one on: 409 no_keys");
+  // A reverse proxy on this machine relays every client from loopback: with no sign-in token decided, the console
+  // refuses what it relays instead of giving it the operator's rights.
+  const Reply relayed = fetch(port, "POST", "/api/keys", R"({"name":"from-proxy"})", {{"X-Forwarded-For", "192.0.2.7"}});
+  const Reply relayed_page = fetch(port, "GET", "/", {}, {{"Via", "1.1 proxy"}});
+  expect(relayed.status == 403 && relayed.error_code() == "relayed" && relayed_page.status == 403 && !key_named(fetch(port, "GET", "/api/keys").body, "from-proxy"),
+         "routes: a relayed request to a console without a sign-in token gets 403 relayed, page and API alike");
 
   const Reply added = fetch(port, "POST", "/api/keys", std::string(R"({"name":" agent-runner ","key":")") + kKeyA + "\"}");
   const json::Value *a = key_named(added.body, "agent-runner");
@@ -278,13 +283,45 @@ void test_routes(const fs::path &dir) {
   expect(fetch(port, "POST", "/api/keys/admin/regenerate", "{}").status == 403 &&
              string_at(*fetch(port, "GET", "/api/keys").body.get_object("admin"), "source") == "environment" && admin_token(c.store) == "Env-Admin-Token-0123456789",
          "routes: XEN_ADMIN_TOKEN in the environment wins and is not regenerated here");
+  expect(!admin_token_refusal(), "routes: a strong XEN_ADMIN_TOKEN starts the console");
+  setenv("XEN_ADMIN_TOKEN", "admin", 1);
+  const std::optional<std::string> weak = admin_token_refusal();
+  expect(weak && weak->find("16") != std::string::npos && weak->find("admin\"") == std::string::npos,
+         "routes: a weak XEN_ADMIN_TOKEN stops the console's start, saying why without the token");
   unsetenv("XEN_ADMIN_TOKEN");
+  expect(!admin_token_refusal(), "routes: none in the environment: the console makes its own");
 
   std::ofstream(keys_path) << "{ not json";
   const Reply broken = fetch(port, "GET", "/api/keys");
   expect(broken.status == 200 && bool_at(broken.body, "can_change") == false && string_at(broken.body, "cannot_change_reason"), "routes: a keys file that does not read: changes off, with why");
   expect(fetch(port, "POST", "/api/keys", R"({"name":"x"})").error_code() == "broken_file" && read_all(keys_path) == "{ not json",
          "routes: a broken keys file is not overwritten");
+  http.stop();
+}
+
+// Keys required on a console that anyone on the network opens without signing in would not hold: its chat and engine
+// proxy speak to the server with the admin token. Requiring them there is refused, naming the fix.
+void test_require_needs_sign_in(const fs::path &dir) {
+  ConsoleOptions o;
+  o.paths = {.root = (dir / "root").string(),
+             .models_dir = (dir / "models").string(),
+             .model_envs_dir = (dir / "envs").string(),
+             .state_dir = (dir / "root/build/launch").string(),
+             .console_dir = (dir / "envs/console").string()};
+  o.bind = Bind{.host = "0.0.0.0", .port = 0, .loopback = false};
+  o.environment = AccessEnvironment{.auth = "off"};
+  fs::create_directories(o.paths.state_dir);
+  fs::create_directories(o.paths.models_dir);
+  Console c(std::move(o));
+  HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); });
+  const int port = free_port();
+  http.start("127.0.0.1", port);
+  const Reply added = fetch(port, "POST", "/api/keys", std::string(R"({"name":"agent-runner","key":")") + kKeyA + "\"}");
+  const Reply required = fetch(port, "PUT", "/api/keys/require", R"({"require":true})");
+  expect(added.status == 200 && required.status == 409 && required.error_code() == "sign_in_needed" &&
+             json::dump(required.body).find("XEN_CONSOLE_TOKEN") != std::string::npos,
+         "routes: keys cannot be required while the console is open to the network without sign-in (" + std::to_string(required.status) + " " +
+             required.error_code() + ")");
   http.stop();
 }
 
@@ -301,6 +338,7 @@ int main() {
   test_empty_file_before_first_key(dir / "empty");
   test_hand_written_file(dir / "written");
   test_routes(dir / "routes");
+  test_require_needs_sign_in(dir / "open");
 
   std::error_code ec;
   fs::remove_all(dir, ec);

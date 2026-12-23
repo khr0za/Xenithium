@@ -60,9 +60,40 @@ std::string more_fields(const Plan &p) {
   if (const std::optional<ExpertDemand> &e = p.demand.experts) {  // what a front end needs to price moving experts
     o.set("hot_fit", json::Value::integer(p.hot_fit));
     o.set("hot_asked", e->pinned_hot ? json::Value::integer(*e->pinned_hot) : json::Value());
-    o.set("expert_card_bytes", json::Value::real(e->card_bytes_each));
+    o.set("expert_card_bytes", json::Value::real(p.expert_card_bytes()));  // the tightest card's
     o.set("expert_host_bytes", json::Value::real(e->host_bytes_each));
+    // each card's own figures, in the server's card order: the scalars above and hot_gib / vram_used_gib are
+    // tight_card's, and the cards differ once their shares of an expert do (tp_split_effective)
+    o.set("tight_card", json::Value::integer(p.tight_card));
+    o.set("hot_bound_card", json::Value::integer(p.hot_bound_card));
+    json::Value per_card = json::Value::array();
+    for (int card = 0; card < static_cast<int>(e->card_bytes_each.size()); ++card) {
+      json::Value x = json::Value::object();
+      x.set("expert_bytes", json::Value::real(e->card_bytes(card)));
+      x.set("hot_gib", gib_value(p.hot_gib_on(card)));
+      x.set("set_aside_gib", gib_value(p.set_aside_gib_on(card)));
+      x.set("vram_used_gib", gib_value(p.vram_used_gib_on(card)));
+      per_card.push(std::move(x));
+    }
+    o.set("per_card", std::move(per_card));
+  } else if (!p.demand.card_each.empty()) {
+    // a load whose cards hold their own parts (a weight split unevenly between them, tp_split_effective): each
+    // card's figures in the server's card order; weights_gib, state_gib, scratch_gib and vram_used_gib above are
+    // tight_card's
+    o.set("tight_card", json::Value::integer(p.tight_card));
+    json::Value per_card = json::Value::array();
+    for (int card = 0; card < static_cast<int>(p.demand.card_each.size()); ++card) {
+      json::Value x = json::Value::object();
+      x.set("weights_gib", gib_value(p.card_demand(card).weights_gib));
+      x.set("state_gib", gib_value(p.card_demand(card).state_gib));
+      x.set("scratch_gib", gib_value(p.runtime_gib_on(card)));
+      x.set("vram_used_gib", gib_value(p.vram_used_gib_on(card)));
+      per_card.push(std::move(x));
+    }
+    o.set("per_card", std::move(per_card));
   }
+  o.set("tp_split", json::Value::string(p.demand.split.requested));
+  o.set("tp_split_effective", json::Value::string(p.demand.split.effective));
   json::Value findings = json::Value::array();
   for (const settings::Finding &f : p.findings) findings.push(finding_json(f));
   o.set("findings", std::move(findings));
@@ -78,6 +109,36 @@ double num(const json::Value &v, std::string_view key, double fallback = 0) {
 std::string text_of(const json::Value &v, std::string_view key) {
   const std::string *s = v.get_string(key);
   return s ? *s : std::string();
+}
+
+// One hot expert's bytes on each of `cards` cards: the plan's per_card entries when it lists exactly those cards, else
+// (a plan from before the entries) the tightest card's figure for every card.
+std::vector<double> expert_bytes_by_card(const json::Value &v, size_t cards) {
+  std::vector<double> bytes;
+  if (const json::Value *per_card = v.get_array("per_card"); per_card && per_card->arr.size() == cards)
+    for (const json::Value &card : per_card->arr) bytes.push_back(num(card, "expert_bytes"));
+  return bytes.empty() ? std::vector<double>(cards, num(v, "expert_card_bytes")) : bytes;
+}
+
+// A card index of the plan (tight_card, hot_bound_card); 0 for a plan without the key or an index past its cards.
+int card_index(const json::Value &v, std::string_view key, int cards) {
+  const int card = static_cast<int>(num(v, key));
+  return card >= 0 && card < cards ? card : 0;
+}
+
+// The cards' own parts of a plan without routed experts (per_card with one entry per card; a plan without them keeps
+// one figure for every card). The JSON holds each card's runtime figure whole (scratch_gib, the reserve in it), and a
+// plan read back holds the tightest card's in runtime_gib alone: a card's runtime part is kept as its difference from
+// that, which is what Plan::runtime_gib_on adds.
+void read_card_parts(const json::Value &v, Plan &p) {
+  const json::Value *per_card = v.get_array("per_card");
+  if (!per_card || per_card->arr.size() != static_cast<size_t>(std::max(1, p.demand.cards))) return;
+  p.tight_card = card_index(v, "tight_card", p.demand.cards);
+  for (const json::Value &card : per_card->arr)
+    p.demand.card_each.push_back({.weights_gib = num(card, "weights_gib"),
+                                  .state_gib = num(card, "state_gib"),
+                                  .runtime_gib = num(card, "scratch_gib") - p.runtime_gib,
+                                  .reserve_gib = p.demand.card.reserve_gib});
 }
 
 settings::Finding finding_of(const json::Value &v) {
@@ -123,15 +184,21 @@ bool from_json(std::string_view text, Plan &p) {
     const json::Value *asked = v.get("hot_asked");
     d.experts = ExpertDemand{.total = total,
                              .moe_layers = static_cast<int>(num(v, "moe_layers")),
-                             .card_bytes_each = num(v, "expert_card_bytes"),
+                             .card_bytes_each = expert_bytes_by_card(v, static_cast<size_t>(std::max(1, d.cards))),
                              .host_bytes_each = num(v, "expert_host_bytes"),
                              .pinned_hot = asked && asked->is_number() ? std::optional<int64_t>(static_cast<int64_t>(asked->num)) : std::nullopt};
+    p.tight_card = card_index(v, "tight_card", d.cards);
+    p.hot_bound_card = card_index(v, "hot_bound_card", d.cards);
+    if (const json::Value *per_card = v.get_array("per_card"); per_card && per_card->arr.size() == d.experts->card_bytes_each.size())
+      for (const json::Value &card : per_card->arr) p.set_aside_gib.push_back(num(card, "set_aside_gib"));
   }
+  if (const std::string asked = text_of(v, "tp_split"); !asked.empty()) d.split = {.requested = asked, .effective = text_of(v, "tp_split_effective")};
   d.host = {.embed_gib = num(v, "embed_gib"), .prefix_gib = num(v, "prefix_gib"), .process_gib = num(v, "host_other_gib"), .keep_gib = num(v, "host_keep_gib"),
             .load_peak_gib = num(v, "host_peak_gib")};
   p.card_gib = num(v, "card_gib");
   p.kv_tokens = static_cast<int64_t>(num(v, "kv_tokens")), p.kv_gib = num(v, "kv_gib");
   p.runtime_gib = num(v, "scratch_gib");
+  if (!d.experts) read_card_parts(v, p);
   p.hot_experts = static_cast<int64_t>(num(v, "hot_experts")), p.hot_gib = num(v, "hot_gib"), p.cold_gib = num(v, "cold_gib");
   p.hot_fit = static_cast<int64_t>(num(v, "hot_fit", static_cast<double>(p.hot_experts)));  // (a plan from before the field)
   p.prefix_gib = num(v, "prefix_pinned_gib", d.host.prefix_gib);
@@ -146,8 +213,10 @@ bool from_json(std::string_view text, Plan &p) {
   return true;
 }
 
-json::Value by_card_json(const Plan &p) {
-  const CardParts parts = card_parts(p);
+namespace {
+
+// One card's VRAM by part as the config endpoint lists it.
+json::Value parts_json(const CardParts &parts) {
   json::Value parts_gib = json::Value::object();
   parts_gib.set("weights", gib_value(parts.weights_gib));
   parts_gib.set("slot_state", gib_value(parts.slot_state_gib));
@@ -155,6 +224,14 @@ json::Value by_card_json(const Plan &p) {
   parts_gib.set("hot_experts", gib_value(parts.hot_experts_gib));
   parts_gib.set("kv_pool", gib_value(parts.kv_pool_gib));
   parts_gib.set("reserve", gib_value(parts.reserve_gib));
+  return parts_gib;
+}
+
+}  // namespace
+
+json::Value by_card_json(const Plan &p) {
+  // each card its own parts when the plan holds them per card; else the tightest card's for every card
+  const size_t own_parts = p.demand.experts ? p.demand.experts->card_bytes_each.size() : p.demand.card_each.size();
   json::Value cards = json::Value::array();
   const std::vector<double> usable = usable_gib_by_card(p);
   for (size_t i = 0; i < usable.size(); ++i) {
@@ -162,7 +239,7 @@ json::Value by_card_json(const Plan &p) {
     c.set("index", json::Value::integer(static_cast<int64_t>(i)));
     c.set("pci", i < p.available.cards.size() && !p.available.cards[i].pci.empty() ? json::Value::string(p.available.cards[i].pci) : json::Value());
     c.set("usable_gib", gib_value(usable[i]));
-    c.set("parts_gib", parts_gib);
+    c.set("parts_gib", parts_json(i < own_parts ? card_parts(p, static_cast<int>(i)) : card_parts(p)));
     cards.push(std::move(c));
   }
   json::Value host = json::Value::object();

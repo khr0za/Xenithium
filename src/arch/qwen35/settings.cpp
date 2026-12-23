@@ -15,6 +15,12 @@ namespace st = settings;
 
 namespace {
 
+// What the archs of this runtime without an uneven split answer XEN_TP_SPLIT with: their cards take equal parts of
+// every matrix, so only `even` runs.
+constexpr std::string_view kEvenSplitOnly =
+    "this arch splits every matrix evenly between its cards (an uneven split is built for qwen38's routed experts and the dense 27B's MLP): set "
+    "XEN_TP_SPLIT even";
+
 // The rows of a step and of a sequence's segment as this runtime runs them: XEN_STEP_ROWS 0 / unset = 32, XEN_SEG_ROWS
 // unset = 16; flint's steps and segments hold 8 rows.
 int step_rows(const st::View &v, bool fixed) {
@@ -175,6 +181,10 @@ std::vector<st::Rule> dense27_rules() {
        .why = "oneDNN's attention takes the int8 or bf16 KV, not int8-v4"},
       {.id = "page-select.prefill-numerics", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_SELECT", "XEN_PREFILL_ATTN"},
        .custom = select_prefill_off_numerics, .message = select_prefill_text},
+      // an uneven split of the MLP is two cards' (one card holds every matrix whole)
+      {.id = "tp-split.mlp-two-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_TP_SPLIT", "XEN_TP"},
+       .when = st::all_of({st::is_not("XEN_TP_SPLIT", "even"), st::is_not("XEN_TP", "2")}),
+       .why = "a split other than even is built for two cards (one card holds every matrix whole): set XEN_TP_SPLIT even, or XEN_TP 2"},
   };
 }
 
@@ -190,6 +200,8 @@ std::vector<st::Rule> backend_rules() {
       declared("kv-pool.after-plan", {"XEN_KV_POOL_TOKENS"}, "the planned pool holds less than one max context", st::Stage::plan),
       declared("decode-w4.built-for", {"XEN_DECODE_W4"}, "the W4A8 decode GEMMs are not built for these matrices", st::Stage::load),
       declared("mtp-depth.adapter", {"XEN_MTP_DEPTH"}, "past the depth the adapter drafts", st::Stage::load),
+      declared("tp-split.uneven-mlp", {"XEN_TP_SPLIT"}, "an uneven split of the dense MLP does not run on this arch, card count or with these options",
+               st::Stage::plan),
   };
 }
 
@@ -221,6 +233,7 @@ void refuse_dense27_features(st::Profile &p) {
       {.key = "XEN_PREFILL_GEMM", .values = {"onednn-all"}, .why = "every int4 prefill GEMM on oneDNN is built for the dense 27B (onednn or esimd here)"},
       {.key = "XEN_DECODE_W4", .values = {"a8"}, .why = "the W4A8 decode GEMMs are built for the dense 27B (exact here)"},
       {.key = "XEN_DECODE_ATTN", .values = {"fast", "int8", "int8-fast"}, .why = "the decode attention numerics are built for the dense 27B's heads (exact here)"},
+      {.key = "XEN_TP_SPLIT", .why = kEvenSplitOnly},
   };
 }
 
@@ -230,7 +243,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
   p.has = {C::dense_runtime_cards, C::page_select, C::trained_select, C::decode_numerics, C::segment_rows, C::int4_prefill_gemm, C::int4_prefill_numerics,
            C::two_stage_head, C::lm_head_formats, C::block_drafter, C::drafter_switch, C::two_drafters, C::draft_trees, C::draft_scheduling,
            C::onednn_prefill, C::vision, C::kv_lend, C::dense_step, C::gqa_prefill, C::adapters, C::yarn};
-  p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE", "XEN_DENSE_BYTES"};
+  p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE", "XEN_DENSE_BYTES", "XEN_TP_SPLIT"};
   p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = 16}, {.key = "XEN_DRAFTER_MTP_FROM", .lo = 0, .hi = 16}};
   std::vector<st::Rule> rules = dense27_rules();
   rules.insert(rules.end(), p.rules.begin(), p.rules.end());

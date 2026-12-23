@@ -55,8 +55,8 @@ template <int WG, int TW>
 class I8RowsDownA8K;
 
 void check(const MoeShape &s, const char *who) {
-  if (!s.tp || s.hidden % kGroup || s.inter_local() % kGroup || s.rot)
-    throw std::invalid_argument(std::string(who) + ": int8 experts need the TP layout, 128-multiple hidden and per-card inter, no rot");
+  if (!s.tp || s.hidden % kGroup || s.rot) throw std::invalid_argument(std::string(who) + ": int8 experts need the TP layout, a 128-multiple hidden, no rot");
+  moe_check_columns(s, kMoeSpanGroup, who);
 }
 
 // acc = fma(a, b, acc): llvm.fma is neither reassociated nor re-fused (moe_rows_gu.cpp's fma_acc).
@@ -92,6 +92,7 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
   const MoeRoute *rt = sc.route;
   bf16 *hbuf = sc.h;
   const MoeBlobLayout lay = w.blob;
+  const bool stream = w8::stream_slots();
   return q.parallel_for<I8GateUpK<KS, RC>>(
       sycl::nd_range<2>({static_cast<size_t>(grid.rows0()), static_cast<size_t>(tiles) * KS}, {1, static_cast<size_t>(KS)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
@@ -118,7 +119,7 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
           }
           const int n = c - b * kR;  // this block's rows and those after it
           // The block on its row tier (uniform per work-group): M rows per DPAS call, the same sums per row.
-          by_slot_tier<RC>(c, [&]<int M, bool STREAM>() SYCL_ESIMD_FUNCTION {
+          by_slot_tier<RC>(stream, c, [&]<int M, bool STREAM>() SYCL_ESIMD_FUNCTION {
             constexpr int kA = M * kW;
             int rows[M];
             mask_rows<M>(lo, hi, b * kR, rows);
@@ -173,6 +174,7 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows
   const bool round_y = s.down_bf16;
   constexpr int kWg = 16;
   const size_t items = static_cast<size_t>((gm.T / TW + kWg - 1) / kWg * kWg);
+  const bool stream = w8::stream_slots();
   return q.parallel_for<I8DownK<TW>>(sycl::nd_range<2>({static_cast<size_t>(grid.rows0()), items}, {1, kWg}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int g0 = static_cast<int>(it.get_group(0));
     const int t0 = static_cast<int>(it.get_global_id(1)) * TW;
@@ -192,7 +194,7 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows
     const float *scl = reinterpret_cast<const float *>(blob + lay.dn_scales);
     for (int b = v % grid.slot_rows; b * kR < c; b += grid.slot_rows) {  // as gate_up
       const int n = c - b * kR;
-      by_slot_tier<kR>(c, [&]<int M, bool STREAM>() SYCL_ESIMD_FUNCTION {
+      by_slot_tier<kR>(stream, c, [&]<int M, bool STREAM>() SYCL_ESIMD_FUNCTION {
         constexpr int kA = M * kW;
         int rows[M], ent[M];
         mask_rows<M>(lo, hi, b * kR, rows);
@@ -238,8 +240,8 @@ StepGrid dec_grid(const char *who, int shape, int &step_rows, int live, bool sha
 
 }  // namespace
 
-MoeBlobLayout moe_i8_blob(int hidden, int inter, int cards, size_t *stride) {
-  const I8ExpertLayout l = i8_expert_layout(hidden, inter, cards);
+MoeBlobLayout moe_i8_blob(int hidden, int inter, util::CardSpan span, size_t *stride) {
+  const I8ExpertLayout l = i8_expert_layout(hidden, inter, span);
   MoeBlobLayout b;
   b.gu_codes = l.gu_codes, b.dn_codes = l.dn_codes, b.gu_scales = l.gu_scales, b.dn_scales = l.dn_scales;
   if (stride) *stride = l.stride;
@@ -267,7 +269,7 @@ sycl::event moe_i8_down(sycl::queue &q, const MoeShape &s, int shape, int live, 
   if (shared_parts != 0 && shared_parts != 1 && shared_parts != 2 && shared_parts != 4) throw std::invalid_argument("moe_i8_down: the shared slot's k parts 1, 2 or 4");
   const StepGrid grid = dec_grid("moe_i8_down", shape, step_rows, live, shared_parts > 0);
   if (grid.rows0() == 0) return sycl::event{};
-  return w8::dn_item_tiles(live, s.hidden / kW) == 2 ? down_dec<2>(q, s, shape, step_rows, grid, shared_parts, w, sc)
+  return w8::stream_slots() && w8::dn_item_tiles(live, s.hidden / kW) == 2 ? down_dec<2>(q, s, shape, step_rows, grid, shared_parts, w, sc)
                                                      : down_dec<1>(q, s, shape, step_rows, grid, shared_parts, w, sc);
 }
 

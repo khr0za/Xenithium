@@ -38,6 +38,7 @@ enum class BackendRule : uint8_t {
   kv_pool_short,  // a KV pool below one max context after the plan
   decode_w4_unbuilt,  // --decode-w4 a8 on matrices it is not built for
   mtp_depth,  // the MTP depth past the adapter's
+  tp_split,  // a split other than even on an arch or card count without one, or an uneven MLP with options it does not run with
 };
 [[nodiscard]] const settings::Rule &backend_rule(BackendRule r);
 

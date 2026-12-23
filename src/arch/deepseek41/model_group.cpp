@@ -310,7 +310,7 @@ void shared_expert_add_subpass(sycl::queue &q, const k::MoeShape &s, int m, cons
     }
   }
   int own_lo = 0, own_hi = s.shared_split ? m : 0;
-  if (!s.shared_split) k::pair_split_owner_rows(s.card, m, &own_lo, &own_hi, s.cards);
+  if (!s.shared_split) own_lo = m * s.card / s.cards, own_hi = m * (s.card + 1) / s.cards;
   const float clamp = s.act_clamp;
   for (int r0 = own_lo; r0 < own_hi; r0 += step) {
     const int mc = std::min(step, own_hi - r0);

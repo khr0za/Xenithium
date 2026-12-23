@@ -22,6 +22,8 @@
 // on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin).
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -54,17 +56,19 @@ class MediaHook {
     int64_t base = 0;  // ids base.. base + count - 1
     int count = 0;
   };
-  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry).
-  virtual bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err) = 0;
+  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server
+  // spent fetching and decoding it (the model adds its own parts for the encode's log line and stats()).
+  virtual bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) = 0;
   virtual int32_t image_token() const = 0;
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
   // each ("<1.5 seconds>"); the template prints one video placeholder token (video_token) per video, which the server
-  // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>.
+  // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>. `deadline`: the
+  // end of the request's media work (Config::media_work); the hook's tools stop there.
   // false + err as add_image; a hook without video support answers 400 with its reason.
-  virtual bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status,
-                         std::string &err) {
-    (void)bytes, (void)frames, (void)stamps;
+  virtual bool add_video(const std::string &bytes, std::chrono::steady_clock::time_point deadline, std::vector<Tokens> &frames,
+                         std::vector<std::string> &stamps, int &status, std::string &err) {
+    (void)bytes, (void)deadline, (void)frames, (void)stamps;
     status = 400;
     err = "video input is not supported by this server";
     return false;
@@ -74,6 +78,13 @@ class MediaHook {
   virtual int32_t vision_end() const { return -1; }
   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
+  // The image counters /metrics shows (xenithium:vision_*); nullopt = the hook keeps none (no series).
+  struct Stats {
+    uint64_t images = 0, hits = 0, encoded = 0, evicted = 0;  // images: every image and video frame added, hits too
+    double encode_ms = 0, build_ms = 0;  // the encoder's wall time; of it, building kernels for new image sizes
+    util::ImageHostMs host{};  // host time before the encoder, by part, over every image added
+  };
+  virtual std::optional<Stats> stats() const { return std::nullopt; }
 };
 
 // A card the model runs on, as GET /v1/models reports it (benchmarks record what they measured on).
@@ -110,6 +121,19 @@ struct DecodeFloor {
 // The floor of `step_bytes` read at `bandwidth_gbs` (GB/s, 1e9 bytes); nullopt unless both are positive.
 [[nodiscard]] std::optional<DecodeFloor> decode_floor_of(double step_bytes, double bandwidth_gbs, BandwidthSource source);
 
+// Config::max_queue's auto (XEN_MAX_QUEUE=auto, the shipped default): this many waiting requests per slot, and never
+// fewer than kMinQueueAuto (a one- or two-slot server still takes a benchmark's 16 streams). Enough for bursts of
+// several clients' requests; a flood past it gets 429 at once instead of holding prepared prompts (their tokens,
+// their media leases) in memory without end.
+inline constexpr int kMaxQueueAuto = -1;
+inline constexpr int kQueuedPerSlot = 8;
+inline constexpr int kMinQueueAuto = 32;
+// The queue limit for `max_queue` (kMaxQueueAuto, 0 = unlimited, or N) on an engine of `slots` slots.
+[[nodiscard]] constexpr int queue_limit_of(int max_queue, int slots) {
+  if (max_queue != kMaxQueueAuto) return max_queue;
+  return slots > 0 ? std::max(kQueuedPerSlot * slots, kMinQueueAuto) : 0;
+}
+
 struct Config {
   std::string host = "0.0.0.0";  // every interface: reachable from the LAN
   int port = 8000;  // 0 = pick a free port (tests)
@@ -117,12 +141,22 @@ struct Config {
   http::Limits limits;
   size_t max_output_buffer = 64ull * 1024 * 1024;  // per connection; a slower reader is dropped
   int idle_timeout_s = 300;  // close a connection with no traffic and no request; 0 = never
+  // Connections at once; 0 = the process's descriptor limit less what the server keeps for its own files. At the cap
+  // the listening socket is left unread (new clients wait in the kernel's accept queue) until one closes. One address other
+  // than loopback may hold half of them (a reverse proxy on this machine relays everyone from loopback).
+  int max_connections = 0;
+  // How long a request's head and body may take to arrive: request_receive_s, plus a second for each
+  // min_receive_bytes_per_s of it received. A client that trickles bytes gets 408 and the connection closes, so it
+  // cannot hold a connection with a request that never ends. 0 = no limit.
+  int request_receive_s = 30;
+  size_t min_receive_bytes_per_s = 16 * 1024;
   // A streaming response silent this long (a long prefill, a queue wait) gets an SSE comment line
   // (": keep-alive") so a client with a read timeout keeps waiting; 0 = never.
   int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
-  // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
+  // Retry-After instead of queueing. 0 = unlimited; kMaxQueueAuto = kQueuedPerSlot per slot the engine reports, set
+  // at listen (an engine without slots: unlimited). Needs an engine that reports its slots.
   int max_queue = 0;
   // Whether a chat request that sends neither enable_thinking nor reasoning_effort (absent or null, top level or in
   // chat_template_kwargs) thinks: the launch's default as enable_thinking. nullopt = the chat format's own default. A
@@ -133,10 +167,16 @@ struct Config {
   int64_t vocab = 0;
   std::vector<int32_t> eos_ids;
   // Threads that parse, render and tokenize generation requests, so a long prompt or a
-  // first grammar compile does not stall the loop's streams. 0 = on the loop thread.
+  // first grammar compile does not stall the loop's streams. 0 = on the loop thread. Requests with image or video
+  // parts run on all of them but one (at least one), so slow media work leaves a thread to text requests.
   int prepare_threads = 2;
   // Image input (nullptr = text only: image parts answer 400).
   MediaHook* media = nullptr;
+  // How long one request's media work may take together: every image's decode and the video tools' runs (downloads
+  // draw on their own budget, fetch.timeout_s). Each part bounds its own work, but a body may carry many parts; past
+  // this the request gets 400 before its next part and the video tools stop, so one request cannot hold a media lane
+  // for hours. Five minutes: the deadline one video's probe or frame decode had on its own.
+  std::chrono::seconds media_work{std::chrono::minutes(5)};
   // How media URLs are loaded (data: always; http(s) fetched unless fetch.enabled is false).
   util::FetchOptions fetch;
   // The cards the model runs on, in rank order, and its tensor-parallel width (GET /v1/models; empty / 0 = not
@@ -164,10 +204,12 @@ struct Config {
   std::string settings_file;
   std::string preset;
   std::vector<std::string> inexact_settings;
-  // Who is an admin (the requests log, drain, naming a client): a loopback peer, or a request with
-  // `Authorization: Bearer admin_token` (empty = loopback peers only). The API keys file (XEN_API_KEYS_FILE; empty =
-  // no keys: every request is served as before).
+  // Who is an admin (the requests log, drain, naming a client): a request with `Authorization: Bearer TOKEN`, or a
+  // program of this machine (a loopback peer whose request no proxy relayed, no web page sent and whose Host is no
+  // DNS name: local_caller.hpp) while loopback_admin holds. admin_token empty = loopback callers only. The API keys
+  // file (XEN_API_KEYS_FILE; empty = no keys: every request is served as before).
   std::string admin_token;
+  bool loopback_admin = true;  // XEN_LOOPBACK_ADMIN: false = only the admin token makes an admin (a proxy on this machine)
   std::string api_keys_file;
   // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed
   // before the load, as --plan prints it); null = none (the stub engine, a runtime without a plan).

@@ -12,7 +12,10 @@
 //      While other requests decode, the call is sized to the stall budget (prefill_stall_ms): the
 //      decoding streams wait at most about that long per loop. A request whose prompt completes
 //      gets its first token from that call and joins this loop's step (4). A short prompt's single call
-//      predicted longer than prefill_part_ms while others decode runs in parts of whole layers, one part per loop;
+//      predicted longer than prefill_part_ms while others decode runs in parts of whole layers, one part per loop
+//      (parts of about one decode step when the steps are longer: prefill_part_budget_ms).
+//      A prompt whose inputs need work first (StepModel::prefill_inputs_begin: images to encode) has it done before
+//      its call: while others decode in parts of about prefill_part_budget_ms, one per loop, no other prefill call between;
 //   4. one shared decode step over every request that has a token to feed (one row each); with a
 //      drafter (StepModel::draft_depth(1) > 0) a speculative step instead: each request's token and
 //      its drafts verified in one step, the accepted prefix plus one more token emitted (several
@@ -41,6 +44,7 @@
 // (core:Sampler), one host thread per row.
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -58,6 +62,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xenithium/core/admission.hpp"
@@ -179,6 +184,12 @@ class StepModel {
   // the engine ends every running request with Finish::error and goes on with the queue. false (the default) = e leaves
   // the engine's loop (the server stops), as before.
   virtual bool recover(const std::exception &e) { (void)e; return false; }
+  // Activation steering. steering_profiles: the bundle's profile names, none without a bundle. steer_begin: the request
+  // on a slot, before its prompt's calls (replied: the tokens at the prompt's end it wrote before a preemption);
+  // steer_end: it leaves the slot (keep: it comes back under the same id).
+  [[nodiscard]] virtual std::optional<std::vector<std::string>> steering_profiles() const { return std::nullopt; }
+  virtual void steer_begin(int slot, uint64_t id, const SamplingParams &p, std::span<const int32_t> replied) { (void)slot, (void)id, (void)p, (void)replied; }
+  virtual void steer_end(int slot, bool keep) { (void)slot, (void)keep; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // The slot continues a cached prefix: its n prompt tokens, which no prefill call gets. For a drafter's token history.
@@ -339,6 +350,24 @@ class StepModel {
   virtual void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) { (void)slot, (void)tokens, (void)n, (void)next; }
   virtual bool prefill_advance(int layers) { (void)layers; return true; }
   virtual void prefill_abort() {}
+  // Work a prompt's inputs need before its prefill calls can use them (the images its tokens name, encoded). The
+  // engine asks once per request, over the rest of its prompt, before its next call:
+  //   prefill_inputs_begin: whether such work is left (true: the model holds it pending, nothing ran yet);
+  //   prefill_inputs_advance(budget_ms): the next part, about budget_ms of it (at least one unit of the work; <= 0: all
+  //     of it); true = none left;
+  //   prefill_inputs_abort: the pending work dropped (a later call does it again).
+  // While work is pending the engine starts no prefill call and runs decode steps of other slots only between its parts.
+  // The work holds no slot state and changes no bits: a call computes the same rows whether its inputs were made ahead
+  // or inside it (the default: nothing to do ahead, a call does its inputs' work itself).
+  virtual bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
+    (void)slot, (void)tokens, (void)n;
+    return false;
+  }
+  virtual bool prefill_inputs_advance(double budget_ms) {
+    (void)budget_ms;
+    return true;
+  }
+  virtual void prefill_inputs_abort() {}
   // One prefill call for several requests (EngineConfig::prefill_merge). A model whose call
   // can carry several sequences answers prefill_merge_max() > 1; prefill_mergeable(slot, tokens, n) = this slot's
   // call of n rows may share a call (it must be the call the slot would run alone: the model keeps a sequence's rows
@@ -488,6 +517,13 @@ class StepModel {
   virtual StoreState store_state(int id) { (void)id; return {}; }
   virtual StoreState store_state_new() { return {}; }
   virtual void store_state_meta(int id, const std::string &meta) { (void)id, (void)meta; }
+  // A line for the engine's periodic log (BatchConfig::log_interval_s), printed after it: the model's own counters over
+  // the same interval (qwen38: XEN_EXPERT_STATS). step_ms: the interval's median decode step; tokens: generated in it.
+  // Empty = nothing to print.
+  virtual std::string status_note(double step_ms, uint64_t tokens) {
+    (void)step_ms, (void)tokens;
+    return {};
+  }
 };
 
 struct BatchConfig {
@@ -503,6 +539,8 @@ struct BatchConfig {
   // prompt) whose call is predicted longer than this (ms) runs in parts of whole layers with a decode
   // step between them (bit-identical to one call; its first token comes those steps later). Longer
   // prompts keep whole stall-budget calls. 0 = off. Calls with prompt logprobs never split.
+  // When the recent decode steps take longer than this, a part takes about one step instead
+  // (prefill_part_budget_ms).
   double prefill_part_ms = 0;
   // The waiting prompts one prefill call may carry (StepModel::prefill_begin_many; 0 / 1 = one
   // request per call). A member's rows are those of its own call, so replies do not change.
@@ -798,6 +836,7 @@ class BatchEngine final : public Engine {
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
+    bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
     // the KV store (batch_engine_store.cpp)
     std::unique_ptr<KvChain> chain;  // null: no store
@@ -1106,6 +1145,19 @@ class BatchEngine final : public Engine {
     bool finished = false;      // the model's call ended; the members complete in the loop's prefill stage
   };
   PfPending pf_pend_;
+  // A prompt's input work in parts (StepModel::prefill_inputs_begin): its request, the parts run and their time.
+  struct InputsPending {
+    uint64_t id = 0;
+    int parts = 0;
+    double ms = 0;
+  };
+  std::optional<InputsPending> in_pend_;
+  // Whether r's next prefill call waits for its prompt's input work. The first ask begins the work: with a budget (others
+  // decode) one part runs now and the rest in later loops; without (budget_ms <= 0) all of it runs now and the call
+  // need not wait.
+  bool inputs_wait(Req &r, double budget_ms);
+  void inputs_part(double budget_ms);  // the next part of the pending work (budget_ms <= 0: the rest)
+  void inputs_drop(uint64_t id);       // id leaves (cancel, preemption): the work pending for it is dropped
   void pf_group_read();
   bool pf_group_leave(uint64_t id);
   // sampling workers
@@ -1121,7 +1173,21 @@ class BatchEngine final : public Engine {
   ItlStats itl_stats_;               // under stats_mu_
   void observe_decode_gap(double step_ms);
   std::vector<double> step_ms_;
+  // The last decode steps' ms, for the prompt-part length. A ring: recent_steps_ counts the steps written since the
+  // engine last had no decoding request (the ring holds the last min(recent_steps_, kRecentSteps) of them).
+  static constexpr size_t kRecentSteps = 8;
+  std::array<double, kRecentSteps> recent_step_ms_{};
+  size_t recent_steps_ = 0;
+  void note_step_ms(double ms);
+  // The median of the recent decode steps (0 before the first).
+  [[nodiscard]] double recent_step_ms() const;
+  // The length of a prompt part while others decode: BatchConfig::prefill_part_ms, or the recent decode step when that
+  // is longer. Why: the decoders lose the call's whole time whatever the part count, while every part adds a step to
+  // the new request's first token; a part no longer than the step keeps the decoders' gap within two steps.
+  // 0 = parts off.
+  [[nodiscard]] double prefill_part_budget_ms() const;
   uint64_t log_prefill_tokens_ = 0;
+  uint64_t log_gen_tokens_ = 0;  // generated in the log interval (StepModel::status_note)
   double log_prefill_s_ = 0;
   uint64_t log_prefill_calls_ = 0;
 };

@@ -10,14 +10,15 @@
 // rounds) or DIFFERS by x %. Bit-neutral fields must give the first candidate's output bit for bit (a mismatch is a
 // failure: exit 1); bit-changing fields are reported as a gain only, with their largest difference. A candidate is
 // selected without a rebuild: through the launch profile installed on the device (the W4 decode body, the HC up-mix
-// body) or the kernel's explicit choice parameter (pf_dense_tiles' tiles, gdn_rows_ab's block, the W4 k split).
+// body, the GDN scan staging as a forced launch form) or the kernel's explicit choice parameter (pf_dense_tiles'
+// tiles, gdn_rows_ab's block, the W4 k split).
 //
-// usage: blueshift-probe tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next] [--fields LIST]
+// usage: blueshift-probe tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next,qwen4] [--fields LIST]
 //   --budget-s  wall-time budget of the whole sweep, seconds (default 600); every shape gets an equal share
 //   --rounds    interleaved rounds per shape (default 5): a candidate's range over them is the noise
 //   --shapes    the models whose shapes are swept: 27b (the dense 27B at one and two cards), flash-next (Flash-Next at
-//               one, two and four cards)
-//   --fields    w4-body, hc-up-mix, gdn-ab, pf-tiles (bit-neutral), w4-ksplit (bit-changing); default all
+//               one, two and four cards), qwen4 (Qwen4-35B-A3B's GDN at one and two cards); default 27b,flash-next
+//   --fields    w4-body, hc-up-mix, gdn-ab, gdn-scan-stage, gdn-tree8-save, pf-tiles (bit-neutral), w4-ksplit (bit-changing); default all
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
@@ -46,6 +47,11 @@
 #include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
+#include "xenithium/kernels/linear_attention/gdn_tree8_save.hpp"
+#include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
 #include "xenithium/rt/card.hpp"
@@ -373,6 +379,7 @@ struct PfMatrix {
 };
 struct GdnDims {
   int hidden = 0, v_heads = 0, cards = 1;
+  bool swish = false;  // the output gate silu(z) (the 27B) instead of sigmoid(z)
 };
 struct HcDims {
   int hidden = 0, lowrank = 0;
@@ -406,7 +413,7 @@ ShapeSet dense27b(int t) {
   }
   s.w4.push_back({"MLP down", k27bHidden, k27bInter / t});
   s.w4.push_back({"draft-vocabulary head (int4)", k27bDraftHeadRows / t, k27bHidden});
-  s.gdn = GdnDims{.hidden = k27bHidden, .v_heads = k27bVHeads, .cards = t};
+  s.gdn = GdnDims{.hidden = k27bHidden, .v_heads = k27bVHeads, .cards = t, .swish = true};
   return s;
 }
 
@@ -428,6 +435,16 @@ ShapeSet flash_next(int t) {
   return s;
 }
 
+// Qwen4-35B-A3B (config.json: hidden 2,048, 32 v / 16 k linear heads): the GDN launches at one and two cards.
+constexpr int kQwen4Hidden = 2048, kQwen4VHeads = 32;
+
+ShapeSet qwen4(int t) {
+  ShapeSet s;
+  s.name = "qwen4-tp" + std::to_string(t);
+  s.gdn = GdnDims{.hidden = kQwen4Hidden, .v_heads = kQwen4VHeads, .cards = t};
+  return s;
+}
+
 std::vector<ShapeSet> shape_sets(const std::vector<std::string> &names) {
   std::vector<ShapeSet> out;
   for (const std::string &n : names) {
@@ -435,7 +452,9 @@ std::vector<ShapeSet> shape_sets(const std::vector<std::string> &names) {
       for (int t : {1, 2}) out.push_back(dense27b(t));
     else if (n == "flash-next")
       for (int t : {1, 2, 4}) out.push_back(flash_next(t));
-    else throw std::invalid_argument("tune: --shapes " + n + ": 27b or flash-next");
+    else if (n == "qwen4")
+      for (int t : {1, 2}) out.push_back(qwen4(t));
+    else throw std::invalid_argument("tune: --shapes " + n + ": 27b, flash-next or qwen4");
   }
   return out;
 }
@@ -718,6 +737,248 @@ int gdn_ab_shapes(const GdnDims &dims) {
   return vh % k::kGdnAbHeads ? 0 : static_cast<int>(std::size(kGdnAbRows));
 }
 
+// ---- field: the GDN prompt scan's SLM staging (gdn_scan_stage: 64 KB where it saves a wave) -------------------------
+
+// Prompt calls of a 1,024- and a 4,096-row chunk (the shipped prefill chunks): 16 and 64 chunks of 64 rows.
+constexpr int kGdnScanRows[] = {1024, 4096};
+// Synthetic gates in the served range: decay in [e^-0.1, 1), beta in (0, 1); q / k rows at about unit norm.
+constexpr float kGdnScanMaxNegLogDecay = 0.1f, kGdnScanUnitScale = 0.09f;
+
+const char *scan_stage_name(k::GdnScanStage stage) { return rt::kGdnScanStageFormNames[static_cast<size_t>(stage)].data(); }
+
+// One gdn_scan call's buffers: inputs from the stream, the state and output the call writes, the scratch.
+struct GdnScanData {
+  DeviceBuffer qn, kn, cv, gate, lgate, accept, S, o, wk, qg, kt, kt_lo, mt, uv, gc;
+  k::GdnScanScratch scratch() const {
+    return {.wk = wk.as<bf16>(), .qg = qg.as<bf16>(), .kt = kt.as<bf16>(), .mt = mt.as<bf16>(), .kt_lo = kt_lo.as<bf16>(), .uv = uv.as<float>(),
+            .gc = gc.as<float>()};
+  }
+};
+
+std::vector<float> scaled_activations(Entropy &e, size_t count, float scale) {
+  std::vector<float> v(count);
+  for (float &x : v) x = static_cast<float>(e.activation()) * scale;
+  return v;
+}
+
+GdnScanData make_gdn_scan(sycl::queue &q, Entropy &e, const k::GdnShape &sh, int rows) {
+  const size_t T = static_cast<size_t>(rows), vh = static_cast<size_t>(sh.vh());
+  std::vector<float> gate(T * 2 * vh), lgate(T * vh);
+  for (size_t t = 0; t < T; ++t)
+    for (size_t h = 0; h < vh; ++h) {
+      const float u0 = static_cast<float>(e.next() & 0xFFFF) / 65536.f, u1 = static_cast<float>(e.next() & 0xFFFF) / 65536.f;
+      lgate[t * vh + h] = -kGdnScanMaxNegLogDecay * u0;
+      gate[t * 2 * vh + h] = std::exp(lgate[t * vh + h]);
+      gate[t * 2 * vh + vh + h] = 0.05f + 0.9f * u1;
+    }
+  const k::GdnScanSizes z = k::gdn_scan_sizes(sh, rows);
+  const size_t state = vh * static_cast<size_t>(sh.v_dim) * sh.k_dim;
+  return {.qn = upload(q, scaled_activations(e, T * sh.key_w(), kGdnScanUnitScale)),
+          .kn = upload(q, scaled_activations(e, T * sh.key_w(), kGdnScanUnitScale)),
+          .cv = upload(q, scaled_activations(e, T * sh.conv_ch(), 1.f)),
+          .gate = upload(q, gate),
+          .lgate = upload(q, lgate),
+          .accept = upload(q, std::vector<int32_t>{0}),
+          .S = DeviceBuffer(q, state * sizeof(float)),
+          .o = DeviceBuffer(q, T * sh.val_w() * sizeof(bf16)),
+          .wk = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .qg = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .kt = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .kt_lo = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .mt = DeviceBuffer(q, z.mt * sizeof(bf16)),
+          .uv = DeviceBuffer(q, z.uv * sizeof(float)),
+          .gc = DeviceBuffer(q, z.gc * sizeof(float))};
+}
+
+std::vector<ShapeResult> sweep_gdn_scan(const Sweep &s, Entropy &e, const ShapeSet &set, const GdnDims &dims, double budget_us) {
+  std::vector<ShapeResult> out;
+  k::GdnShape sh;
+  sh.hidden = dims.hidden;
+  sh.k_heads = kGdnKHeads;
+  sh.v_heads = dims.v_heads;
+  sh.k_dim = kGdnHeadDim;
+  sh.v_dim = kGdnHeadDim;
+  sh.cards = dims.cards;
+  sh.card = 0;
+  const int vh = sh.vh();
+  for (int rows : kGdnScanRows) {
+    const GdnScanData d = make_gdn_scan(s.q, e, sh, rows);
+    auto call = [&s, &sh, &d, rows](int) {
+      return k::gdn_scan(s.q, sh, rows, 0, d.accept.as<int32_t>(), d.qn.as<float>(), d.kn.as<float>(), d.cv.as<float>(), d.gate.as<float>(),
+                         d.lgate.as<float>(), d.S.as<float>(), d.o.as<bf16>(), d.scratch());
+    };
+    std::vector<Candidate> cands;
+    for (k::GdnScanStage stage : k::kGdnScanStages) {
+      rt::LaunchProfile p = s.engine;
+      p.forced = rt::parse_launch_forms(std::string("gdn-scan-stage=") + scan_stage_name(stage));
+      cands.push_back({.name = scan_stage_name(stage), .call = call, .profile = p});
+    }
+    const size_t engine = static_cast<size_t>(k::gdn_scan_stage(s.engine, vh));
+    char label[160];
+    std::snprintf(label, sizeof label, "%s GDN scan v_heads=%d rows=%d", set.name.c_str(), vh, rows);
+    out.push_back(run_shape(s, "gdn-scan-stage", label, FieldKind::bit_neutral, cands, engine, 1, budget_us, [&](const Candidate &c) {
+      const ProfileScope scope(s, c.profile);
+      s.q.memset(d.S.as<void>(), 0, d.S.bytes()).wait();  // every candidate from the same empty state
+      s.q.memset(d.o.as<void>(), 0xFF, d.o.bytes()).wait();
+      c.call(0).wait();
+      std::vector<uint8_t> bytes = download(s.q, d.o, d.o.bytes());
+      const std::vector<uint8_t> state = download(s.q, d.S, d.S.bytes());
+      bytes.insert(bytes.end(), state.begin(), state.end());
+      return bytes;
+    }));
+  }
+  return out;
+}
+
+// ---- field: where the 8-row GDN tree core keeps a tree's only saved state (gdn_tree8_save) ---------------------------
+
+// One tree segment a sequence: 8 rows, row 0's branch restored twice (one saved row: aux bit 48), after a 7-row replay.
+constexpr int kTree8Rows = k::kGdnMaxRows, kTree8Replay = 7, kTree8MaxSeqs = 4;
+constexpr int kTree8Parents[kTree8Rows] = {-1, 0, 1, 2, 0, 4, 0, 6};
+
+const char *tree8_save_name(k::GdnTree8Save f) { return rt::kGdnTree8SaveFormNames[static_cast<size_t>(f)].data(); }
+
+// A decode layer's buffers for 8-row tree steps of up to kTree8MaxSeqs sequences on one card's heads: int8 qkvz / out
+// weights (rotating copies; any byte is a valid int8 code), the per-slot state and logs, the segment records, tree_S.
+struct GdnTree8Data {
+  k::GdnShape sh;
+  std::vector<DeviceBuffer> qkvz, out_w;
+  DeviceBuffer qkvz_sc, out_sc, a, b, conv, a_log, dt_bias, norm;
+  DeviceBuffer S, win0, win1, y0, y1, ab0, ab1, seg, tree_S, accept, x, core, partial, ystep, out;
+  k::GdnWeights weights(int copy) const {
+    k::GdnWeights w;
+    w.qkvz = k::DenseWeights{.w = qkvz[static_cast<size_t>(copy)].as<void>(), .scale = qkvz_sc.as<float>(), .kind = k::DenseKind::i8, .n = sh.qkvz_n(), .k = sh.hidden};
+    w.out = k::DenseWeights{.w = out_w[static_cast<size_t>(copy)].as<void>(), .scale = out_sc.as<float>(), .kind = k::DenseKind::i8, .n = sh.hidden, .k = sh.val_w()};
+    w.a = a.as<bf16>(), w.b = b.as<bf16>(), w.conv = conv.as<bf16>(), w.a_log = a_log.as<bf16>(), w.dt_bias = dt_bias.as<bf16>(), w.norm = norm.as<bf16>();
+    return w;
+  }
+  k::GdnState state() const {
+    k::GdnState st;
+    st.S = S.as<float>();
+    st.win[0] = win0.as<bf16>(), st.win[1] = win1.as<bf16>();
+    st.y[0] = y0.as<float>(), st.y[1] = y1.as<float>();
+    st.ab[0] = ab0.as<float>(), st.ab[1] = ab1.as<float>();
+    st.accept = accept.as<int32_t>();
+    st.log_rows = kTree8Rows;
+    st.seg = seg.as<int32_t>();
+    st.seg_rows = kTree8Rows;
+    st.slot_S = k::gdn_S_elems(sh), st.slot_win = k::gdn_win_elems(sh);
+    st.slot_y = static_cast<size_t>(kTree8Rows) * sh.qkvz_n(), st.slot_ab = static_cast<size_t>(kTree8Rows) * sh.ab_n();
+    st.accept_max = kTree8Replay;
+    st.tree = true;
+    st.tree_S = tree_S.as<float>();
+    return st;
+  }
+};
+
+// Small positive scales for the int8 rows: outputs stay finite through the layer's sums.
+std::vector<float> small_scales(Entropy &e, int n) {
+  std::vector<float> v(static_cast<size_t>(n));
+  for (float &x : v) x = 1e-3f * static_cast<float>(1 + e.next() % 16);
+  return v;
+}
+
+GdnTree8Data make_gdn_tree8(sycl::queue &q, Entropy &e, const k::GdnShape &sh) {
+  const int vh = sh.vh(), H = sh.hidden, rows = kTree8Rows * kTree8MaxSeqs;
+  const size_t qkvz_bytes = k::dense_packed_elems(sh.qkvz_n(), H), out_bytes = k::dense_packed_elems(H, sh.val_w());
+  const int copies = rotating_copies(qkvz_bytes + out_bytes);
+  const size_t slots = kTree8MaxSeqs;
+  auto zeros = [&q](size_t bytes) {
+    DeviceBuffer d(q, bytes);
+    q.memset(d.as<void>(), 0, bytes).wait();
+    return d;
+  };
+  GdnTree8Data d{.sh = sh,
+                 .qkvz = {},
+                 .out_w = {},
+                 .qkvz_sc = upload(q, small_scales(e, sh.qkvz_n())),
+                 .out_sc = upload(q, small_scales(e, H)),
+                 .a = random_activations(q, e, static_cast<size_t>(vh) * H),
+                 .b = random_activations(q, e, static_cast<size_t>(vh) * H),
+                 .conv = random_activations(q, e, static_cast<size_t>(sh.conv_ch()) * k::kGdnTaps),
+                 .a_log = random_activations(q, e, static_cast<size_t>(vh)),
+                 .dt_bias = random_activations(q, e, static_cast<size_t>(vh)),
+                 .norm = random_activations(q, e, static_cast<size_t>(sh.v_dim)),
+                 .S = zeros(slots * k::gdn_S_elems(sh) * sizeof(float)),
+                 .win0 = zeros(slots * k::gdn_win_elems(sh) * sizeof(bf16)),
+                 .win1 = zeros(slots * k::gdn_win_elems(sh) * sizeof(bf16)),
+                 .y0 = zeros(slots * kTree8Rows * sh.qkvz_n() * sizeof(float)),
+                 .y1 = zeros(slots * kTree8Rows * sh.qkvz_n() * sizeof(float)),
+                 .ab0 = zeros(slots * kTree8Rows * sh.ab_n() * sizeof(float)),
+                 .ab1 = zeros(slots * kTree8Rows * sh.ab_n() * sizeof(float)),
+                 .seg = zeros(static_cast<size_t>(k::kMaxSegs) * k::kSegRec * sizeof(int32_t)),
+                 .tree_S = zeros(k::gdn_tree_S_elems(sh, rows) * sizeof(float)),
+                 .accept = zeros(sizeof(int32_t)),
+                 .x = random_activations(q, e, static_cast<size_t>(k::kStepRows32) * H),
+                 .core = zeros(static_cast<size_t>(k::kStepRows32) * sh.val_w() * sizeof(bf16)),
+                 .partial = zeros(static_cast<size_t>(k::kStepRows32) * H * sizeof(float)),
+                 .ystep = zeros(static_cast<size_t>(rows) * sh.qkvz_n() * sizeof(float)),
+                 .out = zeros(static_cast<size_t>(k::kStepRows32) * H * sizeof(bf16))};
+  for (int i = 0; i < copies; ++i) {
+    d.qkvz.push_back(upload_random(q, e, qkvz_bytes));
+    d.out_w.push_back(upload_random(q, e, out_bytes));
+  }
+  return d;
+}
+
+// The records of `seqs` sequences' 8-row trees (slot i, the 7-row replay, parity 0), written to the device.
+void write_tree8_records(sycl::queue &q, const GdnTree8Data &d, int seqs) {
+  uint64_t tw = k::kTreeFlag;
+  for (int j = 1; j < kTree8Rows; ++j) tw |= static_cast<uint64_t>(kTree8Parents[j]) << (4 * j);
+  const uint64_t aux = k::tree_aux_word(kTree8Parents, kTree8Rows);
+  std::vector<int32_t> rec(static_cast<size_t>(k::kMaxSegs) * k::kSegRec, 0);
+  for (int sg = 0; sg < seqs; ++sg) {
+    int32_t *r = rec.data() + static_cast<size_t>(sg) * k::kSegRec;
+    r[k::kSegAccept] = kTree8Replay;
+    r[k::kSegSlot] = sg;
+    k::rec_word_set(r, k::kSegTree, k::kSegTreeHi, tw);
+    k::rec_word_set(r, k::kSegTreeAux, k::kSegTreeAux2, aux);
+  }
+  q.memcpy(d.seg.as<void>(), rec.data(), rec.size() * sizeof(int32_t)).wait();
+}
+
+std::vector<ShapeResult> sweep_gdn_tree8(const Sweep &s, Entropy &e, const ShapeSet &set, const GdnDims &dims, double budget_us) {
+  std::vector<ShapeResult> out;
+  k::GdnShape sh;  // one card's heads as a one-card layer: the core and the out slice are the TP card's, with no wire
+  sh.hidden = dims.hidden;
+  sh.k_heads = kGdnKHeads / dims.cards;
+  sh.v_heads = dims.v_heads / dims.cards;
+  sh.k_dim = kGdnHeadDim;
+  sh.v_dim = kGdnHeadDim;
+  sh.swish = dims.swish;
+  const GdnTree8Data d = make_gdn_tree8(s.q, e, sh);
+  const int copies = static_cast<int>(d.qkvz.size());
+  for (int seqs = 1; seqs <= kTree8MaxSeqs; ++seqs) {
+    write_tree8_records(s.q, d, seqs);
+    const k::GdnState st = d.state();
+    k::GdnScratch sc{.core = d.core.as<bf16>(), .partial = d.partial.as<float>(), .y = d.ystep.as<float>()};
+    auto call = [&s, &d, st, sc, seqs](int copy) {
+      return k::gdn_decode(s.q, d.sh, kTree8Rows * seqs, d.x.as<bf16>(), d.weights(copy), st, 0, sc, nullptr, 0, d.out.as<bf16>()).reduce;
+    };
+    std::vector<Candidate> cands;
+    for (k::GdnTree8Save f : k::kGdnTree8SaveForms) {
+      rt::LaunchProfile p = s.engine;
+      p.forced = rt::parse_launch_forms(std::string("gdn-tree8-save=") + tree8_save_name(f));
+      cands.push_back({.name = tree8_save_name(f), .call = call, .profile = p});
+    }
+    const size_t engine = static_cast<size_t>(k::gdn_tree8_save(s.engine, k::GdnTree8Call{.v_heads = sh.vh(), .segments = seqs}));
+    char label[160];
+    std::snprintf(label, sizeof label, "%s GDN 8-row trees v_heads=%d sequences=%d", set.name.c_str(), sh.vh(), seqs);
+    out.push_back(run_shape(s, "gdn-tree8-save", label, FieldKind::bit_neutral, cands, engine, copies, budget_us, [&](const Candidate &c) {
+      const ProfileScope scope(s, c.profile);
+      for (const DeviceBuffer *b : {&d.S, &d.win0, &d.win1, &d.y0, &d.y1, &d.ab0, &d.ab1, &d.tree_S})  // the same empty state
+        s.q.memset(b->as<void>(), 0, b->bytes()).wait();
+      s.q.memset(d.core.as<void>(), 0xFF, d.core.bytes()).wait();
+      c.call(0).wait();
+      std::vector<uint8_t> bytes = download(s.q, d.core, static_cast<size_t>(kTree8Rows) * seqs * sh.val_w() * sizeof(bf16));
+      const std::vector<uint8_t> state = download(s.q, d.S, static_cast<size_t>(seqs) * k::gdn_S_elems(sh) * sizeof(float));
+      bytes.insert(bytes.end(), state.begin(), state.end());
+      return bytes;
+    }));
+  }
+  return out;
+}
+
 // ---- field: the prompt-call dense GEMM's tiles per work-group (kPfMinWgs, kPfDirectItems) ----------------------------
 
 constexpr int kPfRows[] = {1, 8, 16, 32, 64, 128, 256};
@@ -848,6 +1109,10 @@ std::vector<Job> plan_jobs(const TuneOptions &o, const Sweep &s, Entropy &e, con
       jobs.push_back({"hc-up-mix", static_cast<int>(std::size(kHcRows)), [&s, &e, &set](double us) { return sweep_hc(s, e, set, *set.hc, us); }});
     if (wanted(o, "gdn-ab") && set.gdn)
       jobs.push_back({"gdn-ab", gdn_ab_shapes(*set.gdn), [&s, &e, &set](double us) { return sweep_gdn_ab(s, e, set, *set.gdn, us); }});
+    if (wanted(o, "gdn-scan-stage") && set.gdn)
+      jobs.push_back({"gdn-scan-stage", static_cast<int>(std::size(kGdnScanRows)), [&s, &e, &set](double us) { return sweep_gdn_scan(s, e, set, *set.gdn, us); }});
+    if (wanted(o, "gdn-tree8-save") && set.gdn)
+      jobs.push_back({"gdn-tree8-save", kTree8MaxSeqs, [&s, &e, &set](double us) { return sweep_gdn_tree8(s, e, set, *set.gdn, us); }});
     if (wanted(o, "pf-tiles"))
       for (const PfMatrix &m : set.pf)
         jobs.push_back({"pf-tiles", static_cast<int>(std::size(kPfRows)), [&s, &e, &set, &m](double us) { return sweep_pf(s, e, set, m, us); }});
@@ -864,6 +1129,11 @@ const char *field_title(std::string_view f) {
   if (f == "w4-body") return "the W4 decode GEMM's body per row shape: one tile a thread, two (packed), or two 8-row halves (bit-neutral; rule kernels::w4_decode_body)";
   if (f == "hc-up-mix") return "the HC up-mix: one column tile a work-group or two (bit-neutral; rule kernels::hc_up_mix_body)";
   if (f == "gdn-ab") return "the GDN a|b dots' rows x heads per sub-group (bit-neutral; rule kernels::gdn_ab_block: the smallest block that fits one wave of the thread slots)";
+  if (f == "gdn-scan-stage")
+    return "the GDN prompt scan's shared-memory staging, 80 or 64 KB a work-group (bit-neutral; rule kernels::gdn_scan_stage: 64 KB where it saves a wave)";
+  if (f == "gdn-tree8-save")
+    return "a GDN decode layer of 8-row tree steps: the tree's only saved state in shared memory or in tree_S (bit-neutral; rule kernels::gdn_tree8_save: "
+           "tree_S where it saves a wave)";
   if (f == "pf-tiles") return "the prompt-call dense GEMM's body: direct or SLM with 4 / 2 / 1 tiles a work-group (bit-neutral; rule pf_dense: kPfMinWgs, kPfDirectItems)";
   if (f == "w4-ksplit") return "the W4 decode GEMM's auto k split target, 512 / 1,024 / 2,048 items (BIT-CHANGING: a gain only, never applied)";
   return "?";
@@ -888,7 +1158,7 @@ int cmd_tune(int argc, char **argv) {
   const auto t0 = Clock::now();
   const auto loader = xenithium::l0::Loader::open();
   auto dev = xenithium::Device::open(loader, static_cast<size_t>(o.device));
-  const rt::LaunchProfile engine = rt::resolve_launch_profiles(std::span(&dev.info(), 1)).front();
+  const rt::LaunchProfile engine = rt::resolve_fabric(std::span(&dev.info(), 1)).per_card.front();
   rt::install_launch_profile(dev.sycl_device(), engine);
   const CardFacts facts = print_card(dev, engine);
   double submit_us_per_call = kFirstSubmitUsPerCall;

@@ -1349,7 +1349,7 @@ sycl::event w4a16_gemm_pf(sycl::queue &q, int m, const bf16 *a, int lda, const u
 }
 
 sycl::event w4a16_gemm_pf_swiglu(sycl::queue &q, int m, const bf16 *a, int lda, const uint8_t *w_packed, const sycl::half *scales, bf16 *h, int ldh,
-                                 int n_half, int k, int shape) {
+                                 int n_half, int k, int shape, int short_ksplit) {
   if (h && m > 0) hin_drop(q.get_device(), h, m, ldh);  // h's rows are rewritten; codes registered for them die
   if (m < 1 || n_half % kW || k % kG || lda < k || ldh < n_half || (lda * 2) % 16 || lda * 2 < 64)
     throw std::invalid_argument("w4a16_gemm_pf_swiglu: shape (n_half % 16, k % 128, lda >= k with a 16-byte pitch of >= 64 bytes)");
@@ -1364,7 +1364,7 @@ sycl::event w4a16_gemm_pf_swiglu(sycl::queue &q, int m, const bf16 *a, int lda, 
   if (const uint16_t *bs = w4_affine(w_packed))
     return w4aff_gemm_pf_swiglu(q, m, a, lda, w_packed, reinterpret_cast<const uint16_t *>(scales), bs, h, ldh, n_half, k, shape);
   if (g_short_glu && m <= g_short_rows.load(std::memory_order_relaxed) && lda == k && ldh == n_half && !w4_zero_points(w_packed))
-    return g_short_glu(q, m, a, w_packed, scales, silu_table_for(q), h, n_half, k, 0);
+    return g_short_glu(q, m, a, w_packed, scales, silu_table_for(q), h, n_half, k, short_ksplit);
   Args A{a, lda, m, 2 * n_half, k, w_packed, scales, nullptr, 0};
   A.h = h;
   A.ldh = ldh;

@@ -1,5 +1,6 @@
 #include "xenithium/arch/qwen35/step_model.hpp"
 
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 
@@ -11,6 +12,17 @@ namespace xenithium::arch::qwen35 {
 void StepModelAdapter::begin(int slot) {
   m_.use_slot(slot);
   m_.reset();
+}
+
+bool StepModelAdapter::prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
+  (void)slot;  // the images are the store's, not the slot's
+  return m_.vision() && m_.vision()->encode_ahead(tokens, n);
+}
+
+bool StepModelAdapter::prefill_inputs_advance(double budget_ms) { return !m_.vision() || m_.vision()->encode_advance(budget_ms); }
+
+void StepModelAdapter::prefill_inputs_abort() {
+  if (m_.vision()) m_.vision()->encode_drop();
 }
 
 void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t next) {

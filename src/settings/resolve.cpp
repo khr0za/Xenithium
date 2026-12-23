@@ -304,19 +304,26 @@ class Resolver {
     return s.delivery == Delivery::flag && !(s.bounds.empty_ok && !def.empty());
   }
 
-  // What the script did after the layers: the ranking file of an auto XEN_HOT_RANK (the checkpoint's folder under
-  // .cache/experts/ where the arch tiers its experts, else none); ~ and $HOME in paths.
+  // What the script did after the layers: the ranking file of an auto XEN_HOT_RANK (the checkpoint's folder in the
+  // experts folder where the arch tiers its experts, else none); ~ and $HOME in paths.
   void post_steps() {
     for (const Setting &s : catalog().all())
       if (s.kind == Kind::path || s.path != PathRole::none) r_.values[std::string(s.id())] = expand_home(r_.values[std::string(s.id())]);
     for (const Setting &s : catalog().all()) {
       if (s.path != PathRole::ranking || r_.values[std::string(s.id())] != "auto") continue;
-      const Profile p = in_.profile_of ? in_.profile_of(r_.values[std::string(kModelKey)]) : Profile{};
-      std::string model = r_.values[std::string(kModelKey)];
-      while (model.size() > 1 && model.ends_with('/')) model.pop_back();
-      r_.values[std::string(s.id())] =
-          p.has.has(Capability::expert_tiering) ? (fs::path(in_.root) / ".cache/experts" / fs::path(model).filename() / "hot-rank.xrc").string() : "";
+      const std::string &model = r_.values[std::string(kModelKey)];
+      const Profile p = in_.profile_of ? in_.profile_of(model) : Profile{};
+      r_.values[std::string(s.id())] = p.has.has(Capability::expert_tiering) ? auto_ranking_file(model) : "";
     }
+  }
+
+  // The ranking file in the experts folder (state_dir.hpp); one the checkout's old folder still holds is noted for the
+  // server to copy over, so an upgrade in place keeps what the model learned.
+  std::string auto_ranking_file(const std::string &model) {
+    const std::string file = ranking_file(experts_root(in_.environment, in_.root), model);
+    const std::string legacy = ranking_file(legacy_experts_root(in_.root), model);
+    if (file != legacy && !paths::is_file(file) && paths::is_file(legacy)) r_.ranking_import = RankingImport{.from = legacy, .to = file};
+    return file;
   }
 
   // The options from the values; a flag two entries share takes the entry the arch reads (both read: the later one).

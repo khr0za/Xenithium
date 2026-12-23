@@ -1182,7 +1182,7 @@ void check_cpu_jobs() {
   // Include sparse picks on both sides of the word boundary and the final row.
   k::MoeCpuShape shape;
   shape.hidden = hidden;
-  shape.inter_c = ic;
+  shape.span.len = ic;
   shape.cards = cards;
   shape.card = cards - 1;
   shape.iq = &l;

@@ -39,11 +39,16 @@ class RequestParser {
  public:
   enum class Status { need_more, done, error };
 
-  explicit RequestParser(Limits lim = {}) : lim_(lim) {}
+  explicit RequestParser(Limits lim = {}) : lim_(lim), body_cap_(lim.max_body_bytes) {}
   // `buf` must start at the request's first byte and only grow between calls.
   Status feed(std::string_view buf);
   // Headers are complete, the client sent Expect: 100-continue and the body is not.
   bool wants_continue() const { return expect_continue_ && phase_ == Phase::body; }
+  // The head is parsed (request() has the method, path and headers); the body may still be arriving.
+  bool head_done() const { return phase_ != Phase::headers; }
+  // Lowers the body limit for the request whose head is parsed (reset() restores the limit given at construction):
+  // error 413 at once when its Content-Length is past it, else chunks count against it as they come.
+  Status cap_body(size_t max_body_bytes);
   size_t consumed() const { return consumed_; }  // valid after done
   int error_status() const { return err_status_; }
   const std::string& error_message() const { return err_msg_; }
@@ -56,6 +61,7 @@ class RequestParser {
   Status parse_head(std::string_view head);
 
   Limits lim_;
+  size_t body_cap_{};  // this request's body limit: lim_.max_body_bytes unless cap_body lowered it
   Phase phase_ = Phase::headers;
   Request req_;
   size_t scan_ = 0;  // header terminator search restarts here

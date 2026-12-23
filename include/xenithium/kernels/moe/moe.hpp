@@ -46,6 +46,7 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/kernels/moe/tp_blob.hpp"  // MoeBlobLayout, a card's span of the expert columns
 
 namespace xenithium::kernels {
 
@@ -69,12 +70,17 @@ enum class MoeRouteMode : uint8_t { softmax_topk = 0, sigmoid_norm = 1, sqrt_sof
 struct MoeShape {
   int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
   int cards = 1, card = 0;
+  // Under tp: every card's span of the routed experts' intermediate columns (tp_blob.hpp; moe_even_spans is the equal
+  // split), set by whoever builds the shape. This card computes the columns of spans[card] and reads its blobs in that
+  // span's layout; the cards' spans tile [0, inter). No table (spans.cards 0) = the equal split inter / cards: the IQ
+  // experts, whose layouts have no other one, and TP8 (a table holds four cards). Unused without tp.
+  util::CardSpans spans{};
   // Numerics switch: round each routed expert's down output y_e to bf16 before the weighted sum. Off = fp32 y_e (the
   // default). Under tp each card rounds its own partial of y_e (its half of the down k), exactly as moe_rows does.
   bool down_bf16 = false;
-  // Card balance. tp: no expert ownership; every card computes its 1/cards of every
-  // routed expert's intermediate columns (gate_up columns, down k), from per-card half blobs
-  // (moe_tp_layout / moe_split_tp). Balanced by construction; each card takes a fixed 1/cards of
+  // Card balance. tp: no expert ownership; every card computes its span (`spans`) of every
+  // routed expert's intermediate columns (gate_up columns, down k), from per-card blobs
+  // (moe_tp_layout / moe_split_tp). Each card takes a fixed 1/cards of
   // the shared expert. Off = EP: card c owns experts [c E/C, (c+1) E/C).
   bool tp = false;
   // The routed experts' weights are baked in a block-Hadamard basis (W_gu H_128 along hidden,
@@ -158,18 +164,31 @@ struct MoeShape {
   int shared_w() const { return shared_split ? shared_inter / cards : shared_inter; }  // shared columns in the weights
   int shared_w0() const { return shared_split ? card * (shared_inter / 16) / cards : 0; }  // their first 16-column tile
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
-  int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
+  // This card's routed columns: its span under tp, every column of the experts it owns otherwise.
+  util::CardSpan span() const { return span_of(card); }
+  util::CardSpan span_of(int c) const {
+    if (!tp) return util::CardSpan{.start = 0, .len = inter};
+    return spans.cards > 0 ? spans[c] : util::CardSpan{.start = c * (inter / cards), .len = inter / cards};
+  }
+  int inter_local() const { return span().len; }    // routed h columns on this card
+  int inter_start() const { return span().start; }  // the first of them among the expert's columns
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
 };
 
-// Byte offsets of the sections inside one expert blob (the qwen38 ExpertLayout):
-// gate|up codes W4 [hidden/128][2 inter/16][1024] in the s4 operand order (pack.hpp w4_blocks_to_s4)
-// down codes W4 [inter/128][hidden/16][1024] in pack_w4_gptq's nibble order
-// gate|up scales fp16 [hidden/128][2 inter]
-// down scales fp16 [inter/128][hidden]
-struct MoeBlobLayout {
-  size_t gu_codes = 0, dn_codes = 0, gu_scales = 0, dn_scales = 0;
-};
+// Throws std::invalid_argument("<who>: <fault>") unless this card's routed columns can be read in `piece`-column
+// pieces (tp_blob.hpp's kMoeSpan*). Under tp a shape with a table must carry one span per card and the spans must tile
+// the expert's columns; the fault names the span and what it has to start and end on.
+inline void moe_check_columns(const MoeShape &s, int piece, std::string_view who) {
+  if (!s.tp) return moe_check_span(s.span(), s.inter, piece, who);
+  if (s.spans.cards == 0) {  // the equal split: whole pieces on every card
+    if (s.cards < 1 || s.inter % s.cards) throw std::invalid_argument(std::string(who) + ": the expert columns do not split over the cards");
+    return moe_check_span(s.span(), s.inter, piece, who);
+  }
+  if (s.spans.cards != s.cards)
+    throw std::invalid_argument(std::string(who) + ": the shape carries spans of the expert columns for " + std::to_string(s.spans.cards) + " cards and runs on " +
+                                std::to_string(s.cards) + "; set MoeShape::spans for every card (moe_even_spans is the equal split)");
+  moe_check_spans(s.spans, s.inter, piece, who);
+}
 
 struct MoeWeights {
   DenseWeights router;  // bf16 [E + 1 -> padded][hidden]; row E = the shared gate ([E -> padded] when !MoeShape::shared_gate)
@@ -361,27 +380,6 @@ struct HcShape;
 bool moe_combine_norm_supported(const HcShape &hs, int rows, const MoeWire *wire);
 sycl::event moe_combine_norm(sycl::queue &q, const MoeCombine &mc, const HcShape &hs, moe_bf16 *res, const float *inj, int inj_ld, int inj_col,
                              const moe_bf16 *norm_w, moe_bf16 *xn);
-
-// Per-card blob of an expert under MoeShape:tp: card c's 1/cards of the intermediate columns.
-// gate|up codes W4 [hidden/128][2 inter_c/16][1024] (this card's gate tiles, then its up tiles)
-// down codes W4 [inter_c/P][hidden/16][P x 8] (P-k pieces of the full 128-k blocks, P = moe_tp_piece)
-// gate|up scales fp16 [hidden/128][2 inter_c]
-// down scales fp16 [moe_tp_scale_rows][hidden] (the 128-k groups the card's pieces touch)
-// inter_c = inter / cards must be a multiple of 32. stride: bytes rounded up to 1 KiB (every block stays 1024-aligned).
-MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride);
-// The down codes' k piece: 64-k half blocks while inter_c is a multiple of 64 (TP1 / TP2), 32-k quarter blocks
-// otherwise (TP4's 640 / 4 = 160 columns per card).
-inline constexpr int moe_tp_piece(int inter_c) { return inter_c % 64 == 0 ? 64 : 32; }
-// 128-k groups a card's pieces touch (the most over the cards): ceil(nh / 2) for halves.
-inline int moe_tp_scale_rows(int inter, int cards) {
-  const int ic = inter / cards, pk = moe_tp_piece(ic), np = ic / pk, pg = 128 / pk;
-  int rows = 0;
-  for (int c = 0; c < cards; ++c) rows = std::max(rows, (c * np + np - 1) / pg - c * np / pg + 1);
-  return rows;
-}
-// Card c's per-card blob from a full blob (`full` in `full_lay, the qwen38 / pack_w4_gptq layout).
-void moe_split_tp(const MoeBlobLayout &full_lay, int hidden, int inter, int cards, int card, const uint8_t *full, const MoeBlobLayout &tp_lay,
-                  uint8_t *out);
 
 // Launch 2 alone (tests): logits fp32 [row_shape(rows)][ld] (column E = the shared gate logit when MoeShape::shared_gate).
 // route_bias: device fp32 [experts], read when MoeShape::route_bias (sigmoid_norm).

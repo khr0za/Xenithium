@@ -142,30 +142,32 @@ struct Bank {
 };
 
 // ---- the two 8-bit formats' host side behind one face ------------------------------------------------------------
-k::Fp8ExpertLayout layout_of(const Bank &b, int cards) { return b.i8 ? k::i8_expert_layout(b.H, b.I, cards) : k::fp8_expert_layout(b.H, b.I, cards); }
+k::Fp8ExpertLayout layout_of(const Bank &b, const xenithium::util::CardSpan &span) {
+  return b.i8 ? k::i8_expert_layout(b.H, b.I, span) : k::fp8_expert_layout(b.H, b.I, span);
+}
 struct GateUpRef {
   std::vector<float> g, h;
   bool order_free = true;
 };
-// One row of expert e on card `card` (FP8: one k part, moe_rows' order; int8: its fixed parts).
-GateUpRef gate_up_ref(const Bank &b, const k::Fp8ExpertLayout &lay, int e, int card, const float *x) {
+// One row of expert e on the card whose layout `lay` is (FP8: one k part, moe_rows' order; int8: its fixed parts).
+GateUpRef gate_up_ref(const Bank &b, const k::Fp8ExpertLayout &lay, int e, const float *x) {
   if (b.i8) {
-    k::I8GateUpRef r = k::i8_gate_up_ref(lay, b.src.at(e).view8(), card, x, 1);
+    k::I8GateUpRef r = k::i8_gate_up_ref(lay, b.src.at(e).view8(), x, 1);
     return {std::move(r.g), std::move(r.h), r.order_free};
   }
-  k::Fp8GateUpRef r = k::fp8_gate_up_ref(lay, b.src.at(e).view(), card, x, 1, 1);
+  k::Fp8GateUpRef r = k::fp8_gate_up_ref(lay, b.src.at(e).view(), x, 1, 1);
   return {std::move(r.g), std::move(r.h), r.order_free};
 }
 struct DownRef {
   std::vector<float> y;
   bool order_free = true;
 };
-DownRef down_ref(const Bank &b, const k::Fp8ExpertLayout &lay, int e, int card, const float *h, bool round_y) {
+DownRef down_ref(const Bank &b, const k::Fp8ExpertLayout &lay, int e, const float *h, bool round_y) {
   if (b.i8) {
-    k::I8DownRef r = k::i8_down_ref(lay, b.src.at(e).view8(), card, h, 1, round_y);
+    k::I8DownRef r = k::i8_down_ref(lay, b.src.at(e).view8(), h, 1, round_y);
     return {std::move(r.y), r.order_free};
   }
-  k::Fp8DownRef r = k::fp8_down_ref(lay, b.src.at(e).view(), card, h, 1, round_y);
+  k::Fp8DownRef r = k::fp8_down_ref(lay, b.src.at(e).view(), h, 1, round_y);
   return {std::move(r.y), r.order_free};
 }
 
@@ -500,29 +502,34 @@ T *up(xenithium::Fabric &f, const std::vector<T> &v, std::vector<void *> &mem) {
   mem.push_back(p);
   return p;
 }
-// cards / card: whose blobs (card 0's or card 1's half under TP2); every expert the bank holds, the rest of the table at
-// the first blob (never read: not routed). x: rows [R][H].
-Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std::vector<uint16_t> &xb, int R, int rows_cap = k::kStepRows32) {
+// cards / card: whose blobs (card 0's or card 1's span under TP2: `spans`, the equal halves when none is given); every
+// expert the bank holds, the rest of the table at
+// the first blob (never read: not routed). x: rows [R][H]. blocks: moe_rows gets the block list (MoeRowsScratch::blk), so
+// it runs the block kernels (moe_rows_fp8_gate_up_blk / _down_blk) instead of the segment ones. rows_cap 64: the decode
+// scratch also holds the 64-row shape.
+Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std::vector<uint16_t> &xb, int R, bool blocks = false,
+             const xenithium::util::CardSpans &spans = {}, int rows_cap = k::kStepRows32) {
   Dev d;
   d.q = &f.compute(0);
   k::MoeShape &s = d.s;
   s = k::MoeShape{b.H, b.I, b.E, b.K, b.SI, cards, card};
   s.tp = true, s.format = b.i8 ? k::MoeWeightFormat::i8 : k::MoeWeightFormat::fp8;
-  s.rows_cap = rows_cap;  // 64: the decode scratch also holds the 64-row shape
+  s.spans = spans.cards > 0 ? spans : k::moe_even_spans(b.I, cards);
+  s.rows_cap = rows_cap;
   std::vector<uint16_t> rp(k::dense_packed_elems(b.router_n, b.H));
   k::pack_dense_bf16(b.router_bits.data(), b.router_n, b.H, rp.data());
   d.w.router = k::DenseWeights{up(f, rp, d.mem), nullptr, k::DenseKind::bf16, b.router_n, b.H};
   d.w.shared_gu = k::DenseWeights{up(f, b.sgu_p, d.mem), up(f, b.sgu_s, d.mem), k::DenseKind::i8, 2 * b.SI, b.H};
   d.w.shared_down = k::DenseWeights{up(f, b.sdn_p, d.mem), up(f, b.sdn_s, d.mem), k::DenseKind::i8, b.H, b.SI};
   size_t stride = 0;
-  d.w.blob = b.i8 ? k::moe_i8_blob(b.H, b.I, cards, &stride) : k::moe_fp8_blob(b.H, b.I, cards, &stride);
-  const k::Fp8ExpertLayout lay = layout_of(b, cards);
+  d.w.blob = b.i8 ? k::moe_i8_blob(b.H, b.I, s.span(), &stride) : k::moe_fp8_blob(b.H, b.I, s.span(), &stride);
+  const k::Fp8ExpertLayout lay = layout_of(b, s.span());
   std::vector<uint8_t> all(b.src.size() * stride);
   std::vector<int> idx(static_cast<size_t>(b.E), 0);
   int i = 0;
   for (const auto &[e, src] : b.src) {
-    if (b.i8) k::i8_pack_expert(lay, src.view8(), card, all.data() + static_cast<size_t>(i) * stride);
-    else k::fp8_pack_expert(lay, src.view(), card, all.data() + static_cast<size_t>(i) * stride);
+    if (b.i8) k::i8_pack_expert(lay, src.view8(), all.data() + static_cast<size_t>(i) * stride);
+    else k::fp8_pack_expert(lay, src.view(), all.data() + static_cast<size_t>(i) * stride);
     idx[static_cast<size_t>(e)] = i++;
   }
   const uint8_t *blobs = up(f, all, d.mem);
@@ -549,6 +556,10 @@ Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std
   rs.row = static_cast<int32_t *>(dev(z.row * 4));
   rs.seg = static_cast<int32_t *>(dev(z.seg * 4));
   rs.seg_n = static_cast<int32_t *>(dev(64));
+  if (blocks) {
+    rs.blk = static_cast<int32_t *>(dev(z.blk * 4));
+    rs.blk_n = static_cast<int32_t *>(dev(64));
+  }
   rs.h = static_cast<bf16 *>(dev(z.h * 2));
   rs.y = static_cast<bf16 *>(dev(z.y * 2));
   rs.sgu = static_cast<float *>(dev(z.sgu * 4));
@@ -636,11 +647,17 @@ constexpr uint8_t kPoison = 0xA5;  // fill of every output buffer before a launc
 constexpr uint16_t kPoison16 = 0xA5A5;
 constexpr uint32_t kPoison32 = 0xA5A5A5A5u;
 
+// "TP1", or the card and its span of the expert columns under TP2.
+std::string card_tag(const k::MoeShape &s) {
+  if (s.cards == 1) return "TP1";
+  return "TP2 card " + std::to_string(s.card) + " (columns " + std::to_string(s.inter_start()) + ".." + std::to_string(s.span().end()) + ")";
+}
+
 // The references of one card configuration, by (token row, expert): h from the exact x, the teacher h, y from it.
 class ExactRefs {
  public:
-  ExactRefs(const Bank &b, const std::vector<float> &x, DownData down, int cards, int card)
-      : b_(b), x_(x), down_(down), lay_(layout_of(b, cards)), card_(card) {}
+  ExactRefs(const Bank &b, const std::vector<float> &x, DownData down, const xenithium::util::CardSpan &span, int card)
+      : b_(b), x_(x), down_(down), lay_(layout_of(b, span)), card_(card) {}
   struct Pair {
     std::vector<float> h;        // [inter_c] from x (bf16 values)
     std::vector<float> h_teach;  // [inter_c] the down gates' input
@@ -649,7 +666,7 @@ class ExactRefs {
   const Pair &at(int row, int e, bool want_h) {
     Pair &p = pairs_[{row, e}];
     if (want_h && p.h.empty()) {
-      const GateUpRef r = gate_up_ref(b_, lay_, e, card_, x_.data() + static_cast<size_t>(row) * b_.H);
+      const GateUpRef r = gate_up_ref(b_, lay_, e, x_.data() + static_cast<size_t>(row) * b_.H);
       order_free_ &= r.order_free;
       for (const float g : r.g) {
         const float gb = k::bf16_value(k::bf16_bits(g));
@@ -659,8 +676,8 @@ class ExactRefs {
     }
     if (p.y.empty()) {
       p.h_teach = teacher_h(row, e);
-      const DownRef y = down_ref(b_, lay_, e, card_, p.h_teach.data(), false);
-      const DownRef yb = down_ref(b_, lay_, e, card_, p.h_teach.data(), true);
+      const DownRef y = down_ref(b_, lay_, e, p.h_teach.data(), false);
+      const DownRef yb = down_ref(b_, lay_, e, p.h_teach.data(), true);
       order_free_ &= y.order_free && yb.order_free;
       p.y = y.y, p.y_bf16 = yb.y;
       if (down_ == DownData::all_codes_one_hot) note_codes(p.h_teach, e);
@@ -679,7 +696,7 @@ class ExactRefs {
  private:
   std::vector<float> teacher_h(int row, int e) const {
     std::mt19937 rng(static_cast<uint32_t>(row) * 1000003u + static_cast<uint32_t>(e) * 7919u + static_cast<uint32_t>(card_) * 13u);
-    std::vector<float> h(static_cast<size_t>(lay_.inter_c), 0.f);
+    std::vector<float> h(static_cast<size_t>(lay_.span.len), 0.f);
     if (down_ == DownData::window_dense) {
       std::uniform_int_distribution<int> ui(-kTeacherHMax, kTeacherHMax);
       for (auto &v : h) v = static_cast<float>(ui(rng));
@@ -691,7 +708,7 @@ class ExactRefs {
   void note_codes(const std::vector<float> &h, int e) {
     const size_t kk = static_cast<size_t>(std::find(h.begin(), h.end(), 1.f) - h.begin());
     const uint8_t *down = b_.src.at(e).d.data();
-    for (int n = 0; n < b_.H; ++n) codes_.insert(down[static_cast<size_t>(n) * b_.I + static_cast<size_t>(card_) * lay_.inter_c + kk]);
+    for (int n = 0; n < b_.H; ++n) codes_.insert(down[static_cast<size_t>(n) * b_.I + static_cast<size_t>(lay_.span.start) + kk]);
   }
   const Bank &b_;
   const std::vector<float> &x_;
@@ -769,7 +786,7 @@ void exact_decode(Dev &d, const Bank &b, ExactRefs &refs, const std::vector<int>
   const k::MoeShape s0 = d.s;
   const int H = b.H, E = b.E, K = b.K, IC = s0.inter_local(), HW = std::max(s0.inter, s0.shared_inter);
   const auto random_routes = chosen_routes(k::kStepRows64, E, K, 4242u);
-  const std::string tag = b.name + " decode " + (s0.cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(s0.card));
+  const std::string tag = b.name + " decode " + card_tag(s0);
   for (const int rows : rows_list) {
     const int M = k::row_shape(rows), live = live_slots(s0, rows);
     const auto routes = M > k::kStepRows32 ? ragged_routes(random_routes, rows, K) : random_routes;
@@ -850,7 +867,7 @@ void exact_rows(Dev &d, const Bank &b, ExactRefs &refs, int R, const std::vector
   sycl::queue &q = *d.q;
   const k::MoeShape &s = d.s;
   const int H = b.H, IC = s.inter_local();
-  const std::string tag = b.name + " rows " + (s.cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(s.card));
+  const std::string tag = b.name + (d.rs.blk ? " rows (blocks) " : " rows ") + card_tag(s);
   for (const int M : m_list) {
     k::MoeRowsWire rw;
     rw.split = true, rw.rows_max = R;
@@ -882,7 +899,8 @@ void exact_rows(Dev &d, const Bank &b, ExactRefs &refs, int R, const std::vector
     });
     q.memcpy(d.rs.h, teach.data(), teach.size() * 2).wait();
     q.memset(d.rs.y, kPoison, d.h_rows * H * 2).wait();
-    dev_rows_down(d, s, k::moe_rows_max_segs(s, M));
+    if (d.rs.blk) k::moe_rows_fp8_down_blk(q, s, k::moe_rows_max_blks(s, M), d.w, d.rs);  // the blocks moe_rows listed
+    else dev_rows_down(d, s, k::moe_rows_max_segs(s, M));
     q.wait_and_throw();
     const auto y = read16(q, d.rs.y, d.h_rows * H);
     BitCount c;
@@ -893,28 +911,53 @@ void exact_rows(Dev &d, const Bank &b, ExactRefs &refs, int R, const std::vector
   }
 }
 
-// Every card configuration (TP1; TP2 card 0, card 1) of one exact bank: decode 1-64 rows, moe_rows 1-37 rows.
+// The block kernels refuse a card whose columns have no block form, naming the columns it holds.
+bool blocks_refused(xenithium::Fabric &f, const Dev &d) {
+  try {
+    k::moe_rows_fp8_gate_up_blk(f.compute(0), d.s, 1, d.x, d.w, d.rs);
+  } catch (const std::invalid_argument &e) {
+    return std::string(e.what()).find("inter_local " + std::to_string(d.s.inter_local())) != std::string::npos;
+  }
+  return false;
+}
+
+// Every card configuration of one exact bank: one card; two cards at the equal split and at the uneven splits
+// 128 : 384 and 384 : 128 of the expert columns, each card's span against the reference of that span. Decode 1-64 rows
+// and moe_rows 1-37 rows on the segment kernels; moe_rows on the block kernels where the card's columns have a block
+// form, their refusal where not. The inputs make every sum exact in any order, so the cards' parts of y add up to the
+// one-card y at every split.
 void exact_kernel_gates(xenithium::Fabric &f, Bank &b, DownData down, bool gate_up) {
+  using xenithium::util::CardSpans;
   constexpr int R = 37;
   const auto x = exact_x(b.H, k::kStepRows64, 77u);
   const auto xb = bf_bits_of(x);
-  for (const auto &[cards, card] : std::vector<std::pair<int, int>>{{1, 0}, {2, 0}, {2, 1}}) {
-    ExactRefs refs(b, x, down, cards, card);
-    Dev d = make_dev(f, b, cards, card, xb, R, k::kStepRows64);
-    exact_decode(d, b, refs, {1, 2, 3, 5, 8, 13, 32, 33, 63, 64}, gate_up);
-    exact_rows(d, b, refs, R, {1, 16, R}, gate_up);
-    free_dev(f, d);
-    const std::string tag = b.name + " " + (cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(card));
-    expect(refs.premise(), tag + ": the inputs make every compared value unique (" + refs.premise_text() + ")");
-    if (down == DownData::all_codes_one_hot)
-      expect(refs.codes_read() == kFiniteCodes, tag + ": the one-hot rows read " + std::to_string(refs.codes_read()) + " of the " +
-                                                    std::to_string(kFiniteCodes) + " finite codes");
-  }
+  const std::vector<CardSpans> tables = {k::moe_even_spans(b.I, 1), k::moe_even_spans(b.I, 2), CardSpans{.of = {{{0, 128}, {128, 384}}}, .cards = 2},
+                                         CardSpans{.of = {{{0, 384}, {384, 128}}}, .cards = 2}};
+  for (const CardSpans &spans : tables)
+    for (int card = 0; card < spans.cards; ++card) {
+      ExactRefs refs(b, x, down, spans[card], card);
+      Dev d = make_dev(f, b, spans.cards, card, xb, R, false, spans, k::kStepRows64);
+      const std::string tag = b.name + " " + card_tag(d.s);
+      exact_decode(d, b, refs, {1, 2, 3, 5, 8, 13, 32, 33, 63, 64}, gate_up);
+      exact_rows(d, b, refs, R, {1, 16, R}, gate_up);
+      if (k::moe_rows_fp8_blk_shape(d.s)) {
+        Dev db = make_dev(f, b, spans.cards, card, xb, R, true, spans);
+        exact_rows(db, b, refs, R, {1, 16, R}, gate_up);
+        free_dev(f, db);
+      } else if (!b.i8) {  // (the int8 experts have the segment kernels alone)
+        expect(blocks_refused(f, d), tag + ": the block kernels refuse the card's " + std::to_string(d.s.inter_local()) + " columns by name");
+      }
+      free_dev(f, d);
+      expect(refs.premise(), tag + ": the inputs make every compared value unique (" + refs.premise_text() + ")");
+      if (down == DownData::all_codes_one_hot)
+        expect(refs.codes_read() == kFiniteCodes, tag + ": the one-hot rows read " + std::to_string(refs.codes_read()) + " of the " +
+                                                      std::to_string(kFiniteCodes) + " finite codes");
+    }
   if (b.i8) return;  // the int8 kernels have one k order at every ksplit
   // The reference's ksplit order (the decode kernel's KS parts) gives the same bits on order-free inputs.
-  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(b.H, b.I, 1);
-  const auto whole = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), 0, x.data(), 4, 1);
-  const auto parts = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), 0, x.data(), 4, 8);
+  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(b.H, b.I, k::moe_even_spans(b.I, 1)[0]);
+  const auto whole = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), x.data(), 4, 1);
+  const auto parts = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), x.data(), 4, 8);
   expect(whole.h == parts.h && whole.order_free && parts.order_free, b.name + ": fp8_gate_up_ref ksplit 8 == ksplit 1 on order-free inputs");
 }
 
@@ -924,7 +967,7 @@ void exact_kernel_gates(xenithium::Fabric &f, Bank &b, DownData down, bool gate_
 // slot's h and out counted (two compilations of one expression: fused.hpp).
 void test_decode(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, const std::vector<int> &rows_list) {
   const int R = static_cast<int>(x.size()) / b.H;
-  Dev d = make_dev(f, b, 1, 0, bf_bits_of(x), R, k::kStepRows64);
+  Dev d = make_dev(f, b, 1, 0, bf_bits_of(x), R, false, {}, k::kStepRows64);
   const int HW = std::max(d.s.inter, d.s.shared_inter), K = d.s.topk;
   struct Form {
     int ks;
@@ -1014,6 +1057,7 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
   char what[500];
   k::MoeShape s1{H, I, E, K, b.SI, 1, 0};
   s1.tp = true, s1.down_bf16 = true;  // moe_rows rounds each y_e to bf16
+  s1.spans = k::moe_even_spans(I, 1);
   k::MoeRefOut o;
   k::moe_ref(s1, M, x.data(), b.ref, o);
   {  // TP1 whole
@@ -1042,20 +1086,31 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
     std::snprintf(what, sizeof what, "%s rows TP1 m %d: run-to-run bit-identical%s", b.name.c_str(), M, b.i8 ? "" : ", a8 refused");
     expect(again == got && a8_refused, what);
     free_dev(f, d);
+    Dev db = make_dev(f, b, 1, 0, xb, R, true);
+    k::moe_rows(*db.q, db.s, M, db.x, db.w, db.rs, nullptr, 0, db.out, false);
+    db.q->wait_and_throw();
+    std::snprintf(what, sizeof what, "%s rows TP1 m %d: the block kernels' out == the segment kernels' bit for bit", b.name.c_str(), M);
+    expect(read16(*db.q, db.out, static_cast<size_t>(M) * H) == got, what);
+    free_dev(f, db);
   }
   // TP2 halves: each card's fp32 sum of w x bf16(y_c) in split mode
   std::vector<float> part[2];
-  bool ids_ok = true;
-  for (int c = 0; c < 2; ++c) {
-    Dev d = make_dev(f, b, 2, c, xb, R);
-    k::MoeRowsWire rw;
-    rw.split = true, rw.rows_max = R;
-    k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, &rw, 0, d.out, false);
-    d.q->wait_and_throw();
-    part[c] = read_back<float>(*d.q, d.rs.part, static_cast<size_t>(M) * H);
-    ids_ok &= ids_equal(read_back<int32_t>(*d.q, d.rs.ids, static_cast<size_t>(M) * K), o.ids, M, K);
-    free_dev(f, d);
-  }
+  bool ids_ok = true, blocks_equal = true;
+  for (int c = 0; c < 2; ++c)
+    for (const bool blocks : {false, true}) {
+      Dev d = make_dev(f, b, 2, c, xb, R, blocks);
+      k::MoeRowsWire rw;
+      rw.split = true, rw.rows_max = R;
+      k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, &rw, 0, d.out, false);
+      d.q->wait_and_throw();
+      const auto p = read_back<float>(*d.q, d.rs.part, static_cast<size_t>(M) * H);
+      if (blocks) blocks_equal &= std::memcmp(p.data(), part[c].data(), p.size() * sizeof(float)) == 0;
+      else part[c] = p;
+      ids_ok &= ids_equal(read_back<int32_t>(*d.q, d.rs.ids, static_cast<size_t>(M) * K), o.ids, M, K);
+      free_dev(f, d);
+    }
+  std::snprintf(what, sizeof what, "%s rows TP2 m %d: each card's block-kernel sum == its segment-kernel sum bit for bit", b.name.c_str(), M);
+  expect(blocks_equal, what);
   // The TP2 reference rounds each card's y_e half to bf16, as moe_rows does
   std::vector<double> pref(static_cast<size_t>(M) * H, 0.0);
   for (int r = 0; r < M; ++r)
@@ -1182,7 +1237,7 @@ void test_rows_a8(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, in
     Dev d = make_dev(f, b, cards, card, xb, R);
     const k::MoeShape &s = d.s;
     const int IC = s.inter_local();
-    const k::I8ExpertLayout lay = layout_of(b, cards);
+    const k::I8ExpertLayout lay = layout_of(b, s.span());
     k::MoeRowsWire rw;
     rw.split = true, rw.rows_max = R;
     const k::MoeRowsWire *wire = cards > 1 ? &rw : nullptr;
@@ -1236,8 +1291,8 @@ void test_rows_a8(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, in
       std::vector<float> xs(static_cast<size_t>(n) * H);
       for (int j = 0; j < n; ++j)
         std::copy_n(x.begin() + static_cast<std::ptrdiff_t>(row[static_cast<size_t>(p0 + j)]) * H, H, xs.begin() + static_cast<std::ptrdiff_t>(j) * H);
-      const k::I8GateUpRef gr = k::i8_gate_up_a8_ref(lay, b.src.at(e).view8(), card, xs.data(), n);
-      const k::I8DownRef yr = k::i8_down_a8_ref(lay, b.src.at(e).view8(), card, h.data() + static_cast<size_t>(p0) * IC, n);
+      const k::I8GateUpRef gr = k::i8_gate_up_a8_ref(lay, b.src.at(e).view8(), xs.data(), n);
+      const k::I8DownRef yr = k::i8_down_a8_ref(lay, b.src.at(e).view8(), h.data() + static_cast<size_t>(p0) * IC, n);
       bh.add_rows(h.data() + static_cast<size_t>(p0) * IC, as_double(gr.h).data(), gr.h.size(), static_cast<size_t>(IC));
       by.add_rows(y.data() + static_cast<size_t>(p0) * H, as_double(yr.y).data(), yr.y.size(), static_cast<size_t>(H));
     }
@@ -1270,7 +1325,7 @@ void test_rows_a8(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, in
 // moe_rows (bf16). The step's out rows are printed, not gated: the shared expert and the combine are not this file's.
 void test_row_invariance(xenithium::Fabric &f, Bank &b, const std::vector<float> &x) {
   const int R = static_cast<int>(x.size()) / b.H, H = b.H, I = b.I, K = b.K;
-  Dev d = make_dev(f, b, 1, 0, bf_bits_of(x), R, k::kStepRows64);
+  Dev d = make_dev(f, b, 1, 0, bf_bits_of(x), R, false, {}, k::kStepRows64);
   const int HW = std::max(d.s.inter, d.s.shared_inter);
   struct Seen {
     std::vector<uint16_t> h;
@@ -1364,12 +1419,13 @@ void load_routed(Bank &b, const std::vector<float> &x, int rows) {
 
 // The host packer's layout and bytes against the definition, element by element (a few experts, both cards).
 void test_pack(Bank &b) {
-  const k::Fp8ExpertLayout l2 = k::fp8_expert_layout(b.H, b.I, 2);
+  const xenithium::util::CardSpans halves = k::moe_even_spans(b.I, 2);
+  const k::Fp8ExpertLayout l2 = k::fp8_expert_layout(b.H, b.I, halves[0]);  // card 1's sections sit at the same offsets: the halves are alike
   bool ok = l2.stride % 1024 == 0 && l2.dn_codes == static_cast<size_t>(b.H) * b.I && l2.gu_scales == l2.dn_codes + static_cast<size_t>(b.H) * b.I / 2;
   std::vector<uint8_t> blob(l2.stride);
   const auto &[e, src] = *b.src.begin();
   for (int c = 0; c < 2 && ok; ++c) {
-    k::fp8_pack_expert(l2, src.view(), c, blob.data());
+    k::fp8_pack_expert(k::fp8_expert_layout(b.H, b.I, halves[c]), src.view(), blob.data());
     const int IC = b.I / 2, TI = IC / 16, T = b.H / 16;
     for (int n = 0; n < IC && ok; n += 37)
       for (int kk = 0; kk < b.H; kk += 13) {

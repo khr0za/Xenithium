@@ -3,8 +3,10 @@
 // this engine (POSIX sockets; TLS by util/tls).
 #include "xenithium/util/fetch.hpp"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -14,6 +16,8 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 
@@ -31,6 +35,12 @@ std::string lower(std::string s) {
   return s;
 }
 
+std::string seconds_text(double s) {
+  char text[32];
+  std::snprintf(text, sizeof text, "%g", s);
+  return text;
+}
+
 struct Fd {
   int fd = -1;
   ~Fd() {
@@ -40,7 +50,8 @@ struct Fd {
 
 bool wait_fd(int fd, short ev, Clock::time_point deadline) {
   for (;;) {
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    // rounded up, so "timed out" means the deadline has passed (a request's later fetches then see it spent)
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
     if (left <= 0) return false;
     pollfd p{fd, ev, 0};
     const int r = ::poll(&p, 1, static_cast<int>(std::min<long long>(left, INT_MAX)));
@@ -49,14 +60,87 @@ bool wait_fd(int fd, short ev, Clock::time_point deadline) {
   }
 }
 
-// A non-blocking connected socket to host:port within the deadline.
-bool dial(const std::string &host, const std::string &port, Clock::time_point deadline, Fd &s, std::string &err) {
+// An IPv4 address (host order) outside every range public_address refuses. The ranges are IANA's special-purpose
+// registry (RFC 6890 and its updates) less the few that route publicly (192.88.99/24 is deprecated and refused too).
+bool public_ipv4(uint32_t a) {
+  struct Range {
+    uint32_t net;
+    int bits;
+  };
+  static constexpr Range kNotPublic[] = {
+      {0x00000000, 8},   // 0/8 "this network"
+      {0x0A000000, 8},   // 10/8 private
+      {0x64400000, 10},  // 100.64/10 shared (carrier NAT)
+      {0x7F000000, 8},   // 127/8 loopback
+      {0xA9FE0000, 16},  // 169.254/16 link-local, cloud metadata
+      {0xAC100000, 12},  // 172.16/12 private
+      {0xC0000000, 24},  // 192.0.0/24 protocol assignments
+      {0xC0000200, 24},  // 192.0.2/24 documentation
+      {0xC0586300, 24},  // 192.88.99/24 6to4 relay (deprecated)
+      {0xC0A80000, 16},  // 192.168/16 private
+      {0xC6120000, 15},  // 198.18/15 benchmarking
+      {0xC6336400, 24},  // 198.51.100/24 documentation
+      {0xCB007100, 24},  // 203.0.113/24 documentation
+      {0xE0000000, 4},   // 224/4 multicast
+      {0xF0000000, 4},   // 240/4 reserved, broadcast
+  };
+  for (const Range &r : kNotPublic)
+    if ((a >> (32 - r.bits)) == (r.net >> (32 - r.bits))) return false;
+  return true;
+}
+
+uint32_t ipv4_at(const uint8_t *p) {
+  return static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 | static_cast<uint32_t>(p[2]) << 8 | p[3];
+}
+
+// An IPv6 address outside every range public_address refuses; one that carries an IPv4 address is judged by it.
+bool public_ipv6(const uint8_t (&a)[16]) {
+  constexpr uint8_t kMapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};  // ::ffff:0:0/96
+  constexpr uint8_t kNat64[12] = {0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};  // 64:ff9b::/96
+  if (std::equal(a, a + 12, kMapped) || std::equal(a, a + 12, kNat64)) return public_ipv4(ipv4_at(a + 12));
+  if (a[0] == 0x20 && a[1] == 0x02) return public_ipv4(ipv4_at(a + 2));  // 2002::/16 6to4
+  if (std::all_of(a, a + 12, [](uint8_t b) { return b == 0; })) return false;  // ::, ::1, IPv4-compatible
+  if (a[0] == 0x01 && a[1] == 0 && std::all_of(a + 2, a + 8, [](uint8_t b) { return b == 0; })) return false;  // 100::/64 discard
+  if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x0d && a[3] == 0xb8) return false;  // 2001:db8::/32 documentation
+  if ((a[0] & 0xfe) == 0xfc) return false;  // fc00::/7 unique local
+  if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return false;  // fe80::/10 link-local
+  if (a[0] == 0xff) return false;  // ff00::/8 multicast
+  return true;
+}
+
+bool public_sockaddr(const sockaddr *sa) {
+  if (sa->sa_family == AF_INET) return public_ipv4(ntohl(reinterpret_cast<const sockaddr_in *>(sa)->sin_addr.s_addr));
+  if (sa->sa_family == AF_INET6) {
+    uint8_t a[16];
+    std::memcpy(a, reinterpret_cast<const sockaddr_in6 *>(sa)->sin6_addr.s6_addr, sizeof a);
+    return public_ipv6(a);
+  }
+  return false;
+}
+
+std::string numeric_host(const sockaddr *sa, socklen_t len) {
+  char text[NI_MAXHOST] = "?";
+  ::getnameinfo(sa, len, text, sizeof text, nullptr, 0, NI_NUMERICHOST);
+  return text;
+}
+
+// Which addresses a fetch may connect to: a host the operator listed may be anywhere, any other only public.
+enum class Reach : uint8_t { public_only, any };
+
+// A non-blocking connected socket to host:port within the deadline. Each address is judged before it is dialled,
+// and the socket connects to that address, so a second DNS answer cannot swap a refused address in.
+bool dial(const std::string &host, const std::string &port, Reach reach, Clock::time_point deadline, Fd &s, std::string &err) {
   addrinfo hints{}, *res = nullptr;
   hints.ai_socktype = SOCK_STREAM;
   if (const int r = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res); r != 0)
     return err = "cannot resolve " + host + ": " + gai_strerror(r), false;
   std::string last = "no address";
   for (addrinfo *a = res; a; a = a->ai_next) {
+    if (reach == Reach::public_only && !public_sockaddr(a->ai_addr)) {
+      last = numeric_host(a->ai_addr, a->ai_addrlen) +
+             " is an address of this machine or a private network; list the host in XEN_MEDIA_DOMAINS to allow it";
+      continue;
+    }
     s.fd = ::socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
     if (s.fd < 0) continue;
     int rc = ::connect(s.fd, a->ai_addr, a->ai_addrlen);
@@ -261,9 +345,14 @@ std::vector<std::string> split_domains(const std::string &list) {
   return out;
 }
 
-bool fetch_url(const std::string &url0, const FetchOptions &opt, std::string &body, std::string &err) {
+bool fetch_url(const std::string &url0, const FetchOptions &opt, FetchBudget &budget, std::string &body, std::string &err) {
   if (!opt.enabled) return err = "http(s) URLs are off on this server (XEN_MEDIA_URLS=0): send the media as a base64 data: URL", false;
-  const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(opt.timeout_s * 1000));
+  const auto deadline = budget.deadline;
+  if (Clock::now() >= deadline)
+    return err = "fetching " + url0.substr(0, 200) + ": the request's downloads took longer than XEN_MEDIA_TIMEOUT (" + seconds_text(opt.timeout_s) +
+                 " s) together",
+           false;
+  const Reach reach = opt.allowed_domains.empty() ? Reach::public_only : Reach::any;
   std::string url = url0;
   for (int hop = 0;; ++hop) {
     UrlParts u;
@@ -275,7 +364,7 @@ bool fetch_url(const std::string &url0, const FetchOptions &opt, std::string &bo
     std::string why;
     if (https && !tls::available(&why)) return err = why, false;
     Fd s;
-    if (!dial(u.host, u.port, deadline, s, err)) return false;
+    if (!dial(u.host, u.port, reach, deadline, s, err)) return false;
     Stream st;
     st.fd = s.fd;
     if (https) {
@@ -326,25 +415,28 @@ bool fetch_url(const std::string &url0, const FetchOptions &opt, std::string &bo
     if (status < 200 || status >= 300)
       return err = "fetching " + url.substr(0, 200) + ": HTTP " + std::to_string(status), false;
 
-    // the body
+    // the body, within what the request's budget has left
     body.clear();
+    const size_t cap = budget.bytes_left;
     const std::string te = lower(header("transfer-encoding")), cl = header("content-length");
-    const std::string too_big = "the media at " + url.substr(0, 200) + " is larger than " + std::to_string(opt.max_bytes >> 20) + " MiB";
+    const std::string too_big = cap < opt.max_bytes ? "the media at " + url.substr(0, 200) + " goes past the request's download cap: its links take at most " +
+                                                          std::to_string(opt.max_bytes >> 20) + " MiB together"
+                                                    : "the media at " + url.substr(0, 200) + " is larger than " + std::to_string(opt.max_bytes >> 20) + " MiB";
     if (te.find("chunked") != std::string::npos) {
       Dechunk dc;
-      if (!dc.feed(rest.data(), rest.size(), body, opt.max_bytes)) return err = dc.bad ? "fetching " + u.host + ": bad chunked body" : too_big, false;
+      if (!dc.feed(rest.data(), rest.size(), body, cap)) return err = dc.bad ? "fetching " + u.host + ": bad chunked body" : too_big, false;
       while (dc.st != Dechunk::end) {
         std::string rerr;
         const long n = st.read(buf, sizeof buf, deadline, rerr);
         if (n < 0) return err = "fetching " + u.host + ": " + rerr, false;
         if (n == 0) return err = "fetching " + u.host + ": truncated chunked body", false;
-        if (!dc.feed(buf, static_cast<size_t>(n), body, opt.max_bytes)) return err = dc.bad ? "fetching " + u.host + ": bad chunked body" : too_big, false;
+        if (!dc.feed(buf, static_cast<size_t>(n), body, cap)) return err = dc.bad ? "fetching " + u.host + ": bad chunked body" : too_big, false;
       }
     } else if (!cl.empty()) {
       char *endp = nullptr;
       const unsigned long long want = std::strtoull(cl.c_str(), &endp, 10);
       if (endp == cl.c_str()) return err = "fetching " + u.host + ": bad Content-Length", false;
-      if (want > opt.max_bytes) return err = too_big, false;
+      if (want > cap) return err = too_big, false;
       body = std::move(rest);
       while (body.size() < want) {
         std::string rerr;
@@ -357,25 +449,53 @@ bool fetch_url(const std::string &url0, const FetchOptions &opt, std::string &bo
     } else {  // to the end of the connection
       body = std::move(rest);
       for (;;) {
-        if (body.size() > opt.max_bytes) return err = too_big, false;
+        if (body.size() > cap) return err = too_big, false;
         std::string rerr;
         const long n = st.read(buf, sizeof buf, deadline, rerr);
         if (n < 0) return err = "fetching " + u.host + ": " + rerr, false;
         if (n == 0) break;
         body.append(buf, static_cast<size_t>(n));
       }
+      if (body.size() > cap) return err = too_big, false;
     }
     if (st.t) st.t->shutdown();
+    budget.bytes_left -= body.size();
     return true;
   }
 }
 
-bool load_media_url(const std::string &url, const FetchOptions &opt, std::string &bytes, std::string &err) {
+bool fetch_url(const std::string &url, const FetchOptions &opt, std::string &body, std::string &err) {
+  FetchBudget budget = fetch_budget(opt);
+  return fetch_url(url, opt, budget, body, err);
+}
+
+FetchBudget fetch_budget(const FetchOptions &opt) {
+  const auto timeout = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(opt.timeout_s));
+  return {.deadline = Clock::now() + timeout, .bytes_left = opt.max_bytes};
+}
+
+bool public_address(std::string_view ip) {
+  const std::string text(ip);
+  in_addr v4{};
+  if (::inet_pton(AF_INET, text.c_str(), &v4) == 1) return public_ipv4(ntohl(v4.s_addr));
+  in6_addr v6{};
+  if (::inet_pton(AF_INET6, text.c_str(), &v6) != 1) return false;
+  uint8_t a[16];
+  std::memcpy(a, v6.s6_addr, sizeof a);
+  return public_ipv6(a);
+}
+
+bool load_media_url(const std::string &url, const FetchOptions &opt, FetchBudget &budget, std::string &bytes, std::string &err) {
   if (url.rfind("data:", 0) == 0) return parse_data_url(url, bytes, err);
   const std::string scheme = lower(url.substr(0, url.find(':')));
-  if (scheme == "http" || scheme == "https") return fetch_url(url, opt, bytes, err);
+  if (scheme == "http" || scheme == "https") return fetch_url(url, opt, budget, bytes, err);
   if (scheme == "file") return err = "file: URLs are not accepted: send the media as a data: or http(s) URL", false;
   return err = "unsupported media URL (data:, http:// or https://): " + url.substr(0, 64), false;
+}
+
+bool load_media_url(const std::string &url, const FetchOptions &opt, std::string &bytes, std::string &err) {
+  FetchBudget budget = fetch_budget(opt);
+  return load_media_url(url, opt, budget, bytes, err);
 }
 
 }  // namespace xenithium:util

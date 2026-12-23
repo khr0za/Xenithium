@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -202,7 +203,44 @@ bool smart_resize(int height, int width, int factor, int64_t min_pixels, int64_t
   return true;
 }
 
-void resize_bicubic_u8(const util::Image &in, int ow, int oh, util::Image &out) {
+namespace {
+
+// Horizontal pass, rows [y0, y1): each row of `in` resampled along x into the same row of `out` (ow wide).
+void resize_rows_x(const util::Image &in, const Taps &t, int ow, util::Image &out, int64_t y0, int64_t y1) {
+  const int iw = in.w;
+  for (int64_t y = y0; y < y1; ++y) {
+    const uint8_t *row = in.rgb.data() + static_cast<size_t>(y) * iw * 3;
+    uint8_t *o = out.rgb.data() + static_cast<size_t>(y) * ow * 3;
+    for (int x = 0; x < ow; ++x) {
+      const int16_t *k = t.w.data() + static_cast<size_t>(x) * t.ksize;
+      const int x0 = t.xmin[static_cast<size_t>(x)], n = t.xsize[static_cast<size_t>(x)];
+      for (int c = 0; c < 3; ++c) {
+        int32_t s = 1 << (t.prec - 1);
+        for (int j = 0; j < n; ++j) s += static_cast<int32_t>(row[(x0 + j) * 3 + c]) * k[j];
+        o[x * 3 + c] = clip_shift(s, t.prec);
+      }
+    }
+  }
+}
+
+// Vertical pass, output rows [y0, y1): each from the taps' rows of `src` (the same width).
+void resize_rows_y(const util::Image &src, const Taps &t, util::Image &out, int64_t y0, int64_t y1) {
+  const int rw = src.w * 3;
+  for (int64_t y = y0; y < y1; ++y) {
+    const int16_t *k = t.w.data() + static_cast<size_t>(y) * t.ksize;
+    const int first = t.xmin[static_cast<size_t>(y)], n = t.xsize[static_cast<size_t>(y)];
+    uint8_t *o = out.rgb.data() + static_cast<size_t>(y) * rw;
+    for (int i = 0; i < rw; ++i) {
+      int32_t s = 1 << (t.prec - 1);
+      for (int j = 0; j < n; ++j) s += static_cast<int32_t>(src.rgb[static_cast<size_t>(first + j) * rw + i]) * k[j];
+      o[i] = clip_shift(s, t.prec);
+    }
+  }
+}
+
+}  // namespace
+
+void resize_bicubic_u8(const util::Image &in, int ow, int oh, util::Image &out, util::Workers &workers) {
   const int iw = in.w, ih = in.h;
   util::Image tmp;
   const util::Image *src = &in;
@@ -210,40 +248,24 @@ void resize_bicubic_u8(const util::Image &in, int ow, int oh, util::Image &out) 
     const Taps t = taps(iw, ow);
     tmp.w = ow, tmp.h = ih;
     tmp.rgb.resize(static_cast<size_t>(ow) * ih * 3);
-    for (int y = 0; y < ih; ++y) {
-      const uint8_t *row = in.rgb.data() + static_cast<size_t>(y) * iw * 3;
-      uint8_t *o = tmp.rgb.data() + static_cast<size_t>(y) * ow * 3;
-      for (int x = 0; x < ow; ++x) {
-        const int16_t *k = t.w.data() + static_cast<size_t>(x) * t.ksize;
-        const int x0 = t.xmin[static_cast<size_t>(x)], n = t.xsize[static_cast<size_t>(x)];
-        for (int c = 0; c < 3; ++c) {
-          int32_t s = 1 << (t.prec - 1);
-          for (int j = 0; j < n; ++j) s += static_cast<int32_t>(row[(x0 + j) * 3 + c]) * k[j];
-          o[x * 3 + c] = clip_shift(s, t.prec);
-        }
-      }
-    }
+    workers.for_ranges(ih, util::kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) { resize_rows_x(in, t, ow, tmp, y0, y1); });
     src = &tmp;
   }
   if (oh != ih) {  // vertical pass
     const Taps t = taps(ih, oh);
     out.w = ow, out.h = oh;
     out.rgb.resize(static_cast<size_t>(ow) * oh * 3);
-    const int rw = ow * 3;
-    for (int y = 0; y < oh; ++y) {
-      const int16_t *k = t.w.data() + static_cast<size_t>(y) * t.ksize;
-      const int y0 = t.xmin[static_cast<size_t>(y)], n = t.xsize[static_cast<size_t>(y)];
-      uint8_t *o = out.rgb.data() + static_cast<size_t>(y) * rw;
-      for (int i = 0; i < rw; ++i) {
-        int32_t s = 1 << (t.prec - 1);
-        for (int j = 0; j < n; ++j) s += static_cast<int32_t>(src->rgb[static_cast<size_t>(y0 + j) * rw + i]) * k[j];
-        o[i] = clip_shift(s, t.prec);
-      }
-    }
+    workers.for_ranges(oh, util::kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) { resize_rows_y(*src, t, out, y0, y1); });
   } else if (src == &tmp) {
     out = std::move(tmp);
-  } else {
-    out = in;
+  } else {  // the size the tower takes already: a copy, by rows so each thread maps its own pages
+    out.w = iw, out.h = ih;
+    out.rgb.clear(), out.rgb.resize(in.rgb.size());
+    const size_t row_bytes = static_cast<size_t>(iw) * 3;
+    workers.for_ranges(ih, util::kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) {
+      std::memcpy(out.rgb.data() + static_cast<size_t>(y0) * row_bytes, in.rgb.data() + static_cast<size_t>(y0) * row_bytes,
+                  static_cast<size_t>(y1 - y0) * row_bytes);
+    });
   }
 }
 
@@ -255,84 +277,156 @@ int vision_tokens(const VisionConfig &vc, int height, int width, int64_t max_pix
 
 namespace {
 
-// Steps 3-4 and the tables for frames[T] of the same H x W (an image: the one resized frame twice).
-void fill_input(const VisionConfig &vc, const util::Image *const *frames, VisionInput &out) {
-  const int H = frames[0]->h, W = frames[0]->w;
-  const int P = vc.patch, M = vc.merge, T = vc.temporal, C = vc.in_ch;
-  const int gh = H / P, gw = W / P;
-  out.gh = gh, out.gw = gw, out.height = H, out.width = W;
+// What every patch of one fill_input call reads: the sample -> bf16 table and the rotary cos / sin of each grid row
+// and column (a patch's angles depend on its row or its column only, so they are taken once per row / column).
+struct PatchTables {
+  uint16_t lut[3][256] = {};  // bf16 of (v - mean / rescale) / (std / rescale) in fp32, per channel
+  int nf = 0;  // rotary frequencies per axis (head_dim / 4)
+  std::vector<float> row_cos, row_sin, col_cos, col_sin;  // [gh][nf], [gw][nf]: fp32 cos / sin of position x inv_freq
+  int side = 0;  // the learned position grid's side
+  float end = 0;  // side - 1: the linspace end the grid is sampled to
+};
+
+PatchTables patch_tables(const VisionConfig &vc, int gh, int gw) {
+  PatchTables tb;
   // rescale + normalise folded into one step: (v - mean / rescale) / (std / rescale), fp32
   float m[3], s[3];
   for (int c = 0; c < 3; ++c) {
     m[c] = static_cast<float>(vc.mean[c] * (1.0 / vc.rescale));
     s[c] = static_cast<float>(vc.std[c] * (1.0 / vc.rescale));
   }
-  uint16_t lut[3][256];
   for (int c = 0; c < 3; ++c)
-    for (int v = 0; v < 256; ++v) lut[c][v] = bf16_bits((static_cast<float>(v) - m[c]) / s[c]);
-  const int pd = vc.patch_dim();
-  const int n = gh * gw;
-  out.patches.assign(static_cast<size_t>(n) * pd, 0);
-  out.pos_idx.assign(static_cast<size_t>(n) * 4, 0);
-  out.pos_w.assign(static_cast<size_t>(n) * 4, 0);
-  const int hd = vc.head_dim(), nf = hd / 4;  // frequencies per axis
-  out.rope_cos.assign(static_cast<size_t>(n) * (hd / 2), 0.0f);
-  out.rope_sin.assign(static_cast<size_t>(n) * (hd / 2), 0.0f);
+    for (int v = 0; v < 256; ++v) tb.lut[c][v] = bf16_bits((static_cast<float>(v) - m[c]) / s[c]);
+  const int hd = vc.head_dim();
+  tb.nf = hd / 4;
   // the rotary frequencies: 1 / theta^(arange(0, hd / 2, 2) / (hd / 2)), fp32
-  std::vector<float> inv(static_cast<size_t>(nf));
-  for (int i = 0; i < nf; ++i) inv[static_cast<size_t>(i)] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(hd / 2));
-  const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(vc.num_pos))));
-  const float end = static_cast<float>(side - 1);
-  int p = 0;
-  for (int bh = 0; bh < gh / M; ++bh)
+  std::vector<float> inv(static_cast<size_t>(tb.nf));
+  for (int i = 0; i < tb.nf; ++i) inv[static_cast<size_t>(i)] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(hd / 2));
+  const auto angles = [&](int count, std::vector<float> &cos_out, std::vector<float> &sin_out) {
+    cos_out.resize(static_cast<size_t>(count) * tb.nf), sin_out.resize(cos_out.size());
+    for (int k = 0; k < count; ++k)
+      for (int f = 0; f < tb.nf; ++f) {
+        const float a = static_cast<float>(k) * inv[static_cast<size_t>(f)];
+        cos_out[static_cast<size_t>(k) * tb.nf + f] = std::cos(a), sin_out[static_cast<size_t>(k) * tb.nf + f] = std::sin(a);
+      }
+  };
+  angles(gh, tb.row_cos, tb.row_sin);
+  angles(gw, tb.col_cos, tb.col_sin);
+  tb.side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(vc.num_pos))));
+  tb.end = static_cast<float>(tb.side - 1);
+  return tb;
+}
+
+// The patches of merge-block rows [bh0, bh1) (each M patch rows high): their values, position entries and angles.
+// Patch p's outputs are p's own, so block rows can be filled in any order.
+void fill_block_rows(const VisionConfig &vc, const util::Image *const *frames, const PatchTables &tb, VisionInput &out, int64_t bh0, int64_t bh1) {
+  const int W = out.width, gh = out.gh, gw = out.gw;
+  const int P = vc.patch, M = vc.merge, T = vc.temporal, C = vc.in_ch, pd = vc.patch_dim(), half = vc.head_dim() / 2, nf = tb.nf;
+  int p = static_cast<int>(bh0) * gw * M;  // block rows before bh0 hold gw x M patches each
+  for (int64_t bh = bh0; bh < bh1; ++bh)
     for (int bw = 0; bw < gw / M; ++bw)
       for (int i = 0; i < M; ++i)
         for (int j = 0; j < M; ++j, ++p) {
-          const int r = bh * M + i, cidx = bw * M + j;
+          const int r = static_cast<int>(bh) * M + i, cidx = bw * M + j;
           uint16_t *dst = out.patches.data() + static_cast<size_t>(p) * pd;
           for (int c = 0; c < C; ++c)
             for (int t = 0; t < T; ++t) {
               const uint8_t *px = frames[t]->rgb.data();
               for (int y = 0; y < P; ++y)
-                for (int x = 0; x < P; ++x) dst[((c * T + t) * P + y) * P + x] = lut[c][px[(static_cast<size_t>(r * P + y) * W + (cidx * P + x)) * 3 + c]];
+                for (int x = 0; x < P; ++x) dst[((c * T + t) * P + y) * P + x] = tb.lut[c][px[(static_cast<size_t>(r * P + y) * W + (cidx * P + x)) * 3 + c]];
             }
           // the learned position grid, bilinear (the weights in bf16)
-          const float hi = linspace_at(end, gh, r), wi = linspace_at(end, gw, cidx);
+          const float hi = linspace_at(tb.end, gh, r), wi = linspace_at(tb.end, gw, cidx);
           const int hf = static_cast<int>(hi), wf = static_cast<int>(wi);
-          const int hc = std::min(hf + 1, side - 1), wc = std::min(wf + 1, side - 1);
+          const int hc = std::min(hf + 1, tb.side - 1), wc = std::min(wf + 1, tb.side - 1);
           const float dh = hi - static_cast<float>(hf), dw = wi - static_cast<float>(wf);
           const float w11 = dh * dw, w10 = dh - w11, w01 = dw - w11, w00 = 1.0f - dh - w01;
           int32_t *ix = out.pos_idx.data() + static_cast<size_t>(p) * 4;
           uint16_t *wt = out.pos_w.data() + static_cast<size_t>(p) * 4;
-          ix[0] = hf * side + wf, ix[1] = hf * side + wc, ix[2] = hc * side + wf, ix[3] = hc * side + wc;
+          ix[0] = hf * tb.side + wf, ix[1] = hf * tb.side + wc, ix[2] = hc * tb.side + wf, ix[3] = hc * tb.side + wc;
           wt[0] = bf16_bits(w00), wt[1] = bf16_bits(w01), wt[2] = bf16_bits(w10), wt[3] = bf16_bits(w11);
-          float *rc = out.rope_cos.data() + static_cast<size_t>(p) * (hd / 2), *rsn = out.rope_sin.data() + static_cast<size_t>(p) * (hd / 2);
-          for (int f = 0; f < nf; ++f) {
-            const float ar = static_cast<float>(r) * inv[static_cast<size_t>(f)], ac = static_cast<float>(cidx) * inv[static_cast<size_t>(f)];
-            rc[f] = std::cos(ar), rsn[f] = std::sin(ar);
-            rc[nf + f] = std::cos(ac), rsn[nf + f] = std::sin(ac);
-          }
+          float *rc = out.rope_cos.data() + static_cast<size_t>(p) * half, *rsn = out.rope_sin.data() + static_cast<size_t>(p) * half;
+          const size_t ro = static_cast<size_t>(r) * nf, co = static_cast<size_t>(cidx) * nf;
+          std::copy_n(tb.row_cos.data() + ro, nf, rc), std::copy_n(tb.row_sin.data() + ro, nf, rsn);
+          std::copy_n(tb.col_cos.data() + co, nf, rc + nf), std::copy_n(tb.col_sin.data() + co, nf, rsn + nf);
         }
+}
+
+// Steps 3-4 and the tables for frames[T] of the same H x W (an image: the one resized frame twice).
+void fill_input(const VisionConfig &vc, const util::Image *const *frames, VisionInput &out, util::Workers &workers) {
+  const int H = frames[0]->h, W = frames[0]->w;
+  const int gh = H / vc.patch, gw = W / vc.patch;
+  out.gh = gh, out.gw = gw, out.height = H, out.width = W;
+  const PatchTables tb = patch_tables(vc, gh, gw);
+  const size_t n = static_cast<size_t>(gh) * gw, half = static_cast<size_t>(vc.head_dim() / 2);
+  // every value of every patch is written below: the large buffers are sized without zeroing them first
+  out.patches.clear(), out.patches.resize(n * vc.patch_dim());
+  out.rope_cos.clear(), out.rope_cos.resize(n * half);
+  out.rope_sin.clear(), out.rope_sin.resize(n * half);
+  out.pos_idx.assign(n * 4, 0);
+  out.pos_w.assign(n * 4, 0);
+  // a merge-block row is merge x patch pixel rows, so a range takes at least one (kImageRowsPerRangeMin pixel rows)
+  const int64_t block_rows_min = std::max<int64_t>(1, util::kImageRowsPerRangeMin / (static_cast<int64_t>(vc.merge) * vc.patch));
+  workers.for_ranges(gh / vc.merge, block_rows_min, [&](int64_t bh0, int64_t bh1) { fill_block_rows(vc, frames, tb, out, bh0, bh1); });
 }
 
 }  // namespace
 
-bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, VisionInput &out, std::string &err) {
-  int H, W;
-  if (!smart_resize(img.h, img.w, vc.patch * vc.merge, vc.min_pixels, max_pixels > 0 ? max_pixels : vc.max_pixels, H, W, err)) return false;
+bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, VisionInput &out, std::string &err, util::Workers &workers) {
   util::Image rs;
-  resize_bicubic_u8(img, W, H, rs);
-  std::vector<const util::Image *> frames(static_cast<size_t>(vc.temporal), &rs);  // the image repeated in time
-  fill_input(vc, frames.data(), out);
-  out.video = false;
+  if (!resize_image(vc, img, max_pixels, rs, err, workers)) return false;
+  patchify_image(vc, rs, out, workers);
   return true;
 }
 
-void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out) {
+bool resize_image(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, util::Image &out, std::string &err, util::Workers &workers) {
+  int H, W;
+  if (!smart_resize(img.h, img.w, vc.patch * vc.merge, vc.min_pixels, max_pixels > 0 ? max_pixels : vc.max_pixels, H, W, err)) return false;
+  resize_bicubic_u8(img, W, H, out, workers);
+  return true;
+}
+
+void patchify_image(const VisionConfig &vc, const util::Image &resized, VisionInput &out, util::Workers &workers) {
+  std::vector<const util::Image *> frames(static_cast<size_t>(vc.temporal), &resized);  // the image repeated in time
+  fill_input(vc, frames.data(), out, workers);
+  out.video = false;
+}
+
+void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out, util::Workers &workers) {
   std::vector<const util::Image *> frames(static_cast<size_t>(vc.temporal), &f1);
   frames[0] = &f0;
-  fill_input(vc, frames.data(), out);
+  fill_input(vc, frames.data(), out, workers);
   out.video = true;
+}
+
+namespace {
+
+constexpr uint64_t kFnvOffset = 1469598103934665603ull;
+constexpr uint64_t kFnvPrime = 1099511628211ull;
+
+uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
+  const auto *b = static_cast<const uint8_t *>(p);
+  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * kFnvPrime;
+  return h;
+}
+
+}  // namespace
+
+uint64_t content_hash(const VisionInput &in, util::Workers &workers) {
+  const auto *bytes = reinterpret_cast<const uint8_t *>(in.patches.data());
+  const size_t total = in.patches.size() * sizeof(uint16_t);
+  const size_t chunks = (total + kContentHashChunkBytes - 1) / kContentHashChunkBytes;
+  std::vector<uint64_t> digests(chunks);
+  workers.for_ranges(static_cast<int64_t>(chunks), 1, [&](int64_t c0, int64_t c1) {
+    for (auto c = static_cast<size_t>(c0); c < static_cast<size_t>(c1); ++c) {
+      const size_t at = c * kContentHashChunkBytes;
+      digests[c] = fnv1a(bytes + at, std::min(kContentHashChunkBytes, total - at), kFnvOffset);
+    }
+  });
+  uint64_t key = fnv1a(&in.gh, sizeof(in.gh), kFnvOffset);
+  key = fnv1a(&in.gw, sizeof(in.gw), key);
+  key = fnv1a(&in.video, sizeof(in.video), key);
+  return fnv1a(digests.data(), digests.size() * sizeof(uint64_t), key);
 }
 
 std::vector<int64_t> video_frame_indices(int64_t total, double fps, double target_fps, int min_frames, int max_frames) {

@@ -49,6 +49,7 @@ extern int g_dflash_wide;  // --dflash-wide N
 extern int g_dflash_tree_wide;  // --dflash-tree-wide N
 extern double g_dflash_cut;  // --dflash-cut X: DFlashOptions:conf_cut (0 = every draft; -1 = the default)
 extern bool g_kv_v4;  // --kv-v4 0|1: --kv-bytes 1 runs int8 K + int4 V (qwen38 / qsa / model35)
+extern bool g_kv_v4_centre;  // --kv-v4-centre 0|1: qwen38 model: int8-v4 V centred (ModelOptions::kv_v_mean)
 extern bool g_kv_tokens;  // --kv-split heads|tokens: qwen38 TP4 ModelOptions::kv_split (true = tokens)
 extern int g_mtp_defer;  // --mtp-defer N: ModelOptions:mtp_kv_defer (0 = every KV-only pass runs; -1 = the default)
 extern bool g_pf_checks;  // --pf-checks 0|1: model35 --rows pf timing + continuation check
@@ -61,6 +62,7 @@ extern bool g_snap_prepin;  // --snap-prepin 0|1: prefix35: every snapshot id pi
 extern std::string g_lp_ab;  // --lp-ab "name:key=v....": the --ppl section once per case, one load
 extern int g_mtp_from;  // --mtp-from N: with --dflash, the MTP layer too, drafting for N+ sequences (0 = DFlash alone)
 extern int g_tp;  // --tp 1|2|4: on one card (TP1, device 0: pick it with ZE_AFFINITY_MASK), two (TP2) or four (TP4: qwen38 only)
+extern std::string g_tp_split;  // --tp-split even|A:B: qwen38 on two cards, the routed experts' columns by card weights
 // The devices of --tp N: {0}, {0, 1} or {0, 1, 2, 3}; `four` = the tool takes TP4.
 std::vector<size_t> tp_devices(const char *tool, bool four);
 extern std::string g_dec_attn;  // --dec-attn exact|fast|int8|int8-fast (gqa35)
@@ -86,9 +88,8 @@ extern bool g_q38_pf_wire_bf16;
 extern std::string g_q38_qsa_prefill;  // --qsa-prefill simd|xmx (q38_flags.hpp)
 extern int g_q38_qsa_prefill_rows;     // --qsa-prefill-rows N
 extern bool g_q38_prefill_owner_rows;  // --prefill-owner-rows 0|1 (two cards)
+extern bool g_q38_ple_ram;           // --ple-ram 0|1
 extern bool g_q38_ple_read_ahead;      // --ple-read-ahead 0|1
-extern bool g_q38_ple_ram;             // --ple-ram 0|1
-extern bool g_kv_v4_centre;            // --kv-v4-centre 0|1: model with --kv-v4 1, V centred (ModelOptions::kv_v_mean)
 extern int g_q38_moe_dn_ks;  // --moe-dn-ks N for every qwen38 model command
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).
@@ -114,7 +115,11 @@ extern int g_gdn_cap_rows, g_gdn_cap_every;  // model --w4 PAT.., int8 plan matr
 extern bool g_gdn_scan;
 // --pf-cold-stage N: ModelOptions:prefill_cold_stage for every model command.
 extern int g_pf_cold_stage;
-// --pf-fetch N: ModelOptions:prefill_fetch for every model command.
+// --pf-fetch N|auto: ModelOptions:prefill_fetch for every model command (default auto, the server's default).
+inline constexpr int kPfFetchAuto = -1;  // ModelOptions::prefill_fetch's auto
+// --expert-cache N: probe model --verify 1 with ModelOptions::expert_cache N (-1 auto, 0 off): the cache is filled
+// from the reads so far before the relocated-blob check, so its slots are checked too.
+extern int g_expert_cache;
 extern int g_pf_fetch;
 // --pf-graphs 0|1: ModelOptions:prefill_graphs for probe model and probe seqs (the other commands refuse it: they
 // launch every prompt call). --pf-graph-gate N: probe model runs
@@ -156,6 +161,8 @@ int cmd_moe_flint(const std::string &model, int layer, int iters);  // flint.cpp
 int cmd_w4pf_llama(const std::string &model, const std::string &layers, const std::string &rows, int iters, int threads, int tp);  // llama.cpp
 int cmd_head35(const std::string &model, int iters, int threads);  // qwen35.cpp
 int cmd_mlp35(const std::string &model, const std::string &layers, int rows, int iters, int threads);  // qwen35.cpp
+// the MLP at --tp-split A:B against the unsplit matrices; rows_max: the largest many-row call
+int cmd_mlp35_split(const std::string &model, const std::string &layers, int rows, int rows_max, int threads);  // qwen35_mlp_split.cpp
 int cmd_gdn35(const std::string &model, const std::string &layers, int iters, int threads);  // qwen35_gdn.cpp
 int cmd_head35x(const std::string &model, const std::string &ppl, int generate, int threads);  // qwen35_headx.cpp
 int cmd_model35(const std::string &model, const std::string &ppl, const std::string &rows, int generate, int64_t at, int64_t context, int kv_bytes,

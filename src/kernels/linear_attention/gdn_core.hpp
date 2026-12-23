@@ -90,9 +90,9 @@ inline esimd::simd<float, VR> conv4(esimd::simd<float, VR * kGdnTaps> wt, const 
 // tree_S call 0 left. Rows stay global (the tree word, the aux bits, tree_S, the logs and core_out index the segment's
 // rows), so `first` is where the call's new rows start.
 struct ChunkRows {
-  int replay = 0;
-  int first = 0;
-  int count = 0;
+  int replay = 0;  // replayed rows the call runs
+  int first = 0;  // the segment row of the call's new row 0
+  int count = 0;  // new rows the call runs
 };
 [[nodiscard]] constexpr ChunkRows chunk_rows(int chunk, int accepted, int seg_rows, int km) {
   if (chunk == 0) return {.replay = accepted, .first = 0, .count = seg_rows < km ? seg_rows : km};
@@ -101,6 +101,8 @@ struct ChunkRows {
 static_assert(chunk_rows(0, 5, 16, 8).replay == 5 && chunk_rows(0, 5, 16, 8).count == 8 && chunk_rows(1, 5, 16, 8).first == 8 &&
                   chunk_rows(1, 5, 9, 8).count == 1 && chunk_rows(1, 5, 9, 8).replay == 0,
               "call 0: the replay and new rows 0-7; call 1: the rest, no replay");
+// The call-0 rows (bit r = row r < km) that are the parent of a call-1 row of a segment of `seg_rows` rows with tree
+// word `tw` (a chain: row km - 1). Call 0 saves their states to tree_S; call 1 restores from there.
 [[nodiscard]] constexpr uint32_t chunk_parent_rows(uint64_t tw, int seg_rows, int km) {
   uint32_t rows = 0;
   for (int r = km; r < seg_rows; ++r)
@@ -109,6 +111,12 @@ static_assert(chunk_rows(0, 5, 16, 8).replay == 5 && chunk_rows(0, 5, 16, 8).cou
 }
 static_assert(chunk_parent_rows(0, 16, 8) == 1u << 7 && chunk_parent_rows(0, 8, 8) == 0u, "a chain: call 1's first row continues row 7");
 
+// CHUNK (the 8-row tree instance): call `chunk` (0 or 1) of one sequence's 9-16-row segment with at most KM replayed
+// rows (chunk_rows). Call 0 saves to tree_S every parent of a call-1 row; call 1 restores its first row's parent from
+// there and reads the conv taps of rows before it from the step's projections. Same values in the same order as the
+// 16-row instance, so the same bits.
+// SAVE (the 8-row tree instance, gdn_tree8_save.hpp): where a tree's only saved state goes, shared local memory or
+// tree_S. The same floats either way; tree_S frees the 64 KiB for a second work-group a core.
 template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false, bool CHUNK = false, GdnTree8Save SAVE = GdnTree8Save::slm>
 sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                  bf16 *core_out, int chunk = 0) {
@@ -116,6 +124,10 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   constexpr int kM = KM, kTMax = 2 * KM;  // rows per segment this instance stages (4, or 8)
   constexpr int kAbW = 16;  // k elements per a / b load
   constexpr int kStageF = 2 * kM * 3 * kD, kConvF = kTMax * 3 * kD, kOF = kM * kD, kAbF = kItems * 2 * kM;
+  // TREE: + one saved state of the head (aux bit 48: a tree's only saved row) after the rest, where SAVE keeps it in
+  // shared local memory. Not in the 16-row instance (its stage and conv rows fill the shared local memory: every saved
+  // state goes to tree_S), nor in CHUNK: a later call restores its parents from tree_S, and shared local memory does not
+  // outlive a launch
   constexpr bool kSaveSlm = TREE && KM <= 8 && !CHUNK && SAVE == GdnTree8Save::slm;
   constexpr int kSaveF = kSaveSlm ? kD * kD : 0;
   constexpr int kSlm = (kStageF + kConvF + kOF + kAbF + kSaveF) * static_cast<int>(sizeof(float));
@@ -155,19 +167,15 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         const size_t slot = segm ? static_cast<size_t>(sgr[kSegSlot]) : 0;
         // the tree word and the previous step's accepted-row mask (0 / 0: a chain)
         const uint64_t tw = TREE ? rec_word(sgr, kSegTree, kSegTreeHi) : 0ull, pmask = TREE ? rec_word(sgr, kSegPath, kSegPathHi) : 0ull;
-        const int sfull = CHUNK ? srows : 0;
-        int na = 0, a_chunk = 0;
+        const int sfull = srows;  // the segment's rows; a CHUNK call runs cr.count of them
+        ChunkRows cr{};
         if constexpr (CHUNK) {
-          const ChunkRows cr = chunk_rows(chunk, acc0 < 0 ? 0 : (acc0 > kM ? kM : acc0), sfull, kM);
+          cr = chunk_rows(chunk, acc0 < 0 ? 0 : (acc0 > kM ? kM : acc0), sfull, kM);
           if (cr.replay == 0 && cr.count == 0) return;
           srows = cr.count;
-          na = cr.first;
-          a_chunk = cr.replay;
         }
-        auto grow = [&](int j) SYCL_ESIMD_FUNCTION {
-          if constexpr (CHUNK) return na + j;
-          else return j;
-        };
+        const int na = cr.first;  // 0 but in a CHUNK call 1
+        auto grow = [&](int j) SYCL_ESIMD_FUNCTION { return na + j; };  // the segment row of the call's new row j
         auto prow = [&](int r) SYCL_ESIMD_FUNCTION { return TREE ? path_row(pmask, r) : r; };
         const float *ycur = yst + static_cast<size_t>(r0) * ldy;
         const float *yprev = (par ? y0 : y1) + slot * sY;
@@ -180,10 +188,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           if (chunk > 0) winR = winW;  // call 1 continues from the window call 0 committed
         }
         // a current row j of the segment (rows past it repeat its last row: finite, never kept)
-        auto crow = [&](int j) SYCL_ESIMD_FUNCTION {
-          if constexpr (CHUNK) return static_cast<size_t>(grow(j) < sfull ? grow(j) : sfull - 1);
-          else return static_cast<size_t>(j < srows ? j : srows - 1);
-        };
+        auto crow = [&](int j) SYCL_ESIMD_FUNCTION { return static_cast<size_t>(grow(j) < sfull ? grow(j) : sfull - 1); };
 
         // ---- 0: every global load ----
         float *Sp = S + slot * sS + (static_cast<size_t>(hv) * kD + i * VR) * kD;
@@ -266,9 +271,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           for (int j = 0; j < 2 * kM; ++j) part[j] = esimd::reduce<float>(acc[j], std::plus<>());
           esimd::slm_block_store<float, 2 * kM>(slm_off(kAbBase + i * 2 * kM), part);
         }
-        int A = 0;
-        if constexpr (CHUNK) A = a_chunk;
-        else A = acc0 < 0 ? 0 : (acc0 > kM ? kM : acc0);
+        const int A = CHUNK ? cr.replay : (acc0 < 0 ? 0 : (acc0 > kM ? kM : acc0));
         const int T = A + srows;
         const int last = commit_new ? T - 1 : A - 1;  // the row after which S and the window are committed (-1: before any)
 
@@ -292,9 +295,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             esimd::block_store<bf16, VR>(winW + CC + ch0[G], esimd::simd<bf16, VR>(w1));
             esimd::block_store<bf16, VR>(winW + 2 * CC + ch0[G], esimd::simd<bf16, VR>(w2));
           };
-          bool commit0 = last < 0 && owner;
-          if constexpr (CHUNK) commit0 = commit0 && chunk == 0;
-          if (commit0) commit();
+          if (last < 0 && owner && (!CHUNK || chunk == 0)) commit();
           const bool tconv = TREE && (CHUNK || (tw & kTreeFlag));  // a chain record runs the chain loop over every row
           for (int t = 0; t < (tconv ? A : T); ++t) {
             const int sr = t < A ? t : kM + t - A;
@@ -315,10 +316,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             const esimd::simd<float, VR> c0 = w0, c1 = w1, c2 = w2;
             auto tap = [&](int e) SYCL_ESIMD_FUNCTION {
               esimd::simd<float, VR> v;
-              if constexpr (CHUNK) {
-                if (e >= 0 && e < na) return round_bf16<VR>(esimd::block_load<float, VR>(ycur + static_cast<size_t>(e) * ldy + ch0[G]));
-              }
-              if (e >= 0) v = round_bf16<VR>(esimd::slm_block_load<float, VR>(slm_off(((kM + e - na) * 3 + G) * kD + i * VR)));
+              if (CHUNK && e >= 0 && e < na) v = round_bf16<VR>(esimd::block_load<float, VR>(ycur + static_cast<size_t>(e) * ldy + ch0[G]));  // a call-0 row
+              else if (e >= 0) v = round_bf16<VR>(esimd::slm_block_load<float, VR>(slm_off(((kM + e - na) * 3 + G) * kD + i * VR)));
               else v = e == -1 ? c2 : e == -2 ? c1 : c0;
               return v;
             };
@@ -395,10 +394,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         // TREE: row j's saved state (a branch row: a later row is its child) in tree_S, per (step row, head)
         auto tree_slot = [&](int j) SYCL_ESIMD_FUNCTION { return treeS + ((static_cast<size_t>(r0 + j) * vh + hv) * kD + i * VR) * kD; };
         const uint64_t aux = TREE ? rec_word(sgr, kSegTreeAux, kSegTreeAux2) : 0ull;  // side / save / restore rows (rows.hpp)
-        uint32_t xsave = 0u;
-        if constexpr (CHUNK) {
-          if (chunk == 0) xsave = chunk_parent_rows(tw, sfull, kM);
-        }
+        // CHUNK call 0: the rows whose state call 1 restores (parents of its rows), saved to tree_S
+        const uint32_t xsave = CHUNK && chunk == 0 ? chunk_parent_rows(tw, sfull, kM) : 0u;
         esimd::simd<float, TREE ? VR * kD : 16> Shold;  // the holder's state around a side leaf
         const bool save_reg = kSaveSlm && ((aux >> 48) & 1u);  // a tree's only saved state: in SLM (kSaveBase)
         for (int t = 0; t < T; ++t) {
@@ -406,7 +403,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           if constexpr (TREE) {
             if (t >= A) {
               const int j = t - A;
-              if (((aux >> (32 + grow(j))) & 1u) || (CHUNK && na > 0 && j == 0)) {  // the parent's saved state back
+              if (((aux >> (32 + grow(j))) & 1u) || (CHUNK && na > 0 && j == 0)) {  // the parent's saved state back (call 1: its first row's too)
                 if (save_reg) {
 #pragma unroll
                   for (int jj = 0; jj < VR; ++jj) Sb.template select<kD, 1>(jj * kD) = esimd::slm_block_load<float, kD>(slm_off(kSaveBase + (i * VR + jj) * kD));
@@ -462,7 +459,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             if (side) Sb = Shold;
           }
           if constexpr (TREE) {
-            if (t >= A && (((aux >> (16 + grow(t - A))) & 1u) || ((xsave >> (t - A)) & 1u))) {
+            if (t >= A && (((aux >> (16 + grow(t - A))) & 1u) || ((xsave >> (t - A)) & 1u))) {  // a later in-place row's parent: its state for it
               const int j = t - A;
               if (save_reg) {
 #pragma unroll

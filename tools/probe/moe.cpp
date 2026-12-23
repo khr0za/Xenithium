@@ -134,7 +134,7 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
                   1073741824.0);
   q38::Head head(fab, dense, cfg);
   const q38::HcSet hs = q38::HcSet::from(dense, cfg, 2);
-  const q38::MoeSet ms = q38::MoeSet::from(dense, cfg, 2);
+  const q38::MoeSet ms = q38::MoeSet::from(dense, cfg, q38::moe_shape(cfg, 2, false));
   const auto &sh = hs.shape;
   // The decode step the probe times: one token + 3 MTP drafts (the MoE scratch below and the token ids are sized for
   // it; Head::kRows is the largest step the head can carry, not a step size).

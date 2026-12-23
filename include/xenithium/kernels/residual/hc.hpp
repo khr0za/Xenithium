@@ -136,7 +136,7 @@ sycl::event hc_combine(sycl::queue &q, const HcShape &s, int rows, HcState &st, 
 sycl::event hc_combine_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st, const hc_bf16 *block);
 
 // ---- many rows (prefill) ---------------------------------------------------------------
-// The same mixer over m rows of a chunk (any m): combine + norm (the fast ESIMD launch), the down
+// The same mixer over m rows of a chunk (any m), in passes of kHcRowsPass rows: combine + norm (the fast ESIMD launch), the down
 // GEMM as pf_dense split-K + an in-order sum with the silu (hc_sum_silu), the up GEMM + gate mix (one launch above
 // kHcUpMixRowsMin rows, else pf_dense + gate mix). Rounding points as hc_mixer; the GEMMs sum k in another order than
 // the decode GEMMs (fp32 order only).
@@ -171,8 +171,14 @@ HcEvents hc_mixer_rows(sycl::queue &q, const HcShape &s, int m, HcState &st, con
 HcEvents hc_mixer_rows_part(sycl::queue &q, const HcShape &s, int r0, int r1, const HcState &st, const hc_bf16 *block, const HcWeights &w,
                             const HcRowsScratch &sc, hc_bf16 *out, const QuadOwnerSum *block_sum = nullptr);
 void hc_mixer_rows_flip(HcState &st, const HcWeights &w);
-// Rows of one pass of the many-row mixer: keeps xn (8-10 MB) and residual rows L2-resident across down and up+mix.
+// Rows of one pass of the many-row mixer. A pass stores xn (rows x S x hidden bf16) and reads it back twice (the down
+// GEMM, then up + mix); at 512 rows xn is 8 MB (4 x 2,048) or 10 MB (4 x 2,560), so both reads find it in the 24 MiB L2,
+// as up + mix finds the residual rows the combine just wrote. In one pass a 4,096-row chunk's xn (67 MB) would go to
+// DRAM and back.
 inline constexpr int kHcRowsPass = 512;
+// hc_mixer_rows_part over rows [r0, r1) in passes of at most kHcRowsPass rows, of equal size (a short tail pass would
+// run the GEMMs' small-row forms). The same bits as one part (rows are independent, the down split is fixed by shape).
+// Each pass's events are appended to `ev` when it is set; returns the last pass's. Leaves st as it is.
 HcEvents hc_mixer_rows_passes(sycl::queue &q, const HcShape &s, int r0, int r1, const HcState &st, const hc_bf16 *block, const HcWeights &w,
                               const HcRowsScratch &sc, hc_bf16 *out, std::vector<HcEvents> *ev = nullptr);
 

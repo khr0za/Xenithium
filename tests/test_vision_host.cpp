@@ -1,7 +1,7 @@
 // Gate for the vision input's host side (xenithium/model/vision.hpp): smart_resize, the uint8 antialiased bicubic
 // resize against the reference image processor's output pixels (tests/data/vision/pp.json + <image>.<cap>.u8: its
-// pixel_values mapped back to 8-bit, exact), the normalisation + patch layout, the position / rotary tables. An
-// optional argument names a directory with more goldens.
+// pixel_values mapped back to 8-bit, exact), the normalisation + patch layout, the position / rotary tables, the same
+// bytes and content key on one thread and on several. An optional argument names a directory with more goldens.
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -197,10 +197,63 @@ void mrope_cases(const std::string &dir) {
               images, static_cast<long long>(delta));
 }
 
+// The image processor on one thread and on several: the same bytes (patches, position entries, angles) and the same
+// content key, for an image scaled down, one scaled to multiples of 32 and one already at the tower's size (copied).
+// The angles also equal the per-patch formula: fp32 cos / sin of (fp32 row or column x inv_freq).
+void threads_cases() {
+  const m::VisionConfig vc = qwen_vc();
+  u::Workers one(1), several(8);
+  struct Case {
+    int w, h;
+    int64_t cap;
+    const char *what;
+  };
+  const Case cases[] = {{1000, 700, 262144, "scaled down"}, {1000, 700, 16777216, "to multiples of 32"}, {1024, 768, 16777216, "kept"}};
+  for (const Case &c : cases) {
+    u::Image im;
+    im.w = c.w, im.h = c.h;
+    im.rgb.resize(static_cast<size_t>(c.w) * c.h * 3);
+    uint32_t seed = 777u + static_cast<uint32_t>(c.w + c.h);
+    for (size_t i = 0; i < im.rgb.size(); ++i) im.rgb[i] = static_cast<uint8_t>(((seed = seed * 1664525u + 1013904223u) >> 26) + i % 192);
+    m::VisionInput a, b;
+    std::string err;
+    CHECK(m::preprocess(vc, im, c.cap, a, err, one) && m::preprocess(vc, im, c.cap, b, err, several), "%s: %s", c.what, err.c_str());
+    const bool same = a.gh == b.gh && a.gw == b.gw && a.patches == b.patches && a.pos_idx == b.pos_idx && a.pos_w == b.pos_w &&
+                      a.rope_cos == b.rope_cos && a.rope_sin == b.rope_sin;
+    CHECK(same, "%s (%dx%d patches): 8 threads differ from 1", c.what, a.gh, a.gw);
+    CHECK(m::content_hash(a, one) == m::content_hash(b, several), "%s: the content key depends on the thread count", c.what);
+    // the angles by the per-patch formula, merge order
+    const int hd = vc.head_dim(), nf = hd / 4, M = vc.merge;
+    std::vector<float> inv(static_cast<size_t>(nf));
+    for (int i = 0; i < nf; ++i) inv[static_cast<size_t>(i)] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(hd / 2));
+    size_t bad_angles = 0;
+    int p = 0;
+    for (int bh = 0; bh < a.gh / M; ++bh)
+      for (int bw = 0; bw < a.gw / M; ++bw)
+        for (int i = 0; i < M; ++i)
+          for (int j = 0; j < M; ++j, ++p)
+            for (int f = 0; f < nf; ++f) {
+              const float ar = static_cast<float>(bh * M + i) * inv[static_cast<size_t>(f)], ac = static_cast<float>(bw * M + j) * inv[static_cast<size_t>(f)];
+              const size_t o = static_cast<size_t>(p) * (hd / 2);
+              bad_angles += a.rope_cos[o + f] != std::cos(ar) || a.rope_sin[o + f] != std::sin(ar) || a.rope_cos[o + nf + f] != std::cos(ac) ||
+                            a.rope_sin[o + nf + f] != std::sin(ac);
+            }
+    CHECK(bad_angles == 0, "%s: %zu angles differ from the per-patch formula", c.what, bad_angles);
+    m::VisionInput changed = a;
+    changed.patches.back() ^= 1;
+    CHECK(m::content_hash(changed) != m::content_hash(a), "%s: a changed last value keeps the content key", c.what);
+    changed = a;
+    changed.video = true;
+    CHECK(m::content_hash(changed) != m::content_hash(a), "%s: a video patch shares an image's content key", c.what);
+    std::printf("  %-20s %dx%d -> %dx%d patches: 1 thread == 8 threads\n", c.what, c.w, c.h, a.gh, a.gw);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   resize_cases();
+  threads_cases();
   const std::string data = XENITHIUM_SOURCE_DIR "/tests/data/vision";
   golden_cases(data, data, "pp.json");
   mrope_cases(data + "/mrope");

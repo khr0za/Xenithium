@@ -1681,8 +1681,8 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
   static_assert(!A8 || !kRankedScratch<kM>, "W4A8 down reads the [slot][row] h");
   const int w0 = s.shared_w0();  // the shared weights' first 16-column call
   const bool tp = s.tp;
-  const int hg0 = s.card * NH;  // tp: this card's first global half block (A8)
-  const int NP = I / PK, PG = kGroup / PK, pg0 = s.card * NP;  // tp: pieces per card, per 128-k group, this card's first
+  const int hg0 = s.inter_start() / kHalf;  // tp: this card's first half block among the expert's (A8)
+  const int NP = I / PK, PG = kGroup / PK, pg0 = s.inter_start() / PK;  // tp: pieces on this card, per 128-k group, this card's first among the expert's
   const MoeRoute *rt = sc.route;
   const bf16 *hbuf = sc.h;
   float *part = sc.partial;
@@ -1944,7 +1944,7 @@ constexpr int kWaitHMax = 1024;  // inter_local columns the fallback's SLM h hol
 template <int kM>
 sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, MoeCpuLink cpu) {
   static_assert(!kRankedScratch<kM>, "the CPU path writes the [slot][row] partial");
-  const int H = s.hidden, Ic = s.inter_local(), tic = Ic / kW, tiles = H / kW, NH = Ic / kHalf, G = H / kGroup, hg0 = s.card * NH;
+  const int H = s.hidden, Ic = s.inter_local(), tic = Ic / kW, tiles = H / kW, NH = Ic / kHalf, G = H / kGroup, hg0 = s.inter_start() / kHalf;
   const MoeRoute *rt = sc.route;
   float *part = sc.partial;
   const MoeBlobLayout lay = w.blob;
@@ -2331,55 +2331,6 @@ sycl::event combine_norm(sycl::queue &q, const MoeCombine &mc, float eps, bf16 *
 
 }  // namespace
 
-MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride) {
-  const size_t H = static_cast<size_t>(hidden), Ic = static_cast<size_t>(inter / cards);
-  if (cards < 1 || inter % (kQuarter * cards) || hidden % kGroup)
-    throw std::invalid_argument("moe_tp_layout: inter / cards must be a multiple of 32 (inter " + std::to_string(inter) + ", cards " + std::to_string(cards) + ")");
-  MoeBlobLayout l;
-  l.gu_codes = 0;
-  l.dn_codes = H * 2 * Ic / 2;
-  l.gu_scales = l.dn_codes + Ic * H / 2;
-  l.dn_scales = l.gu_scales + (H / kGroup) * 2 * Ic * 2;
-  // Down scales: one row per 128-k group the card's pieces touch (cards = 2: three rows each; 4: two).
-  const size_t rows = static_cast<size_t>(moe_tp_scale_rows(inter, cards));
-  const size_t bytes = l.dn_scales + rows * H * 2;
-  if (stride) *stride = (bytes + 1023) / 1024 * 1024;  // 1 KiB: every block stays 1024-aligned
-  return l;
-}
-
-void moe_split_tp(const MoeBlobLayout &fl, int hidden, int inter, int cards, int card, const uint8_t *full, const MoeBlobLayout &tl, uint8_t *out) {
-  const int H = hidden, I = inter, Ic = inter / cards, G = H / kGroup, ti = I / kW, tic = Ic / kW, tiles = H / kW;
-  const int PK = moe_tp_piece(Ic), NP = Ic / PK, PG = kGroup / PK;
-  const size_t PB = static_cast<size_t>(PK) * kW4BlockBytes / kGroup;  // a piece's bytes
-  // gate|up codes: per k group, this card's gate tiles then its up tiles (whole blocks: the s4 order is kept).
-  for (int g = 0; g < G; ++g)
-    for (int proj = 0; proj < 2; ++proj)
-      std::memcpy(out + tl.gu_codes + (static_cast<size_t>(g) * 2 * tic + proj * tic) * kW4BlockBytes,
-                  full + fl.gu_codes + (static_cast<size_t>(g) * 2 * ti + proj * ti + card * tic) * kW4BlockBytes, static_cast<size_t>(tic) * kW4BlockBytes);
-  // gate|up scales: [g][2 I] -> [g][2 Ic].
-  for (int g = 0; g < G; ++g)
-    for (int proj = 0; proj < 2; ++proj)
-      std::memcpy(out + tl.gu_scales + (static_cast<size_t>(g) * 2 * Ic + proj * Ic) * 2, full + fl.gu_scales + (static_cast<size_t>(g) * 2 * I + proj * I + card * Ic) * 2,
-                  static_cast<size_t>(Ic) * 2);
-  // down: local piece h = global piece card * NP + h = piece (gp % PG) of the full block gp / PG (contiguous bytes: a
-  // block's k rows are in order, 16 bytes per k pair).
-  const int g0 = card * NP / PG;  // first 128-k group this card touches
-  for (int h = 0; h < NP; ++h) {
-    const int gp = card * NP + h, g = gp / PG;
-    const size_t off = static_cast<size_t>(gp % PG) * PB;
-    for (int t = 0; t < tiles; ++t)
-      std::memcpy(out + tl.dn_codes + (static_cast<size_t>(h) * tiles + t) * PB, full + fl.dn_codes + (static_cast<size_t>(g) * tiles + t) * kW4BlockBytes + off, PB);
-  }
-  // every scale row the layout holds is written (rows past the full expert's groups as zeros): callers rely on the split
-  // writing every byte up to dn_scales + moe_tp_scale_rows x H x 2
-  const int groups = I / kGroup;
-  for (int r = 0; r < moe_tp_scale_rows(inter, cards); ++r) {
-    uint8_t *dst = out + tl.dn_scales + static_cast<size_t>(r) * H * 2;
-    if (g0 + r < groups) std::memcpy(dst, full + fl.dn_scales + static_cast<size_t>(g0 + r) * H * 2, static_cast<size_t>(H) * 2);
-    else std::memset(dst, 0, static_cast<size_t>(H) * 2);
-  }
-}
-
 namespace {
 template <int kM>
 sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
@@ -2601,7 +2552,7 @@ sycl::event down_ks(sycl::queue &q, const MoeShape &s, const MoeWeights &w, cons
                       : down<kM, 1, A8, FH, MC, PK, 1, OV>(q, s, w, sc, live, first);
   };
   if constexpr (!A8) {  // TP4's 160 columns per card come in 32-k quarter blocks
-    if (s.tp && moe_tp_piece(s.inter_local()) == kQuarter) {
+    if (s.tp && moe_tp_piece(s.span()) == kQuarter) {
       if (dks < 2 && rows >= kDownPairMinRows) return down<kM, 1, A8, FH, MC, kQuarter, 2, OV>(q, s, w, sc, live, first);
       return by_ks(std::integral_constant<int, kQuarter>{});
     }
@@ -4934,7 +4885,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   }
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   // TP4's 160-column quarters read no faster with another split; gate_up ks 4 / 16 are no better than 8.
-  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
+  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.span()) == kQuarter ? 1 : kDownKSplit;
   const int HW = std::max(s.inter, s.shared_inter), hrows = kM * s.topk * kM;  // the routed slots x kM rows
   // A 1-2-row step runs the W4A8 gate_up / down at compute shape 2 (the h / partial layout keeps kM rows; rows >= 2
   // are not written), bit-identical to shape 8. Shape 1 (s8 x s4 DPAS repeat count 1, 2 and 3) changed row 0's bits,
@@ -5071,7 +5022,7 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
   e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
   stamp_part(q, sc, 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
-  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
+  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.span()) == kQuarter ? 1 : kDownKSplit;
   const int live = std::min(rows * s.topk, s.per_card());  // the route lists no more slots than the card has experts
   if (s.iq) {
     if constexpr (kM == kStepRows64) {
@@ -5109,14 +5060,17 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (rows < 1 || rows > kMoeRows || rows > s.rows_cap)
     throw std::invalid_argument("moe_decode: " + std::to_string(rows) + " rows, the scratch holds steps of 1.." + std::to_string(std::min(s.rows_cap, kMoeRows)) +
                                 " (MoeShape::rows_cap)");
+  // the card's columns, in the pieces this call's readers take them in (before anything reads inter_local)
+  const bool by_halves = s.rot || s.a8 || (cpu && cpu->mail && !s.iq);
+  moe_check_columns(s, s.w8() ? kMoeSpanGroup : by_halves ? kMoeSpanHalf : kMoeSpanQuarter, "moe_decode");
   if (rows > kStepRows32 && (s.rot || s.a8 || (cpu && cpu->mail && (!s.iq || rows > kMoeCpuRows))))
     throw std::invalid_argument("moe_decode: above 32 rows use bf16 x only, CPU offload requires IQ and at most 64 rows");
   if (s.iq && (!s.tp || s.rot || s.a8 || s.down_bf16 || rows > kStepRows64 || w.iq.gu == IqType::none || w.iq.dn == IqType::none ||
                w.iq.hidden != s.hidden || w.iq.inter != s.inter || w.iq.cards != s.cards))
     throw std::invalid_argument("moe_decode: iq needs tp, no rot / a8 / down_bf16, steps of up to 64 rows and MoeWeights::iq of this shape");
-  if (s.rot && !s.a8 && (!sc.xr || s.hidden % kGroup || s.inter_local() % kHalf)) throw std::invalid_argument("moe_decode: rot needs sc.xr and 128 / 64-aligned shapes");
-  if (s.a8 && (!s.tp || !sc.xq || !sc.xs || !sc.hq || !sc.hs || s.hidden % kGroup || s.inter_local() % kHalf))
-    throw std::invalid_argument("moe_decode: a8 needs tp, sc.xq / xs / hq / hs and 128 / 64-aligned shapes");
+  if (s.rot && !s.a8 && (!sc.xr || s.hidden % kGroup)) throw std::invalid_argument("moe_decode: rot needs sc.xr and a 128-aligned hidden");
+  if (s.a8 && (!s.tp || !sc.xq || !sc.xs || !sc.hq || !sc.hs || s.hidden % kGroup))
+    throw std::invalid_argument("moe_decode: a8 needs tp, sc.xq / xs / hq / hs and a 128-aligned hidden");
   if ((s.cards != 1 && s.cards != 2 && s.cards != kWireCardsMax && s.cards != kWireOctMax) || s.card < 0 || s.card >= s.cards || s.experts % s.cards ||
       s.experts > kMoeMaxExperts || s.topk < 1 || s.topk > kMoeMaxTopk || s.experts % 4)
     throw std::invalid_argument("moe_decode: shape");
@@ -5144,11 +5098,9 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
     throw std::invalid_argument("moe_decode: an owner sum carries steps of up to " + std::to_string(kPairRows) + " rows, got " + std::to_string(rows));
   if (wire && wire->owner.on() && (s.cards != kWireCardsMax || !wire->owner.complete() || wire->owner.card != s.card || rows < kOwnerMinRows))
     throw std::invalid_argument("moe_decode: an owner sum (MoeWire::owner) needs four cards, this card's index, every card's inbox and 4+ rows");
-  if (s.tp && s.inter % (kQuarter * s.cards))
-    throw std::invalid_argument("moe_decode: tp needs inter a multiple of 32 x cards");
   if (cpu && cpu->mail &&
       (!s.tp || s.rot || s.a8 || !w.cold || !cpu->x || !cpu->y || !cpu->state || (!cpu->no_fallback && s.inter_local() > kWaitHMax) ||
-       s.inter_local() % (s.iq ? kQuarter : kHalf) || s.hidden % 64 || rows * s.topk > kMoeCpuMax))
+       s.hidden % 64 || rows * s.topk > kMoeCpuMax))
     throw std::invalid_argument("moe_decode: the CPU path needs tp, no rot / a8, MoeWeights::cold, the link's buffers, inter_local <= 1024 (unless "
                                 "no_fallback) and rows x topk <= kMoeCpuMax");
   // A cold IQ expert's table entry is a store handle, not an address: no kernel may read it, so the pool takes every one.
@@ -5280,6 +5232,7 @@ void moe_route_ref_logits(const MoeShape &s, int rows, const float *logits, int 
 }
 
 void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force) {
+  moe_check_columns(s, kMoeSpanTile, "moe_ref");  // tp: card c sums the k of s.span_of(c)
   moe_route_ref(s, rows, x, w, o);
   o.h.clear();
   const int H = s.hidden, I = s.inter, SI = s.shared_inter, K = s.topk, C = s.cards, per = s.experts / s.cards;
@@ -5358,8 +5311,8 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
         const float wv = o.topw[static_cast<size_t>(r) * K + slot];
         for (int n = 0; n < H; ++n) {
           double y = 0;
-          const int k0 = s.tp ? c * I / C : 0, k1 = s.tp ? (c + 1) * I / C : I;  // tp: this card's k slice
-          for (int k = k0; k < k1; ++k) y += static_cast<double>(h[k]) * ex->down[static_cast<size_t>(k) * H + n];
+          const util::CardSpan held = s.span_of(c);  // tp: this card's k span
+          for (int k = held.start; k < held.end(); ++k) y += static_cast<double>(h[k]) * ex->down[static_cast<size_t>(k) * H + n];
           const float yf = s.down_bf16 ? bf(static_cast<float>(y)) : static_cast<float>(y);
           p[n] = std::fma(yf, wv, p[n]);
         }

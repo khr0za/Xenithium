@@ -1,5 +1,5 @@
 // Synthetic PEFT LoRA adapters for the adapter gates (test_adapter: host, test_lora: GPU): a small model geometry, the
-// seven modules' full matrices as deterministic values, and the adapter directory written from them.
+// eleven modules' full matrices as deterministic values, and the adapter directory written from them.
 #pragma once
 
 #include <cstdint>
@@ -18,6 +18,7 @@
 
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/card_spans.hpp"
 
 namespace lora_fixture {
 
@@ -60,16 +61,21 @@ inline float val(uint32_t seed, size_t i) {
 }
 
 // The test geometry (small, packs on 1 and 2 cards): 2 layers (0 = full attention, 1 = GDN), hidden 64, q / k / v
-// sections 32 each (no output gate), inter 64.
+// sections 32 each (no output gate), inter 64; the GDN's q / k sections 32 each, v 64, 4 value heads.
 struct Geom {
   int layers = 2, hidden = 64, q_heads = 2, kv_heads = 2, head_dim = 16, inter = 64;
   bool gate = false;
+  int lin_k_heads = 2, lin_v_heads = 4, lin_k_dim = 16, lin_v_dim = 16;
   int q_n() const { return q_heads * (gate ? 2 : 1) * head_dim; }  // 32
   int k_n() const { return kv_heads * head_dim; }                  // 32
   int q_hd() const { return q_heads * head_dim; }                  // 32
+  int lin_k() const { return lin_k_heads * lin_k_dim; }            // 32: the GDN's q and k sections
+  int lin_v() const { return lin_v_heads * lin_v_dim; }            // 64: its v section (and z)
+  int lin_qkv() const { return 2 * lin_k() + lin_v(); }            // 128: in_proj_qkv's rows
   xenithium::arch::qwen35::Config config() const {
     xenithium::arch::qwen35::Config c;
     c.layers = layers, c.hidden = hidden, c.q_heads = q_heads, c.kv_heads = kv_heads, c.head_dim = head_dim, c.attn_output_gate = gate, c.inter = inter;
+    c.lin_k_heads = lin_k_heads, c.lin_v_heads = lin_v_heads, c.lin_k_dim = lin_k_dim, c.lin_v_dim = lin_v_dim;
     c.full_attention.assign(static_cast<size_t>(layers), false);
     c.full_attention[0] = true;
     c.prefix = "model.language_model.";
@@ -77,17 +83,34 @@ struct Geom {
   }
 };
 
+// The equal split of the MLP's intermediate columns, as a load hands it to the adapter's placement (in single columns:
+// the placement itself refuses a slice that is not whole 16-column tiles).
+inline xenithium::util::CardSpans even_mlp_columns(const xenithium::arch::qwen35::Config &cfg, int cards) {
+  return xenithium::util::even_card_spans(cfg.inter, 1, cards);
+}
+
 struct Mod {
   const char *path;  // inside its layer: "self_attn.q_proj"
   bool by_rows;      // split over the cards by output rows (else by input columns)
   int out, in;
-  bool attention;
+  bool attention;    // on the full-attention layer only
+  bool gdn = false;  // on the GDN layer only (in_proj_qkv: three sections; in_proj_a / in_proj_b: merged)
 };
 inline std::vector<Mod> all_mods(const Geom &g) {
   return {{"self_attn.q_proj", true, g.q_n(), g.hidden, true},  {"self_attn.k_proj", true, g.k_n(), g.hidden, true},
           {"self_attn.v_proj", true, g.k_n(), g.hidden, true},  {"self_attn.o_proj", false, g.hidden, g.q_hd(), true},
           {"mlp.gate_proj", true, g.inter, g.hidden, false},    {"mlp.up_proj", true, g.inter, g.hidden, false},
-          {"mlp.down_proj", false, g.hidden, g.inter, false}};
+          {"mlp.down_proj", false, g.hidden, g.inter, false},
+          {"linear_attn.in_proj_qkv", true, g.lin_qkv(), g.hidden, false, true},
+          {"linear_attn.out_proj", false, g.hidden, g.lin_v(), false, true},
+          {"linear_attn.in_proj_a", true, g.lin_v_heads, g.hidden, false, true},
+          {"linear_attn.in_proj_b", true, g.lin_v_heads, g.hidden, false, true}};
+}
+// A module of all_mods by its path.
+inline Mod mod_named(const Geom &g, const std::string &path) {
+  for (const Mod &m : all_mods(g))
+    if (path == m.path) return m;
+  throw std::logic_error("lora fixture: no module " + path);
 }
 inline uint32_t mod_seed(const Mod &m, int layer, bool b) {
   uint32_t h = 2166136261u;
@@ -148,12 +171,12 @@ inline std::string config_json(int rank, int alpha, const std::string &extra = "
          ",\"base_model_name_or_path\":\"test-base\",\"bias\":\"none\",\"use_dora\":false,\"use_rslora\":false,\"rank_pattern\":{},\"modules_to_save\":null" +
          (extra.empty() ? "" : "," + extra) + "}";
 }
-// The whole adapter of the geometry: layer 0 every module, layer 1 the MLP's.
+// The whole adapter of the geometry: layer 0 the attention's and the MLP's modules, layer 1 the GDN's and the MLP's.
 inline void write_adapter(const fs::path &dir, const Geom &g, int rank, int alpha, bool zero) {
   std::vector<Tensor> tensors;
   for (int l = 0; l < g.layers; ++l)
     for (const Mod &m : all_mods(g)) {
-      if (m.attention && l != 0) continue;
+      if ((m.attention && l != 0) || (m.gdn && l != 1)) continue;
       const std::string base = kPeft + std::to_string(l) + "." + m.path;
       tensors.push_back({base + ".lora_A.weight", {rank, m.in}, full_a(m, l, rank, zero)});
       tensors.push_back({base + ".lora_B.weight", {m.out, rank}, full_b(m, l, rank, zero)});

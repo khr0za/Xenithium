@@ -264,6 +264,7 @@ void BatchEngine::store_finish_loads() {
     if (!r.resumed) r.cached = r.prefilled, r.source = l->load->source();
     m_.note_prompt(l->slot, static_cast<int64_t>(r.prompt.size()), l->state.pos);
     m_.note_restored(l->slot, r.prompt.data(), l->state.pos);
+    m_.steer_begin(l->slot, r.id, r.params, r.resumed ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
     const double s = seconds_since(l->t0);
     std::fprintf(stderr, "engine: KV store: %lld tokens (%.2f GiB) from %s to slot %d in %.2f s\n", static_cast<long long>(l->state.pos),
                  static_cast<double>(l->load->bytes()) / 1073741824.0, cache_source_name(l->load->source()), l->slot, s);

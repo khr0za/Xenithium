@@ -18,7 +18,7 @@ void add_access_routes(Router &router, Console &c) {
   });
 
   router.add("POST", "/api/session", [&c](Call &call) {
-    const std::string cookie = c.access.sign_in(string_at(call.body(), "token").value_or(""), call.peer);
+    const std::string cookie = c.access.sign_in(string_at(call.body(), "token").value_or(""), call.req, call.peer);
     reply_no_content(call.res, {{"Set-Cookie", cookie}});
   });
 

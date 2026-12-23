@@ -8,6 +8,8 @@
 #include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -28,7 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -40,6 +42,7 @@
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
+#include "xenithium/server/local_caller.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/request_timings.hpp"
@@ -47,6 +50,7 @@
 #include "xenithium/serve/served_name.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/sha256.hpp"
@@ -64,10 +68,25 @@ constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
 constexpr int kTickMinMs = 250, kTickMaxMs = 5000, kTickDefaultMs = 500;
 constexpr auto kHeartbeat = std::chrono::seconds(15);
 constexpr size_t kMaxEventsClients = 32;
+// Of those, the streams only admins may open, so idle streams of anyone cannot take the console's live view.
+constexpr size_t kAdminEventsClients = 4;
 constexpr int kDrainDefaultS = 120, kDrainMinS = 1, kDrainMaxS = 3600;
 constexpr size_t kClientNameMax = 64;
 constexpr auto kAlertLookEvery = std::chrono::seconds(1);
 constexpr int kLoopWaitMs = 1000;  // the loop's longest sleep (idle sweeps, timers)
+// Descriptors the connection cap leaves to the rest of the server: the model's files while it loads, epoll and the
+// eventfd, a video's memory file and the ffmpeg pipes.
+constexpr rlim_t kReservedDescriptors = 64;
+// How long accept rests after the process ran out of descriptors (EMFILE and friends) before it tries again: the
+// listening socket stays readable meanwhile, and a level-triggered loop would spin on it.
+constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
+// How long a connection closed after an answer keeps reading what its client still sends, so the client gets to read
+// the answer before the socket goes (linger_close).
+constexpr auto kLinger = std::chrono::seconds(2);
+// A request body's limit on a server without media input. The default 64 MiB is for inline images and video; text
+// alone fills a 262144-token context in about 1 MiB (2.4 MiB as JSON \u escapes of CJK), so 16 MiB leaves room for
+// long tool lists and token-id prompts.
+constexpr size_t kTextOnlyBodyBytes = size_t{16} << 20;
 constexpr std::string_view kBearer = "Bearer ";
 constexpr std::string_view kConsolePrefix = "/xenithium/v1/";
 constexpr std::string_view kSessionPrefix = "sessions/";  // after it: DELETE's session id
@@ -78,6 +97,17 @@ struct Peer {
   std::string address;
   bool loopback = false;
 };
+
+// Connections the server keeps at once: the configured cap, else what the descriptor limit leaves after
+// kReservedDescriptors (half of a limit too small for that).
+size_t connection_cap_of(int configured) {
+  if (configured > 0) return static_cast<size_t>(configured);
+  rlimit lim{};
+  ::getrlimit(RLIMIT_NOFILE, &lim);
+  constexpr rlim_t kUnlimited = rlim_t{1} << 20;  // RLIM_INFINITY: a cap the kernel's file table bounds anyway
+  const rlim_t n = lim.rlim_cur == RLIM_INFINITY ? kUnlimited : lim.rlim_cur;
+  return static_cast<size_t>(n > 2 * kReservedDescriptors ? n - kReservedDescriptors : n / 2);
+}
 
 Peer peer_of(const sockaddr_storage &ss) {
   char text[INET6_ADDRSTRLEN] = {};
@@ -148,16 +178,19 @@ std::optional<std::string> percent_decode(std::string_view s) {
   return out;
 }
 
+// `n` random hex digits from the kernel (getrandom). The ids name requests and tool calls; a seeded mt19937_64 can be
+// reconstructed from 312 of its outputs, so ids drawn from one would let a client predict the next ones.
 std::string random_hex(size_t n) {
-  thread_local std::mt19937_64 rng{std::random_device{}()};
-  static const char* hex = "0123456789abcdef";
-  std::string s(n, '0');
-  uint64_t bits = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (i % 16 == 0) bits = rng();
-    s[i] = hex[bits & 15];
-    bits >>= 4;
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  std::string bytes((n + 1) / 2, '\0');
+  for (size_t got = 0; got < bytes.size();) {
+    const ssize_t r = ::getrandom(bytes.data() + got, bytes.size() - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) throw std::runtime_error(std::string("getrandom failed: ") + std::strerror(errno));
+    got += static_cast<size_t>(r);
   }
+  std::string s(n, '0');
+  for (size_t i = 0; i < n; ++i) s[i] = kHex[(static_cast<unsigned char>(bytes[i / 2]) >> (i % 2 ? 4 : 0)) & 15];
   return s;
 }
 
@@ -173,6 +206,7 @@ struct ApiError {
   std::string message;
   std::string type;
   std::string param;
+  std::optional<long long> retry_after_s{};  // sent as Retry-After (a 429 or 503 that says when to come back)
   ApiError(int s = 400, std::string m = {}, std::string t = "BadRequestError", std::string p = {})
       : status(s), message(std::move(m)), type(std::move(t)), param(std::move(p)) {}
 };
@@ -430,6 +464,7 @@ bool read_trace(const Value& r, bool& trace, ApiError& err) {
 struct Server::Impl final : core::EventSink {
   struct Gen;
   struct EventsClient;
+  struct Prepared;
   using clock = std::chrono::steady_clock;
 
   struct Conn {
@@ -439,15 +474,24 @@ struct Server::Impl final : core::EventSink {
     size_t out_off = 0;
     http::RequestParser parser;
     bool continue_sent = false;
+    bool head_checked = false;  // the request now arriving passed refused_from_head (reset per request)
+    bool bearer_judged = false;  // its bearer went through bearer_backoff (reset per request)
+    // A closing answer was flushed: the write side is shut and what the client still sends is dropped until it closes
+    // or this time passes (linger_close).
+    std::optional<std::chrono::steady_clock::time_point> linger_until;
     bool epollout = false;
     bool close_after_flush = false;
     bool closed = false;
     bool dirty = false;
     bool preparing = false;  // a request is on a prepare thread: input waits, the Conn outlives a close
+    Prepared* prep = nullptr;  // that request's job while preparing (it outlives the Conn's close: prepared())
     Gen* gen = nullptr;  // the request this connection is waiting on
     EventsClient* events = nullptr;  // the connection carries an events stream (GET /xenithium/v1/events) until it closes
     Peer peer;
     std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
+    // Since when the request now arriving has been arriving (its first byte, or the end of the response before it);
+    // nullopt while no request bytes wait. sweep_slow_requests holds it to Config::request_receive_s.
+    std::optional<std::chrono::steady_clock::time_point> request_since;
     explicit Conn(http::Limits lim) : parser(lim) {}
   };
 
@@ -568,6 +612,11 @@ struct Server::Impl final : core::EventSink {
     Value resp_request;  // its original request (echoed in the response object)
     std::string client;  // who sent it (Impl::client_of)
     bool trace = false;  // "xenithium": {"trace": true}
+    // The body names an image or video part (mentions_media): the job takes a media lane (prepare_loop).
+    bool media_lane = false;
+    // The client left while the job waited or ran (close_conn): prepare stops before its next image or video, so a
+    // gone client's media work frees its lane at the part it is on.
+    std::atomic<bool> abandoned{false};
   };
 
   Config cfg;
@@ -588,6 +637,13 @@ struct Server::Impl final : core::EventSink {
 
   std::chrono::steady_clock::time_point last_ka_sweep = std::chrono::steady_clock::now();
   std::unordered_set<Conn*> conns;
+  // The connection cap (listen: Config::max_connections, or the descriptor limit less kReservedDescriptors), the
+  // connections of each address other than loopback (at most half the cap each), and whether the listening socket is
+  // watched: at the cap it is not until a connection closes; out of descriptors, not until accept_retry_at.
+  size_t connection_cap = 0;
+  std::unordered_map<std::string, size_t> conns_by_address;
+  bool accepting = true;
+  std::optional<clock::time_point> accept_retry_at;
   std::vector<Conn*> dirty;
   std::vector<Conn*> graveyard;
   std::unordered_map<uint64_t, std::unique_ptr<Gen>> gens;  // by group id
@@ -597,12 +653,16 @@ struct Server::Impl final : core::EventSink {
 
   std::string fingerprint;
 
-  // Prepare threads: jobs in under prep_mu, results back under ev_mu with the engine's wake-up.
+  // Prepare threads: jobs in under prep_mu, results back under ev_mu with the engine's wake-up. Jobs with media (a
+  // download, an image decode, a video through ffmpeg: seconds to minutes) run on at most media_lanes threads at
+  // once, all but one, so a text request always finds a thread while slow media requests hold the others.
   std::vector<std::thread> prep_threads;
   std::mutex prep_mu;
   std::condition_variable prep_cv;
   std::deque<std::unique_ptr<Prepared>> prep_jobs;
   bool prep_stop = false;
+  int media_lanes = 1;  // max(1, prepare_threads - 1)
+  int media_running = 0;  // under prep_mu
   std::vector<std::unique_ptr<Prepared>> prep_done;  // under ev_mu
 
   // Sentinels for epoll_event.data.ptr.
@@ -611,6 +671,7 @@ struct Server::Impl final : core::EventSink {
   // The console's endpoints (loop thread only): API keys, the finished-requests log, the events streams and their
   // alerts, the drain, and the xenithium object of the traced chunk being written (empty: none).
   ApiKeys keys;
+  util::FailureBackoff bearer_failures;  // wrong admin tokens and API keys by backoff_client (bearer_backoff)
   RequestLog request_log;
   std::vector<std::unique_ptr<EventsClient>> events_clients;
   Alerts alerts;
@@ -623,8 +684,10 @@ struct Server::Impl final : core::EventSink {
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
+    if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
+    think_begin = tok.token_id("<think>");
     // special in Qwen4's vocabulary; Inkling 2's and Muse Glimmer's reply parts (their parsers split reasoning from content on them)
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
                           "<|end_message|>", "<|start|>", "<|message|>", "<|eom|>"})
@@ -637,7 +700,7 @@ struct Server::Impl final : core::EventSink {
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
-  int32_t think_end = -1;
+  int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
@@ -720,6 +783,12 @@ struct Server::Impl final : core::EventSink {
     epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
     ev.data.ptr = &wake_tag;
     epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &ev);
+    connection_cap = connection_cap_of(cfg.max_connections);
+    if (cfg.max_queue == kMaxQueueAuto) {
+      cfg.max_queue = queue_limit_of(cfg.max_queue, engine.stats().slots);
+      std::fprintf(stderr, "server: at most %d requests wait for a slot (--max-queue auto: %d per slot, at least %d)\n", cfg.max_queue, kQueuedPerSlot,
+                   kMinQueueAuto);
+    }
     return true;
   }
 
@@ -745,6 +814,7 @@ struct Server::Impl final : core::EventSink {
   // ------------------------------------------------------------------ loop
 
   void run() {
+    media_lanes = std::max(1, cfg.prepare_threads - 1);
     for (int i = 0; i < cfg.prepare_threads; ++i) prep_threads.emplace_back([this] { prepare_loop(); });
     std::vector<epoll_event> events(256);
     std::vector<core::Event> batch;
@@ -789,7 +859,10 @@ struct Server::Impl final : core::EventSink {
       }
       dirty.clear();
       if (cfg.idle_timeout_s > 0) sweep_idle();
+      if (cfg.request_receive_s > 0) sweep_slow_requests();
+      sweep_lingering();
       if (cfg.sse_keepalive_ms > 0) sweep_keepalive();
+      resume_accepting(clock::now());
       for (Conn* c : graveyard) delete c;
       graveyard.clear();
       live.store(gens.size(), std::memory_order_relaxed);
@@ -827,12 +900,22 @@ struct Server::Impl final : core::EventSink {
       std::unique_ptr<Prepared> p;
       {
         std::unique_lock<std::mutex> lk(prep_mu);
-        prep_cv.wait(lk, [&] { return prep_stop || !prep_jobs.empty(); });
+        auto job = prep_jobs.end();
+        prep_cv.wait(lk, [&] { return prep_stop || (job = next_runnable_job()) != prep_jobs.end(); });
         if (prep_stop) return;
-        p = std::move(prep_jobs.front());
-        prep_jobs.pop_front();
+        p = std::move(*job);
+        prep_jobs.erase(job);
+        if (p->media_lane) ++media_running;
       }
+      const bool media_lane = p->media_lane;
       p->ok = prepare(*p);
+      if (media_lane) {
+        {
+          std::lock_guard<std::mutex> lk(prep_mu);
+          --media_running;
+        }
+        prep_cv.notify_all();  // a media job may have waited for this lane
+      }
       bool signal = false;
       {
         std::lock_guard<std::mutex> lk(ev_mu);
@@ -843,6 +926,17 @@ struct Server::Impl final : core::EventSink {
     }
   }
 
+  // Under prep_mu: the oldest job a thread may take now: any text job, a media job only while a media lane is free.
+  std::deque<std::unique_ptr<Prepared>>::iterator next_runnable_job() {
+    return std::ranges::find_if(prep_jobs, [&](const std::unique_ptr<Prepared>& j) { return !j->media_lane || media_running < media_lanes; });
+  }
+
+  // Whether a request body names an image or video part. Read on the loop thread before the body is parsed, so it
+  // looks for the keys as written; prepare() refuses media whose keys were hidden behind JSON escapes.
+  static bool mentions_media(std::string_view body) {
+    return body.find("image_url") != std::string_view::npos || body.find("video_url") != std::string_view::npos;
+  }
+
   void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false) {
     auto p = std::make_unique<Prepared>();
     p->conn = c;
@@ -850,6 +944,7 @@ struct Server::Impl final : core::EventSink {
     p->responses = responses;
     p->ka = req.keep_alive;
     p->client = client_of(*c, req);
+    p->media_lane = mentions_media(req.body);
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
       p->ok = prepare(*p);
@@ -858,6 +953,7 @@ struct Server::Impl final : core::EventSink {
       return;
     }
     c->preparing = true;
+    c->prep = p.get();
     {
       std::lock_guard<std::mutex> lk(prep_mu);
       prep_jobs.push_back(std::move(p));
@@ -869,6 +965,7 @@ struct Server::Impl final : core::EventSink {
   void prepared(Prepared& p) {
     Conn* c = p.conn;
     c->preparing = false;
+    c->prep = nullptr;
     if (c->closed) {  // the client left meanwhile; close_conn left the Conn to us
       delete c;
       return;
@@ -876,24 +973,33 @@ struct Server::Impl final : core::EventSink {
     if (p.ok) commit(c, p);
     else send_error(c, p.err, p.ka);
     if (!p.ka && !c->gen) c->close_after_flush = true;
+    restart_request_clock(c);
     mark_dirty(c);
     process_input(c);  // a pipelined request may be waiting
   }
 
   void accept_all() {
     while (true) {
+      if (conns.size() >= connection_cap) return stop_accepting(std::nullopt);  // resumed when one closes
       sockaddr_storage addr{};
       socklen_t addr_len = sizeof addr;
       const int fd = ::accept4(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
       if (fd < 0) {
         if (errno == EINTR) continue;
-        return;  // EAGAIN, or EMFILE and friends: retried on the next readiness
+        if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) stop_accepting(clock::now() + kAcceptRetry);
+        return;  // EAGAIN: nothing more to accept
+      }
+      Peer peer = peer_of(addr);
+      const auto held = conns_by_address.find(peer.address);
+      if (!peer.loopback && held != conns_by_address.end() && held->second >= std::max<size_t>(1, connection_cap / 2)) {
+        ::close(fd);  // this address holds its share of the cap
+        continue;
       }
       const int one = 1;
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       Conn* c = new Conn(cfg.limits);
       c->fd = fd;
-      c->peer = peer_of(addr);
+      c->peer = std::move(peer);
       epoll_event ev{};
       ev.events = EPOLLIN | EPOLLRDHUP;
       ev.data.ptr = c;
@@ -903,7 +1009,27 @@ struct Server::Impl final : core::EventSink {
         continue;
       }
       conns.insert(c);
+      if (!c->peer.loopback) ++conns_by_address[c->peer.address];
     }
+  }
+
+  // Stops watching the listening socket (new clients wait in the kernel's accept queue): until `retry_at`, or with none
+  // (the cap is reached) until a connection closes.
+  void stop_accepting(std::optional<clock::time_point> retry_at) {
+    accept_retry_at = retry_at;
+    if (!accepting) return;
+    epoll_ctl(epfd, EPOLL_CTL_DEL, listen_fd, nullptr);
+    accepting = false;
+  }
+
+  // Loop thread, every turn: watches the listening socket again once there is room and the retry time has come.
+  void resume_accepting(clock::time_point now) {
+    if (accepting || conns.size() >= connection_cap || (accept_retry_at && now < *accept_retry_at)) return;
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.ptr = &listen_tag;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
+    accepting = true;
   }
 
   // The loop's longest sleep: kLoopWaitMs, or the keep-alive interval when that is shorter.
@@ -946,8 +1072,51 @@ struct Server::Impl final : core::EventSink {
     for (Conn* c : dead) close_conn(c);
   }
 
+  // The connection's next request starts arriving now when bytes of it already wait, else with its first byte.
+  void restart_request_clock(Conn* c) {
+    c->request_since = c->in.empty() ? std::nullopt : std::optional<clock::time_point>(clock::now());
+  }
+
+  // Answers 408 and closes a connection whose request has been arriving for longer than request_receive_s plus a
+  // second per min_receive_bytes_per_s of it: a head or body trickled in byte by byte would hold it forever.
+  void sweep_slow_requests() {
+    const auto now = clock::now();
+    std::vector<Conn*> slow;
+    for (Conn* c : conns) {
+      if (!c->request_since || c->gen || c->preparing || c->events || c->close_after_flush) continue;
+      const double per_byte_s = cfg.min_receive_bytes_per_s ? 1.0 / static_cast<double>(cfg.min_receive_bytes_per_s) : 0.0;
+      const double allowed_s = cfg.request_receive_s + static_cast<double>(c->in.size()) * per_byte_s;
+      if (std::chrono::duration<double>(now - *c->request_since).count() > allowed_s) slow.push_back(c);
+    }
+    for (Conn* c : slow) {
+      send_error(c,
+                 {408, "The request took too long to arrive: " + std::to_string(cfg.request_receive_s) + " s, and a second for each " +
+                           std::to_string(cfg.min_receive_bytes_per_s) + " bytes of it.",
+                  "RequestTimeoutError"},
+                 false);
+      c->close_after_flush = true;
+      c->request_since.reset();
+    }
+  }
+
+  // A lingering connection's input: read and dropped (budgeted per wake-up as on_readable is); closed at its end.
+  void drop_input(Conn* c) {
+    char scratch[64 * 1024];
+    for (size_t budget = 4u << 20; budget > 0;) {
+      const ssize_t r = ::recv(c->fd, scratch, sizeof scratch, 0);
+      if (r > 0) {
+        budget -= std::min(budget, static_cast<size_t>(r));
+        continue;
+      }
+      if (r < 0 && errno == EINTR) continue;
+      if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      return close_conn(c);  // end of stream or an error: the client has read the answer and left
+    }
+  }
+
   void on_readable(Conn* c) {
     c->last_activity = std::chrono::steady_clock::now();
+    if (c->linger_until) return drop_input(c);
     bool eof = false;
     size_t budget = 4u << 20;  // per wake-up, so one uploader cannot starve the rest
     while (budget > 0) {
@@ -972,6 +1141,7 @@ struct Server::Impl final : core::EventSink {
       close_conn(c);
       return;
     }
+    if (!c->in.empty() && !c->request_since) c->request_since = c->last_activity;
     if (eof) {
       // A peer that closes (or half-closes) is treated as gone: its request is
       // cancelled so its KV is freed now.
@@ -985,6 +1155,14 @@ struct Server::Impl final : core::EventSink {
     while (!c->closed && !c->gen && !c->preparing && !c->events && !c->close_after_flush && !c->in.empty()) {
       const auto st = c->parser.feed(c->in);
       if (st == http::RequestParser::Status::need_more) {
+        if (c->parser.head_done() && !c->head_checked) {
+          c->head_checked = true;
+          if (const std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
+            send_error(c, *refusal, false);  // the body is never read: the connection closes after the answer
+            c->close_after_flush = true;
+            return;
+          }
+        }
         if (c->parser.wants_continue() && !c->continue_sent) {
           c->out += "HTTP/1.1 100 Continue\r\n\r\n";
           c->continue_sent = true;
@@ -1002,8 +1180,11 @@ struct Server::Impl final : core::EventSink {
       c->in.erase(0, c->parser.consumed());
       c->parser.reset();
       c->continue_sent = false;
+      c->head_checked = false;
       const bool ka = req.keep_alive;
       handle(c, req);
+      c->bearer_judged = false;
+      restart_request_clock(c);
       // an answer written right away (no generation running) to a Connection: close request
       // closes once it is flushed; a generation closes in response_done, an events stream when its client leaves
       if (!ka && !c->gen && !c->preparing && !c->events) c->close_after_flush = true;
@@ -1048,7 +1229,26 @@ struct Server::Impl final : core::EventSink {
     c->out.clear();
     c->out_off = 0;
     set_epollout(c, false);
-    if (c->close_after_flush && !c->gen && !c->preparing) close_conn(c);
+    if (c->close_after_flush && !c->gen && !c->preparing && !c->linger_until) linger_close(c);
+  }
+
+  // After a closing answer is flushed: ends the write side (the client reads the answer, then end of stream) and drops
+  // what the client still sends for up to kLinger. Closing at once with unread input sends a reset, which can destroy
+  // the answer (a 401 or 413 sent from the head, a 408) before the client reads it.
+  void linger_close(Conn* c) {
+    ::shutdown(c->fd, SHUT_WR);
+    c->in.clear();
+    c->in.shrink_to_fit();
+    c->linger_until = clock::now() + kLinger;
+  }
+
+  // Loop thread, every turn: closes the lingering connections whose time is up.
+  void sweep_lingering() {
+    const auto now = clock::now();
+    std::vector<Conn*> done;
+    for (Conn* c : conns)
+      if (c->linger_until && now >= *c->linger_until) done.push_back(c);
+    for (Conn* c : done) close_conn(c);
   }
 
   void close_conn(Conn* c) {
@@ -1064,10 +1264,15 @@ struct Server::Impl final : core::EventSink {
       std::erase_if(events_clients, [c](const std::unique_ptr<EventsClient>& e) { return e->conn == c; });
       c->events = nullptr;
     }
+    if (c->prep) c->prep->abandoned = true;
     epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, nullptr);
     ::close(c->fd);
     c->fd = -1;
     conns.erase(c);
+    if (!c->peer.loopback) {
+      const auto it = conns_by_address.find(c->peer.address);
+      if (it != conns_by_address.end() && --it->second == 0) conns_by_address.erase(it);
+    }
     if (!c->preparing) graveyard.push_back(c);  // else deleted when its prepare thread is done
   }
 
@@ -1076,6 +1281,7 @@ struct Server::Impl final : core::EventSink {
     c->gen = nullptr;
     c->last_activity = std::chrono::steady_clock::now();
     if (!keep_alive) c->close_after_flush = true;
+    restart_request_clock(c);
     mark_dirty(c);
     process_input(c);  // a pipelined request may be waiting
   }
@@ -1099,7 +1305,13 @@ struct Server::Impl final : core::EventSink {
     mark_dirty(c);
   }
 
-  void send_error(Conn* c, const ApiError& e, bool keep_alive) { send_json(c, e.status, error_body(e), keep_alive); }
+  void send_error(Conn* c, const ApiError& e, bool keep_alive) {
+    if (!e.retry_after_s) return send_json(c, e.status, error_body(e), keep_alive);
+    const std::string body = error_body(e);
+    http::write_head(c->out, e.status, "application/json", body.size(), keep_alive, cors() + "Retry-After: " + std::to_string(*e.retry_after_s) + "\r\n");
+    c->out += body;
+    mark_dirty(c);
+  }
 
   // ------------------------------------------------------------------ routes
 
@@ -1114,8 +1326,9 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
-    if (p.starts_with("/v1/") && !key_admits(req))
-      return send_error(c, {401, "This server needs an API key: send Authorization: Bearer KEY with a key that is on in its keys file.", "AuthenticationError"}, ka);
+    if (!c->bearer_judged)
+      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) return send_error(c, *refused, ka);
+    if (!keys_admit(*c, req)) return send_error(c, key_refusal(), ka);
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
@@ -1166,17 +1379,101 @@ struct Server::Impl final : core::EventSink {
   bool admin_token_ok(const http::Request& req) const {
     return !cfg.admin_token.empty() && util::equal_constant_time(bearer_of(req), cfg.admin_token);
   }
-  // Admins (the requests log, sessions, drain, request ids in the events stream): a loopback peer or the admin token.
-  bool is_admin(const Conn& c, const http::Request& req) const { return c.peer.loopback || admin_token_ok(req); }
-  static ApiError not_admin() {
-    return {401, "This endpoint is for admins: call it from this machine, or send Authorization: Bearer with the server's admin token (XEN_ADMIN_TOKEN).",
-            "AuthenticationError"};
+  // Admins (the requests log, sessions, drain, request ids in the events stream): the admin token, or a program of this machine
+  // calling directly while loopback trust is on (local_caller.hpp: no proxy relayed it, no web page sent it).
+  bool is_admin(const Conn& c, const http::Request& req) const {
+    return admin_token_ok(req) || (cfg.loopback_admin && c.peer.loopback && !loopback_doubt(req));
+  }
+  // The 401 of an admin endpoint, saying why this caller is not an admin and how to become one.
+  ApiError not_admin(const Conn& c, const http::Request& req) const {
+    std::string text = "This endpoint is for admins: send Authorization: Bearer <the server's admin token (XEN_ADMIN_TOKEN)>";
+    if (!cfg.loopback_admin) text += ". Programs on this machine need it too (XEN_LOOPBACK_ADMIN=0).";
+    else if (!c.peer.loopback) text += ", or call it from a program on this machine.";
+    else if (const std::optional<std::string> doubt = loopback_doubt(req)) text += ". This request came over loopback, but " + *doubt + ".";
+    return {401, text, "AuthenticationError"};
   }
 
   // The OpenAI endpoints with keys required (XEN_API_KEYS_FILE, "require": true): an enabled key or the admin token.
   bool key_admits(const http::Request& req) {
     if (keys.mode() != KeysMode::required) return true;
     return admin_token_ok(req) || keys.name_of(bearer_of(req)).has_value();
+  }
+  // With keys required: the OpenAI endpoints take an enabled key or the admin token; /metrics and the status
+  // endpoints (they show every setting, the model's folder and each slot's work) also take an admin, which a program
+  // on this machine is. /health, /ping and /version stay open for probes.
+  bool keys_admit(const Conn& c, const http::Request& req) {
+    if (keys.mode() != KeysMode::required) return true;
+    if (req.path.starts_with("/v1/")) return key_admits(req);
+    if (is_status_path(req.path)) return key_admits(req) || is_admin(c, req);
+    return true;
+  }
+  static bool is_status_path(std::string_view p) {
+    if (p == "/metrics") return true;
+    if (!p.starts_with(kConsolePrefix)) return false;
+    const std::string_view route = p.substr(kConsolePrefix.size());
+    return route == "status" || route == "config" || route == "stats" || route == "events";
+  }
+  static ApiError key_refusal() {
+    return {401, "This server needs an API key: send Authorization: Bearer KEY with a key that is on in its keys file.", "AuthenticationError"};
+  }
+
+  // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
+  // request while keys are required: its body could be 64 MiB the server has no use for. A wrong token, or an address
+  // waiting out its wrong tokens: the same.
+  std::optional<ApiError> refused_from_head(Conn& c, const http::Request& req) {
+    c.bearer_judged = true;
+    if (std::optional<ApiError> refused = bearer_backoff(c, req)) return refused;
+    if (!keys_admit(c, req)) return key_refusal();
+    return std::nullopt;
+  }
+
+  // Wrong bearer tokens where a bearer decides what a request may do: past the backoff's free tries, an address's
+  // next tries wait (429 with Retry-After) and are not judged, so the admin token and the API keys cannot be guessed
+  // at line rate (util/failure_backoff.hpp). A right token starts the address over; a wrong one that counts is
+  // refused (401). Once per request, from its head.
+  std::optional<ApiError> bearer_backoff(const Conn& c, const http::Request& req) {
+    const std::string_view bearer = bearer_of(req);
+    if (bearer.empty() || !bearer_decides(req)) return std::nullopt;
+    const auto now = clock::now();
+    if (bearer_failures.clients() > 0) bearer_failures.expire(now);
+    const std::string client = backoff_client(c.peer.address, c.peer.loopback, req);
+    if (const std::optional<clock::duration> left = bearer_failures.wait_left(client, now)) {
+      const long long wait_s = util::wait_seconds(*left);
+      ApiError e{429, "Too many wrong tokens from this address. Wait " + std::to_string(wait_s) + " s, then try again.", "TooManyRequestsError"};
+      e.retry_after_s = wait_s;
+      return e;
+    }
+    if (admin_token_ok(req) || keys.name_of(bearer).has_value()) bearer_failures.forget(client);
+    else if (wrong_bearer_counts(c, req)) {
+      bearer_failures.note_failure(client, now);
+      return wrong_bearer_refusal();
+    }
+    return std::nullopt;
+  }
+  // A wrong bearer that counted is refused wherever it was sent. The events stream would otherwise serve it as a
+  // caller without a token, and a client holding a stale token (a console that adopted a server started with another
+  // one) would never learn it and keep adding wrong tokens against its address.
+  static ApiError wrong_bearer_refusal() {
+    return {401, "The bearer token is neither this server's admin token (XEN_ADMIN_TOKEN) nor an API key that is on. Send the right one, or no Authorization header where none is needed.",
+            "AuthenticationError"};
+  }
+  // Whether a wrong bearer cost the request something: a key path with keys required refuses it (loopback callers
+  // too); elsewhere only a caller that is not an admin without it. A program of this machine that sends a stale token
+  // to the requests log still gets it, and its address must not start waiting for that.
+  bool wrong_bearer_counts(const Conn& c, const http::Request& req) {
+    if (keys.mode() == KeysMode::required && req.path.starts_with("/v1/")) return true;
+    return !is_admin(c, req);
+  }
+  // Where a request's bearer decides: with keys required, every path keys_admit guards; always, the routes whose
+  // answer depends on being an admin (requests, sessions, drain, events).
+  bool bearer_decides(const http::Request& req) {
+    if (keys.mode() == KeysMode::required && (req.path.starts_with("/v1/") || is_status_path(req.path))) return true;
+    return is_admin_route(req.path);
+  }
+  static bool is_admin_route(std::string_view p) {
+    if (!p.starts_with(kConsolePrefix)) return false;
+    const std::string_view route = p.substr(kConsolePrefix.size());
+    return route == "requests" || route == "sessions" || route.starts_with(kSessionPrefix) || route == "drain" || route == "events";
   }
 
   // Who sent a request (the requests log, the events stream): its API key's name; the name the admin gives it
@@ -1206,7 +1503,7 @@ struct Server::Impl final : core::EventSink {
     if (route == "stats") return send_json(c, 200, json::dump(api::stats_body(view(), engine.stats(), api::unix_ms())), ka, head);
     if (route == "requests") return requests(c, req, head);
     if (route == "sessions") {
-      if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+      if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
       return send_json(c, 200, json::dump(api::sessions_body(engine.sessions(), engine.stats().kv_store)), ka, head);
     }
     open_events_stream(c, req, head);
@@ -1215,7 +1512,7 @@ struct Server::Impl final : core::EventSink {
   // GET /xenithium/v1/requests?since_ms=&limit= (admin): the finished requests after since_ms, oldest first.
   void requests(Conn* c, const http::Request& req, bool head) {
     const bool ka = req.keep_alive;
-    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
     bool bad = false;
     const std::optional<long long> since = query_int(req.query, "since_ms", bad);
     const std::optional<long long> limit = query_int(req.query, "limit", bad);
@@ -1233,7 +1530,7 @@ struct Server::Impl final : core::EventSink {
   // DELETE /xenithium/v1/sessions/<id> (admin; the id percent-encoded): the engine forgets the chat's cache on every level.
   void delete_session(Conn* c, const http::Request& req, std::string_view encoded) {
     const bool ka = req.keep_alive;
-    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
     const std::optional<std::string> id = percent_decode(encoded);
     if (!id) return send_error(c, {400, "the session id in the path has a bad percent escape", "BadRequestError", "session_id"}, ka);
     if (id->empty() || !engine.delete_session(*id)) return send_error(c, {404, "This server holds no session with this id.", "NotFoundError", "session_id"}, ka);
@@ -1249,7 +1546,7 @@ struct Server::Impl final : core::EventSink {
   // the same and keeps the first deadline. The server keeps answering everything else (the launcher restarts it).
   void drain(Conn* c, const http::Request& req) {
     const bool ka = req.keep_alive;
-    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
     long long timeout_s = kDrainDefaultS;
     if (!req.body.empty()) {
       Value body;
@@ -1307,13 +1604,20 @@ struct Server::Impl final : core::EventSink {
     bool bad = false;
     const std::optional<long long> asked = query_int(req.query, "interval_ms", bad);
     if (bad) return send_error(c, {400, "interval_ms must be an integer (ms, " + std::to_string(kTickMinMs) + " to " + std::to_string(kTickMaxMs) + ")", "BadRequestError", "interval_ms"}, ka);
-    if (events_clients.size() >= kMaxEventsClients)
-      return send_error(c, {503, "This server feeds at most " + std::to_string(kMaxEventsClients) + " event streams; close one and retry.", "ServiceUnavailableError"}, ka);
+    const bool admin = is_admin(*c, req);
+    if (const size_t places = admin ? kMaxEventsClients : kMaxEventsClients - kAdminEventsClients; events_clients.size() >= places)
+      return send_error(c,
+                        {503,
+                         "This server feeds at most " + std::to_string(places) + " event streams" +
+                             (admin ? "" : " to callers that are not admins (" + std::to_string(kAdminEventsClients) + " more are kept for admins)") +
+                             "; close one and retry.",
+                         "ServiceUnavailableError"},
+                        ka);
     const auto now = clock::now();
     auto e = std::make_unique<EventsClient>();
     e->conn = c;
     e->interval_ms = static_cast<int>(std::clamp<long long>(asked.value_or(kTickDefaultMs), kTickMinMs, kTickMaxMs));
-    e->admin = is_admin(*c, req);
+    e->admin = admin;
     e->last = engine.stats();
     e->last_tick = e->last_write = now;
     e->next_tick = now + std::chrono::milliseconds(e->interval_ms);
@@ -1343,9 +1647,12 @@ struct Server::Impl final : core::EventSink {
 
   // The loop's wait: the longest sleep, or until the next events-stream tick is due.
   int loop_wait_ms() const {
-    if (events_clients.empty()) return longest_loop_sleep_ms();
+    const int longest = !accepting && accept_retry_at
+                            ? std::min(longest_loop_sleep_ms(), static_cast<int>(kAcceptRetry.count()))  // the accept retry
+                            : longest_loop_sleep_ms();
+    if (events_clients.empty()) return longest;
     const auto now = clock::now();
-    auto next = now + std::chrono::milliseconds(longest_loop_sleep_ms());
+    auto next = now + std::chrono::milliseconds(longest);
     for (const auto& e : events_clients) next = std::min(next, e->next_tick);
     if (next <= now) return 0;
     return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(next - now).count()) + 1;  // + 1: never wake before it
@@ -1558,6 +1865,25 @@ struct Server::Impl final : core::EventSink {
     return s;
   }
 
+  // The xenithium:vision_* series (image input on): images added, cache hits, encodes, evictions, the encoder's time
+  // and the host time before it by part. metric / labelled: metrics_body's writers.
+  template <class Metric, class Labelled>
+  static void vision_metrics(const MediaHook::Stats& v, Metric& metric, Labelled& labelled) {
+    metric("xenithium:vision_images_total", "counter", "Images and video frames requests sent (repeats of one held already included).",
+           static_cast<double>(v.images));
+    metric("xenithium:vision_cache_hits_total", "counter", "Images found held already (same content): not encoded again.", static_cast<double>(v.hits));
+    metric("xenithium:vision_encoded_total", "counter", "Images and video frames run through the vision encoder.", static_cast<double>(v.encoded));
+    metric("xenithium:vision_evicted_total", "counter", "Encoded images dropped to make room for new ones.", static_cast<double>(v.evicted));
+    metric("xenithium:vision_encode_seconds_total", "counter",
+           "Vision encoder wall time. It runs inside prompt processing: no other request steps meanwhile.", v.encode_ms * 1e-3);
+    metric("xenithium:vision_build_seconds_total", "counter", "Of the encoder's time: building its kernels for image sizes not seen before.",
+           v.build_ms * 1e-3);
+    const util::ImageHostMs& h = v.host;
+    labelled("xenithium:vision_host_seconds_total", "Host time of the images before the encoder, by part (it lengthens their own request's time to first token).", "part",
+             {{"fetch", h.fetch_ms * 1e-3}, {"decode", h.decode_ms * 1e-3}, {"resize", h.resize_ms * 1e-3}, {"patchify", h.patchify_ms * 1e-3},
+              {"hash", h.hash_ms * 1e-3}});
+  }
+
   std::string metrics_body() const {
     const core::Stats st = engine.stats();
     std::string label = "{model_name=";
@@ -1709,28 +2035,39 @@ struct Server::Impl final : core::EventSink {
     histogram("vllm:time_to_first_token_seconds", "Time from submission to the first token.", st.ttft);
     histogram("vllm:e2e_request_latency_seconds", "Time from submission to the last event.", st.e2e);
     histogram("xenithium:request_prepare_seconds", "Time per request to prepare it: JSON parse, checks, chat template, tokenizer, grammar (on a prepare thread since round 25).", prepare_hist);
-    {  // the step thread's wall time by phase (they add up to its running time)
-      const char* name = "xenithium:loop_seconds_total";
+    // a counter split by one label: one line per (label value, value) pair
+    auto labelled = [&](const char* name, const char* help, const char* key, std::initializer_list<std::pair<const char*, double>> values) {
       s += "# HELP ";
       s += name;
-      s += " Step-thread wall time by phase: prefill calls, prefix-cache snapshots copied back (restore), decode steps and the loop's own work, waiting for requests (idle).\n# TYPE ";
+      s += " ";
+      s += help;
+      s += "\n# TYPE ";
       s += name;
       s += " counter\n";
-      const core::LoopSeconds& l = st.loop_s;
-      for (const auto& [phase, seconds] : {std::pair{"prefill", l.prefill_s}, {"restore", l.restore_s}, {"decode", l.decode_s}, {"idle", l.idle_s}}) {
+      for (const auto& [value_name, v] : values) {
         s += name;
         s += label.substr(0, label.size() - 1);
-        s += ",phase=\"";
-        s += phase;
+        s += ",";
+        s += key;
+        s += "=\"";
+        s += value_name;
         s += "\"}";
         char b[48];
-        std::snprintf(b, sizeof(b), " %.17g\n", seconds);
+        std::snprintf(b, sizeof(b), " %.17g\n", v);
         s += b;
       }
+    };
+    {  // the step thread's wall time by phase (they add up to its running time)
+      const core::LoopSeconds& l = st.loop_s;
+      labelled("xenithium:loop_seconds_total",
+               "Step-thread wall time by phase: prefill calls, prefix-cache snapshots copied back (restore), decode steps and the loop's own work, "
+               "waiting for requests (idle).",
+               "phase", {{"prefill", l.prefill_s}, {"restore", l.restore_s}, {"decode", l.decode_s}, {"idle", l.idle_s}});
     }
     histogram("xenithium:step_seconds", "Wall time of each decode step (a speculative verify with its accept, or a plain step).", st.decode_step);
     metric("xenithium:prompt_tokens_computed_total", "counter", "Prompt tokens the model prefilled (prefix-cache hits not; a recompute after a preemption again).",
            static_cast<double>(st.prompt_tokens_computed));
+    if (const auto vs = cfg.media ? cfg.media->stats() : std::nullopt) vision_metrics(*vs, metric, labelled);
     if (cfg.decode_floor)  // a gauge only when known: a scraper reads an absent series as no floor, never as 0 s
       metric("xenithium:decode_floor_seconds", "gauge", "The lightest decode step's reads on one card over the card's read bandwidth: no decode step is faster.",
              std::chrono::duration<double>(std::chrono::duration<double, std::milli>(cfg.decode_floor->ms)).count());
@@ -1738,6 +2075,49 @@ struct Server::Impl final : core::EventSink {
   }
 
   // ------------------------------------------------------------------ generation
+
+  // Activation steering (a server with --steering): on unless the request says `"steering": false`; a string names one of
+  // the bundle's profiles. The prompt's own end says whether the reply starts inside a thinking block.
+  bool read_steering(const Value& r, const std::vector<int32_t>& prompt, bool chat, core::SteerParams& out, ApiError& err) const {
+    const auto& model = engine.model();
+    const Value* v = r.get("steering");
+    if (v && v->is_null()) v = nullptr;
+    if (v && !v->is_bool() && !v->is_string()) return err = {400, "steering must be a boolean or a profile's name", "BadRequestError", "steering"}, false;
+    if (!model.steering) {
+      if (v && (v->is_string() || v->b)) return err = {400, "this server has no steering bundle (--steering)", "BadRequestError", "steering"}, false;
+      return true;
+    }
+    out.on = !v || v->is_string() || v->b;
+    if (v && v->is_string()) {
+      // the bundle's profile names are lower case (model/ocast reads them so): a request's name matches in any case
+      const auto same_name = [&](const std::string& n) {
+        const auto folded = [](char c) { return std::tolower(static_cast<unsigned char>(c)); };
+        return std::ranges::equal(n, v->str, {}, folded, folded);
+      };
+      const auto& names = *model.steering;
+      if (std::ranges::none_of(names, same_name)) {
+        std::string have;
+        for (const auto& n : names) have += (have.empty() ? "" : ", ") + n;
+        return err = {400, "no steering profile \"" + v->str + "\" (the bundle's: " + have + ")", "BadRequestError", "steering"}, false;
+      }
+      out.profile = v->str;
+    }
+    const Value* kw = r.get_object("chat_template_kwargs");
+    const Value* effort = r.get("reasoning_effort");
+    if ((!effort || !effort->is_string()) && kw) effort = kw->get("reasoning_effort");
+    if (effort && effort->is_string() && effort->str != "auto") out.effort = effort->str;
+    const auto known = [](int32_t token) { return token >= 0 ? std::optional<int32_t>(token) : std::nullopt; };
+    out.think_open = known(think_begin);
+    out.think_close = known(think_end);
+    for (size_t i = prompt.size(); i-- > 0;) {
+      if (prompt[i] == think_end || (chat && prompt[i] == im_start)) break;
+      if (prompt[i] == think_begin) {
+        out.in_think = true;
+        break;
+      }
+    }
+    return true;
+  }
 
   bool parse_sampling(const Value& r, bool chat, size_t prompt_len, core::SamplingParams& sp,
                       std::vector<std::string>& stops, ApiError& err) {
@@ -2014,6 +2394,8 @@ struct Server::Impl final : core::EventSink {
         return send_error({400, std::string(image_urls.empty() ? "video" : "image") +
                                     " input is off on this server: start it with --vision on (XEN_VISION=1) on a model with a vision tower",
                            "BadRequestError", "messages"});
+      if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
+        return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
       std::vector<text::PromptSegment> segments;
       std::string terr;
@@ -2037,29 +2419,67 @@ struct Server::Impl final : core::EventSink {
         anchor_text = std::move(rendered);
       }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
+        util::FetchBudget fetch_budget = util::fetch_budget(cfg.fetch);  // all of this request's downloads together
+        // Each image and video frame puts its tokens in the prompt. Once they pass the context no output fits, so the
+        // request is refused before the next part is fetched and decoded: copies of one image share their image rows,
+        // so only this bounds how many a body can carry.
+        long long media_tokens = 0;
+        const auto past_context = [&](long long more) {
+          media_tokens += more;
+          return static_cast<long long>(prompt.size()) + media_tokens >= model.max_model_len;
+        };
+        const auto context_refusal = [&](const std::string& part) {
+          return send_error({400, part + ": the prompt with its images and video frames needs more than this model's maximum context length (" +
+                                      std::to_string(model.max_model_len) + " tokens); send fewer or smaller images",
+                             "BadRequestError", "messages"});
+        };
         std::vector<server::MediaHook::Tokens> imgs;
+        const auto client_left = [&](const std::string& part) {
+          return send_error({400, part + ": not read, the client closed its connection", "BadRequestError", "messages"});
+        };
+        // One deadline for all of the request's media work (Config::media_work): checked before each part, and the
+        // video tools stop at it.
+        const auto media_deadline = std::chrono::steady_clock::now() + cfg.media_work;
+        const auto out_of_time = [&](const std::string& part) {
+          return send_error({400, part + ": not read, the request's images and videos took longer than the " + std::to_string(cfg.media_work.count()) +
+                                      " s the server gives one request's media; send fewer or smaller ones",
+                             "BadRequestError", "messages"});
+        };
         for (size_t k = 0; k < image_urls.size(); ++k) {
+          if (p.abandoned) return client_left("image " + std::to_string(k + 1));
+          if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time("image " + std::to_string(k + 1));
           std::string bytes, ierr;
-          if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          util::ImageHostMs host;
+          const auto fetch_t0 = std::chrono::steady_clock::now();
+          if (!util::load_media_url(*image_urls[k], cfg.fetch, fetch_budget, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          const auto decode_t0 = std::chrono::steady_clock::now();
           util::Image im;
           if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr))
             return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          host.fetch_ms = std::chrono::duration<double, std::milli>(decode_t0 - fetch_t0).count();
+          host.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_t0).count();
           server::MediaHook::Tokens t;
           int status = 400;
-          if (!cfg.media->add_image(im, t, status, ierr))
+          if (!cfg.media->add_image(im, host, t, status, ierr))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
           imgs.push_back(std::move(t));
         }
         // a video's expansion = per frame: its timestamp's tokens, <|vision_start|>, its ids, <|vision_end|>
         std::vector<std::vector<int32_t>> vids;
         for (size_t k = 0; k < video_urls.size(); ++k) {
+          if (p.abandoned) return client_left("video " + std::to_string(k + 1));
+          if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time("video " + std::to_string(k + 1));
           std::string bytes, verr;
-          if (!util::load_media_url(*video_urls[k], cfg.fetch, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
+          if (!util::load_media_url(*video_urls[k], cfg.fetch, fetch_budget, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
           std::vector<server::MediaHook::Tokens> frames;
           std::vector<std::string> stamps;
           int status = 400;
-          if (!cfg.media->add_video(bytes, frames, stamps, status, verr))
+          if (!cfg.media->add_video(bytes, media_deadline, frames, stamps, status, verr))
             return send_error({status, "video " + std::to_string(k + 1) + ": " + verr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          long long frame_tokens = 0;
+          for (const server::MediaHook::Tokens& f : frames) frame_tokens += f.count;
+          if (past_context(frame_tokens)) return context_refusal("video " + std::to_string(k + 1));
           std::vector<int32_t> ids;
           for (size_t f = 0; f < frames.size(); ++f) {
             if (f < stamps.size())
@@ -2217,6 +2637,8 @@ struct Server::Impl final : core::EventSink {
         }
     if (!anchor_text.empty() && prompt.size() >= 64 && p.media.empty())
       prefix_anchors.record(anchor_text, prompt, sp.prefix_mark > 0 ? static_cast<size_t>(sp.prefix_mark) : prompt.size());
+    if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
+    sp.steer.tools = tools_on;
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;

@@ -336,8 +336,6 @@ void dense_ref_i8(const float *x, const int8_t *codes, const float *scale, int m
     }
 }
 
-size_t i8g32_scales(int n, int k) { return static_cast<size_t>(n) * (k / kI8G32); }
-
 size_t i8g32_scale_elem(int n, int k, int row, int group) {
   const int tiles = n / 16, full = k / 128, t = row / 16, lane = row % 16, g = group / 4, i = group % 4;
   if (g < full) return ((static_cast<size_t>(g) * tiles + t) * 4 + i) * 16 + lane;

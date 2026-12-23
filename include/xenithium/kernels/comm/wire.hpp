@@ -20,6 +20,7 @@
 #include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
+#include "xenithium/rt/pair_rows.hpp"
 
 namespace xenithium::kernels {
 
@@ -293,13 +294,14 @@ sycl::event pair_reduce_rows(sycl::queue &q, int m, int n, const float *part, co
 
 // ---- many rows, split over the cards ---------------------------------------------------
 // The mailbox above moves every partial word through uncached peer stores; a copy moves more bytes per
-// second. Split: card 0 finishes rows [0, m/2), card 1 the rest. Each card copies the peer's rows of its
-// fp32 partial into the peer's `recv`, the owner writes bf16(own + peer) (+ add) for its rows and copies
-// them into the peer's `out`. Both cards end with every row, bit-identical to pair_reduce_rows (fp32
-// addition commutes). Cross-card order is by flag lines in the mailbox (sequence numbers, no reset): SYCL
-// events from the other card's queue as dependencies fault the device. Slower than the mailbox for few
-// rows (two copies and four small launches): use it from kPairSplitMinRows rows. That is the generic
-// default; an arch may set its own threshold (qwen35 / qwen38 kPfSplitMinRows).
+// second. Split: card 0 finishes rows [0, m/2), card 1 the rest (PairSplit::rows: or each card the share
+// of its compute weight, where the cards differ). Each card copies the peer's rows of its fp32 partial
+// into the peer's `recv`, the owner writes bf16(own + peer) (+ add) for its rows and copies them into the
+// peer's `out`. Both cards end with every row, bit-identical to pair_reduce_rows (fp32 addition commutes,
+// and a row's sum does not depend on which card finishes it). Cross-card order is by flag lines in the
+// mailbox (sequence numbers, no reset): SYCL events from the other card's queue as dependencies fault the
+// device. Slower than the mailbox for few rows (two copies and four small launches): use it from
+// kPairSplitMinRows rows. That is the generic default; an arch may set its own threshold (qwen35 / qwen38 kPfSplitMinRows).
 inline constexpr int kPairSplitMinRows = 64;
 // The producers send (side queue, overlapped) from this many rows; under it the halved
 // projections and the barriers cost more than the overlap hides.
@@ -344,9 +346,16 @@ struct PairSplit {
   uint32_t *flags_of[kWireCardsMax] = {};
   // Host-USM flag lines only: one caller-owned host USM word for peer copy readback.
   uint32_t *flush_scratch = nullptr;
+  // Two cards: how a call's rows divide between them (rt/pair_rows.hpp); both cards carry the same value, the fabric's
+  // (Fabric::pair_rows) or the halves. It sizes recv and stage and gives every reader its rows (pair_split_owner_rows):
+  // no reader halves m itself. Four cards own equal quarters (anything else is refused).
+  rt::PairRows rows{};
 };
-size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2);
-size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the bf16 wire's stage
+// Elements of card `card`'s recv (the other cards' partials of its own rows) and of its bf16 wire's stage (its partial
+// of the other cards' rows) for sums of up to rows_max x n_max. Two cards: by `rows` (PairSplit::rows; the halves hold
+// (rows_max + 1) / 2 rows on either card); four: a slot per source card, `rows` unused.
+size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2, int card = 0, const rt::PairRows &rows = {});
+size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2, int card = 0, const rt::PairRows &rows = {});
 // out = bf16(p[r] x scale[r] + (own + peer)) per row: the MoE combine's shared-expert term.
 struct PairSplitAdd {
   const float *p = nullptr;      // [m][n] (this card's copy)
@@ -366,7 +375,13 @@ PairSplitEvents pair_split_rows(sycl::queue *const q[2], int m, int n, const flo
 // The same in two halves, for a producer that finishes the peer's rows first and overlaps
 // the copy with the rest of its work: pair_split_send on each card once its peer-owned rows of part are
 // on q (returns the copy's event), then pair_split_finish for both. Rows: pair_split_owner_rows.
-void pair_split_owner_rows(int card, int m, int *lo, int *hi, int cards = 2);  // [m c / cards, m (c + 1) / cards)
+// The rows of an m-row split sum that card `card` owns: two cards by sp.rows (the halves [m c / 2, m (c + 1) / 2) unless
+// the fabric's cards differ), four the quarters [m c / 4, m (c + 1) / 4). The one place a split's rows come from: the
+// sends, the sums, the shares and every producer and consumer that orders its work by owner read it.
+[[nodiscard]] RowRange pair_split_owner_rows(const PairSplit &sp, int card, int m);
+// Equal shares [m c / cards, m (c + 1) / cards) for any card count (eight too), for rows that no PairSplit carries: the
+// replicated shared expert's own rows (moe_rows_picks, deepseek41's prompt group).
+void pair_split_owner_rows(int card, int m, int *lo, int *hi, int cards);
 // A producer that sends (gdn_rows, qsa_rows out projection; moe_rows combine): it finishes the peer's
 // rows of its partial first, calls pair_split_send, then its own rows while the copy runs; the caller
 // then calls pair_split_finish.

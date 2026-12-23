@@ -25,26 +25,28 @@ inline uint8_t div255(int a) {
 
 // Applies the EXIF orientation: 2 mirror, 3 rotate 180, 4 flip, 5 transpose,
 // 6 rotate 90 clockwise, 7 transverse, 8 rotate 90 counter-clockwise.
-void orient(Image &im, int o) {
+void orient(Image &im, int o, Workers &workers) {
   if (o < 2 || o > 8) return;
   const int w = im.w, h = im.h;
   const bool swap = o >= 5;
   const int W = swap ? h : w, H = swap ? w : h;
-  std::vector<uint8_t> out(static_cast<size_t>(W) * H * 3);
-  for (int y = 0; y < H; ++y)
-    for (int x = 0; x < W; ++x) {
-      int sx = 0, sy = 0;  // the source pixel of output (x, y)
-      switch (o) {
-        case 2: sx = w - 1 - x, sy = y; break;
-        case 3: sx = w - 1 - x, sy = h - 1 - y; break;
-        case 4: sx = x, sy = h - 1 - y; break;
-        case 5: sx = y, sy = x; break;  // transpose
-        case 6: sx = y, sy = h - 1 - x; break;  // rotate 90 clockwise
-        case 7: sx = w - 1 - y, sy = h - 1 - x; break;  // transverse
-        case 8: sx = w - 1 - y, sy = x; break;  // rotate 90 counter-clockwise
+  UninitVector<uint8_t> out(static_cast<size_t>(W) * H * 3);
+  workers.for_ranges(H, kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) {
+    for (int y = static_cast<int>(y0); y < y1; ++y)
+      for (int x = 0; x < W; ++x) {
+        int sx = 0, sy = 0;  // the source pixel of output (x, y)
+        switch (o) {
+          case 2: sx = w - 1 - x, sy = y; break;
+          case 3: sx = w - 1 - x, sy = h - 1 - y; break;
+          case 4: sx = x, sy = h - 1 - y; break;
+          case 5: sx = y, sy = x; break;  // transpose
+          case 6: sx = y, sy = h - 1 - x; break;  // rotate 90 clockwise
+          case 7: sx = w - 1 - y, sy = h - 1 - x; break;  // transverse
+          case 8: sx = w - 1 - y, sy = x; break;  // rotate 90 counter-clockwise
+        }
+        std::memcpy(&out[(static_cast<size_t>(y) * W + x) * 3], &im.rgb[(static_cast<size_t>(sy) * w + sx) * 3], 3);
       }
-      std::memcpy(&out[(static_cast<size_t>(y) * W + x) * 3], &im.rgb[(static_cast<size_t>(sy) * w + sx) * 3], 3);
-    }
+  });
   im.rgb.swap(out);
   im.w = W, im.h = H;
 }
@@ -52,6 +54,42 @@ void orient(Image &im, int o) {
 uint16_t rd16(const uint8_t *p, bool be) { return be ? static_cast<uint16_t>(p[0] << 8 | p[1]) : static_cast<uint16_t>(p[1] << 8 | p[0]); }
 uint32_t rd32(const uint8_t *p, bool be) {
   return be ? (uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]) : (uint32_t(p[3]) << 24 | uint32_t(p[2]) << 16 | uint32_t(p[1]) << 8 | p[0]);
+}
+
+// Pixels [i0, i1) of `raw` (1-4 channels, a colour key) to RGB over white.
+void to_rgb(const RawImage &raw, uint8_t *d, size_t i0, size_t i1) {
+  const uint8_t *s = raw.px.data();
+  switch (raw.channels) {
+    case 1:
+      for (size_t i = i0; i < i1; ++i) {
+        const uint8_t v = s[i];
+        if (raw.key && v == raw.key_rgb[0]) d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = 255;  // alpha 0 over white
+        else d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = v;
+      }
+      break;
+    case 2:
+      for (size_t i = i0; i < i1; ++i) {
+        const int a = s[2 * i + 1];
+        d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = div255(255 * (255 - a) + s[2 * i] * a);
+      }
+      break;
+    case 3:
+      for (size_t i = i0; i < i1; ++i) {
+        const uint8_t *p = s + 3 * i;
+        if (raw.key && p[0] == raw.key_rgb[0] && p[1] == raw.key_rgb[1] && p[2] == raw.key_rgb[2]) d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = 255;
+        else d[3 * i] = p[0], d[3 * i + 1] = p[1], d[3 * i + 2] = p[2];
+      }
+      break;
+    case 4:
+      for (size_t i = i0; i < i1; ++i) {
+        const uint8_t *p = s + 4 * i;
+        const int a = p[3];
+        for (int c = 0; c < 3; ++c) d[3 * i + c] = div255(255 * (255 - a) + p[c] * a);
+      }
+      break;
+    default:
+      break;
+  }
 }
 
 }  // namespace
@@ -128,11 +166,12 @@ int exif_orientation(const uint8_t *t, size_t n) {
   else if (t[0] == 'I' && t[1] == 'I') be = false;
   else return 1;
   if (rd16(t + 2, be) != 42) return 1;
+  // The offset comes from the file: compare it against n - 2 (n >= 8 here) so a value near 2^32 cannot wrap the check.
   const uint32_t ifd = rd32(t + 4, be);
-  if (ifd + 2 > n) return 1;
+  if (ifd > n - 2) return 1;
   const unsigned count = rd16(t + ifd, be);
   for (unsigned i = 0; i < count; ++i) {
-    const size_t e = ifd + 2 + static_cast<size_t>(i) * 12;
+    const size_t e = static_cast<size_t>(ifd) + 2 + static_cast<size_t>(i) * 12;
     if (e + 12 > n) return 1;
     if (rd16(t + e, be) == 0x0112 && rd16(t + e + 2, be) == 3) {  // Orientation, SHORT
       const int o = rd16(t + e + 8, be);
@@ -142,55 +181,33 @@ int exif_orientation(const uint8_t *t, size_t n) {
   return 1;
 }
 
-bool decode_image(const uint8_t *data, size_t n, Image &out, std::string &err) {
+std::string image_too_large(int64_t w, int64_t h) {
+  return "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels; at most " + std::to_string(kImageMaxPixels) +
+         ", 8192 x 8192): scale it down before sending it";
+}
+
+bool decode_image(const uint8_t *data, size_t n, Image &out, std::string &err, Workers &workers) {
   RawImage raw;
   static const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
   if (n >= 8 && std::memcmp(data, png_sig, 8) == 0) {
-    if (!decode_png(data, n, raw, err)) return false;
+    if (!decode_png(data, n, raw, err, workers)) return false;
   } else if (n >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
-    if (!decode_jpeg(data, n, raw, err)) return false;
+    if (!decode_jpeg(data, n, raw, err, workers)) return false;
   } else {
     err = "unsupported image format (PNG and JPEG are accepted)";
     return false;
   }
-  out.w = raw.w, out.h = raw.h;
-  const size_t px = static_cast<size_t>(raw.w) * raw.h;
-  out.rgb.resize(px * 3);
-  const uint8_t *s = raw.px.data();
-  uint8_t *d = out.rgb.data();
-  switch (raw.channels) {
-    case 1:
-      for (size_t i = 0; i < px; ++i) {
-        const uint8_t v = s[i];
-        if (raw.key && v == raw.key_rgb[0]) d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = 255;  // alpha 0 over white
-        else d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = v;
-      }
-      break;
-    case 2:
-      for (size_t i = 0; i < px; ++i) {
-        const int a = s[2 * i + 1];
-        d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = div255(255 * (255 - a) + s[2 * i] * a);
-      }
-      break;
-    case 3:
-      for (size_t i = 0; i < px; ++i) {
-        const uint8_t *p = s + 3 * i;
-        if (raw.key && p[0] == raw.key_rgb[0] && p[1] == raw.key_rgb[1] && p[2] == raw.key_rgb[2]) d[3 * i] = d[3 * i + 1] = d[3 * i + 2] = 255;
-        else d[3 * i] = p[0], d[3 * i + 1] = p[1], d[3 * i + 2] = p[2];
-      }
-      break;
-    case 4:
-      for (size_t i = 0; i < px; ++i) {
-        const uint8_t *p = s + 4 * i;
-        const int a = p[3];
-        for (int c = 0; c < 3; ++c) d[3 * i + c] = div255(255 * (255 - a) + p[c] * a);
-      }
-      break;
-    default:
-      err = "image decoder produced no pixels";
-      return false;
+  if (raw.channels < 1 || raw.channels > 4) {
+    err = "image decoder produced no pixels";
+    return false;
   }
-  orient(out, raw.orientation);
+  out.w = raw.w, out.h = raw.h;
+  out.rgb.resize(static_cast<size_t>(raw.w) * raw.h * 3);
+  const auto row_px = static_cast<size_t>(raw.w);
+  workers.for_ranges(raw.h, kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) {
+    to_rgb(raw, out.rgb.data(), static_cast<size_t>(y0) * row_px, static_cast<size_t>(y1) * row_px);
+  });
+  orient(out, raw.orientation, workers);
   return true;
 }
 

@@ -26,8 +26,8 @@
 
 namespace xenithium::kernels {
 
-// i8_expert_layout's sections as the MoeWeights::blob offsets (stride: its blob stride, optional).
-MoeBlobLayout moe_i8_blob(int hidden, int inter, int cards, size_t *stride = nullptr);
+// i8_expert_layout's sections for a card's span as the MoeWeights::blob offsets (stride: its blob stride, optional).
+MoeBlobLayout moe_i8_blob(int hidden, int inter, util::CardSpan span, size_t *stride = nullptr);
 
 // Decode: gate_up of routed slots [0, live) of the route record -> sc.h, and down -> sc.partial: moe_fp8.hpp's
 // arguments (shape, step_rows, shared, shared_parts) and scratch entries. ksplit work-items per tile share the

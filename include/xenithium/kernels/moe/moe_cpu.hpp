@@ -34,6 +34,7 @@
 
 #include "xenithium/kernels/moe/moe_iq.hpp"  // IqBlobLayout, IqExpertView (the IQ path)
 #include "xenithium/kernels/rows.hpp"  // RowRange, kStepRows32, kStepRows64
+#include "xenithium/util/card_spans.hpp"
 
 
 namespace xenithium::kernels {
@@ -101,15 +102,17 @@ struct MoeCpuMail {
 static_assert(offsetof(MoeCpuMail, done) == 64 && offsetof(MoeCpuMail, timeouts) == 128);
 static_assert(offsetof(MoeCpuMail, mask) == 256 && sizeof(MoeCpuMail) == 256 + 16 * kMoeCpuMax);
 
-// One card's blob shape (MoeShape:tp, per-card half blobs) as the pool sees it.
+// One card's blob shape (MoeShape:tp, per-card blobs) as the pool sees it.
 struct MoeCpuShape {
-  int hidden = 0, inter_c = 0;  // inter_c = inter / cards (this card's h columns)
-  int card = 0, cards = 1;
+  int hidden = 0;
+  util::CardSpan span{};  // this card's span of the experts' intermediate columns (tp_blob.hpp): its h columns, whole 64-k halves
+                          // (IQ: only span.len is read, the layouts place the card's part)
+  int card = 0, cards = 1;  // IQ, the workers' cores and the reports: the global card, the cards that share an expert
   int gu_ks = 8, dn_ks = 2;  // the GPU path's k splits (the parts are summed in the same order)
-  size_t gu_codes = 0, dn_codes = 0, gu_scales = 0, dn_scales = 0;  // MoeBlobLayout's offsets (moe_tp_layout)
+  size_t gu_codes = 0, dn_codes = 0, gu_scales = 0, dn_scales = 0;  // MoeBlobLayout's offsets (moe_tp_layout of the span)
   // GGUF IQ experts (GLM): table [MoE slots] of layouts; null = the int4 path above. MoeCpuMail:blob[i] then holds a
   // handle (IqExpertStore:handle: bit 63 set, MoE slot in bits 32-62, expert in bits 0-31) and the pool asks `resolve`
-  // for the bytes of this card's part. inter_c = the layouts' inter_c().
+  // for the bytes of this card's part. span.len = the layouts' inter_c().
   const IqBlobLayout *iq = nullptr;
   IqExpertView (*resolve)(void *ctx, uint64_t handle, int card) = nullptr;
   void *resolve_ctx = nullptr;
@@ -128,7 +131,7 @@ struct MoeCpuShape {
   float act_clamp = 0.0f;  // h = silu(min(g, c)) clamp(u, -c, c); 0 = no clamp
 };
 
-// The expert math on one blob, for the rows set in `mask` (bit r -> x row r, y row r):
+// The expert math on one blob, for the rows set in `mask` (bit r -> x row r, y row r), with inter_c = span.len:
 // gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(bf16 g) bf16 u), h row stride inter_c
 // down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32), y row stride ldy
 // x, h: bf16 bits. isa none = the scalar code (tests; same summation order as avx2).

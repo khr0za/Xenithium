@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 
 #include "xenithium/util/env.hpp"
 
@@ -101,8 +102,14 @@ bool EnvFile::has(std::string_view key) const {
   return std::ranges::any_of(lines_, [&](const std::string &l) { return line_key(l) == key; });
 }
 
+std::string env_line(std::string_view key, std::string_view value) {
+  if (value.find_first_of(std::string_view("\n\r\0", 3)) != std::string_view::npos)
+    throw std::invalid_argument(std::string(key) + " has a line break or a NUL in its value; a settings file takes one line per setting: remove it");
+  return std::string(key) + "=" + env_quote(value);
+}
+
 void EnvFile::set(const std::string &key, const std::string &value) {
-  const std::string line = key + "=" + env_quote(value);
+  const std::string line = env_line(key, value);
   for (std::string &l : lines_)
     if (line_key(l) == key) {
       l = line;

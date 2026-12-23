@@ -4,6 +4,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +35,8 @@ class UpstreamCall {
   bool open(const std::string &host, int port, const UpstreamRequest &req, std::chrono::milliseconds connect_timeout);
   // Reads until the response head is in. False = the connection failed or the answer is not HTTP.
   bool read_head(std::chrono::milliseconds timeout);
+  // Called once with the answer's status when its head is in (the engine client watches how its token was taken).
+  void on_head(std::function<void(int status)> observer) { on_head_ = std::move(observer); }
   [[nodiscard]] int status() const { return status_; }
   // A response header (name compared case-insensitively); nullopt when absent.
   [[nodiscard]] std::optional<std::string> header(std::string_view name) const;
@@ -62,6 +65,7 @@ class UpstreamCall {
   bool head_done_ = false;
   bool closed_by_peer_ = false;
   bool not_http_ = false;  // the answer's head could not be read
+  std::function<void(int)> on_head_{};
 };
 
 }  // namespace xenithium::launch::web

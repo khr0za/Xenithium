@@ -256,7 +256,7 @@ int run(sycl::queue &q, const std::map<std::string, xen_test_gguf::Tensor> &ix, 
   auto start_pool = [&](int stall_us) {
     pool.reset();
     k::MoeCpuShape cs;
-    cs.hidden = H, cs.inter_c = Ih, cs.card = 0, cs.cards = 2;
+    cs.hidden = H, cs.span.len = Ih, cs.card = 0, cs.cards = 2;
     cs.iq = &L.l, cs.resolve = resolve, cs.resolve_ctx = &L, cs.act_clamp = kClamp;
     k::MoeCpuOptions o;
     o.isa = isa, o.threads = 8, o.first_core = core_env ? std::atoi(core_env) : -1, o.stall_us = stall_us;

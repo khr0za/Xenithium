@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -443,6 +444,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
+  cfg_.model.steering = m_.steering_profiles();
   for (auto &row : step_n_)  // each shape's first steps record its graphs, untimed
     for (int &n : row) n = -kWarmSteps;
   for (auto &a : ver_n_)
@@ -673,6 +675,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   cohort_max_id_ = 0;
   last_lone_id_ = 0;
   step_ms_.clear();
+  recent_steps_ = 0;
   log_prefill_tokens_ = 0;
   log_prefill_s_ = 0;
   log_prefill_calls_ = 0;
@@ -728,6 +731,24 @@ int BatchEngine::budget_rows() const {
   const double rows = (cfg_.prefill_stall_ms - a) / b;
   int r = static_cast<int>(rows) / kPfQuantum * kPfQuantum;
   return std::clamp(r, std::min(kPfQuantum, chunk), chunk);
+}
+
+void BatchEngine::note_step_ms(double ms) {
+  recent_step_ms_[recent_steps_ % kRecentSteps] = ms;
+  ++recent_steps_;
+}
+
+double BatchEngine::recent_step_ms() const {
+  const size_t n = std::min(recent_steps_, kRecentSteps);
+  if (n == 0) return 0;
+  std::array<double, kRecentSteps> v = recent_step_ms_;
+  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n / 2), v.begin() + static_cast<std::ptrdiff_t>(n));
+  return v[n / 2];
+}
+
+double BatchEngine::prefill_part_budget_ms() const {
+  if (cfg_.prefill_part_ms <= 0) return 0;
+  return std::max(cfg_.prefill_part_ms, recent_step_ms());
 }
 
 std::pair<double, double> BatchEngine::pf_fit() const {
@@ -2442,6 +2463,7 @@ void BatchEngine::retire(size_t i, Finish f) {
                  r.dec_steps ? static_cast<double>(r.dec_peers) / r.dec_steps : 0.0, static_cast<int>(f));
   }
   if (r.slot >= 0) {
+    m_.steer_end(r.slot, false);
     if (pc_on_) {  // the slot keeps its sequence (pages, live state, snapshots)
       if (f != Finish::error) store_commit(r);
       pc_park(r, f);
@@ -2467,6 +2489,7 @@ void BatchEngine::retire(size_t i, Finish f) {
 void BatchEngine::fail_active(const std::string &what) {
   std::fprintf(stderr, "engine: model error, %zu running request(s) end with an error, the engine goes on: %s\n", active_.size(), what.c_str());
   pf_pend_ = PfPending{};
+  if (in_pend_) inputs_drop(in_pend_->id);
   for (size_t i = active_.size(); i-- > 0;) {
     Req &r = *active_[i];
     r.aborted = true;
@@ -2550,8 +2573,44 @@ bool BatchEngine::pf_group_leave(uint64_t id) {
   return true;
 }
 
+bool BatchEngine::inputs_wait(Req &r, double budget_ms) {
+  if (r.inputs_ready) return false;
+  const int rest = static_cast<int>(r.prompt.size() - r.prefilled);
+  if (!m_.prefill_inputs_begin(r.slot, r.prompt.data() + r.prefilled, rest)) {
+    r.inputs_ready = true;
+    return false;
+  }
+  in_pend_ = InputsPending{.id = r.id};
+  inputs_part(budget_ms);
+  return budget_ms > 0;
+}
+
+void BatchEngine::inputs_part(double budget_ms) {
+  const auto t0 = clock::now();
+  bool done = m_.prefill_inputs_advance(budget_ms);
+  while (!done && budget_ms <= 0) done = m_.prefill_inputs_advance(budget_ms);
+  const double ms = dsec(clock::now() - t0).count() * 1e3;
+  in_pend_->ms += ms;
+  ++in_pend_->parts;
+  static const bool part_log = util::env_flag("XEN_PF_LOG");  // each part of a prompt's input work
+  if (part_log)
+    std::fprintf(stderr, "pf-inputs at %.1f took %.1f ms%s\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), ms,
+                 done ? std::format(" (last; {} parts, {:.1f} ms)", in_pend_->parts, in_pend_->ms).c_str() : "");
+  if (!done) return;
+  for (auto &a : active_)
+    if (a->id == in_pend_->id) a->inputs_ready = true;
+  in_pend_.reset();
+}
+
+void BatchEngine::inputs_drop(uint64_t id) {
+  if (!in_pend_ || in_pend_->id != id) return;
+  m_.prefill_inputs_abort();
+  in_pend_.reset();
+}
+
 void BatchEngine::preempt_now(size_t i) {
   Req &r = *active_[i];
+  inputs_drop(r.id);
   if (pf_group_leave(r.id)) {
   } else if (pf_pend_.active && pf_pend_.id == r.id) {  // its split prefill call ends here
     m_.prefill_abort();
@@ -2819,9 +2878,11 @@ void BatchEngine::pc_park(Req &r, Finish f) {
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(std::min(r.prompt.size(), r.prefilled + 1)));
   }
   // a live state whose rows past the prompt came from decode steps continues only with prefix_live: the cold run would
-  // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always
+  // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always. Decode rows written
+  // under activation steering continue nothing: a prompt is read unsteered, so no request's cold run gives those rows
   const bool exact = r.pos <= static_cast<int64_t>(r.prompt.size()) && r.pos % std::max(1, m_.snap_align()) == 0;
-  c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (cfg_.prefix_live || exact) && m_.snap_live(r.slot) ? r.pos : -1;
+  const bool decode_rows_continue = cfg_.prefix_live && !r.params.steer.on;
+  c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (exact || decode_rows_continue) && m_.snap_live(r.slot) ? r.pos : -1;
   if (c.live < 0 && c.snaps.empty()) pc_evict(r.slot);  // nothing to continue from: the pages go back
 }
 
@@ -4022,6 +4083,7 @@ void BatchEngine::loop() {
       } else {
         for (size_t i = 0; i < active_.size(); ++i)
           if (active_[i]->id == id) {
+            inputs_drop(id);
             if (pf_group_leave(id)) {
             } else if (pf_pend_.active && pf_pend_.id == id) {  // its split prefill call ends here
               m_.prefill_abort();
@@ -4108,6 +4170,7 @@ void BatchEngine::loop() {
       } else {
         r.prefilled = static_cast<size_t>(at.start);
         r.pos = at.start;
+        m_.steer_begin(slot, r.id, r.params, r.resumed ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
         if (!r.resumed) r.cached = static_cast<size_t>(at.start), r.source = at.source;  // preempted inside its prompt: its first token comes from this prefill
         active_.push_back(std::move(resume_.front()));
       }
@@ -4248,6 +4311,7 @@ void BatchEngine::loop() {
         r->cached = static_cast<size_t>(at.start);
         r->source = at.source;
         r->pos = at.start;
+        m_.steer_begin(slot, r->id, r->params, {});  // (with a load: store_finish_loads)
       }
       r->prompt_len = r->prompt.size();
       if (cfg_.lookup > 0) {  // dual-order SAM + cross-session RAM REST corpus (overlapped with GPU prefill)
@@ -4331,6 +4395,7 @@ void BatchEngine::loop() {
       }
       const bool pf_decoding = decoding && !cohort_prefill_;
       if (!decoding) {
+        recent_steps_ = 0;  // the part length follows the steps of the current decoding streams only
         // No request is decoding across this iteration, so clear ITL gap tracking to prevent
         // idle unthrottled prefills from polluting mixed-load decode gap warnings or max_gap_ms.
         last_step_end_ = clock::time_point{};
@@ -4600,9 +4665,15 @@ void BatchEngine::loop() {
       if (inflight.active && !pf_hold && (pf_pend_.active || best < active_.size())) {
         drain_pp2_inflight(done, gen_add, step_add, /*retire_now=*/false);
       }
+      // a prompt's input work runs in parts of about part_ms while others decode, else whole
+      const double part_ms = prefill_part_budget_ms();
+      const double inputs_budget_ms = pf_decoding ? part_ms : 0;
       if (pf_hold) {
         std::lock_guard<std::mutex> lk(stats_mu_);
         ++itl_stats_.pf_holds;
+      } else if (in_pend_) {
+        pf_ran = true;
+        inputs_part(inputs_budget_ms);  // the next part of a prompt's input work (the call starts in a later loop)
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
         pf_ran = true;
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
@@ -4634,13 +4705,15 @@ void BatchEngine::loop() {
           pf_pend_.active = false;
           complete(i, pf_pend_.n, pf_pend_.depth, false, pf_pend_.fit, pf_pend_.t0, pf_pend_.ms, pf_pend_.parts);
         }
+      } else if (best < active_.size() && inputs_wait(*active_[best], inputs_budget_ms)) {
+        pf_ran = true;  // its prompt's input work began in parts: the call starts once it is done
       } else if (best < active_.size()) {
         const size_t i = best;
         Req &r = *active_[i];
         const bool rows_lp = r.params.prompt_logprobs >= 0 && !r.resumed;  // a resumed prompt sent them already
         const int L = m_.prefill_layers();
         // whole calls in parts for every prompt (StepModel:prefill_long_parts)
-        const bool long_parts = pf_decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
+        const bool long_parts = pf_decoding && !rows_lp && part_ms > 0 && L > 1 && m_.prefill_long_parts();
         // Hard 256-token prefill chunk cap whenever any decode slot is active and ITL guard,
         // XEN_PREFILL_SHARE, or non-layer-split prefill_part_ms is enabled. Cold idle prefill
         // (!pf_decoding) stays uncapped at full prefill_chunk() (1024..4096 rows).
@@ -4648,7 +4721,7 @@ void BatchEngine::loop() {
         // the next call of a request: its rows (the call it runs alone: who else waits changes nothing)
         bool itl_clamped = false;
         auto call_rows = [&](const Req &q, bool lp_rows) {
-        const bool lp_long = pf_decoding && !lp_rows && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
+        const bool lp_long = pf_decoding && !lp_rows && part_ms > 0 && L > 1 && m_.prefill_long_parts();
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
         if (pf_decoding && !lp_long) n = std::min(n, budget_rows());
         if (pf_decoding && !lp_long) {
@@ -4794,16 +4867,16 @@ void BatchEngine::loop() {
           m_.prefill_ahead(r.slot, r.prompt.data() + r.prefilled, n, r.prompt.data() + end,
                            static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, m_.prefill_chunk())), r.prompt.size() - end)));
         // while others decode, a prompt prefilled in this one call (a short prompt) whose call
-        // is predicted longer than prefill_part_ms runs in parts of whole layers, a decode step between
+        // is predicted longer than part_ms runs in parts of whole layers, a decode step between
         // them (bit-identical to one call). Longer prompts keep their stall-budget calls whole.
         int parts = 1;
-        if (pf_decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
-          parts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * n) / cfg_.prefill_part_ms)), 1, L);
+        if (pf_decoding && !rows_lp && part_ms > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
+          parts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * n) / part_ms)), 1, L);
         if (!grp.empty()) {  // one call for the group, in parts while others decode
           const int total = grp_rows;
           int gparts = 1;
-          if (pf_decoding && cfg_.prefill_part_ms > 0 && L > 1)
-            gparts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * total) / cfg_.prefill_part_ms)), 1, L);
+          if (pf_decoding && part_ms > 0 && L > 1)
+            gparts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * total) / part_ms)), 1, L);
           pf_pend_ = PfPending{};
           pf_pend_.active = true;
           pf_pend_.id = r.id;
@@ -4978,6 +5051,7 @@ void BatchEngine::loop() {
                            pp2_rows.tokens(was), pp2_rows.tokens(now), pp2_rows.ms(was), was);
             }
             step_ms_.push_back(ms);
+            note_step_ms(ms);
             step_add.observe(ms * 1e-3);
             observe_decode_gap(ms);
             inflight = std::move(next_mb);
@@ -5008,6 +5082,7 @@ void BatchEngine::loop() {
             pp2_pipe->pp2_stage0_join(/*lane=*/1);
             const double ms = dsec(clock::now() - t0).count() * 1e3;
             step_ms_.push_back(ms);
+            note_step_ms(ms);
             step_add.observe(ms * 1e-3);
             observe_decode_gap(ms);
             inflight = std::move(mb_b);
@@ -5022,6 +5097,7 @@ void BatchEngine::loop() {
         spec_step(dec, done, gen_add);
         const double ms = dsec(clock::now() - t0).count() * 1e3;
         step_ms_.push_back(ms);
+        note_step_ms(ms);
         step_add.observe(ms * 1e-3);
         observe_decode_gap(ms);
       } else if (!dec.empty()) {
@@ -5105,6 +5181,7 @@ void BatchEngine::loop() {
         }
         const double ms = dsec(clock::now() - t0).count() * 1e3;
         step_ms_.push_back(ms);
+        note_step_ms(ms);
         step_add.observe(ms * 1e-3);
         observe_decode_gap(ms);
         std::vector<Event> now;  // the going requests' tokens at once (a finish at the iteration's end)
@@ -5150,6 +5227,7 @@ void BatchEngine::loop() {
         auto r = std::move(active_[i]);
         active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
         free_slots_.push_back(r->slot);  // its pages went back in kv_ensure
+        m_.steer_end(r->slot, true);
         r->slot = -1;
         r->preempt = false;
         sam_sync(*r);
@@ -5193,6 +5271,7 @@ void BatchEngine::loop() {
       stats_.decode_step.merge(step_add);
       publish_slots();
     }
+    log_gen_tokens_ += gen_add;
     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
 
     if (cfg_.log_interval_s > 0) {
@@ -5219,8 +5298,11 @@ void BatchEngine::loop() {
                      v.empty() ? 0.0 : v[std::min(v.size() - 1, v.size() * 9 / 10)],
                      static_cast<unsigned long long>(log_prefill_tokens_), static_cast<unsigned long long>(log_prefill_calls_),
                      log_prefill_s_ > 0 ? static_cast<double>(log_prefill_tokens_) / log_prefill_s_ : 0.0, kvs, pcs, hms);
+        if (const std::string note = m_.status_note(v.empty() ? 0.0 : v[v.size() / 2], log_gen_tokens_); !note.empty())
+          std::fprintf(stderr, "engine: %s\n", note.c_str());
         step_ms_.clear();
         log_prefill_tokens_ = 0;
+        log_gen_tokens_ = 0;
         log_prefill_s_ = 0;
         log_prefill_calls_ = 0;
         log_at_ = now;

@@ -50,7 +50,7 @@ std::string launch_env_text(const Catalog &cat, const Values &v, std::string_vie
     if (std::ranges::find(from_environment, std::string_view(s.key)) != from_environment.end()) continue;
     const std::string x = value_of(v, s.key);
     if (s.diag && x.empty()) continue;
-    out += s.key + "=" + env_quote(x) + "\n";
+    out += settings::env_line(s.key, x) + "\n";
   }
   return out;
 }
@@ -154,7 +154,7 @@ ModelSettings read_model_settings(const Catalog &cat, const Values &defaults, co
 StartedServer start_server(const ServerStart &s) {
   StartedServer out;
   mkdir(join_path(s.root, "build").c_str(), 0755);
-  mkdir(s.state_dir.c_str(), 0755);
+  if (!ensure_private_dir(s.state_dir, &out.error)) return out;
   const std::string env = join_path(s.state_dir, "launch.env");
   out.log_file = join_path(s.state_dir, "server.log");
   if (!write_text_atomic(env, s.env_text, &out.error)) return out;

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/util/env.hpp"
@@ -44,6 +45,22 @@ void StepModelAdapter::begin(int slot) {
   m_.begin_sequence();
 }
 
+std::optional<std::vector<std::string>> StepModelAdapter::steering_profiles() const {
+  const model::Ocast *o = m_.steering();
+  if (!o) return std::nullopt;
+  std::vector<std::string> names;
+  for (const auto &[name, p] : o->profiles) names.push_back(name);
+  return names;
+}
+
+void StepModelAdapter::steer_begin(int slot, uint64_t id, const core::SamplingParams &p, std::span<const int32_t> replied) {
+  const core::SteerParams &s = p.steer;
+  m_.steer_begin(slot, id,
+                 {.on = s.on, .profile = s.profile, .tools = s.tools, .effort = s.effort, .think_open = s.think_open, .think_close = s.think_close,
+                  .in_think = s.in_think, .max_tokens = p.max_tokens},
+                 replied);
+}
+
 void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
   m_.use_slot(slot);
   m_.prefill(tokens, n, {}, next);
@@ -68,6 +85,17 @@ void StepModelAdapter::prefill_begin_many(const std::vector<PrefillSeg> &segs) {
 void StepModelAdapter::prefill_result(int slot) {
   m_.use_slot(slot);
   last_ = m_.prefill_head_row(slot);  // the member's row of the call's one head pass
+}
+
+bool StepModelAdapter::prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
+  (void)slot;  // the images are the store's, not the slot's
+  return m_.vision() && m_.vision()->encode_ahead(tokens, n);
+}
+
+bool StepModelAdapter::prefill_inputs_advance(double budget_ms) { return !m_.vision() || m_.vision()->encode_advance(budget_ms); }
+
+void StepModelAdapter::prefill_inputs_abort() {
+  if (m_.vision()) m_.vision()->encode_drop();
 }
 
 void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {

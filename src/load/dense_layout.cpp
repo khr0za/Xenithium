@@ -64,14 +64,50 @@ void w4_check(const model::Checkpoint &ck, const std::string &name, const model:
   }
 }
 
+// "[0, 10752) [10752, 17408)": a span table as the ranges it gives the cards, for a refusal's text.
+std::string spans_text(const util::CardSpans &spans) {
+  std::string text;
+  for (int c = 0; c < spans.cards; ++c)
+    text += (c ? " [" : "[") + std::to_string(spans[c].start) + ", " + std::to_string(spans[c].end()) + ")";
+  return text.empty() ? "(none)" : text;
+}
+
+// The piece a spec's spans are whole numbers of: a row split in the 16-row tiles a matrix is padded to, a column split
+// of an int4 matrix in its 128-k groups and of an i8g32 one in its 32-k groups (the same rule as the equal split's
+// refusal), any other in single units.
+int span_piece(const DenseSpec &sp) {
+  const bool int4 = sp.store == DenseSpec::Store::w4 || sp.store == DenseSpec::Store::w4r || sp.store == DenseSpec::Store::w4d;
+  if (sp.split == DenseSpec::Split::cols) return int4 ? kernels::kW4Group : sp.store == DenseSpec::Store::i8g32 ? kernels::kI8G32 : 1;
+  return sp.store == DenseSpec::Store::raw ? 1 : kernels::kW4Width;
+}
+
+// Refuses a span table the spec cannot be cut by: another card count, spans that do not tile the split dimension's
+// `size` units in whole pieces, or a row split that also names sections, row ranges, head-wise appends or peer rows
+// (each of those cuts the rows by its own rule).
+void check_spec_spans(const DenseSpec &sp, int64_t size, int cards) {
+  const bool rows = sp.split == DenseSpec::Split::rows;
+  if (!rows && sp.split != DenseSpec::Split::cols) throw std::runtime_error("dense store: " + sp.name + ": spans need a rows or cols split");
+  if (rows && (!sp.sections.empty() || !sp.row_ranges.empty() || sp.append_heads > 0 || sp.peer_block > 0))
+    throw std::runtime_error("dense store: " + sp.name + ": a row split by spans takes no sections, row_ranges, append_heads or peer rows");
+  if (sp.spans.cards != cards || !util::card_spans_tile(sp.spans, size, span_piece(sp)))
+    throw std::runtime_error("dense store: " + sp.name + ": its spans " + spans_text(sp.spans) + " do not cut its " + std::to_string(size) +
+                             (rows ? " rows" : " columns") + " into one part per card (" + std::to_string(cards) + ") of whole " +
+                             std::to_string(span_piece(sp)) + "s; take the equal split or spans that tile it");
+}
+
 // The source rows card `c` of `C` holds of spec `sp` (its first tensor, then its appended ones) and its columns.
 void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, int64_t cols_all, int c, int C, DenseSlice &it) {
   const model::TensorInfo &t = *it.t;
   const bool w4 = sp.store == DenseSpec::Store::w4, w4r = sp.store == DenseSpec::Store::w4r, w4d = sp.store == DenseSpec::Store::w4d;
   const W4L layout = sp.w4_layout;
+  const bool by_spans = sp.spans.cards > 0;  // the card's span of the split dimension, else its contiguous 1/C
   switch (sp.split) {
     case DenseSpec::Split::rows:
-      if (!sp.row_ranges.empty()) {  // a row subset as one matrix, then its contiguous 1/C
+      if (by_spans) {
+        check_spec_spans(sp, d0, C);
+        const util::CardRange own = util::card_range(sp.spans, c);
+        it.src_rows = {{own.begin, own.end}};
+      } else if (!sp.row_ranges.empty()) {  // a row subset as one matrix, then its contiguous 1/C
         if (!sp.sections.empty() || !sp.append.empty()) throw std::runtime_error("dense store: " + sp.name + ": row_ranges take no sections / append");
         it.src_rows = model::slice_row_ranges(d0, sp.row_ranges, c, C);
       } else {
@@ -88,15 +124,23 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       it.cols = cols_all;
       break;
     case DenseSpec::Split::cols:
+      it.src_rows = {{0, d0}};
+      if (by_spans) {
+        check_spec_spans(sp, cols_all, C);
+        const util::CardRange own = util::card_range(sp.spans, c);
+        it.cols = own.size();
+        it.col0 = own.begin;
+        break;
+      }
       if (cols_all % C || ((w4 || w4r || w4d) && cols_all % (C * kernels::kW4Group)))
         throw std::runtime_error("dense store: " + sp.name + " columns do not split over the cards" + (w4 || w4r || w4d ? " by whole 128-k groups" : ""));
       if (sp.store == DenseSpec::Store::i8g32 && cols_all / C % kernels::kI8G32)
         throw std::runtime_error("dense store: " + sp.name + " columns do not split over the cards by whole 32-k groups");
-      it.src_rows = {{0, d0}};
       it.cols = cols_all / C;
       it.col0 = it.cols * c;
       break;
     default:
+      if (by_spans) check_spec_spans(sp, d0, C);  // refused: nothing is split
       it.src_rows = {{0, d0}};
       it.cols = cols_all;
   }
@@ -133,6 +177,13 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       if (C % sp.append_heads || a_n % sp.append_heads) throw std::runtime_error("dense store: " + an + ": heads do not divide over the cards");
       const int64_t hr = a_n / sp.append_heads, h = static_cast<int64_t>(c) * sp.append_heads / C;
       it.src_rows.push_back({h * hr, (h + 1) * hr});
+    } else if (sp.split == DenseSpec::Split::rows && by_spans) {
+      // the same rows as the first tensor's: row j of each tensor is one output column of the pair they form
+      if (a_n != d0)
+        throw std::runtime_error("dense store: " + an + " has " + std::to_string(a_n) + " rows, " + sp.name + " " + std::to_string(d0) +
+                                 ": a row split by spans cuts every appended tensor at the same rows");
+      const util::CardRange own = util::card_range(sp.spans, c);
+      it.src_rows.push_back({own.begin, own.end});
     } else if (sp.split == DenseSpec::Split::rows) {
       for (const auto &r : slice_rows(a_n, {}, c, C)) it.src_rows.push_back(r);  // its own 1/C
     } else {
@@ -230,6 +281,32 @@ std::vector<DenseSlice> dense_slices(const model::Checkpoint &ck, const std::vec
     }
   }
   return out;
+}
+
+std::vector<SlicePart> slice_parts(const DenseSpec &sp, const DenseSlice &slice) {
+  if (sp.split == DenseSpec::Split::cols) return {{.tensor = sp.name, .begin = slice.col0, .end = slice.col0 + slice.cols}};
+  if (sp.split != DenseSpec::Split::rows || slice.src_rows.size() != 1 + sp.append.size())
+    throw std::runtime_error("dense store: " + sp.name + " is not cut in one range per tensor (a rows split without sections, or a cols split)");
+  std::vector<SlicePart> parts;
+  for (size_t i = 0; i < slice.src_rows.size(); ++i)
+    parts.push_back({.tensor = i ? sp.append[i - 1] : sp.name, .begin = slice.src_rows[i].first, .end = slice.src_rows[i].second});
+  return parts;
+}
+
+void check_slices_follow(const std::vector<DenseSpec> &plan, const std::vector<DenseSlice> &slices, std::span<const size_t> specs,
+                         const util::CardSpans &spans, int64_t size, int piece) {
+  if (!util::card_spans_tile(spans, size, piece))
+    throw std::runtime_error("dense store: the cards' spans " + spans_text(spans) + " do not tile [0, " + std::to_string(size) + ") in whole " +
+                             std::to_string(piece) + "s");
+  for (const DenseSlice &slice : slices) {
+    if (std::find(specs.begin(), specs.end(), slice.spec) == specs.end()) continue;
+    const util::CardRange want = util::card_range(spans, slice.card);
+    for (const SlicePart &part : slice_parts(plan[slice.spec], slice))
+      if (part.begin != want.begin || part.end != want.end)
+        throw std::runtime_error("dense store: " + part.tensor + " on card " + std::to_string(slice.card) + " is cut at [" + std::to_string(part.begin) + ", " +
+                                 std::to_string(part.end) + "), the card's span is [" + std::to_string(want.begin) + ", " + std::to_string(want.end) +
+                                 "): the matrices of one split must name the same units on a card (one span table for all of them)");
+  }
 }
 
 std::vector<size_t> dense_card_bytes(const model::Checkpoint &ck, const std::vector<DenseSpec> &plan, int cards) {

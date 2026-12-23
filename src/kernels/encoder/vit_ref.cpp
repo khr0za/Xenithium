@@ -1,7 +1,9 @@
 // Xenithium · host references of the vision encoder's own kernels (xenithium/kernels/encoder/vit.hpp), bf16 as bits.
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "xenithium/kernels/encoder/vit_ref.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -60,6 +62,30 @@ void vit_layer_norm_ref(int m, int n, const uint16_t *x, const float *gamma, con
     for (int l = 0; l < L; ++l) ss += part[l];
     const float rstd = 1.f / std::sqrt(ss / static_cast<float>(n) + eps);
     for (int c = 0; c < n; ++c) y[static_cast<size_t>(r) * n + c] = bf16_bits(std::fma((bf16_value(xr[c]) - mean) * rstd, gamma[c], beta[c]));
+  }
+}
+
+void vit_attention_ref(int seq, int heads, int hd, const uint16_t *qkv, int row, double *o) {
+  const size_t row_words = static_cast<size_t>(3) * heads * hd;
+  const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+  std::vector<double> p(static_cast<size_t>(seq));
+  for (int h = 0; h < heads; ++h) {
+    const uint16_t *q = qkv + static_cast<size_t>(row) * row_words + static_cast<size_t>(h) * hd;
+    double max = -HUGE_VAL;
+    for (int t = 0; t < seq; ++t) {
+      const uint16_t *k = qkv + static_cast<size_t>(t) * row_words + static_cast<size_t>(heads + h) * hd;
+      double s = 0;
+      for (int i = 0; i < hd; ++i) s += static_cast<double>(bf16_value(q[i])) * bf16_value(k[i]);
+      p[static_cast<size_t>(t)] = s * scale;
+      max = std::max(max, p[static_cast<size_t>(t)]);
+    }
+    double sum = 0;
+    for (double &v : p) sum += (v = std::exp(v - max));
+    for (int i = 0; i < hd; ++i) {
+      double acc = 0;
+      for (int t = 0; t < seq; ++t) acc += p[static_cast<size_t>(t)] * bf16_value(qkv[static_cast<size_t>(t) * row_words + static_cast<size_t>(2 * heads + h) * hd + i]);
+      o[static_cast<size_t>(h) * hd + i] = acc / sum;
+    }
   }
 }
 

@@ -759,12 +759,10 @@ MoeAffEvents moe_aff_rows(sycl::queue &q, const MoeAffShape &s, int m, const bf1
   w4aff_gemm_pf(q, m, sc.sh, SI, w.shared + L.dn_w, reinterpret_cast<const uint16_t *>(w.shared + L.dn_s), reinterpret_cast<const uint16_t *>(w.shared + L.dn_b),
                 sc.sy, H, H, SI);
   if (wire && wire->split && wire->send) {  // the peer's rows first, their copy on the side queue beside the own rows
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(1 - s.card, m, &lo, &hi);
-    if (hi > lo) rows_combine(q, s, lo, hi - lo, sc);
+    const RowRange peer = pair_split_owner_rows(*wire->send->sp, 1 - s.card, m), own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    if (peer.rows() > 0) rows_combine(q, s, peer.lo, peer.rows(), sc);
     e.send = pair_split_send(q, wire->send->side, s.card, m, H, sc.part, *wire->send->sp, wire->send->seq);
-    pair_split_owner_rows(s.card, m, &lo, &hi);
-    if (hi > lo) e.combine = rows_combine(q, s, lo, hi - lo, sc);
+    if (own.rows() > 0) e.combine = rows_combine(q, s, own.lo, own.rows(), sc);
   } else {
     e.combine = rows_combine(q, s, 0, m, sc);
   }

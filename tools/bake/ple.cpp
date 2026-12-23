@@ -1,6 +1,7 @@
 // Changed by khr0za.
-// blueshift-bake ple: the PLE n-gram table, BF16 -> int8 rows (one fp32 scale per row).
-// blueshift-bake ple --src BF16_DIR --out DIR [--shards A-B] [--per-file 16] [--threads 32]
+// blueshift-bake ple: the PLE n-gram table, BF16 -> int8 rows (one fp32 scale per row) or int4 rows (--bits 4).
+// blueshift-bake ple --src BF16_DIR --out DIR [--bits 8|4] [--shards A-B] [--per-file 16] [--threads 32]
+// --bits 4: U8 [rows][dim / 2 + dim / 16] int4 rows (q::ple_int4_rows: groups of 32, fp16 scale each) in ple-int4-NN.
 // Every table shard...ngram_embedding.shard_S.weight` BF16 [rows][dim] becomes U8 [rows][dim + 4]
 // (export.hpp: dim int8 codes, then the fp32 scale amax / 127), the same tensor name, in
 // DIR/ple-int8-NN.safetensors (per-file shards each); the first file also carries the table's
@@ -16,6 +17,7 @@
 #include <thread>
 
 #include "bake.hpp"
+#include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/quant/export.hpp"
 
 namespace xenithium::bake {
@@ -30,6 +32,8 @@ int cmd_ple(const Args &a) {
   std::filesystem::create_directories(out);
   const int threads = static_cast<int>(a.num("threads", std::thread::hardware_concurrency()));
   const int per_file = static_cast<int>(a.num("per-file", 16));
+  const int bits = static_cast<int>(a.num("bits", 8));
+  if (bits != 8 && bits != 4) throw std::runtime_error("--bits is 8 or 4");
   // find the table
   std::string base;
   for (const auto &t : ck.tensors()) {
@@ -73,7 +77,8 @@ int cmd_ple(const Args &a) {
       const int dim = static_cast<int>(t.dim(1));
       std::vector<uint16_t> src(static_cast<size_t>(t.bytes / 2));
       // parallel preads + conversion by row blocks
-      store.emplace_back(static_cast<size_t>(rows) * (dim + 4));
+      const size_t rb = bits == 4 ? xenithium::kernels::ple_int4_row_bytes(dim) : static_cast<size_t>(dim) + 4;
+      store.emplace_back(static_cast<size_t>(rows) * rb);
       uint8_t *dst = store.back().data();
       std::vector<double> pe(static_cast<size_t>(threads), 0.0), pr(static_cast<size_t>(threads), 0.0);
       std::atomic<int64_t> next{0};
@@ -84,24 +89,33 @@ int cmd_ple(const Args &a) {
           for (int64_t b; (b = next.fetch_add(blk)) < rows;) {
             const int64_t n = std::min(blk, rows - b);
             read_tensor_range(ck, t, static_cast<uint64_t>(b) * dim * 2, static_cast<uint64_t>(n) * dim * 2, src.data() + b * dim);
-            q::ple_int8_rows(src.data() + b * dim, n, dim, dst + static_cast<size_t>(b) * (dim + 4), &pe[static_cast<size_t>(ti)],
-                             &pr[static_cast<size_t>(ti)]);
+            if (bits == 4)
+              q::ple_int4_rows(src.data() + b * dim, n, dim, dst + static_cast<size_t>(b) * rb, &pe[static_cast<size_t>(ti)],
+                               &pr[static_cast<size_t>(ti)]);
+            else
+              q::ple_int8_rows(src.data() + b * dim, n, dim, dst + static_cast<size_t>(b) * rb, &pe[static_cast<size_t>(ti)],
+                               &pr[static_cast<size_t>(ti)]);
           }
         });
       for (auto &p : pool) p.join();
       for (int ti = 0; ti < threads; ++ti) e2 += pe[static_cast<size_t>(ti)], r2 += pr[static_cast<size_t>(ti)];
       rows_all += rows;
-      ts.push_back({t.name, "U8", {rows, dim + 4}, dst, store.back().size()});
+      ts.push_back({t.name, "U8", {rows, static_cast<int64_t>(rb)}, dst, store.back().size()});
     }
     char name[64];
-    std::snprintf(name, sizeof name, "/ple-int8-%02d.safetensors", f0 / per_file);
-    q::write_safetensors(out + name, ts,
-                         {{"format", "pt"}, {"xenithium_scheme", "ple-int8-row-f32scale"}, {"row_layout", "dim x int8 q | f32 LE s; s = amax / 127; q = rne(x / s)"}});
+    std::snprintf(name, sizeof name, "/ple-int%d-%02d.safetensors", bits, f0 / per_file);
+    if (bits == 4)
+      q::write_safetensors(out + name, ts,
+                           {{"format", "pt"}, {"xenithium_scheme", "ple-int4-g32-f16scale"},
+                            {"row_layout", "dim / 2 bytes of 4-bit codes c (elem 2j low nibble of byte j) | dim / 32 f16 LE d; x = (c - 8) * d"}});
+    else
+      q::write_safetensors(out + name, ts,
+                           {{"format", "pt"}, {"xenithium_scheme", "ple-int8-row-f32scale"}, {"row_layout", "dim x int8 q | f32 LE s; s = amax / 127; q = rne(x / s)"}});
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("shards %3d..%3d -> %s  (%.0f s, rel error so far %.5f)\n", f0, f1 - 1, name + 1, sec, std::sqrt(e2 / r2));
     std::fflush(stdout);
   }
-  std::printf("PLE int8: %lld rows, relative error %.5f (Frobenius)\n", static_cast<long long>(rows_all), std::sqrt(e2 / r2));
+  std::printf("PLE int%d: %lld rows, relative error %.5f (Frobenius)\n", bits, static_cast<long long>(rows_all), std::sqrt(e2 / r2));
   return 0;
 }
 

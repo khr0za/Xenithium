@@ -17,8 +17,18 @@ size_t gate_up_bytes(int rows, int ipc) { return static_cast<size_t>(rows) * 2 *
 size_t h_bytes(int rows, int ipc) { return static_cast<size_t>(rows) * static_cast<size_t>(ipc) * 2; }
 size_t part_bytes(int rows, int hidden) { return static_cast<size_t>(rows) * static_cast<size_t>(hidden) * 4; }
 size_t out_bytes(int rows, int hidden) { return static_cast<size_t>(rows) * static_cast<size_t>(hidden) * 2; }
-int ipc_of(const Config &cfg, int cards) { return cfg.inter / cards; }  // intermediate columns per card
+// the intermediate columns card `card` holds: its span of the load's table
+int ipc_of(const util::CardSpans &columns, int card) { return static_cast<int>(util::card_range(columns, card).size()); }
+
+std::string shape_text(int n, int k) { return "[" + std::to_string(n) + "][" + std::to_string(k) + "]"; }
+
+constexpr int kPfShapeByRows = -1;  // the many-row GEMM's launch shape left to the call's rows (w4a16_gemm_pf_swiglu)
 }  // namespace
+
+// One k split of gate | up for every card: an intermediate column's dot product then sums its k groups in the same
+// order whichever card holds the column. The device's own split of the equal split's width, as the kernel picks it
+// for that width when asked for none; a decode step and a short prompt call (the decode GEMM's) both take it.
+int Mlp::gate_up_step_ksplit(int c) { return kernels::w4a16_auto_ksplit(fab_.compute(static_cast<size_t>(c)), gate_up_ksplit_n_, hidden_); }
 
 size_t MlpBytes::total() const {
   return card_alloc_bytes(gate_up) + card_alloc_bytes(h) + card_alloc_bytes(part) + card_alloc_bytes(out) + card_alloc_bytes(silu) +
@@ -29,9 +39,9 @@ size_t MlpRowsBytes::total() const {
   return card_alloc_bytes(gate_up) + card_alloc_bytes(h) + card_alloc_bytes(part) + wire_inbox.value_or(0) + card_alloc_bytes(wire_error);
 }
 
-MlpBytes Mlp::bytes_of(const Config &cfg, int cards, int rows) {
-  const int ipc = ipc_of(cfg, cards);
-  const bool wire = cards > 1;  // the two-card sum
+MlpBytes Mlp::bytes_of(const Config &cfg, const util::CardSpans &columns, int card, int rows) {
+  const int ipc = ipc_of(columns, card);
+  const bool wire = columns.cards > 1;  // the two-card sum
   return {.gate_up = gate_up_bytes(rows, ipc),
           .h = h_bytes(rows, ipc),
           .part = part_bytes(rows, cfg.hidden),
@@ -41,9 +51,9 @@ MlpBytes Mlp::bytes_of(const Config &cfg, int cards, int rows) {
           .wire_error = bytes_if(wire, [] { return kStatusWordsBytes; })};
 }
 
-MlpRowsBytes Mlp::rows_bytes_of(const Config &cfg, int cards, int rows_max, const MlpRowsSetup &setup) {
-  const int ipc = ipc_of(cfg, cards);
-  const bool wire = cards > 1 && !setup.lent_wire;  // the MLP's own rows wire
+MlpRowsBytes Mlp::rows_bytes_of(const Config &cfg, const util::CardSpans &columns, int card, int rows_max, const MlpRowsSetup &setup) {
+  const int ipc = ipc_of(columns, card);
+  const bool wire = columns.cards > 1 && !setup.lent_wire;  // the MLP's own rows wire
   return {.gate_up = bytes_if(setup.gate_up, [&] { return gate_up_bytes(rows_max, ipc); }),
           .h = bytes_if(!setup.lent_h, [&] { return h_bytes(rows_max, ipc); }),
           .part = part_bytes(rows_max, cfg.hidden),
@@ -51,18 +61,19 @@ MlpRowsBytes Mlp::rows_bytes_of(const Config &cfg, int cards, int rows_max, cons
           .wire_error = bytes_if(wire, [] { return kStatusWordsBytes; })};
 }
 
-Mlp::Mlp(Fabric &fab, const Config &cfg, int rows) : fab_(fab), cfg_(cfg), step_rows_(rows) {
+Mlp::Mlp(Fabric &fab, const Config &cfg, const util::CardSpans &columns, int rows) : fab_(fab), cfg_(cfg), columns_(columns), step_rows_(rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("qwen35 mlp: rows 1..kRows");
   const int C = static_cast<int>(fab.size());
   if (C > 2) throw std::runtime_error("qwen35 mlp: the pair wire pairs exactly two cards");
-  if (cfg.inter % (C * (cfg.w_dense ? 32 : cfg.w_group)) || cfg.hidden % 64) throw std::runtime_error("qwen35 mlp: intermediate / hidden do not split");
+  check_mlp_columns(cfg, columns, C);
+  if (cfg.hidden % 64) throw std::runtime_error("qwen35 mlp: hidden size " + std::to_string(cfg.hidden) + " is not a multiple of 64");
   hidden_ = cfg.hidden;
-  ipc_ = ipc_of(cfg, C);
-  const MlpBytes bytes = bytes_of(cfg, C, step_rows_);
+  gate_up_ksplit_n_ = 2 * ipc_of(mlp_even_columns(cfg, C), 0);
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     Card &k = cards_[static_cast<size_t>(c)];
+    const MlpBytes bytes = bytes_of(cfg, columns, c, step_rows_);
     auto dev = [&](size_t b) { return fab.alloc(static_cast<size_t>(c), card_alloc_bytes(b)); };
     k.gu = static_cast<float *>(dev(bytes.gate_up));
     k.h = static_cast<bf16 *>(dev(bytes.h));
@@ -76,6 +87,7 @@ Mlp::Mlp(Fabric &fab, const Config &cfg, int rows) : fab_(fab), cfg_(cfg), step_
   }
   for (int c = 0; c < C; ++c) {
     Card &k = cards_[static_cast<size_t>(c)];
+    const MlpBytes bytes = bytes_of(cfg, columns, c, step_rows_);
     auto &q = fab.compute(static_cast<size_t>(c));
     // Dead rows of the GEMM inputs must hold finite values: zero them once.
     q.memset(k.gu, 0, bytes.gate_up);
@@ -111,10 +123,11 @@ void Mlp::reserve_rows(int rows_max, const std::vector<bf16 *> &h, const std::ve
   h_ext_ = !h.empty();
   wire_ext_ = !wire.empty();
   ext_wire_ = wire;
-  const MlpRowsBytes bytes = rows_bytes_of(cfg_, C, rows_max, {.lent_h = h_ext_, .lent_wire = wire_ext_, .gate_up = false});  // gu: on the first unfused call
   rows_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     Rows &r = rows_[static_cast<size_t>(c)];
+    // gu: on the first unfused call
+    const MlpRowsBytes bytes = rows_bytes_of(cfg_, columns_, c, rows_max, {.lent_h = h_ext_, .lent_wire = wire_ext_, .gate_up = false});
     auto dev = [&](size_t b) { return fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(b)); };
     r.h = bytes.h ? static_cast<bf16 *>(dev(*bytes.h)) : h[static_cast<size_t>(c)];
     r.part = static_cast<float *>(dev(bytes.part));
@@ -142,10 +155,14 @@ void Mlp::reserve_rows(int rows_max, const std::vector<bf16 *> &h, const std::ve
   rows_max_ = rows_max;
 }
 
+float *Mlp::alloc_rows_gate_up(int c) {
+  return static_cast<float *>(fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(gate_up_bytes(rows_max_, ipc(c)))));
+}
+
 void Mlp::reserve_rows_gu() {
   if (rows_max_ < 1) throw std::logic_error("qwen35 mlp: reserve_rows_gu after reserve_rows");
   for (size_t c = 0; c < rows_.size(); ++c)
-    if (!rows_[c].gu) rows_[c].gu = static_cast<float *>(fab_.alloc(c, card_alloc_bytes(gate_up_bytes(rows_max_, ipc_))));
+    if (!rows_[c].gu) rows_[c].gu = alloc_rows_gate_up(static_cast<int>(c));
 }
 
 // Card c's unfused gate | up of rows [lo, lo + rows) into the fp32 gu, the layer's gate / up deltas added, then swiglu
@@ -154,20 +171,21 @@ void Mlp::gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeigh
   Rows &r = rows_[static_cast<size_t>(c)];
   Events &ev = ev_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
+  const int ipc = this->ipc(c), gate_up_n = 2 * ipc;  // the card's columns: gu's row is [gate | up], h's row the columns
   if (w.dense() && !w.lora && kernels::w8g32_pf_swiglu_fits(rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_)) {
     ev.gu = ev.silu = kernels::w8g32_pf_swiglu(q, rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_, cards_[static_cast<size_t>(c)].silu,
-                                               r.h + static_cast<size_t>(lo) * ipc_, ipc_);
+                                               r.h + static_cast<size_t>(lo) * ipc, ipc);
     return;
   }
-  if (!r.gu) r.gu = static_cast<float *>(fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(gate_up_bytes(rows_max_, ipc_))));
+  if (!r.gu) r.gu = alloc_rows_gate_up(c);
   const bf16 *xr = x + static_cast<size_t>(lo) * hidden_;
-  float *gu = r.gu + static_cast<size_t>(lo) * 2 * ipc_;
-  ev.gu = w.dense() ? kernels::pf_dense(q, rows, w.gate_up_d, xr, hidden_, {.f32 = gu, .ld = 2 * ipc_})
-                    : kernels::w4a16_gemm_pf(q, rows, xr, hidden_, w.gate_up.w, w.gate_up.scales, gu, 2 * ipc_, 2 * ipc_, hidden_);
+  float *gu = r.gu + static_cast<size_t>(lo) * gate_up_n;
+  ev.gu = w.dense() ? kernels::pf_dense(q, rows, w.gate_up_d, xr, hidden_, {.f32 = gu, .ld = gate_up_n})
+                    : kernels::w4a16_gemm_pf(q, rows, xr, hidden_, w.gate_up.w, w.gate_up.scales, gu, gate_up_n, gate_up_n, hidden_);
   if (w.lora)
     for (const kernels::LoraModule *lm : {&w.lora->gate, &w.lora->up})  // up's out_off is ipc: its half of the row
-      if (lm->present()) ev.gu = kernels::lora_apply(q, rows, xr, *lm, gu, 2 * ipc_, *w.lora->scratch);
-  ev.silu = kernels::swiglu(q, rows, ipc_, gu, r.h + static_cast<size_t>(lo) * ipc_);
+      if (lm->present()) ev.gu = kernels::lora_apply(q, rows, xr, *lm, gu, gate_up_n, *w.lora->scratch);
+  ev.silu = kernels::swiglu(q, rows, ipc, gu, r.h + static_cast<size_t>(lo) * ipc);
   kernels::w4a16_pf_a8_input_clear(q);  // h rewritten without codes (drops a W4A8 GLU's registered h codes)
 }
 
@@ -175,11 +193,12 @@ void Mlp::gate_up_rows(int c, int lo, int rows, const bf16 *x, const MlpWeights 
   if (lo < 0 || rows < 1 || lo + rows > rows_max_) throw std::invalid_argument("qwen35 mlp: gate_up_rows past reserve_rows");
   if (w.dense() || (w.lora && w.lora->gate_up())) return gate_up_unfused(c, lo, rows, x, w);  // the deltas need the fp32 gate | up
   Rows &r = rows_[static_cast<size_t>(c)];
+  const int ipc = this->ipc(c);
   // h's only reader is down (run_rows): on W4A8 it takes the codes. A down delta reads the bf16 h: written in full then.
   kernels::w4a16_pf_set_h_codes_only(!(w.lora && w.lora->down.present()));
   ev_[static_cast<size_t>(c)].gu = ev_[static_cast<size_t>(c)].silu =
       kernels::w4a16_gemm_pf_swiglu(fab_.compute(static_cast<size_t>(c)), rows, x + static_cast<size_t>(lo) * hidden_, hidden_, w.gate_up.w, w.gate_up.scales,
-                                    r.h + static_cast<size_t>(lo) * ipc_, ipc_, ipc_, hidden_);
+                                    r.h + static_cast<size_t>(lo) * ipc, ipc, ipc, hidden_, kPfShapeByRows, gate_up_step_ksplit(c));
   kernels::w4a16_pf_set_h_codes_only(false);
 }
 
@@ -194,6 +213,8 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
   for (size_t c = 0; c < C; ++c) {
     Rows &r = rows_[c];
     auto &q = fab_.compute(c);
+    // the card's columns: h's row stride and width, down's k (stride == width keeps a short call on its short route)
+    const int ipc = this->ipc(static_cast<int>(c));
     const MlpLora *lora = w[c].lora;
     const bool gu_lora = lora && lora->gate_up();
     const bool dn_lora = lora && lora->down.present();
@@ -204,25 +225,25 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
       // from a row that is a multiple of 4). A down delta reads the bf16 h: written in full then.
       const bool codes_only = (!send || (m / 2) % 4 == 0) && !dn_lora;
       kernels::w4a16_pf_set_h_codes_only(codes_only);
-      ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_pf_swiglu(q, m, x[c], hidden_, w[c].gate_up.w, w[c].gate_up.scales, r.h, ipc_, ipc_, hidden_);
+      ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_pf_swiglu(q, m, x[c], hidden_, w[c].gate_up.w, w[c].gate_up.scales, r.h, ipc, ipc, hidden_, kPfShapeByRows,
+                                                              gate_up_step_ksplit(static_cast<int>(c)));
       kernels::w4a16_pf_set_h_codes_only(false);
     } else {
       gate_up_unfused(static_cast<int>(c), 0, m, x[c], w[c]);
     }
     auto down = [&](int lo, int rows) -> sycl::event {
       if (w[c].dense())
-        return kernels::pf_dense(q, rows, w[c].down_d, r.h + static_cast<size_t>(lo) * ipc_, ipc_, {.f32 = r.part + static_cast<size_t>(lo) * hidden_, .ld = hidden_});
-      return kernels::w4a16_gemm_pf(q, rows, r.h + static_cast<size_t>(lo) * ipc_, ipc_, w[c].down.w, w[c].down.scales, r.part + static_cast<size_t>(lo) * hidden_,
-                                    hidden_, hidden_, ipc_);
+        return kernels::pf_dense(q, rows, w[c].down_d, r.h + static_cast<size_t>(lo) * ipc, ipc, {.f32 = r.part + static_cast<size_t>(lo) * hidden_, .ld = hidden_});
+      return kernels::w4a16_gemm_pf(q, rows, r.h + static_cast<size_t>(lo) * ipc, ipc, w[c].down.w, w[c].down.scales, r.part + static_cast<size_t>(lo) * hidden_,
+                                    hidden_, hidden_, ipc);
     };
     if (send && send[c] && !dn_lora) {  // the peer's rows first, their copy beside the own rows (a LoRA down: the plain sum)
       const kernels::PairSplitSend &sd = *send[c];
-      int lo = 0, hi = 0;
-      kernels::pair_split_owner_rows(1 - static_cast<int>(c), m, &lo, &hi);
-      if (hi > lo) down(lo, hi - lo);
-      sent_[c] = kernels::pair_split_send(q, sd.side, static_cast<int>(c), m, hidden_, r.part, *sd.sp, sd.seq);
-      kernels::pair_split_owner_rows(static_cast<int>(c), m, &lo, &hi);
-      if (hi > lo) ev_[c].down = down(lo, hi - lo);
+      const int card = static_cast<int>(c);
+      const kernels::RowRange peer = kernels::pair_split_owner_rows(*sd.sp, 1 - card, m), own = kernels::pair_split_owner_rows(*sd.sp, card, m);
+      if (peer.rows() > 0) down(peer.lo, peer.rows());
+      sent_[c] = kernels::pair_split_send(q, sd.side, card, m, hidden_, r.part, *sd.sp, sd.seq);
+      if (own.rows() > 0) ev_[c].down = down(own.lo, own.rows());
     } else {
       ev_[c].down = down(0, m);
     }
@@ -252,21 +273,31 @@ MlpWeights Mlp::weights(const load::DenseStore &dense, int card, int layer) cons
   return w;
 }
 
+void Mlp::check_slices(const std::vector<MlpWeights> &w) const {
+  for (size_t c = 0; c < w.size(); ++c) {
+    const int ipc = this->ipc(static_cast<int>(c));
+    if (w[c].dense() && w[c].lora) throw std::invalid_argument("qwen35 mlp: no adapter deltas on dense weights");
+    const auto check = [&](const auto &gate_up, const auto &down) {
+      if (gate_up.n == 2 * ipc && gate_up.k == hidden_ && down.n == hidden_ && down.k == ipc) return;
+      throw std::invalid_argument("qwen35 mlp: card " + std::to_string(c) + " holds gate | up " + shape_text(gate_up.n, gate_up.k) + " and down " +
+                                  shape_text(down.n, down.k) + ", its " + std::to_string(ipc) + " columns of " + mlp_columns_text(columns_) + " need " +
+                                  shape_text(2 * ipc, hidden_) + " and " + shape_text(hidden_, ipc) + " (load the store's plan with the same columns: stamp_mlp_columns)");
+    };
+    if (w[c].dense()) check(w[c].gate_up_d, w[c].down_d);
+    else check(w[c].gate_up, w[c].down);
+  }
+}
+
 void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<MlpWeights> &w, int gu_ksplit, int dn_ksplit) {
   const size_t C = cards_.size();
   if (rows < 1 || rows > step_rows_) throw std::invalid_argument("qwen35 mlp: rows");
   if (x.size() != C || w.size() != C) throw std::invalid_argument("qwen35 mlp: one input and one weight set per card");
-  for (size_t c = 0; c < C; ++c) {
-    const auto fits = [&](const auto &gate_up, const auto &down) {
-      return gate_up.n == 2 * ipc_ && gate_up.k == hidden_ && down.n == hidden_ && down.k == ipc_;
-    };
-    if (w[c].dense() ? !fits(w[c].gate_up_d, w[c].down_d) : !fits(w[c].gate_up, w[c].down))
-      throw std::invalid_argument("qwen35 mlp: weight slices do not match the shape");
-    if (w[c].dense() && w[c].lora) throw std::invalid_argument("qwen35 mlp: no adapter deltas on dense weights");
-  }
+  check_slices(w);
   for (size_t c = 0; c < C; ++c) {
     Card &k = cards_[c];
     auto &q = fab_.compute(c);
+    const int ipc = this->ipc(static_cast<int>(c));
+    const int gate_up_ks = gu_ksplit > 0 ? gu_ksplit : gate_up_step_ksplit(static_cast<int>(c));
     const MlpLora *lora = w[c].lora;
     if (w[c].dense()) {
       // swiglu in the gate|up epilogue (same bits). Not at 17-32 rows: there w8g32_gemm reads each weight tile once for both
@@ -275,22 +306,22 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
         ev_[c].gu = ev_[c].silu = kernels::w8g32_gemm_swiglu(q, rows, x[c], w[c].gate_up_d, k.silu, k.h, gu_ksplit);
       } else {
         ev_[c].gu = kernels::dense_gemm(q, rows, x[c], w[c].gate_up_d, k.gu, gu_ksplit);
-        ev_[c].silu = kernels::swiglu(q, rows, ipc_, k.gu, k.h);
+        ev_[c].silu = kernels::swiglu(q, rows, ipc, k.gu, k.h);
       }
       ev_[c].down = kernels::dense_gemm(q, rows, k.h, w[c].down_d, k.part, dn_ksplit);
       ev_[c].reduce = kernels::pair_reduce(q, rows, hidden_, k.part, C > 1 ? &k.wire : nullptr, parity_, k.out);
       continue;
     }
     if (fused_ && !(lora && lora->gate_up())) {  // swiglu in the gate|up epilogue (same bits); a LoRA gate | up needs the fp32 gu
-      ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_rows_swiglu(q, rows, x[c], w[c].gate_up.w, w[c].gate_up.scales, k.silu, k.h, ipc_, hidden_, gu_ksplit);
+      ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_rows_swiglu(q, rows, x[c], w[c].gate_up.w, w[c].gate_up.scales, k.silu, k.h, ipc, hidden_, gate_up_ks);
     } else {
-      ev_[c].gu = kernels::w4a16_gemm_rows(q, rows, x[c], w[c].gate_up.w, w[c].gate_up.scales, k.gu, 2 * ipc_, hidden_, gu_ksplit);
+      ev_[c].gu = kernels::w4a16_gemm_rows(q, rows, x[c], w[c].gate_up.w, w[c].gate_up.scales, k.gu, 2 * ipc, hidden_, gate_up_ks);
       if (lora)
         for (const kernels::LoraModule *lm : {&lora->gate, &lora->up})  // up's out_off is ipc: its half of the row
-          if (lm->present()) ev_[c].gu = kernels::lora_apply(q, rows, x[c], *lm, k.gu, 2 * ipc_, *lora->scratch);
-      ev_[c].silu = kernels::swiglu(q, rows, ipc_, k.gu, k.h);
+          if (lm->present()) ev_[c].gu = kernels::lora_apply(q, rows, x[c], *lm, k.gu, 2 * ipc, *lora->scratch);
+      ev_[c].silu = kernels::swiglu(q, rows, ipc, k.gu, k.h);
     }
-    ev_[c].down = kernels::w4a16_gemm_rows(q, rows, k.h, w[c].down.w, w[c].down.scales, k.part, hidden_, ipc_, dn_ksplit);
+    ev_[c].down = kernels::w4a16_gemm_rows(q, rows, k.h, w[c].down.w, w[c].down.scales, k.part, hidden_, ipc, dn_ksplit);
     if (lora && lora->down.present()) ev_[c].down = kernels::lora_apply(q, rows, k.h, lora->down, k.part, hidden_, *lora->scratch);  // before the reduce
     ev_[c].reduce = kernels::pair_reduce(q, rows, hidden_, k.part, C > 1 ? &k.wire : nullptr, parity_, k.out);
   }

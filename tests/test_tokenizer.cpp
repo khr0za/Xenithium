@@ -623,12 +623,11 @@ int run_muse(const std::string &model, const std::string &golden_path) {
   return 0;
 }
 
-// The golden sits next to this source (CMake compiles it by absolute path), so ctest finds it from the build dir.
+// The golden by the source tree's path (a compile definition; __FILE__ can be relative to the build dir under ccache's
+// base_dir), or the file named by `env`.
 std::string golden(const char *env, const char *file) {
   if (std::getenv(env)) return std::getenv(env);
-  std::string here = __FILE__;
-  std::string p = here.substr(0, here.find_last_of('/') + 1) + "data/" + file;
-  return exists(p) ? p : std::string("tests/data/") + file;
+  return std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/" + file;
 }
 
 }  // namespace

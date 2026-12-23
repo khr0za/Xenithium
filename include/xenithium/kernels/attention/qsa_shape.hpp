@@ -2,6 +2,8 @@
 // integer-XMX prefill attention serves. Host only: no SYCL. The semantics are in qsa.hpp.
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -55,16 +57,25 @@ struct QsaShape {
 };
 
 // ---- the prefill attention on integer XMX (qsa.hpp QsaPrefillAttn::xmx; src/kernels/attention/qsa_pf_xmx.cpp) ----
-// Its DPAS calls take a kv head's q heads in 8 lanes: a card's 8 q heads per kv head (Qwen4-35B-A3B on one / two cards)
-// or its 6 with lanes 6 and 7 zero (Flash-Next on four cards).
-inline constexpr int kQsaPfXmxLanes = 8;
-inline constexpr bool qsa_pf_xmx_heads(int lgrp) { return lgrp == kQsaPfXmxLanes || lgrp == 6; }
-// q's codes per (row, kv head) the xmx kernel reads (QsaScratch::xmx_qcodes): three int8 digits of 256 dims x 8 lanes,
-// then the lanes' 8 fp32 scales in a 64-byte slot. The same record at 6 heads (their q rows and partials stay 6 wide).
-inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxLanes + 64;  // 6,208
-// The xmx kernel serves this card's shape: int8-v4 KV, 8 or 6 q heads per kv head, no split by tokens.
-inline bool qsa_pf_xmx_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && qsa_pf_xmx_heads(s.lgrp()) && s.kv_ways() == 1; }
-// Bytes of xmx_qcodes for `rows` rows on this card.
-inline size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kQsaPfXmxQcodeBytes; }
+// The q heads per kv head on a card the xmx kernel has instances for: Qwen4-35B-A3B's 8 (one or two cards), Flash-Next's
+// 12 (one or two cards) and 6 (a kv head's q heads over two cards with the heads split).
+inline constexpr std::array<int, 3> kQsaPfXmxGroups{6, 8, 12};
+// The group of its instance for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q heads
+// in the work-group over the card's half of the tokens).
+inline constexpr int kQsaPfXmxSplitGroup = 12;
+// q's codes per (row, kv head) the xmx kernel reads (QsaRowsScratch::xmx_qcodes) at `group` q heads per kv head: three
+// int8 digits of 256 dims per head, then the heads' fp32 scales in a 64-byte slot (6,208 bytes at 8 heads).
+constexpr int qsa_pf_xmx_qcode_row_bytes(int group) { return 3 * kQsaDim * group + 64; }
+// The xmx kernel serves this card's shape: int8 or int8-v4 KV, and the heads split (a group of kQsaPfXmxGroups) or
+// the split by tokens at kQsaPfXmxSplitGroup.
+inline bool qsa_pf_xmx_fits(const QsaShape &s) {
+  if (s.kv != QsaKv::i8 && s.kv != QsaKv::i8v4) return false;
+  if (s.kv_ways() > 1) return s.hkv() == 1 && s.attn_grp() == kQsaPfXmxSplitGroup;
+  return std::ranges::find(kQsaPfXmxGroups, s.lgrp()) != kQsaPfXmxGroups.end();
+}
+// Bytes of xmx_qcodes for `rows` rows on this card (the attention's group: QsaShape::attn_grp()).
+inline size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) {
+  return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_qcode_row_bytes(s.attn_grp());
+}
 
 }  // namespace xenithium::kernels

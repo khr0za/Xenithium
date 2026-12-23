@@ -116,7 +116,7 @@ add_library(xenithium_console STATIC
   launch/web/routes_lab.cpp launch/web/run.cpp
   launch/web/secrets.cpp launch/web/local_day.cpp launch/web/tariff.cpp launch/web/energy_meter.cpp launch/web/energy_log.cpp launch/web/energy_account.cpp
   launch/web/power_report.cpp launch/web/power_alerts.cpp launch/web/power_monitor.cpp launch/web/keys_file.cpp
-  launch/web/catalogue.cpp launch/web/settings_files.cpp launch/web/shipped_presets.cpp launch/web/plan_runner.cpp launch/web/preset_shelf.cpp launch/web/settings_status.cpp
+  launch/web/catalogue.cpp launch/web/browser_values.cpp launch/web/settings_files.cpp launch/web/shipped_presets.cpp launch/web/plan_runner.cpp launch/web/preset_shelf.cpp launch/web/settings_status.cpp
   launch/web/engine_facts.cpp launch/web/job_runner.cpp launch/web/job_server.cpp launch/web/bench_endpoint.cpp launch/web/bench_spec.cpp launch/web/bench_steps.cpp
   launch/web/bench_presets.cpp launch/web/bench_record.cpp launch/web/bench_runs.cpp launch/web/bench_bands.cpp launch/web/bench_job.cpp
   launch/web/lab_store.cpp launch/web/lab_experiment.cpp
@@ -170,6 +170,6 @@ xenithium_tool(blueshift-xchg-replay HOST SOURCES probe/xchg_replay.cpp LIBS xen
 # Benchmarks and gates on the cards: one subcommand per op / model (tools/probe/main.cpp lists them).
 xenithium_tool(blueshift-probe
   SOURCES probe/main.cpp probe/flags.cpp probe/moe.cpp probe/wirelat.cpp probe/launch.cpp probe/gdn.cpp probe/qsa.cpp probe/ple.cpp probe/model.cpp probe/pf_graphs.cpp probe/mtp.cpp probe/seqs.cpp probe/serve.cpp
-          probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
+          probe/prefix.cpp probe/qwen35.cpp probe/qwen35_mlp_split.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
           probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/muse.cpp probe/rank.cpp probe/dflash38.cpp probe/glm53.cpp probe/deepseek41.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)

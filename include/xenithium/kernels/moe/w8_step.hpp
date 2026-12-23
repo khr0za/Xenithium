@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels::w8 {
 
@@ -73,6 +74,13 @@ inline void mask_rows(uint32_t lo, uint32_t hi, int skip, int (&rows)[M]) {
 }
 [[nodiscard]] constexpr ptrdiff_t dn_next(int T, int t0, int TW, int g, int tw, int CB) {
   return tw + 1 < TW ? dn_block(T, t0 + tw + 1, g) : g + 1 < CB ? dn_block(T, t0, g + 1) : -1;
+}
+
+// XEN_W8_STREAM=1: a decode step's single-use experts stream past L2 on their row tier, two down tiles per item (default:
+// 0, they read through L2 on 8 rows, one tile per item).
+[[nodiscard]] inline bool stream_slots() {
+  static const bool on = util::env_flag("XEN_W8_STREAM");
+  return on;
 }
 
 // Output tiles per down item: 2 (they share each h load) while the routed slots still give two items per hardware

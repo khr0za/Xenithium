@@ -23,9 +23,9 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
   ModelVram v{.state_bytes = step.state() + prefill.state() + late.state(), .scratch_bytes = step.scratch() + prefill.scratch() + late.scratch()};
   v.scratch_bytes += Head::bytes_of(cfg, dims.cards, opt.head_rescore > 0, dims.rows_cap).total();
   v.scratch_bytes += HeadCands::card_bytes(Head::card_vocab(cfg, dims.cards), dims.rows_cap);
-  v.scratch_bytes += Mlp::bytes_of(cfg, dims.cards, dims.rows_cap).total();
+  v.scratch_bytes += Mlp::bytes_of(cfg, opt.mlp_columns, card, dims.rows_cap).total();
   if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(cfg, opt, dims.cards))
-    v.scratch_bytes += Mlp::rows_bytes_of(cfg, dims.cards, opt.prefill_chunk, *rows).total();
+    v.scratch_bytes += Mlp::rows_bytes_of(cfg, opt.mlp_columns, card, opt.prefill_chunk, *rows).total();
   if (loads_mtp(opt)) {
     const MtpBytes mtp = Mtp::bytes_of(cfg, dims.cards, card, mtp_options_of(opt, eight_rows));
     v.state_bytes += mtp.state();
@@ -34,26 +34,26 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
   // the kernels' workspaces the load reserves on each device, by the functions the reserves size them with
   if (cfg.flint && !opt.prefill_slices)
     v.scratch_bytes += flint::moe_rows_card_bytes(cfg, dims.cards, opt.prefill_chunk) +
-                       kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, dims.cards));
+                       kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, opt.mlp_columns));
   if (opt.prefill_w4_a8) v.scratch_bytes += kernels::w4a16_pf_a8_scratch_bytes(opt.prefill_chunk, prefill_a8_max_k(cfg));
   if (cfg.w_dense && opt.dense_bytes == 1)  // (w8g32_pf's int8 activations: allocated by the first prompt)
-    v.scratch_bytes += kernels::w8g32_pf_a8_scratch_bytes(opt.prefill_chunk, std::max(cfg.hidden, cfg.inter / dims.cards));
-  if (!eight_rows && !cfg.w_dense) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, dims.cards));  // (Model::a8_rows_init)
+    v.scratch_bytes += kernels::w8g32_pf_a8_scratch_bytes(opt.prefill_chunk, std::max(cfg.hidden, util::widest_card_span(opt.mlp_columns)));
+  if (!eight_rows && !cfg.w_dense) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, opt.mlp_columns));  // (Model::a8_rows_init)
   return v;
 }
 
 }  // namespace
 
-ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs) {
+std::vector<ModelVram> model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs) {
   const bool eight_rows = cfg.llama() || cfg.flint;
-  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed(), cfg.w_dense);  // the options the load runs with
+  ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed(), cfg.w_dense);  // the options the load runs with
+  run.mlp_columns = mlp_columns_of(cfg, opt.mlp_columns, cards);  // as Model fixes them (none given: the equal split)
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const GdnSet gdn = GdnSet::layout(cfg, cards);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
-  ModelVram fullest{};
-  for (int c = 0; c < cards; ++c)
-    if (const ModelVram v = card_vram(cfg, run, gdn, attn, dims, eight_rows, c, inputs); v.total() > fullest.total()) fullest = v;
-  return fullest;
+  std::vector<ModelVram> by_card;
+  for (int c = 0; c < cards; ++c) by_card.push_back(card_vram(cfg, run, gdn, attn, dims, eight_rows, c, inputs));
+  return by_card;
 }
 
 }  // namespace xenithium::arch::qwen35

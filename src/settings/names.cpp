@@ -13,6 +13,7 @@ std::string_view kind_name(Kind k) {
     case Kind::path: return "path";
     case Kind::text: return "text";
     case Kind::int_list: return "int_list";
+    case Kind::choice_list: return "choice_list";
   }
   return "?";
 }

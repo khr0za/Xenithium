@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "api_error.hpp"
+#include "browser_values.hpp"
 #include "clock.hpp"
 #include "json_out.hpp"
 #include "keys_file.hpp"
@@ -277,8 +278,12 @@ void ServerControl::adopt_if_running() {
     std::lock_guard<std::mutex> g(mu_);
     if (run_.pid > 0 || launching_ || restarting_) return;
   }
-  const std::optional<RecordedServer> recorded = recorded_server(paths_.state_dir);
-  const std::vector<ProcInfo> servers = find_servers();
+  // Only a server of this console's own account: the console sends it the admin token, and another local account's
+  // process could name any address on its command line (--host) for that token to go to.
+  std::optional<RecordedServer> recorded = recorded_server(paths_.state_dir);
+  if (recorded && !owned_by_this_user(recorded->pid)) recorded.reset();
+  std::vector<ProcInfo> servers = find_servers();
+  std::erase_if(servers, [](const ProcInfo &p) { return !owned_by_this_user(p.pid); });
   Running r;
   if (recorded) {
     r.pid = recorded->pid;
@@ -500,7 +505,13 @@ void ServerControl::begin_launch(const LaunchRequest &r) {
     throw ApiError(status::kNotFound, "not_found", r.model_id + " is not in " + tilde(shelf_.dir()) + ". Pick a model from the list.");
   const ModelSettings ms = read_model_settings(catalog_, defaults_, paths_.model_envs_dir, *model);
   Values values = ms.values;
-  for (const auto &[k, v] : r.overrides) values[k] = v;
+  // Overrides come from presets a browser may have imported (a benchmark run, the Lab): held to the places a saved
+  // value is (browser_values.hpp).
+  const BrowserScope scope{.root = paths_.root, .model_dir = model->path, .models_dir = shelf_.dir(), .keys_file = paths_.api_keys_file};
+  for (const auto &[k, v] : r.overrides) {
+    if (const std::optional<std::string> why = browser_value_refusal(k, v, scope)) throw ApiError(status::kBadRequest, "invalid", k + " = " + v + ": " + *why + ".");
+    values[k] = v;
+  }
   Values launch_values = launch_values_of(catalog_, defaults_, model->arch, values);
   ensure_keys_file(paths_.api_keys_file);
   use_console_keys_file(launch_values, paths_.api_keys_file);

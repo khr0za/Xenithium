@@ -80,13 +80,14 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
     rt::log_card(r, infos.back());
     nodes_.push_back(rt::card_node(r, infos.back().pci_bdf()));
   }
-  const std::vector<rt::LaunchProfile> profiles = rt::resolve_launch_profiles(infos);
+  const rt::FabricProfile profile = rt::resolve_fabric(infos);
+  pair_rows_ = profile.pair_rows;
 
   for (size_t r : ranks_) {
     devs_.push_back(loader.device(r));
     sdevs_.push_back(find_sycl_device(loader.device(r)));
   }
-  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profiles[i]);
+  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profile.per_card[i]);
 
   // One SYCL context over all ranks (the only way a kernel may later touch a
   // peer-written buffer); Level Zero borrows its native handle.
@@ -120,6 +121,7 @@ Fabric::Fabric(Fabric &parent, size_t first, size_t count)
     : profiling_(parent.profiling()), sctx_(std::make_unique<sycl::context>(parent.sycl_context())),
       ctx_(l0::Context::borrow(parent.ze_context())), replay_(std::make_shared<Replay>()) {
   if (!count || first >= parent.size() || count > parent.size() - first) throw std::invalid_argument("fabric: invalid rank range");
+  if (count == parent.size()) pair_rows_ = parent.pair_rows_;  // (a pair inside a larger fabric halves its rows)
   for (size_t r = first; r < first + count; ++r) {
     ranks_.push_back(parent.rank_index(r));
     nodes_.push_back(parent.nodes_[r]);
@@ -130,6 +132,13 @@ Fabric::Fabric(Fabric &parent, size_t first, size_t count)
     const auto fam = l0::query_queue_families(devs_.back());
     copy_.emplace_back(ctx_.handle(), devs_.back(), static_cast<uint32_t>(fam.copy), "copy");
   }
+}
+
+void *Fabric::alloc(size_t r, size_t bytes) {
+  void *p = ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r));
+  // a refusal is no error here: the buffer then becomes resident at its first use, as it would without the call
+  (void)zeContextMakeMemoryResident(ctx_.handle(), devs_[r], p, bytes);
+  return p;
 }
 
 void *Fabric::alloc_host(size_t r, size_t bytes, l0::MemKind kind) {
@@ -186,6 +195,7 @@ void *Fabric::alloc_mailbox(size_t r, size_t bytes, bool host_mailbox) {
   // XEN_UNCOMPRESSED=peer (diagnostic): the memory the other cards write is allocated as not compressible
   static const bool plain = util::env_text("XEN_UNCOMPRESSED") == "peer";
   void *p = ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r), plain);
+  (void)zeContextMakeMemoryResident(ctx_.handle(), devs_[r], p, bytes);  // (as alloc)
   for (size_t o = 0; o < devs_.size(); ++o) {
     if (o == r) continue;
     if (zeContextMakeMemoryResident(ctx_.handle(), devs_[o], p, bytes) != ZE_RESULT_SUCCESS) {

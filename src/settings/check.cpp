@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <concepts>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/settings/rule.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/secrets.hpp"
 #include "xenithium/util/video.hpp"
 
 namespace xenithium::settings {
@@ -55,23 +57,40 @@ std::string choices_text(const Bounds &b) {
 
 bool is_word(const Bounds &b, std::string_view v) { return std::ranges::find(b.words, v) != b.words.end(); }
 
-// int_list: comma-separated integers in [lo, hi], at most max_items ("15,7,4,3").
-bool int_list_ok(const Bounds &b, std::string_view v) {
-  if (v.empty()) return true;
+// A comma-separated list: every item passes `item_ok`, and there are at most max_items of them (0 = any).
+template <std::predicate<std::string_view> ItemOk>
+bool list_ok(std::string_view v, int max_items, ItemOk item_ok) {
   int items = 0;
   size_t p = 0;
   while (p <= v.size()) {
     const size_t e = std::min(v.find(',', p), v.size());
-    int64_t x = 0;
-    if (!parse_value(v.substr(p, e - p), x) || !in_range(b, static_cast<double>(x))) return false;
-    if (b.max_items && ++items > b.max_items) return false;
+    if (!item_ok(v.substr(p, e - p))) return false;
+    if (max_items && ++items > max_items) return false;
     p = e + 1;
   }
   return true;
 }
 
+// int_list: comma-separated integers in [lo, hi], at most max_items ("15,7,4,3").
+bool int_list_ok(const Bounds &b, std::string_view v) {
+  if (v.empty()) return true;
+  return list_ok(v, b.max_items, [&b](std::string_view item) {
+    int64_t x = 0;
+    return parse_value(item, x) && in_range(b, static_cast<double>(x));
+  });
+}
+
 std::string int_list_text(const Bounds &b) {
   return "up to " + std::to_string(b.max_items) + " comma-separated numbers " + bound_text(b.lo) + ".." + bound_text(b.hi);
+}
+
+// choice_list: comma-separated values of the closed list, at most max_items ("off,b60").
+bool choice_list_ok(const Bounds &b, std::string_view v) {
+  return list_ok(v, b.max_items, [&b](std::string_view item) { return std::ranges::find(b.choices, item, &Choice::value) != b.choices.end(); });
+}
+
+std::string choice_list_text(const Bounds &b) {
+  return (b.max_items ? "up to " + std::to_string(b.max_items) + " comma-separated values, each " : "comma-separated values, each ") + choices_text(b);
 }
 
 // The value stage's message for `value`, empty when it is a value of the setting.
@@ -104,6 +123,7 @@ std::string value_problem(const Setting &s, std::string_view v) {
       return choices_text(b);
     case Kind::toggle: return v == "0" || v == "1" ? "" : "0 or 1";
     case Kind::int_list: return int_list_ok(b, v) ? "" : int_list_text(b);
+    case Kind::choice_list: return choice_list_ok(b, v) ? "" : choice_list_text(b);
     case Kind::path:
     case Kind::text: return "";
   }
@@ -397,7 +417,7 @@ class Judge {
           {.rule = std::string(r.id),
            .severity = r.kind == RuleKind::refuses ? Severity::error : Severity::warning,
            .keys = {r.keys.begin(), r.keys.end()},
-           .value = std::string(view_.get(key)),
+           .value = util::secret_name(key) ? std::string() : std::string(view_.get(key)),  // a secret stays out of messages, refused or not
            .message = r.text(view_),
            .fix = std::string(r.fix),
            .stage = stage},

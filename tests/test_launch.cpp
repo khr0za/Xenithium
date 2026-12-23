@@ -168,13 +168,13 @@ void test_catalog(const std::string &root) {
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
-  {  // the launcher offers every card of the table a B70 can run as (util/cards.hpp), and nothing else
+  {  // the launcher offers off and every card of the table (util/cards.hpp) as suggestions; a value is one of them for
+     // every card or a list of them, one per card
     const Spec *emu = cat.find("XEN_EMU_CARD");
     std::vector<std::string> cards = {"off"};
-    for (const auto &c : xenithium::util::kCards)
-      if (std::string_view(c.key) != "b70") cards.emplace_back(c.key);
-    expect(emu && emu->kind == Kind::Choice && emu->choices == cards && emu->flag == "--emu-card",
-           "XEN_EMU_CARD: off and every smaller card of the card table (" + std::to_string(cards.size()) + " choices)");
+    for (const auto &c : xenithium::util::kCards) cards.emplace_back(c.key);
+    expect(emu && emu->kind == Kind::Text && emu->choices == cards && emu->flag == "--emu-card",
+           "XEN_EMU_CARD: off and every card of the card table (" + std::to_string(cards.size()) + " suggestions)");
   }
   {  // the launch profile: auto and every card of the table (rt/launch_profile.hpp), passed as --launch-profile
     const Spec *lp = cat.find("XEN_LAUNCH_PROFILE");
@@ -829,7 +829,11 @@ void test_validate(const std::string &root) {
                           .context = 262144,
                           .card = {.weights_gib = weights_gib, .runtime_gib = 3.61, .reserve_gib = 0.25},
                           .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 6960, .least_tokens = 1048576, .first_check_keep_gib = 0.25},
-                          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = 1228800, .host_bytes_each = 2457600, .pinned_hot = hot},
+                          .experts = mem::ExpertDemand{.total = 24576,
+                                                       .moe_layers = 48,
+                                                       .card_bytes_each = {1228800, 1228800},
+                                                       .host_bytes_each = 2457600,
+                                                       .pinned_hot = hot},
                           .host = {.embed_gib = 1.182, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
       const mem::Available a{.cards = {{.free_gib = 31.85, .idle_free_gib = 31.85}, {.free_gib = 31.85, .idle_free_gib = 31.85}},
                              .host = {.total_gib = 61.3, .available_gib = host_free_gib, .ok = true}};
@@ -952,6 +956,63 @@ void test_serving_command() {
     expect(!serving_command({"./build/blueshift-server", "--settings", "build/launch/launch.env", mode}),
            std::string("servers: a command line with ") + mode + " prints and exits, so find_servers leaves it out");
   expect(!serving_command({"./build/blueshift-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
+}
+
+// The console adopts only servers of its own account: it sends them its admin token.
+void test_owned_by_this_user() {
+  expect(owned_by_this_user(getpid()) && !owned_by_this_user(0) && !owned_by_this_user(-1), "servers: this process is ours; no pid is not");
+  if (geteuid() != 0) expect(!owned_by_this_user(1), "servers: init (root's) is not ours");
+}
+
+// listens_on: this process listening on a port it bound says yes; another port, another process (the parent) and no
+// pid say no; after the socket closes, no.
+void test_listens_on() {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof a;
+  const bool bound = fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0 && ::listen(fd, 1) == 0 &&
+                     ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) == 0;
+  const int port = ntohs(a.sin_port);
+  expect(bound && listens_on(getpid(), port), "listener: this process listening on its port is seen (" + std::to_string(port) + ")");
+  expect(!listens_on(getppid(), port) && !listens_on(getpid(), port == 1 ? 2 : port - 1) && !listens_on(0, port),
+         "listener: another process, another port, no pid: not seen");
+  if (fd >= 0) ::close(fd);
+  expect(!listens_on(getpid(), port), "listener: a closed socket is not seen");
+}
+
+// ensure_private_dir: a new folder is made 0700; an existing one of this account is narrowed to 0700; a folder whose
+// parent is missing is refused naming it.
+void test_private_dir() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("xen-private-dir-" + std::to_string(getpid()));
+  fs::create_directories(root);
+  const auto mode_of = [](const fs::path &p) {
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0 ? (st.st_mode & 07777) : 0u;
+  };
+  const fs::path fresh = root / "fresh", open = root / "open";
+  fs::create_directory(open);
+  ::chmod(open.c_str(), 0755);
+  std::string err;
+  const bool made = ensure_private_dir(fresh.string(), &err), narrowed = ensure_private_dir(open.string(), &err);
+  expect(made && mode_of(fresh) == 0700 && narrowed && mode_of(open) == 0700,
+         "state folder: a new one is 0700, an existing 0755 one becomes 0700 (" + err + ")");
+  const fs::path orphan = root / "missing" / "state";
+  expect(!ensure_private_dir(orphan.string(), &err) && err.find(orphan.string()) != std::string::npos,
+         "state folder: a missing parent is refused naming the folder (" + err + ")");
+  fs::remove_all(root);
+}
+
+// A child gets the environment it is given over the parent's (built before fork, so the parent's threads cannot hold
+// a lock the child would wait on); the parent's own environment is left as it was.
+void test_child_environment() {
+  setenv("XEN_CHILD_PROBE", "parent", 1);
+  const RunResult r = run_capture({"sh", "-c", "printf '%s|%s' \"$XEN_CHILD_PROBE\" \"$XEN_CHILD_OTHER\""}, {{"XEN_CHILD_PROBE", "child"}, {"XEN_CHILD_OTHER", "x"}}, {}, 5000);
+  expect(r.out == "child|x" && std::string(std::getenv("XEN_CHILD_PROBE")) == "parent" && !std::getenv("XEN_CHILD_OTHER"),
+         "child: given variables win over the parent's, and the parent keeps its own (" + r.out + ")");
+  unsetenv("XEN_CHILD_PROBE");
 }
 
 void test_app(const std::string &root) {
@@ -1566,8 +1627,9 @@ void test_experts(const std::string &root) {
   std::string s = run({});
   expect(has(s, "recorded from this run on") && has(s, "server creates"), "experts: a MoE model without a ranking yet: the card and the list say the server records it");
   expect(!has(s, "invalid") && !has(s, "no hot-expert ranking"), "experts: a ranking that does not exist yet is not a problem (the server records it)");
-  expect(has(app.preview(), "--hot-rank") && has(app.preview(), ".cache/experts/moe-n/hot-rank.xrc"),
-         "experts: the script resolves auto to the model's ranking file even before it exists (the server creates it)");
+  // (the preview shows the home folder as ~, so the folder's tail: settings::experts_root's own test is test_settings)
+  expect(has(app.preview(), "--hot-rank") && has(app.preview(), "xenithium/experts/moe-n/hot-rank.xrc"),
+         "experts: the script resolves auto to the model's ranking file in the experts folder even before it exists (the server creates it)");
   // The launch checks mention the ranking.
   s = run({ch('1'), ch('r')});
   expect(app.popup_open() && has(s, "hot-expert ranking"), "launch checks: the MoE ranking line");
@@ -1775,6 +1837,14 @@ void test_cards_summary() {
   const CardsSummary emu = cards_summary({kB70, kB70}, "b50", "auto");
   expect(emu.ok && has(emu, "card 0: emulating Arc Pro B50") && has(emu, "profile: b50 derived, emulated card (XEN_EMU_CARD): 16 Xe cores, 1,024 thread slots"),
          "cards: XEN_EMU_CARD b50 on B70s");
+  const CardsSummary pair = cards_summary({kB70, kB70}, "off,b60", "auto");
+  expect(pair.ok && pair.lines.size() == 4 && pair.lines[0] == four.lines[0] && has(pair, "card 1: emulating Arc Pro B60") &&
+             has(pair, "profile: b60 derived, emulated card (XEN_EMU_CARD): 20 Xe cores") &&
+             has(pair, "every card runs the launch profile of its smallest (20 Xe cores)"),
+         "cards: XEN_EMU_CARD off,b60 on B70s is a B70 beside a B60, at the B60's profile with the warning line");
+  const CardsSummary second = cards_summary({kB70}, "off,b60", "auto", 1);
+  expect(second.ok && has(second, "card 1: emulating Arc Pro B60") && !has(second, "card 0:"),
+         "cards: a one-card setup on card 1 is named card 1 and takes card 1's key");
   const CardsSummary lp = cards_summary({kB70}, "off", "b65");
   expect(lp.ok && has(lp, "profile: b65 derived, XEN_LAUNCH_PROFILE (the card's memory unchanged): 20 Xe cores"), "cards: XEN_LAUNCH_PROFILE b65 on a B70");
   const CardsSummary refused = cards_summary({kB50}, "off", "b70");
@@ -1810,6 +1880,10 @@ int main() {
   test_text();
   test_exit_reason();
   test_serving_command();
+  test_owned_by_this_user();
+  test_listens_on();
+  test_private_dir();
+  test_child_environment();
   test_cards_summary();
   test_app(root);
   test_experts(root);

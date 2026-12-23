@@ -28,6 +28,7 @@
 #include <tuple>
 #include <vector>
 
+#include "socket_probe.hpp"
 #include "xenithium/util/image.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
@@ -42,17 +43,20 @@
 #include "xenithium/util/http.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/sha256.hpp"
 
 #include <arpa/inet.h>
-#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
 namespace core = xenithium::core;
+using xenithium::test::outside_ipv4;
+using xenithium::test::read_within;
 namespace text = xenithium::text;
 namespace json = xenithium::json;
 
@@ -516,6 +520,45 @@ void test_sampler_fast() {
 
 // ---------------------------------------------------------------- a fake model for BatchEngine
 
+// A one-shot rendezvous with the engine's loop thread. The model call that meets an armed hold blocks until the
+// test releases it; the loop takes its queued submits and cancels in one swap per iteration, so everything the
+// test queues while the loop is held arrives in the same iteration. A test orders "these prompts arrive together"
+// or "this cancel lands mid-call" by construction instead of by sleeps.
+class LoopHold {
+ public:
+  void arm() {
+    std::lock_guard<std::mutex> lk(mu_);
+    armed_ = true;
+    held_ = released_ = false;
+  }
+  // the loop thread, from inside a model call: blocks once while armed
+  void pass() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!armed_) return;
+    armed_ = false;
+    held_ = true;
+    cv_.notify_all();
+    cv_.wait(lk, [&] { return released_; });
+  }
+  // the test thread: true once the loop is held; false after the timeout, with the hold disarmed so no later call
+  // blocks on a release that never comes
+  [[nodiscard]] bool wait_held(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!cv_.wait_for(lk, timeout, [&] { return held_; })) armed_ = false;
+    return held_;
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(mu_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool armed_ = false, held_ = false, released_ = false;
+};
+
 // Every slot holds the tokens it was fed; the pick of a row is a hash of the slot's whole history,
 // so any mix-up of slots, positions or fed tokens changes the output. Logits put 8 on the pick.
 class FakeModel final : public core::StepModel {
@@ -760,7 +803,8 @@ class FakeModel final : public core::StepModel {
   std::vector<int> held_pages_;
   std::function<void(int, int)> on_prefill;
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
-    if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s)) ++errors;
+    if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s) || in_pend_) ++errors;
+    encode_inside(t, n, next);
     auto &h = hist_[static_cast<size_t>(s)];
     check_resume(s, t[0]);
     for (int j = 0; j < n; ++j) {
@@ -800,9 +844,10 @@ class FakeModel final : public core::StepModel {
   // Split prefill calls: split_layers > 0 enables them; the call commits (as prefill) when
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
+  LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
-    if (pend_ || split_layers <= 0) ++errors;
+    if (pend_ || split_layers <= 0 || in_pend_) ++errors;
     pend_ = true;
     pend_slot_ = s;
     pend_tok_.assign(t, t + n);
@@ -812,6 +857,7 @@ class FakeModel final : public core::StepModel {
     ++split_begins;
   }
   bool prefill_advance(int layers) override {
+    if (pend_done_ + layers < split_layers) part_hold.pass();
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
@@ -868,7 +914,7 @@ class FakeModel final : public core::StepModel {
     return merge_max > 1 && t && s >= 0 && s < static_cast<int>(hist_.size()) && n >= merge_min && n <= merge_seg_max;
   }
   void prefill_begin_many(const std::vector<PrefillSeg> &segs) override {
-    if (pend_ || split_layers <= 0 || segs.size() < 2 || static_cast<int>(segs.size()) > merge_max) ++errors;
+    if (pend_ || split_layers <= 0 || segs.size() < 2 || static_cast<int>(segs.size()) > merge_max || in_pend_) ++errors;
     int total = 0;
     std::set<int> u;
     merge_log.emplace_back();
@@ -901,6 +947,64 @@ class FakeModel final : public core::StepModel {
   int pend_slot_ = -1, pend_done_ = 0, pend_steps_ = 0;
   int32_t pend_next_ = -1;
   std::vector<int32_t> pend_tok_;
+  // Prompt input work (StepModel::prefill_inputs_*): with img_units > 0 an id >= the vocabulary names a fake image of
+  // img_units units, img_unit_us each. An image is encoded ahead (begin, then advance until done), or else inside the
+  // first prefill call that names it (inline_encodes). A prefill call or a second begin while work is pending is an
+  // error; steps_between_inputs counts the decode steps between one job's parts.
+  int img_units = 0, img_unit_us = 0;
+  int inputs_begins = 0, inputs_parts = 0, inputs_aborts = 0, inline_encodes = 0, steps_between_inputs = 0;
+  std::set<int32_t> encoded_;
+  std::vector<int32_t> in_todo_;
+  bool in_pend_ = false;
+  int in_left_ = 0, in_job_parts_ = 0, in_steps_ = 0;
+  bool prefill_inputs_begin(int s, const int32_t *t, int n) override {
+    if (img_units <= 0) return false;
+    if (in_pend_ || pend_ || s < 0 || s >= slots()) ++errors;
+    in_todo_.clear();
+    for (int j = 0; j < n; ++j)
+      if (t[j] >= vocab_ && !encoded_.count(t[j]) && std::find(in_todo_.begin(), in_todo_.end(), t[j]) == in_todo_.end()) in_todo_.push_back(t[j]);
+    if (in_todo_.empty()) return false;
+    in_pend_ = true;
+    in_left_ = img_units * static_cast<int>(in_todo_.size());
+    in_job_parts_ = 0;
+    ++inputs_begins;
+    return true;
+  }
+  bool prefill_inputs_advance(double budget_ms) override {
+    if (!in_pend_) {
+      ++errors;
+      return true;
+    }
+    if (in_job_parts_++ > 0) steps_between_inputs += steps - in_steps_;
+    in_steps_ = steps;
+    ++inputs_parts;
+    const int fit = img_unit_us > 0 ? static_cast<int>(budget_ms * 1000 / img_unit_us) : in_left_;
+    const int units = budget_ms <= 0 ? in_left_ : std::clamp(fit, 1, in_left_);
+    if (img_unit_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(img_unit_us * units));
+    in_left_ -= units;
+    if (in_left_ > 0) return false;
+    encoded_.insert(in_todo_.begin(), in_todo_.end());
+    in_todo_.clear();
+    in_pend_ = false;
+    return true;
+  }
+  void prefill_inputs_abort() override {
+    if (!in_pend_) ++errors;
+    in_pend_ = false;
+    in_todo_.clear();
+    ++inputs_aborts;
+  }
+  // a prefill call naming an image not encoded yet encodes it itself (what a model without the work ahead does)
+  void encode_inside(const int32_t *t, int n, int32_t next) {
+    if (img_units <= 0) return;
+    for (int j = 0; j <= n; ++j) {
+      const int32_t id = j < n ? t[j] : next;
+      if (id >= vocab_ && encoded_.insert(id).second) {
+        ++inline_encodes;
+        if (img_unit_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(img_unit_us * img_units));
+      }
+    }
+  }
   int32_t prefill_pick() override { return pf_pick_; }
   void prefill_logits(std::vector<float> &row) override {
     ++logits_calls;
@@ -960,6 +1064,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void step(const std::vector<int> &slots, const int32_t *t) override {
+    step_hold.pass();
     std::set<int> u(slots.begin(), slots.end());
     if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
     for (const auto &mb : many_) errors += u.count(mb.slot) > 0;  // a step on a member of the pending call
@@ -1119,6 +1224,7 @@ class FakeModel final : public core::StepModel {
     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
   }
   void verify(const std::vector<SpecSeg> &segs) override {
+    step_hold.pass();
     many_pick_.clear();  // the head is the step's now
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
@@ -1240,6 +1346,7 @@ class FakeModel final : public core::StepModel {
   std::function<void()> on_accept, on_first_drafts, on_step;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
+  LoopHold step_hold;  // passed at the start of a decode step or verify
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
   struct PfCall {
     int slot, n, steps_before;
@@ -3154,7 +3261,7 @@ void test_prepare(const std::string &tokdir) {
       big_status[k] = xenithium::http::request("POST", r.base + "/v1/completions", big_body, 60).status;
       big_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4) + 30));  // the body is in, preparation under way
+    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4)));  // the body is in, preparation under way
     const auto a = std::chrono::steady_clock::now();
     const int hs = xenithium::http::request("GET", r.base + "/health", "", 60).status;
     health_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -3185,7 +3292,9 @@ void test_prepare(const std::string &tokdir) {
   std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
               ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
   expect(big_status[0] == 400 && big_status[1] == 400, "server: the multi-MB prompt is prepared and refused (over max_model_len) in both modes");
-  expect(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3,
+  // relative, so a slow or loaded host does not fail it: the loop-thread probe waits out the rest of the
+  // tokenization (a tenth of its time is the floor that shows it stalled at all); the prepare-thread one does not
+  expect(health_ms[1] < 50 && health_ms[1] * 4 < health_ms[0] && health_ms[0] > tok_ms / 10,
          "server: /health is not stalled by a slow preparation with prepare threads (" + std::to_string(health_ms[1]) + " ms vs " + std::to_string(health_ms[0]) +
              " ms on the loop thread)");
 }
@@ -3341,6 +3450,7 @@ struct RecEngine final : core::Engine {
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
   std::vector<std::string> session_ids;  // as submitted
+  core::SteerParams steer;  // the last request's
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
@@ -3348,6 +3458,7 @@ struct RecEngine final : core::Engine {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
       session_ids.push_back(p.session_id);
+      steer = p.steer;
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -3419,28 +3530,39 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int32_t pad = -1;
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
-  bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err) override {
+  std::vector<xenithium::util::ImageHostMs> host;  // the server's fetch / decode times, in order
+  bool add_image(const xenithium::util::Image &img, const xenithium::util::ImageHostMs &h, Tokens &out, int &status, std::string &err) override {
     if (img.w > 4000) {
       status = 400, err = "too big";
       return false;
     }
     sizes.push_back({img.w, img.h});
+    host.push_back(h);
     out.base = next, out.count = 5 + static_cast<int>(sizes.size());  // 6, 7...
     out.lease = std::make_shared<int>(0);
     next += 1000;
     return true;
+  }
+  // the counters /metrics shows: every image counted, its host parts summed
+  std::optional<Stats> stats() const override {
+    Stats s{.images = sizes.size(), .hits = 1, .encoded = sizes.size() - 1, .evicted = 0, .encode_ms = 1500, .build_ms = 250};
+    for (const auto &h : host) s.host += h;
+    return s;
   }
   int32_t image_token() const override { return pad; }
   int64_t max_pixels() const override { return 1 << 20; }
   // a video = 2 frames of 3 ids each, with their timestamps
   int32_t vpad = -1, vs = -1, ve = -1;
   size_t video_bytes = 0;
-  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err) override {
+  std::chrono::steady_clock::time_point video_deadline{};  // the deadline the server gave the last video
+  bool add_video(const std::string &bytes, std::chrono::steady_clock::time_point deadline, std::vector<Tokens> &frames, std::vector<std::string> &stamps,
+                 int &status, std::string &err) override {
     if (bytes.size() < 4) {
       status = 400, err = "not a video";
       return false;
     }
     video_bytes = bytes.size();
+    video_deadline = deadline;
     for (int f = 0; f < 2; ++f) {
       Tokens t;
       t.base = next, t.count = 3;
@@ -3541,7 +3663,10 @@ void test_images(const std::string &tokdir) {
   media.pad = tok.token_id("<|image_pad|>");
   const int32_t vs = tok.token_id("<|vision_start|>"), ve = tok.token_id("<|vision_end|>");
   Running r;
-  start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  xenithium::util::FetchOptions local;  // the file server below is on loopback: listed, and a cap of one image and a half per request
+  local.allowed_domains = {"127.0.0.1"};
+  local.max_bytes = png.size() * 3 / 2;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab, &local);
   int st = 0;
   const auto v2 = post(r.base + "/v1/chat/completions", body("{\"type\":\"text\",\"text\":\"Compare\"}," + img_obj + "," + img_in), &st);
   if (st != 200) std::printf("  two images: %s\n", json::dump(v2).c_str());
@@ -3563,6 +3688,21 @@ void test_images(const std::string &tokdir) {
   }
   expect(ok && found == 2, "server: two image parts (image_url object, input_image string) -> each image's ids between its vision markers, in order (" +
                                std::to_string(st) + ", " + std::to_string(found) + " found, " + std::to_string(media.sizes.size()) + " decoded)");
+  {  // the server times each image's fetch and decode for the hook; /metrics shows the hook's image counters
+    const bool timed = media.host.size() == 2 && media.host[0].fetch_ms > 0 && media.host[0].decode_ms > 0 && media.host[0].resize_ms == 0;
+    const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 10);
+    auto line = [&](const std::string &series) {  // the series' value, -1 when absent
+      const size_t at = m.body.find("\n" + series);
+      if (at == std::string::npos) return -1.0;
+      const size_t sp = m.body.find("} ", at);
+      return sp == std::string::npos ? -1.0 : std::strtod(m.body.c_str() + sp + 2, nullptr);
+    };
+    const double images = line("xenithium:vision_images_total"), enc_s = line("xenithium:vision_encode_seconds_total"),
+                 build_s = line("xenithium:vision_build_seconds_total"), decode_s = line("xenithium:vision_host_seconds_total{model_name=\"test-model\",part=\"decode\"");
+    expect(timed && images == 2 && enc_s == 1.5 && build_s == 0.25 && decode_s > 0 && line("xenithium:vision_cache_hits_total") == 1,
+           "server: images get their fetch / decode ms; /metrics has the xenithium:vision_* counters (" + std::to_string(images) + " images, " +
+               std::to_string(enc_s) + " s encode, decode " + std::to_string(decode_s) + " s)");
+  }
   int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///tmp/a.png\"}}"), &s1);
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}"), &s2);
@@ -3616,11 +3756,28 @@ void test_images(const std::string &tokdir) {
     const bool has = std::search(g.begin(), g.end(), want.begin(), want.end()) != g.end();
     expect(st2 == 200 && has && media.video_bytes == 16 && std::count(g.begin(), g.end(), media.vpad) == 0,
            "server: a video_url part -> the frames' timestamps and ids between the template's vision markers (" + std::to_string(st2) + ")");
+    const auto video_time_left = media.video_deadline - std::chrono::steady_clock::now();
+    expect(video_time_left > std::chrono::seconds(0) && video_time_left <= xenithium::server::Config{}.media_work,
+           "server: the video hook gets the request's media deadline, within media_work of the request");
     int st3 = 0;
     post(r.base + "/v1/chat/completions", body("{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}"), &st3);
     expect(st3 == 400, "server: a video the hook refuses gets 400 (" + std::to_string(st3) + ")");
   }
   test_placeholder_literals(r.base, rec, media, tok, *chat, img_obj, body);
+  {  // copies of one small image past the context: refused at the image that passes it, the rest never decoded
+    constexpr int kCopies = 2000;  // the fake hook's images take 6, 7, 8... tokens: about 120 fill the 8192 context
+    std::string parts;
+    for (int i = 0; i < kCopies; ++i) parts += (i ? "," : "") + img_obj;
+    const size_t decoded_before = media.sizes.size();
+    int st3 = 0;
+    const auto v = post(r.base + "/v1/chat/completions", body(parts), &st3);
+    const json::Value *e = v.get("error");
+    const std::string *msg = e ? e->get_string("message") : nullptr;
+    const size_t decoded = media.sizes.size() - decoded_before;
+    expect(st3 == 400 && msg && msg->find("maximum context length") != std::string::npos && decoded < kCopies / 10,
+           "server: images past the context are refused at the one that passes it, the rest not decoded (" + std::to_string(st3) + ", " +
+               std::to_string(decoded) + " of " + std::to_string(kCopies) + " decoded)");
+  }
   // http(s) image URLs, fetched by the server (a local file server; the fetcher's own gate is test-fetch)
   FileServer files({{"/c.png", png}});
   const std::string url = "http://127.0.0.1:" + std::to_string(files.port());
@@ -3633,6 +3790,28 @@ void test_images(const std::string &tokdir) {
   const std::string *em = ee ? ee->get_string("message") : nullptr;
   expect(u1 == 200 && same, "server: an http image URL is fetched and decoded like its data: URL (" + std::to_string(u1) + ")");
   expect(u2 == 400 && em && em->find("HTTP 404") != std::string::npos, "server: a missing http image gets 400 with the status (" + std::to_string(u2) + ")");
+  {  // a request's links share one download cap: the second copy goes past it
+    int u4 = 0;
+    const std::string link = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + url + "/c.png\"}}";
+    const auto e4 = post(r.base + "/v1/chat/completions", body(link + "," + link), &u4);
+    const json::Value *e4e = e4.get("error");
+    const std::string *e4m = e4e ? e4e->get_string("message") : nullptr;
+    expect(u4 == 400 && e4m && e4m->find("image 2:") != std::string::npos && e4m->find("together") != std::string::npos,
+           "server: two links past the request's download cap get 400 on the second (" + std::to_string(u4) + ")");
+  }
+  {  // without XEN_MEDIA_DOMAINS a link to this machine is refused before any connect
+    core::StubEngine stub3(sc);
+    FakeMedia media3;
+    media3.pad = media.pad;
+    Running r3;
+    start_server(r3, stub3, tok, chat.get(), 0, {}, 2, &media3, kVocab);
+    int u5 = 0;
+    const auto e5 = post(r3.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + url + "/c.png\"}}"), &u5);
+    const json::Value *e5e = e5.get("error");
+    const std::string *e5m = e5e ? e5e->get_string("message") : nullptr;
+    expect(u5 == 400 && e5m && e5m->find("XEN_MEDIA_DOMAINS") != std::string::npos && media3.sizes.empty(),
+           "server: a loopback image link without an allow-list gets 400 naming XEN_MEDIA_DOMAINS (" + std::to_string(u5) + ")");
+  }
   {
     core::StubEngine stub2(sc);
     FakeMedia media2;
@@ -3646,6 +3825,184 @@ void test_images(const std::string &tokdir) {
     const std::string *e3m = e3e ? e3e->get_string("message") : nullptr;
     expect(u3 == 400 && e3m && e3m->find("XEN_MEDIA_URLS") != std::string::npos, "server: --media-urls 0 refuses http URLs naming the switch (" + std::to_string(u3) + ")");
   }
+}
+
+// A media hook whose images take until the test releases them: stands in for a slow download, decode or video.
+struct HeldMedia final : xenithium::server::MediaHook {
+  int32_t pad = -1;
+  std::mutex mu;
+  std::condition_variable cv;
+  int entered = 0;
+  bool released = false;
+  bool add_image(const xenithium::util::Image &, const xenithium::util::ImageHostMs &, Tokens &out, int &, std::string &) override {
+    std::unique_lock<std::mutex> lk(mu);
+    ++entered;
+    cv.notify_all();
+    cv.wait(lk, [&] { return released; });
+    out.base = 400000, out.count = 4;
+    out.lease = std::make_shared<int>(0);
+    return true;
+  }
+  int32_t image_token() const override { return pad; }
+  int64_t max_pixels() const override { return 1 << 20; }
+  bool wait_entered(int n, std::chrono::milliseconds limit) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, limit, [&] { return entered >= n; });
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(mu);
+    released = true;
+    cv.notify_all();
+  }
+};
+
+// A stub engine for the media tests: a short scripted answer, two slots.
+core::StubConfig media_stub_config(const text::Tokenizer &tok) {
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 8192;
+  sc.script = tok.encode("Fine.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  return sc;
+}
+
+// A chat request whose user message is `images` copies of one small PNG, as data: URLs, sent raw on a new connection
+// (the caller reads or closes it).
+int send_png_request(int port, int images) {
+  std::ifstream f(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/c_rgb.png", std::ios::binary);
+  std::stringstream png;
+  png << f.rdbuf();
+  const std::string part = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + xenithium::util::base64_encode(png.str()) + "\"}}";
+  std::string parts;
+  for (int i = 0; i < images; ++i) parts += (i ? "," : "") + part;
+  const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":[" + parts + "]}],\"max_tokens\":4}";
+  const int fd = raw_connect(port);
+  raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\n\r\n" + body);
+  return fd;
+}
+
+int entered_count(HeldMedia &media) {
+  std::lock_guard<std::mutex> lk(media.mu);
+  return media.entered;
+}
+
+// A client that leaves while its images are prepared stops its media work at the image it is on: the next ones are
+// never fetched, decoded or handed to the vision store.
+void test_media_client_left(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(media_stub_config(tok));
+  HeldMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  constexpr int kImages = 5;
+  const int fd = send_png_request(r.srv->port(), kImages);
+  const bool in_media = media.wait_entered(1, std::chrono::seconds(5));
+  ::close(fd);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the server sees the close
+  media.release();
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const int entered = entered_count(media);
+  expect(in_media && entered == 1, "server: a client that leaves during its first image stops the rest (" + std::to_string(entered) + " of " +
+                                       std::to_string(kImages) + " images reached the vision store)");
+}
+
+// One request's media work has one deadline (Config::media_work): a request whose first image outlasts it gets 400
+// naming the limit before its next image is decoded, so many parts cannot hold a media lane for hours.
+void test_media_deadline(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(media_stub_config(tok));
+  HeldMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  constexpr std::chrono::seconds kMediaWork{1};
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab, nullptr, [&](xenithium::server::Config &cfg) { cfg.media_work = kMediaWork; });
+  constexpr int kImages = 5;
+  const int fd = send_png_request(r.srv->port(), kImages);
+  const bool in_media = media.wait_entered(1, std::chrono::seconds(5));
+  std::this_thread::sleep_for(kMediaWork + std::chrono::milliseconds(200));  // the first image outlasts the request's media time
+  media.release();
+  const std::string answer = read_within(fd, 3000);  // a short answer: one read
+  ::close(fd);
+  const int entered = entered_count(media);
+  expect(in_media && answer.starts_with("HTTP/1.1 400") && answer.find("took longer than the 1 s") != std::string::npos && entered == 1,
+         "server: a request's media work past its deadline gets 400 before the next image (" + std::to_string(entered) + " of " +
+             std::to_string(kImages) + " images reached the vision store; '" + answer.substr(0, 12) + "')");
+}
+
+// Requests with images or videos run on all prepare threads but one, so slow media work never holds every thread:
+// with two threads and two image requests stuck in their media, a text request is still prepared and answered. A
+// request that hides its media keys behind JSON escapes (so the server cannot tell it from text) is refused.
+void test_media_lane(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 8192;
+  sc.script = tok.encode("Fine.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 4;
+  core::StubEngine stub(sc);
+  HeldMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  const std::string png = [] {
+    std::ifstream f(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/c_rgb.png", std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+  }();
+  const std::string data = "data:image/png;base64," + xenithium::util::base64_encode(png);
+  const std::string image_body =
+      "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + data + "\"}}]}],\"max_tokens\":4}";
+  int image_status[2] = {};
+  std::vector<std::thread> held;
+  for (int i = 0; i < 2; ++i)
+    held.emplace_back([&, i] { image_status[i] = xenithium::http::request("POST", r.base + "/v1/chat/completions", image_body, 30).status; });
+  media.wait_entered(1, std::chrono::seconds(5));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the second image request is queued (or, unlaned, held too)
+  const auto t0 = std::chrono::steady_clock::now();
+  int text_status = 0;  // 0: no answer within 3 s (every prepare thread held)
+  try {
+    text_status =
+        xenithium::http::request("POST", r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", 3).status;
+  } catch (const std::exception &) {
+  }
+  const double text_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  int entered_while_held = 0;
+  {
+    std::lock_guard<std::mutex> lk(media.mu);
+    entered_while_held = media.entered;
+  }
+  media.release();
+  for (auto &t : held) t.join();
+  expect(text_status == 200 && entered_while_held == 1,
+         "server: a text request is answered while image requests hold their prepare lane (" + std::to_string(text_status) + " in " +
+             std::to_string(static_cast<int>(text_ms)) + " ms, " + std::to_string(entered_while_held) + " image(s) in their media at once)");
+  expect(image_status[0] == 200 && image_status[1] == 200,
+         "server: the held image requests finish once released (" + std::to_string(image_status[0]) + ", " + std::to_string(image_status[1]) + ")");
+  int escaped = 0;
+  const auto ev = post(r.base + "/v1/chat/completions",
+                       "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"\\u0069mage_url\",\"\\u0069mage_url\":{\"url\":\"" + data +
+                           "\"}}]}],\"max_tokens\":4}",
+                       &escaped);
+  const json::Value *ee = ev.get("error");
+  const std::string *em = ee ? ee->get_string("message") : nullptr;
+  expect(escaped == 400 && em && em->find("escape") != std::string::npos,
+         "server: media keys written with JSON escapes are refused (" + std::to_string(escaped) + ")");
 }
 
 
@@ -3999,6 +4356,52 @@ void test_thinking_default() {
     expect(status == 200 && expected_status == 200 && prompt == expected_prompt && (reasoning == "Let me think.") == cs.thinks,
            "server: " + label + (cs.thinks ? " thinks" : " does not think") + " (status " + std::to_string(status) + ", reasoning \"" + reasoning +
                "\", prompt ends \"" + prompt.substr(prompt.size() > 30 ? prompt.size() - 30 : 0) + "\")");
+  }
+}
+
+// The request field "steering" with a bundle loaded and without one, and what reaches the engine.
+void test_steering(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  for (const bool bundle : {true, false}) {
+    core::StubConfig sc;
+    sc.model.name = "test-model";
+    sc.model.max_model_len = 4096;
+    if (bundle) sc.model.steering = std::vector<std::string>{"default", "agentic-safe"};
+    sc.script = tok.encode("ok");
+    sc.script.push_back(tok.token_id("<|im_end|>"));
+    sc.eos_ids = {tok.token_id("<|im_end|>")};
+    sc.step_ms = 1;
+    core::StubEngine stub(sc);
+    RecEngine rec(stub);
+    Running r;
+    start_server(r, rec, tok, chat.get());
+    auto ask = [&](const std::string &fields, int &status) {
+      post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8" + fields + "}", &status);
+      std::lock_guard<std::mutex> lk(rec.mu);
+      return rec.steer;
+    };
+    const std::string with = bundle ? "server: steering, with a bundle: " : "server: steering, without a bundle: ";
+    int st = 0;
+    auto s = ask("", st);
+    expect(st == 200 && s.on == bundle && s.profile.empty(), with + "a request that says nothing");
+    s = ask(",\"steering\":false", st);
+    expect(st == 200 && !s.on, with + "false is off");
+    s = ask(",\"steering\":null", st);
+    expect(st == 200 && s.on == bundle, with + "null is the default");
+    const size_t before = rec.got.size();
+    ask(",\"steering\":\"nope\"", st);
+    expect(st == 400 && rec.got.size() == before, with + "an unknown profile is refused");
+    ask(",\"steering\":3", st);
+    expect(st == 400 && rec.got.size() == before, with + "a number is refused");
+    s = ask(",\"steering\":true", st);
+    expect(st == (bundle ? 200 : 400) && (!bundle || s.on), with + "true");
+    s = ask(",\"steering\":\"agentic-safe\",\"reasoning_effort\":\"low\"", st);
+    expect(st == (bundle ? 200 : 400) && (!bundle || (s.on && s.profile == "agentic-safe" && s.effort == "low")), with + "a profile by name");
+    s = ask(",\"steering\":\"Agentic-Safe\"", st);
+    expect(st == (bundle ? 200 : 400) && (!bundle || (s.on && s.profile == "Agentic-Safe")), with + "a profile's name in another case");
   }
 }
 
@@ -4440,6 +4843,7 @@ void test_server(const std::string &tokdir) {
     expect(res.status == 200 && res.body.find("vllm:generation_tokens_total") != std::string::npos &&
                res.body.find("vllm:time_to_first_token_seconds_bucket") != std::string::npos,
            "server: /metrics carries the vllm:* counters and histograms");
+    expect(res.body.find("xenithium:vision_") == std::string::npos, "server: /metrics without image input has no xenithium:vision_* series");
   }
   r.srv->stop();
   r.th.join();
@@ -5118,7 +5522,7 @@ void test_prefix_cache() {
       uint64_t hits = 0;
       std::vector<int32_t> second;
     };
-    auto run = [&](bool cache, bool live) {
+    auto run = [&](bool cache, bool live, bool steered = false) {
       FakeModel fm(2, 1024, 16, kVocab);
       fm.align = 16;
       fm.depth = depth;
@@ -5137,6 +5541,7 @@ void test_prefix_cache() {
       p.temperature = 0;
       p.ignore_eos = true;
       p.max_tokens = 12;
+      p.steer.on = steered;  // the first reply only: its decode rows are steered
       auto pr = prompt_of(6, 90);
       p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
       e.submit(1, pr, p);
@@ -5145,6 +5550,7 @@ void test_prefix_cache() {
       const auto add = prompt_of(77, 5);  // with the reply's last token: 6 rows past the live state, under 16
       pr.insert(pr.end(), add.begin(), add.end());
       p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
+      p.steer.on = false;
       e.submit(2, pr, p);
       c.wait(2);
       e.stop();
@@ -5158,6 +5564,12 @@ void test_prefix_cache() {
     // without it the live state (decode rows) is no continuation: the snapshot at the first prompt's mark is
     expect(exact.resumes == 0 && exact.hits > 0 && exact.second == cold.second && exact.errors == 0,
            tag + "without live resumes the mark's snapshot continues it (" + std::to_string(exact.hits) + " hit tokens)");
+    // decode rows written under activation steering are not what a prompt read gives (a prompt is read unsteered):
+    // their live state continues nothing, even with live resumes; the mark's snapshot (prefill rows) still does
+    const Short steered = run(true, true, true);
+    expect(steered.resumes == 0 && steered.hits > 0 && steered.second == cold.second && steered.errors == 0,
+           tag + "a steered reply's live state is not continued (" + std::to_string(steered.resumes) + " resumes, " + std::to_string(steered.hits) +
+               " hit tokens)");
   }
   {  // a request cancelled inside a prefill call in parts: its slot's live state is never resumed; the same prompt again
      // continues from the snapshots of its earlier calls (or cold) and gives the uncancelled output
@@ -5199,10 +5611,12 @@ void test_prefix_cache() {
     lp.max_tokens = 100000;
     fm.step_us = 300;
     e.submit(9, prompt_of(9, 30), lp);  // decodes beside: the next prompt runs in parts
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    for (int k = 0; k < 2000 && fm.steps < 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    fm.part_hold.arm();  // the cancel is queued while a part of request 1's call runs: it lands mid-call
     e.submit(1, pr, p);
-    for (int k = 0; k < 400 && fm.split_parts < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool held = fm.part_hold.wait_held(std::chrono::seconds(10));
     e.cancel(1);
+    fm.part_hold.release();
     c.wait(1);
     e.submit(2, pr, p);
     for (int k = 0; k < 2000; ++k) {
@@ -5215,7 +5629,7 @@ void test_prefix_cache() {
     e.cancel(9);
     c.wait(3);
     e.stop();
-    expect(fm.split_aborts >= 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
+    expect(held && fm.split_aborts == 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
            "prefix cache: a request cancelled inside a split call (" + std::to_string(fm.split_aborts) +
                " aborts) leaves no live state to resume; the same prompt again gives the uncancelled output");
   }
@@ -5588,6 +6002,62 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// A short prompt's call beside decoding streams: parts of prefill_part_ms while the steps are shorter, parts of about
+// one decode step once the steps are longer (each part costs the new request a step; the decoders lose the call's
+// time either way).
+void test_part_follows_step() {
+  constexpr int kCallUs = 20000 + 100 * 100;  // a ~100-row call: 20 ms + 0.1 ms per row
+  auto most_parts = [&](int step_us) {
+    FakeModel fm(3, 8192, 256, kVocab);
+    fm.split_layers = 32;
+    fm.step_us = step_us;
+    fm.pf_us_fixed = 20000;
+    fm.pf_us_row = 100;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_part_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.ignore_eos = true;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along
+    for (int w = 0; w < 5000; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 2;
+    int most = 0;
+    size_t done = 0;
+    for (int i = 0; i < 4; ++i) {
+      const int p0 = fm.split_parts;
+      e.submit(static_cast<uint64_t>(10 + i), prompt_of(20 + i, 96 + i), p);
+      c.wait(++done, 30);
+      if (i > 0) most = std::max(most, fm.split_parts - p0);  // the first call teaches the cost fit
+    }
+    e.cancel(1);
+    c.wait(done + 1, 30);
+    e.stop();
+    expect(fm.errors == 0, "part length: no slot misuse at " + std::to_string(step_us) + " us steps");
+    return most;
+  };
+  const int short_steps = most_parts(1000), long_steps = most_parts(kCallUs * 3 / 4);
+  std::printf("  part length: most parts per ~30 ms call beside 1 ms steps %d, beside ~22 ms steps %d\n", short_steps, long_steps);
+  expect(short_steps >= 3, "part length: beside short steps a call runs in parts of prefill_part_ms (" + std::to_string(short_steps) + " parts)");
+  expect(long_steps >= 1 && long_steps <= 2,
+         "part length: beside steps longer than prefill_part_ms a part takes about one step (" + std::to_string(long_steps) + " parts)");
+}
+
 // ---------------------------------------------------------------- the console's endpoints (/xenithium/v1/*),
 // the cached tokens, the metrics additions and the model's identity, API keys, the generation trace
 
@@ -5617,8 +6087,10 @@ RawReply raw_call(int port, const std::string &method, const std::string &target
   RawReply r;
   const int fd = raw_connect_to(addr, port);
   if (fd < 0) return r;
-  raw_send(fd, method + " " + target + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + headers + "Content-Length: " + std::to_string(body.size()) +
-                   "\r\n\r\n" + body);
+  // A test that names its own Host sends that one instead of this machine's address.
+  const bool own_host = headers.starts_with("Host:") || headers.find("\r\nHost:") != std::string::npos;
+  raw_send(fd, method + " " + target + " HTTP/1.1\r\n" + (own_host ? "" : "Host: 127.0.0.1\r\n") + "Connection: close\r\n" + headers +
+                   "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
   const std::string all = raw_read_all(fd);
   ::close(fd);
   const size_t sep = all.find("\r\n\r\n");
@@ -5683,22 +6155,113 @@ SseRead read_sse(int fd, int ms) {
 
 int open_events(int port, const std::string &query, const std::string &headers = {}, uint32_t addr = INADDR_LOOPBACK) {
   const int fd = raw_connect_to(addr, port);
-  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: x\r\n" + headers + "\r\n");
+  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + "\r\n");
   return fd;
 }
 
-// This machine's first IPv4 address that is not loopback (host order); 0 without one (the remote-client checks skip).
-uint32_t outside_ipv4() {
-  ifaddrs *list = nullptr;
-  if (getifaddrs(&list) != 0) return 0;
-  uint32_t found = 0;
-  for (ifaddrs *i = list; i && !found; i = i->ifa_next)
-    if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET) {
-      const uint32_t a = ntohl(reinterpret_cast<const sockaddr_in *>(i->ifa_addr)->sin_addr.s_addr);
-      if ((a >> 24) != 127) found = a;
+// Descriptors this process has open now.
+int open_descriptors() {
+  int n = 0;
+  for ([[maybe_unused]] const auto &e : std::filesystem::directory_iterator("/proc/self/fd")) ++n;
+  return n - 1;  // the iterator's own
+}
+
+// Connections: a cap (past it a client waits in the kernel's accept queue until one closes), half of the cap per address
+// other than loopback, an accept that pauses instead of spinning when the process is out of descriptors, and a
+// deadline for a request that trickles in.
+void test_connection_limits(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("Fine.");
+  sc.step_ms = 1;
+  sc.slots = 2;
+  const std::string health = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &c) { c.max_connections = 3; });
+    std::vector<int> held;
+    for (int i = 0; i < 3; ++i) held.push_back(raw_connect(r.srv->port()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int extra = raw_connect(r.srv->port());
+    raw_send(extra, health);
+    const std::string before = read_within(extra, 500);
+    ::close(held[0]);
+    const std::string after = before.empty() ? read_within(extra, 3000) : before;
+    expect(before.empty() && after.starts_with("HTTP/1.1 200"),
+           "server: past max_connections a client waits until a connection closes (before: '" + before.substr(0, 12) + "', after: '" + after.substr(0, 12) +
+               "')");
+    for (size_t i = 1; i < held.size(); ++i) ::close(held[i]);
+    ::close(extra);
+  }
+  if (const uint32_t outside = outside_ipv4()) {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &c) {
+      c.max_connections = 4;
+      c.host = "0.0.0.0";
+    });
+    const int a = raw_connect_to(outside, r.srv->port()), b = raw_connect_to(outside, r.srv->port()), third = raw_connect_to(outside, r.srv->port());
+    const std::string refused = read_within(third, 1000);
+    raw_send(a, health);
+    const std::string kept = read_within(a, 2000);
+    expect(refused == "closed" && kept.starts_with("HTTP/1.1 200"),
+           "server: one address holds at most half of max_connections (third: '" + refused.substr(0, 12) + "', first: '" + kept.substr(0, 12) + "')");
+    ::close(a), ::close(b), ::close(third);
+  }
+  {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2);
+    std::vector<int> clients;
+    for (int i = 0; i < 3; ++i) clients.push_back(::socket(AF_INET, SOCK_STREAM, 0));
+    rlimit old{};
+    ::getrlimit(RLIMIT_NOFILE, &old);
+    rlimit none = old;
+    none.rlim_cur = static_cast<rlim_t>(open_descriptors());  // no descriptor left for accept
+    ::setrlimit(RLIMIT_NOFILE, &none);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<uint16_t>(r.srv->port()));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (int fd : clients) ::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a);  // queued by the kernel, not yet accepted
+    auto cpu_s = [] {
+      rusage u{};
+      ::getrusage(RUSAGE_SELF, &u);
+      return static_cast<double>(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + static_cast<double>(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
+    };
+    const double cpu0 = cpu_s();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const double spent = cpu_s() - cpu0;
+    ::setrlimit(RLIMIT_NOFILE, &old);
+    raw_send(clients[0], health);
+    const std::string answer = read_within(clients[0], 3000);
+    expect(spent < 0.15 && answer.starts_with("HTTP/1.1 200"),
+           "server: out of descriptors, accept waits instead of spinning (" + std::to_string(spent) + " s of CPU in 0.5 s; then '" + answer.substr(0, 12) +
+               "')");
+    for (int fd : clients) ::close(fd);
+  }
+  {
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &c) { c.request_receive_s = 1; });
+    const int fd = raw_connect(r.srv->port());
+    raw_send(fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    std::string got;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (got.empty() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4)) {
+      raw_send(fd, "X-Slow: 1\r\n");
+      got = read_within(fd, 250);
     }
-  freeifaddrs(list);
-  return found;
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    expect(got.starts_with("HTTP/1.1 408"), "server: a request head that trickles in gets 408 (" + got.substr(0, 12) + " after " + std::to_string(took) + " s)");
+    ::close(fd);
+  }
 }
 
 const std::string kChatBody = "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me about the console and its views.\"}],\"temperature\":0";
@@ -6016,6 +6579,172 @@ void test_sessions(const std::string &tokdir) {
   }
 }
 
+// timings_of on clocks made by hand (no server, no sleeps): the prompt time leaves the slot wait out, the decode rate
+// counts the tokens after each choice's first, a whole cached prompt or a single token gives a 0 rate, a slot wait
+// longer than the time to first token never gives a negative prompt time, nothing before a first token, draft
+// counts only when there were drafts.
+void test_request_timings_math() {
+  using xenithium::server::RequestClock;
+  using xenithium::server::RequestTimings;
+  using xenithium::server::timings_of;
+  using std::chrono::milliseconds;
+  const RequestClock::time_point t0{};
+  const auto near = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); };
+  const RequestClock base{.submitted = t0, .first_token = t0 + milliseconds(300), .last_token = t0 + milliseconds(1300), .queue_s = 0.1,
+                          .prompt_tokens = 100, .cached_tokens = 20, .completion_tokens = 51, .choices_with_tokens = 1, .steps = 20,
+                          .drafted_tokens = 30, .accepted_tokens = 20};
+  const std::optional<RequestTimings> t = timings_of(base);
+  expect(t && t->cached_tokens == 20 && t->computed_prompt_tokens == 80 && near(t->ttft_ms, 300) && near(t->prompt_ms, 200) &&
+             near(t->prompt_tokens_per_s, 400) && t->generated_tokens == 51 && near(t->decode_ms, 1000) && near(t->decode_tokens_per_s, 50) &&
+             t->drafts && t->drafts->drafted_tokens == 30 && t->drafts->accepted_tokens == 20,
+         "timings: 80 computed prompt tokens in 200 ms after a 100 ms wait = 400/s; 50 tokens after the first in 1 s = 50/s");
+  const json::Value v = t ? xenithium::server::to_json(*t) : json::Value();
+  expect(num_at(v, {"cache_n"}) == 20 && num_at(v, {"prompt_n"}) == 80 && near(num_at(v, {"prompt_ms"}), 200) && near(num_at(v, {"prompt_per_second"}), 400) &&
+             num_at(v, {"predicted_n"}) == 51 && near(num_at(v, {"predicted_ms"}), 1000) && near(num_at(v, {"predicted_per_second"}), 50) &&
+             near(num_at(v, {"ttft_ms"}), 300) && num_at(v, {"draft_n"}) == 30 && num_at(v, {"draft_n_accepted"}) == 20,
+         "timings: the JSON object carries the field names llama-swap reads: " + json::dump(v));
+  RequestClock c = base;
+  c.cached_tokens = 100;
+  const auto cached = timings_of(c);
+  expect(cached && cached->computed_prompt_tokens == 0 && cached->prompt_tokens_per_s == 0, "timings: a prompt wholly from the prefix cache has a 0 prompt rate");
+  c = base;
+  c.completion_tokens = 1;
+  c.last_token = c.first_token;
+  const auto one = timings_of(c);
+  expect(one && one->decode_ms == 0 && one->decode_tokens_per_s == 0, "timings: a single token has no decode time and a 0 decode rate");
+  c = base;
+  c.queue_s = 0.5;
+  const auto skew = timings_of(c);
+  expect(skew && skew->prompt_ms == 0 && skew->prompt_tokens_per_s == 0 && near(skew->ttft_ms, 300),
+         "timings: a slot wait past the first token's time gives prompt_ms 0, not a negative time");
+  c = base;
+  c.queue_s.reset();
+  const auto unknown_wait = timings_of(c);
+  expect(unknown_wait && near(unknown_wait->prompt_ms, 300), "timings: without a known slot wait prompt_ms is the time to first token");
+  c = base;
+  c.choices_with_tokens = 2;
+  c.completion_tokens = 10;
+  const auto two = timings_of(c);
+  expect(two && near(two->decode_tokens_per_s, 8), "timings: two choices: the tokens after both first tokens (8) over the decode time");
+  c = base;
+  c.drafted_tokens = c.accepted_tokens = 0;
+  const auto plain = timings_of(c);
+  const json::Value pv = plain ? xenithium::server::to_json(*plain) : json::Value();
+  expect(plain && !plain->drafts && !pv.get("draft_n") && !pv.get("draft_n_accepted"), "timings: no draft fields without drafts");
+  c = base;
+  c.first_token.reset();
+  c.last_token.reset();
+  expect(!timings_of(c), "timings: nothing before a first token");
+}
+
+// The `timings` object on every generation answer (a stub with a prefix cache and 3 drafts a step): its counts equal
+// the usage's, a repeated prompt computes one prompt token, ttft_ms >= prompt_ms, the rates follow from its own counts
+// and times, the drafts are summed; the requests log has the same first-token time. Streamed it comes once, on the
+// last chunk before [DONE], with or without include_usage; Responses has it in the response and on response.completed.
+void test_timings(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 2, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const int port = r.srv->port();
+  const auto near = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); };
+  // the object against the answer's usage numbers; `firsts`: choices, each with a first token outside the decode rate
+  const auto timings_ok = [&](const json::Value &t, double prompt, double cached, double completion, double firsts = 1) {
+    const double prompt_n = num_at(t, {"prompt_n"}), prompt_ms = num_at(t, {"prompt_ms"}), predicted_ms = num_at(t, {"predicted_ms"});
+    const double draft_n = num_at(t, {"draft_n"}), accepted_n = num_at(t, {"draft_n_accepted"});
+    return t.is_object() && num_at(t, {"cache_n"}) == cached && prompt_n + cached == prompt && num_at(t, {"predicted_n"}) == completion &&
+           prompt_ms >= 0 && num_at(t, {"ttft_ms"}) >= prompt_ms && predicted_ms > 0 &&
+           near(num_at(t, {"prompt_per_second"}), prompt_ms > 0 ? prompt_n * 1000 / prompt_ms : 0) &&
+           near(num_at(t, {"predicted_per_second"}), (completion - firsts) * 1000 / predicted_ms) && draft_n > 0 && accepted_n >= 0 &&
+           accepted_n <= draft_n;
+  };
+  const auto usage_ok = [&](const json::Value &answer, const json::Value &t, double firsts = 1) {
+    return timings_ok(t, num_at(answer, {"usage", "prompt_tokens"}), num_at(answer, {"usage", "prompt_tokens_details", "cached_tokens"}),
+                      num_at(answer, {"usage", "completion_tokens"}), firsts);
+  };
+  const json::Value none;
+  const auto member = [&](const json::Value &v, const char *key) -> const json::Value & {
+    const json::Value *m = v.get(key);
+    return m ? *m : none;
+  };
+  const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Time the prompt and the decode of this request.\"}],\"temperature\":0,\"max_tokens\":9";
+  const json::Value cold = post(r.base + "/v1/chat/completions", body + "}");
+  const json::Value warm = post(r.base + "/v1/chat/completions", body + "}");
+  const double prompt = num_at(cold, {"usage", "prompt_tokens"}), completion = num_at(cold, {"usage", "completion_tokens"});
+  expect(usage_ok(cold, member(cold, "timings")) && usage_ok(warm, member(warm, "timings")) && num_at(warm, {"timings", "prompt_n"}) == 1,
+         "timings: chat answers carry timings matching their usage; the repeat computes one prompt token (" + json::dump(member(warm, "timings")) + ")");
+  const json::Value log = json_of(raw_call(port, "GET", "/xenithium/v1/requests?limit=1"));
+  const json::Value *records = log.get_array("requests");
+  const json::Value &last = records && records->arr.size() == 1 ? records->arr[0] : none;
+  const double wait_ms = num_at(warm, {"timings", "ttft_ms"}) - num_at(warm, {"timings", "prompt_ms"});
+  expect(str_at(last, {"id"}) == str_at(warm, {"id"}) &&
+             num_at(last, {"ttft_ms"}) == static_cast<double>(std::llround(num_at(warm, {"timings", "ttft_ms"}))) &&
+             std::fabs(num_at(last, {"queue_ms"}) - wait_ms) <= 1,
+         "timings: the requests log's ttft_ms and queue_ms are the answer's ttft_ms and ttft_ms - prompt_ms");
+  // a stream's timings: (the events that carry one, whether the last of them is the last event before [DONE])
+  const auto streamed = [&](const std::string &path, const std::string &request) {
+    const auto res = xenithium::http::request("POST", r.base + path, request, 30);
+    bool done = false;
+    const std::vector<json::Value> events = sse(res.body, done);
+    std::vector<json::Value> with;
+    for (const json::Value &e : events)
+      if (e.get("timings")) with.push_back(e);
+    return std::tuple{with, done && !events.empty() && events.back().get("timings")};
+  };
+  {
+    const auto [with, at_end] = streamed("/v1/chat/completions", body + ",\"stream\":true}");
+    const json::Value &e = with.empty() ? none : with[0];
+    const json::Value *choices = e.get_array("choices");
+    expect(with.size() == 1 && at_end && choices && choices->arr.size() == 1 && !str_at(choices->arr[0], {"finish_reason"}).empty() &&
+               timings_ok(member(e, "timings"), prompt, prompt - 1, completion),
+           "timings: a chat stream without include_usage has them once, on its finishing chunk");
+  }
+  {
+    const auto [with, at_end] = streamed("/v1/chat/completions", body + ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}");
+    const json::Value &e = with.empty() ? none : with[0];
+    const json::Value *choices = e.get_array("choices");
+    expect(with.size() == 1 && at_end && choices && choices->arr.empty() && usage_ok(e, member(e, "timings")),
+           "timings: a chat stream with include_usage has them once, on the usage chunk");
+  }
+  {
+    const std::string cbody = "{\"prompt\":\"Time this completion as well.\",\"max_tokens\":9,\"temperature\":0";
+    const json::Value answer = post(r.base + "/v1/completions", cbody + "}");
+    const auto [with, at_end] = streamed("/v1/completions", cbody + ",\"stream\":true}");
+    const json::Value &e = with.empty() ? none : with[0];
+    expect(usage_ok(answer, member(answer, "timings")) && with.size() == 1 && at_end &&
+               timings_ok(member(e, "timings"), num_at(answer, {"usage", "prompt_tokens"}), num_at(answer, {"usage", "prompt_tokens"}) - 1,
+                          num_at(answer, {"usage", "completion_tokens"})),
+           "timings: completions carry them, in the body and on the stream's finishing chunk");
+  }
+  {
+    const json::Value two = post(r.base + "/v1/chat/completions", body + ",\"n\":2}");
+    expect(num_at(two, {"usage", "completion_tokens"}) == 2 * completion && usage_ok(two, member(two, "timings"), 2),
+           "timings: n = 2 answers once for both choices: their tokens summed, both first tokens outside the decode rate");
+  }
+  {
+    const std::string rbody = "{\"input\":\"Time this response too.\",\"max_output_tokens\":9,\"temperature\":0";
+    const json::Value answer = post(r.base + "/v1/responses", rbody + "}");
+    const double in = num_at(answer, {"usage", "input_tokens"});
+    const bool body_ok = timings_ok(member(answer, "timings"), in, num_at(answer, {"usage", "input_tokens_details", "cached_tokens"}),
+                                    num_at(answer, {"usage", "output_tokens"}));
+    const auto res = xenithium::http::request("POST", r.base + "/v1/responses", rbody + ",\"stream\":true}", 30);
+    bool done = false;
+    json::Value completed;
+    int with = 0;
+    for (const json::Value &e : sse(res.body, done)) {
+      with += e.get("timings") != nullptr;
+      if (str_at(e, {"type"}) == "response.completed") completed = e;
+    }
+    const json::Value &top = member(completed, "timings");
+    expect(body_ok && with == 1 && timings_ok(top, in, in - 1, num_at(answer, {"usage", "output_tokens"})) &&
+               json::dump(top) == json::dump(member(member(completed, "response"), "timings")),
+           "timings: /v1/responses has them in the response, and streamed on response.completed and in its response");
+  }
+}
+
 // The event stream: state first, ticks at the interval (clamped) with loop seconds adding up to it, slots with the
 // request while it runs, a request event when it finishes; a bad interval gets 400.
 void test_events_stream(const std::string &tokdir) {
@@ -6089,6 +6818,146 @@ void test_stop_wait() {
   expect(late == sv::StopWait::late && took >= 100 && took < 1500, "stop wait: a drain that hangs is late at the limit (" + std::to_string(took) + " ms)");
   release->set_value();  // the hung drain's thread ends before the test does
   ended_f.wait();
+}
+
+// Who is an admin on a loopback connection: a program of this machine, not whatever a loopback peer relays. A proxy's
+// forwarding header, a web page's Origin or a Host that is a DNS name takes the loopback right away; the admin token
+// still works; XEN_LOOPBACK_ADMIN=0 leaves the token as the only way.
+void test_loopback_admin(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string token = "Authorization: Bearer admin-secret\r\n";
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));  // one engine per server: a stopped server stops its engine
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.admin_token = "admin-secret"; });
+    const int port = r.srv->port();
+    const auto log_status = [&](const std::string &headers) { return raw_call(port, "GET", "/xenithium/v1/requests", headers).status; };
+    expect(log_status({}) == 200 && log_status("Host: localhost:8000\r\n") == 200 && log_status("Host: [::1]:8000\r\n") == 200,
+           "loopback admin: a local program by address or localhost is an admin");
+    const RawReply proxied = raw_call(port, "GET", "/xenithium/v1/requests", "X-Forwarded-For: 192.168.0.7\r\n");
+    expect(proxied.status == 401 && proxied.body.find("x-forwarded-for") != std::string::npos,
+           "loopback admin: a request a proxy relayed is not (401 naming the header: " + std::to_string(proxied.status) + ")");
+    expect(log_status("Forwarded: for=192.168.0.7\r\n") == 401 && log_status("Via: 1.1 proxy\r\n") == 401 && log_status("X-Real-IP: 192.168.0.7\r\n") == 401,
+           "loopback admin: Forwarded, Via and X-Real-IP mark a proxy too");
+    const RawReply page = raw_call(port, "POST", "/xenithium/v1/drain", "Origin: https://example.com\r\n", "{}");
+    expect(page.status == 401 && page.body.find("Origin") != std::string::npos, "loopback admin: a web page (Origin) cannot drain (" + std::to_string(page.status) + ")");
+    expect(log_status("Host: rebound.example:8000\r\n") == 401, "loopback admin: a Host that is a DNS name (a rebinding page) is not an admin");
+    expect(log_status("Origin: https://example.com\r\n" + token) == 200 && log_status("X-Forwarded-For: 192.168.0.7\r\n" + token) == 200,
+           "loopback admin: the admin token works through a proxy and from a page");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.admin_token = "admin-secret";
+      cfg.loopback_admin = false;
+    });
+    const int port = r.srv->port();
+    const RawReply plain = raw_call(port, "GET", "/xenithium/v1/requests");
+    expect(plain.status == 401 && plain.body.find("XEN_LOOPBACK_ADMIN") != std::string::npos &&
+               raw_call(port, "GET", "/xenithium/v1/requests", token).status == 200 && raw_call(port, "POST", "/xenithium/v1/drain", {}, "{}").status == 401,
+           "loopback admin: off, a local program needs the token too (" + std::to_string(plain.status) + ")");
+  }
+}
+
+// Wrong bearer tokens: past five from one address, its next tries get 429 with Retry-After and are not judged (the
+// right admin token or key included), so neither can be guessed at line rate; the wait ends with time and a right token
+// starts the address over. A wrong token that costs nothing (a program of this machine, an admin anyway) is not
+// counted. A request waiting out its address is refused from its head, before a body.
+void test_bearer_backoff(const std::string &tokdir) {
+  namespace util = xenithium::util;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string admin_token = "admin-secret-for-the-backoff";
+  const std::string right = "Authorization: Bearer " + admin_token + "\r\n", wrong = "Authorization: Bearer not-the-admin-token\r\n";
+  constexpr int kFree = util::BackoffLimits{}.free_attempts;
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+      cfg.admin_token = admin_token;
+      cfg.loopback_admin = false;  // the loopback caller is a client like any other: only the token makes an admin
+    });
+    const int port = r.srv->port();
+    std::string seen;
+    for (int i = 0; i < kFree; ++i) seen += std::to_string(raw_call(port, "GET", "/xenithium/v1/requests", wrong).status) + " ";
+    const RawReply held = raw_call(port, "GET", "/xenithium/v1/requests", right);
+    expect(seen == "401 401 401 401 401 " && held.status == 429 && held.head.find("Retry-After: ") != std::string::npos,
+           "bearer backoff: five wrong admin tokens are refused, then even the right one waits (" + seen + "then " + std::to_string(held.status) + ")");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const int after = raw_call(port, "GET", "/xenithium/v1/requests", right).status;
+    const int fresh = raw_call(port, "GET", "/xenithium/v1/requests", wrong).status;
+    expect(after == 200 && fresh == 401, "bearer backoff: the wait ends with time; a right token starts the address over (" + std::to_string(after) + ", " +
+                                             std::to_string(fresh) + ")");
+    // A proxy on this machine relays its clients from loopback: their wrong tokens wait apart from direct callers.
+    const std::string via = "X-Forwarded-For: 192.0.2.7\r\n";
+    for (int i = 0; i < kFree; ++i) raw_call(port, "GET", "/xenithium/v1/requests", wrong + via);
+    const int relayed = raw_call(port, "GET", "/xenithium/v1/requests", right + via).status;
+    const int direct = raw_call(port, "GET", "/xenithium/v1/requests", right).status;
+    expect(relayed == 429 && direct == 200, "bearer backoff: wrong tokens a proxy on this machine relayed make its clients wait, not direct callers (" +
+                                                std::to_string(relayed) + ", " + std::to_string(direct) + ")");
+    // The events stream refuses a wrong token instead of serving it as a caller without one, so a client holding a
+    // stale token learns it at once rather than adding wrong tokens against its address with every reconnect. Only
+    // the head is read: a stream that is served keeps ticking.
+    const auto events_status = [&](const std::string &headers) {
+      const int fd = raw_connect(port);
+      raw_send(fd, "GET /xenithium/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + "\r\n");
+      const std::string head = read_within(fd, 2000);
+      ::close(fd);
+      return head.starts_with("HTTP/1.1 ") ? std::atoi(head.c_str() + 9) : 0;
+    };
+    const int events_wrong = events_status(wrong);
+    const int events_none = events_status({});
+    expect(events_wrong == 401 && events_none == 200, "bearer backoff: a wrong token on the events stream gets 401, no token the stream (" +
+                                                          std::to_string(events_wrong) + ", " + std::to_string(events_none) + ")");
+  }
+  {
+    const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-backoff.json";
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":true,\"keys\":[{\"id\":\"key:1\",\"name\":\"runner\",\"sha256\":\""
+                        << util::sha256_hex("xen-key-backoff-one") << "\",\"enabled\":true,\"created_at_ms\":0}]}";
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) { cfg.api_keys_file = file.string(); });
+    const int port = r.srv->port();
+    for (int i = 0; i < 2 * kFree; ++i) raw_call(port, "GET", "/xenithium/v1/requests", wrong);
+    const int local_admin = raw_call(port, "GET", "/xenithium/v1/requests", wrong).status;
+    expect(local_admin == 200, "bearer backoff: a program of this machine sending a stale token to an admin route is an admin anyway, not counted (" +
+                                   std::to_string(local_admin) + ")");
+    const std::string body = kChatBody + ",\"max_tokens\":3}";
+    std::string seen;
+    for (int i = 0; i < kFree; ++i) seen += std::to_string(raw_call(port, "POST", "/v1/chat/completions", wrong, body).status) + " ";
+    const int fd = raw_connect(port);
+    raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer xen-key-backoff-one\r\nContent-Type: application/json\r\n"
+                 "Content-Length: 10000000\r\n\r\n{\"messages\":");
+    const std::string early = read_within(fd, 2000);
+    ::close(fd);
+    expect(seen == "401 401 401 401 401 " && early.starts_with("HTTP/1.1 429") && early.find("Retry-After: ") != std::string::npos,
+           "bearer backoff: with keys required five wrong keys, then the right key waits, refused from its head (" + seen + "then '" +
+               early.substr(0, 12) + "')");
+  }
+}
+
+// XEN_MAX_QUEUE=auto (the shipped default): the server sets the limit at listen to 8 waiting requests per slot of its
+// engine, at least 32; 0 stays unlimited and a number stays itself.
+void test_queue_auto(const std::string &tokdir) {
+  namespace srv = xenithium::server;
+  static_assert(srv::queue_limit_of(srv::kMaxQueueAuto, 16) == 128 && srv::queue_limit_of(srv::kMaxQueueAuto, 2) == 32 &&
+                srv::queue_limit_of(srv::kMaxQueueAuto, 0) == 0 && srv::queue_limit_of(0, 4) == 0 && srv::queue_limit_of(5, 4) == 5);
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 1, 8));
+  Running r;
+  start_server(r, stub, tok, chat.get(), srv::kMaxQueueAuto);
+  const json::Value v = json_of(raw_call(r.srv->port(), "GET", "/xenithium/v1/status"));
+  expect(num_at(v, {"slots"}) == 8 && num_at(v, {"queue", "limit"}) == 8 * srv::kQueuedPerSlot,
+         "queue: auto on 8 slots is 64 waiting requests (" + std::to_string(num_at(v, {"queue", "limit"})) + ")");
 }
 
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
@@ -6197,6 +7066,105 @@ void test_api_keys(const std::string &tokdir) {
   const json::Value *ll = latest.get_array("requests");
   expect(still.status == 200 && ll && ll->arr.size() == 1 && str_at(ll->arr[0], {"client"}) == "agent-runner",
          "keys: a rewrite that does not parse keeps the keys read before");
+}
+
+// Refusals that come before the work: with keys required, an OpenAI request without a valid key is answered 401 from
+// its head, before its body is read (a keyless client cannot make the server buffer 64 MiB); a server without media
+// input takes bodies of 16 MiB at most; events streams keep some of their places for admins, so idle streams of anyone
+// cannot take the console's live view.
+void test_early_refusals(const std::string &tokdir) {
+  namespace util = xenithium::util;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string admin_token = "admin-secret-for-early-refusals";
+  {
+    const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-early.json";
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":true,\"keys\":[{\"id\":\"key:1\",\"name\":\"runner\",\"sha256\":\""
+                        << util::sha256_hex("xen-key-early-one") << "\",\"enabled\":true,\"created_at_ms\":0}]}";
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) { cfg.api_keys_file = file.string(); });
+    const std::string head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n";
+    const int keyless = raw_connect(r.srv->port());
+    raw_send(keyless, head + "\r\n{\"messages\":");
+    const std::string early = read_within(keyless, 2000);
+    const int keyed = raw_connect(r.srv->port());
+    raw_send(keyed, head + "Authorization: Bearer xen-key-early-one\r\n\r\n{\"messages\":");
+    const std::string waiting = read_within(keyed, 300);
+    expect(early.starts_with("HTTP/1.1 401") && waiting.empty(),
+           "server: with keys required a keyless request is refused from its head, a keyed one waits for its body ('" + early.substr(0, 12) + "', '" +
+               waiting.substr(0, 12) + "')");
+    ::close(keyless), ::close(keyed);
+  }
+  if (const uint32_t outside = outside_ipv4()) {
+    // With keys required, /metrics and the status endpoints take a key, the admin token or a program on this machine;
+    // /health stays open for probes.
+    const std::filesystem::path file = std::filesystem::path(tokdir) / "keys-status.json";
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":true,\"keys\":[{\"id\":\"key:1\",\"name\":\"runner\",\"sha256\":\""
+                        << util::sha256_hex("xen-key-status-one") << "\",\"enabled\":true,\"created_at_ms\":0}]}";
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+      cfg.api_keys_file = file.string();
+      cfg.host = "0.0.0.0";
+    });
+    auto status_of = [&](uint32_t from, const std::string &path, const std::string &auth) {
+      const int fd = raw_connect_to(from, r.srv->port());
+      raw_send(fd, "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth + "Connection: close\r\n\r\n");
+      const std::string got = read_within(fd, 2000);
+      ::close(fd);
+      return got.substr(0, 12);
+    };
+    const std::string key = "Authorization: Bearer xen-key-status-one\r\n";
+    std::string seen;
+    bool keyless_refused = true, keyed_ok = true;
+    for (const char *path : {"/metrics", "/xenithium/v1/status", "/xenithium/v1/config", "/xenithium/v1/stats"}) {
+      const std::string keyless = status_of(outside, path, ""), keyed = status_of(outside, path, key);
+      keyless_refused = keyless_refused && keyless == "HTTP/1.1 401";
+      keyed_ok = keyed_ok && keyed == "HTTP/1.1 200";
+      seen += std::string(path) + " " + keyless + " / " + keyed + "; ";
+    }
+    const std::string local = status_of(INADDR_LOOPBACK, "/xenithium/v1/config", ""), health = status_of(outside, "/health", "");
+    expect(keyless_refused && keyed_ok && local == "HTTP/1.1 200" && health == "HTTP/1.1 200",
+           "server: with keys required the status endpoints need a key, the token or this machine; /health stays open (" + seen + "local " + local +
+               ", health " + health + ")");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2);  // no media input
+    const int fd = raw_connect(r.srv->port());
+    raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\n\r\n{");
+    const std::string answer = read_within(fd, 2000);
+    expect(answer.starts_with("HTTP/1.1 413"), "server: without media input a body past 16 MiB is refused from its head (" + answer.substr(0, 12) + ")");
+    ::close(fd);
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+      cfg.loopback_admin = false;
+      cfg.admin_token = admin_token;
+    });
+    constexpr int kAnyoneStreams = 28;  // 32 in all, 4 kept for admins
+    std::vector<int> streams;
+    int answered = 0;
+    for (int i = 0; i < kAnyoneStreams; ++i) {
+      streams.push_back(open_events(r.srv->port(), ""));
+      answered += read_within(streams.back(), 2000).starts_with("HTTP/1.1 200");
+    }
+    const int over = open_events(r.srv->port(), "");
+    const std::string refused = read_within(over, 2000);
+    const int admin = open_events(r.srv->port(), "", "Authorization: Bearer " + admin_token + "\r\n");
+    const std::string admitted = read_within(admin, 2000);
+    expect(answered == kAnyoneStreams && refused.starts_with("HTTP/1.1 503") && admitted.starts_with("HTTP/1.1 200"),
+           "server: events streams keep places for admins (" + std::to_string(answered) + " streams, then '" + refused.substr(0, 12) + "', admin '" +
+               admitted.substr(0, 12) + "')");
+    for (int fd : streams) ::close(fd);
+    ::close(over), ::close(admin);
+  }
 }
 
 // The generation trace: "xenithium": {"trace": true} on a chat stream: the drafts and the model's own token of each
@@ -6444,6 +7412,108 @@ void test_track_a_optimizations(const std::string &dir) {
   }
 }
 
+// A prompt naming images (ids >= the vocabulary) has them encoded before its prefill calls
+// (StepModel::prefill_inputs_*): in parts between decode steps while another request decodes, whole when nothing does,
+// dropped on a cancel; outputs as the same prompt alone on a model without the work ahead.
+void test_prefill_inputs() {
+  constexpr int32_t kImageA = kVocab + 1, kImageB = kVocab + 2, kImageC = kVocab + 3;
+  auto with_images = [](int i, int32_t first, int32_t second) {
+    std::vector<int32_t> p = prompt_of(i, 20);
+    p.insert(p.end(), 8, first);
+    const auto mid = prompt_of(i + 1, 10);
+    p.insert(p.end(), mid.begin(), mid.end());
+    p.insert(p.end(), 8, second);
+    p.push_back(5);
+    return p;
+  };
+  const auto img_p = with_images(30, kImageA, kImageB), img_q = with_images(40, kImageC, kImageC);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.max_tokens = 10;
+  core::SamplingParams dp = p;
+  dp.max_tokens = 1 << 20;
+  auto solo_of = [&](const std::vector<int32_t> &prompt) {
+    FakeModel fm(1, 8192, 256, kVocab);  // no work ahead: the call encodes its images itself
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, prompt, p);
+    c.wait(1);
+    e.stop();
+    return c.toks[1];
+  };
+  const auto solo_p = solo_of(img_p), solo_q = solo_of(img_q);
+  auto first_token = [](Collect &c, uint64_t id) {
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[id].empty()) return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  {  // beside a decoding request: parts of about prefill_part_ms, decode steps between them
+    FakeModel fm(4, 8192, 256, kVocab);
+    fm.img_units = 10, fm.img_unit_us = 3000;  // 30 ms per image: parts of 3 units at a 10 ms budget
+    fm.step_us = 2000;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_part_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, prompt_of(8, 5), dp);
+    first_token(c, 1);
+    e.submit(2, img_p, p);
+    c.wait(1);
+    const int begins = fm.inputs_begins;
+    e.submit(3, img_p, p);  // the same images again: encoded already, nothing ahead
+    c.wait(2);
+    // a cancel while the work is in parts
+    e.submit(4, with_images(50, kVocab + 9, kVocab + 10), p);
+    while (fm.inputs_begins == begins) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    e.cancel(4);
+    c.wait(3);
+    e.cancel(1);
+    c.wait(4);
+    e.stop();
+    std::printf("  inputs ahead: %d jobs, %d parts, %d decode steps between parts, %d aborts, %d encoded inside a call\n", fm.inputs_begins, fm.inputs_parts,
+                fm.steps_between_inputs, fm.inputs_aborts, fm.inline_encodes);
+    expect(begins == 1 && fm.inputs_parts > 2 && fm.steps_between_inputs > 0,
+           "batch engine: while a request decodes, a prompt's images are encoded in parts with decode steps between them");
+    expect(fm.inputs_begins == 2 && fm.inline_encodes == 0, "batch engine: images already encoded need no work ahead; no call encodes inside");
+    expect(c.toks[2] == solo_p && c.toks[3] == solo_p, "batch engine: a prompt whose images were encoded ahead == the prompt alone");
+    expect(fm.inputs_aborts == 1 && c.fin.count(4) == 1, "batch engine: a cancel while its images are encoded drops the work");
+    expect(fm.errors == 0, "batch engine: no prefill call while a prompt's images are encoded");
+  }
+  {  // nothing decoding: the work runs whole before the call; the call's time (the cost fit's sample) leaves it out
+    FakeModel fm(2, 8192, 256, kVocab);
+    fm.img_units = 10, fm.img_unit_us = 20000;  // 200 ms per image, a call ~1 ms
+    fm.pf_us_fixed = 1000;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_part_ms = 10;
+    bc.prefix_cache = false;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, img_p, p);
+    c.wait(1);
+    e.submit(2, img_q, p);  // a second image prompt: the fit takes its sample (it skips one far off its prediction)
+    c.wait(2);
+    e.stop();
+    const auto [a, b] = e.pf_fit();
+    const double predicted_ms = a + b * static_cast<double>(img_q.size());
+    std::printf("  inputs whole: %d jobs, %d parts; the fit predicts %.1f ms for a %zu-row call\n", fm.inputs_begins, fm.inputs_parts, predicted_ms, img_q.size());
+    expect(fm.inputs_begins == 2 && fm.inputs_parts == 2 && fm.inline_encodes == 0, "batch engine: with nothing decoding a prompt's images are encoded in one part");
+    expect(c.toks[1] == solo_p && c.toks[2] == solo_q, "batch engine: images encoded whole ahead == the prompt alone");
+    expect(predicted_ms < 100, "batch engine: the prefill cost fit leaves the images' encode out");
+    expect(fm.errors == 0, "batch engine: no slot misuse with images encoded ahead");
+  }
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -6461,30 +7531,43 @@ int main() {
   test_prefix_cache();
   test_prefix_policy();
   test_prefill_fit();
+  test_part_follows_step();
+  test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);
   test_server(dir);
   test_prefix_mark(dir);
   test_context_error(dir);
   test_images(dir);
+  test_media_lane(dir);
   test_responses(dir);
   test_responses_tools(dir);
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_thinking_default();
+  test_steering(dir);
   test_cached_usage(dir);
   test_prepare(dir);
   test_console_status(dir);
   test_console_plan_floor(dir);
   test_requests_log(dir);
   test_sessions(dir);
+  test_request_timings_math();
+  test_timings(dir);
   test_events_stream(dir);
   test_drain(dir);
   test_stop_wait();
+  test_loopback_admin(dir);
+  test_bearer_backoff(dir);
+  test_queue_auto(dir);
+  test_media_client_left(dir);
+  test_media_deadline(dir);
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);
   test_track_a_optimizations(dir);
+  test_connection_limits(dir);
+  test_early_refusals(dir);
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

@@ -219,9 +219,14 @@ int main(int argc, char **argv) {
               "picks off %d, KL max %.5f mean %.6f, |dlogit| %.3f\n",
               steps, ct.picks_off, ct.kl_max, ct.kl_mean, ct.dl_max, static_cast<long long>(md.rope_delta(0)), ci.picks_off, ci.kl_max, ci.kl_mean, ci.dl_max);
   CHECK(ci.picks_off == 0, "image prompt: %d picks of the prefilled reply differ from the decoded ones", ci.picks_off);
-  // bounds measured: correct 1.2x the control's KL max, equal |dlogit|; the decode records' delta zeroed
-  CHECK(ci.kl_max <= 3 * ct.kl_max, "image prompt: prefill vs decode KL %.5f past 3x the text control's %.5f", ci.kl_max, ct.kl_max);
-  CHECK(ci.dl_max <= 3 * ct.dl_max, "image prompt: prefill vs decode |dlogit| %.3f past 3x the text control's %.3f", ci.dl_max, ct.dl_max);
+  // The mean KL over the rows, not the largest row: a correct rope leaves most rows near 0 and one or two at
+  // 0.005-0.025, wherever the reply meets a near tie, so the largest row moves with any change to the image's bits.
+  // Measured on 14 copies of this prompt (the disc moved by 2-10 px, the tower on one card or two): the mean is
+  // 0.2-2.0x the text control's, 7.6-15.7x with the decode records' delta zeroed (the bug this guards). The largest
+  // row reads 0.6-8.2x against 25-57x and |dlogit| 1.5-4.0x against 5.5-11x: printed above, not gated.
+  constexpr double kKlMeanBound = 4;  // x the text control's mean KL, between 2.0 (correct) and 7.6 (delta zeroed)
+  CHECK(ci.kl_mean <= kKlMeanBound * ct.kl_mean, "image prompt: prefill vs decode mean KL %.6f past %.0fx the text control's %.6f", ci.kl_mean,
+        kKlMeanBound, ct.kl_mean);
 
   // a snapshot inside the first image's rows (position 64: the first call's end), restored on another slot, then the
   // rest: the last row's logits == the uninterrupted call's (prefill_rows above ran the same 64-row calls)

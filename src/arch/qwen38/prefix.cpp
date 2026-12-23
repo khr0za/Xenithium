@@ -104,6 +104,7 @@ int Model::snap_save(int slot) {
   SnapRec &r = snaps_[static_cast<size_t>(id)];
   r.pos = sq.pos;
   r.rope_delta = sq.rope_delta;
+  r.mrope = sq.mrope;
   r.gdn_par = sq.gdn_par;
   r.ple = sq.ple_ctx;
   r.used = true;
@@ -145,6 +146,7 @@ void Model::snap_restore(int slot, int id) {
   sq = Seq{};
   sq.pos = r.pos;
   sq.rope_delta = r.rope_delta;  // the snapshot's YaRN tier (the engine restores a tier's snapshots in that tier only)
+  sq.mrope = r.mrope;
   sq.gdn_par = r.gdn_par;
   sq.last_rows = 0;  // as after a prefill call: committed, nothing to replay
   sq.ple_ctx = r.ple;
@@ -179,6 +181,8 @@ namespace {
 struct SnapMeta {  // SnapRec's host part as stored (kKvStoreVersion covers its layout)
   int64_t pos, rope_delta, gdn_par;
   std::array<int64_t, std::tuple_size_v<decltype(k::PleContext::prev)>> ple;
+  int64_t mrope_delta, mrope_end;  // Model::MropeState
+  std::array<std::array<int64_t, 3>, k::kQsaCompress> mrope_thw;
 };
 }  // namespace
 
@@ -202,7 +206,7 @@ std::string Model::store_layout() const {
 
 model::SnapBytes Model::snap_bytes_of(int id) {
   const SnapRec &r = snaps_.at(static_cast<size_t>(id));
-  const SnapMeta m{r.pos, r.rope_delta, r.gdn_par, r.ple.prev};
+  const SnapMeta m{r.pos, r.rope_delta, r.gdn_par, r.ple.prev, r.mrope.delta, r.mrope.end, r.mrope.thw};
   model::SnapBytes b{.id = id, .meta = {reinterpret_cast<const char *>(&m), sizeof m}, .host = {}, .wait = {}, .hold = r.lease};
   std::vector<sycl::event> copies;
   for (int c = 0; c < nc_; ++c) {
@@ -233,6 +237,9 @@ void Model::snap_set_meta(int id, const std::string &meta) {
   r.rope_delta = m.rope_delta;
   r.gdn_par = static_cast<int>(m.gdn_par);
   r.ple.prev = m.ple;
+  r.mrope.delta = m.mrope_delta;
+  r.mrope.end = m.mrope_end;
+  r.mrope.thw = m.mrope_thw;
 }
 
 void Model::snap_fork(int dst, int src, int id) {

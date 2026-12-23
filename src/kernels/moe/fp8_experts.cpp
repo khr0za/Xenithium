@@ -14,6 +14,7 @@
 
 #include "exact_sum.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/moe/tp_blob.hpp"  // moe_check_span
 
 namespace xenithium::kernels {
 
@@ -84,20 +85,14 @@ std::vector<int> lowest_bits(const float *row, int n) {
 
 float bf16_round(float v) { return bf16_value(bf16_bits(v)); }
 
-void check_card(const Fp8ExpertLayout &lay, int card, const char *who) {
-  if (card < 0 || card >= lay.cards)
-    throw std::invalid_argument(std::string(who) + ": card " + std::to_string(card) + " of " + std::to_string(lay.cards));
-}
-
 }  // namespace
 
-Fp8ExpertLayout fp8_expert_layout(int hidden, int inter, int cards) {
-  if (cards < 1 || inter % cards || hidden % kFp8Block || (inter / cards) % kFp8Block)
-    throw std::invalid_argument("fp8_expert_layout: hidden and inter / cards must be multiples of 128 (hidden " + std::to_string(hidden) + ", inter " +
-                                std::to_string(inter) + ", cards " + std::to_string(cards) + ")");
+Fp8ExpertLayout fp8_expert_layout(int hidden, int inter, util::CardSpan span) {
+  if (hidden <= 0 || hidden % kFp8Block) throw std::invalid_argument("fp8_expert_layout: hidden " + std::to_string(hidden) + " must be a multiple of 128");
+  moe_check_span(span, inter, kFp8Block, "fp8_expert_layout");
   Fp8ExpertLayout l;
-  l.hidden = hidden, l.inter = inter, l.cards = cards, l.inter_c = inter / cards;
-  const size_t H = static_cast<size_t>(hidden), IC = static_cast<size_t>(l.inter_c);
+  l.hidden = hidden, l.inter = inter, l.span = span;
+  const size_t H = static_cast<size_t>(hidden), IC = static_cast<size_t>(span.len);
   l.gu_codes = 0;
   l.dn_codes = H * 2 * IC;
   l.gu_scales = l.dn_codes + IC * H;
@@ -107,10 +102,9 @@ Fp8ExpertLayout fp8_expert_layout(int hidden, int inter, int cards) {
   return l;
 }
 
-void fp8_pack_expert(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, int card, uint8_t *out) {
-  if (card < 0 || card >= lay.cards) throw std::invalid_argument("fp8_pack_expert: card");
-  const int H = lay.hidden, I = lay.inter, IC = lay.inter_c, TI = IC / kW, T = H / kW, HB = H / kFp8Block, IB = I / kFp8Block,
-            CB = IC / kFp8Block, c0 = card * IC;
+void fp8_pack_expert(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, uint8_t *out) {
+  const int H = lay.hidden, I = lay.inter, IC = lay.span.len, TI = IC / kW, T = H / kW, HB = H / kFp8Block, IB = I / kFp8Block,
+            CB = IC / kFp8Block, c0 = lay.span.start, b0 = c0 / kFp8Block;
   // gate|up: tile t (proj p) lane l = checkpoint row c0 + 16 t + l; its k = hidden.
   for (int p = 0; p < 2; ++p) {
     const uint8_t *w = p == 0 ? src.gate : src.up;
@@ -135,12 +129,12 @@ void fp8_pack_expert(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, int ca
   auto *gs = reinterpret_cast<float *>(out + lay.gu_scales);
   for (int g = 0; g < HB; ++g)
     for (int b = 0; b < CB; ++b) {
-      gs[static_cast<size_t>(g) * 2 * CB + b] = src.gate_s[static_cast<size_t>(card * CB + b) * HB + g];
-      gs[static_cast<size_t>(g) * 2 * CB + CB + b] = src.up_s[static_cast<size_t>(card * CB + b) * HB + g];
+      gs[static_cast<size_t>(g) * 2 * CB + b] = src.gate_s[static_cast<size_t>(b0 + b) * HB + g];
+      gs[static_cast<size_t>(g) * 2 * CB + CB + b] = src.up_s[static_cast<size_t>(b0 + b) * HB + g];
     }
   auto *ds = reinterpret_cast<float *>(out + lay.dn_scales);
   for (int g = 0; g < CB; ++g)
-    for (int b = 0; b < HB; ++b) ds[static_cast<size_t>(g) * HB + b] = src.down_s[static_cast<size_t>(b) * IB + card * CB + g];
+    for (int b = 0; b < HB; ++b) ds[static_cast<size_t>(g) * HB + b] = src.down_s[static_cast<size_t>(b) * IB + b0 + g];
   if (lay.stride > lay.bytes) std::memset(out + lay.bytes, 0, lay.stride - lay.bytes);
 }
 
@@ -163,9 +157,8 @@ void fp8_dequant_expert(int hidden, int inter, const Fp8ExpertSrc &src, std::vec
       down[static_cast<size_t>(kk) * H + n] = lut[src.down[static_cast<size_t>(n) * I + kk]] * src.down_s[static_cast<size_t>(n / kFp8Block) * IB + kk / kFp8Block];
 }
 
-Fp8GateUpRef fp8_gate_up_ref(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, int card, const float *x, int rows, int ksplit) {
-  check_card(lay, card, "fp8_gate_up_ref");
-  const int H = lay.hidden, IC = lay.inter_c, HB = H / kFp8Block, c0 = card * IC;
+Fp8GateUpRef fp8_gate_up_ref(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, const float *x, int rows, int ksplit) {
+  const int H = lay.hidden, IC = lay.span.len, HB = H / kFp8Block, c0 = lay.span.start;
   if (ksplit < 1) throw std::invalid_argument("fp8_gate_up_ref: ksplit " + std::to_string(ksplit) + " (1 or more)");
   Fp8GateUpRef r;
   const size_t n_out = static_cast<size_t>(rows) * IC;
@@ -186,9 +179,8 @@ Fp8GateUpRef fp8_gate_up_ref(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src
   return r;
 }
 
-Fp8DownRef fp8_down_ref(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, int card, const float *h, int rows, bool round_y) {
-  check_card(lay, card, "fp8_down_ref");
-  const int H = lay.hidden, I = lay.inter, IC = lay.inter_c, IB = I / kFp8Block, CB = IC / kFp8Block, c0 = card * IC;
+Fp8DownRef fp8_down_ref(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, const float *h, int rows, bool round_y) {
+  const int H = lay.hidden, I = lay.inter, IC = lay.span.len, IB = I / kFp8Block, CB = IC / kFp8Block, c0 = lay.span.start;
   Fp8DownRef r;
   r.y.resize(static_cast<size_t>(rows) * H);
   std::vector<uint8_t> codes(static_cast<size_t>(IC));  // one output column's codes over this card's k

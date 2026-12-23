@@ -1,12 +1,17 @@
 #include "xenithium/quant/export.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
+#include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::quant {
@@ -123,6 +128,69 @@ void ple_int8_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, dou
       r2 += static_cast<double>(x) * x;
     }
     std::memcpy(o + dim, &s, 4);
+  }
+  if (err2) *err2 += e2;
+  if (ref2) *ref2 += r2;
+}
+
+namespace {
+
+// One group of the int4 table: its codes (value + 8, in [0, 15]), its fp16 scale bits and its squared error.
+struct Int4Group {
+  std::array<uint8_t, kernels::kPleInt4Group> codes{};
+  uint16_t scale_bits = 0;
+  double err2 = 0;
+};
+
+// The scale puts the group's signed largest-magnitude value times the clip on code 0 (value -8); of the clips the one
+// with the least squared error wins (the first on a tie).
+Int4Group quantize_int4_group(const float *x) {
+  constexpr std::array kClips{1.f, .95f, .9f, .85f, .8f};
+  constexpr float kZero = kernels::kPleInt4Zero, kTopCode = 2 * kernels::kPleInt4Zero - 1;
+  float extreme = 0.f;
+  for (int i = 0; i < kernels::kPleInt4Group; ++i)
+    if (std::fabs(x[i]) > std::fabs(extreme)) extreme = x[i];
+  std::optional<Int4Group> best;
+  for (const float clip : kClips) {
+    Int4Group g{.scale_bits = ar_half_bits(extreme * clip / -kZero)};
+    const float d = ar_half(g.scale_bits);
+    for (int i = 0; i < kernels::kPleInt4Group; ++i) {
+      const float code = d != 0.f ? std::min(kTopCode, std::max(0.f, std::nearbyint(x[i] / d) + kZero)) : kZero;
+      g.codes[static_cast<size_t>(i)] = static_cast<uint8_t>(code);
+      const double e = static_cast<double>(code - kZero) * d - x[i];
+      g.err2 += e * e;
+    }
+    if (!best || g.err2 < best->err2) best = g;
+    if (extreme == 0.f) break;  // an all-zero group: every clip gives scale 0
+  }
+  return *best;
+}
+
+}  // namespace
+
+void ple_int4_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, double *err2, double *ref2) {
+  constexpr int G = kernels::kPleInt4Group;
+  if (dim % G != 0) throw std::runtime_error("ple_int4_rows: dim " + std::to_string(dim) + " is not a multiple of 32");
+  double e2 = 0, r2 = 0;
+  const size_t row_bytes = kernels::ple_int4_row_bytes(dim);
+  float x[G];
+  for (int64_t r = 0; r < rows; ++r) {
+    const uint16_t *v = src + static_cast<size_t>(r) * dim;
+    uint8_t *codes = dst + static_cast<size_t>(r) * row_bytes, *scales = codes + dim / 2;
+    std::memset(codes, 0, static_cast<size_t>(dim) / 2);
+    for (int g = 0; g < dim / G; ++g) {
+      for (int i = 0; i < G; ++i) {
+        x[i] = ar_bf16(v[g * G + i]);
+        r2 += static_cast<double>(x[i]) * x[i];
+      }
+      const Int4Group q = quantize_int4_group(x);
+      e2 += q.err2;
+      for (int i = 0; i < G; ++i) {
+        const int k = g * G + i;
+        codes[k / 2] |= static_cast<uint8_t>(q.codes[static_cast<size_t>(i)] << (k % 2 * 4));
+      }
+      std::memcpy(scales + static_cast<size_t>(g) * sizeof(uint16_t), &q.scale_bits, sizeof(uint16_t));
+    }
   }
   if (err2) *err2 += e2;
   if (ref2) *ref2 += r2;

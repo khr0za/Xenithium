@@ -10,18 +10,17 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 namespace xenithium::launch::web {
 
 namespace {
 
-// Browsers open at most six connections per origin; a few tabs and a benchmark client stay far below this. Past it a
-// connection gets 503 at once instead of a thread.
-constexpr size_t kMaxConnections = 64;
 // A keep-alive connection with no request for this long is closed (the browser opens a new one when it needs it).
 constexpr int kIdleTimeoutS = 75;
 // How often a waiting connection checks whether the server is stopping.
@@ -29,6 +28,9 @@ constexpr int kPollStepMs = 1000;
 // A write the peer does not take within this time ends the connection: a stuck tab must not hold a thread forever.
 constexpr int kSendTimeoutS = 30;
 constexpr size_t kReadChunkBytes = 64 * 1024;
+// How long a connection refused with an answer keeps reading what its client still sends, so the client gets to read
+// the answer before the socket goes (linger_close).
+constexpr auto kLinger = std::chrono::seconds(2);
 constexpr int kListenBacklog = 64;
 
 const char *reason_of(int s) {
@@ -169,7 +171,7 @@ bool Response::peer_closed() const {
 
 // ---- HttpServer
 
-HttpServer::HttpServer(Handler handler) : handler_(std::move(handler)) {}
+HttpServer::HttpServer(Handler handler, ServeLimits limits) : handler_(std::move(handler)), limits_(std::move(limits)) {}
 
 HttpServer::~HttpServer() { stop(); }
 
@@ -243,17 +245,19 @@ void HttpServer::accept_loop() {
     const int fd = ::accept4(listen_fd_, reinterpret_cast<sockaddr *>(&sa), &len, SOCK_CLOEXEC);
     if (fd < 0) continue;
     tune_connection(fd);
+    const Peer peer = peer_of(sa);
     std::lock_guard<std::mutex> g(mu_);
-    if (connections_.size() >= kMaxConnections) {
-      Response busy(fd, false, false);
-      busy.send(503, "text/plain; charset=utf-8", "Too many connections to the console. Close a tab and try again.\n", {{"Retry-After", "5"}});
+    if (busy_for(peer)) make_room(peer);
+    if (const std::optional<std::string> busy = busy_for(peer)) {
+      Response refused(fd, false, false);
+      refused.send(503, "text/plain; charset=utf-8", *busy, {{"Retry-After", "5"}});
       ::close(fd);
       continue;
     }
     auto c = std::make_unique<Connection>();
     c->fd = fd;
+    c->peer = peer;
     Connection &ref = *c;
-    const Peer peer = peer_of(sa);
     c->thread = std::thread([this, &ref, peer] {
       serve(ref, peer);
       ::close(ref.fd);
@@ -263,48 +267,130 @@ void HttpServer::accept_loop() {
   }
 }
 
+std::optional<std::string> HttpServer::busy_for(const Peer &peer) const {
+  const auto counted = [](const auto &c) { return !c->done && !c->evicted; };
+  if (static_cast<size_t>(std::ranges::count_if(connections_, counted)) >= limits_.max_connections)
+    return "Too many connections to the console. Close a tab and try again.\n";
+  if (peer.loopback) return std::nullopt;  // a reverse proxy on this machine brings everyone from loopback
+  const size_t share = std::max<size_t>(1, limits_.max_connections / 2);
+  const auto held = std::ranges::count_if(connections_, [&](const auto &c) { return counted(c) && c->peer.address == peer.address; });
+  if (static_cast<size_t>(held) >= share) return "This address holds " + std::to_string(held) + " connections to the console, its share. Close one and try again.\n";
+  return std::nullopt;
+}
+
+bool HttpServer::make_room(const Peer &peer) {
+  const size_t share = std::max<size_t>(1, limits_.max_connections / 2);
+  const auto own = std::ranges::count_if(connections_, [&](const auto &c) { return !c->done && !c->evicted && c->peer.address == peer.address; });
+  const bool own_share_full = !peer.loopback && static_cast<size_t>(own) >= share;
+  Connection *oldest = nullptr;
+  for (const auto &c : connections_) {
+    const Clock::rep since = c->idle_since.load();
+    if (c->done || c->evicted || since == 0 || (own_share_full && c->peer.address != peer.address)) continue;
+    if (!oldest || since < oldest->idle_since.load()) oldest = c.get();
+  }
+  if (!oldest) return false;
+  oldest->evicted = true;
+  return true;
+}
+
 void HttpServer::serve(Connection &c, const Peer &peer) {
   std::string in;
   http::RequestParser parser;
   bool continue_sent = false;
+  bool head_checked = false;
   int idle_ms = 0;
+  // Since when the request now arriving has been arriving: the connection's start, then each request's first byte;
+  // nullopt while a kept-alive connection waits (the idle timeout applies then).
+  std::optional<Clock::time_point> request_since = Clock::now();
   while (!stopping_) {
     const http::RequestParser::Status st = in.empty() ? http::RequestParser::Status::need_more : parser.feed(in);
-    if (st == http::RequestParser::Status::error) {
-      Response bad(c.fd, false, false);
-      bad.send(parser.error_status(), "text/plain; charset=utf-8", parser.error_message() + "\n");
-      return;
-    }
+    if (st == http::RequestParser::Status::error) return refuse(c.fd, parser.error_status(), parser.error_message());
     if (st == http::RequestParser::Status::need_more) {
+      if (parser.head_done() && !head_checked) {
+        head_checked = true;
+        if (!admit_body(c.fd, parser, peer)) return;
+      }
+      if (request_since && late(*request_since, in.size())) {
+        if (in.empty()) return;  // nothing asked: closed without an answer
+        return refuse(c.fd, 408, "The request took too long to arrive: " + std::to_string(limits_.request_receive.count()) + " s, and a second for each " +
+                                     std::to_string(limits_.min_receive_bytes_per_s) + " bytes of it.");
+      }
       if (parser.wants_continue() && !continue_sent) {
         continue_sent = true;
         const std::string_view cont = "HTTP/1.1 100 Continue\r\n\r\n";
         ::send(c.fd, cont.data(), cont.size(), MSG_NOSIGNAL);
       }
+      if (!request_since && c.idle_since == 0) c.idle_since = Clock::now().time_since_epoch().count();
+      if (c.evicted) return;  // make_room gave this idle connection's place to a new one
       pollfd p{.fd = c.fd, .events = POLLIN, .revents = 0};
       const int ready = ::poll(&p, 1, kPollStepMs);
       if (ready < 0 && errno != EINTR) return;
       if (ready <= 0) {
         idle_ms += kPollStepMs;
-        if (idle_ms >= kIdleTimeoutS * 1000) return;
+        if (!request_since && idle_ms >= kIdleTimeoutS * 1000) return;
         continue;
       }
+      if (c.evicted) return;  // ended while the next request's first bytes came: the client retries on a new connection
+      c.idle_since = 0;
       char buf[kReadChunkBytes];
       const ssize_t n = ::recv(c.fd, buf, sizeof buf, 0);
       if (n <= 0) return;
       in.append(buf, static_cast<size_t>(n));
       idle_ms = 0;
+      if (!request_since) request_since = Clock::now();
       continue;
     }
     const http::Request req = std::move(parser.request());
     in.erase(0, parser.consumed());
     parser.reset();
     continue_sent = false;
+    head_checked = false;
     Response res(c.fd, req.method == "HEAD", req.keep_alive);
     handler_(req, peer, res);
     if (!res.started()) res.send(500, "text/plain; charset=utf-8", "The console wrote no answer.\n");
     if (res.streaming()) res.end();
     if (!res.reusable()) return;
+    request_since = in.empty() ? std::nullopt : std::optional<Clock::time_point>(Clock::now());
+  }
+}
+
+bool HttpServer::admit_body(int fd, http::RequestParser &parser, const Peer &peer) {
+  if (!limits_.head_check) return true;
+  Response res(fd, parser.request().method == "HEAD", false);
+  const std::optional<size_t> allowed = limits_.head_check(parser.request(), peer, res);
+  if (!allowed) {
+    linger_close(fd);
+    return false;
+  }
+  if (parser.cap_body(*allowed) == http::RequestParser::Status::error) {
+    refuse(fd, parser.error_status(), parser.error_message() + " (at most " + std::to_string(*allowed) + " bytes here)");
+    return false;
+  }
+  return true;
+}
+
+bool HttpServer::late(Clock::time_point since, size_t bytes_in) const {
+  const double per_byte_s = limits_.min_receive_bytes_per_s ? 1.0 / static_cast<double>(limits_.min_receive_bytes_per_s) : 0.0;
+  const double allowed_s = static_cast<double>(limits_.request_receive.count()) + static_cast<double>(bytes_in) * per_byte_s;
+  return std::chrono::duration<double>(Clock::now() - since).count() > allowed_s;
+}
+
+void HttpServer::refuse(int fd, int http_status, const std::string &why) {
+  Response r(fd, false, false);
+  r.send(http_status, "text/plain; charset=utf-8", why + "\n");
+  linger_close(fd);
+}
+
+void HttpServer::linger_close(int fd) {
+  ::shutdown(fd, SHUT_WR);
+  const auto until = Clock::now() + kLinger;
+  char sink[kReadChunkBytes];
+  while (!stopping_) {
+    const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()).count();
+    if (left_ms <= 0) return;
+    pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
+    if (::poll(&p, 1, static_cast<int>(std::min<long long>(left_ms, kPollStepMs))) < 0 && errno != EINTR) return;
+    if ((p.revents & POLLIN) && ::recv(fd, sink, sizeof sink, 0) <= 0) return;  // the client read the answer and left
   }
 }
 

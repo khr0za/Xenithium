@@ -93,7 +93,7 @@ macro(xenithium_arch_sources)
 endmacro()
 
 # Per-family kernel source lists (src/kernels/CMakeLists.txt): xenithium_kernel_family(DIR SOURCES ... XL ... REF ...).
-#   SOURCES  device code at 128 GRF: xenithium_kernels (static)
+#   SOURCES  device code at 128 GRF: xenithium_kernels (shared)
 #   XL       device code that spills at 128 GRF, compiled at 256 (-doubleGRF): xenithium_kernels_xl (shared)
 #   REF      exact host references, -fp-model=precise: xenithium_pack
 macro(xenithium_kernel_family dir)

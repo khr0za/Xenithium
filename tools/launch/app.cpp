@@ -731,7 +731,7 @@ struct App::Impl {
       const std::string_view runs = util::env_text("XEN_BENCH_RUNS").value_or("");  // the variable blueshift-bench itself reads
       cfg.bench_runs = !runs.empty() ? std::string(runs) : join_path(home_dir(), ".xenithium/bench/runs");
     }
-    if (cfg.experts_dir.empty()) cfg.experts_dir = join_path(cfg.root, ".cache/experts");
+    if (cfg.experts_dir.empty()) cfg.experts_dir = default_experts_root(cfg.root);
     if (cfg.model_envs_dir.empty()) cfg.model_envs_dir = join_path(cfg.root, "models");
     welcome = cfg.live && !is_file(cfg.env_path);
     cat = library_catalog();
@@ -1017,7 +1017,7 @@ struct App::Impl {
   std::string plan_dir() const {  // the plans' env files (the launcher's state dir; tests keep theirs apart)
     const std::string dir = cfg.live ? cfg.state_dir : join_path(cfg.state_dir, "test");
     mkdir(join_path(cfg.root, "build").c_str(), 0755);
-    mkdir(cfg.state_dir.c_str(), 0755);
+    static_cast<void>(ensure_private_dir(cfg.state_dir));  // a failure shows when the plan's file is written
     mkdir(dir.c_str(), 0755);
     return dir;
   }
@@ -1119,7 +1119,7 @@ struct App::Impl {
     preview_for = v;
     const std::string dir = cfg.live ? cfg.state_dir : join_path(cfg.state_dir, "test");
     mkdir(join_path(cfg.root, "build").c_str(), 0755);
-    mkdir(cfg.state_dir.c_str(), 0755);
+    static_cast<void>(ensure_private_dir(cfg.state_dir));  // a failure shows when the preview's file is written
     mkdir(dir.c_str(), 0755);
     const std::string f = join_path(dir, "preview.env");
     std::string err;
@@ -2408,8 +2408,10 @@ struct App::Impl {
     std::string tp_key = setup_key_of(model.arch);
     if (tp_key.empty()) tp_key = "XEN_Q38_TP";  // (start-server.sh: every other model type takes XEN_Q38_TP)
     const std::string card_key = tp_key == "XEN_TP" ? "XEN_CARD" : "XEN_Q38_CARD";
-    const std::vector<uint32_t> ids = setup_card_ids(detected_card_ids(), std::atoi(val(tp_key).c_str()), std::atoi(val(card_key).c_str()));
-    return cards_summary(ids, val("XEN_EMU_CARD"), val("XEN_LAUNCH_PROFILE"));
+    const int cards = std::atoi(val(tp_key).c_str()), tp1_card = std::atoi(val(card_key).c_str());
+    const std::vector<uint32_t> ids = setup_card_ids(detected_card_ids(), cards, tp1_card);
+    const size_t first_card = cards == 1 && tp1_card > 0 ? static_cast<size_t>(tp1_card) : 0;
+    return cards_summary(ids, val("XEN_EMU_CARD"), val("XEN_LAUNCH_PROFILE"), first_card);
   }
 
   // The model card: what is selected (line 1) and whether it is ready to launch (line 2).

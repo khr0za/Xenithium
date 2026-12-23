@@ -142,6 +142,7 @@ DeviceInfo Loader::info(size_t i) const {
   check(zeDeviceGetProperties(device(i), &props), "zeDeviceGetProperties");
 
   DeviceInfo out;
+  out.index = i;
   out.name = trim(props.name);
   out.vendor_id = props.vendorId;
   out.device_id = props.deviceId;

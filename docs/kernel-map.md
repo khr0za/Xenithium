@@ -4,7 +4,7 @@ This file lists which GPU kernel runs in each phase of a qwen35 step for a given
 
 The model mixes full-attention layers (gated GQA, group 6, head_dim 256) with GDN linear-attention layers, and its matrices are GPTQ int4. Kernels come from two libraries:
 
-- `libxenithium_kernels`: compiled at 128 GRF.
+- `libxenithium_kernels.so`: compiled at 128 GRF.
 - `libxenithium_kernels_xl.so`: compiled at 256 GRF. It holds only the kernels that spill at 128 (`src/kernels/CMakeLists.txt`). Those are marked **[XL]** below.
 
 The trained-QSA switches do nothing unless `XEN_TRAINED_QSA_DELTA_DIR` is set ([trained K8V4 QSA](trained-k8v4-qsa.md)). Loading the bank then requires all of these, or the server refuses to start (`src/arch/qwen35/model.cpp:197-216`):

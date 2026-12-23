@@ -1368,8 +1368,10 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
     page_sets = &sc.sel;
   }
   // The peer's rows through attention and o first: their copy to the peer then runs beside the own rows' attention and o.
-  // Halves of whole row groups: the bits of one call.
-  if (attn == kGqaAttnFa && !trained && !page_sets && !sc.o_later && sends_first(w, wire) && m % (2 * std::max(4, gqa_attn_fa_rows(s, rows_per_group))) == 0) {
+  // Parts of whole row groups: the bits of one call (unlike cards' boundary, PairSplit::rows, can fall inside a group).
+  const int part_group = std::max(4, gqa_attn_fa_rows(s, rows_per_group));
+  if (attn == kGqaAttnFa && !trained && !page_sets && !sc.o_later && sends_first(w, wire) && m % (2 * part_group) == 0 &&
+      pair_split_owner_rows(*wire->send->sp, 1, m).lo % part_group == 0) {
     const auto part = [&](int lo, int rows) {
       const size_t r0 = static_cast<size_t>(lo);
       e.attn = gqa_attn_fa(q, s, rows, c, pos4 + lo / 4, sc.y + r0 * ldy, ldy, sc.q + r0 * hq * s.head_dim, sc.attn + r0 * ok, rows_per_group, p_lo, qk,
@@ -1423,12 +1425,10 @@ GqaEvents rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights &w, 
                          w.o.n, w.o.k);
   };
   if (sends_first(w, wire)) {  // the peer's rows first, their copy beside the own rows (a LoRA o: the plain sum)
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(1 - s.card, m, &lo, &hi);
-    if (hi > lo) o_gemm(lo, hi - lo);
+    const RowRange peer = pair_split_owner_rows(*wire->send->sp, 1 - s.card, m), own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    if (peer.rows() > 0) o_gemm(peer.lo, peer.rows());
     e.send = pair_split_send(q, wire->send->side, s.card, m, s.hidden, sc.partial, *wire->send->sp, wire->send->seq);
-    pair_split_owner_rows(s.card, m, &lo, &hi);
-    if (hi > lo) e.o = o_gemm(lo, hi - lo);
+    if (own.rows() > 0) e.o = o_gemm(own.lo, own.rows());
   } else {
     e.o = o_gemm(0, m);
   }

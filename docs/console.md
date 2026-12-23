@@ -157,7 +157,7 @@ The image (`scripts/docker.sh build`) has the console built in. Start it instead
 of the `server` service, from the project folder:
 
 ```bash
-mkdir -p .cache build/launch                 # once: folders the container writes to
+mkdir -p .cache build/launch ~/.local/state/xenithium   # once: folders the container writes to
 scripts/docker.sh up -d console              # or plain `docker compose up -d console`
 docker compose logs console                  # the addresses to open; at the first start, the new sign-in token
 docker compose exec console scripts/console.sh token    # the sign-in token, whenever you need it
@@ -179,8 +179,14 @@ reason the `server` service does not get it, in `compose.yaml`).
 With the `config/console.env` the first start makes, the console listens on every network interface (`0.0.0.0:8800`)
 and asks for the sign-in token. `start` and `status` print the address other computers open
 (`http://192.168.0.120:8800/`, say). Open it, paste the token (`scripts/console.sh token`), and that browser stays
-signed in for its session. **Sign out of this browser** on the Keys screen ends it. After 5 wrong tokens from one
-address, each further try waits a second longer (up to 30 s).
+signed in for its session, a week at most. **Sign out of this browser** on the Keys screen ends it. After 5 wrong
+tokens from one address, each further try waits a second longer (up to 30 s).
+
+The console serves 64 connections at once (a browser uses at most six); one address other than this machine gets at
+most half of them. At the limit, a kept-alive connection that has waited longest for its next request is closed to
+make room (the address's own, when its half is full); the browser opens a new one when it needs it. A request must
+arrive within 30 s plus a second per 16 KiB of it, and its body may be 1 MiB (a
+benchmark or preset import, and a chat through the engine proxy with images, 64 MiB, after the sign-in check).
 
 It does not open from another computer?
 
@@ -201,6 +207,14 @@ Other ways:
 Without a sign-in token and without `XEN_CONSOLE_AUTH=off`, the console refuses to listen beyond this machine and says
 why.
 
+**Behind a reverse proxy** (nginx, Caddy) on the same machine: every client the proxy lets in reaches the console from
+127.0.0.1, so "this machine only" no longer holds. Give the console a sign-in token (`XEN_CONSOLE_TOKEN`) before you
+put a proxy in front, and set `XEN_LOOPBACK_ADMIN=0` for the servers it launches (docs/server-env.md, "Who may call
+what"). A console without a token answers 403 to any request that carries a proxy's forwarding header
+(`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`), and such a request never counts as "this machine" (setting the
+first token, changing keys); a proxy that adds none (nginx's bare `proxy_pass`) is not recognised, so the token is
+what protects it.
+
 ## Keys: who gets in
 
 Three different things let someone in, one for each direction. The **Keys** screen (side menu, Set up) shows them in
@@ -216,6 +230,16 @@ There is one level of rights: anyone signed in to the console may change all of 
 shell that starts the console is the one thing the screen shows without a way to change it. This build leaves the
 screen out of the side menu and the Console settings page and Chat's drawer (`KEYS` in `src/lib/features.ts`); its
 address (`#/keys`) still opens it.
+
+The sign-in token is worth the account the console runs as: whoever signs in starts the model server with settings of
+their choice, and the server reads files and runs programs as that account. Treat the token like a password of that
+account, and run the console under an account that holds nothing else. From a browser, the settings that name a file,
+a folder or a program are held to the usual places: a chat template file (`XEN_CHAT_TEMPLATE`) must lie in the
+model's folder or the models folder, since its text becomes the prompt; the video decoder (`XEN_VISION_FFMPEG`) must
+be `ffmpeg` or one found where the server looks; every other path (the model, an adapter, a drafter, the PLE folder,
+the hot-expert ranking the server writes, the API keys file) must be empty, a word the setting takes (`auto`,
+`self`), the console's own keys file, or lie in the model's folder, the models folder or the project's `.cache/`.
+Another path set by hand in the settings file stays as written.
 
 ### Who can open this console: the sign-in token
 
@@ -239,8 +263,12 @@ Keys screen or [in their file](#the-api-keys-file); both are the same list.
 - **On / off**: a key switched off is refused until it is switched on again.
 - **Delete**: the key stops working within a second.
 - **Ask every client for a key**: off, keys are optional: requests without a key are served too, and keys only name
-  the client in Power and cost. On, every request to `/v1/...` needs a key that is on (from this machine too);
-  `/health` never needs one. At least one key must exist before it can be turned on.
+  the client in Power and cost. On, every request to `/v1/...` needs a key that is on (from this machine too), and so
+  do `/metrics` and the server's status endpoints, except from this machine; `/health` never needs one. At least one
+  key must exist before it can be turned on.
+- The console's own Chat and engine proxy reach the server with its admin token, without a key: whoever can open the
+  console can chat with the model. So keys cannot be required while the console listens on the network without a
+  sign-in token; on a console for this machine only, anyone with an account on it shares that door.
 - Each key's requests and cost today are listed next to it, and per client on Power and cost.
 
 The server re-reads the keys within a second of every change, from the screen or the file: adding, switching off,
@@ -291,6 +319,14 @@ starts (32 random bytes, in `models/console/console.json`, readable by you only)
 launches, and sends it with Chat, benchmarks and Lab. That keeps them working while every client is asked for an API
 key (the admin token counts as one), names them in Power and cost, and lets the console drain the server before a
 restart. There is nothing to set, and browsers never see it.
+
+The console sends the token only to the server process it launched or found, once that process listens on the
+server's port. While a server loads its model, its port is still free; a program that takes the port then gets the
+console's calls without the token, and the server itself fails to start on the taken port.
+
+A server started with another token (by hand, then found by the console) answers the console's token with 401. The
+console then calls that server without it until another server runs, so its calls do not pile up as wrong tokens that
+make every client on this machine wait; `console.log` says so once.
 
 - **Regenerate** (under "What it is, and when to touch it"): a new token, for one that may have leaked. The running
   server keeps the earlier one until its next start; until then the screen says so, and while every client is asked

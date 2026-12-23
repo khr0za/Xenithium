@@ -22,8 +22,8 @@ set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
-# Every executable and the 256-GRF kernel library directly in build/ (scripts run ./build/blueshift-*; the binaries'
-# RUNPATH finds libxenithium_kernels_xl.so there).
+# Every executable and both kernel libraries directly in build/ (scripts run ./build/blueshift-*; the binaries'
+# RUNPATH finds libxenithium_kernels.so and libxenithium_kernels_xl.so there).
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
 

@@ -36,6 +36,7 @@
 #include "xenithium/util/json.hpp"
 
 #include "probe.hpp"
+#include "q38_flags.hpp"
 
 namespace q38 = xenithium::arch::qwen38;
 namespace js = xenithium::json;
@@ -110,6 +111,7 @@ int rank_qwen38(const std::string &dir, const std::string &prompts, const std::s
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, {0, 1});
   const auto t_load = clk::now();
+  set_q38_expert_spans(mo, dir, fab.size());
   q38::Model m(loader, fab, dir, mo);
   const auto &cfg = m.config();
   std::printf("rank: qwen38 loaded in %.1f s (%d layers x %d experts, top-%d); chat %s; up to %d tokens per prompt; MoE CPU path %s\n",

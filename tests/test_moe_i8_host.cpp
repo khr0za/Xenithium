@@ -114,7 +114,7 @@ size_t in_block(int kk, int lane) {
 
 void test_layout_and_pack() {
   constexpr int kQ4Hidden = 2048, kQ4Inter = 512, kQ4Layers = 40, kQ4Experts = 256;
-  const k::I8ExpertLayout q4 = k::i8_expert_layout(kQ4Hidden, kQ4Inter, 2);
+  const k::I8ExpertLayout q4 = k::i8_expert_layout(kQ4Hidden, kQ4Inter, {.start = 0, .len = kQ4Inter / 2});
   const double gib = static_cast<double>(q4.stride) * kQ4Layers * kQ4Experts / (1ull << 30);
   char what[200];
   std::snprintf(what, sizeof what, "layout: Qwen4-35B-A3B on two cards is %zu bytes per card and expert (want 1583104), %.2f GiB per card (want 15.10)",
@@ -122,7 +122,7 @@ void test_layout_and_pack() {
   expect(q4.stride == 1583104 && q4.bytes == q4.stride && std::fabs(gib - 15.10) < 0.005, what);
   bool refused = false;
   try {
-    k::i8_expert_layout(2560, 640, 4);  // 160 columns per card
+    k::i8_expert_layout(2560, 640, {.start = 0, .len = 160});  // 160 columns per card
   } catch (const std::invalid_argument &) {
     refused = true;
   }
@@ -130,12 +130,12 @@ void test_layout_and_pack() {
 
   const int H = 256, I = 512;
   const Expert e = make_expert(H, I, 7u);
-  const k::I8ExpertLayout l = k::i8_expert_layout(H, I, 2);
+  const k::I8ExpertLayout l = k::i8_expert_layout(H, I, {.start = 0, .len = I / 2});  // card 1's sections sit at the same offsets
   const int IC = I / 2, TI = IC / 16, T = H / 16;
   bool ok = l.stride % 1024 == 0;
   std::vector<uint8_t> blob(l.stride, 0xAA);
   for (int c = 0; c < 2; ++c) {
-    k::i8_pack_expert(l, e.view(), c, blob.data());
+    k::i8_pack_expert(k::i8_expert_layout(H, I, {.start = c * IC, .len = IC}), e.view(), blob.data());
     for (int n = 0; n < IC; ++n)
       for (int kk = 0; kk < H; ++kk) {
         const size_t blk = static_cast<size_t>(kk / 128) * 2 * TI + static_cast<size_t>(n / 16), at = static_cast<size_t>(c * IC + n) * H + kk;
@@ -160,11 +160,11 @@ void test_layout_and_pack() {
 void test_references() {
   const int H = 512, I = 256, rows = 8;
   const Expert e = make_expert(H, I, 11u);
-  const k::I8ExpertLayout l = k::i8_expert_layout(H, I, 2);
-  const int IC = l.inter_c;
+  const int IC = I / 2;
   const std::vector<float> x = bf16_rows(rows, H, 12u);
   double worst_h = 0, worst_y = 0, worst_h8 = 0, worst_y8 = 0;
   for (int c = 0; c < 2; ++c) {
+    const k::I8ExpertLayout l = k::i8_expert_layout(H, I, {.start = c * IC, .len = IC});
     // the double reference on the fp32 weights, with the kernels' rounding points (g, u, h in bf16)
     std::vector<double> h_ref(static_cast<size_t>(rows) * IC), y_ref(static_cast<size_t>(rows) * H);
     std::vector<float> h_fp(h_ref.size());
@@ -185,14 +185,14 @@ void test_references() {
         y_ref[static_cast<size_t>(r) * H + n] = y;
       }
     }
-    const k::I8GateUpRef gu = k::i8_gate_up_ref(l, e.view(), c, x.data(), rows);
-    const k::I8DownRef dn = k::i8_down_ref(l, e.view(), c, h_fp.data(), rows, false);
+    const k::I8GateUpRef gu = k::i8_gate_up_ref(l, e.view(), x.data(), rows);
+    const k::I8DownRef dn = k::i8_down_ref(l, e.view(), h_fp.data(), rows, false);
     worst_h = std::max(worst_h, rel_l2(gu.h, h_ref));
     worst_y = std::max(worst_y, rel_l2(dn.y, y_ref));
     // W8A8 against W8A16: the same codes, int8 activations; down from the W8A16 h (y in bf16 on both)
-    const k::I8GateUpRef gu8 = k::i8_gate_up_a8_ref(l, e.view(), c, x.data(), rows);
-    const k::I8DownRef dn16 = k::i8_down_ref(l, e.view(), c, gu.h.data(), rows, true);
-    const k::I8DownRef dn8 = k::i8_down_a8_ref(l, e.view(), c, gu.h.data(), rows);
+    const k::I8GateUpRef gu8 = k::i8_gate_up_a8_ref(l, e.view(), x.data(), rows);
+    const k::I8DownRef dn16 = k::i8_down_ref(l, e.view(), gu.h.data(), rows, true);
+    const k::I8DownRef dn8 = k::i8_down_a8_ref(l, e.view(), gu.h.data(), rows);
     worst_h8 = std::max(worst_h8, rel_l2(gu8.h, as_double(gu.h)));
     worst_y8 = std::max(worst_y8, rel_l2(dn8.y, as_double(dn16.y)));
   }
@@ -342,7 +342,6 @@ void test_blob_walk() {
     for (auto &c : *w) c = static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127);
   const std::vector<float> igs = pow2_scales(I, rng), ius = pow2_scales(I, rng), ids = pow2_scales(H, rng);
   const k::I8ExpertSrc isrc{ig.data(), iu.data(), id.data(), igs.data(), ius.data(), ids.data()};
-  const k::I8ExpertLayout il = k::i8_expert_layout(H, I, cards);
 
   std::vector<uint8_t> fg(n), fu(n), fd(n);  // e4m3, exponents -2 .. 2
   for (auto *w : {&fg, &fu, &fd})
@@ -350,23 +349,24 @@ void test_blob_walk() {
   const size_t blocks = static_cast<size_t>(I / 128) * HB;
   const std::vector<float> fgs = pow2_scales(blocks, rng), fus = pow2_scales(blocks, rng), fds = pow2_scales(blocks, rng);
   const k::Fp8ExpertSrc fsrc{fg.data(), fu.data(), fd.data(), fgs.data(), fus.data(), fds.data()};
-  const k::Fp8ExpertLayout fl = k::fp8_expert_layout(H, I, cards);
 
   const auto i8 = [](uint8_t c) { return static_cast<float>(static_cast<int8_t>(c)); };
   const auto fp8 = [](uint8_t c) { return k::e4m3_value(c); };
   bool i8_ok = true, fp8_ok = true, exact = true;
-  std::vector<uint8_t> ib(il.stride), fb(fl.stride);
   for (int card = 0; card < cards; ++card) {
-    k::i8_pack_expert(il, isrc, card, ib.data());
-    k::fp8_pack_expert(fl, fsrc, card, fb.data());
+    const k::I8ExpertLayout il = k::i8_expert_layout(H, I, {.start = card * IC, .len = IC});
+    const k::Fp8ExpertLayout fl = k::fp8_expert_layout(H, I, {.start = card * IC, .len = IC});
+    std::vector<uint8_t> ib(il.stride), fb(fl.stride);
+    k::i8_pack_expert(il, isrc, ib.data());
+    k::fp8_pack_expert(fl, fsrc, fb.data());
     const auto *igu = reinterpret_cast<const float *>(ib.data() + il.gu_scales), *idn = reinterpret_cast<const float *>(ib.data() + il.dn_scales);
     const auto *fgu = reinterpret_cast<const float *>(fb.data() + fl.gu_scales), *fdn = reinterpret_cast<const float *>(fb.data() + fl.dn_scales);
-    const k::I8GateUpRef iref = k::i8_gate_up_ref(il, isrc, card, x.data(), rows);
-    const k::I8DownRef idref = k::i8_down_ref(il, isrc, card, h.data(), rows, false);
-    const k::Fp8DownRef fdref = k::fp8_down_ref(fl, fsrc, card, h.data(), rows, false);
+    const k::I8GateUpRef iref = k::i8_gate_up_ref(il, isrc, x.data(), rows);
+    const k::I8DownRef idref = k::i8_down_ref(il, isrc, h.data(), rows, false);
+    const k::Fp8DownRef fdref = k::fp8_down_ref(fl, fsrc, h.data(), rows, false);
     exact &= iref.order_free && idref.order_free && fdref.order_free;
     for (int KS : {1, 2, 4, 8}) {
-      const k::Fp8GateUpRef fref = k::fp8_gate_up_ref(fl, fsrc, card, x.data(), rows, KS);
+      const k::Fp8GateUpRef fref = k::fp8_gate_up_ref(fl, fsrc, x.data(), rows, KS);
       exact &= fref.order_free;
       for (int r = 0; r < rows; ++r)
         for (int c = 0; c < IC; ++c) {

@@ -49,9 +49,14 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
 // The host bytes the load's early expert reader holds for one MoE layer read ahead of its packing (every routed
 // expert's checkpoint bytes: FP8 and int8 experts read 3 x hidden x inter code bytes each, W4 ones a packed blob's stride).
 [[nodiscard]] double expert_read_bytes_per_layer(const Config &c);
-// Whether a load reads the routed experts ahead of their packing: every load but TP2's from a baked model's prepacked
-// blobs (native_blob_dir), which are read as they are placed.
-[[nodiscard]] bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards, bool int8 = false);
+// A baked model's prepacked blobs (native_blob_dir) are two cards' equal halves of every expert: the bake writes that
+// layout and no other, and nothing in the files names it. A load takes them only under expert TP with exactly those
+// spans; every other load reads the checkpoint's tensors and packs its own cards' blobs.
+inline constexpr int kPrepackedCards = 2;
+[[nodiscard]] bool prepacked_experts_fit(const Config &c, bool moe_tp, const util::CardSpans &spans);
+// Whether a load reads the routed experts ahead of their packing: every load but the one that takes a baked model's
+// prepacked blobs (prepacked_experts_fit, native_blob_dir), which are read as they are placed.
+[[nodiscard]] bool reads_experts_ahead(const std::string &model_dir, const Config &c, bool moe_tp, const util::CardSpans &spans);
 
 // ---- FP8 experts (Config::fp8_experts: the Qwen4 FP8 checkpoint), packed per card into kernels::fp8_expert_layout's TP blob.
 // A tensor-name prefix names the experts of one MoE: layer_experts_prefix(L) for the trunk, "mtp.layers.0.mlp.experts."
@@ -59,10 +64,11 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
 std::string layer_experts_prefix(int layer);  // kPrefix + "layers.L.mlp.experts."
 // The 6 checkpoint tensors of one expert, {gate, up, down}_proj.{weight, weight_scale_inv} in that order; for bulk reads.
 std::vector<const model::TensorInfo *> expert_tensors_fp8(const model::Checkpoint &ck, const std::string &prefix, int expert);
-// Card `card`'s blob of expert `expert` (lay = kernels::fp8_expert_layout(hidden, inter, cards)) from bytes already read into
-// buf (lay.stride bytes, the padding zeroed). Throws on a dtype or shape other than F8_E4M3 [out][in] + F32 [out/128][in/128].
+// The blob of expert `expert` on the card whose layout `lay` is (kernels::fp8_expert_layout of the card's span) from bytes
+// already read into buf (lay.stride bytes, the padding zeroed). Throws on a dtype or shape other than F8_E4M3 [out][in]
+// + F32 [out/128][in/128].
 void pack_expert_fp8(const kernels::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert,
-                     int card, uint8_t *out);
+                     uint8_t *out);
 // The same check of one expert's tensors, for callers that read them their own way.
 void check_expert_fp8(const kernels::Fp8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t);
 // The packer's source from those six tensors' bytes, in expert_tensors_fp8's order (the F32 scales read in place).
@@ -74,7 +80,7 @@ std::vector<const model::TensorInfo *> expert_tensors_i8(const model::Checkpoint
 // Throws on a dtype or shape other than I8 [out][in] + F32 [out].
 void check_expert_i8(const kernels::I8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t);
 void pack_expert_i8(const kernels::I8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert,
-                    int card, uint8_t *out);
+                    uint8_t *out);
 kernels::I8ExpertSrc i8_expert_src(std::span<const uint8_t *const, 6> bytes);
 
 // A bake's prepacked per-card TP2 blobs of one layer, relative to <model>/native. The name carries the blob format, so

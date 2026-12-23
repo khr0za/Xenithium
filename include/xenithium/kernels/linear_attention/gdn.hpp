@@ -35,6 +35,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 
@@ -67,6 +68,19 @@ struct GdnShape {
   int ab_n() const { return 2 * vh(); }  // a | b
 };
 
+// A layer's low-rank (LoRA) deltas on this card's projections (gemm/lora.hpp; an absent module keeps nulls). q / k / v
+// are in_proj_qkv's three sections: they read the layer's input x and land in the fp32 [q | k | v | z] projection
+// before the core, each at its section's column offset (LoraModule::out_off; z has none); out reads the core's rows and
+// lands in the fp32 partial before the two-card sum, so the cards' deltas meet in the sum the layer already makes.
+// in_proj_a / in_proj_b have none here: the core reads those two matrices raw (no fp32 output to add to), so an
+// adapter's delta on them is merged into the layer's own copy of the rows (GdnWeights::a / b). scratch: the card's,
+// shared by every layer (the calls run in order on the card's queue).
+struct GdnLora {
+  LoraModule q, k, v, out;
+  LoraScratch *scratch = nullptr;
+  bool qkv() const { return q.present() || k.present() || v.present(); }
+};
+
 struct GdnWeights {
   DenseWeights qkvz;  // int8 [q|k|v|z][hidden] of this card's heads (W4: only n / k are read, as the strides)
   const gdn_bf16 *a = nullptr, *b = nullptr;  // in_proj_a / in_proj_b rows of this card, bf16 [vh][hidden]
@@ -76,7 +90,15 @@ struct GdnWeights {
   const gdn_bf16 *conv = nullptr;  // [conv_ch][4]
   const gdn_bf16 *a_log = nullptr, *dt_bias = nullptr;  // [vh]
   const gdn_bf16 *norm = nullptr;  // [v_dim]
+  // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gdn_decode, gdn_rows and
+  // gdn_rows_out add them; a caller that runs the qkvz projection itself (GdnRowsScratch::qkvz_ready) adds them with
+  // gdn_lora_qkv.
+  const GdnLora *lora = nullptr;
 };
+// The q / k / v deltas of w.lora for m rows of x (the layer's input, bf16 [m][hidden]) into y, the fp32 qkvz projection
+// of those rows (row stride w.qkvz.n): for a caller that ran the projection itself. Returns the last launch's event
+// (the default event when the layer has none).
+sycl::event gdn_lora_qkv(sycl::queue &q, int m, const gdn_bf16 *x, const GdnWeights &w, float *y);
 
 // One sequence's state for one layer on this card (device). Zeroed = empty history.
 // Several sequences (rows.hpp): with `seg` set, the step's rows are segments of

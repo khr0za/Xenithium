@@ -36,6 +36,7 @@
 // KL(ref || this) per position bucket on the reference's top k + a tail bucket, exact on this side
 // (the full bf16 logits row), plus each engine's ppl and top-1 agreement.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <functional>
 #include <cmath>
@@ -47,15 +48,20 @@
 #include <future>
 #include <thread>
 #include <sstream>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen35/dflash.hpp"
+#include "xenithium/arch/qwen35/mlp_columns.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/eval/logprobs.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"  // w4a16_pf_set_a8_shape (--pf-ab key a8s)
 #include "xenithium/kernels/gemm/w8g32.hpp"  // w8g32_pf_set_a8 (--pf-ab key wa8)
+#include "xenithium/model/arch.hpp"
+#include "xenithium/model/config.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/serve/tp_split.hpp"
 #include "xenithium/text/tokenizer.hpp"
 
 #include "kv.hpp"
@@ -75,6 +81,27 @@ void q35_apply_r26_options(xenithium::arch::qwen35::ModelOptions &mo) {
     std::printf("model35: round-26 switches: lm_head %s, prefill activations %s%s%s\n", mo.head_w4 ? "int4 (lm_head.qweight)" : "as served",
                 mo.prefill_w4_a8 ? "int8 (W4A8)" : "bf16 (W4A16)", mo.prefill_a8_keep.empty() ? "" : ", W4A16 kept: ",
                 mo.prefill_a8_keep.c_str());
+}
+
+// The dense MLP's table of a probe load on `cards` cards from --tp-split (ModelOptions::mlp_columns): `even`, the
+// default, leaves the load its equal split; A:B is the table nearest those card weights by the server's rule
+// (mlp_columns_by_weights), on two cards of the dense 27B. `auto` is the server's alone (it reads the cards' kinds), so
+// a probe run names its split. model35 and prefix35 call it on the options they hand the load; the other qwen35 model
+// commands run the equal split.
+void q35_set_mlp_columns(xenithium::arch::qwen35::ModelOptions &mo, const std::string &model_dir, int cards) {
+  namespace q35 = xenithium::arch::qwen35;
+  using xenithium::serve::TpSplit;
+  const std::optional<TpSplit> split = xenithium::serve::parse_tp_split(g_tp_split);
+  if (!split || split->mode == TpSplit::Mode::by_part)
+    throw std::invalid_argument("--tp-split " + g_tp_split + ": even or A:B (two whole card weights, card 0's first; the server resolves auto from the cards' kinds)");
+  if (split->mode == TpSplit::Mode::even) return;
+  const xenithium::model::ModelConfig mc = xenithium::model::ModelConfig::load(model_dir);
+  if (cards != xenithium::serve::kTpSplitCards || xenithium::model::open_arch(mc)->id() != "qwen35")
+    throw std::invalid_argument("--tp-split " + g_tp_split + ": a split other than even is the dense 27B's (arch qwen35) on two cards (--tp 2)");
+  const q35::Config cfg = q35::Config::parse(mc);
+  mo.mlp_columns = q35::mlp_columns_by_weights(cfg, split->weights);
+  std::printf("--tp-split %s: the MLP's columns per card %s (%s)\n", g_tp_split.c_str(), q35::mlp_columns_text(mo.mlp_columns).c_str(),
+              q35::mlp_split_text(cfg, mo.mlp_columns).c_str());
 }
 void dflash_check(xenithium::arch::qwen35::Model &m, const std::string &target_dir, const std::vector<int32_t> &prompt, int n, int dense_bytes,
                   const std::function<void(bool, const std::string &)> &check);  // qwen35_dflash.cpp
@@ -101,6 +128,15 @@ double median(std::vector<double> v) {
   if (v.empty()) return 0;
   std::sort(v.begin(), v.end());
   return v[v.size() / 2];
+}
+// A fresh served prompt on `slot`: reset, then the trained-QSA selector index starts at token 0 (Model::note_prompt,
+// as the batch engine does for a new request), then the prefill. Without note_prompt a trained bank never covers the
+// slot, and every verify step past kTrainedQsaShort takes the dense fallback instead of the route serving takes.
+void start_prompt(q35::Model &m, int slot, std::span<const int32_t> prompt) {
+  m.use_slot(slot);
+  m.reset();
+  m.note_prompt(slot, static_cast<int64_t>(prompt.size()), 0);
+  m.prefill(prompt.data(), static_cast<int>(prompt.size()));
 }
 // Combining marks (\p{M}) in UTF-8 text, the main blocks: U+0300-036F, 0483-0489, 0591-05BD, 0610-061A, 064B-065F,
 // 0900-0903.. (Indic: 0900-0DFF counted whole), 1AB0-1AFF, 1DC0-1DFF, 20D0-20FF, FE20-FE2F. A rough count is enough:
@@ -204,6 +240,20 @@ bool pf_key(const std::string &key, const std::string &val, q35::ModelOptions &o
   else if (key == "chunk") o.prefill_chunk_run = v;
   else return false;
   return true;
+}
+
+// The accepted rows of a verified draft tree (step_tree's parents par, the rows' tokens, their picks): from row 0, the
+// child whose token is the last accepted row's pick, as long as one matches. path[0] = 0; returns how many rows.
+int tree_accept_path(std::span<const int> par, std::span<const int32_t> rows, std::span<const int32_t> picks, std::span<int, k::kTreeRows> path) {
+  int n = 1;
+  path[0] = 0;
+  for (int at = 0;;) {
+    int next = -1;
+    for (size_t r = static_cast<size_t>(at) + 1; r < rows.size() && next < 0; ++r)
+      if (par[r] == at && rows[r] == picks[static_cast<size_t>(at)]) next = static_cast<int>(r);
+    if (next < 0) return n;
+    path[n++] = at = next;
+  }
 }
 
 }  // namespace
@@ -374,6 +424,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   xenithium::Fabric fab(loader, tp_devices("model35", false), g_queue_prof);
   if (!g_queue_prof) std::printf("model35: --queue-prof 0: no event profiling on the queues (walls as served; profiled lines read 0)\n");
   mo.loader = &loader;
+  q35_set_mlp_columns(mo, model, static_cast<int>(fab.size()));
   q35::Model m(fab, model, mo);
   const int C = m.cards();
   // "a / b" per card (TP2) or "a" (TP1), GiB
@@ -867,9 +918,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     while (static_cast<int64_t>(fill.size()) < at) fill.insert(fill.end(), corpus.begin(), corpus.end());
     fill.resize(static_cast<size_t>(at));
     const q35::ModelOptions keep = m.options();
-    m.use_slot(0);
-    m.reset();
-    m.prefill(fill.data(), static_cast<int>(fill.size()));
+    start_prompt(m, 0, fill);
     size_t cur = 0;
     std::vector<int32_t> tk;
     auto next_tokens = [&](int R) {
@@ -1248,11 +1297,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     while (static_cast<int64_t>(fill.size()) < at) fill.insert(fill.end(), corpus.begin(), corpus.end());
     fill.resize(static_cast<size_t>(at));
     const auto tf = std::chrono::steady_clock::now();
-    for (int sl = 0; sl < m.slots(); ++sl) {
-      m.use_slot(sl);
-      m.reset();
-      m.prefill(fill.data(), static_cast<int>(fill.size()));
-    }
+    for (int sl = 0; sl < m.slots(); ++sl) start_prompt(m, sl, fill);
     m.use_slot(0);
     std::printf("\nstep A/B: %d slot(s) prefilled to position %lld in %.1f s (native xenithium, %s)\n", m.slots(), static_cast<long long>(at),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tf).count(), m.cards() == 1 ? "one B70" : "two B70s");
@@ -1261,6 +1306,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     bool run_tree = false;  // The shape's segments are trees (shape_tree)
     int tree_par[xenithium::kernels::kStepRows32] = {-1};
     for (int r = 1; r < xenithium::kernels::kStepRows32; ++r) tree_par[r] = r <= 6 ? (r % 2 ? r - 1 : r - 2) : r - 1;
+    q35::Model::QsaStepRoute route{};  // the timed steps' segments by trained-QSA route, per shape
     auto run = [&](int S, int R, std::vector<double> *wall, std::vector<double> *sub, int count) {
       std::vector<int32_t> tk(static_cast<size_t>(S * R));
       std::vector<q35::Model::SeqRows> segs;
@@ -1270,7 +1316,10 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         for (int j = 0; j < S; ++j) segs[static_cast<size_t>(j)].tokens = tk.data() + j * R;
         const auto ts = std::chrono::steady_clock::now();
         m.verify_batch(segs);
-        if (wall) wall->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+        if (wall) {
+          wall->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+          route += m.qsa_step_route();
+        }
         if (sub) sub->push_back(m.submit_ms());
         m.accept_batch(std::vector<int>(static_cast<size_t>(S), 1));
       }
@@ -1279,14 +1328,11 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       const auto [S, R] = shapes[si];
       run_tree = shape_tree[si] != 0;
       if (g_step_reset && si > 0) {  // every shape from --at: a shape's walls do not carry the positions of the shapes before it
-        for (int sl = 0; sl < S; ++sl) {
-          m.use_slot(sl);
-          m.reset();
-          m.prefill(fill.data(), static_cast<int>(fill.size()));
-        }
+        for (int sl = 0; sl < S; ++sl) start_prompt(m, sl, fill);
         m.use_slot(0);
       }
       std::vector<std::vector<double>> wall(cases.size()), sub(cases.size());
+      route = {};
       const int64_t p_start = m.position(0);
       for (int rep = 0; rep < std::max(1, step_reps); ++rep)
         for (size_t ci = 0; ci < cases.size(); ++ci) {
@@ -1297,6 +1343,12 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       m.set_step_options(base_step);
       std::printf("step A/B %dx%d%s (%d rows) near position %lld, %d rounds x %d steps:\n", S, R, run_tree ? "t" : "", S * R, static_cast<long long>(m.position(0)),
                   std::max(1, step_reps), N);
+      if (m.trained_qsa()) {
+        // untracked = dense only because the slot's index was never started: the probe, not the route serving takes
+        const char *note = route.untracked > 0 ? " (WARNING: untracked segments time the dense fallback, not the served route)" : "";
+        std::printf("  trained-QSA route of the timed segments: %d sparse, %d dense by the route's rules, %d untracked%s\n", route.sparse,
+                    route.dense, route.untracked, note);
+      }
       std::printf("  | case | wall ms per step | submit ms |\n  | --- | --- | --- |\n");
       for (size_t ci = 0; ci < cases.size(); ++ci) std::printf("  | %s | %.3f | %.3f |\n", cases[ci].name.c_str(), median(wall[ci]), median(sub[ci]));
       for (int card = 0; card < C; ++card) {
@@ -1462,15 +1514,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         vms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
         int n = 1;
         if (tree) {
-          const auto &par = tpar;
           int path[k::kTreeRows] = {0};
-          for (int at = 0;;) {  // the child of the last accepted row whose token is that row's pick
-            int nx = -1;
-            for (int r = at + 1; r < R && nx < 0; ++r)
-              if (par[static_cast<size_t>(r)] == at && rows_t[static_cast<size_t>(r)] == pk[static_cast<size_t>(at)]) nx = r;
-            if (nx < 0) break;
-            path[n++] = at = nx;
-          }
+          n = tree_accept_path(tpar, std::span<const int32_t>(rows_t.data(), static_cast<size_t>(R)), pk, path);
           m.accept_tree(path, n);
           std::vector<int32_t> pp(pk.size());
           for (int r = 0; r < R; ++r) pp[static_cast<size_t>(r)] = pk[static_cast<size_t>(path[std::min(r, n - 1)])];
@@ -1578,10 +1623,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     double alone_ms = 0;
     int64_t alone_steps = 0;
     for (int i = 0; i < N; ++i) {
-      m.use_slot(0);
-      m.reset();
       const auto &p = pr[static_cast<size_t>(i)];
-      m.prefill(p.data(), static_cast<int>(p.size()));
+      start_prompt(m, 0, p);
       const int lr = static_cast<int>((p.size() - 1) % 4);
       ref[i].push_back(m.picks(0, lr + 1)[static_cast<size_t>(lr)]);
       const auto t0 = std::chrono::steady_clock::now();
@@ -1598,10 +1641,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     std::printf("\nseqs: %d sequences x %d tokens; alone: %.2f ms per 1-row step (%.1f tok/s)\n", N, T, alone_ms / alone_steps, 1e3 * alone_steps / alone_ms);
     auto prefill_all = [&](int depth, std::vector<std::vector<int32_t>> &out, std::vector<std::vector<int32_t>> *drafts) {
       for (int i = 0; i < N; ++i) {
-        m.use_slot(i);
-        m.reset();
         const auto &p = pr[static_cast<size_t>(i)];
-        m.prefill(p.data(), static_cast<int>(p.size()));
+        start_prompt(m, i, p);
         const int lr = static_cast<int>((p.size() - 1) % 4);
         out[i] = {m.picks(0, lr + 1)[static_cast<size_t>(lr)]};
         if (m.has_drafter()) {  // the prompt's last drafter row (its KV) even when nothing drafts
@@ -1749,7 +1790,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       if (m.dflash()) m.dflash()->clear_stages();  // --dflash-prof: the stepped passes only
       double ms = 0, vms = 0;
       int dprev = cyc ? 0 : d;  // the depth the drafts in dr were made at
-      int64_t steps = 0, emitted = 0;
+      int64_t steps = 0, emitted = 0, tree_segs = 0;  // tree_segs: verified segments that were draft trees
       std::vector<int> hist(static_cast<size_t>(sr) + 1, 0);
       const auto t0 = std::chrono::steady_clock::now();
       for (;;) {
@@ -1760,30 +1801,44 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         const int ns = static_cast<int>(who.size());
         const int ssr = 1 + dprev;  // this step's rows per segment
         std::vector<std::vector<int32_t>> rt(static_cast<size_t>(ns));
+        std::vector<std::vector<int>> tpar(static_cast<size_t>(ns));  // a segment's tree parents (empty: a chain)
         std::vector<q35::Model::SeqRows> segs;
         for (int s = 0; s < ns; ++s) {
           const int i = who[s];
           rt[s] = {out[i].back()};
           rt[s].insert(rt[s].end(), dr[i].begin(), dr[i].end());
           rt[s].resize(static_cast<size_t>(ssr), 0);
-          segs.push_back({i, rt[s].data(), ssr});
+          if (auto par = m.draft_parents(i); ssr > 1 && par.size() >= static_cast<size_t>(ssr)) tpar[s] = std::move(par);  // --dflash-tree-seqs
+          segs.push_back({i, rt[s].data(), ssr, tpar[s].empty() ? nullptr : tpar[s].data()});
         }
         const auto tv = std::chrono::steady_clock::now();
         m.verify_batch(segs);
         const auto pk = m.picks(0, ns * ssr);
         vms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
         std::vector<int> keep;
+        std::vector<std::array<int, k::kTreeRows>> paths(static_cast<size_t>(ns));
+        std::vector<const int *> tree_paths(static_cast<size_t>(ns), nullptr);
         std::vector<int32_t> nx(static_cast<size_t>(ns * ssr));
         for (int s = 0; s < ns; ++s) {
+          const std::span<const int32_t> spk(pk.data() + static_cast<size_t>(s * ssr), static_cast<size_t>(ssr));
+          auto &path = paths[static_cast<size_t>(s)];
           int n = 1;
-          while (n < ssr && static_cast<int>(dr[who[s]].size()) >= n && rt[s][static_cast<size_t>(n)] == pk[static_cast<size_t>(s * ssr + n - 1)]) ++n;
+          if (!tpar[s].empty()) {
+            n = tree_accept_path(tpar[s], rt[s], spk, path);
+            tree_paths[static_cast<size_t>(s)] = path.data();
+            ++tree_segs;
+          } else {
+            while (n < ssr && static_cast<int>(dr[who[s]].size()) >= n && rt[s][static_cast<size_t>(n)] == spk[static_cast<size_t>(n - 1)]) ++n;
+            std::iota(path.begin(), path.begin() + n, 0);
+          }
           keep.push_back(n);
           if (ssr > 1) ++hist[static_cast<size_t>(n)];  // cycles: the drafted steps only
-          for (int r = 0; r < n; ++r) out[who[s]].push_back(pk[static_cast<size_t>(s * ssr + r)]);
+          for (int r = 0; r < n; ++r) out[who[s]].push_back(spk[static_cast<size_t>(path[static_cast<size_t>(r)])]);
           emitted += n;
-          for (int r = 0; r < ssr; ++r) nx[static_cast<size_t>(s * ssr + r)] = pk[static_cast<size_t>(s * ssr + std::min(r, n - 1))];
+          // the next drafts read the picks in path order (accept_tree's re-laid rows; a chain's are in place)
+          for (int r = 0; r < ssr; ++r) nx[static_cast<size_t>(s * ssr + r)] = spk[static_cast<size_t>(path[static_cast<size_t>(std::min(r, n - 1))])];
         }
-        m.accept_batch(keep);
+        m.accept_batch(keep, tree_paths);
         const int dd = cyc ? (((steps / 8) & 1) ? d : 0) : d;
         auto d2 = m.draft_batch(nx.data(), dd);
         for (int s = 0; s < ns; ++s) dr[who[s]] = dd > 0 ? d2[static_cast<size_t>(s)] : std::vector<int32_t>{};
@@ -1806,8 +1861,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       if (m.dflash()) std::printf(" [deferred-context passes %d]", m.dflash()->flushes());
       if (m.drafter() && m.drafter()->defers()) std::printf(" [deferred MTP KV passes %d]", m.drafter()->flushes());
       for (int n = 1; n <= sr; ++n) std::printf(" %d:%d", n, hist[static_cast<size_t>(n)]);
-      std::printf("); verify %.2f ms + drafts %.2f ms per step; %.1f tok/s in all; tokens %s\n", vms / steps, (ms - vms) / steps, 1e3 * emitted / ms,
-                  same ? "== alone" : "DIFFER");
+      std::printf("; %lld tree segments); verify %.2f ms + drafts %.2f ms per step; %.1f tok/s in all; tokens %s\n", static_cast<long long>(tree_segs), vms / steps,
+                  (ms - vms) / steps, 1e3 * emitted / ms, same ? "== alone" : "DIFFER");
       check(same, "seqs: speculative batches (depth " + std::to_string(d) + ") == plain greedy alone, token for token");
       if (m.dflash() && g_dflash_prof && m.dflash()->stage_passes() > 0) {  // --dflash-prof 1: the pass's stages at this shape
         const auto *df = m.dflash();

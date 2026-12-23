@@ -12,7 +12,7 @@ constexpr Choice kSlotsChoices[] = {{"1"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}, 
 constexpr Choice kContextChoices[] = {{"8192"}, {"32768"}, {"65536"}, {"131072"}, {"262144"}, {"524288"}, {"1048576"}};
 constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kCardChoices[] = {{"0"}, {"1"}};
-constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
+constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b70", "Arc Pro B70 (32 cores, 32 GB)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
 constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"b70", "Arc Pro B70 (32 cores)"}, {"b65", "Arc Pro B65 (20 cores)"},
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
@@ -47,6 +47,9 @@ constexpr Choice kDirectLruChoices[] = {{"", "auto (when the cold experts do not
 constexpr Choice kPreloadColdChoices[] = {{"", "only when all cold experts fit"}, {"0", "never"}, {"1", "up to the bound"}};
 constexpr Choice kEngramNumaDupChoices[] = {{"auto", "auto (2-socket host with >= 2.5x table size free on Node 1)"},
     {"1", "force on (2-socket hosts)"}, {"0", "off"}};
+constexpr Choice kExpertCacheChoices[] = {{"auto", "auto (while some experts stay cold)"}, {"0", "off"}, {"512"}, {"1024"}};
+constexpr std::string_view kExpertCacheWords[] = {"auto"};
+constexpr Choice kExpertCacheKeepChoices[] = {{"1"}, {"0.75"}, {"1.5"}, {"2"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_SLOTS", .flag = "--slots", .label = "Slots", .group = Group::capacity, .kind = Kind::integer,
@@ -93,17 +96,22 @@ constexpr Setting kEntries[] = {
          "\n"
          "Tip: two servers on different cards and ports serve two copies of the model.\n"
          "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
-    {.key = "XEN_EMU_CARD", .flag = "--emu-card", .label = "Emulate card", .group = Group::capacity, .kind = Kind::choice,
-     .bounds = {.choices = kEmuCardChoices}, .bind = bind<&serve::Options::emu_card>(), .value_hint = "off|b65|b60|b50", .moves_memory = true,
+    {.key = "XEN_EMU_CARD", .flag = "--emu-card", .label = "Emulate card", .group = Group::capacity, .kind = Kind::choice_list,
+     .bounds = {.choices = kEmuCardChoices}, .bind = bind<&serve::Options::emu_card>(), .value_hint = "off|b70|b65|b60|b50[,...]",
+     .moves_memory = true,
      .brief = "Runs as another card on these B70s, for testing without it.\n"
          "\n"
          "`off`  the real cards\n"
+         "`b70`  Arc Pro B70: 32 Xe cores, 32 GB (a B70 as itself, for a list)\n"
          "`b65`  Arc Pro B65: 20 Xe cores, 32 GB\n"
          "`b60`  Arc Pro B60: 20 Xe cores, 24 GB\n"
          "`b50`  Arc Pro B50: 16 Xe cores, 16 GB\n"
+         "`off,b60`  one value per card, in the order of the load log's `card N:` lines: card 0 as it is, card 1 as a B60 (a pair of unlike "
+         "cards). A card past the list's end runs as it is.\n"
          "\n"
          "What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.\n"
-         "What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation."},
+         "What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation.\n"
+         "Note: unlike cards all run the launch shapes of the smallest, and each holds what the one with the least memory can."},
     {.key = "XEN_LAUNCH_PROFILE", .flag = "--launch-profile", .label = "Launch profile", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kLaunchProfileChoices}, .bind = bind<&serve::Options::launch_profile>(), .value_hint = "auto|b70|b65|b60|b50",
      .brief = "The kernels' launch shapes for another card's Xe cores, on this card's memory (for testing).\n"
@@ -145,6 +153,8 @@ constexpr Setting kEntries[] = {
          "What auto gives:\n"
          "- qwen35 / llama / flint: all the VRAM left after loading, at most slots x max context\n"
          "- qwen38, every expert in VRAM (TP4): all the VRAM left after loading, at most slots x max context\n"
+         "- qwen38, every expert in VRAM beside min(slots, 4) contexts: the VRAM left after loading and the step graphs' room, at least one "
+         "max context (fewer than min(slots, 4) contexts when that room would not fit beside them)\n"
          "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
          "least one max context\n"
          "\n"
@@ -225,7 +235,8 @@ constexpr Setting kEntries[] = {
          "The server records it while it serves. It counts the experts your requests use, saves the file every 60 s of decoding and at exit, and "
          "the next start puts the most used experts in GPU memory.\n"
          "\n"
-         "`auto`  this model's file in `.cache/experts/`\n"
+         "`auto`  this model's file in `~/.local/state/xenithium/experts/` (`$XDG_STATE_HOME/xenithium/experts/` when set), outside the "
+         "checkout: a new checkout or release keeps it\n"
          "`a path`  that file (also recorded)\n"
          "`empty`  the default placement, nothing recorded\n"
          "\n"
@@ -363,6 +374,30 @@ constexpr Setting kEntries[] = {
          "Gives: + decode speed when the traffic differs from what the ranking was recorded on, more with more streams.\n"
          "Takes: - 32 experts' worth of VRAM per card (the spare slots the copies land in), - a little PCIe traffic beside the cold reads.\n"
          "Output: identical. Off by itself on four cards (every expert in VRAM) and with the MoE CPU path."},
+    {.key = "XEN_EXPERT_CACHE", .flag = "--expert-cache", .label = "Expert cache in spare VRAM", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .choices = kExpertCacheChoices, .words = kExpertCacheWords}, .bind = bind_auto<&serve::Options::expert_cache, -1>(),
+     .unit = "blobs", .value_hint = "auto|N", .needs = {Capability::expert_tiering},
+     .brief = "qwen38 with experts that do not all fit in VRAM (a 16 GB card holds about a third of them): once the warm-up is done, the VRAM still "
+         "free on the card holds copies of the experts that live in host memory and were read the most in the last few decode steps. Every "
+         "two decode steps the most-read ones take the places of the least-read, copied in the background while the card generates. The host "
+         "keeps its copy, so an expert leaves the cache without a copy.\n"
+         "\n"
+         "`auto`  on while some experts stay cold: the free VRAM down to `XEN_EXPERT_CACHE_KEEP`\n"
+         "`0`  off\n"
+         "`N`  at most N experts\n"
+         "\n"
+         "Gives: + decode speed (fewer expert reads over PCIe), more with several streams.\n"
+         "Takes: - the VRAM `XEN_RESERVE` and the graphs left free after the warm-up, down to `XEN_EXPERT_CACHE_KEEP` (graphs recorded later "
+         "replace older ones instead of growing), - a little PCIe traffic beside the cold reads.\n"
+         "Output: identical. Off without the warm-up (`XEN_WARMUP`), on four cards (every expert in VRAM) and with the MoE CPU path."},
+    {.key = "XEN_EXPERT_CACHE_KEEP", .flag = "--expert-cache-keep", .label = "VRAM the expert cache leaves free", .group = Group::capacity,
+     .kind = Kind::real, .bounds = {.lo = 0, .hi = 30, .choices = kExpertCacheKeepChoices}, .bind = bind<&serve::Options::expert_cache_keep_gib>(),
+     .unit = "GiB/card", .value_hint = "GIB", .needs = {Capability::expert_tiering},
+     .brief = "qwen38 with the expert cache (`XEN_EXPERT_CACHE`): GiB of VRAM per card it leaves free after the warm-up, for the driver and "
+         "for buffers that grow later.\n"
+         "\n"
+         "Gives (more): + room if something else needs GPU memory.\n"
+         "Takes (more): - cached experts, so slower decode."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
     {.key = "XEN_WAIT_WARM_S", .flag = "--wait-warm", .label = "Wait for the cold-expert warm read", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0}, .bind = bind<&serve::Options::wait_warm_s>(), .unit = "s", .value_hint = "S", .hidden = true,

@@ -137,30 +137,33 @@ struct Comp {
   int td = 0, ta = 0;  // the current scan's tables
   int dc_pred = 0;
   std::vector<int16_t> coef;  // bw x bh blocks of 64 (natural order)
-  std::vector<uint8_t> pix;  // after the IDCT: (bw x 8) x (bh x 8)
+  UninitVector<uint8_t> pix;  // after the IDCT: (bw x 8) x (bh x 8), every sample written by it
 };
 
-inline uint8_t clamp8(int v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); }
+inline uint8_t clamp8(int64_t v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); }
 
-// The accurate integer IDCT (CONST_BITS 13, PASS1_BITS 2), dequantising on the way in.
+// The accurate integer IDCT (CONST_BITS 13, PASS1_BITS 2), dequantising on the way in. Products and sums are 64-bit:
+// a file's coefficient (int16) times its quantiser (up to 65535) already fills 31 bits, so the constants' products
+// overflow 32 bits on a hostile file; a valid file's values give the same results either way.
 void idct_islow(const int16_t *in, const uint16_t *q, uint8_t *out, int stride) {
+  using Acc = int64_t;
   constexpr int CB = 13, P1 = 2;
-  constexpr int32_t F0298 = 2446, F0390 = 3196, F0541 = 4433, F0765 = 6270, F0899 = 7373, F1175 = 9633, F1501 = 12299, F1847 = 15137, F1961 = 16069,
-                    F2053 = 16819, F2562 = 20995, F3072 = 25172;
-  auto descale = [](int64_t x, int n) { return static_cast<int32_t>((x + (int64_t(1) << (n - 1))) >> n); };
-  int32_t ws[64];
+  constexpr Acc F0298 = 2446, F0390 = 3196, F0541 = 4433, F0765 = 6270, F0899 = 7373, F1175 = 9633, F1501 = 12299, F1847 = 15137, F1961 = 16069,
+                F2053 = 16819, F2562 = 20995, F3072 = 25172;
+  auto descale = [](Acc x, int n) { return (x + (Acc{1} << (n - 1))) >> n; };
+  Acc ws[64];
   for (int c = 0; c < 8; ++c) {
-    auto Q = [&](int r) { return static_cast<int32_t>(in[r * 8 + c]) * q[r * 8 + c]; };
-    int32_t z2 = Q(2), z3 = Q(6);
-    int32_t z1 = (z2 + z3) * F0541;
-    int32_t tmp2 = z1 + z3 * -F1847, tmp3 = z1 + z2 * F0765;
+    auto Q = [&](int r) { return static_cast<Acc>(in[r * 8 + c]) * q[r * 8 + c]; };
+    Acc z2 = Q(2), z3 = Q(6);
+    Acc z1 = (z2 + z3) * F0541;
+    Acc tmp2 = z1 + z3 * -F1847, tmp3 = z1 + z2 * F0765;
     z2 = Q(0), z3 = Q(4);
-    int32_t tmp0 = (z2 + z3) * (1 << CB), tmp1 = (z2 - z3) * (1 << CB);
-    const int32_t t10 = tmp0 + tmp3, t13 = tmp0 - tmp3, t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
+    Acc tmp0 = (z2 + z3) * (Acc{1} << CB), tmp1 = (z2 - z3) * (Acc{1} << CB);
+    const Acc t10 = tmp0 + tmp3, t13 = tmp0 - tmp3, t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
     tmp0 = Q(7), tmp1 = Q(5), tmp2 = Q(3), tmp3 = Q(1);
     z1 = tmp0 + tmp3, z2 = tmp1 + tmp2, z3 = tmp0 + tmp2;
-    int32_t z4 = tmp1 + tmp3;
-    const int32_t z5 = (z3 + z4) * F1175;
+    Acc z4 = tmp1 + tmp3;
+    const Acc z5 = (z3 + z4) * F1175;
     tmp0 *= F0298, tmp1 *= F2053, tmp2 *= F3072, tmp3 *= F1501;
     z1 *= -F0899, z2 *= -F2562, z3 *= -F1961, z4 *= -F0390;
     z3 += z5, z4 += z5;
@@ -175,16 +178,16 @@ void idct_islow(const int16_t *in, const uint16_t *q, uint8_t *out, int stride) 
     ws[4 * 8 + c] = descale(t13 - tmp0, CB - P1);
   }
   for (int r = 0; r < 8; ++r) {
-    const int32_t *w = ws + r * 8;
-    int32_t z2 = w[2], z3 = w[6];
-    int32_t z1 = (z2 + z3) * F0541;
-    int32_t tmp2 = z1 + z3 * -F1847, tmp3 = z1 + z2 * F0765;
-    int32_t tmp0 = (w[0] + w[4]) * (1 << CB), tmp1 = (w[0] - w[4]) * (1 << CB);
-    const int32_t t10 = tmp0 + tmp3, t13 = tmp0 - tmp3, t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
+    const Acc *w = ws + r * 8;
+    Acc z2 = w[2], z3 = w[6];
+    Acc z1 = (z2 + z3) * F0541;
+    Acc tmp2 = z1 + z3 * -F1847, tmp3 = z1 + z2 * F0765;
+    Acc tmp0 = (w[0] + w[4]) * (Acc{1} << CB), tmp1 = (w[0] - w[4]) * (Acc{1} << CB);
+    const Acc t10 = tmp0 + tmp3, t13 = tmp0 - tmp3, t11 = tmp1 + tmp2, t12 = tmp1 - tmp2;
     tmp0 = w[7], tmp1 = w[5], tmp2 = w[3], tmp3 = w[1];
     z1 = tmp0 + tmp3, z2 = tmp1 + tmp2, z3 = tmp0 + tmp2;
-    int32_t z4 = tmp1 + tmp3;
-    const int32_t z5 = (z3 + z4) * F1175;
+    Acc z4 = tmp1 + tmp3;
+    const Acc z5 = (z3 + z4) * F1175;
     tmp0 *= F0298, tmp1 *= F2053, tmp2 *= F3072, tmp3 *= F1501;
     z1 *= -F0899, z2 *= -F2562, z3 *= -F1961, z4 *= -F0390;
     z3 += z5, z4 += z5;
@@ -202,21 +205,21 @@ void idct_islow(const int16_t *in, const uint16_t *q, uint8_t *out, int stride) 
   }
 }
 
-// One component plane upsampled to the image's size (W x H) by (fh, fv) (the max factors over this one's).
-void upsample(const Comp &c, int fh, int fv, int W, int H, std::vector<uint8_t> &out) {
-  out.assign(static_cast<size_t>(W) * H, 0);
+// Rows [y0, y1) of one component plane upsampled to the image's size (W x H, `out` already that size) by (fh, fv) (the
+// max factors over this one's). Each output row reads the component's rows only, so rows can run in any order.
+void upsample_rows(const Comp &c, int fh, int fv, int W, UninitVector<uint8_t> &out, int64_t y0, int64_t y1) {
   const int stride = c.bw * 8, cw = c.w, ch = c.hgt;
   auto at = [&](int y, int x) -> int { return c.pix[static_cast<size_t>(std::clamp(y, 0, ch - 1)) * stride + std::clamp(x, 0, cw - 1)]; };
   const bool fancy = cw > 2;
   if (fh == 1 && fv == 1) {
-    for (int y = 0; y < H; ++y)
+    for (int y = static_cast<int>(y0); y < y1; ++y)
       for (int x = 0; x < W; ++x) out[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(at(y, x));
     return;
   }
   // a row of the horizontally-upsampled plane at component row `y` (h2v1 fancy or replication), width 2 x cw
   std::vector<int> row(static_cast<size_t>(cw) * 2 + 2);
   if (fancy && fh == 2 && fv == 1) {
-    for (int y = 0; y < H; ++y) {
+    for (int y = static_cast<int>(y0); y < y1; ++y) {
       const int sy = y;
       int *o = row.data();
       o[0] = at(sy, 0);
@@ -233,7 +236,7 @@ void upsample(const Comp &c, int fh, int fv, int W, int H, std::vector<uint8_t> 
     return;
   }
   if (fancy && fh == 2 && fv == 2) {
-    for (int y = 0; y < H; ++y) {
+    for (int y = static_cast<int>(y0); y < y1; ++y) {
       const int sy = y >> 1, other = (y & 1) ? sy + 1 : sy - 1;  // nearer row, further row
       auto col = [&](int x) { return at(sy, x) * 3 + at(other, x); };
       int *o = row.data();
@@ -254,22 +257,102 @@ void upsample(const Comp &c, int fh, int fv, int W, int H, std::vector<uint8_t> 
     return;
   }
   if (fh == 1 && fv == 2) {  // h1v2: the vertical triangle filter
-    for (int y = 0; y < H; ++y) {
+    for (int y = static_cast<int>(y0); y < y1; ++y) {
       const int sy = y >> 1, other = (y & 1) ? sy + 1 : sy - 1, bias = (y & 1) ? 2 : 1;
       for (int x = 0; x < W; ++x)
         out[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(fancy ? (at(sy, x) * 3 + at(other, x) + bias) >> 2 : at(sy, x));
     }
     return;
   }
-  for (int y = 0; y < H; ++y)  // replication (any other ratio, or a plane too narrow for the filter)
+  for (int y = static_cast<int>(y0); y < y1; ++y)  // replication (any other ratio, or a plane too narrow for the filter)
     for (int x = 0; x < W; ++x) out[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(at(y / fv, x / fh));
 }
 
+// Block rows [by0, by1) of one component: dequantised and inverse-transformed into its sample plane.
+void idct_block_rows(Comp &k, const uint16_t *q, int64_t by0, int64_t by1) {
+  for (int64_t by = by0; by < by1; ++by)
+    for (int bx = 0; bx < k.bw; ++bx)
+      idct_islow(k.coef.data() + (static_cast<size_t>(by) * k.bw + bx) * 64, q, k.pix.data() + static_cast<size_t>(by) * 8 * k.bw * 8 + bx * 8, k.bw * 8);
+}
+
+// YCbCr -> RGB tables (16-bit fixed point).
+struct YccTables {
+  int cr_r[256] = {}, cb_b[256] = {}, cr_g[256] = {}, cb_g[256] = {};
+  YccTables() {
+    auto FIX = [](double x) { return static_cast<int>(x * 65536 + 0.5); };
+    for (int i = 0; i < 256; ++i) {
+      const int x = i - 128;
+      cr_r[i] = (FIX(1.40200) * x + 32768) >> 16;
+      cb_b[i] = (FIX(1.77200) * x + 32768) >> 16;
+      cr_g[i] = -FIX(0.71414) * x;
+      cb_g[i] = -FIX(0.34414) * x + 32768;
+    }
+  }
+};
+const YccTables &ycc_tables() {
+  static const YccTables t;
+  return t;
+}
+
+// How a 3- or 4-component frame's planes become RGB.
+struct ColourForm {
+  bool ycc = false;  // the first three planes are YCbCr (else RGB / CMY as stored)
+  bool cmyk = false;  // a fourth plane: K
+  bool adobe_inverted = false;  // an Adobe file's CMYK, stored inverted
+};
+
+// Pixels [i0, i1) of the upsampled planes to RGB.
+void planes_to_rgb(const std::vector<UninitVector<uint8_t>> &pl, const ColourForm &form, uint8_t *rgb, size_t i0, size_t i1) {
+  const YccTables &t = ycc_tables();
+  for (size_t i = i0; i < i1; ++i) {
+    int r, g, b;
+    if (form.ycc) {
+      const int y = pl[0][i], cb = pl[1][i], cr = pl[2][i];
+      r = clamp8(y + t.cr_r[cr]), g = clamp8(y + ((t.cb_g[cb] + t.cr_g[cr]) >> 16)), b = clamp8(y + t.cb_b[cb]);
+    } else {
+      r = pl[0][i], g = pl[1][i], b = pl[2][i];
+    }
+    if (form.cmyk) {
+      // CMYK (YCCK converted to CMY: 255 - RGB): Adobe files store inverted values; they are read as
+      // C = 255 - stored, then RGB = (255 - K') - C x (255 - K') / 255 with K' = 255 - stored K (DIV255 rounding)
+      int c, mm, yy;
+      if (form.ycc) c = 255 - r, mm = 255 - g, yy = 255 - b;
+      else c = r, mm = g, yy = b;
+      int k = pl[3][i];
+      if (form.adobe_inverted) c = 255 - c, mm = 255 - mm, yy = 255 - yy, k = 255 - k;
+      const int nk = 255 - k;
+      auto md = [](int a, int bb) { const int t2 = a * bb + 128; return ((t2 >> 8) + t2) >> 8; };
+      r = clamp8(nk - md(c, nk)), g = clamp8(nk - md(mm, nk)), b = clamp8(nk - md(yy, nk));
+    }
+    rgb[3 * i] = static_cast<uint8_t>(r), rgb[3 * i + 1] = static_cast<uint8_t>(g), rgb[3 * i + 2] = static_cast<uint8_t>(b);
+  }
+}
+
+// A block row is 8 pixel rows.
+constexpr int64_t kBlockRowsPerRangeMin = kImageRowsPerRangeMin / 8;
+
 uint16_t be16(const uint8_t *p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
+
+// A bound on the work a file's scans buy: the blocks decoded over all scans, as passes over the frame's blocks. A
+// progressive file reads each component in about ten scans (a 4:2:0 file's whole set is about six passes); a scan
+// may carry no entropy data at all and still costs a pass (the reader decodes zeros), so a file past 64 passes is
+// built to burn the prepare thread's time.
+constexpr int64_t kMaxScanPasses = 64;
+
+// The blocks one scan decodes: a one-component scan the component's own blocks, an interleaved one every MCU's.
+int64_t scan_blocks(const std::vector<Comp *> &scan, int mcux, int mcuy) {
+  if (scan.size() == 1) return int64_t{(scan[0]->w + 7) / 8} * ((scan[0]->hgt + 7) / 8);
+  int64_t per_mcu = 0;
+  for (const Comp *k : scan) per_mcu += k->h * k->v;
+  return per_mcu * mcux * mcuy;
+}
+
+// The largest DC difference category a 16-bit coefficient has; extend() takes at most this many bits.
+constexpr int kMaxDcCategory = 16;
 
 }  // namespace
 
-bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
+bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err, Workers &workers) {
   uint16_t qt[4][64] = {};
   HuffTable dc[4], ac[4];
   std::vector<Comp> comps;
@@ -277,6 +360,8 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
   bool progressive = false, frame = false;
   int adobe = -1;  // the Adobe marker's transform (-1: none)
   int orientation = 1;
+  int64_t scan_blocks_left = 0;  // kMaxScanPasses over the frame's blocks, less what the scans so far decoded
+  bool bad_dc = false;  // a DC difference category past kMaxDcCategory
   size_t p = 2;
   auto fail = [&](const char *m) { err = std::string("JPEG: ") + m; return false; };
   for (;;) {
@@ -331,7 +416,7 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
       H = be16(s + 1), W = be16(s + 3);
       const int nc = s[5];
       if (W <= 0 || H <= 0) return fail("bad dimensions (DNL is not supported)");
-      if (static_cast<int64_t>(W) * H > kImageMaxPixels) return err = "image too large (" + std::to_string(W) + " x " + std::to_string(H) + " pixels)", false;
+      if (static_cast<int64_t>(W) * H > kImageMaxPixels) return err = image_too_large(W, H), false;
       if ((nc != 1 && nc != 3 && nc != 4) || sl < 6 + static_cast<size_t>(nc) * 3) return fail("unsupported component count");
       comps.resize(static_cast<size_t>(nc));
       for (int c = 0; c < nc; ++c) {
@@ -345,10 +430,11 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
         k.bw = mcux * k.h, k.bh = mcuy * k.v;
         k.w = (W * k.h + hmax - 1) / hmax, k.hgt = (H * k.v + vmax - 1) / vmax;
         k.coef.assign(static_cast<size_t>(k.bw) * k.bh * 64, 0);
+        scan_blocks_left += kMaxScanPasses * k.bw * k.bh;
       }
     } else if (m == 0xDA) {  // SOS
       if (!frame) return fail("scan before frame");
-      const int ns = s[0];
+      const int ns = sl > 0 ? s[0] : 0;
       if (ns < 1 || ns > 4 || sl < 4 + static_cast<size_t>(ns) * 2) return fail("bad SOS");
       std::vector<Comp *> sc;
       for (int i = 0; i < ns; ++i) {
@@ -361,6 +447,8 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
         if (k->td > 3 || k->ta > 3) return fail("bad SOS tables");
         sc.push_back(k);
       }
+      scan_blocks_left -= scan_blocks(sc, mcux, mcuy);
+      if (scan_blocks_left < 0) return fail("more scans than an image needs (the decode is capped at 64 passes over the frame's blocks)");
       const int Ss = s[1 + 2 * ns], Se = s[2 + 2 * ns], Ah = s[3 + 2 * ns] >> 4, Al = s[3 + 2 * ns] & 15;
       if (!progressive && (Ss != 0 || Se != 63)) return fail("bad baseline scan");
       if (progressive && (Se > 63 || Ss > Se || (Ss == 0 && Se != 0) || (Ss > 0 && ns != 1) || Al > 13)) return fail("bad progressive scan");
@@ -372,11 +460,17 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
       BitReader br{d, n, p};
       int eobrun = 0;
       auto block_at = [](Comp &k, int bx, int by) { return k.coef.data() + (static_cast<size_t>(by) * k.bw + bx) * 64; };
+      // the component's DC after the next difference; kept in int16 range (the coefficient's own), so a file of
+      // millions of blocks cannot overflow the running sum. Wrapping is what the int16 store did to the sum anyway.
+      auto next_dc = [&](Comp &k) {
+        const int t = br.decode(dc[k.td]);
+        if (t > kMaxDcCategory) bad_dc = true;
+        else k.dc_pred = static_cast<int16_t>(k.dc_pred + br.extend(t));
+        return k.dc_pred;
+      };
       auto decode_block = [&](Comp &k, int16_t *b) {
         if (!progressive) {
-          const int t = br.decode(dc[k.td]);
-          k.dc_pred += br.extend(t);
-          b[0] = static_cast<int16_t>(k.dc_pred);
+          b[0] = static_cast<int16_t>(next_dc(k));
           const HuffTable &A = ac[k.ta];
           for (int z = 1; z < 64;) {
             const int rs = br.decode(A), r = rs >> 4, sz = rs & 15;
@@ -393,9 +487,7 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
         }
         if (Ss == 0) {  // DC scans
           if (Ah == 0) {
-            const int t = br.decode(dc[k.td]);
-            k.dc_pred += br.extend(t);
-            b[0] = static_cast<int16_t>(k.dc_pred * (1 << Al));
+            b[0] = static_cast<int16_t>(next_dc(k) * (1 << Al));
           } else if (br.get(1)) {
             b[0] = static_cast<int16_t>(b[0] | (1 << Al));
           }
@@ -485,6 +577,7 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
             if (mx + 1 < mcux || my + 1 < mcuy) restart_point();
           }
       }
+      if (bad_dc) return fail("corrupt DC code (a difference category past 16)");
       // continue after the entropy-coded data: the next marker that is not a restart
       p = br.pos;
       while (p + 1 < n && !(d[p] == 0xFF && d[p + 1] != 0 && !(d[p + 1] >= 0xD0 && d[p + 1] <= 0xD7))) ++p;
@@ -494,62 +587,32 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
   }
   if (!frame) return fail("no frame");
   for (auto &k : comps) {
-    k.pix.assign(static_cast<size_t>(k.bw) * 8 * k.bh * 8, 0);
-    for (int by = 0; by < k.bh; ++by)
-      for (int bx = 0; bx < k.bw; ++bx)
-        idct_islow(k.coef.data() + (static_cast<size_t>(by) * k.bw + bx) * 64, qt[k.tq], k.pix.data() + static_cast<size_t>(by) * 8 * k.bw * 8 + bx * 8, k.bw * 8);
+    k.pix.clear(), k.pix.resize(static_cast<size_t>(k.bw) * 8 * k.bh * 8);
+    workers.for_ranges(k.bh, kBlockRowsPerRangeMin, [&](int64_t by0, int64_t by1) { idct_block_rows(k, qt[k.tq], by0, by1); });
   }
   const int nc = static_cast<int>(comps.size());
-  std::vector<std::vector<uint8_t>> pl(static_cast<size_t>(nc));
-  for (int c = 0; c < nc; ++c) upsample(comps[static_cast<size_t>(c)], hmax / comps[static_cast<size_t>(c)].h, vmax / comps[static_cast<size_t>(c)].v, W, H, pl[static_cast<size_t>(c)]);
+  std::vector<UninitVector<uint8_t>> pl(static_cast<size_t>(nc));  // every sample written by upsample_rows
+  for (int c = 0; c < nc; ++c) {
+    const Comp &k = comps[static_cast<size_t>(c)];
+    UninitVector<uint8_t> &plane = pl[static_cast<size_t>(c)];
+    plane.resize(static_cast<size_t>(W) * H);
+    workers.for_ranges(H, kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) { upsample_rows(k, hmax / k.h, vmax / k.v, W, plane, y0, y1); });
+  }
   out.w = W, out.h = H, out.orientation = orientation;
-  const size_t px = static_cast<size_t>(W) * H;
   if (nc == 1) {
     out.channels = 1;
     out.px = std::move(pl[0]);
     return true;
   }
-  // YCbCr -> RGB tables (16-bit fixed point)
-  static int cr_r[256], cb_b[256], cr_g[256], cb_g[256];
-  static bool tables = [] {
-    auto FIX = [](double x) { return static_cast<int>(x * 65536 + 0.5); };
-    for (int i = 0; i < 256; ++i) {
-      const int x = i - 128;
-      cr_r[i] = (FIX(1.40200) * x + 32768) >> 16;
-      cb_b[i] = (FIX(1.77200) * x + 32768) >> 16;
-      cr_g[i] = -FIX(0.71414) * x;
-      cb_g[i] = -FIX(0.34414) * x + 32768;
-    }
-    return true;
-  }();
-  (void)tables;
   // RGB by the Adobe marker (transform 0) or the component ids 'R' 'G' 'B'; otherwise YCbCr (YCCK for 4 with transform 2)
   const bool rgb = nc == 3 && (adobe == 0 || (comps[0].id == 'R' && comps[1].id == 'G' && comps[2].id == 'B'));
-  const bool ycc = nc == 3 ? !rgb : adobe == 2;
+  const ColourForm form{.ycc = nc == 3 ? !rgb : adobe == 2, .cmyk = nc == 4, .adobe_inverted = adobe >= 0};
   out.channels = 3;
-  out.px.resize(px * 3);
-  for (size_t i = 0; i < px; ++i) {
-    int r, g, b;
-    if (ycc) {
-      const int y = pl[0][i], cb = pl[1][i], cr = pl[2][i];
-      r = clamp8(y + cr_r[cr]), g = clamp8(y + ((cb_g[cb] + cr_g[cr]) >> 16)), b = clamp8(y + cb_b[cb]);
-    } else {
-      r = pl[0][i], g = pl[1][i], b = pl[2][i];
-    }
-    if (nc == 4) {
-      // CMYK (YCCK converted to CMY: 255 - RGB): Adobe files store inverted values; they are read as
-      // C = 255 - stored, then RGB = (255 - K') - C x (255 - K') / 255 with K' = 255 - stored K (DIV255 rounding)
-      int c, mm, yy;
-      if (ycc) c = 255 - r, mm = 255 - g, yy = 255 - b;
-      else c = r, mm = g, yy = b;
-      int k = pl[3][i];
-      if (adobe >= 0) c = 255 - c, mm = 255 - mm, yy = 255 - yy, k = 255 - k;
-      const int nk = 255 - k;
-      auto md = [](int a, int bb) { const int t = a * bb + 128; return ((t >> 8) + t) >> 8; };
-      r = clamp8(nk - md(c, nk)), g = clamp8(nk - md(mm, nk)), b = clamp8(nk - md(yy, nk));
-    }
-    out.px[3 * i] = static_cast<uint8_t>(r), out.px[3 * i + 1] = static_cast<uint8_t>(g), out.px[3 * i + 2] = static_cast<uint8_t>(b);
-  }
+  out.px.resize(static_cast<size_t>(W) * H * 3);
+  const auto row_px = static_cast<size_t>(W);
+  workers.for_ranges(H, kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) {
+    planes_to_rgb(pl, form, out.px.data(), static_cast<size_t>(y0) * row_px, static_cast<size_t>(y1) * row_px);
+  });
   return true;
 }
 

@@ -18,6 +18,9 @@ constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
 constexpr Choice kYarnTiersChoices[] = {{"on"}, {"off"}};
+// suggestions: any A:B of whole card weights is a value (serve/tp_split.hpp)
+constexpr Choice kTpSplitChoices[] = {{"even", "even (each card half)"}, {"auto", "auto (by the two cards' kinds)"}, {"3:2", "3:2 (card 0 the wider part)"},
+    {"2:3", "2:3 (card 1 the wider part)"}};
 constexpr Choice kW4ItemsChoices[] = {{"512"}, {"1024"}};
 constexpr Choice kAttnSelectChoices[] = {{"0", "off (dense)"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kSelectHeadsChoices[] = {{"auto", "auto (each request measures its heads)"}, {"same", "same (the count for every head)"}};
@@ -47,8 +50,9 @@ constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has
     {"int8", "int8 rows (converted at load)"}, {"int4", "int4 g128 GPTQ (lm_head.qweight, numerics change)"},
     {"int4-rescore", "int4 scores + int8 rescore of the top tiles (two-stage)"}};
 constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
-constexpr Choice kQsaPrefillChoices[] = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
-constexpr Choice kQsaPrefillRowsChoices[] = {{"64"}, {"128"}, {"256"}};
+constexpr Choice kQsaPrefillChoices[] = {{"auto", "auto (xmx where it is built)"}, {"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
+constexpr Choice kQsaPrefillRowsChoices[] = {{"auto", "auto (256 on xmx, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"4096"}};
+constexpr std::string_view kQsaPrefillRowsWords[] = {"auto"};
 constexpr Choice kCsaKvFmtChoices[] = {{"bf16", "bf16 (default, 1024 B per latent row)"},
     {"fp8", "FP8 E4M3 with per-32 bf16 block scales (~1.88x smaller)"},
     {"fp4", "FP4 E2M1 with per-32 bf16 block scales (~3.56x smaller)"}};
@@ -198,6 +202,28 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (bf16): + prompt reading speed.\n"
          "Takes (bf16): - exactness: a small numerics change."},
+    {.key = "XEN_TP_SPLIT", .flag = "--tp-split", .label = "Split between two cards", .group = Group::numerics, .kind = Kind::text,
+     .bounds = {.choices = kTpSplitChoices}, .bind = bind<&serve::Options::tp_split>(), .value_hint = "even|auto|A:B",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
+     .brief = "Two cards: how the cards share the part of a model that can follow unlike cards. qwen38: the columns of every routed expert (a card "
+         "with more memory takes the wider part, so more experts stay in VRAM). The dense 27B: the MLP's column groups (the larger card takes more "
+         "of them, so the smaller card reads fewer bytes a step and keeps more memory for the KV pool).\n"
+         "\n"
+         "`even`  each card half (the default)\n"
+         "`auto`  qwen38: the split that keeps the most experts in VRAM on these two cards. The dense 27B: the split at which both cards read "
+         "their weights in the same time, by the bandwidth of each card's kind. Cards that are alike take `even`\n"
+         "`A:B`  card weights, card 0's first, rounded to the nearest split the kernels take (`4:3` gives 384:256 of 640 expert columns, or 78:58 "
+         "of the dense 27B's 136 MLP column groups)\n"
+         "\n"
+         "Gives (uneven): + on a pair of unlike cards, experts in VRAM (qwen38) or KV pool tokens (the dense 27B).\n"
+         "Takes (uneven): - exactness: the cards' sums are cut at another column, so the output changes in the last bits. The wider card runs "
+         "more of every expert or MLP layer.\n"
+         "Needs: two cards. qwen38: Flash-Next's int4 experts (640 columns) on their default numerics; refused with an uneven split: one or four "
+         "cards, `XEN_PREFILL_MOE` `w4a8` or `w4a16-fast`, `XEN_DECODE_MOE` other than `w4a16`, `XEN_PREFILL_OWNER_ROWS`, FP8 or rotated "
+         "experts, other expert widths, and expert blobs packed ahead for two equal halves when the checkpoint's own expert tensors are gone. "
+         "The dense 27B: no card takes under 52 of the 136 groups; refused with an uneven split: one card, a LoRA adapter, `XEN_DECODE_W4` `a8`.\n"
+         "Note: the load log's `routed experts split` or `dense MLP split` line names the split asked for and the one in effect. Archs llama and "
+         "flint take `even` only."},
     {.key = "XEN_YARN_TIERS", .flag = "--yarn-tiers", .label = "YaRN per request", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kYarnTiersChoices}, .bind = bind<&serve::Options::yarn_tiers>(), .value_hint = "on|off", .needs = {Capability::yarn},
      .brief = "qwen35, qwen38 and Nanbeige, for a max context past the trained length (262,144 tokens; Nanbeige 524,288): YaRN per request. flint "
@@ -295,7 +321,7 @@ constexpr Setting kEntries[] = {
          "Needs: `int8` and `int8-fast` need an int8 KV cache. With page selection (`XEN_ATTN_SELECT`) only `auto`, `exact` and `int8-fast` run."},
     {.key = "XEN_PREFILL_ATTN", .flag = "--prefill-attn", .label = "Prefill attention", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillAttnChoices}, .bind = bind<&serve::Options::prefill_attn>(), .value_hint = "auto|exact|fast|int8|int8-fast|onednn",
-     .needs = {Capability::gqa_prefill}, .output = Output::numerics, .moves_memory = true,
+     .needs = {Capability::gqa_prefill}, .output = Output::numerics, .moves_memory = true, .hidden = true,
      .brief = "qwen35 / flint: how attention is computed while reading the prompt.\n"
          "\n"
          "`auto`  the fastest safe choice for the KV precision: `int8-fast` on an int8 KV, `fast` on bf16 and on flint\n"
@@ -557,26 +583,30 @@ constexpr Setting kEntries[] = {
          "read it.\n"
          "Output: identical."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
-     .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
-     .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
+     .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "auto|simd|xmx", .needs = {Capability::qsa_prompt},
+     .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true, .hidden = true,
      .brief = "qwen38: the kernel of the prompt's attention.\n"
          "\n"
+         "`auto`  `xmx` where it is built for the card's shape, else `simd`\n"
          "`simd`  widens the stored KV to bf16 and multiplies in bf16\n"
-         "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8-v4 and 8 or 6 query heads per KV head on a card: "
-         "Qwen4 on one or two cards, Flash-Next on four with `XEN_KV_SPLIT` heads; the server refuses it otherwise)\n"
+         "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8 or int8-v4 and 6, 8 or 12 query heads per KV "
+         "head on a card, or `XEN_KV_SPLIT` tokens with one KV head and its 12: Qwen4 on one or two cards, Flash-Next on one, two or four; "
+         "the server refuses it otherwise)\n"
          "\n"
          "Gives (xmx): + prompt reading speed.\n"
          "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd`.\n"
-         "Output: a numerics change with `xmx`."},
+         "Output: a numerics change with `xmx` (and `auto` where it takes `xmx`) against `simd`."},
     {.key = "XEN_QSA_PREFILL_ROWS", .flag = "--qsa-prefill-rows", .label = "Prompt attention rows per launch", .group = Group::numerics,
-     .kind = Kind::integer, .bounds = {.lo = 64, .multiple_of = 64, .choices = kQsaPrefillRowsChoices}, .bind = bind<&serve::Options::qsa_prefill_rows>(),
-     .unit = "rows", .value_hint = "N", .needs = {Capability::qsa_prompt}, .unsupported = Unsupported::refused, .moves_memory = true,
+     .kind = Kind::integer, .bounds = {.lo = 64, .multiple_of = 64, .choices = kQsaPrefillRowsChoices, .words = kQsaPrefillRowsWords},
+     .bind = bind_auto<&serve::Options::qsa_prefill_rows, serve::kQsaPrefillRowsAuto>(), .unit = "rows", .value_hint = "auto|N",
+     .needs = {Capability::qsa_prompt}, .unsupported = Unsupported::refused, .moves_memory = true, .hidden = true,
      .brief = "qwen38: how many prompt rows one launch of the prompt's attention covers, a multiple of 64. More rows per launch start fewer kernels.\n"
          "\n"
+         "`auto`  256 on `xmx` (its kernel needs many rows to fill the card), 64 on `simd`\n"
          "`64`  one launch per 64 rows\n"
          "\n"
          "Gives (more): + prompt reading speed.\n"
-         "Takes (more): - VRAM for the attention's partial results of that many rows (allocated before the KV pool).\n"
+         "Takes (more): - VRAM for the attention's partial results (`simd`) or the queries' codes (`xmx`) of that many rows (allocated before the KV pool).\n"
          "Output: identical at any value."},
 };
 

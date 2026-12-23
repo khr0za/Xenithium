@@ -198,7 +198,7 @@ start() {
   fi
   need_binary
   [[ $addr == *:* ]] || die "ADDR is HOST:PORT (e.g. 127.0.0.1:8800 or 0.0.0.0:8800), not '$addr'"
-  mkdir -p "$state"
+  mkdir -p "$state" && chmod 700 "$state"  # launch settings, plans and logs: this account's alone
   [[ -f $log_file ]] && mv -f "$log_file" "$log_file.1"
   # setsid: the console outlives this shell and the terminal it was started from.
   setsid "$bin" --root "$root" --web "$addr" --console-env "$root/$config" "$@" >>"$log_file" 2>&1 </dev/null &

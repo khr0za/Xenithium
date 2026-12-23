@@ -3,9 +3,9 @@
 # .cpp in the family's list: SOURCES (128 GRF), XL (only kernels that spill at 128 GRF) or REF (exact host references).
 #
 # Why two device libraries: the grf_size<256> kernel property does not reach ESIMD kernels under AOT (every kernel
-# compiled at 128 GRF), so the 256-GRF kernels live in a shared library whose device image is compiled with
-# -doubleGRF; the static kernels keep 128 GRF. Only kernels that spill at 128 belong in XL: at 256 a kernel gets half
-# the threads per EU, which slows a kernel that does not spill.
+# compiled at 128 GRF), so the 256-GRF kernels live in a library whose device image is compiled with -doubleGRF; the
+# other kernels keep 128 GRF. Only kernels that spill at 128 belong in XL: at 256 a kernel gets half the threads per EU,
+# which slows a kernel that does not spill. Both libraries are shared: their device code is compiled once per build.
 
 xenithium_kernel_family(gemm
   SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp w8g32.cpp mlp.cpp w4kn_rows.cpp lora.cpp block_scaled.cpp
@@ -22,12 +22,12 @@ xenithium_kernel_family(linear_attention
 xenithium_kernel_family(moe
   SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_i8.cpp moe_iq.cpp moe_pairs.cpp inkling2.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_iq_rows.cpp moe_rows_fp8_blk.cpp
-  REF     moe_cpu.cpp fp8_experts.cpp i8_experts.cpp moe_iq_ref.cpp moe_cpu_iq.cpp inkling2_ref.cpp)
+  REF     moe_cpu.cpp fp8_experts.cpp i8_experts.cpp moe_iq_ref.cpp moe_cpu_iq.cpp inkling2_ref.cpp tp_blob.cpp)
 # the IQ MoE kernels keep the written order of their products and sums (no reassociation; contraction stays): a row has
 # the same bits in every kernel that computes it (moe_iq.cpp, "one row, the same bits")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_iq.cpp PROPERTIES COMPILE_OPTIONS "-fno-associative-math")
 xenithium_kernel_family(residual
-  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp mhc.cpp inkling2.cpp
+  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp hc_steer.cpp hc_steer_ref.cpp mhc.cpp inkling2.cpp
   REF     mhc_ref.cpp)
 xenithium_kernel_family(embed
   SOURCES embed_aff.cpp ple.cpp engram.cpp
@@ -37,10 +37,10 @@ xenithium_kernel_family(head
 xenithium_kernel_family(drafter
   SOURCES mtp.cpp dflash.cpp dspine.cpp dspark.cpp)
 xenithium_kernel_family(comm
-  SOURCES wire.cpp copy.cpp xgmi_keepalive.cpp)
+  SOURCES wire.cpp copy.cpp xgmi_keepalive.cpp read_rate.cpp)
 xenithium_kernel_family(encoder
   SOURCES vit.cpp
-  XL      vit_onednn.cpp
+  XL      vit_onednn.cpp vit_attn_xmx.cpp
   REF     vit_ref.cpp)
 # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
@@ -68,9 +68,13 @@ if(NOT XENITHIUM_W8_FP_FAST)
                               PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 endif()
 
-# Weight packers and the exact CPU references: host code shared by kernels, loaders and tests.
+# Weight packers and the exact CPU references: host code shared by kernels, loaders and tests. Position-independent:
+# the shared kernel library links the few packers its kernels call (bf16 conversions, the W4 row packer).
 add_library(xenithium_pack STATIC pack.cpp ${XENITHIUM_KERNELS_REF})
 xenithium_host(xenithium_pack)
+set_target_properties(xenithium_pack PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# So do the runtime and utility objects: the shared kernels call l0::Queue / l0::Context (comm/wire.cpp, embed/engram.cpp).
+set_target_properties(xenithium_rt xenithium_util PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(xenithium_pack PUBLIC Threads::Threads)  # the MoE CPU path's pool (moe/moe_cpu.cpp)
 
 add_library(xenithium_kernels_xl SHARED ${XENITHIUM_KERNELS_XL})
@@ -79,8 +83,12 @@ target_link_options(xenithium_kernels_xl PRIVATE -fsycl -fsycl-max-parallel-link
                     "-Xsycl-target-backend=${XENITHIUM_SYCL_TARGET}" "-device ${XENITHIUM_SYCL_DEVICE} -options -doubleGRF")
 target_include_directories(xenithium_kernels_xl PUBLIC ${PROJECT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_library(xenithium_kernels STATIC ${XENITHIUM_KERNELS_SOURCES})
+# Shared, so the 128-GRF device code is compiled for the card once, at this library's link. As a static library every
+# SYCL executable linking it (the server, the probe, each GPU gate) ran the whole device compile again at its own link.
+add_library(xenithium_kernels SHARED ${XENITHIUM_KERNELS_SOURCES})
 xenithium_sycl(xenithium_kernels)
+# a symbol the library needs and links from nowhere fails its link here, not the load of every binary using it
+target_link_options(xenithium_kernels PRIVATE -Wl,--no-undefined)
 # the families' private device headers (e.g. "gemm/w4a16_c32.hpp") are included relative to src/kernels
 target_include_directories(xenithium_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xenithium_kernels PUBLIC xenithium_rt xenithium_pack xenithium_kernels_xl)

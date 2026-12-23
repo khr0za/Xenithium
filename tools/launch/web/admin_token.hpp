@@ -26,6 +26,9 @@ struct AdminTokenRecord {
 [[nodiscard]] std::string admin_token(const ConsoleStore &store);
 // Whether the environment decides it (Keys then shows it and cannot regenerate it).
 [[nodiscard]] bool admin_token_from_environment();
+// Why the console must not start with the environment's XEN_ADMIN_TOKEN (util/token_rules.hpp; every server it
+// launches would refuse it too); nullopt = it may, or the environment sets none.
+[[nodiscard]] std::optional<std::string> admin_token_refusal();
 // Makes the console's token when neither the environment nor console.json has one: the first start, or a console.json
 // from a build that let the operator remove it.
 void ensure_admin_token(ConsoleStore &store);

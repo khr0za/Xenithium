@@ -32,16 +32,17 @@ struct ChangeRight {
   std::optional<std::string> reason{};
 };
 
-// As for PUT /api/access: with a sign-in token any signed-in browser; with none, this machine only.
-ChangeRight change_right(const Console &c, const Peer &peer) {
-  if (c.access.token_required() || peer.loopback) return {};
+// As for PUT /api/access: with a sign-in token any signed-in browser; with none, this machine only (not a client a
+// proxy on this machine relays).
+ChangeRight change_right(const Console &c, const Call &call) {
+  if (c.access.token_required() || AccessControl::from_this_machine(call.req, call.peer)) return {};
   return {.allowed = false,
           .reason = "Only this machine can change keys while no console sign-in token is set. Open the console on the machine itself, or set a "
                     "sign-in token."};
 }
 
-void refuse_unless_allowed(const Console &c, const Peer &peer) {
-  if (const ChangeRight r = change_right(c, peer); !r.allowed) throw ApiError(status::kForbidden, "forbidden", *r.reason);
+void refuse_unless_allowed(const Console &c, const Call &call) {
+  if (const ChangeRight r = change_right(c, call); !r.allowed) throw ApiError(status::kForbidden, "forbidden", *r.reason);
 }
 
 // Whether the server on this machine checks keys: a running server says so in the status endpoint (`api_keys`); one
@@ -82,10 +83,10 @@ json::Value key_json(const StoredKey &k, const ClientUsage &u) {
 }
 
 // The GET /api/keys body (ServerKeys).
-json::Value keys_json(Console &c, const KeysStore &store, const Peer &peer) {
+json::Value keys_json(Console &c, const KeysStore &store, const Call &call) {
   const KeysStore::Read r = store.read();
   const std::optional<std::string> unsupported = unsupported_reason(c);
-  ChangeRight right = change_right(c, peer);
+  ChangeRight right = change_right(c, call);
   if (r.error) right = {.allowed = false, .reason = r.error};
   std::vector<std::string> names;
   for (const StoredKey &k : r.file.keys) names.push_back(k.name);
@@ -98,12 +99,12 @@ json::Value keys_json(Console &c, const KeysStore &store, const Peer &peer) {
                {"cannot_change_reason", jstr_or_null(unsupported ? unsupported : right.reason)},
                {"require", jbool(r.file.require)},
                {"keys", list},
-               {"admin", admin_json(c, change_right(c, peer))}});
+               {"admin", admin_json(c, change_right(c, call))}});
 }
 
 // POST /api/keys: the operator's own key, or one generated here (returned once, as `key`) when the body has none.
 json::Value add_key(Console &c, KeysStore &store, Call &call) {
-  refuse_unless_allowed(c, call.peer);
+  refuse_unless_allowed(c, call);
   const json::Value body = call.body();
   const std::string name(string_at(body, "name").value_or(""));
   const std::optional<std::string> given = string_at(body, "key");
@@ -119,7 +120,7 @@ json::Value add_key(Console &c, KeysStore &store, Call &call) {
     f.keys.push_back({.id = next_key_id(f.keys), .name = clean, .sha256 = hash, .hint = key_hint(key), .enabled = true, .created_at_ms = unix_now_ms()});
   });
   c.activity.note(ActivityLevel::info, "API key added: " + clean);
-  json::Value out = keys_json(c, store, call.peer);
+  json::Value out = keys_json(c, store, call);
   if (!given || given->empty()) out.set("key", jstr(key));
   return out;
 }
@@ -132,7 +133,7 @@ void refuse_last_key(const KeysFile &f, const StoredKey &k) {
 }
 
 json::Value set_enabled(Console &c, KeysStore &store, Call &call) {
-  refuse_unless_allowed(c, call.peer);
+  refuse_unless_allowed(c, call);
   const std::optional<bool> enabled = bool_at(call.body(), "enabled");
   if (!enabled) throw ApiError(status::kBadRequest, "invalid", "Send {\"enabled\": true} or {\"enabled\": false}.");
   std::string name;
@@ -144,11 +145,11 @@ json::Value set_enabled(Console &c, KeysStore &store, Call &call) {
     name = k->name;
   });
   c.activity.note(ActivityLevel::info, "API key " + std::string(*enabled ? "turned on: " : "turned off: ") + name);
-  return keys_json(c, store, call.peer);
+  return keys_json(c, store, call);
 }
 
 json::Value delete_key(Console &c, KeysStore &store, Call &call) {
-  refuse_unless_allowed(c, call.peer);
+  refuse_unless_allowed(c, call);
   std::string name;
   store.update([&](KeysFile &f) {
     const StoredKey *k = f.find(call.param("id"));
@@ -158,36 +159,42 @@ json::Value delete_key(Console &c, KeysStore &store, Call &call) {
     std::erase_if(f.keys, [&](const StoredKey &x) { return x.id == call.param("id"); });
   });
   c.activity.note(ActivityLevel::info, "API key deleted: " + name);  // past requests keep the name
-  return keys_json(c, store, call.peer);
+  return keys_json(c, store, call);
 }
 
 json::Value set_require(Console &c, KeysStore &store, Call &call) {
-  refuse_unless_allowed(c, call.peer);
+  refuse_unless_allowed(c, call);
   const std::optional<bool> require = bool_at(call.body(), "require");
   if (!require) throw ApiError(status::kBadRequest, "invalid", "Send {\"require\": true} or {\"require\": false}.");
+  // The chat and the engine proxy speak to the server with the admin token: while anyone on the network opens this
+  // console without signing in, required keys would hold for every client but that one door.
+  if (*require && !c.access.token_required() && c.access.listens_beyond_this_machine())
+    throw ApiError(status::kConflict, "sign_in_needed",
+                   "This console is open to the network without sign-in, and its chat reaches the server without a key. Set a sign-in "
+                   "token (XEN_CONSOLE_TOKEN, or Access on this screen) first.");
   store.update([&](KeysFile &f) {
     if (*require && !f.any_enabled()) throw ApiError(status::kConflict, "no_keys", "Add a key first, or no client could use the server.");
     f.require = *require;
   });
   c.activity.note(ActivityLevel::info, *require ? "API keys required" : "API keys optional");
-  return keys_json(c, store, call.peer);
+  return keys_json(c, store, call);
 }
 
 // POST /api/keys/admin/regenerate: a new console admin token, which the server gets at its next start. For a token
 // that may have leaked; the answer, like every other, holds no token.
 json::Value regenerate_admin(Console &c, KeysStore &store, Call &call) {
   if (admin_token_from_environment()) throw ApiError(status::kForbidden, "forbidden", std::string(kAdminTokenFromEnvironment));
-  refuse_unless_allowed(c, call.peer);
+  refuse_unless_allowed(c, call);
   regenerate_admin_token(c.store);
   c.activity.note(ActivityLevel::info, "Server admin token regenerated");
-  return keys_json(c, store, call.peer);
+  return keys_json(c, store, call);
 }
 
 }  // namespace
 
 void add_keys_routes(Router &router, Console &c) {
   const auto store = std::make_shared<KeysStore>(join_path(c.paths.console_dir, std::string(kConsoleKeysFileName)));
-  router.add("GET", "/api/keys", [&c, store](Call &call) { reply_json(call.res, status::kOk, keys_json(c, *store, call.peer)); });
+  router.add("GET", "/api/keys", [&c, store](Call &call) { reply_json(call.res, status::kOk, keys_json(c, *store, call)); });
   router.add("POST", "/api/keys", [&c, store](Call &call) { reply_json(call.res, status::kOk, add_key(c, *store, call)); });
   router.add("PUT", "/api/keys/require", [&c, store](Call &call) { reply_json(call.res, status::kOk, set_require(c, *store, call)); });
   router.add("POST", "/api/keys/admin/regenerate", [&c, store](Call &call) { reply_json(call.res, status::kOk, regenerate_admin(c, *store, call)); });

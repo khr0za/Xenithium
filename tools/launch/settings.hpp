@@ -3,8 +3,11 @@
 // Host only; the screens are in app.cpp.
 #pragma once
 
+#include <sys/types.h>
+
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -122,13 +125,14 @@ std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards
 // What the server will print for these cards at start, under the XEN_EMU_CARD and XEN_LAUNCH_PROFILE values: one
 // "card N: ..." line per card (from the card table: sysfs has no core or memory figures, and the driver's name and PCI
 // address come from the device at start) and the "profile: ..." line with its warning lines (a set of unlike cards
-// runs at its smallest card's profile). ok = false: a value the server refuses (its reason is the last line), or no
-// card of the table found.
+// runs at its smallest card's profile). `first_card` is the server's number of ids[0] (a one-card setup's card), which
+// the lines name and a per-card XEN_EMU_CARD is read by. ok = false: a value the server refuses (its reason is the last
+// line), or no card of the table found.
 struct CardsSummary {
   std::vector<std::string> lines;
   bool ok = true;
 };
-CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile);
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile, size_t first_card = 0);
 
 // The memory plan's findings (memory::Plan: the server's --plan, read back with memory::from_json) as the launcher's
 // problems. The VRAM refusal warns (an estimate: the load measures the cards and decides); the host-RAM refusal blocks
@@ -156,6 +160,9 @@ std::vector<std::string> ffmpeg_candidates();
 // <experts_root>/<model folder>/; `auto` resolves there (scripts/start-server.sh does the same).
 bool reads_mtp(std::string_view arch);  // the arch reads an MTP drafter (XEN_MTP), its own layer (self) or a checkpoint
 bool is_moe_arch(std::string_view arch);  // qwen38: a hot / cold expert split
+// The experts folder the server's auto ranking uses for this process's environment (settings::experts_root: outside
+// the checkout); --experts names another.
+std::string default_experts_root(const std::string &root);
 std::string experts_dir_of(const std::string &experts_root, const struct ModelInfo &m);
 struct ExpertFile {
   std::string path;  // resolved; "" = none (an empty setting)
@@ -214,7 +221,13 @@ std::vector<QsaBank> qsa_banks(const std::vector<std::string> &dirs);
 std::string qsa_bank_detail(const QsaBank &b);
 
 bool read_text(const std::string &path, std::string &out);
-bool write_text_atomic(const std::string &path, const std::string &text, std::string *err);
+// Replaces `path` with `text` through a temporary of its own beside it (renamed over it: readers see the old or the new
+// file, never a part). `mode`: the file's permissions; nullopt = what a new file gets under the umask.
+bool write_text_atomic(const std::string &path, const std::string &text, std::string *err, std::optional<mode_t> mode = std::nullopt);
+// Makes the folder `path` (its parent must exist) open to this account alone (0700), or narrows an existing one of
+// this account to that. The launcher's state folder holds the launch settings, the plans and the server's log: other
+// local accounts have no business reading them. false with `err` (when given) naming the folder and the cause.
+[[nodiscard]] bool ensure_private_dir(const std::string &path, std::string *err = nullptr);
 bool is_dir(const std::string &p);
 bool is_file(const std::string &p);
 std::string join_path(const std::string &a, const std::string &b);

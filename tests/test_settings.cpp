@@ -7,11 +7,13 @@
 // fitting the setting's kind and its fallback the stated default); settings files read without a shell; the resolver's
 // layers in a scratch project folder.
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -21,7 +23,11 @@
 
 #include <unistd.h>
 
+#include "xenithium/arch/qwen35/settings.hpp"
+#include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/serve/options.hpp"
+#include "xenithium/serve/tp_split.hpp"
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/check.hpp"
 #include "xenithium/settings/docs.hpp"
@@ -29,6 +35,7 @@
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/settings/render.hpp"
 #include "xenithium/settings/resolve.hpp"
+#include "xenithium/settings/state_dir.hpp"
 
 namespace st = xenithium::settings;
 namespace serve = xenithium::serve;
@@ -68,7 +75,8 @@ bool kind_fits_field(st::Kind k, st::FieldType t) {
     case K::choice: return t == F::text || t == F::int32;
     case K::path:
     case K::text:
-    case K::int_list: return t == F::text;
+    case K::int_list:
+    case K::choice_list: return t == F::text;
   }
   return false;
 }
@@ -138,6 +146,17 @@ void test_parse() {
   serve::Options a;
   const auto bad = st::apply({{"XEN_SLOTS", "8"}, {"XEN_KV", "bf16"}, {"XEN_PORT", "x"}, {"XEN_UNKNOWN", "1"}}, a);
   expect(a.slots == 8 && a.kv == "bf16" && bad == std::vector<std::string>{"XEN_PORT"}, "apply: values through the bindings, a bad one named");
+  const st::Setting &emu = *cat.find("XEN_EMU_CARD");
+  const auto refusal = [&emu](std::string_view value) {
+    const std::optional<st::Finding> f = st::check_value(emu, value);
+    return f ? f->message : std::string();
+  };
+  expect(emu.kind == st::Kind::choice_list && refusal("off").empty() && refusal("b60").empty() && refusal("off,b60").empty() &&
+             refusal("b70,b60,off,b50").empty(),
+         "a choice list: one value of the closed list, or several separated by commas");
+  expect(has(refusal("b580"), "each one of off, b70, b65, b60, b50") && !refusal("off,b580").empty() && !refusal("off,,b60").empty() &&
+             !refusal("off,b60,").empty() && !refusal("off, b60").empty(),
+         "a choice list: a value outside the list, an empty item and a space are refused, naming the list (" + refusal("b580") + ")");
 }
 
 // The descriptions' layout (the launcher's help panel draws it): code spans closed per paragraph, every word choice of a
@@ -154,7 +173,7 @@ void test_briefs() {
       if (nl == std::string_view::npos) break;
       p0 = nl + 1;
     }
-    if (s.kind == st::Kind::choice)
+    if (s.kind == st::Kind::choice || s.kind == st::Kind::choice_list)
       for (const st::Choice &c : s.bounds.choices)
         if (!c.value.empty() && !std::isdigit(static_cast<unsigned char>(c.value[0])) && !has(b, "`" + std::string(c.value) + "`"))
           no_value += std::string(s.id()) + "=" + std::string(c.value) + " ";
@@ -251,25 +270,46 @@ void test_refuses_and_warns() {
   two["XEN_Q38_TP"] = "2", four["XEN_Q38_TP"] = "4";
   expect(finding(check_on("qwen38", two), "prefill-owner-rows.no-fetch"), "refuses: owner rows with the expert fetch at TP2");
   expect(!finding(check_on("qwen38", four), "prefill-owner-rows.no-fetch"), "refuses: skipped while one of its keys is unused (owner rows at TP4)");
+  const st::Finding *steer_two = finding(check_on("qwen38", {{"XEN_STEERING", "b.ocast"}, {"XEN_Q38_TP", "2"}}), "steering.one-card");
+  expect(steer_two && steer_two->severity == st::Severity::error && steer_two->value == "2",
+         "refuses: activation steering on two cards, naming the cards given");
+  expect(!finding(check_on("qwen38", {{"XEN_STEERING", "b.ocast"}, {"XEN_Q38_TP", "1"}}), "steering.one-card"), "refuses: activation steering on one card runs");
   const st::Report low_port = check_on("qwen38", {{"XEN_PORT", "80"}});
   const st::Finding *port = finding(low_port, "port.privileged");
   expect(port && port->severity == st::Severity::warning, "warns: a warning, not an error");
   expect(!finding(check_on("qwen38", {{"XEN_PORT", "1.5"}}), "port.privileged"), "a number condition reads an integer setting as a whole number");
+  const st::Finding *no_admin = finding(check_on("qwen38", {{"XEN_LOOPBACK_ADMIN", "0"}}), "loopback-admin.no-token");
+  expect(no_admin && no_admin->severity == st::Severity::warning, "warns: loopback admins off with no admin token leaves no admin");
+  expect(!finding(check_on("qwen38", {{"XEN_LOOPBACK_ADMIN", "0"}, {"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "loopback-admin.no-token") &&
+             !finding(check_on("qwen38", {}), "loopback-admin.no-token"),
+         "warns: quiet with the token, and at the defaults");
+  const st::Finding *weak = finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "admin"}}), "admin-token.weak");
+  expect(weak && weak->severity == st::Severity::error && weak->value.empty() && weak->message.find("16") != std::string::npos,
+         "refuses: a weak admin token (5 characters), saying why without repeating the token");
+  expect(!finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "admin-token.weak") && !finding(check_on("qwen38", {}), "admin-token.weak"),
+         "refuses: quiet for a token the console would take, and for none");
 }
 
 void test_unsupported() {
-  const st::Report xmx = check_on("qwen38", {{"XEN_QSA_PREFILL", "xmx"}, {"XEN_KV", "int8"}});
-  const st::Finding *f = finding(xmx, "unused.qsa-prefill.xmx-needs-int8-v4");
+  const st::Report xmx = check_on("qwen38", {{"XEN_QSA_PREFILL", "xmx"}, {"XEN_KV", "bf16"}});
+  const st::Finding *f = finding(xmx, "unused.qsa-prefill.xmx-needs-int8-kv");
   expect(f && f->severity == st::Severity::error, "unsupported refused: a greyed value the server refuses is an error");
-  // XEN_KV_V4_CENTRE is on by default and read with the int8-v4 KV only: quiet at its default, said when set for another KV
-  constexpr std::string_view centre = "unused.kv-v4-centre.needs-int8-v4";
-  expect(!finding(check_on("qwen38", {{"XEN_KV", "int8"}}), centre) && !finding(check_on("qwen38", {{"XEN_KV", "bf16"}}), centre),
-         "XEN_KV_V4_CENTRE: its default says nothing with the int8 and bf16 KV");
-  const st::Report moot = check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8"}});
-  const st::Finding *c = finding(moot, centre);
-  expect(c && c->severity == st::Severity::unused, "XEN_KV_V4_CENTRE 0 with the int8 KV: unused, not refused");
-  expect(!finding(check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}}), centre), "XEN_KV_V4_CENTRE 0 with the int8-v4 KV: read");
-  expect(finding(check_on("qwen35", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}}), "unused.qwen35"), "XEN_KV_V4_CENTRE: qwen35 does not read it");
+  for (const char *kv : {"int8", "int8-v4"})
+    for (const char *kernel : {"xmx", "simd"})
+      expect(!finding(check_on("qwen38", {{"XEN_QSA_PREFILL", kernel}, {"XEN_KV", kv}}), "unused.qsa-prefill.xmx-needs-int8-kv"),
+             "the prompt attention's kernel is a choice on both int8 KV formats");
+  for (const char *kv : {"int8", "bf16"}) {
+    constexpr std::string_view kRule = "unused.kv-v4-centre.needs-int8-v4";
+    expect(!finding(check_on("qwen38", {{"XEN_KV", kv}}), kRule), "the int8-v4 V centring's default is quiet with another KV");
+    const st::Report off = check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", kv}});
+    const st::Finding *c = finding(off, kRule);
+    expect(c && c->severity == st::Severity::unused, "the int8-v4 V centring switched off is not used with another KV, never refused");
+  }
+  expect(!finding(check_on("qwen38", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}}), "unused.kv-v4-centre.needs-int8-v4"),
+         "the int8-v4 V centring is read with the int8-v4 KV");
+  const st::Report dense = check_on("qwen35", {{"XEN_KV_V4_CENTRE", "0"}, {"XEN_KV", "int8-v4"}});
+  const st::Finding *d = finding(dense, "unused.qwen35");
+  expect(d && d->severity == st::Severity::unused, "the int8-v4 V centring is qwen38's: the dense 27B does not read it");
   const st::Report foreign = check_on("qwen38", {{"XEN_ATTN_SELECT", "512"}});
   const st::Finding *g = finding(foreign, "unused.qwen38");
   expect(g && g->severity == st::Severity::unused, "unsupported ignored: a value the arch does not read is said, not refused");
@@ -282,6 +322,76 @@ void test_unsupported() {
   const st::Report zero = check_on("llama", {{"XEN_SLOTS", "0"}});
   const st::Finding *slots0 = finding_on(zero, "XEN_SLOTS");
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");
+}
+
+// XEN_TP_SPLIT: the value's forms (one parser, serve/tp_split.hpp), the default, and who refuses what.
+void test_tp_split() {
+  using xenithium::serve::TpSplit;
+  namespace serve = xenithium::serve;
+  const st::Setting *s = st::catalog().find("XEN_TP_SPLIT");
+  expect(s && s->flag == "--tp-split" && s->output == st::Output::numerics && s->moves_memory && st::catalog().default_of(*s) == "even",
+         "XEN_TP_SPLIT: a numerics setting the memory plan reads, default even");
+  expect(xenithium::serve::Options{}.tp_split == "even", "the option's initialiser is the default: even");
+  const std::optional<TpSplit> even = serve::parse_tp_split("even"), by_part = serve::parse_tp_split("auto"), weights = serve::parse_tp_split("4:3");
+  const std::array<uint32_t, 2> four_to_three = {4, 3};
+  expect(even && even->mode == TpSplit::Mode::even && by_part && by_part->mode == TpSplit::Mode::by_part && weights &&
+             weights->mode == TpSplit::Mode::weights && weights->weights == four_to_three,
+         "parse: even, auto and A:B");
+  for (const std::string_view bad : {"", "Even", "3", "3:", ":2", "0:1", "1:0", "03:2", "3:2:1", "3 : 2", "-3:2", "65536:1", "1.5:1", "8GiB:6GiB", "auto:1"})
+    expect(!serve::parse_tp_split(bad), "parse: \"" + std::string(bad) + "\" is none of the forms");
+  // the settings check: quiet at the default and for every form, the form's refusal otherwise
+  for (const char *good : {"even", "auto", "4:3", "1:1", "65535:1"})
+    expect(!finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", good}, {"XEN_Q38_TP", "2"}}), "XEN_TP_SPLIT"), std::string("qwen38 on two cards takes ") + good);
+  expect(!finding_on(check_on("qwen38", {}), "XEN_TP_SPLIT"), "quiet at the defaults");
+  const st::Report malformed = check_on("qwen38", {{"XEN_TP_SPLIT", "4/3"}, {"XEN_Q38_TP", "2"}});
+  const st::Finding *form = finding(malformed, "tp-split.form");
+  expect(form && form->severity == st::Severity::error && form->value == "4/3" && form->message == serve::kTpSplitForms,
+         "a value of no form is refused with the forms it takes");
+  // one and four cards take even only
+  for (const char *cards : {"1", "4"})
+    for (const char *split : {"auto", "3:2"}) {
+      const st::Report r = check_on("qwen38", {{"XEN_TP_SPLIT", split}, {"XEN_Q38_TP", cards}});
+      const st::Finding *f = finding(r, "tp-split.two-cards");
+      expect(f && f->severity == st::Severity::error && f->message.find("built for two cards") != std::string::npos &&
+                 f->message.find("XEN_TP_SPLIT even") != std::string::npos,
+             std::string("qwen38 on ") + cards + " card(s) refuses " + split + " and names the fix");
+    }
+  expect(!finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", "even"}, {"XEN_Q38_TP", "4"}}), "XEN_TP_SPLIT") &&
+             !finding_on(check_on("qwen38", {{"XEN_TP_SPLIT", "even"}, {"XEN_Q38_TP", "1"}}), "XEN_TP_SPLIT"),
+         "even is taken on one and four cards");
+  // the dense 27B takes every form on two cards (its MLP's columns follow it) and even only on one
+  for (const char *good : {"even", "auto", "4:3", "84:52"}) {
+    expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", good}, {"XEN_TP", "2"}}), "XEN_TP_SPLIT"), std::string("qwen35 on two cards takes ") + good);
+    expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", good}}), "XEN_TP_SPLIT"), std::string("qwen35 at the default card count takes ") + good);
+  }
+  for (const char *split : {"auto", "3:2"}) {
+    const st::Report r = check_on("qwen35", {{"XEN_TP_SPLIT", split}, {"XEN_TP", "1"}});
+    const st::Finding *f = finding(r, "tp-split.mlp-two-cards");
+    expect(f && f->severity == st::Severity::error && f->message.find("built for two cards") != std::string::npos &&
+               f->message.find("XEN_TP_SPLIT even, or XEN_TP 2") != std::string::npos,
+           std::string("qwen35 on one card refuses ") + split + " and names the fix");
+  }
+  expect(!finding_on(check_on("qwen35", {{"XEN_TP_SPLIT", "even"}, {"XEN_TP", "1"}}), "XEN_TP_SPLIT"), "qwen35 on one card takes even");
+  const st::Report malformed35 = check_on("qwen35", {{"XEN_TP_SPLIT", "nonsense"}});
+  expect(finding(malformed35, "tp-split.form") != nullptr, "qwen35 refuses a value of no form with the forms it takes");
+  // the archs of that runtime without an uneven split refuse any value but even, saying what it takes
+  for (const char *arch : {"llama", "flint"}) {
+    for (const char *split : {"auto", "3:2", "nonsense"}) {
+      const st::Report r = check_on(arch, {{"XEN_TP_SPLIT", split}});
+      const st::Finding *f = finding_on(r, "XEN_TP_SPLIT");
+      expect(f && f->severity == st::Severity::error && f->rule == "unused." + std::string(arch) && f->message.find("set XEN_TP_SPLIT even") != std::string::npos &&
+                 f->message.find("splits every matrix evenly") != std::string::npos,
+             std::string(arch) + " refuses XEN_TP_SPLIT " + split + ": even only");
+    }
+    expect(!finding_on(check_on(arch, {{"XEN_TP_SPLIT", "even"}}), "XEN_TP_SPLIT"), std::string(arch) + " takes even");
+  }
+  // the backends' own refusals (an uneven table against the checkpoint and the options) are declared for the docs
+  const st::Rule &declared = xenithium::arch::qwen38::backend_rule(xenithium::arch::qwen38::BackendRule::tp_split);
+  expect(declared.id == "tp-split.uneven-experts" && declared.backend_checked && declared.keys.front() == "XEN_TP_SPLIT",
+         "the backend's uneven-split refusal is a declared rule");
+  const st::Rule &declared_mlp = xenithium::arch::qwen35::backend_rule(xenithium::arch::qwen35::BackendRule::tp_split);
+  expect(declared_mlp.id == "tp-split.uneven-mlp" && declared_mlp.backend_checked && declared_mlp.keys.front() == "XEN_TP_SPLIT",
+         "the dense runtime's uneven-split refusal is a declared rule");
 }
 
 void test_unread_flags() {
@@ -477,6 +587,19 @@ void test_env_file() {
   g.erase("XEN_PORT");
   expect(g.text() == "# note\nXEN_SLOTS=4\nXEN_HOST='a b'\nXEN_CORS_ORIGIN='it'\\''s'\nXEN_TP=1\n", "env file: a rewrite keeps the other lines in place");
   expect(st::env_unquote("~/m") == st::expand_home("$HOME/m") && st::env_unquote("'~/m'") == "~/m", "env file: ~ expands unquoted, not in single quotes");
+  // A line break in a value would write a second setting the reader takes as the file's own.
+  const auto refused = [](const std::string &value) {
+    st::EnvFile h;
+    try {
+      h.set("XEN_CHAT_TEMPLATE", value);
+    } catch (const std::invalid_argument &e) {
+      return std::string(e.what()).find("XEN_CHAT_TEMPLATE") != std::string::npos && h.text().empty();
+    }
+    return false;
+  };
+  expect(refused("a.jinja\nXEN_ADMIN_TOKEN=x") && refused("a\rb") && refused(std::string("a\0b", 3)) && !refused("a\tb"),
+         "env file: a value with a line break or a NUL is refused naming its key, nothing written; a tab is kept (quoted)");
+  expect(st::env_line("XEN_HOST", "a b") == "XEN_HOST='a b'", "env file: env_line is the line set() writes");
 }
 
 // A scratch project folder: models/m.env for checkpoint ckpt, its two-card setup file, a settings file.
@@ -496,6 +619,39 @@ struct Scratch {
     return st::resolve({.root = root.string(), .settings_file = (root / "server.env").string(), .environment = std::move(env), .args = std::move(args)});
   }
 };
+
+// The auto ranking's folder: $XDG_STATE_HOME (absolute) or $HOME/.local/state, outside the checkout; a file the
+// checkout's old .cache/experts/ still holds is noted for the server to copy, and once copied it is not noted again.
+void test_ranking_folder(const Scratch &s, const st::ProfileOf &moe) {
+  const auto ranked_in = [&](std::vector<std::pair<std::string, std::string>> env) {
+    return st::resolve({.root = s.root.string(), .settings_file = (s.root / "server.env").string(), .environment = std::move(env), .profile_of = moe});
+  };
+  const std::string home = (s.root / "home").string();
+  const std::string in_home = home + "/.local/state/xenithium/experts/ckpt/hot-rank.xrc";
+  expect(ranked_in({{"HOME", home}}).values.at("XEN_HOT_RANK") == in_home, "ranking folder: HOME's .local/state/xenithium/experts");
+  expect(ranked_in({{"HOME", home}, {"XDG_STATE_HOME", "/state"}}).values.at("XEN_HOT_RANK") == "/state/xenithium/experts/ckpt/hot-rank.xrc",
+         "ranking folder: XDG_STATE_HOME's xenithium/experts");
+  expect(ranked_in({{"HOME", home}, {"XDG_STATE_HOME", "relative"}}).values.at("XEN_HOT_RANK") == in_home,
+         "ranking folder: a relative XDG_STATE_HOME is ignored, as the XDG spec reads it");
+  expect(!ranked_in({{"HOME", home}}).ranking_import, "ranking folder: no file in the checkout's old folder, nothing to copy");
+
+  const std::filesystem::path legacy = s.root / ".cache/experts/ckpt/hot-rank.xrc";
+  std::filesystem::create_directories(legacy.parent_path());
+  const std::string bytes = "XRC1 learned counts";
+  s.write(".cache/experts/ckpt/hot-rank.xrc", bytes);
+  expect(!ranked_in({}).ranking_import, "ranking folder: without HOME the old folder is the folder, nothing to copy");
+  const st::Resolved old = ranked_in({{"HOME", home}});
+  expect(old.ranking_import && old.ranking_import->from == legacy.string() && old.ranking_import->to == in_home,
+         "ranking folder: a file in the checkout's old folder is noted for the server to copy");
+  if (!old.ranking_import) return;
+  const std::optional<std::string> error = st::import_ranking(*old.ranking_import);
+  std::stringstream copied;
+  copied << std::ifstream(in_home).rdbuf();
+  expect(!error && copied.str() == bytes, "ranking folder: the copy lands whole (" + error.value_or("copied") + ")");
+  expect(!ranked_in({{"HOME", home}}).ranking_import, "ranking folder: once copied, nothing more to copy");
+  const std::optional<std::string> missing = st::import_ranking({.from = (s.root / "none.xrc").string(), .to = in_home + ".x"});
+  expect(missing && missing->find("none.xrc") != std::string::npos, "ranking folder: a failed copy names the file (" + missing.value_or("") + ")");
+}
 
 void test_resolve_layers() {
   const Scratch s;
@@ -544,7 +700,8 @@ void test_resolve_files() {
   const auto moe = [](const std::string &) { return xenithium::model::arch_settings("qwen38"); };
   const st::Resolved ranked = st::resolve({.root = s.root.string(), .settings_file = (s.root / "server.env").string(), .profile_of = moe});
   expect(ranked.values.at("XEN_HOT_RANK") == (s.root / ".cache/experts/ckpt/hot-rank.xrc").string(),
-         "resolve: XEN_HOT_RANK auto is the checkpoint's ranking file where the arch tiers its experts");
+         "resolve: XEN_HOT_RANK auto is the checkpoint's ranking file where the arch tiers its experts (no HOME: the checkout's folder)");
+  test_ranking_folder(s, moe);
   expect(s.resolve({}).values.at("XEN_HOT_RANK").empty(), "resolve: XEN_HOT_RANK auto is empty where the arch has no expert tiers");
   s.write("server.env", "XEN_MODEL=" + (s.root / "ckpt").string() + "\nXEN_THINKING_DEFAULT=off\n");
   const st::Resolved alias = s.resolve({});
@@ -568,6 +725,7 @@ int main() {
   test_needs();
   test_refuses_and_warns();
   test_unsupported();
+  test_tp_split();
   test_unread_flags();
   test_moe_gguf_launch();
   test_flag_spelling();

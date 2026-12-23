@@ -5,11 +5,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/util/card_spans.hpp"
 
 namespace xenithium::load {
 
@@ -49,5 +52,23 @@ struct DenseSlice {
 
 // The VRAM a plan's slices take on each card (host-split tensors apart).
 [[nodiscard]] std::vector<size_t> dense_card_bytes(const model::Checkpoint &ck, const std::vector<model::DenseSpec> &plan, int cards);
+
+// What one slice holds of the dimension its spec splits: under a rows split the rows taken of the spec's tensor and
+// of each appended tensor (one part each, in that order), under a cols split the columns. Throws for a slice that is
+// not one range per tensor (a rows split with sections, row ranges or peer rows; a tensor that is not split).
+struct SlicePart {
+  std::string tensor;
+  int64_t begin = 0, end = 0;
+};
+[[nodiscard]] std::vector<SlicePart> slice_parts(const model::DenseSpec &sp, const DenseSlice &slice);
+
+// The check of matrices that cut ONE dimension between the cards: a matrix split by rows, the tensors appended to it
+// and the matrix that reads their outputs as its columns (an MLP's gate, up and down over the intermediate columns).
+// Nothing but this ties their cuts together: with each cut the right size, a row range of one tensor and a column
+// offset of another can differ and every shape still fits. Throws std::runtime_error naming the tensor and both ranges
+// unless every part of the slices of `specs` (indices into `plan`) is its card's range of `spans`, and the spans tile
+// [0, size) in whole `piece`s.
+void check_slices_follow(const std::vector<model::DenseSpec> &plan, const std::vector<DenseSlice> &slices, std::span<const size_t> specs,
+                         const util::CardSpans &spans, int64_t size, int piece);
 
 }  // namespace xenithium::load

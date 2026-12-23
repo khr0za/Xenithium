@@ -5,6 +5,8 @@
 #include "xenithium/kernels/moe/moe_fp8.hpp"
 #include "xenithium/kernels/moe/moe_i8.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -19,23 +21,75 @@ kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay) {
   return b;
 }
 
-kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp, size_t *stride) {
-  if (cfg.fp8_experts()) {
-    if (!tp) throw std::runtime_error("qwen38 moe: FP8 experts run the expert TP layout only (moe_tp)");
-    return kernels::moe_fp8_blob(cfg.hidden, cfg.moe_inter, cards, stride);
-  }
-  if (cfg.int8_experts()) {
-    if (!tp) throw std::runtime_error("qwen38 moe: int8 experts run the expert TP layout only (moe_tp)");
-    return kernels::moe_i8_blob(cfg.hidden, cfg.moe_inter, cards, stride);
-  }
-  const ExpertLayout full = ExpertLayout::of(cfg);
-  if (stride) *stride = full.stride;
-  return tp ? kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards, stride) : moe_blob_layout(full);
+util::CardSpans expert_spans(const Config &cfg, int cards) { return kernels::moe_even_spans(cfg.moe_inter, cards); }
+
+int expert_span_piece(const Config &cfg) { return cfg.w8_experts() ? kernels::kMoeSpanGroup : kernels::kMoeSpanHalf; }
+
+util::CardSpans expert_spans_by_weights(const Config &cfg, std::span<const uint32_t> weights) {
+  constexpr size_t kPair = 2;
+  if (weights.size() != kPair)
+    throw std::invalid_argument("qwen38 moe: a split of the expert columns by card weights is two cards', got " + std::to_string(weights.size()) + " weights");
+  if (util::card_weights_equal(weights)) return expert_spans(cfg, static_cast<int>(kPair));
+  return util::card_spans(cfg.moe_inter, expert_span_piece(cfg), kExpertSpanLeast, weights);
 }
 
-kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp) {
+std::vector<util::CardSpans> legal_expert_spans(const Config &cfg) {
+  const int piece = expert_span_piece(cfg), inter = cfg.moe_inter;
+  const util::CardSpans even = expert_spans(cfg, 2);
+  std::vector<int> firsts;  // card 0's columns in every uneven table
+  for (int first = (kExpertSpanLeast + piece - 1) / piece * piece; inter - first >= kExpertSpanLeast; first += piece)
+    if (first != even[0].len) firsts.push_back(first);
+  // by growing distance from the equal split, the wider card 0 before the narrower at one distance
+  std::ranges::sort(firsts, [&even](int a, int b) {
+    const int away_a = std::abs(a - even[0].len), away_b = std::abs(b - even[0].len);
+    return away_a != away_b ? away_a < away_b : a > b;
+  });
+  std::vector<util::CardSpans> tables{even};
+  for (const int first : firsts) tables.push_back({.of = {{{0, first}, {first, inter - first}}}, .cards = 2});
+  return tables;
+}
+
+std::string expert_spans_text(const Config &cfg, const util::CardSpans &spans) {
+  std::string text;
+  for (int card = 0; card < spans.cards; ++card) text += (card ? ":" : "") + std::to_string(spans[card].len);
+  return text + " of " + std::to_string(cfg.moe_inter) + " expert columns";
+}
+
+kernels::MoeBlobLayout expert_card_layout(const Config &cfg, const kernels::MoeShape &shape, size_t *stride) {
+  if (cfg.fp8_experts()) {
+    if (!shape.tp) throw std::runtime_error("qwen38 moe: FP8 experts run the expert TP layout only (moe_tp)");
+    return kernels::moe_fp8_blob(cfg.hidden, cfg.moe_inter, shape.span(), stride);
+  }
+  if (cfg.int8_experts()) {
+    if (!shape.tp) throw std::runtime_error("qwen38 moe: int8 experts run the expert TP layout only (moe_tp)");
+    return kernels::moe_i8_blob(cfg.hidden, cfg.moe_inter, shape.span(), stride);
+  }
+  if (shape.tp) return kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, shape.span(), stride);
+  const ExpertLayout full = ExpertLayout::of(cfg);
+  if (stride) *stride = full.stride;
+  return moe_blob_layout(full);
+}
+
+std::vector<size_t> expert_card_strides(const Config &cfg, const kernels::MoeShape &shape) {
+  std::vector<size_t> strides(static_cast<size_t>(shape.cards));
+  kernels::MoeShape on_card = shape;
+  for (int c = 0; c < shape.cards; ++c) {
+    on_card.card = c;
+    expert_card_layout(cfg, on_card, &strides[static_cast<size_t>(c)]);
+  }
+  return strides;
+}
+
+kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp, const util::CardSpans &spans) {
   kernels::MoeShape s{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
   s.tp = tp;
+  if (tp) {
+    if (spans.cards != cards)
+      throw std::invalid_argument("qwen38 moe: expert TP on " + std::to_string(cards) + " card" + (cards == 1 ? "" : "s") + " needs every card's span of the " +
+                                  std::to_string(cfg.moe_inter) + " expert columns, and the table holds " + std::to_string(spans.cards) +
+                                  " (set ModelOptions::expert_spans where the options are built: expert_spans(cfg, cards) is the equal split)");
+    s.spans = spans;
+  }
   // FP8: W8A16 (kernels/moe/moe_fp8.hpp); int8: W8A16, and W8A8 for prompt reads on request (kernels/moe/moe_i8.hpp)
   s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : cfg.int8_experts() ? kernels::MoeWeightFormat::i8 : kernels::MoeWeightFormat::w4;
   return s;
@@ -43,12 +97,13 @@ kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp) {
 
 int moe_router_n(const Config &cfg) { return dense_rows_padded(cfg.experts + 1); }
 
-MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards, bool tp) {
+MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, const kernels::MoeShape &shape) {
   MoeSet m;
-  m.shape = moe_shape(cfg, cards, tp);
-  const auto blob = expert_card_layout(cfg, cards, tp);
-  m.w.resize(static_cast<size_t>(cards));
-  for (int c = 0; c < cards; ++c)
+  m.shape = shape;
+  m.shape.card = 0;
+  m.w.resize(static_cast<size_t>(shape.cards));
+  for (int c = 0; c < shape.cards; ++c) {
+    const auto blob = expert_card_layout(cfg, m.shape_of(c));
     for (int l = 0; l < cfg.layers; ++l) {
       const std::string L = std::string(kPrefix) + "layers." + std::to_string(l) + ".mlp.";
       kernels::MoeWeights w;
@@ -63,6 +118,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
                                  " (router needs the shared gate row, shared gate needs up appended)");
       m.w[c].push_back(w);
     }
+  }
   return m;
 }
 

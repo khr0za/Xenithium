@@ -333,14 +333,18 @@ sycl::event stamp_rate(sycl::queue &q, uint64_t *at, uint64_t ticks) {
 }
 
 namespace {
+// The most rows of a two-card split sum of up to rows_max rows that `card` owns. The halves hold the larger half on
+// either card (an odd call's last row is card 1's), as these buffers always did.
+int pair_owner_rows_max(int rows_max, int card, const rt::PairRows &rows) { return rows.even() ? (rows_max + 1) / 2 : rows.most(card, rows_max); }
 }  // namespace
 
-size_t pair_split_recv_elems(int rows_max, int n_max, int cards) {
-  if (cards <= 2) return static_cast<size_t>((rows_max + 1) / 2) * n_max;
+size_t pair_split_recv_elems(int rows_max, int n_max, int cards, int card, const rt::PairRows &rows) {
+  if (cards <= 2) return static_cast<size_t>(pair_owner_rows_max(rows_max, card, rows)) * n_max;
   return static_cast<size_t>(cards) * ((rows_max + cards - 1) / cards) * n_max;  // a slot per source card
 }
-size_t pair_split_stage_elems(int rows_max, int n_max, int cards) {
-  return cards <= 2 ? pair_split_recv_elems(rows_max, n_max) : static_cast<size_t>(rows_max) * n_max;  // (four: rows in place)
+size_t pair_split_stage_elems(int rows_max, int n_max, int cards, int card, const rt::PairRows &rows) {
+  if (cards <= 2) return static_cast<size_t>(pair_owner_rows_max(rows_max, 1 - card, rows)) * n_max;  // the peer's rows
+  return static_cast<size_t>(rows_max) * n_max;  // (four: rows in place)
 }
 
 class PairSeqTabK;
@@ -348,6 +352,11 @@ sycl::event pair_split_seq_tab_init(sycl::queue &q, uint32_t *tab) {
   return q.parallel_for<PairSeqTabK>(sycl::range<1>(kPairSplitSeqs * 4), [=](sycl::id<1> i) { tab[i[0]] = static_cast<uint32_t>(i[0] / 4); });
 }
 
+RowRange pair_split_owner_rows(const PairSplit &sp, int card, int m) {
+  if (sp.cards == kWireCardsMax) return {m * card / kWireCardsMax, m * (card + 1) / kWireCardsMax};
+  const util::CardSpan own = sp.rows.of(card, m);
+  return {own.start, own.end()};
+}
 void pair_split_owner_rows(int card, int m, int *lo, int *hi, int cards) {
   if (cards <= 2) {
     *lo = card == 0 ? 0 : m / 2;
@@ -366,6 +375,7 @@ void check_split(int m, int n, const PairSplit &sp) {
     for (int c = 0; c < kWireCardsMax; ++c) named = named && sp.recv_of[c] && sp.flags_of[c];
     if (!named || !sp.recv || !sp.flags || !sp.error || n > sp.n_max || m > sp.rows_max || (sp.bf16 && (!sp.stage || n % kSumCols)))
       throw std::invalid_argument("pair_split_rows: four-card split buffers (every card's recv and flags, this card's index)");
+    if (!sp.rows.even()) throw std::invalid_argument("pair_split_rows: four cards own equal quarters of the rows (PairSplit::rows is the two-card split)");
     return;
   }
   if (sp.cards != 2) throw std::invalid_argument("pair_split_rows: two or four cards");
@@ -413,12 +423,11 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
   if (seq == 0 || seq >= kPairSplitSeqs || (side && !sp.seq_tab)) throw std::invalid_argument("pair_split_send: seq / its table");
   if (sp.cards == kWireCardsMax) {  // every other card's rows into its recv slot `card`, then its flag line
     if (card != sp.card) throw std::invalid_argument("pair_split_send: the card is not the split's");
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(card, m, &lo, &hi, sp.cards);
+    const RowRange own = pair_split_owner_rows(sp, card, m);
     sycl::queue &cq = side ? *side : q;
     if (sp.bf16) {  // the other cards' rows as bf16 into the stage (same rows)
-      if (lo > 0) to_bf16(q, part, sp.stage, 0, lo, n);
-      if (hi < m) to_bf16(q, part, sp.stage, hi, m, n);
+      if (own.lo > 0) to_bf16(q, part, sp.stage, 0, own.lo, n);
+      if (own.hi < m) to_bf16(q, part, sp.stage, own.hi, m, n);
     }
     // The copies follow everything on q so far through the first copy's own wait list, not through a
     // barrier on the side queue: behind such a barrier q's next kernel does not start until the side queue has finished
@@ -431,8 +440,8 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
     // card + 1, + 2, + 3 (pair_split_send_order): no card is every sender's last
     for (int k = 1; k < sp.cards; ++k) {
       const int d = pair_split_send_order(card, k, sp.cards);
-      int r0 = 0, r1 = 0;
-      pair_split_owner_rows(d, m, &r0, &r1, sp.cards);
+      const RowRange theirs = pair_split_owner_rows(sp, d, m);
+      const int r0 = theirs.lo, r1 = theirs.hi;
       if (r1 > r0) {
         const void *src = sp.bf16 ? static_cast<const void *>(sp.stage + static_cast<size_t>(r0) * n) : static_cast<const void *>(part + static_cast<size_t>(r0) * n);
         void *dst = sp.bf16 ? static_cast<void *>(reinterpret_cast<bf16 *>(sp.recv_of[d]) + quad_slot(sp, card)) : static_cast<void *>(sp.recv_of[d] + quad_slot(sp, card));
@@ -446,8 +455,8 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
     }
     return e;
   }
-  int lo = 0, hi = 0;
-  pair_split_owner_rows(1 - card, m, &lo, &hi);  // the peer's rows
+  const RowRange peer = pair_split_owner_rows(sp, 1 - card, m);
+  const int lo = peer.lo, hi = peer.hi;
   sycl::queue &cq = side ? *side : q;
   sycl::event e;
   if (side && !(sp.bf16 && hi > lo)) side->ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});  // after everything on q so far
@@ -482,8 +491,8 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
 namespace {
 // Card sp.card's operands of the four-card owner sum (no checks: the callers make them).
 QuadOwnerSum owner_sum_of(int m, int n, const float *part, bf16 *out, const PairSplit &sp, uint32_t seq, const PairSplitAdd *add) {
-  int r0 = 0, r1 = 0;
-  pair_split_owner_rows(sp.card, m, &r0, &r1, sp.cards);
+  const RowRange own = pair_split_owner_rows(sp, sp.card, m);
+  const int r0 = own.lo, r1 = own.hi;
   QuadOwnerSum os;
   const size_t at = static_cast<size_t>(r0) * n;
   os.own = part + at;
@@ -512,9 +521,8 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
   }
   PairSplitEvents ev;
   for (int c = 0; c < C; ++c) {
-    int r0 = 0, r1 = 0;
-    pair_split_owner_rows(c, m, &r0, &r1, C);
-    const int rn = r1 - r0;
+    const RowRange own_rows = pair_split_owner_rows(sp[c], c, m);
+    const int r0 = own_rows.lo, rn = own_rows.rows();
     ev.recv[c] = flag_wait_others(*q[c], sp[c].flags + kPairSplitRecvWord, c, C, seq, sp[c].wait_cycles, sp[c].error, sp[c].wait_span);
     sycl::queue &cq = side && side[c] ? *side[c] : *q[c];
     if (rn > 0) {
@@ -592,13 +600,13 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
     check_split(m, n, sp[c]);
     if (seq == 0 || seq >= kPairSplitSeqs || (side && side[c] && !sp[c].seq_tab)) throw std::invalid_argument("pair_split_finish: seq / its table");
   }
+  if (sp[0].rows != sp[1].rows) throw std::invalid_argument("pair_split_finish: the two cards' splits divide the rows differently (PairSplit::rows)");
   PairSplitEvents ev;
   // each card waits for the peer's rows, finishes its own (bf16(own + peer), then + add), copies them
   // into the peer's out and flags that
   for (int c = 0; c < 2; ++c) {
-    int r0 = 0, r1 = 0;
-    pair_split_owner_rows(c, m, &r0, &r1);
-    const int rn = r1 - r0;
+    const RowRange own_rows = pair_split_owner_rows(sp[c], c, m);
+    const int r0 = own_rows.lo, rn = own_rows.rows();
     ev.recv[c] = flag_wait(*q[c], sp[c].flags + kPairSplitRecvWord, seq, sp[c].wait_cycles, sp[c].error, sp[c].wait_span);
     sycl::queue &cq = side && side[c] ? *side[c] : *q[c];
     if (rn > 0) {
@@ -681,9 +689,8 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
     for (int c = 0; named && c < sp.cards; ++c) named = set.bufs[c] != nullptr;
     if (!named) throw std::invalid_argument("pair_split_share: every card's buffer and the row size");
   }
-  int lo = 0, hi = 0;
-  pair_split_owner_rows(card, m, &lo, &hi, sp.cards);
-  if (tail > 0) lo = std::max(lo, hi - tail);
+  const RowRange own = pair_split_owner_rows(sp, card, m);
+  const int hi = own.hi, lo = tail > 0 ? std::max(own.lo, hi - tail) : own.lo;
   sycl::queue &cq = side ? *side : q;
   // (the first copy's wait list, not a barrier on the side queue: see pair_split_send)
   sycl::event dep;

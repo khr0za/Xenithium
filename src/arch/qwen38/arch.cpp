@@ -1,5 +1,6 @@
 // Changed by khr0za.
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/ple_table.hpp"  // ple_row_format (the table's row formats)
 #include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 #include "xenithium/kernels/moe/fp8_experts.hpp"   // kFp8Block (host-only)
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -64,6 +66,11 @@ Config Config::parse(const ModelConfig &mc) {
   c.partial_rotary = ModelConfig::need_num(t, "partial_rotary_factor");
   const json::Value &rope = ModelConfig::need(t, "rope_parameters");
   c.rope_theta = ModelConfig::need_num(rope, "rope_theta");
+  if (rope.get("mrope_section")) {
+    for (const int64_t v : ModelConfig::need_ints(rope, "mrope_section")) c.mrope_section.push_back(as_int(v, "mrope_section"));
+    if (c.mrope_section.size() != 3) throw std::invalid_argument("qwen38 config: mrope_section must hold 3 sections (t, h, w)");
+  }
+  if (const json::Value *mi = rope.get("mrope_interleaved")) c.mrope_interleaved = mi->is_bool() && mi->b;
   c.output_gate = ModelConfig::need_str(t, "output_gate_type");
   c.idx_heads = as_int(ModelConfig::need_int(t, "indexer_n_heads"), "indexer_n_heads");
   c.idx_kv_heads = as_int(ModelConfig::need_int(t, "indexer_kv_heads"), "indexer_kv_heads");
@@ -94,9 +101,9 @@ Config Config::parse(const ModelConfig &mc) {
   c.ngram_vocab_base = ModelConfig::need_int(t, "ngram_vocab_size_base");
   c.ple_seed = ModelConfig::int_or(t, "seed", 1234);
   c.ple_divisor = ModelConfig::int_or(t, "make_ngram_vocab_size_divisible_by", 1);
-  {  // the PLE table's rows (PleTable reads the shards' own dtype; adds the baked int8 rows)
+  {  // the PLE table's rows (PleTable reads the shards' own dtype; adds the bake's int8 and int4 rows)
     const std::string pd = ModelConfig::str_or(t, "ple_embedding_dtype", "float8_e4m3fn");
-    if (pd != "float8_e4m3fn" && pd != "int8" && pd != "bfloat16") invariant("ple_embedding_dtype (float8_e4m3fn, int8 or bfloat16)");
+    if (pd != "float8_e4m3fn" && pd != "int8" && pd != "int4" && pd != "bfloat16") invariant("ple_embedding_dtype (float8_e4m3fn, int8, int4 or bfloat16)");
   }
 
   c.mtp_layers = as_int(ModelConfig::int_or(t, "mtp_num_hidden_layers", 0), "mtp_num_hidden_layers");
@@ -344,32 +351,36 @@ class Qwen38 final : public model::Arch {
       want(L(pl, "ple.ple_embedding.layer_multipliers"), DType::i64, {c_.ngram});
       want(L(pl, "ple.ple_embedding.ngram_heads_offsets"), DType::i64, {c_.ple_heads()});
       want(L(pl, "ple.ple_embedding.ngram_heads_vocab_sizes"), DType::i64, {c_.ple_heads()});
-      // Row formats (PleTable): F8_E4M3 [rows, hd] + a bf16 weight_scale, U8 [rows, hd + 4] int8 rows
-      // (the bake), or BF16 [rows, hd] (a BF16 source); every shard like shard 0.
+      // Row formats (ple_row_format: FP8 + a bf16 weight_scale, int8 or int4 rows from the bake, or BF16 from a BF16
+      // source); every shard like shard 0.
       const model::TensorInfo *t0 = ck.find(L(pl, "ple.ple_embedding.ngram_embedding.shard_0.weight"));
-      const DType pdt = t0 ? t0->dtype : DType::f8_e4m3;
-      const int64_t hd = c_.ple_head_dim(), want_w = pdt == DType::u8 ? hd + 4 : hd;
-      const char *fmt = pdt == DType::u8 ? "int8 rows" : pdt == DType::bf16 ? "BF16" : "FP8";
-      if (pdt == DType::f8_e4m3) want(L(pl, "ple.ple_embedding.ngram_embedding.weight_scale"), bf, {1});
-      else if (pdt != DType::u8 && pdt != DType::bf16) bad.push_back("PLE table shard_0: " + t0->dtype_str + " (want F8_E4M3, U8 or BF16)");
-      int64_t rows = 0;
-      for (int s = 0; s < c_.ple_split_parts; ++s) {
-        const std::string n = L(pl, "ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight");
-        const model::TensorInfo *t = ck.find(n);
-        if (!t) {
-          bad.push_back("missing " + n);
-          continue;
+      const int hd = c_.ple_head_dim();
+      const std::optional<PleTable::Format> fmt =
+          !t0 ? std::optional(PleTable::Format::fp8) : t0->shape.size() == 2 ? ple_row_format(t0->dtype, t0->shape[1], hd) : std::nullopt;
+      if (!fmt) {
+        bad.push_back("PLE table shard_0: " + t0->dtype_str + " rows of this width (want " + ple_formats_read(hd) + ")");
+      } else {
+        if (*fmt == PleTable::Format::fp8) want(L(pl, "ple.ple_embedding.ngram_embedding.weight_scale"), bf, {1});
+        const DType pdt = t0 ? t0->dtype : DType::f8_e4m3;
+        const int64_t width = t0 ? t0->shape[1] : hd;
+        int64_t rows = 0;
+        for (int s = 0; s < c_.ple_split_parts; ++s) {
+          const std::string n = L(pl, "ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight");
+          const model::TensorInfo *t = ck.find(n);
+          if (!t) {
+            bad.push_back("missing " + n);
+            continue;
+          }
+          if (t->dtype != pdt || t->shape.size() != 2 || t->shape[1] != width)
+            bad.push_back(n + ": want " + std::string(model::dtype_name(pdt)) + " [rows, " + std::to_string(width) + "] like shard 0");
+          rows += t->dim(0);
         }
-        if (t->dtype != pdt || t->shape.size() != 2 || t->shape[1] != want_w)
-          bad.push_back(n + ": want " + std::string(model::dtype_name(pdt)) + " [rows, " + std::to_string(want_w) + "] like shard 0");
-        rows += t->dim(0);
-      }
-      if (warnings) {
-        char buf[200];
-        const double per = static_cast<double>(want_w) * (pdt == DType::bf16 ? 2 : 1);
-        std::snprintf(buf, sizeof buf, "PLE table: %lld rows x %lld (%s) = %.2f GiB, host/NVMe resident", static_cast<long long>(rows),
-                      static_cast<long long>(hd), fmt, static_cast<double>(rows) * per / (1ull << 30));
-        warnings->push_back(buf);
+        if (warnings) {
+          char buf[200];
+          std::snprintf(buf, sizeof buf, "PLE table: %lld rows x %d (%s) = %.2f GiB, host/NVMe resident", static_cast<long long>(rows), hd,
+                        std::string(ple_format_name(*fmt)).c_str(), static_cast<double>(rows) * static_cast<double>(ple_row_bytes(*fmt, hd)) / (1ull << 30));
+          warnings->push_back(buf);
+        }
       }
     }
     // MTP drafter: config may declare layers the checkpoint does not ship.
@@ -719,7 +730,9 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   b.unique_experts = p.unique_experts > 0
                          ? p.unique_experts
                          : c_.experts * (1.0 - std::pow(1.0 - static_cast<double>(c_.topk) / c_.experts, p.rows * p.seqs));
-  b.expert_step_bytes = b.unique_experts / C * c_.layers * b.expert_bytes;
+  // one card reads its share of every activated expert: the widest card's when the deployment names it
+  const double expert_share = p.expert_share > 0 ? p.expert_share : 1.0 / C;
+  b.expert_step_bytes = b.unique_experts * expert_share * c_.layers * b.expert_bytes;
 
   double resident = 0, step = 0;
   for (const auto &r : b.rows) {
@@ -729,7 +742,9 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   b.resident_non_expert = resident;
   const double vram = p.vram_gib * (1ull << 30), reserve = p.reserve_gib * (1ull << 30);
   const double room = vram - reserve - resident;
-  b.hot_experts_fit = room <= 0 ? 0 : std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / b.expert_bytes));
+  // a card holds its share of every expert (the widest card's when the deployment names it), counted here in whole
+  // experts per card: share x cards of an expert's bytes each (one expert's at equal shares)
+  b.hot_experts_fit = room <= 0 ? 0 : std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / (b.expert_bytes * expert_share * C)));
   b.floor_ms = (step + b.expert_step_bytes) / (p.bandwidth_gbs * 1e9) * 1e3;
   if (p.unique_experts <= 0)
     b.notes.push_back("unique experts per layer per step from independent routing (" + std::to_string(p.rows * p.seqs) +

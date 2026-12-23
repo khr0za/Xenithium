@@ -20,6 +20,7 @@
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/rt/pair_rows.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -65,7 +66,8 @@ inline constexpr size_t kMoeCpuStateBytes = 4096;
 [[nodiscard]] std::vector<int64_t> yarn_tier_limits(const Config &cfg, const ModelOptions &opt);
 // The rope table's rows: one per position of the context, and of every lower tier.
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
-// The MoE shape a load runs (MoeSet's, with the options' numerics and the step's rows).
+// The MoE shape a load runs (MoeSet's, with the options' numerics, the step's rows and, under moe_tp, the options'
+// expert spans: ModelDims::moe and every size function's shape carry the load's own table).
 [[nodiscard]] kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, int cards);
 // This card count runs prompt calls by owner rows (Model::pf_owner_cards): four cards, or two with
 // ModelOptions::prefill_owner_rows_tp2.
@@ -99,8 +101,12 @@ struct ModelDims {
   kernels::PleShape ple{};
   int ple_kv_n{};         // key_proj | value_proj rows (ple_kv_n)
   int expert_table_entries{};  // the blob table's entries per layer (MoeShape::per_card)
+  // Two cards: how a prompt call's rows divide between them (kernels::PairSplit::rows); it sizes each card's split
+  // buffers. The halves unless a load passes its fabric's (Fabric::pair_rows): a plan made without the cards books the
+  // halves, and unlike cards then move a share of the split buffers from the smaller card to the larger.
+  rt::PairRows pair_rows{};
 };
-[[nodiscard]] ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards);
+[[nodiscard]] ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, const rt::PairRows &pair_rows = {});
 
 // ---- one card's buffers ------------------------------------------------------------------------------------------
 // Fields named *_inbox / *_flags are mailboxes (Fabric::alloc_mailbox: their bytes as they are); the others are
@@ -116,7 +122,7 @@ struct DecodeBytes {
   size_t pair_inbox{}, moe_inbox{};
   size_t moe_logits{}, moe_route{}, moe_h{}, moe_partial{}, moe_xr{};
   size_t moe_xq{}, moe_xs{}, moe_hq{}, moe_hs{};  // the W4A8 decode's activations (0: W4A16)
-  size_t hits{};  // card 0's decode reads per (layer, expert): with a ranking file or the exchange
+  size_t hits{};  // card 0's decode reads per (layer, expert): reads_counted (the ranking or a serving feature)
   size_t gdn_core{}, gdn_partial{}, gdn_y{};
   size_t gdn_tree_S{}, qsa_tkc{};  // DFlash trees: the tree verifies' GDN states, per QSA layer the rows' keys
   size_t qsa_y{}, qsa_yi{}, qsa_q{}, qsa_iq{}, qsa_nblk{}, qsa_cand_key{}, qsa_cand_id{}, qsa_cand_n{}, qsa_sel{}, qsa_sel_n{};
@@ -226,11 +232,13 @@ struct DFlashRowBytes {
 
 // What the load sets aside out of the hot experts once some stay cold (Model's constructor, after the KV pool), per
 // card: the prompt reads' cold-expert stage (blobs + its blob table and staged list), the live exchange's spare blobs,
-// the layer-ahead fetch's buffers (kPfFetchBufs x fetch_blobs blobs + a blob table and cold flags each); and the cold
-// flags and the CPU path's state. Tables floored to kPageFloorBytes (the stage's to kBufFloorBytes).
+// the layer-ahead fetch's buffers (fetch_bufs x fetch_blobs blobs + a blob table and cold flags each); and the cold
+// flags and the CPU path's state. Tables floored to kPageFloorBytes (the stage's to kBufFloorBytes). The blob counts
+// and the tables are every card's alike; a blob's bytes are the card's own.
 struct ColdBytes {
-  size_t blob{};  // one expert blob on the card (expert_card_layout's stride)
+  std::vector<size_t> blob{};  // [card]: one expert blob on the card (expert_card_strides: its span's blob)
   int stage_blobs{}, spare_blobs{}, fetch_blobs{};  // 0: off
+  int fetch_bufs{};                                  // pf_fetch_bufs_of(cards)
   size_t stage_table{}, stage_list{};
   size_t fetch_table{}, fetch_flags{};  // per fetch buffer
   size_t cold_flags{};                  // when cold_flags_on
@@ -238,6 +246,10 @@ struct ColdBytes {
   [[nodiscard]] int64_t blobs() const;
 };
 [[nodiscard]] ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards);
+// ModelOptions::prefill_fetch as the load takes it: a count as given; auto (-1) on one card with expert TP and no MoE CPU
+// path: what covers a layer's cold experts beside the cold-expert stage (cold_total over every layer of the card), see
+// kPfFetchAutoMargin; else 0.
+[[nodiscard]] int prefill_fetch_blobs(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total);
 // The cards hold cold flags (Card::cold): for the prompt stage, the fetch or the CPU path.
 [[nodiscard]] bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched);
 

@@ -22,9 +22,19 @@ struct Plan {
   Demand demand{};
   Available available{};
   double card_gib = 0;      // the VRAM the plan fills on each card: the tightest card's free memory
+  // The tightest card (the least free VRAM, the first of equals; 0 without a reading; with Demand::card_each the card
+  // with the least free VRAM past its own parts): the per-card figures below (hot_gib, runtime_gib with the cold
+  // experts' set-aside, vram_used_gib) and demand.card are this card's, in its own bytes.
+  int tight_card = 0;
+  // The card whose room bounds the hot experts: the least of (room / its own bytes of one expert), the first of
+  // equals. Cards whose expert parts are one size are bounded by tight_card; parts that differ can make it the other.
+  int hot_bound_card = 0;
+  // The cold experts' set-aside on each card, GiB ([card]; empty: none set aside): runtime_gib holds tight_card's.
+  std::vector<double> set_aside_gib{};
   int64_t kv_tokens = 0;    // the KV pool, over all slots
   double kv_gib = 0;        // per card, with the rings
   double runtime_gib = 0;   // the runtime, the reserve and what a grown pool keeps free (the plan's "scratch")
+  bool pool_keeps_graph_room = false;  // the pool left the step graphs' room (memory::pool_after_experts) in runtime_gib
   int64_t hot_experts = 0;  // routed experts in VRAM, over all layers
   int64_t hot_fit = 0;      // the most routed experts the VRAM left holds (what auto places; a pinned count is cut to it)
   double hot_gib = 0;       // per card
@@ -34,6 +44,17 @@ struct Plan {
 
   [[nodiscard]] double vram_used_gib() const;  // per card
   [[nodiscard]] int64_t experts_total() const { return demand.experts ? demand.experts->total : 0; }  // 0 = no hot / cold split
+  // One hot expert's bytes on the tightest card (0 without routed experts): what the per-card expert figures count in.
+  [[nodiscard]] double expert_card_bytes() const { return demand.experts ? demand.experts->card_bytes(tight_card) : 0.0; }
+  // One card's own figures (the cards' expert parts differ in bytes once their shares of an expert do, and their
+  // other parts with Demand::card_each): its parts besides the KV and the experts, its hot experts, its set-aside for
+  // the cold ones, what the plan's runtime figure is on it, and its VRAM in use. tight_card's are demand.card,
+  // hot_gib, runtime_gib and vram_used_gib().
+  [[nodiscard]] const CardDemand &card_demand(int card) const;
+  [[nodiscard]] double hot_gib_on(int card) const;
+  [[nodiscard]] double set_aside_gib_on(int card) const;
+  [[nodiscard]] double runtime_gib_on(int card) const;
+  [[nodiscard]] double vram_used_gib_on(int card) const;
   [[nodiscard]] double pinned_gib() const;     // host RAM pinned for the process's life: cold experts, embedding, prefix cache
   // Host RAM the pinned set may use: free now less the process's other RAM, the system's share and the load's peak.
   [[nodiscard]] double host_room_gib() const;
@@ -84,6 +105,11 @@ struct CardParts {
   double reserve_gib = 0;      // kept free (--reserve)
 };
 [[nodiscard]] CardParts card_parts(const Plan &p);
+// The same parts as `card` holds them: its own hot experts and set-aside (they add up to Plan::vram_used_gib_on).
+[[nodiscard]] CardParts card_parts(const Plan &p, int card);
+// Whether the setup's cards are of unlike kinds by memory: judged on what an idle card of each kind has free, so a
+// card another process holds memory on is not taken for a smaller kind. False without a reading.
+[[nodiscard]] bool cards_differ_in_memory(const Available &a);
 // Each card's usable VRAM in the server's order: what it had free when planned; without a reading, the tightest
 // card's figure for each of the setup's cards.
 [[nodiscard]] std::vector<double> usable_gib_by_card(const Plan &p);

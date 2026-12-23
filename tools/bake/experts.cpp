@@ -111,7 +111,7 @@ double write_int8_experts_fp8(const m::Checkpoint &ck, const xenithium::arch::qw
   namespace q38 = xenithium::arch::qwen38;
   namespace k = xenithium::kernels;
   const size_t E = static_cast<size_t>(cfg.experts), I = static_cast<size_t>(cfg.moe_inter), H = static_cast<size_t>(cfg.hidden);
-  const k::Fp8ExpertLayout flay = k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, 1);
+  const k::Fp8ExpertLayout flay = k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, {.start = 0, .len = cfg.moe_inter});
   std::vector<std::vector<const m::TensorInfo *>> et(E);
   std::vector<const m::TensorInfo *> all_ts;
   all_ts.reserve(E * 6);
@@ -180,7 +180,7 @@ void read_fp8_experts_as_bf16(const m::Checkpoint &ck, const xenithium::arch::qw
   namespace k = xenithium::kernels;
   const size_t E = static_cast<size_t>(cfg.experts), I = static_cast<size_t>(cfg.moe_inter), H = static_cast<size_t>(cfg.hidden);
   const size_t B = static_cast<size_t>(k::kFp8Block);
-  const k::Fp8ExpertLayout flay = k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, 1);
+  const k::Fp8ExpertLayout flay = k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, {.start = 0, .len = cfg.moe_inter});
   std::vector<std::vector<const m::TensorInfo *>> et(E);
   std::vector<const m::TensorInfo *> all_ts;
   for (size_t e = 0; e < E; ++e) {
@@ -213,7 +213,7 @@ int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int
   const bool is_fp8 = cfg.experts_format == q38::Config::ExpertFormat::fp8;
   if (cfg.experts_format != q38::Config::ExpertFormat::bf16 && !is_fp8)
     throw std::runtime_error("rtn --bits 8: " + ck.dir() + " has neither BF16 nor FP8 experts");
-  xenithium::kernels::i8_expert_layout(cfg.hidden, cfg.moe_inter, 1);  // throws on a shape the int8 kernels do not take
+  xenithium::kernels::i8_expert_layout(cfg.hidden, cfg.moe_inter, {.start = 0, .len = cfg.moe_inter});  // throws on a shape the int8 kernels do not take
   q::ArShape s;
   s.hidden = cfg.hidden, s.inter = cfg.moe_inter, s.experts = cfg.experts, s.topk = cfg.topk;
   const auto [l0, l1] = layer_range(a, cfg.layers);
@@ -239,6 +239,21 @@ int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int
   const std::string mp = q38::mtp_experts_prefix();
   if (!a.has("layers") && (ck.find(mp + "gate_up_proj") || ck.find(mp + "0.gate_proj.weight"))) bake(mp, "/experts-mtp.safetensors", "MTP layer", true);
   return 0;
+}
+
+// The routed experts' shape and the layer count, from the checkpoint's own fused tensors
+// (gate_up [E][2I][H]), so no model's dimensions are baked into the tool.
+std::pair<q::ArShape, int> shape_of(const m::Checkpoint &ck) {
+  int layers = 0;
+  while (ck.find(kPrefix + "layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
+  if (layers == 0) throw std::runtime_error("no fused routed experts (layers.N.mlp.experts.gate_up_proj) in the checkpoint");
+  const auto &t = ck.at(kPrefix + "layers.0.mlp.experts.gate_up_proj");
+  if (t.shape.size() != 3 || t.shape[1] % 2 != 0) throw std::runtime_error("layer 0 gate_up_proj is not [experts][2 x inter][hidden]");
+  q::ArShape s;
+  s.experts = static_cast<int>(t.shape[0]);
+  s.inter = static_cast<int>(t.shape[1] / 2);
+  s.hidden = static_cast<int>(t.shape[2]);
+  return {s, layers};
 }
 
 }  // namespace
@@ -329,7 +344,7 @@ int cmd_check_layout(const Args &a) {
   const auto src = m::Checkpoint::open(a.str("src", home() + "/models/Qwen3.8-Flash-Next"));
   const auto ref = m::Checkpoint::open(a.str("ref", home() + "/models/qwen38-w4a16"));
   const int layer = static_cast<int>(a.num("layer", 0)), n_ex = static_cast<int>(a.num("experts", 8));
-  q::ArShape s;
+  const q::ArShape s = shape_of(src).first;
   const int H = s.hidden, I = s.inter;
   std::vector<uint16_t> gu, dn;
   read_layer_experts(src, layer, s, gu, dn);

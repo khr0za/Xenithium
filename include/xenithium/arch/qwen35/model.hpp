@@ -174,9 +174,14 @@ struct ModelOptions {
   DFlashOptions::TreeNoise dflash_tree_noise = DFlashOptions::TreeNoise::off;  // DFlashOptions:tree_noise
   double dflash_tree_temp = 0;  // DFlashOptions:tree_temp (0 = by drafter)
   // A PEFT LoRA adapter from this directory (arch/qwen35/lora.hpp): loaded after the base weights, its deltas added at
-  // the attention layers' q / k / v / o and every dense MLP's gate / up / down, on every request for the load's life.
+  // the attention layers' q / k / v / o, the Gated DeltaNet layers' in_proj_qkv / out_proj (in_proj_a / in_proj_b merged
+  // into the layer's copies) and every dense MLP's gate / up / down, on every request for the load's life.
   // Empty = no adapter: nothing is read, booked or launched for it.
   std::string lora_dir;
+  // The dense MLP's intermediate columns per card (arch/qwen35/mlp_columns.hpp): one span per card of the load, tiling
+  // the intermediate size in whole 128-column groups. The serving backend sets it; none (cards 0) = the equal split.
+  // The dense store's plan, Mlp, the adapter placement, the scratch sizes and the memory plan all read this table.
+  util::CardSpans mlp_columns{};
   // seg_rows 16 = segments (one sequence's verify) of up to 16 rows: a drafter trained on a block of 16 or more (DSpine
   // b16), its passes up to 16 block rows (DFlashOptions:wide), the GDN's pending logs at 16 rows per slot (more VRAM per
   // slot); 0 / 8 = 8 with a DFlash drafter. dflash_tree_wide: a 16-row tree's nodes (DFlashOptions:tree_wide). When a
@@ -328,7 +333,9 @@ namespace trained_qsa { class Device; }
 // as the target's head).
 [[nodiscard]] bool draft_rows_w4(const ModelOptions &opt);
 // The dense store's plan a load with these options reads: the arch's plan with the lm_head in the format the options
-// pick (int4 rows; with a rescoring head the int8 rows too, under kHeadI8Key). The memory plan sizes the weights from it.
+// pick (int4 rows; with a rescoring head the int8 rows too, under kHeadI8Key) and the dense MLP's matrices cut by
+// ModelOptions::mlp_columns (a table for the load's cards: mlp_columns_of fills in the equal split; throws
+// std::invalid_argument without one). The memory plan sizes the weights from it.
 [[nodiscard]] std::vector<model::DenseSpec> dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt);
 // The rows of one decode step: 8 for arch llama / flint (eight_rows), else 16, or ModelOptions::step_rows when set
 // (at most 8 / 32). Unchecked: the model refuses a value outside 8, 16, 32.
@@ -369,10 +376,11 @@ namespace trained_qsa { class Device; }
 // The k each kernel workspace the load reserves is sized for (the reserve and the memory plan read the same):
 // the W4A8 prefill's activation codes (w4a16_pf_a8_reserve: the widest k a many-row W4 GEMM reads), arch flint's
 // affine row sums (w4a16_pf_aff_reserve: its widest W4 matrix k on a card), the W4A8 decode's codes
-// (w4a8_rows_reserve: the widest k of the matrices it registers on a card).
+// (w4a8_rows_reserve: the widest k of the matrices it registers on a card). mlp_columns: the load's table
+// (ModelOptions::mlp_columns); down's k on a card is its span, and one size serves every card: the widest span's.
 [[nodiscard]] int prefill_a8_max_k(const Config &cfg);
-[[nodiscard]] int prefill_aff_max_k(const Config &cfg, int cards);
-[[nodiscard]] int decode_a8_max_k(const Config &cfg, int cards);
+[[nodiscard]] int prefill_aff_max_k(const Config &cfg, const util::CardSpans &mlp_columns);
+[[nodiscard]] int decode_a8_max_k(const Config &cfg, const util::CardSpans &mlp_columns);
 
 // The rows and lengths one load derives (Model's cap_, step_rows_, rows_cap_, rows_max_ and ring_rows_).
 struct ModelDims {
@@ -423,7 +431,8 @@ struct PfArenaBytes {
   size_t mlp_h = 0;
   [[nodiscard]] size_t total() const;  // the largest set
 };
-[[nodiscard]] PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet &attn, int cards, int card, int rows);
+// mlp_columns: the load's table (ModelOptions::mlp_columns); the MLP's h on `card` is as wide as the card's span.
+[[nodiscard]] PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet &attn, const util::CardSpans &mlp_columns, int card, int rows);
 
 // The many-row prefill path's own buffers on one card (prefill_slices false).
 struct ModelRowsPathBytes {
@@ -529,6 +538,7 @@ class Model {
   // interleaved M-RoPE: 3-D positions for image rows (per-row rope rows of the prefill call), every later row of the
   // sequence at position + its delta (segment records' kSegRope, snapshots keep it). Before the first request.
   void set_vision(VisionStore *store);
+  VisionStore *vision() const { return vis_; }
   int64_t rope_delta(int slot) const { return seqs_.at(static_cast<size_t>(slot)).rope_delta; }
   // the static YaRN factor of the rotary table (1 = none; qsa_yarn_for). Arch flint keeps 1 at any context: its rotary
   // layers attend within a 513-token window and its full-attention layers have no rotary
@@ -551,6 +561,22 @@ class Model {
   void kv_release(int slot);
   int64_t kv_pool_tokens() const { return kvp_.pool_tokens(); }
   bool trained_qsa() const { return trained_qsa3_ != nullptr; }  // a trained page selection bank is loaded
+  // The trained-QSA route of the last verify step, one count per segment (0 without a bank): the sparse walk; dense
+  // because the slot's selector index does not reach its position past kTrainedQsaShort (a prompt started without
+  // note_prompt, or a broken call), the one case that is not the served route; dense by the route's rules (short, a
+  // tree without the opt-in, below the decode minimum, a step that mixes them).
+  struct QsaStepRoute {
+    int sparse = 0;
+    int untracked = 0;
+    int dense = 0;
+    QsaStepRoute &operator+=(const QsaStepRoute &o) {
+      sparse += o.sparse;
+      untracked += o.untracked;
+      dense += o.dense;
+      return *this;
+    }
+  };
+  QsaStepRoute qsa_step_route() const { return qsa_route_; }
   int64_t kv_free_tokens() const { return kvp_.free_tokens(); }
   int64_t kv_used_tokens() const { return kvp_.used_tokens(); }
   size_t kv_bytes(int c) const { return kv_bytes_.at(static_cast<size_t>(c)); }  // KV of the target + drafter on card c
@@ -993,6 +1019,10 @@ class Model {
   bool qsa_step_sparse_=false;      // some segment of the step runs the trained sparse walk
   uint32_t qsa_dense_rows_=0;       // rows of the step kept on the dense walk (plan count 0)
   uint64_t qsa_sparse_slots_=0;     // slots whose segment is sparse this step (route log)
+  QsaStepRoute qsa_route_{};        // the step's segments by route (qsa_step_route)
+  // after a verify step's route is chosen: counts its segments by route (qsa_route_); XEN_QSA_TRIAL_ROUTE_LOG=1 also
+  // prints one QSA_TRIAL_ROUTE line per segment with its reason
+  void note_qsa_route(const std::vector<SeqRows> &segs);
   std::unique_ptr<Head> head_;
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
   std::unique_ptr<Mlp> mlp_;
@@ -1058,7 +1088,11 @@ class Model {
   void kv_copy_pairs(const std::vector<int32_t> &pairs);
   void kv_cow(int slot, int64_t pos);
   uint64_t kv_cow_pages_ = 0;  // copy-on-write events (checks)
-  void kv_alloc(int64_t pool_pages);       // (re)allocate the pool's K / V for every attention layer + the drafter
+  // How a pool's buffers are allocated: each on its own, or cut from large blocks. The driver keeps freed buffers of up
+  // to 256 MiB for reuse (up to 8 % of the card, about 10 s), so a pool that kv_fit frees to measure the free VRAM is
+  // cut from blocks past that size, which go back at once.
+  enum class KvBlocks { per_buffer, large };
+  void kv_alloc(int64_t pool_pages, KvBlocks blocks);  // (re)allocate the pool's K / V for every attention layer + the drafter
   void kv_release();                       // free them (and what points into them: graphs, lent layouts)
   size_t kv_page_bytes(int c) const;
   size_t ring_bytes_of(int c) const;

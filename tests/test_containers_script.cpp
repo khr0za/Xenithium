@@ -11,11 +11,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "proc.hpp"
+#include "xenithium/settings/env_file.hpp"
 
 using namespace xenithium::launch;
 namespace fs = std::filesystem;
@@ -108,13 +110,16 @@ bool prepare(const fs::path &source, const fs::path &t, Sandbox *s, std::string 
 }
 
 // One script of the copy, the stub folder first on PATH. `docker` is the stub's mode: "down", or
-// the rows `docker ps` prints.
-Run script(const Sandbox &s, const std::vector<std::string> &args, const std::string &docker) {
+// the rows `docker ps` prints. The child inherits this process's environment: BUILD_DIR is emptied (test.sh then takes
+// the copy's build/), since scripts/test.sh exports it when it runs this test against another build tree.
+Run script(const Sandbox &s, const std::vector<std::string> &args, const std::string &docker,
+           const std::vector<std::pair<std::string, std::string>> &extra_env = {}) {
   const std::string host_path = std::getenv("PATH") ? std::getenv("PATH") : "/usr/bin:/bin";
   std::vector<std::pair<std::string, std::string>> env = {
-      {"PATH", s.stubs.string() + ":" + host_path}, {"HOME", s.home.string()}, {"XEN_STUB", "0"},
+      {"PATH", s.stubs.string() + ":" + host_path}, {"HOME", s.home.string()}, {"XEN_STUB", "0"}, {"BUILD_DIR", ""},
       // a port nothing listens on: the port check must pass for the container check to be reached
       {"XEN_PORT", "1"}, {"DOCKER_STUB", docker == "down" ? "down" : "up"}, {"DOCKER_STUB_ROWS", docker}};
+  env.insert(env.end(), extra_env.begin(), extra_env.end());
   std::vector<std::string> argv = {"bash"};
   argv.insert(argv.end(), args.begin(), args.end());
   const RunResult r = run_capture(argv, env, s.root.string(), 20000);
@@ -199,6 +204,48 @@ int main() {
   r = script(s, {"scripts/test.sh"}, foreign);
   expect(has(r.out, "GPU gates skipped: containers are running (engine-a engine-b)") && !has(r.out, "-L gpu"),
          "test: other containers skip the GPU gates");
+
+  // Settings files are read, never run (scripts/env-file.sh): make-hot-rank.sh takes XEN_MODEL from the settings file
+  // and docker.sh the checkpoint folders to mount; a command substitution in a value stays text.
+  const fs::path ran = t / "ran";
+  const std::string settings_name = "sneaky-settings.env";
+  std::ofstream(s.root / settings_name) << "XEN_MODEL='" << s.model.string() << "'\nXEN_SNEAK=$(touch " << ran.string() << ")\n";
+  r = script(s, {"scripts/make-hot-rank.sh"}, down, {{"SERVE_ENV", settings_name}});
+  expect(r.status == 0 && has(r.out, "STUB PROBE") && !fs::exists(ran),
+         "make-hot-rank: XEN_MODEL read from the settings file, nothing in it run (got: " + r.out.substr(0, 200) + ")");
+  r = script(s, {"scripts/docker.sh", "ps"}, "", {{"XEN_SETTINGS", settings_name}});
+  std::ifstream mounts_file(s.root / ".cache" / "compose.mounts.yaml");
+  const std::string mounts((std::istreambuf_iterator<char>(mounts_file)), std::istreambuf_iterator<char>());
+  expect(r.status == 0 && !fs::exists(ran) && has(mounts, "\"" + t.string() + ":" + t.string() + ":ro\"") && has(mounts, "\"" + t.string() + ":" + t.string() + "\""),
+         "docker.sh: the checkpoint folder read from the settings file is mounted (read only for the server), nothing in it run (got: " +
+             r.out.substr(0, 200) + ")");
+  // XEN_CHECKPOINTS narrows the server's home mount: a model elsewhere in the home folder gets a mount of its own for
+  // the server alone, read only (the other services see it through the home folder).
+  fs::create_directories(s.home / "checkpoints");
+  fs::create_directories(s.home / "elsewhere" / "m2");
+  std::ofstream(s.root / settings_name) << "XEN_MODEL=" << (s.home / "elsewhere" / "m2").string() << "\n";
+  r = script(s, {"scripts/docker.sh", "ps"}, "", {{"XEN_SETTINGS", settings_name}, {"XEN_CHECKPOINTS", (s.home / "checkpoints").string()}});
+  std::ifstream narrowed_file(s.root / ".cache" / "compose.mounts.yaml");
+  const std::string narrowed((std::istreambuf_iterator<char>(narrowed_file)), std::istreambuf_iterator<char>());
+  const std::string elsewhere = (s.home / "elsewhere").string();
+  expect(r.status == 0 && has(narrowed, "  server:\n    volumes:\n      - \"" + elsewhere + ":" + elsewhere + ":ro\"") && !has(narrowed, "console:"),
+         "docker.sh: a model outside XEN_CHECKPOINTS is mounted read only for the server alone (got: " + narrowed + ")");
+
+  // env_file_value unquotes as the server's own reader does (EnvFile): quotes, `export`, comments, ~ and $HOME (both
+  // with this process's HOME).
+  const fs::path tricky = t / "tricky.env";
+  std::ofstream(tricky) << "A=plain\nB='single $HOME kept'\nC=\"double ~/x $HOME/y\"\nD=~/bare # a note\nexport E='it'\\''s'\n"
+                           "F=${HOME}/z\n G = spaced\nH=\"quoted # kept\"\nA=later\n";
+  const auto values = xenithium::settings::EnvFile::read(tricky.string()).values();
+  std::string differs;
+  for (const std::string key : {"A", "B", "C", "D", "E", "F", "G", "H"}) {
+    const RunResult got = run_capture({"bash", "-c", "source scripts/env-file.sh; env_file_value \"$1\" \"$2\"", "_", key, tricky.string()},
+                                      {{"HOME", std::getenv("HOME") ? std::getenv("HOME") : ""}, {"PATH", "/usr/bin:/bin"}}, s.root.string(), 20000);
+    const auto it = values.find(key);
+    const std::string want = it == values.end() ? "" : it->second;
+    if (got.out != want) differs += key + ": '" + got.out + "' vs '" + want + "'; ";
+  }
+  expect(differs.empty(), "env-file.sh: values unquoted as the server reads them (" + differs + ")");
 
   std::error_code ec;
   fs::remove_all(t, ec);

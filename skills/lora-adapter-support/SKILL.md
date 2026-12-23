@@ -34,7 +34,7 @@ usual way this feature breaks the architecture.
 | Reader (host) | `include/xenithium/model/adapter.hpp`, `src/model/adapter.cpp` | the PEFT directory: config keys, tensor names, F32 -> bf16 | any model: module names, shapes, cards |
 | Placement (host) | `include/xenithium/arch/<runtime>/lora_plan.hpp`, `src/arch/<runtime>/lora_plan.cpp` | the runtime's module names (`kSlots`), each base Linear's shape, how it is split over the cards, the bytes it takes | the device, the file's data |
 | Loader (device) | `include/xenithium/arch/<runtime>/lora.hpp`, `src/arch/<runtime>/lora.cpp` (`LoraSet`) | cutting a card's slice, packing, uploading, the per-card scratch | where in a step a delta is applied |
-| Owners | `kernels/attention/gqa.hpp` (`GqaLora` on `GqaWeights::lora`), `arch/qwen35/mlp.hpp` (`MlpLora` on `MlpWeights::lora`) | their own projections' deltas, applied before the stage that consumes the projection | the adapter, the plan, other layers |
+| Owners | `kernels/attention/gqa.hpp` (`GqaLora` on `GqaWeights::lora`), `kernels/linear_attention/gdn.hpp` (`GdnLora` on `GdnWeights::lora`), `arch/qwen35/mlp.hpp` (`MlpLora` on `MlpWeights::lora`) | their own projections' deltas, applied before the stage that consumes the projection | the adapter, the plan, other layers |
 | Kernel | `include/xenithium/kernels/gemm/lora.hpp`, `src/kernels/gemm/lora.cpp`, host reference `gemm/lora_ref.hpp` | one delta: `out += scale * B (A x)` (`LoraModule`, `LoraScratch`) | which projection of which model it adapts |
 
 Around them: `serve::Options::lora` (the catalog entry `XEN_LORA_ADAPTER` / `--lora`, `src/settings/catalog/`), the
@@ -56,7 +56,8 @@ which decides where the launcher and `--check` show the setting.
    rotary, SwiGLU, the two-card sum). No card sends anything it did not send before.
 4. **The delta reads real bf16 rows.** `lora_apply` throws on an input its producer wrote as int8 codes only. Do
    not remove that guard: make the producer write full rows for the layers whose deltas read it
-   (`LoraSet::reads_attn_input` / `reads_mlp_input` show the pattern), and only for those.
+   (`LoraSet::reads_attn_input` / `reads_mlp_input` show the pattern), and only for those. A producer that always writes
+   full rows (the Gated DeltaNet layer's input norm: its a / b dots read them) needs no such predicate.
 5. **Memory is booked at load.** Weights and scratch are allocated before the KV pool is fitted and counted in the
    runtime's memory plan (`lora_vram` in `src/arch/qwen35/serve.cpp`). The scratch holds the largest call: a
    prompt chunk's rows and never less than the largest decode row shape; `lora_apply` throws past it. A buffer first
@@ -80,9 +81,12 @@ Example: a projection the qwen35 runtime refuses today.
    cards (rows or columns). Done when you can fill one row of the table at the top of
    `include/xenithium/arch/qwen35/lora_plan.hpp`. No fp32 output before the consumer (a fused epilogue, a
    quantized-only path) means the unfused path of rule 6, or the module cannot be supported yet: say so, do not
-   approximate.
+   approximate. A small matrix a kernel reads raw as bf16 (the GDN's `in_proj_a` / `in_proj_b`) can take its delta
+   merged into a per-layer copy at load (`LoraPlacement::merged`, `LoraSet::merge_gdn_ab`); its bytes are the copy's.
+   The copy's one bf16 rounding is half a unit of the weight, not of the delta, so a small delta loses part of itself
+   (8 % of it on a measured adapter, `docs/lora.md`): measure that on a real adapter before choosing a merge.
 2. **Give the owner its deltas.** Add a `LoraModule` to the owner's struct beside its weights (`GqaLora`,
-   `MlpLora`), or a new struct of the same form (modules + `LoraScratch *scratch`) for a new owner, reached through
+   `GdnLora`, `MlpLora`), or a new struct of the same form (modules + `LoraScratch *scratch`) for a new owner, reached through
    a `const ...Lora *lora = nullptr` on the weights struct.
 3. **Place it.** In `lora_plan.cpp`: a `LoraSlot` value, its PEFT module name in `kSlots`, its case in `place()`
    (`by_rows`, `in`, `out`, `out_off` = the delta's first column in a card's target row). Keep every refusal:

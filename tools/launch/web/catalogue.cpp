@@ -330,6 +330,10 @@ const Spec &setting_named(const Catalog &cat, std::string_view key, std::string_
 std::string setting_value(const Spec &s, const json::Value &value) {
   const std::optional<std::string> text = value_text(value);
   if (!text) throw ApiError(status::kBadRequest, "invalid", s.key + " needs a value written as text, a number or true / false.");
+  // Settings files hold one KEY=value per line, so a newline would add a line the catalogue never checked; no setting
+  // takes any other control character either.
+  if (std::ranges::any_of(*text, [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
+    throw ApiError(status::kBadRequest, "invalid", s.key + " has a control character (a line break or a tab) in its value: remove it.");
   return normalised_value(s, *text);
 }
 

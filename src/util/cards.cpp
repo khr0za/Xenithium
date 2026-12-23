@@ -20,10 +20,6 @@ std::string commas(int v) {
 
 }  // namespace
 
-CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes) {
-  return card_view(pci_id, name, xe_cores, vram_bytes, emu_card_value());
-}
-
 CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes, std::string_view key) {
   CardView v;
   const CardMatch m = identify_card(pci_id, name, xe_cores, vram_bytes);
@@ -32,7 +28,7 @@ CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_
   v.phys_vram = v.vram = vram_bytes;
   v.bw_gbs = v.phys ? v.phys->bw_gbs : 0;
 
-  if (emu_card_off(key)) return v;
+  if (emu_key_off(key)) return v;
   const CardSpec *e = card_by_key(key);
   if (!e) {
     std::string all = "off";
@@ -77,8 +73,7 @@ std::string CardView::describe() const {
   return b;
 }
 
-const CardSpec &plan_card() {
-  if (const CardSpec *e = emulated_card()) return *e;
+const CardSpec &sysfs_card() {
   // sysfs, no driver call: --plan runs beside a live server and must not touch the cards
   static const CardSpec *found = [] {
     const CardSpec *best = nullptr;
@@ -95,6 +90,11 @@ const CardSpec &plan_card() {
     return best;
   }();
   return found ? *found : *card_by_key("b70");
+}
+
+const CardSpec &plan_card() {
+  const CardSpec *emulated = smallest_emulated_card();
+  return emulated ? *emulated : sysfs_card();
 }
 
 }  // namespace xenithium:util

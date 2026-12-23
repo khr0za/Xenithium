@@ -6,9 +6,13 @@
 // the MTP layer); their quantization_config is xenithium-int8-row / xenithium:w8r1, and no native blobs are needed
 // (`pack-native` writes them from the assembled DIR afterwards).
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
-// it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
-// PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
+// it is; the engine converts its plan matrices to int8 at load), the PLE rows (hard links to PLE_DIR/ple-int8-*.safetensors
+// or ple-int4-*.safetensors, one kind, a copy across file systems), config.json with a quantization_config
 // (int4 g128 sym, auto_gptq packing, act 8-bit), and the source's other files (tokenizer, template).
+// A source with its own MTP layer (mtp.layers.0.mlp.experts.*) served with --mtp self also needs DIR/mtp-experts.safetensors
+// (`blueshift-bake mtp --experts-only 1 --rotate R`, R the same as this call's --rotate): the trunk copy leaves every
+// routed expert out. When DIR holds that file it is checked; when it does not, a note says so and the pack is still
+// assembled, since the drafter may live in its own directory (scripts/bake-mtp.sh, served with --mtp DIR).
 // Checks first that every layer's expert export is there. Without native blobs the load packs the experts itself.
 #include <cstdio>
 #include <filesystem>
@@ -36,6 +40,45 @@ namespace q = xenithium::quant;
 namespace m = xenithium::model;
 namespace fs = std::filesystem;
 
+namespace {
+
+// The JSON header of a safetensors file as text (enough to look for a tensor name and the metadata).
+std::string st_header(const std::string &path) {
+  std::ifstream f(path, std::ios::binary);
+  uint64_t n = 0;
+  if (!f.read(reinterpret_cast<char *>(&n), 8) || n == 0 || n > (1ull << 30)) throw std::runtime_error("assemble: " + path + " is not a safetensors file");
+  std::string h(n, '\0');
+  if (!f.read(h.data(), static_cast<std::streamsize>(n))) throw std::runtime_error("assemble: " + path + ": short header");
+  return h;
+}
+
+// The MTP layer's experts, when baked beside the trunk: every expert's three projections present, and baked in the
+// same basis (rotated or not) as the target's experts. Absent, only a note: a drafter directory of its own
+// (--mtp DIR) serves the MTP layer without them, and only --mtp self needs the file.
+void check_mtp_experts(const std::string &out, int experts, bool rotate) {
+  const std::string path = out + "/mtp-experts.safetensors";
+  if (!fs::exists(path)) {
+    std::printf("assemble: the source has an MTP layer and %s is absent; --mtp self needs it (blueshift-bake mtp --experts-only 1 --rotate %d), "
+                "a drafter directory given as --mtp DIR does not\n",
+                path.c_str(), rotate ? 1 : 0);
+    return;
+  }
+  const std::string h = st_header(path);
+  const std::string P = "\"mtp.layers.0.mlp.experts.";
+  for (const int e : {0, experts - 1})
+    for (const char *proj : {"gate_proj", "up_proj", "down_proj"})
+      if (h.find(P + std::to_string(e) + "." + proj + ".qweight\"") == std::string::npos)
+        throw std::runtime_error("assemble: " + path + " has no " + proj + " for MTP expert " + std::to_string(e));
+  if (h.find(P + std::to_string(experts) + ".") != std::string::npos)
+    throw std::runtime_error("assemble: " + path + " holds more experts than the source's " + std::to_string(experts));
+  const bool baked_rotated = h.find("hadamard-x128-h64") != std::string::npos;
+  if (baked_rotated != rotate)
+    throw std::runtime_error(std::string("assemble: mtp-experts.safetensors is ") + (baked_rotated ? "rotated" : "not rotated") +
+                             " but this assemble's --rotate says " + (rotate ? "rotated" : "not rotated"));
+}
+
+}  // namespace
+
 int cmd_assemble(const Args &a) {
   const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored"), out = a.str("out"), ple = a.str("ple");
   if (out.empty() || ple.empty()) throw std::runtime_error("--out and --ple are required");
@@ -50,9 +93,17 @@ int cmd_assemble(const Args &a) {
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     if (!fs::exists(out + e)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
-  const std::string mp = xenithium::arch::qwen38::mtp_experts_prefix();
-  if (int8 && (ck.find(mp + "gate_up_proj") || ck.find(mp + "0.gate_proj.weight")) && !fs::exists(out + "/experts-mtp.safetensors"))
-    throw std::runtime_error("assemble: the MTP layer's experts are not baked (" + out + "/experts-mtp.safetensors; run rtn --bits 8 without --layers)");
+  if (int8) {
+    const std::string mp = xenithium::arch::qwen38::mtp_experts_prefix();
+    if ((ck.find(mp + "gate_up_proj") || ck.find(mp + "0.gate_proj.weight")) && !fs::exists(out + "/experts-mtp.safetensors"))
+      throw std::runtime_error("assemble: the MTP layer's experts are not baked (" + out + "/experts-mtp.safetensors; run rtn --bits 8 without --layers)");
+  } else if (ck.find("mtp.layers.0.mlp.experts.gate_up_proj")) {
+    check_mtp_experts(out, static_cast<int>(ck.at("mtp.layers.0.mlp.experts.gate_up_proj").shape.at(0)), a.num("rotate", 0) != 0);
+  } else if (ck.find("mtp.layers.0.mlp.experts.0.gate_proj.weight")) {
+    int n = 0;
+    while (ck.find("mtp.layers.0.mlp.experts." + std::to_string(n) + ".gate_proj.weight")) ++n;
+    check_mtp_experts(out, n, a.num("rotate", 0) != 0);
+  }
   auto is_ple_tab = [](const std::string &n) {
     return n.find("ple.ple_embedding.ngram_embedding.") != std::string::npos || n.find("ple.ple_embedding.layer_multipliers") != std::string::npos ||
            n.find("ple.ple_embedding.ngram_heads_") != std::string::npos;
@@ -60,6 +111,7 @@ int cmd_assemble(const Args &a) {
   // the PLE files ("--ple src" keeps the source checkpoint's existing PLE tensors without re-quantizing)
   const bool keep_src_ple = (ple == "src");
   std::vector<std::string> ples;
+  bool ple4 = false;  // the bake's rows are int4 (ple --bits 4)
   if (keep_src_ple) {
     std::vector<bool> shard_has_ple(ck.shards().size(), false), shard_has_other(ck.shards().size(), false);
     for (const auto &t : ck.tensors()) {
@@ -92,8 +144,13 @@ int cmd_assemble(const Args &a) {
     }
   } else {
     for (const auto &f : fs::directory_iterator(ple))
-      if (f.path().filename().string().rfind("ple-int8-", 0) == 0 && f.path().extension() == ".safetensors") ples.push_back(f.path().string());
-    if (ples.empty()) throw std::runtime_error("assemble: no ple-int8-*.safetensors in " + ple);
+      if ((f.path().filename().string().rfind("ple-int8-", 0) == 0 || f.path().filename().string().rfind("ple-int4-", 0) == 0) &&
+          f.path().extension() == ".safetensors")
+        ples.push_back(f.path().string());
+    if (ples.empty()) throw std::runtime_error("assemble: no ple-int8-*.safetensors or ple-int4-*.safetensors in " + ple);
+    ple4 = fs::path(ples.front()).filename().string().rfind("ple-int4-", 0) == 0;
+    for (const auto &p : ples)
+      if ((fs::path(p).filename().string().rfind("ple-int4-", 0) == 0) != ple4) throw std::runtime_error("assemble: " + ple + " mixes int8 and int4 PLE files");
     for (const auto &p : ples) {
       const fs::path dst = fs::path(out) / fs::path(p).filename();
       if (fs::exists(dst)) fs::remove(dst);
@@ -158,24 +215,25 @@ int cmd_assemble(const Args &a) {
                                             "\"data_type\": \"int\", \"packing_format\": \"xenithium:w8r1\", "
                                             "\"block_name_to_quantize\": \"model.language_model.layers\", "
                                             "\"xenithium_note\": \"routed experts only (signed int8, one fp32 scale per output row, RTN); "
-                                            "trunk BF16 (int8 at load); PLE int8 rows\"}\n")
+                                            "trunk BF16 (int8 at load); PLE ") + (ple4 ? "int4" : "int8") + " rows\"}\n"
                          : std::string() +
       ",\n  \"quantization_config\": {\"quant_method\": \"auto-round\", \"bits\": 4, \"group_size\": 128, \"sym\": true, \"data_type\": \"int\", "
       "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": 8, \"act_group_size\": 128, \"act_dynamic\": true, "
       "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"round-64\", " +
       std::string(a.num("rotate", 0) != 0 ? "\"xenithium_rotation\": \"hadamard-x128-h64\", " : "") +
-      "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
-  // the PLE rows are int8 now unless --ple src kept the source PLE format
+      "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE " +
+      std::string(ple4 ? "int4" : "int8") + " rows\"}\n";
+  // the PLE rows are the bake's int8 or int4 now unless --ple src kept the source PLE format
   if (!keep_src_ple) {
     const size_t tc = cfg.find("\"text_config\"");
     if (tc == std::string::npos) throw std::runtime_error("assemble: config.json has no text_config");
     const size_t pd = cfg.find("\"ple_embedding_dtype\"");
     if (pd != std::string::npos) {
       const size_t v0 = cfg.find('"', cfg.find(':', pd) + 1), v1 = cfg.find('"', v0 + 1);
-      cfg.replace(v0, v1 - v0 + 1, "\"int8\"");
+      cfg.replace(v0, v1 - v0 + 1, ple4 ? "\"int4\"" : "\"int8\"");
     } else {
       const size_t brace = cfg.find('{', tc);
-      cfg.insert(brace + 1, "\n    \"ple_embedding_dtype\": \"int8\",");
+      cfg.insert(brace + 1, ple4 ? "\n    \"ple_embedding_dtype\": \"int4\"," : "\n    \"ple_embedding_dtype\": \"int8\",");
     }
   }
   const size_t close2 = cfg.rfind('}');
@@ -184,6 +242,7 @@ int cmd_assemble(const Args &a) {
   cfg = cfg.substr(0, body_end) + qc + "}\n";
   std::ofstream(out + "/config.json") << cfg;
   // the other files
+  // (Qwen4 keeps its tokenizer and chat template in the tokenizer-compat/ directory; the loaders fall back to it)
   int copied = 0;
   for (const auto &f : fs::directory_iterator(src)) {
     const std::string nm = f.path().filename().string();
@@ -217,8 +276,9 @@ void write_native(const std::string &path, const std::vector<uint8_t> &regions) 
 int pack_native_int8(const m::Checkpoint &ck, const xenithium::arch::qwen38::Config &cfg, const std::string &out, int threads) {
   namespace q38 = xenithium::arch::qwen38;
   namespace k = xenithium::kernels;
-  const k::I8ExpertLayout lay = k::i8_expert_layout(cfg.hidden, cfg.moe_inter, 2);
-  const size_t st = lay.stride, E = static_cast<size_t>(cfg.experts);
+  const xenithium::util::CardSpans halves = k::moe_even_spans(cfg.moe_inter, 2);  // the prepacked file: two cards' equal halves
+  const k::I8ExpertLayout lays[2] = {k::i8_expert_layout(cfg.hidden, cfg.moe_inter, halves[0]), k::i8_expert_layout(cfg.hidden, cfg.moe_inter, halves[1])};
+  const size_t st = lays[0].stride, E = static_cast<size_t>(cfg.experts);
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<uint8_t> regions(st * E * 2);
   for (int l = 0; l < cfg.layers; ++l) {
@@ -232,7 +292,7 @@ int pack_native_int8(const m::Checkpoint &ck, const xenithium::arch::qwen38::Con
     for (int t = 0; t < threads; ++t)
       pool.emplace_back([&] {
         for (int e; (e = next.fetch_add(1)) < cfg.experts;)
-          for (int c = 0; c < 2; ++c) q38::pack_expert_i8(lay, ck, buf, prefix, e, c, regions.data() + (static_cast<size_t>(c) * E + static_cast<size_t>(e)) * st);
+          for (int c = 0; c < 2; ++c) q38::pack_expert_i8(lays[c], ck, buf, prefix, e, regions.data() + (static_cast<size_t>(c) * E + static_cast<size_t>(e)) * st);
       });
     for (auto &t : pool) t.join();
     const std::string path = out + q38::native_expert_file(l, true);
@@ -263,8 +323,9 @@ int cmd_pack_native(const Args &a) {
   if (cfg.experts_format != q38::Config::ExpertFormat::int4) throw std::runtime_error("pack-native: " + dir + " has neither int4 nor int8 experts");
   const q38::ExpertLayout lay = q38::ExpertLayout::of(cfg);
   const k::MoeBlobLayout fl = q38::moe_blob_layout(lay);
-  size_t st = lay.stride;
-  const k::MoeBlobLayout tl = k::moe_tp_layout(cfg.hidden, cfg.moe_inter, 2, &st);
+  const xenithium::util::CardSpans halves = k::moe_even_spans(cfg.moe_inter, 2);  // the prepacked file: two cards' equal halves
+  const size_t st = k::moe_tp_stride(cfg.hidden, cfg.moe_inter, halves[0]);
+  const k::MoeBlobLayout tl[2] = {k::moe_tp_layout(cfg.hidden, cfg.moe_inter, halves[0], nullptr), k::moe_tp_layout(cfg.hidden, cfg.moe_inter, halves[1], nullptr)};
   const int E = cfg.experts;
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<uint8_t> regions(st * static_cast<size_t>(E) * 2);
@@ -283,7 +344,7 @@ int cmd_pack_native(const Args &a) {
           std::fill(full.begin(), full.end(), 0);
           q38::pack_expert(lay, ck, buf, l, e, full.data());
           for (int c = 0; c < 2; ++c)
-            k::moe_split_tp(fl, cfg.hidden, cfg.moe_inter, 2, c, full.data(), tl, regions.data() + (static_cast<size_t>(c) * E + e) * st);
+            k::moe_split_tp(fl, cfg.hidden, cfg.moe_inter, halves[c], full.data(), tl[c], regions.data() + (static_cast<size_t>(c) * E + e) * st);
         }
       });
     for (auto &t : pool) t.join();

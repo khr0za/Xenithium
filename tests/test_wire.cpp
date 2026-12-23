@@ -6,6 +6,7 @@
 // widths pair_cols picks, including a halved one), several calls back to back alternating the parity with new data each
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 // test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
+// The split two-card sum with its rows divided by the cards' weights (test_pair_split_by_card): the halves' bits.
 #include <algorithm>
 #include <array>
 #include <barrier>
@@ -240,10 +241,9 @@ static void test_quad_split(const xenithium::l0::Loader &loader, bool host_flags
                 side[static_cast<size_t>(c)].wait_and_throw();
                 std::vector<uint16_t> now(poison.size());
                 f.compute(c).memcpy(now.data(), out[c], now.size() * 2).wait();
-                int lo = 0, hi = 0;
-                k::pair_split_owner_rows(c, rows, &lo, &hi, kC);
+                const k::RowRange own = k::pair_split_owner_rows(ss[c], c, rows);
                 for (int r = 0; r < rows; ++r) {
-                  if (r >= lo && r < hi) continue;
+                  if (r >= own.lo && r < own.hi) continue;
                   for (int e = 0; e < n; ++e) touched += now[size_t(r) * n + e] != kPoison;
                 }
               }
@@ -398,10 +398,9 @@ static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
         }
         // the card's own rows of res / inj / xn, at its first own row
         auto at_own = [&](int c, int *own_rows) {
-          int lo = 0, hi = 0;
-          k::pair_split_owner_rows(c, rows, &lo, &hi, kC);
-          *own_rows = hi - lo;
-          return lo;
+          const k::RowRange own = k::pair_split_owner_rows(ss[c], c, rows);
+          *own_rows = own.rows();
+          return own.lo;
         };
         if (form == 0) {
           for (int c = 0; c < kC; ++c) k::pair_split_send(*qs[c], sd[c], c, rows, kH, pp[c], ss[c], seq);
@@ -427,8 +426,8 @@ static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
         for (int c = 0; c < kC; ++c) {
           f.compute(c).wait_and_throw();
           side[static_cast<size_t>(c)].wait_and_throw();
-          int lo = 0, hi = 0;
-          k::pair_split_owner_rows(c, rows, &lo, &hi, kC);
+          const k::RowRange own = k::pair_split_owner_rows(ss[c], c, rows);
+          const int lo = own.lo, hi = own.hi;
           std::vector<uint16_t> o(size_t(rows) * kH), r(size_t(hi - lo) * kW), x(size_t(hi - lo) * kW);
           f.compute(c).memcpy(o.data(), out[c], o.size() * 2).wait();
           f.compute(c).memcpy(r.data(), res[c] + size_t(lo) * kW, r.size() * 2).wait();
@@ -2109,6 +2108,186 @@ static void test_same_socket_bw(const xenithium::l0::Loader &loader, bool copy_e
   for (uint32_t *p : box) f.release(p);
 }
 
+// The split two-card sum with its rows divided by the cards' weights (PairSplit::rows). Which card finishes a row moves
+// no bit: for every division, a pair of cards 89,600 : 48,000 either way round and one held at the least share (a
+// quarter), each card's out must equal the halves' out on the same partials, on both cards, and the host's bf16(p0 + p1)
+// (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire). The three paths of the four-card test: pair_split_rows; the
+// producers' form (send on a side queue, finish without the rows' wait, wait); the sum left with its owner (the other
+// card's rows of out untouched), then the owners' share. recv and stage are allocated at the sizes the split gives.
+static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
+  namespace rt = xenithium::rt;
+  constexpr int kC = 2, kRowsMax = 1040, kNMax = 2560, kCalls = 2, kSplits = 4;
+  // the halves first (the reference), then the divisions by weight
+  const rt::PairRows splits[kSplits] = {rt::PairRows{}, rt::PairRows{.weight = {89600, 48000}}, rt::PairRows{.weight = {48000, 89600}},
+                                        rt::PairRows{.weight = {9, 1}}};
+  xenithium::Fabric f(loader, {0, 1}, false);
+  float *part[kC], *addp[kC], *adds[kC];
+  bf16 *out[kC];
+  uint32_t *err[kC];
+  k::PairSplit sp[kSplits][kC];
+  std::vector<void *> owned[kC];
+  std::vector<sycl::queue> side;
+  for (int c = 0; c < kC; ++c) side.emplace_back(f.card_context(c), f.device(c), xenithium::Fabric::queue_props(false));
+  bool sized = true;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    auto alloc = [&](size_t bytes) {
+      void *p = f.alloc(c, bytes);
+      owned[c].push_back(p);
+      return p;
+    };
+    part[c] = static_cast<float *>(alloc(size_t(kRowsMax) * kNMax * 4));
+    addp[c] = static_cast<float *>(alloc(size_t(kRowsMax) * kNMax * 4));
+    adds[c] = static_cast<float *>(alloc(size_t(kRowsMax) * 4));
+    out[c] = static_cast<bf16 *>(alloc(size_t(kRowsMax) * kNMax * 2));
+    err[c] = static_cast<uint32_t *>(alloc(4096));
+    q.memset(err[c], 0, 64).wait();
+    auto *tab = static_cast<uint32_t *>(alloc(k::kPairSplitSeqTabBytes));
+    k::pair_split_seq_tab_init(q, tab).wait();
+    for (int v = 0; v < kSplits; ++v) {
+      k::PairSplit &s = sp[v][c];
+      s.rows = splits[v];
+      s.rows_max = kRowsMax, s.n_max = kNMax;
+      const size_t recv = k::pair_split_recv_elems(kRowsMax, kNMax, kC, c, s.rows), stage = k::pair_split_stage_elems(kRowsMax, kNMax, kC, c, s.rows);
+      // the halves hold the larger half on either card; any other division exactly the card's own / the peer's rows
+      const size_t own_rows = s.rows.even() ? (kRowsMax + 1) / 2 : s.rows.most(c, kRowsMax), peer_rows = s.rows.even() ? own_rows : s.rows.most(1 - c, kRowsMax);
+      sized = sized && recv == own_rows * kNMax && stage == peer_rows * kNMax && (s.rows.even() || own_rows + peer_rows == kRowsMax);
+      s.recv = static_cast<float *>(alloc(recv * 4));
+      s.stage = static_cast<bf16 *>(alloc(stage * 2));
+      s.flags = static_cast<uint32_t *>(f.alloc_mailbox(c, k::kPairSplitFlagBytes));
+      owned[c].push_back(s.flags);
+      q.memset(s.flags, 0, k::kPairSplitFlagBytes).wait();
+      s.error = err[c];
+      s.seq_tab = tab;
+    }
+  }
+  for (int v = 0; v < kSplits; ++v)
+    for (int c = 0; c < kC; ++c) sp[v][c].peer_recv = sp[v][1 - c].recv, sp[v][c].peer_flags = sp[v][1 - c].flags;
+  const k::RowRange least = k::pair_split_owner_rows(sp[3][1], 1, kRowsMax), b70 = k::pair_split_owner_rows(sp[1][0], 0, 4 * 256);
+  expect(sized && least.rows() == kRowsMax / rt::kPairRowsLeastPart && b70.lo == 0 && b70.hi == 667 && k::pair_split_recv_elems(kRowsMax, kNMax) == size_t(kRowsMax / 2) * kNMax,
+         "pair split by card: recv holds the card's most own rows and stage the peer's (the halves: the larger half on either card); 9 : 1 leaves card 1 a "
+         "quarter; 89,600 : 48,000 gives card 0 667 of 1,024 rows");
+  {
+    k::PairSplit unlike[kC] = {sp[1][0], sp[0][1]}, four = sp[1][0];
+    sycl::queue *qs[kC] = {&f.compute(0), &f.compute(1)};
+    const float *pp[kC] = {part[0], part[1]};
+    bf16 *oo[kC] = {out[0], out[1]};
+    four.cards = k::kWireCardsMax;
+    for (int d = 0; d < k::kWireCardsMax; ++d) four.recv_of[d] = four.recv, four.flags_of[d] = four.flags;
+    bool refused_unlike = false, refused_four = false;
+    try {
+      k::pair_split_finish(qs, nullptr, 24, kNMax, pp, oo, unlike, 1);
+    } catch (const std::invalid_argument &) {
+      refused_unlike = true;
+    }
+    try {
+      k::pair_split_send(*qs[0], nullptr, 0, 24, kNMax, part[0], four, 1);
+    } catch (const std::invalid_argument &) {
+      refused_four = true;
+    }
+    expect(refused_unlike && refused_four, "pair split by card: two cards that divide the rows differently are refused, and four cards with anything but equal quarters");
+  }
+  std::mt19937 rng(43);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  uint32_t seq[kSplits] = {};
+  struct Mode {
+    bool b16, add;
+    const char *name;
+  };
+  for (const Mode md : {Mode{false, false, "fp32"}, Mode{true, false, "bf16"}, Mode{false, true, "fp32 + add"}})
+    for (const int n : {2560, 1152})
+      for (const int rows : {24, 61, 256, 1031})
+        for (const int path : {0, 1, 2}) {  // pair_split_rows; send + finish + wait; send + finish (owner) + share + wait
+          if (md.b16 && n % 256) continue;  // the bf16 wire takes n % 256 == 0
+          constexpr uint16_t kPoison = 0x7fc1;  // what the rows no copy may touch hold before an owner-only sum
+          size_t off_host = 0, off_halves = 0, cards_differ = 0, touched = 0;
+          for (int call = 0; call < kCalls; ++call) {
+            std::vector<float> h[kC], ap(size_t(rows) * n), as(static_cast<size_t>(rows));
+            for (int c = 0; c < kC; ++c) {
+              h[c].resize(size_t(rows) * n);
+              for (auto &v : h[c]) v = nd(rng) * (call + 1);
+              f.compute(c).memcpy(part[c], h[c].data(), h[c].size() * 4).wait();
+            }
+            for (auto &v : ap) v = nd(rng);
+            for (auto &v : as) v = nd(rng);
+            for (int c = 0; c < kC; ++c) {  // the add term is the same on both cards (each card's own copy)
+              f.compute(c).memcpy(addp[c], ap.data(), ap.size() * 4).wait();
+              f.compute(c).memcpy(adds[c], as.data(), as.size() * 4).wait();
+            }
+            std::vector<uint16_t> halves;
+            for (int v = 0; v < kSplits; ++v) {
+              seq[v] = k::pair_split_next_seq(seq[v]);
+              sycl::queue *qs[kC], *sd[kC];
+              const float *pp[kC];
+              bf16 *oo[kC];
+              k::PairSplit ss[kC];
+              k::PairSplitAdd ad[kC];
+              for (int c = 0; c < kC; ++c) {
+                qs[c] = &f.compute(c), sd[c] = &side[static_cast<size_t>(c)], pp[c] = part[c], oo[c] = out[c];
+                ss[c] = sp[v][c], ss[c].bf16 = md.b16;
+                ad[c] = k::PairSplitAdd{addp[c], adds[c]};
+              }
+              if (path == 0) {
+                k::pair_split_rows(qs, rows, n, pp, oo, ss, seq[v], md.add ? ad : nullptr);
+              } else if (path == 1) {
+                for (int c = 0; c < kC; ++c) k::pair_split_send(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v]);
+                k::pair_split_finish(qs, sd, rows, n, pp, oo, ss, seq[v], md.add ? ad : nullptr, k::SplitRows::deferred);
+                for (int c = 0; c < kC; ++c) k::pair_split_wait(*qs[c], ss[c], seq[v]);
+              } else {
+                const std::vector<uint16_t> poison(size_t(rows) * n, kPoison);
+                for (int c = 0; c < kC; ++c) f.compute(c).memcpy(out[c], poison.data(), poison.size() * 2).wait();
+                for (int c = 0; c < kC; ++c) k::pair_split_send(*qs[c], sd[c], c, rows, n, pp[c], ss[c], seq[v]);
+                k::pair_split_finish(qs, sd, rows, n, pp, oo, ss, seq[v], md.add ? ad : nullptr, k::SplitRows::owner);
+                for (int c = 0; c < kC; ++c) {  // the owner's rows only: the peer's rows are still the poison
+                  f.compute(c).wait_and_throw();
+                  side[static_cast<size_t>(c)].wait_and_throw();
+                  std::vector<uint16_t> now(poison.size());
+                  f.compute(c).memcpy(now.data(), out[c], now.size() * 2).wait();
+                  const k::RowRange own = k::pair_split_owner_rows(ss[c], c, rows);
+                  for (int r = 0; r < rows; ++r) {
+                    if (r >= own.lo && r < own.hi) continue;
+                    for (int e = 0; e < n; ++e) touched += now[size_t(r) * n + e] != kPoison;
+                  }
+                }
+                seq[v] = k::pair_split_next_seq(seq[v]);
+                void *shared[kC] = {out[0], out[1]};
+                const k::SplitShare sets[] = {{shared, size_t(n) * 2}};
+                for (int c = 0; c < kC; ++c) k::pair_split_share(*qs[c], sd[c], c, rows, sets, ss[c], seq[v]);
+                for (int c = 0; c < kC; ++c) k::pair_split_wait(*qs[c], ss[c], seq[v]);
+              }
+              std::vector<uint16_t> got[kC];
+              for (int c = 0; c < kC; ++c) {
+                f.compute(c).wait_and_throw();
+                side[static_cast<size_t>(c)].wait_and_throw();
+                got[c].resize(size_t(rows) * n);
+                f.compute(c).memcpy(got[c].data(), out[c], got[c].size() * 2).wait();
+              }
+              if (v == 0) halves = got[0];
+              for (size_t e = 0; e < got[0].size(); ++e) {
+                cards_differ += got[0][e] != got[1][e];
+                off_halves += got[0][e] != halves[e];
+                if (md.add) continue;  // (the add term may be fused or not: only the halves' bits are the reference)
+                const float a = md.b16 ? static_cast<float>(bf16(h[0][e])) : h[0][e], b = md.b16 ? static_cast<float>(bf16(h[1][e])) : h[1][e];
+                off_host += bits(bf16(a + b)) != got[0][e];
+              }
+            }
+          }
+          uint32_t e[kC];
+          for (int c = 0; c < kC; ++c) f.compute(c).memcpy(&e[c], err[c], 4).wait();
+          static const char *const kPaths[] = {"pair_split_rows", "send + finish + wait, side queues", "send + finish (owner rows) + share + wait"};
+          expect(off_host == 0 && off_halves == 0 && cards_differ == 0 && touched == 0 && e[0] == 0 && e[1] == 0,
+                 std::string("pair split by card, ") + md.name + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " + kPaths[path] + ", " +
+                     std::to_string(kSplits) + " divisions x " + std::to_string(kCalls) + " calls: every division == the halves == the host, both cards alike" +
+                     (off_host ? " (" + std::to_string(off_host) + " off the host)" : "") + (off_halves ? " (" + std::to_string(off_halves) + " off the halves)" : "") +
+                     (cards_differ ? " (" + std::to_string(cards_differ) + " differ between the cards)" : "") +
+                     (touched ? " (" + std::to_string(touched) + " words written outside an owner's rows)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
+        }
+  for (int c = 0; c < kC; ++c) {
+    f.compute(c).wait();
+    for (void *p : owned[c]) f.release(p);
+  }
+}
+
 int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash or a timeout keeps the last [RUN] line
   constexpr const char *kWireEnv[] = {"XEN_WIRE_HOP1_BF16", "XEN_WIRE_HOP3_INT8", "XEN_WIRE_HOP3_BF16", "XEN_WIRE_RS_HOP3_AG"};
@@ -2254,6 +2433,7 @@ int main(int argc, char **argv) {
                                                                     (differ ? " (" + std::to_string(differ) + " words differ between the cards)" : "") +
                                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
     }
+  test_pair_split_by_card(loader);
   test_pair_sum_norm(loader, 2);
   if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_pair_sum_norm(loader, 4), test_owner(loader);
   if (loader.size() >= 4) test_quad_split(loader, true);

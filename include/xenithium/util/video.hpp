@@ -2,7 +2,9 @@
 // links no video decoder). The file's bytes go to the child through a memory file (memfd, seekable: MP4 files with the
 // index at the end work), ffprobe reads the stream's header facts, ffmpeg decodes only the frames asked for (a select
 // filter) and writes them as binary PPM (8-bit RGB) to a pipe. Rotation metadata is applied by ffmpeg.
-// Everything runs under one deadline; the child is killed when it passes.
+// Everything runs under one deadline; the child is killed when it passes. The tools may open only the containers,
+// decoders and memory file video input is for (allow-lists on their command line), keep only PATH and LD_LIBRARY_PATH
+// of the server's environment, and run under data and CPU-time limits.
 #pragma once
 
 #include <cstdint>
@@ -17,15 +19,21 @@ namespace xenithium::util {
 
 struct VideoTools {
   std::string ffmpeg, ffprobe;  // resolved executable paths
+  // util-linux's unshare, when it gives the tools a user and network namespace of their own here (network_isolation);
+  // empty: they run in the server's.
+  std::string unshare{};
 };
+// unshare's path when `unshare -rn true` runs here, so a tool can start with no network at all; "" when it is missing or
+// the kernel or a container refuses unprivileged user namespaces. One spawn: called once, at server start.
+[[nodiscard]] std::string network_isolation();
 // The name the server's video decoder setting defaults to.
 inline constexpr std::string_view kDefaultFfmpeg = "ffmpeg";
 // Where ffmpeg is usually installed besides PATH: the system prefixes, then static builds unpacked under ~/bin,
 // ~/.local/bin or ~/.hermes/tools/<name>/bin. Paths only; whether one exists is the caller's check.
 std::vector<std::string> ffmpeg_install_paths();
 // The ffmpeg executable (a path, or a name looked up on PATH; the default name also in ffmpeg_install_paths(), so a
-// static build off PATH is found) and its ffprobe (beside it, else on PATH): true + the resolved paths, or false + why
-// (the server then refuses video parts with that reason).
+// static build off PATH is found) and its ffprobe (beside it, else on PATH): true + the resolved paths and
+// network_isolation(), or false + why (the server then refuses video parts with that reason).
 bool find_video_tools(const std::string &ffmpeg, VideoTools &out, std::string &why);
 
 struct VideoInfo {

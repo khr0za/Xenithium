@@ -19,6 +19,7 @@
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/finding.hpp"
 #include "xenithium/settings/profile.hpp"
+#include "xenithium/settings/state_dir.hpp"
 
 namespace xenithium::settings {
 
@@ -35,7 +36,7 @@ struct Origin {
 using ProfileOf = std::function<Profile(const std::string &model_dir)>;
 
 struct ResolveInput {
-  std::string root{};  // the project folder: models/, models/presets/, .cache/experts/ (relative paths from it)
+  std::string root{};  // the project folder: models/, models/presets/ (relative paths from it)
   std::optional<std::string> settings_file{};  // nullopt or "": none; a named file that is missing is an error
   std::vector<std::pair<std::string, std::string>> environment{};  // the caller's environment (its XEN_* are read)
   std::vector<std::string> args{};  // catalog flags: --flag value, a presence flag alone
@@ -53,6 +54,9 @@ struct Resolved {
   serve::Options options{};
   Report report{};  // file problems (missing, unknown or former keys) and flags that are not the catalog's
   std::vector<std::string> notes{};  // the lines a start prints ("start-server: per-model settings from ...")
+  // An auto XEN_HOT_RANK whose file is missing in the experts folder while the checkout's old folder has one: the
+  // server copies it before it reads the ranking (resolve itself writes nothing: the launcher previews with it).
+  std::optional<RankingImport> ranking_import{};
 };
 
 [[nodiscard]] Resolved resolve(const ResolveInput &in);

@@ -19,12 +19,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <span>
+#include <string_view>
 
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/json.hpp"
-
-extern char **environ;
 
 namespace xenithium::util {
 
@@ -46,6 +46,58 @@ struct Fd {
 };
 
 bool executable(const std::string &p) { return ::access(p.c_str(), X_OK) == 0; }
+
+// What a tool run on a request's bytes may open. Demuxers: the containers video input is for; playlist and script
+// formats (hls, dash, concat, ...) are left out, since they make ffmpeg open further files or URLs named inside the
+// request. Protocols: `file`, for the memory file handed over as /proc/self/fd/3. Decoders: the video codecs those
+// containers carry (native and library names, as builds differ) and the audio ones ffprobe opens while it reads the
+// streams (a stream it may not open fails the probe).
+constexpr std::string_view kVideoFormats = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg";
+constexpr std::string_view kVideoProtocols = "file";
+constexpr std::string_view kVideoDecoders =
+    "h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,libvpx,libvpx-vp9,mpeg4,mpeg2video,mpeg1video,mjpeg,h263,theora,"
+    "aac,aac_fixed,mp3,mp3float,opus,libopus,vorbis,libvorbis,ac3,eac3,flac,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_f32le,pcm_u8";
+
+// The input options that apply the lists above; they go before the input.
+std::vector<std::string> input_allow_lists() {
+  return {"-protocol_whitelist", std::string(kVideoProtocols), "-format_whitelist", std::string(kVideoFormats), "-codec_whitelist",
+          std::string(kVideoDecoders)};
+}
+
+// What one tool run may use besides the wall-clock deadline. Data: a 7680 x 4320 HEVC clip decodes at 2.1 GB peak
+// resident on 32 threads and passes under a 3 GiB data limit (measured, ffmpeg 9.0.1); 4 GiB leaves headroom. CPU: two
+// cores over the five minutes the server gives a request's media work, far past a full download's decode (4K h264 costs
+// ~15 ms of CPU a frame).
+constexpr long long kToolDataKiB = 4ll << 20;
+constexpr long long kToolCpuS = 600;
+// The limits are set by /bin/sh's ulimit, which then execs the tool: set in the child before the tool runs (a limit
+// set from the server after the spawn would race the tool's start), with no fork of the server's address space.
+constexpr const char *kLimitShell = "/bin/sh";
+
+std::vector<std::string> with_limits(const std::vector<std::string> &argv) {
+  std::vector<std::string> out = {kLimitShell, "-c",
+                                  "ulimit -d " + std::to_string(kToolDataKiB) + " && ulimit -t " + std::to_string(kToolCpuS) + " && exec \"$0\" \"$@\""};
+  out.insert(out.end(), argv.begin(), argv.end());
+  return out;
+}
+
+// The variables a tool keeps from the server's environment: what finds the program and its libraries. Everything
+// else (the admin token, API key paths, the settings) stays with the server.
+constexpr const char *kToolVariables[] = {"PATH", "LD_LIBRARY_PATH"};
+
+std::vector<std::string> tool_environment() {
+  std::vector<std::string> out;
+  for (const char *name : kToolVariables)
+    if (const auto v = env_text(name)) out.push_back(std::string(name) + "=" + std::string(*v));
+  return out;
+}
+
+// A width or height in ffmpeg's PPM header above this is not a frame it wrote for us (its own limit is far lower).
+constexpr int kPpmMaxSide = 1 << 16;
+
+// The largest frame a video may have: DCI 8K. Frames are scaled down to the image size cap anyway; the tools' data
+// limit above was measured at 7680 x 4320, and a larger frame is a decompression bomb more than a video.
+constexpr int64_t kVideoMaxFramePixels = int64_t{8192} * 4320;
 
 std::string on_path(const std::string &name) {
   if (name.find('/') != std::string::npos) return executable(name) ? name : std::string();
@@ -80,7 +132,17 @@ bool memfile(const std::string &bytes, Fd &out, std::string &err) {
   return true;
 }
 
-// Runs argv with the memory file as fd 3, stdout to on_out, stderr collected (its last 4 KiB). exit_ok: exited 0.
+// argv started through unshare's own user and network namespaces when the tools have it: the protocol list already
+// keeps ffmpeg to files, and without a network no demuxer or protocol a future build adds can reach one.
+std::vector<std::string> isolated(const VideoTools &tools, std::vector<std::string> argv) {
+  if (tools.unshare.empty()) return argv;
+  std::vector<std::string> out = {tools.unshare, "--map-root-user", "--net", "--"};
+  out.insert(out.end(), std::make_move_iterator(argv.begin()), std::make_move_iterator(argv.end()));
+  return out;
+}
+
+// Runs argv (under with_limits, in tool_environment) with the memory file as fd 3, stdout to on_out, stderr collected
+// (its last 4 KiB). exit_ok: exited 0.
 bool run(const std::vector<std::string> &argv, int memfd, Clock::time_point deadline, const std::function<bool(const char *, size_t)> &on_out,
          std::string &stderr_tail, bool &exit_ok, std::string &err) {
   int outp[2], errp[2];
@@ -96,15 +158,18 @@ bool run(const std::vector<std::string> &argv, int memfd, Clock::time_point dead
   posix_spawn_file_actions_adddup2(&fa, out_w.fd, 1);
   posix_spawn_file_actions_adddup2(&fa, err_w.fd, 2);
   posix_spawn_file_actions_adddup2(&fa, memfd, 3);
-  std::vector<char *> av;
-  for (const auto &a : argv) av.push_back(const_cast<char *>(a.c_str()));
+  const std::vector<std::string> limited = with_limits(argv), env = tool_environment();
+  std::vector<char *> av, ev;
+  for (const auto &a : limited) av.push_back(const_cast<char *>(a.c_str()));
   av.push_back(nullptr);
+  for (const auto &e : env) ev.push_back(const_cast<char *>(e.c_str()));
+  ev.push_back(nullptr);
   pid_t pid = -1;
-  const int rc = ::posix_spawn(&pid, argv[0].c_str(), &fa, nullptr, av.data(), environ);
+  const int rc = ::posix_spawn(&pid, av[0], &fa, nullptr, av.data(), ev.data());
   posix_spawn_file_actions_destroy(&fa);
   out_w.reset();
   err_w.reset();
-  if (rc != 0) return err = "cannot run " + argv[0] + ": " + std::strerror(rc), false;
+  if (rc != 0) return err = "cannot run " + argv[0] + " through " + kLimitShell + ": " + std::strerror(rc), false;
   ::fcntl(out_r.fd, F_SETFL, O_NONBLOCK);
   ::fcntl(err_r.fd, F_SETFL, O_NONBLOCK);
   bool out_open = true, err_open = true, stopped = false, timed_out = false;
@@ -153,6 +218,16 @@ std::string last_line(std::string s) {
   while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
   const size_t nl = s.rfind('\n');
   return nl == std::string::npos ? s : s.substr(nl + 1);
+}
+
+// Why a tool refused the bytes, from its stderr: the line of an allow-list refusal when there is one (ffmpeg follows
+// it with a generic "Invalid argument" line), else the last line.
+std::string tool_reason(const std::string &stderr_tail) {
+  const size_t hit = stderr_tail.find("not on whitelist");
+  if (hit == std::string::npos) return last_line(stderr_tail);
+  const size_t start = stderr_tail.rfind('\n', hit), end = stderr_tail.find('\n', hit);
+  const size_t from = start == std::string::npos ? 0 : start + 1, to = end == std::string::npos ? stderr_tail.size() : end;
+  return stderr_tail.substr(from, to - from);
 }
 
 double rational(const std::string *s) {
@@ -204,6 +279,28 @@ std::vector<std::string> ffmpeg_install_paths() {
   return out;
 }
 
+std::string network_isolation() {
+  const std::string unshare = on_path("unshare");
+  if (unshare.empty()) return {};
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  for (const int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
+  const std::vector<std::string> argv = {unshare, "--map-root-user", "--net", "true"}, env = tool_environment();
+  std::vector<char *> av, ev;
+  for (const auto &a : argv) av.push_back(const_cast<char *>(a.c_str()));
+  av.push_back(nullptr);
+  for (const auto &e : env) ev.push_back(const_cast<char *>(e.c_str()));
+  ev.push_back(nullptr);
+  pid_t pid = -1;
+  const int rc = ::posix_spawn(&pid, av[0], &fa, nullptr, av.data(), ev.data());
+  posix_spawn_file_actions_destroy(&fa);
+  if (rc != 0) return {};
+  int st = 0;
+  while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? unshare : std::string();
+}
+
 bool find_video_tools(const std::string &ffmpeg, VideoTools &out, std::string &why) {
   const std::string name = ffmpeg.empty() ? std::string(kDefaultFfmpeg) : ffmpeg;
   auto ffprobe_for = [](const std::string &ff) {  // beside it, else on PATH
@@ -220,6 +317,7 @@ bool find_video_tools(const std::string &ffmpeg, VideoTools &out, std::string &w
   if (out.ffmpeg.empty()) return why = "no ffmpeg executable (" + name + ") found: video input is off", false;
   out.ffprobe = ffprobe_for(out.ffmpeg);
   if (out.ffprobe.empty()) return why = "no ffprobe beside " + out.ffmpeg + " or on PATH: video input is off", false;
+  out.unshare = network_isolation();
   return true;
 }
 
@@ -229,13 +327,15 @@ bool probe_video(const std::string &bytes, const VideoTools &tools, double timeo
   const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
   std::string text, tail;
   bool ok = false;
-  const std::vector<std::string> argv = {tools.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
-                                         "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate,duration:"
-                                         "stream_side_data=rotation:format=duration",
-                                         "-of", "json", "/proc/self/fd/3"};
-  if (!run(argv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, tail, ok, err)) return false;
+  std::vector<std::string> argv = {tools.ffprobe, "-v", "error"};
+  std::ranges::copy(input_allow_lists(), std::back_inserter(argv));
+  argv.insert(argv.end(), {"-select_streams", "v:0", "-show_entries",
+                           "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate,duration:stream_side_data=rotation:format=duration", "-of",
+                           "json", "/proc/self/fd/3"});
+  if (!run(isolated(tools, argv), mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, tail, ok, err))
+    return false;
   json::Value v;
-  if (!ok || !json::parse(text, v)) return err = "not a readable video" + (tail.empty() ? std::string() : ": " + last_line(tail)), false;
+  if (!ok || !json::parse(text, v)) return err = "not a readable video" + (tail.empty() ? std::string() : ": " + tool_reason(tail)), false;
   const json::Value *streams = v.get_array("streams");
   if (!streams || streams->arr.empty()) return err = "no video stream in the file", false;
   const json::Value &s = streams->arr[0];
@@ -256,6 +356,8 @@ bool probe_video(const std::string &bytes, const VideoTools &tools, double timeo
       if (const json::Value *rot = e.get("rotation")) out.rotation = ((static_cast<int>(number_of(rot)) % 360) + 360) % 360;
   if (out.width <= 0 || out.height <= 0 || out.fps <= 0 || out.total_frames <= 0)
     return err = "the video's size, frame rate or frame count cannot be read", false;
+  if (int64_t{out.width} * out.height > kVideoMaxFramePixels)
+    return err = "the video's frames are " + std::to_string(out.width) + " x " + std::to_string(out.height) + " pixels; at most 8192 x 4320 (8K)", false;
   return true;
 }
 
@@ -267,9 +369,10 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
   if (!memfile(bytes, mf, err)) return false;
   std::string sel = "select=";
   append_select_sum(indices, sel);
-  const std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "/proc/self/fd/3",
-                                         "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sel, "-fps_mode", "passthrough",
-                                         "-sws_flags", "bicubic", "-pix_fmt", "rgb24", "-c:v", "ppm", "-f", "image2pipe", "-"};
+  std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"};
+  std::ranges::copy(input_allow_lists(), std::back_inserter(argv));
+  argv.insert(argv.end(), {"-i", "/proc/self/fd/3", "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sel, "-fps_mode", "passthrough", "-sws_flags", "bicubic",
+                           "-pix_fmt", "rgb24", "-c:v", "ppm", "-f", "image2pipe", "-"});
   const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
   // incremental binary PPM reader: "P6" ws W ws H ws 255 one-ws, then W x H x 3 bytes
   std::string buf;
@@ -286,7 +389,8 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
         if (p >= buf.size()) return;
         int v = 0;
         size_t q = p;
-        while (q < buf.size() && buf[q] >= '0' && buf[q] <= '9') v = v * 10 + (buf[q++] - '0');
+        while (q < buf.size() && buf[q] >= '0' && buf[q] <= '9' && v <= kPpmMaxSide) v = v * 10 + (buf[q++] - '0');
+        if (v > kPpmMaxSide) return void(bad = true);
         if (q >= buf.size()) return;
         if (q == p) return void(bad = true);
         fields[f] = v;
@@ -305,18 +409,18 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
   };
   std::string tail;
   bool ok = false;
-  if (!run(argv, mf.fd, deadline,
+  if (!run(isolated(tools, argv), mf.fd, deadline,
            [&](const char *p, size_t n) {
              buf.append(p, n);
              parse();
              return !bad && !stop;
            },
            tail, ok, err)) {
-    if (err.find("deadline") != std::string::npos) err = "decoding the video took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s";
+    if (err.find("deadline") != std::string::npos) err = "decoding the video did not finish in the " + std::to_string(static_cast<int>(timeout_s)) + " s it was given";
     return false;
   }
   if (bad) return err = "the video decoder wrote an unexpected frame format", false;
-  if (!ok && delivered < indices.size()) return err = "the video cannot be decoded" + (tail.empty() ? std::string() : ": " + last_line(tail)), false;
+  if (!ok && delivered < indices.size()) return err = "the video cannot be decoded" + (tail.empty() ? std::string() : ": " + tool_reason(tail)), false;
   return true;
 }
 

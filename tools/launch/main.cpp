@@ -77,7 +77,8 @@ void usage() {
       "  --models DIR    the models folder to scan for one run (default: the settings file's XEN_MODELS_DIR; empty = the project's models/)\n"
       "  --bench-bin P   the blueshift-bench binary (default <root>/build/blueshift-bench)\n"
       "  --bench-runs D  the benchmark runs dir (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)\n"
-      "  --experts DIR   MoE expert files, one folder per model (default <root>/.cache/experts)\n"
+      "  --experts DIR   MoE expert files, one folder per model (default $XDG_STATE_HOME/xenithium/experts, else\n"
+      "                  ~/.local/state/xenithium/experts: where the server's auto ranking is)\n"
       "  --model-envs DIR per-model settings files <id>.env (default <root>/models)\n"
       "  --check         print catalog warnings and the file's invalid settings, exit 1 if any\n"
       "  --web [ADDR]    the web console instead of the terminal screens: a browser app on ADDR (default %s; an\n"
@@ -164,7 +165,7 @@ int main(int argc, char **argv) {
     const ModelInfo m = probe_model(v["XEN_MODEL"]);
     std::printf("model: %s (%s)\n", tilde(m.path).c_str(), m.arch.empty() ? m.error.c_str() : m.arch.c_str());
     if (is_moe_arch(m.arch)) {  // the expert files: not problems (the default placement and a first run work), but said
-      const std::string ed = cfg.experts_dir.empty() ? join_path(cfg.root, ".cache/experts") : cfg.experts_dir;
+      const std::string ed = cfg.experts_dir.empty() ? default_experts_root(cfg.root) : cfg.experts_dir;
       const ExpertFile rf = expert_file(v["XEN_HOT_RANK"], "hot-rank.xrc", cfg.root, ed, m);
       std::printf("experts: ranking %s%s%s\n", rf.path.empty() ? "none (not recorded)" : tilde(rf.path).c_str(),
                   rf.path.empty() ? "" : rf.exists ? (rf.error.empty() ? " (recorded)" : " (unusable)") : " (none yet: the server records it while serving)",

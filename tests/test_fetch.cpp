@@ -1,6 +1,7 @@
-// Gate for media URLs (xenithium/util/fetch.hpp): URL splitting, a local http and https server (the test's
-// certificate in tests/data/tls/, self-signed for localhost / 127.0.0.1) serving Content-Length, chunked and to-EOF
-// bodies, redirects (absolute, relative, a loop), errors, the size cap, the timeout and the domain allow-list.
+// Gate for media URLs (xenithium/util/fetch.hpp): URL splitting, which addresses a fetch may reach, a local http and
+// https server (the test's certificate in tests/data/tls/, self-signed for localhost / 127.0.0.1) serving
+// Content-Length, chunked and to-EOF bodies, redirects (absolute, relative, a loop), errors, the size cap, the timeout,
+// one budget over a request's fetches and the domain allow-list.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -182,6 +183,20 @@ void split_cases() {
   CHECK(d.size() == 3 && d[0] == "a.com" && d[1] == "b.org" && d[2] == "c.net", "split_domains");
 }
 
+// Which addresses a fetch without an allow-list may reach: every special-purpose range refused, its edges exact.
+void address_cases() {
+  for (const char *ip : {"8.8.8.8", "1.1.1.1", "93.184.215.14", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "172.15.255.255",
+                         "172.32.0.0", "192.167.255.255", "192.169.0.0", "169.253.255.255", "223.255.255.255", "2606:4700::1111",
+                         "2001:4860:4860::8888", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1"})
+    CHECK(u::public_address(ip), "public: %s", ip);
+  for (const char *ip : {"0.0.0.0", "10.0.0.1", "10.255.255.255", "100.64.0.1", "127.0.0.1", "127.255.255.254", "169.254.169.254", "172.16.0.1",
+                         "172.31.255.255", "192.0.0.8", "192.0.2.1", "192.168.0.120", "198.18.0.1", "198.19.255.255", "198.51.100.7", "203.0.113.9",
+                         "224.0.0.251", "239.255.255.250", "240.0.0.1", "255.255.255.255", "::", "::1", "::127.0.0.1", "::ffff:127.0.0.1",
+                         "::ffff:192.168.1.1", "64:ff9b::a00:1", "2002:a00:1::1", "2002:7f00:1::", "100::1", "2001:db8::1", "fc00::1", "fd12:3456::1",
+                         "fe80::1", "febf::1", "ff02::1", "localhost", "", "1.2.3", "example.com"})
+    CHECK(!u::public_address(ip), "not public: %s", ip);
+}
+
 void server_cases(bool tls, const std::string &dir) {
   TestServer srv(tls, dir + "/cert.pem", dir + "/key.pem");
   const char *tag = tls ? "https" : "http";
@@ -191,6 +206,11 @@ void server_cases(bool tls, const std::string &dir) {
   o.timeout_s = 5;
   o.ca_file = dir + "/cert.pem";
   std::string body, err;
+  // without an allow-list only public addresses: the test server is on loopback
+  CHECK(!u::fetch_url(base + "/img", o, body, err) && err.find("XEN_MEDIA_DOMAINS") != std::string::npos, "%s loopback refused: %s", tag, err.c_str());
+  CHECK(!u::fetch_url(named + "/img", o, body, err) && err.find("127.0.0.1 is an address of this machine") != std::string::npos,
+        "%s a name resolving to loopback refused: %s", tag, err.c_str());
+  o.allowed_domains = {"127.0.0.1", "localhost"};  // a listed host may be anywhere
   CHECK(u::fetch_url(base + "/img", o, body, err) && body == srv.big, "%s content-length: %s", tag, err.c_str());
   CHECK(u::fetch_url(named + "/img", o, body, err) && body == srv.big, "%s by host name: %s", tag, err.c_str());
   CHECK(u::fetch_url(base + "/chunked", o, body, err) && body == srv.big, "%s chunked: %s", tag, err.c_str());
@@ -212,6 +232,25 @@ void server_cases(bool tls, const std::string &dir) {
   const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   CHECK(took < 0.7, "%s timeout honoured (%.2f s)", tag, took);
   std::this_thread::sleep_for(std::chrono::milliseconds(600));  // let the server finish /slow
+  // one budget over a request's fetches: the time and the bytes are spent together
+  u::FetchBudget request = u::fetch_budget(quick);
+  CHECK(!u::fetch_url(base + "/slow", quick, request, body, err) && err.find("timed out") != std::string::npos, "%s budget: slow link: %s", tag, err.c_str());
+  const auto t1 = std::chrono::steady_clock::now();
+  CHECK(!u::fetch_url(base + "/img", quick, request, body, err) && err.find("together") != std::string::npos, "%s budget: the next link gets no time: %s", tag,
+        err.c_str());
+  CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() < 0.1, "%s budget: refused without a connect", tag);
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  u::FetchOptions pair = o;
+  pair.max_bytes = srv.big.size() * 3 / 2;
+  u::FetchBudget bytes = u::fetch_budget(pair);
+  CHECK(u::fetch_url(base + "/img", pair, bytes, body, err) && body == srv.big && bytes.bytes_left == pair.max_bytes - srv.big.size(),
+        "%s budget: the first link fits: %s", tag, err.c_str());
+  CHECK(!u::fetch_url(base + "/img", pair, bytes, body, err) && err.find("together") != std::string::npos, "%s budget: the second goes past the cap: %s", tag,
+        err.c_str());
+  CHECK(!u::fetch_url(base + "/chunked", pair, bytes, body, err) && err.find("together") != std::string::npos, "%s budget: chunked past the cap: %s", tag,
+        err.c_str());
+  CHECK(!u::fetch_url(base + "/bigeof", pair, bytes, body, err) && err.find("together") != std::string::npos, "%s budget: to EOF past the cap: %s", tag,
+        err.c_str());
   u::FetchOptions only = o;
   only.allowed_domains = {"example.com"};
   CHECK(!u::fetch_url(base + "/img", only, body, err) && err.find("allowed domains") != std::string::npos, "%s allow-list refuses", tag);
@@ -232,6 +271,7 @@ void server_cases(bool tls, const std::string &dir) {
 int main() {
   const std::string dir = std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/tls";
   split_cases();
+  address_cases();
   std::string body, err;
   u::FetchOptions o;
   CHECK(u::load_media_url("data:image/png;base64,aGk=", o, body, err) && body == "hi", "data url");

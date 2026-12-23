@@ -6,7 +6,9 @@
 #include <cstdio>
 
 #include "paths.hpp"
+#include "xenithium/serve/tp_split.hpp"
 #include "xenithium/settings/profile.hpp"
+#include "xenithium/util/token_rules.hpp"
 
 namespace xenithium::settings {
 
@@ -142,6 +144,9 @@ bool pool_below_context(const View &v) {
 }
 std::string pool_text(const View &v) { return "must hold at least one context (" + with_commas(v.integer("XEN_CONTEXT").value_or(0)) + " tokens)"; }
 
+// A text that is none of the split's forms (the one parser of the value: serve/tp_split.hpp).
+bool tp_split_malformed(const View &v) { return !serve::parse_tp_split(v.get("XEN_TP_SPLIT")); }
+
 bool hot_past_experts(const View &v) {
   const auto hot = v.integer("XEN_HOT");
   return v.profile().max_hot > 0 && hot && *hot > v.profile().max_hot;
@@ -157,6 +162,10 @@ bool unknown_checkpoint(const View &v) {
 }
 bool unknown_checkpoint_refused(const View &v) { return unknown_checkpoint(v) && v.get("XEN_STUB") != "1"; }
 bool unknown_checkpoint_stub(const View &v) { return unknown_checkpoint(v) && v.get("XEN_STUB") == "1"; }
+
+// An admin token someone typed is the server's one secret: the console's token rule (util/token_rules.hpp) holds.
+bool weak_admin_token(const View &v) { return !v.get("XEN_ADMIN_TOKEN").empty() && util::token_problem(v.get("XEN_ADMIN_TOKEN")).has_value(); }
+std::string weak_admin_token_text(const View &v) { return "the admin token is weak: " + util::token_problem(v.get("XEN_ADMIN_TOKEN")).value_or(""); }
 
 std::vector<Rule> make_generic_rules() {
   return {
@@ -189,7 +198,7 @@ std::vector<Rule> make_generic_rules() {
        .why = "needs a KV store folder (XEN_KV_STORE_DIR)"},
       {.id = "vision.needs-image-input",
        .keys = {"XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_VISION_FFMPEG", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT",
-                "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS"},
+                "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE"},
        .when = is("XEN_VISION", "1"),
        .why = "needs image input on"},
       {.id = "vision.video-needs-decoder", .keys = {"XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS"}, .when = set("XEN_VISION_FFMPEG"),
@@ -209,6 +218,7 @@ std::vector<Rule> make_generic_rules() {
       // ---- refuses / warns ----
       {.id = "kv-pool.holds-a-context", .kind = RuleKind::refuses, .keys = {"XEN_KV_POOL_TOKENS", "XEN_CONTEXT"}, .custom = pool_below_context,
        .message = pool_text, .fix = "raise XEN_KV_POOL_TOKENS to the max context or more, or lower XEN_CONTEXT"},
+      {.id = "tp-split.form", .kind = RuleKind::refuses, .keys = {"XEN_TP_SPLIT"}, .custom = tp_split_malformed, .why = serve::kTpSplitForms},
       {.id = "context.kernel-limit", .kind = RuleKind::refuses, .keys = {"XEN_CONTEXT"}, .custom = past_kernel_limit, .message = kernel_limit_text,
        .stage = Stage::model},
       {.id = "context.past-trained", .kind = RuleKind::warns, .keys = {"XEN_CONTEXT"}, .custom = past_trained, .message = yarn_note, .stage = Stage::model},
@@ -225,6 +235,11 @@ std::vector<Rule> make_generic_rules() {
        .why = "page-selected attention runs with XEN_DECODE_ATTN auto, exact or int8-fast (fast and int8 run on dense attention only)"},
       {.id = "port.privileged", .kind = RuleKind::warns, .keys = {"XEN_PORT"}, .when = all_of({at_least("XEN_PORT", 1), below("XEN_PORT", kPrivilegedPorts)}),
        .why = "below 1024: needs root"},
+      {.id = "loopback-admin.no-token", .kind = RuleKind::warns, .keys = {"XEN_LOOPBACK_ADMIN", "XEN_ADMIN_TOKEN"},
+       .when = all_of({is("XEN_LOOPBACK_ADMIN", "0"), empty("XEN_ADMIN_TOKEN")}),
+       .why = "nobody is an admin: the requests log and drain answer 401 to every client", .fix = "set XEN_ADMIN_TOKEN"},
+      {.id = "admin-token.weak", .kind = RuleKind::refuses, .keys = {"XEN_ADMIN_TOKEN"}, .custom = weak_admin_token, .message = weak_admin_token_text,
+       .why = "a weak admin token", .fix = "use 16 to 256 characters, 6 or more different ones, no spaces; or leave it empty"},
       {.id = "hot.past-experts", .kind = RuleKind::warns, .keys = {"XEN_HOT"}, .custom = hot_past_experts, .message = hot_text, .stage = Stage::model},
       {.id = "model.unknown-arch", .kind = RuleKind::refuses, .keys = {"XEN_MODEL"}, .custom = unknown_checkpoint_refused,
        .why = "not an architecture this engine serves", .stage = Stage::model},
@@ -266,6 +281,8 @@ std::span<const Rule> engine_rules() {
        .stage = Stage::plan, .backend_checked = true},
       {.id = "memory.cards-busy", .kind = RuleKind::warns, .keys = {}, .why = "other processes hold VRAM on the setup's cards", .stage = Stage::plan,
        .backend_checked = true},
+      {.id = "memory.cards-unlike", .kind = RuleKind::warns, .keys = {}, .why = "the setup's cards differ in memory; every card is sized as the smallest",
+       .stage = Stage::plan, .backend_checked = true},
   };
   return rules;
 }

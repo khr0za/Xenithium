@@ -456,7 +456,7 @@ void Model::setup_moe_cpu() {
     K.mem.push_back(mail), K.mem.push_back(xh), K.mem.push_back(yh), K.mem.push_back(state);
     k::moe_cpu_state_init(fab_.compute(static_cast<size_t>(c)), state).wait();
     k::MoeCpuShape cs;
-    cs.hidden = H, cs.inter_c = iq_lay_[0].inter_c(), cs.card = c, cs.cards = nc_;
+    cs.hidden = H, cs.span.len = iq_lay_[0].inter_c(), cs.card = c, cs.cards = nc_;
     cs.iq = iq_lay_.data();
     cs.resolve = &resolve_cold;
     cs.resolve_ctx = experts_.get();

@@ -21,9 +21,11 @@
 // registers it with c.on_stream_open(); one with a background thread (the power sampler) adds it with c.add_worker().
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +36,7 @@
 #include "engine_client.hpp"
 #include "engine_relay.hpp"
 #include "events.hpp"
+#include "http_server.hpp"
 #include "logbook.hpp"
 #include "models.hpp"
 #include "plan_runner.hpp"
@@ -74,6 +77,11 @@ class Console {
   void stop();
   // The HTTP entry: Host check, static files, the write header, the session, then the routes.
   void handle(const http::Request &req, const Peer &peer, Response &res);
+  // The same checks on a request's head alone, before its body is read: the body size its path may bring (1 MiB; the
+  // imports and the engine proxy, which carries images, 64 MiB), or nullopt once refused through `res`.
+  std::optional<size_t> admit_head(const http::Request &head, const Peer &peer, Response &res);
+  // The limits the console's HttpServer runs with: admit_head, and the defaults for connections and slow clients.
+  [[nodiscard]] ServeLimits serve_limits();
 
   // What a new /api/events stream gets after the server, the alerts and engine.reset (a module's own snapshot).
   using StreamOpener = std::function<void(Subscriber &)>;

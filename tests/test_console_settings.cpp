@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -19,12 +20,14 @@
 #include <vector>
 
 #include "api_error.hpp"
+#include "browser_values.hpp"
 #include "console.hpp"
 #include "http_server.hpp"
 #include "json_out.hpp"
 #include "launching.hpp"
 #include "plan_runner.hpp"
 #include "router.hpp"
+#include "settings.hpp"
 #include "settings_status.hpp"
 #include "upstream.hpp"
 #include "xenithium/memory/plan.hpp"
@@ -136,7 +139,7 @@ std::string plan_text(double host_free_gib) {
                       .context = 262144,
                       .card = {.weights_gib = 4.961, .state_gib = 0.2, .runtime_gib = 3.61, .reserve_gib = 0.25},
                       .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 6960, .least_tokens = 1048576, .first_check_keep_gib = 0.25},
-                      .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = 1228800, .host_bytes_each = 2457600},
+                      .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = {1228800, 1228800}, .host_bytes_each = 2457600},
                       .host = {.embed_gib = 1.182, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
   const mem::Available a{.cards = {{.free_gib = 31.85, .idle_free_gib = 31.85}, {.free_gib = 31.85, .idle_free_gib = 31.85}},
                          .host = {.total_gib = 61.3, .available_gib = host_free_gib, .ok = true}};
@@ -282,6 +285,16 @@ void test_settings(Console &c, const Rig &rig, int port) {
          "settings: a value the settings library refuses -> 400 naming the setting");
   const Reply unknown = fetch(port, "PUT", "/api/settings/q38", json::dump(jobj({{"base_version", jint(2)}, {"values", object_of({{"XEN_NOT_A_SETTING", "1"}})}})));
   expect(unknown.status == status::kBadRequest && unknown.error_message().find("XEN_NOT_A_SETTING") != std::string::npos, "settings: an unknown key -> 400 naming it");
+  // The settings files hold one KEY=value per line: a newline in a value would write a second line, a key the
+  // catalogue never checked.
+  const Reply smuggled = fetch(port, "PUT", "/api/settings/q38",
+                               json::dump(jobj({{"base_version", jint(2)}, {"values", with_values(saved, {{"XEN_CHAT_TEMPLATE", "a.jinja\nXEN_ADMIN_TOKEN=x"}})}})));
+  expect(smuggled.status == status::kBadRequest && smuggled.error_message().find("XEN_CHAT_TEMPLATE") != std::string::npos &&
+             file_text(rig.envs / "q38.env").find("XEN_ADMIN_TOKEN") == std::string::npos,
+         "settings: a value with a newline -> 400 naming the setting, no line added");
+  const Reply tab = fetch(port, "PUT", "/api/settings/q38",
+                          json::dump(jobj({{"base_version", jint(2)}, {"values", with_values(saved, {{"XEN_CHAT_TEMPLATE", "a\tb.jinja"}})}})));
+  expect(tab.status == status::kBadRequest, "settings: any control character in a value -> 400");
   expect(int_at(fetch(port, "GET", "/api/settings/q38").json(), "version") == 2, "settings: a refused write changes nothing");
 
   const Reply former = fetch(port, "PUT", "/api/settings/q38",
@@ -323,7 +336,64 @@ void test_settings(Console &c, const Rig &rig, int port) {
   expect(int_at(edited, "version") == before + 1 && value_in(edited, "XEN_PREFILL_CHUNK") == "2048" && saw_settings_event(),
          "settings: a file changed on disk is a new version, announced");
   c.events.unsubscribe(events);
+
+  // What a browser may not pick, since the console reads files and starts programs as its account: a chat template
+  // file outside the model's folder and the models folder, an ffmpeg other than the default name or one found where
+  // the server looks. A template in the model's folder is taken.
+  write_file(rig.dir / "outside/secret.jinja", "{{ 'not for the browser' }}");
+  write_file(rig.dir / "models/q38/chat.jinja", "{{ messages }}");
+  saved = fetch(port, "GET", "/api/settings/q38").json();
+  const int64_t version = int_at(saved, "version").value_or(0);
+  const auto put_value = [&](const std::string &key, const std::string &value) {
+    return fetch(port, "PUT", "/api/settings/q38", json::dump(jobj({{"base_version", jint(version)}, {"values", with_values(saved, {{key, value}})}})));
+  };
+  const Reply outside = put_value("XEN_CHAT_TEMPLATE", (rig.dir / "outside/secret.jinja").string());
+  const Reply climbing = put_value("XEN_CHAT_TEMPLATE", (rig.dir / "models/q38/../../outside/secret.jinja").string());
+  const Reply program = put_value("XEN_VISION_FFMPEG", "/bin/sh");
+  expect(outside.status == status::kBadRequest && outside.error_message().find("XEN_CHAT_TEMPLATE") != std::string::npos &&
+             climbing.status == status::kBadRequest && program.status == status::kBadRequest &&
+             program.error_message().find("XEN_VISION_FFMPEG") != std::string::npos && int_at(fetch(port, "GET", "/api/settings/q38").json(), "version") == version,
+         "settings: a template outside the model folders and a program as ffmpeg are refused from a browser (" + std::to_string(outside.status) + ", " +
+             std::to_string(climbing.status) + ", " + std::to_string(program.status) + ")");
+  const Reply inside = put_value("XEN_CHAT_TEMPLATE", (rig.dir / "models/q38/chat.jinja").string());
+  expect(inside.status == status::kOk, "settings: a template in the model's folder is taken (" + std::to_string(inside.status) + " " + inside.error_message() + ")");
+  // The hot-expert ranking the server writes: a file outside the model folders and the project's .cache/ is refused
+  // from a browser; `auto` is taken.
+  saved = fetch(port, "GET", "/api/settings/q38").json();
+  const int64_t ranked_version = int_at(saved, "version").value_or(0);
+  const auto put_rank = [&](const std::string &value) {
+    return fetch(port, "PUT", "/api/settings/q38", json::dump(jobj({{"base_version", jint(ranked_version)}, {"values", with_values(saved, {{"XEN_HOT_RANK", value}})}})));
+  };
+  const Reply rank_outside = put_rank((rig.dir / "outside/ranking.xrc").string());
+  expect(rank_outside.status == status::kBadRequest && rank_outside.error_message().find("XEN_HOT_RANK") != std::string::npos &&
+             rank_outside.error_message().find("reads and writes") != std::string::npos,
+         "settings: a hot-expert ranking outside the model folders is refused from a browser (" + std::to_string(rank_outside.status) + " " +
+             rank_outside.error_message() + ")");
+  const Reply rank_auto = put_rank("auto");
+  expect(rank_auto.status == status::kOk, "settings: the ranking's auto is taken (" + std::to_string(rank_auto.status) + " " + rank_auto.error_message() + ")");
   expect(fetch(port, "GET", "/api/settings/nope").status == status::kNotFound, "settings: an unknown model -> 404");
+}
+
+// browser_value_refusal over the path settings: empty, the setting's words, the console's keys file and paths in the
+// model's folder, the models folder, the experts folder or the project's .cache/ pass; other places, a climb out with
+// `..` and the console's own files do not.
+void test_browser_paths(const Rig &rig) {
+  const ConsoleOptions o = rig.options();
+  const std::string keys = (rig.envs / "console/keys.json").string();
+  const BrowserScope scope{.root = o.paths.root, .model_dir = (rig.dir / "models/q38").string(), .models_dir = o.paths.models_dir, .keys_file = keys};
+  const auto taken = [&](std::string_view key, const std::string &value) { return !browser_value_refusal(key, value, scope); };
+  const std::string outside = (rig.dir / "outside/thing").string();
+  expect(taken("XEN_DRAFTER_MODEL", "") && taken("XEN_MTP", "self") && taken("XEN_HOT_RANK", "auto") &&
+             taken("XEN_DRAFTER_MODEL", (rig.dir / "models/q38-dflash2").string()) && taken("XEN_MODEL", (rig.dir / "models/q38").string()) &&
+             taken("XEN_HOT_RANK", (rig.dir / "root/.cache/experts/q38/hot-rank.xrc").string()) && taken("XEN_API_KEYS_FILE", keys) &&
+             taken("XEN_HOT_RANK", default_experts_root(o.paths.root) + "/q38/hot-rank.xrc") &&
+             taken("XEN_PLE_DIR", (rig.dir / "models/q38/ple").string()),
+         "browser paths: empty, a setting's word, the keys file, the model folders, the experts folder and .cache/ are taken");
+  expect(!taken("XEN_DRAFTER_MODEL", outside) && !taken("XEN_LORA_ADAPTER", outside) && !taken("XEN_TRAINED_QSA_DELTA_DIR", outside) &&
+             !taken("XEN_MTP", (rig.dir / "models/q38/../../outside").string()) && !taken("XEN_HOT_RANK", "/etc/passwd") &&
+             !taken("XEN_API_KEYS_FILE", (rig.envs / "console/console.json").string()) && !taken("XEN_API_KEYS_FILE", outside),
+         "browser paths: other places, a climb out, a file the server would overwrite and the console's own files are refused");
+  expect(taken("XEN_SLOTS", "/etc/passwd"), "browser paths: a setting that is not a path is not judged here");
 }
 
 void test_plan(int port) {
@@ -381,6 +451,15 @@ void test_plan(int port) {
          "plan: a plan that cannot run at all -> 503 saying why");
   expect(fetch(port, "POST", "/api/plan", json::dump(jobj({{"model_id", jstr("q38")}, {"values", object_of({{"XEN_NOPE", "1"}})}}))).status == status::kBadRequest,
          "plan: an unknown key -> 400");
+
+  // XEN_ADMIN_TOKEN from console.env reaches the console as an environment variable; the plan's command line, which
+  // every browser the console admits reads, must not carry it.
+  constexpr const char *kAdminTokenProbe = "admin-token-probe-5f1c9e0b7d2a";
+  setenv("XEN_ADMIN_TOKEN", kAdminTokenProbe, 1);
+  const Reply with_token = fetch(port, "POST", "/api/plan", json::dump(request));
+  unsetenv("XEN_ADMIN_TOKEN");
+  expect(with_token.status == status::kOk && with_token.body.find(kAdminTokenProbe) == std::string::npos,
+         "plan: the admin token from the environment is not in the answer");
 }
 
 // What a failed plan's stderr says, read as the reason: the server's error line among its warnings and notes.
@@ -565,6 +644,7 @@ int main() {
   unsetenv("XEN_CONSOLE_TOKEN");
   unsetenv("XEN_CONSOLE_AUTH");
   const Rig rig;
+  test_browser_paths(rig);
   {
     Console c(rig.options());
     HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); });

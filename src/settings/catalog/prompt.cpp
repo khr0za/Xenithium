@@ -13,7 +13,8 @@ constexpr Choice kPrefillStallMsChoices[] = {{"0", "whole chunks"}, {"100"}, {"1
 constexpr Choice kPrefillPartMsChoices[] = {{"-1", "arch default"}, {"0", "whole calls"}, {"6"}, {"12"}, {"25"}, {"90"}};
 constexpr Choice kPrefillMergeChoices[] = {{"1", "off (a call per prompt)"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"64"}, {"128"}};
-constexpr Choice kPrefillFetchChoices[] = {{"0", "off"}, {"96"}, {"160"}};
+constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
+constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
@@ -50,8 +51,9 @@ constexpr Setting kEntries[] = {
          "Takes (lower, above 0): - time to first token of the new request."},
     {.key = "XEN_PREFILL_PART_MS", .flag = "--prefill-part-ms", .label = "Prefill part length", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = -1, .choices = kPrefillPartMsChoices}, .bind = bind<&serve::Options::prefill_part_ms>(), .unit = "ms", .value_hint = "MS",
-     .brief = "Splits a long prompt's processing into parts of about this many ms, with a generation step for the other streams in between, so running "
-         "streams stay smooth.\n"
+     .brief = "Splits a long prompt's processing, and the encoding of its images, into parts of about this many ms, with a generation step for the "
+         "other streams in between, so running streams stay smooth. When the generation steps take longer than this (many streams, or experts "
+         "read from host memory), a part takes about one step instead.\n"
          "\n"
          "`-1`  the model's default (12-90 ms)\n"
          "`0`  no parts\n"
@@ -91,22 +93,25 @@ constexpr Setting kEntries[] = {
          "speed.\n"
          "Output: identical."},
     {.key = "XEN_PREFILL_FETCH", .flag = "--prefill-fetch", .label = "Prompt experts fetched ahead", .group = Group::prompt, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 512, .choices = kPrefillFetchChoices}, .bind = bind<&serve::Options::prefill_fetch>(), .unit = "blobs per layer",
-     .value_hint = "N", .needs = {Capability::expert_tiering}, .moves_memory = true,
-     .brief = "qwen38 on two cards with experts that do not all fit in VRAM: VRAM for this many experts per layer, three times per card. While a long "
-         "prompt (4,096 tokens and more in one go) is read, each layer's most-used experts that live in host memory are copied to the card in the "
-         "background while the layers before it compute, so the prompt's experts wait less on PCIe.\n"
+     .bounds = {.lo = 0, .hi = 512, .choices = kPrefillFetchChoices, .words = kPrefillFetchWords}, .bind = bind_auto<&serve::Options::prefill_fetch, -1>(),
+     .unit = "blobs per layer", .value_hint = "auto|N", .needs = {Capability::expert_tiering}, .moves_memory = true,
+     .brief = "qwen38 with experts that do not all fit in VRAM: VRAM for this many experts per layer, in three buffers per card (two on one card). "
+         "While a long prompt is read in one go (4,096 tokens and more on two cards, 1,792 on one), each layer's experts that live in host memory are "
+         "copied to the card in the background while the layers before it compute, so the prompt's experts wait less on PCIe.\n"
          "\n"
+         "`auto`  one card: as many as cover a layer's cold experts beside `XEN_PREFILL_COLD_STAGE` (up to 160); two and four cards: off\n"
          "`0`  off: the prompt reads those experts over PCIe in place\n"
-         "`96`  enough for 4,096-token chunks (`XEN_PREFILL_CHUNK` 0 / 4096)\n"
+         "`96`  enough for 4,096-token chunks on two cards (`XEN_PREFILL_CHUNK` 0 / 4096)\n"
          "`160`  for 8,192-token chunks\n"
          "\n"
-         "Worth turning on when many experts are cold and prompts are long (agents, documents): it adds to what `XEN_PREFILL_COLD_STAGE` gives.\n"
+         "Worth turning on when many experts are cold and prompts are long (agents, documents): it adds to what `XEN_PREFILL_COLD_STAGE` gives. "
+         "One card (a 16 GB card holds about a third of the experts) reads each cold expert once per layer and chunk, beside the compute.\n"
          "\n"
-         "Gives: + prompt reading speed on long prompts (32K tokens and more), much more with `XEN_PREFILL_CHUNK=8192` and `160`.\n"
-         "Takes: - 3 x this many experts' worth of VRAM per card (160: 480 experts, 0.6 GiB) out of the experts kept in VRAM: - decode speed "
-         "(most with several streams), - short prompts; 8,192-token chunks take 2.1 GiB more per card on top.\n"
-         "Output: identical. Nothing to do on four cards (every expert in VRAM), on one card or with the MoE CPU path."},
+         "Gives: + prompt reading speed on long prompts (two cards: 32K tokens and more, much more with `XEN_PREFILL_CHUNK=8192` and `160`; one "
+         "card: every prompt of 1,024 tokens and more).\n"
+         "Takes: - 3 x this many experts' worth of VRAM per card (one card: 2 x) out of the experts kept in VRAM (160: 480 experts, 0.6 GiB "
+         "per card on two cards): - decode speed (most with several streams), - short prompts; 8,192-token chunks take 2.1 GiB more per card on top.\n"
+         "Output: identical. Nothing to do on four cards (every expert in VRAM) or with the MoE CPU path."},
     {.key = "XEN_PREFIX_CACHE", .flag = "--prefix-cache", .label = "Prefix cache", .group = Group::prompt, .kind = Kind::toggle,
      .bind = bind<&serve::Options::prefix_cache>(), .value_hint = "0|1", .moves_memory = true,
      .brief = "Remembers finished conversations, so the next turn with the same start (an agent session, a chat history) only reads what is new.\n"
@@ -117,14 +122,18 @@ constexpr Setting kEntries[] = {
          "Gives: + time to first token on every later turn of a conversation. Several requests at once on one document read it once and share it.\n"
          "Takes: - host RAM for the snapshots (`XEN_PREFIX_CACHE_GIB`). - bit-exactness: a reply continued from the cache can differ from one "
          "that read the same prompt from the start.\n"
-         "KV context (27B): its staging buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine.",
+         "KV context (27B): its staging buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine.\n"
+         "Careful: one cache serves every client, API keys too: a request's `cached_tokens` and its time to first token tell whether any client "
+         "sent the same start before. Turn it off where clients must not learn of each other's prompts.",
      .docs = "Remembers finished conversations, so the next turn with the same start (an agent session, a chat history) only reads what is "
         "new.<br><br>`on`  remember<br>`off`  every prompt is read from the start<br><br>Gives: + time to first token on every later turn of a "
         "conversation. Several requests at once on one document read it once and share it.<br>Takes: - host RAM for the snapshots "
         "(`XEN_PREFIX_CACHE_GIB`). - bit-exactness on Flash-Next: a reply continued from the cache can differ from one that read the same prompt "
         "from the start. Qwen3.8-27B: the same reply, bit for bit (a request alone); the cache continues from a multiple of 64 tokens, or of the "
         "prefill chunk while `XEN_ATTN_TAIL` is 1 or 2 or the library prefill GEMMs run (`XEN_PREFILL_GEMM`).<br>KV context (27B): its staging "
-        "buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine."},
+        "buffers take 0.2 GiB of VRAM per card from the auto KV pool, 0.3 with DFlash 2, 0.5 with DSpine.<br>Careful: one cache serves every "
+        "client, API keys too: a request's `cached_tokens` and its time to first token tell whether any client sent the same start before. Turn "
+        "it off where clients must not learn of each other's prompts."},
     {.key = "XEN_PREFIX_CACHE_GIB", .flag = "--prefix-cache-gib", .label = "Prefix cache host memory", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .choices = kPrefixCacheGibChoices}, .bind = bind<&serve::Options::prefix_cache_gib>(), .unit = "GiB", .value_hint = "F",
      .moves_memory = true,

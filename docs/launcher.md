@@ -219,8 +219,9 @@ clears the line), `↑` `↓` PgUp PgDn / `End` scroll the transcript, `F4` star
   `server.log` (its output; the previous launch's is kept as `server.prev.log`), `server.pid`, `preview.env`,
   `bench.log` (the Benchmark tab's run output, tailed in its log panel), `rank.log` / `rank.pid` (a
   make-hot-rank.sh run).
-- `.cache/experts/<model folder>/`: `hot-rank.xrc` (the ranking, recorded by the server while it serves);
-  `--experts DIR` points the launcher elsewhere (the script always uses the repo's).
+- `~/.local/state/xenithium/experts/<model folder>/` (`$XDG_STATE_HOME/xenithium/experts/` when set; outside the
+  checkout, so a new checkout or release keeps it): `hot-rank.xrc` (the ranking, recorded by the server while it
+  serves); `--experts DIR` points the launcher elsewhere (the server's `auto` always uses this folder).
 
 `server.env`, `profiles/` and `.cache/` are local files (`.gitignore`).
 
@@ -245,7 +246,8 @@ card 1: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 30.3 GiB, 608 GB/s, 2,800
 profile: b70 derived, from the card: 32 Xe cores, 2,048 thread slots at 128 GRF, GPU timestamps 2,800 MHz, read floor 604 GB/s
 ```
 
-A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`;
+A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`
+(a per-card `XEN_EMU_CARD` such as `off,b60` makes one of two B70s);
 an emulated or profile card larger than the cards shows the server's refusal instead ("Cards: detection and
 emulation" in `docs/server-env.md`).
 
@@ -329,7 +331,8 @@ saved in `models/console/console.json`:
 | `XEN_ADMIN_TOKEN` | the engine's admin token. Empty (the usual case): the console makes its own at first start (32 random bytes in `console.json`), passes it to every server it launches and sends it with its own engine calls; the Keys screen shows its state and can regenerate it, never the token. Set: the console uses this one |
 
 A sign-in token set in the app without a file is kept as a salted SHA-256 in `models/console/console.json` (mode 0600).
-After 5 wrong tokens from one address each further try waits a second longer (up to 30 s). Every request that changes
+After 5 wrong tokens from one address each further try waits a second longer (up to 30 s); requests a proxy on this
+machine relays (they carry a forwarding header) wait apart from direct ones over loopback. Every request that changes
 something must carry the header `X-Xenithium-Console: 1` (the app sends it; another site's form cannot).
 
 Files under `models/console/` (git-ignored with the rest of `models/`): `console.json` (the console's admin token,

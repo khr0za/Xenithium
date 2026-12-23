@@ -89,8 +89,8 @@ inline constexpr int kSegPos = 0, kSegAccept = 1, kSegParity = 2, kSegRope = 3, 
 // rows (a leaf whose parent is the holder: computed from the holder's state without changing it), [16, 32) = rows whose
 // state is saved (a later in-place row's parent once the holder moved on), [32, 48) = rows that first restore their
 // parent's saved state, bit 48 = one row is saved (the 8-row tree core can keep its state in shared local memory
-// instead of GdnState:tree_S: gdn_tree8_save.hpp). A chain (and a tree whose leaves come before their parent's next non-leaf
-// child, every node with at most one non-leaf child) saves nothing.
+// instead of GdnState:tree_S: gdn_tree8_save.hpp). A chain (and a tree whose leaves come before their parent's next
+// non-leaf child, every node with at most one non-leaf child) saves nothing.
 inline constexpr int kSegTree = 5, kSegPath = 6, kSegTreeAux = 7, kSegTreeHi = 8, kSegPathHi = 9, kSegTreeAux2 = 10;
 inline constexpr uint64_t kTreeFlag = 1;
 inline constexpr int kTreeRows = 16;  // rows a tree segment holds at most (4-bit parents)

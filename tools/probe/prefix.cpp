@@ -140,6 +140,7 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
   }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, tp_devices("prefix", true));  // --tp 1 (device 0)
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   q38::StepModelAdapter ad(m);
   const int chunk = m.prefill_chunk();

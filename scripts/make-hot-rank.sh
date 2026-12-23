@@ -9,7 +9,8 @@
 #   scripts/make-hot-rank.sh [--model DIR] [--out FILE] [--prompts F.jsonl] [--gen N]
 #
 # --model   default: XEN_MODEL of SERVE_ENV / ./server.env, else ~/models/qwen38-w4a16
-# --out     default: .cache/experts/<model folder>/hot-rank.xrc in this repo, where XEN_HOT_RANK=auto looks
+# --out     default: $XDG_STATE_HOME/xenithium/experts/<model folder>/hot-rank.xrc (else ~/.local/state/xenithium/...),
+#           where XEN_HOT_RANK=auto looks (settings::experts_root in src/settings/state_dir.cpp)
 # --prompts default: scripts/data/hot-rank-prompts.jsonl (40 chats: chat, code, maths, writing, agents, 6 languages);
 #           your own: one OpenAI request per line, {"id", "messages", "max_tokens"}
 # --gen     decode tokens per prompt at most (default 192)
@@ -24,19 +25,22 @@ while [[ $# -gt 0 ]]; do
     --out) out=$2; shift 2 ;;
     --prompts) prompts=$2; shift 2 ;;
     --gen) gen=$2; shift 2 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "make-hot-rank: unknown option $1 (--help)" >&2; exit 2 ;;
   esac
 done
 if [[ -z "$model" ]]; then
   env_file=${SERVE_ENV:-server.env}
-  [[ -f "$env_file" ]] && model=$(set +u; set -a; source "$env_file" >/dev/null 2>&1; echo "${XEN_MODEL:-}")
+  source scripts/env-file.sh
+  model=$(env_file_value XEN_MODEL "$env_file")
   model=${model:-$HOME/models/qwen38-w4a16}
 fi
 model=${model/#\~/$HOME}
 model=${model%/}
 name=$(basename "$model")
-out=${out:-$PWD/.cache/experts/$name/hot-rank.xrc}
+state_home=${XDG_STATE_HOME:-}
+[[ "$state_home" == /* ]] || state_home=$HOME/.local/state  # a relative XDG_STATE_HOME is ignored, as the server does
+out=${out:-$state_home/xenithium/experts/$name/hot-rank.xrc}
 out=${out/#\~/$HOME}
 
 [[ -f "$model/config.json" ]] || { echo "make-hot-rank: $model has no config.json" >&2; exit 1; }

@@ -15,15 +15,19 @@ set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 6
                      PASS_REGULAR_EXPRESSION "settings_unknown_key.env:2: XEN_NOT_A_SETTING is not a setting of this build")
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
+xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
-xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
+xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(engram-host LIBS xenithium_model)  # DeepSeek-V4.1 n-gram table: ids, IQ4_NL rows vs gguf-py, direct reads (skips without the model)
 target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
+target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(chat LIBS xenithium_text)
+target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(kv-store-host TIMEOUT 300 LIBS xenithium_serve)  # the KV store alone: keys, restart, limits, damaged files, a killed writer, two servers on one folder
@@ -33,6 +37,7 @@ target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="$
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)
 target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(console TIMEOUT 180 LIBS xenithium_console)  # the web console: router, access, embedded app, engine proxy, event relay, server lifecycle (a stub engine)
+target_compile_definitions(xenithium-test-console PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # config/console.example.env
 xenithium_test(console-power TIMEOUT 120 LIBS xenithium_console)  # the console's power and cost: counters (wraparound), split by loop phase, quarter hours, day rollover, energy log, tariff, budget alert (a fake hwmon / RAPL tree)
 xenithium_test(console-keys TIMEOUT 120 LIBS xenithium_console)  # the console's API keys: keys.json the server parses and accepts, names, require / last-key rules, the admin token
 xenithium_test(console-settings TIMEOUT 120 LIBS xenithium_console)  # the console's catalogue, settings files with versions and undo, plan, presets (a stub plan)
@@ -53,14 +58,19 @@ xenithium_test(gguf-host LIBS xenithium_model)  # GGUF reader, dense decoders vs
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
 xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
-xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
+xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's policy
+xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool; the two halves and uneven spans)
+xenithium_test(tp-blob LIBS xenithium_pack)  # a card's span of the expert columns: legality, scale rows, the int4 and FP8 per-card blobs tile the expert
 xenithium_test(w8g32-host LIBS xenithium_pack)  # int8 with one scale per 32 k: quantiser, packed layout, a cols split == the whole
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(qwen38-dense-bf16-host LIBS xenithium_model xenithium_pack)  # Qwen4-35B-A3B BF16 dense-trunk mode (--dense-bytes 2): plan, VRAM delta, pack parity, settings
 xenithium_test(track-b-parity-host LIBS xenithium_pack xenithium_util)  # Track B / B2 kernel optimizations host numerical parity and launch rules
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(rt-b1-latency LIBS Threads::Threads)
+xenithium_test(card-spans LIBS xenithium_util)  # one span per card from the cards' weights; the rows of a two-card call
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
+xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the console and the server: free tries, growth, cap, memory, client cap
+xenithium_test(workers LIBS xenithium_util)  # host worker threads: every item once, shared callers, a throwing range, start / stop
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
@@ -76,13 +86,14 @@ xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack xenithium_model)  # the sa
 xenithium_test(moe-shared-split-host LIBS xenithium_pack)  # glm53's shared expert split over the cards: the kernels' calls and scales == the replicated matrices'
 xenithium_test(hobbit-splitmoe-host LIBS Threads::Threads)
 target_include_directories(xenithium-test-hobbit-splitmoe-host PRIVATE ${PROJECT_SOURCE_DIR}/src)
-xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
+xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels (one thread and several), every PNG row filter, EXIF offsets, the inflate output cap
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source
 target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
+xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference; one thread == several
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(muse-glimmer-arch LIBS xenithium_model)  # Muse Glimmer 1.5 arch module: config, tensor map, dense plan and budget on a sparse checkpoint, the CPU reference vs transformers
 target_compile_definitions(xenithium-test-muse-glimmer-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -132,9 +143,10 @@ xenithium_test(moe-iq-ds GPU TIMEOUT 600 LIBS xenithium_kernels)  # DeepSeek IQ 
 xenithium_test(moe-cpu-iq GPU TIMEOUT 900 LIBS xenithium_kernels)  # GLM cold IQ experts on the CPU pool in moe_decode: vs all hot, 10k steps, stall
 xenithium_test(moe-cpu-iq-ds GPU TIMEOUT 1200 LIBS xenithium_kernels)  # DeepSeek cold IQ experts (layers 0, 10) on the CPU pool in moe_decode: vs all hot, 10k steps, stall
 xenithium_test(moe-iq-route GPU TIMEOUT 600 LIBS xenithium_kernels xenithium_model)  # GLM-5.3 route (sigmoid_norm), no shared gate, act_clamp; `--host`: host part only
+xenithium_test(hc-steer GPU LIBS xenithium_kernels)  # activation steering of the streams against a double reference; unsteered rows bit for bit
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(kda GPU LIBS xenithium_kernels)  # the KDA decode block on real GLM layer 0 weights (skips without the weight dump)
-xenithium_test(qsa GPU LIBS xenithium_kernels)
+xenithium_test(qsa GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(mla GPU TIMEOUT 900 LIBS xenithium_kernels)  # MLA + DSA decode vs mla_ref (XEN_MLA_CARDS, XEN_MLA_WTS)
 xenithium_test(csa GPU TIMEOUT 900 LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 CSA decode vs csa_ref on the 6-layer test model (XEN_CSA_CARDS)
 xenithium_test(csa-index GPU TIMEOUT 1800 LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 CSA compressor, indexer and selection vs csa_ref (XEN_CSA_CARDS, XEN_CSA_GGUF, XEN_CSA_GOLDEN)
@@ -182,6 +194,7 @@ xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the h
 xenithium_test(engram GPU LIBS xenithium_kernels)  # DeepSeek-V4.1 n-gram table block vs the host reference, and its time
 xenithium_test(engram-golden GPU LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 n-gram table block on the card with the real weights vs the golden llama.cpp states (skips without them)
 xenithium_test(mate-ob GPU LIBS xenithium_arch)  # deepseek41 attn_output_b on a quarter of the rows: every fp32 bit == the full call, and the mates' slice copies (8 cards)
+xenithium_test(qwen38-vram GPU LIBS xenithium_arch)  # the one-card fetch's sizing and buffers, the reads histogram's readers (no card needed; the arch library's SYCL headers)
 xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
 xenithium_test(mhc GPU LIBS xenithium_kernels)  # GLM-5.3 mHC pre / post vs the host reference
 # The mHC pair's launch times on one card (GLM shape, 1 row). Not a ctest.

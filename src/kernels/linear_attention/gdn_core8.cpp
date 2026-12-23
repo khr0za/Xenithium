@@ -1,9 +1,10 @@
 // Changed by khr0za.
 // Xenithium · the GDN decode core's 8-row instances (an 8-row verify of one sequence for the DFlash 2
-// drafter, its draft trees, and every step after an accept of more than 4 rows). Compiled at 128 GRF with the other
-// static kernels: the staged rows live in shared local memory and nothing spills. A 256-GRF instance would sit between
-// the GDN projections' 128-GRF launches in every GDN layer and pay a register-file switch on both sides, and from three
-// segments its grid (32 items per segment and value head) outgrows the threads a 256-GRF card holds at once.
+// drafter, its draft trees, and every step after an accept of more than 4 rows), and the 8-row tree instance run as
+// calls over a 9-16-row segment (CHUNK). Compiled at 128 GRF with the other static kernels: the staged rows live in
+// shared local memory and nothing spills. A 256-GRF instance would sit between the GDN projections' 128-GRF launches in
+// every GDN layer and pay a register-file switch on both sides, and from three segments its grid (32 items per segment
+// and value head) outgrows the threads a 256-GRF card holds at once.
 #include "linear_attention/gdn_core.hpp"
 
 #include <stdexcept>
@@ -30,7 +31,7 @@ sycl::event core_launch_chunk16(sycl::queue &q, const GdnShape &s, int rows, con
                                 const float *ystep, bf16 *core_out) {
   if (st.accept_max > kGdnMaxRows)
     throw std::invalid_argument("gdn chunked 16-row core: accept_max " + std::to_string(st.accept_max) + " > 8; a longer replay runs on the 16-row core");
-  constexpr int kCalls = 2;
+  constexpr int kCalls = 2;  // new rows [0, 8) after the replay, then [8, rows): chunk_rows in gdn_core.hpp
   sycl::event ev;
   for (int c = 0; c < kCalls; ++c)
     ev = core_abi<SWISH, kGdnMaxRows, kGdnMaxRows, kGdnMaxRows, true, true>(q, s, rows, x, w, st, parity, ystep, core_out, c);

@@ -5,6 +5,7 @@
 #include "json_out.hpp"
 #include "secrets.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/token_rules.hpp"
 
 namespace xenithium::launch::web {
 
@@ -26,6 +27,14 @@ AdminTokenRecord AdminTokenRecord::from_json(const json::Value &v) {
 json::Value AdminTokenRecord::to_json() const { return jobj({{"token", jstr(token)}, {"changed_at_ms", jint_or_null(changed_at_ms)}}); }
 
 bool admin_token_from_environment() { return util::env_set("XEN_ADMIN_TOKEN"); }
+
+std::optional<std::string> admin_token_refusal() {
+  const auto env = util::env_text("XEN_ADMIN_TOKEN");
+  if (!env || env->empty()) return std::nullopt;
+  if (const std::optional<std::string> p = util::token_problem(*env))
+    return "XEN_ADMIN_TOKEN (config/console.env or the environment) cannot be used: " + *p + " Or remove it, and the console makes its own.";
+  return std::nullopt;
+}
 
 std::string admin_token(const ConsoleStore &store) {
   if (const auto env = util::env_text("XEN_ADMIN_TOKEN"); env && !env->empty()) return std::string(*env);

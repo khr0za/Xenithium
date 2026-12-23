@@ -402,11 +402,10 @@ void test_settings_wiring(const fs::path &model_dir) {
          "qwen38 profile accepts dense_bytes=2 + prefill_w4=a8 + lm_head=int4-rescore and refuses lm_head=int4" + fmsg);
 
   bool diag_ok = true;
-  for (const char *key : {"XEN_GDN_SCAN_PF", "XEN_GDN_SCAN_SLM80", "XEN_QSA_SCORE_Q", "XEN_QSA_SEL_BATCH",
-                          "XEN_MOE_COMBINE_CI", "XEN_MOE_DEC_KS", "XEN_HC_DEC_KS", "XEN_GDN_DEC_KS"}) {
+  for (const char *key : {"XEN_LAUNCH_FORMS", "XEN_MOE_COMBINE_CI", "XEN_MOE_DEC_KS", "XEN_HC_DEC_KS", "XEN_GDN_DEC_KS"}) {
     if (!cat.find(key)) diag_ok = false;
   }
-  expect(diag_ok, "catalog registers all 8 Track B2 hidden diagnostic switches");
+  expect(diag_ok, "catalog registers the Track B2 hidden diagnostic switches");
 }
 
 }  // namespace

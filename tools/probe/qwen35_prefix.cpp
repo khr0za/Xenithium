@@ -51,6 +51,7 @@
 #include "probe.hpp"  // the run-wide flags
 
 void q35_apply_r26_options(xenithium::arch::qwen35::ModelOptions &mo);  // qwen35_model.cpp
+void q35_set_mlp_columns(xenithium::arch::qwen35::ModelOptions &mo, const std::string &model_dir, int cards);  // qwen35_model.cpp: --tp-split
 
 namespace {
 namespace q35 = xenithium::arch::qwen35;
@@ -155,6 +156,7 @@ int cmd_prefix35(const std::string &model, const std::string &ppl, int64_t promp
   if (g_tp != 1 && g_tp != 2) throw std::runtime_error("prefix35: --tp 1 or 2");
   xenithium::Fabric fab(loader, tp_devices("prefix35", false));  // --tp 1: device 0 (ZE_AFFINITY_MASK)
   mo.loader = &loader;
+  q35_set_mlp_columns(mo, model, static_cast<int>(fab.size()));
   q35::Model m(fab, model, mo);
   const int C = static_cast<int>(fab.size());
   auto snap_all = [&] {  // one snapshot over every card

@@ -15,6 +15,9 @@
 
 namespace xenithium::serve {
 
+// Options::qsa_prefill_rows's `auto` (the catalog's word for it): the runtime picks the rows per launch.
+inline constexpr int kQsaPrefillRowsAuto = -1;
+
 struct Options {
   // ---- what and where ----
   std::string model_dir;
@@ -42,10 +45,16 @@ struct Options {
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   double reserve_gib = 0.25;
   int tp = 2, card = 0;  // cards (TP1 / TP2); TP1's card
-  std::string emu_card = "off";  // off | b65 | b60 | b50: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  // off | b70 | b65 | b60 | b50, one key for every card or one per card ("off,b60"): each card runs as that card
+  // (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  std::string emu_card = "off";
   // auto | b70 | b65 | b60 | b50: the launch shapes of that card's Xe cores on this card's memory (XEN_LAUNCH_PROFILE,
   // rt/launch_profile.hpp); auto = from the card (or the emulated card)
   std::string launch_profile = "auto";
+  // even | auto | A:B: how two cards share the parts that can follow unequal card weights (XEN_TP_SPLIT,
+  // serve/tp_split.hpp parses it; the arch's backend resolves each part's split). even = equal shares, the split
+  // every part had before the setting
+  std::string tp_split = "even";
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
@@ -75,12 +84,13 @@ struct Options {
   int dense_bytes = 1;  // qwen38: dense trunk and lm_head precision (1 = int8 per row, 2 = bf16)
   std::string bf16_tensors;  // qwen38: comma-separated name parts; the int8 trunk matrices that hold one load as bf16
   std::string prefill_dense = "w8a8-row";  // qwen38
-  // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 8 or 6 q heads per
-  // kv head on a card), and its rows per launch (a multiple of 64)
-  std::string qsa_prefill = "simd";
-  int qsa_prefill_rows = 64;
+  // qwen38: auto | simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; auto = xmx where it is built:
+  // int8 / int8-v4 KV at 6, 8 or 12 q heads per kv head on a card, or the split by tokens at one kv head and its 12),
+  // and its rows per launch (kQsaPrefillRowsAuto = 256 on xmx, 64 on simd; else a multiple of 64)
+  std::string qsa_prefill = "auto";
+  int qsa_prefill_rows = kQsaPrefillRowsAuto;
   int prefill_cold_stage = 128;  // qwen38
-  int prefill_fetch = 0;        // qwen38 (two cards)
+  int prefill_fetch = -1;       // qwen38: -1 = auto (one card with cold experts), 0 = off, N blobs per layer
   std::string kv_lend = "on";  // qwen38: the KV pool's free pages hold cold experts (on|off)
   int64_t kv_lend_keep = 32768;  // qwen38: KV tokens kept free below the lent pages
   double kv_lend_park_s = 3600;  // qwen38: a parked prefix above the keep is dropped after this long (0 = never)
@@ -88,6 +98,8 @@ struct Options {
   double kv_lend_grace_s = 60;  // qwen38: with idle, parked at least this long
   std::string kv_admit = "full-speed";  // full-speed | pool: the KV a new request may fill beside running ones (core::BatchConfig::kv_admit_full_speed)
   std::string expert_exchange = "on";  // qwen38: the hot experts follow the decode traffic while serving (on|off)
+  int expert_cache = -1;               // qwen38: the decode expert cache in the VRAM left after the warm-up: -1 auto, 0 off, N blobs
+  double expert_cache_keep_gib = 1.0;  // qwen38: VRAM per card the expert cache leaves free
 
   // ---- weights ----
   std::string lm_head = "auto";  // auto | int8 | int4 | int4-rescore
@@ -163,6 +175,7 @@ struct Options {
 
   // ---- adapters ----
   std::string lora;  // a PEFT LoRA adapter directory (adapter_model.safetensors + adapter_config.json); qwen35 / llama only
+  std::string steering;  // an OpenCAST activation-steering bundle (.ocast); qwen38 on one card only
 
   // ---- prefix cache ----
   int prefix_cache = 1;
@@ -182,6 +195,7 @@ struct Options {
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)
+  int vision_profile = 0;  // 1 = the encode's log line splits the tower's time by op kind (a host wait after every op)
   // media URLs (image_url / input_image / video_url): http(s) fetched by the server; data: always
   int media_urls = 1;  // 0 = data: URLs only
   std::string media_domains;  // comma-separated host names a URL may name (empty = any)
@@ -202,7 +216,7 @@ struct Options {
   // ---- serving loop ----
   bool warmup = true;
   int sample_threads = 4;
-  int max_queue = 0;
+  int max_queue = -1;  // server::kMaxQueueAuto: 8 waiting requests per slot
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;
@@ -210,7 +224,8 @@ struct Options {
   std::string cors_origin = "*";
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
-  std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback peers only
+  std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback callers only
+  bool loopback_admin = true;  // a program of this machine is an admin without the token; false = the token only (a proxy here)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none
 };

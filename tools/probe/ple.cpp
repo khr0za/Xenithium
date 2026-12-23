@@ -219,9 +219,9 @@ int cmd_ple_run(const std::string &model, int iters, int threads) {
   const auto t0 = std::chrono::steady_clock::now();
   q38::PleTable tab(ck, cfg, {.threads = 32});
   const bool fp8 = tab.format() == q38::PleTable::Format::fp8;
-  const char *format = fp8 ? "FP8" : tab.format() == q38::PleTable::Format::int8_rows ? "int8 rows (+ an fp32 scale each)" : "BF16";
+  const std::string format(q38::ple_format_name(tab.format()));
   std::printf("ple: table %lld rows x %d %s in %zu shards; layout == checkpoint buffers; opened in %.1f ms\n",
-              static_cast<long long>(tab.layout().padded_rows), tab.head_dim(), format, static_cast<size_t>(cfg.ple_split_parts),
+              static_cast<long long>(tab.layout().padded_rows), tab.head_dim(), format.c_str(), static_cast<size_t>(cfg.ple_split_parts),
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   const q38::PleSet ps = q38::PleSet::from(dense, cfg, 2);
   const auto &s = ps.shape;
@@ -257,7 +257,7 @@ int cmd_ple_run(const std::string &model, int iters, int threads) {
       run_sequence(fab, d, ps, tab, cfg, toks, hidden, &out, &emb, c, pinned);
       // The reference dump's rows are the stock FP8 table's: only an FP8 table must reproduce them bit for bit.
       if (fp8) report(c.emb_equal, "reference sequence (40 tokens, eos at 7, 8, 20): dequantised rows from the drive == the reference's");
-      else std::printf("[INFO] reference sequence: dequantised rows %s the reference's FP8 rows (this table is %s)\n", c.emb_equal ? "==" : "!=", format);
+      else std::printf("[INFO] reference sequence: dequantised rows %s the reference's FP8 rows (this table is %s)\n", c.emb_equal ? "==" : "!=", format.c_str());
       report(c.gated.ok(1.0 / 64, 0.5), "gated vs the host reference from the device's kv: " + c.gated.text());
       report(c.x.ok(1.0 / 64, 0.5), "conv input vs the reference: " + c.x.text());
       report(c.out.ok(1.0 / 64, 0.5), "residual vs conv + add from the device's ring and gated: " + c.out.text());

@@ -333,11 +333,9 @@ void recovery_cases(const text::ChatFormat &fmt) {
                 "Checking.\n<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>", ls);
 }
 
-std::string default_golden(const char *file) {
-  std::string f = __FILE__;
-  const size_t slash = f.find_last_of('/');
-  return (slash == std::string::npos ? std::string(".") : f.substr(0, slash)) + "/data/" + file;
-}
+// The goldens by the source tree's path (a compile definition): __FILE__ can be relative to the build dir (ccache's
+// base_dir rewrites it), which ctest's working directory does not match.
+std::string default_golden(const char *file) { return std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/" + file; }
 
 bool load_golden(const std::string &path, json::Value &golden) {
   std::ifstream in(path, std::ios::binary);

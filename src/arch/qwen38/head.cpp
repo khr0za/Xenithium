@@ -8,6 +8,7 @@
 
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
+#include "xenithium/kernels/residual/hc_steer.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -180,7 +181,7 @@ void Head::final_mix_own(int rows, const std::vector<bf16 *> &block) {
   }
 }
 
-void Head::lm_pick(int rows) {
+void Head::lm_pick(int rows, const kernels::SteerRowBias *bias) {
   const size_t C = cards_.size();
   for (size_t c = 0; c < C; ++c) {
     auto &q = fab_.compute(c);
@@ -193,6 +194,7 @@ void Head::lm_pick(int rows) {
     kernels::head_select_tiles(q, k.logits, vpc_, rows, vpc_, rescore_, k.sel_scratch, k.tiles);
     ev_[c].lm = kernels::dense_gemm_tiles(q, rows, k.out, lm_[c], k.logits, k.tiles, rescore_ * kernels::head_select_parts(vpc_));
   }
+  if (bias) kernels::hc_steer_bias(fab_.compute(0), rows, bias, vpc_, cards_[0].logits, vpc_);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);

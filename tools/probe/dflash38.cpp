@@ -150,6 +150,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, tp_devices("dflash38", true));  // --tp 1 (device 0)
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   const auto &ls = m.load_stats();
   auto *df = m.dflash();

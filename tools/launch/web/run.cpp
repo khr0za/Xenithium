@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "admin_token.hpp"
 #include "assets.hpp"
 #include "console.hpp"
 #include "http_server.hpp"
@@ -54,11 +55,13 @@ int run_web_console(const WebOptions &o) {
     return 2;
   }
   Console console({.paths = paths_of(o), .bind = *bind, .environment = AccessEnvironment::from_process()});
-  if (const std::optional<std::string> refused = console.access.refusal()) {
+  std::optional<std::string> refused = console.access.refusal();
+  if (!refused) refused = admin_token_refusal();
+  if (refused) {
     std::fprintf(stderr, "blueshift-launch: %s\n", refused->c_str());
     return 2;
   }
-  HttpServer http([&console](const http::Request &req, const Peer &peer, Response &res) { console.handle(req, peer, res); });
+  HttpServer http([&console](const http::Request &req, const Peer &peer, Response &res) { console.handle(req, peer, res); }, console.serve_limits());
   try {
     http.start(bind->host, bind->port);
   } catch (const std::runtime_error &e) {

@@ -476,6 +476,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   mo.prefill_fetch = g_pf_fetch;
   mo.prefill_graphs = g_pf_graphs;  // --pf-graphs 1: prompt calls under kPfGraphMaxRows rows replay recorded graphs
   mo.gdn_scan = g_gdn_scan;
+  mo.gdn_w4 = g_gdn_w4;  // --gdn-w4: the GDN projections from the directory's int4 tensors, as model takes it
   if (!g_dflash.empty()) {  // --dflash: the drafter loaded as served (a sequence's segment then up to 8 rows)
     mo.dflash_dir = g_dflash;
     mo.mtp_vocab = g_q38_mtp_vocab;
@@ -512,6 +513,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   // eager profile.
   const char *queue_prof_env = std::getenv("XEN_PROBE_PROFILING");
   xenithium::Fabric fab(loader, tp_devices("seqs", true), !(queue_prof_env && std::string_view(queue_prof_env) == "0"));  // --tp 1 (device 0)
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   const auto &ls = m.load_stats();
   std::string hot_cards;  // Every card

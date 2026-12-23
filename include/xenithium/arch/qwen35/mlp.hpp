@@ -1,8 +1,9 @@
 // Changed by khr0za.
 // Xenithium · qwen35 dense SwiGLU MLP on the cards.
 //
-// TP by intermediate column over the two cards: each card holds gate | up rows [2 I/2][H] as one W4
-// matrix (DenseStore: gate_proj's slice, then up_proj's) and down's k half [H][I/2]. Per step and
+// TP by intermediate column over the two cards: each card holds the columns of its span of the load's table
+// (arch/qwen35/mlp_columns.hpp; ipc = that span's length, I/2 at the equal split): gate | up rows [2 ipc][H] as one W4
+// matrix (DenseStore: gate_proj's slice, then up_proj's) and down's k columns [H][ipc]. Per step and
 // layer, on each card: gu = x . Wgu^T (w4a16_gemm_rows) -> h = swiglu(gu) -> part = h . Wd^T ->
 // out = bf16(part_0 + part_1) through the mailbox (pair_reduce). Both cards end with the same bf16
 // out; the caller adds it to the residual (rms_norm's bf16 add). Four launches per layer, or three with swiglu in
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen35/mlp_columns.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/gemm/mlp.hpp"
@@ -93,12 +95,14 @@ class Mlp {
     kernels::PairRowsWire wire;
   };
 
-  // rows: the rows its step buffers hold (<= kRows; the model's step / call rows)
-  Mlp(Fabric &fab, const Config &cfg, int rows = kRows);
-  // The buffers the constructor allocates on each of `cards` cards, and reserve_rows(rows_max) (+ reserve_rows_gu)
-  // with that setup (the memory plan counts them before a load).
-  [[nodiscard]] static MlpBytes bytes_of(const Config &cfg, int cards, int rows);
-  [[nodiscard]] static MlpRowsBytes rows_bytes_of(const Config &cfg, int cards, int rows_max, const MlpRowsSetup &setup);
+  // columns: each card's span of the intermediate columns (one per card of the fabric, tiling them in whole groups;
+  // the table the store's plan was loaded with). rows: the rows its step buffers hold (<= kRows; the model's step /
+  // call rows)
+  Mlp(Fabric &fab, const Config &cfg, const util::CardSpans &columns, int rows = kRows);
+  // The buffers the constructor allocates on card `card` of the table's cards, and reserve_rows(rows_max)
+  // (+ reserve_rows_gu) with that setup (the memory plan counts them before a load).
+  [[nodiscard]] static MlpBytes bytes_of(const Config &cfg, const util::CardSpans &columns, int card, int rows);
+  [[nodiscard]] static MlpRowsBytes rows_bytes_of(const Config &cfg, const util::CardSpans &columns, int card, int rows_max, const MlpRowsSetup &setup);
   Mlp(const Mlp &) = delete;
   Mlp &operator=(const Mlp &) = delete;
   ~Mlp();
@@ -107,6 +111,8 @@ class Mlp {
   MlpWeights weights(const load::DenseStore &dense, int card, int layer) const;
   // One layer on every card: x[c] bf16 [rows][H] (rows finite), w[c] the card's slices; out in card(c).out.
   // Submits on both cards and returns; the mailbox parity alternates per call.
+  // gu_ksplit 0: every card runs gate | up at the k split its device picks for gate_up_ksplit_n() (the equal split's
+  // width), so the split does not move with a card's own width.
   void run(int rows, const std::vector<const bf16 *> &x, const std::vector<MlpWeights> &w, int gu_ksplit = 0, int dn_ksplit = 0);
   // Prefill: allocate the many-row scratch for up to rows_max rows (once). h (optional, one per card): the caller's
   // [rows_max][ipc] bf16 for h (the model's shared stage scratch; not released here). wire (optional, one per card): the
@@ -130,11 +136,16 @@ class Mlp {
   void gate_up_rows(int c, int lo, int rows, const bf16 *x, const MlpWeights &w);
   const sycl::event &sent(int c) const { return sent_[static_cast<size_t>(c)]; }
   const float *rows_part(int c) const { return rows_[static_cast<size_t>(c)].part; }
+  const bf16 *rows_h(int c) const { return rows_[static_cast<size_t>(c)].h; }  // [rows_max][ipc(c)], after run_rows / gate_up_rows
   void wait();
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }
   int hidden() const { return hidden_; }
-  int ipc() const { return ipc_; }
+  // The intermediate columns card c holds, and the load's table.
+  int ipc(int c) const { return static_cast<int>(util::card_range(columns_, c).size()); }
+  const util::CardSpans &columns() const { return columns_; }
+  // The gate | up width (n) whose k split every card's decode launch takes: twice the equal split's columns per card.
+  int gate_up_ksplit_n() const { return gate_up_ksplit_n_; }
   uint32_t wire_error(int c);
   void set_wire_bf16(bool on) {  // the decode sum's bf16 wire (kernels:PairWire:bf16)
     for (Card &k : cards_) k.wire.bf16 = on;
@@ -151,10 +162,19 @@ class Mlp {
 
  private:
   void gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeights &w);
+  // The k split card c's decode step runs gate | up at when the caller names none, and with it a short prompt call's
+  // (the decode GEMM's): its device's split of gate_up_ksplit_n(), not of the card's own width.
+  [[nodiscard]] int gate_up_step_ksplit(int c);
+  // Card c's many-row fp32 gate | up, [rows_max][2 ipc(c)].
+  [[nodiscard]] float *alloc_rows_gate_up(int c);
+  // Throws unless every card's slices have the shapes of its columns (it cannot see WHICH columns a slice holds:
+  // check_mlp_slices does, at the load).
+  void check_slices(const std::vector<MlpWeights> &w) const;
 
   Fabric &fab_;
   Config cfg_;
-  int hidden_ = 0, ipc_ = 0, parity_ = 0, rows_max_ = 0, rows_parity_ = 0, step_rows_ = kRows;
+  util::CardSpans columns_;
+  int hidden_ = 0, gate_up_ksplit_n_ = 0, parity_ = 0, rows_max_ = 0, rows_parity_ = 0, step_rows_ = kRows;
   bool fused_ = true;
   bool h_ext_ = false;     // rows_[c].h is the caller's (reserve_rows)
   bool wire_ext_ = false;  // the reduce uses the caller's wire (reserve_rows)

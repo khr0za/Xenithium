@@ -126,9 +126,12 @@ sycl::event w4a16_gemm_pf(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat
 // h [m][ldh] bf16 = bf16(g sigmoid(g) u) with g, u = bf16 of the plain kernel's fp32 columns c and n_half + c (the
 // swiglu kernel's rounding points; gated bit-identical in test-kernels). Saves the fp32 [m][2 n_half] round trip and
 // a launch. shape: -1 = by m (as w4a16_gemm_pf), 2 = 8 x 4, 4 = 16 x 4, 7 = 32 x 2 on R 8, other = 16 x 2 (NT tiles =
-// NT / 2 gate + NT / 2 up).
+// NT / 2 gate + NT / 2 up). short_ksplit: the k split a short call runs on the decode GEMM (w4a16_pf_set_short_rows);
+// 0 = the decode GEMM's own for this call's width. A caller whose decode steps run this matrix at another split than
+// its width's (one split for matrices of unlike widths) passes that split, so a short call keeps the steps' bits.
 sycl::event w4a16_gemm_pf_swiglu(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *a, int lda, const uint8_t *w_packed,
-                                 const sycl::half *scales, sycl::ext::oneapi::bfloat16 *h, int ldh, int n_half, int k, int shape = -1);
+                                 const sycl::half *scales, sycl::ext::oneapi::bfloat16 *h, int ldh, int n_half, int k, int shape = -1,
+                                 int short_ksplit = 0);
 // The many-row GEMMs on an affine g64 matrix (arch flint; codes in the W4 blocks, bf16 scales / biases
 // [k/64][n]; w4a16_gemm_pf / _swiglu call these for a matrix registered with w4_set_affine). Exact mode (default): A's row
 // sums per 64-k group first (one small launch into the device's scratch: w4a16_pf_aff_reserve before the first call, rows x

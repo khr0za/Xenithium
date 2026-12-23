@@ -116,6 +116,7 @@ int cmd_mtp_run(const std::string &model, const std::string &mtp, const std::str
   }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, tp_devices("mtp", true));  // --tp 1 (device 0)
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   const auto &ls = m.load_stats();
   std::printf("mtp: loaded in %.1f s (drafter %.1f s: %.3f GiB per card incl. its KV; experts g32 -> g128 rms error %.4f of the weights, "

@@ -1,6 +1,8 @@
 #include "xenithium/kernels/embed/ple_ref.hpp"
 
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 #include "xenithium/kernels/pack.hpp"
@@ -89,6 +91,19 @@ std::array<uint16_t, 256> ple_fp8_lut(uint16_t scale_bf16) {
   const float sc = bf16_value(scale_bf16);
   for (int c = 0; c < 256; ++c) lut[c] = bf16_bits(e4m3_value(static_cast<uint8_t>(c)) * sc);
   return lut;
+}
+
+void ple_int4_row_dequant(const uint8_t *row, int dim, uint16_t *emb) {
+  const uint8_t *scales = row + dim / 2;
+  for (int g = 0; g < dim / kPleInt4Group; ++g) {
+    uint16_t scale_bits = 0;
+    std::memcpy(&scale_bits, scales + static_cast<size_t>(g) * sizeof(uint16_t), sizeof(uint16_t));
+    const float d = static_cast<float>(std::bit_cast<_Float16>(scale_bits));
+    for (int i = g * kPleInt4Group; i < (g + 1) * kPleInt4Group; ++i) {
+      const int code = (row[i / 2] >> (i % 2 * 4)) & 0xf;
+      emb[i] = bf16_bits(static_cast<float>(code - kPleInt4Zero) * d);
+    }
+  }
 }
 
 void ple_ref_gate(int H, int S, const float *key, const float *value, const float *res, const float *nk, const float *nq, const float *ncw, float eps,

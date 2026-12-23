@@ -328,7 +328,7 @@ int main() {
       if (mode > 0) setenv("XEN_MOE_CPU_STEAL", "1", 1);
       if (mode == 2) setenv("XEN_MOE_CPU_STEAL_US", "0", 1);
       k::MoeCpuShape s;
-      s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
+      s.hidden = H, s.span.len = Ic, s.card = card, s.cards = C;
       s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
       k::MoeCpuOptions o;
       o.isa = simd, o.threads = 3;
@@ -358,7 +358,7 @@ int main() {
     // a stalled pool (stall_us 5 ms) still completes every request; slow() counts each one
     {
       k::MoeCpuShape s;
-      s.hidden = H, s.inter_c = Ic, s.card = 0, s.cards = C;
+      s.hidden = H, s.span.len = Ic, s.card = 0, s.cards = C;
       s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
       k::MoeCpuOptions o;
       o.isa = simd, o.threads = 3, o.stall_us = 5000;
@@ -410,7 +410,7 @@ int main() {
     for (int card = 0; card < C; ++card) {
       setenv("XEN_MOE_CPU_FAST", card == 1 ? "1" : "0", 1);
       k::MoeCpuShape s;
-      s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
+      s.hidden = H, s.span.len = Ic, s.card = card, s.cards = C;
       s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
       k::MoeCpuOptions o;
       o.isa = simd, o.threads = 4;

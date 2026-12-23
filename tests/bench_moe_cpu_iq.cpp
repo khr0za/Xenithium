@@ -286,7 +286,7 @@ int main(int argc, char **argv) {
     mail[c] = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, mail_bytes));
     std::memset(mail[c], 0, mail_bytes);
     k::MoeCpuShape s;
-    s.hidden = H, s.inter_c = I / store.cards, s.card = c, s.cards = store.cards;
+    s.hidden = H, s.span.len = I / store.cards, s.card = c, s.cards = store.cards;
     s.iq = lays.data(), s.resolve = resolve, s.resolve_ctx = &store, s.act_clamp = 10.f;
     k::MoeCpuOptions o;
     o.isa = isa, o.threads = threads, o.first_core = first[c];

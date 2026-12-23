@@ -14,12 +14,15 @@
 // per patch) and the 2-D rotary angles (row and column, theta 1e4, head_dim / 4 frequencies each).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "xenithium/model/config.hpp"
 #include "xenithium/util/image.hpp"
+#include "xenithium/util/uninit_vector.hpp"
+#include "xenithium/util/workers.hpp"
 
 namespace xenithium::model {
 
@@ -52,11 +55,11 @@ struct VisionConfig {
 struct VisionInput {
   int gh = 0, gw = 0;  // patches per column / row (grid_thw = (1, gh, gw))
   int height = 0, width = 0;  // the resized image
-  std::vector<uint16_t> patches;  // bf16 [gh x gw][patch_dim], merge order
+  util::UninitVector<uint16_t> patches;  // bf16 [gh x gw][patch_dim], merge order (left unwritten by resize: filled by rows)
   std::vector<int32_t> pos_idx;  // [gh x gw][4] rows of the position table (merge order)
   std::vector<uint16_t> pos_w;  // bf16 [gh x gw][4] their weights
-  std::vector<float> rope_cos, rope_sin;  // [gh x gw][head_dim / 2] of the angles: head_dim / 4 row frequencies, then
-                                          // the column ones (fp32 cos / sin of fp32 angle = position x inv_freq)
+  util::UninitVector<float> rope_cos, rope_sin;  // [gh x gw][head_dim / 2] of the angles: head_dim / 4 row frequencies,
+                                                 // then the column ones (fp32 cos / sin of fp32 angle = position x inv_freq)
   bool video = false;  // a video's temporal patch (two frames), named by the video token
   int patches_n() const { return gh * gw; }
   int tokens(int merge) const { return gh * gw / (merge * merge); }
@@ -64,14 +67,28 @@ struct VisionInput {
 
 // smart_resize of the image processor (factor = patch x merge). false + err for an aspect ratio over 200.
 bool smart_resize(int height, int width, int factor, int64_t min_pixels, int64_t max_pixels, int &out_h, int &out_w, std::string &err);
+// The functions below split their rows over `workers` (each row is computed alone, so the result does not depend on
+// the thread count).
 // Antialiased bicubic resize of 8-bit RGB.
-void resize_bicubic_u8(const util::Image &in, int out_w, int out_h, util::Image &out);
-// Steps 1-4 plus the tables. max_pixels > 0 overrides the config's (the server's cap). false + err when the image cannot
-// be processed (aspect ratio).
-bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, VisionInput &out, std::string &err);
+void resize_bicubic_u8(const util::Image &in, int out_w, int out_h, util::Image &out, util::Workers &workers = util::media_workers());
+// Steps 1-4 plus the tables: resize_image then patchify_image. max_pixels > 0 overrides the config's (the server's
+// cap). false + err when the image cannot be processed (aspect ratio).
+bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, VisionInput &out, std::string &err,
+                util::Workers &workers = util::media_workers());
+// Steps 1-2: the image at the tower's size (smart_resize, then the bicubic resize). false + err as preprocess.
+bool resize_image(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, util::Image &out, std::string &err,
+                  util::Workers &workers = util::media_workers());
+// Steps 3-4 plus the tables, for an image resize_image returned.
+void patchify_image(const VisionConfig &vc, const util::Image &resized, VisionInput &out, util::Workers &workers = util::media_workers());
 // One temporal patch of a video: two frames already resized to the same H x W (multiples of patch x merge),
 // patchified with the frames as the two temporal slices; the tables as an image of that size. video = true.
-void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out);
+void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out,
+                       util::Workers &workers = util::media_workers());
+// A 64-bit key of the input's grid, kind and patch values (the image store finds a repeated image by it): FNV-1a over
+// each kContentHashChunkBytes of the patches, those digests folded the same way. The chunks are fixed, so the key does
+// not depend on the thread count. Not a defence against crafted collisions.
+inline constexpr size_t kContentHashChunkBytes = size_t{1} << 20;
+[[nodiscard]] uint64_t content_hash(const VisionInput &in, util::Workers &workers = util::media_workers());
 
 // Video sampling and sizing (the Qwen3-VL video loader and video processor):
 // frames: n = int(total / fps x min(target_fps, 30)), clamped to [min_frames, min(max_frames, total)], at

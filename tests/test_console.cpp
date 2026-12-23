@@ -5,6 +5,7 @@
 // this binary again (--stub-engine PORT): a few of the engine's endpoints, no model.
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -40,6 +42,8 @@
 #include "proxy.hpp"
 #include "request_lines.hpp"
 #include "router.hpp"
+#include "secrets.hpp"
+#include "socket_probe.hpp"
 #include "sse.hpp"
 #include "store.hpp"
 #include "upstream.hpp"
@@ -308,6 +312,9 @@ http::Request request(std::string method, std::string path, std::vector<http::He
   return r;
 }
 
+// The request a browser signs in with (POST /api/session), direct: no proxy relayed it.
+http::Request session_post() { return request("POST", "/api/session"); }
+
 template <class F>
 std::optional<ApiError> error_of(F &&f) {
   try {
@@ -376,26 +383,149 @@ void test_access() {
   expect(!error_of([&] { ac.check_session(request("GET", "/api/server", {{.name = "cookie", .value = "a=b; " + session}})); }), "access: the session cookie passes");
 
   for (int i = 0; i < AccessControl::kFreeAttempts; ++i) {
-    const auto e = error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", far); });
+    const auto e = error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", session_post(), far); });
     if (!e || e->http_status() != status::kUnauthorized) expect(false, "access: a wrong token -> 401");
   }
-  const auto blocked = error_of([&] { (void)ac.sign_in(token, far); });
+  const auto blocked = error_of([&] { (void)ac.sign_in(token, session_post(), far); });
   expect(blocked && blocked->http_status() == status::kTooManyRequests && blocked->code() == "too_many_attempts",
          "access: after 5 wrong tokens the next try waits, even with the right one");
-  expect(!error_of([&] { (void)ac.sign_in(token, here); }), "access: the backoff is per address");
+  expect(!error_of([&] { (void)ac.sign_in(token, session_post(), here); }), "access: the backoff is per address");
   std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-  expect(!error_of([&] { (void)ac.sign_in(token, far); }), "access: after the wait the right token signs in");
+  expect(!error_of([&] { (void)ac.sign_in(token, session_post(), far); }), "access: after the wait the right token signs in");
+  const http::Request relayed = request("POST", "/api/session", {{.name = "x-forwarded-for", .value = "192.0.2.7"}});
+  for (int i = 0; i < AccessControl::kFreeAttempts; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", relayed, here); });
+  const auto relayed_waits = error_of([&] { (void)ac.sign_in(token, relayed, here); });
+  expect(relayed_waits && relayed_waits->http_status() == status::kTooManyRequests && !error_of([&] { (void)ac.sign_in(token, session_post(), here); }),
+         "access: wrong tokens a proxy on this machine relayed make its clients wait, not this machine's direct callers");
 
   AccessControl env(local, {.token = "an-environment-token-42", .auth = std::nullopt, .hosts = {}}, store);
   const json::Value described = env.describe(request("GET", "/api/access"));
   expect(string_at(described, "source") == "environment" && bool_at(described, "can_change") == false, "access: XEN_CONSOLE_TOKEN wins over console.json and cannot be changed here");
-  expect(!error_of([&] { (void)env.sign_in("an-environment-token-42", here); }) && error_of([&] { (void)env.sign_in(token, here); }),
+  expect(!error_of([&] { (void)env.sign_in("an-environment-token-42", session_post(), here); }) && error_of([&] { (void)env.sign_in(token, session_post(), here); }),
          "access: the environment's token signs in, the saved one no more");
+}
+
+// Sign-ins the console holds (SessionLimits): with no token required a sign-in keeps nothing; past max_sessions the
+// oldest ends; a session ends max_age after its sign-in; wrong tokens are remembered for failure_memory, for at most
+// max_failing_addresses addresses.
+void test_access_sessions() {
+  const fs::path dir = scratch_dir("sessions");
+  std::string err;
+  const Bind local = *parse_bind("127.0.0.1:8800", err);
+  const Peer here{.address = "127.0.0.1", .loopback = true};
+  const std::string token = "k3Vq9TzL0pXw7HbN2sRf6YdJ1mCe5UaG8iOt4nBy0Q";
+  const auto with_cookie = [](const std::string &set_cookie) { return request("GET", "/api/access", {{.name = "cookie", .value = set_cookie.substr(0, set_cookie.find(';'))}}); };
+  {
+    ConsoleStore store((dir / "open.json").string());
+    AccessControl open(local, {}, store);
+    for (int i = 0; i < 300; ++i) (void)open.sign_in("", session_post(), here);
+    expect(open.held().sessions == 0, "access sessions: with no token required a sign-in keeps nothing (" + std::to_string(open.held().sessions) + " held)");
+  }
+  {
+    ConsoleStore store((dir / "cap.json").string());
+    AccessControl ac(local, {.token = token}, store, {}, {.max_sessions = 4});
+    const std::string first = ac.sign_in(token, session_post(), here);
+    for (int i = 0; i < 9; ++i) (void)ac.sign_in(token, session_post(), here);
+    const std::string last = ac.sign_in(token, session_post(), here);
+    expect(ac.held().sessions == 4 && !ac.signed_in(with_cookie(first)) && ac.signed_in(with_cookie(last)),
+           "access sessions: past max_sessions the oldest sign-in ends (" + std::to_string(ac.held().sessions) + " held)");
+  }
+  {
+    ConsoleStore store((dir / "age.json").string());
+    AccessControl ac(local, {.token = token}, store, {}, {.max_age = std::chrono::seconds(1), .failure_memory = std::chrono::seconds(1)});
+    const std::string cookie = ac.sign_in(token, session_post(), here);
+    const bool fresh = ac.signed_in(with_cookie(cookie));
+    for (int i = 0; i < 3; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", session_post(), here); });
+    const size_t failing = ac.held().failing_addresses;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const bool aged = ac.signed_in(with_cookie(cookie));
+    (void)ac.sign_in(token, session_post(), {.address = "192.0.2.9", .loopback = false});
+    expect(fresh && failing == 1 && !aged && ac.held().sessions == 1 && ac.held().failing_addresses == 0,
+           "access sessions: a session ends max_age after its sign-in; wrong tokens are forgotten after failure_memory");
+  }
+  {
+    ConsoleStore store((dir / "many.json").string());
+    AccessControl ac(local, {.token = token}, store, {}, {.max_failing_addresses = 8});
+    for (int i = 0; i < 40; ++i) (void)error_of([&] { (void)ac.sign_in("wrong-token-wrong-token", session_post(), {.address = "192.0.2." + std::to_string(i), .loopback = false}); });
+    expect(ac.held().failing_addresses == 8, "access sessions: wrong tokens from many addresses keep at most max_failing_addresses (" +
+                                                  std::to_string(ac.held().failing_addresses) + ")");
+  }
 }
 
 std::string read_text_file(const fs::path &p) {
   std::ifstream f(p);
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+// The console's file writers make a temporary of their own for each write: a symlink planted at <file>.tmp is not
+// followed, two writers of one file never share a temporary, none is left behind; private files are 0600.
+void test_file_writes() {
+  const fs::path dir = scratch_dir("writes");
+  write_file(dir / "victim", "keep\n");
+  for (const bool private_file : {false, true}) {
+    const fs::path target = dir / (private_file ? "secret.json" : "plain.env");
+    fs::create_symlink(dir / "victim", fs::path(target.string() + ".tmp"));
+    std::string err;
+    if (private_file) write_private_file(target.string(), "new\n");
+    else (void)write_text_atomic(target.string(), "new\n", &err);
+    expect(read_text_file(dir / "victim") == "keep\n" && !fs::is_symlink(target) && read_text_file(target) == "new\n",
+           std::string("files: a symlink at <file>.tmp is not followed (") + (private_file ? "write_private_file" : "write_text_atomic") + ")");
+  }
+  const fs::perms secret_perms = fs::status(dir / "secret.json").permissions() & fs::perms::all;
+  expect(secret_perms == (fs::perms::owner_read | fs::perms::owner_write), "files: a private file is 0600");
+
+  constexpr int kWrites = 300;
+  constexpr size_t kFileBytes = 4096;
+  const fs::path shared = dir / "shared.env";
+  std::atomic<int> failed{0};
+  const auto writer = [&](char fill) {
+    const std::string text(kFileBytes, fill);
+    for (int i = 0; i < kWrites; ++i) {
+      std::string err;
+      if (!write_text_atomic(shared.string(), text, &err)) ++failed;
+    }
+  };
+  std::thread a(writer, 'a'), b(writer, 'b');
+  a.join();
+  b.join();
+  const std::string last = read_text_file(shared);
+  const bool whole = last.size() == kFileBytes && (last == std::string(kFileBytes, 'a') || last == std::string(kFileBytes, 'b'));
+  const auto leftovers = std::ranges::count_if(fs::directory_iterator(dir), [](const fs::directory_entry &e) {
+    const std::string name = e.path().filename().string();
+    return name.starts_with("shared.env") && name != "shared.env";
+  });
+  expect(failed == 0 && whole && leftovers == 0, "files: two writers of one file: every write lands whole, no temporary left (" +
+                                                     std::to_string(failed.load()) + " failed, " + std::to_string(leftovers) + " left)");
+}
+
+// A reverse proxy on this machine relays every client from loopback. A relayed request is not "this machine": it may
+// not set the first sign-in token. While nobody decided about a token it is refused outright (403 naming the fix);
+// a decided console (a token, or sign-in turned off on purpose) takes it like any other.
+void test_access_relayed() {
+  const fs::path dir = scratch_dir("access-relayed");
+  std::string err;
+  const Bind local = *parse_bind("127.0.0.1:8800", err);
+  const Peer here{.address = "127.0.0.1", .loopback = true};
+  const Peer far{.address = "192.0.2.7", .loopback = false};
+  const http::Request direct = request("PUT", "/api/access");
+  const http::Request relayed = request("PUT", "/api/access", {{.name = "x-forwarded-for", .value = "192.0.2.7"}});
+  expect(AccessControl::from_this_machine(direct, here) && !AccessControl::from_this_machine(relayed, here) && !AccessControl::from_this_machine(direct, far),
+         "access relayed: this machine = a loopback peer whose request no proxy relayed");
+
+  ConsoleStore store((dir / "console.json").string());
+  AccessControl undecided(local, {}, store);
+  const std::optional<ApiError> refused = error_of([&] { undecided.check_relayed(request("GET", "/", {{.name = "via", .value = "1.1 nginx"}})); });
+  expect(refused && refused->http_status() == status::kForbidden && refused->code() == "relayed" && std::string(refused->what()).find("XEN_CONSOLE_TOKEN") != std::string::npos,
+         "access relayed: no token decided, a relayed request gets 403 naming XEN_CONSOLE_TOKEN");
+  expect(!error_of([&] { undecided.check_relayed(direct); }), "access relayed: a direct request from this machine passes");
+  std::optional<std::string> cookie;
+  const std::optional<ApiError> first = error_of([&] { (void)undecided.change(jobj({{"auth", jstr("token")}, {"token", jstr("a-long-enough-token-1")}}), relayed, here, cookie); });
+  expect(first && first->http_status() == status::kForbidden && !undecided.token_required(), "access relayed: a relayed request cannot set the first token");
+
+  AccessControl open(local, {.token = std::nullopt, .auth = "off", .hosts = {}}, store);
+  AccessControl with_token(local, {.token = "an-environment-token-42", .auth = std::nullopt, .hosts = {}}, store);
+  expect(!error_of([&] { open.check_relayed(relayed); }) && !error_of([&] { with_token.check_relayed(relayed); }),
+         "access relayed: a console with sign-in decided (off on purpose, or a token) takes relayed requests");
 }
 
 // console.env (--console-env): the sign-in lines are read from the file, a change on the screen goes back into it with
@@ -416,7 +546,7 @@ void test_access_file() {
   expect(!ac.refusal() && ac.token_required() && string_at(d, "source") == "file" && bool_at(d, "can_change") == true &&
              string_at(d, "token_file").value_or("").ends_with("config/console.env"),
          "access file: the file's token decides, on the network too, and the screen may change it");
-  expect(!error_of([&] { (void)ac.sign_in(first, here); }), "access file: the file's token signs in");
+  expect(!error_of([&] { (void)ac.sign_in(first, session_post(), here); }), "access file: the file's token signs in");
 
   std::optional<std::string> cookie;
   const std::string second = "a-new-token-from-screen-7";
@@ -429,7 +559,7 @@ void test_access_file() {
              text.find(first) == std::string::npos && text.find("# where it listens\nXEN_CONSOLE_ADDR=0.0.0.0:8800\n") == 0 &&
              stat(file.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
          "access file: a new token is written over the old line, the other lines kept, the file 0600");
-  expect(!error_of([&] { (void)ac.sign_in(second, here); }) && error_of([&] { (void)ac.sign_in(first, here); }) &&
+  expect(!error_of([&] { (void)ac.sign_in(second, session_post(), here); }) && error_of([&] { (void)ac.sign_in(first, session_post(), here); }) &&
              SignInLines::read(file.string()).token == second && read_text_file(store.path()).find("sha256") == std::string::npos,
          "access file: the new token signs in, the old one no more, and nothing went to console.json");
   const std::optional<ApiError> quoted = error_of([&] {
@@ -456,6 +586,37 @@ void test_access_file() {
   write_file(dir / "bad-auth.env", "XEN_CONSOLE_AUTH=no\n");
   AccessControl bad(local, {}, store, (dir / "bad-auth.env").string());
   expect(bad.refusal() && bad.refusal()->find("XEN_CONSOLE_AUTH=no") != std::string::npos, "access file: XEN_CONSOLE_AUTH takes only off there too");
+}
+
+// config/console.example.env is what scripts/console.sh's first start copies into config/console.env, writing a new
+// random token into XEN_CONSOLE_TOKEN. Neither the shipped lines nor the made file may start a console that anyone on
+// the network can use without that token.
+void test_shipped_console_env() {
+  const fs::path dir = scratch_dir("shipped-env");
+  const std::string shipped = read_text_file(fs::path(XEN_SOURCE_DIR) / "config/console.example.env");
+  constexpr std::string_view kAddrKey = "XEN_CONSOLE_ADDR=", kTokenKey = "XEN_CONSOLE_TOKEN=";
+  std::string addr, made;
+  bool token_line = false;
+  for (size_t at = 0; at < shipped.size();) {
+    const size_t eol = std::min(shipped.find('\n', at), shipped.size());
+    std::string line = shipped.substr(at, eol - at);
+    if (line.starts_with(kAddrKey)) addr = line.substr(kAddrKey.size());
+    if (line.starts_with(kTokenKey)) line = std::string(kTokenKey) + "a-made-token-0123456789", token_line = true;  // as make_config does
+    made += line + "\n";
+    at = eol + 1;
+  }
+  std::string err;
+  const std::optional<Bind> bind = parse_bind(addr, err);
+  expect(bind && token_line, "shipped console.env: an address the console takes (" + addr + ") and a token line for the first start");
+  if (!bind) return;
+  write_file(dir / "shipped.env", shipped);
+  write_file(dir / "made.env", made);
+  ConsoleStore store((dir / "console.json").string());
+  AccessControl as_shipped(*bind, {}, store, (dir / "shipped.env").string());
+  expect(bind->loopback || as_shipped.refusal().has_value() || as_shipped.token_required(),
+         "shipped console.env: its lines alone never open the console beyond this machine without a token");
+  AccessControl first_start(*bind, {}, store, (dir / "made.env").string());
+  expect(!first_start.refusal() && first_start.token_required(), "shipped console.env: the file the first start makes requires its token");
 }
 
 void test_assets_and_machine() {
@@ -560,6 +721,77 @@ ConsoleOptions options_in(const fs::path &dir) {
   return o;
 }
 
+// What one client may hold of the console, served as xenithium-launch serves it (Console::serve_limits): a body past
+// what its path takes is refused from the head (413), a request the session check refuses is answered before its body
+// is read (401), a request that trickles in gets 408, and an address other than loopback gets at most half of the
+// connections (503 past that).
+void test_request_limits() {
+  ConsoleOptions o = options_in(scratch_dir("limits"));
+  o.environment.token = "k3Vq9TzL0pXw7HbN2sRf6YdJ1mCe5UaG8iOt4nBy0Q";
+  Console c(std::move(o));
+  ServeLimits limits = c.serve_limits();
+  limits.request_receive = std::chrono::seconds(1);
+  limits.max_connections = 4;
+  HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); }, std::move(limits));
+  http.start("0.0.0.0", 0);
+  const int port = http.port();
+  constexpr uint32_t kLoopback = INADDR_LOOPBACK;
+  auto first_answer = [&](const std::string &head) {
+    const int fd = test::connect_ipv4(kLoopback, port);
+    send(fd, head.data(), head.size(), MSG_NOSIGNAL);
+    const std::string got = test::read_within(fd, 2000);
+    close(fd);
+    return got.substr(0, 12);
+  };
+  const std::string post = "Host: 127.0.0.1\r\nX-Xenithium-Console: 1\r\nContent-Type: application/json\r\n";
+  const std::string big_session = first_answer("POST /api/session HTTP/1.1\r\n" + post + "Content-Length: 2000000\r\n\r\n{");
+  expect(big_session == "HTTP/1.1 413", "limits: a 2 MB sign-in body is refused from its head (" + big_session + ")");
+  const std::string keyless_import = first_answer("POST /api/bench/import HTTP/1.1\r\n" + post + "Content-Length: 10000000\r\n\r\n{");
+  expect(keyless_import == "HTTP/1.1 401", "limits: an import without a session is refused before its body is read (" + keyless_import + ")");
+
+  const int slow = test::connect_ipv4(kLoopback, port);
+  const std::string start = "GET /api/catalogue HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+  send(slow, start.data(), start.size(), MSG_NOSIGNAL);
+  std::string slow_answer;
+  for (int i = 0; i < 16 && slow_answer.empty(); ++i) {
+    send(slow, "X-Slow: 1\r\n", 11, MSG_NOSIGNAL);
+    slow_answer = test::read_within(slow, 250);
+  }
+  close(slow);
+  expect(slow_answer.starts_with("HTTP/1.1 408"), "limits: a request head that trickles in gets 408 (" + slow_answer.substr(0, 12) + ")");
+
+  if (const uint32_t outside = test::outside_ipv4()) {
+    const int a = test::connect_ipv4(outside, port), b = test::connect_ipv4(outside, port), third = test::connect_ipv4(outside, port);
+    const std::string refused = test::read_within(third, 2000);
+    expect(refused.starts_with("HTTP/1.1 503"), "limits: one address other than loopback holds at most half the connections (" + refused.substr(0, 12) + ")");
+    close(a), close(b), close(third);
+  }
+  {
+    // Idle kept-alive connections make room: at the cap, the one that has waited longest for a next request ends and
+    // a new connection is served; connections still sending a request are never ended for it (the 503 above).
+    const std::string ask = "GET /api/access HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    std::vector<int> kept;
+    std::string answers;
+    for (size_t i = 0; i < 4; ++i) {
+      kept.push_back(test::connect_ipv4(kLoopback, port));
+      send(kept.back(), ask.data(), ask.size(), MSG_NOSIGNAL);
+      answers += test::read_within(kept.back(), 1000).substr(0, 12) + " ";
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));  // distinct idle times: kept[0] waited longest
+    }
+    const int fresh = test::connect_ipv4(kLoopback, port);
+    send(fresh, ask.data(), ask.size(), MSG_NOSIGNAL);
+    const std::string served = test::read_within(fresh, 2000);
+    char probe = 0;
+    pollfd p{.fd = kept[0], .events = POLLIN, .revents = 0};
+    const bool oldest_ended = ::poll(&p, 1, 2000) == 1 && ::recv(kept[0], &probe, 1, 0) == 0;
+    expect(served.starts_with("HTTP/1.1 ") && !served.starts_with("HTTP/1.1 503") && oldest_ended,
+           "limits: at the cap the longest-idle kept-alive connection ends and a new one is served (" + answers + "then '" + served.substr(0, 12) + "')");
+    for (const int fd : kept) close(fd);
+    close(fresh);
+  }
+  http.stop();
+}
+
 void test_static_and_proxy() {
   StubEngine stub;
   HttpServer engine([&stub](const http::Request &q, const Peer &p, Response &r) { stub.handle(q, p, r); });
@@ -591,7 +823,7 @@ void test_static_and_proxy() {
   expect(catalogue.status == status::kOk && catalogue.json().get_array("settings"), "modules: the settings module answers through the module list");
   expect(fetch(port, "GET", "/api/bands").json().get_array("bands"), "modules: /api/bands answers with no bands until benchmarks exist");
 
-  c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = 1});
+  c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = getpid()});  // the stub engine listens in this process
   const Reply models = fetch(port, "GET", "/engine/v1/models");
   expect(models.status == status::kOk && models.body.find("w-stub") != std::string::npos, "proxy: GET /engine/v1/models is the engine's answer");
   const Reply chat = fetch(port, "POST", "/engine/v1/chat/completions",
@@ -608,6 +840,19 @@ void test_static_and_proxy() {
   expect(chat.body.find("word2") != std::string::npos && chat.body.ends_with("data: [DONE]\n\n") && chat.header("X-Xenithium-Request-Id") == "req-stub-1" &&
              !chat.header("Set-Cookie"),
          "proxy: the streamed reply arrives whole, with the request id and without the engine's cookies");
+  {
+    // A server still loading does not listen yet: whatever holds its port then (here: this process's stub, while the
+    // endpoint names the parent process) gets the call without the admin token.
+    c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = getppid()});
+    const Reply squatted = fetch(port, "POST", "/engine/v1/chat/completions", {{"Authorization", "Bearer browser-token"}}, R"({"stream":true})");
+    const size_t at = squatted.body.find("data: ");
+    json::Value seen;
+    const bool read = at != std::string::npos && json::parse(squatted.body.substr(at + 6, squatted.body.find("\n\n", at) - at - 6), seen);
+    const json::Value *headers = read ? seen.get_object("headers") : nullptr;
+    expect(headers && !string_at(*headers, "authorization") && string_at(*headers, "x-xenithium-client") == "chat@local",
+           "proxy: the admin token goes only to the endpoint's own process listening on its port, not to another holder of the port");
+    c.engine.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = getpid()});
+  }
   const int before = stub.requests;
   expect(fetch(port, "GET", "/engine/xenithium/v1/requests/abc/trace").status == status::kNotFound &&
              fetch(port, "GET", "/engine/xenithium/v1/requests/abc/trace/steps/1").status == status::kNotFound &&
@@ -622,6 +867,42 @@ void test_static_and_proxy() {
   expect(client::chat_from("192.0.2.7", false) == "chat@192.0.2.7" && client::chat_from("127.0.0.1", true) == "chat@local", "proxy: the chat client is named by the browser's address");
   http.stop();
   engine.stop();
+}
+
+// A server started with another admin token, then adopted, answers the console's token with 401. The console then
+// calls it without the token (each one more would count against this machine's address in the server's backoff and
+// make its local clients wait) until another server runs. A streamed call (the event relay, the proxy) reports its
+// 401 the same way as a plain one.
+void test_refused_admin_token() {
+  std::atomic<int> with_token{0}, without_token{0};
+  const auto refusing = [&](const http::Request &q, const Peer &, Response &r) {
+    if (q.header("authorization")) {
+      ++with_token;
+      r.send(status::kUnauthorized, "application/json", R"({"error":{"message":"not this server's admin token"}})");
+    } else {
+      ++without_token;
+      r.send(status::kOk, "application/json", R"({"state":"serving"})");
+    }
+  };
+  HttpServer first(refusing), second(refusing);
+  first.start("127.0.0.1", 0);
+  second.start("127.0.0.1", 0);
+  EngineClient client([] { return std::string(kAdminToken); });
+  client.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = first.port(), .pid = getpid()});  // both listen in this process
+  std::string error;
+  const std::unique_ptr<UpstreamCall> stream =
+      client.open({.method = "GET", .target = "/xenithium/v1/events", .headers = {}, .body = {}}, client::kConsole, error);
+  const bool stream_refused = stream && stream->read_head(std::chrono::seconds(2)) && stream->status() == status::kUnauthorized;
+  int served = 0;
+  for (int i = 0; i < 3; ++i) served += client.get("/xenithium/v1/status").status == status::kOk;
+  expect(stream_refused && served == 3 && with_token == 1 && without_token == 3,
+         "engine client: after a 401 to its admin token the console calls that server without it (" + std::to_string(with_token) + " with, " +
+             std::to_string(without_token) + " without)");
+  client.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = second.port(), .pid = getpid()});
+  (void)client.get("/xenithium/v1/status");
+  expect(with_token == 2, "engine client: another server gets the admin token again (" + std::to_string(with_token) + " calls carried it)");
+  first.stop();
+  second.stop();
 }
 
 void test_relay() {
@@ -856,11 +1137,17 @@ int main(int argc, char **argv) {
 
   test_router();
   test_access();
+  test_access_sessions();
+  test_file_writes();
+  test_access_relayed();
   test_access_file();
+  test_shipped_console_env();
   test_assets_and_machine();
   test_hub_and_history();
   test_request_lines();
   test_static_and_proxy();
+  test_refused_admin_token();
+  test_request_limits();
   test_relay();
   test_lifecycle(self_path);
   test_adopt();

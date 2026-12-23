@@ -22,6 +22,7 @@ inline void check(ze_result_t rc, const char *what) {
 }
 
 struct DeviceInfo {
+  size_t index = 0;  // its place in the loader's device list: the "card N" of the load log and of a per-card XEN_EMU_CARD
   std::string name;
   uint32_t vendor_id = 0;
   uint32_t device_id = 0;

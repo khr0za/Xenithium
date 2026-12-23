@@ -19,7 +19,7 @@
 
 namespace xenithium::settings {
 
-enum class Kind : uint8_t { integer, real, toggle, choice, path, text, int_list };
+enum class Kind : uint8_t { integer, real, toggle, choice, path, text, int_list, choice_list };
 
 // Display order of the front ends.
 enum class Group : uint8_t { model_network, capacity, speculative, prompt, numerics, trained_select, sampling, queue, runtime, diagnostics, adapters };
@@ -107,13 +107,13 @@ struct RefusedValue {
 struct Bounds {
   double lo = -kUnbounded, hi = kUnbounded;  // integer / real / int_list items
   int64_t multiple_of = 0;  // integer: 0 = any
-  std::span<const Choice> choices{};  // choice: the closed list; other kinds: suggestions
+  std::span<const Choice> choices{};  // choice: the closed list; choice_list: its items' closed list; other kinds: suggestions
   std::span<const std::string_view> words{};  // accepted beside the type ("auto", "self")
   std::span<const RefusedValue> refused{};
   bool empty_ok = false;  // empty = unset (the description says what that means); a text without it must not be empty
   bool zero_is_off = false;  // integer: 0 accepted below `lo` (0 | 32..4096)
   bool lo_open = false, hi_open = false;  // the bound itself is outside (top_p in (0, 1])
-  int max_items = 0;  // int_list: the most items (0 = any)
+  int max_items = 0;  // int_list / choice_list: the most items (0 = any)
 };
 
 // The C++ type of the serve::Options field an entry binds (the test checks it against the kind).

@@ -9,7 +9,8 @@
 //   rope      NeoX halves over the first 64 dims, cos | sin from the host table (bf16 values,
 //             fp32 math, one bf16 rounding); text positions: M-RoPE sections collapse to 1-D. A position p
 //             reads table row p + delta: delta = the segment record's word kSegRope (rows.hpp; a YaRN
-//             tier's first row), 0 with a bare position word
+//             tier's first row), 0 with a bare position word. qsa_rows with QsaRowsScratch::rope_rows: row r ropes
+//             with its own row there instead (image input: per-axis (t, h, w) positions, M-RoPE interleaved)
 //   index     [iq_0..3 | ik] = bf16(x . Widx^T)                               dim 128
 //             iq = bf16(rope(bf16(gemma_rmsnorm(iq))))  (q_layernorm), position p
 //             every 4th token (p % 4 == 3) closes block b = p / 4:
@@ -144,6 +145,10 @@ size_t qsa_page_kc_elems();
 // The pair's mailbox of the split by tokens: one slot of kQsaPairWords words per (parity, row, q head of the receiver)
 // (o[256] | max, sum | padding: 128-byte aligned messages), every word its own flag (comm/wire.hpp's protocol).
 inline constexpr int kQsaPairWords = 288;
+// The pair's mailbox slot of (parity, row, q head h of the receiver's hq own heads), in words.
+constexpr size_t qsa_pair_slot(int parity, int rows_max, int row, int hq, int h) {
+  return ((static_cast<size_t>(parity) * rows_max + row) * hq + h) * kQsaPairWords;
+}
 struct QsaPairMail {
   uint32_t *inbox = nullptr;       // this card's (the partner writes it), qsa_pair_words(rows_max, hq) words
   uint32_t *peer_inbox = nullptr;  // the partner's (card ^ 1)
@@ -159,8 +164,8 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 // --qsa-prefill).
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
-//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 8 or 6 q heads per kv head without the split by
-//         tokens (qsa_shape.hpp qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
+//         int8 / int4 V codes on s8 x s8 and u8 x s8 / u8 x s4 DPAS. int8 or int8-v4 KV at 6, 8 or 12 q heads per kv
+//         head without the split by tokens (qsa_shape.hpp qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
 
 struct QsaScratch {
@@ -291,7 +296,8 @@ struct QsaRowsScratch {
   int32_t *sel_n = nullptr;  // [rows_max + 4]
   // per batch (reused):
   uint32_t *score = nullptr;     // [kQsaRowsBatch][qsa_score_words(cap) / 4]
-  // words score holds (0 = unknown: 64-row batches); XEN_QSA_SEL_BATCH=0 keeps 64.
+  // the words score holds (0 = unknown: 64-row batches). The prefill scores and selects as many 64-row batches at once
+  // as fit at the call's stride (score rows are spaced by the call's blocks). Same bits.
   size_t score_words = 0;
   float *part = nullptr;         // >= qsa_part_floats_tiles(s, part_rows, kQsaPfTiles) and qsa_part_floats(s, kQsaRowsBatch)
   // The rows `part` holds (a multiple of kQsaRowsBatch; server --qsa-prefill-rows): the prefill attention's batch at the
@@ -300,7 +306,7 @@ struct QsaRowsScratch {
   // tail. The same bits.
   int part_rows = kQsaRowsBatch;
   // The 8-tile attention's kernel (xmx: one work-group per row ends the row, `part` unused); xmx: q's codes for
-  // part_rows rows ([part_rows][hkv][kQsaPfXmxQcodeBytes]).
+  // part_rows rows ([part_rows][hkv][qsa_pf_xmx_qcode_row_bytes(lgrp)]).
   QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
   uint8_t *xmx_qcodes = nullptr;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
@@ -315,6 +321,11 @@ struct QsaRowsScratch {
   // The owner indexer in two calls per card (needs `between`): select, then rest (qsa_parts.hpp, with the order of the
   // calls over the cards).
   QsaRowsPart call_part = QsaRowsPart::all;
+  // M-RoPE rows (image input): null = every row reads the table at position + kSegRope. Set: bf16 [m][64], row r's
+  // own rope row (cos | sin) for its q, k and index query, composed by the caller from the table's rows at the row's
+  // (t, h, w) positions; a block's compressed key ropes at its first token's row, rope_rows[4b - pos0], so the
+  // pointer is readable from rope_rows[-(pos0 % 4)] (the rows before pos0 that open the call's first block).
+  const qsa_bf16 *rope_rows = nullptr;
   // The split by tokens: as QsaScratch's, for the call's m rows (the attention sends every row's states, then one
   // combine); the mailbox's rows_max >= m.
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]

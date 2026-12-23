@@ -153,6 +153,18 @@ std::optional<server::SettingSource> source_of(st::LayerKind layer) {
   return std::nullopt;
 }
 
+// A ranking the checkout's old folder still holds for an auto XEN_HOT_RANK: copied to the experts folder before the
+// load reads it (state_dir.hpp); a copy that fails leaves the run on the default placement, said with the fix.
+void import_ranking_of(const st::Resolved &r) {
+  if (!r.ranking_import) return;
+  const st::RankingImport &c = *r.ranking_import;
+  if (const std::optional<std::string> error = st::import_ranking(c))
+    std::fprintf(stderr, "server: hot-expert ranking: %s; this run starts from the default placement (copy the file there to keep it)\n",
+                 error->c_str());
+  else
+    std::fprintf(stderr, "server: hot-expert ranking %s: copied from the checkout's old folder (%s)\n", c.to.c_str(), c.from.c_str());
+}
+
 // --settings: the layers resolved into `o` (or printed: --print-command, --explain), each value's layer into `prov`.
 int resolve_settings(const Modes &m, char **argv, serve::Options &o, Provenance &prov) {
   const st::Resolved r = st::resolve({.root = std::filesystem::current_path().string(),
@@ -174,6 +186,7 @@ int resolve_settings(const Modes &m, char **argv, serve::Options &o, Provenance 
     std::fputs(st::explain_text(r, *m.explain).c_str(), stdout);
     return 0;
   }
+  import_ranking_of(r);
   apply_environment(r, argv);
   o = r.options;
   prov.settings_file = m.settings && !m.settings->empty() ? *m.settings : r.model_file;

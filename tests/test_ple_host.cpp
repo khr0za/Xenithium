@@ -5,7 +5,8 @@
 // of those rows, and the dequantised bf16 rows. With the reference dump file present
 // (XENITHIUM_PLE_REF) the host reference of the block is also run against the dump's layer
 // output on real weights.
-// Needs the checkpoint (XENITHIUM_MODEL, default ~/models/qwen38-w4a16); skipped without it.
+// The int4 rows (bake ple --bits 4) are checked on synthetic rows: the bake's bytes -> the server's bf16.
+// The rest needs the checkpoint (XENITHIUM_MODEL, default ~/models/qwen38-w4a16); skipped without it.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/quant/export.hpp"
 
 namespace {
 namespace k = xenithium::kernels;
@@ -178,6 +180,90 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
   }
 }
 
+// The int4 rows: what the bake writes (quant::ple_int4_rows) is what the server reads (kernels::ple_int4_row_dequant).
+void test_int4_rows() {
+  namespace q = xenithium::quant;
+  constexpr int kDim = 128, kG = k::kPleInt4Group;
+  const size_t rb = k::ple_int4_row_bytes(kDim);
+  expect(rb == 72, "int4 rows: 128 values in 72 bytes (64 of codes, 4 fp16 scales)");
+
+  // The server tells the formats apart by dtype and row width alone (the bake writes no other marker).
+  using F = q38::PleTable::Format;
+  expect(q38::ple_row_format(m::DType::u8, 72, kDim) == F::int4_rows && q38::ple_row_format(m::DType::u8, 132, kDim) == F::int8_rows &&
+             q38::ple_row_format(m::DType::f8_e4m3, kDim, kDim) == F::fp8 && q38::ple_row_format(m::DType::bf16, kDim, kDim) == F::bf16 &&
+             !q38::ple_row_format(m::DType::u8, 100, kDim) && !q38::ple_row_format(m::DType::u8, 26, 48),
+         "row formats: U8 72 = int4, U8 132 = int8, F8 / BF16 128; another width (or int4 at a head dim not a multiple of 32) none");
+  expect(q38::ple_row_bytes(F::int4_rows, kDim) == 72 && q38::ple_row_bytes(F::int8_rows, kDim) == 132 && q38::ple_row_bytes(F::bf16, kDim) == 256,
+         "row bytes: int4 72, int8 132, BF16 256 at head dim 128");
+
+  // Layout, by hand: group 0 = -8 .. 7 in steps of 1 (exact at scale 1), group 1 all zero, group 2 = 2 x group 0 with
+  // the sign flipped (the largest value positive: scale -2), group 3 one value.
+  {
+    std::vector<uint16_t> src(kDim), back(kDim);
+    auto val = [](int i) -> float {
+      const int c = i % 16;
+      return i < kG ? static_cast<float>(c - 8) : i < 2 * kG ? 0.f : i < 3 * kG ? -2.f * static_cast<float>(c - 8) : i == 3 * kG + 5 ? 0.5f : 0.f;
+    };
+    for (int i = 0; i < kDim; ++i) src[static_cast<size_t>(i)] = k::bf16_bits(val(i));
+    std::vector<uint8_t> row(rb, 0xff);
+    double e2 = 0, r2 = 0;
+    q::ple_int4_rows(src.data(), 1, kDim, row.data(), &e2, &r2);
+    uint16_t d0, d2;
+    std::memcpy(&d0, row.data() + 64, 2);
+    std::memcpy(&d2, row.data() + 64 + 4, 2);
+    expect(row[0] == 0x10 && row[7] == 0xfe && d0 == 0x3c00 && d2 == 0xc000, "int4 rows: even element in the low nibble, code c = value + 8, fp16 scales 1 and -2");
+    k::ple_int4_row_dequant(row.data(), kDim, back.data());
+    bool same = true;
+    for (int i = 0; i < kDim; ++i) same &= k::bf16_value(back[static_cast<size_t>(i)]) == val(i);
+    expect(same && e2 == 0 && r2 > 0, "int4 rows: values on the grid come back exactly (zero group and negative scale too)");
+  }
+
+  // Random rows of many sizes: every group's error stays under one step a value, and the error the bake reports is the
+  // error of what the server reads.
+  {
+    constexpr int kRows = 2000;
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> src(static_cast<size_t>(kRows) * kDim), back(kDim);
+    for (int r = 0; r < kRows; ++r) {
+      const float s = std::ldexp(1.f, static_cast<int>(rng() % 12) - 10);
+      for (int i = 0; i < kDim; ++i) src[static_cast<size_t>(r) * kDim + static_cast<size_t>(i)] = k::bf16_bits(nd(rng) * s);
+    }
+    std::vector<uint8_t> rows(static_cast<size_t>(kRows) * rb);
+    double e2 = 0, r2 = 0, mine = 0;
+    q::ple_int4_rows(src.data(), kRows, kDim, rows.data(), &e2, &r2);
+    int bad = 0;
+    for (int r = 0; r < kRows; ++r) {
+      k::ple_int4_row_dequant(rows.data() + static_cast<size_t>(r) * rb, kDim, back.data());
+      for (int g = 0; g < kDim / kG; ++g) {
+        double ge = 0, amax = 0;
+        for (int i = g * kG; i < (g + 1) * kG; ++i) {
+          const double x = k::bf16_value(src[static_cast<size_t>(r) * kDim + static_cast<size_t>(i)]), y = k::bf16_value(back[static_cast<size_t>(i)]);
+          ge += (x - y) * (x - y);
+          amax = std::max(amax, std::fabs(x));
+        }
+        mine += ge;
+        // clip 1 is among the candidates: half a step a value, one whole step where code 15 (+7) caps it
+        if (ge > 1.02 * kG * (amax / 8) * (amax / 8)) ++bad;
+      }
+    }
+    char b[200];
+    std::snprintf(b, sizeof b, "int4 rows: %d random rows, relative error %.4f, the bake reports %.4f, %d groups past the bound", kRows, std::sqrt(mine / r2),
+                  std::sqrt(e2 / r2), bad);
+    expect(bad == 0 && std::sqrt(mine / r2) < 0.1 && std::fabs(mine - e2) < 0.01 * e2, b);
+  }
+
+  bool threw = false;
+  try {
+    uint16_t v[48] = {};
+    uint8_t o[64];
+    q::ple_int4_rows(v, 1, 48, o, nullptr, nullptr);
+  } catch (const std::exception &) {
+    threw = true;
+  }
+  expect(threw, "int4 rows: a width that is not a multiple of 32 throws");
+}
+
 // The host reference of the block against the reference dump's layer output on real bf16 weights.
 void test_block(const m::Checkpoint &ck, const q38::Config &cfg, const std::string &path) {
   std::ifstream f(path, std::ios::binary);
@@ -270,11 +356,12 @@ void test_block(const m::Checkpoint &ck, const q38::Config &cfg, const std::stri
 
 int main() {
   try {
+    test_int4_rows();
     const char *md = std::getenv("XENITHIUM_MODEL");
     const std::string dir = md ? md : std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/models/qwen38-w4a16";
     if (::access((dir + "/config.json").c_str(), R_OK) != 0) {
-      std::printf("[SKIP] no checkpoint at %s\nOK: 0 failure(s)\n", dir.c_str());
-      return 0;
+      std::printf("[SKIP] no checkpoint at %s\n%s: %d failure(s)\n", dir.c_str(), g_failures ? "FAILED" : "OK", g_failures);
+      return g_failures ? 1 : 0;
     }
     const auto ck = m::Checkpoint::open(dir);
     const auto cfg = q38::Config::parse(m::ModelConfig::load(dir));

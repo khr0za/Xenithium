@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace xenithium::arch::qwen35 {
 
@@ -40,15 +41,16 @@ struct ModelVramInputs {
   size_t drafter_snap_bytes = 0;
 };
 
-// One card's runtime VRAM of a load (the fullest card: card 0 holds a few buffers alone).
+// One card's runtime VRAM of a load (the cards differ: card 0 holds a few buffers alone, and the MLP's buffers follow
+// the card's columns).
 struct ModelVram {
   size_t state_bytes = 0;    // what grows with the slots or the max context (GDN states, the rope table, page tables)
   size_t scratch_bytes = 0;  // the rest: step and prefill-chunk buffers, wires, the head, the MLP, the MTP layer's scratch
   [[nodiscard]] size_t total() const { return state_bytes + scratch_bytes; }
 };
 
-// The runtime VRAM a Model load with these options allocates on `cards` cards, by the functions its constructor sizes
-// its buffers with. Counted: Model's own buffers (step, prefill chunk, rope table, page table, the prefix cache's device
+// The runtime VRAM a Model load with these options allocates on each of `cards` cards ([card]), by the functions its
+// constructor sizes its buffers with. Counted: Model's own buffers (step, prefill chunk, rope table, page table, the prefix cache's device
 // buffers, the MTP records), Head, the sampling candidates, Mlp (its many-row scratch too), the MTP layer's scratch and
 // per-slot rows. With them the kernels' workspaces the load reserves (flint's many-row MoE scratch and affine row sums,
 // the W4A8 prefill's and decode's activation codes). Left out, as other parts of the plan count them or nothing sizes
@@ -58,6 +60,6 @@ struct ModelVram {
 // the kernels allocate on first use, step graphs and the driver's memory. Arch llama / flint come from the config
 // (Config::llama, Config::flint). The options are taken as the load takes them (Model refuses what it cannot build;
 // this does not check).
-[[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs = {});
+[[nodiscard]] std::vector<ModelVram> model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs = {});
 
 }  // namespace xenithium::arch::qwen35

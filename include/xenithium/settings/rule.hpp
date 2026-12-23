@@ -100,6 +100,7 @@ enum class EngineRule : uint8_t {
   prefix_cut,  // warning: the load cuts the prefix cache to the host RAM left
   hot_cut,  // warning: a pinned hot-expert count past what fits is cut by the load
   cards_busy,  // warning: other processes hold VRAM on the setup's cards
+  cards_unlike,  // warning: the setup's cards differ in memory; the larger cards' extra stays unused
 };
 [[nodiscard]] const Rule &engine_rule(EngineRule r);
 // Every EngineRule's rule, in the enum's order (the docs list them).

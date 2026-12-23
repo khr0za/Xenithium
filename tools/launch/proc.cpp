@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -21,7 +22,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string_view>
 
@@ -29,9 +32,43 @@
 
 namespace xenithium::launch {
 
+namespace {
+
+// A child's environment and argument vector, made before fork(): between fork and exec in a program with threads
+// (the console's) only async-signal-safe calls are allowed, and setenv or a vector's growth may take the allocator's
+// lock another thread held at the fork, which then never returns.
+class ChildExec {
+ public:
+  ChildExec(std::vector<std::string> argv, const std::vector<std::pair<std::string, std::string>> &set, std::initializer_list<std::string_view> unset = {})
+      : args_(std::move(argv)) {
+    for (std::string &a : args_) argv_.push_back(a.data());
+    argv_.push_back(nullptr);
+    const auto replaced = [&](std::string_view entry) {
+      const std::string_view key = entry.substr(0, entry.find('='));
+      return std::ranges::find(unset, key) != unset.end() || std::ranges::any_of(set, [&](const auto &kv) { return kv.first == key; });
+    };
+    for (char **e = environ; *e; ++e)
+      if (!replaced(*e)) entries_.emplace_back(*e);
+    for (const auto &[k, v] : set) entries_.push_back(k + "=" + v);
+    for (std::string &s : entries_) envp_.push_back(s.data());
+    envp_.push_back(nullptr);
+  }
+  [[nodiscard]] char *const *argv() const { return argv_.data(); }
+  [[nodiscard]] char *const *envp() const { return envp_.data(); }
+
+ private:
+  std::vector<std::string> args_{};
+  std::vector<char *> argv_{};
+  std::vector<std::string> entries_{};
+  std::vector<char *> envp_{};
+};
+
+}  // namespace
+
 RunResult run_capture(const std::vector<std::string> &argv, const std::vector<std::pair<std::string, std::string>> &env,
                       const std::string &cwd, int timeout_ms) {
   RunResult r;
+  const ChildExec exec(argv, env);
   int po[2], pe[2];
   if (pipe2(po, O_CLOEXEC) != 0) return r;
   if (pipe2(pe, O_CLOEXEC) != 0) {
@@ -50,11 +87,7 @@ RunResult run_capture(const std::vector<std::string> &argv, const std::vector<st
     const int dn = open("/dev/null", O_RDONLY);
     if (dn >= 0) dup2(dn, 0);
     if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(126);
-    for (const auto &[k, v] : env) setenv(k.c_str(), v.c_str(), 1);
-    std::vector<char *> av;
-    for (const auto &a : argv) av.push_back(const_cast<char *>(a.c_str()));
-    av.push_back(nullptr);
-    execvp(av[0], av.data());
+    execvpe(exec.argv()[0], exec.argv(), exec.envp());
     _exit(127);
   }
   close(po[1]);
@@ -100,6 +133,9 @@ pid_t spawn_server(const std::string &root, const std::string &env_file, const s
     err = "cannot open " + log_file + ": " + std::strerror(errno);
     return -1;
   }
+  std::vector<std::pair<std::string, std::string>> set = extra_env;
+  set.emplace_back("SERVE_ENV", env_file);
+  const ChildExec exec({"bash", "scripts/start-server.sh"}, set, {"SERVE_DRY_RUN"});
   const pid_t pid = fork();
   if (pid < 0) {
     err = std::string("fork: ") + std::strerror(errno);
@@ -114,10 +150,7 @@ pid_t spawn_server(const std::string &root, const std::string &env_file, const s
     const int dn = open("/dev/null", O_RDONLY);
     if (dn >= 0) dup2(dn, 0);
     if (chdir(root.c_str()) != 0) _exit(126);
-    setenv("SERVE_ENV", env_file.c_str(), 1);
-    unsetenv("SERVE_DRY_RUN");
-    for (const auto &[k, v] : extra_env) setenv(k.c_str(), v.c_str(), 1);
-    execl("/bin/bash", "bash", "scripts/start-server.sh", static_cast<char *>(nullptr));
+    execve("/bin/bash", exec.argv(), exec.envp());
     _exit(127);
   }
   close(log);
@@ -210,6 +243,50 @@ bool pid_alive(pid_t pid) {
   std::getline(f, s);
   const size_t rp = s.rfind(')');
   return !(rp != std::string::npos && rp + 2 < s.size() && s[rp + 2] == 'Z');
+}
+
+bool owned_by_this_user(pid_t pid) {
+  struct stat st {};
+  return pid > 0 && stat(("/proc/" + std::to_string(pid)).c_str(), &st) == 0 && st.st_uid == geteuid();
+}
+
+namespace {
+
+// The inodes of the TCP sockets listening on `port` in the process's network namespace. A line of /proc/PID/net/tcp
+// (and tcp6): slot, local address:port (hex), remote, state, tx:rx queues, timer, retransmits, uid, timeout, inode.
+std::set<std::string> listening_inodes(pid_t pid, int port) {
+  constexpr std::string_view kListenState = "0A";  // TCP_LISTEN in the kernel's table
+  constexpr int kHex = 16;
+  std::set<std::string> out;
+  for (const char *table : {"tcp", "tcp6"}) {
+    std::ifstream f("/proc/" + std::to_string(pid) + "/net/" + table);
+    std::string line;
+    std::getline(f, line);  // the column names
+    while (std::getline(f, line)) {
+      std::istringstream in(line);
+      std::string slot, local, remote, state, queues, timer, retransmits, uid, timeout, inode;
+      if (!(in >> slot >> local >> remote >> state >> queues >> timer >> retransmits >> uid >> timeout >> inode)) continue;
+      const size_t colon = local.rfind(':');
+      if (state != kListenState || colon == std::string::npos) continue;
+      if (std::strtol(local.c_str() + colon + 1, nullptr, kHex) == port) out.insert(inode);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+bool listens_on(pid_t pid, int port) {
+  if (pid <= 0 || port <= 0) return false;
+  const std::set<std::string> inodes = listening_inodes(pid, port);
+  if (inodes.empty()) return false;
+  std::error_code ec;
+  for (const auto &fd : std::filesystem::directory_iterator("/proc/" + std::to_string(pid) + "/fd", ec)) {
+    const std::string target = std::filesystem::read_symlink(fd.path(), ec).string();  // "socket:[INODE]"
+    if (ec || !target.starts_with("socket:[") || !target.ends_with(']')) continue;
+    if (inodes.contains(target.substr(std::strlen("socket:["), target.size() - std::strlen("socket:[") - 1))) return true;
+  }
+  return false;
 }
 
 double proc_age(pid_t pid) {

@@ -1,6 +1,10 @@
 // Xenithium · the console's client of the running engine: every request it makes carries the admin token (when one is
 // set) and X-Xenithium-Client, so the engine names it. The endpoint is the server
-// ServerControl watches; with none, every call answers unreachable at once.
+// ServerControl watches; with none, every call answers unreachable at once. The token goes only to the endpoint's own
+// process, once it holds the listening socket on the endpoint's port (proc.hpp listens_on): while a launched server
+// loads, its port is free, and a program that takes it then would receive the token with the console's first call.
+// A server that answers the token with 401 (one started with another token, then adopted) is called without it
+// until another server runs.
 #pragma once
 
 #include <chrono>
@@ -63,10 +67,25 @@ class EngineClient {
 
  private:
   [[nodiscard]] EngineReply call(UpstreamRequest req, std::string_view client_name, std::chrono::milliseconds timeout) const;
+  // Whether `e`'s process listens on its port; a yes is kept until the endpoint changes (a listener stays).
+  [[nodiscard]] bool token_may_go_to(const EngineEndpoint &e) const;
+
+  // The server that answered the admin token with 401: it was started with another token (a server started by hand
+  // and then adopted). Sending the token again only adds a wrong token against this machine's address in the server's
+  // backoff, which makes every local client of it wait, so calls to that server go without one until another server
+  // runs. Shared with the calls in flight, which report their answer's status (UpstreamCall::on_head).
+  struct TokenRefusal {
+    std::mutex mu;
+    std::optional<EngineEndpoint> server;  // nullopt: no server refused it
+  };
+  [[nodiscard]] bool token_refused_by(const EngineEndpoint &e) const;
+  static void note_answer(TokenRefusal &refusal, const EngineEndpoint &e, int status);
 
   std::function<std::string()> admin_token_;
+  std::shared_ptr<TokenRefusal> refusal_ = std::make_shared<TokenRefusal>();
   mutable std::mutex mu_;
   std::optional<EngineEndpoint> endpoint_;
+  mutable bool listener_confirmed_ = false;  // under mu_: endpoint_'s process was seen listening on its port
 };
 
 }  // namespace xenithium::launch::web

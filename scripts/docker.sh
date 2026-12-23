@@ -3,10 +3,11 @@
 # `docker compose` for this project (compose.yaml) with the host's ids and folders filled in:
 #   scripts/docker.sh build | up -d server | up -d console | logs -f server | down | run --rm launch | run --rm tools CMD ...
 # Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), XEN_BUILD_REV (the
-# checkout's `git describe`, the version the image reports), and mounts the folders
-# of XEN_MODELS_DIR and XEN_MODEL (from the settings file and the model's settings file) when they lie outside $HOME
-# (compose.yaml mounts $HOME itself). XEN_DOCKER_SOCKET=1 adds compose.docker-socket.yaml (the host's Docker socket for
-# launch and tools, root-equivalent; read its header first) and sets XEN_DOCKER_GID (the socket's group). A variable
+# checkout's `git describe`, the version the image reports), and mounts the folders of XEN_MODELS_DIR, XEN_MODEL and
+# XEN_DRAFTER_MODEL (from the settings file and the model's settings file) that a service's home-folder mount leaves
+# out: outside $HOME, or for the server outside XEN_CHECKPOINTS (read only there). XEN_DOCKER_SOCKET=1 adds
+# compose.docker-socket.yaml (the host's Docker socket for launch and tools, root-equivalent; read its header first)
+# and sets XEN_DOCKER_GID (the socket's group). A variable
 # already set in the shell wins. Settings file: XEN_SETTINGS (a path inside the container, /work/... = this folder) or
 # ./server.env.
 set -euo pipefail
@@ -26,41 +27,50 @@ case ${XEN_DOCKER_SOCKET:-0} in
   *) echo "docker.sh: XEN_DOCKER_SOCKET=$XEN_DOCKER_SOCKET: use 1 (the host's Docker socket for launch and tools) or 0" >&2; exit 1 ;;
 esac
 # folders the containers write to: created here, so Docker does not create them owned by root
-mkdir -p .cache build/launch
+mkdir -p .cache build/launch "${XDG_STATE_HOME:-$HOME/.local/state}/xenithium"
+chmod 700 build/launch  # launch settings, plans and logs: this account's alone (the containers run as it)
 
 settings=server.env
 [[ -n "${XEN_SETTINGS:-}" ]] && settings=${XEN_SETTINGS/#\/work\//}
-# a key's value from env files (later files win), $HOME / ~ expanded
-read_key() {
-  local key=$1; shift
-  env -i HOME="$HOME" bash -c 'k=$1; shift; for f; do [[ -f "$f" ]] && { set -a; source "$f" >/dev/null 2>&1; set +a; }; done
-    v=${!k-}; printf "%s" "${v/#\~/$HOME}"' _ "$key" "$@"
-}
-model_env=$(read_key XEN_MODEL_ENV "$settings")
+# a key's value from settings files (later files win), read and never run
+source scripts/env-file.sh
+model_env=$(env_file_value XEN_MODEL_ENV "$settings")
 files=()
 if [[ -n "$model_env" && "$model_env" != auto ]]; then
   [[ "$model_env" == */* || "$model_env" == *.env ]] || model_env=models/$model_env.env
   if [[ -f "$model_env" ]]; then files+=("$model_env"); else files+=("$(dirname "$model_env")/presets/$(basename "$model_env")"); fi
 fi
 files+=("$settings")
-dirs=()
+# the checkpoint folders a service does not see through its home-folder mount: outside $HOME for console, launch and
+# tools; outside XEN_CHECKPOINTS (default $HOME) for the server, read only
+checkpoints=$(readlink -f "${XEN_CHECKPOINTS:-$HOME}" 2>/dev/null || echo "${XEN_CHECKPOINTS:-$HOME}")
+dirs=() server_dirs=()
 for key in XEN_MODELS_DIR XEN_MODEL XEN_DRAFTER_MODEL; do
-  v=${!key:-$(read_key "$key" "${files[@]}")}
+  v=${!key:-$(env_file_value "$key" "${files[@]}")}
   [[ -z "$v" ]] && continue
   [[ $key == XEN_MODELS_DIR ]] || v=$(dirname "$v")
   v=$(readlink -f "$v" 2>/dev/null || echo "$v")
-  [[ -d "$v" && "$v/" != "$HOME/"* ]] && dirs+=("$v")
+  [[ -d "$v" ]] || continue
+  [[ "$v/" != "$HOME/"* ]] && dirs+=("$v")
+  [[ "$v/" != "${checkpoints%/}/"* ]] && server_dirs+=("$v")
 done
-if ((${#dirs[@]})); then
+# one service's extra mounts: `mounts SERVICE SUFFIX DIR...`
+mounts() {
+  local service=$1 suffix=$2
+  shift 2
+  echo "  $service:"
+  echo "    volumes:"
+  printf '%s\n' "$@" | sort -u | while read -r d; do echo "      - \"$d:$d$suffix\""; done
+}
+if ((${#dirs[@]} + ${#server_dirs[@]})); then
   over=.cache/compose.mounts.yaml
   {
-    echo "# written by scripts/docker.sh: checkpoint folders outside \$HOME"
+    echo "# written by scripts/docker.sh: checkpoint folders the home-folder mounts leave out"
     echo "services:"
-    for s in server console launch tools; do
-      echo "  $s:"
-      echo "    volumes:"
-      printf '%s\n' "${dirs[@]}" | sort -u | while read -r d; do echo "      - \"$d:$d\""; done
-    done
+    ((${#server_dirs[@]})) && mounts server :ro "${server_dirs[@]}"
+    if ((${#dirs[@]})); then
+      for s in console launch tools; do mounts "$s" "" "${dirs[@]}"; done
+    fi
   } > "$over"
   compose+=(-f "$over")
 fi

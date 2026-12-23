@@ -18,6 +18,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/settings/profile.hpp"
+#include "xenithium/util/card_spans.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace xenithium::model {
@@ -63,6 +64,9 @@ struct DeployParams {
   bool drafter = false;  // an MTP drafter layer is loaded (adds its KV and weights)
   int64_t kv_tokens = 0;  // KV tokens held in all (a shared pool); 0 = context x seqs
   double unique_experts = 0;  // routed experts touched per layer per step; 0 = independent-routing estimate
+  // The part of every routed expert the card that reads the most holds (its span of the expert's columns over all of
+  // them): the decode floor's expert bytes are that card's. 0 = 1 / cards, the equal split.
+  double expert_share = 0;
   double bandwidth_gbs = util::plan_card().floor_gbs;  // VRAM read floor (GB/s, 1e9); util/cards.hpp
   // Per card. Sysman's free device memory on an idle card of the host (util:plan_card: the emulated card, else the
   // first Battlemage card in sysfs, else the B70: 31.85 GiB free of 31.89); zeDeviceGetMemoryProperties reports 30.30,
@@ -148,6 +152,12 @@ struct DenseSpec {
   // taken, in order, as one matrix of their total count, split over the cards in contiguous 1/cards (the total must
   // divide by the cards). Empty = every row.
   std::vector<std::pair<int64_t, int64_t>> row_ranges;
+  // Each card's span of the dimension the split divides, in place of its contiguous 1/cards: under Split::rows the
+  // rows of this tensor and the same rows of every appended tensor (which must have as many rows); under Split::cols
+  // the k columns. One span per card that together tile the dimension, in whole 16-row tiles or, for an int4 matrix's
+  // k, whole 128-k groups (util::card_spans_tile). No table (cards 0) = the equal parts. A row split by spans takes
+  // no sections, row_ranges, append_heads or peer rows.
+  util::CardSpans spans{};
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
   // i8 under a cols split: each row's scale and codes come from the whole source row, and the card keeps its columns of

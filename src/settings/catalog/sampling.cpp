@@ -65,7 +65,8 @@ constexpr Setting kEntries[] = {
          "`empty`  the model's (1: off)\n"
          "`1.05`  mild\n"
          "\n"
-         "Takes: - a little decode speed, as the presence penalty."},
+         "Takes: - decode speed: penalised requests leave the cards' token pick and sample from the whole vocabulary on the CPU, and with "
+         "a drafter fewer drafted tokens are accepted."},
     {.key = "XEN_THINKING", .flag = "--thinking", .label = "Thinking", .group = Group::sampling, .kind = Kind::choice,
      .bounds = {.choices = kThinkingChoices}, .bind = bind<&serve::Options::thinking>(), .value_hint = "auto|on|off", .stub_reads = true,
      .brief = "Whether chat requests that send neither `enable_thinking` (in `chat_template_kwargs`) nor `reasoning_effort` reason before "

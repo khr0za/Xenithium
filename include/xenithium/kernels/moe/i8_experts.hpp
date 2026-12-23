@@ -6,13 +6,13 @@
 // Checkpoint: gate / up weight I8 [inter][hidden], down I8 [hidden][inter], each with weight_scale F32 [out];
 // value = code x scale[output row]; scale = max|row| / 127, code = round-to-nearest-even(w / scale) in [-127, 127].
 //
-// Card c of `cards` holds its inter_c = inter / cards intermediate columns of every expert (gate / up rows
-// [c inter_c, (c + 1) inter_c), down's k range the same); hidden and inter_c are multiples of 128. One card's blob has
+// A card holds its span of every expert's intermediate columns (gate / up rows [span.start, span.end()), down's k range
+// the same; inter_c = span.len); hidden and the span's start and length are multiples of 128. One card's blob has
 // the FP8 blob's sections (fp8_experts.hpp) with the same code order, so the W8A16 kernels are the FP8 kernels with
 // another widening and scale rule:
-//   gate|up codes   int8 [hidden / 128][2 inter_c / 16][2048]: tile t < inter_c / 16 holds gate columns c inter_c + 16 t ..,
+//   gate|up codes   int8 [hidden / 128][2 inter_c / 16][2048]: tile t < inter_c / 16 holds gate columns span.start + 16 t ..,
 //                   tile inter_c / 16 + t the same up columns
-//   down codes      int8 [inter_c / 128][hidden / 16][2048]: k group g = intermediate rows c inter_c + 128 g ..
+//   down codes      int8 [inter_c / 128][hidden / 16][2048]: k group g = intermediate rows span.start + 128 g ..
 //   gate|up scales  f32 [2 inter_c]: this card's gate rows, then its up rows
 //   down scales     f32 [hidden]: every output row (each card multiplies its k part by it)
 // A (128-k group, 16-column tile) block is 8 bf16 DPAS calls of 16 k x 16 columns; element (kin, lane) of call j sits at
@@ -38,8 +38,8 @@ inline constexpr int kI8Parts = 8;
 inline constexpr int kI8XGroup = 128, kI8HGroup = 64;
 
 using I8ExpertLayout = Fp8ExpertLayout;  // the same sections; the scale sections are per output row
-// Throws unless hidden and inter / cards are multiples of 128.
-I8ExpertLayout i8_expert_layout(int hidden, int inter, int cards);
+// Throws unless hidden is a multiple of 128 and the span is legal in 128-column pieces (moe_span_fault).
+I8ExpertLayout i8_expert_layout(int hidden, int inter, util::CardSpan span);
 
 // One expert's checkpoint tensors (row-major, as stored).
 struct I8ExpertSrc {
@@ -53,15 +53,15 @@ struct I8ExpertSrc {
 // An all-zero row gets scale 0 and zero codes. Returns the sum of squared errors; *ref2 (optional) the sum of squares.
 double i8_quantize_rows(const float *w, int rows, int cols, int8_t *codes, float *scales, double *ref2 = nullptr);
 
-// Card `card`'s blob of one expert into out (lay.stride bytes; the padding zeroed).
-void i8_pack_expert(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, uint8_t *out);
+// The blob of one expert on the card whose layout `lay` is, into out (lay.stride bytes; the padding zeroed).
+void i8_pack_expert(const I8ExpertLayout &lay, const I8ExpertSrc &src, uint8_t *out);
 
 // The dequantised expert for the host reference (MoeRefExpert's orientation): gate, up [hidden][inter] (k-major), down
 // [inter][hidden]; each value code x scale in float.
 void i8_dequant_expert(int hidden, int inter, const I8ExpertSrc &src, std::vector<float> &gate, std::vector<float> &up, std::vector<float> &down);
 
 // ---- the host references with the int8 kernels' rounding points (moe_i8.hpp) --------------------------------------
-// One expert on card `card` of lay.cards, from the checkpoint tensors. A row's values depend on no other row and on no
+// One expert on the card whose layout `lay` is, from the checkpoint tensors. A row's values depend on no other row and on no
 // launch shape: that is the kernels' contract (a token keeps its bits whatever shares its step or its prompt call).
 //
 // W8A16 (bf16 activations, the codes widened to bf16 exactly):
@@ -75,14 +75,14 @@ struct I8GateUpRef {
   bool order_free = true;
 };
 // x: [rows][hidden] (bf16 values).
-[[nodiscard]] I8GateUpRef i8_gate_up_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *x, int rows);
+[[nodiscard]] I8GateUpRef i8_gate_up_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, const float *x, int rows);
 
 struct I8DownRef {
   std::vector<float> y;  // [rows][hidden]: this card's k part of y (fp32; a bf16 value when round_y)
   bool order_free = true;
 };
 // h: [rows][inter_c] (bf16 values, this card's k range). round_y: y rounded to bf16 (MoeShape::down_bf16, moe_rows).
-[[nodiscard]] I8DownRef i8_down_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *h, int rows, bool round_y);
+[[nodiscard]] I8DownRef i8_down_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, const float *h, int rows, bool round_y);
 
 // W8A8 (int8 activations, moe_rows only): every sum of products is an int32 (exact), so these are the device's bits
 // (but for sigmoid, as above).
@@ -92,7 +92,7 @@ struct I8DownRef {
 //   down       the same over h's groups; y rounded to bf16.
 // The activation quantiser on the host: `rows` rows of `cols` values, one scale per `group` values.
 void i8_quantize_act(const float *v, int rows, int cols, int group, int8_t *q, float *scales);
-[[nodiscard]] I8GateUpRef i8_gate_up_a8_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *x, int rows);
-[[nodiscard]] I8DownRef i8_down_a8_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *h, int rows);
+[[nodiscard]] I8GateUpRef i8_gate_up_a8_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, const float *x, int rows);
+[[nodiscard]] I8DownRef i8_down_a8_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, const float *h, int rows);
 
 }  // namespace xenithium::kernels

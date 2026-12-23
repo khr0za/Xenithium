@@ -123,10 +123,10 @@ std::string ssl_error(const Api &a, const char *what) {
   return s;
 }
 
-// Waits for the socket; false = the deadline passed.
+// Waits for the socket; false = the deadline passed (rounded up to the millisecond, so it has).
 bool wait_fd(int fd, short ev, Deadline deadline) {
   for (;;) {
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
     if (left <= 0) return false;
     pollfd p{fd, ev, 0};
     const int r = ::poll(&p, 1, static_cast<int>(std::min<long long>(left, INT_MAX)));

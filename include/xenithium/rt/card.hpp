@@ -32,7 +32,7 @@
 
 namespace xenithium::rt {
 
-// The card `info` is, with XEN_EMU_CARD applied (util:card_view; throws on a bad or too large XEN_EMU_CARD).
+// The card `info` is, with its key of XEN_EMU_CARD applied (util:card_view; throws on a bad or too large key).
 util::CardView card_view(const l0::DeviceInfo &info);
 
 // Bytes of device memory the emulation hides on this device (0 without emulation; never throws).
@@ -41,9 +41,14 @@ uint64_t emulated_vram_cut(const l0::DeviceInfo &info);
 // Prints card_view(info).describe to stderr the first time a process opens that device.
 void log_card(size_t index, const l0::DeviceInfo &info);
 
-// The launch profile of the cards `infos` (one fabric) under XEN_LAUNCH_PROFILE, one per card; prints the "profile:"
-// line and its warnings the first time a process resolves that text. Throws on a bad XEN_EMU_CARD / XEN_LAUNCH_PROFILE.
-std::vector<LaunchProfile> resolve_launch_profiles(std::span<const l0::DeviceInfo> infos);
+// The profile of the cards `infos` (one fabric) under XEN_LAUNCH_PROFILE and XEN_LAUNCH_FORMS: a launch profile per
+// card and the pair's rows; prints the "profile:" line and its warnings the first time a process resolves that text.
+// Throws on a bad XEN_EMU_CARD / XEN_LAUNCH_PROFILE / XEN_LAUNCH_FORMS.
+FabricProfile resolve_fabric(std::span<const l0::DeviceInfo> infos);
+
+// Prints how a two-card call's rows divide ("profile: ...") the first time a process says that text: called by a model
+// whose calls follow the fabric's rows, when they are not the halves.
+void log_pair_rows(const PairRows &rows);
 
 // Prints a fallback's line once per process and text (a fallback must not apply silently).
 inline void log_fallback_once(const std::string &what) {
@@ -53,7 +58,8 @@ inline void log_fallback_once(const std::string &what) {
   if (said.insert(what).second) std::fprintf(stderr, "profile: warning: %s\n", what.c_str());
 }
 
-// The Xe cores of a device no fabric opened: the device's, or the emulated card's when that is smaller.
+// The Xe cores of a device no fabric opened: the device's, or the emulated card's when that is smaller. Such a device
+// has no card number, so under a per-card XEN_EMU_CARD it takes the smallest emulated card, as a fabric of those cards.
 inline int xe_cores(const sycl::device &d) {
   int hw = 0;
   try {
@@ -69,7 +75,7 @@ inline int xe_cores(const sycl::device &d) {
     hw = util::card_by_key("b70")->xe_cores;
     log_fallback_once("a device reports no Xe cores: launch shapes for the Arc Pro B70's 32");
   }
-  const util::CardSpec *e = util::emulated_card();
+  const util::CardSpec *e = util::smallest_emulated_card();
   return e && e->xe_cores < hw ? e->xe_cores : hw;
 }
 
@@ -87,14 +93,14 @@ inline LaunchProfile device_launch_profile(const sycl::device &d) {
                        .threads_per_xve = threads_per_xve,
                        .timestamp_mhz = phys ? phys->max_mhz : static_cast<int>(d.get_info<sycl::info::device::max_clock_frequency>()),
                        .read_floor_gbs = phys ? phys->floor_gbs : 0};
-  const util::CardSpec *emu = util::emulated_card();
+  const util::CardSpec *emu = util::smallest_emulated_card();
   const util::CardSpec *as = emu && emu->xe_cores == g.xe_cores ? emu : phys;  // xe_cores applied the emulation
   return derive(as ? std::string_view(as->key) : std::string_view("device"), g);
 }
 
-// The launch profiles the fabrics installed, by device. Header-inline: the kernels' static library and the 256-GRF
-// shared library (libxenithium_kernels_xl.so) must read one table, and an inline function's static is one object per
-// process (a weak symbol of default visibility, bound to the first definition).
+// The launch profiles the fabrics installed, by device. Header-inline: the executable and the two shared kernel
+// libraries (libxenithium_kernels.so, the 256-GRF libxenithium_kernels_xl.so) must read one table, and an inline
+// function's static is one object per process (a weak symbol of default visibility, bound to the first definition).
 struct InstalledProfiles {
   std::mutex mu;
   std::vector<std::pair<sycl::device, LaunchProfile>> by_device;

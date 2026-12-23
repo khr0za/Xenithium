@@ -1,6 +1,7 @@
 // Changed by khr0za.
 #include "xenithium/server/http.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 
@@ -58,6 +59,14 @@ void RequestParser::reset() {
   expect_continue_ = false;
   err_status_ = 0;
   err_msg_.clear();
+  body_cap_ = lim_.max_body_bytes;
+}
+
+RequestParser::Status RequestParser::cap_body(size_t max_body_bytes) {
+  body_cap_ = std::min(body_cap_, max_body_bytes);
+  if (phase_ == Phase::body && content_length_ > body_cap_) return fail(413, "request body too large");
+  if (req_.body.size() > body_cap_) return fail(413, "request body too large");  // chunks already in
+  return Status::need_more;
 }
 
 RequestParser::Status RequestParser::fail(int status, const char* msg) {
@@ -137,10 +146,13 @@ RequestParser::Status RequestParser::parse_head(std::string_view head) {
   }
   req_.keep_alive = req_.minor >= 1 ? !conn_close : (conn_keep && !conn_close);
 
+  // RFC 9112 6.1: a proxy in front may frame such a message by its length while this parser frames it by the chunks
+  // (request smuggling), so both framings together are refused.
+  if (chunked && have_cl) return fail(400, "both Content-Length and Transfer-Encoding");
   if (chunked) {
     phase_ = Phase::chunk_size;
   } else {
-    if (cl > lim_.max_body_bytes) return fail(413, "request body too large");
+    if (cl > body_cap_) return fail(413, "request body too large");
     content_length_ = cl;
     phase_ = Phase::body;
   }
@@ -189,7 +201,8 @@ RequestParser::Status RequestParser::feed(std::string_view buf) {
       if (n == 0) {
         phase_ = Phase::trailers;
       } else {
-        if (req_.body.size() + n > lim_.max_body_bytes) return fail(413, "request body too large");
+        // n comes from the client: compare it against the room left, so a size near 2^64 cannot wrap the sum.
+        if (n > body_cap_ - req_.body.size()) return fail(413, "request body too large");
         chunk_left_ = n;
         phase_ = Phase::chunk_data;
       }

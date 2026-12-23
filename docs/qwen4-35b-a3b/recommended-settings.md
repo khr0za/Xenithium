@@ -34,7 +34,7 @@ Anything you put in front of the command overrides the file for that run, for ex
 `XEN_SLOTS=8 XEN_MODEL_ENV=qwen4-35b-a3b scripts/start-server.sh`.
 
 The shipped preset (`models/presets/qwen4-35b-a3b.tp2.env`) is not the measured setup: it uses a 262,144-token context,
-a 655,360-token KV pool and a 3 GiB reserve. The block below replaces it, so it lists every setting the measured
+the auto-sized KV pool and the default 0.25 GiB reserve. The block below replaces it, so it lists every setting the measured
 run used, not only the ones that differ.
 
 ## The fastest two-card setup

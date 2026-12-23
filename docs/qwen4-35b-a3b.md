@@ -22,7 +22,8 @@ What the engine adds for it:
   [128, 128], e4m3), the per-expert FP8 tensors (`weight` + F32 `weight_scale_inv` per 128 x 128 block) and the
   `mtp.*` layer in the validator.
 - **FP8 routed experts** (`kernels/moe/moe_fp8.hpp`): the e4m3 codes widened in the DPAS tile with their block scales
-  (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). The trunk
+  (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). A prompt's
+  experts run a work-group per block of up to 32 rows of one expert, each tile widened once per block. The trunk
   and the MTP layer's experts load from the same FP8 checkpoint. FP8 experts run without W4A8, without the rotated
   basis, without the CPU expert path and in steps of at most 64 rows (33-64 rows: on two cards, with `--step-rows 64`):
   the server refuses `--prefill-moe w4a8` / `w4a16-fast`, `--decode-moe w4a8` and wider steps with them, naming the
@@ -130,6 +131,14 @@ On one card every expert fits in VRAM (15.5 GiB of int4 blobs); the one-card pre
 RAM (`XEN_HOT` sets the count by hand). Until the pool fills they are lent back into its free pages. Once the pool is
 full a cold expert is read over PCIe in place: decode then pays about 0.12 ms per cold expert a step needs.
 
+The published FP8 checkpoint has its own presets: `models/presets/qwen4-35b-a3b-fp8.env` (the checkpoint at
+`~/models/Qwen4-35B-A3B-FP8`) and `qwen4-35b-a3b-fp8.tp2.env` (two cards, every expert in VRAM). They take the two-card
+int4 preset's prompt settings that FP8 experts accept: 8-bit K with rotated 4-bit V (`XEN_KV=int8-v4`), a long prompt's
+rows split between the cards (`XEN_PREFILL_OWNER_ROWS=1`) and its attention on integer XMX (the default), 256 rows per
+launch (`XEN_QSA_PREFILL_ROWS=256`). The experts stay W8A16 (`XEN_PREFILL_MOE=auto`); the int4 forms
+are refused. For the checkpoint's numbers at their highest precision set `XEN_KV=bf16`, `XEN_QSA_PREFILL=simd` and
+`XEN_PREFILL_DENSE=w8a16`.
+
 ```
 ./build/blueshift-server --model ~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound --tp 2 --mtp self --kv int8-v4 ...
 ./build/blueshift-server --model ~/models/qwen4-35b-a3b-fp8 --tp 2 --mtp self ...      # FP8 as published
@@ -149,6 +158,73 @@ The GDN state adds about 32 MB per slot per card.
 The n-gram table is read in place, 16 random rows per token. On a drive that is slow at random reads, keep a copy of
 the safetensors files that hold it (`model-00001` .. `model-00011-of-00033` in the FP8 checkpoint, 21 GB) on an SSD
 and pass that folder as `--ple-dir`.
+
+`blueshift-bake ple --bits 4` writes the table as int4 rows instead of int8 (groups of 32 with an fp16 scale each): 72
+bytes a row instead of 132, 10.7 GiB for the whole table instead of 19.7. `blueshift-bake assemble` takes either kind,
+and the server recognises the format from the files. With `--ple-ram 1` that is also what the table takes in host RAM.
+
+### One card (Arc Pro B65, 32 GB)
+
+All 10,240 experts fit on one 32 GB card next to an int8-v4 KV pool. This launch is what the numbers below were
+measured with. It uses `--ple-ram` (needs the PR that adds it) and `--lm-head int4-rescore` (qwen38 support needs
+the decode PR). The decode k splits are tuning switches from the environment.
+
+```sh
+XEN_PF_ONEDNN=2048 XEN_PF_ONEDNN_SLOTS=160 \
+XEN_MOE_DEC_KS=8,1 XEN_HC_DEC_KS=0,1 XEN_GDN_DEC_KS=8,0 \
+./build/blueshift-server --model ~/models/qwen4-35b-a3b-w4a16 --tp 1 --card 0 --slots 4 \
+  --context 524288 --kv int8-v4 --kv-pool-tokens 786432 --prefill-chunk 8192 \
+  --prefill-moe w4a8 --qsa-prefill xmx --qsa-prefill-rows 4096 \
+  --ple-ram 1 --lm-head int4-rescore \
+  --drafter 1 --drafter-model ~/models/Qwen4-35B-A3B-Dflash2 --drafter-feature attention-input
+```
+
+| Setting | Why |
+|---|---|
+| `--kv-pool-tokens 786432` | With 8K prompt chunks a 1M pool pushes ~1,300 experts to host RAM; at 786K every expert stays on the card. |
+| `--prefill-chunk 8192` | +2 % prefill over 4096 at 32K and 64K. 16384 spills experts and is 3 % slower at 64K. |
+| `XEN_PF_ONEDNN=2048 XEN_PF_ONEDNN_SLOTS=160` | Prompt GEMMs 2,048+ columns wide on oneDNN. Keep at least 160 repack slots: 64 thrash and halve 2K prefill. |
+| `--ple-ram 1` | The int8 n-gram table (~20 GiB) in host RAM: no drive reads while serving. |
+| `--lm-head int4-rescore` | An int4 copy ranks the vocabulary and the top 16 tiles are rescored in int8: the int8 head's picks, LM head 0.81 -> 0.51 ms a step. |
+| `XEN_*_DEC_KS` | Decode k splits for one card: step time -2 to -7 %. |
+| `--gdn-w4 int4` | Only with GDN int4 GPTQ tensors (`blueshift-bake gdn4-calib`); `--prefill-w4 a8` (the default) then runs their prompt reads on W4A8. |
+
+blueshift-bench `run --suite quick` (method v1), Wrapzii's Qwen4-35B-A3B-Abliterated-W4A16-AutoRound (int8 GDN), one
+B65, DFlash 2 drafter. The same launch on upstream dev/rc `2b82972` without `--ple-ram`, `--lm-head` and the
+`XEN_*_DEC_KS` switches, then with
+everything:
+
+| | Decode, benchmark mix | Agentic mix | 4 streams total | Prefill 2K | 8K | 32K |
+|---|---|---|---|---|---|---|
+| dev/rc | 253 | 248 | 409 | 4,510 | 5,326 | 4,755 |
+| + the one-card PRs | 277 | 256 | 446 | 4,686 | 5,642 | 5,546 |
+
+The prompt path's held-out perplexity is the same in both (2.7977).
+
+## Activation steering
+
+`--steering FILE` (`XEN_STEERING`) loads an OpenCAST bundle (`.ocast`, versions as `src/model/ocast.cpp` reads them): a set
+of directions that nudge the residual streams after some layers while a reply is written. The weights stay as they are.
+The format and the method are by Code000: [RadianceOpenCast](https://github.com/Code000-211/RadianceOpenCast) (see NOTICE).
+
+- **What runs.** The last prompt row picks a route (the kind of task). On every generated row the route's experts and the
+  token gates then move the four streams (`hc_steer`, up to three launches per steered layer, inside the recorded step
+  graph). A bundle with a think exit also raises the logit of `</think>` when a thinking block runs in circles.
+- **Per request.** `"steering": false` switches it off, `"steering": "NAME"` picks a profile of the bundle, `true` or
+  nothing lets the request's tools and `reasoning_effort` pick it. The thinking budget comes from the profile when the
+  request names one or brings tools, else from a `reasoning_effort` other than `medium`, else from the route (a short
+  question gets less than a proof), each where the bundle sets one. A server without a bundle answers 400 to a request
+  that asks for steering.
+- **Speculation.** Draft rows are steered along their own branch of the tree, and the gates' state moves on only with the
+  rows that were accepted. The drafter itself is not steered, so it may guess less well.
+- **Limits.** One card only. Prompts are read unsteered, and so are the tokens of a preempted reply when it resumes.
+  Not supported from the reference plugin: several streams with a vote, temperature scaling, entropy back-off.
+- **Fit.** The loader checks the bundle's layers and sizes against the checkpoint, not whether its directions suit it. A
+  bundle made for one fine-tune may not help another: measure it.
+- **Cost.** The directions sit on the card in fp16, about half the file: the public v6.2 bundle (17.2 MB) takes 9.5 MiB.
+  On one B70 with that bundle, a decode step took up to 4 % longer with steering on (median 10.9 ms without a bundle,
+  11.0-11.3 ms in windows with steered replies); a request with `"steering": false` writes the same replies as a server
+  without a bundle.
 
 ## Gates
 

@@ -12,11 +12,13 @@
 // arithmetic from the B70's (same overhead; the B60 has 8 GiB less, the B50 16).
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <stdexcept>
+#include <utility>
 
 #include "xenithium/util/env.hpp"
 
@@ -44,6 +46,10 @@ inline constexpr CardSpec kCards[] = {
     {"b60", "Arc Pro B60", "BMG-G21", 0xe211, 20, 24, 192, 456, 453, 2400, 23.85, 22.30, false},
     {"b50", "Arc Pro B50", "BMG-G21", 0xe212, 16, 16, 128, 224, 222.5, 2600, 15.85, 14.30, false},
 };
+
+// A card's compute weight: its Xe cores times its clock, what the rate of a compute-bound launch follows. Work that
+// runs whole on one card of a setup (a call's rows by owner) is shared out by it (util/card_spans.hpp).
+constexpr uint32_t compute_weight(const CardSpec &c) { return static_cast<uint32_t>(c.xe_cores) * static_cast<uint32_t>(c.max_mhz); }
 
 constexpr const CardSpec *card_by_key(std::string_view key) {
   for (const auto &c : kCards)
@@ -94,35 +100,70 @@ inline int nominal_vram_gb(const CardSpec *spec, uint64_t vram_bytes) {
   return static_cast<int>(std::lround(static_cast<double>(vram_bytes) / 1073741824.0 * 32 / 30.30));
 }
 
-// XEN_EMU_CARD: the card this process pretends to run on (launch shapes for its cores, its VRAM; docs/server-env.md).
-// Unset, empty or "off" = none. An unknown value returns nullptr here (kernels must not throw); the server's option check
-// and rt's Fabric refuse it (emu_card_valid).
+// XEN_EMU_CARD: the card each card of this process pretends to be (launch shapes for its cores, its VRAM;
+// docs/server-env.md). One key runs every card as that card ("b60"); a comma-separated list gives one key per card in
+// the server's card order ("off,b60": card 0 as it is, card 1 as a B60, a pair of unlike cards), and a card past the
+// list's end runs as it is. Unset, empty or "off" = none. The readers here never throw (kernels read them): an unknown
+// key counts as no card; the server's option check (the settings catalog) and rt's Fabric (card_view) refuse it.
 inline std::string_view emu_card_value() { return env_text("XEN_EMU_CARD").value_or(""); }
-inline bool emu_card_off(std::string_view v) { return v.empty() || v == "off" || v == "0" || v == "none"; }
-inline bool emu_card_valid(std::string_view v) { return emu_card_off(v) || card_by_key(v) != nullptr; }
-inline const CardSpec *emulated_card() {
-  const std::string_view v = emu_card_value();
-  return emu_card_off(v) ? nullptr : card_by_key(v);
+// One key that leaves its card as it is.
+constexpr bool emu_key_off(std::string_view key) { return key.empty() || key == "off" || key == "0" || key == "none"; }
+// The keys a value holds: 1 = one key for every card.
+constexpr size_t emu_card_entries(std::string_view value) { return static_cast<size_t>(std::ranges::count(value, ',')) + 1; }
+// The key card `card` (the server's card number) runs under.
+constexpr std::string_view emu_card_key(std::string_view value, size_t card) {
+  if (emu_card_entries(value) == 1) return value;
+  for (size_t entry = 0;; ++entry) {
+    const size_t end = std::min(value.find(','), value.size());
+    if (entry == card) return value.substr(0, end);
+    if (end == value.size()) return "off";
+    value.remove_prefix(end + 1);
+  }
 }
+// No card is emulated.
+constexpr bool emu_card_off(std::string_view value) {
+  for (size_t entry = 0; entry < emu_card_entries(value); ++entry)
+    if (!emu_key_off(emu_card_key(value, entry))) return false;
+  return true;
+}
+// Every key is off or a card of the table.
+constexpr bool emu_card_valid(std::string_view value) {
+  for (size_t entry = 0; entry < emu_card_entries(value); ++entry)
+    if (const std::string_view key = emu_card_key(value, entry); !emu_key_off(key) && !card_by_key(key)) return false;
+  return true;
+}
+// The smallest card a value emulates (fewest Xe cores, then least memory), nullptr = none. What a reader without a
+// card number takes (a device no fabric opened, a plan's one figure for the setup): a fabric of unlike cards runs its
+// smallest card's launch profile and sizes every card as its tightest.
+constexpr const CardSpec *smallest_emulated_card(std::string_view value) {
+  const CardSpec *least = nullptr;
+  for (size_t entry = 0; entry < emu_card_entries(value); ++entry) {
+    const CardSpec *card = card_by_key(emu_card_key(value, entry));  // nullptr: off, or an unknown key
+    if (card && (!least || std::pair(card->xe_cores, card->vram_gb) < std::pair(least->xe_cores, least->vram_gb))) least = card;
+  }
+  return least;
+}
+inline const CardSpec *smallest_emulated_card() { return smallest_emulated_card(emu_card_value()); }
 
-// What a device is and what it runs as. card_view throws std:runtime_error for an unknown XEN_EMU_CARD value or an
-// emulated card larger than the device in cores, memory or bandwidth (an emulation can only take away).
+// What a device is and what it runs as under `emu_key`, its key of an XEN_EMU_CARD value (emu_card_key). card_view
+// throws std:runtime_error for an unknown key or an emulated card larger than the device in cores, memory or bandwidth
+// (an emulation can only take away).
 struct CardView {
   const CardSpec *phys = nullptr;  // the identified card (nullptr = not in kCards)
   const char *how = "unknown";  // how it was identified (identify_card)
-  const CardSpec *emu = nullptr;  // the emulated card (XEN_EMU_CARD), nullptr = none (also when it is the card itself)
+  const CardSpec *emu = nullptr;  // the emulated card (emu_key), nullptr = none (also when it is the card itself)
   int phys_cores = 0, cores = 0;  // Xe cores: the device's, the effective
   uint64_t phys_vram = 0, vram = 0;  // memory module bytes: the device's, the effective
   uint64_t vram_cut = 0;  // bytes the emulation hides from every budget: the nominal GB difference (B60 on a B70: 8 GiB)
   double bw_gbs = 0;  // effective peak memory bandwidth (spec), 0 = unknown card
   std::string describe() const;  // the "card N..." log line's text
 };
-CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes);
-// The same for an XEN_EMU_CARD value given by the caller (the launcher reads it from its settings, not the environment).
 CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes, std::string_view emu_key);
 
-// The card a host-only plan should budget for without opening a device: the emulated card, else the first Battlemage
-// card in sysfs (/sys/class/drm/card*/device/device), else the B70 (the default).
+// The card of this machine a host-only reader takes without opening a device: the smallest Battlemage card in sysfs
+// (/sys/class/drm/card*/device/device), else the B70 (the default).
+const CardSpec &sysfs_card();
+// The one card a host-only plan budgets a setup for: the smallest emulated card, else sysfs_card.
 const CardSpec &plan_card();
 
 }  // namespace xenithium:util

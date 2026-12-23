@@ -1,21 +1,27 @@
 // Changed by khr0za.
 // Xenithium · gate moe-cpu-host: the decode MoE's CPU path for cold experts (kernels/moe/moe_cpu.hpp).
-// Written for this engine. Host only, on random experts of qwen38's per-card TP half-blob layout (hidden 2560, inter 640,
-// two cards): the three ISAs agree bit for bit (h and y, cards 0 / 1, 1 / 2 / 8 rows); the result is within 1e-4 (rel L2)
-// of a double reference with the same rounding points; the pool (mailbox request -> done) gives exactly the direct calls'
-// y for several experts and rows, run after run; the ISA detection names what the CPU has.
+// Written for this engine. Host only, on random experts of qwen38's per-card TP blob layout (hidden 2560, inter 640):
+// the three ISAs agree bit for bit (h and y, 1 / 2 / 8 rows) and the result is within 1e-4 (rel L2) of a double
+// reference with the same rounding points, on the two cards' equal halves and on uneven spans of the expert columns
+// (384 : 256, and 448 : 192, whose second card starts inside a 128-k scale group); the pool (mailbox request -> done)
+// gives exactly the direct calls' y for several experts and rows, run after run; the ISA detection names what the CPU
+// has.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/tp_blob.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the pool's rows per expert
 
 namespace k = xenithium::kernels;
+using xenithium::util::CardSpan;
 
 namespace {
 
@@ -31,7 +37,8 @@ int g_checks = 0, g_failures = 0;
     }                                                   \
   } while (0)
 
-constexpr int H = 2560, I = 640, C = 2, Ic = I / C;
+constexpr int H = 2560, I = 640;
+constexpr CardSpan kHalf0{.start = 0, .len = I / 2}, kHalf1{.start = I / 2, .len = I / 2};
 
 uint16_t f2bf(float f) {
   uint32_t u;
@@ -53,16 +60,14 @@ uint16_t f2h(float f) {  // positive normal range only (the scales)
 }
 float h2f(uint16_t h) { return std::ldexp(1.f + static_cast<float>(h & 0x3ff) / 1024.f, ((h >> 10) & 0x1f) - 15); }
 
-k::MoeCpuShape shape_for(int card) {  // kernels:moe_tp_layout(2560, 640, 2)
+k::MoeCpuShape shape_for(CardSpan span) {  // the blob of kernels::moe_tp_layout(2560, 640, span)
+  const k::MoeBlobLayout lay = k::moe_tp_layout(H, I, span, nullptr);
   k::MoeCpuShape s;
-  s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C, s.gu_ks = 8, s.dn_ks = 2;
-  s.gu_codes = 0;
-  s.dn_codes = static_cast<size_t>(H) * 2 * Ic / 2;
-  s.gu_scales = s.dn_codes + static_cast<size_t>(Ic) * H / 2;
-  s.dn_scales = s.gu_scales + static_cast<size_t>(H / 128) * 2 * Ic * 2;
+  s.hidden = H, s.span = span, s.gu_ks = 8, s.dn_ks = 2;
+  s.gu_codes = lay.gu_codes, s.dn_codes = lay.dn_codes, s.gu_scales = lay.gu_scales, s.dn_scales = lay.dn_scales;
   return s;
 }
-size_t blob_bytes(const k::MoeCpuShape &s) { return (s.dn_scales + 3ull * H * 2 + 1023) / 1024 * 1024; }
+size_t blob_bytes(const k::MoeCpuShape &s) { return k::moe_tp_stride(H, I, s.span); }
 
 void fill_blob(uint8_t *b, const k::MoeCpuShape &s, std::mt19937 &rng) {
   std::uniform_int_distribution<int> byte(0, 255);
@@ -74,9 +79,10 @@ void fill_blob(uint8_t *b, const k::MoeCpuShape &s, std::mt19937 &rng) {
   }
 }
 
-// double reference with the same rounding points (g, u, h bf16; y from double)
+// double reference with the same rounding points (g, u, h bf16; y from double). A down scale row is the blob's row of
+// the 128-k group the expert's column falls in: (span.start + local k) / 128, counted from the span's first group.
 std::vector<double> ref_expert(const k::MoeCpuShape &s, const uint8_t *b, const uint16_t *x) {
-  const int tic = Ic / 16, G = H / 128, tiles = H / 16, NH = Ic / 64, hg0 = s.card * NH;
+  const int Ic = s.span.len, tic = Ic / 16, G = H / 128, tiles = H / 16, NH = Ic / 64, group0 = s.span.start / 128;
   auto code = [](const uint8_t *blk, int kk, int n) {
     const uint8_t v = blk[(kk / 2) * 16 + n];
     return static_cast<int>((kk & 1) ? (v >> 4) : (v & 15)) - 8;
@@ -108,10 +114,48 @@ std::vector<double> ref_expert(const k::MoeCpuShape &s, const uint8_t *b, const 
       const uint8_t *blk = b + s.dn_codes + (static_cast<size_t>(g) * tiles + t) * 512;
       double sum = 0;
       for (int kk = 0; kk < 64; ++kk) sum += code(blk, kk, n) * static_cast<double>(h[g * 64 + kk]);
-      y[col] += sum * h2f(dsc[static_cast<size_t>((hg0 + g) / 2 - hg0 / 2) * H + col]);
+      const int scale_row = (s.span.start + g * 64) / 128 - group0;
+      y[col] += sum * h2f(dsc[static_cast<size_t>(scale_row) * H + col]);
     }
   }
   return y;
+}
+
+struct Isas {
+  bool avx512 = false, avx2 = false;
+};
+
+// One blob of the span's layout on 16 rows of x: the ISAs agree bit for bit, and the scalar code is within 1e-4 of the
+// double reference.
+void check_span(const k::MoeCpuShape &s, const uint8_t *blob, const std::vector<uint16_t> &x, Isas has, const std::string &who) {
+  const int Ic = s.span.len;
+  for (const uint32_t mask : {0x1u, 0x5u, 0xffu, 0xff00u, 0xffffu}) {
+    std::vector<uint16_t> h[3];
+    std::vector<float> y[3];
+    const k::MoeCpuIsa isas[3] = {k::MoeCpuIsa::none, k::MoeCpuIsa::avx2, k::MoeCpuIsa::avx512bf16};
+    for (int i = 0; i < 3; ++i) {
+      if ((i == 1 && !has.avx2) || (i == 2 && !has.avx512)) continue;
+      h[i].assign(16 * Ic, 0);
+      y[i].assign(16 * H, 0.f);
+      k::moe_cpu_gate_up(isas[i], s, blob, x.data(), H, mask, 0, Ic / 16, h[i].data());
+      k::moe_cpu_down(isas[i], s, blob, h[i].data(), mask, 0, H / 16, y[i].data(), H);
+    }
+    for (int i = 1; i < 3; ++i)
+      if (!h[i].empty())
+        CHECK(h[i] == h[0] && std::memcmp(y[i].data(), y[0].data(), y[0].size() * 4) == 0, "%s mask %04x: %s == scalar bit for bit", who.c_str(), mask,
+              k::moe_cpu_isa_name(isas[i]));
+    for (int r = 0; r < 16; ++r) {
+      if (!((mask >> r) & 1u)) continue;
+      const auto yr = ref_expert(s, blob, x.data() + static_cast<size_t>(r) * H);
+      double num = 0, den = 0;
+      for (int c = 0; c < H; ++c) {
+        const double d = y[0][static_cast<size_t>(r) * H + c] - yr[c];
+        num += d * d, den += yr[c] * yr[c];
+      }
+      CHECK(std::sqrt(num / den) < 1e-4, "%s row %d: rel L2 vs the double reference %.2e < 1e-4 (an h bf16 flip near a tie: ~1e-6)", who.c_str(), r,
+            std::sqrt(num / den));
+    }
+  }
 }
 
 }  // namespace
@@ -119,7 +163,8 @@ std::vector<double> ref_expert(const k::MoeCpuShape &s, const uint8_t *b, const 
 int main() {
   std::mt19937 rng(170);
   std::normal_distribution<float> nd(0.f, 1.f);
-  const k::MoeCpuShape s0 = shape_for(0);
+  const k::MoeCpuShape s0 = shape_for(kHalf0);
+  const int Ic = s0.span.len;
   const size_t bb = blob_bytes(s0);
   constexpr int NB = 6;
   std::vector<uint8_t *> blobs(NB);
@@ -131,40 +176,14 @@ int main() {
   for (auto &v : x) v = f2bf(nd(rng));
 
   const k::MoeCpuIsa best = k::moe_cpu_detect("auto");
-  const bool has512 = k::moe_cpu_detect("avx512") == k::MoeCpuIsa::avx512bf16, has2 = k::moe_cpu_detect("avx2") == k::MoeCpuIsa::avx2;
-  std::printf("CPU: %s (avx512-bf16 %s, avx2 %s)\n", k::moe_cpu_isa_name(best), has512 ? "yes" : "no", has2 ? "yes" : "no");
-  CHECK(best == (has512 ? k::MoeCpuIsa::avx512bf16 : has2 ? k::MoeCpuIsa::avx2 : k::MoeCpuIsa::none), "auto picks the best ISA");
+  const Isas has{.avx512 = k::moe_cpu_detect("avx512") == k::MoeCpuIsa::avx512bf16, .avx2 = k::moe_cpu_detect("avx2") == k::MoeCpuIsa::avx2};
+  std::printf("CPU: %s (avx512-bf16 %s, avx2 %s)\n", k::moe_cpu_isa_name(best), has.avx512 ? "yes" : "no", has.avx2 ? "yes" : "no");
+  CHECK(best == (has.avx512 ? k::MoeCpuIsa::avx512bf16 : has.avx2 ? k::MoeCpuIsa::avx2 : k::MoeCpuIsa::none), "auto picks the best ISA");
 
-  // 1. the ISAs agree bit for bit; 2. the double reference
-  for (int card = 0; card < 2; ++card) {
-    const k::MoeCpuShape s = shape_for(card);
-    for (const uint32_t mask : {0x1u, 0x5u, 0xffu, 0xff00u, 0xffffu}) {
-      std::vector<uint16_t> h[3];
-      std::vector<float> y[3];
-      const k::MoeCpuIsa isas[3] = {k::MoeCpuIsa::none, k::MoeCpuIsa::avx2, k::MoeCpuIsa::avx512bf16};
-      for (int i = 0; i < 3; ++i) {
-        if ((i == 1 && !has2) || (i == 2 && !has512)) continue;
-        h[i].assign(16 * Ic, 0);
-        y[i].assign(16 * H, 0.f);
-        k::moe_cpu_gate_up(isas[i], s, blobs[1], x.data(), H, mask, 0, Ic / 16, h[i].data());
-        k::moe_cpu_down(isas[i], s, blobs[1], h[i].data(), mask, 0, H / 16, y[i].data(), H);
-      }
-      for (int i = 1; i < 3; ++i)
-        if (!h[i].empty())
-          CHECK(h[i] == h[0] && std::memcmp(y[i].data(), y[0].data(), y[0].size() * 4) == 0, "card %d mask %04x: %s == scalar bit for bit", card, mask,
-                k::moe_cpu_isa_name(isas[i]));
-      for (int r = 0; r < 16; ++r) {
-        if (!((mask >> r) & 1u)) continue;
-        const auto yr = ref_expert(s, blobs[1], x.data() + static_cast<size_t>(r) * H);
-        double num = 0, den = 0;
-        for (int c = 0; c < H; ++c) {
-          const double d = y[0][static_cast<size_t>(r) * H + c] - yr[c];
-          num += d * d, den += yr[c] * yr[c];
-        }
-        CHECK(std::sqrt(num / den) < 1e-4, "card %d row %d: rel L2 vs the double reference %.2e < 1e-4 (an h bf16 flip near a tie: ~1e-6)", card, r, std::sqrt(num / den));
-      }
-    }
-  }
+  // 1. the ISAs agree bit for bit; 2. the double reference: the two cards' equal halves (one blob's bytes read as
+  // either card's: card 1 starts halfway into a 128-k scale group)
+  check_span(shape_for(kHalf0), blobs[1], x, has, "card 0 of the halves");
+  check_span(shape_for(kHalf1), blobs[1], x, has, "card 1 of the halves");
 
   // 3. the pool: a mailbox request gives the direct calls' y, every run. Mode 0: the default schedule; 1: work stealing
   // (XEN_MOE_CPU_STEAL=1); 2: the same with XEN_MOE_CPU_STEAL_US=0 (many lost claims). The same bits in each mode.
@@ -206,6 +225,28 @@ int main() {
     std::free(mail);
   }
   for (auto p : blobs) std::free(p);
+
+  // 4. uneven spans of the expert columns, each with a blob of its own layout (their own generator: the cases above
+  // keep their inputs): 384 : 256 cuts on a scale group's bound, 448 : 192 inside one
+  std::mt19937 span_rng(4343);
+  for (const CardSpan span : {CardSpan{0, 384}, CardSpan{384, 256}, CardSpan{0, 448}, CardSpan{448, 192}}) {
+    const k::MoeCpuShape s = shape_for(span);
+    auto *blob = static_cast<uint8_t *>(std::aligned_alloc(4096, blob_bytes(s)));
+    fill_blob(blob, s, span_rng);
+    check_span(s, blob, x, has, "span " + std::to_string(span.start) + " + " + std::to_string(span.len));
+    std::free(blob);
+  }
+
+  bool refused = false;
+  try {
+    k::MoeCpuOptions o;
+    k::MoeCpuShape odd = s0;
+    odd.span = CardSpan{.start = 32, .len = 320};  // not on a 64-k half
+    k::MoeCpuPool pool(odd, o, nullptr, x.data(), nullptr);
+  } catch (const std::invalid_argument &e) {
+    refused = std::string(e.what()).find("64-column pieces") != std::string::npos;
+  }
+  CHECK(refused, "the pool refuses a span that does not start on a 64-column half, naming the piece");
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

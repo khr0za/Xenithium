@@ -42,6 +42,13 @@ std::vector<ProcInfo> find_servers();
 // a server that stopped.
 [[nodiscard]] bool serving_command(const std::vector<std::string> &args);
 bool pid_alive(pid_t pid);
+// Whether the process runs as this process's effective user (/proc/PID belongs to that user). The console sends its
+// admin token to the server it adopts: a server another local account started is never adopted.
+[[nodiscard]] bool owned_by_this_user(pid_t pid);
+// Whether the process holds a TCP socket listening on `port` (/proc/PID/net/tcp and tcp6, in its own network
+// namespace, matched to /proc/PID/fd by inode). The console sends its admin token only to such a server: the port of a
+// launch can be taken by another program while the server loads, before it listens.
+[[nodiscard]] bool listens_on(pid_t pid, int port);
 // Live processes whose /proc/PID/comm is exactly `comm` (the kernel cuts it to 15 chars: blueshift-probe, blueshift-serve).
 std::vector<pid_t> pids_named(const std::string &comm);
 // Whether `comm` is the engine program `tool` ("serve", "probe"), started by its name or by its old xenithium- link.

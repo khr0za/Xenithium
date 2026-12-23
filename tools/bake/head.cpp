@@ -544,6 +544,24 @@ HeadStats compare_heads(const std::vector<float> &W, const std::vector<float> &W
   return st;
 }
 
+// Lists `names` (each in shard `file`) in dir's model.safetensors.index.json. A directory without an index needs no
+// entry: Checkpoint::open reads every .safetensors file's header.
+void index_add(const std::string &dir, const std::vector<std::string> &names, const std::string &file, const char *who) {
+  const std::string ip = dir + "/model.safetensors.index.json";
+  if (!fs::exists(ip)) return;
+  std::ifstream in(ip);
+  std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const size_t at = s.find("\"weight_map\"");
+  const size_t br = at == std::string::npos ? at : s.find('{', at);
+  if (br == std::string::npos) throw std::runtime_error(std::string(who) + ": no weight_map in " + ip);
+  std::string entries;
+  for (const auto &n : names) entries += "\n    \"" + n + "\": \"" + file + "\",";
+  s.insert(br + 1, entries);
+  std::ofstream o(ip, std::ios::trunc);
+  o << s;
+  if (!o) throw std::runtime_error("cannot write " + ip);
+}
+
 }  // namespace
 
 int cmd_head4_calib(const Args &a) {
@@ -779,18 +797,7 @@ int cmd_head4_calib(const Args &a) {
                         {"lm_head.qzeros", "I32", {G, V / 8}, qz.data(), qz.size() * 4},
                         {"lm_head.scales", "F16", {G, V}, sh.data(), sh.size() * 2}},
                        {{"format", "pt"}, {"xenithium_scheme", "lm_head-int4-g128-sym-" + write}, {"calibration", cap}});
-  {  // the index lists the new tensors
-    const std::string ip = od + "/model.safetensors.index.json";
-    std::ifstream in(ip);
-    std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const size_t at = s.find("\"weight_map\"");
-    const size_t br = at == std::string::npos ? at : s.find('{', at);
-    if (br == std::string::npos) throw std::runtime_error("head4-calib: no weight_map in " + ip);
-    s.insert(br + 1, "\n    \"lm_head.qweight\": \"lm_head-w4.safetensors\",\n    \"lm_head.qzeros\": \"lm_head-w4.safetensors\",\n    \"lm_head.scales\": \"lm_head-w4.safetensors\",");
-    std::ofstream o(ip, std::ios::trunc);
-    o << s;
-    if (!o) throw std::runtime_error("cannot write " + ip);
-  }
+  index_add(od, {"lm_head.qweight", "lm_head.qzeros", "lm_head.scales"}, "lm_head-w4.safetensors", "head4-calib");
   std::printf("lm_head int4 (%s) -> %s/lm_head-w4.safetensors (%.0f s)\n", write.c_str(), od.c_str(), secs(t0));
   }
   return 0;
@@ -984,27 +991,16 @@ int cmd_gdn4_calib(const Args &a) {
     if (ec) fs::copy_file(e.path(), out + "/" + name, fs::copy_options::overwrite_existing);
   }
   std::vector<q::StTensor> ts;
-  std::string idx;
+  std::vector<std::string> names;
   for (const auto &o : outs) {
     ts.push_back({o.name + ".qweight", "I32", {o.k / 8, o.n}, o.qw.data(), o.qw.size() * 4});
     ts.push_back({o.name + ".qzeros", "I32", {o.k / 128, o.n / 8}, o.qz.data(), o.qz.size() * 4});
     ts.push_back({o.name + ".scales", "F16", {o.k / 128, o.n}, o.sh.data(), o.sh.size() * 2});
-    for (const char *sfx : {".qweight", ".qzeros", ".scales"}) idx += "\n    \"" + o.name + sfx + "\": \"gdn-w4.safetensors\",";
+    for (const char *sfx : {".qweight", ".qzeros", ".scales"}) names.push_back(o.name + sfx);
   }
   q::write_safetensors(out + "/gdn-w4.safetensors", ts,
                        {{"format", "pt"}, {"xenithium_scheme", std::string("gdn-int4-g128-sym-gptq") + (clip ? "-clip" : "")}, {"calibration", cap}});
-  {
-    const std::string ip = out + "/model.safetensors.index.json";
-    std::ifstream in(ip);
-    std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const size_t at = s.find("\"weight_map\"");
-    const size_t br = at == std::string::npos ? at : s.find('{', at);
-    if (br == std::string::npos) throw std::runtime_error("gdn4-calib: no weight_map in " + ip);
-    s.insert(br + 1, idx);
-    std::ofstream o(ip, std::ios::trunc);
-    o << s;
-    if (!o) throw std::runtime_error("cannot write " + ip);
-  }
+  index_add(out, names, "gdn-w4.safetensors", "gdn4-calib");
   std::printf("GDN int4 GPTQ (%zu matrices) -> %s/gdn-w4.safetensors (%.0f s)\n", outs.size(), out.c_str(), secs(t0));
   return 0;
 }

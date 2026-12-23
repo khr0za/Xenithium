@@ -35,6 +35,10 @@ struct Config {
   int q_heads = 0, kv_heads = 0, head_dim = 0;
   double partial_rotary = 0;  // fraction of head_dim that is rotated
   double rope_theta = 0;
+  // M-RoPE (rope_parameters, the multimodal checkpoints): [t, h, w] frequency sections, interleaved. Text rows take one
+  // position on every axis (the 1-D rope); image rows their (t, h, w) (Model::set_vision). Empty = text-only rope.
+  std::vector<int> mrope_section;
+  bool mrope_interleaved = false;
   std::string output_gate;    // "sigmoid"
   int idx_heads = 0, idx_kv_heads = 0, idx_head_dim = 0;
   int idx_compress = 0;       // tokens per compressed key block

@@ -19,23 +19,31 @@
 // vs the sum of the per-card references from the device's y (each card quantises
 // its own out_proj slice, so a one-card run is a different model: no comparison)
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
+#include "xenithium/kernels/linear_attention/gdn_tree8_save.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/rt/card.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace {
 namespace k = xenithium::kernels;
+namespace rt = xenithium::rt;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 int g_failures = 0;
@@ -577,6 +585,7 @@ RowsRun run_path(xenithium::Fabric &f, Card *d, int C, int M, bool slices, k::Gd
       k::PairSplitSend snd{side ? side[c] : nullptr, sp ? &sp[c] : nullptr, seq};
       if (sp && side && seq % 2 == 1) w.send = &snd;  // the out projection sends the peer's rows first
       k::gdn_rows(f.compute(c), d[c].s, M, xd[c], d[c].w, st, rs[c], C > 1 ? &w : nullptr, 0, out[c]);
+      if (rs[c].out_later) k::gdn_rows_out(f.compute(c), d[c].s, M, d[c].w, rs[c], C > 1 ? &w : nullptr, 0, out[c]);
     }
     if (sp) {  // finish the two-card sum split over the cards
       sycl::queue *qs[2] = {&f.compute(0), &f.compute(1)};
@@ -790,6 +799,14 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
     // bit-identical. pos 3: row 0 (3 replayed rows) at position 0, chunks from row 0; pos 40: row 0 at
     // position 37, 27 rows on the row core before the first boundary.
     if (M + 3 >= k::kGdnChunk) {
+      // W8A8 per row (the int8 out GEMM's own scratch, row mode) for the one-launch norm + quantiser check below
+      const int W8 = std::max(H, VW);
+      auto dev8 = [&](size_t bytes) {
+        void *p = f.alloc(0, std::max<size_t>(bytes, 64));
+        mem[0].push_back(p);
+        return p;
+      };
+      const k::PfA8 a8row{.q = static_cast<int8_t *>(dev8(size_t(M) * W8)), .s = static_cast<float *>(dev8(k::pf_a8_scales(M, W8) * 4)), .row = true};
       auto rel = [](const std::vector<float> &x, const std::vector<float> &r) {
         double num = 0, den = 0;
         for (size_t j = 0; j < r.size(); ++j) num += (double(x[j]) - r[j]) * (double(x[j]) - r[j]), den += double(r[j]) * r[j];
@@ -824,6 +841,35 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
         expect(ry <= 1e-2 && ro <= 1e-2 && rya <= 1e-2 && rs_ <= 1e-2 && worst_ok, what);
         std::snprintf(what, sizeof what, "%s gdn_rows %d rows, chunked scan from position %d: run-to-run bit-identical (out, next step, S)", tag, M, pos - 3);
         expect(c2.out == c.out && c2.out_after == c.out_after && c2.S == c.S, what);
+        {  // each shared-memory staging of the scan (gdn_scan_stage.hpp), forced on the card, == the rule's pick
+          sycl::device &dev0 = f.device(0);
+          const rt::LaunchProfile engine = rt::launch_profile(dev0);
+          for (k::GdnScanStage stage : k::kGdnScanStages) {
+            rt::LaunchProfile forced = engine;
+            forced.forced.by_rule[static_cast<size_t>(rt::LaunchRule::gdn_scan_stage)] = static_cast<uint8_t>(stage);
+            rt::install_launch_profile(dev0, forced);
+            const RowsRun cf = run_path(f, d, 1, M, false, rs, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+            rt::install_launch_profile(dev0, engine);
+            std::snprintf(what, sizeof what, "%s gdn_rows %d rows, chunked scan from position %d, %s staging forced == the rule's pick (%s), bit for bit", tag,
+                          M, pos - 3, rt::kGdnScanStageFormNames[static_cast<size_t>(stage)].data(),
+                          rt::kGdnScanStageFormNames[static_cast<size_t>(k::gdn_scan_stage(engine, d[0].s.vh()))].data());
+            expect(cf.out == c.out && cf.out_after == c.out_after && cf.S == c.S, what);
+          }
+        }
+        {  // W8A8 per row on one card: the gated norm and the out GEMM's quantiser in one launch (norm_quant_rows, the
+           // scan storing o) == the scan's folded norm, then pf_dense quantising y itself (out_later + gdn_rows_out)
+          k::GdnRowsScratch fused = rs[0];
+          fused.a8 = a8row;
+          k::GdnRowsScratch apart = fused;
+          apart.out_later = true;
+          const RowsRun rf = run_path(f, d, 1, M, false, &fused, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+          const RowsRun ra = run_path(f, d, 1, M, false, &apart, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+          std::snprintf(what, sizeof what,
+                        "%s gdn_rows %d rows, chunked scan from position %d, W8A8 per row: the norm and the out quantiser in one launch == the folded "
+                        "norm, then the GEMM's quantiser, bit for bit (out, next step, S)",
+                        tag, M, pos - 3);
+          expect(!rf.out.empty() && rf.out == ra.out && rf.out_after == ra.out_after && rf.S == ra.S, what);
+        }
         // a snapshot inside the call (the scan in two parts around it) changes none of the
         // call's bits, and holds what a call ending there leaves (S, window)
         const int base = pos - 3;
@@ -1380,7 +1426,7 @@ void test_tree8(xenithium::Fabric &f, const Model &m, const char *tag, bool flag
   gt.tree = true;
   gt.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(s) * 4));
   std::vector<float> hist;  // the accepted rows' inputs, in order
-  int prev = 0, bad_rows = 0, rows_all = 0;
+  int prev = 0, bad_rows = 0, rows_all = 0, single_saves = 0;
   uint64_t pmask = 0;
   for (size_t i = 0; i < plan.size(); ++i) {
     const auto &t = plan[i];
@@ -1393,6 +1439,7 @@ void test_tree8(xenithium::Fabric &f, const Model &m, const char *tag, bool flag
     if (flagged) tw |= k::kTreeFlag;
     const auto x = xr(9100u + static_cast<uint32_t>(i));
     const uint64_t aux = flagged ? k::tree_aux_word(t.par.data(), R) : 0ull;
+    single_saves += static_cast<int>((aux >> 48) & 1u);
     const auto [o, y] = step(gt, R, prev, pmask, static_cast<int>(i), tw, x, aux);
     for (int j = 0; j < R; ++j) {  // row j vs a chain over its ancestors
       std::vector<int> path;
@@ -1425,6 +1472,12 @@ void test_tree8(xenithium::Fabric &f, const Model &m, const char *tag, bool flag
   std::vector<float> Sb;
   const auto fb = chain(hist, x1, true, &Sb);
   char what[512];
+  // the 8-row plan holds trees with exactly one saved row (aux bit 48), the only ones whose save the two places of
+  // gdn_tree8_save.hpp keep apart
+  if (!wide) {
+    std::snprintf(what, sizeof what, "%s tree core: the plan has trees with one saved row (%d of %zu steps)", tag, single_saves, plan.size());
+    expect(single_saves > 0, what);
+  }
   std::snprintf(what, sizeof what, "%s tree core: %zu tree steps (%d rows, %d accepted): every row's out and y == a chain over its ancestors, bit for bit (%d differ)",
                 tag, plan.size(), rows_all, static_cast<int>(hist.size() / H), bad_rows);
   expect(bad_rows == 0, what);
@@ -1454,6 +1507,271 @@ void test_tree8(xenithium::Fabric &f, const Model &m, const char *tag, bool flag
   }
   for (void *p : mem) f.release(p);
   free_card(f, d);
+}
+
+// The card's launch profile with one launch rule's form forced (an index into the rule's forms, or its form enum:
+// rt::launch_rules.hpp lists the names in the enum's order) while in scope, the engine's own after.
+class ForcedForm {
+ public:
+  ForcedForm(xenithium::Fabric &f, rt::LaunchRule rule, uint8_t form) : dev_(f.device(0)), engine_(rt::launch_profile(dev_)) {
+    rt::LaunchProfile p = engine_;
+    p.forced.by_rule[static_cast<size_t>(rule)] = form;
+    rt::install_launch_profile(dev_, p);
+  }
+  template <class Form>
+    requires std::is_enum_v<Form>
+  ForcedForm(xenithium::Fabric &f, rt::LaunchRule rule, Form form) : ForcedForm(f, rule, static_cast<uint8_t>(form)) {}
+  ~ForcedForm() { rt::install_launch_profile(dev_, engine_); }
+  ForcedForm(const ForcedForm &) = delete;
+  ForcedForm &operator=(const ForcedForm &) = delete;
+
+ private:
+  sycl::device dev_;
+  rt::LaunchProfile engine_;
+};
+
+// One segment of a step in a forms comparison: its rows' parents (row 0: -1), where its accepted path ends (a 1-row
+// step commits), tree words on (a chain-shaped tree too).
+struct SegPlan {
+  std::vector<int> par;
+  int node;
+  bool flag;
+};
+SegPlan chain_seg(int R, int node, bool flag = false) {
+  std::vector<int> p(static_cast<size_t>(R));
+  for (int j = 0; j < R; ++j) p[static_cast<size_t>(j)] = j - 1;
+  return SegPlan{p, node, flag};
+}
+SegPlan tree_seg(std::vector<int> p, int node) { return SegPlan{std::move(p), node, true}; }
+
+// A launch rule's two forms run on the same steps: the steps (each one segment per sequence, sequence i on slot i, the
+// next step replaying each one's accepted path) and what the report line says they cover.
+struct FormPaths {
+  rt::LaunchRule rule;
+  std::array<uint8_t, 2> forms;  // [0] is the reference
+  std::array<const char *, 2> names;
+  int log_rows;
+  const char *title;
+  const char *covers;
+  std::vector<std::vector<SegPlan>> plan;
+};
+
+// The two forms of one launch rule against each other, bit for bit, on the same steps (FormPaths). Per step: out and y
+// of every row, then S of every slot, both windows and the step's logs (rows < R).
+void test_form_paths(xenithium::Fabric &f, const Model &m, const char *tag, const FormPaths &fp) {
+  Card d = make_card(f, 0, m, 1);
+  const auto &s = d.s;
+  const int H = s.hidden, VW = s.val_w(), LR = fp.log_rows;
+  constexpr int kModes = 2;
+  size_t max_seqs = 1;
+  for (const auto &segs : fp.plan) max_seqs = std::max(max_seqs, segs.size());
+  const int slots = static_cast<int>(max_seqs);
+  std::vector<void *> mem;
+  auto dev = [&](size_t bytes) {
+    void *p = f.alloc(0, std::max<size_t>(bytes, 64));
+    mem.push_back(p);
+    d.q->memset(p, 0, std::max<size_t>(bytes, 64)).wait();
+    return p;
+  };
+  auto make_state = [&]() {
+    k::GdnState g;
+    g.slot_S = k::gdn_S_elems(s);
+    g.slot_win = k::gdn_win_elems(s);
+    g.slot_y = static_cast<size_t>(LR) * d.w.qkvz.n;
+    g.slot_ab = static_cast<size_t>(LR) * s.ab_n();
+    g.log_rows = LR;
+    g.S = static_cast<float *>(dev(g.slot_S * 4 * slots));
+    for (int p = 0; p < 2; ++p) {
+      g.win[p] = static_cast<bf16 *>(dev(g.slot_win * 2 * slots));
+      g.y[p] = static_cast<float *>(dev(g.slot_y * 4 * slots));
+      g.ab[p] = static_cast<float *>(dev(g.slot_ab * 4 * slots));
+    }
+    g.seg = static_cast<int32_t *>(dev(k::kMaxSegs * k::kSegRec * 4));
+    g.tree = true;
+    g.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(s) * 4));
+    return g;
+  };
+  std::vector<k::GdnState> gs;
+  for (int mi = 0; mi < kModes; ++mi) gs.push_back(make_state());
+  k::GdnScratch sc = d.sc;
+  sc.y = static_cast<float *>(dev(static_cast<size_t>(k::kMaxRows) * d.w.qkvz.n * 4));
+  const auto &plan = fp.plan;
+  struct Seq {
+    int prev = 0, k = 0;
+    uint64_t pmask = 0;
+  };
+  std::vector<std::vector<Seq>> seqs(kModes, std::vector<Seq>(static_cast<size_t>(slots)));
+  int bad_steps[kModes] = {}, first_bad[kModes] = {-1, -1};
+  char what[512];
+  for (size_t i = 0; i < plan.size(); ++i) {
+    const auto &segs = plan[i];
+    const int n = static_cast<int>(segs.size()), R = static_cast<int>(segs[0].par.size());
+    std::mt19937 rng(4400u + static_cast<uint32_t>(i));
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x(static_cast<size_t>(n) * R * H);
+    for (auto &v : x) v = bfr(nd(rng));
+    const auto xb = bits(x);
+    std::vector<std::vector<float>> got_o(kModes), got_y(kModes), got_S(kModes), got_w(kModes), got_l(kModes);
+    for (int mi = 0; mi < kModes; ++mi) {
+      std::vector<int32_t> w(static_cast<size_t>(k::kMaxSegs) * k::kSegRec, 0);
+      int amax = 0;
+      for (int sg = 0; sg < n; ++sg) {
+        const auto &sp = segs[static_cast<size_t>(sg)];
+        const Seq &q = seqs[static_cast<size_t>(mi)][static_cast<size_t>(sg)];
+        int32_t *r = w.data() + sg * k::kSegRec;
+        uint64_t tw = 0;
+        for (int j = 1; j < R; ++j) tw |= static_cast<uint64_t>(sp.par[static_cast<size_t>(j)]) << (4 * j);
+        if (sp.flag && R > 1) tw |= k::kTreeFlag;
+        r[k::kSegAccept] = q.prev;
+        r[k::kSegParity] = q.k & 1;
+        r[k::kSegSlot] = sg;
+        k::rec_word_set(r, k::kSegTree, k::kSegTreeHi, (tw & k::kTreeFlag) ? tw : 0);
+        k::rec_word_set(r, k::kSegPath, k::kSegPathHi, q.pmask);
+        k::rec_word_set(r, k::kSegTreeAux, k::kSegTreeAux2, (tw & k::kTreeFlag) ? k::tree_aux_word(sp.par.data(), R) : 0ull);
+        amax = std::max(amax, q.prev);
+      }
+      k::GdnState g = gs[static_cast<size_t>(mi)];
+      d.q->memcpy(const_cast<int32_t *>(g.seg), w.data(), w.size() * 4).wait();
+      d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+      g.seg_rows = R;
+      g.accept_max = amax;
+      g.commit = R == 1;
+      {
+        const ForcedForm forced(f, fp.rule, fp.forms[static_cast<size_t>(mi)]);
+        k::gdn_decode(*d.q, s, n * R, d.x, d.w, g, 0, sc, nullptr, 0, d.out);
+        d.q->wait_and_throw();
+      }
+      got_o[mi] = rd16(*d.q, d.out, static_cast<size_t>(n) * R * H);
+      got_y[mi] = rd16(*d.q, d.sc.core, static_cast<size_t>(n) * R * VW);
+      got_S[mi] = rd(*d.q, g.S, g.slot_S * slots);
+      for (int p = 0; p < 2; ++p) {
+        const auto wv = rd16(*d.q, g.win[p], g.slot_win * slots);
+        got_w[mi].insert(got_w[mi].end(), wv.begin(), wv.end());
+      }
+      for (int sg = 0; sg < n; ++sg) {  // the step's logs (this step's parity side, rows < R)
+        const int pw = (seqs[static_cast<size_t>(mi)][static_cast<size_t>(sg)].k & 1) ? 1 : 0;
+        const auto yl = rd(*d.q, g.y[pw] + sg * g.slot_y, static_cast<size_t>(R) * d.w.qkvz.n);
+        const auto al = rd(*d.q, g.ab[pw] + sg * g.slot_ab, static_cast<size_t>(R) * s.ab_n());
+        got_l[mi].insert(got_l[mi].end(), yl.begin(), yl.end());
+        got_l[mi].insert(got_l[mi].end(), al.begin(), al.end());
+      }
+      for (int sg = 0; sg < n; ++sg) {  // the protocol: the next step replays the accepted path (a 1-row step commits)
+        Seq &q = seqs[static_cast<size_t>(mi)][static_cast<size_t>(sg)];
+        const auto &sp = segs[static_cast<size_t>(sg)];
+        std::vector<int> path;
+        for (int a = sp.node; a >= 0; a = sp.par[static_cast<size_t>(a)]) path.insert(path.begin(), a);
+        q.prev = R == 1 ? 0 : static_cast<int>(path.size());
+        q.pmask = R == 1 ? 0 : k::tree_path_word(path.data(), static_cast<int>(path.size()));
+        ++q.k;
+      }
+    }
+    auto same = [](const std::vector<float> &a, const std::vector<float> &b) {
+      return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    for (int mi = 1; mi < kModes; ++mi) {
+      const bool so = same(got_o[mi], got_o[0]), sy = same(got_y[mi], got_y[0]), sS = same(got_S[mi], got_S[0]), sw = same(got_w[mi], got_w[0]),
+                 sl = same(got_l[mi], got_l[0]);
+      if (!(so && sy && sS && sw && sl)) {
+        ++bad_steps[mi];
+        if (first_bad[mi] < 0) first_bad[mi] = static_cast<int>(i);
+        std::printf("  %s step %zu (%d x %d rows): out %s, y %s, S %s, windows %s, logs %s\n", fp.names[static_cast<size_t>(mi)], i, n, R, so ? "same" : "DIFF",
+                    sy ? "same" : "DIFF", sS ? "same" : "DIFF", sw ? "same" : "DIFF", sl ? "same" : "DIFF");
+      }
+    }
+  }
+  for (int mi = 1; mi < kModes; ++mi) {
+    std::snprintf(what, sizeof what, "%s %s: %s == %s over %zu steps (%s): out, y, S, windows, logs bit for bit (%d steps differ, first %d)", tag,
+                  fp.title, fp.names[static_cast<size_t>(mi)], fp.names[0], plan.size(), fp.covers, bad_steps[mi], first_bad[mi]);
+    expect(bad_steps[mi] == 0, what);
+  }
+  for (void *p : mem) f.release(p);
+  free_card(f, d);
+}
+
+// The 9-16-row core's two forms (gdn_core16_form.hpp): wide (the 16-row tree core) and rows8x2 (one sequence's 9-16 rows
+// after at most 8 accepted rows as two calls of the 8-row tree core; any other step stays wide). One sequence: chains
+// and trees of 9-16 rows after replays of 0-16 rows, partial accepts and a rollback to the root, 1-row commits after
+// replays past 8 rows and after 9; then two sequences of 16 rows (records on slots 0 / 1) and their 1-row commits.
+void test_core16_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
+  const std::vector<int> t_branch = {-1, 0, 0, 2, 2, 4, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14}, t_bin = {-1, 0, 1, 1, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13},
+                         t_two = {-1, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 10, 11, 8, 13, 14}, t_side = {-1, 0, 1, 2, 3, 0, 5, 6, 7, 8, 5, 10, 11, 12, 13, 14},
+                         t_prod = {-1, 0, 0, 0, 0, 4, 5, 6, 0, 8, 9, 10, 0, 12, 0, 14};
+  const FormPaths fp{
+      .rule = rt::LaunchRule::gdn_core16,
+      .forms = {static_cast<uint8_t>(k::GdnCore16Form::wide), static_cast<uint8_t>(k::GdnCore16Form::rows8x2)},
+      .names = {"the 16-row tree core", "rows8x2"},
+      .log_rows = k::kGdnWideRows,
+      .title = "9-16-row paths",
+      .covers = "1 x 9-16 chains / trees, 0-16-row replays, rollback, 1-row commits, 2 x 16",
+      .plan = {
+          {chain_seg(16, 15)},  // 16 rows, then a 16-row replay (3 stages)
+          {chain_seg(16, 8)},
+          {tree_seg(t_branch, 15)},  // after a 9-row replay; its path (13 rows) replayed next
+          {chain_seg(12, 2)},
+          {chain_seg(16, 11)},  // after 3 (2 stages)
+          {chain_seg(1, 0)},  // a 1-row commit after a 12-row replay
+          {chain_seg(16, 0)},  // rollback to the root
+          {tree_seg(t_bin, 14)},
+          {chain_seg(9, 8)},  // after a 9-row path replay
+          {chain_seg(1, 0)},  // commit after a 9-row replay
+          {tree_seg(t_two, 12)},
+          {chain_seg(10, 4)},
+          {tree_seg(t_side, 9)},
+          {chain_seg(16, 15, true)},  // a chain-shaped tree
+          {tree_seg(t_prod, 7)},  // a production shape after a 16-row replay
+          {chain_seg(16, 15)},
+          {chain_seg(1, 0)},  // commit after 16
+          {chain_seg(16, 15), tree_seg(t_bin, 14)},  // two sequences
+          {tree_seg(t_branch, 9), chain_seg(16, 3)},
+          {chain_seg(16, 12), tree_seg(t_prod, 14)},
+          {chain_seg(1, 0), chain_seg(1, 0)},
+          {chain_seg(16, 5), chain_seg(16, 15)},
+          {tree_seg(t_side, 15), chain_seg(16, 15)},
+          // one sequence again (slot 0), after replays of 8 (a tree path, parents past row 7), 6, 7, 2, 4, 8 (tree path), 3, 8 (a chain: the
+          // 8-row boundary) and 4 rows: the replays rows8x2 takes, all of 0-8 with the ones above
+          {chain_seg(16, 5)},
+          {chain_seg(16, 6)},
+          {chain_seg(16, 1)},
+          {tree_seg(t_bin, 4)},
+          {tree_seg(t_side, 15)},
+          {tree_seg(t_branch, 3)},
+          {chain_seg(16, 7)},
+          {chain_seg(9, 3)},
+          {tree_seg(t_prod, 12)}}};
+  test_form_paths(f, m, tag, fp);
+}
+
+// The 8-row tree core's two places for a tree's only saved state (gdn_tree8_save.hpp): shared memory and tree_S. One to
+// four sequences a step (the rule moves to tree_S by the work-group count): trees with one saved row (aux bit 48),
+// two, none (side leaves only), chain-shaped trees, chain records, after replays of their accepted paths, 1-row commits.
+void test_tree8_save_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
+  const std::vector<int> t_one = {-1, 0, 1, 2, 0, 4, 0, 6}, t_one_side = {-1, 0, 1, 2, 0, 4, 4, 6}, t_two = {-1, 0, 1, 2, 3, 1, 0, 6},
+                         t_none = {-1, 0, 1, 2, 3, 4, 5, 5};
+  const FormPaths fp{
+      .rule = rt::LaunchRule::gdn_tree8_save,
+      .forms = {static_cast<uint8_t>(k::GdnTree8Save::slm), static_cast<uint8_t>(k::GdnTree8Save::tree_s)},
+      .names = {"the save in shared memory", "the save in tree_S"},
+      .log_rows = k::kGdnMaxRows,
+      .title = "8-row tree saves",
+      .covers = "1-4 x 8-row trees with one / two / no saved rows, chain-shaped trees, chain records, path replays, 1-row commits",
+      .plan = {
+          {tree_seg(t_one, 7)},
+          {tree_seg(t_one_side, 5)},
+          {tree_seg(t_two, 7), tree_seg(t_one, 3)},
+          {tree_seg(t_none, 6), tree_seg(t_one_side, 7), tree_seg(t_one, 6)},
+          {chain_seg(8, 7, true), tree_seg(t_one, 7), chain_seg(8, 2), tree_seg(t_two, 4)},
+          {tree_seg(t_one, 0), tree_seg(t_one, 7), tree_seg(t_one_side, 6), tree_seg(t_none, 7)},
+          {chain_seg(1, 0), chain_seg(1, 0), chain_seg(1, 0), chain_seg(1, 0)},
+          {tree_seg(t_one, 5), tree_seg(t_two, 5)},
+          {tree_seg(t_one_side, 7)}}};
+  int one_save_segs = 0;  // aux bit 48: the only segments whose save the two places keep apart
+  for (const auto &segs : fp.plan)
+    for (const SegPlan &sp : segs)
+      one_save_segs += sp.flag && sp.par.size() > 1 && ((k::tree_aux_word(sp.par.data(), static_cast<int>(sp.par.size())) >> 48) & 1u);
+  char what[256];
+  std::snprintf(what, sizeof what, "%s 8-row tree saves: the steps hold trees with one saved row (%d segments)", tag, one_save_segs);
+  expect(one_save_segs > 0, what);
+  test_form_paths(f, m, tag, fp);
 }
 
 }  // namespace
@@ -1491,10 +1809,31 @@ int main() {
       card.s.swish = true;
       test_tree8(f, card, "27B card dims (h 5120, 8 key / 24 value heads), swish gate");
       test_tree8(f, card, "27B card dims, swish gate, every step's tree words", true);
+      // the 8-row trees with each place of a tree's only saved state forced (gdn_tree8_save.hpp)
+      for (const k::GdnTree8Save save : k::kGdnTree8SaveForms) {
+        const ForcedForm forced(f, rt::LaunchRule::gdn_tree8_save, save);
+        const std::string tag = "27B card dims, swish gate, gdn-tree8-save=" + std::string(rt::kGdnTree8SaveFormNames[static_cast<size_t>(save)]) + " forced";
+        test_tree8(f, card, tag.c_str());
+        test_tree8(f, card, (tag + ", every step's tree words").c_str(), true);
+      }
       // 16-row trees and 16-row replays (the 16-row tree core)
       test_tree8(f, card, "27B card dims, swish gate, 16-row trees", false, true);
       test_tree8(f, card, "27B card dims, swish gate, 16-row trees, every step's tree words", true, true);
+      // the 16-row trees again with the 9-16-row steps forced onto two 8-row calls, then the two forms against each other
+      {
+        const ForcedForm forced(f, rt::LaunchRule::gdn_core16, k::GdnCore16Form::rows8x2);
+        test_tree8(f, card, "27B card dims, swish gate, 16-row trees, rows8x2 forced", false, true);
+        test_tree8(f, card, "27B card dims, swish gate, 16-row trees, rows8x2 forced, every step's tree words", true, true);
+      }
+      test_core16_paths(f, card, "27B card dims (h 5120, 8 key / 24 value heads), swish gate");
+      test_tree8_save_paths(f, card, "27B card dims (h 5120, 8 key / 24 value heads), swish gate");
+      Model card1 = make_model(5120, 16, 48, 22);  // the 27B on one card
+      card1.s.swish = true;
+      test_tree8_save_paths(f, card1, "27B one-card dims (h 5120, 16 key / 48 value heads), swish gate");
     }
+    test_core16_paths(f, small, "small (h 512, 2 key / 8 value heads)");
+    test_core16_paths(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)");
+    test_tree8_save_paths(f, make_model(2560, 4, 12, 32), "qwen38 TP4 card dims (h 2560, 4 key / 12 value heads)");
     test_tree8(f, small, "small");
     // qwen38's per-card GDN (hidden 2560, no swish gate) at TP2 (8 key / 24 value heads) and TP4 (4 / 12)
     test_tree8(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)");

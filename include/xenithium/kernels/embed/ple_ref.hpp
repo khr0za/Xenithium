@@ -51,6 +51,18 @@ struct PleContext {
 // mantissa is exact in fp32, so one table of bf16(code value * scale) per code is bit-identical.
 std::array<uint16_t, 256> ple_fp8_lut(uint16_t scale_bf16);
 
+// ---- the int4 table (xenithium-bake ple --bits 4) ------------------------------------------------
+// One row of dim values (dim % 32 == 0): dim / 2 bytes of 4-bit codes c (element 2j in the low nibble of byte j), then
+// one fp16 LE scale d per group of 32. A value is (c - 8) * d; the server reads bf16((c - 8) * d), round to nearest
+// even: a 4-bit code times an fp16 scale is exact in fp32, so the bf16 rounding is the only one.
+inline constexpr int kPleInt4Group = 32;
+inline constexpr int kPleInt4Zero = 8;  // code c stands for c - 8
+[[nodiscard]] constexpr size_t ple_int4_row_bytes(int dim) {
+  return static_cast<size_t>(dim) / 2 + static_cast<size_t>(dim / kPleInt4Group) * sizeof(uint16_t);
+}
+// One stored row -> dim bf16 bits.
+void ple_int4_row_dequant(const uint8_t *row, int dim, uint16_t *emb);
+
 // ---- host reference of the block, one row ------------------------------------------------------
 // Rounding points of the gate and the conv, sums in double:
 //   per stream s:  kn = bf16(rms(key_s) (1 + nk)), qn = bf16(rms(res_s) (1 + nq))  (fp32 math)

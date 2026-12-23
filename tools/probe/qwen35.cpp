@@ -68,13 +68,17 @@ HostW4 host_w4_slice(const m::Checkpoint &ck, const m::DenseSpec &sp, const m::B
   std::vector<std::pair<int64_t, int64_t>> rows;
   std::vector<size_t> row_src;
   int64_t col0 = 0;
-  if (sp.split == m::DenseSpec::Split::rows) {
+  const bool by_spans = sp.spans.cards > 0;  // the card's span of the split dimension (the spec's table), else its 1/C
+  if (sp.split == m::DenseSpec::Split::rows && by_spans) {
+    const xenithium::util::CardRange own = xenithium::util::card_range(sp.spans, c);
+    for (size_t src = 0; src <= sp.append.size(); ++src) rows.push_back({own.begin, own.end}), row_src.push_back(src);
+  } else if (sp.split == m::DenseSpec::Split::rows) {
     for (const auto &r : xenithium::load::slice_rows(n_of(tp), sp.sections, c, C)) rows.push_back(r), row_src.push_back(0);
     for (size_t a = 0; a < sp.append.size(); ++a)
       for (const auto &r : xenithium::load::slice_rows(n_of(*srcs[2 + 2 * a]), {}, c, C)) rows.push_back(r), row_src.push_back(a + 1);
   } else if (sp.split == m::DenseSpec::Split::cols) {
     rows.push_back({0, n_of(tp)}), row_src.push_back(0);
-    col0 = k_all / C * c;
+    col0 = by_spans ? xenithium::util::card_range(sp.spans, c).begin : k_all / C * c;
   } else {
     rows.push_back({0, n_of(tp)}), row_src.push_back(0);
   }
@@ -133,6 +137,26 @@ std::vector<float> deq_w4(const HostW4 &h, int n, int kk) {
 }
 
 float f16_to_float(uint16_t h) { return f16_to_float_impl(h); }
+
+MlpRefDiff mlp_ref_diff(const std::vector<uint16_t> &got, const std::vector<uint16_t> &ref, int rows, int H) {
+  auto lin = [](uint16_t v) { return (v & 0x8000) ? -static_cast<int>(v & 0x7fff) : static_cast<int>(v); };
+  MlpRefDiff d{.elems = ref.size()};
+  for (int r = 0; r < rows; ++r) {
+    double ss = 0;
+    for (int i = 0; i < H; ++i) ss += std::pow(k::bf16_value(ref[static_cast<size_t>(r) * H + i]), 2);
+    const double rms = std::sqrt(ss / H);
+    for (int i = 0; i < H; ++i) {
+      const size_t at = static_cast<size_t>(r) * H + i;
+      const int u = std::abs(lin(got[at]) - lin(ref[at]));
+      d.max_ulp = std::max(d.max_ulp, u);
+      d.off += u != 0;
+      const double y = k::bf16_value(ref[at]), sc = std::fabs(k::bf16_value(got[at]) - y) / std::max(std::fabs(y), rms);
+      d.worst = std::max(d.worst, sc);
+      d.beyond += sc > 1.0 / 128;
+    }
+  }
+  return d;
+}
 
 // : the decode W4 GEMMs on every layer's real weights, card 0 and card 1 at once.
 // Per role: alone (one copy, cache-warm when it fits the 24 MiB L2), rotated over its distinct copies (a DRAM number),
@@ -579,11 +603,14 @@ int cmd_mlp35(const std::string &model, const std::string &layers_arg, int rows,
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, {0, 1});
   const int C = 2;
+  // the equal split of the intermediate columns, for the store's plan, the host slices and the Mlp alike
+  const xenithium::util::CardSpans columns = q35::mlp_even_columns(cfg, C);
+  q35::stamp_mlp_columns(plan, columns);
   xenithium::load::DenseStore dense(fab);
   dense.load(ck, plan, threads);
   std::printf("mlp35: %zu w4 matrices of layers %s loaded in %.2f s\n", plan.size(), layers_arg.c_str(), dense.stats().total_s);
-  q35::Mlp mlp(fab, cfg);
-  const int H = mlp.hidden(), ipc = mlp.ipc();
+  q35::Mlp mlp(fab, cfg, columns);
+  const int H = mlp.hidden(), ipc = mlp.ipc(0);  // (every card holds as many columns at the equal split)
   int rc = 0;
   auto check = [&](bool ok, const std::string &what) {
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
@@ -647,28 +674,12 @@ int cmd_mlp35(const std::string &model, const std::string &layers_arg, int rows,
         fab.compute(c).memcpy(v.data(), mlp.card(c).out, v.size() * 2).wait();
       }
     }
-    auto lin = [](uint16_t v) { return (v & 0x8000) ? -static_cast<int>(v & 0x7fff) : static_cast<int>(v); };
-    int mx = 0;
-    size_t off = 0, beyond = 0;
-    double worst = 0;
-    for (int r = 0; r < rows; ++r) {
-      double ss = 0;
-      for (int i = 0; i < H; ++i) ss += std::pow(k::bf16_value(ref[static_cast<size_t>(r) * H + i]), 2);
-      const double rms = std::sqrt(ss / H);
-      for (int i = 0; i < H; ++i) {
-        const size_t at = static_cast<size_t>(r) * H + i;
-        const int u = std::abs(lin(got[0][at]) - lin(ref[at]));
-        mx = std::max(mx, u);
-        off += u != 0;
-        const double y = k::bf16_value(ref[at]), sc = std::fabs(k::bf16_value(got[0][at]) - y) / std::max(std::fabs(y), rms);
-        worst = std::max(worst, sc);
-        beyond += sc > 1.0 / 128;
-      }
-    }
+    const MlpRefDiff d = mlp_ref_diff(got[0], ref, rows, H);
+    const int mx = d.max_ulp;
+    const size_t off = d.off, beyond = d.beyond;
+    const double worst = d.worst;
     const bool same_cards = got[0] == got[1], same_run = got[0] == again[0] && got[1] == again[1];
-    // Two chained bf16 roundings (g / u, then h) before the down sum: a one-ulp flip upstream moves a few % of the
-    // outputs by one ulp (layer 0: 1.9 %), so the count gate is 5 % here (the mixer's 1 % is a single rounding).
-    const bool ok = beyond == 0 && off * 20 <= ref.size() && same_cards && same_run && mlp.wire_error(0) == 0 && mlp.wire_error(1) == 0;
+    const bool ok = d.within() && same_cards && same_run && mlp.wire_error(0) == 0 && mlp.wire_error(1) == 0;
     rc |= !ok;
     // Timing: card 0's stages, both cards running.
     std::vector<double> st[4];

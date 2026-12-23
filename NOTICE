@@ -21,6 +21,12 @@ implementation https://github.com/liranringel/ddtree (MIT licensed). No code fro
 with Xenithium; should any ever be incorporated, this file must additionally carry its copyright notice and
 license text as the MIT license requires.
 
+OpenCAST — the activation steering of `--steering` (src/model/ocast.cpp, src/kernels/residual/hc_steer*).
+The `.ocast` format, the steering's arithmetic and the rules of its routes, profiles and thinking budgets are the work
+of Code000 and follow the RadianceOpenCast plugin, https://github.com/Code000-211/RadianceOpenCast (Apache License 2.0);
+the phases of a reply and the think exit follow the Radiance engine it was made for (Apache License 2.0). No steering
+bundle is distributed with Xenithium; a bundle carries the licence of the repository it comes from.
+
 Blueshift is a changed version of Xenithium by Niluthon. Changes by khr0za.
 Each changed file says so in a comment. Two changed files cannot hold a comment: dashboard/console/src/design/tokens.json
 and tests/data/settings_catalog.json.

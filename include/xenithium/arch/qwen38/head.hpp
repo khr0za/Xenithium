@@ -15,6 +15,7 @@
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
+#include "xenithium/kernels/residual/hc_steer_data.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -37,7 +38,7 @@ class Head {
     float *logits = nullptr; // [buf_rows][vocab / cards]
     int32_t *tokens = nullptr;
     void *scratch = nullptr;
-    void *sel_scratch = nullptr;  // two-stage head (rescore > 0): head_select_tiles scratch
+    void *sel_scratch = nullptr;  // the two-stage head (rescore > 0): head_select_tiles' scratch
     int32_t *tiles = nullptr;     // [buf_rows][parts x kHeadTilesMax] selected tiles
     kernels::PickWire wire;
   };
@@ -45,7 +46,14 @@ class Head {
     sycl::event embed, norm, down, mix, lm, chunks, pick;  // mix = the mixer's last launch
   };
 
+  // buf_rows: the rows its buffers hold, 1..kRows (the model's widest step; a caller's own arrays stay kRows long)
+  // rescore > 0: the two-stage lm_head of lm_pick(rows) (the decode steps): the int4 RTN copy (store key kHeadW4Key) scores
+  // the slice, head_select_tiles takes each row's top `rescore` 16-column tiles (per 8,192-tile part) and the int8 rows
+  // rescore them (dense_gemm_tiles: the int8 head's bits there), so the greedy pick equals the int8 head's whenever the
+  // int8 best token lies in a selected tile. Logits outside the tiles keep the int4 values.
   static constexpr const char *kHeadW4Key = "lm_head.weight#w4";
+  // The tiles --lm-head int4-rescore rescores per row (Qwen4-35B-A3B: greedy picks byte-identical to the int8 head at 16
+  // and 32; 16 is the faster).
   static constexpr int kRescoreTiles = 16;
   Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows = kRows, int rescore = 0);
   Head(const Head &) = delete;
@@ -58,7 +66,7 @@ class Head {
   struct Bytes {
     static constexpr int kStateBuffers = 2;  // res and lora, double-buffered
     size_t res{}, lora{}, xn{}, s{}, gate{}, out{}, logits{}, tokens{}, scratch{};
-    size_t sel_scratch{}, tiles{};  // two-stage head (rescore > 0); 0 otherwise
+    size_t sel_scratch{}, tiles{};  // the two-stage head (rescore > 0); 0 otherwise
     size_t wire_inbox{}, wire_step{}, wire_error{};  // 0: one card
     [[nodiscard]] size_t card_bytes() const;
   };
@@ -83,7 +91,8 @@ class Head {
   void final_mix_own(int rows, const std::vector<bf16 *> &block);
   kernels::HcState &state(int c) { return cards_[static_cast<size_t>(c)].st; }
   bf16 *residual(int c) const { return cards_[static_cast<size_t>(c)].st.residual(); }
-  void lm_pick(int rows);
+  // bias: null, or each row's addition to one token's logit before the pick (device memory, one card).
+  void lm_pick(int rows, const kernels::SteerRowBias *bias = nullptr);
   // lm_head + pick on other inputs (the MTP drafter's final mixer output): in[c] bf16 [buf_rows][hidden]
   // (all rows finite), tokens[c] device int32 [rows], logits[c] fp32 [buf_rows][logits_floats() / buf_rows]
   // (the caller's: the target's logits stay readable for host sampling).
@@ -123,7 +132,7 @@ class Head {
   std::vector<const bf16 *> embed_;
   std::vector<kernels::HcWeights> mix_;
   std::vector<kernels::DenseWeights> lm_;
-  std::vector<LmMat> lm4_;  // rescore > 0: int4 copy
+  std::vector<LmMat> lm4_;  // rescore > 0: the int4 copy
   int rescore_ = 0;
 };
 

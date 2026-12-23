@@ -1,10 +1,8 @@
 // Xenithium · the console's secrets on disk and their making (secrets.hpp).
 #include "secrets.hpp"
 
-#include <fcntl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
@@ -12,6 +10,9 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <string>
+
+#include "settings.hpp"
 
 namespace xenithium::launch::web {
 
@@ -30,14 +31,8 @@ constexpr uint32_t kCharMask = (1u << kBitsPerChar) - 1;
 void write_private_file(const std::string &path, std::string_view text) {
   std::error_code ec;
   std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-  const std::string tmp = path + ".tmp";
-  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, kPrivateFileMode);
-  if (fd < 0) throw std::runtime_error("cannot write " + tmp + ": " + std::strerror(errno) + "; check the folder's permissions");
-  fchmod(fd, kPrivateFileMode);  // an older file of that name may have had another mode
-  const bool ok = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-  ::close(fd);
-  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0)
-    throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno) + "; check the disk and the folder's permissions");
+  std::string err;
+  if (!write_text_atomic(path, std::string(text), &err, kPrivateFileMode)) throw std::runtime_error(err + "; check the disk and the folder's permissions");
 }
 
 std::string random_bytes(size_t n) {

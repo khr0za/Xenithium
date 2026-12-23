@@ -145,6 +145,7 @@ bool UpstreamCall::read_head(std::chrono::milliseconds timeout) {
         return false;
       }
       head_done_ = true;
+      if (on_head_) on_head_(status_);
       std::string body;
       if (!decoder_.feed(pending_, body)) {
         error_ = decoder_.error();

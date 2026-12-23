@@ -221,6 +221,74 @@ void long_video_cases() {
   CHECK(ok && got == want.size() && dims_bad == 0, "long video: %zu of %zu frames decoded in one pass (%s)", got, want.size(), err.c_str());
 }
 
+// What a tool run on a request's bytes gets: the container, protocol and decoder allow-lists before its input, none of
+// the server's environment but PATH / LD_LIBRARY_PATH (a secret there never reaches it), and the data and CPU limits set
+// before it starts. Stand-in tools (shell scripts) report what they were given; the real ffprobe, when installed,
+// refuses a concat script, a format that makes ffmpeg open files the request names.
+void tool_sandbox_cases() {
+  const std::string dir = (std::filesystem::temp_directory_path() / ("xen-video-tools-" + std::to_string(::getpid()))).string();
+  std::filesystem::create_directories(dir);
+  auto script = [&](const std::string &name, const std::string &body) {
+    const std::string path = dir + "/" + name;
+    std::ofstream(path) << "#!/bin/sh\n" << body;
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    return path;
+  };
+  // the stand-in ffprobe answers one stream whose codec name carries what it saw
+  const u::VideoTools fake{
+      .ffmpeg = script("ffmpeg", "printf 'P6\\n99999999999 1\\n255\\n'\n"),
+      .ffprobe = script("ffprobe",
+                        "a=\" $* \"; lists=missing\n"
+                        "case \"$a\" in *\" -protocol_whitelist file \"*) case \"$a\" in *\" -format_whitelist \"*) case \"$a\" in *\" -codec_whitelist \"*) "
+                        "lists=all;; esac;; esac;; esac\n"
+                        "printf '{\"streams\":[{\"codec_name\":\"lists=%s token=%s data=%s cpu=%s\",\"width\":16,\"height\":16,\"r_frame_rate\":\"4/1\","
+                        "\"avg_frame_rate\":\"4/1\",\"nb_frames\":\"8\"}]}' \"$lists\" \"${XEN_ADMIN_TOKEN-unset}\" \"$(ulimit -d)\" \"$(ulimit -t)\"\n")};
+  ::setenv("XEN_ADMIN_TOKEN", "video-tool-must-not-see-this", 1);
+  u::VideoInfo vi;
+  std::string err;
+  CHECK(u::probe_video("bytes", fake, 10, vi, err), "sandbox: the stand-in probe runs: %s", err.c_str());
+  CHECK(vi.codec == "lists=all token=unset data=4194304 cpu=600", "sandbox: the tool saw: %s", vi.codec.c_str());
+  ::unsetenv("XEN_ADMIN_TOKEN");
+  // With unshare usable here, the tool runs with a network namespace of its own: the stand-in reports its namespace.
+  if (const std::string unshare = u::network_isolation(); unshare.empty()) {
+    std::printf("  sandbox: unshare --map-root-user --net does not run here (the network namespace case skipped)\n");
+  } else {
+    const u::VideoTools apart{.ffmpeg = fake.ffmpeg,
+                              .ffprobe = script("ffprobe-ns", "printf '{\"streams\":[{\"codec_name\":\"%s\",\"width\":16,\"height\":16,\"r_frame_rate\":\"4/1\","
+                                                              "\"avg_frame_rate\":\"4/1\",\"nb_frames\":\"8\"}]}' \"$(readlink /proc/self/ns/net)\"\n"),
+                              .unshare = unshare};
+    const std::string own = std::filesystem::read_symlink("/proc/self/ns/net").string();
+    CHECK(u::probe_video("bytes", apart, 10, vi, err) && vi.codec.starts_with("net:[") && vi.codec != own,
+          "sandbox: the tool runs in a network namespace of its own (%s, the server's %s): %s", vi.codec.c_str(), own.c_str(), err.c_str());
+  }
+  const u::VideoTools past_8k{.ffmpeg = fake.ffmpeg,
+                              .ffprobe = script("ffprobe-big", "printf '{\"streams\":[{\"codec_name\":\"h264\",\"width\":8200,\"height\":4320,"
+                                                               "\"r_frame_rate\":\"4/1\",\"avg_frame_rate\":\"4/1\",\"nb_frames\":\"8\"}]}'\n")};
+  CHECK(!u::probe_video("bytes", past_8k, 10, vi, err) && err.find("8192 x 4320") != std::string::npos, "sandbox: frames past 8K refused: %s", err.c_str());
+  size_t got = 0;
+  CHECK(!u::decode_video_frames("bytes", fake, {0}, 10, [](size_t, u::Image &&) { return true; }, got, err) &&
+            err.find("unexpected frame format") != std::string::npos,
+        "sandbox: a frame header past any frame size is refused: %s", err.c_str());
+  std::filesystem::remove_all(dir);
+  u::VideoTools tools;
+  std::string why;
+  if (!u::find_video_tools("ffmpeg", tools, why)) {
+    std::printf("  sandbox: %s (the real decoder's cases skipped)\n", why.c_str());
+    return;
+  }
+  CHECK(!u::probe_video("ffconcat version 1.0\nfile 'clip.mp4'\n", tools, 10, vi, err) && err.find("not on whitelist") != std::string::npos,
+        "sandbox: a concat script is refused by the format allow-list: %s", err.c_str());
+  // a clip with a sound track: the decoder allow-list holds the audio decoders ffprobe opens too
+  const std::string clip = (std::filesystem::temp_directory_path() / ("xen-av-" + std::to_string(::getpid()) + ".mp4")).string();
+  const std::string cmd = "'" + tools.ffmpeg + "' -nostdin -loglevel error -y -f lavfi -i testsrc2=size=32x32:rate=10:duration=1 -f lavfi -i "
+                          "sine=frequency=440:duration=1 -c:v mpeg4 -c:a aac -shortest '" + clip + "'";
+  const int rc = std::system(cmd.c_str());
+  const std::string bytes = read_all(clip);
+  std::filesystem::remove(clip);
+  CHECK(rc == 0 && u::probe_video(bytes, tools, 10, vi, err) && vi.codec == "mpeg4" && vi.width == 32,
+        "sandbox: an mp4 with an aac track is read (exit %d): %s", rc, err.c_str());
+}
+
 // The 27B's M-RoPE over text + an image + a video (the processor's layout: outer markers, per frame a timestamp and its
 // markers): each frame of a video takes the positions of an image of its grid (the reference splits a video into frames),
 // Mrope:row over the store's per-frame entries == HF get_rope_index (types 1 image, 2 video).
@@ -279,6 +347,7 @@ int main(int argc, char **argv) {
   golden_cases(dir, tokdir);
   mrope_cases(dir + "/mrope");
   long_video_cases();
+  tool_sandbox_cases();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -17,6 +17,7 @@
 #include "router.hpp"
 #include "secrets.hpp"
 #include "settings.hpp"
+#include "xenithium/server/local_caller.hpp"
 #include "xenithium/settings/env_file.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/sha256.hpp"
@@ -25,10 +26,6 @@ namespace xenithium::launch::web {
 
 namespace {
 
-constexpr size_t kMinTokenChars = 16;
-constexpr size_t kMaxTokenChars = 256;
-// Fewer distinct characters than this is a pattern, not a token (the app's own rule: lib/logic/access.ts badToken).
-constexpr size_t kMinDistinctChars = 6;
 constexpr size_t kSaltBytes = 16;
 constexpr size_t kSessionBytes = 32;
 constexpr int kMaxPort = 65535;
@@ -158,22 +155,15 @@ json::Value AccessRecord::to_json() const {
   return jobj({{"auth", jstr_or_null(auth)}, {"salt", jstr(salt)}, {"sha256", jstr(sha256)}, {"changed_at_ms", jint_or_null(changed_at_ms)}});
 }
 
-std::optional<std::string> token_problem(std::string_view token) {
-  if (!token.empty() && (token.front() == ' ' || token.back() == ' ')) return "Remove the spaces at its start or end.";
-  if (token.size() < kMinTokenChars) return "Use at least " + std::to_string(kMinTokenChars) + " characters.";
-  if (token.size() > kMaxTokenChars) return "Use at most " + std::to_string(kMaxTokenChars) + " characters.";
-  if (std::ranges::any_of(token, [](unsigned char c) { return c < 0x21 || c > 0x7e; })) return "Use letters, digits and symbols, without spaces.";
-  if (std::set<char>(token.begin(), token.end()).size() < kMinDistinctChars) return "Use more different characters.";
-  return std::nullopt;
-}
-
-AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env)
+AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env, SessionLimits limits)
     : bind_(std::move(bind)),
       env_(std::move(env)),
+      limits_(limits),
       store_(store),
       file_path_(std::move(console_env)),
       held_salt_(random_hex(kSaltBytes)),
-      file_(SignInLines::read(file_path_)) {
+      file_(SignInLines::read(file_path_)),
+      failures_({.free_attempts = kFreeAttempts, .max_wait = kMaxBackoff, .memory = limits.failure_memory, .max_clients = limits.max_failing_addresses}) {
   if (env_.token) env_hash_ = hash_of(held_salt_, *env_.token);
   if (file_.token) file_hash_ = hash_of(held_salt_, *file_.token);
   if (is_wildcard(bind_.host)) local_addresses_ = machine_addresses();
@@ -257,6 +247,17 @@ void AccessControl::check_host(const http::Request &req) const {
                        ". Open it by its address, or add the name to XEN_CONSOLE_HOSTS in config/console.env and restart the console.");
 }
 
+void AccessControl::check_relayed(const http::Request &req) const {
+  if (decision().auth) return;  // a token, or sign-in turned off on purpose: the operator decided who gets in
+  if (const http::Header *relayed = server::proxy_header(req))
+    throw ApiError(status::kForbidden, "relayed",
+                   "This console has no sign-in token, and this request came through a proxy (it carries " + relayed->name +
+                       "): everyone the proxy lets in would control the console. Set XEN_CONSOLE_TOKEN in config/console.env (16 to 256 characters) "
+                       "and run scripts/console.sh restart, or set XEN_CONSOLE_AUTH=off there to leave it open on purpose.");
+}
+
+bool AccessControl::from_this_machine(const http::Request &req, const Peer &peer) { return peer.loopback && !server::proxy_header(req); }
+
 void AccessControl::check_write_header(const http::Request &req) const {
   if (req.method == "GET" || req.method == "HEAD") return;
   const std::string *mark = req.header("x-xenithium-console");
@@ -281,7 +282,8 @@ bool AccessControl::signed_in(const http::Request &req) const {
   const std::optional<std::string> s = session_of(req);
   if (!s) return false;
   std::lock_guard<std::mutex> g(mu_);
-  return sessions_.contains(*s);
+  const auto it = sessions_.find(*s);
+  return it != sessions_.end() && std::chrono::steady_clock::now() - it->second < limits_.max_age;
 }
 
 void AccessControl::check_session(const http::Request &req) const {
@@ -289,33 +291,38 @@ void AccessControl::check_session(const http::Request &req) const {
 }
 
 std::string AccessControl::new_session_locked() {
+  if (!sessions_.empty() && sessions_.size() >= limits_.max_sessions)
+    sessions_.erase(std::ranges::min_element(sessions_, {}, [](const auto &s) { return s.second; }));  // the oldest
   const std::string s = random_hex(kSessionBytes);
-  sessions_.insert(s);
+  sessions_.emplace(s, std::chrono::steady_clock::now());
   return cookie_for(s);
 }
 
-std::string AccessControl::sign_in(std::string_view token, const Peer &peer) {
-  const auto now = std::chrono::steady_clock::now();
-  {
-    std::lock_guard<std::mutex> g(mu_);
-    if (const auto it = failures_.find(peer.address); it != failures_.end() && it->second.count >= kFreeAttempts) {
-      const auto wait = std::min<std::chrono::seconds>(kMaxBackoff, std::chrono::seconds(it->second.count - kFreeAttempts + 1));
-      if (const auto left = it->second.last + wait - now; left > std::chrono::steady_clock::duration::zero()) {
-        const auto left_s = std::chrono::duration_cast<std::chrono::seconds>(left).count() + 1;
-        throw ApiError(status::kTooManyRequests, "too_many_attempts",
-                       "Too many wrong tokens from this address. Wait " + std::to_string(left_s) + " s, then try again.");
-      }
-    }
-  }
-  const bool ok = !token_required() || token_matches(token);
+AccessControl::Held AccessControl::held() const {
   std::lock_guard<std::mutex> g(mu_);
-  if (!ok) {
-    Failures &f = failures_[peer.address];
-    ++f.count;
-    f.last = now;
+  return {.sessions = sessions_.size(), .failing_addresses = failures_.clients()};
+}
+
+void AccessControl::expire_locked(std::chrono::steady_clock::time_point now) {
+  std::erase_if(sessions_, [&](const auto &s) { return now - s.second >= limits_.max_age; });
+  failures_.expire(now);
+}
+
+std::string AccessControl::sign_in(std::string_view token, const http::Request &req, const Peer &peer) {
+  const auto now = std::chrono::steady_clock::now();
+  const std::string client = server::backoff_client(peer.address, peer.loopback, req);
+  // One critical section from the backoff check to the count: parallel tries from one address all see each other.
+  std::lock_guard<std::mutex> g(mu_);
+  expire_locked(now);
+  if (const auto left = failures_.wait_left(client, now))
+    throw ApiError(status::kTooManyRequests, "too_many_attempts",
+                   "Too many wrong tokens from this address. Wait " + std::to_string(util::wait_seconds(*left)) + " s, then try again.");
+  if (!token_required()) return cookie_for(random_hex(kSessionBytes));  // nothing to check later: nothing kept
+  if (!token_matches(token)) {
+    failures_.note_failure(client, now);
     throw ApiError(status::kUnauthorized, "unauthorized", "That is not the console sign-in token. Check it and try again.");
   }
-  failures_.erase(peer.address);
+  failures_.forget(client);
   return new_session_locked();
 }
 
@@ -396,7 +403,7 @@ void AccessControl::write_store_decision(const std::optional<std::string> &token
 json::Value AccessControl::change(const json::Value &body, const http::Request &req, const Peer &peer, std::optional<std::string> &cookie) {
   if (env_.token || env_.auth) throw ApiError(status::kForbidden, "forbidden", string_at(describe(req), "cannot_change_reason").value_or(""));
   // With no token, only this machine may set one: nobody on the network can lock the operator out.
-  if (!token_required() && !peer.loopback)
+  if (!token_required() && !from_this_machine(req, peer))
     throw ApiError(status::kForbidden, "forbidden", "Only this machine can change access while no sign-in token is set. Open the console on the machine itself.");
   const std::optional<std::string> auth = string_at(body, "auth");
   std::optional<std::string> token;

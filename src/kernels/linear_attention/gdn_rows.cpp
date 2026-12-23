@@ -47,8 +47,10 @@ template <int VH>
 class GrNormQuant;
 
 // Step 6 and the out projection's per-row int8 quantiser (pf_dense's PfA8::row form) in one launch: one work-group of
-// VH items per row, item hv computes value head hv's gated norm, rounds to bf16, reduces row amax in SLM, and writes
-// int8 codes + row scale identical to pf_a8_quantize on y.
+// VH items per row, item hv computes value head hv's gated norm (norm_value, step 6's expression), rounds it to bf16 as
+// step 6 stores it, and the items' maxima meet in SLM; then every item quantises its 128 values with the row's scale,
+// s = amax / 127, q = rne(v x (127 / amax)) clamped to +-127 (an all-zero row: q = 0, s = 0), the quantiser's own
+// expressions on the same bf16 values. The row's int8 codes and scale are what pf_a8_quantize makes of step 6's y.
 template <int VH, class NormValue>
 sycl::event norm_quant_rows(sycl::queue &q, int m, NormValue norm_value, int8_t *codes, float *row_scale) {
   constexpr int kRowW = VH * kD;
@@ -70,8 +72,10 @@ sycl::event norm_quant_rows(sycl::queue &q, int m, NormValue norm_value, int8_t 
   });
 }
 
+// The value-head counts norm_quant_rows is built for (one item a head, at most 32 items a work-group).
 constexpr bool norm_quant_heads(int vh) { return vh == 16 || vh == 32; }
 
+// gdn_rows_out's body; a8: the out GEMM's W8A8 scratch (null = W8A16), PfA8::ready = it holds the m rows' codes already
 GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &w, const GdnRowsScratch &sc, const PfA8 *a8, const PairRowsWire *wire,
                     int wire_parity, bf16 *out);
 
@@ -319,8 +323,10 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   const bool w4q = w.qkvz4.w != nullptr;
   // The int8 qkvz GEMM stores yq as bf16 (half its bytes, written and read). Every reader rounds yq to bf16 on load
   // (round_bf16), so a bf16 store (the GEMM's own round to nearest even) gives the same bits. The W4 GEMM and a qkvz
-  // computed before the call (qkvz_ready) leave it fp32.
-  const bool y16 = !w4q && !sc.qkvz_ready;
+  // computed before the call (qkvz_ready) leave it fp32, and so does an in_proj_qkv adapter delta: gdn_lora_qkv adds
+  // an fp32 delta into yq after the GEMM.
+  const bool qkv_lora = w.lora && w.lora->qkv();
+  const bool y16 = !w4q && !sc.qkvz_ready && !qkv_lora;
   const bf16 *yh = reinterpret_cast<const bf16 *>(sc.yq);
   const int H = s.hidden, vh = s.vh(), kh = s.kh(), KW = s.key_w(), VW = s.val_w(), CC = s.conv_ch(), ldy = w.qkvz.n,
             ldab = s.ab_n();
@@ -340,6 +346,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
     ev.qkvz = traced(GdnStage::projections, w4q ? w4a16_gemm_pf(q, m, x, H, w.qkvz4.w, w.qkvz4.scales, sc.yq, ldy, w.qkvz4.n, H)
                                                 : pf_dense(q, m, w.qkvz, x, H, y16 ? PfOut{nullptr, reinterpret_cast<bf16 *>(sc.yq), ldy} : PfOut{sc.yq, nullptr, ldy},
                                                            sc.x8.ready ? &sc.x8 : sc.a8.on()));
+  if (!sc.qkvz_ready && qkv_lora) ev.qkvz = traced(GdnStage::projections, gdn_lora_qkv(q, m, x, w, sc.yq));  // (qkvz_ready: the caller's)
 
   // 2 a | b dots (gdn_rows_ab), unless the rows' owners made them
   if (!sc.ab_in) traced(GdnStage::projections, gdn_rows_ab(q, s, m, x, w, sc.ab, ldab));
@@ -520,8 +527,10 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   // and, with sc.fused_norm, the row core its own, so no o row reaches memory. Without sc.fused_norm the row core
   // stores its rows' o and step 6 norms them.
   const bool fold = st.pos >= 0 && gdn_scan_max_chunks(m) > 0;
-  // One card's int8 out projection on W8A8 per row takes its codes from norm_quant_rows: both the scan and the row core
-  // store o so norm_quant_rows norms every row directly into the out GEMM's int8 codes (y is never written).
+  // One card's int8 out projection on W8A8 per row takes its codes from norm_quant_rows: the scan and the row core then
+  // store o and leave the norm off the scan's serial chunk chain (the norm's reduction and sigmoid ran once per output tile
+  // there), and y never goes through memory. Not with out_later (another call's GEMM would reuse the a8 scratch before the
+  // out GEMM).
   const bool w4o = w.out4.w != nullptr;
   const bool norm_quant = fold && !wire && !sc.out_later && !w4o && sc.a8.q && sc.a8.row && w.out.kind == DenseKind::i8 && norm_quant_heads(vh);
   const bool rc_fuse = sc.fused_norm && !norm_quant;
@@ -555,7 +564,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
     const float *yq = sc.yq;
     bf16 *y = sc.y;
     const bool swish = s.swish;
-    auto norm_value = [=](int r, int hv) SYCL_ESIMD_FUNCTION {
+    auto norm_value = [=](int r, int hv) SYCL_ESIMD_FUNCTION {  // row r's value head hv before its bf16 store
       const esimd::simd<float, kD> ov = esimd::block_load<bf16, kD>(o + static_cast<size_t>(r) * VW + hv * kD);
       const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
       const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
@@ -568,7 +577,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
     auto norm = [=](int r, int hv) SYCL_ESIMD_FUNCTION {
       esimd::block_store<bf16, kD>(y + static_cast<size_t>(r) * VW + hv * kD, esimd::simd<bf16, kD>(norm_value(r, hv)));
     };
-    if (norm_quant) {
+    if (norm_quant) {  // every row (the row core's lead / trail rows and the scan's) into the out GEMM's int8 codes
       traced(GdnStage::norm, vh == 32 ? norm_quant_rows<32>(q, m, norm_value, sc.a8.q, sc.a8.s) : norm_quant_rows<16>(q, m, norm_value, sc.a8.q, sc.a8.s));
     } else if (!fold) {
       traced(GdnStage::norm, q.parallel_for<GrNorm>(sycl::range<1>(static_cast<size_t>(m) * vh), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
@@ -623,16 +632,17 @@ GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &
   auto out_gemm = [&](int lo, int rows) {
     const bf16 *ya = sc.y + static_cast<size_t>(lo) * VW;
     float *pp = sc.partial + static_cast<size_t>(lo) * H;
-    PfA8 at{};
+    PfA8 at{};  // codes made before the call (PfA8::ready, per row): the range's rows of them
     if (a8 && a8->ready) at = PfA8{.q = a8->q + static_cast<size_t>(lo) * VW, .s = a8->s + lo, .row = true, .ready = true};
     const PfA8 *a8_rows = a8 && a8->ready ? &at : a8;
     return traced(w4o ? w4a16_gemm_pf(q, rows, ya, VW, w.out4.w, w.out4.scales, pp, H, H, VW) : pf_dense(q, rows, w.out, ya, VW, PfOut{pp, nullptr, H}, a8_rows));
   };
-  if (wire && wire->split && wire->send) {
+  const bool out_lora = w.lora && w.lora->out.present();
+  if (wire && wire->split && wire->send && !out_lora) {  // (a LoRA out_proj: the plain sum)
     // the peer's rows first, their copy beside the own rows
     // (four cards = every other card's rows, [0, lo) and [hi, m); two: the peer's, the same launch)
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(s.card, m, &lo, &hi, wire->send->sp->cards);
+    const RowRange own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    const int lo = own.lo, hi = own.hi;
     if (lo > 0) out_gemm(0, lo);
     if (hi < m) out_gemm(hi, m - hi);
     ev.send = traced(pair_split_send(q, wire->send->side, s.card, m, H, sc.partial, *wire->send->sp, wire->send->seq));
@@ -640,6 +650,7 @@ GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &
   } else {
     ev.out = out_gemm(0, m);
   }
+  if (out_lora) ev.out = traced(lora_apply(q, m, sc.y, w.lora->out, sc.partial, H, *w.lora->scratch));  // the out delta before the sum
   if (!wire || !wire->split) ev.reduce = traced(pair_reduce_rows(q, m, H, sc.partial, wire, wire_parity, out));
   return ev;
 }

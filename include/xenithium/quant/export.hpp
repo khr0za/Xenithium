@@ -44,5 +44,9 @@ void gptq_unpack(const uint32_t *qweight, const uint16_t *scales, int n, int k, 
 // PLE int8 rows: bf16 [rows][dim] -> [rows][dim + 4]; returns the sum of squared errors and of
 // squared values (for the report).
 void ple_int8_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, double *err2, double *ref2);
+// PLE int4 rows: bf16 [rows][dim] -> [rows][kernels::ple_int4_row_bytes(dim)], the layout kernels/embed/ple_ref.hpp
+// defines (the server reads it there). Per group of 32, d = extreme * f / -8 (the signed largest-magnitude value), f the
+// clip in {1, .95, .9, .85, .8} with the least squared error. dim must be a multiple of 32.
+void ple_int4_rows(const uint16_t *src, int64_t rows, int dim, uint8_t *dst, double *err2, double *ref2);
 
 }  // namespace xenithium:quant

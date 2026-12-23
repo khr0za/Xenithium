@@ -21,7 +21,7 @@ struct AppConfig {
   std::string profiles_dir;  // named env files (default <root>/profiles)
   std::string bench_bin;  // the blueshift-bench binary (default <root>/build/blueshift-bench)
   std::string bench_runs;  // where its runs go and are listed from (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)
-  std::string experts_dir;  // MoE expert files, one folder per model (default <root>/.cache/experts; docs/server-env.md)
+  std::string experts_dir;  // MoE expert files, one folder per model (default: settings::experts_root, outside the checkout)
   std::string model_envs_dir;  // per-model settings files <id>.env (default <root>/models; docs/server-env.md)
   bool live = true;  // watch processes, launch and stop servers (off in tests)
 };

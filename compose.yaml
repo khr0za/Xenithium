@@ -1,7 +1,8 @@
 # Changed by khr0za.
 # Blueshift with Docker Compose (README.md, "Run with Docker Compose"):
 #
-#   mkdir -p .cache build/launch                # once: folders the containers write to
+#   mkdir -p .cache build/launch ~/.local/state/xenithium   # once: folders the containers write to
+#   chmod 700 build/launch                      # the launch settings, plans and logs: yours alone
 #   docker compose build                        # the image (first build ~6 min on 32 cores)
 #   docker compose up -d server                 # the OpenAI-compatible server, settings from ./server.env
 #   docker compose run --rm launch              # the launcher TUI, as on the host
@@ -16,17 +17,23 @@
 # - your home folder at the same path and HOME = yours: every ~/... path (checkpoints, XEN_MODELS_DIR, drafters) works;
 #   scripts/docker.sh adds XEN_MODELS_DIR / XEN_MODEL folders outside it (compose.mounts.yaml in .cache/);
 # - the project's server.env, models/ (your settings files and the presets), .cache/, build/launch/ (the launcher's state)
-#   and config/ (the console's settings) are the host's files;
+#   and config/ (the console's settings) are the host's files, and so is $XDG_STATE_HOME/xenithium (default
+#   ~/.local/state/xenithium: the learned hot-expert rankings, kept outside the checkout);
 # - the host's process table (pid: host): the launcher sees, stops and restarts any blueshift-server, native or in a
 #   container, and start-server.sh refuses while one runs, as on the host;
 # - the host's network (no port mapping): XEN_HOST / XEN_PORT in server.env apply as they do natively.
+# The `server` service gets less, since it is a network service: what takes over its process holds what it holds. It
+# reads the checkpoints (XEN_CHECKPOINTS, default your home folder: set it to the folder that holds them to leave the
+# rest out) and the project's settings, writes only .cache/, build/launch/ and $XDG_STATE_HOME/xenithium, and sees its
+# own processes alone (a server started on the host is not seen before the load; the cards' memory then refuses the
+# second one).
 # Not the host's Docker socket: a process holding it can start a privileged container and so is root on the host, and
 # the server is a long-lived network service. Without it the "containers hold the cards" checks cannot see other
 # containers: start-server.sh and make-hot-rank.sh say so and go on (as on a host without Docker), bench.sh and the
 # bake scripts refuse, test.sh skips the GPU gates, the launcher shows "docker ?". compose.docker-socket.yaml gives the
 # socket to launch and tools only (XEN_DOCKER_SOCKET=1 scripts/docker.sh); the server service never gets it.
 # Variables (set by scripts/docker.sh; plain `docker compose` takes them from the shell or ./.env): XEN_UID, XEN_GID,
-# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_SETTINGS (and XEN_DOCKER_GID for compose.docker-socket.yaml).
+# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_SETTINGS, XEN_CHECKPOINTS (and XEN_DOCKER_GID for compose.docker-socket.yaml).
 
 x-blueshift: &blueshift
   image: blueshift:beta
@@ -46,24 +53,42 @@ x-blueshift: &blueshift
   devices:
     - /dev/dri:/dev/dri
   network_mode: host
-  pid: host
   ulimits:
     memlock: -1
-  environment:
+  environment: &xenithium-environment
     HOME: ${HOME}
+    # learned hot-expert rankings live in $XDG_STATE_HOME/xenithium/experts, the same folder as on the host
+    XDG_STATE_HOME: ${XDG_STATE_HOME:-${HOME}/.local/state}
     XEN_SETTINGS: ${XEN_SETTINGS:-}
     ZE_AFFINITY_MASK: ${ZE_AFFINITY_MASK:-}
   volumes:
     - ${HOME}:${HOME}                                      # checkpoints, models folder, drafters: ~/... as on the host
     - .:/work                                              # server.env (the launcher rewrites it in place)
     - ./models:/opt/xenithium/models                       # per-model settings files
-    - ./.cache:/opt/xenithium/.cache                       # learned hot-expert rankings (MoE models)
+    - ./.cache:/opt/xenithium/.cache                       # rankings of older versions (copied out at start)
+    - ${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium:${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium  # learned hot-expert rankings
     - ./build/launch:/opt/xenithium/build/launch           # the launcher's state, shared with the host's launcher
     - ./config:/opt/xenithium/config                       # the console's settings (console.env), as on the host
 
 services:
   server:
     <<: *blueshift
+    environment:
+      <<: *xenithium-environment
+      # the GPU driver's and SYCL's kernel caches: the home folder is read-only here
+      XDG_CACHE_HOME: /opt/xenithium/.cache/xdg
+    volumes:
+      - type: bind                                         # checkpoints, drafters, adapters: read only
+        source: ${XEN_CHECKPOINTS:-${HOME}}
+        target: ${XEN_CHECKPOINTS:-${HOME}}
+        read_only: true
+        bind:
+          create_host_path: false
+      - .:/work:ro                                         # the settings file
+      - ./models:/opt/xenithium/models:ro                  # per-model settings files, the API keys file
+      - ./.cache:/opt/xenithium/.cache                     # the kernel caches, rankings of older versions (copied out at start)
+      - ${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium:${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium  # learned hot-expert rankings (written)
+      - ./build/launch:/opt/xenithium/build/launch         # the launcher's state, shared with the host's launcher
     command: ["scripts/start-server.sh"]
     stop_grace_period: 30s
     healthcheck:
@@ -81,6 +106,7 @@ services:
     <<: *blueshift
     profiles: ["console"]
     command: ["scripts/console.sh", "run"]
+    pid: host                                              # the host's process table (above)
     # the console stops servers started natively too (Stop on the Serve screen), which needs the host's rules (launch)
     security_opt:
       - apparmor=unconfined
@@ -89,6 +115,7 @@ services:
     <<: *blueshift
     profiles: ["tools"]
     command: ["scripts/launch.sh"]
+    pid: host                                              # the host's process table (above)
     # Docker's AppArmor profile only lets a container signal processes of other containers; the launcher also stops
     # servers started natively (x in the Logs tab), which needs the host's rules
     security_opt:
@@ -101,5 +128,6 @@ services:
     profiles: ["tools"]
     entrypoint: ["/opt/xenithium/docker/entrypoint.sh", "bash", "-c", 'PATH=/opt/xenithium/build:$$PATH exec "$$@"', "tools"]
     command: ["bash"]
+    pid: host                                              # the host's process table (above)
     stdin_open: true
     tty: true

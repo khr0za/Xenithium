@@ -215,6 +215,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   mo.slots = N;
   mo.context = std::max<int64_t>(context, P + 97LL * K + 4LL * G + 64);
   mo.kv = probe_kv(kv_bytes);
+  mo.mtp_kv = mo.kv;  // the MTP layer's KV in the target's dtype, as the server loads it
   mo.graphs = graphs;
   mo.threads = threads;
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;
@@ -230,6 +231,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, tp_devices("serve", true));  // --tp 1 (device 0)
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   q38::StepModelAdapter ad(m);
   ad.set_step_rows(g_step_rows);
@@ -380,12 +382,25 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
     return 0;
   }
 
-  // ---- 1 reference: each prompt alone, the whole prompt in one prefill call ----
+  // A whole prompt on slot 0 in calls of at most `most` rows, none under snap_align rows where the prompt has more: such a
+  // call runs the GDN row core, not the chunked scan, and gives other bits (the engine's budgeted calls keep this rule).
+  const int align = std::max(1, ad.snap_align()), chunk = m.prefill_chunk();
+  auto prefill_in_calls = [&](const std::vector<int32_t> &p, int most) {
+    const int n = static_cast<int>(p.size());
+    ad.begin(0);
+    for (int at = 0; at < n;) {
+      const int left = n - at;
+      int rows = std::min(most, left);
+      if (const int rest = left - rows; rest > 0 && rest < align) rows = left <= chunk ? left : (left - align) / align * align;
+      ad.prefill(0, p.data() + at, rows, at + rows < n ? p[static_cast<size_t>(at + rows)] : -1);
+      at += rows;
+    }
+  };
+
+  // ---- 1 reference: each prompt alone, in as few prefill calls as the chunk allows ----
   std::vector<std::vector<int32_t>> ref(static_cast<size_t>(K));
   for (int i = 0; i < K; ++i) {
-    const auto p = prompt_of(i, P + 97 * i);
-    ad.begin(0);
-    ad.prefill(0, p.data(), static_cast<int>(p.size()), -1);
+    prefill_in_calls(prompt_of(i, P + 97 * i), chunk);
     int32_t t = ad.prefill_pick();
     auto &r = ref[static_cast<size_t>(i)];
     r.push_back(t);
@@ -421,7 +436,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
     s.wait(static_cast<size_t>(K));
     e.stop();
     rec.close_all();
-    int eq = 0, eq_whole = 0, split = 0;
+    int eq = 0, eq_whole = 0, split = 0, short_last = 0;
     for (int i = 0; i < K; ++i) {
       const auto p = prompt_of(i, P + 97 * i);
       const auto &calls = rec.by_len[p.size()];
@@ -440,8 +455,12 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
       const auto &got = s.toks[static_cast<uint64_t>(i + 1)];
       const bool ok = at == p.size() && got == r;
       eq += ok;
-      eq_whole += got == ref[static_cast<size_t>(i)];
-      if (got != ref[static_cast<size_t>(i)]) {  // the calls of a prompt that differs from its one-call reference
+      // a prompt the engine read with nothing decoding may end on a call under snap_align rows: other bits than the
+      // reference's, held to the replay of its own calls (eq) alone
+      const bool short_call = calls.size() > 1 && std::ranges::any_of(calls, [&](int n) { return n < align; });
+      short_last += short_call;
+      eq_whole += short_call || got == ref[static_cast<size_t>(i)];
+      if (got != ref[static_cast<size_t>(i)]) {  // the calls of a prompt that differs from its reference
         std::string cs;
         for (int n : calls) cs += " " + std::to_string(n);
         size_t d = 0;
@@ -454,11 +473,11 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
         std::printf("  prompt %d: first difference at token %zu of %zu (got %zu tokens)\n", i, d, r.size(), got.size());
       }
     }
-    std::printf("engine: %d of %d prompts were prefilled in more calls than one per 512-row chunk (stall budget %.0f ms); %d / %d equal the one-call reference\n", split, K,
-                stall_ms, eq_whole, K);
+    std::printf("engine: %d of %d prompts were prefilled in more calls than one per 512-row chunk (stall budget %.0f ms); %d / %d equal the reference (%d with a call under %d rows, not compared)\n", split, K,
+                stall_ms, eq_whole, K, short_last, align);
     // prefill rows no longer depend on the call boundaries, so the plain one-call
     // reference must hold too (needed the Recorder's replay)
-    check(eq_whole == K, "engine: budgeted prefill calls == the one-call reference, token for token (" + std::to_string(eq_whole) + " / " + std::to_string(K) +
+    check(eq_whole == K, "engine: budgeted prefill calls == the reference (as few calls as the chunk allows), token for token (" + std::to_string(eq_whole) + " / " + std::to_string(K) +
                              ", " + std::to_string(split) + " prompts split)");
     if (ad.draft_depth(1) > 0) {
       const auto st = e.stats();
@@ -898,15 +917,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
     const auto p = prompt_of(K - 1, P + 97 * (K - 1));
     const int n = static_cast<int>(p.size());
     auto run = [&](int piece, std::vector<float> &last, std::vector<int32_t> &toks) {
-      ad.begin(0);
-      // : as the engine sizes calls, no call is left with fewer than 64 rows after it (calls of
-      // fewer rows run the GDN row core, not the chunked scan: other bits)
-      for (int r0 = 0; r0 < n;) {
-        int c = std::min(piece, n - r0);
-        if (n - r0 - c > 0 && n - r0 - c < 64) c = n - r0;
-        ad.prefill(0, p.data() + r0, c, r0 + c < n ? p[static_cast<size_t>(r0 + c)] : -1);
-        r0 += c;
-      }
+      prefill_in_calls(p, piece);
       ad.prefill_logits(last);
       int32_t t = ad.prefill_pick();
       toks.assign(1, t);
@@ -918,7 +929,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
     };
     std::vector<float> whole, part;
     std::vector<int32_t> tw, tp;
-    run(n, whole, tw);
+    run(chunk, whole, tw);
     for (int piece : {64, 192, 256}) {
       run(piece, part, tp);
       double maxd = 0;
@@ -928,9 +939,9 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
         maxd = std::max(maxd, d);
         diff += d != 0;
       }
-      std::printf("split prefill: %d tokens in calls of %d vs one call: last-row logits differ in %zu of %zu (max |d| %.4g); 16 greedy tokens %s\n", n, piece,
+      std::printf("split prefill: %d tokens in calls of %d vs calls of the chunk: last-row logits differ in %zu of %zu (max |d| %.4g); 16 greedy tokens %s\n", n, piece,
                   diff, whole.size(), maxd, tp == tw ? "equal" : "differ");
-      check(diff == 0 && tp == tw, "split prefill: " + std::to_string(n) + " tokens in calls of " + std::to_string(piece) + " == one call (last row bit for bit, 16 greedy tokens)");
+      check(diff == 0 && tp == tw, "split prefill: " + std::to_string(n) + " tokens in calls of " + std::to_string(piece) + " == calls of the chunk (last row bit for bit, 16 greedy tokens)");
     }
   }
   check(m.wire_errors() == 0, "no mailbox timeout");

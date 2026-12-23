@@ -21,13 +21,16 @@ namespace {
 using namespace gdn_detail;
 
 // The core for this call: 4-row segments here, 8-row segments or an 8-row log in gdn_core8.cpp (both 128 GRF), past 8
-// rows the 16-row tree core (the 256-GRF library).
+// rows the 16-row tree core (the 256-GRF library), or one sequence's 9-16 rows as two calls of the 8-row tree core where
+// the card's launch rule picks them (gdn_core16_form.hpp). An 8-row tree step keeps its only saved state where the
+// card's rule puts it (gdn_tree8_save.hpp).
 template <bool SWISH>
 sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                         bf16 *core_out) {
   const int sr = st.seg ? seg_size(rows, st.seg_rows) : rows;
   if (st.seg) {
     const GdnCore16Call call{.v_heads = s.vh(), .segments = seg_count(rows, st.seg_rows), .seg_rows = sr, .replay_max = st.accept_max};
+    // the profile only for a call the two-call form can take: every other step keeps its host path
     if (gdn_core16_chunkable(call) && gdn_core16_form(rt::launch_profile(q.get_device()), call) == GdnCore16Form::rows8x2)
       return core_launch_chunk16<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   }
@@ -46,6 +49,15 @@ sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 
 size_t gdn_S_elems(const GdnShape &s) { return static_cast<size_t>(s.vh()) * s.v_dim * s.k_dim; }
 size_t gdn_win_elems(const GdnShape &s) { return 3ull * s.conv_ch(); }
 size_t gdn_tree_S_elems(const GdnShape &s, int rows) { return static_cast<size_t>(rows) * gdn_S_elems(s); }
+
+sycl::event gdn_lora_qkv(sycl::queue &q, int m, const bf16 *x, const GdnWeights &w, float *y) {
+  sycl::event e;
+  if (!w.lora) return e;
+  if (!w.lora->scratch) throw std::invalid_argument("gdn_lora_qkv: the layer's deltas carry no scratch");
+  for (const LoraModule *lm : {&w.lora->q, &w.lora->k, &w.lora->v})  // one input, three sections of the projection's row
+    if (lm->present()) e = lora_apply(q, m, x, *lm, y, w.qkvz.n, *w.lora->scratch);
+  return e;
+}
 
 sycl::event gdn_state_reset(sycl::queue &q, const GdnShape &s, const GdnState &st) {
   q.memset(st.S, 0, gdn_S_elems(s) * sizeof(float));
@@ -81,9 +93,11 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   float *yproj = st.seg ? sc.y : st.y[parity];
   e.qkvz = w.qkvz4.w ? w4a16_gemm_rows(q, rows, x, w.qkvz4.w, w.qkvz4.scales, yproj, w.qkvz4.n, w.qkvz4.k, qkvz_ks)
                      : dense_gemm(q, rows, x, w.qkvz, yproj, qkvz_ks);
+  if (w.lora && w.lora->qkv()) e.qkvz = gdn_lora_qkv(q, rows, x, w, yproj);  // before the core (the pending log holds the delta)
   e.core = s.swish ? core_launch<true>(q, s, rows, x, w, st, parity, sc.y, sc.core) : core_launch<false>(q, s, rows, x, w, st, parity, sc.y, sc.core);
   e.out = w.out4.w ? w4a16_gemm_rows(q, rows, sc.core, w.out4.w, w.out4.scales, sc.partial, w.out4.n, w.out4.k, out_ks)
                    : dense_gemm(q, rows, sc.core, w.out, sc.partial, out_ks > 0 ? out_ks : kOutKSplit);
+  if (w.lora && w.lora->out.present()) e.out = lora_apply(q, rows, sc.core, w.lora->out, sc.partial, s.hidden, *w.lora->scratch);  // before the sum
   if (sc.pending) *sc.pending = PairSum{rows, s.hidden, sc.partial, wire, wire_parity, out};
   else e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;

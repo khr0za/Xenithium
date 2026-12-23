@@ -228,10 +228,10 @@ void test_moe_i8_w8a8_slm_parity() {
     k::i8_quantize_rows(wu.data(), I, H, uc.data(), us.data());
     k::i8_quantize_rows(wd.data(), H, I, dc.data(), ds.data());
 
-    const k::I8ExpertLayout lay = k::i8_expert_layout(H, I, cards);
+    const k::I8ExpertLayout lay = k::i8_expert_layout(H, I, {.start = 0, .len = IC});  // card 0
     std::vector<uint8_t> blob(lay.stride, 0);
     const k::I8ExpertSrc src{gc.data(), uc.data(), dc.data(), gs.data(), us.data(), ds.data()};
-    k::i8_pack_expert(lay, src, 0, blob.data());
+    k::i8_pack_expert(lay, src, blob.data());
 
     std::vector<float> x(kR * H);
     for (float &v : x) v = bfr(nd(rng) * 20.f);
@@ -240,7 +240,7 @@ void test_moe_i8_w8a8_slm_parity() {
     k::i8_quantize_act(x.data(), kR, H, kGroup, xq.data(), xs.data());
 
     // Reference gate_up + h quantization
-    const k::I8GateUpRef gu_ref = k::i8_gate_up_a8_ref(lay, src, 0, x.data(), kR);
+    const k::I8GateUpRef gu_ref = k::i8_gate_up_a8_ref(lay, src, x.data(), kR);
     std::vector<int8_t> hq_ref(kR * IC);
     std::vector<float> hs_ref(kR * NH);
     k::i8_quantize_act(gu_ref.h.data(), kR, IC, kHalfK, hq_ref.data(), hs_ref.data());
@@ -313,7 +313,7 @@ void test_moe_i8_w8a8_slm_parity() {
     if (hq_sim != hq_ref || hs_sim != hs_ref) ok_gu = false;
 
     // Simulate WG_DN x TW_DN double-buffered SLM down kernel vs i8_down_a8_ref
-    const k::I8DownRef dn_ref = k::i8_down_a8_ref(lay, src, 0, gu_ref.h.data(), kR);
+    const k::I8DownRef dn_ref = k::i8_down_a8_ref(lay, src, gu_ref.h.data(), kR);
     const std::vector<float> &y_ref = dn_ref.y;
     std::vector<float> y_sim(kR * H, 0.f);
     const int kTilesWg = WG_DN * TW_DN;

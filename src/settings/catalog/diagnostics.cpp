@@ -34,6 +34,17 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PF_LOG", .label = "Prefill call log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one log line per prompt-processing call, part and generation step."},
+    {.key = "XEN_VISION_PROFILE", .flag = "--vision-profile", .label = "Image encode profile", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::vision_profile>(), .value_hint = "0|1", .needs = {Capability::vision}, .hidden = true,
+     .brief = "Diagnostic: the log line of each image encode also splits the vision encoder's time by kind of step (attention, MLP, norms, "
+         "copies between cards, ...).\n"
+         "\n"
+         "`off`  the line gives the cards the image ran on, the time of the copies between them and the host time before the encode only\n"
+         "`on`  plus the split\n"
+         "\n"
+         "Takes (on): - time to first token of image requests: the server waits for every step of the encoder to finish before it queues the next. "
+         "Never use it to measure speed.\n"
+         "Output: identical."},
     {.key = "XEN_PF_PROFILE", .label = "Prefill profile", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kPfProfileChoices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
      .hidden = true,
@@ -121,6 +132,14 @@ constexpr Setting kEntries[] = {
          "the GDN prompt rows' norm, 32 the drafter pass's waits (set: every queue drains, not only the pass's graphs end).\n"
          "\n"
          "Use it to time a fused launch against the launches it replaced, and to find the fused launch that a GPU gate fails on."},
+    {.key = "XEN_EXPERT_STATS", .label = "Expert read counters", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::expert_tiering}, .hidden = true,
+     .brief = "qwen38 diagnostic: counts where the decode steps read each routed expert from (hot, lent or cached in VRAM, or host memory over "
+         "PCIe) and what the prompt calls fetch. The log gets one `engine: experts:` line with every periodic `engine:` line: blob reads per step "
+         "and per token by place, the MB read from host memory per step, and the share of the median step those reads take at the host-read "
+         "rate measured at load. `XEN_DEC_PROFILE` turns it on too.\n"
+         "\n"
+         "Takes: - a little decode speed (a 40 KB copy every four steps)."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `160` "
@@ -245,43 +264,38 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::moe_numerics}, .hidden = true,
      .brief = "Probe switch: the rows per call from which the int8 dense prefill GEMMs try oneDNN (0 = off). Servers set the route themselves; a value "
          "here is only its initial state."},
-    {.key = "XEN_GDN_SCAN_PF", .label = "GDN scan L1 prefetch", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+    {.key = "XEN_LAUNCH_FORMS", .label = "Forced launch forms", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
-     .brief = "Prompt GDN scan: L1 prefetch of the fused norm's z rows and of the next chunk's staged blocks.\n"
+     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the cards (their Xe cores; "
+         "for `pair-rows`, whether the two cards differ), as `rule=form` entries separated by commas. The load log's `profile:` line names what is "
+         "forced.\n"
          "\n"
-         "`empty`  on (the default)\n"
-         "`0`  off\n"
+         "`empty`  every rule decides (the default)\n"
+         "`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core\n"
+         "`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core\n"
+         "`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group\n"
+         "`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block\n"
+         "`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core\n"
+         "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
+         "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
+         "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
+         "`pair-rows=even`  qwen38 on two cards: each card owns half of a prompt call's rows, as cards that are alike do\n"
+         "`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards\n"
          "\n"
-         "Output: identical (prefetches only)."},
-    {.key = "XEN_GDN_SCAN_SLM80", .label = "GDN scan 80 KB staging", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .hidden = true,
-     .brief = "Prompt GDN scan state kernel: the old 80 KB SLM staging (one work-group an Xe-core) instead of 64 KB (two).\n"
+         "Output: identical (every form gives the same bits)."},
+    {.key = "XEN_W8_STREAM", .label = "8-bit expert reads past L2", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .needs = {Capability::moe_numerics}, .hidden = true,
+     .brief = "How a decode step reads the 8-bit experts (FP8 or int8) that at most 8 of its rows use.\n"
          "\n"
-         "`empty`  64 KB (the default)\n"
-         "`1`  80 KB\n"
-         "\n"
-         "Output: identical."},
-    {.key = "XEN_QSA_SCORE_Q", .label = "QSA prompt score in quads", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
-     .brief = "qwen38 prompt QSA score: a work-group scores 4 consecutive 4-row groups from one K load.\n"
-         "\n"
-         "`empty`  on (the default)\n"
-         "`0`  one group a work-group\n"
-         "\n"
-         "Output: identical (the same DPAS sequence)."},
-    {.key = "XEN_QSA_SEL_BATCH", .label = "QSA prompt select batches", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
-     .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
-     .brief = "qwen38 prompt QSA score + select: as many 64-row batches a launch as the score buffer holds at the call's stride.\n"
-         "\n"
-         "`empty`  on (the default)\n"
-         "`0`  64 rows a launch\n"
+         "`0`  through the L2 cache, 8 rows per call\n"
+         "`1`  past the L2 cache with a prefetch, on the rows in use\n"
          "\n"
          "Output: identical."},
     {.key = "XEN_MOE_COMBINE_CI", .label = "MoE prompt combine chunks", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 8, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::moe_numerics}, .hidden = true,
      .brief = "The one-card MoE prompt combine: 64-column chunks per work item (1, 2, 4 or 8).\n"
          "\n"
-         "`empty`  4 (the default)\n"
+         "`empty`  the kernel's choice for the hidden size (the default)\n"
          "\n"
          "Output: identical."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
