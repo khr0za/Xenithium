@@ -67,7 +67,7 @@ model::VisionConfig VisionConfig::store_config() const {
   s.present = true;
   s.depth = layers, s.hidden = hidden, s.heads = heads, s.inter = inter, s.out_hidden = text_hidden;
   s.patch = patch, s.merge = merge, s.temporal = temporal;
-  s.image_token = image_token;
+  s.image_token = image_token, s.image_open = "<|image_start|>", s.image_close = "<|image_end|>";
   return s;
 }
 

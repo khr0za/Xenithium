@@ -357,6 +357,7 @@ class VisionHook final : public server::MediaHook {
     return hand_out(st_.add(std::move(scaled), err, spent), out);
   }
   int32_t image_token() const override { return st_.image_token(); }
+  std::pair<std::string_view, std::string_view> image_marks() const override { return {st_.config().image_open, st_.config().image_close}; }
   int64_t max_pixels() const override { return st_.max_pixels; }
   std::optional<Stats> stats() const override {
     const arch::VisionStore::Stats s = st_.stats();

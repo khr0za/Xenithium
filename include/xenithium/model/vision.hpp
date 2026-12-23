@@ -37,6 +37,9 @@ struct VisionConfig {
   std::vector<int> deepstack;  // deepstack_visual_indexes (must be empty: not served)
   int image_token = -1, vision_start = -1, vision_end = -1;
   int video_token = -1;
+  // Special tokens that the processor puts around an image's ids and the chat template does not print (Muse). Empty: the
+  // template prints its own.
+  std::string image_open, image_close;
   // the video processor (video_preprocessor_config.json): pixels over all sampled frames, frames per second
   // sampled, the frame count's bounds
   int64_t video_min_pixels = 4096, video_max_pixels = 25165824;

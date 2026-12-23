@@ -2556,10 +2556,16 @@ struct Server::Impl final : core::EventSink {
                                       std::to_string(imgs.size()) + " images and " + std::to_string(vids.size()) + " videos",
                              "BadRequestError", "messages"});
         std::vector<int32_t> expanded;
+        const auto marks = cfg.media->image_marks();
+        const auto put_mark = [&](std::string_view mark) {
+          if (!mark.empty()) expanded.push_back(tok.token_id(mark));
+        };
         size_t k = 0, j = 0;
         for (int32_t t : prompt) {
           if (t == pad) {
+            put_mark(marks.first);
             for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+            put_mark(marks.second);
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {

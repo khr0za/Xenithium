@@ -3638,6 +3638,8 @@ struct FakeMediaBase : xenithium::server::MediaHook {
     return s;
   }
   int32_t image_token() const override { return pad; }
+  std::pair<std::string_view, std::string_view> marks;
+  std::pair<std::string_view, std::string_view> image_marks() const override { return marks; }
   int64_t max_pixels() const override { return 1 << 20; }
   // a video = 2 frames of 3 ids each, with their timestamps
   int32_t vpad = -1, vs = -1, ve = -1;
@@ -3791,6 +3793,18 @@ void test_images(const std::string &tokdir) {
     expect(timed && images == 2 && enc_s == 1.5 && build_s == 0.25 && decode_s > 0 && line("xenithium:vision_cache_hits_total") == 1,
            "server: images get their fetch / decode ms; /metrics has the xenithium:vision_* counters (" + std::to_string(images) + " images, " +
                std::to_string(enc_s) + " s encode, decode " + std::to_string(decode_s) + " s)");
+  }
+  {  // a model whose template prints the bare placeholder (Muse) names the marks that its processor adds
+    media.marks = {"<|im_start|>", "<|im_end|>"};
+    const int64_t first = media.next;
+    post(r.base + "/v1/chat/completions", body(img_obj), &st);
+    media.marks = {};
+    std::lock_guard<std::mutex> lk(rec.mu);
+    const auto &ids = rec.got.back().first;
+    const auto at = std::find(ids.begin(), ids.end(), static_cast<int32_t>(first));
+    const auto after = std::find_if(at, ids.end(), [&](int32_t t) { return t < first; });
+    expect(st == 200 && at != ids.begin() && at != ids.end() && at[-1] == tok.token_id("<|im_start|>") && after != ids.end() && *after == tok.token_id("<|im_end|>"),
+           "server: the hook's marks stand around an image's ids");
   }
   int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///tmp/a.png\"}}"), &s1);

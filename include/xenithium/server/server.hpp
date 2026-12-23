@@ -66,6 +66,8 @@ class MediaHook {
   virtual void remember_image(const util::Sha256::Digest &url_hash, const Tokens &image) { (void)url_hash, (void)image; }
   virtual bool known_image(const util::Sha256::Digest &url_hash, Tokens &out) { return (void)url_hash, (void)out, false; }
   virtual int32_t image_token() const = 0;
+  // Special tokens the server puts around each image's ids because the template does not print them; empty = none.
+  virtual std::pair<std::string_view, std::string_view> image_marks() const { return {}; }
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
   // each ("<1.5 seconds>"); the template prints one video placeholder token (video_token) per video, which the server
