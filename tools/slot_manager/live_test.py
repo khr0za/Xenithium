@@ -87,14 +87,16 @@ def servers():
 
 def refusal():
     for label, headers in (("no key", {}), ("wrong key", {"Authorization": "Bearer wrong"})):
-        c = http.client.HTTPConnection(A.host, A.port, timeout=30)
-        c.request("POST", "/v1/chat/completions", json.dumps({"model": Q, "messages": []}), headers)
-        try:
-            status = c.getresponse().status
-        except ConnectionError as e:  # the router refuses before it reads the body, and the close can overtake the 401
-            status = f"none, {e}"
-        c.close()
-        print("PASS" if status == 401 else "FAIL", f"{label}: HTTP {status}", flush=True)
+        got = []
+        for _ in range(20):
+            c = http.client.HTTPConnection(A.host, A.port, timeout=30)
+            try:
+                c.request("POST", "/v1/chat/completions", json.dumps({"model": Q, "messages": []}), headers)
+                got.append(c.getresponse().status)
+            except ConnectionError:  # the router refuses before it reads the body, and the close can overtake the 401
+                got.append("reset")
+            c.close()
+        print("PASS" if set(got) == {401} else "FAIL", f"{label}: {got.count(401)} x HTTP 401, {got.count('reset')} x connection reset, of {len(got)}", flush=True)
 
 
 def other():
@@ -220,11 +222,12 @@ def step_idle():
     refusal()
     if A.other:
         other()
-    a, b = together([(Q, "Write 400 words about rivers.", 3000), (M, "Write 400 words about rivers.", 3000)])
+    a, b = together([(m, "Explain in one short paragraph why rivers matter to cities.", 8000) for m in (Q, M)])
     both = min(a["end"], b["end"]) - max(a["start"], b["start"])
     print(f"{'PASS' if both > 0 and a['text'] and b['text'] else 'FAIL'} two models at the same time: overlap {both:.1f} s", flush=True)
     show(a)
     show(b)
+    sums((Q, M), 4)
     servers()
     unload()
 
