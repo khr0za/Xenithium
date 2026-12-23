@@ -68,7 +68,7 @@
       "server": "/home/agents/asrock-llm/build/xenithium-d57cc713/xenithium-server",
       "slots": 1,
       "streams": 4,
-      "context": 262144,
+      "context": 252928,
       "aliases": [
         "qwen38",
         "qwen3.8-27b"
