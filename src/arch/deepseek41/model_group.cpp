@@ -48,6 +48,7 @@
 #include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/attention/csa_pf_attn.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/kernels/comm/xgmi_keepalive.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
@@ -4765,7 +4766,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
-      q.memcpy(head_->res(c), G.card[c].res + last_r * W, W * 2);
+      k::copy_by_kernel(q, head_->res(c), G.card[c].res + last_r * W, W * 2);  // mhc_post must not overtake the copy
       k::mhc_post(q, hs, 1, head_->res(c), G.card[c].y + last_r * H, G.card[c].mix + last_r);
       prev[static_cast<size_t>(c)] = G.card[c].mix + last_r;  // F_39
     }
@@ -4784,7 +4785,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       std::vector<const k::MhcMix *> prev(static_cast<size_t>(nc_));
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
-        q.memcpy(head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
+        k::copy_by_kernel(q, head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
         k::mhc_post(q, hs, rows, head_->res(c), y_of(c, ch), mix_of(c, ch));
         prev[static_cast<size_t>(c)] = mix_of(c, ch);  // F_39
       }
