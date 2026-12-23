@@ -709,15 +709,15 @@ struct Server::Impl final : core::EventSink {
 
   std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
   core::PrefixAnchorCache prefix_anchors;  // byte-level BPE respelling for stable prefix-cache hits
-  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
+  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err, int32_t opener = -1) {
     std::lock_guard<std::mutex> lk(spec_mu);
     if (!cvocab) {
       const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
       cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
     }
-    std::string key = (raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
+    std::string key = (raw ? "c" : "s") + std::to_string(start_after) + (opener < 0 ? ":" : "o:") + json::dump(schema);
     if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err);
+    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err, opener);
     if (!spec) return nullptr;
     if (specs.size() >= 64) specs.clear();
     specs.emplace(std::move(key), spec);
@@ -2644,7 +2644,8 @@ struct Server::Impl final : core::EventSink {
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-      sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
+      const bool opens = chat && !thinking && think_begin >= 0 && think_end >= 0 && chat_fmt->opens_thinking();
+      sp.constraint = constraint_for(s, raw_choice, chat && (thinking || opens) ? think_end : -1, cerr, opens ? think_begin : -1);
       if (!sp.constraint)
         return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
     }
