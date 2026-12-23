@@ -99,7 +99,7 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
           }
           const int n = c - b * kR;  // this block's rows and those after it
           // The block on the launch's row count (8, or 1 for a 1-row step), its weights through L2.
-          // Registers of 128 at 8 rows: fp8t::dot's 76 + 16 (ag, au) = 92; i8t::chain_g32's 87 + 8 (the other of ag, au) = 95.
+          // Registers of 128 at 8 rows: fp8t::dot's 76 + 16 (ag, au) = 92; i8t::chain_g32's 78 + 8 (the other of ag, au) = 86.
           {
             constexpr int M = RC;
             constexpr int kA = M * kW;
@@ -109,14 +109,14 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_r
             const int g1 = (part + 1) * gm.G / KS;
             for (int g = part * gm.G / KS; g < g1; ++g) {
               const esimd::simd<bf16, M * kGroup> a = a_rows<M>(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
-              const ptrdiff_t ng = w8::gu_block(gm.TI, j, g, 0), nu = w8::gu_block(gm.TI, j, g, 1);
               if constexpr (F == MoeWeightFormat::i8g32) {
+                const ptrdiff_t ng = w8::gu_block(gm.TI, j, g, 0), nu = w8::gu_block(gm.TI, j, g, 1);
                 ag = i8t::chain_g32<M>(ag, block_at(codes, ng), i8t::block_scales(blob + lay.gu_scales, ng), a);
                 au = i8t::chain_g32<M>(au, block_at(codes, nu), i8t::block_scales(blob + lay.gu_scales, nu), a);
               } else {
                 const float sg = scl[g * 2 * gm.CB + cb] * kWiden, su = scl[g * 2 * gm.CB + gm.CB + cb] * kWiden;
-                ag += fp8t::dot<M>(block_at(codes, ng), a) * sg;
-                au += fp8t::dot<M>(block_at(codes, nu), a) * su;
+                ag += fp8t::dot<M>(block_at(codes, w8::gu_block(gm.TI, j, g, 0)), a) * sg;
+                au += fp8t::dot<M>(block_at(codes, w8::gu_block(gm.TI, j, g, 1)), a) * su;
               }
             }
             if constexpr (KS > 1) {
@@ -188,12 +188,12 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows
         esimd::simd<float, kA> acc(0.f);
         for (int g = 0; g < gm.CB; ++g) {
           const esimd::simd<bf16, M * kGroup> a = a_rows<M>(hbuf + static_cast<size_t>(g) * kGroup, gm.HW, ent);
-          const ptrdiff_t nb = w8::dn_block(gm.T, t, g);
           if constexpr (F == MoeWeightFormat::i8g32) {
+            const ptrdiff_t nb = w8::dn_block(gm.T, t, g);
             acc = i8t::chain_g32<M>(acc, block_at(codes, nb), i8t::block_scales(blob + lay.dn_scales, nb), a);
           } else {
             const float sd = scl[g * gm.HB + cb] * kWiden;
-            acc += fp8t::dot<M>(block_at(codes, nb), a) * sd;
+            acc += fp8t::dot<M>(block_at(codes, w8::dn_block(gm.T, t, g)), a) * sd;
           }
         }
         esimd::simd<float, kA> y = acc;

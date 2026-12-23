@@ -84,30 +84,30 @@ inline esimd::simd<float, R * kWidth> fold(esimd::simd<float, R * kWidth> acc, e
 }
 
 // W8A16 of a "w8g32" block: acc (M x 16 fp32) continued over its four 32-k groups in k order, each a DPAS chain of two
-// calls from zero (the codes of one load), then fold. sp: the block's scales.
-// Registers at M = 8: chain's 76 + 8 (sum) + 3 (scales) = 87.
+// calls from zero, then fold. sp: the block's scales. The codes come through L2 as w8t::load's, a call's 256 bytes at a
+// time with one call in advance: with two calls per load gate_up's 8-row items spill.
+// Registers at M = 8: 32 (A) + 8 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (sum) + 8 (acc) + 2 (scales) = 78.
 template <int M>
 inline esimd::simd<float, M * kWidth> chain_g32(esimd::simd<float, M * kWidth> acc, const uint8_t *wp, const bf16 *sp, esimd::simd<bf16, M * kGroup> a_group) SYCL_ESIMD_FUNCTION {
-  static_assert(w8t::kLoads == kScaleGroups && w8t::kLoadBytes == 2 * kCallBytes);
   esimd::simd<bf16, kBlockScales> scales = esimd::block_load<bf16, kBlockScales>(sp);
-  esimd::simd<uint8_t, w8t::kLoadBytes> cur = w8t::load(wp);
+  esimd::simd<uint8_t, kCallBytes> cur = esimd::block_load<uint8_t, kCallBytes>(wp);
 #pragma unroll
-  for (int p = 0; p < w8t::kLoads; ++p) {
-    esimd::simd<uint8_t, w8t::kLoadBytes> nxt;
-    if (p + 1 < w8t::kLoads) nxt = w8t::load(wp + (p + 1) * w8t::kLoadBytes);
+  for (int g = 0; g < kScaleGroups; ++g) {
     esimd::simd<float, M * kWidth> sum(0.f);
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-      const int j = 2 * p + i;
-      const esimd::simd<bf16, kCallBytes> bj = widen_call(cur.template select<kCallBytes, 1>(i * kCallBytes));
+      const int j = 2 * g + i;
+      esimd::simd<uint8_t, kCallBytes> nxt;
+      if (j + 1 < kCalls) nxt = esimd::block_load<uint8_t, kCallBytes>(wp + (j + 1) * kCallBytes);
+      const esimd::simd<bf16, kCallBytes> bj = widen_call(cur);
       esimd::simd<bf16, M * kKPerCall> a_tile;
 #pragma unroll
       for (int row = 0; row < M; ++row)
         a_tile.template select<kKPerCall, 1>(row * kKPerCall) = a_group.template select<kKPerCall, 1>(row * kGroup + j * kKPerCall);
       sum = xmx::dpas<8, M, float, float, bf16, bf16>(sum, bj, a_tile);
+      if (j + 1 < kCalls) cur = nxt;
     }
-    acc = fold<M>(acc, sum, scales.template select<kWidth, 1>(p * kWidth));
-    if (p + 1 < w8t::kLoads) cur = nxt;
+    acc = fold<M>(acc, sum, scales.template select<kWidth, 1>(g * kWidth));
   }
   return acc;
 }
