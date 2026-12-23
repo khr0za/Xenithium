@@ -3,7 +3,7 @@
 **Platform:** `8x Intel Arc Pro B70` (`BMG-G31`) + Dual `AMD EPYC 7R13` + `ASRock Rack ROME2D32GM-2T` + `1.0 TiB` DDR4-2933
 **Engine:** Blueshift (named Dec 23, 2026, merge `2b5e92bc` in `prod-8xb70-unified`). The build program is `build/blueshift-server`. The repository stays `khr0za/Xenithium`. `XEN_...` settings, `libxenithium_...` libraries and old paths keep their names, and `build/xenithium-*` are links (copy them with `cp -L`)
 **Repository history:** `origin/v6-pass1` through `origin/v6-pass28-*` hold the DeepSeek work. The newest tested DeepSeek build of those is `6500f3eb` (Wave 8). Sections that name `529753fe` or `e459a226` describe the state before Wave 2c
-**Snapshot date:** Dec 23, 2026, 6:55 AM EST (`2026-12-23T11:55:00Z`). Sections 5.7 to 5.10 have the results of the three smaller models, training, long context and the API service. The Wave 8 items in 7.1 stay open
+**Snapshot date:** Dec 23, 2026, 7:14 AM EST (`2026-12-23T12:14:00Z`). Sections 5.7 to 5.10 have the results of the three smaller models, training, long context and the API service. The Wave 8 items in 7.1 stay open
 **Audience:** Any human or agent building or optimizing an LLM inference engine on this hardware stack, including `Qwen4-35B-A3B` and `Ember 1.1` / `Muse-Glimmer-1.5`
 
 **Measurement tags used across this document:**
@@ -523,7 +523,7 @@ All numbers in 5.7 to 5.9 are `measured` at `150 W` for each card, unless a line
 
 - KLD is the mean over prose, code and math. Prose alone is higher: `0.035` to `0.039` for Qwen4 with `FP8` or `INT8` weights and `BF16` KV.
 - Qwen4 owner rows: `16K` prompt `7,628` to `8,859 tok/s` (`+16.1%`, build `596b2bf3`), KLD `0.000000` against the same `FP8` build.
-- Qwen4 `INT4`, `16` streams: `1,085 tok/s` for the normal and `1,089` for the abliterated model. Abliteration does not change the speed.
+- Abliterated Qwen4 `INT4`: `16` streams `1,085` (normal) and `1,089 tok/s`, and the reading speed is the same. `1` stream is `7%` slower (`368` against `341`), because the drafter was made for the normal model.
 - API tests: Qwen4 found both facts in a `479,359`-token prompt, first token after `89.3 s`. Muse did so at `474,003` tokens after `645 s` (before the faster prompt build).
 
 **`8` cards, four servers of `2` cards, `BF16` KV, short prompts, builds from before the merge:**
@@ -535,6 +535,24 @@ All numbers in 5.7 to 5.9 are `measured` at `150 W` for each card, unless a line
 | Muse-Glimmer-1.5-30B, `W8` `int8` | `233` / `429` / `762` / `1,007` | `8,708` | `1,193 W` |
 
 Repeats at `4`, `8` and `16` streams agree within about `1%`. Qwen4 at `16` streams repeated at `1,976`, so it is probably `3` to `4%` below the older build `64565346` (`2,033`).
+
+**`INT8` KV against `BF16` KV (`2` cards, `W8` weights, short prompts):**
+
+| Model, KV | `1` / `4` / `8` / `16` streams | `16K` prompt |
+|---|---|---:|
+| Qwen3.8-27B, `BF16` | `99` / `262` / `339` / `447` | `2,189` |
+| Qwen3.8-27B, `INT8` | `93` / `260` / `336` / `443` | `2,239` |
+| Muse-Glimmer-1.5-30B, `BF16` | `56` / `187` / `249` / `394` | `2,232` |
+| Muse-Glimmer-1.5-30B, `INT8` | `58` / `187` / `256` / `392` | `2,236` |
+
+**Stock upstream Xenithium `9ffd2773` against our fork `596b2bf3`** (Qwen4 `FP8`, `BF16` KV, `2` cards, KLD the same within the noise):
+
+| Engine | `1` / `4` / `8` / `16` streams | Prompt |
+|---|---|---:|
+| Upstream | `262` / `599` / `715` / `802` | `6,927` |
+| Ours, with owner rows | `254` / `520` / `606` / `684` | `8,812` |
+
+Upstream writes up to `18%` faster and we read `27%` faster. **Open:** a port is in work. Do not say that our engine is faster than Xenithium.
 
 **Muse prompt work:**
 
@@ -550,7 +568,9 @@ Repeats at `4`, `8` and `16` streams agree within about `1%`. Qwen4 at `16` stre
 2. Set ASPM L1 on at both ends of the card's three links, upstream port first (`setpci ... CAP_EXP+10.w=0002:0003`). Keep L1.1 and L1.2 off.
 3. Open and close debugfs `forcewake_all` one time.
 
-A sleeping port loses the L1 write when it wakes, so wake the card first. An unload of a model alone saves only `1` to `3 W` for each card. The speed check passed (Qwen4 `FP8`, `2` cards): `1` stream `+1.2%`, `16` streams `-0.6%`, `16K` prompt `-0.3%`. **Open:** the setting is not installed. After one run with L1 on, both cards went from `6 W` back to `42` to `44 W`, cause not proven. See `tools/slot_manager/IDLE_POWER.md`.
+A sleeping port loses the L1 write when it wakes, so wake the card first. An unload of a model alone saves only `1` to `3 W` for each card. The speed check passed (Qwen4 `FP8`, `2` cards): `1` stream `+1.2%`, `16` streams `-0.6%`, `16K` prompt `-0.3%`.
+
+**The low state does not hold.** After `3` of `3` unloads, both cards went back to `41` to `44 W`. The repair stayed for `20 s` in only `2` of `6` cases. So the setting is not installed, and idle cards do not use about `6 W` today. See `tools/slot_manager/IDLE_POWER.md`.
 
 ### 5.8 Training on 8 Cards
 
@@ -590,6 +610,7 @@ The **KV limit** is the KV that fits while all experts stay on the cards. The se
 
 - **Above the KV limit (Qwen4):** the streams take back the pool pages lent to the experts. Then experts come from system RAM. `FP8` with `BF16` KV writes `45 tok/s` at `5` streams, against `475` with `int8` keys and `int4` values. `INT4` with `BF16` KV writes `69` at `6` streams.
 - `--kv-pool-tokens 819200` makes the extra streams wait: `315 tok/s` in one run with one document. Grep the log for `lent experts given back` first.
+- `INT4` weights fail the limit of `0.02` in all measured cases: Qwen4 normal `0.0394`, Qwen4 abliterated `0.0437`, Qwen3.8 abliterated `0.0501` (worst of the three measurements).
 - With `16` streams on one shared prompt: Muse `140` (`BF16` KV) and `145 tok/s` (`int8`), Qwen3.8 `94` (`BF16`), `95` (`int8`) and `105` (abliterated).
 - Muse `int8` KV differs from `BF16` KV by a KLD of `0.0021` or less, with the same weights.
 - Qwen3.8 is trained for `262,144` tokens. Above that length, only two hidden facts were checked, and all answers had both. The abliterated KLD is against the `BF16` weights of the same abliterated model.
@@ -715,7 +736,7 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
 | `kIq3Layers` in the MoE bench | Wrong layer types | Use the table in 5.2 |
 | Muse MLP double read fix (`d57cc713`) | In the merge, not measured alone | Measure `8` and `16` streams |
 | Faster `BF16` / `INT8` matmul body | Bench only | Put it in the engine, then check KLD |
-| Idle power with ASPM L1 | Speed check passed, not installed. Cards went back to `42 W` once | Find the cause, then install it |
+| Idle power with ASPM L1 | Speed check passed. The low state does not hold, so it is not installed | Find why the cards wake after an unload |
 | Training, Qwen4-35B-A3B | The `8`-card value is not final | Wait for the measurement |
 
 ### 7.2 Handoff Notes for Upcoming `Qwen4-35B-A3B` and `Ember 1.1` Sessions
