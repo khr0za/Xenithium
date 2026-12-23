@@ -570,7 +570,7 @@ Upstream writes up to `18%` faster and we read `27%` faster. **Open:** a port is
 
 A sleeping port loses the L1 write when it wakes, so wake the card first. An unload of a model alone saves only `1` to `3 W` for each card. The speed check passed (Qwen4 `FP8`, `2` cards): `1` stream `+1.2%`, `16` streams `-0.6%`, `16K` prompt `-0.3%`.
 
-**The low state does not hold.** After `3` of `3` unloads, both cards went back to `41` to `44 W`. The repair stayed for `20 s` in only `2` of `6` cases. So the setting is not installed, and idle cards do not use about `6 W` today. See `tools/slot_manager/IDLE_POWER.md`.
+**The low state does not hold.** After `3` of `3` unloads, both cards went back to `41` to `44 W`. The fix for this held for `20 s` in only `2` of `6` cases. So the setting is not installed, and idle cards do not use about `6 W` today. See `tools/slot_manager/IDLE_POWER.md`.
 
 ### 5.8 Training on 8 Cards
 
