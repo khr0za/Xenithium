@@ -2,7 +2,9 @@
 // compression with the first 32 bits of the cube roots of the first 64 primes as round constants.
 #include "xenithium/util/sha256.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <vector>
 
 namespace xenithium::util {
 
@@ -95,6 +97,22 @@ std::string sha256_hex(std::string_view bytes) {
   Sha256 h;
   h.update(bytes);
   return hex(h.finish());
+}
+
+Sha256::Digest sha256_by_mib(std::span<const uint8_t> bytes, Workers &workers) {
+  constexpr size_t kPart = size_t{1} << 20;
+  const std::string_view all(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  std::vector<Sha256::Digest> parts((all.size() + kPart - 1) / kPart);
+  workers.for_ranges(static_cast<int64_t>(parts.size()), 1, [&](int64_t p0, int64_t p1) {
+    for (int64_t p = p0; p < p1; ++p) {
+      Sha256 h;
+      h.update(all.substr(static_cast<size_t>(p) * kPart, kPart));
+      parts[static_cast<size_t>(p)] = h.finish();
+    }
+  });
+  Sha256 h;
+  for (const auto &d : parts) h.update({reinterpret_cast<const char *>(d.data()), d.size()});
+  return h.finish();
 }
 
 bool equal_constant_time(std::string_view a, std::string_view b) {

@@ -19,6 +19,7 @@
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/vision.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/workers.hpp"
 
@@ -231,7 +232,7 @@ void VisionTower::run_block(Card &C, const Block &B) {
   k::pf_dense(q, N, B.qkv, C.y, H, k::PfOut{.b16 = C.qkv, .ld = 3 * H});
   const k::VitRows<bf16> qr{C.qkv, 3 * H}, kv{C.qkv + H, 3 * H};
   k::vit_rope(q, N, vc_.heads, vc_.head_dim(), C.cs, C.sn, qr, qr, kv);
-  k::vit_attention(q, N, vc_.heads, vc_.head_dim(), qr, kv, C.scale, C.y);
+  k::vit_attention(q, N, N, vc_.heads, vc_.head_dim(), qr, kv, C.scale, C.y);
   k::pf_dense(q, N, B.o, C.y, H, k::PfOut{.b16 = C.qkv, .ld = H});
   residual_add_bf16(q, elems, C.x, C.qkv, nullptr, C.x);
   rmsnorm_bf16(q, N, H, C.x, B.ffn_norm, kNormEps, C.y);
@@ -301,28 +302,25 @@ void ImageStore::release(Entry *e) {
 
 bool ImageStore::add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) {
   const auto t0 = Clock::now();
-  uint64_t key = 0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(img.w) << 32 | static_cast<uint32_t>(img.h));
-  const size_t bytes = static_cast<size_t>(img.w) * img.h * 3;
-  for (size_t i = 0; i < bytes; i += 8) {
-    uint64_t v = 0;
-    std::memcpy(&v, img.rgb.data() + i, std::min<size_t>(8, bytes - i));
-    key = (key ^ v) * 0xff51afd7ed558ccdull;
-    key ^= key >> 32;
-  }
+  const ImageGrid g = image_grid(vc_, img.w, img.h, max_pixels_);
+  const util::Sha256::Digest pixels = model::content_hash({&img, 1});
+  util::Sha256 sha;
+  sha.update({reinterpret_cast<const char *>(pixels.data()), pixels.size()});
+  sha.update({reinterpret_cast<const char *>(&g), sizeof g});
+  const util::Sha256::Digest key = sha.finish();
   util::ImageHostMs spent = host;
   spent.hash_ms = ms_since(t0);
-  const ImageGrid g = image_grid(vc_, img.w, img.h, max_pixels_);
   std::vector<uint16_t> patches;
   for (;;) {
     std::unique_lock<std::mutex> lock(mu_);
-    auto it = by_key_.find(key);
-    if (it == by_key_.end()) {
+    auto it = by_content_.find(key);
+    if (it == by_content_.end()) {
       if (next_base_ + g.ids() > INT32_MAX) return status = 503, err = "the server has no image ids left: start it again", false;
       auto e = std::make_unique<Entry>();
-      e->base = next_base_, e->grid = g;
+      e->base = next_base_, e->grid = g, e->content = key;
       next_base_ += g.ids();
       by_base_[e->base] = e.get();
-      it = by_key_.emplace(key, std::move(e)).first;
+      it = by_content_.emplace(key, std::move(e)).first;
     }
     Entry *e = it->second.get();
     const bool known = !e->rows.empty() || !e->patches.empty();
@@ -334,10 +332,50 @@ bool ImageStore::add_image(const util::Image &img, const util::ImageHostMs &host
       continue;
     }
     if (!known) e->patches = std::move(patches);
-    ++e->refs, ++stats_.images, stats_.hits += known, stats_.host += spent;
-    out.base = e->base, out.count = e->grid.ids();
-    out.lease = std::shared_ptr<void>(e, [this](void *p) { release(static_cast<Entry *>(p)); });
+    stats_.hits += known, stats_.host += spent;
+    hold(e, out);
     return true;
+  }
+}
+
+void ImageStore::hold(Entry *e, Tokens &out) {
+  ++e->refs, ++stats_.images;
+  out.base = e->base, out.count = e->grid.ids();
+  out.lease = std::shared_ptr<void>(e, [this](void *p) { release(static_cast<Entry *>(p)); });
+}
+
+void ImageStore::remember_image(const util::Sha256::Digest &url_hash, const Tokens &image) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (Entry *e = find(image.base)) by_url_[url_hash] = e;
+}
+
+bool ImageStore::known_image(const util::Sha256::Digest &url_hash, Tokens &out) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = by_url_.find(url_hash);
+  if (it == by_url_.end() || (it->second->rows.empty() && it->second->patches.empty())) return false;
+  ++stats_.hits;
+  hold(it->second, out);
+  return true;
+}
+
+void ImageStore::content_ids(const int32_t *tokens, int64_t n, int32_t *out) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  const Entry *e = nullptr;
+  for (int64_t i = 0; i < n; ++i) {
+    out[i] = tokens[i];
+    if (tokens[i] < vocab_) continue;
+    if (!e || tokens[i] < e->base || tokens[i] >= e->base + e->grid.ids()) e = find(tokens[i]);
+    if (!e) {
+      out[i] = -1;
+      continue;
+    }
+    const auto at = static_cast<uint64_t>(tokens[i] - e->base);
+    uint64_t x = 0;  // four cells in a row name the whole hash
+    std::memcpy(&x, e->content.data() + at % 4 * 8, 8);
+    x += at * 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    out[i] = static_cast<int32_t>(-2 - static_cast<int64_t>((x ^ (x >> 31)) % 0x7ffffffe));
   }
 }
 

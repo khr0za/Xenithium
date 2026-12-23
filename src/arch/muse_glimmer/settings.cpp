@@ -31,7 +31,7 @@ std::vector<st::Rule> own_rules() {
 st::Profile settings_profile(const model::ModelConfig *) {
   st::Profile p = qwen35::runtime_profile({.arch = "muse_glimmer", .step_graph_switch = false});
   using C = st::Capability;
-  p.has = {C::dense_runtime_cards, C::block_drafter, C::drafter_switch, C::segment_rows, C::dense_step, C::gqa_prefill, C::step_graphs};
+  p.has = {C::dense_runtime_cards, C::block_drafter, C::drafter_switch, C::segment_rows, C::dense_step, C::gqa_prefill, C::step_graphs, C::vision};
   p.reads = {"XEN_DENSE_BYTES"};
   p.windowed_rotary = true;
   qwen35::refuse_dense27_features(p);

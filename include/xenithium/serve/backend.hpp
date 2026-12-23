@@ -22,6 +22,7 @@
 #include "xenithium/memory/plan.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/route_record.hpp"
+#include "xenithium/arch/muse_glimmer/vision.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/serve/options.hpp"
 #include "xenithium/settings/finding.hpp"
@@ -110,6 +111,7 @@ memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std
 struct VisionPlan {
   bool on = false;
   model::VisionConfig vc;
+  arch::muse_glimmer::VisionConfig muse;  // present: Muse's own tower runs, and vc holds what the store reads of it
   int max_patches = 0;
   int64_t rows = 0;
   std::vector<double> gib;     // per card
@@ -120,9 +122,8 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
 // The tower + store of a plan on the fabric (after the model loaded), the store's cap set, the load line logged.
 std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab);
 
-// The MediaHook over an arch's VisionStore: the image processor (model:preprocess at the store's max_pixels)
-// on the server's prepare thread, then the store's registration (400 for an image the rows can never hold, 503 while
-// running requests hold every row).
+// The MediaHook over an arch's VisionStore: the image at the tower's size (ImageTower::resize at the store's max_pixels)
+// on the server's prepare thread, then the store's registration (400 for an image the rows can never hold).
 std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, const Options &o);
 // "server: vision..." the load line of an arch that loaded its tower.
 void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_per_card, double load_s);

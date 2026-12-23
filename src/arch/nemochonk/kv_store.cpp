@@ -31,7 +31,7 @@ size_t Model::kv_page_bytes() const {
 std::string Model::store_layout() const {
   std::string s = "nemochonk cards " + std::to_string(nc_) + " rows";
   for (const KvBuf &b : kv_bufs_[0]) s += " " + std::to_string(b.row_bytes) + (b.mtp ? "m" : "");
-  return s;
+  return s + "\nimages 1";  // raise it when the encoder computes other rows
 }
 
 std::vector<model::KvRun> Model::store_runs(int card, int slot, int page0, int n) const {

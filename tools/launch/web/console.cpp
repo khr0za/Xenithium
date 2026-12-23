@@ -14,7 +14,7 @@ namespace {
 // The one path a browser reaches without a session: signing in.
 constexpr std::string_view kSessionPath = "/api/session";
 // A request body's limit: the console's own calls are small JSON objects; a benchmark or preset file, and a chat
-// through the engine proxy with images in it, may be as large as the engine takes (http::Limits, 64 MiB).
+// through the engine proxy with images in it, may be as large as the engine takes (http::Limits, 256 MiB).
 constexpr size_t kRequestBodyBytes = size_t{1} << 20;
 constexpr size_t kBulkBodyBytes = http::Limits{}.max_body_bytes;
 

@@ -33,6 +33,11 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_inputs_abort() override {
     if (m_.images()) m_.images()->abort();
   }
+  bool content_ids(const int32_t *tokens, int64_t n, int32_t *out) const override {
+    if (!m_.images()) return false;
+    m_.images()->content_ids(tokens, n, out);
+    return true;
+  }
   int32_t prefill_pick() override { return m_.prefill_pick(); }
   void prefill_logits(std::vector<float> &row) override { m_.prefill_logits(row); }
   void step(const std::vector<int> &slots, const int32_t *tokens) override { m_.step(slots, tokens); }

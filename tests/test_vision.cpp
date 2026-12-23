@@ -250,7 +250,7 @@ class AttnRunner {
     q_.memcpy(dout.get(), o.data(), o.size() * 2).wait();
     auto *out = reinterpret_cast<bf16 *>(dout.get());
     const auto attend = [&](k::VitRows<const bf16> qr, k::VitRows<const bf16> kvr) {
-      if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, kAttnHeads, kAttnHd, qr, kvr, scale_, out).wait();
+      if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, seq, kAttnHeads, kAttnHd, qr, kvr, scale_, out).wait();
       else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, qr, kvr, out + static_cast<size_t>(row0) * kOutRowWords, row0, rows).wait();
     };
     constexpr int kQkvRow = static_cast<int>(kQkvRowWords), kQRow = static_cast<int>(kOutRowWords), kKvRow = 2 * kQRow;
@@ -836,10 +836,13 @@ void store_cases(const std::string &model_dir) {
   im.w = 160, im.h = 120;
   im.rgb.resize(static_cast<size_t>(im.w) * im.h * 3);
   for (size_t i = 0; i < im.rgb.size(); ++i) im.rgb[i] = static_cast<uint8_t>((i * 7) % 251);
-  m::VisionInput in;
   std::string err;
-  CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, in, err), "%s", err.c_str());
-  const auto lease = store.add(std::move(in), err);
+  const auto scaled = [&](const xenithium::util::Image &from) {
+    std::vector<xenithium::util::Image> out(1);
+    CHECK(store.tower().resize(from, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, out[0], err), "%s", err.c_str());
+    return out;
+  };
+  const auto lease = store.add(scaled(im), err);
   CHECK(lease != nullptr, "store add: %s", err.c_str());
   if (!lease) return;
   const int n = lease->tokens;
@@ -847,9 +850,7 @@ void store_cases(const std::string &model_dir) {
   for (int i = 0; i < n; ++i) toks[static_cast<size_t>(i)] = static_cast<int32_t>(lease->base + i);
   store.prepare(toks.data(), n, mapped.data());
   {  // the store's counters: one image added and encoded, its hash timed; the same content again is a hit
-    m::VisionInput again;
-    CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, again, err), "%s", err.c_str());
-    const auto lease2 = store.add(std::move(again), err, {.decode_ms = 2.5});
+    const auto lease2 = store.add(scaled(im), err, {.decode_ms = 2.5});
     const auto s = store.stats();
     CHECK(lease2 && lease2->base == lease->base, "the same image again gets the same ids");
     CHECK(s.images == 2 && s.hits == 1 && s.encoded == 1 && s.encode_ms > 0 && s.host.hash_ms > 0 && s.host.decode_ms == 2.5,
@@ -861,9 +862,7 @@ void store_cases(const std::string &model_dir) {
     auto other_image = [&](int shift) {
       xenithium::util::Image o = im;
       for (size_t i = 0; i < o.rgb.size(); ++i) o.rgb[i] = static_cast<uint8_t>((i * 7 + static_cast<size_t>(shift)) % 251);
-      m::VisionInput oin;
-      CHECK(m::preprocess(vc, o, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, oin, err), "%s", err.c_str());
-      return store.add(std::move(oin), err);
+      return store.add(scaled(o), err);
     };
     auto ids_of = [](const xenithium::arch::VisionStore::Lease &l) {
       std::vector<int32_t> ids(static_cast<size_t>(l.tokens));
@@ -888,6 +887,33 @@ void store_cases(const std::string &model_dir) {
     store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
     CHECK(store.stats().encoded == encoded0 + 2, "an image whose encode ahead was dropped is encoded by prepare() (%llu encodes)",
           static_cast<unsigned long long>(store.stats().encoded - encoded0));
+
+    // A chat with more images than the pool holds: every image keeps its ids, and one whose rows went to others is
+    // encoded again when a prompt call names it. The ids of its content do not depend on the ids that it got.
+    const xenithium::util::Sha256::Digest file{77}, other_file{78};
+    store.remember(file, ahead->base);
+    std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> many;
+    for (int i = 0; i * n <= 2 * kRows; ++i) many.push_back(other_image(10 + i));
+    const uint64_t encoded1 = store.stats().encoded;
+    for (const auto &l : many) {
+      CHECK(l != nullptr, "more images than the pool holds: %s", err.c_str());
+      if (!l) return;
+      ids = ids_of(*l), out.resize(ids.size());
+      store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
+    }
+    CHECK(store.stats().encoded == encoded1 + many.size() && store.stats().evicted > 0, "%zu images through a pool of %lld rows", many.size(), static_cast<long long>(kRows));
+    const auto same = store.find(file);
+    CHECK(same && same->base == ahead->base && !store.find(other_file), "an image is found by the hash of its file, with the ids that it had");
+    ids = ids_of(*ahead), out.resize(ids.size());
+    store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
+    CHECK(store.stats().encoded == encoded1 + many.size() + 1 && out[0] >= vocab, "an image without rows is encoded again");
+    std::vector<int32_t> c0(ids.size()), c1(ids.size());
+    store.content_ids(ids.data(), static_cast<int>(ids.size()), c0.data());
+    ids = ids_of(*dropped);
+    store.content_ids(ids.data(), static_cast<int>(ids.size()), c1.data());
+    CHECK(std::ranges::all_of(c0, [](int32_t v) { return v < -1; }) && c0 != c1 && c0[0] != c0[1], "content ids are negative and differ by image and place");
+    ids = ids_of(*lease);
+    store.prepare(ids.data(), n, mapped.data());
   }
 
   using hb = xenithium::kernels::head_bf16;
@@ -942,13 +968,15 @@ void concurrent_cases(const std::string &model_dir) {
   const int max_patches = kSplitW * kSplitH / (vc.patch * vc.patch);
   constexpr int kSplitAt = 2;  // the split image's place in the queue: small ones before and after it
   const int small_images = 2 * cards + 1;
+  std::vector<xenithium::util::Image> scaled(static_cast<size_t>(small_images) + 1);
   std::vector<m::VisionInput> ins;
   std::string err;
   for (int i = 0; i <= small_images; ++i) {
     const bool split = i == kSplitAt;
-    m::VisionInput in;
-    CHECK(m::preprocess(vc, split ? gradient_image(kSplitW, kSplitH, i) : gradient_image(256 + 64 * (i % 3), 192, i), int64_t{1} << 24, in, err), "%s", err.c_str());
-    ins.push_back(std::move(in));
+    auto &im = scaled[static_cast<size_t>(i)];
+    CHECK(m::resize_image(vc, split ? gradient_image(kSplitW, kSplitH, i) : gradient_image(256 + 64 * (i % 3), 192, i), int64_t{1} << 24, im, err), "%s", err.c_str());
+    ins.emplace_back();
+    m::patchify_image(vc, im, ins.back());
   }
   const auto K = ins.size();
   auto rows_bytes = [&](size_t i) { return static_cast<size_t>(ins[i].tokens(vc.merge)) * vc.out_hidden * 2; };
@@ -1009,9 +1037,8 @@ void concurrent_cases(const std::string &model_dir) {
     xenithium::arch::VisionStore store(fab, std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, max_patches), vc, vocab, pool_rows);
     std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> leases;
     std::vector<int32_t> prompt;
-    for (const auto &in : ins) {
-      m::VisionInput copy = in;
-      leases.push_back(store.add(std::move(copy), err));
+    for (const auto &im : scaled) {
+      leases.push_back(store.add({im}, err));
       CHECK(leases.back() != nullptr, "store add: %s", err.c_str());
       if (!leases.back()) return;
       for (int t = 0; t < leases.back()->tokens; ++t) prompt.push_back(static_cast<int32_t>(leases.back()->base + t));

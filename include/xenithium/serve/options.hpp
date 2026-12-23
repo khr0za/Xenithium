@@ -190,6 +190,7 @@ struct Options {
   std::string kv_store_dir;  // the store's folder; empty = no store
   double kv_store_disk_gib = 800, kv_store_ram_gib = 64;
   double kv_store_days = 14;  // days a chat stays after its last message
+  double kv_store_agent_days = 2;  // the same for the chats of agents (`session_class` "agent"), at most kv_store_days
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

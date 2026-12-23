@@ -24,12 +24,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 #include "xenithium/model/config.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/util/image.hpp"
+#include "xenithium/util/sha256.hpp"
 
 namespace xenithium::model {
 class Checkpoint;
@@ -100,10 +100,13 @@ class ImageStore final : public server::MediaHook {
 
   // Any thread (server::MediaHook).
   bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) override;
+  void remember_image(const util::Sha256::Digest &url_hash, const Tokens &image) override;
+  bool known_image(const util::Sha256::Digest &url_hash, Tokens &out) override;
   int32_t image_token() const override { return vc_.image_token; }
   int64_t max_pixels() const override { return max_pixels_; }
   int32_t pad_token(int64_t id) const override;
   std::optional<Stats> stats() const override;
+  void content_ids(const int32_t *tokens, int64_t n, int32_t *out) const;  // core::StepModel::content_ids
 
   // The engine's thread. begin: whether tokens[0, n) name images that are not encoded; advance: about budget_ms of
   // that work (<= 0: all of it), true once none is left; abort: the rest is dropped.
@@ -118,6 +121,7 @@ class ImageStore final : public server::MediaHook {
   struct Entry {
     int64_t base = 0;  // ids [base, base + grid.ids())
     ImageGrid grid;
+    util::Sha256::Digest content{};  // of the pixels and the grid
     int refs = 0;
     std::vector<uint16_t> patches;  // until encoded
     std::vector<uint16_t> rows;     // [cells][text_hidden], once encoded
@@ -125,13 +129,15 @@ class ImageStore final : public server::MediaHook {
   };
   Entry *find(int64_t id) const;  // under mu_
   void release(Entry *e);
+  void hold(Entry *e, Tokens &out);  // under mu_
 
   std::unique_ptr<VisionTower> tower_;
   VisionConfig vc_;
   int64_t vocab_, max_pixels_, next_base_;
   size_t host_bytes_, held_bytes_ = 0;
   mutable std::mutex mu_;
-  std::unordered_map<uint64_t, std::unique_ptr<Entry>> by_key_;  // the pixels' hash; entries are never erased
+  std::map<util::Sha256::Digest, std::unique_ptr<Entry>> by_content_;  // entries are never erased
+  std::map<util::Sha256::Digest, Entry *> by_url_;                     // the client's data: URL
   std::map<int64_t, Entry *> by_base_;
   std::list<Entry *> lru_;  // least recently used first
   Stats stats_;

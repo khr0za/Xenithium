@@ -287,6 +287,7 @@ struct ChatState : KvState {
 
 struct Chat {
   std::string session, model;
+  bool agent = false;  // KvStore::Commit::agent
   int64_t tokens = 0, last_used_ms = 0;
   std::vector<ChatState> states;  // ascending
   std::vector<KvKey> blocks;      // up to the newest state
@@ -309,6 +310,7 @@ std::string chat_json(const Chat &c) {
   o.set("version", Value::integer(kKvStoreVersion));
   o.set("session", Value::string(c.session));
   o.set("model", Value::string(c.model));
+  if (c.agent) o.set("class", Value::string("agent"));  // absent: a chat, as in the records of the engines before it
   o.set("tokens", Value::integer(c.tokens));
   o.set("last_used_ms", Value::integer(c.last_used_ms));
   for (const ChatState &s : c.states) {
@@ -355,6 +357,8 @@ std::optional<Chat> chat_of(const std::string &path, bool &read) {
   ok &= num(o, "version") == kKvStoreVersion;
   c.session = str(o, "session");
   c.model = str(o, "model");
+  const std::string *cls = o.get_string("class");
+  c.agent = cls && *cls == "agent";
   c.tokens = num(o, "tokens");
   c.last_used_ms = num(o, "last_used_ms");
   const json::Value *states = o.get_array("states"), *blocks = o.get_array("blocks");
@@ -475,7 +479,8 @@ struct KvStore::Impl {
     bool disk = false;     // its file is complete
     bool pending = false;  // on its way there
     bool dead = false;     // forgotten while a thread still has it
-    bool listed = false;   // in lru
+    bool listed = false;   // in lru[agent]
+    bool agent = false;    // only agents' chats name it (or no chat yet, and an agent's request saved it)
     std::list<Entry *>::iterator at;
     int64_t asked_ms = 0;  // has() said yes to a request that may name it in its record soon
   };
@@ -504,6 +509,7 @@ struct KvStore::Impl {
     o.set("version", json::Value::integer(kKvStoreVersion));
     o.set("model", json::Value::string(cfg.model));
     o.set("days", json::Value::real(cfg.days));
+    o.set("agent_days", json::Value::real(cfg.agent_days));
     o.set("layout", json::Value::string(cfg.layout));
     if (const int err = put_text(root, "layout.json", json::dump(o))) throw std::runtime_error("cannot write to the KV store's folder: " + std::string(std::strerror(err)));
     st.on = true;
@@ -557,22 +563,33 @@ struct KvStore::Impl {
     write_cv.notify_one();
   }
   void touch(Entry &e) {
-    if (e.listed) lru.splice(lru.begin(), lru, e.at);
+    if (e.listed) lru[e.agent].splice(lru[e.agent].begin(), lru[e.agent], e.at);
   }
   void list(Entry &e) {
-    lru.push_front(&e);
-    e.at = lru.begin();
+    lru[e.agent].push_front(&e);
+    e.at = lru[e.agent].begin();
     e.listed = true;
   }
+  void rank(Entry &e, bool agent) {
+    if (e.agent != agent && e.listed) lru[agent].splice(lru[agent].begin(), lru[e.agent], e.at);
+    e.agent = agent;
+  }
   void leave_ram(Entry &e, Bin &bin) {
-    if (e.listed) lru.erase(e.at), e.listed = false;
+    if (e.listed) lru[e.agent].erase(e.at), e.listed = false;
     if (!e.ram) return;
     st.ram_bytes -= e.bytes;
     bin.push_back(std::move(e.ram));
     e.ram.reset();
   }
   void evict(Bin &bin) {
-    while (st.ram_bytes > ram_now && !lru.empty()) leave_ram(*lru.back(), bin);
+    while (st.ram_bytes > ram_now && !lru[1].empty()) leave_ram(*lru[1].back(), bin);
+    if (st.ram_bytes <= ram_now || lru[0].empty()) return;
+    // agents' files on their way to the disk leave soon: no other chat goes for the first GiB of them
+    uint64_t soon = 0;
+    if (ram_now == st.ram_limit)
+      for (const EntryP &e : writes) soon += e->agent && e->ram ? e->bytes : 0;
+    soon = std::min(soon, kPendingFloor);
+    while (st.ram_bytes > ram_now + soon && !lru[0].empty()) leave_ram(*lru[0].back(), bin);
   }
   void forget(const KvKey &k, bool file, Bin &bin) {
     const EntryP e = known(k);
@@ -586,8 +603,13 @@ struct KvStore::Impl {
   }
 
   void count(const Chat &c, int d) {
-    for (const KvKey &k : c.names())
-      if ((refs[k] += d) <= 0) refs.erase(k);
+    for (const KvKey &k : c.names()) {
+      Refs &r = refs[k];
+      r.all += d;
+      if (!c.agent) r.chats += d;
+      if (r.all <= 0) refs.erase(k);
+      else if (const EntryP e = known(k)) rank(*e, r.chats <= 0);
+    }
   }
   // Deletes those that no chat names. A block that a running request counts on stays (sweep() finds it later), unless `all`.
   void release(const std::vector<KvKey> &keys, bool all, Bin &bin) {
@@ -998,8 +1020,13 @@ struct KvStore::Impl {
     for (const KvKey &k : gone) forget(k, false, bin);
   }
 
-  // The days of another layout: its own server's setting.
-  double days_of(const std::string &layout) const {
+  struct Days {
+    double chat = 0, agent = 0;
+    int64_t ms(bool a) const { return static_cast<int64_t>(std::min(a ? std::min(agent, chat) : chat, 1e6) * 24.0 * static_cast<double>(kHourMs)); }
+  };
+  Days days() const { return {cfg.days, cfg.agent_days}; }
+  // The days of another layout: its own server's settings.
+  Days days_of(const std::string &layout) const {
     json::Value o;
     std::string text;
     if (std::FILE *f = std::fopen((layout + "/layout.json").c_str(), "re")) {
@@ -1007,8 +1034,12 @@ struct KvStore::Impl {
       for (size_t n; (n = std::fread(b, 1, sizeof b, f)) > 0;) text.append(b, n);
       std::fclose(f);
     }
-    const json::Value *d = json::parse(text, o) && o.is_object() ? o.get("days") : nullptr;
-    return d && d->is_number() && d->num > 0 ? d->num : cfg.days;
+    const bool ok = json::parse(text, o) && o.is_object();
+    auto num = [&](const char *k, double other) {
+      const json::Value *d = ok ? o.get(k) : nullptr;
+      return d && d->is_number() && d->num > 0 ? d->num : other;
+    };
+    return {num("days", cfg.days), num("agent_days", cfg.agent_days)};
   }
 
   void sweep_all() {
@@ -1021,18 +1052,22 @@ struct KvStore::Impl {
       std::string path;
       std::unordered_map<KvKey, File, KvKeyHash> files;
       int chats = 0;
-      double days = 0;
+      Days days;
       bool whole = true;  // every record was read
     };
     struct Record {
       size_t layout;
       std::string id;
       int64_t used;
+      bool agent;
       std::vector<KvKey> names;
+      bool gone = false;
     };
+    bool make_room;
     {  // a file that is about to go would count in the total, and another chat would go for it
       Lock lk(mu);
       idle_cv.wait_for(lk, std::chrono::seconds(5), [&] { return stop || (trash.empty() && tossing == 0); });
+      make_room = std::exchange(room, false);
     }
     refresh();
     const int64_t now = now_ms(), wall = wall_ms();  // a file's age is by the real clock
@@ -1046,7 +1081,7 @@ struct KvStore::Impl {
       if (!it->is_directory(sub) || it->path().filename().string().size() != 32 || !from_hex(it->path().filename().string(), id)) continue;
       Layout l;
       l.path = it->path();
-      l.days = l.path == root ? cfg.days : days_of(l.path);
+      l.days = l.path == root ? days() : days_of(l.path);
       l.whole = l.path != root || !unread;
       for (const char *part : {"/kv", "/chats"})
         for (const Listed &f : list_files(l.path + part)) {
@@ -1056,14 +1091,14 @@ struct KvStore::Impl {
           else if (key_of_file(f.name, k)) l.files[k] = {f.stamp.bytes, ms}, total += f.stamp.bytes;
           else if (!f.tmp && l.path != root && f.name.ends_with(".json")) {
             bool read;
-            if (const auto c = chat_of(l.path + "/chats/" + f.name, read)) all.push_back({layouts.size(), f.name.substr(0, f.name.size() - 5), c->last_used_ms, c->names()});
+            if (const auto c = chat_of(l.path + "/chats/" + f.name, read)) all.push_back({layouts.size(), f.name.substr(0, f.name.size() - 5), c->last_used_ms, c->agent, c->names()});
             else l.whole &= read;
           }
         }
       if (l.path == root) {
         lost_files(l.files);
         const Lock lk(mu);
-        for (const auto &[cid, c] : chat) all.push_back({layouts.size(), cid, c.last_used_ms, c.names()});
+        for (const auto &[cid, c] : chat) all.push_back({layouts.size(), cid, c.last_used_ms, c.agent, c.names()});
       }
       layouts.push_back(std::move(l));
     }
@@ -1090,24 +1125,25 @@ struct KvStore::Impl {
         total -= f.second.bytes;
         return true;
       });
-    // the chats past their days, then the least recently used ones while the disk is too full
-    std::sort(all.begin(), all.end(), [](const Record &a, const Record &b) { return a.used < b.used; });
-    const uint64_t limit = static_cast<uint64_t>(cfg.disk_gib * kGiB);
-    const bool over = total > limit;
+    std::sort(all.begin(), all.end(), [](const Record &x, const Record &y) { return x.used < y.used; });
     int64_t left = cfg.disk_free ? cfg.disk_free() : static_cast<int64_t>(fs::space(cfg.dir, ec).available);
-    for (const Record &r : all) {
-      const bool old = static_cast<double>(now - r.used) >= layouts[r.layout].days * 24.0 * static_cast<double>(kHourMs);
-      if (!old && !(over && static_cast<double>(total) > 0.95 * static_cast<double>(limit)) && left >= kKeepFree) continue;
+    bool in_use = false, dropped = false;  // agents' chats that the disk limit did not get, or got
+    const auto drop = [&](Record &r, bool old) {
       Layout &l = layouts[r.layout];
       if (l.path == root) {
         Bin bin;
         const Lock lk(mu);
         const auto it = chat.find(r.id);
-        if (it == chat.end() || it->second.last_used_ms != r.used) continue;  // used since
+        if (it == chat.end()) return;
+        if (it->second.last_used_ms != r.used || it->second.agent != r.agent) {  // used since
+          in_use |= r.agent;
+          return;
+        }
         remove_chat(r.id, true, bin);
       } else {
         ::unlink((l.path + "/chats/" + r.id + ".json").c_str());
       }
+      r.gone = true;
       --l.chats;
       for (const KvKey &k : r.names) {
         const auto f = l.files.find(k);
@@ -1119,6 +1155,22 @@ struct KvStore::Impl {
       }
       const Lock lk(mu);
       ++(old ? st.chats_expired : st.chats_dropped);
+      if (!old && r.agent) ++st.agent_chats_dropped, dropped = true;
+    };
+    // the chats past their days; then, while the disk is too full, the least recently used ones: agents' chats first
+    for (Record &r : all)
+      if (now - r.used >= layouts[r.layout].days.ms(r.agent)) drop(r, true);
+    const uint64_t limit = static_cast<uint64_t>(cfg.disk_gib * kGiB);
+    for (const bool agent : {true, false}) {
+      // Files that no chat names yet are of requests that run: other people's chats do not go for them.
+      uint64_t loose = 0;
+      if (!agent)
+        for (const Layout &l : layouts)
+          for (const auto &[k, f] : l.files) loose += f.refs > 0 ? 0 : f.bytes;
+      const bool over = total - loose > limit && (agent || !in_use), some = agent && make_room;
+      const uint64_t low = over ? limit / 20 * 19 : limit / 50 * 49;  // for an agent's new file only a little: the newest chats stay
+      for (Record &r : all)
+        if (!r.gone && r.agent == agent && (((over || some) && total - loose > low) || left + static_cast<int64_t>(loose) < kKeepFree)) drop(r, false);
     }
     for (const Layout &l : layouts) {  // an empty layout that is not in use (a server that still runs makes its folders again)
       const auto made = stamp_of(l.path + "/layout.json");
@@ -1129,6 +1181,7 @@ struct KvStore::Impl {
     const Lock lk(mu);
     st.disk_bytes = total;
     since_sweep = 0;
+    if (make_room && !dropped) room_at = std::chrono::steady_clock::now() + std::chrono::minutes(10);  // the others' chats fill it: no new try soon
   }
 
   bool flush(double seconds) {
@@ -1150,11 +1203,14 @@ struct KvStore::Impl {
 
   mutable std::mutex mu;  // everything below
   std::unordered_map<KvKey, EntryP, KvKeyHash> entries;
-  std::unordered_map<KvKey, int, KvKeyHash> refs;  // how many chats name a key
+  struct Refs {
+    int all = 0, chats = 0;  // chats: not of agents
+  };
+  std::unordered_map<KvKey, Refs, KvKeyHash> refs;  // how many chats name a key
   std::map<std::string, Chat> chat;                // by file name
   std::set<std::string> dirty;                     // chats whose record is not queued yet
   std::unordered_set<std::string> removed;         // chats this server deleted whose files can still be there
-  std::list<Entry *> lru;                          // in RAM and on disk, the last used first
+  std::list<Entry *> lru[2];                       // in RAM and on disk, the last used first: [1] agents', which leave RAM first
   std::deque<FillJob> fills;
   std::map<int, int> busy;       // owner: its fills queued or running
   std::multiset<int> settling;   // owners that settle() waits for
@@ -1169,6 +1225,8 @@ struct KvStore::Impl {
   uint64_t since_sweep = 0;  // bytes written
   std::optional<std::chrono::steady_clock::time_point> complained;
   bool stop = false, sweep_now = false;
+  bool room = false;  // an agent's file had no room below the disk limit: the next sweep deletes agents' chats
+  std::chrono::steady_clock::time_point room_at{};  // the last sweep for that
   bool late = false;  // the last flush() did not end in its time: the destructor does not wait again
   std::condition_variable fill_cv, write_cv, load_cv, keep_cv, idle_cv;
   std::vector<std::thread> threads;
@@ -1244,7 +1302,7 @@ bool KvStore::has(const KvKey &key) const {
   return e != nullptr;
 }
 
-bool KvStore::save(int owner, const KvKey &key, size_t bytes, Fill fill) {
+bool KvStore::save(int owner, const KvKey &key, size_t bytes, Fill fill, bool agent) {
   Impl &d = *impl_;
   const int64_t now = d.now_ms();
   const Impl::Lock lk(d.mu);
@@ -1253,10 +1311,16 @@ bool KvStore::save(int owner, const KvKey &key, size_t bytes, Fill fill) {
     e->asked_ms = now;
   } else if (d.st.pending_bytes > 0 && d.st.pending_bytes + bytes > std::max(kPendingFloor, d.ram_now)) {
     ok = false;
+  } else if (agent && !d.refs.contains(key) && d.st.disk_bytes + d.st.pending_bytes + file_bytes(bytes) > d.st.disk_limit) {  // (a state that a record names is saved: the record goes without it)
+    ok = false;
+    d.room = true;
+    if (const auto t = std::chrono::steady_clock::now(); t - d.room_at > std::chrono::seconds(10)) d.room_at = t, d.sweep_now = true, d.keep_cv.notify_one();
   } else {
     auto e2 = std::make_shared<Impl::Entry>();
     e2->key = key;
     e2->bytes = bytes;
+    const auto named = d.refs.find(key);  // a state: its chat's record is first
+    e2->agent = named == d.refs.end() ? agent : named->second.chats <= 0;
     e2->pending = true;
     d.entries.emplace(key, e2);
     d.st.pending_bytes += bytes;
@@ -1290,16 +1354,25 @@ std::vector<size_t> KvStore::commit(const KvChain &c, std::span<const int32_t> t
   const Impl::Lock lk(d.mu);
   std::string id;
   int64_t best = 0;
-  for (const auto &[i, chat] : d.chat)
-    if (chat.session == m.session && !chat.states.empty() && chat.states.back().pos > best && inside(chat.states.back())) id = i, best = chat.states.back().pos;
+  bool agent = m.agent;
+  for (const auto &[i, chat] : d.chat) {
+    if (chat.session != m.session) continue;
+    if (!m.session.empty()) agent = agent && chat.agent;  // what was a chat one time stays a chat
+    if (!chat.states.empty() && chat.states.back().pos > best && inside(chat.states.back())) id = i, best = chat.states.back().pos;
+  }
   if (id.empty()) {
     std::random_device rd;
     const uint32_t r[2] = {rd(), rd()};
     id = to_hex(r, sizeof r);
   }
+  if (!m.session.empty() && !agent)
+    for (auto &[i, o] : d.chat)
+      if (o.session == m.session && o.agent) d.count(o, -1), o.agent = false, d.count(o, 1), d.dirty.insert(i);
+  const bool fresh = !d.chat.contains(id);
   Chat &chat = d.chat[id];
   const std::vector<KvKey> before = chat.names();
   d.count(chat, -1);
+  chat.agent = agent && (fresh || chat.agent);
   std::vector<ChatState> all;
   for (const ChatState &s : chat.states)
     if (d.known(s.key) && std::none_of(m.states.begin(), m.states.end(), [&](const KvState &t) { return t.pos == s.pos; })) all.push_back(s);
@@ -1371,10 +1444,11 @@ std::vector<SessionInfo> KvStore::sessions() const {
       if (const Impl::EntryP e = d.known(k); e && a.files.insert(k).second) a.s.bytes += file_bytes(e->bytes);
     a.s.id = c.session;
     a.s.tokens = std::max(a.s.tokens, c.tokens);
+    a.s.agent = c.agent && (a.s.branches == 0 || a.s.agent);
     ++a.s.branches;
     if (c.last_used_ms < a.s.last_used_at_ms) continue;
     a.s.last_used_at_ms = c.last_used_ms;
-    a.s.expires_at_ms = c.last_used_ms + static_cast<int64_t>(d.cfg.days * 24.0 * static_cast<double>(kHourMs));
+    a.s.expires_at_ms = c.last_used_ms + d.days().ms(c.agent);
     auto in_ram = [&](const KvKey &k) {
       const Impl::EntryP e = d.known(k);
       return e && e->ram;

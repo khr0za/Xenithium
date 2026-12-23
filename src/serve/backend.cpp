@@ -10,6 +10,7 @@
 
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/muse_glimmer/vision_tower.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/card.hpp"
@@ -281,6 +282,7 @@ class VisionHook final : public server::MediaHook {
     status = 400;
     if (!video_) return err = why_, false;
     const model::VisionConfig &vc = st_.config();
+    if (vc.video_token < 0) return err = "video input is not supported for this model", false;
     // What is left of the request's media work, for the next tool run; none left: the video is not read.
     const auto seconds_left = [&] { return std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count(); };
     const auto out_of_time = [&] { return err = "not read: the request's media work reached its time limit", false; };
@@ -329,15 +331,9 @@ class VisionHook final : public server::MediaHook {
                    std::to_string(st_.rows()) + "): raise XEN_VISION_IMAGES or lower XEN_VIDEO_MAX_PIXELS / XEN_VIDEO_FPS", false;
     for (const double t : model::video_timestamps(idx, vi.fps, vc.temporal)) stamps.push_back(model::video_timestamp_text(t));
     for (int t = 0; t < patches; ++t) {
-      const auto patchify_t0 = std::chrono::steady_clock::now();
-      model::VisionInput in;
-      model::preprocess_frames(vc, rs[static_cast<size_t>(t * vc.temporal)], rs[static_cast<size_t>(std::min(t * vc.temporal + 1, n - 1))], in);
-      const util::ImageHostMs spent{.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count()};
-      auto lease = st_.add(std::move(in), err, spent);
-      if (!lease) {
-        status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
-        return false;
-      }
+      std::vector<util::Image> pair{rs[static_cast<size_t>(t * vc.temporal)], rs[static_cast<size_t>(std::min(t * vc.temporal + 1, n - 1))]};
+      auto lease = st_.add(std::move(pair), err);
+      if (!lease) return false;
       Tokens tk;
       tk.base = lease->base, tk.count = lease->tokens;
       tk.lease = std::move(lease);
@@ -349,25 +345,16 @@ class VisionHook final : public server::MediaHook {
   int32_t vision_start() const override { return st_.config().vision_start; }
   int32_t vision_end() const override { return st_.config().vision_end; }
   int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
+  void remember_image(const util::Sha256::Digest &url_hash, const Tokens &image) override { st_.remember(url_hash, image.base); }
+  bool known_image(const util::Sha256::Digest &url_hash, Tokens &out) override { return hand_out(st_.find(url_hash), out); }
   bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) override {
     status = 400;
     util::ImageHostMs spent = host;
     const auto resize_t0 = std::chrono::steady_clock::now();
-    util::Image resized;
-    if (!model::resize_image(st_.config(), img, st_.max_pixels, resized, err)) return false;
-    const auto patchify_t0 = std::chrono::steady_clock::now();
-    model::VisionInput in;
-    model::patchify_image(st_.config(), resized, in);
-    spent.resize_ms = std::chrono::duration<double, std::milli>(patchify_t0 - resize_t0).count();
-    spent.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count();
-    auto lease = st_.add(std::move(in), err, spent);
-    if (!lease) {
-      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
-      return false;
-    }
-    out.base = lease->base, out.count = lease->tokens;
-    out.lease = std::move(lease);
-    return true;
+    std::vector<util::Image> scaled(1);
+    if (!st_.tower().resize(img, st_.max_pixels, scaled[0], err)) return false;
+    spent.resize_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - resize_t0).count();
+    return hand_out(st_.add(std::move(scaled), err, spent), out);
   }
   int32_t image_token() const override { return st_.image_token(); }
   int64_t max_pixels() const override { return st_.max_pixels; }
@@ -377,6 +364,13 @@ class VisionHook final : public server::MediaHook {
   }
 
  private:
+  static bool hand_out(std::shared_ptr<arch::VisionStore::Lease> lease, Tokens &out) {
+    if (!lease) return false;
+    out.base = lease->base, out.count = lease->tokens;
+    out.lease = std::move(lease);
+    return true;
+  }
+
   arch::VisionStore &st_;
   int64_t video_max_pixels_ = 0;
   double video_fps_ = 2;
@@ -390,15 +384,19 @@ class VisionHook final : public server::MediaHook {
 VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards) {
   VisionPlan v;
   if (!o.vision) return v;
-  v.vc = model::VisionConfig::parse(cfg);
+  v.muse = arch::muse_glimmer::VisionConfig::parse(cfg);
+  v.vc = v.muse.present ? v.muse.store_config() : model::VisionConfig::parse(cfg);
   if (!v.vc.present)
     throw OptionError(settings::engine_rule(settings::EngineRule::no_vision_tower), "--vision 1: " + o.model_dir + " has no vision tower (config.json vision_config)");
   v.on = true;
   const int64_t pp = static_cast<int64_t>(v.vc.patch) * v.vc.patch, mm = static_cast<int64_t>(v.vc.merge) * v.vc.merge;
-  v.max_patches = static_cast<int>(o.vision_max_pixels / pp / mm * mm);
-  v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / mm);
+  const int64_t max_tokens = std::min<int64_t>(o.vision_max_pixels / pp / mm, v.muse.present ? arch::muse_glimmer::kMaxImageTokens : INT32_MAX / mm);
+  v.max_patches = static_cast<int>(max_tokens * mm);
+  // One prompt call reads the rows of every image that it names, the two at its ends included, beside the next token's
+  v.rows = std::max<int64_t>(o.vision_images * max_tokens, (o.prefill_chunk > 0 ? o.prefill_chunk : 8192) + 3 * max_tokens);
   for (int c = 0; c < cards; ++c) {  // the tower and the image rows on every card
-    v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.vc, v.rows));
+    v.bytes.push_back((v.muse.present ? arch::muse_glimmer::Tower::bytes_on(v.muse, v.max_patches, cards) : arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c)) +
+                      arch::VisionStore::pool_bytes(v.vc, v.rows));
     v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
   }
   return v;
@@ -407,7 +405,9 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
 std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab) {
   const auto t0 = std::chrono::steady_clock::now();
   const auto ck = model::Checkpoint::open(o.model_dir);
-  auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0});
+  std::unique_ptr<arch::ImageTower> tower;
+  if (vp.muse.present) tower = std::make_unique<arch::muse_glimmer::Tower>(fab, ck, vp.muse, vp.max_patches);
+  else tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0});
   auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
   store->max_pixels = o.vision_max_pixels;
   log_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

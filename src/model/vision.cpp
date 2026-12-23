@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the vision input on the host (xenithium/model/vision.hpp): the tower's configuration, the model's
 // image processor (smart_resize, the uint8 antialiased bicubic resize, normalisation, patchify) and the per-patch
 // position / rotary tables.
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <numbers>
 #include <sstream>
 #include <stdexcept>
 
@@ -22,7 +24,7 @@ namespace {
 
 using kernels::bf16_bits;
 
-// ---- the uint8 resize (antialiased bicubic, a = -0.5) ----------------------------------------------------------------
+// ---- the uint8 resize (antialiased bicubic, a = -0.5, or Lanczos of 3 lobes) ----------------------------------------------------------------
 
 double cubic_aa(double x) {
   constexpr double a = -0.5;
@@ -30,6 +32,14 @@ double cubic_aa(double x) {
   if (x < 1.0) return ((a + 2) * x - (a + 3)) * x * x + 1;
   if (x < 2.0) return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a;
   return 0.0;
+}
+
+double lanczos3(double x) {
+  x = std::fabs(x);
+  if (x >= 3.0) return 0.0;
+  if (x == 0.0) return 1.0;
+  const double p = std::numbers::pi * x;
+  return 3.0 * std::sin(p) * std::sin(p / 3.0) / (p * p);
 }
 
 struct Taps {
@@ -41,10 +51,11 @@ struct Taps {
 
 // Double weights per output sample, normalised; then int16 at the precision the largest weight allows (< 2^15 at one
 // more bit).
-Taps taps(int in, int out) {
+Taps taps(int in, int out, ResizeFilter filter) {
   Taps t;
   const double scale = static_cast<double>(in) / out;
-  const double support = scale >= 1.0 ? 2.0 * scale : 2.0;
+  const double reach = filter == ResizeFilter::lanczos ? 3.0 : 2.0;
+  const double support = scale >= 1.0 ? reach * scale : reach;
   const int max_size = static_cast<int>(std::ceil(support)) * 2 + 1;
   const double invscale = scale >= 1.0 ? 1.0 / scale : 1.0;
   t.ksize = max_size;
@@ -60,7 +71,8 @@ Taps taps(int in, int out) {
     double *w = wd.data() + static_cast<size_t>(i) * max_size;
     double total = 0.0;
     for (int64_t j = 0; j < xsize; ++j) {
-      w[j] = cubic_aa((static_cast<double>(j + xmin) - center + 0.5) * invscale);
+      const double x = (static_cast<double>(j + xmin) - center + 0.5) * invscale;
+      w[j] = filter == ResizeFilter::lanczos ? lanczos3(x) : cubic_aa(x);
       total += w[j];
     }
     double mx = 0.0;
@@ -241,18 +253,22 @@ void resize_rows_y(const util::Image &src, const Taps &t, util::Image &out, int6
 }  // namespace
 
 void resize_bicubic_u8(const util::Image &in, int ow, int oh, util::Image &out, util::Workers &workers) {
+  resize_u8(in, ow, oh, ResizeFilter::bicubic, out, workers);
+}
+
+void resize_u8(const util::Image &in, int ow, int oh, ResizeFilter filter, util::Image &out, util::Workers &workers) {
   const int iw = in.w, ih = in.h;
   util::Image tmp;
   const util::Image *src = &in;
   if (ow != iw) {  // horizontal pass
-    const Taps t = taps(iw, ow);
+    const Taps t = taps(iw, ow, filter);
     tmp.w = ow, tmp.h = ih;
     tmp.rgb.resize(static_cast<size_t>(ow) * ih * 3);
     workers.for_ranges(ih, util::kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) { resize_rows_x(in, t, ow, tmp, y0, y1); });
     src = &tmp;
   }
   if (oh != ih) {  // vertical pass
-    const Taps t = taps(ih, oh);
+    const Taps t = taps(ih, oh, filter);
     out.w = ow, out.h = oh;
     out.rgb.resize(static_cast<size_t>(ow) * oh * 3);
     workers.for_ranges(oh, util::kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) { resize_rows_y(*src, t, out, y0, y1); });
@@ -399,34 +415,15 @@ void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util
   out.video = true;
 }
 
-namespace {
-
-constexpr uint64_t kFnvOffset = 1469598103934665603ull;
-constexpr uint64_t kFnvPrime = 1099511628211ull;
-
-uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
-  const auto *b = static_cast<const uint8_t *>(p);
-  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * kFnvPrime;
-  return h;
-}
-
-}  // namespace
-
-uint64_t content_hash(const VisionInput &in, util::Workers &workers) {
-  const auto *bytes = reinterpret_cast<const uint8_t *>(in.patches.data());
-  const size_t total = in.patches.size() * sizeof(uint16_t);
-  const size_t chunks = (total + kContentHashChunkBytes - 1) / kContentHashChunkBytes;
-  std::vector<uint64_t> digests(chunks);
-  workers.for_ranges(static_cast<int64_t>(chunks), 1, [&](int64_t c0, int64_t c1) {
-    for (auto c = static_cast<size_t>(c0); c < static_cast<size_t>(c1); ++c) {
-      const size_t at = c * kContentHashChunkBytes;
-      digests[c] = fnv1a(bytes + at, std::min(kContentHashChunkBytes, total - at), kFnvOffset);
-    }
-  });
-  uint64_t key = fnv1a(&in.gh, sizeof(in.gh), kFnvOffset);
-  key = fnv1a(&in.gw, sizeof(in.gw), key);
-  key = fnv1a(&in.video, sizeof(in.video), key);
-  return fnv1a(digests.data(), digests.size() * sizeof(uint64_t), key);
+util::Sha256::Digest content_hash(std::span<const util::Image> frames, util::Workers &workers) {
+  util::Sha256 h;
+  for (const util::Image &f : frames) {
+    const int32_t size[] = {f.h, f.w};
+    const auto pixels = util::sha256_by_mib({f.rgb.data(), f.rgb.size()}, workers);
+    h.update({reinterpret_cast<const char *>(size), sizeof(size)});
+    h.update({reinterpret_cast<const char *>(pixels.data()), pixels.size()});
+  }
+  return h.finish();
 }
 
 std::vector<int64_t> video_frame_indices(int64_t total, double fps, double target_fps, int min_frames, int max_frames) {

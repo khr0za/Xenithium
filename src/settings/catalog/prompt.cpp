@@ -22,6 +22,7 @@ constexpr Choice kKvStoreDirNames[] = {{"", "off (no store)"}};
 constexpr Choice kKvStoreDiskGibChoices[] = {{"200"}, {"400"}, {"800"}};
 constexpr Choice kKvStoreRamGibChoices[] = {{"0", "off (disk only)"}, {"16"}, {"64"}};
 constexpr Choice kKvStoreDaysChoices[] = {{"1"}, {"7"}, {"14"}, {"30"}};
+constexpr Choice kKvStoreAgentDaysChoices[] = {{"0.5"}, {"1"}, {"2"}, {"7"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -215,7 +216,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_KV_STORE_DISK_GIB", .flag = "--kv-store-disk-gib", .label = "KV store disk limit", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .choices = kKvStoreDiskGibChoices, .lo_open = true}, .bind = bind<&serve::Options::kv_store_disk_gib>(), .unit = "GiB",
      .value_hint = "F", .file = FileScope::model,
-     .brief = "The most disk space of the KV store's folder, all models together. Past it, the chat that was used least recently goes first.\n"
+     .brief = "The most disk space of the KV store's folder, all models together. Past it, the chats of agents go first (requests with "
+         "`\"session_class\": \"agent\"`), then the others, each time the one that was used least recently.\n"
          "\n"
          "Gives (more): + chats that continue without a new read.\n"
          "Takes (more): - disk space.\n"
@@ -236,6 +238,15 @@ constexpr Setting kEntries[] = {
      .brief = "How long the KV store keeps a chat after its last message.\n"
          "\n"
          "Gives (more): + chats that continue without a new read.\n"
+         "Takes (more): - disk space.\n"
+         "Output: the same."},
+    {.key = "XEN_KV_STORE_AGENT_DAYS", .flag = "--kv-store-agent-days", .label = "KV store days of agents", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvStoreAgentDaysChoices, .lo_open = true}, .bind = bind<&serve::Options::kv_store_agent_days>(), .unit = "days",
+     .value_hint = "F", .file = FileScope::model,
+     .brief = "How long the KV store keeps an agent's chat (requests with `\"session_class\": \"agent\"`) after its last message. `XEN_KV_STORE_DAYS` is the "
+         "upper limit.\n"
+         "\n"
+         "Gives (more): + agents that continue without a new read.\n"
          "Takes (more): - disk space.\n"
          "Output: the same."},
     {.key = "XEN_PREFILL_SHARE", .label = "Prompt time share while decoding", .group = Group::prompt, .kind = Kind::real,

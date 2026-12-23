@@ -83,7 +83,7 @@ constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
 // How long a connection closed after an answer keeps reading what its client still sends, so the client gets to read
 // the answer before the socket goes (linger_close).
 constexpr auto kLinger = std::chrono::seconds(2);
-// A request body's limit on a server without media input. The default 64 MiB is for inline images and video; text
+// A request body's limit on a server without media input. The default 256 MiB is for inline images and video; text
 // alone fills a 262144-token context in about 1 MiB (2.4 MiB as JSON \u escapes of CJK), so 16 MiB leaves room for
 // long tool lists and token-id prompts.
 constexpr size_t kTextOnlyBodyBytes = size_t{16} << 20;
@@ -282,6 +282,17 @@ bool read_session_id(const Value& r, std::string& out, ApiError& err) {
   }
   out = v->str;
   return true;
+}
+
+// `session_class` (an extension): "agent" = at a limit the KV store deletes this chat before those of the class "chat" (the
+// default).
+bool read_session_class(const Value& r, bool& agent, ApiError& err) {
+  const Value* v = r.get("session_class");
+  if (!v || v->is_null()) return true;
+  agent = v->is_string() && v->str == "agent";
+  if (agent || (v->is_string() && v->str == "chat")) return true;
+  err = {400, "session_class must be \"chat\" or \"agent\"", "BadRequestError", "session_class"};
+  return false;
 }
 
 // OpenAI `logit_bias`: {"<token id>": bias}, bias in [-100, 100].
@@ -1420,7 +1431,7 @@ struct Server::Impl final : core::EventSink {
   }
 
   // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
-  // request while keys are required: its body could be 64 MiB the server has no use for. A wrong token, or an address
+  // request while keys are required: its body could be 256 MiB the server has no use for. A wrong token, or an address
   // waiting out its wrong tokens: the same.
   std::optional<ApiError> refused_from_head(Conn& c, const http::Request& req) {
     c.bearer_judged = true;
@@ -2452,6 +2463,15 @@ struct Server::Impl final : core::EventSink {
           if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time("image " + std::to_string(k + 1));
           std::string bytes, ierr;
           util::ImageHostMs host;
+          server::MediaHook::Tokens t;
+          const std::string& url = *image_urls[k];
+          std::optional<util::Sha256::Digest> url_hash;
+          if (url.starts_with("data:")) url_hash = util::sha256_by_mib({reinterpret_cast<const uint8_t*>(url.data()), url.size()});
+          if (url_hash && cfg.media->known_image(*url_hash, t)) {
+            if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
+            imgs.push_back(std::move(t));
+            continue;
+          }
           const auto fetch_t0 = std::chrono::steady_clock::now();
           if (!util::load_media_url(*image_urls[k], cfg.fetch, fetch_budget, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           const auto decode_t0 = std::chrono::steady_clock::now();
@@ -2460,10 +2480,10 @@ struct Server::Impl final : core::EventSink {
             return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           host.fetch_ms = std::chrono::duration<double, std::milli>(decode_t0 - fetch_t0).count();
           host.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_t0).count();
-          server::MediaHook::Tokens t;
           int status = 400;
           if (!cfg.media->add_image(im, host, t, status, ierr))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          if (url_hash) cfg.media->remember_image(*url_hash, t);
           if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
           imgs.push_back(std::move(t));
         }
@@ -2627,7 +2647,8 @@ struct Server::Impl final : core::EventSink {
 
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
-    if (!parse_sampling(r, chat, prompt.size(), sp, stops, err) || !read_session_id(r, sp.session_id, err)) return send_error(err);
+    if (!parse_sampling(r, chat, prompt.size(), sp, stops, err) || !read_session_id(r, sp.session_id, err) || !read_session_class(r, sp.agent, err))
+      return send_error(err);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
@@ -3132,8 +3153,8 @@ struct Server::Impl final : core::EventSink {
   }
 
   // XEN_TOOL_PARSE_LOG=1: one stderr line per finished choice of a request with tools whose output looks like it
-  // meant a call the parser did not return (tool markup in the text, or an answer that ends on ':' at a stop), with
-  // the tail of the raw generated text; and one line when a call was recovered from a malformed form.
+  // meant a call the parser did not return (tool markup in the text, or an answer that ends on ':' at a stop), and one
+  // line when a call was recovered from a malformed form. The reason and the length only: no text of a chat goes to the log.
   static bool tool_parse_log_on() {
     static const bool on = util::env_flag("XEN_TOOL_PARSE_LOG");
     return on;
@@ -3160,13 +3181,9 @@ struct Server::Impl final : core::EventSink {
       if (e > 0 && raw[e - 1] == ':' && std::strcmp(ch.finish, "stop") == 0) reason = "colon_stop";
     }
     if (!reason) return;
-    size_t from = raw.size() > 600 ? raw.size() - 600 : 0;
-    while (from > 0 && from < raw.size() && (static_cast<unsigned char>(raw[from]) & 0xC0) == 0x80) ++from;
-    std::string tail;
-    json::write_string(std::string_view(raw).substr(from), tail);
-    std::fprintf(stderr, "%s id=%s choice=%zu reason=%s finish=%s calls=%d tokens=%d raw_bytes=%zu tail=%s\n",
+    std::fprintf(stderr, "%s id=%s choice=%zu reason=%s finish=%s calls=%d tokens=%d raw_bytes=%zu\n",
                  calls > 0 ? "TOOL_PARSE_RECOVERED" : "TOOL_PARSE_MISS", g.rid.c_str(), idx, reason, ch.finish, calls,
-                 ch.completion_tokens, raw.size(), tail.c_str());
+                 ch.completion_tokens, raw.size());
   }
 
   void message_json(const Choice& ch, std::string& s, bool forced = false) const {
@@ -3392,6 +3409,7 @@ struct Server::Impl final : core::EventSink {
     if (ch.parser) {
       if (g.tool_parse_log) ch.raw += out_text;
       ch.parser->feed(out_text, deltas);
+      if (finishing && !stopped && ev.finish == core::Finish::length) ch.parser->cut();
       if (finishing) ch.parser->finish(deltas);
     }
     if (g.forced) {  // the content is the call(s): collected, never sent as content

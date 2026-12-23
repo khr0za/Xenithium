@@ -1,0 +1,134 @@
+<!doctype html><meta charset=utf-8><title>Lantern back office</title>
+<!-- The task page of loop.py: a made-up back office with ?steps=N correct steps (a multiple of 8, default 40) for ?seed=S.
+     A step counts only when it is the next one. A wrong action changes nothing but the log and the final result code. -->
+<style>
+*{box-sizing:border-box;margin:0} body{font:15px/22px "Liberation Sans",Arial,sans-serif;color:#1d2733;background:#f3f5f7}
+header{height:46px;color:#fff;display:flex;align-items:center;gap:20px;padding:0 16px;position:sticky;top:0} header span:last-child{margin-left:auto}
+#toast{height:30px;padding:4px 16px} #toast.bad{background:#fbdcd8;color:#8d1f12} main{display:grid;gap:16px;padding:0 16px 16px;align-items:start}
+.c{background:#fff;border:1px solid #d0d8df;border-radius:6px;padding:12px 16px} h2{font-size:17px;margin-bottom:6px} ol{padding-left:22px} .ok{color:#7c8894}
+[data-id]{cursor:pointer} .b{display:inline-block;border:1px solid #8fa1b3;border-radius:4px;padding:5px 14px;background:#fff;color:#1d2733} .bar{display:flex;gap:14px;padding:0 16px 16px}
+table{border-collapse:collapse;width:100%} td,th{text-align:left;padding:6px 8px;border-bottom:1px solid #e0e5ea} .tabs{display:flex;gap:6px;margin-bottom:12px} .tab{padding:4px 14px;border:1px solid #c5cfd8;border-radius:4px 4px 0 0} .tab.on{background:#dfe9f3;font-weight:bold}
+input{font:15px "Liberation Sans";width:230px;height:30px;padding:0 8px;border:1px solid #8fa1b3;border-radius:4px;display:block;margin:2px 0 10px} input:focus{outline:3px solid #7db1ea}
+.box{display:flex;gap:9px;align-items:center;padding:3px 0;width:fit-content} .box i{width:16px;height:16px;border:1px solid #6c7d8e;border-radius:3px;line-height:14px;text-align:center;font-style:normal}
+.veil{position:fixed;inset:0;background:rgba(20,30,40,.45)} .dialog{position:absolute;width:400px;background:#fff;border-radius:8px;padding:18px 20px} .dialog .bar{padding:16px 0 0}
+</style><body><script>
+const query = new URLSearchParams(location.search), SEED = +query.get('seed') || 1, STEPS = +query.get('steps') || 40;
+function random(seed) { // mulberry32
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const below = (r, n) => Math.floor(r() * n);
+const shuffled = (r, list) => list.map(v => [r(), v]).sort((a, b) => a[0] - b[0]).map(v => v[1]);
+const LETTERS = 'ACDEFHJKMNPRTUVWXY3479'; // no pairs that look alike, such as O and 0
+const code = r => Array.from({ length: 7 }, (_, i) => i === 3 ? '-' : LETTERS[below(r, LETTERS.length)]).join('');
+
+// ---- the task: records with 8 steps each, and the list of all the steps
+const FLAGS = ['Fragile', 'Fragile, keep upright', 'Cold chain', 'Signature on delivery', 'Gift wrap'];
+const NAMES = shuffled(random(SEED), ['Nordlys Tea', 'Pine and Co', 'Atelier Rook', 'Blue Door Cafe', 'Hill Bakery', 'Fern Studio', 'Oslo Yarn', 'Port Books', 'Juniper Glass', 'Moss Garden', 'Tern Optics', 'Amber Print']);
+const r0 = random(SEED * 7919), records = [], steps = [];
+for (let n = 0; n < STEPS / 8; n++) {
+  const digits = shuffled(r0, [1, 2, 3, 4, 5, 6, 7, 8, 9]).slice(0, 4);
+  const record = { id: 'KT-' + digits.join(''), twin: 'KT-' + [digits[0], digits[2], digits[1], digits[3]].join(''), name: NAMES[n * 2 % 12], twinName: NAMES[(n * 2 + 1) % 12],
+    code: code(r0), oldCode: code(r0), flag: FLAGS[below(r0, FLAGS.length)], extras: shuffled(r0, ['notice', 'tab', 'scroll', 'confirm']).slice(0, 2) };
+  records.push(record);
+  const add = (kind, id, say) => steps.push({ kind, id, say, n });
+  add('click', 'open-' + record.id, `Open the record ${record.id}`);
+  if (record.extras.includes('notice')) add('click', 'close-notice', 'Press "Close" in the notice');
+  if (record.extras.includes('tab')) add('click', 'tab-Delivery', 'Open the tab "Delivery"');
+  add('click', 'field-code', 'Click the field "Release code"');
+  add('type', 'field-code', 'Type the release code from the release slip');
+  add('click', 'box-' + record.flag, `Tick the box "${record.flag}"`);
+  if (record.extras.includes('scroll')) add('scroll', 'save', 'Scroll down to the button "Save"');
+  add('click', 'save', 'Press "Save"');
+  if (record.extras.includes('confirm')) add('click', 'confirm', 'Press "Confirm" in the dialog');
+  add('click', 'next', n + 1 < STEPS / 8 ? 'Press "Back to the list"' : 'Press "Close the shift"');
+}
+
+let at = 0, wrong = 0, last = null, toast = '';
+const inputs = [], log = [];
+function resultCode(inputs, wrong) {
+  let h = 2166136261;
+  for (const c of [SEED, ...inputs, wrong].join('|')) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  return code(random(h));
+}
+
+// ---- drawing: the seed and the step number decide where everything is
+const button = (id, label, color) => `<span class=b data-id="${id}" ${color ? `style="background:${color};color:#fff"` : ''}>${label}</span>`;
+function draw() {
+  const step = steps[at], before = steps[at - 1];
+  const r = random(SEED * 1000 + (before?.kind === 'scroll' ? at - 1 : at)); // Save stays where the scroll step showed it
+  const hue = below(r, 360), dark = `hsl(${hue} 45% 28%)`, bar = list => `<div class=bar style="justify-content:${['flex-start', 'center', 'flex-end'][below(r, 3)]};padding-left:${16 + below(r, 60)}px">${shuffled(r, list).join('')}</div>`;
+  const clock = `${8 + Math.floor((at + log.length) / 60)}:${String((at * 1 + log.length) % 60).padStart(2, '0')}`;
+  const top = `<header style="background:${dark}"><b>Lantern back office</b><span>Shift ${SEED}</span><span>${clock} &nbsp; Event ${log.length}</span></header><div id=toast class="${toast ? 'bad' : ''}">${toast}</div><div style="height:${below(r, 50)}px"></div>`;
+  const columns = shuffled(r, ['1fr', ['1fr', '1.3fr', '1.6fr'][below(r, 3)]]).join(' ');
+  if (!step) {
+    document.body.innerHTML = top + `<main><div class=c style="margin-left:${below(r, 300)}px;width:560px"><h2>Shift closed</h2><p>All ${records.length} records are saved.</p><p>Result code: <b style="font-size:22px">${resultCode(inputs, wrong)}</b></p></div></main>`;
+    return;
+  }
+  const record = records[step.n], mine = steps.filter(s => s.n === step.n);
+  if (step.id.startsWith('open-')) {
+    const rows = shuffled(r, records.flatMap(x => [[x.id, x.name], [x.twin, x.twinName]])).slice(0, 14);
+    if (!rows.some(x => x[0] === record.id)) rows[below(r, rows.length)] = [record.id, record.name];
+    document.body.innerHTML = top + `<main style="grid-template-columns:${columns}">` + shuffled(r, [
+      `<div class=c><h2>Work order</h2><p>Record ${step.n + 1} of ${records.length}.</p><p><b>${step.say}</b> (${record.name}).</p></div>`,
+      `<div class=c><h2>Records</h2><table><tr><th>Record</th><th>Customer</th><th></th></tr>${rows.map(([id, name]) => `<tr><td>${id}</td><td>${name}</td><td><span class=b style="padding:1px 12px" data-id="open-${id}">Open</span></td></tr>`).join('')}</table></div>`]).join('') + '</main>';
+    return;
+  }
+  const passed = id => mine.some(s => s.id === id && steps.indexOf(s) < at);
+  const typed = mine.some(s => s.kind === 'type' && steps.indexOf(s) < at), saved = passed('save') && step.id === 'next';
+  const tab = record.extras.includes('tab') && !passed('tab-Delivery') ? 'Summary' : 'Delivery';
+  const form = `<div class=c><h2>${record.id}, ${record.name}</h2><div class=tabs>${['Summary', 'Delivery', 'History'].map(t => `<span class="tab ${t === tab ? 'on' : ''}" data-id="tab-${t}">${t}</span>`).join('')}</div>` +
+    (saved ? '<p style="color:#1f7a3f"><b>The record is saved.</b></p>' : tab === 'Summary' ? `<p>Customer since 20${10 + below(r, 20)}. ${2 + below(r, 40)} orders so far.</p><p>Delivery data is on the tab "Delivery".</p>` :
+      shuffled(r, [`<label>Release code<input data-id=field-code value="${typed ? record.code : ''}"></label>`, `<label>Customer reference<input data-id=field-reference value="REF ${100 + below(r, 900)}"></label>`]).join('') +
+      shuffled(r, FLAGS).map(f => `<div class=box data-id="box-${f}"><i>${passed('box-' + f) ? '&#10003;' : ''}</i>${f}</div>`).join('')) + '</div>';
+  const slip = `<div class=c><h2>Release slip</h2>${shuffled(r, [`<p>Release code: <b>${record.code}</b></p>`, `<p>Old code, not valid: ${record.oldCode}</p>`, `<p>Pallet ${1 + below(r, 90)}, lane ${1 + below(r, 9)}</p>`]).join('')}</div>`;
+  const order = `<div class=c><h2>Work order</h2><p>Do this in this order:</p><ol>${mine.slice(1).map(s => `<li class="${steps.indexOf(s) < at ? 'ok' : ''}">${s.say}${steps.indexOf(s) < at ? ' &#10003;' : ''}</li>`).join('')}</ol></div>`;
+  const terms = record.extras.includes('scroll') && !saved ? `<div style="padding:0 16px 16px"><div class=c style="height:${100 + below(r, 40)}vh"><h2>Delivery terms</h2>${Array.from({ length: 16 }, (_, i) => `<p style="margin-bottom:10px">${i + 1}. Lane ${1 + below(r, 9)} closes at ${10 + below(r, 9)}:${10 + below(r, 49)}. Pallets above ${100 + below(r, 700)} kg need two people.</p>`).join('')}</div></div>` : '';
+  const dialog = (title, text, buttons) => `<div class=veil><div class=dialog style="left:${10 + below(r, 50)}%;top:${15 + below(r, 45)}%"><h2>${title}</h2><p>${text}</p>${bar(buttons)}</div></div>`;
+  document.body.innerHTML = top + `<main style="grid-template-columns:${columns}">` + shuffled(r, [form, `<div style="display:grid;gap:16px">${shuffled(r, [slip, order]).join('')}</div>`]).join('') + '</main>' + terms +
+    bar(saved ? [button('next', step.say.split('"')[1], dark), button('print', 'Print the label'), button('reopen', 'Open again')] : [button('save', 'Save', dark), button('save-draft', 'Save draft'), button('save-print', 'Save and print')]) +
+    (step.id === 'close-notice' ? dialog('Notice', `The night crane is out of order until ${1 + below(r, 28)} March.`, [button('close-notice', 'Close', dark), button('later', 'Remind me later')]) : '') +
+    (step.id === 'confirm' ? dialog('Save the record?', `${record.id} goes to the delivery desk.`, [button('confirm', 'Confirm', dark), button('cancel', 'Cancel')]) : '');
+  if (step.kind === 'type') document.querySelector('[data-id=field-code]').focus();
+}
+
+// ---- actions
+const find = id => document.querySelector(`[data-id="${id}"]`);
+const inView = e => { const b = e.getBoundingClientRect(), y = b.y + b.height / 2; return y > 46 && y < innerHeight; };
+function act(kind, hit, ok, more) {
+  last = { kind, hit, expected: steps[at]?.id ?? null, ok, ...more };
+  log.push(last);
+  const y = scrollY;
+  if (ok) at++; else wrong++;
+  toast = ok ? '' : hit === 'nothing' ? 'Nothing happens there.' : kind === 'type' ? 'The text was not accepted.' : 'That is not the next step.';
+  draw();
+  if (!ok || last.kind === 'scroll') scrollTo(0, y); else scrollTo(0, 0);
+}
+document.addEventListener('click', e => {
+  e.preventDefault();
+  const step = steps[at], hit = e.target.closest('[data-id]')?.dataset.id ?? 'nothing';
+  if (step?.kind === 'type' && hit === 'field-code') { last = { kind: 'click', hit, ok: null }; find(hit).focus(); return; } // it has the focus already
+  const b = step && find(step.id)?.getBoundingClientRect();
+  act('click', hit, step?.kind === 'click' && hit === step.id, b && { distance: Math.round(Math.hypot(e.clientX - b.x - b.width / 2, e.clientY - b.y - b.height / 2)) });
+}, true);
+function typed() { // the driver calls this after the keys
+  const step = steps[at], field = document.activeElement, text = (field.value ?? '').trim();
+  const ok = step?.kind === 'type' && field.dataset.id === 'field-code' && text === records[step.n].code;
+  if (ok) inputs.push(text);
+  act('type', field.dataset.id ?? 'nothing', ok, { typed: text });
+}
+function scrolled(dy) {
+  scrollBy(0, dy);
+  if (steps[at]?.kind === 'scroll' && inView(find('save'))) act('scroll', 'save', true); else last = { kind: 'scroll', hit: null, ok: null };
+}
+function state() { // for the driver; the model never sees this
+  const step = steps[at], b = step && find(step.id)?.getBoundingClientRect();
+  return { at, steps: steps.length, wrong, last, finished: !step, shown: step ? null : resultCode(inputs, wrong), correct: resultCode(records.map(x => x.code), 0),
+    next: !step ? null : { ...step, text: step.kind === 'type' ? records[step.n].code : null, rect: b && [b.x, b.y, b.width, b.height], visible: inView(find(step.id)) } };
+}
+if (STEPS % 8) document.body.textContent = 'steps must be a multiple of 8'; else draw();
+</script>
