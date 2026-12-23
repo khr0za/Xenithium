@@ -146,6 +146,7 @@ struct ModelOptions {
   bool prefill_defer = true;
   bool prefill_fused_swiglu = true;  // MLP gate|up with swiglu in its epilogue (w4a16_gemm_pf_swiglu)
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
+  bool prefill_sections = false;     // fill PfProfile::sections (two cards, split and deferred sums, a profiling queue)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
   bool gdn_scan = true;  // prefill GDN: full 64-row chunks at absolute multiples of 64 on the chunked scan (gdn_rows.hpp)
   // The checkpoint's MTP drafter (mtp.hpp): loaded when set; its matrices int8 per row (1) or bf16 (2), its KV.
@@ -306,6 +307,13 @@ struct PfProfile {
   double gdn_parts[3] = {};   // qkvz, out, reduce (the rest of the GDN between them)
   double moe_parts[5] = {};   // arch flint: card 0 GPU ms of the many-row MoE: router, route, gate_up, down, combine
   double split = 0;           // wall ms of the split two-card sums (pair_split_rows), the producers synced first
+  // ModelOptions::prefill_sections (nothing synced): each card's compute queue cut at the two-card waits, ms per kind.
+  // Attention, then + kSections / 2 for the MLP: 0 the norm and the first GEMM on the card's own rows, 1 the wait for the
+  // peer's rows, 2 the norm and the first GEMM on the peer's rows, 3 the rest up to the sum, 4 the wait for the peer's
+  // partial, 5 the sum and its norm.
+  static constexpr int kSections = 12;
+  double sections[2][kSections] = {};
+  double sent[2] = {};  // the MLP partials' copies to the peer (copy engine, beside the sections)
 };
 
 namespace trained_qsa { class Device; }
@@ -978,6 +986,17 @@ class Model {
   std::vector<std::unique_ptr<Card>> cards_;
   StepProfile prof_;
   PfProfile pf_prof_;
+  struct PfCut {  // prefill_sections: the section before `at` starts ends there; wait >= 0: `at` itself is that section
+    int before = -1, wait = -1;
+    sycl::event at;
+  };
+  bool pf_cuts_on_ = false;
+  int pf_cut_base_ = 0;  // the sub-layer that pf_norm runs in
+  std::vector<PfCut> pf_cuts_[2];
+  std::vector<sycl::event> pf_sent_[2];
+  uint64_t *pf_cut_word_[2] = {};
+  void pf_cut_stamp(int c, int before);  // a cut at the card's queue as it stands
+  void pf_cuts_read();
   struct LhState {  // lhash_on
     int level = 0;
     int64_t capture = -1;

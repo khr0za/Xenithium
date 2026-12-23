@@ -2833,6 +2833,7 @@ void Model::set_prefill_options(const ModelOptions &o) {
   opt_.prefill_fused_swiglu = o.prefill_fused_swiglu;
   opt_.prefill_embed_chunk = o.prefill_embed_chunk;
   opt_.prefill_chunk_run = o.prefill_chunk_run;
+  opt_.prefill_sections = o.prefill_sections;
   apply_arch_options();
 }
 
@@ -2913,7 +2914,8 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
     k::pair_split_share(q, cd.side ? &*cd.side : nullptr, c, m, sets, cd.pf_split, pend, hi > lo ? &own : nullptr);
   }
   if (proj && hi > lo) proj(lo, hi);
-  k::pair_split_wait(q, cd.pf_split, pend);
+  const sycl::event got = k::pair_split_wait(q, cd.pf_split, pend);
+  if (pf_cuts_on_) pf_cuts_[c].push_back({pf_cut_base_, pf_cut_base_ + 1, got});
   auto part = [&](int r0, int r1) {
     if (r1 <= r0) return;
     if (mode == PfNorm::owner)  // the peer's codes and row-major scales arrived; the group-major scales from them
@@ -2926,6 +2928,32 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
   if (proj) {
     if (lo > 0) proj(0, lo);
     if (hi < m) proj(hi, m);
+  }
+}
+
+void Model::pf_cut_stamp(int c, int before) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  if (!pf_cut_word_[c]) {
+    pf_cut_word_[c] = static_cast<uint64_t *>(fab_.alloc(static_cast<size_t>(c), 64));
+    cards_[static_cast<size_t>(c)]->mem.push_back(pf_cut_word_[c]);
+  }
+  pf_cuts_[c].push_back({before, -1, k::stamp(q, pf_cut_word_[c])});
+}
+
+void Model::pf_cuts_read() {
+  using P = sycl::info::event_profiling::command_start;
+  using Q = sycl::info::event_profiling::command_end;
+  for (int c = 0; c < 2; ++c) {
+    uint64_t t = 0;
+    for (const PfCut &x : pf_cuts_[c]) {
+      const uint64_t a = x.at.get_profiling_info<P>(), b = x.at.get_profiling_info<Q>();
+      if (x.before >= 0) pf_prof_.sections[c][x.before] += static_cast<double>(a - t) * 1e-6;
+      if (x.wait >= 0) pf_prof_.sections[c][x.wait] += static_cast<double>(b - a) * 1e-6;
+      t = b;
+    }
+    pf_cuts_[c].clear();
+    for (const sycl::event &e : pf_sent_[c]) pf_prof_.sent[c] += ev_us(e) / 1e3;
+    pf_sent_[c].clear();
   }
 }
 
@@ -3359,7 +3387,7 @@ bool Model::pf_step(int layers) {
       for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the producers done: time the sum alone
     const auto t_split = std::chrono::steady_clock::now();
     if (sent && cfg_.muse) {
-      k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, k::SplitRows::owner);
+      const k::PairSplitEvents fe = k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, k::SplitRows::owner);
       void *const dst[2] = {o[0], o[1]};
       const k::SplitShare back[1] = {{dst, static_cast<size_t>(H) * 2}};
       for (int c = 0; c < 2; ++c) {
@@ -3367,13 +3395,22 @@ bool Model::pf_step(int layers) {
         k::pair_split_owner_rows(c, m, &lo, &hi);
         const sycl::event own = out_norm(*qq[c], hi - lo, (cards_[static_cast<size_t>(c)].get()->*norms)[static_cast<size_t>(l)], o[c] + static_cast<size_t>(lo) * H);
         k::pair_split_share(*qq[c], side[c], c, m, back, sp[c], pf_seq_, &own);
+        if (pf_cuts_on_) {
+          pf_cuts_[c].push_back({pf_cut_base_ + 3, pf_cut_base_ + 4, fe.recv[c]});
+          pf_cut_stamp(c, pf_cut_base_ + 5);
+        }
       }
       if (defer) pend_seq_ = pf_seq_;
       else
         for (int c = 0; c < 2; ++c) k::pair_split_wait(*qq[c], sp[c], pf_seq_);
     } else if (sent) {
-      k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, owner ? k::SplitRows::owner : defer ? k::SplitRows::deferred : k::SplitRows::all);
+      const k::PairSplitEvents fe = k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, owner ? k::SplitRows::owner : defer ? k::SplitRows::deferred : k::SplitRows::all);
       if (defer) pend_seq_ = pf_seq_;
+      if (pf_cuts_on_)
+        for (int c = 0; c < 2; ++c) {
+          pf_cuts_[c].push_back({pf_cut_base_ + 3, pf_cut_base_ + 4, fe.recv[c]});
+          pf_cut_stamp(c, pf_cut_base_ + 5);
+        }
     } else {
       k::pair_split_rows(qq, m, H, part, o, sp, pf_seq_);
       if (cfg_.muse)
@@ -3430,6 +3467,9 @@ bool Model::pf_step(int layers) {
   };
   auto mode_of = [&](bool owner, bool stale) { return owner ? PfNorm::owner : stale ? PfNorm::restore : PfNorm::both; };
   bool stale = false;  // the residual's peer rows are stale on each card (the last norm ran on the owner's rows only)
+  pf_cuts_on_ = opt_.prefill_sections && defer && !pr && l0 == 0 && l1 == cfg_.layers && fab_.profiling();
+  if (pf_cuts_on_)
+    for (int c = 0; c < 2; ++c) pf_cuts_[c].clear(), pf_cut_stamp(c, -1);
   for (int l = l0; l < l1; ++l) {
     const bool full = cfg_.full_attention[l];
     std::array<k::GqaTrainedPrefill,2> pf_plan{};
@@ -3438,6 +3478,7 @@ bool Model::pf_step(int layers) {
     const PfNorm in_mode = pend_in ? mode_of(in_owner(l), stale) : PfNorm::both;
     if (!pend_in && stale) throw std::logic_error("qwen35 model: a stale residual without a pending sum to restore it");
     const bool pre_in = pend_in != 0 && rows_mode && (!full || !opt_.prefill_attn_slices);
+    pf_cut_base_ = 0;
     for (size_t c = 0; c < C; ++c) {
       Card &cd = *cards_[c];
       auto &q = fab_.compute(c);
@@ -3459,6 +3500,7 @@ bool Model::pf_step(int layers) {
       // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
       pf_norm(static_cast<int>(c), m, l > 0 ? cd.pf_mlp : nullptr, cd.in_norm[l], pend_in, proj,
               full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode);
+      if (pf_cuts_on_) pf_cut_stamp(static_cast<int>(c), 2);
       if (trained_qsa3_ && trained_qsa_layer_[l]>=0) {
         if(multi) {
           for(const auto &sg:pf_.segs) if(qsa_covered_[sg.slot]>=0 && !(full && use_merged_plan(sg)))
@@ -3678,6 +3720,7 @@ bool Model::pf_step(int layers) {
     const uint32_t pend_mid = pend_seq_;
     const bool moe_l = moe_ && moe_->has(l);  // arch flint: the MoE block
     const bool pre_mid = pend_mid != 0 && !opt_.prefill_slices && opt_.prefill_fused_swiglu && !moe_l;
+    pf_cut_base_ = PfProfile::kSections / 2;
     for (size_t c = 0; c < C; ++c) {
       if (!moe_l) mw[c] = mlp_weights(static_cast<int>(c), l);
       std::function<void(int, int)> proj;
@@ -3685,6 +3728,7 @@ bool Model::pf_step(int layers) {
       // the dense MLP's xn feeds only its gate|up GEMM
       pf_norm(static_cast<int>(c), m, cards_[c]->pf_mix, cards_[c]->post_norm[l], pend_mid, proj,
               !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), pend_mid ? post_mode : PfNorm::both);
+      if (pf_cuts_on_) pf_cut_stamp(static_cast<int>(c), pf_cut_base_ + 2);
     }
     if (!pend_mid && post_mode != PfNorm::both) throw std::logic_error("qwen35 model: an owner's-rows norm without its pending sum");
     stale = post_mode == PfNorm::owner;
@@ -3733,6 +3777,8 @@ bool Model::pf_step(int layers) {
         if (opt_.prefill_fused_swiglu) pf_prof_.mlp_parts[1] = 0;  // gate|up carries it
       }
       if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own, &Card::mlp_out_norm, l);
+      if (pf_cuts_on_)
+        for (int c = 0; c < 2; ++c) pf_sent_[c].push_back(mlp_->sent(c));
     } else {
       for (int s = 0; s < S; ++s) {
         for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn + s * sl;
@@ -3837,6 +3883,7 @@ bool Model::pf_step(int layers) {
     fab_.compute(c).wait_and_throw();  // pos / acc host arrays live until here
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
+  if (pf_cuts_on_) pf_cuts_read();
   lh_flush();
   mark(pf_prof_.head);
   pf_prof_.split += split_ms;

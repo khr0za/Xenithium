@@ -829,6 +829,21 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           std::printf("  %s profiled (synced per stage) %.1f ms: embed %.1f norms %.1f GDN %.1f attention %.1f MLP %.1f head %.1f ms\n", cases[ci].name.c_str(),
                       pp.total, pp.embed, pp.norms, pp.gdn, pp.attn, pp.mlp, pp.head);
           print_pf_parts(pp);
+          if (m.cards() != 2) continue;
+          q35::ModelOptions so = cases[ci].o;  // the same call with nothing synced, cut at the two-card waits
+          so.prefill_sections = true;
+          m.set_prefill_options(so);
+          m.reset();
+          m.prefill(tk.data(), len);
+          const auto &ps = m.pf_profile();
+          for (int c = 0; c < 2; ++c) {
+            double sum = 0;
+            for (double v : ps.sections[c]) sum += v;
+            const double *a = ps.sections[c], *b = a + q35::PfProfile::kSections / 2;
+            std::printf("    sections card %d, not synced, %.1f of %.1f ms: attention own %.1f wait %.1f peer %.1f rest %.1f wait %.1f sum %.1f | MLP own %.1f wait %.1f "
+                        "peer %.1f rest %.1f wait %.1f sum %.1f | MLP copies %.1f\n", c, sum, ps.total, a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2], b[3], b[4],
+                        b[5], ps.sent[c]);
+          }
         }
     }
     m.set_prefill_options(keep);
