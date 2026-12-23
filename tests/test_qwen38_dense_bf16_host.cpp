@@ -245,6 +245,26 @@ void test_plan_and_vram(const fs::path &dir) {
          "dense_bytes=2 switches all " + std::to_string(switched) + " trunk/lm_head/ple matrices i8->bf16 and keeps the shared expert int8 (" +
              std::to_string(stayed_bf16) + " stayed bf16, " + std::to_string(stayed_raw) + " stayed raw)");
 
+  // dense_group32: the int8 rows become i8g32, but for the matrices without an i8g32 kernel (the mixers, the 8-bit
+  // experts' shared expert), which are bf16.
+  m::DeployParams p32 = p1;
+  p32.dense_group32 = true;
+  const auto plan32 = arch->dense_plan(ck, p32);
+  int grouped = 0, exact = 0, wrong = plan32.size() == plan1.size() ? 0 : 1;
+  for (size_t i = 0; i < std::min(plan1.size(), plan32.size()); ++i) {
+    using St = m::DenseSpec::Store;
+    const auto &a = plan1[i], &b = plan32[i];
+    const bool no_kernel = a.comp == m::Component::hyper_connection || a.comp == m::Component::shared_expert;
+    const St want = a.store != St::i8 ? a.store : no_kernel ? St::bf16 : St::i8g32;
+    wrong += a.name != b.name || a.append != b.append || b.store != want;
+    grouped += b.store == St::i8g32, exact += a.store == St::i8 && b.store == St::bf16;
+  }
+  const auto gib = [&](const m::DeployParams &p) { return static_cast<double>(xenithium::load::dense_card_bytes(ck, arch->dense_plan(ck, p), 2)[0]) / 1073741824.0; };
+  char g32_msg[240];
+  std::snprintf(g32_msg, sizeof g32_msg, "dense_group32: %d matrices i8g32 (lm_head, 40 layers x 2, PLE), %d bf16; TP2 dense VRAM/card int8 rows %.3f, group32 %.3f, bf16 %.3f GiB",
+                grouped, exact, gib(p1), gib(p32), gib(p2));
+  expect(wrong == 0 && grouped == 82 && exact == 162 + 80 && gib(p1) < gib(p32) && gib(p32) < gib(p2), g32_msg);
+
   // P2-4 & head_rescore eligibility: under dense_bytes=2 all 30 GDN in_proj_qkv + 30 out_proj specs are bf16
   // (accepted by gdn_w4 / w4_tensors override loops) and plain lm_head.weight is bf16 for head_rescore cloning.
   int gdn_bf16 = 0;
