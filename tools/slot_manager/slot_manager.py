@@ -406,9 +406,15 @@ class Manager:
             if len(sockets) == 1:
                 bind.append(f"--membind={sockets[0]}")
             cmd = ["numactl", *bind, *cmd]
+        cards = [2 * s + i for s in r.slots for i in (0, 1)]
+        if self.nodes and r.slots != ALL:  # A start opens every card that it can see, also with a mask, and that can wake idle cards. So hide them.
+            # Not --die-with-parent: it kills the server when the thread that started it ends.
+            cmd = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/dri",
+                   *(a for c in cards for a in ("--dev-bind", self.nodes[c][0], self.nodes[c][0])), *cmd]
+            cards = range(len(cards))  # The mask counts the cards that the server can see.
         libs = ":".join(filter(None, [os.path.dirname(cmd_server), os.environ.get("LD_LIBRARY_PATH")]))
         env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec.get("env", {}), "XEN_SERVED_NAME": r.model,
-               "ZE_AFFINITY_MASK": ",".join(f"{2 * s},{2 * s + 1}" for s in r.slots)}
+               "ZE_AFFINITY_MASK": ",".join(map(str, cards))}
         return cmd, env
 
     def start(self, model, group):
@@ -437,8 +443,13 @@ class Manager:
                                               stderr=subprocess.STDOUT, start_new_session=True)
                 except OSError as e:
                     raise Refused(502, "load_failed", f"{model} did not start: {e}")
+            pid = r.proc.pid
+            for _ in range(100 if cmd[0] == "bwrap" else 0):  # stop_dp4.sh must stop the server, not only bwrap.
+                if (pid := self.server_pid(r)) != r.proc.pid or r.proc.poll() is not None:
+                    break
+                time.sleep(0.01)
             with open(self.pid_file(r), "w") as f:
-                f.write(f"{r.proc.pid} {self.start_time(r.proc.pid)}\n")
+                f.write(f"{pid} {self.start_time(pid)}\n")
             self.replicas.append(r)
             self.log(f"loading {model} on slots {list(slots)} (PID {r.proc.pid}, port {r.port})")
             threading.Thread(target=self.await_ready, args=(r,), daemon=True).start()
@@ -482,10 +493,22 @@ class Manager:
         self.log(f"stopping {r.model} on slots {list(r.slots)}")
         threading.Thread(target=self.finish_stop, args=(r,), daemon=True).start()
 
+    @staticmethod
+    def server_pid(r):
+        """The server itself. In the sandbox it is the child of r.proc (bwrap), which exits after it with its code."""
+        with contextlib.suppress(OSError, IndexError):
+            if r.proc.args[0] == "bwrap":
+                with open(f"/proc/{r.proc.pid}/task/{r.proc.pid}/children") as f:
+                    return int(f.read().split()[0])
+        return r.proc.pid
+
     def finish_stop(self, r):
         for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, 30)):
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(r.proc.pid, sig)
+                if sig == signal.SIGTERM:
+                    os.kill(self.server_pid(r), sig)
+                else:
+                    os.killpg(r.proc.pid, sig)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 r.proc.wait(wait)
                 break

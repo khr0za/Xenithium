@@ -26,19 +26,45 @@ Settings, in this order:
 Limits: one card and one run. Not tested: which of the three steps are necessary, one sensor read each second, the model speed
 with L1 on, a first job after a long idle time, and the effect on the machine-check fault.
 
-## Speed check, first half (cards 1 and 2, Qwen4 FP8 on 2 cards, 2026-12-23, 1:09 AM to 1:13 AM EST)
-| Run | 1 stream, tok/s | 16 streams, tok/s | 16K prefill, tok/s |
-|---|---|---|---|
-| A1, old settings | 253.9 | 688.0 | 8,825 |
-| B1, L1 on | 254.3 | 685.4 | 8,791 |
+## Speed check: passed (cards 1 and 2, Qwen4 FP8 on 2 cards, 2026-12-23, 1:09 to 1:13 AM and 1:39 to 1:43 AM EST)
+| Run | 1 stream, tok/s | 16 streams, tok/s | 16K prefill, tok/s | Watts after the unload, 45 s |
+|---|---|---|---|---|
+| A1, old settings | 253.9 | 688.0 | 8,825 | |
+| B1, L1 on | 254.3 | 685.4 | 8,791 | 5.9 and 6.5 |
+| A2, old settings | 250.3 | 687.5 | 8,873 | |
+| B2, L1 on | 255.8 | 681.7 | 8,855 | 42.0 and 43.7 |
 
-- The largest difference is 0.4%. This is one pair of runs. A2 and B2 did not run, because a Chrome of another session opened both cards.
-- Before the runs, the two empty cards drew 42.1 and 44.3 W (5 s). After the model of B1 stopped, they fell by themselves to 5.9 and 6.5 W
-  (45 s average, from 15 s after the stop). No new `forcewake_all` was necessary. At the end of the 45 s, two Chrome processes had
-  both cards open. So an open card alone did not keep the watts high in this state.
-- No kernel message about these cards or a machine check, and no new PCIe error bit.
-- `idle_power.sh off` left one link end of card 2 (24:02.0) at L1 one time, and reported it. The port slept during the write.
-  A second `off` corrected it. The read-back now wakes the port first.
+- Average of B against A: +1.2%, -0.6%, -0.3%. No kernel message, no machine check, no new PCIe error bit.
+- OPEN PROBLEM: after B2, both cards fell to about 6 W in 4 s. Card 1 then jumped to 42 W after 9 s, and card 2 to 44 W after 17 s. Both
+  stayed there until the end (L1 still on, no process on the cards). The cause is not proven. A logger read the energy counter each second
+  in B2, and not in B1. A read each second did not cause this in the step test below (30 s). `b2_watts.log` of session ae353c36 has the watts.
+- `idle_power.sh off` left one link end of card 2 (24:02.0) at L1 one time in the first half, and reported it. The port slept during the
+  write. The read-back now wakes the port first.
+
+## Which steps are necessary (card 2, 2026-12-23, 1:35 to 1:39 AM EST, 36 s for each step)
+| Settings | Watts | Time in the low state G8 |
+|---|---|---|
+| control=on + forcewake, no L1 | 45.0 | 0% |
+| L1 + control=on, no forcewake | 8.4 | 94% |
+| L1 + control=auto + forcewake | 35.5 | 42% |
+| L1 + control=auto, no forcewake | 36.2 | 64% |
+| L1 + control=on + forcewake, one energy and one temperature read each second for 30 s | 6.1 | 100% |
+
+So L1 and `power/control=on` are both necessary. `forcewake_all` was not necessary to reach the low state. One run for each step.
+
+## What does not wake an idle card (card 2, 2026-12-23, 2:10 to 2:15 AM EST, L1 + control=on)
+- 60 s without a read: 6.5 W. 150 s with one energy read each second, and reads by Coordinator, `landscape-sysinfo` and `cat`: no jump.
+- A start and a run of a Qwen4 server on cards 0 and 1, which opens all cards: card 2 stayed at 5 W (one 5 s average of 7.5 W).
+- So the jump to 42 W after run B2 has another cause. In B2 a model had just stopped on the same cards. It happened on 2 cards in 4 cases.
+- Repair: `idle_power.sh on` now measures a card that has the setting and no process. Above 20 W it does `forcewake_all` one time. The slot
+  manager calls it each 5 minutes. Tested on a simulated card only.
+
+## Programs that open all cards
+`ZE_AFFINITY_MASK` is not a protection. A torch start and a start of `xenithium-server` with a mask still open the render nodes of all 8 cards
+for a moment (trace, 2026-12-23). The rule for all programs, not only for browsers: start them in `bwrap` with a `/dev/dri` that has only the
+nodes of their own cards. A trace of file opens also shows attempts that fail inside such a sandbox. A start on other cards did not wake an idle card with L1 on.
+
+Card 4 (2026-12-23, 1:20 AM EST, corrected `idle_power.sh`, no model): `on` gave 7.0 W over the first 15 s, and `off` put all old values back.
 
 ## The scripts (prepared, not installed)
 - `idle_power.sh on|off|status <cards>` does the three steps, saves the old values in `/run/idle_power`, reads each value back, and
@@ -50,7 +76,7 @@ with L1 on, a first job after a long idle time, and the effect on the machine-ch
   It does this at the start, after each unload for the cards of that slot, and each 5 minutes (`"idle_power_minutes"`) for each card that
   no process has open. It skips slots with a model, and it does nothing while another program holds `gpu.lock`. If a card does not take
   the setting (exit 2), the manager logs it and leaves that slot alone until the next start. Tested with mock servers only.
-- Tested with fake cards only. On the real cards, only the search for the six link ends was tested (all 8 cards).
+- Used on the real cards 1, 2 and 4. On the other five, only the search for the six link ends was tested.
 
 ## Probable cause (from public reports; the test above agrees with it)
 Arc Pro B-series cards lock in package state G2 at about 43 W, although the chip is idle. Healthy idle is state G8 at 0 to 8 W.

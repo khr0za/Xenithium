@@ -4,6 +4,7 @@ import http.client
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -250,6 +251,24 @@ class SlotManagerTest(unittest.TestCase):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.call("POST", "/manager/unload", {"model": "b"})
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @unittest.skipUnless(os.path.exists("/dev/dri/renderD128") and shutil.which("bwrap"), "needs bwrap and a render node")
+    def test_server_sees_only_its_own_cards(self):
+        self.m.nodes = [("/dev/dri/renderD128", 0)] * 8
+        data = self.chat("a")[1]
+        self.assertEqual((data["nodes"], data["cards"]), (["renderD128"], "0,1"))
+        proc = self.m.replicas[0].proc
+        server = self.m.server_pid(self.m.replicas[0])
+        self.assertNotEqual(server, proc.pid)
+        with open(self.m.pid_file(self.m.replicas[0])) as f:
+            self.assertEqual(int(f.read().split()[0]), server)
+        time.sleep(1)
+        self.assertEqual(self.chat("a")[0], 200)  # It lives longer than the request that started it.
+        self.assertIs(self.m.replicas[0].proc, proc)
+        self.call("POST", "/manager/unload", {"model": "a"})
+        self.until(lambda: not self.m.replicas)
+        self.assertEqual(proc.returncode, 128 + 15)  # bwrap returned the server's own end, so the server ended first.
+        self.assertFalse(os.path.exists(f"/proc/{server}"))
 
     def boot_with_power(self, minutes):
         """A stand-in for idle_power.sh. It records its cards, and it answers "in use" while the file held_<cards> exists."""

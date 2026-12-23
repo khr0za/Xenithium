@@ -29,7 +29,7 @@ class H(BaseHTTPRequestHandler):
         time.sleep(req.get("hold_s", 0))
         text = str(req.get("messages"))
         self.answer({"choices": [{"message": {"content": "marmalade" if "marmalade" in text else "ok"}}],
-                     "usage": {"prompt_tokens": len(text.split()), "completion_tokens": 9}, "model": req["model"], "served": os.environ["XEN_SERVED_NAME"], "cards": os.environ["ZE_AFFINITY_MASK"],
+                     "usage": {"prompt_tokens": len(text.split()), "completion_tokens": 9}, "model": req["model"], "served": os.environ["XEN_SERVED_NAME"], "cards": os.environ["ZE_AFFINITY_MASK"], "nodes": sorted(os.listdir("/dev/dri")) if os.path.isdir("/dev/dri") else [],
                      "auth": self.headers.get("Authorization"), "context": arg["--context"]})
 
 

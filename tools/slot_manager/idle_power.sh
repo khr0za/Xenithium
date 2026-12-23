@@ -40,9 +40,16 @@ restore() {
   [ "$(bits) $(cat "$CTL")" = "$old $control" ] || { echo "card $1: RESTORE FAILED: L1 bits $(bits), control $(cat "$CTL"), wanted $old $control"; return 2; }
   rm -f "$SAVE"
 }
+watts() { local a b; a=$(cat "$G"/hwmon/hwmon*/energy1_input) b=$(date +%s%N); sleep 1.5; awk "BEGIN{printf \"%.1f\", ($(cat "$G"/hwmon/hwmon*/energy1_input)-$a)*1000/($(date +%s%N)-$b)}"; }
+unlock_card() {  # A card with the setting can stay at about 42 W after a model stopped. One forcewake_all is the repair that public reports name.
+  local w; [ -z "$2" ] && w=$(watts) && [ "${w%.*}" -ge 20 ] || { echo "card $1: on already"; return 0; }
+  (exec 8< "/sys/kernel/debug/dri/0000:${BUS[$1]}:00.0/forcewake_all" && sleep .05) || return 2
+  sleep 4; echo "card $1: drew $w W without a process, $(watts) W after forcewake_all: on"
+}
 turn_on() {
-  [ "$(bits) $(cat "$CTL")" != "222222 on" ] || { echo "card $1: on already"; return 0; }
-  local u; u=$(users); [ -z "$u" ] || { echo "card $1: not changed, in use by$u"; return 3; }
+  local u; u=$(users)
+  if [ "$(bits) $(cat "$CTL")" = "222222 on" ]; then unlock_card "$1" "$u"; return; fi
+  [ -z "$u" ] || { echo "card $1: not changed, in use by$u"; return 3; }
   mkdir -p $SAVED; [ -e "$SAVE" ] || echo "$(cat "$CTL") $(bits)" > "$SAVE"
   trap "restore $1; exit 130" INT TERM HUP
   echo on > "$CTL"
