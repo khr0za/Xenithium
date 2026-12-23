@@ -137,10 +137,11 @@ class Manager:
         self.store_cache = (float("-inf"), None)
         self.store_env = {"XEN_KV_STORE_DIR": store, "XEN_KV_STORE_DAYS": str(self.sessions.keep_days),
                           "XEN_KV_STORE_DISK_GIB": str(config["kv_store_disk_gib"])} if store else {}
-        self.watts, self.energy = {}, {}  # {card: watts}, and {card: (time, energy counter)}
+        self.watts, self.energy = {}, {}  # {card: (watts, time in ms)}, and {card: (time, energy counter, a request ran)}
         self.limit_warnings = {}  # {card: why its power limit is wrong}, from the last load on it
         self.closing = False
         self.card_cache = (0.0, {}, {})
+        self.card_files = {}  # {open file of a card: (time of the read, client, KiB)}
         self.gpu_lock_path = config.get("gpu_lock")
         self.gpu_lock = None
         self.shared = set(config.get("shared_slots", ()))  # Slots that other programs use too: the last choice, and only when they are empty.
@@ -396,33 +397,44 @@ class Manager:
         return next((r for r in self.replicas if slot in r.slots), None)
 
     def scan_cards(self):
-        """Who holds the memory of each card, from /proc. This does not open a card and does not wake it.
-        Return {card: GiB} and the slots of processes that this manager did not start: {slot: [pid]}."""
+        """Who holds the memory of each card, from /proc.
+        Return {card: GiB} and the slots of processes that this manager did not start: {slot: [pid]}.
+        The driver wakes a card to answer a read of fdinfo. So the value of a quiet model stays, and the value of a known foreign program stays for a minute."""
         at, vram, foreign = self.card_cache
         if time.monotonic() - at < 2:
             return vram, foreign
-        own = {r.proc.pid for r in self.replicas if r.proc}
+        own = {r.proc.pid: r for r in self.replicas if r.proc}
         card_of = {node: i for i, (node, _) in enumerate(self.nodes)}
-        clients = {}  # One client can have several open files, and each one shows the same memory.
+        clients, seen = {}, {}  # One client can have several open files, and each one shows the same memory.
         for link in glob.glob("/proc/[0-9]*/fd/*") if card_of else ():
             try:
                 card = card_of.get(os.readlink(link))
                 if card is None:
                     continue
-                with open(link.replace("/fd/", "/fdinfo/")) as f:
-                    info = dict(line.split(":", 1) for line in f if ":" in line)
-                clients[card, info.get("drm-client-id", link).strip()] = (int(info.get("drm-resident-vram0", "0").split()[0]), int(link.split("/")[2]))
+                pid = int(link.split("/")[2])
+                r, limit = own.get(os.getsid(pid)), SHARED_VRAM_KIB if card // 2 in self.shared else FOREIGN_VRAM_KIB
+                read_at, client, kib = seen[link] = self.card_files.get(link, (0.0, None, 0))
+                if not (self.is_quiet(r) and read_at > r.last_used if r else kib > limit and time.monotonic() - read_at < 60):
+                    with open(link.replace("/fd/", "/fdinfo/")) as f:
+                        info = dict(line.split(":", 1) for line in f if ":" in line)
+                    client, kib = info.get("drm-client-id", link).strip(), int(info.get("drm-resident-vram0", "0").split()[0])
+                    seen[link] = (time.monotonic(), client, kib)
+                clients[card, client] = (kib, pid, not r and kib > limit)
             except (OSError, ValueError, IndexError):
                 continue
+        self.card_files = seen
         vram, foreign = dict.fromkeys(card_of.values(), 0.0), {}
-        for (card, _), (kib, pid) in clients.items():
+        for (card, _), (kib, pid, other) in clients.items():
             vram[card] += kib / (1 << 20)
-            with contextlib.suppress(OSError):
-                if kib > (SHARED_VRAM_KIB if card // 2 in self.shared else FOREIGN_VRAM_KIB) and os.getsid(pid) not in own:
-                    foreign.setdefault(card // 2, set()).add(pid)
+            if other:
+                foreign.setdefault(card // 2, set()).add(pid)
         foreign = {s: sorted(p) for s, p in foreign.items()}
         self.card_cache = (time.monotonic(), vram, foreign)
         return vram, foreign
+
+    @staticmethod
+    def is_quiet(r):
+        return r.state == "ready" and not r.inflight
 
     def foreign(self):
         return self.scan_cards()[1]
@@ -431,20 +443,40 @@ class Manager:
         return self.scan_cards()[0]
 
     def read_watts(self):
-        """Mean watts since the last read, only for cards with a model. The others sleep, and a read can wake them."""
-        for card, (node, _) in enumerate(self.nodes):
+        """Mean watts since the last read, while a request runs and one time after its end. A read can keep a quiet card awake."""
+        for card in range(len(self.nodes)):
             r = self.on_slot(card // 2)
             if r is None or r.state == "stopping":
                 self.watts.pop(card, None)
                 self.energy.pop(card, None)
                 continue
+            before, was, busy = self.energy.get(card, (0.0, 0.0, False))
+            if not (r.inflight or busy):
+                continue
             with contextlib.suppress(OSError, IndexError, ValueError):
-                path = glob.glob(f"/sys/class/drm/{os.path.basename(node)}/device/hwmon/hwmon*/energy1_input")[0]
-                now, joules = time.monotonic(), int(pathlib.Path(path).read_text()) / 1e6
-                if card in self.energy:
-                    before, was = self.energy[card]
-                    self.watts[card] = round((joules - was) / (now - before), 1)
-                self.energy[card] = (now, joules)
+                now, joules = time.monotonic(), self.read_energy(card)
+                if busy and joules > was:  # Not over a quiet time, and not when the counter started again at 0.
+                    self.watts[card] = (round((joules - was) / (now - before), 1), int(time.time() * 1000))
+                self.energy[card] = (now, joules, bool(r.inflight))
+
+    def read_energy(self, card):
+        path = glob.glob(f"/sys/class/drm/{os.path.basename(self.nodes[card][0])}/device/hwmon/hwmon*/energy1_input")[0]
+        return int(pathlib.Path(path).read_text()) / 1e6
+
+    def asleep(self, card):
+        """True, False, or None if nobody can say it. These two files do not wake a card.
+        The idle power service keeps a card "active" for the kernel, because this card uses less so. Its own file then has the state."""
+        r = self.on_slot(card // 2)
+        if r and not self.is_quiet(r):
+            return False
+        files = [f"/sys/class/drm/{os.path.basename(self.nodes[card][0])}/device/power/runtime_status"] if card < len(self.nodes) else []
+        if self.config.get("low_power_state"):
+            files.append(self.config["low_power_state"].format(card))
+        for path in files:
+            with contextlib.suppress(OSError):
+                if pathlib.Path(path).read_text().strip().endswith(("suspended", "low power")):
+                    return True
+        return None
 
     def limit_file(self, card):
         return glob.glob(f"/sys/class/drm/{os.path.basename(self.nodes[card][0])}/device/hwmon/hwmon*/power1_cap")[0]
@@ -1262,9 +1294,11 @@ class Manager:
         vram, out = self.vram(), []
         for c in range(8):
             slot = slots[c // 2]
-            note = None if c in self.watts else ("not read: the card sleeps" if slot["state"] == "free" else "not known yet" if slot["model"] else "not read")
+            watts, at = self.watts.get(c, (None, None))
+            note = ("the last value: a quiet card is not read" if slot["state"] == "ready" and not slot["running"] else None) if watts is not None else \
+                "not read: the card has no model" if slot["state"] == "free" else "not known yet" if slot["model"] else "not read"
             out.append({"card": c, "slot": c // 2, "model": slot["model"], "vram_used_gib": round(vram[c], 1) if c in vram else None,
-                        "vram_total_gib": self.config.get("card_vram_gib"), "watts": self.watts.get(c), "watts_note": note,
+                        "vram_total_gib": self.config.get("card_vram_gib"), "watts": watts, "watts_at_ms": at, "watts_note": note, "asleep": self.asleep(c),
                         "warning": self.limit_warnings.get(c) if slot["model"] else None})
         return out
 

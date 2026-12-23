@@ -197,6 +197,34 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual((warnings[0], warnings[2]), (None, None))
         self.assertIn("175 W, not 150 W", warnings[1])
 
+    def test_a_quiet_card_is_not_read(self):
+        reads, joules = [], iter(range(0, 10**6, 100))
+        self.m.read_energy = lambda card: (reads.append(card), next(joules))[1]
+        self.m.config["low_power_state"] = os.path.join(self.tmp, "state.{}")
+        self.assertEqual(self.chat("a")[0], 200)
+        self.m.nodes = [("/dev/dri/not-there", 0)] * 8
+        card = lambda: self.call("GET", "/manager/state")[1]["cards"][0]
+        ended = lambda: not self.m.replicas[0].inflight  # A client has its answer a moment earlier.
+        self.until(ended)
+        self.m.read_watts()  # The last read, if the loop saw the first request.
+        reads.clear()
+        self.m.read_watts()
+        self.assertEqual((reads, card()["asleep"]), ([], None))
+        t, _ = self.hold("a", 2)
+        self.until(lambda: self.m.replicas[0].inflight)
+        self.m.read_watts()
+        self.m.read_watts()
+        now = card()
+        self.assertEqual((now["asleep"], now["watts_note"], now["watts"] > 0), (False, None, True))
+        t.join()
+        self.until(ended)
+        self.m.read_watts()  # One time after the end.
+        count, last = len(reads), card()
+        self.m.read_watts()
+        pathlib.Path(self.tmp, "state.0").write_text("in use but quiet, low power\n")
+        self.assertEqual((len(reads), card()), (count, {**last, "asleep": True}))
+        self.assertLess(abs(last["watts_at_ms"] / 1000 - time.time()), 10)
+
     def test_big_model_loads_only_on_request_and_drains(self):
         self.assertEqual(self.chat("big")[1]["error"]["type"], "model_not_loaded")
         t, out = self.hold("a", 1.5)
