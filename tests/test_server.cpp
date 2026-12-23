@@ -3855,6 +3855,27 @@ void test_images(const std::string &tokdir) {
     expect(s5 == 200 && s6 == 200 && agent.sizes.size() == 2 && at(300000) < at(301000) && at(301000) < static_cast<ptrdiff_t>(g.size()),
            "server: tool messages take images, and one sent again keeps its ids without a second decode (" + std::to_string(s5) + ", " + std::to_string(s6) + ", " +
                std::to_string(agent.sizes.size()) + " decoded)");
+    // two calls, the second one's result first: each picture stays with its own result
+    const std::string two = R"({"max_tokens":4,"messages":[{"role":"user","content":"Go"},{"role":"assistant","content":"","tool_calls":[)"
+                            R"({"id":"a","type":"function","function":{"name":"look","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"look","arguments":"{}"}}]})";
+    const auto answer = [](const std::string &id, const std::string &url) {
+      return R"(,{"role":"tool","tool_call_id":")" + id + R"(","content":[{"type":"text","text":"result )" + id + R"("},{"type":"image_url","image_url":{"url":")" + url + "\"}}]}";
+    };
+    for (const char *format : {"qwen38", "qwen4"}) {
+      const auto fmt = text::open_chat_format(format);
+      core::StubEngine stub5(sc);
+      RecEngine rec5(stub5);
+      Running r5;
+      start_server(r5, rec5, tok, fmt.get(), 0, {}, 2, &agent, kVocab);
+      int s7 = 0;
+      post(r5.base + "/v1/chat/completions", two + answer("b", "data:image/x;base64," + data.substr(data.find(',') + 1)) + answer("a", data) + "]}", &s7);
+      std::lock_guard<std::mutex> lk(rec5.mu);
+      const auto p = rec5.got.empty() ? std::vector<int32_t>{} : rec5.got.back().first;
+      const auto a = std::ranges::find(p, 300000), b = std::ranges::find(p, 301000);
+      const bool own = s7 == 200 && a < b && b != p.end() && tok.decode({p.begin(), a}, false).find("result b") == std::string::npos &&
+                       tok.decode({a, b}, false).find("result b") != std::string::npos;
+      expect(own, std::string("server: results sent out of order keep their own pictures, ") + format + " (" + std::to_string(s7) + ")");
+    }
   }
   {  // without XEN_MEDIA_DOMAINS a link to this machine is refused before any connect
     core::StubEngine stub3(sc);

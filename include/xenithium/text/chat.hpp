@@ -136,6 +136,11 @@ class ChatFormat {
   virtual bool exclude_tools_on_none() const { return false; }
 };
 
+// The order in which a prompt with images shows `messages`: each run of tool results in the order of the calls before it
+// (a run with a result of no such call keeps its order). A client can send the results of two calls in the order in which
+// they ended; the server then puts each image into its own result.
+std::vector<size_t> prompt_order(const json::Value &messages);
+
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when
 // there is none. Its renderer is the built-in one (the checkpoint's template rendered by hand).
 std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id);

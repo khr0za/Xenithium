@@ -2390,7 +2390,8 @@ struct Server::Impl final : core::EventSink {
       // parts (their own placeholder token, their own order)
       std::vector<const std::string*> image_urls, video_urls;
       if (messages->is_array())
-        for (const Value& msg : messages->arr) {
+        for (const size_t at : text::prompt_order(*messages)) {
+          const Value& msg = messages->arr[at];
           const Value* content = msg.is_object() ? msg.get("content") : nullptr;
           if (!content || !content->is_array()) continue;
           for (const Value& part : content->arr) {

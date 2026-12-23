@@ -46,6 +46,7 @@ struct Message {
   const Value *reasoning = nullptr;
   std::vector<ToolCall> calls;
   const Value *tool_call_id = nullptr;  // a tool message's tool_call_id, as sent
+  size_t at = 0;  // its place in the request's messages
 
   // What the template's render_content prints: the parts with no separator.
   std::string content() const {

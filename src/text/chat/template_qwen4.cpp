@@ -199,7 +199,7 @@ bool render_template_qwen4(const Value &messages, const std::vector<Message> &ms
   std::vector<const Value *> raw(n), reasoning(n, nullptr);
   int last_user = -1;
   for (size_t i = 0; i < n; ++i) {
-    raw[i] = &messages.arr[i];
+    raw[i] = &messages.arr[msgs[i].at];
     role[i] = msgs[i].role == "developer" ? "system" : msgs[i].role;
     if (role[i] != "system" && role[i] != "user" && role[i] != "assistant" && role[i] != "tool")
       return fail(err, "unsupported message role: " + repr(raw[i]->get("role")) + ", expected ('system', 'user', 'assistant', 'tool')");

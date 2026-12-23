@@ -1,6 +1,9 @@
 // Xenithium · the chat request's normalisation ('openai' content format): messages, tool calls, tools;
 // plus the Python-semantics text helpers the renderers and parsers share. The cases:
 // tests/data/chat_golden*.json.
+#include <algorithm>
+#include <ranges>
+
 #include "chat_internal.hpp"
 
 namespace xenithium::text::chat::detail {
@@ -344,6 +347,7 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
     if (!role) return fail(err, where + ".role: Field required (string)");
     Message msg;
     msg.role = *role;
+    msg.at = i;
     if (!content_parts(m, *role, where, msg, o.images, err)) return false;
     if (!msg.image.empty()) msg.image.resize(msg.parts.size(), 0);
     if (*role == "assistant") {
@@ -361,6 +365,11 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
     }
     developer |= *role == "developer";
     out.push_back(std::move(msg));
+  }
+  if (std::ranges::any_of(out, [](const Message &m) { return !m.image.empty(); })) {
+    std::vector<Message> sorted;
+    for (const size_t i : text::prompt_order(messages)) sorted.push_back(std::move(out[i]));
+    out = std::move(sorted);
   }
   if (!developer || o.keep_developer) return true;
   // The template has no 'developer' role, so it is renamed to system; if that leaves a system
@@ -444,3 +453,29 @@ bool normalise_tools(const Value &tools, std::vector<Value> &out, std::string &e
 }
 
 }  // namespace xenithium:text:chat:detail
+
+namespace xenithium::text {
+
+std::vector<size_t> prompt_order(const json::Value &messages) {
+  std::vector<size_t> order;
+  std::vector<std::string_view> calls;
+  const auto id_of = [](const json::Value &v, const char *key) {
+    const std::string *s = v.is_object() ? v.get_string(key) : nullptr;
+    return s ? std::string_view(*s) : std::string_view();
+  };
+  const auto place = [&](size_t i) { return std::ranges::find(calls, id_of(messages.arr[i], "tool_call_id")); };
+  for (size_t i = 0; i < messages.arr.size();) {
+    const size_t first = i;
+    while (i < messages.arr.size() && id_of(messages.arr[i], "role") == "tool") order.push_back(i++);
+    const auto run = std::ranges::subrange(order.end() - static_cast<std::ptrdiff_t>(i - first), order.end());
+    if (std::ranges::all_of(run, [&](size_t k) { return place(k) != calls.end(); })) std::ranges::stable_sort(run, {}, place);
+    if (i == messages.arr.size()) break;
+    calls.clear();
+    if (const json::Value *tc = messages.arr[i].is_object() ? messages.arr[i].get("tool_calls") : nullptr; tc && tc->is_array())
+      for (const json::Value &c : tc->arr) calls.push_back(id_of(c, "id"));
+    order.push_back(i++);
+  }
+  return order;
+}
+
+}  // namespace xenithium::text
