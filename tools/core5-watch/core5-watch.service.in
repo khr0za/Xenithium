@@ -1,0 +1,23 @@
+# install.sh fills in the values between @ signs.
+[Unit]
+Description=Log service for the model server and its cards
+After=multi-user.target
+
+[Service]
+User=@USER@
+ExecStart=/usr/bin/python3 -I @HERE@/core5_watch.py --config @CONFIG@ collect
+Restart=always
+RestartSec=10
+# For the DRM client lists in debugfs and the CPU energy counters, which only root can read. It gives no right to write.
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=@LOGS@
+AllowedCPUs=24-47
+Nice=10
+MemoryMax=150M
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+{
+  "dir": "~/logs/watch",
+  "cards": ["0000:03:00.0", "0000:07:00.0"],
+  "models": "/path/to/serve/models.json",
+  "engine_logs": "/path/to/serve/logs",
+  "refused_logged": false
+}
