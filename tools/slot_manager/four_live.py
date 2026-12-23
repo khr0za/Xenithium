@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Runs on the GPU computer, from the folder of the live service. Loads a model on each of the four slots through the live API, sends one chat to each at the same time, and unloads them.
+A slot that another program uses gets its model later: first the other models chat, then all four.
 usage: four_live.py [LIMIT_S]. It takes the reservation of slots 2 and 3 away, and puts it back at its end, also after a failure."""
 import concurrent.futures, datetime, glob, http.client, json, os, pathlib, subprocess, sys, time, zoneinfo
 
@@ -44,37 +45,52 @@ def chat(slot):
 def slots():
     return call("GET", "/manager/state")[1]["slots"]
 
+def round_of(loaded):
+    """One chat to each of these slots at the same time."""
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(chat, s) for s in loaded]
+        time.sleep(4)
+        say("during the chats:", [(c["card"], c["vram_used_gib"], c["watts"]) for c in call("GET", "/manager/state")[1]["cards"]])
+        done = [j.result() for j in jobs]
+    say(len(done), "chats ran at the same time for", round(min(d[5] for d in done) - max(d[4] for d in done), 1), "s")
+    for s, status, text, tm, *_ in done:
+        check(status == 200 and WORDS[s] in text and len(text) > 1000, "chat", MODELS[s], "characters:", len(text), {k: round(tm[k], 1) for k in ("ttft_ms", "predicted_n", "predicted_per_second") if k in tm}, repr(text[:50]))
+
+def wait_ready(wanted, until):
+    began = time.time()
+    while time.time() < until:
+        now = slots()
+        if all(now[s]["state"] == "ready" and now[s]["model"] == MODELS[s] for s in wanted):
+            say("ready:", wanted, "after", round(time.time() - began), "s")
+            return True
+        time.sleep(1)
+    return False
+
 mine = []
 try:
     now = slots()
-    if any(s["model"] or s["state"] == "external" for s in now):
-        sys.exit(f"not free: {[(s['slot'], s['state'], s['model'], s['note']) for s in now]}")
+    busy = [s["slot"] for s in now if s["model"] or s["state"] == "external"]
     NOTE = next((s["note"] for s in now if s["state"] == "reserved"), NOTE)
-    say("release", call("POST", "/manager/release", {"slots": [2, 3]})[0])
-    t = time.time()
-    for s, m in MODELS.items():
-        status, d = call("POST", "/manager/load", {"model": m, "slot": s, "wait": False})
+    say("release", call("POST", "/manager/release", {"slots": [2, 3]})[0], "in use by others:", busy)
+    first = [s for s in MODELS if s not in busy]
+    for s in MODELS:  # A slot in use gets its model when the other program is done.
+        status, d = call("POST", "/manager/load", {"model": MODELS[s], "slot": s, "wait": False, "wait_for_cards": True})
         mine.append(s)
-        check(status == 202, "load", m, "on slot", s, d.get("result") or d.get("error"))
-    while time.time() < END - 300:
-        now = slots()
-        if all(s["state"] == "ready" for s in now):
-            break
-        time.sleep(1)
-    check([s["model"] for s in now] == list(MODELS.values()) and all(s["state"] == "ready" for s in now), "four models ready after", round(time.time() - t), "s", [s["state"] for s in now])
-    for s in MODELS:
+        check(status == 202, "load", MODELS[s], "on slot", s, d.get("result") or d.get("error"))
+    check(wait_ready(first, END - 120), len(first), "models ready")
+    for s in first:
         check(cards_of(s) == [2 * s, 2 * s + 1], "slot", s, "has open only its cards:", cards_of(s))
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        jobs = [pool.submit(chat, s) for s in MODELS]
-        time.sleep(4)
-        state = call("GET", "/manager/state")[1]
-        say("during the chats:", [(c["card"], c["vram_used_gib"], c["watts"]) for c in state["cards"]])
-        done = [j.result() for j in jobs]
-    say("all four ran at the same time for", round(min(d[5] for d in done) - max(d[4] for d in done), 1), "s")
-    for s, status, text, tm, *_ in done:
-        check(status == 200 and WORDS[s] in text and len(text) > 1000, "chat", MODELS[s], "characters:", len(text), {k: round(tm[k], 1) for k in ("ttft_ms", "predicted_n", "predicted_per_second") if k in tm}, repr(text[:50]))
+    round_of(first)
+    if busy:
+        if wait_ready(list(MODELS), END - 90):
+            for s in busy:
+                check(cards_of(s) == [2 * s, 2 * s + 1], "slot", s, "has open only its cards:", cards_of(s))
+            round_of(list(MODELS))
+        else:
+            say("slots", busy, "did not get free in time")
 finally:
     for s in mine:
+        call("POST", "/manager/cancel", {"model": MODELS[s]})
         with_model = next(x for x in slots() if x["slot"] == s)["model"]
         if with_model == MODELS[s]:
             say("unload", s, call("POST", "/manager/unload", {"slot": s, "confirm": True})[1].get("result"))
