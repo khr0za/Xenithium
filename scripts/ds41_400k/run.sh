@@ -42,7 +42,7 @@ server() {  # <name> <build> <binary> <env...> -- <args...>
     kill -0 $SRV 2>/dev/null || { say "SERVER_EXITED $name"; tail -8 $R/logs/$name.log | cut -c1-400; SRV=""; health "$name exit"; return 1; }
     [ $(( $(date +%s) - t )) -lt 480 ] || { say "SERVER_TIMEOUT $name"; stop_server; return 1; }; sleep 1; done
   say "SERVER_READY $name in $(( $(date +%s) - t )) s"
-  grep -q "$b/libxenithium_kernels_xl.so" /proc/$SRV/maps || { say "wrong kernel library"; finish 8; }
+  for l in $b/libxenithium*.so; do grep -qF "$l" /proc/$SRV/maps || { say "wrong library: $l is not in use"; finish 8; }; done
   { tr '\0' '\n' < /proc/$SRV/environ | grep ^XEN_ | sort; tr '\0' ' ' < /proc/$SRV/cmdline; echo; } > $R/out/$name.start
   say "RAM $name: $(awk '/VmRSS|RssAnon|RssShmem/{printf "%s %.0f GiB  ", $1, $2/1048576}' /proc/$SRV/status) $(awk '/MemAvailable/{printf "available %.0f GiB", $2/1048576}' /proc/meminfo)"
   grep -hE "split plan|model loaded|stage 1 loaded|prompt group on|tiering|KV pool|cold [0-9]" $R/logs/$name.log | cut -c1-330; vram $SRV
