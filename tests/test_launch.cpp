@@ -1235,7 +1235,15 @@ void test_app(const std::string &root) {
   }
   expect(app.values().at("XEN_PORT") == "8000" && app.values().at("XEN_SLOTS") == "4", "a model without a settings file starts from the defaults (moe-a's port and slots stay in its file)");
   expect(app.values().at("XEN_SERVED_NAME") == "dense-b", "switching the model retakes the served name from its folder name");
-  expect(has(s, "KV pool") && has(s, "Checkpoint drafter"), "qwen35 settings shown after the switch");
+  {
+    // The list from Capacity to Speculative is longer than the 36 rows of the main canvas.
+    Canvas tall;
+    tall.resize(120, 90);
+    app.draw(tall);
+    const std::string st = screen(tall);
+    expect(has(st, "KV pool") && has(st, "Checkpoint drafter"), "qwen35 settings shown after the switch");
+    app.draw(c);
+  }
   expect(!has(app.preview(), "--hot-rank"), "a qwen38-only setting is left at its default (no --hot-rank) for qwen35");
   // The DFlash drafter is picked, not typed: Enter lists the DFlash 2 checkpoints under the models directory.
   s = run({ch('/'), ch('f'), ch('l'), ch('a'), Key::of(Key::Enter), Key::of(Key::Enter)});
