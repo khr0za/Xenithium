@@ -30,7 +30,7 @@ Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds ar
 
 ¹ Measured on December 22, 2026, with older builds and a [different test](#how-we-measured). We did not measure DeepSeek again with the present code, and we do not know yet if it runs on 8 cards ([limits](#limits)). Do not compare these rows with the other rows. "–" means that we have no value.<br>
 ² Published by Unsloth, not measured in Blueshift. UD-IQ3_XXS is compared with BF16. UD-Q4_K_XL is compared with UD-Q8_K_XL, and Unsloth measured it with a lossless Engram table. The file has a Q8_0 table.<br>
-³ **Known issue: use one request at a time with NemoChonk until the next update. With several requests, text can mix between them.** We will measure the NemoChonk speeds with more than one stream again after the correction, and the KLD, which we measured at 16 streams.
+³ **Known issue: use one request at a time with NemoChonk until the next update. With several requests, text can mix between them.** The code has a correction since December 23, 2026, and we test it now. We will measure the NemoChonk speeds with more than one stream again after the correction, and the KLD, which we measured at 16 streams.
 
 The table shows short tests at temperature 0. A normal chat is slower: with 1 stream, Qwen4-35B-A3B wrote about 235 tokens per second (mean of 3 chats).
 
