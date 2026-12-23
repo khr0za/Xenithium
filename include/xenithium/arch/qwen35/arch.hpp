@@ -66,7 +66,7 @@ struct Config {
   // Names of the tensors of one int4 Linear `module` (e.g. "...mlp.gate_proj") in this checkpoint's format.
   std::string zero_name(const std::string &module) const { return module + ".weight_zero_point"; }
   std::string packed_name(const std::string &module) const {
-    return module + (w_mlx ? ".weight" : w_gptq() ? ".qweight" : ".weight_packed");
+    return module + (w_mlx || w_dense ? ".weight" : w_gptq() ? ".qweight" : ".weight_packed");
   }
   std::string scale_name(const std::string &module) const { return module + (w_mlx || w_gptq() ? ".scales" : ".weight_scale"); }
 
@@ -92,6 +92,18 @@ struct Config {
   int window = 0;
   int experts = 0, topk = 0, moe_inter = 0, shared_inter = 0;
   bool w_mlx = false;
+  // Arch muse_glimmer (Muse Glimmer 1.5, filled by arch::muse_glimmer::runtime_config): every layer GQA (head_dim 128, 16
+  // q heads per kv head) with weightless q / k norms, q scaled by `q_scale` and a sigmoid output gate from its own
+  // gate_proj; `sliding` / `window` as in flint. A layer's outputs pass a norm of their own (eps `post_eps`) before the
+  // residual add, the embedding rows pass a weightless norm, and the logits are cap x tanh(mult x logits / cap). The
+  // Linears are dense (`.weight` BF16 in the checkpoint).
+  bool muse = false;
+  bool w_dense = false;
+  double post_eps = 0;
+  float q_scale = 1.f;
+  float logit_mult = 1.f, logit_cap = 0.f;  // cap 0 = the logits as the lm_head gives them
+
+  bool windowed() const { return flint || muse; }  // sliding-window layers (their KV in per-slot rings) beside full ones without rotary
 
   int full_layers() const;
   int lin_qkv() const { return 2 * lin_k_heads * lin_k_dim + lin_v_heads * lin_v_dim; }

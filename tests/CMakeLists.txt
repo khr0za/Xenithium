@@ -51,6 +51,7 @@ xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking reco
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
 xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
+xenithium_test(w8g32-host LIBS xenithium_pack)  # int8 with one scale per 32 k: quantiser, packed layout, a cols split == the whole
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(qwen38-dense-bf16-host LIBS xenithium_model xenithium_pack)  # Qwen4-35B-A3B BF16 dense-trunk mode (--dense-bytes 2): plan, VRAM delta, pack parity, settings
 xenithium_test(track-b-parity-host LIBS xenithium_pack xenithium_util)  # Track B / B2 kernel optimizations host numerical parity and launch rules
@@ -80,6 +81,8 @@ xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling
 target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(muse-glimmer-arch LIBS xenithium_model)  # Muse Glimmer 1.5 arch module: config, tensor map, dense plan and budget on a sparse checkpoint, the CPU reference vs transformers
+target_compile_definitions(xenithium-test-muse-glimmer-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-arch LIBS xenithium_model)  # GLM-5.3-Flash arch module: config, tensor roles, validate / dense plan / budget on a synthetic pack
 target_compile_definitions(xenithium-test-glm53-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(deepseek4-arch LIBS xenithium_model xenithium_text)
@@ -166,8 +169,11 @@ xenithium_test(gqa GPU LIBS xenithium_kernels)
 xenithium_test(tqsa-accept GPU LIBS xenithium_kernels)  # XEN_ACCEPT_BATCH: batched == per-segment accept, byte for byte
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
+xenithium_test(gqa-muse GPU TIMEOUT 600 LIBS xenithium_kernels)
+xenithium_test(gqa-muse-host)  # Muse Glimmer shape: window splits, KV ring pages, gate columns, one attention row cut and merged (no SYCL, no card)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
+xenithium_test(dflash-muse-host LIBS xenithium_model)  # Muse Glimmer drafter: NVFP4 decode and card slices, logit cap, 16-row block words (no SYCL, no card)
 xenithium_test(ple GPU LIBS xenithium_kernels)
 xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the host reference through the loaded adapter, zero-adapter invariance, the guards
 xenithium_test(engram GPU LIBS xenithium_kernels)  # DeepSeek-V4.1 n-gram table block vs the host reference, and its time
@@ -179,6 +185,7 @@ xenithium_test(mhc GPU LIBS xenithium_kernels)  # GLM-5.3 mHC pre / post vs the 
 add_executable(xenithium-bench-mhc bench_mhc.cpp)
 xenithium_sycl(xenithium-bench-mhc)
 target_link_libraries(xenithium-bench-mhc PRIVATE xenithium_kernels)
+xenithium_test(w8g32 GPU LIBS xenithium_kernels)  # its decode and prefill kernels vs the host reference, a row's bits at every row count
 xenithium_test(rows16 GPU LIBS xenithium_kernels)  # the 16-row kernel shape keeps every row's bits
 xenithium_test(vision GPU TIMEOUT 900 LIBS xenithium_arch)  # the encoder kernels + the vision tower vs the reference
 target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

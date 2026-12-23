@@ -10,6 +10,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "xenithium/kernels/drafter/logit_cap.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/gumbel.hpp"
@@ -37,6 +38,7 @@ class DfTopkMerge;
 class DfTopkMerge2;
 class DfTopkMergeLists2;
 class DfTopkMergeLists;
+class DfCapKeysK;
 class DfSelectK;
 class DfTreeK;
 
@@ -682,6 +684,16 @@ sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n
   topk_merge_lists<DfTopkMergeLists>(q, rows, rk, pk, true, m1);
   topk_exchange<DfTopkMerge2>(q, w, rows, m1, pk, w.inbox + kDfTopkWireWords, w.peer2_inbox + kDfTopkWireWords, true);
   return topk_merge_lists<DfTopkMergeLists2>(q, rows, m1, pk, true, keys);
+}
+
+sycl::event df_cap_keys(sycl::queue &q, int rows, uint64_t *keys, float mult, float cap) {
+  if (rows < 1 || rows > kMaxRows || mult <= 0.f || cap < 0.f) throw std::invalid_argument("df_cap_keys: rows / multiplier / cap");
+  return q.parallel_for<DfCapKeysK>(sycl::range<1>(static_cast<size_t>(rows) * kDfTopK), [=](sycl::id<1> id) {
+    const uint64_t key = keys[id];
+    const uint32_t o = static_cast<uint32_t>(key >> 32);
+    const uint32_t b = (o & 0x8000) ? o & 0x7fff : ~o & 0xffff;
+    keys[id] = make_key(capped_logit(sycl::bit_cast<float>(b << 16), mult, cap), 0xFFFFFFFEu - static_cast<uint32_t>(key));
+  });
 }
 
 void df_topk_ref(const float *row, int n, int col_base, uint64_t *keys) {

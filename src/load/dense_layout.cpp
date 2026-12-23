@@ -89,6 +89,8 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
     case DenseSpec::Split::cols:
       if (cols_all % C || ((w4 || w4r || w4d) && cols_all % (C * kernels::kW4Group)))
         throw std::runtime_error("dense store: " + sp.name + " columns do not split over the cards" + (w4 || w4r || w4d ? " by whole 128-k groups" : ""));
+      if (sp.store == DenseSpec::Store::i8g32 && cols_all / C % kernels::kI8G32)
+        throw std::runtime_error("dense store: " + sp.name + " columns do not split over the cards by whole 32-k groups");
       it.src_rows = {{0, d0}};
       it.cols = cols_all / C;
       it.col0 = it.cols * c;
@@ -113,7 +115,8 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
   if (sp.append.empty()) return;
   if ((sp.split != DenseSpec::Split::replicate && sp.split != DenseSpec::Split::rows) || sp.store == DenseSpec::Store::raw)
     throw std::runtime_error("dense store: " + sp.name + ": appended rows need a replicated or row-split matrix");
-  for (const auto &an : sp.append) {
+  for (size_t i = 0; i < sp.append.size(); ++i) {
+    const std::string &an = sp.append[i];
     const model::TensorInfo &a = ck.at(an);
     const int64_t a_n = w4 || w4d ? w4_n(a, layout) : a.dim(0);
     if (a.dtype != t.dtype || ((w4 || w4d) ? w4_k(a, layout) : a.numel() / std::max<int64_t>(1, a.dim(0))) != cols_all)
@@ -124,7 +127,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       if (layout == W4L::gptq) it.src_z.push_back(&ck.at(w4_zeros_name(an)));
       if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
     }
-    if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C) {
+    if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C && static_cast<int>(i) >= sp.append_heads_from) {
       // fewer heads than cards: this card's head whole
       if (C % sp.append_heads || a_n % sp.append_heads) throw std::runtime_error("dense store: " + an + ": heads do not divide over the cards");
       const int64_t hr = a_n / sp.append_heads, h = static_cast<int64_t>(c) * sp.append_heads / C;
@@ -165,6 +168,12 @@ void size_slice(const DenseSpec &sp, DenseSlice &it) {
     it.bytes = dense_align_up(static_cast<size_t>(it.rows_pad * it.cols)) + dense_align_up(static_cast<size_t>(it.rows_pad) * 4);
     it.scale_off = dense_align_up(static_cast<size_t>(it.rows_pad * it.cols));
     it.payload = static_cast<size_t>(it.rows * it.cols) + static_cast<size_t>(it.rows) * 4;
+  } else if (est == DenseSpec::Store::i8g32) {
+    if (it.cols % kernels::kI8G32) throw std::runtime_error("dense store: " + sp.name + " k is not a multiple of 32");
+    const int64_t groups = it.cols / kernels::kI8G32;
+    it.scale_off = dense_align_up(static_cast<size_t>(it.rows_pad * it.cols));
+    it.bytes = it.scale_off + dense_align_up(static_cast<size_t>(it.rows_pad * groups) * 2);
+    it.payload = static_cast<size_t>(it.rows * it.cols) + static_cast<size_t>(it.rows * groups) * 2;
   } else if (est == DenseSpec::Store::bf16 || w4d) {
     it.bytes = dense_align_up(static_cast<size_t>(it.rows_pad * it.cols) * 2);
     it.payload = static_cast<size_t>(it.rows * it.cols) * 2;

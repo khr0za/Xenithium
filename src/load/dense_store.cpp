@@ -120,6 +120,10 @@ kernels::DenseWeights DeviceTensor::dense() const {
   w.w = ptr;
   w.scale = scale;
   w.kind = store == DenseSpec::Store::i8 ? kernels::DenseKind::i8 : kernels::DenseKind::bf16;
+  if (store == DenseSpec::Store::i8g32) {
+    w.kind = kernels::DenseKind::i8g32;
+    w.scale16 = reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(scale16);
+  }
   w.n = static_cast<int>((rows + 15) / 16 * 16);
   w.k = static_cast<int>(cols);
   return w;
@@ -270,7 +274,9 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
         const bool target_bf16 = est == DenseSpec::Store::bf16 || (w4d && sp.dense_bytes == 2);
         const bool target_i8 = est == DenseSpec::Store::i8 || (w4d && sp.dense_bytes == 1);
         if (target_bf16) wide[ii].assign(static_cast<size_t>(it.rows_pad * it.cols), 0);
-        if (target_i8) codes[ii].assign(static_cast<size_t>(it.rows_pad * it.cols), 0);
+        const bool i8g32 = est == DenseSpec::Store::i8g32;
+        if (target_i8 || i8g32) codes[ii].assign(static_cast<size_t>(it.rows_pad * it.cols), 0);
+        if (i8g32) cts[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / kernels::kI8G32)), 0);  // its bf16 scales [rows_pad][k/32]
         if (w4 || w4r || w4d) {
           // Pad rows (gptq: pad columns): code 8 (zero) under scale 0.
           ctw[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / 8)), 0x88888888u);
@@ -416,6 +422,20 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               }
               return;
             }
+            if (sp2.store == DenseSpec::Store::i8g32) {
+              thread_local std::vector<uint16_t> tmp;
+              for (int64_t r = r0; r < r1; ++r) {
+                const uint16_t *w = reinterpret_cast<const uint16_t *>(src_row(r));
+                if (f16src) {
+                  if (tmp.size() < static_cast<size_t>(it2.cols)) tmp.resize(it2.cols);
+                  for (int64_t c2 = 0; c2 < it2.cols; ++c2) tmp[c2] = f16_to_bf16(w[c2]);
+                  w = tmp.data();
+                }
+                kernels::quantize_i8g32_rows(w, 1, static_cast<int>(it2.cols), &codes[ii][static_cast<size_t>(r * it2.cols)],
+                                             &cts[ii][static_cast<size_t>(r * (it2.cols / kernels::kI8G32))]);
+              }
+              return;
+            }
             if (sp2.store == DenseSpec::Store::w4r) {  // RTN int4 into the ct words / scales of the slice
               thread_local std::vector<uint16_t> tmp;
               for (int64_t r = r0; r < r1; ++r) {
@@ -517,6 +537,12 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               kernels::ct_to_gptq_scales(cts[ii].data(), static_cast<int>(it2.rows_pad), static_cast<int>(it2.cols),
                                          reinterpret_cast<uint16_t *>(dst(it2) + it2.scale_off));
           });
+        if (sp.store == DenseSpec::Store::i8g32)
+          tasks.push_back([&, ii] {
+            const Item &it2 = groups[g][ii];
+            kernels::pack_i8g32_scales(cts[ii].data(), static_cast<int>(it2.rows_pad), static_cast<int>(it2.cols),
+                                       reinterpret_cast<uint16_t *>(dst(it2) + it2.scale_off));
+          });
         for (int64_t r0 = 0; r0 < it.rows_pad; r0 += kChunkRows)
           tasks.push_back([&, ii, r0] {
             const Item &it2 = groups[g][ii];
@@ -546,7 +572,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
                  : sp.store;  // w4r is held as a w4 tensor; w4d as its dense target
         dt.ptr = blocks[g][static_cast<size_t>(it.card)] + it.off;
         dt.scale = dt.store == DenseSpec::Store::i8 ? reinterpret_cast<const float *>(dt.ptr + it.scale_off) : nullptr;
-        dt.scale16 = dt.store == DenseSpec::Store::w4 ? reinterpret_cast<const uint16_t *>(dt.ptr + it.scale_off) : nullptr;
+        dt.scale16 = dt.store == DenseSpec::Store::w4 || dt.store == DenseSpec::Store::i8g32 ? reinterpret_cast<const uint16_t *>(dt.ptr + it.scale_off) : nullptr;
         if (sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::ct_zp) {
           dt.zeros = dt.ptr + it.zero_off;
           dt.group = static_cast<int>(it.G);

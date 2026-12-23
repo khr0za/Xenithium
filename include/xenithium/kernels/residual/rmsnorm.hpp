@@ -25,7 +25,9 @@ inline constexpr int kRmsNormCols = 128;  // columns per item; hidden % 128 == 0
 // res bf16 [rows][hidden], updated in place when add_bf16 or add_f32 is set (at most one); w [hidden];
 // xn bf16 [rows][hidden]. Rows past `rows` are not touched.
 // plain (arch llama, LlamaRMSNorm): xn = bf16(w x bf16(y)) (rms_norm_plain's two roundings) in place of the (1 + w) affine;
-// plain 2 (arch flint, FlintRMSNorm): xn = bf16(w x y), one rounding. 0 / false = the (1 + w) affine.
+// plain 2 (arch flint, FlintRMSNorm): xn = bf16(w x y), one rounding;
+// plain 3 (arch muse_glimmer): xn = bf16(y), w null, no pending add. 0 / false = the (1 + w) affine.
+// xn may be res itself (a norm in place): every load of a row's items is before the group's barrier.
 sycl::event rms_norm(sycl::queue &q, int rows, int hidden, rn_bf16 *res, const rn_bf16 *add_bf16, const float *add_f32, const rn_bf16 *w,
                      float eps, rn_bf16 *xn, int plain = 0);
 

@@ -216,9 +216,8 @@ void ct_to_gptq_scales(const uint16_t *scales, int n, int k, uint16_t *scales_ou
 // ---- dense ------------------------------------------------------------------------------
 size_t dense_packed_elems(int n, int k) { return static_cast<size_t>(n) * k; }
 
-namespace {
 // Element offset of W[row][col] in the packed dense layout.
-size_t dense_offset(int n, int k, int row, int col) {
+size_t dense_elem(int n, int k, int row, int col) {
   const int tiles = n / 16, full = k / 128, t = row / 16, lane = row % 16;
   const int g = col / 128, kk = col % 128, j = kk / 16, kin = kk % 16;
   const size_t in_call = static_cast<size_t>(j) * kDenseCallElems + (kin / 2) * 32 + lane * 2 + (kin & 1);
@@ -227,10 +226,12 @@ size_t dense_offset(int n, int k, int row, int col) {
   return static_cast<size_t>(full) * tiles * kDenseCalls * kDenseCallElems +
          static_cast<size_t>(t) * calls * kDenseCallElems + in_call;
 }
+
+namespace {
 template <typename T>
 void pack_dense(const T *w, int n, int k, int r0, int r1, T *out) {
   for (int r = r0; r < r1; ++r)
-    for (int c = 0; c < k; ++c) out[dense_offset(n, k, r, c)] = w[static_cast<size_t>(r) * k + c];
+    for (int c = 0; c < k; ++c) out[dense_elem(n, k, r, c)] = w[static_cast<size_t>(r) * k + c];
 }
 }  // namespace
 
@@ -334,6 +335,54 @@ void dense_ref_i8(const float *x, const int8_t *codes, const float *scale, int m
     }
 }
 
+size_t i8g32_scales(int n, int k) { return static_cast<size_t>(n) * (k / kI8G32); }
+
+size_t i8g32_scale_elem(int n, int k, int row, int group) {
+  const int tiles = n / 16, full = k / 128, t = row / 16, lane = row % 16, g = group / 4, i = group % 4;
+  if (g < full) return ((static_cast<size_t>(g) * tiles + t) * 4 + i) * 16 + lane;
+  return static_cast<size_t>(full) * tiles * 64 + (static_cast<size_t>(t) * (k % 128 / kI8G32) + i) * 16 + lane;
+}
+
+void quantize_i8g32_rows(const uint16_t *w, int n, int k, int8_t *codes, uint16_t *scale) {
+  if (n < 0 || k <= 0 || k % kI8G32) throw std::invalid_argument("quantize_i8g32_rows: k must be a multiple of 32");
+  for (size_t g = 0; g < i8g32_scales(n, k); ++g) {
+    float v[kI8G32], amax = 0.f;
+    for (int i = 0; i < kI8G32; ++i) {
+      v[i] = bf16_value(w[g * kI8G32 + i]);
+      amax = std::max(amax, std::fabs(v[i]));
+    }
+    scale[g] = bf16_bits(amax / 127.f);
+    const float sc = bf16_value(scale[g]);
+    if (!std::isnormal(sc)) {  // zero, or below what the card's fp32 maths keeps
+      scale[g] = 0;
+      std::memset(codes + g * kI8G32, 0, kI8G32);
+      continue;
+    }
+    for (int i = 0; i < kI8G32; ++i) codes[g * kI8G32 + i] = static_cast<int8_t>(std::clamp(std::nearbyint(v[i] / sc), -127.f, 127.f));
+  }
+}
+
+void pack_i8g32_scales(const uint16_t *scale, int n, int k, uint16_t *out) {
+  const int groups = k / kI8G32;
+  for (int r = 0; r < n; ++r)
+    for (int g = 0; g < groups; ++g) out[i8g32_scale_elem(n, k, r, g)] = scale[static_cast<size_t>(r) * groups + g];
+}
+
+void dense_ref_i8g32(const float *x, const int8_t *codes, const uint16_t *scale, int m, int n, int k, double *y) {
+  const int groups = k / kI8G32;
+  for (int r = 0; r < m; ++r)
+    for (int c = 0; c < n; ++c) {
+      double acc = 0;
+      for (int g = 0; g < groups; ++g) {
+        double sum = 0;
+        for (int i = g * kI8G32; i < (g + 1) * kI8G32; ++i)
+          sum += static_cast<double>(x[static_cast<size_t>(r) * k + i]) * codes[static_cast<size_t>(c) * k + i];
+        acc += sum * bf16_value(scale[static_cast<size_t>(c) * groups + g]);
+      }
+      y[static_cast<size_t>(r) * n + c] = acc;
+    }
+}
+
 void dense_ref_a8(const int8_t *aq, const float *as, int lds, const int8_t *codes, const float *scale, int m, int n, int k, double *y) {
   const int gpr = (k + 127) / 128;
   for (int r = 0; r < m; ++r)
@@ -357,7 +406,7 @@ void pack_dense_i2(const uint8_t *codes, int n, int k, uint8_t *out) {
   std::memset(out, 0, dense_i2_bytes(n, k));
   for (int r = 0; r < n; ++r)
     for (int c = 0; c < k; ++c) {
-      const size_t e = dense_offset(n, k, r, c);
+      const size_t e = dense_elem(n, k, r, c);
       out[e / 4] |= static_cast<uint8_t>((codes[static_cast<size_t>(r) * k + c] & 3u) << (2 * (e % 4)));
     }
 }

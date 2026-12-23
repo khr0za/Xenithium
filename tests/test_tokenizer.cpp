@@ -583,6 +583,45 @@ int run_ds(const std::string &model, const std::string &golden_path) {
   return 0;
 }
 
+// Muse-Glimmer-1.5 (the o200k expression, ignore_merges, no normaliser): ids equal to the tokenizers library's on
+// tests/data/tokenizer_golden_muse_glimmer.json, and both stop ids. Skips without the checkpoint's tokenizer.json.
+int run_muse(const std::string &model, const std::string &golden_path) {
+  if (!exists(model + "/tokenizer.json")) {
+    std::printf("SKIP muse_glimmer golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL_MUSE)\n", model.c_str());
+    return 0;
+  }
+  tx::Tokenizer tok;
+  std::string err;
+  const bool ok = tok.load(model, err);
+  CHECK(ok, "muse_glimmer load: %s", err.c_str());
+  if (!ok) return 1;
+  json::Value g;
+  CHECK(json::parse(read_all(golden_path), g, &err), "muse_glimmer golden parse (%s): %s", golden_path.c_str(), err.c_str());
+  const json::Value *cases = g.get_array("cases"), *meta = g.get_object("meta");
+  if (!cases || !meta) {
+    std::printf("golden missing: %s\n", golden_path.c_str());
+    return 1;
+  }
+  CHECK(std::to_string(tok.vocab_size()) == meta->get("vocab_size")->str, "muse_glimmer vocab_size %d", tok.vocab_size());
+  CHECK(tok.token_id("<|end_of_text|>") == 200001 && tok.is_special(200001), "muse_glimmer <|end_of_text|> is special 200001");
+  CHECK(tok.token_id("<|eot|>") == 200008 && tok.is_special(200008), "muse_glimmer <|eot|> is special 200008");
+  size_t n_tokens = 0, enc_bad = 0, dec_bad = 0;
+  for (const json::Value &c : cases->arr) {
+    const std::string &text = *c.get_string("text");
+    const std::vector<int32_t> want = to_ids(*c.get("ids")), got = tok.encode(text);
+    n_tokens += want.size();
+    if (got != want) {
+      ++enc_bad;
+      std::printf("  muse_glimmer encode %s: got %s want %s\n", hex(text.substr(0, 24)).c_str(), ids_str(got, 12).c_str(), ids_str(want, 12).c_str());
+    }
+    dec_bad += tok.decode(want, false) != text;
+  }
+  CHECK(enc_bad == 0, "muse_glimmer encode mismatches: %zu", enc_bad);
+  CHECK(dec_bad == 0, "muse_glimmer decode mismatches: %zu", dec_bad);
+  std::printf("muse_glimmer golden: %zu cases, %zu tokens, %zu encode mismatches, %zu decode mismatches\n", cases->arr.size(), n_tokens, enc_bad, dec_bad);
+  return 0;
+}
+
 // The golden sits next to this source (CMake compiles it by absolute path), so ctest finds it from the build dir.
 std::string golden(const char *env, const char *file) {
   if (std::getenv(env)) return std::getenv(env);
@@ -613,6 +652,8 @@ int main() {
   rc |= run_glm(env_glm ? env_glm : models + "glm53-flash", golden("XENITHIUM_TOKENIZER_GOLDEN_GLM", "tokenizer_golden_glm53.json"));
   const char *env_ds = std::getenv("XENITHIUM_TOKENIZER_MODEL_DS");
   rc |= run_ds(env_ds ? env_ds : models + "ds41-flash", golden("XENITHIUM_TOKENIZER_GOLDEN_DS", "tokenizer_golden_ds41.json"));
+  const char *env_mg = std::getenv("XENITHIUM_TOKENIZER_MODEL_MUSE");
+  rc |= run_muse(env_mg ? env_mg : models + "Muse-Glimmer-1.5-30B-Uncensored", golden("XENITHIUM_TOKENIZER_GOLDEN_MUSE", "tokenizer_golden_muse_glimmer.json"));
   std::printf("tokenizer: %d checks, %d failed\n", g_checks, g_failures);
   return (g_failures || rc) ? 1 : 0;
 }

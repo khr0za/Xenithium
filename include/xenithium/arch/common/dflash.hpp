@@ -1,6 +1,6 @@
 // Xenithium · the DFlash 2 block drafter on the cards: an alternative to a target's MTP layer (ModelOptions::dflash_dir;
 // server XEN_DRAFTER_MODEL), `DFlash2DraftModel` checkpoints (for Qwen3.8-27B, arch qwen35, and Qwen3.8 Flash-Next,
-// arch qwen38; bf16, or GPTQ int4 Linears: dflash_dense_plan). Shared by the archs: the target hands over its sizes,
+// arch qwen38; bf16, GPTQ int4 or ModelOpt NVFP4 Linears: dflash_dense_plan). Shared by the archs: the target hands over its sizes,
 // embedding tables and lm_head rows (DFlashTarget) and captures its own features (capture() copies a single-stream
 // residual's columns; an arch with several residual streams fills step_features / prefill_features with its own kernel).
 //
@@ -155,6 +155,10 @@ struct DFlashOptions {
   // > 0 = the most pass graphs kept on cards of kLargeCardGiB and more, with XEN_DRAFT_GRAPHS and XEN_STEP_GRAPHS unset
   // (draft_graph_cap); 0 = kDraftGraphs on every card.
   int graphs_large = 0;
+  // The target's output_multiplier and final_logit_softcapping: the selector, the trees and the confidences read
+  // cap x tanh(logit x mult / cap) of the shared lm_head's logits (0 = no cap). The constructor compares both with the
+  // target's config.json and throws on a difference: without them the drafts are wrong and nothing else reports it.
+  float logit_mult = 1.f, logit_cap = 0.f;
 };
 
 // --drafter-tree-noise's value (auto | on | off, checked by the server's options) as DFlashOptions::TreeNoise
@@ -372,6 +376,8 @@ class DFlash {
   std::vector<size_t> bytes_;
   bf16 *codebook_ = nullptr;  // DSpine: the bridge's codebook bf16 [vocab][code], pinned host (anchor rows)
   void load_dspine(const std::string &dir, const std::string &target_dir);
+  // The NVFP4 matrices on every card in the dense precision (DFlashOptions::dense_bytes), by their lookup names
+  std::vector<std::map<std::string, load::DeviceTensor>> load_nvfp4(const model::Checkpoint &ck, const std::vector<DFlashNvfp4> &mats);
   int rows_ = kRows;  // DFlashOptions::rows
   bool wire_bf16_ = false;  // set_wire_bf16
   int32_t *host_ = nullptr;  // pinned: block ids [kRows], records [kMaxSegs][kSegRec], anchors [kMaxSegs], drafts [kMaxSegs][kRows]
@@ -407,8 +413,9 @@ class DFlash {
 // The drafter's tensors with their placement (see above). dense_bytes 1 = int8 per row, 2 = bf16, 4 = int4 by RTN (q, o,
 // gate | up, down; the rest int8). A GPTQ `.qweight` Linear is packed as w4 (when the path would RTN) or dequantised
 // to the dense precision (fc and the other dense-only mats); the store is keyed as the canonical `.weight` name.
-inline std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, const DFlashConfig &cfg, int dense_bytes) {
-  return dflash_dense_plan(ck, cfg.layers, dense_bytes, cfg.kind == DFlashConfig::Kind::dspine);
+inline std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, const DFlashConfig &cfg, int dense_bytes,
+                                                       std::vector<DFlashNvfp4> *nvfp4 = nullptr) {
+  return dflash_dense_plan(ck, cfg.layers, dense_bytes, cfg.kind == DFlashConfig::Kind::dspine, nvfp4);
 }
 
 }  // namespace xenithium::arch

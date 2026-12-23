@@ -40,7 +40,7 @@ struct DeviceTensor {
   model::DenseSpec::Store store = model::DenseSpec::Store::raw;
   const uint8_t *ptr = nullptr;  // device (or pinned host for Split:host)
   const float *scale = nullptr;  // int8: per row of the slice (device)
-  const uint16_t *scale16 = nullptr;  // w4: fp16 group scales [k/group][n_pad] (device)
+  const uint16_t *scale16 = nullptr;  // w4: fp16 group scales [k/group][n_pad]; i8g32: the bf16 scales of pack_i8g32_scales (device)
   const uint8_t *zeros = nullptr;  // w4 ct_zp: zero points [k/64][n_pad] (device)
   const uint16_t *biases = nullptr;  // w4 affine: bf16 group biases [k/64][n_pad] (device); scale16 then holds bf16 scales
   int group = 128;  // w4: k per scale

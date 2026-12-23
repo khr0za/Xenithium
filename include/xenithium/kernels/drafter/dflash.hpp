@@ -110,6 +110,9 @@ sycl::event df_topk_wire_init(sycl::queue &q, uint32_t *inbox, size_t words = kD
 size_t df_topk_scratch_bytes(int n);
 // keys out uint64 [rows][16], best first (greedy_pick's key: ordered bf16 << 32 | 0xFFFFFFFE - index); wire null = one card.
 sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, void *scratch, const DfTopkWire *wire, uint64_t *keys);
+// keys [rows][16] in place: each logit (its bf16 value) through capped_logit (logit_cap.hpp), rounded to bf16 again. The
+// cap is monotone, so the order stays best first; equal capped values keep the raw logits' order.
+sycl::event df_cap_keys(sycl::queue &q, int rows, uint64_t *keys, float mult, float cap);
 // key -> (bf16 logit value, global index)
 float df_key_value(uint64_t key);
 inline int64_t df_key_index(uint64_t key) { return static_cast<int64_t>(0xFFFFFFFEu - static_cast<uint32_t>(key)); }
