@@ -7,6 +7,9 @@
 // holds.
 #include "xenithium/text/chat_formats.hpp"
 
+#include <algorithm>
+#include <utility>
+
 #include "chat_internal.hpp"
 
 namespace xenithium::text {
@@ -381,12 +384,33 @@ class MistralV15OutputParser final : public text::OutputParser {
 };
 
 class MistralV15Chat final : public text::ChatFormat {
+  // The tools as mistral-common writes them: name, description ("" when absent) and parameters ({} when absent) alone, with json.dumps' spaces.
+  static bool tools_as_mistral(const Value &tools, std::string &out, std::string &err) {
+    std::vector<Value> tl;
+    if (!normalise_tools(tools, tl, err)) return false;
+    Value list = Value::array();
+    for (const Value &t : tl) {
+      const Value &fn = *t.get("function"), &d = *fn.get("description"), &p = *fn.get("parameters");
+      Value f = Value::object(), tool = Value::object();
+      f.set("name", *fn.get("name"));
+      f.set("description", d.is_null() ? Value::string("") : d);
+      f.set("parameters", p.is_null() ? Value::object() : p);
+      tool.set("type", Value::string("function"));
+      tool.set("function", std::move(f));
+      list.push(std::move(tool));
+    }
+    out = json::dump(list, json::Style::python);
+    return true;
+  }
+
  public:
   bool segmented() const override { return true; }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, {.keep_developer = false, .images = opt.images})) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = false, .images = opt.images, .join_tool_parts = false})) return false;
+    std::string tools_json;
+    if (tools && tools->is_array() && !tools->arr.empty() && !tools_as_mistral(*tools, tools_json, err)) return false;
     out.clear();
     auto push_sp = [&](std::string s) { out.push_back({std::move(s), true}); };
     auto push_data = [&](std::string s) {
@@ -402,17 +426,27 @@ class MistralV15Chat final : public text::ChatFormat {
       effort = "low";
     }
     bool first_user = true;
-    for (size_t i = 0; i < msgs.size(); ++i) {
+    std::vector<std::string> call_ids;  // of the last assistant message
+    for (size_t i = 0, end; i < msgs.size(); i = end) {
       const Message &m = msgs[i];
+      end = i + 1;
+      // As mistral-common: the messages in a row of a user, or of the assistant, are one message, with an empty line between their texts.
+      if (m.role == "user" || m.role == "assistant")
+        while (end < msgs.size() && msgs[end].role == m.role) ++end;
+      std::string text;
+      auto add_text = [&](const Message &x) {
+        const std::string c = x.content();
+        if (!c.empty()) (text += text.empty() ? "" : "\n\n") += c;
+      };
       if (m.role == "system") {
         push_sp("[SYSTEM_PROMPT]");
-        push_data(m.joined("\n"));
+        push_data(m.content());
         push_sp("[/SYSTEM_PROMPT]");
       } else if (m.role == "user") {
         if (first_user) {
-          if (tools && tools->is_array() && !tools->arr.empty()) {
+          if (!tools_json.empty()) {
             push_sp("[AVAILABLE_TOOLS]");
-            push_data(json::dump(*tools));
+            push_data(tools_json);
             push_sp("[/AVAILABLE_TOOLS]");
           }
           push_sp("[MODEL_SETTINGS]");
@@ -420,27 +454,42 @@ class MistralV15Chat final : public text::ChatFormat {
           push_sp("[/MODEL_SETTINGS]");
           first_user = false;
         }
+        for (size_t k = i; k < end; ++k) add_text(msgs[k]);
         push_sp("[INST]");
-        push_data(m.joined("\n"));
+        push_data(std::move(text));
         push_sp("[/INST]");
       } else if (m.role == "assistant") {
-        if (m.reasoning && m.reasoning->is_string() && !m.reasoning->str.empty()) {
-          push_sp("[THINK]");
-          push_data(m.reasoning->str);
-          push_sp("[/THINK]");
+        for (size_t k = i; k < end; ++k) {
+          if (const Value *r = msgs[k].reasoning; r && r->is_string() && !r->str.empty()) {
+            push_data(std::exchange(text, {}));
+            push_sp("[THINK]");
+            push_data(r->str);
+            push_sp("[/THINK]");
+          }
+          add_text(msgs[k]);
         }
-        push_data(m.joined("\n"));
-        for (const auto &c : m.calls) {
-          push_sp("[TOOL_CALLS]");
-          push_data(c.name);
-          push_sp("[ARGS]");
-          push_data(c.args.is_string() ? c.args.str : json::dump(c.args));
-        }
+        push_data(std::move(text));
+        call_ids.clear();
+        for (size_t k = i; k < end; ++k)
+          for (const auto &c : msgs[k].calls) {
+            call_ids.push_back(c.id);
+            push_sp("[TOOL_CALLS]");
+            push_data(c.name);
+            push_sp("[ARGS]");
+            push_data(json::dump(c.args, json::Style::python));
+          }
         push_sp("</s>");
-      } else if (m.role == "tool") {
-        push_sp("[TOOL_RESULTS]");
-        push_data(m.joined("\n"));
-        push_sp("[/TOOL_RESULTS]");
+      } else if (m.role == "tool") {  // the results in a row, in the order of the calls
+        while (end < msgs.size() && msgs[end].role == "tool") ++end;
+        auto at = [&](const Message &x) {
+          return std::ranges::find_if(call_ids, [&](const std::string &id) { return x.tool_call_id && x.tool_call_id->is_string() && x.tool_call_id->str == id; });
+        };
+        std::ranges::stable_sort(msgs.begin() + static_cast<std::ptrdiff_t>(i), msgs.begin() + static_cast<std::ptrdiff_t>(end), {}, at);
+        for (size_t k = i; k < end; ++k) {
+          push_sp("[TOOL_RESULTS]");
+          push_data(msgs[k].content());
+          push_sp("[/TOOL_RESULTS]");
+        }
       }
     }
     return true;

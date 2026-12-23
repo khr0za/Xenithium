@@ -801,18 +801,19 @@ int main(int argc, char **argv) {
     run_parse("Hello[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}", true, true, r1, c1, tc1);
     check(tc1.empty() && c1 == "Hello", "mistral_v15: tool_choice none drops calls");
 
-    // Multi-turn render with assistant tool_calls + tool result
-    json::Value msgs;
-    json::parse(R"([
-      {"role":"user","content":"Search news"},
-      {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"news\"}"}}]},
-      {"role":"tool","tool_call_id":"c1","content":"{\"hits\":[]}"}
-    ])", msgs);
-    std::string rendered, rerr;
-    text::ChatOptions opt;
-    check(mf->render(msgs, &tools, opt, rendered, rerr) &&
-              rendered.find("[TOOL_CALLS]web_search[ARGS]{\"query\":\"news\"}</s>[TOOL_RESULTS]{\"hits\":[]}[/TOOL_RESULTS]") != std::string::npos,
-          "mistral_v15: multi-turn assistant tool_calls + tool result render");
+    // The prompts of mistral-common 1.13.1 (tekken v15) for OpenAI chats: tools, calls, results, thoughts, messages in a row
+    std::ifstream in(default_golden("chat_golden_nemochonk.json"));
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    json::Value cases;
+    check(json::parse(raw, cases) && cases.is_array() && !cases.arr.empty(), "chat_golden_nemochonk.json");
+    for (const json::Value &c : cases.arr) {
+      std::string rendered, rerr;
+      text::ChatOptions opt;
+      opt.reasoning_effort = c.get("reasoning_effort");
+      const bool same = mf->render(*c.get("messages"), c.get("tools"), opt, rendered, rerr) && rendered == *c.get_string("prompt");
+      check(same, "mistral_v15: " + *c.get_string("name"));
+      if (!same) std::printf("  want %s\n  got  %s %s\n", c.get_string("prompt")->c_str(), rendered.c_str(), rerr.c_str());
+    }
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
