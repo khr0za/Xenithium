@@ -29,9 +29,12 @@ def notify(text, fds=()):
     path = os.environ.get("NOTIFY_SOCKET")
     if not path:
         return False
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
-        s.connect("\0" + path[1:] if path[0] == "@" else path)
-        socket.send_fds(s, [text.encode()], fds) if fds else s.send(text.encode())
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect("\0" + path[1:] if path[0] == "@" else path)
+            socket.send_fds(s, [text.encode()], fds) if fds else s.send(text.encode())
+    except OSError:
+        return False
     return True
 
 
@@ -73,6 +76,8 @@ class Holds:
         self.plans = {}  # {hold id: (detail, ready_at)} of the queue, from the last tick
         self.asked = {}  # {hold id: [who asks for its cards]}
         self.promised = set()  # Cards that a request in the queue gets next.
+        self.for_person = set()  # Slots that a load of a person waits for.
+        self.has_locks = True  # False: a script has the lock of a live hold.
         self.known = {}  # The answers of when() in this tick.
         self.refused = self.m.Refused
         kept = kept_by_systemd() if kept is None else kept
@@ -95,14 +100,14 @@ class Holds:
                 self.locks[wanted[name]] = fd
             else:
                 self.drop_lock(name, fd)
-        self.take_locks()
+        self.take_locks(self.live())
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
         while not self.m.closing:
             time.sleep(self.rules["every_s"])
             with self.m.lock:
-                if not self.m.closing and any(h["state"] != "ended" for h in self.rows):
+                if not self.m.closing and (self.promised or any(h["state"] != "ended" for h in self.rows)):
                     self.tick()
 
     # ---- the list
@@ -140,11 +145,11 @@ class Holds:
 
     # ---- locks: the lock files of the old scripts, one or two for each slot
 
-    def take_locks(self):
-        """Take the locks of all live holds that this process does not have. False: a script has one of them."""
+    def take_locks(self, live):
+        """Take the locks of these live holds that this process does not have. False: a script has one of them."""
         good = True
-        paths = [(p, fcntl.LOCK_EX) for h in self.live() for s in self.slots(h["cards"]) for p in self.m.slot_locks[s]]
-        if self.live() and self.m.gpu_lock_path:
+        paths = [(p, fcntl.LOCK_EX) for h in live for s in self.slots(h["cards"]) for p in self.m.slot_locks[s]]
+        if live and self.m.gpu_lock_path:
             paths.append((self.m.gpu_lock_path, fcntl.LOCK_SH))
         for path, kind in paths:
             if path in self.locks:
@@ -186,7 +191,7 @@ class Holds:
         if h is None:
             raise self.refused(404, "not_found", f"no hold {hid!r}")
         if need_secret or secret is not None:
-            if not isinstance(secret, str) or not hmac.compare_digest(self.digest(secret), h["secret"]):
+            if not isinstance(secret, str) or not SECRET.fullmatch(secret) or not hmac.compare_digest(self.digest(secret), h["secret"]):
                 raise self.refused(403, "wrong_secret", "the secret of this hold is wrong or missing")
             h["seen_at"] = time.time()
         return h
@@ -219,7 +224,7 @@ class Holds:
         if secret is not None and not (isinstance(secret, str) and SECRET.fullmatch(secret)):
             raise self.bad('"secret" must be 16 to 128 of the characters A-Z a-z 0-9 _ -')
         with self.m.lock:
-            if secret and (h := next((h for h in self.rows if h["secret"] == self.digest(secret)), None)):
+            if secret and (h := next((h for h in self.rows if h["secret"] == self.digest(secret) and h["state"] != "ended"), None)):
                 h["seen_at"] = time.time()
                 return {**self.view(h), "secret": secret}  # The same call again, because the client did not get the answer.
             h = {"id": "h-" + secrets.token_hex(3), "secret": self.digest(secret := secret or secrets.token_urlsafe(24)), "state": "queued",
@@ -293,8 +298,8 @@ class Holds:
     # ---- steps of a hold
 
     def cut(self, h, why):
-        if not h["cut"] or h["cut"]["why"] == "chat":
-            h["cut"] = {"why": why, "at": min(h["ends_at"], time.time() + self.rules["chat_s"])}
+        if not h["cut"] or (h["cut"]["why"] == "chat" and why != "chat"):
+            h["cut"] = {"why": why, "at": min(self.release_by(h), time.time() + self.rules["chat_s"])}
             self.save()
             self.log("must be released", h, why=why, within_s=round(h["cut"]["at"] - time.time()))
 
@@ -317,21 +322,28 @@ class Holds:
         there = [r for r in self.m.replicas if set(r.slots) & set(slots)]
         h["cards"] = list(cards)
         if there:
-            self.m.claims.update(dict.fromkeys([s for s in slots if not self.on_slot(s)], "hold " + h["id"]))  # So no other model takes the slot.
+            self.m.claims.update(dict.fromkeys(slots, "hold " + h["id"]))  # So no model takes one of the slots, also when another hold on it ends.
             for r in there:
                 self.m.stop(r, f"hold {h['id']}")
             self.plans[h["id"]] = ("a model leaves the cards", time.time() + 10)
             return
-        h["state"] = "active"
+        with self.m.power_lock:
+            pass  # The idle power script changes no links of these cards now.
         self.look(fresh=True)
-        if not self.take_locks():  # A script was faster.
-            h["state"], h["cards"] = "queued", None
-            self.free_locks()
-            self.unclaim(h)
-            self.plans[h["id"]] = ("a script took the lock of these cards", None)
-            return
+        why = None
+        if self.m.foreign_cards.keys() & set(cards):
+            why = "a program without a hold took these cards"
+        else:
+            try:
+                why = None if self.take_locks([h]) else "a script took the lock of these cards"
+            except OSError as e:
+                why = f"the lock files do not work: {type(e).__name__}"
         self.unclaim(h)
-        h["began_at"] = time.time()
+        if why:
+            h["cards"] = None  # The end of the tick gives back what it took.
+            self.plans[h["id"]] = (why, None)
+            return
+        h["state"], h["began_at"] = "active", time.time()
         h["ends_at"] = h["began_at"] + 60 * h["minutes"]
         h["before"] = {str(c): sorted(self.m.card_users.get(c, ())) for c in cards}
         self.log("began", h, waited_s=round(h["began_at"] - h["asked_at"]))
@@ -359,7 +371,6 @@ class Holds:
         cards, was = h["cards"], h["state"]
         h.update(state="ended", why=why, ended_at=time.time(), cut=None)
         self.unclaim(h)
-        self.free_locks()
         self.log("ended", h, why=why, held_s=round(h["ended_at"] - h["began_at"]) if h["began_at"] else None)
         if was != "queued":
             self.m.power_queue.put(self.slots(cards))
@@ -395,6 +406,8 @@ class Holds:
             if h["state"] == "still_in_use":
                 return NEVER, f"the hold {h['id']} of {h['who']} is over, but its program still has card {card}"
             return self.release_by(h), f"hold {h['id']} of {h['who']} has card {card}"
+        if pids := m.foreign_cards.get(card):
+            return NEVER, f"a program without a hold has card {card}: PID {m.holder(sorted(pids)[0])}"
         if self.owner.get(slot, 0) > now and not person:
             return self.owner[slot], f"the owner took card {card} back"
         if slot in m.claims:
@@ -413,19 +426,19 @@ class Holds:
             return NEVER, f"a test holds all cards: PID {m.holder(pid)}"
         if why := m.tested(slot):
             return (now + 60 if person else NEVER), why
-        if pids := m.foreign_cards.get(card):
-            return NEVER, f"a program without a hold has card {card}: PID {m.holder(sorted(pids)[0])}"
         return 0, None
 
     def chat_waits(self):
-        """True if a chat or a load of a person needs cards."""
+        """True if a chat waits for cards."""
         m = self.m
-        return any(not t.agent and t.replica is None and t.blocked and not m.live(t.model) and t.model not in m.claims.values() for t in m.tickets) or any(
-            not w.agent for w in m.wanted.values())
+        return any(not t.agent and t.replica is None and t.blocked and not m.live(t.model) and t.model not in m.claims.values() for t in m.tickets)
 
     def tick(self):
         try:
-            self.step()
+            try:
+                self.step()
+            finally:
+                self.free_locks()  # Only now: the next hold on the same cards kept the lock of the one that ended.
         except Exception as e:  # The next tick tries again. A fault here must not stop the service.
             self.m.log(f"holds: {type(e).__name__}: {e}")
 
@@ -442,17 +455,22 @@ class Holds:
         for h in self.queued():
             if now - h["seen_at"] > 60 * self.rules["asker_minutes"]:
                 self.end(h, "not_asked_for")
-        if not self.take_locks():
+        had, self.has_locks = self.has_locks, self.take_locks(self.live())
+        if had and not self.has_locks:
             m.log("holds: a script has the lock of a held card")
-        self.yield_to_chats()
-        self.asked, self.plans, self.promised, self.known = {}, {}, set(), {}
+        self.asked, self.plans, self.promised, self.known, self.for_person = {}, {}, set(), {}, set()
         for r in m.replicas:
             r.give_up = False
+        m.scan_cards()  # find_when() looks at what it finds.
         # Loads of a person first, then all in the order of their time.
         line = [(not w.agent, now - (time.monotonic() - w.joined), "load", name, w) for name, w in m.wanted.items()] + [(False, h["asked_at"], "hold", h["id"], h) for h in self.queued()]
         for person, _, kind, name, x in sorted(line, key=lambda x: (not x[0], x[1])):
             if kind == "load":
                 self.plan_load(name, x, person)
+            elif x["cards"] and self.chat_waits():  # The chat gets the cards of the model that leaves.
+                x["cards"] = None
+                self.unclaim(x)
+                self.plans[x["id"]] = ("a chat gets cards first", now + 5)
             elif x["cards"]:  # Its model leaves now.
                 self.promised |= set(x["cards"])
                 if not any(m.on_slot(s) for s in self.slots(x["cards"])):
@@ -461,17 +479,23 @@ class Holds:
                     self.plans[x["id"]] = ("a model leaves the cards", now + 10)
             else:
                 self.plan_hold(x)
+        self.yield_to_chats()
 
     def yield_to_chats(self):
-        """A chat waits for cards: one hold that promised to yield must go. If no chat waits any more, the holder can stay."""
-        waits = self.chat_waits()
+        """A chat waits for cards: one hold that promised to yield must go. A load of a person needs the holds on its slots. If nobody waits any more, the holder can stay."""
+        chat, now = self.chat_waits(), time.time()
         soft = [h for h in self.live() if h["state"] == "active" and h["yield"]]
-        if not waits:
-            for h in soft:
-                if h["cut"] and h["cut"]["why"] == "chat":
-                    h["cut"] = None
-                    self.log("can stay, no chat waits", h)
-        elif soft and not any(h["cut"] for h in soft):
+        for h in soft:
+            wanted = bool(self.for_person & set(self.slots(h["cards"])))
+            if wanted:
+                self.cut(h, "chat")
+            elif not chat and h["cut"] and h["cut"]["why"] == "chat":
+                h["cut"] = None
+                self.save()
+                self.log("can stay, no chat waits", h)
+        if any(h["began_at"] and h["state"] == "ended" and now - h["ended_at"] < 2 for h in self.rows):
+            return  # The chat takes these cards in a moment, so no other holder has to go for it.
+        if chat and not any(h["cut"] for h in soft):
             pairs = [h for h in soft if any(all(o["yield"] for o in self.on_slot(s)) for s in self.slots(h["cards"]))]
             for h in sorted(pairs, key=lambda h: (len(h["cards"]), -h["began_at"]))[:1]:
                 first = next(s for s in self.slots(h["cards"]) if all(o["yield"] for o in self.on_slot(s)))
@@ -492,6 +516,8 @@ class Holds:
         best = min(((max(self.when(c, person)[0] for s in g for c in (2 * s, 2 * s + 1)), g) for g in groups[n]
                     if (slot is None or slot in g) and not set(g) & set(self.m.reserved)), default=None)
         if best:
+            if person and best[0]:
+                self.for_person |= set(best[1])
             self.ask_holders([c for s in best[1] for c in (2 * s, 2 * s + 1)], {"kind": "load", "who": "a person" if person else "an agent", "purpose": f"load of {model}"})
 
     def plan_hold(self, h):
@@ -516,7 +542,7 @@ class Holds:
             self.promised |= set(cards)
             return self.begin(h, cards)
         self.plans[h["id"]] = (why, None if at == NEVER else at)
-        if set(cards) & self.promised:
+        if set(cards) & self.promised or not (h["yield"] or self.leaves_a_pair(cards)):  # It cannot get these cards, so it does not keep them from others.
             return
         self.ask_holders(cards, {"kind": "hold", "who": h["who"], "purpose": h["purpose"]})
         there = {r for s in self.slots(cards) if (r := m.on_slot(s))}

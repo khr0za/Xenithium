@@ -191,9 +191,11 @@ class Manager:
         before = {k.lower(): v for k, v in moved.items()}.get(name.lower().split(":")[0])
         with self.lock:
             row = self.sessions.rows.get(session) or {}
-            was = row.get("path")
-            if was is None and before and (ids := self.catalog.find(row.get("model"))):  # From a version that did not write the path.
-                was = self.specs[ids[0]]["path"]
+            was, old_ids = row.get("path"), self.catalog.find(before)
+            if row and was is None and old_ids:  # From a version that did not write the path. row["model"] is an id of that version.
+                root = row["model"].split(":")[0]
+                if root.lower() == name.lower().split(":")[0] or self.catalog.find(root) == old_ids:
+                    was = self.specs[old_ids[0]]["path"]
             if was and was != path and not accepted and row.get("asked", name) == name:
                 old = next((s["root"] for s in self.specs.values() if s["path"] == was), None)
                 raise Refused(409, "model_changed", f"the name {name} means {model} now. This chat began with {old or 'a model that is gone'}. "
@@ -276,7 +278,8 @@ class Manager:
 
     def outside(self, e):
         """Another program or a hold has the cards. It gives them back at some time, so a chat can wait. Other causes are errors at once."""
-        return e.kind == "gpus_locked" or (e.kind == "slots_busy" and any(self.holds.on_slot(s) or s in self.foreign() or self.tested(s) for s in ALL))
+        return e.kind == "gpus_locked" or (e.kind == "slots_busy" and any(
+            self.holds.on_slot(s) or self.claims.get(s, "").startswith("hold ") or s in self.foreign() or self.tested(s) for s in ALL))
 
     @staticmethod
     def try_again(why, after=60):
@@ -518,7 +521,7 @@ class Manager:
                     if address and address in line:
                         counts[c] = counts.get(c, 0) + sum(int(x) for x in line.split()[1:] if x.isdigit())
             for c, n in counts.items():
-                if n != self.irqs.get(c, n):
+                if n - self.irqs.get(c, n) > 10:  # A read of this service can also wake a card and cause some.
                     self.busy_at[c] = time.monotonic()
                 self.busy_at.setdefault(c, None)
             self.irqs = counts
@@ -720,7 +723,7 @@ class Manager:
     def default_options(self, model):
         return {"context": self.specs[model]["context"], "drafter": self.specs[model].get("drafter", "drafter_off" in self.specs[model])}
 
-    def plan(self, model, options, slot, n):
+    def plan(self, model, options, slot, n, agent=False):
         """The group of n slots that costs the least: (slots, replicas that must unload first). No group: Refused."""
         live = self.live(model)
         same = [r for r in live if r.options == options]
@@ -732,6 +735,8 @@ class Manager:
                 continue
             if held.issuperset(g):
                 return g, other
+            if agent and any(self.held_next(s) for s in g):
+                continue
             if any(self.closed(s) and self.on_slot(s) not in same for s in g):
                 continue
             victims = list(dict.fromkeys([r for s in g if (r := self.on_slot(s)) and r not in same] + other))
@@ -789,7 +794,7 @@ class Manager:
         with self.lock:
             if model in self.claims.values():
                 raise Refused(503, "slots_busy", f"{model} already waits for its cards. {self.describe()}")
-            group, victims = self.plan(model, options, slot, n)
+            group, victims = self.plan(model, options, slot, n, agent)
             if agent:
                 self.keep_for_person(victims)
             must = self.must_unload([r for r in victims if r.state != "stopping"])
@@ -868,13 +873,14 @@ class Manager:
                 if not {s for r in there for s in r.slots}.issuperset(group):
                     self.check_failure(model, began)
                     raise Refused(409, "model_not_loaded", f"{model} was unloaded while it loaded")
+                if person:
+                    for r in there:
+                        r.last_chat = time.monotonic()  # Now, so that no hold takes the model in the moment when it is ready.
                 if all(r.state == "ready" for r in there):
                     break
                 self.wait(loading, self.load_timeout, f"{model} did not load in time")
             for r in there:
                 r.last_used = time.monotonic()
-                if person:
-                    r.last_chat = r.last_used
 
     def load_quietly(self, model, options, group, victims, began, person=True):
         try:
@@ -1186,7 +1192,7 @@ class Manager:
     def lower_power(self, slot):
         """The script skips a card that has the setting, or that a process has open. It finds that in /proc and does not open the card."""
         with self.lock:
-            if self.closing or slot in self.power_failed or self.on_slot(slot) or self.tested(slot):
+            if self.closing or slot in self.power_failed or self.on_slot(slot) or self.holds.on_slot(slot) or self.tested(slot):
                 return
             self.power_lock.acquire()
         try:
@@ -1421,7 +1427,8 @@ class Manager:
             elif slot["state"] == "held":
                 state = "free"  # The other card of the pair has the hold.
             elif slot["state"] == "external":
-                if why := next((p for f in self.slot_locks[c // 2] if (p := self.lock_holder(f))), None):
+                whole = self.lock_holder(self.gpu_lock_path, ("WRITE",)) if self.gpu_lock_path else None
+                if why := next((p for f in self.slot_locks[c // 2] if (p := self.lock_holder(f))), whole):
                     state, kind, name, pids = "held_by_script", "script", self.program(why), pids or [why]
                 elif pids:
                     state, kind, name = "in_use_without_hold", "program", self.program(pids[0])

@@ -230,7 +230,7 @@ The answer is 200 (`active`) or 202 (`queued`):
 ```
 
 - `secret` comes only in the answer to this call. Renew and release need it. If you send your own and the answer is lost, send the same call again: you get the same hold.
-- `state`: `queued`, `active`, `still_in_use` (the hold is over, but a program still has a card open: `in_use_by`), `ended` (`why`: `released`, `expired`, `taken_back`, `cancelled`, `not_asked_for`). An ended hold stays in the list for one hour.
+- `state`: `queued`, `active`, `still_in_use` (the hold is over, but a program still has a card open: `in_use_by`), `ended` (`why`: `released`, `expired`, `chat`, `taken_back`, `cancelled`, `not_asked_for`). An ended hold stays in the list for one hour.
 - Use `sandbox` before your command, with `sandbox_env`: the program then sees only its cards. `env` alone also selects them, but a program still opens all cards for a moment at its start, and that wakes them. Do not take `slotN.lock` or `gpu.lock` yourself: the service has them for you.
 - `detail` says what a queued hold waits for. `ready_at_ms` is the latest time when the cards become free, or `null` if nobody can say it (a script or a chat has them).
 
@@ -248,6 +248,7 @@ The answer is 200 (`active`) or 202 (`queued`):
 3. The queue is in the order of the requests. Cards that become free for the first one do not go to a later one. A `POST /manager/load` with `"wait_for_cards": true` for cards of a hold is also such a request.
 4. A loaded model gives up its cards for a hold if no request runs and no chat of a person used it in the last 15 minutes. A model that only agents use takes no new agent request when a hold needs just its cards.
 5. One pair of cards always stays possible for chats. A hold that takes the last pair needs `"yield_to_chats": true`, else 400 `needs_yield`. When a chat then waits for cards, `handoff` comes with `why: "chat"`, and the holder has 60 seconds.
+   If other holds have the other pairs, a request without `yield_to_chats` waits in the queue until one of them ends. These holders do not get a `handoff` for it.
 6. The service never stops the program of a holder. After the end of a hold, its cards become free when no program of the hold has them open.
 7. Cards in `reserved` slots get no hold: 409 `reserved`.
    A script with the old lock file, and a program without a hold, keep their cards until they end. A hold for these cards waits.

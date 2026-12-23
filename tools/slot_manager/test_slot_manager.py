@@ -35,6 +35,8 @@ class SlotManagerTest(unittest.TestCase):
 
     def boot(self, idle_minutes=15, tmp=None, config_extra=(), **env):
         self.tmp = tmp or tempfile.mkdtemp()
+        if not tmp:
+            self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         SlotManagerTest.base_port += 10
         env = {"MOCK_KV_TOKENS": "1000000", "MOCK_STORE": os.path.join(self.tmp, "store"), **env}
         spec = lambda **k: {**SMALL, **k, "env": {**env, **k.get("env", {})}}

@@ -22,7 +22,6 @@ import holds
 import slot_manager
 import test_slot_manager
 
-HARNESS = test_slot_manager.SlotManagerTest  # Only its helpers. A subclass would run its tests again.
 RULES = {"minutes": 0.1, "chat_s": 2, "back_minutes": 0.05, "asker_minutes": 0.05, "every_s": 0.2}
 SECRET = "my-own-secret-0123456789"
 PROBE = """
@@ -75,9 +74,10 @@ class Systemd:
 
 
 class HoldsTest(unittest.TestCase):
-    call, chat, slots, model, until, plain_boot, tearDown = (getattr(HARNESS, k) for k in ("call", "chat", "slots", "model", "until", "boot", "tearDown"))
-    running_chat = HARNESS.hold
-    base_port = property(lambda self: HARNESS.base_port)
+    # Only the helpers of the other tests. A subclass, or its name in this module, would run its tests again.
+    call, chat, slots, model, plain_boot, tearDown = (getattr(test_slot_manager.SlotManagerTest, k) for k in ("call", "chat", "slots", "model", "boot", "tearDown"))
+    running_chat = test_slot_manager.SlotManagerTest.hold
+    base_port = property(lambda self: test_slot_manager.SlotManagerTest.base_port)
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -91,7 +91,7 @@ class HoldsTest(unittest.TestCase):
 
     def boot(self, agents=(), env=(), **rules):
         """Also a second time in one test, on the same folder."""
-        self.programs = {}  # {card: PIDs that have it open}
+        self.programs, self.small = {}, set()  # {card: PIDs that have it open}, and the PIDs that use only a little memory
         self.plain_boot(tmp=self.tmp, config_extra={"holds": {**RULES, **rules}, "slot_locks": [[p] for p in self.paths], "agents": dict(agents)}, **dict(env))
         self.m.scan_cards = self.scan
 
@@ -101,8 +101,14 @@ class HoldsTest(unittest.TestCase):
 
     def scan(self):
         self.m.card_users = {c: set(p) for c, p in self.programs.items() if p}
-        self.m.foreign_cards = {c: set(p) for c, p in self.programs.items() if p}
-        return {}, {c // 2: sorted(p) for c, p in self.programs.items() if p}
+        self.m.foreign_cards = {c: big for c, p in self.programs.items() if (big := p - self.small)}
+        return {}, {c // 2: sorted(p) for c, p in self.m.foreign_cards.items()}
+
+    def until(self, check, limit=8):
+        end = time.time() + limit
+        while not check():
+            self.assertLess(time.time(), end, "it did not happen in time")
+            time.sleep(0.02)
 
     def process(self, *command):
         p = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
@@ -199,9 +205,7 @@ class HoldsTest(unittest.TestCase):
 
     def test_a_program_that_stays_on_the_card(self):
         browser, program = self.process("sleep", "60"), self.process("sleep", "60")
-        self.programs[1] = {browser.pid}
-        self.m.scan_cards = lambda: (*self.scan()[:1], {})  # The browser has the card open, but uses too little memory to count.
-        self.m.holds.find_when = lambda card, person, real=self.m.holds.find_when: (setattr(self.m, "foreign_cards", {}), real(card, person))[1]
+        self.programs[1], self.small = {browser.pid}, {browser.pid}  # It had the card open before the hold.
         a, b = self.ask([0, 1], "active"), self.ask([0, 1], "queued")
         self.programs[0] = {program.pid}
         there = [{"card": 0, "pid": program.pid, "name": "sleep"}]
@@ -229,7 +233,7 @@ class HoldsTest(unittest.TestCase):
         self.assertIn(f"a program without a hold has card 2: PID {p.pid}", h["detail"])
         self.assertEqual(self.ask(count=2)["cards"], [0, 1])
         self.programs.clear()
-        self.becomes(h, "active")
+        self.until(lambda: self.m.holds.find(h["id"], h["secret"])["state"] == "active", 2)  # Also if nobody reads the state.
 
     # ---- chats
 
@@ -275,10 +279,12 @@ class HoldsTest(unittest.TestCase):
         self.assertEqual(self.do(a, "renew")[0], 200)
 
     def test_one_pair_stays_for_chats(self):
+        self.reboot(agents={"wait_minutes": 0.02})
         self.ask([0, 1], "active")
         self.ask([2, 3, 4], "active")
         h = self.ask([5, 6], "queued")
         self.assertIn("one pair of cards must stay for chats", h["detail"])
+        self.assertEqual(self.chat("a", priority="agent")[1].get("cards"), "6,7")  # That request does not keep the cards that it cannot get.
         self.assertEqual(self.chat("a")[1]["cards"], "6,7")
         self.do(h, "release")
         self.assertEqual(self.ask([5], "active")["cards"], [5])  # The other card of a pair that is not whole any more.
@@ -288,11 +294,11 @@ class HoldsTest(unittest.TestCase):
         t, out = self.running_chat("a", 1)
         self.until(lambda: self.m.on_slot(0) and self.m.on_slot(0).inflight)
         h = self.ask([0, 1], "queued")
-        self.assertIn("a chat uses a on card 0", h["detail"])
+        self.assertIn("a chat uses a on card", h["detail"])
         t.join()
         ended = time.time()
         self.assertEqual(out[0][0], 200)
-        self.until(lambda: "a person used a on card 0" in (self.get(h)["detail"] or ""))
+        self.until(lambda: "a person used a on card" in (self.get(h)["detail"] or ""))
         self.assertAlmostEqual(self.get(h)["ready_at_ms"] / 1000, ended + 1.8, delta=0.5)
         probe, now = self.probe(0), self.becomes(h, "active")
         self.assertGreater(now["began_at_ms"] / 1000, ended + 1.7)
@@ -307,7 +313,7 @@ class HoldsTest(unittest.TestCase):
         t, out = self.running_chat("a", 1.2, priority="agent")
         self.until(lambda: self.m.on_slot(0).inflight)
         h = self.ask([0, 1], "queued")
-        self.assertIn("agents use a on card 0", h["detail"])
+        self.assertIn("agents use a on card", h["detail"])
         self.assertTrue(self.m.on_slot(0).give_up)
         self.assertNotEqual(self.chat("a", priority="agent")[1]["cards"], "0,1")
         self.assertEqual((self.get(h)["state"], t.is_alive()), ("queued", True))
@@ -379,8 +385,8 @@ class HoldsTest(unittest.TestCase):
         now = self.get(a)
         self.assertEqual({k: now[k] for k in ("state", "ends_at_ms", "cards", "purpose")}, {k: a[k] for k in ("state", "ends_at_ms", "cards", "purpose")})
         self.assertEqual((self.get(b)["state"], self.get(b)["place"], self.get(single)["state"]), ("queued", 1, "active"))
+        self.assertEqual(self.becomes(over, "ended", 1)["why"], "expired")  # Its time ended while no service ran.
         self.assertEqual(self.slots(), ["held", "free", "held", "free"])
-        self.assertEqual(self.becomes(over, "ended")["why"], "expired")  # Its time ended while no service ran.
         self.assertTrue(self.lock_is_free(1))
         self.assertEqual(self.error(self.do(a, "renew")), (409, "handoff"))
         self.do(a, "release")
@@ -401,6 +407,7 @@ class HoldsTest(unittest.TestCase):
         self.restart(between=lambda: scripts.append(self.script(0)))
         self.assertEqual((self.get(a)["state"], self.get(b)["state"], self.slots()), ("active", "active", ["held", "held", "free", "free"]))
         self.assertFalse(self.lock_is_free(1))  # Nobody took this one, so the service has it again.
+        self.ask([4], "active")  # The script matters only for its own slot.
         time.sleep(0.7)
         self.assertEqual(sum("a script has the lock" in x for x in self.lines), 1)
         self.assertEqual(self.do(a, "release")[1]["state"], "ended")
@@ -532,6 +539,7 @@ class HoldsTest(unittest.TestCase):
         self.assertIn("an earlier request gets these cards first", self.get(d)["detail"])
         self.do(b, "release")
         self.assertEqual([self.get(h)["state"] for h in (c, d)], ["active", "queued"])
+        self.until(lambda: self.get(c)["handoff"], 1)
         self.assertEqual(self.get(c)["handoff"]["why"], "asked_for")
 
     def test_the_owner_takes_cards_back(self):
