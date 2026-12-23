@@ -225,24 +225,24 @@ void test_plan_and_vram(const fs::path &dir) {
   const auto plan2 = arch->dense_plan(ck, p2);
   expect(plan1.size() == plan2.size(), "dense_plan entry count identical between dense_bytes 1 and 2 (" + std::to_string(plan1.size()) + ")");
 
-  int switched = 0, stayed_bf16 = 0, stayed_raw = 0, unexpected = 0;
-  bool lm_bf16 = false, shared_gu_bf16 = true, shared_dn_bf16 = true, router_bf16 = true, idx_bf16 = true, ple_kv_bf16 = false;
+  int switched = 0, shared = 0, stayed_bf16 = 0, stayed_raw = 0, unexpected = 0;
+  bool lm_bf16 = false, shared_i8 = true, router_bf16 = true, idx_bf16 = true, ple_kv_bf16 = false;
   for (size_t i = 0; i < plan1.size(); ++i) {
     const auto &a = plan1[i], &b = plan2[i];
     if (a.name != b.name || a.split != b.split || a.comp != b.comp) ++unexpected;
     if (a.store == m::DenseSpec::Store::i8 && b.store == m::DenseSpec::Store::bf16) ++switched;
+    else if (a.comp == m::Component::shared_expert && a.store == m::DenseSpec::Store::i8 && b.store == a.store) ++shared;
     else if (a.store == m::DenseSpec::Store::bf16 && b.store == m::DenseSpec::Store::bf16) ++stayed_bf16;
     else if (a.store == m::DenseSpec::Store::raw && b.store == m::DenseSpec::Store::raw) ++stayed_raw;
     else ++unexpected;
     if (b.name == "lm_head.weight") lm_bf16 = (b.store == m::DenseSpec::Store::bf16);
-    if (b.name.find("shared_expert.gate_proj") != std::string::npos && b.store != m::DenseSpec::Store::bf16) shared_gu_bf16 = false;
-    if (b.name.find("shared_expert.down_proj") != std::string::npos && b.store != m::DenseSpec::Store::bf16) shared_dn_bf16 = false;
+    if (b.name.find("shared_expert.") != std::string::npos && b.store != m::DenseSpec::Store::i8) shared_i8 = false;  // moe_decode takes int8 only
     if (b.comp == m::Component::router && b.store != m::DenseSpec::Store::bf16) router_bf16 = false;
     if (b.name.find("indexer.index_qk_proj") != std::string::npos && b.store != m::DenseSpec::Store::bf16) idx_bf16 = false;
     if (b.name.find("ple.key_proj") != std::string::npos) ple_kv_bf16 = (b.store == m::DenseSpec::Store::bf16);
   }
-  expect(unexpected == 0 && switched > 0 && lm_bf16 && shared_gu_bf16 && shared_dn_bf16 && router_bf16 && idx_bf16 && ple_kv_bf16,
-         "dense_bytes=2 switches all " + std::to_string(switched) + " trunk/lm_head/shared/ple matrices i8->bf16 (" +
+  expect(unexpected == 0 && switched > 0 && lm_bf16 && shared == 80 && shared_i8 && router_bf16 && idx_bf16 && ple_kv_bf16,
+         "dense_bytes=2 switches all " + std::to_string(switched) + " trunk/lm_head/ple matrices i8->bf16 and keeps the shared expert int8 (" +
              std::to_string(stayed_bf16) + " stayed bf16, " + std::to_string(stayed_raw) + " stayed raw)");
 
   // P2-4 & head_rescore eligibility: under dense_bytes=2 all 30 GDN in_proj_qkv + 30 out_proj specs are bf16

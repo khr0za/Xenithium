@@ -158,6 +158,11 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg));
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.dense_bytes = o.dense_bytes;
+  for (std::stringstream parts(o.bf16_tensors); parts.good();)
+    if (std::string part; std::getline(parts, part, ',') && !part.empty()) {
+      if (part.find("shared") != std::string::npos) throw std::invalid_argument("qwen38: --bf16-tensors " + part + " (the shared expert is int8 only)");
+      mo.bf16_tensors.push_back(part);
+    }
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
@@ -404,6 +409,8 @@ class Backend final : public serve::Backend {
                    static_cast<long long>(ls.hot_asked), static_cast<long long>(ls.hot[0]), o_.reserve_gib);
     if (o_.dense_bytes == 2)
       std::fprintf(stderr, "server: dense trunk and lm_head in bf16 (--dense-bytes 2)\n");
+    if (ls.bf16_overrides > 0)
+      std::fprintf(stderr, "server: %d trunk matrices in bf16 (--bf16-tensors %s)\n", ls.bf16_overrides, o_.bf16_tensors.c_str());
     if (ls.onednn_gib > 0)
       std::fprintf(stderr, "server: prefill trunk GEMMs on oneDNN from %d rows per call (--prefill-gemm onednn; %.3f GiB per card of repack slots)\n",
                    mo.prefill_dense_onednn, ls.onednn_gib);

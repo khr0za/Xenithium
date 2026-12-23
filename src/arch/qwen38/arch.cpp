@@ -568,9 +568,10 @@ class Qwen38 final : public model::Arch {
       // match on every card); shared gate | up as one matrix.
       add(L(l, "mlp.gate.weight"), S::Split::replicate, S::Store::bf16, Component::router, l);
       out.back().append = {L(l, "mlp.shared_expert_gate.weight")};
-      add(L(l, "mlp.shared_expert.gate_proj.weight"), S::Split::replicate, mat, Component::shared_expert, l);
+      // The shared expert stays int8 at dense_bytes 2 too: moe_decode's fused launches read its codes.
+      add(L(l, "mlp.shared_expert.gate_proj.weight"), S::Split::replicate, S::Store::i8, Component::shared_expert, l);
       out.back().append = {L(l, "mlp.shared_expert.up_proj.weight")};
-      add(L(l, "mlp.shared_expert.down_proj.weight"), S::Split::replicate, mat, Component::shared_expert, l);
+      add(L(l, "mlp.shared_expert.down_proj.weight"), S::Split::replicate, S::Store::i8, Component::shared_expert, l);
     }
     const int pl = c_.ple_layer;
     // key_proj with value_proj appended (one GEMM, [S*H + H][E];).
@@ -653,7 +654,8 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
     row("router x" + std::to_string(c_.layers), router, router, "replicated, bf16 (routing must match on every card)");
   }
   {
-    const double shared = (dense(c_.shared_inter, H, 1) * 2 + dense(H, c_.shared_inter, 1) + bf16(1, H, 1)) * c_.layers;
+    const double codes = 3.0 * c_.shared_inter * H, scales = 4 * (2.0 * c_.shared_inter + H);  // int8 at both dense precisions
+    const double shared = (codes + scales + bf16(1, H, 1)) * c_.layers;
     row("shared expert x" + std::to_string(c_.layers), shared, shared / C, "replicated; each step splits it between the cards");
   }
   {

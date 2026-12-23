@@ -84,13 +84,24 @@ constexpr Setting kEntries[] = {
          "\n"
          "`1`  int8 converted at load (the default): one scale per row, on muse_glimmer and the BF16 Qwen3.8-27B one per 32 weights "
          "(their `lm_head` stays bf16)\n"
-         "`2`  bf16 dense trunk, shared experts, and `lm_head` while routed experts keep their checkpoint format; on muse_glimmer every matrix, "
+         "`2`  bf16 dense trunk and `lm_head` while the shared expert stays int8 and the routed experts keep their checkpoint format; on muse_glimmer every matrix, "
          "its drafter's too; on the BF16 Qwen3.8-27B every matrix of the model\n"
          "\n"
          "Gives (`2`): + quality closer to the BF16 model, especially with 8-bit routed experts.\n"
          "Takes (`2`): - VRAM for the wider weights, leaving less room for hot experts or KV (muse_glimmer: about 11 GiB per card of two).\n"
          "Note: an int4 Qwen3.8-27B checkpoint keeps its int4 weights at both values.\n"
          "Output: a numerics change with `2`."},
+    {.key = "XEN_BF16_TENSORS", .flag = "--bf16-tensors", .label = "Trunk matrices in bf16", .group = Group::numerics, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::bf16_tensors>(), .value_hint = "LIST",
+     .needs = {Capability::moe_numerics}, .output = Output::numerics, .file = FileScope::model, .moves_memory = true,
+     .brief = "qwen38: with `--dense-bytes 1`, the int8 trunk matrices to keep in bf16: comma-separated parts of their names, for example "
+         "`hyper_connection,lm_head`.\n"
+         "\n"
+         "`empty`  every trunk matrix in int8\n"
+         "\n"
+         "Gives: + quality closer to the BF16 model for less VRAM than `--dense-bytes 2`.\n"
+         "Note: the shared expert is int8 only.\n"
+         "Output: a numerics change."},
     {.key = "XEN_PREFILL_DENSE", .flag = "--prefill-dense", .label = "Prefill dense trunk", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillDenseChoices}, .bind = bind<&serve::Options::prefill_dense>(), .value_hint = "w8a8|w8a8-row|w8a16",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,
