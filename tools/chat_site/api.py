@@ -80,7 +80,6 @@ class ChatStream:
     def __iter__(self):
         try:
             self.conn = self.api.connect(300)
-            self.conn.connect()
             self.sock = self.conn.sock  # The connection forgets its socket when the answer begins.
             if self.closed:
                 return
@@ -127,14 +126,27 @@ class ChatStream:
 
 
 class Api:
-    def __init__(self, url, key):
-        self.address = urllib.parse.urlsplit(url)
+    def __init__(self, urls, key):
+        self.addresses = [urllib.parse.urlsplit(url) for url in urls]  # The one that answered last is the first.
         self.headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         self.names = {}  # The name of each model id, for the messages.
         self.lock, self.kept = threading.Lock(), {}
 
     def connect(self, timeout):
-        return http.client.HTTPConnection(self.address.hostname, self.address.port or 80, timeout=timeout)
+        """An open connection to the first address that answers."""
+        for address in list(self.addresses):
+            conn = http.client.HTTPConnection(address.hostname, address.port or 80, timeout=3)
+            try:
+                conn.connect()
+            except OSError as e:
+                error = e
+                continue
+            conn.sock.settimeout(timeout)
+            if address != self.addresses[0]:
+                self.addresses = [address] + [a for a in self.addresses if a != address]
+                print(f"chat_site: the API answers at {address.netloc} now", flush=True)
+            return conn
+        raise error
 
     @staticmethod
     def read_json(answer):
@@ -144,15 +156,17 @@ class Api:
             return {}
 
     def call(self, method, path, body=None, timeout=8):
-        conn = self.connect(timeout)
+        conn = None
         try:
+            conn = self.connect(timeout)
             conn.request(method, path, None if body is None else json.dumps(body), self.headers)
             answer = conn.getresponse()
             data = self.read_json(answer)
         except (OSError, http.client.HTTPException) as e:
             raise ApiError(DOWN, "down") from e
         finally:
-            conn.close()
+            if conn:
+                conn.close()
         if answer.status >= 400:
             raise api_error(data, self.names)
         return data

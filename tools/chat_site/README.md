@@ -50,6 +50,6 @@ python3 -m unittest test_chat_site.py
 python3 ../slot_manager/mock_manager.py --port 8100      # key "mock"
 echo mock > /some/folder/key
 echo '{"listen": "127.0.0.1", "port": 8099, "hosts": ["127.0.0.1:8099"], "allowed": ["127.0.0.0/8"], "data": "/some/folder/data",
-       "api_url": "http://127.0.0.1:8100", "api_key_file": "/some/folder/key"}' > /some/folder/config.json
+       "api_urls": ["http://127.0.0.1:8100"], "api_key_file": "/some/folder/key"}' > /some/folder/config.json
 python3 server.py /some/folder/config.json
 ```

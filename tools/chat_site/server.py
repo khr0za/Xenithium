@@ -332,7 +332,7 @@ def make(config, listening=()):
     addresses = listening or [(config.get("listen"), config.get("port")), (config.get("listen"), config.get("http_port"))]
     store = Store(config["data"])
     with open(config["api_key_file"]) as f:
-        api = Api(config["api_url"], f.read().strip())
+        api = Api(config["api_urls"], f.read().strip())
     tls = tls_context(config) if "cert" in config else None
     handler = type("SiteHandler", (Handler,), {"store": store, "api": api, "runs": Runs(store, api), "hosts": config["hosts"]})
     site = Gate(addresses[0], handler, config["allowed"], tls)

@@ -15,9 +15,9 @@ RestartSec=2
 MemoryMax=512M
 CPUQuota=50%
 TasksMax=200
-# Its own connections reach only the inference API's computer: not Coordinator, the home network or the tailnet.
+# Its own connections reach only the inference API's computer, at its tailnet and its home address (`api_urls` in config.json): not Coordinator, the home network or the tailnet.
 IPAddressDeny=any
-IPAddressAllow=192.168.1.48
+IPAddressAllow=100.120.145.28 192.168.1.48
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict

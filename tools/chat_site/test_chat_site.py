@@ -70,7 +70,8 @@ class SiteTest(unittest.TestCase):
         with open(key, "w") as f:
             f.write("secret-key\n")
         self.config = {"listen": "127.0.0.1", "port": 0, "hosts": [HOST], "allowed": ["127.0.0.0/8"], "data": folder.name + "/data",
-                       "api_url": f"http://127.0.0.1:{fake.server_address[1]}", "api_key_file": key}
+                       "api_key_file": key,
+                       "api_urls": ["http://127.0.0.1:1", f"http://127.0.0.1:{fake.server_address[1]}"]}  # The first does not answer.
         self.site = self.serve(server.make(self.config)[0])
 
     def serve(self, made):
