@@ -277,7 +277,7 @@ def split(measure, a):
                 + nf * (ms["full layer"] - ms["full attention"] - ms["MoE block"] - ms["attn_hc"] - ms["mlp_hc"]),
             }
             total = sum(parts.values())
-            show(shares=form, scan=scan, experts=a.experts, sum_ms=round(total, 1),
+            show(shares=form, scan=scan, expert_impl=a.experts, sum_ms=round(total, 1),
                  **{k: [round(v, 1), f"{100 * v / total:.1f}%"] for k, v in parts.items()})
     stop.set()
 

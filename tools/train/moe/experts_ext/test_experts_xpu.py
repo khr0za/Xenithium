@@ -60,16 +60,14 @@ def check_xmx(cfg, n_tokens):
         # Reference: eager loop
         x_r = x0.clone().requires_grad_()
         wk_r = wk0.clone().requires_grad_()
-        gu_r = m.gate_up_proj.detach().clone().requires_grad_()
-        dn_r = m.down_proj.detach().clone().requires_grad_()
         m_ref = build_experts(cfg, dtype)
-        m_ref.gate_up_proj = torch.nn.Parameter(gu_r)
-        m_ref.down_proj = torch.nn.Parameter(dn_r)
+        m_ref.gate_up_proj.data.copy_(m.gate_up_proj.data)
+        m_ref.down_proj.data.copy_(m.down_proj.data)
         y_ref = Qwen4MoeTextExperts.forward(m_ref, x_r, idx, wk_r)
         y_ref.backward(dy0)
         ref = (y_ref.detach().cpu(), x_r.grad.detach().cpu(), wk_r.grad.detach().cpu(),
-               gu_r.grad.detach().cpu(), dn_r.grad.detach().cpu())
-        del m_ref, x_r, wk_r, gu_r, dn_r, y_ref
+               m_ref.gate_up_proj.grad.detach().cpu(), m_ref.down_proj.grad.detach().cpu())
+        del m_ref, x_r, wk_r, y_ref
         torch.xpu.empty_cache()
 
         # XMX (runs BF16 DPAS with FP32 accumulation)

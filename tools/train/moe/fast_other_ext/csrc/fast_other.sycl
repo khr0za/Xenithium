@@ -1,0 +1,521 @@
+// Fused ESIMD kernels for the "other 18%" of Qwen4-35B-A3B:
+//   1. grouped_rmsnorm (fwd + bwd) for hc_norm (group_size=2048) and q/k norms
+//   2. hc_mix (fwd + bwd): mean_c(sigmoid(u) * x)
+//   3. hc_inject (fwd + bwd): hyper + hidden * inj_w
+//   4. causal_conv1d_silu (fwd + bwd): direct [B, T, C] depthwise K=4 conv1d + SiLU (no transpose)
+//   5. rmsnorm_gated (fwd + bwd): weight * bf16(x * r) * act(gate) for D=128 (sigmoid/silu)
+
+#include <torch/extension.h>
+#include <c10/xpu/XPUStream.h>
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+
+namespace esimd = sycl::ext::intel::esimd;
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+static inline const bf16 *bptr(const torch::Tensor &t) {
+  return reinterpret_cast<const bf16 *>(t.data_ptr<at::BFloat16>());
+}
+static inline bf16 *bptr_mut(torch::Tensor &t) {
+  return reinterpret_cast<bf16 *>(t.data_ptr<at::BFloat16>());
+}
+
+static inline float hsum32(esimd::simd<float, 32> v) SYCL_ESIMD_FUNCTION {
+  auto s16 = v.template select<16, 1>(0) + v.template select<16, 1>(16);
+  auto s8 = s16.template select<8, 1>(0) + s16.template select<8, 1>(8);
+  auto s4 = s8.template select<4, 1>(0) + s8.template select<4, 1>(4);
+  auto s2 = s4.template select<2, 1>(0) + s4.template select<2, 1>(2);
+  return s2[0] + s2[1];
+}
+
+// ---- 1. Grouped RMSNorm: x [M, G, D] bf16, w [G, D] bf16 -> y [M, G, D] bf16, r [M, G] fp32
+static std::tuple<torch::Tensor, torch::Tensor>
+grouped_rmsnorm_fwd(torch::Tensor x, torch::Tensor w, double eps_d) {
+  const int64_t M = x.size(0), G = x.size(1), D = x.size(2);
+  TORCH_CHECK(D % 32 == 0, "grouped_rmsnorm_fwd: D % 32 == 0 required");
+  const float eps = static_cast<float>(eps_d);
+  const float invD = 1.0f / static_cast<float>(D);
+  auto y = torch::empty_like(x);
+  auto r = torch::empty({M, G}, x.options().dtype(torch::kFloat32));
+  const bf16 *xp = bptr(x), *wp = bptr(w);
+  bf16 *yp = bptr_mut(y);
+  float *rp = r.data_ptr<float>();
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoGroupedRmsNormFwd>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(G)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t m = static_cast<int64_t>(it.get_group(0));
+        const int64_t g = static_cast<int64_t>(it.get_group(1));
+        const bf16 *xr = xp + (m * G + g) * D;
+        const bf16 *wr = wp + g * D;
+        bf16 *yr = yp + (m * G + g) * D;
+
+        esimd::simd<float, 32> acc(0.f);
+        for (int64_t d = 0; d < D; d += 32) {
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xr + d);
+          acc += xv * xv;
+        }
+        const float rv = 1.0f / sycl::sqrt(hsum32(acc) * invD + eps);
+        rp[m * G + g] = rv;
+
+        for (int64_t d = 0; d < D; d += 32) {
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xr + d);
+          esimd::simd<float, 32> wv = esimd::block_load<bf16, 32>(wr + d);
+          esimd::simd<float, 32> out = (xv * rv) * (1.0f + wv);
+          esimd::block_store<bf16, 32>(yr + d, esimd::simd<bf16, 32>(out));
+        }
+      });
+  return {y, r};
+}
+
+static std::tuple<torch::Tensor, torch::Tensor>
+grouped_rmsnorm_bwd(torch::Tensor dy, torch::Tensor x, torch::Tensor w, torch::Tensor r) {
+  const int64_t M = x.size(0), G = x.size(1), D = x.size(2);
+  const float invD = 1.0f / static_cast<float>(D);
+  auto dx = torch::empty_like(x);
+  constexpr int64_t TILES = 16;
+  auto pdw = torch::empty({TILES, G, D}, x.options().dtype(torch::kFloat32));
+  const bf16 *dyp = bptr(dy), *xp = bptr(x), *wp = bptr(w);
+  const float *rp = r.data_ptr<float>();
+  bf16 *dxp = bptr_mut(dx);
+  float *pdwp = pdw.data_ptr<float>();
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoGroupedRmsNormBwdDx>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(G)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t m = static_cast<int64_t>(it.get_group(0));
+        const int64_t g = static_cast<int64_t>(it.get_group(1));
+        const bf16 *xr = xp + (m * G + g) * D;
+        const bf16 *dyr = dyp + (m * G + g) * D;
+        const bf16 *wr = wp + g * D;
+        bf16 *dxr = dxp + (m * G + g) * D;
+        const float rv = rp[m * G + g];
+
+        esimd::simd<float, 32> acc(0.f);
+        for (int64_t d = 0; d < D; d += 32) {
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xr + d);
+          esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dyr + d);
+          esimd::simd<float, 32> wv = esimd::block_load<bf16, 32>(wr + d);
+          acc += xv * dv * (1.0f + wv);
+        }
+        const float c = hsum32(acc) * invD * rv * rv;
+        for (int64_t d = 0; d < D; d += 32) {
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xr + d);
+          esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dyr + d);
+          esimd::simd<float, 32> wv = esimd::block_load<bf16, 32>(wr + d);
+          esimd::simd<float, 32> out = (dv * (1.0f + wv) - xv * c) * rv;
+          esimd::block_store<bf16, 32>(dxr + d, esimd::simd<bf16, 32>(out));
+        }
+      });
+
+  const int64_t chunk = (M + TILES - 1) / TILES;
+  q.parallel_for<class FoGroupedRmsNormBwdDw>(
+      sycl::nd_range<3>(
+          sycl::range<3>(static_cast<size_t>(TILES), static_cast<size_t>(G),
+                         static_cast<size_t>(D / 32)),
+          sycl::range<3>(1, 1, 1)),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int64_t t = static_cast<int64_t>(it.get_group(0));
+        const int64_t g = static_cast<int64_t>(it.get_group(1));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(2)) * 32;
+        const int64_t m0 = t * chunk;
+        const int64_t m1 = (m0 + chunk < M) ? (m0 + chunk) : M;
+        esimd::simd<float, 32> acc(0.f);
+        for (int64_t m = m0; m < m1; ++m) {
+          const int64_t idx = (m * G + g) * D + d0;
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xp + idx);
+          esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dyp + idx);
+          acc += (dv * xv) * rp[m * G + g];
+        }
+        esimd::block_store<float, 32>(pdwp + (t * G + g) * D + d0, acc);
+      });
+
+  auto dw = pdw.sum(0).to(w.dtype());
+  return {dx, dw};
+}
+
+// ---- 2. HC mix: u [T, C, D], x [T, C, D] -> y [T, D] = mean_c(sigmoid(u) * x)
+static torch::Tensor hc_mix_fwd(torch::Tensor u, torch::Tensor x) {
+  const int64_t T = u.size(0), C = u.size(1), D = u.size(2);
+  TORCH_CHECK(D % 32 == 0, "hc_mix_fwd: D % 32 == 0");
+  const float invC = 1.0f / static_cast<float>(C);
+  auto y = torch::empty({T, D}, u.options());
+  const bf16 *up = bptr(u), *xp = bptr(x);
+  bf16 *yp = bptr_mut(y);
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoHcMixFwd>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(T), static_cast<size_t>(D / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t t = static_cast<int64_t>(it.get_group(0));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        esimd::simd<float, 32> acc(0.f);
+        for (int64_t c = 0; c < C; ++c) {
+          const int64_t off = (t * C + c) * D + d0;
+          esimd::simd<float, 32> uv = esimd::block_load<bf16, 32>(up + off);
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xp + off);
+          esimd::simd<float, 32> sv = 1.0f / (1.0f + esimd::exp(-uv));
+          acc += sv * xv;
+        }
+        esimd::block_store<bf16, 32>(yp + t * D + d0, esimd::simd<bf16, 32>(acc * invC));
+      });
+  return y;
+}
+
+static std::tuple<torch::Tensor, torch::Tensor>
+hc_mix_bwd(torch::Tensor dy, torch::Tensor u, torch::Tensor x) {
+  const int64_t T = u.size(0), C = u.size(1), D = u.size(2);
+  const float invC = 1.0f / static_cast<float>(C);
+  auto du = torch::empty_like(u);
+  auto dx = torch::empty_like(x);
+  const bf16 *dyp = bptr(dy), *up = bptr(u), *xp = bptr(x);
+  bf16 *dup = bptr_mut(du), *dxp = bptr_mut(dx);
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoHcMixBwd>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(T), static_cast<size_t>(D / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t t = static_cast<int64_t>(it.get_group(0));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        esimd::simd<float, 32> g = esimd::block_load<bf16, 32>(dyp + t * D + d0);
+        g *= invC;
+        for (int64_t c = 0; c < C; ++c) {
+          const int64_t off = (t * C + c) * D + d0;
+          esimd::simd<float, 32> uv = esimd::block_load<bf16, 32>(up + off);
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xp + off);
+          esimd::simd<float, 32> sv = 1.0f / (1.0f + esimd::exp(-uv));
+          esimd::block_store<bf16, 32>(dxp + off, esimd::simd<bf16, 32>(g * sv));
+          esimd::block_store<bf16, 32>(dup + off, esimd::simd<bf16, 32>(g * xv * sv * (1.0f - sv)));
+        }
+      });
+  return {du, dx};
+}
+
+// ---- 3. HC inject: out[t,c,d] = hyper[t,c,d] + h[t,d] * w[t,c]
+static torch::Tensor hc_inject_fwd(torch::Tensor hyper, torch::Tensor h, torch::Tensor w) {
+  const int64_t T = hyper.size(0), C = hyper.size(1), D = hyper.size(2);
+  auto out = torch::empty_like(hyper);
+  const bf16 *hyp = bptr(hyper), *hp = bptr(h), *wp = bptr(w);
+  bf16 *op = bptr_mut(out);
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoHcInjectFwd>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(T), static_cast<size_t>(D / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t t = static_cast<int64_t>(it.get_group(0));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        esimd::simd<float, 32> hv = esimd::block_load<bf16, 32>(hp + t * D + d0);
+        for (int64_t c = 0; c < C; ++c) {
+          const int64_t off = (t * C + c) * D + d0;
+          const float wv = static_cast<float>(wp[t * C + c]);
+          esimd::simd<float, 32> hy = esimd::block_load<bf16, 32>(hyp + off);
+          esimd::block_store<bf16, 32>(op + off, esimd::simd<bf16, 32>(hy + hv * wv));
+        }
+      });
+  return out;
+}
+
+static std::tuple<torch::Tensor, torch::Tensor>
+hc_inject_bwd(torch::Tensor dout, torch::Tensor h, torch::Tensor w) {
+  const int64_t T = dout.size(0), C = dout.size(1), D = dout.size(2);
+  auto dh = torch::empty_like(h);
+  auto dw = torch::empty_like(w);
+  const bf16 *dp = bptr(dout), *hp = bptr(h), *wp = bptr(w);
+  bf16 *dhp = bptr_mut(dh), *dwp = bptr_mut(dw);
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoHcInjectBwdDh>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(T), static_cast<size_t>(D / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t t = static_cast<int64_t>(it.get_group(0));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        esimd::simd<float, 32> acc(0.f);
+        for (int64_t c = 0; c < C; ++c) {
+          const float wv = static_cast<float>(wp[t * C + c]);
+          esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dp + (t * C + c) * D + d0);
+          acc += dv * wv;
+        }
+        esimd::block_store<bf16, 32>(dhp + t * D + d0, esimd::simd<bf16, 32>(acc));
+      });
+  q.parallel_for<class FoHcInjectBwdDw>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(T), static_cast<size_t>(C)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t t = static_cast<int64_t>(it.get_group(0));
+        const int64_t c = static_cast<int64_t>(it.get_group(1));
+        const bf16 *dr = dp + (t * C + c) * D;
+        const bf16 *hr = hp + t * D;
+        esimd::simd<float, 32> acc(0.f);
+        for (int64_t d = 0; d < D; d += 32) {
+          esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dr + d);
+          esimd::simd<float, 32> hv = esimd::block_load<bf16, 32>(hr + d);
+          acc += dv * hv;
+        }
+        dwp[t * C + c] = static_cast<bf16>(hsum32(acc));
+      });
+  return {dh, dw};
+}
+
+// ---- 4. Direct [B, T, C] causal depthwise conv1d (K=4) + SiLU (no transpose!)
+// w is [C, 4] bf16 (from conv1d.weight.squeeze(1)).
+static std::tuple<torch::Tensor, torch::Tensor>
+causal_conv1d_silu_fwd(torch::Tensor x, torch::Tensor w) {
+  const int64_t B = x.size(0), T = x.size(1), C = x.size(2);
+  TORCH_CHECK(C % 32 == 0 && w.size(0) == C && w.size(1) == 4, "causal_conv1d_silu_fwd shapes");
+  // Transpose w [C, 4] -> w4 [4, C] bf16 (tiny 64 KB) for coalesced 32-wide loads
+  auto w4 = w.transpose(0, 1).contiguous();
+  auto y = torch::empty_like(x);
+  auto z = torch::empty_like(x);
+  const bf16 *xp = bptr(x), *w4p = bptr(w4);
+  bf16 *yp = bptr_mut(y), *zp = bptr_mut(z);
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoCausalConv4SiluFwd>(
+      sycl::nd_range<3>(
+          sycl::range<3>(static_cast<size_t>(B), static_cast<size_t>(T),
+                         static_cast<size_t>(C / 32)),
+          sycl::range<3>(1, 1, 1)),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int64_t b = static_cast<int64_t>(it.get_group(0));
+        const int64_t t = static_cast<int64_t>(it.get_group(1));
+        const int64_t c0 = static_cast<int64_t>(it.get_group(2)) * 32;
+        const bf16 *xb = xp + b * T * C + c0;
+        esimd::simd<float, 32> acc(0.f);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int64_t src_t = t - (3 - k);
+          if (src_t >= 0) {
+            esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xb + src_t * C);
+            esimd::simd<float, 32> wv = esimd::block_load<bf16, 32>(w4p + k * C + c0);
+            acc += xv * wv;
+          }
+        }
+        const int64_t off = (b * T + t) * C + c0;
+        esimd::block_store<bf16, 32>(zp + off, esimd::simd<bf16, 32>(acc));
+        esimd::simd<float, 32> sv = acc / (1.0f + esimd::exp(-acc));
+        esimd::block_store<bf16, 32>(yp + off, esimd::simd<bf16, 32>(sv));
+      });
+  return {y, z};
+}
+
+static std::tuple<torch::Tensor, torch::Tensor>
+causal_conv1d_silu_bwd(torch::Tensor dy, torch::Tensor x, torch::Tensor w, torch::Tensor z) {
+  const int64_t B = x.size(0), T = x.size(1), C = x.size(2);
+  auto w4 = w.transpose(0, 1).contiguous();
+  auto dz = torch::empty_like(x);
+  auto dx = torch::empty_like(x);
+  constexpr int64_t TILES = 16;
+  auto pdw = torch::empty({TILES, 4, C}, x.options().dtype(torch::kFloat32));
+  const bf16 *dyp = bptr(dy), *xp = bptr(x), *w4p = bptr(w4), *zp = bptr(z);
+  bf16 *dzp = bptr_mut(dz), *dxp = bptr_mut(dx);
+  float *pdwp = pdw.data_ptr<float>();
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  // Step 1: dz = dy * dsilu(z)
+  q.parallel_for<class FoCausalConv4Dz>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(B * T), static_cast<size_t>(C / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t bt = static_cast<int64_t>(it.get_group(0));
+        const int64_t c0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        const int64_t off = bt * C + c0;
+        esimd::simd<float, 32> d = esimd::block_load<bf16, 32>(dyp + off);
+        esimd::simd<float, 32> zv = esimd::block_load<bf16, 32>(zp + off);
+        esimd::simd<float, 32> sig = 1.0f / (1.0f + esimd::exp(-zv));
+        esimd::simd<float, 32> dsilu = sig * (1.0f + zv * (1.0f - sig));
+        esimd::block_store<bf16, 32>(dzp + off, esimd::simd<bf16, 32>(d * dsilu));
+      });
+  // Step 2: dx[b, t, c] = sum_{j=0..3, t+j<T} w[c, 3-j] * dz[b, t+j, c]
+  q.parallel_for<class FoCausalConv4Dx>(
+      sycl::nd_range<3>(
+          sycl::range<3>(static_cast<size_t>(B), static_cast<size_t>(T),
+                         static_cast<size_t>(C / 32)),
+          sycl::range<3>(1, 1, 1)),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int64_t b = static_cast<int64_t>(it.get_group(0));
+        const int64_t t = static_cast<int64_t>(it.get_group(1));
+        const int64_t c0 = static_cast<int64_t>(it.get_group(2)) * 32;
+        const bf16 *dzb = dzp + b * T * C + c0;
+        esimd::simd<float, 32> acc(0.f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int64_t dst_t = t + j;
+          if (dst_t < T) {
+            esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dzb + dst_t * C);
+            esimd::simd<float, 32> wv = esimd::block_load<bf16, 32>(w4p + (3 - j) * C + c0);
+            acc += dv * wv;
+          }
+        }
+        esimd::block_store<bf16, 32>(dxp + (b * T + t) * C + c0, esimd::simd<bf16, 32>(acc));
+      });
+  // Step 3: dw[k, c] = sum_{b, t} dz[b, t, c] * x[b, t - (3-k), c]
+  const int64_t tchunk = (T + TILES - 1) / TILES;
+  q.parallel_for<class FoCausalConv4Dw>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(TILES), static_cast<size_t>(C / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t tile = static_cast<int64_t>(it.get_group(0));
+        const int64_t c0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        const int64_t t0 = tile * tchunk;
+        const int64_t t1 = (t0 + tchunk < T) ? (t0 + tchunk) : T;
+        esimd::simd<float, 32> a0(0.f), a1(0.f), a2(0.f), a3(0.f);
+        for (int64_t b = 0; b < B; ++b) {
+          const bf16 *xb = xp + b * T * C + c0;
+          const bf16 *dzb = dzp + b * T * C + c0;
+          for (int64_t t = t0; t < t1; ++t) {
+            esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dzb + t * C);
+            if (t >= 3) a0 += dv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(xb + (t - 3) * C));
+            if (t >= 2) a1 += dv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(xb + (t - 2) * C));
+            if (t >= 1) a2 += dv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(xb + (t - 1) * C));
+            a3 += dv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(xb + t * C));
+          }
+        }
+        float *out = pdwp + tile * 4 * C + c0;
+        esimd::block_store<float, 32>(out + 0 * C, a0);
+        esimd::block_store<float, 32>(out + 1 * C, a1);
+        esimd::block_store<float, 32>(out + 2 * C, a2);
+        esimd::block_store<float, 32>(out + 3 * C, a3);
+      });
+  auto dw = pdw.sum(0).transpose(0, 1).contiguous().to(w.dtype());
+  return {dx, dw};
+}
+
+// ---- 5. RMSNormGated (D=128, sigmoid or silu): x, gate [M, 128] bf16, w [128] bf16
+static std::tuple<torch::Tensor, torch::Tensor>
+rmsnorm_gated_fwd(torch::Tensor x, torch::Tensor gate, torch::Tensor w, double eps_d, bool is_silu) {
+  const int64_t M = x.size(0), D = x.size(1);
+  TORCH_CHECK(D == 128, "rmsnorm_gated_fwd: D == 128 required");
+  const float eps = static_cast<float>(eps_d);
+  auto y = torch::empty_like(x);
+  auto r = torch::empty({M}, x.options().dtype(torch::kFloat32));
+  const bf16 *xp = bptr(x), *gp = bptr(gate), *wp = bptr(w);
+  bf16 *yp = bptr_mut(y);
+  float *rp = r.data_ptr<float>();
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoRmsNormGatedFwd128>(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(M)), sycl::range<1>(1)),
+      [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        const int64_t m = static_cast<int64_t>(it.get_group(0));
+        esimd::simd<float, 32> x0 = esimd::block_load<bf16, 32>(xp + m * 128 + 0);
+        esimd::simd<float, 32> x1 = esimd::block_load<bf16, 32>(xp + m * 128 + 32);
+        esimd::simd<float, 32> x2 = esimd::block_load<bf16, 32>(xp + m * 128 + 64);
+        esimd::simd<float, 32> x3 = esimd::block_load<bf16, 32>(xp + m * 128 + 96);
+        const float ss = hsum32(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+        const float rv = 1.0f / sycl::sqrt(ss * (1.0f / 128.0f) + eps);
+        rp[m] = rv;
+
+#define RG_OUT(XI, OFF)                                                                   \
+  do {                                                                                    \
+    esimd::simd<float, 32> wv = esimd::block_load<bf16, 32>(wp + (OFF));                  \
+    esimd::simd<float, 32> gv = esimd::block_load<bf16, 32>(gp + m * 128 + (OFF));        \
+    esimd::simd<float, 32> nv = esimd::simd<bf16, 32>((XI) * rv);                         \
+    esimd::simd<float, 32> sg = 1.0f / (1.0f + esimd::exp(-gv));                          \
+    esimd::simd<float, 32> act = is_silu ? (gv * sg) : sg;                                \
+    esimd::simd<float, 32> wn = esimd::simd<bf16, 32>(wv * nv);                           \
+    esimd::block_store<bf16, 32>(yp + m * 128 + (OFF), esimd::simd<bf16, 32>(act * wn));  \
+  } while (0)
+        RG_OUT(x0, 0);
+        RG_OUT(x1, 32);
+        RG_OUT(x2, 64);
+        RG_OUT(x3, 96);
+#undef RG_OUT
+      });
+  return {y, r};
+}
+
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+rmsnorm_gated_bwd(torch::Tensor dy, torch::Tensor x, torch::Tensor gate, torch::Tensor w,
+                  torch::Tensor r, bool is_silu) {
+  const int64_t M = x.size(0);
+  auto dx = torch::empty_like(x);
+  auto dg = torch::empty_like(gate);
+  constexpr int64_t TILES = 32;
+  auto pdw = torch::empty({TILES, 128}, x.options().dtype(torch::kFloat32));
+  const bf16 *dyp = bptr(dy), *xp = bptr(x), *gp = bptr(gate), *wp = bptr(w);
+  const float *rp = r.data_ptr<float>();
+  bf16 *dxp = bptr_mut(dx), *dgp = bptr_mut(dg);
+  float *pdwp = pdw.data_ptr<float>();
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  q.parallel_for<class FoRmsNormGatedBwdDxDg128>(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(M)), sycl::range<1>(1)),
+      [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        const int64_t m = static_cast<int64_t>(it.get_group(0));
+        const float rv = rp[m];
+        esimd::simd<float, 32> x0 = esimd::block_load<bf16, 32>(xp + m * 128 + 0);
+        esimd::simd<float, 32> x1 = esimd::block_load<bf16, 32>(xp + m * 128 + 32);
+        esimd::simd<float, 32> x2 = esimd::block_load<bf16, 32>(xp + m * 128 + 64);
+        esimd::simd<float, 32> x3 = esimd::block_load<bf16, 32>(xp + m * 128 + 96);
+
+        esimd::simd<float, 32> dn0, dn1, dn2, dn3;
+#define RG_BWD1(XI, DNI, OFF)                                                             \
+  do {                                                                                    \
+    esimd::simd<float, 32> wv = esimd::block_load<bf16, 32>(wp + (OFF));                  \
+    esimd::simd<float, 32> gv = esimd::block_load<bf16, 32>(gp + m * 128 + (OFF));        \
+    esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dyp + m * 128 + (OFF));       \
+    esimd::simd<float, 32> nv = esimd::simd<bf16, 32>((XI) * rv);                         \
+    esimd::simd<float, 32> sg = 1.0f / (1.0f + esimd::exp(-gv));                          \
+    esimd::simd<float, 32> act = is_silu ? (gv * sg) : sg;                                \
+    esimd::simd<float, 32> dact = is_silu ? (sg * (1.0f + gv * (1.0f - sg))) : (sg * (1.0f - sg)); \
+    esimd::simd<float, 32> wn = esimd::simd<bf16, 32>(wv * nv);                           \
+    esimd::block_store<bf16, 32>(dgp + m * 128 + (OFF), esimd::simd<bf16, 32>(dv * wn * dact)); \
+    (DNI) = dv * act * wv;                                                                \
+  } while (0)
+        RG_BWD1(x0, dn0, 0);
+        RG_BWD1(x1, dn1, 32);
+        RG_BWD1(x2, dn2, 64);
+        RG_BWD1(x3, dn3, 96);
+#undef RG_BWD1
+        const float c = hsum32(x0 * dn0 + x1 * dn1 + x2 * dn2 + x3 * dn3) * (1.0f / 128.0f) * rv * rv;
+        esimd::block_store<bf16, 32>(dxp + m * 128 + 0, esimd::simd<bf16, 32>((dn0 - x0 * c) * rv));
+        esimd::block_store<bf16, 32>(dxp + m * 128 + 32, esimd::simd<bf16, 32>((dn1 - x1 * c) * rv));
+        esimd::block_store<bf16, 32>(dxp + m * 128 + 64, esimd::simd<bf16, 32>((dn2 - x2 * c) * rv));
+        esimd::block_store<bf16, 32>(dxp + m * 128 + 96, esimd::simd<bf16, 32>((dn3 - x3 * c) * rv));
+      });
+
+  const int64_t chunk = (M + TILES - 1) / TILES;
+  q.parallel_for<class FoRmsNormGatedBwdDw128>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(TILES), 4), sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t tile = static_cast<int64_t>(it.get_group(0));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        const int64_t m0 = tile * chunk;
+        const int64_t m1 = (m0 + chunk < M) ? (m0 + chunk) : M;
+        esimd::simd<float, 32> acc(0.f);
+        for (int64_t m = m0; m < m1; ++m) {
+          const int64_t off = m * 128 + d0;
+          esimd::simd<float, 32> xv = esimd::block_load<bf16, 32>(xp + off);
+          esimd::simd<float, 32> gv = esimd::block_load<bf16, 32>(gp + off);
+          esimd::simd<float, 32> dv = esimd::block_load<bf16, 32>(dyp + off);
+          esimd::simd<float, 32> nv = esimd::simd<bf16, 32>(xv * rp[m]);
+          esimd::simd<float, 32> sg = 1.0f / (1.0f + esimd::exp(-gv));
+          esimd::simd<float, 32> act = is_silu ? (gv * sg) : sg;
+          acc += dv * act * nv;
+        }
+        esimd::block_store<float, 32>(pdwp + tile * 128 + d0, acc);
+      });
+  auto dw = pdw.sum(0).to(w.dtype());
+  return {dx, dg, dw};
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("grouped_rmsnorm_fwd", &grouped_rmsnorm_fwd);
+  m.def("grouped_rmsnorm_bwd", &grouped_rmsnorm_bwd);
+  m.def("hc_mix_fwd", &hc_mix_fwd);
+  m.def("hc_mix_bwd", &hc_mix_bwd);
+  m.def("hc_inject_fwd", &hc_inject_fwd);
+  m.def("hc_inject_bwd", &hc_inject_bwd);
+  m.def("causal_conv1d_silu_fwd", &causal_conv1d_silu_fwd);
+  m.def("causal_conv1d_silu_bwd", &causal_conv1d_silu_bwd);
+  m.def("rmsnorm_gated_fwd", &rmsnorm_gated_fwd);
+  m.def("rmsnorm_gated_bwd", &rmsnorm_gated_bwd);
+}
