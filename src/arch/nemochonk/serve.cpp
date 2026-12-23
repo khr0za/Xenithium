@@ -1,5 +1,5 @@
 // Changed by khr0za.
-// Xenithium · NemoChonk-Nano's serving backend (arch nemochonk): 1, 2 or 4 cards, --slots sequences at once (1..8), each
+// Xenithium · NemoChonk-Nano's serving backend (arch nemochonk): 1, 2 or 4 cards, --slots sequences at once (1..16), each
 // with the whole --context. It drafts with the pack's MTP layer (mtp/), or with a DFlash 2 checkpoint (--drafter-model).
 #include "xenithium/arch/nemochonk/serve.hpp"
 

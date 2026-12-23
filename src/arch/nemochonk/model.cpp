@@ -336,7 +336,7 @@ struct ExpertW {
   uint8_t *codes = nullptr;
   sycl::half *scales_f16 = nullptr;
   uint8_t *scales_u8 = nullptr;
-  bool mxfp4 = false;
+  bool stream = env_flag("XEN_NEMO_EXPERT_STREAM", false);  // read the codes past L2 (load_expert_block)
 };
 
 sycl::event k_cast_f32_to_bf16(sycl::queue &q, const float *in, bf16 *out, size_t count) {
@@ -2052,7 +2052,7 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
   });
 }
 
-struct TpSegPos8 {
+struct TpSegPos {
   int32_t p[kMaxSlots];
 };
 
@@ -2072,7 +2072,7 @@ void k_set_tree_meta(sycl::queue &q, int32_t *parent_d, uint32_t *mask_d, TpTree
   });
 }
 
-inline void k_set_seg_pos(sycl::queue &q, int32_t *pos_d, TpSegPos8 vals, int n) {
+inline void k_set_seg_pos(sycl::queue &q, int32_t *pos_d, TpSegPos vals, int n) {
   if (n <= 0) return;
   q.parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> i) {
     pos_d[i[0]] = vals.p[i[0]];
@@ -2711,29 +2711,35 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> decode_e8m0_16(esimd::simd<uin
   return u.template bit_cast_view<float>().read();
 }
 
-// Decode (rows <= 4): EP-sharded INT4-g128 OR MXFP4 with FUSED squared_relu -> bf16 epilogue when Up=true!
-// Routed expert weights are read once per step: stream past L2 (L1 streaming + L2 uncached, 64B aligned)
-// so 1.2+ GiB/card of MXFP4 experts never evict hot GDP states/activations from B70's L2 cache (matches moe.cpp).
-inline esimd::simd<uint8_t, kernels::kW4BlockBytes> wload_block_stream(const uint8_t *p) SYCL_ESIMD_FUNCTION {
-  constexpr auto kStream = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-                                             esimd::cache_hint_L2<esimd::cache_hint::uncached>,
-                                             esimd::alignment<64>};
+// A step reads a routed expert's codes once. Past the L2 cache they evict nothing, but on Qwen4's experts that read cost
+// 22% of the decode speed, so the default is a cached read and XEN_NEMO_EXPERT_STREAM=1 goes past L2.
+constexpr auto kExpertCached = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                                 esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
+constexpr auto kExpertStream = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+                                                 esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<64>};
+inline esimd::simd<uint8_t, kernels::kW4BlockBytes> load_expert_block(const uint8_t *p, bool stream) SYCL_ESIMD_FUNCTION {
   esimd::simd<uint8_t, kernels::kW4BlockBytes> raw;
-  raw.template select<512, 1>(0) = esimd::block_load<uint8_t, 512>(p, kStream);
-  raw.template select<512, 1>(512) = esimd::block_load<uint8_t, 512>(p + 512, kStream);
+  if (stream) {
+    raw.template select<512, 1>(0) = esimd::block_load<uint8_t, 512>(p, kExpertStream);
+    raw.template select<512, 1>(512) = esimd::block_load<uint8_t, 512>(p + 512, kExpertStream);
+  } else {
+    raw.template select<512, 1>(0) = esimd::block_load<uint8_t, 512>(p, kExpertCached);
+    raw.template select<512, 1>(512) = esimd::block_load<uint8_t, 512>(p + 512, kExpertCached);
+  }
   return raw;
 }
-// Streaming L1 prefetch (past L2) for next 1024-byte MXFP4 weight block (hides DRAM latency behind DPAS).
-inline void wprefetch_block_stream(const uint8_t *p) SYCL_ESIMD_FUNCTION {
-  constexpr auto kStreamPref = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-                                                 esimd::cache_hint_L2<esimd::cache_hint::uncached>,
-                                                 esimd::alignment<64>};
+inline void prefetch_expert_block(const uint8_t *p, bool stream) SYCL_ESIMD_FUNCTION {
 #pragma unroll
-  for (int j = 0; j < kernels::kW4BlockBytes / 256; ++j)
-    esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(p + j * 256), kStreamPref);
+  for (int j = 0; j < kernels::kW4BlockBytes / 256; ++j) {
+    const auto *at = reinterpret_cast<const uint32_t *>(p + j * 256);
+    if (stream)
+      esimd::prefetch<uint32_t, 64>(at, kExpertStream);
+    else
+      esimd::prefetch<uint32_t, 64>(at, kExpertCached);
+  }
 }
 
-
+// Decode (rows <= 4) over this card's experts, with the squared ReLU to BF16 fused into the up step.
 template <bool Up, bool Mxfp4>
 void k_ep_decode(sycl::queue &q, ExpertW w, const int *ids, const float *latent, const bf16 *hidden_in,
                  bf16 *hidden_out, float *val_out, int rows, int e0, int ne) {
@@ -2755,9 +2761,9 @@ void k_ep_decode(sycl::queue &q, ExpertW w, const int *ids, const float *latent,
                    const int g0 = part * groups / split, g1 = (part + 1) * groups / split;
                    for (int g = g0; g < g1; ++g) {
                      if (g + 1 < g1)
-                       wprefetch_block_stream(w.codes + e * kW4Codes + ((g + 1) * tiles + tile) * kernels::kW4BlockBytes);
+                       prefetch_expert_block(w.codes + e * kW4Codes + ((g + 1) * tiles + tile) * kernels::kW4BlockBytes, w.stream);
                      auto raw_blk =
-                         wload_block_stream(w.codes + e * kW4Codes + (g * tiles + tile) * kernels::kW4BlockBytes);
+                         load_expert_block(w.codes + e * kW4Codes + (g * tiles + tile) * kernels::kW4BlockBytes, w.stream);
                      esimd::simd<bf16, kW4Group> x;
                      if constexpr (Up)
                        x = esimd::simd<bf16, kW4Group>(
@@ -3049,7 +3055,7 @@ void k_ep_verify_small_mxfp4(sycl::queue &q, ExpertW w, const int *bins, int row
           const int g0 = part * groups / split, g1 = (part + 1) * groups / split;
           for (int g = g0; g < g1; ++g) {
             auto raw_blk =
-                wload_block_stream(w.codes + e * kW4Codes + (g * tiles + tile) * kernels::kW4BlockBytes);
+                load_expert_block(w.codes + e * kW4Codes + (g * tiles + tile) * kernels::kW4BlockBytes, w.stream);
 #pragma unroll
             for (int sb = 0; sb < 4; ++sb) {
               const int kk = g * kW4Group + sb * 32;
@@ -4265,8 +4271,9 @@ class ModelImpl final : public Model {
     uint32_t par_delta = 0;
   };
   using GraphKey = std::tuple<int, int, int, int, uint32_t>;
-  // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, idx_bucket, (need_tape<<1)|(parity&1))
-  using MultiGraphKey = std::tuple<uint64_t, uint8_t, int, uint8_t>;
+  // The graph of a step of several sequences: each one's slot and rows, which are past the dense window (a bit each),
+  // the index bucket, (tape << 1) | parity
+  using MultiGraphKey = std::tuple<SlotRowsSig, uint16_t, int, uint8_t>;
 
   struct Snapshot {
     bool live = false;
@@ -4876,7 +4883,7 @@ class ModelImpl final : public Model {
 
   // Multi-slot batched DSA branch (supports both SYCL graph capture via S.pos_d[sg] and eager fallback)
   void submit_dsa_branch_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool graph_mode, int idx_bucket,
-                               uint8_t sparse_mask) {
+                               uint16_t sparse_mask) {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
     const int rows = smap.count;
@@ -5071,7 +5078,7 @@ class ModelImpl final : public Model {
   }
 
   void submit_card_block_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool pre_read_done,
-                               bool gdp_verify_tape, bool graph_mode, int idx_bucket, uint8_t sparse_mask) {
+                               bool gdp_verify_tape, bool graph_mode, int idx_bucket, uint16_t sparse_mask) {
     auto &q = *S.q;
     const int rows = smap.count;
     if (!pre_read_done) {
@@ -5249,7 +5256,7 @@ class ModelImpl final : public Model {
   }
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
-                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint8_t sparse_mask = 0) {
+                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint16_t sparse_mask = 0) {
     in_graph_ = graph_mode;
     if (graph_mode) {
       for (int c = 0; c < C_; ++c)
@@ -5689,7 +5696,6 @@ class ModelImpl final : public Model {
       constexpr int batch = 8;
       for (int c = 0; c < C_; ++c) {
         auto &ew = is_up ? cs_[static_cast<size_t>(c)].mtp_blk.exp_up : cs_[static_cast<size_t>(c)].mtp_blk.exp_down;
-        ew.mxfp4 = true;
         ew.codes = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
         ew.scales_u8 = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kXf4Scales);
       }
@@ -5974,7 +5980,6 @@ class ModelImpl final : public Model {
           for (int c = 0; c < C_; ++c) {
             auto &ew = is_up ? cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)].exp_up
                              : cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)].exp_down;
-            ew.mxfp4 = true;
             ew.codes = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
             ew.scales_u8 = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kXf4Scales);
           }
@@ -6641,10 +6646,104 @@ public:
     logits(1, row);
   }
 
+  // The blocks and the head over the rows of several sequences (smap), by a recorded graph unless a sequence's rows cross
+  // the end of the dense attention window.
+  void run_multi(const TpSlotMap &smap, const int32_t *tokens, bool need_tape) {
+    const int n_seqs = smap.n_segs, total_rows = smap.count;
+    bool boundary_any = false;
+    uint16_t sparse_mask = 0;
+    int bucket = 0;
+    TpSegPos seg_p0{};
+    for (int k = 0; k < n_seqs; ++k) {
+      const int p0 = smap.pos[smap.seg_row0[k]];
+      const int sr = smap.seg_rows[k];
+      ensure(p0 >= 0 && sr >= 1 && p0 + sr <= ctx_, "multi-slot seg_p0 out of bounds");
+      seg_p0.p[k] = static_cast<int32_t>(p0);
+      if (p0 < kDsaTop && p0 + sr > kDsaTop) boundary_any = true;
+      if (p0 >= kDsaTop) {
+        sparse_mask |= static_cast<uint16_t>(1u << k);
+        bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
+      }
+    }
+    const bool try_graph = multi_graphs_on_ && !boundary_any;
+
+    stage_tokens_host(tokens, total_rows);
+    for (int c = 0; c < C_; ++c) {
+      auto &S = cs_[static_cast<size_t>(c)];
+      S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(total_rows) * kDim * sizeof(uint16_t));
+      if (try_graph) {
+        // Upload live per-segment starting positions BY VALUE on EVERY call (capture & replay) before graph launch.
+        // Zero host stack pointer lifetime hazard (unlike async memcpy from stack array).
+        k_set_seg_pos(*S.q, S.pos_d, seg_p0, n_seqs);
+      }
+    }
+
+    bool replayed = false;
+    if (try_graph) {
+      const SlotRowsSig sig = pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
+      const uint8_t flags = static_cast<uint8_t>((need_tape ? 2u : 0u) | (parity_ & 1u));
+      const MultiGraphKey mkey{sig, sparse_mask, bucket, flags};
+      auto git = multi_graphs_.find(mkey);
+      if (git == multi_graphs_.end()) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        const uint32_t par0 = parity_;
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
+        for (int c = 0; c < C_; ++c)
+          gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
+                          cs_[static_cast<size_t>(c)].q->get_device());
+        bool ok = false;
+        try {
+          for (int c = 0; c < C_; ++c)
+            gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+          run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true, -1,
+                              need_tape, &smap, sparse_mask);
+          for (int c = 0; c < C_; ++c)
+            gs[static_cast<size_t>(c)].end_recording();
+          GraphEntry ent;
+          ent.par_delta = parity_ - par0;
+          for (int c = 0; c < C_; ++c)
+            ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
+          parity_ = par0;
+          if (multi_graphs_.size() >= 64) {
+            for (int c = 0; c < C_; ++c) cs_[static_cast<size_t>(c)].q->wait();
+            multi_graphs_.clear();
+          }
+          git = multi_graphs_.emplace(mkey, std::move(ent)).first;
+          ok = true;
+        } catch (const std::exception &ex) {
+          for (int c = 0; c < C_; ++c) {
+            try { gs[static_cast<size_t>(c)].end_recording(); } catch (...) {}
+          }
+          parity_ = par0;
+          multi_graphs_on_ = false;
+          std::fprintf(stderr, "nemochonk TP%d: multi-slot verify graph unavailable (%s), running eager\n",
+                       C_, ex.what());
+        }
+        if (ok) {
+          for (int c = 0; c < C_; ++c)
+            cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+          parity_ += git->second.par_delta;
+          replayed = true;
+        }
+      } else {
+        for (int c = 0; c < C_; ++c)
+          cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+        parity_ += git->second.par_delta;
+        replayed = true;
+      }
+    }
+    if (!replayed) {
+      for (int c = 0; c < C_; ++c)
+        k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
+                     cs_[static_cast<size_t>(c)].streams, total_rows);
+      run_all_blocks_core(0, 0, total_rows, false, false, 0, true, -1, need_tape, &smap, 0);
+    }
+  }
+
   // ---------- Decode step (untouched SYCL graph fast path for slots==1, batched TpSlotMap for multi-slot!) ----------
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
     const int n_seqs = static_cast<int>(slots.size());
-    ensure(n_seqs >= 1 && n_seqs <= num_slots_ && n_seqs <= 8, "invalid decode batch");
+    ensure(n_seqs >= 1 && n_seqs <= num_slots_, "invalid decode batch");
     uint32_t seen_slots = 0;
     for (int r = 0; r < n_seqs; ++r) {
       const int sr = slots[static_cast<size_t>(r)];
@@ -6736,14 +6835,13 @@ public:
       return;
     }
 
-    // Batched multi-slot (or MTP-enabled single-slot) decode
-    stage_tokens_host(tokens, n_seqs);
-    for (int c = 0; c < C_; ++c) {
-      auto &S = cs_[static_cast<size_t>(c)];
-      S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(n_seqs) * kDim * sizeof(uint16_t));
-      k_unpack_emb(*S.q, S.emb_d, S.streams, n_seqs);
-    }
     if (n_seqs == 1) {
+      stage_tokens_host(tokens, 1);
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(1) * kDim * sizeof(uint16_t));
+        k_unpack_emb(*S.q, S.emb_d, S.streams, 1);
+      }
       const int s0 = slots[0];
       const int p0 = slot_pos_[static_cast<size_t>(s0)];
       run_all_blocks_core(s0, p0, 1, false, false, 0, true, -1, false, nullptr);
@@ -6766,7 +6864,7 @@ public:
         smap.seg_rows[r] = 1;
         if (dflash_) dsegs.push_back(arch::DFlash::Seg{smap.slot[r], smap.pos[r], smap.pos[r] + 1, tokens[r]});
       }
-      run_all_blocks_core(0, 0, n_seqs, false, false, 0, true, -1, false, &smap);
+      run_multi(smap, tokens, false);
       if (dflash_)
         dflash_->pass(dsegs, 1, 0, 0, n_seqs);
       if (has_mtp_ && depth_ > 0) {
@@ -6875,94 +6973,7 @@ public:
       if (need_tape)
         ensure(total_rows <= verify_tape_rows_, "multi-slot verify requires 16-row verify tape");
 
-      bool boundary_any = false;
-      uint8_t sparse_mask = 0;
-      int bucket = 0;
-      TpSegPos8 seg_p0{};
-      for (int k = 0; k < n_seqs; ++k) {
-        const int p0 = smap.pos[smap.seg_row0[k]];
-        const int sr = smap.seg_rows[k];
-        ensure(p0 >= 0 && sr >= 1 && p0 + sr <= ctx_, "multi-slot seg_p0 out of bounds");
-        seg_p0.p[k] = static_cast<int32_t>(p0);
-        if (p0 < kDsaTop && p0 + sr > kDsaTop) boundary_any = true;
-        if (p0 >= kDsaTop) {
-          sparse_mask |= static_cast<uint8_t>(1u << k);
-          bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
-        }
-      }
-      const bool try_graph = multi_graphs_on_ && !boundary_any;
-
-      stage_tokens_host(toks_v.data(), total_rows);
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(total_rows) * kDim * sizeof(uint16_t));
-        if (try_graph) {
-          // Upload live per-segment starting positions BY VALUE on EVERY call (capture & replay) before graph launch.
-          // Zero host stack pointer lifetime hazard (unlike async memcpy from stack array).
-          k_set_seg_pos(*S.q, S.pos_d, seg_p0, n_seqs);
-        }
-      }
-
-      bool replayed = false;
-      if (try_graph) {
-        const uint64_t sig = pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
-        const uint8_t flags = static_cast<uint8_t>((need_tape ? 2u : 0u) | (parity_ & 1u));
-        const MultiGraphKey mkey{sig, sparse_mask, bucket, flags};
-        auto git = multi_graphs_.find(mkey);
-        if (git == multi_graphs_.end()) {
-          namespace sx = sycl::ext::oneapi::experimental;
-          const uint32_t par0 = parity_;
-          std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
-          for (int c = 0; c < C_; ++c)
-            gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
-                            cs_[static_cast<size_t>(c)].q->get_device());
-          bool ok = false;
-          try {
-            for (int c = 0; c < C_; ++c)
-              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
-            run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, bucket, /*run_head=*/true, -1,
-                                need_tape, &smap, sparse_mask);
-            for (int c = 0; c < C_; ++c)
-              gs[static_cast<size_t>(c)].end_recording();
-            GraphEntry ent;
-            ent.par_delta = parity_ - par0;
-            for (int c = 0; c < C_; ++c)
-              ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
-            parity_ = par0;
-            if (multi_graphs_.size() >= 64) {
-              for (int c = 0; c < C_; ++c) cs_[static_cast<size_t>(c)].q->wait();
-              multi_graphs_.clear();
-            }
-            git = multi_graphs_.emplace(mkey, std::move(ent)).first;
-            ok = true;
-          } catch (const std::exception &ex) {
-            for (int c = 0; c < C_; ++c) {
-              try { gs[static_cast<size_t>(c)].end_recording(); } catch (...) {}
-            }
-            parity_ = par0;
-            multi_graphs_on_ = false;
-            std::fprintf(stderr, "nemochonk TP%d: multi-slot verify graph unavailable (%s), running eager\n",
-                         C_, ex.what());
-          }
-          if (ok) {
-            for (int c = 0; c < C_; ++c)
-              cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
-            parity_ += git->second.par_delta;
-            replayed = true;
-          }
-        } else {
-          for (int c = 0; c < C_; ++c)
-            cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
-          parity_ += git->second.par_delta;
-          replayed = true;
-        }
-      }
-      if (!replayed) {
-        for (int c = 0; c < C_; ++c)
-          k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
-                       cs_[static_cast<size_t>(c)].streams, total_rows);
-        run_all_blocks_core(0, 0, total_rows, false, false, 0, true, -1, need_tape, &smap, 0);
-      }
+      run_multi(smap, toks_v.data(), need_tape);
       verify_slots_ = std::move(slots_v);
       verify_seg_row0_ = std::move(row0_v);
       verify_seg_rows_ = std::move(rows_v);

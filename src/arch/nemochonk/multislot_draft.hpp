@@ -5,6 +5,7 @@
 
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -87,15 +88,13 @@ inline std::vector<DFlashBatchChunk> plan_dflash_chunks(const std::vector<int> &
   return chunks;
 }
 
-// Lossless 60-bit signature encoding (n_segs, seg_slot[0..n-1] in 0..7, seg_rows[0..n-1] in 1..16)
-// for multi-slot verify SYCL graph keys.
-inline uint64_t pack_slot_rows_sig(const int *seg_slot, const int *seg_rows, int n_segs) {
-  uint64_t sig = static_cast<uint64_t>(n_segs & 0xF) << 60;
-  for (int k = 0; k < n_segs && k < kMaxSlots; ++k) {
-    const uint64_t entry = (static_cast<uint64_t>(seg_slot[k] & 0x7) << 4) |
-                           static_cast<uint64_t>((seg_rows[k] - 1) & 0xF);
-    sig |= (entry << (k * 7));
-  }
+// The slots and the rows of a step's sequences in order, a byte each: (slot << 4) | (rows - 1), 0xFF past the last.
+using SlotRowsSig = std::array<uint8_t, kMaxSlots>;
+inline SlotRowsSig pack_slot_rows_sig(const int *seg_slot, const int *seg_rows, int n_segs) {
+  static_assert(kMaxSlots <= 16 && kMaxMultiVerifyRows <= 16);
+  SlotRowsSig sig;
+  sig.fill(0xFF);
+  for (int k = 0; k < n_segs; ++k) sig[static_cast<size_t>(k)] = static_cast<uint8_t>(seg_slot[k] << 4 | (seg_rows[k] - 1));
   return sig;
 }
 

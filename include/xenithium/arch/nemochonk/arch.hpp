@@ -21,7 +21,7 @@
 namespace xenithium::arch::nemochonk {
 
 inline constexpr int kBlocks = 40, kGdpBlocks = 32, kDsaBlocks = 8, kMoeBlocks = 28;
-inline constexpr int kMaxSlots = 8;           // sequences (pack_slot_rows_sig names a slot in 3 bits)
+inline constexpr int kMaxSlots = 16;          // sequences, a row each in the largest step
 inline constexpr int kGpuSampleMaxRows = 16;  // rows of a decode step: the sampler, the GDP verify tape
 inline constexpr int64_t kMaxContext = 1048576;
 
