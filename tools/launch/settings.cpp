@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The launcher's settings catalog, env files, validation and model scan.
 #include "settings.hpp"
 

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #pragma once
 // Pure-host tree metadata helpers & exact CPU reference for tree-aware NemoChonk GDP recurrence.
 #include <cmath>

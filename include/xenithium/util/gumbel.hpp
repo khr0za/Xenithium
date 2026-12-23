@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gumbel noise keyed by (key, output position, token id): the shared randomness of coupled speculative sampling.
 // The host sampler draws a sampled request's token as argmax over its kept set of log w + g(key, pos, token)
 // (Gumbel-max: distributed exactly as the kept set's renormalised weights), and the drafter picks its draft for the same
@@ -22,7 +23,8 @@ inline uint64_t mix64(uint64_t z) {  // splitmix64's finaliser
 
 inline float gumbel(uint64_t key, uint64_t pos, int32_t token) {
   const uint64_t h = mix64(key ^ mix64(pos * 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(static_cast<uint32_t>(token))));
-  const float u = (static_cast<float>(static_cast<uint32_t>(h >> 40)) + 0.5f) * (1.0f / 16777216.0f);  // (0, 1), 24 bits
+  // (0, 1), 24 bits. The top code + 0.5 rounds to 2^24, so u would be 1 and the noise infinite: the largest float below 1
+  const float u = std::fmin((static_cast<float>(static_cast<uint32_t>(h >> 40)) + 0.5f) * (1.0f / 16777216.0f), 0x1.fffffep-1f);
   return -std::log(-std::log(u));
 }
 

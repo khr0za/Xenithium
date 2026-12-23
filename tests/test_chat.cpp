@@ -554,6 +554,28 @@ int main(int argc, char **argv) {
           "parser(thinking, bool): untyped arguments");
   }
 
+  // NemoChonk: the reasoning, text with a literal </s>, and a call whose argument names the call marker, at every cut.
+  {
+    const auto nemo = text::open_chat_format("nemochonk");
+    if (check(nemo != nullptr, "open_chat_format(nemochonk)")) {
+      const auto parses = [&](const std::string &out, const std::string &reasoning, const std::string &content, const std::string &args) {
+        for (size_t cut = 1; cut < out.size(); ++cut) {
+          auto p = nemo->parser(false, true);
+          std::vector<text::Delta> d;
+          p->feed(out.substr(0, cut), d);
+          p->feed(out.substr(cut), d);
+          p->finish(d);
+          std::string r, c, a;
+          for (const auto &x : d) (x.kind == text::Delta::reasoning ? r : x.kind == text::Delta::content ? c : x.kind == text::Delta::tool_args ? a : r) += x.kind == text::Delta::tool_start ? "" : x.text;
+          if (r != reasoning || c != content || a != args) return false;
+        }
+        return true;
+      };
+      check(parses("[THINK]r[/THINK]use <s>old</s> and more text", "r", "use <s>old</s> and more text", ""), "nemochonk parser: </s> inside the text");
+      check(parses("[THINK]r[/THINK][TOOL_CALLS]f[ARGS]{\"a\": \"[TOOL_CALLS] }\"}", "r", "", "{\"a\": \"[TOOL_CALLS] }\"}"), "nemochonk parser: a tool call");
+    }
+  }
+
   // Inkling 2: the reply's thinking and text parts, the markers dropped, the same parse at every cut of the stream.
   {
     const auto ink = text::open_chat_format("inkling2");

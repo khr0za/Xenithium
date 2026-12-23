@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #pragma once
 // B-Line v1.4.3 Lane D (#72): Pure-host policy & chunking helpers for shared multi-slot speculative drafting.
 // Zero GPU/SYCL dependencies so both TpModel and host unit tests share the exact same invariants.

@@ -694,7 +694,10 @@ struct Server::Impl final : core::EventSink {
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
-    if (im_start < 0) im_start = tok.token_id("[/INST]");  // Tekken formats: the reply follows it, with no header
+    if (im_start < 0) {  // Tekken formats: the reply follows the user turn's end, or the last tool result's, with no header
+      im_start = tok.token_id("[/INST]");
+      tool_results_end = tok.token_id("[/TOOL_RESULTS]");
+    }
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
@@ -703,6 +706,7 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
+  int32_t tool_results_end = -1;  // Tekken formats: a prompt after a tool call has its mark here
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
@@ -2632,7 +2636,7 @@ struct Server::Impl final : core::EventSink {
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
     if (chat && im_start >= 0)
       for (size_t i = prompt.size(); i-- > 0;)
-        if (prompt[i] == im_start) {
+        if (prompt[i] == im_start || (tool_results_end >= 0 && prompt[i] == tool_results_end)) {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }

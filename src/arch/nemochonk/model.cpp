@@ -6069,12 +6069,12 @@ class ModelImpl final : public Model {
 public:
   ModelImpl(const l0::Loader &loader, Fabric &fab, const ModelOptions &cfg)
       : C_(static_cast<int>(fab.size())),
-        loader_(&loader),
-        fab_(&fab),
         ctx_(cfg.context),
         num_slots_(std::clamp(cfg.slots, 1, kMaxSlots)),
         kv_mode_(cfg.kv),
         graphs_on_(cfg.graphs),
+        loader_(&loader),
+        fab_(&fab),
         slot_pos_(static_cast<size_t>(std::clamp(cfg.slots, 1, kMaxSlots)), 0),
         tree_parents_(static_cast<size_t>(std::clamp(cfg.slots, 1, kMaxSlots))) {
     ensure(C_ == 1 || C_ == 2 || C_ == 4, "TP width must be 1, 2, or 4");

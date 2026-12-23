@@ -64,7 +64,7 @@ class NemoParser final : public OutputParser {
       const auto rest = s.substr(i);
       string_view hit;
       bool partial = false;
-      for (auto tag : {kThink, kEndThink, kCall, kEos}) {
+      for (auto tag : {kThink, kEndThink, kCall}) {
         if (thinking_ && tag == kCall) continue;  // a mention inside reasoning is not a tool call
         if (starts_with(rest, tag)) hit = tag;
         else if (starts_with(tag, rest)) partial = true;
@@ -80,11 +80,6 @@ class NemoParser final : public OutputParser {
       if (hit == kCall) {
         markup_ = true;
         break;
-      }
-      if (hit == kEos) {
-        done_ = true;
-        pending_.clear();
-        return;
       }
       thinking_ = hit == kThink;
     }
@@ -135,6 +130,7 @@ class NemoChat final : public ChatFormat {
   // The prompt ends outside a [THINK] block. The model opens the block itself.
   bool thinking(const Value *) const override { return false; }
   bool segmented() const override { return true; }
+  bool exclude_tools_on_none() const override { return true; }
   std::unique_ptr<OutputParser> parser(bool, bool tools) const override {
     return std::make_unique<NemoParser>(tools, nullptr);
   }
@@ -207,32 +203,30 @@ class NemoChat final : public ChatFormat {
           first_user = false;
         }
         token("[INST]");
-        bool seen = false;
+        // The parts of consecutive user messages. "\n\n" joins two messages where text meets text.
+        struct Part {
+          bool image = false;
+          std::string text;
+        };
+        std::vector<Part> parts;
         for (;; ++i) {
           const auto &um = msgs[i];
-          bool has_any = false;
+          bool opens = true;
           for (size_t p = 0; p < um.parts.size(); ++p) {
             const uint8_t kind = p < um.image.size() ? um.image[p] : 0;
-            if (kind == 1 || kind == 2 || !um.parts[p].empty()) {
-              has_any = true;
-              break;
-            }
-          }
-          if (has_any) {
-            if (seen) data("\n\n");
-            for (size_t p = 0; p < um.parts.size(); ++p) {
-              const uint8_t kind = p < um.image.size() ? um.image[p] : 0;
-              if (kind == 1) {
-                token("[IMG]");
-              } else if (kind == 2) {
-                return fail(err, "NemoChonk has no video input");
-              } else if (!um.parts[p].empty()) {
-                data(um.parts[p]);
-              }
-            }
-            seen = true;
+            if (kind == 2) return fail(err, "NemoChonk has no video input");
+            if (kind == 0 && um.parts[p].empty()) continue;
+            if (kind == 0 && opens && !parts.empty() && !parts.back().image) parts.push_back({false, "\n\n"});
+            parts.push_back({kind == 1, kind == 1 ? std::string() : um.parts[p]});
+            opens = false;
           }
           if (i + 1 == msgs.size() || msgs[i + 1].role != "user") break;
+        }
+        // As mistral_common: text that ends with the turn's only image is rendered after it
+        if (parts.size() > 1 && std::ranges::find_if(parts, &Part::image) == parts.end() - 1) std::ranges::rotate(parts, parts.end() - 1);
+        for (const Part &p : parts) {
+          if (p.image) token("[IMG]");
+          else data(p.text);
         }
         token("[/INST]");
       } else if (m.role == "assistant") {

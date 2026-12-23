@@ -130,7 +130,8 @@ settings::Profile settings_profile(const ModelConfig *cfg) {
   p.arch = "nemochonk";
   using C = settings::Capability;
   p.has = {C::moe_runtime_cards, C::step_graphs, C::drafter_switch, C::block_drafter, C::draft_trees, C::int4_kv};
-  p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = kMaxSlots}};
+  p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = kMaxSlots},
+              {.key = "XEN_THINKING", .without = {"off"}, .why = "NemoChonk always reasons (reasoning_effort low, high or max)"}};
   p.reads = {"XEN_MTP"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kMaxContext;

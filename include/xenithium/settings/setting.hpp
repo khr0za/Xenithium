@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · one server setting as data: its name, flag, type, bounds, the serve::Options field it fills, what a
 // runtime must have to read it, and its description. The catalog (catalog.hpp) holds every entry; the server's flags,
 // the docs tables, the launcher's rows and the JSON schema are generated from it.

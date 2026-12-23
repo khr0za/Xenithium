@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the names the catalog's enums have in the snapshot, the schema and the docs.
 #include "xenithium/settings/finding.hpp"
 #include "xenithium/settings/setting.hpp"
