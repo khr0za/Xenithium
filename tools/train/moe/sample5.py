@@ -8,13 +8,16 @@ harness (measure.py, owned by the ft.py session) without a change to it. The exp
     split   ms of each part of a linear and of a full layer (forward + backward + recompute)
     check   loss and gradients against the transformers scan: FP32 on 1 linear layer, BF16 on 5 layers
 
-Run on card 4 below gpu4.lock, with ZE_AFFINITY_MASK=4 and CARD_BDF=0000:83:00.0:
-    python sample5.py speed --measure <folder of measure.py> --ops <folder of the scan operator>
+The expert routes are fixed (seeded), because the load of the largest expert moves the speed by 10%.
+Only the sensors of the card under test are read. Run on core5 in the card 4 sandbox:
+    CARD_BDF=0000:83:00.0 <...>/ops/layers/card4.sh <venv python> sample5.py speed \\
+        --measure <folder of measure.py> --ops <folder of the scan operator>
 """
 import argparse
 import json
 import os
 import sys
+import time
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,9 +41,35 @@ def setup(a):
     def build_with_scan(args, *rest, **kw):
         out = build(args, *rest, **kw)
         use_scan(measure, args.gdn, a.ops)
+        fix_routes(out[0], args.sigma)
         return out
     measure.build = build_with_scan
     return measure
+
+
+def fix_routes(m, sigma):
+    """The router of measure.py makes its popularity and noise from a seed that changes for each model."""
+    import torch
+    for i, layer in enumerate(m.layers):
+        gen, n = torch.Generator().manual_seed(i), m.config.num_experts
+        layer.mlp.gate.pop = (torch.randn(n, generator=gen) * sigma).to("xpu")
+        u = torch.rand(SEQ, n, generator=gen).clamp(1e-6, 1 - 1e-6)
+        layer.mlp.gate.noise = {SEQ: -torch.log(-torch.log(u)).to("xpu")}
+
+
+def timed(measure, fn, secs, path):
+    """Warm up, then run fn for at least `secs` seconds. Returns ms for each call, watts and MHz."""
+    import torch
+    for _ in range(2):
+        fn()
+    torch.xpu.synchronize()
+    n, t0 = 0, time.time()
+    while n < 2 or time.time() - t0 < secs:
+        fn()
+        torch.xpu.synchronize()
+        n += 1
+    t1 = time.time()
+    return (t1 - t0) / n * 1e3, measure.power(path, t0, t1)
 
 
 def use_scan(measure, name, ops):
@@ -72,12 +101,28 @@ def set_form(measure, form, source={}):
 
 
 def speed(measure, a):
-    for r in range(a.rounds):
-        for form in FORMS:
-            set_form(measure, form)
-            for scan in a.scans:
-                show(round=r, form=form, scan=scan)
-                measure.cmd_layers(args_for(scan, secs=a.secs))
+    path, stop = measure.sampler()
+    import torch
+    for form in FORMS:
+        set_form(measure, form)
+        m, cfg, _ = measure.build(args_for("stack"), 5, True)
+        x = (torch.randn(1, SEQ, cfg.hidden_size, device="xpu", dtype=torch.bfloat16) * 0.02).requires_grad_()
+        gr = torch.randn_like(x) * 1e-3
+
+        def stage():
+            m(inputs_embeds=x, use_cache=False).last_hidden_state.backward(gr)
+        for r in range(a.rounds):  # one model, and the scans take turns: A B, B A, ...
+            for scan in a.scans[::-1 if r % 2 else 1]:
+                use_scan(measure, scan, a.ops)
+                torch.xpu.reset_peak_memory_stats()
+                ms, p = timed(measure, stage, a.secs, path)
+                n = torch.stack([torch.bincount(l.mlp.gate.last.view(-1), minlength=cfg.num_experts) for l in m.layers]).float()
+                show(form=form, scan=scan, round=r, tok_s=round(SEQ / ms * 1e3), ms=round(ms, 1), **p,
+                     vram_gib=round(torch.xpu.max_memory_allocated() / 2**30, 2),
+                     spread_max_over_mean=round((n.max(1).values / n.mean(1)).mean().item(), 2))
+        del m, x, gr
+        torch.xpu.empty_cache()
+    stop.set()
 
 
 def split(measure, a):
@@ -117,10 +162,10 @@ def split(measure, a):
                 y = fn(*ar, **kw)
                 return y[0] if isinstance(y, tuple) else y
             g = torch.randn_like(fwd()) * 1e-3
-            sf, _ = measure.repeat(fwd, a.secs / 2, path)
-            sb, p = measure.repeat(lambda: fwd().backward(g), a.secs, path)
-            ms[k] = (sf + sb) * 1e3
-            show(scan=scan, part=k, ms_fwd=round(sf * 1e3, 2), ms_fwd_bwd=round(sb * 1e3, 2), ms_with_recompute=round(ms[k], 2), **p)
+            sf, _ = timed(measure, fwd, a.secs / 2, path)
+            sb, p = timed(measure, lambda: fwd().backward(g), a.secs, path)
+            ms[k] = sf + sb
+            show(scan=scan, part=k, ms_fwd=round(sf, 2), ms_fwd_bwd=round(sb, 2), ms_with_recompute=round(ms[k], 2), **p)
         for form, (nl, nf) in {"4 linear + 1 full": (4, 1), "3 linear + 2 full": (3, 2)}.items():
             parts = {
                 "experts": 5 * ms["experts"],
