@@ -35,8 +35,20 @@ def _ext():
 def _xmx():
     global _XMX
     if _XMX is None:
-        from build import load_xmx
-        _XMX = load_xmx(verbose=False)
+        # Prefer the prebuilt .so (built by `python build.py --xmx`). torch's
+        # load() recompiles with perturbed flags once XPU is initialized, which
+        # breaks the ESIMD dpas compile; loading the prebuilt .so avoids that.
+        import os
+        so = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "build_xmx", "moe_experts_xmx_ext.so")
+        if os.path.exists(so):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("moe_experts_xmx_ext", so)
+            _XMX = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(_XMX)
+        else:
+            from build import load_xmx
+            _XMX = load_xmx(verbose=False)
     return _XMX
 
 

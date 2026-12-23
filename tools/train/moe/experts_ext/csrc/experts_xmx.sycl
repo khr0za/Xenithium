@@ -70,7 +70,7 @@ static void xmx_forward(sycl::queue &q, const bf16 *x, const bf16 *gate_up_p,
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(maxB)),
                           sycl::range<1>(1)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-          esimd::slm_init<96 * 1024>();  // >= BLK*(I2+I)*2 = 24 KB
+          esimd::slm_init<24576>();  // BLK*(I2+I)*2 = 8*(1024+512)*2; tight for occupancy
           const int b = static_cast<int>(it.get_group(0));
           const int e = block_expert[b];
           if (e < 0) return;

@@ -41,6 +41,10 @@ def load_xmx(verbose=True):
     """Build the ESIMD XMX (DPAS) experts extension. ESIMD builds under the same
     JIT recipe; the matrix engine is enabled by the SYCL_ESIMD_KERNEL attribute
     and <sycl/ext/intel/esimd.hpp>, no AOT flags needed."""
+    # AOT for bmg only. Unset, torch targets a 7-arch list (pvc,bmg,arl-h,...):
+    # a non-bmg sibling crashes the ESIMD gen compiler (ocloc), and the spir64
+    # fallback embeds "-device <7-list>" which the runtime rejects at JIT.
+    os.environ["TORCH_XPU_ARCH_LIST"] = "bmg"
     import torch  # noqa: F401
     from torch.utils.cpp_extension import load
     os.makedirs(_XMX_BUILD, exist_ok=True)
@@ -50,11 +54,7 @@ def load_xmx(verbose=True):
         sources=[os.path.join(HERE, "csrc", "experts_xmx.sycl")],
         with_sycl=True,
         extra_cflags=["-O3", "-std=c++20"],
-        # JIT (spir64): compile the ESIMD device code to SPIR-V and let the
-        # runtime lower it for bmg at load. The AOT gen compiler (ocloc) crashes
-        # on this ESIMD kernel under the default multi-target + auto-large-GRF.
-        extra_sycl_cflags=["-std=c++20", "-fsycl-range-rounding=disable",
-                           "-fsycl-targets=spir64"],
+        extra_sycl_cflags=["-std=c++20", "-fsycl-range-rounding=disable"],
         build_directory=_XMX_BUILD,
         verbose=verbose,
     )
