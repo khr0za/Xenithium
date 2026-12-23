@@ -11,6 +11,7 @@
 #include "xenithium/arch/deepseek41/dspark.hpp"
 #include "xenithium/arch/deepseek41/prefix_cache.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/arch/common/side_copy.hpp"
 #include "csa_kv_tier_rt.hpp"
 
 #include <algorithm>
@@ -31,11 +32,17 @@ struct Model::PrefixCache {
     bool used = false;
     int64_t pos = 0;
     std::vector<int32_t> seq;
-    std::vector<uint8_t> state;  // win rings + ratio-2 open blocks (single copy per stage)
+    std::shared_ptr<std::vector<uint8_t>> state;  // win rings + ratio-2 open blocks (single copy per stage); the KV store's threads can hold it
     int enc_id = -1;             // PP2 Stage 0 linked snapshot id
     // Lower-only: valid are every layer's compressed KV and the windows of the layers below the last KV source (20).
     // The windows of layers 20..39 are NOT populated, so only a prompt of pos + upper_span() tokens continues here.
     bool lower = false;
+
+    // The buffer for a new state: another one while the KV store still copies the last one.
+    std::vector<uint8_t> &fresh_state() {
+      if (!state || state.use_count() > 1) state = std::make_shared<std::vector<uint8_t>>();
+      return *state;
+    }
   };
 
   struct StageRam {
@@ -66,6 +73,16 @@ struct Model::PrefixCache {
   RamPrefixArchive<RamPayload> ram;
   std::shared_ptr<CsaKvTierRuntime> tier;
   std::vector<CsaTierPlan> tier_plans;
+  std::unique_ptr<SideCopy> side;  // the KV store's copies (store_ready)
+
+  // A record that is not in use, or -1.
+  int snap_slot() {
+    for (size_t i = 0; i < snaps.size(); ++i)
+      if (!snaps[i].used) return static_cast<int>(i);
+    if (static_cast<int>(snaps.size()) >= snap_cap) return -1;
+    snaps.emplace_back();
+    return static_cast<int>(snaps.size()) - 1;
+  }
 
   PrefixCache(Fabric &f, int cards) : fab(f), nc(cards), pages_r2(static_cast<size_t>(cards), nullptr),
                                       pages_r1(static_cast<size_t>(cards), nullptr) {}
@@ -542,14 +559,8 @@ int Model::snap_save(int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 prefix: invalid slot");
   // of the skipped calls only the prompt's last one leaves a (lower-only) snapshot
   if (prompt_skipped_[slot] && prompt_end_[slot] - pos_[slot] > group_rows_) return -2;
-  int id = -1;
-  for (size_t i = 0; i < prefix_->snaps.size() && id < 0; ++i)
-    if (!prefix_->snaps[i].used) id = static_cast<int>(i);
-  if (id < 0) {
-    if (static_cast<int>(prefix_->snaps.size()) >= prefix_->snap_cap) return -1;
-    prefix_->snaps.emplace_back();
-    id = static_cast<int>(prefix_->snaps.size()) - 1;
-  }
+  const int id = prefix_->snap_slot();
+  if (id < 0) return -1;
   int enc_id = -1;
   if (pp_) {
     enc_id = pp_->encoder.snap_save(slot);
@@ -565,7 +576,7 @@ int Model::snap_save(int slot) {
   } else {
     rec.seq.clear();
   }
-  prefix_copy_stage_state(slot, rec.state, true);
+  prefix_copy_stage_state(slot, rec.fresh_state(), true);
   rec.used = true;
   return id;
 }
@@ -591,7 +602,7 @@ void Model::snap_restore(int slot, int id) {
     pp_->prefix.clear();
     enc_fut = std::async(std::launch::async, [this, slot, enc_id = rec.enc_id] { pp_->encoder.snap_restore(slot, enc_id); });
   }
-  PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, slot, rec.state.data(), rec.state.size());
+  PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, slot, rec.state->data(), rec.state->size());
   if (enc_fut.valid()) enc_fut.get();
   pos_[slot] = rec.pos;
   prompt_end_[slot] = 0;
@@ -654,7 +665,7 @@ void Model::snap_fork(int dst, int src, int id) {
       }
     }
   }
-  PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, dst, rec.state.data(), rec.state.size());
+  PrefixCache::restore_stage_state(fab_, cards_, cfg_, kv_fmt_, nc_, prefix_->state_bytes, dst, rec.state->data(), rec.state->size());
   if (enc_fut.valid()) enc_fut.get();
   pos_[dst] = rec.pos;
   prompt_end_[dst] = 0;
@@ -716,10 +727,10 @@ bool Model::ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> toke
       }
     }
     if (!match) return false;
-    pay.local.state = match->state;
+    pay.local.state = *match->state;
     pay.lower = match->lower;
     if (pp_ && pp_->encoder.prefix_)
-      pay.enc.state = pp_->encoder.prefix_->snaps[static_cast<size_t>(match->enc_id)].state;
+      pay.enc.state = *pp_->encoder.prefix_->snaps[static_cast<size_t>(match->enc_id)].state;
   }
   // Overlap Stage 0 (Socket 0) and Stage 1 (Socket 1) D2H copies concurrently on PP2.
   std::future<void> enc_fut;
@@ -779,6 +790,152 @@ void Model::ram_prefix_restore(int dst, int entry_id) {
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(dst);
+}
+
+// ---- the KV store (core::StepModel::store_*) ----
+// Every card of a stage holds the same bytes, so a file has one part per stage: read from the stage's first card,
+// written to all of them. Stage 0 here is this model (the last stage), 1 is the encoder of PP2.
+
+namespace {
+struct StoreMeta {
+  int64_t pos, lower, enc_lower;
+};
+}  // namespace
+
+Model &Model::store_stage(int stage) { return stage == 0 ? *this : pp_->encoder; }
+
+int Model::store_stages() const { return pp_ ? 2 : 1; }
+
+bool Model::store_ready() {
+  for (int i = 0; i < store_stages(); ++i) {
+    Model &m = store_stage(i);
+    if (!m.prefix_ || !m.prefix_->pool.shared()) return false;
+    if (m.prefix_->tier && m.prefix_->tier->enabled()) return false;  // its pages move between VRAM and RAM while a copy runs
+    if (!m.prefix_->side) m.prefix_->side = std::make_unique<SideCopy>(m.fab_);
+  }
+  return true;
+}
+
+std::vector<Model::StoreBuf> Model::store_bufs(int card) const {
+  std::vector<StoreBuf> v;
+  for (int l : cfg_.kv_sources) {
+    if (!cfg_.needs_kv_cache(l)) continue;
+    const k::CsaKv &kv = cards_[static_cast<size_t>(card)]->kv[static_cast<size_t>(l)];
+    const int ratio = cfg_.ratios[static_cast<size_t>(l)] > 1 ? 2 : 1;
+    if (kv_fmt_ == k::CsaKvFmt::bf16) {
+      v.push_back({kv.lat, k::csa_page_lat_bytes(kv_fmt_), ratio});
+    } else {
+      v.push_back({kv.lat_q, k::csa_page_lat_bytes(kv_fmt_), ratio});
+      v.push_back({kv.lat_s, k::csa_page_scale_elems(kv_fmt_) * 2, ratio});
+    }
+    v.push_back({kv.ik, k::csa_page_ik_elems() * 2, ratio});
+  }
+  return v;
+}
+
+std::string Model::store_layout() {
+  std::string s = "deepseek41 stages " + std::to_string(store_stages());
+  for (int i = 0; i < store_stages(); ++i) {
+    const Model &m = store_stage(i);
+    s += "\nstage layers " + std::to_string(m.cfg_.first_layer) + ".." + std::to_string(m.cfg_.layer_end()) + " cards " + std::to_string(m.nc_) +
+         " ring rows " + std::to_string(m.cards_[0]->win[static_cast<size_t>(m.cfg_.first_layer)].ring_rows) + " pages";
+    for (const StoreBuf &b : m.store_bufs(0)) s += " " + std::to_string(b.page_bytes) + "/" + std::to_string(b.ratio);
+  }
+  return s;
+}
+
+size_t Model::store_page_bytes(int stage) {
+  size_t n = 0;
+  for (const StoreBuf &b : store_stage(stage).store_bufs(0)) n += b.page_bytes / static_cast<size_t>(b.ratio);
+  return n;
+}
+
+size_t Model::store_state_bytes(int stage) { return store_stage(stage).prefix_->state_bytes; }
+
+// The runs of the stage's first card, then the same runs of its other cards. A ratio-2 page holds 128 tokens, so page0
+// and n are even (snapshots lie at multiples of kPrefixAlign).
+std::vector<model::KvRun> Model::store_runs(int stage, int slot, int page0, int n) {
+  if (page0 % 2 || n % 2) throw std::logic_error("deepseek41 prefix: the KV store asks for half a page");
+  Model &m = store_stage(stage);
+  std::vector<model::KvRun> v;
+  for (int c = 0; c < m.nc_; ++c)
+    for (const StoreBuf &b : m.store_bufs(c))
+      model::add_page_runs(v, b.base, b.page_bytes, b.ratio > 1 ? m.prefix_->pool.r2() : m.prefix_->pool.r1(), slot, page0 / b.ratio, n / b.ratio);
+  return v;
+}
+
+std::function<void()> Model::store_fence() {
+  std::vector<std::function<void()>> waits;
+  for (int i = 0; i < store_stages(); ++i) waits.push_back(store_stage(i).prefix_->side->fence());
+  return [waits = std::move(waits)] {
+    for (const auto &w : waits) w();
+  };
+}
+
+void Model::store_read(int stage, const std::vector<model::KvRun> &from, char *to) {
+  Model &m = store_stage(stage);
+  m.prefix_->side->read(0, {from.begin(), from.begin() + static_cast<std::ptrdiff_t>(from.size() / static_cast<size_t>(m.nc_))}, to);
+}
+
+void Model::store_write(int stage, const std::vector<model::KvRun> &to, const char *from) {
+  Model &m = store_stage(stage);
+  const auto per_card = static_cast<std::ptrdiff_t>(to.size() / static_cast<size_t>(m.nc_));
+  for (int c = 0; c < m.nc_; ++c) m.prefix_->side->write(c, {to.begin() + c * per_card, to.begin() + (c + 1) * per_card}, from);
+}
+
+size_t Model::snap_meta_bytes() { return sizeof(StoreMeta); }
+
+model::SnapBytes Model::snap_bytes_of(int id) {
+  const PrefixCache::SnapRec &r = prefix_->snaps.at(static_cast<size_t>(id));
+  auto hold = std::make_shared<std::vector<std::shared_ptr<std::vector<uint8_t>>>>(1, r.state);
+  StoreMeta m{r.pos, r.lower, 0};
+  if (pp_) {
+    const PrefixCache::SnapRec &e = pp_->encoder.prefix_->snaps.at(static_cast<size_t>(r.enc_id));
+    hold->push_back(e.state);
+    m.enc_lower = e.lower;
+  }
+  model::SnapBytes b{.id = id, .meta = {reinterpret_cast<const char *>(&m), sizeof m}, .host = {}, .wait = [] {}, .hold = hold};
+  for (const auto &s : *hold) b.host.push_back(reinterpret_cast<char *>(s->data()));
+  return b;
+}
+
+model::SnapBytes Model::snap_new() {
+  const int id = prefix_->snap_slot(), enc_id = pp_ ? pp_->encoder.prefix_->snap_slot() : -1;
+  if (id < 0 || (pp_ && enc_id < 0)) return {};
+  auto take = [](PrefixCache &p, int i) {
+    PrefixCache::SnapRec &r = p.snaps[static_cast<size_t>(i)];
+    r.fresh_state().resize(p.state_bytes);
+    r.used = true;
+    r.pos = -1;
+    r.seq.clear();  // note_restored: the store keeps no tokens
+    return &r;
+  };
+  take(*prefix_, id)->enc_id = enc_id;
+  if (pp_) take(*pp_->encoder.prefix_, enc_id);
+  return snap_bytes_of(id);
+}
+
+void Model::snap_set_meta(int id, const std::string &meta) {
+  StoreMeta m;
+  if (meta.size() != sizeof m) throw std::logic_error("deepseek41 prefix: a stored snapshot of another layout");
+  std::memcpy(&m, meta.data(), sizeof m);
+  PrefixCache::SnapRec &r = prefix_->snaps.at(static_cast<size_t>(id));
+  r.pos = m.pos;
+  r.lower = m.lower != 0;
+  if (!pp_) return;
+  PrefixCache::SnapRec &e = pp_->encoder.prefix_->snaps.at(static_cast<size_t>(r.enc_id));
+  e.pos = m.pos;
+  e.lower = m.enc_lower != 0;
+}
+
+void Model::note_restored(int slot, const int32_t *tokens, int64_t n) {
+  Model &m = pp_ ? pp_->encoder : *this;  // the stage that reads the sequence's tokens
+  if (!m.prefix_) return;
+  for (PrefixCache::SnapRec &r : m.prefix_->snaps) {
+    if (!r.used || r.pos != n || !r.seq.empty()) continue;
+    r.seq.assign(tokens, tokens + n);
+    m.seq_[slot] = r.seq;
+  }
 }
 
 }  // namespace xenithium::arch::deepseek41

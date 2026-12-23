@@ -40,6 +40,7 @@
 #include "xenithium/kernels/attention/csa.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::kernels {
@@ -318,6 +319,21 @@ class Model {
   bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens);
   int ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &pos) const;
   void ram_prefix_restore(int dst, int entry_id);
+  // The KV store (core::StepModel::store_*; docs/kv-store.md). stage: 0 .. store_stages() - 1.
+  bool store_ready();  // the prefix cache is on and no KV page has a tier in RAM
+  int store_stages() const;
+  std::string store_layout();
+  size_t store_page_bytes(int stage);  // of 64 tokens
+  size_t store_state_bytes(int stage);
+  std::vector<model::KvRun> store_runs(int stage, int slot, int page0, int n);
+  std::function<void()> store_fence();
+  void store_read(int stage, const std::vector<model::KvRun> &from, char *to);
+  void store_write(int stage, const std::vector<model::KvRun> &to, const char *from);
+  static size_t snap_meta_bytes();
+  model::SnapBytes snap_bytes_of(int id);
+  model::SnapBytes snap_new();
+  void snap_set_meta(int id, const std::string &meta);
+  void note_restored(int slot, const int32_t *tokens, int64_t n);  // the tokens of a prefix that came from the store
 
  private:
   Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder);
@@ -440,6 +456,13 @@ class Model {
   const int32_t *prefix_page_row(int layer, int slot) const;  // the slot's row of the host page table. nullptr = fixed layout
   void prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save);
   void prefix_copy_stage_kv_ram(int slot, int64_t pos, std::vector<uint8_t> &buf, bool save);
+  struct StoreBuf {  // one paged buffer of a card
+    void *base;
+    size_t page_bytes;
+    int ratio;  // tokens per compressed row
+  };
+  std::vector<StoreBuf> store_bufs(int card) const;
+  Model &store_stage(int stage);
   std::shared_ptr<PrefixCache> prefix_;
   std::shared_ptr<CsaKvTierRuntime> kv_tier_;
 };

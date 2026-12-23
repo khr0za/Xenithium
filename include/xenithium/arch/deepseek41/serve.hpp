@@ -639,6 +639,45 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   void note_restored(int slot, const int32_t *tokens, int64_t n) override {
     check_slot(slot);
     spark_.prompt(slot, tokens, static_cast<int>(n));
+    if constexpr (kStore) m_.note_restored(slot, tokens, n);
+  }
+  // The KV store (core/kv_store.hpp). Its cards are the pipeline's stages.
+  std::optional<StoreShape> store_shape() const override {
+    if constexpr (kStore) {
+      if (!m_.store_ready()) return std::nullopt;
+      StoreShape s{.layout = m_.store_layout(), .page_bytes = {}, .state_bytes = {}, .meta_bytes = m_.snap_meta_bytes()};
+      for (int i = 0; i < m_.store_stages(); ++i) {
+        s.page_bytes.push_back(m_.store_page_bytes(i));
+        s.state_bytes.push_back(m_.store_state_bytes(i));
+      }
+      return s;
+    }
+    return std::nullopt;
+  }
+  std::vector<StoreRun> store_runs(int stage, int slot, int page0, int n) const override {
+    if constexpr (kStore) return m_.store_runs(stage, slot, page0, n);
+    return StepModel::store_runs(stage, slot, page0, n);
+  }
+  std::function<void()> store_fence(int slot) override {
+    if constexpr (kStore) return m_.store_fence();
+    return StepModel::store_fence(slot);
+  }
+  void store_read(int stage, const std::vector<StoreRun> &from, char *to) override {
+    if constexpr (kStore) m_.store_read(stage, from, to);
+  }
+  void store_write(int stage, const std::vector<StoreRun> &to, const char *from) override {
+    if constexpr (kStore) m_.store_write(stage, to, from);
+  }
+  StoreState store_state(int id) override {
+    if constexpr (kStore) return m_.snap_bytes_of(id);
+    return {};
+  }
+  StoreState store_state_new() override {
+    if constexpr (kStore) return m_.snap_new();
+    return {};
+  }
+  void store_state_meta(int id, const std::string &meta) override {
+    if constexpr (kStore) m_.snap_set_meta(id, meta);
   }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
     (void)next;
@@ -760,6 +799,7 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   };
   static constexpr bool kKvPool = requires(M &m) { m.kv_pool_tokens(); m.kv_reserve(0, 0); m.kv_release(0); };
   static constexpr bool kSnap = requires(M &m) { m.snap_capacity(); m.snap_save(0); m.snap_restore(0, 0); m.snap_fork(0, 0, 0); m.snap_free(0); };
+  static constexpr bool kStore = requires(M &m) { m.store_ready(); };
   static constexpr bool kRamPrefix = requires(M &m, std::span<const int32_t> t, int64_t &p) {
     m.ram_prefix_capacity();
     m.ram_prefix_save(0, 0, t);

@@ -174,6 +174,14 @@ class BareLookupDisabledStepModel final : public core::StepModel {
     return inner_->ram_prefix_find(tokens, min_tokens, pos);
   }
   void ram_prefix_restore(int dst, int entry_id) override { inner_->ram_prefix_restore(dst, entry_id); }
+  std::optional<StoreShape> store_shape() const override { return inner_->store_shape(); }
+  std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const override { return inner_->store_runs(card, slot, page0, n); }
+  std::function<void()> store_fence(int slot) override { return inner_->store_fence(slot); }
+  void store_read(int card, const std::vector<StoreRun> &from, char *to) override { inner_->store_read(card, from, to); }
+  void store_write(int card, const std::vector<StoreRun> &to, const char *from) override { inner_->store_write(card, to, from); }
+  StoreState store_state(int id) override { return inner_->store_state(id); }
+  StoreState store_state_new() override { return inner_->store_state_new(); }
+  void store_state_meta(int id, const std::string &meta) override { inner_->store_state_meta(id, meta); }
 
  private:
   std::unique_ptr<core::StepModel> inner_;

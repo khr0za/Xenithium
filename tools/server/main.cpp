@@ -212,6 +212,7 @@ std::string content_id(const std::string &path, const std::optional<std::string>
     }
   if (files.empty()) return path;
   if (weights && !tensors.empty()) files = std::move(tensors);
+  if (const fs::path x = fs::path(path) / "native/XIQ.json"; fs::is_regular_file(x, ec)) files.push_back(x);  // the experts of a GGUF pack
   std::sort(files.begin(), files.end());
   std::string text = weights.value_or("") + "\n";
   for (const fs::path &f : files)

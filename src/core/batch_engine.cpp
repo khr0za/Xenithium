@@ -2765,7 +2765,7 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
 
 void BatchEngine::pc_evict(int slot, bool archive) {
   SlotCache &c = pc_[static_cast<size_t>(slot)];
-  if (archive && m_.ram_prefix_capacity() > 0 && !c.hist.empty()) {
+  if (archive && !store_ && m_.ram_prefix_capacity() > 0 && !c.hist.empty()) {  // (the store has its copy already)
     const int64_t al = std::max(1, m_.snap_align());
     // Archive the newest marked boundary (shared system prompt / turn prefix) as well as the deepest
     // aligned snapshot so both sibling prompts and exact next-turn continuations hit host-RAM cache.
