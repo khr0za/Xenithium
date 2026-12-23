@@ -32,8 +32,8 @@ change it.
   and the height of the picture."
 - One argument `coordinate`, an array `[x, y]`, is the form that the Qwen models write by themselves. With two arguments
   `x` and `y`, Qwen4 wrote both numbers into `x` in 15 of 80 answers.
-- Keep the system text short, and let it fit the task. On 98 marked targets Qwen4 hit 94 with one sentence of system text, and
-  87 with 8,000 characters of rules for an agent. A system text that asks for another task than the user cost 10 more.
+- Keep the system text short, and let it fit the task. On 98 marked targets Qwen4 hit 97 with 800 characters of system
+  text, and 87 with 8,000 characters of rules for an agent. A system text that asks for another task than the user cost 10 more.
 - Let the tool ask for the control's name before the coordinate (`name` required, and first in the schema). Name the corners in
   the rule: "[0, 0] is the top left corner of the picture, [1000, 1000] the bottom right corner". Together: 6 more hits of 98.
 - A larger picture or a better JPEG quality (75 or 92) gave no clear gain. The standard error of these counts is about 4.
