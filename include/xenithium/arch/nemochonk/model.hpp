@@ -138,7 +138,7 @@ class Model {
   sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   void ensure_index_scores();
   std::pair<sycl::event, sycl::event> run_experts(int c, int rows, const uint8_t *const *w1_data, const uint8_t *const *w1_scale,
-                                                  const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
+                                                  const uint8_t *const *w2_data, const uint8_t *const *w2_scale, float *out);
   // out = the cards' sum of part, on every card; the members name each card's buffers.
   sycl::event all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
   struct SplitSum;  // one sum over the cards of a prompt's rows: every card's queues, partial, result and lane
@@ -147,7 +147,7 @@ class Model {
   sycl::event sum_experts(int c, int rows, const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
   void route_experts(int c, int rows, const LayerWeights &lw);
   void write_mixer_read_ffn(int c, int rows, const LayerWeights &lw);
-  void shared_expert(int c, int rows, const LayerWeights &lw);
+  void shared_expert(int c, int rows, const LayerWeights &lw, float *out);
   void run_moe_beside_sums(int rows, size_t block);
   void link_cards(int max_rows);
   void mtp_fuse(int rows, const int32_t *const tok_in[kMaxCards], const bf16 *const h_in[kMaxCards]);

@@ -32,6 +32,7 @@ namespace xenithium::arch::nemochonk {
 namespace k = kernels;
 using Clock = std::chrono::steady_clock;
 constexpr size_t kKvStage = size_t{4} << 20;
+constexpr int kFusedSumRows = 8;  // the rows that go by the mailbox sum (all_reduce)
 constexpr int kDecodeMoeRows = 8;  // more rows run the experts grouped (prefill_kernels.hpp)
 constexpr int kIdxRows = 128;  // maximum query rows per index selection
 constexpr int kIdxScoreBatch = 16;  // the scores of 16 rows at the full context: 64 MiB at 1M, within L2 at 128K
@@ -270,6 +271,9 @@ struct Model::CardMem {
   float *part_latent = nullptr;    // [max_rows, latent]
   bf16 *z_in = nullptr;            // [max_rows, latent]
   bf16 *z_out = nullptr;           // [max_rows, latent]
+  // One sum over the cards for the shared and the routed experts of a decode step: [rows][hidden], then [rows][latent].
+  float *part_ffn = nullptr;       // [kFusedSumRows, hidden + latent]
+  bf16 *out_ffn = nullptr;
   bf16 *z_norm = nullptr;          // [max_rows, latent]
   float *qkv_f32 = nullptr;        // [max_rows, 8448] (covers both GDP qkv 8448 and DSA q 2048, dense_w1 6144)
   bf16 *qkv_bf16 = nullptr;        // [max_rows, 8448] (covers GDP conv+silu, dense_w1 act 6144, shared_w1 act 2048)
@@ -1321,6 +1325,8 @@ void Model::alloc_state_and_scratch() {
     cm.part_latent = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.latent_dim * sizeof(float)));
     cm.z_in = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.latent_dim * sizeof(bf16)));
     cm.z_out = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.latent_dim * sizeof(bf16)));
+    cm.part_ffn = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(kFusedSumRows) * (H + cfg_.latent_dim) * sizeof(float)));
+    cm.out_ffn = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kFusedSumRows) * (H + cfg_.latent_dim) * sizeof(bf16)));
     cm.z_norm = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * cfg_.latent_dim * sizeof(bf16)));
     const int qkv_gate_ch_l = qkv_ch_l + local_gdp_heads * cfg_.gdp_v_dim;
     cm.qkv_f32 = static_cast<float *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * qkv_gate_ch_l * sizeof(float)));
@@ -1379,10 +1385,10 @@ void Model::alloc_state_and_scratch() {
     q.memset(cm.pick_err, 0, sizeof(uint32_t));
 
     // All-reduce mailboxes
-    const size_t w_words = k::pair_wire_words(H, nc_);
+    const size_t w_words = k::pair_wire_words(H + cfg_.latent_dim, nc_);
     cm.wire_inbox = static_cast<uint32_t *>(cm.alloc_mail(fab_, c, w_words * sizeof(uint32_t)));
     cm.wire_err = static_cast<uint32_t *>(cm.alloc(fab_, c, sizeof(uint32_t)));
-    k::pair_wire_init(q, H, cm.wire_inbox, nc_);
+    k::pair_wire_init(q, H + cfg_.latent_dim, cm.wire_inbox, nc_);
     q.memset(cm.wire_err, 0, sizeof(uint32_t));
 
     const size_t rw_words = k::pair_rows_wire_words(max_rows, H, nc_);
@@ -1688,16 +1694,17 @@ void Model::ensure_index_scores() {
     card_[c]->idx_scores = static_cast<float *>(card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
 }
 
-// The routed experts of card c's rows (cm.z_in, topk_ids, topk_weights) into cm.part_latent: W1's event, the last one's.
+// The routed experts of card c's rows (cm.z_in, topk_ids, topk_weights) into out (more than kDecodeMoeRows rows:
+// cm.part_latent): W1's event, the last one's.
 std::pair<sycl::event, sycl::event> Model::run_experts(int c, int rows, const uint8_t *const *w1_data, const uint8_t *const *w1_scale,
-                                                       const uint8_t *const *w2_data, const uint8_t *const *w2_scale) {
+                                                       const uint8_t *const *w2_data, const uint8_t *const *w2_scale, float *out) {
   auto &q = fab_.compute(static_cast<size_t>(c));
   auto &cm = *card_[c];
   const int inter = cfg_.moe_inter / nc_, latent = cfg_.latent_dim, topk = cfg_.topk, experts = cfg_.num_experts;
   const float clamp_scale = static_cast<float>(cfg_.clamp_scale);
   if (rows <= kDecodeMoeRows) {
     const auto e1 = moe_mxfp4_w1_act(q, rows, topk, inter, latent, clamp_scale, cm.z_in, cm.topk_ids, w1_data, w1_scale, cm.moe_h);
-    return {e1, moe_mxfp4_w2_accum(q, rows, topk, inter, latent, cm.moe_h, cm.topk_ids, cm.topk_weights, w2_data, w2_scale, cm.part_latent)};
+    return {e1, moe_mxfp4_w2_accum(q, rows, topk, inter, latent, cm.moe_h, cm.topk_ids, cm.topk_weights, w2_data, w2_scale, out)};
   }
   pack_experts(c, rows);
   const auto e1 = moe_w1_rows(q, moe_max_blocks(rows, topk, experts), inter, latent, clamp_scale, w1_data, w1_scale, cm.moe_tiles);
@@ -1740,12 +1747,12 @@ void Model::write_mixer_read_ffn(int c, int rows, const LayerWeights &lw) {
   if (c == 0) prof_rec(kProfWideWrite, e1), prof_rec(kProfWideRead, e2);
 }
 
-void Model::shared_expert(int c, int rows, const LayerWeights &lw) {
+void Model::shared_expert(int c, int rows, const LayerWeights &lw, float *out) {
   auto &q = fab_.compute(static_cast<size_t>(c));
   auto &cm = *card_[c];
   const auto e1 = gemm_card_ev(c, rows, cm.x_ffn, lw.shared_w1, cm.qkv_f32);
   const auto e2 = clamped_relu2_f32_to_bf16(q, static_cast<size_t>(rows) * (cfg_.shared_inter / nc_), cm.qkv_f32, cm.qkv_bf16, static_cast<float>(cfg_.clamp_scale));
-  const auto e3 = gemm_card_ev(c, rows, cm.qkv_bf16, lw.shared_w2, cm.part_hidden);
+  const auto e3 = gemm_card_ev(c, rows, cm.qkv_bf16, lw.shared_w2, out);
   if (c == 0) prof_rec(kProfSharedFfn, e1), prof_rec(kProfSharedFfn, e2), prof_rec(kProfSharedFfn, e3);
 }
 
@@ -1779,7 +1786,7 @@ void Model::run_moe_beside_sums(int rows, size_t block) {
     if (c == 0) prof_rec(kProfMoeW1, ev);
     wait(mixer, c);
     write_mixer_read_ffn(c, rows, lw);
-    shared_expert(c, rows, lw);
+    shared_expert(c, rows, lw, cm.part_hidden);
   }
   const SplitSum shared = split_sum(rows, H, &CardMem::part_hidden, &CardMem::y_sh);
   send(shared);
@@ -2048,6 +2055,8 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
     }
 
     const bool beside = is_prefill && bs.has_ffn && bs.is_moe && rows >= k::kPairSplitSendMinRows;
+    const bool fused = rows <= kFusedSumRows;  // the shared and the routed experts by one sum (part_ffn)
+    const size_t ffn_rows = static_cast<size_t>(rows) * H;
     if (beside) {
       run_moe_beside_sums(rows, bi);
     } else {
@@ -2089,23 +2098,25 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
     } else {
       if (!beside) {
         // Shared expert (on x_ffn), then the routed experts (on x_shortcut saved BEFORE mixer write!)
-        for (int c = 0; c < nc_; ++c) shared_expert(c, rows, card_[c]->blocks[bi]);
-        prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
+        for (int c = 0; c < nc_; ++c) shared_expert(c, rows, card_[c]->blocks[bi], fused ? card_[c]->part_ffn : card_[c]->part_hidden);
+        if (!fused) prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
         for (int c = 0; c < nc_; ++c) {
           const auto &lw = card_[c]->blocks[bi];
           route_experts(c, rows, lw);
-          const auto [e1, e2] = run_experts(c, rows, lw.exp_w1_data_ptrs, lw.exp_w1_scale_ptrs, lw.exp_w2_data_ptrs, lw.exp_w2_scale_ptrs);
+          const auto [e1, e2] = run_experts(c, rows, lw.exp_w1_data_ptrs, lw.exp_w1_scale_ptrs, lw.exp_w2_data_ptrs, lw.exp_w2_scale_ptrs,
+                                           fused ? card_[c]->part_ffn + ffn_rows : card_[c]->part_latent);
           if (c == 0) prof_rec(kProfMoeW1, e1), prof_rec(kProfMoeW2, e2);
         }
       }
-      prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, &CardMem::part_latent, &CardMem::z_out));
+      prof_rec(kProfAllReduce, fused ? all_reduce(rows, H + cfg_.latent_dim, &CardMem::part_ffn, &CardMem::out_ffn)
+                                     : all_reduce(rows, cfg_.latent_dim, &CardMem::part_latent, &CardMem::z_out));
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         auto &cm = *card_[c];
         const auto &lw = cm.blocks[bi];
-        auto e1 = rmsnorm_bf16(q, rows, cfg_.latent_dim, cm.z_out, lw.routed_norm, eps, cm.z_norm);
+        auto e1 = rmsnorm_bf16(q, rows, cfg_.latent_dim, fused ? cm.out_ffn + ffn_rows : cm.z_out, lw.routed_norm, eps, cm.z_norm);
         auto e2 = gemm_card_ev(c, rows, cm.z_norm, lw.routed_up, cm.part_hidden);
-        auto e4 = wide_write(q, rows, H, S, cm.R, cm.y_sh, cm.part_hidden, lw.ffn_write, lw.ffn_ret, max_forget);
+        auto e4 = wide_write(q, rows, H, S, cm.R, fused ? cm.out_ffn : cm.y_sh, cm.part_hidden, lw.ffn_write, lw.ffn_ret, max_forget);
         if (c == 0) {
           prof_rec(kProfMoeUp, e1);
           prof_rec(kProfMoeUp, e2);
@@ -2312,6 +2323,8 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
   prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_attn));
 
   // 3. Residual add + Shared FFN + Shortcut Routed MoE
+  const bool fused = rows <= kFusedSumRows;  // one sum for both (part_ffn)
+  const size_t ffn_rows = static_cast<size_t>(rows) * H;
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
@@ -2320,9 +2333,9 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     rmsnorm_bf16(q, rows, H, cm.mtp_x, mw.ffn_norm, eps, cm.x_ffn);
     gemm_card(c, rows, cm.x_ffn, mw.shared_w1, cm.qkv_f32);
     clamped_relu2_f32_to_bf16(q, static_cast<size_t>(rows) * shared_inter_l, cm.qkv_f32, cm.qkv_bf16, clamp_scale);
-    gemm_card(c, rows, cm.qkv_bf16, mw.shared_w2, cm.part_hidden);
+    gemm_card(c, rows, cm.qkv_bf16, mw.shared_w2, fused ? cm.part_ffn : cm.part_hidden);
   }
-  prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
+  if (!fused) prof_rec(kProfAllReduce, all_reduce(rows, H, &CardMem::part_hidden, &CardMem::y_sh));
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
@@ -2332,18 +2345,20 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     moe_route_sigmoid(q, rows, cfg_.num_experts, cfg_.topk, routed_scale,
                       cm.router_logits, mw.router_bias, cm.topk_ids, cm.topk_weights,
                       cm.part_latent, cm.z_in, cfg_.latent_dim);
-    const auto [ew1, ew2] = run_experts(c, rows, mw.exp_w1_data_ptrs, mw.exp_w1_scale_ptrs, mw.exp_w2_data_ptrs, mw.exp_w2_scale_ptrs);
+    const auto [ew1, ew2] = run_experts(c, rows, mw.exp_w1_data_ptrs, mw.exp_w1_scale_ptrs, mw.exp_w2_data_ptrs, mw.exp_w2_scale_ptrs,
+                                        fused ? cm.part_ffn + ffn_rows : cm.part_latent);
     if (c == 0) prof_rec(kProfMtpMoe, ew1);
     if (c == 0) prof_rec(kProfMtpMoe, ew2);
   }
-  prof_rec(kProfAllReduce, all_reduce(rows, cfg_.latent_dim, &CardMem::part_latent, &CardMem::z_out));
+  prof_rec(kProfAllReduce, fused ? all_reduce(rows, H + cfg_.latent_dim, &CardMem::part_ffn, &CardMem::out_ffn)
+                                 : all_reduce(rows, cfg_.latent_dim, &CardMem::part_latent, &CardMem::z_out));
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
     const auto &mw = cm.mtp;
-    rmsnorm_bf16(q, rows, cfg_.latent_dim, cm.z_out, mw.routed_norm, eps, cm.z_norm);
+    rmsnorm_bf16(q, rows, cfg_.latent_dim, fused ? cm.out_ffn + ffn_rows : cm.z_out, mw.routed_norm, eps, cm.z_norm);
     gemm_card(c, rows, cm.z_norm, mw.routed_up, cm.part_hidden);
-    residual_add_bf16(q, static_cast<size_t>(rows) * H, cm.mtp_x, cm.y_sh, cm.part_hidden, cm.mtp_h_out);
+    residual_add_bf16(q, static_cast<size_t>(rows) * H, cm.mtp_x, fused ? cm.out_ffn : cm.y_sh, cm.part_hidden, cm.mtp_h_out);
 
     // 4. Gather rows needing draft picks, apply mtp_norm, run the draft head + greedy_pick
     const bf16 *src = cm.mtp_h_out;
