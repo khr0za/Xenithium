@@ -250,7 +250,7 @@ class AttnRunner {
     q_.memcpy(dout.get(), o.data(), o.size() * 2).wait();
     auto *out = reinterpret_cast<bf16 *>(dout.get());
     const auto attend = [&](k::VitRows<const bf16> qr, k::VitRows<const bf16> kvr) {
-      if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, kAttnHeads, kAttnHd, qr, kvr, scale_, out).wait();
+      if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, seq, kAttnHeads, kAttnHd, qr, kvr, scale_, out).wait();
       else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, qr, kvr, out + static_cast<size_t>(row0) * kOutRowWords, row0, rows).wait();
     };
     constexpr int kQkvRow = static_cast<int>(kQkvRowWords), kQRow = static_cast<int>(kOutRowWords), kKvRow = 2 * kQRow;

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · image input on the cards (xenithium/arch/common/vision.hpp): the vision tower and the store of image
 // embeddings the prompts name.
 #include "xenithium/arch/common/vision.hpp"
@@ -132,7 +133,22 @@ ScratchBytes scratch_bytes(const model::VisionConfig &v, int max_patches, int to
           .merged = r / static_cast<size_t>(merge_group(v)) * static_cast<size_t>(v.merged_dim()) * 2};
 }
 
-void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) {
+using Clock = std::chrono::steady_clock;
+double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+
+// The units an encode runs in (VisionTower::encode_advance), in order: the embedding, per block the q / k / v with
+// their copies, the attention and the projection + MLP, then the merger with its copies.
+enum class Unit : uint8_t { embed, qkv, attention, mlp, merge, done };
+constexpr size_t kUnits = static_cast<size_t>(Unit::done);
+// An attention unit's query rows are whole work-groups of vit_attention_xmx (32 items x 16 rows), so a cut leaves no
+// partial group but the slice's last.
+constexpr int kAttentionRowsQuantum = 512;
+// An attention not timed yet in an image first runs this share of its rows; that unit's time then sizes the others.
+constexpr int kFirstAttentionShare = 16;
+
+}  // namespace
+
+void read_tower_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) {
   const model::TensorInfo &t = ck.at(name);
   if (t.dtype != model::DType::bf16) throw std::runtime_error("vision tower: " + name + " is " + t.dtype_str + " (bf16 expected)");
   if (t.numel() != expect) throw std::runtime_error("vision tower: " + name + " has " + std::to_string(t.numel()) + " elements, " + std::to_string(expect) + " expected");
@@ -150,21 +166,6 @@ void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vect
   }
   ::close(fd);
 }
-
-using Clock = std::chrono::steady_clock;
-double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
-
-// The units an encode runs in (VisionTower::encode_advance), in order: the embedding, per block the q / k / v with
-// their copies, the attention and the projection + MLP, then the merger with its copies.
-enum class Unit : uint8_t { embed, qkv, attention, mlp, merge, done };
-constexpr size_t kUnits = static_cast<size_t>(Unit::done);
-// An attention unit's query rows are whole work-groups of vit_attention_xmx (32 items x 16 rows), so a cut leaves no
-// partial group but the slice's last.
-constexpr int kAttentionRowsQuantum = 512;
-// An attention not timed yet in an image first runs this share of its rows; that unit's time then sizes the others.
-constexpr int kFirstAttentionShare = 16;
-
-}  // namespace
 
 // What one encode job (a prepare() call, or an encode ahead in parts) encoded, summed for its log line.
 struct VisionStore::EncodeLog {
@@ -348,7 +349,7 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
   std::vector<uint16_t> buf;
   // One tensor read once and copied to every tower card: [card] -> its copy.
   auto bf16_on_cards = [&](const std::string &name, int64_t n) {
-    read_tensor(ck, "model.visual." + name, buf, n);
+    read_tower_tensor(ck, "model.visual." + name, buf, n);
     std::vector<bf16 *> out;
     for (const auto &C : cards_) {
       out.push_back(static_cast<bf16 *>(device_alloc(C->c, buf.size() * 2)));
@@ -358,7 +359,7 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
     return out;
   };
   auto f32_on_cards = [&](const std::string &name, int64_t n) {  // the norms' gamma and beta, widened for the norm kernel
-    read_tensor(ck, "model.visual." + name, buf, n);
+    read_tower_tensor(ck, "model.visual." + name, buf, n);
     std::vector<float> f(buf.size());
     for (size_t i = 0; i < buf.size(); ++i) f[i] = k::bf16_value(buf[i]);
     std::vector<float *> out;
@@ -577,7 +578,7 @@ void VisionTower::attend_rows(Card &C, int N, RowSlice s, int first, int rows, c
     k::vit_attention_xmx(q, N, vc_.heads, vc_.head_dim(), q_rows, at.kv, C.o + static_cast<size_t>(first) * row_words, s.begin + first, rows);
   } else {
     if (first != 0 || rows != s.rows) throw std::logic_error("vision tower: the fused attention runs every row of the image at once");
-    k::vit_attention(q, N, vc_.heads, vc_.head_dim(), at.q, at.kv, C.attn_scale, C.o);  // one card: the slice is the image
+    k::vit_attention(q, N, N, vc_.heads, vc_.head_dim(), at.q, at.kv, C.attn_scale, C.o);  // one card: the slice is the image
   }
   ops.mark(q, TowerOp::attention);
 }
@@ -731,6 +732,15 @@ void VisionTower::finish_job(std::unique_ptr<Job> j) {
   finished_.push_back({.tag = j->tag, .times = std::move(j->t)});
 }
 
+bool VisionTower::resize(const util::Image &img, int64_t max_pixels, util::Image &out, std::string &err) const {
+  return model::resize_image(vc_, img, max_pixels, out, err);
+}
+
+void VisionTower::patchify(std::span<const util::Image> frames, model::VisionInput &out) const {
+  if (frames.size() > 1) model::preprocess_frames(vc_, frames[0], frames[1], out);
+  else model::patchify_image(vc_, frames[0], out);
+}
+
 bool VisionTower::encode_advance(double budget_ms) {
   if (jobs_.empty()) throw std::logic_error("vision tower: encode_advance without an encode under way");
   const auto t0 = Clock::now();
@@ -763,7 +773,7 @@ bool VisionTower::encode_advance(double budget_ms) {
   return jobs_.empty();
 }
 
-std::vector<VisionTower::Finished> VisionTower::take_finished() { return std::exchange(finished_, {}); }
+std::vector<ImageTower::Finished> VisionTower::take_finished() { return std::exchange(finished_, {}); }
 
 void VisionTower::encode_drop() {
   if (jobs_.empty()) return;
@@ -784,7 +794,7 @@ VisionStore::Lease::~Lease() {
   if (store) store->release(key);
 }
 
-VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows)
+VisionStore::VisionStore(Fabric &fab, std::unique_ptr<ImageTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows)
     : fab_(fab), tower_(std::move(tower)), vc_(vc), vocab_(vocab), rows_(rows) {
   next_base_ = vocab;
   for (size_t c = 0; c < fab.size(); ++c) {  // every card's embedding gather reads the rows
@@ -801,30 +811,63 @@ VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const 
 }
 
 VisionStore::~VisionStore() {
-  for (size_t c = 0; c < pool_.size(); ++c) fab_.compute(c).wait();
+  wait_cards();
   for (void *p : pool_) fab_.release(p);
 }
 
-int64_t VisionStore::alloc_rows(int tokens) {
-  // first fit over the gaps between held images (by_key_ rows, sorted)
-  std::vector<std::pair<int64_t, int>> used;
-  for (const auto &kv : by_key_) used.push_back({kv.second.row, kv.second.tokens});
-  std::sort(used.begin(), used.end());
-  int64_t at = 0;
-  for (const auto &u : used) {
-    if (u.first - at >= tokens) return at;
-    at = std::max(at, u.first + u.second);
-  }
-  return rows_ - at >= tokens ? at : -1;
+void VisionStore::wait_cards() {
+  for (size_t c = 0; c < pool_.size(); ++c) fab_.compute(c).wait();
 }
 
-std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host) {
-  const int tokens = in.tokens(vc_.merge);
+size_t VisionStore::pixel_bytes(const Entry &e) {
+  size_t n = 0;
+  for (const util::Image &f : e.frames) n += f.rgb.size();
+  return n;
+}
+
+std::shared_ptr<VisionStore::Lease> VisionStore::lease_of(uint64_t key, Entry &e) {
+  ++e.refs;
+  e.seen = ++tick_;
+  auto lease = std::make_shared<Lease>();
+  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key;
+  return lease;
+}
+
+void VisionStore::release(uint64_t key) {
+  const std::lock_guard<std::mutex> lk(mu_);
+  --by_key_.at(key).refs;
+  drop_pixels();
+}
+
+void VisionStore::drop_pixels() {
+  while (pixels_ > kPixelBytes) {
+    Entry *oldest = nullptr;
+    for (auto &[key, e] : by_key_)
+      if (e.refs == 0 && !e.frames.empty() && (!oldest || e.seen < oldest->seen)) oldest = &e;
+    if (!oldest) return;
+    pixels_ -= pixel_bytes(*oldest);
+    oldest->frames.clear();
+  }
+}
+
+std::shared_ptr<VisionStore::Lease> VisionStore::find(uint64_t raw) {
+  const std::lock_guard<std::mutex> lk(mu_);
+  const auto it = by_raw_.find(raw);
+  if (it == by_raw_.end()) return nullptr;
+  Entry &e = by_key_.at(it->second);
+  if (e.frames.empty()) return nullptr;
+  ++stats_.images, ++stats_.hits;
+  return lease_of(it->second, e);
+}
+
+std::shared_ptr<VisionStore::Lease> VisionStore::add(std::vector<util::Image> &&frames, std::string &err, const util::ImageHostMs &host, uint64_t raw) {
+  const util::Image &im = frames.at(0);
+  const int cell = vc_.patch * vc_.merge, gh = im.h / cell, gw = im.w / cell, tokens = gh * gw;
   const auto hash_t0 = Clock::now();
-  const uint64_t key = model::content_hash(in);
+  const uint64_t key = model::content_hash(frames);
   util::ImageHostMs spent = host;
   spent.hash_ms = ms_between(hash_t0, Clock::now());
-  std::lock_guard<std::mutex> lk(mu_);
+  const std::lock_guard<std::mutex> lk(mu_);
   ++stats_.images;
   stats_.host += spent;
   auto it = by_key_.find(key);
@@ -835,84 +878,128 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
       err = "the image needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows_) + ")";
       return nullptr;
     }
-    int64_t row = alloc_rows(tokens);
-    while (row < 0) {  // evict the least recently used image no request holds
-      auto victim = by_key_.end();
-      for (auto e = by_key_.begin(); e != by_key_.end(); ++e)
-        if (e->second.refs == 0 && (victim == by_key_.end() || e->second.used < victim->second.used)) victim = e;
-      if (victim == by_key_.end()) {
-        err = "the server's image rows are all held by running requests; retry later";
-        return nullptr;
-      }
-      by_base_.erase(victim->second.base);
-      by_key_.erase(victim);
-      ++stats_.evicted;
-      row = alloc_rows(tokens);
-    }
     if (next_base_ + tokens > INT32_MAX) {
       err = "the server ran out of image token ids (restart it)";
       return nullptr;
     }
     Entry e;
-    e.base = next_base_, e.row = row, e.tokens = tokens;
-    e.gh = in.gh / vc_.merge, e.gw = in.gw / vc_.merge;
-    e.video = in.video;
-    e.input = std::make_unique<model::VisionInput>(std::move(in));
+    e.base = next_base_, e.tokens = tokens, e.gh = gh, e.gw = gw;
+    e.video = frames.size() > 1;
     e.host = spent;
     next_base_ += tokens;
     by_base_[e.base] = key;
     it = by_key_.emplace(key, std::move(e)).first;
   }
+  if (raw) by_raw_[raw] = key;
   Entry &e = it->second;
-  ++e.refs;
-  e.used = ++tick_;
-  auto lease = std::make_shared<Lease>();
-  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key;
+  auto lease = lease_of(key, e);  // before drop_pixels: an image with a lease keeps its pixels
+  if (e.frames.empty()) {
+    e.frames = std::move(frames);
+    pixels_ += pixel_bytes(e);
+    drop_pixels();
+  }
   return lease;
+}
+
+const VisionStore::Entry *VisionStore::entry_of(int64_t id, uint64_t *key) const {
+  if (id < vocab_) return nullptr;
+  auto b = by_base_.upper_bound(id);
+  if (b == by_base_.begin()) return nullptr;
+  --b;
+  const Entry &e = by_key_.at(b->second);
+  if (id >= e.base + e.tokens) return nullptr;
+  if (key) *key = b->second;
+  return &e;
 }
 
 int32_t VisionStore::pad_token(int64_t id) const {
   if (id < vocab_) return static_cast<int32_t>(id);
-  std::lock_guard<std::mutex> lk(mu_);
-  auto b = by_base_.upper_bound(id);
-  if (b == by_base_.begin()) return vc_.image_token;
-  --b;
-  const Entry &e = by_key_.at(b->second);
-  return e.video && id < e.base + e.tokens && vc_.video_token >= 0 ? vc_.video_token : vc_.image_token;
+  const std::lock_guard<std::mutex> lk(mu_);
+  const Entry *e = entry_of(id);
+  return e && e->video && vc_.video_token >= 0 ? vc_.video_token : vc_.image_token;
 }
 
 bool VisionStore::image(int64_t id, model::MropeImage &out) const {
-  if (id < vocab_) return false;
-  std::lock_guard<std::mutex> lk(mu_);
-  auto b = by_base_.upper_bound(id);
-  if (b == by_base_.begin()) return false;
-  --b;
-  const Entry &e = by_key_.at(b->second);
-  if (id >= e.base + e.tokens) return false;
-  out = model::MropeImage{e.base, e.tokens, e.gh, e.gw};
+  const std::lock_guard<std::mutex> lk(mu_);
+  const Entry *e = entry_of(id);
+  if (!e) return false;
+  out = model::MropeImage{e->base, e->tokens, e->gh, e->gw};
   return true;
 }
 
-void VisionStore::release(uint64_t key) {
-  std::lock_guard<std::mutex> lk(mu_);
-  auto it = by_key_.find(key);
-  if (it != by_key_.end() && it->second.refs > 0) --it->second.refs;
-}
-
-void VisionStore::collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held) {
-  std::lock_guard<std::mutex> lk(mu_);
-  const auto held_or_started = [&](uint64_t key) { return std::ranges::find(held, key) != held.end() || std::ranges::find(in_tower_, key) != in_tower_.end(); };
-  for (int i = 0; i < m; ++i) {
-    if (tokens[i] < vocab_) continue;
-    auto b = by_base_.upper_bound(tokens[i]);
-    if (b == by_base_.begin()) continue;
-    --b;
-    Entry &e = by_key_.at(b->second);
-    if (tokens[i] < e.base + e.tokens && !e.encoded && !held_or_started(b->second)) {
-      held.push_back(b->second);
-      ++e.refs;
+void VisionStore::content_ids(const int32_t *tokens, int m, int32_t *out) const {
+  const std::lock_guard<std::mutex> lk(mu_);
+  for (int i = 0; i < m;) {
+    if (tokens[i] < vocab_) {
+      out[i] = tokens[i];
+      ++i;
+      continue;
+    }
+    uint64_t key = 0;
+    const Entry *e = entry_of(tokens[i], &key);
+    if (!e) {
+      out[i++] = -1;
+      continue;
+    }
+    for (; i < m && tokens[i] >= e->base && tokens[i] < e->base + e->tokens; ++i) {
+      uint64_t x = key + static_cast<uint64_t>(tokens[i] - e->base) * 0x9e3779b97f4a7c15ull;  // splitmix64's mix
+      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+      x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+      out[i] = static_cast<int32_t>(-2 - static_cast<int64_t>((x ^ (x >> 31)) % 0x7ffffffe));  // -2 .. INT32_MIN + 1
     }
   }
+}
+
+std::vector<uint64_t> VisionStore::images_of(const int32_t *tokens, int m) const {
+  std::vector<uint64_t> keys;
+  for (int i = 0; i < m;) {
+    uint64_t key = 0;
+    const Entry *e = entry_of(tokens[i], &key);
+    if (!e) {
+      ++i;
+      continue;
+    }
+    if (std::ranges::find(keys, key) == keys.end()) keys.push_back(key);
+    while (i < m && tokens[i] >= e->base && tokens[i] < e->base + e->tokens) ++i;
+  }
+  return keys;
+}
+
+int64_t VisionStore::free_rows(int tokens) const {
+  std::vector<std::pair<int64_t, int>> held;
+  for (const uint64_t key : placed_) {
+    const Entry &e = by_key_.at(key);
+    held.push_back({e.row, e.tokens});
+  }
+  std::ranges::sort(held);
+  int64_t at = 0;
+  for (const auto &[row, n] : held) {
+    if (row - at >= tokens) return at;
+    at = std::max(at, row + n);
+  }
+  return rows_ - at >= tokens ? at : -1;
+}
+
+bool VisionStore::give_rows(uint64_t key, uint64_t before) {
+  Entry &e = by_key_.at(key);
+  int64_t row = free_rows(e.tokens);
+  while (row < 0) {
+    uint64_t victim = 0;
+    const Entry *oldest = nullptr;
+    for (const uint64_t k : placed_) {
+      const Entry &x = by_key_.at(k);
+      if (x.encoded && x.used < before && (!oldest || x.used < oldest->used)) oldest = &x, victim = k;
+    }
+    if (!oldest) return false;
+    Entry &v = by_key_.at(victim);
+    v.row = -1, v.encoded = false;
+    std::erase(placed_, victim);
+    ++stats_.evicted;
+    row = free_rows(e.tokens);
+  }
+  e.row = row;
+  placed_.push_back(key);
+  return true;
 }
 
 std::vector<void *> VisionStore::rows_of(int64_t row) const {
@@ -922,25 +1009,26 @@ std::vector<void *> VisionStore::rows_of(int64_t row) const {
 }
 
 void VisionStore::begin_encode(uint64_t key) {
-  const model::VisionInput *in;
+  auto in = std::make_unique<model::VisionInput>();
+  std::span<const util::Image> frames;
   int64_t row;
   {
-    std::lock_guard<std::mutex> lk(mu_);
-    const Entry &e = by_key_.at(key);
-    in = e.input.get(), row = e.row;
+    const std::lock_guard<std::mutex> lk(mu_);
+    const Entry &e = by_key_.at(key);  // the request whose prompt names it holds a lease: the pixels stay
+    frames = e.frames, row = e.row;
   }
-  tower_->encode_begin(*in, rows_of(row), key);  // the entry's input stays until encoded (the reference keeps the entry)
-  in_tower_.push_back(key);
+  tower_->patchify(frames, *in);
+  tower_->encode_begin(*in, rows_of(row), key);
+  in_tower_.push_back({.key = key, .input = std::move(in)});
 }
 
 void VisionStore::encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log) {
-  std::erase(in_tower_, key);
-  std::lock_guard<std::mutex> lk(mu_);
+  const auto it = std::ranges::find(in_tower_, key, &Encoding::key);
+  const std::lock_guard<std::mutex> lk(mu_);
   Entry &e = by_key_.at(key);
-  log.add(*e.input, vc_.merge, e.host, times);
+  log.add(*it->input, vc_.merge, std::exchange(e.host, {}), times);
+  in_tower_.erase(it);
   e.encoded = true;
-  e.input.reset();
-  --e.refs;
   ++stats_.encoded;
 }
 
@@ -948,8 +1036,8 @@ void VisionStore::start_queued(std::vector<uint64_t> &queue, EncodeLog &log) {
   while (!queue.empty()) {
     int patches = 0;
     {
-      std::lock_guard<std::mutex> lk(mu_);
-      patches = by_key_.at(queue.front()).input->patches_n();
+      const std::lock_guard<std::mutex> lk(mu_);
+      patches = by_key_.at(queue.front()).tokens * vc_.merge * vc_.merge;
     }
     if (!tower_->can_begin(patches)) break;  // in order: a large image waits for the cards it needs
     begin_encode(queue.front());
@@ -964,26 +1052,44 @@ bool VisionStore::run_queue(std::vector<uint64_t> &queue, double budget_ms, Enco
   bool ran = false;
   for (;;) {
     start_queued(queue, log);
-    if (!tower_->encoding()) break;
+    if (in_tower_.empty()) break;
     const double left_ms = budget_ms <= 0 ? 0 : budget_ms - ms_between(t0, Clock::now());
     if (budget_ms > 0 && left_ms <= 0) break;  // the images not started wait for the next part
     const bool idle = tower_->encode_advance(left_ms);
     ran = true;
-    for (const VisionTower::Finished &f : tower_->take_finished()) encoded(f.tag, f.times, log);
+    for (const ImageTower::Finished &f : tower_->take_finished()) encoded(f.tag, f.times, log);
     if (!idle) break;  // an encode under way used the part
   }
   if (ran) {  // the wall time, not the images' own: images that ran at once overlap
     const double wall_ms = ms_between(t0, Clock::now()), built_ms = k::vit_build_totals().ms - built0_ms;
     log.wall_ms += wall_ms, log.build_ms += built_ms, ++log.parts;
-    std::lock_guard<std::mutex> lk(mu_);
+    const std::lock_guard<std::mutex> lk(mu_);
     stats_.encode_ms += wall_ms;
     stats_.build_ms += built_ms;
   }
-  return queue.empty() && !tower_->encoding();
+  return queue.empty() && in_tower_.empty();
 }
 
 bool VisionStore::encode_ahead(const int32_t *tokens, int m) {
-  collect_unencoded(tokens, m, ahead_);
+  bool evicts = false;
+  {
+    const std::lock_guard<std::mutex> lk(mu_);
+    const std::vector<uint64_t> keys = images_of(tokens, m);
+    if (keys.empty()) return !ahead_.empty() || !in_tower_.empty();
+    ++tick_;
+    const uint64_t evicted0 = stats_.evicted;
+    for (const uint64_t key : keys)  // what this prompt reads later stays, encoded already or not
+      if (Entry &e = by_key_.at(key); e.row >= 0) e.used = tick_;
+    for (const uint64_t key : keys) {
+      Entry &e = by_key_.at(key);
+      if (e.row >= 0) continue;
+      if (!give_rows(key, std::min(prepared_[0], tick_))) break;  // the pool is full: a later call takes the rest
+      e.used = tick_;
+      ahead_.push_back(key);
+    }
+    evicts = stats_.evicted != evicted0;
+  }
+  if (evicts) wait_cards();
   if (ahead_.empty() && in_tower_.empty()) return false;
   if (!ahead_log_) ahead_log_ = std::make_unique<EncodeLog>();
   return true;
@@ -999,9 +1105,13 @@ bool VisionStore::encode_advance(double budget_ms) {
 
 void VisionStore::encode_drop() {
   tower_->encode_drop();
-  std::lock_guard<std::mutex> lk(mu_);
-  for (const uint64_t key : ahead_) --by_key_.at(key).refs;
-  for (const uint64_t key : in_tower_) --by_key_.at(key).refs;
+  const std::lock_guard<std::mutex> lk(mu_);
+  const auto unplace = [&](uint64_t key) {
+    by_key_.at(key).row = -1;
+    std::erase(placed_, key);
+  };
+  for (const uint64_t key : ahead_) unplace(key);
+  for (const Encoding &x : in_tower_) unplace(x.key);
   ahead_.clear();
   in_tower_.clear();
   ahead_log_.reset();
@@ -1011,25 +1121,36 @@ void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
   // the tower's scratch holds an encode ahead under way: it ends first
   if ((!ahead_.empty() || !in_tower_.empty()) && !encode_advance(0)) throw std::logic_error("vision store: an encode ahead run whole stopped early");
   std::vector<uint64_t> todo;
-  collect_unencoded(tokens, m, todo);
-  EncodeLog log;
-  if (!run_queue(todo, 0, log)) throw std::logic_error("vision store: an encode run whole stopped early");
-  if (log.images + log.frames > 0) log.print();
-  std::lock_guard<std::mutex> lk(mu_);
+  {
+    const std::lock_guard<std::mutex> lk(mu_);
+    const std::vector<uint64_t> keys = images_of(tokens, m);
+    if (!keys.empty()) {
+      prepared_ = {prepared_[1], prepared_[2], ++tick_};
+      for (const uint64_t key : keys) by_key_.at(key).used = tick_;
+      for (const uint64_t key : keys) {
+        const Entry &e = by_key_.at(key);
+        if (e.encoded || e.frames.empty()) continue;
+        if (!give_rows(key, tick_)) throw std::logic_error("vision store: one prompt call names more images than the pool holds (XEN_VISION_IMAGES)");
+        todo.push_back(key);
+      }
+    }
+  }
+  if (!todo.empty()) {
+    wait_cards();
+    EncodeLog log;
+    if (!run_queue(todo, 0, log)) throw std::logic_error("vision store: an encode run whole stopped early");
+    log.print();
+  }
+  const std::lock_guard<std::mutex> lk(mu_);
+  const Entry *e = nullptr;
   for (int i = 0; i < m; ++i) {
     const int32_t t = tokens[i];
     if (t < vocab_) {
       out[i] = t;
       continue;
     }
-    auto b = by_base_.upper_bound(t);
-    const Entry *e = nullptr;
-    if (b != by_base_.begin()) {
-      --b;
-      const Entry &x = by_key_.at(b->second);
-      if (t < x.base + x.tokens && x.encoded) e = &x;
-    }
-    if (!e) {
+    if (!e || t < e->base || t >= e->base + e->tokens) e = entry_of(t);
+    if (!e || !e->encoded) {
       if (!warned_) std::fprintf(stderr, "vision: token %d names no held image: fed as the image token (warned once)\n", t), warned_ = true;
       out[i] = vc_.image_token;
       continue;
@@ -1039,7 +1160,7 @@ void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
 }
 
 VisionStore::Stats VisionStore::stats() const {
-  std::lock_guard<std::mutex> lk(mu_);
+  const std::lock_guard<std::mutex> lk(mu_);
   return stats_;
 }
 

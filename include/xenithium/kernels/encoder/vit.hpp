@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the vision encoder's ops (the Qwen3-VL family's ViT: 27 pre-norm blocks of bidirectional attention +
 // gelu-tanh MLP over an image's patches, then a 2 x 2 patch merger into the language model's hidden size).
 //
@@ -98,7 +99,8 @@ sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit
 // the calls' bits do not change. Returns the host ms; not counted in vit_build_totals. Any thread: the cards'
 // queues can prepare at once (the generation runs on the host, one card's alone took ~0.9 s for 12,288 rows).
 double vit_linear_prepare(sycl::queue &q, std::span<const VitLinearShape> shapes, int max_rows);
-sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, const float *scale, vit_bf16 *o);
+// `rows` query rows (qr) over the `seq` tokens of kvr.
+sycl::event vit_attention(sycl::queue &q, int rows, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, const float *scale, vit_bf16 *o);
 
 // Whether vit_attention_xmx is built for a tower's heads; it refuses the others by name (vit_attention takes any).
 [[nodiscard]] bool vit_attention_xmx_takes(int heads, int hd);
