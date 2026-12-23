@@ -87,8 +87,15 @@ One entry for each variant. The site can group them by `root`.
    "running": 2, "agents": 1, "idle_s": 0, "unload_in_s": null,
    "tokens_per_s": {"answer": 310.5, "prompt": 0.0},
    "kv": {"used_tokens": 61000, "pool_tokens": 819200, "limit_tokens": 819200, "planned_tokens": 77000}}],
- "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_at_ms": 1798054800000, "watts_note": null, "asleep": false, "warning": null}],
+ "cards": [{
+   "card": 0, "cpu": 0, "slot": 0, "pci": "0000:03:00.0", "state": "working", "activity": "working", "model": "qwen4-35b:fp8-bf16",
+   "used_by": {"kind": "model", "name": "qwen4-35b:fp8-bf16", "purpose": null, "who": null, "hold_id": null, "pids": [8123]}, "ends_at_ms": null,
+   "vram_used_gib": 27.9, "vram_total_gib": 32, "vram_at_ms": 1798054800000,
+   "watts": 118.0, "watts_at_ms": 1798054800000, "watts_note": null, "temp_c": 61, "vram_temp_c": 72, "temp_at_ms": 1798054800000,
+   "asleep": false, "warning": null}],
  "queue": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "priority": "chat", "place": 1, "of": 2, "waited_s": 4}],
+ "active": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "slot": 0, "session_id": "chat-80", "priority": "chat", "running_s": 12}],
+ "holds": ["(the entries of GET /manager/holds)"],
  "models": ["(the entries of GET /v1/models)"],
  "idle_minutes": 15,
  "kv_store": {"used_gib": 41.3, "limit_gib": 200, "keep_days": 14, "chats": 37, "oldest_used_at": 1798026000000}}
@@ -101,6 +108,15 @@ One entry for each variant. The site can group them by `root`.
 - `kv_store`: the store on disk, or `null`. `oldest_used_at` is the last use of the oldest chat, in ms. If the store is nearly full and this time is less than `keep_days` ago, chats go before their time ends.
 - `unload_in_s`: seconds until the automatic unload. It is `null` while a request runs. Each request sets it back to `idle_minutes`.
 - `warning` of a card is `null`, or a text to show to the user. Before each load, the manager sets the power limit of the cards to `card_watt_limit` of `models.json`. The text says if that failed. The model works in that case too.
+- `state` of a card, one word for the picture:
+  - with a model: `loading`, `working` (a request runs), `quiet`, `asleep`
+  - `held`: a hold has it. `still_in_use`: the hold is over, but its program still has the card
+  - `held_by_script`: a program has the old lock file of this slot. `in_use_without_hold`: a program has memory on the card, but no hold and no lock
+  - `reserved`: kept for somebody, see `note` of the slot. `free`: nobody has it (see `asleep`)
+- `activity` of a card, also for cards of holds and other programs: `working`, `quiet`, `asleep`, or `null` (not known). It comes from the interrupt count of the card, and that wakes nothing.
+- `used_by`: who has the card, or `null`. `kind`: `model`, `hold`, `script`, `program`, `reserved`. `ends_at_ms`: the end of the hold.
+- **Each measured value has its time** (`vram_at_ms`, `watts_at_ms`, `temp_at_ms`). The service reads a card only while it works, and one time after that. For a quiet card, the values are the last ones: show them with their time, or do not show them.
+- `active`: the requests that run now, without text. `queue`: the chats and loads that wait. The holds that wait are in `holds`, with `state: "queued"`, `place` and `of`.
 - `watts` is measured only while a request runs on the slot, and one time after its end, because a read can keep a quiet card awake. After that it stays at the last value, and `watts_at_ms` is the time of that value. So do not show an old value as the present one. It is `null` for a card with no model, or before the first longer request.
 - `asleep`: `true` if the card is in its low power state, `false` while it works or loads, `null` if nobody can say it. Then show "quiet". It comes from `runtime_status` of the kernel, and from the file of the idle power service (`low_power_state` in `models.json`). That service keeps the cards "active" for the kernel, because these cards use less power so.
 - Poll this call every 2 seconds or slower. It does not wake a card.
@@ -183,6 +199,56 @@ All options that a request or a load can set. `?model=<id>` gives only the optio
 - `type`: `number`, `integer`, `boolean`, `choice`, `text`, `text_list`. A key that you do not send takes its default.
 - `default: null` means that the server sets nothing, for example no seed.
 - Without `?model=`, an option can have `defaults`, one value for each model name, and `models`, the only model names that take it.
+
+## Holds: cards for other work
+
+A program that needs cards for something else than a model of this server (images, rendering, training, tests) asks for a **hold**. The service has one list for models and holds, so nobody gets the same card two times. `HOLDS.md` is the page for a new user, and `hold.py` is the command.
+
+```
+POST /manager/holds
+{"cards": [0, 1],              // or "count": 2
+ "same_cpu": false,            // with "count": all cards at one CPU
+ "who": "core4/cbf469be", "purpose": "render of the city", "minutes": 60,
+ "yield_to_chats": false,
+ "secret": "(optional: 16 to 128 characters of your own)"}
+```
+
+The answer is 200 (`active`) or 202 (`queued`):
+
+```json
+{"id": "h-7f3a91", "secret": "...", "state": "active", "place": null, "of": null, "detail": null,
+ "cards": [0, 1], "count": 2, "same_cpu": false, "who": "core4/cbf469be", "purpose": "render of the city", "yield_to_chats": false,
+ "asked_at_ms": 1798062695953, "began_at_ms": 1798062695953, "ends_at_ms": 1798066295953, "left_s": 3600, "renewals": 0,
+ "handoff": null, "in_use_by": [], "ended_at_ms": null, "why": null,
+ "pci": ["0000:03:00.0", "0000:07:00.0"], "nodes": ["/dev/dri/renderD130", "/dev/dri/renderD131"],
+ "env": {"ZE_AFFINITY_MASK": "0,1"},
+ "sandbox": ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/dri", "--dev-bind", "/dev/dri/renderD130", "/dev/dri/renderD130", "..."],
+ "sandbox_env": {"ZE_AFFINITY_MASK": "0,1"}}
+```
+
+- `secret` comes only in the answer to this call. Renew and release need it. If you send your own and the answer is lost, send the same call again: you get the same hold.
+- `state`: `queued`, `active`, `still_in_use` (the hold is over, but a program still has a card open: `in_use_by`), `ended` (`why`: `released`, `expired`, `taken_back`, `cancelled`, `not_asked_for`). An ended hold stays in the list for one hour.
+- Use `sandbox` before your command, with `sandbox_env`: the program then sees only its cards. `env` alone also selects them, but a program still opens all cards for a moment at its start, and that wakes them. Do not take `slotN.lock` or `gpu.lock` yourself: the service has them for you.
+- `detail` says what a queued hold waits for. `ready_at_ms` is the latest time when the cards become free, or `null` if nobody can say it (a script or a chat has them).
+
+| Call | |
+|---|---|
+| `GET /manager/holds` | `{"holds": [...], "rules": {...}}`, without secrets |
+| `GET /manager/holds/<id>` | one hold. With the header `X-Hold-Secret`, it also says that a queued asker is still there |
+| `POST /manager/holds/<id>/renew` | `{"secret": "...", "minutes": 60}`: the hold ends that many minutes from now, 60 at most |
+| `POST /manager/holds/<id>/release` | `{"secret": "..."}`: at any time, also in the queue |
+| `POST /manager/holds/<id>/take_back` | the owner's button on the site. No secret. The holder gets 60 seconds, and no other hold gets these cards for 15 minutes |
+
+**Rules**
+1. A hold has 60 minutes at most. Renew it before its end. A holder that does not renew loses it.
+2. If somebody else asks for the same cards, each answer about your hold has `handoff`: `{"release_by_ms": ..., "why": "asked_for" | "chat" | "taken_back", "asked_by": [{"kind": "hold" | "load", "who": ..., "purpose": ...}]}`. From then on, a renewal gets 409 `handoff`. Release the cards as soon as you can, and at the latest at `release_by_ms`.
+3. The queue is in the order of the requests. Cards that become free for the first one do not go to a later one. A `POST /manager/load` with `"wait_for_cards": true` for cards of a hold is also such a request.
+4. A loaded model gives up its cards for a hold if no request runs and no chat of a person used it in the last 15 minutes. A model that only agents use takes no new agent request when a hold needs just its cards.
+5. One pair of cards always stays possible for chats. A hold that takes the last pair needs `"yield_to_chats": true`, else 400 `needs_yield`. When a chat then waits for cards, `handoff` comes with `why: "chat"`, and the holder has 60 seconds.
+6. The service never stops the program of a holder. After the end of a hold, its cards become free when no program of the hold has them open.
+7. Cards in `reserved` slots get no hold: 409 `reserved`.
+8. A queued asker must ask for its hold (`GET` with the secret) at least every 10 minutes. Else the request leaves the queue (`not_asked_for`).
+9. The holds survive a restart of the service, with their locks.
 
 ## Chats and agents
 

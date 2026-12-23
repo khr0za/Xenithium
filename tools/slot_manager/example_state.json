@@ -1,0 +1,365 @@
+{
+ "_about": "One GET /manager/state with every state of a card. Not real. The other fields are in API.md.",
+ "cards": [
+  {
+   "card": 0,
+   "cpu": 0,
+   "slot": 0,
+   "pci": "0000:03:00.0",
+   "state": "working",
+   "activity": "working",
+   "model": "qwen4-35b:fp8-bf16",
+   "used_by": {
+    "kind": "model",
+    "name": "qwen4-35b:fp8-bf16",
+    "purpose": null,
+    "who": null,
+    "hold_id": null,
+    "pids": [
+     8123
+    ]
+   },
+   "ends_at_ms": null,
+   "vram_used_gib": 27.9,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798068000000,
+   "watts": 118.0,
+   "watts_at_ms": 1798068000000,
+   "watts_note": null,
+   "temp_c": 61,
+   "vram_temp_c": 72,
+   "temp_at_ms": 1798068000000,
+   "asleep": false,
+   "warning": null
+  },
+  {
+   "card": 1,
+   "cpu": 0,
+   "slot": 0,
+   "pci": "0000:07:00.0",
+   "state": "quiet",
+   "activity": null,
+   "model": "qwen4-35b:fp8-bf16",
+   "used_by": {
+    "kind": "model",
+    "name": "qwen4-35b:fp8-bf16",
+    "purpose": null,
+    "who": null,
+    "hold_id": null,
+    "pids": [
+     8123
+    ]
+   },
+   "ends_at_ms": null,
+   "vram_used_gib": 27.9,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798067760000,
+   "watts": 113.9,
+   "watts_at_ms": 1798067760000,
+   "watts_note": "the last value: a quiet card is not read",
+   "temp_c": 58,
+   "vram_temp_c": 70,
+   "temp_at_ms": 1798067760000,
+   "asleep": null,
+   "warning": null
+  },
+  {
+   "card": 2,
+   "cpu": 0,
+   "slot": 1,
+   "pci": "0000:25:00.0",
+   "state": "held",
+   "activity": "working",
+   "model": null,
+   "used_by": {
+    "kind": "hold",
+    "name": "render of the city",
+    "purpose": "render of the city",
+    "who": "core4/cbf469be",
+    "hold_id": "h-7f3a91",
+    "pids": [
+     9100
+    ]
+   },
+   "ends_at_ms": 1798069320000,
+   "vram_used_gib": 11.2,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798068000000,
+   "watts": 141.0,
+   "watts_at_ms": 1798068000000,
+   "watts_note": null,
+   "temp_c": 66,
+   "vram_temp_c": 78,
+   "temp_at_ms": 1798068000000,
+   "asleep": false,
+   "warning": null
+  },
+  {
+   "card": 3,
+   "cpu": 0,
+   "slot": 1,
+   "pci": "0000:29:00.0",
+   "state": "still_in_use",
+   "activity": "quiet",
+   "model": null,
+   "used_by": {
+    "kind": "hold",
+    "name": "image test",
+    "purpose": "image test",
+    "who": "core4/8e2663ea",
+    "hold_id": "h-11c02e",
+    "pids": [
+     9333
+    ]
+   },
+   "ends_at_ms": 1798067820000,
+   "vram_used_gib": 6.0,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798067700000,
+   "watts": 35.0,
+   "watts_at_ms": 1798067700000,
+   "watts_note": "the last value: a quiet card is not read",
+   "temp_c": 50,
+   "vram_temp_c": 60,
+   "temp_at_ms": 1798067700000,
+   "asleep": null,
+   "warning": null
+  },
+  {
+   "card": 4,
+   "cpu": 1,
+   "slot": 2,
+   "pci": "0000:83:00.0",
+   "state": "held_by_script",
+   "activity": "working",
+   "model": null,
+   "used_by": {
+    "kind": "script",
+    "name": "speed_run.sh",
+    "purpose": null,
+    "who": null,
+    "hold_id": null,
+    "pids": [
+     7001
+    ]
+   },
+   "ends_at_ms": null,
+   "vram_used_gib": 30.1,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798068000000,
+   "watts": 149.0,
+   "watts_at_ms": 1798068000000,
+   "watts_note": null,
+   "temp_c": 67,
+   "vram_temp_c": 79,
+   "temp_at_ms": 1798068000000,
+   "asleep": false,
+   "warning": null
+  },
+  {
+   "card": 5,
+   "cpu": 1,
+   "slot": 2,
+   "pci": "0000:87:00.0",
+   "state": "in_use_without_hold",
+   "activity": "quiet",
+   "model": null,
+   "used_by": {
+    "kind": "program",
+    "name": "python",
+    "purpose": null,
+    "who": null,
+    "hold_id": null,
+    "pids": [
+     6400
+    ]
+   },
+   "ends_at_ms": null,
+   "vram_used_gib": 18.4,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798066800000,
+   "watts": 44.0,
+   "watts_at_ms": 1798066800000,
+   "watts_note": "the last value: a quiet card is not read",
+   "temp_c": 49,
+   "vram_temp_c": 60,
+   "temp_at_ms": 1798066800000,
+   "asleep": null,
+   "warning": null
+  },
+  {
+   "card": 6,
+   "cpu": 1,
+   "slot": 3,
+   "pci": "0000:a3:00.0",
+   "state": "reserved",
+   "activity": "asleep",
+   "model": null,
+   "used_by": {
+    "kind": "reserved",
+    "name": "cards of art gen",
+    "purpose": null,
+    "who": null,
+    "hold_id": null,
+    "pids": []
+   },
+   "ends_at_ms": null,
+   "vram_used_gib": 0.0,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798068000000,
+   "watts": null,
+   "watts_at_ms": null,
+   "watts_note": "not known yet",
+   "temp_c": null,
+   "vram_temp_c": null,
+   "temp_at_ms": null,
+   "asleep": true,
+   "warning": null
+  },
+  {
+   "card": 7,
+   "cpu": 1,
+   "slot": 3,
+   "pci": "0000:a7:00.0",
+   "state": "free",
+   "activity": "asleep",
+   "model": null,
+   "used_by": null,
+   "ends_at_ms": null,
+   "vram_used_gib": 0.0,
+   "vram_total_gib": 32,
+   "vram_at_ms": 1798068000000,
+   "watts": null,
+   "watts_at_ms": null,
+   "watts_note": "not known yet",
+   "temp_c": null,
+   "vram_temp_c": null,
+   "temp_at_ms": null,
+   "asleep": true,
+   "warning": null
+  }
+ ],
+ "holds": [
+  {
+   "id": "h-7f3a91",
+   "state": "active",
+   "place": null,
+   "of": null,
+   "detail": null,
+   "ready_at_ms": null,
+   "cards": [
+    2
+   ],
+   "count": 1,
+   "same_cpu": false,
+   "who": "core4/cbf469be",
+   "purpose": "render of the city",
+   "yield_to_chats": false,
+   "asked_at_ms": 1798065600000,
+   "began_at_ms": 1798065720000,
+   "ends_at_ms": 1798069320000,
+   "left_s": 1320,
+   "renewals": 2,
+   "handoff": {
+    "release_by_ms": 1798069320000,
+    "why": "asked_for",
+    "asked_by": [
+     {
+      "kind": "hold",
+      "who": "core4/43bbaaf4",
+      "purpose": "speed test of DeepSeek"
+     }
+    ]
+   },
+   "in_use_by": [],
+   "ended_at_ms": null,
+   "why": null
+  },
+  {
+   "id": "h-11c02e",
+   "state": "still_in_use",
+   "place": null,
+   "of": null,
+   "detail": null,
+   "ready_at_ms": null,
+   "cards": [
+    3
+   ],
+   "count": 1,
+   "same_cpu": false,
+   "who": "core4/8e2663ea",
+   "purpose": "image test",
+   "yield_to_chats": false,
+   "asked_at_ms": 1798065600000,
+   "began_at_ms": 1798065720000,
+   "ends_at_ms": 1798067820000,
+   "left_s": 0,
+   "renewals": 0,
+   "handoff": null,
+   "in_use_by": [
+    {
+     "card": 3,
+     "pid": 9333,
+     "name": "python"
+    }
+   ],
+   "ended_at_ms": null,
+   "why": "expired"
+  },
+  {
+   "id": "h-90ab44",
+   "state": "queued",
+   "place": 1,
+   "of": 1,
+   "detail": "waits for hold h-7f3a91 of core4/cbf469be (card 2)",
+   "ready_at_ms": 1798069320000,
+   "cards": [
+    2,
+    3
+   ],
+   "count": 2,
+   "same_cpu": false,
+   "who": "core4/43bbaaf4",
+   "purpose": "speed test of DeepSeek",
+   "yield_to_chats": false,
+   "asked_at_ms": 1798067460000,
+   "began_at_ms": null,
+   "ends_at_ms": null,
+   "left_s": null,
+   "renewals": 0,
+   "handoff": null,
+   "in_use_by": [],
+   "ended_at_ms": null,
+   "why": null
+  }
+ ],
+ "active": [
+  {
+   "kind": "chat",
+   "model": "qwen4-35b:fp8-bf16",
+   "slot": 0,
+   "session_id": "chat-80",
+   "priority": "chat",
+   "running_s": 12
+  },
+  {
+   "kind": "chat",
+   "model": "qwen4-35b:fp8-bf16",
+   "slot": 0,
+   "session_id": "core4:3c7a",
+   "priority": "agent",
+   "running_s": 3
+  }
+ ],
+ "queue": [
+  {
+   "kind": "chat",
+   "model": "muse-1.5:w8-bf16",
+   "session_id": "chat-81",
+   "priority": "chat",
+   "place": 1,
+   "of": 1,
+   "waited_s": 4
+  }
+ ]
+}
