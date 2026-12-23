@@ -3101,6 +3101,48 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     expect(offered("{") && !offered("\n\n") && !offered("\n") && !offered(" ") && rg.first_rejected < 0 && rg.complete && rb.first_rejected >= 0,
            label + ": after </think> the JSON starts at once (\"{\" offered, no whitespace before the root value)");
   }
+  {  // tool calls (\1 call, \2 arguments, \3 end): free text, then each call's arguments by its tool's schema
+    const int32_t call = tok.token_id("<|im_start|>"), args = tok.token_id("</think>");
+    auto of = [&](const char *schema) {
+      json::Value s;
+      json::parse(schema, s);
+      std::string err;
+      return text::compile_json_constraint(s, false, cv, -1, err, true);
+    };
+    const auto spec = text::tool_calls_constraint(
+        {{"click", of(R"({"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"why":{"type":"string"}},"required":["x","y"]})")}},
+        of(R"({"type":"object"})"), cv, call, args);
+    auto passes = [&](std::string_view text) {
+      std::vector<int32_t> ids;
+      for (size_t i = 0; i < text.size();) {
+        if (text[i] <= 3) {
+          ids.push_back(text[i] == 1 ? call : text[i] == 2 ? args : eos);
+          ++i;
+          continue;
+        }
+        size_t j = i;
+        while (j < text.size() && text[j] > 3) ++j;
+        for (int32_t t : tok.encode(std::string(text.substr(i, j - i)))) ids.push_back(t);
+        i = j;
+      }
+      auto k = spec->start();
+      for (int32_t t : ids) {
+        const uint64_t *m = k->allowed();
+        if (m && !((m[t >> 6] >> (t & 63)) & 1)) return false;
+        k->accept(t);
+      }
+      return true;
+    };
+    std::string wrong;
+    for (const char *d : {"I click {\"x\": [20.\1click\2{\"x\": 20, \"y\": 29}\3", "\1click\2{\"y\": 29, \"why\": \"a [b\", \"x\": 2.5}\3",
+                          "\1click\2{\"x\":1,\"y\":2}\1other\2{\"x\":[1,{\"a\":null}]}\3", "\1 click \2{\"x\":1,\"y\":2}\1click\2{\"y\":1,\"x\":2}\3"})
+      if (!passes(d)) wrong += std::string(" refused ") + d;
+    for (const char *d : {"\1click\2{\"x\": [907, 312], \"y\": [312]}\3", "\1click\2{\"x\": 46, y\": 980]}\3", "\1click\2{\"x\": 955, 706}\3", "\1click\2{\"x\": 955, y: 980}\3",
+                          "\1click\2{\"x\": 1}\3", "\1click\2{\"x\": 1, \"x\": 2, \"y\": 3}\3", "\1click\2{\"x\": 1, \"y\": 2, \"z\": 3}\3", "\1click\2{\"x\": 1, \"y\": 2}text\3",
+                          "\1other\2[1]\3", "\1click\2{\"x\":1,\"y\":2}\1click\2{\"x\":1}\3"})
+      if (passes(d)) wrong += std::string(" accepted ") + d;
+    expect(wrong.empty(), label + ": tool calls: free text, then arguments by the called tool's schema, properties in any order" + wrong);
+  }
   if (timing) {
     // mask cost on this vocabulary: a fresh schema, every state computed once, then cached
     json::Value s;
