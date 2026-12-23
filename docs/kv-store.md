@@ -20,7 +20,7 @@ slot had, and the next turn continues at the same `R` as without a restart.
 | model, BF16 KV, 2 cards | KV per token | one state |
 |---|---:|---:|
 | Qwen4-35B-A3B | 21.4 KiB (400K tokens: 8.2 GiB) | 74.5 MiB |
-| Qwen3.8-27B | 69 KB, calculated (400K tokens: 26 GiB) | the load line `prefix cache on` prints it |
+| Qwen3.8-27B | 66.0 KiB (240K tokens: 15.1 GiB) | 309.3 MiB |
 
 ## Speed
 
@@ -31,6 +31,8 @@ in the page cache. Every answer was bit-identical to a run without the store. Th
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, 60K | 7.2 s | 0.13 s | 0.2 s | 0.6 to 1.0 s |
 | Qwen4-35B-A3B, 400K | 55.0 s | 0.19 s | 0.61 s | 3.2 s |
+| Qwen3.8-27B, 60K | 32.4 s | 0.7 s | 0.9 to 1.2 s | 1.8 to 8.2 s |
+| Qwen3.8-27B, 240K | 219 s | 1.2 s | 2.0 s | 8.4 s |
 
 ## Keys
 
