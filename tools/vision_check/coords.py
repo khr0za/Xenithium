@@ -14,7 +14,7 @@ import os
 import re
 import statistics
 
-from loop import Server, chat, click_tool, image_part, mock_call, scaled_size, start_mock, text_part, wh
+from loop import SYSTEM, Server, chat, click_tool, image_part, mock_call, scaled_size, start_mock, text_part, wh
 
 
 def sizes(target, args):
@@ -32,7 +32,7 @@ def sizes(target, args):
 def ask(args, server, hint, target):
     with open(os.path.join(os.path.dirname(args.targets), target["image"]), "rb") as f:
         image = image_part(f.read())
-    body = server.body([{"role": "user", "content": [image, text_part(target["question"])]}], tools=[click_tool(hint)], temperature=0, max_tokens=args.max_tokens)
+    body = server.body([{"role": "system", "content": SYSTEM}, {"role": "user", "content": [image, text_part(target["question"])]}], tools=[click_tool(hint)], temperature=0, max_tokens=args.max_tokens)
     r = chat(server, body)
     row = {"hint": hint, **target, "status": r["status"], "error": r["error"], "seconds": r["seconds"], "usage": r["usage"], "message": r["message"], "raw": None, "raw_from": None, "forms": {}}
     calls = (r["message"] or {}).get("tool_calls") or []
@@ -41,7 +41,8 @@ def ask(args, server, hint, target):
         arguments = json.loads(text)
         row["raw"], row["raw_from"] = [float(arguments["x"]), float(arguments["y"])], "tool call"
     except (ValueError, TypeError, LookupError):
-        numbers = re.findall(r"-?\d+(?:\.\d+)?", text)
+        listed = re.search(r"\[([^\[\]]*\d[^\[\]]*)\]", text)  # {"point_2d": [393, 703]}: not the 2 of the name
+        numbers = re.findall(r"-?\d+(?:\.\d+)?", listed[1] if listed else text)
         if len(numbers) >= 2:
             row["raw"], row["raw_from"] = [float(v) for v in numbers[:2]], "first two numbers of the " + ("arguments" if calls else "text")
     if row["raw"]:
@@ -91,7 +92,7 @@ def main():
         targets = [t for t in json.load(f) if not args.size or (t["width"], t["height"]) == args.size]
 
     def mock_answer(body):
-        image, question = body["messages"][0]["content"]
+        image, question = body["messages"][1]["content"]
         head = base64.b64decode(image["image_url"]["url"].split(",", 1)[1][:64])
         size = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
         t = next(t for t in targets if t["question"] == question["text"] and (t["width"], t["height"]) == size)

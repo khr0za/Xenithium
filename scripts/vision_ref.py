@@ -75,14 +75,15 @@ def distance(x, truth):
 
 
 def bf16_through_fp32():
-    """torch's bf16 product of many rows is slow on a CPU without AVX512: take it in fp32 and round the result to bf16.
+    """torch's bf16 products of many rows and its bf16 depthwise convolutions are slow on a CPU without AVX512: take them
+    in fp32 and round the result to bf16.
 
     That is what a bf16 product is (fp32 sums, one rounding at the end). torch's own is fast for one row.
     """
     import torch
     import torch.nn.functional as F
 
-    linear, sdpa, bf16, buffer = F.linear, F.scaled_dot_product_attention, torch.bfloat16, torch.empty(0)
+    linear, conv1d, sdpa, bf16, buffer = F.linear, F.conv1d, F.scaled_dot_product_attention, torch.bfloat16, torch.empty(0)
 
     def fast_linear(x, w, bias=None):
         nonlocal buffer
@@ -93,6 +94,11 @@ def bf16_through_fp32():
         wide = buffer[: w.numel()].view(w.shape).copy_(w)
         return linear(x.float(), wide, None if bias is None else bias.float()).to(bf16)
 
+    def fast_conv1d(input, weight, bias=None, *a, **kw):
+        if weight.dtype != bf16:
+            return conv1d(input, weight, bias, *a, **kw)
+        return conv1d(input.float(), weight.float(), None if bias is None else bias.float(), *a, **kw).to(bf16)
+
     def fast_sdpa(q, k, v, attn_mask=None, **kw):
         if q.dtype != bf16:
             return sdpa(q, k, v, attn_mask=attn_mask, **kw)
@@ -100,7 +106,7 @@ def bf16_through_fp32():
             attn_mask = attn_mask.float()
         return sdpa(q.float(), k.float(), v.float(), attn_mask=attn_mask, **kw).to(bf16)
 
-    F.linear, F.scaled_dot_product_attention = fast_linear, fast_sdpa
+    F.linear, F.conv1d, F.scaled_dot_product_attention = fast_linear, fast_conv1d, fast_sdpa
 
 
 class Reference:

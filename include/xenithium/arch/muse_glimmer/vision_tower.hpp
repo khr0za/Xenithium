@@ -36,7 +36,7 @@ class Tower final : public ImageTower {
   Tower &operator=(const Tower &) = delete;
   ~Tower() override;
 
-  static constexpr int kMinSliceRows = 1024;
+  static constexpr int kMinSliceRows = 16384;
   // Bytes on each card of `cards` (weights + scratch).
   static size_t bytes_on(const VisionConfig &vc, int max_patches, int cards);
 

@@ -113,7 +113,7 @@ struct VisionTowerOptions {
   // share of a block is shorter than the block's copies and waits between the cards (measured on B70s: 1,024 patches
   // take 14.6 ms on one card, 17.9 ms on two; 4,096 patches 67.0 ms on one, 42.5 ms on four). Tests lower it to split
   // small images.
-  int min_patches_per_card = 1024;
+  int min_patches_per_card = 16384;
 };
 
 class VisionTower final : public ImageTower {
