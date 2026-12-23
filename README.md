@@ -46,6 +46,10 @@ Tokens per second, all streams together. Four copies on 2 cards each, BF16 KV ca
 
 ### DeepSeek-V4.1-Flash on 8 cards
 
+> **Not tested since the upstream merge of December 23, 2026.** That merge (the original engine up to `9ffd2773`) changed how
+> card memory is reserved and how long one part of a prompt can be. Nobody has run DeepSeek-V4.1-Flash or GLM-5.3-Flash on cards with
+> it. Until a test passes, serve them with a build from before the merge.
+
 Tokens per second. One model on all 8 cards, BF16 KV cache, 150 W per card.
 
 | Weights | 16 streams | 16K prompt, tok/s |
