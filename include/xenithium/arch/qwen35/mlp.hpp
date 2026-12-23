@@ -37,8 +37,8 @@ struct MlpWeights {
   load::W4Weights gate_up;  // [2 ipc][H]
   load::W4Weights down;     // [H][ipc]
   // Arch muse_glimmer (Config::w_dense): the same two matrices as BF16 or int8 group-32 weights in place of the W4 ones,
-  // on dense_gemm (steps) and pf_dense (many rows). swiglu is a launch of its own, except in the steps of int8 group-32
-  // weights: there it runs in the gate | up epilogue (w8g32_gemm_swiglu, the same bits; not when unfused). No deltas.
+  // on dense_gemm (steps) and pf_dense (many rows). swiglu is a launch of its own, except in the steps of up to 16 rows on int8
+  // group-32 weights: there it runs in the gate | up epilogue (w8g32_gemm_swiglu, the same bits; not when unfused). No deltas.
   kernels::DenseWeights gate_up_d, down_d;
   bool dense() const { return gate_up_d.valid(); }
   // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gate / up deltas take the
