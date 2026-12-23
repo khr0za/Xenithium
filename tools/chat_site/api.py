@@ -2,6 +2,7 @@
 import base64
 import http.client
 import json
+import re
 import socket
 import threading
 import time
@@ -27,12 +28,25 @@ class ApiError(Exception):
         self.kind, self.body = kind, body or {}
 
 
-def api_error(body):
+def plain(text, names):
+    """The API's words for a person: cards in place of slots, names in place of ids, and no process numbers."""
+    def slot(m):
+        n, state, note = int(m[1]), m[2], m[3] or ""
+        what = {"external": "another program uses them", "reserved": f"reserved: {note}" if note else "reserved"}.get(state, f"{names.get(note, note)} {state}".strip())
+        return f"cards {2 * n} and {2 * n + 1}: {what}"
+    text = re.sub(r"slot (\d): (\w+)(?: \((.*?)\))?(?=;|$)", slot, text)
+    for model, name in names.items():
+        text = text.replace(model, name)
+    text = re.sub(r"\bslot\b", "pair of cards", text)
+    return re.sub(r"(^|\. )([a-z])", lambda m: m[1] + m[2].upper(), text.replace(". cards", ".\nCards").replace("; cards", "\nCards"))
+
+
+def api_error(body, names=None):
     error = body.get("error") if isinstance(body, dict) else None
     error = error if isinstance(error, dict) else {}
     kind, message = str(error.get("type", "error")), str(error.get("message") or "The inference API had an error.")
     if kind in WITH_REASON:
-        message = f"{WITH_REASON[kind]} {message[:1].upper()}{message[1:]}"
+        message = f"{WITH_REASON[kind]} {plain(message, names or {})}"
     return ApiError(MESSAGES.get(kind, message), kind, body if isinstance(body, dict) else None)
 
 
@@ -42,8 +56,7 @@ def status_text(status, names):
     if status.get("state") == "queued":
         return f"Your place in the queue: {status.get('place')} of {status.get('of')}."
     if status.get("stage") in ("waiting", "unloading"):
-        detail = status.get("detail") or ""
-        return f"{name} waits for free cards and then starts by itself. {detail[:1].upper()}{detail[1:]}".strip()
+        return f"{name} waits for free cards and then starts by itself. {plain(status.get('detail') or '', names)}".strip()
     percent, left = status.get("percent"), status.get("left_s")
     return f"{name} loads now." + (f" {percent:.0f} %." if percent is not None else "") + (f" About {left:.0f} seconds left." if left else "")
 
@@ -72,7 +85,7 @@ class ChatStream:
             self.conn.request("POST", "/v1/chat/completions", json.dumps(self.body), self.api.headers)
             answer = self.conn.getresponse()
             if answer.status != 200:
-                raise api_error(self.api.read_json(answer))
+                raise api_error(self.api.read_json(answer), self.api.names)
             stats = {}
             for line in answer:
                 line = line.decode("utf-8", "replace").rstrip("\r\n")
@@ -86,11 +99,12 @@ class ChatStream:
                     return
                 chunk = json.loads(data)
                 if chunk.get("error"):
-                    raise api_error(chunk)
+                    raise api_error(chunk, self.api.names)
                 usage, timings = chunk.get("usage") or {}, chunk.get("timings") or {}
                 if usage:
                     stats["prompt"], stats["tokens"] = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
                     stats["cached"] = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+                    stats["cache_source"] = (usage.get("prompt_tokens_details") or {}).get("cache_source")
                 if timings:
                     stats["ttft_ms"], stats["speed"] = timings.get("ttft_ms"), timings.get("predicted_per_second")
                 for choice in chunk.get("choices", []):
@@ -138,7 +152,7 @@ class Api:
         finally:
             conn.close()
         if answer.status >= 400:
-            raise api_error(data)
+            raise api_error(data, self.names)
         return data
 
     def fresh(self, path, seconds):
@@ -173,8 +187,9 @@ class Api:
 
     @staticmethod
     def slot_note(slot):
-        word = {"reserved": "Reserved", "external": "Another program"}.get(slot.get("state"))
-        return f"{word}: {slot['note']}" if word and slot.get("note") else word
+        if slot.get("state") == "reserved":
+            return f"Reserved: {slot['note']}" if slot.get("note") else "Reserved"
+        return "Another program" if slot.get("state") == "external" else None
 
     @staticmethod
     def model(m, slots):

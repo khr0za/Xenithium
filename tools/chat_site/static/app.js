@@ -67,6 +67,7 @@ const number = (n, digits = 0) => n.toLocaleString('en-US', { maximumFractionDig
 const day = seconds => new Date(seconds * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 const cardsText = cards => (cards.length === 1 ? 'card ' : 'cards ') + (cards.length > 1 && cards.at(-1) - cards[0] === cards.length - 1
   ? `${cards[0]} to ${cards.at(-1)}` : cards.join(', '));
+const SOURCES = { cards: ' on the cards', ram: ' in the computer’s memory', disk: ' on the disk' };
 const STATES = { ready: 'Ready', loading: 'Loading', stopping: 'Unloading', unloaded: 'Not loaded' };
 const modelOf = id => state.models.find(m => m.id === id);
 const settings = () => chat || draft;
@@ -175,7 +176,7 @@ function answer(m) {
   const s = m.stats, stats = [];
   if (s.speed) stats.push(`${number(s.speed, 1)} tokens per second`);
   if (s.ttft_ms) stats.push(`${number(s.ttft_ms / 1000, 2)} s to the first token`);
-  if (s.cached !== undefined) stats.push(`${number(s.cached)} of ${number(s.prompt)} tokens from the cache`);
+  if (s.cached !== undefined) stats.push(`${number(s.cached)} of ${number(s.prompt)} tokens from the cache${s.cached && SOURCES[s.cache_source] || ''}`);
   if (s.stopped) stats.push('Stopped');
   if (s.finish === 'length') stats.push('Cut at the maximum tokens');
   const text = el('div', { class: 'text' });
@@ -536,7 +537,9 @@ function showSettings() {
 
 // ---- the page
 
-let timer, last = '';
+let timer, last = '', pressed = false;  // A new list under a pressed finger would lose the click.
+for (const [event, now] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) addEventListener(event, () => { pressed = now; });
+
 async function poll() {
   clearTimeout(timer);
   try {
@@ -545,7 +548,7 @@ async function poll() {
     else if (!state.ok || $('notice').textContent.startsWith('The site does not answer')) say('');
     const first = !last;
     if (next.ok || !state.models.length) state = next; else state = { ...state, ok: false, message: next.message };
-    if (now !== last) {
+    if (now !== last && !pressed) {
       last = now;
       showBar();
       if (first) draft.options = { ...state.defaults };

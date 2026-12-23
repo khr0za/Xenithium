@@ -41,6 +41,9 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;" + SCHEMA)
 
+        self.run("UPDATE messages SET error = 'The site restarted before the answer was complete.'"
+                 " WHERE role = 'assistant' AND error IS NULL AND stats = '{}'")  # `finish` always gives a stat or an error.
+
     def rows(self, sql, *args):
         with self.lock:
             return [dict(r) for r in self.db.execute(sql, args)]

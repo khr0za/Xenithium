@@ -11,6 +11,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import server
+from api import plain
 from store import Store
 
 HOST = "chat.test"
@@ -173,6 +174,14 @@ class SiteTest(unittest.TestCase):
         self.call("/api/chats", {}, Origin="https://" + HOST)
 
 
+class WordsTest(unittest.TestCase):
+    def test_a_message_about_slots_becomes_plain(self):
+        text = ("no slot is free for q:a, and no loaded model is idle. slot 0: external (cards held by PID 12 (server, /home/x)); slot 1: ready (m:b);"
+                " slot 2: reserved (video, until 1 PM)")
+        self.assertEqual(plain(text, {"q:a": "Qwen", "m:b": "Muse"}), "No pair of cards is free for Qwen, and no loaded model is idle.\n"
+                         "Cards 0 and 1: another program uses them\nCards 2 and 3: Muse ready\nCards 4 and 5: reserved: video, until 1 PM")
+
+
 class StoreTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -191,6 +200,12 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.texts(), ["two"])
         self.store.show_version(self.chat, first)
         self.assertEqual(self.texts(), ["one", "answer one"])
+
+    def test_a_restart_ends_an_open_answer(self):
+        self.store.add(self.chat, None, "assistant", "")
+        again = Store(self.store.folder)
+        self.addCleanup(again.db.close)
+        self.assertIn("restarted", again.branch(self.chat, again.chat(self.chat)["head"])[0]["error"])
 
     def test_search_finds_titles_and_messages(self):
         self.store.add(self.chat, None, "user", "How do 100% cotton shirts shrink?")
