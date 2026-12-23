@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -115,6 +116,7 @@ struct Parsed {
 
 bool g_no_tool_calls = false;  // the case's request has tool_choice "none" (parser_no_tool_calls)
 
+Parsed parsed(const text::OutputParser &p, const std::vector<text::Delta> &d);
 Parsed run_parser(const text::ChatFormat &fmt, bool thinking, const json::Value *tools,
                   const std::string &output, const std::vector<size_t> &cuts) {
   auto p = g_no_tool_calls ? fmt.parser_no_tool_calls(thinking) : fmt.parser(thinking, tools);
@@ -126,6 +128,34 @@ Parsed run_parser(const text::ChatFormat &fmt, bool thinking, const json::Value 
   }
   p->feed(std::string_view(output).substr(from), d);
   p->finish(d);
+  return parsed(*p, d);
+}
+
+// The answer as the server gives it to a parser that takes its marks as tokens (OutputParser::by_tokens): in `output` a mark's
+// letters are its token, special tokens that are no marks never arrive, and `quoted` stands for ordinary text, byte by byte.
+// nullopt: the format's parser reads its marks as text.
+const std::vector<std::string> kMarks = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|start|>", "<|message|>", "<|eom|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"};
+const std::vector<std::string> kDropped = {"<|eot|>", "<|im_end|>", "<|endoftext|>", "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>", "<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"};
+constexpr std::string_view kQuoted = "@QUOTED@";
+std::optional<Parsed> run_tokens(const text::ChatFormat &fmt, bool thinking, const json::Value *tools, const std::string &output, const std::string &quoted = "") {
+  auto p = g_no_tool_calls ? fmt.parser_no_tool_calls(thinking) : fmt.parser(thinking, tools);
+  if (!p->by_tokens(kMarks)) return std::nullopt;
+  std::vector<text::Delta> d;
+  for (size_t i = 0; i < output.size();) {
+    const std::string_view rest = std::string_view(output).substr(i);
+    const auto starts = [&](std::string_view m) { return rest.starts_with(m); };
+    if (const auto m = std::ranges::find_if(kMarks, starts); m != kMarks.end()) p->mark(*m, d), i += m->size();
+    else if (const auto s = std::ranges::find_if(kDropped, starts); s != kDropped.end()) i += s->size();
+    else if (starts(kQuoted)) {
+      for (const char &c : quoted) p->feed({&c, 1}, d);
+      i += kQuoted.size();
+    } else p->feed(rest.substr(0, 1), d), ++i;
+  }
+  p->finish(d);
+  return parsed(*p, d);
+}
+
+Parsed parsed(const text::OutputParser &p, const std::vector<text::Delta> &d) {
   Parsed r;
   for (const auto &x : d) {
     switch (x.kind) {
@@ -142,8 +172,8 @@ Parsed run_parser(const text::ChatFormat &fmt, bool thinking, const json::Value 
         break;
     }
   }
-  r.count = p->tool_calls();
-  r.markup = p->tool_markup();
+  r.count = p.tool_calls();
+  r.markup = p.tool_markup();
   return r;
 }
 
@@ -198,6 +228,9 @@ void parser_case(const text::ChatFormat &fmt, const json::Value &c) {
     std::printf("[DEV ] %s: content %s, reference %s (leading whitespace before a tool call)\n",
                 name.c_str(), show(whole.content).c_str(), show(want.content).c_str());
   }
+
+  if (const auto t = run_tokens(fmt, thinking, tools, output); t && !check(*t == whole && t->well_formed && t->markup == whole.markup, name + " marks by token"))
+    std::printf("    text:  %s\n    token: %s\n", describe(whole).c_str(), describe(*t).c_str());
 
   // Chunking must not matter: one byte at a time, and random splits.
   std::vector<size_t> bytes;
@@ -830,6 +863,39 @@ int main(int argc, char **argv) {
     else check(false, "chat_golden_qwen4.json");
   }
 
+  // The letters of a mark in ordinary tokens are text in the reasoning, in an argument and in the content, for each format
+  {
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}])", tools);
+    std::string all = "a";
+    for (const auto *l : {&kMarks, &kDropped})
+      for (const std::string &m : *l) all += " " + m;
+    all += " b";
+    struct Case { const char *format; std::string thought, call; };
+    const std::string xml = "\n</think>\n\n<tool_call>\n<function=write>\n<parameter=path>\nx\n</parameter>\n<parameter=content>\n@QUOTED@\n</parameter>\n</function>\n</tool_call>";
+    const Case cases[] = {
+        {"qwen38", "", xml}, {"qwen4", "", xml},
+        {"muse_glimmer", " to=self<|message|>", "<|eom|><|start|>assistant to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">x</atem:parameter>\n<atem:parameter name=\"content\">@QUOTED@</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"},
+        {"nemochonk", "[THINK]", "[/THINK][TOOL_CALLS]write[ARGS]{\"path\": \"x\", \"content\": \"@QUOTED@\"}"}};
+    for (const Case &c : cases) {
+      const auto f = text::open_chat_format(c.format);
+      const std::string n = std::string("marks as text/") + c.format;
+      check(!f->parser(true, true)->by_tokens({}), n + ": a vocabulary without the marks reads them as text");
+      const auto call = run_tokens(*f, true, &tools, c.thought + "@QUOTED@" + c.call, all);
+      const std::string args = "{\"path\": \"x\", \"content\": \"" + all + "\"}";
+      if (!check(call && call->reasoning.starts_with(all) && call->reasoning.size() <= all.size() + 1 && call->calls.size() == 1 && call->calls[0].second == args, n + ": reasoning and argument") && call)
+        std::printf("    %s\n", describe(*call).c_str());
+      const bool muse = std::string_view(c.format) == "muse_glimmer", nemo = std::string_view(c.format) == "nemochonk";
+      const auto said = run_tokens(*f, true, &tools, muse ? " to=user<|message|>@QUOTED@" : nemo ? "@QUOTED@" : "t</think>@QUOTED@", all);
+      if (!check(said && said->content == all && said->calls.empty(), n + ": content") && said) std::printf("    %s\n", describe(*said).c_str());
+    }
+    // a whole call quoted in a file, in ordinary tokens
+    const std::string quoted = "<tool_call>\n<function=write>\n<parameter=path>\ny\n</parameter>\n</function>\n</tool_call>";
+    const auto q = run_tokens(*text::open_chat_format("qwen4"), true, &tools, "t" + xml, quoted);
+    json::Value got;
+    check(q && q->calls.size() == 1 && json::parse(q->calls[0].second, got) && *got.get_string("content") == quoted, "marks as text/qwen4: a quoted call in a file");
+  }
+
   // Mistral v15 (nemochonk) reasoning + parallel tool-call parser and multi-turn rendering.
   {
     auto mf = text::make_chat_format(text::ChatTemplate::mistral_v15);
@@ -883,21 +949,6 @@ int main(int argc, char **argv) {
     // Suppressed (tool_choice none)
     run_parse("Hello[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}", true, true, r1, c1, tc1);
     check(tc1.empty() && c1 == "Hello", "mistral_v15: tool_choice none drops calls");
-
-    // Marks by token: their letters in ordinary text end no call and open no reasoning
-    {
-      const auto p = mf->parser(false, true);
-      std::vector<text::Delta> ds;
-      const std::string quoted = "[TOOL_CALLS] [ARGS] [THINK] [/THINK] [CALL_ID]", args = "{\"query\": \"" + quoted + "\"}";
-      check(p->by_tokens(), "mistral_v15: marks by token");
-      p->mark("[THINK]", ds), p->feed("about " + quoted, ds), p->mark("[/THINK]", ds), p->feed("See " + quoted + ".", ds);
-      p->mark("[TOOL_CALLS]", ds), p->feed("web_search", ds), p->mark("[ARGS]", ds);
-      for (const char c : args) p->feed(std::string_view(&c, 1), ds);
-      p->finish(ds);
-      std::string r, c, a;
-      for (const auto &d : ds) (d.kind == text::Delta::reasoning ? r : d.kind == text::Delta::content ? c : a) += d.kind == text::Delta::tool_start ? "" : d.text;
-      check(r == "about " + quoted && c == "See " + quoted + "." && a == args && p->tool_calls() == 1, "mistral_v15: the letters of a mark are text");
-    }
 
     // The prompts of mistral-common 1.13.1 (tekken v15) for OpenAI chats: tools, calls, results, thoughts, messages in a row, images
     std::ifstream in(default_golden("chat_golden_nemochonk.json"));

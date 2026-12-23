@@ -171,7 +171,9 @@ class MistralV15OutputParser final : public text::OutputParser {
     buf_.append(text);
     drain(false);
   }
-  bool by_tokens() override { return by_tokens_ = true; }
+  bool by_tokens(std::span<const std::string> tokens) override {
+    return by_tokens_ = has_all(tokens, {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"});
+  }
   void mark(std::string_view literal, std::vector<text::Delta> &out) override {
     out_ = &out;
     for (const auto &sp : kTags)

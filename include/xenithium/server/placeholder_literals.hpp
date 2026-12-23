@@ -1,11 +1,10 @@
-// Xenithium · a media request whose text holds a placeholder's literal text. The template prints one image / video
-// placeholder token per media part, and the tokenizer parses special tokens anywhere in the rendered prompt, so a
-// message that quotes `<|image_pad|>` or `<|video_pad|>` (a pasted chat log, engine source) adds placeholders no
-// image fills. Such a request was refused; this reads those literals as text instead. It runs only on that mismatch:
-// a request served before (any model, with or without media) is encoded exactly as before.
+// Changed by khr0za.
+// Xenithium · a request whose text holds the letters of a special or added token. The tokenizer parses those anywhere in a
+// rendered prompt, so a web page or a file with `<|im_start|>` or `<tool_call>` in a message could forge a turn or a call,
+// and a quoted `<|image_pad|>` adds a placeholder that no image fills. Here such letters of the request are read as
+// text: only the template writes tokens. A request without them is encoded exactly as before.
 // A format rendered as segments (ChatFormat::render_segments with data segments, Qwen4) never comes here: the server
-// tokenizes its message data without special tokens, so a quoted placeholder is text already, and surplus
-// placeholders can only be the template's own (refused as they are).
+// tokenizes its message data without special tokens.
 #pragma once
 
 #include <cstdint>
@@ -27,13 +26,12 @@ struct PromptSource {
   const text::ChatOptions &options;
 };
 
-// The prompt's ids with every placeholder literal that came from the request's text (messages, tools) encoded as
-// ordinary text, the placeholders the template printed for media parts kept as tokens. placeholder_ids: the
-// placeholder tokens (negative = none). Renders the request again with those literals swapped for markers absent
-// from `rendered`; nullopt unless swapping them back gives `rendered` byte for byte (a template that changes text
-// around them cannot be told apart, and the caller refuses as before).
-[[nodiscard]] std::optional<std::vector<int32_t>> encode_placeholder_literals_as_text(const PromptSource &src, std::string_view rendered,
-                                                                                    const text::Tokenizer &tok,
-                                                                                    std::span<const int32_t> placeholder_ids);
+// The prompt's ids with the letters of `token_ids` (special / added tokens that `rendered` encodes to) as ordinary text where
+// they came from the request (messages, tools), the template's own kept as tokens. Renders the request again with those letters
+// swapped for markers absent from `rendered`. A template can read such letters itself (Qwen3.8: a user message that is a
+// <tool_response> block): then only the tool results' are text. nullopt: the request holds none, or swapping them back
+// does not give `rendered` byte for byte (a template that changes text around them, as Muse's, which breaks "<|" itself).
+[[nodiscard]] std::optional<std::vector<int32_t>> encode_quoted_tokens_as_text(const PromptSource &src, std::string_view rendered,
+                                                                               const text::Tokenizer &tok, std::span<const int32_t> token_ids);
 
 }  // namespace xenithium::server

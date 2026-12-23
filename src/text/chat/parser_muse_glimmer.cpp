@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Muse-Glimmer-1.5's chat format (arch muse_glimmer): the format class and its output parser.
 // The prompt comes from the checkpoint's own chat_template.jinja through the Jinja interpreter (text/jinja.hpp). That
 // template breaks "<|" in message data ("< |"), so a flat string is safe and there is no built-in renderer.
@@ -56,8 +57,15 @@ class MuseParser final : public text::OutputParser {
  public:
   MuseParser(bool tools, const Value *schemas) : tools_(tools), schemas_(schemas), lex_(kMuseLiterals) {}
 
+  bool by_tokens(std::span<const std::string> tokens) override { return by_tokens_ = has_all(tokens, {"<|start|>", "<|message|>", "<|eom|>"}); }
+  void mark(std::string_view literal, std::vector<text::Delta> &out) override {
+    out_ = &out;
+    for (const Literal &l : kMuseLiterals)
+      if (literal == l.text) return step(l.kind, literal);
+  }
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     out_ = &out;
+    if (by_tokens_) return step(kText, text);
     lex_.feed(text, [&](Lit k, std::string_view t) { step(k, t); });
   }
 
@@ -153,6 +161,7 @@ class MuseParser final : public text::OutputParser {
   }
 
   const bool tools_;
+  bool by_tokens_ = false;
   const Value *schemas_;
   std::vector<text::Delta> *out_ = nullptr;
   Lexer lex_;

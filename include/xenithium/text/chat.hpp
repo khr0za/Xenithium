@@ -72,9 +72,10 @@ class OutputParser {
   // Tool-call markup was seen (a call, possibly dropped: no tools, a malformed call); a
   // non-streaming result strips the content then (finish_content).
   virtual bool tool_markup() const { return tool_calls() > 0; }
-  // Marks by token: after by_tokens() returned true, the caller gives each special token of the markup to mark(), and feed()
-  // reads text only. The same letters in ordinary tokens (a file about this format) are then text and end no call.
-  virtual bool by_tokens() { return false; }
+  // Marks by token. tokens: the markup that is one token each in this vocabulary. A parser that returns true gets each of those
+  // tokens in mark(), and feed() reads text only: the same letters in ordinary tokens (a file about this format) are then text,
+  // they end no call and are not dropped. false: the markup comes as text in feed(), as before.
+  virtual bool by_tokens(std::span<const std::string> tokens) { (void)tokens; return false; }
   virtual void mark(std::string_view literal, std::vector<Delta> &out) { feed(literal, out); }
 };
 

@@ -707,8 +707,9 @@ struct Server::Impl final : core::EventSink {
                           "<|end_message|>", "<|start|>", "<|message|>", "<|eom|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
       if (const int32_t id = tok.token_id(m); id >= 0) {
         if (tok.is_special(id)) parser_markup.push_back(id);
-        if (tok.encode(m) == std::vector<int32_t>{id}) mark_ids.push_back(id);  // (NemoChonk's [THINK] is a token, but not a special one)
+        if (tok.encode(m) == std::vector<int32_t>{id}) mark_ids.push_back(id), marks.emplace_back(m);  // (special or not: NemoChonk's [THINK])
       }
+    for (const int32_t id : tok.added_ids()) added_ids.insert(id);
     tool_call = tok.token_id("[TOOL_CALLS]"), tool_args = tok.token_id("[ARGS]");
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
@@ -720,7 +721,9 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   int32_t think_end = -1, think_begin = -1;
   int32_t tool_call = -1, tool_args = -1;  // [TOOL_CALLS]name[ARGS]{json}: the arguments follow the tool's schema
-  std::vector<int32_t> mark_ids;       // the markup's tokens, for a parser that takes them as such (OutputParser::by_tokens)
+  std::unordered_set<int32_t> added_ids;  // the special and added tokens
+  std::vector<int32_t> mark_ids;       // the markup's tokens and their text, for a parser that takes them as such
+  std::vector<std::string> marks;      // (OutputParser::by_tokens)
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
@@ -2439,7 +2442,7 @@ struct Server::Impl final : core::EventSink {
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
       prompt.clear();
-      std::string rendered;  // the whole prompt text (the placeholder-literal path below)
+      std::string rendered;  // the whole prompt text (the quoted-token path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
       for (const auto& seg : segments) {  // scaffolding with special tokens, message data as plain text (Qwen4)
         const auto ids = text::encode_segment(tok, seg);
@@ -2447,7 +2450,18 @@ struct Server::Impl final : core::EventSink {
         rendered += seg.text;
         data_segments |= !seg.special;
       }
-      if (image_urls.empty() && video_urls.empty() && !data_segments && prompt.size() >= 64) {
+      bool quoted = false;  // the request's text holds a special token's letters: they are text (a web page cannot forge a turn or a call)
+      if (!data_segments) {
+        std::vector<int32_t> ids;
+        for (const int32_t t : prompt)
+          if (added_ids.contains(t) && std::find(ids.begin(), ids.end(), t) == ids.end()) ids.push_back(t);
+        if (auto as_text = encode_quoted_tokens_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt}, rendered, tok, ids)) {
+          prompt = std::move(*as_text);
+          quoted = true;
+        }
+      }
+      // (a prompt with quoted tokens has its own spelling of that text: it neither takes nor gives an anchor)
+      if (image_urls.empty() && video_urls.empty() && !data_segments && !quoted && prompt.size() >= 64) {
         core::PrefixAnchorCodec codec;
         codec.decode_piece = [&](int32_t id, std::string& out) { tok.decode_piece(id, out, false); };
         codec.encode = [&](std::string_view sv) { return tok.encode(sv); };
@@ -2544,17 +2558,7 @@ struct Server::Impl final : core::EventSink {
           for (int32_t t : prompt) n.first += t == pad, n.second += vpad >= 0 && t == vpad;
           return n;
         };
-        auto [found, vfound] = count_placeholders();
-        // the text quotes a placeholder: read those as text. A segment-wise format (Qwen4) never parses special tokens in
-        // message data, so its extra placeholders are the template's own and the request is refused as it stands.
-        if ((found > imgs.size() || vfound > vids.size()) && !data_segments) {
-          const int32_t placeholder_ids[] = {pad, vpad};
-          if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt},
-                                                                 rendered, tok, placeholder_ids)) {
-            prompt = std::move(*as_text);
-            std::tie(found, vfound) = count_placeholders();
-          }
-        }
+        const auto [found, vfound] = count_placeholders();
         if (found != imgs.size() || vfound != vids.size())
           return send_error({400, "the rendered prompt has " + std::to_string(found) + " image and " + std::to_string(vfound) + " video placeholders for " +
                                       std::to_string(imgs.size()) + " images and " + std::to_string(vids.size()) + " videos",
@@ -2826,7 +2830,7 @@ struct Server::Impl final : core::EventSink {
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
-        ch->marks = ch->parser->by_tokens();
+        ch->marks = ch->parser->by_tokens(marks);
         ch->detok.keep_special(parser_markup);  // the parser reads the markup as text
       }
       ch->echo_text = p.prompt_text;
@@ -3430,7 +3434,8 @@ struct Server::Impl final : core::EventSink {
     bool stopped = false;
     for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0) && !stopped; ++i) {
       const int32_t t = ev.tokens[i];
-      if (!ch.marks || std::find(mark_ids.begin(), mark_ids.end(), t) == mark_ids.end()) {
+      const auto at = ch.marks ? std::find(mark_ids.begin(), mark_ids.end(), t) : mark_ids.end();
+      if (at == mark_ids.end()) {
         ch.detok.push(t);
         continue;
       }
@@ -3439,12 +3444,16 @@ struct Server::Impl final : core::EventSink {
       if (stopped) break;
       ch.stop.flush(out_text);
       ch.parser->feed(out_text, deltas);
-      piece.clear();
-      tok.decode_piece(t, piece, false);
-      ch.parser->mark(piece, deltas);
-      if (g.tool_parse_log) ch.raw += out_text + piece;
+      if (g.tool_parse_log) ch.raw += out_text;
       piece.clear();
       out_text.clear();
+      const std::string& mark = marks[static_cast<size_t>(at - mark_ids.begin())];
+      std::string held;
+      stopped = ch.stop.feed(mark, held);  // a stop string can be a mark
+      if (stopped) break;
+      ch.stop.flush(held);
+      ch.parser->mark(mark, deltas);
+      if (g.tool_parse_log) ch.raw += mark;
     }
     if (!stopped) {
       if (final_event) ch.detok.flush(piece);
