@@ -2584,7 +2584,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   gdn_accept_max_ = amax;
   gdn_commit_ = sr == 1 && k_wide == ns;  // (an unequal step has sr >= 2: nothing committed, its 1-row segments replay)
   for (size_t c = 0; c < cards_.size(); ++c) k::w4a16_set_min_items(fab_.device(c), sopt_.w4_items);
-  const int64_t pos_bound = std::min<int64_t>(cap_, need);
+  // at least the step's rows (gqa_decode's rule): many very short sequences have more rows together than any has positions
+  const int64_t pos_bound = std::min<int64_t>(cap_, std::max<int64_t>(need, rows));
   if (tree_attn_ && selects_pages(pos_bound))  // the engine asks first (StepModelAdapter::verifies_trees)
     throw std::invalid_argument("qwen35 model: a tree step attends densely; this step passes the page budget of the selected attention");
   const int sel_pages = tree_attn_ ? 0 : attn_select();  // (submit_layers' rule: a tree step attends densely)
@@ -4466,7 +4467,7 @@ std::vector<std::vector<int32_t>> Model::mtp_run(const std::vector<const bf16 *>
         id[c] = mtp_->tokens(static_cast<int>(c), prev);
       }
     }
-    mtp_->pass(*head_, r, hh, id, rec, k == 0 ? code : 1, static_cast<int>(std::min<int64_t>(cap_, bound)), which, kv_only, k);
+    mtp_->pass(*head_, r, hh, id, rec, k == 0 ? code : 1, static_cast<int>(std::min<int64_t>(cap_, std::max<int64_t>(bound, r))), which, kv_only, k);
     if (!kv_only) q0.memcpy(mtp_drafts_ + k * k::kStepRows32, mtp_->tokens(0, which), static_cast<size_t>(r) * 4);
   }
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
