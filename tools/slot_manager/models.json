@@ -1,22 +1,22 @@
 {
-  "server": "/home/agents/asrock-llm/build/xenithium-upmerge-d2656c6a/xenithium-server",
+  "server": "$ROOT/build/xenithium-upmerge-d2656c6a/xenithium-server",
   "idle_minutes": 15,
   "load_timeout_s": 1200,
   "base_port": 8011,
-  "gpu_lock": "/home/agents/asrock-llm/gpu.lock",
+  "gpu_lock": "$ROOT/gpu.lock",
   "slot_locks": [
     [
-      "/home/agents/asrock-llm/slot0.lock"
+      "$ROOT/slot0.lock"
     ],
     [
-      "/home/agents/asrock-llm/slot1.lock"
+      "$ROOT/slot1.lock"
     ],
     [
-      "/home/agents/asrock-llm/slot2.lock",
-      "/home/agents/asrock-llm/gpu4.lock"
+      "$ROOT/slot2.lock",
+      "$ROOT/gpu4.lock"
     ],
     [
-      "/home/agents/asrock-llm/slot3.lock"
+      "$ROOT/slot3.lock"
     ]
   ],
   "shared_slots": [
@@ -25,7 +25,7 @@
   ],
   "idle_power": null,
   "session_days": 14,
-  "kv_store_dir": "/home/agents/asrock-llm/kv-store",
+  "kv_store_dir": "$ROOT/kv-store",
   "kv_store_disk_gib": 200,
   "max_waiting": 64,
   "card_vram_gib": 32,
@@ -40,10 +40,10 @@
         "qwen4-35b-a3b",
         "qwen4-35b-a3b-fp8"
       ],
-      "path": "/home/agents/asrock-llm/models/Qwen4-35B-A3B-FP8",
+      "path": "$ROOT/models/Qwen4-35B-A3B-FP8",
       "env": {
         "XEN_MODEL_ENV": "",
-        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/Qwen4-35B-A3B-DFlash2",
+        "XEN_DRAFTER_MODEL": "$ROOT/models/Qwen4-35B-A3B-DFlash2",
         "XEN_PREFILL_MERGE": "16",
         "XEN_PLE_RAM": "1",
         "XEN_DRAFTER_FEATURE": "attention-input",
@@ -170,10 +170,10 @@
         "muse-glimmer-1.5-30b",
         "muse-glimmer-1.5-30b-uncensored"
       ],
-      "path": "/home/agents/asrock-llm/models/Muse-Glimmer-1.5-30B-Uncensored",
+      "path": "$ROOT/models/Muse-Glimmer-1.5-30B-Uncensored",
       "env": {
         "XEN_MODEL_ENV": "",
-        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+        "XEN_DRAFTER_MODEL": "$ROOT/models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
       },
       "args": [
         "--tp",
@@ -250,10 +250,10 @@
         "qwen38",
         "qwen3.8-27b"
       ],
-      "path": "/home/agents/asrock-llm/models/Qwen3.8-27B-BF16-verified",
+      "path": "$ROOT/models/Qwen3.8-27B-BF16-verified",
       "env": {
         "XEN_MODEL_ENV": "",
-        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/qwen3.8-27b-dspine-b16"
+        "XEN_DRAFTER_MODEL": "$ROOT/models/qwen3.8-27b-dspine-b16"
       },
       "args": [
         "--tp",
@@ -354,14 +354,14 @@
         "note": "Above the limit of 0.02."
       },
       "unavailable": "DeepSeek waits for an engine correction",
-      "server": "/home/agents/asrock-llm/build/xenithium-unified/xenithium-server.w8-6500f3eb",
+      "server": "$ROOT/build/xenithium-unified/xenithium-server.w8-6500f3eb",
       "slots": 4,
       "context": 8192,
       "aliases": [
         "deepseek",
         "deepseek-v4.1"
       ],
-      "path": "/home/agents/asrock-llm/packs/deepseek-v4.1-flash",
+      "path": "$ROOT/packs/deepseek-v4.1-flash",
       "env": {
         "XEN_MODEL_ENV": "",
         "XEN_STEP_WAIT_MS": "5000",
@@ -404,7 +404,7 @@
         "--prefix-cache-gib",
         "64",
         "--mtp",
-        "/home/agents/asrock-llm/packs/deepseek-v4.1-flash/dspark_pinned"
+        "$ROOT/packs/deepseek-v4.1-flash/dspark_pinned"
       ]
     }
   }

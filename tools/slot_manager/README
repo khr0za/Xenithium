@@ -1,4 +1,5 @@
-Approved by the owner. Installed 2026-12-23 by core4/cbf469be for core4/1d4da84a. Do not replace or restart: ask core4/1d4da84a.
+The slot manager: one OpenAI-compatible API on port 8000 of the GPU computer, on loopback, the LAN and the tailnet, with a key.
+It loads a model when a request needs it, and unloads it after 15 minutes without a request. The calls are in API.md.
 
-This folder is the live slot manager: one OpenAI-compatible API on port 8000 of core5, on loopback, the LAN and the tailnet, with a key.
-The calls are in API.md. The source is the Xenithium repo, tools/slot_manager/. The service is asrock-llm.service.
+local.env holds the values of your computers: copy local.env.example. Git ignores it.
+deploy.sh puts files on the GPU computer. Without a GPU: python3 mock_manager.py, and the tests: python3 -m unittest test_slot_manager

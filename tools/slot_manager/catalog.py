@@ -1,9 +1,25 @@
 """The models and options that the manager offers. All values come from models.json and options.json."""
+import contextlib
 import json
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MIN_CONTEXT = 4096
+
+
+def load_config(path):
+    """models.json with "$ROOT" replaced: the folder above the one of the file. It holds the builds, the models and the lock files."""
+    with open(path) as f:
+        return json.loads(f.read().replace("$ROOT", os.path.dirname(os.path.dirname(os.path.abspath(path)))))
+
+
+def key_file():
+    """The file with the API key: from the environment, else from local.env, else api.key in this folder."""
+    found = None
+    with contextlib.suppress(FileNotFoundError), open(os.path.join(HERE, "local.env")) as f:
+        found = re.search(r'^KEY_FILE="?(.*?)"?$', f.read(), re.M)
+    return os.environ.get("KEY_FILE") or (found[1] if found else os.path.join(HERE, "api.key"))
 
 
 def variants(models):

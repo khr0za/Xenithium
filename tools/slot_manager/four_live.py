@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Runs on core5. Loads a model on each of the four slots through the live API, sends one chat to each at the same time, and unloads them.
+"""Runs on the GPU computer, from the folder of the live service. Loads a model on each of the four slots through the live API, sends one chat to each at the same time, and unloads them.
 usage: four_live.py [LIMIT_S]. It takes the reservation of slots 2 and 3 away, and puts it back at its end, also after a failure."""
 import concurrent.futures, datetime, glob, http.client, json, os, pathlib, subprocess, sys, time, zoneinfo
 
-KEY = pathlib.Path("/home/agents/.config/asrock-llm/api.key").read_text().strip()
+import catalog
+
+KEY = pathlib.Path(catalog.key_file()).read_text().strip()
 MODELS = {0: "qwen4-35b:fp8-bf16", 1: "muse-1.5:w8-bf16", 2: "qwen38-27b:w8-bf16", 3: "qwen4-35b:fp8-int8-v4"}
 WORDS = {0: "Oslo", 1: "Lisbon", 2: "Madrid", 3: "Vienna"}
 LAND = {0: "Norway", 1: "Portugal", 2: "Spain", 3: "Austria"}
-NOTE = "cards of art gen (cards 4 to 7), by decision of the lead 1d4da84a"
+NOTE = "cards of other work"  # If they have a note at the start, that one comes back.
 BUS = ["03", "07", "25", "29", "83", "87", "a3", "a7"]
 NODES = {os.path.realpath(f"/dev/dri/by-path/pci-0000:{b}:00.0-render"): i for i, b in enumerate(BUS)}
 END = time.time() + int(sys.argv[1] if len(sys.argv) > 1 else 660)
@@ -29,7 +31,7 @@ def call(method, path, body=None):
 
 def cards_of(slot):
     """The cards that the server of this slot has open."""
-    pid = int(pathlib.Path(f"/home/agents/asrock-llm/serve/run-manager/replica_{slot}.pid").read_text().split()[0])
+    pid = int(pathlib.Path(catalog.HERE, f"run-manager/replica_{slot}.pid").read_text().split()[0])
     return sorted({NODES[t] for link in glob.glob(f"/proc/{pid}/fd/*") if (t := os.readlink(link)) in NODES})
 
 def chat(slot):
@@ -47,6 +49,7 @@ try:
     now = slots()
     if any(s["model"] or s["state"] == "external" for s in now):
         sys.exit(f"not free: {[(s['slot'], s['state'], s['model'], s['note']) for s in now]}")
+    NOTE = next((s["note"] for s in now if s["state"] == "reserved"), NOTE)
     say("release", call("POST", "/manager/release", {"slots": [2, 3]})[0])
     t = time.time()
     for s, m in MODELS.items():

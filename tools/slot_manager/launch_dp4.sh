@@ -2,8 +2,8 @@
 # DP4 x TP2 launcher: 4 xenithium-server replicas (one card pair each) on ports 8001-8004 and dp4_router.py in front.
 set -euo pipefail
 
-ROOT=/home/agents/asrock-llm
 SERVE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+ROOT=$(dirname "$SERVE")
 M=$ROOT/models
 RUN=$SERVE/run
 LOGS=$SERVE/logs

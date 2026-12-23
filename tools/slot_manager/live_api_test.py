@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The calls of API.md with real models on core5. Start it with live_api_test.sh, which holds the locks. Each step has a time limit.
+"""The calls of API.md with real models on the GPU computer. Start it with live_api_test.sh, which holds the locks. Each step has a time limit.
 
 four      the four models at the same time (in groups, if fewer slots are free), one chat each, and only its own cards open
 busy      all loaded models answer, and a chat for one more model gets a refusal and unloads nothing
@@ -21,6 +21,8 @@ import subprocess
 import sys
 import threading
 import time
+
+import catalog
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUN = os.path.join(HERE, "run-manager")
@@ -351,8 +353,7 @@ def step_unload():
 
 def start():
     """Start the manager from this folder with its own ports. This test already holds the locks, so the manager must not take them."""
-    with open(os.path.join(HERE, "models.json")) as f:
-        config = json.load(f)
+    config = catalog.load_config(os.path.join(HERE, "models.json"))
     config.update(gpu_lock="", slot_locks=None, base_port=A.port + 11)
     if A.mock:
         config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=not A.no_pin)
@@ -376,7 +377,7 @@ def wait_up(p):
         if p.poll() is not None:
             sys.exit("the manager did not start: see logs/manager.log")
         try:
-            with open(os.environ.get("KEY_FILE") or os.path.expanduser("~/.config/asrock-llm/api.key")) as f:
+            with open(catalog.key_file()) as f:
                 KEY = f.read().strip()
             if call("GET", "/manager/state")[0] == 200:
                 break

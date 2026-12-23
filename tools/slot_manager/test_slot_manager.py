@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 
+import catalog
 import dp4_router
 import slot_manager
 from manager_http import managed_handler
@@ -386,8 +387,8 @@ class SlotManagerTest(unittest.TestCase):
 
     def test_real_models_file(self):
         """Each option has what the site needs, and each variant starts with its own flags."""
-        with open(os.path.join(HERE, "models.json")) as f:
-            config = {**json.load(f), "pin": False, "gpu_lock": None, "slot_locks": None}
+        config = {**catalog.load_config(os.path.join(HERE, "models.json")), "pin": False, "gpu_lock": None, "slot_locks": None}
+        self.assertNotIn("$ROOT", json.dumps(config))
         m = Manager(config, os.path.join(self.tmp, "real"))
         for i, spec in m.specs.items():
             for o in m.catalog.option_list(i):

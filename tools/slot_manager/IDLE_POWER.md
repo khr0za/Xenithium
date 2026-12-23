@@ -1,4 +1,4 @@
-# Idle power of the 8 cards on core5 (measured 2026-12-22, 9:46 PM to 9:55 PM EST)
+# Idle power of the 8 cards on the GPU computer (measured 2026-12-22, 9:46 PM to 9:55 PM EST)
 
 Result: with PCIe ASPM L1 on and `power/control=on`, card 2 went from 41.6 W to 5.8 W on 2026-12-23. The next section has the
 settings. No power setting is installed, and all values are back at their old values.
@@ -72,7 +72,7 @@ Card 4 (2026-12-23, 1:20 AM EST, corrected `idle_power.sh`, no model): `on` gave
 - `l1_speed_check.sh <cards> <command>` compares the model speed with the setting off and on, in the order A B A B. It stops at a new PCIe
   error bit or a kernel error. An error bit that was already set before the run cannot show a new error of the same type.
 - The slot manager applies the setting by itself when `models.json` has this key at the top level:
-  `"idle_power": "/home/agents/asrock-llm/serve/idle_power.sh"`. Add the key only after the speed check passes, then start the service again.
+  `"idle_power": "$ROOT/serve/idle_power.sh"`. Add the key only after the speed check passes, then start the service again.
   It does this at the start, after each unload for the cards of that slot, and each 5 minutes (`"idle_power_minutes"`) for each card that
   no process has open. It skips slots with a model, and it does nothing while another program holds `gpu.lock`. If a card does not take
   the setting (exit 2), the manager logs it and leaves that slot alone until the next start. Tested with mock servers only.
@@ -80,7 +80,7 @@ Card 4 (2026-12-23, 1:20 AM EST, corrected `idle_power.sh`, no model): `on` gave
 
 ## Probable cause (from public reports; the test above agrees with it)
 Arc Pro B-series cards lock in package state G2 at about 43 W, although the chip is idle. Healthy idle is state G8 at 0 to 8 W.
-Three things cause this, and core5 has all three:
+Three things cause this, and this computer has all three:
 1. ASPM L1 is off on all links from the CPU to the cards. One B70 owner saw a constant 46 to 47 W with L1 off, and low
    power only with L1 on [1]. A B60 on an AMD B550 board went from 33 W to 7 W in 2 minutes, and to 6 W in 10, with L1 alone [2].
 2. Runtime suspend (`power/control=auto`, D3hot) is worse than no suspend. Same card model as ours (1849:6025) on an AMD
@@ -110,7 +110,7 @@ keeps the BIOS value. So the two rows "ASPM L1" and the row "`auto` with L1 and 
   BIOS does not hide it alone. We found no AMD document that says if the silicon or AMD's common firmware is the reason.
 - If the SlimSAS cables carry CLKREQ# is unknown: no pin table was found. L1 does not need it. Only L1.1 and L1.2 do.
 - The energy counter is probably correct in the low state: three owners compared it with a wall meter. To prove it here, put a
-  wall meter on core5 and compare all 8 cards in the high and the low state. The memory temperature is a second proof: it
+  wall meter on the GPU computer and compare all 8 cards in the high and the low state. The memory temperature is a second proof: it
   falls from about 70 C to about 30 C. The board has no power reading of its own.
 - Driver here: kernel 7.0.0-48, GuC 70.58.0, DMC 2.6. The driver issues [3] and [4] are open. Intel asked owners on Dec 21 to try Windows
   driver 32.0.101.9261, which can bring new card firmware. No result is known.
@@ -162,12 +162,12 @@ We ran Chrome with `strace` and with all cards hidden:
 | `--disable-gpu` | no | yes |
 
 So no option or environment value that we tested keeps Chrome away from card 2. Hide the cards with `bwrap` (installed) instead.
-Save this as a script, and give its path as `CHROME` (the `pomerium-render` scripts use `executablePath: process.env.CHROME`):
+Save this as a script, and give its path as `CHROME`:
 
 ```bash
 #!/usr/bin/env bash
 N=/dev/dri/renderD129   # The one card that Chrome can use.
-exec bwrap --dev-bind / / --tmpfs /dev/dri --dev-bind $N $N /home/agents/pomerium-render/chrome-linux64/chrome "$@"
+exec bwrap --dev-bind / / --tmpfs /dev/dri --dev-bind $N $N /path/to/chrome "$@"
 ```
 
 - For no GPU, remove `--dev-bind $N $N`. Chrome then renders on the CPU, which is probably much slower.
@@ -180,4 +180,4 @@ exec bwrap --dev-bind / / --tmpfs /dev/dri --dev-bind $N $N /home/agents/pomeriu
 - The ASPM test changed `link/l1_aspm` and `link/l1_1_aspm` of the card's PCIe links for one period, and then put the
   old values back.
 - Limits: the periods are short (14 to 60 s), and the board has no BMC power reading, so the wall power is unknown.
-- Browsers from `/home/agents/pomerium-render` open the cards and wake them. Close them before you measure.
+- Browsers for tests open the cards and wake them. Close them before you measure.

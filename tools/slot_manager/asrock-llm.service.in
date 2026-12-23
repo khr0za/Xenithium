@@ -1,0 +1,28 @@
+# @NOTE@
+# install.sh fills in the values between @ signs. The unit runs in its own slice, inference.slice.
+[Unit]
+Description=Local LLM slot manager (OpenAI API on port 8000)
+Wants=network-online.target
+After=network-online.target tailscaled.service @AFTER@
+
+[Service]
+User=@RUN_USER@
+# The engine writes its hot-expert file to .cache in this folder.
+WorkingDirectory=@SERVE@
+Slice=inference.slice
+AllowedCPUs=0-23 48-71 96-119 144-167
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+# Four servers with 64 GiB of KV store each, plus about 21 GB of n-gram table for each Qwen4. DeepSeek is not in this sum. It needs more:
+# 189 GiB of engram tables, perhaps one copy for each socket.
+MemoryMax=400G
+OOMScoreAdjust=500
+ExecStartPre=@SERVE@/stop_dp4.sh @SERVE@/run-manager
+ExecStart=@SERVE@/start_manager.sh
+KillMode=mixed
+TimeoutStopSec=120
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

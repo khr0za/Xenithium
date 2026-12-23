@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Runs live_api_test.py on core5 with the GPU locks held until every model server is gone.
+# Runs live_api_test.py on the GPU computer with the GPU locks held until every model server is gone.
 # usage: live_api_test.sh UNTIL [live_api_test.py options]     UNTIL: end time in New York, for example 05:55, or +20 for 20 minutes after it gets the locks. env: WAIT_S=300, NO_LOCK=1 for --mock, or if the caller holds the locks
 set -uo pipefail
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-ROOT=/home/agents/asrock-llm
+ROOT=$(dirname "$HERE")
 if [ -z "${LIVE_LOCKED:-}" ] && [ -z "${NO_LOCK:-}" ]; then
   export LIVE_LOCKED=1
   LOCKS=()

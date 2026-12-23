@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Exit 0 if a chat or a load waits for cards in the live API (port 8000), else 1. Also 1 if the API does not answer.
 # A chat waits for cards if it is in "queue" and its model is on no slot. A load is in "queue" only while it waits for cards. Look before each test step.
-KEY=$(cat /home/agents/.config/asrock-llm/api.key)
+SERVE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+KEY_FILE=$SERVE/api.key
+[ ! -f "$SERVE/local.env" ] || . "$SERVE/local.env"
+KEY=$(cat "$KEY_FILE")
 curl -sf -m 5 -H @<(printf 'Authorization: Bearer %s' "$KEY") "${API:-http://127.0.0.1:8000}/manager/state" | python3 -I -c '
 import json, sys
 try: s = json.load(sys.stdin)

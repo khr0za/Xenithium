@@ -543,13 +543,13 @@ def follow_addresses(servers, port, handler, find=local_addresses):
 
 
 def serve_managed(args):
+    from catalog import load_config
     from manager_http import managed_handler
     from slot_manager import Manager
 
     with open(args.api_key_file) as f:
         api_key = f.read().strip()
-    with open(args.manage) as f:
-        config = json.load(f)
+    config = load_config(args.manage)
     manager = Manager(config, os.path.join(os.path.dirname(os.path.abspath(__file__)), "run-manager"))
     done = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

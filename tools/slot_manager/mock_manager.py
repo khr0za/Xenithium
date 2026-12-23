@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """The slot manager with stand-in model servers, to build a client against it: no GPU, no model files. API.md says how to use it."""
 import argparse
-import json
 import os
 import random
 import shutil
@@ -10,6 +9,7 @@ import sys
 import tempfile
 import threading
 
+from catalog import load_config
 from dp4_router import Server
 from manager_http import managed_handler
 from slot_manager import Manager
@@ -44,8 +44,7 @@ def main():
     ap.add_argument("--kv-tokens", type=int, help="KV limit of each copy. A small number makes a queue easy to see")
     ap.add_argument("--all-models", action="store_true", help="also offer the models that are not installed yet, for example the 8-card one")
     A = ap.parse_args()
-    with open(os.path.join(HERE, "models.json")) as f:
-        config = json.load(f)
+    config = load_config(os.path.join(HERE, "models.json"))
     tmp = tempfile.mkdtemp(prefix="mock-manager-")
     config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=False, idle_minutes=A.idle_minutes, base_port=A.port + 11, gpu_lock=None, slot_locks=None)
     for spec in config["models"].values():

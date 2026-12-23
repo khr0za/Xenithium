@@ -1,6 +1,6 @@
 # The API of the local model server
 
-One server on port 8000 of core5 gives an OpenAI-compatible API and the calls that manage the models. This file is the contract for the chat site.
+One server on port 8000 of the GPU computer gives an OpenAI-compatible API and the calls that manage the models. This file is the contract for the chat site.
 The mock (below) runs the same manager code with stand-in model servers, so both give the same answers.
 
 - Every call except `GET /health` needs `Authorization: Bearer <key>`. The key stays on the site's server side. A browser must never see it.
@@ -233,7 +233,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 ## Other calls
 
 - `GET /health`: `{"status": "ok"}`, no key.
-- **Tests on core5 and this server** keep out of each other's way with lock files in `/home/agents/asrock-llm/`:
+- **Tests on the same computer and this server** keep out of each other's way with lock files in the folder that holds `serve/`:
   - A test on some cards takes the lock of each slot that it touches, for example `flock --no-fork slot0.lock <command>`. Slot 2 is `slot2.lock`, and also `gpu4.lock`. The other slots stay in service.
   - A test on all cards takes `gpu.lock`. Then no model can load anywhere.
   - A loaded model holds the lock of its slot, and shares `gpu.lock`. So a test waits until the model unloads.
