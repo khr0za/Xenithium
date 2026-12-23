@@ -120,7 +120,7 @@ class SiteTest(unittest.TestCase):
         sent = FakeApi.seen[0]
         self.assertEqual(sent["messages"], [{"role": "system", "content": "Be short."}, {"role": "user", "content": "hi"}])
         self.assertEqual(sent["temperature"], 0.5)
-        self.assertEqual(sent["max_tokens"], 32000)
+        self.assertEqual((sent["max_tokens"], sent["priority"]), (32000, "chat"))
         self.assertNotIn("context", sent)  # An option of the load, not of the request.
 
     def test_the_session_key_stays_the_same_and_the_api_key_stays_on_the_server(self):

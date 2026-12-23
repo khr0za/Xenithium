@@ -232,8 +232,10 @@ class Api:
         return {
             "id": m["id"], "root": m.get("root", m["id"]), "title": m["name"], "name": names[m["id"]],
             "quant": m["weight_quant"], "kv": m["kv_format"], "default": m.get("default", False),
-            "context": m["context"], "drafter": m.get("drafter"), "images": bool(m.get("images")),
+            "context": m["context"], "drafter": m.get("drafter"), "images": m.get("images") is True,
+            "uncensored": m.get("abliterated") is True,
             "kld": (m.get("kld") or {}).get("value"), "kld_unit": (m.get("kld") or {}).get("unit"), "speed": speed.get("1"),
+            "chat_speed": (m.get("speed") or {}).get("normal_chat"),
             "long_chats": m.get("long_chats"),
             "live_speed": sum((s.get("tokens_per_s") or {}).get("answer") or 0 for s in slots),
             "cards_needed": m["cards_needed"], "cards": sorted(c for s in slots for c in s["cards"]), "state": m["state"],
@@ -330,7 +332,7 @@ class Api:
             raise ApiError("Select a model first.")
         known = self.fresh("/manager/options?model=" + urllib.parse.quote(chat["model"], safe=""), 60)["options"]
         scopes = {o["key"]: o["scope"] for o in known}
-        sees = any(m["id"] == chat["model"] and m.get("images") for m in self.fresh("/manager/state", 1.5)["models"])
+        sees = any(m["id"] == chat["model"] and m.get("images") is True for m in self.fresh("/manager/state", 1.5)["models"])
         options = {"max_tokens": MAX_TOKENS, **chat["options"], **(self.less_thinking(known) if less else {})}
         messages = [{"role": "system", "content": options["system"]}] if options.get("system") else []
         for m in history:
@@ -347,7 +349,7 @@ class Api:
             last = messages[-1]
             last["content"] = last["content"] + NOTES % thoughts if isinstance(last["content"], str) else [*last["content"], {"type": "text", "text": NOTES % thoughts}]
         return {**{k: v for k, v in options.items() if scopes.get(k) == "request"}, "model": chat["model"], "messages": messages,
-                "session_id": chat["session_key"], "stream": True, "stream_options": {"include_usage": True}}
+                "session_id": chat["session_key"], "priority": "chat", "stream": True, "stream_options": {"include_usage": True}}
 
     def chat(self, body):
         return ChatStream(self, body)

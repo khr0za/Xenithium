@@ -91,10 +91,13 @@ details.thinking div { border-left: 3px solid var(--line); padding-left: 14px; w
 /* Composer */
 #composer { width: 100%; max-width: 852px; margin: 0 auto; padding: 8px 16px calc(14px + env(safe-area-inset-bottom)); }
 #composer textarea, .user textarea { display: block; width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--back); resize: none; max-height: 40dvh; margin-bottom: 8px; }
-#model { flex: 0 1 auto; min-width: 0; max-width: 330px; text-overflow: ellipsis; }
+#model { flex: 0 1 auto; min-width: 0; max-width: 480px; text-overflow: ellipsis; }
 #pictures { display: flex; gap: 8px; flex-wrap: wrap; }
 #pictures figure { margin: 0 0 8px; }
 #pictures img { height: 80px; }
+#blind { margin: 0 0 8px; }
+#composer.drop { outline: 3px dashed var(--accent); outline-offset: -3px; }
+.mark { font-size: 16px; color: var(--soft); white-space: nowrap; }
 
 /* Models */
 #models { flex: 1; overflow-y: auto; padding: 24px; }
