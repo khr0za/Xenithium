@@ -63,7 +63,7 @@ inline constexpr int kMoeMaskBits = 32;                      // rows per word of
 inline constexpr int kMoeMaskWords = kMoeRows / kMoeMaskBits;  // words of a slot's row mask at the capacity
 
 // The routed experts' weight format (MoeShape::format).
-enum class MoeWeightFormat : uint8_t { w4, fp8, i8 };
+enum class MoeWeightFormat : uint8_t { w4, fp8, i8, i8g32 };
 
 enum class MoeRouteMode : uint8_t { softmax_topk = 0, sigmoid_norm = 1, sqrt_softplus_norm = 2 };  // 0 = the Qwen3-Next route above
 
@@ -119,6 +119,7 @@ struct MoeShape {
   MoeWeightFormat format = MoeWeightFormat::w4;
   bool fp8() const { return format == MoeWeightFormat::fp8; }
   bool i8() const { return format == MoeWeightFormat::i8; }
+  bool i8g32() const { return format == MoeWeightFormat::i8g32; }  // int8 codes, a bf16 scale per 32 k: the FP8 kernels' other weight form
   bool w8() const { return format != MoeWeightFormat::w4; }  // an 8-bit format: its own routed kernels
   // 8-bit formats, decode: the shared slot's work-groups lead the routed experts' gate_up and down launches (two graph
   // nodes fewer per layer and card). Off = the shared slot by its own two launches (moe.cpp's, as before).
