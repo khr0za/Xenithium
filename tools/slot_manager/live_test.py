@@ -4,6 +4,7 @@
   live_test.py idle            load on request, two models at the same time, idle unload, watts before and after (the goal)
   live_test.py pair44          Qwen4 on one socket and Muse on the other
   live_test.py four            16 Qwen4 streams, which must start 4 pairs
+  live_test.py crash           kill the manager while a model is loaded: stop_dp4.sh, which the service runs first, must stop the server
   live_test.py refuse          200 requests without a correct key, and other early errors. No model loads, so it takes no lock
   live_test.py context MODEL N one request of about N tokens, with the model's context set to N + 8192, then the idle unload
 """
@@ -11,7 +12,7 @@ import argparse, http.client, json, math, os, re, shlex, subprocess, sys, thread
 from collections import Counter
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-ap.add_argument("step", choices=["idle", "pair44", "four", "context", "refuse"])
+ap.add_argument("step", choices=["idle", "pair44", "four", "context", "refuse", "crash"])
 ap.add_argument("rest", nargs="*")
 ap.add_argument("--ssh", default="agents@core5", help="core5 for ssh")
 ap.add_argument("--host", help="core5's address for the API (default: its LAN address now)")
@@ -30,7 +31,7 @@ A = ap.parse_args()
 if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
 Q, M = A.models.split(",")
-ONLY = [] if A.step == "refuse" else [int(x) for x in (A.only or ("0" if A.step == "context" else "0,1,2,3")).split(",")]
+ONLY = [] if A.step == "refuse" else [int(x) for x in (A.only or ("0" if A.step in ("context", "crash") else "0,1,2,3")).split(",")]
 KEY = None
 BEGAN = 0  # when the step got gpu.lock
 PID = None  # flock on core5, which becomes `timeout` and passes SIGTERM to the manager
@@ -318,6 +319,21 @@ def step_four():
     sums((Q,), 16)
     servers()
     unload()
+
+
+def step_crash():
+    start()
+    r = chat(M, "What is the capital of France? Answer in one word.", 2000, 120)
+    show(r)
+    servers()
+    pid = server_pids()[ONLY[0]][1]
+    manager = ssh(f"ss -ltnpH 'sport = :{A.port}' | grep -o 'pid=[0-9]*' | sort -u | cut -d= -f2")
+    if not manager.isdigit():
+        sys.exit(f"FAIL: cannot find the manager's PID: {manager!r}")
+    alive = f"kill -0 {pid} 2>/dev/null && echo alive || echo gone"
+    print("manager", manager, "gets SIGKILL. 3 s later the server is", ssh(f"kill -9 {manager}; sleep 3; {alive}"), flush=True)
+    out = ssh(f"{A.serve}/stop_dp4.sh {A.serve}/run-manager; echo exit $?; {alive}; pgrep -x bwrap -a | grep -- '--port 80' | cut -c1-120; ls {A.serve}/run-manager")
+    print("PASS" if "exit 0\ngone" in out and "bwrap" not in out else "FAIL", "stop_dp4.sh after a manager crash:", out, flush=True)
 
 
 def step_context():
