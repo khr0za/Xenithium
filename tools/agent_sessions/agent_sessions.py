@@ -59,6 +59,25 @@ RUNNER_TOOLS = [
 
 # ---------------------------------------------------------------- what a session sends
 
+def call(name, content="", **arguments):
+    return {"role": "assistant", "content": content, "tool_calls": [{"id": f"call-{name}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+
+# One right turn (two for a coder) before the first real one: the model keeps the form of its first answers.
+EXAMPLE = {
+    "runner": [
+        {"role": "user", "content": "Step 0. Text of the page:\nWelcome. Signed in as admin.\nWrite about 20 words about the page, then call the tool click with the point of the button start."},
+        call("click", "The page is the start page of the back office. It greets the admin user and shows one large button with the label start in the middle.",
+             description="the button start", x=500, y=512),
+        {"role": "tool", "tool_call_id": "call-click", "content": "Done."}],
+    "coder": [
+        {"role": "user", "content": "Part 0, an example.\n```cpp\nint half(int x) { return x / 2; }\n```\nCall read_next with the code word example and a note of about 20 words about errors and weak places in this part. Quote its names."},
+        call("read_next", code_word="example", note="half(int x) rounds towards zero, so half(-3) gives -1 and not -2. The name hides this, and no comment tells the caller about negative values of x."),
+        {"role": "tool", "tool_call_id": "call-read_next", "content": "Part 0, a second example.\n```cpp\nint twice(int x) { return x * 2; }\n```\nCall edit_file with the code word second and new_text: the first complete function or declaration of this part, about 4 lines, with better names and comments."},
+        call("edit_file", path="example.cpp", code_word="second", new_text="// Twice the value. The caller keeps `value` below INT_MAX / 2.\nint doubled(int value) {\n  return value * 2;\n}"),
+        {"role": "tool", "tool_call_id": "call-edit_file", "content": "The example ends here."}]}
+
+
 def read_all(folder, pattern, longest_line=180):
     out = []
     for path in sorted(glob.glob(os.path.join(folder, pattern), recursive=True)):
@@ -150,7 +169,7 @@ class Session:
 
     def messages(self, answers):
         """The chat before answer number len(answers)."""
-        out, now = [{"role": "system", "content": self.system}], len(answers)
+        out, now = [{"role": "system", "content": self.system}, *EXAMPLE[self.kind]], len(answers)
         for i in range(now + 1):
             content = self.parts[i][0]
             if self.a.keep and i <= now - self.a.keep:  # old pictures and results leave the chat
