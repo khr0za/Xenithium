@@ -68,8 +68,8 @@ class Rules(unittest.TestCase):
             self.assertNotIn(word, saved)
 
     def test_many_equal_lines_become_one_event(self):
-        got = w.merge(events([KERNEL[2]] * 1000 + [KERNEL[0]], True, 0.001))
-        self.assertEqual([(e["kind"], e.get("n", 1)) for e in got], [("card_memory_fault", 1000), ("card_timeout", 1)])
+        got = w.merge(events([KERNEL[2]] * 1000 + [KERNEL[0]], True, 0.001) + events([SERVER[10]] * 2))
+        self.assertEqual([(e["kind"], e.get("n", 1)) for e in got], [("card_memory_fault", 1000), ("card_timeout", 1), ("service_start", 1), ("service_start", 1)])
 
 
 class UnusedCards(unittest.TestCase):
@@ -146,7 +146,7 @@ class Report(unittest.TestCase):
         ranks = [p["rank"] for p in x["problems"]]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertEqual((x["requests"], x["errors"], x["restarts"]), (6, 3, 1))
-        self.assertIn("150 tok/s, expected 300 with 4.0 requests", next(p for p in x["problems"] if p["cause"].endswith("slower than expected: qwen4-35b:fp8-bf16"))["example"]["text"])
+        self.assertIn("expected 300 tok/s with 4.0 requests", next(p for p in x["problems"] if p["cause"].endswith("slower than expected: qwen4-35b:fp8-bf16"))["example"]["text"])
 
     def test_failed_request_and_card_state(self):
         text = w.show(self.make(), len(CARDS))

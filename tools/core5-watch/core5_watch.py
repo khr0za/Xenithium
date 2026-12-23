@@ -149,10 +149,10 @@ def parse(record, cards, unit, idle_unit):
 
 def merge(events):
     """The driver can write 1,000 equal lines in one second. Make one event with a count of them."""
-    out, seen = [], {}
+    out, seen, kernel = [], {}, {k for k, _ in KERNEL}
     for e in events:
-        key = None if e["kind"] == "request" else (e["kind"], e.get("card"), e.get("who"), e.get("model"))
-        if key and key in seen:
+        key = (e["kind"], e.get("card"), e.get("who")) if e["kind"] in kernel else None
+        if key and key in seen and e["t"] - seen[key]["t"] < 10:
             seen[key].update(n=seen[key].get("n", 1) + 1, last=e["t"])
         else:
             out.append(e)
@@ -355,7 +355,7 @@ class Journal:
     def __init__(self, cfg):
         self.cfg, self.state, self.data = cfg, f"{cfg['dir']}/state.json", b""
         self.old = json.loads(read(self.state)) if os.path.exists(self.state) else {}
-        self.boot = self.old.get("boot")
+        self.boot, self.more = self.old.get("boot"), False
         start = ["--after-cursor", self.old["cursor"]] if self.old else ["--since", "24 hours ago"]
         self.process = subprocess.Popen(
             ["journalctl", "-q", "-f", "--no-tail", "-o", "json", "--output-fields=MESSAGE,_TRANSPORT,_SYSTEMD_UNIT", *start,
@@ -365,8 +365,10 @@ class Journal:
 
     def take(self):
         """The new events, and the state to save after they are in the file."""
+        size = len(self.data)
         while chunk := self.process.stdout.read(1 << 20):
             self.data += chunk
+        self.more = len(self.data) - size >= 1 << 15  # The pipe was nearly full: old records come now.
         if self.process.poll() is not None:
             sys.exit(f"journalctl ended with code {self.process.returncode}")  # systemd starts this program again.
         *lines, self.data = self.data.split(b"\n")
@@ -403,7 +405,8 @@ def collect(cfg):
     next_cards = next_system = time.monotonic()
     while True:
         if wait.select(max(0, next_cards - time.monotonic())):
-            time.sleep(0.5)  # A fault often brings many lines. Take them together.
+            if not journal.more:
+                time.sleep(0.5)  # A fault often brings many lines. Take them together.
             events, state = journal.take()
             for e in events:
                 if e["kind"] == "engine_crash" and "slots" in e and cfg["engine_logs"]:
@@ -501,25 +504,32 @@ def report(cfg, hours, last, now=None):
         for r in rs:
             add("many_4xx" if len(rs) >= 10 else "http_4xx", f"{status} {why}", r)
     for r in timed:
+        if r["answer"] < 200:  # The speed of a short answer says little.
+            continue
         n = max(1, r.get("streams") or streams_of(r, timed))
         want = expected_speed(models, r["model"], n)
         if want and r["answer_tok_s"] < cfg["slow_share"] * want:
             share = r["answer_tok_s"] / want
             worst = share < slowest.get(r["model"], 9)
             slowest[r["model"]] = min(share, slowest.get(r["model"], 9))
-            add("slow", r["model"], {**r, "text": f"{r['answer_tok_s']} tok/s, expected {want:.0f} with {n:.1f} requests at a time"}, r["t"] - r["answer"] / r["answer_tok_s"] / 2, better=worst)
+            add("slow", r["model"], {**r, "text": f"expected {want:.0f} tok/s with {n:.1f} requests at a time"}, r["t"] - r["answer"] / r["answer_tok_s"] / 2, better=worst)
     for e in events:
         kind = e["kind"]
         if kind in LOG_FAULTS:
-            where = [f"card {e['card']}"] if "card" in e else []
-            words = ("cause",) if kind == "server_exception" else ("model", "who")
-            detail = ", ".join(where + [str(e[k]) for k in words if k in e])
-            add(kind, detail, e, n=e.get("n", 1), last=e.get("last"))
+            words = {"server_exception": ("cause",), "card_reset": ()}.get(kind, ("model", "who"))
+            detail, n = ", ".join(str(e[k]) for k in words if k in e), e.get("n", 1)
+            add(kind, detail, e, n=n, last=e.get("last"))
+            if "card" in e:
+                per_card = found[kind, detail].setdefault("per_card", {})
+                per_card[str(e["card"])] = per_card.get(str(e["card"]), 0) + n
         elif kind == "load_ready" and e["seconds"] and int(e["seconds"]) > cfg["slow_load_s"]:
             add("slow_load", e["model"], e)
         elif kind == "load_wait":
             waits[e["model"]] = e
-        if kind in ("load_start", "load_failed") and (w := waits.pop(e["model"], None)) and e["t"] - w["t"] > cfg["long_wait_s"]:
+        if kind == "service_start":
+            waits.clear()
+        if kind in ("load_start", "load_failed") and (w := waits.pop(e["model"], None)) and cfg["long_wait_s"] < e["t"] - w["t"] < 1300:
+            # The server ends a wait after 1,200 s, and it does not log a wait that a user cancels.
             add("long_wait", f"a load of {e['model']}", {**w, "text": f"waited {e['t'] - w['t']:.0f} s"})
     for s in system:
         if not s["health"]["ok"]:
@@ -615,6 +625,8 @@ def show(x, total):
     for i, p in enumerate(x["problems"], 1):
         e = p["example"]
         out += ["", f"{i}. {p['cause']}", f"   {p['count']} time{'s' if p['count'] > 1 else ''}, first {when(p['first'])}, last {when(p['last'])}"]
+        if "per_card" in p:
+            out.append("   " + ", ".join(f"card {c}: {n}" for c, n in sorted(p["per_card"].items())))
         example = [f"request {e['id']}: {request_text(e)}"] if e.get("kind") == "request" else []
         out.append(f"   Example: {when(e['t'])}" + "".join(f", {t}" for t in example + ([e["text"]] if e.get("text") else [])))
         out += [f"     engine: {t}" for t in e.get("engine_log", [])]

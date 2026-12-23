@@ -44,5 +44,5 @@ reads nothing more. Do not add a read of hwmon, frequency or PCIe link files out
 
 - The firmware of this board keeps the PCIe error reports (AER) for itself. So the kernel log can miss PCIe errors.
 - An answer is slow if it has less than 70% of the speed in `models.json` for the same number of requests at a time. There is no check for
-  a variant without a speed in that file, or for an answer below 50 tokens.
+  a variant without a speed in that file, or for an answer below 200 tokens.
 - `refused_logged: false` in the settings: the server does not log a request that it refuses before it selects a model. The report then says so.
