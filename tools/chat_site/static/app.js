@@ -397,7 +397,7 @@ function modelRow(m) {
     el('td', { class: 'name' }, el('b', {}, m.title),
       el('small', { class: colour }, m.available ? STATES[m.state] + (m.cards.length ? ` on ${cardsText(m.cards)}` : '') : `Not available: ${m.why}`),
       m.unload_in_s !== null && el('small', {}, `Unloads in ${Math.max(1, Math.round(m.unload_in_s / 60))} minutes without a request`),
-      m.waiting > 0 && el('small', {}, `${m.waiting} requests wait`), m.error && el('small', { class: 'bad' }, `The last load failed: ${m.error}`),
+      m.waiting > 0 && el('small', {}, m.waiting === 1 ? '1 request waits' : `${m.waiting} requests wait`), m.error && el('small', { class: 'bad' }, `The last load failed: ${m.error}`),
       m.progress && el('small', {}, `${m.progress.text}. ${progressText(m.progress)}`), m.progress && m.progress.percent !== null && el('progress', { max: 100, value: m.progress.percent })),
     cell('Weights', m.quant), cell('KV cache', m.kv), cell('Context, tokens', m.context && number(m.context)),
     cell('Long chats at once', m.long_chats && el('span', {}, number(m.long_chats.count), el('small', {}, `of ${number(m.long_chats.tokens_each)} tokens`))),
@@ -571,6 +571,7 @@ async function route() {
   $('models').hidden = !models;
   if (models) {
     showModels();
+    showChats().catch(() => {});
     return poll();
   }
   if ((id || null) !== (chat?.id || null) || !$('log').childElementCount) await open(id);
