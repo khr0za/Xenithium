@@ -884,6 +884,21 @@ int main(int argc, char **argv) {
     run_parse("Hello[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}", true, true, r1, c1, tc1);
     check(tc1.empty() && c1 == "Hello", "mistral_v15: tool_choice none drops calls");
 
+    // Marks by token: their letters in ordinary text end no call and open no reasoning
+    {
+      const auto p = mf->parser(false, true);
+      std::vector<text::Delta> ds;
+      const std::string quoted = "[TOOL_CALLS] [ARGS] [THINK] [/THINK] [CALL_ID]", args = "{\"query\": \"" + quoted + "\"}";
+      check(p->by_tokens(), "mistral_v15: marks by token");
+      p->mark("[THINK]", ds), p->feed("about " + quoted, ds), p->mark("[/THINK]", ds), p->feed("See " + quoted + ".", ds);
+      p->mark("[TOOL_CALLS]", ds), p->feed("web_search", ds), p->mark("[ARGS]", ds);
+      for (const char c : args) p->feed(std::string_view(&c, 1), ds);
+      p->finish(ds);
+      std::string r, c, a;
+      for (const auto &d : ds) (d.kind == text::Delta::reasoning ? r : d.kind == text::Delta::content ? c : a) += d.kind == text::Delta::tool_start ? "" : d.text;
+      check(r == "about " + quoted && c == "See " + quoted + "." && a == args && p->tool_calls() == 1, "mistral_v15: the letters of a mark are text");
+    }
+
     // The prompts of mistral-common 1.13.1 (tekken v15) for OpenAI chats: tools, calls, results, thoughts, messages in a row, images
     std::ifstream in(default_golden("chat_golden_nemochonk.json"));
     const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());

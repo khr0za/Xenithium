@@ -537,6 +537,7 @@ struct Server::Impl final : core::EventSink {
     int64_t drafted_tokens = 0, accepted_tokens = 0;
     const char* finish = "stop";
     text::Detokenizer detok;
+    bool marks = false;  // the parser takes its markup as tokens (OutputParser::by_tokens)
     text::StopMatcher stop;
     std::unique_ptr<text::OutputParser> parser;
     // Accumulators.
@@ -2821,6 +2822,7 @@ struct Server::Impl final : core::EventSink {
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
+        ch->marks = ch->parser->by_tokens();
         ch->detok.keep_special(parser_markup);  // the parser reads the markup as text
       }
       ch->echo_text = p.prompt_text;
@@ -3419,17 +3421,35 @@ struct Server::Impl final : core::EventSink {
         else add_completion_lp(ch, ev.tokens[i], &ev.logprobs[static_cast<size_t>(i)]);
       }
 
-    std::string piece;
-    for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0); ++i) ch.detok.push(ev.tokens[i]);
-    if (final_event) ch.detok.flush(piece);
-    else ch.detok.take(piece);
-
-    std::string out_text;
-    const bool stopped = ch.stop.feed(piece, out_text);
-    if (final_event && !stopped) ch.stop.flush(out_text);
+    std::string piece, out_text;
+    std::vector<text::Delta> deltas;
+    bool stopped = false;
+    for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0) && !stopped; ++i) {
+      const int32_t t = ev.tokens[i];
+      if (!ch.marks || std::find(parser_markup.begin(), parser_markup.end(), t) == parser_markup.end()) {
+        ch.detok.push(t);
+        continue;
+      }
+      ch.detok.flush(piece);  // the text before the mark, then the mark
+      stopped = ch.stop.feed(piece, out_text);
+      if (stopped) break;
+      ch.stop.flush(out_text);
+      ch.parser->feed(out_text, deltas);
+      piece.clear();
+      tok.decode_piece(t, piece, false);
+      ch.parser->mark(piece, deltas);
+      if (g.tool_parse_log) ch.raw += out_text + piece;
+      piece.clear();
+      out_text.clear();
+    }
+    if (!stopped) {
+      if (final_event) ch.detok.flush(piece);
+      else ch.detok.take(piece);
+      stopped = ch.stop.feed(piece, out_text);
+      if (final_event && !stopped) ch.stop.flush(out_text);
+    }
     const bool finishing = final_event || stopped;
 
-    std::vector<text::Delta> deltas;
     if (ch.parser) {
       if (g.tool_parse_log) ch.raw += out_text;
       ch.parser->feed(out_text, deltas);

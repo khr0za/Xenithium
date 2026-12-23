@@ -72,6 +72,10 @@ class OutputParser {
   // Tool-call markup was seen (a call, possibly dropped: no tools, a malformed call); a
   // non-streaming result strips the content then (finish_content).
   virtual bool tool_markup() const { return tool_calls() > 0; }
+  // Marks by token: after by_tokens() returned true, the caller gives each special token of the markup to mark(), and feed()
+  // reads text only. The same letters in ordinary tokens (a file about this format) are then text and end no call.
+  virtual bool by_tokens() { return false; }
+  virtual void mark(std::string_view literal, std::vector<Delta> &out) { feed(literal, out); }
 };
 
 class ChatFormat {
