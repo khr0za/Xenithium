@@ -20,11 +20,13 @@ slot had, and the next turn continues at the same `R` as without a restart.
 DeepSeek-V4.1-Flash: all cards of a pipeline stage hold the same bytes, so a file has one part for each stage, and a load
 writes it to every card of the stage. The store stays off when its KV pages have a tier in RAM. Not run on the cards yet.
 
-| model, BF16 KV, 2 cards | KV per token | one state |
-|---|---:|---:|
-| Qwen4-35B-A3B | 21.4 KiB (400K tokens: 8.2 GiB) | 74.5 MiB |
-| Qwen3.8-27B | 66.0 KiB (240K tokens: 15.1 GiB) | 309.3 MiB |
-| Muse-Glimmer-1.5-30B | 13.0 KiB (400K tokens: 5.0 GiB) | 122.9 MiB |
+Per token on 2 cards, all cards together:
+
+| model | BF16 KV | int8 KV | int8-v4 KV | one state |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B | 21.4 KiB (400K tokens: 8.2 GiB) | 11.4 KiB | 9.1 KiB | 74.5 MiB |
+| Qwen3.8-27B | 66.0 KiB (240K tokens: 15.1 GiB) | 34.5 KiB | 27.3 KiB | 309.3 MiB |
+| Muse-Glimmer-1.5-30B | 13.0 KiB (400K tokens: 5.0 GiB) | 6.7 KiB | not a format of this model | 122.9 MiB (int8: 84.0 MiB) |
 
 ## Speed
 
