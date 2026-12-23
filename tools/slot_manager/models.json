@@ -21,7 +21,8 @@
         "XEN_PREFILL_MERGE": "16",
         "XEN_PLE_RAM": "1",
         "XEN_DRAFTER_FEATURE": "attention-input",
-        "XEN_DRAFT_GRAPHS": "160"
+        "XEN_DRAFT_GRAPHS": "160",
+        "XEN_PREFILL_OWNER_ROWS": "1"
       },
       "args": [
         "--tp",
