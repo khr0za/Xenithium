@@ -263,7 +263,9 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
     auto &q = fab_.compute(c);
     const MlpLora *lora = w[c].lora;
     if (w[c].dense()) {
-      if (fused_ && w[c].gate_up_d.kind == kernels::DenseKind::i8g32) {  // swiglu in the gate|up epilogue (same bits)
+      // swiglu in the gate|up epilogue (same bits). Not at 17-32 rows: there w8g32_gemm reads each weight tile once for both
+      // 16-row halves of a step, the fused launch once per half (Muse at 8 and 16 streams: 7-9 % slower, measured).
+      if (fused_ && rows <= 16 && w[c].gate_up_d.kind == kernels::DenseKind::i8g32) {
         ev_[c].gu = ev_[c].silu = kernels::w8g32_gemm_swiglu(q, rows, x[c], w[c].gate_up_d, k.silu, k.h, gu_ksplit);
       } else {
         ev_[c].gu = kernels::dense_gemm(q, rows, x[c], w[c].gate_up_d, k.gu, gu_ksplit);
