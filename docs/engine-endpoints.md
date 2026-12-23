@@ -235,6 +235,7 @@ The chats that the server can continue without a new read of their history (`doc
 - `id` is the `session_id` that the requests gave. `unnamed` sums up the chats without one.
 - `tokens` is the length of the chat's longest branch. `level` is the fastest level that holds its newest state:
   `cards`, `ram` or `disk`. `bytes` is its size on disk, files that it shares with other chats included.
+  `expires_at_ms` is `null` for a chat that is only on the cards.
 - `store` is `null` when the KV store is off. `disk_bytes` counts the whole folder, all models. The counters start at 0
   with the server.
 

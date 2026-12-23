@@ -275,6 +275,7 @@ void BatchEngine::store_stop() {
 // ---- sessions ----
 
 std::vector<SessionInfo> BatchEngine::sessions() const {
+  if (store_) store_->refresh();  // chats of other servers
   std::vector<SessionInfo> v = store_ ? store_->sessions() : std::vector<SessionInfo>{};
   std::lock_guard<std::mutex> lk(stats_mu_);
   for (const SessionInfo &c : sessions_pub_) {
@@ -293,6 +294,7 @@ std::vector<SessionInfo> BatchEngine::sessions() const {
 
 bool BatchEngine::delete_session(const std::string &id) {
   if (id.empty()) return false;
+  if (store_) store_->refresh();
   bool known = store_ && store_->erase_session(id);
   {
     std::lock_guard<std::mutex> lk(stats_mu_);

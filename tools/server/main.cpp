@@ -196,8 +196,8 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
 
 // What stands for a model, drafter or adapter folder in the KV store's layout: its weights id with the size and time of
 // each safetensors file, else (no config.json or no safetensors: an adapter, a pack) those of all its files. The times are
-// in because the weights id reads no tensor: a retrained or abliterated copy of a checkpoint has the same headers and
-// sizes. A value that names no folder or file ("self") stands for itself.
+// in because the weights id reads no tensor: a retrained copy of a checkpoint can have the same headers and sizes. A
+// value that names no folder or file ("self") stands for itself.
 std::string content_id(const std::string &path, const std::optional<std::string> &weights) {
   namespace fs = std::filesystem;
   std::error_code ec;
