@@ -18,6 +18,14 @@ MESSAGES = {  # The API's own message follows where it helps.
 WITH_REASON = {"slots_busy": "No cards are free for this model.", "load_failed": "The model did not load.",
                "model_not_available": "This model is not available.", "no_answer": "The model stopped."}
 COMMON = ("system", "thinking", "temperature", "top_p", "max_tokens")
+MAX_TOKENS = 32000  # The usual limit of one answer. It ends a model that thinks without an end.
+NOTES = """
+
+(You thought about this before, and your token limit ended it. Your thoughts so far:
+<thoughts>
+%s
+</thoughts>
+Do not start again. Use these thoughts and write the answer now.)"""
 SYSTEM = {"key": "system", "label": "System prompt", "scope": "request", "type": "text", "default": None, "choices": None,
           "help": "Text that the model reads before the chat. Use it for a role or for rules."}
 
@@ -79,6 +87,14 @@ class ChatStream:
                 pass  # The API closed it first.
 
     def __iter__(self):
+        try:
+            yield from self.read()
+        except ApiError as e:  # The API refuses a limit that is larger than the rest of the context. Without a limit it uses the rest.
+            if "maximum context length" not in str(e) or not self.body.pop("max_tokens", None) or self.closed:
+                raise
+            yield from self.read()
+
+    def read(self):
         try:
             self.conn = self.api.connect(300)
             self.sock = self.conn.sock  # The connection forgets its socket when the answer begins.
@@ -233,6 +249,8 @@ class Api:
         if o["key"] == "slot":  # The page speaks of cards only.
             choices = [{"value": c, "label": "Automatic" if c == "auto" else f"Cards {2 * c} and {2 * c + 1}"} for c in o["choices"]]
             return {**o, "label": "Cards", "help": "The pair of cards for the model.", "common": False, "choices": choices}
+        if o["key"] == "max_tokens":
+            o = {**o, "default": MAX_TOKENS, "help": "The answer stops at this length, and thinking counts too. If less of the context is free, the rest of the context is the limit."}
         return {"min": None, "max": None, "step": None, "help": "", **o, "common": o["key"] in COMMON,
                 "type": "list" if o["type"] == "text_list" else o["type"],
                 "choices": o.get("choices") and [{"value": c, "label": str(c)} for c in o["choices"]]}
@@ -297,13 +315,23 @@ class Api:
 
     # ---- answers
 
-    def chat_body(self, chat, history, image):
-        """The request for the next answer. `history` ends with the user's message, and `image` gives an image by its id."""
+    @staticmethod
+    def less_thinking(options):
+        """The setting that stops or shortens the thinking of a model. Empty if it has none."""
+        known = {o["key"]: o.get("choices") or [] for o in options}
+        low = [c for c in ("none", "minimal", "low") if c in known.get("reasoning_effort", [])]
+        return {"thinking": False} if "thinking" in known else {"reasoning_effort": low[0]} if low else {}
+
+    def chat_body(self, chat, history, image, less=False, thoughts=""):
+        """The request for the next answer. `history` ends with the user's message, and `image` gives an image by its id.
+
+        `less`: with less thinking. `thoughts`: the thoughts of an answer that ended before its text."""
         if not chat["model"]:  # The page had no list of models when the chat began.
             raise ApiError("Select a model first.")
-        scopes = {o["key"]: o["scope"] for o in self.fresh("/manager/options?model=" + urllib.parse.quote(chat["model"], safe=""), 60)["options"]}
+        known = self.fresh("/manager/options?model=" + urllib.parse.quote(chat["model"], safe=""), 60)["options"]
+        scopes = {o["key"]: o["scope"] for o in known}
         sees = any(m["id"] == chat["model"] and m.get("images") for m in self.fresh("/manager/state", 1.5)["models"])
-        options = chat["options"]
+        options = {"max_tokens": MAX_TOKENS, **chat["options"], **(self.less_thinking(known) if less else {})}
         messages = [{"role": "system", "content": options["system"]}] if options.get("system") else []
         for m in history:
             if m["role"] == "assistant":
@@ -315,6 +343,9 @@ class Api:
                 messages.append({"role": "user", "content": parts + [{"type": "text", "text": m["text"]}]})
             else:
                 messages.append({"role": "user", "content": m["text"] or "(an image that this model cannot see)"})
+        if thoughts:
+            last = messages[-1]
+            last["content"] = last["content"] + NOTES % thoughts if isinstance(last["content"], str) else [*last["content"], {"type": "text", "text": NOTES % thoughts}]
         return {**{k: v for k, v in options.items() if scopes.get(k) == "request"}, "model": chat["model"], "messages": messages,
                 "session_id": chat["session_key"], "stream": True, "stream_options": {"include_usage": True}}
 

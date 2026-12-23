@@ -165,13 +165,28 @@ function userMessage(m) {
     el('button', { type: 'button', class: 'plain', 'data-copy': m.text }, 'Copy')));
 }
 
-function thinking(text, busy) {
-  return el('details', { class: 'thinking', hidden: !text }, el('summary', {}, busy ? 'Thinking now' : 'Thinking'), el('div', {}, text));
+function thinking(text, seconds) {
+  return el('details', { class: 'thinking', hidden: !text }, el('summary', {}, seconds ? `Thinking, ${duration(seconds)}` : 'Thinking'), el('div', {}, text));
+}
+
+const duration = s => s < 60 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60) % 60} s`;
+
+/** An answer that ended before its text: says why, and gives the ways to get the text. */
+function onlyThinking(m) {
+  const press = (label, how) => el('button', { type: 'button', onclick: () => act(() => again(m, how)) }, label);
+  const row = el('div', { class: 'row' }, press('Continue', { go_on: true, less: true }));
+  const model = chosen();
+  if (model) optionsOf(model).then(options => {
+    if (options.some(o => o.key === 'thinking')) row.append(press('Ask again without thinking', { less: true }));
+    else if (options.some(o => o.key === 'reasoning_effort')) row.append(press('Ask again with less thinking', { less: true }));
+  }, () => {});  // Without the options, Continue is enough.
+  return el('div', { class: 'cut' }, el('p', { class: 'wait' }, `The model used its whole limit of ${number(m.stats.tokens)} tokens for thinking and wrote no answer.`),
+    el('p', {}, 'Continue gives the model its thoughts back and asks for the answer. The limit is “Maximum answer tokens” in Options.'), row);
 }
 
 function answer(m) {
   if (chat.busy && m === chat.messages.at(-1)) {
-    live = { fold: thinking('', true), text: el('div', { class: 'text' }), status: el('p', { class: 'status' }, 'The model reads your message.') };
+    live = { fold: thinking(''), text: el('div', { class: 'text' }), status: el('p', { class: 'status' }, 'The model reads your message.') };
     return el('article', { class: 'answer' }, live.fold, live.text, live.status);
   }
   const s = m.stats, stats = [];
@@ -182,9 +197,8 @@ function answer(m) {
   if (s.finish === 'length') stats.push('Cut at the maximum tokens');
   const text = el('div', { class: 'text' });
   text.append(markdown(m.text));
-  if (s.finish === 'length' && !m.text.trim()) text.append(el('p', { class: 'wait' }, `The model used all of its ${number(s.tokens)} tokens for thinking and gave no answer. ` +
-    'In Options, raise “Maximum answer tokens” or turn off “Thinking” if the model has it. Then press New answer.'));
-  return el('article', { class: 'answer' }, m.thinking && thinking(m.thinking), text, m.error && el('p', { class: 'bad' }, m.error),
+  if (s.finish === 'length' && !m.text.trim()) text.append(onlyThinking(m));
+  return el('article', { class: 'answer' }, m.thinking && thinking(m.thinking, s.thinking_s), text, m.error && el('p', { class: 'bad' }, m.error),
     el('div', { class: 'stats' }, stats.map(t => el('span', {}, t)), m.model && el('span', {}, modelOf(m.model)?.name || m.model)),
     el('div', { class: 'row' }, m.text && el('button', { type: 'button', class: 'plain', 'data-copy': m.text }, 'Copy'),
       el('button', { type: 'button', class: 'plain', onclick: () => act(() => again(m)) }, 'New answer'), versions(m)));
@@ -196,7 +210,7 @@ function follow(id) {
   const me = ++follower;
   showSendButton();
   if (!id) return;
-  let seen = 0, text = '', thought = '', painted = 0;
+  let seen = 0, text = '', thought = '', painted = 0, began = 0;  // `began`: when the thinking began.
   const here = live, log = $('log');
   const paint = () => {
     painted = 0;
@@ -206,6 +220,10 @@ function follow(id) {
     here.text.replaceChildren(markdown(text));
     if (low) log.scrollTop = log.scrollHeight;
   };
+  const clock = setInterval(() => {
+    if (me !== follower || here !== live) return clearInterval(clock);
+    if (began && !text) here.status.textContent = `The model thinks now: ${duration((performance.now() - began) / 1000)}`;
+  }, 500);
   const connect = () => {
     const source = new EventSource(`/api/chats/${id}/events?from=${seen}`);
     const end = () => { source.close(); clearTimeout(painted); };
@@ -216,8 +234,11 @@ function follow(id) {
       seen++;
       if (event.kind === 'status') here.status.textContent = event.text;
       else if (event.kind === 'text' || event.kind === 'thinking') {
-        if (event.kind === 'text') text += event.text; else thought += event.text;
-        here.status.hidden = true;
+        if (event.kind === 'text') text += event.text; else {
+          thought += event.text;
+          began = performance.now() - event.seconds * 1000;
+        }
+        here.status.hidden = !!text;
         painted ||= setTimeout(paint, 60);
       } else {  // done or gone: the server has the whole answer.
         end();
@@ -237,10 +258,11 @@ function follow(id) {
       end();
       if (me !== follower) return;
       here.status.hidden = false;
+      began = 0;  // The next event gives it again.
       here.status.textContent = 'The connection stopped. The answer goes on, and this page connects again.';
       setTimeout(() => me === follower && connect(), 1500);
     };
-    source.onopen = () => { if (text || thought) here.status.hidden = true; };
+    source.onopen = () => { if (text) here.status.hidden = true; };
   };
   connect();
 }
@@ -284,12 +306,13 @@ async function send(text, images, parent) {
   return true;
 }
 
-async function again(m) {
+/** Another version of an answer. `how`: `less` thinking, or `go_on` from its thoughts. */
+async function again(m, how = {}) {
   const model = chosen();
   if (!model) throw new Error('No model is available now. See Models.');
   if (!await mayLoad(model)) return;
   if (chat.model !== model.id) await call('chats/' + chat.id, { model: model.id });
-  update(await call(`chats/${chat.id}/again`, { message: m.id }));
+  update(await call(`chats/${chat.id}/again`, { message: m.id, ...how }));
 }
 
 // ---- the composer

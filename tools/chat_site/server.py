@@ -257,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not found or found["role"] != "assistant":
                     raise Problem(404, "This answer does not exist.")
                 self.idle(chat)
-                self.reply(self.store.chat(chat), found["parent"])
+                self.reply(self.store.chat(chat), found["parent"], data.get("less") is True, found["thinking"] if data.get("go_on") is True else "")
             case ["chats", chat, "stop"]:
                 run = self.runs.get(chat)
                 if run:
@@ -298,11 +298,11 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem(400, "The message is empty.")
         self.reply(chat, self.store.add(chat["id"], parent, "user", text, images))
 
-    def reply(self, chat, parent):
-        """Start the answer to the user message `parent`."""
+    def reply(self, chat, parent, less=False, thoughts=""):
+        """Start the answer to the user message `parent`: with less thinking, or from the thoughts of an answer without a text."""
         history = self.store.branch(chat["id"], parent)
         message = self.store.add(chat["id"], parent, "assistant", "", model=chat["model"])
-        self.runs.start(chat["id"], message, lambda: self.api.chat_body(chat, history, self.store.image))
+        self.runs.start(chat["id"], message, lambda: self.api.chat_body(chat, history, self.store.image, less, thoughts), thoughts)
         self.answer(200, self.whole_chat(self.store.chat(chat["id"])))
 
 
