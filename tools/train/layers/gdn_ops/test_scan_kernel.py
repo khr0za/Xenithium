@@ -55,6 +55,7 @@ def main():
     ap.add_argument("--T", type=int, default=4096)
     ap.add_argument("--no-test", action="store_true", help="build only, no card")
     ap.add_argument("--bench", action="store_true", help="also time kernel vs torch _scan")
+    ap.add_argument("--bwd", action="store_true", help="check scan_backward grads vs autograd")
     ap.add_argument("--iters", type=int, default=30)
     a = ap.parse_args()
     mod = build()
@@ -94,6 +95,28 @@ def main():
             tt = timed(lambda: _scan(q, k, u, kc, aa, dd, None))
             tk = timed(lambda: mod.scan_forward(q, k, u, kc, aa, d, None))
             print(f"    torch _scan {tt:7.3f} ms   kernel {tk:7.3f} ms   speedup {tt/tk:4.1f}x")
+        if a.bwd:
+            ql = [x.detach().clone().requires_grad_(True) for x in (q, k, u, kc, aa)]
+            dl = d.detach().clone().requires_grad_(True)
+            dout = torch.randn_like(out_ref)
+            out_a, _ = _scan(ql[0], ql[1], ql[2], ql[3], ql[4], dl[..., None, None], None)
+            out_a.backward(dout)
+            ga = [x.grad for x in ql] + [dl.grad]
+            torch.xpu.synchronize()
+            gk = mod.scan_backward(q, k, u, kc, aa, d, dout, None)
+            torch.xpu.synchronize()
+            names = ["dq", "dk", "du", "dkc", "da", "dd"]
+            worst = 0.0
+            for n, x, y in zip(names, ga, gk):
+                e = (x - y).abs().max().item() / (x.abs().max().item() + 1e-12)
+                worst = max(worst, e)
+                print(f"    {n:3s} rel={e:.2e}", end="")
+            print(f"   worst={worst:.2e} {'OK' if worst < 2e-4 else 'FAIL'}")
+            if worst >= 2e-4:
+                ok = False
+            if a.bench:
+                tb = timed(lambda: mod.scan_backward(q, k, u, kc, aa, d, dout, None))
+                print(f"    scan_backward kernel {tb:7.3f} ms")
     print("ALL OK" if ok else "SCAN KERNEL OUT OF TOLERANCE")
     return 0 if ok else 1
 
