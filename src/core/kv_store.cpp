@@ -515,7 +515,7 @@ struct KvStore::Impl {
   }
 
   ~Impl() {
-    flush(kStopFlushS);
+    if (!late) flush(kStopFlushS);
     {
       Lock lk(mu);
       stop = true;
@@ -1076,9 +1076,10 @@ struct KvStore::Impl {
     Lock lk(mu);
     for (const std::string &id : dirty) chat.at(id).awaits.clear();
     queue_records();
-    return idle_cv.wait_for(lk, std::chrono::duration<double>(seconds), [&] {
+    late = !idle_cv.wait_for(lk, std::chrono::duration<double>(seconds), [&] {
       return busy.empty() && writes.empty() && records.empty() && trash.empty() && dirty.empty() && writing == 0;
     });
+    return !late;
   }
 
   KvStoreConfig cfg;
@@ -1106,6 +1107,7 @@ struct KvStore::Impl {
   uint64_t since_sweep = 0;  // bytes written
   std::optional<std::chrono::steady_clock::time_point> complained;
   bool stop = false, sweep_now = false;
+  bool late = false;  // the last flush() did not end in its time: the destructor does not wait again
   std::condition_variable fill_cv, write_cv, load_cv, keep_cv, idle_cv;
   std::vector<std::thread> threads;
 };

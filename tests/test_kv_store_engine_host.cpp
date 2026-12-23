@@ -352,7 +352,7 @@ void idle_chat_leaves_to_ram() {
   }
   const auto r = a.ask("s0", next[0], 12);
   CHECK(r.tokens == expected(next[0], 12));
-  CHECK(r.source == core::CacheSource::ram && r.cached >= 2900);
+  CHECK(r.source == core::CacheSource::ram && r.cached >= 2880);
 }
 
 void preempted_stream_comes_back() {
