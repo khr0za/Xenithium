@@ -56,8 +56,9 @@ To test the store with these two formats, start all runs with `--attn-dec-fa 0`.
 
 Each page of 64 tokens has a SHA-256 over the page before it and its own tokens. A block's key is the hash at its end
 with the YaRN tier and, with a drafter, the next token. So equal starts give equal keys: a common system prompt is
-stored one time, and a changed or shortened chat finds its longest equal part. Images: only the part before the first
-image is stored, because image ids are not the same after a restart.
+stored one time, and a changed or shortened chat finds its longest equal part. Images: the keys
+name an image by the SHA-256 of its pixels after scaling, so a chat with images is found after a restart too. A model
+whose runtime does not give these names (`StepModel::content_ids`) stores only the part before the first image.
 
 A **layout** is the text of everything that the bytes depend on: weights id, arch, cards, KV format, drafter, YaRN
 tiers, buffer sizes, every setting that changes numbers and is not at its default, and `kKvStoreVersion`. Its hash names
