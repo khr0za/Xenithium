@@ -147,7 +147,7 @@ What the choices here do, where they differ from the shipped preset:
 | `XEN_RESERVE` | `0.25` | GiB per card kept free. The preset uses 3. |
 | `XEN_KV` | `int8-v4` | Stores V in 4 bits, rotated; about 1.3x the tokens of `int8`. |
 | `XEN_STEP_ROWS` | `32` | A decode step checks up to 32 rows. The run with the highest total throughput at 8 to 16 streams used this value (see the comparison below). |
-| `XEN_PREFILL_CHUNK` | `4096` | Prompt tokens per prefill call. |
+| `XEN_PREFILL_CHUNK` | `4096` | Prompt tokens per prefill call. For one or two users, `8192` reads long prompts faster (FP8 on two B70s at 150 W: 16K prompt 9,319 tok/s against 8,850), but the KV limit falls from 842,560 to 667,392 tokens and the prefix cache keeps fewer resume points. |
 | `XEN_VISION` | `0` | No image encoder: its VRAM would come from the hot experts. Set `1` for images in requests. |
 | `XEN_MOE_CPU` | `off` | Every expert fits in VRAM on two cards at this KV pool: no CPU expert path. |
 | `XEN_PREFIX_MARK_MIN` | `1024` | Prompts from 1,024 tokens are marked where the reply starts, so the next turn resumes there. |

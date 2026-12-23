@@ -501,6 +501,7 @@ constexpr Setting kEntries[] = {
          "quantises only its own half of the rows (otherwise both cards repeat that work for every row), and the cards swap the results on the "
          "copy engine while the next part computes.\n"
          "\n"
+         "Not set: on for Qwen4 on two cards (without `XEN_PREFILL_FETCH`), off for Flash-Next.\n"
          "`0`  off: both cards run every row\n"
          "`1`  on\n"
          "\n"
