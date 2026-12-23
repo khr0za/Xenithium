@@ -2,19 +2,24 @@
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2 or 4 on Arc Pro B70).
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/side_copy.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/nemochonk/kernels.hpp"
 #include "xenithium/arch/nemochonk/kv_extents.hpp"
+#include "xenithium/arch/nemochonk/kv_pins.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/head/head.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch::nemochonk {
@@ -41,6 +46,7 @@ struct ModelOptions {
   int mtp_depth = 3;         // speculative draft depth (1..3)
   int64_t hot_experts = 0;   // total routed experts in VRAM across all MoE layers (0 = auto: fit as many as possible)
   double reserve_gib = 0.75; // per-card VRAM headroom kept free when auto-sizing hot experts
+  bool store = false;        // the KV store copies pages and snapshots beside the step loop
   size_t later_bytes = 0;    // per card, for what the caller loads after the model (the image encoder)
   double snap_gib = 0.0;     // host RAM budget for prefix-cache recurrent-state snapshots (0 = off)
 };
@@ -118,6 +124,18 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // The KV store's bytes (kv_store.cpp); only with ModelOptions::store.
+  bool store_on() const { return pins_ != nullptr; }
+  std::string store_layout() const;
+  size_t kv_page_bytes() const;
+  std::vector<model::KvRun> store_runs(int card, int slot, int page0, int n) const;
+  std::function<void()> store_fence() { return side_copy_->fence(); }
+  void store_read(const std::vector<model::KvRun> &from, char *to);
+  void store_write(const std::vector<model::KvRun> &to, const char *from);
+  model::SnapBytes snap_bytes_of(int id);
+  model::SnapBytes snap_new();  // for bytes from the store; snap_set_meta() once they are there
+  static constexpr size_t kSnapMetaBytes = sizeof(int64_t);
+  void snap_set_meta(int id, const std::string &meta);
   bool snap_live(int slot) const;
   void resume(int slot);
 
@@ -216,7 +234,20 @@ class Model {
     bool used = false;
     int64_t pos = 0;
     uint8_t *host_buf[kMaxCards] = {};
+    std::shared_ptr<void> lease = std::make_shared<char>();  // the KV store holds a copy while it reads the buffers
   };
+  int snap_slot();  // a snapshot id that nothing uses, with its buffers; -1 = none
+  struct KvBuf {
+    uint8_t *at;
+    size_t row_bytes;
+    bool mtp;
+  };
+  std::array<std::vector<KvBuf>, kMaxCards> kv_bufs_;  // [card]: every KV buffer, [kv_pool_tokens] rows each
+  void kv_move(const std::vector<KvExtents::Move> &moves);  // submits the copies
+  template <class F>
+  void with_runs(const std::vector<model::KvRun> &named, F &&copy);
+  std::unique_ptr<SideCopy> side_copy_;
+  std::unique_ptr<KvPins> pins_;
   std::vector<SnapEntry> snaps_;
   int snap_cap_ = 0;
   size_t snap_card_bytes_ = 0;
@@ -246,6 +277,7 @@ class Model {
   int64_t hot_experts_opt_ = 0;
   double reserve_gib_ = 0.75;
   size_t later_bytes_ = 0;
+  bool store_ = false;
   ImageStore *images_ = nullptr;
 };
 

@@ -103,6 +103,7 @@ class NemoChonkBackend final : public serve::Backend {
     mo.mtp_depth = o.mtp_depth > 0 ? std::clamp(o.mtp_depth, 1, 3) : 3;
     mo.hot_experts = o.hot;
     mo.reserve_gib = o.reserve_gib > 0.0 ? std::max(o.reserve_gib, 0.5) : 0.75;
+    mo.store = o.prefix_cache && !o.kv_store_dir.empty();
     mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0.0;
     return mo;
   }

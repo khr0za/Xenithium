@@ -84,7 +84,22 @@ class StepModelAdapter final : public core::StepModel {
   void snap_free(int id) override { m_.snap_free(id); }
   bool snap_live(int slot) const override { return m_.snap_live(slot); }
   void resume(int slot) override { m_.resume(slot); }
-  int snap_align() const override { return 1; }
+  // The KV store takes snapshots at its page boundaries only.
+  int snap_align() const override { return m_.store_on() ? static_cast<int>(KvExtents::kPage) : 1; }
+  std::optional<StoreShape> store_shape() const override {
+    if (!m_.store_on()) return std::nullopt;
+    const size_t cards = static_cast<size_t>(m_.cards());
+    StoreShape s{.layout = m_.store_layout(), .page_bytes = std::vector<size_t>(cards, 0), .state_bytes = std::vector<size_t>(cards, m_.snap_card_bytes()), .meta_bytes = Model::kSnapMetaBytes};
+    s.page_bytes[0] = m_.kv_page_bytes();  // the other cards hold the same rows
+    return s;
+  }
+  std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const override { return m_.store_runs(card, slot, page0, n); }
+  std::function<void()> store_fence(int) override { return m_.store_fence(); }
+  void store_read(int, const std::vector<StoreRun> &from, char *to) override { m_.store_read(from, to); }
+  void store_write(int, const std::vector<StoreRun> &to, const char *from) override { m_.store_write(to, from); }
+  StoreState store_state(int id) override { return m_.snap_bytes_of(id); }
+  StoreState store_state_new() override { return m_.snap_new(); }
+  void store_state_meta(int id, const std::string &meta) override { m_.snap_set_meta(id, meta); }
   // Keep the W8A8 prefill path when a simultaneous decode splits a large
   // prompt. A tiny final call would switch GEMMs and change its logits.
   int prefill_budget_align() const override {

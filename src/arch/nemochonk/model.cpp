@@ -253,12 +253,6 @@ struct Model::CardMem {
   int32_t *d_tokens = nullptr;
   int32_t *d_slots = nullptr;
   int32_t *d_kv_pages = nullptr;
-  struct KvBuf {
-    uint8_t *at;
-    size_t row_bytes;
-    bool mtp;
-  };
-  std::vector<KvBuf> kv_bufs;  // every KV buffer, [kv_pool_tokens] rows each
   uint8_t *kv_stage = nullptr;  // [kKvStage]: a move whose ranges overlap
   int64_t *d_positions = nullptr;
   bf16 *R = nullptr;               // [max_rows, 3, hidden]
@@ -398,7 +392,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       mtp_depth_(std::clamp(opt.mtp_depth, 1, cfg_.mtp_depth)),
       hot_experts_opt_(opt.hot_experts),
       reserve_gib_(opt.reserve_gib),
-      later_bytes_(opt.later_bytes) {
+      later_bytes_(opt.later_bytes),
+      store_(opt.store) {
   if (nc_ != 2 && nc_ != kMaxCards) throw std::runtime_error("nemochonk: needs two or four cards");
   for (int c = 0; c < nc_; ++c) card_[c] = std::make_unique<CardMem>();
 
@@ -507,6 +502,7 @@ void Model::prof_flush(const char *tag, int rows, int64_t pos, Clock::time_point
 }
 
 void Model::drain() {
+  if (side_copy_) side_copy_->close();
   fab_.drain();
   for (int c = 0; c < nc_; ++c)
     if (card_[c] && card_[c]->side) card_[c]->side->wait();
@@ -517,6 +513,7 @@ Model::~Model() {
   if (prof_) log_launches(nullptr);
   graphs_.reset();
   drain();
+  side_copy_.reset();
   cands_.reset();
   for (int c = 0; c < nc_; ++c) {
     if (card_[c]) {
@@ -1485,6 +1482,7 @@ void Model::alloc_kv(const l0::Loader &loader, size_t expert_bytes) {
   }
   const int64_t pages = (tokens + KvExtents::kPage - 1) / KvExtents::kPage;
   kv_ = KvExtents(slots_, pages);
+  if (store_) side_copy_ = std::make_unique<SideCopy>(fab_), pins_ = std::make_unique<KvPins>(slots_);
   const size_t rows = static_cast<size_t>(pages * KvExtents::kPage);
   std::fprintf(stderr, "nemochonk: KV pool of %zu tokens (%.2f GiB per card), at most %lld for one request\n", rows,
                static_cast<double>(rows * row) / 1073741824.0, static_cast<long long>(cap_));
@@ -1493,7 +1491,7 @@ void Model::alloc_kv(const l0::Loader &loader, size_t expert_bytes) {
     cm.kv_stage = static_cast<uint8_t *>(cm.alloc(fab_, c, kKvStage));
     const auto buf = [&](size_t row_bytes, bool mtp) {
       auto *at = static_cast<uint8_t *>(cm.alloc(fab_, c, rows * row_bytes));
-      cm.kv_bufs.push_back({at, row_bytes, mtp});
+      kv_bufs_[static_cast<size_t>(c)].push_back({at, row_bytes, mtp});
       return at;
     };
     const auto layer = [&](bool mtp, auto &&i8, auto &&b16) {
@@ -1527,10 +1525,19 @@ bool Model::kv_reserve(int slot, int64_t tokens) {
   const auto moves = kv_.reserve(slot, (std::min(tokens, cap_) + KvExtents::kPage - 1) / KvExtents::kPage);
   if (!moves) return false;
   kv_moves_ += static_cast<int64_t>(moves->size());
-  for (const KvExtents::Move &m : *moves)
+  if (!pins_) return kv_move(*moves), true;
+  pins_->follow(kv_, *moves, [&] {
+    kv_move(*moves);
+    return side_copy_->fence();
+  });
+  return true;
+}
+
+void Model::kv_move(const std::vector<KvExtents::Move> &moves) {
+  for (const KvExtents::Move &m : moves)
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));  // in order: after the steps that wrote the rows, before the next one
-      for (const CardMem::KvBuf &b : card_[c]->kv_bufs) {
+      for (const KvBuf &b : kv_bufs_[static_cast<size_t>(c)]) {
         const size_t page = static_cast<size_t>(KvExtents::kPage) * b.row_bytes, bytes = static_cast<size_t>(m.pages) * page;
         const size_t gap = static_cast<size_t>(std::abs(m.to - m.from)) * page;
         uint8_t *src = b.at + static_cast<size_t>(m.from) * page, *dst = b.at + static_cast<size_t>(m.to) * page;
@@ -1543,7 +1550,6 @@ bool Model::kv_reserve(int slot, int64_t tokens) {
         }
       }
     }
-  return true;
 }
 
 // Each card's wires, once every card's buffers exist: a null peer inbox would fault the device.
@@ -3027,21 +3033,22 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
   return out;
 }
 
+int Model::snap_slot() {
+  for (int i = 0; i < snap_cap_; ++i) {
+    SnapEntry &sn = snaps_[static_cast<size_t>(i)];
+    if (sn.used || sn.lease.use_count() > 1) continue;
+    for (int c = 0; c < nc_; ++c)
+      if (!sn.host_buf[c]) sn.host_buf[c] = static_cast<uint8_t *>(fab_.alloc_host(snap_card_bytes_));
+    return i;
+  }
+  return -1;
+}
+
 int Model::snap_save(int slot) {
   if (snap_cap_ <= 0 || slot < 0 || slot >= slots_ || pos_[static_cast<size_t>(slot)] <= 0) return -1;
-  int id = -1;
-  for (int i = 0; i < snap_cap_; ++i) {
-    if (!snaps_[static_cast<size_t>(i)].used) {
-      id = i;
-      break;
-    }
-  }
+  const int id = snap_slot();
   if (id < 0) return -1;
-
   auto &sn = snaps_[static_cast<size_t>(id)];
-  for (int c = 0; c < nc_; ++c) {
-    if (!sn.host_buf[c]) sn.host_buf[c] = static_cast<uint8_t *>(fab_.alloc_host(snap_card_bytes_));
-  }
 
   const int H = cfg_.hidden;
   const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
@@ -3113,7 +3120,7 @@ void Model::snap_fork(int dst, int src, int id) {
   const size_t m_toks = n_toks > 1 ? (n_toks - 1) : 0;
   if (kv_held_tokens(dst) < static_cast<int64_t>(n_toks)) throw std::logic_error("nemochonk: snap_fork without the KV of its rows");
   for (int c = 0; c < nc_; ++c)
-    for (const CardMem::KvBuf &b : card_[c]->kv_bufs)
+    for (const KvBuf &b : kv_bufs_[static_cast<size_t>(c)])
       if (const size_t rows = b.mtp ? m_toks : n_toks)
         fab_.compute(static_cast<size_t>(c)).memcpy(b.at + kv_base(dst) * b.row_bytes, b.at + kv_base(src) * b.row_bytes, rows * b.row_bytes);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
