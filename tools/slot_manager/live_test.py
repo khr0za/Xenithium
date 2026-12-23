@@ -83,7 +83,7 @@ def refusal():
 def other():
     """The other computer reads the key from core5 itself, so that the key is in no command line and no log."""
     body = json.dumps({"model": Q, "max_tokens": 300, "messages": [{"role": "user", "content": "What is the capital of France?"}]})
-    cmd = (f"ssh -o BatchMode=yes {A.ssh} 'printf \"Authorization: Bearer \"; cat ~/.config/asrock-llm/api.key' | "
+    cmd = (f"ssh -o BatchMode=yes agents@{A.host} 'printf \"Authorization: Bearer \"; cat ~/.config/asrock-llm/api.key' | "
            f"curl -sS -m 120 -H @- -H 'Content-Type: application/json' -d {shlex.quote(body)} http://{A.host}:{A.port}/v1/chat/completions")
     r = subprocess.run(["coordinator", "run", A.other, cmd], capture_output=True, text=True, timeout=180)
     print("PASS" if "Paris" in r.stdout else "FAIL", f"answer to {A.other}: {(r.stdout + r.stderr)[:1500]}", flush=True)
