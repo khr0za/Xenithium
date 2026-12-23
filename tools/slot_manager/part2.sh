@@ -13,8 +13,6 @@ flock -s -w 3600 8 || { echo "$(now) no gpu.lock"; exit 75; }
 echo "$(now) has slot0.lock, and shares gpu.lock"
 # Prints why slot 0 is not free yet.
 busy() {
-  pgrep -af 'asrock-llm/serve/dp4_router.py|start_manager.sh' | cut -c1-90
-  ss -ltnH 'sport = :8000' | head -1
   python3 -I -B - <<'PY'
 import glob, os
 cards = [os.path.realpath("/dev/dri/by-path/pci-0000:%s:00.0-render" % b) for b in ("03", "07")]
