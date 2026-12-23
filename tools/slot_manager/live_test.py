@@ -200,13 +200,18 @@ def full(model):
 
 def step_idle():
     start(idle_minutes=1)
-    if sum(s.startswith("free") for s in slots()) < 2:
+    for _ in range(9):
+        if (n := sum(s.startswith("free") for s in slots())) >= 2:
+            break
+        print("not two free slots yet:", slots(), flush=True)
+        time.sleep(10)
+    if n < 2:
         sys.exit("NOT RUN: two models together need two free slots")
     watts("before any load")
-    r = chat(Q, "Name three primary colours.", 2000)
+    r = chat(Q, "Name three primary colours.", 2000, 60)
     print(f"loaded on request and answered in {r['end']-r['start']:.0f} s\n", slots(), flush=True)
     show(r)
-    r = chat(M, "Name three primary colours.", 2000)
+    r = chat(M, "Name three primary colours.", 2000, 60)
     print(f"second model in {r['end']-r['start']:.0f} s\n", slots(), flush=True)
     show(r)
     refusal()
