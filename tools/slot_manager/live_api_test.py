@@ -350,12 +350,12 @@ def step_unload():
 
 
 def start():
-    """Start the manager from this folder with its own ports. This process already holds the GPU lock."""
+    """Start the manager from this folder with its own ports. This test already holds the locks, so the manager must not take them."""
     with open(os.path.join(HERE, "models.json")) as f:
         config = json.load(f)
-    config.update(gpu_lock="", base_port=A.port + 11)
+    config.update(gpu_lock="", slot_locks=None, base_port=A.port + 11)
     if A.mock:
-        config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=not A.no_pin, slot_locks=None)
+        config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=not A.no_pin)
         for s in config["models"].values():
             s.pop("server", None)
             s.update(path=HERE, env={"MOCK_LOAD_S": "4", "MOCK_TOK_S": "25", "MOCK_STORE": os.path.join(RUN, "mock-store")}, load_s=4)
