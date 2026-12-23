@@ -1,0 +1,9 @@
+{
+  "hosts": ["chat.example.com"],
+  "address": "192.0.2.10",
+  "allowed": ["192.0.2.0/24", "198.51.100.0/24"],
+  "cert": "/path/to/cert.pem", "key": "/path/to/key.pem",
+  "data": "/var/lib/chat-site",
+  "api_urls": ["http://192.0.2.20:8000", "http://198.51.100.20:8000"], "api_key_file": "/path/to/api-key",
+  "backup_user": "user", "backup_address": "192.0.2.30", "backup_key": "/path/to/backup-key", "backup_known_hosts": "/path/to/known-hosts"
+}

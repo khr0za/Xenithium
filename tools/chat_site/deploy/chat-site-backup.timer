@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily copy of the chats to the backup computer
+
+[Timer]
+OnCalendar=*-*-* 04:20
+Persistent=yes
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
