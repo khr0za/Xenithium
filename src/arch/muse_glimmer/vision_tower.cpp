@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <thread>
@@ -27,6 +28,7 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 
 constexpr int kSliceAlign = 16;  // a cut between the cards at a multiple of these rows
 constexpr size_t kAllocSlack = 4096;
+constexpr size_t kCopyBytes = size_t{32} << 20;  // one copy of a block's bytes at most
 
 struct Linears {
   k::VitLinearShape embed, qkv, proj, fc1, fc2;       // rows = patches
@@ -79,12 +81,29 @@ Sizes sizes_of(const VisionConfig &v, int max_patches, int cards) {
           .adapter = tokens * static_cast<size_t>(v.projector) * 2};
 }
 
+// Where a block's tensors are in its bytes.
+struct BlockLayout {
+  std::array<size_t, 4> norms;  // fp32 [hidden]: norm 1's gain and bias, norm 2's
+  std::array<size_t, 4> attn_w, attn_b;  // q, k, v, proj
+  size_t fc1_w, fc1_b, fc2_w, fc2_b;
+  size_t bytes = 0;
+};
+BlockLayout block_layout(const VisionConfig &v) {
+  BlockLayout b{};
+  const auto take = [&](size_t bytes) { return std::exchange(b.bytes, (b.bytes + bytes + 63) / 64 * 64); };
+  const size_t H = static_cast<size_t>(v.hidden), I = static_cast<size_t>(v.inter);
+  for (size_t &at : b.norms) at = take(H * 4);
+  for (size_t &at : b.attn_w) at = take(H * H * 2);
+  for (size_t &at : b.attn_b) at = take(H * 2);
+  b.fc1_w = take(I * H * 2), b.fc1_b = take(I * 2), b.fc2_w = take(H * I * 2), b.fc2_b = take(H * 2);
+  return b;
+}
+
 size_t weight_bytes(const VisionConfig &v) {
-  const size_t H = static_cast<size_t>(v.hidden), I = static_cast<size_t>(v.inter), P = static_cast<size_t>(v.projector), L = static_cast<size_t>(v.layers);
-  const size_t block = (4 * H * H + 4 * H + 2 * H * I + I + H) * 2 + 4 * H * 4;
+  const size_t H = static_cast<size_t>(v.hidden), P = static_cast<size_t>(v.projector), L = static_cast<size_t>(std::min(v.layers, Tower::kBlocksOnCard));
   const size_t ends = (H * static_cast<size_t>(v.patch_dim()) + static_cast<size_t>(v.side) * v.side * H) * 2 + 4 * H * 4;
   const size_t projector = (P * static_cast<size_t>(v.merged) + P * P + static_cast<size_t>(v.text_hidden) * P) * 2;
-  return block * L + ends + projector + (16 * L + 9) * kAllocSlack;
+  return block_layout(v).bytes * L + ends + projector + (L + 9) * kAllocSlack;
 }
 
 // x[r] = bf16(x[r] + bf16(sum over 4 taps of table[idx[r][t]] x w[r][t]))
@@ -108,15 +127,21 @@ sycl::event fold_patches(sycl::queue &q, int tokens, int H, int group, const int
 
 }  // namespace
 
+struct Tower::Block {
+  const float *n1g, *n1b, *n2g, *n2b;
+  std::array<const bf16 *, 4> attn_w, attn_b;  // q, k, v, proj
+  const bf16 *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+};
+
 struct Tower::Card {
-  struct Block {
-    float *n1g, *n1b, *n2g, *n2b;
-    std::array<bf16 *, 3> qkv_w, qkv_b;  // q, k, v
-    bf16 *proj_w, *proj_b, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
-  };
   bf16 *patch_w = nullptr, *pos_table = nullptr;
   float *pre_g = nullptr, *pre_b = nullptr, *post_g = nullptr, *post_b = nullptr;
-  std::vector<Block> blocks;
+  struct Room {  // one block's
+    char *at = nullptr;
+    int layer = -1;     // the block in it; -1 = none
+    sycl::event read;   // the last kernel that reads it
+  };
+  std::array<Room, kBlocksOnCard> rooms;
   bf16 *adapter1 = nullptr, *adapter2 = nullptr, *projection = nullptr;
 
   bf16 *x[2] = {}, *xn = nullptr, *q = nullptr, *o = nullptr, *kv = nullptr, *mlp = nullptr, *patches = nullptr, *merged = nullptr, *a[2] = {};
@@ -149,6 +174,7 @@ Tower::Tower(Fabric &fab, const model::Checkpoint &ck, const VisionConfig &vc, i
 
 Tower::~Tower() {
   wait_cards();
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.copy(c).wait();
   for (void *p : owned_) fab_.release(p);
 }
 
@@ -192,28 +218,60 @@ void Tower::load_weights(const model::Checkpoint &ck) {
   norm(T + "ln_pre.bias", [](Card &C) -> float *& { return C.pre_b; });
   norm(T + "ln_post.weight", [](Card &C) -> float *& { return C.post_g; });
   norm(T + "ln_post.bias", [](Card &C) -> float *& { return C.post_b; });
-  for (const auto &C : cards_) C->blocks.resize(static_cast<size_t>(vc_.layers));
+  const BlockLayout at = block_layout(vc_);
+  for (size_t c = 0; c < cards_.size(); ++c)
+    for (auto &room : cards_[c]->rooms) room.at = static_cast<char *>(device_alloc(c, at.bytes));
   for (size_t l = 0; l < static_cast<size_t>(vc_.layers); ++l) {
     const std::string L = T + "layers." + std::to_string(l) + ".";
-    norm(L + "norm1.weight", [l](Card &C) -> float *& { return C.blocks[l].n1g; });
-    norm(L + "norm1.bias", [l](Card &C) -> float *& { return C.blocks[l].n1b; });
-    norm(L + "norm2.weight", [l](Card &C) -> float *& { return C.blocks[l].n2g; });
-    norm(L + "norm2.bias", [l](Card &C) -> float *& { return C.blocks[l].n2b; });
-    for (size_t h = 0; h < 3; ++h) {
-      const std::string name = L + "attn." + "qkv"[h] + "_proj.";
-      matrix(name + "weight", H * H, [l, h](Card &C) -> bf16 *& { return C.blocks[l].qkv_w[h]; });
-      matrix(name + "bias", H, [l, h](Card &C) -> bf16 *& { return C.blocks[l].qkv_b[h]; });
+    auto *to = static_cast<char *>(fab_.alloc_host(at.bytes));
+    if (!to) throw std::runtime_error("muse vision tower: out of pinned host memory");
+    owned_.push_back(to);
+    host_blocks_.push_back(to);
+    const auto words = [&](const std::string &name, int64_t n, size_t where) {
+      read_tower_tensor(ck, L + name, raw, n);
+      std::memcpy(to + where, raw.data(), raw.size() * 2);
+    };
+    size_t k_norm = 0;
+    for (const char *name : {"norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"}) {
+      read_tower_tensor(ck, L + name, raw, H);
+      std::ranges::transform(raw, reinterpret_cast<float *>(to + at.norms[k_norm++]), [](uint16_t b) { return k::bf16_value(b); });
     }
-    matrix(L + "attn.proj.weight", H * H, [l](Card &C) -> bf16 *& { return C.blocks[l].proj_w; });
-    matrix(L + "attn.proj.bias", H, [l](Card &C) -> bf16 *& { return C.blocks[l].proj_b; });
-    matrix(L + "mlp.fc1.weight", I * H, [l](Card &C) -> bf16 *& { return C.blocks[l].fc1_w; });
-    matrix(L + "mlp.fc1.bias", I, [l](Card &C) -> bf16 *& { return C.blocks[l].fc1_b; });
-    matrix(L + "mlp.fc2.weight", H * I, [l](Card &C) -> bf16 *& { return C.blocks[l].fc2_w; });
-    matrix(L + "mlp.fc2.bias", H, [l](Card &C) -> bf16 *& { return C.blocks[l].fc2_b; });
+    size_t k_attn = 0;
+    for (const char *name : {"attn.q_proj.", "attn.k_proj.", "attn.v_proj.", "attn.proj."}) {
+      words(std::string(name) + "weight", H * H, at.attn_w[k_attn]);
+      words(std::string(name) + "bias", H, at.attn_b[k_attn++]);
+    }
+    words("mlp.fc1.weight", I * H, at.fc1_w), words("mlp.fc1.bias", I, at.fc1_b);
+    words("mlp.fc2.weight", H * I, at.fc2_w), words("mlp.fc2.bias", H, at.fc2_b);
   }
   matrix("model.vision_adapter.fc1.weight", P * vc_.merged, [](Card &C) -> bf16 *& { return C.adapter1; });
   matrix("model.vision_adapter.fc2.weight", P * P, [](Card &C) -> bf16 *& { return C.adapter2; });
   matrix("model.vision_projection.weight", int64_t{vc_.text_hidden} * P, [](Card &C) -> bf16 *& { return C.projection; });
+}
+
+void Tower::bring_block(size_t i, int layer) {
+  Card::Room &room = cards_[i]->rooms[static_cast<size_t>(layer % kBlocksOnCard)];
+  if (room.layer == layer) return;
+  room.read.wait();
+  const size_t bytes = block_layout(vc_).bytes;
+  std::vector<l0::Queue::CopyOp> ops;
+  for (size_t at = 0; at < bytes; at += kCopyBytes) ops.push_back({room.at + at, host_blocks_[static_cast<size_t>(layer)] + at, std::min(kCopyBytes, bytes - at)});
+  fab_.copy(i).copy_batch(ops, false);  // (waits for the copy before it)
+  room.layer = layer;
+}
+
+Tower::Block Tower::block_on(size_t i, int layer) {
+  bring_block(i, layer);
+  fab_.copy(i).wait();
+  if (layer + 1 < vc_.layers) bring_block(i, layer + 1);
+  const BlockLayout at = block_layout(vc_);
+  const char *w = cards_[i]->rooms[static_cast<size_t>(layer % kBlocksOnCard)].at;
+  const auto norm = [&](size_t k) { return reinterpret_cast<const float *>(w + at.norms[k]); };
+  const auto words = [&](size_t where) { return reinterpret_cast<const bf16 *>(w + where); };
+  Block b{.n1g = norm(0), .n1b = norm(1), .n2g = norm(2), .n2b = norm(3), .attn_w = {}, .attn_b = {},
+          .fc1_w = words(at.fc1_w), .fc1_b = words(at.fc1_b), .fc2_w = words(at.fc2_w), .fc2_b = words(at.fc2_b)};
+  for (size_t k = 0; k < 4; ++k) b.attn_w[k] = words(at.attn_w[k]), b.attn_b[k] = words(at.attn_b[k]);
+  return b;
 }
 
 void Tower::alloc_scratch() {
@@ -355,18 +413,20 @@ void Tower::block(Job &j, int layer) {
   const Linears L = linears_of(vc_);
   const int H = vc_.hidden, heads = vc_.heads, hd = vc_.head_dim(), n = j.in->patches_n();
   const float eps = static_cast<float>(vc_.eps);
-  const size_t h = static_cast<size_t>(H), l = static_cast<size_t>(layer);
+  const size_t h = static_cast<size_t>(H);
+  std::vector<Block> blocks;
+  for (size_t i = 0; i < j.used(); ++i) blocks.push_back(block_on(i, layer));
   for (size_t i = 0; i < j.used(); ++i) {
     Card &C = *cards_[i];
     sycl::queue &q = fab_.compute(i);
-    const Card::Block &B = C.blocks[l];
+    const Block &B = blocks[i];
     k::vit_layer_norm(q, j.rows(i), H, C.x[0], B.n1g, B.n1b, eps, C.xn);
-    for (size_t p = 0; p < 3; ++p) k::vit_linear(q, j.rows(i), L.qkv, C.xn, B.qkv_w[p], B.qkv_b[p], nullptr, C.mlp + p * h);
+    for (size_t p = 0; p < 3; ++p) k::vit_linear(q, j.rows(i), L.qkv, C.xn, B.attn_w[p], B.attn_b[p], nullptr, C.mlp + p * h);
     k::vit_rope(q, j.rows(i), heads, hd, C.cos, C.sin, {.data = C.mlp, .row_words = 3 * H}, {.data = C.q, .row_words = H},
                 {.data = C.kv + static_cast<size_t>(j.cut[i]) * 2 * h, .row_words = 2 * H});
   }
   const std::vector<int32_t> whole{0, n};
-  const std::vector<int32_t> &windows = vc_.full[l] ? whole : j.order.windows;
+  const std::vector<int32_t> &windows = vc_.full[static_cast<size_t>(layer)] ? whole : j.order.windows;
   for (size_t w = 0; w + 1 < windows.size(); ++w)
     for (size_t i = 1; i < j.used(); ++i)
       if (windows[w] < j.cut[i] && j.cut[i] < windows[w + 1]) {  // a cut divides it
@@ -376,7 +436,7 @@ void Tower::block(Job &j, int layer) {
   for (size_t i = 0; i < j.used(); ++i) {
     Card &C = *cards_[i];
     sycl::queue &q = fab_.compute(i);
-    const Card::Block &B = C.blocks[l];
+    const Block &B = blocks[i];
     for (size_t w = 0; w + 1 < windows.size(); ++w) {
       const int a = std::max(windows[w], j.cut[i]), b = std::min(windows[w + 1], j.cut[i + 1]);
       if (a >= b) continue;
@@ -384,10 +444,10 @@ void Tower::block(Job &j, int layer) {
       k::vit_attention(q, b - a, windows[w + 1] - windows[w], heads, hd, {.data = C.q + own, .row_words = H},
                        {.data = C.kv + static_cast<size_t>(windows[w]) * 2 * h, .row_words = 2 * H}, C.scale, C.o + own);
     }
-    k::vit_linear(q, j.rows(i), L.proj, C.o, B.proj_w, B.proj_b, C.x[0], C.x[1]);
+    k::vit_linear(q, j.rows(i), L.proj, C.o, B.attn_w[3], B.attn_b[3], C.x[0], C.x[1]);
     k::vit_layer_norm(q, j.rows(i), H, C.x[1], B.n2g, B.n2b, eps, C.xn);
     k::vit_linear(q, j.rows(i), L.fc1, C.xn, B.fc1_w, B.fc1_b, nullptr, C.mlp);
-    k::vit_linear(q, j.rows(i), L.fc2, C.mlp, B.fc2_w, B.fc2_b, C.x[1], C.x[0]);
+    C.rooms[static_cast<size_t>(layer % kBlocksOnCard)].read = k::vit_linear(q, j.rows(i), L.fc2, C.mlp, B.fc2_w, B.fc2_b, C.x[1], C.x[0]);
   }
 }
 

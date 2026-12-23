@@ -74,33 +74,24 @@ def distance(x, truth):
 # ---- hf
 
 
-def bf16_through_fp32(room):
-    """torch has no fast bf16 product on a CPU without AVX512: take the products in fp32 and round the result to bf16.
+def bf16_through_fp32():
+    """torch's bf16 product of many rows is slow on a CPU without AVX512: take it in fp32 and round the result to bf16.
 
-    That is what a bf16 product is (fp32 sums, one rounding at the end). fp32 copies of the weights stay in RAM up to
-    `room` bytes; past that a weight is widened for each product into one buffer.
+    That is what a bf16 product is (fp32 sums, one rounding at the end). torch's own is fast for one row.
     """
     import torch
     import torch.nn.functional as F
 
-    linear, sdpa, bf16, kept, buffer = F.linear, F.scaled_dot_product_attention, torch.bfloat16, {}, torch.empty(0)
-
-    def widened(w):
-        nonlocal room, buffer
-        key = (w.data_ptr(), w.shape)
-        if key not in kept:
-            if room < 4 * w.numel():
-                if buffer.numel() < w.numel():
-                    buffer = torch.empty(w.numel())
-                return buffer[: w.numel()].view(w.shape).copy_(w)
-            room -= 4 * w.numel()
-            kept[key] = w.float()
-        return kept[key]
+    linear, sdpa, bf16, buffer = F.linear, F.scaled_dot_product_attention, torch.bfloat16, torch.empty(0)
 
     def fast_linear(x, w, bias=None):
-        if x.dtype != bf16 or w.dtype != bf16:
+        nonlocal buffer
+        if x.dtype != bf16 or w.dtype != bf16 or x.numel() == x.shape[-1]:
             return linear(x, w, bias)
-        return linear(x.float(), widened(w), None if bias is None else bias.float()).to(bf16)
+        if buffer.numel() < w.numel():
+            buffer = torch.empty(w.numel())
+        wide = buffer[: w.numel()].view(w.shape).copy_(w)
+        return linear(x.float(), wide, None if bias is None else bias.float()).to(bf16)
 
     def fast_sdpa(q, k, v, attn_mask=None, **kw):
         if q.dtype != bf16:
@@ -140,7 +131,7 @@ class Reference:
             self.template_kwargs.setdefault("current_date", datetime.date.today().isoformat())
         if a.prompts:
             return
-        bf16_through_fp32(int(a.fp32_gb * 1e9))
+        bf16_through_fp32()
         if a.positions == "own":  # undo the swap of height and width in Muse's read of its position table
             from transformers.models.muse_glimmer import modeling_muse_glimmer as muse
 
@@ -437,7 +428,6 @@ def main():
     p.add_argument("--threads", type=int, default=24)
     p.add_argument("--prompts", action="store_true", help="only the prompts, ids and resized images: loads no weights")
     p.add_argument("--trust-remote-code", action="store_true", help="run the Python files of the model folder (Qwen4's processor)")
-    p.add_argument("--fp32-gb", type=float, default=0, help="RAM for fp32 copies of the weights: faster")
     p.add_argument("--pause-file", help="wait before an image while this file exists")
     p.set_defaults(run=cmd_hf)
     p = sub.add_parser("score")
