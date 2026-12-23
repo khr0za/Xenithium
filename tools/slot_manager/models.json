@@ -168,8 +168,6 @@
       "args": [
         "--tp",
         "2",
-        "--slots",
-        "16",
         "--dense-bytes",
         "1",
         "--reserve",
@@ -217,7 +215,12 @@
           },
           "kv_limit_tokens": null,
           "long_chats": null,
-          "kv_store": true
+          "kv_store": true,
+          "args": [
+            "--slots",
+            "16"
+          ],
+          "server": "/home/agents/asrock-llm/build/blueshift-kv-06492934/xenithium-server"
         },
         "w8-int8": {
           "kv_format": "int8",
@@ -227,10 +230,13 @@
             "note": "Measured before the faster prompt build."
           },
           "kv_limit_tokens": null,
-          "long_chats": null
+          "long_chats": null,
+          "args": [
+            "--slots",
+            "8"
+          ]
         }
-      },
-      "server": "/home/agents/asrock-llm/build/blueshift-kv-06492934/xenithium-server"
+      }
     },
     "qwen38-27b": {
       "name": "Qwen3.8-27B",
@@ -249,8 +255,6 @@
       "args": [
         "--tp",
         "2",
-        "--slots",
-        "16",
         "--dense-bytes",
         "1",
         "--reserve",
@@ -300,7 +304,12 @@
             "tokens_each": 252928,
             "count": 1,
             "note": null
-          }
+          },
+          "args": [
+            "--slots",
+            "16"
+          ],
+          "server": "/home/agents/asrock-llm/build/blueshift-kv-06492934/xenithium-server"
         },
         "w8-int8": {
           "kv_format": "int8",
@@ -311,7 +320,11 @@
             "note": "The number is calculated."
           },
           "context_max": 400000,
-          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too."
+          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too.",
+          "args": [
+            "--slots",
+            "8"
+          ]
         },
         "w8-int8-v4": {
           "kv_format": "int8-v4",
@@ -325,10 +338,13 @@
             "note": "The number is calculated. It is at least that of int8."
           },
           "context_max": 400000,
-          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too."
+          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too.",
+          "args": [
+            "--slots",
+            "8"
+          ]
         }
-      },
-      "server": "/home/agents/asrock-llm/build/blueshift-kv-06492934/xenithium-server"
+      }
     },
     "deepseek-v4.1-flash": {
       "name": "DeepSeek-V4.1-Flash",
