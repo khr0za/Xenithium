@@ -173,6 +173,9 @@ If the request waited (see below), the headers were sent before a slot was known
   With the KV store, `prompt_tokens_details.cache_source` says where they came from: `cards`, `ram`, `disk` or `none`
 - `timings`: `ttft_ms`, `cache_n` (cached tokens), `prompt_n` (computed tokens), `prompt_per_second`, `predicted_n`, `predicted_per_second`. It is in the last chunk before `[DONE]`: the usage chunk if you asked for usage.
 
+**An answer without text:** the thinking counts as answer tokens. If `max_tokens` ends the thinking, `finish_reason` is `length`, only `reasoning_content` has text, and `content` is empty or missing. Show this case to the user.
+Without `max_tokens`, a chat can use the rest of the context, so send the field only if the user sets it.
+
 **While the request waits** for longer than about one second, the stream starts with SSE comments, one each second and each time that something changes. OpenAI's clients ignore them.
 
 ```
