@@ -59,6 +59,11 @@ class MediaHook {
   // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server
   // spent fetching and decoding it (the model adds its own parts for the encode's log line and stats()).
   virtual bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) = 0;
+  // A client sends its old images again with every turn. remember_image: `image` (from add_image) came from a data: URL
+  // of this hash. known_image: the image of such a hash, so the server need not decode and scale it again; false = not
+  // held, and the server takes the long way.
+  virtual void remember_image(uint64_t url_hash, const Tokens &image) { (void)url_hash, (void)image; }
+  virtual bool known_image(uint64_t url_hash, Tokens &out) { return (void)url_hash, (void)out, false; }
   virtual int32_t image_token() const = 0;
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before

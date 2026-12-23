@@ -4412,6 +4412,7 @@ void BatchEngine::loop() {
         const auto t_tail = clock::now();
         Req &r = *active_[i];
         r.prefilled += static_cast<size_t>(n);
+        r.inputs_ready = false;  // the images that the last look ahead had no room for: the next look takes them
         r.pos += n;
         computed_add += static_cast<uint64_t>(n);
         // the cut's snapshot captured inside this call (before the call end's: positions ascend)

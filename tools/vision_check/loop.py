@@ -205,6 +205,10 @@ def scaled_size(width, height, factor, max_pixels):
     return w, h
 
 
+def image_count(messages):
+    return sum(part["type"] == "image_url" for m in messages if isinstance(m["content"], list) for part in m["content"])
+
+
 def wh(text):
     return tuple(int(v) for v in text.split("x"))
 
@@ -254,8 +258,7 @@ LIVE = {}  # seed -> newest page state; only the mock reads it
 def run_loop(args, server, browser, seed, tools, to_page):
     width, height = args.size
     path = os.path.join(args.out, f"loop_{seed}.jsonl")
-    browser_kind = {"page": seed}
-    shown = browser.do(op="open", seed=seed, steps=args.steps, width=width, height=height, **browser_kind)
+    shown = browser.do(seed, "open", seed=seed, steps=args.steps, width=width, height=height)
     LIVE[seed] = shown["state"]
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": [text_part(TASK.format(seed=seed)), image_part(shown["png"])]}]
@@ -268,7 +271,7 @@ def run_loop(args, server, browser, seed, tools, to_page):
         r = chat(server, server.body(messages, **fields), args.stream)
         message, usage = r["message"], r["usage"]
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-        record = {"loop": seed, "n": n, "at": shown["state"]["at"], "images": sum(json.dumps(m).count('"image_url": {') for m in messages),
+        record = {"loop": seed, "n": n, "at": shown["state"]["at"], "images": image_count(messages),
                   **{k: r[k] for k in ("status", "seconds", "ttft", "finish_reason", "timings", "bytes", "error", "stream_problems")},
                   "prompt_tokens": usage.get("prompt_tokens"), "cached_tokens": cached, "completion_tokens": usage.get("completion_tokens"),
                   "new_tokens": usage["prompt_tokens"] - (cached or 0) if usage.get("prompt_tokens") else None, "message": message, "calls": [], "nudge": False}
@@ -291,23 +294,26 @@ def run_loop(args, server, browser, seed, tools, to_page):
         record["same_as_previous"], previous = same == previous, same
         for call in calls:
             name, arguments, problem = check_call(call, tools)
+            if name == "click" and not problem:
+                x, y = to_page(arguments["x"], arguments["y"])
+                if not (0 <= x < width and 0 <= y < height):
+                    problem = "the position is outside of the screenshot"
             entry = {"name": name, "arguments": arguments, "problem": problem}
             record["calls"].append(entry)
-            answer = "Error: " + problem if problem else f"{name} is done. This is the page now."
+            answer = f"{name} is done. This is the page now."
             if problem:
-                pass
+                answer = "Error: " + problem
             elif name == "done":
                 result = arguments["result"].strip()
             elif name == "read_page":
                 answer = shown["text"]
             else:
                 if name == "click":
-                    x, y = to_page(arguments["x"], arguments["y"])
-                    shown = browser.do(op="click", x=x, y=y, **browser_kind)
+                    shown = browser.do(seed, "click", x=x, y=y)
                 elif name == "type_text":
-                    shown = browser.do(op="type", text=arguments["text"], **browser_kind)
+                    shown = browser.do(seed, "type", text=arguments["text"])
                 else:
-                    shown = browser.do(op="scroll", dy=arguments["dy"], **browser_kind)
+                    shown = browser.do(seed, "scroll", dy=arguments["dy"])
                 LIVE[seed] = shown["state"]
                 entry["page"] = shown["state"]["last"]
             content = [text_part(answer)] + ([image_part(shown["png"])] if args.image_in == "tool" else [])
@@ -538,8 +544,7 @@ def start_mock(answer):
             if status != 200:
                 return self.send(status, "application/json", json.dumps({"error": {"message": message, "code": status}}).encode())
             text = json.dumps(body["messages"])
-            images = text.count('"image_url": {')
-            prompt = images * 1000 + len(re.sub(r"base64,[^\"]*", "", text)) // 4
+            prompt = image_count(body["messages"]) * 1000 + len(re.sub(r"base64,[^\"]*", "", text)) // 4
             who = json.dumps(body["messages"][:2])
             usage = {"prompt_tokens": prompt, "completion_tokens": len(json.dumps(message)) // 4, "prompt_tokens_details": {"cached_tokens": state["prompts"].get(who, 0)}}
             state["prompts"][who] = prompt
@@ -598,7 +603,7 @@ def perfect_agent(to_model, faults):
         turns = [m for m in messages if m["role"] == "assistant"]
         asked = [c["id"] for m in turns for c in m.get("tool_calls") or []]
         replied = [m["tool_call_id"] for m in messages if m["role"] == "tool"]
-        shots = json.dumps(messages).count('"image_url": {')
+        shots = image_count(messages)
         if asked != replied or shots != 1 + len(replied) or any(not m.get("reasoning_content") for m in turns):
             return 400, f"the history is not complete: {len(asked)} calls, {len(replied)} tool results, {shots} images"
         state, n = LIVE[seed], len(turns)
@@ -628,6 +633,8 @@ def perfect_agent(to_model, faults):
                 message["tool_calls"] = [mock_call("click", '{"x": 12, "y": ')]
             if n == 20:
                 return 500, "a planned failure"
+            if n == 24:
+                message["tool_calls"] = [mock_call("click", dict(zip("xy", to_model(5000, 20))))]
         return 200, message
     return answer
 
@@ -685,7 +692,7 @@ def main():
     p.add_argument("--images", help="folder with small_text.png and photo.jpg, for --cases")
     p.add_argument("--only", help="names of cases, with commas")
     p.add_argument("--mock", action="store_true")
-    p.add_argument("--mock-faults", action="store_true", help="the mock makes 5 planned mistakes, to prove that the checks see them")
+    p.add_argument("--mock-faults", action="store_true", help="the mock makes 6 planned mistakes, to prove that the checks see them")
     args = p.parse_args()
 
     width, height = args.size

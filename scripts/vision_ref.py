@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Reference for image input: the model's own Transformers code on the CPU, and the engine's distance from it.
 
-  vision_ref.py hf     --model DIR --images DIR --out REF [--max-pixels N] [--tokens 48] [--threads N]
+  vision_ref.py hf     --model DIR --images DIR --out REF [--max-pixels N] [--tokens 48] [--threads N] [--prompts]
   vision_ref.py score  --ref REF --images DIR --base-url http://127.0.0.1:PORT --model NAME [--tokens 48] [--max-kld 0.02]
   vision_ref.py hf     --model DIR --images DIR --out REF --force REF/served.json
   vision_ref.py score  --ref REF [--max-kld 0.02]
   vision_ref.py embeds --ref REF --dump DIR
 
-The order above is the full check. `hf` writes, for each image with one question, the prompt, the ids, the resized image, the image rows as
-they enter the text model (IMAGE.fp32.npy from the tower in fp32 = the truth, IMAGE.bf16.npy from the tower in bf16)
-and N greedy tokens with their full-vocabulary log-probs (IMAGE.logp.npy). `score --base-url` lets the server write its own N
+The order above is the full check. `hf` writes, for each image with one question, the prompt, the ids, the resized
+image (all that --prompts does, without the weights), the image rows as they enter the text model (IMAGE.fp32.npy from
+the tower in fp32 = the truth, IMAGE.bf16.npy from the tower in bf16) and N greedy tokens with their full-vocabulary log-probs (IMAGE.logp.npy). `score --base-url` lets the server write its own N
 greedy tokens with top-20 log-probs into REF/served.json, `hf --force` scores exactly those tokens with the reference
 (IMAGE.forced.npy), and `score` without a server gives KLD(P_ref || P_server) in nats per token. Before the forced
 run, `score` takes the rows up to the first token that differs from the reference's own.
 
 The text model runs in bf16 on the fp32 tower's rows; its head is applied in fp32 (bf16 logits near 10 are 1/16 apart).
+--trust-remote-code runs the Python files of the model folder: read them first. Qwen4 needs it for its processor.
 """
 import argparse
 import base64
@@ -51,6 +52,7 @@ def images_in(path):
 
 def refs_in(path):
     out = {p.stem: json.loads(p.read_text()) for p in sorted(pathlib.Path(path).glob("*.json")) if p.name != "served.json"}
+    out = {name: j for name, j in out.items() if "tokens" in j}
     if not out:
         sys.exit(f"{path}: no reference")
     return out
@@ -72,23 +74,33 @@ def distance(x, truth):
 # ---- hf
 
 
-def bf16_through_fp32():
+def bf16_through_fp32(room):
     """torch has no fast bf16 product on a CPU without AVX512: take the products in fp32 and round the result to bf16.
 
-    That is what a bf16 product is (fp32 sums, one rounding at the end). The fp32 copies of the weights stay in RAM.
+    That is what a bf16 product is (fp32 sums, one rounding at the end). fp32 copies of the weights stay in RAM up to
+    `room` bytes; past that a weight is widened for each product into one buffer.
     """
     import torch
     import torch.nn.functional as F
 
-    linear, sdpa, bf16, wide = F.linear, F.scaled_dot_product_attention, torch.bfloat16, {}
+    linear, sdpa, bf16, kept, buffer = F.linear, F.scaled_dot_product_attention, torch.bfloat16, {}, torch.empty(0)
+
+    def widened(w):
+        nonlocal room, buffer
+        key = (w.data_ptr(), w.shape)
+        if key not in kept:
+            if room < 4 * w.numel():
+                if buffer.numel() < w.numel():
+                    buffer = torch.empty(w.numel())
+                return buffer[: w.numel()].view(w.shape).copy_(w)
+            room -= 4 * w.numel()
+            kept[key] = w.float()
+        return kept[key]
 
     def fast_linear(x, w, bias=None):
         if x.dtype != bf16 or w.dtype != bf16:
             return linear(x, w, bias)
-        key = (w.data_ptr(), w.shape)
-        if key not in wide:
-            wide[key] = w.float()
-        return linear(x.float(), wide[key], None if bias is None else bias.float()).to(bf16)
+        return linear(x.float(), widened(w), None if bias is None else bias.float()).to(bf16)
 
     def fast_sdpa(q, k, v, attn_mask=None, **kw):
         if q.dtype != bf16:
@@ -110,14 +122,12 @@ class Reference:
         self.torch = torch
         torch.set_num_threads(a.threads)
         torch.set_grad_enabled(False)
-        bf16_through_fp32()
-        # trust_remote_code: Qwen4 keeps its processor and its chat renderer as Python files in the model folder
-        self.proc = AutoProcessor.from_pretrained(a.model, trust_remote_code=True)
+        self.proc = AutoProcessor.from_pretrained(a.model, trust_remote_code=a.trust_remote_code)
         ip = self.proc.image_processor
         if hasattr(ip, "max_image_tokens"):  # Muse: a cap on merged tokens
             ip.max_image_tokens = min(ip.max_image_tokens, a.max_pixels // (ip.patch_size * ip.merge_size) ** 2)
         else:
-            ip.size = {"shortest_edge": ip.size["shortest_edge"], "longest_edge": min(ip.size["longest_edge"], a.max_pixels)}
+            ip.size = type(ip.size)(shortest_edge=ip.size["shortest_edge"], longest_edge=min(ip.size["longest_edge"], a.max_pixels))
         self.resized, resize = [], ip.resize
 
         def keep_resized(*args, **kw):
@@ -125,20 +135,23 @@ class Reference:
             return self.resized[-1][0]
 
         ip.resize = keep_resized
+        self.template_kwargs = dict(a.template_kwargs)
+        if "current_date" in (getattr(self.proc, "chat_template", None) or ""):  # the engine must render the same day
+            self.template_kwargs.setdefault("current_date", datetime.date.today().isoformat())
+        if a.prompts:
+            return
+        bf16_through_fp32(int(a.fp32_gb * 1e9))
         if a.positions == "own":  # undo the swap of height and width in Muse's read of its position table
             from transformers.models.muse_glimmer import modeling_muse_glimmer as muse
 
             taps = muse.get_vision_interpolation_indices_and_weights
             muse.get_vision_interpolation_indices_and_weights = lambda grid, **kw: taps(grid[:, [0, 2, 1]], **kw)
         t = time.time()
-        self.m = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, device_map=None).eval()
+        self.m = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, device_map=None, trust_remote_code=False).eval()
         rounded = [n for n, b in self.m.named_buffers() if b.dtype == torch.bfloat16]
         say(f"loaded in {time.time() - t:.0f} s; buffers in bf16: {rounded or 'none'}")
         self.towers = {torch.bfloat16: {n: c for n, c in self.m.model.named_children() if n in VISION}}
         self.towers[torch.float32] = {n: copy.deepcopy(c).float() for n, c in self.towers[torch.bfloat16].items()}
-        self.template_kwargs = dict(a.template_kwargs)
-        if "current_date" in (getattr(self.proc, "chat_template", None) or ""):  # the engine must render the same day
-            self.template_kwargs.setdefault("current_date", datetime.date.today().isoformat())
 
     def prompt(self, image, question):
         """(rendered text with one placeholder per image, the processor's model inputs)."""
@@ -205,13 +218,13 @@ def cmd_hf(a):
     served = json.loads(pathlib.Path(a.force).read_text()) if a.force else None
     want = {"question": a.question, "max_pixels": a.max_pixels, "positions": a.positions}
     if served is None:  # a second start continues after the last complete image
-        done = [p for p in images if (out / f"{p.stem}.json").exists()]
-        images = [p for p in images if p not in done]
-        for p in done:
-            j = json.loads((out / f"{p.stem}.json").read_text())
-            if {k: j[k] for k in want} != want or len(j["tokens"]) != a.tokens:
-                sys.exit(f"{out}/{p.stem}.json: made with other options; use a new --out")
-            say(f"{p.stem}: done before")
+        for p in list(images):
+            j = json.loads((out / f"{p.stem}.json").read_text()) if (out / f"{p.stem}.json").exists() else {}
+            if "tokens" in j:
+                if {k: j[k] for k in want} != want or len(j["tokens"]) != a.tokens:
+                    sys.exit(f"{out}/{p.stem}.json: made with other options; use a new --out")
+                say(f"{p.stem}: done before")
+                images.remove(p)
         if not images:
             return
     from PIL import Image
@@ -220,6 +233,10 @@ def cmd_hf(a):
     torch = ref.torch
     for p in images:
         meta = out / f"{p.stem}.json"
+        if a.pause_file and pathlib.Path(a.pause_file).exists():
+            say(f"waits: {a.pause_file} exists")
+            while pathlib.Path(a.pause_file).exists():
+                time.sleep(5)
         if served is not None:
             if p.stem not in served:
                 continue
@@ -229,7 +246,7 @@ def cmd_hf(a):
             if inputs["input_ids"][0].tolist() != j["ids"]:
                 sys.exit(f"{p.stem}: the prompt is not the one of {meta}")
             s, t = served[p.stem], time.time()  # {"text": ...} instead of tokens: a transcription written by hand
-            tokens = s["tokens"] if "tokens" in s else ref.proc.tokenizer.encode(s["text"], add_special_tokens=False)
+            tokens = s["tokens"] if "tokens" in s else ref.proc.tokenizer.encode(s["text"], add_special_tokens=False)[: a.tokens]
             logp = ref.forced(inputs, torch.from_numpy(np.load(out / f"{p.stem}.fp32.npy")), tokens)
             np.save(out / f"{p.stem}.forced.npy", logp)
             j["forced_tokens"] = tokens
@@ -241,7 +258,13 @@ def cmd_hf(a):
         pixels, resample = ref.resized[-1]
         Image.fromarray(pixels.reshape(-1, *pixels.shape[-2:]).permute(1, 2, 0).numpy()).save(out / f"{p.stem}.resized.png")
         ids, grid = inputs["input_ids"][0].tolist(), inputs["image_grid_thw"][0].tolist()
-        ip, image_id = ref.proc.image_processor, ref.m.config.image_token_id
+        ip, image_id = ref.proc.image_processor, ref.proc.image_token_id
+        j = {**want, "image": p.name, "size": list(Image.open(p).size), "resized": [grid[2] * ip.patch_size, grid[1] * ip.patch_size], "grid_thw": grid,
+             "resample": str(resample), "image_rows": ids.count(image_id), "image_token_id": image_id, "template_kwargs": ref.template_kwargs, "prompt": text, "ids": ids}
+        write_json(meta, j)
+        say(f"{p.stem}: {j['size'][0]}x{j['size'][1]} -> {j['resized'][0]}x{j['resized'][1]} (resample {resample}, {pixels.dtype}), {len(ids)} prompt tokens, {j['image_rows']} of the image")
+        if a.prompts:
+            continue
         t = time.time()
         rows = {d: ref.image_rows(inputs, d) for d in (torch.float32, torch.bfloat16)}
         tower_s = time.time() - t
@@ -255,12 +278,9 @@ def cmd_hf(a):
         # What bf16 rounding alone does: the same tokens on the bf16 tower's rows, in one pass
         noise = full_kld(logp, ref.forced(inputs, bf16, tokens))
         rel, cos, cos_min, _ = distance(bf16.numpy(), fp32.numpy())
-        write_json(meta, {**want, "image": p.name, "size": list(Image.open(p).size), "resized": [grid[2] * ip.patch_size, grid[1] * ip.patch_size],
-                          "grid_thw": grid, "resample": str(resample), "image_rows": len(fp32), "hidden": fp32.shape[1], "image_token_id": image_id, "template_kwargs": ref.template_kwargs,
-                          "prompt": text, "ids": ids, "tokens": tokens, "text": ref.proc.tokenizer.decode(tokens),
-                          "bf16_rel_rms": rel, "bf16_cos_mean": cos, "bf16_cos_min": cos_min, "bf16_kld": float(noise.mean())})
-        say(f"{p.stem}: {len(ids)} prompt tokens, {len(fp32)} of the image; tower {tower_s:.0f} s, prompt {prompt_s:.0f} s, {token_s:.2f} s per token; "
-            f"bf16 rounding: rows {rel:.4f} rel RMS, KLD mean {noise.mean():.5f} max {noise.max():.5f}")
+        write_json(meta, {**j, "tokens": tokens, "text": ref.proc.tokenizer.decode(tokens), "bf16_rel_rms": rel, "bf16_cos_mean": cos, "bf16_cos_min": cos_min,
+                          "bf16_kld": float(noise.mean())})
+        say(f"{p.stem}: tower {tower_s:.0f} s, prompt {prompt_s:.0f} s, {token_s:.2f} s per token; bf16 rounding: rows {rel:.4f} rel RMS, KLD mean {noise.mean():.5f} max {noise.max():.5f}")
 
 
 # ---- score
@@ -415,6 +435,10 @@ def main():
     p.add_argument("--force", help="served.json of `score`: score the server's tokens")
     p.add_argument("--positions", choices=("transformers", "own"), default="transformers", help="own: each patch of Muse reads the position table at its own row and column")
     p.add_argument("--threads", type=int, default=24)
+    p.add_argument("--prompts", action="store_true", help="only the prompts, ids and resized images: loads no weights")
+    p.add_argument("--trust-remote-code", action="store_true", help="run the Python files of the model folder (Qwen4's processor)")
+    p.add_argument("--fp32-gb", type=float, default=0, help="RAM for fp32 copies of the weights: faster")
+    p.add_argument("--pause-file", help="wait before an image while this file exists")
     p.set_defaults(run=cmd_hf)
     p = sub.add_parser("score")
     p.add_argument("--ref", required=True)

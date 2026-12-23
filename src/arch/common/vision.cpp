@@ -850,17 +850,22 @@ void VisionStore::drop_pixels() {
   }
 }
 
-std::shared_ptr<VisionStore::Lease> VisionStore::find(uint64_t raw) {
+void VisionStore::remember(uint64_t file_hash, int64_t base) {
   const std::lock_guard<std::mutex> lk(mu_);
-  const auto it = by_raw_.find(raw);
-  if (it == by_raw_.end()) return nullptr;
+  if (const auto it = by_base_.find(base); it != by_base_.end()) by_file_[file_hash] = it->second;
+}
+
+std::shared_ptr<VisionStore::Lease> VisionStore::find(uint64_t file_hash) {
+  const std::lock_guard<std::mutex> lk(mu_);
+  const auto it = by_file_.find(file_hash);
+  if (it == by_file_.end()) return nullptr;
   Entry &e = by_key_.at(it->second);
   if (e.frames.empty()) return nullptr;
   ++stats_.images, ++stats_.hits;
   return lease_of(it->second, e);
 }
 
-std::shared_ptr<VisionStore::Lease> VisionStore::add(std::vector<util::Image> &&frames, std::string &err, const util::ImageHostMs &host, uint64_t raw) {
+std::shared_ptr<VisionStore::Lease> VisionStore::add(std::vector<util::Image> &&frames, std::string &err, const util::ImageHostMs &host) {
   const util::Image &im = frames.at(0);
   const int cell = vc_.patch * vc_.merge, gh = im.h / cell, gw = im.w / cell, tokens = gh * gw;
   const auto hash_t0 = Clock::now();
@@ -890,7 +895,6 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(std::vector<util::Image> &&
     by_base_[e.base] = key;
     it = by_key_.emplace(key, std::move(e)).first;
   }
-  if (raw) by_raw_[raw] = key;
   Entry &e = it->second;
   auto lease = lease_of(key, e);  // before drop_pixels: an image with a lease keeps its pixels
   if (e.frames.empty()) {

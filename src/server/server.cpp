@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "xenithium/core/prefix_anchor.hpp"
+#include "xenithium/model/vision.hpp"
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
@@ -2452,6 +2453,14 @@ struct Server::Impl final : core::EventSink {
           if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time("image " + std::to_string(k + 1));
           std::string bytes, ierr;
           util::ImageHostMs host;
+          server::MediaHook::Tokens t;
+          const std::string& url = *image_urls[k];
+          const uint64_t url_hash = url.starts_with("data:") ? model::bytes_hash({reinterpret_cast<const uint8_t*>(url.data()), url.size()}) : 0;
+          if (url_hash && cfg.media->known_image(url_hash, t)) {
+            if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
+            imgs.push_back(std::move(t));
+            continue;
+          }
           const auto fetch_t0 = std::chrono::steady_clock::now();
           if (!util::load_media_url(*image_urls[k], cfg.fetch, fetch_budget, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           const auto decode_t0 = std::chrono::steady_clock::now();
@@ -2460,10 +2469,10 @@ struct Server::Impl final : core::EventSink {
             return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           host.fetch_ms = std::chrono::duration<double, std::milli>(decode_t0 - fetch_t0).count();
           host.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_t0).count();
-          server::MediaHook::Tokens t;
           int status = 400;
           if (!cfg.media->add_image(im, host, t, status, ierr))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          if (url_hash) cfg.media->remember_image(url_hash, t);
           if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
           imgs.push_back(std::move(t));
         }

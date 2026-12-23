@@ -233,11 +233,12 @@ class VisionStore {
   };
   // Any thread. An image at the tower's size (ImageTower::resize; a video's patch: two frames); nullptr + err when the
   // pool can never hold it. host: the time it took so far (fetch, decode, resize); add() times the hash and keeps the
-  // sum for the encode's log line and stats(). raw: a hash of the file it came from (0 = none), for find().
-  std::shared_ptr<Lease> add(std::vector<util::Image> &&frames, std::string &err, const util::ImageHostMs &host = {}, uint64_t raw = 0);
-  // Any thread. The image added before from a file of this hash, so a client's old images are not decoded and scaled
-  // again; nullptr = not held.
-  std::shared_ptr<Lease> find(uint64_t raw);
+  // sum for the encode's log line and stats().
+  std::shared_ptr<Lease> add(std::vector<util::Image> &&frames, std::string &err, const util::ImageHostMs &host = {});
+  // Any thread. remember: the held image at `base` came from a file of this hash. find: the image of such a hash, so a
+  // client's old images are not decoded and scaled again; nullptr = not held.
+  void remember(uint64_t file_hash, int64_t base);
+  std::shared_ptr<Lease> find(uint64_t file_hash);
 
   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
   // first (one log line per call that encodes: the images' sizes, the tower's parts, their host time before it).
@@ -324,7 +325,7 @@ class VisionStore {
   mutable std::mutex mu_;
   std::unordered_map<uint64_t, Entry> by_key_;  // content hash -> entry; never erased (about 200 bytes an image without its pixels)
   std::map<int64_t, uint64_t> by_base_;         // first virtual id -> content hash
-  std::unordered_map<uint64_t, uint64_t> by_raw_;  // file hash -> content hash
+  std::unordered_map<uint64_t, uint64_t> by_file_;  // file hash -> content hash
   std::vector<uint64_t> placed_;                // the images with pool rows
   int64_t next_base_ = 0;
   size_t pixels_ = 0;  // host bytes of every entry's frames

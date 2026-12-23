@@ -221,7 +221,11 @@ void threads_cases() {
     const bool same = a.gh == b.gh && a.gw == b.gw && a.patches == b.patches && a.pos_idx == b.pos_idx && a.pos_w == b.pos_w &&
                       a.rope_cos == b.rope_cos && a.rope_sin == b.rope_sin;
     CHECK(same, "%s (%dx%d patches): 8 threads differ from 1", c.what, a.gh, a.gw);
-    CHECK(m::content_hash(a, one) == m::content_hash(b, several), "%s: the content key depends on the thread count", c.what);
+    u::Image scaled[2];
+    CHECK(m::resize_image(vc, im, c.cap, scaled[0], err, one), "%s: %s", c.what, err.c_str());
+    const std::span<const u::Image> first(scaled, 1);
+    const uint64_t key = m::content_hash(first, one);
+    CHECK(key == m::content_hash(first, several), "%s: the content key depends on the thread count", c.what);
     // the angles by the per-patch formula, merge order
     const int hd = vc.head_dim(), nf = hd / 4, M = vc.merge;
     std::vector<float> inv(static_cast<size_t>(nf));
@@ -239,12 +243,10 @@ void threads_cases() {
                             a.rope_sin[o + nf + f] != std::sin(ac);
             }
     CHECK(bad_angles == 0, "%s: %zu angles differ from the per-patch formula", c.what, bad_angles);
-    m::VisionInput changed = a;
-    changed.patches.back() ^= 1;
-    CHECK(m::content_hash(changed) != m::content_hash(a), "%s: a changed last value keeps the content key", c.what);
-    changed = a;
-    changed.video = true;
-    CHECK(m::content_hash(changed) != m::content_hash(a), "%s: a video patch shares an image's content key", c.what);
+    scaled[1] = scaled[0];
+    CHECK(m::content_hash(scaled) != key, "%s: a video's two frames share an image's content key", c.what);
+    scaled[0].rgb[scaled[0].rgb.size() - 1] ^= 1;
+    CHECK(m::content_hash(first) != key, "%s: a changed last value keeps the content key", c.what);
     std::printf("  %-20s %dx%d -> %dx%d patches: 1 thread == 8 threads\n", c.what, c.w, c.h, a.gh, a.gw);
   }
 }

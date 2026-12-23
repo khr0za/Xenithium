@@ -196,7 +196,6 @@ async function drive() {
     click: (page, c) => page.mouse.click(c.x, c.y),
     async type(page, c) { await page.keyboard.type(c.text); await page.evaluate(() => typed()); },
     scroll: (page, c) => page.evaluate(dy => scrolled(dy), c.dy),
-    look() {},
   };
   for await (const line of createInterface({ input: process.stdin })) {
     const c = JSON.parse(line);
