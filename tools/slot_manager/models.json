@@ -271,18 +271,18 @@
           },
           "kv_limit_tokens": 276288,
           "long_chats": {
-            "tokens_each": 400000,
-            "count": 0,
-            "note": "The longest chat is 252,928 tokens."
+            "tokens_each": 252928,
+            "count": 1,
+            "note": null
           }
         },
         "w8-int8": {
           "kv_format": "int8",
           "kv_limit_tokens": 552576,
           "long_chats": {
-            "tokens_each": 400000,
-            "count": 1,
-            "note": "The limit is calculated."
+            "tokens_each": 252928,
+            "count": 2,
+            "note": "The number is calculated."
           },
           "context_max": 400000
         },
@@ -293,9 +293,9 @@
           },
           "kv_limit_tokens": 552576,
           "long_chats": {
-            "tokens_each": 400000,
-            "count": 1,
-            "note": "The limit is not measured. It is at least that of int8."
+            "tokens_each": 252928,
+            "count": 2,
+            "note": "The number is calculated. It is at least that of int8."
           },
           "context_max": 400000
         }

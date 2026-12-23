@@ -52,7 +52,7 @@ One entry for each variant. The site can group them by `root`.
 - `progress` is `null` except in `loading`. `stage`: `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
 - `context` and `drafter` are the values of the loaded copy, else the defaults.
-- `long_chats`: how many chats of `tokens_each` tokens one copy runs at the same time at full speed. The owner chooses the KV format by this number. More chats wait in the queue.
+- `long_chats`: how many chats of `tokens_each` tokens one copy runs at the same time at full speed. The owner chooses the KV format by this number. `tokens_each` differs between models, so show it too. More chats wait in the queue.
 - `kv_limit_tokens`: the cache memory of one copy at full speed.
 - `kld`, `speed`, `long_chats` and `kv_limit_tokens` are `null` if nobody measured this variant.
 - `loads_on_request`: a chat request loads this model by itself. The 8-card model is `false`: it loads only with `POST /manager/load`.
