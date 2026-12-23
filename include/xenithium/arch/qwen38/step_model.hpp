@@ -181,6 +181,10 @@ class StepModelAdapter final : public core::StepModel {
   // DFlash draft trees (ModelOptions::dflash_tree; the QSA / PLE / GDN tree rows verify them at any context: the
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
+  // The verify takes trees of 1..8 rows in depth-first preorder (Model::verify_batch), as the drafter gives them. The
+  // engine's own trees (SuffixDrafter::propose_tree, fuse_beam_tree) go best first and deeper: none for this model, its
+  // suffix drafts verify as chains.
+  bool supports_native_tree() const override { return false; }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;

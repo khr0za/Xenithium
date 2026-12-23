@@ -30,10 +30,10 @@ sycl::event w8g32_gemm_swiglu(sycl::queue &q, int rows, const sycl::ext::oneapi:
 sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out,
                      const PfA8 *a8 = nullptr);
 
-// The activation codes of the calls that bring no PfA8 (process-wide). off: bf16 activations (the default). row: one scale
-// per row over the whole k (k <= 10,240). group: one scale per (row, 128 k), closer to the bf16 activations. The scratch is
-// the kernel's own, m x k bytes of the largest call per card, allocated by the first call that needs it (the memory plan
-// does not count it).
+// The activation codes of the calls that bring no PfA8 (process-wide). XEN_W8_PF_A8 = off | row | group sets the start
+// value (unset: off, any other value throws). off: bf16 activations. row: one scale per row over the whole k (k <= 10,240).
+// group: one scale per (row, 128 k), closer to the bf16 activations. The scratch is the kernel's own, m x k bytes of the
+// largest call per card, allocated by the first call that needs it (the memory plan does not count it).
 enum class W8PfA8 : uint8_t { off, row, group };
 void w8g32_pf_set_a8(W8PfA8 mode);
 W8PfA8 w8g32_pf_a8();

@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
 
@@ -448,7 +452,19 @@ sycl::event launch_pf_a8(sycl::queue &q, const Job &job, const PfA8 &a8, bool ro
 
 // w8g32_pf_set_a8's own activation scratch, by device: codes [m][k] and scales, grown on demand (prefill calls are
 // host-ordered per card).
-std::atomic<W8PfA8> g_pf_a8{W8PfA8::off};
+// XEN_W8_PF_A8 (off | row | group; unset or empty = off) sets the mode at its first use, w8g32_pf_set_a8 after that.
+W8PfA8 pf_a8_from_env() {
+  const char *e = std::getenv("XEN_W8_PF_A8");
+  const std::string_view v = e ? e : "";
+  if (v.empty() || v == "off") return W8PfA8::off;
+  if (v != "row" && v != "group") throw std::invalid_argument("XEN_W8_PF_A8: off, row or group, got " + std::string(v));
+  std::fprintf(stderr, "w8g32: XEN_W8_PF_A8=%s: prefill calls of 33+ rows run on int8 activations\n", e);
+  return v == "row" ? W8PfA8::row : W8PfA8::group;
+}
+std::atomic<W8PfA8> &pf_a8_mode() {
+  static std::atomic<W8PfA8> mode{pf_a8_from_env()};
+  return mode;
+}
 PfA8 own_a8(sycl::queue &q, int m, int k, bool row) {
   struct Buf {
     int8_t *q = nullptr;
@@ -527,8 +543,8 @@ sycl::event w8g32_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
   return done;
 }
 
-void w8g32_pf_set_a8(W8PfA8 mode) { g_pf_a8 = mode; }
-W8PfA8 w8g32_pf_a8() { return g_pf_a8; }
+void w8g32_pf_set_a8(W8PfA8 mode) { pf_a8_mode() = mode; }
+W8PfA8 w8g32_pf_a8() { return pf_a8_mode(); }
 
 sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, const PfA8 *a8) {
   if (m < 1 || lda < w.k || lda % 8) throw std::invalid_argument("w8g32_pf: bad m / lda");
@@ -540,7 +556,7 @@ sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a
   if (J.ld < w.n) throw std::invalid_argument("w8g32_pf: ld < n");
   // two tiles per work-group where that still gives the card's 2,048 threads a work-group of 16 items each
   const long long wgs2 = static_cast<long long>((J.tiles + 1) / 2) * ((m + 255) / 256);
-  const W8PfA8 mode = g_pf_a8;
+  const W8PfA8 mode = pf_a8_mode();
   if (a8) a8 = a8->on();
   if ((a8 && (a8->ready || m > kStepRows32)) || (mode != W8PfA8::off && m > kStepRows32)) {
     const PfA8 d = a8 ? *a8 : own_a8(q, m, w.k, mode == W8PfA8::row);
