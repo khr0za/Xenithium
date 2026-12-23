@@ -19,8 +19,18 @@ slot had, and the next turn continues at the same `R` as without a restart.
 
 | model, BF16 KV, 2 cards | KV per token | one state |
 |---|---:|---:|
-| Qwen4-35B-A3B | 21.9 KB (400K tokens: 8.2 GiB) | 74.5 MiB |
+| Qwen4-35B-A3B | 21.4 KiB (400K tokens: 8.2 GiB) | 74.5 MiB |
 | Qwen3.8-27B | 69 KB, calculated (400K tokens: 26 GiB) | the load line `prefix cache on` prints it |
+
+## Speed
+
+Measured on 2 cards at 150 W, BF16 KV, from the request to the first token of the next message. Disk: one NVMe, files not
+in the page cache. Every answer was bit-identical to a run without the store. The writing speed did not change.
+
+| model, chat | no cache | cards | RAM | disk |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B, 60K | 7.2 s | 0.13 s | 0.2 s | 0.6 to 1.0 s |
+| Qwen4-35B-A3B, 400K | 55.0 s | 0.19 s | 0.61 s | 3.2 s |
 
 ## Keys
 
