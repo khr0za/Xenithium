@@ -754,7 +754,7 @@ def show(x, total):
     if x["log_until"] is None:
         out += ["THE LOG SERVICE WROTE NOTHING IN THIS TIME.", ""]
     elif x["log_since"] > x["from"] + 3 * SYSTEM_S:
-        out += [f"The card data starts at {when(x['log_since'])}.", ""]
+        out += [f"The live data starts at {when(x['log_since'])}.", ""]
     out.append(f"PROBLEMS, the worst first ({len(x['problems'])})")
     for i, p in enumerate(x["problems"], 1):
         e = p["example"]
