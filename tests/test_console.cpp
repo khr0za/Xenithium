@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the web console (tools/launch/web): the router, the access rules (loopback, token, the write
 // header, Host, the backoff), the embedded app with its ETags, the engine proxy's allow-list and header handling, the
 // engine event relay, and the server's state machine with a start script that runs a stub engine. The stub engine is
@@ -704,7 +705,7 @@ struct LifecycleRig {
 
 void test_lifecycle(const std::string &self) {
   if (!find_servers().empty()) {
-    std::printf("[SKIP] lifecycle: a xenithium-server runs on this machine; the console would find it\n");
+    std::printf("[SKIP] lifecycle: a blueshift-server runs on this machine; the console would find it\n");
     return;
   }
   LifecycleRig rig;

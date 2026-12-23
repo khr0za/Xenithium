@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the settings catalog (src/settings): every entry unique, bound to its own serve::Options field and
 // round-tripping its default; every Options field bound or listed as a command; the descriptions' layout; listed() for
 // hidden settings; the rules (each kind holds, fires, is skipped on an unused key; every rule names catalog keys); the
@@ -328,7 +329,7 @@ void test_snapshot() {
   std::stringstream ss;
   ss << f.rdbuf();
   expect(f.good() && ss.str() == st::snapshot_json(xenithium::model::arch_profiles()),
-         "tests/data/settings_catalog.json is what the catalog generates (build/xenithium-settings snapshot --write; review the diff)");
+         "tests/data/settings_catalog.json is what the catalog generates (build/blueshift-settings snapshot --write; review the diff)");
 }
 
 // The settings' part of the KV store's layout: what can change a stored byte changes the text, the rest does not, and a
@@ -370,7 +371,7 @@ void test_docs() {
   std::string error;
   const auto updated = st::docs_update(ss.str(), xenithium::model::arch_profiles(), error);
   expect(f.good() && updated && *updated == ss.str(),
-         "docs/server-env.md's tables are what the catalog generates (build/xenithium-settings docs --write; review the diff)" +
+         "docs/server-env.md's tables are what the catalog generates (build/blueshift-settings docs --write; review the diff)" +
              (error.empty() ? std::string() : ": " + error));
 }
 
@@ -378,8 +379,8 @@ void test_docs() {
 
 // Variables the engine reads that belong to a tool, not to the server's settings.
 constexpr std::string_view kToolVariables[] = {
-    "XEN_BENCH_RUNS",  // xenithium-bench's runs folder (the launcher shows them)
-    // the web console's access (xenithium-launch --web; docs/launcher.md, "Web console")
+    "XEN_BENCH_RUNS",  // blueshift-bench's runs folder (the launcher shows them)
+    // the web console's access (blueshift-launch --web; docs/launcher.md, "Web console")
     "XEN_CONSOLE_TOKEN", "XEN_CONSOLE_AUTH", "XEN_CONSOLE_HOSTS"};
 // Test hooks of the GPU tests, not settings: read only when a test sets them.
 constexpr std::string_view kTestHooks[] = {"XEN_GLM_TEST_POOL_STALL_FILE", "XEN_DS_TEST_POOL_STALL_FILE", "XEN_GLM_TEST_DRAFT"};

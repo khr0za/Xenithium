@@ -1,10 +1,11 @@
-// xenithium-launch: full-screen launcher for xenithium-server. Pick a model, edit the server.env
+// Changed by khr0za.
+// blueshift-launch: full-screen launcher for blueshift-server. Pick a model, edit the server.env
 // settings with their docs beside them, see the exact start-server.sh command, launch, and watch
 // the server load and serve (status, metrics, live log). Shipped doc: docs/launcher.md.
-// xenithium-launch [--root DIR] [--env FILE] [--models DIR]
-// xenithium-launch --check settings catalog vs script vs docs, and the file's issues
-// xenithium-launch --render 120x36 [--keys "<down><enter>..."] one frame as text (no terminal)
-// xenithium-launch --web [ADDR]   the web console (tools/launch/web/), default 127.0.0.1:8800
+// blueshift-launch [--root DIR] [--env FILE] [--models DIR]
+// blueshift-launch --check settings catalog vs script vs docs, and the file's issues
+// blueshift-launch --render 120x36 [--keys "<down><enter>..."] one frame as text (no terminal)
+// blueshift-launch --web [ADDR]   the web console (tools/launch/web/), default 127.0.0.1:8800
 #include <limits.h>
 #include <unistd.h>
 
@@ -27,7 +28,7 @@ std::string exe_root() {
   const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
   if (n <= 0) return ".";
   std::string p(buf, static_cast<size_t>(n));
-  for (int i = 0; i < 2; ++i) {  // <root>/build/xenithium-launch -> <root>
+  for (int i = 0; i < 2; ++i) {  // <root>/build/blueshift-launch -> <root>
     const size_t sl = p.find_last_of('/');
     if (sl == std::string::npos) return ".";
     p.resize(sl);
@@ -70,11 +71,11 @@ std::vector<Key> parse_keys(const std::string &s) {
 
 void usage() {
   std::printf(
-      "xenithium-launch: interactive launcher for xenithium-server (docs/launcher.md)\n"
+      "blueshift-launch: interactive launcher for blueshift-server (docs/launcher.md)\n"
       "  --root DIR      the repo (default: the parent of the binary's build/ directory)\n"
       "  --env FILE      settings file to open (default <root>/server.env)\n"
       "  --models DIR    the models folder to scan for one run (default: the settings file's XEN_MODELS_DIR; empty = the project's models/)\n"
-      "  --bench-bin P   the xenithium-bench binary (default <root>/build/xenithium-bench)\n"
+      "  --bench-bin P   the blueshift-bench binary (default <root>/build/blueshift-bench)\n"
       "  --bench-runs D  the benchmark runs dir (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)\n"
       "  --experts DIR   MoE expert files, one folder per model (default <root>/.cache/experts)\n"
       "  --model-envs DIR per-model settings files <id>.env (default <root>/models)\n"
@@ -128,7 +129,7 @@ int main(int argc, char **argv) {
     }
   }
   if (!is_file(join_path(cfg.root, "scripts/start-server.sh"))) {
-    std::fprintf(stderr, "xenithium-launch: %s has no scripts/start-server.sh (use --root)\n", cfg.root.c_str());
+    std::fprintf(stderr, "blueshift-launch: %s has no scripts/start-server.sh (use --root)\n", cfg.root.c_str());
     return 2;
   }
   if (!cfg.env_path.empty() && cfg.env_path[0] != '/') {
@@ -204,7 +205,7 @@ int main(int argc, char **argv) {
   Terminal term;
   std::string err;
   if (!term.open(&err)) {
-    std::fprintf(stderr, "xenithium-launch: %s\n", err.c_str());
+    std::fprintf(stderr, "blueshift-launch: %s\n", err.c_str());
     return 1;
   }
   std::string note;

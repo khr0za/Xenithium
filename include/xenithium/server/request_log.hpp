@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the finished-requests log of GET /xenithium/v1/requests (and the events stream's `request` event): one
 // record per finished request, the last kCapacity kept. Loop thread only.
 #pragma once

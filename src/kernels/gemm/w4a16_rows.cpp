@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · W4A16 GEMM over many rows (prefill). See w4a16_gemm.hpp.
 // Work-group = 16 work-items on one column block of NT 16-column tiles and 16 row blocks of MB rows. Per 128-k
 // group the work-group widens the block's NT x 1024 packed bytes (q - 8, exact in bf16) once into SLM as NT x 8 bf16

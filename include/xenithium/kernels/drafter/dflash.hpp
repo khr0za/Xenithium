@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the DFlash 2 block drafter's own kernels.
 //
 // DFlash 2 (z-lab / Inco AI, `DFlash2DraftModel`) drafts a whole block in one pass: block row 0 holds the last verified

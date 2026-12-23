@@ -1,9 +1,10 @@
-// xenithium-gen-chat-golden: a chat-format golden from the engine's own Jinja interpreter (text/jinja.hpp) over a
+// Changed by khr0za.
+// blueshift-gen-chat-golden: a chat-format golden from the engine's own Jinja interpreter (text/jinja.hpp) over a
 // checkpoint's chat template: every render case of a cases file rendered to its prompt (or the error the template /
 // the request normalisation raises), parser cases copied through (parsing is the arch's output parser, not the
 // template's). Host only. With --check, the cases file's own prompts are compared instead (exit 1 on a difference):
 // that is how a golden made by the reference stack gates the interpreter.
-// xenithium-gen-chat-golden --model DIR --cases FILE [--out FILE] [--arch ID] [--template auto|jinja|PATH] [--check]
+// blueshift-gen-chat-golden --model DIR --cases FILE [--out FILE] [--arch ID] [--template auto|jinja|PATH] [--check]
 // The cases file is a golden's layout: {"render": [{"name", "request": {"messages"[, "tools"]}, "options"}], "parser":
 // [...]} (prompts ignored unless --check). --arch (a chat format's key, src/text/chat_registry.cpp) defaults to the
 // checkpoint's (config.json through the arch registry: model::Arch::chat_format).
@@ -27,7 +28,7 @@ namespace {
 
 void usage() {
   std::fprintf(stderr,
-               "usage: xenithium-gen-chat-golden --model DIR --cases FILE [--out FILE] [--arch ID] [--template auto|jinja|PATH] [--check]\n");
+               "usage: blueshift-gen-chat-golden --model DIR --cases FILE [--out FILE] [--arch ID] [--template auto|jinja|PATH] [--check]\n");
 }
 
 bool read_file(const std::string &p, std::string &s) {
@@ -89,7 +90,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   json::Value golden = json::Value::object();
-  golden.set("about", json::Value::string("Chat-format golden rendered by xenithium's Jinja interpreter (" + note + ", arch " + arch +
+  golden.set("about", json::Value::string("Chat-format golden rendered by Blueshift's Jinja interpreter (" + note + ", arch " + arch +
                                            ") from " + model + "; parser cases copied from " + cases));
   json::Value render = json::Value::array();
   int diffs = 0, failed = 0, n = 0;

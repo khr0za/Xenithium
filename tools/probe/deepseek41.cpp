@@ -1,7 +1,7 @@
-// xenithium-probe deepseek41: the DeepSeek-V4.1-Flash device model on two cards (TP2) or four (--tp 4). Loads the model, runs a prompt in
+// blueshift-probe deepseek41: the DeepSeek-V4.1-Flash device model on two cards (TP2) or four (--tp 4). Loads the model, runs a prompt in
 // steps of up to 32 rows, then greedy decode steps of one row, and prints the step times, the drive reads, the memory,
 // the hit rate, the exchange's work, the wire errors and the MoE CPU pool's work.
-// xenithium-probe deepseek41 --model DIR [--tokens FILE | --prompt-len N | --text FILE [--chat 1 [--think 1]]] [--gen N] [--dump DIR]
+// blueshift-probe deepseek41 --model DIR [--tokens FILE | --prompt-len N | --text FILE [--chat 1 [--think 1]]] [--gen N] [--dump DIR]
 //                       [--hot-gib G] [--rank FILE] [--save-rank FILE] [--save-rank-decode FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N]
 //                       [--cpu-threads N] [--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]]
 //                       [--exchange N [--exchange-cache-gib G]] [--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G]
@@ -397,7 +397,7 @@ int cmd_deepseek41(int argc, char **argv) {
     } else throw std::invalid_argument("deepseek41: unknown flag " + a);
   }
   if (dir.empty())
-    throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tp 2|4] [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] [--save-rank-decode FILE] "
+    throw std::invalid_argument("usage: blueshift-probe deepseek41 --model DIR [--tp 2|4] [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] [--save-rank-decode FILE] "
                                 "[--profile-prompt 1] [--profile-decode N] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
                                 "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--prompt-wait-warm 0|1] [--out-ids FILE]");

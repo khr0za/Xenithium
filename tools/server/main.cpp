@@ -1,6 +1,7 @@
-// xenithium-server: the OpenAI-compatible HTTP server over the serving engine.
-// xenithium-server --model DIR [options] (options: tools/server/options.cpp, docs/server-env.md; --help)
-// xenithium-server --stub --model DIR... GPU-less: a scripted engine behind the real server
+// Changed by khr0za.
+// blueshift-server: the OpenAI-compatible HTTP server over the serving engine.
+// blueshift-server --model DIR [options] (options: tools/server/options.cpp, docs/server-env.md; --help)
+// blueshift-server --stub --model DIR... GPU-less: a scripted engine behind the real server
 // Arch-agnostic: the checkpoint's config.json picks the arch (model:open_arch), the arch picks its chat format
 // (text:open_chat_format) and its serving backend (serve:open_backend: loads the model, owns it, warms it up). The
 // model dir supplies the weights, tokenizer.json, the chat template and generation_config.json (sampling defaults and

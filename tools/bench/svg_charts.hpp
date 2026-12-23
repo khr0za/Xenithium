@@ -1,4 +1,5 @@
-// xenithium-bench: the charts of the HTML report, as inline SVG text.
+// Changed by khr0za.
+// blueshift-bench: the charts of the HTML report, as inline SVG text.
 // Plain data in, one <svg> element out. Nothing here knows a scenario or a run: the report (html_report.cpp) turns
 // rows and metrics into these inputs. The SVG carries no colours or fonts of its own - it names CSS classes (s0..s2
 // for the series, t / v / g for labels, values and grid lines) that the page's style sheet defines, so one chart

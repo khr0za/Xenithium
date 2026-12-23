@@ -151,7 +151,7 @@ namespace {
 json::Value read_xiq(const std::string &dir) {
   namespace fs = std::filesystem;
   const fs::path p = fs::path(dir) / kXiqManifest;
-  if (!fs::exists(p)) xiq_fail("missing (the routed experts' manifest, made by xenithium-bake gguf-pack-ds4)");
+  if (!fs::exists(p)) xiq_fail("missing (the routed experts' manifest, made by blueshift-bake gguf-pack-ds4)");
   json::Value root;
   std::string err;
   if (!json::parse(model::read_text_file(p.string()), root, &err) || !root.is_object()) xiq_fail("not a JSON object (" + err + ")");

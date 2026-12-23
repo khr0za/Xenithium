@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   import { errorText } from '../lib/api/http.ts';
   import { getApp } from '../lib/state/app.svelte.ts';
@@ -25,8 +26,8 @@
 <main>
   <form class="card" onsubmit={submit}>
     <div class="logo">
-      <img src="./brand/xenithium-mark.svg" width="40" height="40" alt="" />
-      <span>Xenithium</span>
+      <img src="./brand/blueshift-mark.svg" width="40" height="40" alt="" />
+      <span>Blueshift</span>
     </div>
     <h1>Sign in</h1>
     <p class="sub">

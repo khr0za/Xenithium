@@ -2,17 +2,67 @@
 
 
 <h1>
-    <img src="media/logo.svg" alt="Xenithium" width="420" />
+    <img src="media/logo.svg" alt="Blueshift" width="420" />
 </h1>
 
-<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, and B60 GPUs</strong><br>
-Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1-, 2-, and 4-GPU performance results on Arc Pro B70.</p>
+<p><strong>Large language models on Intel® Arc™ Pro B70 cards, at 150 W per card</strong><br>
+Blueshift is a Linux C++20 inference engine and OpenAI-compatible server for 1, 2, 4 or 8 cards.</p>
 
-<p align="center">
-  <a href="#-support--donations">
-    <img src="https://img.shields.io/badge/💖_Support_Development-Donate_Crypto-ff3366?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support & Donate" />
-  </a>
-</p>
+</div>
+
+### Smaller models on 2 cards
+
+Tokens per second, all streams together. BF16 KV cache, 150 W per card.
+
+| Model | Weights | 1 stream | 4 streams | 8 streams | 16 streams |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** | FP8 + int8 | **261** | 529 | 608 | **690** |
+| **Qwen3.8-27B** | W8 int8 | **99** | 269 | 340 | **455** |
+| **Muse-Glimmer-1.5-30B** | W8 int8 | **56** | 183 | 259 | **399** |
+
+| Model | 16K prompt, tok/s | KLD against BF16 | Tested context, tokens |
+| :--- | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** | **8,850** | 0.0185 | 479,232 |
+| **Qwen3.8-27B** | **2,249** | 0.0044 | 252,928 |
+| **Muse-Glimmer-1.5-30B** | **2,295** | 0.0024 | 474,112 |
+
+Qwen4-35B-A3B reads a prompt of 400K tokens in **53.5 s** on 2 cards.
+
+### Smaller models on 8 cards
+
+Tokens per second, all streams together. Four copies on 2 cards each, BF16 KV cache, 150 W per card, short prompts.
+
+| Model | Weights | 16 streams | 32 streams | KLD against BF16 |
+| :--- | :--- | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** | FP8 + int8 | **1,956** | **2,502** | 0.0185 |
+| **Qwen3.8-27B** | W8 int8 | **1,040** | **1,382** | 0.0044 |
+| **Muse-Glimmer-1.5-30B** | W8 int8 | **762** | **1,007** | 0.0024 |
+
+| Model | Four 16K prompts together, tok/s |
+| :--- | ---: |
+| **Qwen4-35B-A3B** | **31,842** |
+| **Qwen3.8-27B** | **8,271** |
+| **Muse-Glimmer-1.5-30B** | **8,708** |
+
+### DeepSeek-V4.1-Flash on 8 cards
+
+Tokens per second. One model on all 8 cards, BF16 KV cache, 150 W per card.
+
+| Weights | 16 streams | 16K prompt, tok/s |
+| :--- | ---: | ---: |
+| UD-IQ3_XXS | **686** | **5,313** |
+| UD-Q4_K_XL | **548** | – |
+
+<details>
+<summary><b>How we measured</b></summary>
+<br>
+
+- Measured in December 2026 on Arc Pro B70 cards with a limit of 150 W each. The runs on 2 cards use a drafter: DFlash 2 for Qwen4-35B-A3B and Muse-Glimmer, DSpine b16 for Qwen3.8-27B.
+- KLD is the mean difference from the BF16 model. Lower is better, and our limit is 0.02. For Qwen4-35B-A3B, prose alone is 0.039 and code is 0.004.
+- On 2 cards, the values of Muse-Glimmer and Qwen3.8-27B at 4 and 8 streams come from an earlier build.
+- "–" means that we have no measured value.
+
+</details>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=for-the-badge" alt="License"></a>
@@ -24,13 +74,10 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 
 <p align="center">
   <a href="#-quick-start"><b>Quick Start</b></a> •
-  <a href="#-performance-benchmarks"><b>Performance</b></a> •
+  <a href="#-performance-benchmarks"><b>More Benchmarks</b></a> •
   <a href="#-supported-models"><b>Supported Models</b></a> •
-  <a href="#-documentation-index"><b>Docs</b></a> •
-  <a href="#-support--donations"><b>Donate</b></a>
+  <a href="#-documentation-index"><b>Docs</b></a>
 </p>
-
-</div>
 
 ---
 
@@ -94,14 +141,14 @@ with `scripts/docker.sh build`, which hands the image the tag as the version the
 
 - **⚡ Native GPU performance:** SYCL + ESIMD kernels compiled ahead of time for `bmg`, direct Level Zero queues, and low-overhead multi-GPU tensor parallelism.
 - **🐍 Fully native runtime:** C++20 inference, tokenizer, Jinja template interpreter, reasoning and tool-call parsers, and GPU samplers — no Python runtime dependency.
-- **🚀 Fast decoding and scaling:** DFlash 2, DSpine b16, MTP, dynamic prefix caching, step graphs, and 1-, 2-, or 4-GPU execution.
+- **🚀 Fast decoding and scaling:** DFlash 2, DSpine b16, MTP, dynamic prefix caching, step graphs, and 1-, 2-, 4- or 8-GPU execution.
 - **🔌 OpenAI-compatible API:** Chat, completions, and responses endpoints with streaming, tool calling, image input, and optional FFmpeg video decoding.
 
 ---
 
 ## 📊 Performance Benchmarks
 
-> **Benchmark Environment:** Runs conducted using `xenithium-bench` against a live server on a dedicated host equipped with **4x Intel® Arc™ Pro B70**, power-capped to **220 W per card**.<br>
+> **Benchmark Environment:** These runs come from the upstream project, before our changes. They use 4-bit weights on a host with **4x Intel® Arc™ Pro B70** at **220 W per card**. Do not compare them directly with the 150 W tables at the top.<br>
 
 Decode and throughput rates are in tokens/s; prefill and long-context values are shown in the order listed in their column headers. TTFT is in seconds.
 
@@ -188,10 +235,10 @@ The run used the default 262,144-token context, which gave a KV pool of 1,342,84
 #### Reproduce or Benchmark Your Machine:
 ```bash
 # Run standard test suite:
-build/xenithium-bench run
+build/blueshift-bench run
 
 # Benchmark with custom concurrency levels:
-build/xenithium-bench run --set concurrency.levels=1,2,4,8
+build/blueshift-bench run --set concurrency.levels=1,2,4,8
 ```
 Detailed methodology is available in the [Benchmarking Guide](docs/bench-guide.md) and [Benchmark Reference](docs/bench.md).
 
@@ -229,8 +276,8 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
 | **Qwen4-35B-A3B** | `qwen38` | 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
-| **GLM-5.3-Flash** | `glm53` | 4 / 2 | A folder made by `xenithium-bake gguf-pack` from the llama.cpp GGUF (tested: UD-IQ2_XXS). The experts stay in the GGUF ([details](docs/models.md#glm-53-flash-and-deepseek-v41-flash-gguf)) | `--mtp DIR` or `--mtp self` (the model folder's `mtp`) *(the GGUF's MTP block 45, packed by `xenithium-glm53-mtp-pack`)* |
-| **DeepSeek-V4.1-Flash** | `deepseek41` | 4 / 2 | A folder made by `xenithium-bake gguf-pack-ds41` from the llama.cpp GGUF (tested: IQ2_XXS with IQ1_M / IQ2_XS layers) | *None* |
+| **GLM-5.3-Flash** | `glm53` | 4 / 2 | A folder made by `blueshift-bake gguf-pack` from the llama.cpp GGUF (tested: UD-IQ2_XXS). The experts stay in the GGUF ([details](docs/models.md#glm-53-flash-and-deepseek-v41-flash-gguf)) | `--mtp DIR` or `--mtp self` (the model folder's `mtp`) *(the GGUF's MTP block 45, packed by `blueshift-glm53-mtp-pack`)* |
+| **DeepSeek-V4.1-Flash** | `deepseek41` | 4 / 2 | A folder made by `blueshift-bake gguf-pack-ds41` from the llama.cpp GGUF (tested: IQ2_XXS with IQ1_M / IQ2_XS layers) | *None* |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -254,7 +301,7 @@ Dense attention scales quadratically with context length by reading the entire K
 
 | Requirement | Specification | Notes |
 | :--- | :--- | :--- |
-| **GPU Hardware** | 1, 2, or 4 **Intel® Arc™ Pro B-series** GPUs | Developed and optimized on Arc Pro B70 (Xe2 Battlemage) |
+| **GPU Hardware** | 1, 2, 4 or 8 **Intel® Arc™ Pro B-series** GPUs | Developed and optimized on Arc Pro B70 (Xe2 Battlemage) |
 | **VRAM Footprint** | ~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint) | Weights per card at TP2. Remaining VRAM allocated to KV cache pool. |
 | **Operating System** | Linux with `xe` kernel driver | Ubuntu 26.04 LTS (Kernel 7.0+) |
 | **GPU Driver & Runtime**| Level Zero loader `libze1` / `libze-dev` 1.32+ | `libze-intel-gpu1` 26.35+, `libigc2` 2.41+ |
@@ -306,7 +353,7 @@ scripts/console.sh status                 # stop | restart | token | logs [-f] |
 The launcher provides an intuitive interface to select models, adjust concurrency/context on the fly, observe real-time GPU metrics, and trigger benchmark runs:
 
 ```bash
-scripts/build-host.sh xenithium-launch xenithium-server
+scripts/build-host.sh blueshift-launch blueshift-server
 scripts/launch.sh
 ```
 *See [docs/launcher.md](docs/launcher.md) for full keybindings and navigation guide.*
@@ -338,7 +385,7 @@ scripts/start-server.sh
 <br>
 
 ```bash
-./build/xenithium-server \
+./build/blueshift-server \
   --model ~/models/flint-int4 \
   --host 0.0.0.0 \
   --port 8000 \
@@ -383,7 +430,7 @@ only (never `server`) after reading `compose.docker-socket.yaml`: `XEN_DOCKER_SO
 
 ## 🌐 OpenAI-Compatible API
 
-Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
+Blueshift serves as an immediate drop-in replacement for OpenAI API clients.
 
 | Endpoint | Method | Capabilities |
 | :--- | :---: | :--- |
@@ -445,7 +492,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 ## 🗂️ Repository Architecture
 
 ```
-xenithium-repo/
+./
 ├── include/xenithium/       # Public C++ headers
 ├── src/
 │   ├── arch/                # Architecture definitions (qwen35, qwen38, flint, llama)
@@ -456,10 +503,10 @@ xenithium-repo/
 │   ├── server/              # High-concurrency HTTP/REST server & SSE streaming
 │   └── text/                # Native Tokenizer, Unicode tables, Jinja parser
 ├── tools/
-│   ├── server/              # xenithium-server entry point
+│   ├── server/              # blueshift-server entry point
 │   ├── launch/              # Launcher binary: the TUI and the web console's backend (launch/web/)
-│   └── bench/               # xenithium-bench benchmarking suite
-├── dashboard/console/       # The web console's browser app (Svelte + TypeScript), built into xenithium-launch
+│   └── bench/               # blueshift-bench benchmarking suite
+├── dashboard/console/       # The web console's browser app (Svelte + TypeScript), built into blueshift-launch
 ├── docs/                    # Architectural guides, benchmarks, and references
 ├── docker/                  # Dockerfile and dependency manifests
 └── scripts/                 # Automation scripts (install, build, launch, test)
@@ -467,9 +514,9 @@ xenithium-repo/
 
 ---
 
-## 💖 Support & Donations
+## 💖 Support the Original Author
 
-Xenithium is an independent, community-driven open-source project built for Intel Arc Pro GPUs. Contributions help fund dedicated multi-GPU testing, hardware upgrades, and continued C++20/SYCL/ESIMD development. Thank you for supporting the project.
+These addresses belong to **Niluthon**, who wrote the engine that Blueshift is built on. Donations go to Niluthon, not to the Blueshift project.
 
 - **Monero (XMR · Native):** `44GHMEWtiJ3Fi7JUwGMWwrHY8BuhQ61mf84EoTo6oCzsGUJxZ3y6GHF5NNQ4x29jJni9qwinQnd5o5VBbGzHdLZTD5RHdZW`
 - **Ethereum / BNB / USDT (ERC20 / BEP20):** `0xD252aB929903b8059f75cA3162023565787dF647`
@@ -479,7 +526,10 @@ Xenithium is an independent, community-driven open-source project built for Inte
 
 ## 📄 Licence & Attribution
 
-Xenithium is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).<br>
-All rights not expressly granted by this licence are reserved by **Niluthon**, who develops and owns the engine (see [NOTICE](NOTICE)).
+Blueshift is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
-> *Third-Party Models:* Model weights, drafters, and LoRA adapters referenced in this repository are subject to their respective creators' third-party licenses. Xenithium does not distribute weights or modify upstream licensing terms. Verify all model terms prior to deployment.
+Built on Xenithium by Niluthon (Apache License 2.0). Niluthon reserves all rights to the original code that this licence does not expressly grant.
+
+> *Third-Party Models:* Model weights, drafters, and LoRA adapters referenced in this repository are subject to their respective creators' third-party licenses. Blueshift does not distribute weights or modify upstream licensing terms. Verify all model terms prior to deployment.
+
+<!-- Changed by khr0za. -->

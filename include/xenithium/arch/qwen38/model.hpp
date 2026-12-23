@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 whole model on two cards: the load, the per-sequence state and one decode
 // step through every layer.
 //
@@ -210,7 +211,7 @@ struct ModelOptions {
   std::vector<std::string> w4_tensors;
   bool w4_mse = false;  // w4_tensors' scales by the MSE clip search (kernels::quantize_w4_row), not plain RTN
   // GDN projections from the directory's int4 GPTQ tensors (`*.qweight` / `.scales` / `.qzeros`, written by
-  // `xenithium-bake gdn4-calib`) instead of int8 from BF16: bit 1 = in_proj_qkv | z, bit 2 = out_proj (0 = none). A
+  // `blueshift-bake gdn4-calib`) instead of int8 from BF16: bit 1 = in_proj_qkv | z, bit 2 = out_proj (0 = none). A
   // numerics switch, off by default (server --gdn-w4).
   int gdn_w4 = 0;
   bool gdn_pf_a8 = true;  // with gdn_w4: prompt reads run the int4 GDN projections W4A8 (server --prefill-w4 a8)
@@ -246,7 +247,7 @@ struct ModelOptions {
   // proposed (the verify stays exact). 0 = the whole vocabulary.
   int mtp_vocab = 0;
   // The draft vocabulary head's rows as int4 g128 on the W4 GEMM: half the bytes of each draft pass's head. From the
-  // target directory's GPTQ `lm_head.qweight` / `.scales` / `.qzeros` (xenithium-bake head4-calib) when present, else
+  // target directory's GPTQ `lm_head.qweight` / `.scales` / `.qzeros` (blueshift-bake head4-calib) when present, else
   // round-to-nearest from the BF16 lm_head at load (DenseSpec::Store::w4r). Drafts only (the verify stays exact):
   // greedy output unchanged, acceptance may move. Needs mtp_vocab > 0. A probe switch (probe --mtp-head-w4); the server
   // keeps int8 rows.
@@ -352,7 +353,7 @@ struct ModelOptions {
   // The PLE n-gram table from another checkpoint directory (the bake's int8 rows, or a BF16
   // source's table); empty = the model directory.
   std::string ple_dir;
-  // Calibration mode (xenithium-bake): no expert store and no placement. Each card holds one
+  // Calibration mode (blueshift-bake): no expert store and no placement. Each card holds one
   // layer's routed experts (TP half blobs) in a region the caller fills (calib_set_blobs); every
   // layer's table points there, so only calib_layer() on the layer just loaded is meaningful. Needs
   // moe_tp. The checkpoint may be a BF16 source (fused BF16 experts are never read).
@@ -927,7 +928,7 @@ class Model {
   void set_learning(bool on);
   void save_ranking();
 
-  // ---- calibration (xenithium-bake) ------------------------------------------------------
+  // ---- calibration (blueshift-bake) ------------------------------------------------------
   // The multi-stream state between two layers of a prefill chunk of m rows (card 0's copy; both cards
   // hold the same): the residual with layer l's MoE output still pending, the MLP mixer's injection
   // logits for it, and the MoE output. The next layer's first mixer combines them.
@@ -955,12 +956,12 @@ class Model {
   // before it from `in` (layer 0: the embedding; in must be null), the state after it into `out`
   // (null = not read back), the MoE's inputs into `cap` (null = not captured), and `hook` (null = the
   // engine's MoE output stands). Bit for bit what the same layer computes inside prefill() of the same
-  // tokens when `in` holds that prefill's state (gate: xenithium-bake selftest). Waits.
+  // tokens when `in` holds that prefill's state (gate: blueshift-bake selftest). Waits.
   void calib_layer(const int32_t *tokens, int m, int layer, const CalibState *in, CalibState *out, CalibCapture *cap,
                    const CalibMoeHook *hook = nullptr);
   // One sample (a fresh sequence on slot 0, m <= prefill_chunk tokens) through every layer as a prefill call runs them
   // (any mode; normal mode = the served experts), the state after the last layer into `out` (calib_layer's `out` of
-  // layer layers - 1). For the drafter's calibration on the served target (xenithium-bake mtp-tune --served).
+  // layer layers - 1). For the drafter's calibration on the served target (blueshift-bake mtp-tune --served).
   void calib_final_state(const int32_t *tokens, int m, CalibState &out);
   // Calibration mode: one layer's per-card TP blob region (moe_tp_layout stride, [experts] blobs).
   size_t calib_blob_stride() const { return calib_stride_; }
@@ -972,7 +973,7 @@ class Model {
   // call runs) up to its MoE, with `out` / `cap` / `hook` as calib_layer's (the state after the
   // drafter's MoE: its residual after the MLP mixer, the injection logits, the MoE output). Bit for
   // bit the drafter rows of prefill(tokens, m, {}, next[m - 1]) when `in` holds that prefill's state
-  // (gate: xenithium-bake selftest-calib --mtp). Writes the drafter KV of slot 0. Waits.
+  // (gate: blueshift-bake selftest-calib --mtp). Writes the drafter KV of slot 0. Waits.
   void calib_mtp(const int32_t *tokens, int m, const CalibState &in, const int32_t *next, CalibState *out, CalibCapture *cap,
                  const CalibMoeHook *hook = nullptr, std::vector<uint16_t> *head_in = nullptr);
   // head_in: also the drafter's final mixer over the m rows, bf16 [m][hidden] (card 0): the

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // A GPU-less engine with the real engine's threading and event contract, for
 // developing and gating server/.
 //

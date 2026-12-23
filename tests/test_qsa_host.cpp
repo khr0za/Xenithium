@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for QSA (precise floating point, like the code under test): YaRN correction
 // bounds, the rotary table, the int8 KV codes.
 #include <algorithm>

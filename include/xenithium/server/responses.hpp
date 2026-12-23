@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the Responses API (POST /v1/responses) on top of the chat path. Stateless: a request is
 // translated into the chat request it means (instructions -> a system message, input items -> messages, flat function
 // tools -> chat tools, text.format -> response_format, reasoning.effort, max_output_tokens), served by the chat

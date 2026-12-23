@@ -1,4 +1,5 @@
-// xenithium-bench: a scenario's parameters.
+// Changed by khr0za.
+// blueshift-bench: a scenario's parameters.
 // Every scenario declares its parameters with a default and a line of help (ParamSpec); a suite row and `--set
 // scenario.key=value` override them. A scenario reads the merged set through typed getters, so a new parameter is one
 // ParamSpec line and one getter call.

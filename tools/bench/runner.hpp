@@ -1,4 +1,5 @@
-// xenithium-bench: runs a list of scenarios against a session and collects the Run.
+// Changed by khr0za.
+// blueshift-bench: runs a list of scenarios against a session and collects the Run.
 #pragma once
 
 #include <functional>

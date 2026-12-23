@@ -1,10 +1,10 @@
 # The launcher: `scripts/launch.sh`
 
-A full-screen terminal interface for `xenithium-server`: pick a model, edit its settings (each model keeps its own
+A full-screen terminal interface for `blueshift-server`: pick a model, edit its settings (each model keeps its own
 file, `models/<id>.env`, started from the shipped preset `models/presets/<id>.env`) with their documentation beside them, see the exact command `scripts/start-server.sh`
 will run, launch it, and watch the server load and serve.
 
-    scripts/build-host.sh xenithium-launch    # once (host only, no GPU code; a few seconds)
+    scripts/build-host.sh blueshift-launch    # once (host only, no GPU code; a few seconds)
     scripts/launch.sh                         # opens ./server.env: the model it names, with that model's own settings
     scripts/launch.sh --env profiles/long.env # another settings file
     scripts/launch.sh --check                 # no screen: catalog and the file's invalid settings
@@ -26,7 +26,7 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   hot-expert ranking (`✓ experts ranking saved 2 h ago`, or `✓ experts ranking: recorded from this run on` before the
   server has saved one), the drafter, the prefix cache and
   the address it will listen on; a missing server binary shows there in red. Every served model gets a third
-  line, the **memory plan**, from `xenithium-server --plan` run through the script for the current values, off the UI
+  line, the **memory plan**, from `blueshift-server --plan` run through the script for the current values, off the UI
   thread (~0.4 s; "updating..." meanwhile): on the cards' free VRAM now (`SERVE_PLAN=1`), or on idle cards while a
   server runs (`SERVE_PLAN=idle`: a launch stops it first). The dense models (qwen35, llama, flint) lead with the
   **KV context** the launch will have - the pool's tokens and GiB per card, and what it holds (`2 x max context, or
@@ -120,9 +120,9 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   prefill, decode-at-depth and concurrency tables, tokens per joule and the quality score where measured (each wrong answer on a red line
   of its own: the question's id, the expected answer and the one given), then the run's notes. In the log a
   finished scenario's wrong answers are red lines marked `✗`. Every scenario's charts are in the run's `report.html` (one self-contained file; its path is shown),
-  every table in `report.txt` (`xenithium-bench report <run>`; `xenithium-bench compare A B` sets two runs side by
+  every table in `report.txt` (`blueshift-bench report <run>`; `blueshift-bench compare A B` sets two runs side by
   side). `Esc` goes back. A run started from the launcher samples the cards' power (the server is on this machine).
-- `r` runs `xenithium-bench` ([bench.md](bench.md)) against the running server (the served model's name from
+- `r` runs `blueshift-bench` ([bench.md](bench.md)) against the running server (the served model's name from
   `/v1/models`) after a pick of what to measure. A suite's tag is the run name's suffix:
   - **Standard** (`standard`, ~13 min): decode by category, concurrency 1-16, prefill to 128K tokens, decode at 32K
     and 109K of context, an agent session on the prefix cache, JSON-schema output, answer quality. The numbers to quote
@@ -162,7 +162,7 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   with newer runs.
 - `x` stops a run the tab started — `Esc` deliberately does not, so an accidental press can't
   kill a run. The binary and the runs directory come from `--bench-bin` and `--bench-runs` (defaults
-  `build/xenithium-bench` and `$XEN_BENCH_RUNS`, else `~/.xenithium/bench/runs`).
+  `build/blueshift-bench` and `$XEN_BENCH_RUNS`, else `~/.xenithium/bench/runs`).
 
 A first start without a settings file opens a short welcome: pick a model, check the settings, launch.
 
@@ -233,7 +233,7 @@ launch will have (the memory plan's pool and what it holds: `KV context ~1,112,0
 plan that fails, e.g. a max context whose KV does not fit, shows its reason as a warning, with the largest slots and max
 context that fit on these cards), the port is free, no Docker container holds the cards
 (skipped for the stub engine), the cards the launch opens and the launch profile they get, and whether unsaved values are being launched (they are launched
-as shown; the file is not changed). It refuses while any `xenithium-server` runs.
+as shown; the file is not changed). It refuses while any `blueshift-server` runs.
 
 The cards line reads the cards' PCI ids from sysfs (no driver call, so it works beside a running server) and prints
 what the server will print at start for the cards the setup opens (TP1 its card, else the first two or four), under
@@ -286,12 +286,12 @@ problems of a set of values come from the same library the server judges its opt
 `settings::unused_reason`, the arch profiles in `src/arch/<id>/settings.cpp`), so the launcher and the server cannot
 disagree. The command preview is the server's own resolver (`settings::resolve`, `--print-command`). Adding a setting
 is one catalog entry; `skills/adding-a-setting/SKILL.md` walks through it. The memory plan is the server's too
-(`xenithium-server --plan`, the `xenithium_memory` library); a change that adds or resizes a buffer keeps it true by
+(`blueshift-server --plan`, the `xenithium_memory` library); a change that adds or resizes a buffer keeps it true by
 `skills/sizing-memory/SKILL.md`.
 
 ## Web console
 
-`xenithium-launch --web [ADDR]` serves the same launcher as a browser app instead of the terminal screens: the app of
+`blueshift-launch --web [ADDR]` serves the same launcher as a browser app instead of the terminal screens: the app of
 `dashboard/console` is built into the binary, and the console's API runs
 beside it on one address (default `127.0.0.1:8800`; `--root`, `--models` and `--model-envs` as above). The user's
 guide (build, start / stop / restart, access from the network, keys, every screen) is docs/console.md; this section
@@ -384,7 +384,7 @@ hidden but not deleted); saved, imported and benchmark presets are `models/user-
 until a preset carries that run. A preset never carries the checkpoint path. Apply writes the ticked changes after the
 plan accepts them (`422 will_not_load` otherwise).
 
-Benchmarks. A run (`POST /api/bench/runs`) measures the server through the bench library of `xenithium-bench`
+Benchmarks. A run (`POST /api/bench/runs`) measures the server through the bench library of `blueshift-bench`
 (`docs/bench.md`) with its scenarios: decode at one stream, the concurrency sweep over the preset's stream counts,
 prefill and decode at each depth; replies run to their fixed length. It holds the server for its whole time: launch,
 restart, stop, another run and a Lab experiment answer `409 busy` until it ends. With the current settings it measures
@@ -392,10 +392,10 @@ the server as it runs; with a settings preset it stops the server, launches the 
 afterwards launches it again with its saved settings (or leaves it stopped when it was). Progress is the `bench` event,
 each line of the bench library goes to the log (source `bench`), and a cancel stops it after the step it is in (a
 pass, a stream count, a depth); a cancelled or failed run keeps nothing. Bench requests carry the admin token as
-their key. The run's file is `xenithium.bench/1`: the bench library's results file (so `xenithium-bench report`,
+their key. The run's file is `xenithium.bench/1`: the bench library's results file (so `blueshift-bench report`,
 `html` and `compare` read it) with the engine's settings (`server_config`, from `GET /xenithium/v1/config`), the status
 endpoint's cards, version and exactness, the drafts accepted per step from `GET /xenithium/v1/stats`, and the summary the app
-lists. Export returns that file; import takes it or a plain `results.json` of `xenithium-bench` (which records
+lists. Export returns that file; import takes it or a plain `results.json` of `blueshift-bench` (which records
 `server_config` too when the server answers `GET /xenithium/v1/config`; without it, its settings list is empty). The
 report is the bench library's HTML page, with `?against=<id>` its comparison. Presets: `Quick` and `Full` are built
 in; saved ones are `xenithium.bench-preset/1` files. The estimate in minutes uses the model's newest run on this
@@ -426,12 +426,12 @@ image builds it in its own Node stage). The app's licences (`dist/THIRD-PARTY-NO
 decoding; no curses), `settings` (the settings library's catalog as rows, the model scan, the memory plan view), `proc` (dry run,
 spawn, process and port checks, Docker, metrics), `chat` (the conversation and the worker that
 streams the answer over `/v1/chat/completions`, cancellable), `bench` (the Benchmark tab: the runs
-scan, the `results.json` parse, the per-model grouping and the run/stop of `xenithium-bench`), `app`
+scan, the `results.json` parse, the per-model grouping and the run/stop of `blueshift-bench`), `app`
 (the screens), `job` (a background command with a log: the ranking run), `launching` (what the screens and the web
 console share: the launch values, the memory plan run, a model's settings, the server's start and pid file),
 `log_tail` (the server log's tail and its tones), `main`. The screens draw to
 an off-screen canvas, so `tests/test_launch.cpp` drives whole flows by keys without a terminal, and
-`xenithium-launch --render 120x36 --keys "/slots<enter>"` prints a frame as text.
+`blueshift-launch --render 120x36 --keys "/slots<enter>"` prints a frame as text.
 
 `tools/launch/web/`: the web console (library `xenithium_console`). `http_server` (HTTP/1.1, a thread per
 connection, keep-alive, streamed answers), `router` (path patterns, the JSON error), `access`, `assets` (the
@@ -443,3 +443,5 @@ Power and cost: `energy_meter` (hwmon and RAPL counters), `energy_account` (the 
 `energy_log`, `tariff`, `local_day` (the local calendar), `power_report` (figures, projection, the JSON bodies),
 `power_alerts`, `power_monitor` (the sampler thread); keys: `keys_file`; `secrets` (0600 files, random bytes).
 `tests/test_console_power.cpp` (a fake hwmon / RAPL tree) and `tests/test_console_keys.cpp` cover them.
+
+<!-- Changed by khr0za. -->

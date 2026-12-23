@@ -1,15 +1,15 @@
 # server.env: the settings of scripts/start-server.sh
 
-`scripts/start-server.sh` starts `build/xenithium-server --settings server.env` (the file in the repo root, when it
+`scripts/start-server.sh` starts `build/blueshift-server --settings server.env` (the file in the repo root, when it
 exists). The server reads the file itself (plain `KEY=value` lines, no shell: quotes, `export`, a trailing `# comment`,
 `~` and `$HOME` are understood) and uses the defaults below for anything not set there. Arguments given to the script
 are appended to the server's command line, so a flag passed by hand wins over the file.
 
-- `SERVE_DRY_RUN=1 scripts/start-server.sh` prints the command without starting anything (`xenithium-server --settings
+- `SERVE_DRY_RUN=1 scripts/start-server.sh` prints the command without starting anything (`blueshift-server --settings
   FILE --print-command`): every flag at its resolved value, in the order of the tables below.
-- `xenithium-server --settings FILE --explain` prints where each value that is not its default comes from (a file and
-  line, the environment, a flag); `--explain all` every value. `build/xenithium-settings diff A B` prints the settings
-  two files resolve differently, `build/xenithium-settings check FILE` the problems the server would refuse or warn of.
+- `blueshift-server --settings FILE --explain` prints where each value that is not its default comes from (a file and
+  line, the environment, a flag); `--explain all` every value. `build/blueshift-settings diff A B` prints the settings
+  two files resolve differently, `build/blueshift-settings check FILE` the problems the server would refuse or warn of.
 - `SERVE_PLAN=1` runs it with `--plan` instead: the load's memory plan as JSON (VRAM per card by part, the KV tokens the
   pool will hold, the hot experts of a MoE model, the host RAM the load pins: cold experts, embedding and the prefix
   cache, which is pinned at start; the host's free RAM). It loads no model and opens no device: each card's free VRAM
@@ -28,15 +28,15 @@ are appended to the server's command line, so a flag passed by hand wins over th
 `scripts/launch.sh` edits these settings interactively, shows each one's description, and launches and watches the
 server ([launcher.md](launcher.md)). The server, the launcher and the tables of this page all come from one settings
 catalog (`src/settings/catalog/`): a setting's key, flag, default, range and description are written once there. The
-tables are generated (`build/xenithium-settings docs --write`); the text around them is not.
+tables are generated (`build/blueshift-settings docs --write`); the text around them is not.
 
-The script refuses to start when a xenithium-server is already running, when the port is in use, or (for the GPU
+The script refuses to start when a blueshift-server is already running, when the port is in use, or (for the GPU
 engine) when another Docker container is running (this project's own are not counted): the cards must be free. When it
 cannot ask Docker (the compose `server` service has no Docker socket), it says so and starts.
 
 In the tables below, a **Gives:** line names what a value improves and a **Takes:** line what it costs (speed, VRAM,
 the KV pool, host RAM, exactness of the output). Speeds depend on the machine and the traffic: measure yours with
-`xenithium-bench` ([bench.md](bench.md)).
+`blueshift-bench` ([bench.md](bench.md)).
 
 For the separate, default-off trained Swift indexer environment variables and compatibility rules, see
 [trained K8V4 QSA](trained-k8v4-qsa.md).
@@ -44,7 +44,7 @@ For the separate, default-off trained Swift indexer environment variables and co
 ## What the server accepts
 
 The settings are exactly the keys in this page's tables: the settings table (each with its `--flag`, which
-`xenithium-server --help all` lists too), and the switches the server reads itself, trained page selection and the
+`blueshift-server --help all` lists too), and the switches the server reads itself, trained page selection and the
 diagnostic switches further down. A key that is not one of them changes nothing; only on the command line is it refused:
 
 | what | what happens |
@@ -59,8 +59,8 @@ diagnostic switches further down. A key that is not one of them changes nothing;
 | a command-line flag that is not a setting | refused: `unknown option` |
 
 So a key that does not appear in the tables has no effect, however plausible its name. Before a start,
-`build/xenithium-settings check FILE` prints a file's notices, warnings and refusals without loading anything, and
-`xenithium-server --settings FILE --explain` shows the values the server will use.
+`build/blueshift-settings check FILE` prints a file's notices, warnings and refusals without loading anything, and
+`blueshift-server --settings FILE --explain` shows the values the server will use.
 
 Request fields are not settings: `temperature`, `chat_template_kwargs` (`enable_thinking`, ...) or `reasoning_effort`
 in a request apply to that request and win over the matching default here (`XEN_TEMPERATURE`, `XEN_THINKING`, ...).
@@ -169,12 +169,12 @@ In the launcher, changing the setup key (Cards) loads that setup's file; with un
 asks first. `s` writes the shared settings to your model file and the rest to your setup file. The setup's file only
 gets what differs from the model's file and the defaults; keys it already lists stay as written, comments too.
 
-<!-- generated by xenithium-settings docs: settings -->
+<!-- generated by blueshift-settings docs: settings -->
 | setting | default | flag | meaning |
 | --- | --- | --- | --- |
 | `XEN_MODEL` | `~/models/qwen38-w4a16` | `--model` | The checkpoint folder to serve: weights, `tokenizer.json`, `generation_config.json`.<br><br>Its architecture (qwen38, qwen35, llama, flint) decides which settings apply. The others are hidden.<br><br>Tip: press `m` to pick a checkpoint. |
 | `XEN_MODELS_DIR` | empty | (launcher) | The folder the launcher scans for checkpoints: the `m` list and the drafter lists.<br><br>`empty`  the project's `models/` folder<br><br>Note: only the launcher reads it, and the server never does. `scripts/download-model.sh` downloads there too when it is exported in the environment (`MODELS_DIR` wins over it). |
-| `XEN_SERVED_NAME` | `xenithium` | `--served-model-name` | The model name clients send and see: `/v1/models` and the "model" field of a request.<br><br>`empty`  the checkpoint's folder name<br><br>Note: a request that names another model gets HTTP 404. |
+| `XEN_SERVED_NAME` | `blueshift` | `--served-model-name` | The model name clients send and see: `/v1/models` and the "model" field of a request.<br><br>`empty`  the checkpoint's folder name<br><br>Note: a request that names another model gets HTTP 404. A server with the default name also answers to `xenithium`, its old one. |
 | `XEN_CHAT_TEMPLATE` | `auto` | `--chat-template` | How chat messages are turned into the prompt.<br><br>`auto`  the checkpoint's own template; the built-in renderer if it has none<br>`builtin`  the engine's renderer<br>`jinja`  the checkpoint's template, or refuse to start without one<br>`a path`  that `.jinja` file<br><br>Note: the shipped models give the same prompts either way. |
 | `XEN_HOST` | `0.0.0.0` | `--host` | Who can reach the API.<br><br>`0.0.0.0`  any machine on your network<br>`127.0.0.1`  this computer only |
 | `XEN_PORT` | `8000` | `--port` | Port of the OpenAI-compatible API: `http://HOST:PORT/v1`. |
@@ -258,7 +258,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_KV_STORE_RAM_GIB` | `64` | `--kv-store-ram-gib` | The most host RAM this server uses for the KV store's copies.<br><br>`0`  no copies in RAM: chats come back from the disk<br><br>Gives (more): + time to first token: a chat comes back from RAM faster than from the disk.<br>Takes (more): - host RAM.<br>Output: the same. |
 | `XEN_KV_STORE_DAYS` | `14` | `--kv-store-days` | How long the KV store keeps a chat after its last message.<br><br>Gives (more): + chats that continue without a new read.<br>Takes (more): - disk space.<br>Output: the same. |
 | `XEN_PREFILL_MOE` | `auto` | `--prefill-moe` | qwen38: precision of the expert activations while reading the prompt.<br><br>`auto`  `w4a8` on four cards and on one card where its block kernels serve the experts (Qwen4-35B-A3B), else `w4a16` (the default)<br>`w4a8`  int8 activations<br>`w4a16`  the same numerics as generation<br>`w4a16-fast`  bf16 activations, the 4-bit weights unpacked in fewer steps<br><br>Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`; on one card with Qwen4-35B-A3B about 9 %.<br>Takes (`w4a8`, `w4a16-fast`): - exactness: the output changes slightly.<br>Note: on two cards `w4a8` reads Flash-Next's prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card (640 expert columns, no W4A8 block kernels) slower. |
-| `XEN_W8_EXPERT_ACT` | `bf16` | `--w8-expert-act` | qwen38, int8 experts (`xenithium-bake rtn --bits 8`): precision of the expert activations while reading the prompt.<br><br>`bf16`  W8A16, the same numerics as generation (the default)<br>`int8`  W8A8: each row's input and its gated intermediate become int8 codes with one scale per 128 / 64 values, and the experts multiply on integer XMX<br><br>Takes (int8): - exactness: the output changes slightly; VRAM for the codes and scales.<br>Note: the server refuses `int8` on a checkpoint whose experts are not int8. Generation always runs W8A16.<br>Output: a numerics change with `int8`. |
+| `XEN_W8_EXPERT_ACT` | `bf16` | `--w8-expert-act` | qwen38, int8 experts (`blueshift-bake rtn --bits 8`): precision of the expert activations while reading the prompt.<br><br>`bf16`  W8A16, the same numerics as generation (the default)<br>`int8`  W8A8: each row's input and its gated intermediate become int8 codes with one scale per 128 / 64 values, and the experts multiply on integer XMX<br><br>Takes (int8): - exactness: the output changes slightly; VRAM for the codes and scales.<br>Note: the server refuses `int8` on a checkpoint whose experts are not int8. Generation always runs W8A16.<br>Output: a numerics change with `int8`. |
 | `XEN_DENSE_BYTES` | `1` | `--dense-bytes` | qwen38, muse_glimmer and the BF16 Qwen3.8-27B: precision of the dense weights in VRAM.<br><br>`1`  int8 converted at load (the default): one scale per row, on muse_glimmer and the BF16 Qwen3.8-27B one per 32 weights (their `lm_head` stays bf16)<br>`2`  bf16 dense trunk and `lm_head` while the shared expert stays int8 and the routed experts keep their checkpoint format; on muse_glimmer every matrix, its drafter's too; on the BF16 Qwen3.8-27B every matrix of the model<br><br>Gives (`2`): + quality closer to the BF16 model, especially with 8-bit routed experts.<br>Takes (`2`): - VRAM for the wider weights, leaving less room for hot experts or KV (muse_glimmer: about 11 GiB per card of two).<br>Note: an int4 Qwen3.8-27B checkpoint keeps its int4 weights at both values.<br>Output: a numerics change with `2`. |
 | `XEN_BF16_TENSORS` | empty | `--bf16-tensors` | qwen38: with `--dense-bytes 1`, the int8 trunk matrices to keep in bf16: comma-separated parts of their names, for example `hyper_connection,lm_head`.<br><br>`empty`  every trunk matrix in int8<br><br>Gives: + quality closer to the BF16 model for less VRAM than `--dense-bytes 2`.<br>Note: the shared expert is int8 only.<br>Output: a numerics change. |
 | `XEN_PREFILL_DENSE` | `w8a8-row` | `--prefill-dense` | qwen38: precision of the dense layers' activations while reading the prompt.<br><br>`w8a8-row`  int8 per row<br>`w8a16`  bf16: the generation path's numerics<br>`w8a8`  int8 per 128-k group (slower than per row)<br><br>Gives (w8a8-row): + prompt reading speed.<br>Takes (w8a8-row): - exactness: a small numerics change against `w8a16`. |
@@ -337,7 +337,7 @@ re-clone starts without it: copy the folder over to keep it):
   file to start over. The hot set stays as placed at boot until the next start.
 - Optional: `scripts/make-hot-rank.sh` replaces the file with the counts of a calibration run on 40 sample chats (a
   start before any traffic; the server then keeps recording on top of it).
-- `scripts/make-hot-rank.sh [--model DIR] [--out F] [--prompts F.jsonl] [--gen N]` needs `build/xenithium-probe` and
+- `scripts/make-hot-rank.sh [--model DIR] [--out F] [--prompts F.jsonl] [--gen N]` needs `build/blueshift-probe` and
   the cards free (no server, probe or container), and takes the model's load time plus 1-3 minutes of decoding.
 
 ## Cards: detection and emulation
@@ -381,7 +381,7 @@ So an emulated run is exact for memory budgets, context and hot-expert fits and 
 speed is a B70's: for B65 / B60 / B50 speed, scale by arithmetic (memory-bound parts by the bandwidth, DPAS-bound parts
 by cores x clock: 20 x 2,400 / (32 x 2,800) = 0.54, 16 x 2,600 / (32 x 2,800) = 0.46) or measure on the real card.
 
-To measure a card's launch shapes (on a B65, B60 or B50, or any card), `build/xenithium-probe tune` runs on
+To measure a card's launch shapes (on a B65, B60 or B50, or any card), `build/blueshift-probe tune` runs on
 one card without a checkpoint (about two minutes on a B70; at most `--budget-s`, default 600): it prints the card as
 identified, its measured read floor and GPU
 timestamp clock (one thread busy and every thread busy), then for every launch choice the engine makes by the core
@@ -452,7 +452,7 @@ it (the shell's value wins over a model's or setup's file, the settings file's o
 catalog does not know is passed on the same way, with a notice naming the setting it is closest to. A switch is on only when set to a non-empty value other than `0`: unset, empty and `0` are all off (the trained
 page selection's switches: on only with the value `1`).
 
-<!-- generated by xenithium-settings docs: switches -->
+<!-- generated by blueshift-settings docs: switches -->
 | variable | meaning |
 | --- | --- |
 | `XEN_EXCHANGE_LIMIT` | GLM-5.3-Flash and DeepSeek-V4.1-Flash: the live expert exchange. During decode the most-read cold experts move into VRAM in place of the least-read hot ones, at most this many per step (0 to 8), copied while the cards generate. Empty: 4 on GLM-5.3-Flash, 2 on DeepSeek-V4.1-Flash. 0: no exchange. |
@@ -576,7 +576,7 @@ Qwen3.8-27B with the int8-v4 KV cache and a block drafter, and its replies diffe
 `swift15-27b-int4-baked-qsa` (start it by name: `XEN_MODEL_ENV=swift15-27b-int4-baked-qsa`) sets the recommended
 switches; [trained-k8v4-qsa.md](trained-k8v4-qsa.md) has the details and measurements.
 
-<!-- generated by xenithium-settings docs: trained-select -->
+<!-- generated by blueshift-settings docs: trained-select -->
 | variable | meaning |
 | --- | --- |
 | `XEN_TRAINED_QSA_DELTA_DIR` | Turns trained page selection on for the Qwen3.8-27B: the folder of the trained indexer, a small scorer per global-attention layer (downloaded separately; the int4-baked QSA preset names it). In speculative decoding past 8,192 tokens of context, each layer's scorer ranks the completed four-token blocks of the past for every new token, and attention reads only the 512 best (plus the token's own block) instead of the whole context. Layers missing from the bank, short contexts and prompts keep full attention.<br><br>`empty`  off: full attention, nothing allocated (the default)<br><br>Gives: + decode speed at long contexts (tens of thousands of tokens and more), more with longer contexts and more streams.<br>Takes: - VRAM for the scorer weights and every slot's block summaries; - replies are no longer identical to full attention (each token reads part of the past).<br>Needs: the int8-v4 KV cache (its pool a token count or auto), a block drafter (XEN_DRAFTER_MODEL) and a context of 2,049-262,144; the server refuses to start otherwise. The long-context page selection (XEN_ATTN_SELECT) has no int8-v4 kernel and is not used with it. Image input is not supported with it.<br>Output: differs from full attention. |
@@ -684,7 +684,7 @@ pool) when the next request starts and at exit, and MemAvailable every 10 s.
 
 Read by the server itself like the switches above. Leave them unset in production: most slow the server down.
 
-<!-- generated by xenithium-settings docs: diagnostics -->
+<!-- generated by blueshift-settings docs: diagnostics -->
 | variable | meaning |
 | --- | --- |
 | `XEN_PF_LOG` | Diagnostic: one log line per prompt-processing call, part and generation step. |
@@ -749,14 +749,14 @@ Not listed by the launcher unless shown (its hidden settings: listed when set or
 
 The combinations the server refuses to start with, per rule: the settings it names, the models it holds for, the stage
 that judges it (settings: before the model is read; model: with the checkpoint; plan / load: the memory plan and the
-load), and when it holds. `xenithium-server --check` and the launcher show the same findings.
+load), and when it holds. `blueshift-server --check` and the launcher show the same findings.
 
 A setting the model does not read (another model's, such as `XEN_ATTN_SELECT` for qwen38) is
 refused when its flag is on the server's command line: a flag is meant for this start. Set in a settings file or the
 environment, it is ignored with one warning line per setting, since one file may serve several models; the command
 `SERVE_DRY_RUN=1` prints carries it at its default. The launcher always starts such a setting at its default.
 
-<!-- generated by xenithium-settings docs: refusals -->
+<!-- generated by blueshift-settings docs: refusals -->
 | rule | settings | models | stage | refused when | message |
 | --- | --- | --- | --- | --- | --- |
 | `kv-pool.holds-a-context` | `XEN_KV_POOL_TOKENS`, `XEN_CONTEXT` | every model | settings | checked from the values | (with the values)<br>fix: raise XEN_KV_POOL_TOKENS to the max context or more, or lower XEN_CONTEXT |
@@ -815,3 +815,5 @@ Request-level features need no setting: structured output (`response_format` jso
 json_schema, `guided_json`, `guided_choice`, `structured_outputs` json / choice, `tool_choice`
 required / named) and prompt logprobs (`prompt_logprobs`, echo + logprobs) are on.
 `guided_regex` / `guided_grammar` answer 400.
+
+<!-- Changed by khr0za. -->

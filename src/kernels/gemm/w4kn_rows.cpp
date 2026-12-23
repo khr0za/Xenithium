@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · W4A16 decode GEMMs on oneDNN's weight layout (see w4kn_gemm.hpp). The nib-block kernels
 // (w4a16_gemm.cpp) stay as they are; this file is the kn layout's decode path.
 // Per (128-k group, 16-column tile): two transposed 2D block loads of 8 dwords x 16 rows read the tile's 16 rows x 64

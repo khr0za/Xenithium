@@ -1,5 +1,6 @@
-// xenithium-probe mtp: the MTP drafter on the cards, one load for every run.
-// xenithium-probe mtp --model DIR --mtp DIR --ppl F [--prompt-len N] [--generate N] [--depth D]
+// Changed by khr0za.
+// blueshift-probe mtp: the MTP drafter on the cards, one load for every run.
+// blueshift-probe mtp --model DIR --mtp DIR --ppl F [--prompt-len N] [--generate N] [--depth D]
 // [--drafts-ref F] [--context N] [--graphs 0|1] [--hot-rank F] [--reserve G]
 // [--mtp-kv-bytes 1|2] (the drafter layer's KV: int8 or bf16 = the default; the target's
 // stays int8) [--pf-prompt-len N [--pf-only 1] [--pf-chunk N]]
@@ -10,7 +11,7 @@
 // tokens and ms per token. With greedy text in --ppl, its tokens must equal the file's.
 // 2. Teacher-forced drafter gate on the whole chunk: 1-row target steps, after each one drafter
 // pass 1 (next token = the text's) and the chain of passes 2..D, as a decode that rejects every
-// draft would run them. Scored as xenithium-mtp-ref scores its drafts (pass k at p accepted
+// draft would run them. Scored as blueshift-mtp-ref scores its drafts (pass k at p accepted
 // while it equals the target's pick at p + k, on the greedy region), and compared draft for
 // draft with --drafts-ref (mtp-ref --drafts-out records: chunk, position, d1, d2, d3).
 // 3. MTP greedy decode of --generate tokens: prompt in 4-row steps with pass 1 after each; then

@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   /**
    * The scenario form of a benchmark preset: where its steps start from, the short prompts, and the steps as cards
@@ -83,7 +84,7 @@
   <legend class="lbl">Short prompts: what decode, the concurrency sweep and arrivals send</legend>
   <label class="check">
     <input type="radio" name="{id}-prompts" value={false} bind:group={draft.documents} />
-    The bench's own prompts, as xenithium-bench sends them
+    The bench's own prompts, as blueshift-bench sends them
   </label>
   <label class="check">
     <input type="radio" name="{id}-prompts" value={true} bind:group={draft.documents} />

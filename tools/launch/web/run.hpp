@@ -1,4 +1,5 @@
-// Xenithium · `xenithium-launch --web [ADDR]`: the web console in the foreground until Ctrl-C or SIGTERM. A server it
+// Changed by khr0za.
+// Xenithium · `blueshift-launch --web [ADDR]`: the web console in the foreground until Ctrl-C or SIGTERM. A server it
 // launched keeps running after it ends (as with the terminal launcher), and the next start finds it again.
 #pragma once
 

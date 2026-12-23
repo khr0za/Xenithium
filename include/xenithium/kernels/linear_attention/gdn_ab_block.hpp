@@ -1,7 +1,8 @@
+// Changed by khr0za.
 // Xenithium · the GDN a | b dots' sub-group block (gdn_rows_ab): how many rows and heads one 16-lane sub-group takes,
 // as a pure function of the launch profile and the call. Each dot keeps the one-dot form's order whatever the block, so
 // the choice moves no bit, only how often x and the weights are re-read. gdn_rows_ab launches by it, and the sweep
-// tool (xenithium-probe tune) and the host tests read the same rule. Host-only (no SYCL).
+// tool (blueshift-probe tune) and the host tests read the same rule. Host-only (no SYCL).
 #pragma once
 
 #include <cstdint>

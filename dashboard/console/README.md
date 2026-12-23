@@ -1,4 +1,4 @@
-# Xenithium console
+# Blueshift console
 
 The engine's endpoints are described in `docs/engine-endpoints.md`.
 
@@ -20,3 +20,5 @@ Scenarios of the fake: `serving`, `reference`, `stopped`, `loading`, `card-timeo
 - `src/lib/state/app.svelte.ts`: the shared state, fed by both event streams.
 - `test/`: the fake, the recordings and the tests. Never part of a build.
 - Licences: the console is part of the engine and under its Apache License 2.0 (the repository's root `LICENSE`). `THIRD-PARTY-NOTICES.md` lists the fonts and libraries and what their licences require. Every build writes `dist/THIRD-PARTY-NOTICES.txt` with the full texts; ship it with every copy of `dist/`. Never subset or convert Source Serif 4: it reserves the name "Source".
+
+<!-- Changed by khr0za. -->

@@ -1,5 +1,6 @@
+// Changed by khr0za.
 // Xenithium · the machine a process runs on, as a benchmark records it: the OS, the kernel, the CPU, its threads and the
-// host memory. The server reports its own in GET /v1/models; xenithium-bench records the machine it ran on. Read from
+// host memory. The server reports its own in GET /v1/models; blueshift-bench records the machine it ran on. Read from
 // /etc/os-release, uname(2), /proc/cpuinfo and /proc/meminfo: no root, nothing that names a user or a path.
 #pragma once
 

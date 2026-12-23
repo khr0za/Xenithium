@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // core:StepModel over the qwen38 Model: the serving engine's view of the model.
 // Decode steps are one row per sequence (step_batch with 1-row segments); prefill runs on the
 // slot's many-row path in ModelOptions::prefill_chunk pieces.

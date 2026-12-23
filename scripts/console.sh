@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs the web console (xenithium-launch --web) in the background and controls it. docs/console.md is the guide.
+# Changed by khr0za.
+# Runs the web console (blueshift-launch --web) in the background and controls it. docs/console.md is the guide.
 #   scripts/console.sh start [ADDR]    start it (ADDR: console.env's XEN_CONSOLE_ADDR, else 127.0.0.1:8800)
 #   scripts/console.sh stop            stop it; a model server it launched keeps serving
 #   scripts/console.sh restart [ADDR]  stop, then start (after editing console.env or rebuilding)
@@ -14,14 +15,14 @@
 # XEN_CONSOLE_AUTH, XEN_CONSOLE_HOSTS, XEN_ADMIN_TOKEN. A variable exported in the shell wins. The two sign-in lines are
 # not exported: the console reads them from the file (--console-env) and writes a change made on its Keys screen back.
 # API keys: models/console/keys.json (made empty at the first start; config/keys.example.json shows the format).
-# Other arguments after ADDR go to xenithium-launch (--models DIR, --model-envs DIR).
+# Other arguments after ADDR go to blueshift-launch (--models DIR, --model-envs DIR).
 # Its pid and log: build/launch/console.pid, build/launch/console.log (the earlier run's log: console.log.1).
-# XEN_LAUNCH_BIN=FILE runs another build's xenithium-launch (default build/xenithium-launch).
+# XEN_LAUNCH_BIN=FILE runs another build's blueshift-launch (default build/blueshift-launch).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 
-bin=${XEN_LAUNCH_BIN:-build/xenithium-launch}
+bin=${XEN_LAUNCH_BIN:-build/blueshift-launch}
 state=build/launch
 pid_file=$state/console.pid
 log_file=$state/console.log
@@ -32,7 +33,7 @@ config_example=config/console.example.env
 legacy_config=console.env
 keys_file=models/console/keys.json
 fallback_addr=127.0.0.1:8800
-# The settings console.env may set: the ones xenithium-launch --web reads, and the address.
+# The settings console.env may set: the ones blueshift-launch --web reads, and the address.
 config_keys=(XEN_CONSOLE_ADDR XEN_CONSOLE_TOKEN XEN_CONSOLE_AUTH XEN_CONSOLE_HOSTS XEN_ADMIN_TOKEN)
 # The ones the console reads from the file itself (and rewrites from its Keys screen): kept out of its environment, or
 # they would count as exported in the shell and lock the screen.
@@ -44,9 +45,9 @@ start_wait_s=20
 stop_wait_s=15
 # A model server gets as long to finish its replies as the console gives it (its Stop: 60 s, then killed).
 server_stop_wait_s=60
-# Process names as the kernel keeps them (15 characters): the pid files name only these.
-console_comm=xenithium-launc
-server_comm=xenithium-serve
+# Process names as the kernel keeps them (15 characters), by the new and the old program name: the pid files name only these.
+console_comm="blueshift-launc xenithium-launc"
+server_comm="blueshift-serve xenithium-serve"
 
 say() { echo "console: $*"; }
 die() { echo "console: $*" >&2; exit 1; }
@@ -111,13 +112,13 @@ make_keys_file() {
 
 configured_addr() { echo "${XEN_CONSOLE_ADDR:-$fallback_addr}"; }
 
-# The pid in $1's first field when that process runs and is named $2; else nothing.
+# The pid in $1's first field when that process runs and has one of the names in $2; else nothing.
 live_pid() {
   local file=$1 comm=$2 pid
   [[ -f $file ]] || return 0
   read -r pid _ <"$file" || true
   [[ $pid =~ ^[0-9]+$ ]] || return 0
-  [[ -r /proc/$pid/comm && $(cat "/proc/$pid/comm") == "$comm" ]] && echo "$pid"
+  [[ -r /proc/$pid/comm && " $comm " == *" $(cat "/proc/$pid/comm") "* ]] && echo "$pid"
   return 0
 }
 

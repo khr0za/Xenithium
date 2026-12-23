@@ -1,3 +1,4 @@
+# Changed by khr0za.
 # qwen38: Qwen3.8 Flash-Next (MoE + Gated DeltaNet + QSA + PLE + HC; TP2 + EP2).
 xenithium_arch_sources(
   HOST   arch.cpp settings.cpp experts.cpp ple_table.cpp ple_read_ahead.cpp mtp.cpp

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 
 #include <algorithm>

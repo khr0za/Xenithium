@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 int8-v4 V centring (ModelOptions::kv_v_mean): the QSA layers' V means from a calibration prompt.
 //
 // The int4 V codes of int8-v4 cover each 32-dim block's spread; a kv head's V rows share a large common offset (a fixed

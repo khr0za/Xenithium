@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Chat formats by key (model::Arch::chat_format: the arch id, or a checkpoint family's): one line per format.
 #include "xenithium/text/chat_formats.hpp"
 #include "xenithium/text/chat.hpp"

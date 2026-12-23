@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the resolver (resolve.hpp): the layers of scripts/start-server.sh as data, and what is printed from the
 // result (the equivalent command line, the origins).
 #include "xenithium/settings/resolve.hpp"
@@ -209,7 +210,7 @@ class Resolver {
       const std::string &a = in_.args[i];
       const Setting *s = catalog().find_flag(a);
       if (!s) {
-        error("flag.unknown", "", "unknown option " + a + " (xenithium-server --help; docs/server-env.md)");
+        error("flag.unknown", "", "unknown option " + a + " (blueshift-server --help; docs/server-env.md)");
         return;
       }
       std::string value = "1";

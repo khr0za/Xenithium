@@ -1,6 +1,7 @@
+// Changed by khr0za.
 /**
  * The fake engine: the endpoints of docs/engine-endpoints.md with recorded or synthetic data.
- * A placeholder until xenithium-server has them. To replay a real server, record its stream with
+ * A placeholder until blueshift-server has them. To replay a real server, record its stream with
  *   curl -N 'http://SERVER/xenithium/v1/events' > test/recordings/NAME.sse
  * and start the fake with --replay test/recordings/NAME.sse.
  */
@@ -379,7 +380,7 @@ export class FakeEngine {
       const m = [...models, ...moreModels].find((x) => x.id === id);
       if (!m || id !== this.modelId)
         engineError(res, 404, 'model_not_found', `The server does not serve ${id}.`);
-      else json(res, 200, { object: 'model', owned_by: 'xenithium', ...shapeOf(m) });
+      else json(res, 200, { object: 'model', owned_by: 'blueshift', ...shapeOf(m) });
       return;
     }
     switch (path) {

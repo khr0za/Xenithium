@@ -1,4 +1,5 @@
-// Host-only gate for the server settings a xenithium-bench run records (tools/bench/report.hpp): the read of the
+// Changed by khr0za.
+// Host-only gate for the server settings a blueshift-bench run records (tools/bench/report.hpp): the read of the
 // server's GET /xenithium/v1/config with the run's key, skipped quietly for an endpoint without it (404, another
 // answer, nobody listening), and the run file's "format" and "server_config" with their round trip. The servers here
 // are a stub on a loopback port and the bench library's own fake endpoint (which has no settings endpoint).

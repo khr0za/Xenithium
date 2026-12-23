@@ -1,8 +1,9 @@
-// xenithium-bench: the text the prompts are made of.
+// Changed by khr0za.
+// blueshift-bench: the text the prompts are made of.
 //
 // Long prompts need real text: random tokens give untypical attention, routing and draft acceptance. A corpus is a
 // frozen set of files by kind ("code", "prose"). Two sets are embedded in the binary (tools/bench/corpus/<set> through
-// xenithium-bench-embed): "engine", this engine's own sources and documentation (the default: real code and text), and
+// blueshift-bench-embed): "engine", this engine's own sources and documentation (the default: real code and text), and
 // "generic", conventional template-made code and prose. --corpus DIR reads another directory of the <kind>/<file> layout. The set,
 // its version and its hash go into every run file: two runs compare only on the same corpus.
 #pragma once

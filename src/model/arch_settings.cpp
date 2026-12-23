@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the settings profile of an arch, from the registry, with the checkpoint's limits and the model layer's
 // readers for the folders a setting names (a drafter, a trained bank).
 #include <fstream>

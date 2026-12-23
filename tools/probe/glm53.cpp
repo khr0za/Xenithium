@@ -1,7 +1,7 @@
-// xenithium-probe glm53: the GLM-5.3-Flash device model on two cards (TP2). Loads the model, runs a prompt in steps of
+// blueshift-probe glm53: the GLM-5.3-Flash device model on two cards (TP2). Loads the model, runs a prompt in steps of
 // up to 32 rows, then greedy decode steps of one row, and prints the step times, the wire errors, the MoE CPU pool's
 // work and the load.
-// xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
+// blueshift-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
 //                       [--text FILE] [--save-rank FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
 //                       [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]
 // --feed-text FILE: the decode steps take the ids of this file's text (tokenized as --text) in place of the picks, up to
@@ -264,7 +264,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--tp") tp = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--logits-out FILE] [--ids-out FILE] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]");
+  if (dir.empty()) throw std::invalid_argument("usage: blueshift-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--logits-out FILE] [--ids-out FILE] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]");
 
   g53::ModelOptions mo;
   mo.context = context;

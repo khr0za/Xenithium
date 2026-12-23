@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the DFlash 2 block drafter on the cards: an alternative to a target's MTP layer (ModelOptions::dflash_dir;
 // server XEN_DRAFTER_MODEL), `DFlash2DraftModel` checkpoints (for Qwen3.8-27B, arch qwen35, and Qwen3.8 Flash-Next,
 // arch qwen38; bf16, GPTQ int4 or ModelOpt NVFP4 Linears: dflash_dense_plan). Shared by the archs: the target hands over its sizes,

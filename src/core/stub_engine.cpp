@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/core/stub_engine.hpp"
 
 #include <algorithm>

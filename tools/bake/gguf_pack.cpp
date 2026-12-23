@@ -1,5 +1,5 @@
-// xenithium-bake gguf-pack: a GLM-5.3-Flash model folder from its GGUF files; the routed experts stay in the GGUF.
-// xenithium-bake gguf-pack --gguf DIR --out OUT [--layers 0-4,11] [--dense-from DIR] [--threads 16] [--trunk-per-file-gib 4]
+// blueshift-bake gguf-pack: a GLM-5.3-Flash model folder from its GGUF files; the routed experts stay in the GGUF.
+// blueshift-bake gguf-pack --gguf DIR --out OUT [--layers 0-4,11] [--dense-from DIR] [--threads 16] [--trunk-per-file-gib 4]
 // From the GGUF files (arch glm5-next) that llama.cpp uses:
 //   config.json, tokenizer.json, chat_template.jinja, trunk-NN.safetensors (every non-expert tensor of blocks 0-44,
 //   token_embd, output, output_norm; matrices BF16, vectors and small tables F32), native/XIQ.json (where the routed
@@ -444,7 +444,7 @@ int cmd_gguf_pack(const Args &a) {
   write_text(out + "/native/XIQ.json", make_xiq(g));
   write_trunk(out, plan, per_file, threads);
 
-  std::string s = "xenithium-bake gguf-pack\n";
+  std::string s = "blueshift-bake gguf-pack\n";
   s += "layers " + (a.str("layers").empty() ? std::string("0-44") : a.str("layers")) + "\n";
   source_lines(g, "experts", s);
   if (!dense_from.empty()) source_lines(dg, "dense", s);

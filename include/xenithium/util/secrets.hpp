@@ -1,6 +1,7 @@
+// Changed by khr0za.
 // Xenithium · what must not leave the machine when a process says how it was started: a value whose name is a key,
 // token, password or the like, a value that looks like a credential whatever its name, and the password of a URL.
-// xenithium-server hides these in GET /v1/models' launch report (--report-launch); xenithium-bench in a run's
+// blueshift-server hides these in GET /v1/models' launch report (--report-launch); blueshift-bench in a run's
 // server_cmd note on its page. Header-only: the bench links no server code.
 #pragma once
 

@@ -1,9 +1,9 @@
-# xenithium-bench
+# blueshift-bench
 
 New to the tool? Start with the [benchmarking guide](bench-guide.md): suites, scenarios and how to bench another
 endpoint, step by step. This page is the full reference.
 
-The engine's benchmark. One host binary (`build/xenithium-bench`, C++, no GPU and no engine code) that talks to an
+The engine's benchmark. One host binary (`build/blueshift-bench`, C++, no GPU and no engine code) that talks to an
 OpenAI-compatible endpoint over `/v1/chat/completions` with streaming, so it measures this server, a server on
 another machine, or any other engine or hosted API the same way.
 
@@ -15,16 +15,16 @@ output. On the machine that holds the cards it also samples their board power an
 joule. Every run leaves a `results.json` with every sample, a text report and a one-file HTML page with charts.
 
 ```
-scripts/build-host.sh xenithium-bench
+scripts/build-host.sh blueshift-bench
 
-build/xenithium-bench run                                  # standard suite, http://127.0.0.1:8000/v1
-build/xenithium-bench run --url http://192.0.2.10:8000/v1 --suite quick --name lan
-build/xenithium-bench run --url https://api.example.com/v1 --model some-model --api-key KEY --strict
-build/xenithium-bench run --scenario prefill,needle --set prefill.depths=32000,128000 --set needle.position_pct=80
-build/xenithium-bench list                                 # suites, scenarios, every parameter with its default
-build/xenithium-bench report  ~/.xenithium/bench/runs/20261116-200152-smoke
-build/xenithium-bench compare RUN_A RUN_B                  # B against A, metric by metric
-build/xenithium-bench html    RUN [FILE]                   # the run's HTML page again (after an update of the tool)
+build/blueshift-bench run                                  # standard suite, http://127.0.0.1:8000/v1
+build/blueshift-bench run --url http://192.0.2.10:8000/v1 --suite quick --name lan
+build/blueshift-bench run --url https://api.example.com/v1 --model some-model --api-key KEY --strict
+build/blueshift-bench run --scenario prefill,needle --set prefill.depths=32000,128000 --set needle.position_pct=80
+build/blueshift-bench list                                 # suites, scenarios, every parameter with its default
+build/blueshift-bench report  ~/.xenithium/bench/runs/20261116-200152-smoke
+build/blueshift-bench compare RUN_A RUN_B                  # B against A, metric by metric
+build/blueshift-bench html    RUN [FILE]                   # the run's HTML page again (after an update of the tool)
 ```
 
 `scripts/bench.sh [name]` wraps a run: with no `URL` it checks that the cards are free, starts this tree's server from
@@ -78,7 +78,7 @@ requests to find out which of these the endpoint takes, uses the ones it does an
 | `devices`, `tensor_parallel` in `/v1/models` | the GPU and TP in the page's facts | pass `--gpu`, `--tp` |
 | `machine` in `/v1/models` (OS, kernel, CPU and its threads, host memory) | the page's machine row | the bench's own machine when it measured the cards here (power sampling: the same machine); else no row |
 | `build`, `oneapi`, `drafter` in `/v1/models` | the engine row (revision, oneAPI version), the speculation row (DSpine, DFlash 2, MTP or off) and the build step of "Run this yourself" | the launcher's `engine_rev` note; the drafter as the settings name it. A `build` of `unknown` (no checkout: a Docker image built without `XEN_BUILD_REV`, or git refusing the folder) shows as "did not record its revision", and the clone step cannot pin one |
-| `launch` (`args`, `env`) in `/v1/models`: xenithium-server with `--report-launch` (`XEN_REPORT_LAUNCH=1`) | the server step of "Run this yourself": its command line with its `XEN_` variables, exact | a launcher run: `scripts/start-server.sh` with its settings; else `--note server_cmd="..."`; else the page says the server was not recorded |
+| `launch` (`args`, `env`) in `/v1/models`: blueshift-server with `--report-launch` (`XEN_REPORT_LAUNCH=1`) | the server step of "Run this yourself": its command line with its `XEN_` variables, exact | a launcher run: `scripts/start-server.sh` with its settings; else `--note server_cmd="..."`; else the page says the server was not recorded |
 
 Prompt lengths are given in tokens, but the tool has no tokenizer (the endpoint's is unknown). On first use of a text
 kind it sends one prompt of known length, reads `usage.prompt_tokens` and uses that ratio; every row reports the prompt
@@ -86,7 +86,7 @@ tokens the server counted, and those are what the rates are computed from.
 
 ## Scenarios
 
-`xenithium-bench list` prints every parameter with its default.
+`blueshift-bench list` prints every parameter with its default.
 
 | id | what it sends | what it reports |
 |---|---|---|
@@ -183,7 +183,7 @@ clock (`rp0_freq`). No root is needed.
 
 ## The HTML page
 
-`report.html` in the run directory (`xenithium-bench html RUN` writes it again): the headline figures, a strip of
+`report.html` in the run directory (`blueshift-bench html RUN` writes it again): the headline figures, a strip of
 yes / no checks, the run over time with the power trace, a diagram of one request with the run's own medians, then
 every scenario with its charts, its table and its notes, and everything the run recorded.
 
@@ -315,3 +315,5 @@ with a `table` caption form a second table (a matrix per category beside the fig
 Wall-socket power (only the GPUs' board power is read), video input, and model quality in the leaderboard sense: the
 quality scenario tells a damaged model from a healthy one, it does not rank models. The engine's KL gates remain the
 measure for a numerics change.
+
+<!-- Changed by khr0za. -->

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // core:StepModel over the qwen35 Model (several sequences): the serving engine's view of
 // the dense Qwen3.8-27B. ModelOptions::slots sequences, each with its own GDN states, KV and drafter KV; a decode step
 // carries every decoding sequence (Model::verify_batch, up to Model::step_rows()). Plain decode = 1-row segments; with

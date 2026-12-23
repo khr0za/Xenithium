@@ -1,6 +1,7 @@
+// Changed by khr0za.
 // Xenithium · which body a W4 decode GEMM launch runs: the choice w4a16_gemm_rows / _swiglu make for a symmetric g128
 // matrix (the zero-point and affine formats have no packed or two-halves body) and a 64-byte aligned A, as a pure
-// function of the launch profile and the call. The kernels launch by it, and the sweep tool (xenithium-probe tune) and
+// function of the launch profile and the call. The kernels launch by it, and the sweep tool (blueshift-probe tune) and
 // the host tests read the same rule. Host-only (no SYCL).
 #pragma once
 
@@ -61,7 +62,7 @@ inline constexpr int kW4PackGluMaxRows = 4;
 inline constexpr int kW4PackC16MaxM2 = 4;  // 9-16 rows: the second DPAS chain's rows (4 = rows 9-12)
 inline constexpr int kW4BodyM4Rows = 4;  // the 3-4-row body (kGemmM4Rows)
 // The 1-8-row bodies on two tiles a thread gain only while the one-tile launch's second wave would hold at most this
-// share of the slots, in percent. Swept with xenithium-probe tune over the 27B's launches on a B70 and on a B70 held to
+// share of the slots, in percent. Swept with blueshift-probe tune over the 27B's launches on a B70 and on a B70 held to
 // 1,280 / 1,024 thread slots: packed ran 0.85-0.99x the one-tile time at 1.06-1.50 waves (the rows-2 o / GDN out at
 // 1.25 waves and the two-card q | gate | k | v rows 1-2 at 1.40 excepted, 1.01-1.09x), but 1.02-1.11x at 1.70-1.75
 // waves (q | gate | k | v, 1,792 threads on 1,024 slots; the one-card gate | up prompt call, 2,176 on 1,280), where the

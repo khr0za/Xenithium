@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · MoE block over many rows (prefill): the same semantics and rounding points
 // as moe_decode (moe.hpp), for m rows of a chunk, expert TP layout (MoeShape:tp) on 1 or 2 cards.
 // 1 router pf_dense over [router | shared gate] (bf16) -> logits fp32 [m][router.n]

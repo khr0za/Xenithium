@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the Responses API over the chat path: the input-item -> message rules, the output
 // items, the streaming state machine.
 #include "xenithium/server/responses.hpp"

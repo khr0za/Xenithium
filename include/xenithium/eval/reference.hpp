@@ -1,5 +1,6 @@
+// Changed by khr0za.
 // The reference side of the KL gate (host only): token files, a server's prompt log-probs as
-// XLP1 rows (the reference dump), and dump-vs-dump comparison. Used by tools/kl (xenithium-kl) and tests/test_eval.cpp.
+// XLP1 rows (the reference dump), and dump-vs-dump comparison. Used by tools/kl (blueshift-kl) and tests/test_eval.cpp.
 #pragma once
 
 #include <cstdint>

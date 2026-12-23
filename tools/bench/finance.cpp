@@ -1,4 +1,5 @@
-// xenithium-bench: questions on financial reports, each with one checkable answer, graded as the quality questions are
+// Changed by khr0za.
+// blueshift-bench: questions on financial reports, each with one checkable answer, graded as the quality questions are
 // (quality.hpp). The three statements are one invented company, Veldra Industries; its figures add up, and every answer
 // is exact or rounded as its question says.
 #include "finance.hpp"

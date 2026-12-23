@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · two-card sum of fp32 partials (see wire.hpp).
 #include "xenithium/kernels/comm/wire.hpp"
 

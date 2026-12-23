@@ -1,4 +1,5 @@
-// xenithium-bench: what the GPUs draw while the benchmark runs, from the kernel's hwmon files.
+// Changed by khr0za.
+// blueshift-bench: what the GPUs draw while the benchmark runs, from the kernel's hwmon files.
 // A card's board energy counter (energy1_input, microjoules, cumulative) gives exact energy between two readings; the
 // actual GPU clock (act_freq, MHz) is a momentary value, so a thread samples both a few times per second. Tokens per
 // joule (= tok/s per watt) is then the efficiency of a scenario. The counters cover the whole card: everything else

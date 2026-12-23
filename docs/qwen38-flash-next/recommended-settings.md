@@ -20,7 +20,7 @@ The preset is two files: `models/presets/qwen38-w4a16-intel.env` (the model: fol
 or copied by hand) replace them and are never touched by an update. Anything you put in front of the command overrides
 both for that run, for example `XEN_SLOTS=8 XEN_MODEL_ENV=qwen38-w4a16-intel scripts/start-server.sh`.
 
-Before the first start: build the server (`scripts/build-host.sh xenithium-server`) and put the checkpoint in
+Before the first start: build the server (`scripts/build-host.sh blueshift-server`) and put the checkpoint in
 `~/models/qwen38-w4a16-intel` and the DFlash 2 drafter in `~/models/qwen38-flash-next-dflash2`. Nothing else is needed:
 the hot-expert ranking is recorded by the server itself.
 
@@ -44,7 +44,7 @@ The same as one command (only the switches that matter here; `SERVE_DRY_RUN=1` i
 prints the whole command with every default):
 
 ```sh
-xenithium-server --model ~/models/qwen38-w4a16-intel --served-model-name qwen38-w4a16-intel \
+blueshift-server --model ~/models/qwen38-w4a16-intel --served-model-name qwen38-w4a16-intel \
   --tp 4 --slots 16 --context 1048576 --yarn-tiers on \
   --kv int8 --kv-split tokens --kv-pool-tokens auto --reserve 0.25 --kv-lend on \
   --drafter 1 --drafter-model ~/models/qwen38-flash-next-dflash2 --drafter-tree 7 --drafter-tree-seqs 2 \
@@ -130,3 +130,5 @@ All of these start from the fastest setup; each row lists only what changes.
 `XEN_PF_PROFILE`, `XEN_DEC_PROFILE`, `XEN_PF_LOG` and `XEN_PF_DENSE_ONEDNN_LOG` only add timing or logging, and the
 profiles slow the server down: never quote numbers measured with them on. `XEN_REQ_LOG` (one line per finished
 request) costs nothing measurable.
+
+<!-- Changed by khr0za. -->

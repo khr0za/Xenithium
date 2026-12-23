@@ -1,4 +1,5 @@
-/** A stand-in for `xenithium-server --plan`: the reference memory model, not the engine's. */
+// Changed by khr0za.
+/** A stand-in for `blueshift-server --plan`: the reference memory model, not the engine's. */
 import type { Plan, PlanExperts, PlanPart, PlanProblem, SettingValues } from '../../src/lib/api/types.ts';
 import { catalogue, FLASH, models } from './data.ts';
 
@@ -127,7 +128,7 @@ export function fakePlan(modelId: string, values: SettingValues): Plan {
   const hotAsked = n('XEN_HOT', 0);
   const addr = v('XEN_ADDR');
   const command = [
-    `xenithium-server --model ${path} --tp ${cards} --slots ${slots} --context ${context}`,
+    `blueshift-server --model ${path} --tp ${cards} --slots ${slots} --context ${context}`,
     auto ? '' : `--kv-pool-tokens ${pool}`,
     `--kv ${kv}`,
     flash && drafter > 0 ? `--mtp ~/models/qwen38-w4a16/runtime/mtp-int4-g32` : '',

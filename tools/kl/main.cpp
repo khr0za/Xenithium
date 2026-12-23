@@ -1,5 +1,6 @@
-// xenithium-kl: the host side of the KL gate (no GPU, no dependencies beyond the repo).
-// xenithium-kl dump --tokens FILE --out FILE [--base-url http://localhost:8000] [--model NAME] [--k 20] [--timeout S]
+// Changed by khr0za.
+// blueshift-kl: the host side of the KL gate (no GPU, no dependencies beyond the repo).
+// blueshift-kl dump --tokens FILE --out FILE [--base-url http://localhost:8000] [--model NAME] [--k 20] [--timeout S]
 // Reference log-probs: each chunk of the token file (the
 // `probe model --ppl` format) is sent as token ids to /v1/completions with prompt_logprobs =
 // logprobs = k, return_tokens_as_token_ids, max_tokens 1, temperature 0. No tokenizer between
@@ -7,7 +8,7 @@
 // last row's target is the reference's greedy pick, as the ppl gate scores). k is capped by
 // the server's --max-logprobs (default 20). Prints the ppl of the dump: on the 548-token
 // set it should reproduce the stored reference baseline, 14.4613.
-// xenithium-kl compare REF TEST [--buckets 128,512,2048,8192,32768]
+// blueshift-kl compare REF TEST [--buckets 128,512,2048,8192,32768]
 // Dump vs dump (either side from `dump` or `probe model --lp-out`): KL(REF || TEST) per
 // position bucket on REF's top k + a tail bucket, ppl of each, top-1 agreement. TEST is known
 // only on its own top k here (REF ids outside it take its last log-prob, counted in "bound",
@@ -30,8 +31,8 @@ namespace {
 
 int usage() {
   std::fprintf(stderr,
-               "usage: xenithium-kl dump --tokens FILE --out FILE [--base-url URL] [--model NAME] [--k 20] [--timeout S]\n"
-               "       xenithium-kl compare REF.xlp TEST.xlp [--buckets 128,512,2048,8192,32768]\n");
+               "usage: blueshift-kl dump --tokens FILE --out FILE [--base-url URL] [--model NAME] [--k 20] [--timeout S]\n"
+               "       blueshift-kl compare REF.xlp TEST.xlp [--buckets 128,512,2048,8192,32768]\n");
   return 2;
 }
 
@@ -117,7 +118,7 @@ int main(int argc, char **argv) {
     if (cmd == "dump") return cmd_dump(args);
     if (cmd == "compare") return cmd_compare(args);
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "xenithium-kl: %s\n", e.what());
+    std::fprintf(stderr, "blueshift-kl: %s\n", e.what());
     return 1;
   }
   return usage();

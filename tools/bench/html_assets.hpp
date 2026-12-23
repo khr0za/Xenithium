@@ -1,4 +1,5 @@
-// xenithium-bench: the HTML report's style sheet and script.
+// Changed by khr0za.
+// blueshift-bench: the HTML report's style sheet and script.
 // Both are inlined into every report.html: the page stays one file that opens offline, with no font, no request to
 // anywhere. The script only adds to a page that reads fine without it: tooltips for the charts' marks (from their
 // data-tip / data-trace attributes, see svg_charts.hpp), series toggled from a chart's legend, a light / dark switch,

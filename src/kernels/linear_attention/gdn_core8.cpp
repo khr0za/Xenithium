@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the GDN decode core's 8-row instances (an 8-row verify of one sequence for the DFlash 2
 // drafter, its draft trees, and every step after an accept of more than 4 rows). Compiled at 128 GRF with the other
 // static kernels: the staged rows live in shared local memory and nothing spills. A 256-GRF instance would sit between

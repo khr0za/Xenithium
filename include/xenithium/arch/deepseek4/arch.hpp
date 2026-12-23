@@ -1,6 +1,6 @@
 // Xenithium · arch module "deepseek4": DeepSeek-V4-Flash-0731 (model_type deepseek4), served from GGUF files.
 //
-// The model folder (`xenithium-bake gguf-pack-ds4`): config.json, trunk-NN.safetensors with every non-expert
+// The model folder (`blueshift-bake gguf-pack-ds4`): config.json, trunk-NN.safetensors with every non-expert
 // tensor under its GGUF name (shape = the GGUF dims reversed = [out][in]; matrices BF16, vectors and APE tables F32,
 // hash-route lookup tables I32), and native/XIQ.json: the 43 layers' routed expert ranges and packed types.
 //

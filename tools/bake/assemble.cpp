@@ -1,5 +1,6 @@
-// xenithium-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
-// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--expert-bits 4|8]
+// Changed by khr0za.
+// blueshift-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
+// blueshift-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--expert-bits 4|8]
 // DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`).
 // --expert-bits 8: DIR holds `rtn --bits 8`'s int8 experts instead (and experts-mtp.safetensors when the source ships
 // the MTP layer); their quantization_config is xenithium-int8-row / xenithium:w8r1, and no native blobs are needed
@@ -244,7 +245,7 @@ int pack_native_int8(const m::Checkpoint &ck, const xenithium::arch::qwen38::Con
 
 }  // namespace
 
-// xenithium-bake pack-native --model GPTQ_DIR --out DIR [--threads N]
+// blueshift-bake pack-native --model GPTQ_DIR --out DIR [--threads N]
 // An int4 GPTQ checkpoint's experts (qwen38-w4a16 layout) -> DIR/experts-LNN.s4.tp2, the engine's
 // per-card TP blobs, packed as the expert store packs them at load (bit for bit: the store's
 // verify hashes). Put DIR at <model>/native and the load reads them as they are.

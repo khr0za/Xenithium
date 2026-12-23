@@ -1,20 +1,21 @@
-// xenithium-bake: offline quantisation + calibration of a checkpoint into the engine's formats.
-// xenithium-bake calib --datasets DIR --model MODEL_DIR --out FILE [--samples 512] [--seqlen 2048]
+// Changed by khr0za.
+// blueshift-bake: offline quantisation + calibration of a checkpoint into the engine's formats.
+// blueshift-bake calib --datasets DIR --model MODEL_DIR --out FILE [--samples 512] [--seqlen 2048]
 // [--seed 42] [--threads 32]
 // Builds the calibration mix (calib.hpp) and writes it as an XCB1 token file.
-// xenithium-bake synth --src BF16_DIR [...] (synth.cpp)
+// blueshift-bake synth --src BF16_DIR [...] (synth.cpp)
 // AutoRound on one real layer's experts with synthetic inputs: RTN vs tuned.
-// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] (experts.cpp)
+// blueshift-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] (experts.cpp)
 // The RTN baseline bake of the routed experts, in the export layout (--bits 8: int8 rows, format w8r1).
-// xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
+// blueshift-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
 // Our export vs a reference int4 checkpoint, both against BF16.
-// xenithium-bake gguf-pack --gguf DIR --out DIR [--layers A-B,C] (gguf_pack.cpp)
+// blueshift-bake gguf-pack --gguf DIR --out DIR [--layers A-B,C] (gguf_pack.cpp)
 // A GLM-5.3-Flash model folder from its GGUF files; the routed experts stay in the GGUF.
-// xenithium-bake gguf-pack-ds4 --gguf SHARD1.gguf --out DIR [--dry-run] (gguf_pack_ds4.cpp)
+// blueshift-bake gguf-pack-ds4 --gguf SHARD1.gguf --out DIR [--dry-run] (gguf_pack_ds4.cpp)
 // DeepSeek-V4-Flash-0731, including native MXFP4 routed experts.
-// xenithium-bake gguf-pack-ds41 --gguf SHARD1.gguf --out DIR [--layers A-B,C] (gguf_pack_ds41.cpp)
+// blueshift-bake gguf-pack-ds41 --gguf SHARD1.gguf --out DIR [--layers A-B,C] (gguf_pack_ds41.cpp)
 // The same for DeepSeek-V4.1-Flash.
-// xenithium-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
+// blueshift-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
 // The PLE n-gram table as int8 rows (fp32 scale per row).
 // Tuning runs on the GPUs: --gpus N (default every GPU). The host cores feed them (weight
 // streaming, the per-step reduction, packing); there is no CPU tuning worker.
@@ -82,9 +83,9 @@ int cmd_calib(const Args &a) {
 int main(int argc, char **argv) {
   if (argc < 2) {
 #ifdef XENITHIUM_BAKE_GGUF_ONLY
-    std::fprintf(stderr, "usage: xenithium-bake gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
+    std::fprintf(stderr, "usage: blueshift-bake gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
 #else
-    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
+    std::fprintf(stderr, "usage: blueshift-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
 #endif
     return 2;
   }

@@ -1,4 +1,5 @@
-// xenithium-probe: host-side helpers of the qwen35 subcommands (qwen35.cpp), shared with qwen35_gdn.cpp.
+// Changed by khr0za.
+// blueshift-probe: host-side helpers of the qwen35 subcommands (qwen35.cpp), shared with qwen35_gdn.cpp.
 #pragma once
 
 #include <cstdint>

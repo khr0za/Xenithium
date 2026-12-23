@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the finished-requests log (request_log.hpp).
 #include "xenithium/server/request_log.hpp"
 

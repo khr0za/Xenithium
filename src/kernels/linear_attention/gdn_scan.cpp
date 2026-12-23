@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · GDN prefill recurrence as a chunked bf16-DPAS scan.
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · weight packers and exact CPU references (host-only: no SYCL).
 // The packed layouts are what the DPAS kernels read directly; they are defined here once
 // and used by the kernels, the loader (which packs ~24K experts per load) and the tests.
@@ -141,7 +142,7 @@ uint16_t bf16_bits(float v);  // round to nearest even
 // so the loop vectorises. dst may equal src.
 // Engine (DenseSpec:Store:w4r): one BF16 row of k values (k % 128 == 0) -> compressed-tensors words (code i
 // of word j = column 8 j + i at bits 4 i, stored q + 8) and fp16 scale bits per 128-group. Plain (mse false): s =
-// fp16(-extreme / 8), the group's largest |w| on code -8 (the AutoRound sign convention, == xenithium-bake head4-calib's
+// fp16(-extreme / 8), the group's largest |w| on code -8 (the AutoRound sign convention, == blueshift-bake head4-calib's
 // RTN); mse: s = fp16(-extreme / 8 x alpha) for the alpha in {1.00, 0.99.., 0.70} with the least squared error over the
 // group (ties: the larger alpha). q = clamp(rint(w / s), -8, 7); an all-zero group gets scale 0 and code 8.
 inline void quantize_w4_row(const uint16_t *row, int64_t k, uint32_t *words, uint16_t *scales, bool mse = false) {

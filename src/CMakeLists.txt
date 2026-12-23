@@ -1,3 +1,4 @@
+# Changed by khr0za.
 # The engine's libraries, in layer order (a layer links only the ones above it):
 #
 #   xenithium_util        JSON, HTTP client helpers, image input (PNG / JPEG / data URLs), card specs host

@@ -1,8 +1,9 @@
 # Server endpoints for operators and the console
 
-Beside the OpenAI-compatible API, `xenithium-server` answers a few endpoints under `/xenithium/v1/` that report what
+Beside the OpenAI-compatible API, `blueshift-server` answers a few endpoints under `/xenithium/v1/` that report what
 it is doing: its state, settings, counters, a live event stream, the last finished requests, the chats whose cache it
-holds, and a drain before a restart. The web console reads them; `curl` and scripts can too. Nothing here changes a response of the OpenAI API.
+holds, and a drain before a restart. The web console reads them; `curl` and scripts can too. Nothing here changes a
+response of the OpenAI API.
 
 Common rules:
 
@@ -37,7 +38,7 @@ What is running: build, model, cards, slots, KV pool, queue, how it was configur
   "slots": 16,
   "kv": {"pool_tokens": 1048576, "used_tokens": 319812, "full_speed_tokens": 836800, "lent_tokens": null},
   "queue": {"running": 9, "waiting": 0, "limit": 64},
-  "settings_file": "/srv/xenithium/flash-next.env",
+  "settings_file": "/srv/blueshift/flash-next.env",
   "preset": "Balanced",
   "exact": false,
   "inexact_settings": ["XEN_KV"],
@@ -69,7 +70,7 @@ Every setting the server read, with where its value came from.
     {"key": "XEN_KV_POOL_TOKENS", "value": "auto", "source": "default", "resolved": null},
     {"key": "XEN_ADMIN_TOKEN", "value": null, "source": "env", "resolved": null}
   ],
-  "settings_file": "/srv/xenithium/flash-next.env",
+  "settings_file": "/srv/blueshift/flash-next.env",
   "preset": "Balanced",
   "plan": {
     "cards": [{"index": 0, "pci": "0000:03:00.0", "usable_gib": 31.85,
@@ -87,7 +88,7 @@ Every setting the server read, with where its value came from.
   does not carry yet.
 - A secret (`XEN_ADMIN_TOKEN`) is listed with `value` and `resolved` `null`; its value is never printed.
 - `plan` is the memory plan the server computed for this start just before the load, the same one
-  `xenithium-server --plan` prints, by card: `usable_gib` is the card's free VRAM read then (free VRAM after the
+  `blueshift-server --plan` prints, by card: `usable_gib` is the card's free VRAM read then (free VRAM after the
   load is `usable_gib` minus the parts), `parts_gib` what the load takes on each card (the plan sizes every card
   alike, for the tightest one). `weights` includes the drafters and adapters; `hot_experts` is 0 for a dense model.
   `host` is the host RAM pinned for the process's life: the cold experts, the embedding, the prefix cache.
@@ -288,3 +289,5 @@ end running requests: whoever drains it stops it (the console's launcher when id
   histogram, `xenithium:prompt_tokens_computed_total` and, when the decode floor is known, the gauge
   `xenithium:decode_floor_seconds` (the stats' `decode_floor_ms` in seconds; absent otherwise). With the KV store on, it
   adds each figure of `store` as `xenithium:kv_store_<name>` (a counter with `_total`).
+
+<!-- Changed by khr0za. -->

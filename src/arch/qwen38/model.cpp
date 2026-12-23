@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/qwen38/model.hpp"
 
 #include <algorithm>
@@ -194,12 +195,12 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
   DensePlan out{.specs = arch.dense_plan(ck, p)};
   auto &plan = out.specs;
   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
-  if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // GDN projections from the directory's int4 GPTQ tensors (xenithium-bake gdn4-calib)
+  if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // GDN projections from the directory's int4 GPTQ tensors (blueshift-bake gdn4-calib)
     for (auto &sp : plan) {
       if ((sp.store != model::DenseSpec::Store::i8 && sp.store != model::DenseSpec::Store::bf16) || !gdn_w4_takes(sp.name, opt.gdn_w4)) continue;
       auto packed = [](const std::string &n) { return n.substr(0, n.size() - 6) + "qweight"; };  // "...weight" -> "...qweight"
       if (!ck.find(packed(sp.name)))
-        throw std::runtime_error("qwen38 model: gdn_w4: " + packed(sp.name) + " missing (make the directory with xenithium-bake gdn4-calib)");
+        throw std::runtime_error("qwen38 model: gdn_w4: " + packed(sp.name) + " missing (make the directory with blueshift-bake gdn4-calib)");
       sp.key = sp.name;
       sp.name = packed(sp.name);
       sp.store = model::DenseSpec::Store::w4;

@@ -1,5 +1,6 @@
-// xenithium-quant: 8-bit formats for the dense weights, measured on the real checkpoint.
-// xenithium-quant MODEL_DIR [--rows N] [--tensors NAME,NAME...]
+// Changed by khr0za.
+// blueshift-quant: 8-bit formats for the dense weights, measured on the real checkpoint.
+// blueshift-quant MODEL_DIR [--rows N] [--tensors NAME,NAME...]
 // (--tensors replaces the default set; names without "lm_head" get the language-model prefix)
 // For a set of dense tensors (each arch module's real matrices), quantises every output row
 // three ways - int8 symmetric (amax), int8 with a per-row clip search, FP8 E4M3 (amax / 448) -
@@ -22,7 +23,7 @@ namespace m = xenithium::model;
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-quant MODEL_DIR [--rows N]\n");
+    std::fprintf(stderr, "usage: blueshift-quant MODEL_DIR [--rows N]\n");
     return 2;
   }
   int max_rows = 4096;

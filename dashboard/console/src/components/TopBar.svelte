@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   import * as f from '../lib/format/format.ts';
   import { totalWatts } from '../lib/logic/cost.ts';
@@ -17,9 +18,9 @@
 </script>
 
 <header>
-  <a class="logo" href={href('serve')} aria-label="Xenithium, go to Serve">
-    <img src="./brand/xenithium-mark-small.svg" width="24" height="24" alt="" />
-    <span class="word">Xenithium</span>
+  <a class="logo" href={href('serve')} aria-label="Blueshift, go to Serve">
+    <img src="./brand/blueshift-mark-small.svg" width="24" height="24" alt="" />
+    <span class="word">Blueshift</span>
   </a>
   <div class="server">
     <span class={['badge', app.badge.level]} role="status" aria-label="Server: {app.badge.text}">

@@ -1,4 +1,5 @@
-// xenithium-probe model --pf-graph-gate N (qwen38): prompt-call graphs (ModelOptions::prefill_graphs) against the
+// Changed by khr0za.
+// blueshift-probe model --pf-graph-gate N (qwen38): prompt-call graphs (ModelOptions::prefill_graphs) against the
 // launches, in one load (the model loaded with prefill_graphs; Model::set_prefill_graphs switches them per run).
 //
 // 1. Bits. A script of N prompt calls per slot on two slots, the slots' calls alternating: sizes under

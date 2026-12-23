@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Gated DeltaNet (linear attention) decode block, one card's heads.
 // Semantics (qwen4_exp `linear_attention` layers, from config.json and the checkpoint), per token, per value head:
 // [q|k|v|z] = bf16(x. Wqkvz^T) q, k: key heads x 128; v, z: value heads x 128

@@ -1,4 +1,5 @@
-# Xenithium with Docker Compose (README.md, "Run with Docker Compose"):
+# Changed by khr0za.
+# Blueshift with Docker Compose (README.md, "Run with Docker Compose"):
 #
 #   mkdir -p .cache build/launch                # once: folders the containers write to
 #   docker compose build                        # the image (first build ~6 min on 32 cores)
@@ -7,7 +8,7 @@
 #   docker compose up -d console                # the web console instead of `server` (it launches the model itself)
 #   docker compose logs -f server               # load progress; "serving on http://..." when ready
 #   docker compose down                         # stop it (releases both cards)
-#   docker compose run --rm tools xenithium-inspect ~/models/flint-int4    # any tool / script in the image
+#   docker compose run --rm tools blueshift-inspect ~/models/flint-int4    # any tool / script in the image
 #
 # scripts/docker.sh takes the same arguments and fills in the host's ids and mounts checkpoint folders outside $HOME.
 #
@@ -16,7 +17,7 @@
 #   scripts/docker.sh adds XEN_MODELS_DIR / XEN_MODEL folders outside it (compose.mounts.yaml in .cache/);
 # - the project's server.env, models/ (your settings files and the presets), .cache/, build/launch/ (the launcher's state)
 #   and config/ (the console's settings) are the host's files;
-# - the host's process table (pid: host): the launcher sees, stops and restarts any xenithium-server, native or in a
+# - the host's process table (pid: host): the launcher sees, stops and restarts any blueshift-server, native or in a
 #   container, and start-server.sh refuses while one runs, as on the host;
 # - the host's network (no port mapping): XEN_HOST / XEN_PORT in server.env apply as they do natively.
 # Not the host's Docker socket: a process holding it can start a privileged container and so is root on the host, and
@@ -27,8 +28,8 @@
 # Variables (set by scripts/docker.sh; plain `docker compose` takes them from the shell or ./.env): XEN_UID, XEN_GID,
 # XEN_RENDER_GID, XEN_VIDEO_GID, XEN_SETTINGS (and XEN_DOCKER_GID for compose.docker-socket.yaml).
 
-x-xenithium: &xenithium
-  image: xenithium:beta
+x-blueshift: &blueshift
+  image: blueshift:beta
   build:
     context: .
     dockerfile: docker/Dockerfile
@@ -62,7 +63,7 @@ x-xenithium: &xenithium
 
 services:
   server:
-    <<: *xenithium
+    <<: *blueshift
     command: ["scripts/start-server.sh"]
     stop_grace_period: 30s
     healthcheck:
@@ -77,7 +78,7 @@ services:
   # The model servers it launches run inside this container: stopping the container kills them at once (Docker ends the
   # container's processes when the console exits), so stop a serving model on the Serve screen first.
   console:
-    <<: *xenithium
+    <<: *blueshift
     profiles: ["console"]
     command: ["scripts/console.sh", "run"]
     # the console stops servers started natively too (Stop on the Serve screen), which needs the host's rules (launch)
@@ -85,7 +86,7 @@ services:
       - apparmor=unconfined
 
   launch:
-    <<: *xenithium
+    <<: *blueshift
     profiles: ["tools"]
     command: ["scripts/launch.sh"]
     # Docker's AppArmor profile only lets a container signal processes of other containers; the launcher also stops
@@ -96,7 +97,7 @@ services:
     tty: true
 
   tools:
-    <<: *xenithium
+    <<: *blueshift
     profiles: ["tools"]
     entrypoint: ["/opt/xenithium/docker/entrypoint.sh", "bash", "-c", 'PATH=/opt/xenithium/build:$$PATH exec "$$@"', "tools"]
     command: ["bash"]

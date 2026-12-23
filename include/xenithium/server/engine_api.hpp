@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the bodies of the console's endpoints (/xenithium/v1/*; docs/engine-endpoints.md), built from plain values
 // on the server's loop thread: status, config, stats, sessions, the events stream's tick and state events, drain. JSON with a
 // `schema` field, snake_case keys with their unit in the name, Unix milliseconds for times, null for what is not known.

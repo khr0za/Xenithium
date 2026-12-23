@@ -8,7 +8,7 @@ set -u
 export LD_LIBRARY_PATH="$bin:${LD_LIBRARY_PATH:-}"
 export ZE_AFFINITY_MASK=1
 model_dir=/srv/storage14/coordinator-data/models/inkling-2-mini
-q=("$bin/xenithium-inkling2-quality" --model "$model_dir/Inkling-2-Mini-NVFP4-q8.basalt"
+q=("$bin/blueshift-inkling2-quality" --model "$model_dir/Inkling-2-Mini-NVFP4-q8.basalt"
    --kld-base "$model_dir/inkling2-bf16-20.kld" --card 0)
 out=$(mktemp -d "${TMPDIR:-/tmp}/inkling2-card-b.XXXXXX")
 echo "Verification logs: $out"

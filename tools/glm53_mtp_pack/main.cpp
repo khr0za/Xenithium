@@ -1,4 +1,4 @@
-// xenithium-glm53-mtp-pack --gguf DIR --out OUT [--format iq4|iq3|iq2] [--threads 8] [--experts N]
+// blueshift-glm53-mtp-pack --gguf DIR --out OUT [--format iq4|iq3|iq2] [--threads 8] [--experts N]
 // The MTP sidecar of GLM-5.3-Flash (arch/glm53/mtp_drafter.hpp) from the GGUF files (UD-IQ2_XXS or UD-IQ4_XS): block 45
 // only, the trunk is not read.
 //   OUT/mtp-00.safetensors       every non-expert tensor of block 45 under its GGUF name (matrices BF16, vectors F32)
@@ -159,7 +159,7 @@ int run(int argc, char **argv) {
     else if (a == "--experts") limit = std::stoi(val());
     else throw std::runtime_error("unknown option " + a);
   }
-  if (src.empty() || out.empty()) throw std::runtime_error("usage: xenithium-glm53-mtp-pack --gguf DIR --out OUT [--format iq4|iq3|iq2] [--threads 8] [--experts N]");
+  if (src.empty() || out.empty()) throw std::runtime_error("usage: blueshift-glm53-mtp-pack --gguf DIR --out OUT [--format iq4|iq3|iq2] [--threads 8] [--experts N]");
   const g53::MtpFormat *fmt = nullptr;
   for (const g53::MtpFormat &f : g53::kMtpFormats)
     if (format == f.name) fmt = &f;
@@ -279,7 +279,7 @@ int main(int argc, char **argv) {
   try {
     return run(argc, argv);
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "xenithium-glm53-mtp-pack: %s\n", e.what());
+    std::fprintf(stderr, "blueshift-glm53-mtp-pack: %s\n", e.what());
     return 1;
   }
 }

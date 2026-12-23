@@ -1,4 +1,5 @@
-// xenithium-probe tune: the launch-shape sweep of one card, run without a checkpoint.
+// Changed by khr0za.
+// blueshift-probe tune: the launch-shape sweep of one card, run without a checkpoint.
 //
 // For every core-count-dependent launch choice that a synthetic call can drive (full-entropy weights, the served
 // shapes of a named set of models), the candidate launch forms are timed in one interleaved run per shape (rounds of
@@ -11,7 +12,7 @@
 // selected without a rebuild: through the launch profile installed on the device (the W4 decode body, the HC up-mix
 // body) or the kernel's explicit choice parameter (pf_dense_tiles' tiles, gdn_rows_ab's block, the W4 k split).
 //
-// usage: xenithium-probe tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next] [--fields LIST]
+// usage: blueshift-probe tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next] [--fields LIST]
 //   --budget-s  wall-time budget of the whole sweep, seconds (default 600); every shape gets an equal share
 //   --rounds    interleaved rounds per shape (default 5): a candidate's range over them is the noise
 //   --shapes    the models whose shapes are swept: 27b (the dense 27B at one and two cards), flash-next (Flash-Next at

@@ -1,5 +1,5 @@
-// xenithium-probe muse-logits: the logits of teacher-forced chunks as fp32, for scripts/muse_kld.py score (docs/muse-glimmer-kld.md).
-// xenithium-probe muse-logits --model DIR --tokens SET.tok --out FILE.f32 [--dense-bytes 1|2] [--kv-bytes 1|2] [--rows 0|1..16]
+// blueshift-probe muse-logits: the logits of teacher-forced chunks as fp32, for scripts/muse_kld.py score (docs/muse-glimmer-kld.md).
+// blueshift-probe muse-logits --model DIR --tokens SET.tok --out FILE.f32 [--dense-bytes 1|2] [--kv-bytes 1|2] [--rows 0|1..16]
 //                             [--drafter DIR] [--pf-chunk N] [--pf-wire fp32|bf16] [--graphs 0|1] [--tp 1|2]
 // SET.tok: int32 chunks, then per chunk int32 length + ids. Each chunk starts from an empty cache. Out: positions length / 2 ..
 // length - 2 of every chunk, [rows][vocab], after the logit cap, no header. --rows 0 (default) = the prefill path, N = decode

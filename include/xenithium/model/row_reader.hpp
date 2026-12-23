@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · random rows of a table that stays on disk (pread in place, a worker pool).
 // Model-agnostic: a table is a list of segments (file, absolute offset of its first row, rows),
 // concatenated in order, every row `row_bytes` long. A gather of n row ids reads each row with

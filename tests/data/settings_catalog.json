@@ -1,7 +1,7 @@
 {"settings": [
 {"key":"XEN_MODEL","flag":"--model","group":"model_network","kind":"path","default":"$HOME/models/qwen38-w4a16","bounds":{},"delivery":"flag","needs":[],"output":"same","moves_memory":true,"stub_reads":true,"hidden":false,"file":"model","path":"checkpoint"},
 {"key":"XEN_MODELS_DIR","flag":"","group":"model_network","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"front_end","needs":[],"output":"same","stub_reads":true,"hidden":false,"file":"model","path":"directory"},
-{"key":"XEN_SERVED_NAME","flag":"--served-model-name","group":"model_network","kind":"text","default":"xenithium","bounds":{},"delivery":"flag","needs":[],"output":"same","stub_reads":true,"hidden":false,"file":"model"},
+{"key":"XEN_SERVED_NAME","flag":"--served-model-name","group":"model_network","kind":"text","default":"blueshift","bounds":{},"delivery":"flag","needs":[],"output":"same","stub_reads":true,"hidden":false,"file":"model"},
 {"key":"XEN_CHAT_TEMPLATE","flag":"--chat-template","group":"model_network","kind":"text","default":"auto","bounds":{"empty_ok":true,"choices":["auto","builtin","jinja"]},"delivery":"flag","needs":[],"output":"same","stub_reads":true,"hidden":false,"file":"model"},
 {"key":"XEN_HOST","flag":"--host","group":"model_network","kind":"text","default":"0.0.0.0","bounds":{"choices":["0.0.0.0","127.0.0.1"]},"delivery":"flag","needs":[],"output":"same","stub_reads":true,"hidden":false,"file":"model"},
 {"key":"XEN_PORT","flag":"--port","group":"model_network","kind":"integer","default":"8000","bounds":{"lo":1,"hi":65535},"delivery":"flag","needs":[],"output":"same","stub_reads":true,"hidden":false,"file":"model"},

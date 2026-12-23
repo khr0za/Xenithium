@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 MTP drafter, host side: its dense plan and its routed experts.
 //
 // The drafter's weights live in their own checkpoint directory (runtime/mtp-int4-g32: one MTP
@@ -39,7 +40,7 @@ struct W4Rows {
 W4Rows mtp_unpack_g32(const uint8_t *packed, const uint16_t *scale_bf16, int n, int k);
 // Re-quantise to groups of 128 (the target's expert format: symmetric int4): per group the scale
 // with the least squared error among bf16(amax / 7 x {1, 0.98 .. 0.80}), codes clamped to [-8, 7].
-// xenithium-mtp-ref uses this same function, so the drafter on the cards and its reference run the
+// blueshift-mtp-ref uses this same function, so the drafter on the cards and its reference run the
 // same codes.
 W4Rows mtp_requant_g128(const W4Rows &a);
 // The full blob (ExpertLayout: GPTQ tiles, fp16 scales) of one expert from its g128 matrices

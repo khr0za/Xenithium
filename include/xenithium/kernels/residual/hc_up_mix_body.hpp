@@ -1,5 +1,6 @@
+// Changed by khr0za.
 // Xenithium · which body the fused HC up-mix (hc_up_mix) runs: one column tile a work-group, or two (up_mix_pair), as
-// a pure function of the launch profile and the call. hc_up_mix launches by it, and the sweep tool (xenithium-probe
+// a pure function of the launch profile and the call. hc_up_mix launches by it, and the sweep tool (blueshift-probe
 // tune) and the host tests read the same rule. Host-only (no SYCL).
 #pragma once
 

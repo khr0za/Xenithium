@@ -1,3 +1,4 @@
+// Changed by khr0za.
 /** fetch for both clients: one origin, JSON, and errors in the interface's voice. */
 
 export class ApiError extends Error {
@@ -56,7 +57,7 @@ export async function send(path: string, init: RequestInit = {}): Promise<Respon
     throw new ApiError(
       0,
       'unreachable',
-      'The console did not answer. Check that xenithium-launch is running.',
+      'The console did not answer. Check that blueshift-launch is running.',
     );
   }
   if (!res.ok) throw await toError(res);

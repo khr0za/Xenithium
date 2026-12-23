@@ -1,6 +1,7 @@
-// xenithium-bake head-calib: the int2 draft head calibrated on the drafter's hidden states
+// Changed by khr0za.
+// blueshift-bake head-calib: the int2 draft head calibrated on the drafter's hidden states
 // (host only; the inputs from head-capture).
-// xenithium-bake head-calib --src BF16_DIR --capture FILE --mtp DRAFTER_DIR --out NEW_DIR
+// blueshift-bake head-calib --src BF16_DIR --capture FILE --mtp DRAFTER_DIR --out NEW_DIR
 // [--eval-rows 2048] [--damp 0.01] [--threads N] [--write gptq|act|rtn|none]
 // GPTQ on the int2 format (codes q in 0..3, value (q - 1.5) x an fp32 scale per (row, 128-group)): one
 // Hessian H = X^T X / n of the head's inputs (every vocabulary row sees the same inputs), damped, its
@@ -10,7 +11,7 @@
 // columns along U's row (inside the group at once, past it per group).
 // Reported on the held-out rows (the capture's eval rows): top-1 agreement of each head with the BF16
 // head (lm_head.weight of the source) and the relative logit error, for: int8 per row (the target's head
-// format: the int8-head drafter), RTN int2 (`xenithium-bake mtp`'s), GPTQ int2.
+// format: the int8-head drafter), RTN int2 (`blueshift-bake mtp`'s), GPTQ int2.
 // NEW_DIR = DRAFTER_DIR with draft-head.safetensors replaced (the rest hard-linked).
 #include <algorithm>
 #include <atomic>
@@ -346,7 +347,7 @@ int cmd_head_calib(const Args &a) {
         Wq[static_cast<size_t>(v) * H + c] = (codes[static_cast<size_t>(v) * H + c] - 1.5f) * scale[static_cast<size_t>(c / 128) * V + v];
     });
   };
-  // RTN int2 (xenithium-bake mtp's)
+  // RTN int2 (blueshift-bake mtp's)
   pfor((V + 1023) / 1024, threads, [&](int b) { k::quantize_i2_groups(wb.data(), V, H, codes.data(), scale.data(), b * 1024, std::min(V, (b + 1) * 1024)); });
   deq();
   report("int2 RTN (round 64)", Wq);
@@ -430,10 +431,10 @@ int cmd_head_calib(const Args &a) {
 
 
 // ============================================================================================================
-// xenithium-bake head4-calib: the dense 27B's lm_head as int4 g128 symmetric (the trunk's
+// blueshift-bake head4-calib: the dense 27B's lm_head as int4 g128 symmetric (the trunk's
 // W4 format: code q - 8 in [-8, 7] times a signed fp16 scale per (vocabulary row, 128-k group)), GPTQ on the head's
 // generation-time inputs.
-// xenithium-bake head4-calib --capture FILE --src BF16_DIR --base SERVED_DIR --out NEW_DIR
+// blueshift-bake head4-calib --capture FILE --src BF16_DIR --base SERVED_DIR --out NEW_DIR
 // [--eval-rows 1024] [--damp 0.01] [--threads N] [--write gptq|act|rtn|mse|none]
 // FILE = an XHI1 capture of the final-normed hidden states (`probe model35 --head-x-out`): training rows (the
 // Hessian) then held-out rows (the report). The BF16 head is `lm_head.weight` of --src (checked byte-equal to
@@ -796,11 +797,11 @@ int cmd_head4_calib(const Args &a) {
 }
 
 // ============================================================================================================
-// xenithium-bake gdn4-calib: qwen38's Gated DeltaNet projections (in_proj_qkv, in_proj_z, out_proj of
+// blueshift-bake gdn4-calib: qwen38's Gated DeltaNet projections (in_proj_qkv, in_proj_z, out_proj of
 // every linear-attention layer) as int4 g128 symmetric (the W4 kernels' format: code q - 8 in [-8, 7] times a signed fp16
 // scale per (output row, 128-k group)), GPTQ on the layers' decode-time inputs.
-// xenithium-bake gdn4-calib --capture FILE --src DIR --out NEW_DIR [--damp 0.01] [--threads N] [--clip 0|1]
-// FILE = an XGC1 capture (`xenithium-probe model --rows 4 --gdn-cap FILE`): per linear layer, rows of its input x [hidden]
+// blueshift-bake gdn4-calib --capture FILE --src DIR --out NEW_DIR [--damp 0.01] [--threads N] [--clip 0|1]
+// FILE = an XGC1 capture (`blueshift-probe model --rows 4 --gdn-cap FILE`): per linear layer, rows of its input x [hidden]
 // (in_proj_qkv | z read it) and of out_proj's input [value width]. Per layer and input one Hessian H = X^T X (damped by
 // --damp x its mean diagonal), the upper Cholesky factor U of H^-1, then per output row the columns in order: a group's
 // scale at the group's start on the error-updated weights (-extreme / 8: the RTN convention; --clip 1: head4-calib's

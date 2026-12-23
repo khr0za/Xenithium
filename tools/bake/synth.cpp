@@ -1,5 +1,6 @@
-// xenithium-bake synth: AutoRound on a real layer's bf16 experts with synthetic inputs.
-// xenithium-bake synth --src BF16_DIR [--layer 0] [--experts 16] [--topk 4] [--samples 24]
+// Changed by khr0za.
+// blueshift-bake synth: AutoRound on a real layer's bf16 experts with synthetic inputs.
+// blueshift-bake synth --src BF16_DIR [--layer 0] [--experts 16] [--topk 4] [--samples 24]
 // [--seqlen 512] [--eval 8] [--iters 200] [--gpus N] [--no-aq 1] [--seed 7]
 // x ~ N(0, 1) with log-normal per-channel scales (outlier channels, as after an RMS norm), random
 // top-k routing with softmax weights, target T = the bf16 experts' exact routed sum on the

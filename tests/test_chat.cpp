@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for qwen38's chat format against the golden
 // (tests/data/chat_golden.json; Qwen4: chat_golden_qwen4.json, its reference encoder's text and token ids):
 // render: every case byte-equal to the golden's prompt, or rejected (with the golden's exact

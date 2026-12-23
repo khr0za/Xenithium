@@ -1,4 +1,5 @@
-// xenithium-bench: an HTTP/1.1 response and a server-sent-event stream, decoded as the bytes arrive.
+// Changed by khr0za.
+// blueshift-bench: an HTTP/1.1 response and a server-sent-event stream, decoded as the bytes arrive.
 // Both are plain state machines over the bytes fed so far (no sockets), so a request can time-stamp each event when
 // its bytes came in, and the tests feed them split at every byte.
 #pragma once

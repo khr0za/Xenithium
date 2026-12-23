@@ -1,13 +1,14 @@
-// xenithium-bake rtn / check-layout: the experts' RTN bake (the baseline) and a layout check.
-// xenithium-bake rtn --src BF16_OR_FP8_DIR --out DIR [--layers A-B] [--threads 32]
+// Changed by khr0za.
+// blueshift-bake rtn / check-layout: the experts' RTN bake (the baseline) and a layout check.
+// blueshift-bake rtn --src BF16_OR_FP8_DIR --out DIR [--layers A-B] [--threads 32]
 // Routed experts of every layer -> int4 g128 RTN (AutoRound's format at iters 0), written as
 // DIR/experts-LNN.safetensors in the qwen38-w4a16 names and layout (the export).
-// xenithium-bake rtn --bits 8 --src BF16_DIR --out DIR [--layers A-B] [--threads 32]
+// blueshift-bake rtn --bits 8 --src BF16_DIR --out DIR [--layers A-B] [--threads 32]
 // Routed experts of every layer -> signed int8 with one fp32 scale per output row (format w8r1,
 // kernels/moe/i8_experts.hpp): DIR/experts-LNN.safetensors holds, per expert and projection, weight I8 [out][in] and
 // weight_scale F32 [out]. The shape comes from the source's config.json. Without --layers the MTP layer's experts
 // follow (DIR/experts-mtp.safetensors) when the source ships that layer.
-// xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR [--layer 0] [--experts 8]
+// blueshift-bake check-layout --src BF16_DIR --ref W4A16_DIR [--layer 0] [--experts 8]
 // Dequantised weights vs BF16 per expert: ours (RTN from BF16, through the export) and the
 // reference checkpoint's. Both must be a few % off BF16; a layout error reads ~100 %.
 #include <algorithm>

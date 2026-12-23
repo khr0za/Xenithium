@@ -1,3 +1,4 @@
+// Changed by khr0za.
 /**
  * Every response the console reads, typed.
  * Engine shapes: docs/engine-endpoints.md.
@@ -200,7 +201,7 @@ export interface ChatChunk {
   id: string;
   choices: {
     index: number;
-    /** xenithium-server streams the thinking as `reasoning`; `reasoning_content` is the older name some servers use */
+    /** blueshift-server streams the thinking as `reasoning`; `reasoning_content` is the older name some servers use */
     delta: {
       role?: string;
       content?: string | null;

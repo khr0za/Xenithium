@@ -1,4 +1,5 @@
-// Gate for xenithium-bench (tools/bench): the stream decoders fed at every split, the statistics, parameters, the
+// Changed by khr0za.
+// Gate for blueshift-bench (tools/bench): the stream decoders fed at every split, the statistics, parameters, the
 // embedded corpus (its hash is pinned: a changed corpus changes every prompt), the server-counter reader, the endpoint
 // parser, the scenario registry and suites, the run file round trip and the comparison, and the tool end to end
 // against a local OpenAI-style server (capability probing, a streamed request, a small run).
@@ -502,14 +503,14 @@ void test_report() {
               page.find("<dt>PCI</dt><dd>0000:01:00.0, 0000:02:00.0</dd>") != std::string::npos && b::render_html(run).find("<li>TP ") == std::string::npos,
           "html report: the cards in the hardware row and the TP width in the parallel row (not as top chips; none when not known), the PCI addresses in the recorded section");
     b::Run launched = on;  // a server started by hand: its command line in the notes (env words and flags)
-    launched.info.notes.push_back({"server_cmd", "XEN_TRAINED_QSA_DELTA_DIR=/m/qsa-sidecar build/xenithium-server --model /m/ckpt-w4 --kv int8-v4 --drafter 1 "
+    launched.info.notes.push_back({"server_cmd", "XEN_TRAINED_QSA_DELTA_DIR=/m/qsa-sidecar build/blueshift-server --model /m/ckpt-w4 --kv int8-v4 --drafter 1 "
                                                  "--drafter-model /m/dflash2 --drafter-tree 7 --prefix-cache 1 --prefix-cache-gib 8 --wire bf16"});
     const std::string facts = b::render_html(launched);
     CHECK(facts.find("<dt>KV cache</dt><dd><ul class=\"chips\"><li>int8-v4 KV</li>") != std::string::npos && facts.find("<li>trained QSA qsa-sidecar</li>") != std::string::npos &&
               facts.find("<li>prefix cache on \xC2\xB7 8 GiB host</li>") != std::string::npos && facts.find("<li>drafter dflash2</li><li>tree 7</li>") != std::string::npos &&
               facts.find("<li>TP 2 \xC2\xB7 wire bf16</li>") != std::string::npos && facts.find("<li>16 slots</li>") != std::string::npos &&
               facts.find("<dt>model</dt><dd><ul class=\"chips\"><li>ckpt-w4</li>") != std::string::npos &&
-              facts.find("<pre class=\"cmd\">source scripts/oneapi-env.sh\nXEN_TRAINED_QSA_DELTA_DIR=/m/qsa-sidecar build/xenithium-server") != std::string::npos,
+              facts.find("<pre class=\"cmd\">source scripts/oneapi-env.sh\nXEN_TRAINED_QSA_DELTA_DIR=/m/qsa-sidecar build/blueshift-server") != std::string::npos,
           "html report: the facts rows read the notes (XEN_SLOTS) and a hand-started server's command line (env words, flags), the command to copy below");
     CHECK(b::hide_command_secrets("XEN_API_KEY=abc  build/x --api-key k1 --x-token=k2 --name hf_abcdefghijklmnopqrstuvwxyz\n  --proxy http://u:pw@h:1 --model /m") ==
               "XEN_API_KEY=(hidden)  build/x --api-key (hidden) --x-token=(hidden) --name (hidden)\n  --proxy http://u:(hidden)@h:1 --model /m" &&
@@ -518,10 +519,10 @@ void test_report() {
               b::hide_note("purpose", "report-e2e") == "report-e2e" && b::hide_command_secrets("") == "",
           "run file: a command line's secrets hidden by the server's rules (NAME=V, --flag=V, --flag V, token-looking words, URL passwords), its spacing kept");
     b::Run keyed = on;  // a hand-written server_cmd note with keys in it (a run from before the bench hid them)
-    keyed.info.notes.push_back({"server_cmd", "XEN_API_KEY=abc123 build/xenithium-server --model /m/ckpt --api-key sekrit --served-model-name hf_abcdefghijklmnopqrstuvwxyz"});
+    keyed.info.notes.push_back({"server_cmd", "XEN_API_KEY=abc123 build/blueshift-server --model /m/ckpt --api-key sekrit --served-model-name hf_abcdefghijklmnopqrstuvwxyz"});
     const std::string keyed_page = b::render_html(keyed);
     CHECK(keyed_page.find("abc123") == std::string::npos && keyed_page.find("sekrit") == std::string::npos && keyed_page.find("hf_abcdefghij") == std::string::npos &&
-              keyed_page.find("XEN_API_KEY=(hidden) build/xenithium-server --model /m/ckpt --api-key (hidden)") != std::string::npos &&
+              keyed_page.find("XEN_API_KEY=(hidden) build/blueshift-server --model /m/ckpt --api-key (hidden)") != std::string::npos &&
               keyed_page.find("Where it shows <code>(hidden)</code>, it held a key, token or password") != std::string::npos,
           "html report: a server_cmd note's keys are hidden in the server step and the recorded section, with the put-your-own hint");
     const std::string bare = b::render_html(run);
@@ -529,9 +530,9 @@ void test_report() {
               bare.find("<section id=\"setup\"><h2><span class=\"ttl\">Everything the run recorded</span></h2><dl class=\"setup\">") != std::string::npos &&
               bare.find("<dt>context</dt>") == std::string::npos && bare.find(">Setup<") == std::string::npos &&
               bare.find("<b>This run did not record how its server was started</b>") != std::string::npos &&
-              bare.find("git clone https://github.com/Niluthon/xenithium\ncd xenithium</pre>") != std::string::npos &&
+              bare.find("git clone https://github.com/khr0za/Xenithium\ncd Xenithium</pre>") != std::string::npos &&
               bare.find("did not record its revision: you get the newest code") != std::string::npos &&
-              bare.find("<pre class=\"cmd\">build/xenithium-bench run \\\n  --url http://e/v1 \\\n  --suite quick \\\n  --seed 7") != std::string::npos &&
+              bare.find("<pre class=\"cmd\">build/blueshift-bench run \\\n  --url http://e/v1 \\\n  --suite quick \\\n  --seed 7") != std::string::npos &&
               bare.find("--mode") == std::string::npos && bare.find("--corpus generic</pre>") != std::string::npos &&
               bare.find("from before the one method (mode") == std::string::npos &&
               bare.find("git checkout") == std::string::npos,
@@ -571,14 +572,14 @@ void test_report() {
           "run file: the server's build, oneAPI, drafter and launch, the benchmark's command and the driver survive the round trip");
     const std::string rerun = b::render_html(reported);
     CHECK(rerun.find("<details class=\"launch rerun\"><summary>Run this yourself: step by step, from a fresh machine</summary>") != std::string::npos &&
-              rerun.find("git clone https://github.com/Niluthon/xenithium\ncd xenithium\ngit checkout abc1234</pre>") != std::string::npos &&
+              rerun.find("git clone https://github.com/khr0za/Xenithium\ncd Xenithium\ngit checkout abc1234</pre>") != std::string::npos &&
               rerun.find("scripts/install-deps.sh\nsource scripts/oneapi-env.sh\nsycl-ls</pre>") != std::string::npos &&
-              rerun.find("scripts/build-host.sh xenithium-server xenithium-bench</pre>") != std::string::npos &&
+              rerun.find("scripts/build-host.sh blueshift-server blueshift-bench</pre>") != std::string::npos &&
               rerun.find("changes that were never committed") != std::string::npos && rerun.find("the same cards: <b>2x Intel Arc Pro B65 Graphics, 32 GB</b> (TP 2)") != std::string::npos &&
               rerun.find("<li>the model: <code>ckpt-w4</code> (this run: <code>/m/ckpt-w4</code>)</li>") != std::string::npos &&
-              rerun.find("<pre class=\"cmd\">ls -d /m/ckpt-w4</pre>") != std::string::npos && rerun.find("build/xenithium-bench compare THIS_RUN YOUR_RUN") != std::string::npos &&
-              rerun.find("XEN_QSA_GATHER=1 \\\nbuild/xenithium-server \\\n  --model /m/ckpt-w4 \\\n  --kv int8-v4 \\\n  --chat-template 'a b'") != std::string::npos &&
-              rerun.find("build/xenithium-bench run \\\n  --url http://x:8000/v1 \\\n  --suite quick</pre>") != std::string::npos &&
+              rerun.find("<pre class=\"cmd\">ls -d /m/ckpt-w4</pre>") != std::string::npos && rerun.find("build/blueshift-bench compare THIS_RUN YOUR_RUN") != std::string::npos &&
+              rerun.find("XEN_QSA_GATHER=1 \\\nbuild/blueshift-server \\\n  --model /m/ckpt-w4 \\\n  --kv int8-v4 \\\n  --chat-template 'a b'") != std::string::npos &&
+              rerun.find("build/blueshift-bench run \\\n  --url http://x:8000/v1 \\\n  --suite quick</pre>") != std::string::npos &&
               rerun.find("<li>xenithium abc1234-dirty</li>") != std::string::npos && rerun.find("<li>driver 1.17.39395+16</li>") != std::string::npos &&
               rerun.find("<li>int8-v4 KV</li>") != std::string::npos && rerun.find("<li>bench ran on h</li>") != std::string::npos &&
               rerun.find("<li>API: ignore_eos") != std::string::npos && rerun.find("<li>oneAPI 2025.3.0</li>") != std::string::npos &&

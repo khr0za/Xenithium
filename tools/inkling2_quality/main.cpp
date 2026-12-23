@@ -1,4 +1,4 @@
-// xenithium-inkling2-quality: the Inkling 2 Mini quality gate and speed check on one card.
+// blueshift-inkling2-quality: the Inkling 2 Mini quality gate and speed check on one card.
 //
 //   --model PACK.basalt --kld-base FILE.kld [--chunks N] [--verify-width T] [--parity] [--rows-log FILE]
 //       Full-vocabulary KLD against llama.cpp's BF16 base, by Basalt's rule: per chunk reset the model, prefill positions
@@ -14,7 +14,7 @@
 //       pp2048, pp16384 (prefill) and tg128 (greedy decode after a 2,048-token prompt) in tokens per second. The prompt
 //       tokens are the base file's chunks in order, repeated. With --energy-file (a microjoule counter): mean watts.
 //   --model PACK.basalt --make-model-dir DIR
-//       Writes the folder that xenithium-server takes with --model DIR.
+//       Writes the folder that blueshift-server takes with --model DIR.
 // Common: --backend gpu|host (default gpu), --card N, --context N, --max-rows N, --threads N (host backend).
 #include <algorithm>
 #include <array>
@@ -59,7 +59,7 @@ struct Args {
 
 [[noreturn]] void usage(const char *why) {
   std::fprintf(stderr,
-               "xenithium-inkling2-quality: %s\n"
+               "blueshift-inkling2-quality: %s\n"
                "  --model PACK.basalt --kld-base FILE.kld [--chunks N] [--max-kld X] [--verify-width 1..8] [--parity] [--rows-log FILE]\n"
                "  --model PACK.basalt --kld-base FILE.kld --compare-host N\n"
                "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE] [--profile (GPU ms of each stage and kernel; pp2048 only)]\n"
@@ -637,7 +637,7 @@ int main(int argc, char **argv) {
     const Args a = parse(argc, argv);
     if (!a.make_model_dir.empty()) {
       xenithium::arch::inkling2::write_model_dir(a.model, a.make_model_dir);
-      std::printf("%s: written. Serve it with xenithium-server --model %s\n", a.make_model_dir.c_str(), a.make_model_dir.c_str());
+      std::printf("%s: written. Serve it with blueshift-server --model %s\n", a.make_model_dir.c_str(), a.make_model_dir.c_str());
       return 0;
     }
     const KldFile kld = KldFile::open(a.kld_base);
@@ -650,7 +650,7 @@ int main(int argc, char **argv) {
     if (a.bench) return run_bench(a, *m, kld);
     return run_kld(a, *m, kld);
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "xenithium-inkling2-quality: %s\n", e.what());
+    std::fprintf(stderr, "blueshift-inkling2-quality: %s\n", e.what());
     return 1;
   }
 }

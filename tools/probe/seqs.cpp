@@ -1,4 +1,5 @@
-// xenithium-probe seqs: several sequences in one decode step, one load for every run.
+// Changed by khr0za.
+// blueshift-probe seqs: several sequences in one decode step, one load for every run.
 // [--hot-rank F] [--reserve G] [--graphs 0|1] [--kv-bytes 1|2] [--pf-chunk N] [--pf-graphs 0|1 (prompt-call graphs)]
 // Slot s gets its own prompt: P + 37 s tokens of the token file's text (all chunks joined, cycled)
 // from offset 1000 s, so the slots sit at different positions and hold different text. Every phase

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The core's interface to everything above it (server/, tools).
 //
 // Threading contract: the engine owns its step loop on its own thread. Callers only

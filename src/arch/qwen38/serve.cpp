@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Qwen3.8 Flash-Next's serving backend: TP2 + EP2 (its experts spread over both cards), TP4, or TP1 on one
 // card (every expert whole); the hot-expert placement, the MTP drafter checkpoint (--mtp, TP2), step graphs recorded
 // ahead for every QSA bound bucket.
@@ -71,7 +72,7 @@ std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
 bool prefill_moe_a8_of(const serve::Options &o, const Config &c) {
   const bool w8a8 = o.w8_expert_act == "int8";
   if (w8a8 && !c.int8_experts())
-    throw serve::OptionError(backend_rule(BackendRule::experts), "--w8-expert-act int8 needs int8 experts (xenithium-bake rtn --bits 8); this checkpoint has none");
+    throw serve::OptionError(backend_rule(BackendRule::experts), "--w8-expert-act int8 needs int8 experts (blueshift-bake rtn --bits 8); this checkpoint has none");
   if (!c.int8_experts()) return prefill_moe_of(o, c) == "w4a8";
   if (o.prefill_moe == "w4a8")
     throw serve::OptionError(backend_rule(BackendRule::experts),

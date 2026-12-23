@@ -14,7 +14,7 @@
 // These rules (e | h order, the normed hiddens in and out, the zero embedding at position 0) are those of vLLM's
 // glm4_moe_mtp.py (Glm4MoeMultiTokenPredictorLayer.forward, read 2026-12-09). Not compared with a reference run yet.
 //
-// The sidecar (tools/glm53_mtp_pack: xenithium-glm53-mtp-pack), a folder beside the trunk's model folder:
+// The sidecar (tools/glm53_mtp_pack: blueshift-glm53-mtp-pack), a folder beside the trunk's model folder:
 //   mtp-00.safetensors        every non-expert tensor of block 45 under its GGUF name (matrices BF16, vectors F32)
 //   native/mtp-experts.xiq    the routed experts as XIQ super-blocks: [gate][up][down], each expert-major as in a GGUF
 //   native/XIQ.json           the expert manifest (spec 5.2, one layer: first_layer 45), read by common::IqExpertStore
@@ -230,7 +230,7 @@ inline void mtp_seg_map(const std::vector<MtpSeg> &segs, int seg_rows, bool draf
 class GlmMtpDrafter {
  public:
   // trunk: the trunk's dense store (token_embd.weight on the host). head: the trunk's head. cfg: the trunk's config.
-  // sidecar_dir: the folder xenithium-glm53-mtp-pack wrote. Throws std::runtime_error on a sidecar that does not fit.
+  // sidecar_dir: the folder blueshift-glm53-mtp-pack wrote. Throws std::runtime_error on a sidecar that does not fit.
   GlmMtpDrafter(Fabric &fab, const load::DenseStore &trunk, Head &head, const Config &cfg, const std::string &sidecar_dir,
                 const MtpDrafterOptions &opt = {});
   GlmMtpDrafter(const GlmMtpDrafter &) = delete;

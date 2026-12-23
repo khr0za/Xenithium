@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen35 step ends on the cards: embedding in, final norm + lm_head + greedy out.
 //
 // Per card (TP over the vocabulary, everything else replicated):

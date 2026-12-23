@@ -1,4 +1,4 @@
-// Xenithium · signed int8 routed experts with one scale per output row (format "w8r1"; xenithium-bake rtn --bits 8):
+// Xenithium · signed int8 routed experts with one scale per output row (format "w8r1"; blueshift-bake rtn --bits 8):
 // the quantiser, the per-card blob under expert TP, its packer, the dequantisation, and the kernels' host references
 // with their rounding points (moe_i8.hpp). Host-only (no SYCL): the bake, the loader, the tests and the device kernels
 // share these definitions.

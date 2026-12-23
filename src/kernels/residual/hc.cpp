@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/kernels/residual/hc.hpp"
 
 #include <algorithm>
