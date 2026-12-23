@@ -109,6 +109,8 @@ health start
 python3 -I $A/results/task789-deepseek-v6p24/wave8/parts/sampler.py $R/out/power_1hz.csv & PWR=$!
 python3 -I $R/vram.py --cool 80 || finish 12
 python3 -I $R/vram.py --guard $$ ${DIMM_LIMIT:-80} $R/out/dimm.csv $HOT & GUARD=$!  # 80 C: a clean stop; the board's limit is 84 C
+# Files that another program pushed out of RAM: at most 60 s here, the load reads the rest. No time is lost when all are in RAM.
+[ -f $R/prefetch.py ] && { timeout -k 5 75 python3 -I $R/prefetch.py 60 78 $(bash $R/files.sh) & CL=$!; wait $CL; CL=""; }
 $OLD/xenithium-bake.v6p20-clean gguf-pack-ds41 --gguf $M/DeepSeek-V4.1-Flash-1214-GGUF-UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf --out $PACK > $R/logs/pack.log 2>&1 || { say PACK_FAIL; finish 1; }
 E=$M/DeepSeek-V4.1-Flash-1214-engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file; ln -sf $E $PACK/; mkdir -p $PACK/dspark_pinned
 ln -sf $M/DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf $PACK/dspark_pinned/
