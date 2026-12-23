@@ -19,6 +19,8 @@
 
 namespace xenithium::arch::nemochonk {
 
+class ImageStore;  // vision.hpp
+
 inline constexpr int kMaxCards = 4;  // two or four cards
 
 enum class DraftHead { shared, int8, int4 };
@@ -39,6 +41,7 @@ struct ModelOptions {
   int mtp_depth = 3;         // speculative draft depth (1..3)
   int64_t hot_experts = 0;   // total routed experts in VRAM across all MoE layers (0 = auto: fit as many as possible)
   double reserve_gib = 0.75; // per-card VRAM headroom kept free when auto-sizing hot experts
+  size_t later_bytes = 0;    // per card, for what the caller loads after the model (the image encoder)
   double snap_gib = 0.0;     // host RAM budget for prefix-cache recurrent-state snapshots (0 = off)
 };
 
@@ -89,6 +92,9 @@ class Model {
   };
 
   void begin_sequence(int slot);
+  // Prompts may name images after this: their ids map to rows of the store.
+  void set_images(ImageStore *images) { images_ = images; }
+  ImageStore *images() const { return images_; }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next_tok = -1);
   int32_t prefill_pick();
   void prefill_logits(std::vector<float> &row);
@@ -239,6 +245,8 @@ class Model {
   int mtp_depth_ = 3;
   int64_t hot_experts_opt_ = 0;
   double reserve_gib_ = 0.75;
+  size_t later_bytes_ = 0;
+  ImageStore *images_ = nullptr;
 };
 
 }  // namespace xenithium::arch::nemochonk

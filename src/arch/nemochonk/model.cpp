@@ -2,6 +2,7 @@
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2).
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/arch/nemochonk/prefill_kernels.hpp"
+#include "xenithium/arch/nemochonk/vision.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -396,7 +397,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       mtp_opt_(opt.mtp && cfg_.has_mtp),
       mtp_depth_(std::clamp(opt.mtp_depth, 1, cfg_.mtp_depth)),
       hot_experts_opt_(opt.hot_experts),
-      reserve_gib_(opt.reserve_gib) {
+      reserve_gib_(opt.reserve_gib),
+      later_bytes_(opt.later_bytes) {
   if (nc_ != 2 && nc_ != kMaxCards) throw std::runtime_error("nemochonk: needs two or four cards");
   for (int c = 0; c < nc_; ++c) card_[c] = std::make_unique<CardMem>();
 
@@ -692,7 +694,8 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
 
   // 1. Embeddings (host pinned)
   const size_t emb_bytes = static_cast<size_t>(cfg_.vocab) * H * sizeof(bf16);
-  embed_host_ = static_cast<bf16 *>(fab_.alloc_host(emb_bytes));
+  // and behind the table a row for each token of a prompt call and the one after it, for the images' cells (ImageStore::map)
+  embed_host_ = static_cast<bf16 *>(fab_.alloc_host(emb_bytes + static_cast<size_t>(chunk_ + 1) * H * sizeof(bf16)));
   fds.read_tensor(ck, "tok_embeddings.weight", embed_host_, emb_bytes);
 
   // 2. Final readout & norm & LM head
@@ -1039,7 +1042,7 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
   const size_t lazy_idx_bytes =
       (cap_ > cfg_.dsa_topk) ? (static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)) : 0;
   const size_t reserve_bytes =
-      static_cast<size_t>(std::max(0.25, reserve_gib_) * 1073741824.0) + lazy_idx_bytes;
+      static_cast<size_t>(std::max(0.25, reserve_gib_) * 1073741824.0) + later_bytes_ + lazy_idx_bytes;
   alloc_kv(loader, static_cast<size_t>(total_experts) * per_exp_bytes + reserve_bytes);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 
@@ -2417,6 +2420,16 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   if (pos0 + n > kv_held_tokens(slot)) throw std::runtime_error("nemochonk: a prompt call past the slot's KV");
 
   const auto t0 = Clock::now();
+  std::vector<int32_t> mapped;
+  if (images_) {
+    std::vector<int32_t> ids(tokens, tokens + n);
+    if (next_tok >= 0) ids.push_back(next_tok);
+    mapped.resize(ids.size());
+    if (images_->map(ids.data(), static_cast<int>(ids.size()), mapped.data(), reinterpret_cast<uint16_t *>(embed_host_ + static_cast<size_t>(cfg_.vocab) * cfg_.hidden))) {
+      tokens = mapped.data();
+      if (next_tok >= 0) next_tok = mapped.back();
+    }
+  }
   if (mtp_loaded_ && mtp_needs_prev_[static_cast<size_t>(slot)]) {
     mtp_needs_prev_[static_cast<size_t>(slot)] = false;
     if (pos0 > 0) run_mtp_prefill_kv(slot, pos0 - 1, 1, tokens, /*from_last_h=*/true);

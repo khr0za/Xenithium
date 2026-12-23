@@ -67,14 +67,14 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_VISION", .flag = "--vision", .label = "Image input", .group = Group::model_network, .kind = Kind::toggle,
      .bind = bind<&serve::Options::vision>(), .value_hint = "0|1", .needs = {Capability::vision}, .unsupported = Unsupported::refused,
      .moves_memory = true, .file = FileScope::model,
-     .brief = "qwen38 and the 27B: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or "
+     .brief = "qwen38, the 27B and nemochonk: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or "
          "`input_image` parts.\n"
          "\n"
          "`on`  load the model's image encoder\n"
          "`off`  text only: image parts are refused\n"
          "\n"
          "Gives: + image (and video) input.\n"
-         "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool."},
+         "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B and nemochonk from the auto KV pool."},
     {.key = "XEN_VISION_MAX_PIXELS", .flag = "--vision-max-pixels", .label = "Image size cap", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 16777216, .choices = kVisionMaxPixelsChoices}, .bind = bind<&serve::Options::vision_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,

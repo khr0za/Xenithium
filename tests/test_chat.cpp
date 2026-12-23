@@ -801,7 +801,7 @@ int main(int argc, char **argv) {
     run_parse("Hello[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}", true, true, r1, c1, tc1);
     check(tc1.empty() && c1 == "Hello", "mistral_v15: tool_choice none drops calls");
 
-    // The prompts of mistral-common 1.13.1 (tekken v15) for OpenAI chats: tools, calls, results, thoughts, messages in a row
+    // The prompts of mistral-common 1.13.1 (tekken v15) for OpenAI chats: tools, calls, results, thoughts, messages in a row, images
     std::ifstream in(default_golden("chat_golden_nemochonk.json"));
     const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     json::Value cases;
@@ -810,6 +810,7 @@ int main(int argc, char **argv) {
       std::string rendered, rerr;
       text::ChatOptions opt;
       opt.reasoning_effort = c.get("reasoning_effort");
+      opt.images = true;
       const bool same = mf->render(*c.get("messages"), c.get("tools"), opt, rendered, rerr) && rendered == *c.get_string("prompt");
       check(same, "mistral_v15: " + *c.get_string("name"));
       if (!same) std::printf("  want %s\n  got  %s %s\n", c.get_string("prompt")->c_str(), rendered.c_str(), rerr.c_str());

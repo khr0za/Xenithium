@@ -135,6 +135,7 @@ target_include_directories(xenithium-test-dspark-host PRIVATE ${PROJECT_SOURCE_D
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
 xenithium_test(kernels GPU LIBS xenithium_kernels)
 xenithium_test(nemochonk-kv-extents-host)  # KvExtents: random reservations, the moves applied to a model of the pool
+xenithium_test(nemochonk-image-host LIBS xenithium_model)  # the image processor vs mistral-common
 xenithium_test(nemochonk-topk GPU LIBS xenithium_arch)
 xenithium_test(nemochonk-prefill GPU LIBS xenithium_arch)  # the prompt kernels vs the ones decode runs
 xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layout decode GEMM vs w4a16_gemm_rows
