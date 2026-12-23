@@ -1,5 +1,5 @@
 // Xenithium · the decode MoE's routed experts over GGUF IQ card blobs (MoeShape::iq): gate_up and down.
-// Decoders after llama.cpp's ESIMD MoE GEMV v2 (ggml-sycl/moe-gemv-v2.cpp): one work-item computes R
+// Decoders after our own ESIMD MoE GEMV for llama.cpp's SYCL backend (idea: tinygrad): one work-item computes R
 // weight rows over NB super-blocks of k, decodes in registers and uses dp4a or signed DPAS on int8 activations (the Q8 rule of
 // llama.cpp's quantize_q8_1: one scale per 32 values). Grid types put the signs on the weight bytes with
 // (g ^ m) + (m & 1): grid values are never 0, so no carry crosses a byte.

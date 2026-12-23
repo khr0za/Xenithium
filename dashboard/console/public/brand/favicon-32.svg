@@ -1,13 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Blueshift">
 <title>Blueshift</title>
-<linearGradient id="b" gradientUnits="userSpaceOnUse" x1="4" y1="0" x2="124" y2="0">
+<linearGradient id="b" gradientUnits="userSpaceOnUse" x1="6.5" y1="0" x2="121.5" y2="0">
 <stop stop-color="#ff6243"/>
 <stop offset="0.42" stop-color="#aa5ade"/>
 <stop offset="0.75" stop-color="#2a6fff"/>
 </linearGradient>
-<g fill="none" stroke="url(#b)" stroke-width="12">
-<circle cx="64" cy="64" r="54"/>
-<circle cx="81" cy="64" r="37"/>
-<circle cx="98" cy="64" r="20"/>
-</g>
+<path fill="none" stroke="url(#b)" stroke-width="11" stroke-linecap="round" d="M6.5 64C12.2 40.4 17.6 18 23.9 18C35.3 18 43.8 110 55.2 110C64.1 110 70.8 18 79.8 18C86.9 18 92.2 110 99.3 110C104.9 110 109.1 18 114.7 18C117.2 18 119.3 40.4 121.5 64"/>
 </svg>

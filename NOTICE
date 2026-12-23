@@ -129,6 +129,9 @@ Test data from model repositories (tests/data). The MIT text above applies to th
 
 Fonts and npm packages of the web console: dashboard/console/THIRD-PARTY-NOTICES.md.
 
+The layout of the IQ expert kernels (src/kernels/moe/moe_iq.cpp) comes from our own earlier kernel for the SYCL backend
+of llama.cpp. That kernel follows the idea of tinygrad's direct quantized GEMV (https://github.com/tinygrad/tinygrad).
+
 Published ideas, in our own code: DSpark (arXiv:2607.05147), DFlash (arXiv:2602.06036), HOBBIT (arXiv:2411.01433),
 MoE-Spec (arXiv:2602.16052), SP-MoE (arXiv:2510.10302), REST (arXiv:2311.08252), SuffixDecoding (arXiv:2411.04975) and
 Token Recycling (arXiv:2408.08696).

@@ -3,11 +3,13 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="media/logo-dark.svg">
-    <img src="media/logo-light.svg" alt="Blueshift" width="440">
+    <img src="media/logo-light.svg" alt="Blueshift" width="480">
   </picture>
 </h1>
 
 <p>Blueshift is a Linux inference engine and OpenAI-compatible server that runs large language models on 1, 2, 4 or 8 Intel® Arc™ Pro B70 cards.</p>
+
+<p><b>Qwen4-35B-A3B with 8-bit weights: 282 tokens per second for one chat and 857 for 16, on two cards at 150 W each.</b></p>
 
 </div>
 
@@ -178,7 +180,7 @@ XEN_DRAFTER_MODEL=~/models/Qwen3.8-27B-DSpine-b16
 
 ```ini
 XEN_MODEL_ENV=
-XEN_MODEL=~/models/Muse-Glimmer-1.5-30B-Uncensored
+XEN_MODEL=~/models/Muse-Glimmer-1.5-30B
 XEN_SERVED_NAME=muse
 XEN_SLOTS=16
 XEN_KV=bf16
@@ -246,7 +248,7 @@ The models of the table at the top:
 | **Qwen4-35B-A3B** | 2 | [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) ([guide](docs/qwen4-35b-a3b.md)) | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) |
 | **NemoChonk-Nano-95B** | 2 | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | in the checkpoint |
 | **Qwen3.8-27B** | 1 or 2 | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | [`tencent/Qwen3.8-27B-DSpine-b16`](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16) |
-| **Muse-Glimmer-1.5-30B** | 2 | [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored), or Meta's [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) in the same format | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
+| **Muse-Glimmer-1.5-30B** | 2 | [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B). We measured [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored), which has the same format | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **DeepSeek-V4.1-Flash** | 8 | [`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), packed with `blueshift-bake` ([packing](docs/models.md#glm-53-flash-and-deepseek-v41-flash-gguf), [notes for 8 cards](src/arch/deepseek41/PP2.md)) | in the checkpoint |
 
 <details>
@@ -336,7 +338,7 @@ To measure your own computer, build the test program with `scripts/build-host.sh
 
 ## Credits and licence
 
-**Built on [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon.** Blueshift is a changed version of it. Most of the engine is the work of Niluthon and the Xenithium contributors.
+**Built on [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon.** Blueshift is a changed version of it. About half of the engine source is the work of Niluthon and the Xenithium contributors, and the other half is ours.
 
 - NemoChonk support is by Mate Kukri ([pull request 94](https://github.com/Niluthon/Xenithium/pull/94) of Xenithium) and Niluthon.
 - The GGUF formats come from [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) (MIT licence).
