@@ -75,15 +75,43 @@
             },
             "prompt": 8850,
             "note": null
+          },
+          "kv_limit_tokens": 842560,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 2,
+            "note": null
           }
         },
         "fp8-int8": {
-          "kv_format": "int8"
+          "kv_format": "int8",
+          "kv_limit_tokens": 1600000,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 4,
+            "note": "The limit is counted from full streams of 400,000 tokens, so the true one can be higher."
+          },
+          "kld": {
+            "value": 0.0219,
+            "unit": "nats per token",
+            "note": "Above the limit of 0.02."
+          }
         },
         "fp8-int8-v4": {
           "kv_format": "int8-v4",
           "env": {
             "XEN_KV_V4_CENTRE": "1"
+          },
+          "kv_limit_tokens": 2000000,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 5,
+            "note": "The limit is counted from full streams of 400,000 tokens, so the true one can be higher."
+          },
+          "kld": {
+            "value": 0.0213,
+            "unit": "nats per token",
+            "note": "Above the limit of 0.02."
           }
         }
       }
@@ -153,7 +181,9 @@
             },
             "prompt": 2295,
             "note": "1 and 16 streams and the prompt speed are from the faster prompt build."
-          }
+          },
+          "kv_limit_tokens": null,
+          "long_chats": null
         },
         "w8-int8": {
           "kv_format": "int8",
@@ -161,7 +191,9 @@
             "value": 0.0011,
             "unit": "nats per token",
             "note": "Measured before the faster prompt build."
-          }
+          },
+          "kv_limit_tokens": null,
+          "long_chats": null
         }
       }
     },
@@ -229,16 +261,36 @@
             },
             "prompt": 2249,
             "note": "1 and 16 streams and the prompt speed are from the faster prompt build."
+          },
+          "kv_limit_tokens": 276288,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 0,
+            "note": "The longest chat is 252,928 tokens."
           }
         },
         "w8-int8": {
-          "kv_format": "int8"
+          "kv_format": "int8",
+          "kv_limit_tokens": 552576,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 1,
+            "note": "The limit is calculated."
+          },
+          "context_max": 400000
         },
         "w8-int8-v4": {
           "kv_format": "int8-v4",
           "env": {
             "XEN_KV_V4_CENTRE": "1"
-          }
+          },
+          "kv_limit_tokens": 552576,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 1,
+            "note": "The limit is not measured. It is at least that of int8."
+          },
+          "context_max": 400000
         }
       }
     },
