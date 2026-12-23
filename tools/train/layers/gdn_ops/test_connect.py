@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """connect() and run_layer() on a small Qwen3.8 text model against the transformers code: output and all
-gradients, for full, core and mixed recompute. CPU, FP32: card4.sh --none python test_connect.py"""
+gradients, for each recompute setting and a mix. CPU, FP32: card4.sh --none python test_connect.py"""
 import sys
 
 import torch
@@ -37,7 +37,8 @@ fast = C.gated_delta_core
 C.gated_delta_core = lambda *a: (calls.append(1), fast(*a))[1]
 C.connect(M)
 ok = True
-for name, modes, want in (("all", ["all"] * 4, 6), ("core", ["core"] * 4, 6), ("mixed", ["all", "core", "core", "all"], 6)):
+for name, modes, want in (("all", ["all"] * 4, 6), ("core", ["core"] * 4, 6), ("none", ["none"] * 4, 3),
+                          ("mixed", ["all", "core", "none", "all"], 5)):
     calls.clear()
     got = run(modes)
     e = max(((a - b).norm() / (b.norm() + 1e-30)).item() for a, b in zip(got, ref))

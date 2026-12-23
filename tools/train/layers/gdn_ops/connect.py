@@ -1,4 +1,4 @@
-"""Use the fast gated-delta core in a transformers model, and choose the recompute for each layer.
+"""Use the fast gated-delta core and norms in Qwen3.5 of transformers, and choose the recompute for each layer.
 
     from transformers.models.qwen3_5 import modeling_qwen3_5
     from gdn_ops.connect import connect, run_layer
@@ -8,19 +8,22 @@
 recompute="all":  the full layer is computed again in the backward. Smallest VRAM.
 recompute="core": the activations of the layer stay in VRAM and only the gated-delta core is
                   computed again. Less work, more VRAM. A full-attention layer keeps everything.
+recompute="none": nothing is computed again. Least work, most VRAM.
 """
 import torch
 from torch.utils.checkpoint import checkpoint
 
 from . import scan_fn
 from .core_fn import gated_delta_core
+from .norm_fn import connect_norms
 
 _core_recompute = False
 
 
 def connect(modeling):
-    """Replace modeling.torch_chunk_gated_delta_rule. A call with a recurrent state (generation with
-    a cache) or without the query/key normalisation still goes to the transformers function."""
+    """Replace modeling.torch_chunk_gated_delta_rule and the forward of the two norms. A core call with a
+    recurrent state (generation with a cache) or without the query/key normalisation still goes to the
+    transformers function."""
     if torch.xpu.is_available() and scan_fn._kernel() is None:
         raise RuntimeError(f"{scan_fn.SO} is not built (build_recur.py)")
     original = modeling.torch_chunk_gated_delta_rule
@@ -36,11 +39,12 @@ def connect(modeling):
         return gated_delta_core(*args), None
 
     modeling.torch_chunk_gated_delta_rule = core
+    connect_norms(modeling)
 
 
 def run_layer(layer, h, recompute, **kw):
     global _core_recompute
-    if recompute not in ("all", "core"):
+    if recompute not in ("all", "core", "none"):
         raise ValueError(f"recompute: {recompute!r}")
     if getattr(layer, "gradient_checkpointing", False):
         raise RuntimeError("the layer has its own checkpointing on: call model.gradient_checkpointing_disable() first")
@@ -48,7 +52,7 @@ def run_layer(layer, h, recompute, **kw):
         return layer(h, **kw)
     if recompute == "all":
         return checkpoint(layer, h, use_reentrant=False, **kw)
-    _core_recompute = True
+    _core_recompute = recompute == "core"
     try:
         return layer(h, **kw)
     finally:

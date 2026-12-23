@@ -8,6 +8,7 @@ take turns in each round, so a drift of clock or temperature hits all of them.
 A variant is <checkpoint mode>:<scan>.
   nr = use_reentrant=False, as in ft.py and in the baselines. Both forward passes run with grad on.
   keep = no checkpointing of the layer. Only the gated-delta operator is recomputed.
+  none = no recompute at all.
   hf      the transformers code
   stack   gated_delta_net with the torch scan
   kernel  gated_delta_net with scan_fn.scan (SYCL kernel, forward and backward)
@@ -106,6 +107,8 @@ class Model:
             norm_fn.connect_norms(self.M)
         if mode == "nr":
             self.m.gradient_checkpointing_enable({"use_reentrant": False})
+        elif mode == "none":
+            self.m.gradient_checkpointing_disable()
         elif mode == "keep":
             self.m.gradient_checkpointing_disable()
             inner, fn = fn, lambda *ar, **kw: checkpoint(inner, *ar, use_reentrant=False, **kw)
@@ -137,7 +140,8 @@ def speed(a, path):
             s, p = measure.repeat(stage, a.secs, path)
             res[v].append(s)
             emit(part="stage", round=r, variant=v, layers=a.layers, seq=a.seq, tok_s=round(a.seq / s, 1), ms=round(s * 1e3, 1),
-                 joules=round(s * p["watts"], 1), kernel_calls=CALLS["kernel"] / steps[0], vram_gib=round(torch.xpu.max_memory_allocated() / 2**30, 2), **p)
+                 joules=round(s * p["watts"], 1), kernel_calls=CALLS["kernel"] / steps[0], vram_gib=round(torch.xpu.max_memory_allocated() / 2**30, 2),
+                 reserved_gib=round(torch.xpu.max_memory_reserved() / 2**30, 2), **p)
     for v, s in res.items():
         t = sorted(a.seq / i for i in s)
         emit(part="summary", variant=v, tok_s=round(sum(t) / len(t), 1), lo=round(t[0], 1), hi=round(t[-1], 1), rounds=len(t))
