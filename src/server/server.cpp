@@ -2678,6 +2678,7 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    if (chat && im_start < 0 && chat_fmt->opens_thinking()) sp.prefix_mark = static_cast<int32_t>(prompt.size());  // no such header: all of it stays
     if (!anchor_text.empty() && prompt.size() >= 64 && p.media.empty())
       prefix_anchors.record(anchor_text, prompt, sp.prefix_mark > 0 ? static_cast<size_t>(sp.prefix_mark) : prompt.size());
     if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
