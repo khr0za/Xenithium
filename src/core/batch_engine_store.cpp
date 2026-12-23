@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 
 namespace xenithium::core {
 
@@ -42,6 +43,7 @@ void BatchEngine::store_open() {
              std::to_string(m_.snap_align()) + "\nlive " + std::to_string(int(cfg_.prefix_live)) + "\n";
   for (const size_t b : store_shape_.page_bytes) c.layout += "page " + std::to_string(b) + "\n";
   for (const size_t b : store_shape_.state_bytes) c.layout += "state " + std::to_string(b) + "\n";
+  c.layout += "meta " + std::to_string(store_shape_.meta_bytes) + "\n";
   try {
     store_ = std::make_unique<KvStore>(c);
   } catch (const std::exception &e) {
@@ -90,11 +92,19 @@ int64_t BatchEngine::store_blocks(Req &r, const std::vector<int32_t> &T, int64_t
 }
 
 void BatchEngine::store_commit(Req &r) {
-  if (!store_ || !r.chain || r.forget || r.pc_dropped || r.slot < 0) return;
+  if (!store_ || !r.chain || r.slot < 0) return;
   // the sequence: the submitted prompt and every emitted token, or the prompt it was still reading
   std::vector<int32_t> T(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prompt.size()));
   if (r.prefilled == r.prompt.size()) T.insert(T.end(), r.out.begin(), r.out.end());
   const bool strict = m_.prefix_strict();
+  if (r.forget) {  // its blocks went out while it read its prompt
+    std::vector<KvKey> mine;
+    for (int64_t e = kKvBlockTokens; e <= r.stored_to; e += kKvBlockTokens) mine.push_back(kv_block_key(*r.chain, e, r.tier, strict ? T[static_cast<size_t>(e)] : -1));
+    store_->drop(mine);
+    r.stored_to = 0;
+    return;
+  }
+  if (r.pc_dropped) return;
   const auto &snaps = pc_[static_cast<size_t>(r.slot)].snaps;
   std::vector<const Snap *> from;
   for (const Snap &s : snaps)
@@ -102,6 +112,7 @@ void BatchEngine::store_commit(Req &r) {
         (!strict || (s.pos < static_cast<int64_t>(T.size()) && s.pos < r.store_end)))
       from.push_back(&s);
   if (from.empty()) return;
+  r.stored_to = 0;  // some can be gone since: deleted with the chat that shared them, or not written
   const int64_t have = store_blocks(r, T, from.back()->pos);
   std::erase_if(from, [&](const Snap *s) { return s->pos / kKvBlockTokens * kKvBlockTokens > have; });
   KvStore::Commit m;
@@ -114,18 +125,17 @@ void BatchEngine::store_commit(Req &r) {
     m.states.push_back({.pos = s->pos, .tier = r.tier, .min_prompt = s->min_prompt, .mark = s->mark,
                         .key = kv_state_key(*r.chain, s->pos, r.tier, strict ? T[static_cast<size_t>(s->pos)] : -1)});
     states.push_back(m_.store_state(s->id));
-    m.meta.push_back(states.back().meta);
   }
   if (m.states.empty()) return;
   const std::vector<size_t> missing = store_->commit(*r.chain, T, m);
   if (missing.empty()) return;
   const std::function<void()> fence = m_.store_fence(r.slot);
   for (const size_t i : missing) {
-    // its bytes per card: the snapshot, then the pages between the last whole block and its position
+    // its bytes: the meta, then per card the snapshot and the pages between the last whole block and its position
     const int64_t pos = m.states[i].pos, whole = pos / kKvBlockTokens * kKvBlockTokens;
     const int tail = static_cast<int>((pos - whole) / kKvPageTokens);
     std::vector<std::vector<StepModel::StoreRun>> runs;
-    size_t bytes = 0;
+    size_t bytes = store_shape_.meta_bytes;
     for (size_t c = 0; c < store_shape_.page_bytes.size(); ++c) {
       runs.push_back(tail > 0 ? m_.store_runs(static_cast<int>(c), r.slot, static_cast<int>(whole / kKvPageTokens), tail) : std::vector<StepModel::StoreRun>{});
       bytes += store_shape_.state_bytes[c] + static_cast<size_t>(tail) * store_shape_.page_bytes[c];
@@ -133,6 +143,9 @@ void BatchEngine::store_commit(Req &r) {
     store_->save(r.slot, m.states[i].key, bytes, [this, st = states[i], runs = std::move(runs), tail, fence](char *to) {
       st.wait();
       if (tail > 0) fence();
+      if (st.meta.size() != store_shape_.meta_bytes) throw std::logic_error("KV store: a state's meta has another size");
+      std::memcpy(to, st.meta.data(), st.meta.size());
+      to += st.meta.size();
       for (size_t c = 0; c < runs.size(); ++c) {
         std::memcpy(to, st.host[c], store_shape_.state_bytes[c]);
         to += store_shape_.state_bytes[c];
@@ -157,11 +170,10 @@ std::optional<KvHit> BatchEngine::store_find(const std::vector<int32_t> &T, cons
 }
 
 std::unique_ptr<BatchEngine::Loading> BatchEngine::store_load(int slot, const KvHit &hit) {
-  const std::string meta = store_->state_meta(hit.state.key);
-  StepModel::StoreState st = m_.store_state_new(meta);
+  StepModel::StoreState st = m_.store_state_new();
   while (st.id < 0) {
     if (!pc_free_one(slot, true)) return nullptr;
-    st = m_.store_state_new(meta);
+    st = m_.store_state_new();
   }
   const size_t cards = store_shape_.page_bytes.size();
   const int64_t whole = hit.state.pos / kKvBlockTokens * kKvBlockTokens;
@@ -183,9 +195,12 @@ std::unique_ptr<BatchEngine::Loading> BatchEngine::store_load(int slot, const Kv
   std::vector<std::vector<StepModel::StoreRun>> runs;
   for (size_t c = 0; c < cards; ++c)
     runs.push_back(tail > 0 ? m_.store_runs(static_cast<int>(c), slot, static_cast<int>(whole / kKvPageTokens), tail) : std::vector<StepModel::StoreRun>{});
-  auto place_state = [this, st, runs = std::move(runs), tail, fence](const char *from) {
+  auto l = std::make_unique<Loading>();
+  auto place_state = [this, st, runs = std::move(runs), tail, fence, meta = l->meta](const char *from) {
     st.wait();
     fence();
+    meta->assign(from, store_shape_.meta_bytes);
+    from += store_shape_.meta_bytes;
     for (size_t c = 0; c < runs.size(); ++c) {
       std::memcpy(st.host[c], from, store_shape_.state_bytes[c]);
       from += store_shape_.state_bytes[c];
@@ -193,12 +208,11 @@ std::unique_ptr<BatchEngine::Loading> BatchEngine::store_load(int slot, const Kv
       from += static_cast<size_t>(tail) * store_shape_.page_bytes[c];
     }
   };
-  auto l = std::make_unique<Loading>();
   l->state = hit.state;
   l->slot = slot;
   l->snap = st.id;
   l->t0 = clock::now();
-  l->load = store_->load(hit, sum(store_shape_.page_bytes) * kBlockPages, sum(store_shape_.state_bytes) + static_cast<size_t>(tail) * sum(store_shape_.page_bytes),
+  l->load = store_->load(hit, sum(store_shape_.page_bytes) * kBlockPages, store_shape_.meta_bytes + sum(store_shape_.state_bytes) + static_cast<size_t>(tail) * sum(store_shape_.page_bytes),
                          std::move(place), std::move(place_state), [this] {
                            {
                              std::lock_guard<std::mutex> lk(mu_);
@@ -237,6 +251,7 @@ void BatchEngine::store_finish_loads() {
     }
     {
       const PhaseScope restoring(*this, LoopClock::Phase::restore);
+      m_.store_state_meta(loading_[i]->snap, *loading_[i]->meta);
       m_.snap_restore(loading_[i]->slot, loading_[i]->snap);  // (a throw leaves it in loading_: fail_active ends it)
     }
     const std::unique_ptr<Loading> l = std::move(loading_[i]);

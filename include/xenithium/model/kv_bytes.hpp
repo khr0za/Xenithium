@@ -31,7 +31,7 @@ inline void add_page_runs(std::vector<KvRun> &out, void *base, size_t page_bytes
 // freed meanwhile.
 struct SnapBytes {
   int id = -1;                 // -1: none (every snapshot in use)
-  std::string meta;            // the host's part of the state
+  std::string meta;            // the host's part of the state: it says how to read the bytes, so both are of one save
   std::vector<char *> host;    // [card]
   std::function<void()> wait;  // any thread: returns when the buffers may be read (or written, for a new one)
   std::shared_ptr<void> hold;

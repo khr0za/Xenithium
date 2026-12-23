@@ -10,7 +10,9 @@ A model continues a prompt at a position `R` from two things:
 
 - **The KV pages below `R`.** The store writes them as blocks of 1,024 tokens, one file per block.
 - **The state at `R`.** It is a snapshot of the prefix cache: the linear-attention states, the drafter's rings, the
-  sliding windows. It is one file per position. The file also holds the KV pages between the last whole block and `R`.
+  sliding windows. It is one file per position. The file also holds the KV pages between the last whole block and `R`,
+  and the host's part of the state (which half of a double buffer is the current one). That part must stay in the file:
+  it depends on how the prompt was cut into calls, so it is only right for the bytes that were saved with it.
 
 Only rows that a prompt read wrote are stored, never rows of decode steps. So a restored cache holds the bits that the
 slot had, and the next turn continues at the same `R` as without a restart.
@@ -37,7 +39,7 @@ request without it finds its cache by the keys too.
 ## Files
 
 ```
-<dir>/<layout hash>/layout.json          the layout's text and the model's name
+<dir>/<layout hash>/layout.json          the layout's text, the model's name and its days
 <dir>/<layout hash>/kv/<key>.kv          a block or a state: header, checksums, the bytes of each card
 <dir>/<layout hash>/chats/<id>.json      one chat: session_id, tokens, last use, its keys
 ```
@@ -60,7 +62,7 @@ wrong checksum is deleted and read as absent. The chat record holds no text and 
 
 A stream starts only when its prompt and `min(max_tokens, 8192)` fit below the KV size that keeps the model at full
 speed (`kv.full_speed_tokens`), beside what the running streams hold and reserve. For Qwen4 that is the size at which no
-expert leaves the VRAM (836,800 tokens with BF16 on two cards). Parked chats leave first. Other requests wait. A request
+expert leaves the VRAM (836,800 tokens with BF16 on two cards). Parked chats leave first (with the store off, such a chat reads its prompt again). Other requests wait. A request
 with nothing beside it always starts. `XEN_KV_ADMIT=pool` gives the old rule: the full pool.
 
 ## Settings
@@ -70,7 +72,7 @@ with nothing beside it always starts. `XEN_KV_ADMIT=pool` gives the old rule: th
 | `XEN_KV_STORE_DIR` | empty (off) | the folder. Several servers can share it. |
 | `XEN_KV_STORE_DISK_GIB` | 800 | disk limit for the whole folder, all models |
 | `XEN_KV_STORE_RAM_GIB` | 64 | RAM limit of this server |
-| `XEN_KV_STORE_DAYS` | 14 | days after the last message |
+| `XEN_KV_STORE_DAYS` | 14 | days after the last message, for this model's chats |
 | `XEN_KV_ADMIT` | `full-speed` | `full-speed` or `pool` |
 
 ## API

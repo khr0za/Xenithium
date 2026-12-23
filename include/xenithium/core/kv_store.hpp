@@ -81,7 +81,7 @@ class KvLoad {
   State state() const { return state_.load(std::memory_order_acquire); }
   CacheSource source() const { return disk_.load(std::memory_order_acquire) ? CacheSource::disk : CacheSource::ram; }
   uint64_t bytes() const { return bytes_.load(std::memory_order_acquire); }
-  // No place() call starts after this, and none runs when it returns. A load that is not ok yet becomes failed.
+  // No place() call starts after this, and none runs when it returns (a read from the disk stops within 8 MiB). A load that is not ok yet becomes failed.
   void cancel();
 
  private:
@@ -110,14 +110,11 @@ class KvStore {
   std::optional<KvHit> find(const KvChain &c, std::span<const int32_t> tokens, int tier, bool next_matters,
                             const std::function<bool(const KvState &)> &usable) const;
 
-  // Brings a hit to the cards: place[i] gets block i, place_state the state (meta: the bytes save_state got). `done` is
+  // Brings a hit to the cards: place[i] gets block i, place_state the state. `done` is
   // called once, from a store thread, when the load is ok or failed (also after cancel()). A file that is absent or has a
   // wrong checksum fails the load and is forgotten, so the next find() gives a shorter hit.
   std::shared_ptr<KvLoad> load(const KvHit &hit, size_t block_bytes, size_t state_bytes, std::vector<Place> place, Place place_state,
                                std::function<void()> done);
-  // The meta bytes of a state (its chat record holds them); empty: unknown.
-  std::string state_meta(const KvKey &state) const;
-
   bool has(const KvKey &key) const;  // in RAM, on disk or on its way there
   // Queues a file. `owner` = the slot whose device memory fill reads. false: too many bytes wait for the disk, try again
   // later. A key that is here already: true, nothing queued.
@@ -126,7 +123,7 @@ class KvStore {
   void settle(int owner);
 
   // One chat's record, after an answer (or before its slot is given up). states: the positions it can continue from, in
-  // ascending order, with key and meta. The record keeps kKvChatStates of them with those the chat had before: never
+  // ascending order, with their keys. The record keeps kKvChatStates of them with those the chat had before: never
   // without the newest and the newest two marks, thinned like the slot's snapshots. Returns the indexes of the states the
   // caller must save() now (kept and not here yet). The record goes to disk after every file it names.
   // The chat that it continues (its newest state is one of this sequence, the same session) is replaced; files that no
@@ -137,9 +134,11 @@ class KvStore {
     int tier = 0;
     bool next_matters = false;
     std::vector<KvState> states;
-    std::vector<std::string> meta;  // per state
   };
   std::vector<size_t> commit(const KvChain &c, std::span<const int32_t> tokens, const Commit &m);
+
+  // Deletes those of these files that no chat names (what a request of a deleted session saved).
+  void drop(const std::vector<KvKey> &keys);
 
   std::vector<SessionInfo> sessions() const;  // the last used first; level ram or disk
   bool erase_session(const std::string &id);  // its records and the files only they name; false: no such session

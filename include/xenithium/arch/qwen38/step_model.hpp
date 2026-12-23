@@ -231,7 +231,7 @@ class StepModelAdapter final : public core::StepModel {
   // The KV store (core/kv_store.hpp).
   int64_t kv_full_speed_tokens() const override { return m_.kv_shared() ? m_.kv_full_speed_tokens() : 0; }
   std::optional<StoreShape> store_shape() const override {
-    StoreShape s{.layout = m_.store_layout(), .page_bytes = {}, .state_bytes = {}};
+    StoreShape s{.layout = m_.store_layout(), .page_bytes = {}, .state_bytes = {}, .meta_bytes = m_.snap_meta_bytes()};
     for (int c = 0; c < m_.cards(); ++c) {
       size_t page = 0;
       for (const kernels::KvPageBuf &b : m_.kv_page_bufs(c)) page += b.page_bytes;
@@ -252,7 +252,8 @@ class StepModelAdapter final : public core::StepModel {
   void store_read(int card, const std::vector<StoreRun> &from, char *to) override { m_.side_copy().read(card, from, to); }
   void store_write(int card, const std::vector<StoreRun> &to, const char *from) override { m_.side_copy().write(card, to, from); }
   StoreState store_state(int id) override { return m_.snap_bytes_of(id); }
-  StoreState store_state_new(const std::string &meta) override { return m_.snap_new(meta); }
+  StoreState store_state_new() override { return m_.snap_new(); }
+  void store_state_meta(int id, const std::string &meta) override { m_.snap_set_meta(id, meta); }
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override { m_.set_rope_tier(slot, t); }

@@ -626,7 +626,9 @@ class Model {
   const model::KvPages &kv_pages() const { return kvp_; }
   std::string store_layout() const;
   model::SnapBytes snap_bytes_of(int id);
-  model::SnapBytes snap_new(const std::string &meta);
+  model::SnapBytes snap_new();  // for bytes from the store; snap_set_meta() once they are there
+  static size_t snap_meta_bytes();
+  void snap_set_meta(int id, const std::string &meta);
   SideCopy &side_copy();
   // The KV tokens up to which every expert has a place in VRAM (the lend limit at load); the whole pool when lending is
   // off or some experts have none at any KV size.
@@ -1273,6 +1275,7 @@ class Model {
     kernels::PleContext ple;
     bool used = false;
     void *host[kMaxCards] = {};
+    std::array<sycl::event, 2> host_ev[kMaxCards];           // the last copy into host (save) and out of it (restore)
     std::shared_ptr<char> lease = std::make_shared<char>();  // the KV store's copies hold it while they use host
     bool idle() const { return !used && lease.use_count() == 1; }
   };

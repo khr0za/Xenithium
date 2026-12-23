@@ -467,6 +467,7 @@ class StepModel {
     std::string layout;
     std::vector<size_t> page_bytes;   // [card]: one 64-token page over every paged buffer
     std::vector<size_t> state_bytes;  // [card]: one snapshot
+    size_t meta_bytes = 0;            // its host part (StoreState::meta)
   };
   virtual std::optional<StoreShape> store_shape() const { return std::nullopt; }
   // Device memory of card `card` that holds the slot's logical pages [page0, page0 + n), in the file's order: buffer by
@@ -479,11 +480,13 @@ class StepModel {
   // Copies between the runs and host memory. Any thread, several at once; done when it returns.
   virtual void store_read(int card, const std::vector<StoreRun> &from, char *to) { (void)card, (void)from, (void)to; }
   virtual void store_write(int card, const std::vector<StoreRun> &to, const char *from) { (void)card, (void)to, (void)from; }
-  // A snapshot's host bytes (host[card]: StoreShape::state_bytes each). store_state_new(meta): a snapshot id for bytes from
-  // the store: after wait() the caller fills them, then snap_restore works as with a saved one.
+  // A snapshot's bytes (host[card]: StoreShape::state_bytes each; meta: StoreShape::meta_bytes). store_state_new(): a
+  // snapshot id for bytes from the store. After wait() the caller fills them, then store_state_meta() on the step thread
+  // makes it a snapshot that snap_restore takes. The meta says how to read the host bytes: both must be of one save.
   using StoreState = model::SnapBytes;
   virtual StoreState store_state(int id) { (void)id; return {}; }
-  virtual StoreState store_state_new(const std::string &meta) { (void)meta; return {}; }
+  virtual StoreState store_state_new() { return {}; }
+  virtual void store_state_meta(int id, const std::string &meta) { (void)id, (void)meta; }
 };
 
 struct BatchConfig {
@@ -842,6 +845,7 @@ class BatchEngine final : public Engine {
     KvState state;
     int slot = -1;
     int snap = -1;  // the snapshot its state goes into
+    std::shared_ptr<std::string> meta = std::make_shared<std::string>();  // its host part, from the file
     clock::time_point t0;
   };
 
@@ -1054,6 +1058,7 @@ class BatchEngine final : public Engine {
   std::vector<std::unique_ptr<Req>> active_;
   std::deque<std::unique_ptr<Req>> resume_;  // preempted requests, readmitted before waiting_
   std::vector<std::unique_ptr<Loading>> loading_;
+  bool ended_ = false;  // a request ended after this pass's admission: its slot is free for one that waits
   std::unique_ptr<KvStore> store_;           // null: off
   StepModel::StoreShape store_shape_;
   bool warming_ = false;                     // warm_up runs: no store

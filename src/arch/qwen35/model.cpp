@@ -1874,19 +1874,24 @@ model::SnapBytes Model::snap_bytes_of(int id) {
   return b;
 }
 
-model::SnapBytes Model::snap_new(const std::string &meta) {
+model::SnapBytes Model::snap_new() {
+  const int id = snap_slot();
+  if (id < 0) return {};
+  snaps_[static_cast<size_t>(id)].used = true;
+  return snap_bytes_of(id);  // (its wait: a restore of the id's last snapshot may still read the buffers)
+}
+
+size_t Model::snap_meta_bytes() { return sizeof(SnapMeta); }
+
+void Model::snap_set_meta(int id, const std::string &meta) {
   SnapMeta m;
   if (meta.size() != sizeof m) throw std::logic_error("qwen35 model: a stored snapshot of another layout");
   std::memcpy(&m, meta.data(), sizeof m);
-  const int id = snap_slot();
-  if (id < 0) return {};
-  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  SnapRec &r = snaps_.at(static_cast<size_t>(id));
   r.pos = m.pos;
   r.rope_delta = m.rope_delta;
   r.parity = static_cast<int>(m.parity);
   r.qsa_owner = -1;
-  r.used = true;
-  return snap_bytes_of(id);  // (its wait: a restore of the id's last snapshot may still read the buffers)
 }
 
 void Model::kv_copy_pairs(const std::vector<int32_t> &pairs) {  // [n src pages][n dst pages], every card, waits

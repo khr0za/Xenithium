@@ -601,7 +601,9 @@ class Model {
   std::string store_layout() const;
   void settle_kv(int slot);
   model::SnapBytes snap_bytes_of(int id);
-  model::SnapBytes snap_new(const std::string &meta);
+  model::SnapBytes snap_new();  // for bytes from the store; snap_set_meta() once they are there
+  static size_t snap_meta_bytes();
+  void snap_set_meta(int id, const std::string &meta);
   SideCopy &side_copy();
   void snap_sync();  // every snapshot's host copy done (they run beside the calls; probes time them)
   bool kv_fork_shares() const;  // snap_fork shares the pages below the snapshot (StepModel::kv_fork_shares)

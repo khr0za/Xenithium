@@ -221,8 +221,8 @@ int put_payload(const std::string &dir, const std::string &name, const KvKey &ke
   });
 }
 
-enum class Got { ok, absent, bad };
-Got get_payload(const std::string &path, const KvKey &key, Buf &b) {
+enum class Got { ok, absent, bad, stopped };
+Got get_payload(const std::string &path, const KvKey &key, Buf &b, const std::atomic<bool> &stop) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return Got::absent;
   const bool ok = [&] {
@@ -237,7 +237,7 @@ Got get_payload(const std::string &path, const KvKey &key, Buf &b) {
     if (!read_all(fd, reinterpret_cast<char *>(table.data()), 4 * table.size(), static_cast<off_t>(kHeaderBytes + b.bytes)) ||
         h.table_crc != crc32c(reinterpret_cast<const char *>(table.data()), 4 * table.size()))
       return false;
-    for (size_t at = 0; at < b.bytes; at += kPiece) {
+    for (size_t at = 0; at < b.bytes && !stop; at += kPiece) {
       const size_t n = std::min(kPiece, b.bytes - at);
       if (!read_all(fd, b.data + at, n, static_cast<off_t>(kHeaderBytes + at))) return false;
       for (size_t c = 0; c < n; c += kChunk)
@@ -246,7 +246,7 @@ Got get_payload(const std::string &path, const KvKey &key, Buf &b) {
     return true;
   }();
   ::close(fd);
-  return ok ? Got::ok : Got::bad;
+  return !ok ? Got::bad : stop ? Got::stopped : Got::ok;
 }
 
 struct Stamp {  // tells a rewritten file from the one that was read
@@ -282,8 +282,7 @@ bool key_of_file(const std::string &name, KvKey &k) { return name.size() == 35 &
 // ---- chat records ----
 
 struct ChatState : KvState {
-  KvKey link{};      // the chain at pos
-  std::string meta;  // StepModel::StoreState::meta
+  KvKey link{};  // the chain at pos
 };
 
 struct Chat {
@@ -320,7 +319,6 @@ std::string chat_json(const Chat &c) {
     v.set("mark", Value::boolean(s.mark));
     v.set("key", Value::string(to_hex(s.key)));
     v.set("link", Value::string(to_hex(s.link)));
-    v.set("meta", Value::string(to_hex(s.meta.data(), s.meta.size())));
     states.push(std::move(v));
   }
   for (const KvKey &k : c.blocks) blocks.push(Value::string(to_hex(k)));
@@ -329,13 +327,17 @@ std::string chat_json(const Chat &c) {
   return json::dump(o);
 }
 
-std::optional<Chat> chat_of(const std::string &path) {
+// `read`: false when the file could not be read (gone, no more descriptors): its content is not known to be bad.
+std::optional<Chat> chat_of(const std::string &path, bool &read) {
   std::string text;
+  read = false;
   if (std::FILE *f = std::fopen(path.c_str(), "re")) {
     char b[65536];
     for (size_t n; (n = std::fread(b, 1, sizeof b, f)) > 0;) text.append(b, n);
+    read = !std::ferror(f);
     std::fclose(f);
   }
+  if (!read) return std::nullopt;
   json::Value o;
   if (!json::parse(text, o) || !o.is_object()) return std::nullopt;
   bool ok = true;
@@ -364,7 +366,7 @@ std::optional<Chat> chat_of(const std::string &path) {
     s.min_prompt = num(v, "min_prompt");
     const json::Value *mark = v.get("mark");
     s.mark = mark && mark->b;
-    ok = ok && from_hex(str(v, "key"), s.key) && from_hex(str(v, "link"), s.link) && from_hex(str(v, "meta"), s.meta) && s.pos > 0 && s.pos % kKvPageTokens == 0 &&
+    ok = ok && from_hex(str(v, "key"), s.key) && from_hex(str(v, "link"), s.link) && s.pos > 0 && s.pos % kKvPageTokens == 0 &&
          (c.states.empty() || c.states.back().pos < s.pos);
     if (!ok) return std::nullopt;
     c.states.push_back(std::move(s));
@@ -449,7 +451,7 @@ struct KvLoad::Impl {
   std::condition_variable idle;
   size_t left = 0;  // files no thread is through with
   int running = 0;
-  bool stop = false;
+  std::atomic<bool> stop{false};  // (written with mu held)
 };
 
 void KvLoad::cancel() {
@@ -487,6 +489,9 @@ struct KvStore::Impl {
     std::shared_ptr<KvLoad> load;
     size_t i;
   };
+  struct Trash {
+    std::string path, chat;  // chat: the id when it is a record
+  };
 
   explicit Impl(KvStoreConfig c) : cfg(std::move(c)) {
     const std::string text = cfg.layout + "\nversion " + std::to_string(kKvStoreVersion);
@@ -498,6 +503,7 @@ struct KvStore::Impl {
     json::Value o = json::Value::object();
     o.set("version", json::Value::integer(kKvStoreVersion));
     o.set("model", json::Value::string(cfg.model));
+    o.set("days", json::Value::real(cfg.days));
     o.set("layout", json::Value::string(cfg.layout));
     if (const int err = put_text(root, "layout.json", json::dump(o))) throw std::runtime_error("cannot write to the KV store's folder: " + std::string(std::strerror(err)));
     st.on = true;
@@ -546,8 +552,8 @@ struct KvStore::Impl {
     entries.emplace(k, std::move(e));
     st.disk_bytes += file_bytes(bytes);
   }
-  void toss(const std::string &path) {
-    trash.push_back(path);
+  void toss(const std::string &path, const std::string &id = {}) {
+    trash.push_back({path, id});
     write_cv.notify_one();
   }
   void touch(Entry &e) {
@@ -597,9 +603,9 @@ struct KvStore::Impl {
     const Chat c = std::move(it->second);
     chat.erase(it);
     dirty.erase(id);
-    removed.insert(id);
+    if (c.on_disk || c.writing) removed.insert(id);
+    if (c.on_disk && !c.writing) toss(chats + "/" + id + ".json", id);  // (else write_record deletes it at its end)
     count(c, -1);
-    if (c.on_disk) toss(chats + "/" + id + ".json");  // (one that is being written now: write_record looks again)
     release(c.names(), all, bin);
     release(c.release, all, bin);
   }
@@ -701,11 +707,12 @@ struct KvStore::Impl {
       if (stop) return;
       ++writing;
       if (!trash.empty()) {  // first: a key in it can be on its way to the disk again
-        const std::deque<std::string> paths = std::move(trash);
+        const std::deque<Trash> files = std::move(trash);
         trash.clear();
         lk.unlock();
-        for (const std::string &p : paths) ::unlink(p.c_str());
+        for (const Trash &f : files) ::unlink(f.path.c_str());
         lk.lock();
+        for (const Trash &f : files) removed.erase(f.chat);  // another server may write this chat again
       } else if (!records.empty()) {
         const std::string id = std::move(records.front());
         records.pop_front();
@@ -754,11 +761,15 @@ struct KvStore::Impl {
   }
 
   void write_record(Lock &lk, const std::string &id, Bin &bin) {
+    const std::string path = chats + "/" + id + ".json";
     auto it = chat.find(id);
-    if (it == chat.end()) return;
+    if (it == chat.end()) return toss(path, id);  // deleted since it was queued
     trim(it->second);
-    if (it->second.states.empty()) return remove_chat(id, false, bin);
-    const std::string text = chat_json(it->second), path = chats + "/" + id + ".json";
+    if (it->second.states.empty()) {
+      it->second.writing = false;
+      return remove_chat(id, false, bin);
+    }
+    const std::string text = chat_json(it->second);
     const std::vector<KvKey> old = std::exchange(it->second.release, {});
     lk.unlock();
     const int err = put_text(chats, id + ".json", text);
@@ -767,7 +778,7 @@ struct KvStore::Impl {
     lk.lock();
     it = chat.find(id);
     if (it == chat.end()) {  // deleted while it was written
-      toss(path);
+      toss(path, id);
       release(old, true, bin);
       return;
     }
@@ -810,7 +821,7 @@ struct KvStore::Impl {
     {
       std::lock_guard<std::mutex> l(d.mu);
       d.running -= go;
-      d.stop |= !ok;
+      if (!ok) d.stop = true;
       last = --d.left == 0;
       KvLoad::State s = KvLoad::State::running;
       if (last) j.load->state_.compare_exchange_strong(s, d.stop ? KvLoad::State::failed : KvLoad::State::ok);
@@ -846,7 +857,9 @@ struct KvStore::Impl {
     try {
       if (!b) {
         b = std::make_shared<Buf>(f.bytes);
-        if (const Got got = get_payload(kv + "/" + file_of(f.key), f.key, *b); got != Got::ok) return fail(got == Got::bad);
+        const Got got = get_payload(kv + "/" + file_of(f.key), f.key, *b, l.impl_->stop);
+        if (got == Got::stopped) return false;
+        if (got != Got::ok) return fail(got == Got::bad);
         l.disk_.store(true, std::memory_order_release);
         Bin bin;
         const Lock lk(mu);
@@ -902,6 +915,7 @@ struct KvStore::Impl {
     };
     std::vector<Found> files;
     std::unordered_set<std::string> there;
+    unread = false;
     for (const Listed &f : list_files(chats))
       if (!f.tmp && f.name.ends_with(".json")) {
         files.push_back({f.name.substr(0, f.name.size() - 5), f.stamp});
@@ -920,9 +934,11 @@ struct KvStore::Impl {
     }
     for (const Found &f : files) {
       const std::string path = chats + "/" + f.id + ".json";
-      std::optional<Chat> c = chat_of(path);
+      bool read;
+      std::optional<Chat> c = chat_of(path, read);
       if (!c) {
-        if (::unlink(path.c_str()) == 0) {
+        if (!read) unread = true;
+        else if (::unlink(path.c_str()) == 0) {
           const Lock lk(mu);
           ++st.bad_files;
         }
@@ -953,7 +969,7 @@ struct KvStore::Impl {
       if (it != chat.end() && !ours(id, it->second)) remove_chat(id, false, bin);
     }
     // the clock of a folder's time is coarse: a change right after the listing can carry the same time
-    chats_seen_ns = wall_ms() - dir->mtime_ns / 1000000 > 100 ? dir->mtime_ns : -1;
+    chats_seen_ns = !unread && wall_ms() - dir->mtime_ns / 1000000 > 100 ? dir->mtime_ns : -1;
   }
 
   void sweep() {
@@ -962,6 +978,34 @@ struct KvStore::Impl {
     if (fd < 0) return;
     if (::flock(fd, LOCK_EX | LOCK_NB) == 0) sweep_all();  // else another server does it now
     ::close(fd);
+  }
+
+  // Forgets what another server's sweep deleted, so that the next answer writes it again.
+  template <class Files>
+  void lost_files(const Files &there) {
+    std::vector<KvKey> gone;
+    {
+      const Lock lk(mu);
+      for (const auto &[k, e] : entries)
+        if (e->disk && !there.contains(k)) gone.push_back(k);
+    }
+    std::erase_if(gone, [&](const KvKey &k) { return stamp_of(kv + "/" + file_of(k)).has_value(); });  // written since the listing
+    Bin bin;
+    const Lock lk(mu);
+    for (const KvKey &k : gone) forget(k, false, bin);
+  }
+
+  // The days of another layout: its own server's setting.
+  double days_of(const std::string &layout) const {
+    json::Value o;
+    std::string text;
+    if (std::FILE *f = std::fopen((layout + "/layout.json").c_str(), "re")) {
+      char b[65536];
+      for (size_t n; (n = std::fread(b, 1, sizeof b, f)) > 0;) text.append(b, n);
+      std::fclose(f);
+    }
+    const json::Value *d = json::parse(text, o) && o.is_object() ? o.get("days") : nullptr;
+    return d && d->is_number() && d->num > 0 ? d->num : cfg.days;
   }
 
   void sweep_all() {
@@ -974,6 +1018,8 @@ struct KvStore::Impl {
       std::string path;
       std::unordered_map<KvKey, File, KvKeyHash> files;
       int chats = 0;
+      double days = 0;
+      bool whole = true;  // every record was read
     };
     struct Record {
       size_t layout;
@@ -993,16 +1039,22 @@ struct KvStore::Impl {
       if (!it->is_directory(sub) || it->path().filename().string().size() != 32 || !from_hex(it->path().filename().string(), id)) continue;
       Layout l;
       l.path = it->path();
+      l.days = l.path == root ? cfg.days : days_of(l.path);
+      l.whole = l.path != root || !unread;
       for (const char *part : {"/kv", "/chats"})
         for (const Listed &f : list_files(l.path + part)) {
           const int64_t ms = f.stamp.mtime_ns / 1000000;
           KvKey k;
           if (f.tmp && wall - ms > kHourMs) ::unlink((l.path + part + "/" + f.name).c_str());
           else if (key_of_file(f.name, k)) l.files[k] = {f.stamp.bytes, ms}, total += f.stamp.bytes;
-          else if (!f.tmp && l.path != root && f.name.ends_with(".json"))
-            if (const auto c = chat_of(l.path + "/chats/" + f.name)) all.push_back({layouts.size(), f.name.substr(0, f.name.size() - 5), c->last_used_ms, c->names()});
+          else if (!f.tmp && l.path != root && f.name.ends_with(".json")) {
+            bool read;
+            if (const auto c = chat_of(l.path + "/chats/" + f.name, read)) all.push_back({layouts.size(), f.name.substr(0, f.name.size() - 5), c->last_used_ms, c->names()});
+            else l.whole &= read;
+          }
         }
       if (l.path == root) {
+        lost_files(l.files);
         const Lock lk(mu);
         for (const auto &[cid, c] : chat) all.push_back({layouts.size(), cid, c.last_used_ms, c.names()});
       }
@@ -1016,7 +1068,7 @@ struct KvStore::Impl {
     // files that no chat names: a crash before the record, or a prompt that was cancelled
     for (Layout &l : layouts)
       std::erase_if(l.files, [&](const auto &f) {
-        if (f.second.refs > 0 || wall - f.second.mtime_ms <= kHourMs) return false;
+        if (!l.whole || f.second.refs > 0 || wall - f.second.mtime_ms <= kHourMs) return false;
         const std::string path = l.path + "/kv/" + file_of(f.first);
         if (l.path == root) {
           Bin bin;
@@ -1037,8 +1089,8 @@ struct KvStore::Impl {
     const bool over = total > limit;
     int64_t left = cfg.disk_free ? cfg.disk_free() : static_cast<int64_t>(fs::space(cfg.dir, ec).available);
     for (const Record &r : all) {
-      const bool old = static_cast<double>(now - r.used) >= cfg.days * 24.0 * static_cast<double>(kHourMs);
-      if (!old && !(over && static_cast<double>(total) > 0.95 * static_cast<double>(limit)) && left >= kKeepFree) break;
+      const bool old = static_cast<double>(now - r.used) >= layouts[r.layout].days * 24.0 * static_cast<double>(kHourMs);
+      if (!old && !(over && static_cast<double>(total) > 0.95 * static_cast<double>(limit)) && left >= kKeepFree) continue;
       Layout &l = layouts[r.layout];
       if (l.path == root) {
         Bin bin;
@@ -1063,7 +1115,7 @@ struct KvStore::Impl {
     }
     for (const Layout &l : layouts) {  // an empty layout that is not in use (a server that still runs makes its folders again)
       const auto made = stamp_of(l.path + "/layout.json");
-      if (l.path == root || l.chats > 0 || !l.files.empty() || !made || wall - made->mtime_ns / 1000000 <= kHourMs) continue;
+      if (l.path == root || !l.whole || l.chats > 0 || !l.files.empty() || !made || wall - made->mtime_ns / 1000000 <= kHourMs) continue;
       ::unlink((l.path + "/layout.json").c_str());
       for (const char *part : {"/kv", "/chats", ""}) ::rmdir((l.path + part).c_str());
     }
@@ -1087,19 +1139,21 @@ struct KvStore::Impl {
 
   std::mutex scan_mu, sweep_mu;  // one refresh / sweep at a time; taken before mu
   int64_t chats_seen_ns = -1;    // (scan_mu)
+  std::atomic<bool> unread{false};  // the last refresh() could not read a record: its files look as if no chat named them
 
   mutable std::mutex mu;  // everything below
   std::unordered_map<KvKey, EntryP, KvKeyHash> entries;
   std::unordered_map<KvKey, int, KvKeyHash> refs;  // how many chats name a key
   std::map<std::string, Chat> chat;                // by file name
   std::set<std::string> dirty;                     // chats whose record is not queued yet
-  std::unordered_set<std::string> removed;         // chats this server deleted: their files can still be there
+  std::unordered_set<std::string> removed;         // chats this server deleted whose files can still be there
   std::list<Entry *> lru;                          // in RAM and on disk, the last used first
   std::deque<FillJob> fills;
   std::map<int, int> busy;       // owner: its fills queued or running
   std::multiset<int> settling;   // owners that settle() waits for
   std::deque<EntryP> writes;     // filled, not on disk
-  std::deque<std::string> records, trash;  // chats to write; paths to delete
+  std::deque<std::string> records;  // chats to write
+  std::deque<Trash> trash;          // files to delete
   int writing = 0;               // write threads at work
   std::deque<LoadJob> loads;
   KvStoreStats st;
@@ -1160,19 +1214,18 @@ std::shared_ptr<KvLoad> KvStore::load(const KvHit &hit, size_t block_bytes, size
   l->impl_->done = std::move(done);
   const int64_t now = d.now_ms();
   const Impl::Lock lk(d.mu);
-  for (auto &[id, c] : d.chat)  // a message came for it: not the next one that the disk limit deletes
-    if (std::any_of(c.states.begin(), c.states.end(), [&](const ChatState &s) { return s.key == hit.state.key; })) c.last_used_ms = std::max(c.last_used_ms, now);
+  for (auto &[id, c] : d.chat)  // a message came for it: not the next one that the disk limit deletes, here or by another server
+    if (std::any_of(c.states.begin(), c.states.end(), [&](const ChatState &s) { return s.key == hit.state.key; })) c.last_used_ms = std::max(c.last_used_ms, now), d.dirty.insert(id);
+  d.queue_records();
   for (size_t i = 0; i < l->impl_->left; ++i) d.loads.push_back({l, i});
   d.load_cv.notify_all();
   return l;
 }
 
-std::string KvStore::state_meta(const KvKey &state) const {
+void KvStore::drop(const std::vector<KvKey> &keys) {
+  Impl::Bin bin;
   const Impl::Lock lk(impl_->mu);
-  for (const auto &[id, c] : impl_->chat)
-    for (const ChatState &s : c.states)
-      if (s.key == state) return s.meta;
-  return {};
+  impl_->release(keys, true, bin);
 }
 
 bool KvStore::has(const KvKey &key) const {
@@ -1246,7 +1299,6 @@ std::vector<size_t> KvStore::commit(const KvChain &c, std::span<const int32_t> t
     ChatState s;
     static_cast<KvState &>(s) = m.states[i];
     s.link = c.at(s.pos);
-    s.meta = m.meta[i];
     all.push_back(std::move(s));
   }
   std::sort(all.begin(), all.end(), [](const ChatState &a, const ChatState &b) { return a.pos < b.pos; });

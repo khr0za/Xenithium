@@ -76,7 +76,6 @@ void answer(KvStore &s, const std::string &session, const Tokens &t, const std::
   m.next_matters = strict;
   for (const int64_t p : at) {
     m.states.push_back({.pos = p, .tier = tier, .min_prompt = p + 1, .mark = true, .key = kv_state_key(c, p, tier, next(p))});
-    m.meta.push_back("meta " + std::to_string(p));
   }
   for (const size_t i : s.commit(c, t, m)) put(m.states[i].key, kState);
 }
@@ -166,7 +165,7 @@ void restart_and_changed_chats() {
   KvStore s(config(d));
   expect(s.stats().chats == 1 && s.sessions().at(0).id == "chat" && s.sessions()[0].level == CacheSource::disk && s.sessions()[0].tokens == 6000, "the list after a restart");
   const auto h = look(s, t);
-  expect(h && h->state.min_prompt == 5953 && h->state.mark && s.state_meta(h->state.key) == "meta 5952", "the state's record");
+  expect(h && h->state.min_prompt == 5953 && h->state.mark, "the state's record");
   expect(comes_back(s, t, 5952, CacheSource::disk), "after a restart a chat comes back from disk");
   expect(comes_back(s, t, 5952, CacheSource::ram), "what came from disk stays in RAM");
   Tokens edited = t;
@@ -267,6 +266,14 @@ void limits() {
   }
   {
     KvStoreConfig c = config(d, &now);
+    c.layout = "a model with other days";
+    c.days = 0.001;
+    now += 3600 * 1000;
+    KvStore(c).sweep();
+    expect(KvStore(config(d, &now)).stats().chats == 4, "each layout's chats have their own days");
+  }
+  {
+    KvStoreConfig c = config(d, &now);
     c.disk_free = [] { return int64_t{1} << 30; };
     KvStore s(c);
     s.sweep();
@@ -314,8 +321,8 @@ void bad_files() {
   }
   KvStore s(config(d));
   fs::remove(first);
-  const auto h = look(s, t);
-  expect(h && bring(s, *h).state == KvLoad::State::failed && s.stats().bad_files == 0 && s.stats().loads_failed == 1 && found(s, t) == 0, "a file that vanished is a miss");
+  const auto h = look(s, t);  // (none when the first sweep saw it already)
+  expect((!h || bring(s, *h).state == KvLoad::State::failed) && s.stats().bad_files == 0 && found(s, t) == 0, "a file that vanished is a miss");
   answer(s, "x", t, {2112, 4096, 5952});
   expect(s.flush(10) && found(KvStore(config(d)), t) == 5952, "the next answer writes the lost files again");
   fs::remove_all(d);
@@ -421,6 +428,18 @@ void two_servers() {
   a.flush(10);
   b.refresh();
   expect(b.sessions().empty() && found(b, t) == 0 && files(d, ".kv").empty(), "a deleted chat is gone for both");
+  // a deletion by another server: this one writes the files again, also under the same record
+  answer(a, "two", t, {8960});
+  a.flush(10);
+  b.refresh();
+  for (const auto &f : files(d, ".kv")) fs::remove(f);
+  b.sweep();
+  expect(found(b, t) == 0, "a sweep forgets files that another server deleted");
+  answer(b, "two", t, {8960});
+  expect(b.flush(10) && found(KvStore(config(d)), t) == 8960, "and the next answer writes them again");
+  a.erase_session("two");
+  b.erase_session("two");
+  a.flush(10), b.flush(10);
   std::vector<std::thread> many;
   for (int i = 0; i < 8; ++i)
     many.emplace_back([&, i] {

@@ -64,14 +64,14 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
     // Kernels, not d2d memcpys the next step's kernels may overtake; the host copy and the kernels on each other's
     // events explicitly (the in-order queue alone did not order a copy and a kernel on the B60, L0 v2)
     std::vector<sycl::event> deps;
-    if (!save) deps.push_back(q.memcpy(stage, r.host[c], total));
+    if (!save) deps.push_back(r.host_ev[c][1] = q.memcpy(stage, r.host[c], total));
     std::vector<sycl::event> done;
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
       done.push_back(save ? k::copy_by_kernel(q, stage + off, dev, n) : k::copy_by_kernel(q, dev, stage + off, n, deps));
       off += n;
     }
-    if (save) q.memcpy(r.host[c], stage, total, done);
+    if (save) r.host_ev[c][0] = q.memcpy(r.host[c], stage, total, done);
   }
 }
 
@@ -202,24 +202,36 @@ std::string Model::store_layout() const {
 model::SnapBytes Model::snap_bytes_of(int id) {
   const SnapRec &r = snaps_.at(static_cast<size_t>(id));
   const SnapMeta m{r.pos, r.rope_delta, r.gdn_par, r.ple.prev};
-  model::SnapBytes b{.id = id, .meta = {reinterpret_cast<const char *>(&m), sizeof m}, .host = {}, .wait = side_copy().fence(), .hold = r.lease};
-  for (int c = 0; c < nc_; ++c) b.host.push_back(static_cast<char *>(r.host[c]));
+  model::SnapBytes b{.id = id, .meta = {reinterpret_cast<const char *>(&m), sizeof m}, .host = {}, .wait = {}, .hold = r.lease};
+  std::vector<sycl::event> copies;
+  for (int c = 0; c < nc_; ++c) {
+    b.host.push_back(static_cast<char *>(r.host[c]));
+    copies.insert(copies.end(), r.host_ev[c].begin(), r.host_ev[c].end());
+  }
+  b.wait = [copies = std::move(copies)]() mutable {
+    for (sycl::event &e : copies) e.wait_and_throw();
+  };
   return b;
 }
 
-model::SnapBytes Model::snap_new(const std::string &meta) {
+model::SnapBytes Model::snap_new() {
+  const int id = snap_slot();
+  if (id < 0) return {};
+  snaps_[static_cast<size_t>(id)].used = true;
+  return snap_bytes_of(id);  // (its wait: a restore of the id's last snapshot may still read the buffers)
+}
+
+size_t Model::snap_meta_bytes() { return sizeof(SnapMeta); }
+
+void Model::snap_set_meta(int id, const std::string &meta) {
   SnapMeta m;
   if (meta.size() != sizeof m) throw std::logic_error("qwen38 model: a stored snapshot of another layout");
   std::memcpy(&m, meta.data(), sizeof m);
-  const int id = snap_slot();
-  if (id < 0) return {};
-  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  SnapRec &r = snaps_.at(static_cast<size_t>(id));
   r.pos = m.pos;
   r.rope_delta = m.rope_delta;
   r.gdn_par = static_cast<int>(m.gdn_par);
   r.ple.prev = m.ple;
-  r.used = true;
-  return snap_bytes_of(id);  // (its wait: a restore of the id's last snapshot may still read the buffers)
 }
 
 void Model::snap_fork(int dst, int src, int id) {

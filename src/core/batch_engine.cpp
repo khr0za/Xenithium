@@ -503,7 +503,8 @@ void BatchEngine::stop() {
     stop_ = true;
   }
   cv_.notify_all();
-  if (thread_.joinable()) thread_.join();
+  if (!thread_.joinable()) return;  // stopped before
+  thread_.join();
   if (store_ && !store_->flush(kStoreFlushS))
     std::fprintf(stderr, "engine: KV store: the last writes did not end in %.0f s: they are lost\n", kStoreFlushS);
 }
@@ -2448,6 +2449,7 @@ void BatchEngine::retire(size_t i, Finish f) {
     }
     free_slots_.push_back(r.slot);
   }
+  ended_ = true;
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.finished_by[static_cast<int>(f)]++;
@@ -3936,7 +3938,8 @@ void BatchEngine::loop() {
   log_at_ = clock::now();
   while (true) {
     const bool idle = active_.empty() && waiting_.empty() && resume_.empty() && loading_.empty() && !inflight.active;
-    const bool only_loads = active_.empty() && !inflight.active && !loading_.empty();  // nothing to compute until a cache is on its slot
+    const bool only_loads = active_.empty() && !inflight.active && !loading_.empty() && !ended_;  // nothing to compute until a cache is on its slot
+    ended_ = false;
     if (idle) switch_phase(LoopClock::Phase::idle);
     if (only_loads) switch_phase(LoopClock::Phase::restore);
     if (idle && !pp2_sum.empty()) {

@@ -53,6 +53,7 @@ struct FakeModel final : core::StepModel {
     int64_t pos = 0;
     uint64_t h = 1;  // the recurrent state
     bool committed = false;
+    uint32_t parity = 0;  // flips with each prefill call and says how to read a snapshot's host bytes (Qwen4's conv windows)
   };
   std::vector<Seq> seq;
   struct Snap {
@@ -66,6 +67,7 @@ struct FakeModel final : core::StepModel {
   int most_running = 0;
   int64_t prefilled = 0;
   std::chrono::microseconds copy_time{0};
+  std::atomic<std::chrono::milliseconds> step_time{std::chrono::milliseconds(0)};
 
   FakeModel(int slots, int64_t capacity, int64_t pool, int64_t full, bool shared_pages)
       : n_slots(slots), chunk(1024), cap(capacity), full_speed(full), share(shared_pages),
@@ -102,6 +104,7 @@ struct FakeModel final : core::StepModel {
   void prefill(int slot, const int32_t *t, int n, int32_t) override {
     feed(slot, t, n);
     seq[static_cast<size_t>(slot)].committed = true;
+    seq[static_cast<size_t>(slot)].parity ^= 1;
     pick = {next_token(slot)};
     prefilled += n;
   }
@@ -109,6 +112,7 @@ struct FakeModel final : core::StepModel {
   void prefill_logits(std::vector<float> &) override {}
   void step(const std::vector<int> &slots, const int32_t *t) override {
     most_running = std::max(most_running, static_cast<int>(slots.size()));
+    std::this_thread::sleep_for(step_time.load());
     pick.clear();
     for (size_t i = 0; i < slots.size(); ++i) {
       feed(slots[i], t + i, 1);
@@ -143,7 +147,7 @@ struct FakeModel final : core::StepModel {
     s.s = seq[static_cast<size_t>(slot)], s.used = true;
     for (int c = 0; c < kCards; ++c)
       for (size_t i = 0; i < s.host[c].size(); i += 8) {
-        const uint64_t v = mix(s.s.h, i + static_cast<size_t>(c));
+        const uint64_t v = mix(s.s.h + s.s.parity, i + static_cast<size_t>(c));
         std::memcpy(s.host[c].data() + i, &v, 8);
       }
     return id;
@@ -156,7 +160,7 @@ struct FakeModel final : core::StepModel {
       for (size_t i = 0; i < s.host[c].size(); i += 8) {
         uint64_t v;
         std::memcpy(&v, s.host[c].data() + i, 8);
-        same &= v == mix(s.s.h, i + static_cast<size_t>(c));
+        same &= v == mix(s.s.h + s.s.parity, i + static_cast<size_t>(c));
       }
     CHECK(same);
     seq[static_cast<size_t>(slot)] = s.s;
@@ -170,7 +174,7 @@ struct FakeModel final : core::StepModel {
     snap_restore(dst, id);
   }
 
-  std::optional<StoreShape> store_shape() const override { return StoreShape{"fake", {64 * kRowBytes, 64 * kRowBytes}, {4096, 4096}}; }
+  std::optional<StoreShape> store_shape() const override { return StoreShape{"fake", {64 * kRowBytes, 64 * kRowBytes}, {4096, 4096}, sizeof(Seq)}; }
   std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const override {
     std::vector<StoreRun> v;
     xenithium::model::add_page_runs(v, const_cast<uint64_t *>(kv[card].data()), 64 * kRowBytes, pages, slot, page0, n);
@@ -190,13 +194,12 @@ struct FakeModel final : core::StepModel {
     for (auto &h : s.host) b.host.push_back(h.data());
     return b;
   }
-  StoreState store_state_new(const std::string &meta) override {
+  StoreState store_state_new() override {
     const int id = free_snap();
-    Snap &s = *snaps[static_cast<size_t>(id)];
-    std::memcpy(&s.s, meta.data(), sizeof s.s);
-    s.used = true;
+    snaps[static_cast<size_t>(id)]->used = true;
     return store_state(id);
   }
+  void store_state_meta(int id, const std::string &meta) override { std::memcpy(&snaps.at(static_cast<size_t>(id))->s, meta.data(), sizeof(Seq)); }
 };
 
 struct Sink final : core::EventSink {
@@ -341,6 +344,58 @@ void restart_continues(bool share) {
   CHECK(rc.source == core::CacheSource::disk && rc.cached >= 1024 && rc.cached <= 4600);
 }
 
+// The state file is there and the chat's record is not (a crash between the two). The prompt is read again in other
+// pieces, so the state's bytes differ from the file's, and the record is written new.
+void another_cut_of_the_prompt() {
+  Dir d;
+  Setup s;
+  const auto p1 = text(5, 5000);
+  std::vector<int32_t> reply;
+  {
+    Server a(d.path, s);
+    reply = a.ask("cut", p1, 6).tokens;
+  }
+  for (const auto &f : fs::recursive_directory_iterator(d.path))
+    if (f.path().parent_path().filename() == "chats") fs::remove(f.path());
+  {
+    Server b(d.path, s);
+    b.model.chunk = 4096;
+    CHECK(b.ask("cut", p1, 6).cached == 0);
+  }
+  Server c(d.path, s);
+  const auto p2 = next_turn(p1, reply, 6);
+  const auto r = c.ask("cut", p2, 6);
+  CHECK(r.source == core::CacheSource::disk && r.tokens == expected(p2, 6));
+}
+
+// A block that the chat shares with another one is deleted while it runs: it is stored again at the end.
+void shared_blocks_deleted_meanwhile() {
+  Dir d;
+  Setup s;
+  const auto common = text(70, 3000);
+  auto with = [&](uint32_t seed) {
+    auto p = common;
+    const auto own = text(seed, 2000);
+    p.insert(p.end(), own.begin(), own.end());
+    return p;
+  };
+  const auto p = with(72);
+  std::vector<int32_t> reply;
+  {
+    Server a(d.path, s);
+    a.ask("first", with(71), 4);
+    a.model.step_time = std::chrono::milliseconds(2);
+    const uint64_t id = a.send("second", p, 60);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    a.engine.delete_session("first");
+    reply = a.sink.wait(id).tokens;
+  }
+  Server b(d.path, s);
+  const auto p2 = next_turn(p, reply, 73);
+  const auto r = b.ask("second", p2, 6);
+  CHECK(r.source == core::CacheSource::disk && r.cached >= 4900 && r.tokens == expected(p2, 6));
+}
+
 void idle_chat_leaves_to_ram() {
   Dir d;
   Setup s;
@@ -405,6 +460,15 @@ void deleted_session_is_gone() {
   CHECK(!a.engine.delete_session("never"));
   const auto r = a.ask("x", p2, 8);
   CHECK(r.cached == 0 && r.tokens == expected(p2, 8));
+  // deleted while it runs: no file stays
+  a.model.step_time = std::chrono::milliseconds(2);
+  const uint64_t id = a.send("y", text(52, 5000), 60);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  a.engine.delete_session("x");
+  a.engine.delete_session("y");
+  a.sink.wait(id);
+  a.engine.stop();
+  for (const auto &f : fs::recursive_directory_iterator(d.path)) CHECK(f.path().extension() != ".kv");
 }
 
 void bad_file_costs_time_only() {
@@ -477,6 +541,8 @@ void stress(bool share, uint32_t seed) {
 int main() {
   restart_continues(false);
   restart_continues(true);
+  another_cut_of_the_prompt();
+  shared_blocks_deleted_meanwhile();
   idle_chat_leaves_to_ram();
   preempted_stream_comes_back();
   admission_keeps_full_speed();
