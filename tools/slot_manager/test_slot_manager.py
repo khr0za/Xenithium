@@ -200,30 +200,83 @@ class SlotManagerTest(unittest.TestCase):
     def test_a_quiet_card_is_not_read(self):
         reads, joules = [], iter(range(0, 10**6, 100))
         self.m.read_energy = lambda card: (reads.append(card), next(joules))[1]
+        self.m.read_temps = lambda card: (50, 60)
         self.m.config["low_power_state"] = os.path.join(self.tmp, "state.{}")
         self.assertEqual(self.chat("a")[0], 200)
         self.m.nodes = [("/dev/dri/not-there", 0)] * 8
         card = lambda: self.call("GET", "/manager/state")[1]["cards"][0]
         ended = lambda: not self.m.replicas[0].inflight  # A client has its answer a moment earlier.
         self.until(ended)
-        self.m.read_watts()  # The last read, if the loop saw the first request.
+        self.m.read_sensors()  # The last read, if the loop saw the first request.
         reads.clear()
-        self.m.read_watts()
+        self.m.read_sensors()
         self.assertEqual((reads, card()["asleep"]), ([], None))
         t, _ = self.hold("a", 2)
         self.until(lambda: self.m.replicas[0].inflight)
-        self.m.read_watts()
-        self.m.read_watts()
+        self.m.read_sensors()
+        self.m.read_sensors()
         now = card()
         self.assertEqual((now["asleep"], now["watts_note"], now["watts"] > 0), (False, None, True))
         t.join()
         self.until(ended)
-        self.m.read_watts()  # One time after the end.
+        self.m.read_sensors()  # One time after the end.
         count, last = len(reads), card()
-        self.m.read_watts()
+        self.m.read_sensors()
         pathlib.Path(self.tmp, "state.0").write_text("in use but quiet, low power\n")
-        self.assertEqual((len(reads), card()), (count, {**last, "asleep": True}))
+        self.assertEqual((len(reads), card()), (count, {**last, "asleep": True, "state": "asleep", "activity": "asleep"}))
         self.assertLess(abs(last["watts_at_ms"] / 1000 - time.time()), 10)
+
+    def test_a_saved_chat_keeps_its_weights_when_a_name_moves(self):
+        new = os.path.join(self.tmp, "new")
+        os.mkdir(new)
+        self.assertEqual(self.chat("b", session_id="s1")[0], 200)
+        self.assertEqual(self.chat("d", session_id="s1")[0], 200)  # The client chose another name itself.
+        self.assertEqual(self.chat("b", session_id="s1")[0], 200)
+        old = self.m.sessions.rows["s1"].copy()
+        self.m.specs["c"]["path"] = self.m.specs["b"]["path"]  # Now "c" has the old weights, and "b" new ones.
+        for k in self.m.specs:
+            if k != "c":
+                self.m.specs[k]["path"] = new
+        status, data = self.chat("b", session_id="s1")
+        self.assertEqual((status, data["error"]["type"], data["was"], data["now"]), (409, "model_changed", "c", "b"))
+        self.assertEqual(self.chat("c", session_id="s1")[0], 200)
+        self.m.sessions.rows["s1"] = old
+        self.assertEqual(self.chat("b", session_id="s1", accept_model_change=True)[0], 200)
+        self.assertEqual(self.chat("b", session_id="s1")[0], 200)
+        # A chat of an older version of the service has no path in its row. Then moved_names helps.
+        self.m.config["moved_names"] = {"b": "c"}
+        self.m.sessions.rows["s2"] = {"model": "c", "models": ["c"], "slot": 0, "turns": 1, "tokens": 1, "last_cached_tokens": 0, "last_used_at_ms": old["last_used_at_ms"]}
+        self.assertEqual(self.chat("b", session_id="s2")[1]["error"]["type"], "model_changed")
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"model": "b", "messages": []}), {"Authorization": f"Bearer {KEY}"})
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, resp.getheader("X-Model-Moved")), (200, "b means b now, before it was c"))
+        conn.close()
+
+    def test_two_weight_folders_that_the_store_cannot_tell_apart(self):
+        spec = {}
+        for name in ("one", "two"):
+            folder = os.path.join(self.tmp, name)
+            os.mkdir(folder)
+            pathlib.Path(folder, "model.safetensors").write_text("x")
+            os.utime(os.path.join(folder, "model.safetensors"), (1000, 1000))
+            spec[name] = {"path": folder, "kv_store": True}
+        self.m.specs = spec
+        self.assertRaises(SystemExit, self.m.check_store)
+        os.utime(os.path.join(folder, "model.safetensors"), (1000, 1001))
+        self.m.check_store()
+
+    def test_streams_and_pool_come_from_the_entry(self):
+        self.m.specs["b"].update(max_streams=8, kv_pool_tokens=7000)
+        self.assertEqual(self.chat("b")[0], 200)
+        r = self.m.replicas[0]
+        args = r.proc.args
+        self.assertEqual((args[args.index("--slots") + 1], args[args.index("--kv-pool-tokens") + 1], r.engine_slots), ("8", "7000", 8))
+        r.agents, r.inflight = 5, 5
+        self.assertTrue(self.m.fits(r, 1, agent=True))
+        r.agents, r.inflight = 6, 6
+        self.assertEqual((self.m.fits(r, 1, agent=True), self.m.fits(r, 1)), (False, True))
+        r.agents = r.inflight = 0
 
     def test_big_model_loads_only_on_request_and_drains(self):
         self.assertEqual(self.chat("big")[1]["error"]["type"], "model_not_loaded")
@@ -780,7 +833,7 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual(self.chat("a", priority="agent")[0], 503)
 
     def test_chats_go_first_and_agents_leave_streams_free(self):
-        self.m.agent_rules.update(streams=2, kv_share=0.75)
+        self.m.specs["a"]["agent_streams"] = 2
         done = []
         def ask(name, **more):
             t = threading.Thread(target=lambda: done.append((name, self.chat("a", 0.6, **more)[0])))

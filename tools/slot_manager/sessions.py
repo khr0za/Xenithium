@@ -16,6 +16,7 @@ class Sessions:
 
     def __init__(self, path, keep_days):
         self.path, self.keep_days, self.dirty = path, keep_days, False
+        self.asked = {}  # {id: (the model name that the client sent, the folder of its weights)}, until used() writes it into the row
         self.rows, self.pending = {}, {}  # {id: row}, and {model: [ids whose cache the engine must still delete]}
         if os.path.exists(path):
             with open(path) as f:
@@ -34,6 +35,8 @@ class Sessions:
             row.update(tokens=None, last_cached_tokens=None)
             row.pop("stored", None)
         row.update(model=model, slot=slot, last_used_at_ms=now_ms())
+        if sid in self.asked:
+            row["asked"], row["path"] = self.asked.pop(sid)
         self.dirty = True
 
     def answered(self, sid, tokens, cached, stored):

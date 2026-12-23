@@ -18,7 +18,8 @@ python3 tools/slot_manager/mock_manager.py --port 8100 --load-s 20 --idle-minute
 It needs Python 3 only: no GPU, no model files. `--load-s` is the time of each load, `--tok-s` the speed of each answer.
 `--foreign 3` shows slot 3 as used by another program. `--all-models` also offers the 8-card model, which is not installed yet.
 `--kv-tokens 20000` makes the cache memory small: then a few chats at the same time make a queue. The model list is the real `models.json`.
-In the mock, the text of the answer, the watts and the VRAM are not real.
+Holds work in the mock as in the real server. `--script 3` shows slot 3 as held by a script, `--held-program 1` lets a program stay on card 1 after a hold, and `--hold-minutes 1` makes the longest hold short.
+In the mock, the text of the answer, the watts and the VRAM are not real. `example_state.json` has one state with every kind of card.
 
 ## Words
 
@@ -74,6 +75,7 @@ One entry for each variant. The site can group them by `root`.
 - `speed.streams`: tokens per second of all streams together in the speed test (1, 4, 8 and 16 streams, temperature 0, mostly code and technical tasks). `speed.prompt`: how fast it reads a prompt.
   `speed.normal_chat`: about the speed that one user sees with everyday questions and the default settings. It is lower, because the drafter guesses less of such a text. `null` or missing: not measured.
 - `kv_limit_tokens`: the cache memory of one copy at full speed.
+- `max_streams`: how many requests one copy runs at the same time. More wait in the queue. It is `max_streams` of the entry in `models.json`, and the pool of its KV memory is `kv_pool_tokens` there.
 - `kld`, `speed`, `long_chats` and `kv_limit_tokens` are `null` if nobody measured this variant.
 - `loads_on_request`: a chat request loads this model by itself. The 8-card model is `false`: it loads only with `POST /manager/load`.
 - `last_error`: `{"at_ms", "message"}` of the last failed load, until the next load.
@@ -248,6 +250,7 @@ The answer is 200 (`active`) or 202 (`queued`):
 5. One pair of cards always stays possible for chats. A hold that takes the last pair needs `"yield_to_chats": true`, else 400 `needs_yield`. When a chat then waits for cards, `handoff` comes with `why: "chat"`, and the holder has 60 seconds.
 6. The service never stops the program of a holder. After the end of a hold, its cards become free when no program of the hold has them open.
 7. Cards in `reserved` slots get no hold: 409 `reserved`.
+   A script with the old lock file, and a program without a hold, keep their cards until they end. A hold for these cards waits.
 8. A queued asker must ask for its hold (`GET` with the secret) at least every 10 minutes. Else the request leaves the queue (`not_asked_for`).
 9. The holds survive a restart of the service, with their locks.
 
@@ -257,7 +260,7 @@ A chat request has a class: `"priority": "chat"` (the default, a person) or `"pr
 
 1. An agent request loads its model on a free slot, or in place of a model that no person used in the last 15 minutes. A chat and a `POST /manager/load` count as a person.
 2. An agent request that waits never makes `api_waits.sh` give 0, so no test stops for it. Agents also start no second copy of a model.
-3. In each queue, chats are before agents. Agents get at most 12 streams of one copy, and at most 75% of its KV memory. One agent request alone can use more.
+3. In each queue, chats are before agents. Agents get at most three quarters of the streams of one copy (12 of 16, or 6 of 8), and at most 75% of its KV memory. One agent request alone can use more.
 4. If a chat needs cards, and a slot has only requests of agents: no new agent request starts there, and the running ones get 60 seconds. Then they end with the error below, and the model of the chat loads.
    The same 60 seconds count for agents when a person unloads or replaces a model.
 5. An agent request that waits longer than 10 minutes ends with the same error.
@@ -271,7 +274,7 @@ For the client of an agent:
 - A stream gets its status 200 after about one second of waiting. Every later error comes as the last event of the stream, also `try_again`: when the 10 minutes are over, or when a chat takes the cards during the answer. So read the last event, not only the HTTP status.
 - A stream that ends without `[DONE]` is never a complete answer.
 
-The numbers are in `agents` in `models.json`: `chat_minutes`, `streams`, `kv_share`, `end_s`, `wait_minutes`.
+The numbers are in `agents` in `models.json`: `chat_minutes`, `stream_share`, `kv_share`, `end_s`, `wait_minutes`. An entry can have its own number: `agent_streams`.
 
 When the KV store is full, the chats of agents go first. The engine does this, and it needs the release after `fb30b631`. Until then, the oldest chat goes first.
 
@@ -348,6 +351,12 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 | 401 | `authentication_error` | no key, or a wrong key |
 | 404 | `not_found` | no such call or session |
 | 409 | `confirm_needed` | see `must_unload` |
+| 409 | `model_changed` | the name means other weights now than at the start of this chat. See "Names that move" |
+| 400 | `needs_yield` | a hold for the last pair of cards needs `yield_to_chats: true` |
+| 403 | `wrong_secret` | the secret of a hold is wrong or missing |
+| 409 | `handoff` | no renewal: somebody else asks for these cards. `hold` has the details |
+| 409 | `hold_not_active` | no renewal: the hold is over, or still in the queue |
+| 409 | `reserved` | these cards are kept for somebody |
 | 409 | `model_not_loaded` | the 8-card model loads only with `POST /manager/load` |
 | 429 | `queue_full` | too many requests wait for this model |
 | 502 | `load_failed` | the model did not start |
@@ -371,12 +380,21 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 - `POST /manager/reserve {"slots": [2, 3], "note": "training"}` keeps slots free of models. `POST /manager/release {"slots": [2, 3]}` ends that.
 - `GET /manager/status` is the same as `/manager/state`.
 
+## Names that move
+
+A name in `models.json` can get a new meaning, for example when the original version of a model comes beside its abliterated version. A saved chat then does not go on with other weights without a sign:
+
+- The manager remembers for each `session_id` which name the client sent and which weights it got. If the same name now gives other weights, the answer is 409 `model_changed` with `was` (the name that gives the old weights now) and `now`. Send `model: <was>` to go on as before, or `"accept_model_change": true` in the body to go on with the new model. A client that sends another name itself gets no error.
+- A name in `moved_names` of `models.json` (`{"<name>": "<the name that has its old weights now>"}`) also works for chats of an older version of the service. Each answer to such a name has the header `X-Model-Moved` with one line of text, also without a session.
+- The KV store never gives the cache of one model to another one: its folder name comes from the names, sizes and times of the weight files. The service does not start if two models with `kv_store` have files that are equal in all three.
+
 ## Logs
 
 The manager writes one line for each event to the journal of its service: `journalctl -u asrock-llm`. No line has the text of a chat, the API key or the name of a session.
 
 - **Loads and unloads:** `loading <model> on slots ...`, `ready <model> ... after N s`, `stopping <model> on slots ...: <reason>`, `stopped`, `load of <model> waits for cards`, `load of <model>: <why it failed>`.
 - **Reasons of `stopping`:** `exchange for <new model>, slots: <state of each slot>`, `unload call`, `no request for 15 minutes`, `reservation`, `it exited`, `failed load`, `the service stops`.
+- **Holds:** `hold <step> id=... cards=... count=... who=...`. The steps: `asked`, `began`, `renewed`, `renewal refused`, `asked for by somebody else`, `must be released`, `can stay, no chat waits`, `over, still in use`, `ended` (with `why` and `held_s`). The purpose and the secret are not in the log.
 - **Power limit:** `card N: the power limit was 175 W, set to 150 W`.
 - **Requests:** `request` and then `key=value` fields. A field without a value is not in the line.
 

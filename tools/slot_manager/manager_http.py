@@ -36,6 +36,7 @@ class ManagedHandler(Handler):
     manager = None
     api_key = None
     retry_after = None
+    moved = None  # A note for the client: the name that it sent means another model now.
     note = None  # The numbers of a chat request, for its log line.
 
     def authorized(self):
@@ -62,6 +63,9 @@ class ManagedHandler(Handler):
         if self.retry_after:
             self.send_header("Retry-After", str(self.retry_after))
             self.retry_after = None
+        if self.moved:
+            self.send_header("X-Model-Moved", self.moved)
+            self.moved = None
         super().end_headers()
 
     def reply(self, status, obj):
@@ -95,6 +99,10 @@ class ManagedHandler(Handler):
                 self.reply(200, {"options": m.catalog.option_list(self.ids(name)[0] if name else None)})
             elif path == "/manager/sessions":
                 self.reply(200, m.session_list())
+            elif path == "/manager/holds":
+                self.reply(200, m.holds.show())
+            elif path.startswith("/manager/holds/"):
+                self.reply(200, m.holds.show(path.removeprefix("/manager/holds/"), self.headers.get("X-Hold-Secret")))
             elif path.startswith("/manager/sessions/"):
                 self.reply(200, m.session_list(unquote(path.removeprefix("/manager/sessions/"))))
             else:
@@ -114,7 +122,7 @@ class ManagedHandler(Handler):
             self.refuse(e)
 
     def do_POST(self):
-        self.arrived, self.note, self.sent_model = time.monotonic(), None, None
+        self.arrived, self.note, self.sent_model, self.moved = time.monotonic(), None, None, None
         self.request_id = self.headers.get("X-Request-Id") or ""
         if not VALID.fullmatch(self.request_id):
             self.request_id = uuid.uuid4().hex
@@ -122,7 +130,8 @@ class ManagedHandler(Handler):
             return
         path = urlsplit(self.path).path
         action = path.removeprefix("/manager/")
-        if path not in CHATS and (action == path or action not in ("load", "unload", "cancel", "reserve", "release")):
+        hold = re.fullmatch(r"holds(?:/([^/]+)/(renew|release|take_back))?", action)
+        if path not in CHATS and not hold and (action == path or action not in ("load", "unload", "cancel", "reserve", "release")):
             return self.not_found()
         body = self.read_body()
         if body is None:
@@ -137,6 +146,8 @@ class ManagedHandler(Handler):
             if path in CHATS:
                 self.sent_model = req.get("model")
                 self.generate(req, body)
+            elif hold:
+                self.hold(req, *hold.groups())
             else:
                 getattr(self, action)(req)
         except Refused as e:
@@ -191,6 +202,14 @@ class ManagedHandler(Handler):
         self.manager.release(req.get("slots"))
         self.reply(200, self.manager.state())
 
+    def hold(self, req, hid, step):
+        holds = self.manager.holds
+        if hid is None:
+            out = holds.ask(req)
+        else:
+            out = holds.take_back(hid) if step == "take_back" else getattr(holds, step)(hid, req)
+        self.reply(202 if out["state"] == "queued" else 200, out)
+
     # ---- a chat request
 
     def generate(self, req, body):
@@ -198,7 +217,11 @@ class ManagedHandler(Handler):
         session = req.get("session_id") or self.headers.get("X-Session-Id")
         if session is not None and not (isinstance(session, str) and VALID.fullmatch(session)):
             raise Refused(400, "invalid_request_error", "session_id must be 1 to 128 of the characters A-Z a-z 0-9 . _ : @ -")
-        model = m.choose_loaded(self.ids(req.get("model")), session)
+        name = req.get("model")
+        model = m.choose_loaded(self.ids(name), session)
+        accepted = self.flags(req, accept_model_change=False)["accept_model_change"]
+        req.pop("accept_model_change", None)
+        self.moved = m.check_same_model(session, name, model, accepted)
         req["model"] = model
         if session:
             req["session_id"] = session

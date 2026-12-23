@@ -19,6 +19,9 @@ MemoryMax=400G
 OOMScoreAdjust=500
 ExecStartPre=@SERVE@/stop_dp4.sh @SERVE@/run-manager
 ExecStart=@SERVE@/start_manager.sh
+# systemd keeps the lock files of the holds (holds.py) while the service restarts, so no script takes the cards of a holder in that time.
+NotifyAccess=main
+FileDescriptorStoreMax=16
 KillMode=mixed
 TimeoutStopSec=120
 Restart=always
