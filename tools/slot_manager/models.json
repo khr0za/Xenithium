@@ -65,6 +65,7 @@
       ]
     },
     "qwen38-27b": {
+      "server": "/home/agents/asrock-llm/build/xenithium-d57cc713/xenithium-server",
       "slots": 1,
       "streams": 4,
       "context": 262144,
@@ -75,7 +76,8 @@
       "path": "/home/agents/asrock-llm/models/Qwen3.8-27B-BF16-verified",
       "env": {
         "XEN_MODEL_ENV": "",
-        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/qwen3.8-27b-dspine-b16"
+        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/qwen3.8-27b-dspine-b16",
+        "XEN_W8_PF_A8": "off"
       },
       "args": [
         "--tp",
@@ -83,15 +85,11 @@
         "--slots",
         "16",
         "--kv",
-        "int8",
+        "bf16",
         "--dense-bytes",
         "1",
-        "--drafter-int4",
-        "1",
-        "--draft-vocab",
-        "98304",
-        "--drafter-mtp-from",
-        "0"
+        "--reserve",
+        "3.0"
       ]
     },
     "deepseek-v4.1-flash": {

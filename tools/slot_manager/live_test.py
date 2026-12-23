@@ -314,6 +314,9 @@ def step_context():
     watts("before the load")
     if call("GET", "/manager/status")[1]["models"] and model.startswith("deepseek"):
         print("load", call("POST", "/manager/load", {"model": model})[0], flush=True)
+    r = chat(model, "What is the capital of France? Answer in one word.", 2000, 120)
+    print("PASS" if "paris" in r["text"].lower() else "FAIL", f"loaded on request and answered in {r['end']-r['start']:.0f} s", flush=True)
+    show(r)
     line = lambda i: f"Entry {i:05d}: the depot stores {i * 37 % 1009} crates.\n"
     first = chat(model, "".join(line(i) for i in range(1000)) + "Reply with OK.", 8, 120)
     show(first)
@@ -325,13 +328,14 @@ def step_context():
         n = int(tokens / per_line)
         lines = [f"Report of {tokens} tokens.\n"] + [line(i) for i in range(n)]
         lines[20], lines[-20] = "The secret word is marmalade.\n", "The gate code is 7315.\n"
-        r = chat(model, "".join(lines) + "What is the secret word, and what is the gate code? Reply with both.", 3000)
+        r = chat(model, "".join(lines) + "What is the secret word, and what is the gate code? Reply with both.", 6000)
         ok = "marmalade" in r["text"].lower() and "7315" in r["text"]
         print("PASS" if ok else "FAIL", model, f"first token after {ttft(r):.1f} s", r["usage"], flush=True)
         show(r)
         return r
 
     mid = ask(60000)
+    sums((model,), 4)
     # Time = a*n + b*n*n through the two points. 220 s stay for the answer, the refusal check, the unload and the stop.
     (n1, t1), (n2, t2) = ((r["usage"]["prompt_tokens"], ttft(r)) for r in (first, mid))
     b = max(0, (t2 / n2 - t1 / n1) / (n2 - n1))
