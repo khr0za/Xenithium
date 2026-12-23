@@ -31,6 +31,7 @@
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/gemm/w8g32.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
@@ -511,6 +512,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     throw std::invalid_argument("qwen35 model: a BF16 checkpoint takes no adapter (the adapter paths run on the int4 Linears)");
   if (opt.dense_bytes != 1 && opt.dense_bytes != 2) throw std::invalid_argument("qwen35 model: dense_bytes 1 or 2");
   apply_arch_options();
+  // The int8 weights read prompts on int8 activations, one scale per row and 128 columns (XEN_W8_PF_A8=off: bf16 activations).
+  if (cfg_.w_dense && opt.dense_bytes == 1) k::w8g32_pf_default_a8(k::W8PfA8::group);
   const int C = static_cast<int>(fab.size());
   if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
   // every card's share, or none: a card past the list would keep no room for the tower and pass the KV checks

@@ -1,11 +1,13 @@
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 
+#include <algorithm>
 #include <optional>
 
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/flint/moe.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/gemm/w8g32.hpp"
 
 namespace xenithium::arch::qwen35 {
 
@@ -33,6 +35,8 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
     v.scratch_bytes += flint::moe_rows_card_bytes(cfg, dims.cards, opt.prefill_chunk) +
                        kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, dims.cards));
   if (opt.prefill_w4_a8) v.scratch_bytes += kernels::w4a16_pf_a8_scratch_bytes(opt.prefill_chunk, prefill_a8_max_k(cfg));
+  if (cfg.w_dense && opt.dense_bytes == 1)  // (w8g32_pf's int8 activations: allocated by the first prompt)
+    v.scratch_bytes += kernels::w8g32_pf_a8_scratch_bytes(opt.prefill_chunk, std::max(cfg.hidden, cfg.inter / dims.cards));
   if (!eight_rows && !cfg.w_dense) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, dims.cards));  // (Model::a8_rows_init)
   return v;
 }

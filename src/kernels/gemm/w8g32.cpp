@@ -335,7 +335,7 @@ sycl::event launch_pf_a8(sycl::queue &q, const Job &job, const PfA8 &a8, bool ro
 
 // w8g32_pf_set_a8's own activation scratch, by device: codes [m][k] and scales, grown on demand (prefill calls are
 // host-ordered per card).
-// XEN_W8_PF_A8 (off | row | group; unset or empty = off) sets the mode at its first use, w8g32_pf_set_a8 after that.
+// XEN_W8_PF_A8 (off | row | group; unset or empty = off) sets the mode at its first use, w8g32_pf_set_a8 or _default_a8 after that.
 W8PfA8 pf_a8_from_env() {
   const char *e = std::getenv("XEN_W8_PF_A8");
   const std::string_view v = e ? e : "";
@@ -411,6 +411,11 @@ sycl::event w8g32_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
 
 void w8g32_pf_set_a8(W8PfA8 mode) { pf_a8_mode() = mode; }
 W8PfA8 w8g32_pf_a8() { return pf_a8_mode(); }
+void w8g32_pf_default_a8(W8PfA8 mode) {
+  const char *e = std::getenv("XEN_W8_PF_A8");
+  if (!e || !*e) pf_a8_mode() = mode;
+}
+size_t w8g32_pf_a8_scratch_bytes(int m, int k) { return static_cast<size_t>(m) * static_cast<size_t>(k) + pf_a8_scales(m, k) * 4; }
 
 sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, const PfA8 *a8) {
   if (m < 1 || lda < w.k || lda % 8) throw std::invalid_argument("w8g32_pf: bad m / lda");
