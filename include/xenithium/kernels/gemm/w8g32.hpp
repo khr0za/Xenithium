@@ -19,6 +19,18 @@ namespace xenithium::kernels {
 sycl::event w8g32_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
 
 // pf_dense's contract (row stride lda, PfOut f32 and / or b16, no PfOut::gate), any m >= 1.
-sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out);
+// W8A8 (another numerics than the bf16 activations'): with a8, or with w8g32_pf_set_a8 on, a call of 33+ rows quantises
+// its rows to int8 (pf_a8_quantize) and runs s8 x s8 DPAS, one int32 sum per 32-k group. A call of 1-32 rows stays on the
+// bf16 activations, the decode's bits, unless a8 holds its codes already (PfA8::ready).
+sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out,
+                     const PfA8 *a8 = nullptr);
+
+// The activation codes of the calls that bring no PfA8 (process-wide). off: bf16 activations (the default). row: one scale
+// per row over the whole k (k <= 10,240). group: one scale per (row, 128 k), closer to the bf16 activations. The scratch is
+// the kernel's own, m x k bytes of the largest call per card, allocated by the first call that needs it (the memory plan
+// does not count it).
+enum class W8PfA8 : uint8_t { off, row, group };
+void w8g32_pf_set_a8(W8PfA8 mode);
+W8PfA8 w8g32_pf_a8();
 
 }  // namespace xenithium::kernels

@@ -1,9 +1,14 @@
 #include "xenithium/kernels/gemm/w8g32.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
+
+#include "xenithium/kernels/tile/dpas_int8.hpp"
 
 namespace xenithium::kernels {
 
@@ -11,6 +16,8 @@ template <int M, int CH, int HS, int KS>
 class W8G32Rows;
 template <int NT>
 class W8G32Pf;
+template <int NT>
+class W8G32PfA8;
 
 namespace {
 
@@ -255,6 +262,144 @@ sycl::event launch_pf(sycl::queue &q, const Job &job, bool rows_first) {
   });
 }
 
+// ---- 33+ rows on int8 activations (PfA8) ------------------------------------------------------------------------------
+// launch_pf's work-group with the codes as s8 operands in SLM and one s8 x s8 DPAS per 32 k. A row's int8 codes carry one
+// fp32 scale per 128-k group (or one per row: PfA8::row). Per tile and 128-k group: t = sum over its 32-k groups of
+// float(int32 sum) x weight scale, then acc = fma(t, activation scale, acc).
+// The int32 sums reach fp32 without a convert (it would cost the fold as much again as the fma does): each DPAS starts at
+// the bits of kMagic = 1.5 x 2^23, and |sum| <= 32 x 127 x 127 < 2^22, so its int32 result read as fp32 is kMagic + sum
+// exactly; t starts at -kMagic x (the group's weight scales summed) and the fmas cancel it. What rounds is t near
+// 4 kMagic x scale: at most 2 units of the int32 sum per fma, far under the activations' own rounding.
+// Registers of 128 (modeled, NT = 2): acc 32, t 32, sum 8, A 8 + the next group's 8, one SLM operand 8, the next block's
+// codes 8, scales 2 = 106.
+constexpr float kMagic = 12582912.f;
+constexpr int32_t kMagicBits = 0x4B400000;
+
+// The two stored 16-k VNNI-2 blocks of a 32-k group as one VNNI-4 s8 operand (pf_dense.cpp's to_s8_operand_dw).
+inline esimd::simd<int8_t, kPair> s8_operand(esimd::simd<int8_t, kPair> codes) SYCL_ESIMD_FUNCTION {
+  esimd::simd<uint16_t, kPair / 2> raw = codes.template bit_cast_view<uint16_t>().read();
+  esimd::simd<uint32_t, kPair / 4> out;
+#pragma unroll
+  for (int k4 = 0; k4 < 8; ++k4) {
+    const esimd::simd<uint32_t, 16> lo = raw.template select<16, 1>(2 * k4 * 16);
+    const esimd::simd<uint32_t, 16> hi = raw.template select<16, 1>((2 * k4 + 1) * 16);
+    out.template select<16, 1>(k4 * 16) = lo | (hi << 16);
+  }
+  return out.template bit_cast_view<int8_t>().read();
+}
+
+template <int NT>
+sycl::event launch_pf_a8(sycl::queue &q, const Job &job, const PfA8 &a8, bool rows_first) {
+  constexpr int kWg = 16, MB = 16, kAcc = MB * kW, kOps = kGroup / kI8G32;
+  static_assert(NT * kOps <= kWg, "one staged operand per item");
+  const Job J = job;
+  const int8_t *aq = a8.q;
+  const float *as = a8.s;
+  const int k = J.full * kGroup + J.tail * kI8G32, lds = a8.row ? 0 : pf_a8_ld(J.m);
+  const int rbs = (J.m + kWg * MB - 1) / (kWg * MB), cbs = (J.tiles + NT - 1) / NT;
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<W8G32PfA8<NT>>(sycl::nd_range<1>(static_cast<size_t>(rbs) * cbs * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * NT * kOps * kPair>();
+      const int gid = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+      const int rb = rows_first ? gid / cbs : gid % rbs, cb = rows_first ? gid % cbs : gid / rbs;
+      const int m0 = (rb * kWg + lid) * MB, t0 = cb * NT, blocks = J.full + (J.tail > 0 ? 1 : 0);
+      const bool rows = m0 < J.m;
+      const auto ops_of = [&](int g) SYCL_ESIMD_FUNCTION -> int { return g < J.full ? kOps : J.tail; };
+      // this item stages operand lid % kOps of tile lid / kOps; a block's codes are on their way while the one before computes
+      const int st = t0 + lid / kOps, so = lid % kOps;
+      const auto stages = [&](int g) SYCL_ESIMD_FUNCTION -> bool { return lid < NT * kOps && st < J.tiles && g < blocks && so < ops_of(g); };
+      const auto slm_at = [&](int g, int op) SYCL_ESIMD_FUNCTION -> uint32_t { return static_cast<uint32_t>(((g & 1) * NT * kOps + op) * kPair); };
+      const unsigned aw = static_cast<unsigned>(k - 1), ah = static_cast<unsigned>(J.m - 1);
+      const auto load_aq = [&](int k0) SYCL_ESIMD_FUNCTION { return esimd::load_2d<uint32_t, 8, MB>(reinterpret_cast<const uint32_t *>(aq), aw, ah, aw, k0 / 4, m0); };
+      esimd::simd<float, NT * kAcc> acc(0.f);
+      esimd::simd<int8_t, kPair> codes;
+      if (stages(0)) esimd::slm_block_store<int8_t, kPair>(slm_at(0, lid), s8_operand(load_codes(J, code_at(J, 0, st, so))));
+      if (stages(1)) codes = load_codes(J, code_at(J, 1, st, so));
+      esimd::simd<uint32_t, MB * 8> a_next;
+      if (rows) a_next = load_aq(0);
+      for (int g = 0; g < blocks; ++g) {
+        esimd::barrier();
+        if (rows) {
+          const int ops = ops_of(g);
+          esimd::simd<float, NT * kAcc> t;
+#pragma unroll
+          for (int tt = 0; tt < NT; ++tt) {
+            if (t0 + tt >= J.tiles) continue;
+            esimd::simd<float, kW> off(0.f);
+            for (int i = 0; i < ops; ++i) off += esimd::simd<float, kW>(esimd::block_load<bf16, kW>(J.scale + code_at(J, g, t0 + tt, i) / kI8G32));
+            off *= -kMagic;
+#pragma unroll
+            for (int r = 0; r < MB; ++r) t.template select<kW, 1>(tt * kAcc + r * kW) = off;
+          }
+          for (int i = 0; i < ops; ++i) {
+            esimd::simd<uint32_t, MB * 8> au = a_next;
+            const int k1 = g * kGroup + (i + 1) * kI8G32;
+            if (k1 < k) a_next = load_aq(k1);
+            esimd::simd<int8_t, MB * kI8G32> a = au.template bit_cast_view<int8_t>().read();
+#pragma unroll
+            for (int tt = 0; tt < NT; ++tt) {
+              if (t0 + tt >= J.tiles) continue;
+              const esimd::simd<int8_t, kPair> b = esimd::slm_block_load<int8_t, kPair>(slm_at(g, tt * kOps + i));
+              const esimd::simd<float, kW> s = esimd::block_load<bf16, kW>(J.scale + code_at(J, g, t0 + tt, i) / kI8G32);
+#pragma unroll
+              for (int c = 0; c < MB / 8; ++c) {
+                esimd::simd<int32_t, 8 * kW> sum(kMagicBits);
+                sum = dpas::accumulate<8>(sum, b, a.template select<8 * kI8G32, 1>(c * 8 * kI8G32).read());
+                fold<8>(t, tt * kAcc + c * 8 * kW, sum.template bit_cast_view<float>().read(), s);
+              }
+            }
+          }
+          const esimd::simd<float, MB> sa = esimd::block_load<float, MB>(as + static_cast<size_t>(g) * lds + m0);
+#pragma unroll
+          for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+            for (int r = 0; r < MB; ++r) {
+              const int at = tt * kAcc + r * kW;
+              const esimd::simd<float, kW> x = t.template select<kW, 1>(at), y = acc.template select<kW, 1>(at), sr(static_cast<float>(sa[r]));
+              acc.template select<kW, 1>(at) = xesimd::fma(x, sr, y);
+            }
+        }
+        if (stages(g + 1)) {
+          esimd::slm_block_store<int8_t, kPair>(slm_at(g + 1, lid), s8_operand(codes));
+          if (stages(g + 2)) codes = load_codes(J, code_at(J, g + 2, st, so));
+        }
+      }
+#pragma unroll
+      for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+        for (int r = 0; r < MB; ++r)
+          if (t0 + tt < J.tiles && m0 + r < J.m) store_row(J, m0 + r, t0 + tt, acc.template select<kW, 1>(tt * kAcc + r * kW).read());
+    });
+  });
+}
+
+// w8g32_pf_set_a8's own activation scratch, by device: codes [m][k] and scales, grown on demand (prefill calls are
+// host-ordered per card).
+std::atomic<W8PfA8> g_pf_a8{W8PfA8::off};
+PfA8 own_a8(sycl::queue &q, int m, int k, bool row) {
+  struct Buf {
+    int8_t *q = nullptr;
+    float *s = nullptr;
+    size_t codes = 0, scales = 0;
+  };
+  static std::mutex mu;
+  static std::map<size_t, Buf> bufs;
+  const std::lock_guard<std::mutex> lk(mu);
+  Buf &b = bufs[std::hash<sycl::device>{}(q.get_device())];
+  const size_t codes = static_cast<size_t>(m) * k, scales = pf_a8_scales(m, k);
+  if (b.codes < codes || b.scales < scales) {
+    q.wait();
+    if (b.q) sycl::free(b.q, q);
+    if (b.s) sycl::free(b.s, q);
+    b.codes = std::max(b.codes, codes), b.scales = std::max(b.scales, scales);
+    b.q = sycl::aligned_alloc_device<int8_t>(4096, b.codes, q);
+    b.s = sycl::aligned_alloc_device<float>(4096, b.scales, q);
+    if (!b.q || !b.s) throw std::runtime_error("w8g32_pf: the int8 activation scratch");
+    q.memset(b.s, 0, b.scales * 4);  // the pad rows' scales stay finite
+  }
+  return PfA8{.q = b.q, .s = b.s, .row = row};
+}
+
 Job job_of(const DenseWeights &w, const bf16 *a, int lda, int m) {
   if (!w.valid() || w.kind != DenseKind::i8g32) throw std::invalid_argument("w8g32: i8g32 weights");
   Job J;
@@ -289,7 +434,10 @@ sycl::event w8g32_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeigh
   return done;
 }
 
-sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out) {
+void w8g32_pf_set_a8(W8PfA8 mode) { g_pf_a8 = mode; }
+W8PfA8 w8g32_pf_a8() { return g_pf_a8; }
+
+sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, const PfA8 *a8) {
   if (m < 1 || lda < w.k || lda % 8) throw std::invalid_argument("w8g32_pf: bad m / lda");
   if (out.gate) throw std::invalid_argument("w8g32_pf: no PfOut::gate");
   Job J = job_of(w, a, lda, m);
@@ -297,10 +445,19 @@ sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a
   J.b16 = out.b16;
   J.ld = out.ld > 0 ? out.ld : w.n;
   if (J.ld < w.n) throw std::invalid_argument("w8g32_pf: ld < n");
-  if (m <= kStepRows32) return run_rows(q, J, 1);
-  const bool rows_first = 2ll * m > w.n;  // A (2 bytes) outweighs the codes: a row block's work-groups side by side
   // two tiles per work-group where that still gives the card's 2,048 threads a work-group of 16 items each
   const long long wgs2 = static_cast<long long>((J.tiles + 1) / 2) * ((m + 255) / 256);
+  const W8PfA8 mode = g_pf_a8;
+  if (a8) a8 = a8->on();
+  if ((a8 && (a8->ready || m > kStepRows32)) || (mode != W8PfA8::off && m > kStepRows32)) {
+    const PfA8 d = a8 ? *a8 : own_a8(q, m, w.k, mode == W8PfA8::row);
+    if (!d.s) throw std::invalid_argument("w8g32_pf: a PfA8 without scales");
+    if (!d.ready) pf_a8_quantize(q, m, a, lda, w.k, d);
+    const bool rows_first = m > w.n;
+    return wgs2 >= 128 ? launch_pf_a8<2>(q, J, d, rows_first) : launch_pf_a8<1>(q, J, d, rows_first);
+  }
+  if (m <= kStepRows32) return run_rows(q, J, 1);
+  const bool rows_first = 2ll * m > w.n;  // A (2 bytes) outweighs the codes: a row block's work-groups side by side
   return wgs2 >= 128 ? launch_pf<2>(q, J, rows_first) : launch_pf<1>(q, J, rows_first);
 }
 
