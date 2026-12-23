@@ -89,7 +89,10 @@ def refusal():
     for label, headers in (("no key", {}), ("wrong key", {"Authorization": "Bearer wrong"})):
         c = http.client.HTTPConnection(A.host, A.port, timeout=30)
         c.request("POST", "/v1/chat/completions", json.dumps({"model": Q, "messages": []}), headers)
-        status = c.getresponse().status
+        try:
+            status = c.getresponse().status
+        except ConnectionError as e:  # the router refuses before it reads the body, and the close can overtake the 401
+            status = f"none, {e}"
         c.close()
         print("PASS" if status == 401 else "FAIL", f"{label}: HTTP {status}", flush=True)
 
