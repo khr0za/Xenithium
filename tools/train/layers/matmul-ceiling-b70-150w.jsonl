@@ -1,0 +1,52 @@
+{"kind": "square", "S": 4096, "ms": 1.428, "tflops": 96.3, "pct_peak": 0.525, "watts": 170.4, "mhz": 1561}
+{"kind": "square", "S": 8192, "ms": 13.223, "tflops": 83.2, "pct_peak": 0.453, "watts": 151.6, "mhz": 1287}
+{"kind": "matrix", "m": 4096, "name": "lin.in_qkv", "K": 5120, "N": 10240, "pass_": "fprop", "ms": 5.203, "tflops": 82.6, "watts": 155.9, "mhz": 1326}
+{"kind": "matrix", "m": 4096, "name": "lin.in_qkv", "K": 5120, "N": 10240, "pass_": "dgrad", "ms": 5.425, "tflops": 79.2, "watts": 149.7, "mhz": 1265}
+{"kind": "matrix", "m": 4096, "name": "lin.in_qkv", "K": 5120, "N": 10240, "pass_": "wgrad", "ms": 5.159, "tflops": 83.2, "watts": 151.2, "mhz": 1297}
+{"kind": "matrix", "m": 4096, "name": "lin.in_z", "K": 5120, "N": 6144, "pass_": "fprop", "ms": 3.252, "tflops": 79.2, "watts": 150.0, "mhz": 1297}
+{"kind": "matrix", "m": 4096, "name": "lin.in_z", "K": 5120, "N": 6144, "pass_": "dgrad", "ms": 3.295, "tflops": 78.2, "watts": 150.6, "mhz": 1266}
+{"kind": "matrix", "m": 4096, "name": "lin.in_z", "K": 5120, "N": 6144, "pass_": "wgrad", "ms": 3.142, "tflops": 82.0, "watts": 149.4, "mhz": 1282}
+{"kind": "matrix", "m": 4096, "name": "lin.in_b", "K": 5120, "N": 48, "pass_": "fprop", "ms": 0.127, "tflops": 15.8, "watts": 135.9, "mhz": 1978}
+{"kind": "matrix", "m": 4096, "name": "lin.in_b", "K": 5120, "N": 48, "pass_": "dgrad", "ms": 0.119, "tflops": 16.9, "watts": 151.1, "mhz": 2288}
+{"kind": "matrix", "m": 4096, "name": "lin.in_b", "K": 5120, "N": 48, "pass_": "wgrad", "ms": 0.117, "tflops": 17.2, "watts": 151.2, "mhz": 2256}
+{"kind": "matrix", "m": 4096, "name": "lin.out", "K": 6144, "N": 5120, "pass_": "fprop", "ms": 2.931, "tflops": 87.9, "watts": 166.0, "mhz": 1439}
+{"kind": "matrix", "m": 4096, "name": "lin.out", "K": 6144, "N": 5120, "pass_": "dgrad", "ms": 3.244, "tflops": 79.4, "watts": 149.5, "mhz": 1294}
+{"kind": "matrix", "m": 4096, "name": "lin.out", "K": 6144, "N": 5120, "pass_": "wgrad", "ms": 3.366, "tflops": 76.6, "watts": 150.4, "mhz": 1274}
+{"kind": "matrix", "m": 4096, "name": "mlp.gate_up", "K": 5120, "N": 34816, "pass_": "fprop", "ms": 17.619, "tflops": 82.9, "watts": 150.5, "mhz": 1287}
+{"kind": "matrix", "m": 4096, "name": "mlp.gate_up", "K": 5120, "N": 34816, "pass_": "dgrad", "ms": 17.748, "tflops": 82.3, "watts": 150.2, "mhz": 1258}
+{"kind": "matrix", "m": 4096, "name": "mlp.gate_up", "K": 5120, "N": 34816, "pass_": "wgrad", "ms": 18.183, "tflops": 80.3, "watts": 150.3, "mhz": 1248}
+{"kind": "matrix", "m": 4096, "name": "mlp.down", "K": 17408, "N": 5120, "pass_": "fprop", "ms": 8.896, "tflops": 82.1, "watts": 150.3, "mhz": 1258}
+{"kind": "matrix", "m": 4096, "name": "mlp.down", "K": 17408, "N": 5120, "pass_": "dgrad", "ms": 8.858, "tflops": 82.4, "watts": 149.8, "mhz": 1278}
+{"kind": "matrix", "m": 4096, "name": "mlp.down", "K": 17408, "N": 5120, "pass_": "wgrad", "ms": 8.552, "tflops": 85.4, "watts": 157.6, "mhz": 1343}
+{"kind": "matrix", "m": 4096, "name": "full.q", "K": 5120, "N": 12288, "pass_": "fprop", "ms": 6.257, "tflops": 82.4, "watts": 149.5, "mhz": 1279}
+{"kind": "matrix", "m": 4096, "name": "full.q", "K": 5120, "N": 12288, "pass_": "dgrad", "ms": 6.264, "tflops": 82.3, "watts": 150.2, "mhz": 1271}
+{"kind": "matrix", "m": 4096, "name": "full.q", "K": 5120, "N": 12288, "pass_": "wgrad", "ms": 6.377, "tflops": 80.8, "watts": 150.0, "mhz": 1263}
+{"kind": "matrix", "m": 4096, "name": "full.k", "K": 5120, "N": 1024, "pass_": "fprop", "ms": 0.519, "tflops": 82.8, "watts": 148.5, "mhz": 1419}
+{"kind": "matrix", "m": 4096, "name": "full.k", "K": 5120, "N": 1024, "pass_": "dgrad", "ms": 0.542, "tflops": 79.3, "watts": 149.5, "mhz": 1464}
+{"kind": "matrix", "m": 4096, "name": "full.k", "K": 5120, "N": 1024, "pass_": "wgrad", "ms": 0.505, "tflops": 85.1, "watts": 151.7, "mhz": 1441}
+{"kind": "ceiling", "m": 4096, "note": "GEMM-only, 8 layers (6 linear + 2 full), recompute, per-step", "step_tokens": 4096, "s_step": 1.2189, "tok_s": 3361}
+{"kind": "matrix", "m": 16384, "name": "lin.in_qkv", "K": 5120, "N": 10240, "pass_": "fprop", "ms": 20.909, "tflops": 82.2, "watts": 152.4, "mhz": 1273}
+{"kind": "matrix", "m": 16384, "name": "lin.in_qkv", "K": 5120, "N": 10240, "pass_": "dgrad", "ms": 21.128, "tflops": 81.3, "watts": 150.0, "mhz": 1250}
+{"kind": "matrix", "m": 16384, "name": "lin.in_qkv", "K": 5120, "N": 10240, "pass_": "wgrad", "ms": 21.294, "tflops": 80.7, "watts": 150.1, "mhz": 1248}
+{"kind": "matrix", "m": 16384, "name": "lin.in_z", "K": 5120, "N": 6144, "pass_": "fprop", "ms": 12.831, "tflops": 80.3, "watts": 150.2, "mhz": 1250}
+{"kind": "matrix", "m": 16384, "name": "lin.in_z", "K": 5120, "N": 6144, "pass_": "dgrad", "ms": 12.771, "tflops": 80.7, "watts": 149.8, "mhz": 1250}
+{"kind": "matrix", "m": 16384, "name": "lin.in_z", "K": 5120, "N": 6144, "pass_": "wgrad", "ms": 12.677, "tflops": 81.3, "watts": 150.0, "mhz": 1250}
+{"kind": "matrix", "m": 16384, "name": "lin.in_b", "K": 5120, "N": 48, "pass_": "fprop", "ms": 0.383, "tflops": 21.0, "watts": 144.0, "mhz": 1503}
+{"kind": "matrix", "m": 16384, "name": "lin.in_b", "K": 5120, "N": 48, "pass_": "dgrad", "ms": 0.358, "tflops": 22.5, "watts": 151.3, "mhz": 1665}
+{"kind": "matrix", "m": 16384, "name": "lin.in_b", "K": 5120, "N": 48, "pass_": "wgrad", "ms": 0.45, "tflops": 17.9, "watts": 148.7, "mhz": 1810}
+{"kind": "matrix", "m": 16384, "name": "lin.out", "K": 6144, "N": 5120, "pass_": "fprop", "ms": 11.9, "tflops": 86.6, "watts": 158.0, "mhz": 1359}
+{"kind": "matrix", "m": 16384, "name": "lin.out", "K": 6144, "N": 5120, "pass_": "dgrad", "ms": 12.812, "tflops": 80.5, "watts": 150.4, "mhz": 1255}
+{"kind": "matrix", "m": 16384, "name": "lin.out", "K": 6144, "N": 5120, "pass_": "wgrad", "ms": 12.76, "tflops": 80.8, "watts": 150.0, "mhz": 1250}
+{"kind": "matrix", "m": 16384, "name": "mlp.gate_up", "K": 5120, "N": 34816, "pass_": "fprop", "ms": 72.038, "tflops": 81.1, "watts": 150.8, "mhz": 1251}
+{"kind": "matrix", "m": 16384, "name": "mlp.gate_up", "K": 5120, "N": 34816, "pass_": "dgrad", "ms": 71.736, "tflops": 81.4, "watts": 150.1, "mhz": 1248}
+{"kind": "matrix", "m": 16384, "name": "mlp.gate_up", "K": 5120, "N": 34816, "pass_": "wgrad", "ms": 73.04, "tflops": 80.0, "watts": 150.1, "mhz": 1221}
+{"kind": "matrix", "m": 16384, "name": "mlp.down", "K": 17408, "N": 5120, "pass_": "fprop", "ms": 35.877, "tflops": 81.4, "watts": 150.2, "mhz": 1250}
+{"kind": "matrix", "m": 16384, "name": "mlp.down", "K": 17408, "N": 5120, "pass_": "dgrad", "ms": 36.24, "tflops": 80.6, "watts": 150.3, "mhz": 1249}
+{"kind": "matrix", "m": 16384, "name": "mlp.down", "K": 17408, "N": 5120, "pass_": "wgrad", "ms": 36.292, "tflops": 80.5, "watts": 150.0, "mhz": 1233}
+{"kind": "matrix", "m": 16384, "name": "full.q", "K": 5120, "N": 12288, "pass_": "fprop", "ms": 25.741, "tflops": 80.1, "watts": 150.2, "mhz": 1237}
+{"kind": "matrix", "m": 16384, "name": "full.q", "K": 5120, "N": 12288, "pass_": "dgrad", "ms": 25.393, "tflops": 81.2, "watts": 150.0, "mhz": 1250}
+{"kind": "matrix", "m": 16384, "name": "full.q", "K": 5120, "N": 12288, "pass_": "wgrad", "ms": 25.461, "tflops": 81.0, "watts": 150.2, "mhz": 1235}
+{"kind": "matrix", "m": 16384, "name": "full.k", "K": 5120, "N": 1024, "pass_": "fprop", "ms": 2.136, "tflops": 80.4, "watts": 153.9, "mhz": 1334}
+{"kind": "matrix", "m": 16384, "name": "full.k", "K": 5120, "N": 1024, "pass_": "dgrad", "ms": 2.213, "tflops": 77.6, "watts": 148.8, "mhz": 1350}
+{"kind": "matrix", "m": 16384, "name": "full.k", "K": 5120, "N": 1024, "pass_": "wgrad", "ms": 2.064, "tflops": 83.2, "watts": 151.1, "mhz": 1298}
+{"kind": "ceiling", "m": 16384, "note": "GEMM-only, 8 layers (6 linear + 2 full), recompute, per-step", "step_tokens": 16384, "s_step": 4.9299, "tok_s": 3323}
