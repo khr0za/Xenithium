@@ -20,6 +20,9 @@ activations of prompt calls. Speed: one 16,384-token prompt, median of 3. KLD: t
 
 With INT8, one Qwen3.8 token of the prose texts has a KLD of 2.29. With BF16 the highest is 0.43.
 
+The README gives 0.0008 for Muse with the default `group`. That is a different test: it uses the tokens that the server
+writes after short chat requests. The Muse row above uses the tokens of long prompts.
+
 ## The rule
 
 Both sides use the logits after the model's cap: `20 x tanh(raw x 0.19611613513818404 / 20)`. Then a softmax over the
