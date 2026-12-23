@@ -39,7 +39,6 @@
 #include <vector>
 
 #include "xenithium/core/prefix_anchor.hpp"
-#include "xenithium/model/vision.hpp"
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
@@ -2455,8 +2454,9 @@ struct Server::Impl final : core::EventSink {
           util::ImageHostMs host;
           server::MediaHook::Tokens t;
           const std::string& url = *image_urls[k];
-          const uint64_t url_hash = url.starts_with("data:") ? model::bytes_hash({reinterpret_cast<const uint8_t*>(url.data()), url.size()}) : 0;
-          if (url_hash && cfg.media->known_image(url_hash, t)) {
+          std::optional<util::Sha256::Digest> url_hash;
+          if (url.starts_with("data:")) url_hash = util::sha256_by_mib({reinterpret_cast<const uint8_t*>(url.data()), url.size()});
+          if (url_hash && cfg.media->known_image(*url_hash, t)) {
             if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
             imgs.push_back(std::move(t));
             continue;
@@ -2472,7 +2472,7 @@ struct Server::Impl final : core::EventSink {
           int status = 400;
           if (!cfg.media->add_image(im, host, t, status, ierr))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
-          if (url_hash) cfg.media->remember_image(url_hash, t);
+          if (url_hash) cfg.media->remember_image(*url_hash, t);
           if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
           imgs.push_back(std::move(t));
         }

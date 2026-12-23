@@ -230,7 +230,7 @@ class Browser:
     """The node process that shows the page. One process serves all the loops."""
     def __init__(self, args):
         self.lock = threading.Lock()
-        self.process = subprocess.Popen(["node", os.path.join(HERE, "browser.mjs"), "drive", "--playwright", args.playwright, "--chrome", args.chrome],
+        self.process = subprocess.Popen(["node", os.path.join(HERE, "browser.mjs"), "drive", "--playwright", args.playwright, "--chrome", args.chrome, "--jpeg", str(args.jpeg)],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def do(self, page, op, **more):
@@ -261,7 +261,7 @@ def run_loop(args, server, browser, seed, tools, to_page):
     shown = browser.do(seed, "open", seed=seed, steps=args.steps, width=width, height=height)
     LIVE[seed] = shown["state"]
     messages = [{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": [text_part(TASK.format(seed=seed)), image_part(shown["png"])]}]
+                {"role": "user", "content": [text_part(TASK.format(seed=seed)), image_part(shown["shot"], args.kind)]}]
     fields = {"tools": tools, "max_tokens": args.max_tokens}
     if args.session_prefix:
         fields["session_id"] = f"{args.session_prefix}-{seed}-{int(time.time())}"
@@ -316,13 +316,13 @@ def run_loop(args, server, browser, seed, tools, to_page):
                     shown = browser.do(seed, "scroll", dy=arguments["dy"])
                 LIVE[seed] = shown["state"]
                 entry["page"] = shown["state"]["last"]
-            content = [text_part(answer)] + ([image_part(shown["png"])] if args.image_in == "tool" else [])
+            content = [text_part(answer)] + ([image_part(shown["shot"], args.kind)] if args.image_in == "tool" else [])
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
         if calls and args.image_in == "user" and result is None:
-            messages.append({"role": "user", "content": [text_part("This is the page now."), image_part(shown["png"])]})
+            messages.append({"role": "user", "content": [text_part("Attached image(s) from tool result:"), image_part(shown["shot"], args.kind)]})
         if args.save_shots:
-            with open(os.path.join(args.out, f"loop_{seed}_{n:03}.png"), "wb") as f:
-                f.write(base64.b64decode(shown["png"]))
+            with open(os.path.join(args.out, f"loop_{seed}_{n:03}.{args.kind}"), "wb") as f:
+                f.write(base64.b64decode(shown["shot"]))
         if not calls:
             nudges += 1
             record["nudge"] = True
@@ -679,7 +679,8 @@ def main():
     p.add_argument("--loops", type=int, default=1, help="loops at the same time, each with its own seed")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--stream", action="store_true")
-    p.add_argument("--image-in", choices=["tool", "user"], default="tool", help="message that carries the new screenshot")
+    p.add_argument("--image-in", choices=["tool", "user"], default="tool", help="message that carries the new screenshot (user: a message after the tool message, as the pi agent sends it)")
+    p.add_argument("--jpeg", type=int, default=0, help="screenshots as JPEG of this quality (default: PNG)")
     p.add_argument("--coord", choices=["pixel", "rel1000", "scaled"], default="pixel", help="form of the x, y that the model gives")
     p.add_argument("--coord-hint", help="text for the tool description (default: made from --coord; '' says nothing)")
     p.add_argument("--scaled", type=wh, help="WxH of the image that the model sees, for --coord scaled")
@@ -695,6 +696,7 @@ def main():
     p.add_argument("--mock-faults", action="store_true", help="the mock makes 6 planned mistakes, to prove that the checks see them")
     args = p.parse_args()
 
+    args.kind = "jpeg" if args.jpeg else "png"
     width, height = args.size
     if args.coord == "scaled" and not (args.scaled or args.max_pixels):
         p.error("--coord scaled needs --scaled or --max-pixels")

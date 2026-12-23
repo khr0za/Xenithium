@@ -237,8 +237,8 @@ class VisionStore {
   std::shared_ptr<Lease> add(std::vector<util::Image> &&frames, std::string &err, const util::ImageHostMs &host = {});
   // Any thread. remember: the held image at `base` came from a file of this hash. find: the image of such a hash, so a
   // client's old images are not decoded and scaled again; nullptr = not held.
-  void remember(uint64_t file_hash, int64_t base);
-  std::shared_ptr<Lease> find(uint64_t file_hash);
+  void remember(const util::Sha256::Digest &file, int64_t base);
+  std::shared_ptr<Lease> find(const util::Sha256::Digest &file);
 
   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
   // first (one log line per call that encodes: the images' sizes, the tower's parts, their host time before it).
@@ -282,6 +282,7 @@ class VisionStore {
 
  private:
   struct Entry {
+    util::Sha256::Digest content{};  // model::content_hash
     int64_t base = 0;   // virtual ids [base, base + tokens)
     int tokens = 0;
     int gh = 0, gw = 0;  // merged grid
@@ -323,9 +324,8 @@ class VisionStore {
   int64_t vocab_ = 0, rows_ = 0;
   std::vector<void *> pool_;
   mutable std::mutex mu_;
-  std::unordered_map<uint64_t, Entry> by_key_;  // content hash -> entry; never erased (about 200 bytes an image without its pixels)
-  std::map<int64_t, uint64_t> by_base_;         // first virtual id -> content hash
-  std::unordered_map<uint64_t, uint64_t> by_file_;  // file hash -> content hash
+  std::map<uint64_t, Entry> by_key_;  // an image's key, its first virtual id -> entry; never erased (about 250 bytes an image without its pixels)
+  std::map<util::Sha256::Digest, uint64_t> by_content_, by_file_;  // content hash, client file's hash -> key
   std::vector<uint64_t> placed_;                // the images with pool rows
   int64_t next_base_ = 0;
   size_t pixels_ = 0;  // host bytes of every entry's frames

@@ -23,6 +23,7 @@
 
 #include "xenithium/model/config.hpp"
 #include "xenithium/util/image.hpp"
+#include "xenithium/util/sha256.hpp"
 #include "xenithium/util/uninit_vector.hpp"
 #include "xenithium/util/workers.hpp"
 
@@ -89,12 +90,9 @@ void patchify_image(const VisionConfig &vc, const util::Image &resized, VisionIn
 // patchified with the frames as the two temporal slices; the tables as an image of that size. video = true.
 void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out,
                        util::Workers &workers = util::media_workers());
-// 64-bit keys, the same for every thread count: FNV-1a over each kContentHashChunkBytes, those digests folded the same
-// way. bytes_hash: of a file as the client sent it. content_hash: of an image at the tower's size (a video's temporal
-// patch: its two frames), the image store's key. Not a defence against crafted collisions.
-inline constexpr size_t kContentHashChunkBytes = size_t{1} << 20;
-[[nodiscard]] uint64_t bytes_hash(std::span<const uint8_t> bytes, util::Workers &workers = util::media_workers());
-[[nodiscard]] uint64_t content_hash(std::span<const util::Image> frames, util::Workers &workers = util::media_workers());
+// The image store's key: SHA-256 over the size and the pixels of an image at the tower's size (a video's temporal patch:
+// its two frames), so everything the host does to an image (the pixel cap, the size rule, the filter) counts.
+[[nodiscard]] util::Sha256::Digest content_hash(std::span<const util::Image> frames, util::Workers &workers = util::media_workers());
 
 // Video sampling and sizing (the Qwen3-VL video loader and video processor):
 // frames: n = int(total / fps x min(target_fps, 30)), clamped to [min_frames, min(max_frames, total)], at

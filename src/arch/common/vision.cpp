@@ -850,14 +850,14 @@ void VisionStore::drop_pixels() {
   }
 }
 
-void VisionStore::remember(uint64_t file_hash, int64_t base) {
+void VisionStore::remember(const util::Sha256::Digest &file, int64_t base) {
   const std::lock_guard<std::mutex> lk(mu_);
-  if (const auto it = by_base_.find(base); it != by_base_.end()) by_file_[file_hash] = it->second;
+  if (by_key_.contains(static_cast<uint64_t>(base))) by_file_[file] = static_cast<uint64_t>(base);
 }
 
-std::shared_ptr<VisionStore::Lease> VisionStore::find(uint64_t file_hash) {
+std::shared_ptr<VisionStore::Lease> VisionStore::find(const util::Sha256::Digest &file) {
   const std::lock_guard<std::mutex> lk(mu_);
-  const auto it = by_file_.find(file_hash);
+  const auto it = by_file_.find(file);
   if (it == by_file_.end()) return nullptr;
   Entry &e = by_key_.at(it->second);
   if (e.frames.empty()) return nullptr;
@@ -869,13 +869,14 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(std::vector<util::Image> &&
   const util::Image &im = frames.at(0);
   const int cell = vc_.patch * vc_.merge, gh = im.h / cell, gw = im.w / cell, tokens = gh * gw;
   const auto hash_t0 = Clock::now();
-  const uint64_t key = model::content_hash(frames);
+  const util::Sha256::Digest content = model::content_hash(frames);
   util::ImageHostMs spent = host;
   spent.hash_ms = ms_between(hash_t0, Clock::now());
   const std::lock_guard<std::mutex> lk(mu_);
   ++stats_.images;
   stats_.host += spent;
-  auto it = by_key_.find(key);
+  const auto held = by_content_.find(content);
+  auto it = held == by_content_.end() ? by_key_.end() : by_key_.find(held->second);
   if (it != by_key_.end()) {
     ++stats_.hits;
   } else {
@@ -888,15 +889,17 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(std::vector<util::Image> &&
       return nullptr;
     }
     Entry e;
+    e.content = content;
     e.base = next_base_, e.tokens = tokens, e.gh = gh, e.gw = gw;
     e.video = frames.size() > 1;
     e.host = spent;
     next_base_ += tokens;
-    by_base_[e.base] = key;
+    const auto key = static_cast<uint64_t>(e.base);
+    by_content_[content] = key;
     it = by_key_.emplace(key, std::move(e)).first;
   }
   Entry &e = it->second;
-  auto lease = lease_of(key, e);  // before drop_pixels: an image with a lease keeps its pixels
+  auto lease = lease_of(it->first, e);  // before drop_pixels: an image with a lease keeps its pixels
   if (e.frames.empty()) {
     e.frames = std::move(frames);
     pixels_ += pixel_bytes(e);
@@ -907,12 +910,12 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(std::vector<util::Image> &&
 
 const VisionStore::Entry *VisionStore::entry_of(int64_t id, uint64_t *key) const {
   if (id < vocab_) return nullptr;
-  auto b = by_base_.upper_bound(id);
-  if (b == by_base_.begin()) return nullptr;
+  auto b = by_key_.upper_bound(static_cast<uint64_t>(id));
+  if (b == by_key_.begin()) return nullptr;
   --b;
-  const Entry &e = by_key_.at(b->second);
+  const Entry &e = b->second;
   if (id >= e.base + e.tokens) return nullptr;
-  if (key) *key = b->second;
+  if (key) *key = b->first;
   return &e;
 }
 
@@ -939,14 +942,16 @@ void VisionStore::content_ids(const int32_t *tokens, int m, int32_t *out) const 
       ++i;
       continue;
     }
-    uint64_t key = 0;
-    const Entry *e = entry_of(tokens[i], &key);
+    const Entry *e = entry_of(tokens[i]);
     if (!e) {
       out[i++] = -1;
       continue;
     }
+    std::array<uint64_t, 4> word;  // an id holds 31 bits of one of them: a KV block of an image names the whole digest
+    std::memcpy(word.data(), e->content.data(), sizeof word);
     for (; i < m && tokens[i] >= e->base && tokens[i] < e->base + e->tokens; ++i) {
-      uint64_t x = key + static_cast<uint64_t>(tokens[i] - e->base) * 0x9e3779b97f4a7c15ull;  // splitmix64's mix
+      const auto at = static_cast<uint64_t>(tokens[i] - e->base);
+      uint64_t x = word[at % 4] + at * 0x9e3779b97f4a7c15ull;  // splitmix64's mix
       x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
       x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
       out[i] = static_cast<int32_t>(-2 - static_cast<int64_t>((x ^ (x >> 31)) % 0x7ffffffe));  // -2 .. INT32_MIN + 1

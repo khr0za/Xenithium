@@ -3825,13 +3825,13 @@ void test_images(const std::string &tokdir) {
   }
   {  // an agent's steps: each request sends the old screenshots again, in tool messages. A known one is not decoded again.
     struct KnownMedia final : FakeMediaBase {
-      std::unordered_map<uint64_t, Tokens> known;
-      bool known_image(uint64_t hash, Tokens &out) override {
+      std::map<xenithium::util::Sha256::Digest, Tokens> known;
+      bool known_image(const xenithium::util::Sha256::Digest &hash, Tokens &out) override {
         const auto it = known.find(hash);
         if (it != known.end()) out = it->second;
         return it != known.end();
       }
-      void remember_image(uint64_t hash, const Tokens &t) override { known.emplace(hash, t); }
+      void remember_image(const xenithium::util::Sha256::Digest &hash, const Tokens &t) override { known.emplace(hash, t); }
     } agent;
     agent.pad = media.pad;
     core::StubEngine stub4(sc);
@@ -3845,7 +3845,7 @@ void test_images(const std::string &tokdir) {
     const std::string first = R"({"max_tokens":4,"messages":[{"role":"user","content":"Go"})" + result(data);
     int s5 = 0, s6 = 0;
     post(r4.base + "/v1/chat/completions", first + "]}", &s5);
-    post(r4.base + "/v1/chat/completions", first + result(data + "\n") + "]}", &s6);  // the line end makes it another URL
+    post(r4.base + "/v1/chat/completions", first + result("data:image/x;base64," + data.substr(data.find(',') + 1)) + "]}", &s6);  // the same file in another URL
     std::vector<int32_t> g;
     {
       std::lock_guard<std::mutex> lk(rec4.mu);

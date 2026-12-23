@@ -224,7 +224,7 @@ void threads_cases() {
     u::Image scaled[2];
     CHECK(m::resize_image(vc, im, c.cap, scaled[0], err, one), "%s: %s", c.what, err.c_str());
     const std::span<const u::Image> first(scaled, 1);
-    const uint64_t key = m::content_hash(first, one);
+    const auto key = m::content_hash(first, one);
     CHECK(key == m::content_hash(first, several), "%s: the content key depends on the thread count", c.what);
     // the angles by the per-patch formula, merge order
     const int hd = vc.head_dim(), nf = hd / 4, M = vc.merge;

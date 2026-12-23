@@ -345,8 +345,8 @@ class VisionHook final : public server::MediaHook {
   int32_t vision_start() const override { return st_.config().vision_start; }
   int32_t vision_end() const override { return st_.config().vision_end; }
   int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
-  void remember_image(uint64_t url_hash, const Tokens &image) override { st_.remember(url_hash, image.base); }
-  bool known_image(uint64_t url_hash, Tokens &out) override { return hand_out(st_.find(url_hash), out); }
+  void remember_image(const util::Sha256::Digest &url_hash, const Tokens &image) override { st_.remember(url_hash, image.base); }
+  bool known_image(const util::Sha256::Digest &url_hash, Tokens &out) override { return hand_out(st_.find(url_hash), out); }
   bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) override {
     status = 400;
     util::ImageHostMs spent = host;

@@ -415,38 +415,15 @@ void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util
   out.video = true;
 }
 
-namespace {
-
-constexpr uint64_t kFnvOffset = 1469598103934665603ull;
-constexpr uint64_t kFnvPrime = 1099511628211ull;
-
-uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
-  const auto *b = static_cast<const uint8_t *>(p);
-  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * kFnvPrime;
-  return h;
-}
-
-}  // namespace
-
-uint64_t bytes_hash(std::span<const uint8_t> bytes, util::Workers &workers) {
-  const size_t total = bytes.size(), chunks = (total + kContentHashChunkBytes - 1) / kContentHashChunkBytes;
-  std::vector<uint64_t> digests(chunks);
-  workers.for_ranges(static_cast<int64_t>(chunks), 1, [&](int64_t c0, int64_t c1) {
-    for (auto c = static_cast<size_t>(c0); c < static_cast<size_t>(c1); ++c) {
-      const size_t at = c * kContentHashChunkBytes;
-      digests[c] = fnv1a(bytes.data() + at, std::min(kContentHashChunkBytes, total - at), kFnvOffset);
-    }
-  });
-  return fnv1a(digests.data(), digests.size() * sizeof(uint64_t), fnv1a(&total, sizeof(total), kFnvOffset));
-}
-
-uint64_t content_hash(std::span<const util::Image> frames, util::Workers &workers) {
-  uint64_t key = kFnvOffset;
+util::Sha256::Digest content_hash(std::span<const util::Image> frames, util::Workers &workers) {
+  util::Sha256 h;
   for (const util::Image &f : frames) {
-    const uint64_t part[] = {static_cast<uint64_t>(f.h), static_cast<uint64_t>(f.w), bytes_hash({f.rgb.data(), f.rgb.size()}, workers)};
-    key = fnv1a(part, sizeof(part), key);
+    const int32_t size[] = {f.h, f.w};
+    const auto pixels = util::sha256_by_mib({f.rgb.data(), f.rgb.size()}, workers);
+    h.update({reinterpret_cast<const char *>(size), sizeof(size)});
+    h.update({reinterpret_cast<const char *>(pixels.data()), pixels.size()});
   }
-  return key;
+  return h.finish();
 }
 
 std::vector<int64_t> video_frame_indices(int64_t total, double fps, double target_fps, int min_frames, int max_frames) {

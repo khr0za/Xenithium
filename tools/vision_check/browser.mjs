@@ -186,6 +186,7 @@ async function coords(out) {
 // ---------------------------------------------------------------- drive
 
 async function drive() {
+  const jpeg = +opt('jpeg', 0);
   const pages = {};
   const app = fileURLToPath(new URL('backoffice.html', import.meta.url));
   const ops = {
@@ -203,7 +204,7 @@ async function drive() {
     try {
       await ops[c.op](pages[c.page], c);
       const page = pages[c.page];
-      answer = { state: await page.evaluate(() => state()), text: await page.innerText('body'), png: (await page.screenshot()).toString('base64') };
+      answer = { state: await page.evaluate(() => state()), text: await page.innerText('body'), shot: (await page.screenshot(jpeg ? { type: 'jpeg', quality: jpeg } : {})).toString('base64') };
     } catch (e) { answer = { error: String(e) }; }
     process.stdout.write(JSON.stringify(answer) + '\n');
   }

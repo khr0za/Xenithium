@@ -890,7 +890,8 @@ void store_cases(const std::string &model_dir) {
 
     // A chat with more images than the pool holds: every image keeps its ids, and one whose rows went to others is
     // encoded again when a prompt call names it. The ids of its content do not depend on the ids that it got.
-    store.remember(77, ahead->base);
+    const xenithium::util::Sha256::Digest file{77}, other_file{78};
+    store.remember(file, ahead->base);
     std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> many;
     for (int i = 0; i * n <= 2 * kRows; ++i) many.push_back(other_image(10 + i));
     const uint64_t encoded1 = store.stats().encoded;
@@ -901,8 +902,8 @@ void store_cases(const std::string &model_dir) {
       store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
     }
     CHECK(store.stats().encoded == encoded1 + many.size() && store.stats().evicted > 0, "%zu images through a pool of %lld rows", many.size(), static_cast<long long>(kRows));
-    const auto same = store.find(77);
-    CHECK(same && same->base == ahead->base && !store.find(78), "an image is found by the hash of its file, with the ids that it had");
+    const auto same = store.find(file);
+    CHECK(same && same->base == ahead->base && !store.find(other_file), "an image is found by the hash of its file, with the ids that it had");
     ids = ids_of(*ahead), out.resize(ids.size());
     store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
     CHECK(store.stats().encoded == encoded1 + many.size() + 1 && out[0] >= vocab, "an image without rows is encoded again");
