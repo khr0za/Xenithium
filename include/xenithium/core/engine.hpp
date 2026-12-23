@@ -79,6 +79,7 @@ struct SamplingParams {
   // The chat this request belongs to (`session_id`; empty = none): the KV store lists, keeps and deletes by it. The cache
   // itself is found by the prompt's tokens.
   std::string session_id;
+  bool agent = false;  // its `priority` is "agent": at a limit the KV store deletes its chat before the others
   SteerParams steer;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
@@ -227,6 +228,7 @@ struct SessionInfo {
   uint64_t bytes = 0;      // on disk, files it shares with other chats included
   CacheSource level = CacheSource::none;  // the fastest level that holds its newest state
   int branches = 0;
+  bool agent = false;      // an agent's chat (SamplingParams::agent)
   int64_t last_used_at_ms = 0, expires_at_ms = 0;  // Unix ms
 };
 
@@ -239,6 +241,7 @@ struct KvStoreStats {
   uint64_t loads_ram = 0, loads_disk = 0, loads_failed = 0;
   uint64_t files_written = 0, bytes_written = 0, bytes_read = 0;
   uint64_t chats_expired = 0, chats_dropped = 0;  // past the days / for the disk limit
+  uint64_t agent_chats_dropped = 0;               // of chats_dropped
   uint64_t bad_files = 0, write_errors = 0;
 };
 

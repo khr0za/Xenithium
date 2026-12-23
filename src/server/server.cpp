@@ -284,6 +284,12 @@ bool read_session_id(const Value& r, std::string& out, ApiError& err) {
   return true;
 }
 
+// `priority` (an extension): "agent" = the KV store deletes this chat before the others. Absent or any other value: a chat.
+bool read_agent(const Value& r) {
+  const std::string* v = r.get_string("priority");
+  return v && *v == "agent";
+}
+
 // OpenAI `logit_bias`: {"<token id>": bias}, bias in [-100, 100].
 bool read_logit_bias(const Value& r, int32_t vocab, std::unordered_map<int32_t, float>& out, ApiError& err) {
   const Value* v = r.get("logit_bias");
@@ -2637,6 +2643,7 @@ struct Server::Impl final : core::EventSink {
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err) || !read_session_id(r, sp.session_id, err)) return send_error(err);
+    sp.agent = read_agent(r);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
@@ -3141,8 +3148,8 @@ struct Server::Impl final : core::EventSink {
   }
 
   // XEN_TOOL_PARSE_LOG=1: one stderr line per finished choice of a request with tools whose output looks like it
-  // meant a call the parser did not return (tool markup in the text, or an answer that ends on ':' at a stop), with
-  // the tail of the raw generated text; and one line when a call was recovered from a malformed form.
+  // meant a call the parser did not return (tool markup in the text, or an answer that ends on ':' at a stop), and one
+  // line when a call was recovered from a malformed form. The reason and the length only: no text of a chat goes to the log.
   static bool tool_parse_log_on() {
     static const bool on = util::env_flag("XEN_TOOL_PARSE_LOG");
     return on;
@@ -3169,13 +3176,9 @@ struct Server::Impl final : core::EventSink {
       if (e > 0 && raw[e - 1] == ':' && std::strcmp(ch.finish, "stop") == 0) reason = "colon_stop";
     }
     if (!reason) return;
-    size_t from = raw.size() > 600 ? raw.size() - 600 : 0;
-    while (from > 0 && from < raw.size() && (static_cast<unsigned char>(raw[from]) & 0xC0) == 0x80) ++from;
-    std::string tail;
-    json::write_string(std::string_view(raw).substr(from), tail);
-    std::fprintf(stderr, "%s id=%s choice=%zu reason=%s finish=%s calls=%d tokens=%d raw_bytes=%zu tail=%s\n",
+    std::fprintf(stderr, "%s id=%s choice=%zu reason=%s finish=%s calls=%d tokens=%d raw_bytes=%zu\n",
                  calls > 0 ? "TOOL_PARSE_RECOVERED" : "TOOL_PARSE_MISS", g.rid.c_str(), idx, reason, ch.finish, calls,
-                 ch.completion_tokens, raw.size(), tail.c_str());
+                 ch.completion_tokens, raw.size());
   }
 
   void message_json(const Choice& ch, std::string& s, bool forced = false) const {

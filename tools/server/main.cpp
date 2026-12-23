@@ -233,6 +233,7 @@ void configure_store(core::BatchConfig &bc, const serve::Options &o, const std::
   bc.kv_store_disk_gib = o.kv_store_disk_gib;
   bc.kv_store_ram_gib = o.kv_store_ram_gib;
   bc.kv_store_days = o.kv_store_days;
+  bc.kv_store_agent_days = o.kv_store_agent_days;
   bc.kv_store_layout = settings::store_layout(settings::values_of(o), [&](const std::string &path) {
     std::string err;
     return content_id(path, path == o.model_dir ? weights : xenithium::model::weights_id(path, err));
