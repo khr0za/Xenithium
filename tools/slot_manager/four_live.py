@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Runs on core5. Loads a model on each of the four slots through the live API, sends one chat to each at the same time, and unloads them.
+usage: four_live.py [LIMIT_S]. It takes the reservation of slots 2 and 3 away, and puts it back at its end, also after a failure."""
+import concurrent.futures, datetime, glob, http.client, json, os, pathlib, subprocess, sys, time, zoneinfo
+
+KEY = pathlib.Path("/home/agents/.config/asrock-llm/api.key").read_text().strip()
+MODELS = {0: "qwen4-35b:fp8-bf16", 1: "muse-1.5:w8-bf16", 2: "qwen38-27b:w8-bf16", 3: "qwen4-35b:fp8-int8-v4"}
+WORDS = {0: "Oslo", 1: "Lisbon", 2: "Madrid", 3: "Vienna"}
+LAND = {0: "Norway", 1: "Portugal", 2: "Spain", 3: "Austria"}
+NOTE = "cards of art gen (cards 4 to 7), by decision of the lead 1d4da84a"
+BUS = ["03", "07", "25", "29", "83", "87", "a3", "a7"]
+NODES = {os.path.realpath(f"/dev/dri/by-path/pci-0000:{b}:00.0-render"): i for i, b in enumerate(BUS)}
+END = time.time() + int(sys.argv[1] if len(sys.argv) > 1 else 660)
+failed = 0
+
+def say(*a):
+    print(datetime.datetime.now(zoneinfo.ZoneInfo("America/New_York")).strftime("%I:%M:%S %p"), *a, flush=True)
+
+def check(ok, *a):
+    global failed
+    failed += not ok
+    say("PASS" if ok else "FAIL", *a)
+
+def call(method, path, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", 8000, timeout=600)
+    c.request(method, path, json.dumps(body) if body is not None else None, {"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+    r = c.getresponse()
+    return r.status, json.loads(r.read())
+
+def cards_of(slot):
+    """The cards that the server of this slot has open."""
+    pid = int(pathlib.Path(f"/home/agents/asrock-llm/serve/run-manager/replica_{slot}.pid").read_text().split()[0])
+    return sorted({NODES[t] for link in glob.glob(f"/proc/{pid}/fd/*") if (t := os.readlink(link)) in NODES})
+
+def chat(slot):
+    t = time.time()
+    status, d = call("POST", "/v1/chat/completions", {"model": MODELS[slot], "max_tokens": 4000, "messages": [
+        {"role": "user", "content": f"Name the capital of {LAND[slot]} in the first line. Then write about 500 words about its history."}]})
+    text = d["choices"][0]["message"].get("content") or "" if status == 200 else str(d)[:300]
+    return slot, status, text, d.get("timings") or {}, round(t, 1), round(time.time(), 1)
+
+def slots():
+    return call("GET", "/manager/state")[1]["slots"]
+
+mine = []
+try:
+    now = slots()
+    if any(s["model"] or s["state"] == "external" for s in now):
+        sys.exit(f"not free: {[(s['slot'], s['state'], s['model'], s['note']) for s in now]}")
+    say("release", call("POST", "/manager/release", {"slots": [2, 3]})[0])
+    t = time.time()
+    for s, m in MODELS.items():
+        status, d = call("POST", "/manager/load", {"model": m, "slot": s, "wait": False})
+        mine.append(s)
+        check(status == 202, "load", m, "on slot", s, d.get("result") or d.get("error"))
+    while time.time() < END - 300:
+        now = slots()
+        if all(s["state"] == "ready" for s in now):
+            break
+        time.sleep(1)
+    check([s["model"] for s in now] == list(MODELS.values()) and all(s["state"] == "ready" for s in now), "four models ready after", round(time.time() - t), "s", [s["state"] for s in now])
+    for s in MODELS:
+        check(cards_of(s) == [2 * s, 2 * s + 1], "slot", s, "has open only its cards:", cards_of(s))
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(chat, s) for s in MODELS]
+        time.sleep(4)
+        state = call("GET", "/manager/state")[1]
+        say("during the chats:", [(c["card"], c["vram_used_gib"], c["watts"]) for c in state["cards"]])
+        done = [j.result() for j in jobs]
+    say("all four ran at the same time for", round(min(d[5] for d in done) - max(d[4] for d in done), 1), "s")
+    for s, status, text, tm, *_ in done:
+        check(status == 200 and WORDS[s] in text and len(text) > 1000, "chat", MODELS[s], "characters:", len(text), {k: round(tm[k], 1) for k in ("ttft_ms", "predicted_n", "predicted_per_second") if k in tm}, repr(text[:50]))
+finally:
+    for s in mine:
+        with_model = next(x for x in slots() if x["slot"] == s)["model"]
+        if with_model == MODELS[s]:
+            say("unload", s, call("POST", "/manager/unload", {"slot": s, "confirm": True})[1].get("result"))
+    say("reserve", call("POST", "/manager/reserve", {"slots": [2, 3], "note": NOTE})[0])
+    left = slots()
+    check([s["state"] for s in left[2:]] == ["reserved"] * 2 and not any(s["model"] for s in left), "at the end:", [(s["slot"], s["state"]) for s in left])
+    faults = subprocess.run("sudo journalctl -k --since '-12min' --no-pager -o cat | grep -iE 'xe .*(fault|reset|hang|timed out)' | tail -3", shell=True, capture_output=True, text=True).stdout.strip()
+    check(not faults, "kernel log without a card fault", faults)
+    say("END, failed checks:", failed)
+sys.exit(1 if failed else 0)
