@@ -1,4 +1,3 @@
-// Changed by khr0za.
 // Structured output: a JSON schema (response_format json_schema / json_object, guided_json)
 // or a list of choices (guided_choice) compiled into a token-level constraint for the engine.
 // The grammar is a byte-level pushdown automaton over JSON, specialised by the schema. A state is a
@@ -47,12 +46,10 @@ class ConstraintVocab {
 // Compiles a schema (raw_choice: `schema` is a JSON array of strings, matched as raw text:
 // guided_choice). start_after >= 0: the constraint starts after this token id has been
 // emitted (the reasoning end, `</think>, for a thinking chat); every token is allowed before it.
-// opener >= 0: the model may open its reasoning itself. When this token comes first, the constraint starts after start_after,
-// else at once.
 // nullptr + err (a message for a 400) when the schema uses something the grammar cannot express.
 std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::Value &schema, bool raw_choice,
                                                                     std::shared_ptr<const ConstraintVocab> vocab, int32_t start_after,
-                                                                    std::string &err, int32_t opener = -1);
+                                                                    std::string &err);
 
 // For the gates: walk `text` through a fresh constraint of `spec` token by token (the tokenizer's
 // ids), checking at each token that it is in the allowed set. Returns the index of the first token
