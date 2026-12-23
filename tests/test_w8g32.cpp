@@ -1,5 +1,6 @@
 // GPU gate for the group-32 int8 GEMMs (kernels/gemm/w8g32.hpp) behind dense_gemm and pf_dense: the products against the
-// host reference on the same codes and scales, a row's bits at every row count and row shape, prefill == decode at k split 1.
+// host reference on the same codes and scales, a row's bits at every row count and row shape, prefill == decode at k split 1,
+// the fused [gate | up] + swiglu launch, and the W8A8 prefill.
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/mlp.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w8g32.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -87,6 +89,27 @@ void run(sycl::queue &q, int n, int kk) {
     expect(pf, "pf_dense's rows == dense_gemm's at k split 1, bit for bit", n, kk);
     expect(round, "the bf16 output is the fp32 output rounded", n, kk);
   }
+  // the matrix as [gate | up]: the fused launch == dense_gemm, then swiglu
+  auto *tab = sycl::aligned_alloc_device<float>(64, k::kSiluTabSize, q);
+  k::swiglu_table(q, tab).wait();
+  for (int ks : {1, 2, 4, 8, 16, 0}) {
+    bool same = true, kept = true;
+    std::vector<uint16_t> h(mn), f(mn);
+    for (int rows : {1, 2, 4, 7, 8, 9, 16, 17, 27, 32, 50}) {
+      const size_t live = static_cast<size_t>(rows) * (n / 2);
+      k::dense_gemm(q, rows, dx, W, dy, ks);
+      k::swiglu(q, rows, n / 2, dy, db).wait();
+      q.memcpy(h.data(), db, live * 2).wait();
+      q.memset(db, 0xff, mn * 2).wait();
+      k::w8g32_gemm_swiglu(q, rows, dx, W, tab, db, ks).wait();
+      q.memcpy(f.data(), db, mn * 2).wait();
+      same &= std::memcmp(h.data(), f.data(), live * 2) == 0;
+      for (size_t i = live; i < mn; ++i) kept &= f[i] == 0xffff;
+    }
+    expect(same, "w8g32_gemm_swiglu == dense_gemm + swiglu, bit for bit", n, kk);
+    expect(kept, "the fused launch writes the live rows only", n, kk);
+  }
+  sycl::free(tab, q);
   // W8A8 prefill against the host's sums over the same activation codes and scales
   auto *aq = sycl::aligned_alloc_device<int8_t>(4096, mk, q);
   auto *as = sycl::aligned_alloc_device<float>(4096, k::pf_a8_scales(M, kk), q);

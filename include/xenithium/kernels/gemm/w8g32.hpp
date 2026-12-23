@@ -18,6 +18,11 @@ namespace xenithium::kernels {
 // other values round down to a power of two <= min(16, k / 128).
 sycl::event w8g32_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
 
+// The [gate | up] matrix (w.n = 2 n_half) with swiglu in the epilogue: h [rows][n_half] bf16 = swiglu(w8g32_gemm(rows, x, w,
+// ksplit)) bit for bit, in one launch and with no fp32 gate | up. silu_tab = kernels:swiglu_table. Rows 1..128, live rows only.
+sycl::event w8g32_gemm_swiglu(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, const float *silu_tab,
+                              sycl::ext::oneapi::bfloat16 *h, int ksplit = 0);
+
 // pf_dense's contract (row stride lda, PfOut f32 and / or b16, no PfOut::gate), any m >= 1.
 // W8A8 (another numerics than the bf16 activations'): with a8, or with w8g32_pf_set_a8 on, a call of 33+ rows quantises
 // its rows to int8 (pf_a8_quantize) and runs s8 x s8 DPAS, one int32 sum per 32-k group. A call of 1-32 rows stays on the
